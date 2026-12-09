@@ -5,19 +5,78 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <set>
-#include <stdexcept>
 #include <sstream>
+#include <stdexcept>
 
 namespace shelf::bench {
 
 namespace {
 
 using nlohmann::json;
+
+constexpr std::array<uint32_t, 64> kSha256K = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+
+inline uint32_t rotr32(uint32_t x, uint32_t n) noexcept {
+    return (x >> n) | (x << (32u - n));
+}
+
+void sha256_transform(uint32_t state[8], const uint8_t block[64]) noexcept {
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i) {
+        w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) |
+               (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+               (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
+               static_cast<uint32_t>(block[i * 4 + 3]);
+    }
+    for (int i = 16; i < 64; ++i) {
+        const uint32_t s0 = rotr32(w[i - 15], 7u) ^ rotr32(w[i - 15], 18u) ^ (w[i - 15] >> 3);
+        const uint32_t s1 = rotr32(w[i - 2], 17u) ^ rotr32(w[i - 2], 19u) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+    for (int i = 0; i < 64; ++i) {
+        const uint32_t s1 = rotr32(e, 6u) ^ rotr32(e, 11u) ^ rotr32(e, 25u);
+        const uint32_t ch = (e & f) ^ ((~e) & g);
+        const uint32_t t1 = h + s1 + ch + kSha256K[static_cast<std::size_t>(i)] + w[i];
+        const uint32_t s0 = rotr32(a, 2u) ^ rotr32(a, 13u) ^ rotr32(a, 22u);
+        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        const uint32_t t2 = s0 + maj;
+        h = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
+    }
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+}
 
 bool parse_json(const std::string& text, const char* source, json& out, std::string& error) {
     std::vector<std::set<std::string>> keys;
@@ -55,12 +114,22 @@ bool parse_int_strict(const std::string& value, int& out) {
 
 bool parse_u32_strict(const std::string& value, uint32_t& out) {
     if (value.empty()) return false;
+    if (value.front() == '-') return false;
     char* end = nullptr;
     const unsigned long parsed = std::strtoul(value.c_str(), &end, 10);
     if (end == value.c_str() || *end != '\0' || parsed > std::numeric_limits<uint32_t>::max()) {
         return false;
     }
     out = static_cast<uint32_t>(parsed);
+    return true;
+}
+
+bool parse_u64_strict(const std::string& value, uint64_t& out) {
+    if (value.empty() || value.front() == '-') return false;
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(value.c_str(), &end, 10);
+    if (end == value.c_str() || *end != '\0') return false;
+    out = static_cast<uint64_t>(parsed);
     return true;
 }
 
@@ -104,6 +173,23 @@ bool parse_devices_string(const std::string& value, std::vector<int>& out) {
     return !out.empty();
 }
 
+bool parse_int_list_string(const std::string& value, std::vector<int>& out) {
+    out.clear();
+    if (value.empty()) return false;
+    std::size_t start = 0;
+    while (start <= value.size()) {
+        std::size_t sep = value.find_first_of("+/;", start);
+        const std::string token = value.substr(
+            start, sep == std::string::npos ? std::string::npos : sep - start);
+        int parsed = 0;
+        if (!parse_int_strict(token, parsed)) return false;
+        out.push_back(parsed);
+        if (sep == std::string::npos) break;
+        start = sep + 1;
+    }
+    return !out.empty();
+}
+
 bool valid_rope_factor(const std::string& value) {
     return value == "auto" || value == "1" || value == "2" || value == "4";
 }
@@ -117,6 +203,18 @@ bool json_get_int(const json& val, int& out) {
         return false;
     }
     out = static_cast<int>(raw);
+    return true;
+}
+
+bool json_get_u64(const json& val, uint64_t& out) {
+    if (!val.is_number_integer()) return false;
+    if (val.is_number_unsigned()) {
+        out = val.get<uint64_t>();
+        return true;
+    }
+    const int64_t raw = val.get<int64_t>();
+    if (raw < 0) return false;
+    out = static_cast<uint64_t>(raw);
     return true;
 }
 
@@ -186,6 +284,37 @@ bool json_get_devices(const json& val, std::vector<int>& out) {
     return false;
 }
 
+bool json_get_concurrencies(const json& val, std::vector<int>& out) {
+    out.clear();
+    if (val.is_number_integer()) {
+        int c = 0;
+        if (!json_get_int(val, c) || c < 1 || c > 64) return false;
+        out = {c};
+        return true;
+    }
+    if (val.is_array() && !val.empty()) {
+        std::vector<int> parsed;
+        parsed.reserve(val.size());
+        for (const auto& item : val) {
+            int c = 0;
+            if (!json_get_int(item, c) || c < 1 || c > 64) return false;
+            parsed.push_back(c);
+        }
+        out = std::move(parsed);
+        return true;
+    }
+    if (val.is_string()) {
+        std::vector<int> parsed;
+        if (!parse_int_list_string(val.get<std::string>(), parsed)) return false;
+        for (int c : parsed) {
+            if (c < 1 || c > 64) return false;
+        }
+        out = std::move(parsed);
+        return true;
+    }
+    return false;
+}
+
 bool check_alias_conflict(const json& obj, const char* a, const char* b,
                           const std::string& ctx, std::string& error) {
     if (obj.contains(a) && obj.contains(b)) {
@@ -218,7 +347,7 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
         }
         kind_str = obj["type"].get<std::string>();
     } else {
-        error = ctx + ": missing required 'kind' field (pp | tg | batch | quality)";
+        error = ctx + ": missing required 'kind' field (pp | tg | batch | quality | serve)";
         return false;
     }
 
@@ -230,8 +359,10 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
         out.kind = SuiteCaseKind::Batch;
     } else if (kind_str == "quality") {
         out.kind = SuiteCaseKind::Quality;
+    } else if (kind_str == "serve" || kind_str == "spec" || kind_str == "concurrency") {
+        out.kind = SuiteCaseKind::Serve;
     } else {
-        error = ctx + ": unknown case kind '" + kind_str + "' (expected pp | tg | batch | quality)";
+        error = ctx + ": unknown case kind '" + kind_str + "' (expected pp | tg | batch | quality | serve)";
         return false;
     }
 
@@ -309,6 +440,7 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
         pp.tokens_file = defaults.tokens_file;
         pp.tokens_offset = defaults.tokens_offset;
         pp.decode_backend = defaults.decode_backend;
+        if (defaults.prefill_chunk > 0) pp.prefill_chunk = defaults.prefill_chunk;
 
         const char* prompt_key = obj.contains("prompt_tokens") ? "prompt_tokens"
                                : (obj.contains("prompt_len") ? "prompt_len" : nullptr);
@@ -450,6 +582,7 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
         tg.loop_depth = defaults.loop_depth;
         tg.loop_gate = defaults.loop_gate;
         tg.loop_cd_alpha = defaults.loop_cd_alpha;
+        if (defaults.prefill_chunk > 0) tg.prefill_chunk = defaults.prefill_chunk;
 
         if (obj.contains("mode")) {
             if (!obj["mode"].is_string()) {
@@ -681,133 +814,444 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
         return true;
     }
 
-    static const std::set<std::string> kQualityAllowed = {
+    if (out.kind == SuiteCaseKind::Quality) {
+        static const std::set<std::string> kQualityAllowed = {
+            "kind", "type", "name", "page_tokens", "kv_cache_dtype", "rope_factor",
+            "tokens_file", "token_file", "context", "ctx",
+            "score_start_position", "score_start", "positions", "gen",
+            "prefill_chunk", "batch_size", "concurrency",
+            "dump_prefill", "dump", "dump_logits", "compare", "reference_logits"
+        };
+        for (const auto& kv : obj.items()) {
+            if (!kQualityAllowed.count(kv.key())) {
+                error = ctx + " (quality): unsupported option '" + kv.key() + "'";
+                return false;
+            }
+        }
+        if (!check_alias_conflict(obj, "tokens_file", "token_file", ctx, error) ||
+            !check_alias_conflict(obj, "context", "ctx", ctx, error) ||
+            !check_alias_conflict(obj, "score_start_position", "score_start", ctx, error) ||
+            !check_alias_conflict(obj, "positions", "gen", ctx, error) ||
+            !check_alias_conflict(obj, "batch_size", "concurrency", ctx, error) ||
+            !check_alias_conflict(obj, "dump", "dump_logits", ctx, error) ||
+            !check_alias_conflict(obj, "compare", "reference_logits", ctx, error)) {
+            return false;
+        }
+
+        QualityOptions q;
+        q.model_dir = defaults.model_dir;
+        q.tokens_file = defaults.tokens_file;
+        q.devices = defaults.devices;
+        q.tp = defaults.tp;
+        q.ep = defaults.ep;
+        q.backbone_tp = defaults.backbone_tp;
+        q.page_tokens = page_tokens;
+        q.kv_cache_dtype = kv_cache_dtype;
+        q.kv_dtype = kv_dtype;
+        q.rotg4_format = rotg4_format;
+        q.rope_factor = rope_factor;
+        q.arena_gib = defaults.arena_gib;
+        q.arena_auto = defaults.arena_auto;
+
+        const char* tf_key = obj.contains("tokens_file") ? "tokens_file"
+                           : (obj.contains("token_file") ? "token_file" : nullptr);
+        if (tf_key != nullptr) {
+            if (!obj[tf_key].is_string()) {
+                error = ctx + " (quality): '" + tf_key + "' must be a string";
+                return false;
+            }
+            q.tokens_file = obj[tf_key].get<std::string>();
+        }
+        const char* ctx_key = obj.contains("context") ? "context"
+                            : (obj.contains("ctx") ? "ctx" : nullptr);
+        if (ctx_key != nullptr) {
+            if (!json_get_int(obj[ctx_key], q.context) || q.context < 1) {
+                error = ctx + " (quality): invalid '" + ctx_key + "'";
+                return false;
+            }
+        }
+        const char* ss_key = obj.contains("score_start_position") ? "score_start_position"
+                           : (obj.contains("score_start") ? "score_start" : nullptr);
+        if (ss_key != nullptr) {
+            if (!json_get_int(obj[ss_key], q.score_start) || q.score_start < 0) {
+                error = ctx + " (quality): invalid '" + ss_key + "'";
+                return false;
+            }
+        }
+        const char* pos_key = obj.contains("positions") ? "positions"
+                            : (obj.contains("gen") ? "gen" : nullptr);
+        if (pos_key != nullptr) {
+            if (!json_get_int(obj[pos_key], q.positions) || q.positions < 0) {
+                error = ctx + " (quality): invalid '" + pos_key + "'";
+                return false;
+            }
+        }
+        if (obj.contains("prefill_chunk")) {
+            if (!json_get_int(obj["prefill_chunk"], q.prefill_chunk) || q.prefill_chunk < 1) {
+                error = ctx + " (quality): invalid 'prefill_chunk'";
+                return false;
+            }
+        }
+        const char* bs_key = obj.contains("batch_size") ? "batch_size"
+                           : (obj.contains("concurrency") ? "concurrency" : nullptr);
+        if (bs_key != nullptr) {
+            if (!json_get_int(obj[bs_key], q.batch_size) || q.batch_size < 1 || q.batch_size > 64) {
+                error = ctx + " (quality): invalid '" + bs_key + "' (expected 1..64)";
+                return false;
+            }
+        }
+        if (obj.contains("dump_prefill")) {
+            if (!json_get_bool(obj["dump_prefill"], q.dump_prefill)) {
+                error = ctx + " (quality): invalid 'dump_prefill'";
+                return false;
+            }
+        }
+        const char* dump_key = obj.contains("dump") ? "dump"
+                             : (obj.contains("dump_logits") ? "dump_logits" : nullptr);
+        if (dump_key != nullptr) {
+            if (!obj[dump_key].is_string()) {
+                error = ctx + " (quality): '" + dump_key + "' must be a string";
+                return false;
+            }
+            q.dump_path = obj[dump_key].get<std::string>();
+        }
+        const char* cmp_key = obj.contains("compare") ? "compare"
+                            : (obj.contains("reference_logits") ? "reference_logits" : nullptr);
+        if (cmp_key != nullptr) {
+            if (!obj[cmp_key].is_string()) {
+                error = ctx + " (quality): '" + cmp_key + "' must be a string";
+                return false;
+            }
+            q.compare_path = obj[cmp_key].get<std::string>();
+        }
+
+        if (q.tokens_file.empty()) {
+            error = ctx + " (quality): tokens_file is required";
+            return false;
+        }
+        if (q.dump_path.empty() && q.compare_path.empty()) {
+            error = ctx + " (quality): either dump/dump_logits or compare/reference_logits is required";
+            return false;
+        }
+        if (q.score_start != 0 && q.score_start <= q.context) {
+            error = ctx + " (quality): score_start_position must be greater than context";
+            return false;
+        }
+        if (q.dump_prefill && (q.batch_size != 1 || q.dump_path.empty() || !q.compare_path.empty())) {
+            error = ctx + " (quality): dump_prefill requires batch_size=1, dump and no compare";
+            return false;
+        }
+        out.quality = std::move(q);
+        return true;
+    }
+
+    static const std::set<std::string> kServeAllowed = {
         "kind", "type", "name", "page_tokens", "kv_cache_dtype", "rope_factor",
-        "tokens_file", "token_file", "context", "ctx",
-        "score_start_position", "score_start", "positions", "gen",
-        "prefill_chunk", "batch_size", "concurrency",
-        "dump_prefill", "dump", "dump_logits", "compare", "reference_logits"
+        "mode", "concurrencies", "concurrency",
+        "prompt_tokens", "prompt_len", "max_new_tokens", "gen",
+        "prompt_file", "input_ids_file", "tokens_file", "token_file", "tokens_offset",
+        "unique_prompts", "warmup", "repeats", "runs", "min_tok_s_per_user",
+        "temperature", "top_p", "top_k", "seed", "ignore_eos",
+        "prefill_chunk", "max_seq_len", "max_num_batched_tokens",
+        "prefill_decode_interval", "prefix_cache",
+        "mtp_drafts", "mtp_window", "mtp_sink",
+        "ngram", "ngram_drafts", "ngram_min_match", "ngram_max_match",
+        "dflash2_model_dir", "dflash2_dir", "dflash2_drafts",
+        "dflash2_adaptive", "dflash2_max_sessions",
+        "dfly_dir", "dfly_drafts", "dfly_adaptive"
     };
     for (const auto& kv : obj.items()) {
-        if (!kQualityAllowed.count(kv.key())) {
-            error = ctx + " (quality): unsupported option '" + kv.key() + "'";
+        if (!kServeAllowed.count(kv.key())) {
+            error = ctx + " (serve): unsupported option '" + kv.key() + "'";
             return false;
         }
     }
-    if (!check_alias_conflict(obj, "tokens_file", "token_file", ctx, error) ||
-        !check_alias_conflict(obj, "context", "ctx", ctx, error) ||
-        !check_alias_conflict(obj, "score_start_position", "score_start", ctx, error) ||
-        !check_alias_conflict(obj, "positions", "gen", ctx, error) ||
-        !check_alias_conflict(obj, "batch_size", "concurrency", ctx, error) ||
-        !check_alias_conflict(obj, "dump", "dump_logits", ctx, error) ||
-        !check_alias_conflict(obj, "compare", "reference_logits", ctx, error)) {
+    if (!check_alias_conflict(obj, "concurrencies", "concurrency", ctx, error) ||
+        !check_alias_conflict(obj, "prompt_tokens", "prompt_len", ctx, error) ||
+        !check_alias_conflict(obj, "max_new_tokens", "gen", ctx, error) ||
+        !check_alias_conflict(obj, "prompt_file", "input_ids_file", ctx, error) ||
+        !check_alias_conflict(obj, "tokens_file", "token_file", ctx, error) ||
+        !check_alias_conflict(obj, "repeats", "runs", ctx, error) ||
+        !check_alias_conflict(obj, "dflash2_model_dir", "dflash2_dir", ctx, error)) {
         return false;
     }
 
-    QualityOptions q;
-    q.model_dir = defaults.model_dir;
-    q.tokens_file = defaults.tokens_file;
-    q.devices = defaults.devices;
-    q.tp = defaults.tp;
-    q.ep = defaults.ep;
-    q.backbone_tp = defaults.backbone_tp;
-    q.page_tokens = page_tokens;
-    q.kv_cache_dtype = kv_cache_dtype;
-    q.kv_dtype = kv_dtype;
-    q.rotg4_format = rotg4_format;
-    q.rope_factor = rope_factor;
-    q.arena_gib = defaults.arena_gib;
-    q.arena_auto = defaults.arena_auto;
+    ServeCaseOptions sv;
+    sv.page_tokens = page_tokens;
+    sv.kv_cache_dtype = kv_cache_dtype;
+    sv.rotg4_format = rotg4_format;
+    sv.rope_factor = rope_factor;
+    sv.tokens_file = defaults.tokens_file;
+    sv.tokens_offset = defaults.tokens_offset;
+    sv.prefill_chunk = defaults.prefill_chunk;
+    sv.max_seq_len = defaults.max_seq_len;
+    sv.max_num_batched_tokens = defaults.max_num_batched_tokens;
+    sv.prefill_decode_interval = defaults.prefill_decode_interval;
+    sv.prefix_cache = defaults.prefix_cache;
+    sv.mtp_drafts = defaults.mtp_drafts;
+    sv.mtp_window = defaults.mtp_window;
+    sv.mtp_sink = defaults.mtp_sink;
+    sv.ngram = defaults.ngram;
+    sv.ngram_drafts = defaults.ngram_drafts;
+    sv.ngram_min_match = defaults.ngram_min_match;
+    sv.ngram_max_match = defaults.ngram_max_match;
+    sv.dflash2_model_dir = defaults.dflash2_model_dir;
+    sv.dflash2_drafts = defaults.dflash2_drafts;
+    sv.dflash2_adaptive = defaults.dflash2_adaptive;
+    sv.dflash2_max_sessions = defaults.dflash2_max_sessions;
+    sv.dfly_dir = defaults.dfly_dir;
+    sv.dfly_drafts = defaults.dfly_drafts;
+    sv.dfly_adaptive = defaults.dfly_adaptive;
 
+    if (obj.contains("mode")) {
+        if (!obj["mode"].is_string() ||
+            !parse_serve_mode(obj["mode"].get<std::string>(), sv.mode)) {
+            error = ctx + " (serve): invalid 'mode' (expected ar | mtp | dflash2 | dfly2)";
+            return false;
+        }
+    }
+    const char* conc_key = obj.contains("concurrencies") ? "concurrencies"
+                         : (obj.contains("concurrency") ? "concurrency" : nullptr);
+    if (conc_key != nullptr) {
+        if (!json_get_concurrencies(obj[conc_key], sv.concurrencies)) {
+            error = ctx + " (serve): invalid '" + conc_key + "' (expected 1..64)";
+            return false;
+        }
+    }
+    const char* pt_key = obj.contains("prompt_tokens") ? "prompt_tokens"
+                       : (obj.contains("prompt_len") ? "prompt_len" : nullptr);
+    if (pt_key != nullptr) {
+        if (!json_get_int(obj[pt_key], sv.prompt_tokens) || sv.prompt_tokens < 0) {
+            error = ctx + " (serve): invalid '" + pt_key + "'";
+            return false;
+        }
+        sv.prompt_tokens_explicit = true;
+    }
+    const char* gen_key = obj.contains("max_new_tokens") ? "max_new_tokens"
+                        : (obj.contains("gen") ? "gen" : nullptr);
+    if (gen_key != nullptr) {
+        if (!json_get_int(obj[gen_key], sv.max_new_tokens) || sv.max_new_tokens < 1) {
+            error = ctx + " (serve): invalid '" + gen_key + "'";
+            return false;
+        }
+    }
+    const char* pf_key = obj.contains("prompt_file") ? "prompt_file"
+                       : (obj.contains("input_ids_file") ? "input_ids_file" : nullptr);
+    if (pf_key != nullptr) {
+        if (!obj[pf_key].is_string()) {
+            error = ctx + " (serve): '" + pf_key + "' must be a string";
+            return false;
+        }
+        sv.prompt_file = obj[pf_key].get<std::string>();
+        if (!sv.prompt_tokens_explicit) sv.prompt_tokens = 0;
+    }
     const char* tf_key = obj.contains("tokens_file") ? "tokens_file"
                        : (obj.contains("token_file") ? "token_file" : nullptr);
     if (tf_key != nullptr) {
         if (!obj[tf_key].is_string()) {
-            error = ctx + " (quality): '" + tf_key + "' must be a string";
+            error = ctx + " (serve): '" + tf_key + "' must be a string";
             return false;
         }
-        q.tokens_file = obj[tf_key].get<std::string>();
+        sv.tokens_file = obj[tf_key].get<std::string>();
     }
-    const char* ctx_key = obj.contains("context") ? "context"
-                        : (obj.contains("ctx") ? "ctx" : nullptr);
-    if (ctx_key != nullptr) {
-        if (!json_get_int(obj[ctx_key], q.context) || q.context < 1) {
-            error = ctx + " (quality): invalid '" + ctx_key + "'";
-            return false;
-        }
-    }
-    const char* ss_key = obj.contains("score_start_position") ? "score_start_position"
-                       : (obj.contains("score_start") ? "score_start" : nullptr);
-    if (ss_key != nullptr) {
-        if (!json_get_int(obj[ss_key], q.score_start) || q.score_start < 0) {
-            error = ctx + " (quality): invalid '" + ss_key + "'";
+    if (obj.contains("tokens_offset")) {
+        if (!json_get_int(obj["tokens_offset"], sv.tokens_offset) || sv.tokens_offset < 0) {
+            error = ctx + " (serve): invalid 'tokens_offset'";
             return false;
         }
     }
-    const char* pos_key = obj.contains("positions") ? "positions"
-                        : (obj.contains("gen") ? "gen" : nullptr);
-    if (pos_key != nullptr) {
-        if (!json_get_int(obj[pos_key], q.positions) || q.positions < 0) {
-            error = ctx + " (quality): invalid '" + pos_key + "'";
+    if (sv.prompt_tokens == 0 && sv.prompt_file.empty()) {
+        error = ctx + " (serve): prompt_tokens=0 requires prompt_file";
+        return false;
+    }
+    if (obj.contains("unique_prompts")) {
+        if (!json_get_bool(obj["unique_prompts"], sv.unique_prompts)) {
+            error = ctx + " (serve): invalid 'unique_prompts'";
+            return false;
+        }
+    }
+    if (obj.contains("warmup")) {
+        if (!json_get_int(obj["warmup"], sv.warmup) || sv.warmup < 0) {
+            error = ctx + " (serve): invalid 'warmup'";
+            return false;
+        }
+    }
+    const char* rep_key = obj.contains("repeats") ? "repeats"
+                        : (obj.contains("runs") ? "runs" : nullptr);
+    if (rep_key != nullptr) {
+        if (!json_get_int(obj[rep_key], sv.repeats) || sv.repeats < 1) {
+            error = ctx + " (serve): invalid '" + rep_key + "'";
+            return false;
+        }
+    }
+    if (obj.contains("min_tok_s_per_user")) {
+        if (!json_get_double(obj["min_tok_s_per_user"], sv.min_tok_s_per_user)) {
+            error = ctx + " (serve): invalid 'min_tok_s_per_user'";
+            return false;
+        }
+    }
+    if (obj.contains("temperature")) {
+        double t = 0.0;
+        if (!json_get_double(obj["temperature"], t) || t < 0.0) {
+            error = ctx + " (serve): invalid 'temperature'";
+            return false;
+        }
+        sv.temperature = static_cast<float>(t);
+    }
+    if (obj.contains("top_p")) {
+        double p = 1.0;
+        if (!json_get_double(obj["top_p"], p) || !(p > 0.0 && p <= 1.0)) {
+            error = ctx + " (serve): invalid 'top_p'";
+            return false;
+        }
+        sv.top_p = static_cast<float>(p);
+    }
+    if (obj.contains("top_k")) {
+        if (!json_get_int(obj["top_k"], sv.top_k) || sv.top_k < 0) {
+            error = ctx + " (serve): invalid 'top_k'";
+            return false;
+        }
+    }
+    if (obj.contains("seed")) {
+        if (!json_get_u64(obj["seed"], sv.seed)) {
+            error = ctx + " (serve): invalid 'seed'";
+            return false;
+        }
+    }
+    if (obj.contains("ignore_eos")) {
+        if (!json_get_bool(obj["ignore_eos"], sv.ignore_eos)) {
+            error = ctx + " (serve): invalid 'ignore_eos'";
             return false;
         }
     }
     if (obj.contains("prefill_chunk")) {
-        if (!json_get_int(obj["prefill_chunk"], q.prefill_chunk) || q.prefill_chunk < 1) {
-            error = ctx + " (quality): invalid 'prefill_chunk'";
+        if (!json_get_int(obj["prefill_chunk"], sv.prefill_chunk) || sv.prefill_chunk < 0) {
+            error = ctx + " (serve): invalid 'prefill_chunk'";
             return false;
         }
     }
-    const char* bs_key = obj.contains("batch_size") ? "batch_size"
-                       : (obj.contains("concurrency") ? "concurrency" : nullptr);
-    if (bs_key != nullptr) {
-        if (!json_get_int(obj[bs_key], q.batch_size) || q.batch_size < 1 || q.batch_size > 64) {
-            error = ctx + " (quality): invalid '" + bs_key + "' (expected 1..64)";
+    if (obj.contains("max_seq_len")) {
+        if (!json_get_int(obj["max_seq_len"], sv.max_seq_len) || sv.max_seq_len < 0) {
+            error = ctx + " (serve): invalid 'max_seq_len'";
             return false;
         }
     }
-    if (obj.contains("dump_prefill")) {
-        if (!json_get_bool(obj["dump_prefill"], q.dump_prefill)) {
-            error = ctx + " (quality): invalid 'dump_prefill'";
+    if (obj.contains("max_num_batched_tokens")) {
+        if (!json_get_int(obj["max_num_batched_tokens"], sv.max_num_batched_tokens) ||
+            sv.max_num_batched_tokens < 1) {
+            error = ctx + " (serve): invalid 'max_num_batched_tokens'";
             return false;
         }
     }
-    const char* dump_key = obj.contains("dump") ? "dump"
-                         : (obj.contains("dump_logits") ? "dump_logits" : nullptr);
-    if (dump_key != nullptr) {
-        if (!obj[dump_key].is_string()) {
-            error = ctx + " (quality): '" + dump_key + "' must be a string";
+    if (obj.contains("prefill_decode_interval")) {
+        if (!json_get_int(obj["prefill_decode_interval"], sv.prefill_decode_interval) ||
+            sv.prefill_decode_interval < 0) {
+            error = ctx + " (serve): invalid 'prefill_decode_interval'";
             return false;
         }
-        q.dump_path = obj[dump_key].get<std::string>();
     }
-    const char* cmp_key = obj.contains("compare") ? "compare"
-                        : (obj.contains("reference_logits") ? "reference_logits" : nullptr);
-    if (cmp_key != nullptr) {
-        if (!obj[cmp_key].is_string()) {
-            error = ctx + " (quality): '" + cmp_key + "' must be a string";
+    if (obj.contains("prefix_cache")) {
+        if (!json_get_bool(obj["prefix_cache"], sv.prefix_cache)) {
+            error = ctx + " (serve): invalid 'prefix_cache'";
             return false;
         }
-        q.compare_path = obj[cmp_key].get<std::string>();
     }
-
-    if (q.tokens_file.empty()) {
-        error = ctx + " (quality): tokens_file is required";
-        return false;
+    if (obj.contains("mtp_drafts")) {
+        if (!json_get_int(obj["mtp_drafts"], sv.mtp_drafts) ||
+            sv.mtp_drafts < 0 || sv.mtp_drafts > 16) {
+            error = ctx + " (serve): invalid 'mtp_drafts' (expected 0..16)";
+            return false;
+        }
     }
-    if (q.dump_path.empty() && q.compare_path.empty()) {
-        error = ctx + " (quality): either dump/dump_logits or compare/reference_logits is required";
-        return false;
+    if (obj.contains("mtp_window")) {
+        if (!json_get_int(obj["mtp_window"], sv.mtp_window) || sv.mtp_window < 0) {
+            error = ctx + " (serve): invalid 'mtp_window'";
+            return false;
+        }
     }
-    if (q.score_start != 0 && q.score_start <= q.context) {
-        error = ctx + " (quality): score_start_position must be greater than context";
-        return false;
+    if (obj.contains("mtp_sink")) {
+        if (!json_get_int(obj["mtp_sink"], sv.mtp_sink) || sv.mtp_sink < 0) {
+            error = ctx + " (serve): invalid 'mtp_sink'";
+            return false;
+        }
     }
-    if (q.dump_prefill && (q.batch_size != 1 || q.dump_path.empty() || !q.compare_path.empty())) {
-        error = ctx + " (quality): dump_prefill requires batch_size=1, dump and no compare";
-        return false;
+    if (obj.contains("ngram")) {
+        bool flag = false;
+        if (!json_get_bool(obj["ngram"], flag)) {
+            error = ctx + " (serve): invalid 'ngram'";
+            return false;
+        }
+        sv.ngram = flag;
     }
-    out.quality = std::move(q);
+    if (obj.contains("ngram_drafts")) {
+        if (!json_get_int(obj["ngram_drafts"], sv.ngram_drafts) ||
+            sv.ngram_drafts < 1 || sv.ngram_drafts > 32) {
+            error = ctx + " (serve): invalid 'ngram_drafts'";
+            return false;
+        }
+    }
+    if (obj.contains("ngram_min_match")) {
+        if (!json_get_int(obj["ngram_min_match"], sv.ngram_min_match) || sv.ngram_min_match < 0) {
+            error = ctx + " (serve): invalid 'ngram_min_match'";
+            return false;
+        }
+    }
+    if (obj.contains("ngram_max_match")) {
+        if (!json_get_int(obj["ngram_max_match"], sv.ngram_max_match) || sv.ngram_max_match < 1) {
+            error = ctx + " (serve): invalid 'ngram_max_match'";
+            return false;
+        }
+    }
+    const char* df2_key = obj.contains("dflash2_model_dir") ? "dflash2_model_dir"
+                        : (obj.contains("dflash2_dir") ? "dflash2_dir" : nullptr);
+    if (df2_key != nullptr) {
+        if (!obj[df2_key].is_string()) {
+            error = ctx + " (serve): '" + df2_key + "' must be a string";
+            return false;
+        }
+        sv.dflash2_model_dir = obj[df2_key].get<std::string>();
+    }
+    if (obj.contains("dflash2_drafts")) {
+        if (!json_get_int(obj["dflash2_drafts"], sv.dflash2_drafts) ||
+            sv.dflash2_drafts < 1 || sv.dflash2_drafts > 15) {
+            error = ctx + " (serve): invalid 'dflash2_drafts' (expected 1..15)";
+            return false;
+        }
+    }
+    if (obj.contains("dflash2_adaptive")) {
+        if (!json_get_bool(obj["dflash2_adaptive"], sv.dflash2_adaptive)) {
+            error = ctx + " (serve): invalid 'dflash2_adaptive'";
+            return false;
+        }
+    }
+    if (obj.contains("dflash2_max_sessions")) {
+        if (!json_get_int(obj["dflash2_max_sessions"], sv.dflash2_max_sessions) ||
+            sv.dflash2_max_sessions < 0) {
+            error = ctx + " (serve): invalid 'dflash2_max_sessions'";
+            return false;
+        }
+    }
+    if (obj.contains("dfly_dir")) {
+        if (!obj["dfly_dir"].is_string()) {
+            error = ctx + " (serve): 'dfly_dir' must be a string";
+            return false;
+        }
+        sv.dfly_dir = obj["dfly_dir"].get<std::string>();
+    }
+    if (obj.contains("dfly_drafts")) {
+        if (!json_get_int(obj["dfly_drafts"], sv.dfly_drafts) ||
+            (sv.dfly_drafts != 0 && (sv.dfly_drafts < 2 || sv.dfly_drafts > 5))) {
+            error = ctx + " (serve): invalid 'dfly_drafts' (expected 0 or 2..5)";
+            return false;
+        }
+    }
+    if (obj.contains("dfly_adaptive")) {
+        if (!json_get_bool(obj["dfly_adaptive"], sv.dfly_adaptive)) {
+            error = ctx + " (serve): invalid 'dfly_adaptive'";
+            return false;
+        }
+    }
+    out.serve = std::move(sv);
     return true;
 }
 
@@ -856,17 +1300,27 @@ bool parse_shorthand_to_json(const std::string& raw, json& out, std::string& err
             }
             static const std::set<std::string> kStringKeys = {
                 "name", "mode", "kv_cache_dtype", "rope_factor",
-                "tokens_file", "token_file", "decode_backend",
-                "output", "perf_stats_output", "loop_gate",
-                "dump", "dump_logits", "compare", "reference_logits"
+                "tokens_file", "token_file", "prompt_file", "input_ids_file",
+                "decode_backend", "output", "perf_stats_output", "loop_gate",
+                "dump", "dump_logits", "compare", "reference_logits",
+                "dflash2_model_dir", "dflash2_dir", "dfly_dir"
             };
             static const std::set<std::string> kBoolKeys = {
-                "ple_prefetch", "compute_logits", "same_suffix", "dump_prefill"
+                "ple_prefetch", "compute_logits", "same_suffix", "dump_prefill",
+                "unique_prompts", "ignore_eos", "prefix_cache", "ngram",
+                "dflash2_adaptive", "dfly_adaptive"
             };
             static const std::set<std::string> kDoubleKeys = {
-                "loop_cd_alpha"
+                "loop_cd_alpha", "min_tok_s_per_user", "temperature", "top_p"
             };
-            if (kStringKeys.count(key)) {
+            if (key == "concurrencies") {
+                std::vector<int> list;
+                if (!parse_int_list_string(val, list)) {
+                    error = "invalid concurrencies list: " + val;
+                    return false;
+                }
+                out[key] = list;
+            } else if (kStringKeys.count(key)) {
                 out[key] = val;
             } else if (kBoolKeys.count(key)) {
                 bool b = false;
@@ -905,8 +1359,93 @@ const char* suite_case_kind_name(SuiteCaseKind kind) noexcept {
         case SuiteCaseKind::Tg: return "tg";
         case SuiteCaseKind::Batch: return "batch";
         case SuiteCaseKind::Quality: return "quality";
+        case SuiteCaseKind::Serve: return "serve";
     }
     return "unknown";
+}
+
+const char* serve_mode_name(ServeMode mode) noexcept {
+    switch (mode) {
+        case ServeMode::Ar: return "ar";
+        case ServeMode::Mtp: return "mtp";
+        case ServeMode::DFlash2: return "dflash2";
+        case ServeMode::DFly2: return "dfly2";
+    }
+    return "unknown";
+}
+
+bool parse_serve_mode(const std::string& raw, ServeMode& out) noexcept {
+    if (raw == "ar") {
+        out = ServeMode::Ar;
+        return true;
+    }
+    if (raw == "mtp") {
+        out = ServeMode::Mtp;
+        return true;
+    }
+    if (raw == "dflash2") {
+        out = ServeMode::DFlash2;
+        return true;
+    }
+    if (raw == "dfly2") {
+        out = ServeMode::DFly2;
+        return true;
+    }
+    return false;
+}
+
+std::string sha256_hex(const void* data, std::size_t size) {
+    uint32_t state[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    std::size_t offset = 0;
+    while (offset + 64u <= size) {
+        sha256_transform(state, bytes + offset);
+        offset += 64u;
+    }
+    uint8_t tail[128] = {};
+    const std::size_t rem = size - offset;
+    if (rem > 0u) std::memcpy(tail, bytes + offset, rem);
+    tail[rem] = 0x80u;
+    const std::size_t pad_blocks = rem >= 56u ? 2u : 1u;
+    const uint64_t bit_len = static_cast<uint64_t>(size) * 8ull;
+    const std::size_t len_pos = pad_blocks * 64u - 8u;
+    for (int i = 0; i < 8; ++i) {
+        tail[len_pos + static_cast<std::size_t>(i)] =
+            static_cast<uint8_t>((bit_len >> (56 - 8 * i)) & 0xffu);
+    }
+    for (std::size_t b = 0; b < pad_blocks; ++b) {
+        sha256_transform(state, tail + b * 64u);
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(64u, '0');
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t v = state[i];
+        for (int n = 0; n < 8; ++n) {
+            out[static_cast<std::size_t>(i * 8 + n)] = kHex[(v >> (28 - 4 * n)) & 0xfu];
+        }
+    }
+    return out;
+}
+
+std::string format_token_ids_for_hash(const std::vector<std::vector<int32_t>>& lanes) {
+    std::string out;
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+        if (i != 0u) out.push_back('\n');
+        const auto& ids = lanes[i];
+        for (std::size_t j = 0; j < ids.size(); ++j) {
+            if (j != 0u) out.push_back(',');
+            out += std::to_string(ids[j]);
+        }
+    }
+    return out;
+}
+
+std::string hash_token_ids_sha256(const std::vector<std::vector<int32_t>>& lanes) {
+    const std::string encoded = format_token_ids_for_hash(lanes);
+    return sha256_hex(encoded.data(), encoded.size());
 }
 
 void print_suite_usage(FILE* out) {
@@ -916,17 +1455,44 @@ void print_suite_usage(FILE* out) {
         "  --spec PATH                  JSON manifest file path (or - for stdin)\n"
         "  --case SPEC                  inline case as JSON object or kind:k=v,... (repeatable)\n"
         "  --json-out PATH              write structured JSON report to PATH (default stdout; - for stdout)\n"
-        "  --device LIST                comma separated GPU index (default 0)\n"
-        "  --tensor-parallel N          tensor parallel degree (single-GPU suite supports 1, default 1)\n"
-        "  --expert-parallel N          expert parallel degree (single-GPU suite supports 1, default 1)\n"
-        "  --backbone-tp N              single-GPU backbone TP degree 0 | 1 (default 0 = auto)\n"
+        "  --device LIST                comma separated GPUs, one per TP * EP rank (default 0; e.g. --device 0,1)\n"
+        "  --tensor-parallel N          tensor parallel degree 1 | 2 | 4 (default 1)\n"
+        "  --expert-parallel N          expert parallel degree 1 | 2 | 4 (default 1)\n"
+        "  --backbone-tp N              backbone TP degree within EP stage 0 | 1 | 2 (default 0 = auto)\n"
         "  --arena-gib N                VRAM arena limit in GiB or auto (default auto = free VRAM minus 0.8 GiB)\n"
         "  --page-tokens N              default KV page size in tokens (default 16)\n"
         "  --kv-cache-dtype SPEC        default KV cache dtype: bf16|fp8|rotg4[:FORMAT] (default bf16)\n"
         "  --rope-factor FACTOR         default RoPE scaling: auto | 1 | 2 | 4 (default auto)\n"
+        "  --prefill-chunk N            default prefill chunk size (default 0 = auto)\n"
+        "  --max-seq-len N              default max sequence length for serve cases (default 0 = auto)\n"
+        "  --max-num-batched-tokens N   default max batched tokens for serve cases (default 2048)\n"
+        "  --max-concurrent-requests N  default max concurrent requests for serve cases (default 0 = auto)\n"
+        "  --prefill-decode-interval N  prefill chunks per decode step for serve cases (default 1)\n"
+        "  --prefix-cache 0|1           default prefix cache enable for serve cases (default 1)\n"
+        "  --ple-dir PATH               optional PLE table directory override\n"
         "  --tokens-file PATH           default PSKLDTOK corpus file for cases\n"
         "  --tokens-offset N            default corpus offset (default 0)\n"
         "  --decode-backend TYPE        default decode backend: hip (default hip)\n"
+        "  --mtp                        preload MTP drafter weights for single-load serve cases\n"
+        "  --mtp-dir PATH               external MTP drafter weights directory\n"
+        "  --mtp-drafts N               default MTP draft token count (default 0 = model default)\n"
+        "  --mtp-window N               default MTP drafter attention window (default 4096)\n"
+        "  --mtp-sink N                 default MTP drafter sink tokens (default 64)\n"
+        "  --ngram                      enable online n-gram speculation by default\n"
+        "  --no-ngram                   disable online n-gram speculation by default\n"
+        "  --ngram-drafts N             default online n-gram draft count (default 15)\n"
+        "  --ngram-min-match N          default online n-gram minimum match length (default 0 = auto)\n"
+        "  --ngram-max-match N          default online n-gram maximum match length (default 32)\n"
+        "  --dflash2-model-dir PATH     default DFlash2 drafter model directory\n"
+        "  --dflash2-drafts N           default DFlash2 draft token count (default 7)\n"
+        "  --dflash2-adaptive           enable DFlash2 adaptive K by default\n"
+        "  --dflash2-max-sessions N     default max DFlash2 concurrent sessions (default 0 = auto)\n"
+        "  --engram-dir PATH            Hy4-Flash Engram directory\n"
+        "  --placement PATH             Hy4-Flash multi-GPU expert placement JSON\n"
+        "  --dfly-dir PATH              Hy4-Flash DFly2 drafter model directory\n"
+        "  --dfly-drafts N              default Hy4-Flash DFly2 draft count 2..5 (default 0 = default 4)\n"
+        "  --dfly-adaptive              enable Hy4-Flash DFly2 adaptive K by default\n"
+        "  --kv-pool-tokens N           Hy4-Flash paged KV pool token capacity (default 0 = auto)\n"
         "  --moe-cpu                    use AVX2 cold experts (single GPU, EXL3)\n"
         "  --moe-host-experts N         routed experts per layer kept in host memory (default 0)\n"
         "  --moe-cache-swap-budget N    expert cache swap budget (default 96)\n"
@@ -1089,6 +1655,54 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
             }
             opts.rope_factor = raw;
             opts.cli_set.rope_factor = true;
+        } else if (key == "--prefill-chunk") {
+            std::string raw;
+            if (!need_value(raw) || !parse_int_strict(raw, opts.prefill_chunk) || opts.prefill_chunk < 0) {
+                if (error.empty()) error = "invalid --prefill-chunk";
+                return false;
+            }
+            opts.cli_set.prefill_chunk = true;
+        } else if (key == "--max-seq-len") {
+            std::string raw;
+            if (!need_value(raw) || !parse_int_strict(raw, opts.max_seq_len) || opts.max_seq_len < 0) {
+                if (error.empty()) error = "invalid --max-seq-len";
+                return false;
+            }
+            opts.cli_set.max_seq_len = true;
+        } else if (key == "--max-num-batched-tokens") {
+            std::string raw;
+            if (!need_value(raw) || !parse_int_strict(raw, opts.max_num_batched_tokens) ||
+                opts.max_num_batched_tokens < 1) {
+                if (error.empty()) error = "invalid --max-num-batched-tokens";
+                return false;
+            }
+            opts.cli_set.max_num_batched_tokens = true;
+        } else if (key == "--max-concurrent-requests") {
+            std::string raw;
+            if (!need_value(raw) || !parse_int_strict(raw, opts.max_concurrent_requests) ||
+                opts.max_concurrent_requests < 0 || opts.max_concurrent_requests > 64) {
+                if (error.empty()) error = "invalid --max-concurrent-requests (expected 0..64)";
+                return false;
+            }
+            opts.cli_set.max_concurrent_requests = true;
+        } else if (key == "--prefill-decode-interval") {
+            std::string raw;
+            if (!need_value(raw) || !parse_int_strict(raw, opts.prefill_decode_interval) ||
+                opts.prefill_decode_interval < 0) {
+                if (error.empty()) error = "invalid --prefill-decode-interval";
+                return false;
+            }
+            opts.cli_set.prefill_decode_interval = true;
+        } else if (key == "--prefix-cache") {
+            std::string raw;
+            if (!need_value(raw) || !parse_bool_strict(raw, opts.prefix_cache)) {
+                if (error.empty()) error = "invalid --prefix-cache (expected 0 or 1)";
+                return false;
+            }
+            opts.cli_set.prefix_cache = true;
+        } else if (key == "--ple-dir") {
+            if (!need_value(opts.ple_dir)) return false;
+            opts.cli_set.ple_dir = true;
         } else if (key == "--tokens-file") {
             if (!need_value(opts.tokens_file)) return false;
             opts.cli_set.tokens_file = true;
@@ -1107,6 +1721,134 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
                 return false;
             }
             opts.cli_set.decode_backend = true;
+        } else if (key == "--mtp") {
+            if (has_value) {
+                if (!parse_bool_strict(value, opts.mtp)) {
+                    error = "invalid --mtp";
+                    return false;
+                }
+            } else {
+                opts.mtp = true;
+            }
+            opts.cli_set.mtp = true;
+        } else if (key == "--mtp-dir") {
+            if (!need_value(opts.mtp_dir)) return false;
+            opts.cli_set.mtp_dir = true;
+        } else if (key == "--mtp-drafts") {
+            std::string raw;
+            if (!need_value(raw) || !parse_int_strict(raw, opts.mtp_drafts) ||
+                opts.mtp_drafts < 0 || opts.mtp_drafts > 16) {
+                if (error.empty()) error = "invalid --mtp-drafts (expected 0..16)";
+                return false;
+            }
+            opts.cli_set.mtp_drafts = true;
+        } else if (key == "--mtp-window") {
+            std::string raw;
+            if (!need_value(raw) || !parse_int_strict(raw, opts.mtp_window) || opts.mtp_window < 0) {
+                if (error.empty()) error = "invalid --mtp-window";
+                return false;
+            }
+            opts.cli_set.mtp_window = true;
+        } else if (key == "--mtp-sink") {
+            std::string raw;
+            if (!need_value(raw) || !parse_int_strict(raw, opts.mtp_sink) || opts.mtp_sink < 0) {
+                if (error.empty()) error = "invalid --mtp-sink";
+                return false;
+            }
+            opts.cli_set.mtp_sink = true;
+        } else if (key == "--ngram") {
+            opts.ngram = true;
+            opts.cli_set.ngram = true;
+        } else if (key == "--no-ngram") {
+            opts.ngram = false;
+            opts.cli_set.ngram = true;
+        } else if (key == "--ngram-drafts") {
+            std::string raw;
+            if (!need_value(raw) || !parse_int_strict(raw, opts.ngram_drafts) ||
+                opts.ngram_drafts < 1 || opts.ngram_drafts > 32) {
+                if (error.empty()) error = "invalid --ngram-drafts";
+                return false;
+            }
+            opts.cli_set.ngram_drafts = true;
+        } else if (key == "--ngram-min-match") {
+            std::string raw;
+            if (!need_value(raw) || !parse_int_strict(raw, opts.ngram_min_match) ||
+                opts.ngram_min_match < 0) {
+                if (error.empty()) error = "invalid --ngram-min-match";
+                return false;
+            }
+            opts.cli_set.ngram_min_match = true;
+        } else if (key == "--ngram-max-match") {
+            std::string raw;
+            if (!need_value(raw) || !parse_int_strict(raw, opts.ngram_max_match) ||
+                opts.ngram_max_match < 1) {
+                if (error.empty()) error = "invalid --ngram-max-match";
+                return false;
+            }
+            opts.cli_set.ngram_max_match = true;
+        } else if (key == "--dflash2-model-dir") {
+            if (!need_value(opts.dflash2_model_dir)) return false;
+            opts.cli_set.dflash2_model_dir = true;
+        } else if (key == "--dflash2-drafts") {
+            std::string raw;
+            if (!need_value(raw) || !parse_int_strict(raw, opts.dflash2_drafts) ||
+                opts.dflash2_drafts < 1 || opts.dflash2_drafts > 15) {
+                if (error.empty()) error = "invalid --dflash2-drafts (expected 1..15)";
+                return false;
+            }
+            opts.cli_set.dflash2_drafts = true;
+        } else if (key == "--dflash2-adaptive") {
+            if (has_value) {
+                if (!parse_bool_strict(value, opts.dflash2_adaptive)) {
+                    error = "invalid --dflash2-adaptive";
+                    return false;
+                }
+            } else {
+                opts.dflash2_adaptive = true;
+            }
+            opts.cli_set.dflash2_adaptive = true;
+        } else if (key == "--dflash2-max-sessions") {
+            std::string raw;
+            if (!need_value(raw) || !parse_int_strict(raw, opts.dflash2_max_sessions) ||
+                opts.dflash2_max_sessions < 0) {
+                if (error.empty()) error = "invalid --dflash2-max-sessions";
+                return false;
+            }
+            opts.cli_set.dflash2_max_sessions = true;
+        } else if (key == "--engram-dir") {
+            if (!need_value(opts.engram_dir)) return false;
+            opts.cli_set.engram_dir = true;
+        } else if (key == "--placement") {
+            if (!need_value(opts.placement)) return false;
+            opts.cli_set.placement = true;
+        } else if (key == "--dfly-dir") {
+            if (!need_value(opts.dfly_dir)) return false;
+            opts.cli_set.dfly_dir = true;
+        } else if (key == "--dfly-drafts") {
+            std::string raw;
+            if (!need_value(raw) || !parse_int_strict(raw, opts.dfly_drafts) ||
+                (opts.dfly_drafts != 0 && (opts.dfly_drafts < 2 || opts.dfly_drafts > 5))) {
+                if (error.empty()) error = "invalid --dfly-drafts (expected 0 or 2..5)";
+                return false;
+            }
+            opts.cli_set.dfly_drafts = true;
+        } else if (key == "--dfly-adaptive") {
+            if (has_value) {
+                if (!parse_bool_strict(value, opts.dfly_adaptive)) {
+                    error = "invalid --dfly-adaptive";
+                    return false;
+                }
+            } else {
+                opts.dfly_adaptive = true;
+            }
+            opts.cli_set.dfly_adaptive = true;
+        } else if (key == "--kv-pool-tokens") {
+            std::string raw;
+            if (!need_value(raw) || !parse_u64_strict(raw, opts.kv_pool_tokens)) {
+                if (error.empty()) error = "invalid --kv-pool-tokens";
+                return false;
+            }
+            opts.cli_set.kv_pool_tokens = true;
         } else if (key == "--loop-adapter") {
             if (!need_value(opts.loop_adapter)) return false;
             opts.cli_set.loop_adapter = true;
@@ -1195,7 +1937,16 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
         "model_dir", "device", "devices",
         "tensor_parallel", "tp", "expert_parallel", "ep", "backbone_tp",
         "arena_gib", "page_tokens", "kv_cache_dtype", "rope_factor",
+        "prefill_chunk", "max_seq_len", "max_num_batched_tokens",
+        "max_concurrent_requests", "prefill_decode_interval", "prefix_cache",
+        "ple_dir",
         "tokens_file", "token_file", "tokens_offset", "decode_backend",
+        "mtp", "mtp_dir", "mtp_drafts", "mtp_window", "mtp_sink",
+        "ngram", "ngram_drafts", "ngram_min_match", "ngram_max_match",
+        "dflash2_model_dir", "dflash2_dir", "dflash2_drafts",
+        "dflash2_adaptive", "dflash2_max_sessions",
+        "engram_dir", "placement", "dfly_dir", "dfly_drafts", "dfly_adaptive",
+        "kv_pool_tokens",
         "loop_adapter", "loop_depth", "loop_gate", "loop_cd_alpha",
         "cases"
     };
@@ -1209,7 +1960,8 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
     if (!check_alias_conflict(doc, "device", "devices", "spec", error) ||
         !check_alias_conflict(doc, "tensor_parallel", "tp", "spec", error) ||
         !check_alias_conflict(doc, "expert_parallel", "ep", "spec", error) ||
-        !check_alias_conflict(doc, "tokens_file", "token_file", "spec", error)) {
+        !check_alias_conflict(doc, "tokens_file", "token_file", "spec", error) ||
+        !check_alias_conflict(doc, "dflash2_model_dir", "dflash2_dir", "spec", error)) {
         return false;
     }
 
@@ -1310,6 +2062,61 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
         }
         if (!opts.cli_set.rope_factor) opts.rope_factor = rf;
     }
+    if (doc.contains("prefill_chunk")) {
+        int v = 0;
+        if (!json_get_int(doc["prefill_chunk"], v) || v < 0) {
+            error = "spec: invalid 'prefill_chunk'";
+            return false;
+        }
+        if (!opts.cli_set.prefill_chunk) opts.prefill_chunk = v;
+    }
+    if (doc.contains("max_seq_len")) {
+        int v = 0;
+        if (!json_get_int(doc["max_seq_len"], v) || v < 0) {
+            error = "spec: invalid 'max_seq_len'";
+            return false;
+        }
+        if (!opts.cli_set.max_seq_len) opts.max_seq_len = v;
+    }
+    if (doc.contains("max_num_batched_tokens")) {
+        int v = 0;
+        if (!json_get_int(doc["max_num_batched_tokens"], v) || v < 1) {
+            error = "spec: invalid 'max_num_batched_tokens'";
+            return false;
+        }
+        if (!opts.cli_set.max_num_batched_tokens) opts.max_num_batched_tokens = v;
+    }
+    if (doc.contains("max_concurrent_requests")) {
+        int v = 0;
+        if (!json_get_int(doc["max_concurrent_requests"], v) || v < 0 || v > 64) {
+            error = "spec: invalid 'max_concurrent_requests'";
+            return false;
+        }
+        if (!opts.cli_set.max_concurrent_requests) opts.max_concurrent_requests = v;
+    }
+    if (doc.contains("prefill_decode_interval")) {
+        int v = 0;
+        if (!json_get_int(doc["prefill_decode_interval"], v) || v < 0) {
+            error = "spec: invalid 'prefill_decode_interval'";
+            return false;
+        }
+        if (!opts.cli_set.prefill_decode_interval) opts.prefill_decode_interval = v;
+    }
+    if (doc.contains("prefix_cache")) {
+        bool b = false;
+        if (!json_get_bool(doc["prefix_cache"], b)) {
+            error = "spec: invalid 'prefix_cache'";
+            return false;
+        }
+        if (!opts.cli_set.prefix_cache) opts.prefix_cache = b;
+    }
+    if (doc.contains("ple_dir")) {
+        if (!doc["ple_dir"].is_string()) {
+            error = "spec: 'ple_dir' must be a string";
+            return false;
+        }
+        if (!opts.cli_set.ple_dir) opts.ple_dir = doc["ple_dir"].get<std::string>();
+    }
     const char* tf_key = doc.contains("tokens_file") ? "tokens_file"
                        : (doc.contains("token_file") ? "token_file" : nullptr);
     if (tf_key != nullptr) {
@@ -1336,6 +2143,155 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
             return false;
         }
         if (!opts.cli_set.decode_backend) opts.decode_backend = backend;
+    }
+    if (doc.contains("mtp")) {
+        bool b = false;
+        if (!json_get_bool(doc["mtp"], b)) {
+            error = "spec: invalid 'mtp'";
+            return false;
+        }
+        if (!opts.cli_set.mtp) opts.mtp = b;
+    }
+    if (doc.contains("mtp_dir")) {
+        if (!doc["mtp_dir"].is_string()) {
+            error = "spec: 'mtp_dir' must be a string";
+            return false;
+        }
+        if (!opts.cli_set.mtp_dir) opts.mtp_dir = doc["mtp_dir"].get<std::string>();
+    }
+    if (doc.contains("mtp_drafts")) {
+        int v = 0;
+        if (!json_get_int(doc["mtp_drafts"], v) || v < 0 || v > 16) {
+            error = "spec: invalid 'mtp_drafts'";
+            return false;
+        }
+        if (!opts.cli_set.mtp_drafts) opts.mtp_drafts = v;
+    }
+    if (doc.contains("mtp_window")) {
+        int v = 0;
+        if (!json_get_int(doc["mtp_window"], v) || v < 0) {
+            error = "spec: invalid 'mtp_window'";
+            return false;
+        }
+        if (!opts.cli_set.mtp_window) opts.mtp_window = v;
+    }
+    if (doc.contains("mtp_sink")) {
+        int v = 0;
+        if (!json_get_int(doc["mtp_sink"], v) || v < 0) {
+            error = "spec: invalid 'mtp_sink'";
+            return false;
+        }
+        if (!opts.cli_set.mtp_sink) opts.mtp_sink = v;
+    }
+    if (doc.contains("ngram")) {
+        bool b = false;
+        if (!json_get_bool(doc["ngram"], b)) {
+            error = "spec: invalid 'ngram'";
+            return false;
+        }
+        if (!opts.cli_set.ngram) opts.ngram = b;
+    }
+    if (doc.contains("ngram_drafts")) {
+        int v = 0;
+        if (!json_get_int(doc["ngram_drafts"], v) || v < 1 || v > 32) {
+            error = "spec: invalid 'ngram_drafts'";
+            return false;
+        }
+        if (!opts.cli_set.ngram_drafts) opts.ngram_drafts = v;
+    }
+    if (doc.contains("ngram_min_match")) {
+        int v = 0;
+        if (!json_get_int(doc["ngram_min_match"], v) || v < 0) {
+            error = "spec: invalid 'ngram_min_match'";
+            return false;
+        }
+        if (!opts.cli_set.ngram_min_match) opts.ngram_min_match = v;
+    }
+    if (doc.contains("ngram_max_match")) {
+        int v = 0;
+        if (!json_get_int(doc["ngram_max_match"], v) || v < 1) {
+            error = "spec: invalid 'ngram_max_match'";
+            return false;
+        }
+        if (!opts.cli_set.ngram_max_match) opts.ngram_max_match = v;
+    }
+    const char* df2_key = doc.contains("dflash2_model_dir") ? "dflash2_model_dir"
+                        : (doc.contains("dflash2_dir") ? "dflash2_dir" : nullptr);
+    if (df2_key != nullptr) {
+        if (!doc[df2_key].is_string()) {
+            error = std::string("spec: '") + df2_key + "' must be a string";
+            return false;
+        }
+        if (!opts.cli_set.dflash2_model_dir) opts.dflash2_model_dir = doc[df2_key].get<std::string>();
+    }
+    if (doc.contains("dflash2_drafts")) {
+        int v = 0;
+        if (!json_get_int(doc["dflash2_drafts"], v) || v < 1 || v > 15) {
+            error = "spec: invalid 'dflash2_drafts'";
+            return false;
+        }
+        if (!opts.cli_set.dflash2_drafts) opts.dflash2_drafts = v;
+    }
+    if (doc.contains("dflash2_adaptive")) {
+        bool b = false;
+        if (!json_get_bool(doc["dflash2_adaptive"], b)) {
+            error = "spec: invalid 'dflash2_adaptive'";
+            return false;
+        }
+        if (!opts.cli_set.dflash2_adaptive) opts.dflash2_adaptive = b;
+    }
+    if (doc.contains("dflash2_max_sessions")) {
+        int v = 0;
+        if (!json_get_int(doc["dflash2_max_sessions"], v) || v < 0) {
+            error = "spec: invalid 'dflash2_max_sessions'";
+            return false;
+        }
+        if (!opts.cli_set.dflash2_max_sessions) opts.dflash2_max_sessions = v;
+    }
+    if (doc.contains("engram_dir")) {
+        if (!doc["engram_dir"].is_string()) {
+            error = "spec: 'engram_dir' must be a string";
+            return false;
+        }
+        if (!opts.cli_set.engram_dir) opts.engram_dir = doc["engram_dir"].get<std::string>();
+    }
+    if (doc.contains("placement")) {
+        if (!doc["placement"].is_string()) {
+            error = "spec: 'placement' must be a string";
+            return false;
+        }
+        if (!opts.cli_set.placement) opts.placement = doc["placement"].get<std::string>();
+    }
+    if (doc.contains("dfly_dir")) {
+        if (!doc["dfly_dir"].is_string()) {
+            error = "spec: 'dfly_dir' must be a string";
+            return false;
+        }
+        if (!opts.cli_set.dfly_dir) opts.dfly_dir = doc["dfly_dir"].get<std::string>();
+    }
+    if (doc.contains("dfly_drafts")) {
+        int v = 0;
+        if (!json_get_int(doc["dfly_drafts"], v) || (v != 0 && (v < 2 || v > 5))) {
+            error = "spec: invalid 'dfly_drafts'";
+            return false;
+        }
+        if (!opts.cli_set.dfly_drafts) opts.dfly_drafts = v;
+    }
+    if (doc.contains("dfly_adaptive")) {
+        bool b = false;
+        if (!json_get_bool(doc["dfly_adaptive"], b)) {
+            error = "spec: invalid 'dfly_adaptive'";
+            return false;
+        }
+        if (!opts.cli_set.dfly_adaptive) opts.dfly_adaptive = b;
+    }
+    if (doc.contains("kv_pool_tokens")) {
+        uint64_t v = 0;
+        if (!json_get_u64(doc["kv_pool_tokens"], v)) {
+            error = "spec: invalid 'kv_pool_tokens'";
+            return false;
+        }
+        if (!opts.cli_set.kv_pool_tokens) opts.kv_pool_tokens = v;
     }
     if (doc.contains("loop_adapter")) {
         if (!doc["loop_adapter"].is_string()) {
@@ -1407,18 +2363,29 @@ bool finalize_suite_options(SuiteOptions& opts, std::string& error) {
         error = "--model-dir (or spec model_dir) is required";
         return false;
     }
-    if (opts.tp != 1 || opts.ep != 1) {
-        error = "suite currently supports single-GPU (--tensor-parallel 1 --expert-parallel 1)";
+    const int world_size = opts.tp * opts.ep;
+    if (world_size < 1 || world_size > 4) {
+        error = "tensor_parallel * expert_parallel must be between 1 and 4";
         return false;
     }
-    if (opts.backbone_tp > 1) {
-        error = "single-GPU suite requires --backbone-tp 0 or 1";
+    if (opts.ep == 1 && opts.backbone_tp > 1) {
+        error = "--backbone-tp > 1 requires --expert-parallel > 1";
         return false;
     }
-    if (opts.devices.size() != 1u) {
-        error = "--device expects 1 entry for single-GPU suite, got " +
+    if (opts.devices.size() != static_cast<std::size_t>(world_size)) {
+        error = "--device expects " + std::to_string(world_size) +
+                " entries for tp=" + std::to_string(opts.tp) +
+                " ep=" + std::to_string(opts.ep) + ", got " +
                 std::to_string(opts.devices.size());
         return false;
+    }
+    {
+        std::vector<int> sorted = opts.devices;
+        std::sort(sorted.begin(), sorted.end());
+        if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) {
+            error = "--device entries must be unique";
+            return false;
+        }
     }
     if (opts.loop_depth > 1 && opts.loop_adapter.empty()) {
         error = "--loop-depth > 1 requires --loop-adapter";
@@ -1431,14 +2398,22 @@ bool finalize_suite_options(SuiteOptions& opts, std::string& error) {
         error = "suite requires at least one case via --spec or --case";
         return false;
     }
-    for (auto& c : opts.cases) {
+
+    bool any_dfly2 = false;
+    bool any_qwen_spec = false;
+    bool any_non_serve = false;
+    for (std::size_t i = 0; i < opts.cases.size(); ++i) {
+        auto& c = opts.cases[i];
+        const std::string ctx = "case[" + std::to_string(i) + "]";
         switch (c.kind) {
             case SuiteCaseKind::Pp:
+                any_non_serve = true;
                 c.pp.model_dir = opts.model_dir;
                 c.pp.devices = opts.devices;
                 c.pp.tp = opts.tp;
                 break;
             case SuiteCaseKind::Tg:
+                any_non_serve = true;
                 c.tg.model_dir = opts.model_dir;
                 c.tg.devices = opts.devices;
                 c.tg.tp = opts.tp;
@@ -1446,18 +2421,101 @@ bool finalize_suite_options(SuiteOptions& opts, std::string& error) {
                 c.tg.backbone_tp = opts.backbone_tp;
                 break;
             case SuiteCaseKind::Batch:
+                any_non_serve = true;
                 c.batch.model_dir = opts.model_dir;
                 c.batch.devices = opts.devices;
                 c.batch.tp = opts.tp;
                 break;
             case SuiteCaseKind::Quality:
+                any_non_serve = true;
                 c.quality.model_dir = opts.model_dir;
                 c.quality.devices = opts.devices;
                 c.quality.tp = opts.tp;
                 c.quality.ep = opts.ep;
                 c.quality.backbone_tp = opts.backbone_tp;
                 break;
+            case SuiteCaseKind::Serve:
+                if (c.serve.mode == ServeMode::DFlash2) {
+                    any_qwen_spec = true;
+                    if (c.serve.dflash2_model_dir.empty()) {
+                        error = ctx + " (serve): mode=dflash2 requires dflash2_model_dir";
+                        return false;
+                    }
+                } else if (c.serve.mode == ServeMode::Mtp) {
+                    any_qwen_spec = true;
+                } else if (c.serve.mode == ServeMode::DFly2) {
+                    any_dfly2 = true;
+                    if (c.serve.dfly_dir.empty()) {
+                        error = ctx + " (serve): mode=dfly2 requires dfly_dir";
+                        return false;
+                    }
+                    for (int conc : c.serve.concurrencies) {
+                        if (conc > 32) {
+                            error = ctx + " (serve): mode=dfly2 supports concurrency <= 32";
+                            return false;
+                        }
+                    }
+                }
+                break;
         }
+    }
+    if (any_dfly2 && (any_qwen_spec || any_non_serve)) {
+        error = "mode=dfly2 cannot be mixed with pp/tg/batch/quality/mtp/dflash2 cases in one suite";
+        return false;
+    }
+
+    if (world_size > 1 && !any_dfly2 && opts.engram_dir.empty()) {
+        std::string ref_kv;
+        int ref_page = 0;
+        std::string ref_rope;
+        auto check_shared_kv = [&](const std::string& kv, int page, const std::string& rope,
+                                   std::size_t idx) -> bool {
+            if (ref_kv.empty()) {
+                ref_kv = kv;
+                ref_page = page;
+                ref_rope = rope;
+                return true;
+            }
+            if (kv != ref_kv || page != ref_page || rope != ref_rope) {
+                error = "case[" + std::to_string(idx) +
+                        "]: multi-GPU single-load suite requires identical kv_cache_dtype, "
+                        "page_tokens, and rope_factor across all cases";
+                return false;
+            }
+            return true;
+        };
+        for (std::size_t i = 0; i < opts.cases.size(); ++i) {
+            const auto& c = opts.cases[i];
+            switch (c.kind) {
+                case SuiteCaseKind::Pp:
+                    if (!check_shared_kv(c.pp.kv_cache_dtype, c.pp.page_tokens, c.pp.rope_factor, i))
+                        return false;
+                    break;
+                case SuiteCaseKind::Tg:
+                    if (!check_shared_kv(c.tg.kv_cache_dtype, c.tg.page_tokens, c.tg.rope_factor, i))
+                        return false;
+                    break;
+                case SuiteCaseKind::Batch:
+                    if (!check_shared_kv(c.batch.kv_cache_dtype, c.batch.page_tokens,
+                                         c.batch.rope_factor, i))
+                        return false;
+                    break;
+                case SuiteCaseKind::Quality:
+                    if (!check_shared_kv(c.quality.kv_cache_dtype, c.quality.page_tokens,
+                                         c.quality.rope_factor, i))
+                        return false;
+                    break;
+                case SuiteCaseKind::Serve:
+                    if (!check_shared_kv(c.serve.kv_cache_dtype, c.serve.page_tokens,
+                                         c.serve.rope_factor, i))
+                        return false;
+                    break;
+            }
+        }
+    }
+
+    if (!opts.ple_dir.empty()) {
+        opts.env_overrides.emplace_back("SHELF_PLE_DIR", opts.ple_dir);
     }
     return true;
 }
@@ -1469,6 +2527,8 @@ std::string serialize_suite_report_json(const SuiteReport& report) {
     root["devices"] = report.devices;
     root["tp"] = report.tp;
     root["ep"] = report.ep;
+    root["backbone_tp"] = report.backbone_tp;
+    root["model_loads"] = report.model_loads;
     root["model_load_ms"] = report.model_load_ms;
     root["total_wall_ms"] = report.total_wall_ms;
     root["weight_arena_used_bytes"] = report.weight_arena_used_bytes;
@@ -1586,6 +2646,80 @@ std::string serialize_suite_report_json(const SuiteReport& report) {
                 m["top5_overlap"] = r.top5_overlap;
                 m["logit_max_abs_delta"] = r.logit_max_abs_delta;
             }
+        } else if (c.kind == SuiteCaseKind::Serve) {
+            const auto& r = c.serve;
+            m["mode"] = serve_mode_name(r.mode);
+            m["kv_cache_dtype"] = r.kv_cache_dtype;
+            m["prompt_tokens"] = r.prompt_tokens;
+            m["max_new_tokens"] = r.max_new_tokens;
+            m["prefix_cache"] = r.prefix_cache;
+            m["ignore_eos"] = r.ignore_eos;
+            m["min_tok_s_per_user"] = r.min_tok_s_per_user;
+            if (r.mode == ServeMode::Mtp) {
+                m["mtp_drafts"] = r.mtp_drafts;
+                m["ngram"] = r.ngram;
+            } else if (r.mode == ServeMode::DFlash2) {
+                m["dflash2_drafts"] = r.dflash2_drafts;
+                m["dflash2_adaptive"] = r.dflash2_adaptive;
+            } else if (r.mode == ServeMode::DFly2) {
+                m["dfly_drafts"] = r.dfly_drafts;
+                m["dfly_adaptive"] = r.dfly_adaptive;
+            }
+            json runs_arr = json::array();
+            for (const auto& run : r.runs) {
+                json robj = json::object();
+                robj["concurrency"] = run.concurrency;
+                robj["skipped"] = run.skipped;
+                if (run.skipped) {
+                    robj["skip_reason"] = run.skip_reason;
+                } else {
+                    robj["requests"] = run.requests;
+                    robj["prompt_tokens_total"] = run.prompt_tokens_total;
+                    robj["generated_tokens_total"] = run.generated_tokens_total;
+                    robj["early_eos_count"] = run.early_eos_count;
+                    robj["wall_ms"] = run.wall_ms;
+                    robj["decode_tok_s_total"] = run.decode_tok_s_total;
+                    robj["decode_tok_s_per_user"] = run.decode_tok_s_per_user;
+                    robj["prefill_tok_s"] = run.prefill_tok_s;
+                    robj["ttft_p50_ms"] = run.ttft_p50_ms;
+                    robj["ttft_max_ms"] = run.ttft_max_ms;
+                    robj["vram_peak_gib"] = run.vram_peak_gib;
+                    robj["vram_after_gib"] = run.vram_after_gib;
+                    robj["kv_used_pages_after"] = run.kv_used_pages_after;
+                    robj["arena_used_bytes"] = run.arena_used_bytes;
+                    if (run.has_spec_stats) {
+                        robj["spec_rounds"] = run.spec_rounds;
+                        robj["spec_lane_rounds"] = run.spec_lane_rounds;
+                        robj["proposed_drafts"] = run.proposed_drafts;
+                        robj["accepted_drafts"] = run.accepted_drafts;
+                        robj["accept_rate"] = run.accept_rate;
+                        robj["mean_accepted"] = run.mean_accepted;
+                    }
+                    robj["output_token_ids_sha256"] = run.output_token_ids_sha256;
+                    robj["lane0_output_token_ids_sha256"] = run.lane0_output_token_ids_sha256;
+                    robj["generated_token_counts"] = run.generated_token_counts;
+                    if (!run.lane0_generated_ids.empty()) {
+                        robj["lane0_generated_ids"] = run.lane0_generated_ids;
+                    }
+                }
+                runs_arr.push_back(std::move(robj));
+            }
+            if (r.runs.size() == 1u && !r.runs[0].skipped) {
+                const auto& run = r.runs[0];
+                m["decode_tok_s_total"] = run.decode_tok_s_total;
+                m["decode_tok_s_per_user"] = run.decode_tok_s_per_user;
+                m["prefill_tok_s"] = run.prefill_tok_s;
+                m["ttft_p50_ms"] = run.ttft_p50_ms;
+                m["ttft_max_ms"] = run.ttft_max_ms;
+                m["vram_peak_gib"] = run.vram_peak_gib;
+                m["early_eos_count"] = run.early_eos_count;
+                m["output_token_ids_sha256"] = run.output_token_ids_sha256;
+                if (run.has_spec_stats) {
+                    m["accept_rate"] = run.accept_rate;
+                    m["mean_accepted"] = run.mean_accepted;
+                }
+            }
+            m["runs"] = std::move(runs_arr);
         }
         entry["metrics"] = std::move(m);
         arr.push_back(std::move(entry));

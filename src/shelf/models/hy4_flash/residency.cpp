@@ -2205,18 +2205,24 @@ void Residency::tp_broadcast_ids(int *ids, int rank, int rows, GraphCapture *cap
     all_barrier->arrive_and_wait();
     check(hipSetDevice(physical[rank]));
 }
-void Residency::shutdown() {
-    std::string errors;
-    auto collect = [&](hipError_t e) {
-        if (e != hipSuccess)
-            errors += std::string(hipGetErrorString(e)) + "\n";
-    };
+void Residency::clear_graphs(std::string &errors) {
     for (auto &plan : target_graphs)
         if (plan.tail || !plan.head_steps.empty() || !plan.tp_steps.empty() || plan.sync_host)
             plan.release(*this, errors);
     for (auto &plan : draft_graphs)
         if (plan.tail || !plan.head_steps.empty() || !plan.tp_steps.empty() || plan.sync_host)
             plan.release(*this, errors);
+    target_capture_failed = draft_capture_failed = false;
+    target_victim = draft_victim = 0;
+}
+
+void Residency::shutdown() {
+    std::string errors;
+    auto collect = [&](hipError_t e) {
+        if (e != hipSuccess)
+            errors += std::string(hipGetErrorString(e)) + "\n";
+    };
+    clear_graphs(errors);
     for (int r = 0; r < ranks; ++r) {
         if (local_expert[r]) {
             collect(hipSetDevice(physical[r]));

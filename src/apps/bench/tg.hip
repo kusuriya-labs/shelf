@@ -1296,6 +1296,25 @@ int run_tg_loaded(const TgOptions& opts,
     return 0;
 }
 
+int run_tg_loaded_tp(const TgOptions& opts,
+                     shelf::runtime::TpCoordinator& tp_coordinator,
+                     FILE* out,
+                     TgResult* result_out) {
+    PreparedTgPlan plan;
+    const int prep_rc = prepare_tg_plan(opts, plan);
+    if (prep_rc != 0) return prep_rc;
+    hipStream_t stream = tp_coordinator.rank(0).stream();
+    const auto tc = *shelf::models::rank_hybrid_config(tp_coordinator.rank(0).rank_model());
+    return run_tg_with_runtime(
+        opts, plan, tc,
+        tp_coordinator.rank(0).sequence_pool(),
+        tp_coordinator.rank(0).gdn_pool(),
+        tp_coordinator.rank(0).kv_pool(),
+        tp_coordinator.rank(0).executor(),
+        tp_coordinator.rank(0).arena(),
+        &tp_coordinator, stream, out, result_out);
+}
+
 }
 
 int run_tg(int argc, char** argv) {

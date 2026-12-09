@@ -66,7 +66,7 @@ shelf_gpu / shelf_core / shelf_io
 
 - `shelf-compute`: token ID の入出力のみを行う推論 engine
 - `shelf-server`: aiohttp による OpenAI 互換 serving product（後述）
-- `shelf-bench`: E2E benchmark（pp / tg）と kernel micro-benchmark
+- `shelf-bench`: モデルの事前充填・生成・品質・サービングの計測とカーネル単体の計測
 
 ## Namespace
 
@@ -231,10 +231,12 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   identity gate が担う（後述「Checkpoint識別」）。
   checkpoint の制約・rope profile・private target weight 名もここが持つ
   （`model_policy` / `private_target_weights`）
-- `shelf_engine` は `shelf-compute` の実行編成だけを持つ。`ComputeSession` は
+- `shelf_engine` は `shelf-compute` と `shelf-bench suite` のサービング実行を支える。`ComputeSession` は
   request lifecycle、resource budget、diagnostics を公開し、`SpeculationRunner` と
-  `ServeController` は MTP / DFlash2 のセッション制御を担う。アプリは engine の
-  public header だけを見て、family や `shelf::runtime::Executor` を直接扱わない
+  `ServeController` は MTP / DFlash2 のセッション制御を担う。単一 GPU のスイートではモデル・アリーナ・ストリームを呼び出し元が所有し、
+  借用セッションとコントローラーを破棄した後でアリーナを重みの末尾まで戻す。
+  TP / EP では各ランクの実行領域と重みを保持し、要求バッチャーとプレフィックスキャッシュを
+  ケースごとに生成する。後始末ではランクを同期し、要求状態とグラフを解放してからアリーナを戻す。
 
 `shelf_kernels_correctness` は `shelf_runtime` に link する一方、
 `shelf_runtime` は `shelf_core` / `shelf_gpu` / `shelf_kernels_fused` だけを使う。

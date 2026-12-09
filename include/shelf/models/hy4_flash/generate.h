@@ -23,6 +23,7 @@ struct Hy4DflyStats {
     size_t accepted = 0;
     size_t k_switches = 0;
     double acc_ema = 0;
+    size_t proposed = 0;
 };
 struct Hy4DflyAdaptiveController {
     int current_k = default_draft_tokens;

@@ -7,7 +7,7 @@ E2E:
   pp                 prefill benchmark
   tg                 decode / token-generation benchmark
   batch              continuous-batching / prefix-cache benchmark
-  suite              single-load multi-case benchmark suite (pp / tg / batch / quality)
+  suite              single-load multi-case benchmark suite (pp / tg / batch / quality / serve)
 
 Linear:
   activation-quantize A8 activation quantization micro-benchmark
@@ -257,7 +257,9 @@ byte order は同一ホスト内での比較を前提とする。
 
 ## suite
 
-単一 GPU 上へモデル重みを 1 回だけロードし、複数の `pp` / `tg` / `batch` / `quality` ケースを順次実行する。各ケースは単独サブコマンドと同一の実行経路を通り、ケースごとに Executor・KV プール・GDN/QSA 状態・HIP Graph キャッシュを作り直す。重みを保持したまま、KV キャッシュ形式（`bf16` / `fp8` / `rotg4:k5v4` / `rotg4:k4v4` 等）とコンテキスト長を切り替えられる。
+1 回のモデルロードで、単一 GPU およびマルチ GPU（TP / EP / Backbone-TP）上の複数ケース（`pp` / `tg` / `batch` / `quality` / `serve`）を連続実行し、単一の構造化 JSON を出力する。`serve` ケース（エイリアス `spec` / `concurrency`）では、同一のロード済みベースモデル上で非投機（`ar`）・MTP（`mtp`）・DFlash2（`dflash2`）・Hy4-Flash DFly2（`dfly2`）および同時接続数・文脈長スイープを再ロードなしで連続計測できる。各ケースで要求処理の状態を作り直す。Qwen の同時接続数スイープでは各測定の前後にプレフィックスキャッシュを空にし、測定後に全ランクの KV ページと要求スロットの解放を確認する。Hy4-Flash は各測定の終了時にセッションを破棄し、使用中の KV ページ数を確認する。
+
+単一 GPU では重み以降の VRAM アリーナをケースごとに巻き戻すため、KV キャッシュ形式（`bf16` / `fp8` / `rotg4:k5v4` / `rotg4:k4v4` 等）や文脈長を自由に切り替えられる。マルチ GPU（TP / EP）では 1 回のロードで共有 KV プールを構築するため、同一スイート内の全ケースで `kv_cache_dtype`・`page_tokens`・`rope_factor` を揃える。
 
 <!-- cli:bench-suite -->
 | option | 説明 |
@@ -266,17 +268,44 @@ byte order は同一ホスト内での比較を前提とする。
 | `--spec PATH` | JSON manifest file path (or - for stdin) |
 | `--case SPEC` | inline case as JSON object or kind:k=v,... (repeatable) |
 | `--json-out PATH` | write structured JSON report to PATH (default stdout; - for stdout) |
-| `--device LIST` | comma separated GPU index (default 0) |
-| `--tensor-parallel N` | tensor parallel degree (single-GPU suite supports 1, default 1) |
-| `--expert-parallel N` | expert parallel degree (single-GPU suite supports 1, default 1) |
-| `--backbone-tp N` | single-GPU backbone TP degree 0 \| 1 (default 0 = auto) |
+| `--device LIST` | comma separated GPUs, one per TP * EP rank (default 0; e.g. --device 0,1) |
+| `--tensor-parallel N` | tensor parallel degree 1 \| 2 \| 4 (default 1) |
+| `--expert-parallel N` | expert parallel degree 1 \| 2 \| 4 (default 1) |
+| `--backbone-tp N` | backbone TP degree within EP stage 0 \| 1 \| 2 (default 0 = auto) |
 | `--arena-gib N` | VRAM arena limit in GiB or auto (default auto = free VRAM minus 0.8 GiB) |
 | `--page-tokens N` | default KV page size in tokens (default 16) |
 | `--kv-cache-dtype SPEC` | default KV cache dtype: bf16\|fp8\|rotg4[:FORMAT] (default bf16) |
 | `--rope-factor FACTOR` | default RoPE scaling: auto \| 1 \| 2 \| 4 (default auto) |
+| `--prefill-chunk N` | default prefill chunk size (default 0 = auto) |
+| `--max-seq-len N` | default max sequence length for serve cases (default 0 = auto) |
+| `--max-num-batched-tokens N` | default max batched tokens for serve cases (default 2048) |
+| `--max-concurrent-requests N` | default max concurrent requests for serve cases (default 0 = auto) |
+| `--prefill-decode-interval N` | prefill chunks per decode step for serve cases (default 1) |
+| `--prefix-cache 0\|1` | default prefix cache enable for serve cases (default 1) |
+| `--ple-dir PATH` | optional PLE table directory override |
 | `--tokens-file PATH` | default PSKLDTOK corpus file for cases |
 | `--tokens-offset N` | default corpus offset (default 0) |
 | `--decode-backend TYPE` | default decode backend: hip (default hip) |
+| `--mtp` | preload MTP drafter weights for single-load serve cases |
+| `--mtp-dir PATH` | external MTP drafter weights directory |
+| `--mtp-drafts N` | default MTP draft token count (default 0 = model default) |
+| `--mtp-window N` | default MTP drafter attention window (default 4096) |
+| `--mtp-sink N` | default MTP drafter sink tokens (default 64) |
+| `--ngram` | enable online n-gram speculation by default |
+| `--no-ngram` | disable online n-gram speculation by default |
+| `--ngram-drafts N` | default online n-gram draft count (default 15) |
+| `--ngram-min-match N` | default online n-gram minimum match length (default 0 = auto) |
+| `--ngram-max-match N` | default online n-gram maximum match length (default 32) |
+| `--dflash2-model-dir PATH` | default DFlash2 drafter model directory |
+| `--dflash2-drafts N` | default DFlash2 draft token count (default 7) |
+| `--dflash2-adaptive` | enable DFlash2 adaptive K by default |
+| `--dflash2-max-sessions N` | default max DFlash2 concurrent sessions (default 0 = auto) |
+| `--engram-dir PATH` | Hy4-Flash Engram directory |
+| `--placement PATH` | Hy4-Flash multi-GPU expert placement JSON |
+| `--dfly-dir PATH` | Hy4-Flash DFly2 drafter model directory |
+| `--dfly-drafts N` | default Hy4-Flash DFly2 draft count 2..5 (default 0 = default 4) |
+| `--dfly-adaptive` | enable Hy4-Flash DFly2 adaptive K by default |
+| `--kv-pool-tokens N` | Hy4-Flash paged KV pool token capacity (default 0 = auto) |
 | `--moe-cpu` | use AVX2 cold experts (single GPU, EXL3) |
 | `--moe-host-experts N` | routed experts per layer kept in host memory (default 0) |
 | `--moe-cache-swap-budget N` | expert cache swap budget (default 96) |
@@ -303,25 +332,59 @@ byte order は同一ホスト内での比較を前提とする。
 
 `batch` の `wall_ms` と `step_tokens` には、共通プレフィックスを登録する最初の要求、`warmup` 件の生成なし要求、計測対象の要求がすべて含まれる。`wall_ms` は最後の要求の処理ループが終わるまでの経過時間である。先行ケースがあるとプロセス内の初期化コストが変わり得るため、単独起動と比較する場合は `batch` を最初のケースに置く。
 
+Qwen の PLE テーブルを別の場所から読むには `--ple-dir` または `SHELF_PLE_DIR` を指定する。環境変数が空ならモデルディレクトリを使う。指定したディレクトリに適合するテーブルがない場合は、ロード時にエラーを返す。
+
+複数 GPU の Qwen では全ケースで KV 形式、ページ長、RoPE 設定をそろえる。DFlash2 のチェックポイントはスイート内で共通とする。Hy4-Flash では可視 GPU を列挙順に指定し、DFly2 のチェックポイントを全ケースで共有する。
+
 ### JSON マニフェスト形式
 
-トップレベルには共通設定（`model_dir`, `device`, `arena_gib`, `page_tokens`, `kv_cache_dtype`, `rope_factor`, `tokens_file`, `tokens_offset`, `decode_backend`, `loop_adapter`, `loop_depth`, `loop_gate`, `loop_cd_alpha`）と `cases` 配列を記述する。各ケース要素は `kind`（`pp` / `tg` / `batch` / `quality`）、任意の `name`、および単独サブコマンドと同一仕様のオプションを持つ。
+トップレベルには共通設定（`model_dir`, `device`/`devices`, `tensor_parallel`/`tp`, `expert_parallel`/`ep`, `backbone_tp`, `arena_gib`, `page_tokens`, `kv_cache_dtype`, `rope_factor`, `prefill_chunk`, `max_seq_len`, `max_num_batched_tokens`, `max_concurrent_requests`, `prefill_decode_interval`, `prefix_cache`, `ple_dir`, `tokens_file`, `tokens_offset`, `decode_backend`, `mtp`, `mtp_dir`, `mtp_drafts`, `mtp_window`, `mtp_sink`, `ngram`, `ngram_drafts`, `ngram_min_match`, `ngram_max_match`, `dflash2_model_dir`, `dflash2_drafts`, `dflash2_adaptive`, `dflash2_max_sessions`, `engram_dir`, `placement`, `dfly_dir`, `dfly_drafts`, `dfly_adaptive`, `kv_pool_tokens`, `loop_adapter`, `loop_depth`, `loop_gate`, `loop_cd_alpha`）と `cases` 配列を記述する。各ケース要素は `kind`（または `type`: `pp` / `tg` / `batch` / `quality` / `serve` / `spec` / `concurrency`）、任意の `name`、およびケース固有のオプションを持つ。
 
-主なエイリアス:
+主なエイリアスと設定:
 - `pp`: `prompt_tokens` / `prompt_len`, `runs` / `repeats`, `tokens_file` / `token_file`, `prefill_chunk`, `ple_prefetch`, `warmup`, `kv_cache_dtype`
 - `tg`: `context` / `ctx`, `tokens` / `gen`, `tokens_file` / `token_file`, `prefill_chunk`, `warmup`, `mode`, `compute_logits`, `kv_cache_dtype`
 - `batch`: `prefix_tokens` / `ctx`, `suffix_tokens`, `max_new_tokens` / `gen`, `requests` / `concurrency` / `repeats`, `max_sched_tokens` / `prefill_chunk`, `same_suffix`, `warmup`, `kv_cache_dtype`
 - `quality`: `tokens_file` / `token_file`, `context` / `ctx`, `score_start_position` / `score_start`, `positions` / `gen`, `batch_size` / `concurrency`, `dump` / `dump_logits`, `compare` / `reference_logits`, `dump_prefill`, `prefill_chunk`, `kv_cache_dtype`
+- `serve`（エイリアス `spec` / `concurrency`）:
+  - `mode`: `ar` / `mtp` / `dflash2` / `dfly2`
+  - `concurrencies`（配列 `[1, 2, 4, 8, 16]`、CLI 短縮指定は `concurrencies=1+2+4`）または単一の `concurrency`
+  - `prompt_tokens` / `prompt_len`、`max_new_tokens` / `gen`、`prompt_file` / `input_ids_file`、`tokens_file` / `token_file`、`tokens_offset`、`unique_prompts`、`warmup`、`repeats` / `runs`
+  - `min_tok_s_per_user`: 既定は `0`。ゼロ以下で打切を無効にする。正の指定値未満になった時点で以降のより高い同時接続数を自動スキップする
+  - `temperature`, `top_p`, `top_k`, `seed`, `ignore_eos`, `prefix_cache`, `prefill_chunk`, `max_seq_len`, `max_num_batched_tokens`, `prefill_decode_interval`
+  - 方式別オプション: `mtp_drafts`, `mtp_window`, `mtp_sink`, `ngram`, `ngram_drafts`, `ngram_min_match`, `ngram_max_match`, `dflash2_model_dir`, `dflash2_drafts`, `dflash2_adaptive`, `dflash2_max_sessions`, `dfly_dir`, `dfly_drafts`, `dfly_adaptive`
+  - `vram_peak_gib` は、要求投入前と完了直後に各 GPU で測った VRAM 使用量の最大値。
+  - `decode_tok_s_per_user` は各要求について最初のトークンを除く生成数をデコード秒数で割った値の算術平均。複数回の測定では、この値で並べた中央の測定（偶数回なら上側）の各指標を返す。
+  - 出力メトリクス（`runs[]` 各要素）: `decode_tok_s_total`, `decode_tok_s_per_user`, `prefill_tok_s`, `ttft_p50_ms`, `ttft_max_ms`, `vram_peak_gib`, `vram_after_gib`, `kv_used_pages_after`, `early_eos_count`, `output_token_ids_sha256`, `lane0_output_token_ids_sha256`、および投機時の `spec_rounds`, `proposed_drafts`, `accepted_drafts`, `accept_rate`, `mean_accepted`
 
 ```bash
+# 単一 GPU: 既存 pp/tg/batch/quality と AR + MTP + DFlash2 を 1 ロード連続計測
 ./build/shelf-bench suite --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
+  --dflash2-model-dir models/Qwen4-35B-A3B-DFlash2 \
   --spec suite.json --json-out /tmp/suite_result.json
 
-# CLI の --case 指定（JSON オブジェクトまたは kind:k=v,... 形式）
+# マルチ GPU（TP=2）: AR + MTP を 1 ロード連続計測（CLI 短縮指定）
 ./build/shelf-bench suite --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
-  --case 'pp:prompt_len=2048,prefill_chunk=4096,runs=3,warmup=1' \
-  --case 'tg:ctx=128,gen=64,warmup=4,kv_cache_dtype=rotg4:k4v4' \
-  --json-out /tmp/suite_cli.json
+  --tensor-parallel 2 --device 0,1 --kv-cache-dtype rotg4:k4v4 \
+  --case 'serve:mode=ar,concurrencies=1+4,prompt_tokens=2048,gen=128,min_tok_s_per_user=10.0' \
+  --case 'serve:mode=mtp,concurrencies=1+4,prompt_tokens=2048,gen=128,mtp_drafts=2' \
+  --json-out /tmp/suite_tp2.json
+
+# 4 GPU（EP=4, Backbone-TP=2）: Qwen3.8-Flash-Next AR + MTP
+./build/shelf-bench suite --model-dir models/Qwen3.8-Flash-Next-EXL3-INT8-4bpw \
+  --expert-parallel 4 --backbone-tp 2 --device 0,1,2,3 --kv-cache-dtype rotg4:k4v4 \
+  --case 'serve:mode=ar,concurrencies=1+4,prompt_tokens=512,gen=64' \
+  --case 'serve:mode=mtp,concurrencies=1+4,prompt_tokens=512,gen=64,mtp_drafts=2' \
+  --json-out /tmp/suite_ep4.json
+
+# 4 GPU（TP=4, EP=1）: Hy4-Flash AR + DFly2
+./build/shelf-bench suite --model-dir models/Hy4-flash-EXL3-INT8-4bpw \
+  --engram-dir models/Hy4-flash-Engram-Ngram4 \
+  --dfly-dir models/Hy4-flash-DFly-EXL3-INT8-4bpw \
+  --placement /tmp/hy4_tp4_c4.json \
+  --tensor-parallel 4 --expert-parallel 1 --device 0,1,2,3 \
+  --case 'serve:mode=ar,concurrencies=1+4,prompt_tokens=512,gen=64' \
+  --case 'serve:mode=dfly2,concurrencies=1+4,prompt_tokens=512,gen=64,dfly_drafts=4' \
+  --json-out /tmp/suite_hy4.json
 ```
 
 ## activation-quantize

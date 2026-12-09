@@ -35,6 +35,7 @@ struct ComputeSession::Impl {
     std::optional<gpu::GpuMemoryManager> memory_;
 
     std::unique_ptr<models::TpGroup> tp_group_;
+    std::vector<std::size_t> parallel_case_marks_;
     runtime::TpCoordinator* tp_coordinator_ = nullptr;
     std::unique_ptr<runtime::PipelineParallelCoordinator> pp_coordinator_;
     std::unique_ptr<models::LoadedModel> pp_model_;
@@ -43,6 +44,7 @@ struct ComputeSession::Impl {
     hipStream_t stream_ = nullptr;
     gpu::GpuArena* arena_ = nullptr;
     std::unique_ptr<models::LoadedModel> model_;
+    const models::LoadedModel* borrowed_model_ = nullptr;
     runtime::LocalRuntime local_;
     std::unique_ptr<runtime::ContinuousBatcher> batcher_;
     std::optional<runtime::PrefixCache> prefix_cache_;
@@ -60,6 +62,7 @@ struct ComputeSession::Impl {
     runtime::Executor& executor() { return local_runtime().executor(); }
 
     const models::LoadedModel& model() const {
+        if (borrowed_model_ != nullptr) return *borrowed_model_;
         if (pp_model_ != nullptr) return *pp_model_;
         return tp_group_ != nullptr ? tp_group_->model() : *model_;
     }

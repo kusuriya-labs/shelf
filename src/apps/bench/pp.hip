@@ -1117,6 +1117,30 @@ int run_pp_loaded(const PpOptions& opts,
     return 0;
 }
 
+int run_pp_loaded_tp(const PpOptions& opts,
+                     shelf::runtime::TpCoordinator& tp_coordinator,
+                     FILE* out,
+                     PpResult* result_out) {
+    PreparedPpPlan plan;
+    const int prep_rc = prepare_pp_plan(opts, plan);
+    if (prep_rc != 0) return prep_rc;
+    hipStream_t stream = tp_coordinator.rank(0).stream();
+    const std::size_t vocab_size =
+        shelf::models::rank_hybrid_config(tp_coordinator.rank(0).rank_model())->vocab_size;
+    const auto* rank_model = shelf::models::as_model_tp_rank(tp_coordinator.rank(0).rank_model());
+    const auto* q4 = rank_model ? rank_model->qwen4exp_model() : nullptr;
+    const shelf::qwen_backbone::PleTable* ple_table =
+        (q4 != nullptr && q4->ple_table() != nullptr) ? q4->ple_table().get() : nullptr;
+    return run_pp_with_runtime(
+        opts, plan, vocab_size, ple_table,
+        tp_coordinator.rank(0).sequence_pool(),
+        tp_coordinator.rank(0).gdn_pool(),
+        tp_coordinator.rank(0).kv_pool(),
+        tp_coordinator.rank(0).executor(),
+        tp_coordinator.rank(0).arena(),
+        &tp_coordinator, stream, out, result_out);
+}
+
 }
 
 int run_pp(int argc, char** argv) {

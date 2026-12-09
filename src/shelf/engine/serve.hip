@@ -235,6 +235,8 @@ struct MtpServeContext {
     uint32_t prefill_chunks_since_decode = 0u;
     std::vector<uint32_t> free_slots;
     uint64_t rounds = 0u;
+    uint64_t lane_rounds = 0u;
+    uint64_t proposed_drafts = 0u;
     uint64_t accepted_drafts = 0u;
     uint64_t emitted_tokens = 0u;
     uint64_t verify_chunks = 0u;
@@ -1285,6 +1287,10 @@ struct ServeController::Impl {
         }
         const auto& result = stepped.value();
         mtp.rounds += 1u;
+        mtp.lane_rounds += static_cast<uint64_t>(slots.size());
+        if (result.total_rows > slots.size()) {
+            mtp.proposed_drafts += static_cast<uint64_t>(result.total_rows - slots.size());
+        }
         mtp.round_ms += result.round_ms;
         mtp.verify_chunks += result.verify_chunks;
         mtp.draft_forwards += result.draft_forwards;
@@ -1830,6 +1836,14 @@ struct ServeController::Impl {
 ServeController::~ServeController() {
     if (impl_ == nullptr) return;
     Impl& self = *impl_;
+    if (!self.inflight.empty()) {
+        const auto st = self.session.cancel_all();
+        if (!st.ok()) std::fprintf(stderr, "cancel_all failed: %s\n", st.message().c_str());
+        for (const auto& entry : self.inflight) {
+            const auto retired = self.session.retire(entry.second.internal_request_id);
+            if (!retired.ok()) std::fprintf(stderr, "retire failed: %s\n", retired.message().c_str());
+        }
+    }
     for (std::size_t i = self.mtp.active.size(); i-- > 0u;) {
         self.mtp_release(self.mtp, i);
     }
@@ -1845,6 +1859,9 @@ ServeController::~ServeController() {
         }
     }
     if (self.dflash_sessions_ready) {
+        if (self.state.batcher_ != nullptr) {
+            self.state.batcher_->clear_dflash2();
+        }
         const shelf::Status sessions_st = self.dflash_sessions.shutdown();
         self.dflash_sessions_ready = false;
         if (!sessions_st.ok()) {
@@ -2118,13 +2135,15 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
                 static_cast<unsigned long long>(self.dflash_sessions.reserved_bytes()));
     }
 
-    if (self.state.config_.mtp) {
+    if (self.state.config_.mtp && config.mtp_enabled) {
         self.mtp.enabled = true;
         self.mtp.drafts =
-            self.state.config_.mtp_drafts == 0u
-                ? (self.state.config_.resolved.mtp_drafts == 0u
-                       ? 4u : self.state.config_.resolved.mtp_drafts)
-                : self.state.config_.mtp_drafts;
+            config.mtp_drafts != 0u
+                ? config.mtp_drafts
+                : (self.state.config_.mtp_drafts == 0u
+                       ? (self.state.config_.resolved.mtp_drafts == 0u
+                              ? 4u : self.state.config_.resolved.mtp_drafts)
+                       : self.state.config_.mtp_drafts);
         shelf::runtime::mtp::MtpDrafterConfig mtp_config;
         mtp_config.require_exact_logits = self.state.config_.require_exact_logits;
         mtp_config.num_drafts = self.mtp.drafts;
@@ -2453,6 +2472,30 @@ ServeStats ServeController::stats() const {
     out.queued_requests = impl_->session.queued_request_count() + impl_->mtp.pending_prefill.size();
     out.banker_safe = snapshot.banker_safe;
     out.overcommit_pages = snapshot.overcommit_pages;
+    return out;
+}
+
+ServeSpecStats ServeController::spec_stats() const noexcept {
+    ServeSpecStats out;
+    if (impl_ == nullptr) return out;
+    if (impl_->mtp.enabled) {
+        out.rounds = impl_->mtp.rounds;
+        out.lane_rounds = impl_->mtp.lane_rounds;
+        out.proposed_drafts = impl_->mtp.proposed_drafts;
+        out.accepted_drafts = impl_->mtp.accepted_drafts;
+        out.emitted_tokens = impl_->mtp.emitted_tokens;
+        out.round_ms = impl_->mtp.round_ms;
+        return out;
+    }
+    if (impl_->config.dflash_enabled) {
+        const auto& t = impl_->dflash_stats;
+        out.rounds = t.rounds;
+        out.lane_rounds = static_cast<uint64_t>(t.full_accepts) + static_cast<uint64_t>(t.partial_accepts);
+        out.proposed_drafts = t.proposed_drafts;
+        out.accepted_drafts = t.accepted_drafts;
+        out.emitted_tokens = t.generated_tokens;
+        out.round_ms = t.round_ms;
+    }
     return out;
 }
 

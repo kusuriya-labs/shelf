@@ -2653,6 +2653,49 @@ bool Executor::is_shutdown() const noexcept {
            batch_context_storage.device_struct.allocation_base() == nullptr;
 }
 
+Status executor_clear_graphs(Executor& ex) noexcept {
+    Status first_error = Status::make_ok();
+#ifdef SHELF_HIP_GRAPH
+    auto clear_slots = [&](auto& slots) {
+        for (auto& slot : slots) {
+            if (slot.valid) {
+                hipError_t err = hipGraphExecDestroy(slot.exec);
+                if (err != hipSuccess && first_error.ok()) {
+                    first_error = Status::hip_error("hipGraphExecDestroy", hipGetErrorString(err),
+                                                    __FILE__, __LINE__);
+                }
+            }
+            slot = {};
+        }
+    };
+    clear_slots(ex.graph_cache);
+    clear_slots(ex.dflash_verify_graph_cache);
+    clear_slots(ex.batch_graph_cache);
+    ex.batch_graph_cursor = 0;
+    ex.graph_failed = false;
+    for (auto& cache : ex.tp_segment_graphs) {
+        clear_slots(cache.slots);
+        clear_slots(cache.whole_slots);
+        cache.whole_cursor = 0;
+        cache.whole_failed = false;
+        cache.run_key = {};
+        cache.stable_runs = 0;
+        cache.capture_progress = 0;
+        cache.capture_allowed = false;
+    }
+#endif
+    if (ex.custom_decode_cache != nullptr) {
+        if (ex.config.custom_decode.destroy_cache != nullptr) {
+            const Status cache_st = ex.config.custom_decode.destroy_cache(ex.custom_decode_cache);
+            if (first_error.ok() && !cache_st.ok()) {
+                first_error = cache_st;
+            }
+        }
+        ex.custom_decode_cache = nullptr;
+    }
+    return first_error;
+}
+
 Status executor_shutdown(Executor& ex) noexcept {
     Status first_error = ex.cpu_moe ? ex.cpu_moe->shutdown() : Status::make_ok();
     ex.cpu_moe.reset();
@@ -2726,72 +2769,9 @@ Status executor_shutdown(Executor& ex) noexcept {
         ex.staging_pool.device = nullptr;
         ex.staging_pool.pool_bytes = 0;
     }
-#ifdef SHELF_HIP_GRAPH
-    for (auto& slot : ex.graph_cache) {
-        if (slot.valid) {
-            hipError_t err = hipGraphExecDestroy(slot.exec);
-            if (first_error.ok() && err != hipSuccess) {
-                first_error = Status::hip_error("hipGraphExecDestroy graph_cache",
-                                                 hipGetErrorString(err), __FILE__, __LINE__);
-            }
-            slot = GraphCacheSlot{};
-        }
-    }
-    for (auto& slot : ex.dflash_verify_graph_cache) {
-        if (slot.valid) {
-            hipError_t err = hipGraphExecDestroy(slot.exec);
-            if (first_error.ok() && err != hipSuccess) {
-                first_error = Status::hip_error("hipGraphExecDestroy dflash_verify_graph_cache",
-                                                 hipGetErrorString(err), __FILE__, __LINE__);
-            }
-            slot = GraphCacheSlot{};
-        }
-    }
-    for (auto& slot : ex.batch_graph_cache) {
-        if (slot.valid) {
-            hipError_t err = hipGraphExecDestroy(slot.exec);
-            if (first_error.ok() && err != hipSuccess) {
-                first_error = Status::hip_error("hipGraphExecDestroy batch_graph_cache",
-                                                 hipGetErrorString(err), __FILE__, __LINE__);
-            }
-            slot = GraphCacheSlot{};
-        }
-    }
-    ex.batch_graph_cursor = 0;
-    for (auto& cache : ex.tp_segment_graphs) {
-        for (auto& slot : cache.slots) {
-            if (!slot.valid) continue;
-            hipError_t err = hipGraphExecDestroy(slot.exec);
-            if (first_error.ok() && err != hipSuccess) {
-                first_error = Status::hip_error("hipGraphExecDestroy tp_segment_graphs",
-                                                 hipGetErrorString(err), __FILE__, __LINE__);
-            }
-            slot = ::shelf::execution::TpSegmentGraphSlot{};
-        }
-        cache.slots.clear();
-        for (auto& wslot : cache.whole_slots) {
-            if (!wslot.valid) continue;
-            hipError_t err = hipGraphExecDestroy(wslot.exec);
-            if (first_error.ok() && err != hipSuccess) {
-                first_error = Status::hip_error("hipGraphExecDestroy tp_whole_graph",
-                                                 hipGetErrorString(err), __FILE__, __LINE__);
-            }
-            wslot = ::shelf::execution::TpWholeProgramGraphSlot{};
-        }
-        cache.whole_cursor = 0u;
-        cache.whole_failed = false;
-    }
+    const Status graphs = executor_clear_graphs(ex);
+    if (first_error.ok()) first_error = graphs;
     ex.tp_segment_graphs.clear();
-#endif
-    if (ex.custom_decode_cache != nullptr) {
-        if (ex.config.custom_decode.destroy_cache != nullptr) {
-            const Status cache_st = ex.config.custom_decode.destroy_cache(ex.custom_decode_cache);
-            if (first_error.ok() && !cache_st.ok()) {
-                first_error = cache_st;
-            }
-        }
-        ex.custom_decode_cache = nullptr;
-    }
     if (ex.graph_token_bitmask_staging != nullptr) {
         const hipError_t err = hipFree(ex.graph_token_bitmask_staging);
         if (first_error.ok() && err != hipSuccess)

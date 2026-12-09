@@ -21,10 +21,19 @@
 #include <string>
 #include <vector>
 
+namespace shelf::gpu {
+class GpuArena;
+}
+
+namespace shelf::models {
+class LoadedModel;
+}
+
 namespace shelf::runtime {
 class KvTierAdapter;
 struct KvTierStats;
 struct ExecutorPlan;
+class TpCoordinator;
 }
 
 namespace shelf::engine {
@@ -81,6 +90,7 @@ struct ComputeConfig {
     uint32_t max_num_batched_tokens = 0;
     uint32_t max_concurrent_requests = 4;
     uint32_t prefill_decode_interval = 1;
+    bool defer_parallel_requests = false;
     bool sampled_ids_only = false;
     bool require_exact_logits = false;
     ArenaBudgetMode arena_mode = ArenaBudgetMode::Auto;
@@ -177,6 +187,11 @@ struct MemoryDebugInfo {
 class ComputeSession {
  public:
     static Result<std::unique_ptr<ComputeSession>> create(const ComputeConfig& config);
+    static Result<std::unique_ptr<ComputeSession>> create_borrowed(
+        const ComputeConfig& config,
+        const models::LoadedModel& model,
+        gpu::GpuArena& arena,
+        hipStream_t stream);
 
     ComputeSession(const ComputeSession&) = delete;
     ComputeSession& operator=(const ComputeSession&) = delete;
@@ -249,6 +264,10 @@ class ComputeSession {
 
     // Diagnostics only. The default path performs no device-to-host copy.
     bool has_target_hidden_taps() const noexcept;
+    Status begin_parallel_case(const ComputeConfig& config);
+    Status finish_parallel_case();
+    Status sync_all_ranks() const;
+    runtime::TpCoordinator* tp_coordinator() noexcept;
     Status synchronize() const;
     Status copy_logits(std::vector<float>& out, std::size_t& rows,
                        std::size_t row_limit = SIZE_MAX);
@@ -263,7 +282,13 @@ class ComputeSession {
     friend class SpeculationRunner;
 
     ComputeSession() = default;
-    Status initialize(const ComputeConfig& config);
+    Status initialize(const ComputeConfig& config,
+                      const models::LoadedModel* borrowed_model = nullptr,
+                      gpu::GpuArena* borrowed_arena = nullptr,
+                      hipStream_t borrowed_stream = nullptr);
+    Status initialize_parallel_requests();
+    Status release_requests();
+    Status initialize_single_gpu_runtime(uint32_t effective_loop_depth);
     Status initialize_tensor_parallel();
     Status initialize_pipeline_parallel();
     std::size_t drafter_reserve_bytes(const ::shelf::state::GdnStatePoolLayout& layout,

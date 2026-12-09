@@ -413,6 +413,38 @@ int run_batch_loaded(const BatchOptions& opts,
     return 0;
 }
 
+int run_batch_loaded_tp(const BatchOptions& opts,
+                        shelf::runtime::TpCoordinator& tp_coordinator,
+                        FILE* out,
+                        BatchResult* result_out) {
+    const uint32_t sched_tokens = opts.max_sched_tokens > 0
+        ? static_cast<uint32_t>(opts.max_sched_tokens)
+        : static_cast<uint32_t>(opts.prefix_tokens);
+    auto rope_profile_result = shelf::bench::resolve_bench_rope_profile(opts.model_dir, opts.rope_factor);
+    if (!rope_profile_result.ok()) {
+        std::fprintf(stderr, "rope profile: %s\n", rope_profile_result.status().message().c_str());
+        return 1;
+    }
+    auto config_result = shelf::bench::make_batch_executor_config(
+        sched_tokens, opts.prefix_tokens, opts.suffix_tokens, opts.max_new_tokens,
+        rope_profile_result.value());
+    if (!config_result.ok()) {
+        std::fprintf(stderr, "%s\n", config_result.status().message().c_str());
+        return 2;
+    }
+    const uint32_t seq_len = config_result.value().max_context_tokens;
+    hipStream_t stream = tp_coordinator.rank(0).stream();
+    const auto tc = *shelf::models::rank_hybrid_config(tp_coordinator.rank(0).rank_model());
+    return run_batch_with_runtime(
+        opts, tc, sched_tokens, seq_len,
+        tp_coordinator.rank(0).sequence_pool(),
+        tp_coordinator.rank(0).gdn_pool(),
+        tp_coordinator.rank(0).kv_pool(),
+        tp_coordinator.rank(0).executor(),
+        tp_coordinator.rank(0).arena(),
+        &tp_coordinator, stream, out, result_out);
+}
+
 }
 
 int run_batch(int argc, char** argv) {

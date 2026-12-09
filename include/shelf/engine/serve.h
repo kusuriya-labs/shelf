@@ -21,6 +21,17 @@ struct ServeConfig {
     runtime::DFlash2Config dflash_config{};
     std::string dflash_model_dir;
     uint32_t dflash_drafts = 7u;
+    bool mtp_enabled = true;
+    uint32_t mtp_drafts = 0u;
+};
+
+struct ServeSpecStats {
+    uint64_t rounds = 0;
+    uint64_t lane_rounds = 0;
+    uint64_t proposed_drafts = 0;
+    uint64_t accepted_drafts = 0;
+    uint64_t emitted_tokens = 0;
+    double round_ms = 0.0;
 };
 
 constexpr std::size_t token_mask_words(std::uint32_t vocab_size) noexcept {
@@ -145,6 +156,7 @@ class ServeController {
                              uint32_t valid_prefix);
 
     ServeStats stats() const;
+    ServeSpecStats spec_stats() const noexcept;
     void write_final_stats();
 
  private:

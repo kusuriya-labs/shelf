@@ -282,6 +282,7 @@ struct Residency {
                           int full_vocab, GraphCapture *capture = nullptr);
     void broadcast_lm_ids(size_t bytes, int parity);
     void tp_broadcast_ids(int *ids, int rank, int rows, GraphCapture *capture = nullptr);
+    void clear_graphs(std::string &errors);
     void shutdown();
     const void *device(const Weight &w) const;
 };

@@ -683,6 +683,7 @@ Result<Executor> create_executor(
 
 DecodeStatus poll_decode(const Executor& executor, uint64_t generation) noexcept;
 
+Status executor_clear_graphs(Executor& ex) noexcept;
 Status executor_shutdown(Executor& ex) noexcept;
 
 struct BatchExecutionOutput {

@@ -788,7 +788,10 @@ Result<PleTable> PleTable::load(const std::string& model_dir,
                                 const PleGeometry& geometry) {
     Status valid = validate_ple_geometry(geometry);
     if (!valid.ok()) return valid;
-    const std::string manifest_path = model_dir + "/ngram_manifest.json";
+    const char* ple_dir_env = std::getenv("SHELF_PLE_DIR");
+    const std::string root_dir =
+        (ple_dir_env != nullptr && ple_dir_env[0] != '\0') ? std::string(ple_dir_env) : model_dir;
+    const std::string manifest_path = root_dir + "/ngram_manifest.json";
     std::error_code manifest_error;
     const auto manifest_status = std::filesystem::symlink_status(manifest_path, manifest_error);
     if (manifest_error && manifest_error != std::errc::no_such_file_or_directory) {
@@ -796,20 +799,20 @@ Result<PleTable> PleTable::load(const std::string& model_dir,
             .with_context(manifest_path);
     }
     if (manifest_status.type() != std::filesystem::file_type::not_found) {
-        auto loaded = load_ngram(model_dir, geometry);
+        auto loaded = load_ngram(root_dir, geometry);
         if (!loaded.ok()) return loaded.status().with_context(manifest_path);
         return loaded;
     }
-    const std::string path = model_dir + "/ngram_embedding.safetensors";
+    const std::string path = root_dir + "/ngram_embedding.safetensors";
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         if (errno != ENOENT) {
             return Status::invalid_argument(std::strerror(errno), __FILE__, __LINE__)
                 .with_context(path);
         }
-        auto loaded = load_index_shards(model_dir, geometry);
+        auto loaded = load_index_shards(root_dir, geometry);
         if (!loaded.ok()) {
-            return loaded.status().with_context(model_dir + "/model.safetensors.index.json");
+            return loaded.status().with_context(root_dir + "/model.safetensors.index.json");
         }
         return loaded;
     }
@@ -825,7 +828,10 @@ Result<std::shared_ptr<const PleTable>> PleTable::load_shared(
     static std::mutex mutex;
     static std::unordered_map<std::string, std::weak_ptr<const PleTable>> cache;
     std::lock_guard<std::mutex> lock(mutex);
-    auto& entry = cache[model_dir];
+    const char* ple_dir_env = std::getenv("SHELF_PLE_DIR");
+    const std::string cache_key =
+        (ple_dir_env != nullptr && ple_dir_env[0] != '\0') ? std::string(ple_dir_env) : model_dir;
+    auto& entry = cache[model_dir + '\0' + cache_key];
     if (auto existing = entry.lock()) return existing;
     if (defer_ple_prefetch(geometry) && ple_gpu_gather_enabled() && ple_prefault_enabled() &&
         ple_hot_cache_bytes() == 0u) {

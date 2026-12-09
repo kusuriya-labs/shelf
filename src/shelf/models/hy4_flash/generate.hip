@@ -1331,6 +1331,7 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
         std::array<uint64_t, 4> pp_routes_all{};
         std::array<double, 4> pp_expert_all{};
         int rounds = 0, accepted = 0, ar_steps = 0, final_drafts = default_draft_tokens;
+        size_t proposed = 0;
         size_t k_switches = 0;
         double acc_ema = 0;
         std::array<int, max_verify_rows> histogram{};
@@ -1441,6 +1442,7 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
             broadcast(actual, keep);
             ++stats.rounds;
             stats.accepted += keep - 1;
+            stats.proposed += drafts;
             ++stats.histogram[keep - 1];
             target.accept(keep, block_rows);
             target.draft_tokens = controller.observe(keep - 1, 1, use_adaptive, gpu.adaptive_ar_min);
@@ -1481,7 +1483,7 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
     }
     const auto &stats = lane[0];
     if (stats_out)
-        *stats_out = {stats.final_drafts, size_t(stats.rounds), size_t(stats.accepted), stats.k_switches, stats.acc_ema};
+        *stats_out = {stats.final_drafts, size_t(stats.rounds), size_t(stats.accepted), stats.k_switches, stats.acc_ema, stats.proposed};
     fprintf(stderr,
             "prefill_tokens=%zu prefill_s=%.6f decode_tokens=%zu decode_s=%.6f draft_rounds=%d accepted=%d "
             "draft_tokens=%d k_switches=%zu acc_ema=%.3f\n",
@@ -1521,9 +1523,10 @@ namespace {
 struct SlotDfly {
     Hy4DflyAdaptiveController controller;
     size_t accepted = 0;
+    size_t proposed = 0;
 
     Hy4DflyStats stats() const {
-        return {controller.current_k, controller.rounds, accepted, controller.switches, controller.acc_ema};
+        return {controller.current_k, controller.rounds, accepted, controller.switches, controller.acc_ema, proposed};
     }
 };
 struct BatchLane {
@@ -2095,6 +2098,7 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
         if (speculative && rows > 1) {
             ++stats.rounds;
             stats.accepted += keep - 1;
+            lane.dfly.proposed += rows - 1;
             lane.dfly.accepted += keep - 1;
             lane.dfly.controller.observe(keep - 1, lanes.size(), adaptive, gpu.adaptive_ar_min);
         } else if (adaptive && gpu.batch_draft && !concurrency_ar && lane.dfly.controller.current_k == 0) {

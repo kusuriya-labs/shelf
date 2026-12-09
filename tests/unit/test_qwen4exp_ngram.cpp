@@ -161,6 +161,20 @@ int main() {
                   "SHELF_PLE_PREFAULT=0 disables mmap prefault");
         }
         unsetenv("SHELF_PLE_PREFAULT");
+        {
+            const auto geometry = shelf::qwen4::make_qwen4_ple_geometry(config).value();
+            setenv("SHELF_PLE_DIR", "", 1);
+            auto model_table = PleTable::load_shared(root.string(), geometry);
+            check(model_table.ok(), "empty PLE directory uses the model");
+            const auto missing = root / "missing";
+            setenv("SHELF_PLE_DIR", missing.c_str(), 1);
+            auto absent = PleTable::load_shared(root.string(), geometry);
+            check(!absent.ok() && absent.status().message().find(missing.string()) != std::string::npos,
+                  "missing PLE override reports its path with a previous table still live");
+            setenv("SHELF_PLE_DIR", root.c_str(), 1);
+            check(PleTable::load_shared(missing.string(), geometry).ok(), "separate PLE directory");
+            unsetenv("SHELF_PLE_DIR");
+        }
         auto bad = manifest;
         bad.tables[0].head = 16;
         std::ofstream(root / "ngram_manifest.json") << nq::serialize_manifest(bad).value();

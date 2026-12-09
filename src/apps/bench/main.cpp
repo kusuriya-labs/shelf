@@ -36,7 +36,7 @@ void usage() {
     std::printf("  pp                 prefill benchmark\n");
     std::printf("  tg                 decode / token-generation benchmark\n");
     std::printf("  batch              continuous-batching / prefix-cache benchmark\n");
-    std::printf("  suite              single-load multi-case benchmark suite (pp / tg / batch / quality)\n");
+    std::printf("  suite              single-load multi-case benchmark suite (pp / tg / batch / quality / serve)\n");
     std::printf("\n");
     std::printf("Linear:\n");
     std::printf("  activation-quantize A8 activation quantization micro-benchmark\n");

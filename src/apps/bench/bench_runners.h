@@ -14,6 +14,10 @@
 #include <string>
 #include <vector>
 
+namespace shelf::runtime {
+class TpCoordinator;
+}
+
 namespace shelf::bench {
 
 inline bool valid_arena_gib(double gib) {
@@ -267,5 +271,25 @@ int run_quality_loaded(const QualityOptions& opts,
                        hipStream_t stream,
                        FILE* out,
                        QualityResult* result_out);
+
+int run_pp_loaded_tp(const PpOptions& opts,
+                     shelf::runtime::TpCoordinator& tp_coordinator,
+                     FILE* out,
+                     PpResult* result_out);
+
+int run_tg_loaded_tp(const TgOptions& opts,
+                     shelf::runtime::TpCoordinator& tp_coordinator,
+                     FILE* out,
+                     TgResult* result_out);
+
+int run_batch_loaded_tp(const BatchOptions& opts,
+                        shelf::runtime::TpCoordinator& tp_coordinator,
+                        FILE* out,
+                        BatchResult* result_out);
+
+int run_quality_loaded_tp(const QualityOptions& opts,
+                          shelf::runtime::TpCoordinator& tp_coordinator,
+                          FILE* out,
+                          QualityResult* result_out);
 
 }

@@ -187,6 +187,7 @@ class ContinuousBatcher {
     }
 
     Status set_dflash2(const DFlash2BatcherBinding& binding);
+    void clear_dflash2() noexcept { dflash_ = DFlash2BatcherBinding{}; }
 
     bool dflash2_available() const noexcept { return dflash_.batch != nullptr; }
 
