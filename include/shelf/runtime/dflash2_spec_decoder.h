@@ -159,6 +159,8 @@ struct DFlash2SpecDecoder {
 
     SamplingConfig sampling{};
     uint64_t sample_index = 0u;
+    const int32_t* presence_tokens = nullptr;
+    uint32_t presence_token_count = 0u;
 };
 
 Result<DFlash2SpecWorkspace> create_dflash2_spec_workspace_for_drafts(

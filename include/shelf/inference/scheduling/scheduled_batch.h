@@ -30,10 +30,10 @@ struct ScheduledRequest {
     ::shelf::scheduling::SamplingConfig sampling{};
     uint64_t sampling_index = 0;
     const uint32_t* token_bitmask = nullptr;
-    // Device mask rows for SPEC_VERIFY, in uint32_t words; zero for a single row.
     uint32_t token_bitmask_row_stride = 0;
-
     uint32_t num_output_rows = 1;
+    const int32_t* presence_tokens = nullptr;
+    uint32_t presence_token_count = 0;
 };
 
 enum class TokenIdsLocation : uint8_t {

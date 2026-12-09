@@ -5,6 +5,7 @@
 #include <shelf/runtime/model_geometry.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/runtime/loop_gate.h>
+#include <shelf/runtime/presence_penalty.h>
 #include <shelf/weights/matrix_weight.h>
 #include <shelf/runtime/parallel/tensor_parallel_context.h>
 #include <shelf/runtime/rope_profile.h>
@@ -379,6 +380,7 @@ struct GraphCacheSlot {
     uint8_t exec_role = 0;
     uint8_t has_spec_history = 0;
     uint8_t has_token_bitmask = 0;
+    uint8_t has_presence_penalty = 0;
     uint8_t sampled_ids_only = 0;
     bool has_external_input = false;
     bool use_device_external_input = false;
@@ -418,6 +420,8 @@ struct GraphCacheSlot {
     uint64_t external_input_row_ids_staging_bytes = 0;
     const void* graph_token_bitmask_staging_ptr = nullptr;
     uint64_t graph_token_bitmask_staging_bytes = 0;
+    const void* presence_rows_ptr = nullptr;
+    uint32_t presence_bitset_words = 0;
     const void* batch_context_ptr = nullptr;
     const void* kv_pool_ptr = nullptr;
     const void* qsa_pooled_base = nullptr;
@@ -537,6 +541,12 @@ struct Executor {
     std::array<GraphCacheSlot, 32> batch_graph_cache{};
     uint32_t batch_graph_cursor = 0;
     uint32_t* graph_token_bitmask_staging = nullptr;
+    uint32_t* presence_bitsets = nullptr;
+    uint32_t presence_bitset_slots = 0u;
+    uint32_t presence_bitset_words = 0u;
+    ::shelf::runtime::PresenceTokenUpdate* presence_update_device = nullptr;
+    uint32_t presence_update_capacity = 0u;
+    std::vector<::shelf::runtime::PresenceSlotSyncState> presence_slot_states;
     void* host_token_graph_staging = nullptr;
     size_t host_token_graph_staging_bytes = 0;
     ::shelf::runtime::DeviceBatchContext* host_ctx_graph_staging = nullptr;

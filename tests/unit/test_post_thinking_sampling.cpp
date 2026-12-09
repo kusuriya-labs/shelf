@@ -43,6 +43,7 @@ bool sampling_bit_equal(const SamplingConfig& a, const SamplingConfig& b) {
     return std::bit_cast<uint32_t>(a.temperature) == std::bit_cast<uint32_t>(b.temperature) &&
            std::bit_cast<uint32_t>(a.top_p) == std::bit_cast<uint32_t>(b.top_p) &&
            std::bit_cast<uint32_t>(a.min_p) == std::bit_cast<uint32_t>(b.min_p) &&
+           std::bit_cast<uint32_t>(a.presence_penalty) == std::bit_cast<uint32_t>(b.presence_penalty) &&
            a.top_k == b.top_k && a.seed == b.seed && a.langmix_guard_flags == b.langmix_guard_flags;
 }
 
@@ -512,10 +513,28 @@ void test_compute_cli_parsing_and_resolution() {
     for (const auto& [flag, value] : std::vector<std::pair<std::string, std::string>>{
              {"--post-thinking-temperature", "inf"}, {"--post-thinking-top-p", "nan"},
              {"--post-thinking-min-p", "1.00000001"}, {"--post-thinking-top-k", " -0"},
-             {"--post-thinking-temperature", "-1e-70"}}) {
+             {"--post-thinking-temperature", "-1e-70"},
+             {"--presence-penalty", "2.1"}, {"--presence-penalty", "-2.1"},
+             {"--presence-penalty", "nan"}, {"--presence-penalty", "inf"},
+             {"--post-thinking-presence-penalty", "2.00000001"},
+             {"--post-thinking-presence-penalty", "-2.00000001"},
+             {"--post-thinking-presence-penalty", "NaN"}}) {
         shelf::app::ComputeOptions opt;
         check(run_parse({"shelf-compute", "--model-dir", model_dir, flag, value}, opt) ==
               shelf::app::kComputeParseError, "CLI rejects " + flag + " " + value);
+    }
+    {
+        shelf::app::ComputeOptions opt;
+        int rc = run_parse({"shelf-compute", "--model-dir", model_dir, "--presence-penalty", "1.25",
+                            "--post-thinking-presence-penalty", "-0.5"},
+                           opt);
+        check(rc == shelf::app::kComputeParseOk, "CLI valid presence-penalty accepted");
+        PostThinkingSampling resolved;
+        std::string err;
+        check(shelf::app::resolve_post_thinking_options(opt, 248320u, resolved, err) &&
+                  opt.sampling.presence_penalty == 1.25f &&
+                  resolved.sampling.presence_penalty == -0.5f,
+              "CLI resolves base and post-thinking presence_penalty");
     }
 }
 

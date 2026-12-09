@@ -79,6 +79,11 @@ void validate_hy4_serve_request(const Json &request, bool &ignore_eos) {
         request.value("reasoning_budget_tokens", 0) || request.value("min_p", 0.f) != 0 ||
         request.contains("post_thinking"))
         throw std::invalid_argument("Hy4 の生成経路が対応していない指定です");
+    if (request.contains("presence_penalty")) {
+        const auto &pp = request.at("presence_penalty");
+        if (!pp.is_null() && (!pp.is_number() || pp.get<double>() != 0.0))
+            throw std::invalid_argument("Hy4 の生成経路は presence_penalty に対応していません");
+    }
     if (request.contains("prefix_cache_checkpoint_position")) {
         const auto &cp = request.at("prefix_cache_checkpoint_position");
         if (!cp.is_number_integer())
@@ -326,7 +331,13 @@ int compute(int argc, char **argv) {
                 draft = value;
             else if (key == "--dfly-drafts")
                 dfly_drafts = Residency::parse_draft_tokens(value);
-            else if (key == "--temperature") {
+            else if (key == "--presence-penalty") {
+                double penalty = 0.0;
+                auto end = value.data() + value.size();
+                auto [p, err] = std::from_chars(value.data(), end, penalty);
+                if (p != end || err != std::errc{} || penalty != 0.0)
+                    throw std::runtime_error("Hy4-flash の --presence-penalty は 0 のみ指定できます");
+            } else if (key == "--temperature") {
                 auto [p, err] = std::from_chars(value.data(), value.data() + value.size(), temperature);
                 if (p != value.data() + value.size() || err != std::errc{} || !std::isfinite(temperature) ||
                     temperature < 0)

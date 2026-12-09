@@ -14,6 +14,7 @@
 #include <shelf/runtime/execution/row_bucket.h>
 #include <shelf/runtime/exl3_dense_workspace.h>
 #include <shelf/kernels/optimized/gdn/recurrence.h>
+#include <shelf/kernels/optimized/sampling.h>
 #include <shelf/runtime/executor_footprint.h>
 #include <shelf/runtime/program/program.h>
 #include <shelf/core/gpu/cleanup.h>
@@ -48,6 +49,7 @@ struct PreparedBatch {
     uint32_t num_stochastic_outputs = 0;
     bool stochastic_topk_eligible = false;
     bool has_token_bitmask = false;
+    bool has_presence_penalty = false;
     uint32_t stochastic_top_k = 0;
 };
 
@@ -409,6 +411,8 @@ Status build_host_execution_context(
                               .data<::shelf::runtime::DeviceRequestDescriptor>();
     ctx.device_output_rows =
         executor.batch_context_storage.output_rows.data<uint32_t>();
+    ctx.batch_token_ids =
+        executor.batch_context_storage.token_ids.data<int32_t>();
     ctx.stochastic_topk_eligible = stochastic_topk_eligible;
     ctx.stochastic_top_k = stochastic_top_k;
     ctx.stochastic_topk_ids = executor.stochastic_topk_ids.data<int32_t>();
@@ -896,6 +900,11 @@ Result<PendingBatch> submit_co_batch(
                     static_cast<std::size_t>(sslot) *
                         executor.config.max_scheduled_requests * 3u;
     auto* pending_commits = static_cast<PendingRequestCommit*>(executor.host_pending_staging);
+    const bool stage_enabled = executor.config.stage.enabled;
+    const bool last_stage = !stage_enabled ||
+        executor.config.stage.last(static_cast<std::uint32_t>(
+            executor.model.geometry.num_layers));
+
     uint32_t output_count = 0;
     uint32_t sampled_count = 0;
     uint32_t stochastic_count = 0;
@@ -962,6 +971,150 @@ Result<PendingBatch> submit_co_batch(
     prep.num_outputs = output_count;
     prep.num_sampled_outputs = sampled_count;
     prep.num_stochastic_outputs = stochastic_count;
+
+    prep.has_presence_penalty = last_stage && batch_has_presence_penalty(batch.requests);
+    PresenceRow* device_presence_rows = nullptr;
+    if (prep.has_presence_penalty) {
+        const uint32_t vocab_size =
+            static_cast<uint32_t>(executor.model.geometry.vocab_size);
+        const uint32_t vocab_words =
+            ::shelf::runtime::presence_bitset_words(vocab_size);
+        const uint32_t max_slots = executor.sequence_pool != nullptr
+            ? executor.sequence_pool->max_sequences()
+            : executor.config.max_scheduled_requests;
+        if (vocab_words == 0u || max_slots == 0u) {
+            return Status::invalid_state("presence penalty requires non-zero vocab and slots",
+                                         __FILE__, __LINE__);
+        }
+        const std::size_t bitset_bytes = static_cast<std::size_t>(max_slots) * vocab_words * sizeof(uint32_t);
+        const std::size_t row_offset_bytes = (bitset_bytes + alignof(PresenceRow) - 1u) &
+            ~(alignof(PresenceRow) - 1u);
+        if (executor.presence_bitsets == nullptr ||
+            executor.presence_bitset_slots != max_slots ||
+            executor.presence_bitset_words != vocab_words) {
+            if (executor.presence_bitsets != nullptr) {
+                const hipError_t ferr = hipFree(executor.presence_bitsets);
+                executor.presence_bitsets = nullptr;
+                executor.presence_bitset_slots = 0u;
+                executor.presence_bitset_words = 0u;
+                executor.presence_slot_states.clear();
+                if (ferr != hipSuccess) {
+                    return Status::hip_error("hipFree presence_bitsets",
+                                             hipGetErrorString(ferr), __FILE__, __LINE__);
+                }
+            }
+            const std::size_t bytes = row_offset_bytes +
+                executor.config.max_scheduled_output_rows * sizeof(PresenceRow);
+            const hipError_t merr = hipMalloc(&executor.presence_bitsets, bytes);
+            if (merr != hipSuccess) {
+                return Status::hip_error("hipMalloc presence_bitsets",
+                                         hipGetErrorString(merr), __FILE__, __LINE__);
+            }
+            const hipError_t zerr = hipMemsetAsync(executor.presence_bitsets, 0, bitset_bytes, stream);
+            if (zerr != hipSuccess) {
+                return Status::hip_error("hipMemsetAsync presence_bitsets",
+                                         hipGetErrorString(zerr), __FILE__, __LINE__);
+            }
+            executor.presence_bitset_slots = max_slots;
+            executor.presence_bitset_words = vocab_words;
+            executor.presence_slot_states.assign(max_slots, PresenceSlotSyncState{});
+        }
+        PresenceSyncPlan presence_plan;
+        const Status pst = plan_presence_sync(
+            batch.requests, vocab_size, executor.presence_bitset_slots,
+            executor.presence_slot_states, presence_plan);
+        if (!pst.ok()) {
+            return pst;
+        }
+        for (const uint32_t slot : presence_plan.clear_slots) {
+            const hipError_t cerr = hipMemsetAsync(
+                executor.presence_bitsets + static_cast<std::size_t>(slot) * vocab_words,
+                0, static_cast<std::size_t>(vocab_words) * sizeof(uint32_t), stream);
+            if (cerr != hipSuccess) {
+                invalidate_presence_sync_states(presence_plan, executor.presence_slot_states);
+                return Status::hip_error("hipMemsetAsync presence slot",
+                                         hipGetErrorString(cerr), __FILE__, __LINE__);
+            }
+        }
+        if (!presence_plan.updates.empty()) {
+            const uint32_t needed = static_cast<uint32_t>(presence_plan.updates.size());
+            if (needed > executor.presence_update_capacity ||
+                executor.presence_update_device == nullptr) {
+                uint32_t new_cap = executor.presence_update_capacity == 0u
+                    ? 256u
+                    : executor.presence_update_capacity;
+                while (new_cap < needed) {
+                    if (new_cap > (UINT32_MAX / 2u)) {
+                        new_cap = needed;
+                        break;
+                    }
+                    new_cap *= 2u;
+                }
+                if (executor.presence_update_device != nullptr) {
+                    const hipError_t ferr = hipFree(executor.presence_update_device);
+                    executor.presence_update_device = nullptr;
+                    executor.presence_update_capacity = 0u;
+                    if (ferr != hipSuccess) {
+                        invalidate_presence_sync_states(presence_plan, executor.presence_slot_states);
+                        return Status::hip_error("hipFree presence_update_device",
+                                                 hipGetErrorString(ferr), __FILE__, __LINE__);
+                    }
+                }
+                const hipError_t merr = hipMalloc(
+                    &executor.presence_update_device,
+                    static_cast<std::size_t>(new_cap) * sizeof(PresenceTokenUpdate));
+                if (merr != hipSuccess) {
+                    invalidate_presence_sync_states(presence_plan, executor.presence_slot_states);
+                    return Status::hip_error("hipMalloc presence_update_device",
+                                             hipGetErrorString(merr), __FILE__, __LINE__);
+                }
+                executor.presence_update_capacity = new_cap;
+            }
+            const hipError_t uerr = hipMemcpyWithStream(
+                executor.presence_update_device,
+                presence_plan.updates.data(),
+                presence_plan.updates.size() * sizeof(PresenceTokenUpdate),
+                hipMemcpyHostToDevice,
+                stream);
+            if (uerr != hipSuccess) {
+                invalidate_presence_sync_states(presence_plan, executor.presence_slot_states);
+                return Status::hip_error("hipMemcpyWithStream presence_update_device",
+                                         hipGetErrorString(uerr), __FILE__, __LINE__);
+            }
+            const hipError_t kerr = ::shelf::kernel::launch_mark_presence_tokens(
+                executor.presence_bitsets,
+                executor.presence_update_device,
+                needed,
+                vocab_words,
+                vocab_size,
+                stream);
+            if (kerr != hipSuccess) {
+                invalidate_presence_sync_states(presence_plan, executor.presence_slot_states);
+                return Status::hip_error("launch_mark_presence_tokens",
+                                         hipGetErrorString(kerr), __FILE__, __LINE__);
+            }
+        }
+        commit_presence_sync_states(presence_plan, executor.presence_slot_states);
+        std::vector<PresenceRow> rows(output_count);
+        for (uint32_t i = 0u; i < R; ++i) {
+            const auto& req = staging[i];
+            const float penalty = batch.requests[i].sampling.presence_penalty;
+            if (req.sampling.mode == 0u || penalty == 0.0f) continue;
+            const auto* bits = executor.presence_bitsets +
+                static_cast<std::size_t>(req.request_handle.slot) * vocab_words;
+            for (uint32_t j = 0; j < req.output_count; ++j) {
+                rows[req.output_index + j] = {bits, penalty, req.row_begin,
+                    req.execution_class == ExecutionClass::SPEC_VERIFY
+                        ? req.row_count - req.output_count + j : 0u};
+            }
+        }
+        device_presence_rows = reinterpret_cast<PresenceRow*>(
+            reinterpret_cast<char*>(executor.presence_bitsets) + row_offset_bytes);
+        const auto err = hipMemcpyWithStream(device_presence_rows, rows.data(),
+            rows.size() * sizeof(PresenceRow), hipMemcpyHostToDevice, stream);
+        if (err != hipSuccess)
+            return Status::hip_error("copy presence rows", hipGetErrorString(err), __FILE__, __LINE__);
+    }
 
     bool stochastic_topk_eligible = false;
     uint32_t stochastic_top_k = 0u;
@@ -1224,6 +1377,15 @@ Result<PendingBatch> submit_co_batch(
         ctx.hc_stream = stream;
     }
     ctx.sampled_ids_only = batch.sampled_ids_only;
+    ctx.has_presence_penalty = prep.has_presence_penalty;
+    ctx.presence_rows = device_presence_rows;
+    if (prep.has_presence_penalty) {
+        ctx.head_screen_codes = nullptr;
+        ctx.head_screen_scales = nullptr;
+        ctx.head_screen_source = nullptr;
+        ctx.head_screen_mode = ::shelf::kernel::HeadScreenMode::Off;
+        ctx.head_screen_hot = 0u;
+    }
     if (capture_count > 0u) {
         ctx.prefix_capture_phase1_device_requests =
             bctx_requests + executor.config.max_scheduled_requests;
@@ -1257,10 +1419,6 @@ Result<PendingBatch> submit_co_batch(
     BatchExecutionOutput output;
     output.num_outputs = prep.num_outputs;
     output.num_token_rows = N;
-    const bool stage_enabled = executor.config.stage.enabled;
-    const bool last_stage = !stage_enabled ||
-        executor.config.stage.last(static_cast<std::uint32_t>(
-            executor.model.geometry.num_layers));
     if (!last_stage) {
         if (N > 0) {
             auto hidden_slice = executor.pipeline_output_hidden.slice(0, 0, N);
@@ -1554,6 +1712,11 @@ Result<PendingBatch> submit_co_batch(
         if (s.has_token_bitmask != 0 &&
             (s.graph_token_bitmask_staging_ptr != executor.graph_token_bitmask_staging ||
              s.graph_token_bitmask_staging_bytes != bitmask_alloc_bytes)) {
+            return false;
+        }
+        if (s.has_presence_penalty != 0 && prep.has_presence_penalty &&
+            (s.presence_rows_ptr != device_presence_rows ||
+             s.presence_bitset_words != executor.presence_bitset_words)) {
             return false;
         }
         if (same_program) {
@@ -1925,6 +2088,9 @@ Result<PendingBatch> submit_co_batch(
                 prep.has_token_bitmask ? executor.graph_token_bitmask_staging : nullptr;
             const uint64_t live_bitmask_bytes =
                 prep.has_token_bitmask ? bitmask_alloc_bytes : 0ull;
+            const void* const live_presence_ptr = device_presence_rows;
+            const uint32_t live_presence_words =
+                prep.has_presence_penalty ? executor.presence_bitset_words : 0u;
             auto slot_matches = [&](const GraphCacheSlot& s) -> bool {
                 return s.valid && s.token_count == N &&
                     s.request_count == R &&
@@ -1950,6 +2116,7 @@ Result<PendingBatch> submit_co_batch(
                     s.exec_role == graph_exec_role &&
                     s.has_spec_history == graph_has_spec_history &&
                     s.has_token_bitmask == static_cast<uint8_t>(prep.has_token_bitmask) &&
+                    s.has_presence_penalty == static_cast<uint8_t>(prep.has_presence_penalty) &&
                     s.sampled_ids_only == graph_sampled_ids_only &&
                     s.has_external_input == has_external_input &&
                     s.use_device_external_input == use_device_external_input &&
@@ -1960,6 +2127,8 @@ Result<PendingBatch> submit_co_batch(
                     s.external_input_row_ids_staging_bytes == live_ext_row_ids_bytes &&
                     s.graph_token_bitmask_staging_ptr == live_bitmask_ptr &&
                     s.graph_token_bitmask_staging_bytes == live_bitmask_bytes &&
+                    s.presence_rows_ptr == live_presence_ptr &&
+                    s.presence_bitset_words == live_presence_words &&
                     slot_executor_buffers_match(s, true) &&
                     s.capture_rows == graph_capture_rows &&
                     s.gdn_conv_history == graph_gdn_conv_history &&
@@ -2103,6 +2272,7 @@ Result<PendingBatch> submit_co_batch(
                             gslot->exec_role = graph_exec_role;
                             gslot->has_spec_history = graph_has_spec_history;
                             gslot->has_token_bitmask = static_cast<uint8_t>(prep.has_token_bitmask);
+                            gslot->has_presence_penalty = static_cast<uint8_t>(prep.has_presence_penalty);
                             gslot->sampled_ids_only = graph_sampled_ids_only;
                             gslot->has_external_input = has_external_input;
                             gslot->use_device_external_input = use_device_external_input;
@@ -2142,6 +2312,8 @@ Result<PendingBatch> submit_co_batch(
                             gslot->external_input_row_ids_staging_bytes = live_ext_row_ids_bytes;
                             gslot->graph_token_bitmask_staging_ptr = live_bitmask_ptr;
                             gslot->graph_token_bitmask_staging_bytes = live_bitmask_bytes;
+                            gslot->presence_rows_ptr = live_presence_ptr;
+                            gslot->presence_bitset_words = live_presence_words;
                             gslot->batch_context_ptr = executor.batch_context;
                             gslot->kv_pool_ptr = live_kv_pool_ptr;
                             gslot->qsa_pooled_base = live_qsa_pooled_base;
@@ -2317,6 +2489,12 @@ Executor::Executor(Executor&& other) noexcept
       batch_graph_cache(other.batch_graph_cache),
       batch_graph_cursor(other.batch_graph_cursor),
       graph_token_bitmask_staging(other.graph_token_bitmask_staging),
+      presence_bitsets(other.presence_bitsets),
+      presence_bitset_slots(other.presence_bitset_slots),
+      presence_bitset_words(other.presence_bitset_words),
+      presence_update_device(other.presence_update_device),
+      presence_update_capacity(other.presence_update_capacity),
+      presence_slot_states(std::move(other.presence_slot_states)),
       host_token_graph_staging(other.host_token_graph_staging),
       host_token_graph_staging_bytes(other.host_token_graph_staging_bytes),
       host_ctx_graph_staging(other.host_ctx_graph_staging),
@@ -2394,6 +2572,12 @@ Executor::Executor(Executor&& other) noexcept
     other.batch_graph_cache = {};
     other.batch_graph_cursor = 0;
     other.graph_token_bitmask_staging = nullptr;
+    other.presence_bitsets = nullptr;
+    other.presence_bitset_slots = 0u;
+    other.presence_bitset_words = 0u;
+    other.presence_update_device = nullptr;
+    other.presence_update_capacity = 0u;
+    other.presence_slot_states.clear();
     other.host_token_graph_staging = nullptr;
     other.host_token_graph_staging_bytes = 0;
     other.host_ctx_graph_staging = nullptr;
@@ -2523,6 +2707,12 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         batch_graph_cache = other.batch_graph_cache;
         batch_graph_cursor = other.batch_graph_cursor;
         graph_token_bitmask_staging = other.graph_token_bitmask_staging;
+        presence_bitsets = other.presence_bitsets;
+        presence_bitset_slots = other.presence_bitset_slots;
+        presence_bitset_words = other.presence_bitset_words;
+        presence_update_device = other.presence_update_device;
+        presence_update_capacity = other.presence_update_capacity;
+        presence_slot_states = std::move(other.presence_slot_states);
         host_token_graph_staging = other.host_token_graph_staging;
         host_token_graph_staging_bytes = other.host_token_graph_staging_bytes;
         host_ctx_graph_staging = other.host_ctx_graph_staging;
@@ -2596,6 +2786,12 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         other.batch_graph_cache = {};
         other.batch_graph_cursor = 0;
         other.graph_token_bitmask_staging = nullptr;
+        other.presence_bitsets = nullptr;
+        other.presence_bitset_slots = 0u;
+        other.presence_bitset_words = 0u;
+        other.presence_update_device = nullptr;
+        other.presence_update_capacity = 0u;
+        other.presence_slot_states.clear();
         other.host_token_graph_staging = nullptr;
         other.host_token_graph_staging_bytes = 0;
         other.host_ctx_graph_staging = nullptr;
@@ -2650,6 +2846,7 @@ Executor& Executor::operator=(Executor&& other) noexcept {
 bool Executor::is_shutdown() const noexcept {
     return host_request_staging == nullptr && host_pending_staging == nullptr &&
            batch_context == nullptr && graph_token_bitmask_staging == nullptr &&
+           presence_bitsets == nullptr && presence_update_device == nullptr &&
            batch_context_storage.device_struct.allocation_base() == nullptr;
 }
 
@@ -2778,6 +2975,22 @@ Status executor_shutdown(Executor& ex) noexcept {
             first_error = Status::hip_error("hipFree graph_token_bitmask_staging", hipGetErrorString(err), __FILE__, __LINE__);
         ex.graph_token_bitmask_staging = nullptr;
     }
+    if (ex.presence_bitsets != nullptr) {
+        const hipError_t err = hipFree(ex.presence_bitsets);
+        if (first_error.ok() && err != hipSuccess)
+            first_error = Status::hip_error("hipFree presence_bitsets", hipGetErrorString(err), __FILE__, __LINE__);
+        ex.presence_bitsets = nullptr;
+    }
+    ex.presence_bitset_slots = 0u;
+    ex.presence_bitset_words = 0u;
+    ex.presence_slot_states.clear();
+    if (ex.presence_update_device != nullptr) {
+        const hipError_t err = hipFree(ex.presence_update_device);
+        if (first_error.ok() && err != hipSuccess)
+            first_error = Status::hip_error("hipFree presence_update_device", hipGetErrorString(err), __FILE__, __LINE__);
+        ex.presence_update_device = nullptr;
+    }
+    ex.presence_update_capacity = 0u;
     if (ex.host_token_graph_staging != nullptr) {
         hipError_t err = hipHostFree(ex.host_token_graph_staging);
         if (first_error.ok() && err != hipSuccess) {

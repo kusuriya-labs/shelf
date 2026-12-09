@@ -32,7 +32,8 @@ static void expect_mode(const SamplingConfig& c, bool sample, uint64_t index,
     const auto r = make_sampling_request(c, sample, index);
     const bool ok = r.mode == want && r.sample_index == index &&
                     r.temperature == c.temperature && r.top_p == c.top_p &&
-                    r.min_p == c.min_p && r.top_k == c.top_k && r.seed == c.seed;
+                    r.min_p == c.min_p && r.presence_penalty == c.presence_penalty &&
+                    r.top_k == c.top_k && r.seed == c.seed;
     if (!ok) ++g_fail;
     std::printf("  [%-28s] %s\n", msg, ok ? "PASS" : "FAIL");
 }
@@ -74,6 +75,21 @@ int main() {
         c.top_k = 16u;
         c.seed = 42u;
         expect_ok(c, "top_k + min_p + seed accepted");
+    }
+    for (float p : {-2.0f, -0.5f, 0.0f, 0.75f, 2.0f}) {
+        SamplingConfig c;
+        c.presence_penalty = p;
+        expect_ok(c, "presence_penalty accepted");
+    }
+    {
+        SamplingConfig c;
+        c.presence_penalty = 0.25f;
+        if (sampling_config_is_default(c)) {
+            ++g_fail;
+            std::printf("  [presence is not default]      FAIL\n");
+        } else {
+            std::printf("  [presence is not default]      PASS\n");
+        }
     }
     {
         SamplingConfig c;
@@ -136,6 +152,26 @@ int main() {
         SamplingConfig c;
         c.min_p = std::numeric_limits<float>::quiet_NaN();
         expect_reject(c, "NaN min_p");
+    }
+    {
+        SamplingConfig c;
+        c.presence_penalty = -2.01f;
+        expect_reject(c, "presence_penalty below -2");
+    }
+    {
+        SamplingConfig c;
+        c.presence_penalty = 2.01f;
+        expect_reject(c, "presence_penalty above 2");
+    }
+    {
+        SamplingConfig c;
+        c.presence_penalty = std::numeric_limits<float>::quiet_NaN();
+        expect_reject(c, "NaN presence_penalty");
+    }
+    {
+        SamplingConfig c;
+        c.presence_penalty = std::numeric_limits<float>::infinity();
+        expect_reject(c, "inf presence_penalty");
     }
 
     std::printf("sampling request mapping\n");

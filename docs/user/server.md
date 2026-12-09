@@ -449,21 +449,21 @@ TP=2 と FP8 KV を使う。
 model / messages / stream
 stream_options（include_usage のみ）
 max_tokens / max_completion_tokens（両方指定で値が異なる場合は reject）
-temperature / top_p / min_p / top_k / seed / post_thinking / stop
+temperature / top_p / min_p / top_k / presence_penalty / seed / post_thinking / stop
 tools / tool_choice
 reasoning_effort（low / medium / xhigh）
 chat_template_kwargs（enable_thinking / preserve_thinking）
-n=1 / frequency_penalty=0 / presence_penalty=0
+n=1 / frequency_penalty=0
 ```
 
 `stop` は非空文字列または 1〜4 個の非空文字列の配列を受理する。最初に一致した文字列より前の `content` を返し、生成を cancel して `finish_reason="stop"` とする。stream では一致しうる末尾を保留する。`reasoning_content` と、tools を指定した場合の tool call の markup・引数には適用せず、tool call の前後をまたぐ一致も扱わない。stop の一致時の `completion_tokens` は一致までにサーバが受信した生成 token 数であり、非表示の stop や reasoning を含む。cancel 前に compute が先行生成した token は含まれない場合がある。prefix cache の hit 数は cancel 時には返らない。
 
-Chat では `user`、`metadata`、`service_tier`、`parallel_tool_calls=true` を受理するが、使用しない。`store` は `false` のみ受理し、`true` は拒否する。`frequency_penalty` と `presence_penalty` は未指定または 0 のみ受理する。
+Chat では `user`、`metadata`、`service_tier`、`parallel_tool_calls=true` を受理するが、使用しない。`store` は `false` のみ受理し、`true` は拒否する。`frequency_penalty` は未指定または 0 のみ受理する。`presence_penalty` は `[-2.0, 2.0]` の有限数値（未指定または `null` で `0.0`）を受理し、当該リクエストの生成済みトークン（プロンプトは対象外）のロジットから `presence_penalty` を減算する（Hy4-flash では非 0 を HTTP 400 で拒否する）。
 
 `top_k` / `min_p` / `post_thinking` は Shelf extension である。指定がない値の既定は
-`temperature=0`（greedy）/ `top_p=1.0` / `min_p=0.0` / `top_k=0` で、`post_thinking` は未指定（無効）である。`seed` を省略または `null` にした場合はリクエストごとにランダムな 63-bit 正整数（`1`〜`2^63 - 1`）を自動発行する（`seed=0` を含む有効整数を明示指定した場合はその値をそのまま使用する）。
+`temperature=0`（greedy）/ `top_p=1.0` / `min_p=0.0` / `presence_penalty=0.0` / `top_k=0` で、`post_thinking` は未指定（無効）である。`seed` を省略または `null` にした場合はリクエストごとにランダムな 63-bit 正整数（`1`〜`2^63 - 1`）を自動発行する（`seed=0` を含む有効整数を明示指定した場合はその値をそのまま使用する）。
 
-`post_thinking` を指定すると、思考終了トークン（`</think>`）確定後の回答フェーズのみサンプリングパラメータを上書きする（`temperature` / `top_p` / `min_p` / `top_k` のうち 1 項目以上を指定、省略項目と `seed` はベース設定を継承）。`chat_template_kwargs.enable_thinking=false` との併用、非 reasoning モデル、単一 close token を持たないモデル、および Hy4-flash では HTTP 400 で拒否する。境界契約の詳細は [../developer/sampling.md](../developer/sampling.md#思考終了後のサンプリング) を参照。
+`post_thinking` を指定すると、思考終了トークン（`</think>`）確定後の回答フェーズのみサンプリングパラメータを上書きする（`temperature` / `top_p` / `min_p` / `presence_penalty` / `top_k` のうち 1 項目以上を指定、省略項目と `seed` はベース設定を継承）。`chat_template_kwargs.enable_thinking=false` との併用、非 reasoning モデル、単一 close token を持たないモデル、および Hy4-flash では HTTP 400 で拒否する。境界契約の詳細は [../developer/sampling.md](../developer/sampling.md#思考終了後のサンプリング) を参照。
 
 ```json
 {
@@ -647,7 +647,7 @@ request の KV / GDN / token stream には影響しない。
 message として扱う。tool は `type: function`、`name`、`description`、
 `parameters` を同じ object に置く。tool の実行と結果の再送はクライアントが行う。
 
-`max_output_tokens`、`temperature`、`top_p`、`seed`、`post_thinking`、`reasoning.effort`
+`max_output_tokens`、`temperature`、`top_p`、`presence_penalty`、`seed`、`post_thinking`、`reasoning.effort`
 （`low` / `medium` / `xhigh`）、`tool_choice`（`auto` / `none` / `required` / 関数名指定）、
 `parallel_tool_calls: true`、`truncation: disabled`、空の `include` または
 `include: ["reasoning.encrypted_content"]` を受け付ける。後者を指定しても暗号化された思考は返さない。
@@ -681,7 +681,7 @@ for event in client.responses.create(model="shelf", input="こんにちは", str
 
 未知のトップレベルキーは HTTP 400（`code=unsupported_parameter`）で拒否する。明示的に受理して無視するキーは、Chat と Responses の各節に列挙したものに限る。
 
-Chat Completions では、非 0 の `frequency_penalty` / `presence_penalty`、`top_logprobs`、`prediction`、`modalities`、`audio`、`web_search_options` も未対応。次の一覧も Chat Completions に適用する。Responses の未対応項目は上記の節に記載する。
+Chat Completions では、非 0 の `frequency_penalty`、`top_logprobs`、`prediction`、`modalities`、`audio`、`web_search_options` も未対応。次の一覧も Chat Completions に適用する。Responses の未対応項目は上記の節に記載する。
 
 ```text
 reasoning

@@ -166,6 +166,32 @@ void test_sampling() {
                   err.code == "invalid_argument" && err.message == "seed must be an integer",
               "sampling seed non-integer");
     }
+    {
+        SamplingConfig s;
+        StdioParseError err;
+        check(parse_stdio_sampling(parse_json(R"({"presence_penalty":1.25})"), s, err) &&
+                  s.presence_penalty == 1.25f,
+              "sampling positive presence_penalty");
+        check(parse_stdio_sampling(parse_json(R"({"presence_penalty":-2.0})"), s, err) &&
+                  s.presence_penalty == -2.0f,
+              "sampling negative boundary presence_penalty");
+        check(parse_stdio_sampling(parse_json(R"({"presence_penalty":null})"), s, err) &&
+                  s.presence_penalty == 0.0f,
+              "sampling zero presence_penalty");
+    }
+    for (const std::string& raw : {
+             std::string(R"({"presence_penalty":true})"),
+             std::string(R"({"presence_penalty":"0.5"})"),
+             std::string(R"({"presence_penalty":-2.01})"),
+             std::string(R"({"presence_penalty":2.01})"),
+             std::string(R"({"presence_penalty":2.00000001})"),
+         }) {
+        SamplingConfig s;
+        StdioParseError err;
+        check(!parse_stdio_sampling(parse_json(raw), s, err) &&
+                  err.code == "invalid_argument",
+              "sampling invalid presence_penalty rejected");
+    }
 }
 
 void test_thinking() {
@@ -370,7 +396,7 @@ void test_post_thinking() {
         StdioParsedGenerate out;
         StdioParseError err;
         check(parse_stdio_generate_fields(
-                  parse_json(R"({"op":"generate","request_id":21,"input_ids":[1,2],"max_new_tokens":8,"temperature":1.0,"reasoning_close_token":248069,"post_thinking":{"temperature":0.6,"top_p":0.85,"min_p":0.05,"top_k":12}})"),
+                  parse_json(R"({"op":"generate","request_id":21,"input_ids":[1,2],"max_new_tokens":8,"temperature":1.0,"presence_penalty":0.5,"reasoning_close_token":248069,"post_thinking":{"temperature":0.6,"top_p":0.85,"min_p":0.05,"presence_penalty":-0.5,"top_k":12}})"),
                   false, kMaxSeq, kVocab, out, err) &&
                   out.post_thinking.enabled &&
                   out.post_thinking.open_token == -1 &&
@@ -378,8 +404,18 @@ void test_post_thinking() {
                   out.post_thinking.sampling.temperature == 0.6f &&
                   out.post_thinking.sampling.top_p == 0.85f &&
                   out.post_thinking.sampling.min_p == 0.05f &&
+                  out.post_thinking.sampling.presence_penalty == -0.5f &&
                   out.post_thinking.sampling.top_k == 12u,
-              "post_thinking all 4 fields without open_token");
+              "post_thinking all fields without open_token");
+    }
+    {
+        StdioParsedGenerate out;
+        StdioParseError err;
+        check(parse_stdio_generate_fields(
+                  parse_json(R"({"op":"generate","request_id":210,"input_ids":[1,2],"max_new_tokens":8,"presence_penalty":0.75,"reasoning_close_token":248069,"post_thinking":{"temperature":0.6}})"),
+                  false, kMaxSeq, kVocab, out, err) &&
+                  out.post_thinking.sampling.presence_penalty == 0.75f,
+              "post_thinking inherits base presence_penalty");
     }
 
     const char* bad_cases[] = {
@@ -396,6 +432,9 @@ void test_post_thinking() {
         R"({"op":"generate","request_id":29,"input_ids":[1],"max_new_tokens":4,"reasoning_close_token":10,"post_thinking":{"top_k":-1}})",
         R"({"op":"generate","request_id":30,"input_ids":[1],"max_new_tokens":4,"reasoning_open_token":10,"reasoning_close_token":10,"post_thinking":{"temperature":0.6}})",
         R"({"op":"generate","request_id":31,"input_ids":[1],"max_new_tokens":4,"reasoning_open_token":248320,"reasoning_close_token":10,"post_thinking":{"temperature":0.6}})",
+        R"({"op":"generate","request_id":32,"input_ids":[1],"max_new_tokens":4,"reasoning_close_token":10,"post_thinking":{"presence_penalty":2.5}})",
+        R"({"op":"generate","request_id":33,"input_ids":[1],"max_new_tokens":4,"reasoning_close_token":10,"post_thinking":{"presence_penalty":-2.5}})",
+        R"({"op":"generate","request_id":34,"input_ids":[1],"max_new_tokens":4,"reasoning_close_token":10,"post_thinking":{"presence_penalty":true}})",
     };
     for (std::size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); ++i) {
         StdioParsedGenerate out;

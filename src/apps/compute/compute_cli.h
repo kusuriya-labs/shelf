@@ -19,6 +19,7 @@ struct ComputePostThinkingOptions {
     std::optional<float> temperature;
     std::optional<float> top_p;
     std::optional<float> min_p;
+    std::optional<float> presence_penalty;
     std::optional<uint32_t> top_k;
     int32_t open_token = -1;
     int32_t close_token = -1;
@@ -29,13 +30,15 @@ struct ComputePostThinkingOptions {
         base.temperature = temperature.value_or(base.temperature);
         base.top_p = top_p.value_or(base.top_p);
         base.min_p = min_p.value_or(base.min_p);
+        base.presence_penalty = presence_penalty.value_or(base.presence_penalty);
         base.top_k = top_k.value_or(base.top_k);
         return base;
     }
 
     bool has_sampling_override() const noexcept {
         return temperature.has_value() || top_p.has_value() ||
-               min_p.has_value() || top_k.has_value();
+               min_p.has_value() || presence_penalty.has_value() ||
+               top_k.has_value();
     }
 
     bool any_set() const noexcept {

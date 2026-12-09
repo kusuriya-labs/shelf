@@ -55,7 +55,6 @@ PLAIN_TOOL = {
 REJECTED = [
     ("store-true", {"store": True}, "store"),
     ("frequency-penalty", {"frequency_penalty": 1}, "frequency_penalty"),
-    ("presence-penalty", {"presence_penalty": -1}, "presence_penalty"),
     *[(key, {key: value}, key) for key, value in [
         ("logit_bias", {}), ("logprobs", True), ("top_logprobs", 2),
         ("prediction", {}), ("modalities", ["audio"]), ("audio", {}),
@@ -105,7 +104,8 @@ def unit_main() -> int:
             checker.check(label, False, "accepted")
     for key, value in [("user", "u"), ("store", False), ("metadata", {"x": "y"}),
                        ("service_tier", "auto"), ("parallel_tool_calls", True),
-                       ("frequency_penalty", 0), ("presence_penalty", 0)]:
+                       ("frequency_penalty", 0), ("presence_penalty", 0),
+                       ("presence_penalty", -1), ("presence_penalty", 2.0)]:
         try:
             parse_chat_request({**base, key: value})
             checker.check(f"accept-{key}", True)

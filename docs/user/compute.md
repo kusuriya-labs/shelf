@@ -1,6 +1,6 @@
 # shelf-compute
 
-単一request推論アプリ。greedy / temperature / top-k / top-p / min-p デコード。BF16 modelと量子化model
+単一request推論アプリ。greedy / temperature / top-k / top-p / min-p / presence_penalty デコード。BF16 modelと量子化model
 （`shelf_quantization.json` による自動検出）の両方に対応。
 
 PLaMo 3 Translate（**実験的対応**）0.8B / 2B / 8B の BF16 checkpoint は単一 GPU の `shelf-compute` で利用できる。
@@ -85,11 +85,13 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--temperature F` | sampling temperature (default 0 = greedy) |
 | `--top-p F` | nucleus sampling threshold in (0, 1] (default 1) |
 | `--min-p F` | min-p threshold in [0, 1] (default 0 = disabled) |
+| `--presence-penalty F` | presence penalty in [-2, 2] (default 0 = disabled) |
 | `--top-k N` | keep the N highest logits (default 0 = disabled) |
 | `--seed N` | sampling seed (default 0) |
 | `--post-thinking-temperature F` | temperature override after thinking close token (opt-in) |
 | `--post-thinking-top-p F` | top-p override after thinking close token (opt-in) |
 | `--post-thinking-min-p F` | min-p override after thinking close token (opt-in) |
+| `--post-thinking-presence-penalty F` | presence penalty override after thinking close token (opt-in) |
 | `--post-thinking-top-k N` | top-k override after thinking close token (opt-in) |
 | `--post-thinking-close-token ID` | thinking close token ID for post-thinking override (default auto from tokenizer.json) |
 | `--post-thinking-open-token ID` | thinking open token ID for post-thinking override (default auto from tokenizer.json) |
@@ -314,6 +316,7 @@ dense checkpoint を TP=2 で動かす場合:
 [../developer/dflash2.md](../developer/dflash2.md) を参照。
 
 DFlash2 のニューラル提案数は block size 8 で最大 7 個、block size 16 で最大 15 個。ターゲット側にも上限があり、`qwen4_exp` の実行経路を使うチェックポイント（Qwen4-35B-A3B の EXL3-INT8 形式を含む）では 6 個となる。起動時の `drafts capped` と `DFLASH2_DRAFTS` で実効値を確認できる。単一 GPU の線形検証ではコピーで補った候補を含めて最大 16 行を使える。
+PLE 状態を持つ Qwen4-35B-A3B のターゲットではチェーン検証を使用する。DFlash2 の木検証を指定すると起動時にエラーになる。
 単発 CLI と 1 セッションの stdio では、`--dflash2-prefill-rows 16` で drafter の prefill 幅を 16 行にできる。
 
 `--dflash2-adaptive` を指定すると、単発 CLI と stdio は TP=2 でも要求ごとに draft 数 `K` を調整する。

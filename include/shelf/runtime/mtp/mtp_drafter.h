@@ -234,6 +234,8 @@ struct MtpDrafter {
     bool needs_block_align = false;
     uint64_t sample_index = 0;
     SamplingConfig sampling;
+    const int32_t* presence_tokens = nullptr;
+    uint32_t presence_token_count = 0u;
     uint32_t max_seq_len = 0;
     uint32_t num_drafts = 0;
     uint32_t verify_capacity = 0;

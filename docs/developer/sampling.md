@@ -5,8 +5,8 @@ MTP の sampling とは別物で、target LM の logits から次 token を決�
 
 ## 範囲
 
-- 対象: target logits → greedy / temperature / top-k / top-p / min-p → next token
-- 対象外: typical-p、penalty 系、beam search、DFlash2 CandidateSelector
+- 対象: target logits → token bitmask / logit bias / presence_penalty / ja_langmix_guard → greedy / temperature / top-k / top-p / min-p → next token
+- 対象外: typical-p、frequency_penalty、beam search、DFlash2 CandidateSelector
 - DFlash2 verify は `SamplingConfig` と `sample_index` を `ScheduledRequest` に渡す。
   stochastic の verify は target の sample 結果と draft を比較する sample-and-compare
   で、round ごとに検証した物理行数だけ `sample_index` を進める
@@ -21,6 +21,7 @@ MTP の sampling とは別物で、target LM の logits から次 token を決�
 | `temperature` | `0.0f` | `0` は greedy。`> 0` で stochastic |
 | `top_p` | `1.0f` | nucleus の累積 mass 閾値。`(0, 1]` |
 | `min_p` | `0.0f` | 最大確率に対する相対下限。`[0, 1]`、`0` は無効 |
+| `presence_penalty` | `0.0f` | 生成済みトークンへの存在ペナルティ。`[-2, 2]`、`0` は無効 |
 | `top_k` | `0` | 上位 k token だけを残す。`0` は無効 |
 | `seed` | `0` | RNG seed（C++ `SamplingConfig` 既定値は `0`。`shelf-server` 省略時は `1`〜`2^63 - 1` を自動発行） |
 
@@ -29,10 +30,11 @@ validation:
 - `temperature` は finite かつ `>= 0`
 - `top_p` は finite かつ `> 0` かつ `<= 1`
 - `min_p` は finite かつ `>= 0` かつ `<= 1`
+- `presence_penalty` は finite かつ `>= -2` かつ `<= 2`
 - `top_k` は任意（`0` が無効。語彙数以上を指定しても `0` と同じ）
 - `seed` は 64bit 整数。`shelf-compute` 単体の `SamplingConfig` / CLI 既定値は `0` だが、`shelf-server`（`/v1/chat/completions`・`/v1/responses`）では省略または `null` 時にリクエストごとに暗号学的乱数（`1`〜`2^63 - 1`）を発行し、`seed=0` を含む明示指定時はその正確な値をそのまま渡す
 
-`temperature == 0` のとき `top_p` / `min_p` / `top_k` は結果に影響しない。
+`temperature == 0` のとき `top_p` / `min_p` / `top_k` は結果に影響しない。`presence_penalty` は greedy（`temperature == 0`）と stochastic（`temperature > 0`）の両方でサンプリング前にロジットへ適用する。
 
 ## mode 決定
 
@@ -225,10 +227,10 @@ stochastic が 0 なら従来の greedy path を使う。
 
 ## Device contract
 
-- `DeviceSamplingParams`（48 byte）が `DeviceRequestDescriptor` に入る
+- `DeviceSamplingParams`（48 byte）が `DeviceRequestDescriptor`（80 byte）に入る
 - `DeviceBatchContext::output_sampling_params` に per-output の sampling params が並ぶ
 - `prepare_batch_descriptor_kernel` が `output_index + j` へ書き、multi-output では
-  `sample_index + j` とする
+  `sample_index + j` とする。ペナルティが有効なバッチでは、係数・履歴の参照先・投機検証の行位置を別の配列で渡す
 - logits は device に留まる。host は logits を読まないし sort もしない
 - host に戻るのは sampled token（I32）だけ
 
@@ -318,13 +320,27 @@ TP decode Graph の再利用には、出力数、sampling の実装と分割数�
 起動時に `--logit-bias-file <path>` が指定された場合のみ有効になる opt-in 機能である（既定未指定）。未指定時および有効エントリ数が 0 のときは、GPU メモリ確保とバイアス適用カーネルの起動を行わない。
 
 - **ファイル形式と検証**: `load_logit_bias_file` が起動時に 1 回ファイルを読み込み、テキスト形式（各行 `token_id:bias` または `token_id bias`、`#` コメントと空行を無視）および JSON オブジェクト形式（`{"12345": -12.0}`）を受理する。重複する `token_id` は後出の値で上書きし、`0.0` エントリは除外したうえで `token_id` 昇順のスパース配列 `LogitBiasEntry{uint32_t token_id, float bias}` へ正規化する。値が `-100.0f` 以下のエントリは `-INFINITY`（ハード禁止）として扱い、語彙範囲外の ID・不正な構文・`NaN` / `Inf`（FP32 オーバーフローを含む）は起動時エラーで拒否する。
-- **GPU スパース適用と実行順**: 有効なエントリがあるときは単一 GPU のターゲットで LM head の候補絞り込みを無効にし、全語彙のロジットにバイアスを適用する。起動時に構成内の全 GPU デバイスへ 1 回転送し、`sampling_dispatch.hip` の optimized `SAMPLING` 経路で token bitmask 適用後・`--ja-langmix-guard` およびサンプリング前に `apply_logit_bias_impl` を起動する（`--ja-langmix-guard` と合成適用でき、HIP Graph キャプチャ形状を維持する）。`sampling[row].mode != 0` の行のみ対象とし、投機デコードのドラフトが分割語彙を使う場合はそのローカル ID への適用を省く。ターゲット検証では全語彙を使う。カーネルでも `token_id >= vocab_size` は安全にスキップし、既に `-INFINITY`（bitmask 禁止等）の要素は有限加算で復元しない。有効時は `Correctness` サンプリングへのフォールバックを `unsupported` とし、TP の `SHELF_TP_ARGMAX` 高速パスをバイパスして通常 `SAMPLING` 経路を通す。
+- **GPU スパース適用と実行順**: 有効なエントリがあるときは単一 GPU のターゲットで LM head の候補絞り込みを無効にし、全語彙のロジットにバイアスを適用する。起動時に構成内の全 GPU デバイスへ 1 回転送し、`sampling_dispatch.hip` の optimized `SAMPLING` 経路で token bitmask 適用後・`presence_penalty`・`--ja-langmix-guard` およびサンプリング前に `apply_logit_bias_impl` を起動する（`--ja-langmix-guard` と合成適用でき、HIP Graph キャプチャ形状を維持する）。`sampling[row].mode != 0` の行のみ対象とし、投機デコードのドラフトが分割語彙を使う場合はそのローカル ID への適用を省く。ターゲット検証では全語彙を使う。カーネルでも `token_id >= vocab_size` は安全にスキップし、既に `-INFINITY`（bitmask 禁止等）の要素は有限加算で復元しない。有効時は `Correctness` サンプリングへのフォールバックを `unsupported` とし、TP の `SHELF_TP_ARGMAX` 高速パスをバイパスして通常 `SAMPLING` 経路を通す。
+
+## `presence_penalty`
+
+OpenAI 互換の生成トークン存在ペナルティ（`[-2.0, 2.0]`、既定 `0.0`）。
+
+- **数理定義**: 当該リクエストで既に生成されたトークン集合 $G$（プロンプトトークンは含めない）に 1 回以上出現したトークン $t \in G$ に対し、サンプリング前のロジットを $\text{logit}[t] \leftarrow \text{logit}[t] - \text{presence\_penalty}$ と更新する。正の値は再利用を抑止し、負の値は再利用を促進する。同一トークンが複数回生成されても減算は 1 回のみであり、既に `-INFINITY`（token bitmask や禁止バイアス）の要素は `-INFINITY` のまま維持する。
+- **適用順**: `token_bitmask` → `logit_bias` → `presence_penalty` → `ja_langmix_guard` → `temperature` / `top_k` / `top_p` / `min_p` の順に適用する。
+- **ゼロオーバーヘッド既定経路**: バッチ内に `presence_penalty != 0.0` の要求がない場合、ビットセット用 VRAM 確保、H2D 転送、追加カーネル起動のいずれも一切行わず、`head_screen`・`SHELF_TP_ARGMAX`・HIP Graph キャッシュキーも未変更のままである。
+- **GPU スロット管理と HIP Graph / 投機 / 並列対応**:
+  - `Executor` は `presence_penalty != 0.0` の初回バッチで `max_sequences × ceil(vocab_size / 32)` の固定アドレス GPU ビットセット（1 スロット約 31 KiB）を遅延確保し、`RequestHandle::generation` の変化を検知してスロット再利用・キャンセル・prefix cache 復元時に自動でゼロ初期化する。
+  - 各ステップの Graph 実行前に、未反映の新規確定トークンのみを `mark_presence_tokens_impl` で差分更新し、Graph 内では固定アドレスのビットセットから `apply_presence_penalty_impl`（ビットセットワード走査）で対象トークンのみを更新する。`GraphCacheSlot::has_presence_penalty` および `TpSegmentGraphKey::has_presence_penalty` でキャッシュキーを分離する。
+  - `presence_penalty != 0.0` を含むバッチでは、そのバッチに限り `head_screen`（LM head 候補絞り込み）と TP の `SHELF_TP_ARGMAX` 高速パスをバイパスし、全語彙ロジットに対して正確に適用する。TP=2/4・PP=2/4 では各ランク／最終ステージの `Executor` がホスト側の確定済みトークン列から独立して同期する。
+  - MTP・DFlash2（チェーン検証／ツリー検証／逐次検証）・Online N-gram の並列検証では、確定済みビットセット $G$ に加えて、`SPEC_VERIFY` 行 $j \ge 1$ の入力トークン列（チェーンでは `token_ids[row_begin + 1 .. row_begin + j]`、ツリーでは `tree_row_parent` の非ルート祖先列）のうち $G$ 未登録かつ重複しないトークンにも 1 回だけペナルティを適用し、非投機 AR デコードと同じロジット意味論を保つ。次のステップでビットセットに追加するのは、受理トークンとターゲットが確定した補正・ボーナストークンである。並列検証と単一行デコードでターゲットのロジットに数値差がある場合、同じ補正を適用しても選択する ID が異なることがある。
 
 ## 思考終了後のサンプリング
 
 `post_thinking` を指定すると、思考終了トークンの次のトークンから回答用の
-`temperature`、`top_p`、`min_p`、`top_k` を使用する。省略した項目はベース設定を引き継ぐ。
+`temperature`、`top_p`、`min_p`、`presence_penalty`、`top_k` を使用する。省略した項目はベース設定を引き継ぐ。
 `seed` は要求全体で共通とし、日本語ガードにはその時点の `langmix_guard_flags` を渡す。
+`presence_penalty` の対象となる生成済みトークン集合は思考領域と回答領域を通じて要求全体で共有し、フェーズ切替時に適用係数のみを切り替える。
 
 開始時の設定はプロンプト内の最後の思考タグで決まる。終了タグなら最初の生成トークンから
 回答用の設定を使う。開始タグの場合とタグがない場合はベース設定で始める。

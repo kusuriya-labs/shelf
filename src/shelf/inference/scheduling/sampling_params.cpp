@@ -25,6 +25,15 @@ Status validate_sampling_config(const SamplingConfig& config) {
     if (config.min_p < 0.0f || config.min_p > 1.0f) {
         return Status::invalid_argument("sampling min_p must be in [0, 1]", __FILE__, __LINE__);
     }
+    if (!std::isfinite(config.presence_penalty)) {
+        return Status::invalid_argument("sampling presence_penalty must be finite", __FILE__,
+                                        __LINE__);
+    }
+    if (config.presence_penalty < kMinPresencePenalty ||
+        config.presence_penalty > kMaxPresencePenalty) {
+        return Status::invalid_argument("sampling presence_penalty must be in [-2, 2]", __FILE__,
+                                        __LINE__);
+    }
     return Status::make_ok();
 }
 
@@ -106,6 +115,7 @@ SamplingRequest make_sampling_request(
     request.temperature = config.temperature;
     request.top_p = config.top_p;
     request.min_p = config.min_p;
+    request.presence_penalty = config.presence_penalty;
     request.top_k = config.top_k;
     request.seed = config.seed;
     request.sample_index = sample_index;

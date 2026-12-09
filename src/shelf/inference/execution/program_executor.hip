@@ -463,6 +463,7 @@ bool greedy_argmax_allowed(const HostExecutionContext& ctx) {
         probe.temperature = sampling.temperature;
         probe.top_p = sampling.top_p;
         probe.min_p = sampling.min_p;
+        probe.presence_penalty = ctx.has_presence_penalty ? 1.0f : 0.0f;
         probe.top_k = sampling.top_k;
         probe.has_token_bitmask = sampling.token_bitmask != nullptr;
         if (!::shelf::runtime::tp_greedy_argmax_eligible(probe)) return false;
@@ -672,6 +673,12 @@ static Result<DispatchStepResult> launch_single_dispatch(
         if (optimized.value().kind == OptimizedLaunchKind::Skipped) {
             return DispatchStepResult{false, optimized.value().dispatch_count, SemPath::Optimized, 0};
         }
+    }
+    if (binding.kernel_id == ::shelf::runtime::KernelId::SAMPLING && ctx.presence_rows != nullptr) {
+        auto input = resolve_host_value(program, ::shelf::runtime::ValueId{binding.input_slots[0]}, ctx);
+        if (!input.ok()) return input.status();
+        auto st = apply_sampling_presence(ctx, input.value(), binding.rotary_dim, stream);
+        if (!st.ok()) return st;
     }
     const FallbackDomain domain = fallback_domain(program, binding, ctx);
     if (domain.grouped) {
@@ -943,8 +950,11 @@ TpSegmentGraphKey tp_segment_graph_key(const ::shelf::runtime::Program& program,
             break;
         }
     }
-    for (uint32_t i = 0; i < ctx.staged_request_count; ++i)
+    key.has_presence_penalty = ctx.has_presence_penalty;
+    for (uint32_t i = 0; i < ctx.staged_request_count; ++i) {
         key.has_token_bitmask |= ctx.staged_requests[i].sampling.token_bitmask != nullptr;
+    }
+    key.presence_rows_ptr = ctx.presence_rows;
     key.graph_flags =
         (ctx.sampled_ids_only ? 1u : 0u) |
         (greedy_argmax_allowed(ctx) ? 2u : 0u) |

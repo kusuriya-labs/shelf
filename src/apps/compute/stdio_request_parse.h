@@ -102,6 +102,16 @@ inline bool parse_stdio_request_id(const nlohmann::json& request, int64_t& out) 
     return parse_stdio_int64(request["request_id"], out);
 }
 
+inline bool read_presence_penalty(const nlohmann::json& object, float& penalty) {
+    auto it = object.find("presence_penalty");
+    if (it == object.end()) return true;
+    if (it->is_null()) {
+        penalty = 0.0f;
+        return true;
+    }
+    return it->is_number() && narrow_presence_penalty(it->get<double>(), penalty);
+}
+
 inline bool parse_stdio_sampling(const nlohmann::json& request,
                                  shelf::scheduling::SamplingConfig& sampling,
                                  StdioParseError& error) {
@@ -125,6 +135,10 @@ inline bool parse_stdio_sampling(const nlohmann::json& request,
             return false;
         }
         sampling.min_p = request["min_p"].get<float>();
+    }
+    if (!read_presence_penalty(request, sampling.presence_penalty)) {
+        error = {"invalid_argument", "presence_penalty must be in [-2, 2]"};
+        return false;
     }
     if (request.contains("top_k")) {
         if (!request["top_k"].is_number_integer()) {
@@ -231,7 +245,8 @@ inline bool parse_stdio_post_thinking(
     }
     for (const auto& entry : raw.items()) {
         const std::string& key = entry.key();
-        if (key != "temperature" && key != "top_p" && key != "min_p" && key != "top_k") {
+        if (key != "temperature" && key != "top_p" && key != "min_p" &&
+            key != "presence_penalty" && key != "top_k") {
             error = {"invalid_argument", "unknown post_thinking field: " + key};
             return false;
         }
@@ -253,6 +268,10 @@ inline bool parse_stdio_post_thinking(
     };
     if (!read_value("temperature", max_sampling_temperature, merged.temperature) ||
         !read_value("top_p", 1.0, merged.top_p) || !read_value("min_p", 1.0, merged.min_p)) {
+        return false;
+    }
+    if (!read_presence_penalty(raw, merged.presence_penalty)) {
+        error = {"invalid_argument", "post_thinking.presence_penalty must be in [-2, 2]"};
         return false;
     }
     if (raw.contains("top_k")) {
@@ -281,7 +300,7 @@ inline bool parse_stdio_post_thinking(
 inline bool is_allowed_generate_field(const std::string& key, bool mtp_path) {
     if (key == "op" || key == "request_id" || key == "input_ids" ||
         key == "max_new_tokens" || key == "temperature" || key == "top_p" ||
-        key == "min_p" || key == "top_k" || key == "seed" ||
+        key == "min_p" || key == "presence_penalty" || key == "top_k" || key == "seed" ||
         key == "ignore_eos" || key == "reasoning_budget_tokens" ||
         key == "reasoning_open_token" || key == "reasoning_close_token" ||
         key == "post_thinking" ||

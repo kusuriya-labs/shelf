@@ -1595,6 +1595,10 @@ Result<BatchExecutionOutput> run_target(MtpDrafter& drafter,
         sequence, requests, tokens.data(), static_cast<uint32_t>(tokens.size()), prefix,
         output_rows, compute_logits, sample, execution_class, speculative_verify,
         compute_logits ? &sampling : nullptr, sampling_index);
+    if (compute_logits && sample) {
+        requests[0].presence_tokens = drafter.presence_tokens;
+        requests[0].presence_token_count = drafter.presence_token_count;
+    }
     batch.sampled_ids_only = !mtp_top2_enabled();
     if (drafter.tp_hook != nullptr) {
         if (per_rank != nullptr && !per_rank->empty()) {
@@ -2646,6 +2650,8 @@ Result<MtpPrefillOutput> mtp_spec_prefill(
     const uint32_t chunk_limit =
         target.config.max_batch_rows != 0u ? target.config.max_batch_rows : prompt_count;
     drafter.sampling = sampling;
+    drafter.presence_tokens = nullptr;
+    drafter.presence_token_count = 0u;
     int32_t pending = -1;
     std::vector<int32_t> chunk_tokens;
     const auto prefill_started = std::chrono::steady_clock::now();
@@ -2821,17 +2827,42 @@ Result<MtpIterationOutput> mtp_verify_serial(
     uint32_t committed = 0u;
     int32_t pending = pending_token;
     bool finished = false;
+    std::vector<int32_t> serial_presence;
+    const int32_t* saved_presence_tokens = drafter.presence_tokens;
+    const uint32_t saved_presence_count = drafter.presence_token_count;
+    const bool track_serial_presence = drafter.sampling.presence_penalty != 0.0f;
+    if (track_serial_presence && saved_presence_tokens != nullptr && saved_presence_count > 0u) {
+        serial_presence.assign(saved_presence_tokens,
+                               saved_presence_tokens + saved_presence_count);
+    }
+    auto restore_presence = [&]() noexcept {
+        drafter.presence_tokens = saved_presence_tokens;
+        drafter.presence_token_count = saved_presence_count;
+    };
     for (uint32_t i = 0u; i <= drafts; ++i) {
+        if (track_serial_presence) {
+            drafter.presence_tokens = serial_presence.data();
+            drafter.presence_token_count = static_cast<uint32_t>(serial_presence.size());
+        }
         std::vector<int32_t> row{verify_tokens[i]};
         auto step = run_target(
             drafter, target, sequence, row, plan.position + i, true, true, 1u,
             ::shelf::runtime::ExecutionClass::DECODE, false, drafter.sampling,
             drafter.sample_index + i, nullptr, stream);
-        if (!step.ok()) return step.status();
+        if (!step.ok()) {
+            restore_presence();
+            return step.status();
+        }
         Status cache = cache_target_hidden(drafter, target, 0u, 1u, i, stream);
-        if (!cache.ok()) return cache;
+        if (!cache.ok()) {
+            restore_presence();
+            return cache;
+        }
         auto sampled = copy_sampled_token(step.value().sampled_tokens, stream);
-        if (!sampled.ok()) return sampled.status();
+        if (!sampled.ok()) {
+            restore_presence();
+            return sampled.status();
+        }
         log_top2(step.value().logits, 0u, "safe", plan.position + i, 0u);
         committed = i + 1u;
         bool keep_verifying = false;
@@ -2848,10 +2879,14 @@ Result<MtpIterationOutput> mtp_verify_serial(
             output.emitted[emitted++] = sampled.value();
             pending = sampled.value();
         }
+        if (track_serial_presence) {
+            serial_presence.push_back(output.emitted[emitted - 1u]);
+        }
         finished = shelf::scheduling::is_stop_token(target.config.stop_tokens,
                                               output.emitted[emitted - 1u]);
         if (!keep_verifying || finished || emitted >= remaining_tokens) break;
     }
+    restore_presence();
     output.emitted_count = emitted;
     output.num_accepted = accepted;
     output.pending_token = pending;
@@ -3831,6 +3866,8 @@ Result<MtpIterationOutput> mtp_spec_step(
             verify_count == 1u ? ::shelf::runtime::ExecutionClass::DECODE
                                : ::shelf::runtime::ExecutionClass::SPEC_VERIFY,
             true, &drafter.sampling, drafter.sample_index);
+        requests[0].presence_tokens = drafter.presence_tokens;
+        requests[0].presence_token_count = drafter.presence_token_count;
         batch.sampled_ids_only = !mtp_top2_enabled();
         auto pending = submit_batch(target, batch, stream, verify_options[0]);
         if (!pending.ok()) return pending.status();
@@ -5181,6 +5218,19 @@ Result<MtpSpecBatchOutput> mtp_verify_wavefront(
                                                      : context.ranks.front().stream;
     const auto started = std::chrono::steady_clock::now();
     const std::size_t kWavefrontChunk = mtp_wavefront_enabled() ? 4u : 1u;
+    std::vector<std::vector<int32_t>> serial_presence;
+    if (std::any_of(slots.begin(), slots.end(), [](const auto& slot) {
+            return slot.drafter->sampling.presence_penalty != 0.0f;
+        })) serial_presence.resize(count);
+    for (std::size_t i = 0u; i < count; ++i) {
+        if (slots[i].drafter->sampling.presence_penalty != 0.0f &&
+            slots[i].drafter->presence_tokens != nullptr &&
+            slots[i].drafter->presence_token_count > 0u) {
+            serial_presence[i].assign(
+                slots[i].drafter->presence_tokens,
+                slots[i].drafter->presence_tokens + slots[i].drafter->presence_token_count);
+        }
+    }
     for (uint32_t depth = 0u; depth <= max_drafts; ++depth) {
         std::vector<std::size_t> depth_slots;
         for (std::size_t i = 0u; i < count; ++i) {
@@ -5205,6 +5255,10 @@ Result<MtpSpecBatchOutput> mtp_verify_wavefront(
                 req.num_output_rows = 1u;
                 req.sampling = slots[i].drafter->sampling;
                 req.sampling_index = slots[i].drafter->sample_index + depth;
+                if (req.sampling.presence_penalty != 0.0f) {
+                    req.presence_tokens = serial_presence[i].data();
+                    req.presence_token_count = static_cast<uint32_t>(serial_presence[i].size());
+                }
                 token_ids.push_back(verify_tokens[i][depth]);
                 requests.push_back(req);
             }
@@ -5266,6 +5320,10 @@ Result<MtpSpecBatchOutput> mtp_verify_wavefront(
                 } else {
                     results[i].emitted[results[i].emitted_count++] = sampled[b];
                     results[i].pending_token = sampled[b];
+                }
+                if (drafter.sampling.presence_penalty != 0.0f) {
+                    serial_presence[i].push_back(
+                        results[i].emitted[results[i].emitted_count - 1u]);
                 }
                 results[i].finished = !slots[i].ignore_eos && shelf::scheduling::is_stop_token(
                     context.target->config.stop_tokens,
@@ -5634,6 +5692,8 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
             req.num_output_rows = slot_drafts + 1u;
             req.sampling = slot.drafter->sampling;
             req.sampling_index = slot.drafter->sample_index;
+            req.presence_tokens = slot.drafter->presence_tokens;
+            req.presence_token_count = slot.drafter->presence_token_count;
             requests.push_back(req);
         }
 
@@ -5988,6 +6048,8 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
                 req.num_output_rows = 1u;
                 req.sampling = slot.drafter->sampling;
                 req.sampling_index = slot.drafter->sample_index;
+                req.presence_tokens = slot.drafter->presence_tokens;
+                req.presence_token_count = slot.drafter->presence_token_count;
                 requests.push_back(req);
             }
             ScheduledBatch batch;

@@ -59,12 +59,14 @@ class PostThinkingSampling:
     top_p: float
     min_p: float
     top_k: int
+    presence_penalty: float = 0.0
 
     def to_wire(self) -> dict[str, Any]:
         return {
             "temperature": float(self.temperature),
             "top_p": float(self.top_p),
             "min_p": float(self.min_p),
+            "presence_penalty": float(self.presence_penalty),
             "top_k": int(self.top_k),
         }
 
@@ -83,6 +85,7 @@ class ChatRequest:
     min_p: float
     top_k: int
     seed: int
+    presence_penalty: float = 0.0
     stop: tuple[str, ...] = ()
     include_usage: bool = False
     ignore_eos: bool = False
@@ -142,12 +145,14 @@ def reject_unsupported(body: dict) -> None:
         raise OpenAIProtocolError("store must be a boolean", param="store")
     if body.get("store") is True:
         raise OpenAIProtocolError("store=true is not supported", param="store", code="unsupported_parameter")
-    for key in ("frequency_penalty", "presence_penalty"):
-        value = body.get(key)
-        if value is not None and (isinstance(value, bool) or
-                                  not isinstance(value, (int, float)) or value != 0):
-            raise OpenAIProtocolError(
-                f"only {key}=0 is supported", param=key, code="unsupported_parameter")
+    freq = body.get("frequency_penalty")
+    if freq is not None and (isinstance(freq, bool) or
+                             not isinstance(freq, (int, float)) or freq != 0):
+        raise OpenAIProtocolError(
+            "only frequency_penalty=0 is supported",
+            param="frequency_penalty",
+            code="unsupported_parameter",
+        )
     _reject(body, "reasoning", "reasoning is not supported")
     _reject(body, "text", "text is not supported")
     _reject(body, "logit_bias", "logit_bias is not supported")
@@ -313,6 +318,11 @@ def _integer(body: dict, key: str, default: int | None, *, low: int | None = Non
     return value
 
 
+def _presence_penalty(body: dict, default: float = 0.0, *, param: str = "presence_penalty") -> float:
+    value = _number(body, "presence_penalty", default, low=-2.0, high=2.0, param=param)
+    return 0.0 if abs(value) <= 2.0 ** -150 else value
+
+
 def parse_post_thinking(
     body: dict,
     *,
@@ -320,13 +330,14 @@ def parse_post_thinking(
     base_top_p: float,
     base_min_p: float,
     base_top_k: int,
+    base_presence_penalty: float = 0.0,
 ) -> PostThinkingSampling | None:
     raw = body.get("post_thinking")
     if raw is None:
         return None
     if not isinstance(raw, dict):
         raise OpenAIProtocolError("post_thinking must be an object", param="post_thinking")
-    allowed = {"temperature", "top_p", "min_p", "top_k"}
+    allowed = {"temperature", "top_p", "min_p", "presence_penalty", "top_k"}
     for key in raw:
         if key not in allowed:
             raise OpenAIProtocolError(
@@ -336,11 +347,11 @@ def parse_post_thinking(
             )
     if not raw:
         raise OpenAIProtocolError(
-            "post_thinking must specify at least one of temperature, top_p, min_p, top_k",
+            "post_thinking must specify at least one of temperature, top_p, min_p, presence_penalty, top_k",
             param="post_thinking",
         )
     for key, value in raw.items():
-        if value is None:
+        if value is None and key != "presence_penalty":
             raise OpenAIProtocolError(f"post_thinking.{key} must be numeric", param=f"post_thinking.{key}")
     temperature = _number(
         raw, "temperature", base_temperature, low=0.0, param="post_thinking.temperature"
@@ -355,6 +366,10 @@ def parse_post_thinking(
     min_p = _number(
         raw, "min_p", base_min_p, low=0.0, high=1.0, param="post_thinking.min_p"
     )
+    presence_penalty = _presence_penalty(
+        raw, base_presence_penalty if "presence_penalty" not in raw else 0.0,
+        param="post_thinking.presence_penalty"
+    )
     for key, value in (("temperature", temperature), ("top_p", top_p), ("min_p", min_p)):
         if 0.0 < value <= 2.0 ** -150:
             raise OpenAIProtocolError(f"post_thinking.{key} is too small for float32", param=f"post_thinking.{key}")
@@ -367,6 +382,7 @@ def parse_post_thinking(
         top_p=top_p,
         min_p=min_p,
         top_k=top_k,
+        presence_penalty=presence_penalty,
     )
 
 
@@ -549,6 +565,7 @@ def parse_chat_request(body: Any,
     if top_p == 0.0:
         raise OpenAIProtocolError("top_p must be > 0", param="top_p")
     min_p = _number(body, "min_p", 0.0, low=0.0, high=1.0)
+    presence_penalty = _presence_penalty(body, 0.0)
     top_k = _integer(body, "top_k", 0, low=0, high=(1 << 32) - 1)
     seed = _integer(body, "seed", None, low=-(1 << 63), high=(1 << 63) - 1)
     if seed is None:
@@ -559,6 +576,7 @@ def parse_chat_request(body: Any,
         base_top_p=top_p,
         base_min_p=min_p,
         base_top_k=top_k,
+        base_presence_penalty=presence_penalty,
     )
     include_usage = _stream_options_include_usage(body)
     ignore_eos = body.get("ignore_eos", False)
@@ -623,6 +641,7 @@ def parse_chat_request(body: Any,
         min_p=min_p,
         top_k=top_k,
         seed=seed,
+        presence_penalty=presence_penalty,
         post_thinking=post_thinking,
         stop=parse_stop(body.get("stop")),
         include_usage=include_usage,

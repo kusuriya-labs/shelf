@@ -24,6 +24,7 @@ struct TpGreedyProbe {
     float temperature = 0.0f;
     float top_p = 1.0f;
     float min_p = 0.0f;
+    float presence_penalty = 0.0f;
     uint32_t top_k = 0u;
     bool has_token_bitmask = false;
 };

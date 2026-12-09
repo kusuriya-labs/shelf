@@ -5,6 +5,7 @@
 #include <shelf/runtime/batch/device_batch_context.h>
 #include <shelf/runtime/program/program.h>
 #include <shelf/runtime/staging_layout.h>
+#include <shelf/runtime/presence_penalty.h>
 #include <shelf/runtime/tp/tp_execution.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/inference/execution/spec_decode_context.h>
@@ -105,6 +106,7 @@ struct TpSegmentGraphKey {
     uint32_t sampling_implementation = 0;
     uint32_t sampling_partitions = 0;
     bool has_token_bitmask = false;
+    bool has_presence_penalty = false;
     uint32_t graph_flags = 0;
     uint64_t tp_buffer_generation = 0;
     uint64_t ep_buffer_generation = 0;
@@ -115,6 +117,7 @@ struct TpSegmentGraphKey {
     const void* sampling_params = nullptr;
     const void* staged_requests = nullptr;
     const void* output_rows = nullptr;
+    const void* presence_rows_ptr = nullptr;
     const void* tree_anc_offsets = nullptr;
     const void* tree_anc_positions = nullptr;
     const void* tree_committed_end_rows = nullptr;
@@ -245,6 +248,9 @@ struct HostExecutionContext {
     const ::shelf::runtime::DeviceSamplingParams* output_sampling_params = nullptr;
     const ::shelf::runtime::DeviceRequestDescriptor* device_requests = nullptr;
     uint32_t* device_output_rows = nullptr;
+    const int32_t* batch_token_ids = nullptr;
+    const ::shelf::runtime::PresenceRow* presence_rows = nullptr;
+    bool has_presence_penalty = false;
     bool stochastic_topk_eligible = false;
     uint32_t stochastic_top_k = 0;
     int32_t* stochastic_topk_ids = nullptr;

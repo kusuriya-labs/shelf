@@ -255,6 +255,12 @@ class ChatService:
                     param="post_thinking",
                     code="unsupported_parameter",
                 )
+            if request.presence_penalty != 0.0:
+                raise OpenAIProtocolError(
+                    "Hy4 は presence_penalty に対応していません",
+                    param="presence_penalty",
+                    code="unsupported_parameter",
+                )
             if request.min_p or request.top_k > 64 or (request.temperature > 0 and request.top_p < 1 and not request.top_k):
                 raise OpenAIProtocolError("Hy4 の sampling は top_k 0〜64、top_p を使う場合は top_k が必要です")
             effort = "max" if request.effort_given and request.reasoning_effort == "xhigh" else "high"
@@ -421,6 +427,8 @@ class ChatService:
 
     async def _generate(self, prepared: PreparedChat, request: ChatRequest) -> dict:
         extra: dict[str, Any] = {}
+        if request.presence_penalty != 0.0:
+            extra["presence_penalty"] = request.presence_penalty
         if request.post_thinking is not None:
             extra["post_thinking"] = request.post_thinking.to_wire()
             extra["reasoning_open_token"] = prepared.reasoning_open_token
@@ -500,6 +508,8 @@ class ChatService:
 
     def _stream_open(self, prepared: PreparedChat, request: ChatRequest):
         kwargs: dict[str, Any] = {"grammar": prepared.grammar} if prepared.grammar is not None else {}
+        if request.presence_penalty != 0.0:
+            kwargs["presence_penalty"] = request.presence_penalty
         if request.post_thinking is not None:
             kwargs["post_thinking"] = request.post_thinking.to_wire()
             kwargs["reasoning_open_token"] = prepared.reasoning_open_token

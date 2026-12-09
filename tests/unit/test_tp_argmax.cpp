@@ -51,6 +51,11 @@ static void test_eligibility() {
     probe.min_p = 0.1f;
     check(!tp_greedy_argmax_eligible(probe), "min_p is not eligible");
     probe.min_p = 0.0f;
+    probe.presence_penalty = 0.5f;
+    check(!tp_greedy_argmax_eligible(probe), "positive presence_penalty is not eligible");
+    probe.presence_penalty = -0.5f;
+    check(!tp_greedy_argmax_eligible(probe), "negative presence_penalty is not eligible");
+    probe.presence_penalty = 0.0f;
     probe.has_token_bitmask = true;
     check(!tp_greedy_argmax_eligible(probe), "grammar bitmask is not eligible");
 }

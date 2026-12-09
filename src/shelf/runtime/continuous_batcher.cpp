@@ -2404,6 +2404,8 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
         DFlash2SpecBatchSlot slot;
         slot.decoder = request->dflash->decoder.get();
         slot.decoder->sampling = effective_sampling;
+        slot.decoder->presence_tokens = request->generated.data();
+        slot.decoder->presence_token_count = static_cast<uint32_t>(request->generated.size());
         slot.anchor_token = request->dflash->pending_token;
         slot.num_drafts = (dflash_.adaptive && !request->structured_dflash && !adaptive_ngram_rescue)
             ? request->dflash->adaptive_rows - 1u
@@ -2857,6 +2859,9 @@ Status ContinuousBatcher::plan_ngram_round(SchedulePlan& plan,
             active_sampling(*req), req->generated_tokens);
         if (!st.ok()) return st;
         mixed.scheduled_requests.back().token_bitmask = req->token_bitmask;
+        mixed.scheduled_requests.back().presence_tokens = req->generated.data();
+        mixed.scheduled_requests.back().presence_token_count =
+            static_cast<uint32_t>(req->generated.size());
     }
     for (auto* req : active) {
         const auto& prop = req->pending_ngram_proposal;
@@ -2871,6 +2876,9 @@ Status ContinuousBatcher::plan_ngram_round(SchedulePlan& plan,
                                       req->sequence.position, rows, active_sampling(*req),
                                       req->generated_tokens);
         if (!st.ok()) return st;
+        mixed.scheduled_requests.back().presence_tokens = req->generated.data();
+        mixed.scheduled_requests.back().presence_token_count =
+            static_cast<uint32_t>(req->generated.size());
     }
     plan = std::move(mixed);
     plan.finalize();

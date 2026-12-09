@@ -7,6 +7,9 @@
 
 namespace shelf::scheduling {
 
+inline constexpr float kMinPresencePenalty = -2.0f;
+inline constexpr float kMaxPresencePenalty = 2.0f;
+
 struct SamplingConfig {
     float temperature = 0.0f;
     float top_p = 1.0f;
@@ -14,6 +17,7 @@ struct SamplingConfig {
     uint32_t top_k = 0u;
     uint64_t seed = 0u;
     uint8_t langmix_guard_flags = 0u;
+    float presence_penalty = 0.0f;
 };
 
 struct PostThinkingSampling {
@@ -50,6 +54,7 @@ struct SamplingRequest {
     uint64_t seed = 0u;
     uint64_t sample_index = 0u;
     uint8_t langmix_guard_flags = 0u;
+    float presence_penalty = 0.0f;
 };
 
 Status validate_sampling_config(const SamplingConfig& config);
@@ -63,7 +68,8 @@ SamplingRequest make_sampling_request(
 
 inline bool sampling_config_is_default(const SamplingConfig& config) noexcept {
     return config.temperature == 0.0f && config.top_p == 1.0f &&
-           config.min_p == 0.0f && config.top_k == 0u && config.seed == 0u;
+           config.min_p == 0.0f && config.presence_penalty == 0.0f &&
+           config.top_k == 0u && config.seed == 0u;
 }
 
 }  // namespace shelf::scheduling

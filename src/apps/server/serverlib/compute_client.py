@@ -409,6 +409,7 @@ class AsyncComputeClient:
         ignore_eos: bool = False,
         post_thinking: Optional[dict] = None,
         reasoning_open_token: int = -1,
+        presence_penalty: float = 0.0,
     ) -> None:
         resolved_seed = new_random_seed() if seed is None else int(seed)
         payload = {
@@ -423,6 +424,8 @@ class AsyncComputeClient:
             "seed": resolved_seed,
             "prefix_cache_checkpoint_position": int(prefix_cache_checkpoint_position),
         }
+        if presence_penalty != 0.0:
+            payload["presence_penalty"] = float(presence_penalty)
         if ignore_eos:
             payload["ignore_eos"] = True
         if reasoning_budget_tokens > 0:
@@ -481,13 +484,15 @@ class AsyncComputeClient:
         ignore_eos: bool = False,
         post_thinking: Optional[dict] = None,
         reasoning_open_token: int = -1,
+        presence_penalty: float = 0.0,
     ) -> dict:
         async with aclosing(self.generate_stream(
             input_ids, max_new_tokens, temperature, top_p, min_p, top_k, seed,
             prefix_cache_checkpoint_position, reasoning_budget_tokens,
             reasoning_close_token, grammar, ignore_eos=ignore_eos,
             post_thinking=post_thinking,
-            reasoning_open_token=reasoning_open_token)) as stream:
+            reasoning_open_token=reasoning_open_token,
+            presence_penalty=presence_penalty)) as stream:
             async for event in stream:
                 if "done" in event:
                     done = event["done"]
@@ -512,6 +517,7 @@ class AsyncComputeClient:
         ignore_eos: bool = False,
         post_thinking: Optional[dict] = None,
         reasoning_open_token: int = -1,
+        presence_penalty: float = 0.0,
     ) -> AsyncIterator[dict]:
         """Yield ``{"token_id": N}`` events, then one ``{"done": event}``.
 
@@ -534,7 +540,8 @@ class AsyncComputeClient:
                 top_p, min_p, top_k, seed, prefix_cache_checkpoint_position,
                 reasoning_budget_tokens, reasoning_close_token, grammar,
                 ignore_eos=ignore_eos, post_thinking=post_thinking,
-                reasoning_open_token=reasoning_open_token)
+                reasoning_open_token=reasoning_open_token,
+                presence_penalty=presence_penalty)
 
             sent = True
 

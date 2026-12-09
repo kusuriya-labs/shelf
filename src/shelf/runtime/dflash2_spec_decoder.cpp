@@ -654,6 +654,8 @@ void dflash2_spec_decoder_set_sampling(DFlash2SpecDecoder& decoder,
                                        const SamplingConfig& sampling) {
     decoder.sampling = sampling;
     decoder.sample_index = 0u;
+    decoder.presence_tokens = nullptr;
+    decoder.presence_token_count = 0u;
 }
 
 Status dflash2_spec_decoder_shutdown(DFlash2SpecDecoder& decoder) noexcept {
@@ -1233,6 +1235,8 @@ Status run_single_target(
         *decoder.sequence, requests, &single, 1u, position, 1u, false,
         TokenIdsLocation::Host, &decoder.sampling, decoder.sample_index);
     requests[0].token_bitmask = token_bitmask;
+    requests[0].presence_tokens = decoder.presence_tokens;
+    requests[0].presence_token_count = decoder.presence_token_count;
     std::vector<ExecuteBatchOptions> soptions(decoder.gdn_ranks.size());
     for (ExecuteBatchOptions& option : soptions) option.tp_graph_replay_only = true;
     auto executed = run_target_batch(decoder, batch, soptions);
@@ -1462,17 +1466,40 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
         ScopedTimer verify_timer(tm ? &tm->verify_ms : nullptr);
         out.num_dflash_drafts = dflash_k;
         out.num_drafts = total_k;
+        std::vector<int32_t> serial_presence;
+        const int32_t* saved_presence_tokens = decoder.presence_tokens;
+        const uint32_t saved_presence_count = decoder.presence_token_count;
+        const bool track_serial_presence = decoder.sampling.presence_penalty != 0.0f;
+        if (track_serial_presence && saved_presence_tokens != nullptr && saved_presence_count > 0u) {
+            serial_presence.assign(saved_presence_tokens,
+                                   saved_presence_tokens + saved_presence_count);
+        }
+        auto restore_presence = [&]() noexcept {
+            decoder.presence_tokens = saved_presence_tokens;
+            decoder.presence_token_count = saved_presence_count;
+        };
         for (uint32_t i = 0; i <= total_k; ++i) {
+            if (track_serial_presence) {
+                decoder.presence_tokens = serial_presence.data();
+                decoder.presence_token_count = static_cast<uint32_t>(serial_presence.size());
+            }
             DFlash2SpecIterationOutput step;
             auto st = run_single_target(decoder, pending_token, step);
-            if (!st.ok()) return st;
+            if (!st.ok()) {
+                restore_presence();
+                return st;
+            }
             pending_token = step.pending_token;
             out.emitted[out.emitted_count++] = out.pending_token = pending_token;
+            if (track_serial_presence) {
+                serial_presence.push_back(pending_token);
+            }
             const bool accepted = i < total_k && spec_accept_serial_draft(pending_token, drafts[i], stop_after_token);
             out.num_accepted += accepted;
             out.finished = shelf::scheduling::is_stop_token(decoder.config.eos_tokens, pending_token);
             if (!accepted || out.finished) break;
         }
+        restore_presence();
         if (tm) {
             tm->accepted_drafts += out.num_accepted;
             tm->verify_rows_total += out.emitted_count;
@@ -1619,6 +1646,8 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                 verify_rows, true, TokenIdsLocation::Host, &decoder.sampling,
                 round_sample_index);
         }
+        requests[0].presence_tokens = decoder.presence_tokens;
+        requests[0].presence_token_count = decoder.presence_token_count;
         std::vector<ExecuteBatchOptions> options = build_gdn_options(
             decoder, decoder.config.tree ? verify_rows : total_k);
         if (chain_chunk) {
@@ -2596,6 +2625,8 @@ Result<DFlash2SpecBatchPrepared> dflash2_spec_prepare_batch(
         req.sampling = decoder.sampling;
         req.token_bitmask = plan.slot.token_bitmask;
         req.token_bitmask_row_stride = plan.slot.token_bitmask_row_stride_words;
+        req.presence_tokens = decoder.presence_tokens;
+        req.presence_token_count = decoder.presence_token_count;
         req.sampling_index = plan.sample_index;
         prepared.requests.push_back(req);
     }

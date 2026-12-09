@@ -84,6 +84,9 @@ Result<SchedulePlan> schedule_requests(
             return append_st;
         }
         plan.scheduled_requests.back().token_bitmask = rp->token_bitmask;
+        plan.scheduled_requests.back().presence_tokens = rp->generated.data();
+        plan.scheduled_requests.back().presence_token_count =
+            static_cast<uint32_t>(rp->generated.size());
         commit_grant(proc_idx, delta);
     }
 
@@ -153,7 +156,12 @@ Result<SchedulePlan> schedule_requests(
         if (!append_st.ok()) {
             return append_st;
         }
-        if (sample) plan.scheduled_requests.back().token_bitmask = rp->token_bitmask;
+        if (sample) {
+            plan.scheduled_requests.back().token_bitmask = rp->token_bitmask;
+            plan.scheduled_requests.back().presence_tokens = rp->generated.data();
+            plan.scheduled_requests.back().presence_token_count =
+                static_cast<uint32_t>(rp->generated.size());
+        }
         commit_grant(proc_idx,
                      additional_kv_pages(position, blocks, take, page_tokens));
     }

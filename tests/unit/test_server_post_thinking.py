@@ -172,7 +172,7 @@ class ServerPostThinkingTest(unittest.TestCase):
         kwargs = compute.generate_calls[1][1]
         self.assertEqual(
             kwargs["post_thinking"],
-            {"temperature": 0.6, "top_p": 0.95, "min_p": 0.0, "top_k": 20},
+            {"temperature": 0.6, "top_p": 0.95, "min_p": 0.0, "presence_penalty": 0.0, "top_k": 20},
         )
         self.assertEqual(kwargs["reasoning_close_token"], 248069)
         self.assertEqual(kwargs["reasoning_open_token"], 248068)
@@ -187,7 +187,7 @@ class ServerPostThinkingTest(unittest.TestCase):
         self.assertEqual(len(compute.stream_calls), 1)
         self.assertEqual(
             compute.stream_calls[0][1]["post_thinking"],
-            {"temperature": 0.6, "top_p": 0.95, "min_p": 0.0, "top_k": 20},
+            {"temperature": 0.6, "top_p": 0.95, "min_p": 0.0, "presence_penalty": 0.0, "top_k": 20},
         )
         self.assertEqual(compute.stream_calls[0][1]["reasoning_open_token"], 248068)
 

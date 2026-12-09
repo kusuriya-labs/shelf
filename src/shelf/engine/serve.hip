@@ -870,6 +870,8 @@ struct ServeController::Impl {
             if (final_chunk) {
                 sr.sampling = drafter.sampling;
                 sr.sampling_index = drafter.sample_index;
+                sr.presence_tokens = nullptr;
+                sr.presence_token_count = 0u;
             }
             scheduled.push_back(sr);
 
@@ -1245,6 +1247,9 @@ struct ServeController::Impl {
             if (request.generated >= request.max_new_tokens) continue;
             shelf::runtime::mtp::MtpSpecBatchSlot slot;
             slot.drafter = mtp.batch.drafters[request.drafter_slot].get();
+            slot.drafter->presence_tokens = request.generated_ids.data();
+            slot.drafter->presence_token_count =
+                static_cast<uint32_t>(request.generated_ids.size());
             slot.sequence = request.sequence.get();
             slot.pending_token = request.pending_token;
             slot.num_drafts = effective_drafts;

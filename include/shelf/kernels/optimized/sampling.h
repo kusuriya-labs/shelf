@@ -2,6 +2,7 @@
 
 #include <shelf/runtime/batch/device_batch_context.h>
 #include <shelf/runtime/logit_bias.h>
+#include <shelf/runtime/presence_penalty.h>
 
 #include <hip/hip_runtime.h>
 
@@ -17,6 +18,29 @@ hipError_t launch_apply_logit_bias_f32(
     float* logits, const ::shelf::runtime::DeviceSamplingParams* sampling,
     const ::shelf::runtime::LogitBiasEntry* entries, uint32_t entry_count,
     uint32_t outputs, uint32_t vocab_size, uint32_t row_stride, hipStream_t stream);
+
+struct PresencePenaltyKernelArgs {
+    float* logits = nullptr;
+    const ::shelf::runtime::PresenceRow* sampling = nullptr;
+    const int32_t* token_ids = nullptr;
+    const uint32_t* output_rows = nullptr;
+    const int32_t* tree_row_parent = nullptr;
+    uint32_t outputs = 0;
+    uint32_t vocab_size = 0;
+    uint32_t logits_row_stride = 0;
+};
+
+hipError_t launch_mark_presence_tokens(
+    uint32_t* bitsets,
+    const ::shelf::runtime::PresenceTokenUpdate* updates,
+    uint32_t update_count,
+    uint32_t vocab_words,
+    uint32_t vocab_size,
+    hipStream_t stream);
+
+hipError_t launch_apply_presence_penalty_f32(
+    const PresencePenaltyKernelArgs& args,
+    hipStream_t stream);
 
 struct JaLangMixGuardKernelArgs {
     float* logits = nullptr;

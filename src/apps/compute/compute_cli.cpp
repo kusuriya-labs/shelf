@@ -47,6 +47,12 @@ bool parse_post_thinking_value(const char* s, double upper_bound, float& out) {
            narrow_sampling_value(value, upper_bound, out);
 }
 
+bool parse_presence_penalty_arg(const char* s, float& out) {
+    char* end = nullptr;
+    const double value = std::strtod(s, &end);
+    return end != s && *end == '\0' && narrow_presence_penalty(value, out);
+}
+
 bool lookup_thinking_tokens_from_model_dir(const std::string& model_dir,
                                            int32_t& open_token,
                                            int32_t& close_token,
@@ -184,11 +190,13 @@ void compute_usage(const char* prog) {
     printf("  --temperature F        sampling temperature (default 0 = greedy)\n");
     printf("  --top-p F              nucleus sampling threshold in (0, 1] (default 1)\n");
     printf("  --min-p F              min-p threshold in [0, 1] (default 0 = disabled)\n");
+    printf("  --presence-penalty F   presence penalty in [-2, 2] (default 0 = disabled)\n");
     printf("  --top-k N              keep the N highest logits (default 0 = disabled)\n");
     printf("  --seed N               sampling seed (default 0)\n");
     printf("  --post-thinking-temperature F  temperature override after thinking close token (opt-in)\n");
     printf("  --post-thinking-top-p F  top-p override after thinking close token (opt-in)\n");
     printf("  --post-thinking-min-p F  min-p override after thinking close token (opt-in)\n");
+    printf("  --post-thinking-presence-penalty F  presence penalty override after thinking close token (opt-in)\n");
     printf("  --post-thinking-top-k N  top-k override after thinking close token (opt-in)\n");
     printf("  --post-thinking-close-token ID  thinking close token ID for post-thinking override (default auto from tokenizer.json)\n");
     printf("  --post-thinking-open-token ID   thinking open token ID for post-thinking override (default auto from tokenizer.json)\n");
@@ -453,6 +461,8 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             if (!parse_float(argv[++i], sampling.top_p)) { fprintf(stderr, "bad --top-p\n"); return kComputeParseError; }
         } else if (std::strcmp(argv[i], "--min-p") == 0 && i + 1 < argc) {
             if (!parse_float(argv[++i], sampling.min_p)) { fprintf(stderr, "bad --min-p\n"); return kComputeParseError; }
+        } else if (std::strcmp(argv[i], "--presence-penalty") == 0 && i + 1 < argc) {
+            if (!parse_presence_penalty_arg(argv[++i], sampling.presence_penalty)) { fprintf(stderr, "bad --presence-penalty\n"); return kComputeParseError; }
         } else if (std::strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) {
             if (!parse_uint(argv[++i], top_k)) { fprintf(stderr, "bad --top-k\n"); return kComputeParseError; }
             sampling.top_k = static_cast<uint32_t>(top_k);
@@ -470,6 +480,10 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             float value = 0.0f;
             if (!parse_post_thinking_value(argv[++i], 1.0, value)) { fprintf(stderr, "bad --post-thinking-min-p\n"); return kComputeParseError; }
             opt.post_thinking.min_p = value;
+        } else if (std::strcmp(argv[i], "--post-thinking-presence-penalty") == 0 && i + 1 < argc) {
+            float value = 0.0f;
+            if (!parse_presence_penalty_arg(argv[++i], value)) { fprintf(stderr, "bad --post-thinking-presence-penalty\n"); return kComputeParseError; }
+            opt.post_thinking.presence_penalty = value;
         } else if (std::strcmp(argv[i], "--post-thinking-top-k") == 0 && i + 1 < argc) {
             uint32_t value = 0u;
             if (!parse_nonnegative_integer(argv[++i], value)) { fprintf(stderr, "bad --post-thinking-top-k\n"); return kComputeParseError; }

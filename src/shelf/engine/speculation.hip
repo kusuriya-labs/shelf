@@ -248,6 +248,8 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
         const uint32_t remaining =
             static_cast<uint32_t>(max_new_tokens - result.generated_ids.size());
         const auto hits_before = ngram.stats().hits;
+        drafter->presence_tokens = result.generated_ids.data();
+        drafter->presence_token_count = static_cast<uint32_t>(result.generated_ids.size());
         auto step_result = shelf::runtime::mtp::mtp_spec_step(
             *drafter, executor, sequence, pending, remaining, nullptr, post_state.stop_after_token(),
             impl.config_.ngram.enabled ? &ngram : nullptr);
@@ -607,6 +609,8 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
         const uint32_t k = adaptive ? controller.current_k : decoder_config.num_drafts;
         const auto hits_before = ngram.stats().hits;
         const int32_t stop_after = post_state.stop_after_token();
+        decoder.presence_tokens = result.generated_ids.data();
+        decoder.presence_token_count = static_cast<uint32_t>(result.generated_ids.size());
         auto step_result = dflash2_tree
             ? runtime::dflash2_spec_step_tree(decoder, pending, remaining, k, stop_after)
             : runtime::dflash2_spec_step(decoder, pending, remaining, 0u,

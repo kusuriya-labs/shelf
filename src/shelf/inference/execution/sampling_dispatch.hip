@@ -44,6 +44,26 @@ SamplingChoice sampling_choice(const HostExecutionContext& ctx, uint32_t vocab) 
     return select_sampling_implementation(si);
 }
 
+Status apply_sampling_presence(const HostExecutionContext& ctx, const HostResolvedValue& in,
+                               uint32_t vocab, hipStream_t stream) {
+    ::shelf::kernel::PresencePenaltyKernelArgs pargs;
+    pargs.logits = static_cast<float*>(in.ptr);
+    pargs.sampling = ctx.presence_rows;
+    pargs.token_ids = ctx.batch_token_ids;
+    pargs.output_rows = ctx.device_output_rows;
+    pargs.tree_row_parent = ctx.spec.tree_row_parent;
+    pargs.outputs = ctx.actual_outputs;
+    pargs.vocab_size = vocab;
+    pargs.logits_row_stride = in.row_stride;
+    const hipError_t perr =
+        ::shelf::kernel::launch_apply_presence_penalty_f32(pargs, stream);
+    if (perr != hipSuccess)
+        return Status::hip_error("presence penalty launch",
+                                 hipGetErrorString(perr), __FILE__, __LINE__);
+    record_physical_launch(1);
+    return Status::make_ok();
+}
+
 namespace {
 
 using ::shelf::runtime::ValueDType;
@@ -111,6 +131,19 @@ Result<OptimizedLaunchResult> resolve_sampling(
         }
         return kNone;
     }
+    if (choice.implementation == SamplingImplementation::StochasticRadixTopK) {
+        if (ctx.stochastic_topk_ids == nullptr || ctx.stochastic_topk_logits == nullptr ||
+            ctx.stochastic_topk_scratch == nullptr ||
+            ctx.stochastic_topk_scratch_bytes == 0u ||
+            ctx.stochastic_topk_partitions == 0u || ctx.stochastic_top_k == 0u)
+            return kNone;
+    }
+    if (choice.implementation == SamplingImplementation::Partitioned) {
+        if (ctx.scratch == nullptr ||
+            (reinterpret_cast<uintptr_t>(ctx.scratch) &
+             (alignof(::shelf::kernel::ArgMaxPair) - 1u)) != 0u)
+            return kNone;
+    }
     if (has_token_bitmask) {
         const hipError_t err = ::shelf::kernel::launch_apply_token_bitmask_f32(
             static_cast<float*>(in.ptr), ctx.output_sampling_params, outputs, vocab,
@@ -138,6 +171,11 @@ Result<OptimizedLaunchResult> resolve_sampling(
                                          __FILE__, __LINE__);
             record_physical_launch(1);
         }
+    }
+
+    if (ctx.presence_rows != nullptr) {
+        auto st = apply_sampling_presence(ctx, in, vocab, stream);
+        if (!st.ok()) return st;
     }
 
     if (::shelf::runtime::ja_langmix_guard_enabled()) {
@@ -173,11 +211,6 @@ Result<OptimizedLaunchResult> resolve_sampling(
     }
 
     if (choice.implementation == SamplingImplementation::StochasticRadixTopK) {
-        if (ctx.stochastic_topk_ids == nullptr || ctx.stochastic_topk_logits == nullptr ||
-            ctx.stochastic_topk_scratch == nullptr ||
-            ctx.stochastic_topk_scratch_bytes == 0u ||
-            ctx.stochastic_topk_partitions == 0u || ctx.stochastic_top_k == 0u)
-            return kNone;
         const hipError_t rerr = ::shelf::kernel::launch_dflash2_radix_topn(
             static_cast<const float*>(in.ptr), outputs, vocab, in.row_stride,
             ctx.stochastic_top_k, ctx.stochastic_topk_ids, ctx.stochastic_topk_logits,
@@ -239,10 +272,6 @@ Result<OptimizedLaunchResult> resolve_sampling(
     if (choice.implementation == SamplingImplementation::SingleBlock) {
         herr = ::shelf::kernel::launch_argmax_f32_single(args, stream);
     } else {
-        if (ctx.scratch == nullptr ||
-            (reinterpret_cast<uintptr_t>(ctx.scratch) &
-             (alignof(::shelf::kernel::ArgMaxPair) - 1u)) != 0u)
-            return kNone;
         auto* partials = reinterpret_cast<::shelf::kernel::ArgMaxPair*>(ctx.scratch);
         const uint32_t capacity = ctx.scratch_floats / 2u;
         herr = ::shelf::kernel::launch_argmax_f32_partitioned(

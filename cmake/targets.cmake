@@ -269,6 +269,7 @@ add_library(shelf_runtime STATIC
     src/shelf/runtime/dflash2_config.cpp
     src/shelf/runtime/ja_langmix_guard.cpp
     src/shelf/runtime/logit_bias.cpp
+    src/shelf/runtime/presence_penalty.cpp
     src/shelf/runtime/online_ngram.cpp
     src/shelf/runtime/executor.hip
     src/shelf/runtime/executor_footprint.cpp

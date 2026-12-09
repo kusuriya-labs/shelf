@@ -248,6 +248,72 @@ __global__ void apply_logit_bias_impl(
     }
 }
 
+__global__ void mark_presence_tokens_impl(
+    uint32_t* __restrict__ bitsets,
+    const ::shelf::runtime::PresenceTokenUpdate* __restrict__ updates,
+    uint32_t update_count,
+    uint32_t vocab_words,
+    uint32_t vocab_size) {
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= update_count) return;
+    const uint32_t tok = updates[idx].token_id;
+    if (tok >= vocab_size) return;
+    const uint32_t slot = updates[idx].slot;
+    atomicOr(bitsets + static_cast<size_t>(slot) * vocab_words + (tok >> 5),
+             1u << (tok & 31u));
+}
+
+__global__ void apply_presence_penalty_impl(
+    float* __restrict__ logits,
+    const ::shelf::runtime::PresenceRow* __restrict__ sampling,
+    const int32_t* __restrict__ token_ids,
+    const uint32_t* __restrict__ output_rows,
+    const int32_t* __restrict__ tree_row_parent,
+    uint32_t vocab,
+    uint32_t stride) {
+    const uint32_t row = blockIdx.y;
+    const float penalty = sampling[row].presence_penalty;
+    const uint32_t* bitset = sampling[row].presence_bitset;
+    if (penalty == 0.0f || bitset == nullptr) return;
+
+    float* row_logits = logits + static_cast<size_t>(row) * stride;
+    const uint32_t word_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t vocab_words = (vocab + 31u) >> 5;
+    if (word_idx < vocab_words) {
+        uint32_t word = bitset[word_idx];
+        const uint32_t base_tok = word_idx << 5;
+        while (word != 0u) {
+            const uint32_t bit = static_cast<uint32_t>(__ffs(static_cast<int>(word)) - 1);
+            word &= (word - 1u);
+            const uint32_t tok = base_tok | bit;
+            if (tok < vocab) {
+                row_logits[tok] -= penalty;
+            }
+        }
+    }
+
+    if (blockIdx.x != 0u || threadIdx.x != 0u || token_ids == nullptr) return;
+    const auto& params = sampling[row];
+    if (params.presence_spec_step == 0u) return;
+    const int32_t root = static_cast<int32_t>(params.presence_row_begin);
+    const int32_t last = tree_row_parent != nullptr
+        ? static_cast<int32_t>(output_rows[row])
+        : root + static_cast<int32_t>(params.presence_spec_step);
+    for (int32_t node = last; node > root;) {
+        const int32_t parent = tree_row_parent != nullptr ? tree_row_parent[node] : node - 1;
+        const int32_t id = token_ids[node];
+        if (id >= 0 && static_cast<uint32_t>(id) < vocab &&
+            (bitset[id >> 5] & (1u << (id & 31))) == 0u) {
+            int32_t ancestor = parent;
+            while (ancestor > root && token_ids[ancestor] != id) {
+                ancestor = tree_row_parent != nullptr ? tree_row_parent[ancestor] : ancestor - 1;
+            }
+            if (ancestor <= root) row_logits[id] -= penalty;
+        }
+        node = parent;
+    }
+}
+
 __global__ void apply_ja_langmix_guard_impl(
     float* __restrict__ logits,
     const ::shelf::runtime::DeviceSamplingParams* __restrict__ sampling,
@@ -388,6 +454,40 @@ hipError_t launch_apply_logit_bias_f32(
     hipLaunchKernelGGL(apply_logit_bias_impl,
         dim3(1u + (entry_count - 1u) / kThreads, outputs), dim3(kThreads),
         0, stream, logits, sampling, entries, entry_count, vocab_size, row_stride);
+    return hipGetLastError();
+}
+
+hipError_t launch_mark_presence_tokens(
+    uint32_t* bitsets,
+    const ::shelf::runtime::PresenceTokenUpdate* updates,
+    uint32_t update_count,
+    uint32_t vocab_words,
+    uint32_t vocab_size,
+    hipStream_t stream) {
+    if (update_count == 0u) return hipSuccess;
+    if (bitsets == nullptr || updates == nullptr || vocab_words == 0u || vocab_size == 0u) {
+        return hipErrorInvalidValue;
+    }
+    hipLaunchKernelGGL(mark_presence_tokens_impl,
+        dim3((update_count + kThreads - 1u) / kThreads), dim3(kThreads),
+        0, stream, bitsets, updates, update_count, vocab_words, vocab_size);
+    return hipGetLastError();
+}
+
+hipError_t launch_apply_presence_penalty_f32(
+    const PresencePenaltyKernelArgs& args,
+    hipStream_t stream) {
+    if (args.outputs == 0u) return hipSuccess;
+    if (args.logits == nullptr || args.sampling == nullptr ||
+        (args.tree_row_parent != nullptr && args.output_rows == nullptr) ||
+        args.vocab_size == 0u || args.logits_row_stride < args.vocab_size) {
+        return hipErrorInvalidValue;
+    }
+    const uint32_t vocab_words = ::shelf::runtime::presence_bitset_words(args.vocab_size);
+    hipLaunchKernelGGL(apply_presence_penalty_impl,
+        dim3((vocab_words + kThreads - 1u) / kThreads, args.outputs), dim3(kThreads),
+        0, stream, args.logits, args.sampling, args.token_ids, args.output_rows,
+        args.tree_row_parent, args.vocab_size, args.logits_row_stride);
     return hipGetLastError();
 }
 
