@@ -2,6 +2,39 @@
 
 **日本語** | [English](README.en.md)
 
+## ベンチマーク・起動例（Qwen4-35B-A3B / R9700 × 1）
+
+**再現手順を含む詳細なベンチマークサイトはこちら！**: [日本語](https://jyohukuchan.github.io/r9700-local-llm-bench/) | [English](https://jyohukuchan.github.io/r9700-local-llm-bench-en/)
+
+| エンジン | Decode c=1 (tok/s) | Decode c=4 合計 (tok/s/user) | Decode c=16 合計 (tok/s/user) | Prefill 16Ki (tok/s) | KLD |
+|---|---:|---:|---:|---:|---:|
+| **shelf** | **186.2** | **347.9** (87.0) | **547.8** (34.2) | **6,587** | 0.0272 |
+| llama.cpp | 88.3 | 171.0 (42.8) | 203.6 (12.7) | 2,663 | 0.0189 |
+| Strata (Balanced) | 100.4 | 38.5 (9.6) | — | 1,833 | 0.0231 |
+| Strata (GSQ-RCO) | 75.8 | 118.5 (29.6) | — | 2,210 | 0.0395 |
+
+モデル取得（[本体 4bpw](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8-4bpw) + [PLE-Ngram4](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-PLE-Ngram4)）
+```bash
+MODEL_DIR=models/Qwen4-35B-A3B-EXL3-INT8-4bpw
+hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8-4bpw --local-dir "$MODEL_DIR"
+hf download kusuriya-labs/Qwen4-35B-A3B-PLE-Ngram4 \
+    --include 'ngram_manifest.json' --include 'table_*.safetensors' \
+    --local-dir "$MODEL_DIR"
+```
+
+起動（1Mi コンテキスト）
+```bash
+./build/shelf-server \
+    --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
+    --prefix-cache-strategy radix \
+    --max-seq-len 1048576 \
+    --kv-cache-dtype rotg4:k4v4 \
+    --mtp --mtp-drafts 2 \
+    --port 8123
+```
+
+---
+
 AMD RDNA4 GPU（R9700）向けの軽量推論エンジン
 
 特徴
