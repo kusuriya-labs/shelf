@@ -272,6 +272,8 @@ hipError_t launch_fused_output(const PlamoExl3ProjectionGroup &args, uint32_t bi
         group_gemm_out<4, true><<<blocks, 256, 0, stream>>>(args);
     else if (uniform_rate == 10u)
         group_gemm_out<5><<<blocks, 256, 0, stream>>>(args);
+    else if (uniform_rate == 12u)
+        group_gemm_out<6><<<blocks, 256, 0, stream>>>(args);
     else if (uniform_rate == 16u)
         group_gemm_out<8><<<blocks, 256, 0, stream>>>(args);
     else

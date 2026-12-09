@@ -4,6 +4,7 @@
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/kernels/optimized/linear/exl3_family/fwht.h>
 #include <shelf/kernels/optimized/linear/exl3_family/group_plan.h>
+#include <shelf/kernels/optimized/linear/exl3_family/mul24/unpack_fast.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <shelf/quantization/exl3/exl3_mod4.h>
 #include <shelf/core/memory/types.h>
@@ -333,6 +334,7 @@ __device__ __forceinline__ void gemm_mul24_grouped_prerot_body(
     const uint32_t xscales_lane_off = lane16 * orig_k_chunks;
 
     const uint64_t k_tile_step_words = static_cast<uint64_t>(kNMajor ? 1u : n_tiles_total) * kWords;
+    const uint32_t kt_stride = static_cast<uint32_t>(k_tile_step_words);
     const uint32_t* tile_base[kNTiles];
 #pragma unroll
     for (uint32_t t = 0u; t < kNTiles; ++t) {
@@ -352,7 +354,11 @@ __device__ __forceinline__ void gemm_mul24_grouped_prerot_body(
                 ? *reinterpret_cast<const uint32x4_t*>(xcodes_kc + (xcodes_thread_off + p * pass_code_stride))
                 : uint32x4_t{0u, 0u, 0u, 0u};
         }
-        using PrefetchBuf = std::conditional_t<(kNTiles == 1u && RateX2 == 8u), uint32_t[8], TrellisWords[kNTiles]>;
+        using PrefetchBuf = std::conditional_t<
+            (kNTiles == 1u && RateX2 == 8u), uint32_t[8],
+            std::conditional_t<
+                (RateX2 == 10u), uint32_t[kNTiles][5],
+                std::conditional_t<(RateX2 == 12u), uint32_t[kNTiles][3], TrellisWords[kNTiles]>>>;
         PrefetchBuf tw_prefetch;
         if constexpr (kNTiles == 1u && RateX2 == 8u) {
 #pragma unroll
@@ -360,6 +366,20 @@ __device__ __forceinline__ void gemm_mul24_grouped_prerot_body(
                 tw_prefetch[ks] = (tile_base[0] + tile_offset)[lane];
                 tile_offset += k_tile_step_words;
             }
+        } else if constexpr (RateX2 == 10u) {
+#pragma unroll
+            for (uint32_t t = 0u; t < kNTiles; ++t) {
+                exl3_detail::mul24::fast_load4_rate10(
+                    tile_base[t] + tile_offset + lane, kt_stride, lane, kNMajor, tw_prefetch[t]);
+            }
+            tile_offset += 4u * k_tile_step_words;
+        } else if constexpr (RateX2 == 12u) {
+#pragma unroll
+            for (uint32_t t = 0u; t < kNTiles; ++t) {
+                exl3_detail::mul24::fast_load2_rate12(
+                    tile_base[t] + tile_offset + lane, kt_stride, lane_high, kNMajor, tw_prefetch[t]);
+            }
+            tile_offset += 2u * k_tile_step_words;
         } else {
 #pragma unroll
             for (uint32_t t = 0u; t < kNTiles; ++t) {
@@ -389,6 +409,38 @@ __device__ __forceinline__ void gemm_mul24_grouped_prerot_body(
                 for (uint32_t ks = 0u; ks < 8u; ++ks) {
                     const TrellisWords tw{0u, tw_prefetch[ks], 0u};
                     a[ks] = decode_packed_from_words<RateX2>(tw, lane, off, rate);
+                }
+            } else if constexpr (RateX2 == 10u) {
+                uint32_t tw_next[5];
+                exl3_detail::mul24::fast_load4_rate10(
+                    tile_base[0] + tile_offset + lane, kt_stride, lane, kNMajor, tw_next);
+                tile_offset += 4u * k_tile_step_words;
+                a[0] = exl3_detail::mul24::fast_decode_tile_rate10<0u, true>(tw_prefetch[0][0], tw_prefetch[0][1], lane);
+                a[1] = exl3_detail::mul24::fast_decode_tile_rate10<1u, true>(tw_prefetch[0][1], tw_prefetch[0][2], lane);
+                a[2] = exl3_detail::mul24::fast_decode_tile_rate10<2u, true>(tw_prefetch[0][2], tw_prefetch[0][3], lane);
+                a[3] = exl3_detail::mul24::fast_decode_tile_rate10<3u, true>(tw_prefetch[0][3], tw_prefetch[0][4], lane);
+                a[4] = exl3_detail::mul24::fast_decode_tile_rate10<0u, true>(tw_next[0], tw_next[1], lane);
+                a[5] = exl3_detail::mul24::fast_decode_tile_rate10<1u, true>(tw_next[1], tw_next[2], lane);
+                a[6] = exl3_detail::mul24::fast_decode_tile_rate10<2u, true>(tw_next[2], tw_next[3], lane);
+                a[7] = exl3_detail::mul24::fast_decode_tile_rate10<3u, true>(tw_next[3], tw_next[4], lane);
+            } else if constexpr (RateX2 == 12u) {
+#pragma unroll
+                for (uint32_t kq = 0u; kq < 4u; ++kq) {
+                    uint32_t tw_next[3];
+                    if (kq < 3u) {
+                        exl3_detail::mul24::fast_load2_rate12(
+                            tile_base[0] + tile_offset + lane, kt_stride, lane_high, kNMajor, tw_next);
+                        tile_offset += 2u * k_tile_step_words;
+                    }
+                    a[kq * 2u + 0u] = exl3_detail::mul24::fast_decode_tile_rate12<false, true>(
+                        tw_prefetch[0][0], tw_prefetch[0][1], lane);
+                    a[kq * 2u + 1u] = exl3_detail::mul24::fast_decode_tile_rate12<true, true>(
+                        tw_prefetch[0][1], tw_prefetch[0][2], lane);
+                    if (kq < 3u) {
+                        tw_prefetch[0][0] = tw_next[0];
+                        tw_prefetch[0][1] = tw_next[1];
+                        tw_prefetch[0][2] = tw_next[2];
+                    }
                 }
             } else {
 #pragma unroll
@@ -476,21 +528,7 @@ __device__ __forceinline__ void gemm_mul24_grouped_prerot_body(
                 for (uint32_t t = 0u; t < kNTiles; ++t)
                     acci[g][t] = int32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
 
-#pragma unroll 2
-            for (uint32_t ks = 0u; ks < 8u; ++ks) {
-                TrellisWords tw_next[kNTiles];
-                if (ks < 7u) {
-#pragma unroll
-                    for (uint32_t t = 0u; t < kNTiles; ++t) {
-                        tw_next[t] = load_trellis_words<RateX2>(tile_base[t] + tile_offset, lane, i0, i1, i2);
-                    }
-                    tile_offset += k_tile_step_words;
-                }
-                int32x2_t a[kNTiles];
-#pragma unroll
-                for (uint32_t t = 0u; t < kNTiles; ++t) {
-                    a[t] = decode_packed_from_words<RateX2>(tw_prefetch[t], lane, off, rate);
-                }
+            auto run_tile_wmma = [&](uint32_t ks, const int32x2_t (&a)[kNTiles]) {
                 const uint32_t swiz = (ks * 2u + lane_high) ^ lane16;
 #pragma unroll
                 for (uint32_t gb = 0u; gb < kGroups; gb += kBatch) {
@@ -509,9 +547,92 @@ __device__ __forceinline__ void gemm_mul24_grouped_prerot_body(
                         }
                     }
                 }
-                if (ks < 7u) {
+            };
+            if constexpr (RateX2 == 10u) {
 #pragma unroll
-                    for (uint32_t t = 0u; t < kNTiles; ++t) tw_prefetch[t] = tw_next[t];
+                for (uint32_t kq = 0u; kq < 2u; ++kq) {
+                    uint32_t tw_next[kNTiles][5];
+                    if (kq == 0u) {
+#pragma unroll
+                        for (uint32_t t = 0u; t < kNTiles; ++t) {
+                            exl3_detail::mul24::fast_load4_rate10(
+                                tile_base[t] + tile_offset + lane, kt_stride, lane, kNMajor, tw_next[t]);
+                        }
+                        tile_offset += 4u * k_tile_step_words;
+                    }
+                    int32x2_t a[kNTiles];
+#pragma unroll
+                    for (uint32_t t = 0u; t < kNTiles; ++t)
+                        a[t] = exl3_detail::mul24::fast_decode_tile_rate10<0u, true>(tw_prefetch[t][0], tw_prefetch[t][1], lane);
+                    run_tile_wmma(kq * 4u + 0u, a);
+#pragma unroll
+                    for (uint32_t t = 0u; t < kNTiles; ++t)
+                        a[t] = exl3_detail::mul24::fast_decode_tile_rate10<1u, true>(tw_prefetch[t][1], tw_prefetch[t][2], lane);
+                    run_tile_wmma(kq * 4u + 1u, a);
+#pragma unroll
+                    for (uint32_t t = 0u; t < kNTiles; ++t)
+                        a[t] = exl3_detail::mul24::fast_decode_tile_rate10<2u, true>(tw_prefetch[t][2], tw_prefetch[t][3], lane);
+                    run_tile_wmma(kq * 4u + 2u, a);
+#pragma unroll
+                    for (uint32_t t = 0u; t < kNTiles; ++t)
+                        a[t] = exl3_detail::mul24::fast_decode_tile_rate10<3u, true>(tw_prefetch[t][3], tw_prefetch[t][4], lane);
+                    run_tile_wmma(kq * 4u + 3u, a);
+                    if (kq == 0u) {
+#pragma unroll
+                        for (uint32_t t = 0u; t < kNTiles; ++t)
+#pragma unroll
+                            for (uint32_t w_i = 0u; w_i < 5u; ++w_i) tw_prefetch[t][w_i] = tw_next[t][w_i];
+                    }
+                }
+            } else if constexpr (RateX2 == 12u) {
+#pragma unroll
+                for (uint32_t kq = 0u; kq < 4u; ++kq) {
+                    uint32_t tw_next[kNTiles][3];
+                    if (kq < 3u) {
+#pragma unroll
+                        for (uint32_t t = 0u; t < kNTiles; ++t) {
+                            exl3_detail::mul24::fast_load2_rate12(
+                                tile_base[t] + tile_offset + lane, kt_stride, lane_high, kNMajor, tw_next[t]);
+                        }
+                        tile_offset += 2u * k_tile_step_words;
+                    }
+                    int32x2_t a[kNTiles];
+#pragma unroll
+                    for (uint32_t t = 0u; t < kNTiles; ++t)
+                        a[t] = exl3_detail::mul24::fast_decode_tile_rate12<false, true>(tw_prefetch[t][0], tw_prefetch[t][1], lane);
+                    run_tile_wmma(kq * 2u + 0u, a);
+#pragma unroll
+                    for (uint32_t t = 0u; t < kNTiles; ++t)
+                        a[t] = exl3_detail::mul24::fast_decode_tile_rate12<true, true>(tw_prefetch[t][1], tw_prefetch[t][2], lane);
+                    run_tile_wmma(kq * 2u + 1u, a);
+                    if (kq < 3u) {
+#pragma unroll
+                        for (uint32_t t = 0u; t < kNTiles; ++t)
+#pragma unroll
+                            for (uint32_t w_i = 0u; w_i < 3u; ++w_i) tw_prefetch[t][w_i] = tw_next[t][w_i];
+                    }
+                }
+            } else {
+#pragma unroll 2
+                for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                    TrellisWords tw_next[kNTiles];
+                    if (ks < 7u) {
+#pragma unroll
+                        for (uint32_t t = 0u; t < kNTiles; ++t) {
+                            tw_next[t] = load_trellis_words<RateX2>(tile_base[t] + tile_offset, lane, i0, i1, i2);
+                        }
+                        tile_offset += k_tile_step_words;
+                    }
+                    int32x2_t a[kNTiles];
+#pragma unroll
+                    for (uint32_t t = 0u; t < kNTiles; ++t) {
+                        a[t] = decode_packed_from_words<RateX2>(tw_prefetch[t], lane, off, rate);
+                    }
+                    run_tile_wmma(ks, a);
+                    if (ks < 7u) {
+#pragma unroll
+                        for (uint32_t t = 0u; t < kNTiles; ++t) tw_prefetch[t] = tw_next[t];
+                    }
                 }
             }
 
@@ -841,7 +962,94 @@ __device__ __forceinline__ void gemm_mul24_grouped_body(Exl3GemmArgs args) {
 #pragma unroll
                     for (uint32_t j = 0u; j < 8u; ++j) acci[g][t][j] = 0;
 
-        // 整数 3 bpw の短い down 射影は 8 タイルを展開してもレジスターに収まる。
+        auto flush_chunk = [&](uint32_t c) {
+#pragma unroll
+            for (uint32_t g = 0u; g < kGroups; ++g) {
+                const float row_scale = xs[c * kRows + g * kRowTile + lane16];
+#pragma unroll
+                for (uint32_t t = 0u; t < kNTiles; ++t)
+#pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j)
+                        acc[g][t][j] += static_cast<float>(acci[g][t][j]) * row_scale;
+            }
+#pragma unroll
+            for (uint32_t g = 0u; g < kGroups; ++g)
+#pragma unroll
+                for (uint32_t t = 0u; t < kNTiles; ++t)
+#pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) acci[g][t][j] = 0;
+        };
+        auto mma_step = [&](uint32_t ks, const int32x2_t (&a)[kNTiles]) {
+#pragma unroll
+            for (uint32_t g = 0u; g < kGroups; ++g) {
+                if constexpr (kGroups > 1u) {
+                    if (g * kRowTile >= active_rows) continue;
+                }
+                const int32x2_t b = *reinterpret_cast<const int32x2_t*>(
+                    xbuf + (g * kRowTile + lane16) * kXqPitch + ks * 16u + lane_high * 8u);
+#pragma unroll
+                for (uint32_t t = 0u; t < kNTiles; ++t) {
+                    acci[g][t] = exl3_wmma_iu8(a[t], b, acci[g][t]);
+                }
+            }
+        };
+        if constexpr (RateX2 == 10u) {
+            constexpr uint32_t kWords10 = 40u;
+            const uint32_t kt_stride = static_cast<uint32_t>(kNMajor ? kWords10 : (n_tiles_total * kWords10));
+#pragma unroll
+            for (uint32_t kq = 0u; kq < 2u * kNc; ++kq) {
+                uint32_t w[kNTiles][5];
+#pragma unroll
+                for (uint32_t t = 0u; t < kNTiles; ++t) {
+                    const uint32_t* tile = trellis +
+                        (kNMajor ? static_cast<uint64_t>(n_tile + t) * (args.k / 16u) + first_kc * 8u + kq * 4u
+                                 : static_cast<uint64_t>(first_kc * 8u + kq * 4u) * n_tiles_total + n_tile + t) * kWords10;
+                    exl3_detail::mul24::fast_load4_rate10(tile + lane, kt_stride, lane, kNMajor, w[t]);
+                }
+                int32x2_t a[kNTiles];
+#pragma unroll
+                for (uint32_t t = 0u; t < kNTiles; ++t)
+                    a[t] = exl3_detail::mul24::fast_decode_tile_rate10<0u, true>(w[t][0], w[t][1], lane);
+                mma_step(kq * 4u + 0u, a);
+#pragma unroll
+                for (uint32_t t = 0u; t < kNTiles; ++t)
+                    a[t] = exl3_detail::mul24::fast_decode_tile_rate10<1u, true>(w[t][1], w[t][2], lane);
+                mma_step(kq * 4u + 1u, a);
+#pragma unroll
+                for (uint32_t t = 0u; t < kNTiles; ++t)
+                    a[t] = exl3_detail::mul24::fast_decode_tile_rate10<2u, true>(w[t][2], w[t][3], lane);
+                mma_step(kq * 4u + 2u, a);
+#pragma unroll
+                for (uint32_t t = 0u; t < kNTiles; ++t)
+                    a[t] = exl3_detail::mul24::fast_decode_tile_rate10<3u, true>(w[t][3], w[t][4], lane);
+                mma_step(kq * 4u + 3u, a);
+                if ((kq & 1u) == 1u) flush_chunk(kq >> 1u);
+            }
+        } else if constexpr (RateX2 == 12u) {
+            constexpr uint32_t kWords12 = 48u;
+            const uint32_t kt_stride = static_cast<uint32_t>(kNMajor ? kWords12 : (n_tiles_total * kWords12));
+#pragma unroll
+            for (uint32_t kq = 0u; kq < 4u * kNc; ++kq) {
+                uint32_t w[kNTiles][3];
+#pragma unroll
+                for (uint32_t t = 0u; t < kNTiles; ++t) {
+                    const uint32_t* tile = trellis +
+                        (kNMajor ? static_cast<uint64_t>(n_tile + t) * (args.k / 16u) + first_kc * 8u + kq * 2u
+                                 : static_cast<uint64_t>(first_kc * 8u + kq * 2u) * n_tiles_total + n_tile + t) * kWords12;
+                    exl3_detail::mul24::fast_load2_rate12(tile + lane, kt_stride, lane_high, kNMajor, w[t]);
+                }
+                int32x2_t a[kNTiles];
+#pragma unroll
+                for (uint32_t t = 0u; t < kNTiles; ++t)
+                    a[t] = exl3_detail::mul24::fast_decode_tile_rate12<false, true>(w[t][0], w[t][1], lane);
+                mma_step(kq * 2u + 0u, a);
+#pragma unroll
+                for (uint32_t t = 0u; t < kNTiles; ++t)
+                    a[t] = exl3_detail::mul24::fast_decode_tile_rate12<true, true>(w[t][1], w[t][2], lane);
+                mma_step(kq * 2u + 1u, a);
+                if ((kq & 3u) == 3u) flush_chunk(kq >> 2u);
+            }
+        } else {
         constexpr uint32_t kTileUnroll = RateX2 == 6u && kNTiles == 2u && !kPairK ? 8u : 2u;
 #pragma unroll kTileUnroll
         for (uint32_t ks = 0u; ks < 8u * kNc; ++ks) {
@@ -853,45 +1061,17 @@ __device__ __forceinline__ void gemm_mul24_grouped_body(Exl3GemmArgs args) {
                                          : static_cast<uint64_t>(first_kc * 8u + ks) * n_tiles_total + n_tile + t) * (4u * rate);
                 decode_biased<RateX2>(tile, lane, biased[t], rate);
             }
+            int32x2_t a[kNTiles];
 #pragma unroll
-            for (uint32_t g = 0u; g < kGroups; ++g) {
-                if constexpr (kGroups > 1u) {
-                    if (g * kRowTile >= active_rows) continue;
-                }
-
-                    const int32x2_t b = *reinterpret_cast<const int32x2_t*>(
-                        xbuf + (g * kRowTile + lane16) * kXqPitch + ks * 16u + lane_high * 8u);
-#pragma unroll
-                    for (uint32_t t = 0u; t < kNTiles; ++t) {
-                        int32x2_t a;  // four biased bytes per dword, flipped to signed with one xor
-                        a[0] = static_cast<int32_t>((biased[t][0] | (biased[t][1] << 8) | (biased[t][2] << 16) |
-                                                     (biased[t][3] << 24)) ^ 0x80808080u);
-                        a[1] = static_cast<int32_t>((biased[t][4] | (biased[t][5] << 8) | (biased[t][6] << 16) |
-                                                     (biased[t][7] << 24)) ^ 0x80808080u);
-                        acci[g][t] = exl3_wmma_iu8(a, b, acci[g][t]);
-                    }
-
+            for (uint32_t t = 0u; t < kNTiles; ++t) {
+                a[t][0] = static_cast<int32_t>((biased[t][0] | (biased[t][1] << 8) | (biased[t][2] << 16) |
+                                                (biased[t][3] << 24)) ^ 0x80808080u);
+                a[t][1] = static_cast<int32_t>((biased[t][4] | (biased[t][5] << 8) | (biased[t][6] << 16) |
+                                                (biased[t][7] << 24)) ^ 0x80808080u);
             }
-
-                if ((ks & 7u) == 7u) {
-                    const uint32_t c = ks >> 3u;
-#pragma unroll
-                    for (uint32_t g = 0u; g < kGroups; ++g) {
-                        const float row_scale = xs[c * kRows + g * kRowTile + lane16];
-#pragma unroll
-                        for (uint32_t t = 0u; t < kNTiles; ++t)
-#pragma unroll
-                            for (uint32_t j = 0u; j < 8u; ++j)
-                                acc[g][t][j] += static_cast<float>(acci[g][t][j]) * row_scale;
-                    }
-#pragma unroll
-                    for (uint32_t g = 0u; g < kGroups; ++g)
-#pragma unroll
-                        for (uint32_t t = 0u; t < kNTiles; ++t)
-#pragma unroll
-                            for (uint32_t j = 0u; j < 8u; ++j) acci[g][t][j] = 0;
-                }
-
+            mma_step(ks, a);
+            if ((ks & 7u) == 7u) flush_chunk(ks >> 3u);
+        }
         }
     };
 
@@ -1636,11 +1816,21 @@ hipError_t launch_exl3_mul24_grouped_prerot_up_swiglu_activate(
         return hipErrorNotSupported;
     }
     const uint32_t rate_x2 = 2u * up.ka + up.half;
-    if (rate_x2 != 6u && rate_x2 != 8u) return hipErrorNotSupported;
+    if (rate_x2 != 6u && rate_x2 != 8u && rate_x2 != 10u && rate_x2 != 12u) return hipErrorNotSupported;
     const dim3 grid(grid_x, 1u, grid_z);
     auto launch_rate = [&]<uint32_t kG>() -> hipError_t {
         if (rate_x2 == 8u) {
             gemm_mul24_grouped_kernel_prerot_up_swiglu<kG, 8u><<<grid, kThreads, 0, stream>>>(
+                up, chunk_map, static_cast<const shelf::bf16_t*>(gate_out), gate_row_stride,
+                static_cast<const uint16_t*>(down_suh), down_suh_batch_stride,
+                static_cast<uint8_t*>(down_codes), down_scales, bf16_intermediate);
+        } else if (rate_x2 == 10u) {
+            gemm_mul24_grouped_kernel_prerot_up_swiglu<kG, 10u><<<grid, kThreads, 0, stream>>>(
+                up, chunk_map, static_cast<const shelf::bf16_t*>(gate_out), gate_row_stride,
+                static_cast<const uint16_t*>(down_suh), down_suh_batch_stride,
+                static_cast<uint8_t*>(down_codes), down_scales, bf16_intermediate);
+        } else if (rate_x2 == 12u) {
+            gemm_mul24_grouped_kernel_prerot_up_swiglu<kG, 12u><<<grid, kThreads, 0, stream>>>(
                 up, chunk_map, static_cast<const shelf::bf16_t*>(gate_out), gate_row_stride,
                 static_cast<const uint16_t*>(down_suh), down_suh_batch_stride,
                 static_cast<uint8_t*>(down_codes), down_scales, bf16_intermediate);
@@ -1842,6 +2032,77 @@ __device__ __forceinline__ void gemm_mul24_grouped_gate_up_swiglu_body(
         for (uint32_t t = 0u; t < kNTiles; ++t)
             acci[t] = int32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
 
+        auto gu_flush = [&](uint32_t c) {
+            const float row_scale = xs[half][c * kRowTile + lane16];
+#pragma unroll
+            for (uint32_t t = 0u; t < kNTiles; ++t)
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j)
+                    acc[t][j] += static_cast<float>(acci[t][j]) * row_scale;
+#pragma unroll
+            for (uint32_t t = 0u; t < kNTiles; ++t)
+                acci[t] = int32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+        };
+        auto gu_step = [&](uint32_t ks, const int32x2_t (&a)[kNTiles]) {
+            const int32x2_t b = *reinterpret_cast<const int32x2_t*>(
+                work.xbuf[half] + lane16 * kXqPitch + ks * 16u + lane_high * 8u);
+#pragma unroll
+            for (uint32_t t = 0u; t < kNTiles; ++t)
+                acci[t] = exl3_wmma_iu8(a[t], b, acci[t]);
+        };
+        if constexpr (RateX2 == 10u) {
+            const uint32_t kt_stride = n_tiles_total * kWords;
+#pragma unroll
+            for (uint32_t kq = 0u; kq < 2u * kNc; ++kq) {
+                uint32_t rw[kNTiles][5];
+#pragma unroll
+                for (uint32_t t = 0u; t < kNTiles; ++t) {
+                    const uint32_t* tile =
+                        trellis + (static_cast<uint64_t>(first_kc * 8u + kq * 4u) * n_tiles_total + n_tile + t) * kWords;
+                    exl3_detail::mul24::fast_load4_rate10(tile + lane, kt_stride, lane, false, rw[t]);
+                }
+                int32x2_t a[kNTiles];
+#pragma unroll
+                for (uint32_t t = 0u; t < kNTiles; ++t)
+                    a[t] = exl3_detail::mul24::fast_decode_tile_rate10<0u, true>(rw[t][0], rw[t][1], lane);
+                gu_step(kq * 4u + 0u, a);
+#pragma unroll
+                for (uint32_t t = 0u; t < kNTiles; ++t)
+                    a[t] = exl3_detail::mul24::fast_decode_tile_rate10<1u, true>(rw[t][1], rw[t][2], lane);
+                gu_step(kq * 4u + 1u, a);
+#pragma unroll
+                for (uint32_t t = 0u; t < kNTiles; ++t)
+                    a[t] = exl3_detail::mul24::fast_decode_tile_rate10<2u, true>(rw[t][2], rw[t][3], lane);
+                gu_step(kq * 4u + 2u, a);
+#pragma unroll
+                for (uint32_t t = 0u; t < kNTiles; ++t)
+                    a[t] = exl3_detail::mul24::fast_decode_tile_rate10<3u, true>(rw[t][3], rw[t][4], lane);
+                gu_step(kq * 4u + 3u, a);
+                if ((kq & 1u) == 1u) gu_flush(kq >> 1u);
+            }
+        } else if constexpr (RateX2 == 12u) {
+            const uint32_t kt_stride = n_tiles_total * kWords;
+#pragma unroll
+            for (uint32_t kq = 0u; kq < 4u * kNc; ++kq) {
+                uint32_t rw[kNTiles][3];
+#pragma unroll
+                for (uint32_t t = 0u; t < kNTiles; ++t) {
+                    const uint32_t* tile =
+                        trellis + (static_cast<uint64_t>(first_kc * 8u + kq * 2u) * n_tiles_total + n_tile + t) * kWords;
+                    exl3_detail::mul24::fast_load2_rate12(tile + lane, kt_stride, lane_high, false, rw[t]);
+                }
+                int32x2_t a[kNTiles];
+#pragma unroll
+                for (uint32_t t = 0u; t < kNTiles; ++t)
+                    a[t] = exl3_detail::mul24::fast_decode_tile_rate12<false, true>(rw[t][0], rw[t][1], lane);
+                gu_step(kq * 2u + 0u, a);
+#pragma unroll
+                for (uint32_t t = 0u; t < kNTiles; ++t)
+                    a[t] = exl3_detail::mul24::fast_decode_tile_rate12<true, true>(rw[t][1], rw[t][2], lane);
+                gu_step(kq * 2u + 1u, a);
+                if ((kq & 3u) == 3u) gu_flush(kq >> 2u);
+            }
+        } else {
 #pragma unroll 2
         for (uint32_t ks = 0u; ks < 8u * kNc; ++ks) {
             TrellisWords tw[kNTiles];
@@ -1851,25 +2112,14 @@ __device__ __forceinline__ void gemm_mul24_grouped_gate_up_swiglu_body(
                     trellis + (static_cast<uint64_t>(first_kc * 8u + ks) * n_tiles_total + n_tile + t) * kWords;
                 tw[t] = load_trellis_words<RateX2>(tile, lane, i0, i1, i2);
             }
-            const int32x2_t b = *reinterpret_cast<const int32x2_t*>(
-                work.xbuf[half] + lane16 * kXqPitch + ks * 16u + lane_high * 8u);
+            int32x2_t a[kNTiles];
 #pragma unroll
             for (uint32_t t = 0u; t < kNTiles; ++t) {
-                const int32x2_t a = decode_packed_from_words<RateX2>(tw[t], lane, off, RateX2);
-                acci[t] = exl3_wmma_iu8(a, b, acci[t]);
+                a[t] = decode_packed_from_words<RateX2>(tw[t], lane, off, RateX2);
             }
-            if ((ks & 7u) == 7u) {
-                const uint32_t c = ks >> 3u;
-                const float row_scale = xs[half][c * kRowTile + lane16];
-#pragma unroll
-                for (uint32_t t = 0u; t < kNTiles; ++t)
-#pragma unroll
-                    for (uint32_t j = 0u; j < 8u; ++j)
-                        acc[t][j] += static_cast<float>(acci[t][j]) * row_scale;
-#pragma unroll
-                for (uint32_t t = 0u; t < kNTiles; ++t)
-                    acci[t] = int32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
-            }
+            gu_step(ks, a);
+            if ((ks & 7u) == 7u) gu_flush(ks >> 3u);
+        }
         }
     };
 
@@ -2057,23 +2307,53 @@ void gemm_mul24_grouped_kernel_gate_up_swiglu_splitk(
         __syncthreads();
 
         int32x8_t acci{0, 0, 0, 0, 0, 0, 0, 0};
+        auto sp_flush = [&](uint32_t c) {
+            const float row_scale = xs[half][c * kRowTile + lane16];
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j)
+                acc[j] += static_cast<float>(acci[j]) * row_scale;
+            acci = int32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+        };
+        auto sp_step = [&](uint32_t ks, int32x2_t a) {
+            const int32x2_t b = *reinterpret_cast<const int32x2_t*>(
+                xbuf[half] + lane16 * kXqPitch + ks * 16u + lane_high * 8u);
+            acci = exl3_wmma_iu8(a, b, acci);
+        };
+        if constexpr (RateX2 == 10u) {
+            const uint32_t kt_stride = n_tiles_total * kWords;
+#pragma unroll
+            for (uint32_t kq = 0u; kq < 2u * kNc; ++kq) {
+                uint32_t rw[5];
+                const uint32_t* tile =
+                    trellis + (static_cast<uint64_t>(first_kc * 8u + kq * 4u) * n_tiles_total + n_tile) * kWords;
+                exl3_detail::mul24::fast_load4_rate10(tile + lane, kt_stride, lane, false, rw);
+                sp_step(kq * 4u + 0u, exl3_detail::mul24::fast_decode_tile_rate10<0u, true>(rw[0], rw[1], lane));
+                sp_step(kq * 4u + 1u, exl3_detail::mul24::fast_decode_tile_rate10<1u, true>(rw[1], rw[2], lane));
+                sp_step(kq * 4u + 2u, exl3_detail::mul24::fast_decode_tile_rate10<2u, true>(rw[2], rw[3], lane));
+                sp_step(kq * 4u + 3u, exl3_detail::mul24::fast_decode_tile_rate10<3u, true>(rw[3], rw[4], lane));
+                if ((kq & 1u) == 1u) sp_flush(kq >> 1u);
+            }
+        } else if constexpr (RateX2 == 12u) {
+            const uint32_t kt_stride = n_tiles_total * kWords;
+#pragma unroll
+            for (uint32_t kq = 0u; kq < 4u * kNc; ++kq) {
+                uint32_t rw[3];
+                const uint32_t* tile =
+                    trellis + (static_cast<uint64_t>(first_kc * 8u + kq * 2u) * n_tiles_total + n_tile) * kWords;
+                exl3_detail::mul24::fast_load2_rate12(tile + lane, kt_stride, lane_high, false, rw);
+                sp_step(kq * 2u + 0u, exl3_detail::mul24::fast_decode_tile_rate12<false, true>(rw[0], rw[1], lane));
+                sp_step(kq * 2u + 1u, exl3_detail::mul24::fast_decode_tile_rate12<true, true>(rw[1], rw[2], lane));
+                if ((kq & 3u) == 3u) sp_flush(kq >> 2u);
+            }
+        } else {
 #pragma unroll 2
         for (uint32_t ks = 0u; ks < 8u * kNc; ++ks) {
             const uint32_t* tile =
                 trellis + (static_cast<uint64_t>(first_kc * 8u + ks) * n_tiles_total + n_tile) * kWords;
             const TrellisWords tw = load_trellis_words<RateX2>(tile, lane, i0, i1, i2);
-            const int32x2_t b = *reinterpret_cast<const int32x2_t*>(
-                xbuf[half] + lane16 * kXqPitch + ks * 16u + lane_high * 8u);
-            const int32x2_t a = decode_packed_from_words<RateX2>(tw, lane, off, RateX2);
-            acci = exl3_wmma_iu8(a, b, acci);
-            if ((ks & 7u) == 7u) {
-                const uint32_t c = ks >> 3u;
-                const float row_scale = xs[half][c * kRowTile + lane16];
-#pragma unroll
-                for (uint32_t j = 0u; j < 8u; ++j)
-                    acc[j] += static_cast<float>(acci[j]) * row_scale;
-                acci = int32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
-            }
+            sp_step(ks, decode_packed_from_words<RateX2>(tw, lane, off, RateX2));
+            if ((ks & 7u) == 7u) sp_flush(ks >> 3u);
+        }
         }
     };
 
@@ -2290,7 +2570,7 @@ hipError_t launch_exl3_mul24_grouped_gate_up_swiglu(
         return hipErrorNotSupported;
     }
     const uint32_t rate_x2 = 2u * gate.ka + gate.half;
-    if (rate_x2 != 6u && rate_x2 != 8u) return hipErrorNotSupported;
+    if (rate_x2 != 6u && rate_x2 != 8u && rate_x2 != 10u && rate_x2 != 12u) return hipErrorNotSupported;
     const uint32_t k_chunks = gate.k / 128u;
     if (n_tiles == 1u && split_partial != nullptr && split_partial_bytes != 0u &&
         (reinterpret_cast<uintptr_t>(split_partial) & 15u) == 0u && max_rows_per_group != 0u) {
@@ -2300,25 +2580,50 @@ hipError_t launch_exl3_mul24_grouped_gate_up_swiglu(
             select_gate_up_splits(n_blocks, group_capacity, k_chunks, row_stride_p, split_partial_bytes);
         if (splits > 1u) {
             const bool pair_k = (k_chunks / splits) >= 2u;
-            return rate_x2 == 8u
-                ? launch_gate_up_swiglu_splitk_one<8u>(
-                      gate, up, split_partial, act_output, act_row_stride, bf16_intermediate,
-                      n_blocks, splits, group_capacity, row_stride_p, pair_k, stream)
-                : launch_gate_up_swiglu_splitk_one<6u>(
-                      gate, up, split_partial, act_output, act_row_stride, bf16_intermediate,
-                      n_blocks, splits, group_capacity, row_stride_p, pair_k, stream);
+            switch (rate_x2) {
+                case 8u:
+                    return launch_gate_up_swiglu_splitk_one<8u>(
+                        gate, up, split_partial, act_output, act_row_stride, bf16_intermediate,
+                        n_blocks, splits, group_capacity, row_stride_p, pair_k, stream);
+                case 10u:
+                    return launch_gate_up_swiglu_splitk_one<10u>(
+                        gate, up, split_partial, act_output, act_row_stride, bf16_intermediate,
+                        n_blocks, splits, group_capacity, row_stride_p, pair_k, stream);
+                case 12u:
+                    return launch_gate_up_swiglu_splitk_one<12u>(
+                        gate, up, split_partial, act_output, act_row_stride, bf16_intermediate,
+                        n_blocks, splits, group_capacity, row_stride_p, pair_k, stream);
+                default:
+                    return launch_gate_up_swiglu_splitk_one<6u>(
+                        gate, up, split_partial, act_output, act_row_stride, bf16_intermediate,
+                        n_blocks, splits, group_capacity, row_stride_p, pair_k, stream);
+            }
         }
     }
     const dim3 grid(gate.out_features / (kOutBlockBase * n_tiles), 1u, group_capacity);
     const bool pair_k = k_chunks >= 8u;
     if (n_tiles == 2u) {
-        return rate_x2 == 8u
-            ? launch_gate_up_swiglu_one<2u, 8u>(gate, up, act_output, act_row_stride, bf16_intermediate, grid, pair_k, stream)
-            : launch_gate_up_swiglu_one<2u, 6u>(gate, up, act_output, act_row_stride, bf16_intermediate, grid, pair_k, stream);
+        switch (rate_x2) {
+            case 8u:
+                return launch_gate_up_swiglu_one<2u, 8u>(gate, up, act_output, act_row_stride, bf16_intermediate, grid, pair_k, stream);
+            case 10u:
+                return launch_gate_up_swiglu_one<2u, 10u>(gate, up, act_output, act_row_stride, bf16_intermediate, grid, pair_k, stream);
+            case 12u:
+                return launch_gate_up_swiglu_one<2u, 12u>(gate, up, act_output, act_row_stride, bf16_intermediate, grid, pair_k, stream);
+            default:
+                return launch_gate_up_swiglu_one<2u, 6u>(gate, up, act_output, act_row_stride, bf16_intermediate, grid, pair_k, stream);
+        }
     }
-    return rate_x2 == 8u
-        ? launch_gate_up_swiglu_one<1u, 8u>(gate, up, act_output, act_row_stride, bf16_intermediate, grid, pair_k, stream)
-        : launch_gate_up_swiglu_one<1u, 6u>(gate, up, act_output, act_row_stride, bf16_intermediate, grid, pair_k, stream);
+    switch (rate_x2) {
+        case 8u:
+            return launch_gate_up_swiglu_one<1u, 8u>(gate, up, act_output, act_row_stride, bf16_intermediate, grid, pair_k, stream);
+        case 10u:
+            return launch_gate_up_swiglu_one<1u, 10u>(gate, up, act_output, act_row_stride, bf16_intermediate, grid, pair_k, stream);
+        case 12u:
+            return launch_gate_up_swiglu_one<1u, 12u>(gate, up, act_output, act_row_stride, bf16_intermediate, grid, pair_k, stream);
+        default:
+            return launch_gate_up_swiglu_one<1u, 6u>(gate, up, act_output, act_row_stride, bf16_intermediate, grid, pair_k, stream);
+    }
 }
 
 }  // namespace shelf::kernel

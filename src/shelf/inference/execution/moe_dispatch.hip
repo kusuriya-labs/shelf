@@ -515,7 +515,7 @@ bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& o
         gw.payload.exl3.exl3_mod4_packed != uw.payload.exl3.exl3_mod4_packed)
         return false;
     const uint32_t rate_x2 = 2u * gw.payload.exl3.ka + gw.payload.exl3.half_rate;
-    if (rate_x2 != 6u && rate_x2 != 8u) return false;
+    if (rate_x2 != 6u && rate_x2 != 8u && rate_x2 != 10u && rate_x2 != 12u) return false;
     const Result<HostResolvedValue> in_res =
         resolve_host_value(program, ValueId{gd.input_slots[0]}, ctx);
     if (!in_res.ok()) return false;
@@ -2136,7 +2136,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
         return kNone;
     }
     const uint32_t gu_rate_x2 = 2u * gw.payload.exl3.ka + gw.payload.exl3.half_rate;
-    if (gu_rate_x2 != 6u && gu_rate_x2 != 8u) return kNone;
+    if (gu_rate_x2 != 6u && gu_rate_x2 != 8u && gu_rate_x2 != 10u && gu_rate_x2 != 12u) return kNone;
     const Result<MoePlanView> plan_res = resolve_moe_plan(program, gd, ctx);
     if (!plan_res.ok()) return plan_res.status();
     const MoePlanView& plan = plan_res.value();

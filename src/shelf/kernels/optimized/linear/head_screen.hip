@@ -1,6 +1,7 @@
 #include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/kernels/optimized/linear/exl3_family/fwht.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/decode.h>
+#include <shelf/kernels/optimized/linear/exl3_family/mul24/unpack_fast.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 
 #include <hip/hip_fp16.h>
@@ -1136,12 +1137,14 @@ __global__ void __launch_bounds__(256) head_screen_refine_kernel(
     const uint32_t n_active = sh_n_active;
 
     constexpr uint32_t kWords = 48u;
+#if !SHELF_HEAD_SCREEN_GFX12
     constexpr uint32_t kBits = 1536u;
     const uint32_t base_bit = (lane * 48u + 6u + kBits - 16u) % kBits;
     const uint32_t off = base_bit & 31u;
     const uint32_t i0 = base_bit >> 5u;
     const uint32_t i1 = (i0 + 1u) % kWords;
     const uint32_t i2 = (i0 + 2u) % kWords;
+#endif
     const uint32_t* tile_base = trellis + static_cast<size_t>(nt) * (hidden >> 4u) * kWords;
 
     for (uint32_t base = 0u; base < n_active; base += 16u) {
@@ -1156,27 +1159,16 @@ __global__ void __launch_bounds__(256) head_screen_refine_kernel(
 #pragma unroll
         for (int i = 0; i < 8; ++i) accf[i] = 0.0f;
 
-        const uint32_t* wp0 = tile_base + i0;
-        const uint32_t* wp1 = tile_base + i1;
-        const uint32_t* wp2 = tile_base + i2;
-
-        uint32_t cur[8][3];
-        uint32_t nxt[8][3];
+        const uint32_t* wp_fast = tile_base + lane;
+        uint32_t cur[12];
+        uint32_t nxt[12];
 #pragma unroll
-        for (uint32_t s = 0u; s < 8u; ++s) {
-            cur[s][0] = wp0[s * kWords];
-            cur[s][1] = wp1[s * kWords];
-            cur[s][2] = wp2[s * kWords];
-        }
+        for (uint32_t w_i = 0u; w_i < 12u; ++w_i) cur[w_i] = wp_fast[w_i * 32u];
 
         for (uint32_t g = 0u; g < groups; ++g) {
             if (g + 1u < groups) {
 #pragma unroll
-                for (uint32_t s = 0u; s < 8u; ++s) {
-                    nxt[s][0] = wp0[(8u + s) * kWords];
-                    nxt[s][1] = wp1[(8u + s) * kWords];
-                    nxt[s][2] = wp2[(8u + s) * kWords];
-                }
+                for (uint32_t w_i = 0u; w_i < 12u; ++w_i) nxt[w_i] = wp_fast[384u + w_i * 32u];
             }
             int32x2_t afrag[8];
 #pragma unroll
@@ -1187,41 +1179,19 @@ __global__ void __launch_bounds__(256) head_screen_refine_kernel(
                 }
             }
             int32x8_t acc{};
-#pragma unroll
-            for (uint32_t s = 0u; s < 8u; ++s) {
-                const uint32_t w0 = cur[s][0];
-                const uint32_t w1 = cur[s][1];
-                const uint32_t w2 = cur[s][2];
-                uint32_t packed[2] = {0u, 0u};
-#pragma unroll
-                for (uint32_t i = 0u; i < 8u; ++i) {
-                    const uint32_t pos = off + i * 6u;
-                    const uint32_t e = pos + 16u;
-                    const uint32_t wl = (e - 1u) >> 5u;
-                    const uint32_t r = 32u - (e - 32u * wl);
-                    const uint32_t lo = wl == 0u ? w0 : (wl == 1u ? w1 : w2);
-                    const uint32_t hi = wl == 0u ? 0u : (wl == 1u ? w0 : w1);
-                    const uint32_t state = __builtin_amdgcn_alignbit(hi, lo, r) & 0xFFFFu;
-                    const uint32_t b3 =
-                        __builtin_amdgcn_udot4(__umul24(state, 0xDCD12Du), 0x01010101u, 3u, false);
-                    packed[i >> 2u] |= (b3 >> 2u) << ((i & 3u) * 8u);
-                }
-                const int32x2_t b{
-                    static_cast<int32_t>(packed[0] ^ 0x80808080u),
-                    static_cast<int32_t>(packed[1] ^ 0x80808080u)};
-                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, afrag[s], true, b, acc, false);
-            }
+            acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, afrag[0], true, fast_decode_tile_rate12<false, true>(cur[0], cur[1], lane), acc, false);
+            acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, afrag[1], true, fast_decode_tile_rate12<true, true>(cur[1], cur[2], lane), acc, false);
+            acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, afrag[2], true, fast_decode_tile_rate12<false, true>(cur[3], cur[4], lane), acc, false);
+            acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, afrag[3], true, fast_decode_tile_rate12<true, true>(cur[4], cur[5], lane), acc, false);
+            acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, afrag[4], true, fast_decode_tile_rate12<false, true>(cur[6], cur[7], lane), acc, false);
+            acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, afrag[5], true, fast_decode_tile_rate12<true, true>(cur[7], cur[8], lane), acc, false);
+            acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, afrag[6], true, fast_decode_tile_rate12<false, true>(cur[9], cur[10], lane), acc, false);
+            acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, afrag[7], true, fast_decode_tile_rate12<true, true>(cur[10], cur[11], lane), acc, false);
             if (g + 1u < groups) {
 #pragma unroll
-                for (uint32_t s = 0u; s < 8u; ++s) {
-                    cur[s][0] = nxt[s][0];
-                    cur[s][1] = nxt[s][1];
-                    cur[s][2] = nxt[s][2];
-                }
+                for (uint32_t w_i = 0u; w_i < 12u; ++w_i) cur[w_i] = nxt[w_i];
             }
-            wp0 += 8u * kWords;
-            wp1 += 8u * kWords;
-            wp2 += 8u * kWords;
+            wp_fast += 384u;
 
 #pragma unroll
             for (int i = 0; i < 8; ++i) {

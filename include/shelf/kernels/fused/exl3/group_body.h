@@ -2,6 +2,7 @@
 
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/projection.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/decode.h>
+#include <shelf/kernels/optimized/linear/exl3_family/mul24/unpack_fast.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/unpack_half.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 
@@ -75,9 +76,88 @@ group_body(const int8_t *__restrict__ codes, const float *__restrict__ scales,
         if (rblock != nullptr)
             trellis += rblock->word_offset;
     }
+    constexpr bool kFast5 = !Half && !K_MAJOR && BITS == 5;
+    constexpr bool kFast6 = !Half && !K_MAJOR && BITS == 6;
     const uint32_t local_nt = (BITS == 0 && rblock != nullptr) ? (nt & 7u) : nt;
     const uint32_t *tile_base = trellis + static_cast<size_t>(local_nt) * (K_MAJOR ? 1u : (k >> 4u)) * kWords;
     const size_t kt_stride = K_MAJOR ? static_cast<size_t>(n >> 4u) * kWords : kWords;
+    if constexpr (kFast5 || kFast6) {
+        constexpr uint32_t kGroupWords = kFast5 ? 320u : 384u;
+        constexpr uint32_t kLaneWords = kFast5 ? 10u : 12u;
+        const uint32_t *wp_fast = tile_base + static_cast<size_t>(g0) * kGroupWords + lane;
+        uint32_t cur_f[kLaneWords];
+        uint32_t nxt_f[PIPE ? kLaneWords : 1u]{};
+        if constexpr (PIPE) {
+#pragma unroll
+            for (uint32_t w_i = 0u; w_i < kLaneWords; ++w_i) cur_f[w_i] = wp_fast[w_i * 32u];
+        }
+        for (uint32_t g = g0; g < g1; ++g) {
+            if constexpr (!PIPE) {
+#pragma unroll
+                for (uint32_t w_i = 0u; w_i < kLaneWords; ++w_i) cur_f[w_i] = wp_fast[w_i * 32u];
+            } else if (g + 1u < g1) {
+#pragma unroll
+                for (uint32_t w_i = 0u; w_i < kLaneWords; ++w_i) nxt_f[w_i] = wp_fast[kGroupWords + w_i * 32u];
+            }
+            int32x2_t afrag[MT][8];
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+                for (uint32_t s = 0u; s < 8u; ++s) {
+                    afrag[mt][s] = *reinterpret_cast<const int32x2_t *>(arow[mt] + g * kBlock + s * 16u);
+                    if (!arow_ok[mt]) {
+                        afrag[mt][s][0] = 0;
+                        afrag[mt][s][1] = 0;
+                    }
+                }
+            int32x8_t acc[MT];
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    acc[mt][i] = 0;
+            auto mma_tile = [&](uint32_t s, const int32x2_t b) {
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    acc[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, afrag[mt][s], true, b, acc[mt], false);
+                }
+            };
+            if constexpr (kFast5) {
+                mma_tile(0u, fast_decode_tile_rate10<0u, false>(cur_f[0], cur_f[1], lane));
+                mma_tile(1u, fast_decode_tile_rate10<1u, false>(cur_f[1], cur_f[2], lane));
+                mma_tile(2u, fast_decode_tile_rate10<2u, false>(cur_f[2], cur_f[3], lane));
+                mma_tile(3u, fast_decode_tile_rate10<3u, false>(cur_f[3], cur_f[4], lane));
+                mma_tile(4u, fast_decode_tile_rate10<0u, false>(cur_f[5], cur_f[6], lane));
+                mma_tile(5u, fast_decode_tile_rate10<1u, false>(cur_f[6], cur_f[7], lane));
+                mma_tile(6u, fast_decode_tile_rate10<2u, false>(cur_f[7], cur_f[8], lane));
+                mma_tile(7u, fast_decode_tile_rate10<3u, false>(cur_f[8], cur_f[9], lane));
+            } else {
+                mma_tile(0u, fast_decode_tile_rate12<false, false>(cur_f[0], cur_f[1], lane));
+                mma_tile(1u, fast_decode_tile_rate12<true, false>(cur_f[1], cur_f[2], lane));
+                mma_tile(2u, fast_decode_tile_rate12<false, false>(cur_f[3], cur_f[4], lane));
+                mma_tile(3u, fast_decode_tile_rate12<true, false>(cur_f[4], cur_f[5], lane));
+                mma_tile(4u, fast_decode_tile_rate12<false, false>(cur_f[6], cur_f[7], lane));
+                mma_tile(5u, fast_decode_tile_rate12<true, false>(cur_f[7], cur_f[8], lane));
+                mma_tile(6u, fast_decode_tile_rate12<false, false>(cur_f[9], cur_f[10], lane));
+                mma_tile(7u, fast_decode_tile_rate12<true, false>(cur_f[10], cur_f[11], lane));
+            }
+            if constexpr (PIPE) {
+#pragma unroll
+                for (uint32_t w_i = 0u; w_i < kLaneWords; ++w_i) cur_f[w_i] = nxt_f[w_i];
+            }
+            wp_fast += kGroupWords;
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t m = m0 + mt * 16u + half * 8u + i;
+                    const float sa =
+                        m < rows ? scales[static_cast<size_t>(m) * scale_row_stride_floats + g] : 0.0f;
+                    accf[mt][i] += static_cast<float>(acc[mt][i]) * sa;
+                }
+            }
+        }
+    } else {
     const uint32_t *wp0 = tile_base + static_cast<size_t>(g0 * 8u) * kt_stride + i0;
     const uint32_t *wp1 = tile_base + static_cast<size_t>(g0 * 8u) * kt_stride + i1;
     const uint32_t *wp2 = tile_base + static_cast<size_t>(g0 * 8u) * kt_stride + i2;
@@ -250,6 +330,7 @@ group_body(const int8_t *__restrict__ codes, const float *__restrict__ scales,
                 accf[mt][i] += static_cast<float>(acc[mt][i]) * sa;
             }
         }
+    }
     }
 
     __shared__ __align__(16) float epi[FUSED ? MT * 16 * 128 : 1];

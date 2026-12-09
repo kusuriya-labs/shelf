@@ -358,6 +358,9 @@ INT8 の重み行列は常駐しない。
   （`t = 8l..8l+7`）がそのまま iu8 WMMA の B フラグメントになる。CPU 参照は `exl3_decode_int8`。
   整数 3 bit の `exl3_mul24_gemm_kernel` は、1 wave が 16 行タイルを 1 枚または 2 枚処理するとき（1〜32 行、`MT=1, 2`）、
   連続する 2 個の 32 bit 語から 8 個の state を取り出す。最後の state の終端も先頭語から 64 bit 以内に収まる。
+  decode、group GEMM、grouped MoE、prefill、Qwen4 Megakernel の 5 / 6 bit 経路と、`head_screen` の 6 bit 精査では、
+  それぞれ連続 4 タイル 160 ワード（1 レーン 5 ワード）および連続 2 タイル 96 ワード（1 レーン 3 ワード）を Wave32 結合読込みし、
+  `__shfl` と符号バイアス融合 `udot4` / `v_perm_b32` により分岐ゼロで 8 個の int8 値を直接復元する。
   K 分割の末尾に割り当てるグループがない場合は、その分割の有効行にゼロを書き、重みの先読みを省く。
 - 常駐形式: dense 重みの 16x16 タイルはロード時に CPU で `[kt][nt]` から `[nt][kt]`（n-major）へ
   並べ替える（`exl3_tiles_to_nmajor`）。MoE の expert plane は canonical の `[kt][nt]` のまま常駐する。
@@ -375,15 +378,17 @@ INT8 の重み行列は常駐しない。
 | `use_dense && (n % 256 != 0 \|\| k % 64 != 0)` | **Prefill dense（int32 経路）** | 同じ tile を使えない形状は `decode` 経路の `mul24_gemm` で計算する |
 | `!use_dense`（decode・verify・小行数） | **Decode / 小・中行数（融合・K-split）** | 3 launch: `rotate_quantize` → `mul24_gemm`（`exl3_mul24_gemm_splits` が `rows <= 64` の K 分割数を決定）→ `rotate_out`。さらに下述の projection group 統合と producer / boundary 融合が条件成立時に適用される |
 
+`SHELF_EXL3_PREFILL_MODE=rb32_5_6bpw` を指定すると、K と N が 128 の倍数で作業領域が足りる BF16 出力の dense prefill で、均一の 5・6 ビット重みも入力回転・量子化と融合 GEMM の 2 回の起動で処理する。この経路は K 方向の 128 要素ごとに活性のスケールを使う。既定では、行単位の再量子化を使っていた形状で従来のスケールと生成結果を維持する。
+
 - **prefill tile の重み平面**: `recon_super64` が `(n tile, 64-K)` ごとに 1 KiB を書き、1 lane の 32 B が
   4 個の k16 フラグメントになる。GEMM は重みを LDS に置かずレジスタへ直読みし、活性だけを 64-K
   tile で LDS に段取りする。
 - **Projection group 統合**。共通実装は同じ入力を使う連続した BF16 入出力の投影を最大3個まとめる。
-  4ビットは64行以下、3ビットと3・4ビットの混在は16行以下を対象とする。混在時は投影ごとの
-  ビット幅で GEMM を実行する。producer を同時に融合する場合は全投影のビット幅をそろえる。
+  4・5・6ビットは64行以下、3ビットおよび混在ビット（`half_rate`・`RateBlock` を含む）は16行以下を対象とする。混在時は投影ごとの
+  ビット幅で GEMM を実行する。K 分割は 128 要素単位で、末尾の空区間を部分和の加算から除く。producer を同時に融合する場合は全投影のビット幅をそろえる。
   入力回転、GEMM、出力回転で各1回起動する。ワークスペース不足、入出力の重複、出力列の部分書き込み、
   デバッグ設定や対象外の prefill では個別の経路を使う。
-- **単一カーネル投影**。明示指定時は32行以下（`rows <= 32`）の3・4ビット BF16 投影で入力回転から出力回転までをまとめる。
+- **単一カーネル投影**。明示指定時は32行以下（`rows <= 32`）の3・4・5・6ビット BF16 投影で入力回転から出力回転までをまとめる。
   適用条件と指定方法は [環境変数一覧](../user/env_vars.md) を参照。
 - **Decode 融合（`src/shelf/kernels/fused/exl3/`）**: `num_prefill_requests == 0` の Decode/Verify 条件を満たす箇所で、
   前段演算と入力回転・量子化（または後段の `rotate_out` と残差加算・正規化）を 1 launch にまとめる。
@@ -412,15 +417,15 @@ rank-3 の grouped EXL3 は `LINEAR_EXL3_INT8_GROUPED`（`moe_dispatch.hip` →
   `launch_exl3_grouped_swiglu_activate` → `gemm_mul24_grouped_kernel_prerot` /
   `gemm_mul24_grouped_kernel_prerot_up_swiglu`）では、入力の `suh` 乗算・H128 回転・INT8 量子化を事前実行し、
   GEMM 側で XOR スウィズルした単一バッファ共有メモリ（入力バッファと 2 グループ出力エピローグを共用、LDS 16 KiB 以下）を用いて
-  1 ブロックあたり最大 4 / 6 / 8 グループ（64 / 96 / 128 行）で EXL3 トレリス復号結果を再利用する（4 bit では
-  32 レーン結合読込み＋`__shfl` 復号および `n_tiles == 1` のループ反転・事前フェッチを適用）。
+  1 ブロックあたり最大 4 / 6 / 8 グループ（64 / 96 / 128 行）で EXL3 トレリス復号結果を再利用する（4 / 5 / 6 bit では
+  Wave32 結合読込み＋`__shfl` 復号および 4 bit `n_tiles == 1` のループ反転・事前フェッチを適用）。
   `launch_exl3_grouped_activate_pair` は 1 グループ（最大 16 行）あたり 1 CTA で `suh` をレジスタ再利用し、
   末尾 CTA で非空チャンクのみを詰めた `Exl3GroupedChunkMap` を同時生成して GEMM の空ブロック起動を省く。
   `k >= 1024` の単体 pre-rotate は 1 行あたり 1 CTA の
   `exl3_grouped_activate_rowblock_kernel` を使用する。既定ではエキスパートあたり平均行数に応じて
   2（16 行未満）・4（16〜27 行）・6（28〜191 行、1 ブロックあたり最大 96 行）・8（192 行以上、1 ブロックあたり最大 128 行）を
   自動選択し、少数行 decode 等の inline 経路は従来どおり GEMM 内回転で融合 group 数 1 または 2（既定 2）を使う。
-- prefill の連続する `gate` + `up` + `SWIGLU` + `down`（`actual_rows > 16`、均一 3/4 bit・非ホスト退避・`n_tiles == 1`）では、
+- prefill の連続する `gate` + `up` + `SWIGLU` + `down`（`actual_rows > 16`、均一 3/4/5/6 bit・非ホスト退避・`n_tiles == 1`）では、
   `try_launch_moe_grouped_prefill_fused`（`moe_dispatch.hip`）が 4 回のカーネル起動にまとめる。
   `launch_exl3_grouped_activate_pair`（入力 BF16 を 1 回読み `gate`/`up` 双方の INT8 活性・スケールと `Exl3GroupedChunkMap` を生成）→
   `gate` grouped GEMM → `launch_exl3_mul24_grouped_prerot_up_swiglu_activate`（`up` GEMM のエピローグに

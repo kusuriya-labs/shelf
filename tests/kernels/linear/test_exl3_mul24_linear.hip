@@ -68,6 +68,8 @@ int main(int argc, char** argv) {
     ok &= test_fused_rotate_quantize_rowscale(64u, 17408u, 302u);
     ok &= test_8a8_rb32_and_super64_gemmd(129u, 256u, 512u, 256u, 401u);
     ok &= test_8a8_rb32_and_super64_gemmd(255u, 512u, 256u, 528u, 402u);
+    for (uint32_t rate : {10u, 12u})
+        ok &= test_8a8_rb32_and_super64_gemmd(129u, 384u, 640u, 384u, 403u, rate);
     ok &= test_prefill_producers_exact();
     std::printf(ok ? "ALL PASS\n" : "SOME FAILED\n");
     return ok ? 0 : 1;

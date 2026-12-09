@@ -205,7 +205,7 @@ void run_multi_verify_parity_suite(
     shelf::kernel::RotG4KVCacheFormat rot_fmt,
     hipStream_t stream,
     const std::vector<uint32_t>& tap_layers,
-    bool hybrid_hc) {
+    bool hybrid_hc, uint32_t bits) {
     constexpr uint32_t kVocab = 4096u;
     constexpr uint32_t kMaxSeq = 128u;
     constexpr uint32_t kPageTokens = 16u;
@@ -221,7 +221,7 @@ void run_multi_verify_parity_suite(
 
     q4::Qwen4ExpRankWeights weights;
     std::mt19937 rng(20261206u + m_rows * 17u + num_reqs + (hybrid_hc ? 97u : 0u));
-    build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
+    build_synthetic_weights(arena, cfg, bits, false, weights, rng);
     if (hybrid_hc) {
         apply_hybrid_hc_bf16_int8_w32_weights(arena, cfg, weights, rng, 0.0005f);
     }
@@ -288,6 +288,7 @@ void run_multi_verify_parity_suite(
 
         q35::ExecutorConfig ec;
         apply_qwen4_config(ec, cfg, weights);
+        ec.disable_head_screen = true;
         ec.max_batch_rows = std::max(64u, m_rows);
         ec.max_scheduled_requests = std::max(16u, num_reqs);
         ec.max_scheduled_output_rows = std::max(64u, m_rows);

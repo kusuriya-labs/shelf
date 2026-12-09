@@ -159,14 +159,14 @@ bool test_fused_linear(uint32_t rows, uint32_t n, uint32_t k, uint32_t bits) {
 
 bool test_fused_linear_guard() {
     std::printf("fused_linear guards\n");
-    uint16_t dummy = 0;
+    alignas(8) uint16_t dummy = 0;
     check("rows > 32 rejected",
           shelf::kernel::launch_exl3_mul24_fused_linear(&dummy, 5120u, &dummy, &dummy, &dummy,
                                                         &dummy, 512u, 33u, 512u, 5120u, 4u, nullptr) ==
               hipErrorInvalidValue);
     check("unsupported bits rejected",
           shelf::kernel::launch_exl3_mul24_fused_linear(&dummy, 5120u, &dummy, &dummy, &dummy,
-                                                        &dummy, 512u, 1u, 512u, 5120u, 5u, nullptr) ==
+                                                        &dummy, 512u, 1u, 512u, 5120u, 7u, nullptr) ==
               hipErrorInvalidValue);
     check("misaligned n rejected",
           shelf::kernel::launch_exl3_mul24_fused_linear(&dummy, 5120u, &dummy, &dummy, &dummy,
@@ -291,6 +291,9 @@ int main() {
     test_fused_linear(3u, 512u, 5120u, 3u);
     test_fused_linear(16u, 512u, 5120u, 3u);
     test_fused_linear(32u, 512u, 5120u, 3u);
+    for (uint32_t bits : {5u, 6u})
+        for (uint32_t rows : {1u, 17u, 32u})
+            test_fused_linear(rows, 512u, 512u, bits);
     test_grouped_mixed();
     test_group_body(1);
     test_group_body(4);

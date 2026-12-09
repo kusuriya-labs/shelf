@@ -2,6 +2,7 @@
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/kernels/optimized/linear/exl3_family/fwht.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/decode.h>
+#include <shelf/kernels/optimized/linear/exl3_family/mul24/unpack_fast.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/unpack_half.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/projection.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
@@ -85,9 +86,86 @@ __global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(kHighO
     yprime += static_cast<size_t>(blockIdx.z) * rows * n;
     // The resident trellis is n-major ([nt][kt] tiles, see exl3_tiles_to_nmajor): one wave walks one contiguous stream.
     if constexpr (BITS == 0) trellis += rate_blocks[nb / 2u].word_offset;
+    constexpr bool kFast5 = !Half && BITS == 5;
+    constexpr bool kFast6 = !Half && BITS == 6;
     const uint32_t local_nt = BITS ? nt : nt % 8u;
     const uint32_t* tile_base = trellis + static_cast<size_t>(local_nt) * (k >> 4u) * kWords;
     const size_t kt_stride = kWords;
+    if constexpr (kFast5 || kFast6) {
+        constexpr uint32_t kGroupWords = kFast5 ? 320u : 384u;
+        constexpr uint32_t kLaneWords = kFast5 ? 10u : 12u;
+        const uint32_t* wp_fast = tile_base + static_cast<size_t>(g0) * kGroupWords + lane;
+        uint32_t cur_f[kLaneWords];
+        uint32_t nxt_f[kPipe ? kLaneWords : 1u]{};
+        if constexpr (kPipe) {
+            #pragma unroll
+            for (uint32_t w_i = 0u; w_i < kLaneWords; ++w_i) cur_f[w_i] = wp_fast[w_i * 32u];
+        }
+        for (uint32_t g = g0; g < g1; ++g) {
+            if constexpr (!kPipe) {
+                #pragma unroll
+                for (uint32_t w_i = 0u; w_i < kLaneWords; ++w_i) cur_f[w_i] = wp_fast[w_i * 32u];
+            }
+            if constexpr (kPipe) {
+                if (g + 1u < g1) {
+                    #pragma unroll
+                    for (uint32_t w_i = 0u; w_i < kLaneWords; ++w_i) nxt_f[w_i] = wp_fast[kGroupWords + w_i * 32u];
+                }
+            }
+            int32x2_t afrag[MT][8];
+            #pragma unroll
+            for (int mt = 0; mt < MT; ++mt)
+                #pragma unroll
+                for (uint32_t s = 0u; s < 8u; ++s) {
+                    afrag[mt][s] = *reinterpret_cast<const int32x2_t*>(arow[mt] + g * kBlock + s * 16u);
+                    if (!arow_ok[mt]) { afrag[mt][s][0] = 0; afrag[mt][s][1] = 0; }
+                }
+            int32x8_t acc[MT];
+            #pragma unroll
+            for (int mt = 0; mt < MT; ++mt)
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) acc[mt][i] = 0;
+            auto mma_tile = [&](uint32_t s, const int32x2_t b) {
+                #pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    acc[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, afrag[mt][s], true, b, acc[mt], false);
+                }
+            };
+            if constexpr (kFast5) {
+                mma_tile(0u, fast_decode_tile_rate10<0u, true>(cur_f[0], cur_f[1], lane));
+                mma_tile(1u, fast_decode_tile_rate10<1u, true>(cur_f[1], cur_f[2], lane));
+                mma_tile(2u, fast_decode_tile_rate10<2u, true>(cur_f[2], cur_f[3], lane));
+                mma_tile(3u, fast_decode_tile_rate10<3u, true>(cur_f[3], cur_f[4], lane));
+                mma_tile(4u, fast_decode_tile_rate10<0u, true>(cur_f[5], cur_f[6], lane));
+                mma_tile(5u, fast_decode_tile_rate10<1u, true>(cur_f[6], cur_f[7], lane));
+                mma_tile(6u, fast_decode_tile_rate10<2u, true>(cur_f[7], cur_f[8], lane));
+                mma_tile(7u, fast_decode_tile_rate10<3u, true>(cur_f[8], cur_f[9], lane));
+            } else {
+                mma_tile(0u, fast_decode_tile_rate12<false, true>(cur_f[0], cur_f[1], lane));
+                mma_tile(1u, fast_decode_tile_rate12<true, true>(cur_f[1], cur_f[2], lane));
+                mma_tile(2u, fast_decode_tile_rate12<false, true>(cur_f[3], cur_f[4], lane));
+                mma_tile(3u, fast_decode_tile_rate12<true, true>(cur_f[4], cur_f[5], lane));
+                mma_tile(4u, fast_decode_tile_rate12<false, true>(cur_f[6], cur_f[7], lane));
+                mma_tile(5u, fast_decode_tile_rate12<true, true>(cur_f[7], cur_f[8], lane));
+                mma_tile(6u, fast_decode_tile_rate12<false, true>(cur_f[9], cur_f[10], lane));
+                mma_tile(7u, fast_decode_tile_rate12<true, true>(cur_f[10], cur_f[11], lane));
+            }
+            if constexpr (kPipe) {
+                #pragma unroll
+                for (uint32_t w_i = 0u; w_i < kLaneWords; ++w_i) cur_f[w_i] = nxt_f[w_i];
+            }
+            wp_fast += kGroupWords;
+            #pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t m = m0 + mt * 16u + half * 8u + i;
+                    const float sa = m < rows ? scales[static_cast<size_t>(m) * scale_row_stride_floats + g] : 0.0f;
+                    accf[mt][i] += static_cast<float>(acc[mt][i]) * sa;
+                }
+            }
+        }
+    } else {
     const uint32_t* wp0 = tile_base + static_cast<size_t>(g0 * 8u) * kt_stride + i0;
     const uint32_t* wp1 = tile_base + static_cast<size_t>(g0 * 8u) * kt_stride + i1;
     const uint32_t* wp2 = tile_base + static_cast<size_t>(g0 * 8u) * kt_stride + i2;
@@ -118,7 +196,6 @@ __global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(kHighO
                 nxt[s][2] = kNeedW2 ? (BITS == 0 ? load_w2_dynamic(wp2, (8u + s) * kt_stride, off, rate_x2) : wp2[(8u + s) * kt_stride]) : 0u;
             }
         }
-        // The group's activation fragments are loaded up front so their latency hides behind the decode.
         int32x2_t afrag[MT][8];
         #pragma unroll
         for (int mt = 0; mt < MT; ++mt)
@@ -215,6 +292,7 @@ __global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(kHighO
                 accf[mt][i] += static_cast<float>(acc[mt][i]) * sa;
             }
         }
+    }
     }
 
     #pragma unroll
@@ -475,11 +553,17 @@ hipError_t launch_exl3_mul24_fused_linear(
         (reinterpret_cast<uintptr_t>(suh) & 7u) != 0u || (reinterpret_cast<uintptr_t>(svh) & 7u) != 0u ||
         (reinterpret_cast<uintptr_t>(trellis) & 3u) != 0u || (reinterpret_cast<uintptr_t>(out) & 7u) != 0u ||
         input_row_stride < k || (input_row_stride % 4u) != 0u || (out_row_stride % 4u) != 0u ||
-        (bits != 3u && bits != 4u))
+        (bits != 3u && bits != 4u && bits != 5u && bits != 6u))
         return hipErrorInvalidValue;
     uint16_t* out16 = static_cast<uint16_t*>(out);
     if (bits == 3u)
         return launch_fused_bits<3>(input, input_row_stride, suh, svh, trellis, out16, out_row_stride,
+                                    rows, n, k, stream);
+    if (bits == 5u)
+        return launch_fused_bits<5>(input, input_row_stride, suh, svh, trellis, out16, out_row_stride,
+                                    rows, n, k, stream);
+    if (bits == 6u)
+        return launch_fused_bits<6>(input, input_row_stride, suh, svh, trellis, out16, out_row_stride,
                                     rows, n, k, stream);
     return launch_fused_bits<4>(input, input_row_stride, suh, svh, trellis, out16, out_row_stride,
                                 rows, n, k, stream);

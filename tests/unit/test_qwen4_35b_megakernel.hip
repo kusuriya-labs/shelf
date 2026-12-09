@@ -71,6 +71,13 @@ int main() {
     run_verify_parity_suite("Verify EXL3-4.0bpw + ROTG4-k4v4", 16u,
                             shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
 
+    for (uint32_t bits : {5u, 6u}) {
+        for (uint32_t rows : {17u, 33u}) {
+            run_multi_verify_parity_suite(bits == 5u ? "Verify EXL3-5bpw" : "Verify EXL3-6bpw",
+                                          8u, rows, shelf::kernel::KVCacheDType::ROTG4,
+                                          {4u, 4u, 16u}, stream, {}, false, bits);
+        }
+    }
     for (uint32_t rows : {17u, 31u, 33u, 63u}) {
         run_multi_verify_parity_suite("Ragged MultiVerify EXL3-4.0bpw + ROTG4-k4v4",
                                       8u, rows, shelf::kernel::KVCacheDType::ROTG4,

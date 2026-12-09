@@ -1413,6 +1413,12 @@ int main() {
     const std::vector<Group> prefill_cap128 = {
         {0, 16}, {0, 16}, {0, 16}, {0, 16}, {0, 16}, {0, 16}, {0, 16}, {0, 16},
         {0, 7}, {1, 0}, {2, 11}, {3, 16}, {3, 5}};
+    for (uint32_t bits : {5u, 6u}) {
+        for (uint32_t nt : {1u, 2u})
+            if (!run_gate_up_swiglu_case("gate-up-tail", 6, 1152, 512, bits, nt, true, true, true, q36_verify, seed++)) ++failed;
+        for (uint32_t groups : {4u, 6u, 8u})
+            if (!run_prefill_fused_up_swiglu_case("prefill-up-tail", 4, 384, 512, bits, prefill_cap128, seed++, groups)) ++failed;
+    }
     if (!run_prefill_fused_up_swiglu_case("prefill-fused-up-swiglu-b4", 4, 2048, 512, 4, prefill_cap128, seed++)) ++failed;
     if (!run_prefill_fused_up_swiglu_case("empty-chunk-map", 1, 128, 128, 4,
                                          {{0, 0}}, seed++, 4u)) ++failed;

@@ -102,7 +102,7 @@ void run_multi_verify_parity_suite(
     shelf::kernel::RotG4KVCacheFormat rot_fmt,
     hipStream_t stream,
     const std::vector<uint32_t>& tap_layers = {},
-    bool hybrid_hc = false);
+    bool hybrid_hc = false, uint32_t bits = 4u);
 void run_verify_parity_suite(const char* tag,
                              uint32_t m_rows,
                              shelf::kernel::KVCacheDType kv_dtype,

@@ -671,11 +671,16 @@ bool exl3_prefill_swiglu_enabled() {
 }
 
 bool exl3_prefill_rb32_weight_ok(const ::shelf::runtime::WeightSlot& w) {
+    static const bool wide_rates = [] {
+        const char* mode = std::getenv("SHELF_EXL3_PREFILL_MODE");
+        return mode && std::strcmp(mode, "rb32_5_6bpw") == 0;
+    }();
     return w.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
            w.payload.exl3.codes != nullptr &&
            w.payload.exl3.suh != nullptr && w.payload.exl3.svh != nullptr &&
            !w.has_exl3_linear_dense2b() &&
-           (w.exl3_rate_blocks() || w.payload.exl3.half_rate || w.payload.exl3.ka == 4u) &&
+           (w.exl3_rate_blocks() || w.payload.exl3.half_rate ||
+            w.payload.exl3.ka == 4u || (wide_rates && (w.payload.exl3.ka == 5u || w.payload.exl3.ka == 6u))) &&
            w.experts == 1u && w.output_col_total == 0u && w.output_col_offset == 0u &&
            w.rows != 0u && w.cols != 0u && w.k_padded == w.cols &&
            (w.rows % 128u) == 0u && (w.cols % 128u) == 0u;
@@ -844,8 +849,8 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
             (static_cast<uint64_t>(e.output_col_offset) + static_cast<uint64_t>(r0) * dst.row_stride) * out_elem_bytes;
         const auto out_dtype =
             out_bf16 ? ::shelf::kernel::Exl3OutputDType::BF16 : ::shelf::kernel::Exl3OutputDType::F32;
-        bool fused_linear_ok = !e.payload.exl3.half_rate && fused_small_batch && !use_dense && r0 == 0u && n_rows == rows && out_bf16 && rows <= 32u &&
-            (e.payload.exl3.ka == 3u || e.payload.exl3.ka == 4u) && e.output_col_total == 0u && e.output_col_offset == 0u &&
+        bool fused_linear_ok = !e.exl3_rate_blocks() && !e.payload.exl3.half_rate && fused_small_batch && !use_dense && r0 == 0u && n_rows == rows && out_bf16 && rows <= 32u &&
+            (e.payload.exl3.ka == 3u || e.payload.exl3.ka == 4u || e.payload.exl3.ka == 5u || e.payload.exl3.ka == 6u) && e.output_col_total == 0u && e.output_col_offset == 0u &&
             in.row_stride % 4u == 0u && dst.row_stride % 4u == 0u && producer == nullptr && gdn_producer == nullptr &&
             attn_producer == nullptr && final_producer == nullptr && deferred == nullptr;
         if (fused_linear_ok) {
@@ -1820,10 +1825,12 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
         std::getenv("SHELF_OP_DUMP") == nullptr && std::getenv("SHELF_OP_SYNC") == nullptr;
     auto valid_proj_weight = [&](const ::shelf::runtime::WeightSlot& w, uint32_t r) {
         if (w.format != ::shelf::quantization::WeightFormat::Exl3Mul24) return false;
-        if (r > 16u) return !w.exl3_rate_blocks() && !w.payload.exl3.half_rate && w.payload.exl3.ka == 4u;
+        if (r > 16u)
+            return !w.exl3_rate_blocks() && !w.payload.exl3.half_rate &&
+                   (w.payload.exl3.ka == 4u || w.payload.exl3.ka == 5u || w.payload.exl3.ka == 6u);
         if (w.exl3_rate_blocks()) return w.payload.exl3.ka == 0u && !w.payload.exl3.half_rate;
         return w.payload.exl3.half_rate ? (w.payload.exl3.ka >= 2u && w.payload.exl3.ka <= 4u)
-                                   : (w.payload.exl3.ka == 3u || w.payload.exl3.ka == 4u);
+                                   : (w.payload.exl3.ka >= 3u && w.payload.exl3.ka <= 6u);
     };
     const bool small_batch_only = weight.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
         (weight.exl3_rate_blocks() != nullptr || weight.payload.exl3.half_rate || weight.payload.exl3.ka == 3u);

@@ -202,6 +202,8 @@ target_include_directories(test_serve_host_memory PRIVATE "${CMAKE_SOURCE_DIR}/s
 shelf_add_test(NAME test_exl3_mul24_workspace SOURCE unit/test_exl3_mul24_workspace.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_exl3_variant SOURCE unit/test_exl3_variant.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_exl3_dispatch_decision SOURCE unit/test_exl3_dispatch_decision.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_inference_execution shelf_kernels_optimized shelf_gpu)
+add_test(NAME test_exl3_dispatch_wide_rb32 COMMAND test_exl3_dispatch_decision rb32_5_6bpw)
+set_tests_properties(test_exl3_dispatch_wide_rb32 PROPERTIES LABELS "cpu;required" TIMEOUT 30)
 shelf_add_test(NAME test_exl3_track1_paths SOURCE kernels/linear/test_exl3_track1_paths.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_kernels_optimized shelf_quant_reference shelf_gpu)
 shelf_add_test(NAME test_exl3_mul24_linear SOURCE kernels/linear/test_exl3_mul24_linear.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_inference_execution shelf_kernels_optimized shelf_quant_reference shelf_weights shelf_gpu)
 target_sources(test_exl3_mul24_linear PRIVATE

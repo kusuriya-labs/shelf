@@ -168,55 +168,15 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_mt(
                     lds_barrier();
                 }
             }
-        } else if (kMT == 1u && rate_u == 12u) {
-            ConstGlobalPtr<uint32_t> wp_fast = wp + lane;
-            uint32_t cur[3]{};
-            uint32_t nxt[3]{};
-            load2_rate12(wp_fast, kt_stride, lane_high, nm_u, use_nt, cur);
-            for (uint32_t kc = kc0_u; kc < kc1_u; ++kc) {
-                const uint32_t buf_row = (kc & 1u) * kBufRowStride;
-                const uint32_t buf_code_off = buf_row * 34u;
-                load_qcache(kc, buf_row);
-                const float row_scale = s.u.exl3.qcache.scales[buf_row + qscale_idx[0u]];
-                int32x8_t acci{0, 0, 0, 0, 0, 0, 0, 0};
-#pragma clang loop unroll(disable)
-                for (uint32_t kq = 0u; kq < 4u; ++kq) {
-                    if (kq < 3u || kc + 1u < kc1_u) {
-                        wp_fast += 2u * kt_stride;
-                        load2_rate12(wp_fast, kt_stride, lane_high, nm_u, use_nt, nxt);
-                    }
-                    const uint32_t kq_off = buf_code_off + kq * 8u;
-                    {
-                        const int32x2_t a = decode_exl3_tile_a_rate12<false>(cur[0], cur[1], lane);
-                        const u32x2_t bv = *reinterpret_cast<const u32x2_t*>(
-                            s.u.exl3.qcache.codes + qrow_off[0u] + kq_off);
-                        const int32x2_t b{static_cast<int32_t>(bv[0]), static_cast<int32_t>(bv[1])};
-                        acci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                            true, a, true, b, acci, false);
-                    }
-                    {
-                        const int32x2_t a = decode_exl3_tile_a_rate12<true>(cur[1], cur[2], lane);
-                        const u32x2_t bv = *reinterpret_cast<const u32x2_t*>(
-                            s.u.exl3.qcache.codes + qrow_off[0u] + kq_off + 4u);
-                        const int32x2_t b{static_cast<int32_t>(bv[0]), static_cast<int32_t>(bv[1])};
-                        acci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                            true, a, true, b, acci, false);
-                    }
-                    if (kq < 3u || kc + 1u < kc1_u) {
-                        cur[0] = nxt[0];
-                        cur[1] = nxt[1];
-                        cur[2] = nxt[2];
-                    }
-                }
-#pragma unroll
-                for (uint32_t j = 0u; j < 8u; ++j) {
-                    acc[0][j] += static_cast<float>(acci[j]) * row_scale;
-                }
-            }
         } else {
+            uint32_t step_v = kt_stride;
+            asm("" : "+v"(step_v));
             for (uint32_t kc = kc0_u; kc < kc1_u; ++kc) {
                 const uint32_t buf_row = kDoubleBufQ ? ((kc & 1u) * kBufRowStride) : 0u;
-                const uint32_t buf_code_off = buf_row * 34u;
+                uint32_t buf_code_off = buf_row * 34u;
+                if constexpr (kDoubleBufQ) {
+                    asm("" : "+v"(buf_code_off));
+                }
                 load_qcache(kc, buf_row);
                 float row_scale[kMT];
                 int32x8_t acci[kMT];
@@ -225,10 +185,34 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_mt(
                     row_scale[mt] = s.u.exl3.qcache.scales[buf_row + qscale_idx[mt]];
                     acci[mt] = int32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
                 }
+                uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u, w4 = 0u;
 #pragma clang loop unroll(disable)
                 for (uint32_t ks = 0u; ks < 8u; ++ks) {
-                    const int32x2_t a = decode_exl3_tile_a(wp, rate_u, lane);
-                    wp += kt_stride;
+                    int32x2_t a;
+                    if (rate_u == 10u) {
+                        if ((ks & 3u) == 0u) {
+                            uint32_t w[5];
+                            load4_rate10(wp + lane, step_v, lane, false, w);
+                            wp += static_cast<uint64_t>(step_v) * 4u;
+                            w0 = w[0]; w1 = w[1]; w2 = w[2]; w3 = w[3]; w4 = w[4];
+                        }
+                        a = decode_exl3_tile_a_rate10_step<false>(w0, w1, lane, (ks & 3u) << 3u);
+                        w0 = w1; w1 = w2; w2 = w3; w3 = w4;
+                    } else if (rate_u == 12u) {
+                        if ((ks & 1u) == 0u) {
+                            uint32_t w[3];
+                            load2_rate12(wp + lane, step_v, lane_high, nm_u, false, w);
+                            wp += static_cast<uint64_t>(step_v) * 2u;
+                            w0 = w[0]; w1 = w[1]; w2 = w[2];
+                        }
+                        a = decode_exl3_tile_a_rate12_step<false>(w0, w1, lane, (ks & 1u) << 4u);
+                        w0 = w1; w1 = w2;
+                    } else {
+                        uint32_t rate_v = rate_u;
+                        asm("" : "+v"(rate_v));
+                        a = decode_exl3_tile_a(wp, rate_v, lane);
+                        wp += step_v;
+                    }
                     const uint32_t qoff = buf_code_off + ks * 4u;
 #pragma unroll
                     for (uint32_t mt = 0u; mt < kMT; ++mt) {
@@ -2824,9 +2808,10 @@ void qwen4_35b_verify_megakernel_kernel(
                 const auto& lw = args.weights[w_idx];
                 const bool fast_hc_inj = uniform_bool(
                     (pc == 3u || pc == 11u) && lw.rows == 256u && lw.cols == 8192u);
-                const uint32_t up_w = uniform_u32(is_final_mixer ? args.w_mixer_up
-                    : (pc == 3u ? ld.w_attn_hc_up : ld.w_mlp_hc_up));
-                if (fast_hc_inj && uniform_bool(is_hc_fast_enc(args.weights[up_w].format))) {
+                const bool up_fast_ok = fast_hc_inj && uniform_bool(is_hc_fast_enc(args.weights[
+                    uniform_u32(is_final_mixer ? args.w_mixer_up
+                        : (pc == 3u ? ld.w_attn_hc_up : ld.w_mlp_hc_up))].format));
+                if (up_fast_ok) {
                     if (m_p > 4u) {
                         hc_down_wmma_m(lw, lin_in, lin_out, yprime_split, m_p,
                                        args.ctrl, s.base_epoch, s, cta, p_tid);
@@ -2834,6 +2819,8 @@ void qwen4_35b_verify_megakernel_kernel(
                         hc_down_fast_m(lw, lin_in, lin_out, m_p, s, cta, p_tid);
                     }
                     grid_barrier(args.ctrl, s.base_epoch, p_tid);
+                    const uint32_t up_w = uniform_u32(is_final_mixer ? args.w_mixer_up
+                        : (pc == 3u ? ld.w_attn_hc_up : ld.w_mlp_hc_up));
                     if (m_p > 4u) {
                         hc_up_mix_wmma_m(
                             args.weights[up_w], lin_out, sc_bf16(kQwen4_35bVerifyOffNormed),
@@ -2856,6 +2843,8 @@ void qwen4_35b_verify_megakernel_kernel(
                     lw, lin_in, lin_in_m_stride, lin_out, lin_out_m_stride, m_p, cta, p_tid);
                 grid_barrier(args.ctrl, s.base_epoch, p_tid);
                 if (pc == 3u || pc == 11u) {
+                    const uint32_t up_w = uniform_u32(is_final_mixer ? args.w_mixer_up
+                        : (pc == 3u ? ld.w_attn_hc_up : ld.w_mlp_hc_up));
                     hc_inject_finish_and_silu_m(
                         !is_final_mixer, false, args.weights[up_w],
                         sc_bf16(kQwen4_35bVerifyOffHcLow), sc_bf16(kQwen4_35bVerifyOffInject),
@@ -3254,7 +3243,7 @@ void qwen4_35b_verify_megakernel_kernel(
                             const uint32_t m_sub = uniform_u32((task_m_count - m0) > 48u ? 48u : (task_m_count - m0));
                             float* sub_partial = do_rotate ? task_partial
                                                            : (task_partial + static_cast<size_t>(m0) * partial_m_stride);
-                            if (m_sub <= 2u && (rate_x2 == 8u || rate_x2 == 12u)) {
+                            if (m_sub <= 2u && ((rate_x2 - 8u) <= 4u && (rate_x2 & 1u) == 0u)) {
                                 if (m_sub == 1u) {
                                     const uint32_t qb0 = s.u.exl3.q_base_lds[m0];
                                     gemm_exl3_prequant_f32<false>(

@@ -89,10 +89,10 @@ bool run_out_exact(uint32_t rows, uint32_t n, uint32_t splits, bool bf16, uint32
 }
 
 bool run(uint32_t rows, uint32_t bits, uint32_t count, uint32_t k = 1024u, uint32_t n = 384u,
-         uint32_t splits = 0u, bool allow_shape_fusion = true) {
+         uint32_t splits = 0u, bool allow_shape_fusion = true, uint32_t second_bits = 0u) {
     const uint32_t input_stride = k + 4, out_stride = n + 4;
     const uint32_t ss = k / 128 * 4;
-    const size_t weights = size_t(n) * k * bits / 16;
+    const size_t weights = size_t(n) * k * std::max(bits, second_bits) / 16;
     const size_t plane = size_t(rows) * out_stride;
     Buffer<uint16_t> x(size_t(rows) * input_stride), suh(k * count), svh(n * count), t(weights * count);
     Buffer<int8_t> codes(size_t(rows) * k * count);
@@ -135,7 +135,7 @@ bool run(uint32_t rows, uint32_t bits, uint32_t count, uint32_t k = 1024u, uint3
         p.out = reinterpret_cast<shelf::bf16_t *>(out.p + plane * i);
         check(shelf::kernel::launch_exl3_mul24_rotate_quantize(args.input, input_stride, p.suh, p.codes,
                                                                p.scales, rows, k, k, ss, nullptr));
-        check(shelf::kernel::launch_exl3_mul24_gemm(p.codes, p.scales, k, ss, p.trellis, bits, p.yprime,
+        check(shelf::kernel::launch_exl3_mul24_gemm(p.codes, p.scales, k, ss, p.trellis, i == 1u && second_bits ? second_bits : bits, p.yprime,
                                                     rows, p.n, k, p.splits, nullptr));
         check(shelf::kernel::launch_exl3_mul24_rotate_out(p.yprime, p.svh, p.out,
                                                           shelf::kernel::Exl3OutputDType::BF16, rows, p.n,
@@ -144,8 +144,12 @@ bool run(uint32_t rows, uint32_t bits, uint32_t count, uint32_t k = 1024u, uint3
     std::vector<uint16_t> baseline(plane * count), candidate(baseline.size());
     check(hipMemcpy(baseline.data(), out.p, baseline.size() * 2, hipMemcpyDeviceToHost));
     check(hipMemset(out.p, 0x55, plane * count * 2));
+    check(hipMemset(y.p, 0xff, size_t(rows) * n * std::max(3u, splits) * count * sizeof(float)));
     uint32_t launches = 99u;
-    check(shelf::kernel::launch_plamo_exl3_projection(args, bits, nullptr, &launches, allow_shape_fusion));
+    shelf::kernel::PlamoExl3ProjectionRates rates{};
+    rates.rate_x2[1] = static_cast<uint8_t>(2u * second_bits);
+    check(shelf::kernel::launch_plamo_exl3_projection(args, bits, nullptr, &launches, allow_shape_fusion,
+                                                      false, nullptr, 0u, second_bits ? &rates : nullptr));
     const bool input_fused = rows == 1u && bits == 4u &&
                              ((k == 2560u && args.p[0].n == 3072u) || (k == 3072u && args.p[0].n == 2560u));
     const bool output_fused = rows <= 16u && args.p[0].n >= 10240u && count == 1u;
@@ -284,6 +288,12 @@ int main() {
             for (uint32_t count : {1u, 2u, 3u})
                 if (!run(rows, bits, count))
                     return 1;
+    if (!run(7u, 5u, 2u, 640u, 384u, 4u, false, 6u) ||
+        !run(7u, 6u, 2u, 640u, 384u, 4u, false, 5u) ||
+        !run(7u, 6u, 1u, 640u, 10240u, 1u)) return 1;
+    for (uint32_t bits : {5u, 6u})
+        for (uint32_t rows : {1u, 17u, 33u, 49u})
+            if (!run(rows, bits, 2u, 640u, 384u, 4u, false)) return 1;
     for (uint32_t rows : {1u, 8u, 16u, 17u, 32u, 33u, 40u, 48u, 49u, 64u})
         for (uint32_t count : {2u, 3u})
             if (!run(rows, 4u, count, 1024u, 384u, 0u, false))

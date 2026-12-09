@@ -34,6 +34,35 @@ __global__ void test_signed_pack(uint32_t* mismatch_count) {
     if (packed != expected) atomicAdd(mismatch_count, 1u);
 }
 
+__global__ void test_decode_rate10_kernel(
+    const uint32_t* __restrict__ tiles160,
+    uint32_t num_quads,
+    uint32_t* __restrict__ mismatch_count) {
+    const uint32_t quad_idx = blockIdx.x;
+    if (quad_idx >= num_quads) return;
+    const uint32_t lane = threadIdx.x & 31u;
+    ConstGlobalPtr<uint32_t> base = as_global(tiles160 + static_cast<size_t>(quad_idx) * 160u);
+
+    uint32_t r[5];
+    load4_rate10(base + lane, 40u, lane, true, r);
+
+    const int32x2_t fast0 = decode_exl3_tile_a_rate10<0u>(r[0], r[1], lane);
+    const int32x2_t ref0 = decode_exl3_tile_a(base, 10u, lane);
+    if (fast0[0] != ref0[0] || fast0[1] != ref0[1]) atomicAdd(mismatch_count, 1u);
+
+    const int32x2_t fast1 = decode_exl3_tile_a_rate10<1u>(r[1], r[2], lane);
+    const int32x2_t ref1 = decode_exl3_tile_a(base + 40u, 10u, lane);
+    if (fast1[0] != ref1[0] || fast1[1] != ref1[1]) atomicAdd(mismatch_count, 1u);
+
+    const int32x2_t fast2 = decode_exl3_tile_a_rate10<2u>(r[2], r[3], lane);
+    const int32x2_t ref2 = decode_exl3_tile_a(base + 80u, 10u, lane);
+    if (fast2[0] != ref2[0] || fast2[1] != ref2[1]) atomicAdd(mismatch_count, 1u);
+
+    const int32x2_t fast3 = decode_exl3_tile_a_rate10<3u>(r[3], r[4], lane);
+    const int32x2_t ref3 = decode_exl3_tile_a(base + 120u, 10u, lane);
+    if (fast3[0] != ref3[0] || fast3[1] != ref3[1]) atomicAdd(mismatch_count, 1u);
+}
+
 __global__ void test_decode_rate12_kernel(
     const uint32_t* __restrict__ tiles96,
     uint32_t num_pairs,
@@ -202,6 +231,24 @@ int main() {
     }
     std::printf("PASS: decode_exl3_tile_a_rate12 bit-exact (%u tile pairs x 32 lanes)\n", kNumPairs);
 
+    constexpr uint32_t kNumQuads = 128u;
+    std::vector<uint32_t> h_tiles160(kNumQuads * 160u);
+    for (uint32_t& w : h_tiles160) w = rng();
+    uint32_t* d_tiles160 = nullptr;
+    check_hip(hipMalloc(&d_tiles160, h_tiles160.size() * sizeof(uint32_t)), "hipMalloc tiles160");
+    check_hip(hipMemcpy(d_tiles160, h_tiles160.data(), h_tiles160.size() * sizeof(uint32_t), hipMemcpyHostToDevice),
+              "hipMemcpy tiles160");
+    check_hip(hipMemset(d_mismatch, 0, sizeof(uint32_t)), "hipMemset mismatch10");
+    test_decode_rate10_kernel<<<kNumQuads, 32u>>>(d_tiles160, kNumQuads, d_mismatch);
+    check_hip(hipDeviceSynchronize(), "sync decode10 test");
+    check_hip(hipMemcpy(&h_mismatch, d_mismatch, sizeof(uint32_t), hipMemcpyDeviceToHost), "copy mismatch10");
+    check_hip(hipFree(d_tiles160), "hipFree tiles160");
+    if (h_mismatch != 0u) {
+        std::fprintf(stderr, "FAIL: decode_exl3_tile_a_rate10 mismatches=%u\n", h_mismatch);
+        return 1;
+    }
+    std::printf("PASS: decode_exl3_tile_a_rate10 bit-exact (%u tile quads x 32 lanes)\n", kNumQuads);
+
     constexpr uint32_t kN = 256u;
     constexpr uint32_t kK = 1024u;
     constexpr uint32_t kNTiles = kN >> 4u;
@@ -236,7 +283,7 @@ int main() {
               "copy qscales");
 
     std::vector<float> h_ref(128u), h_fast(128u);
-    for (uint32_t rate_x2 : {7u, 8u, 12u}) {
+    for (uint32_t rate_x2 : {7u, 8u, 10u, 12u}) {
         for (bool nmajor : {true, false}) {
             for (uint32_t nt_base : {0u, 8u}) {
                 for (uint32_t kc0 = 0; kc0 <= kKChunks; ++kc0) {
@@ -263,7 +310,7 @@ int main() {
             }
         }
     }
-    std::printf("PASS: gemm_exl3_prequant_f32 bit-exact (rates 7/8/12, both layouts, all kc ranges)\n");
+    std::printf("PASS: gemm_exl3_prequant_f32 bit-exact (rates 7/8/10/12, both layouts, all kc ranges)\n");
 
     std::vector<uint32_t> h_qcodes2(kKChunks * 3u * 32u);
     for (uint32_t& w : h_qcodes2) w = rng();
@@ -288,7 +335,7 @@ int main() {
     std::vector<float> h_ref1(128u), h_dot2(kDot2Stride * 2u);
     const uint32_t qb0 = kKChunks;
     const uint32_t qb1 = kKChunks * 2u;
-    for (uint32_t rate_x2 : {7u, 8u, 12u}) {
+    for (uint32_t rate_x2 : {7u, 8u, 10u, 12u}) {
         for (bool nmajor : {true, false}) {
             for (uint32_t nt_base : {0u, 8u}) {
                 for (uint32_t kc0 = 0; kc0 <= kKChunks; ++kc0) {
@@ -332,7 +379,7 @@ int main() {
             }
         }
     }
-    std::printf("PASS: gemm_exl3_prequant_f32_dot2 bit-exact (rates 7/8/12, both layouts, all kc ranges)\n");
+    std::printf("PASS: gemm_exl3_prequant_f32_dot2 bit-exact (rates 7/8/10/12, both layouts, all kc ranges)\n");
     check_hip(hipFree(d_qcodes2), "hipFree qcodes2");
     check_hip(hipFree(d_qscales2), "hipFree qscales2");
     check_hip(hipFree(d_out_ref1), "hipFree out_ref1");

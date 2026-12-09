@@ -4,9 +4,12 @@
 #include <shelf/inference/execution/exl3_dispatch_decision.h>
 #include <shelf/kernels/optimized/linear/exl3_family/types.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
+#include <shelf/runtime/program/program.h>
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace {
 
@@ -21,7 +24,10 @@ void check(const char* name, bool ok) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool wide_rates = argc == 2 && std::strcmp(argv[1], "rb32_5_6bpw") == 0;
+    if (wide_rates) setenv("SHELF_EXL3_PREFILL_MODE", "rb32_5_6bpw", 1);
+    else unsetenv("SHELF_EXL3_PREFILL_MODE");
     using shelf::execution::exl3_mul24_use_dense;
 
     // Existing condition: dense_ok && rows >= min && rows*4 <= rowsum_bytes.
@@ -43,6 +49,45 @@ int main() {
     check("mixed 3/4 beyond 16 rows", !exl3_grouped_projection_bits_match(3u, 4u, 17u));
     check("mixed 3/5 rejected", !exl3_grouped_projection_bits_match(3u, 5u, 1u));
     check("mixed 4/8 rejected", !exl3_grouped_projection_bits_match(4u, 8u, 1u));
+    check("same 5 bpw", exl3_grouped_projection_bits_match(5u, 5u, 64u));
+    check("same 6 bpw", exl3_grouped_projection_bits_match(6u, 6u, 64u));
+
+    {
+        using shelf::execution::exl3_prefill_rb32_weight_ok;
+        uint32_t dummy_codes = 0u;
+        uint16_t dummy_scale = 0u;
+        shelf::runtime::WeightSlot w{};
+        w.format = shelf::quantization::WeightFormat::Exl3Mul24;
+        w.payload.exl3.codes = &dummy_codes;
+        w.payload.exl3.suh = &dummy_scale;
+        w.payload.exl3.svh = &dummy_scale;
+        w.experts = 1u;
+        w.rows = 1024u;
+        w.cols = 2048u;
+        w.k_padded = 2048u;
+
+        w.payload.exl3.ka = 4u;
+        check("rb32 4bpw accepted", exl3_prefill_rb32_weight_ok(w));
+        w.payload.exl3.ka = 5u;
+        check("rb32 5bpw opt-in", exl3_prefill_rb32_weight_ok(w) == wide_rates);
+        w.payload.exl3.ka = 6u;
+        check("rb32 6bpw opt-in", exl3_prefill_rb32_weight_ok(w) == wide_rates);
+        w.payload.exl3.ka = 3u;
+        check("rb32 3bpw rejected", !exl3_prefill_rb32_weight_ok(w));
+        w.payload.exl3.half_rate = true;
+        check("rb32 half_rate accepted", exl3_prefill_rb32_weight_ok(w));
+        w.payload.exl3.half_rate = false;
+        w.payload.exl3.ka = 0u;
+        w.payload.exl3.rate_blocks = &dummy_codes;
+        check("rb32 rate_blocks accepted", exl3_prefill_rb32_weight_ok(w));
+        w.payload.exl3.rate_blocks = nullptr;
+        w.payload.exl3.ka = 5u;
+        w.rows = 192u;
+        check("rb32 unaligned rows rejected", !exl3_prefill_rb32_weight_ok(w));
+        w.rows = 1024u;
+        w.experts = 8u;
+        check("rb32 grouped experts rejected", !exl3_prefill_rb32_weight_ok(w));
+    }
 
     // The decision struct keeps the independent axes and has no fallback by default.
     shelf::execution::Exl3DispatchDecision d;

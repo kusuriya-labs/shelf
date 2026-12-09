@@ -1,6 +1,7 @@
 #include <shelf/kernels/optimized/detail/lds_barrier_device.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/decode.h>
+#include <shelf/kernels/optimized/linear/exl3_family/mul24/unpack_fast.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <hip/hip_runtime.h>
 #include <cstddef>
@@ -314,6 +315,32 @@ __device__ __forceinline__ void wdec_strip_g(
     for (uint32_t ks = wave; ks < ksuper; ks += 8u) {
         const uint32_t* const tile0 = t_row + static_cast<size_t>(ks * 4u) * kWords;
         int8_t* const dst = d_row + static_cast<size_t>(ks) * 1024u;
+        if constexpr (RateX2 == 10u) {
+            uint32_t w[5];
+            fast_load4_rate10(tile0 + lane, 40u, lane, true, w);
+            const fast_i32x2_t a0 = fast_decode_tile_rate10<0u, true>(w[0], w[1], lane);
+            const fast_i32x2_t a1 = fast_decode_tile_rate10<1u, true>(w[1], w[2], lane);
+            const fast_i32x2_t a2 = fast_decode_tile_rate10<2u, true>(w[2], w[3], lane);
+            const fast_i32x2_t a3 = fast_decode_tile_rate10<3u, true>(w[3], w[4], lane);
+            *reinterpret_cast<uint2*>(dst + 0u) = make_uint2(static_cast<uint32_t>(a0[0]), static_cast<uint32_t>(a0[1]));
+            *reinterpret_cast<uint2*>(dst + 8u) = make_uint2(static_cast<uint32_t>(a1[0]), static_cast<uint32_t>(a1[1]));
+            *reinterpret_cast<uint2*>(dst + 16u) = make_uint2(static_cast<uint32_t>(a2[0]), static_cast<uint32_t>(a2[1]));
+            *reinterpret_cast<uint2*>(dst + 24u) = make_uint2(static_cast<uint32_t>(a3[0]), static_cast<uint32_t>(a3[1]));
+        } else if constexpr (RateX2 == 12u) {
+            const uint32_t lane_high = lane >> 4u;
+            uint32_t w0[3];
+            uint32_t w1[3];
+            fast_load2_rate12(tile0 + lane, 48u, lane_high, true, w0);
+            fast_load2_rate12(tile0 + 96u + lane, 48u, lane_high, true, w1);
+            const fast_i32x2_t a0 = fast_decode_tile_rate12<false, true>(w0[0], w0[1], lane);
+            const fast_i32x2_t a1 = fast_decode_tile_rate12<true, true>(w0[1], w0[2], lane);
+            const fast_i32x2_t a2 = fast_decode_tile_rate12<false, true>(w1[0], w1[1], lane);
+            const fast_i32x2_t a3 = fast_decode_tile_rate12<true, true>(w1[1], w1[2], lane);
+            *reinterpret_cast<uint2*>(dst + 0u) = make_uint2(static_cast<uint32_t>(a0[0]), static_cast<uint32_t>(a0[1]));
+            *reinterpret_cast<uint2*>(dst + 8u) = make_uint2(static_cast<uint32_t>(a1[0]), static_cast<uint32_t>(a1[1]));
+            *reinterpret_cast<uint2*>(dst + 16u) = make_uint2(static_cast<uint32_t>(a2[0]), static_cast<uint32_t>(a2[1]));
+            *reinterpret_cast<uint2*>(dst + 24u) = make_uint2(static_cast<uint32_t>(a3[0]), static_cast<uint32_t>(a3[1]));
+        } else {
         #pragma unroll
         for (uint32_t f = 0u; f < 4u; ++f) {
             const uint32_t* tile = tile0 + f * kWords;
@@ -333,6 +360,7 @@ __device__ __forceinline__ void wdec_strip_g(
                 packed[i >> 2u] |= (b3 >> 2u) << ((i & 3u) * 8u);
             }
             *reinterpret_cast<uint2*>(dst + f * 8u) = make_uint2(packed[0] ^ 0x80808080u, packed[1] ^ 0x80808080u);
+        }
         }
     }
 }
@@ -769,7 +797,7 @@ hipError_t launch_exl3_mul24_prefill_8a8_rb32_gemmd(
     if (!codes || !scales || !trellis || !weights_dense || !ctl || !svh || !out)
         return hipErrorInvalidValue;
     if (n == 0u || k == 0u || code_stride < k || out_row_stride < n ||
-        (rate_blocks ? bits != 0u || half : (half ? bits < 2u || bits > 4u : bits != 4u)) ||
+        (rate_blocks ? bits != 0u || half : (half ? bits < 2u || bits > 4u : (bits != 4u && bits != 5u && bits != 6u))) ||
         (n % 128u) != 0u || (k % 128u) != 0u ||
         (code_stride % 16u) != 0u || (scale_stride_bytes % 4u) != 0u || scale_stride_bytes / 4u < k / 128u ||
         (out_row_stride % 2u) != 0u)
@@ -808,6 +836,8 @@ hipError_t launch_exl3_mul24_prefill_8a8_rb32_gemmd(
             case 7u: launch.template operator()<7u>(); break;
             case 8u: launch.template operator()<8u>(); break;
             case 9u: launch.template operator()<9u>(); break;
+            case 10u: launch.template operator()<10u>(); break;
+            case 12u: launch.template operator()<12u>(); break;
         }
         const hipError_t err = hipGetLastError();
         if (err != hipSuccess) return err;
