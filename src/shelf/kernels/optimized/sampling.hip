@@ -227,6 +227,27 @@ __global__ void apply_token_bitmask_impl(
     }
 }
 
+__global__ void apply_logit_bias_impl(
+    float* __restrict__ logits,
+    const ::shelf::runtime::DeviceSamplingParams* __restrict__ sampling,
+    const ::shelf::runtime::LogitBiasEntry* __restrict__ entries,
+    uint32_t entry_count,
+    uint32_t vocab,
+    uint32_t stride) {
+    const uint32_t row = blockIdx.y;
+    if (sampling[row].mode == 0u) return;
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= entry_count) return;
+    const ::shelf::runtime::LogitBiasEntry e = entries[idx];
+    if (e.token_id >= vocab) return;
+    float* slot = logits + static_cast<size_t>(row) * stride + e.token_id;
+    if (std::isinf(e.bias) && e.bias < 0.0f) {
+        *slot = -INFINITY;
+    } else {
+        *slot += e.bias;
+    }
+}
+
 __global__ void apply_ja_langmix_guard_impl(
     float* __restrict__ logits,
     const ::shelf::runtime::DeviceSamplingParams* __restrict__ sampling,
@@ -352,6 +373,21 @@ hipError_t launch_apply_token_bitmask_f32(
     hipLaunchKernelGGL(apply_token_bitmask_impl,
         dim3((vocab_size + kThreads - 1u) / kThreads, outputs), dim3(kThreads),
         0, stream, logits, sampling, vocab_size, row_stride);
+    return hipGetLastError();
+}
+
+hipError_t launch_apply_logit_bias_f32(
+    float* logits, const ::shelf::runtime::DeviceSamplingParams* sampling,
+    const ::shelf::runtime::LogitBiasEntry* entries, uint32_t entry_count,
+    uint32_t outputs, uint32_t vocab_size, uint32_t row_stride, hipStream_t stream) {
+    if (outputs == 0u || entry_count == 0u) return hipSuccess;
+    if (logits == nullptr || sampling == nullptr || entries == nullptr ||
+        vocab_size == 0u || row_stride < vocab_size) {
+        return hipErrorInvalidValue;
+    }
+    hipLaunchKernelGGL(apply_logit_bias_impl,
+        dim3(1u + (entry_count - 1u) / kThreads, outputs), dim3(kThreads),
+        0, stream, logits, sampling, entries, entry_count, vocab_size, row_stride);
     return hipGetLastError();
 }
 

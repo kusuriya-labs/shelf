@@ -13,6 +13,7 @@
 #include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/ja_langmix_guard.h>
+#include <shelf/runtime/logit_bias.h>
 #include <shelf/runtime/ple_prefetch_worker.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/runtime_request.h>
@@ -1907,6 +1908,7 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
     controller->impl_.reset(new Impl(session));
     Impl& self = *controller->impl_;
     runtime::ScopedJaLangMixTables guard_tables(self.state.langmix_);
+    runtime::ScopedLogitBiasTables bias_tables(self.state.logit_bias_);
     self.this_controller = controller.get();
     self.config = config;
     self.max_inflight = session.config().max_concurrent_requests;
@@ -2284,6 +2286,7 @@ Result<ServeAdmitResult> ServeController::admit(const ServeRequestSpec& request,
                                                 const ServePrefillHooks& hooks,
                                                 std::vector<ServeEvent>& events) {
     runtime::ScopedJaLangMixTables guard_tables(impl_->state.langmix_);
+    runtime::ScopedLogitBiasTables bias_tables(impl_->state.logit_bias_);
     if (request.grammar && request.ignore_eos) {
         ServeAdmitResult outcome;
         outcome.code = "invalid_argument";
@@ -2301,6 +2304,7 @@ Result<ServeAdmitResult> ServeController::admit(const ServeRequestSpec& request,
 
 void ServeController::step(std::vector<ServeEvent>& events) {
     runtime::ScopedJaLangMixTables guard_tables(impl_->state.langmix_);
+    runtime::ScopedLogitBiasTables bias_tables(impl_->state.logit_bias_);
     impl_->mtp_flush_deferred_warmups(events);
     if (!impl_->inflight.empty()) impl_->step_batcher(events);
     if (impl_->mtp.enabled &&

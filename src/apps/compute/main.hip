@@ -156,6 +156,7 @@ int main(int argc, char** argv) {
     config.loop_gate = opt.loop_gate;
     config.loop_cd_alpha = opt.loop_cd_alpha;
     config.ja_langmix_guard = opt.ja_langmix_guard;
+    config.logit_bias_file = opt.logit_bias_file;
     if (resolved.has_rope_profile) config.rope_profile = resolved.rope_profile;
     if (resolved.has_rope_profile) {
         const auto& rope_profile = resolved.rope_profile;

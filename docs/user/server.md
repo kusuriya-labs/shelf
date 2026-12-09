@@ -137,6 +137,7 @@ Ready.
 | `--loop-gate {think,always,off}` | LoopCD-Hidden gating mode (default think) |
 | `--loop-cd-alpha LOOP_CD_ALPHA` | LoopCD-Hidden extrapolation alpha |
 | `--ja-langmix-guard` | `post-</think>` の日本語他言語混入抑止ガードを有効にする（既定 off） |
+| `--logit-bias-file LOGIT_BIAS_FILE` | トークン単位のカスタムロジットバイアスファイル（テキスト `id:bias` または JSON オブジェクト、-100 以下で禁止） |
 <!-- /cli:server -->
 
 中間層ループの対応モデル、深さ、外挿係数の範囲は [compute の Looped Adapter](compute.md#looped-adapter後付け中間層ループ--loopcd-hidden) を参照。
@@ -883,7 +884,9 @@ strict tools の stream は完成した tool call をまとめて送る。生成
 
 同じサーバーの連続要求で過去の出力を再利用するには、起動時に `SHELF_NGRAM_SHARED_CACHE=1` を指定する。同じバッチャーの全要求が共有範囲となる。既定では履歴は要求単位で独立する。
 
-`--ja-langmix-guard` を指定すると、`shelf-compute --serve-stdio` に同フラグを転送して `</think>` 以降の日本語出力における JIS 外漢字・ハングル・その他非ラテン文字の混入を抑止する（既定オフ。Hy4-flash では非対応）。詳細は [compute のガード設定](compute.md#日本語他言語混入抑止ガード--ja-langmix-guard) を参照。
+`--ja-langmix-guard` を指定すると、`shelf-compute --serve-stdio` に同フラグを転送して `</think>` 以降の日本語出力における JIS 外漢字・純中国語多文字語彙・ハングル・その他非ラテン文字の混入を抑止する（既定オフ。Hy4-flash では非対応）。詳細は [compute のガード設定](compute.md#日本語他言語混入抑止ガード--ja-langmix-guard) を参照。
+
+`--logit-bias-file PATH` を指定すると、`shelf-compute --serve-stdio` へ同オプションを転送し、指定ファイルのトークン単位ロジットバイアス（`-100.0` 以下はハード禁止）を起動時に適用する（既定未指定。`--ja-langmix-guard` と併用可。Hy4-flash では非対応）。詳細は [compute のロジットバイアス設定](compute.md#カスタムロジットバイアスファイル--logit-bias-file) を参照。
 
 ## PLaMo 3 Translate
 

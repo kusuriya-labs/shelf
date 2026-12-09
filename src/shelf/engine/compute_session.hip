@@ -17,6 +17,7 @@
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/runtime/dflash2/dflash2_footprint.h>
 #include <shelf/runtime/ja_langmix_guard.h>
+#include <shelf/runtime/logit_bias.h>
 #include <shelf/runtime/local_runtime_prepare.h>
 #include <shelf/runtime/memory_plan.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
@@ -229,7 +230,16 @@ Status ComputeSession::initialize(const ComputeConfig& config,
         if (!tables.ok()) return tables.status();
         state.langmix_ = tables.release();
     }
+    if (!state.config_.logit_bias_file.empty()) {
+        auto probe = models::probe_model(state.config_.model_dir);
+        if (!probe.ok()) return probe.status();
+        auto tables = runtime::acquire_logit_bias_tables(
+            state.config_.logit_bias_file, state.config_.devices, probe.value().geometry.vocab_size);
+        if (!tables.ok()) return tables.status();
+        state.logit_bias_ = tables.release();
+    }
     runtime::ScopedJaLangMixTables langmix(state.langmix_);
+    runtime::ScopedLogitBiasTables logit_bias(state.logit_bias_);
 
     const bool auto_arena = state.config_.arena_mode == ArenaBudgetMode::Auto;
     state.auto_arena_ = auto_arena;
@@ -420,7 +430,7 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     exec_config.tp_combine_f32 = state.config_.tp_combine_f32;
     exec_config.max_context_tokens = state.config_.max_seq_len + 1u;
     exec_config.backend = state.config_.decode_backend;
-    exec_config.disable_head_screen = state.config_.require_exact_logits;
+    exec_config.disable_head_screen = state.config_.require_exact_logits || runtime::logit_bias_enabled();
     exec_config.emit_normed_token_hidden = state.config_.mtp;
     if (exec_config.emit_normed_token_hidden) {
         const std::uint32_t width = loaded_model.mtp_token_hidden_width();
@@ -1149,6 +1159,7 @@ Result<uint64_t> ComputeSession::submit(
     const runtime::PostThinkingSampling& post_thinking) {
     Impl& state = *impl_;
     runtime::ScopedJaLangMixTables langmix(state.langmix_);
+    runtime::ScopedLogitBiasTables logit_bias(state.logit_bias_);
     if (state.batcher_ == nullptr) {
         return Status::invalid_state("runtime not initialized", __FILE__, __LINE__);
     }
@@ -1170,6 +1181,7 @@ Result<uint64_t> ComputeSession::submit_unconstrained_decode(
     const runtime::PostThinkingSampling& post_thinking) {
     Impl& state = *impl_;
     runtime::ScopedJaLangMixTables langmix(state.langmix_);
+    runtime::ScopedLogitBiasTables logit_bias(state.logit_bias_);
     if (state.batcher_ == nullptr) {
         return Status::invalid_state("runtime not initialized", __FILE__, __LINE__);
     }
@@ -1193,6 +1205,7 @@ Result<uint64_t> ComputeSession::submit_structured_dflash(
     const runtime::PostThinkingSampling& post_thinking) {
     Impl& state = *impl_;
     runtime::ScopedJaLangMixTables langmix(state.langmix_);
+    runtime::ScopedLogitBiasTables logit_bias(state.logit_bias_);
     if (state.batcher_ == nullptr) {
         return Status::invalid_state("runtime not initialized", __FILE__, __LINE__);
     }
@@ -1217,6 +1230,7 @@ Status ComputeSession::set_draft_masks(uint64_t id, uint64_t round, const uint32
 Result<runtime::StepResult> ComputeSession::step() {
     Impl& state = *impl_;
     runtime::ScopedJaLangMixTables langmix(state.langmix_);
+    runtime::ScopedLogitBiasTables logit_bias(state.logit_bias_);
     if (state.batcher_ == nullptr) {
         return Status::invalid_state("runtime not initialized", __FILE__, __LINE__);
     }
@@ -1344,6 +1358,8 @@ Status ComputeSession::shutdown() {
     state.model_.reset();
     state.borrowed_model_ = nullptr;
     state.langmix_.reset();
+    Status bias_st = runtime::release_logit_bias_tables(state.logit_bias_);
+    if (!bias_st.ok() && first_error.ok()) first_error = bias_st;
 
     if (state.memory_.has_value()) {
         Status st = state.memory_->shutdown();

@@ -14,6 +14,7 @@
 #include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/ja_langmix_guard.h>
+#include <shelf/runtime/logit_bias.h>
 #include <shelf/runtime/online_ngram.h>
 #include <shelf/runtime/runtime_request.h>
 #include <shelf/runtime/state_types.h>
@@ -88,6 +89,7 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
         post_thinking, impl.executor().model.geometry.vocab_size);
     if (!post_status.ok()) return post_status;
     runtime::ScopedJaLangMixTables guard_tables(impl.langmix_);
+    runtime::ScopedLogitBiasTables bias_tables(impl.logit_bias_);
     runtime::Executor& executor = impl.executor();
     auto& slot_pool = impl.slot_pool();
     auto& gdn_pool = impl.gdn_pool();
@@ -331,6 +333,7 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
         post_thinking, impl.executor().model.geometry.vocab_size);
     if (!post_status.ok()) return post_status;
     runtime::ScopedJaLangMixTables guard_tables(impl.langmix_);
+    runtime::ScopedLogitBiasTables bias_tables(impl.logit_bias_);
     runtime::Executor& executor = impl.executor();
     const auto& model = impl.model();
     auto& slot_pool = impl.slot_pool();

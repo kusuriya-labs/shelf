@@ -1,5 +1,6 @@
 #include "tp_worker_start.h"
 #include <shelf/runtime/ja_langmix_guard.h>
+#include <shelf/runtime/logit_bias.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 
 #include <shelf/core/gpu/cleanup.h>
@@ -751,8 +752,10 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         workers_.push_back(std::make_unique<Worker>());
     return start_tp_workers(workers_,
         [this](std::size_t r) { return shelf::gpu::ScopedDevice::create(ranks_[r]->device_id()); },
-        [this, tables = current_ja_langmix_tables()](std::size_t r) {
+        [this, tables = current_ja_langmix_tables(),
+         bias_tables = current_logit_bias_tables()](std::size_t r) {
             ScopedJaLangMixTables guard(tables);
+            ScopedLogitBiasTables bias_guard(bias_tables);
             worker_loop(r);
         });
 }

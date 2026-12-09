@@ -135,6 +135,7 @@ struct ComputeConfig {
     runtime::LoopGateMode loop_gate = runtime::LoopGateMode::Think;
     float loop_cd_alpha = -1.0f;
     bool ja_langmix_guard = false;
+    std::string logit_bias_file;
 };
 
 struct RequestView {

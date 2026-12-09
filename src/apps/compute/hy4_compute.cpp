@@ -311,6 +311,9 @@ int compute(int argc, char **argv) {
             if (key == "--ja-langmix-guard") {
                 throw std::runtime_error("Hy4-flash は --ja-langmix-guard に対応していません");
             }
+            if (key == "--logit-bias-file") {
+                throw std::runtime_error("Hy4-flash は --logit-bias-file に対応していません");
+            }
             if (i + 1 >= argc)
                 throw std::runtime_error("引数の値がありません");
             std::string_view value = argv[i + 1];

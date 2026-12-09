@@ -1,6 +1,9 @@
 #include <shelf/runtime/ja_langmix_guard.h>
+#include <shelf/runtime/logit_bias.h>
+#include <shelf/runtime/ja_langmix_tables.h>
 #include "support/temp_dir.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +40,56 @@ void test_token_classification() {
                           "\xE8\xAF\xB4", "\xE5\xAF\xB9", "\xE7\xBB\x8F",
                           "\xE5\x8F\xAF\xE8\xA7\x81", "\xE9\x97\xAE\xE9\xA2\x98"}) {
         check(classify_ja_langmix_token_bytes(s) == LangMixTokenClass::NonJisHanzi, s);
+    }
+
+    const auto& tokens = shelf::runtime::detail::kPureChineseTokens;
+    for (const auto token : tokens) {
+        check(classify_ja_langmix_token_bytes(token) == LangMixTokenClass::NonJisHanzi, token.data());
+    }
+    for (const auto token : {tokens.front(), tokens.back()}) {
+        check(classify_ja_langmix_token_bytes(" " + std::string(token) + "\t") ==
+              LangMixTokenClass::NonJisHanzi, "trim whitespace at both dictionary boundaries");
+        check(classify_ja_langmix_token_bytes(std::string(token) + "\xff") ==
+              LangMixTokenClass::Neutral, "malformed tail cannot match a table entry");
+    }
+    check(classify_ja_langmix_token_bytes("") == LangMixTokenClass::Neutral, "empty token");
+    for (const char* s : {"或者", "願意", "向来", "順便", "自己的人生", "一點", "效果",
+                          "專門", "都會", "情報控制", "油然而", "多方面的", "是非曲直",
+                          "乃木希典", "什麼", "不知道", "可以", "可以堂", "日本我們研究", "我 們"}) {
+        check(classify_ja_langmix_token_bytes(s) == LangMixTokenClass::JisJa, s);
+    }
+
+    for (const char* s : {"\xE7\x8F\xBE\xE5\x9C\xA8", "\xE9\x80\xB2\xE8\xA1\x8C",
+                          "\xE4\xBD\xBF\xE7\x94\xA8", "\xE7\xA2\xBA\xE8\xAA\x8D",
+                          "\xE5\x8F\xAF\xE8\x83\xBD", "\xE7\xB5\x90\xE6\x9E\x9C",
+                          "\xE6\x96\xB9\xE6\xB3\x95", "\xE5\x95\x8F\xE9\xA1\x8C",
+                          "\xE5\xBF\x85\xE8\xA6\x81", "\xE6\x83\x85\xE5\xA0\xB1",
+                          "\xE5\xAE\x9F\xE8\xA3\x85", "\xE6\xA4\x9C\xE8\xA8\xBC",
+                          "\xE6\xAF\x94\xE8\xBC\x83", "\xE7\x89\xB9\xE5\x88\xA5",
+                          "\xE5\x9C\xB0\xE6\x96\xB9", "\xE6\x9D\xB1\xE8\xA5\xBF",
+                          "\xE9\x96\x8B\xE5\xA7\x8B", "\xE7\xB5\x90\xE6\x9D\x9F",
+                          "\xE7\x99\xBA\xE8\xA6\x8B", "\xE9\x80\x9A\xE9\x81\x8E",
+                          "\xE9\x9C\x80\xE8\xA6\x81", "\xE6\x8F\x90\xE4\xBE\x9B",
+                          "\xE9\x81\x8E\xE5\x8E\xBB", "\xE4\xB8\x80\xE5\x88\x87",
+                          "\xE4\xB8\x80\xE5\xAE\x9A", "\xE4\xBB\xA5\xE5\x89\x8D",
+                          "\xE4\xBB\xA5\xE5\xBE\x8C", "\xE4\xB9\x8B\xE5\x89\x8D",
+                          "\xE4\xB9\x8B\xE5\xBE\x8C", "\xE4\xB9\x8B\xE9\x96\x93",
+                          "\xE5\x85\xB6\xE4\xB8\xAD", "\xE7\x95\xB6\xE7\x84\xB6",
+                          "\xE9\x9D\x9E\xE5\xB8\xB8", "\xE4\xB8\x8D\xE8\x83\xBD",
+                          "\xE4\xB8\x80\xE7\x82\xB9", "\xE4\xB8\x80\xE7\x9B\xB4",
+                          "\xE4\xB8\x80\xE4\xB8\x8B", "\xE6\x99\x82\xE5\x80\x99",
+                          "\xE9\xA6\xAC\xE4\xB8\x8A", "\xE4\xB8\x80\xE8\xB5\xB7",
+                          "\xE6\xB0\xB8\xE9\x81\xA0", "\xE6\x9C\x80\xE5\xBE\x8C",
+                          "\xE7\x84\xA1\xE6\xB3\x95", "\xE7\x84\xA1\xE8\xAB\x96",
+                          "\xE5\xA7\x8B\xE7\xB5\x82", "\xE6\x89\x93\xE7\xAE\x97",
+                          "\xE4\xB8\x80\xE5\x80\x8B", "\xE4\xBA\xBA\xE7\x9A\x84",
+                          "\xE7\x9C\x9F\xE7\x9A\x84", "\xE4\xBB\x96\xE7\x9A\x84",
+                          "\xE6\x96\xB0\xE7\x9A\x84", "\xE5\x87\xBA\xE6\x9D\xA5",
+                          "\xE6\x9C\x80\xE5\xA4\x9A", "\xE5\xA4\x96\xE9\x9D\xA2",
+                          "\xE6\x89\x80\xE4\xBB\xA5", "\xE5\x8C\xBB\xE7\x94\x9F",
+                          "\xE4\xB8\x8D\xE4\xBA\x86",
+                          "\xE5\x8F\xAF\xE4\xBB\xA5\xE3\x81\xAE"}) {
+        check(classify_ja_langmix_token_bytes(s) == LangMixTokenClass::JisJa, s);
     }
 
     for (const char* s : {"\xEC\x9D\xB4", "\xEB\x8B\xA4",
@@ -300,10 +353,23 @@ void test_optional_vocab_parity() {
 
     size_t mismatches = 0;
     size_t expected_exclusions = 0;
+    size_t new_matches = 0;
     for (size_t i = 0; i < expected.size(); ++i) {
         uint8_t e = expected[i];
         if (e == 5u || e == 6u) e = 0u;
         if (cfg.token_classes[i] != e) {
+            if (e == 1u && cfg.token_classes[i] == 2u) {
+                const std::string_view raw = cfg.token_surfaces[i];
+                const auto first = raw.find_first_not_of(" \t\r\n");
+                if (first != raw.npos) {
+                    const auto token = raw.substr(first, raw.find_last_not_of(" \t\r\n") - first + 1);
+                    const auto& tokens = shelf::runtime::detail::kPureChineseTokens;
+                    if (std::binary_search(tokens.begin(), tokens.end(), token)) {
+                        ++new_matches;
+                        continue;
+                    }
+                }
+            }
             if (e == 4u && cfg.token_classes[i] == 0u &&
                 contains_newly_neutral_symbol(cfg.token_surfaces[i])) {
                 ++expected_exclusions;
@@ -319,7 +385,130 @@ void test_optional_vocab_parity() {
     }
     std::printf("  parity expected neutral exclusions vs legacy bin: %zu\n",
                 expected_exclusions);
-    check(mismatches == 0u, "vocab parity with legacy bin (aside from Neutral exclusions)");
+    std::printf("  exact dictionary matches vs legacy bin: %zu\n", new_matches);
+    check(mismatches == 0u, "vocab parity with legacy bin after expected reclassifications");
+}
+
+void test_logit_bias_file_parser() {
+    namespace fs = std::filesystem;
+    shelf_test::ScopedTempDir temp_dir("shelf_test_logit_bias_");
+    check(temp_dir.ok(), "create logit bias temp dir");
+    if (!temp_dir.ok()) return;
+    const fs::path& base = temp_dir.path();
+
+    const fs::path txt_path = base / "bias.txt";
+    {
+        std::ofstream out(txt_path);
+        out << "\xEF\xBB\xBF"
+            << "# comment line\r\n"
+            << "\n"
+            << "42 : -12.5 # inline comment\n"
+            << "10 3.25\n"
+            << "7:-100.0\n"
+            << "8 -150.25\n"
+            << "9:-99.5\n"
+            << "10:-2.0\n"
+            << "99:-5.0\n"
+            << "99:0.0";
+    }
+    std::vector<shelf::runtime::LogitBiasEntry> entries;
+    check(shelf::runtime::load_logit_bias_file(txt_path.string(), entries, 12346u).ok(),
+          "load text logit bias file");
+    check(entries.size() == 5u, "text parser deduplicates and drops zero entries");
+    if (entries.size() == 5u) {
+        check(entries[0].token_id == 7u && std::isinf(entries[0].bias) && entries[0].bias < 0.0f,
+              "bias -100.0 becomes -inf");
+        check(entries[1].token_id == 8u && std::isinf(entries[1].bias) && entries[1].bias < 0.0f,
+              "bias < -100.0 becomes -inf");
+        check(entries[2].token_id == 9u && std::fabs(entries[2].bias - (-99.5f)) < 1e-5f,
+              "bias > -100.0 stays finite");
+        check(entries[3].token_id == 10u && std::fabs(entries[3].bias - (-2.0f)) < 1e-5f,
+              "duplicate token_id uses last entry");
+        check(entries[4].token_id == 42u && std::fabs(entries[4].bias - (-12.5f)) < 1e-5f,
+              "colon syntax parsed");
+    }
+
+    const fs::path json_path = base / "bias.json";
+    {
+        std::ofstream out(json_path);
+        out << R"({"12345": -12.0, "5": -100.0, "0": 2, "00": 3, "0": 1.5, "77": 0.0})";
+    }
+    check(shelf::runtime::load_logit_bias_file(json_path.string(), entries, 12346u).ok(),
+          "load JSON logit bias file");
+    check(entries.size() == 3u, "JSON parser drops zero entries and sorts");
+    if (entries.size() == 3u) {
+        check(entries[0].token_id == 0u && std::fabs(entries[0].bias - 1.5f) < 1e-5f,
+              "JSON id 0 positive bias");
+        check(entries[1].token_id == 5u && std::isinf(entries[1].bias) && entries[1].bias < 0.0f,
+              "JSON hard ban <= -100");
+        check(entries[2].token_id == 12345u && std::fabs(entries[2].bias - (-12.0f)) < 1e-5f,
+              "JSON negative bias");
+    }
+
+    const fs::path empty_path = base / "empty.txt";
+    {
+        std::ofstream out(empty_path);
+        out << "# only comments\n   \n";
+    }
+    check(shelf::runtime::load_logit_bias_file(empty_path.string(), entries, 12346u).ok() &&
+              entries.empty(),
+          "comment-only file loads cleanly with zero entries");
+
+    check(!shelf::runtime::load_logit_bias_file("", entries, 12346u).ok(), "reject empty path");
+    check(!shelf::runtime::load_logit_bias_file((base / "missing.txt").string(), entries, 12346u).ok(),
+          "reject missing file");
+    check(!shelf::runtime::load_logit_bias_file(base.string(), entries, 12346u).ok(),
+          "reject directory path");
+
+    for (const std::string& input : {std::string("1:5\0bad", 7), std::string("{\"1\":5}\0bad", 11)}) {
+        std::ofstream(empty_path, std::ios::binary).write(input.data(), input.size());
+        check(!shelf::runtime::load_logit_bias_file(empty_path.string(), entries, 8u).ok(),
+              "reject embedded NUL");
+    }
+    std::ofstream(empty_path).close();
+    check(shelf::runtime::load_logit_bias_file(empty_path.string(), entries, 8u).ok() && entries.empty(),
+          "empty file loads with zero entries");
+
+    {
+        std::ofstream out(empty_path);
+        for (size_t line = 0; line < 100000u; ++line) out << "7:3.25\n";
+        out << "7:-99.99999";
+    }
+    check(shelf::runtime::load_logit_bias_file(empty_path.string(), entries, 8u).ok() &&
+          entries.size() == 1u && entries.front().bias > -100.0f,
+          "stream large duplicate file and keep the last finite bias above the threshold");
+
+    const char* bad_cases[] = {
+        "12346:0",
+        R"({"12346":0})",
+        R"({"4":[]})",
+        R"({"4":{"5":0}})",
+        R"({"4":true,"4":1})",
+        "10 nan\n",
+        "10 inf\n",
+        "10 -inf\n",
+        "10 +inf\n",
+        "10 1e40\n",
+        "-1 -5.0\n",
+        "abc -5.0\n",
+        "10\n",
+        "10:\n",
+        "10 -1.0 extra\n",
+        R"({"10": "bad"})",
+        R"({"10": true})",
+        R"({"-1": -5.0})",
+        R"({"10": 1e40})",
+        R"([1, 2, 3])",
+    };
+    for (size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); ++i) {
+        const fs::path bad_path = base / ("bad_" + std::to_string(i) + ".txt");
+        {
+            std::ofstream out(bad_path);
+            out << bad_cases[i];
+        }
+        check(!shelf::runtime::load_logit_bias_file(bad_path.string(), entries, 12346u).ok(),
+              bad_cases[i]);
+    }
 }
 
 }  // namespace
@@ -328,6 +517,7 @@ int main() {
     std::printf("ja_langmix_vocab unit tests\n");
     test_token_classification();
     test_tokenizer_load_and_fsm();
+    test_logit_bias_file_parser();
     test_optional_vocab_parity();
     std::printf("%s: %d failures\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -300,10 +300,10 @@ dispatch し、`required` / 名前指定は先頭から強制する。XGrammar �
 
 起動時に `--ja-langmix-guard` が明示指定された場合のみ有効になる opt-in 機能である（既定 `false`）。未指定時は語彙分類表の構築・GPU メモリ確保・FSM 更新・ガードカーネル起動のいずれも一切行わない。
 
-- **外部ファイル不要の語彙分類**: 起動時に `<model_dir>/tokenizer.json`（および `config.json` の `vocab_size`）から全語彙をインメモリ分類し、静的 JIS X 0208（第 1・第 2 水準）＋拡張常用漢字テーブルおよび Unicode スクリプト範囲表を用いて 5 クラス表 `uint8_t[vocab_size]` を構成内の全 GPU デバイスへ 1 回転送する（`hipGetDevice()` で各ランクのテーブルを参照）。なお SentencePiece の `ByteFallback` トークン（`<0xE4>` 等）は `Neutral` として扱う。
+- **外部ファイル不要の語彙分類**: 起動時に `<model_dir>/tokenizer.json`（および `config.json` の `vocab_size`）から全語彙をインメモリ分類し、静的 JIS X 0208（第 1・第 2 水準）＋拡張常用漢字テーブル、JIS 漢字のみで構成される純中国語多文字語彙テーブル、および Unicode スクリプト範囲表を用いて 5 クラス表 `uint8_t[vocab_size]` を構成内の全 GPU デバイスへ 1 回転送する（`hipGetDevice()` で各ランクのテーブルを参照）。なお SentencePiece の `ByteFallback` トークン（`<0xE4>` 等）は `Neutral` として扱う。
   - `0 = Neutral`（ASCII / 記号 / 数字 / ラテン語彙 / 特殊・予約トークン / `µ` U+00B5 等の単位記号 / `ℓ ℝ ℕ ℤ ℏ` 等 Letterlike Symbols / `ª º` / IPA 修飾文字 / `〻 〼` / CP932 内の単一ギリシャ文字数式記号 `α, β, μ, π, Σ, Ω` 等）
   - `1 = JisJa`（JIS 漢字・ひらがな・カタカナ・`々〆〇ーヽヾゝゞ`）
-  - `2 = NonJisHanzi`（JIS 外の簡体字・繁体字等）
+  - `2 = NonJisHanzi`（JIS 外の簡体字・繁体字等、および 前後の ASCII 空白を除いて中国語の語彙表に完全一致するトークン）
   - `3 = Hangul`（ハングル音節・字母）
   - `4 = CyrillicOther`（キリル・アラビア・タイ・多文字ギリシャ語等）
 - **CoT 無介入・think 非搭載モデル・マルチターンの扱い**: `tokenizer.json`（または `thinking.close_token`）から `<think>` / `</think>` トークン ID を解決する。思考領域内（`</think>` 到達前）は `active_flags = 0` を維持し、マルチターン会話で再度 `<think>` を検出すると `</think>` 到達まで `post_think = false` および保護領域 FSM 状態をリセットする。`enable_thinking=false` 等でプロンプト側が既に `</think>` で閉じられている場合、および `</think>` トークンを持たないモデル（`close_token < 0`）では生成開始時からアクティブ状態となる。一方、`</think>` を語彙に持つ非 thinking Instruct モデルではプロンプトに `</think>` が含まれない限り pre-think 扱いで安全側に倒れ発動しない。
@@ -312,6 +312,13 @@ dispatch し、`required` / 名前指定は先頭から強制する。XGrammar �
   - 発火条件: `best_ja >= top1 - tau` かつ候補窓 `top1 - 16.0` 以内に `NonJisHanzi`（`tau_hanzi = 6.0`, `delta_hanzi = 12.0`）または `Hangul` / `CyrillicOther`（`tau_other = 8.0`, `delta_other = 12.0`）が出現した場合にのみ、該当クラスの全ロジットから `delta` を減算する（`temperature > 0` の stochastic サンプリング時は実効ロジット差が `delta / T` となる）。
 
 TP decode Graph の再利用には、出力数、sampling の実装と分割数、top-k、トークンマスクの適用有無が一致する必要がある。日本語 langmix の分類表は同じモデルとデバイスを使うセッションで共有し、各セッションは自分の Graph と worker の終了まで参照を保持する。
+
+## カスタムロジットバイアスファイル（`--logit-bias-file`）
+
+起動時に `--logit-bias-file <path>` が指定された場合のみ有効になる opt-in 機能である（既定未指定）。未指定時および有効エントリ数が 0 のときは、GPU メモリ確保とバイアス適用カーネルの起動を行わない。
+
+- **ファイル形式と検証**: `load_logit_bias_file` が起動時に 1 回ファイルを読み込み、テキスト形式（各行 `token_id:bias` または `token_id bias`、`#` コメントと空行を無視）および JSON オブジェクト形式（`{"12345": -12.0}`）を受理する。重複する `token_id` は後出の値で上書きし、`0.0` エントリは除外したうえで `token_id` 昇順のスパース配列 `LogitBiasEntry{uint32_t token_id, float bias}` へ正規化する。値が `-100.0f` 以下のエントリは `-INFINITY`（ハード禁止）として扱い、語彙範囲外の ID・不正な構文・`NaN` / `Inf`（FP32 オーバーフローを含む）は起動時エラーで拒否する。
+- **GPU スパース適用と実行順**: 有効なエントリがあるときは単一 GPU のターゲットで LM head の候補絞り込みを無効にし、全語彙のロジットにバイアスを適用する。起動時に構成内の全 GPU デバイスへ 1 回転送し、`sampling_dispatch.hip` の optimized `SAMPLING` 経路で token bitmask 適用後・`--ja-langmix-guard` およびサンプリング前に `apply_logit_bias_impl` を起動する（`--ja-langmix-guard` と合成適用でき、HIP Graph キャプチャ形状を維持する）。`sampling[row].mode != 0` の行のみ対象とし、投機デコードのドラフトが分割語彙を使う場合はそのローカル ID への適用を省く。ターゲット検証では全語彙を使う。カーネルでも `token_id >= vocab_size` は安全にスキップし、既に `-INFINITY`（bitmask 禁止等）の要素は有限加算で復元しない。有効時は `Correctness` サンプリングへのフォールバックを `unsupported` とし、TP の `SHELF_TP_ARGMAX` 高速パスをバイパスして通常 `SAMPLING` 経路を通す。
 
 ## 思考終了後のサンプリング
 

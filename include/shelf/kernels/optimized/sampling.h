@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shelf/runtime/batch/device_batch_context.h>
+#include <shelf/runtime/logit_bias.h>
 
 #include <hip/hip_runtime.h>
 
@@ -10,6 +11,11 @@ namespace shelf::kernel {
 
 hipError_t launch_apply_token_bitmask_f32(
     float* logits, const ::shelf::runtime::DeviceSamplingParams* sampling,
+    uint32_t outputs, uint32_t vocab_size, uint32_t row_stride, hipStream_t stream);
+
+hipError_t launch_apply_logit_bias_f32(
+    float* logits, const ::shelf::runtime::DeviceSamplingParams* sampling,
+    const ::shelf::runtime::LogitBiasEntry* entries, uint32_t entry_count,
     uint32_t outputs, uint32_t vocab_size, uint32_t row_stride, hipStream_t stream);
 
 struct JaLangMixGuardKernelArgs {

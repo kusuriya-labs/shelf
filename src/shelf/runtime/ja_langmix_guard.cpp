@@ -394,7 +394,16 @@ LangMixTokenClass classify_ja_langmix_token_bytes(std::string_view raw_bytes) no
         }
         return classify_incomplete_tail(stats, has_prefix, true, cp_min, cp_max);
     }
-    return stats.finalize();
+    const auto cls = stats.finalize();
+    if (cls == LangMixTokenClass::JisJa) {
+        const auto begin = raw_bytes.find_first_not_of(" \t\r\n");
+        const auto end = raw_bytes.find_last_not_of(" \t\r\n");
+        const auto token = raw_bytes.substr(begin, end - begin + 1u);
+        if (std::binary_search(detail::kPureChineseTokens.begin(), detail::kPureChineseTokens.end(), token)) {
+            return LangMixTokenClass::NonJisHanzi;
+        }
+    }
+    return cls;
 }
 
 void JaLangMixRequestState::reset(bool start_post_think) noexcept {

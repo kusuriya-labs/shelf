@@ -11,6 +11,7 @@
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/local_runtime.h>
+#include <shelf/runtime/logit_bias.h>
 #include <shelf/runtime/parallel/parallel_topology.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/tp/pipeline_parallel.h>
@@ -29,6 +30,7 @@ struct ComputeSession::Impl {
     bool shutdown_ = false;
     bool auto_arena_ = false;
     runtime::JaLangMixHandle langmix_;
+    runtime::LogitBiasHandle logit_bias_;
     std::size_t startup_available_bytes_ = 0;
 
     std::optional<runtime::ParallelTopology> topology_;

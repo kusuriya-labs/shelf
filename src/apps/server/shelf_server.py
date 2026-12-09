@@ -236,6 +236,8 @@ def build_compute_argv(opts) -> list[str]:
         argv += ["--loop-cd-alpha", str(opts.loop_cd_alpha)]
     if opts.ja_langmix_guard:
         argv.append("--ja-langmix-guard")
+    if opts.logit_bias_file:
+        argv += ["--logit-bias-file", opts.logit_bias_file]
     return argv
 
 
@@ -768,6 +770,8 @@ def parse_args(argv=None):
                         help="LoopCD-Hidden extrapolation alpha")
     parser.add_argument("--ja-langmix-guard", action="store_true",
                         help="`post-</think>` の日本語他言語混入抑止ガードを有効にする（既定 off）")
+    parser.add_argument("--logit-bias-file", default=None,
+                        help="トークン単位のカスタムロジットバイアスファイル（テキスト `id:bias` または JSON オブジェクト、-100 以下で禁止）")
     opts = parser.parse_args(argv)
     if opts.prefix_cache_strategy == "off":
         opts.prefix_cache = 0
@@ -920,6 +924,16 @@ def _validate_model_dirs(opts) -> None:
             raise SystemExit(f"loop adapter path not found: {loop_path}")
         opts.loop_adapter = str(loop_path)
 
+    if opts.logit_bias_file is not None:
+        if not opts.logit_bias_file:
+            raise SystemExit("--logit-bias-file requires a non-empty path")
+        bias_path = Path(opts.logit_bias_file).resolve()
+        if not bias_path.is_file():
+            raise SystemExit(f"logit bias file not found: {bias_path}")
+        if not os.access(bias_path, os.R_OK):
+            raise SystemExit(f"logit bias file is not readable: {bias_path}")
+        opts.logit_bias_file = str(bias_path)
+
 
 def speculative_meta(opts) -> dict | None:
     if opts.dfly_dir and (opts.max_concurrent_requests == 1 or os.environ.get("SHELF_HY4_BATCH_DFLY") != "0"):
@@ -954,8 +968,9 @@ async def _serve(opts) -> int:
     elif opts.placement or opts.dfly_dir or opts.engram_dir:
         raise SystemExit("Hy4-flash 以外では --placement / --dfly-dir / --engram-dir を指定できません")
     if is_hy4:
-        if opts.ngram or opts.mtp or opts.dflash2_model_dir or opts.pipeline_parallel != 1 or opts.ja_langmix_guard:
-            raise SystemExit("Hy4-flash は --dfly-dir に対応します（--ja-langmix-guard は非対応）")
+        if (opts.ngram or opts.mtp or opts.dflash2_model_dir or opts.pipeline_parallel != 1 or
+                opts.ja_langmix_guard or opts.logit_bias_file):
+            raise SystemExit("Hy4-flash は --dfly-dir に対応します（--ja-langmix-guard / --logit-bias-file は非対応）")
         if opts.max_concurrent_requests > 32:
             raise SystemExit("Hy4-flash の同時リクエスト数は 32 以下にしてください")
         opts.max_num_batched_tokens = opts.prefill_chunk

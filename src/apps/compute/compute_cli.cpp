@@ -256,6 +256,7 @@ void compute_usage(const char* prog) {
     printf("  --loop-gate MODE       LoopCD-Hidden gate: think | always | off (default think)\n");
     printf("  --loop-cd-alpha F      LoopCD-Hidden extrapolation alpha (< 0 = auto 0.15 for T >= 3)\n");
     printf("  --ja-langmix-guard     enable `post-</think>` Japanese mixed-script guard (default off)\n");
+    printf("  --logit-bias-file PATH optional token logit bias file (text `id:bias` or JSON object, <= -100 bans)\n");
     printf("  --serve-stdio          serve JSON Lines generation requests on stdin/stdout\n");
     printf("  --help                 show this help\n");
 }
@@ -772,6 +773,12 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             opt.loop_cd_alpha = value;
         } else if (std::strcmp(argv[i], "--ja-langmix-guard") == 0) {
             opt.ja_langmix_guard = true;
+        } else if (std::strcmp(argv[i], "--logit-bias-file") == 0 && i + 1 < argc) {
+            opt.logit_bias_file = argv[++i];
+            if (opt.logit_bias_file.empty()) {
+                fprintf(stderr, "bad --logit-bias-file (expected non-empty path)\n");
+                return kComputeParseError;
+            }
         } else {
             fprintf(stderr, "unknown argument: %s\n", argv[i]);
             compute_usage(argv[0]);

@@ -12,6 +12,7 @@
 #include <shelf/inference/execution/weight_slot_validation.h>
 #include <shelf/kernels/optimized/attention/qsa_sparse.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
+#include <shelf/runtime/logit_bias.h>
 #include <shelf/runtime/tp/tp_argmax.h>
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -450,7 +451,8 @@ Status record_value_trace(const ::shelf::runtime::Program& program, std::size_t 
 }
 
 bool greedy_argmax_allowed(const HostExecutionContext& ctx) {
-    if (!::shelf::runtime::tp_argmax_enabled() || !ctx.sampled_ids_only || ctx.value_trace || g_op_dump_enabled || ctx.actual_outputs == 0u ||
+    if (!::shelf::runtime::tp_argmax_enabled() || ::shelf::runtime::logit_bias_enabled() ||
+        !ctx.sampled_ids_only || ctx.value_trace || g_op_dump_enabled || ctx.actual_outputs == 0u ||
         ctx.actual_sampled_outputs != ctx.actual_outputs || ctx.staged_requests == nullptr || ctx.staged_request_count == 0u)
         return false;
     for (uint32_t i = 0u; i < ctx.staged_request_count; ++i) {

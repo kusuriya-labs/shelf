@@ -141,6 +141,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--loop-gate MODE` | LoopCD-Hidden gate: think \| always \| off (default think) |
 | `--loop-cd-alpha F` | LoopCD-Hidden extrapolation alpha (< 0 = auto 0.15 for T >= 3) |
 | `--ja-langmix-guard` | enable `post-</think>` Japanese mixed-script guard (default off) |
+| `--logit-bias-file PATH optional token logit bias file (text `id:bias` or JSON object, <= -100 bans)` |  |
 | `--serve-stdio` | serve JSON Lines generation requests on stdin/stdout |
 | `--help` | show this help |
 <!-- /cli:compute -->
@@ -355,12 +356,20 @@ stdio serving の prefill 行数、環境変数、追加メモリは
 
 ### 日本語他言語混入抑止ガード（`--ja-langmix-guard`）
 
-`--ja-langmix-guard` を指定すると、モデルディレクトリの `tokenizer.json` から語彙を自動分類し、`</think>` 以降の日本語自然文領域における簡体字（JIS 外漢字）・ハングル・キリル文字等の他言語混入をマージンゲート付きロジット補正（Preset 1）で抑止する（既定はオフで、未指定時のオーバーヘッドはゼロ。Hy4-flash では非対応）。
+`--ja-langmix-guard` を指定すると、モデルディレクトリの `tokenizer.json` から語彙を自動分類し、`</think>` 以降の日本語自然文領域における簡体字（JIS 外漢字）・JIS 漢字のみで構成される純中国語特有語彙・ハングル・キリル文字等の他言語混入をマージンゲート付きロジット補正（Preset 1）で抑止する（既定はオフで、未指定時は専用の GPU メモリ確保・カーネル起動ともにゼロ。Hy4-flash では非対応）。
 
 - CoT（`</think>` 到達前）およびコードブロック（```` ``` ```` / `~~~`）・インラインコード（`` ` ``）・URL・引用符（`"..."` / `“...”`）・ブロック数式（`$$...$$`）の内部は保護し、ロジットを変更しない。マルチターン会話で再度 `<think>` を検出すると `</think>` まで保護状態へ戻る。
 - 語彙に `</think>` トークンを持たないモデルや `enable_thinking=false` でプロンプト側が既に閉じている場合は回答生成の最初から有効になる。一方で、語彙に `</think>` を持つ非 thinking Instruct モデルでは、プロンプト内に `</think>` が含まれない限り安全側の pre-think 扱いとなり発動しない。
 - MTP / n-gram / DFlash2 検証の `K+1` 行はステップ開始前の FSM 状態を共有し、採択されたトークンでのみ FSM が進む。また SentencePiece の `ByteFallback` トークン（`<0xE4>` 等）は `Neutral` 扱いとなり、stochastic サンプリング（`--temperature > 0`）時の実効ペナルティは `delta / T` となる。
 - 仕様の詳細は [../developer/sampling.md](../developer/sampling.md#post-think-日本語他言語混入抑止ガード--ja-langmix-guard) を参照。
+
+### カスタムロジットバイアスファイル（`--logit-bias-file`）
+
+`--logit-bias-file PATH` を指定すると、起動時にトークン ID ごとのロジットバイアス表を 1 回読み込み、全サンプリング行のサンプリング前に加算適用する（既定は未指定で、未指定時は専用の GPU メモリ確保・カーネル起動ともにゼロ。Hy4-flash では非対応）。`--ja-langmix-guard` とも併用できる。
+
+- テキスト形式（各行 `token_id:bias` または `token_id bias`、`#` コメント・空行無視）および JSON オブジェクト形式（`{"12345": -12.0}`）に対応する。
+- ID は 10 進表記とし、同じ ID が複数回現れる場合は最後の値を使う。値が `-100.0` 以下のエントリは `-INFINITY`（ハード禁止）として扱い、`NaN` / `Inf` や語彙範囲外の ID（負数または `vocab_size` 以上）を含むファイルは起動時にエラーで拒否する。
+- 仕様の詳細は [../developer/sampling.md](../developer/sampling.md#カスタムロジットバイアスファイル--logit-bias-file) を参照。
 
 ### static YaRN（`--rope-factor`）
 

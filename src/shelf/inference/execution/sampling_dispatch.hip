@@ -4,6 +4,7 @@
 #include <shelf/kernels/optimized/stochastic_sampling.h>
 #include <shelf/kernels/optimized/radix_topn.h>
 #include <shelf/runtime/ja_langmix_guard.h>
+#include <shelf/runtime/logit_bias.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/selectors/elementwise_selector.h>
 #include <shelf/inference/execution/selectors/embedding_selector.h>
@@ -98,6 +99,8 @@ Result<OptimizedLaunchResult> resolve_sampling(
     if (choice.implementation == SamplingImplementation::Correctness) {
         if (has_token_bitmask)
             return Status::unsupported("token bitmask requires optimized sampling", __FILE__, __LINE__);
+        if (::shelf::runtime::logit_bias_applies_to_vocab(vocab))
+            return Status::unsupported("logit bias file requires optimized sampling", __FILE__, __LINE__);
         if (::shelf::runtime::ja_langmix_guard_enabled()) {
             static std::atomic<bool> warned_correctness{false};
             if (!warned_correctness.exchange(true, std::memory_order_relaxed)) {
@@ -116,6 +119,25 @@ Result<OptimizedLaunchResult> resolve_sampling(
             return Status::hip_error("token bitmask launch", hipGetErrorString(err),
                                      __FILE__, __LINE__);
         record_physical_launch(1);
+    }
+
+    if (::shelf::runtime::logit_bias_applies_to_vocab(vocab)) {
+        const ::shelf::runtime::LogitBiasEntry* d_entries =
+            ::shelf::runtime::logit_bias_device_entries();
+        const uint32_t entry_count = ::shelf::runtime::logit_bias_entry_count();
+        if (d_entries == nullptr && entry_count > 0u) {
+            return Status::invalid_state("logit bias device table is unavailable for active device",
+                                         __FILE__, __LINE__);
+        }
+        if (entry_count > 0u) {
+            const hipError_t berr = ::shelf::kernel::launch_apply_logit_bias_f32(
+                static_cast<float*>(in.ptr), ctx.output_sampling_params, d_entries,
+                entry_count, outputs, vocab, in.row_stride, stream);
+            if (berr != hipSuccess)
+                return Status::hip_error("logit bias launch", hipGetErrorString(berr),
+                                         __FILE__, __LINE__);
+            record_physical_launch(1);
+        }
     }
 
     if (::shelf::runtime::ja_langmix_guard_enabled()) {
