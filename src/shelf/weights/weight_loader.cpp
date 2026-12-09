@@ -1100,13 +1100,12 @@ Result<Tensor> load_bf16_tensor(
     const SafetensorsCollection& collection,
     const std::string& name,
     gpu::GpuArena& arena,
-    hipStream_t stream)
+    hipStream_t stream,
+    const WeightLoadOptions& options)
 {
     auto spec_result = collection.tensor_spec(name);
     if (!spec_result.ok()) return spec_result.status();
     const auto& spec = spec_result.value();
-    const auto shape = spec.shape;
-    const auto strides = contiguous_strides(shape);
 
     if (spec.dtype != io::SType::BF16 && spec.dtype != io::SType::F32) {
         return Status::invalid_argument(
@@ -1115,19 +1114,125 @@ Result<Tensor> load_bf16_tensor(
             __FILE__, __LINE__);
     }
 
-    std::size_t n = 1;
-    for (auto d : shape) n *= d;
-    Tensor t = alloc_tensor(shape, strides, arena);
+    const TensorPartitionDesc* partition = nullptr;
+    if (options.partition_plan != nullptr) {
+        auto it = options.partition_plan->tensors.find(name);
+        if (it != options.partition_plan->tensors.end()) {
+            partition = &it->second;
+        }
+    }
+
+    if (partition == nullptr) {
+        const auto shape = spec.shape;
+        const auto strides = contiguous_strides(shape);
+        std::size_t n = 1;
+        for (auto d : shape) n *= d;
+        Tensor t = alloc_tensor(shape, strides, arena);
+        if (t.ndim() == 0) {
+            return Status::insufficient_memory(
+                ("tensor allocation failed: " + name).c_str(), __FILE__, __LINE__);
+        }
+        Status st = (spec.dtype == io::SType::F32)
+            ? upload_tensor_f32_to_bf16(collection, name, t.data<void>(), n, stream)
+            : upload_tensor_direct(collection, name, t.data<void>(), stream);
+        if (!st.ok()) {
+            return Status::invalid_state(
+                ("tensor upload failed: " + name).c_str(), __FILE__, __LINE__);
+        }
+        return t;
+    }
+
+    Status valid = validate_tensor_partition(*partition);
+    if (!valid.ok()) return valid;
+    if (partition->global_shape.size() != spec.shape.size()) {
+        return Status::invalid_argument(
+            ("partitioned tensor rank mismatch: " + name).c_str(), __FILE__, __LINE__);
+    }
+    for (std::size_t d = 0; d < spec.shape.size(); ++d) {
+        if (static_cast<std::size_t>(partition->global_shape[d]) != spec.shape[d]) {
+            return Status::invalid_argument(
+                ("partitioned tensor shape mismatch: " + name).c_str(), __FILE__, __LINE__);
+        }
+    }
+    auto local_result = tensor_partition_local_shape(*partition);
+    if (!local_result.ok()) return local_result.status();
+    std::vector<std::size_t> local_shape;
+    local_shape.reserve(local_result.value().size());
+    for (int64_t d : local_result.value()) local_shape.push_back(static_cast<std::size_t>(d));
+    const auto strides = contiguous_strides(local_shape);
+
+    std::size_t bytes = 0;
+    auto data_result = collection.tensor_data(name, bytes);
+    if (!data_result.ok()) return data_result.status();
+    const void* src = data_result.value();
+
+    const std::size_t elem_bytes =
+        (spec.dtype == io::SType::F32) ? sizeof(float) : sizeof(bf16_t);
+    std::size_t global_elems = 1;
+    for (auto d : spec.shape) global_elems *= d;
+    if (bytes != global_elems * elem_bytes) {
+        return Status::invalid_state(
+            ("partitioned tensor payload size mismatch: " + name).c_str(), __FILE__, __LINE__);
+    }
+
+    const std::size_t axis = static_cast<std::size_t>(partition->axis);
+    std::size_t outer_elems = 1;
+    for (std::size_t d = 0; d < axis; ++d) outer_elems *= spec.shape[d];
+    const std::size_t axis_global = spec.shape[axis];
+    const std::size_t axis_local = local_shape[axis];
+    std::size_t inner_elems = 1;
+    for (std::size_t d = axis + 1; d < spec.shape.size(); ++d) inner_elems *= spec.shape[d];
+
+    Tensor t = alloc_tensor(local_shape, strides, arena);
     if (t.ndim() == 0) {
         return Status::insufficient_memory(
-            ("tensor allocation failed: " + name).c_str(), __FILE__, __LINE__);
+            ("partitioned tensor allocation failed: " + name).c_str(), __FILE__, __LINE__);
     }
-    Status st = (spec.dtype == io::SType::F32)
-        ? upload_tensor_f32_to_bf16(collection, name, t.data<void>(), n, stream)
-        : upload_tensor_direct(collection, name, t.data<void>(), stream);
-    if (!st.ok()) {
-        return Status::invalid_state(
-            ("tensor upload failed: " + name).c_str(), __FILE__, __LINE__);
+
+    if (spec.dtype == io::SType::F32) {
+        std::vector<bf16_t> converted(outer_elems * axis_local * inner_elems);
+        const float* src_f = static_cast<const float*>(src);
+        for (std::size_t o = 0; o < outer_elems; ++o) {
+            std::size_t dst_pos = 0;
+            for (const TensorPartitionRange& range : partition->ranges) {
+                const float* s =
+                    src_f + (o * axis_global + static_cast<std::size_t>(range.global_offset)) * inner_elems;
+                bf16_t* d = converted.data() + (o * axis_local + dst_pos) * inner_elems;
+                const std::size_t count = static_cast<std::size_t>(range.extent) * inner_elems;
+                for (std::size_t i = 0; i < count; ++i) d[i].data = f32_to_bf16_rne(s[i]);
+                dst_pos += static_cast<std::size_t>(range.extent);
+            }
+        }
+        Status st = gpu::staged_upload_h2d(
+            t.data<void>(), converted.data(), converted.size() * sizeof(bf16_t), stream);
+        if (!st.ok()) return st;
+        return t;
+    }
+
+    auto* dst = static_cast<char*>(t.data<void>());
+    const auto* src_base = static_cast<const char*>(src);
+    const std::size_t inner_bytes = inner_elems * sizeof(bf16_t);
+    std::size_t dst_pos = 0;
+    if (outer_elems == 1) {
+        for (const TensorPartitionRange& range : partition->ranges) {
+            const char* slice_src = src_base + range.global_offset * inner_bytes;
+            const std::size_t copy_bytes = range.extent * inner_bytes;
+            Status st = gpu::staged_upload_h2d(
+                dst + dst_pos * inner_bytes, slice_src, copy_bytes, stream);
+            if (!st.ok()) return st;
+            dst_pos += static_cast<std::size_t>(range.extent);
+        }
+    } else {
+        const std::size_t dst_pitch = axis_local * inner_bytes;
+        const std::size_t src_pitch = axis_global * inner_bytes;
+        for (const TensorPartitionRange& range : partition->ranges) {
+            const char* slice_src = src_base + range.global_offset * inner_bytes;
+            Status st = gpu::staged_upload_h2d_2d(
+                dst + dst_pos * inner_bytes, dst_pitch, slice_src, src_pitch,
+                range.extent * inner_bytes, outer_elems, stream);
+            if (!st.ok()) return st;
+            dst_pos += static_cast<std::size_t>(range.extent);
+        }
     }
     return t;
 }
@@ -1179,6 +1284,8 @@ Result<MatrixWeight> load_bf16_matrix(
         return load_bf16_matrix_raw(collection, name, arena, stream, options.pinned_host);
     }
     const shelf::weights::TensorPartitionDesc& partition = it->second;
+    Status valid = validate_tensor_partition(partition);
+    if (!valid.ok()) return valid;
     auto spec_result = collection.tensor_spec(name);
     if (!spec_result.ok()) return spec_result.status();
     const io::StTensorSpec& spec = spec_result.value();
@@ -1186,9 +1293,27 @@ Result<MatrixWeight> load_bf16_matrix(
         return Status::invalid_argument(
             ("partitioned matrix weight must be 2D: " + name).c_str(), __FILE__, __LINE__);
     }
+    if (spec.dtype != io::SType::BF16 && spec.dtype != io::SType::F32) {
+        return Status::invalid_argument(
+            ("bf16 matrix payload must be BF16 or F32: " + name + " is " +
+             io::stype_name(spec.dtype)).c_str(),
+            __FILE__, __LINE__);
+    }
+    if (partition.global_shape.size() != 2 ||
+        static_cast<std::size_t>(partition.global_shape[0]) != spec.shape[0] ||
+        static_cast<std::size_t>(partition.global_shape[1]) != spec.shape[1]) {
+        return Status::invalid_argument(
+            ("partitioned matrix shape mismatch: " + name).c_str(), __FILE__, __LINE__);
+    }
+    if (partition.axis != 0 && partition.axis != 1) {
+        return Status::unsupported("partition axis for raw bf16 matrix must be 0 or 1",
+                                   __FILE__, __LINE__);
+    }
     auto local_result = shelf::weights::tensor_partition_local_shape(partition);
     if (!local_result.ok()) return local_result.status();
     const std::vector<int64_t>& local = local_result.value();
+    const std::size_t local_rows = static_cast<std::size_t>(local[0]);
+    const std::size_t local_cols = static_cast<std::size_t>(local[1]);
 
     std::size_t bytes = 0;
     auto data_result = collection.tensor_data(name, bytes);
@@ -1198,27 +1323,102 @@ Result<MatrixWeight> load_bf16_matrix(
     const std::size_t rows = spec.shape[0];
     const std::size_t cols = spec.shape[1];
     constexpr std::size_t kElem = sizeof(bf16_t);
-    if (bytes != rows * cols * kElem) {
+    const std::size_t src_elem_bytes = (spec.dtype == io::SType::F32) ? sizeof(float) : kElem;
+    if (bytes != rows * cols * src_elem_bytes) {
         return Status::invalid_state(
             ("partitioned matrix payload size mismatch: " + name).c_str(), __FILE__,
             __LINE__);
     }
 
+    auto copy_partition_to_host = [&](bf16_t* dst_bf16) {
+        if (spec.dtype == io::SType::F32) {
+            const float* src_f = static_cast<const float*>(src);
+            if (partition.axis == 0) {
+                std::size_t dst_row = 0;
+                for (const TensorPartitionRange& range : partition.ranges) {
+                    const float* s = src_f + static_cast<std::size_t>(range.global_offset) * cols;
+                    bf16_t* d = dst_bf16 + dst_row * cols;
+                    const std::size_t count = static_cast<std::size_t>(range.extent) * cols;
+                    for (std::size_t i = 0; i < count; ++i) d[i].data = f32_to_bf16_rne(s[i]);
+                    dst_row += static_cast<std::size_t>(range.extent);
+                }
+            } else {
+                for (std::size_t r = 0; r < rows; ++r) {
+                    const float* src_row = src_f + r * cols;
+                    bf16_t* dst_row = dst_bf16 + r * local_cols;
+                    std::size_t dst_col = 0;
+                    for (const TensorPartitionRange& range : partition.ranges) {
+                        const float* s = src_row + static_cast<std::size_t>(range.global_offset);
+                        const std::size_t count = static_cast<std::size_t>(range.extent);
+                        for (std::size_t i = 0; i < count; ++i) {
+                            dst_row[dst_col + i].data = f32_to_bf16_rne(s[i]);
+                        }
+                        dst_col += count;
+                    }
+                }
+            }
+            return;
+        }
+        const auto* src_base = static_cast<const char*>(src);
+        auto* dst_base = reinterpret_cast<char*>(dst_bf16);
+        if (partition.axis == 0) {
+            std::size_t dst_row = 0;
+            for (const TensorPartitionRange& range : partition.ranges) {
+                const char* row_src = src_base + range.global_offset * cols * kElem;
+                const std::size_t copy_bytes = range.extent * cols * kElem;
+                std::memcpy(dst_base + dst_row * cols * kElem, row_src, copy_bytes);
+                dst_row += static_cast<std::size_t>(range.extent);
+            }
+        } else {
+            for (std::size_t r = 0; r < rows; ++r) {
+                const char* src_row = src_base + r * cols * kElem;
+                char* dst_row = dst_base + r * local_cols * kElem;
+                std::size_t dst_col = 0;
+                for (const TensorPartitionRange& range : partition.ranges) {
+                    const std::size_t copy_bytes = range.extent * kElem;
+                    std::memcpy(dst_row + dst_col * kElem,
+                                src_row + range.global_offset * kElem, copy_bytes);
+                    dst_col += static_cast<std::size_t>(range.extent);
+                }
+            }
+        }
+    };
+
     MatrixWeight w;
     w.encoding = MatrixEncoding::Bf16;
-    w.rows = static_cast<uint32_t>(local[0]);
-    w.cols = static_cast<uint32_t>(local[1]);
+    w.rows = static_cast<uint32_t>(local_rows);
+    w.cols = static_cast<uint32_t>(local_cols);
     w.k_padded = w.cols;
-    std::vector<std::size_t> strides = {
-        static_cast<std::size_t>(local[1]), 1};
-    w.bf16 = alloc_tensor(
-        {static_cast<std::size_t>(local[0]), static_cast<std::size_t>(local[1])},
-        strides, arena);
+    w.partition = partition;
+
+    if (options.pinned_host != nullptr) {
+        const std::size_t want_bytes = local_rows * local_cols * kElem;
+        void* host = nullptr;
+        Status st = options.pinned_host->allocate(want_bytes, &host);
+        if (!st.ok()) return st;
+        copy_partition_to_host(static_cast<bf16_t*>(host));
+        w.host_resident = true;
+        w.host_payload = host;
+        apply_default_compute_spec(w);
+        return w;
+    }
+
+    std::vector<std::size_t> strides = {local_cols, 1};
+    w.bf16 = alloc_tensor({local_rows, local_cols}, strides, arena);
     if (w.bf16.ndim() == 0) {
         return Status::insufficient_memory(
             ("partitioned matrix allocation failed: " + name).c_str(), __FILE__, __LINE__);
     }
-    w.partition = partition;
+
+    if (spec.dtype == io::SType::F32) {
+        std::vector<bf16_t> converted(local_rows * local_cols);
+        copy_partition_to_host(converted.data());
+        Status st = gpu::staged_upload_h2d(
+            w.bf16.data<void>(), converted.data(), converted.size() * kElem, stream);
+        if (!st.ok()) return st;
+        apply_default_compute_spec(w);
+        return w;
+    }
 
     auto* dst = static_cast<char*>(w.bf16.data<void>());
     const auto* src_base = static_cast<const char*>(src);
@@ -1230,23 +1430,21 @@ Result<MatrixWeight> load_bf16_matrix(
             Status st = gpu::staged_upload_h2d(
                 dst + dst_row * cols * kElem, row_src, copy_bytes, stream);
             if (!st.ok()) return st;
-            dst_row += range.extent;
+            dst_row += static_cast<std::size_t>(range.extent);
         }
-    } else if (partition.axis == 1) {
+    } else {
         std::size_t dst_col = 0;
-        const std::size_t dst_pitch = static_cast<std::size_t>(local[1]) * kElem;
+        const std::size_t dst_pitch = local_cols * kElem;
         for (const shelf::weights::TensorPartitionRange& range : partition.ranges) {
             const char* col_src = src_base + range.global_offset * kElem;
             Status st = gpu::staged_upload_h2d_2d(
                 dst + dst_col * kElem, dst_pitch, col_src, cols * kElem,
                 range.extent * kElem, rows, stream);
             if (!st.ok()) return st;
-            dst_col += range.extent;
+            dst_col += static_cast<std::size_t>(range.extent);
         }
-    } else {
-        return Status::unsupported("partition axis for raw bf16 matrix must be 0 or 1",
-                                   __FILE__, __LINE__);
     }
+    apply_default_compute_spec(w);
     return w;
 }
 

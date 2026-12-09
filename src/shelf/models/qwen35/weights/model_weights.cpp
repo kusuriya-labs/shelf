@@ -123,9 +123,10 @@ Status load_vector(
     const std::string& name,
     gpu::GpuArena& arena,
     hipStream_t stream,
-    Tensor& dst)
+    Tensor& dst,
+    const shelf::weights::WeightLoadOptions& weight_options = {})
 {
-    auto t = shelf::weights::load_bf16_tensor(collection, name, arena, stream);
+    auto t = shelf::weights::load_bf16_tensor(collection, name, arena, stream, weight_options);
     if (!t.ok()) return t.status();
     dst = t.release();
     return Status::make_ok();
@@ -205,15 +206,15 @@ Status load_layer_bf16(
         if (!st.ok()) return st;
         st = load_matrix(collection, prefix + "linear_attn.in_proj_z.weight", arena, stream, options.weights, w.attn_in_proj_z);
         if (!st.ok()) return st;
-        st = load_vector(collection, prefix + "linear_attn.conv1d.weight", arena, stream, w.attn_conv1d_weight);
+        st = load_vector(collection, prefix + "linear_attn.conv1d.weight", arena, stream, w.attn_conv1d_weight, options.weights);
         if (!st.ok()) return st;
         st = load_matrix(collection, prefix + "linear_attn.out_proj.weight", arena, stream, options.weights, w.attn_out_proj);
         if (!st.ok()) return st;
         st = load_vector(collection, prefix + "linear_attn.norm.weight", arena, stream, w.attn_norm_weight);
         if (!st.ok()) return st;
-        st = load_vector(collection, prefix + "linear_attn.dt_bias", arena, stream, w.attn_dt_bias);
+        st = load_vector(collection, prefix + "linear_attn.dt_bias", arena, stream, w.attn_dt_bias, options.weights);
         if (!st.ok()) return st;
-        st = load_vector(collection, prefix + "linear_attn.A_log", arena, stream, w.attn_A_log);
+        st = load_vector(collection, prefix + "linear_attn.A_log", arena, stream, w.attn_A_log, options.weights);
         if (!st.ok()) return st;
     } else {
         st = load_matrix(collection, prefix + "self_attn.q_proj.weight", arena, stream, options.weights, w.attn_q_proj);
@@ -331,9 +332,12 @@ Result<Qwen35ModelWeights> load_qwen35_weights_bf16(
     const bool load_embedding = !stage_load || options.stage.first();
     const bool load_final = !stage_load || options.stage.last(num_layers);
 
-    shelf::weights::WeightLoadOptions embed_load;
+    shelf::weights::WeightLoadOptions embed_load = options.weights;
     embed_load.preshuffle = false;
     if (!config.tie_word_embeddings) embed_load.pinned_host = &weights.pinned_host;
+    shelf::weights::WeightLoadOptions head_load = options.weights;
+    head_load.preshuffle = false;
+    head_load.pinned_host = nullptr;
     gpu::ScopedStagedH2DUploader upload_scope;
 
     if (load_embedding) {
@@ -355,10 +359,10 @@ Result<Qwen35ModelWeights> load_qwen35_weights_bf16(
         weights.lm_head_tied = true;
     } else if (load_final) {
         auto m = shelf::weights::load_bf16_matrix(
-            collection, "model.language_model.lm_head.weight", arena, stream, embed_load);
+            collection, "model.language_model.lm_head.weight", arena, stream, head_load);
         if (!m.ok()) {
             m = shelf::weights::load_bf16_matrix(
-                collection, "lm_head.weight", arena, stream, embed_load);
+                collection, "lm_head.weight", arena, stream, head_load);
             if (!m.ok()) return m.status();
         }
         weights.lm_head = m.release();
@@ -709,11 +713,14 @@ Result<Qwen35ModelWeights> load_qwen35_weights_tensor_parallel_rank(
             "tensor parallel rank load builds its own partition plan",
             __FILE__, __LINE__);
     }
-    if (!shelf::weights::is_quantized_model_dir(model_dir)) {
-        return Status::unsupported(
-            "tensor parallel rank load requires a Shelf quantized model directory",
-            __FILE__, __LINE__);
+    auto hf_config = shelf::quantization::bundle::has_hf_quantization_config(model_dir);
+    if (!hf_config.ok()) return hf_config.status();
+    if (hf_config.value()) {
+        auto hf_method = shelf::quantization::bundle::detect_hf_quant_method(model_dir);
+        if (!hf_method.ok()) return hf_method.status();
     }
+    const bool quantized = shelf::weights::is_quantized_model_dir(model_dir);
+
     auto config_result = read_qwen35_text_config(model_dir);
     if (!config_result.ok()) return config_result.status();
     const Qwen35TextConfig& config = config_result.value();
@@ -722,11 +729,16 @@ Result<Qwen35ModelWeights> load_qwen35_weights_tensor_parallel_rank(
         config, tp_size, tp_rank, options.vocab_parallel_lm_head);
     if (!context_result.ok()) return context_result.status();
 
-    QuantizedLmHeadSummary lm_head_summary;
-    const bool shard_lm_head =
-        context_result.value().vocab_parallel_lm_head &&
-        read_quantized_lm_head_summary(model_dir, lm_head_summary) &&
-        quantized_lm_head_shardable(lm_head_summary, tp_size);
+    bool shard_lm_head = false;
+    if (quantized) {
+        QuantizedLmHeadSummary lm_head_summary;
+        shard_lm_head =
+            context_result.value().vocab_parallel_lm_head &&
+            read_quantized_lm_head_summary(model_dir, lm_head_summary) &&
+            quantized_lm_head_shardable(lm_head_summary, tp_size);
+    } else {
+        shard_lm_head = context_result.value().vocab_parallel_lm_head && tp_size >= 2u;
+    }
 
     auto plan_result =
         build_qwen35_tensor_partition_plan(config, tp_size, tp_rank, shard_lm_head);
@@ -734,7 +746,10 @@ Result<Qwen35ModelWeights> load_qwen35_weights_tensor_parallel_rank(
 
     Qwen35LoadOptions tp_options = options;
     tp_options.weights.partition_plan = &plan_result.value();
-    return load_qwen35_weights_quantized_impl(model_dir, arena, stream, tp_options);
+    if (quantized) {
+        return load_qwen35_weights_quantized_impl(model_dir, arena, stream, tp_options);
+    }
+    return load_qwen35_weights_bf16(model_dir, arena, stream, tp_options);
 }
 
 }

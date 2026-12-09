@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <unistd.h>
 #include <cstdio>
+#include <shelf/core/memory/types.h>
+#include <cstring>
 #include <string>
 
 #include "support/qwen35_tp_fixture.h"
@@ -98,6 +100,254 @@ static void check_head_fixture(const fs::path& dir, const std::string& tag,
         check(shelf::qwen35::validate_qwen35_weights(rank1.value(), config_result.value()).ok(),
               tag + " rank1 weights pass the model invariants");
     }
+}
+
+
+static std::vector<uint8_t> unique_bf16_bytes(uint64_t n, uint32_t seed) {
+    std::vector<uint8_t> out(n * 2u);
+    auto* u = reinterpret_cast<uint16_t*>(out.data());
+    for (uint64_t i = 0; i < n; ++i) {
+        u[i] = static_cast<uint16_t>(0x3C00u + ((seed * 131u + static_cast<uint32_t>(i)) & 0x03FFu));
+    }
+    return out;
+}
+
+static std::vector<uint8_t> unique_f32_bytes(uint64_t n, uint32_t seed) {
+    std::vector<uint8_t> out(n * 4u);
+    auto* f = reinterpret_cast<float*>(out.data());
+    for (uint64_t i = 0; i < n; ++i) {
+        f[i] = 0.0625f * static_cast<float>((seed + static_cast<uint32_t>(i)) % 31u + 1u);
+    }
+    return out;
+}
+
+static std::vector<uint16_t> copy_gpu_bf16(const void* ptr, std::size_t elems) {
+    std::vector<uint16_t> out(elems);
+    if (elems != 0) {
+        check(hipMemcpy(out.data(), ptr, elems * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess,
+              "hipMemcpy D2H");
+    }
+    return out;
+}
+
+static void check_plain_bf16_tp(const fs::path& dir, std::uint32_t tp_size,
+                                shelf::gpu::GpuArena& arena, hipStream_t stream) {
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    tp_fixture::FixtureShape shape;
+    shape.vocab = 128;
+    shape.hidden = 64;
+    shape.intermediate = 128;
+    shape.linear_key_heads = 4;
+
+    const std::string p = "model.language_model.";
+    const std::string l0 = p + "layers.0.";
+    const std::string l1 = p + "layers.1.";
+    const std::string l2 = p + "layers.2.";
+    const std::string l3 = p + "layers.3.";
+
+    struct RawTensor {
+        std::string name;
+        shelf::io::SType dtype;
+        std::vector<std::size_t> dims;
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<RawTensor> tensors;
+    auto add_bf16 = [&](const std::string& name, std::vector<std::size_t> dims, uint32_t seed) {
+        uint64_t n = 1;
+        for (std::size_t d : dims) n *= d;
+        tensors.push_back({name, shelf::io::SType::BF16, std::move(dims), unique_bf16_bytes(n, seed)});
+    };
+    auto add_f32 = [&](const std::string& name, std::vector<std::size_t> dims, uint32_t seed) {
+        uint64_t n = 1;
+        for (std::size_t d : dims) n *= d;
+        tensors.push_back({name, shelf::io::SType::F32, std::move(dims), unique_f32_bytes(n, seed)});
+    };
+
+    add_bf16(p + "embed_tokens.weight", {shape.vocab, shape.hidden}, 1);
+    add_bf16("lm_head.weight", {shape.vocab, shape.hidden}, 2);
+    add_bf16(p + "norm.weight", {shape.hidden}, 3);
+
+    uint32_t seed = 10;
+    for (const std::string& layer : {l0, l1, l2, l3}) {
+        add_bf16(layer + "input_layernorm.weight", {shape.hidden}, seed++);
+        add_bf16(layer + "post_attention_layernorm.weight", {shape.hidden}, seed++);
+        add_bf16(layer + "mlp.gate_proj.weight", {shape.intermediate, shape.hidden}, seed++);
+        add_bf16(layer + "mlp.up_proj.weight", {shape.intermediate, shape.hidden}, seed++);
+        add_bf16(layer + "mlp.down_proj.weight", {shape.hidden, shape.intermediate}, seed++);
+    }
+    const std::size_t value_heads = 2u * shape.linear_key_heads;
+    const std::size_t value_width = 128u * value_heads;
+    const std::size_t conv_width = 128u * (2u * shape.linear_key_heads + value_heads);
+    for (const std::string& lp : {l0, l2}) {
+        add_bf16(lp + "linear_attn.in_proj_qkv.weight", {conv_width, shape.hidden}, seed++);
+        add_bf16(lp + "linear_attn.in_proj_z.weight", {value_width, shape.hidden}, seed++);
+        add_bf16(lp + "linear_attn.in_proj_a.weight", {value_heads, shape.hidden}, seed++);
+        add_bf16(lp + "linear_attn.in_proj_b.weight", {value_heads, shape.hidden}, seed++);
+        add_bf16(lp + "linear_attn.out_proj.weight", {shape.hidden, value_width}, seed++);
+        add_bf16(lp + "linear_attn.conv1d.weight", {conv_width, 1, 4}, seed++);
+        add_bf16(lp + "linear_attn.norm.weight", {128}, seed++);
+        add_f32(lp + "linear_attn.dt_bias", {value_heads}, seed++);
+        add_bf16(lp + "linear_attn.A_log", {value_heads}, seed++);
+    }
+    for (const std::string& lp : {l1, l3}) {
+        add_bf16(lp + "self_attn.q_proj.weight", {128, shape.hidden}, seed++);
+        add_bf16(lp + "self_attn.k_proj.weight", {32, shape.hidden}, seed++);
+        add_bf16(lp + "self_attn.v_proj.weight", {32, shape.hidden}, seed++);
+        add_bf16(lp + "self_attn.o_proj.weight", {shape.hidden, 64}, seed++);
+        add_bf16(lp + "self_attn.q_norm.weight", {16}, seed++);
+        add_bf16(lp + "self_attn.k_norm.weight", {16}, seed++);
+    }
+
+    auto writer_result = shelf::io::SafetensorsWriter::create((dir / "model.safetensors").string());
+    check(writer_result.ok(), "plain bf16 writer create");
+    if (!writer_result.ok()) return;
+    shelf::io::SafetensorsWriter writer = writer_result.release();
+    for (const auto& t : tensors) {
+        check(writer.plan_tensor(t.name, t.dtype, t.dims).ok(), "plain bf16 plan " + t.name);
+    }
+    check(writer.write_header().ok(), "plain bf16 write_header");
+    for (const auto& t : tensors) {
+        check(writer.write_tensor(t.name, t.bytes.data(), t.bytes.size()).ok(),
+              "plain bf16 write " + t.name);
+    }
+    check(writer.finish().ok(), "plain bf16 finish");
+
+    const std::string cfg_text =
+        std::string("{\"model_type\":\"qwen3_5\",\"tie_word_embeddings\":false,\"text_config\":{") +
+        "\"model_type\":\"qwen3_5_text\",\"vocab_size\":" + std::to_string(shape.vocab) +
+        ",\"hidden_size\":" + std::to_string(shape.hidden) +
+        ",\"intermediate_size\":" + std::to_string(shape.intermediate) +
+        ",\"num_hidden_layers\":4,\"full_attention_interval\":2," +
+        "\"layer_types\":[\"linear_attention\",\"full_attention\",\"linear_attention\",\"full_attention\"]," +
+        "\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":16,\"rms_norm_eps\":1e-6," +
+        "\"rope_parameters\":{\"rope_theta\":10000000,\"partial_rotary_factor\":0.25}," +
+        "\"linear_num_key_heads\":" + std::to_string(shape.linear_key_heads) +
+        ",\"linear_num_value_heads\":" + std::to_string(value_heads) +
+        ",\"linear_key_head_dim\":128,\"linear_value_head_dim\":128,\"linear_conv_kernel_dim\":4," +
+        "\"tie_word_embeddings\":false}}";
+    std::ofstream cf((dir / "config.json").string(), std::ios::binary | std::ios::trunc);
+    cf << cfg_text;
+    cf.close();
+
+    auto find_raw = [&](const std::string& name) -> const RawTensor& {
+        for (const auto& t : tensors) {
+            if (t.name == name) return t;
+        }
+        return tensors.front();
+    };
+
+    auto cfg_res = shelf::qwen35::read_qwen35_text_config(dir.string());
+    check(cfg_res.ok(), "plain bf16 config");
+    if (!cfg_res.ok()) return;
+    const shelf::qwen35::Qwen35TextConfig& cfg = cfg_res.value();
+
+    shelf::qwen35::Qwen35LoadOptions options;
+    const std::uint64_t local_vocab = shape.vocab / tp_size;
+    const std::uint64_t local_inter = shape.intermediate / tp_size;
+    const std::uint64_t local_qk = (shape.linear_key_heads * 128u) / tp_size;
+    const std::uint64_t local_val = (value_heads * 128u) / tp_size;
+    const std::uint64_t local_conv = 2u * local_qk + local_val;
+    const std::uint64_t local_vheads = value_heads / tp_size;
+
+    for (std::uint32_t rank = 0; rank < tp_size; ++rank) {
+        const std::string tag = "plain bf16 tp" + std::to_string(tp_size) + " r" + std::to_string(rank);
+        auto res = shelf::qwen35::load_qwen35_weights_tensor_parallel_rank(
+            dir.string(), tp_size, rank, arena, stream, options);
+        check(res.ok(), tag + " load" + (res.ok() ? "" : ": " + res.status().message()));
+        if (!res.ok()) continue;
+        const auto& w = res.value();
+        check(shelf::qwen35::validate_qwen35_weights(w, cfg).ok(), tag + " validate");
+
+        check(w.embed_tokens.host_resident && w.embed_tokens.host_payload != nullptr,
+              tag + " embed pinned host");
+        check(w.embed_tokens.rows == local_vocab && w.embed_tokens.cols == shape.hidden,
+              tag + " embed shape");
+        check(w.embed_tokens.partition.has_value() && w.embed_tokens.partition->index == rank,
+              tag + " embed partition");
+        const auto& raw_embed = find_raw(p + "embed_tokens.weight");
+        const std::size_t embed_off = static_cast<std::size_t>(rank * local_vocab * shape.hidden * 2u);
+        const std::size_t embed_bytes = static_cast<std::size_t>(local_vocab * shape.hidden * 2u);
+        check(std::memcmp(w.embed_tokens.host_payload, raw_embed.bytes.data() + embed_off, embed_bytes) == 0,
+              tag + " embed payload");
+
+        check(!w.lm_head.host_resident && w.lm_head.encoding == shelf::weights::MatrixEncoding::Bf16,
+              tag + " lm_head vram bf16");
+        check(w.lm_head.rows == local_vocab && w.lm_head.cols == shape.hidden, tag + " lm_head shape");
+        check(w.lm_head.partition.has_value() && w.lm_head.partition->index == rank,
+              tag + " lm_head partition");
+        const auto& raw_head = find_raw("lm_head.weight");
+        auto got_head = copy_gpu_bf16(w.lm_head.bf16.data<void>(), local_vocab * shape.hidden);
+        check(std::memcmp(got_head.data(), raw_head.bytes.data() + embed_off, embed_bytes) == 0,
+              tag + " lm_head payload");
+
+        check(w.layers[0].ffn.gate.rows == local_inter && w.layers[0].ffn.down.cols == local_inter,
+              tag + " ffn local dims");
+        const auto& raw_down = find_raw(l0 + "mlp.down_proj.weight");
+        auto got_down = copy_gpu_bf16(w.layers[0].ffn.down.bf16.data<void>(), shape.hidden * local_inter);
+        const auto* raw_down16 = reinterpret_cast<const uint16_t*>(raw_down.bytes.data());
+        bool down_ok = true;
+        for (std::size_t r = 0; r < shape.hidden; ++r) {
+            for (std::size_t c = 0; c < local_inter; ++c) {
+                if (got_down[r * local_inter + c] !=
+                    raw_down16[r * shape.intermediate + rank * local_inter + c]) {
+                    down_ok = false;
+                }
+            }
+        }
+        check(down_ok, tag + " ffn down col slice payload");
+
+        check(w.layers[0].attn_in_proj_qkv.rows == local_conv, tag + " gdn qkv rows");
+        check(w.layers[0].attn_conv1d_weight.ndim() == 3 &&
+                  w.layers[0].attn_conv1d_weight.dim(0) == local_conv &&
+                  w.layers[0].attn_conv1d_weight.dim(1) == 1 &&
+                  w.layers[0].attn_conv1d_weight.dim(2) == 4,
+              tag + " gdn conv1d shape");
+        const auto& raw_conv = find_raw(l0 + "linear_attn.conv1d.weight");
+        auto got_conv = copy_gpu_bf16(w.layers[0].attn_conv1d_weight.data<void>(), local_conv * 4u);
+        const uint64_t qk = shape.linear_key_heads * 128u;
+        const uint64_t q_off = rank * local_qk;
+        const uint64_t k_off = qk + q_off;
+        const uint64_t v_off = 2u * qk + rank * local_val;
+        const bool conv_ok =
+            std::memcmp(got_conv.data(), raw_conv.bytes.data() + q_off * 8u, local_qk * 8u) == 0 &&
+            std::memcmp(got_conv.data() + local_qk * 4u, raw_conv.bytes.data() + k_off * 8u,
+                        local_qk * 8u) == 0 &&
+            std::memcmp(got_conv.data() + 2u * local_qk * 4u, raw_conv.bytes.data() + v_off * 8u,
+                        local_val * 8u) == 0;
+        check(conv_ok, tag + " gdn conv1d 3-segment payload");
+
+        check(w.layers[0].attn_dt_bias.ndim() == 1 &&
+                  w.layers[0].attn_dt_bias.dim(0) == local_vheads,
+              tag + " gdn dt_bias shape");
+        const auto& raw_dt = find_raw(l0 + "linear_attn.dt_bias");
+        auto got_dt = copy_gpu_bf16(w.layers[0].attn_dt_bias.data<void>(), local_vheads);
+        const auto* raw_dt_f = reinterpret_cast<const float*>(raw_dt.bytes.data());
+        bool dt_ok = true;
+        for (std::size_t i = 0; i < local_vheads; ++i) {
+            if (got_dt[i] != shelf::f32_to_bf16_rne(raw_dt_f[rank * local_vheads + i])) {
+                dt_ok = false;
+            }
+        }
+        check(dt_ok, tag + " gdn dt_bias f32->bf16 slice payload");
+
+        check(w.layers[0].attn_A_log.ndim() == 1 &&
+                  w.layers[0].attn_A_log.dim(0) == local_vheads,
+              tag + " gdn A_log shape");
+        const auto& raw_alog = find_raw(l0 + "linear_attn.A_log");
+        auto got_alog = copy_gpu_bf16(w.layers[0].attn_A_log.data<void>(), local_vheads);
+        check(std::memcmp(got_alog.data(), raw_alog.bytes.data() + rank * local_vheads * 2u,
+                          local_vheads * 2u) == 0,
+              tag + " gdn A_log slice payload");
+
+        const std::uint64_t expected_kv_rows = (2u >= tp_size) ? (32u / tp_size) : 16u;
+        check(w.layers[1].attn_k_proj.rows == expected_kv_rows, tag + " attn k_proj local rows");
+        check(w.layers[1].attn_o_proj.cols == 64u / tp_size, tag + " attn o_proj local cols");
+    }
+
+    fs::remove_all(dir, ec);
 }
 
 int main() {
@@ -244,6 +494,9 @@ int main() {
     check_head_fixture(dir / "exl3_unaligned", "exl3 unaligned head",
                        tp_fixture::FixtureShape{384, 128, 128, true, 4}, false, arena,
                        stream);
+
+    check_plain_bf16_tp(dir / "plain_bf16_tp2", 2, arena, stream);
+    check_plain_bf16_tp(dir / "plain_bf16_tp4", 4, arena, stream);
 
     {
         shelf::qwen35::Qwen35LoadOptions bad;

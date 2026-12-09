@@ -51,7 +51,7 @@ public:
     std::uint64_t weight_bytes() const override {
         const Qwen35ModelWeights& w = model_.weights();
         std::uint64_t total = 0;
-        add_matrix_bytes(total, w.embed_tokens);
+        if (!w.embed_tokens.host_resident) add_matrix_bytes(total, w.embed_tokens);
         if (!w.lm_head_tied) add_matrix_bytes(total, w.lm_head);
         for (const Qwen35LayerWeights& layer : w.layers) {
             add_matrix_bytes(total, layer.ffn.gate);
@@ -67,7 +67,7 @@ public:
                 add_matrix_bytes(total, layer.attn_q_proj);
                 add_matrix_bytes(total, layer.attn_k_proj);
                 add_matrix_bytes(total, layer.attn_v_proj);
-                add_matrix_bytes(total, layer.attn_out_proj);
+                add_matrix_bytes(total, layer.attn_o_proj);
             }
         }
         return total;

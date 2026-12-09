@@ -81,7 +81,8 @@ Result<gpu::Tensor> load_bf16_tensor(
     const SafetensorsCollection& collection,
     const std::string& name,
     gpu::GpuArena& arena,
-    hipStream_t stream);
+    hipStream_t stream,
+    const WeightLoadOptions& options = {});
 
 Result<gpu::Tensor> load_bf16_or_f32_tensor(
     const SafetensorsCollection& collection,
