@@ -238,7 +238,7 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
             config.drafter_weights_bytes, lm_head_k,
             config.drafter_sessions == 0u ? config.max_scheduled_requests
                                           : config.drafter_sessions,
-            0u, exl3_mul24_head);
+            0u, exl3_mul24_head, exec_plan);
         const auto* rank_head = rank->rank_model() != nullptr
             ? rank->rank_model()->lm_head()
             : nullptr;

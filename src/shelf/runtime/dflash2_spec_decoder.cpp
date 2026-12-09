@@ -392,7 +392,7 @@ Result<DFlash2SpecWorkspace> create_spec_workspace_impl(
         workspace.verify_stop_event = events[3];
     }
 
-    const uint32_t history_rows = config.verify_drafts() + (config.tree ? 1u + config.tree_extra : 0u);
+    const uint32_t history_rows = config.history_rows();
     workspace.gdn_key_heads =
         target.config.gdn_key_heads;
 
@@ -445,8 +445,7 @@ Result<DFlash2SpecWorkspace> create_spec_workspace_impl(
             }
             g.history = history_result.release();
             if (g.executor != nullptr) {
-                const uint32_t spec_rows = std::max(
-                    std::max(history_rows, config.verify_drafts() + 1u), config.tree_budget);
+                const uint32_t spec_rows = config.state_history_rows();
                 auto spec_result = ::shelf::state::create_spec_state_history(
                     rank_arena, g.spec_pools, spec_rows);
                 if (!spec_result.ok()) {
@@ -495,11 +494,7 @@ Result<DFlash2SpecWorkspace> create_spec_workspace_impl(
             }
 
             const uint64_t states = pool_view.num_gdn_states;
-            const uint64_t log_rows = config.tree &&
-                (env_flag_enabled("SHELF_DFLASH2_TREE_COMPACT_BRANCH", false) ||
-                 (gdn_verify_chunk_enabled() &&
-                  env_flag_enabled("SHELF_GDN_TREE_CHUNKED", false)))
-                ? history_rows : static_cast<uint64_t>(config.verify_drafts()) + 1u;
+            const uint64_t log_rows = config.compact_log_rows();
             const uint64_t vdim =
                 static_cast<uint64_t>(pool_view.num_v_heads) * pool_view.head_v;
             const uint64_t qkdim = pool_view.num_v_heads * pool_view.head_k;
@@ -2568,18 +2563,6 @@ Result<DFlash2SpecBatchPrepared> dflash2_spec_prepare_batch(
                 *state.pool, decoder.sequence->slot, state.conv_snapshot,
                 state.conv_bytes, state.stream);
             if (!st.ok()) return st;
-            if (state.commit_request != nullptr) {
-                ::shelf::runtime::DeviceRequestDescriptor req{};
-                req.request_handle.slot = decoder.sequence->slot;
-                req.row_begin = plan.row_begin;
-                req.row_count = 0u;
-                const hipError_t err = hipMemcpy(
-                    state.commit_request, &req, sizeof(req), hipMemcpyHostToDevice);
-                if (err != hipSuccess) {
-                    return Status::hip_error("batch commit descriptor", hipGetErrorString(err),
-                                             __FILE__, __LINE__);
-                }
-            }
         }
     }
 
@@ -2897,6 +2880,13 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                 context.compact[r].delta, context.compact[r].k, context.compact[r].a,
                 context.compact[r].delta_layer_stride, context.compact[r].k_layer_stride,
                 context.compact[r].a_layer_stride);
+            const auto advance_log = [&](uint32_t rows) {
+                const auto& layout = state.pool->layout();
+                const std::size_t heads = static_cast<std::size_t>(rows) * layout.num_v_heads;
+                compact.delta += heads * layout.head_v;
+                compact.k += heads * layout.head_k;
+                compact.a += heads;
+            };
             const int32_t* replay = nullptr;
             if (prepared.tree_mode) {
                 for (uint32_t j = 0u; j <= accepted; ++j)
@@ -2906,6 +2896,8 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                     context.tree_replay_host.data(), (accepted + 1u) * sizeof(int32_t), hipMemcpyHostToDevice);
                 if (err != hipSuccess)
                     return Status::hip_error("batch tree replay rows upload", hipGetErrorString(err), __FILE__, __LINE__);
+            } else {
+                advance_log(plan.row_begin);
             }
             uint32_t rows = accepted + 1u;
             if (plan.slot.page_tokens != 0u && plan.slot.capture_boundary) {
@@ -2934,11 +2926,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                     if (replay != nullptr) {
                         replay += prefix;
                     } else {
-                        const auto& layout = state.pool->layout();
-                        const size_t heads = static_cast<size_t>(prefix) * layout.num_v_heads;
-                        compact.delta += heads * layout.head_v;
-                        compact.k += heads * layout.head_k;
-                        compact.a += heads;
+                        advance_log(prefix);
                     }
                     rows -= prefix;
                 }

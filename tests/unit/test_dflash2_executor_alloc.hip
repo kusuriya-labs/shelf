@@ -76,7 +76,7 @@ struct AllocResult {
 static AllocResult create_and_measure(const DFlash2Config& config, QuantSpecId spec,
                                       uint32_t local_vocab = 0, uint32_t vocab_offset = 0,
                                       bool quiet = false, uint32_t head_rows = 0,
-                                      bool quantized_drafter = true) {
+                                      bool quantized_drafter = true, uint32_t batch_rows = 0u) {
     AllocResult result;
     auto arena_result = shelf::gpu::GpuArena::create(0, 64u * 1024u * 1024u);
     if (!arena_result.ok()) return result;
@@ -95,6 +95,9 @@ static AllocResult create_and_measure(const DFlash2Config& config, QuantSpecId s
 
     DFlash2ExecutorConfig exec_config;
     exec_config.max_rows = static_cast<uint32_t>(config.block_size);
+    MatrixWeight embed = make_head(config, QuantSpecId::BF16_V1, config.vocab_size);
+    exec_config.target_embed_tokens = &embed;
+    exec_config.max_batch_rows = batch_rows;
     exec_config.max_context_rows = static_cast<uint32_t>(config.sliding_window);
     exec_config.target_lm_head = &head;
     exec_config.vocab_offset = vocab_offset;
@@ -204,6 +207,20 @@ int main() {
           "bf16 drafter footprint drops the quantized linear workspace");
     check(fp_bf16_draft - bf16_draft.actual_bytes < logits_align256,
           "bf16 drafter footprint over-allocation is below one logits buffer");
+
+    for (uint32_t sessions : {8u, 16u}) {
+        shelf::runtime::DFlash2SpecDecoderConfig spec;
+        spec.num_drafts = 6u;
+        const uint32_t batch_rows = sessions * 7u + (16u - sessions);
+        const auto footprint = shelf::runtime::dflash2_footprint(
+            config, spec, shelf::state::GdnStatePoolDeviceView{}, 0u, config.hidden_size,
+            sessions, 0u, true, true, 16u);
+        const AllocResult batch = create_and_measure(config, QuantSpecId::EXL3_MUL24_INT8_V1,
+            0u, 0u, false, 0u, true, batch_rows);
+        check(batch.ok && footprint.draft_scratch == (batch.actual_bytes + 255u) / 256u * 256u,
+              "c=16 reserve matches aligned executor allocations for " +
+              std::to_string(sessions) + " sessions");
+    }
 
     if (g_fail != 0) {
         std::printf("dflash2 executor alloc: failed=%d\n", g_fail);

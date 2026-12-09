@@ -2,6 +2,7 @@
 
 #include <shelf/inference/scheduling/stop_tokens.h>
 
+#include <algorithm>
 #include <cstdint>
 
 namespace shelf {
@@ -20,6 +21,15 @@ struct DFlash2SpecDecoderConfig {
     uint32_t verify_drafts() const noexcept {
         return !tree && copy_drafts > num_drafts ? copy_drafts : num_drafts;
     }
+    uint32_t history_rows() const noexcept {
+        return verify_drafts() + (tree ? 1u + tree_extra : 0u);
+    }
+
+    uint32_t state_history_rows() const noexcept {
+        return std::max({history_rows(), verify_drafts() + 1u, tree_budget});
+    }
+
+    uint32_t compact_log_rows() const noexcept;
 };
 
 struct GdnChainCommit {

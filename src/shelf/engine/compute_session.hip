@@ -444,7 +444,7 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     } else if (exec_plan.arena_bytes > state.config_.working_set_reserve_bytes) {
         state.config_.working_set_reserve_bytes = exec_plan.arena_bytes;
     }
-    const std::size_t drafter_total_bytes = drafter_reserve_bytes(gdn_layout);
+    const std::size_t drafter_total_bytes = drafter_reserve_bytes(gdn_layout, exec_plan);
     std::size_t drafter_runtime_bytes = drafter_total_bytes > state.config_.draft_bytes
         ? drafter_total_bytes - state.config_.draft_bytes
         : 0u;
@@ -625,7 +625,7 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
 }
 
 std::size_t ComputeSession::drafter_reserve_bytes(
-    const ::shelf::state::GdnStatePoolLayout& layout) const {
+    const ::shelf::state::GdnStatePoolLayout& layout, const runtime::ExecutorPlan& target_plan) const {
     const Impl& state = *impl_;
     const ::shelf::state::GdnStatePoolDeviceView gdn_view = layout.geometry_view();
     if (state.config_.mtp) {
@@ -683,7 +683,7 @@ std::size_t ComputeSession::drafter_reserve_bytes(
     return runtime::dflash2_footprint(
         state.config_.draft_config, spec_config, gdn_view, state.config_.draft_bytes, lm_head_k,
         state.config_.dflash2_sessions(), state.config_.dflash2_prefill_rows,
-        exl3_mul24_head, quantized_drafter, state.config_.max_concurrent_requests).total();
+        exl3_mul24_head, quantized_drafter, state.config_.max_concurrent_requests, &target_plan).total();
 }
 
 std::size_t ComputeSession::mtp_batch_requests(uint32_t num_drafts) const {
@@ -880,10 +880,10 @@ Status ComputeSession::initialize_tensor_parallel() {
                                          shelf::state::GdnStatePool& pool,
                                          std::size_t weights, std::size_t lm_head_k,
                                          uint32_t sessions, std::size_t prefill_rows,
-                                         bool exl3_mul24_head) {
+                                         bool exl3_mul24_head, const runtime::ExecutorPlan& target_plan) {
             return runtime::dflash2_footprint(
                 cfg, spec, pool, weights, lm_head_k, sessions, prefill_rows,
-                exl3_mul24_head, quantized_drafter, max_requests);
+                exl3_mul24_head, quantized_drafter, max_requests, &target_plan);
         };
         tp_config.drafter_weights_bytes = state.config_.draft_bytes;
         tp_config.drafter_drafts =

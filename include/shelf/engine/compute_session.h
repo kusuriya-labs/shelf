@@ -24,6 +24,7 @@
 namespace shelf::runtime {
 class KvTierAdapter;
 struct KvTierStats;
+struct ExecutorPlan;
 }
 
 namespace shelf::engine {
@@ -265,7 +266,8 @@ class ComputeSession {
     Status initialize(const ComputeConfig& config);
     Status initialize_tensor_parallel();
     Status initialize_pipeline_parallel();
-    std::size_t drafter_reserve_bytes(const ::shelf::state::GdnStatePoolLayout& layout) const;
+    std::size_t drafter_reserve_bytes(const ::shelf::state::GdnStatePoolLayout& layout,
+                                     const runtime::ExecutorPlan& target_plan) const;
     std::size_t mtp_batch_requests(uint32_t num_drafts) const;
 
     struct Impl;

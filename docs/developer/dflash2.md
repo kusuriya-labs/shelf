@@ -665,7 +665,7 @@ QSA の journal を target に渡すのはツリー検証時だけである。�
 `create_dflash2_spec_batch_context(bindings, max_rows, tree_budget)` は binding ごとに共有の
 `GdnSpecHistory`（conv のみ）と compact log を `max_rows` 行分確保する。`max_rows` は
 1 回の batch verify の行合計の上限であり、`kDFlash2SpecMaxVerifyRows`（512）
-以下でなければならない。serve は session 数と各 session の行数上限の積を渡す。
+以下でなければならない。serve は通常デコードとの混在および履歴からのコピー提案を含む検証用の行数を渡す。
 非ゼロの tree budget では parent、祖先、RoPE、受理経路の metadata も共有する。
 あわせて leader rank の arena から device token buffer を確保する。
 
@@ -824,8 +824,8 @@ batch context（`DFlash2SpecBatchContext`）は binding ごとに conv history�
 `replay_positions`）を確保する。27B geometry では conv
 約 2.8 MiB/行、compact 約 2.3 MiB/行である。`max_rows` は 1 round の verify 行合計
 の上限に合わせる。tree では budget に応じて増やす。`dflash2_footprint` では
-`spec_batch = align(spec_gdn_recurrent_bytes) + max(dflash2_spec_batch_context_bytes, step_only_bytes)`
-として、`step_buffers` の重複計上を避ける。
+共有の recurrent snapshot に、バッチ検証と単一要求検証のうち大きい方の作業量を加える。
+各経路はそれぞれの行数で QSA・PLE 履歴と replay 用の行番号・位置配列を計上する。
 
 capture:
 
@@ -1044,7 +1044,7 @@ DFlash2 speculative decoding を有効化する唯一的な経路である。
 - `step()` は DFlash2 request を `DFlash2SpecBatchSlot` に詰めて
   `dflash2_spec_step_batch()` を 1 round 実行し、続けて通常 decode 経路を同じ step で
   実行する。複数 request の target verify は 1 つの batch に統合される
-  （draft は per-request で serial）。admission / retire / cancel / prefix cache /
+  （draft も同じラウンドの要求をまとめて提案する）。admission / retire / cancel / prefix cache /
   KV admission は通常 decode と同一の `ContinuousBatcher` 契約に従う。
 - `request` は `speculative_decode` で種別を持つ。`--dflash2-model-dir` 指定時の serve は
   全 request を speculative として submit する。
@@ -1062,11 +1062,12 @@ DFlash2 speculative decoding を有効化する唯一的な経路である。
 - `target_hidden_tap_count = dflash_config.num_target_layer_ids`
 - `max_scheduled_output_rows = max(block_size + tree_extra, tree_budget)`
   （`shelf-compute` の単一 request 経路）。
-  serve mode では `min(dflash2_sessions × dflash2_session_rows(block_size, K), kDFlash2SpecMaxVerifyRows)`
-  （`dflash2_session_rows` は `max(min(block_size, K + 1), tree_budget)`）であり、
-  1 round の batch verify 行合計の上限になる。
-  drafter の scratch、batch の history / compact log、target の出力行数もこの行数で見積もる
-  （K=7 なら従来どおり `dflash2_sessions × 8`）。
+  serve では各投機セッションに `max(min(block_size, K + 1), tree_budget)` 行、
+  同時リクエスト上限のうち投機セッション数を超える分に通常デコード用の 1 行ずつを割り当てる。
+  履歴からのコピー提案も使う場合は、検証用の行数を `copy_drafts + 1` 以上に引き上げる。
+  検証用の行数の上限は `kDFlash2SpecMaxVerifyRows` である。
+  batch の history と compact log はこの行数を使う。QSA を使う target では partial、count、
+  key journal を、PLE を使う target では畳み込み履歴を rank ごとに予約する。
 - 単一 request の `max_batch_rows = min(2048, max(prompt_tokens, max_scheduled_output_rows))`
 - `max_scheduled_output_rows` は `max(max_scheduled_output_rows, max_scheduled_requests)`
   で切り上げられた後 `max_batch_rows` で上限されるため、
@@ -1076,17 +1077,17 @@ DFlash2 speculative decoding を有効化する唯一的な経路である。
 ### DFlash2 drafter executor config
 
 - `max_rows = block_size`（単一 request の proposal 行数）
-- `max_batch_rows = min(max_concurrent_requests × block_size, kDFlash2SpecMaxVerifyRows)`
-  （batched proposal の行数上限。1 round の `Σ(Kᵢ+1)`）
-- executor の scratch は `max(max_rows, max_batch_rows)` 行で確保する
+- 提案用の `max_batch_rows` は `dflash2_batch_max_rows` にドラフターの提案幅、
+  投機セッション上限、最大同時要求数、木の予算を渡して求める。コピー提案の追加行は検証側だけが使う。
+- executor の scratch は `max(max_rows, max_batch_rows)` 行で確保し、
+  単一 GPU の serve では各テンソルを 128 バイト境界で計上し、合計を 256 バイト境界に切り上げる。
 - `max_context_rows = sliding_window`
 - `target_lm_head = target.weights().lm_head`
 - `target_embed_tokens = target.weights().embed_tokens`
 
 batch proposal の scratch は `proposal_logits` が
 `max(max_rows, max_batch_rows) × vocab_size × 4` bytes になる（F32）。
-serve の既定（`max_concurrent_requests × block_size`）ではこの値が効くため、
-`max_concurrent_requests` を上げると drafter の logits buffer も増える。
+語彙統計用に各行 2 個の F32 も確保する。
 
 `dflash2_draft_scratch_bytes` / `dflash2_footprint` は target lm_head の形式
 （`exl3_mul24_head`）と drafter の量子化有無（`quantized_linear`、既定 `true`）を受け取り、
@@ -1324,6 +1325,9 @@ chain と tree は設定した最大幅で作業領域を確保し、ラウン�
 - 高並列時の上限は次の検証の前に適用し、この変更も切替回数に含める。終了時の EMA は最後の観測値までの値で、観測がまだなければ `samples=0 acc_ema=0` になる。幅と同時投機数は [compute の操作方法](../user/compute.md) と [環境変数一覧](../user/env_vars.md) を参照。
 
 - 生成上限、系列の空き、thinking budget に応じて実際の検証幅を短くする。線形の適応型 verify は、draft 数がゼロのセッションもターゲットの1行として同じバッチに含める。バッチ検証で共有した中間結果は、単独 forward によって上書きされる前に各要求が消費する。
+- GDN commit のスロットはセッションに結び付けたときに設定する。チェーン検証では
+  compact log の先頭をその要求の開始行まで進め、木検証では採用経路の絶対行を使う。
+  各 rank は同じ commit 用 descriptor を次のラウンドでも再利用する。
 - prefix の境界で保存できるセッションは、受理した区間の途中でも境界時点の状態を保存する。経路別の条件は [prefix cache の DFlash2 経路](prefix_cache.md#dflash2-経路) を参照。
 - `DFLASH2_ACCEPTANCE_RATE` は受理した提案数を検証した提案数で割った値である。`DFLASH2_FULL_ACCEPT_RATE` は全提案を受理した要求ラウンドの割合で、提案数ゼロの要求は分母に含めない。
 - DFlash2 の serve における compact verify は request 数と draft 数に関係なく、

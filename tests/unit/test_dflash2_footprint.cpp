@@ -249,6 +249,58 @@ int main() {
               with_gdn.total() > no_gdn.total(),
           "gdn geometry view reserves spec snapshot and batch context buffers");
 
+    shelf::runtime::ExecutorPlan target;
+    target.uses_qsa_state = true;
+    target.qsa_layers = 3u;
+    target.qsa_compress_ratio = 4u;
+    target.qsa_head_dim = 64u;
+    target.uses_ple_conv_state = true;
+    target.ple_conv_layers = 2u;
+    target.ple_conv_channels = 128u;
+    gdn_spec.num_drafts = 6u;
+    for (uint32_t sessions : {8u, 16u}) {
+        const std::size_t batch_rows = 7u * sessions + (16u - sessions);
+        const auto plain = shelf::runtime::dflash2_footprint(
+            config, gdn_spec, gdn_view, 0u, config.hidden_size, sessions, 256u, true, true, 16u);
+        const auto hybrid = shelf::runtime::dflash2_footprint(
+            config, gdn_spec, gdn_view, 0u, config.hidden_size, sessions, 256u, true, true, 16u,
+            &target);
+        const auto aligned = [](std::size_t bytes) { return (bytes + 255u) / 256u * 256u; };
+        const std::size_t history = aligned(batch_rows * 3u * 4u * 64u * sizeof(shelf::bf16_t)) +
+            aligned(batch_rows * 3u * 2u * sizeof(uint32_t)) +
+            aligned(batch_rows * 3u * 64u * sizeof(shelf::bf16_t)) +
+            aligned(batch_rows * 2u * 128u * shelf::kernel::kPleConvHistory * sizeof(shelf::bf16_t));
+        check(hybrid.spec_batch == plain.spec_batch + history,
+              "target history covers QSA partials, counts, journal and PLE rows");
+        check(hybrid.draft_scratch == dflash2_draft_scratch_bytes(
+            config, batch_rows, config.hidden_size, 256u, true, true),
+            "mixed decode and verify rows share the executor capacity");
+    }
+
+    auto hybrid_copy = gdn_spec;
+    hybrid_copy.copy_drafts = 15u;
+    const auto short_chain = shelf::runtime::dflash2_footprint(
+        config, gdn_spec, gdn_view, 0u, config.hidden_size, 1u, 256u, true, true, 1u, &target);
+    const auto long_copy = shelf::runtime::dflash2_footprint(
+        config, hybrid_copy, gdn_view, 0u, config.hidden_size, 1u, 256u, true, true, 1u, &target);
+    check(long_copy.draft_scratch == short_chain.draft_scratch &&
+          long_copy.spec_batch > short_chain.spec_batch,
+          "copy rows grow verify history without growing drafter logits");
+    auto tree = gdn_spec;
+    tree.tree = true;
+    tree.tree_extra = 4u;
+    const auto tree_only = shelf::runtime::dflash2_footprint(
+        config, tree, gdn_view, 0u, config.hidden_size, 1u, 256u, true, true, 1u);
+    const auto tree_qsa = shelf::runtime::dflash2_footprint(
+        config, tree, gdn_view, 0u, config.hidden_size, 1u, 256u, true, true, 1u, &target);
+    const std::size_t tree_rows = 11u;
+    const auto aligned = [](std::size_t bytes) { return (bytes + 255u) / 256u * 256u; };
+    const std::size_t tree_history = aligned(tree_rows * 3u * 4u * 64u * sizeof(shelf::bf16_t)) +
+        aligned(tree_rows * 3u * 2u * sizeof(uint32_t)) + aligned(tree_rows * 3u * 64u * sizeof(shelf::bf16_t)) +
+        aligned(tree_rows * 2u * 128u * shelf::kernel::kPleConvHistory * sizeof(shelf::bf16_t));
+    check(tree_qsa.spec_batch == tree_only.spec_batch + tree_history,
+          "single tree step accounts for every state history row");
+
     if (g_fail != 0) {
         std::printf("dflash2 footprint: failed=%d\n", g_fail);
         return 1;

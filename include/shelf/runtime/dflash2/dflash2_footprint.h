@@ -60,7 +60,8 @@ DFlash2Footprint dflash2_footprint(const ::shelf::runtime::DFlash2Config& config
                                    std::size_t prefill_rows = 0u,
                                    bool exl3_mul24_head = false,
                                    bool quantized_linear = true,
-                                   uint32_t max_concurrent_requests = 0u) noexcept;
+                                   uint32_t max_concurrent_requests = 0u,
+                                   const ExecutorPlan* target_plan = nullptr) noexcept;
 
 DFlash2Footprint dflash2_footprint(const ::shelf::runtime::DFlash2Config& config,
                                    const DFlash2SpecDecoderConfig& spec_config,
@@ -71,7 +72,8 @@ DFlash2Footprint dflash2_footprint(const ::shelf::runtime::DFlash2Config& config
                                    std::size_t prefill_rows = 0u,
                                    bool exl3_mul24_head = false,
                                    bool quantized_linear = true,
-                                   uint32_t max_concurrent_requests = 0u) noexcept;
+                                   uint32_t max_concurrent_requests = 0u,
+                                   const ExecutorPlan* target_plan = nullptr) noexcept;
 
 }  // namespace runtime
 }  // namespace shelf

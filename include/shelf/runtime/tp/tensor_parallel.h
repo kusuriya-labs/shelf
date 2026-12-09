@@ -49,7 +49,8 @@ using DrafterFootprintFn = std::function<::shelf::runtime::DFlash2Footprint(
     std::size_t,
     uint32_t,
     std::size_t,
-    bool)>;
+    bool,
+    const ExecutorPlan&)>;
 
 using MtpBatchReserveFn = std::function<std::size_t(
     const TpRankModel&,
