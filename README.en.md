@@ -2,50 +2,34 @@
 
 [日本語](README.md) | **English**
 
-## Benchmarks & Launch Example (Qwen4-35B-A3B / 1× R9700)
+A lightweight, minimal-dependency, practicality-first LLM inference engine designed from scratch for AMD RDNA4 GPUs (Radeon AI PRO R9700 / `gfx1201`).
+
+- **RDNA4-Native × EXL3-INT8**: Custom `EXL3-INT8` (`mul24`) trellis quantization that decodes directly onto an INT8 grid, paired with dedicated WMMA and fused megakernels for high throughput from single-stream decode to 16-way concurrency and long-context prefill
+- **VRAM-Efficient 1Mi Context**: Rotated quantized KV cache (`rotg4:k4v4` / `k5v4`), Radix Prefix Cache, and compressed PLE/Engram tables fit `Qwen4-35B-A3B` with a 1Mi context window and multi-request serving on a single 32 GiB R9700
+- **Integrated Speculative Decoding**: MTP, DFlash2, DFly2, and Online N-gram hybrid speculation integrated with continuous batching and HIP Graphs for high effective speeds on coding and agentic workloads
+- **1–4 GPU Scaling in One Repository**: Multi-GPU execution (TP / EP / PP), an OpenAI-compatible server (`shelf-server`) with tool calling and structured outputs, and the built-in quantizer (`tools/quantize/`) with minimal dependencies
+
+## Benchmarks & Launch Examples (Qwen4-35B-A3B / R9700)
 
 **Full benchmark site with reproduction steps**: [English](https://jyohukuchan.github.io/r9700-local-llm-bench-en/) | [日本語](https://jyohukuchan.github.io/r9700-local-llm-bench/)
 
+### 1× R9700
+
 | Engine | Decode c=1 (tok/s) | Decode c=4 total (tok/s/user) | Decode c=16 total (tok/s/user) | Prefill 16Ki (tok/s) | KLD |
 |---|---:|---:|---:|---:|---:|
-| **shelf** | **186.2** | **347.9** (87.0) | **547.8** (34.2) | **6,587** | 0.0272 |
+| **shelf** | **185.4** | **399.0** (99.7) | **583.7** (36.5) | **8,709** | 0.0272 |
 | llama.cpp | 88.3 | 171.0 (42.8) | 203.6 (12.7) | 2,663 | 0.0189 |
 | Strata (Balanced) | 100.4 | 38.5 (9.6) | — | 1,833 | 0.0231 |
 | Strata (GSQ-RCO) | 75.8 | 118.5 (29.6) | — | 2,210 | 0.0395 |
 
-Download model ([4bpw body](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8-4bpw) + [PLE-Ngram4](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-PLE-Ngram4)):
-```bash
-MODEL_DIR=models/Qwen4-35B-A3B-EXL3-INT8-4bpw
-hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8-4bpw --local-dir "$MODEL_DIR"
-hf download kusuriya-labs/Qwen4-35B-A3B-PLE-Ngram4 \
-    --include 'ngram_manifest.json' --include 'table_*.safetensors' \
-    --local-dir "$MODEL_DIR"
-```
+### 2× R9700 (`shelf`)
 
-Run (1Mi context):
-```bash
-./build/shelf-server \
-    --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
-    --prefix-cache-strategy radix \
-    --max-seq-len 1048576 \
-    --kv-cache-dtype rotg4:k4v4 \
-    --mtp --mtp-drafts 2 \
-    --port 8123
-```
+| Config | Decode c=1 (tok/s) | Decode c=4 total (tok/s/user) | Decode c=16 total (tok/s/user) | Prefill 16Ki (tok/s) |
+|---|---:|---:|---:|---:|
+| **EP=2 (MTP K=2)** | **209.2** | 490.6 (122.7) | **760.3** (47.5) | **10,202** |
+| **TP=2 (MTP K=2)** | 208.2 | **502.4** (125.6) | 753.4 (47.1) | 9,743 |
 
----
-
-A lightweight inference engine for AMD RDNA4 GPUs (R9700).
-
-Highlights:
-- Decent accuracy
-- Decent speed
-- Decent concurrency
-- Minimal dependencies
-
-Practicality is the primary goal.
-
-## Quick Start
+### Build & Run (Qwen4-35B-A3B)
 
 Build:
 ```bash
@@ -57,19 +41,37 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build --parallel
 ```
 
-Run:
+Download model ([4bpw body](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8-4bpw) + [PLE-Ngram4](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-PLE-Ngram4)):
+```bash
+MODEL_DIR=models/Qwen4-35B-A3B-EXL3-INT8-4bpw
+hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8-4bpw --local-dir "$MODEL_DIR"
+hf download kusuriya-labs/Qwen4-35B-A3B-PLE-Ngram4 \
+    --include 'ngram_manifest.json' --include 'table_*.safetensors' \
+    --local-dir "$MODEL_DIR"
+```
+
+Run (1× R9700, 1Mi context):
 ```bash
 ./build/shelf-server \
-    --model-dir models/kusuriya-labs/Qwen3.8-27B-EXL3-INT8-4bpw \
-    --dflash2-model-dir models/Qwen3.8-27B-DFlash2-FP8 \
+    --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
     --prefix-cache-strategy radix \
-    --max-seq-len 131072 \
-    --kv-cache-dtype rotg4:k5v4 \
+    --max-seq-len 1048576 \
+    --kv-cache-dtype rotg4:k4v4 \
+    --mtp --mtp-drafts 2 \
     --port 8123
 ```
 
-- Fits 4 concurrent requests with a 131,072-token context window on a single R9700
-- Runs at practical speeds with DFlash2 enabled
+Run (2× R9700, EP=2, 1Mi context):
+```bash
+./build/shelf-server \
+    --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
+    --device 0,1 --expert-parallel 2 \
+    --prefix-cache-strategy radix \
+    --max-seq-len 1048576 \
+    --kv-cache-dtype rotg4:k4v4 \
+    --mtp --mtp-drafts 2 \
+    --port 8123
+```
 
 ## Documentation
 
@@ -94,6 +96,21 @@ The canonical references for supported features, design specifications, and perf
 - [docs/perf/README.md](docs/perf/README.md) — Performance and benchmarks (current numbers, methodology, and quality evaluation)
   - [Qwen3.8-27B Inference Engine Comparison Report (Single R9700)](docs/perf/engine-compare-qwen38-27b-r9700.en.md)
 - [docs/research/README.md](docs/research/README.md) — R&D records (experiment logs, adoption decisions, and rejection rationale)
+
+## Supported Models & Pre-Quantized Checkpoints
+
+Pre-quantized checkpoints (EXL3-INT8, PLE/Engram Ngram4, and DFlash2 / DFly2 drafters) are published on Hugging Face:
+
+- **Hugging Face**: [https://huggingface.co/kusuriya-labs](https://huggingface.co/kusuriya-labs)
+
+| Model Family | Notable Models | Key Features |
+|---|---|---|
+| **Qwen4** | `Qwen4-35B-A3B` | EXL3-INT8, PLE-Ngram4, MTP / DFlash2 / Online N-gram, 1× / 2× GPU (EP / TP) |
+| **Qwen3.8-Flash-Next** | `Qwen3.8-Flash-Next` | EXL3-INT8 / MXFP4, PLE-Ngram4, MTP, 4× GPU (EP / TP / PP) |
+| **Hy4-Flash** | `Hy4-flash` | EXL3-INT8, Engram-Ngram4, DFly2, 4× GPU (TP=4 / TP=2×EP=2) |
+| **Qwen3.8 / 3.6 / 3.5** | `Qwen3.8-27B`, `Qwen3.6-35B-A3B`, etc. | EXL3-INT8 / MXFP4, DFlash2 / MTP, PP / TP |
+| **Inkling-2** | `Inkling-2-Mini` | EXL3-INT8 |
+| **Translation** | `Hy-MT3` (`7B` / `1.8B`), `PLaMo-3-Translate` (`2B` / `8B`) | EXL3-INT8 |
 
 ## Contributors
 

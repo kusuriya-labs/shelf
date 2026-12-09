@@ -2,50 +2,34 @@
 
 **日本語** | [English](README.en.md)
 
-## ベンチマーク・起動例（Qwen4-35B-A3B / R9700 × 1）
+AMD RDNA4（Radeon AI PRO R9700 / `gfx1201`）向けにゼロから設計した、最小依存・実用重視の軽量 LLM 推論エンジンです。
+
+- **RDNA4 ネイティブ × EXL3-INT8**: トレリス復号結果を直接 INT8 格子へ乗せる独自 `EXL3-INT8`（`mul24`）形式と専用 WMMA / メガカーネルにより、単発生成から 16 並列・長文 Prefill まで高いスループットを維持
+- **省 VRAM・1Mi コンテキスト対応**: 回転量子化 KV キャッシュ（`rotg4:k4v4` / `k5v4`）・Radix Prefix Cache・圧縮 PLE/Engram により、R9700 1 枚（32 GiB）で `Qwen4-35B-A3B` の 1Mi コンテキストと多並列サービングを両立
+- **高速な投機デコード統合**: MTP / DFlash2 / DFly2 と Online N-gram ハイブリッド投機を連続バッチング・HIP Graph 上で統合し、コーディングやエージェント用途の実効速度を大幅に向上
+- **1〜4 GPU スケーリング＆完結した構成**: TP / EP / PP によるマルチ GPU 実行、ツール呼び出し・構造化出力対応の OpenAI 互換サーバー（`shelf-server`）、専用量子化器（`tools/quantize/`）まで最小依存の単一リポジトリで提供
+
+## ベンチマーク・起動例（Qwen4-35B-A3B / R9700）
 
 **再現手順を含む詳細なベンチマークサイトはこちら！**: [日本語](https://jyohukuchan.github.io/r9700-local-llm-bench/) | [English](https://jyohukuchan.github.io/r9700-local-llm-bench-en/)
 
+### R9700 × 1
+
 | エンジン | Decode c=1 (tok/s) | Decode c=4 合計 (tok/s/user) | Decode c=16 合計 (tok/s/user) | Prefill 16Ki (tok/s) | KLD |
 |---|---:|---:|---:|---:|---:|
-| **shelf** | **186.2** | **347.9** (87.0) | **547.8** (34.2) | **6,587** | 0.0272 |
+| **shelf** | **185.4** | **399.0** (99.7) | **583.7** (36.5) | **8,709** | 0.0272 |
 | llama.cpp | 88.3 | 171.0 (42.8) | 203.6 (12.7) | 2,663 | 0.0189 |
 | Strata (Balanced) | 100.4 | 38.5 (9.6) | — | 1,833 | 0.0231 |
 | Strata (GSQ-RCO) | 75.8 | 118.5 (29.6) | — | 2,210 | 0.0395 |
 
-モデル取得（[本体 4bpw](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8-4bpw) + [PLE-Ngram4](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-PLE-Ngram4)）
-```bash
-MODEL_DIR=models/Qwen4-35B-A3B-EXL3-INT8-4bpw
-hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8-4bpw --local-dir "$MODEL_DIR"
-hf download kusuriya-labs/Qwen4-35B-A3B-PLE-Ngram4 \
-    --include 'ngram_manifest.json' --include 'table_*.safetensors' \
-    --local-dir "$MODEL_DIR"
-```
+### R9700 × 2（`shelf`）
 
-起動（1Mi コンテキスト）
-```bash
-./build/shelf-server \
-    --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
-    --prefix-cache-strategy radix \
-    --max-seq-len 1048576 \
-    --kv-cache-dtype rotg4:k4v4 \
-    --mtp --mtp-drafts 2 \
-    --port 8123
-```
+| 構成 | Decode c=1 (tok/s) | Decode c=4 合計 (tok/s/user) | Decode c=16 合計 (tok/s/user) | Prefill 16Ki (tok/s) |
+|---|---:|---:|---:|---:|
+| **EP=2 (MTP K=2)** | **209.2** | 490.6 (122.7) | **760.3** (47.5) | **10,202** |
+| **TP=2 (MTP K=2)** | 208.2 | **502.4** (125.6) | 753.4 (47.1) | 9,743 |
 
----
-
-AMD RDNA4 GPU（R9700）向けの軽量推論エンジン
-
-特徴
-- まあまあの精度
-- まあまあの速度
-- まあまあの並列性
-- 依存が少ない
-
-実用性を第一目標とする
-
-## クイックスタート
+### ビルド・起動（Qwen4-35B-A3B）
 
 ビルド
 ```bash
@@ -57,19 +41,37 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build --parallel
 ```
 
-起動
+モデル取得（[本体 4bpw](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8-4bpw) + [PLE-Ngram4](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-PLE-Ngram4)）
+```bash
+MODEL_DIR=models/Qwen4-35B-A3B-EXL3-INT8-4bpw
+hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8-4bpw --local-dir "$MODEL_DIR"
+hf download kusuriya-labs/Qwen4-35B-A3B-PLE-Ngram4 \
+    --include 'ngram_manifest.json' --include 'table_*.safetensors' \
+    --local-dir "$MODEL_DIR"
+```
+
+起動（R9700 × 1・1Mi コンテキスト）
 ```bash
 ./build/shelf-server \
-    --model-dir models/kusuriya-labs/Qwen3.8-27B-EXL3-INT8-4bpw \
-    --dflash2-model-dir models/Qwen3.8-27B-DFlash2-EXL3-INT8-4bpw \
+    --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
     --prefix-cache-strategy radix \
-    --max-seq-len 131072 \
-    --kv-cache-dtype rotg4:k5v4 \
+    --max-seq-len 1048576 \
+    --kv-cache-dtype rotg4:k4v4 \
+    --mtp --mtp-drafts 2 \
     --port 8123
 ```
 
-- R9700 1枚で 4並列 コンテキストサイズ 131072 を確保
-- DFlash2 有りで実用的な速度で動作
+起動（R9700 × 2・EP=2・1Mi コンテキスト）
+```bash
+./build/shelf-server \
+    --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
+    --device 0,1 --expert-parallel 2 \
+    --prefix-cache-strategy radix \
+    --max-seq-len 1048576 \
+    --kv-cache-dtype rotg4:k4v4 \
+    --mtp --mtp-drafts 2 \
+    --port 8123
+```
 
 ## ドキュメント
 
@@ -92,6 +94,21 @@ cmake --build build --parallel
 - [docs/perf/README.md](docs/perf/README.md) — 性能・ベンチマーク（現在の性能値・測定手順・品質評価）
   - [Qwen3.8-27B 推論エンジン比較レポート（R9700 単体）](docs/perf/engine-compare-qwen38-27b-r9700.md)
 - [docs/research/README.md](docs/research/README.md) — R&D 記録（実験経緯・採否判断・棄却根拠）
+
+## 対応モデル・量子化済みモデル配布
+
+量子化済みチェックポイント（EXL3-INT8・PLE/Engram Ngram4・DFlash2 / DFly2 ドラフター）は Hugging Face で公開しています。
+
+- **Hugging Face**: [https://huggingface.co/kusuriya-labs](https://huggingface.co/kusuriya-labs)
+
+| モデル系統 | 主な対応モデル | 主な対応機能 |
+|---|---|---|
+| **Qwen4** | `Qwen4-35B-A3B` | EXL3-INT8・PLE-Ngram4・MTP / DFlash2 / Online N-gram・1× / 2× GPU (EP / TP) |
+| **Qwen3.8-Flash-Next** | `Qwen3.8-Flash-Next` | EXL3-INT8 / MXFP4・PLE-Ngram4・MTP・4× GPU (EP / TP / PP) |
+| **Hy4-Flash** | `Hy4-flash` | EXL3-INT8・Engram-Ngram4・DFly2・4× GPU (TP=4 / TP=2×EP=2) |
+| **Qwen3.8 / 3.6 / 3.5** | `Qwen3.8-27B`, `Qwen3.6-35B-A3B` 等 | EXL3-INT8 / MXFP4・DFlash2 / MTP・PP / TP |
+| **Inkling-2** | `Inkling-2-Mini` | EXL3-INT8 |
+| **翻訳モデル** | `Hy-MT3` (`7B` / `1.8B`), `PLaMo-3-Translate` (`2B` / `8B`) | EXL3-INT8 |
 
 ## Contributors
 
