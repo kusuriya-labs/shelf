@@ -54,6 +54,49 @@ bool check_rate(uint32_t rate_x2) {
                trellis.data(), 1, 1, rate_x2, actual.data(), 1) && actual == expected;
 }
 
+uint32_t alignbit_u32(uint32_t hi, uint32_t lo, uint32_t shift) {
+    const uint64_t combined = (static_cast<uint64_t>(hi) << 32u) | lo;
+    return static_cast<uint32_t>(combined >> (shift & 31u));
+}
+
+bool check_3bit_two_word_windows() {
+    constexpr uint32_t kWords = 24u;
+    constexpr uint32_t kBits = 768u;
+    std::mt19937 rng(0x3B17u);
+    std::array<uint32_t, kWords> tile{};
+    for (uint32_t trial = 0; trial < 1024u; ++trial) {
+        for (uint32_t& w : tile) w = rng();
+        for (uint32_t lane = 0; lane < 32u; ++lane) {
+            const uint32_t base_bit = (lane * 24u + 3u + kBits - 16u) % kBits;
+            const uint32_t off = base_bit & 31u;
+            const uint32_t i0 = base_bit >> 5u;
+            const uint32_t i1 = (i0 + 1u) % kWords;
+            const uint32_t w0 = tile[i0];
+            const uint32_t w1 = tile[i1];
+            if (off > 27u) return false;
+            const uint32_t first = alignbit_u32(w0, w1, 32u - off);
+            const uint32_t last = alignbit_u32(w0, w1, 27u - off);
+            for (uint32_t i = 0; i < 8u; ++i) {
+                const uint32_t pos = off + i * 3u;
+                const uint32_t e = pos + 16u;
+                if (e > 64u) return false;
+                uint32_t ref = 0u;
+                for (uint32_t b = 0; b < 16u; ++b) {
+                    const uint32_t bit = (base_bit + 3u * i + b) % kBits;
+                    ref = (ref << 1u) | ((tile[bit / 32u] >> (31u - bit % 32u)) & 1u);
+                }
+                const uint32_t got = (i < 4u ? first >> (16u - 3u * i) : last >> (3u * (7u - i))) & 0xFFFFu;
+                if (got != ref) {
+                    std::printf("FAIL 3bit two-word mismatch trial=%u lane=%u i=%u got=0x%04x ref=0x%04x\n",
+                                trial, lane, i, got, ref);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 }
 
 int main() {
@@ -65,6 +108,7 @@ int main() {
                     exl3_fixture::kBits1, exl3_fixture::kExpected1, threads);
     }
     for (uint32_t rate : {4u, 5u, 6u, 7u, 8u, 9u, 10u, 12u, 16u}) ok &= check_rate(rate);
+    ok &= check_3bit_two_word_windows();
     int8_t dummy[1];
     ok &= !shelf::quantization::exl3::exl3_decode_int8(exl3_fixture::kTrellis0, 2, 2, 9, dummy, 1);
     ok &= !shelf::quantization::exl3::exl3_decode_int8(nullptr, 2, 2, 4, dummy, 1);

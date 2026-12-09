@@ -36,7 +36,17 @@ int main(int argc, char** argv) {
     ok &= run_case(1024, 128, 256, 4, 202u);
     // Mid-size batches (17..64 rows) run K-split too: MT = 2, 3 and 4 row tiles, with even / uneven / tail splits.
     ok &= run_case(17, 256, 1024, 4, 11u, 3u);
+    ok &= run_case(17, 384, 640, 3, 21u, 3u);
+    ok &= run_case(24, 384, 640, 3, 22u, 4u);
+    ok &= run_case(31, 384, 640, 3, 23u, 5u);
     ok &= run_case(32, 384, 640, 3, 12u, 5u);
+    ok &= three_bit_mt2_bf16_parity(17408u, 5120u, 3001u);
+    ok &= three_bit_mt2_bf16_parity(5120u, 17408u, 3002u);
+    ok &= three_bit_mt2_bf16_parity(12288u, 5120u, 3003u);
+    ok &= three_bit_mt2_bf16_parity(5120u, 6144u, 3004u);
+    ok &= three_bit_mt2_bf16_parity(6144u, 5120u, 3005u);
+    ok &= three_bit_mt2_bf16_parity(1024u, 5120u, 3006u);
+    ok &= three_bit_mt2_bf16_parity(5120u, 5120u, 3007u);
     ok &= run_case(33, 256, 1024, 4, 13u, 4u);
     ok &= run_case(48, 384, 896, 5, 14u, 7u);
     ok &= run_case(49, 256, 1280, 4, 15u, 5u);

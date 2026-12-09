@@ -356,6 +356,9 @@ INT8 の重み行列は常駐しない。
   実数値は `q * kExl3Int8GridStep`（`4 * 887 * 2^-17`）。タイル内の並びは WMMA の B フラグメント順で、
   ストリーム位置 `t` は行 `k = 8 * (t / 128) + t % 8`、列 `n = (t / 8) % 16`。lane `l` が復号する 8 個
   （`t = 8l..8l+7`）がそのまま iu8 WMMA の B フラグメントになる。CPU 参照は `exl3_decode_int8`。
+  整数 3 bit の `exl3_mul24_gemm_kernel` は、1 wave が 16 行タイルを 1 枚または 2 枚処理するとき（1〜32 行、`MT=1, 2`）、
+  連続する 2 個の 32 bit 語から 8 個の state を取り出す。最後の state の終端も先頭語から 64 bit 以内に収まる。
+  K 分割の末尾に割り当てるグループがない場合は、その分割の有効行にゼロを書き、重みの先読みを省く。
 - 常駐形式: dense 重みの 16x16 タイルはロード時に CPU で `[kt][nt]` から `[nt][kt]`（n-major）へ
   並べ替える（`exl3_tiles_to_nmajor`）。MoE の expert plane は canonical の `[kt][nt]` のまま常駐する。
 

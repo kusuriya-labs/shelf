@@ -114,6 +114,28 @@ bool run_case(uint32_t rows, uint32_t n, uint32_t k, uint32_t bits, uint32_t see
     for (size_t i = 0; i < y.size(); ++i) { float a = 0.0f; for (uint32_t z = 0; z < splits; ++z) a += y_parts[z * y.size() + i]; y[i] = a; }
     HIP_OK(hipMemcpy(out.data(), d_out.p, out.size() * 4, hipMemcpyDeviceToHost));
 
+    const uint32_t groups_per_split = (groups + splits - 1u) / splits;
+    if ((splits - 1u) * groups_per_split >= groups) {
+        const uint32_t active = rows - 1u;
+        const size_t stride = static_cast<size_t>(active) * n;
+        Dev<uint32_t> active_rows(1u);
+        HIP_OK(hipMemcpy(active_rows.p, &active, sizeof(active), hipMemcpyHostToDevice));
+        std::vector<float> expected(y_parts.size(), -12345.0f), got(expected);
+        HIP_OK(hipMemcpy(d_y.p, got.data(), got.size() * sizeof(float), hipMemcpyHostToDevice));
+        for (uint32_t z = 0; z < splits; ++z) {
+            auto dst = expected.begin() + z * stride;
+            if (z * groups_per_split >= groups) std::fill_n(dst, stride, 0.0f);
+            else std::copy_n(y_parts.begin() + z * y.size(), stride, dst);
+        }
+        HIP_OK(shelf::kernel::launch_exl3_mul24_gemm(d_codes.p, d_scales.p, code_stride, scale_stride_bytes,
+            d_trellis.p, bits, d_y.p, rows, n, k, splits, nullptr, active_rows.p, half, mixed ? d_blocks.p : nullptr));
+        HIP_OK(hipMemcpy(got.data(), d_y.p, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+        if (got != expected) {
+            std::printf("FAIL empty K split rows=%u active=%u splits=%u\n", rows, active, splits);
+            return false;
+        }
+    }
+
     // Mirrored float32 reference of each stage.
     size_t code_mismatch = 0;
     double worst_scale = 0.0, max_y_diff = 0.0, max_y_ref = 0.0;

@@ -380,4 +380,54 @@ bool test_fused_rotate_quantize_rowscale(uint32_t rows, uint32_t k, uint32_t see
     return ok;
 }
 
+bool three_bit_mt2_bf16_parity(uint32_t n, uint32_t k, uint32_t seed) {
+    constexpr uint32_t kRefRows = 33u;
+    constexpr uint32_t kBits = 3u;
+    const uint32_t scale_stride = ((k / 128u * 4u) + 15u) & ~15u;
+    const uint32_t splits = shelf::kernel::exl3_mul24_gemm_splits(32u, n, k, 2048u, kBits);
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    std::vector<uint16_t> input(static_cast<size_t>(kRefRows) * k), suh(k), svh(n);
+    for (auto& x : input) x = shelf::f32_to_bf16_rne(dist(rng));
+    for (auto& x : suh) x = (rng() & 1u) ? 0x3c00u : 0xbc00u;
+    for (auto& x : svh) x = (rng() & 1u) ? 0x3c00u : 0xbc00u;
+    std::vector<uint16_t> weights(static_cast<size_t>(n) * k * kBits / 16u);
+    for (auto& x : weights) x = static_cast<uint16_t>(rng());
+    Dev<uint16_t> dx(input.size()), dsuh(k), dsvh(n), dw(weights.size());
+    Dev<int8_t> codes(static_cast<size_t>(kRefRows) * k);
+    Dev<float> scales(static_cast<size_t>(kRefRows) * (scale_stride / 4u));
+    Dev<float> accum(static_cast<size_t>(splits) * kRefRows * n);
+    Dev<uint16_t> out(static_cast<size_t>(kRefRows) * n);
+    HIP_OK(hipMemcpy(dx.p, input.data(), input.size() * 2u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dsuh.p, suh.data(), k * 2u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dsvh.p, svh.data(), n * 2u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dw.p, weights.data(), weights.size() * 2u, hipMemcpyHostToDevice));
+    HIP_OK(shelf::kernel::launch_exl3_mul24_rotate_quantize(
+        reinterpret_cast<const shelf::bf16_t*>(dx.p), k, dsuh.p, codes.p, scales.p,
+        kRefRows, k, k, scale_stride, nullptr));
+    auto run_rows = [&](uint32_t rows, std::vector<uint16_t>& host_out) {
+        HIP_OK(hipMemset(accum.p, 0x55, static_cast<size_t>(splits) * rows * n * sizeof(float)));
+        HIP_OK(hipMemset(out.p, rows == kRefRows ? 0xaa : 0x55, static_cast<size_t>(rows) * n * sizeof(uint16_t)));
+        HIP_OK(shelf::kernel::launch_exl3_mul24_gemm(
+            codes.p, scales.p, k, scale_stride, dw.p, kBits, accum.p, rows, n, k, splits, nullptr));
+        HIP_OK(shelf::kernel::launch_exl3_mul24_rotate_out(
+            accum.p, dsvh.p, out.p, shelf::kernel::Exl3OutputDType::BF16, rows, n, n, splits, nullptr));
+        host_out.resize(static_cast<size_t>(rows) * n);
+        HIP_OK(hipMemcpy(host_out.data(), out.p, host_out.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+        return true;
+    };
+    std::vector<uint16_t> ref;
+    if (!run_rows(kRefRows, ref)) return false;
+    for (uint32_t rows : {8u, 16u, 17u, 24u, 31u, 32u}) {
+        std::vector<uint16_t> got;
+        if (!run_rows(rows, got)) return false;
+        if (std::memcmp(got.data(), ref.data(), got.size() * sizeof(uint16_t)) != 0) {
+            std::printf("FAIL 3bit mt2 bf16 parity n=%u k=%u rows=%u splits=%u\n", n, k, rows, splits);
+            return false;
+        }
+    }
+    std::printf("PASS 3bit mt2 bf16 parity n=%u k=%u splits=%u\n", n, k, splits);
+    return true;
+}
+
 }

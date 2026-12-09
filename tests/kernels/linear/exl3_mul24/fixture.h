@@ -44,6 +44,7 @@ bool test_8a8_rb32_and_super64_gemmd(uint32_t rows, uint32_t n, uint32_t k, uint
 bool test_prefill_producers_exact();
 bool super64_tail_parity();
 bool row_parity(uint32_t bits, uint32_t n = 1024u, uint32_t k = 5120u, uint32_t capacity = 1024u);
+bool three_bit_mt2_bf16_parity(uint32_t n, uint32_t k, uint32_t seed);
 bool mid_row_splits_constant(uint32_t bits, uint32_t n, uint32_t k);
 bool head_row_parity();
 bool rowprepare_deterministic(uint32_t rows, uint32_t k, uint32_t flag_stride);

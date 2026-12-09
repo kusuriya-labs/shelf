@@ -46,7 +46,8 @@ __global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(kHighO
     const uint32_t kWords = 4u * rate_x2;
     const uint32_t kBits = 128u * rate_x2;
     constexpr bool kAlignedWindows = BITS && !Half && (BITS % 4) == 0;
-    constexpr bool kNeedW2 = kAlignedWindows ? ((((BITS + 16u) % 32u) + 7u * BITS + 16u) > 64u) : (Half ? (BITS >= 4) : true);
+    constexpr bool kNeedW2 = kAlignedWindows ? ((((BITS + 16u) % 32u) + 7u * BITS + 16u) > 64u)
+                                             : (Half ? (BITS >= 4) : !(BITS == 3 && MT == 2));
 
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5u;
@@ -162,7 +163,7 @@ __global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(kHighO
                 #pragma unroll
                 for (uint32_t i = 0u; i < 8u; ++i) {
                     uint32_t state;
-                    if constexpr (!Half && BITS == 3 && MT == 1) {
+                    if constexpr (!Half && BITS == 3 && (MT == 1 || MT == 2)) {
                         state = trellis_state_3bit(w0, w1, off, i);
                     } else if constexpr (kAlignedWindows) {
                         constexpr uint32_t off_c = (BITS + 32u - 16u) % 32u;
@@ -227,6 +228,16 @@ __global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(kHighO
     }
 }
 
+__global__ void zero_empty_gemm_splits(float* yprime, uint32_t rows_cap, const uint32_t* active_rows,
+                                       uint32_t n, uint32_t first_empty) {
+    const uint32_t rows = active_rows ? min(rows_cap, *active_rows) : rows_cap;
+    const uint32_t row = blockIdx.x;
+    if (row >= rows) return;
+    const size_t split = first_empty + blockIdx.y;
+    float* dst = yprime + (split * rows + row) * n;
+    for (size_t col = threadIdx.x; col < n; col += blockDim.x) dst[col] = 0.0f;
+}
+
 template <int BITS, bool Half = false>
 hipError_t launch_gemm_bits(
     const int8_t* codes, const float* scales, uint32_t code_stride, uint32_t sstride,
@@ -234,8 +245,16 @@ hipError_t launch_gemm_bits(
     const dim3 block(128);
     // Every row-tile width splits K: the grid is only n / 64 x row blocks, which leaves most of the device idle for
     // the projection shapes of a 27B model. Wider launches (> 64 rows, the prefill fallback) pass splits == 1.
-    const uint32_t sp = splits;
-    const uint32_t gps = (k / kBlock + sp - 1u) / sp;
+    const uint32_t groups = k / kBlock;
+    const uint32_t gps = (groups + splits - 1u) / splits;
+    uint32_t sp = splits;
+    if ((splits - 1u) * gps >= groups) {
+        sp = (groups + gps - 1u) / gps;
+        zero_empty_gemm_splits<<<dim3(rows, splits - sp), 256, 0, stream>>>(
+            yprime, rows, active_rows, n, sp);
+        const hipError_t status = hipGetLastError();
+        if (status != hipSuccess) return status;
+    }
     // One K-split slice per blockIdx.z. The row-tile width follows the row count so a launch decodes the trellis once:
     // 16 rows per WMMA tile, MT tiles per wave.
     constexpr bool high_occ = !Half && BITS == 4;
