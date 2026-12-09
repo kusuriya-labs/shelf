@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import unittest
@@ -26,6 +27,8 @@ class _BaseFakeTokenizer:
     SPECIALS = {
         "<|im_start|>": 248045,
         "<|im_end|>": 248046,
+        "<tool_call>": 248058,
+        "</tool_call>": 248059,
         "<think>": 248068,
         "</think>": 248069,
     }
@@ -62,7 +65,9 @@ class _BaseFakeTokenizer:
                     parts.append(buf.decode("utf-8", errors="replace"))
                     buf.clear()
                 tok = self.INV_SPECIALS[tid]
-                if not (skip_special_tokens and self.strip_special_tags and tok in ("<think>", "</think>")):
+                if not (skip_special_tokens and self.strip_special_tags and tok in (
+                    "<think>", "</think>", "<tool_call>", "</tool_call>", "<|im_end|>"
+                )):
                     parts.append(tok)
             elif 0 <= tid < 256:
                 buf.append(tid)
@@ -269,6 +274,34 @@ class CodecProbeTests(unittest.TestCase):
         self.assertTrue(cap["effort"], cap)
         self.assertEqual(cap["close_token"], 248069)
 
+    def test_qwen4_special_tool_tags_preserved_in_decode_and_split(self):
+        proc = SyntheticQwen4Processor(strip_special_tags=True)
+        tool_text = (
+            "<tool_call>\n<function=grep>\n<parameter=include>\n*.cs\n</parameter>\n"
+            "<parameter=pattern>\n▲|▼\n</parameter>\n</function>\n</tool_call>"
+        )
+        ids = proc.encode("plan") + [248069] + proc.encode("\n\n" + tool_text + "<|im_end|>")
+        self.assertNotIn("<tool_call>", proc.decode(ids, skip_special_tokens=True))
+        decoded = codec.decode_generated(proc, ids)
+        self.assertIn("<tool_call>", decoded)
+        self.assertIn("</tool_call>", decoded)
+        self.assertNotIn("<|im_end|>", decoded)
+        self.assertNotIn("</think>", decoded)
+
+        split = codec.split_generation(proc, ids, thinking=True)
+        self.assertEqual(split.reasoning, "plan")
+        self.assertEqual(split.answer, tool_text)
+
+        parser = codec.new_region_parser(proc, thinking=True)
+        r_parts, a_parts = [], []
+        for token in ids:
+            for delta in parser.feed((token,)):
+                (r_parts if delta.region == codec.REASONING else a_parts).append(delta.text)
+        for delta in parser.finalize():
+            (r_parts if delta.region == codec.REASONING else a_parts).append(delta.text)
+        self.assertEqual("".join(r_parts), split.reasoning)
+        self.assertEqual("".join(a_parts), split.answer)
+
     def test_qwen38_behavior_unchanged(self):
         proc = SyntheticQwen38Processor()
         cap = codec.reasoning_capability(proc)
@@ -382,6 +415,18 @@ class ServerQwen4IntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp_bad.status, 400)
 
 
+def _parse_sse_chunks(raw_text: str) -> list[dict]:
+    chunks = []
+    for line in raw_text.splitlines():
+        if not line.startswith("data: "):
+            continue
+        payload = line[6:].strip()
+        if payload == "[DONE]":
+            break
+        chunks.append(json.loads(payload))
+    return chunks
+
+
 class RealQwen4TokenizerTests(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(
         os.environ.get("SHELF_QWEN4_MODEL_DIR"),
@@ -487,6 +532,163 @@ class RealQwen4TokenizerTests(unittest.IsolatedAsyncioTestCase):
         with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
             par_ids = [p.prompt_ids for p in pool.map(service.prepare, prompt_reqs)]
         self.assertEqual(par_ids, seq_ids)
+
+    @unittest.skipUnless(
+        os.environ.get("SHELF_QWEN4_MODEL_DIR"),
+        "SHELF_QWEN4_MODEL_DIR not set",
+    )
+    async def test_real_qwen4_tool_calls_streaming_and_non_streaming(self):
+        model_path = Path(os.environ["SHELF_QWEN4_MODEL_DIR"])
+        processor = codec.load_processor(str(model_path))
+        cap = codec.reasoning_capability(processor)
+        accepted = codec.accepted_reasoning_efforts(processor)
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "grep",
+                    "description": "Search files",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "include": {"type": "string"},
+                            "pattern": {"type": "string"},
+                        },
+                        "required": ["pattern"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "skill",
+                    "description": "Load skill",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"id": {"type": "string"}},
+                        "required": ["id"],
+                    },
+                },
+            },
+        ]
+        multi_tool = (
+            "\n\n<tool_call>\n<function=grep>\n<parameter=include>\n*.cs\n</parameter>\n"
+            "<parameter=pattern>\n▲|▼\n</parameter>\n</function>\n</tool_call>\n\n"
+            "<tool_call>\n<function=grep>\n<parameter=include>\n*.xaml\n</parameter>\n"
+            "<parameter=pattern>\n在高\n</parameter>\n</function>\n</tool_call>"
+        )
+        gen_multi = (
+            processor.encode("まず検索する。", add_special_tokens=False)
+            + [cap["close_token"]]
+            + processor.encode(multi_tool, add_special_tokens=False)
+        )
+        compute = _StubCompute(gen_multi)
+        service = ChatService(
+            processor=processor,
+            compute=compute,
+            model_name="shelf",
+            max_seq_len=4096,
+            reasoning_close_token=cap["close_token"],
+            supports_reasoning=True,
+            supported_reasoning_efforts=accepted,
+        )
+        expected_multi = [
+            ("grep", {"include": "*.cs", "pattern": "▲|▼"}),
+            ("grep", {"include": "*.xaml", "pattern": "在高"}),
+        ]
+
+        async with TestClient(TestServer(create_app(service, compute))) as client:
+            base_req = {
+                "model": "shelf",
+                "messages": [{"role": "user", "content": "検索して"}],
+                "tools": tools,
+                "max_tokens": 128,
+            }
+            resp = await client.post("/v1/chat/completions", json=base_req)
+            self.assertEqual(resp.status, 200, await resp.text())
+            body = await resp.json()
+            choice = body["choices"][0]
+            self.assertEqual(choice["finish_reason"], "tool_calls")
+            self.assertIsNone(choice["message"]["content"])
+            self.assertEqual(choice["message"]["reasoning_content"], "まず検索する。")
+            self.assertEqual(
+                [(c["function"]["name"], json.loads(c["function"]["arguments"]))
+                 for c in choice["message"]["tool_calls"]],
+                expected_multi,
+            )
+
+            resp_s = await client.post("/v1/chat/completions", json={**base_req, "stream": True})
+            self.assertEqual(resp_s.status, 200)
+            chunks = _parse_sse_chunks(await resp_s.text())
+            stream_content = []
+            stream_reasoning = []
+            stream_calls: dict[int, dict] = {}
+            finish_reason = None
+            for chunk in chunks:
+                ch = chunk["choices"][0]
+                delta = ch.get("delta") or {}
+                if delta.get("content"):
+                    stream_content.append(delta["content"])
+                if delta.get("reasoning_content"):
+                    stream_reasoning.append(delta["reasoning_content"])
+                for tc in delta.get("tool_calls") or []:
+                    idx = tc["index"]
+                    entry = stream_calls.setdefault(idx, {"name": "", "arguments": ""})
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        entry["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        entry["arguments"] += fn["arguments"]
+                if ch.get("finish_reason") is not None:
+                    finish_reason = ch["finish_reason"]
+            self.assertEqual(finish_reason, "tool_calls")
+            self.assertEqual("".join(stream_content).strip(), "")
+            self.assertEqual("".join(stream_reasoning), "まず検索する。")
+            self.assertEqual(
+                [(stream_calls[i]["name"], json.loads(stream_calls[i]["arguments"]))
+                 for i in sorted(stream_calls)],
+                expected_multi,
+            )
+
+            forced_tail = "<parameter=id>\nopencode\n</parameter>\n</function>\n</tool_call>"
+            compute.generated_ids = processor.encode(forced_tail, add_special_tokens=False)
+            forced_req = {
+                **base_req,
+                "tool_choice": {"type": "function", "function": {"name": "skill"}},
+            }
+            resp_f = await client.post("/v1/chat/completions", json=forced_req)
+            self.assertEqual(resp_f.status, 200, await resp_f.text())
+            f_choice = (await resp_f.json())["choices"][0]
+            self.assertEqual(f_choice["finish_reason"], "tool_calls")
+            self.assertEqual(
+                [(c["function"]["name"], json.loads(c["function"]["arguments"]))
+                 for c in f_choice["message"]["tool_calls"]],
+                [("skill", {"id": "opencode"})],
+            )
+
+            compute.generated_ids = gen_multi
+            resp_r = await client.post(
+                "/v1/responses",
+                json={
+                    "model": "shelf",
+                    "input": "検索して",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "grep",
+                            "description": "Search files",
+                            "parameters": tools[0]["function"]["parameters"],
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(resp_r.status, 200, await resp_r.text())
+            r_body = await resp_r.json()
+            fn_items = [item for item in r_body["output"] if item.get("type") == "function_call"]
+            self.assertEqual(
+                [(item["name"], json.loads(item["arguments"])) for item in fn_items],
+                expected_multi,
+            )
 
 
 if __name__ == "__main__":

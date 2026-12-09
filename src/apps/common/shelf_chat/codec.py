@@ -235,6 +235,51 @@ def supports_parallel_prepare(tok):
     return False
 
 
+def _single_tag_id(tok, tag: str) -> Optional[int]:
+    convert = getattr(tok, "convert_tokens_to_ids", None)
+    if callable(convert):
+        try:
+            tid = convert(tag)
+            unk = getattr(tok, "unk_token_id", None)
+            if isinstance(tid, int) and tid >= 0 and tid != unk:
+                return int(tid)
+        except Exception:
+            pass
+    encode = getattr(tok, "encode", None)
+    if callable(encode):
+        try:
+            ids = _flatten_ids(encode(tag, add_special_tokens=False))
+            if len(ids) == 1:
+                return int(ids[0])
+        except Exception:
+            pass
+    return None
+
+
+def _stripped_tool_tag_ids(processor) -> dict[int, str]:
+    cached = getattr(processor, "_shelf_stripped_tool_tag_ids", None)
+    if cached is not None:
+        return cached
+    tok = _tokenizer(processor)
+    stripped: dict[int, str] = {}
+    for tag in (_TOOL_OPEN, _TOOL_CLOSE):
+        tid = _single_tag_id(tok, tag)
+        if tid is None:
+            continue
+        try:
+            skipped = processor.decode([tid], skip_special_tokens=True)
+            raw = _decode_raw(processor, [tid])
+        except Exception:
+            continue
+        if skipped != tag and raw == tag:
+            stripped[tid] = tag
+    try:
+        processor._shelf_stripped_tool_tag_ids = stripped
+    except Exception:
+        pass
+    return stripped
+
+
 def _stream_token_bytes(tok):
     family = _tokenizer_family(tok)
     if family is None or tok.clean_up_tokenization_spaces:
@@ -246,6 +291,10 @@ def _stream_token_bytes(tok):
             return None
     elif not _original_method(tok, "decode", base, "PreTrainedTokenizerBase.decode"):
         return None
+    tool_tag_bytes = {
+        token: tag.encode("utf-8")
+        for token, tag in _stripped_tool_tag_ids(tok).items()
+    }
     if family == "fast":
         from tokenizers.decoders import ByteLevel
         from transformers.convert_slow_tokenizer import bytes_to_unicode
@@ -258,6 +307,9 @@ def _stream_token_bytes(tok):
         byte_map = {char: value for value, char in bytes_to_unicode().items()}
 
         def token_bytes(token):
+            raw = tool_tag_bytes.get(token)
+            if raw is not None:
+                return raw
             piece = backend.id_to_token(token) if token not in special else None
             if piece is None:
                 return b""
@@ -276,6 +328,9 @@ def _stream_token_bytes(tok):
     special = set(tok.all_special_ids)
 
     def token_bytes(token):
+        raw = tool_tag_bytes.get(token)
+        if raw is not None:
+            return raw
         if token in special:
             return b""
         piece = tok.convert_ids_to_tokens(token)
@@ -289,7 +344,23 @@ def _stream_token_bytes(tok):
 
 def decode_generated(processor, generated_ids: Iterable[int]) -> str:
     """Decode generated token IDs exactly like the Shelf CLI does."""
-    return processor.decode(list(generated_ids), skip_special_tokens=True)
+    ids = list(generated_ids)
+    stripped = _stripped_tool_tag_ids(processor)
+    if not stripped or not any(token in stripped for token in ids):
+        return processor.decode(ids, skip_special_tokens=True)
+    parts: list[str] = []
+    start = 0
+    for index, token in enumerate(ids):
+        tag = stripped.get(token)
+        if tag is None:
+            continue
+        if index > start:
+            parts.append(processor.decode(ids[start:index], skip_special_tokens=True))
+        parts.append(tag)
+        start = index + 1
+    if start < len(ids):
+        parts.append(processor.decode(ids[start:], skip_special_tokens=True))
+    return "".join(parts)
 
 
 def _decode_raw(processor, generated_ids: Iterable[int]) -> str:
