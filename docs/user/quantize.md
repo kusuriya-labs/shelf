@@ -2,7 +2,7 @@
 
 `tools/quantize/shelf_quantize.py` は BF16 checkpoint を Shelf の **EXL3-INT8（mul24）** 形式に変換し、出力を自動検査する。元の checkpoint は変更しない。出力先と作業領域には十分な空き容量を用意する。
 
-公開済みの EXL3-INT8（mul24）checkpoint（例: [kusuriya-labs/Qwen3.8-27B-EXL3-INT8-3.05bpw](https://huggingface.co/kusuriya-labs/Qwen3.8-27B-EXL3-INT8-3.05bpw)）を利用する場合は、ダウンロードしたディレクトリをそのまま `--model-dir` へ渡せる。
+公開済みの EXL3-INT8（mul24）checkpoint（例: [kusuriya-labs/Qwen3.8-27B-EXL3-INT8 (`--revision 3.05bpw`)](https://huggingface.co/kusuriya-labs/Qwen3.8-27B-EXL3-INT8/tree/3.05bpw)）を利用する場合は、ダウンロードしたディレクトリをそのまま `--model-dir` へ渡せる。
 
 ## 形式契約（EXL3-INT8 mul24 と Ngram4 / Ngram5 / Ngram6 / Ngram8）
 

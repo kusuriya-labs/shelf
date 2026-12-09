@@ -9,7 +9,7 @@ Shelf は AMD RDNA4 GPU（`gfx1201`）向けの推論ランタイムである。
    - ROCm 10 以降（ROCm 10.2 等）の hipBLASLt / `libstdc++` ABI の注意点も [build.md](build.md#rocm-バージョンごとの注意とトラブルシュート) に記載している。
 2. **モデルの入手または量子化変換** — [quantize.md](quantize.md)
    - BF16・HF FP8・Quark MXFP4 に加え、Shelf の **EXL3-INT8（mul24、`0x00DCD12D`）** および事前量子化 **`Int8W32`（`embed_tokens` / DFlash2 `candidate_selector` codebook / Qwen4-35B-A3B HyperConnection / Inkling-2 `attn.gate_attn`・`controllers`）** checkpoint をそのまま読み込める。
-   - 公開済み EXL3-INT8 モデル（例: [Qwen3.8-27B-EXL3-INT8-3.05bpw](https://huggingface.co/kusuriya-labs/Qwen3.8-27B-EXL3-INT8-3.05bpw)）を使うか、`tools/quantize/shelf_quantize.py`（ROCm / CUDA C++ 対応）で BF16 checkpoint から変換する。N-gram table を持つモデルでは `--ngram ngram4` / `ngram5` / `ngram6` / `ngram8` も指定できる。
+   - 公開済み EXL3-INT8 モデル（例: [Qwen3.8-27B-EXL3-INT8 (`--revision 3.05bpw`)](https://huggingface.co/kusuriya-labs/Qwen3.8-27B-EXL3-INT8/tree/3.05bpw)）を使うか、`tools/quantize/shelf_quantize.py`（ROCm / CUDA C++ 対応）で BF16 checkpoint から変換する。N-gram table を持つモデルでは `--ngram ngram4` / `ngram5` / `ngram6` / `ngram8` も指定できる。
 3. **メモリ設定の確認** — 下節「対応ハードウェアとメモリ見積もり」および [recipes/qwen3.8-27b-128k-16gib.md](recipes/qwen3.8-27b-128k-16gib.md)
    - GPU の VRAM 容量（16 GiB / 32 GiB / マルチ GPU）に応じて `--arena-gib`、`--kv-cache-dtype`、`--prefill-chunk`、`--max-seq-len` を決める。
 4. **推論の起動** — [compute.md](compute.md) / [server.md](server.md) / [multi-gpu.md](multi-gpu.md)

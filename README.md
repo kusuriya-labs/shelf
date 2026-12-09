@@ -41,11 +41,12 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build --parallel
 ```
 
-モデル取得（[本体 4bpw](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8-4bpw) + [PLE-Ngram4](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-PLE-Ngram4)）
+モデル取得（[Qwen4-35B-A3B-EXL3-INT8](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8): `--revision 4bpw` 本体 + PLE-Ngram [`ple-ngram4`（既定）/ `ple-ngram6` / `ple-ngram8`]）
 ```bash
 MODEL_DIR=models/Qwen4-35B-A3B-EXL3-INT8-4bpw
-hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8-4bpw --local-dir "$MODEL_DIR"
-hf download kusuriya-labs/Qwen4-35B-A3B-PLE-Ngram4 \
+hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8 --revision 4bpw --local-dir "$MODEL_DIR"
+# PLE-Ngram テーブルは既定の ple-ngram4 のほか、ple-ngram6 / ple-ngram8 も選択可能
+hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8 --revision ple-ngram4 \
     --include 'ngram_manifest.json' --include 'table_*.safetensors' \
     --local-dir "$MODEL_DIR"
 ```
@@ -99,13 +100,17 @@ hf download kusuriya-labs/Qwen4-35B-A3B-PLE-Ngram4 \
 
 ## 対応モデル・量子化済みモデル配布
 
-量子化済みチェックポイント（EXL3-INT8・PLE/Engram Ngram4・DFlash2 / DFly2 ドラフター）は Hugging Face で公開しています。
+量子化済みチェックポイント（EXL3-INT8・PLE/Engram Ngram・DFlash2 / DFly2 ドラフター）は Hugging Face の統合リポジトリ（`--revision` ブランチで量子化・テーブル種別を指定）で公開しています。
 
 - **Hugging Face**: [https://huggingface.co/kusuriya-labs](https://huggingface.co/kusuriya-labs)
+  - [Qwen4-35B-A3B-EXL3-INT8](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8): `--revision 4bpw`, `ple-ngram4`（既定） / `ple-ngram6` / `ple-ngram8`
+  - [Qwen3.8-Flash-Next-EXL3-INT8](https://huggingface.co/kusuriya-labs/Qwen3.8-Flash-Next-EXL3-INT8): `--revision 4bpw`, `3.05bpw`, `ple-ngram4`
+  - [Hy4-flash-EXL3-INT8](https://huggingface.co/kusuriya-labs/Hy4-flash-EXL3-INT8): `--revision 4bpw`, `3.5bpw`, `engram-ngram4`（`--engram-dir` 用）, `dfly-4bpw`（`--dfly-dir` 用）
+  - [Qwen3.8-27B-EXL3-INT8](https://huggingface.co/kusuriya-labs/Qwen3.8-27B-EXL3-INT8): `--revision 4bpw`, `3.05bpw`, `dflash2-4bpw`, `dflash2-fp8`
 
 | モデル系統 | 主な対応モデル | 主な対応機能 |
 |---|---|---|
-| **Qwen4** | `Qwen4-35B-A3B` | EXL3-INT8・PLE-Ngram4・MTP / DFlash2 / Online N-gram・1× / 2× GPU (EP / TP) |
+| **Qwen4** | `Qwen4-35B-A3B` | EXL3-INT8・PLE-Ngram4 / 6 / 8・MTP / DFlash2 / Online N-gram・1× / 2× GPU (EP / TP) |
 | **Qwen3.8-Flash-Next** | `Qwen3.8-Flash-Next` | EXL3-INT8 / MXFP4・PLE-Ngram4・MTP・4× GPU (EP / TP / PP) |
 | **Hy4-Flash** | `Hy4-flash` | EXL3-INT8・Engram-Ngram4・DFly2・4× GPU (TP=4 / TP=2×EP=2) |
 | **Qwen3.8 / 3.6 / 3.5** | `Qwen3.8-27B`, `Qwen3.6-35B-A3B` 等 | EXL3-INT8 / MXFP4・DFlash2 / MTP・PP / TP |

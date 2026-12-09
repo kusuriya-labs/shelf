@@ -31,7 +31,7 @@ GPU を、PP → EP → TP の順で指定する。
 
 ```bash
 ./build/shelf-server \
-    --model-dir models/kusuriya-labs/Qwen3.8-Flash-Next-EXL3-INT8-3.05bpw \
+    --model-dir models/Qwen3.8-Flash-Next-EXL3-INT8-3.05bpw \
     --pipeline-parallel 2 --expert-parallel 2 --tensor-parallel 1 \
     --device 0,1,2,3 \
     --prefix-cache 0 --port 8123
