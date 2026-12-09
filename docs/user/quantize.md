@@ -4,7 +4,7 @@
 
 公開済みの EXL3-INT8（mul24）checkpoint（例: [kusuriya-labs/Qwen3.8-27B-EXL3-INT8-3.05bpw](https://huggingface.co/kusuriya-labs/Qwen3.8-27B-EXL3-INT8-3.05bpw)）を利用する場合は、ダウンロードしたディレクトリをそのまま `--model-dir` へ渡せる。
 
-## 形式契約（EXL3-INT8 mul24 と Ngram4 / Ngram5）
+## 形式契約（EXL3-INT8 mul24 と Ngram4 / Ngram5 / Ngram6 / Ngram8）
 
 Shelf の EXL3-INT8 ランタイムおよび `tools/quantize/validate_exl3.py` が受理する形式は次のとおりである。
 
@@ -13,7 +13,7 @@ Shelf の EXL3-INT8 ランタイムおよび `tools/quantize/validate_exl3.py` �
 - **非対応・拒否される形式**:
   - `.s0` tensor を含む checkpoint は使用できない（検証・ロードとも拒否）。
   - 旧 int8grid 形式、`.mcg` codebook、`0x00DCD12D`（mul24）以外の multiplier、および旧 `exl3_ngram_trellis`（`ngram_embedding.safetensors`）は拒否される。
-- **N-gram table（`Ngram4` / `Ngram5`）**: PLE / N-gram 埋め込みテーブルを持つ対応モデル（Qwen3.8-Flash-Next、Qwen4-35B-A3B / `Qwen4MoeForConditionalGeneration`、Hy4-Flash 等）では、bundle root に `ngram_manifest.json`（`format: "ngram-q"`, `profile: "ngram4" | "ngram5" | "mixed"`）と対応 safetensors shard を同梱できる。仕様の正本は [../developer/ngram_quantization.md](../developer/ngram_quantization.md)。
+- **N-gram table（`Ngram4` / `Ngram5` / `Ngram6` / `Ngram8`）**: PLE / N-gram 埋め込みテーブルを持つ対応モデル（Qwen3.8-Flash-Next、Qwen4-35B-A3B / `Qwen4MoeForConditionalGeneration`）では、bundle root に `ngram_manifest.json`（`format: "ngram-q"`, `profile: "ngram4" | "ngram5" | "mixed" | "ngram6" | "ngram8"`）と対応 safetensors shard を同梱できる。仕様の正本は [../developer/ngram_quantization.md](../developer/ngram_quantization.md)。
 
 ## 準備
 
@@ -162,11 +162,11 @@ python tools/quantize/inkling2_quantize.py --model /path/to/Inkling-2-Mini \
 
 出力は Q/K/V/O とインターリーブ済み expert `w13`・`w2` が 4 bpw、`unembed` が 6 bpw で、既定では `attn.gate_attn` と `controllers`（`down`/`gain`/`forget`）を `int8_w32_fp16_g32` へ事前量子化する（従来の BF16 を維持する場合は `--aux-quant bf16` を指定する）。`hf_quant_config.json` は入力のパラメーター名と論理形状を検査するため保持する。実行形式は `config.json` と各射影の `mul1` マーカーおよび `quantization_config.json` の `tensor_storage` で判定する。
 
-### Ngram4 / Ngram5（PLE）の正規フロー
+### Ngram4 / Ngram5 / Ngram6 / Ngram8（PLE）の正規フロー
 
 Shelf は PLE / N-gram 埋め込みテーブルの正規形式として **`ngram-q`**（`ngram_manifest.json` + `table_*.safetensors`）のみを受理する。旧形式 `exl3_ngram_trellis`（`ngram_embedding.safetensors`）は `convert_model.py` でも既定で無効化されており生成されない。
 
-PLE / N-gram table を持つ対応 checkpoint（Qwen3.8-Flash-Next、Qwen4-35B-A3B / `ple_head_dim=128`、Hy4-Flash 等）では、変換コマンドに `--ngram ngram4` または `--ngram ngram5` を追加すると、table も `ngram_quantize.py` で量子化して同じ出力に含めて検査する（`config.json` の `ple_embed_dim` から `ple_head_dim` を自動判定する。N-gram の対象 tensor がない checkpoint には指定しない）。事前に C 共有ライブラリをビルドしておく。
+PLE / N-gram table を持つ対応 checkpoint（Qwen3.8-Flash-Next、Qwen4-35B-A3B / `ple_head_dim=128`）では、変換コマンドに `--ngram ngram4` / `ngram5` / `ngram6` / `ngram8` を追加すると、table も `ngram_quantize.py` で量子化して同じ出力に含めて検査する（`config.json` の `ple_embed_dim` から `ple_head_dim` を自動判定する。N-gram の対象 tensor がない checkpoint には指定しない）。事前に C 共有ライブラリをビルドしておく。Hy4 の Engram はオフラインでこの形式へ変換できる。Hy4-flash の推論には専用の FP8 Engram 表が必要である。
 
 ```bash
 cmake --build build --target shelf_ngram_quant_c

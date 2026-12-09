@@ -169,8 +169,29 @@ def source_rows(src, segments, start, count):
         raise ValueError('行範囲が不正です')
     return result
 
+def profile_codec(profile):
+    if profile == 'ngram6':
+        return 'int6-w32-f16'
+    if profile == 'ngram8':
+        return 'int8-row-f16'
+    return 'lloyd-row-f16'
+
+
+def default_bits_for_profile(profile):
+    if profile == 'ngram5':
+        return 5
+    if profile == 'ngram6':
+        return 6
+    if profile == 'ngram8':
+        return 8
+    return 4
+
+
 def convert(args, lib):
     overall_start = time.perf_counter()
+    source_model = args.source_model if args.source_model is not None else (args.input.name or args.input.resolve().name)
+    if not source_model:
+        raise ValueError('source_model には空でないモデル名を指定してください')
     src = sources(args.input)
     specs = json.loads(args.tensor_spec.read_text()) if args.tensor_spec else []
     if not specs:
@@ -181,6 +202,8 @@ def convert(args, lib):
     if args.output.exists() and any(args.output.iterdir()):
         raise ValueError('出力ディレクトリは空にしてください')
     args.output.mkdir(parents=True, exist_ok=True)
+    codec = profile_codec(args.profile)
+    default_bits = default_bits_for_profile(args.profile)
     tables = []
     for i, spec in enumerate(specs):
         start = time.perf_counter()
@@ -196,8 +219,11 @@ def convert(args, lib):
         rows = min(rows, args.max_rows) if args.max_rows else rows
         if rows <= 0 or dim <= 0:
             raise ValueError(f'不正な tensor 範囲: {name}')
-        bits = bits_map.get(name, spec.get('bits', 4 if args.profile != 'ngram5' else 5))
-        if bits not in (4, 5) or (args.profile != 'mixed' and bits != (4 if args.profile == 'ngram4' else 5)):
+        bits = bits_map.get(name, spec.get('bits', default_bits))
+        if args.profile == 'mixed':
+            if bits not in (4, 5):
+                raise ValueError(f'不正な bit 幅: {name}')
+        elif bits != default_bits:
             raise ValueError(f'不正な bit 幅: {name}')
         count = min(rows, args.sample_rows)
         indexes = np.linspace(0, rows - 1, count, dtype=np.int64)
@@ -205,13 +231,36 @@ def convert(args, lib):
         for j, index in enumerate(indexes):
             sample_raw[j] = source_rows(src, segments, int(index), 1)[0]
         sample = (sample_raw.astype(np.uint32) << 16).view(np.float32)
-        book = np.empty(1 << bits, dtype='<u2')
-        call(lib.shelf_ngram_train_codebook_f32, ptr(sample), sample.size, bits, ptr(book))
         key = f'table_{i:04d}'
         shard = f'{key}.safetensors'
         width = (dim * bits + 7) // 8
-        csize, ssize, bsize = rows * width, rows * 2, book.nbytes
-        header = {key + '.codes': {'dtype': 'U8', 'shape': [rows, width], 'data_offsets': [0, csize]}, key + '.scale': {'dtype': 'F16', 'shape': [rows], 'data_offsets': [csize, csize + ssize]}, key + '.codebook': {'dtype': 'F16', 'shape': [1 << bits], 'data_offsets': [csize + ssize, csize + ssize + bsize]}}
+        if codec == 'lloyd-row-f16':
+            book = np.empty(1 << bits, dtype='<u2')
+            call(lib.shelf_ngram_train_codebook_f32, ptr(sample), sample.size, bits, ptr(book))
+            csize, ssize, bsize = rows * width, rows * 2, book.nbytes
+            header = {
+                key + '.codes': {'dtype': 'U8', 'shape': [rows, width], 'data_offsets': [0, csize]},
+                key + '.scale': {'dtype': 'F16', 'shape': [rows], 'data_offsets': [csize, csize + ssize]},
+                key + '.codebook': {'dtype': 'F16', 'shape': [1 << bits], 'data_offsets': [csize + ssize, csize + ssize + bsize]},
+            }
+            codes_dtype, scale_shape = 'u1', (rows,)
+        elif codec == 'int6-w32-f16':
+            book = None
+            groups = (dim + 31) // 32
+            csize, ssize, bsize = rows * width, rows * groups * 2, 0
+            header = {
+                key + '.codes': {'dtype': 'U8', 'shape': [rows, width], 'data_offsets': [0, csize]},
+                key + '.scale': {'dtype': 'F16', 'shape': [rows, groups], 'data_offsets': [csize, csize + ssize]},
+            }
+            codes_dtype, scale_shape = 'u1', (rows, groups)
+        else:
+            book = None
+            csize, ssize, bsize = rows * width, rows * 2, 0
+            header = {
+                key + '.codes': {'dtype': 'I8', 'shape': [rows, width], 'data_offsets': [0, csize]},
+                key + '.scale': {'dtype': 'F16', 'shape': [rows], 'data_offsets': [csize, csize + ssize]},
+            }
+            codes_dtype, scale_shape = 'i1', (rows,)
         raw = json.dumps(header, separators=(',', ':')).encode()
         raw += b' ' * (-len(raw) % 8)
         target = args.output / shard
@@ -220,26 +269,42 @@ def convert(args, lib):
             f.write(raw)
             f.truncate(8 + len(raw) + csize + ssize + bsize)
         base = 8 + len(raw)
-        codes = np.memmap(target, dtype='u1', mode='r+', offset=base, shape=(rows, width))
-        scales = np.memmap(target, dtype='<u2', mode='r+', offset=base + csize, shape=(rows,))
-        cbout = np.memmap(target, dtype='<u2', mode='r+', offset=base + csize + ssize, shape=book.shape)
-        cbout[:] = book
+        codes = np.memmap(target, dtype=codes_dtype, mode='r+', offset=base, shape=(rows, width))
+        scales = np.memmap(target, dtype='<u2', mode='r+', offset=base + csize, shape=scale_shape)
+        book_ptr = None
+        cbout = None
+        if book is not None:
+            cbout = np.memmap(target, dtype='<u2', mode='r+', offset=base + csize + ssize, shape=book.shape)
+            cbout[:] = book
+            book_ptr = ptr(book)
         for pos in range(0, rows, args.chunk_rows):
             stop = min(pos + args.chunk_rows, rows)
-            chunk = source_rows(src, segments, pos, stop-pos)
-            call(lib.shelf_ngram_quantize_rows_bf16, ptr(chunk), stop-pos, dim, bits, ptr(book), ptr(codes[pos:stop]), ptr(scales[pos:stop]), args.threads)
-        codes.flush(); scales.flush(); cbout.flush()
-        sample_codes = np.ascontiguousarray(codes[indexes]); sample_scales = np.ascontiguousarray(scales[indexes])
+            chunk = source_rows(src, segments, pos, stop - pos)
+            target_scales = scales[pos:stop]
+            aligned_scales = np.require(target_scales, requirements=['A', 'C'])
+            call(lib.shelf_ngram_quantize_rows_bf16, ptr(chunk), stop - pos, dim, bits, book_ptr, ptr(codes[pos:stop]), ptr(aligned_scales), args.threads)
+            if aligned_scales is not target_scales:
+                target_scales[:] = aligned_scales
+        codes.flush()
+        scales.flush()
+        if cbout is not None:
+            cbout.flush()
+        sample_codes = np.ascontiguousarray(codes[indexes])
+        sample_scales = np.ascontiguousarray(scales[indexes])
         decoded = np.empty(sample.shape, dtype=np.float32)
-        call(lib.shelf_ngram_decode_rows_f32, ptr(sample_codes), ptr(sample_scales), ptr(book), count, dim, bits, ptr(decoded))
+        call(lib.shelf_ngram_decode_rows_f32, ptr(sample_codes), ptr(sample_scales), book_ptr, count, dim, bits, ptr(decoded))
         norm = np.linalg.norm(sample.astype(np.float64))
         rel = np.linalg.norm((sample - decoded).astype(np.float64)) / norm if norm else 0.0
         elapsed = time.perf_counter() - start
-        table = {'id': key, 'name': name, 'layer': spec.get('layer', 0), 'ngram_order': spec.get('ngram_order', 1), 'head': spec.get('head', 0), 'rows': rows, 'dim': dim, 'bits': bits, 'shard': shard, 'codes_tensor': key+'.codes', 'scale_tensor': key+'.scale', 'codebook_tensor': key+'.codebook'}
+        table = {'id': key, 'name': name, 'layer': spec.get('layer', 0), 'ngram_order': spec.get('ngram_order', 1), 'head': spec.get('head', 0), 'rows': rows, 'dim': dim, 'bits': bits, 'shard': shard, 'codes_tensor': key + '.codes', 'scale_tensor': key + '.scale'}
+        if codec == 'lloyd-row-f16':
+            table['codebook_tensor'] = key + '.codebook'
+        elif codec == 'int6-w32-f16':
+            table['group_size'] = 32
         tables.append(table)
         print(f'{name}: rows={rows} dim={dim} bits={bits} theoretical_bytes={csize+ssize+bsize} file_bytes={target.stat().st_size} seconds={elapsed:.3f} rows/s={rows/elapsed:.1f} relative_l2={rel:.6f}', flush=True)
         del codes, scales, cbout
-    manifest = {'format': 'ngram-q', 'version': 1, 'profile': args.profile, 'codec': 'lloyd-row-f16', 'source_model': args.input.name, 'tables': tables}
+    manifest = {'format': 'ngram-q', 'version': 1, 'profile': args.profile, 'codec': codec, 'source_model': source_model, 'tables': tables}
     (args.output / 'ngram_manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     verify(lib, args.output)
     elapsed = time.perf_counter() - overall_start
@@ -252,9 +317,10 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     c = sub.add_parser('convert')
     c.add_argument('input', type=Path); c.add_argument('output', type=Path)
+    c.add_argument('--source-model', help='manifest に記録する元モデル名（既定は入力ディレクトリ名）')
     c.add_argument('--tensor-spec', type=Path)
     c.add_argument('--model-family', choices=['auto', 'hy4', 'qwen4exp'], default='auto')
-    c.add_argument('--profile', choices=['ngram4', 'ngram5', 'mixed'], default='ngram4')
+    c.add_argument('--profile', choices=['ngram4', 'ngram5', 'mixed', 'ngram6', 'ngram8'], default='ngram4')
     c.add_argument('--bits-map', type=Path)
     c.add_argument('--threads', type=int, default=os.cpu_count() or 1)
     c.add_argument('--sample-rows', type=int, default=1024)

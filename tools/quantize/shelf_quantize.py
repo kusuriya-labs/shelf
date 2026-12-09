@@ -301,7 +301,7 @@ def main():
     heat = c.add_mutually_exclusive_group()
     heat.add_argument('--heat-alloc', action='store_true', help='校正コーパスのルーティング回数で expert に配分')
     heat.add_argument('--expert-heat', type=Path, help='expert の完全名から頻度を引く JSON ファイル')
-    c.add_argument('--ngram', choices=['none', 'ngram4', 'ngram5'], default='none')
+    c.add_argument('--ngram', choices=['none', 'ngram4', 'ngram5', 'ngram6', 'ngram8'], default='none')
     c.add_argument('--ngram-model-family', choices=['auto', 'hy4', 'qwen4exp'], default='auto')
     c.add_argument('--threads', type=int, default=8)
     c.add_argument('--seed', type=int, default=0)

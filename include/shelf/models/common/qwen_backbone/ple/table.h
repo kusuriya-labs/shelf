@@ -167,6 +167,7 @@ private:
         std::vector<std::uint16_t> codebook;
         std::size_t rows = 0;
         std::size_t width = 0;
+        std::size_t scale_bytes = 0;
         std::size_t interleaved_stride = 0;
         unsigned bits = 0;
     };

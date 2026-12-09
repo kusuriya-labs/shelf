@@ -22,8 +22,22 @@ struct PleGatherNgramHead {
     uint32_t row_bytes = 0u;
     uint32_t interleaved_stride = 0u;
     uint32_t bits = 0u;
+    uint32_t scale_bytes = 0u;
     float codebook[kPleGatherMaxCodebook]{};
 };
+
+inline constexpr uint32_t ple_gather_ngram_row_bytes(uint32_t row_width, uint32_t bits) noexcept {
+    return static_cast<uint32_t>((static_cast<uint64_t>(row_width) * bits + 7u) / 8u);
+}
+
+inline constexpr uint32_t ple_gather_ngram_scale_bytes(uint32_t row_width, uint32_t bits) noexcept {
+    return bits == 6u ? ((row_width / 32u + (row_width % 32u != 0u)) * 2u) : 2u;
+}
+
+inline constexpr uint32_t ple_gather_ngram_interleaved_stride(uint32_t row_width, uint32_t bits) noexcept {
+    return ple_gather_ngram_row_bytes(row_width, bits) +
+           ple_gather_ngram_scale_bytes(row_width, bits);
+}
 
 struct PleGatherArgs {
     PleGatherFormat format = PleGatherFormat::Ngram;

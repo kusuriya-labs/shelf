@@ -31,10 +31,27 @@ __device__ __forceinline__ uint16_t load_u16_unaligned(const uint8_t* p) {
     return v;
 }
 
+__device__ __forceinline__ uint32_t load_u32_unaligned(const uint8_t* p) {
+    uint32_t v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
 __device__ __forceinline__ uint4 load_u32x4_unaligned(const uint8_t* p) {
     uint4 v;
     __builtin_memcpy(&v, p, sizeof(v));
     return v;
+}
+
+__device__ __forceinline__ uint32_t extract_u6_dev(const uint8_t* cp, uint32_t j) {
+    const uint64_t pos = static_cast<uint64_t>(j) * 6u;
+    const uint64_t byte_idx = pos >> 3u;
+    const uint32_t bit_off = pos & 7u;
+    uint32_t v = static_cast<uint32_t>(cp[byte_idx]) >> bit_off;
+    if (bit_off > 2u) {
+        v |= static_cast<uint32_t>(cp[byte_idx + 1u]) << (8u - bit_off);
+    }
+    return v & 63u;
 }
 
 __device__ __forceinline__ float e4m3_decode_f32_dev(uint8_t x) {
@@ -180,16 +197,49 @@ __global__ __launch_bounds__(kBlockThreads) void ple_gather_ngram_general_kernel
         return;
     }
 
+    const uint32_t scale_bytes =
+        hd.scale_bytes != 0u ? hd.scale_bytes
+                             : ple_gather_ngram_scale_bytes(row_width, hd.bits);
     const uint8_t* cp =
         hd.codes + r * (has_interleaved ? hd.interleaved_stride : hd.row_bytes);
     const uint8_t* sp =
-        has_interleaved ? (cp + hd.row_bytes) : (hd.scales + r * 2u);
+        has_interleaved ? (cp + hd.row_bytes) : (hd.scales + r * scale_bytes);
+    const int base_lane = static_cast<int>(threadIdx.x & 16u);
+
+    if (hd.bits == 6u) {
+        constexpr float kInv31 = 1.0f / 31.0f;
+        const uint32_t num_groups = 1u + ((row_width - 1u) >> 5u);
+        for (uint32_t g = 0u; g < num_groups; ++g) {
+            uint16_t scale_bits = 0u;
+            if (sub == 0u) {
+                scale_bits = load_u16_unaligned(sp + static_cast<uint64_t>(g) * 2u);
+            }
+            scale_bits = static_cast<uint16_t>(__shfl(static_cast<int>(scale_bits), base_lane, 32));
+            const float s = f16_bits_to_f32_dev(scale_bits);
+            const uint32_t j0 = (g << 5u) + sub;
+            const uint32_t j1 = j0 + 16u;
+            if (s == 0.0f) {
+                if (j0 < row_width) dst[j0] = bf16_t{0u};
+                if (j1 < row_width) dst[j1] = bf16_t{0u};
+            } else {
+                const float step = s * kInv31;
+                if (j0 < row_width) {
+                    const int32_t q0 = static_cast<int32_t>(extract_u6_dev(cp, j0)) - 31;
+                    dst[j0] = bf16_t{f32_to_bf16_rne_dev(step * static_cast<float>(q0))};
+                }
+                if (j1 < row_width) {
+                    const int32_t q1 = static_cast<int32_t>(extract_u6_dev(cp, j1)) - 31;
+                    dst[j1] = bf16_t{f32_to_bf16_rne_dev(step * static_cast<float>(q1))};
+                }
+            }
+        }
+        return;
+    }
 
     uint16_t scale_bits = 0u;
     if (sub == 0u) {
         scale_bits = load_u16_unaligned(sp);
     }
-    const int base_lane = static_cast<int>(threadIdx.x & 16u);
     scale_bits = static_cast<uint16_t>(__shfl(static_cast<int>(scale_bits), base_lane, 32));
     const float s = f16_bits_to_f32_dev(scale_bits);
 
@@ -216,6 +266,32 @@ __global__ __launch_bounds__(kBlockThreads) void ple_gather_ngram_general_kernel
             }
             idx &= 31u;
             dst[j] = bf16_t{f32_to_bf16_rne_dev(s * hd.codebook[idx])};
+        }
+    } else if (hd.bits == 8u) {
+        constexpr float kInv127 = 1.0f / 127.0f;
+        const float step = s * kInv127;
+        if ((row_width & 3u) == 0u && (reinterpret_cast<uintptr_t>(dst) & 7u) == 0u) {
+            const uint32_t quads = row_width >> 2u;
+            uint2* dst2 = reinterpret_cast<uint2*>(dst);
+            for (uint32_t q = sub; q < quads; q += 16u) {
+                const uint32_t packed = load_u32_unaligned(cp + static_cast<uint64_t>(q) * 4u);
+                const uint16_t b0 = f32_to_bf16_rne_dev(
+                    step * static_cast<float>(static_cast<int8_t>(packed & 0xFFu)));
+                const uint16_t b1 = f32_to_bf16_rne_dev(
+                    step * static_cast<float>(static_cast<int8_t>((packed >> 8u) & 0xFFu)));
+                const uint16_t b2 = f32_to_bf16_rne_dev(
+                    step * static_cast<float>(static_cast<int8_t>((packed >> 16u) & 0xFFu)));
+                const uint16_t b3 = f32_to_bf16_rne_dev(
+                    step * static_cast<float>(static_cast<int8_t>((packed >> 24u) & 0xFFu)));
+                dst2[q] = make_uint2(
+                    static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16u),
+                    static_cast<uint32_t>(b2) | (static_cast<uint32_t>(b3) << 16u));
+            }
+        } else {
+            for (uint32_t j = sub; j < row_width; j += 16u) {
+                dst[j] = bf16_t{f32_to_bf16_rne_dev(
+                    step * static_cast<float>(static_cast<int8_t>(cp[j])))};
+            }
         }
     } else {
         for (uint32_t j = sub; j < row_width; j += 16u) {

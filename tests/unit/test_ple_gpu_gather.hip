@@ -12,6 +12,7 @@
 #include <hip/hip_runtime.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <bit>
 #include <climits>
 #include <cstdio>
@@ -78,6 +79,8 @@ void write_ngram_fixture(const fs::path& dir,
     fs::create_directories(dir);
     nq::Manifest manifest;
     manifest.profile = profile;
+    manifest.codec = profile == "ngram6" ? "int6-w32-f16"
+                   : (profile == "ngram8" ? "int8-row-f16" : "lloyd-row-f16");
     manifest.source_model = "test";
     for (std::size_t h = 0u; h < sizes.size(); ++h) {
         nq::Table t;
@@ -86,54 +89,191 @@ void write_ngram_fixture(const fs::path& dir,
         t.shard = t.id + ".safetensors";
         t.codes_tensor = t.id + ".codes";
         t.scale_tensor = t.id + ".scale";
-        t.codebook_tensor = t.id + ".codebook";
         t.layer = 1u;
         t.head = h;
         t.ngram_order = 2u + h / 8u;
         t.rows = sizes[h];
         t.dim = dim;
-        t.bits = profile == "ngram4" ? 4u : (profile == "ngram5" ? 5u : (h < 8u ? 4u : 5u));
+        t.bits = profile == "ngram4" ? 4u
+               : (profile == "ngram5" ? 5u
+               : (profile == "ngram6" ? 6u
+               : (profile == "ngram8" ? 8u : (h < 8u ? 4u : 5u))));
+        const bool is_lloyd = (t.bits == 4u || t.bits == 5u);
+        if (is_lloyd) t.codebook_tensor = t.id + ".codebook";
+        if (t.bits == 6u) t.group_size = nq::kInt6GroupSize;
         const auto width = nq::row_bytes(t.dim, t.bits).value();
+        const auto groups = nq::scale_count(t.dim, t.bits).value();
         std::vector<std::uint8_t> codes(t.rows * width, 0u);
-        std::vector<std::uint8_t> indices(t.dim);
-        std::vector<std::uint16_t> scales(t.rows, 0u);
-        for (std::size_t r = 0u; r < t.rows; ++r) {
-            const bool zero_row = ((r + h) % 19u == 0u);
-            if (zero_row) {
-                scales[r] = 0u;
-                continue;
+        std::vector<std::uint16_t> scales(t.rows * groups, 0u);
+        std::vector<std::uint16_t> book;
+        if (is_lloyd) {
+            std::vector<std::uint8_t> indices(t.dim);
+            for (std::size_t r = 0u; r < t.rows; ++r) {
+                const bool zero_row = ((r + h) % 19u == 0u);
+                if (zero_row) {
+                    scales[r] = 0u;
+                    continue;
+                }
+                const float s_val = 0.05f + 0.03f * static_cast<float>((r * 7u + h * 3u) % 31u);
+                scales[r] = std::bit_cast<std::uint16_t>(_Float16(s_val));
+                for (std::size_t j = 0u; j < t.dim; ++j) {
+                    indices[j] = static_cast<std::uint8_t>(
+                        (h * 11u + r * 5u + j * 3u) % (1u << t.bits));
+                }
+                check(nq::pack(indices, t.bits, {codes.data() + r * width, width}).ok(),
+                      "pack fixture");
             }
-            const float s_val = 0.05f + 0.03f * static_cast<float>((r * 7u + h * 3u) % 31u);
-            scales[r] = std::bit_cast<std::uint16_t>(_Float16(s_val));
-            for (std::size_t j = 0u; j < t.dim; ++j) {
-                indices[j] = static_cast<std::uint8_t>(
-                    (h * 11u + r * 5u + j * 3u) % (1u << t.bits));
+            book.resize(1u << t.bits);
+            for (std::size_t i = 0u; i < book.size(); ++i) {
+                const float v = -1.0f + 2.0f * static_cast<float>(i) /
+                                            static_cast<float>(book.size() - 1u);
+                book[i] = std::bit_cast<std::uint16_t>(_Float16(v));
             }
-            check(nq::pack(indices, t.bits, {codes.data() + r * width, width}).ok(),
-                  "pack fixture");
-        }
-        std::vector<std::uint16_t> book(1u << t.bits);
-        for (std::size_t i = 0u; i < book.size(); ++i) {
-            const float v = -1.0f + 2.0f * static_cast<float>(i) /
-                                        static_cast<float>(book.size() - 1u);
-            book[i] = std::bit_cast<std::uint16_t>(_Float16(v));
+        } else if (t.bits == 6u) {
+            std::vector<std::uint8_t> indices(t.dim);
+            for (std::size_t r = 0u; r < t.rows; ++r) {
+                for (std::size_t g = 0u; g < groups; ++g) {
+                    const bool zero_blk = ((r + h + g) % 13u == 0u);
+                    if (zero_blk) {
+                        scales[r * groups + g] = 0u;
+                    } else {
+                        const float s_val = 0.05f + 0.03f * static_cast<float>((r * 7u + h * 3u + g * 5u) % 31u);
+                        scales[r * groups + g] = std::bit_cast<std::uint16_t>(_Float16(s_val));
+                    }
+                    const std::size_t j_end = std::min((g + 1u) * 32u, t.dim);
+                    for (std::size_t j = g * 32u; j < j_end; ++j) {
+                        indices[j] = zero_blk ? 31u : static_cast<std::uint8_t>((h * 11u + r * 5u + j * 3u) % 63u);
+                    }
+                }
+                check(nq::pack(indices, 6u, {codes.data() + r * width, width}).ok(),
+                      "pack6 fixture");
+            }
+        } else {
+            for (std::size_t r = 0u; r < t.rows; ++r) {
+                const bool zero_row = ((r + h) % 19u == 0u);
+                if (zero_row) {
+                    scales[r] = 0u;
+                    continue;
+                }
+                const float s_val = 0.05f + 0.03f * static_cast<float>((r * 7u + h * 3u) % 31u);
+                scales[r] = std::bit_cast<std::uint16_t>(_Float16(s_val));
+                for (std::size_t j = 0u; j < t.dim; ++j) {
+                    const int q = static_cast<int>((h * 11u + r * 5u + j * 3u) % 255u) - 127;
+                    codes[r * width + j] = static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
+                }
+            }
         }
         auto writer = shelf::io::SafetensorsWriter::create((dir / t.shard).string());
         check(writer.ok(), "writer create");
         auto& w = writer.value();
-        check(w.plan_tensor(t.codes_tensor, shelf::io::SType::U8, {t.rows, width}).ok(), "p0");
-        check(w.plan_tensor(t.scale_tensor, shelf::io::SType::F16, {t.rows}).ok(), "p1");
-        check(w.plan_tensor(t.codebook_tensor, shelf::io::SType::F16, {book.size()}).ok(), "p2");
+        check(w.plan_tensor(t.codes_tensor, t.bits == 8u ? shelf::io::SType::I8 : shelf::io::SType::U8, {t.rows, width}).ok(), "p0");
+        if (t.bits == 6u) {
+            check(w.plan_tensor(t.scale_tensor, shelf::io::SType::F16, {t.rows, groups}).ok(), "p1");
+        } else {
+            check(w.plan_tensor(t.scale_tensor, shelf::io::SType::F16, {t.rows}).ok(), "p1");
+        }
+        if (is_lloyd) check(w.plan_tensor(t.codebook_tensor, shelf::io::SType::F16, {book.size()}).ok(), "p2");
         check(w.write_header().ok(), "hdr");
         check(w.write_tensor(t.codes_tensor, codes.data(), codes.size()).ok(), "w0");
         check(w.write_tensor(t.scale_tensor, scales.data(), scales.size() * 2u).ok(), "w1");
-        check(w.write_tensor(t.codebook_tensor, book.data(), book.size() * 2u).ok(), "w2");
+        if (is_lloyd) check(w.write_tensor(t.codebook_tensor, book.data(), book.size() * 2u).ok(), "w2");
         check(w.finish().ok(), "fin");
         manifest.tables.push_back(t);
     }
     auto json = nq::serialize_manifest(manifest);
     check(json.ok(), "serialize manifest");
     std::ofstream(dir / "ngram_manifest.json") << json.value();
+}
+
+void verify_general_layouts(std::uint32_t dim, unsigned first_bits, unsigned second_bits,
+                           bool interleaved, hipStream_t stream) {
+    using namespace shelf::kernel;
+    constexpr unsigned heads = 2, rows = 3, tokens = 4;
+    const std::uint64_t ids[tokens * heads] = {0, 2, 1, 0, 2, 1, rows, UINT64_MAX};
+    const unsigned output_stride = dim * heads + 1u;
+    std::vector<std::uint16_t> expected(tokens * output_stride, 0xa5a5);
+    PleGatherNgramHead descriptors[heads]{};
+    std::vector<std::uint8_t> data(1u);
+    std::size_t codes_offset[heads], scales_offset[heads];
+    for (unsigned h = 0; h < heads; ++h) {
+        auto& d = descriptors[h];
+        d.bits = h == 0 ? first_bits : second_bits;
+        d.rows = rows;
+        d.row_bytes = nq::row_bytes(dim, d.bits).value();
+        const auto groups = nq::scale_count(dim, d.bits).value();
+        d.scale_bytes = groups * sizeof(std::uint16_t);
+        d.interleaved_stride = interleaved ? d.row_bytes + d.scale_bytes : 0;
+        codes_offset[h] = data.size();
+        scales_offset[h] = data.size() + rows * d.row_bytes;
+        data.resize(data.size() + rows * (d.row_bytes + d.scale_bytes));
+        std::vector<std::uint16_t> book;
+        if (d.bits <= 5u) {
+            book.resize(1u << d.bits);
+            for (unsigned i = 0; i < book.size(); ++i) {
+                const _Float16 x = static_cast<_Float16>(2.0f * i / (book.size() - 1) - 1.0f);
+                book[i] = std::bit_cast<std::uint16_t>(x);
+                d.codebook[i] = static_cast<float>(x);
+            }
+        }
+        for (unsigned r = 0; r < rows; ++r) {
+            std::vector<std::uint16_t> scales(groups), decoded(dim);
+            std::vector<std::uint8_t> indices(dim);
+            for (unsigned g = 0; g < groups; ++g) {
+                scales[g] = r == 0 || (r == 1 && g % 2 == 1) ? 0 :
+                    (r == 1 ? 1u : static_cast<std::uint16_t>(0x3555u + 17u * g));
+            }
+            for (unsigned j = 0; j < dim; ++j) {
+                const bool zero = scales[d.bits == 6u ? j / 32u : 0u] == 0;
+                const unsigned value = j * 7u + h + r;
+                if (d.bits == 6u) indices[j] = zero ? 31u : value % 63u;
+                else if (d.bits == 8u) indices[j] = zero ? 0u : static_cast<std::uint8_t>(int(value % 255u) - 127);
+                else indices[j] = zero ? 0u : value % book.size();
+            }
+            auto* codes = data.data() + codes_offset[h] + r * (interleaved ? d.interleaved_stride : d.row_bytes);
+            auto* scale = interleaved ? codes + d.row_bytes : data.data() + scales_offset[h] + r * d.scale_bytes;
+            std::memcpy(scale, scales.data(), d.scale_bytes);
+            check(nq::pack(indices, d.bits, {codes, d.row_bytes}).ok(), "pack general layout");
+            check(nq::decode_bf16({codes, d.row_bytes}, scales, book, d.bits, decoded).ok(), "reference decode_bf16");
+            for (unsigned t = 0; t < tokens; ++t) {
+                auto out = expected.begin() + t * output_stride + h * dim;
+                if (ids[t * heads + h] == r) std::copy(decoded.begin(), decoded.end(), out);
+                if (ids[t * heads + h] >= rows) std::fill_n(out, dim, 0);
+            }
+        }
+    }
+    const auto data_offset = sizeof(descriptors) + sizeof(ids);
+    const auto output_offset = (data_offset + data.size() + 7u) & ~std::size_t{7};
+    const auto output_bytes = expected.size() * sizeof(std::uint16_t);
+    std::uint8_t* device = nullptr;
+    if (hipMalloc(&device, output_offset + output_bytes) != hipSuccess) {
+        check(false, "allocate general layout");
+        return;
+    }
+    for (unsigned h = 0; h < heads; ++h) {
+        descriptors[h].codes = device + data_offset + codes_offset[h];
+        if (!interleaved) descriptors[h].scales = device + data_offset + scales_offset[h];
+    }
+    check(hipMemcpy(device, descriptors, sizeof(descriptors), hipMemcpyHostToDevice) == hipSuccess, "upload descriptors");
+    check(hipMemcpy(device + sizeof(descriptors), ids, sizeof(ids), hipMemcpyHostToDevice) == hipSuccess, "upload row IDs");
+    check(hipMemcpy(device + data_offset, data.data(), data.size(), hipMemcpyHostToDevice) == hipSuccess, "upload packed rows");
+    check(hipMemsetAsync(device + output_offset, 0xa5, output_bytes, stream) == hipSuccess, "initialize output");
+    PleGatherArgs args{};
+    args.ngram_heads = reinterpret_cast<PleGatherNgramHead*>(device);
+    args.row_ids = reinterpret_cast<std::uint64_t*>(device + sizeof(descriptors));
+    args.output = reinterpret_cast<shelf::bf16_t*>(device + output_offset);
+    args.num_tokens = tokens;
+    args.head_count = heads;
+    args.row_width = dim;
+    args.output_row_stride = output_stride;
+    check(launch_ple_gather(args, stream) == hipSuccess, "launch general gather");
+    check(hipStreamSynchronize(stream) == hipSuccess, "synchronize general gather");
+    std::vector<std::uint16_t> actual(expected.size());
+    check(hipMemcpy(actual.data(), args.output, output_bytes, hipMemcpyDeviceToHost) == hipSuccess, "download general gather");
+    if (actual != expected) {
+        std::fprintf(stderr, "dim=%u bits=%u/%u interleaved=%d\n", dim, first_bits, second_bits, int(interleaved));
+        check(false, "general gather differs from decode_bf16");
+    }
+    check(hipFree(device) == hipSuccess, "free general layout");
 }
 
 void write_fp8_fixture(const fs::path& dir,
@@ -370,13 +510,22 @@ int main() {
     unsetenv("SHELF_PLE_PREFAULT");
     unsetenv("SHELF_PLE_HOT_CACHE_GIB");
 
+    for (unsigned dim : {1u, 33u, 96u, 128u, 131u, 160u}) {
+        for (bool interleaved : {false, true}) {
+            for (unsigned bits : {4u, 5u, 6u, 8u}) {
+                verify_general_layouts(dim, bits, bits, interleaved, stream);
+            }
+            verify_general_layouts(dim, 4u, 5u, interleaved, stream);
+        }
+    }
+
     shelf_test::ScopedTempDir temp_dir("shelf-ple-gpu-gather-");
     check(temp_dir.ok(), "temp dir");
     if (!temp_dir.ok()) return 1;
     const fs::path& root = temp_dir.path();
 
     for (const std::size_t dim : {std::size_t{128u}, std::size_t{160u}, std::size_t{131u}}) {
-        for (const std::string profile : {"ngram4", "ngram5", "mixed"}) {
+        for (const std::string profile : {"ngram4", "ngram5", "mixed", "ngram6", "ngram8"}) {
             shelf::qwen4::Qwen4TextConfig cfg;
             cfg.vocab_size = 128u;
             cfg.ple.layer_ids = {2u};
@@ -404,7 +553,7 @@ int main() {
             }
             verify_table_gpu_vs_cpu(*table, {5, 6}, batch_2048, stream, "ngram 2048");
             verify_oob_row_ids_zero(*table, stream, "ngram oob row ids");
-            if (dim == 128u && profile == "ngram4") {
+            if (dim == 128u && (profile == "ngram4" || profile == "ngram6" || profile == "ngram8")) {
                 verify_hip_graph_replay(table, stream);
             }
         }

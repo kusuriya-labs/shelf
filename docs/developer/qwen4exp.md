@@ -37,7 +37,7 @@ PP stage 内の EP / TP 展開は実装済みで、TP reduce の後に EP reduce
 | shared expert | EXL3 / MXFP4 | EP=4 / TP=1 では層ごとの担当ランクが計算。EP=1 / TP>1 で各ランクに 128 要素以上をブロック単位で配分できる場合は行列を分割 |
 | attention / GDN | EXL3 / MXFP4 / FP8 | TP rank の local head / feature 幅に分割 |
 | PLE table（FP8 shard checkpoint） | FP8 E4M3 per-tensor + BF16 `[1]` | CPU RAM に 1 個を共有 |
-| PLE table（Ngram4 / Ngram5） | bundle root の `ngram_manifest.json`（`format: "ngram-q"`）と対応 safetensors shard | CPU RAM に 1 個を共有 |
+| PLE table（Ngram4 / Ngram5 / Ngram6 / Ngram8） | bundle root の `ngram_manifest.json`（`format: "ngram-q"`）と対応 safetensors shard | CPU RAM に 1 個を共有 |
 | embed | BF16 / 事前量子化 `Int8W32`（`int8_w32_fp16_g32`） | rank ごとの語彙 shard を pinned host RAM に置く |
 | lm_head | EXL3 / BF16（load 時に INT8 W32 化あり） | 全 rank に複製、または語彙分割 |
 | hyper / router | HC の down / up は BF16 または `Int8W32`。router、hc_norm、block_inject は BF16。HC の変換条件は [HyperConnection](#hyperconnection) を参照 | 全 rank に複製 |
@@ -83,13 +83,13 @@ PP stage 内の EP / TP 展開は実装済みで、TP reduce の後に EP reduce
   する。活性は per-token dynamic FP8（`scale = amax / 448`）で、GEMM の epilogue で
   `weight_scale[o] * activation_scale[row]` を 1 回だけ適用する。
 - PLE table は checkpoint の形式で 2 経路ある。bundle root に `ngram_manifest.json` を持つ
-  checkpoint は `Ngram4` / `Ngram5`（`ngram-q`、[ngram_quantization.md](ngram_quantization.md)）
+  checkpoint は `Ngram4` / `Ngram5` / `mixed` / `Ngram6` / `Ngram8`（`ngram-q`、[ngram_quantization.md](ngram_quantization.md)）
   としてロードする。HF shard 内の FP8 E4M3 per-tensor table は E4M3 code × per-tensor
   scale で復号する（`weight_scale` は BF16）。インデックス経路は 128 シャードを最大
   16 worker で読む。すべて起動時は rank の weight load と並行に prefetch する。
   HF shard の BF16 table は load-time INT6 W32 FP16 量子化を廃止したため
   `Status::unsupported` で拒否する。
-- `--ple-hot-cache-gib N` を 0 以外にすると、`Ngram4` / `Ngram5` の table を全量 host RAM
+- `--ple-hot-cache-gib N` を 0 以外にすると、`ngram-q`（`Ngram4` / `Ngram5` / `Ngram6` / `Ngram8`）の table を全量 host RAM
   へ読み込まず、mmap のページキャッシュを Cold 側、pinned host のブロックキャッシュを
   Hot 側として使う（`MADV_RANDOM` を設定）。ブロックは 2048 行である。このとき
   `MEMORY_PLAN host memory` の `PLE table` は Hot ブロックと codebook の実バイトを出し、
@@ -249,7 +249,7 @@ checkpoint は `ngram-q`、FP8 shard checkpoint は E4M3 code × per-tensor BF16
 PLE の外部入力は、テーブルを登録した GPU（ポータブル登録成功時は同一プロセス内の全 GPU ランク）の executor が行番号バッファを確保できると、初期化時にデバイスごとのマップ済みポインタを解決し（`PleTable::resolve_gpu_gather_view`）、ホスト側で n-gram ハッシュ行番号だけを
 double-buffered pinned mapped 領域（`Executor::external_input_row_ids_staging`、2 スロット、`shutdown` で解放）へ
 書き込み、`PleTable::launch_gpu_gather_with_view` がストリームのデバイスを確認して `launch_ple_gather` を起動する。カーネルはピン留めホスト RAM 上の単一共有 PLE テーブルを
-PCIe 経由で直接読み出して各ランクの `Executor::input_hidden` へ BF16 復号する（`Ngram4` / `Ngram5` / `mixed` / `FP8 E4M3` 全対応、
+PCIe 経由で直接読み出して各ランクの `Executor::input_hidden` へ BF16 復号する（`Ngram4` / `Ngram5` / `mixed` / `Ngram6` / `Ngram8` / `FP8 E4M3` 全対応、
 CPU gather とビット一致、HIP Graph キャプチャ互換、ホスト RAM 複製なし）。Graph は形状・入力経路・スロットごとに再利用する。PLE 付きバッチは非同期解放時も完了イベントを待ってから staging の再利用を許す。CPU プリフェッチは CPU 経路を選んだ executor で有効になる。
 
 大容量の PLE は重みと同時にプリフェッチしない。4 ビットの行データと行スケールから見積もった容量が 12 GiB 以上なら、共有ロード時にテーブルを取得する。ページ固定を使う場合、大容量テーブルのロード前に重みファイルのページキャッシュを退避する。8 GiB 以上の N-gram テーブルは最大 4 ワーカーでコピーし、各 head のコピー後に読み取り元のファイルマッピングとページキャッシュを解放する。

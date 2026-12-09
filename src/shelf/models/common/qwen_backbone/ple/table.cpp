@@ -359,9 +359,7 @@ Result<PleTable> PleTable::load_ngram(const std::string& root,
     result.shard_count_ = static_cast<std::uint32_t>(sizes.size());
     result.ngram_ = std::make_shared<NgramState>();
     result.ngram_->heads.resize(sizes.size());
-    result.ngram_->capacity = static_cast<std::size_t>(
-        ple_hot_cache_bytes() /
-        (static_cast<std::uint64_t>(kHotBlockRows) * result.row_width_));
+    std::size_t max_row_bytes = 0;
     std::vector<std::string> shard_paths(sizes.size());
     std::uint64_t total_file_bytes = 0u;
     for (const auto& t : manifest.value().tables) {
@@ -388,15 +386,22 @@ Result<PleTable> PleTable::load_ngram(const std::string& root,
         auto scales = head.reader->tensor_data(t.scale_tensor, bytes);
         if (!scales.ok()) return scales.status();
         head.scales = static_cast<const std::uint8_t*>(scales.value());
-        auto book = head.reader->tensor_data(t.codebook_tensor, bytes);
-        if (!book.ok()) return book.status();
-        head.codebook.resize(1u << t.bits);
-        std::memcpy(head.codebook.data(), book.value(), bytes);
+        std::size_t book_bytes = 0u;
+        if (!t.codebook_tensor.empty()) {
+            auto book = head.reader->tensor_data(t.codebook_tensor, book_bytes);
+            if (!book.ok()) return book.status();
+            head.codebook.resize(1u << t.bits);
+            std::memcpy(head.codebook.data(), book.value(), book_bytes);
+        }
         head.rows = t.rows;
         head.bits = t.bits;
         head.width = nq::row_bytes(t.dim, t.bits).value();
-        result.payload_bytes_ += t.rows * (head.width + 2u) + bytes;
+        head.scale_bytes = nq::scale_count(t.dim, t.bits).value() * 2u;
+        const std::size_t stride = head.width + head.scale_bytes;
+        max_row_bytes = std::max(max_row_bytes, stride);
+        result.payload_bytes_ += t.rows * stride + book_bytes;
     }
+    result.ngram_->capacity = ple_hot_cache_bytes() / max_row_bytes / kHotBlockRows;
 
     const bool do_prefault = can_prefault(total_file_bytes);
     const int device = do_prefault && ple_gpu_gather_enabled() ? current_hip_device() : -1;
@@ -408,7 +413,7 @@ Result<PleTable> PleTable::load_ngram(const std::string& root,
         bool overflow = false;
         for (std::size_t h = 0u; h < head_count; ++h) {
             const auto& head = result.ngram_->heads[h];
-            const std::size_t stride = head.width + 2u;
+            const std::size_t stride = head.width + head.scale_bytes;
             if (head.rows > (std::numeric_limits<std::size_t>::max() - 63u) / stride) {
                 overflow = true;
                 break;
@@ -431,16 +436,17 @@ Result<PleTable> PleTable::load_ngram(const std::string& root,
                 for (std::size_t h = w; h < head_count; h += worker_count) {
                     const auto& head = result.ngram_->heads[h];
                     const std::size_t width = head.width;
+                    const std::size_t scale_bytes = head.scale_bytes;
                     const std::size_t stride = head_strides[h];
                     std::uint8_t* dst = dst_base + head_offsets_bytes[h];
                     const std::uint8_t* src_codes = head.codes;
                     const std::uint8_t* src_scales = head.scales;
                     for (std::size_t r = 0u; r < head.rows; ++r) {
                         std::memcpy(dst, src_codes, width);
-                        std::memcpy(dst + width, src_scales, 2u);
+                        std::memcpy(dst + width, src_scales, scale_bytes);
                         dst += stride;
                         src_codes += width;
-                        src_scales += 2u;
+                        src_scales += scale_bytes;
                     }
                     if (total_packed_bytes >= (8ULL << 30)) {
                         (void)head.reader->advise_dontneed();
@@ -477,6 +483,7 @@ Result<PleTable> PleTable::load_ngram(const std::string& root,
                         d.row_bytes = static_cast<std::uint32_t>(head.width);
                         d.interleaved_stride = static_cast<std::uint32_t>(head_strides[h]);
                         d.bits = head.bits;
+                        d.scale_bytes = static_cast<std::uint32_t>(head.scale_bytes);
                         if (head.bits != 4u) all_4bit = false;
                         for (std::size_t c = 0u; c < head.codebook.size() &&
                                                 c < shelf::kernel::kPleGatherMaxCodebook;
@@ -818,7 +825,7 @@ Result<PleTable> PleTable::load(const std::string& model_dir,
     }
     ::close(fd);
     return Status::unsupported(
-        "EXL3 PLE tables are not supported. Install Ngram4 or Ngram5 table shards "
+        "EXL3 PLE tables are not supported. Install Ngram4, Ngram5, Ngram6, or Ngram8 table shards "
         "and ngram_manifest.json in the model directory.", __FILE__, __LINE__)
         .with_context(path);
 }
@@ -925,7 +932,7 @@ Status PleTable::decode_row_into(std::uint64_t row, bool include_head_bias, std:
             scale = codes + head.width;
         } else {
             codes = head.codes + local * head.width;
-            scale = head.scales + local * 2u;
+            scale = head.scales + local * head.scale_bytes;
         }
         if (state.capacity != 0u) {
             lock.lock();
@@ -943,9 +950,9 @@ Status PleTable::decode_row_into(std::uint64_t row, bool include_head_bias, std:
                 entry.key = key;
                 const std::size_t first = block * kHotBlockRows;
                 const std::size_t count = std::min<std::size_t>(kHotBlockRows, head.rows - first);
-                entry.data.resize(count * (head.width + 2u));
+                entry.data.resize(count * (head.width + head.scale_bytes));
                 std::memcpy(entry.data.data(), head.codes + first * head.width, count * head.width);
-                std::memcpy(entry.data.data() + count * head.width, head.scales + first * 2u, count * 2u);
+                std::memcpy(entry.data.data() + count * head.width, head.scales + first * head.scale_bytes, count * head.scale_bytes);
                 state.index[key] = slot;
                 found = state.index.find(key);
             }
@@ -954,12 +961,21 @@ Status PleTable::decode_row_into(std::uint64_t row, bool include_head_bias, std:
             const std::size_t count = std::min<std::size_t>(kHotBlockRows, head.rows - first);
             const std::size_t within = local - first;
             codes = entry.data.data() + within * head.width;
-            scale = entry.data.data() + count * head.width + within * 2u;
+            scale = entry.data.data() + count * head.width + within * head.scale_bytes;
         }
-        std::uint16_t scale_bits;
-        std::memcpy(&scale_bits, scale, sizeof(scale_bits));
+        const std::size_t scale_count = head.scale_bytes / 2u;
+        std::array<std::uint16_t, 32> stack_scales{};
+        std::vector<std::uint16_t> heap_scales;
+        std::span<std::uint16_t> scale_words;
+        if (scale_count <= stack_scales.size()) {
+            scale_words = {stack_scales.data(), scale_count};
+        } else {
+            heap_scales.resize(scale_count);
+            scale_words = heap_scales;
+        }
+        std::memcpy(scale_words.data(), scale, head.scale_bytes);
         return shelf::quantization::ngram::decode(
-            {codes, head.width}, scale_bits, head.codebook, head.bits, out);
+            {codes, head.width}, scale_words, head.codebook, head.bits, out);
     }
     const std::uint8_t* packed = row_ptr(row);
     if (packed == nullptr) {
