@@ -39,7 +39,7 @@ hipError_t launch_moe_combine(
     hipStream_t stream,
     bool gate_sigmoid = false, const float* cold = nullptr,
     const int32_t* ids = nullptr, const int32_t* slots = nullptr,
-    bool gate_bf16 = false);
+    bool gate_bf16 = false, shelf::bf16_t* peer_output = nullptr);
 
 inline hipError_t launch_moe_combine(
     shelf::bf16_t* output,

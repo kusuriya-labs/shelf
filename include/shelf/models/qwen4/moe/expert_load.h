@@ -23,10 +23,12 @@ inline Status load_shared_expert(const quantization::bundle::QuantizedModelReade
                                  const std::string& prefix, gpu::GpuArena& arena,
                                  hipStream_t stream,
                                  const weights::WeightLoadOptions& options,
-                                 Qwen4MoeWeights& out, const char* tag) {
+                                 Qwen4MoeWeights& out, const char* tag,
+                                 bool load_shared_weights = true) {
     Status st = load_qwen4_matrix(reader, prefix + "mlp.gate.weight", arena, stream,
                                   options, out.router, tag);
     if (!st.ok()) return st;
+    if (!load_shared_weights) return Status::make_ok();
     st = load_qwen4_matrix(reader, prefix + "mlp.shared_expert_gate.weight", arena, stream,
                            options, out.shared_gate, tag);
     if (!st.ok()) return st;

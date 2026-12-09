@@ -167,6 +167,63 @@ static void test_continuous_graph_abort_cancels() {
           "abort unblocks continuous graph agreement with root reason");
 }
 
+class ParityTrackingTransport final : public TpTransport {
+public:
+    bool stream_signal_ready() const noexcept override { return true; }
+    std::size_t inbox_capacity() const noexcept override { return 4096; }
+    const char* name() const noexcept override { return "parity-tracking"; }
+
+    Status sum_hidden(const TpSumInvocation& invocation) override {
+        last_peer_written_0.store(invocation.peer_written.size() > 0 && invocation.peer_written[0],
+                                  std::memory_order_relaxed);
+        last_peer_written_1.store(invocation.peer_written.size() > 1 && invocation.peer_written[1],
+                                  std::memory_order_relaxed);
+        std::size_t bytes = 0;
+        return shelf::runtime::validate_tp_sum_invocation(
+            invocation, static_cast<std::size_t>(invocation.targets.size()), bytes);
+    }
+
+    void advance_barrier(int rank) noexcept override {
+        if (rank >= 0 && rank < 2) {
+            advances[rank].fetch_add(1, std::memory_order_release);
+        }
+    }
+
+    std::atomic<int> advances[2]{0, 0};
+    std::atomic<bool> last_peer_written_0{false};
+    std::atomic<bool> last_peer_written_1{false};
+};
+
+static void test_advance_barrier_before_wake() {
+    int storage = 0;
+    ParityTrackingTransport transport;
+    TpBarrierGroup group(2, {0, 1}, &transport);
+    std::atomic<bool> parity_ok{true};
+    constexpr int kRounds = 64;
+    auto worker = [&](int rank) {
+        for (int round = 0; round < kRounds; ++round) {
+            const bool pw = ((round + rank) & 1) == 0;
+            const Status st = group.arrive(rank, filled_target(&storage), nullptr, pw);
+            if (!st.ok()) {
+                parity_ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+            if (transport.advances[rank].load(std::memory_order_acquire) != round + 1) {
+                parity_ok.store(false, std::memory_order_relaxed);
+            }
+        }
+    };
+    std::thread t0(worker, 0);
+    std::thread t1(worker, 1);
+    t0.join();
+    t1.join();
+    check(parity_ok.load(), "advance_barrier completes before arrive wakes any rank");
+    check(transport.advances[0].load() == kRounds && transport.advances[1].load() == kRounds,
+          "advance_barrier runs once per barrier per rank");
+    check(!transport.last_peer_written_0.load() && transport.last_peer_written_1.load(),
+          "arrive forwards per-rank peer_written flags to TpSumInvocation");
+}
+
 int main() {
     struct Worker { std::thread thread; };
     std::vector<std::unique_ptr<Worker>> workers;
@@ -198,6 +255,7 @@ int main() {
     test_empty_targets_skip_sum();
     test_filled_targets_sum_once();
     test_partial_empty_keeps_guard();
+    test_advance_barrier_before_wake();
     std::printf(g_fail == 0 ? "PASS\n" : "FAIL (%d)\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

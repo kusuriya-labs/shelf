@@ -921,6 +921,11 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
                 !weight_supported_grouped(ctx.weights[m6.weight_index], local_experts, moe_inter, kQwen4_35bHidden) ||
                 !weight_supported_grouped(ctx.weights[m8.weight_index], local_experts, kQwen4_35bHidden, moe_inter))
                 return fail("bad moe grouped experts", pos + 5);
+            const uint32_t shared_inter =
+                (m9.weight_index < ctx.weight_count) ? ctx.weights[m9.weight_index].rows : 0u;
+            const bool shared_inter_ok =
+                shared_inter == kQwen4_35bSharedInter ||
+                (tp_size == 2u && shared_inter == kQwen4_35bSharedInter / 2u);
             if (!is_dense_linear_kernel(m9.kernel_id) || !is_dense_linear_kernel(m10.kernel_id) ||
                 !is_dense_linear_kernel(m12.kernel_id) || m11.kernel_id != KernelId::SWIGLU ||
                 m9.input_count != 1u || m9.output_count != 1u || !default_op_flags_scalars(m9) ||
@@ -931,10 +936,10 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
                 m11.input_slots[0] != m9.output_slots[0] || m11.input_slots[1] != m10.output_slots[0] ||
                 m12.input_slots[0] != m11.output_slots[0] ||
                 m9.weight_index >= ctx.weight_count || m10.weight_index >= ctx.weight_count ||
-                m12.weight_index >= ctx.weight_count ||
-                !weight_supported_dense(ctx.weights[m9.weight_index], kQwen4_35bSharedInter, kQwen4_35bHidden) ||
-                !weight_supported_dense(ctx.weights[m10.weight_index], kQwen4_35bSharedInter, kQwen4_35bHidden) ||
-                !weight_supported_dense(ctx.weights[m12.weight_index], kQwen4_35bHidden, kQwen4_35bSharedInter))
+                m12.weight_index >= ctx.weight_count || !shared_inter_ok ||
+                !weight_supported_dense(ctx.weights[m9.weight_index], shared_inter, kQwen4_35bHidden) ||
+                !weight_supported_dense(ctx.weights[m10.weight_index], shared_inter, kQwen4_35bHidden) ||
+                !weight_supported_dense(ctx.weights[m12.weight_index], kQwen4_35bHidden, shared_inter))
                 return fail("bad moe shared experts", pos + 9);
             if (m13.kernel_id != KernelId::SIGMOID || m13.input_count != 1u || m13.output_count != 1u ||
                 m13.input_slots[0] != m1.output_slots[0] || !default_op_flags_scalars(m13) ||

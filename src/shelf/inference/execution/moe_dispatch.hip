@@ -1613,6 +1613,17 @@ static Result<OptimizedLaunchResult> moe_combine_launch(
         ctx.cpu_projection = 0;
         ctx.cpu_split = false;
     }
+    const bool peer_write =
+        ctx.tp_peer_armed && ctx.tp_peer_out != nullptr &&
+        b.output_slots[0] == ctx.tp_peer_value &&
+        cold == nullptr && plan.value().tokens == ctx.actual_rows &&
+        out.row_stride == out.feature_count && (out.feature_count & 7u) == 0u &&
+        (!include_experts || ((expert.row_stride & 7u) == 0u &&
+                              (reinterpret_cast<uintptr_t>(expert.ptr) & 15u) == 0u)) &&
+        (!include_shared || ((shared.row_stride & 7u) == 0u &&
+                             (reinterpret_cast<uintptr_t>(shared.ptr) & 15u) == 0u)) &&
+        (reinterpret_cast<uintptr_t>(out.ptr) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(ctx.tp_peer_out) & 15u) == 0u;
     const hipError_t herr = ::shelf::kernel::launch_moe_combine(
         static_cast<::shelf::bf16_t*>(out.ptr),
         include_experts ? static_cast<const ::shelf::bf16_t*>(expert.ptr) : nullptr,
@@ -1624,10 +1635,12 @@ static Result<OptimizedLaunchResult> moe_combine_launch(
         include_shared ? shared.row_stride : out.feature_count,
         include_shared ? gate.row_stride : 0u, include_experts, stream,
         gate_logits != nullptr, cold, plan.value().arrays.sel_expert, cold_slots,
-        gate_logits != nullptr && gate_bf16);
+        gate_logits != nullptr && gate_bf16,
+        peer_write ? static_cast<::shelf::bf16_t*>(ctx.tp_peer_out) : nullptr);
     if (herr != hipSuccess)
         return Status::hip_error("moe combine launch", hipGetErrorString(herr), __FILE__,
                                  __LINE__);
+    if (peer_write) ctx.tp_peer_written = true;
     record_physical_launch(1u);
     record_optimized_op();
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
@@ -2317,7 +2330,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
         const bool ov_disabled =
             (ov_disable != nullptr && ov_disable[0] != '\0' && std::strcmp(ov_disable, "0") != 0);
         const bool ov_enabled = ov_requested && !ov_disabled;
-        if (ov_enabled && exl3_prefill_swiglu_enabled() && !ctx.tp_peer_armed &&
+        if (ov_enabled && exl3_prefill_swiglu_enabled() &&
             index + 7u < end && up_scratch != ctx.exl3_dense &&
             ctx.exl3_xrot != nullptr && ctx.exl3_dense != nullptr && ctx.exl3_rowsum != nullptr &&
             plan.tokens >= exl3_dense_min_rows_setting() && (in.row_stride % 4u) == 0u &&
@@ -2353,7 +2366,12 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
                 sdn.host_weight_index == ::shelf::runtime::kNoWeight &&
                 sg.weight_index < ctx.weight_count &&
                 su.weight_index < ctx.weight_count &&
-                sdn.weight_index < ctx.weight_count;
+                sdn.weight_index < ctx.weight_count &&
+                (!ctx.tp_peer_armed ||
+                 (sg.output_slots[0] != ctx.tp_peer_value &&
+                  su.output_slots[0] != ctx.tp_peer_value &&
+                  ss.output_slots[0] != ctx.tp_peer_value &&
+                  sdn.output_slots[0] != ctx.tp_peer_value));
             if (wiring_ok) {
                 const WeightSlot& sgw = ctx.weights[sg.weight_index];
                 const WeightSlot& suw = ctx.weights[su.weight_index];

@@ -109,6 +109,28 @@ bool test_8a8_rb32_and_super64_gemmd(uint32_t rows, uint32_t n, uint32_t k, uint
         return false;
     }
 
+    if (out_stride == n) {
+        Dev<uint16_t> d_out_dual(static_cast<size_t>(padded_rows) * out_stride);
+        Dev<uint16_t> d_peer_dual(static_cast<size_t>(padded_rows) * out_stride);
+        HIP_OK(hipMemset(d_out_dual.p, 0x55, static_cast<size_t>(padded_rows) * out_stride * 2u));
+        HIP_OK(hipMemset(d_peer_dual.p, 0x66, static_cast<size_t>(padded_rows) * out_stride * 2u));
+        HIP_OK(shelf::kernel::launch_exl3_mul24_prefill_8a8_rb32_gemmd(
+            d_codes.p, d_scales.p, code_stride, scale_stride_bytes,
+            d_trellis.p, rate_x2 / 2u, d_dense.p, d_ctl.p, d_svh.p, d_out_dual.p, out_stride,
+            rows, n, k, nullptr, false, rate_x2 & 1u, mixed ? d_blocks.p : nullptr, d_peer_dual.p));
+        HIP_OK(hipDeviceSynchronize());
+        std::vector<uint16_t> got_dual(static_cast<size_t>(rows) * out_stride);
+        std::vector<uint16_t> got_peer(static_cast<size_t>(rows) * out_stride);
+        HIP_OK(hipMemcpy(got_dual.data(), d_out_dual.p, got_dual.size() * 2u, hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(got_peer.data(), d_peer_dual.p, got_peer.size() * 2u, hipMemcpyDeviceToHost));
+        for (size_t i = 0; i < got_dual.size(); ++i) {
+            if (got_dual[i] != got[i] || got_peer[i] != got[i]) {
+                std::printf("FAIL 8a8_rb32 peer_out mismatch at %zu\n", i);
+                return false;
+            }
+        }
+    }
+
     if (!mixed && rate_x2 == 8u && (n % 256u) == 0u && rows >= 128u) {
         Dev<float> d_rs(rows);
         Dev<int32_t> d_slots(rows);

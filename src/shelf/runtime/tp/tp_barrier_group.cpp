@@ -55,7 +55,7 @@ Status TpBarrierGroup::initialize() {
         auto scope = shelf::gpu::ScopedDevice::create(devices_[static_cast<std::size_t>(r)]);
         if (!scope.ok()) return scope.status();
         hipEvent_t event = nullptr;
-        const hipError_t e = hipEventCreate(&event);
+        const hipError_t e = hipEventCreateWithFlags(&event, hipEventDisableTiming);
         if (e != hipSuccess) {
             return Status::hip_error("hipEventCreate tp ready", hipGetErrorString(e),
                                      __FILE__, __LINE__);
@@ -170,12 +170,12 @@ Status TpBarrierGroup::arrive(int rank, const TpSumTarget& target, hipStream_t s
             cv_.notify_all();
             return st;
         }
+        if (transport_ != nullptr)
+            for (int r = 0; r < rank_count_; ++r) transport_->advance_barrier(r);
         arrived_ = 0;
         ++open_barrier_;
         completed_barriers_ = open_barrier_;
         cv_.notify_all();
-        if (transport_ != nullptr)
-            for (int r = 0; r < rank_count_; ++r) transport_->advance_barrier(r);
         return Status::make_ok();
     }
     cv_.wait(lock, [&] { return completed_barriers_ > seq || aborted_; });
@@ -262,7 +262,8 @@ bool TpBarrierGroup::supports_fused_moe_oneshot() const noexcept {
     return transport_ != nullptr && transport_->supports_fused_moe_oneshot();
 }
 
-Status TpBarrierGroup::peer_write_target(int rank, std::size_t bytes, void*& peer_out) {
+Status TpBarrierGroup::peer_write_target(int rank, std::size_t bytes, hipStream_t stream,
+                                         void*& peer_out) {
     if (rank < 0 || rank >= rank_count_) {
         return Status::invalid_argument("tp barrier rank out of range", __FILE__, __LINE__);
     }
@@ -275,7 +276,20 @@ Status TpBarrierGroup::peer_write_target(int rank, std::size_t bytes, void*& pee
     if (transport_ == nullptr) {
         return Status::invalid_state("tp barrier group has no transport", __FILE__, __LINE__);
     }
-    return transport_->peer_write_target(rank, bytes, peer_out);
+    return transport_->peer_write_target(rank, bytes, stream, peer_out);
+}
+
+Status TpBarrierGroup::peer_write_target_graph(int rank, std::size_t bytes, uint32_t parity,
+                                               void*& peer_out) {
+    if (rank < 0 || rank >= rank_count_) {
+        return Status::invalid_argument("tp barrier rank out of range", __FILE__, __LINE__);
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (aborted_) return abort_status_;
+    if (transport_ == nullptr) {
+        return Status::invalid_state("tp barrier group has no transport", __FILE__, __LINE__);
+    }
+    return transport_->peer_write_target_graph(rank, bytes, parity, peer_out);
 }
 
 TpFineGrainedP2PView TpBarrierGroup::fine_grained_p2p_view(int rank) const noexcept {

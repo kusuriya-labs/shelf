@@ -67,20 +67,37 @@ Result<RT::ValueId> emit_qwen4_moe(Emitter& em,
                                         __FILE__, __LINE__);
     }
 
+    const bool fold_shared_in_ep =
+        geometry.ep_enabled && (geometry.axes_overlap || geometry.ep_folds_shared);
+    const bool skip_shared_for_tp_rank =
+        !geometry.ep_enabled && geometry.shared_scale == 0.0f;
+    const bool skip_shared_for_ep_rank =
+        fold_shared_in_ep && geometry.shared_scale == 0.0f;
+    const bool skip_shared = geometry.shared_scale == 0.0f;
+
     Status st = require_matrix(weights.router, geometry.global_experts, geometry.hidden,
                                "router");
     if (!st.ok()) return st;
-    st = require_matrix(weights.shared_gate, 1u, geometry.hidden, "shared_gate");
-    if (!st.ok()) return st;
-    st = require_matrix(weights.shared_gate_proj, geometry.shared_intermediate,
-                        geometry.hidden, "shared_gate_proj");
-    if (!st.ok()) return st;
-    st = require_matrix(weights.shared_up_proj, geometry.shared_intermediate,
-                        geometry.hidden, "shared_up_proj");
-    if (!st.ok()) return st;
-    st = require_matrix(weights.shared_down_proj, geometry.hidden,
-                        geometry.shared_intermediate, "shared_down_proj");
-    if (!st.ok()) return st;
+    if (!skip_shared) {
+        if (indices.w_shared_gate == UINT32_MAX ||
+            indices.w_shared_gate_proj == UINT32_MAX ||
+            indices.w_shared_up_proj == UINT32_MAX ||
+            indices.w_shared_down_proj == UINT32_MAX) {
+            return Status::invalid_argument("Qwen4 MoE shared expert weights not loaded",
+                                            __FILE__, __LINE__);
+        }
+        st = require_matrix(weights.shared_gate, 1u, geometry.hidden, "shared_gate");
+        if (!st.ok()) return st;
+        st = require_matrix(weights.shared_gate_proj, geometry.shared_intermediate,
+                            geometry.hidden, "shared_gate_proj");
+        if (!st.ok()) return st;
+        st = require_matrix(weights.shared_up_proj, geometry.shared_intermediate,
+                            geometry.hidden, "shared_up_proj");
+        if (!st.ok()) return st;
+        st = require_matrix(weights.shared_down_proj, geometry.hidden,
+                            geometry.shared_intermediate, "shared_down_proj");
+        if (!st.ok()) return st;
+    }
     st = require_experts(weights.gate_experts, weights.gate_experts_host,
                          geometry.local_experts, geometry.intermediate, geometry.hidden,
                          "gate_experts");
@@ -94,13 +111,6 @@ Result<RT::ValueId> emit_qwen4_moe(Emitter& em,
                          "down_experts");
     if (!st.ok()) return st;
 
-    const bool fold_shared_in_ep =
-        geometry.ep_enabled && (geometry.axes_overlap || geometry.ep_folds_shared);
-    const bool skip_shared_for_tp_rank =
-        !geometry.ep_enabled && geometry.shared_scale == 0.0f;
-    const bool skip_shared_for_ep_rank =
-        fold_shared_in_ep && geometry.shared_scale == 0.0f;
-    const bool skip_shared = skip_shared_for_tp_rank || skip_shared_for_ep_rank;
     const RT::ValueId logits = em.linear_with_lora(
         weights.router, indices.w_router, post_norm, indices.lora_router,
         std::string(debug_prefix) + "moe_router_logits", RT::ValueDType::F32);
@@ -154,7 +164,7 @@ Result<RT::ValueId> emit_qwen4_moe(Emitter& em,
         em.pg.nodes.back().debug_name = std::string(debug_prefix) + "moe_expert_out";
     }
 
-    if (skip_shared) {
+    if (skip_shared_for_tp_rank || skip_shared_for_ep_rank) {
         RT::ValueId output = em.value(geometry.hidden);
         RT::MoeCombineNode n;
         n.shape = RT::RowwiseShapeKey{geometry.hidden};
@@ -166,33 +176,37 @@ Result<RT::ValueId> emit_qwen4_moe(Emitter& em,
         em.pg.nodes.back().ep_combine = skip_shared_for_ep_rank ? 1u : 0u;
         return output;
     }
-    const RT::ValueId shared_gate = em.linear_with_lora(
-        weights.shared_gate_proj, indices.w_shared_gate_proj, post_norm,
-        indices.lora_shared_gate_proj, std::string(debug_prefix) + "moe_shared_gate");
-    const RT::ValueId shared_up = em.linear_with_lora(
-        weights.shared_up_proj, indices.w_shared_up_proj, post_norm,
-        indices.lora_shared_up_proj, std::string(debug_prefix) + "moe_shared_up");
-    const RT::ValueId shared_act = em.value(geometry.shared_intermediate);
-    {
-        RT::SwiGluNode n{RT::RowwiseShapeKey{geometry.shared_intermediate}};
-        em.emit(RT::PrimitiveNode{n}, {shared_gate, shared_up}, {shared_act});
-    }
-    em.pg.nodes.back().debug_name = std::string(debug_prefix) + "moe_shared_act";
-    RT::ValueId shared_out = em.linear_with_lora(
-        weights.shared_down_proj, indices.w_shared_down_proj, shared_act,
-        indices.lora_shared_down_proj, std::string(debug_prefix) + "moe_shared_out");
-    if (geometry.shared_scale != 1.0f) {
-        RT::ValueId scaled = em.value(geometry.hidden);
-        em.emit(RT::PrimitiveNode{RT::ScaleNode{RT::RowwiseShapeKey{geometry.hidden},
-                                                geometry.shared_scale}},
-                {shared_out}, {scaled});
-        shared_out = scaled;
-    }
-    em.pg.nodes.back().debug_name = std::string(debug_prefix) + "moe_shared_out";
-    const RT::ValueId shared_weight = em.value(1u, RT::ValueDType::F32);
-    {
-        RT::SigmoidNode n{RT::RowwiseShapeKey{1u}};
-        em.emit(RT::PrimitiveNode{n}, {*shared_logit}, {shared_weight});
+    RT::ValueId shared_out = post_norm;
+    RT::ValueId shared_weight = logits;
+    if (!skip_shared) {
+        const RT::ValueId shared_gate = em.linear_with_lora(
+            weights.shared_gate_proj, indices.w_shared_gate_proj, post_norm,
+            indices.lora_shared_gate_proj, std::string(debug_prefix) + "moe_shared_gate");
+        const RT::ValueId shared_up = em.linear_with_lora(
+            weights.shared_up_proj, indices.w_shared_up_proj, post_norm,
+            indices.lora_shared_up_proj, std::string(debug_prefix) + "moe_shared_up");
+        const RT::ValueId shared_act = em.value(geometry.shared_intermediate);
+        {
+            RT::SwiGluNode n{RT::RowwiseShapeKey{geometry.shared_intermediate}};
+            em.emit(RT::PrimitiveNode{n}, {shared_gate, shared_up}, {shared_act});
+        }
+        em.pg.nodes.back().debug_name = std::string(debug_prefix) + "moe_shared_act";
+        shared_out = em.linear_with_lora(
+            weights.shared_down_proj, indices.w_shared_down_proj, shared_act,
+            indices.lora_shared_down_proj, std::string(debug_prefix) + "moe_shared_out");
+        if (geometry.shared_scale != 1.0f) {
+            RT::ValueId scaled = em.value(geometry.hidden);
+            em.emit(RT::PrimitiveNode{RT::ScaleNode{RT::RowwiseShapeKey{geometry.hidden},
+                                                    geometry.shared_scale}},
+                    {shared_out}, {scaled});
+            shared_out = scaled;
+        }
+        em.pg.nodes.back().debug_name = std::string(debug_prefix) + "moe_shared_out";
+        shared_weight = em.value(1u, RT::ValueDType::F32);
+        {
+            RT::SigmoidNode n{RT::RowwiseShapeKey{1u}};
+            em.emit(RT::PrimitiveNode{n}, {*shared_logit}, {shared_weight});
+        }
     }
 
     RT::ValueId output = em.value(geometry.hidden);
@@ -235,16 +249,19 @@ Result<RT::ValueId> emit_qwen4_moe(Emitter& em,
     em.pg.nodes.back().tp_combine = geometry.tp_size > 1u ? 1u : 0u;
     em.pg.nodes.back().ep_combine = 1;
     RT::ValueId shared_contribution = em.value(geometry.hidden);
-    {
+    if (skip_shared) {
+        em.emit(RT::PrimitiveNode{RT::ScaleNode{RT::RowwiseShapeKey{geometry.hidden}, 0.0f}},
+                {post_norm}, {shared_contribution});
+    } else {
         RT::MoeCombineNode n;
         n.shape = RT::RowwiseShapeKey{geometry.hidden};
         n.top_k = geometry.top_k;
         n.include_experts = false;
         em.emit(RT::PrimitiveNode{n}, {expert_out, shared_out, shared_weight},
                 {shared_contribution});
-        em.pg.nodes.back().debug_name = std::string(debug_prefix) + "moe_shared_combine";
-        em.pg.nodes.back().tp_combine = 1;
     }
+    em.pg.nodes.back().debug_name = std::string(debug_prefix) + "moe_shared_combine";
+    em.pg.nodes.back().tp_combine = 1;
     {
         RT::ResidualAddNode add{RT::RowwiseShapeKey{geometry.hidden}};
         em.emit(RT::PrimitiveNode{add}, {routed, shared_contribution}, {output});

@@ -7,6 +7,7 @@
 #include <shelf/models/qwen4/model/layer_lowering.h>
 #include <shelf/models/qwen4/moe/moe_lowering.h>
 #include <shelf/models/qwen4/model/qsa_lowering.h>
+#include <shelf/models/qwen4/weights/tp_plan.h>
 #include <shelf/quantization/exl3/exl3_mod4.h>
 #include <shelf/runtime/graph/primitive_node.h>
 
@@ -37,10 +38,10 @@ struct LayerWeightIndices {
     std::uint32_t gdn_a = 0;
     std::uint32_t gdn_out = 0;
     std::uint32_t router = 0;
-    std::uint32_t shared_gate = 0;
-    std::uint32_t shared_gate_proj = 0;
-    std::uint32_t shared_up_proj = 0;
-    std::uint32_t shared_down_proj = 0;
+    std::uint32_t shared_gate = UINT32_MAX;
+    std::uint32_t shared_gate_proj = UINT32_MAX;
+    std::uint32_t shared_up_proj = UINT32_MAX;
+    std::uint32_t shared_down_proj = UINT32_MAX;
     std::uint32_t gate_experts = 0;
     std::uint32_t up_experts = 0;
     std::uint32_t down_experts = 0;
@@ -297,10 +298,12 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
             idx.index_qk = add_weight(lw.attention.index_qk_proj);
         }
         idx.router = add_weight(ffn.router);
-        idx.shared_gate = add_weight(ffn.shared_gate);
-        idx.shared_gate_proj = add_weight(ffn.shared_gate_proj);
-        idx.shared_up_proj = add_weight(ffn.shared_up_proj);
-        idx.shared_down_proj = add_weight(ffn.shared_down_proj);
+        if (ffn.shared_gate.rows != 0u) {
+            idx.shared_gate = add_weight(ffn.shared_gate);
+            idx.shared_gate_proj = add_weight(ffn.shared_gate_proj);
+            idx.shared_up_proj = add_weight(ffn.shared_up_proj);
+            idx.shared_down_proj = add_weight(ffn.shared_down_proj);
+        }
         idx.gate_experts = add_weight(ffn.gate_experts);
         idx.up_experts = add_weight(ffn.up_experts);
         idx.down_experts = add_weight(ffn.down_experts);
@@ -651,15 +654,13 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
         }
 
         const std::uint32_t ep_size = options.ep_size == 0u ? 1u : options.ep_size;
-        const bool ep_folds_shared = options.ep_enabled && options.ep_size == 4u && expert_tp_size == 1u;
+        const bool ep_folds_shared = options.ep_enabled && ep_size >= 2u && expert_tp_size == 1u;
         const bool shared_sharded = ffn.shared_gate_proj.partition.has_value();
         const std::uint32_t layer_shared_intermediate =
             shared_sharded ? ffn.shared_gate_proj.rows : shared_intermediate;
-        const bool owns_shared = shared_sharded
-            ? true
-            : (ep_folds_shared
-                ? ((static_cast<std::uint32_t>(li) % ep_size) == options.ep_rank)
-                : (options.tp_rank == 0u));
+        const bool owns_shared = qwen4_layer_owns_shared_expert(
+            li, shared_sharded, options.tp_rank, options.ep_enabled, ep_size,
+            options.ep_rank, expert_tp_size);
         layer.moe_geometry = {
             global_experts,
             local_experts,
@@ -1007,10 +1008,14 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     const std::uint32_t attn_v = add_weight(lw.attention.v_proj);
     const std::uint32_t attn_o = add_weight(lw.attention.o_proj);
     const std::uint32_t router = add_weight(ffn.router);
-    const std::uint32_t shared_gate = add_weight(ffn.shared_gate);
-    const std::uint32_t shared_gate_proj = add_weight(ffn.shared_gate_proj);
-    const std::uint32_t shared_up_proj = add_weight(ffn.shared_up_proj);
-    const std::uint32_t shared_down_proj = add_weight(ffn.shared_down_proj);
+    const std::uint32_t shared_gate =
+        ffn.shared_gate.rows != 0u ? add_weight(ffn.shared_gate) : UINT32_MAX;
+    const std::uint32_t shared_gate_proj =
+        ffn.shared_gate_proj.rows != 0u ? add_weight(ffn.shared_gate_proj) : UINT32_MAX;
+    const std::uint32_t shared_up_proj =
+        ffn.shared_up_proj.rows != 0u ? add_weight(ffn.shared_up_proj) : UINT32_MAX;
+    const std::uint32_t shared_down_proj =
+        ffn.shared_down_proj.rows != 0u ? add_weight(ffn.shared_down_proj) : UINT32_MAX;
     const std::uint32_t gate_experts = add_weight(ffn.gate_experts);
     const std::uint32_t up_experts = add_weight(ffn.up_experts);
     const std::uint32_t down_experts = add_weight(ffn.down_experts);
@@ -1149,13 +1154,14 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     layer.qsa_indices.attention.p_k_norm = p_k_norm;
     layer.qsa_indices.attention.state_index = 0u;
 
-    const bool mtp_ep_folds_shared = options.ep_enabled && options.ep_size == 4u && expert_tp_size == 1u;
+    const bool mtp_ep_folds_shared =
+        options.ep_enabled && options.ep_size >= 2u && expert_tp_size == 1u;
     const bool mtp_shared_sharded = weights.mtp_ffn.shared_gate_proj.partition.has_value();
     const std::uint32_t mtp_shared_intermediate =
         mtp_shared_sharded ? weights.mtp_ffn.shared_gate_proj.rows : shared_intermediate;
-    const bool mtp_owns_shared = mtp_shared_sharded
-        ? true
-        : (mtp_ep_folds_shared ? (options.ep_rank == 0u) : (options.tp_rank == 0u));
+    const bool mtp_owns_shared = qwen4_layer_owns_shared_expert(
+        0u, mtp_shared_sharded, options.tp_rank, options.ep_enabled, options.ep_size,
+        options.ep_rank, expert_tp_size);
     layer.moe_geometry = {
         global_experts,
         local_experts,

@@ -141,7 +141,8 @@ Result<TensorPartitionPlan> build_tp_plan(const Qwen4TextConfig& config,
     request.lm_head_tp_rank = lm_head_tp_rank;
     request.shard_lm_head = shard_lm_head;
     request.shard_mtp = shard_mtp;
-    request.shard_shared_expert = (tp_size > 1u && ep_size == 1u);
+    request.shard_shared_expert =
+        qwen4_should_shard_shared_expert(tp_size, ep_size, backbone_tp_size);
     return build_qwen4_tp_plan(config, request);
 }
 
@@ -242,9 +243,9 @@ Result<MatrixWeight> load_expert_matrix(const qqb::QuantizedModelReader& reader,
 
 Status load_shared_moe(const qqb::QuantizedModelReader& reader, const std::string& prefix,
                        GpuArena& arena, hipStream_t stream, const WeightLoadOptions& options,
-                       Qwen4ExpMoeWeights& out) {
+                       Qwen4ExpMoeWeights& out, bool load_shared_weights = true) {
     return ::shelf::qwen4::moe::load_shared_expert(reader, prefix, arena, stream, options,
-                                                   out, "Qwen4Exp");
+                                                   out, "Qwen4Exp", load_shared_weights);
 }
 
 Status load_routed_moe(const qqb::QuantizedModelReader& reader, const std::string& prefix,
@@ -272,8 +273,9 @@ Status load_moe(const qqb::QuantizedModelReader& reader, const std::string& pref
                 shelf::weights::PinnedHostArena& host_arena, GpuArena& arena,
                 hipStream_t stream, const WeightLoadOptions& options,
                 Qwen4ExpMoeWeights& out, std::uint32_t ep_size = 0u,
-                std::uint32_t ep_rank = 0u) {
-    Status st = load_shared_moe(reader, prefix, arena, stream, options, out);
+                std::uint32_t ep_rank = 0u, bool load_shared_weights = true) {
+    Status st = load_shared_moe(reader, prefix, arena, stream, options, out,
+                                load_shared_weights);
     if (!st.ok()) return st;
     return load_routed_moe(reader, prefix, config, tp_size, tp_rank, host_experts,
                            host_arena, arena, stream, out, ep_size, ep_rank);
@@ -376,8 +378,13 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
     out.ffn.resize(config.num_hidden_layers);
     out.mtp_split = options.mtp_split;
 
+    const bool ep_active = options.ep_enabled || ep_size > 1u;
+    const bool shard_shared =
+        qwen4_should_shard_shared_expert(options.tp_size, ep_size, backbone_tp_size) &&
+        qwen4_shared_expert_shardable(config.ffn.shared_expert_intermediate_size,
+                                      backbone_tp_size);
     const auto emit_ffn = [&](const qqb::QuantizedModelReader& layer_reader,
-                              const std::string& prefix,
+                              const std::string& prefix, std::size_t layer_idx,
                               const WeightLoadOptions& layer_options,
                               Qwen4ExpMoeWeights& ffn) {
         const bool unsplit_mtp = !options.mtp_split && prefix == "mtp.layers.0.";
@@ -385,11 +392,17 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
         const std::uint32_t eff_tp_rank = unsplit_mtp ? 0u : options.tp_rank;
         const std::uint32_t eff_ep = unsplit_mtp ? 1u : ep_size;
         const std::uint32_t eff_ep_rank = unsplit_mtp ? 0u : ep_rank;
+        const bool eff_ep_active = !unsplit_mtp && ep_active;
+        const std::uint32_t eff_bb_rank = unsplit_mtp ? 0u : backbone_tp_rank;
+        const bool eff_shared_sharded = !unsplit_mtp && shard_shared;
+        const bool load_shared = qwen4_layer_owns_shared_expert(
+            layer_idx, eff_shared_sharded, eff_bb_rank, eff_ep_active, eff_ep,
+            eff_ep_rank, eff_tp);
         return hybrid
-            ? load_shared_moe(layer_reader, prefix, arena, stream, layer_options, ffn)
+            ? load_shared_moe(layer_reader, prefix, arena, stream, layer_options, ffn, load_shared)
             : load_moe(layer_reader, prefix, config, eff_tp, eff_tp_rank,
                        options.moe_host_experts, out.expert_host, arena, stream,
-                       layer_options, ffn, eff_ep, eff_ep_rank);
+                       layer_options, ffn, eff_ep, eff_ep_rank, load_shared);
     };
 
     Qwen4RankLoadOptions rank_options;
@@ -920,25 +933,34 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
 
         st = expect_matrix(ffn.router, global_experts, hidden, "mlp.gate");
         if (!st.ok()) return st;
-        st = expect_matrix(ffn.shared_gate, 1u, hidden, "mlp.shared_expert_gate");
-        if (!st.ok()) return st;
-        std::uint32_t local_shared = shared_intermediate;
-        if (ffn.shared_gate_proj.partition.has_value()) {
-            std::uint64_t sh_off = 0u;
-            std::uint64_t sh_ext = 0u;
-            qwen4_shared_expert_slice(shared_intermediate, tp_size, tp_rank, layer,
-                                      sh_off, sh_ext);
-            local_shared = static_cast<std::uint32_t>(sh_ext);
+        const bool shared_sharded = ffn.shared_gate_proj.partition.has_value();
+        const bool owns_shared = qwen4_layer_owns_shared_expert(
+            layer, shared_sharded, tp_rank, ep_size > 1u, ep_size, ep_rank, expert_tp_size);
+        if (owns_shared) {
+            st = expect_matrix(ffn.shared_gate, 1u, hidden, "mlp.shared_expert_gate");
+            if (!st.ok()) return st;
+            std::uint32_t local_shared = shared_intermediate;
+            if (shared_sharded) {
+                std::uint64_t sh_off = 0u;
+                std::uint64_t sh_ext = 0u;
+                qwen4_shared_expert_slice(shared_intermediate, tp_size, tp_rank, layer,
+                                          sh_off, sh_ext);
+                local_shared = static_cast<std::uint32_t>(sh_ext);
+            }
+            st = expect_matrix(ffn.shared_gate_proj, local_shared, hidden,
+                               "shared_expert.gate_proj");
+            if (!st.ok()) return st;
+            st = expect_matrix(ffn.shared_up_proj, local_shared, hidden,
+                               "shared_expert.up_proj");
+            if (!st.ok()) return st;
+            st = expect_matrix(ffn.shared_down_proj, hidden, local_shared,
+                               "shared_expert.down_proj");
+            if (!st.ok()) return st;
+        } else if (ffn.shared_gate.rows != 0u || ffn.shared_gate_proj.rows != 0u ||
+                   ffn.shared_up_proj.rows != 0u || ffn.shared_down_proj.rows != 0u) {
+            return Status::invalid_argument(
+                "Qwen4Exp unexpected unowned shared_expert weights", __FILE__, __LINE__);
         }
-        st = expect_matrix(ffn.shared_gate_proj, local_shared, hidden,
-                           "shared_expert.gate_proj");
-        if (!st.ok()) return st;
-        st = expect_matrix(ffn.shared_up_proj, local_shared, hidden,
-                           "shared_expert.up_proj");
-        if (!st.ok()) return st;
-        st = expect_matrix(ffn.shared_down_proj, hidden, local_shared,
-                           "shared_expert.down_proj");
-        if (!st.ok()) return st;
 
         if (ffn.experts.global_experts != global_experts ||
             ffn.experts.local_experts != local_experts ||

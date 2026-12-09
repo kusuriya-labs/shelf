@@ -400,6 +400,7 @@ __global__ void __launch_bounds__(kCombineThreads) moe_combine_vec4_kernel(
     *reinterpret_cast<uint2*>(output + static_cast<size_t>(t) * features + f) = out_pack;
 }
 
+template <bool PeerOut = false>
 __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_vec8_kernel(
     shelf::bf16_t* __restrict__ output,
     const shelf::bf16_t* __restrict__ expert_output,
@@ -415,7 +416,8 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_vec8_kernel(
     uint32_t shared_gate_row_stride,
     bool include_experts,
     bool gate_sigmoid,
-    bool gate_bf16) {
+    bool gate_bf16,
+    shelf::bf16_t* __restrict__ peer_output) {
     const uint32_t t = blockIdx.x;
     if (t >= rows) return;
     const uint32_t tid = threadIdx.x;
@@ -437,6 +439,10 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_vec8_kernel(
         expert_output, s_row, s_weight, shared_output, gate, t, f, top_k,
         expert_row_stride, shared_row_stride, include_experts);
     *reinterpret_cast<uint4*>(output + static_cast<size_t>(t) * features + f) = out_pack;
+    if constexpr (PeerOut) {
+        *reinterpret_cast<uint4*>(peer_output + static_cast<size_t>(t) * features + f) = out_pack;
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
 }
 
 template <bool kWithRmsNorm>
@@ -694,7 +700,7 @@ hipError_t launch_moe_combine(
     bool include_experts,
     hipStream_t stream,
     bool gate_sigmoid, const float* cold, const int32_t* ids, const int32_t* slots,
-    bool gate_bf16) {
+    bool gate_bf16, shelf::bf16_t* peer_output) {
     if (output == nullptr || sel_weight == nullptr || slot_row_of == nullptr)
         return hipErrorInvalidValue;
     if (include_experts && expert_output == nullptr) return hipErrorInvalidValue;
@@ -716,13 +722,24 @@ hipError_t launch_moe_combine(
         (reinterpret_cast<uintptr_t>(output) & 15u) == 0u &&
         (!include_experts || (reinterpret_cast<uintptr_t>(expert_output) & 15u) == 0u) &&
         (shared_output == nullptr || (reinterpret_cast<uintptr_t>(shared_output) & 15u) == 0u);
+    if (peer_output != nullptr &&
+        (!vec8_ok || (reinterpret_cast<uintptr_t>(peer_output) & 15u) != 0u)) {
+        return hipErrorInvalidValue;
+    }
     if (vec8_ok) {
         const uint32_t vec_cols = features / 8u;
         const dim3 grid(rows, (vec_cols + kCombineVec8Threads - 1u) / kCombineVec8Threads);
-        moe_combine_vec8_kernel<<<grid, kCombineVec8Threads, 0, stream>>>(
-            output, expert_output, sel_weight, slot_row_of, shared_output, shared_gate_weight,
-            rows, top_k, features, expert_row_stride, shared_row_stride,
-            shared_gate_row_stride, include_experts, gate_sigmoid, gate_bf16);
+        if (peer_output != nullptr) {
+            moe_combine_vec8_kernel<true><<<grid, kCombineVec8Threads, 0, stream>>>(
+                output, expert_output, sel_weight, slot_row_of, shared_output, shared_gate_weight,
+                rows, top_k, features, expert_row_stride, shared_row_stride,
+                shared_gate_row_stride, include_experts, gate_sigmoid, gate_bf16, peer_output);
+        } else {
+            moe_combine_vec8_kernel<false><<<grid, kCombineVec8Threads, 0, stream>>>(
+                output, expert_output, sel_weight, slot_row_of, shared_output, shared_gate_weight,
+                rows, top_k, features, expert_row_stride, shared_row_stride,
+                shared_gate_row_stride, include_experts, gate_sigmoid, gate_bf16, nullptr);
+        }
         return hipGetLastError();
     }
     const bool vec4_ok =

@@ -471,16 +471,18 @@ void qwen4_35b_decode_megakernel_kernel(
                 case 14u: {
                     const uint32_t n_local = kEp2 ? args.ctrl->local_expert_count : kTopK;
                     const bool has_shared = (ld.w_shared_gate_proj != runtime::kNoWeight);
+                    const uint32_t shared_rows = has_shared
+                        ? args.weights[ld.w_shared_gate_proj].rows : 0u;
                     const bool shared_split8 =
                         has_shared &&
                         args.weights[ld.w_shared_gate_proj].format != kEncBf16 &&
                         args.weights[ld.w_shared_up_proj].format != kEncBf16 &&
-                        args.weights[ld.w_shared_gate_proj].rows == 512u &&
+                        (shared_rows == 512u || shared_rows == 256u) &&
                         args.weights[ld.w_shared_gate_proj].cols == 2048u &&
-                        args.weights[ld.w_shared_up_proj].rows == 512u &&
+                        args.weights[ld.w_shared_up_proj].rows == shared_rows &&
                         args.weights[ld.w_shared_up_proj].cols == 2048u;
                     const bool moe_fused_tp1 =
-                        !kEp2 && (kTpSize == 1u) && shared_split8 &&
+                        !kEp2 && (kTpSize == 1u) && shared_split8 && shared_rows == 512u &&
                         (ld.w_shared_down_proj != runtime::kNoWeight) &&
                         args.weights[ld.w_shared_down_proj].format != kEncBf16 &&
                         args.weights[ld.w_gate_experts].format != kEncBf16 &&
@@ -490,7 +492,7 @@ void qwen4_35b_decode_megakernel_kernel(
                         args.moe_inter == 512u;
                     pq_count = moe_fused_tp1
                         ? 0u
-                        : (n_local * 32u + ((has_shared && !shared_split8) ? 4u : 0u));
+                        : (n_local * 32u + ((has_shared && !shared_split8) ? (args.weights[ld.w_shared_down_proj].cols >> 7u) : 0u));
                     gemm_mode = kGemmMoeP1;
                     break;
                 }
@@ -911,16 +913,18 @@ void qwen4_35b_decode_megakernel_kernel(
             constexpr bool is_ep2_cur = kEp2;
             const uint32_t n_local_cur = kEp2 ? args.ctrl->local_expert_count : kTopK;
             const bool has_shared_cur = (ld.w_shared_gate_proj != runtime::kNoWeight);
+            const uint32_t shared_rows_cur = has_shared_cur
+                ? args.weights[ld.w_shared_gate_proj].rows : 0u;
             const bool shared_split8_cur =
                 has_shared_cur &&
                 args.weights[ld.w_shared_gate_proj].format != kEncBf16 &&
                 args.weights[ld.w_shared_up_proj].format != kEncBf16 &&
-                args.weights[ld.w_shared_gate_proj].rows == 512u &&
+                (shared_rows_cur == 512u || shared_rows_cur == 256u) &&
                 args.weights[ld.w_shared_gate_proj].cols == 2048u &&
-                args.weights[ld.w_shared_up_proj].rows == 512u &&
+                args.weights[ld.w_shared_up_proj].rows == shared_rows_cur &&
                 args.weights[ld.w_shared_up_proj].cols == 2048u;
             const bool moe_fused_tp1_cur =
-                !is_ep2_cur && (kTpSize == 1u) && shared_split8_cur &&
+                !is_ep2_cur && (kTpSize == 1u) && shared_split8_cur && shared_rows_cur == 512u &&
                 (ld.w_shared_down_proj != runtime::kNoWeight) &&
                 args.weights[ld.w_shared_down_proj].format != kEncBf16 &&
                 args.weights[ld.w_gate_experts].format != kEncBf16 &&
@@ -998,21 +1002,23 @@ void qwen4_35b_decode_megakernel_kernel(
                     const bool is_up = (cta >= 36u);
                     const uint32_t nb = (cta - 32u) & 3u;
                     const uint32_t w_sg = is_up ? ld.w_shared_up_proj : ld.w_shared_gate_proj;
-                    const float* yp_base =
-                        reinterpret_cast<const float*>(args.scratch + kQwen4_35bScratchOffYprime) +
-                        (is_up ? 4096u : 0u) + nb * 128u;
-                    if (tid < 128u) {
-                        float sum = 0.0f;
+                    if (nb < (args.weights[w_sg].rows >> 7u)) {
+                        const float* yp_base =
+                            reinterpret_cast<const float*>(args.scratch + kQwen4_35bScratchOffYprime) +
+                            (is_up ? 4096u : 0u) + nb * 128u;
+                        if (tid < 128u) {
+                            float sum = 0.0f;
 #pragma unroll
-                        for (uint32_t sp = 0u; sp < 8u; ++sp) sum += yp_base[sp * 512u + tid];
-                        s.u.exl3.accum[tid] = sum;
+                            for (uint32_t sp = 0u; sp < 8u; ++sp) sum += yp_base[sp * 512u + tid];
+                            s.u.exl3.accum[tid] = sum;
+                        }
+                        lds_barrier();
+                        const uint16_t* svh = static_cast<const uint16_t*>(args.weights[w_sg].payload.exl3.svh);
+                        bf16_t* dst_sg = reinterpret_cast<bf16_t*>(
+                            args.scratch +
+                            (is_up ? kQwen4_35bOffMoeSharedUp : kQwen4_35bOffMoeSharedGate));
+                        rotate_out_128_bf16(s.u.exl3.accum, svh + nb * 128u, dst_sg + nb * 128u, tid);
                     }
-                    lds_barrier();
-                    const uint16_t* svh = static_cast<const uint16_t*>(args.weights[w_sg].payload.exl3.svh);
-                    bf16_t* dst_sg = reinterpret_cast<bf16_t*>(
-                        args.scratch +
-                        (is_up ? kQwen4_35bOffMoeSharedUp : kQwen4_35bOffMoeSharedGate));
-                    rotate_out_128_bf16(s.u.exl3.accum, svh + nb * 128u, dst_sg + nb * 128u, tid);
                 }
                 grid_barrier(args.ctrl, s.base_epoch, tid);
             }
@@ -1434,6 +1440,7 @@ void qwen4_35b_decode_megakernel_kernel(
                             task_w = is_up ? ld.w_shared_up_proj : ld.w_shared_gate_proj;
                             task_exp = 0u;
                             task_nb = uu & 3u;
+                            if (task_nb >= (args.weights[task_w].rows >> 7u)) break;
                             task_in = sc_bf16(kQwen4_35bScratchOffMixed);
                             q_chunk_base = is_up ? 16u : 0u;
                             kc0 = sp * 2u;
@@ -1451,6 +1458,7 @@ void qwen4_35b_decode_megakernel_kernel(
                             task_w = is_up ? ld.w_shared_up_proj : ld.w_shared_gate_proj;
                             task_exp = 0u;
                             task_nb = (cta - 1u) & 3u;
+                            if (task_nb >= (args.weights[task_w].rows >> 7u)) break;
                             task_in = sc_bf16(kQwen4_35bScratchOffMixed);
                             task_out = reinterpret_cast<bf16_t*>(
                                 sc + (is_up ? kQwen4_35bOffMoeSharedUp : kQwen4_35bOffMoeSharedGate));

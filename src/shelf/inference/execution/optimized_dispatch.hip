@@ -700,7 +700,8 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
     const ::shelf::kernel::Exl3GdnProducer* gdn_producer,
     const ::shelf::kernel::Exl3AttnProducer* attn_producer,
     BoundaryDeferred* deferred,
-    const FinalProducer* final_producer) {
+    const FinalProducer* final_producer,
+    uint32_t output_slot = UINT32_MAX) {
     if (rows == 0u) return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
     if (ctx.exl3_xrot == nullptr || ctx.exl3_accum == nullptr)
         return Status::invalid_state("exl3 int8 linear: no EXL3 workspace", __FILE__, __LINE__);
@@ -900,12 +901,22 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
             }
             if (herr == hipSuccess) {
                 ++launches;
+                const bool peer_write =
+                    ctx.tp_peer_armed && ctx.tp_peer_out != nullptr &&
+                    output_slot != UINT32_MAX && output_slot == ctx.tp_peer_value &&
+                    r0 == 0u && n_rows == rows && rows == ctx.actual_rows &&
+                    e.output_col_offset == 0u && e.output_col_total == 0u &&
+                    dst.row_stride == n && (dst.row_stride & 7u) == 0u &&
+                    (reinterpret_cast<uintptr_t>(dst.ptr) & 15u) == 0u &&
+                    (reinterpret_cast<uintptr_t>(ctx.tp_peer_out) & 15u) == 0u;
                 herr = ::shelf::kernel::launch_exl3_mul24_prefill_8a8_rb32_gemmd(
                     codes, scales, code_stride, scale_stride_bytes,
                     static_cast<const uint16_t*>(e.payload.exl3.codes), e.payload.exl3.ka,
                     static_cast<int8_t*>(ctx.exl3_dense), ctl, svh, out_ptr, dst.row_stride,
-                    n_rows, n, k, stream, false, e.payload.exl3.half_rate, e.exl3_rate_blocks());
+                    n_rows, n, k, stream, false, e.payload.exl3.half_rate, e.exl3_rate_blocks(),
+                    peer_write ? ctx.tp_peer_out : nullptr);
                 if (herr == hipSuccess) {
+                    if (peer_write) ctx.tp_peer_written = true;
                     ++launches;
                     done = true;
                 }
@@ -1106,7 +1117,8 @@ Result<OptimizedLaunchResult> try_launch_linear_exl3_mul24(
     const uint32_t rows = rows_for(dst, ctx);
     return launch_linear_exl3_mul24_resolved(
         e, in, dst, rows, out_bf16, ctx, stream,
-        producer, gdn_producer, attn_producer, deferred, final_producer);
+        producer, gdn_producer, attn_producer, deferred, final_producer,
+        b.output_slots[0]);
 }
 
 Result<OptimizedLaunchResult> try_launch_mtp_fc_hidden_combine(

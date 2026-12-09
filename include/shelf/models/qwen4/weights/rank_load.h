@@ -61,7 +61,7 @@ Status load_qwen4_layer_body(const quantization::bundle::QuantizedModelReader& r
     st = load_qwen4_attention(reader, prefix, qwen_hybrid::layer_is_gdn(config, layer),
                               arena, stream, options, out.attention, who);
     if (!st.ok()) return st;
-    st = emit_ffn(reader, prefix, options, ffn_out);
+    st = emit_ffn(reader, prefix, layer, options, ffn_out);
     if (!st.ok()) return st;
     if (config.layer_has_ple(layer)) {
         st = load_qwen4_ple(reader, prefix, arena, stream, options, out.ple, who);
@@ -144,7 +144,7 @@ Status load_qwen4_mtp(const quantization::bundle::QuantizedModelReader& reader,
     st = load_qwen4_attention(reader, prefix, false, arena, stream, options,
                               out.layer.attention, who);
     if (!st.ok()) return st;
-    st = emit_ffn(reader, prefix, options, ffn_out);
+    st = emit_ffn(reader, prefix, 0u, options, ffn_out);
     if (!st.ok()) return st;
     out.present = true;
     return Status::make_ok();

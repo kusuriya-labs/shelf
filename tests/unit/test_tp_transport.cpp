@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -558,6 +559,105 @@ static void run_hier_4gpu_case(uint64_t kRows, uint32_t kHidden) {
     }
 }
 
+static void run_case_peer_write(TpTransport* transport, void* buffer_a, hipStream_t stream_a,
+                                void* buffer_b, hipStream_t stream_b, std::uint64_t rows,
+                                std::uint32_t features, int iters, std::size_t capacity) {
+    const std::size_t bytes = static_cast<std::size_t>(rows) * features * 2u;
+    const std::size_t total = bytes * iters;
+    if (total > capacity) {
+        fail("peer_write test buffers too small");
+        return;
+    }
+    std::vector<std::uint8_t> host_a(total);
+    std::vector<std::uint8_t> host_b(total);
+    auto* ba = reinterpret_cast<std::uint16_t*>(host_a.data());
+    auto* bb = reinterpret_cast<std::uint16_t*>(host_b.data());
+    for (std::size_t i = 0; i < total / 2u; ++i) {
+        const float va = static_cast<float>((i * 41u + 3u) % 991u) * (1.0f / 64.0f) - 7.5f;
+        const float vb = static_cast<float>((i * 59u + 13u) % 983u) * (1.0f / 64.0f) - 7.5f;
+        ba[i] = shelf::f32_to_bf16_rne(va);
+        bb[i] = shelf::f32_to_bf16_rne(vb);
+    }
+    const std::vector<std::uint8_t> reference = make_reference(host_a, host_b, ValueDType::BF16);
+
+    setenv("SHELF_TP_PEER_WRITE", "0", 1);
+    void* disabled_ptr = nullptr;
+    check(transport->peer_write_target(0, bytes, stream_a, disabled_ptr).ok() &&
+              disabled_ptr == nullptr,
+          "SHELF_TP_PEER_WRITE=0 disables peer_write_target");
+    unsetenv("SHELF_TP_PEER_WRITE");
+
+    TpSumTarget target_a;
+    target_a.ptr = buffer_a;
+    target_a.rows = rows;
+    target_a.row_stride = features;
+    target_a.feature_count = features;
+    target_a.dtype = ValueDType::BF16;
+    TpSumTarget target_b = target_a;
+    target_b.ptr = buffer_b;
+
+    for (int it = 0; it < iters; ++it) {
+        const auto offset = bytes * it;
+        target_a.ptr = static_cast<std::uint8_t*>(buffer_a) + offset;
+        target_b.ptr = static_cast<std::uint8_t*>(buffer_b) + offset;
+        const bool direct_a = it % 3 != 1;
+        const bool direct_b = it % 3 != 2;
+        void* peer_a = nullptr;
+        void* peer_b = nullptr;
+        const Status pa = transport->peer_write_target(0, bytes, stream_a, peer_a);
+        const Status pb = transport->peer_write_target(1, bytes, stream_b, peer_b);
+        check(pa.ok() && pb.ok() && peer_a != nullptr && peer_b != nullptr,
+              "peer_write_target returns valid peer inbox pointers");
+        if (!pa.ok() || !pb.ok() || peer_a == nullptr || peer_b == nullptr) return;
+        {
+            auto scope = shelf::gpu::ScopedDevice::create(0);
+            check(scope.ok() &&
+                      hipMemcpyAsync(target_a.ptr, host_a.data() + offset, bytes, hipMemcpyHostToDevice, stream_a) == hipSuccess &&
+                      (!direct_a || hipMemcpyAsync(peer_a, host_a.data() + offset, bytes, hipMemcpyHostToDevice, stream_a) == hipSuccess),
+                  "peer_write upload rank0");
+        }
+        {
+            auto scope = shelf::gpu::ScopedDevice::create(1);
+            check(scope.ok() &&
+                      hipMemcpyAsync(target_b.ptr, host_b.data() + offset, bytes, hipMemcpyHostToDevice, stream_b) == hipSuccess &&
+                      (!direct_b || hipMemcpyAsync(peer_b, host_b.data() + offset, bytes, hipMemcpyHostToDevice, stream_b) == hipSuccess),
+                  "peer_write upload rank1");
+        }
+        std::vector<TpSumTarget> targets{target_a, target_b};
+        std::vector<hipStream_t> streams{stream_a, stream_b};
+        std::vector<hipEvent_t> ready{nullptr, nullptr};
+        std::vector<char> peer_written{static_cast<char>(direct_a), static_cast<char>(direct_b)};
+        TpSumInvocation inv{targets, streams, ready, direct_a && direct_b, peer_written};
+        const Status st = transport->sum_hidden(inv);
+        transport->advance_barrier(0);
+        transport->advance_barrier(1);
+        check(st.ok(), "peer_write sum_hidden iter=" + std::to_string(it) + ": " + st.message());
+        if (!st.ok()) return;
+    }
+    {
+        auto scope = shelf::gpu::ScopedDevice::create(0);
+        if (scope.ok() && hipStreamSynchronize(stream_a) != hipSuccess) fail("peer_write sync a");
+    }
+    {
+        auto scope = shelf::gpu::ScopedDevice::create(1);
+        if (scope.ok() && hipStreamSynchronize(stream_b) != hipSuccess) fail("peer_write sync b");
+    }
+    std::vector<std::uint8_t> got_a(total);
+    std::vector<std::uint8_t> got_b(total);
+    {
+        auto scope = shelf::gpu::ScopedDevice::create(0);
+        if (scope.ok() && hipMemcpy(got_a.data(), buffer_a, total, hipMemcpyDeviceToHost) != hipSuccess)
+            fail("peer_write download a");
+    }
+    {
+        auto scope = shelf::gpu::ScopedDevice::create(1);
+        if (scope.ok() && hipMemcpy(got_b.data(), buffer_b, total, hipMemcpyDeviceToHost) != hipSuccess)
+            fail("peer_write download b");
+    }
+    check(got_a == reference, "peer_write rank0 matches CPU reference");
+    check(got_b == reference, "peer_write rank1 matches CPU reference");
+}
+
 int main() {
     int device_count = 0;
     if (hipGetDeviceCount(&device_count) != hipSuccess || device_count < 2) {
@@ -620,6 +720,8 @@ int main() {
         if (transport->stream_signal_ready()) {
             run_case_signal(transport, buffer_a, stream_a, buffer_b, stream_b, 8,
                             kFeatures, 100);
+            run_case_peer_write(transport, buffer_a, stream_a, buffer_b, stream_b, 64,
+                                2048, 32, kMaxBytes);
         }
     }
 

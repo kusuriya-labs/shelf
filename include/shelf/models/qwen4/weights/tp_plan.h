@@ -7,6 +7,7 @@
 #include <shelf/weights/tensor_partition.h>
 
 #include <cstdint>
+#include <string>
 
 namespace shelf {
 namespace qwen4 {
@@ -34,6 +35,30 @@ inline bool qwen4_shared_expert_shardable(std::uint64_t shared_intermediate,
                                           std::uint32_t tp_size) noexcept {
     return tp_size > 1u && shared_intermediate >= 128ull * tp_size &&
            (shared_intermediate % 128ull) == 0u;
+}
+
+inline bool qwen4_should_shard_shared_expert(std::uint32_t tp_size,
+                                             std::uint32_t ep_size,
+                                             std::uint32_t backbone_tp_size) noexcept {
+    const std::uint32_t eff_ep = ep_size == 0u ? 1u : ep_size;
+    const std::uint32_t eff_bb = backbone_tp_size != 0u ? backbone_tp_size : tp_size;
+    return (tp_size > 1u && eff_ep == 1u) ||
+           (tp_size == 1u && eff_ep > 1u && eff_bb == eff_ep);
+}
+
+inline bool qwen4_layer_owns_shared_expert(std::size_t layer_index,
+                                           bool shared_sharded,
+                                           std::uint32_t tp_rank,
+                                           bool ep_enabled,
+                                           std::uint32_t ep_size,
+                                           std::uint32_t ep_rank,
+                                           std::uint32_t expert_tp_size) noexcept {
+    if (shared_sharded) return true;
+    const std::uint32_t eff_ep = ep_size == 0u ? 1u : ep_size;
+    if (ep_enabled && eff_ep >= 2u && expert_tp_size == 1u) {
+        return (static_cast<std::uint32_t>(layer_index) % eff_ep) == ep_rank;
+    }
+    return tp_rank == 0u;
 }
 
 inline void qwen4_shared_expert_slice(std::uint64_t shared_intermediate,

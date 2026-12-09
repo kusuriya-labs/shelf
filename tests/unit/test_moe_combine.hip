@@ -250,6 +250,29 @@ void run_case(const Case& spec, Device& d, hipStream_t stream) {
             exact = false;
     check(exact, tag + ": combine is bit identical to the expert-ascending f32 reference");
 
+    if (c.rows == 64u && c.shared) {
+        shelf::bf16_t* d_peer = alloc<shelf::bf16_t>(static_cast<std::size_t>(c.rows) * kFeatures);
+        const hipError_t perr = moe::launch_moe_combine(
+            d.out, d.expert_out, d.sel_weight, d.slot_row_of, d.shared_out, d.shared_gate,
+            c.rows, c.top_k, kFeatures, kFeatures, kFeatures, c.gate_stride, true, stream,
+            false, nullptr, nullptr, nullptr, false, d_peer);
+        check(perr == hipSuccess && hipStreamSynchronize(stream) == hipSuccess,
+              tag + ": launch_moe_combine with peer_output");
+        const std::vector<shelf::bf16_t> got_local =
+            d2h(d.out, static_cast<std::size_t>(c.rows) * kFeatures);
+        const std::vector<shelf::bf16_t> got_peer =
+            d2h(d_peer, static_cast<std::size_t>(c.rows) * kFeatures);
+        bool peer_exact = true;
+        for (std::size_t i = 0; i < want.size(); ++i) {
+            if (got_local[i].data != want[i].data || got_peer[i].data != want[i].data) {
+                peer_exact = false;
+                break;
+            }
+        }
+        check(peer_exact, tag + ": peer_output dual write matches local output bit-identically");
+        shelf::gpu::discard_cleanup_result(hipFree(d_peer));
+    }
+
 }
 
 // A crafted plan whose expert-ascending order and the reverse order give different f32

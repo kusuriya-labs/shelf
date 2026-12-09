@@ -2478,7 +2478,7 @@ void qwen4_35b_verify_megakernel_kernel(
                         const bool is_up = (cta >= 5u);
                         const uint32_t nb = (cta - 1u) & 3u;
                         const uint32_t w_sg = is_up ? ld.w_shared_up_proj : ld.w_shared_gate_proj;
-                        if (args.weights[w_sg].format != kEncBf16) {
+                        if (nb < (args.weights[w_sg].rows >> 7u) && args.weights[w_sg].format != kEncBf16) {
                             const float* yp = reinterpret_cast<const float*>(
                                 args.scratch + kQwen4_35bVerifyOffYprime) +
                                 (is_up ? (m_p * 4096u) : 0u) + nb * 128u;
@@ -2545,12 +2545,14 @@ void qwen4_35b_verify_megakernel_kernel(
                             const uint32_t m = sw_i >> 2u;
                             const uint32_t kc = sw_i & 3u;
                             const auto& sdw = args.weights[ld.w_shared_down_proj];
-                            const uint16_t* suh = static_cast<const uint16_t*>(sdw.payload.exl3.suh);
-                            quantize_128_chunk_suh(
-                                sc_bf16(kQwen4_35bVerifyOffMoeSharedGate) + m * kI,
-                                sc_bf16(kQwen4_35bVerifyOffMoeSharedUp) + m * kI,
-                                suh, kc, lane, true,
-                                sc_qc() + gw * 32u, sc_qs() + gw);
+                            if (kc < (sdw.cols >> 7u)) {
+                                const uint16_t* suh = static_cast<const uint16_t*>(sdw.payload.exl3.suh);
+                                quantize_128_chunk_suh(
+                                    sc_bf16(kQwen4_35bVerifyOffMoeSharedGate) + m * kI,
+                                    sc_bf16(kQwen4_35bVerifyOffMoeSharedUp) + m * kI,
+                                    suh, kc, lane, true,
+                                    sc_qc() + gw * 32u, sc_qs() + gw);
+                            }
                         }
                     }
                     grid_barrier(args.ctrl, s.base_epoch, p_tid);
@@ -3072,6 +3074,9 @@ void qwen4_35b_verify_megakernel_kernel(
                         const uint32_t sp = u >> 2u;
                         task_w = is_up ? ld.w_shared_up_proj : ld.w_shared_gate_proj;
                         task_nb = u & 3u;
+                        if (task_nb >= (args.weights[task_w].rows >> 7u)) {
+                            active = false;
+                        }
                         task_in = sc_bf16(kQwen4_35bVerifyOffMixed);
                         task_out = sc_bf16(
                             is_up ? kQwen4_35bVerifyOffMoeSharedUp : kQwen4_35bVerifyOffMoeSharedGate);

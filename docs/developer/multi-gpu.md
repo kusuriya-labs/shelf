@@ -57,7 +57,7 @@ backbone を複製しつつ、`vocab_size` が 128 × `world_size` で割り切�
 `world_size` で独立に語彙分割する。`--backbone-tp 2` を指定すると、4 GPU EP=4 構成で
 隣接ペア（`[0,1]` / `[2,3]`）ごとに backbone を TP=2 分割し、MoE と `lm_head` を
 4 GPU EP=4 で実行する 2 系統バリア構成（`tp_barrier` ペア + `ep_barrier` 全 4 GPU）になる。
-`ep_enabled && expert_tp_size == 1` では `shared_expert` を層ごとに単一オーナー
+`ep_enabled && expert_tp_size == 1` で共有行列を分割できない場合は、層ごとに単一オーナー
 （`layer_idx % ep_size == ep_rank`）のみが計算し、`MoeCombineNode`（`ep_combine = 1`）へ
 直接折り込んで直後の `HYPER_APPLY` と融合する。
 axes overlap・`--backbone-tp` ハイブリッド・独立 `lm_head` 語彙分割を実装しているのは現在
@@ -111,10 +111,10 @@ ContinuousBatcher (global, 1 個)
 - GDN: in_proj / conv は axis 0、out_proj は axis 1。recurrent state は rank-local
 - routed expert: gate/up は N 軸（axis 0）、down は K 軸（axis 1）。EXL3 TP=4 で `moe_intermediate_size / 128` が 4 で割り切れない場合は `expert_id % 4` 回転の Mod-4 128 要素ブロック分割を使う
 - qwen35moe の shared expert: gate/up は axis 0、down は axis 1
-- qwen4exp の shared expert: EP=4 / TP=1 では複製。EP=1 / TP>1 で 128 要素ブロックを各ランクに配分できる場合は行列を分割
+- qwen4exp / qwen4moe の shared expert: `EP=1 / TP>1` および `axes_overlap`（`TP=1 / EP>1 / backbone_tp == ep_size`）で 128 要素ブロックを各ランクに配分できる場合は行列を分割し、全ランクが部分和を計算して合算する。エキスパート行列の TP が 1 で共有行列を分割しない `EP>=2` 構成（`EP=4 / backbone_tp=2` 等）では層番号の剰余（`layer % ep_size`）で所有ランクを輪番割り当てし、非所有ランクは当該層の共有エキスパート重みをロードしない
 - lm_head: dense は vocab-parallel。qwen35moe は replicated。qwen4exp は
   checkpoint の量子化形式が許す場合に vocab-parallel
-- embedding / norm / router / `shared_expert_gate` は replicated
+- embedding / norm / router は replicated。Qwen4 の `shared_expert_gate` は共有行列の所有ランクが全行を保持する
 
 ### expert axis（EP）
 
@@ -159,8 +159,7 @@ routed expert partial
   backbone の `tp_combine` は EP group で reduce する。qwen4exp では routed と shared の
   両方を含む 1 個の MoE combine に `ep_combine` を付け、EP group で 1 回だけ reduce
   する。これにより routed 用と shared 用の 2 barrier を 1 barrier に畳む。
-- qwen4exp で routed expert の行列を分割しない EP=4 構成では、各層の shared expert を
-  その層の担当 EP rank が加算する。EP=1 で共有行列を列分割する構成では、全 TP rank が部分和を計算して合算する。
+- qwen4exp / qwen4moe で routed expert のエキスパート行列の TP が 1 で共有行列を分割しない `EP>=2` 構成では、共有行列を分割しない層について担当 EP rank（`layer % ep_size`）だけが加算し、共有行列を列分割する構成（`EP=1 / TP>1` や `EP=2 / backbone_tp=2`）では全ランクが部分和を計算して合算する。いずれの `EP>=2` 構成でも MoE combine 後の `TpCombineFusion::HyperApplyRmsNorm` 融合を有効化する。
 - reduction は f32 で累積し、最後に 1 回だけ bf16 へ丸める。
   peer 経路と host 経路は同じ contract を持つ。
 - `HipPeerTpTransport` は peer write ベースの対称 push reduce。
@@ -208,13 +207,15 @@ TP の inbox は `TpCoordinator::initialize` で確保する。推論中の `hip
   世代ごとの送信・消費完了イベントを確保する。
 - 語彙の argmax が有効で対応するスケジュールがある場合は、最大出力行数に対して送受信・行内部分和の領域とイベントを起動時に確保する。
 - 実行中の `sum_hidden` / `peer_write_target` は容量を
-  検査するだけで、確保も拡張もしない。容量不足は `Status::unsupported` で返す。
+  検査する。容量不足の場合、`peer_write_target` は空のポインタを返し、通常の集約も収まらなければ `sum_hidden` がエラーを返す。
 - `TpCoordinator::attach_aux_executor` は drafter の program から必要量を再計算し、
   worker 起動前に reserve する。
 
 ### StreamSignal combine（2 rank）
 
-双方向の peer 書き込みが可能な 2 rank では、両 worker が同じ世代に到着してから転送を投入する。送信側のストリームに部分和のコピーと完了イベントを記録する。直前のカーネルが相手の inbox に直接書いた rank はコピーを省く。両方のイベントを記録できたら各ストリームに相手のイベント待ちを投入し、両方の待ちを受理した時点で加算を投入する。
+送信側は、同じ偶奇番号の inbox を相手ランクが読み終えたことを示す `consumed` イベントをストリームで待つ。双方向 P2P が有効な 2 ランクでは、対応する EXL3 射影または MoE combine が、同じ BF16 ベクトルをローカル出力と相手の inbox に書き込み、システムスコープの release fence を実行する。
+
+両ランクがバリアに到着すると、直接書き込みを完了していないランクの部分和をコピーする。送信完了イベントを記録し、各ストリームで相手のイベントを待ってから加算する。`TpBarrierGroup::arrive` はロックを保持したままバッファの世代を進め、待機中のランクに完了を通知する。
 
 途中で失敗した場合はバリアを閉じ、待機中の worker に最初の失敗を返す。既に投入した待ちは記録済みのイベントだけに依存する。失敗したバッチの出力は破棄する。
 
@@ -224,12 +225,12 @@ TP の inbox は `TpCoordinator::initialize` で確保する。推論中の `hip
 全セグメントとデバイス間同期・末尾 `tp_argmax` までを単一の `TpWholeProgramGraphSlot` に
 連続キャプチャして再生する。
 
-- 各通信境界は、3 ピア同時書き込みの融合コピーカーネル（`tp_broadcast_copy_peers_kernel`）→
+- 通常の部分和の通信境界は、プロデューサからの直接書き込みまたはピアへのコピー（`tp_broadcast_copy_peers_kernel`）→
   coherent mapped ホストメモリ上の `tp_graph_barrier_kernel`（system-scope release/acquire）→
   `tp_combine` / `HyperApply` 融合カーネルの順でストリームへ記録される。
 - `inbox` は世代偶奇（`parity`）によるダブルバッファとし、単一グラフ内の連続ステップ間の
   上書き競合を防ぐ。各送信 wave は書き込み後に system-scope release、各受信 wave は読み出し前に acquire を実行する。
-  部分和の通信回数が奇数の場合と argmax の受信領域を使う場合は、グループごとに末尾で読み出し完了を待つ。
+  各グループはグラフの入口と出口でも同期する。グラフ内の偶奇番号は捕捉時に固定され、通常実行との切り替えや別グラフの再生をまたいでも、前回の読み出し完了後に inbox を再利用する。
   同期用のホストメモリをマップできない場合は分割経路を使う。ランクが失敗した場合はホストが中断フラグを設定し、GPU のバリア待ちを解除する。
 - 全ランクのキャプチャ可否・再生一致・インスタンス化成功は `TpBarrierGroup::agree_on_continuous_graph`
   でロックステップ合意し、異常時は中断伝播と分割経路へのフォールバックを行う。
@@ -313,7 +314,7 @@ plane の row reference が一致しない。MXFP4 の drift は FP8 と同じ�
 | Qwen3.8-27B QSA | 2 | — | 2 |
 | Qwen3.8-Flash-Next（qwen4_exp MoE） | 2 | 2 / 4 | 2 / 4 |
 | Qwen3.8-Flash-Next-DFlash2 drafter | — | — | 1 |
-| Qwen4-35B-A3B（qwen4_moe EXL3） | — | — | 2 |
+| Qwen4-35B-A3B（qwen4_moe EXL3） | — | 2 | 2 |
 
 - EP は routed expert を持つ model だけに意味がある。dense は EP で分割せず、
   EP グループごとに同じ計算を複製する（高速化しない）。

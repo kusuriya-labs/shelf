@@ -349,6 +349,11 @@ bool tp_oneshot_enabled() {
     return env == nullptr || env[0] == '\0' || env[0] != '0';
 }
 
+bool tp_peer_write_enabled() {
+    const char* env = std::getenv("SHELF_TP_PEER_WRITE");
+    return env == nullptr || env[0] == '\0' || env[0] != '0';
+}
+
 bool tp_debug_enabled() {
     static const bool enabled = [] {
         const char* env = std::getenv("SHELF_TP_DEBUG");
@@ -1454,12 +1459,15 @@ Status HipPeerTpTransport::enqueue_sum(const TpSumInvocation& invocation) {
     }
     const std::size_t parity = static_cast<std::size_t>(barrier_seq_[0] & 1u);
     const bool need_link_staging = !link_staging_.empty();
-    if (!invocation.peer_write_complete) {
-        for (std::size_t r = 0; r < rank_count; ++r) {
-            auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
-            if (!scope.ok()) return scope.status();
-            for (std::size_t q = 0; q < rank_count; ++q) {
-                if (q == r) continue;
+    for (std::size_t r = 0; r < rank_count; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+        if (!scope.ok()) return scope.status();
+        const bool rank_written = invocation.peer_written.empty()
+            ? invocation.peer_write_complete
+            : (invocation.peer_written[r] != 0);
+        for (std::size_t q = 0; q < rank_count; ++q) {
+            if (q == r) continue;
+            if (!rank_written) {
                 if ((!tp_reduce_legacy() || need_link_staging) && consumed_recorded_[q][r][parity] != 0) {
                     if (const auto err = hipStreamWaitEvent(invocation.streams[r],
                                            consumed_[q][r][parity], 0); err != hipSuccess) {
@@ -1483,24 +1491,11 @@ Status HipPeerTpTransport::enqueue_sum(const TpSumInvocation& invocation) {
                                      static_cast<uint32_t>(parity));
                     if (!st.ok()) return st;
                 }
-                if (const auto err = hipEventRecord(sent_[r][q][parity], invocation.streams[r]); err != hipSuccess) {
-                    return Status::hip_error("hipEventRecord tp send",
-                                             hipGetErrorString(err), __FILE__,
-                                             __LINE__);
-                }
             }
-        }
-    } else {
-        for (std::size_t r = 0; r < rank_count; ++r) {
-            auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
-            if (!scope.ok()) return scope.status();
-            for (std::size_t q = 0; q < rank_count; ++q) {
-                if (q == r) continue;
-                if (const auto err = hipEventRecord(sent_[r][q][parity], invocation.streams[r]); err != hipSuccess) {
-                    return Status::hip_error("hipEventRecord tp send",
-                                             hipGetErrorString(err), __FILE__,
-                                             __LINE__);
-                }
+            if (const auto err = hipEventRecord(sent_[r][q][parity], invocation.streams[r]); err != hipSuccess) {
+                return Status::hip_error("hipEventRecord tp send",
+                                         hipGetErrorString(err), __FILE__,
+                                         __LINE__);
             }
         }
     }
@@ -1515,16 +1510,17 @@ Status HipPeerTpTransport::enqueue_sum(const TpSumInvocation& invocation) {
                                          __LINE__);
             }
         }
-        if (!invocation.peer_write_complete) {
-            for (std::size_t q = 0; q < rank_count; ++q) {
-                if (q == r || peer_link_[q][r] != 0u) continue;
-                const hipError_t e = hipMemcpyAsync(inbox_[r][q][parity], link_staging_[2u * (q * rank_count + r) + parity],
-                                                    bytes, hipMemcpyHostToDevice,
-                                                    invocation.streams[r]);
-                if (e != hipSuccess) {
-                    return Status::hip_error("tp link H2D staging", hipGetErrorString(e),
-                                             __FILE__, __LINE__);
-                }
+        for (std::size_t q = 0; q < rank_count; ++q) {
+            const bool src_written = invocation.peer_written.empty()
+                ? invocation.peer_write_complete
+                : (invocation.peer_written[q] != 0);
+            if (q == r || src_written || peer_link_[q][r] != 0u) continue;
+            const hipError_t e = hipMemcpyAsync(inbox_[r][q][parity], link_staging_[2u * (q * rank_count + r) + parity],
+                                                bytes, hipMemcpyHostToDevice,
+                                                invocation.streams[r]);
+            if (e != hipSuccess) {
+                return Status::hip_error("tp link H2D staging", hipGetErrorString(e),
+                                         __FILE__, __LINE__);
             }
         }
         const auto& target = invocation.targets[r];
@@ -1774,23 +1770,60 @@ bool HipPeerTpTransport::supports_argmax_reduce() const noexcept {
     return verified_;
 }
 
-Status HipPeerTpTransport::peer_write_target(int rank, std::size_t bytes, void*& peer_out) {
+Status HipPeerTpTransport::peer_write_target(int rank, std::size_t bytes,
+                                             hipStream_t stream, void*& peer_out) {
     peer_out = nullptr;
+    if (!tp_peer_write_enabled() || tp_reduce_legacy()) return Status::make_ok();
     std::lock_guard<std::mutex> lock(mutex_);
     const std::size_t rank_count = devices_.size();
-    if (rank_count != 2) return Status::make_ok();
+    if (rank_count != 2u || !verified_) return Status::make_ok();
     if (rank < 0 || static_cast<std::size_t>(rank) >= rank_count) {
         return Status::invalid_argument("tp peer write rank out of range", __FILE__,
                                         __LINE__);
     }
-    if (bytes == 0) {
+    if (bytes == 0u) {
         return Status::invalid_argument("tp peer write target is empty", __FILE__, __LINE__);
     }
     if (inbox_bytes_.load(std::memory_order_relaxed) < bytes) return Status::make_ok();
-    const std::size_t peer = static_cast<std::size_t>(rank) == 0 ? 1 : 0;
+    const std::size_t r = static_cast<std::size_t>(rank);
+    const std::size_t peer = 1u - r;
     if (!peer_link_[0][1] || !peer_link_[1][0]) return Status::make_ok();
-    peer_out = inbox_[peer][static_cast<std::size_t>(rank)]
-                        [static_cast<std::size_t>(barrier_seq_[static_cast<std::size_t>(rank)] & 1u)];
+    const std::size_t parity = static_cast<std::size_t>(barrier_seq_[r] & 1u);
+    if (consumed_recorded_[peer][r][parity] != 0) {
+        auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+        if (!scope.ok()) return scope.status();
+        const hipError_t err = hipStreamWaitEvent(stream, consumed_[peer][r][parity], 0);
+        if (err != hipSuccess) {
+            return Status::hip_error("tp peer write reuse", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+    }
+    peer_out = inbox_[peer][r][parity];
+    return Status::make_ok();
+}
+
+Status HipPeerTpTransport::peer_write_target_graph(int rank, std::size_t bytes,
+                                                   uint32_t parity, void*& peer_out) {
+    peer_out = nullptr;
+    if (!tp_peer_write_enabled() || tp_reduce_legacy()) return Status::make_ok();
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::size_t rank_count = devices_.size();
+    if (rank_count != 2u || !verified_ || !supports_graph_capture()) return Status::make_ok();
+    if (rank < 0 || static_cast<std::size_t>(rank) >= rank_count) {
+        return Status::invalid_argument("tp peer write rank out of range", __FILE__,
+                                        __LINE__);
+    }
+    if (parity >= 2u) {
+        return Status::invalid_argument("tp peer write parity out of range", __FILE__,
+                                        __LINE__);
+    }
+    if (bytes == 0u || inbox_bytes_.load(std::memory_order_relaxed) < bytes) {
+        return Status::make_ok();
+    }
+    const std::size_t r = static_cast<std::size_t>(rank);
+    const std::size_t peer = 1u - r;
+    if (!peer_link_[0][1] || !peer_link_[1][0]) return Status::make_ok();
+    peer_out = inbox_[peer][r][parity];
     return Status::make_ok();
 }
 

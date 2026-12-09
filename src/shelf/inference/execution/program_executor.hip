@@ -1019,9 +1019,26 @@ static bool tp_graph_capture_due(const TpSegmentGraphCache& cache, std::size_t s
            cache.capture_rank[segment_index] < cache.capture_progress;
 }
 
+static bool tp_segment_graph_may_run(const ::shelf::runtime::Program& program,
+                                     const HostExecutionContext& ctx,
+                                     std::size_t segment_index) {
+    const TpSegmentGraphCache* cache = ctx.tp_segment_graphs;
+    if (cache == nullptr || segment_index >= cache->slots.size() ||
+        ctx.tp_graph_policy == TpGraphPolicy::Disabled) {
+        return false;
+    }
+    const TpSegmentGraphSlot& slot = cache->slots[segment_index];
+    if (slot.valid) return slot.key == cache->run_key;
+    return !slot.failed && tp_segment_pool_warm(ctx, program) &&
+           cache->capture_allowed && tp_graph_capture_due(*cache, segment_index) &&
+           ctx.tp_graph_policy == TpGraphPolicy::CaptureAndReplay;
+}
+
 static Status execute_tp_segment(const ::shelf::runtime::Program& program,
                                  HostExecutionContext& ctx, hipStream_t stream,
                                  uint32_t begin, uint32_t end, std::size_t segment_index) {
+    if (ctx.tp_peer_armed)
+        return execute_program_range(program, ctx, stream, begin, end);
     if (ctx.argmax_skip_dispatch != UINT32_MAX && ctx.argmax_skip_dispatch >= begin &&
         ctx.argmax_skip_dispatch < end)
         return execute_program_range(program, ctx, stream, begin, end);
@@ -1351,12 +1368,12 @@ static Status try_execute_tp_continuous_graph(
         if (eligible) {
             if (needed_tp_barriers != 0u) {
                 auto* b = (distinct_ep || ep_barrier == nullptr) ? barrier : ep_barrier;
-                if (b == nullptr || needed_tp_barriers + 1u > b->graph_max_barriers()) {
+                if (b == nullptr || needed_tp_barriers + 2u > b->graph_max_barriers()) {
                     eligible = false;
                 }
             }
             if (eligible && distinct_ep && needed_ep_barriers != 0u &&
-                needed_ep_barriers + 1u > ep_barrier->graph_max_barriers()) {
+                needed_ep_barriers + 2u > ep_barrier->graph_max_barriers()) {
                 eligible = false;
             }
         }
@@ -1423,16 +1440,33 @@ static Status try_execute_tp_continuous_graph(
         ctx.tp_peer_written = false;
         ctx.tp_peer_value = 0u;
 
-        for (std::size_t segment_index = 0u; segment_index < schedule.segments.size();
+        auto graph_boundary = [&]() -> Status {
+            if (needed_tp_barriers != 0u) {
+                auto* group = (distinct_ep || ep_barrier == nullptr) ? barrier : ep_barrier;
+                const int group_rank = (distinct_ep || ep_barrier == nullptr) ? rank : ep_rank;
+                Status st = group->record_graph_barrier(group_rank, tp_step++, stream);
+                if (!st.ok()) return st;
+            }
+            if (needed_ep_barriers != 0u)
+                return ep_barrier->record_graph_barrier(ep_rank, ep_step++, stream);
+            return Status::make_ok();
+        };
+        capture_status = graph_boundary();
+        for (std::size_t segment_index = 0u; capture_status.ok() && segment_index < schedule.segments.size();
              ++segment_index) {
             const ::shelf::runtime::TpProgramSegment& segment = schedule.segments[segment_index];
             const uint32_t seg_begin = segment.dispatch_begin;
             const bool combines = segment.barrier_after != ::shelf::runtime::TpBarrierKind::None;
             auto* active_barrier = segment.ep_scope ? ep_barrier : barrier;
             const int active_rank = segment.ep_scope ? ep_rank : rank;
+            const bool is_ep_group = distinct_ep && active_barrier == ep_barrier;
             HostResolvedValue value{};
             uint32_t producer_begin = seg_begin;
             bool use_argmax = false;
+            ctx.tp_peer_armed = false;
+            ctx.tp_peer_out = nullptr;
+            ctx.tp_peer_written = false;
+            ctx.tp_peer_value = 0u;
             if (combines) {
                 auto resolved = resolve_host_value(program, segment.combine_value, ctx);
                 if (!resolved.ok()) {
@@ -1445,6 +1479,25 @@ static Status try_execute_tp_continuous_graph(
                     segment.combine_local_cols != 0u &&
                     segment.combine_local_cols < value.feature_count &&
                     greedy_argmax_allowed(ctx) && active_barrier->supports_argmax_reduce();
+                const uint64_t arm_rows = probe_rows(value, ctx);
+                const uint64_t arm_bytes = arm_rows * static_cast<uint64_t>(value.row_stride) *
+                                           ::shelf::runtime::value_dtype_bytes(value.dtype);
+                if (arm_bytes != 0u && !use_argmax && segment.combine_local_cols == 0u) {
+                    const uint32_t peek_parity =
+                        (is_ep_group ? ep_inbox_steps : tp_inbox_steps) & 1u;
+                    void* peer = nullptr;
+                    Status peer_status = active_barrier->peer_write_target_graph(
+                        active_rank, static_cast<std::size_t>(arm_bytes), peek_parity, peer);
+                    if (!peer_status.ok()) {
+                        capture_status = peer_status;
+                        break;
+                    }
+                    if (peer != nullptr) {
+                        ctx.tp_peer_value = segment.combine_value.id;
+                        ctx.tp_peer_out = peer;
+                        ctx.tp_peer_armed = true;
+                    }
+                }
                 if (segment.combine_local_cols != 0u &&
                     segment.combine_local_cols < value.feature_count) {
                     uint32_t producer = segment.dispatch_end;
@@ -1554,13 +1607,18 @@ static Status try_execute_tp_continuous_graph(
                         capture_status = moe_bound.status();
                         break;
                     }
+                    if (moe_bound.value()) {
+                        ctx.tp_peer_armed = false;
+                        ctx.tp_peer_out = nullptr;
+                        ctx.tp_peer_written = false;
+                        ctx.tp_peer_value = 0u;
+                    }
                 }
             }
             capture_status = execute_program_range(program, ctx, stream, producer_begin, run_end);
             if (!capture_status.ok()) break;
             if (!combines) continue;
 
-            const bool is_ep_group = distinct_ep && active_barrier == ep_barrier;
             const uint32_t barrier_idx = is_ep_group ? ep_step++ : tp_step++;
             if (use_argmax) {
                 has_argmax = true;
@@ -1600,7 +1658,12 @@ static Status try_execute_tp_continuous_graph(
                 const uint32_t parity =
                     (is_ep_group ? ep_inbox_steps++ : tp_inbox_steps++) & 1u;
                 capture_status = active_barrier->record_graph_sum(
-                    active_rank, barrier_idx, parity, target, stream, false);
+                    active_rank, barrier_idx, parity, target, stream,
+                    ctx.tp_peer_armed && ctx.tp_peer_written);
+                ctx.tp_peer_armed = false;
+                ctx.tp_peer_out = nullptr;
+                ctx.tp_peer_written = false;
+                ctx.tp_peer_value = 0u;
                 if (!capture_status.ok()) break;
             }
             if (post_barrier_begin < segment.dispatch_end) {
@@ -1610,18 +1673,11 @@ static Status try_execute_tp_continuous_graph(
             }
         }
 
-        if (capture_status.ok() && ((tp_inbox_steps & 1u) != 0u || tp_step > tp_inbox_steps)) {
-            auto* b = (distinct_ep || ep_barrier == nullptr) ? barrier : ep_barrier;
-            const int r = (distinct_ep || ep_barrier == nullptr) ? rank : ep_rank;
-            if (b != nullptr) {
-                capture_status = b->record_graph_barrier(r, tp_step++, stream);
-            }
-        }
-        if (capture_status.ok() && distinct_ep &&
-            ((ep_inbox_steps & 1u) != 0u || ep_step > ep_inbox_steps)) {
-            capture_status = ep_barrier->record_graph_barrier(ep_rank, ep_step++, stream);
-        }
-
+        if (capture_status.ok()) capture_status = graph_boundary();
+        ctx.tp_peer_armed = false;
+        ctx.tp_peer_out = nullptr;
+        ctx.tp_peer_written = false;
+        ctx.tp_peer_value = 0u;
         ctx.argmax_skip_dispatch = UINT32_MAX;
         ctx.capturing_graph = prev_capture;
         const hipError_t end_err = hipStreamEndCapture(stream, &graph);
@@ -1775,10 +1831,13 @@ Status execute_program_tp_ranges(
             const uint64_t arm_rows = probe_rows(value, ctx);
             const uint64_t arm_bytes = arm_rows * static_cast<uint64_t>(value.row_stride) *
                                        ::shelf::runtime::value_dtype_bytes(value.dtype);
-            if (arm_bytes != 0 && !use_argmax) {
+            const bool allow_peer_write =
+                arm_bytes != 0 && !use_argmax && segment.combine_local_cols == 0u &&
+                (begin_dispatch != 0u || !tp_segment_graph_may_run(program, ctx, segment_index));
+            if (allow_peer_write) {
                 void* peer = nullptr;
                 Status peer_status = active_barrier->peer_write_target(
-                    active_rank, static_cast<std::size_t>(arm_bytes), peer);
+                    active_rank, static_cast<std::size_t>(arm_bytes), stream, peer);
                 if (!peer_status.ok()) return peer_status;
                 if (peer != nullptr) {
                     ctx.tp_peer_value = segment.combine_value.id;

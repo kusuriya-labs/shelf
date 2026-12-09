@@ -53,7 +53,10 @@ public:
     bool stream_signal_ready() const noexcept override;
 
     Status reserve(std::size_t bytes) override;
-    Status peer_write_target(int rank, std::size_t bytes, void*& peer_out) override;
+    Status peer_write_target(int rank, std::size_t bytes, hipStream_t stream,
+                             void*& peer_out) override;
+    Status peer_write_target_graph(int rank, std::size_t bytes, uint32_t parity,
+                                   void*& peer_out) override;
     bool peer_writable(std::size_t from, std::size_t to) const noexcept override {
         return verified_ && from < peer_link_.size() && to < peer_link_[from].size() && peer_link_[from][to];
     }

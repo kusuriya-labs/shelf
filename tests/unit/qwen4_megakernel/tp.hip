@@ -106,9 +106,11 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
         uint32_t w_sh_up = rt::kNoWeight;
         uint32_t w_sh_down = rt::kNoWeight;
         if (has_shared) {
-            w_sh_gate = add_bf16_weight(512u, kH, 1u, make_pattern_bf16(512ull * kH, 0.02f, 41u));
-            w_sh_up = add_bf16_weight(512u, kH, 1u, make_pattern_bf16(512ull * kH, 0.02f, 43u));
-            w_sh_down = add_bf16_weight(kH, 512u, 1u, make_pattern_bf16(static_cast<size_t>(kH) * 512u, 0.15f, 47u));
+            const uint32_t shared_inter = is_ep2 ? 512u : 256u;
+            const size_t elements = static_cast<size_t>(shared_inter) * kH;
+            w_sh_gate = add_bf16_weight(shared_inter, kH, 1u, make_pattern_bf16(elements, 0.02f, 41u));
+            w_sh_up = add_bf16_weight(shared_inter, kH, 1u, make_pattern_bf16(elements, 0.02f, 43u));
+            w_sh_down = add_bf16_weight(kH, shared_inter, 1u, make_pattern_bf16(elements, 0.15f, 47u));
         }
 
         const size_t exp_up_elems = static_cast<size_t>(local_experts) * moe_inter * kH;

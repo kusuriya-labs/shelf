@@ -164,9 +164,20 @@ public:
 
     virtual bool supports_fused_moe_oneshot() const noexcept { return false; }
 
-    virtual Status peer_write_target(int rank, std::size_t bytes, void*& peer_out) {
+    virtual Status peer_write_target(int rank, std::size_t bytes, hipStream_t stream,
+                                     void*& peer_out) {
         (void)rank;
         (void)bytes;
+        (void)stream;
+        peer_out = nullptr;
+        return Status::make_ok();
+    }
+
+    virtual Status peer_write_target_graph(int rank, std::size_t bytes, uint32_t parity,
+                                           void*& peer_out) {
+        (void)rank;
+        (void)bytes;
+        (void)parity;
         peer_out = nullptr;
         return Status::make_ok();
     }
@@ -252,9 +263,20 @@ public:
         return Status::make_ok();
     }
 
-    virtual Status peer_write_target(int rank, std::size_t bytes, void*& peer_out) {
+    virtual Status peer_write_target(int rank, std::size_t bytes, hipStream_t stream,
+                                     void*& peer_out) {
         (void)rank;
         (void)bytes;
+        (void)stream;
+        peer_out = nullptr;
+        return Status::make_ok();
+    }
+
+    virtual Status peer_write_target_graph(int rank, std::size_t bytes, uint32_t parity,
+                                           void*& peer_out) {
+        (void)rank;
+        (void)bytes;
+        (void)parity;
         peer_out = nullptr;
         return Status::make_ok();
     }

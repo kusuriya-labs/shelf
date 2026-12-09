@@ -263,7 +263,7 @@ Result<TpExecutionSchedule> build_tp_execution_schedule(
             current.barrier_after = TpBarrierKind::SumHidden;
             current.combine_value = combine;
             current.combine_local_cols = node.tp_combine_local_cols;
-            if (node.ep_combine == 0u || (ep_size == 4u && node.tp_combine == 0u))
+            if (node.ep_combine == 0u || (ep_size >= 2u && node.tp_combine == 0u))
                 try_fuse_combine_consumer(graph, program, group_end, combine, current);
             if ((node.ep_combine == 0u || (ep_size == 4u && node.tp_combine == 0u)) &&
                 node.tp_combine_local_cols == 0u &&

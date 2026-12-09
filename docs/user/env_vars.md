@@ -47,6 +47,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_TP_P2P_PROBE` | `1` | runtime | 起動時に方向ごとの peer 書き込みを検証する。`0` ではドライバーのアクセス可否を使う |
 | `SHELF_TP_FUSE` | `1` | runtime | `0` で HIP peer TP transport の融合を無効にする |
 | `SHELF_TP_FUSE_RMSNORM` | `1` | runtime | `0` で TP / EP combine 後の `HYPER_APPLY` と後続 `RMS_NORM` の単一カーネル融合を無効にする |
+| `SHELF_TP_PEER_WRITE` | `1` | runtime | `0` で 2 GPU 構成における出力プロデューサ（`exl3_mul24_prefill_8a8_rb32_gemmd` / `moe_combine_vec8_kernel`）から相手ランクの受信領域への直接 P2P 書き込みを無効化し、従来のコピー経由へ戻す |
 | `SHELF_TP_ONESHOT` | `1` | runtime | `0` で全方向 P2P 有効な 4 GPU デコード時の最大 16 行の BF16 用ワンショット AllReduce（`moe_combine + shared_gate + AR + hyper_apply [+ rms_norm]` 融合を含む）を無効にし、従来のブロードキャスト＋バリア経路へ戻す |
 | `SHELF_TP_HIER` | `1` | runtime | `0` で 4 GPU のイベント経路で、全方向 P2P を利用する階層通信を無効にする |
 | `SHELF_TP_HIER_MIN_BYTES` | `262144` | runtime | 4 GPU の階層通信を選ぶ最小入力サイズ。各 rank の行数 × 行ストライド × 2 バイトで判定する |

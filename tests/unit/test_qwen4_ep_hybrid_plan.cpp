@@ -537,11 +537,205 @@ void test_tp4_kv_replication_mod4_and_schedule() {
     }
 }
 
+void test_shared_expert_sharding_and_ep2_fusion() {
+    check(shelf::qwen4::qwen4_should_shard_shared_expert(2u, 1u, 2u),
+          "pure TP=2 shards shared expert");
+    check(shelf::qwen4::qwen4_should_shard_shared_expert(4u, 1u, 4u),
+          "pure TP=4 shards shared expert");
+    check(shelf::qwen4::qwen4_should_shard_shared_expert(1u, 2u, 2u),
+          "EP=2 axes_overlap shards shared expert");
+    check(!shelf::qwen4::qwen4_should_shard_shared_expert(1u, 2u, 1u),
+          "EP=2 non-overlap does not shard shared expert");
+    check(!shelf::qwen4::qwen4_should_shard_shared_expert(1u, 4u, 2u),
+          "EP=4 backbone_tp=2 does not shard shared expert");
+    check(!shelf::qwen4::qwen4_should_shard_shared_expert(2u, 2u, 2u),
+          "TP=2 EP=2 does not shard shared expert");
+    check(!shelf::qwen4::qwen4_should_shard_shared_expert(1u, 1u, 1u),
+          "single rank does not shard shared expert");
+
+    for (std::uint32_t li = 0u; li < 4u; ++li) {
+        check(shelf::qwen4::qwen4_layer_owns_shared_expert(li, true, 0u, true, 2u, 0u, 1u) &&
+                  shelf::qwen4::qwen4_layer_owns_shared_expert(li, true, 1u, true, 2u, 1u, 1u),
+              "sharded EP=2 owns shared expert on all layers and both ranks");
+        check(shelf::qwen4::qwen4_layer_owns_shared_expert(li, false, 0u, true, 2u, li % 2u, 1u) &&
+                  !shelf::qwen4::qwen4_layer_owns_shared_expert(li, false, 0u, true, 2u, (li + 1u) % 2u, 1u),
+              "unsharded EP=2 alternates shared expert owner by layer");
+        check(shelf::qwen4::qwen4_layer_owns_shared_expert(li, false, 0u, true, 4u, li % 4u, 1u) &&
+                  !shelf::qwen4::qwen4_layer_owns_shared_expert(li, false, 0u, true, 4u, (li + 1u) % 4u, 1u),
+              "unsharded EP=4 round-robins shared expert owner by layer");
+    }
+
+    auto cfg = make_flashnext_like_config();
+    check(!shelf::qwen4::qwen4_shared_expert_shardable(128u, 2u),
+          "128 shared_intermediate is not shardable across 2 ranks");
+    cfg.ffn.shared_expert_intermediate_size = 256u;
+    check(shelf::qwen4::qwen4_shared_expert_shardable(256u, 2u),
+          "256 shared_intermediate is shardable across 2 ranks");
+    for (std::uint32_t ep_rank = 0u; ep_rank < 2u; ++ep_rank) {
+        shelf::qwen4::Qwen4TpPlanRequest req;
+        req.tp_size = 1u;
+        req.tp_rank = 0u;
+        req.backbone_tp_size = 2u;
+        req.backbone_tp_rank = ep_rank;
+        req.lm_head_tp_size = 2u;
+        req.lm_head_tp_rank = ep_rank;
+        req.shard_lm_head = true;
+        req.shard_shared_expert =
+            shelf::qwen4::qwen4_should_shard_shared_expert(1u, 2u, 2u);
+        auto plan = shelf::qwen4::build_qwen4_tp_plan(cfg, req);
+        check(plan.ok(), "EP=2 axes_overlap plan builds");
+        if (plan.ok()) {
+            auto it = plan.value().tensors.find("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight");
+            check(it != plan.value().tensors.end() && it->second.count == 2u &&
+                      it->second.ranges.size() == 1u &&
+                      it->second.ranges[0].extent == cfg.ffn.shared_expert_intermediate_size / 2u,
+                  "EP=2 axes_overlap shards shared_expert gate_proj by 2");
+        }
+
+        auto w = make_rank_weights(cfg, 2u, 2u, ep_rank, 2u, ep_rank);
+        const std::uint32_t h = static_cast<std::uint32_t>(cfg.hidden_size);
+        const std::uint32_t sh = static_cast<std::uint32_t>(cfg.ffn.shared_expert_intermediate_size / 2u);
+        for (std::size_t li = 0u; li < cfg.num_hidden_layers; ++li) {
+            shelf::weights::TensorPartitionDesc sp{};
+            sp.axis = 0;
+            sp.index = ep_rank;
+            sp.count = 2u;
+            sp.global_shape = {static_cast<std::int64_t>(cfg.ffn.shared_expert_intermediate_size),
+                               static_cast<std::int64_t>(h)};
+            sp.ranges = {{static_cast<std::uint64_t>(ep_rank) * sh, sh}};
+            w.ffn[li].shared_gate_proj = mat(sh, h);
+            w.ffn[li].shared_gate_proj.partition = sp;
+            w.ffn[li].shared_up_proj = mat(sh, h);
+            w.ffn[li].shared_up_proj.partition = sp;
+            w.ffn[li].shared_down_proj = mat(h, sh);
+        }
+        shelf::qwen4::Qwen4LowerOptions opts;
+        opts.max_context_tokens = 64u;
+        opts.tp_size = 2u;
+        opts.tp_rank = ep_rank;
+        opts.ep_size = 2u;
+        opts.ep_rank = ep_rank;
+        opts.ep_enabled = true;
+        opts.expert_tp_size = 1u;
+        opts.expert_tp_rank = 0u;
+        opts.lm_head_tp_size = 2u;
+        opts.lm_head_tp_rank = ep_rank;
+        opts.lm_head_ep_scope = true;
+        auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, w, opts);
+        check(lowered.ok(), "EP=2 axes_overlap lowering succeeds");
+        if (!lowered.ok()) continue;
+        const auto& g = lowered.value().graph;
+        std::uint32_t shared_included = 0u;
+        for (const auto& node : g.nodes) {
+            if (rt::primitive_kind_of(node.node) == rt::PrimitiveKind::MOE_COMBINE) {
+                const auto& mc = std::get<rt::MoeCombineNode>(node.node);
+                if (mc.include_shared) ++shared_included;
+            }
+        }
+        check(shared_included == 4u, "EP=2 sharded shared_expert includes shared on all layers");
+        rt::WeightTableView wview{lowered.value().weights.data(), lowered.value().weights.size()};
+        rt::ProgramBuildOptions bopts{};
+        bopts.max_output_rows = 4u;
+        auto prog = rt::build_program(g, wview, rt::RowBucket::R16, rt::ExecutionClass::DECODE, bopts);
+        check(prog.ok(), "EP=2 axes_overlap decode program compiles");
+        if (!prog.ok()) continue;
+        auto sched = rt::build_tp_execution_schedule(g, prog.value(), 2u, 2u, true);
+        check(sched.ok(), "EP=2 axes_overlap tp schedule builds");
+        if (!sched.ok()) continue;
+        std::uint32_t ep_hyper_norm = 0u;
+        for (const auto& seg : sched.value().segments) {
+            if (seg.barrier_after != rt::TpBarrierKind::None && seg.ep_scope &&
+                seg.fusion == rt::TpCombineFusion::HyperApplyRmsNorm) {
+                ++ep_hyper_norm;
+            }
+        }
+        check(ep_hyper_norm == 4u, "EP=2 fuses HyperApplyRmsNorm on all 4 EP MoE combines");
+    }
+
+    for (std::uint32_t rank = 0; rank < 2u; ++rank) {
+        auto w = make_rank_weights(cfg, 2u, 2u, 0u, 2u, rank);
+        const auto hidden = static_cast<std::uint32_t>(cfg.hidden_size);
+        const auto inter = static_cast<std::uint32_t>(cfg.ffn.moe_intermediate_size / 2u);
+        const auto experts = static_cast<std::uint32_t>(cfg.ffn.num_experts / 2u);
+        for (auto& ffn : w.ffn) {
+            ffn.gate_experts = ex_mat(inter, hidden, experts);
+            ffn.up_experts = ex_mat(inter, hidden, experts);
+            ffn.down_experts = ex_mat(hidden, inter, experts);
+            ffn.gate_experts_host = host_empty(inter, hidden);
+            ffn.up_experts_host = host_empty(inter, hidden);
+            ffn.down_experts_host = host_empty(hidden, inter);
+            if (rank != 0u) {
+                ffn.shared_gate = {};
+                ffn.shared_gate_proj = {};
+                ffn.shared_up_proj = {};
+                ffn.shared_down_proj = {};
+            }
+        }
+        shelf::qwen4::Qwen4LowerOptions opts;
+        opts.max_context_tokens = 64u;
+        opts.tp_size = 2u;
+        opts.tp_rank = rank;
+        opts.expert_tp_size = 2u;
+        opts.expert_tp_rank = rank;
+        opts.ep_size = 2u;
+        opts.ep_enabled = true;
+        opts.lm_head_tp_size = 2u;
+        opts.lm_head_tp_rank = rank;
+        auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, w, opts);
+        check(lowered.ok(), "independent TP and EP lower on both shared expert ranks");
+        if (!lowered.ok()) continue;
+        const auto& graph = lowered.value().graph;
+        check(rt::validate_primitive_graph(graph).ok(), "independent TP and EP graph validates");
+        unsigned shared_sums = 0;
+        for (const auto& node : graph.nodes) {
+            if (node.debug_name.ends_with("moe_shared_combine") && node.tp_combine && !node.ep_combine)
+                ++shared_sums;
+        }
+        check(shared_sums == cfg.num_hidden_layers, "both ranks participate in every shared TP sum");
+    }
+
+    {
+        auto w = make_rank_weights(cfg, 2u, 4u, 1u, 4u, 1u);
+        for (std::size_t li = 0u; li < cfg.num_hidden_layers; ++li) {
+            if (li % 4u != 1u) {
+                w.ffn[li].shared_gate = {};
+                w.ffn[li].shared_gate_proj = {};
+                w.ffn[li].shared_up_proj = {};
+                w.ffn[li].shared_down_proj = {};
+            }
+        }
+        shelf::qwen4::Qwen4LowerOptions opts;
+        opts.max_context_tokens = 64u;
+        opts.tp_size = 2u;
+        opts.tp_rank = 1u;
+        opts.ep_size = 4u;
+        opts.ep_rank = 1u;
+        opts.ep_enabled = true;
+        opts.expert_tp_size = 1u;
+        opts.expert_tp_rank = 0u;
+        opts.lm_head_tp_size = 4u;
+        opts.lm_head_tp_rank = 1u;
+        opts.lm_head_ep_scope = true;
+        auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, w, opts);
+        check(lowered.ok(), "EP=4 lowering succeeds with unloaded unowned shared expert weights");
+        if (lowered.ok()) {
+            const auto& g = lowered.value().graph;
+            check(rt::validate_primitive_graph(g).ok(), "EP=4 unloaded shared graph validates");
+            rt::WeightTableView wview{lowered.value().weights.data(), lowered.value().weights.size()};
+            rt::ProgramBuildOptions bopts{};
+            bopts.max_output_rows = 4u;
+            auto prog = rt::build_program(g, wview, rt::RowBucket::R16, rt::ExecutionClass::DECODE, bopts);
+            check(prog.ok(), "EP=4 unloaded shared decode program compiles");
+        }
+    }
+}
+
 }
 
 int main() {
     test_tp_plan_lm_head_4way_and_backbone_tp2();
     test_shared_expert_owner_and_schedule();
+    test_shared_expert_sharding_and_ep2_fusion();
     test_graph_key_distinguishes_flags_and_generations();
     test_tp4_moe_workspace_alias();
     test_tp4_kv_replication_mod4_and_schedule();

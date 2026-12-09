@@ -109,7 +109,8 @@ hipError_t launch_exl3_mul24_prefill_8a8_rb32_gemmd(
     const uint16_t* trellis, uint32_t bits, int8_t* weights_dense, uint32_t* ctl,
     const uint16_t* svh, void* out, uint32_t out_row_stride, uint32_t rows, uint32_t n,
     uint32_t k, hipStream_t stream, bool split_cols = false, bool half = false,
-    const ::shelf::quantization::exl3::RateBlock* row_blocks = nullptr);
+    const ::shelf::quantization::exl3::RateBlock* row_blocks = nullptr,
+    void* peer_out = nullptr);
 
 
 // (128 output columns each).
