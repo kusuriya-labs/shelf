@@ -427,11 +427,12 @@ rank-3 の grouped EXL3 は `LINEAR_EXL3_INT8_GROUPED`（`moe_dispatch.hip` →
   SwiGLU・`down.suh`・H128 回転・INT8 量子化を融合し、`up` / SwiGLU 中間出力の HBM 往復を省略）→ `down` grouped GEMM。
   `down` 側の一時 INT8 平面は既存の未使用ワークスペース領域（`down` 活性平面、未使用の SwiGLU / `up` 出力領域、または
   `gate` 完了後の `gate` 活性平面）を再利用し、ローカルのエキスパート数・行容量・生存中の入出力との非重複を確認できた場合に融合を適用する。
-  さらに直後に共有エキスパート（EXL3 `shared_gate` + `shared_up` + `SWIGLU` + `shared_down`、`rb32_gemmd` 適用対象）が続き、
+  直後に共有エキスパート（EXL3 `shared_gate` + `shared_up` + `SWIGLU` + `shared_down`、`rb32_gemmd` 適用対象）が続く場合、
+  既定では routed experts 完了後に主ストリームで直列実行する。`SHELF_MOE_SHARED_OVERLAP=1` を指定し、かつ
   既存の `exl3_xrot` / `exl3_dense` / `exl3_rowsum` およびワークスペース領域が routed experts と完全に非重複であることを検証できた場合は、
   実行器が所有する補助ストリーム上で共有エキスパートを routed experts と並列実行する（追加 VRAM 確保なし。`shared_down` 出力が routed 中間領域と重なる場合は
   `shared_down` GEMM のみ合流後に主ストリームで実行する）。グラフキャプチャ中は直列実行する。融合は `SHELF_DISABLE_MOE_PREFILL_FUSED`、
-  共有エキスパート並列実行は `SHELF_DISABLE_MOE_SHARED_OVERLAP` でそれぞれ無効化できる。
+  共有エキスパート並列実行は後方互換の `SHELF_DISABLE_MOE_SHARED_OVERLAP` で優先無効化できる。
 - 事前回転で 4 グループ以上を指定した場合、n-tile 数の既定は 1。n-tile 数を 2 に固定すると融合は最大 4 グループとなる。
   高再利用経路には INT8 コードの 16 バイト整列と `svh` の先頭および expert 間ストライドの 8 バイト整列が必要で、
   それ以外は最大 2 グループの経路を使う。上書き設定は[環境変数一覧](../user/env_vars.md)を参照。

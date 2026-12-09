@@ -400,6 +400,18 @@ OnlineNgramHybridPrep OnlineNgramMatcher::prepare_hybrid_copy(uint32_t width, ui
     return prep;
 }
 
+OnlineNgramHybridPrep OnlineNgramMatcher::prepare_single_mtp_copy(
+    uint32_t width, uint32_t neural_k, bool stochastic, uint32_t page_tail) {
+    auto prep = prepare_hybrid_copy(width, neural_k, stochastic);
+    prep.bucket_single = true;
+    prep.page_tail = page_tail;
+    if (prep.skip_drafter) {
+        trim_hybrid_copy(prep, prep.copy_width(prep.direct.count, neural_k));
+        prep.direct.valid_drafts = prep.direct.count;
+    }
+    return prep;
+}
+
 uint32_t OnlineNgramMatcher::extend_draft_from(const OnlineNgramHybridPrep& prep,
                                                std::span<int32_t> window, uint32_t drafts,
                                                bool stochastic) {
@@ -410,7 +422,7 @@ uint32_t OnlineNgramMatcher::extend_draft_from(const OnlineNgramHybridPrep& prep
         prep.direct.valid_drafts >= drafts) {
         const uint32_t limit_cap =
             prep.direct.match_len >= 6u ? width : std::max(drafts, std::min(width, 7u));
-        const uint32_t count = std::min(prep.direct.valid_drafts, limit_cap);
+        const uint32_t count = prep.copy_width(std::min(prep.direct.valid_drafts, limit_cap), drafts);
         std::copy_n(prep.direct.tokens.begin(), count, window.begin());
         ++stats_.hits;
         stats_.proposed_drafts += count;
@@ -469,7 +481,9 @@ uint32_t OnlineNgramMatcher::extend_draft_from(const OnlineNgramHybridPrep& prep
         }
     }
     if (source == total_tokens_ || tail_cap <= drafts) return drafts;
-    const auto tail = static_cast<uint32_t>(std::min<uint64_t>(tail_cap - drafts, limit - source));
+    const auto available = static_cast<uint32_t>(std::min<uint64_t>(tail_cap - drafts, limit - source));
+    const uint32_t tail = prep.copy_width(drafts + available, drafts) - drafts;
+    if (prep.bucket_single && tail == 0u) return drafts;
     for (uint32_t i = 0u; i < tail; ++i) window[drafts + i] = ring_[(source + i) & kWindowMask];
     cursor_source_ = source;
     cursor_limit_ = limit;

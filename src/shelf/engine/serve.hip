@@ -753,6 +753,18 @@ struct ServeController::Impl {
             context.pending_prefill.begin() + static_cast<std::ptrdiff_t>(index));
     }
 
+    Status mtp_startup_warmup() {
+        const char* env = std::getenv("SHELF_SERVE_WARMUP");
+        if ((env && std::strcmp(env, "0") == 0) || config.dflash_enabled ||
+            state.config_.tp != 1u || state.config_.expert_parallel != 1u ||
+            state.config_.pipeline_parallel != 1u) return Status::make_ok();
+
+        auto& drafter = *mtp.batch.drafters[mtp.free_slots.back()];
+        if (drafter.serial_verify || drafter.tp_hook || !drafter.peers.empty())
+            return Status::make_ok();
+        return runtime::mtp::mtp_warmup_startup_draft(drafter, state.stream());
+    }
+
     void mtp_flush_deferred_warmups(std::vector<ServeEvent>& events) {
         if (mtp.deferred_warmups.empty()) return;
         auto warmups = std::move(mtp.deferred_warmups);
@@ -2229,6 +2241,8 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
         fprintf(stderr, "MTP_SERVE=batch\n");
         fprintf(stderr, "MTP_SLOTS=%u\n", max_slots);
         fprintf(stderr, "MTP_DRAFTS=%u\n", self.mtp.drafts);
+        const Status warmed = self.mtp_startup_warmup();
+        if (!warmed.ok()) return warmed;
     }
     return controller;
 }

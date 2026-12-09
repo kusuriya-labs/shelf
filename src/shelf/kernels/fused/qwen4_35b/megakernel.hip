@@ -803,8 +803,12 @@ void qwen4_35b_decode_megakernel_kernel(
                         if (cta < kHc) {
                             const bf16_t* shared_out = shared_out_g;
                             const uint32_t h = cta;
-                            const uint32_t b0 = tid * 4u;
-                            const uint32_t b1 = b0 + kThreads * 4u;
+                            const uint32_t next_down = next_is_final
+                                ? args.w_mixer_down : args.layers[li + 1u].w_attn_hc_down;
+                            const bool exl3_hc = args.weights[next_down].format ==
+                                quantization::WeightFormat::Exl3Mul24;
+                            const uint32_t b0 = tid * (exl3_hc ? 8u : 4u);
+                            const uint32_t b1 = b0 + (exl3_hc ? 4u : kThreads * 4u);
                             float acc0[4]{0.f, 0.f, 0.f, 0.f};
                             float acc1[4]{0.f, 0.f, 0.f, 0.f};
                             for (uint32_t e = 0u; e < kTopK; ++e) {

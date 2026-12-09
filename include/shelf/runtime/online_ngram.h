@@ -2,6 +2,7 @@
 
 #include <shelf/runtime/dflash2/dflash2_tree.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <span>
@@ -75,6 +76,16 @@ struct OnlineNgramHybridPrep {
     OnlineNgramProposal direct{};
     bool skip_drafter = false;
     bool cooling = false;
+    bool bucket_single = false;
+    uint32_t page_tail = 0u;
+
+    uint32_t copy_width(uint32_t count, uint32_t base) const noexcept {
+        if (!bucket_single || count <= base || count == page_tail) return count;
+        if (count >= 15u) return std::max(base, 15u);
+        if (count >= 7u) return std::max(base, 7u);
+        if (count >= 3u) return std::max(base, 3u);
+        return base;
+    }
 };
 
 inline constexpr uint32_t kNgramDecodeOnlyBatchSize = 8u;
@@ -133,6 +144,8 @@ public:
     OnlineNgramProposal propose_hybrid(uint32_t limit, uint32_t dflash_k, double dflash_rate,
                                        uint32_t batch_size, bool stochastic);
     OnlineNgramHybridPrep prepare_hybrid_copy(uint32_t width, uint32_t neural_k, bool stochastic);
+    OnlineNgramHybridPrep prepare_single_mtp_copy(uint32_t width, uint32_t neural_k, bool stochastic,
+                                               uint32_t page_tail = 0u);
     uint32_t extend_draft_from(const OnlineNgramHybridPrep& prep, std::span<int32_t> window,
                                uint32_t drafts, bool stochastic);
     uint32_t extend_draft(std::span<int32_t> window, uint32_t drafts, bool stochastic);

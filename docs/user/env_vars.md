@@ -68,7 +68,8 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_EXL3_INT8_ROTATE_F4` | 未設定 | runtime | EXL3-INT8 出力回転の f4 / 列分割経路の上書き制御（設定時は汎用 projection group 統合も無効化される） |
 | `SHELF_EXL3_GROUPED_FUSE` | 自動（inline `2`、prefill `2/4/6/8`） | runtime | grouped EXL3（MoE）の融合グループ数（1 グループ 16 行）。事前回転では `1 / 2 / 4 / 6 / 8`、n-tile が 2 のときは最大 4。inline 経路は最大 2 |
 | `SHELF_EXL3_GROUPED_NTILES` | `0`（自動） | runtime | grouped EXL3（MoE）の n-tile 数を `1` または `2` に固定する。出力幅は `128 × n-tile 数` の倍数が必要 |
-| `SHELF_DISABLE_MOE_SHARED_OVERLAP` | 未設定 | runtime | `0` 以外の空でない値を設定すると MoE prefill 融合経路での補助ストリームによる共有エキスパート並列実行を無効化し、routed experts 完了後に直列実行する |
+| `SHELF_MOE_SHARED_OVERLAP` | `0` | runtime | `1` を設定すると MoE prefill 融合経路で補助ストリームによる共有エキスパート並列実行を有効化する（既定は主ストリーム直列実行。`SHELF_DISABLE_MOE_SHARED_OVERLAP` が優先して無効化する） |
+| `SHELF_DISABLE_MOE_SHARED_OVERLAP` | 未設定 | runtime | `0` 以外の空でない値を設定すると `SHELF_MOE_SHARED_OVERLAP` の指定より優先して共有エキスパート並列実行を無効化する（後方互換） |
 | `SHELF_MOE_PERSISTENT` | `1` | runtime | `0` で MoE の単一行 decode 用 Persistent-M1 経路（Qwen3.5 MoE および Qwen3.8-Flash-Next EP=4）を無効にする |
 | `SHELF_MOE_PERSISTENT_EP4` | `SHELF_MOE_PERSISTENT` に追従 | runtime | `0` で Qwen3.8-Flash-Next EP=4（`hidden=2560`・`intermediate=640`・`experts=512/128`）向けの非キャプチャ単一行 Persistent-M1 経路を無効にする |
 | `SHELF_MOE_B1_OPT` | `1` | runtime | `0` で MoE の B=1 最適化経路を無効にする |
@@ -86,6 +87,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_MTP_ADAPTIVE_AR_MIN` | `33 / 17 / 9 / 7` | serve | ドラフトを停止する最小同時実行数。このしきい値を優先する |
 | `SHELF_MTP_MULTI_RANK_ASYNC` | `1` | compute / server | 分割した MTP ドラフターを各 GPU で非同期に進める。`0` で同期経路を使用する |
 | `SHELF_MTP_DRAFT0_GRAPH` | `1` | serve / runtime | `0` で 5 要求以上の共有 MTP バッチ Depth 0（複数行）における HIP Graph キャプチャ・再生を無効化する |
+| `SHELF_SERVE_WARMUP` | `1` | compute (`--serve-stdio`) / server | `0` で単一 GPU の MTP ドラフターが READY 通知前に行う事前充填を省略する。系列長、KV の空き、ドラフト窓が足りない場合や、状態の退避に 256 MiB を超えるホストメモリが必要な場合も省略する |
 | `SHELF_HEAD_SCREEN` | `3bit` | compute / server / runtime | 単一 GPU・非分割の EXL3-INT8 6-bit `lm_head` に対して、起動時に 3-bit テーブルを構築する。1〜64 行の語彙射影で上位ブロックを選び、元の 6-bit 重みで精査する。65 行以上はフル 6-bit を使う。未設定または `1` / `on` / `true` / `3bit` で有効。`0` / `off` / `false` でフル 6-bit 経路へ戻す（`shelf-bench quality` / `pp`・`--dump-logits` 等では自動でフル 6-bit へ切替） |
 | `SHELF_HEAD_SCREEN_HOT` | `32` | compute / server / runtime | `SHELF_HEAD_SCREEN` 有効時に 元の重みで精査するブロック数（`0..128`）。1 ブロックは 128 語で、既定値は 4,096 語に相当する。`0` は 3-bit 近似のみを使う |
 | `SHELF_MTP_COARSE_HEAD` | `1` | compute / server / runtime | `0` で MTP ドラフト側の語彙空間 screen 経路のみを無効化する（`SHELF_HEAD_SCREEN=off` の場合は常に無効） |

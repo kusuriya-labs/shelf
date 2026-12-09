@@ -20,6 +20,8 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <new>
+#include <optional>
 #include <thread>
 #include <vector>
 #if defined(__x86_64__) || defined(_M_X64)
@@ -909,6 +911,95 @@ MtpRingPageLayout mtp_ring_page_layout(const state::PagedKVPool& pool) {
     layout.v_total = layout.v_bytes + layout.scale_bytes;
     return layout;
 }
+
+class WarmupStorage {
+public:
+    template<class T>
+    void slot(T* base, std::size_t stride, uint32_t index) {
+        if (base && stride) add(base + stride * index, stride * sizeof(T));
+    }
+
+    void tensor(const gpu::Tensor& t) {
+        if (t.ndim()) add(t.data<void>(), t.dim(0) * t.strides_data()[0] * t.element_size());
+    }
+
+    void recurrent(const state::GdnStatePool& pool, uint32_t index) {
+        const auto v = pool.device_view();
+        slot(v.conv_base, v.conv_slot_stride, index);
+        slot(v.recurrent_base, v.recurrent_slot_stride, index);
+    }
+
+    Status pages(const state::PagedKVPool& pool, std::span<const state::PageId> ring,
+                 uint32_t tokens) {
+        std::vector<state::PageId> ids;
+        if (!ring.empty()) {
+            const auto n = tokens / pool.page_tokens() + (tokens % pool.page_tokens() != 0u);
+            const auto used = ring.first(std::min<std::size_t>(n, ring.size()));
+            ids.assign(used.begin(), used.end());
+        } else {
+            auto available = pool;
+            available.set_reclaimer({});
+            const uint32_t n = tokens / pool.page_tokens() + (tokens % pool.page_tokens() != 0u);
+            for (uint32_t i = 0; i < n; ++i) {
+                auto page = available.allocate();
+                if (!page.ok()) return page.status();
+                ids.push_back(page.value());
+            }
+        }
+        std::sort(ids.begin(), ids.end());
+        for (const auto* data : {&pool.k_pool(), &pool.v_pool(), &pool.k_scale_pool(),
+                                 &pool.v_scale_pool()}) {
+            if (!data->ndim()) continue;
+            const std::size_t stride = data->dim(0) / pool.num_attention_layers() /
+                                       pool.num_pages() * data->element_size();
+            for (uint32_t layer = 0; layer < pool.num_attention_layers(); ++layer) {
+                const auto layer_offset = static_cast<std::size_t>(layer) * pool.num_pages();
+                for (std::size_t i = 0, end; i < ids.size(); i = end) {
+                    end = i + 1;
+                    while (end < ids.size() && ids[end] == ids[end - 1] + 1u) ++end;
+                    add(data->data<std::byte>() + (layer_offset + ids[i]) * stride,
+                        (end - i) * stride);
+                }
+            }
+        }
+        return Status::make_ok();
+    }
+
+    Status save(hipStream_t stream) {
+        if (size_ > 256u * 1024u * 1024u)
+            return Status::insufficient_memory("MTP warmup exceeds host staging budget", __FILE__, __LINE__);
+        bytes_.reset(new (std::nothrow) std::byte[size_]);
+        if (!bytes_) return Status::insufficient_memory("MTP warmup snapshot", __FILE__, __LINE__);
+        const auto ready = hipStreamSynchronize(stream);
+        if (ready != hipSuccess)
+            return Status::hip_error("MTP warmup snapshot", hipGetErrorString(ready), __FILE__, __LINE__);
+        return transfer(false);
+    }
+
+    Status restore() { return transfer(true); }
+
+private:
+    void add(void* ptr, std::size_t size) {
+        ranges_.emplace_back(ptr, size);
+        size_ += size;
+    }
+    Status transfer(bool restore) {
+        std::size_t offset = 0;
+        for (auto [device, size] : ranges_) {
+            auto* host = bytes_.get() + offset;
+            const auto err = restore ? hipMemcpy(device, host, size, hipMemcpyHostToDevice)
+                                     : hipMemcpy(host, device, size, hipMemcpyDeviceToHost);
+            if (err != hipSuccess)
+                return Status::hip_error("MTP warmup snapshot", hipGetErrorString(err), __FILE__, __LINE__);
+            offset += size;
+        }
+        return Status::make_ok();
+    }
+
+    std::vector<std::pair<void*, std::size_t>> ranges_;
+    std::unique_ptr<std::byte[]> bytes_;
+    std::size_t size_ = 0;
+};
 
 Status save_mtp_ring(const MtpDrafter& drafter, std::vector<uint8_t>& k,
                      std::vector<uint8_t>& v, hipStream_t stream) {
@@ -3606,7 +3697,7 @@ Result<MtpDraftResult> mtp_draft(
 static uint32_t mtp_copy_limit(const MtpDrafter& drafter, const Executor& target,
                                uint32_t position, uint32_t remaining, uint32_t page_tokens,
                                uint32_t max_rows = 0u) noexcept {
-    if (remaining <= 1u || position + 1u >= drafter.max_seq_len) return 0u;
+    if (remaining <= 1u || position >= drafter.max_seq_len) return 0u;
     uint32_t limit = std::min({drafter.verify_capacity, remaining - 1u,
                                drafter.max_seq_len - position - 1u, 15u});
     if (target.config.max_scheduled_output_rows > 0u) {
@@ -3622,6 +3713,10 @@ static uint32_t mtp_copy_limit(const MtpDrafter& drafter, const Executor& target
         limit = std::min(limit, page_tokens - position % page_tokens - 1u);
     }
     return limit;
+}
+
+static uint32_t mtp_page_tail(const MtpSpecBatchSlot& slot) noexcept {
+    return slot.page_tokens ? slot.page_tokens - slot.sequence->position % slot.page_tokens - 1u : 0u;
 }
 
 static void extend_mtp_draft_from(const OnlineNgramHybridPrep& prep, OnlineNgramMatcher* matcher,
@@ -3659,7 +3754,7 @@ Result<MtpIterationOutput> mtp_spec_step(
             mtp_copy_limit(drafter, target, target_sequence.position, remaining_tokens, 0u);
         const uint32_t neural_k = std::min(drafter.num_drafts, limit);
         if (neural_k != 0u) {
-            copy_prep = matcher->prepare_hybrid_copy(
+            copy_prep = matcher->prepare_single_mtp_copy(
                 limit, neural_k, drafter.sampling.temperature != 0.0f);
             if (copy_prep.skip_drafter) {
                 active_precomputed = copy_prep.direct.tokens.data();
@@ -5044,8 +5139,8 @@ Result<MtpSpecBatchOutput> mtp_verify_wavefront(
                                               context.max_rows);
         const uint32_t neural_k = std::min(available_drafts(*slots[0].drafter, slots[0]), limit);
         if (neural_k != 0u) {
-            copy_prep = slots[0].matcher->prepare_hybrid_copy(
-                limit, neural_k, slots[0].drafter->sampling.temperature != 0.0f);
+            copy_prep = slots[0].matcher->prepare_single_mtp_copy(
+                limit, neural_k, slots[0].drafter->sampling.temperature != 0.0f, mtp_page_tail(slots[0]));
             if (copy_prep.skip_drafter) {
                 hybrid_slot = slots[0];
                 hybrid_slot.precomputed_drafts = copy_prep.direct.tokens.data();
@@ -5282,8 +5377,8 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
                 const uint32_t neural_k =
                     std::min(available_drafts(*slots[0].drafter, slots[0]), limit);
                 if (neural_k != 0u) {
-                    copy_preps[0] = slots[0].matcher->prepare_hybrid_copy(
-                        limit, neural_k, slots[0].drafter->sampling.temperature != 0.0f);
+                    copy_preps[0] = slots[0].matcher->prepare_single_mtp_copy(
+                        limit, neural_k, slots[0].drafter->sampling.temperature != 0.0f, mtp_page_tail(slots[0]));
                     if (copy_preps[0].skip_drafter) {
                         hybrid_slots.assign(1u, slots[0]);
                         hybrid_slots[0].precomputed_drafts = copy_preps[0].direct.tokens.data();
@@ -5430,8 +5525,8 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
                                                       context.max_rows);
                 const uint32_t neural_k = std::min(effective, limit);
                 if (neural_k != 0u) {
-                    copy_prep = slot.matcher->prepare_hybrid_copy(
-                        limit, neural_k, slot.drafter->sampling.temperature != 0.0f);
+                    copy_prep = slot.matcher->prepare_single_mtp_copy(
+                        limit, neural_k, slot.drafter->sampling.temperature != 0.0f, mtp_page_tail(slot));
                     if (copy_prep.skip_drafter) {
                         active_precomputed = copy_prep.direct.tokens.data();
                         precomputed_count = copy_prep.direct.count;
@@ -6113,6 +6208,70 @@ Status mtp_warmup_draft_from_hidden(
         if (!mtp_output.ok()) return mtp_output.status();
     }
     return Status::make_ok();
+}
+
+Status mtp_warmup_startup_draft(MtpDrafter& drafter, hipStream_t stream) {
+    if (!drafter.initialized || !drafter.sequence || drafter.tp_hook || !drafter.peers.empty() ||
+        !drafter.sequence->is_usable() || drafter.sequence->position != 0u) {
+        return Status::invalid_state("MTP warmup requires an empty single-device slot", __FILE__, __LINE__);
+    }
+    auto& exec = draft_executor(drafter);
+    auto& pool = draft_kv_pool(drafter);
+    auto& seq = *drafter.sequence;
+    const auto& hidden = exec.input_hidden;
+    if (hidden.ndim() != 2u || !pool.page_tokens() || pool.sink_slots()) return Status::make_ok();
+    const uint32_t first = std::min<uint32_t>({exec.config.max_batch_rows,
+        static_cast<uint32_t>(hidden.dim(0)), 512u});
+    const uint32_t second = std::min(first, 192u);
+    const uint32_t count = first + second;
+    const uint32_t pages = drafter.ring_pages ? drafter.ring_pages : pool.num_truly_free_pages();
+    if (first < 16u || count >= drafter.max_seq_len ||
+        count > static_cast<uint64_t>(pages) * pool.page_tokens() ||
+        !draft_window_mask_is_all_ones(drafter, 0u, first) ||
+        !draft_window_mask_is_all_ones(drafter, first, second)) return Status::make_ok();
+    if (seq.block_table.size() < drafter.ring_pages ||
+        (!drafter.ring_pages && !seq.block_table.empty()))
+        return Status::invalid_state("MTP warmup has an inconsistent block table", __FILE__, __LINE__);
+
+    WarmupStorage storage;
+    storage.slot(hidden.data<bf16_t>(), static_cast<std::size_t>(first) * hidden.strides_data()[0], 0u);
+    storage.recurrent(draft_gdn_pool(drafter), seq.slot);
+    storage.tensor(draft_slot_pool(drafter).device_block_table(seq.slot));
+    Status st = storage.pages(pool, std::span(seq.block_table).first(drafter.ring_pages), count);
+    if (!st.ok()) return st;
+    std::optional<state::PagedKVPool> initial_pool;
+    if (!drafter.ring_pages) initial_pool.emplace(pool);
+    st = storage.save(stream);
+    if (st.code() == Status::Code::insufficient_memory) return Status::make_ok();
+    if (!st.ok()) return st;
+
+    const int32_t dummy = exec.model.geometry.vocab_size > 1u ? 1 : 0;
+    const std::vector<int32_t> tokens(first, dummy);
+    const auto zero = hipMemsetAsync(hidden.data<void>(), 0,
+        static_cast<std::size_t>(first) * hidden.strides_data()[0] * sizeof(bf16_t), stream);
+    if (zero == hipSuccess) {
+        auto warmed = run_mtp_forward_tokens(drafter, tokens.data(), first,
+            TokenIdsLocation::Host, 0u, false, stream);
+        st = warmed.status();
+        if (st.ok()) {
+            st = run_mtp_forward_tokens(drafter, tokens.data(), second,
+                TokenIdsLocation::Host, first, false, stream).status();
+        }
+    } else {
+        st = Status::hip_error("MTP warmup input", hipGetErrorString(zero), __FILE__, __LINE__);
+    }
+
+    const auto sync = hipStreamSynchronize(stream);
+    if (sync != hipSuccess)
+        return Status::hip_error("MTP warmup", hipGetErrorString(sync), __FILE__, __LINE__);
+    const Status rewind = rewind_one_sequence(seq, 0u, 0u, stream);
+    if (!rewind.ok()) return rewind;
+    if (initial_pool) pool = std::move(*initial_pool);
+    const auto clear = hipStreamSynchronize(stream);
+    if (clear != hipSuccess)
+        return Status::hip_error("MTP warmup rewind", hipGetErrorString(clear), __FILE__, __LINE__);
+    const Status restored = storage.restore();
+    return restored.ok() ? st : restored;
 }
 
 Status mtp_cache_target_hidden(

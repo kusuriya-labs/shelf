@@ -189,7 +189,7 @@ lm_head (final norm なし)
 ```
 
 - embedding は hc 個の同一 stream へ複製する。
-- GDN は `output_gate_type: sigmoid` を使う。Qwen3.5 の silu とは切り替える。
+- GDN の出力ゲートは Qwen4 では sigmoid、Qwen3.5 では SiLU を使う。単一トークンの MoE decode で正規化・ゲート・EXL3 の回転量子化を融合する場合も、指定されたゲートを適用する。Q と K の L2 正規化を融合する場合、Q は逆ノルムを掛けてから投影用のスケールを掛け、個別演算と浮動小数点の積の順序を揃える。
 - QSA は indexer の block bitmap を `PagedAttentionNode` の 2 番目の入力にする。
   bitmap がある場合、fp8 KV と行数の少ない chunk は tiled prefill を選ばない。
   `q_per_kv = 12` も QSA block-sparse kernel の対象で、1 CTA が 4 warp で
@@ -231,6 +231,8 @@ RMS_NORM -> LINEAR(down) -> SILU(1/hc) -> LINEAR(up) -> HYPER_MIX
 `SHELF_HC_KEEP_FP16=1` を指定すると、各行列の従来のロード形式と実行経路を使う。既に INT8 の行列も従来の BF16 活性化で計算する。`mtp.*`、`block_inject`、`hc_norm` はこの切り替えの対象外である。
 
 既定の HC 射影では、16 行を超える BF16 出力に gfx12 の INT8 WMMA を使う。単独の `ONE_PLUS` `RMS_NORM` に続いて W8A8 が有効な本体 HC の `LINEAR_INT8_W32` が連続する場合（TP combine と `HYPER_APPLY` を融合した後のサイトを含む）は、`try_launch_rmsnorm_linear_int8_w32_w8a8` が `rmsnorm_oneplus_quant_int8_g32_kernel` で正規化済み BF16 と同時に `G=32` INT8 活性化コード・FP32 スケールを既設の EXL3 スクラッチへ書き出し、直後に `launch_linear_int8_w32_w8a8_prequant` を起動する（`SHELF_DISABLE_RMSNORM_INT8_W8A8` で無効化可能）。単独の down 射影も既設の EXL3 スクラッチに活性化コードと FP32 スケールを作り、512 行までは 16×128、513 行以上は 32×128 の出力タイルを使う。有効なスクラッチがなければカーネル内で活性化を量子化する。up 射影の前後に SiLU と `HYPER_MIX` が連続し、中間値の用途を融合区間に限定できる場合は、`silu(x / hc)` の量子化と up 射影・混合を 2 回の起動で行う。
+
+単一 GPU の 1 トークン decode で、MoE の合成と HC 更新の直後に EXL3 の HC 射影が続く場合、メガカーネルは各レーンで連続する 8 要素から RMSNorm の平方和を計算する。標準の融合カーネルと同じ加算順を使う。
 
 16 行以下の Decode / 少数行バッチでは、`hc == 4`、`hidden % 32 == 0`、`lowrank % 32 == 0`、`down`・`up` ともに `Int8W32` のサイトに対し、`try_launch_hyper_read_fused` が `[RMS_NORM ->] LINEAR_INT8_W32(down) -> [LINEAR_BF16(inject) ->] SILU -> LINEAR_INT8_W32(up) -> HYPER_MIX [-> HYPER_INJECT]` を 1 回のグリッド起動（`hyper_read_fused_int8_w32_kernel`、HIP Graph 互換、`SHELF_DISABLE_HC_READ_FUSED` で無効化可能）へ融合する。64 ワークグループが正規化と射影の仕事を順に取得し、各段階の仕事がすべて完了してから次段へ進む。実行中のブロックだけが仕事を取得するため、未起動のブロックの到着を待たない。進捗カウンタ 20 B は executor ごとにステータス領域に収め、最後のブロックが次の起動に向けて初期化する。融合はバッチの計算ストリーム上に限り、この領域を持つ executor は非同期解放時にも完了イベントを待つ。非融合フォールバック時は、小出力幅・広 K 向けの `linear_int8_w32_wide_k_kernel` と 8 バイトベクトル読み込み対応の `hyper_up_mix_int8_w32_vec_kernel`（16 行以下）を使う。
 

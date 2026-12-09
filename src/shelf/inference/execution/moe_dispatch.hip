@@ -2310,9 +2310,13 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
 
     SharedOverlapPlan shared_plan{};
     {
+        const char* ov_enable = std::getenv("SHELF_MOE_SHARED_OVERLAP");
         const char* ov_disable = std::getenv("SHELF_DISABLE_MOE_SHARED_OVERLAP");
-        const bool ov_enabled =
-            (ov_disable == nullptr || ov_disable[0] == '\0' || std::strcmp(ov_disable, "0") == 0);
+        const bool ov_requested =
+            (ov_enable != nullptr && std::strcmp(ov_enable, "1") == 0);
+        const bool ov_disabled =
+            (ov_disable != nullptr && ov_disable[0] != '\0' && std::strcmp(ov_disable, "0") != 0);
+        const bool ov_enabled = ov_requested && !ov_disabled;
         if (ov_enabled && exl3_prefill_swiglu_enabled() && !ctx.tp_peer_armed &&
             index + 7u < end && up_scratch != ctx.exl3_dense &&
             ctx.exl3_xrot != nullptr && ctx.exl3_dense != nullptr && ctx.exl3_rowsum != nullptr &&

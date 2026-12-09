@@ -40,7 +40,8 @@ __global__ void __launch_bounds__(128) moe_hybrid_gdn_rotate(
         RmsNormWeightLayout::PER_GROUP, RmsNormWeightMode::DIRECT>(
             p.input + blockIdx.x * 128u, p.weight, normalized, 0u, 0u, 128u, 128u, 128u, p.eps);
     __syncthreads();
-    const float gate = detail::gdn_silu_f32(bf16_to_f32(p.gate[col]));
+    const float z = bf16_to_f32(p.gate[col]);
+    const float gate = p.sigmoid_gate ? detail::sigmoid_f32(z) : detail::gdn_silu_f32(z);
     const float value = __bfloat162float(__float2bfloat16(normalized[t] * gate));
     rotate_and_quantize(value, suh, codes, scales);
 }

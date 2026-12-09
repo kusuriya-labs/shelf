@@ -59,9 +59,9 @@ __global__ void gdn_qk_norm(const bf16* q, const bf16* k, float* qout, float* ko
         sum += x[j] * x[j];
     }
     for (int offset = 16; offset; offset >>= 1) sum += __shfl_xor(sum, offset, 32);
-    const float factor = rsqrtf(sum + eps) * (is_key ? 1.f : scale);
+    const float inv = rsqrtf(sum + eps);
     float* out = (is_key ? kout : qout) + base;
-    for (uint32_t j = 0; j < 4; ++j) out[lane * 4 + j] = x[j] * factor;
+    for (uint32_t j = 0; j < 4; ++j) out[lane * 4 + j] = (x[j] * inv) * (is_key ? 1.f : scale);
 }
 
 }

@@ -336,7 +336,9 @@ int main() {
                         std::vector<int32_t> ov_prompt(ov_tokens);
                         for (uint32_t i = 0u; i < ov_tokens; ++i)
                             ov_prompt[i] = static_cast<int32_t>((i * 29u + 7u) % 1024u);
-                        auto run_prefill = [&](bool disable_overlap, std::vector<uint16_t>& out_h) -> bool {
+                        auto run_prefill = [&](bool enable_overlap, bool disable_overlap, std::vector<uint16_t>& out_h) -> bool {
+                            if (enable_overlap) ::setenv("SHELF_MOE_SHARED_OVERLAP", "1", 1);
+                            else ::unsetenv("SHELF_MOE_SHARED_OVERLAP");
                             if (disable_overlap) ::setenv("SHELF_DISABLE_MOE_SHARED_OVERLAP", "1", 1);
                             else ::unsetenv("SHELF_DISABLE_MOE_SHARED_OVERLAP");
                             auto sres = st::create_paged_sequence_state(sq, gd, kv, ov_tokens + 16u, stream);
@@ -361,14 +363,18 @@ int main() {
                             (void)st::release_paged_sequence_state(s, stream);
                             return fin && copied;
                         };
-                        std::vector<uint16_t> h_serial, h_overlap;
-                        const bool ok_serial = run_prefill(true, h_serial);
-                        check(ov_ex.moe_aux.stream == nullptr, "serial run uses the main stream");
-                        const bool ok_overlap = run_prefill(false, h_overlap);
-                        check(ov_ex.moe_aux.stream != nullptr, "shared expert uses an auxiliary stream");
+                        std::vector<uint16_t> h_serial, h_disabled, h_overlap;
+                        const bool ok_serial = run_prefill(false, false, h_serial);
+                        check(ov_ex.moe_aux.stream == nullptr, "default serial run uses the main stream");
+                        const bool ok_disabled = run_prefill(true, true, h_disabled);
+                        check(ov_ex.moe_aux.stream == nullptr, "disable flag overrides opt-in overlap");
+                        const bool ok_overlap = run_prefill(true, false, h_overlap);
+                        check(ov_ex.moe_aux.stream != nullptr, "opt-in shared expert uses an auxiliary stream");
+                        ::unsetenv("SHELF_MOE_SHARED_OVERLAP");
                         ::unsetenv("SHELF_DISABLE_MOE_SHARED_OVERLAP");
-                        check(ok_serial && ok_overlap, "256-row EXL3 MoE prefill serial and overlap succeed");
-                        check(h_serial == h_overlap && !h_serial.empty(),
+                        check(ok_serial && ok_disabled && ok_overlap,
+                              "256-row EXL3 MoE prefill serial and overlap succeed");
+                        check(h_serial == h_disabled && h_serial == h_overlap && !h_serial.empty(),
                               "256-row EXL3 MoE prefill aux-stream shared overlap matches serial bit-for-bit");
                         check(::shelf::runtime::executor_shutdown(ov_ex).ok(), "overlap executor shutdown");
                         check(ov_ex.moe_aux.stream == nullptr, "executor released auxiliary stream");

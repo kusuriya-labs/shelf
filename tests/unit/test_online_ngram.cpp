@@ -68,6 +68,29 @@ void test_boundaries_and_min_match() {
     CHECK(stochastic_hit.tokens[3] == 40);
 }
 
+void test_mtp_copy_widths() {
+    OnlineNgramConfig cfg{};
+    cfg.enabled = true;
+    OnlineNgramMatcher matcher(cfg);
+    for (int token = 0; token < 32; ++token) matcher.ingest(token);
+    for (int token = 0; token < 8; ++token) matcher.ingest(token);
+    for (uint32_t base : {1u, 2u, 3u, 4u, 7u, 8u, 15u}) {
+        for (uint32_t width = base; width <= 15u; ++width) {
+            uint32_t expected = base;
+            for (uint32_t bucket : {3u, 7u, 15u}) {
+                if (bucket <= width) expected = std::max(expected, bucket);
+            }
+            const auto before = matcher.stats().proposed_drafts;
+            const auto prep = matcher.prepare_single_mtp_copy(width, base, false);
+            CHECK(prep.skip_drafter && prep.direct.count == expected);
+            CHECK(prep.direct.valid_drafts == expected);
+            CHECK(matcher.stats().proposed_drafts == before + expected);
+            const auto boundary = matcher.prepare_single_mtp_copy(width, base, false, width);
+            CHECK(boundary.skip_drafter && boundary.direct.count == width);
+        }
+    }
+}
+
 void test_longest_and_newest_priority() {
     OnlineNgramConfig cfg{};
     cfg.enabled = true;
@@ -474,6 +497,7 @@ int main(int argc, char** argv) {
         CHECK(copy.extend_draft(std::span(window).first(3), 2, false) == 2);
         CHECK(window[2] == -1 && window[3] == -1 && copy.stats().resumed == 0);
     }
+    test_mtp_copy_widths();
     test_hybrid_chain();
     test_boundaries_and_min_match();
     test_longest_and_newest_priority();

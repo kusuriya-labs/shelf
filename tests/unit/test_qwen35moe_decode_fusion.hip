@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -248,14 +249,17 @@ bool output_inputs(hipStream_t stream, Buffers& b) {
     ok &= same("projection RMSNorm", ref_norm, got_norm, 2048u);
     ok &= same("projection input codes", ref_codes, got_codes, d);
     ok &= same("projection input scales", ref_scale, got_scale, groups);
-    for (const bool gdn : {true, false}) {
+    for (const auto& [gdn, sigmoid] : {std::pair{true, false}, {true, true}, {false, true}}) {
+        if (sigmoid) {
+            hip_ok(launch_sigmoid_bf16_f32(gate, d, activation, d, 1u, d, stream));
+        } else {
+            hip_ok(launch_silu_bf16_f32(gate, d, activation, d, 1u, d, stream));
+        }
         if (gdn) {
             hip_ok(norm(input, w, normed, D::F32, D::F32, L::PER_GROUP, M::DIRECT, d, 128u, stream));
-            hip_ok(launch_silu_bf16_f32(gate, d, activation, d, 1u, d, stream));
-            hip_ok(launch_moe_hybrid_gdn_rotate({input, gate, w, d, d, 1e-6f, true},
+            hip_ok(launch_moe_hybrid_gdn_rotate({input, gate, w, d, d, 1e-6f, true, sigmoid},
                                                suh, got_codes, got_scale, stream));
         } else {
-            hip_ok(launch_sigmoid_bf16_f32(gate, d, activation, d, 1u, d, stream));
             hip_ok(launch_moe_hybrid_attn_rotate({input, gate, d, d, true},
                                                 suh, got_codes, got_scale, stream));
         }
