@@ -9,8 +9,8 @@ HTTP request
   -> ChatRequest (reasoning options)
   -> openai_messages_to_hf()
   -> codec.prompt_ids()            chat template へ enable_thinking / reasoning_effort / preserve_thinking
-  -> 推論予算と thinking 予算の解決  (prompt token 数で決まる。下記「thinking 予算」)
-  -> Compute.generate / generate_stream   (max_new_tokens / reasoning_budget_tokens / reasoning_close_token)
+  -> 推論予算と thinking 予算の解決  (既定は無制限。明示予算指定時のみ answer reserve と soft_close を解決)
+  -> Compute.generate / generate_stream   (max_new_tokens / reasoning_budget_tokens / reasoning_close_token / reasoning_soft_close_tokens)
   -> GenerationRegionParser        REASONING / ANSWER の分割（request ごとに 1 個）
   -> codec.parse_answer()          ANSWER のみを tool parser へ
   -> OpenAI wire serializer
@@ -20,12 +20,17 @@ HTTP request
 
 | 入力 | 既定 | 意味 |
 | --- | --- | --- |
-| `reserve_answer_tokens` | `true` | Shelf の Chat Completions 拡張。回答用の生成予算を予約するか |
+| `reasoning_budget_tokens` | 省略（サーバー既定 `0` = 無制限） | thinking に許す最大トークン数（`0` で強制終了なし、省略時はサーバー設定に従う。`4096` 未満の短い予算は非推奨）。Chat Completions / Responses 共通 |
+| `answer_reserve_tokens` | 省略（サーバー既定 `2048`） | `reasoning_budget_tokens > 0` 時に回答用に独立確保するトークン枠。`max_new_tokens` に収まるようクランプし、思考後の回答打ち切りを防ぐ。Chat Completions / Responses 共通 |
+| `reasoning_close_mode` | 省略（サーバー既定 `"soft"`） | thinking 予算到達時の終了方式（`"soft"` または `"hard"`）。Chat Completions / Responses 共通 |
+| `reserve_answer_tokens` | 省略（非推奨・互換用） | 旧 Chat Completions 拡張。既定の暗黙 `budget / 4` 強制終了は廃止済み。個別の思考予算を省略した場合の動作は[サーバーの推論予算](../user/server.md#推論予算)を参照 |
 | `reasoning_effort` | `"xhigh"` | 既定は `low` / `medium` / `xhigh`。template が `low` / `high` / `xhigh` を持つ場合（Qwen4 等）は `"high"` も受理し `"medium"` は `"high"` へ写像する |
 | `chat_template_kwargs.enable_thinking` | `true` | `false` で thinking 無効（非 thinking 時は template に不要な `reasoning_effort` を渡さない） |
 | `chat_template_kwargs.preserve_thinking` | `true` | 履歴の reasoning を chat template へ渡すか |
 
-- `reserve_answer_tokens` は真偽値を受け付ける。他の型を指定すると HTTP 400 を返す。
+- `reasoning_budget_tokens` / `answer_reserve_tokens` は `0` 以上 `2^32 - 1` 以下の整数（`null` は省略と同じ）。型不正・負数・範囲外は HTTP 400。`reasoning_budget_tokens > 0` と `enable_thinking=false` の同時指定、および非 reasoning モデルや Hy4-flash での指定は HTTP 400。
+- `reasoning_close_mode` は `"soft"` / `"hard"` のみ受理する（`null` は省略と同じ）。未対応値・型不正は HTTP 400（`param=reasoning_close_mode`、`code=unsupported_parameter`）。
+- `reserve_answer_tokens` は真偽値（または `null`）を受け付ける。他の型を指定すると HTTP 400 を返す。
 - `reasoning_effort` は原則受けた値をそのまま chat template へ渡す。ただし loaded chat template の probe で `"high"` を受理し `"medium"` を受理しない場合（Qwen4）に限り、API 上 `"medium"` を受け付けて template へは `"high"` として渡す。Qwen3.8 のように `"high"` を受理しない template では `"high"` は HTTP 400 とし、`xhigh` へ読み替えない。
 - `reasoning_effort` の型不正、未対応値は HTTP 400（`param=reasoning_effort`、
   `code=unsupported_parameter`）。`null` は省略と同じである。
@@ -85,42 +90,37 @@ Token 列を正本にする。
 実装は `src/apps/common/shelf_chat/reasoning.py`（tokenizer 非依存の状態機械）と
 `codec.new_region_parser()` / `codec.split_generation()` にある。
 
-## thinking 予算
+## thinking 予算とエンジン内 `soft_close`
 
-thinking は生成 Token 数で区切られ、request の推論予算のうち answer reserve を残した地点で
-強制的に閉じる。`reserve_answer_tokens=false` を指定すると、生成上限を維持したままモデル自身に思考の終了を任せる。
-Track C では `--no-answer-reserve` でこの値を送り、`--reasoning-effort medium` で Qwen3.8 の追加 system 指示を外せる。
-予算の値と決定規則は [../user/server.md](../user/server.md) 「推論予算」に正本として置き、
-ここには compute 側の contract だけを書く。
+既定では thinking の強制終了を行わず（`reasoning_budget_tokens = 0`）、`max_new_tokens`（または `--inference-budget-tokens`）の範囲内でモデル自身の自然な `</think>` に任せる。過思考ループの抑止には、短い思考予算による強制切断ではなく `presence_penalty`（Qwen4 系統の `shelf-server` 既定 `1.0`＋`</think>` 後 `post_thinking.presence_penalty = 0.0`）を第一選択とする。
 
-compute の `generate` は次の 2 つの field を受理する。
+明示的に思考上限を設ける場合は `reasoning_budget_tokens`（推奨 `>= 4096`、`1..4095` は精度劣化のため非推奨）と独立した `answer_reserve_tokens`（既定 `2048`）および `reasoning_close_mode`（既定 `"soft"`）を指定する。サーバー側の決定規則は [../user/server.md](../user/server.md) 「推論予算」を正本とし、ここには compute 側の contract を書く。
+
+compute の `generate` は次の field を受理する。
 
 | field | 型 | 意味 |
 | --- | --- | --- |
-| `reasoning_budget_tokens` | uint32（`0 <= v <= UINT32_MAX`） | thinking に許す最大 Token 数。0 は予算なし |
+| `reasoning_budget_tokens` | uint32（`0 <= v <= UINT32_MAX`） | thinking に許す最大 Token 数。`0` は予算なし（ゼロオーバーヘッド既定経路） |
 | `reasoning_close_token` | int32（`-1` または `0 <= id < vocab_size`） | thinking を閉じる単一 Token ID。`reasoning_budget_tokens > 0` と同時に必須 |
+| `reasoning_soft_close_tokens` | int32 配列（長さ `1..64`、省略・`null` 可） | `soft_close` 時に予算到達位置から逐次注入するまとめフレーズ＋`reasoning_close_token` の Token ID 列。末尾要素は必ず `reasoning_close_token` と一致し、末尾より前に `reasoning_close_token` を含んではならず、`reasoning_open_token` を含んではならない。`reasoning_budget_tokens > 0` が必須 |
 
-server は thinking 有効の request に対し、有効な生成上限からこれを算出して送る。
-型・範囲不正、または `reasoning_budget_tokens` が `max_new_tokens` を超える場合は compute が `invalid_argument`（HTTP 400）で拒否する。
+型・範囲不正、`reasoning_budget_tokens > max_new_tokens`、`reasoning_soft_close_tokens` の規約違反は compute が `invalid_argument`（HTTP 400）で拒否する。
 
-強制終了の位置は commit 時点で決まる。
+### 状態機械（`hard` / `soft_close`）
 
-- 非 speculative: `commit_sampled_token` が、未クローズの thinking Token 数が予算に達した位置の
-  Token を `reasoning_close_token` へ**置換**する。
-- speculative (DFlash2): verify の受理数（`num_accepted_drafts`）と commit 数は変えず、
-  correction / bonus token の位置を `reasoning_close_token` へ置換する。
-  残 budget が 0 の slot は draft を作らない single-target step になり、その 1 Token が close token になる。
-- model が自分で close tag を生成した場合、そこで thinking は閉じられ、以降置換は起きない。
+- **予算なし（`reasoning_budget_tokens == 0`）**: 予算判定・強制注入・ドラフト制限のいずれも発火せず、オーバーヘッドはゼロである。
+- **自然終了**: 予算到達前、または予算ちょうど（`soft_close_index == 0` かつ `generated_tokens == reasoning_budget_tokens`）にモデル自身が `reasoning_close_token` を生成した場合、その場で `thinking_closed = true` となり、まとめフレーズは注入しない。
+- **`hard` モード（`reasoning_soft_close_tokens` 未指定）**: 未クローズのまま `generated_tokens >= reasoning_budget_tokens` に達した位置の Token を単一の `reasoning_close_token` へ置換し、`thinking_closed = true` とする。
+- **`soft_close` モード（`reasoning_soft_close_tokens` 指定時）**:
+  - 未クローズのまま `generated_tokens >= reasoning_budget_tokens` に達すると、`soft_close_index = 0 .. len - 1` の強制トークン注入状態へ入る（追加のプロンプト再 prefill は一切行わない）。
+  - 注入中（`soft_close_index > 0` または予算到達済み未クローズ）は `thinking_allowance = 0` となり、通常 AR・MTP・DFlash2・Online N-gram のすべての経路で当該スロットのドラフト提案数を `0` に抑止する。これにより投機的無駄撃ちゼロで 1 トークンずつ確実に KV キャッシュ・GDN 状態・ドラフタ状態を更新しながら `reasoning_soft_close_tokens[soft_close_index++]` を確定する。
+  - 末尾の `reasoning_close_token` が確定した時点で `thinking_closed = true` へ遷移し、`post_thinking` サンプリング（例: `presence_penalty = 0.0`）および遅延 grammar が即座に有効化され、ウォームな KV キャッシュのまま通常の AR / MTP / DFlash2 / Online N-gram 回答生成へ復帰する。
+  - 強制注入の途中で `max_new_tokens` に達した場合は上限を超過せず `FinishReason::MaxNewTokens`（`finish_reason="length"`）で終了する。
+  - `GenerationRegionParser` は `</think>` より前の注入フレーズをすべて `reasoning_content` として扱い、`</think>` 検出時に 1 回だけ `ANSWER` へ遷移するため、streaming / 非 streaming の完全一致を保つ。
 
-close tag が単一 Token でない model では予算を課さない。server は起動時の
-`codec.reasoning_capability()` で `close_token` を検査し、単一 Token でない場合は
-compute へ budget field を送らない（起動ログに理由を出す）。
+`shelf-server` は起動時に `codec.reasoning_soft_close_ids()` でモデルのトークナイザから短いまとめフレーズ（`"\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n"`）＋`reasoning_close_token` の ID 列を 1 回だけ解決してキャッシュする。close tag が単一 Token でないモデルでは予算・`soft_close` を課さない。
 
-
-## Tool calling置換は terminal ではない。置換後の Token が stop token と一致することはないため、
-停止条件の優先順位は変わらない。
-
-
+## Tool calling
 
 tool parser へ渡すのは `ANSWER` 領域の文字列だけである。
 
@@ -164,21 +164,11 @@ thinking 中に `max_completion_tokens` へ達した要求は `length` であり
 
 ## usage
 
-`completion_tokens` は reasoning を含む生成 Token 数である。
+`completion_tokens` は reasoning（および `soft_close` 注入トークン）を含む生成 Token 数である。
 
-thinking には別枠の予算を与える。request の推論予算を `B`（リクエスト毎の最大推論予算）とすると、
+思考予算が有効な場合、回答予約枠を確保してから思考と終了列に使える長さを決める。生成上限が小さい場合の扱いと互換パラメータの優先順位は、[サーバーの推論予算](../user/server.md#推論予算) に従う。
 
-```text
-answer_reserve = min(max(512, B / 4), B / 2)
-thinking_budget = B - answer_reserve
-```
-
-を compute 側へ `reasoning_budget_tokens` / `reasoning_close_token` として送る。
-既定 `B = 32768` なら thinking 24576 / reserve 8192、`B = 65536` なら thinking 49152 /
-reserve 16384 である。`B < 1024` では予算を課さない（compute へ送らない）。
-
-`completion_tokens_details.reasoning_tokens` は未実装である。境界は Token 単位で確定して
-いるため実装可能だが、計数定義（境界 tag を数えるか）を contract として固定してから追加する。
+`completion_tokens_details.reasoning_tokens` は Chat Completions では未実装である（Responses API の非 streaming では `output_tokens_details.reasoning_tokens` を返す）。
 
 ## 会話履歴
 
@@ -204,6 +194,9 @@ reserve 16384 である。`B < 1024` では予算を課さない（compute へ�
 | --- | --- |
 | `reasoning_effort` が未対応値・型不正 | 400 `unsupported_parameter` |
 | `reasoning_effort` + `enable_thinking=false` | 400 `invalid_request` |
+| `reasoning_budget_tokens > 0` + `enable_thinking=false` | 400 `invalid_request` |
+| `reasoning_budget_tokens > 0`（非 reasoning / Hy4-flash） | 400 `unsupported_parameter` |
+| `reasoning_close_mode` が `"soft"` / `"hard"` 以外 | 400 `unsupported_parameter` |
 | `chat_template_kwargs` の未対応 key | 400 `unsupported_parameter` |
 | `chat_template_kwargs` の値が boolean でない | 400 `invalid_request` |
 | assistant 履歴の reasoning が文字列でない | 400 |
@@ -211,12 +204,8 @@ reserve 16384 である。`B < 1024` では予算を課さない（compute へ�
 
 ## 制限
 
-- reasoning token 数の内訳（`completion_tokens_details.reasoning_tokens`）と、
-  client からの thinking 予算指定は未実装である。server 既定値による強制は上記の通り。
-- streaming の decode は累積 Token 列の再 decode である。長い reasoning では P1 で
-  増分 decoder を検討する。
-- sampling の既定値は reasoning 有無で変えない（`temperature=0` / `top_p=1.0` / `top_k=0`）。
-  Qwen3.8 の推奨 sampling を既定にすることは未実施である。
+- Chat Completions の `completion_tokens_details.reasoning_tokens` は未実装である。
+- `shelf-server` では Qwen4 系統の既定 `presence_penalty` を `1.0`（思考有効時は `post_thinking.presence_penalty = 0.0` を自動設定）とする。`temperature` / `top_p` / `top_k` の既定値は全モデル共通で `0` / `1.0` / `0` のままである。
 
 ## 構造化出力との併用
 

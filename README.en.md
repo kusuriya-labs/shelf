@@ -73,6 +73,8 @@ Run (2× R9700, EP=2, 1Mi context):
     --port 8123
 ```
 
+> **Recommended Qwen4 Sampling & Reasoning Control**: For Qwen4 models, `shelf-server` defaults to `presence_penalty=1.0` (automatically paired with `post_thinking.presence_penalty=0.0` after `</think>` when thinking is enabled) to discourage repeated tokens during reasoning (override server-wide with `--default-presence-penalty`, or pass `"presence_penalty": 0.0` per request to disable). When capping thinking length, prefer `presence_penalty` + `soft_close` (`reasoning_budget_tokens >= 4096` with default `reasoning_close_mode="soft"`) over small hard thinking budgets (`< 4096`). See [docs/user/server.md](docs/user/server.md) for details.
+
 ## Documentation
 
 > Note: The linked documents under `docs/` and `AGENTS.md` are currently written in Japanese.

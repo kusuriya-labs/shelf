@@ -361,6 +361,8 @@ struct DFlash2SpecBatchSlot {
     std::function<void()> capture_boundary;
     uint32_t thinking_allowance = kDFlash2NoThinkingAllowance;
     int32_t thinking_close_token = -1;
+    int32_t thinking_forced_token = -1;
+    bool thinking_force_unconditional = false;
     const uint32_t* token_bitmask = nullptr;
     uint32_t token_bitmask_row_stride_words = 0u;
     const int32_t* precomputed_drafts = nullptr;
@@ -406,6 +408,8 @@ struct DFlash2SpecBatchPreparedSlot {
     uint64_t sample_index = 0u;
     uint32_t thinking_allowance = kDFlash2NoThinkingAllowance;
     int32_t thinking_close_token = -1;
+    int32_t thinking_forced_token = -1;
+    bool thinking_force_unconditional = false;
     bool batched = false;
     bool stopped = false;
     DFlash2Tree tree;

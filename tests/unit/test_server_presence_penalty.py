@@ -19,7 +19,7 @@ from serverlib.openai_protocol import (
     parse_chat_request,
 )
 from serverlib.responses_protocol import parse_responses_request
-from shelf_server import create_app
+from shelf_server import create_app, resolve_default_presence_penalty
 
 
 class FakeTokenizer:
@@ -227,6 +227,115 @@ class ServerPresencePenaltyTest(unittest.TestCase):
             client._send_generate(2, [1, 2], 8, 0.7, 0.95, 0.0, 20, 42, presence_penalty=-1.25)
         )
         self.assertEqual(sent[1]["presence_penalty"], -1.25)
+
+    def test_qwen4_default_presence_penalty_resolution(self):
+        for cfg in (
+            {"model_type": "qwen4"},
+            {"model_type": "qwen4_moe"},
+            {"model_type": "qwen4_moe_text"},
+            {"model_type": "qwen4_moe_vision"},
+            {"text_config": {"model_type": "qwen4_moe_text"}},
+            {"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"]},
+        ):
+            self.assertEqual(resolve_default_presence_penalty(cfg, None), 1.0)
+            self.assertEqual(resolve_default_presence_penalty(cfg, 0.0), 0.0)
+            self.assertEqual(resolve_default_presence_penalty(cfg, 0.5), 0.5)
+        for cfg in (
+            {"model_type": "qwen3_5_moe"},
+            {"model_type": "qwen4_exp", "architectures": ["Qwen4ExpForConditionalGeneration"],
+             "text_config": {"model_type": "qwen4_exp_text"}},
+            {"model_type": "qwen4_exp_text"},
+            {"model_type": "plamo3"},
+            {"model_type": "hy_v4_flash"},
+            {},
+        ):
+            self.assertEqual(resolve_default_presence_penalty(cfg, None), 0.0)
+        self.assertEqual(
+            resolve_default_presence_penalty({"model_type": "qwen3_5_moe"}, 0.75), 0.75
+        )
+        self.assertEqual(
+            resolve_default_presence_penalty({"model_type": "qwen4_moe"}, None, non_reasoning=True),
+            0.0,
+        )
+        self.assertEqual(
+            resolve_default_presence_penalty({"model_type": "qwen4_moe"}, None, is_hy4=True),
+            0.0,
+        )
+
+    def test_qwen4_default_auto_post_thinking_zero(self):
+        tok = FakeTokenizer()
+        compute = FakeCompute()
+        service = ChatService(
+            processor=tok,
+            compute=compute,
+            model_name="qwen4",
+            max_seq_len=1024,
+            reasoning_open_token=248068,
+            reasoning_close_token=248069,
+            supports_reasoning=True,
+            default_presence_penalty=1.0,
+        )
+
+        req_omitted = parse_chat_request(self._chat(), default_presence_penalty=1.0)
+        self.assertEqual(req_omitted.presence_penalty, 1.0)
+        self.assertFalse(req_omitted.presence_penalty_given)
+        prepared = service.prepare(req_omitted)
+        self.assertEqual(
+            prepared.post_thinking,
+            PostThinkingSampling(
+                temperature=0.0, top_p=1.0, min_p=0.0, top_k=0, presence_penalty=0.0
+            ),
+        )
+        asyncio.run(service.complete(req_omitted))
+        self.assertEqual(compute.generate_calls[-1][1]["presence_penalty"], 1.0)
+        self.assertEqual(
+            compute.generate_calls[-1][1]["post_thinking"]["presence_penalty"], 0.0
+        )
+
+        req_null = parse_chat_request(
+            self._chat(presence_penalty=None), default_presence_penalty=1.0
+        )
+        prepared_null = service.prepare(req_null)
+        self.assertEqual(req_null.presence_penalty, 1.0)
+        self.assertEqual(prepared_null.post_thinking.presence_penalty, 0.0)
+
+        req_explicit_zero = parse_chat_request(
+            self._chat(presence_penalty=0.0), default_presence_penalty=1.0
+        )
+        self.assertEqual(req_explicit_zero.presence_penalty, 0.0)
+        self.assertTrue(req_explicit_zero.presence_penalty_given)
+        prepared_zero = service.prepare(req_explicit_zero)
+        self.assertIsNone(prepared_zero.post_thinking)
+
+        req_pt_temp = parse_chat_request(
+            self._chat(temperature=1.0, post_thinking={"temperature": 0.6}),
+            default_presence_penalty=1.0,
+        )
+        prepared_pt_temp = service.prepare(req_pt_temp)
+        self.assertEqual(prepared_pt_temp.post_thinking.temperature, 0.6)
+        self.assertEqual(prepared_pt_temp.post_thinking.presence_penalty, 0.0)
+
+        req_pt_explicit_pp = parse_chat_request(
+            self._chat(post_thinking={"presence_penalty": 0.5}),
+            default_presence_penalty=1.0,
+        )
+        prepared_pt_explicit_pp = service.prepare(req_pt_explicit_pp)
+        self.assertEqual(prepared_pt_explicit_pp.post_thinking.presence_penalty, 0.5)
+
+        req_explicit_pp_inherit = parse_chat_request(
+            self._chat(presence_penalty=1.2, post_thinking={"temperature": 0.6}),
+            default_presence_penalty=1.0,
+        )
+        prepared_inherit = service.prepare(req_explicit_pp_inherit)
+        self.assertEqual(prepared_inherit.post_thinking.presence_penalty, 1.2)
+
+        req_nothink = parse_chat_request(
+            self._chat(chat_template_kwargs={"enable_thinking": False}),
+            default_presence_penalty=1.0,
+        )
+        prepared_nothink = service.prepare(req_nothink)
+        self.assertEqual(req_nothink.presence_penalty, 1.0)
+        self.assertIsNone(prepared_nothink.post_thinking)
 
 
 class RecordingComputeClient(AsyncComputeClient):

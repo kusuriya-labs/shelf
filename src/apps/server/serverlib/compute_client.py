@@ -410,6 +410,7 @@ class AsyncComputeClient:
         post_thinking: Optional[dict] = None,
         reasoning_open_token: int = -1,
         presence_penalty: float = 0.0,
+        reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
     ) -> None:
         resolved_seed = new_random_seed() if seed is None else int(seed)
         payload = {
@@ -430,6 +431,10 @@ class AsyncComputeClient:
             payload["ignore_eos"] = True
         if reasoning_budget_tokens > 0:
             payload["reasoning_budget_tokens"] = int(reasoning_budget_tokens)
+            if reasoning_soft_close_tokens:
+                payload["reasoning_soft_close_tokens"] = [
+                    int(token) for token in reasoning_soft_close_tokens
+                ]
         if (reasoning_budget_tokens > 0 or
                 (grammar is not None and grammar.after_reasoning) or
                 post_thinking is not None):
@@ -485,6 +490,7 @@ class AsyncComputeClient:
         post_thinking: Optional[dict] = None,
         reasoning_open_token: int = -1,
         presence_penalty: float = 0.0,
+        reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
     ) -> dict:
         async with aclosing(self.generate_stream(
             input_ids, max_new_tokens, temperature, top_p, min_p, top_k, seed,
@@ -492,7 +498,8 @@ class AsyncComputeClient:
             reasoning_close_token, grammar, ignore_eos=ignore_eos,
             post_thinking=post_thinking,
             reasoning_open_token=reasoning_open_token,
-            presence_penalty=presence_penalty)) as stream:
+            presence_penalty=presence_penalty,
+            reasoning_soft_close_tokens=reasoning_soft_close_tokens)) as stream:
             async for event in stream:
                 if "done" in event:
                     done = event["done"]
@@ -518,6 +525,7 @@ class AsyncComputeClient:
         post_thinking: Optional[dict] = None,
         reasoning_open_token: int = -1,
         presence_penalty: float = 0.0,
+        reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
     ) -> AsyncIterator[dict]:
         """Yield ``{"token_id": N}`` events, then one ``{"done": event}``.
 
@@ -541,7 +549,8 @@ class AsyncComputeClient:
                 reasoning_budget_tokens, reasoning_close_token, grammar,
                 ignore_eos=ignore_eos, post_thinking=post_thinking,
                 reasoning_open_token=reasoning_open_token,
-                presence_penalty=presence_penalty)
+                presence_penalty=presence_penalty,
+                reasoning_soft_close_tokens=reasoning_soft_close_tokens)
 
             sent = True
 

@@ -115,8 +115,9 @@ def input_messages(value):
 
 
 def parse_responses_request(body, *, inference_budget_tokens,
-                            supported_efforts=None):
-    allowed = {"model", "input", "instructions", "tools", "tool_choice", "max_output_tokens", "temperature", "top_p", "presence_penalty", "seed", "post_thinking", "reasoning", "store", "metadata", "user", "parallel_tool_calls", "truncation", "include", "stream", "previous_response_id", "conversation", "text", "prompt_cache_key", "client_metadata", "ignore_eos"}
+                            supported_efforts=None,
+                            default_presence_penalty=0.0):
+    allowed = {"model", "input", "instructions", "tools", "tool_choice", "max_output_tokens", "temperature", "top_p", "presence_penalty", "seed", "post_thinking", "reasoning", "reasoning_budget_tokens", "answer_reserve_tokens", "reasoning_close_mode", "store", "metadata", "user", "parallel_tool_calls", "truncation", "include", "stream", "previous_response_id", "conversation", "text", "prompt_cache_key", "client_metadata", "ignore_eos"}
     if not isinstance(body, dict):
         raise OpenAIProtocolError("request body must be a JSON object")
     for key in body:
@@ -149,7 +150,7 @@ def parse_responses_request(body, *, inference_budget_tokens,
     chat = {"model": body.get("model"), "messages": messages}
     if response_format is not None:
         chat["response_format"] = response_format
-    for source, target in (("ignore_eos", "ignore_eos"), ("stream", "stream"), ("max_output_tokens", "max_tokens"), ("temperature", "temperature"), ("top_p", "top_p"), ("presence_penalty", "presence_penalty"), ("seed", "seed"), ("post_thinking", "post_thinking"), ("tool_choice", "tool_choice")):
+    for source, target in (("ignore_eos", "ignore_eos"), ("stream", "stream"), ("max_output_tokens", "max_tokens"), ("temperature", "temperature"), ("top_p", "top_p"), ("presence_penalty", "presence_penalty"), ("seed", "seed"), ("post_thinking", "post_thinking"), ("reasoning_budget_tokens", "reasoning_budget_tokens"), ("answer_reserve_tokens", "answer_reserve_tokens"), ("reasoning_close_mode", "reasoning_close_mode"), ("tool_choice", "tool_choice")):
         if source in body:
             chat[target] = body[source]
     choice = chat.get("tool_choice")
@@ -210,7 +211,10 @@ def parse_responses_request(body, *, inference_budget_tokens,
     if body.get("user") is not None and not isinstance(body["user"], str):
         raise OpenAIProtocolError("user must be a string", param="user")
     try:
-        kwargs = {"inference_budget_tokens": inference_budget_tokens}
+        kwargs = {
+            "inference_budget_tokens": inference_budget_tokens,
+            "default_presence_penalty": default_presence_penalty,
+        }
         if supported_efforts is not None:
             kwargs["supported_efforts"] = supported_efforts
         return parse_chat_request(chat, **kwargs)

@@ -519,14 +519,13 @@ thinking を生成途中で閉じる field は省略できる。
 
 | field | 既定 | 意味 |
 | --- | --- | --- |
-| `reasoning_budget_tokens` | `0`（予算なし） | thinking に許す最大 token 数（`0 <= v <= UINT32_MAX`）。thinking が未クローズでこの数に達した位置の token を close token へ置換する |
+| `reasoning_budget_tokens` | `0`（予算なし） | thinking に許す最大 token 数（`0 <= v <= UINT32_MAX`）。`0` のときは予算判定を行わない（ゼロオーバーヘッド）。未クローズでこの数に達すると `reasoning_soft_close_tokens` または単一の `reasoning_close_token` を注入して閉じる |
 | `reasoning_open_token` | `-1` | thinking を開く単一 token ID（`-1` または `0 <= id < vocab_size`、省略可）。`post_thinking` 併用時のプロンプト末尾判定・マルチターン再突入に使用する |
 | `reasoning_close_token` | `-1` | thinking を閉じる単一 token ID（`-1` または `0 <= id < vocab_size`、かつ 32bit 符号付き整数範囲内）。`reasoning_budget_tokens > 0` または `post_thinking` 指定時に必須 |
-| `post_thinking` | 省略（無効） | `reasoning_close_token` 確定後のサンプリング上書きオブジェクト（オプトイン）。許可キーは `temperature` / `top_p` / `min_p` / `top_k` のみ（最低 1 項目必須、省略項目と `seed` はベースから継承。Hy4-flash では非対応） |
+| `reasoning_soft_close_tokens` | 省略（`hard` 終了） | 予算到達時に追加 prefill なしで逐次注入するまとめフレーズ＋`reasoning_close_token` の整数配列（長さ `1..64`、末尾は `reasoning_close_token` と一致、末尾より前に `reasoning_close_token` や `reasoning_open_token` を含まない）。`reasoning_budget_tokens > 0` が必須。注入中は当該スロットの投機ドラフトを自動抑止し、末尾確定時に `post_thinking` へ遷移する（Hy4-flash では非対応） |
+| `post_thinking` | 省略（無効） | `reasoning_close_token` 確定後のサンプリング上書きオブジェクト（オプトイン）。許可キーは `temperature` / `top_p` / `min_p` / `presence_penalty` / `top_k` のみ（最低 1 項目必須、省略項目と `seed` はベースから継承。Hy4-flash では非対応） |
 
-`reasoning_close_token` が不正、または `reasoning_budget_tokens` が `max_new_tokens` を
-超える場合は `invalid_argument` で拒否する。置換は停止条件ではなく token value の
-置換であり、commit 数・KV・position は変えない。contract は
+`shelf-compute` 単体（CLI および `--serve-stdio` JSONL）における `presence_penalty` の既定値は常に `0.0`、`reasoning_budget_tokens` の既定値は常に `0` であり、低レベルベンチマークや決定論的パリティ検証の挙動は不変である。`reasoning_close_token` や `reasoning_soft_close_tokens` が不正、または `reasoning_budget_tokens` が `max_new_tokens` を超える場合は `invalid_argument` で拒否する。置換は停止条件ではなく token value の置換であり、commit 数・KV・position は変えない。contract は
 [../developer/reasoning.md](../developer/reasoning.md)、
 [../developer/sampling.md](../developer/sampling.md)、
 [../developer/stop_conditions.md](../developer/stop_conditions.md) を参照。

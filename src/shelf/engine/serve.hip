@@ -190,6 +190,8 @@ struct MtpRequest {
     bool ignore_eos = false;
     runtime::SamplingConfig base_sampling{};
     runtime::ThinkingBudget thinking{};
+    bool thinking_closed = false;
+    uint32_t soft_close_index = 0u;
     runtime::PostThinkingSamplingState post_thinking{};
     runtime::OnlineNgramMatcher ngram{};
     runtime::JaLangMixRequestState langmix{};
@@ -1156,7 +1158,9 @@ struct ServeController::Impl {
             admitted->timing = req.timing;
             admitted->prefill_ms = req.prefill_ms;
             admitted->thinking = req.thinking;
-            if (pending_token == admitted->thinking.close_token) admitted->thinking.tokens = 0u;
+            if (admitted->thinking.close_token >= 0 && pending_token == admitted->thinking.close_token) {
+                admitted->thinking_closed = true;
+            }
             admitted->base_sampling = req.base_sampling;
             admitted->post_thinking = req.post_thinking;
             admitted->post_thinking.ingest_token(pending_token);
@@ -1255,13 +1259,20 @@ struct ServeController::Impl {
             slot.num_drafts = effective_drafts;
             slot.use_slot_drafts = true;
             slot.remaining_tokens = request.max_new_tokens - request.generated;
-            if (request.thinking.tokens != 0u) {
-                const uint32_t allowance = request.generated < request.thinking.tokens
-                    ? request.thinking.tokens - request.generated : 1u;
-                slot.remaining_tokens = std::min(slot.remaining_tokens, allowance);
+            if (!request.thinking_closed && runtime::thinking_budget_enabled(request.thinking)) {
+                const bool in_soft_close =
+                    !request.thinking.soft_close_tokens.empty() &&
+                    request.soft_close_index > 0u;
+                if (in_soft_close || request.generated >= request.thinking.tokens) {
+                    slot.remaining_tokens = 1u;
+                    slot.num_drafts = 0u;
+                } else {
+                    const uint32_t allowance = request.thinking.tokens - request.generated;
+                    slot.remaining_tokens = std::min(slot.remaining_tokens, allowance);
+                }
             }
             slot.page_tokens = capture_boundaries ? state.config_.page_tokens : 0u;
-            if (state.config_.ngram.enabled && effective_drafts > 0u) {
+            if (state.config_.ngram.enabled && slot.num_drafts > 0u) {
                 slot.matcher = &request.ngram;
             }
             ngram_hits_before.push_back(
@@ -1328,10 +1339,11 @@ struct ServeController::Impl {
                 request.ngram.record_outcome(out.num_accepted);
             }
             for (uint32_t t = 0u; t < out.emitted_count; ++t) {
-                const int32_t token = request.thinking.tokens != 0u &&
-                    request.generated >= request.thinking.tokens
-                    ? request.thinking.close_token : out.emitted[t];
-                if (token == request.thinking.close_token) request.thinking.tokens = 0u;
+                int32_t token = out.emitted[t];
+                if (request.thinking.tokens != 0u && !request.thinking_closed) {
+                    token = runtime::enforce_thinking_budget(request.thinking, request.thinking_closed,
+                                                            request.soft_close_index, request.generated, token);
+                }
                 request.pending_token = token;
                 push_token(events, request.external_id, token);
                 request.generated_ids.push_back(token);
@@ -1417,11 +1429,12 @@ struct ServeController::Impl {
             outcome.message = "MTP requires input tokens and a positive generation limit";
             return outcome;
         }
-        if (request.thinking.tokens != 0u &&
-            (request.thinking.close_token < 0 ||
-             static_cast<uint32_t>(request.thinking.close_token) >= state.executor().model.geometry.vocab_size ||
-             request.thinking.tokens > request.max_new_tokens)) {
-            outcome.message = "invalid reasoning budget or close token";
+        const shelf::Status thinking_status = runtime::validate_thinking_budget(
+            request.thinking, request.max_new_tokens,
+            state.executor().model.geometry.vocab_size);
+        if (!thinking_status.ok()) {
+            outcome.code = "invalid_argument";
+            outcome.message = thinking_status.message();
             return outcome;
         }
         if (mtp.free_slots.empty()) {
@@ -1658,7 +1671,10 @@ struct ServeController::Impl {
         admitted->timing = timing;
         admitted->prefill_ms = prefill_ms;
         admitted->thinking = request.thinking;
-        if (admitted->pending_token == admitted->thinking.close_token) admitted->thinking.tokens = 0u;
+        if (admitted->thinking.close_token >= 0 &&
+            admitted->pending_token == admitted->thinking.close_token) {
+            admitted->thinking_closed = true;
+        }
         admitted->base_sampling = base_sampling;
         admitted->post_thinking = post_thinking;
         admitted->post_thinking.ingest_token(admitted->pending_token);

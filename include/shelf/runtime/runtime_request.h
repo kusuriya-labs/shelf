@@ -57,9 +57,12 @@ struct DFlash2RequestSession {
     bool ready = false;
 };
 
+constexpr uint32_t kMaxReasoningSoftCloseTokens = 64u;
+
 struct ThinkingBudget {
     uint32_t tokens = 0;
     int32_t close_token = -1;
+    std::vector<int32_t> soft_close_tokens;
 };
 
 struct RuntimeRequest {
@@ -70,6 +73,7 @@ struct RuntimeRequest {
     uint32_t max_new_tokens = 0;
     ThinkingBudget thinking{};
     bool thinking_closed = false;
+    uint32_t soft_close_index = 0;
 
     SamplingConfig sampling{};
 
@@ -168,13 +172,33 @@ CommitAction commit_sampled_token(
 void publish_emitted_tokens(RuntimeRequest& request, const int32_t* tokens,
                             uint32_t count) noexcept;
 
+bool thinking_budget_enabled(const ThinkingBudget& thinking) noexcept;
+
 bool thinking_budget_enabled(const RuntimeRequest& request) noexcept;
+
+Status validate_thinking_budget(const ThinkingBudget& thinking,
+                                uint32_t max_new_tokens,
+                                uint64_t vocab_size = 0);
+
+bool thinking_soft_close_active(const RuntimeRequest& request) noexcept;
+
+int32_t thinking_next_forced_token(const ThinkingBudget& thinking,
+                                   bool closed,
+                                   uint32_t soft_close_index) noexcept;
+
+int32_t thinking_next_forced_token(const RuntimeRequest& request) noexcept;
 
 uint32_t thinking_allowance(const RuntimeRequest& request) noexcept;
 
 void note_generated_token(RuntimeRequest& request, int32_t token) noexcept;
 
 SamplingConfig active_sampling(const RuntimeRequest& request) noexcept;
+
+int32_t enforce_thinking_budget(const ThinkingBudget& thinking,
+                                bool& closed,
+                                uint32_t& soft_close_index,
+                                uint32_t generated_tokens,
+                                int32_t token) noexcept;
 
 int32_t enforce_thinking_budget(RuntimeRequest& request, int32_t token) noexcept;
 

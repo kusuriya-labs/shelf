@@ -24,10 +24,13 @@ struct StdioParseError {
     std::string message;
 };
 
+constexpr std::size_t kMaxStdioSoftCloseTokens = 64u;
+
 struct StdioParsedThinking {
     uint32_t tokens = 0;
     int32_t open_token = -1;
     int32_t close_token = -1;
+    std::vector<int32_t> soft_close_tokens;
 };
 
 struct StdioParsedGenerate {
@@ -220,6 +223,59 @@ inline bool parse_stdio_thinking(const nlohmann::json& request,
         error = {"invalid_argument", "reasoning_budget_tokens exceeds max_new_tokens"};
         return false;
     }
+    if (request.contains("reasoning_soft_close_tokens") &&
+        !request["reasoning_soft_close_tokens"].is_null()) {
+        const auto& raw = request["reasoning_soft_close_tokens"];
+        if (!raw.is_array() || raw.empty()) {
+            error = {"invalid_argument",
+                     "reasoning_soft_close_tokens must be a non-empty array"};
+            return false;
+        }
+        if (raw.size() > kMaxStdioSoftCloseTokens) {
+            error = {"invalid_argument",
+                     "reasoning_soft_close_tokens exceeds maximum length"};
+            return false;
+        }
+        if (thinking.tokens == 0u) {
+            error = {"invalid_argument",
+                     "reasoning_soft_close_tokens requires reasoning_budget_tokens > 0"};
+            return false;
+        }
+        thinking.soft_close_tokens.clear();
+        thinking.soft_close_tokens.reserve(raw.size());
+        for (const auto& item : raw) {
+            int32_t token_id = -1;
+            if (!parse_stdio_int32(item, token_id)) {
+                error = {"invalid_argument",
+                         "reasoning_soft_close_tokens must contain integers"};
+                return false;
+            }
+            if (token_id < 0 ||
+                (vocab_size > 0 && static_cast<std::size_t>(token_id) >= vocab_size)) {
+                error = {"invalid_argument",
+                         "reasoning_soft_close_tokens token_id out of range"};
+                return false;
+            }
+            if (thinking.open_token >= 0 && token_id == thinking.open_token) {
+                error = {"invalid_argument",
+                         "reasoning_soft_close_tokens must not contain reasoning_open_token"};
+                return false;
+            }
+            thinking.soft_close_tokens.push_back(token_id);
+        }
+        if (thinking.soft_close_tokens.back() != thinking.close_token) {
+            error = {"invalid_argument",
+                     "reasoning_soft_close_tokens must end with reasoning_close_token"};
+            return false;
+        }
+        for (std::size_t i = 0; i + 1u < thinking.soft_close_tokens.size(); ++i) {
+            if (thinking.soft_close_tokens[i] == thinking.close_token) {
+                error = {"invalid_argument",
+                         "reasoning_soft_close_tokens must not contain reasoning_close_token before the end"};
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -303,6 +359,7 @@ inline bool is_allowed_generate_field(const std::string& key, bool mtp_path) {
         key == "min_p" || key == "presence_penalty" || key == "top_k" || key == "seed" ||
         key == "ignore_eos" || key == "reasoning_budget_tokens" ||
         key == "reasoning_open_token" || key == "reasoning_close_token" ||
+        key == "reasoning_soft_close_tokens" ||
         key == "post_thinking" ||
         key == "prefix_cache_checkpoint_position") {
         return true;

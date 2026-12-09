@@ -86,6 +86,7 @@ class ChatRequest:
     top_k: int
     seed: int
     presence_penalty: float = 0.0
+    presence_penalty_given: bool = False
     stop: tuple[str, ...] = ()
     include_usage: bool = False
     ignore_eos: bool = False
@@ -95,9 +96,13 @@ class ChatRequest:
     forced_tool_name: str | None = None
     response_schema: dict | None = None
     template_kwargs: dict[str, Any] | None = None
-    reserve_answer_tokens: bool = True
+    reserve_answer_tokens: bool | None = None
+    reasoning_budget_tokens: int | None = None
+    answer_reserve_tokens: int | None = None
+    reasoning_close_mode: str | None = None
     effort_given: bool = False
     post_thinking: PostThinkingSampling | None = None
+    post_thinking_presence_penalty_given: bool = False
 
 
 def error_body(message: str, *, param: str | None = None,
@@ -132,7 +137,8 @@ def reject_unsupported(body: dict) -> None:
         "model", "messages", "tools", "tool_choice", "stream", "stream_options",
         "max_tokens", "max_completion_tokens", "temperature", "top_p", "min_p",
         "top_k", "seed", "post_thinking", "chat_template_kwargs", "reasoning_effort",
-        "reserve_answer_tokens", "n",
+        "reserve_answer_tokens", "reasoning_budget_tokens", "answer_reserve_tokens",
+        "reasoning_close_mode", "n",
         "user", "store", "metadata", "service_tier", "parallel_tool_calls",
         "frequency_penalty", "presence_penalty", "stop", "response_format",
         "ignore_eos",
@@ -186,21 +192,60 @@ def _max_new_tokens(body: dict, inference_budget_tokens: int) -> int:
     return min(value, int(inference_budget_tokens)) if value is not None else int(inference_budget_tokens)
 
 
-ANSWER_RESERVE_MIN_TOKENS = 512
+DEFAULT_ANSWER_RESERVE_TOKENS = 2048
+MIN_RECOMMENDED_REASONING_BUDGET_TOKENS = 4096
+REASONING_CLOSE_MODES = ("soft", "hard")
+DEFAULT_REASONING_CLOSE_MODE = "soft"
 
 
-def answer_reserve_tokens(budget_tokens: int) -> int:
-    if budget_tokens < 1024:
-        return 0
-    return min(max(ANSWER_RESERVE_MIN_TOKENS, budget_tokens // 4),
-               budget_tokens // 2)
-
-
-def thinking_budget_tokens(budget_tokens: int) -> int:
-    reserve = answer_reserve_tokens(budget_tokens)
+def resolve_thinking_budget(
+    max_new_tokens: int,
+    *,
+    requested_reasoning_budget: int | None = None,
+    default_reasoning_budget: int = 0,
+    requested_answer_reserve: int | None = None,
+    default_answer_reserve: int = DEFAULT_ANSWER_RESERVE_TOKENS,
+    reserve_answer_tokens: bool | None = None,
+    close_length: int = 1,
+) -> tuple[int, int]:
+    if max_new_tokens <= 0:
+        return 0, 0
+    cap = requested_reasoning_budget
+    if cap is None:
+        if reserve_answer_tokens is False:
+            return 0, 0
+        cap = default_reasoning_budget
+    reserve = requested_answer_reserve
+    if cap == 0 and requested_reasoning_budget is None and reserve_answer_tokens is True:
+        if reserve is None:
+            reserve = max(default_answer_reserve, DEFAULT_ANSWER_RESERVE_TOKENS)
+        if max_new_tokens <= reserve:
+            return 0, 0
+        cap = max_new_tokens
+    if cap <= 0:
+        return 0, 0
+    if reserve is None:
+        reserve = min(default_answer_reserve, max_new_tokens // 2)
     if reserve == 0:
-        return 0
-    return max(1, budget_tokens - reserve)
+        return min(cap, max_new_tokens), 0
+    reserve = min(reserve, max(0, max_new_tokens - 2))
+    room = max_new_tokens - reserve
+    delimiter = close_length if close_length < room else 1
+    return min(cap, max(1, room - delimiter)), reserve
+
+
+def parse_reasoning_close_mode(body: dict) -> str | None:
+    value = body.get("reasoning_close_mode")
+    if value is None:
+        return None
+    expected = ", ".join(REASONING_CLOSE_MODES)
+    if isinstance(value, bool) or not isinstance(value, str) or value not in REASONING_CLOSE_MODES:
+        raise OpenAIProtocolError(
+            f"reasoning_close_mode must be one of {expected}",
+            param="reasoning_close_mode",
+            code="unsupported_parameter",
+        )
+    return value
 
 
 def parse_tool_choice(value) -> tuple[str, str | None]:
@@ -519,7 +564,8 @@ def _validate_message_tool_calls(message: dict) -> list[dict]:
 def parse_chat_request(body: Any,
                        *,
                        inference_budget_tokens: int = DEFAULT_MAX_NEW_TOKENS,
-                       supported_efforts: tuple[str, ...] = REASONING_EFFORTS) -> ChatRequest:
+                       supported_efforts: tuple[str, ...] = REASONING_EFFORTS,
+                       default_presence_penalty: float = 0.0) -> ChatRequest:
     if not isinstance(body, dict):
         raise OpenAIProtocolError("request body must be a JSON object")
 
@@ -565,11 +611,16 @@ def parse_chat_request(body: Any,
     if top_p == 0.0:
         raise OpenAIProtocolError("top_p must be > 0", param="top_p")
     min_p = _number(body, "min_p", 0.0, low=0.0, high=1.0)
-    presence_penalty = _presence_penalty(body, 0.0)
+    presence_penalty_given = "presence_penalty" in body and body["presence_penalty"] is not None
+    presence_penalty = _presence_penalty(body, default_presence_penalty)
     top_k = _integer(body, "top_k", 0, low=0, high=(1 << 32) - 1)
     seed = _integer(body, "seed", None, low=-(1 << 63), high=(1 << 63) - 1)
     if seed is None:
         seed = new_random_seed()
+    raw_post_thinking = body.get("post_thinking")
+    post_thinking_presence_penalty_given = (
+        isinstance(raw_post_thinking, dict) and "presence_penalty" in raw_post_thinking
+    )
     post_thinking = parse_post_thinking(
         body,
         base_temperature=temperature,
@@ -610,9 +661,16 @@ def parse_chat_request(body: Any,
     template_kwargs = {key: value for key, value in
                        (body.get("chat_template_kwargs") or {}).items()
                        if key in TRANSLATION_TEMPLATE_KWARGS}
-    reserve_answer_tokens = body.get("reserve_answer_tokens", True)
-    if not isinstance(reserve_answer_tokens, bool):
+    reserve_answer_tokens = body.get("reserve_answer_tokens")
+    if reserve_answer_tokens is not None and not isinstance(reserve_answer_tokens, bool):
         raise OpenAIProtocolError("reserve_answer_tokens must be a boolean", param="reserve_answer_tokens")
+    reasoning_budget_tokens = _integer(
+        body, "reasoning_budget_tokens", None, low=0, high=(1 << 32) - 1
+    )
+    answer_reserve_tokens_req = _integer(
+        body, "answer_reserve_tokens", None, low=0, high=(1 << 32) - 1
+    )
+    reasoning_close_mode = parse_reasoning_close_mode(body)
     reasoning_effort, effort_given = parse_reasoning_effort(
         body, supported_efforts=supported_efforts)
     if effort_given and not enable_thinking:
@@ -620,6 +678,12 @@ def parse_chat_request(body: Any,
             "reasoning_effort cannot be combined with "
             "chat_template_kwargs.enable_thinking=false",
             param="reasoning_effort",
+        )
+    if reasoning_budget_tokens is not None and reasoning_budget_tokens > 0 and not enable_thinking:
+        raise OpenAIProtocolError(
+            "reasoning_budget_tokens cannot be combined with "
+            "chat_template_kwargs.enable_thinking=false",
+            param="reasoning_budget_tokens",
         )
     if post_thinking is not None and not enable_thinking:
         raise OpenAIProtocolError(
@@ -642,13 +706,18 @@ def parse_chat_request(body: Any,
         top_k=top_k,
         seed=seed,
         presence_penalty=presence_penalty,
+        presence_penalty_given=presence_penalty_given,
         post_thinking=post_thinking,
+        post_thinking_presence_penalty_given=post_thinking_presence_penalty_given,
         stop=parse_stop(body.get("stop")),
         include_usage=include_usage,
         ignore_eos=ignore_eos,
         enable_thinking=enable_thinking,
         reasoning_effort=reasoning_effort,
         reserve_answer_tokens=reserve_answer_tokens,
+        reasoning_budget_tokens=reasoning_budget_tokens,
+        answer_reserve_tokens=answer_reserve_tokens_req,
+        reasoning_close_mode=reasoning_close_mode,
         effort_given=effort_given,
         preserve_thinking=preserve_thinking,
         response_schema=response_schema,

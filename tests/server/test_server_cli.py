@@ -300,6 +300,39 @@ def main() -> int:
             checker.check(f"kv-reject-{bad_kv}", False, "accepted")
         except SystemExit:
             checker.check(f"kv-reject-{bad_kv}", True)
+    thinking_defaults = shelf_server.parse_args(["--model-dir", "models/unused"])
+    checker.check("default-presence-penalty-none",
+                  thinking_defaults.default_presence_penalty is None)
+    checker.check("default-reasoning-budget-zero",
+                  thinking_defaults.reasoning_budget_tokens == 0)
+    checker.check("default-answer-reserve-2048",
+                  thinking_defaults.answer_reserve_tokens == 2048)
+    checker.check("default-reasoning-close-mode-soft",
+                  thinking_defaults.reasoning_close_mode == "soft")
+    thinking_custom = shelf_server.parse_args([
+        "--model-dir", "models/unused",
+        "--default-presence-penalty", "0.5",
+        "--reasoning-budget-tokens", "8192",
+        "--answer-reserve-tokens", "4096",
+        "--reasoning-close-mode", "hard",
+    ])
+    checker.check("custom-presence-penalty", thinking_custom.default_presence_penalty == 0.5)
+    checker.check("custom-reasoning-budget", thinking_custom.reasoning_budget_tokens == 8192)
+    checker.check("custom-answer-reserve", thinking_custom.answer_reserve_tokens == 4096)
+    checker.check("custom-reasoning-close-mode", thinking_custom.reasoning_close_mode == "hard")
+    for flag, bad in (
+        ("--default-presence-penalty", "2.5"),
+        ("--default-presence-penalty", "-2.5"),
+        ("--default-presence-penalty", "nan"),
+        ("--reasoning-budget-tokens", "-1"),
+        ("--answer-reserve-tokens", "-1"),
+        ("--reasoning-close-mode", "abrupt"),
+    ):
+        try:
+            shelf_server.parse_args(["--model-dir", "models/unused", flag, bad])
+            checker.check(f"reject-{flag}-{bad}", False, "accepted")
+        except SystemExit:
+            checker.check(f"reject-{flag}-{bad}", True)
     return checker.done()
 
 

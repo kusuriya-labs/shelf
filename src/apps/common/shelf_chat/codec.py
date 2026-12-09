@@ -27,6 +27,7 @@ __all__ = [
     "REASONING",
     "REASONING_EFFORTS",
     "DEFAULT_REASONING_EFFORT",
+    "DEFAULT_SOFT_CLOSE_PHRASE",
     "ToolParseError",
     "ToolCallingUnavailable",
     "TOOL_RESPONSE_TEMPLATE",
@@ -43,6 +44,7 @@ __all__ = [
     "accepted_reasoning_efforts",
     "resolve_reasoning_effort",
     "reasoning_close_ids",
+    "reasoning_soft_close_ids",
     "new_region_parser",
     "split_generation",
     "new_response_parser",
@@ -56,6 +58,10 @@ REASONING = reasoning.REASONING
 REASONING_EFFORTS = ("low", "medium", "xhigh")
 DEFAULT_REASONING_EFFORT = "xhigh"
 _CANDIDATE_REASONING_EFFORTS = ("low", "medium", "high", "xhigh")
+DEFAULT_SOFT_CLOSE_PHRASE = (
+    "\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n"
+)
+MAX_SOFT_CLOSE_TOKENS = 64
 
 
 class ToolParseError(RuntimeError):
@@ -432,9 +438,69 @@ def reasoning_close_ids(processor) -> tuple[int, ...]:
             "tokenizer produced no tokens for the reasoning close tag")
     try:
         processor._shelf_reasoning_close_ids = close
-    except Exception:  # noqa: BLE001 - best-effort cache only
+    except Exception:
         pass
     return close
+
+
+def _special_stop_ids(tok) -> set[int]:
+    ids: set[int] = set()
+    eos = getattr(tok, "eos_token_id", None)
+    if isinstance(eos, int) and not isinstance(eos, bool):
+        ids.add(int(eos))
+    elif isinstance(eos, (list, tuple, set)):
+        for item in eos:
+            if isinstance(item, int) and not isinstance(item, bool):
+                ids.add(int(item))
+    return ids
+
+
+def reasoning_soft_close_ids(
+    processor,
+    phrase: str = DEFAULT_SOFT_CLOSE_PHRASE,
+) -> tuple[int, ...]:
+    use_cache = phrase == DEFAULT_SOFT_CLOSE_PHRASE
+    if use_cache:
+        cached = getattr(processor, "_shelf_reasoning_soft_close_ids", None)
+        if cached is not None:
+            return cached
+    try:
+        close_ids = reasoning_close_ids(processor)
+    except Exception:
+        return ()
+    if len(close_ids) != 1:
+        return ()
+    close_id = int(close_ids[0])
+    tok = _tokenizer(processor)
+    open_id = _single_tag_id(tok, _THINK_OPEN)
+    stop_ids = _special_stop_ids(tok)
+    prefix_ids: list[int] = []
+    if phrase:
+        try:
+            raw = tok.encode(phrase, add_special_tokens=False)
+            flat = [int(t) for t in _flatten_ids(raw)]
+        except Exception:
+            flat = []
+        valid = (
+            bool(flat)
+            and len(flat) + 1 <= MAX_SOFT_CLOSE_TOKENS
+            and all(
+                token >= 0
+                and token != close_id
+                and (open_id is None or token != open_id)
+                and token not in stop_ids
+                for token in flat
+            )
+        )
+        if valid:
+            prefix_ids = flat
+    result = tuple(prefix_ids + [close_id])
+    if use_cache:
+        try:
+            processor._shelf_reasoning_soft_close_ids = result
+        except Exception:
+            pass
+    return result
 
 
 def new_region_parser(processor, *, thinking: bool):

@@ -30,11 +30,14 @@ from shelf_chat import codec, reasoning
 
 from .compute_client import ComputeCancelled, ComputeError, ComputeInvalidArgument
 from .openai_protocol import (
+    DEFAULT_ANSWER_RESERVE_TOKENS,
+    DEFAULT_REASONING_CLOSE_MODE,
     ChatRequest,
     ChatServiceError,
     OpenAIProtocolError,
+    PostThinkingSampling,
     openai_messages_to_hf,
-    thinking_budget_tokens,
+    resolve_thinking_budget,
 )
 
 _FINISH_REASON_MAP = {
@@ -51,9 +54,11 @@ class PreparedChat:
     enable_thinking: bool = True
     reasoning_budget_tokens: int = 0
     reasoning_close_token: int = -1
+    reasoning_soft_close_tokens: tuple[int, ...] = ()
     tool_prefix: str = ""
     grammar: Any = None
     reasoning_open_token: int = -1
+    post_thinking: Optional[PostThinkingSampling] = None
 
 
 @dataclass(frozen=True)
@@ -146,7 +151,12 @@ class ChatService:
                  reasoning_close_token: int = -1, vocab_size: int = 0,
                  supports_reasoning: bool = True, prompt_processor=None,
                  supported_reasoning_efforts: Optional[tuple[str, ...]] = None,
-                 reasoning_open_token: int = -1):
+                 reasoning_open_token: int = -1,
+                 default_presence_penalty: float = 0.0,
+                 default_reasoning_budget_tokens: int = 0,
+                 default_answer_reserve_tokens: int = DEFAULT_ANSWER_RESERVE_TOKENS,
+                 default_reasoning_close_mode: str = DEFAULT_REASONING_CLOSE_MODE,
+                 reasoning_soft_close_tokens: tuple[int, ...] | None = None):
         self._processor = processor
         self._prompt_processor = processor if prompt_processor is None else prompt_processor
         if codec.supports_parallel_prepare(self._prompt_processor):
@@ -165,6 +175,13 @@ class ChatService:
         self._reasoning_open_token = reasoning_open_token
         self._reasoning_close_token = reasoning_close_token
         self._supports_reasoning = bool(supports_reasoning)
+        self._default_presence_penalty = float(default_presence_penalty)
+        self._default_reasoning_budget_tokens = int(default_reasoning_budget_tokens)
+        self._default_answer_reserve_tokens = int(default_answer_reserve_tokens)
+        self._default_reasoning_close_mode = str(default_reasoning_close_mode)
+        if reasoning_soft_close_tokens is None and reasoning_close_token >= 0:
+            reasoning_soft_close_tokens = codec.reasoning_soft_close_ids(self._prompt_processor)
+        self._reasoning_soft_close_tokens = tuple(reasoning_soft_close_tokens or ())
         self._supported_reasoning_efforts = (
             tuple(supported_reasoning_efforts)
             if supported_reasoning_efforts is not None
@@ -197,6 +214,26 @@ class ChatService:
     @property
     def reasoning_close_token(self) -> int:
         return self._reasoning_close_token
+
+    @property
+    def default_presence_penalty(self) -> float:
+        return self._default_presence_penalty
+
+    @property
+    def default_reasoning_budget_tokens(self) -> int:
+        return self._default_reasoning_budget_tokens
+
+    @property
+    def default_answer_reserve_tokens(self) -> int:
+        return self._default_answer_reserve_tokens
+
+    @property
+    def default_reasoning_close_mode(self) -> str:
+        return self._default_reasoning_close_mode
+
+    @property
+    def reasoning_soft_close_tokens(self) -> tuple[int, ...]:
+        return self._reasoning_soft_close_tokens
 
     @property
     def supported_reasoning_efforts(self) -> tuple[str, ...]:
@@ -261,6 +298,12 @@ class ChatService:
                     param="presence_penalty",
                     code="unsupported_parameter",
                 )
+            if request.reasoning_budget_tokens is not None and request.reasoning_budget_tokens > 0:
+                raise OpenAIProtocolError(
+                    "Hy4 は reasoning_budget_tokens に対応していません",
+                    param="reasoning_budget_tokens",
+                    code="unsupported_parameter",
+                )
             if request.min_p or request.top_k > 64 or (request.temperature > 0 and request.top_p < 1 and not request.top_k):
                 raise OpenAIProtocolError("Hy4 の sampling は top_k 0〜64、top_p を使う場合は top_k が必要です")
             effort = "max" if request.effort_given and request.reasoning_effort == "xhigh" else "high"
@@ -310,11 +353,33 @@ class ChatService:
             and not translation
             and not tool_prefix
         )
+        if request.reasoning_budget_tokens is not None and request.reasoning_budget_tokens > 0:
+            if not self._supports_reasoning or translation:
+                raise OpenAIProtocolError(
+                    "reasoning_budget_tokens requires a reasoning model",
+                    param="reasoning_budget_tokens",
+                    code="unsupported_parameter",
+                )
         reasoning_budget_tokens = 0
-        if (request.reserve_answer_tokens and effective_thinking
-                and self._reasoning_close_token >= 0):
-            reasoning_budget_tokens = thinking_budget_tokens(max_new_tokens)
+        reasoning_soft_close_tokens: tuple[int, ...] = ()
+        if effective_thinking and self._reasoning_close_token >= 0:
+            close_mode = request.reasoning_close_mode or self._default_reasoning_close_mode
+            candidate = self._reasoning_soft_close_tokens if close_mode == "soft" else ()
+            reasoning_budget_tokens, reserve = resolve_thinking_budget(
+                max_new_tokens,
+                requested_reasoning_budget=request.reasoning_budget_tokens,
+                default_reasoning_budget=self._default_reasoning_budget_tokens,
+                requested_answer_reserve=request.answer_reserve_tokens,
+                default_answer_reserve=self._default_answer_reserve_tokens,
+                reserve_answer_tokens=request.reserve_answer_tokens,
+                close_length=max(1, len(candidate)),
+            )
+            if reasoning_budget_tokens and candidate and (
+                reserve == 0 or reasoning_budget_tokens + len(candidate) + reserve <= max_new_tokens
+            ):
+                reasoning_soft_close_tokens = candidate
 
+        effective_post_thinking = request.post_thinking
         if request.post_thinking is not None:
             if not self._supports_reasoning or translation:
                 raise OpenAIProtocolError(
@@ -327,6 +392,26 @@ class ChatService:
                     "post_thinking requires a single reasoning close token",
                     param="post_thinking",
                     code="unsupported_parameter",
+                )
+        if (not request.presence_penalty_given
+                and request.presence_penalty != 0.0
+                and effective_thinking
+                and self._reasoning_close_token >= 0):
+            if effective_post_thinking is None:
+                effective_post_thinking = PostThinkingSampling(
+                    temperature=request.temperature,
+                    top_p=request.top_p,
+                    min_p=request.min_p,
+                    top_k=request.top_k,
+                    presence_penalty=0.0,
+                )
+            elif not request.post_thinking_presence_penalty_given:
+                effective_post_thinking = PostThinkingSampling(
+                    temperature=effective_post_thinking.temperature,
+                    top_p=effective_post_thinking.top_p,
+                    min_p=effective_post_thinking.min_p,
+                    top_k=effective_post_thinking.top_k,
+                    presence_penalty=0.0,
                 )
 
         if (request.response_schema is not None or strict_tools) and effective_thinking and self._reasoning_close_token < 0:
@@ -349,7 +434,9 @@ class ChatService:
             reasoning_budget_tokens=reasoning_budget_tokens,
             reasoning_open_token=self._reasoning_open_token,
             reasoning_close_token=self._reasoning_close_token,
+            reasoning_soft_close_tokens=reasoning_soft_close_tokens,
             grammar=grammar,
+            post_thinking=effective_post_thinking,
         )
 
     # ----------------------------------------------------------------- non-stream
@@ -429,9 +516,11 @@ class ChatService:
         extra: dict[str, Any] = {}
         if request.presence_penalty != 0.0:
             extra["presence_penalty"] = request.presence_penalty
-        if request.post_thinking is not None:
-            extra["post_thinking"] = request.post_thinking.to_wire()
+        if prepared.post_thinking is not None:
+            extra["post_thinking"] = prepared.post_thinking.to_wire()
             extra["reasoning_open_token"] = prepared.reasoning_open_token
+        if prepared.reasoning_soft_close_tokens:
+            extra["reasoning_soft_close_tokens"] = prepared.reasoning_soft_close_tokens
         try:
             return await self._compute.generate(
                 prepared.prompt_ids,
@@ -510,9 +599,11 @@ class ChatService:
         kwargs: dict[str, Any] = {"grammar": prepared.grammar} if prepared.grammar is not None else {}
         if request.presence_penalty != 0.0:
             kwargs["presence_penalty"] = request.presence_penalty
-        if request.post_thinking is not None:
-            kwargs["post_thinking"] = request.post_thinking.to_wire()
+        if prepared.post_thinking is not None:
+            kwargs["post_thinking"] = prepared.post_thinking.to_wire()
             kwargs["reasoning_open_token"] = prepared.reasoning_open_token
+        if prepared.reasoning_soft_close_tokens:
+            kwargs["reasoning_soft_close_tokens"] = prepared.reasoning_soft_close_tokens
         return self._compute.generate_stream(
             prepared.prompt_ids,
             prepared.max_new_tokens,

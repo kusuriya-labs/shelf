@@ -77,7 +77,9 @@ std::array<unsigned long long, 2> page_faults() {
 void validate_hy4_serve_request(const Json &request, bool &ignore_eos) {
     if (request.at("op") != "generate" || request.value("grammar", false) ||
         request.value("reasoning_budget_tokens", 0) || request.value("min_p", 0.f) != 0 ||
-        request.contains("post_thinking"))
+        request.contains("post_thinking") ||
+        (request.contains("reasoning_soft_close_tokens") &&
+         !request.at("reasoning_soft_close_tokens").is_null()))
         throw std::invalid_argument("Hy4 の生成経路が対応していない指定です");
     if (request.contains("presence_penalty")) {
         const auto &pp = request.at("presence_penalty");

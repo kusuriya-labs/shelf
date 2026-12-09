@@ -214,6 +214,7 @@ bool parse_generate(shelf::engine::ServeController& serve,
     spec.post_thinking = parsed.post_thinking;
     spec.thinking.tokens = parsed.thinking.tokens;
     spec.thinking.close_token = parsed.thinking.close_token;
+    spec.thinking.soft_close_tokens = std::move(parsed.thinking.soft_close_tokens);
 
     if (!mtp_path) {
         spec.grammar = parsed.grammar;

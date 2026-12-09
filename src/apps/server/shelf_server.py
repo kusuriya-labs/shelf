@@ -50,12 +50,15 @@ from serverlib import openai_protocol, responses_protocol  # noqa: E402
 from serverlib.chat_service import ChatService, StreamDone  # noqa: E402
 from serverlib.responses_service import stream_response  # noqa: E402
 from serverlib.compute_client import AsyncComputeClient, ComputeError  # noqa: E402
-from serverlib.openai_protocol import (  # noqa: E402
+from serverlib.openai_protocol import (
+    DEFAULT_ANSWER_RESERVE_TOKENS,
+    DEFAULT_REASONING_CLOSE_MODE,
+    MIN_RECOMMENDED_REASONING_BUDGET_TOKENS,
+    REASONING_CLOSE_MODES,
     ChatServiceError,
     OpenAIProtocolError,
-    answer_reserve_tokens,
     parse_chat_request,
-    thinking_budget_tokens,
+    resolve_thinking_budget,
 )
 
 
@@ -89,6 +92,32 @@ _QWEN4_MTP_AUTO2_TYPES = (
     "qwen4_exp",
     "qwen4_exp_text",
 )
+
+_QWEN4_MODEL_TYPES = ("qwen4", "qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision")
+
+QWEN4_DEFAULT_PRESENCE_PENALTY = 1.0
+
+
+def _is_qwen4_config(config: dict) -> bool:
+    if not isinstance(config, dict):
+        return False
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else {}
+    return config.get("model_type", text.get("model_type")) in _QWEN4_MODEL_TYPES
+
+
+def resolve_default_presence_penalty(
+    config: dict,
+    explicit: float | None,
+    *,
+    is_hy4: bool = False,
+    non_reasoning: bool = False,
+) -> float:
+    if explicit is not None:
+        val = float(explicit)
+        return 0.0 if abs(val) <= 2.0 ** -150 else val
+    if is_hy4 or non_reasoning:
+        return 0.0
+    return QWEN4_DEFAULT_PRESENCE_PENALTY if _is_qwen4_config(config) else 0.0
 
 
 def _resolve_server_mtp_drafts(model_dir, mtp_drafts):
@@ -329,7 +358,8 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
         chat = parse_chat_request(
             body, inference_budget_tokens=service.inference_budget_ceiling,
             supported_efforts=getattr(
-                service, "supported_reasoning_efforts", codec.REASONING_EFFORTS))
+                service, "supported_reasoning_efforts", codec.REASONING_EFFORTS),
+            default_presence_penalty=getattr(service, "default_presence_penalty", 0.0))
 
         if chat.model != service.model_name:
             raise OpenAIProtocolError(
@@ -377,7 +407,8 @@ async def handle_responses(request: web.Request) -> web.Response:
         chat = responses_protocol.parse_responses_request(
             body, inference_budget_tokens=service.inference_budget_ceiling,
             supported_efforts=getattr(
-                service, "supported_reasoning_efforts", codec.REASONING_EFFORTS))
+                service, "supported_reasoning_efforts", codec.REASONING_EFFORTS),
+            default_presence_penalty=getattr(service, "default_presence_penalty", 0.0))
         if chat.model != service.model_name:
             raise OpenAIProtocolError(
                 f"model not found: {chat.model}", param="model",
@@ -661,6 +692,21 @@ def parse_args(argv=None):
                         default=65536,
                         help="max generated tokens for a request whose prompt is "
                              "longer than --large-context-tokens (default 65536)")
+    parser.add_argument("--default-presence-penalty", type=float, default=None,
+                        help="default presence_penalty when omitted by client in [-2, 2] "
+                             "(default: 1.0 on Qwen4, 0.0 on other models)")
+    parser.add_argument("--reasoning-budget-tokens", type=int, default=0,
+                        help="default max thinking tokens per request; 0 disables forced thinking stop "
+                             "(default 0; values 1..4095 are deprecated)")
+    parser.add_argument("--answer-reserve-tokens", type=int,
+                        default=DEFAULT_ANSWER_RESERVE_TOKENS,
+                        help="default answer token reserve kept when a thinking budget is active "
+                             f"(default {DEFAULT_ANSWER_RESERVE_TOKENS})")
+    parser.add_argument("--reasoning-close-mode",
+                        default=DEFAULT_REASONING_CLOSE_MODE,
+                        choices=REASONING_CLOSE_MODES,
+                        help="how to close thinking at reasoning_budget_tokens: soft or hard "
+                             f"(default {DEFAULT_REASONING_CLOSE_MODE})")
 
     parser.add_argument("--arena-gib", type=arena_gib_value, default="auto",
                         metavar="N|auto|-N",
@@ -826,6 +872,14 @@ def parse_args(argv=None):
         parser.error("--prefill-decode-interval must be between 0 and 1024")
     if opts.inference_budget_tokens < 1:
         parser.error("--inference-budget-tokens must be >= 1")
+    if opts.default_presence_penalty is not None and (
+            not math.isfinite(opts.default_presence_penalty) or
+            abs(opts.default_presence_penalty) > 2.0):
+        parser.error("--default-presence-penalty must be a finite number in [-2, 2]")
+    if opts.reasoning_budget_tokens < 0 or opts.reasoning_budget_tokens > (1 << 32) - 1:
+        parser.error("--reasoning-budget-tokens must be between 0 and 4294967295")
+    if opts.answer_reserve_tokens < 0 or opts.answer_reserve_tokens > (1 << 32) - 1:
+        parser.error("--answer-reserve-tokens must be between 0 and 4294967295")
     if opts.large_context_tokens < 0:
         parser.error("--large-context-tokens must be >= 0")
     if (opts.large_context_tokens > 0 and
@@ -971,6 +1025,10 @@ async def _serve(opts) -> int:
         if (opts.ngram or opts.mtp or opts.dflash2_model_dir or opts.pipeline_parallel != 1 or
                 opts.ja_langmix_guard or opts.logit_bias_file):
             raise SystemExit("Hy4-flash は --dfly-dir に対応します（--ja-langmix-guard / --logit-bias-file は非対応）")
+        if opts.default_presence_penalty is not None and opts.default_presence_penalty != 0.0:
+            raise SystemExit("Hy4-flash は --default-presence-penalty に対応していません")
+        if opts.reasoning_budget_tokens > 0:
+            raise SystemExit("Hy4-flash は --reasoning-budget-tokens に対応していません")
         if opts.max_concurrent_requests > 32:
             raise SystemExit("Hy4-flash の同時リクエスト数は 32 以下にしてください")
         opts.max_num_batched_tokens = opts.prefill_chunk
@@ -1009,11 +1067,26 @@ async def _serve(opts) -> int:
         _log(f"  probe: {reasoning_capability}")
         return 2
 
+    if 1 <= opts.reasoning_budget_tokens < MIN_RECOMMENDED_REASONING_BUDGET_TOKENS:
+        _log(
+            f"warning: --reasoning-budget-tokens {opts.reasoning_budget_tokens} "
+            f"(< {MIN_RECOMMENDED_REASONING_BUDGET_TOKENS}) degrades reasoning accuracy and is deprecated; "
+            f"prefer presence_penalty (default {QWEN4_DEFAULT_PRESENCE_PENALTY} on Qwen4) + soft_close "
+            f"with >= {MIN_RECOMMENDED_REASONING_BUDGET_TOKENS} tokens"
+        )
+
+    default_presence_penalty = resolve_default_presence_penalty(
+        config, opts.default_presence_penalty, is_hy4=is_hy4, non_reasoning=non_reasoning
+    )
+    soft_close_tokens: tuple[int, ...] = ()
+    if not non_reasoning and not is_hy4 and reasoning_capability["close_token"] >= 0:
+        soft_close_tokens = await asyncio.to_thread(codec.reasoning_soft_close_ids, processor)
+
     prompt_processor = await asyncio.to_thread(
         codec.load_processor, opts.model_dir, max_seq_len=opts.max_seq_len)
     if is_hy4:
         prompt_processor._shelf_hy4 = True
-    for attr in ("_shelf_reasoning_capability", "_shelf_reasoning_close_ids"):
+    for attr in ("_shelf_reasoning_capability", "_shelf_reasoning_close_ids", "_shelf_reasoning_soft_close_ids"):
         cached = getattr(processor, attr, None)
         if cached is not None and codec.supports_parallel_prepare(prompt_processor):
             setattr(prompt_processor, attr, cached)
@@ -1063,6 +1136,11 @@ async def _serve(opts) -> int:
         supported_reasoning_efforts=(
             codec.accepted_reasoning_efforts(processor)
             if not non_reasoning and not is_hy4 else codec.REASONING_EFFORTS),
+        default_presence_penalty=default_presence_penalty,
+        default_reasoning_budget_tokens=opts.reasoning_budget_tokens,
+        default_answer_reserve_tokens=opts.answer_reserve_tokens,
+        default_reasoning_close_mode=opts.reasoning_close_mode,
+        reasoning_soft_close_tokens=soft_close_tokens,
     )
 
     if warm_plamo_exl3 and opts.max_seq_len >= 64:
@@ -1085,6 +1163,28 @@ async def _serve(opts) -> int:
 
     speculative = speculative_meta(opts)
 
+    can_enforce_thinking = (
+        not is_hy4
+        and not non_reasoning
+        and bool(reasoning_capability["thinking"])
+        and reasoning_capability["close_token"] >= 0
+    )
+    close_length = max(1, len(soft_close_tokens)) if opts.reasoning_close_mode == "soft" else 1
+    resolved_thinking_budget, resolved_answer_reserve = (
+        resolve_thinking_budget(
+            opts.inference_budget_tokens,
+            default_reasoning_budget=opts.reasoning_budget_tokens,
+            default_answer_reserve=opts.answer_reserve_tokens,
+            close_length=close_length,
+        )
+        if can_enforce_thinking else (0, 0)
+    )
+    auto_post_thinking_pp = (
+        0.0
+        if (default_presence_penalty != 0.0 and can_enforce_thinking)
+        else default_presence_penalty
+    )
+
     server_meta = {
         "model": opts.model,
         "max_seq_len": opts.max_seq_len,
@@ -1095,10 +1195,14 @@ async def _serve(opts) -> int:
             "large_context_tokens": opts.large_context_tokens,
             "large_context_inference_budget_tokens":
                 opts.large_context_inference_budget_tokens,
-            "answer_reserve_tokens": answer_reserve_tokens(
-                opts.inference_budget_tokens),
-            "thinking_budget_tokens": thinking_budget_tokens(
-                opts.inference_budget_tokens),
+            "reasoning_budget_tokens": resolved_thinking_budget,
+            "answer_reserve_tokens": resolved_answer_reserve,
+            "thinking_budget_tokens": resolved_thinking_budget,
+            "reasoning_close_mode": opts.reasoning_close_mode,
+        },
+        "sampling": {
+            "default_presence_penalty": default_presence_penalty,
+            "default_post_thinking_presence_penalty": auto_post_thinking_pp,
         },
         "arena_gib": opts.arena_gib,
         "device": opts.device,
@@ -1118,6 +1222,10 @@ async def _serve(opts) -> int:
                 reasoning_capability.get("default_effort", codec.DEFAULT_REASONING_EFFORT)
                 if reasoning_capability["thinking"] else None),
             "default_preserve_thinking": bool(reasoning_capability["thinking"]),
+            "default_reasoning_budget_tokens": resolved_thinking_budget,
+            "default_answer_reserve_tokens": opts.answer_reserve_tokens if can_enforce_thinking else 0,
+            "default_reasoning_close_mode": opts.reasoning_close_mode,
+            "soft_close_tokens": len(soft_close_tokens) if len(soft_close_tokens) >= 2 else 0,
             "reasoning_efforts": (
                 list(reasoning_capability.get("efforts") or codec.REASONING_EFFORTS)
                 if reasoning_capability["thinking"] else []),
@@ -1127,6 +1235,7 @@ async def _serve(opts) -> int:
     if is_hy4:
         server_meta["reasoning"]["default_reasoning_effort"] = "medium"
         server_meta["reasoning"]["default_native_effort"] = "high"
+        server_meta["inference_budget"]["reasoning_budget_tokens"] = 0
         server_meta["inference_budget"]["answer_reserve_tokens"] = 0
         server_meta["inference_budget"]["thinking_budget_tokens"] = 0
     app = create_app(service, compute, server_meta)
@@ -1155,15 +1264,33 @@ async def _serve(opts) -> int:
     if opts.dflash2_model_dir:
         _log(_banner("Speculative:", f"DFlash2 ({opts.dflash2_drafts} drafts)"))
         _log(_banner("Draft model:", Path(opts.dflash2_model_dir).name))
+    thinking_desc = (
+        f"thinking {resolved_thinking_budget}, answer reserve {resolved_answer_reserve}, "
+        f"close={opts.reasoning_close_mode}"
+        if resolved_thinking_budget > 0
+        else f"thinking unlimited, default answer reserve {opts.answer_reserve_tokens}, "
+             f"close={opts.reasoning_close_mode}"
+    )
     _log(_banner("Inference budget:",
-                 f"{opts.inference_budget_tokens} tokens "
-                 f"(thinking {server_meta['inference_budget']['thinking_budget_tokens']}, "
-                 f"answer reserve {server_meta['inference_budget']['answer_reserve_tokens']})"))
+                 f"{opts.inference_budget_tokens} tokens ({thinking_desc})"))
     if opts.large_context_tokens > 0 and not is_hy4:
+        large_thinking, _ = (
+            resolve_thinking_budget(
+                opts.large_context_inference_budget_tokens,
+                default_reasoning_budget=opts.reasoning_budget_tokens,
+                default_answer_reserve=opts.answer_reserve_tokens,
+                close_length=close_length,
+            )
+            if can_enforce_thinking else (0, 0)
+        )
+        large_desc = f"thinking {large_thinking}" if large_thinking > 0 else "thinking unlimited"
         _log(_banner(f"  prompt > {opts.large_context_tokens}:",
-                     f"{opts.large_context_inference_budget_tokens} tokens "
-                     f"(thinking "
-                     f"{thinking_budget_tokens(opts.large_context_inference_budget_tokens)})"))
+                     f"{opts.large_context_inference_budget_tokens} tokens ({large_desc})"))
+    if default_presence_penalty != 0.0 and can_enforce_thinking:
+        _log(_banner("Presence penalty:",
+                     f"{default_presence_penalty:g} (default; post_thinking 0.0)"))
+    else:
+        _log(_banner("Presence penalty:", f"{default_presence_penalty:g} (default)"))
     if not is_hy4 and reasoning_capability["thinking"] and reasoning_capability["close_token"] < 0:
         _log("  thinking budget is not enforced "
              "(the reasoning close tag is not one token)")

@@ -1226,7 +1226,8 @@ Status run_single_target(
     int32_t token,
     DFlash2SpecIterationOutput& out,
     int32_t forced_token = -1,
-    const uint32_t* token_bitmask = nullptr) {
+    const uint32_t* token_bitmask = nullptr,
+    int32_t natural_close_token = -1) {
     DFlash2SpecTiming* tm = decoder.timing;
     const uint32_t position = decoder.sequence->position;
     std::vector<ScheduledRequest> requests;
@@ -1260,7 +1261,7 @@ Status run_single_target(
         *decoder.draft, *decoder.context, taps.data(), decoder.target->config.target_hidden_tap_count, 1u,
         position, decoder.stream);
     if (!st.ok()) return st;
-    out.emitted[0] = forced_token >= 0 ? forced_token : sampled;
+    out.emitted[0] = (forced_token >= 0 && sampled != natural_close_token) ? forced_token : sampled;
     out.emitted_count = 1u;
     out.pending_token = out.emitted[0];
     if (tm != nullptr) ++tm->generated_tokens;
@@ -2272,6 +2273,9 @@ Status build_batch_plans(
         plan.sample_index = decoder->sample_index;
         plan.thinking_allowance = slot.thinking_allowance;
         plan.thinking_close_token = slot.thinking_close_token;
+        plan.thinking_forced_token =
+            slot.thinking_forced_token >= 0 ? slot.thinking_forced_token : slot.thinking_close_token;
+        plan.thinking_force_unconditional = slot.thinking_force_unconditional;
         plan.batched = drafts > 0u || (slot.batch_anchor_only && room != 0u && slot.remaining_tokens != 0u);
         if (shelf::scheduling::is_stop_token(decoder->config.eos_tokens, slot.anchor_token)) {
             plan.stopped = true;
@@ -2784,8 +2788,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                 verify.correction_valid = true;
                 const int32_t token = slot_sampled[0];
                 if (token < 0) return Status::invalid_state("invalid target token for the anchor", __FILE__, __LINE__);
-                verify.correction_token = plan.drafts == 0u && plan.thinking_allowance == 0u &&
-                    plan.thinking_close_token >= 0 ? plan.thinking_close_token : token;
+                verify.correction_token = token;
                 verify.emitted_tokens.push_back(verify.correction_token);
                 verify.num_emitted_tokens = 1u;
                 verify.num_committed_target_tokens = 1u;
@@ -2794,6 +2797,16 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                     plan.draft_tokens.data(), limit, slot_sampled, true, verify);
                 if (!accept_st.ok()) return accept_st;
             }
+        }
+        if (plan.thinking_allowance == verify.num_accepted_drafts &&
+            plan.thinking_forced_token >= 0 &&
+            verify.emitted_tokens.size() == static_cast<std::size_t>(verify.num_accepted_drafts) + 1u &&
+            (plan.thinking_force_unconditional ||
+             std::find(verify.emitted_tokens.begin(), verify.emitted_tokens.end(),
+                       plan.thinking_close_token) == verify.emitted_tokens.end())) {
+            verify.emitted_tokens.back() = plan.thinking_forced_token;
+            if (verify.correction_valid) verify.correction_token = plan.thinking_forced_token;
+            if (verify.bonus_token_valid) verify.bonus_token = plan.thinking_forced_token;
         }
         const bool phase_boundary = spec_truncate_after_token(verify, plan.slot.phase_boundary);
         if (plan.slot.stop_after_token != plan.slot.phase_boundary) {
@@ -2822,14 +2835,6 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
             result_out.pending_token = verify.bonus_token;
         } else {
             result_out.pending_token = -1;
-        }
-
-        if (!result_out.finished &&
-            plan.thinking_allowance != kDFlash2NoThinkingAllowance &&
-            plan.thinking_close_token >= 0 && accepted == plan.thinking_allowance &&
-            result_out.emitted_count == accepted + 1u) {
-            result_out.emitted[accepted] = plan.thinking_close_token;
-            result_out.pending_token = plan.thinking_close_token;
         }
 
         const uint32_t page_tokens = decoder.sequence->kv_pool()->page_tokens();
@@ -3053,8 +3058,11 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
         if (plan.batched || plan.stopped) continue;
         auto& decoder = *plan.decoder;
         auto& result_out = out.slots[i];
-        const int32_t forced = plan.thinking_allowance == 0u ? plan.thinking_close_token : -1;
-        const auto st = run_single_target(decoder, plan.anchor, result_out, forced, plan.slot.token_bitmask);
+        const int32_t forced = plan.thinking_allowance == 0u ? plan.thinking_forced_token : -1;
+        const int32_t natural_close =
+            plan.thinking_force_unconditional ? -1 : plan.thinking_close_token;
+        const auto st = run_single_target(
+            decoder, plan.anchor, result_out, forced, plan.slot.token_bitmask, natural_close);
         if (!st.ok()) return st;
         mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
                          prepared.explicit_sync_ms, prepared.sync_errors, single_ms);

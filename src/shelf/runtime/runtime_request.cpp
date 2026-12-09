@@ -66,17 +66,103 @@ void mark_finished(RuntimeRequest& request, FinishReason reason) {
 
 }
 
+bool thinking_budget_enabled(const ThinkingBudget& thinking) noexcept {
+    return thinking.tokens != 0 && thinking.close_token >= 0;
+}
+
 bool thinking_budget_enabled(const RuntimeRequest& request) noexcept {
-    return request.thinking.tokens != 0 && request.thinking.close_token >= 0;
+    return thinking_budget_enabled(request.thinking);
+}
+
+Status validate_thinking_budget(const ThinkingBudget& thinking,
+                                uint32_t max_new_tokens,
+                                uint64_t vocab_size) {
+    if (thinking.tokens == 0u) {
+        if (!thinking.soft_close_tokens.empty()) {
+            return Status::invalid_argument(
+                "reasoning_soft_close_tokens requires reasoning_budget_tokens > 0",
+                __FILE__, __LINE__);
+        }
+        return Status::make_ok();
+    }
+    if (thinking.close_token < 0) {
+        return Status::invalid_argument(
+            "reasoning_close_token is required with reasoning_budget_tokens",
+            __FILE__, __LINE__);
+    }
+    if (vocab_size > 0u && static_cast<uint64_t>(thinking.close_token) >= vocab_size) {
+        return Status::invalid_argument("reasoning_close_token out of range",
+                                        __FILE__, __LINE__);
+    }
+    if (thinking.tokens > max_new_tokens) {
+        return Status::invalid_argument("reasoning_budget_tokens exceeds max_new_tokens",
+                                        __FILE__, __LINE__);
+    }
+    if (!thinking.soft_close_tokens.empty()) {
+        if (thinking.soft_close_tokens.size() > kMaxReasoningSoftCloseTokens) {
+            return Status::invalid_argument(
+                "reasoning_soft_close_tokens exceeds maximum length",
+                __FILE__, __LINE__);
+        }
+        for (const int32_t id : thinking.soft_close_tokens) {
+            if (id < 0 || (vocab_size > 0u && static_cast<uint64_t>(id) >= vocab_size)) {
+                return Status::invalid_argument(
+                    "reasoning_soft_close_tokens token_id out of range",
+                    __FILE__, __LINE__);
+            }
+        }
+        if (thinking.soft_close_tokens.back() != thinking.close_token) {
+            return Status::invalid_argument(
+                "reasoning_soft_close_tokens must end with reasoning_close_token",
+                __FILE__, __LINE__);
+        }
+        for (std::size_t i = 0; i + 1u < thinking.soft_close_tokens.size(); ++i) {
+            if (thinking.soft_close_tokens[i] == thinking.close_token) {
+                return Status::invalid_argument(
+                    "reasoning_soft_close_tokens must not contain reasoning_close_token before the end",
+                    __FILE__, __LINE__);
+            }
+        }
+    }
+    return Status::make_ok();
+}
+
+bool thinking_soft_close_active(const RuntimeRequest& request) noexcept {
+    return !request.thinking_closed &&
+           !request.thinking.soft_close_tokens.empty() &&
+           request.soft_close_index > 0u &&
+           request.soft_close_index < request.thinking.soft_close_tokens.size();
+}
+
+int32_t thinking_next_forced_token(const ThinkingBudget& thinking,
+                                   bool closed,
+                                   uint32_t soft_close_index) noexcept {
+    if (closed || !thinking_budget_enabled(thinking)) {
+        return -1;
+    }
+    if (!thinking.soft_close_tokens.empty()) {
+        if (soft_close_index < thinking.soft_close_tokens.size()) {
+            return thinking.soft_close_tokens[soft_close_index];
+        }
+        return thinking.close_token;
+    }
+    return thinking.close_token;
+}
+
+int32_t thinking_next_forced_token(const RuntimeRequest& request) noexcept {
+    return thinking_next_forced_token(request.thinking,
+                                      request.thinking_closed,
+                                      request.soft_close_index);
 }
 
 uint32_t thinking_allowance(const RuntimeRequest& request) noexcept {
     if (!thinking_budget_enabled(request) || request.thinking_closed) {
         return kDFlash2NoThinkingAllowance;
     }
-    return request.generated_tokens >= request.thinking.tokens
-               ? 0u
-               : request.thinking.tokens - request.generated_tokens;
+    if (request.soft_close_index > 0u || request.generated_tokens >= request.thinking.tokens) {
+        return 0u;
+    }
+    return request.thinking.tokens - request.generated_tokens;
 }
 
 SamplingConfig active_sampling(const RuntimeRequest& request) noexcept {
@@ -95,16 +181,45 @@ void note_generated_token(RuntimeRequest& request, int32_t token) noexcept {
     }
 }
 
-int32_t enforce_thinking_budget(RuntimeRequest& request, int32_t token) noexcept {
-    if (!request.thinking_closed && thinking_budget_enabled(request) &&
-        request.generated_tokens >= request.thinking.tokens &&
-        token != request.thinking.close_token) {
-        note_generated_token(request, request.post_thinking.config.enabled ? request.thinking.close_token : token);
-        request.thinking_closed = true;
-        return request.thinking.close_token;
+int32_t enforce_thinking_budget(const ThinkingBudget& thinking,
+                                bool& closed,
+                                uint32_t& soft_close_index,
+                                uint32_t generated_tokens,
+                                int32_t token) noexcept {
+    if (!closed && thinking_budget_enabled(thinking)) {
+        const bool in_soft_close =
+            !thinking.soft_close_tokens.empty() && soft_close_index > 0u;
+        const bool at_budget = generated_tokens >= thinking.tokens;
+        if (in_soft_close || (at_budget && token != thinking.close_token)) {
+            const int32_t forced =
+                thinking_next_forced_token(thinking, closed, soft_close_index);
+            if (!thinking.soft_close_tokens.empty() &&
+                soft_close_index < thinking.soft_close_tokens.size()) {
+                ++soft_close_index;
+            }
+            if (forced == thinking.close_token ||
+                thinking.soft_close_tokens.empty() ||
+                soft_close_index >= thinking.soft_close_tokens.size()) {
+                closed = true;
+            }
+            return forced;
+        }
     }
-    note_generated_token(request, token);
+    if (!closed && thinking.close_token >= 0 && token == thinking.close_token) {
+        closed = true;
+    }
     return token;
+}
+
+int32_t enforce_thinking_budget(RuntimeRequest& request, int32_t token) noexcept {
+    const int32_t committed = enforce_thinking_budget(
+        request.thinking,
+        request.thinking_closed,
+        request.soft_close_index,
+        request.generated_tokens,
+        token);
+    note_generated_token(request, committed);
+    return committed;
 }
 
 CommitAction commit_sampled_token(
@@ -130,9 +245,16 @@ void publish_emitted_tokens(RuntimeRequest& request, const int32_t* tokens,
                             uint32_t count) noexcept {
     if (tokens == nullptr) return;
     for (uint32_t i = 0; i < count; ++i) {
-        request.generated.push_back(tokens[i]);
+        const int32_t token = tokens[i];
+        if (request.thinking.tokens != 0u && !request.thinking_closed &&
+            request.generated_tokens >= request.thinking.tokens &&
+            request.soft_close_index < request.thinking.soft_close_tokens.size() &&
+            token == request.thinking.soft_close_tokens[request.soft_close_index]) {
+            ++request.soft_close_index;
+        }
+        request.generated.push_back(token);
         ++request.generated_tokens;
-        note_generated_token(request, tokens[i]);
+        note_generated_token(request, token);
     }
 }
 

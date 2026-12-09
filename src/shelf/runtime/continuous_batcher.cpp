@@ -128,6 +128,11 @@ Result<uint64_t> ContinuousBatcher::submit(
     if (!post_thinking_status.ok()) {
         return post_thinking_status;
     }
+    const Status thinking_status = validate_thinking_budget(
+        thinking, max_new_tokens, executor_.model.geometry.vocab_size);
+    if (!thinking_status.ok()) {
+        return thinking_status;
+    }
     if (static_cast<uint64_t>(input_tokens.size()) + max_new_tokens > config_.max_seq_len) {
         return Status::out_of_range("input_tokens + max_new_tokens exceeds max_seq_len",
                                     __FILE__, __LINE__);
@@ -2375,8 +2380,9 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
         const uint32_t seq_room = request->sequence.max_seq_len > request->sequence.position
             ? request->sequence.max_seq_len - request->sequence.position
             : 0u;
+        const uint32_t allowance = thinking_allowance(*request);
         const uint32_t draft_room = (remaining > 1u && seq_room >= 2u)
-            ? std::min(remaining - 1u, seq_room - 1u)
+            ? std::min({remaining - 1u, seq_room - 1u, allowance})
             : 0u;
         const SamplingConfig effective_sampling = active_sampling(*request);
         const bool stochastic = effective_sampling.temperature != 0.0f;
@@ -2431,8 +2437,12 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
             request->prefix_capture != 0u ? config_.page_tokens : 0u;
         if (slot.page_tokens != 0u && dflash2_can_capture_boundary(*slot.decoder))
             slot.capture_boundary = [this, request] { prefix_capture_after_step(*request); };
-        slot.thinking_allowance = thinking_allowance(*request);
-        slot.thinking_close_token = request->thinking.close_token;
+        slot.thinking_allowance = allowance;
+        if (allowance != kDFlash2NoThinkingAllowance) {
+            slot.thinking_close_token = request->thinking.close_token;
+            slot.thinking_forced_token = thinking_next_forced_token(*request);
+            slot.thinking_force_unconditional = thinking_soft_close_active(*request);
+        }
         slot.phase_boundary = request->post_thinking.stop_after_token();
         bool use_ngram_for_slot = false;
         if (request->structured_dflash) {
@@ -2901,6 +2911,7 @@ Status ContinuousBatcher::commit_ngram_verify(RuntimeRequest& req, const Schedul
         if (!st.ok()) return st;
     }
     spec_truncate_after_token(verify, req.post_thinking.stop_after_token());
+    if (!req.thinking_closed) spec_truncate_after_token(verify, req.thinking.close_token);
     spec_bound_result(verify, req.max_new_tokens - req.generated_tokens, config_.eos_token_ids);
     const uint32_t accepted = verify.num_accepted_drafts;
     for (const auto& rank : ngram_verify_.ranks) {

@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""Per-request inference budget and thinking budget contract.
-
-Protocol level only: no GPU and no server process.
-"""
-
 from __future__ import annotations
 
 import sys
@@ -11,19 +6,20 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from support import Checker, ensure_chat_import, model_dir  # noqa: E402
+from support import Checker, ensure_chat_import, model_dir
 
 codec = ensure_chat_import()
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "apps" / "server"))
 
-from serverlib.chat_service import ChatService  # noqa: E402
-from serverlib.openai_protocol import (  # noqa: E402
+from serverlib.chat_service import ChatService
+from serverlib.openai_protocol import (
+    DEFAULT_ANSWER_RESERVE_TOKENS,
     OpenAIProtocolError,
-    answer_reserve_tokens,
     parse_chat_request,
-    thinking_budget_tokens,
+    resolve_thinking_budget,
 )
+from serverlib.responses_protocol import parse_responses_request
 
 BASE_BUDGET = 32768
 LARGE_CONTEXT_TOKENS = 262144
@@ -31,6 +27,30 @@ LARGE_BUDGET = 65536
 CEILING = max(BASE_BUDGET, LARGE_BUDGET)
 
 MESSAGES = [{"role": "user", "content": "2+2は？"}]
+
+
+class FakeTokenizer:
+    def apply_chat_template(
+        self,
+        messages,
+        *,
+        tokenize=True,
+        add_generation_prompt=True,
+        enable_thinking=True,
+        **kwargs,
+    ):
+        return [1, 248068, 2] if enable_thinking else [1, 248068, 248069, 2]
+
+    def encode(self, text, add_special_tokens=False):
+        if text == "<think>":
+            return [248068]
+        if text == "</think>":
+            return [248069]
+        return [101, 102, 103]
+
+    def decode(self, ids, skip_special_tokens=False):
+        mapping = {248068: "<think>", 248069: "</think>", 101: "wrap", 102: " ", 103: "up"}
+        return "".join(mapping.get(int(i), "x") for i in ids)
 
 
 def body(**extra) -> dict:
@@ -55,21 +75,42 @@ def main() -> int:
     checked = Checker("inference-budget")
     checked.check("tokenizer-batch-encoding", codec._flatten_ids({"input_ids": [[1, 2]]}) == [1, 2], "")
 
-    checked.check("reserve-32768", answer_reserve_tokens(BASE_BUDGET) == 8192,
-                  str(answer_reserve_tokens(BASE_BUDGET)))
-    checked.check("thinking-32768", thinking_budget_tokens(BASE_BUDGET) == 24576,
-                  str(thinking_budget_tokens(BASE_BUDGET)))
-    checked.check("reserve-65536", answer_reserve_tokens(LARGE_BUDGET) == 16384,
-                  str(answer_reserve_tokens(LARGE_BUDGET)))
-    checked.check("thinking-65536",
-                  thinking_budget_tokens(LARGE_BUDGET) == 49152,
-                  str(thinking_budget_tokens(LARGE_BUDGET)))
-    checked.check("small-budget-no-thinking-cap",
-                  thinking_budget_tokens(1023) == 0,
-                  str(thinking_budget_tokens(1023)))
-    checked.check("thinking-below-budget",
-                  thinking_budget_tokens(3000) + answer_reserve_tokens(3000) == 3000,
-                  "")
+    checked.check("default-no-implicit-thinking-cap",
+                  resolve_thinking_budget(BASE_BUDGET) == (0, 0),
+                  str(resolve_thinking_budget(BASE_BUDGET)))
+    checked.check("default-large-no-implicit-thinking-cap",
+                  resolve_thinking_budget(LARGE_BUDGET) == (0, 0),
+                  str(resolve_thinking_budget(LARGE_BUDGET)))
+    checked.check("explicit-thinking-budget-separated-from-answer-reserve",
+                  resolve_thinking_budget(BASE_BUDGET, requested_reasoning_budget=4096)
+                  == (4096, DEFAULT_ANSWER_RESERVE_TOKENS),
+                  str(resolve_thinking_budget(BASE_BUDGET, requested_reasoning_budget=4096)))
+    checked.check("explicit-thinking-budget-preserves-answer-reserve",
+                  resolve_thinking_budget(5000, requested_reasoning_budget=4096)
+                  == (2951, DEFAULT_ANSWER_RESERVE_TOKENS),
+                  str(resolve_thinking_budget(5000, requested_reasoning_budget=4096)))
+    checked.check("explicit-zero-answer-reserve-allows-full-thinking",
+                  resolve_thinking_budget(5000, requested_reasoning_budget=4096, requested_answer_reserve=0)
+                  == (4096, 0),
+                  str(resolve_thinking_budget(5000, requested_reasoning_budget=4096, requested_answer_reserve=0)))
+    checked.check("small-max-tokens-clamps-default-reserve-safely",
+                  resolve_thinking_budget(512, requested_reasoning_budget=256) == (255, 256),
+                  str(resolve_thinking_budget(512, requested_reasoning_budget=256)))
+    checked.check("explicit-zero-thinking-budget-disables-server-default",
+                  resolve_thinking_budget(BASE_BUDGET, requested_reasoning_budget=0, default_reasoning_budget=4096)
+                  == (0, 0),
+                  str(resolve_thinking_budget(BASE_BUDGET, requested_reasoning_budget=0, default_reasoning_budget=4096)))
+    checked.check("legacy-reserve-false-disables-server-default",
+                  resolve_thinking_budget(BASE_BUDGET, default_reasoning_budget=4096, reserve_answer_tokens=False)
+                  == (0, 0),
+                  str(resolve_thinking_budget(BASE_BUDGET, default_reasoning_budget=4096, reserve_answer_tokens=False)))
+    checked.check("legacy-reserve-true-uses-safe-2048-reserve",
+                  resolve_thinking_budget(BASE_BUDGET, reserve_answer_tokens=True)
+                  == (BASE_BUDGET - 2049, 2048),
+                  str(resolve_thinking_budget(BASE_BUDGET, reserve_answer_tokens=True)))
+    checked.check("legacy-reserve-true-skips-when-budget-too-small",
+                  resolve_thinking_budget(2048, reserve_answer_tokens=True) == (0, 0),
+                  str(resolve_thinking_budget(2048, reserve_answer_tokens=True)))
 
     parse(checked, "omitted-uses-ceiling", body(), CEILING)
     parse(checked, "requested-above-ceiling-clamped",
@@ -80,18 +121,87 @@ def main() -> int:
           body(max_tokens=100000), CEILING)
     parse(checked, "non-positive-rejected",
           body(max_completion_tokens=0), None)
-
     parse(checked, "回答予約は真偽値のみ", body(reserve_answer_tokens=0), None)
+    parse(checked, "reasoning-budget-negative-rejected", body(reasoning_budget_tokens=-1), None)
+    parse(checked, "reasoning-budget-bool-rejected", body(reasoning_budget_tokens=True), None)
+    parse(checked, "answer-reserve-negative-rejected", body(answer_reserve_tokens=-1), None)
+    parse(checked, "reasoning-close-mode-invalid-rejected", body(reasoning_close_mode="abrupt"), None)
+    parse(checked, "reasoning-budget-with-nothink-rejected",
+          body(reasoning_budget_tokens=4096, chat_template_kwargs={"enable_thinking": False}), None)
+
+    resp_req = parse_responses_request(
+        {
+            "model": "shelf",
+            "input": "2+2は？",
+            "reasoning_budget_tokens": 4096,
+            "answer_reserve_tokens": 2048,
+            "reasoning_close_mode": "hard",
+        },
+        inference_budget_tokens=CEILING,
+    )
+    checked.check("responses-accepts-thinking-budget-fields",
+                  resp_req.reasoning_budget_tokens == 4096
+                  and resp_req.answer_reserve_tokens == 2048
+                  and resp_req.reasoning_close_mode == "hard",
+                  repr(resp_req))
+
+    fake_tok = FakeTokenizer()
+    fake_service = ChatService(
+        processor=fake_tok,
+        compute=None,
+        model_name="shelf",
+        max_seq_len=262144,
+        inference_budget_tokens=BASE_BUDGET,
+        large_context_tokens=LARGE_CONTEXT_TOKENS,
+        large_context_inference_budget_tokens=LARGE_BUDGET,
+        reasoning_open_token=248068,
+        reasoning_close_token=248069,
+        reasoning_soft_close_tokens=(101, 102, 103, 248069),
+    )
+    fake_default = fake_service.prepare(
+        parse_chat_request(body(), inference_budget_tokens=fake_service.inference_budget_ceiling)
+    )
+    checked.check("fake-default-no-forced-cutoff",
+                  fake_default.max_new_tokens == BASE_BUDGET
+                  and fake_default.reasoning_budget_tokens == 0
+                  and fake_default.reasoning_soft_close_tokens == (),
+                  repr(fake_default))
+
+    fake_soft = fake_service.prepare(
+        parse_chat_request(
+            body(reasoning_budget_tokens=4096),
+            inference_budget_tokens=fake_service.inference_budget_ceiling,
+        )
+    )
+    checked.check("fake-explicit-budget-uses-soft-close-by-default",
+                  fake_soft.reasoning_budget_tokens == 4096
+                  and fake_soft.reasoning_soft_close_tokens == (101, 102, 103, 248069),
+                  repr(fake_soft))
+
+    fake_hard = fake_service.prepare(
+        parse_chat_request(
+            body(reasoning_budget_tokens=4096, reasoning_close_mode="hard"),
+            inference_budget_tokens=fake_service.inference_budget_ceiling,
+        )
+    )
+    checked.check("fake-explicit-hard-close-clears-soft-tokens",
+                  fake_hard.reasoning_budget_tokens == 4096
+                  and fake_hard.reasoning_soft_close_tokens == (),
+                  repr(fake_hard))
 
     if not model_dir().is_dir():
         return checked.done()
 
     processor = codec.load_processor(str(model_dir()))
     capability = codec.reasoning_capability(processor)
+    soft_ids = codec.reasoning_soft_close_ids(processor)
     checked.check("probe-reports-close-token",
                   isinstance(capability["close_token"], int)
                   and capability["close_token"] >= 0,
                   repr(capability["detail"]))
+    checked.check("soft-close-ids-end-with-close-token",
+                  len(soft_ids) >= 2 and soft_ids[-1] == capability["close_token"],
+                  repr(soft_ids))
 
     service = ChatService(
         processor=processor,
@@ -102,6 +212,7 @@ def main() -> int:
         large_context_tokens=LARGE_CONTEXT_TOKENS,
         large_context_inference_budget_tokens=LARGE_BUDGET,
         reasoning_close_token=capability["close_token"],
+        reasoning_soft_close_tokens=soft_ids,
     )
 
     checked.check("budget-under-threshold",
@@ -118,11 +229,20 @@ def main() -> int:
     checked.check("prepare-small-context-budget",
                   prepared.max_new_tokens == BASE_BUDGET,
                   str(prepared.max_new_tokens))
-    checked.check("prepare-small-context-thinking",
-                  prepared.reasoning_budget_tokens == 24576,
+    checked.check("prepare-default-thinking-unlimited",
+                  prepared.reasoning_budget_tokens == 0,
                   str(prepared.reasoning_budget_tokens))
     checked.check("prepare-close-token-forwarded",
                   prepared.reasoning_close_token == capability["close_token"], "")
+
+    budgeted = service.prepare(parse_chat_request(
+        body(reasoning_budget_tokens=4096),
+        inference_budget_tokens=service.inference_budget_ceiling,
+    ))
+    checked.check("prepare-explicit-thinking-budget",
+                  budgeted.reasoning_budget_tokens == 4096
+                  and budgeted.reasoning_soft_close_tokens == soft_ids,
+                  repr(budgeted))
 
     unreserved = service.prepare(parse_chat_request(
         body(reserve_answer_tokens=False), inference_budget_tokens=service.inference_budget_ceiling))
@@ -141,6 +261,7 @@ def main() -> int:
         large_context_tokens=4000,
         large_context_inference_budget_tokens=LARGE_BUDGET,
         reasoning_close_token=capability["close_token"],
+        reasoning_soft_close_tokens=soft_ids,
     )
     request = parse_chat_request(
         {"model": "shelf", "messages": long_messages},
@@ -152,8 +273,8 @@ def main() -> int:
     checked.check("prepare-large-context-budget",
                   prepared.max_new_tokens == LARGE_BUDGET,
                   str(prepared.max_new_tokens))
-    checked.check("prepare-large-context-thinking",
-                  prepared.reasoning_budget_tokens == 49152,
+    checked.check("prepare-large-context-thinking-unlimited",
+                  prepared.reasoning_budget_tokens == 0,
                   str(prepared.reasoning_budget_tokens))
 
     request = parse_chat_request(
@@ -174,7 +295,7 @@ def main() -> int:
         large_context_inference_budget_tokens=LARGE_BUDGET,
         reasoning_close_token=-1,
     )
-    request = parse_chat_request(body(),
+    request = parse_chat_request(body(reasoning_budget_tokens=4096),
                                  inference_budget_tokens=BASE_BUDGET)
     prepared = unknown_close.prepare(request)
     checked.check("no-close-token-means-no-thinking-budget",

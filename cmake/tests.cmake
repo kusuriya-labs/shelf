@@ -132,6 +132,8 @@ add_test(NAME test_server_post_thinking COMMAND python3 "${_SHELF_TESTS_ROOT}/un
 set_tests_properties(test_server_post_thinking PROPERTIES LABELS "cpu;required")
 add_test(NAME test_server_presence_penalty COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_server_presence_penalty.py")
 set_tests_properties(test_server_presence_penalty PROPERTIES LABELS "cpu;required")
+add_test(NAME test_server_thinking_soft_close COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_server_thinking_soft_close.py")
+set_tests_properties(test_server_thinking_soft_close PROPERTIES LABELS "cpu;required")
 add_test(NAME test_plamo3_startup COMMAND python3 "${_SHELF_TESTS_ROOT}/server/test_plamo3_startup.py")
 set_tests_properties(test_plamo3_startup PROPERTIES LABELS "cpu;required")
 add_test(NAME test_strict_tool_stream_unit COMMAND python3 "${_SHELF_TESTS_ROOT}/server/test_strict_tool_stream_unit.py")

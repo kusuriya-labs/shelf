@@ -279,6 +279,62 @@ void test_thinking() {
                   err.message == "reasoning_budget_tokens exceeds max_new_tokens",
               "thinking budget exceeds max_new_tokens");
     }
+    {
+        StdioParsedThinking t;
+        StdioParseError err;
+        check(parse_stdio_thinking(
+                  parse_json(R"({"reasoning_budget_tokens":4,"reasoning_open_token":103,"reasoning_close_token":104,"reasoning_soft_close_tokens":[20,21,104]})"),
+                  8u, kVocab, t, err) &&
+                  t.tokens == 4u && t.close_token == 104 &&
+                  t.soft_close_tokens == std::vector<int32_t>({20, 21, 104}),
+              "valid reasoning_soft_close_tokens parsed");
+    }
+    {
+        StdioParsedThinking t;
+        StdioParseError err;
+        check(parse_stdio_thinking(
+                  parse_json(R"({"reasoning_budget_tokens":4,"reasoning_close_token":104,"reasoning_soft_close_tokens":null})"),
+                  8u, kVocab, t, err) &&
+                  t.soft_close_tokens.empty(),
+              "null reasoning_soft_close_tokens treated as absent");
+    }
+    for (const std::string& raw : {
+             std::string(R"({"reasoning_budget_tokens":4,"reasoning_close_token":104,"reasoning_soft_close_tokens":[]})"),
+             std::string(R"({"reasoning_budget_tokens":4,"reasoning_close_token":104,"reasoning_soft_close_tokens":"bad"})"),
+             std::string(R"({"reasoning_budget_tokens":4,"reasoning_close_token":104,"reasoning_soft_close_tokens":[20,"x",104]})"),
+             std::string(R"({"reasoning_budget_tokens":4,"reasoning_close_token":104,"reasoning_soft_close_tokens":[-1,104]})"),
+             std::string(R"({"reasoning_budget_tokens":4,"reasoning_close_token":104,"reasoning_soft_close_tokens":[248320,104]})"),
+             std::string(R"({"reasoning_budget_tokens":0,"reasoning_close_token":104,"reasoning_soft_close_tokens":[20,104]})"),
+             std::string(R"({"reasoning_budget_tokens":4,"reasoning_close_token":104,"reasoning_soft_close_tokens":[20,21]})"),
+             std::string(R"({"reasoning_budget_tokens":4,"reasoning_close_token":104,"reasoning_soft_close_tokens":[20,104,104]})"),
+             std::string(R"({"reasoning_budget_tokens":4,"reasoning_open_token":103,"reasoning_close_token":104,"reasoning_soft_close_tokens":[103,104]})"),
+         }) {
+        StdioParsedThinking t;
+        StdioParseError err;
+        check(!parse_stdio_thinking(parse_json(raw), 8u, kVocab, t, err) &&
+                  err.code == "invalid_argument",
+              "invalid reasoning_soft_close_tokens rejected");
+    }
+    {
+        nlohmann::json over = nlohmann::json::array();
+        for (std::size_t i = 0; i < 64u; ++i) over.push_back(20);
+        over.push_back(104);
+        nlohmann::json req = {
+            {"reasoning_budget_tokens", 4},
+            {"reasoning_close_token", 104},
+            {"reasoning_soft_close_tokens", over},
+        };
+        StdioParsedThinking t;
+        StdioParseError err;
+        check(!parse_stdio_thinking(req, 8u, kVocab, t, err) &&
+                  err.code == "invalid_argument",
+              "reasoning_soft_close_tokens exceeding max length rejected");
+    }
+    {
+        check(shelf::app::is_allowed_generate_field("reasoning_soft_close_tokens", false) &&
+                  shelf::app::is_allowed_generate_field("reasoning_soft_close_tokens", true),
+              "reasoning_soft_close_tokens allowed on normal and MTP paths");
+    }
 }
 
 void test_generate_issue59_and_contracts() {

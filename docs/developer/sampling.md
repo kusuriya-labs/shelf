@@ -324,7 +324,7 @@ TP decode Graph の再利用には、出力数、sampling の実装と分割数�
 
 ## `presence_penalty`
 
-OpenAI 互換の生成トークン存在ペナルティ（`[-2.0, 2.0]`、既定 `0.0`）。
+OpenAI 互換の生成トークン存在ペナルティ（`[-2.0, 2.0]`）。`shelf-compute` 単体（CLI および `--serve-stdio` JSONL）の既定値は常に `0.0` であり、低レベルベンチマークや決定論的パリティ検証は不変である。`shelf-server` では Qwen4 系統（`model_type` が `qwen4`、`qwen4_moe`、`qwen4_moe_text`、`qwen4_moe_vision` のいずれか）に限り省略時既定を `1.0` とし（`--default-presence-penalty` でサーバー全体を上書き可能）、その他のモデル系統は `0.0` とする。リクエストで `presence_penalty: 0.0` を明示指定した場合は常に `0.0` を尊重する。
 
 - **数理定義**: 当該リクエストで既に生成されたトークン集合 $G$（プロンプトトークンは含めない）に 1 回以上出現したトークン $t \in G$ に対し、サンプリング前のロジットを $\text{logit}[t] \leftarrow \text{logit}[t] - \text{presence\_penalty}$ と更新する。正の値は再利用を抑止し、負の値は再利用を促進する。同一トークンが複数回生成されても減算は 1 回のみであり、既に `-INFINITY`（token bitmask や禁止バイアス）の要素は `-INFINITY` のまま維持する。
 - **適用順**: `token_bitmask` → `logit_bias` → `presence_penalty` → `ja_langmix_guard` → `temperature` / `top_k` / `top_p` / `min_p` の順に適用する。
@@ -342,10 +342,12 @@ OpenAI 互換の生成トークン存在ペナルティ（`[-2.0, 2.0]`、既定
 `seed` は要求全体で共通とし、日本語ガードにはその時点の `langmix_guard_flags` を渡す。
 `presence_penalty` の対象となる生成済みトークン集合は思考領域と回答領域を通じて要求全体で共有し、フェーズ切替時に適用係数のみを切り替える。
 
+`shelf-server` でサーバー既定の非ゼロ `presence_penalty`（Qwen4 既定 `1.0` や `--default-presence-penalty` 指定）が適用され、かつ thinking が有効でクライアントが `presence_penalty` および `post_thinking.presence_penalty` を明示指定していない場合、サーバーは自動的に `post_thinking.presence_penalty = 0.0` を設定する。これにより思考領域内の過思考ループを抑止しつつ、回答フェーズでの数式記号・変数・コード識別子の再利用を阻害しない。クライアントが `presence_penalty` または `post_thinking.presence_penalty` を明示指定した場合は通常の継承・上書き規則に従う。
+
 開始時の設定はプロンプト内の最後の思考タグで決まる。終了タグなら最初の生成トークンから
 回答用の設定を使う。開始タグの場合とタグがない場合はベース設定で始める。
 生成中に終了タグが確定すると回答用に切り替わり、開始タグが再び確定するとベース設定に戻る。
-通常デコードの思考予算で終了タグを強制した場合も、次のトークンから回答用の設定を使う。
+通常デコードおよび投機デコード（MTP / DFlash2 / Online N-gram）の思考予算による `hard` 終了または `soft_close` 注入で末尾の終了タグが確定した場合も、次のトークンから回答用の設定を使う。
 
 DFlash2、MTP、Online N-gram は要求ごとに現在のフェーズを保持する。一括検証では
 受理列を最初のフェーズ境界までに切り詰めてから KV とモデル状態を確定する。

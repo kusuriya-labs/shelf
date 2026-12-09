@@ -73,6 +73,8 @@ hf download kusuriya-labs/Qwen4-35B-A3B-PLE-Ngram4 \
     --port 8123
 ```
 
+> **Qwen4 の推奨サンプリング・思考制御**: `shelf-server` は Qwen4 系統で `presence_penalty=1.0` を既定適用し（思考有効時は `</think>` 後の回答フェーズで自動的に `post_thinking.presence_penalty=0.0` へ切り替え）、思考中のトークンの反復を抑えます（`--default-presence-penalty` でサーバー既定を変更可能、リクエスト単位の `presence_penalty: 0.0` 指定で無効化可能）。思考長を制限したい場合は、精度劣化を招く短いハード上限（`4096` 未満）ではなく、`presence_penalty` と `soft_close`（`reasoning_budget_tokens >= 4096`、既定 `reasoning_close_mode="soft"`）の組み合わせを推奨します。詳細は [docs/user/server.md](docs/user/server.md) を参照してください。
+
 ## ドキュメント
 
 対応機能・設計仕様・性能値の正本は [docs/](docs/README.md) に置いている。開発方針やコーディング規約は [AGENTS.md](AGENTS.md) を参照。

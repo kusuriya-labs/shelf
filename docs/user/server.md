@@ -53,8 +53,9 @@ Context:            32768
 Concurrency:        4
 KV dtype:           bf16
 Prefix cache:       enabled (capabilities.prefix_cache=true)
-Inference budget:   32768 tokens (thinking 24576, answer reserve 8192)
-  prompt > 262144:  65536 tokens (thinking 49152)
+Inference budget:   32768 tokens (thinking unlimited, default answer reserve 2048, close=soft)
+  prompt > 262144:  65536 tokens (thinking unlimited)
+Presence penalty:   0 (default)
 
 Reasoning:          enabled (thinking on, effort xhigh, preserve_thinking on)
 Efforts:            low, medium, xhigh
@@ -90,6 +91,10 @@ Ready.
 | `--inference-budget-tokens INFERENCE_BUDGET_TOKENS` | max generated tokens per request (default 32768) |
 | `--large-context-tokens LARGE_CONTEXT_TOKENS` | prompt tokens above which the larger inference budget applies (default 262144) |
 | `--large-context-inference-budget-tokens LARGE_CONTEXT_INFERENCE_BUDGET_TOKENS` | max generated tokens for a request whose prompt is longer than --large-context-tokens (default 65536) |
+| `--default-presence-penalty DEFAULT_PRESENCE_PENALTY` | default presence_penalty when omitted by client in [-2, 2] (default: 1.0 on Qwen4, 0.0 on other models) |
+| `--reasoning-budget-tokens REASONING_BUDGET_TOKENS` | default max thinking tokens per request; 0 disables forced thinking stop (default 0; values 1..4095 are deprecated) |
+| `--answer-reserve-tokens ANSWER_RESERVE_TOKENS` | default answer token reserve kept when a thinking budget is active (default 2048) |
+| `--reasoning-close-mode {soft,hard}` | how to close thinking at reasoning_budget_tokens: soft or hard (default soft) |
 | `--arena-gib N\|auto\|-N` | arena GiB: N - 0.3 (N > 0.3); -N = total VRAM minus (N + 0.3); auto = free VRAM minus 0.8 GiB (default auto) |
 | `--device DEVICE` | comma separated GPU devices, one per rank; count must match pipeline_parallel * expert_parallel * tensor_parallel (default 0) |
 | `--tensor-parallel {1,2,4}` | tensor parallel size forwarded to compute (default 1) |
@@ -179,11 +184,12 @@ request 1 個あたりの生成予算（推論予算）は `--inference-budget-t
   判定基準は当該 request の prompt token 数であり、会話の履歴や server 全体の占有ではない。
   この段階が発火するには `--max-seq-len` が `--large-context-tokens` より大きいことが
   必要である（`--max-seq-len 262144` では prompt が閾値を超えられない）。
-- 既定では thinking が有効な request の場合、予算のうち answer reserve を残した地点で thinking を
-  閉じる。reserve は `予算/4`（512 以上、予算/2 以下）なので、
-  32768 なら thinking 24576 / answer reserve 8192、65536 なら thinking 49152 /
-  answer reserve 16384 である。Chat Completions で `reserve_answer_tokens: false` を指定すると、
-  生成上限までモデル自身に思考の終了を任せる。
+- 既定では暗黙の思考強制終了を行わない（`--reasoning-budget-tokens 0`）。モデルは `max_tokens` / `--inference-budget-tokens` の範囲内で自然に `</think>` を閉じる。過思考ループの抑止には `presence_penalty`（Qwen4-35B-A3B は思考中の既定値が `1.0`、回答時は `0.0`。Qwen3.8-Flash-Next の既定値は `0.0`）を推奨する。
+- 明示的に思考上限を設ける場合は、CLI の `--reasoning-budget-tokens N`（またはリクエスト単位の `reasoning_budget_tokens`）と独立した回答予約枠 `--answer-reserve-tokens M`（既定 `2048`、またはリクエスト単位の `answer_reserve_tokens`）を指定する。
+- 回答枠を予約した場合、思考・終了列・回答の合計が生成上限に収まるよう思考予算を切り詰める。まとめフレーズが入らない場合は単一の終了トークンを使う。予約枠の指定を省略した場合、既定値を生成上限の半分までに制限する。思考と終了に各 1 トークンを残せないほど予約枠が大きい場合は、予約枠も縮小する。
+- 思考予算に到達した際の終了方式は `--reasoning-close-mode soft|hard`（またはリクエスト単位の `reasoning_close_mode`、既定 `"soft"`）で選ぶ。`"soft"` ではエンジン内で短いまとめフレーズ＋`</think>` を追加プロンプト再 prefill なしで KV 状態へ逐次注入し、唐突な単一 `</think>` 切断（`"hard"`）による回答精度低下を防ぐ。
+- `4096` 未満の短い思考予算（`1..4095`）は推論精度を大きく劣化させるため非推奨である（`--reasoning-budget-tokens 1..4095` 指定時は起動時に警告を出力する）。思考短縮には `presence_penalty` と `soft_close`（`>= 4096`）の併用を推奨する。
+- 旧 Chat Completions 拡張の `reserve_answer_tokens` は後方互換のため引き続き受理する（非推奨）。リクエストの `reasoning_budget_tokens` が優先される。これを省略すると、`false` でサーバーの思考予算を無効化できる。サーバーの思考予算が 0 で `true` だけを指定した場合、回答予約枠はサーバー既定値と `2048` の大きい方になり、生成上限がその枠を超える場合にだけ強制終了を有効にする。
 - 生成上限は `--max-seq-len` から prompt を引いた残りでも上限を受ける。
 
 細部は [../developer/reasoning.md](../developer/reasoning.md) と
@@ -357,8 +363,14 @@ curl http://127.0.0.1:8000/v1/meta
     "tokens": 32768,
     "large_context_tokens": 262144,
     "large_context_inference_budget_tokens": 65536,
-    "answer_reserve_tokens": 8192,
-    "thinking_budget_tokens": 24576
+    "reasoning_budget_tokens": 0,
+    "answer_reserve_tokens": 0,
+    "thinking_budget_tokens": 0,
+    "reasoning_close_mode": "soft"
+  },
+  "sampling": {
+    "default_presence_penalty": 0.0,
+    "default_post_thinking_presence_penalty": 0.0
   },
   "arena_gib": "auto",
   "device": "0",
@@ -390,13 +402,14 @@ curl http://127.0.0.1:8000/v1/meta
 | `model` | `--model` で報告する model 名 |
 | `max_seq_len` | `--max-seq-len`。コンテキスト上限の正本 |
 | `max_concurrent_requests` | `--max-concurrent-requests`。最大 in-flight 数 |
-| `inference_budget` | 推論予算。`tokens`（`--inference-budget-tokens`）、`large_context_tokens`、`large_context_inference_budget_tokens`、既定予算での `answer_reserve_tokens` / `thinking_budget_tokens` |
+| `inference_budget` | 推論予算。`tokens`（`--inference-budget-tokens`）、`large_context_tokens`、`large_context_inference_budget_tokens`、`reasoning_budget_tokens` / `answer_reserve_tokens` / `thinking_budget_tokens` / `reasoning_close_mode` |
+| `sampling` | サーバー既定の `default_presence_penalty`（Qwen4 は `1.0`、その他は `0.0`）および思考終了後の `default_post_thinking_presence_penalty` |
 | `arena_gib` | `--arena-gib`（`"auto"` または数値 GiB） |
 | `device` / `tensor_parallel` / `expert_parallel` / `pipeline_parallel` | `--device` / `--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` |
 | `kv_cache_dtype` | KV cache の dtype |
 | `working_set_reserve_gib` | `--working-set-reserve-gib` |
 | `speculative` | 有効時の drafter（`{"method": "dflash2", "drafts": 7}` や `{"method": "dfly2", "drafts": 4, "adaptive": false}` 等）。無効時は `null` |
-| `reasoning` | reasoning の既定（`enabled` / `default_reasoning_effort` / `reasoning_efforts`） |
+| `reasoning` | reasoning の既定（`enabled` / `default_reasoning_effort` / `default_reasoning_budget_tokens` / `default_answer_reserve_tokens` / `default_reasoning_close_mode` / `soft_close_tokens` / `reasoning_efforts`） |
 | `prefix_cache` | compute の `capabilities.prefix_cache` |
 | `inflight` | 現在 generate 中の request 数 |
 | `queued` | in-flight 上限待ちの request 数（compute 内部の KV admission は含まない） |
@@ -451,17 +464,18 @@ stream_options（include_usage のみ）
 max_tokens / max_completion_tokens（両方指定で値が異なる場合は reject）
 temperature / top_p / min_p / top_k / presence_penalty / seed / post_thinking / stop
 tools / tool_choice
-reasoning_effort（low / medium / xhigh）
+reasoning_effort（low / medium / xhigh、Qwen4 は high も可）
+reasoning_budget_tokens / answer_reserve_tokens / reasoning_close_mode（soft / hard）
 chat_template_kwargs（enable_thinking / preserve_thinking）
 n=1 / frequency_penalty=0
 ```
 
 `stop` は非空文字列または 1〜4 個の非空文字列の配列を受理する。最初に一致した文字列より前の `content` を返し、生成を cancel して `finish_reason="stop"` とする。stream では一致しうる末尾を保留する。`reasoning_content` と、tools を指定した場合の tool call の markup・引数には適用せず、tool call の前後をまたぐ一致も扱わない。stop の一致時の `completion_tokens` は一致までにサーバが受信した生成 token 数であり、非表示の stop や reasoning を含む。cancel 前に compute が先行生成した token は含まれない場合がある。prefix cache の hit 数は cancel 時には返らない。
 
-Chat では `user`、`metadata`、`service_tier`、`parallel_tool_calls=true` を受理するが、使用しない。`store` は `false` のみ受理し、`true` は拒否する。`frequency_penalty` は未指定または 0 のみ受理する。`presence_penalty` は `[-2.0, 2.0]` の有限数値（未指定または `null` で `0.0`）を受理し、当該リクエストの生成済みトークン（プロンプトは対象外）のロジットから `presence_penalty` を減算する（Hy4-flash では非 0 を HTTP 400 で拒否する）。
+Chat では `user`、`metadata`、`service_tier`、`parallel_tool_calls=true` を受理するが、使用しない。`store` は `false` のみ受理し、`true` は拒否する。`frequency_penalty` は未指定または 0 のみ受理する。`presence_penalty` は `[-2.0, 2.0]` の有限数値を受理し、当該リクエストの生成済みトークン（プロンプトは対象外）のロジットから `presence_penalty` を減算する（Hy4-flash では非 0 を HTTP 400 で拒否する）。省略または `null` 時の既定は **Qwen4 系統で `1.0`、その他のモデルで `0.0`**（`--default-presence-penalty` でサーバー全体を上書き可能）であり、リクエストで `presence_penalty: 0.0` を明示指定した場合は常に `0.0` となる。
 
 `top_k` / `min_p` / `post_thinking` は Shelf extension である。指定がない値の既定は
-`temperature=0`（greedy）/ `top_p=1.0` / `min_p=0.0` / `presence_penalty=0.0` / `top_k=0` で、`post_thinking` は未指定（無効）である。`seed` を省略または `null` にした場合はリクエストごとにランダムな 63-bit 正整数（`1`〜`2^63 - 1`）を自動発行する（`seed=0` を含む有効整数を明示指定した場合はその値をそのまま使用する）。
+`temperature=0`（greedy）/ `top_p=1.0` / `min_p=0.0` / `top_k=0` である。`presence_penalty` のサーバー既定が非 0（Qwen4 既定 `1.0` 等）かつ thinking 有効時にクライアントが `presence_penalty` および `post_thinking.presence_penalty` を明示指定していない場合、サーバーは回答フェーズの精度劣化（数式記号・変数・コード識別子の再利用阻害）を防ぐため自動的に `post_thinking.presence_penalty=0.0` を適用する。クライアントが `presence_penalty` または `post_thinking.presence_penalty` を明示指定した場合は通常の継承・上書き規則に従う。`seed` を省略または `null` にした場合はリクエストごとにランダムな 63-bit 正整数（`1`〜`2^63 - 1`）を自動発行する（`seed=0` を含む有効整数を明示指定した場合はその値をそのまま使用する）。
 
 `post_thinking` を指定すると、思考終了トークン（`</think>`）確定後の回答フェーズのみサンプリングパラメータを上書きする（`temperature` / `top_p` / `min_p` / `presence_penalty` / `top_k` のうち 1 項目以上を指定、省略項目と `seed` はベース設定を継承）。`chat_template_kwargs.enable_thinking=false` との併用、非 reasoning モデル、単一 close token を持たないモデル、および Hy4-flash では HTTP 400 で拒否する。境界契約の詳細は [../developer/sampling.md](../developer/sampling.md#思考終了後のサンプリング) を参照。
 
@@ -519,17 +533,20 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
 
 | parameter | 既定 | 意味 |
 | --- | --- | --- |
-| `reasoning_effort` | `"xhigh"` | `low` / `medium` / `xhigh`。それ以外は HTTP 400 |
+| `reasoning_effort` | `"xhigh"` | `low` / `medium` / `xhigh`（Qwen4 は `high` も可）。それ以外は HTTP 400 |
+| `reasoning_budget_tokens` | `0`（無制限） | 思考の最大トークン数（`0` で強制終了なし、`4096` 未満は非推奨） |
+| `answer_reserve_tokens` | `2048` | `reasoning_budget_tokens > 0` 時に回答用に独立確保するトークン枠 |
+| `reasoning_close_mode` | `"soft"` | 思考予算到達時の終了方式（`"soft"` = エンジン内まとめフレーズ注入＋`</think>`、`"hard"` = 単一 `</think>` 置換） |
 | `chat_template_kwargs.enable_thinking` | `true` | `false` で thinking 無効（回答のみ） |
 | `chat_template_kwargs.preserve_thinking` | `true` | 履歴の reasoning を Prompt に含めるか |
 
-- thinking を無効にする場合、`reasoning_effort` は同時に指定できない（HTTP 400）。
+- thinking を無効にする場合、`reasoning_effort` および `reasoning_budget_tokens > 0` は同時に指定できない（HTTP 400）。
 - `max_completion_tokens` は思考も消費する。思考中に上限へ達した要求は
   `finish_reason="length"` となり、`content` が空でも正常応答である。
 - 履歴を送るときは、assistant message の `reasoning_content` をそのまま返すと
   thinking を保ったまま継続できる。server は会話を保存しないため、client が送らない
   過去の思考は復元されない。
-- reasoning token 数の内訳と Thinking の token budget 指定は未実装である。
+- Chat Completions の `completion_tokens_details.reasoning_tokens` 内訳は未実装である。
 
 詳細な contract は [../developer/reasoning.md](../developer/reasoning.md) を参照。
 
@@ -648,7 +665,7 @@ message として扱う。tool は `type: function`、`name`、`description`、
 `parameters` を同じ object に置く。tool の実行と結果の再送はクライアントが行う。
 
 `max_output_tokens`、`temperature`、`top_p`、`presence_penalty`、`seed`、`post_thinking`、`reasoning.effort`
-（`low` / `medium` / `xhigh`）、`tool_choice`（`auto` / `none` / `required` / 関数名指定）、
+（`low` / `medium` / `xhigh`、Qwen4 は `high` も可）、`reasoning_budget_tokens`、`answer_reserve_tokens`、`reasoning_close_mode`（`soft` / `hard`）、`tool_choice`（`auto` / `none` / `required` / 関数名指定）、
 `parallel_tool_calls: true`、`truncation: disabled`、空の `include` または
 `include: ["reasoning.encrypted_content"]` を受け付ける。後者を指定しても暗号化された思考は返さない。
 `reasoning.summary: "auto"` は受理するが summary の生成は指定できない。
