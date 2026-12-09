@@ -416,6 +416,259 @@ void test_hyper_apply_rmsnorm(std::uint32_t peer_count, std::uint32_t kHidden) {
     (void)hipFree(d_norm_out);
 }
 
+void test_tp4_oneshot() {
+    constexpr std::uint32_t kRows = 4u;
+    constexpr std::uint32_t kHidden = 2560u;
+    constexpr std::uint32_t kHc = 4u;
+    constexpr std::uint32_t kWidth = kHc * kHidden;
+    constexpr std::uint32_t kTopK = 10u;
+    constexpr std::uint32_t kGroupedRows = kRows * kTopK;
+    constexpr std::uint32_t kRowStrideU4 = 512u;
+    constexpr std::uint32_t kRankStrideU4 = 16u * kRowStrideU4;
+    constexpr std::uint32_t kSlotStrideU4 = 4u * kRankStrideU4;
+    constexpr std::size_t kInboxBytes = 4ull * kSlotStrideU4 * sizeof(uint4);
+    constexpr std::size_t kFlagsWords = 16ull * 4ull * 4ull * 16ull;
+    constexpr float kEps = 1e-6f;
+
+    std::vector<std::vector<shelf::bf16_t>> rank_vals(4u, std::vector<shelf::bf16_t>(kRows * kHidden));
+    std::vector<shelf::bf16_t> expert_out(kGroupedRows * kHidden);
+    std::vector<float> sel_weight(kRows * kTopK);
+    std::vector<int32_t> slot_row_of(kRows * kTopK);
+    std::vector<shelf::bf16_t> shared_out(kRows * kHidden);
+    std::vector<float> shared_gate_logit(kRows);
+    std::vector<shelf::bf16_t> raw(kRows * kWidth);
+    std::vector<shelf::bf16_t> injection(kRows * kHc);
+    std::vector<shelf::bf16_t> weight(kWidth);
+
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+        shared_gate_logit[r] = -0.3f + 0.4f * static_cast<float>(r);
+        for (std::uint32_t k = 0u; k < kTopK; ++k) {
+            const std::uint32_t gr = (kTopK - 1u - k) * kRows + r;
+            slot_row_of[r * kTopK + k] = static_cast<int32_t>(gr);
+            sel_weight[r * kTopK + k] = 0.05f + 0.015f * static_cast<float>(k);
+        }
+        for (std::uint32_t h = 0u; h < kHc; ++h) {
+            injection[r * kHc + h] = to_bf16(0.25f + 0.125f * static_cast<float>(h));
+        }
+        for (std::uint32_t i = 0u; i < kHidden; ++i) {
+            shared_out[r * kHidden + i] = to_bf16(std::sin(0.013f * static_cast<float>(r * 17u + i)) * 0.4f);
+            for (std::uint32_t rk = 0u; rk < 4u; ++rk) {
+                rank_vals[rk][r * kHidden + i] =
+                    to_bf16(std::cos(0.011f * static_cast<float>(rk * 29u + r * 7u + i)) * 0.25f);
+            }
+        }
+        for (std::uint32_t i = 0u; i < kWidth; ++i) {
+            const float scale = r == kRows - 1u ? 1e22f : 0.6f;
+            raw[r * kWidth + i] = to_bf16(std::sin(0.007f * static_cast<float>(r * 19u + i)) * scale);
+        }
+    }
+    for (std::uint32_t gr = 0u; gr < kGroupedRows; ++gr) {
+        for (std::uint32_t i = 0u; i < kHidden; ++i) {
+            expert_out[gr * kHidden + i] = to_bf16(std::cos(0.019f * static_cast<float>(gr * 5u + i)) * 0.3f);
+        }
+    }
+    for (std::uint32_t i = 0u; i < kWidth; ++i) {
+        weight[i] = to_bf16(0.1f * std::sin(0.009f * static_cast<float>(i)));
+    }
+
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+        const float sg = 1.0f / (1.0f + std::exp(-shared_gate_logit[r]));
+        for (std::uint32_t i = 0u; i < kHidden; ++i) {
+            float acc = 0.0f;
+            for (std::uint32_t k = 0u; k < kTopK; ++k) {
+                const int32_t gr = slot_row_of[r * kTopK + k];
+                acc += sel_weight[r * kTopK + k] * from_bf16(expert_out[static_cast<std::size_t>(gr) * kHidden + i]);
+            }
+            acc += sg * from_bf16(shared_out[r * kHidden + i]);
+            rank_vals[0][r * kHidden + i] = to_bf16(acc);
+        }
+    }
+
+    void* d_my_inbox = nullptr;
+    void* d_peer_inbox = nullptr;
+    uint32_t* d_my_flags = nullptr;
+    uint32_t* d_peer_flags = nullptr;
+    uint32_t* d_seq = nullptr;
+    check(hipExtMallocWithFlags(&d_my_inbox, kInboxBytes, hipDeviceMallocFinegrained) == hipSuccess,
+          "oneshot alloc my_inbox");
+    check(hipExtMallocWithFlags(&d_peer_inbox, kInboxBytes, hipDeviceMallocFinegrained) == hipSuccess,
+          "oneshot alloc peer_inbox");
+    check(hipExtMallocWithFlags(reinterpret_cast<void**>(&d_my_flags), kFlagsWords * sizeof(uint32_t),
+                                hipDeviceMallocFinegrained) == hipSuccess,
+          "oneshot alloc my_flags");
+    check(hipExtMallocWithFlags(reinterpret_cast<void**>(&d_peer_flags), kFlagsWords * sizeof(uint32_t),
+                                hipDeviceMallocFinegrained) == hipSuccess,
+          "oneshot alloc peer_flags");
+    check(hipExtMallocWithFlags(reinterpret_cast<void**>(&d_seq), 16u * sizeof(uint32_t),
+                                hipDeviceMallocFinegrained) == hipSuccess,
+          "oneshot alloc seq");
+    check(hipMemset(d_my_inbox, 0, kInboxBytes) == hipSuccess, "oneshot zero my_inbox");
+    check(hipMemset(d_peer_inbox, 0, kInboxBytes) == hipSuccess, "oneshot zero peer_inbox");
+    check(hipMemset(d_my_flags, 0, kFlagsWords * sizeof(uint32_t)) == hipSuccess, "oneshot zero my_flags");
+    check(hipMemset(d_peer_flags, 0, kFlagsWords * sizeof(uint32_t)) == hipSuccess, "oneshot zero peer_flags");
+    constexpr uint32_t initial_seq = UINT32_MAX - 3u;
+    upload(d_seq, std::vector<uint32_t>(16u, initial_seq));
+
+    shelf::bf16_t* d_expert = alloc<shelf::bf16_t>(expert_out.size());
+    float* d_sel_w = alloc<float>(sel_weight.size());
+    int32_t* d_slot_row = alloc<int32_t>(slot_row_of.size());
+    shelf::bf16_t* d_shared = alloc<shelf::bf16_t>(shared_out.size());
+    float* d_gate = alloc<float>(shared_gate_logit.size());
+    shelf::bf16_t* d_raw = alloc<shelf::bf16_t>(raw.size());
+    shelf::bf16_t* d_inj = alloc<shelf::bf16_t>(injection.size());
+    shelf::bf16_t* d_weight = alloc<shelf::bf16_t>(weight.size());
+    shelf::bf16_t* d_out = alloc<shelf::bf16_t>(raw.size());
+    shelf::bf16_t* d_norm_out = alloc<shelf::bf16_t>(raw.size());
+    upload(d_expert, expert_out);
+    upload(d_sel_w, sel_weight);
+    upload(d_slot_row, slot_row_of);
+    upload(d_shared, shared_out);
+    upload(d_gate, shared_gate_logit);
+    upload(d_raw, raw);
+    upload(d_inj, injection);
+    upload(d_weight, weight);
+
+    std::vector<uint16_t> h_inbox(kInboxBytes / sizeof(uint16_t), 0u);
+    for (std::uint32_t slot = 0u; slot < 4u; ++slot) {
+        for (std::uint32_t rk = 1u; rk < 4u; ++rk) {
+            for (std::uint32_t r = 0u; r < kRows; ++r) {
+                const std::size_t dst_bf16 =
+                    (static_cast<std::size_t>(slot) * kSlotStrideU4 +
+                     static_cast<std::size_t>(rk) * kRankStrideU4 +
+                     static_cast<std::size_t>(r) * kRowStrideU4) * 8u;
+                for (std::uint32_t i = 0u; i < kHidden; ++i) {
+                    h_inbox[dst_bf16 + i] = rank_vals[rk][r * kHidden + i].data;
+                }
+            }
+        }
+    }
+    check(hipMemcpy(d_my_inbox, h_inbox.data(), kInboxBytes, hipMemcpyHostToDevice) == hipSuccess,
+          "oneshot upload inbox");
+
+    shelf::kernel::Tp4OneShotArgs args{};
+    args.self_rank = 0u;
+    args.mode = shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm;
+    args.has_moe_combine = true;
+    args.moe_include_experts = true;
+    args.moe_gate_sigmoid = true;
+    args.moe_gate_bf16 = false;
+    args.rows = kRows;
+    args.hidden = kHidden;
+    args.hc = kHc;
+    args.own_stride = kHidden;
+    args.raw_stride = kWidth;
+    args.injection_stride = kHc;
+    args.output_stride = kWidth;
+    args.norm_output_stride = kWidth;
+    args.inbox_slot_stride_u4 = kSlotStrideU4;
+    args.inbox_rank_stride_u4 = kRankStrideU4;
+    args.inbox_row_stride_u4 = kRowStrideU4;
+    args.moe_top_k = kTopK;
+    args.moe_expert_row_stride = kHidden;
+    args.moe_shared_row_stride = kHidden;
+    args.moe_shared_gate_row_stride = 1u;
+    args.eps = kEps;
+    args.my_inbox = d_my_inbox;
+    args.peer_inbox[0] = d_peer_inbox;
+    args.peer_inbox[1] = d_peer_inbox;
+    args.peer_inbox[2] = d_peer_inbox;
+    args.my_flags = d_my_flags;
+    args.peer_flags[0] = d_peer_flags;
+    args.peer_flags[1] = d_peer_flags;
+    args.peer_flags[2] = d_peer_flags;
+    args.my_seq = d_seq;
+    args.raw = d_raw;
+    args.injection = d_inj;
+    args.out = d_out;
+    args.norm_weight = d_weight;
+    args.norm_out = d_norm_out;
+    args.moe_expert_output = d_expert;
+    args.moe_sel_weight = d_sel_w;
+    args.moe_slot_row_of = d_slot_row;
+    args.moe_shared_output = d_shared;
+    args.moe_shared_gate_weight = d_gate;
+
+    hipStream_t stream = nullptr;
+    check(hipStreamCreate(&stream) == hipSuccess, "oneshot stream create");
+    hipGraph_t graph = nullptr;
+    hipGraphExec_t exec = nullptr;
+    check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal) == hipSuccess,
+          "oneshot graph begin");
+    check(shelf::kernel::launch_tp4_oneshot_ar_bf16(args, stream) == hipSuccess,
+          "oneshot graph launch");
+    check(hipStreamEndCapture(stream, &graph) == hipSuccess && graph != nullptr,
+          "oneshot graph end");
+    check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess && exec != nullptr,
+          "oneshot graph instantiate");
+    (void)hipGraphDestroy(graph);
+
+    std::vector<uint32_t> h_flags(kFlagsWords, 0u);
+    for (std::uint32_t i = 1u; i <= 9u; ++i) {
+        const uint32_t seq = initial_seq + i;
+        const std::uint32_t slot = seq & 3u;
+        for (std::uint32_t r = 0u; r < kRows; ++r) {
+            for (std::uint32_t rk = 1u; rk < 4u; ++rk) {
+                h_flags[((r * 4u + slot) * 4u + rk) * 16u] = seq;
+            }
+        }
+        check(hipMemcpy(d_my_flags, h_flags.data(), kFlagsWords * sizeof(uint32_t),
+                        hipMemcpyHostToDevice) == hipSuccess,
+              "oneshot update peer flags");
+        check(hipGraphLaunch(exec, stream) == hipSuccess, "oneshot graph replay");
+        check(hipStreamSynchronize(stream) == hipSuccess, "oneshot graph sync");
+    }
+
+    std::vector<shelf::bf16_t> out(raw.size());
+    std::vector<shelf::bf16_t> norm_out(raw.size());
+    download(out.data(), d_out, out.size());
+    download(norm_out.data(), d_norm_out, norm_out.size());
+    float max_apply = 0.0f;
+    float max_norm = 0.0f;
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+        for (std::uint32_t h = 0u; h < kHc; ++h) {
+            std::vector<float> applied(kHidden);
+            double ss = 0.0;
+            for (std::uint32_t i = 0u; i < kHidden; ++i) {
+                float y = 0.0f;
+                for (std::uint32_t rk = 0u; rk < 4u; ++rk) y += from_bf16(rank_vals[rk][r * kHidden + i]);
+                const float app = from_bf16(raw[r * kWidth + h * kHidden + i]) +
+                                  y * from_bf16(injection[r * kHc + h]);
+                const float app_bf = from_bf16(to_bf16(app));
+                applied[i] = app_bf;
+                ss += static_cast<double>(app_bf) * static_cast<double>(app_bf);
+                max_apply = std::fmax(max_apply, std::fabs(from_bf16(out[r * kWidth + h * kHidden + i]) - app_bf));
+            }
+            const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(kHidden) + static_cast<double>(kEps)));
+            for (std::uint32_t i = 0u; i < kHidden; ++i) {
+                const float want = applied[i] * inv * (1.0f + from_bf16(weight[h * kHidden + i]));
+                max_norm = std::fmax(max_norm, std::fabs(from_bf16(norm_out[r * kWidth + h * kHidden + i]) - want));
+            }
+        }
+    }
+    check(max_apply <= 0.02f, "tp4 oneshot moe+hyper_apply matches CPU reference");
+    check(max_norm <= 0.03f, "tp4 oneshot moe+hyper_apply+rmsnorm matches CPU reference");
+    std::printf("tp4 oneshot moe+hyper_apply+rmsnorm max_apply=%g max_norm=%g\n",
+                max_apply, max_norm);
+
+    (void)hipGraphExecDestroy(exec);
+    (void)hipStreamDestroy(stream);
+    (void)hipFree(d_my_inbox);
+    (void)hipFree(d_peer_inbox);
+    (void)hipFree(d_my_flags);
+    (void)hipFree(d_peer_flags);
+    (void)hipFree(d_seq);
+    (void)hipFree(d_expert);
+    (void)hipFree(d_sel_w);
+    (void)hipFree(d_slot_row);
+    (void)hipFree(d_shared);
+    (void)hipFree(d_gate);
+    (void)hipFree(d_raw);
+    (void)hipFree(d_inj);
+    (void)hipFree(d_weight);
+    (void)hipFree(d_out);
+    (void)hipFree(d_norm_out);
+}
+
 }  // namespace
 
 int main() {
@@ -423,6 +676,7 @@ int main() {
     test_hyper_apply();
     test_hyper_apply_rmsnorm(1u, 2560u);
     for (auto width : {255u, 2560u, 4096u, 5120u}) test_hyper_apply_rmsnorm(3u, width);
+    test_tp4_oneshot();
     std::printf(g_fail == 0 ? "PASS\n" : "FAIL (%d)\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

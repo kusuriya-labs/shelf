@@ -2,6 +2,7 @@
 #include <shelf/core/runtime_tuning.h>
 
 #include <shelf/models/qwen4/model/ple_geometry.h>
+#include <shelf/quantization/exl3/exl3_mod4.h>
 #include <shelf/models/qwen4/moe/expert_residency.h>
 #include <shelf/models/qwen4/model/executor_footprint.h>
 #include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
@@ -373,8 +374,16 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4exp_tp_rank_mo
     context.tp_rank = backbone_tp_rank;
     context.local_attention_heads =
         static_cast<std::uint32_t>(cfg.num_attention_heads / backbone_tp_size);
-    context.local_key_value_heads =
-        static_cast<std::uint32_t>(cfg.num_key_value_heads / backbone_tp_size);
+    if (cfg.num_key_value_heads == 0u ||
+        ((cfg.num_key_value_heads % backbone_tp_size) != 0u &&
+         (backbone_tp_size % cfg.num_key_value_heads) != 0u)) {
+        return Status::unsupported(
+            "Qwen4Exp num_key_value_heads must divide by or divide backbone_tp_size",
+            __FILE__, __LINE__);
+    }
+    context.local_key_value_heads = (cfg.num_key_value_heads >= backbone_tp_size)
+        ? static_cast<std::uint32_t>(cfg.num_key_value_heads / backbone_tp_size)
+        : 1u;
     context.local_gdn_key_heads =
         static_cast<std::uint32_t>(cfg.linear_num_key_heads / backbone_tp_size);
     context.local_gdn_value_heads =
@@ -410,13 +419,17 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4exp_tp_rank_mo
     context.expert_begin = config.ep_rank * context.local_num_experts;
     context.local_shared_expert_intermediate_size =
         static_cast<std::uint32_t>(cfg.ffn.shared_expert_intermediate_size);
-    if ((cfg.ffn.moe_intermediate_size % config.tp_size) != 0u) {
+    const bool mod4_experts = shelf::quantization::exl3::exl3_mod4_needed(
+        static_cast<std::uint32_t>(cfg.ffn.moe_intermediate_size), config.tp_size);
+    if (!mod4_experts && (cfg.ffn.moe_intermediate_size % config.tp_size) != 0u) {
         return Status::unsupported(
             "Qwen4Exp routed expert intermediate size must divide by tp_size", __FILE__,
             __LINE__);
     }
-    context.local_moe_intermediate_size =
-        static_cast<std::uint32_t>(cfg.ffn.moe_intermediate_size / config.tp_size);
+    context.local_moe_intermediate_size = mod4_experts
+        ? shelf::quantization::exl3::exl3_mod4_max_local_width(
+              static_cast<std::uint32_t>(cfg.ffn.moe_intermediate_size))
+        : static_cast<std::uint32_t>(cfg.ffn.moe_intermediate_size / config.tp_size);
 
     return std::unique_ptr<::shelf::runtime::TpRankModel>(
         std::make_unique<Qwen4ExpTpRankModel>(model.release(), std::move(context),

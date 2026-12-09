@@ -6,6 +6,7 @@
 #include <shelf/quantization/bundle/quantized_model_reader.h>
 #include <shelf/quantization/exl3/exl3.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
+#include <shelf/quantization/exl3/exl3_mod4.h>
 #include <shelf/quantization/fp8/fp8.h>
 #include <shelf/quantization/fp8/fp8_native.h>
 #include <shelf/quantization/manifest/quantized_manifest.h>
@@ -1689,6 +1690,202 @@ public:
         const bool cpu_only_host =
             host_experts > 0u &&
             (req.host_policy.primary == ResidencyKind::CpuHostOnly || cpu_nmajor);
+
+        if (req.tp_shard.exl3_mod4) {
+            using namespace quantization::exl3;
+            if (req.tp_shard.world_size != kExl3Mod4Ranks ||
+                req.tp_shard.rank >= kExl3Mod4Ranks ||
+                (req.tp_shard.axis != PartitionAxis::ColParallel &&
+                 req.tp_shard.axis != PartitionAxis::RowParallel) ||
+                host_experts != 0u || cpu_nmajor) {
+                return Status::unsupported(
+                    "EXL3 Mod-4 expert split requires 4-rank VRAM-only Col/Row TP",
+                    __FILE__, __LINE__);
+            }
+            const bool split_k = req.tp_shard.axis == PartitionAxis::RowParallel;
+            const auto& v0 = primary_views[0];
+            if (v0.encoding != QuantizedEncoding::Exl3 || !v0.row_blocks.empty() ||
+                v0.logical_shape.size() != 2u) {
+                return Status::invalid_argument(
+                    ("invalid EXL3 expert tensor: " + v0.name).c_str(), __FILE__, __LINE__);
+            }
+            const std::uint32_t global_rows = static_cast<std::uint32_t>(v0.logical_shape[0]);
+            const std::uint32_t global_cols = static_cast<std::uint32_t>(v0.logical_shape[1]);
+            const std::uint32_t split_dim = split_k ? global_cols : global_rows;
+            const std::uint32_t fixed_dim = split_k ? global_rows : global_cols;
+            if (split_dim < kExl3Mod4BlockElements * kExl3Mod4Ranks ||
+                (split_dim % kExl3Mod4BlockElements) != 0u ||
+                fixed_dim == 0u || (fixed_dim % kExl3Mod4BlockElements) != 0u) {
+                return Status::invalid_argument(
+                    "EXL3 Mod-4 expert shape must be 128-aligned", __FILE__, __LINE__);
+            }
+            const std::uint32_t mod4_packed = exl3_mod4_pack_for_width(
+                split_k ? kExl3Mod4AxisRowK : kExl3Mod4AxisColN,
+                req.tp_shard.rank, split_dim);
+            const std::uint32_t max_local = exl3_mod4_max_local_width(split_dim);
+            const std::uint32_t local_rows = split_k ? global_rows : max_local;
+            const std::uint32_t local_cols = split_k ? max_local : global_cols;
+            const std::uint32_t total_blocks = exl3_mod4_total_blocks(vram_experts, mod4_packed);
+
+            std::vector<OwnedCanonicalTensor> owned_list(expert_count);
+            std::vector<QuantizedTensorView> local_views(expert_count);
+            std::uint32_t rate_x2 = 0u;
+            std::uint32_t ka = 0u;
+            bool half = false;
+            std::uint64_t unit_trellis_bytes = 0u;
+
+            for (std::uint32_t e = 0u; e < expert_count; ++e) {
+                const auto& gv = primary_views[e];
+                if (gv.encoding != QuantizedEncoding::Exl3 || !gv.row_blocks.empty() ||
+                    gv.logical_shape.size() != 2u ||
+                    static_cast<std::uint32_t>(gv.logical_shape[0]) != global_rows ||
+                    static_cast<std::uint32_t>(gv.logical_shape[1]) != global_cols ||
+                    static_cast<std::uint32_t>(gv.k_padded) != global_cols) {
+                    return Status::invalid_argument(
+                        ("EXL3 Mod-4 expert geometry mismatch: " + gv.name).c_str(),
+                        __FILE__, __LINE__);
+                }
+                const std::uint32_t e_blocks = exl3_mod4_expert_blocks(e, mod4_packed);
+                const std::uint32_t g_off =
+                    exl3_mod4_global_block_offset(e, mod4_packed) * kExl3Mod4BlockElements;
+                const std::uint32_t g_ext = e_blocks * kExl3Mod4BlockElements;
+                TensorPartitionDesc desc;
+                desc.axis = split_k ? 1 : 0;
+                desc.index = req.tp_shard.rank;
+                desc.count = kExl3Mod4Ranks;
+                desc.global_shape = {static_cast<int64_t>(global_rows),
+                                     static_cast<int64_t>(global_cols)};
+                desc.ranges = {TensorPartitionRange{g_off, g_ext}};
+                st = materialize_rank_local_canonical(desc, gv, owned_list[e], local_views[e]);
+                if (!st.ok()) return st;
+
+                const auto& v = local_views[e];
+                const std::uint32_t cur_rate = 2u * v.exl3_ka + (v.exl3_half ? 1u : 0u);
+                if (v.exl3_ka > 8u || !exl3_valid_rate_x2(cur_rate)) {
+                    return Status::invalid_argument(
+                        ("invalid EXL3 expert bit rate: " + v.name).c_str(), __FILE__, __LINE__);
+                }
+                if (e == 0u) {
+                    rate_x2 = cur_rate;
+                    ka = v.exl3_ka;
+                    half = v.exl3_half;
+                    unit_trellis_bytes =
+                        static_cast<std::uint64_t>(fixed_dim / 16u) *
+                        (kExl3Mod4BlockElements / 16u) * 16ull * rate_x2;
+                } else if (cur_rate != rate_x2) {
+                    return Status::unsupported(
+                        "EXL3 Mod-4 expert split requires uniform expert bit rate",
+                        __FILE__, __LINE__);
+                }
+                std::uint32_t multiplier = 0u;
+                if (v.marker.data == nullptr || v.marker.size != 4u) {
+                    return Status::invalid_argument(
+                        ("invalid EXL3 expert marker: " + v.name).c_str(), __FILE__, __LINE__);
+                }
+                std::memcpy(&multiplier, v.marker.data, 4u);
+                if (multiplier != kExl3Mul24Multiplier) {
+                    return Status::unsupported(
+                        ("EXL3 expert codebook is not mul24: " + v.name).c_str(),
+                        __FILE__, __LINE__);
+                }
+                if (v.codes.size != static_cast<std::size_t>(e_blocks) * unit_trellis_bytes) {
+                    return Status::invalid_argument(
+                        ("invalid EXL3 Mod-4 trellis size: " + v.name).c_str(),
+                        __FILE__, __LINE__);
+                }
+            }
+
+            ExpertGroupWeights out;
+            MatrixWeight& w = out.vram_plane;
+            w.encoding = MatrixEncoding::Exl3;
+            w.experts = vram_experts;
+            w.rows = local_rows;
+            w.cols = local_cols;
+            w.k_padded = local_cols;
+            w.exl3_ka = ka;
+            w.exl3_half = half;
+            w.exl3_mod4_packed = mod4_packed;
+            w.preshuffled = false;
+            w.cpu_moe_nmajor = false;
+            w.codes_batch_stride_bytes = unit_trellis_bytes;
+            w.exl3_suh_batch_stride_bytes =
+                split_k ? (2ull * kExl3Mod4BlockElements) : (2ull * global_cols);
+            w.exl3_svh_batch_stride_bytes =
+                split_k ? (2ull * global_rows) : (2ull * kExl3Mod4BlockElements);
+            w.exl3_marker_batch_stride_bytes = 4u;
+            const std::uint64_t row_bytes = static_cast<std::uint64_t>(local_rows) * rate_x2;
+            if (row_bytes > std::numeric_limits<std::uint32_t>::max()) {
+                return Status::overflow("EXL3 expert row stride overflow", __FILE__, __LINE__);
+            }
+            w.codes_row_stride_bytes = static_cast<std::uint32_t>(row_bytes);
+
+            w.codes = alloc_typed_tensor<std::uint8_t>(
+                static_cast<std::size_t>(unit_trellis_bytes * total_blocks),
+                {total_blocks, static_cast<std::size_t>(unit_trellis_bytes)},
+                {static_cast<std::size_t>(unit_trellis_bytes), 1u}, arena);
+            if (split_k) {
+                w.exl3_suh = alloc_typed_tensor<std::uint16_t>(
+                    static_cast<std::size_t>(2ull * kExl3Mod4BlockElements * total_blocks),
+                    {total_blocks, kExl3Mod4BlockElements}, {kExl3Mod4BlockElements, 1u}, arena);
+                w.exl3_svh = alloc_typed_tensor<std::uint16_t>(
+                    static_cast<std::size_t>(2ull * global_rows * vram_experts),
+                    {vram_experts, global_rows}, {global_rows, 1u}, arena);
+            } else {
+                w.exl3_suh = alloc_typed_tensor<std::uint16_t>(
+                    static_cast<std::size_t>(2ull * global_cols * vram_experts),
+                    {vram_experts, global_cols}, {global_cols, 1u}, arena);
+                w.exl3_svh = alloc_typed_tensor<std::uint16_t>(
+                    static_cast<std::size_t>(2ull * kExl3Mod4BlockElements * total_blocks),
+                    {total_blocks, kExl3Mod4BlockElements}, {kExl3Mod4BlockElements, 1u}, arena);
+            }
+            w.exl3_marker = alloc_typed_tensor<std::uint8_t>(
+                4u * vram_experts, {vram_experts, 4u}, {4u, 1u}, arena);
+            if (w.codes.ndim() == 0u || w.exl3_suh.ndim() == 0u ||
+                w.exl3_svh.ndim() == 0u || w.exl3_marker.ndim() == 0u) {
+                return Status::insufficient_memory(
+                    "EXL3 Mod-4 expert VRAM plane allocation failed", __FILE__, __LINE__);
+            }
+            apply_default_compute_spec(w);
+
+            const std::size_t suh_total_bytes =
+                split_k ? static_cast<std::size_t>(2ull * kExl3Mod4BlockElements * total_blocks)
+                        : static_cast<std::size_t>(2ull * global_cols * vram_experts);
+            const std::size_t svh_total_bytes =
+                split_k ? static_cast<std::size_t>(2ull * global_rows * vram_experts)
+                        : static_cast<std::size_t>(2ull * kExl3Mod4BlockElements * total_blocks);
+            std::vector<std::byte> packed_suh(suh_total_bytes);
+            std::vector<std::byte> packed_svh(svh_total_bytes);
+            std::vector<std::byte> packed_marker(static_cast<std::size_t>(4u * vram_experts));
+
+            for (std::uint32_t e = 0u; e < vram_experts; ++e) {
+                const auto& v = local_views[e];
+                const std::uint64_t boff = exl3_mod4_block_offset(e, mod4_packed);
+                st = gpu::staged_upload_h2d(
+                    w.codes.data<std::uint8_t>() + boff * unit_trellis_bytes,
+                    v.codes.data, v.codes.size, stream);
+                if (!st.ok()) return st;
+                const std::size_t suh_off = split_k
+                    ? static_cast<std::size_t>(boff * 2ull * kExl3Mod4BlockElements)
+                    : static_cast<std::size_t>(static_cast<std::uint64_t>(e) * 2ull * global_cols);
+                const std::size_t svh_off = split_k
+                    ? static_cast<std::size_t>(static_cast<std::uint64_t>(e) * 2ull * global_rows)
+                    : static_cast<std::size_t>(boff * 2ull * kExl3Mod4BlockElements);
+                std::memcpy(packed_suh.data() + suh_off, v.suh.data, v.suh.size);
+                std::memcpy(packed_svh.data() + svh_off, v.svh.data, v.svh.size);
+                std::memcpy(packed_marker.data() + static_cast<std::size_t>(e) * 4u,
+                            v.marker.data, 4u);
+            }
+            st = copy_h2d_blocking(w.exl3_suh.data<void>(), packed_suh.data(),
+                                   packed_suh.size(), stream);
+            if (!st.ok()) return st;
+            st = copy_h2d_blocking(w.exl3_svh.data<void>(), packed_svh.data(),
+                                   packed_svh.size(), stream);
+            if (!st.ok()) return st;
+            st = copy_h2d_blocking(w.exl3_marker.data<void>(), packed_marker.data(),
+                                   packed_marker.size(), stream);
+            if (!st.ok()) return st;
+            return out;
+        }
 
         std::vector<OwnedCanonicalTensor> owned_list(expert_count);
         std::vector<QuantizedTensorView> local_views(expert_count);

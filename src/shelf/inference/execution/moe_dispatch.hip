@@ -406,6 +406,7 @@ bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& o
         a.trellis_batch_stride = w.payload.exl3.codes_batch_stride_bytes;
         a.suh_batch_stride = w.payload.exl3.suh_batch_stride_bytes;
         a.svh_batch_stride = w.payload.exl3.svh_batch_stride_bytes;
+        a.exl3_mod4_packed = w.payload.exl3.exl3_mod4_packed;
         return a;
     };
     if (!krn::detail::device_supports_gfx12_wmma()) return false;
@@ -430,7 +431,10 @@ struct Match {
     uint32_t act_stride = 0;
     uint32_t bf16_intermediate = 0;
     uint32_t group_capacity = 0;
+    uint32_t tokens = 0;
     uint32_t n_tiles = 1;
+    float* split_partial = nullptr;
+    uint64_t split_partial_bytes = 0;
 };
 
 bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& out) {
@@ -507,7 +511,8 @@ bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& o
     };
     if (!weight_ok(gw) || !weight_ok(uw)) return false;
     if (gw.rows != uw.rows || gw.cols != uw.cols ||
-        gw.payload.exl3.ka != uw.payload.exl3.ka || gw.payload.exl3.half_rate != uw.payload.exl3.half_rate)
+        gw.payload.exl3.ka != uw.payload.exl3.ka || gw.payload.exl3.half_rate != uw.payload.exl3.half_rate ||
+        gw.payload.exl3.exl3_mod4_packed != uw.payload.exl3.exl3_mod4_packed)
         return false;
     const uint32_t rate_x2 = 2u * gw.payload.exl3.ka + gw.payload.exl3.half_rate;
     if (rate_x2 != 6u && rate_x2 != 8u) return false;
@@ -560,6 +565,7 @@ bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& o
         a.trellis_batch_stride = w.payload.exl3.codes_batch_stride_bytes;
         a.suh_batch_stride = w.payload.exl3.suh_batch_stride_bytes;
         a.svh_batch_stride = w.payload.exl3.svh_batch_stride_bytes;
+        a.exl3_mod4_packed = w.payload.exl3.exl3_mod4_packed;
         return a;
     };
     out.gate = make_args(gw);
@@ -568,7 +574,17 @@ bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& o
     out.act_stride = ao.row_stride;
     out.bf16_intermediate = sd.flags != 0u ? 1u : 0u;
     out.group_capacity = plan.value().group_capacity;
+    out.tokens = plan.value().tokens;
     out.n_tiles = 1u;
+    if (ctx.exl3_accum != nullptr && ctx.exl3_accum_bytes != 0u) {
+        const uintptr_t p0 = reinterpret_cast<uintptr_t>(ctx.exl3_accum);
+        const uintptr_t p1 = p0 + ctx.exl3_accum_bytes;
+        if (!moe_b1_gate_up::span_overlap(p0, p1, i0, i0 + in_bytes) &&
+            !moe_b1_gate_up::span_overlap(p0, p1, a0, a0 + ao_bytes)) {
+            out.split_partial = static_cast<float*>(ctx.exl3_accum);
+            out.split_partial_bytes = ctx.exl3_accum_bytes;
+        }
+    }
     return true;
 }
 
@@ -685,7 +701,7 @@ Result<OptimizedLaunchResult> try_launch_moe_router(const Program& program,
                 for (unsigned i = 0; i < 3u; ++i) record_optimized_op();
                 return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 3u};
             }
-            if (p.logit_experts == 512u && p.experts <= 128u && p.experts > 0u &&
+            if (p.logit_experts == 512u && p.experts <= 512u && p.experts > 0u &&
                 p.expert_begin <= p.logit_experts - p.experts && p.top_k <= 16u && p.top_k > 0u) {
                 const auto err = ::shelf::kernel::launch_moe_decode_plan_512_ep(
                     static_cast<const float*>(in.ptr), in.row_stride, p.arrays, p.tokens,
@@ -752,7 +768,7 @@ Result<OptimizedLaunchResult> try_launch_moe_router_plan_fused(
         plan.value().top_k > ::shelf::kernel::kMoeRouterMaxTopK ||
         plan.value().group_capacity < std::min(plan.value().top_k, plan.value().experts))
         return kNone;
-    if (plan.value().logit_experts == 512u && plan.value().experts <= 128u &&
+    if (plan.value().logit_experts == 512u && plan.value().experts <= 512u &&
         plan.value().top_k <= 16u)
         return kNone;
     const Result<HostResolvedValue> in_res =
@@ -1351,6 +1367,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
     args.trellis_batch_stride = e.payload.exl3.codes_batch_stride_bytes;
     args.suh_batch_stride = e.payload.exl3.suh_batch_stride_bytes;
     args.svh_batch_stride = e.payload.exl3.svh_batch_stride_bytes;
+    args.exl3_mod4_packed = e.payload.exl3.exl3_mod4_packed;
     args.group_expert = plan.value().arrays.group_expert;
     args.group_rows = plan.value().arrays.group_rows;
     args.group_count = plan.value().arrays.group_count;
@@ -1380,6 +1397,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
         a.trellis = plane.payload.exl3.codes;
         a.suh = plane.payload.exl3.suh;
         a.svh = plane.payload.exl3.svh;
+        a.exl3_mod4_packed = plane.payload.exl3.exl3_mod4_packed;
         a.group_expert = group_expert;
         a.group_rows = group_rows;
         a.group_count = group_count;
@@ -1393,12 +1411,14 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
                       args.row_token, b.activation_max_rows, e.cols,
                       swiglu.gate_row_stride, swiglu.up_row_stride,
                       swiglu.bf16_intermediate ? 1u : 0u,
-                      plane.payload.exl3.suh_batch_stride_bytes, stream)
+                      plane.payload.exl3.suh_batch_stride_bytes, stream,
+                      plane.payload.exl3.exl3_mod4_packed)
                 : ::shelf::kernel::launch_exl3_grouped_activate(
                       in.ptr, plane.payload.exl3.suh, pre_codes, pre_scales, group_expert,
                       group_rows, group_count, group_row_base, args.row_token,
                       b.activation_max_rows, e.cols, in.row_stride,
-                      plane.payload.exl3.suh_batch_stride_bytes, stream);
+                      plane.payload.exl3.suh_batch_stride_bytes, stream,
+                      plane.payload.exl3.exl3_mod4_packed);
             if (perr != hipSuccess) return perr;
             a.pre_rotated_codes = pre_codes;
             a.pre_rotated_scales = pre_scales;
@@ -1920,7 +1940,8 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_gate_up_swiglu(
     moe_grouped_gate_up_swiglu::Match m{};
     if (!moe_grouped_gate_up_swiglu::match(program, index + 2u, ctx, m)) return kNone;
     const hipError_t herr = ::shelf::kernel::launch_exl3_mul24_grouped_gate_up_swiglu(
-        m.gate, m.up, m.act, m.act_stride, m.bf16_intermediate, m.group_capacity, m.n_tiles, stream);
+        m.gate, m.up, m.act, m.act_stride, m.bf16_intermediate, m.group_capacity, m.n_tiles,
+        stream, m.split_partial, m.split_partial_bytes, m.tokens);
     if (herr == hipErrorNotSupported) return kNone;
     if (herr != hipSuccess)
         return Status::hip_error("moe grouped gate up swiglu launch", hipGetErrorString(herr),
@@ -2089,7 +2110,10 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
     if (!weight_ok(gw) || !weight_ok(uw) || !weight_ok(dw)) return kNone;
     if (gw.rows != uw.rows || gw.cols != uw.cols || dw.cols != gw.rows ||
         gw.payload.exl3.ka != uw.payload.exl3.ka ||
-        gw.payload.exl3.half_rate != uw.payload.exl3.half_rate) {
+        gw.payload.exl3.half_rate != uw.payload.exl3.half_rate ||
+        gw.payload.exl3.exl3_mod4_packed != uw.payload.exl3.exl3_mod4_packed ||
+        (gw.payload.exl3.exl3_mod4_packed != 0u) != (dw.payload.exl3.exl3_mod4_packed != 0u) ||
+        (gw.payload.exl3.exl3_mod4_packed >> 2u) != (dw.payload.exl3.exl3_mod4_packed >> 2u)) {
         return kNone;
     }
     if (((reinterpret_cast<uintptr_t>(uw.payload.exl3.svh) |
@@ -2626,6 +2650,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
     gate_args.trellis_batch_stride = gw.payload.exl3.codes_batch_stride_bytes;
     gate_args.suh_batch_stride = gw.payload.exl3.suh_batch_stride_bytes;
     gate_args.svh_batch_stride = gw.payload.exl3.svh_batch_stride_bytes;
+    gate_args.exl3_mod4_packed = gw.payload.exl3.exl3_mod4_packed;
     herr = ::shelf::kernel::launch_exl3_mul24_grouped(
         gate_args, 1u, gw.rows / ::shelf::kernel::kExl3W16A16OutBlock,
         gemm_grid_z, stream, chunk_view);
@@ -2660,6 +2685,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
     up_args.trellis_batch_stride = uw.payload.exl3.codes_batch_stride_bytes;
     up_args.suh_batch_stride = uw.payload.exl3.suh_batch_stride_bytes;
     up_args.svh_batch_stride = uw.payload.exl3.svh_batch_stride_bytes;
+    up_args.exl3_mod4_packed = uw.payload.exl3.exl3_mod4_packed;
     herr = ::shelf::kernel::launch_exl3_mul24_grouped_prerot_up_swiglu_activate(
         up_args, go.ptr, go.row_stride, dw.payload.exl3.suh,
         dw.payload.exl3.suh_batch_stride_bytes, down_plane.codes, down_plane.scales,
@@ -2696,6 +2722,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
     down_args.trellis_batch_stride = dw.payload.exl3.codes_batch_stride_bytes;
     down_args.suh_batch_stride = dw.payload.exl3.suh_batch_stride_bytes;
     down_args.svh_batch_stride = dw.payload.exl3.svh_batch_stride_bytes;
+    down_args.exl3_mod4_packed = dw.payload.exl3.exl3_mod4_packed;
     herr = ::shelf::kernel::launch_exl3_mul24_grouped(
         down_args, 1u, dw.rows / ::shelf::kernel::kExl3W16A16OutBlock,
         gemm_grid_z, stream, chunk_view);

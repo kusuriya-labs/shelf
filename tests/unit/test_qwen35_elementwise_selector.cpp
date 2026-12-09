@@ -122,8 +122,26 @@ int main() {
                mk(ElementwiseProfile::SiluF32ToBf16, 8193, 10240u, 0)),
            C, "silu-f2b 10240 rows=8193 out of range");
     expect(select_elementwise_implementation(
-               mk(ElementwiseProfile::SiluF32ToBf16, 1, 2048u, 0)),
+               mk(ElementwiseProfile::SiluF32ToBf16, 1, 1280u, 0)),
            C, "silu-f2b wrong features");
+    expect(select_elementwise_implementation(
+               mk(ElementwiseProfile::SiluF32ToBf16, 1, 2560u, 0)),
+           O, "tp4 silu-f2b 2560 rows=1");
+    expect(select_elementwise_implementation(
+               mk(ElementwiseProfile::SiluBf16ToF32, 1, 1536u, 0)),
+           O, "tp4 silu-b2f 1536 rows=1");
+    expect(select_elementwise_implementation(
+               mk(ElementwiseProfile::MulF32F32ToBf16, 1, 1536u, 0)),
+           O, "tp4 mul 1536 rows=1");
+    expect(select_elementwise_implementation(
+               mk(ElementwiseProfile::ScaleF32, 1, 512u, 0)),
+           O, "tp4 scale 512 rows=1");
+    expect(select_elementwise_implementation(
+               mk(ElementwiseProfile::SplitBf16InterleavedHeads, 1, 1536u, 256u)),
+           O, "tp4 split-int 1536 aux=256 rows=1");
+    expect(select_elementwise_implementation(
+               mk(ElementwiseProfile::SigmoidBf16ToF32, 1, 1536u, 0)),
+           O, "tp4 sigmoid 1536 rows=1");
     expect(select_elementwise_implementation(
                mk(ElementwiseProfile::SiluBf16ToF32, 8193, 6144u, 0)),
            C, "silu-b2f 6144 rows=8193 out of range");

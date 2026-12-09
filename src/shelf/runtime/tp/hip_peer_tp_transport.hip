@@ -14,12 +14,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace shelf::runtime {
@@ -340,6 +342,11 @@ bool tp_debug_ring_enabled() {
 bool tp_reduce_legacy() {
     const char* env = std::getenv("SHELF_TP_REDUCE");
     return env != nullptr && std::strcmp(env, "legacy") == 0;
+}
+
+bool tp_oneshot_enabled() {
+    const char* env = std::getenv("SHELF_TP_ONESHOT");
+    return env == nullptr || env[0] == '\0' || env[0] != '0';
 }
 
 bool tp_debug_enabled() {
@@ -771,6 +778,18 @@ Status HipPeerTpTransport::shutdown() {
         if (r < 2u && fg_flags_[r]) {
             record(hipFree(fg_flags_[r]), "tp fg flags release");
             fg_flags_[r] = nullptr;
+        }
+        if (r < 4u && fg4_inbox_[r]) {
+            record(hipFree(fg4_inbox_[r]), "tp fg4 inbox release");
+            fg4_inbox_[r] = nullptr;
+        }
+        if (r < 4u && fg4_flags_[r]) {
+            record(hipFree(fg4_flags_[r]), "tp fg4 flags release");
+            fg4_flags_[r] = nullptr;
+        }
+        if (r < 4u && fg4_seq_[r]) {
+            record(hipFree(fg4_seq_[r]), "tp fg4 seq release");
+            fg4_seq_[r] = nullptr;
         }
     }
     if (graph_sync_host_ != nullptr) {
@@ -1372,6 +1391,30 @@ Status HipPeerTpTransport::enqueue_sum(const TpSumInvocation& invocation) {
     if (!st.ok()) return st;
 
     std::lock_guard<std::mutex> lock(mutex_);
+    if (rank_count == 4u && !invocation.peer_write_complete && fg4_oneshot_ready()) {
+        bool oneshot_ok = true;
+        for (std::size_t r = 0u; r < 4u; ++r) {
+            if (!tp4_oneshot_target_eligible(invocation.targets[r])) {
+                oneshot_ok = false;
+                break;
+            }
+        }
+        if (oneshot_ok) {
+            for (std::size_t r = 0u; r < 4u; ++r) {
+                auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+                if (!scope.ok()) return scope.status();
+                Status ost = launch_fg4_oneshot(r, invocation.targets[r], invocation.streams[r]);
+                if (!ost.ok()) return ost;
+            }
+            return Status::make_ok();
+        }
+    }
+    for (std::size_t r = 0u; r < rank_count; ++r) {
+        if (invocation.targets[r].moe_combine.active) {
+            return Status::unsupported("fused moe combine requires 4-rank oneshot allreduce",
+                                       __FILE__, __LINE__);
+        }
+    }
     if (inbox_bytes_.load(std::memory_order_relaxed) < bytes) {
         return Status::unsupported("tp inbox is not reserved", __FILE__, __LINE__);
     }
@@ -1804,6 +1847,176 @@ TpFineGrainedP2PView HipPeerTpTransport::fine_grained_p2p_view(int rank) const n
     return TpFineGrainedP2PView{fg_inbox_[me], fg_inbox_[peer], fg_flags_[me], fg_flags_[peer]};
 }
 
+Status HipPeerTpTransport::ensure_fg4_p2p_buffers() {
+    if (graph_sync_host_ == nullptr || devices_.size() != 4u || !peer_access_enabled_ || !tp_oneshot_enabled() ||
+        tp_reduce_legacy() || !tp_peer_link_map_all(peer_link_) || !has_unique_devices()) {
+        return Status::make_ok();
+    }
+    if (fg4_inbox_[0] != nullptr && fg4_inbox_[1] != nullptr &&
+        fg4_inbox_[2] != nullptr && fg4_inbox_[3] != nullptr &&
+        fg4_flags_[0] != nullptr && fg4_flags_[1] != nullptr &&
+        fg4_flags_[2] != nullptr && fg4_flags_[3] != nullptr &&
+        fg4_seq_[0] != nullptr && fg4_seq_[1] != nullptr &&
+        fg4_seq_[2] != nullptr && fg4_seq_[3] != nullptr) {
+        return Status::make_ok();
+    }
+    constexpr std::size_t kFg4InboxBytes = 4ull * 4ull * 16ull * 512ull * sizeof(uint4);
+    constexpr std::size_t kFg4FlagsBytes = 16ull * 4ull * 4ull * 16ull * sizeof(uint32_t);
+    constexpr std::size_t kFg4SeqBytes = 16ull * sizeof(uint32_t);
+    auto release_partial = [&]() {
+        for (std::size_t q = 0u; q < 4u; ++q) {
+            auto sc = shelf::gpu::ScopedDevice::create(devices_[q]);
+            if (!sc.ok()) continue;
+            if (fg4_inbox_[q] != nullptr) {
+                shelf::gpu::discard_cleanup_result(hipFree(fg4_inbox_[q]));
+                fg4_inbox_[q] = nullptr;
+            }
+            if (fg4_flags_[q] != nullptr) {
+                shelf::gpu::discard_cleanup_result(hipFree(fg4_flags_[q]));
+                fg4_flags_[q] = nullptr;
+            }
+            if (fg4_seq_[q] != nullptr) {
+                shelf::gpu::discard_cleanup_result(hipFree(fg4_seq_[q]));
+                fg4_seq_[q] = nullptr;
+            }
+        }
+    };
+    for (std::size_t r = 0u; r < 4u; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+        if (!scope.ok()) return scope.status();
+        hipError_t err = hipExtMallocWithFlags(&fg4_inbox_[r], kFg4InboxBytes, hipDeviceMallocFinegrained);
+        if (err != hipSuccess) {
+            shelf::gpu::discard_cleanup_result(hipGetLastError());
+            release_partial();
+            return Status::make_ok();
+        }
+        err = hipMemset(fg4_inbox_[r], 0, kFg4InboxBytes);
+        if (err != hipSuccess) {
+            release_partial();
+            return Status::hip_error("hipMemset tp fg4 inbox", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        void* pf = nullptr;
+        err = hipExtMallocWithFlags(&pf, kFg4FlagsBytes, hipDeviceMallocFinegrained);
+        if (err != hipSuccess) {
+            shelf::gpu::discard_cleanup_result(hipGetLastError());
+            release_partial();
+            return Status::make_ok();
+        }
+        fg4_flags_[r] = static_cast<uint32_t*>(pf);
+        err = hipMemset(fg4_flags_[r], 0, kFg4FlagsBytes);
+        if (err != hipSuccess) {
+            release_partial();
+            return Status::hip_error("hipMemset tp fg4 flags", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        void* ps = nullptr;
+        err = hipExtMallocWithFlags(&ps, kFg4SeqBytes, hipDeviceMallocFinegrained);
+        if (err != hipSuccess) {
+            shelf::gpu::discard_cleanup_result(hipGetLastError());
+            release_partial();
+            return Status::make_ok();
+        }
+        fg4_seq_[r] = static_cast<uint32_t*>(ps);
+        err = hipMemset(fg4_seq_[r], 0, kFg4SeqBytes);
+        if (err == hipSuccess) err = hipStreamSynchronize(nullptr);
+        if (err != hipSuccess) {
+            release_partial();
+            return Status::hip_error("hipMemset tp fg4 seq", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+    }
+    return Status::make_ok();
+}
+
+bool HipPeerTpTransport::fg4_oneshot_ready() const noexcept {
+    if (!verified_ || devices_.size() != 4u || !peer_access_enabled_ || !tp_oneshot_enabled() ||
+        tp_reduce_legacy() || !tp_peer_link_map_all(peer_link_) || !has_unique_devices()) {
+        return false;
+    }
+    for (std::size_t r = 0u; r < 4u; ++r) {
+        if (fg4_inbox_[r] == nullptr || fg4_flags_[r] == nullptr || fg4_seq_[r] == nullptr) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool HipPeerTpTransport::supports_fused_moe_oneshot() const noexcept {
+    return fg4_oneshot_ready();
+}
+
+Status HipPeerTpTransport::launch_fg4_oneshot(std::size_t rank, const TpSumTarget& target,
+                                              hipStream_t stream) {
+    if (rank >= 4u) {
+        return Status::invalid_argument("tp fg4 oneshot rank out of range", __FILE__, __LINE__);
+    }
+    ::shelf::kernel::Tp4OneShotArgs args{};
+    args.self_rank = static_cast<uint32_t>(rank);
+    switch (target.fusion) {
+        case TpCombineFusion::None:
+            args.mode = ::shelf::kernel::Tp4OneShotMode::Plain;
+            break;
+        case TpCombineFusion::ResidualAdd:
+            args.mode = ::shelf::kernel::Tp4OneShotMode::ResidualAdd;
+            break;
+        case TpCombineFusion::HyperApply:
+            args.mode = ::shelf::kernel::Tp4OneShotMode::HyperApply;
+            break;
+        case TpCombineFusion::HyperApplyRmsNorm:
+            args.mode = ::shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm;
+            break;
+    }
+    args.has_moe_combine = target.moe_combine.active;
+    args.moe_include_experts = target.moe_combine.include_experts;
+    args.moe_gate_sigmoid = target.moe_combine.gate_sigmoid;
+    args.moe_gate_bf16 = target.moe_combine.gate_bf16;
+    args.rows = static_cast<uint32_t>(target.rows);
+    args.hidden = target.feature_count;
+    args.hc = target.hc;
+    args.own_stride = target.row_stride;
+    args.raw_stride = target.residual_row_stride;
+    args.injection_stride = target.injection_row_stride;
+    args.output_stride = target.output_row_stride;
+    args.norm_output_stride = target.norm_output_row_stride;
+    args.inbox_slot_stride_u4 = 4u * 16u * 512u;
+    args.inbox_rank_stride_u4 = 16u * 512u;
+    args.inbox_row_stride_u4 = 512u;
+    args.moe_top_k = target.moe_combine.top_k;
+    args.moe_expert_row_stride = target.moe_combine.expert_row_stride;
+    args.moe_shared_row_stride = target.moe_combine.shared_row_stride;
+    args.moe_shared_gate_row_stride = target.moe_combine.shared_gate_row_stride;
+    args.eps = target.norm_eps;
+    args.my_inbox = fg4_inbox_[rank];
+    args.my_flags = fg4_flags_[rank];
+    args.my_seq = fg4_seq_[rank];
+    uint32_t p = 0u;
+    for (std::size_t q = 0u; q < 4u; ++q) {
+        if (q == rank) continue;
+        args.peer_inbox[p] = fg4_inbox_[q];
+        args.peer_flags[p] = fg4_flags_[q];
+        ++p;
+    }
+    if (rank < graph_sync_dev_.size() && graph_sync_dev_[rank] != nullptr) {
+        args.aborted = graph_sync_dev_[rank] + kMaxGraphBarriers * kMaxGraphRanks;
+    }
+    args.own = target.ptr;
+    args.plain_out = target.ptr;
+    args.raw = target.residual;
+    args.injection = target.injection;
+    args.out = target.fusion_output;
+    args.norm_weight = target.norm_weight;
+    args.norm_out = target.norm_output;
+    args.moe_expert_output = target.moe_combine.expert_output;
+    args.moe_sel_weight = target.moe_combine.sel_weight;
+    args.moe_slot_row_of = target.moe_combine.slot_row_of;
+    args.moe_shared_output = target.moe_combine.shared_output;
+    args.moe_shared_gate_weight = target.moe_combine.shared_gate_weight;
+    const hipError_t err = ::shelf::kernel::launch_tp4_oneshot_ar_bf16(args, stream);
+    if (err != hipSuccess) {
+        return Status::hip_error("tp4 oneshot allreduce launch", hipGetErrorString(err),
+                                 __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
 bool HipPeerTpTransport::has_unique_devices() const noexcept {
     for (std::size_t i = 0; i < devices_.size(); ++i) {
         for (std::size_t j = i + 1u; j < devices_.size(); ++j) {
@@ -1930,6 +2143,13 @@ Status HipPeerTpTransport::record_graph_sum(int rank, uint32_t barrier_idx, uint
     const std::size_t r = static_cast<std::size_t>(rank);
     auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
     if (!scope.ok()) return scope.status();
+    if (!peer_written && fg4_oneshot_ready() && tp4_oneshot_target_eligible(target)) {
+        return launch_fg4_oneshot(r, target, stream);
+    }
+    if (target.moe_combine.active) {
+        return Status::unsupported("fused moe combine requires 4-rank oneshot allreduce",
+                                   __FILE__, __LINE__);
+    }
     if (!peer_written) {
         std::vector<void*> dst_ptrs;
         dst_ptrs.reserve(rank_count - 1u);
@@ -2030,13 +2250,17 @@ Status HipPeerTpTransport::verify() {
     if (!st.ok()) return st;
     st = ensure_fg_p2p_buffers();
     if (!st.ok()) return st;
+    bool need_sync = devices_.size() == 4u && tp_oneshot_enabled() && !tp_reduce_legacy();
 #ifdef SHELF_HIP_GRAPH
     const char* continuous = std::getenv("SHELF_TP_CONTINUOUS_GRAPH");
-    if (continuous == nullptr || continuous[0] != '0') {
+    need_sync = need_sync || continuous == nullptr || continuous[0] != '0';
+#endif
+    if (need_sync) {
         st = ensure_graph_sync_buffers();
         if (!st.ok()) return st;
     }
-#endif
+    st = ensure_fg4_p2p_buffers();
+    if (!st.ok()) return st;
 
     const std::size_t rank_count = devices_.size();
     st = ensure_buffers(kProbeMaxBytes, rank_count);
@@ -2129,6 +2353,118 @@ Status HipPeerTpTransport::verify() {
                 return Status::unsupported(
                     "hip peer transport self-test failed (peer writes are unreliable)",
                     __FILE__, __LINE__);
+            }
+        }
+    }
+    if (rank_count == 4u && fg4_inbox_[0] != nullptr && fg4_flags_[0] != nullptr &&
+        fg4_seq_[0] != nullptr) {
+        constexpr std::size_t kOneShotBytes = 8192u;
+        constexpr std::size_t kOneShotCount = kOneShotBytes / sizeof(std::uint16_t);
+        std::vector<std::vector<std::uint16_t>> host_in(4u, std::vector<std::uint16_t>(kOneShotCount));
+        std::vector<std::uint16_t> want(kOneShotCount);
+        bool oneshot_ok = true;
+        for (unsigned round = 0; round < 5u && oneshot_ok; ++round) {
+            for (std::size_t r = 0u; r < 4u; ++r) {
+                for (std::size_t i = 0u; i < kOneShotCount; ++i) {
+                    host_in[r][i] = static_cast<std::uint16_t>(
+                        0x3F00u + ((static_cast<std::uint32_t>(r) * 11u + i + round * 31u) % 512u));
+                }
+            }
+            for (std::size_t i = 0u; i < kOneShotCount; ++i) {
+                float acc = 0.0f;
+                for (std::size_t r = 0u; r < 4u; ++r) {
+                    acc += tp_bf16_bits_to_f32(host_in[r][i]);
+                }
+                want[i] = shelf::f32_to_bf16_rne(acc);
+            }
+            for (std::size_t r = 0u; r < 4u; ++r) {
+                auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+                if (!scope.ok()) return scope.status();
+                if (hipMemcpy(probe_buffers_[r], host_in[r].data(), kOneShotBytes,
+                              hipMemcpyHostToDevice) != hipSuccess) {
+                    return Status::hip_error("tp fg4 probe upload",
+                                             hipGetErrorString(hipGetLastError()), __FILE__,
+                                             __LINE__);
+                }
+            }
+            for (std::size_t r = 0u; r < 4u; ++r) {
+                auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+                if (!scope.ok()) {
+                    abort_graph_waits();
+                    return scope.status();
+                }
+                TpSumTarget target{};
+                target.ptr = probe_buffers_[r];
+                target.rows = 1u;
+                target.row_stride = static_cast<std::uint32_t>(kOneShotCount);
+                target.feature_count = static_cast<std::uint32_t>(kOneShotCount);
+                target.dtype = ValueDType::BF16;
+                st = launch_fg4_oneshot(r, target, probe_streams_[r]);
+                if (!st.ok()) {
+                    oneshot_ok = false;
+                    break;
+                }
+            }
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            for (std::size_t r = 0u; oneshot_ok && r < 4u; ++r) {
+                auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+                if (!scope.ok()) {
+                    abort_graph_waits();
+                    return scope.status();
+                }
+                hipError_t err;
+                while ((err = hipStreamQuery(probe_streams_[r])) == hipErrorNotReady &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                oneshot_ok = err == hipSuccess;
+            }
+            if (!oneshot_ok) break;
+            std::vector<std::uint16_t> got(kOneShotCount);
+            for (std::size_t r = 0u; r < 4u && oneshot_ok; ++r) {
+                auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+                if (!scope.ok()) return scope.status();
+                if (hipMemcpy(got.data(), probe_buffers_[r], kOneShotBytes,
+                              hipMemcpyDeviceToHost) != hipSuccess) {
+                    oneshot_ok = false;
+                    break;
+                }
+                for (std::size_t i = 0u; i < kOneShotCount; ++i) {
+                    if (got[i] != want[i]) {
+                        oneshot_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!oneshot_ok) {
+            abort_graph_waits();
+            for (std::size_t r = 0u; r < 4u; ++r) {
+                auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+                if (!scope.ok()) return scope.status();
+                const auto err = hipStreamSynchronize(probe_streams_[r]);
+                if (err != hipSuccess) {
+                    return Status::hip_error("tp oneshot probe drain", hipGetErrorString(err),
+                                             __FILE__, __LINE__);
+                }
+            }
+            std::atomic_ref<uint32_t>(graph_sync_host_[kMaxGraphBarriers * kMaxGraphRanks])
+                .store(0u, std::memory_order_release);
+            for (std::size_t r = 0u; r < 4u; ++r) {
+                auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+                if (!scope.ok()) continue;
+                if (fg4_inbox_[r] != nullptr) {
+                    shelf::gpu::discard_cleanup_result(hipFree(fg4_inbox_[r]));
+                    fg4_inbox_[r] = nullptr;
+                }
+                if (fg4_flags_[r] != nullptr) {
+                    shelf::gpu::discard_cleanup_result(hipFree(fg4_flags_[r]));
+                    fg4_flags_[r] = nullptr;
+                }
+                if (fg4_seq_[r] != nullptr) {
+                    shelf::gpu::discard_cleanup_result(hipFree(fg4_seq_[r]));
+                    fg4_seq_[r] = nullptr;
+                }
             }
         }
     }

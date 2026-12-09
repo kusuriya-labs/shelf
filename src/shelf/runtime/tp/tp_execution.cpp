@@ -2,8 +2,8 @@
 
 namespace shelf::runtime {
 
-bool tp_bf16_views_disjoint(const void* a, uint64_t a_rows, uint32_t a_stride,
-                            const void* b, uint64_t b_rows, uint32_t b_stride) noexcept {
+bool tp_bf16_views_disjoint(const void* a, uint64_t a_rows, uint64_t a_stride,
+                            const void* b, uint64_t b_rows, uint64_t b_stride) noexcept {
     if (a == nullptr || b == nullptr || !a_stride || !b_stride || !a_rows || !b_rows) return true;
     const auto pa = reinterpret_cast<uintptr_t>(a);
     const auto pb = reinterpret_cast<uintptr_t>(b);
@@ -23,6 +23,91 @@ bool tp_norm_outputs_disjoint(const TpSumTarget& t) noexcept {
            separate(t.norm_weight, t.hc, t.hidden) &&
            tp_bf16_views_disjoint(t.fusion_output, t.rows, t.output_row_stride,
                                   t.norm_weight, t.hc, t.hidden);
+}
+
+static bool tp_moe_inputs_disjoint(const TpSumTarget& t, const void* out,
+                                   uint32_t out_stride) noexcept {
+    const auto& m = t.moe_combine;
+    const auto disjoint = [&](const void* input, uint32_t rows, uint64_t stride) {
+        return tp_bf16_views_disjoint(out, t.rows, out_stride, input, rows, stride);
+    };
+    const uint32_t rows = static_cast<uint32_t>(t.rows);
+    const uint64_t gate_stride = uint64_t{m.shared_gate_row_stride} * (m.gate_bf16 ? 1u : 2u);
+    return disjoint(m.expert_output, m.expert_rows, m.expert_row_stride) &&
+           disjoint(m.shared_output, rows, m.shared_row_stride) &&
+           disjoint(m.shared_gate_weight, rows, gate_stride) &&
+           disjoint(m.sel_weight, rows, 2u * m.top_k) &&
+           disjoint(m.slot_row_of, rows, 2u * m.top_k);
+}
+
+bool tp4_oneshot_target_eligible(const TpSumTarget& t) noexcept {
+    if (t.dtype != ValueDType::BF16) return false;
+    if (t.rows == 0u || t.rows > 16u) return false;
+    if (t.feature_count == 0u || t.feature_count > 4096u || (t.feature_count & 7u) != 0u) {
+        return false;
+    }
+    const auto aligned16 = [](const void* p) noexcept {
+        return p != nullptr && (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+    };
+    if (t.moe_combine.active) {
+        const auto& m = t.moe_combine;
+        if (m.sel_weight == nullptr || m.slot_row_of == nullptr) return false;
+        if (m.top_k == 0u || m.top_k > 16u) return false;
+        if (m.include_experts) {
+            if (!m.expert_rows || !aligned16(m.expert_output) || m.expert_row_stride < t.feature_count ||
+                (m.expert_row_stride & 7u) != 0u) {
+                return false;
+            }
+        }
+        if ((m.shared_output == nullptr) != (m.shared_gate_weight == nullptr)) return false;
+        if (m.shared_output != nullptr) {
+            if (!aligned16(m.shared_output) || m.shared_row_stride < t.feature_count ||
+                (m.shared_row_stride & 7u) != 0u || m.shared_gate_row_stride == 0u) {
+                return false;
+            }
+        }
+        if (t.rows > 1u) {
+            const bool plain = t.fusion == TpCombineFusion::None;
+            if (!tp_moe_inputs_disjoint(t, plain ? t.ptr : t.fusion_output,
+                                       plain ? t.row_stride : t.output_row_stride) ||
+                (t.fusion == TpCombineFusion::HyperApplyRmsNorm &&
+                 !tp_moe_inputs_disjoint(t, t.norm_output, t.norm_output_row_stride)))
+                return false;
+        }
+    } else {
+        if (!aligned16(t.ptr) || t.row_stride < t.feature_count || (t.row_stride & 7u) != 0u) {
+            return false;
+        }
+    }
+    if (t.fusion == TpCombineFusion::None) {
+        return aligned16(t.ptr) && t.row_stride >= t.feature_count && (t.row_stride & 7u) == 0u;
+    }
+    if (t.fusion == TpCombineFusion::ResidualAdd) {
+        return aligned16(t.residual) && aligned16(t.fusion_output) &&
+               t.residual_row_stride >= t.feature_count && (t.residual_row_stride & 7u) == 0u &&
+               t.output_row_stride >= t.feature_count && (t.output_row_stride & 7u) == 0u;
+    }
+    if (t.fusion == TpCombineFusion::HyperApply ||
+        t.fusion == TpCombineFusion::HyperApplyRmsNorm) {
+        const uint32_t width = 4u * t.hidden;
+        if (t.hc != 4u || t.hidden != t.feature_count) return false;
+        if (!aligned16(t.residual) || t.injection == nullptr || !aligned16(t.fusion_output)) {
+            return false;
+        }
+        if (t.residual_row_stride < width || (t.residual_row_stride & 7u) != 0u ||
+            t.injection_row_stride < 4u ||
+            t.output_row_stride < width || (t.output_row_stride & 7u) != 0u) {
+            return false;
+        }
+        if (t.fusion == TpCombineFusion::HyperApplyRmsNorm) {
+            if (!aligned16(t.norm_weight) || !aligned16(t.norm_output) ||
+                t.norm_output_row_stride < width || (t.norm_output_row_stride & 7u) != 0u) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
 }
 
 namespace {
@@ -180,6 +265,32 @@ Result<TpExecutionSchedule> build_tp_execution_schedule(
             current.combine_local_cols = node.tp_combine_local_cols;
             if (node.ep_combine == 0u || (ep_size == 4u && node.tp_combine == 0u))
                 try_fuse_combine_consumer(graph, program, group_end, combine, current);
+            if ((node.ep_combine == 0u || (ep_size == 4u && node.tp_combine == 0u)) &&
+                node.tp_combine_local_cols == 0u &&
+                group_end == i + 1u &&
+                primitive_kind_of(node.node) == PrimitiveKind::MOE_COMBINE &&
+                program.dispatches[i].kernel_id == KernelId::MOE_COMBINE &&
+                value->dtype == ValueDType::BF16) {
+                current.producer_moe_combine_dispatch = static_cast<uint32_t>(i);
+                if (i > current.dispatch_begin) {
+                    const std::size_t prev_d = i - 1u;
+                    const uint32_t prev_node_idx = program.dispatch_source_node[prev_d];
+                    const bool prev_single =
+                        prev_d == 0u || program.dispatch_source_node[prev_d - 1u] != prev_node_idx;
+                    if (prev_single && prev_node_idx < graph.nodes.size() &&
+                        program.dispatches[prev_d].kernel_id == KernelId::SIGMOID) {
+                        const PrimitiveGraphNode& sig_node = graph.nodes[prev_node_idx];
+                        if (sig_node.tp_combine == 0u && sig_node.ep_combine == 0u &&
+                            primitive_kind_of(sig_node.node) == PrimitiveKind::SIGMOID &&
+                            sig_node.inputs.size() == 1u && sig_node.outputs.size() == 1u &&
+                            node.inputs.size() == 3u &&
+                            sig_node.outputs[0].id == node.inputs[2].id &&
+                            !value_used_elsewhere(graph, sig_node.outputs[0], node_index)) {
+                            current.producer_moe_sigmoid_dispatch = static_cast<uint32_t>(prev_d);
+                        }
+                    }
+                }
+            }
             const uint32_t next_begin = current.dispatch_end;
             const bool ep_reduce = ep_enabled && node.ep_combine != 0u && ep_size > 1u;
             const bool tp_reduce = node.tp_combine != 0u && tp_size != 1u;
@@ -223,6 +334,8 @@ Result<TpExecutionSchedule> build_tp_execution_schedule(
                 current.combine_local_cols = 0;
                 current.fusion = TpCombineFusion::None;
                 current.fusion_norm_dispatch = UINT32_MAX;
+                current.producer_moe_combine_dispatch = UINT32_MAX;
+                current.producer_moe_sigmoid_dispatch = UINT32_MAX;
                 current.ep_scope = false;
             }
         }

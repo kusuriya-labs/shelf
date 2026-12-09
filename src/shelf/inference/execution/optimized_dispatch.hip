@@ -3523,10 +3523,19 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                     const auto* binding = program.find_value(::shelf::runtime::ValueId{b.output_slots[0]});
                     const auto layout = ::shelf::kernel::exl3_detail::mul24::make_workspace_layout(
                         elem.rows, w.rows, w.cols, ctx.exl3_xrot_bytes, ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
+                    const bool shape_ok =
+                        (gw.rows == 17408u && gw.cols == 5120u &&
+                         uw.rows == 17408u && uw.cols == 5120u &&
+                         w.rows == 5120u && w.cols == 17408u) ||
+                        (gw.cols == 2560u &&
+                         (gw.rows == 640u || gw.rows == 256u || gw.rows == 128u) &&
+                         uw.rows == gw.rows && uw.cols == gw.cols &&
+                         w.rows == gw.cols && w.cols == gw.rows);
                     if (resolved.value() == PhysicalResolveStatus::Applicable && elem.rows >= 1u && elem.rows <= 16u &&
-                        gw.rows == 17408u && gw.cols == 5120u && uw.rows == 17408u && uw.cols == 5120u &&
+                        shape_ok &&
+                        (!ctx.tp_peer_armed || linear.output_slots[0] != ctx.tp_peer_value) &&
                         gw.experts == 1u && uw.experts == 1u && !gw.has_exl3_linear_dense2b() && !uw.has_exl3_linear_dense2b() &&
-                        w.rows == 5120u && w.cols == 17408u && w.k_padded == w.cols &&
+                        w.k_padded == w.cols &&
                         w.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
                         (w.exl3_rate_blocks() || (w.payload.exl3.ka >= 2u && w.payload.exl3.ka <= 4u)) &&
                         w.experts == 1u && !w.has_exl3_linear_dense2b() &&
@@ -3684,7 +3693,7 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                         sb && mb && sb->storage == ::shelf::runtime::ValueStorage::WORKSPACE &&
                         mb->storage == ::shelf::runtime::ValueStorage::WORKSPACE &&
                          (((w.rows == 5120u || w.rows == 2560u) && w.cols == 6144u) ||
-                          (w.rows == 2560u && w.cols == 3072u) || qwen_moe) &&
+                          (w.rows == 2560u && (w.cols == 3072u || w.cols == 1536u)) || qwen_moe) &&
                          (!ctx.tp_peer_armed || linear.output_slots[0] != ctx.tp_peer_value) &&
                          w.k_padded == w.cols &&
                          w.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&

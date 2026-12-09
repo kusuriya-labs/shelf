@@ -48,6 +48,7 @@ struct Exl3PayloadView {
     uint32_t ka;
     bool half_rate;
     bool cpu_nmajor;
+    uint32_t exl3_mod4_packed;
 };
 
 enum class MatrixEncoding : uint8_t {
@@ -108,6 +109,7 @@ struct MatrixWeight {
     gpu::Tensor exl3_rate_blocks;
     uint32_t exl3_ka = 0;
     bool exl3_half = false;
+    uint32_t exl3_mod4_packed = 0;
     uint32_t experts = 1;
     uint64_t codes_batch_stride_bytes = 0;
     uint64_t scales_batch_stride_bytes = 0;

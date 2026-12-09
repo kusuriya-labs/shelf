@@ -16,6 +16,8 @@ namespace qwen_hybrid {
 struct HybridPartition {
     std::uint32_t tp_size = 1;
     std::uint32_t tp_rank = 0;
+    std::uint32_t kv_replication = 1;
+    std::uint32_t kv_rank = 0;
 
     std::uint64_t hidden = 0;
     std::uint64_t attention_head_dim = 0;

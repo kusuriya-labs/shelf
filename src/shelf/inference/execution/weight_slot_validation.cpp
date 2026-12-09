@@ -1,4 +1,5 @@
 #include <shelf/inference/execution/weight_slot_validation.h>
+#include <shelf/quantization/exl3/exl3_mod4.h>
 #include <shelf/quantization/mxfp4/mxfp4_native.h>
 #include <shelf/quantization/weight_format.h>
 
@@ -205,11 +206,29 @@ Status validate_host_weight_slot(const ::shelf::runtime::WeightSlot& s, size_t i
                     __FILE__, __LINE__);
             }
             if (s.experts > 1u) {
-                const uint64_t expert_trellis_bytes =
-                    (static_cast<uint64_t>(s.cols) / 16u) * row_stride;
-                if (p.codes_batch_stride_bytes != expert_trellis_bytes ||
-                    p.suh_batch_stride_bytes != static_cast<uint64_t>(s.cols) * 2u ||
-                    p.svh_batch_stride_bytes != static_cast<uint64_t>(s.rows) * 2u ||
+                const uint32_t mod4_axis = Q::exl3::exl3_mod4_axis(p.exl3_mod4_packed);
+                uint64_t expected_trellis_stride = (static_cast<uint64_t>(s.cols) / 16u) * row_stride;
+                uint64_t expected_suh_stride = static_cast<uint64_t>(s.cols) * 2u;
+                uint64_t expected_svh_stride = static_cast<uint64_t>(s.rows) * 2u;
+                if (mod4_axis == Q::exl3::kExl3Mod4AxisColN) {
+                    expected_trellis_stride =
+                        (static_cast<uint64_t>(s.cols) / 16u) *
+                        (Q::exl3::kExl3Mod4BlockElements / 16u) * words * 2u;
+                    expected_svh_stride = static_cast<uint64_t>(Q::exl3::kExl3Mod4BlockElements) * 2u;
+                } else if (mod4_axis == Q::exl3::kExl3Mod4AxisRowK) {
+                    expected_trellis_stride =
+                        (Q::exl3::kExl3Mod4BlockElements / 16u) * row_stride;
+                    expected_suh_stride = static_cast<uint64_t>(Q::exl3::kExl3Mod4BlockElements) * 2u;
+                } else if (mod4_axis != Q::exl3::kExl3Mod4AxisNone) {
+                    return Status::invalid_argument(
+                        ("rank-3 exl3 weight table slot mod4 axis invalid: index " +
+                         std::to_string(index))
+                            .c_str(),
+                        __FILE__, __LINE__);
+                }
+                if (p.codes_batch_stride_bytes != expected_trellis_stride ||
+                    p.suh_batch_stride_bytes != expected_suh_stride ||
+                    p.svh_batch_stride_bytes != expected_svh_stride ||
                     p.marker_batch_stride_bytes != 4u) {
                     return Status::invalid_argument(
                         ("rank-3 exl3 weight table slot batch strides do not match the expert "

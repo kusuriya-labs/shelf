@@ -881,20 +881,21 @@ __global__ void __launch_bounds__(kRouterThreads) moe_one_row_router_plan_kernel
     }
 }
 
-template <unsigned Threads>
+template <unsigned Threads, unsigned MaxOwned = 128u>
 __global__ void __launch_bounds__(Threads) moe_decode_plan_512_ep_kernel(
     const float* __restrict__ logits, uint32_t stride, MoePlanArrays p, uint32_t rows,
     uint32_t expert_begin, uint32_t owned_experts, uint32_t top_k, uint32_t capacity,
     uint32_t* error_word, uint32_t* route_freq) {
+    constexpr unsigned kOwnedWaves = MaxOwned / 32u;
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31u;
     const unsigned token = tid >> 5u;
-    __shared__ unsigned masks[128];
-    __shared__ unsigned first_group[128];
-    __shared__ unsigned wave_rows[4];
-    __shared__ unsigned wave_groups[4];
+    __shared__ unsigned masks[MaxOwned];
+    __shared__ unsigned first_group[MaxOwned];
+    __shared__ unsigned wave_rows[kOwnedWaves];
+    __shared__ unsigned wave_groups[kOwnedWaves];
     __shared__ int32_t selected[16 * kMoeRouterMaxTopK];
-    if (tid < 128u) masks[tid] = 0u;
+    if (tid < MaxOwned) masks[tid] = 0u;
     for (unsigned r = tid; r < capacity; r += Threads) p.row_token[r] = -1;
     __syncthreads();
     if (token < rows) {
@@ -976,7 +977,7 @@ __global__ void __launch_bounds__(Threads) moe_decode_plan_512_ep_kernel(
     unsigned n = 0u;
     unsigned row = 0u;
     unsigned group = 0u;
-    if (tid < 128u) {
+    if (tid < MaxOwned) {
         n = tid < owned_experts ? __popc(masks[tid]) : 0u;
         const unsigned active = __ballot(n != 0u);
         row = n;
@@ -1163,17 +1164,21 @@ hipError_t launch_moe_decode_plan_512_ep(const float* logits, uint32_t stride, M
                                          uint32_t* error_word, uint32_t* route_freq,
                                          hipStream_t stream) {
     if (rows == 0u || rows > 16u || stride < 512u || logits == nullptr) return hipErrorInvalidValue;
-    if (owned_experts == 0u || owned_experts > 128u || expert_begin > 512u - owned_experts) {
+    if (owned_experts == 0u || owned_experts > 512u || expert_begin > 512u - owned_experts) {
         return hipErrorInvalidValue;
     }
     if (top_k == 0u || top_k > kMoeRouterMaxTopK) return hipErrorInvalidValue;
     const unsigned capacity = moe_group_row_capacity(rows, owned_experts, top_k);
-    if (rows <= 8u) {
-        moe_decode_plan_512_ep_kernel<256u><<<1u, 256u, 0, stream>>>(
+    if (owned_experts > 128u) {
+        moe_decode_plan_512_ep_kernel<512u, 512u><<<1u, 512u, 0, stream>>>(
+            logits, stride, p, rows, expert_begin, owned_experts, top_k, capacity,
+            error_word, route_freq);
+    } else if (rows <= 8u) {
+        moe_decode_plan_512_ep_kernel<256u, 128u><<<1u, 256u, 0, stream>>>(
             logits, stride, p, rows, expert_begin, owned_experts, top_k, capacity,
             error_word, route_freq);
     } else {
-        moe_decode_plan_512_ep_kernel<512u><<<1u, 512u, 0, stream>>>(
+        moe_decode_plan_512_ep_kernel<512u, 128u><<<1u, 512u, 0, stream>>>(
             logits, stride, p, rows, expert_begin, owned_experts, top_k, capacity,
             error_word, route_freq);
     }

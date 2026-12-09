@@ -4,6 +4,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
+#include <shelf/quantization/exl3/exl3_mod4.h>
 
 #include <hip/hip_runtime.h>
 
@@ -1105,6 +1106,253 @@ bool run_prefill_fused_up_swiglu_case(const char* name, uint32_t experts, uint32
     return ok;
 }
 
+bool run_mod4_parity_case(uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    constexpr uint32_t kExperts = 8u;
+    constexpr uint32_t kHidden = 2560u;
+    constexpr uint32_t kInter = 640u;
+    constexpr uint32_t kMaxLocal = 256u;
+    constexpr uint32_t kBits = 4u;
+    constexpr uint64_t kWordsPerTile = 16u * kBits;
+    const std::vector<Group> groups = {{0, 1}, {1, 2}, {2, 1}, {3, 3}, {4, 1}, {5, 2}, {6, 1}, {7, 2}};
+    const uint32_t group_count = static_cast<uint32_t>(groups.size());
+    const uint32_t plane_rows = group_count * kRowTile;
+
+    const uint64_t gu_kt = kHidden / 16u;
+    const uint64_t gu_nt = kInter / 16u;
+    const uint64_t dn_kt = kInter / 16u;
+    const uint64_t dn_nt = kHidden / 16u;
+    const uint64_t gu_expert_words = gu_kt * gu_nt * kWordsPerTile;
+    const uint64_t dn_expert_words = dn_kt * dn_nt * kWordsPerTile;
+
+    std::vector<uint16_t> gate_t(kExperts * gu_expert_words), up_t(kExperts * gu_expert_words),
+        down_t(kExperts * dn_expert_words);
+    std::vector<uint16_t> gate_suh(kExperts * kHidden), gate_svh(kExperts * kInter),
+        up_suh(kExperts * kHidden), up_svh(kExperts * kInter),
+        down_suh(kExperts * kInter), down_svh(kExperts * kHidden);
+    for (auto& w : gate_t) w = static_cast<uint16_t>(rng());
+    for (auto& w : up_t) w = static_cast<uint16_t>(rng());
+    for (auto& w : down_t) w = static_cast<uint16_t>(rng());
+    for (auto* v : {&gate_suh, &up_suh, &down_suh})
+        for (auto& s : *v) s = f16_bits((rng() & 1u) ? 1.0f : -1.0f);
+    for (auto* v : {&gate_svh, &up_svh, &down_svh})
+        for (auto& s : *v) s = f16_bits(0.5f + 0.25f * std::fabs(nd(rng)));
+
+    std::vector<uint16_t> input(plane_rows * kHidden);
+    for (auto& v : input) v = shelf::f32_to_bf16_rne(0.25f * nd(rng));
+    std::vector<uint32_t> group_expert(group_count), group_rows(group_count);
+    std::vector<uint32_t> expert_begin(kExperts + 1u, 0u);
+    std::vector<uint8_t> row_written(plane_rows, 0u);
+    for (uint32_t g = 0u; g < group_count; ++g) {
+        group_expert[g] = groups[g].expert;
+        group_rows[g] = groups[g].rows;
+        for (uint32_t r = 0u; r < groups[g].rows; ++r) row_written[g * kRowTile + r] = 1u;
+        ++expert_begin[groups[g].expert + 1u];
+    }
+    for (uint32_t e = 0u; e < kExperts; ++e) expert_begin[e + 1u] += expert_begin[e];
+
+    Dev<uint16_t> d_in(input.size()), d_gate_t(gate_t.size()), d_up_t(up_t.size()), d_down_t(down_t.size());
+    Dev<uint16_t> d_gate_suh(gate_suh.size()), d_gate_svh(gate_svh.size()),
+        d_up_suh(up_suh.size()), d_up_svh(up_svh.size()),
+        d_down_suh(down_suh.size()), d_down_svh(down_svh.size());
+    Dev<uint32_t> d_ge(group_count), d_gr(group_count), d_gc(1u), d_eb(expert_begin.size());
+    Dev<uint16_t> d_mid(plane_rows * kInter);
+    Dev<float> d_ref_out(plane_rows * kHidden);
+    Dev<float> d_split_partial(4u * 1024u * 1024u);
+    HIP_OK(hipMemcpy(d_in.p, input.data(), input.size() * 2, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_gate_t.p, gate_t.data(), gate_t.size() * 2, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_up_t.p, up_t.data(), up_t.size() * 2, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_down_t.p, down_t.data(), down_t.size() * 2, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_gate_suh.p, gate_suh.data(), gate_suh.size() * 2, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_gate_svh.p, gate_svh.data(), gate_svh.size() * 2, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_up_suh.p, up_suh.data(), up_suh.size() * 2, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_up_svh.p, up_svh.data(), up_svh.size() * 2, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_down_suh.p, down_suh.data(), down_suh.size() * 2, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_down_svh.p, down_svh.data(), down_svh.size() * 2, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_ge.p, group_expert.data(), group_count * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_gr.p, group_rows.data(), group_count * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_gc.p, &group_count, 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_eb.p, expert_begin.data(), expert_begin.size() * 4, hipMemcpyHostToDevice));
+
+    kernel::Exl3GemmArgs gate_ref{};
+    gate_ref.trellis = d_gate_t.p;
+    gate_ref.suh = d_gate_suh.p;
+    gate_ref.svh = d_gate_svh.p;
+    gate_ref.input = d_in.p;
+    gate_ref.output = d_mid.p;
+    gate_ref.rows = kRowTile;
+    gate_ref.out_features = kInter;
+    gate_ref.k = kHidden;
+    gate_ref.input_row_stride = kHidden;
+    gate_ref.output_row_stride = kInter;
+    gate_ref.output_dtype = 0u;
+    gate_ref.ka = kBits;
+    gate_ref.groups = 2u;
+    gate_ref.group_expert = d_ge.p;
+    gate_ref.group_rows = d_gr.p;
+    gate_ref.group_count = d_gc.p;
+    gate_ref.expert_group_begin = d_eb.p;
+    gate_ref.trellis_batch_stride = gu_expert_words * 2u;
+    gate_ref.suh_batch_stride = kHidden * 2u;
+    gate_ref.svh_batch_stride = kInter * 2u;
+    kernel::Exl3GemmArgs up_ref = gate_ref;
+    up_ref.trellis = d_up_t.p;
+    up_ref.suh = d_up_suh.p;
+    up_ref.svh = d_up_svh.p;
+    HIP_OK(kernel::launch_exl3_mul24_grouped_gate_up_swiglu(
+        gate_ref, up_ref, d_mid.p, kInter, 1u, group_count, 1u, nullptr));
+
+    kernel::Exl3GemmArgs dn_ref{};
+    dn_ref.trellis = d_down_t.p;
+    dn_ref.suh = d_down_suh.p;
+    dn_ref.svh = d_down_svh.p;
+    dn_ref.input = d_mid.p;
+    dn_ref.output = d_ref_out.p;
+    dn_ref.rows = kRowTile;
+    dn_ref.out_features = kHidden;
+    dn_ref.k = kInter;
+    dn_ref.input_row_stride = kInter;
+    dn_ref.output_row_stride = kHidden;
+    dn_ref.output_dtype = 1u;
+    dn_ref.ka = kBits;
+    dn_ref.groups = 2u;
+    dn_ref.group_expert = d_ge.p;
+    dn_ref.group_rows = d_gr.p;
+    dn_ref.group_count = d_gc.p;
+    dn_ref.expert_group_begin = d_eb.p;
+    dn_ref.trellis_batch_stride = dn_expert_words * 2u;
+    dn_ref.suh_batch_stride = kInter * 2u;
+    dn_ref.svh_batch_stride = kHidden * 2u;
+    HIP_OK(kernel::launch_exl3_mul24_grouped(dn_ref, 1u, kHidden / 128u, group_count, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    std::vector<float> ref_out(plane_rows * kHidden);
+    HIP_OK(hipMemcpy(ref_out.data(), d_ref_out.p, ref_out.size() * 4, hipMemcpyDeviceToHost));
+
+    std::vector<float> sum_inline(plane_rows * kHidden, 0.0f);
+    std::vector<float> sum_prerot(plane_rows * kHidden, 0.0f);
+    std::vector<float> sum_splitk(plane_rows * kHidden, 0.0f);
+    for (uint32_t rank = 0u; rank < 4u; ++rank) {
+        const uint32_t p_col = exl3::exl3_mod4_pack_for_width(exl3::kExl3Mod4AxisColN, rank, kInter);
+        const uint32_t p_row = exl3::exl3_mod4_pack_for_width(exl3::kExl3Mod4AxisRowK, rank, kInter);
+        const uint32_t total_blocks = exl3::exl3_mod4_total_blocks(kExperts, p_col);
+        const uint64_t gu_blk_words = gu_kt * 8u * kWordsPerTile;
+        const uint64_t dn_blk_words = 8u * dn_nt * kWordsPerTile;
+        std::vector<uint16_t> r_gate_t(total_blocks * gu_blk_words), r_up_t(total_blocks * gu_blk_words),
+            r_down_t(total_blocks * dn_blk_words);
+        std::vector<uint16_t> r_gate_svh(total_blocks * 128u), r_up_svh(total_blocks * 128u),
+            r_down_suh(total_blocks * 128u);
+        for (uint32_t e = 0u; e < kExperts; ++e) {
+            const uint32_t b_cnt = exl3::exl3_mod4_expert_blocks(e, p_col);
+            const uint32_t g_blk = exl3::exl3_mod4_global_block_offset(e, p_col);
+            const uint32_t l_blk = exl3::exl3_mod4_block_offset(e, p_col);
+            const uint64_t local_nt = b_cnt * 8u;
+            for (uint64_t kt = 0u; kt < gu_kt; ++kt) {
+                const uint64_t src_off = e * gu_expert_words + (kt * gu_nt + g_blk * 8u) * kWordsPerTile;
+                const uint64_t dst_off = l_blk * gu_blk_words + kt * local_nt * kWordsPerTile;
+                std::memcpy(r_gate_t.data() + dst_off, gate_t.data() + src_off, local_nt * kWordsPerTile * 2);
+                std::memcpy(r_up_t.data() + dst_off, up_t.data() + src_off, local_nt * kWordsPerTile * 2);
+            }
+            std::memcpy(r_gate_svh.data() + l_blk * 128u, gate_svh.data() + e * kInter + g_blk * 128u, b_cnt * 128u * 2);
+            std::memcpy(r_up_svh.data() + l_blk * 128u, up_svh.data() + e * kInter + g_blk * 128u, b_cnt * 128u * 2);
+            std::memcpy(r_down_t.data() + l_blk * dn_blk_words,
+                        down_t.data() + e * dn_expert_words + g_blk * dn_blk_words,
+                        b_cnt * dn_blk_words * 2);
+            std::memcpy(r_down_suh.data() + l_blk * 128u, down_suh.data() + e * kInter + g_blk * 128u, b_cnt * 128u * 2);
+        }
+
+        Dev<uint16_t> dr_gate_t(r_gate_t.size()), dr_up_t(r_up_t.size()), dr_down_t(r_down_t.size());
+        Dev<uint16_t> dr_gate_svh(r_gate_svh.size()), dr_up_svh(r_up_svh.size()), dr_down_suh(r_down_suh.size());
+        Dev<uint16_t> dr_mid(plane_rows * kMaxLocal);
+        Dev<float> dr_out(plane_rows * kHidden);
+        Dev<uint8_t> dr_codes(plane_rows * kMaxLocal);
+        Dev<float> dr_scales(plane_rows * (kMaxLocal / 128u));
+        HIP_OK(hipMemcpy(dr_gate_t.p, r_gate_t.data(), r_gate_t.size() * 2, hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(dr_up_t.p, r_up_t.data(), r_up_t.size() * 2, hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(dr_down_t.p, r_down_t.data(), r_down_t.size() * 2, hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(dr_gate_svh.p, r_gate_svh.data(), r_gate_svh.size() * 2, hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(dr_up_svh.p, r_up_svh.data(), r_up_svh.size() * 2, hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(dr_down_suh.p, r_down_suh.data(), r_down_suh.size() * 2, hipMemcpyHostToDevice));
+
+        kernel::Exl3GemmArgs gate_r = gate_ref;
+        gate_r.trellis = dr_gate_t.p;
+        gate_r.svh = dr_gate_svh.p;
+        gate_r.output = dr_mid.p;
+        gate_r.out_features = kMaxLocal;
+        gate_r.output_row_stride = kMaxLocal;
+        gate_r.trellis_batch_stride = gu_blk_words * 2u;
+        gate_r.svh_batch_stride = 128u * 2u;
+        gate_r.exl3_mod4_packed = p_col;
+        kernel::Exl3GemmArgs up_r = gate_r;
+        up_r.trellis = dr_up_t.p;
+        up_r.suh = d_up_suh.p;
+        up_r.svh = dr_up_svh.p;
+        HIP_OK(kernel::launch_exl3_mul24_grouped_gate_up_swiglu(
+            gate_r, up_r, dr_mid.p, kMaxLocal, 1u, group_count, 1u, nullptr));
+
+        kernel::Exl3GemmArgs dn = dn_ref;
+        dn.trellis = dr_down_t.p;
+        dn.suh = dr_down_suh.p;
+        dn.input = dr_mid.p;
+        dn.output = dr_out.p;
+        dn.k = kMaxLocal;
+        dn.input_row_stride = kMaxLocal;
+        dn.trellis_batch_stride = dn_blk_words * 2u;
+        dn.suh_batch_stride = 128u * 2u;
+        dn.exl3_mod4_packed = p_row;
+        HIP_OK(kernel::launch_exl3_mul24_grouped(dn, 1u, kHidden / 128u, group_count, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        std::vector<float> part(plane_rows * kHidden);
+        HIP_OK(hipMemcpy(part.data(), dr_out.p, part.size() * 4, hipMemcpyDeviceToHost));
+        for (size_t i = 0u; i < part.size(); ++i) sum_inline[i] += part[i];
+
+        HIP_OK(kernel::launch_exl3_grouped_activate(
+            dr_mid.p, dr_down_suh.p, dr_codes.p, dr_scales.p, d_ge.p, d_gr.p, d_gc.p, nullptr,
+            nullptr, plane_rows, kMaxLocal, kMaxLocal, 128u * 2u, nullptr, p_row));
+        dn.groups = 4u;
+        dn.pre_rotated_codes = dr_codes.p;
+        dn.pre_rotated_scales = dr_scales.p;
+        HIP_OK(kernel::launch_exl3_mul24_grouped(dn, 1u, kHidden / 128u, group_count, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        HIP_OK(hipMemcpy(part.data(), dr_out.p, part.size() * 4, hipMemcpyDeviceToHost));
+        for (size_t i = 0u; i < part.size(); ++i) sum_prerot[i] += part[i];
+
+        HIP_OK(kernel::launch_exl3_mul24_grouped_gate_up_swiglu(
+            gate_r, up_r, dr_mid.p, kMaxLocal, 1u, group_count, 1u, nullptr,
+            d_split_partial.p, 4ull * 1024ull * 1024ull * sizeof(float), 3u));
+        dn.groups = 2u;
+        dn.pre_rotated_codes = nullptr;
+        dn.pre_rotated_scales = nullptr;
+        HIP_OK(kernel::launch_exl3_mul24_grouped(dn, 1u, kHidden / 128u, group_count, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        HIP_OK(hipMemcpy(part.data(), dr_out.p, part.size() * 4, hipMemcpyDeviceToHost));
+        for (size_t i = 0u; i < part.size(); ++i) sum_splitk[i] += part[i];
+    }
+
+    float max_ref = 1.0f;
+    float max_err_inline = 0.0f;
+    float max_err_prerot = 0.0f;
+    float max_err_splitk = 0.0f;
+    for (uint32_t row = 0u; row < plane_rows; ++row) {
+        if (!row_written[row]) continue;
+        for (uint32_t c = 0u; c < kHidden; ++c) {
+            const size_t i = static_cast<size_t>(row) * kHidden + c;
+            const float ref = ref_out[i];
+            if (!std::isfinite(ref) || !std::isfinite(sum_inline[i]) ||
+                !std::isfinite(sum_prerot[i]) || !std::isfinite(sum_splitk[i])) return false;
+            max_ref = std::fmax(max_ref, std::fabs(ref));
+            max_err_inline = std::fmax(max_err_inline, std::fabs(sum_inline[row * kHidden + c] - ref));
+            max_err_prerot = std::fmax(max_err_prerot, std::fabs(sum_prerot[row * kHidden + c] - ref));
+            max_err_splitk = std::fmax(max_err_splitk, std::fabs(sum_splitk[row * kHidden + c] - ref));
+        }
+    }
+    const float tol = 1e-3f * max_ref;
+    const bool ok = max_err_inline <= tol && max_err_prerot <= tol && max_err_splitk <= tol;
+    std::printf("mod4-parity: max_ref=%g err_inline=%g err_prerot=%g err_splitk=%g tol=%g %s\n",
+                max_ref, max_err_inline, max_err_prerot, max_err_splitk, tol, ok ? "ok" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1172,6 +1420,7 @@ int main() {
     many_groups.back().rows = 1u;
     if (!run_prefill_fused_up_swiglu_case("multiple-map-strips", 1, 128, 128, 4,
                                          many_groups, seed++, 6u)) ++failed;
+    if (!run_mod4_parity_case(seed++)) ++failed;
     if (failed != 0) {
         std::printf("FAILED: %d case(s)\n", failed);
         return 1;

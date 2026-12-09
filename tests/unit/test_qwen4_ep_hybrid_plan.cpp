@@ -1,12 +1,15 @@
 #include <shelf/inference/execution/program_executor.h>
+#include <shelf/models/common/qwen_hybrid/tensor_partition.h>
 #include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
 #include <shelf/models/qwen4/weights/tp_plan.h>
+#include <shelf/quantization/exl3/exl3_mod4.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/program/program.h>
 #include <shelf/runtime/tp/tp_execution.h>
 #include <shelf/weights/tensor_partition.h>
 
+#include <array>
 #include <cstdio>
 #include <string>
 
@@ -338,12 +341,210 @@ void test_graph_key_distinguishes_flags_and_generations() {
     check(!(a == b), "ep_buffer_generation invalidates stale graph key");
 }
 
+void test_tp4_moe_workspace_alias() {
+    alignas(16) std::array<uint16_t, 256> workspace{};
+    std::array<float, 2> weights{};
+    std::array<int32_t, 2> slots{};
+    shelf::runtime::TpSumTarget target{};
+    target.rows = 2;
+    target.row_stride = target.feature_count = 8;
+    target.ptr = workspace.data() + 128;
+    auto& m = target.moe_combine;
+    m.active = m.include_experts = true;
+    m.top_k = 1;
+    m.sel_weight = weights.data();
+    m.slot_row_of = slots.data();
+    m.expert_rows = 16;
+    m.expert_row_stride = 8;
+    m.expert_output = workspace.data();
+    check(shelf::runtime::tp4_oneshot_target_eligible(target), "separate expert and output planes");
+    target.ptr = workspace.data() + 120;
+    check(!shelf::runtime::tp4_oneshot_target_eligible(target), "another row still reads expert output");
+    target.rows = 1;
+    check(shelf::runtime::tp4_oneshot_target_eligible(target), "single block stages all expert inputs");
+}
+
+void test_tp4_kv_replication_mod4_and_schedule() {
+    namespace exl3 = shelf::quantization::exl3;
+    check(exl3::exl3_mod4_needed(640u, 4u), "640 intermediate requires Mod-4 under TP4");
+    check(!exl3::exl3_mod4_needed(512u, 4u), "512 intermediate is even under TP4");
+    check(exl3::exl3_mod4_max_local_width(640u) == 256u, "640 Mod-4 max local width is 256");
+
+    std::array<std::uint32_t, 4> packed_col{};
+    for (std::uint32_t r = 0u; r < 4u; ++r) {
+        packed_col[r] = exl3::exl3_mod4_pack_for_width(exl3::kExl3Mod4AxisColN, r, 640u);
+        check(exl3::exl3_mod4_total_blocks(512u, packed_col[r]) == 640u,
+              "512 experts with 5 blocks each pack into 640 blocks per rank");
+    }
+    bool coverage_ok = true;
+    bool offset_ok = true;
+    for (std::uint32_t e = 0u; e < 512u; ++e) {
+        std::uint32_t mask = 0u;
+        for (std::uint32_t r = 0u; r < 4u; ++r) {
+            const std::uint32_t cnt = exl3::exl3_mod4_expert_blocks(e, packed_col[r]);
+            const std::uint32_t off = exl3::exl3_mod4_global_block_offset(e, packed_col[r]);
+            for (std::uint32_t b = 0u; b < cnt; ++b) {
+                const std::uint32_t bit = 1u << (off + b);
+                if ((mask & bit) != 0u) coverage_ok = false;
+                mask |= bit;
+            }
+            if (e + 1u < 512u) {
+                const std::uint32_t cur_p = exl3::exl3_mod4_block_offset(e, packed_col[r]);
+                const std::uint32_t nxt_p = exl3::exl3_mod4_block_offset(e + 1u, packed_col[r]);
+                if (cur_p + cnt != nxt_p) offset_ok = false;
+            }
+        }
+        if (mask != 0x1Fu) coverage_ok = false;
+    }
+    check(coverage_ok, "Mod-4 global blocks partition 0..4 disjointly for all 512 experts");
+    check(offset_ok, "Mod-4 packed block offsets are strictly contiguous across experts");
+
+    auto cfg = make_flashnext_like_config();
+    cfg.hidden_size = 256u;
+    cfg.num_hidden_layers = 8u;
+    cfg.layer_types = {0, 0, 0, 1, 0, 0, 0, 1};
+    cfg.linear_num_key_heads = 16u;
+    cfg.linear_num_value_heads = 48u;
+    cfg.linear_key_head_dim = 128u;
+    cfg.linear_value_head_dim = 128u;
+    cfg.num_attention_heads = 24u;
+    cfg.num_key_value_heads = 2u;
+    cfg.attention_head_dim = 256u;
+    cfg.ffn.num_experts = 16u;
+    cfg.ffn.moe_intermediate_size = 640u;
+    cfg.ffn.shared_expert_intermediate_size = 640u;
+
+    std::array<std::uint32_t, 4> shared_total_cols{0u, 0u, 0u, 0u};
+    for (std::uint32_t rank = 0u; rank < 4u; ++rank) {
+        shelf::qwen4::Qwen4TpPlanRequest req;
+        req.tp_size = 4u;
+        req.tp_rank = rank;
+        req.backbone_tp_size = 4u;
+        req.backbone_tp_rank = rank;
+        req.lm_head_tp_size = 4u;
+        req.lm_head_tp_rank = rank;
+        req.shard_lm_head = true;
+        req.shard_shared_expert = true;
+        auto plan = shelf::qwen4::build_qwen4_tp_plan(cfg, req);
+        check(plan.ok(), "TP4 FlashNext-like plan builds with KV replication");
+        if (!plan.ok()) continue;
+        check(shelf::weights::validate_tensor_partition_plan(plan.value()).ok(),
+              "TP4 plan validates");
+        const auto& k_desc = plan.value().tensors.at("model.language_model.layers.3.self_attn.k_proj.weight");
+        const std::uint64_t expected_kv_off = (rank / 2u) * 256u;
+        check(k_desc.ranges.size() == 1u && k_desc.ranges[0].global_offset == expected_kv_off &&
+                  k_desc.ranges[0].extent == 256u,
+              "TP4 replicates 2 KV heads across pairs of ranks");
+        for (std::uint32_t li = 0u; li < cfg.num_hidden_layers; ++li) {
+            const std::string key =
+                "model.language_model.layers." + std::to_string(li) + ".mlp.shared_expert.gate_proj.weight";
+            const auto& sd = plan.value().tensors.at(key);
+            shared_total_cols[rank] += static_cast<std::uint32_t>(sd.ranges[0].extent);
+        }
+    }
+    check(shared_total_cols[0] == 1280u && shared_total_cols[1] == 1280u &&
+              shared_total_cols[2] == 1280u && shared_total_cols[3] == 1280u,
+          "TP4 rotated shared_expert slices balance total columns across all 4 ranks");
+
+    auto small = make_flashnext_like_config();
+    small.num_attention_heads = 4u;
+    small.num_key_value_heads = 2u;
+    small.linear_num_key_heads = 4u;
+    small.linear_num_value_heads = 4u;
+    small.ffn.num_experts = 8u;
+    small.ffn.moe_intermediate_size = 640u;
+    small.ffn.shared_expert_intermediate_size = 640u;
+
+    auto w = make_rank_weights(small, 4u, 1u, 0u, 4u, 0u);
+    for (std::size_t li = 0u; li < small.num_hidden_layers; ++li) {
+        if (!w.layers[li].attention.is_gdn) {
+            w.layers[li].attention.k_proj = mat(static_cast<std::uint32_t>(small.attention_head_dim),
+                                                static_cast<std::uint32_t>(small.hidden_size));
+            w.layers[li].attention.v_proj = mat(static_cast<std::uint32_t>(small.attention_head_dim),
+                                                static_cast<std::uint32_t>(small.hidden_size));
+        }
+        std::uint64_t sh_off = 0u;
+        std::uint64_t sh_ext = 0u;
+        shelf::qwen4::qwen4_shared_expert_slice(
+            small.ffn.shared_expert_intermediate_size, 4u, 0u, li, sh_off, sh_ext);
+        const std::uint32_t h = static_cast<std::uint32_t>(small.hidden_size);
+        shelf::weights::TensorPartitionDesc sp{};
+        sp.axis = 0;
+        sp.index = 0u;
+        sp.count = 4u;
+        sp.global_shape = {static_cast<std::int64_t>(small.ffn.shared_expert_intermediate_size),
+                           static_cast<std::int64_t>(h)};
+        sp.ranges = {{sh_off, sh_ext}};
+        w.ffn[li].shared_gate_proj = mat(static_cast<std::uint32_t>(sh_ext), h);
+        w.ffn[li].shared_gate_proj.partition = sp;
+        w.ffn[li].shared_up_proj = mat(static_cast<std::uint32_t>(sh_ext), h);
+        w.ffn[li].shared_up_proj.partition = sp;
+        w.ffn[li].shared_down_proj = mat(h, static_cast<std::uint32_t>(sh_ext));
+        const std::uint32_t max_w = exl3::exl3_mod4_max_local_width(640u);
+        w.ffn[li].gate_experts = ex_mat(max_w, h, 8u);
+        w.ffn[li].gate_experts.exl3_mod4_packed =
+            exl3::exl3_mod4_pack_for_width(exl3::kExl3Mod4AxisColN, 0u, 640u);
+        w.ffn[li].up_experts = ex_mat(max_w, h, 8u);
+        w.ffn[li].up_experts.exl3_mod4_packed =
+            exl3::exl3_mod4_pack_for_width(exl3::kExl3Mod4AxisColN, 0u, 640u);
+        w.ffn[li].down_experts = ex_mat(h, max_w, 8u);
+        w.ffn[li].down_experts.exl3_mod4_packed =
+            exl3::exl3_mod4_pack_for_width(exl3::kExl3Mod4AxisRowK, 0u, 640u);
+        w.ffn[li].gate_experts_host = host_empty(max_w, h);
+        w.ffn[li].up_experts_host = host_empty(max_w, h);
+        w.ffn[li].down_experts_host = host_empty(h, max_w);
+    }
+    shelf::qwen4::Qwen4LowerOptions opts;
+    opts.max_context_tokens = 64u;
+    opts.tp_size = 4u;
+    opts.tp_rank = 0u;
+    opts.ep_size = 1u;
+    opts.ep_rank = 0u;
+    opts.ep_enabled = false;
+    opts.expert_tp_size = 4u;
+    opts.expert_tp_rank = 0u;
+    opts.lm_head_tp_size = 4u;
+    opts.lm_head_tp_rank = 0u;
+    opts.lm_head_ep_scope = false;
+    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(small, w, opts);
+    if (!lowered.ok()) std::printf("  tp4 lower err: %s\n", lowered.status().message().c_str());
+    check(lowered.ok(), "TP4 Mod-4 lowering succeeds");
+    if (lowered.ok()) {
+        const auto& g = lowered.value().graph;
+        check(rt::validate_primitive_graph(g).ok(), "TP4 Mod-4 graph validates");
+        rt::WeightTableView wview{lowered.value().weights.data(), lowered.value().weights.size()};
+        rt::ProgramBuildOptions bopts{};
+        bopts.max_output_rows = 4u;
+        auto prog = rt::build_program(g, wview, rt::RowBucket::R16, rt::ExecutionClass::DECODE, bopts);
+        check(prog.ok(), "TP4 Mod-4 decode program builds");
+        if (prog.ok()) {
+            auto sched = rt::build_tp_execution_schedule(g, prog.value(), 4u, 1u, false);
+            check(sched.ok(), "TP4 Mod-4 tp schedule builds");
+            if (sched.ok()) {
+                std::uint32_t moe_oneshot_segs = 0u;
+                std::uint32_t moe_sigmoid_segs = 0u;
+                for (const auto& seg : sched.value().segments) {
+                    if (seg.producer_moe_combine_dispatch != UINT32_MAX) {
+                        ++moe_oneshot_segs;
+                        check(!seg.ep_scope, "TP4 MoE combine uses tp_scope");
+                        if (seg.producer_moe_sigmoid_dispatch != UINT32_MAX) ++moe_sigmoid_segs;
+                    }
+                }
+                check(moe_oneshot_segs == 4u && moe_sigmoid_segs == 4u,
+                      "TP4 schedule detects producer MOE_COMBINE and SIGMOID on all 4 layers");
+            }
+        }
+    }
+}
+
 }
 
 int main() {
     test_tp_plan_lm_head_4way_and_backbone_tp2();
     test_shared_expert_owner_and_schedule();
     test_graph_key_distinguishes_flags_and_generations();
+    test_tp4_moe_workspace_alias();
+    test_tp4_kv_replication_mod4_and_schedule();
     std::printf("%s (%d passed, %d failed)\n", g_failed == 0 ? "PASS" : "FAIL",
                 g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

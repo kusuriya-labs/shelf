@@ -28,6 +28,10 @@ constexpr GdnConvRule kRules[] = {
     // Qwen3.6-35B-A3B MoE at tp_size 2: local conv features (Q and K each halved, V halved).
     { ::shelf::runtime::ValueDType::BF16, ::shelf::runtime::ValueDType::F32,
       4096u, 3u, 1u, kMeasuredMaxRows, kMeasuredMaxRequests, kMeasuredMaxRows },
+    { ::shelf::runtime::ValueDType::BF16, ::shelf::runtime::ValueDType::F32,
+      2560u, 3u, 1u, kMeasuredMaxRows, kMeasuredMaxRequests, kMeasuredMaxRows },
+    { ::shelf::runtime::ValueDType::BF16, ::shelf::runtime::ValueDType::F32,
+      2048u, 3u, 1u, kMeasuredMaxRows, kMeasuredMaxRequests, kMeasuredMaxRows },
 };
 
 }  // namespace

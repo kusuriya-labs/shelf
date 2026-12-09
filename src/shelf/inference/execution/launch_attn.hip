@@ -160,7 +160,8 @@ Result<OptimizedLaunchResult> try_launch_attn_q(
         a.value() != PhysicalResolveStatus::Applicable || b.value() != PhysicalResolveStatus::Applicable ||
         c.value() != PhysicalResolveStatus::Applicable ||
         split.profile != ElementwiseProfile::SplitBf16InterleavedHeads ||
-        (q_features != 3072u && q_features != 4096u && q_features != 6144u) ||
+        (q_features != 1536u && q_features != 2048u && q_features != 3072u &&
+         q_features != 4096u && q_features != 6144u) ||
         split.aux != 256 || norm.variant != PhysicalRmsNormVariant::Bf16F32PgOnePlus ||
         norm.group_size != 256 || norm.features != q_features || norm.workgroup != 64 ||
         rope.variant != PhysicalRopeVariant::F32Bf16Pair || rope.head_dim != 256 ||

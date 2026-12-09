@@ -26,15 +26,15 @@ matrix 軸（gate/up は N、down は K）を分割する。TP と EP の積が 
 embedding は先頭、final mixer と lm_head は末尾の stage が持つ。stage 間では
 HyperConnection の stream 全体（`hc_count * hidden_size`）を bf16 で受け渡す。
 routed expert は EP で expert ID を分割し、TP が各 expert の matrix 軸を分割する。
-backbone は TP で分割する。shared expert の重みは複製し、計算を担当する rank は EP と TP の構成に応じて決まる。EP=1 では全 expert を複製して TP で matrix を分ける。
+backbone は TP で分割する。shared expert の分割と担当ランクは EP と TP の構成に応じて決まる。EP=1 では全 expert を複製して TP で matrix を分ける。
 PP stage 内の EP / TP 展開は実装済みで、TP reduce の後に EP reduce を行う。
 
 ## 2. 重みの形式とロード
 
 | 領域 | checkpoint の形式 | rank の持ち方 |
 | --- | --- | --- |
-| routed expert | EXL3 INT8 / MXFP4 | expert ID を EP rank に分割し、各 expert の matrix を TP rank に分割した rank-3 `MatrixWeight` |
-| shared expert | EXL3 / MXFP4 | 全 rank に複製（matrix 分割しない） |
+| routed expert | EXL3 INT8 / MXFP4 | expert ID を EP rank に分割し、各 expert の matrix を TP rank に分割した rank-3 `MatrixWeight`（EXL3 で `moe_intermediate_size / 128` が `tp_size=4` で割り切れない場合は 128 要素ブロックを `expert_id % 4` 回転の Mod-4 分割で配置） |
+| shared expert | EXL3 / MXFP4 | EP=4 / TP=1 では層ごとの担当ランクが計算。EP=1 / TP>1 で各ランクに 128 要素以上をブロック単位で配分できる場合は行列を分割 |
 | attention / GDN | EXL3 / MXFP4 / FP8 | TP rank の local head / feature 幅に分割 |
 | PLE table（FP8 shard checkpoint） | FP8 E4M3 per-tensor + BF16 `[1]` | CPU RAM に 1 個を共有 |
 | PLE table（Ngram4 / Ngram5） | bundle root の `ngram_manifest.json`（`format: "ngram-q"`）と対応 safetensors shard | CPU RAM に 1 個を共有 |
@@ -44,23 +44,20 @@ PP stage 内の EP / TP 展開は実装済みで、TP reduce の後に EP reduce
 
 - routed expert は `preshuffle_mxfp4_native` で 16 出力 x 32 K の 256 バイト block に
   repack する。E8M0 scale は row-major、row reference は行ごとの最大 E8M0 byte。
-- Qwen4Exp は TP=1 / 2 / 4 を受け付けるが、routed expert の matrix 分割は
-  量子化形式の alignment 条件を満たす必要がある。EXL3 INT8 は local の N と K が
-  128 の倍数でなければならない。`moe_intermediate_size / (128 * tp_size)` が
-  整数でない checkpoint は load 時に `unsupported` になる。
-  `Qwen3.8-Flash-Next-EXL3-INT8-3.05bpw`（intermediate 640）は TP=2 でこの条件を
-  満たさない。TP=1 は単一 GPU 構成で、`shelf-bench tg` と同じ配置を使う。
+- Qwen4Exp は TP=1 / 2 / 4 を受け付ける。routed expert の matrix 分割は
+  量子化形式の alignment 条件を満たす必要がある。EXL3 INT8 は各ブロックの N と K が
+  128 の倍数である必要があり、均等分割できない場合でも `tp_size == 4` かつ
+  `moe_intermediate_size >= 512`、`moe_intermediate_size % 128 == 0`（例: `intermediate = 640 = 5 × 128`）のときは
+  `expert_id % 4` 回転の Mod-4 128 要素ブロック分割（各エキスパートを `2+1+1+1` ブロックに分配し、
+  全エキスパート平均で全ランク均一容量とする）でロード時シャーディングする。
+  `tp_size == 2` では均等 128 倍数分割が必要で、`intermediate = 640` は `unsupported` になる。
+  TP=1・EP=1・PP=1 では全層を単一 GPU に配置する。
 - lm_head は load 時に BF16 から INT8 W32 へオンライン量子化する
   （`--lm-head-int8 0` / `SHELF_LM_HEAD_INT8=0` で無効化）。量子化すると
   vocab-parallel head は `Int8W32`、DFlash2 の sharded proposal も `Int8W32` 経路で
   動く。無効にすると BF16 のままになり、DFlash2 の sharded proposal は
   BF16 用の exact-rows GEMM 経路を使う。
-- `--serve-stdio --mtp` で TP を使うときは、MTP block を全 rank に load し、attention と
-  routed experts を TP 軸で分割する。drafter は target の語彙分割 lm_head を共用し、
-  draft の greedy は logits の TP combine で全語彙を得る。単発生成の TP は rank0 が
-  MTP block 全体を持つ。EP の axes overlap（backbone を EP 軸で分割する構成）でも
-  backbone の TP 軸が EP グループになるため、同じく全 rank が MTP block の shard を
-  持つ。
+- TP=4 の MTP は単発生成・serve ともに各ランクがドラフト層を分担する。語彙分割時の候補選択とランク間の argmax は [MTP](mtp.md) を参照。
 - MTP に wide residual を渡す executor は `normed_token_hidden_width` を
   `hc_count * hidden_size` にする。Qwen4Exp の pre-mixer residual は hidden より広く、
   既定値のままにすると出力 buffer が不足する。
@@ -142,8 +139,18 @@ EP 軸だけで分割し、backbone / shared expert は EP group の TP reduce �
   EP group で 1 回だけ reduce して直後の `HYPER_APPLY` と融合する。
 - `ep_size == 4 && expert_tp_size == 1` では `shared_expert` を層ごとに単一オーナー
   （trunk は `layer_idx % ep_size == ep_rank`、MTP は `ep_rank == 0`）のみが計算し、
-  非オーナーは `shared_expert` の 6 dispatch を完全に省略する。それ以外の構成では
-  backbone TP rank 0 だけが寄与する。
+  非オーナーは `shared_expert` の 6 dispatch を完全に省略する。
+- `tp_size == 4 && ep_size == 1`（TP=4 バックボーン＋TP=4/Mod-4 MoE）では、
+  `num_key_value_heads < tp_size`（例: `num_key_value_heads = 2`）の QSA 層で各 KV ヘッドを
+  `tp_size / num_key_value_heads` ランクずつ複製し、各ランクがローカル Q ヘッド（6 ヘッド）と
+  対応 KV ヘッド（1 ヘッド）を並列計算する。routed expert と shared expert はともに
+  128 要素ブロック単位で列分割し、各ランクが部分和を `MoeCombineNode`（`tp_combine = 1`）で
+  合流させる。全方向 P2P が有効な 4 GPU デコード（`SHELF_TP_ONESHOT=1`、既定）では、
+  `moe_combine + shared_gate (+ sigmoid) + 4-rank P2P one-shot AllReduce + hyper_apply [+ rms_norm]`
+  を単一カーネルへ融合して実行する。長文脈や少数要求のデコードでは TP=4、
+  事前充填や高並列時の合計スループットを優先する場合は EP=4・Backbone TP=2 が選択肢となる。
+  条件ごとの比較は [性能測定](../perf/current.md) に記載する。
+- 共有行列を分割せず、EP の層別担当も使わない構成では、backbone の TP rank 0 が共有エキスパートを計算する。
 - EP=4・expert TP=1 の語彙分割では、backbone の並列度にかかわらず、各 rank が `lm_head` の語彙行を 1/4 ずつ持つ。
   共有埋め込みを使わず、語彙数を 4 等分できることが前提となる。EXL3 はさらにローカル語彙数が 128 の倍数、
   EXL3 と INT8 W32 は入力幅が 128 の倍数でパディングがない場合に分割する。条件を満たさないヘッドは複製する。

@@ -103,15 +103,15 @@ ContinuousBatcher (global, 1 個)
 
 ### matrix axis（TP）
 
-`TensorPartitionPlan` が backbone と（qwen35moe の）shared expert の matrix axis を
+`TensorPartitionPlan` が backbone と、分割対象となる shared expert の matrix axis を
 分割する。正本は [tensor_partition.md](tensor_partition.md)。
 
 - dense MLP: gate/up は axis 0、down は axis 1
-- full attention: q/k/v は axis 0、o は axis 1。GQA は q head と KV head の両方を割る
+- full attention: q/k/v は axis 0、o は axis 1。GQA は q head と KV head の両方を割る。`num_key_value_heads < tp_size` かつ `tp_size % num_key_value_heads == 0` の構成（qwen4exp TP=4 等）では各 KV head を複数ランクへ複製する
 - GDN: in_proj / conv は axis 0、out_proj は axis 1。recurrent state は rank-local
-- routed expert: gate/up は N 軸（axis 0）、down は K 軸（axis 1）
+- routed expert: gate/up は N 軸（axis 0）、down は K 軸（axis 1）。EXL3 TP=4 で `moe_intermediate_size / 128` が 4 で割り切れない場合は `expert_id % 4` 回転の Mod-4 128 要素ブロック分割を使う
 - qwen35moe の shared expert: gate/up は axis 0、down は axis 1
-- qwen4exp の shared expert: replicated（matrix 分割しない）
+- qwen4exp の shared expert: EP=4 / TP=1 では複製。EP=1 / TP>1 で 128 要素ブロックを各ランクに配分できる場合は行列を分割
 - lm_head: dense は vocab-parallel。qwen35moe は replicated。qwen4exp は
   checkpoint の量子化形式が許す場合に vocab-parallel
 - embedding / norm / router / `shared_expert_gate` は replicated
@@ -134,8 +134,9 @@ build_moe_expert_group_plan(config, layer, ep_size, ep_rank, tp_size, tp_rank);
 `num_experts` が `ep_size` で割り切れない場合は `unsupported`。router は全 rank が
 同じ logits と同じ top-k を持ち、所有範囲外の選択を `kMoeSlotNotOwned` にする。
 MXFP4 / EXL3 の expert を TP 分割するときは、各 rank の N / K が量子化形式の
-alignment を満たす必要がある。EXL3 INT8 は N と K の双方が 128 の倍数である
-必要があり、`moe_intermediate_size / (128 * tp_size)` が整数でない構成は
+alignment を満たす必要がある。EXL3 INT8 は各ブロックの N と K が 128 の倍数である必要があり、`tp_size == 4` かつ
+128 要素のブロックが 4 個以上あり、その個数が 4 で割り切れない場合は `expert_id % 4` 回転の Mod-4 128 要素ブロック分割で
+ロード時シャーディングする。それ以外で `moe_intermediate_size / (128 * tp_size)` が整数でない構成は
 load 時に `unsupported` になる。
 
 ## 4. Collectives
@@ -159,7 +160,7 @@ routed expert partial
   両方を含む 1 個の MoE combine に `ep_combine` を付け、EP group で 1 回だけ reduce
   する。これにより routed 用と shared 用の 2 barrier を 1 barrier に畳む。
 - qwen4exp で routed expert の行列を分割しない EP=4 構成では、各層の shared expert を
-  その層の担当 EP rank が加算する。従来の EP=2 構成と行列を TP 分割する構成では backbone の TP rank 0 が担当する。
+  その層の担当 EP rank が加算する。EP=1 で共有行列を列分割する構成では、全 TP rank が部分和を計算して合算する。
 - reduction は f32 で累積し、最後に 1 回だけ bf16 へ丸める。
   peer 経路と host 経路は同じ contract を持つ。
 - `HipPeerTpTransport` は peer write ベースの対称 push reduce。
@@ -175,6 +176,17 @@ routed expert partial
 - `TpCombineFusion::HyperApplyRmsNorm` は、`HYPER_APPLY` 直後の BF16 `RMS_NORM`（`ONE_PLUS`、特徴ごとの重み）を融合する。
   単独 RMSNorm と同じブロック幅と 4 要素単位の二乗和縮約を使う。幅 4,096 以下で整列条件を満たす場合は適用結果をレジスタに保持し、
   その他の幅や非整列のビューには単独 RMSNorm と共通の行演算を使う。正規化結果を別領域に書けない場合は正規化を独立して実行する。
+- 全方向 P2P が検証された 4 rank 構成の低バッチ BF16 通信（`rows <= 16`、`SHELF_TP_ONESHOT=1` 既定）では、
+  細粒度デバイスメモリ上のリングバッファとステップ信号を使う単一カーネルのワンショット AllReduce
+  （`tp4_oneshot_ar_bf16_kernel`）を eager 経路および連続 HIP Graph 内の双方で選択する。
+  複数行で出力が未読の MoE 入力と重なる場合は先に通常の combine を実行する。
+  MoE 末尾の `MOE_COMBINE`（および inline `SIGMOID` 付き `shared_gate`）が直前にある場合は、
+  `moe_combine + shared_gate + 4-rank P2P AllReduce + hyper_apply [+ rms_norm]` を 1 カーネルで実行し、
+  通信境界ごとのカーネル起動とデバイスメモリへの往復を減らす。
+  各行は独立した 32 bit の通番を持ち、下位 2 bit で 4 個の受信スロットを選ぶ。
+  各ランクが同じ順序で同じ行を処理し、全ピアの当該通番を受信してから次へ進む。
+  送信側はデータのストアをシステムスコープで完了させてからフラグを公開し、受信側は同じスコープで取得する。
+  中断フラグを確保できない場合や、初期検査でスロットを再利用して書き込みを確認できない場合は既存の集団通信を使う。
 - RCCL は必須 dependency にしていない。all-to-all は未実装。
 
 R9700 では kernel からの peer load が壊れるため、transport は peer store のみで
@@ -299,17 +311,16 @@ plane の row reference が一致しない。MXFP4 の drift は FP8 と同じ�
 | --- | --- | --- | --- |
 | Qwen3.8-27B dense（MXFP4 / EXL3 / FP8） | 2 | — | 2 |
 | Qwen3.8-27B QSA | 2 | — | 2 |
-| Qwen3.8-Flash-Next（qwen4_exp MoE） | 2 | 2 / 4 | 2 |
+| Qwen3.8-Flash-Next（qwen4_exp MoE） | 2 | 2 / 4 | 2 / 4 |
 | Qwen3.8-Flash-Next-DFlash2 drafter | — | — | 1 |
 | Qwen4-35B-A3B（qwen4_moe EXL3） | — | — | 2 |
 
 - EP は routed expert を持つ model だけに意味がある。dense は EP で分割せず、
   EP グループごとに同じ計算を複製する（高速化しない）。
-- Qwen4Exp の TP=4 は KV head 数などの local geometry 条件で起動時に拒否される。
-- EXL3 INT8 の routed expert は N と K が 128 の倍数でなければならない。
-  `moe_intermediate_size / (128 * tp_size)` が整数でない TP は load 時に
-  `unsupported` になる。Qwen3.8-Flash-Next-EXL3-INT8-3.05bpw（intermediate 640）は
-  TP=2 でこの条件を満たさない。
+- Qwen4Exp の EXL3 TP=4 は KV ヘッド複製と Mod-4 128 要素ブロック分割（`moe_intermediate_size % 128 == 0`）により、`intermediate = 640` / `num_key_value_heads = 2` の checkpoint をそのままロード時シャーディングで実行できる。
+- EXL3 INT8 の routed expert の TP=2 分割は local の N と K が 128 の倍数である必要があり、
+  `moe_intermediate_size / (128 * tp_size)` が整数でない TP=2 は load 時に
+  `unsupported` になる。
 - qwen35moe の MXFP4 routed expert も local の K が native group alignment（128）を
   満たす必要がある。
 - `--tensor-parallel 1|2|4` は CLI で受け付ける。実際に起動できるかは model の

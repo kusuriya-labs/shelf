@@ -1,5 +1,6 @@
 #include <shelf/kernels/fused/exl3/decode.h>
 #include <shelf/kernels/fused/exl3/grouped.h>
+#include <shelf/quantization/exl3/exl3_mod4.h>
 #include <algorithm>
 #include <cstdlib>
 
@@ -83,12 +84,22 @@ hipError_t launch_gemm_exl3_int8_grouped(const Exl3GroupedArgs& args,
     dense.trellis_batch_stride = args.trellis_batch_stride;
     dense.suh_batch_stride = args.suh_batch_stride;
     dense.svh_batch_stride = args.svh_batch_stride;
+    dense.exl3_mod4_packed = args.exl3_mod4_packed;
 
+    const bool mod4_col =
+        ::shelf::quantization::exl3::exl3_mod4_axis(dense.exl3_mod4_packed) ==
+        ::shelf::quantization::exl3::kExl3Mod4AxisColN;
     const bool use_wide_prerot =
         dense.pre_rotated_codes != nullptr && dense.groups >= 4u && dense.n_tiles == 0u;
-    const uint32_t n_tiles = dense.n_tiles != 0u ? dense.n_tiles :
-        (use_wide_prerot || dense.rows < 4u || dense.out_features % (kOutBlockBase * 2u) != 0u ||
-         dense.out_features < kOutBlockBase * 8u ? 1u : 2u);
+    const uint32_t n_tiles = mod4_col
+        ? 1u
+        : (dense.n_tiles != 0u
+               ? dense.n_tiles
+               : (use_wide_prerot || dense.rows < 4u ||
+                          dense.out_features % (kOutBlockBase * 2u) != 0u ||
+                          dense.out_features < kOutBlockBase * 8u
+                      ? 1u
+                      : 2u));
     if (n_tiles > 2u || (args.out_features % (kOutBlockBase * n_tiles)) != 0u) return hipErrorInvalidValue;
     return launch_exl3_mul24_grouped(dense, n_tiles,
                                      args.out_features / (kOutBlockBase * n_tiles),

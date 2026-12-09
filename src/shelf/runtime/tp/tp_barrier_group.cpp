@@ -163,6 +163,7 @@ Status TpBarrierGroup::arrive(int rank, const TpSumTarget& target, hipStream_t s
             st = transport_->sum_hidden(invocation);
         }
         if (!st.ok()) {
+            transport_->abort_graph_waits();
             aborted_ = true;
             abort_status_ = st;
             arrived_ = 0;
@@ -226,6 +227,7 @@ Status TpBarrierGroup::argmax_reduce(int rank, const TpArgmaxInvocation& invocat
         for (int r = 0; st.ok() && r < rank_count_; ++r)
             st = transport_->finish_argmax(r, argmax_invocations_[r]);
         if (!st.ok()) {
+            transport_->abort_graph_waits();
             aborted_ = true;
             abort_status_ = st;
             arrived_ = 0;
@@ -254,6 +256,10 @@ Status TpBarrierGroup::reserve(std::size_t bytes) {
 
 bool TpBarrierGroup::supports_combine_fusion() const noexcept {
     return transport_ != nullptr && transport_->supports_combine_fusion();
+}
+
+bool TpBarrierGroup::supports_fused_moe_oneshot() const noexcept {
+    return transport_ != nullptr && transport_->supports_fused_moe_oneshot();
 }
 
 Status TpBarrierGroup::peer_write_target(int rank, std::size_t bytes, void*& peer_out) {

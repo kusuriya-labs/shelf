@@ -14,6 +14,7 @@
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/quantization/bundle/quantized_model_reader.h>
+#include <shelf/quantization/exl3/exl3_mod4.h>
 #include <shelf/quantization/weight_format.h>
 #include <shelf/weights/tensor_partition.h>
 #include <shelf/weights/weight_loader.h>
@@ -140,6 +141,7 @@ Result<TensorPartitionPlan> build_tp_plan(const Qwen4TextConfig& config,
     request.lm_head_tp_rank = lm_head_tp_rank;
     request.shard_lm_head = shard_lm_head;
     request.shard_mtp = shard_mtp;
+    request.shard_shared_expert = (tp_size > 1u && ep_size == 1u);
     return build_qwen4_tp_plan(config, request);
 }
 
@@ -167,13 +169,17 @@ Result<MatrixWeight> load_expert_matrix(const qqb::QuantizedModelReader& reader,
     }
     const bool split_k = std::strcmp(projection, "down_proj") == 0;
     const std::uint32_t split = split_k ? k : n;
-    if (tp_size > 1u && (split == 0u || (split % tp_size) != 0u)) {
+    const bool use_mod4 = shelf::quantization::exl3::exl3_mod4_needed(split, tp_size);
+    if (tp_size > 1u && !use_mod4 && (split == 0u || (split % tp_size) != 0u)) {
         return Status::unsupported(
             "Qwen4Exp expert TP requires split dimension divisible by tp_size",
             __FILE__, __LINE__);
     }
-    const std::uint32_t local_n = (tp_size > 1u && !split_k) ? (n / tp_size) : n;
-    const std::uint32_t local_k = (tp_size > 1u && split_k) ? (k / tp_size) : k;
+    const std::uint32_t local_split = use_mod4
+        ? shelf::quantization::exl3::exl3_mod4_max_local_width(split)
+        : (tp_size > 1u ? (split / tp_size) : split);
+    const std::uint32_t local_n = (tp_size > 1u && !split_k) ? local_split : n;
+    const std::uint32_t local_k = (tp_size > 1u && split_k) ? local_split : k;
 
     host_plane = MatrixWeight{};
     host_plane.experts = 0u;
@@ -200,6 +206,7 @@ Result<MatrixWeight> load_expert_matrix(const qqb::QuantizedModelReader& reader,
                                     : shelf::weights::PartitionAxis::ColParallel;
         req.tp_shard.rank = tp_rank;
         req.tp_shard.world_size = tp_size;
+        req.tp_shard.exl3_mod4 = use_mod4;
     }
     if (hybrid) {
         req.vram_policy.repack_cpu_moe_nmajor = true;
@@ -636,6 +643,51 @@ Status expect_experts(const MatrixWeight& w, const MatrixWeight& host,
             __FILE__, __LINE__);
     }
     const std::uint32_t words = 16u * w.exl3_ka + (w.exl3_half ? 8u : 0u);
+    if (w.exl3_mod4_packed != 0u) {
+        using namespace shelf::quantization::exl3;
+        const std::uint32_t axis = exl3_mod4_axis(w.exl3_mod4_packed);
+        const bool split_k = axis == kExl3Mod4AxisRowK;
+        if ((axis != kExl3Mod4AxisColN && axis != kExl3Mod4AxisRowK) || mixed ||
+            host.experts != 0u) {
+            return Status::invalid_argument(
+                (std::string("Qwen4Exp Mod-4 expert plane configuration invalid: ") + what).c_str(),
+                __FILE__, __LINE__);
+        }
+        const std::uint32_t total_blocks =
+            exl3_mod4_total_blocks(w.experts, w.exl3_mod4_packed);
+        const std::uint32_t fixed_dim = split_k ? rows : cols;
+        const std::uint64_t unit_trellis =
+            static_cast<std::uint64_t>(fixed_dim / 16u) *
+            (kExl3Mod4BlockElements / 16u) * words * 2u;
+        const std::uint64_t want_suh_stride =
+            split_k ? (2ull * kExl3Mod4BlockElements) : (static_cast<std::uint64_t>(cols) * 2u);
+        const std::uint64_t want_svh_stride =
+            split_k ? (static_cast<std::uint64_t>(rows) * 2u) : (2ull * kExl3Mod4BlockElements);
+        if (w.codes_batch_stride_bytes != unit_trellis ||
+            w.exl3_suh_batch_stride_bytes != want_suh_stride ||
+            w.exl3_svh_batch_stride_bytes != want_svh_stride) {
+            return Status::invalid_argument(
+                (std::string("Qwen4Exp Mod-4 expert plane stride mismatch: ") + what).c_str(),
+                __FILE__, __LINE__);
+        }
+        const std::size_t want_suh_d0 = split_k ? total_blocks : w.experts;
+        const std::size_t want_suh_d1 = split_k ? kExl3Mod4BlockElements : cols;
+        const std::size_t want_svh_d0 = split_k ? w.experts : total_blocks;
+        const std::size_t want_svh_d1 = split_k ? rows : kExl3Mod4BlockElements;
+        if (w.codes.ndim() != 2u || w.codes.dim(0) != total_blocks ||
+            w.codes.dim(1) != unit_trellis ||
+            w.exl3_suh.ndim() != 2u || w.exl3_suh.dim(0) != want_suh_d0 ||
+            w.exl3_suh.dim(1) != want_suh_d1 ||
+            w.exl3_svh.ndim() != 2u || w.exl3_svh.dim(0) != want_svh_d0 ||
+            w.exl3_svh.dim(1) != want_svh_d1 ||
+            w.exl3_marker.ndim() != 2u || w.exl3_marker.dim(0) != w.experts ||
+            w.exl3_marker.dim(1) != 4u) {
+            return Status::invalid_argument(
+                (std::string("Qwen4Exp Mod-4 expert plane tensor shape mismatch: ") + what).c_str(),
+                __FILE__, __LINE__);
+        }
+        return Status::make_ok();
+    }
     const std::uint64_t expected_trellis =
         static_cast<std::uint64_t>(cols / 16u) * (rows / 16u) * words * 2u;
     if (w.codes_batch_stride_bytes != expected_trellis ||
@@ -714,21 +766,25 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
     const std::uint32_t expert_begin = ep_rank * local_experts;
     const std::uint32_t intermediate =
         static_cast<std::uint32_t>(config.ffn.moe_intermediate_size);
-    if ((intermediate % expert_tp_size) != 0u) {
+    const bool mod4_experts =
+        shelf::quantization::exl3::exl3_mod4_needed(intermediate, expert_tp_size);
+    if (!mod4_experts && (intermediate % expert_tp_size) != 0u) {
         return Status::unsupported(
             "Qwen4Exp routed expert intermediate size must divide by expert_tp_size",
             __FILE__, __LINE__);
     }
-    const std::uint32_t local_intermediate = intermediate / expert_tp_size;
+    const std::uint32_t local_intermediate = mod4_experts
+        ? shelf::quantization::exl3::exl3_mod4_max_local_width(intermediate)
+        : (intermediate / expert_tp_size);
     const std::uint32_t shared_intermediate =
         static_cast<std::uint32_t>(config.ffn.shared_expert_intermediate_size);
-    const std::uint32_t local_shared = shared_intermediate;
 
     const std::uint32_t q_heads = static_cast<std::uint32_t>(config.num_attention_heads);
     const std::uint32_t kv_heads = static_cast<std::uint32_t>(config.num_key_value_heads);
     const std::uint32_t head_dim = static_cast<std::uint32_t>(config.attention_head_dim);
     const std::uint32_t local_q_heads = q_heads / tp_size;
-    const std::uint32_t local_kv_heads = kv_heads / tp_size;
+    const std::uint32_t local_kv_heads =
+        (kv_heads >= tp_size) ? (kv_heads / tp_size) : 1u;
     const std::uint32_t local_q_features = local_q_heads * head_dim;
     const std::uint32_t local_kv_features = local_kv_heads * head_dim;
 
@@ -866,6 +922,14 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
         if (!st.ok()) return st;
         st = expect_matrix(ffn.shared_gate, 1u, hidden, "mlp.shared_expert_gate");
         if (!st.ok()) return st;
+        std::uint32_t local_shared = shared_intermediate;
+        if (ffn.shared_gate_proj.partition.has_value()) {
+            std::uint64_t sh_off = 0u;
+            std::uint64_t sh_ext = 0u;
+            qwen4_shared_expert_slice(shared_intermediate, tp_size, tp_rank, layer,
+                                      sh_off, sh_ext);
+            local_shared = static_cast<std::uint32_t>(sh_ext);
+        }
         st = expect_matrix(ffn.shared_gate_proj, local_shared, hidden,
                            "shared_expert.gate_proj");
         if (!st.ok()) return st;

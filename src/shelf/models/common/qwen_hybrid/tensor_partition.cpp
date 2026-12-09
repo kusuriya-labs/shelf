@@ -111,9 +111,18 @@ Result<HybridPartition> build_hybrid_partition(const QwenHybridConfig& config,
                                       "hybrid tp requires num_attention_heads divisible by "
                                       "tp_size");
         if (!st.ok()) return st;
-        st = require_divisible(partition.key_value_heads, tp_size,
-                               "hybrid tp requires num_key_value_heads divisible by tp_size");
-        if (!st.ok()) return st;
+        if ((partition.key_value_heads % tp_size) == 0u) {
+            partition.kv_replication = 1u;
+        } else if (partition.key_value_heads < tp_size &&
+                   (tp_size % partition.key_value_heads) == 0u) {
+            partition.kv_replication =
+                static_cast<std::uint32_t>(tp_size / partition.key_value_heads);
+        } else {
+            return Status::unsupported(
+                "hybrid tp requires num_key_value_heads divisible by tp_size or tp_size divisible by num_key_value_heads",
+                __FILE__, __LINE__);
+        }
+        partition.kv_rank = tp_rank / partition.kv_replication;
     }
     if (partition.has_gdn) {
         Status st = require_divisible(partition.gdn_key_heads, tp_size,
@@ -147,7 +156,8 @@ Result<HybridPartition> build_hybrid_partition(const QwenHybridConfig& config,
     partition.gdn_conv_features = twice_qk + partition.gdn_value_features;
 
     partition.local_query_heads = partition.query_heads / tp_size;
-    partition.local_key_value_heads = partition.key_value_heads / tp_size;
+    partition.local_key_value_heads =
+        (partition.key_value_heads * partition.kv_replication) / tp_size;
     partition.local_gdn_value_heads = partition.gdn_value_heads / tp_size;
     partition.local_gdn_key_heads = partition.gdn_key_heads / tp_size;
     partition.local_query_features = partition.local_query_heads * partition.attention_head_dim;
@@ -216,7 +226,7 @@ Status add_hybrid_layer_partitions(TensorPartitionPlan& plan,
     const uint64_t head_pair = 2 * partition.attention_head_dim;
     const uint64_t q_row_offset =
         static_cast<uint64_t>(partition.tp_rank) * partition.local_query_heads * head_pair;
-    const uint64_t kv_offset = static_cast<uint64_t>(partition.tp_rank) *
+    const uint64_t kv_offset = static_cast<uint64_t>(partition.kv_rank) *
                                partition.local_key_value_features;
     const uint64_t query_offset = static_cast<uint64_t>(partition.tp_rank) *
                                   partition.local_query_features;

@@ -3,6 +3,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/optimized/linear/exl3_family/types.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
+#include <shelf/quantization/exl3/exl3_mod4.h>
 
 #include <hip/hip_runtime.h>
 
@@ -36,12 +37,34 @@ __device__ __forceinline__ bool resolve_group_plan(Exl3GemmArgs& args, uint32_t 
         for (uint32_t gi = group_index; gi < chunk_end; ++gi) rows_here += args.group_rows[gi];
     }
     if (rows_here == 0u) return false;
-    args.trellis = static_cast<const std::uint8_t*>(args.trellis) +
-                   static_cast<std::uint64_t>(expert) * args.trellis_batch_stride;
-    args.suh = static_cast<const std::uint8_t*>(args.suh) +
-               static_cast<std::uint64_t>(expert) * args.suh_batch_stride;
-    args.svh = static_cast<const std::uint8_t*>(args.svh) +
-               static_cast<std::uint64_t>(expert) * args.svh_batch_stride;
+    if (args.exl3_mod4_packed != 0u) {
+        using namespace ::shelf::quantization::exl3;
+        const uint32_t axis = exl3_mod4_axis(args.exl3_mod4_packed);
+        const uint32_t blocks = exl3_mod4_expert_blocks(expert, args.exl3_mod4_packed);
+        const uint32_t boff = exl3_mod4_block_offset(expert, args.exl3_mod4_packed);
+        args.trellis = static_cast<const std::uint8_t*>(args.trellis) +
+                       static_cast<std::uint64_t>(boff) * args.trellis_batch_stride;
+        if (axis == kExl3Mod4AxisRowK) {
+            args.suh = static_cast<const std::uint8_t*>(args.suh) +
+                       static_cast<std::uint64_t>(boff) * args.suh_batch_stride;
+            args.svh = static_cast<const std::uint8_t*>(args.svh) +
+                       static_cast<std::uint64_t>(expert) * args.svh_batch_stride;
+            args.k = blocks * kExl3Mod4BlockElements;
+        } else {
+            args.suh = static_cast<const std::uint8_t*>(args.suh) +
+                       static_cast<std::uint64_t>(expert) * args.suh_batch_stride;
+            args.svh = static_cast<const std::uint8_t*>(args.svh) +
+                       static_cast<std::uint64_t>(boff) * args.svh_batch_stride;
+            args.out_features = blocks * kExl3Mod4BlockElements;
+        }
+    } else {
+        args.trellis = static_cast<const std::uint8_t*>(args.trellis) +
+                       static_cast<std::uint64_t>(expert) * args.trellis_batch_stride;
+        args.suh = static_cast<const std::uint8_t*>(args.suh) +
+                   static_cast<std::uint64_t>(expert) * args.suh_batch_stride;
+        args.svh = static_cast<const std::uint8_t*>(args.svh) +
+                   static_cast<std::uint64_t>(expert) * args.svh_batch_stride;
+    }
     const uint32_t base =
         args.group_row_base != nullptr ? args.group_row_base[group_index] : group_index;
     group_base = base;

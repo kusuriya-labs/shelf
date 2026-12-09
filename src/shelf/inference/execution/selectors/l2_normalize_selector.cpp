@@ -18,6 +18,8 @@ constexpr L2NormalizeRule kRules[] = {
       2048u, 128u, 1u, kOptimizedMaxRows },
     { ::shelf::runtime::ValueDType::BF16, ::shelf::runtime::ValueDType::F32,
       1024u, 128u, 1u, kOptimizedMaxRows },
+    { ::shelf::runtime::ValueDType::BF16, ::shelf::runtime::ValueDType::F32,
+      512u, 128u, 1u, kOptimizedMaxRows },
 };
 
 }  // namespace

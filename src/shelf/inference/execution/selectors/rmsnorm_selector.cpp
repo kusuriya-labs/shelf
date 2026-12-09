@@ -81,6 +81,15 @@ constexpr RmsNormRule kRmsNormRules[] = {
     { ::shelf::runtime::ValueDType::BF16, ::shelf::runtime::ValueDType::BF16,
       ::shelf::runtime::ValueDType::BF16, RmsNormSelectorWeightLayout::PerGroup,
       0, 512, 128, 1, kMeasuredMaxRows },
+    { ::shelf::runtime::ValueDType::F32, ::shelf::runtime::ValueDType::F32,
+      ::shelf::runtime::ValueDType::BF16, RmsNormSelectorWeightLayout::PerGroup,
+      1, 1536, 128, 1, kMeasuredMaxRows },
+    { ::shelf::runtime::ValueDType::F32, ::shelf::runtime::ValueDType::F32,
+      ::shelf::runtime::ValueDType::BF16, RmsNormSelectorWeightLayout::PerGroup,
+      1, 1024, 128, 1, kMeasuredMaxRows },
+    { ::shelf::runtime::ValueDType::BF16, ::shelf::runtime::ValueDType::F32,
+      ::shelf::runtime::ValueDType::BF16, RmsNormSelectorWeightLayout::PerGroup,
+      0, 1536, 256, 1, kMeasuredMaxRows },
 };
 
 }

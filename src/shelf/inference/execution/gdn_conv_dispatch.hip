@@ -282,7 +282,7 @@ Result<OptimizedLaunchResult> try_launch_gdn_conv1d_silu_qk_fused(
     auto conv_res = resolve_gdn_conv1d_physical(program, d0, ctx, conv);
     if (!conv_res.ok()) return conv_res.status();
     if (conv_res.value() != PhysicalResolveStatus::Applicable) return kNone;
-    if (conv.args.actual_rows < 2u || conv.args.row_parent != nullptr ||
+    if (conv.args.actual_rows == 0u || conv.args.row_parent != nullptr ||
         conv.args.conv_history_store != nullptr || conv.args.conv_history != 3u ||
         (conv.args.conv_dim & 127u) != 0u)
         return kNone;

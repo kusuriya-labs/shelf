@@ -16,7 +16,8 @@ using bf16 = __hip_bfloat16;
 
 __global__ void gdn_norm_gate(const float* input, const bf16* weight, const bf16* gate,
                               bf16* output, uint32_t features, uint32_t group_size,
-                              uint32_t input_stride, uint32_t gate_stride, uint32_t output_stride, float eps) {
+                              uint32_t input_stride, uint32_t gate_stride, uint32_t output_stride,
+                              float eps, bool sigmoid_gate) {
     const uint32_t lane = threadIdx.x;
     const size_t row = blockIdx.x / (features / group_size);
     const uint32_t base = (blockIdx.x % (features / group_size)) * group_size;
@@ -34,7 +35,8 @@ __global__ void gdn_norm_gate(const float* input, const bf16* weight, const bf16
         const float z = __bfloat162float(gate[base + i]);
         const float rounded = __bfloat162float(__float2bfloat16(input[base + i] * inv));
         const float norm = rounded * __bfloat162float(weight[i]);
-        output[base + i] = __float2bfloat16(norm * (z / (1.f + expf(-z))));
+        const float g = sigmoid_gate ? (1.f / (1.f + __expf(-z))) : (z / (1.f + expf(-z)));
+        output[base + i] = __float2bfloat16(norm * g);
     }
 }
 __global__ void gdn_qk_norm(const bf16* q, const bf16* k, float* qout, float* kout,
@@ -74,8 +76,10 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox(
     const auto& b = p.dispatches[i + 1];
     const auto& c = p.dispatches[i + 2];
     const auto& d = p.dispatches[i + 3];
+    const bool sigmoid_gate = b.kernel_id == KernelId::SIGMOID;
     if (p.dispatches[i - 1].kernel_id != KernelId::GDN_RECURRENCE ||
-        a.kernel_id != KernelId::RMS_NORM || b.kernel_id != KernelId::SILU ||
+        a.kernel_id != KernelId::RMS_NORM ||
+        (b.kernel_id != KernelId::SILU && !sigmoid_gate) ||
         c.kernel_id != KernelId::MUL || d.kernel_id != KernelId::LINEAR_EXL3_INT8 ||
         a.input_count != 1 || a.output_count != 1 || b.input_count != 1 ||
         b.output_count != 1 || c.input_count != 2 || c.output_count != 1 ||
@@ -96,7 +100,7 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox(
     const bool qwen_moe = norm.features == 4096u && moe_hybrid_decode_enabled(p, ctx);
     if (resolved.value() != PhysicalResolveStatus::Applicable ||
         norm.variant != PhysicalRmsNormVariant::F32PgDirect || norm.group_size != 128 ||
-        (norm.features != 6144u && norm.features != 3072u && !qwen_moe)) return none;
+        (norm.features != 6144u && norm.features != 3072u && norm.features != 1536u && !qwen_moe)) return none;
     auto input = resolve_host_value(p, ValueId{a.input_slots[0]}, ctx);
     auto gate = resolve_host_value(p, ValueId{b.input_slots[0]}, ctx);
     auto out = resolve_host_value(p, ValueId{c.output_slots[0]}, ctx);
@@ -140,7 +144,8 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox(
         const auto layout = ::shelf::kernel::exl3_detail::mul24::make_workspace_layout(
             rows, w.rows, w.cols, ctx.exl3_xrot_bytes, ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
         if (linear_out.ok() && linear_out.value().row_domain == input.value().row_domain &&
-            (((w.rows == 5120u || w.rows == 2560u) && (w.cols == 6144u || w.cols == 3072u)) ||
+            (((w.rows == 5120u || w.rows == 2560u) &&
+              (w.cols == 6144u || w.cols == 3072u || w.cols == 1536u)) ||
              (qwen_moe && w.rows == 2048u && w.cols == 4096u)) &&
             (!ctx.tp_peer_armed || d.output_slots[0] != ctx.tp_peer_value) &&
             w.k_padded == w.cols &&
@@ -154,7 +159,7 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox(
                 reinterpret_cast<const float*>(norm.input),
                 static_cast<const ::shelf::bf16_t*>(gate.value().ptr),
                 reinterpret_cast<const ::shelf::bf16_t*>(norm.weight),
-                norm.input_row_stride, gate.value().row_stride, norm.eps, qwen_moe};
+                norm.input_row_stride, gate.value().row_stride, norm.eps, qwen_moe, sigmoid_gate};
             auto result = try_launch_linear_exl3_with_boundary(p, i + 3u, end, ctx, stream, nullptr, &producer);
             if (!result.ok()) return result;
             if (result.value().kind == OptimizedLaunchKind::Launched)
@@ -166,7 +171,7 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox(
         reinterpret_cast<const float*>(norm.input), reinterpret_cast<const bf16*>(norm.weight),
         static_cast<const bf16*>(gate.value().ptr), static_cast<bf16*>(out.value().ptr),
         norm.features, norm.group_size, norm.input_row_stride, gate.value().row_stride,
-        out.value().row_stride, norm.eps);
+        out.value().row_stride, norm.eps, sigmoid_gate);
     const auto err = hipGetLastError();
     if (err != hipSuccess) return Status::hip_error("gdn norm gate", hipGetErrorString(err), __FILE__, __LINE__);
     record_physical_launch(1);
@@ -187,7 +192,8 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox_qk(
         q.kernel_id != KernelId::L2_NORMALIZE || k.kernel_id != KernelId::L2_NORMALIZE ||
         scale.kernel_id != KernelId::SCALE || rec.kernel_id != KernelId::GDN_RECURRENCE ||
         p.dispatches[i + 4].kernel_id != KernelId::RMS_NORM ||
-        p.dispatches[i + 5].kernel_id != KernelId::SILU ||
+        (p.dispatches[i + 5].kernel_id != KernelId::SILU &&
+         p.dispatches[i + 5].kernel_id != KernelId::SIGMOID) ||
         q.input_count != 1 || q.output_count != 1 || k.input_count != 1 ||
         k.output_count != 1 || scale.input_count != 1 || scale.output_count != 1 ||
         scale.input_slots[0] != q.output_slots[0] || rec.input_count < 2 ||
@@ -208,7 +214,7 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox_qk(
     if (!rq.ok()) return rq.status();
     if (!rk.ok()) return rk.status();
     if (rq.value() != PhysicalResolveStatus::Applicable || rk.value() != PhysicalResolveStatus::Applicable ||
-        (lq.features != 2048 && lq.features != 1024) || lk.features != lq.features ||
+        (lq.features != 2048 && lq.features != 1024 && lq.features != 512) || lk.features != lq.features ||
         lq.group_size != 128 || lk.group_size != 128 || lq.eps != lk.eps) return none;
     auto qi = resolve_host_value(p, ValueId{q.input_slots[0]}, ctx);
     auto ki = resolve_host_value(p, ValueId{k.input_slots[0]}, ctx);

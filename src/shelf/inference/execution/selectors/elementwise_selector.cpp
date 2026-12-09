@@ -100,6 +100,17 @@ constexpr Rule kRules[] = {
     {ElementwiseProfile::SwigluBf16, 14336u, 0u, 1u, kOptimizedMaxRows},
     {ElementwiseProfile::SiluBf16, 14336u, 0u, 1u, kOptimizedMaxRows},
     {ElementwiseProfile::MulBf16, 14336u, 0u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::SiluF32ToBf16, 2560u, 0u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::SiluF32ToBf16, 2048u, 0u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::SiluBf16ToF32, 1536u, 0u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::SiluBf16ToF32, 1024u, 0u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::MulF32F32ToBf16, 1536u, 0u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::MulF32F32ToBf16, 1024u, 0u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::ScaleF32, 512u, 0u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::SplitBf16InterleavedHeads, 1536u, 256u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::SplitBf16InterleavedHeads, 1024u, 256u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::SigmoidBf16ToF32, 1536u, 0u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::SigmoidBf16ToF32, 1024u, 0u, 1u, kOptimizedMaxRows},
 };
 
 }  // namespace

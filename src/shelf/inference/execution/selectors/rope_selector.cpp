@@ -32,6 +32,8 @@ constexpr RopeRule kRules[] = {
       2048u, 256u, 64u, 1u, kMeasuredMaxRows },
     { ::shelf::runtime::ValueDType::F32, ::shelf::runtime::ValueDType::BF16,
       256u, 256u, 64u, 1u, kMeasuredMaxRows },
+    { ::shelf::runtime::ValueDType::F32, ::shelf::runtime::ValueDType::BF16,
+      1536u, 256u, 64u, 1u, kMeasuredMaxRows },
 };
 
 }  // namespace

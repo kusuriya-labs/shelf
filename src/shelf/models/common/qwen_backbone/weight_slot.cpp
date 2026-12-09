@@ -53,6 +53,7 @@ RT::WeightSlot make_weight_slot(const W::MatrixWeight& w) {
         exl3.ka = w.exl3_ka;
         exl3.half_rate = w.exl3_half;
         exl3.cpu_nmajor = w.cpu_moe_nmajor;
+        exl3.exl3_mod4_packed = w.exl3_mod4_packed;
         s.payload.exl3 = exl3;
         return s;
     }

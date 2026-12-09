@@ -31,7 +31,10 @@ hipError_t launch_exl3_mul24_grouped_gate_up_swiglu(
     uint32_t bf16_intermediate,
     uint32_t group_capacity,
     uint32_t n_tiles,
-    hipStream_t stream);
+    hipStream_t stream,
+    float* split_partial = nullptr,
+    uint64_t split_partial_bytes = 0u,
+    uint32_t max_rows_per_group = 16u);
 
 // Pre-rotates a grouped row plane once: INT8 codes [group_row][k] and one F32 scale per
 // 128-wide chunk [group_row][k / 128]. Each row uses the suh of its group's expert.
@@ -49,7 +52,8 @@ hipError_t launch_exl3_grouped_activate(
     uint32_t k,
     uint32_t input_row_stride,
     uint64_t suh_batch_stride,
-    hipStream_t stream);
+    hipStream_t stream,
+    uint32_t exl3_mod4_packed = 0u);
 
 // Same pre-rotation, but the row value is SwiGLU(gate, up) instead of a stored BF16 row.
 hipError_t launch_exl3_grouped_swiglu_activate(
@@ -69,7 +73,8 @@ hipError_t launch_exl3_grouped_swiglu_activate(
     uint32_t up_row_stride,
     uint32_t bf16_intermediate,
     uint64_t suh_batch_stride,
-    hipStream_t stream);
+    hipStream_t stream,
+    uint32_t exl3_mod4_packed = 0u);
 
 hipError_t launch_exl3_grouped_activate_pair(
     const void* input,

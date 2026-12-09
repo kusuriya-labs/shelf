@@ -46,6 +46,8 @@ struct TpProgramSegment {
     ValueId fusion_injection{};
     ValueId fusion_output{};
     uint32_t fusion_norm_dispatch = UINT32_MAX;
+    uint32_t producer_moe_combine_dispatch = UINT32_MAX;
+    uint32_t producer_moe_sigmoid_dispatch = UINT32_MAX;
     ValueId argmax_output{};
     uint32_t argmax_dispatch = UINT32_MAX;
 };
@@ -62,6 +64,23 @@ Result<TpExecutionSchedule> build_tp_execution_schedule(
     std::uint32_t tp_size = 0u,
     std::uint32_t ep_size = 1u,
     bool ep_enabled = false);
+
+struct TpMoeCombineSource {
+    bool active = false;
+    bool include_experts = false;
+    bool gate_sigmoid = false;
+    bool gate_bf16 = false;
+    const void* expert_output = nullptr;
+    const float* sel_weight = nullptr;
+    const int32_t* slot_row_of = nullptr;
+    const void* shared_output = nullptr;
+    const void* shared_gate_weight = nullptr;
+    uint32_t top_k = 0;
+    uint32_t expert_rows = 0;
+    uint32_t expert_row_stride = 0;
+    uint32_t shared_row_stride = 0;
+    uint32_t shared_gate_row_stride = 0;
+};
 
 struct TpSumTarget {
     void* ptr = nullptr;
@@ -82,11 +101,13 @@ struct TpSumTarget {
     void* norm_output = nullptr;
     uint32_t norm_output_row_stride = 0;
     float norm_eps = 1e-6f;
+    TpMoeCombineSource moe_combine{};
 };
 
-bool tp_bf16_views_disjoint(const void* a, uint64_t a_rows, uint32_t a_stride,
-                            const void* b, uint64_t b_rows, uint32_t b_stride) noexcept;
+bool tp_bf16_views_disjoint(const void* a, uint64_t a_rows, uint64_t a_stride,
+                            const void* b, uint64_t b_rows, uint64_t b_stride) noexcept;
 bool tp_norm_outputs_disjoint(const TpSumTarget& target) noexcept;
+bool tp4_oneshot_target_eligible(const TpSumTarget& target) noexcept;
 
 struct TpFineGrainedP2PView {
     void* my_inbox = nullptr;
@@ -140,6 +161,8 @@ public:
     }
 
     virtual bool supports_combine_fusion() const noexcept { return false; }
+
+    virtual bool supports_fused_moe_oneshot() const noexcept { return false; }
 
     virtual Status peer_write_target(int rank, std::size_t bytes, void*& peer_out) {
         (void)rank;
@@ -221,6 +244,8 @@ public:
                           bool peer_written) = 0;
 
     virtual bool supports_combine_fusion() const noexcept { return false; }
+
+    virtual bool supports_fused_moe_oneshot() const noexcept { return false; }
 
     virtual Status reserve(std::size_t bytes) {
         (void)bytes;

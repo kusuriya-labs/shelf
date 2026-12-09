@@ -1147,6 +1147,118 @@ static Result<bool> bind_tp_rmsnorm(const ::shelf::runtime::Program& program,
     return true;
 }
 
+static Result<bool> try_bind_tp_moe_combine(
+    const ::shelf::runtime::Program& program,
+    HostExecutionContext& ctx,
+    const ::shelf::runtime::TpProgramSegment& segment,
+    ::shelf::runtime::TpBarrierHook* active_barrier,
+    uint32_t producer_begin,
+    uint32_t& run_end,
+    ::shelf::runtime::TpSumTarget& target) {
+    static const bool dump_or_sync =
+        std::getenv("SHELF_OP_DUMP") != nullptr ||
+        std::getenv("SHELF_OP_SYNC") != nullptr ||
+        std::getenv("SHELF_LINEAR_INPUT_DUMP") != nullptr;
+    if (dump_or_sync || active_barrier == nullptr || !active_barrier->supports_fused_moe_oneshot() ||
+        segment.producer_moe_combine_dispatch == UINT32_MAX ||
+        segment.combine_local_cols != 0u ||
+        ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
+        ctx.prefix_capture_count != 0u || ctx.cpu_moe != nullptr ||
+        ctx.cpu_projection != 0u) {
+        return false;
+    }
+    const uint32_t comb_idx = segment.producer_moe_combine_dispatch;
+    if (comb_idx >= program.dispatches.size() || comb_idx + 1u != run_end) return false;
+    const uint32_t skip_begin =
+        segment.producer_moe_sigmoid_dispatch != UINT32_MAX
+            ? segment.producer_moe_sigmoid_dispatch
+            : comb_idx;
+    if (skip_begin < producer_begin || skip_begin >= run_end) return false;
+    if (target.dtype != ::shelf::runtime::ValueDType::BF16 ||
+        target.rows == 0u || target.rows > 16u ||
+        target.feature_count == 0u || target.feature_count > 4096u ||
+        (target.feature_count & 7u) != 0u) {
+        return false;
+    }
+
+    const auto& comb = program.dispatches[comb_idx];
+    if (comb.kernel_id != ::shelf::runtime::KernelId::MOE_COMBINE ||
+        comb.input_count != 3u || comb.output_count != 1u ||
+        comb.output_slots[0] != segment.combine_value.id) {
+        return false;
+    }
+    const bool include_experts = (comb.flags & 1u) != 0u;
+    const bool include_shared = (comb.flags & 2u) != 0u;
+    if (!include_experts && !include_shared) return false;
+
+    const Result<MoePlanView> plan_res = resolve_moe_plan(program, comb, ctx);
+    if (!plan_res.ok()) return plan_res.status();
+    const MoePlanView& plan = plan_res.value();
+    if (plan.tokens != target.rows || plan.top_k == 0u || plan.top_k > 16u) return false;
+
+    ::shelf::runtime::TpSumTarget fused = target;
+    fused.moe_combine = {};
+    fused.moe_combine.active = true;
+    fused.moe_combine.include_experts = include_experts;
+    fused.moe_combine.top_k = plan.top_k;
+    fused.moe_combine.sel_weight = plan.arrays.sel_weight;
+    fused.moe_combine.slot_row_of = plan.arrays.slot_row_of;
+
+    if (include_experts) {
+        auto expert_res =
+            resolve_host_value(program, ::shelf::runtime::ValueId{comb.input_slots[0]}, ctx);
+        if (!expert_res.ok()) return expert_res.status();
+        const HostResolvedValue& expert = expert_res.value();
+        if (expert.dtype != ::shelf::runtime::ValueDType::BF16 ||
+            expert.row_domain != ::shelf::runtime::ValueRowDomain::GROUPED_ROWS ||
+            expert.feature_count != target.feature_count || expert.ptr == nullptr ||
+            expert.row_stride < target.feature_count) {
+            return false;
+        }
+        fused.moe_combine.expert_rows = plan.row_capacity;
+        fused.moe_combine.expert_output = expert.ptr;
+        fused.moe_combine.expert_row_stride = expert.row_stride;
+    }
+
+    if (include_shared) {
+        auto shared_res =
+            resolve_host_value(program, ::shelf::runtime::ValueId{comb.input_slots[1]}, ctx);
+        if (!shared_res.ok()) return shared_res.status();
+        const HostResolvedValue& shared = shared_res.value();
+        if (shared.dtype != ::shelf::runtime::ValueDType::BF16 ||
+            shared.row_domain != ::shelf::runtime::ValueRowDomain::TOKEN_ROWS ||
+            shared.feature_count != target.feature_count || shared.ptr == nullptr ||
+            shared.row_stride < target.feature_count) {
+            return false;
+        }
+        fused.moe_combine.shared_output = shared.ptr;
+        fused.moe_combine.shared_row_stride = shared.row_stride;
+
+        const bool fuse_sig = segment.producer_moe_sigmoid_dispatch != UINT32_MAX;
+        const uint32_t gate_slot =
+            fuse_sig ? program.dispatches[segment.producer_moe_sigmoid_dispatch].input_slots[0]
+                     : comb.input_slots[2];
+        auto gate_res = resolve_host_value(program, ::shelf::runtime::ValueId{gate_slot}, ctx);
+        if (!gate_res.ok()) return gate_res.status();
+        const HostResolvedValue& gate = gate_res.value();
+        if ((gate.dtype != ::shelf::runtime::ValueDType::F32 &&
+             gate.dtype != ::shelf::runtime::ValueDType::BF16) ||
+            gate.row_domain != ::shelf::runtime::ValueRowDomain::TOKEN_ROWS ||
+            gate.feature_count != 1u || gate.row_stride == 0u || gate.ptr == nullptr) {
+            return false;
+        }
+        fused.moe_combine.shared_gate_weight = gate.ptr;
+        fused.moe_combine.shared_gate_row_stride = gate.row_stride;
+        fused.moe_combine.gate_sigmoid = fuse_sig;
+        fused.moe_combine.gate_bf16 = gate.dtype == ::shelf::runtime::ValueDType::BF16;
+    }
+
+    if (!::shelf::runtime::tp4_oneshot_target_eligible(fused)) return false;
+    target = fused;
+    run_end = skip_begin;
+    return true;
+}
+
 #ifdef SHELF_HIP_GRAPH
 static bool tp_continuous_graph_enabled() {
     static const bool enabled = [] {
@@ -1378,65 +1490,75 @@ static Status try_execute_tp_continuous_graph(
             }
             const bool fuse = segment.fusion != ::shelf::runtime::TpCombineFusion::None &&
                               active_barrier->supports_combine_fusion();
-            const uint32_t run_end =
+            uint32_t run_end =
                 segment.fusion != ::shelf::runtime::TpCombineFusion::None
                     ? segment.producer_end
                     : segment.dispatch_end;
+            ::shelf::runtime::TpSumTarget target;
+            uint32_t post_barrier_begin = segment.dispatch_end;
+            if (combines) {
+                target.ptr = value.ptr;
+                target.rows = probe_rows(value, ctx);
+                target.row_stride = value.row_stride;
+                target.feature_count = value.feature_count;
+                target.dtype = value.dtype;
+                if (fuse) {
+                    auto residual = resolve_host_value(program, segment.fusion_residual, ctx);
+                    if (!residual.ok()) {
+                        capture_status = residual.status();
+                        break;
+                    }
+                    auto fused_output = resolve_host_value(program, segment.fusion_output, ctx);
+                    if (!fused_output.ok()) {
+                        capture_status = fused_output.status();
+                        break;
+                    }
+                    target.fusion = segment.fusion;
+                    target.residual = residual.value().ptr;
+                    target.residual_row_stride = residual.value().row_stride;
+                    target.fusion_output = fused_output.value().ptr;
+                    target.output_row_stride = fused_output.value().row_stride;
+                    target.hidden = value.feature_count;
+                    if (segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApply ||
+                        segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm) {
+                        auto injection =
+                            resolve_host_value(program, segment.fusion_injection, ctx);
+                        if (!injection.ok()) {
+                            capture_status = injection.status();
+                            break;
+                        }
+                        target.injection = injection.value().ptr;
+                        target.injection_row_stride = injection.value().row_stride;
+                        if (target.hidden != 0u) {
+                            target.hc = residual.value().feature_count / target.hidden;
+                        }
+                    }
+                    if (segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm) {
+                        auto bound = bind_tp_rmsnorm(program, ctx, segment, target);
+                        if (!bound.ok()) {
+                            capture_status = bound.status();
+                            break;
+                        }
+                        if (!bound.value()) {
+                            target.fusion = ::shelf::runtime::TpCombineFusion::HyperApply;
+                            post_barrier_begin = segment.fusion_norm_dispatch;
+                        }
+                    }
+                } else if (segment.fusion != ::shelf::runtime::TpCombineFusion::None) {
+                    post_barrier_begin = segment.producer_end;
+                }
+                if (!use_argmax) {
+                    auto moe_bound = try_bind_tp_moe_combine(
+                        program, ctx, segment, active_barrier, producer_begin, run_end, target);
+                    if (!moe_bound.ok()) {
+                        capture_status = moe_bound.status();
+                        break;
+                    }
+                }
+            }
             capture_status = execute_program_range(program, ctx, stream, producer_begin, run_end);
             if (!capture_status.ok()) break;
             if (!combines) continue;
-
-            ::shelf::runtime::TpSumTarget target;
-            target.ptr = value.ptr;
-            target.rows = probe_rows(value, ctx);
-            target.row_stride = value.row_stride;
-            target.feature_count = value.feature_count;
-            target.dtype = value.dtype;
-            uint32_t post_barrier_begin = segment.dispatch_end;
-            if (fuse) {
-                auto residual = resolve_host_value(program, segment.fusion_residual, ctx);
-                if (!residual.ok()) {
-                    capture_status = residual.status();
-                    break;
-                }
-                auto fused_output = resolve_host_value(program, segment.fusion_output, ctx);
-                if (!fused_output.ok()) {
-                    capture_status = fused_output.status();
-                    break;
-                }
-                target.fusion = segment.fusion;
-                target.residual = residual.value().ptr;
-                target.residual_row_stride = residual.value().row_stride;
-                target.fusion_output = fused_output.value().ptr;
-                target.output_row_stride = fused_output.value().row_stride;
-                target.hidden = value.feature_count;
-                if (segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApply ||
-                    segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm) {
-                    auto injection = resolve_host_value(program, segment.fusion_injection, ctx);
-                    if (!injection.ok()) {
-                        capture_status = injection.status();
-                        break;
-                    }
-                    target.injection = injection.value().ptr;
-                    target.injection_row_stride = injection.value().row_stride;
-                    if (target.hidden != 0u) {
-                        target.hc = residual.value().feature_count / target.hidden;
-                    }
-                }
-                if (segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm) {
-                    auto bound = bind_tp_rmsnorm(program, ctx, segment, target);
-                    if (!bound.ok()) {
-                        capture_status = bound.status();
-                        break;
-                    }
-                    if (!bound.value()) {
-                        target.fusion = ::shelf::runtime::TpCombineFusion::HyperApply;
-                        post_barrier_begin = segment.fusion_norm_dispatch;
-                    }
-                }
-            } else if (segment.fusion != ::shelf::runtime::TpCombineFusion::None) {
-                post_barrier_begin = segment.producer_end;
-            }
 
             const bool is_ep_group = distinct_ep && active_barrier == ep_barrier;
             const uint32_t barrier_idx = is_ep_group ? ep_step++ : tp_step++;
@@ -1708,57 +1830,70 @@ Status execute_program_tp_ranges(
         }
         const bool fuse = segment.fusion != ::shelf::runtime::TpCombineFusion::None &&
                           active_barrier->supports_combine_fusion();
-        const uint32_t run_end =
+        uint32_t run_end =
             segment.fusion != ::shelf::runtime::TpCombineFusion::None
                 ? segment.producer_end
                 : segment.dispatch_end;
+        ::shelf::runtime::TpSumTarget target;
+        uint32_t post_barrier_begin = segment.dispatch_end;
+        if (combines) {
+            target.ptr = value.ptr;
+            target.rows = probe_rows(value, ctx);
+            target.row_stride = value.row_stride;
+            target.feature_count = value.feature_count;
+            target.dtype = value.dtype;
+            if (fuse) {
+                auto residual =
+                    resolve_host_value(program, segment.fusion_residual, ctx);
+                if (!residual.ok()) return residual.status();
+                auto fused_output =
+                    resolve_host_value(program, segment.fusion_output, ctx);
+                if (!fused_output.ok()) return fused_output.status();
+                target.fusion = segment.fusion;
+                target.residual = residual.value().ptr;
+                target.residual_row_stride = residual.value().row_stride;
+                target.fusion_output = fused_output.value().ptr;
+                target.output_row_stride = fused_output.value().row_stride;
+                target.hidden = value.feature_count;
+                if (segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApply ||
+                    segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm) {
+                    auto injection =
+                        resolve_host_value(program, segment.fusion_injection, ctx);
+                    if (!injection.ok()) return injection.status();
+                    target.injection = injection.value().ptr;
+                    target.injection_row_stride = injection.value().row_stride;
+                    if (target.hidden != 0u) {
+                        target.hc = residual.value().feature_count / target.hidden;
+                    }
+                }
+                if (segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm) {
+                    auto bound = bind_tp_rmsnorm(program, ctx, segment, target);
+                    if (!bound.ok()) return bound.status();
+                    if (!bound.value()) {
+                        target.fusion = ::shelf::runtime::TpCombineFusion::HyperApply;
+                        post_barrier_begin = segment.fusion_norm_dispatch;
+                    }
+                }
+            } else if (segment.fusion != ::shelf::runtime::TpCombineFusion::None) {
+                post_barrier_begin = segment.producer_end;
+            }
+            if (!use_argmax) {
+                auto moe_bound = try_bind_tp_moe_combine(
+                    program, ctx, segment, active_barrier, producer_begin, run_end, target);
+                if (!moe_bound.ok()) return moe_bound.status();
+                if (moe_bound.value()) {
+                    ctx.tp_peer_armed = false;
+                    ctx.tp_peer_out = nullptr;
+                    ctx.tp_peer_written = false;
+                    ctx.tp_peer_value = 0u;
+                }
+            }
+        }
         Status st = (use_argmax || begin_dispatch != 0u)
             ? execute_program_range(program, ctx, stream, producer_begin, run_end)
             : execute_tp_segment(program, ctx, stream, producer_begin, run_end, segment_index);
         if (!st.ok()) return st;
         if (!combines) continue;
-        ::shelf::runtime::TpSumTarget target;
-        target.ptr = value.ptr;
-        target.rows = probe_rows(value, ctx);
-        target.row_stride = value.row_stride;
-        target.feature_count = value.feature_count;
-        target.dtype = value.dtype;
-        uint32_t post_barrier_begin = segment.dispatch_end;
-        if (fuse) {
-            auto residual =
-                resolve_host_value(program, segment.fusion_residual, ctx);
-            if (!residual.ok()) return residual.status();
-            auto fused_output =
-                resolve_host_value(program, segment.fusion_output, ctx);
-            if (!fused_output.ok()) return fused_output.status();
-            target.fusion = segment.fusion;
-            target.residual = residual.value().ptr;
-            target.residual_row_stride = residual.value().row_stride;
-            target.fusion_output = fused_output.value().ptr;
-            target.output_row_stride = fused_output.value().row_stride;
-            target.hidden = value.feature_count;
-            if (segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApply ||
-                segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm) {
-                auto injection =
-                    resolve_host_value(program, segment.fusion_injection, ctx);
-                if (!injection.ok()) return injection.status();
-                target.injection = injection.value().ptr;
-                target.injection_row_stride = injection.value().row_stride;
-                if (target.hidden != 0u) {
-                    target.hc = residual.value().feature_count / target.hidden;
-                }
-            }
-            if (segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm) {
-                auto bound = bind_tp_rmsnorm(program, ctx, segment, target);
-                if (!bound.ok()) return bound.status();
-                if (!bound.value()) {
-                    target.fusion = ::shelf::runtime::TpCombineFusion::HyperApply;
-                    post_barrier_begin = segment.fusion_norm_dispatch;
-                }
-            }
-        } else if (segment.fusion != ::shelf::runtime::TpCombineFusion::None) {
-            post_barrier_begin = segment.producer_end;
-        }
         if (std::getenv("SHELF_TP_SUM_DEBUG") != nullptr) {
             std::fprintf(stderr,
                          "SUM rank=%d id=%u ptr=%p rows=%llu stride=%u feat=%u dtype=%d "

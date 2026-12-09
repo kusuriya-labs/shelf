@@ -47,6 +47,7 @@ public:
     Status verify() override;
     Status sum_hidden(const TpSumInvocation& invocation) override;
     bool supports_combine_fusion() const noexcept override;
+    bool supports_fused_moe_oneshot() const noexcept override;
     std::size_t inbox_capacity() const noexcept override;
     void advance_barrier(int rank) override;
     bool stream_signal_ready() const noexcept override;
@@ -77,7 +78,10 @@ private:
 
     Status enable_peer_access();
     Status ensure_fg_p2p_buffers();
+    Status ensure_fg4_p2p_buffers();
     Status ensure_graph_sync_buffers();
+    bool fg4_oneshot_ready() const noexcept;
+    Status launch_fg4_oneshot(std::size_t rank, const TpSumTarget& target, hipStream_t stream);
     void abort_graph_waits() noexcept override;
     bool has_unique_devices() const noexcept;
     Status ensure_link_staging(std::size_t bytes, std::size_t rank_count);
@@ -103,6 +107,9 @@ private:
     std::vector<std::pair<int, void*>> retired_inbox_;
     std::array<void*, 2> fg_inbox_{{nullptr, nullptr}};
     std::array<uint32_t*, 2> fg_flags_{{nullptr, nullptr}};
+    std::array<void*, 4> fg4_inbox_{{nullptr, nullptr, nullptr, nullptr}};
+    std::array<uint32_t*, 4> fg4_flags_{{nullptr, nullptr, nullptr, nullptr}};
+    std::array<uint32_t*, 4> fg4_seq_{{nullptr, nullptr, nullptr, nullptr}};
     uint32_t* graph_sync_host_ = nullptr;
     std::vector<uint32_t*> graph_sync_dev_;
     std::vector<void*> probe_buffers_;

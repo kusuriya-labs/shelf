@@ -47,6 +47,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_TP_P2P_PROBE` | `1` | runtime | 起動時に方向ごとの peer 書き込みを検証する。`0` ではドライバーのアクセス可否を使う |
 | `SHELF_TP_FUSE` | `1` | runtime | `0` で HIP peer TP transport の融合を無効にする |
 | `SHELF_TP_FUSE_RMSNORM` | `1` | runtime | `0` で TP / EP combine 後の `HYPER_APPLY` と後続 `RMS_NORM` の単一カーネル融合を無効にする |
+| `SHELF_TP_ONESHOT` | `1` | runtime | `0` で全方向 P2P 有効な 4 GPU デコード時の最大 16 行の BF16 用ワンショット AllReduce（`moe_combine + shared_gate + AR + hyper_apply [+ rms_norm]` 融合を含む）を無効にし、従来のブロードキャスト＋バリア経路へ戻す |
 | `SHELF_TP_HIER` | `1` | runtime | `0` で 4 GPU のイベント経路で、全方向 P2P を利用する階層通信を無効にする |
 | `SHELF_TP_HIER_MIN_BYTES` | `262144` | runtime | 4 GPU の階層通信を選ぶ最小入力サイズ。各 rank の行数 × 行ストライド × 2 バイトで判定する |
 | `SHELF_TP_SIGNAL_BARRIER` | 未設定 | compute / server / bench / tests | `1` で StreamSignal を強制、`0` で Event に固定する |

@@ -112,6 +112,7 @@ struct Exl3GemmArgs {
     uint64_t svh_batch_stride = 0;
     // 既存フィールドのカーネル引数オフセットを保つため、可変幅の expert 表は末尾に置く。
     const ::shelf::quantization::exl3::RateBlock* expert_rates = nullptr;
+    uint32_t exl3_mod4_packed = 0;
 };
 
 // One routed-expert projection over a grouped row plan. The expert planes are the
@@ -159,6 +160,7 @@ struct Exl3GroupedArgs {
     // 既存フィールドのカーネル引数オフセットを保つため、可変幅の expert 表は末尾に置く。
     const ::shelf::quantization::exl3::RateBlock* expert_rates = nullptr;
     uint32_t avg_expert_rows = 0;
+    uint32_t exl3_mod4_packed = 0;
 };
 
 }  // namespace shelf::kernel
