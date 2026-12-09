@@ -733,6 +733,8 @@ int main(int argc, char** argv) {
         {"tp2-swiglu-8704-r64", Op::Swiglu, 8704, 64, 8704, 8704, 0, 0.0f, 177},
         {"tp2-scale-1024-r1", Op::Scale, 1024, 1, 1024, 1024, 0, 0.5f, 178},
         {"tp2-split-int-1536-r8", Op::SplitInterleaved, 1536, 8, 3072, 3072, 256, 0.0f, 179},
+        {"tp4-swiglu-4352-r1", Op::Swiglu, 4352, 1, 4352, 4352, 0, 0.0f, 180},
+        {"tp4-swiglu-4352-r64", Op::Swiglu, 4352, 64, 4352, 4352, 0, 0.0f, 181},
     };
     int fail = 0;
     for (const auto& c : cases) {

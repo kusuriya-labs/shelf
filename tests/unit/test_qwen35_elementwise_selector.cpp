@@ -134,6 +134,15 @@ int main() {
                mk(ElementwiseProfile::MulF32F32ToBf16, 1, 1536u, 0)),
            O, "tp4 mul 1536 rows=1");
     expect(select_elementwise_implementation(
+               mk(ElementwiseProfile::SwigluBf16, 1, 4352u, 0)),
+           O, "tp4 swiglu 4352 rows=1");
+    expect(select_elementwise_implementation(
+               mk(ElementwiseProfile::SwigluBf16, 2048, 4352u, 0)),
+           O, "tp4 swiglu 4352 rows=2048");
+    expect(select_elementwise_implementation(
+               mk(ElementwiseProfile::SwigluBf16, 8193, 4352u, 0)),
+           C, "tp4 swiglu 4352 rows=8193 out of range");
+    expect(select_elementwise_implementation(
                mk(ElementwiseProfile::ScaleF32, 1, 512u, 0)),
            O, "tp4 scale 512 rows=1");
     expect(select_elementwise_implementation(
