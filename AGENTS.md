@@ -10,9 +10,7 @@
 
 # worktree
 
-`<repo>/worktrees/`
-
-に作成すること。
+`<repo>/.worktrees/` に作成すること（`.gitignore` では `/.worktrees/` と `/worktrees/` の両方を無視する）。
 
 ---
 
@@ -35,13 +33,9 @@
 
 # プロジェクト哲学
 
-このリポジトリは学習用プロジェクトである。
+実用性・透明性を最重視し、本番環境・サービングを想定した最適化と品質維持を行う。
 
-主な目標は:
-
-> 特定のハードウェアプラットフォーム向けに、実用的な推論ランタイムを構築すること。
-
-汎用性は目標ではない。性能が目標である。
+汎用性は目標ではない。特定のハードウェアプラットフォーム（AMD RDNA4）向けに、実用的な高性能推論ランタイムを構築する。
 
 ---
 
@@ -62,10 +56,9 @@
 
 - 32 WGP × 2 CU = 64 CU（driver の `multiProcessorCount` は WGP 数）。
 - 2 SIMD/CU、32 wf/CU、max workgroup 1024 スレッド、L1 32KB/CU、L2 8MB、L3 64MB。
-- streaming read 実測: DRAM 636GB/s（nominal 640 の 99%）、
+- GDDR6 公称帯域 640 GB/s、streaming read 実測 623.82 GB/s、
   L3（32-64MB バッファ）1263-1378GB/s。
-- decode の per-token weight traffic は model の weight 全体であり、Qwen3.8-27B の
-  BF16 / FP8 いずれでもそのサイズは L3 64MB をはるかに超える。
+- decode の per-token weight traffic は model の weight 全体であり、現行主要モデル（Qwen4-35B-A3B・Qwen3.8-Flash-Next・Hy4-flash 等の EXL3-INT8 4bpw / MXFP4 等）でも活性重みは L3 64MB をはるかに超える。
   かつ各 weight は 1 トークンに 1 回のみ参照 →
   decode GEMV の天井は L3 ではなく **DRAM 640GB/s**。
 
@@ -73,17 +66,16 @@
 
 # サポート対象モデル
 
-コード上の runtime family は Qwen3.5 系（`src/shelf/models/qwen35/`）である。
-これを基盤として、現在の主要 performance target は `models/Qwen3.8-27B-FP8`
-（HF fp8）と Qwen3.8-27B の BF16 で、
-speculative decode の drafter は DFlash2 を使う。
-対応する量子化フォーマットは BF16 / FP8 E4M3 / EXL3-INT8（mul24）である。
+コード上の runtime family は `src/shelf/models/` 配下の以下で構成する:
+`qwen4/`（`Qwen4-35B-A3B`・`Qwen3.8-Flash-Next`）、`hy4_flash/`（`Hy4-flash`）、`qwen35/`（`Qwen3.8-27B`・`Qwen3.6-35B-A3B` 等）、`inkling2/`（`Inkling-2-Mini`）、`hunyuan_dense/`（`Hy-MT3`）、`plamo3/`（`PLaMo-3-Translate`）。
 
-- namespace / directory を `qwen35` から rename しない。
-- 「Qwen3.5 Dense のみ」という記述で現在の Qwen3.8-27B / DFlash2 開発を
-  説明したことにしない。
-- capabilities と性能値の正本は README ではなくそれぞれの docs に置く。
-- checkpoint がどのアーキテクチャか（identity）は config.json の `model_type` を
+現在の主要 performance target は、1〜4× R9700 上での `Qwen4-35B-A3B`・`Qwen3.8-Flash-Next`・`Hy4-flash`（および `Qwen3.8-27B` 等）の EXL3-INT8（`mul24`）実行である。
+投機デコードは MTP / DFlash2 / DFly2 および Online N-gram ハイブリッドに対応する。
+対応する量子化・圧縮フォーマットは BF16 / FP8 E4M3 / MXFP4 / EXL3-INT8（`mul24`） / `Int8W32` / Ngram4・Ngram5（PLE・Engram）、KV キャッシュは BF16 / FP8 / `rotg4:k4v4` / `rotg4:k5v4` 等である。
+
+- 既存 `namespace / directory`（`qwen35` 等）をむやみに rename しない。
+- capabilities と詳細性能値の正本は README ではなくそれぞれの `docs/` に置く。
+- checkpoint がどのアーキテクチャか（identity）は `config.json` の `model_type` を
   allowlist gate として読み、この build が実装していない宣言は tensor を開く前に
   `Status::unsupported` で拒否する（`shelf::qwen_hybrid::check_config_identity`）。
   identity で code path を選ばせない。dense / MoE の判定の正本は `num_experts` のまま。
@@ -103,6 +95,7 @@ speculative decode の drafter は DFlash2 を使う。
 - 少ないメモリ割り当て
 - 少ない抽象化
 - 予測可能な実行
+- 200行の高速コードを2000行の汎用コードより優先する
 
 以下を避ける:
 
@@ -117,7 +110,7 @@ speculative decode の drafter は DFlash2 を使う。
 
 メモリレイアウトはアルゴリズムの一部である。
 
-コピーを避ける。
+ホットパスでの不要なコピーを避ける。
 
 以下を優先する:
 
@@ -162,21 +155,9 @@ GPU効率のためなら内部sub-planを作ってよい。
 
 ---
 
-# 簡潔さ
-
-200行の高速コード
-
-を
-
-2000行の汎用コード
-
-より優先する。
-
----
-
 # 依存関係
 
-依存関係を最小限に保つ。
+推論コア（shelf-compute / shelf-bench）の依存関係を最小限に保つ。
 
 以下を導入しない:
 
@@ -185,16 +166,6 @@ GPU効率のためなら内部sub-planを作ってよい。
 - ランタイムコード生成
 
 ネイティブHIP実装を優先する。
-
----
-
-# 将来の機能
-
-将来の機能は意図的に現在の設計範囲外である。
-
-仮定の将来機能を軸にアーキテクチャを再設計しない。
-
-今日の性能目標を達成する最もシンプルなアーキテクチャを実装する。
 
 ---
 
@@ -209,28 +180,7 @@ GPU効率のためなら内部sub-planを作ってよい。
 測定は `docs/perf/methodology.md` の原則に従う。現在の性能値は
 `docs/perf/current.md` を正本とし、新しい計測をしていない数値を更新しない。
 
----
-
-# コーディングスタイル
-
-以下を優先する:
-
-- 読みやすいコード
-- 明示的なownership
-- 決定論的な実行
-- キャッシュフレンドリーなレイアウト
-
-性能挙動を不明確にするcleverなコードを避ける。
-
----
-
-# 最終原則
-
-このプロジェクトが最適化する対象は1つだけ:
-
-AMD RDNA4 GPU上での高速推論。
-
-それ以外は全て二義的である。
+性能に関する主張には出力一致・精度（KLD 等）・VRAM・再現条件を併記し、都合のよい条件だけを選別しない。
 
 ---
 
@@ -265,8 +215,8 @@ AMD RDNA4 GPU上での高速推論。
 
 - 非アクティブな実装をリポジトリ内のarchiveとして保存しない
 - historyはGitで管理する
-- production到達不能なfuture placeholderを作らない
-- 外部参照は../references/に限定する
+- 仮定の将来機能を軸にアーキテクチャを再設計せず、production 到達不能な future placeholder を作らない
+- 外部参考リポジトリや第三者コードを本リポジトリ内に混入させない
 
 ## docs lifecycle
 
@@ -286,8 +236,8 @@ AMD RDNA4 GPU上での高速推論。
   過去 benchmark・「次の Gate で行う」・revert 済み方式・採用されなかった候補を残さない。
 - Gate 終了時は「current contract」と「R&D record」を分離する。現在も有効な contract は
   現在形で `docs/developer/` へ、経緯と採否判断は `docs/research/` へ任せる。
-- performance number は原則 `docs/perf/` にのみ書く。
-  developer doc に残してよいのは contract に必要なサイズ・容量・ABI 定数など。
+- performance number の正本は `docs/perf/` に置く。`README.md` / `README.en.md` の比較表は最新ベンチマーク結果の抜粋サマリーのみとし、
+  developer doc に残してよいのは contract に必要なサイズ・容量・ABI 定数などに限る。
 - `docs/user/` に internal implementation history を書かない。
 - current docs で同一仕様を複製せず、single source of truth へリンクする。
 - test 件数など自動的に変化する値を Markdown の見出しへ hard-code しない。
@@ -309,6 +259,7 @@ AMD RDNA4 GPU上での高速推論。
 
 # コーディングルール
 
+- 読みやすいコード・明示的な ownership・決定論的な実行・キャッシュフレンドリーなレイアウトを優先し、性能挙動を不明確にする clever なコードを避ける
 - ドキュメントは日本語で書く
 - コードにはコメントを書かない
 - 編集前に既存ファイルを読む
