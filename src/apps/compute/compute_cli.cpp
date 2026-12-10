@@ -264,7 +264,7 @@ void compute_usage(const char* prog) {
     printf("  --loop-gate MODE       LoopCD-Hidden gate: think | always | off (default think)\n");
     printf("  --loop-cd-alpha F      LoopCD-Hidden extrapolation alpha (< 0 = auto 0.15 for T >= 3)\n");
     printf("  --ja-langmix-guard     enable `post-</think>` Japanese mixed-script guard (default off)\n");
-    printf("  --logit-bias-file PATH optional token logit bias file (text `id:bias` or JSON object, <= -100 bans)\n");
+    printf("  --logit-bias-file PATH  optional token logit bias file (text `id:bias` or JSON object, <= -100 bans)\n");
     printf("  --serve-stdio          serve JSON Lines generation requests on stdin/stdout\n");
     printf("  --help                 show this help\n");
 }

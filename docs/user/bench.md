@@ -79,8 +79,8 @@ Qwen の RoPE 設定はモデルから自動で読み取り、この合計が Ro
 | `--tensor-parallel N` | tensor parallel degree 1 \| 2 \| 4 (default 1) |
 | `--model-dir PATH` | (required) |
 | `--page-tokens N` | (default 16) |
-| `--kv-cache-dtype bf16\|fp8\|rotg4[:FORMAT] (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4)` |  |
-| `--rope-factor auto \| 1 \| 2 \| 4 (default auto)` |  |
+| `--kv-cache-dtype bf16\|fp8\|rotg4[:FORMAT]` | (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4) |
+| `--rope-factor auto \| 1 \| 2 \| 4` | (default auto) |
 | `--arena-gib N` | (default auto = free VRAM minus 0.8 GiB) |
 | `--moe-cpu` | use AVX2 cold experts (single GPU, EXL3) |
 | `--moe-host-experts N` | routed experts per layer kept in host memory (default 0) |
@@ -155,8 +155,8 @@ backbone kernel の allowlist に登録済みで、prefill の throughput は TP
 | `--backbone-tp N` | backbone TP degree within EP stage 0 \| 1 \| 2 (default 0 = auto) |
 | `--model-dir PATH` | (required) |
 | `--page-tokens N` | (default 16) |
-| `--kv-cache-dtype bf16\|fp8\|rotg4[:FORMAT] (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4)` |  |
-| `--rope-factor auto \| 1 \| 2 \| 4 (default auto)` |  |
+| `--kv-cache-dtype bf16\|fp8\|rotg4[:FORMAT]` | (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4) |
+| `--rope-factor auto \| 1 \| 2 \| 4` | (default auto) |
 | `--arena-gib N` | (default auto = free VRAM minus 0.8 GiB) |
 | `--moe-cpu` | use AVX2 cold experts (single GPU, EXL3) |
 | `--moe-host-experts N` | routed experts per layer kept in host memory (default 0) |

@@ -143,7 +143,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--loop-gate MODE` | LoopCD-Hidden gate: think \| always \| off (default think) |
 | `--loop-cd-alpha F` | LoopCD-Hidden extrapolation alpha (< 0 = auto 0.15 for T >= 3) |
 | `--ja-langmix-guard` | enable `post-</think>` Japanese mixed-script guard (default off) |
-| `--logit-bias-file PATH optional token logit bias file (text `id:bias` or JSON object, <= -100 bans)` |  |
+| `--logit-bias-file PATH` | optional token logit bias file (text `id:bias` or JSON object, <= -100 bans) |
 | `--serve-stdio` | serve JSON Lines generation requests on stdin/stdout |
 | `--help` | show this help |
 <!-- /cli:compute -->

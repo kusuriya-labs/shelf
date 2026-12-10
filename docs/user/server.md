@@ -115,7 +115,7 @@ Ready.
 | `--dflash2-drafts DFLASH2_DRAFTS` | speculative draft tokens per round (default 7) |
 | `--dflash2-tree-budget N\|auto` | tree verify rows: auto uses 10 for one decoding request if speculative, 8 otherwise (default 0; 0 disables) |
 | `--dflash2-adaptive` | 要求ごとの DFlash2 受理率に応じてドラフト数を調整する |
-| `--dflash2-max-sessions DFLASH2_MAX_SESSIONS` | requests that may speculate at once; the rest decode without speculation (0 = min(--max-concurrent- requests, 8)) |
+| `--dflash2-max-sessions DFLASH2_MAX_SESSIONS` | requests that may speculate at once; the rest decode without speculation (0 = min(--max-concurrent-requests, 8)) |
 | `--dflash2-prefill-rows DFLASH2_PREFILL_ROWS` | drafter prefill rows（default は model 側） |
 | `--dflash2-radix-topn DFLASH2_RADIX_TOPN` | 互換用の引数。現在は実行経路に影響しない |
 | `--mtp` | checkpoint の MTP block を drafter として使う（複数 request を同時に処理する） |

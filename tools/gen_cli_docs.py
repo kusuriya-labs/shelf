@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -117,7 +118,8 @@ def main(argv=None) -> int:
             continue
         try:
             result = subprocess.run(
-                source.argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                source.argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                env={**os.environ, "COLUMNS": "1024"})
         except FileNotFoundError:
             failures.append(f"{source.name}: entrypoint not found: {source.argv[0]}")
             continue
