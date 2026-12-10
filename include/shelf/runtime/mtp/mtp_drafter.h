@@ -269,6 +269,7 @@ struct MtpDrafterInput {
     // (hc * hidden); the target families feed the final normed hidden.
     std::uint32_t hidden_width = 0;
     bool wide_hidden = false;
+    bool extended_async_verify = false;
 };
 
 // The row count the drafter's executor runs at: its own batch limit, widened to hold the
@@ -595,7 +596,8 @@ uint32_t mtp_adaptive_drafts(
     uint32_t active_requests,
     bool wide_verify = false,
     bool multi_rank_async = false,
-    uint32_t world_size = 1u) noexcept;
+    uint32_t world_size = 1u,
+    bool extended_async_verify = false) noexcept;
 
 }  // namespace mtp
 

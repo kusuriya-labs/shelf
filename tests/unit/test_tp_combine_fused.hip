@@ -417,21 +417,20 @@ void test_hyper_apply_rmsnorm(std::uint32_t peer_count, std::uint32_t kHidden) {
     (void)hipFree(d_norm_out);
 }
 
-void test_tp4_oneshot() {
-    constexpr std::uint32_t kRows = 4u;
+void test_tp4_oneshot(std::uint32_t kRanks, std::uint32_t kRows) {
     constexpr std::uint32_t kHidden = 2560u;
     constexpr std::uint32_t kHc = 4u;
     constexpr std::uint32_t kWidth = kHc * kHidden;
     constexpr std::uint32_t kTopK = 10u;
-    constexpr std::uint32_t kGroupedRows = kRows * kTopK;
+    const std::uint32_t kGroupedRows = kRows * kTopK;
     constexpr std::uint32_t kRowStrideU4 = 512u;
-    constexpr std::uint32_t kRankStrideU4 = 16u * kRowStrideU4;
-    constexpr std::uint32_t kSlotStrideU4 = 4u * kRankStrideU4;
-    constexpr std::size_t kInboxBytes = 4ull * kSlotStrideU4 * sizeof(uint4);
-    constexpr std::size_t kFlagsWords = 16ull * 4ull * 4ull * 16ull;
+    constexpr std::uint32_t kRankStrideU4 = 64u * kRowStrideU4;
+    const std::uint32_t kSlotStrideU4 = kRanks * kRankStrideU4;
+    const std::size_t kInboxBytes = 4ull * kSlotStrideU4 * sizeof(uint4);
+    const std::size_t kFlagsWords = 64ull * 4ull * kRanks * 16ull;
     constexpr float kEps = 1e-6f;
 
-    std::vector<std::vector<shelf::bf16_t>> rank_vals(4u, std::vector<shelf::bf16_t>(kRows * kHidden));
+    std::vector<std::vector<shelf::bf16_t>> rank_vals(kRanks, std::vector<shelf::bf16_t>(kRows * kHidden));
     std::vector<shelf::bf16_t> expert_out(kGroupedRows * kHidden);
     std::vector<float> sel_weight(kRows * kTopK);
     std::vector<int32_t> slot_row_of(kRows * kTopK);
@@ -453,7 +452,7 @@ void test_tp4_oneshot() {
         }
         for (std::uint32_t i = 0u; i < kHidden; ++i) {
             shared_out[r * kHidden + i] = to_bf16(std::sin(0.013f * static_cast<float>(r * 17u + i)) * 0.4f);
-            for (std::uint32_t rk = 0u; rk < 4u; ++rk) {
+            for (std::uint32_t rk = 0u; rk < kRanks; ++rk) {
                 rank_vals[rk][r * kHidden + i] =
                     to_bf16(std::cos(0.011f * static_cast<float>(rk * 29u + r * 7u + i)) * 0.25f);
             }
@@ -500,7 +499,7 @@ void test_tp4_oneshot() {
     check(hipExtMallocWithFlags(reinterpret_cast<void**>(&d_peer_flags), kFlagsWords * sizeof(uint32_t),
                                 hipDeviceMallocFinegrained) == hipSuccess,
           "oneshot alloc peer_flags");
-    check(hipExtMallocWithFlags(reinterpret_cast<void**>(&d_seq), 16u * sizeof(uint32_t),
+    check(hipExtMallocWithFlags(reinterpret_cast<void**>(&d_seq), 64u * sizeof(uint32_t),
                                 hipDeviceMallocFinegrained) == hipSuccess,
           "oneshot alloc seq");
     check(hipMemset(d_my_inbox, 0, kInboxBytes) == hipSuccess, "oneshot zero my_inbox");
@@ -508,7 +507,7 @@ void test_tp4_oneshot() {
     check(hipMemset(d_my_flags, 0, kFlagsWords * sizeof(uint32_t)) == hipSuccess, "oneshot zero my_flags");
     check(hipMemset(d_peer_flags, 0, kFlagsWords * sizeof(uint32_t)) == hipSuccess, "oneshot zero peer_flags");
     constexpr uint32_t initial_seq = UINT32_MAX - 3u;
-    upload(d_seq, std::vector<uint32_t>(16u, initial_seq));
+    upload(d_seq, std::vector<uint32_t>(64u, initial_seq));
 
     shelf::bf16_t* d_expert = alloc<shelf::bf16_t>(expert_out.size());
     float* d_sel_w = alloc<float>(sel_weight.size());
@@ -531,7 +530,7 @@ void test_tp4_oneshot() {
 
     std::vector<uint16_t> h_inbox(kInboxBytes / sizeof(uint16_t), 0u);
     for (std::uint32_t slot = 0u; slot < 4u; ++slot) {
-        for (std::uint32_t rk = 1u; rk < 4u; ++rk) {
+        for (std::uint32_t rk = 1u; rk < kRanks; ++rk) {
             for (std::uint32_t r = 0u; r < kRows; ++r) {
                 const std::size_t dst_bf16 =
                     (static_cast<std::size_t>(slot) * kSlotStrideU4 +
@@ -548,6 +547,7 @@ void test_tp4_oneshot() {
 
     shelf::kernel::Tp4OneShotArgs args{};
     args.self_rank = 0u;
+    args.rank_count = kRanks;
     args.mode = shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm;
     args.has_moe_combine = true;
     args.moe_include_experts = true;
@@ -570,13 +570,9 @@ void test_tp4_oneshot() {
     args.moe_shared_gate_row_stride = 1u;
     args.eps = kEps;
     args.my_inbox = d_my_inbox;
-    args.peer_inbox[0] = d_peer_inbox;
-    args.peer_inbox[1] = d_peer_inbox;
-    args.peer_inbox[2] = d_peer_inbox;
+    for (std::uint32_t p = 0u; p + 1u < kRanks; ++p) args.peer_inbox[p] = d_peer_inbox;
     args.my_flags = d_my_flags;
-    args.peer_flags[0] = d_peer_flags;
-    args.peer_flags[1] = d_peer_flags;
-    args.peer_flags[2] = d_peer_flags;
+    for (std::uint32_t p = 0u; p + 1u < kRanks; ++p) args.peer_flags[p] = d_peer_flags;
     args.my_seq = d_seq;
     args.raw = d_raw;
     args.injection = d_inj;
@@ -588,6 +584,10 @@ void test_tp4_oneshot() {
     args.moe_slot_row_of = d_slot_row;
     args.moe_shared_output = d_shared;
     args.moe_shared_gate_weight = d_gate;
+    auto oversized = args;
+    oversized.rows = 65u;
+    check(shelf::kernel::launch_tp4_oneshot_ar_bf16(oversized, nullptr) == hipErrorInvalidValue,
+          "oneshot rejects rows above ring capacity");
 
     hipStream_t stream = nullptr;
     check(hipStreamCreate(&stream) == hipSuccess, "oneshot stream create");
@@ -608,8 +608,8 @@ void test_tp4_oneshot() {
         const uint32_t seq = initial_seq + i;
         const std::uint32_t slot = seq & 3u;
         for (std::uint32_t r = 0u; r < kRows; ++r) {
-            for (std::uint32_t rk = 1u; rk < 4u; ++rk) {
-                h_flags[((r * 4u + slot) * 4u + rk) * 16u] = seq;
+            for (std::uint32_t rk = 1u; rk < kRanks; ++rk) {
+                h_flags[((r * 4u + slot) * kRanks + rk) * 16u] = seq;
             }
         }
         check(hipMemcpy(d_my_flags, h_flags.data(), kFlagsWords * sizeof(uint32_t),
@@ -631,7 +631,7 @@ void test_tp4_oneshot() {
             double ss = 0.0;
             for (std::uint32_t i = 0u; i < kHidden; ++i) {
                 float y = 0.0f;
-                for (std::uint32_t rk = 0u; rk < 4u; ++rk) y += from_bf16(rank_vals[rk][r * kHidden + i]);
+                for (std::uint32_t rk = 0u; rk < kRanks; ++rk) y += from_bf16(rank_vals[rk][r * kHidden + i]);
                 const float app = from_bf16(raw[r * kWidth + h * kHidden + i]) +
                                   y * from_bf16(injection[r * kHc + h]);
                 const float app_bf = from_bf16(to_bf16(app));
@@ -645,6 +645,37 @@ void test_tp4_oneshot() {
                 max_norm = std::fmax(max_norm, std::fabs(from_bf16(norm_out[r * kWidth + h * kHidden + i]) - want));
             }
         }
+    }
+    if (kRanks == 2u || kRows > 16u) {
+        void** peers = alloc<void*>(1u);
+        upload(peers, std::vector<void*>{d_shared});
+        check(hipMemset(d_inj, 0, injection.size() * sizeof(shelf::bf16_t)) == hipSuccess,
+              "zero injection for normalization reference");
+        shelf::kernel::TpSumHyperApplyRmsNormArgs reference{};
+        reference.out = d_raw;
+        reference.norm_out = d_norm_out;
+        reference.own = d_shared;
+        reference.peers = peers;
+        reference.peer_count = 1u;
+        reference.raw = d_out;
+        reference.injection = d_inj;
+        reference.norm_weight = d_weight;
+        reference.rows = kRows;
+        reference.hidden = kHidden;
+        reference.hc = kHc;
+        reference.combine_stride = kHidden;
+        reference.raw_stride = kWidth;
+        reference.injection_stride = kHc;
+        reference.output_stride = kWidth;
+        reference.norm_output_stride = kWidth;
+        reference.eps = kEps;
+        check(shelf::kernel::launch_tp_sum_hyper_apply_rmsnorm_bf16(reference, stream) == hipSuccess &&
+              hipStreamSynchronize(stream) == hipSuccess, "normalization reference launch");
+        std::vector<shelf::bf16_t> expected(norm_out.size());
+        download(expected.data(), d_norm_out, expected.size());
+        check(std::memcmp(expected.data(), norm_out.data(), expected.size() * sizeof(expected[0])) == 0,
+              "oneshot normalization preserves reference BF16 bits");
+        (void)hipFree(peers);
     }
     check(max_apply <= 0.02f, "tp4 oneshot moe+hyper_apply matches CPU reference");
     check(max_norm <= 0.03f, "tp4 oneshot moe+hyper_apply+rmsnorm matches CPU reference");
@@ -830,7 +861,9 @@ int main() {
     test_hyper_apply();
     test_hyper_apply_rmsnorm(1u, 2560u);
     for (auto width : {255u, 2560u, 4096u, 5120u}) test_hyper_apply_rmsnorm(3u, width);
-    test_tp4_oneshot();
+    for (auto ranks : {2u, 4u}) {
+        for (auto rows : {1u, 31u, 32u, 33u, 64u}) test_tp4_oneshot(ranks, rows);
+    }
     test_quad_combine(16u, 2560u);
     for (auto rows : {1u, 2u, 3u, 7u}) test_quad_combine(rows, 255u);
     std::printf(g_fail == 0 ? "PASS\n" : "FAIL (%d)\n", g_fail);

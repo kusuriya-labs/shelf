@@ -159,6 +159,7 @@ enum class Tp4OneShotMode : uint32_t {
 
 struct Tp4OneShotArgs {
     uint32_t self_rank = 0;
+    uint32_t rank_count = 4;
     Tp4OneShotMode mode = Tp4OneShotMode::Plain;
     bool has_moe_combine = false;
     bool moe_include_experts = false;

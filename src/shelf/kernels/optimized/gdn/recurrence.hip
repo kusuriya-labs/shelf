@@ -767,7 +767,8 @@ __device__ __forceinline__ void gdn_recurrence_wmma_commit_body(GdnRecurrenceArg
     if (a.compact_delta == nullptr || a.compact_k == nullptr || a.compact_a == nullptr)
         return;
     const uint32_t req_rows = entry.row_count;
-    if (req_rows == 0u) return;
+    if (req_rows == 0u || (a.compact_row_indices == nullptr &&
+        static_cast<uint64_t>(entry.row_begin) + req_rows > a.compact_row_capacity)) return;
     __shared__ uint32_t bad_index;
     if (a.compact_row_indices != nullptr) {
         if (threadIdx.x == 0u) {
@@ -1095,7 +1096,7 @@ hipError_t launch_gdn_recurrence_f32_wmma_commit(
     const uint32_t vgroups = args.head_v / gdngfx12::kWv;
     const uint64_t grid_x = static_cast<uint64_t>(args.num_requests) * args.num_v_heads * vgroups;
     if (grid_x == 0u) return hipErrorInvalidValue;
-    const GdnRecurrenceArgs a = args;
+    GdnRecurrenceArgs a = args;
     const dim3 grid(static_cast<uint32_t>(grid_x));
     static const bool verify_fp32 = [] {
         const char* e = std::getenv("SHELF_GDN_VERIFY_FP32");
@@ -1109,6 +1110,7 @@ hipError_t launch_gdn_recurrence_f32_wmma_commit(
         args.head_k == 128u && (args.head_v % 32u) == 0u) {
         return launch_gdn_recurrence_f32_decode_vec_commit(a, stream, batch);
     }
+    a.compact_row_capacity = a.commit_row_limit();
     if (a.compact_exact_replay != 0u)
         shelf_gdn_recurrence_wmma_commit_exact<<<grid, gdngfx12::kWthreads, 0, stream>>>(a, batch);
     else

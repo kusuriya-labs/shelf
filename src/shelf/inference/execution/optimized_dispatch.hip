@@ -1582,6 +1582,9 @@ Result<OptimizedLaunchResult> try_launch_linear_int8_w32(
         const uint64_t scales_bytes =
             static_cast<uint64_t>(rows) * (e.cols >> 5u) * sizeof(float);
         const uint64_t total_scratch = codes_bytes + scales_bytes;
+        const uint64_t split_offset = (total_scratch + 255ull) & ~255ull;
+        const uint64_t max_split_bytes =
+            ::shelf::kernel::int8_w32_splitk_workspace_bytes(rows, e.rows, e.cols);
         const uint64_t in_bytes =
             (static_cast<uint64_t>(rows - 1u) * inv.row_stride + e.cols) * sizeof(::shelf::bf16_t);
         const uint64_t out_bytes =
@@ -1593,17 +1596,23 @@ Result<OptimizedLaunchResult> try_launch_linear_int8_w32(
             return pa + ab <= pb || pb + bb <= pa;
         };
         uint8_t* scratch = nullptr;
+        uint64_t scratch_cap = 0ull;
         const void* cands[3] = {ctx.exl3_accum, ctx.exl3_dense, ctx.exl3_xrot};
         const uint64_t caps[3] = {ctx.exl3_accum_bytes, ctx.exl3_dense_bytes,
                                   static_cast<uint64_t>(ctx.exl3_xrot_bytes)};
-        for (uint32_t ci = 0u; ci < 3u; ++ci) {
-            if (cands[ci] == nullptr || caps[ci] < total_scratch) continue;
-            if ((reinterpret_cast<uintptr_t>(cands[ci]) & 15u) != 0u) continue;
-            if (disjoint(cands[ci], total_scratch, inv.ptr, in_bytes) &&
-                disjoint(cands[ci], total_scratch, outv.ptr, out_bytes)) {
-                scratch = static_cast<uint8_t*>(const_cast<void*>(cands[ci]));
-                break;
+        const uint64_t full_scratch = max_split_bytes ? split_offset + max_split_bytes : total_scratch;
+        for (uint64_t probe_bytes : {full_scratch, total_scratch}) {
+            for (uint32_t ci = 0u; ci < 3u; ++ci) {
+                if (cands[ci] == nullptr || caps[ci] < probe_bytes) continue;
+                if ((reinterpret_cast<uintptr_t>(cands[ci]) & 15u) != 0u) continue;
+                if (disjoint(cands[ci], probe_bytes, inv.ptr, in_bytes) &&
+                    disjoint(cands[ci], probe_bytes, outv.ptr, out_bytes)) {
+                    scratch = static_cast<uint8_t*>(const_cast<void*>(cands[ci]));
+                    scratch_cap = probe_bytes;
+                    break;
+                }
             }
+            if (scratch != nullptr || full_scratch == total_scratch) break;
         }
         if (scratch != nullptr) {
             float* scales_ptr = reinterpret_cast<float*>(scratch + codes_bytes);
@@ -1614,12 +1623,20 @@ Result<OptimizedLaunchResult> try_launch_linear_int8_w32(
                 return Status::hip_error("int8 g32 quantize launch", hipGetErrorString(qerr),
                                          __FILE__, __LINE__);
             }
+            int32_t* split_ptr =
+                scratch_cap > split_offset
+                    ? reinterpret_cast<int32_t*>(scratch + split_offset)
+                    : nullptr;
+            const std::size_t split_bytes =
+                scratch_cap > split_offset
+                    ? static_cast<std::size_t>(scratch_cap - split_offset)
+                    : 0u;
             const hipError_t derr = ::shelf::kernel::launch_linear_int8_w32_w8a8_prequant(
                 scratch, e.cols, scales_ptr, e.cols >> 5u,
                 static_cast<const uint8_t*>(e.payload.block.codes),
                 static_cast<const ::shelf::fp16_t*>(e.payload.block.scales), out_ptr,
                 outv.row_stride, ::shelf::kernel::Int8W32GemmOutputDType::BF16, rows, e.rows,
-                e.cols, stream);
+                e.cols, stream, split_ptr, split_bytes);
             if (derr != hipSuccess) {
                 return Status::hip_error("int8 w32 w8a8 prequant launch", hipGetErrorString(derr),
                                          __FILE__, __LINE__);
@@ -3323,7 +3340,9 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                 if (!fused.ok() || fused.value().kind == OptimizedLaunchKind::Launched)
                     return fused;
             }
-            if (ctx.actual_rows >= 1u && ctx.actual_rows <= 16u) {
+            if (ctx.actual_rows >= 1u &&
+                (ctx.actual_rows <= 16u ||
+                 (ctx.actual_rows <= 64u && ctx.num_prefill_requests == 0u))) {
                 auto fused = try_launch_moe_grouped_gate_up_swiglu(
                     program, dispatch_index, dispatch_end, ctx, stream);
                 if (!fused.ok() || fused.value().kind == OptimizedLaunchKind::Launched)
@@ -3547,10 +3566,11 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                          uw.rows == 17408u && uw.cols == 5120u &&
                          w.rows == 5120u && w.cols == 17408u) ||
                         (gw.cols == 2560u &&
-                         (gw.rows == 640u || gw.rows == 256u || gw.rows == 128u) &&
+                         (gw.rows == 640u || gw.rows == 384u || gw.rows == 256u || gw.rows == 128u) &&
                          uw.rows == gw.rows && uw.cols == gw.cols &&
                          w.rows == gw.cols && w.cols == gw.rows);
-                    if (resolved.value() == PhysicalResolveStatus::Applicable && elem.rows >= 1u && elem.rows <= 16u &&
+                    const uint32_t max_swiglu_rows = ctx.num_prefill_requests == 0u ? 64u : 16u;
+                    if (resolved.value() == PhysicalResolveStatus::Applicable && elem.rows >= 1u && elem.rows <= max_swiglu_rows &&
                         shape_ok &&
                         (!ctx.tp_peer_armed || linear.output_slots[0] != ctx.tp_peer_value) &&
                         gw.experts == 1u && uw.experts == 1u && !gw.has_exl3_linear_dense2b() && !uw.has_exl3_linear_dense2b() &&
@@ -3702,10 +3722,12 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                     };
                     const size_t sig_bytes = ((size_t(sigmoid.rows - 1u) * sigmoid.out0_stride) + sigmoid.features) * 4u;
                     const size_t attn_bytes = ((size_t(product.rows - 1u) * product.in0_stride) + product.features) * 4u;
+                    const uint32_t max_attn_rows =
+                        (!qwen_moe && ctx.num_prefill_requests == 0u) ? 64u : 16u;
                     if (rs.value() == PhysicalResolveStatus::Applicable && rm.value() == PhysicalResolveStatus::Applicable &&
                         sigmoid.profile == ElementwiseProfile::SigmoidBf16ToF32 &&
                         product.profile == ElementwiseProfile::MulF32F32ToBf16 &&
-                        product.rows >= 1u && product.rows <= 16u && sigmoid.rows == product.rows &&
+                        product.rows >= 1u && product.rows <= max_attn_rows && sigmoid.rows == product.rows &&
                          sigmoid.features == w.cols && product.features == w.cols &&
                         disjoint(sigmoid.out0, sig_bytes, product.in0, attn_bytes) &&
                         gate.ok() && linear_out.ok() && gate.value().row_domain == linear_out.value().row_domain &&

@@ -5,6 +5,7 @@
 #include <shelf/runtime/batch/device_batch_context.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 
 namespace shelf::kernel {
@@ -83,6 +84,14 @@ struct GdnRecurrenceArgs {
     // 1: the verify kernel does not write the final state back (replay commits it).
     uint32_t skip_state_store = 0;
     uint32_t force_tree_chunk = 0;
+
+    uint32_t commit_row_limit() const noexcept {
+        const uint64_t limit = compact_row_indices ? compact_row_capacity : UINT32_MAX;
+        return static_cast<uint32_t>(std::min({
+            limit, compact_delta_layer_stride / num_v_heads / head_v,
+            compact_k_layer_stride / num_v_heads / head_k,
+            compact_a_layer_stride / num_v_heads}));
+    }
 };
 
 hipError_t
@@ -140,7 +149,7 @@ inline constexpr uint32_t kGdnRecurrenceWmmaK = 128u;
 inline constexpr uint32_t kGdnRecurrenceWmmaVGroup = 64u;
 inline constexpr uint32_t kGdnRecurrenceVerifyBatchRows = 64u;
 inline constexpr uint32_t kGdnRecurrenceVerifyRowsPerRequest = 8u;
-inline constexpr uint32_t kGdnRecurrenceVerifyMaxRequests = 8u;
+inline constexpr uint32_t kGdnRecurrenceVerifyMaxRequests = 16u;
 // Launch-time bound of the verify kernel itself (one block per request, so it is
 // not tied to the M32 tuning range above). Batched DFlash2 verify relies on it.
 inline constexpr uint32_t kGdnRecurrenceVerifyLaunchMaxRequests = 64u;

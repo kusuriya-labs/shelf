@@ -572,26 +572,27 @@ int main() {
               "tree branch parent conv equals chain control");
     }
 
-    {
-        constexpr uint32_t kBatchSlots = shelf::kernel::GdnCommitBatch::capacity;
+    constexpr uint32_t commit_capacity = shelf::kernel::GdnCommitBatch::capacity;
+    for (const uint32_t request_count : {1u, 8u, 9u, 16u, 17u, commit_capacity}) {
+        constexpr uint32_t pool_slots = commit_capacity + 1u;
         constexpr uint32_t kBatchLayers = 2u;
-        constexpr uint32_t kBatchTotalRows = 3u * kBatchSlots;
-        uint32_t row_begins[kBatchSlots], row_counts[kBatchSlots], hist_rows[kBatchSlots];
-        for (uint32_t s = 0; s < kBatchSlots; ++s) {
-            row_begins[s] = 3u * s;
-            row_counts[s] = (s + 2u) % 4u;
-            hist_rows[s] = row_begins[s] + (row_counts[s] ? row_counts[s] - 1u : 0u);
+        const uint32_t kBatchTotalRows = 3u * request_count;
+        std::vector<uint32_t> row_begins(request_count), row_counts(request_count), hist_rows(request_count);
+        for (uint32_t i = 0; i < request_count; ++i) {
+            row_begins[i] = i * 3u;
+            row_counts[i] = (i + 1u) % 4u;
+            hist_rows[i] = row_begins[i] + (row_counts[i] ? row_counts[i] - 1u : 0u);
         }
 
         const GdnStatePoolLayout blayout =
-            GdnStatePoolLayout::make(kBatchLayers, conv_dim, 3u, kNumVHeads, kHeadK, kHeadV);
-        auto bpool_seq_res = GdnStatePool::create(arena, kBatchSlots, blayout);
-        auto bpool_bat_res = GdnStatePool::create(arena, kBatchSlots, blayout);
+            GdnStatePoolLayout::make(kBatchLayers, conv_dim, 3u, 2u, kHeadK, kHeadV);
+        auto bpool_seq_res = GdnStatePool::create(arena, pool_slots, blayout);
+        auto bpool_bat_res = GdnStatePool::create(arena, pool_slots, blayout);
         check(bpool_seq_res.ok() && bpool_bat_res.ok(), "batch commit pools create");
         if (bpool_seq_res.ok() && bpool_bat_res.ok()) {
             GdnStatePool bpool_seq = bpool_seq_res.release();
             GdnStatePool bpool_bat = bpool_bat_res.release();
-            for (uint32_t s = 0u; s < kBatchSlots; ++s) {
+            for (uint32_t s = 0u; s < pool_slots; ++s) {
                 check(bpool_seq.initialize(s, stream).ok() && bpool_bat.initialize(s, stream).ok(),
                       "batch commit pool init");
             }
@@ -600,9 +601,9 @@ int main() {
             const GdnStatePoolDeviceView sv = bpool_seq.device_view();
             const GdnStatePoolDeviceView bv = bpool_bat.device_view();
             const std::size_t rec_total =
-                static_cast<std::size_t>(kBatchSlots) * sv.recurrent_slot_stride;
+                static_cast<std::size_t>(pool_slots) * sv.recurrent_slot_stride;
             const std::size_t conv_total =
-                static_cast<std::size_t>(kBatchSlots) * sv.conv_slot_stride;
+                static_cast<std::size_t>(pool_slots) * sv.conv_slot_stride;
             const std::size_t hist_conv_total =
                 static_cast<std::size_t>(kBatchTotalRows) * bhist_res.value().conv.dim(1);
             std::vector<StateScalar> init_rec(rec_total);
@@ -624,16 +625,16 @@ int main() {
                             hist_conv_total * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess,
                   "batch commit init upload");
 
-            const std::size_t delta_lstride = static_cast<std::size_t>(kBatchTotalRows) * v_feat;
+            const std::size_t delta_lstride = static_cast<std::size_t>(kBatchTotalRows) * (2u * kHeadV);
             const std::size_t k_lstride =
-                static_cast<std::size_t>(kBatchTotalRows) * kNumVHeads * kHeadK;
+                static_cast<std::size_t>(kBatchTotalRows) * 2u * kHeadK;
             const std::size_t a_lstride =
-                static_cast<std::size_t>(kBatchTotalRows) * kNumVHeads;
+                static_cast<std::size_t>(kBatchTotalRows) * 2u;
             shelf::gpu::Tensor d_delta, d_k, d_a, d_descs;
             check(alloc_f32(arena, {kBatchLayers * delta_lstride}, d_delta) &&
                   alloc_f32(arena, {kBatchLayers * k_lstride}, d_k) &&
                   alloc_f32(arena, {kBatchLayers * a_lstride}, d_a) &&
-                  alloc_u8(arena, kBatchSlots * sizeof(::shelf::runtime::DeviceRequestDescriptor),
+                  alloc_u8(arena, request_count * sizeof(::shelf::runtime::DeviceRequestDescriptor),
                            d_descs),
                   "batch compact log alloc");
             std::vector<float> h_delta(kBatchLayers * delta_lstride);
@@ -658,17 +659,18 @@ int main() {
             compact.k_layer_stride = k_lstride;
             compact.a_layer_stride = a_lstride;
 
-            std::vector<::shelf::runtime::DeviceRequestDescriptor> hdescs(kBatchSlots);
+            std::vector<::shelf::runtime::DeviceRequestDescriptor> hdescs(request_count);
             shelf::kernel::GdnCommitBatch commits{};
-            commits.count = kBatchSlots;
-            std::vector<::shelf::runtime::GdnConvRestoreEntry> restores(kBatchSlots);
-            for (uint32_t s = 0u; s < kBatchSlots; ++s) {
-                hdescs[s].request_handle.slot = s;
+            commits.count = request_count;
+            std::vector<::shelf::runtime::GdnConvRestoreEntry> restores(request_count);
+            for (uint32_t s = 0u; s < request_count; ++s) {
+                const uint32_t slot = (3u + 7u * s) % pool_slots;
+                hdescs[s].request_handle.slot = slot;
                 hdescs[s].request_handle.generation = 1u;
                 hdescs[s].row_begin = row_begins[s];
                 hdescs[s].row_count = row_counts[s];
-                commits.entries[s] = {s, row_begins[s], row_counts[s]};
-                restores[s].slot = s;
+                commits.entries[s] = {slot, row_begins[s], row_counts[s]};
+                restores[s].slot = slot;
                 restores[s].history_row = hist_rows[s];
             }
             auto* d_desc_ptr = reinterpret_cast<::shelf::runtime::DeviceRequestDescriptor*>(
@@ -678,25 +680,25 @@ int main() {
                             hipMemcpyHostToDevice) == hipSuccess,
                   "batch descs upload");
 
-            for (uint32_t s = 0u; s < kBatchSlots; ++s) {
+            for (uint32_t s = 0u; s < request_count; ++s) {
                 check(::shelf::runtime::restore_gdn_spec_conv(
-                          bpool_seq, s, bhist_res.value(), hist_rows[s], stream).ok(),
+                          bpool_seq, hdescs[s].request_handle.slot, bhist_res.value(), hist_rows[s], stream).ok(),
                       "seq conv restore");
                 if (row_counts[s] == 0u) continue;
                 check(::shelf::runtime::commit_gdn_compact_log(
-                          bpool_seq, s, compact, d_desc_ptr + s, row_counts[s], kKeyHeads,
+                          bpool_seq, hdescs[s].request_handle.slot, compact, d_desc_ptr + s, row_counts[s], 1u,
                           stream, nullptr, 0u, true).ok(),
                       "seq compact commit");
             }
             check(::shelf::runtime::restore_gdn_spec_conv_batch(
-                      bpool_bat, bhist_res.value(), restores.data(), kBatchSlots, stream).ok(),
+                      bpool_bat, bhist_res.value(), restores.data(), request_count, stream).ok(),
                   "batch conv restore");
             check(::shelf::runtime::commit_gdn_compact_log_batch(
-                      bpool_bat, compact, commits, kKeyHeads, stream, true).ok(),
+                      bpool_bat, compact, commits, 1u, stream, true).ok(),
                   "batch compact commit");
             auto commit = [&](const shelf::kernel::GdnCommitBatch& batch) {
                 return ::shelf::runtime::commit_gdn_compact_log_batch(
-                    bpool_bat, compact, batch, kKeyHeads, stream, true);
+                    bpool_bat, compact, batch, 1u, stream, true);
             };
             shelf::kernel::GdnCommitBatch invalid{};
             check(commit(invalid).ok(), "empty commit");
@@ -708,16 +710,28 @@ int main() {
             invalid.count = invalid.capacity + 1;
             check(!commit(invalid).ok(), "commit rejects oversized descriptor batch");
             invalid = commits;
+            invalid.count = 2u;
             invalid.entries[1].slot = invalid.entries[0].slot;
             check(!commit(invalid).ok(), "commit rejects duplicate slots");
             auto duplicate = restores;
-            duplicate.back().slot = duplicate.front().slot;
+            duplicate.push_back(duplicate.front());
             check(!::shelf::runtime::restore_gdn_spec_conv_batch(
-                      bpool_bat, bhist_res.value(), duplicate.data(), kBatchSlots, stream).ok(),
+                      bpool_bat, bhist_res.value(), duplicate.data(), static_cast<uint32_t>(duplicate.size()), stream).ok(),
                   "conv restore rejects duplicate destinations");
             check(::shelf::runtime::restore_gdn_spec_conv_batch(
                       bpool_bat, bhist_res.value(), nullptr, 0, stream).ok(),
                   "empty conv restore");
+            auto out_of_range = hdescs.front();
+            out_of_range.row_begin = kBatchTotalRows;
+            check(hipMemcpyAsync(d_desc_ptr, &out_of_range, sizeof(out_of_range),
+                                 hipMemcpyHostToDevice, stream) == hipSuccess,
+                  "upload descriptor at log boundary");
+            for (bool exact : {false, true}) {
+                check(::shelf::runtime::commit_gdn_compact_log(
+                          bpool_bat, out_of_range.request_handle.slot, compact, d_desc_ptr, 1u,
+                          1u, stream, nullptr, 0u, exact).ok(),
+                      "out-of-range descriptor leaves state unchanged");
+            }
             check(hipStreamSynchronize(stream) == hipSuccess, "batch commit sync");
 
             std::vector<StateScalar> got_seq_rec(rec_total), got_bat_rec(rec_total);

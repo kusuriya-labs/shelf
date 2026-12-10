@@ -473,7 +473,9 @@ __device__ __forceinline__ void gdn_recurrence_decode_vec_commit_body(const GdnR
     const uint32_t vgroups = hv / kVTile;
     const uint32_t vg = blockIdx.x % vgroups;
     const uint32_t v_head = blockIdx.x / vgroups;
-    if (v_head >= a.num_v_heads || a.num_requests == 0u) return;
+    const uint32_t request_index = blockIdx.y;
+    const uint32_t li = blockIdx.z;
+    if (v_head >= a.num_v_heads || request_index >= a.num_requests || li >= a.num_gdn_states) return;
     if (a.compact_delta == nullptr || a.compact_k == nullptr || a.compact_a == nullptr) return;
 
     __shared__ uint32_t bad_index;
@@ -503,69 +505,66 @@ __device__ __forceinline__ void gdn_recurrence_decode_vec_commit_body(const GdnR
     const uint64_t vdim = static_cast<uint64_t>(a.num_v_heads) * hv;
     const uint64_t qkdim = static_cast<uint64_t>(a.num_v_heads) * kWk;
 
-    for (uint32_t request_index = 0u; request_index < a.num_requests; ++request_index) {
-        const GdnCommitEntry entry = a.requests == nullptr
-            ? batch.entries[request_index]
-            : GdnCommitEntry{a.requests[request_index].request_handle.slot,
-                             a.requests[request_index].row_begin, a.compact_rows};
-        const uint32_t slot = entry.slot;
-        if (slot >= a.max_sequences) continue;
-        const uint32_t req_rows = entry.row_count;
-        if (req_rows == 0u) continue;
-        const uint32_t row_begin = entry.row_begin;
+    const GdnCommitEntry entry = a.requests == nullptr
+        ? batch.entries[request_index]
+        : GdnCommitEntry{a.requests[request_index].request_handle.slot,
+                         a.requests[request_index].row_begin, a.compact_rows};
+    const uint32_t slot = entry.slot;
+    if (slot >= a.max_sequences) return;
+    const uint32_t req_rows = entry.row_count;
+    if (req_rows == 0u || (a.compact_row_indices == nullptr &&
+        static_cast<uint64_t>(entry.row_begin) + req_rows > a.compact_row_capacity)) return;
+    const uint32_t row_begin = entry.row_begin;
 
-        for (uint32_t li = 0u; li < a.num_gdn_states; ++li) {
-            ::shelf::state::GdnStateScalar* const state_head = a.recurrent_state
-                + static_cast<uint64_t>(slot) * a.recurrent_slot_stride
-                + static_cast<uint64_t>(li) * a.recurrent_layer_stride
-                + static_cast<uint64_t>(v_head) * kWk * hv
-                + v0 + lane_v4 * 4u;
-            const uint64_t dbase = static_cast<uint64_t>(li) * a.compact_delta_layer_stride;
-            const uint64_t kbase = static_cast<uint64_t>(li) * a.compact_k_layer_stride;
-            const uint64_t abase = static_cast<uint64_t>(li) * a.compact_a_layer_stride;
+    ::shelf::state::GdnStateScalar* const state_head = a.recurrent_state
+        + static_cast<uint64_t>(slot) * a.recurrent_slot_stride
+        + static_cast<uint64_t>(li) * a.recurrent_layer_stride
+        + static_cast<uint64_t>(v_head) * kWk * hv
+        + v0 + lane_v4 * 4u;
+    const uint64_t dbase = static_cast<uint64_t>(li) * a.compact_delta_layer_stride;
+    const uint64_t kbase = static_cast<uint64_t>(li) * a.compact_k_layer_stride;
+    const uint64_t abase = static_cast<uint64_t>(li) * a.compact_a_layer_stride;
 
-            float4 s_reg[kReps];
-            #pragma unroll
-            for (uint32_t r = 0u; r < kReps; ++r) {
-                const uint32_t kk = k_wave_base + r * kKStride + lane_k;
-                s_reg[r] = *reinterpret_cast<const float4*>(state_head + static_cast<size_t>(kk) * hv);
-            }
+    float4 s_reg[kReps];
+    #pragma unroll
+    for (uint32_t r = 0u; r < kReps; ++r) {
+        const uint32_t kk = k_wave_base + r * kKStride + lane_k;
+        s_reg[r] = *reinterpret_cast<const float4*>(state_head + static_cast<size_t>(kk) * hv);
+    }
 
-            for (uint32_t i = 0u; i < req_rows; ++i) {
-                const uint32_t row = a.compact_row_indices != nullptr
-                                         ? static_cast<uint32_t>(a.compact_row_indices[i])
-                                         : (row_begin + i);
-                const float egv = a.compact_a[abase + static_cast<size_t>(row) * a.num_v_heads +
-                                              static_cast<size_t>(v_head)];
-                const float* dp = a.compact_delta + dbase + static_cast<size_t>(row) * vdim +
-                                  static_cast<size_t>(v_head) * hv + v0 + lane_v4 * 4u;
-                float4 dl;
-                if ((reinterpret_cast<uintptr_t>(dp) & 15u) == 0u) {
-                    dl = *reinterpret_cast<const float4*>(dp);
-                } else {
-                    dl.x = dp[0];
-                    dl.y = dp[1];
-                    dl.z = dp[2];
-                    dl.w = dp[3];
-                }
-                const float kl = a.compact_k[kbase + static_cast<size_t>(row) * qkdim +
-                                             static_cast<size_t>(v_head) * kWk + tid];
-                #pragma unroll
-                for (uint32_t r = 0u; r < kReps; ++r) {
-                    const float kr = __shfl(kl, r * kKStride + lane_k);
-                    s_reg[r].x = __fmaf_rn(s_reg[r].x, egv, kr * dl.x);
-                    s_reg[r].y = __fmaf_rn(s_reg[r].y, egv, kr * dl.y);
-                    s_reg[r].z = __fmaf_rn(s_reg[r].z, egv, kr * dl.z);
-                    s_reg[r].w = __fmaf_rn(s_reg[r].w, egv, kr * dl.w);
-                }
-            }
-
-            #pragma unroll
-            for (uint32_t r = 0u; r < kReps; ++r) {
-                const uint32_t kk = k_wave_base + r * kKStride + lane_k;
-                *reinterpret_cast<float4*>(state_head + static_cast<size_t>(kk) * hv) = s_reg[r];
-            }
+    for (uint32_t i = 0u; i < req_rows; ++i) {
+        const uint32_t row = a.compact_row_indices != nullptr
+                                 ? static_cast<uint32_t>(a.compact_row_indices[i])
+                                 : (row_begin + i);
+        const float egv = a.compact_a[abase + static_cast<size_t>(row) * a.num_v_heads +
+                                      static_cast<size_t>(v_head)];
+        const float* dp = a.compact_delta + dbase + static_cast<size_t>(row) * vdim +
+                          static_cast<size_t>(v_head) * hv + v0 + lane_v4 * 4u;
+        float4 dl;
+        if ((reinterpret_cast<uintptr_t>(dp) & 15u) == 0u) {
+            dl = *reinterpret_cast<const float4*>(dp);
+        } else {
+            dl.x = dp[0];
+            dl.y = dp[1];
+            dl.z = dp[2];
+            dl.w = dp[3];
         }
+        const float kl = a.compact_k[kbase + static_cast<size_t>(row) * qkdim +
+                                     static_cast<size_t>(v_head) * kWk + tid];
+        #pragma unroll
+        for (uint32_t r = 0u; r < kReps; ++r) {
+            const float kr = __shfl(kl, r * kKStride + lane_k);
+            s_reg[r].x = __fmaf_rn(s_reg[r].x, egv, kr * dl.x);
+            s_reg[r].y = __fmaf_rn(s_reg[r].y, egv, kr * dl.y);
+            s_reg[r].z = __fmaf_rn(s_reg[r].z, egv, kr * dl.z);
+            s_reg[r].w = __fmaf_rn(s_reg[r].w, egv, kr * dl.w);
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t r = 0u; r < kReps; ++r) {
+        const uint32_t kk = k_wave_base + r * kKStride + lane_k;
+        *reinterpret_cast<float4*>(state_head + static_cast<size_t>(kk) * hv) = s_reg[r];
     }
 }
 
@@ -661,10 +660,13 @@ hipError_t launch_gdn_recurrence_f32_decode_vec_commit(
         return hipErrorInvalidValue;
     const uint32_t vgroups = args.head_v / kVTile;
     const uint64_t grid_x = static_cast<uint64_t>(args.num_v_heads) * vgroups;
-    if (grid_x == 0u || grid_x > 65535u) return hipErrorInvalidValue;
-    const GdnRecurrenceArgs a = args;
+    if (grid_x == 0u || grid_x > 65535u || args.num_requests > 65535u ||
+        args.num_gdn_states > 65535u)
+        return hipErrorInvalidValue;
+    GdnRecurrenceArgs a = args;
+    a.compact_row_capacity = a.commit_row_limit();
     gdn_decode_impl::shelf_gdn_recurrence_decode_vec_commit_v32_t128<<<
-        dim3(static_cast<uint32_t>(grid_x)),
+        dim3(static_cast<uint32_t>(grid_x), args.num_requests, args.num_gdn_states),
         kThreads, 0, stream>>>(a, batch);
     return hipGetLastError();
 }

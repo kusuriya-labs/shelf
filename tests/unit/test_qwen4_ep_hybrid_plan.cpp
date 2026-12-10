@@ -339,6 +339,12 @@ void test_graph_key_distinguishes_flags_and_generations() {
     b = a;
     b.ep_buffer_generation = 3u;
     check(!(a == b), "ep_buffer_generation invalidates stale graph key");
+    b = a;
+    b.num_verify_requests = 2u;
+    check(!(a == b), "num_verify_requests invalidates stale graph key");
+    b = a;
+    b.request_shape_sig = 42u;
+    check(!(a == b), "request_shape_sig invalidates stale graph key");
 }
 
 void test_tp4_moe_workspace_alias() {
@@ -362,6 +368,11 @@ void test_tp4_moe_workspace_alias() {
     check(!shelf::runtime::tp4_oneshot_target_eligible(target), "another row still reads expert output");
     target.rows = 1;
     check(shelf::runtime::tp4_oneshot_target_eligible(target), "single block stages all expert inputs");
+    target.rows = 64;
+    target.moe_combine = {};
+    check(shelf::runtime::tp4_oneshot_target_eligible(target), "oneshot supports 64 verify rows");
+    target.rows = 65;
+    check(!shelf::runtime::tp4_oneshot_target_eligible(target), "oneshot rejects >64 rows");
 }
 
 void test_tp4_kv_replication_mod4_and_schedule() {

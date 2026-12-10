@@ -843,6 +843,7 @@ public:
         if (!lowered.ok()) return lowered.status();
         input.lowered = lowered.release();
         input.exl3_linear_shape = shelf::qwen4::exp::mtp_exl3_linear_shape(model_->weights());
+        input.extended_async_verify = true;
         note_qwen4_head_override(lm_head_override, input.exl3_linear_shape);
         input.hidden_width = mtp_token_hidden_width();
         input.wide_hidden = true;

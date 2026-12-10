@@ -234,25 +234,41 @@ __device__ __forceinline__ float hc_warp_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ float hc_dot8_i8_bf16(uint2 wv, uint4 xv) {
-    const uint32_t ww[2] = {wv.x, wv.y};
-    const uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
+__device__ __forceinline__ uint32_t hc_i8x2_to_bf16x2(int32_t a, int32_t b) {
+    const uint32_t fa = __float_as_uint(static_cast<float>(a)) >> 16u;
+    const uint32_t fb = __float_as_uint(static_cast<float>(b)) & 0xFFFF0000u;
+    return fa | fb;
+}
+
+__device__ __forceinline__ float hc_accumulate_bf16_pair(uint32_t a, uint32_t b, float acc) {
+    acc = __fmaf_rn(__uint_as_float(a << 16u), __uint_as_float(b << 16u), acc);
+    return __fmaf_rn(__uint_as_float(a & 0xFFFF0000u), __uint_as_float(b & 0xFFFF0000u), acc);
+}
+
+__device__ __forceinline__ void hc_unpack_i8x8_to_bf16x2(uint2 wv, uint32_t (&wb)[4]) {
+    wb[0] = hc_i8x2_to_bf16x2(static_cast<int8_t>(wv.x & 0xFFu),
+                              static_cast<int8_t>((wv.x >> 8u) & 0xFFu));
+    wb[1] = hc_i8x2_to_bf16x2(static_cast<int8_t>((wv.x >> 16u) & 0xFFu),
+                              static_cast<int8_t>((wv.x >> 24u) & 0xFFu));
+    wb[2] = hc_i8x2_to_bf16x2(static_cast<int8_t>(wv.y & 0xFFu),
+                              static_cast<int8_t>((wv.y >> 8u) & 0xFFu));
+    wb[3] = hc_i8x2_to_bf16x2(static_cast<int8_t>((wv.y >> 16u) & 0xFFu),
+                              static_cast<int8_t>((wv.y >> 24u) & 0xFFu));
+}
+
+__device__ __forceinline__ float hc_dot8_bf16x2(const uint32_t (&wb)[4], uint4 xv) {
     float dot = 0.0f;
-#pragma unroll
-    for (uint32_t p = 0u; p < 2u; ++p) {
-        const uint32_t cw = ww[p];
-        const float w0 = static_cast<float>(static_cast<int8_t>(cw & 0xFFu));
-        const float w1 = static_cast<float>(static_cast<int8_t>((cw >> 8u) & 0xFFu));
-        const float w2 = static_cast<float>(static_cast<int8_t>((cw >> 16u) & 0xFFu));
-        const float w3 = static_cast<float>(static_cast<int8_t>((cw >> 24u) & 0xFFu));
-        const uint32_t xa = xw[2u * p];
-        const uint32_t xb = xw[2u * p + 1u];
-        dot = __fmaf_rn(w0, __uint_as_float((xa & 0xFFFFu) << 16u), dot);
-        dot = __fmaf_rn(w1, __uint_as_float(xa & 0xFFFF0000u), dot);
-        dot = __fmaf_rn(w2, __uint_as_float((xb & 0xFFFFu) << 16u), dot);
-        dot = __fmaf_rn(w3, __uint_as_float(xb & 0xFFFF0000u), dot);
-    }
+    dot = hc_accumulate_bf16_pair(wb[0], xv.x, dot);
+    dot = hc_accumulate_bf16_pair(wb[1], xv.y, dot);
+    dot = hc_accumulate_bf16_pair(wb[2], xv.z, dot);
+    dot = hc_accumulate_bf16_pair(wb[3], xv.w, dot);
     return dot;
+}
+
+__device__ __forceinline__ float hc_dot8_i8_bf16(uint2 wv, uint4 xv) {
+    uint32_t wb[4];
+    hc_unpack_i8x8_to_bf16x2(wv, wb);
+    return hc_dot8_bf16x2(wb, xv);
 }
 
 template <uint32_t kRowsTile, bool kExact>
@@ -1477,7 +1493,10 @@ __global__ __launch_bounds__(kHcReadFusedThreads, 2) void hyper_read_fused_int8_
                 for (uint32_t g = grp_id; g < k_groups; g += 128u) {
                     const uint32_t k_off = (g << 5u) + (half_in_grp << 4u);
                     const uint4 wv = *reinterpret_cast<const uint4*>(code_row + k_off);
-                    const uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
+                    uint32_t wb0[4];
+                    uint32_t wb1[4];
+                    hc_unpack_i8x8_to_bf16x2(make_uint2(wv.x, wv.y), wb0);
+                    hc_unpack_i8x8_to_bf16x2(make_uint2(wv.z, wv.w), wb1);
                     const float scale = __half2float(scale_row[g]);
 #pragma unroll
                     for (uint32_t r = 0u; r < kProjTile; ++r) {
@@ -1486,22 +1505,11 @@ __global__ __launch_bounds__(kHcReadFusedThreads, 2) void hyper_read_fused_int8_
                                 normed_base + static_cast<uint64_t>(first + r) * args.normed_stride + k_off;
                             const uint4 x0 = *reinterpret_cast<const uint4*>(hp);
                             const uint4 x1 = *reinterpret_cast<const uint4*>(hp + 8u);
-                            const uint32_t xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
-                            float dot = 0.0f;
-#pragma unroll
-                            for (uint32_t p = 0u; p < 4u; ++p) {
-                                const uint32_t cw = ww[p];
-                                const float w0 = static_cast<float>(static_cast<int8_t>(cw & 0xFFu));
-                                const float w1 = static_cast<float>(static_cast<int8_t>((cw >> 8u) & 0xFFu));
-                                const float w2 = static_cast<float>(static_cast<int8_t>((cw >> 16u) & 0xFFu));
-                                const float w3 = static_cast<float>(static_cast<int8_t>((cw >> 24u) & 0xFFu));
-                                const uint32_t xa = xw[2u * p];
-                                const uint32_t xb = xw[2u * p + 1u];
-                                dot = __fmaf_rn(w0, __uint_as_float((xa & 0xFFFFu) << 16u), dot);
-                                dot = __fmaf_rn(w1, __uint_as_float(xa & 0xFFFF0000u), dot);
-                                dot = __fmaf_rn(w2, __uint_as_float((xb & 0xFFFFu) << 16u), dot);
-                                dot = __fmaf_rn(w3, __uint_as_float(xb & 0xFFFF0000u), dot);
-                            }
+                            float dot = hc_dot8_bf16x2(wb0, x0);
+                            dot = hc_accumulate_bf16_pair(wb1[0], x1.x, dot);
+                            dot = hc_accumulate_bf16_pair(wb1[1], x1.y, dot);
+                            dot = hc_accumulate_bf16_pair(wb1[2], x1.z, dot);
+                            dot = hc_accumulate_bf16_pair(wb1[3], x1.w, dot);
                             acc[r] = __fmaf_rn(dot, scale, acc[r]);
                         }
                     }
@@ -1619,13 +1627,14 @@ __global__ __launch_bounds__(kHcReadFusedThreads, 2) void hyper_read_fused_int8_
 
                 for (uint32_t g = grp_in_wave; g < up_groups; g += 8u) {
                     const uint32_t k_off = (g << 5u) + (lane4 << 3u);
-                    uint2 wv[4];
+                    uint32_t wb[4][4];
                     float ws[4];
 #pragma unroll
                     for (uint32_t h = 0u; h < 4u; ++h) {
                         const uint64_t row_idx = static_cast<uint64_t>(h) * args.hidden + i;
-                        wv[h] = *reinterpret_cast<const uint2*>(
+                        const uint2 wv = *reinterpret_cast<const uint2*>(
                             up_codes + row_idx * args.lowrank + k_off);
+                        hc_unpack_i8x8_to_bf16x2(wv, wb[h]);
                         ws[h] = __half2float(up_scales[row_idx * up_groups + g]);
                     }
 #pragma unroll
@@ -1641,7 +1650,7 @@ __global__ __launch_bounds__(kHcReadFusedThreads, 2) void hyper_read_fused_int8_
 #pragma unroll
                             for (uint32_t h = 0u; h < 4u; ++h) {
                                 gate_sum[r][h] =
-                                    __fmaf_rn(hc_dot8_i8_bf16(wv[h], xv), ws[h], gate_sum[r][h]);
+                                    __fmaf_rn(hc_dot8_bf16x2(wb[h], xv), ws[h], gate_sum[r][h]);
                             }
                         }
                     }
@@ -1696,7 +1705,9 @@ bool hyper_up_mix_wide_eligible(const HyperUpMixArgs& args) noexcept {
         args.normed_stride < static_cast<uint64_t>(args.hc) * args.hidden ||
         args.output_stride < args.hidden) return false;
     if (args.hc != 4u) return false;
-    if (args.rows <= 16u || args.hidden == 0u || args.k == 0u) return false;
+    const uint32_t min_wide_rows =
+        (args.up_is_int8_w32 != 0u && args.act_is_int8_g32 != 0u) ? 8u : 16u;
+    if (args.rows <= min_wide_rows || args.hidden == 0u || args.k == 0u) return false;
     if ((args.hidden & 15u) != 0u) return false;
     if ((args.normed_stride & 7u) != 0u || (args.output_stride & 7u) != 0u) return false;
     if ((reinterpret_cast<uintptr_t>(args.up_weight) & 15u) != 0u ||
@@ -1752,7 +1763,17 @@ hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream) {
     if (wide_enabled && hyper_up_mix_wide_eligible(args)) {
         constexpr uint32_t kCh = 16u;
         if (is_int8_w32 && args.act_is_int8_g32 != 0u) {
-            if (args.rows <= 64u) {
+            if (args.rows <= 16u) {
+                constexpr uint32_t kTile = 16u;
+                const dim3 grid(args.hidden / kCh, 1u + (args.rows - 1u) / kTile);
+                hyper_up_mix_wide_w8a8_pq_kernel<4u, kTile, 64u>
+                    <<<grid, (kTile / 16u) * 32u, 0, stream>>>(args);
+            } else if (args.rows <= 32u) {
+                constexpr uint32_t kTile = 32u;
+                const dim3 grid(args.hidden / kCh, 1u + (args.rows - 1u) / kTile);
+                hyper_up_mix_wide_w8a8_pq_kernel<4u, kTile, 64u>
+                    <<<grid, (kTile / 16u) * 32u, 0, stream>>>(args);
+            } else if (args.rows <= 64u) {
                 constexpr uint32_t kTile = 64u;
                 const dim3 grid(args.hidden / kCh, 1u + (args.rows - 1u) / kTile);
                 hyper_up_mix_wide_w8a8_pq_kernel<4u, kTile, 64u>
@@ -2031,9 +2052,13 @@ hipError_t launch_hyper_read_fused_int8_w32(
         hyper_read_fused_int8_w32_kernel<1u, true><<<grid, kHcReadFusedThreads, 0, stream>>>(args);
     } else if (args.rows == 2u) {
         hyper_read_fused_int8_w32_kernel<2u, true><<<grid, kHcReadFusedThreads, 0, stream>>>(args);
-    } else if (args.rows <= 4u) {
+    } else if (args.rows == 4u) {
+        hyper_read_fused_int8_w32_kernel<4u, true><<<grid, kHcReadFusedThreads, 0, stream>>>(args);
+    } else if (args.rows < 4u) {
         hyper_read_fused_int8_w32_kernel<4u, false><<<grid, kHcReadFusedThreads, 0, stream>>>(args);
-    } else if (args.rows <= 8u) {
+    } else if (args.rows == 8u) {
+        hyper_read_fused_int8_w32_kernel<8u, true><<<grid, kHcReadFusedThreads, 0, stream>>>(args);
+    } else if (args.rows < 8u) {
         hyper_read_fused_int8_w32_kernel<8u, false><<<grid, kHcReadFusedThreads, 0, stream>>>(args);
     } else {
         hyper_read_fused_int8_w32_kernel<16u, false>

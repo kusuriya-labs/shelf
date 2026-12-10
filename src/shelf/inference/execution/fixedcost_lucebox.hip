@@ -135,7 +135,8 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox(
     for (size_t j = i + 4; exclusive && j < p.dispatches.size(); ++j)
         for (uint32_t k = 0; k < p.dispatches[j].input_count; ++k)
             if (p.dispatches[j].input_slots[k] == c.output_slots[0]) exclusive = false;
-    if (rq_enabled && exclusive && rows <= 16u && ctx.num_prefill_requests == 0u &&
+    const uint32_t max_gdn_rq_rows = qwen_moe ? 16u : 64u;
+    if (rq_enabled && exclusive && rows <= max_gdn_rq_rows && ctx.num_prefill_requests == 0u &&
         ::shelf::runtime::is_target_execution_class(p.execution_class) &&
         p.execution_class != ::shelf::runtime::ExecutionClass::PREFILL &&
         d.output_count == 1u && d.weight_index < ctx.weight_count && ctx.weights != nullptr) {

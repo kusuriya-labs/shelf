@@ -562,11 +562,14 @@ PhysicalResolveStatus append_decode_region(
         splits = 1u;
 
     if (a.kv_dtype == ::shelf::kernel::KVCacheDType::ROTG4) {
-        const uint64_t partial_bytes = static_cast<uint64_t>(region.rows) * region.q_heads *
-            splits * (2u + region.head_dim) * sizeof(float);
-        if (ctx.decode_attn_partials == nullptr || partial_bytes > ctx.decode_attn_partial_bytes ||
+        const uint64_t per_split_bytes = static_cast<uint64_t>(region.rows) * region.q_heads *
+            (2u + region.head_dim) * sizeof(float);
+        if (ctx.decode_attn_partials == nullptr || per_split_bytes == 0u ||
+            per_split_bytes > ctx.decode_attn_partial_bytes ||
             out.physical_count + 2u > kPhysicalPagedAttentionMaxKernels)
             return PhysicalResolveStatus::NotApplicable;
+        splits = static_cast<uint32_t>(
+            std::min<uint64_t>(splits, ctx.decode_attn_partial_bytes / per_split_bytes));
         const uint32_t q_per_kv = region.q_heads / region.kv_heads;
         PhysicalPagedAttentionKernel& split = out.kernels[out.physical_count++];
         split.variant = region.block_mask ? PhysicalPagedAttentionVariant::QsaSparseRotG4
@@ -950,9 +953,29 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
     static const bool keep_dense_mask = std::getenv("SHELF_DISABLE_QSA_DENSE_NO_MASK") != nullptr;
     const bool drop_mask = plan.mask_all_visible && !keep_dense_mask;
 
-    auto is_region_request = [](const ::shelf::runtime::DeviceRequestDescriptor& d) {
-        return d.execution_class == ::shelf::runtime::ExecutionClass::PREFILL ||
-               d.execution_class == ::shelf::runtime::ExecutionClass::SPEC_VERIFY;
+    const uint32_t batch_prefill_min_rows =
+        a.common.block_mask != nullptr ? kMaskedPrefillMinRows
+                                       : kPagedAttentionPrefillMinRows;
+    const bool allow_tiled_prefill =
+        !plan.qsa_sparse && tiled_prefill_supported(a.common, a.kv_dtype);
+    bool batch_small_verify = ctx.num_prefill_requests == 0u && !plan.qsa_sparse &&
+                              a.common.rows <= 64u;
+    if (batch_small_verify && allow_tiled_prefill) {
+        for (uint32_t i = 0u; i < ctx.staged_request_count; ++i) {
+            const auto& d = ctx.staged_requests[i];
+            if (d.execution_class == ::shelf::runtime::ExecutionClass::SPEC_VERIFY &&
+                d.row_count >= batch_prefill_min_rows) {
+                batch_small_verify = false;
+                break;
+            }
+        }
+    }
+    auto is_region_request = [&](const ::shelf::runtime::DeviceRequestDescriptor& d) {
+        if (d.execution_class == ::shelf::runtime::ExecutionClass::PREFILL) return true;
+        if (d.execution_class == ::shelf::runtime::ExecutionClass::SPEC_VERIFY) {
+            return !batch_small_verify;
+        }
+        return false;
     };
 
     uint32_t decode_rows = a.common.rows;
@@ -1274,10 +1297,10 @@ uint32_t make_paged_attention_plan_key(const PagedAttentionPlan& plan) {
     uint32_t key = plan.optimized ? 1u : 0u;
     key |= plan.use_prefill ? 2u : 0u;
     key |= plan.qsa_sparse ? 4u : 0u;
-    key |= plan.verify_tile ? (1u << 17) : 0u;
-    key |= plan.mask_all_visible ? (1u << 30) : 0u;
-    key |= (plan.splits & 0x3FFFu) << 3;
-    key |= (plan.prefill_kv_blocks & 0x3FFFu) << 18;
+    key |= plan.verify_tile ? (1u << 3) : 0u;
+    key |= plan.mask_all_visible ? (1u << 4) : 0u;
+    key |= (plan.splits & 0x7Fu) << 5;
+    key |= plan.prefill_kv_blocks << 12;
     return key;
 }
 

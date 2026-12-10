@@ -402,24 +402,33 @@ Result<OptimizedLaunchResult> try_launch_hyper_apply_rmsnorm(
                         2ull;
 
                     uint8_t* scratch = nullptr;
+                    uint64_t scratch_cap = 0ull;
+                    const uint64_t split_offset = (total_scratch + 255ull) & ~255ull;
+                    const uint64_t max_split_bytes =
+                        ::shelf::kernel::int8_w32_splitk_workspace_bytes(rows, e.rows, e.cols);
                     const void* cands[3] = {ctx.exl3_accum, ctx.exl3_dense, ctx.exl3_xrot};
                     const uint64_t caps[3] = {ctx.exl3_accum_bytes, ctx.exl3_dense_bytes,
                                               static_cast<uint64_t>(ctx.exl3_xrot_bytes)};
-                    for (uint32_t ci = 0u; ci < 3u; ++ci) {
-                        if (cands[ci] == nullptr || caps[ci] < total_scratch) continue;
-                        if ((reinterpret_cast<uintptr_t>(cands[ci]) & 15u) != 0u) continue;
-                        if (byte_spans_disjoint(cands[ci], total_scratch, raw.ptr, raw_bytes) &&
-                            byte_spans_disjoint(cands[ci], total_scratch, y.ptr, y_bytes) &&
-                            byte_spans_disjoint(cands[ci], total_scratch, injection.ptr,
-                                                inj_bytes) &&
-                            byte_spans_disjoint(cands[ci], total_scratch, apply_out.ptr,
-                                                apply_bytes) &&
-                            byte_spans_disjoint(cands[ci], total_scratch, norm_ptr, norm_bytes) &&
-                            byte_spans_disjoint(cands[ci], total_scratch, down_out.ptr,
-                                                down_bytes)) {
-                            scratch = static_cast<uint8_t*>(const_cast<void*>(cands[ci]));
-                            break;
+                    const uint64_t full_scratch = max_split_bytes ? split_offset + max_split_bytes : total_scratch;
+                    for (uint64_t probe_bytes : {full_scratch, total_scratch}) {
+                        for (uint32_t ci = 0u; ci < 3u; ++ci) {
+                            if (cands[ci] == nullptr || caps[ci] < probe_bytes) continue;
+                            if ((reinterpret_cast<uintptr_t>(cands[ci]) & 15u) != 0u) continue;
+                            if (byte_spans_disjoint(cands[ci], probe_bytes, raw.ptr, raw_bytes) &&
+                                byte_spans_disjoint(cands[ci], probe_bytes, y.ptr, y_bytes) &&
+                                byte_spans_disjoint(cands[ci], probe_bytes, injection.ptr,
+                                                    inj_bytes) &&
+                                byte_spans_disjoint(cands[ci], probe_bytes, apply_out.ptr,
+                                                    apply_bytes) &&
+                                byte_spans_disjoint(cands[ci], probe_bytes, norm_ptr, norm_bytes) &&
+                                byte_spans_disjoint(cands[ci], probe_bytes, down_out.ptr,
+                                                    down_bytes)) {
+                                scratch = static_cast<uint8_t*>(const_cast<void*>(cands[ci]));
+                                scratch_cap = probe_bytes;
+                                break;
+                            }
                         }
+                        if (scratch != nullptr || full_scratch == total_scratch) break;
                     }
 
                     if (scratch != nullptr &&
@@ -438,6 +447,14 @@ Result<OptimizedLaunchResult> try_launch_hyper_apply_rmsnorm(
                         void* down_ptr =
                             static_cast<uint8_t*>(down_out.ptr) +
                             static_cast<std::size_t>(e.output_col_offset) * sizeof(::shelf::bf16_t);
+                        int32_t* split_ptr =
+                            scratch_cap > split_offset
+                                ? reinterpret_cast<int32_t*>(scratch + split_offset)
+                                : nullptr;
+                        const std::size_t split_bytes =
+                            scratch_cap > split_offset
+                                ? static_cast<std::size_t>(scratch_cap - split_offset)
+                                : 0u;
                         const hipError_t derr =
                             ::shelf::kernel::launch_linear_int8_w32_w8a8_prequant(
                                 scratch, width, args.quant_scales, width >> 5u,
@@ -445,7 +462,7 @@ Result<OptimizedLaunchResult> try_launch_hyper_apply_rmsnorm(
                                 static_cast<const ::shelf::fp16_t*>(e.payload.block.scales),
                                 down_ptr, down_out.row_stride,
                                 ::shelf::kernel::Int8W32GemmOutputDType::BF16, rows, e.rows, e.cols,
-                                stream);
+                                stream, split_ptr, split_bytes);
                         if (derr != hipSuccess) {
                             return Status::hip_error("int8 w32 w8a8 prequant launch",
                                                      hipGetErrorString(derr), __FILE__, __LINE__);
@@ -560,18 +577,27 @@ Result<OptimizedLaunchResult> try_launch_rmsnorm_linear_int8_w32_w8a8(
 
     if (!byte_spans_disjoint(down_out.ptr, down_bytes, norm_ptr, norm_bytes)) return miss;
     uint8_t* scratch = nullptr;
+    uint64_t scratch_cap = 0ull;
+    const uint64_t split_offset = (total_scratch + 255ull) & ~255ull;
+    const uint64_t max_split_bytes =
+        ::shelf::kernel::int8_w32_splitk_workspace_bytes(rows, e.rows, e.cols);
     const void* cands[3] = {ctx.exl3_accum, ctx.exl3_dense, ctx.exl3_xrot};
     const uint64_t caps[3] = {ctx.exl3_accum_bytes, ctx.exl3_dense_bytes,
                               static_cast<uint64_t>(ctx.exl3_xrot_bytes)};
-    for (uint32_t ci = 0u; ci < 3u; ++ci) {
-        if (cands[ci] == nullptr || caps[ci] < total_scratch) continue;
-        if ((reinterpret_cast<uintptr_t>(cands[ci]) & 15u) != 0u) continue;
-        if (byte_spans_disjoint(cands[ci], total_scratch, in_ptr, in_bytes) &&
-            byte_spans_disjoint(cands[ci], total_scratch, norm_ptr, norm_bytes) &&
-            byte_spans_disjoint(cands[ci], total_scratch, down_out.ptr, down_bytes)) {
-            scratch = static_cast<uint8_t*>(const_cast<void*>(cands[ci]));
-            break;
+    const uint64_t full_scratch = max_split_bytes ? split_offset + max_split_bytes : total_scratch;
+    for (uint64_t probe_bytes : {full_scratch, total_scratch}) {
+        for (uint32_t ci = 0u; ci < 3u; ++ci) {
+            if (cands[ci] == nullptr || caps[ci] < probe_bytes) continue;
+            if ((reinterpret_cast<uintptr_t>(cands[ci]) & 15u) != 0u) continue;
+            if (byte_spans_disjoint(cands[ci], probe_bytes, in_ptr, in_bytes) &&
+                byte_spans_disjoint(cands[ci], probe_bytes, norm_ptr, norm_bytes) &&
+                byte_spans_disjoint(cands[ci], probe_bytes, down_out.ptr, down_bytes)) {
+                scratch = static_cast<uint8_t*>(const_cast<void*>(cands[ci]));
+                scratch_cap = probe_bytes;
+                break;
+            }
         }
+        if (scratch != nullptr || full_scratch == total_scratch) break;
     }
     if (scratch == nullptr) return miss;
 
@@ -598,12 +624,17 @@ Result<OptimizedLaunchResult> try_launch_rmsnorm_linear_int8_w32_w8a8(
     }
     void* down_ptr = static_cast<uint8_t*>(down_out.ptr) +
                      static_cast<std::size_t>(e.output_col_offset) * sizeof(::shelf::bf16_t);
+    int32_t* split_ptr =
+        scratch_cap > split_offset ? reinterpret_cast<int32_t*>(scratch + split_offset) : nullptr;
+    const std::size_t split_bytes =
+        scratch_cap > split_offset ? static_cast<std::size_t>(scratch_cap - split_offset) : 0u;
     const hipError_t derr = ::shelf::kernel::launch_linear_int8_w32_w8a8_prequant(
         scratch, width, scales_ptr, width >> 5u,
         static_cast<const uint8_t*>(e.payload.block.codes),
         static_cast<const ::shelf::fp16_t*>(e.payload.block.scales),
         down_ptr, down_out.row_stride,
-        ::shelf::kernel::Int8W32GemmOutputDType::BF16, rows, e.rows, e.cols, stream);
+        ::shelf::kernel::Int8W32GemmOutputDType::BF16, rows, e.rows, e.cols, stream,
+        split_ptr, split_bytes);
     if (derr != hipSuccess) {
         return Status::hip_error("int8 w32 w8a8 prequant launch", hipGetErrorString(derr), __FILE__,
                                  __LINE__);

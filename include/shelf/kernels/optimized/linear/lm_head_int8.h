@@ -16,12 +16,21 @@ hipError_t launch_linear_int8_w32(
     void* output, uint32_t output_row_stride, Int8W32GemmOutputDType output_dtype,
     uint32_t rows, uint32_t out_features, uint32_t k, hipStream_t stream, bool prefill_w8a8 = false);
 
+inline constexpr std::size_t int8_w32_splitk_workspace_bytes(
+    uint32_t rows, uint32_t cols, uint32_t k) noexcept {
+    if (rows == 0u || rows > 64u || cols == 0u || cols > 1024u || k < 2048u || k % 64u != 0u)
+        return 0u;
+    if (((rows + 15u) / 16u) * ((cols + 31u) / 32u) > 64u) return 0u;
+    return static_cast<std::size_t>(rows) * cols * (k / 32u) * sizeof(int32_t);
+}
+
 hipError_t launch_linear_int8_w32_w8a8_prequant(
     const uint8_t* act_codes, uint32_t act_codes_row_stride,
     const float* act_scales, uint32_t act_scales_row_stride,
     const uint8_t* weight_codes, const fp16_t* weight_scales,
     void* output, uint32_t output_row_stride, Int8W32GemmOutputDType output_dtype,
-    uint32_t rows, uint32_t out_features, uint32_t k, hipStream_t stream);
+    uint32_t rows, uint32_t out_features, uint32_t k, hipStream_t stream,
+    int32_t* split_k_scratch = nullptr, std::size_t split_k_scratch_bytes = 0u);
 
 hipError_t launch_quantize_bf16_to_int8_g32(
     const bf16_t* src, uint32_t src_row_stride,

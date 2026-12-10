@@ -445,8 +445,9 @@ bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& o
         std::getenv("SHELF_LINEAR_INPUT_DUMP") != nullptr;
     if (disabled || s < 2u || s >= program.dispatches.size())
         return false;
+    const uint32_t max_fused_rows = ctx.num_prefill_requests == 0u ? 64u : 16u;
     if (ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
-        ctx.actual_rows == 0u || ctx.actual_rows > 16u || ctx.weights == nullptr)
+        ctx.actual_rows == 0u || ctx.actual_rows > max_fused_rows || ctx.weights == nullptr)
         return false;
     const auto& gd = program.dispatches[s - 2u];
     const auto& ud = program.dispatches[s - 1u];
@@ -532,7 +533,8 @@ bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& o
         return false;
     const Result<MoePlanView> plan = resolve_moe_plan(program, gd, ctx);
     if (!plan.ok()) return false;
-    if (plan.value().tokens == 0u || plan.value().tokens > 16u ||
+    const uint32_t max_fused_tokens = ctx.num_prefill_requests == 0u ? 64u : 16u;
+    if (plan.value().tokens == 0u || plan.value().tokens > max_fused_tokens ||
         plan.value().group_capacity == 0u || plan.value().group_capacity > 65535u)
         return false;
     const auto* ao_vb = program.find_value(ValueId{sd.output_slots[0]});
@@ -1265,7 +1267,8 @@ MoeSwigluProducer moe_find_swiglu_producer(
         moe_b1_gate_up::match(program, src_index, ctx, fused_match))
         return out;
     moe_grouped_gate_up_swiglu::Match grouped_match{};
-    if (ctx.actual_rows >= 1u && ctx.actual_rows <= 16u &&
+    const uint32_t max_grouped_rows = ctx.num_prefill_requests == 0u ? 64u : 16u;
+    if (ctx.actual_rows >= 1u && ctx.actual_rows <= max_grouped_rows &&
         moe_grouped_gate_up_swiglu::match(program, src_index, ctx, grouped_match))
         return out;
     for (size_t idx = src_index + 1u; idx < program.dispatches.size(); ++idx) {

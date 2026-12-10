@@ -6410,14 +6410,17 @@ uint32_t mtp_adaptive_drafts(
     uint32_t active_requests,
     bool wide_verify,
     bool multi_rank_async,
-    uint32_t world_size) noexcept {
+    uint32_t world_size,
+    bool extended_async_verify) noexcept {
     if (!mtp_adaptive_k_enabled()) return configured_drafts;
     static const uint32_t k1_min = mtp_adaptive_threshold_env("SHELF_MTP_ADAPTIVE_K1_MIN", 0u);
     static const uint32_t ar_min = mtp_adaptive_threshold_env("SHELF_MTP_ADAPTIVE_AR_MIN", 0u);
     uint32_t default_k1_min = wide_verify ? 17u : 3u;
     uint32_t default_ar_min = wide_verify ? 25u : 7u;
     if (!wide_verify && multi_rank_async) {
-        if (world_size >= 4u) {
+        if (extended_async_verify) {
+            default_ar_min = configured_drafts >= 2u ? 17u : 9u;
+        } else if (world_size >= 4u) {
             default_ar_min = 5u;
         } else {
             default_ar_min = configured_drafts >= 3u ? 17u : 9u;

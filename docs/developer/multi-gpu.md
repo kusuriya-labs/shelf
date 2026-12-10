@@ -180,13 +180,14 @@ routed expert partial
 - `TpCombineFusion::HyperApplyRmsNorm` は、`HYPER_APPLY` 直後の BF16 `RMS_NORM`（`ONE_PLUS`、特徴ごとの重み）を融合する。
   単独 RMSNorm と同じブロック幅と 4 要素単位の二乗和縮約を使う。幅 4,096 以下で整列条件を満たす場合は適用結果をレジスタに保持し、
   その他の幅や非整列のビューには単独 RMSNorm と共通の行演算を使う。正規化結果を別領域に書けない場合は正規化を独立して実行する。
-- 全方向 P2P が検証された 4 rank 構成の低バッチ BF16 通信（`rows <= 16`、`SHELF_TP_ONESHOT=1` 既定）では、
+- 全方向 P2P が検証された 2 rank および 4 rank 構成の低〜中バッチ BF16 通信（`rows <= 64`、`SHELF_TP_ONESHOT=1` 既定）では、
   細粒度デバイスメモリ上のリングバッファとステップ信号を使う単一カーネルのワンショット AllReduce
-  （`tp4_oneshot_ar_bf16_kernel`）を eager 経路および連続 HIP Graph 内の双方で選択する。
+  （`tp4_oneshot_ar_bf16_kernel<kMode, kHasMoe, kRanks>`、`grid = min(rows, 32)` のロックステップ行ループ）を eager 経路および連続 HIP Graph 内の双方で選択する。
   複数行で出力が未読の MoE 入力と重なる場合は先に通常の combine を実行する。
   MoE 末尾の `MOE_COMBINE`（および inline `SIGMOID` 付き `shared_gate`）が直前にある場合は、
-  `moe_combine + shared_gate + 4-rank P2P AllReduce + hyper_apply [+ rms_norm]` を 1 カーネルで実行し、
-  通信境界ごとのカーネル起動とデバイスメモリへの往復を減らす。
+  `moe_combine + shared_gate + 2/4-rank P2P AllReduce + hyper_apply` を 1 カーネルで実行する。
+  producer が peer へ直接書ける場合はその経路を優先する。4 rank の 16 行以下では RMSNorm も通信と融合する。
+  2 rank および 4 rank の 17〜64 行では、同じストリームの後続カーネルで通常の RMSNorm と同じ 4 要素単位・スレッド順で二乗和を縮約する。
   各行は独立した 32 bit の通番を持ち、下位 2 bit で 4 個の受信スロットを選ぶ。
   各ランクが同じ順序で同じ行を処理し、全ピアの当該通番を受信してから次へ進む。
   送信側はデータのストアをシステムスコープで完了させてからフラグを公開し、受信側は同じスコープで取得する。

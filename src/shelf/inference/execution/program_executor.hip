@@ -931,9 +931,34 @@ TpSegmentGraphKey tp_segment_graph_key(const ::shelf::runtime::Program& program,
     key.role = static_cast<uint32_t>(ctx.role);
     key.actual_rows = ctx.actual_rows;
     key.num_requests = ctx.num_requests;
+    key.num_verify_requests = ctx.num_verify_requests;
     key.bucket_m = ctx.bucket_m;
     if (!tp_graph_dispatch_signature(program, ctx, key.dispatch_signature))
         key.dispatch_signature = 0xFFFFFFFFu;
+    uint64_t shape_sig = 14695981039346656037ull;
+    if (ctx.staged_requests != nullptr) {
+        for (uint32_t i = 0u; i < ctx.staged_request_count; ++i) {
+            const auto& req = ctx.staged_requests[i];
+            const uint64_t packed =
+                (static_cast<uint64_t>(req.row_count) << 32u) |
+                (static_cast<uint64_t>(static_cast<uint8_t>(req.execution_class)) << 16u) |
+                static_cast<uint64_t>(req.output_count);
+            shape_sig = (shape_sig ^ req.row_begin) * 1099511628211ull;
+            shape_sig = (shape_sig ^ packed) * 1099511628211ull;
+        }
+    }
+    key.row_sequence_slots = ctx.row_sequence_slots;
+    key.decode_attn_partials = ctx.decode_attn_partials;
+    key.decode_attn_partial_bytes = ctx.decode_attn_partial_bytes;
+    key.rope_table_stride = ctx.rope_table_stride;
+    key.qsa_dense_row_stride = ctx.qsa_dense_row_stride;
+    key.exl3_accum = ctx.exl3_accum;
+    key.exl3_dense = ctx.exl3_dense;
+    key.exl3_xrot = ctx.exl3_xrot;
+    key.exl3_accum_bytes = ctx.exl3_accum_bytes;
+    key.exl3_dense_bytes = ctx.exl3_dense_bytes;
+    key.exl3_xrot_bytes = ctx.exl3_xrot_bytes;
+    key.request_shape_sig = shape_sig;
     key.tree_committed_end = ctx.spec.tree_committed_end;
     key.row_positions = ctx.row_positions;
     key.rope_positions = ctx.rope_positions;
@@ -993,9 +1018,11 @@ static void tp_graph_note_run(TpSegmentGraphCache& cache,
                               HostExecutionContext& ctx,
                               const ::shelf::runtime::TpExecutionSchedule& schedule,
                               uint64_t tp_gen,
-                              uint64_t ep_gen) {
+                              uint64_t ep_gen, int tp_rank, int ep_rank) {
     constexpr uint32_t kCaptureThreshold = 2u;
     TpSegmentGraphKey key = tp_segment_graph_key(program, ctx);
+    key.tp_rank = tp_rank;
+    key.ep_rank = ep_rank;
     key.tp_buffer_generation = tp_gen;
     key.ep_buffer_generation = ep_gen;
     if (cache.stable_runs != 0u && cache.run_key == key) {
@@ -1204,7 +1231,7 @@ static Result<bool> try_bind_tp_moe_combine(
             : comb_idx;
     if (skip_begin < producer_begin || skip_begin >= run_end) return false;
     if (target.dtype != ::shelf::runtime::ValueDType::BF16 ||
-        target.rows == 0u || target.rows > 16u ||
+        target.rows == 0u || target.rows > 64u ||
         target.feature_count == 0u || target.feature_count > 4096u ||
         (target.feature_count & 7u) != 0u) {
         return false;
@@ -1788,7 +1815,7 @@ Status execute_program_tp_ranges(
     const uint64_t tp_gen = barrier != nullptr ? barrier->graph_buffer_generation() : 0u;
     const uint64_t ep_gen = ep_barrier != nullptr ? ep_barrier->graph_buffer_generation() : 0u;
     if (ctx.tp_segment_graphs != nullptr && begin_dispatch == 0u)
-        tp_graph_note_run(*ctx.tp_segment_graphs, program, ctx, schedule, tp_gen, ep_gen);
+        tp_graph_note_run(*ctx.tp_segment_graphs, program, ctx, schedule, tp_gen, ep_gen, rank, ep_rank);
 #ifdef SHELF_HIP_GRAPH
     if (begin_dispatch == 0u) {
         bool continuous_ran = false;

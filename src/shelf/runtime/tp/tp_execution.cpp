@@ -42,7 +42,7 @@ static bool tp_moe_inputs_disjoint(const TpSumTarget& t, const void* out,
 
 bool tp4_oneshot_target_eligible(const TpSumTarget& t) noexcept {
     if (t.dtype != ValueDType::BF16) return false;
-    if (t.rows == 0u || t.rows > 16u) return false;
+    if (t.rows == 0u || t.rows > 64u) return false;
     if (t.feature_count == 0u || t.feature_count > 4096u || (t.feature_count & 7u) != 0u) {
         return false;
     }

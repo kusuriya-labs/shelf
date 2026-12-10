@@ -222,6 +222,7 @@ public:
         input.hidden_width =
             static_cast<std::uint32_t>(cfg.hc_count * cfg.hidden_size);
         input.wide_hidden = true;
+        input.extended_async_verify = true;
         return input;
     }
 

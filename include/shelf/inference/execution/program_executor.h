@@ -97,8 +97,23 @@ struct TpSegmentGraphKey {
     uint32_t role = 0;
     uint32_t actual_rows = 0;
     uint32_t num_requests = 0;
+    uint32_t num_verify_requests = 0;
     uint32_t bucket_m = 0;
     uint32_t dispatch_signature = 0;
+    int tp_rank = 0;
+    int ep_rank = 0;
+    const void* row_sequence_slots = nullptr;
+    const void* decode_attn_partials = nullptr;
+    uint32_t decode_attn_partial_bytes = 0;
+    uint32_t rope_table_stride = 0;
+    uint32_t qsa_dense_row_stride = 0;
+    const void* exl3_accum = nullptr;
+    const void* exl3_dense = nullptr;
+    const void* exl3_xrot = nullptr;
+    uint64_t exl3_accum_bytes = 0;
+    uint64_t exl3_dense_bytes = 0;
+    uint32_t exl3_xrot_bytes = 0;
+    uint64_t request_shape_sig = 0;
     uint32_t outputs = 0;
     uint32_t sampled_outputs = 0;
     uint32_t stochastic_outputs = 0;
@@ -157,7 +172,7 @@ struct TpWholeProgramGraphSlot {
 };
 
 struct TpSegmentGraphCache {
-    static constexpr std::size_t kWholeProgramSlots = 4u;
+    static constexpr std::size_t kWholeProgramSlots = 16u;
     std::vector<TpSegmentGraphSlot> slots;
     std::vector<uint32_t> capture_rank;
     std::array<TpWholeProgramGraphSlot, kWholeProgramSlots> whole_slots{};

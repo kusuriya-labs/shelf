@@ -1030,14 +1030,189 @@ __global__ __launch_bounds__(256) void quant_bf16_to_int8_g32_kernel(
 #endif
 }
 
+__global__ __launch_bounds__(64u, 4) void linear_int8_w32_w8a8_pq_splitk_kernel(
+    const uint8_t* __restrict__ act_codes, uint32_t act_row_stride,
+    const uint8_t* __restrict__ weight_codes, int32_t* __restrict__ partial, uint32_t rows, uint32_t out_features, uint32_t k,
+    uint32_t splits) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr uint32_t kTileM = 16u;
+    constexpr uint32_t kTileN = 32u;
+    constexpr uint32_t kTileK = 64u;
+    constexpr uint32_t kPitch = 72u;
+    constexpr uint32_t kGroups = 2u;
+
+    __shared__ alignas(16) uint8_t sA[kTileM * kPitch];
+    __shared__ alignas(16) uint8_t sB[kTileN * kPitch];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wn_id = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t lane16 = lane & 15u;
+    const uint32_t khalf = lane >> 4u;
+
+    const uint32_t n0 = blockIdx.x * kTileN;
+    const uint32_t m0 = blockIdx.y * kTileM;
+    const uint32_t split_id = blockIdx.z;
+    if (m0 >= rows || n0 >= out_features) return;
+
+    const uint32_t k_tiles = k / kTileK;
+    const uint32_t k_begin = (k_tiles * split_id / splits) * kTileK;
+    const uint32_t k_end = (k_tiles * (split_id + 1u) / splits) * kTileK;
+
+    const uint32_t tr_a = tid >> 3u;
+    const uint32_t ka_off = (tid & 7u) * 8u;
+    const uint32_t tr_b = tid >> 2u;
+    const uint32_t kb_off = (tid & 3u) * 16u;
+
+    uint2 pa0 = make_uint2(0u, 0u);
+    uint2 pa1 = make_uint2(0u, 0u);
+    uint4 pb0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 pb1 = make_uint4(0u, 0u, 0u, 0u);
+
+    auto fetch = [&](uint32_t k0) {
+        const uint32_t rg0 = m0 + tr_a;
+        const uint32_t rg1 = m0 + tr_a + 8u;
+        const uint32_t ka = k0 + ka_off;
+        pa0 = (rg0 < rows && ka < k)
+                  ? *reinterpret_cast<const uint2*>(
+                        act_codes + static_cast<std::size_t>(rg0) * act_row_stride + ka)
+                  : make_uint2(0u, 0u);
+        pa1 = (rg1 < rows && ka < k)
+                  ? *reinterpret_cast<const uint2*>(
+                        act_codes + static_cast<std::size_t>(rg1) * act_row_stride + ka)
+                  : make_uint2(0u, 0u);
+        const uint32_t ng0 = n0 + tr_b;
+        const uint32_t ng1 = n0 + tr_b + 16u;
+        const uint32_t kb = k0 + kb_off;
+        pb0 = (ng0 < out_features && kb < k)
+                  ? *reinterpret_cast<const uint4*>(
+                        weight_codes + static_cast<std::size_t>(ng0) * k + kb)
+                  : make_uint4(0u, 0u, 0u, 0u);
+        pb1 = (ng1 < out_features && kb < k)
+                  ? *reinterpret_cast<const uint4*>(
+                        weight_codes + static_cast<std::size_t>(ng1) * k + kb)
+                  : make_uint4(0u, 0u, 0u, 0u);
+    };
+
+    const uint32_t a_row = lane16;
+    const uint32_t b_row = wn_id * 16u + lane16;
+    const uint32_t m_base = khalf * 8u;
+
+    if (k_begin < k_end) {
+        fetch(k_begin);
+        for (uint32_t k0 = k_begin; k0 < k_end; k0 += kTileK) {
+            if (k0 > k_begin) __syncthreads();
+            *reinterpret_cast<uint2*>(sA + tr_a * kPitch + ka_off) = pa0;
+            *reinterpret_cast<uint2*>(sA + (tr_a + 8u) * kPitch + ka_off) = pa1;
+            uint8_t* d0 = sB + tr_b * kPitch + kb_off;
+            *reinterpret_cast<uint2*>(d0) = make_uint2(pb0.x, pb0.y);
+            *reinterpret_cast<uint2*>(d0 + 8u) = make_uint2(pb0.z, pb0.w);
+            uint8_t* d1 = sB + (tr_b + 16u) * kPitch + kb_off;
+            *reinterpret_cast<uint2*>(d1) = make_uint2(pb1.x, pb1.y);
+            *reinterpret_cast<uint2*>(d1 + 8u) = make_uint2(pb1.z, pb1.w);
+            __syncthreads();
+            if (k0 + kTileK < k_end) fetch(k0 + kTileK);
+
+            #pragma unroll
+            for (uint32_t g = 0u; g < kGroups; ++g) {
+                const uint32_t g_k = g * 32u;
+                const uint2 av0 =
+                    *reinterpret_cast<const uint2*>(sA + a_row * kPitch + g_k + khalf * 8u);
+                const uint2 av1 =
+                    *reinterpret_cast<const uint2*>(sA + a_row * kPitch + g_k + 16u + khalf * 8u);
+                const i32x2_t af0{static_cast<int32_t>(av0.x), static_cast<int32_t>(av0.y)};
+                const i32x2_t af1{static_cast<int32_t>(av1.x), static_cast<int32_t>(av1.y)};
+                const uint2 bv0 =
+                    *reinterpret_cast<const uint2*>(sB + b_row * kPitch + g_k + khalf * 8u);
+                const uint2 bv1 =
+                    *reinterpret_cast<const uint2*>(sB + b_row * kPitch + g_k + 16u + khalf * 8u);
+                const i32x2_t bf0{static_cast<int32_t>(bv0.x), static_cast<int32_t>(bv0.y)};
+                const i32x2_t bf1{static_cast<int32_t>(bv1.x), static_cast<int32_t>(bv1.y)};
+                i32x8_t step{0, 0, 0, 0, 0, 0, 0, 0};
+                step = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, af0, true, bf0, step, false);
+                step = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, af1, true, bf1, step, false);
+                const uint32_t col = n0 + b_row;
+                if (col < out_features) {
+                    const std::size_t group_base = static_cast<std::size_t>(k0 / 32u + g) *
+                                                   rows * out_features;
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        const uint32_t row = m0 + m_base + j;
+                        if (row < rows)
+                            partial[group_base + static_cast<std::size_t>(row) * out_features + col] = step[j];
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void)act_codes;
+    (void)act_row_stride;
+    (void)weight_codes;
+    (void)partial;
+    (void)rows;
+    (void)out_features;
+    (void)k;
+    (void)splits;
+#endif
+}
+
+template <bool kOutBf16>
+__global__ __launch_bounds__(256u) void linear_int8_w32_w8a8_splitk_reduce_kernel(
+    const int32_t* __restrict__ partial, const float* __restrict__ act_scales,
+    uint32_t act_scales_row_stride, const fp16_t* __restrict__ weight_scales,
+    void* __restrict__ output, uint32_t output_row_stride,
+    uint32_t rows, uint32_t out_features, uint32_t groups) {
+    const uint32_t idx = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t total = rows * out_features;
+    if (idx >= total) return;
+    const uint32_t row = idx / out_features;
+    const uint32_t col = idx - row * out_features;
+    float sum = 0.0f;
+    const float* as = act_scales + static_cast<std::size_t>(row) * act_scales_row_stride;
+    const auto* ws = reinterpret_cast<const __half*>(weight_scales) +
+                     static_cast<std::size_t>(col) * groups;
+    for (uint32_t g = 0u; g < groups; ++g) {
+        const int32_t dot = partial[static_cast<std::size_t>(g) * total + idx];
+        sum = __builtin_fmaf(static_cast<float>(dot), __half2float(ws[g]) * as[g], sum);
+    }
+    store_int8_w32_out<kOutBf16>(
+        output, static_cast<std::size_t>(row) * output_row_stride + col, sum);
+}
+
 template <bool kPreQuant, bool kOutBf16>
 inline hipError_t dispatch_linear_int8_w32_w8a8(
     const void* act_ptr, uint32_t act_row_stride,
     const float* act_scales, uint32_t act_scales_row_stride,
     const uint8_t* weight_codes, const fp16_t* weight_scales,
     void* output, uint32_t output_row_stride,
-    uint32_t rows, uint32_t out_features, uint32_t k, hipStream_t stream) {
+    uint32_t rows, uint32_t out_features, uint32_t k, hipStream_t stream,
+    int32_t* split_k_scratch = nullptr, std::size_t split_k_scratch_bytes = 0u) {
     if constexpr (kPreQuant) {
+        const std::size_t required = int8_w32_splitk_workspace_bytes(rows, out_features, k);
+        if (split_k_scratch != nullptr && required != 0u && required <= split_k_scratch_bytes) {
+            const uint32_t grid_n = (out_features + 31u) / 32u;
+            const uint32_t grid_m = (rows + 15u) / 16u;
+            const uint32_t base_blocks = grid_n * grid_m;
+            const uint32_t splits = base_blocks <= 16u ? 8u : base_blocks <= 32u ? 4u :
+                                    base_blocks <= 64u ? 2u : 1u;
+            if (splits > 1u) {
+                const dim3 grid(grid_n, grid_m, splits);
+                linear_int8_w32_w8a8_pq_splitk_kernel<<<grid, 64u, 0, stream>>>(
+                    static_cast<const uint8_t*>(act_ptr), act_row_stride, weight_codes, split_k_scratch,
+                    rows, out_features, k, splits);
+                const hipError_t err = hipGetLastError();
+                if (err != hipSuccess) return err;
+                const uint32_t total = rows * out_features;
+                linear_int8_w32_w8a8_splitk_reduce_kernel<kOutBf16>
+                    <<<(total + 255u) / 256u, 256u, 0, stream>>>(
+                        split_k_scratch, act_scales, act_scales_row_stride, weight_scales,
+                        output, output_row_stride, rows, out_features, k / 32u);
+                return hipGetLastError();
+            }
+        }
         const bool aligned16 =
             (reinterpret_cast<uintptr_t>(act_ptr) & 15u) == 0u && (act_row_stride & 15u) == 0u;
         if (aligned16 && rows > 512u) {
@@ -1168,7 +1343,8 @@ hipError_t launch_linear_int8_w32_w8a8_prequant(
     const float* act_scales, uint32_t act_scales_row_stride,
     const uint8_t* weight_codes, const fp16_t* weight_scales,
     void* output, uint32_t output_row_stride, Int8W32GemmOutputDType output_dtype,
-    uint32_t rows, uint32_t out_features, uint32_t k, hipStream_t stream) {
+    uint32_t rows, uint32_t out_features, uint32_t k, hipStream_t stream,
+    int32_t* split_k_scratch, std::size_t split_k_scratch_bytes) {
     if (act_codes == nullptr || act_scales == nullptr || weight_codes == nullptr ||
         weight_scales == nullptr || output == nullptr) {
         return hipErrorInvalidValue;
@@ -1188,12 +1364,12 @@ hipError_t launch_linear_int8_w32_w8a8_prequant(
         return dispatch_linear_int8_w32_w8a8<true, true>(
             act_codes, act_codes_row_stride, act_scales, act_scales_row_stride,
             weight_codes, weight_scales, output, output_row_stride,
-            rows, out_features, k, stream);
+            rows, out_features, k, stream, split_k_scratch, split_k_scratch_bytes);
     }
     return dispatch_linear_int8_w32_w8a8<true, false>(
         act_codes, act_codes_row_stride, act_scales, act_scales_row_stride,
         weight_codes, weight_scales, output, output_row_stride,
-        rows, out_features, k, stream);
+        rows, out_features, k, stream, split_k_scratch, split_k_scratch_bytes);
 }
 
 hipError_t launch_lm_head_int8_w32(

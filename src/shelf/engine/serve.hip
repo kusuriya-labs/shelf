@@ -230,6 +230,7 @@ struct MtpDeferredWarmup {
 struct MtpServeContext {
     bool wide_verify = false;
     bool multi_rank_async = false;
+    bool extended_async_verify = false;
     uint32_t world_size = 1u;
     bool enabled = false;
     uint32_t drafts = 4;
@@ -833,7 +834,8 @@ struct ServeController::Impl {
                 : (total_concurrent >= eff_budget);
         }
         return shelf::runtime::mtp::mtp_adaptive_drafts(
-                   mtp.drafts, total_concurrent, mtp.wide_verify, mtp.multi_rank_async, mtp.world_size) == 0u;
+                   mtp.drafts, total_concurrent, mtp.wide_verify, mtp.multi_rank_async,
+                   mtp.world_size, mtp.extended_async_verify) == 0u;
     }
 
     void mtp_prefill_step(std::vector<ServeEvent>& events) {
@@ -1271,7 +1273,8 @@ struct ServeController::Impl {
         const uint32_t base_drafts = eff_budget != 0u
             ? mtp.drafts
             : shelf::runtime::mtp::mtp_adaptive_drafts(
-                  mtp.drafts, runnable_requests, mtp.wide_verify, mtp.multi_rank_async, mtp.world_size);
+                  mtp.drafts, runnable_requests, mtp.wide_verify, mtp.multi_rank_async,
+                   mtp.world_size, mtp.extended_async_verify);
         for (std::size_t i = 0u; i < mtp.active.size(); ++i) {
             MtpRequest& request = *mtp.active[i];
             if (request.generated >= request.max_new_tokens) continue;
@@ -2361,6 +2364,7 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
         self.mtp.multi_rank_async =
             !self.mtp.wide_verify && !self.mtp.batch.drafters.front()->serial_verify &&
             self.mtp.batch.rank_workers != nullptr;
+        self.mtp.extended_async_verify = drafter_input.extended_async_verify;
         self.mtp.world_size = static_cast<uint32_t>(
             std::max<std::size_t>(1u, self.state.config_.devices.size()));
         for (uint32_t i = 0u; i < max_slots; ++i) {

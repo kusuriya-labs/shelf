@@ -175,6 +175,20 @@ int main() {
             c.rows, c.q_heads, shelf::kernel::kPagedVerifySplits, dtype);
         auto plan = [&] { return shelf::execution::plan_paged_attention(args, ctx, false); };
         const auto tiled = plan();
+        for (auto blocks : {4096u, 16384u, 65536u}) {
+            auto masked = tiled;
+            masked.prefill_kv_blocks = blocks;
+            masked.mask_all_visible = false;
+            auto visible = masked;
+            visible.mask_all_visible = true;
+            auto short_plan = masked;
+            short_plan.prefill_kv_blocks = 0u;
+            check(shelf::execution::make_paged_attention_plan_key(masked) !=
+                  shelf::execution::make_paged_attention_plan_key(visible) &&
+                  shelf::execution::make_paged_attention_plan_key(masked) !=
+                  shelf::execution::make_paged_attention_plan_key(short_plan),
+                  "長文のブロック数と全可視マスクを区別する");
+        }
         check(tiled.verify_tile && tiled.splits == shelf::kernel::kPagedVerifySplits,
               "単一要求の長文 verify");
         --ctx.decode_attn_partial_bytes;
