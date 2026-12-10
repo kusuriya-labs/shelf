@@ -75,6 +75,7 @@ struct SpecBudgetConfig {
     uint32_t fairness_quantum = 16u;
     double aging_per_round = 0.005;
     double max_aging_bonus = 0.20;
+    bool auto_ar_fallback = false;
 };
 
 struct SpecBudgetPlan {
@@ -87,6 +88,23 @@ struct SpecBudgetPlan {
 const char* spec_budget_policy_name(SpecBudgetPolicy policy) noexcept;
 
 bool parse_spec_budget_policy(std::string_view raw, SpecBudgetPolicy& out) noexcept;
+
+bool spec_auto_ar_fallback_triggered(
+    uint32_t active_sessions,
+    uint32_t effective_budget) noexcept;
+
+uint32_t default_mtp_auto_verify_budget(
+    uint32_t model_verify_row_budget,
+    uint32_t tp_size,
+    uint32_t ep_size,
+    uint32_t pp_size,
+    bool serial_verify) noexcept;
+
+uint32_t default_dflash2_auto_verify_budget(
+    uint32_t hw_verify_row_budget,
+    uint32_t max_batch_rows) noexcept;
+
+uint32_t default_dfly2_auto_verify_budget(uint32_t hw_cap) noexcept;
 
 SpecBudgetPolicy resolve_spec_budget_policy(
     SpecBudgetPolicy requested,

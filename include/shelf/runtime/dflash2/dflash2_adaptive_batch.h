@@ -33,7 +33,8 @@ inline uint32_t select_dflash2_adaptive(std::span<RuntimeRequest*> active,
                                        const DFlash2BatcherBinding& binding,
                                        const ContinuousBatcherConfig& config,
                                        uint64_t& round,
-                                       uint32_t verify_row_budget = 0u) {
+                                       uint32_t verify_row_budget = 0u,
+                                       bool auto_ar_fallback = false) {
     ++round;
     std::vector<RuntimeRequest*> candidates;
     uint32_t ordinary = 0u;
@@ -115,6 +116,7 @@ inline uint32_t select_dflash2_adaptive(std::span<RuntimeRequest*> active,
         bcfg.reserved_rows = ordinary + overflow_ordinary;
         bcfg.policy = binding.budget_policy;
         bcfg.engine = SpecEngineKind::DFlash2;
+        bcfg.auto_ar_fallback = auto_ar_fallback;
         (void)allocate_spec_draft_budget(budget_sessions, bcfg, allocated);
     }
     for (std::size_t i = 0u; i < admitted_reqs.size(); ++i) {

@@ -312,6 +312,41 @@ static int verify_budget_tests() {
         if (c >= 64u) check(total_rows == 32u, "saturated budget keeps admitted anchors only");
         check(total_rows <= kBudget, "total verify rows stay within 64-row megakernel budget");
     }
+
+    constexpr uint32_t kAutoBudget = 32u;
+    for (uint32_t c : {1u, 4u, 8u, 16u, 17u}) {
+        std::vector<rt::RuntimeRequest> reqs(c);
+        std::vector<rt::RuntimeRequest*> active;
+        active.reserve(c);
+        for (uint32_t i = 0u; i < c; ++i) {
+            reqs[i].id = i + 1u;
+            reqs[i].state = rt::RequestState::Active;
+            reqs[i].max_new_tokens = 128u;
+            reqs[i].sequence.position = 20u;
+            reqs[i].sequence.max_seq_len = 512u;
+            reqs[i].dflash = std::make_unique<rt::DFlash2RequestSession>();
+            reqs[i].dflash->ready = true;
+            reqs[i].dflash->adaptive = rt::DFlash2AdaptiveController(binding.num_drafts);
+            active.push_back(&reqs[i]);
+        }
+        rt::select_dflash2_adaptive(active, binding, config, round, kAutoBudget, true);
+        uint32_t total_rows = 0u;
+        uint32_t speculating = 0u;
+        for (const auto& req : reqs) {
+            total_rows += req.dflash->adaptive_rows;
+            if (req.dflash->adaptive_rows > 1u) ++speculating;
+            if (c == 8u) {
+                check(req.dflash->adaptive_rows == 4u, "auto B=32 c=8 balances K=3 (4 rows)");
+            } else if (c == 16u) {
+                check(req.dflash->adaptive_rows == 2u, "auto B=32 c=16 balances K=1 (2 rows)");
+            }
+        }
+        if (c == 17u) {
+            check(speculating == 0u && total_rows == 17u,
+                  "auto B=32 c=17 falls back cleanly to AR");
+        }
+        check(total_rows <= kAutoBudget, "auto B=32 stays within 32-row budget");
+    }
     return g_failures;
 }
 

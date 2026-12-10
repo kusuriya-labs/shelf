@@ -42,14 +42,23 @@ static void test_policy_parsing() {
 
 static void test_auto_policy_resolution() {
     check(rt::resolve_spec_budget_policy(rt::SpecBudgetPolicy::Auto, rt::SpecEngineKind::Mtp,
-                                         16u, 48u, 1u) == rt::SpecBudgetPolicy::Concentrate,
-          "mtp auto resolves to concentrate");
+                                         16u, 48u, 1u) == rt::SpecBudgetPolicy::Balanced,
+          "mtp auto uses balanced when extra >= eligible");
+    check(rt::resolve_spec_budget_policy(rt::SpecBudgetPolicy::Auto, rt::SpecEngineKind::Mtp,
+                                         32u, 32u, 1u) == rt::SpecBudgetPolicy::Balanced,
+          "mtp auto uses balanced at exact extra == eligible");
+    check(rt::resolve_spec_budget_policy(rt::SpecBudgetPolicy::Auto, rt::SpecEngineKind::Mtp,
+                                         48u, 16u, 1u) == rt::SpecBudgetPolicy::Concentrate,
+          "mtp auto switches to concentrate when extra < eligible");
     check(rt::resolve_spec_budget_policy(rt::SpecBudgetPolicy::Auto, rt::SpecEngineKind::DFlash2,
                                          16u, 48u, 2u) == rt::SpecBudgetPolicy::Balanced,
-          "dflash2 auto uses balanced when floor >= min_useful_k");
+          "dflash2 auto uses balanced when extra >= eligible");
     check(rt::resolve_spec_budget_policy(rt::SpecBudgetPolicy::Auto, rt::SpecEngineKind::DFlash2,
-                                         32u, 32u, 2u) == rt::SpecBudgetPolicy::Concentrate,
-          "dflash2 auto switches to concentrate when extra per session < min_useful_k");
+                                         16u, 16u, 2u) == rt::SpecBudgetPolicy::Balanced,
+          "dflash2 auto keeps balanced at c=16 B=32 (16xK=1)");
+    check(rt::resolve_spec_budget_policy(rt::SpecBudgetPolicy::Auto, rt::SpecEngineKind::DFlash2,
+                                         32u, 31u, 2u) == rt::SpecBudgetPolicy::Concentrate,
+          "dflash2 auto switches to concentrate when extra < eligible");
     check(rt::resolve_spec_budget_policy(rt::SpecBudgetPolicy::Auto, rt::SpecEngineKind::DFly2,
                                          16u, 32u, 2u) == rt::SpecBudgetPolicy::Balanced,
           "dfly2 auto uses balanced at exact floor == min_useful_k");
@@ -63,6 +72,59 @@ static void test_auto_policy_resolution() {
                                          rt::SpecEngineKind::DFlash2, 8u, 56u, 2u) ==
               rt::SpecBudgetPolicy::Concentrate,
           "explicit concentrate overrides engine default");
+}
+
+static void test_engine_auto_defaults_and_ar_guard() {
+    check(rt::default_mtp_auto_verify_budget(64u, 1u, 1u, 1u, false) == 64u,
+          "1x Qwen4 MTP auto budget is 64");
+    check(rt::default_mtp_auto_verify_budget(64u, 1u, 2u, 1u, false) == 64u,
+          "2x Qwen4 EP=2 MTP auto budget is 64");
+    check(rt::default_mtp_auto_verify_budget(64u, 2u, 1u, 1u, false) == 0u,
+          "2x TP=2 MTP keeps adaptive fallback by default");
+    check(rt::default_mtp_auto_verify_budget(64u, 1u, 4u, 1u, false) == 0u,
+          "4x EP=4 MTP keeps adaptive fallback by default");
+    check(rt::default_mtp_auto_verify_budget(0u, 1u, 4u, 1u, false) == 0u,
+          "4x non-megakernel MTP auto budget is 0");
+    check(rt::default_mtp_auto_verify_budget(64u, 1u, 1u, 2u, false) == 0u,
+          "PP>1 MTP auto budget is 0");
+    check(rt::default_mtp_auto_verify_budget(64u, 1u, 1u, 1u, true) == 0u,
+          "serial verify MTP auto budget is 0");
+    check(rt::default_dflash2_auto_verify_budget(64u, 2048u) == 32u,
+          "1x Qwen4 DFlash2 auto budget caps at 32");
+    check(rt::default_dflash2_auto_verify_budget(64u, 24u) == 24u,
+          "DFlash2 auto budget respects max_batch_rows");
+    check(rt::default_dflash2_auto_verify_budget(0u, 2048u) == 0u,
+          "non-megakernel DFlash2 auto budget is 0");
+    check(rt::default_dfly2_auto_verify_budget(192u) == 192u,
+          "4x Hy4 DFly2 default budget stays unlimited at hw_cap");
+
+    check(!rt::spec_auto_ar_fallback_triggered(32u, 64u), "MTP B=64 c=32 stays speculative");
+    check(rt::spec_auto_ar_fallback_triggered(33u, 64u), "MTP B=64 c=33 falls back to AR");
+    check(rt::spec_auto_ar_fallback_triggered(48u, 64u), "MTP B=64 c=48 falls back to AR");
+    check(!rt::spec_auto_ar_fallback_triggered(16u, 32u), "DFlash2 B=32 c=16 stays speculative");
+    check(rt::spec_auto_ar_fallback_triggered(17u, 32u), "DFlash2 B=32 c=17 falls back to AR");
+
+    std::vector<rt::SpecBudgetSession> sessions(48u);
+    for (uint32_t i = 0u; i < 48u; ++i) {
+        sessions[i].desired_k = 2u;
+        sessions[i].min_useful_k = 1u;
+        sessions[i].order_key = i + 1u;
+    }
+    std::vector<uint32_t> out(48u, 0u);
+    rt::SpecBudgetConfig auto_cfg{};
+    auto_cfg.verify_row_budget = 64u;
+    auto_cfg.policy = rt::SpecBudgetPolicy::Auto;
+    auto_cfg.engine = rt::SpecEngineKind::Mtp;
+    auto_cfg.auto_ar_fallback = true;
+    const rt::SpecBudgetPlan auto_plan = rt::allocate_spec_draft_budget(sessions, auto_cfg, out);
+    check(auto_plan.speculating_sessions == 0u && auto_plan.total_rows == 48u,
+          "MTP auto c=48 falls back cleanly to AR under auto_ar_fallback");
+
+    auto_cfg.auto_ar_fallback = false;
+    const rt::SpecBudgetPlan explicit_plan = rt::allocate_spec_draft_budget(sessions, auto_cfg, out);
+    check(explicit_plan.speculating_sessions == 8u && explicit_plan.total_rows == 64u &&
+              explicit_plan.resolved_policy == rt::SpecBudgetPolicy::Concentrate,
+          "explicit budget c=48 bypasses auto_ar_fallback and concentrates K=2 onto 8 sessions");
 }
 
 static void test_concurrency_sweeps() {
@@ -96,15 +158,32 @@ static void test_concurrency_sweeps() {
         }
         if (c <= 21u) {
             check(k2_count == c, "mtp low concurrency grants full K=2 to all sessions");
+        } else if (c == 24u) {
+            check(k2_count == 16u && k1_count == 8u && sum_rows == 64u,
+                  "mtp c=24 auto balances 16xK=2 + 8xK=1 within 64 rows");
         } else if (c == 32u) {
-            check(k2_count == 16u && k1_count == 0u && sum_rows == 64u,
-                  "mtp c=32 concentrates full K=2 onto 16 sessions");
+            check(k2_count == 0u && k1_count == 32u && sum_rows == 64u,
+                  "mtp c=32 auto balances 32xK=1 within 64 rows");
         } else if (c == 48u) {
             check(k2_count == 8u && k1_count == 0u && sum_rows == 64u,
-                  "mtp c=48 concentrates full K=2 onto 8 sessions instead of AR cliff");
+                  "mtp explicit c=48 switches to concentrate onto 8 sessions");
         } else if (c == 64u) {
             check(k2_count == 0u && k1_count == 0u && sum_rows == 64u,
                   "mtp c=64 exact saturation yields AR");
+        }
+
+        cfg.policy = rt::SpecBudgetPolicy::Concentrate;
+        (void)rt::allocate_spec_draft_budget(sessions, cfg, out);
+        uint32_t conc_rows = 0u;
+        uint32_t conc_k2 = 0u;
+        for (uint32_t i = 0u; i < c; ++i) {
+            conc_rows += 1u + out[i];
+            if (out[i] == 2u) ++conc_k2;
+        }
+        if (c == 32u) {
+            check(conc_k2 == 16u && conc_rows == 64u, "mtp c=32 concentrate gives K=2 to top 16");
+        } else if (c == 48u) {
+            check(conc_k2 == 8u && conc_rows == 64u, "mtp c=48 concentrate gives K=2 to top 8");
         }
 
         cfg.policy = rt::SpecBudgetPolicy::Balanced;
@@ -329,6 +408,7 @@ static void test_randomized_invariants() {
 int main() {
     test_policy_parsing();
     test_auto_policy_resolution();
+    test_engine_auto_defaults_and_ar_guard();
     test_concurrency_sweeps();
     test_ema_concentration_and_hysteresis();
     test_soft_close_ineligible_and_reserved();

@@ -2332,12 +2332,17 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
     const uint32_t max_batch_rows = std::min({dflash_.batch->max_rows,
         executor_.config.max_scheduled_output_rows, config_.max_num_batched_tokens});
     const uint32_t hw_verify_budget = chain_batch ? executor_.verify_batch_row_budget() : 0u;
+    const bool using_auto_budget =
+        dflash_.verify_row_budget_override == 0u && hw_verify_budget != 0u;
     const uint32_t verify_row_budget = dflash_.verify_row_budget_override != 0u
         ? std::min(dflash_.verify_row_budget_override, max_batch_rows)
-        : (hw_verify_budget != 0u ? std::min(hw_verify_budget, max_batch_rows) : 0u);
+        : default_dflash2_auto_verify_budget(hw_verify_budget, max_batch_rows);
+    const bool auto_ar_fallback =
+        using_auto_budget && dflash_.budget_policy == SpecBudgetPolicy::Auto;
     state.adaptive_verify_budget = verify_row_budget;
     state.adaptive_batch_size = dflash_.adaptive
-        ? select_dflash2_adaptive(active, dflash_, config_, adaptive_round_, verify_row_budget) : 0u;
+        ? select_dflash2_adaptive(active, dflash_, config_, adaptive_round_,
+                                  verify_row_budget, auto_ar_fallback) : 0u;
     const uint32_t active_count = std::max(1u, static_cast<uint32_t>(active.size()));
     const uint32_t batch_budget_draft_cap =
         DFlash2AdaptiveController::verify_budget_draft_cap(active_count, verify_row_budget);
@@ -2409,6 +2414,7 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
             bcfg.reserved_rows = reserved_other;
             bcfg.policy = dflash_.budget_policy;
             bcfg.engine = SpecEngineKind::DFlash2;
+            bcfg.auto_ar_fallback = auto_ar_fallback;
             (void)allocate_spec_draft_budget(budget_sessions, bcfg, allocated);
             for (std::size_t idx = 0u; idx < req_ids.size(); ++idx) {
                 fixed_budget_drafts.emplace(req_ids[idx], allocated[idx]);

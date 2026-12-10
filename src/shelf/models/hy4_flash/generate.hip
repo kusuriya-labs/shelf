@@ -1856,8 +1856,9 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
     op.batch_decode = true;
     op.arena.cursor = target.base;
     const uint32_t hw_cap = static_cast<uint32_t>(Hy4GroupedPlan::max_rows);
-    const uint32_t effective_budget =
-        spec_verify_budget > 0u ? std::min(spec_verify_budget, hw_cap) : hw_cap;
+    const uint32_t effective_budget = spec_verify_budget > 0u
+        ? std::min(spec_verify_budget, hw_cap)
+        : runtime::default_dfly2_auto_verify_budget(hw_cap);
     const int effective_ar_min = spec_verify_budget > 0u ? 0 : gpu.adaptive_ar_min;
     const bool concurrency_ar =
         spec_verify_budget == 0u && adaptive && gpu.adaptive_ar_min > 0 && int(lanes.size()) >= gpu.adaptive_ar_min;

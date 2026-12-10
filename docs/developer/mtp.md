@@ -93,7 +93,8 @@ Qwen4-35B-A3B の受理数、速度、通常生成との ID 一致範囲は
   page 境界を保存するため admit 時に `mtp_spec_prefill` を使う。スナップショットは有効な KV の開始位置と sink・境界整列の状態も保存する。
 - 思考トークンの予算を指定した要求では、残りの予算で検証行数を制限する。予算を使い切った場合は次の生成位置に終了トークンを置き、その後のサンプリング設定を適用する。同じラウンドでは、検証バッチの空き枠に境界の要求を 1 行ずつ加える。入りきらない要求と、全要求のドラフト数が 0 のラウンドは `DECODE` で処理する。
 - 各 round では共通の Verify 行予算アロケータ（`include/shelf/runtime/speculative_budget.h`）により、全 active セッションの合計 Verify 行数 `Σ(1 + K_i) <= B` を満たすよう per-session のドラフト数 `K_i` を決定する。
-  - `--spec-verify-budget B`（既定 `0` = 自動）と `--spec-budget-policy auto|concentrate|balanced`（既定 `auto`）を指定できる。MTP の `auto` は `concentrate` となり、単一 GPU で 64 行の Verify Megakernel が使える場合は既定予算 `B = 64` を用いる（`SHELF_MTP_ADAPTIVE_K=0` や `SHELF_MTP_ADAPTIVE_K1_MIN` / `SHELF_MTP_ADAPTIVE_AR_MIN` 指定時は従来のしきい値制御に従う）。
+  - `--spec-verify-budget B`（既定 `0` = 自動）と `--spec-budget-policy auto|concentrate|balanced`（既定 `auto`）を指定できる。Qwen4-35B-A3B の ROTG4 構成で単一 GPU（`TP=1, EP=1`）または `EP=2`（`TP=1, EP=2`）の場合は既定予算 `B = 64` を用いる（4 GPU 以上の非メガカーネル構成や `SHELF_MTP_ADAPTIVE_K=0` / `SHELF_MTP_ADAPTIVE_K1_MIN` / `SHELF_MTP_ADAPTIVE_AR_MIN` 指定時は従来の適応しきい値制御に従う）。
+  - `auto` ポリシーは余剰行 `B - c` が適格セッション数以上（`floor((B - c) / c) >= 1`）の間は `balanced` で均等配分し（`B = 64` では `c <= 21` で全員 `K = 2`、`c = 22..31` で `K = 2 / 1` 混在、`c = 32` で全員 `K = 1` の 1 ドラフト実行）、`B = 0` かつ `policy = auto` の自動運用時に `c > B / 2`（`B = 64` では `c >= 33`）へ達した場合は安全に AR へフォールバックする。明示的に `--spec-verify-budget B` または `--spec-budget-policy concentrate` を指定した場合は自動 AR フォールバックを適用せず、逼迫域でも `concentrate` により上位セッションへフル `K` を集中配分できる。
   - `concentrate` は各セッションの受理率 EMA と粘着ヒステリシス（`fairness_quantum` ラウンド内の継続ボーナス＋待機セッションへの穏やかな aging）に基づき、上位の eligible セッションへ優先的にフル `K` を集中配分し、残りを `K = 0`（1 行アンカー）とする。`needs_block_align` 待ちで当ステップのドラフトが不可能なスロットは割当前に `eligible = false` として除外する。
   - `K = 0` のスロットはドラフタ forward を実行せず、同じ Target Verify チャンクに 1 行アンカーとして混載する（全スロットが `K = 0` のラウンドやチャンク超過分は単一のバッチ `DECODE` forward で実行する）。
   - AR 実行後に同時実行数が減って MTP へ復帰する際は、ring 窓マスクの 4-token ブロック境界

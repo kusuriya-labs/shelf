@@ -764,11 +764,7 @@ struct ServeController::Impl {
         mtp.deferred_warmups.clear();
         const uint32_t total_concurrent =
             static_cast<uint32_t>(mtp.active.size() + mtp.pending_prefill.size());
-        const uint32_t eff_budget = mtp_effective_verify_budget();
-        const bool ar_regime = eff_budget != 0u
-            ? (total_concurrent >= eff_budget)
-            : (shelf::runtime::mtp::mtp_adaptive_drafts(
-                   mtp.drafts, total_concurrent, mtp.wide_verify, mtp.multi_rank_async, mtp.world_size) == 0u);
+        const bool ar_regime = mtp_in_ar_regime(total_concurrent);
         for (const MtpDeferredWarmup& w : warmups) {
             std::size_t active_idx = mtp.active.size();
             for (std::size_t i = 0u; i < mtp.active.size(); ++i) {
@@ -819,6 +815,23 @@ struct ServeController::Impl {
             return 0u;
         }
         return mtp.auto_verify_budget;
+    }
+
+    bool mtp_auto_ar_fallback_active() const noexcept {
+        return mtp.spec_verify_budget == 0u &&
+               mtp.spec_budget_policy == runtime::SpecBudgetPolicy::Auto &&
+               mtp_effective_verify_budget() != 0u;
+    }
+
+    bool mtp_in_ar_regime(uint32_t total_concurrent) const noexcept {
+        const uint32_t eff_budget = mtp_effective_verify_budget();
+        if (eff_budget != 0u) {
+            return mtp_auto_ar_fallback_active()
+                ? runtime::spec_auto_ar_fallback_triggered(total_concurrent, eff_budget)
+                : (total_concurrent >= eff_budget);
+        }
+        return shelf::runtime::mtp::mtp_adaptive_drafts(
+                   mtp.drafts, total_concurrent, mtp.wide_verify, mtp.multi_rank_async, mtp.world_size) == 0u;
     }
 
     void mtp_prefill_step(std::vector<ServeEvent>& events) {
@@ -1088,11 +1101,7 @@ struct ServeController::Impl {
 
         const uint32_t total_concurrent =
             static_cast<uint32_t>(mtp.active.size() + mtp.pending_prefill.size());
-        const uint32_t eff_budget = mtp_effective_verify_budget();
-        const bool ar_regime = eff_budget != 0u
-            ? (total_concurrent >= eff_budget)
-            : (shelf::runtime::mtp::mtp_adaptive_drafts(
-                   mtp.drafts, total_concurrent, mtp.wide_verify, mtp.multi_rank_async, mtp.world_size) == 0u);
+        const bool ar_regime = mtp_in_ar_regime(total_concurrent);
 
         std::vector<std::size_t> finished_pending_indices;
         for (const PrefillItem& item : items) {
@@ -1332,6 +1341,7 @@ struct ServeController::Impl {
             bcfg.verify_row_budget = eff_budget;
             bcfg.policy = mtp.spec_budget_policy;
             bcfg.engine = runtime::SpecEngineKind::Mtp;
+            bcfg.auto_ar_fallback = mtp_auto_ar_fallback_active();
             (void)runtime::allocate_spec_draft_budget(budget_sessions, bcfg, allocated);
             for (std::size_t j = 0u; j < slots.size(); ++j) {
                 slots[j].num_drafts = allocated[j];
@@ -2322,18 +2332,29 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
             extra_ranks.empty() ? nullptr : &extra_ranks, tp);
         if (!batch.ok()) return batch.status();
         self.mtp.batch = batch.release();
+        const uint32_t executor_verify_budget = self.state.executor().verify_batch_row_budget();
+        const bool serial_verify = self.mtp.batch.drafters.front()->serial_verify;
         self.mtp.wide_verify =
             self.state.config_.tp == 1u && self.state.config_.expert_parallel == 1u &&
-            self.state.config_.pipeline_parallel == 1u && !self.mtp.batch.drafters.front()->serial_verify &&
-            self.state.executor().verify_batch_row_budget() >= 64u;
+            self.state.config_.pipeline_parallel == 1u && !serial_verify &&
+            executor_verify_budget >= 64u;
         self.mtp.spec_verify_budget = config.spec_verify_budget != 0u
             ? config.spec_verify_budget
             : self.state.config_.spec_verify_budget;
         self.mtp.spec_budget_policy = config.spec_budget_policy != runtime::SpecBudgetPolicy::Auto
             ? config.spec_budget_policy
             : self.state.config_.spec_budget_policy;
-        self.mtp.auto_verify_budget =
-            self.mtp.wide_verify ? self.state.executor().verify_batch_row_budget() : 0u;
+        const auto budget_hook =
+            self.state.executor().config.custom_decode.verify_batch_row_budget;
+        const uint32_t model_verify_budget =
+            self.mtp.wide_verify
+                ? executor_verify_budget
+                : (budget_hook != nullptr
+                       ? budget_hook(self.state.executor().host_model_state.kv_dtype)
+                       : 0u);
+        self.mtp.auto_verify_budget = runtime::default_mtp_auto_verify_budget(
+            model_verify_budget, self.state.config_.tp, self.state.config_.expert_parallel,
+            self.state.config_.pipeline_parallel, serial_verify);
         self.mtp.batch.verify_row_budget = self.mtp_effective_verify_budget();
         self.mtp.multi_rank_async =
             !self.mtp.wide_verify && !self.mtp.batch.drafters.front()->serial_verify &&
