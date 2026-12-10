@@ -115,13 +115,15 @@ TP mirror を restore する。同じ checkpoint には `MtpDraftSnapshot` も�
 
 - snapshot は leader と全 peer の MTP KV ring、leader の hidden cache、last token /
   position、sample index を持つ。
-- key は prefix token 列と target position の hash である。
+- key は prefix token 列と target position の hash である。snapshot の保持数は
+  `--prefix-cache-checkpoints` に従い、参照・保存から最も時間が経ったものから破棄する。
 - prefill の page-aligned chunk 境界で保存する。最初の境界、tail
   （`align_down(input_len - 1, page_tokens)`）、page-aligned な入力末尾は必ず保存し、
   以後は直前の保存から `prefix_cache_save_interval` 以上進んだ境界でも保存する
   （通常 decode の periodic checkpoint と同じく、間隔は下限である）。
-- tail を保存点にするため、prefill の最終 chunk は tail で分割する。通常 decode 経路の
-  `dflash2_prefill_tail_position` と同じ位置である。
+- radix では復元位置より先にある共有 prefix の分岐点と tail の両方で prefill を区切る。
+  途中の保存境界では drafter を target より 1 token 手前で保存し、次の token に依存する
+  forward は保存後に行う。復元時も新しい suffix の先頭 token を使う。
 - request の終了（stop / length）では、decode 中に最後に通過した page 境界を出力末尾
   として保存する。capture は prefill 完了時に開始し、round の先頭で position が page
   揃えのとき drafter snapshot と target state を同じ位置で取る。そのため prefix cache

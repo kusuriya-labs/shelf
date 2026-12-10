@@ -36,6 +36,7 @@ def run(compute: Path, model_dir: str, ids_path: Path, device: str, extra: list[
         "--max-seq-len", "4096",
         "--device", device,
         "--prefix-cache", "0",
+        "--no-ngram",
         *extra,
     ]
     completed = subprocess.run(command, capture_output=True, text=True)

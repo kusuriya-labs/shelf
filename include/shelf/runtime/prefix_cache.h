@@ -98,6 +98,13 @@ struct PrefixHit {
 
     bool hit() const noexcept { return entry_id != 0; }
 
+    uint32_t junction_position(const PrefixCacheConfig& config, uint32_t restored,
+                               uint32_t input_len) const noexcept {
+        if (config.strategy != PrefixCacheStrategy::Radix || match_tokens < config.min_prefix_tokens ||
+            match_tokens <= restored || match_tokens >= input_len) return 0u;
+        return match_tokens;
+    }
+
     bool ring_covers_state() const noexcept {
         return ring_length != 0 && ring_next_position == state_position;
     }
@@ -187,6 +194,10 @@ class PrefixCache {
     uint32_t save_interval() const noexcept { return config_.save_interval; }
 
     uint32_t page_tokens() const noexcept { return page_tokens_; }
+
+    uint32_t junction_position(const PrefixHit& hit, uint32_t restored, uint32_t input_len) const noexcept {
+        return hit.junction_position(config_, restored, input_len);
+    }
 
     uint32_t capture_slots() const noexcept;
 

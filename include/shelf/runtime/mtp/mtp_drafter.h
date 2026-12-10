@@ -21,8 +21,10 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace shelf {
@@ -71,6 +73,7 @@ struct MtpPrefillProgress {
 struct MtpPrefillBoundary {
     void* context = nullptr;
     Status (*save)(void* context, uint32_t position, hipStream_t stream) = nullptr;
+    bool (*save_before_suffix)(void* context, uint32_t position) = nullptr;
 };
 
 struct MtpIterationOutput {
@@ -327,7 +330,11 @@ Result<MtpPrefillOutput> mtp_spec_prefill(
     const MtpPrefillProgress* progress = nullptr,
     const MtpPrefillBoundary* boundary = nullptr,
     uint32_t start_position = 0u,
-    uint32_t checkpoint_position = 0u);
+    uint32_t tail_position = 0u,
+    uint32_t junction_position = 0u);
+
+uint32_t mtp_prefill_chunk_end(uint32_t begin, uint32_t prompt_count, uint32_t chunk_limit,
+                               uint32_t tail_position, uint32_t junction_position) noexcept;
 
 Result<MtpIterationOutput> mtp_spec_step(
     MtpDrafter& drafter,
@@ -415,6 +422,21 @@ struct MtpDraftSnapshot {
     std::vector<uint8_t> hidden;
     std::vector<std::vector<uint8_t>> ring_k;
     std::vector<std::vector<uint8_t>> ring_v;
+};
+
+class MtpSnapshotCache {
+ public:
+    MtpSnapshotCache() = default;
+    MtpSnapshotCache(const MtpSnapshotCache&) = delete;
+    MtpSnapshotCache& operator=(const MtpSnapshotCache&) = delete;
+
+    const MtpDraftSnapshot* lookup(uint64_t key);
+    void store(MtpDraftSnapshot snapshot, uint32_t capacity);
+    std::size_t size() const noexcept { return snapshots_.size(); }
+
+ private:
+    std::list<MtpDraftSnapshot> snapshots_;
+    std::unordered_map<uint64_t, std::list<MtpDraftSnapshot>::iterator> by_key_;
 };
 
 uint64_t mtp_prefix_key(const std::vector<uint32_t>& tokens, uint32_t position);

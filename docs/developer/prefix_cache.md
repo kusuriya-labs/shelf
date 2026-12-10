@@ -132,8 +132,11 @@ restore 後の token 数は `done.restored_tokens` に入る。
 
 ## save
 
-save は page 揃え位置でのみ発生する。radix では次の 3 種類である。
+save は page 揃え位置でのみ発生する。radix では次の位置を保存する。
 
+- 分岐点: lookup が返した一致ページの末端が復元位置より先、かつ入力末尾より手前にあり、
+  最小保存長を満たす場合、その位置で prefill を区切る。同じ prefix に別の suffix を
+  続ける次の要求がここから復元できる。MTP でも target と drafter を対で保存する。
 - 入力末尾の直前の page 境界（tail）: `align_down(input_len - 1, page_tokens)`。
   同一入力の再実行を restore できるようにするための点である。
   radix かつ capture slot がある場合（`capture_slots > 0`）、scheduler はこの位置で

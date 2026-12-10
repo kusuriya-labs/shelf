@@ -11,6 +11,7 @@
 #include <shelf/runtime/state_types.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -222,6 +223,33 @@ void check_split_draft(MtpDrafterInput input, MtpDrafterConfig cfg,
         check(runtime::mtp::shutdown_mtp_spec_batch_context(batch.value()).ok(),
               "共有 executor を解放");
     check(hipStreamDestroy(hook.peer_stream) == hipSuccess, "peer stream を解放");
+}
+
+std::vector<uint8_t> target_state_bytes(const PagedSequenceState& seq, const GdnStatePool& gdn,
+                                        const PagedKVPool& kv, hipStream_t stream) {
+    std::vector<uint8_t> bytes;
+    check(hipStreamSynchronize(stream) == hipSuccess, "target state synchronized");
+    auto append = [&](const void* device, std::size_t count) {
+        const auto offset = bytes.size();
+        bytes.resize(offset + count);
+        check(hipMemcpy(bytes.data() + offset, device, count, hipMemcpyDeviceToHost) == hipSuccess,
+              "read target state");
+    };
+    const auto view = gdn.device_view();
+    append(view.conv_base + seq.slot * view.conv_slot_stride,
+           view.conv_slot_stride * sizeof(*view.conv_base));
+    append(view.recurrent_base + seq.slot * view.recurrent_slot_stride,
+           view.recurrent_slot_stride * sizeof(*view.recurrent_base));
+    for (uint32_t layer = 0; layer < kv.num_attention_layers(); ++layer) {
+        for (uint32_t begin = 0; begin < seq.position; begin += kv.page_tokens()) {
+            const auto page = seq.block_table[begin / kv.page_tokens()];
+            const auto rows = std::min(kv.page_tokens(), seq.position - begin);
+            const auto size = static_cast<std::size_t>(rows) * kv.kv_heads() * kv.head_dim() * sizeof(bf16_t);
+            append(kv.k_view(layer, page).data<void>(), size);
+            append(kv.v_view(layer, page).data<void>(), size);
+        }
+    }
+    return bytes;
 }
 
 struct BoundaryCtx {
@@ -464,11 +492,16 @@ int main() {
             prompt65[i] = static_cast<int32_t>((i * 19u + 3u) % 128u);
         }
         std::vector<int32_t> cold_tokens;
+        std::vector<uint8_t> cold_target;
+        MtpDraftSnapshot cold_draft;
         BoundaryCtx bctx;
         bctx.cache = &cache;
         bctx.drafter = drafter.get();
         bctx.prompt = &prompt65;
         bctx.target_pos = 64u;
+        MtpPrefillBoundary boundary{&bctx, save_boundary_cb, [](void* opaque, uint32_t pos) {
+            return pos == static_cast<BoundaryCtx*>(opaque)->target_pos;
+        }};
 
         {
             auto seq_res = state::create_paged_sequence_state(
@@ -478,13 +511,16 @@ int main() {
             bctx.target_seq = &seq;
             check(runtime::mtp::mtp_drafter_reset_sequence(*drafter, stream).ok(),
                   "cold drafter reset");
-            MtpPrefillBoundary boundary{&bctx, save_boundary_cb};
             auto pre = runtime::mtp::mtp_spec_prefill(
                 *drafter, executor, seq, prompt65.data(), 65u, sampling, nullptr,
                 &boundary, 0u, 64u);
             check(pre.ok(), "cold 65-tok prefill ok: " + pre.status().message());
             check(bctx.saved, "cold prefill saved boundary at 64");
             if (pre.ok()) {
+                cold_target = target_state_bytes(seq, gdn_pool, kv_pool, stream);
+                auto snap = runtime::mtp::mtp_save_draft_snapshot(*drafter, 65u, stream);
+                check(snap.ok(), "cold draft state");
+                if (snap.ok()) cold_draft = snap.release();
                 auto gen = decode_steps(
                     *drafter, executor, seq, pre.value().pending_token, 5u);
                 check(gen.ok(), "cold decode ok: " + gen.status().message());
@@ -492,6 +528,26 @@ int main() {
             }
             check(state::release_paged_sequence_state(seq, stream).ok(),
                   "cold seq release");
+        }
+
+        {
+            auto other = prompt65;
+            other.back() = (other.back() + 1) % 128;
+            auto result = state::create_paged_sequence_state(seq_pool, gdn_pool, kv_pool, max_seq_len, stream);
+            check(result.ok(), "sibling sequence");
+            auto seq = result.release();
+            bctx.saved = false;
+            bctx.target_seq = &seq;
+            bctx.prompt = &other;
+            check(runtime::mtp::mtp_drafter_reset_sequence(*drafter, stream).ok(), "sibling drafter reset");
+            auto pre = runtime::mtp::mtp_spec_prefill(*drafter, executor, seq, other.data(), 65u,
+                                                      sampling, nullptr, &boundary, 0u, 0u, 64u);
+            check(pre.ok() && bctx.saved && bctx.snapshot.prefix_position == 64u &&
+                      bctx.snapshot.mtp_position == 63u && bctx.snapshot.last_position == 63u &&
+                      bctx.snapshot.last_tokens == std::vector<int32_t>{prompt65[63]} &&
+                      !bctx.snapshot.hidden.empty(), "junction excludes first sibling token");
+            check(state::release_paged_sequence_state(seq, stream).ok(), "sibling release");
+            bctx.prompt = &prompt65;
         }
 
         {
@@ -514,12 +570,32 @@ int main() {
                       *drafter, bctx.snapshot, stream)
                       .ok(),
                   "mtp snapshot restore");
+            auto restored = runtime::mtp::mtp_save_draft_snapshot(*drafter, 64u, stream);
+            check(restored.ok() && restored.value().mtp_position == 63u &&
+                      restored.value().hidden == bctx.snapshot.hidden &&
+                      restored.value().ring_k == bctx.snapshot.ring_k &&
+                      restored.value().ring_v == bctx.snapshot.ring_v,
+                  "junction draft hidden and full ring restore byte-for-byte");
 
             auto pre = runtime::mtp::mtp_spec_prefill(
                 *drafter, executor, seq, prompt65.data(), 65u, sampling, nullptr,
                 nullptr, 64u, 64u);
             check(pre.ok(), "warm 1-token tail prefill ok: " + pre.status().message());
             if (pre.ok()) {
+                check(target_state_bytes(seq, gdn_pool, kv_pool, stream) == cold_target,
+                      "restored suffix target KV and GDN match cold recomputation");
+                auto warm = runtime::mtp::mtp_save_draft_snapshot(*drafter, 65u, stream);
+                const std::size_t valid = 64u * tc.num_key_value_heads * Hd * sizeof(bf16_t);
+                auto same_rows = [valid](const auto& a, const auto& b) {
+                    return a.size() == 1u && b.size() == 1u && a[0].size() >= valid && b[0].size() >= valid &&
+                           std::equal(a[0].begin(), a[0].begin() + valid, b[0].begin());
+                };
+                check(warm.ok() && warm.value().mtp_position == 64u && cold_draft.mtp_position == 64u &&
+                          warm.value().hidden == cold_draft.hidden && warm.value().last_tokens == cold_draft.last_tokens &&
+                          same_rows(warm.value().ring_k, cold_draft.ring_k) &&
+                          same_rows(warm.value().ring_v, cold_draft.ring_v),
+                      "suffix reseeds draft hidden and valid KV rows exactly");
+
                 auto gen = decode_steps(
                     *drafter, executor, seq, pre.value().pending_token, 5u);
                 check(gen.ok(), "warm decode ok: " + gen.status().message());

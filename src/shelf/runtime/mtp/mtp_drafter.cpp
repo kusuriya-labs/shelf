@@ -863,6 +863,27 @@ Status rewind_sequences(MtpDrafter& drafter, uint32_t position,
 
 }  // namespace
 
+const MtpDraftSnapshot* MtpSnapshotCache::lookup(uint64_t key) {
+    const auto found = by_key_.find(key);
+    if (found == by_key_.end()) return nullptr;
+    snapshots_.splice(snapshots_.begin(), snapshots_, found->second);
+    return &snapshots_.front();
+}
+
+void MtpSnapshotCache::store(MtpDraftSnapshot snapshot, uint32_t capacity) {
+    if (snapshot.key == 0u) return;
+    if (lookup(snapshot.key) != nullptr) {
+        snapshots_.front() = std::move(snapshot);
+    } else if (capacity > 0u) {
+        snapshots_.push_front(std::move(snapshot));
+        by_key_.emplace(snapshots_.front().key, snapshots_.begin());
+    }
+    while (snapshots_.size() > capacity) {
+        by_key_.erase(snapshots_.back().key);
+        snapshots_.pop_back();
+    }
+}
+
 uint64_t mtp_prefix_key(const std::vector<uint32_t>& tokens, uint32_t position) {
     uint64_t hash = 1469598103934665603ull;
     const uint32_t count = std::min<uint32_t>(position,
@@ -2593,6 +2614,14 @@ Status mtp_drafter_reset_sequence(MtpDrafter& drafter, hipStream_t stream) noexc
     return Status::make_ok();
 }
 
+uint32_t mtp_prefill_chunk_end(uint32_t begin, uint32_t prompt_count, uint32_t chunk_limit,
+                               uint32_t tail_position, uint32_t junction_position) noexcept {
+    uint32_t end = begin + std::min(prompt_count - begin, chunk_limit);
+    if (tail_position > begin) end = std::min(end, tail_position);
+    if (junction_position > begin) end = std::min(end, junction_position);
+    return end;
+}
+
 Result<MtpPrefillOutput> mtp_spec_prefill(
     MtpDrafter& drafter,
     Executor& target,
@@ -2603,7 +2632,8 @@ Result<MtpPrefillOutput> mtp_spec_prefill(
     const MtpPrefillProgress* progress,
     const MtpPrefillBoundary* boundary,
     uint32_t start_position,
-    uint32_t checkpoint_position) {
+    uint32_t tail_position,
+    uint32_t junction_position) {
 
     if (!drafter.initialized) {
         return Status::invalid_state("mtp_spec_prefill: drafter is not initialized",
@@ -2677,10 +2707,7 @@ Result<MtpPrefillOutput> mtp_spec_prefill(
         ple_worker.emplace(target.external_input_stateless);
     }
     auto chunk_end_for = [&](uint32_t pos) -> uint32_t {
-        uint32_t next = std::min(prompt_count, pos + chunk_limit);
-        if (checkpoint_position > pos && checkpoint_position < next)
-            next = checkpoint_position;
-        return next;
+        return mtp_prefill_chunk_end(pos, prompt_count, chunk_limit, tail_position, junction_position);
     };
 
     for (uint32_t begin = start_position; begin < prompt_count;) {
@@ -2728,31 +2755,33 @@ Result<MtpPrefillOutput> mtp_spec_prefill(
             if (!sampled.ok()) return sampled.status();
             pending = sampled.value();
             drafter.sample_index += 1u;
+        }
+        const bool before_suffix = !final_chunk && boundary != nullptr &&
+            boundary->save_before_suffix != nullptr && boundary->save_before_suffix(boundary->context, end);
+        const uint32_t warmup_count = !final_chunk && boundary != nullptr && boundary->save != nullptr
+            ? end + 1u : prompt_count;
+        const uint32_t build_end = final_chunk || before_suffix ? end - 1u : end;
+        Status warmed = mtp_warmup_draft_from_hidden(
+            drafter, target.normed_token_hidden, 0u, prompt_tokens, begin, build_end,
+            before_suffix ? end : warmup_count, stream);
+        if (!warmed.ok()) return warmed;
+        if (final_chunk || before_suffix) {
             const uint32_t last_row = end - 1u;
-            const uint32_t build_end = rows > 1u ? last_row : begin;
-            Status warmed = mtp_warmup_draft_from_hidden(
-                drafter, target.normed_token_hidden, 0u, prompt_tokens, begin, build_end, prompt_count, stream);
-            if (!warmed.ok()) return warmed;
             Status cache = cache_target_hidden(drafter, target, last_row - begin, 1u, 0u,
                                                stream);
             if (!cache.ok()) return cache;
             drafter.last_tokens.assign(1u, prompt_tokens[last_row]);
             drafter.last_position = last_row;
             drafter.last_hidden_offset = 0u;
-            Status saved = save_boundary(end);
-            if (!saved.ok()) return saved;
-            report_progress(end);
-            begin = end;
-            continue;
         }
-
-        const uint32_t warmup_count = boundary != nullptr && boundary->save != nullptr
-            ? end + 1u : prompt_count;
-        Status warmed = mtp_warmup_draft_from_hidden(
-            drafter, target.normed_token_hidden, 0u, prompt_tokens, begin, end, warmup_count, stream);
-        if (!warmed.ok()) return warmed;
         Status saved = save_boundary(end);
         if (!saved.ok()) return saved;
+        if (before_suffix) {
+            warmed = mtp_warmup_draft_from_hidden(
+                drafter, target.normed_token_hidden, rows - 1u, prompt_tokens, end - 1u,
+                end, warmup_count, stream);
+            if (!warmed.ok()) return warmed;
+        }
         report_progress(end);
         begin = end;
     }

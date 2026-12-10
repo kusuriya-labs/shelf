@@ -40,7 +40,6 @@ namespace shelf::engine {
 namespace {
 
 constexpr std::size_t kRecentTerminalLimit = 256;
-constexpr std::size_t kMtpSnapshotLimit = 16u;
 
 struct ServeGeneration {
     int64_t external_request_id = 0;
@@ -248,8 +247,7 @@ struct MtpServeContext {
     uint32_t max_draft_forwards_per_round = 0u;
     uint32_t max_verify_chunks_per_round = 0u;
     double round_ms = 0.0;
-    std::deque<uint64_t> snapshot_order;
-    std::unordered_map<uint64_t, shelf::runtime::mtp::MtpDraftSnapshot> snapshots;
+    runtime::mtp::MtpSnapshotCache snapshots;
     runtime::OnlineNgramStats completed_ngram_stats{};
     std::unique_ptr<shelf::runtime::PlePrefetchWorker> ple_worker;
 };
@@ -262,7 +260,18 @@ struct MtpSnapshotSaveContext {
     shelf::state::PagedSequenceState* target_sequence = nullptr;
     uint32_t save_interval = 0u;
     uint32_t last_save_position = 0u;
+    uint32_t page_tokens = 0u;
     uint32_t tail_position = 0u;
+    uint32_t junction_position = 0u;
+
+    bool should_save(uint32_t position) const {
+        if (page_tokens == 0u || position == 0u || position % page_tokens != 0u ||
+            position > input_ids->size() || drafter->ring_pages == 0u) return false;
+        return last_save_position == 0u || position == input_ids->size() ||
+               position == tail_position || position == junction_position ||
+               (save_interval != 0u && position >= last_save_position &&
+                position - last_save_position >= save_interval);
+    }
 };
 
 struct MtpBoundaryContext {
@@ -323,20 +332,7 @@ struct ServeController::Impl {
     }
 
     void store_snapshot(shelf::runtime::mtp::MtpDraftSnapshot&& snapshot) {
-        if (snapshot.key == 0u) return;
-        auto existing = mtp.snapshots.find(snapshot.key);
-        if (existing != mtp.snapshots.end()) {
-            existing->second = std::move(snapshot);
-            return;
-        }
-        const uint64_t key = snapshot.key;
-        mtp.snapshots.emplace(key, std::move(snapshot));
-        mtp.snapshot_order.push_back(key);
-        while (mtp.snapshot_order.size() > kMtpSnapshotLimit) {
-            const uint64_t old = mtp.snapshot_order.front();
-            mtp.snapshot_order.pop_front();
-            mtp.snapshots.erase(old);
-        }
+        mtp.snapshots.store(std::move(snapshot), state.config_.prefix_cache_checkpoints);
     }
 
     void emit_tokens(std::vector<ServeEvent>& events, ServeGeneration& generation) {
@@ -676,26 +672,13 @@ struct ServeController::Impl {
             return shelf::Status::make_ok();
         }
         auto* cache = state.prefix_cache_.has_value() ? &state.prefix_cache_.value() : nullptr;
-        if (cache == nullptr || position == 0u || context->drafter->ring_pages == 0u) {
+        if (cache == nullptr || !context->should_save(position)) {
             return shelf::Status::make_ok();
         }
         const uint32_t mtp_pos = context->drafter->sequence->position;
         if (mtp_pos != position && mtp_pos + 1u != position) {
             return shelf::Status::make_ok();
         }
-        const uint32_t page_tokens = state.config_.page_tokens;
-        if (page_tokens == 0u || position % page_tokens != 0u)
-            return shelf::Status::make_ok();
-        const uint32_t input_len = static_cast<uint32_t>(context->input_ids->size());
-        if (position > input_len) return shelf::Status::make_ok();
-        const bool first_boundary = context->last_save_position == 0u;
-        const bool input_end = position == input_len;
-        const bool tail = context->tail_position != 0u &&
-                          position == context->tail_position;
-        const bool periodic = context->save_interval != 0u &&
-                              position >= context->last_save_position + context->save_interval;
-        if (!first_boundary && !input_end && !tail && !periodic)
-            return shelf::Status::make_ok();
         std::vector<uint32_t> tokens(position);
         for (uint32_t i = 0u; i < position; ++i)
             tokens[i] = static_cast<uint32_t>((*context->input_ids)[i]);
@@ -1476,6 +1459,7 @@ struct ServeController::Impl {
             }
         }
         uint32_t restored_tokens = 0u;
+        uint32_t junction_position = 0u;
         shelf::runtime::mtp::MtpDraftSnapshot restored_snapshot;
         bool has_snapshot = false;
         if (state.prefix_cache_.has_value()) {
@@ -1494,8 +1478,7 @@ struct ServeController::Impl {
             if (hit.hit() && hit.state_position < prefix.size()) {
                 const uint64_t key =
                     shelf::runtime::mtp::mtp_prefix_key(prefix, hit.state_position);
-                auto snapshot = mtp.snapshots.find(key);
-                if (snapshot != mtp.snapshots.end()) {
+                if (const auto* snapshot = mtp.snapshots.lookup(key)) {
                     const shelf::Status restored =
                         cache->restore(hit.entry_id, *sequence, state.stream());
                     if (restored.ok()) {
@@ -1525,7 +1508,7 @@ struct ServeController::Impl {
                                 return outcome;
                             }
                         }
-                        restored_snapshot = snapshot->second;
+                        restored_snapshot = *snapshot;
                         has_snapshot = true;
                         restored_tokens = hit.state_position;
                     } else {
@@ -1538,6 +1521,8 @@ struct ServeController::Impl {
                     }
                 }
             }
+            junction_position = cache->junction_position(
+                hit, restored_tokens, static_cast<uint32_t>(prefix.size()));
         }
 
         const uint32_t slot = mtp.free_slots.back();
@@ -1622,9 +1607,16 @@ struct ServeController::Impl {
         snapshot_save.input_ids = &request.input_ids;
         snapshot_save.target_sequence = sequence.get();
         snapshot_save.save_interval = state.config_.prefix_cache_save_interval;
+        snapshot_save.page_tokens = page_tokens;
         snapshot_save.tail_position = tail_position;
+        snapshot_save.junction_position = junction_position;
         shelf::runtime::mtp::MtpPrefillBoundary boundary;
         boundary.context = &snapshot_save;
+        if (state.prefix_cache_->strategy() == runtime::PrefixCacheStrategy::Radix) {
+            boundary.save_before_suffix = [](void* opaque, uint32_t position) {
+                return static_cast<MtpSnapshotSaveContext*>(opaque)->should_save(position);
+            };
+        }
         boundary.save = [](void* opaque, uint32_t position, hipStream_t stream) {
             auto* context = static_cast<MtpSnapshotSaveContext*>(opaque);
             return context->controller->impl_->mtp_save_boundary(context, position, stream);
@@ -1632,7 +1624,7 @@ struct ServeController::Impl {
         const auto prefill_started = std::chrono::steady_clock::now();
         auto prefill = shelf::runtime::mtp::mtp_spec_prefill(
             drafter, state.executor(), *sequence, request.input_ids.data(), prompt_len,
-            prefill_sampling, &prefill_progress, &boundary, restored_tokens, tail_position);
+            prefill_sampling, &prefill_progress, &boundary, restored_tokens, tail_position, junction_position);
         const double prefill_ms = std::chrono::duration<double, std::milli>(
                                       std::chrono::steady_clock::now() - prefill_started)
                                       .count();

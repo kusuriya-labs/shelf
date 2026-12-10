@@ -1,6 +1,7 @@
 #include <shelf/inference/scheduling/scheduled_batch.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
+#include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
 
 #include <cstdint>
@@ -58,6 +59,46 @@ struct RecordingTpHook final : shelf::runtime::TpBatchHook {
 }  // namespace
 
 int main() {
+    {
+        shelf::runtime::PrefixCacheConfig config;
+        shelf::runtime::PrefixHit hit;
+        hit.match_tokens = 48u;
+        check(hit.junction_position(config, 0u, 145u) == 0u, "junction too short");
+        hit.match_tokens = 64u;
+        check(hit.junction_position(config, 32u, 145u) == 64u, "junction at minimum length");
+        check(hit.junction_position(config, 64u, 145u) == 0u, "junction already restored");
+        check(hit.junction_position(config, 0u, 64u) == 0u, "junction at input end");
+        config.strategy = shelf::runtime::PrefixCacheStrategy::Slot;
+        check(hit.junction_position(config, 0u, 145u) == 0u, "slot has no junction");
+    }
+    {
+        shelf::runtime::mtp::MtpSnapshotCache cache;
+        auto save = [&](uint64_t key, uint32_t capacity, uint32_t position = 0u) {
+            shelf::runtime::mtp::MtpDraftSnapshot snapshot;
+            snapshot.key = key;
+            snapshot.prefix_position = position;
+            cache.store(std::move(snapshot), capacity);
+        };
+        save(1u, 0u);
+        check(cache.size() == 0u, "zero snapshot capacity");
+        for (uint64_t key = 1u; key <= 20u; ++key) save(key, 20u);
+        check(cache.size() == 20u && cache.lookup(1u) != nullptr, "configured snapshot capacity");
+        save(21u, 20u);
+        check(cache.lookup(2u) == nullptr && cache.lookup(1u) != nullptr, "hit preserves snapshot");
+        save(3u, 20u, 80u);
+        save(22u, 20u);
+        const auto* updated = cache.lookup(3u);
+        check(cache.lookup(4u) == nullptr && updated != nullptr && updated->prefix_position == 80u,
+              "overwrite refreshes snapshot");
+    }
+
+    using shelf::runtime::mtp::mtp_prefill_chunk_end;
+    check(mtp_prefill_chunk_end(0u, 145u, 256u, 144u, 80u) == 80u, "junction before tail");
+    check(mtp_prefill_chunk_end(80u, 145u, 256u, 144u, 80u) == 144u, "tail after junction");
+    check(mtp_prefill_chunk_end(144u, 145u, 256u, 144u, 144u) == 145u, "final suffix");
+    check(mtp_prefill_chunk_end(64u, 145u, 32u, 144u, 0u) == 96u, "ordinary chunk");
+    check(mtp_prefill_chunk_end(64u, 145u, 256u, 144u, 144u) == 144u, "coincident boundaries");
+
     shelf::state::PagedSequenceState seq;
     seq.slot = 0u;
     seq.generation = 1u;

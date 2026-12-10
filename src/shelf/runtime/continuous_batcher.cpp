@@ -920,10 +920,8 @@ Result<StepResult> ContinuousBatcher::step() {
                     ? ((input_len - 1u) / config_.page_tokens) * config_.page_tokens
                     : 0u;
                 const uint32_t matched = hit.match_tokens;
-                const uint32_t junction =
-                    matched > request.restored_tokens && matched < input_len
-                        ? matched
-                        : 0u;
+                const uint32_t junction = prefix_cache_->junction_position(
+                    hit, request.restored_tokens, input_len);
                 request.prefix_junction_position = junction;
                 if (prefix_cache_->capture_slots() > 0u) {
                     request.prefix_tail_position =
