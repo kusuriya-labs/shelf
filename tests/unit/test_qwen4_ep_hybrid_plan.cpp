@@ -562,6 +562,32 @@ void test_shared_expert_shardable_and_slice_boundaries() {
     }
 }
 
+void test_shared_expert_slice_tp2_rotation_and_remainder() {
+    using shelf::qwen4::qwen4_shared_expert_slice;
+
+    for (std::uint32_t layer = 0; layer <= 3; ++layer) {
+        const bool even_layer = (layer % 2u) == 0u;
+        std::uint64_t offset0 = 0;
+        std::uint64_t extent0 = 0;
+        std::uint64_t offset1 = 0;
+        std::uint64_t extent1 = 0;
+        qwen4_shared_expert_slice(512u, 2u, 0u, layer, offset0, extent0);
+        qwen4_shared_expert_slice(512u, 2u, 1u, layer, offset1, extent1);
+        check(offset0 == (even_layer ? 0u : 256u) && extent0 == 256u &&
+                  offset1 == (even_layer ? 256u : 0u) && extent1 == 256u,
+              "TP2 splits a 512-wide shared expert into two equal halves and swaps them per layer");
+
+        qwen4_shared_expert_slice(384u, 2u, 0u, layer, offset0, extent0);
+        qwen4_shared_expert_slice(384u, 2u, 1u, layer, offset1, extent1);
+        check(offset0 == (even_layer ? 0u : 256u) && extent0 == (even_layer ? 256u : 128u) &&
+                  offset1 == (even_layer ? 256u : 0u) && extent1 == (even_layer ? 128u : 256u),
+              "TP2 rotates the extra block of a 384-wide shared expert across layers");
+        check((offset0 + extent0 == offset1 && offset1 + extent1 == 384u) ||
+                  (offset1 + extent1 == offset0 && offset0 + extent0 == 384u),
+              "TP2 slices tile the 384-wide shared expert without overlap or gaps");
+    }
+}
+
 void test_shared_expert_sharding_and_ep2_fusion() {
     check(shelf::qwen4::qwen4_should_shard_shared_expert(2u, 1u, 2u),
           "pure TP=2 shards shared expert");
@@ -761,6 +787,7 @@ int main() {
     test_tp_plan_lm_head_4way_and_backbone_tp2();
     test_shared_expert_owner_and_schedule();
     test_shared_expert_shardable_and_slice_boundaries();
+    test_shared_expert_slice_tp2_rotation_and_remainder();
     test_shared_expert_sharding_and_ep2_fusion();
     test_graph_key_distinguishes_flags_and_generations();
     test_tp4_moe_workspace_alias();
