@@ -39,7 +39,7 @@ void run_parity_suite(const char* tag,
     const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
 
     auto run_mode = [&](bool enable_mega, std::vector<std::vector<float>>& step_logits,
-                        std::vector<uint16_t>& qsa_pooled_out,
+                        std::vector<float>& qsa_pooled_out,
                         uint64_t& decode_launches, double& decode_ms) {
         setenv("SHELF_QWEN4_35B_MEGAKERNEL", enable_mega ? "1" : "0", 1);
         setenv("SHELF_QWEN35_PERF_STATS", "1", 1);
@@ -146,13 +146,42 @@ void run_parity_suite(const char* tag,
         const uint32_t seq_slot = seq.value().request_handle().slot;
         if (qsa_view.pooled_base != nullptr && qsa_view.max_blocks >= 2u) {
             qsa_pooled_out.resize(10u * 2u * 128u);
-            for (uint32_t l = 0u; l < 10u; ++l) {
-                const shelf::bf16_t* src = qsa_view.pooled_base +
-                    static_cast<size_t>(seq_slot) * qsa_view.pooled_slot_stride +
-                    static_cast<size_t>(l) * qsa_view.pooled_layer_stride;
-                check(hipMemcpy(qsa_pooled_out.data() + static_cast<size_t>(l) * 256u, src,
-                                256u * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess,
-                      "copy qsa pooled keys");
+            if (qsa_view.index_dtype == shelf::state::QsaIndexDType::BF16) {
+                std::vector<uint16_t> raw_bf16(256u);
+                for (uint32_t l = 0u; l < 10u; ++l) {
+                    const shelf::bf16_t* src = qsa_view.pooled_base +
+                        static_cast<size_t>(seq_slot) * qsa_view.pooled_slot_stride +
+                        static_cast<size_t>(l) * qsa_view.pooled_layer_stride;
+                    check(hipMemcpy(raw_bf16.data(), src,
+                                    256u * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess,
+                          "copy qsa pooled keys");
+                    for (size_t i = 0u; i < 256u; ++i) {
+                        qsa_pooled_out[static_cast<size_t>(l) * 256u + i] =
+                            __bfloat162float(__ushort_as_bfloat16(raw_bf16[i]));
+                    }
+                }
+            } else {
+                std::vector<int8_t> raw_i8(256u);
+                std::vector<uint16_t> raw_sc(2u);
+                for (uint32_t l = 0u; l < 10u; ++l) {
+                    const uint8_t* src = reinterpret_cast<const uint8_t*>(qsa_view.pooled_base) +
+                        static_cast<size_t>(seq_slot) * qsa_view.pooled_slot_stride +
+                        static_cast<size_t>(l) * qsa_view.pooled_layer_stride;
+                    const uint16_t* sc_src = qsa_view.pooled_scales_base +
+                        static_cast<size_t>(seq_slot) * qsa_view.scale_slot_stride() +
+                        static_cast<size_t>(l) * qsa_view.scale_layer_stride();
+                    check(hipMemcpy(raw_i8.data(), src, 256u, hipMemcpyDeviceToHost) == hipSuccess &&
+                          hipMemcpy(raw_sc.data(), sc_src, 2u * sizeof(uint16_t),
+                                    hipMemcpyDeviceToHost) == hipSuccess,
+                          "copy qsa pooled keys int8");
+                    for (size_t b = 0u; b < 2u; ++b) {
+                        const float sf = __half2float(__ushort_as_half(raw_sc[b]));
+                        for (size_t d = 0u; d < 128u; ++d) {
+                            qsa_pooled_out[static_cast<size_t>(l) * 256u + b * 128u + d] =
+                                static_cast<float>(raw_i8[b * 128u + d]) * sf;
+                        }
+                    }
+                }
             }
         }
 
@@ -176,7 +205,7 @@ void run_parity_suite(const char* tag,
     };
 
     std::vector<std::vector<float>> ref_logits, mega_logits;
-    std::vector<uint16_t> ref_pooled, mega_pooled;
+    std::vector<float> ref_pooled, mega_pooled;
     uint64_t ref_launches = 0u, mega_launches = 0u;
     double ref_ms = 0.0, mega_ms = 0.0;
     run_mode(false, ref_logits, ref_pooled, ref_launches, ref_ms);
@@ -185,8 +214,8 @@ void run_parity_suite(const char* tag,
     if (!ref_pooled.empty() && ref_pooled.size() == mega_pooled.size()) {
         double max_pool_diff = 0.0, pdot = 0.0, pna = 0.0, pnb = 0.0;
         for (size_t i = 0u; i < ref_pooled.size(); ++i) {
-            const float a = __bfloat162float(__ushort_as_bfloat16(ref_pooled[i]));
-            const float b = __bfloat162float(__ushort_as_bfloat16(mega_pooled[i]));
+            const float a = ref_pooled[i];
+            const float b = mega_pooled[i];
             max_pool_diff = std::max(max_pool_diff, std::abs(double(a) - double(b)));
             pdot += double(a) * double(b);
             pna += double(a) * double(a);

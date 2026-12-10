@@ -373,6 +373,28 @@ def main() -> int:
             opts = shelf_server.parse_args(["--model-dir", model_dir, "--mtp"])
             drafts = value_of(shelf_server.build_compute_argv(opts), "--mtp-drafts")
             checker.check(f"mtp-drafts-{model_type}", drafts == expected_drafts, repr(drafts))
+
+    saved_qsa_dtype = os.environ.get("SHELF_QSA_INDEX_DTYPE")
+    try:
+        for good in (None, "int8", "bf16"):
+            if good is None:
+                os.environ.pop("SHELF_QSA_INDEX_DTYPE", None)
+            else:
+                os.environ["SHELF_QSA_INDEX_DTYPE"] = good
+            shelf_server.parse_args(["--model-dir", "models/unused"])
+            checker.check(f"qsa-index-dtype-accept-{good!r}", True)
+        for bad in ("", "fp8", "fp8_blk", "invalid", "INT8"):
+            os.environ["SHELF_QSA_INDEX_DTYPE"] = bad
+            try:
+                shelf_server.parse_args(["--model-dir", "models/unused"])
+                checker.check(f"qsa-index-dtype-reject-{bad}", False, "accepted")
+            except SystemExit:
+                checker.check(f"qsa-index-dtype-reject-{bad}", True)
+    finally:
+        if saved_qsa_dtype is None:
+            os.environ.pop("SHELF_QSA_INDEX_DTYPE", None)
+        else:
+            os.environ["SHELF_QSA_INDEX_DTYPE"] = saved_qsa_dtype
     return checker.done()
 
 

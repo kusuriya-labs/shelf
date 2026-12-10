@@ -624,6 +624,7 @@ struct ExecutorPlan {
     std::uint32_t qsa_head_dim = 0;
     std::uint32_t qsa_max_blocks = 0;
     std::uint32_t qsa_compress_ratio = 0;
+    ::shelf::state::QsaIndexDType qsa_index_dtype = ::shelf::state::QsaIndexDType::INT8_SCALED;
     bool uses_ple_conv_state = false;
     std::uint32_t ple_conv_layers = 0;
     std::uint32_t ple_conv_channels = 0;

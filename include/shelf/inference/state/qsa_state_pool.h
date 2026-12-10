@@ -15,8 +15,29 @@
 namespace shelf {
 namespace state {
 
+enum class QsaIndexDType : uint32_t {
+    BF16 = 0u,
+    INT8_SCALED = 1u,
+};
+
+constexpr uint32_t qsa_index_elem_bytes(QsaIndexDType dtype) noexcept {
+    return dtype == QsaIndexDType::BF16 ? 2u : 1u;
+}
+
+constexpr bool qsa_index_has_scale(QsaIndexDType dtype) noexcept {
+    return dtype == QsaIndexDType::INT8_SCALED;
+}
+
+constexpr bool qsa_index_dtype_valid(QsaIndexDType dtype) noexcept {
+    return dtype == QsaIndexDType::BF16 || dtype == QsaIndexDType::INT8_SCALED;
+}
+
+Result<QsaIndexDType> resolve_qsa_index_dtype();
+QsaIndexDType default_qsa_index_dtype() noexcept;
+
 struct QsaKeyState {
     gpu::Tensor pooled;
+    gpu::Tensor pooled_scales;
     gpu::Tensor partial;
     gpu::Tensor pool_count;
     gpu::Tensor partial_count;
@@ -24,6 +45,7 @@ struct QsaKeyState {
 
 struct QsaKeyStatePoolDeviceView {
     bf16_t* pooled_base = nullptr;
+    uint16_t* pooled_scales_base = nullptr;
     bf16_t* partial_base = nullptr;
     uint32_t* pool_count_base = nullptr;
     uint32_t* partial_count_base = nullptr;
@@ -33,6 +55,7 @@ struct QsaKeyStatePoolDeviceView {
     uint32_t max_blocks = 0;
     uint32_t compress_ratio = 0;
     uint32_t head_dim = 0;
+    QsaIndexDType index_dtype = QsaIndexDType::BF16;
 
     uint64_t pooled_slot_stride = 0;
     uint64_t pooled_layer_stride = 0;
@@ -44,6 +67,12 @@ struct QsaKeyStatePoolDeviceView {
     constexpr uint64_t token_capacity() const noexcept {
         return static_cast<uint64_t>(max_blocks) * compress_ratio;
     }
+    constexpr uint64_t scale_layer_stride() const noexcept {
+        return static_cast<uint64_t>(max_blocks);
+    }
+    constexpr uint64_t scale_slot_stride() const noexcept {
+        return static_cast<uint64_t>(num_qsa_states) * max_blocks;
+    }
 };
 
 struct QsaKeyStatePoolLayout {
@@ -51,24 +80,31 @@ struct QsaKeyStatePoolLayout {
     uint32_t head_dim = 0;
     uint32_t compress_ratio = 0;
     uint32_t max_blocks = 0;
+    QsaIndexDType index_dtype = QsaIndexDType::INT8_SCALED;
 
-    static QsaKeyStatePoolLayout make(uint32_t qsa_layers, uint32_t head_dim,
-                                      uint32_t compress_ratio, uint32_t max_blocks) {
+    static QsaKeyStatePoolLayout make(
+        uint32_t qsa_layers, uint32_t head_dim, uint32_t compress_ratio,
+        uint32_t max_blocks,
+        QsaIndexDType index_dtype = default_qsa_index_dtype()) {
         return QsaKeyStatePoolLayout{
             .num_qsa_states = qsa_layers,
             .head_dim = head_dim,
             .compress_ratio = compress_ratio,
             .max_blocks = max_blocks,
+            .index_dtype = index_dtype,
         };
     }
 };
 
 struct QsaKeyStatePoolBytes {
     std::size_t pooled = 0;
+    std::size_t pooled_scales = 0;
     std::size_t partial = 0;
     std::size_t counts = 0;
 
-    std::size_t total() const noexcept { return pooled + partial + counts; }
+    std::size_t total() const noexcept {
+        return pooled + pooled_scales + partial + counts;
+    }
 };
 
 inline constexpr std::size_t kQsaKeyStatePoolAlignment = 256u;
@@ -103,8 +139,17 @@ class QsaKeyStatePool {
     const QsaKeyStatePoolLayout& layout() const noexcept { return layout_; }
 
     QsaKeyStatePoolDeviceView device_view() const noexcept {
+        bf16_t* pooled_ptr = nullptr;
+        if (pooled_memory_.ndim() != 0u) {
+            pooled_ptr = layout_.index_dtype == QsaIndexDType::BF16
+                             ? pooled_memory_.data<bf16_t>()
+                             : reinterpret_cast<bf16_t*>(pooled_memory_.data<uint8_t>());
+        }
         return QsaKeyStatePoolDeviceView{
-            .pooled_base = pooled_memory_.ndim() ? pooled_memory_.data<bf16_t>() : nullptr,
+            .pooled_base = pooled_ptr,
+            .pooled_scales_base = pooled_scales_memory_.ndim()
+                                      ? pooled_scales_memory_.data<uint16_t>()
+                                      : nullptr,
             .partial_base = partial_memory_.data<bf16_t>(),
             .pool_count_base = count_memory_.data<uint32_t>(),
             .partial_count_base = count_memory_.data<uint32_t>() + 1u,
@@ -113,6 +158,7 @@ class QsaKeyStatePool {
             .max_blocks = layout_.max_blocks,
             .compress_ratio = layout_.compress_ratio,
             .head_dim = layout_.head_dim,
+            .index_dtype = layout_.index_dtype,
             .pooled_slot_stride =
                 static_cast<uint64_t>(layout_.num_qsa_states) * layout_.max_blocks *
                 layout_.head_dim,
@@ -139,6 +185,7 @@ class QsaKeyStatePool {
 
   private:
     gpu::Tensor pooled_memory_;
+    gpu::Tensor pooled_scales_memory_;
     gpu::Tensor partial_memory_;
     gpu::Tensor count_memory_;
     int device_ = 0;

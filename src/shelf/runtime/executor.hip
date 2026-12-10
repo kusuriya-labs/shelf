@@ -3578,8 +3578,12 @@ Result<ExecutorPlan> plan_executor(
     add_arena_alloc(arena_bytes, sizeof(::shelf::runtime::DeviceBatchContext), 128u);
 
     if (plan.uses_qsa_state) {
+        auto index_dtype = ::shelf::state::resolve_qsa_index_dtype();
+        if (!index_dtype.ok()) return index_dtype.status();
+        plan.qsa_index_dtype = index_dtype.value();
         const auto qsa_layout = ::shelf::state::QsaKeyStatePoolLayout::make(
-            plan.qsa_layers, plan.qsa_head_dim, plan.qsa_compress_ratio, plan.qsa_max_blocks);
+            plan.qsa_layers, plan.qsa_head_dim, plan.qsa_compress_ratio,
+            plan.qsa_max_blocks, plan.qsa_index_dtype);
         if (qsa_layout.num_qsa_states == 0u || qsa_layout.head_dim == 0u ||
             qsa_layout.compress_ratio == 0u || qsa_layout.max_blocks == 0u) {
             return Status::invalid_argument("QsaKeyStatePoolLayout must be fully specified",
@@ -3587,6 +3591,10 @@ Result<ExecutorPlan> plan_executor(
         }
         const auto qsa_bytes = ::shelf::state::qsa_key_state_pool_bytes(max_sequences, qsa_layout);
         add_arena_alloc(arena_bytes, qsa_bytes.pooled, ::shelf::state::kQsaKeyStatePoolAlignment);
+        if (qsa_bytes.pooled_scales != 0u) {
+            add_arena_alloc(arena_bytes, qsa_bytes.pooled_scales,
+                            ::shelf::state::kQsaKeyStatePoolAlignment);
+        }
         add_arena_alloc(arena_bytes, qsa_bytes.partial, ::shelf::state::kQsaKeyStatePoolAlignment);
         add_arena_alloc(arena_bytes, qsa_bytes.counts, ::shelf::state::kQsaKeyStatePoolAlignment);
     }
@@ -3906,7 +3914,7 @@ Result<Executor> create_executor_from_plan(
             arena, sequence_pool.max_sequences(),
             ::shelf::state::QsaKeyStatePoolLayout::make(
                 plan.qsa_layers, plan.qsa_head_dim, plan.qsa_compress_ratio,
-                plan.qsa_max_blocks));
+                plan.qsa_max_blocks, plan.qsa_index_dtype));
         if (!pool.ok()) return pool.status();
         ex.qsa_state_pool =
             std::make_unique<::shelf::state::QsaKeyStatePool>(pool.release());

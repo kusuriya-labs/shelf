@@ -106,6 +106,7 @@ int main() {
         shelf::kernel::QsaKeyCacheBatchArgs args;
         args.norm_weight = static_cast<const shelf::bf16_t*>(d_weight);
         args.pooled_base = view.pooled_base;
+        args.pooled_scales_base = view.pooled_scales_base;
         args.partial_base = view.partial_base;
         args.pool_count_base = view.pool_count_base;
         args.partial_count_base = view.partial_count_base;
@@ -118,10 +119,13 @@ int main() {
         args.raw_row_stride = kHeadDim;
         args.pooled_slot_stride = view.pooled_slot_stride;
         args.pooled_layer_stride = view.pooled_layer_stride;
+        args.pooled_scale_slot_stride = view.scale_slot_stride();
+        args.pooled_scale_layer_stride = view.scale_layer_stride();
         args.partial_slot_stride = view.partial_slot_stride;
         args.partial_layer_stride = view.partial_layer_stride;
         args.count_slot_stride = view.count_slot_stride;
         args.count_layer_stride = view.count_layer_stride;
+        args.index_dtype = static_cast<std::uint32_t>(view.index_dtype);
         args.theta = 10000000.0f;
         args.position_scale = 2.0f;
         return args;
@@ -153,14 +157,26 @@ int main() {
     }
 
     auto read_state = [&](shelf::state::QsaKeyStatePool& p, std::uint32_t slot,
-                          std::vector<shelf::bf16_t>& pooled,
+                          std::vector<std::uint8_t>& pooled,
+                          std::vector<std::uint16_t>& scales,
                           std::vector<shelf::bf16_t>& partial, std::uint32_t& pool_count,
                           std::uint32_t& partial_count) {
         auto state = p.qsa_state(slot, 0u);
-        pooled.resize(kBlocks * kHeadDim);
+        const auto dtype = p.layout().index_dtype;
+        const std::size_t elem_bytes = shelf::state::qsa_index_elem_bytes(dtype);
+        pooled.resize(static_cast<std::size_t>(kBlocks) * kHeadDim * elem_bytes);
+        const void* pooled_src = dtype == shelf::state::QsaIndexDType::BF16
+                                     ? static_cast<const void*>(state.pooled.data<shelf::bf16_t>())
+                                     : static_cast<const void*>(state.pooled.data<std::uint8_t>());
+        (void)hipMemcpy(pooled.data(), pooled_src, pooled.size(), hipMemcpyDeviceToHost);
+        if (shelf::state::qsa_index_has_scale(dtype)) {
+            scales.resize(kBlocks);
+            (void)hipMemcpy(scales.data(), state.pooled_scales.data<std::uint16_t>(),
+                            scales.size() * sizeof(std::uint16_t), hipMemcpyDeviceToHost);
+        } else {
+            scales.clear();
+        }
         partial.resize(kCompress * kHeadDim);
-        (void)hipMemcpy(pooled.data(), state.pooled.data<shelf::bf16_t>(),
-                        pooled.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
         (void)hipMemcpy(partial.data(), state.partial.data<shelf::bf16_t>(),
                         partial.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
         (void)hipMemcpy(&pool_count, state.pool_count.data<std::uint32_t>(),
@@ -216,16 +232,17 @@ int main() {
         (void)hipFree(d_compact_positions);
     }
 
-    std::vector<shelf::bf16_t> replay_pooled, replay_partial, direct_pooled, direct_partial;
+    std::vector<std::uint8_t> replay_pooled, direct_pooled;
+    std::vector<std::uint16_t> replay_scales, direct_scales;
+    std::vector<shelf::bf16_t> replay_partial, direct_partial;
     std::uint32_t replay_pool = 0u, replay_partial_count = 0u;
     std::uint32_t direct_pool = 0u, direct_partial_count = 0u;
-    read_state(pool, 0u, replay_pooled, replay_partial, replay_pool, replay_partial_count);
-    read_state(pool, 1u, direct_pooled, direct_partial, direct_pool, direct_partial_count);
+    read_state(pool, 0u, replay_pooled, replay_scales, replay_partial, replay_pool, replay_partial_count);
+    read_state(pool, 1u, direct_pooled, direct_scales, direct_partial, direct_pool, direct_partial_count);
     check(replay_pool == direct_pool, "replay block count matches the direct run");
     check(replay_partial_count == direct_partial_count,
           "replay partial count matches the direct run");
-    check(std::memcmp(replay_pooled.data(), direct_pooled.data(),
-                      replay_pooled.size() * sizeof(shelf::bf16_t)) == 0,
+    check(replay_pooled == direct_pooled && replay_scales == direct_scales,
           "replay pooled keys match the direct run");
     check(std::memcmp(replay_partial.data(), direct_partial.data(),
                       replay_partial.size() * sizeof(shelf::bf16_t)) == 0,
@@ -274,6 +291,7 @@ int main() {
                     pargs.positions = d_positions;
                     pargs.requests = d_request;
                     pargs.pooled_base = cr_view.pooled_base;
+                    pargs.pooled_scales_base = cr_view.pooled_scales_base;
                     pargs.partial_base = cr_view.partial_base;
                     pargs.pool_count_base = cr_view.pool_count_base;
                     pargs.partial_count_base = cr_view.partial_count_base;
@@ -288,10 +306,13 @@ int main() {
                     pargs.raw_row_stride = kHeadDim;
                     pargs.pooled_slot_stride = cr_view.pooled_slot_stride;
                     pargs.pooled_layer_stride = cr_view.pooled_layer_stride;
+                    pargs.pooled_scale_slot_stride = cr_view.scale_slot_stride();
+                    pargs.pooled_scale_layer_stride = cr_view.scale_layer_stride();
                     pargs.partial_slot_stride = cr_view.partial_slot_stride;
                     pargs.partial_layer_stride = cr_view.partial_layer_stride;
                     pargs.count_slot_stride = cr_view.count_slot_stride;
                     pargs.count_layer_stride = cr_view.count_layer_stride;
+                    pargs.index_dtype = static_cast<std::uint32_t>(cr_view.index_dtype);
                     pargs.theta = 10000000.0f;
                     pargs.position_scale = 2.0f;
                     check(launch_qsa_key_cache_batch(pargs, nullptr) == hipSuccess, "cr prefill");
@@ -325,6 +346,7 @@ int main() {
             kargs.positions = d_positions + prefill_rows;
             kargs.requests = d_request;
             kargs.pooled_base = cr_view.pooled_base;
+            kargs.pooled_scales_base = cr_view.pooled_scales_base;
             kargs.partial_base = cr_view.partial_base;
             kargs.pool_count_base = cr_view.pool_count_base;
             kargs.partial_count_base = cr_view.partial_count_base;
@@ -339,10 +361,13 @@ int main() {
             kargs.raw_row_stride = qk_stride;
             kargs.pooled_slot_stride = cr_view.pooled_slot_stride;
             kargs.pooled_layer_stride = cr_view.pooled_layer_stride;
+            kargs.pooled_scale_slot_stride = cr_view.scale_slot_stride();
+            kargs.pooled_scale_layer_stride = cr_view.scale_layer_stride();
             kargs.partial_slot_stride = cr_view.partial_slot_stride;
             kargs.partial_layer_stride = cr_view.partial_layer_stride;
             kargs.count_slot_stride = cr_view.count_slot_stride;
             kargs.count_layer_stride = cr_view.count_layer_stride;
+            kargs.index_dtype = static_cast<std::uint32_t>(cr_view.index_dtype);
             kargs.theta = 10000000.0f;
             kargs.position_scale = 2.0f;
             check(launch_qsa_key_cache_batch(kargs, nullptr) == hipSuccess, "ref K cache");
@@ -362,22 +387,42 @@ int main() {
             check(std::memcmp(q_ref_h.data(), q_fused_h.data(), width * sizeof(shelf::bf16_t)) == 0,
                   "fused decode prep Q matches standalone RMSNorm + RoPE bit-for-bit");
 
-            std::vector<shelf::bf16_t> cr_pooled_0(kBlocks * kHeadDim), cr_partial_0(cr * kHeadDim);
-            std::vector<shelf::bf16_t> cr_pooled_1(kBlocks * kHeadDim), cr_partial_1(cr * kHeadDim);
+            const std::size_t cr_elem_bytes =
+                shelf::state::qsa_index_elem_bytes(cr_view.index_dtype);
+            std::vector<std::uint8_t> cr_pooled_0(kBlocks * kHeadDim * cr_elem_bytes);
+            std::vector<std::uint8_t> cr_pooled_1(kBlocks * kHeadDim * cr_elem_bytes);
+            std::vector<std::uint16_t> cr_scales_0(kBlocks), cr_scales_1(kBlocks);
+            std::vector<shelf::bf16_t> cr_partial_0(cr * kHeadDim);
+            std::vector<shelf::bf16_t> cr_partial_1(cr * kHeadDim);
             uint32_t pc0 = 0u, qc0 = 0u, pc1 = 0u, qc1 = 0u;
             auto s0 = cr_pool.qsa_state(0u, 0u);
             auto s1 = cr_pool.qsa_state(1u, 0u);
-            (void)hipMemcpy(cr_pooled_0.data(), s0.pooled.data<shelf::bf16_t>(), cr_pooled_0.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
+            const void* p0_src = cr_view.index_dtype == shelf::state::QsaIndexDType::BF16
+                ? static_cast<const void*>(s0.pooled.data<shelf::bf16_t>())
+                : static_cast<const void*>(s0.pooled.data<std::uint8_t>());
+            const void* p1_src = cr_view.index_dtype == shelf::state::QsaIndexDType::BF16
+                ? static_cast<const void*>(s1.pooled.data<shelf::bf16_t>())
+                : static_cast<const void*>(s1.pooled.data<std::uint8_t>());
+            (void)hipMemcpy(cr_pooled_0.data(), p0_src, cr_pooled_0.size(), hipMemcpyDeviceToHost);
             (void)hipMemcpy(cr_partial_0.data(), s0.partial.data<shelf::bf16_t>(), cr_partial_0.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
             (void)hipMemcpy(&pc0, s0.pool_count.data<uint32_t>(), sizeof(pc0), hipMemcpyDeviceToHost);
             (void)hipMemcpy(&qc0, s0.partial_count.data<uint32_t>(), sizeof(qc0), hipMemcpyDeviceToHost);
-            (void)hipMemcpy(cr_pooled_1.data(), s1.pooled.data<shelf::bf16_t>(), cr_pooled_1.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
+            (void)hipMemcpy(cr_pooled_1.data(), p1_src, cr_pooled_1.size(), hipMemcpyDeviceToHost);
             (void)hipMemcpy(cr_partial_1.data(), s1.partial.data<shelf::bf16_t>(), cr_partial_1.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
             (void)hipMemcpy(&pc1, s1.pool_count.data<uint32_t>(), sizeof(pc1), hipMemcpyDeviceToHost);
             (void)hipMemcpy(&qc1, s1.partial_count.data<uint32_t>(), sizeof(qc1), hipMemcpyDeviceToHost);
+            bool scales_match = true;
+            if (shelf::state::qsa_index_has_scale(cr_view.index_dtype)) {
+                (void)hipMemcpy(cr_scales_0.data(), s0.pooled_scales.data<std::uint16_t>(),
+                                cr_scales_0.size() * sizeof(std::uint16_t), hipMemcpyDeviceToHost);
+                (void)hipMemcpy(cr_scales_1.data(), s1.pooled_scales.data<std::uint16_t>(),
+                                cr_scales_1.size() * sizeof(std::uint16_t), hipMemcpyDeviceToHost);
+                scales_match = cr_scales_0[0] == cr_scales_1[0];
+            }
             check(pc0 == 1u && pc0 == pc1 && qc0 == 0u && qc1 == 0u,
                   "fused decode prep completes compressed block");
-            check(std::memcmp(cr_pooled_0.data(), cr_pooled_1.data(), kHeadDim * sizeof(shelf::bf16_t)) == 0 &&
+            check(scales_match &&
+                      std::memcmp(cr_pooled_0.data(), cr_pooled_1.data(), kHeadDim * cr_elem_bytes) == 0 &&
                       std::memcmp(cr_partial_0.data(), cr_partial_1.data(), cr * kHeadDim * sizeof(shelf::bf16_t)) == 0,
                   "fused decode prep K state matches raw K cache bit-for-bit");
         }
@@ -421,7 +466,7 @@ int main() {
             args.actual_rows = kRows;
             check(shelf::kernel::launch_qsa_key_cache_batch(args, nullptr) == hipSuccess,
                   "complete two blocks during verify");
-            read_state(pool, 0u, replay_pooled, replay_partial, replay_pool, replay_partial_count);
+            read_state(pool, 0u, replay_pooled, replay_scales, replay_partial, replay_pool, replay_partial_count);
             check(replay_pool == 2u && replay_partial_count == 0u, "verify block counts");
             const std::uint32_t counts[2] = {1u, 2u};
             const std::uint32_t row = 2u;
@@ -439,9 +484,11 @@ int main() {
                       shelf::state::SpecStatePools{&pool, nullptr}, 0u, history, row,
                       nullptr).ok(), "restore row");
             check(hipDeviceSynchronize() == hipSuccess, "restore sync");
-            std::vector<shelf::bf16_t> restored_pooled, restored_partial;
+            std::vector<std::uint8_t> restored_pooled;
+            std::vector<std::uint16_t> restored_scales;
+            std::vector<shelf::bf16_t> restored_partial;
             std::uint32_t restored_pool = 0u, restored_partial_count = 0u;
-            read_state(pool, 0u, restored_pooled, restored_partial, restored_pool,
+            read_state(pool, 0u, restored_pooled, restored_scales, restored_partial, restored_pool,
                        restored_partial_count);
             check(restored_pool == 1u && restored_partial_count == 2u,
                   "restore reproduces the counts");
@@ -460,12 +507,13 @@ int main() {
             args.actual_rows = 3u;
             check(shelf::kernel::launch_qsa_key_cache_batch(args, nullptr) == hipSuccess,
                   "replay past the committed prefix");
-            read_state(pool, 0u, restored_pooled, restored_partial, restored_pool,
+            read_state(pool, 0u, restored_pooled, restored_scales, restored_partial, restored_pool,
                        restored_partial_count);
-            const auto block_bytes = kHeadDim * sizeof(shelf::bf16_t);
+            const auto block_bytes =
+                kHeadDim * shelf::state::qsa_index_elem_bytes(pool.layout().index_dtype);
             check(restored_pool == 2u && restored_partial_count == 1u &&
                   std::memcmp(restored_pooled.data(), replay_pooled.data(), block_bytes) == 0 &&
-                  std::memcmp(restored_pooled.data() + kHeadDim, replay_pooled.data() + kHeadDim,
+                  std::memcmp(restored_pooled.data() + block_bytes, replay_pooled.data() + block_bytes,
                               block_bytes) != 0, "replay overwrites only the rejected block");
             check(!shelf::state::restore_spec_state(
                        shelf::state::SpecStatePools{&pool, nullptr}, 0u, history,

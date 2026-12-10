@@ -1,3 +1,4 @@
+#include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/models/qwen35/model/executor_footprint.h>
 #include <shelf/runtime/exl3_dense_workspace.h>
@@ -5,6 +6,8 @@
 #include <shelf/runtime/program/program.h>
 
 #include <cstdio>
+#include <cstdlib>
+#include <optional>
 #include <string>
 
 using shelf::qwen35::Qwen35TextConfig;
@@ -171,6 +174,80 @@ int main() {
         2ull * 512ull * (text.hidden_size * 3u) * sizeof(shelf::bf16_t);
     check(wide_ext == narrow_ext + wide_delta,
           "external_hidden_width and normed_token_hidden_width scale wide residual buffers");
+
+    {
+        const char* prev_env = std::getenv("SHELF_QSA_INDEX_DTYPE");
+        const std::optional<std::string> saved =
+            prev_env != nullptr ? std::optional<std::string>(prev_env) : std::nullopt;
+        unsetenv("SHELF_QSA_INDEX_DTYPE");
+        const auto def_res = shelf::state::resolve_qsa_index_dtype();
+        check(def_res.ok() && def_res.value() == shelf::state::QsaIndexDType::INT8_SCALED,
+              "unset SHELF_QSA_INDEX_DTYPE defaults to int8");
+        setenv("SHELF_QSA_INDEX_DTYPE", "", 1);
+        const auto empty_res = shelf::state::resolve_qsa_index_dtype();
+        check(!empty_res.ok(),
+              "reject empty SHELF_QSA_INDEX_DTYPE");
+        setenv("SHELF_QSA_INDEX_DTYPE", "int8", 1);
+        const auto int8_res = shelf::state::resolve_qsa_index_dtype();
+        check(int8_res.ok() && int8_res.value() == shelf::state::QsaIndexDType::INT8_SCALED,
+              "SHELF_QSA_INDEX_DTYPE=int8 resolves to INT8_SCALED");
+        setenv("SHELF_QSA_INDEX_DTYPE", "bf16", 1);
+        const auto bf16_res = shelf::state::resolve_qsa_index_dtype();
+        check(bf16_res.ok() && bf16_res.value() == shelf::state::QsaIndexDType::BF16,
+              "SHELF_QSA_INDEX_DTYPE=bf16 resolves to BF16");
+        for (const char* bad : {"fp8", "fp8_blk", "fp8_scaled", "invalid", "INT8", "BF16"}) {
+            setenv("SHELF_QSA_INDEX_DTYPE", bad, 1);
+            const auto bad_res = shelf::state::resolve_qsa_index_dtype();
+            check(!bad_res.ok(), std::string("reject invalid SHELF_QSA_INDEX_DTYPE=") + bad);
+        }
+        if (saved.has_value()) {
+            setenv("SHELF_QSA_INDEX_DTYPE", saved->c_str(), 1);
+        } else {
+            unsetenv("SHELF_QSA_INDEX_DTYPE");
+        }
+
+        const auto check_savings = [&](std::uint32_t ctx_tokens, std::size_t expected_mib,
+                                       const char* label) {
+            const std::uint32_t blocks = ctx_tokens / 4u;
+            const auto l_bf16 = shelf::state::QsaKeyStatePoolLayout::make(
+                10u, 128u, 4u, blocks, shelf::state::QsaIndexDType::BF16);
+            const auto l_int8 = shelf::state::QsaKeyStatePoolLayout::make(
+                10u, 128u, 4u, blocks, shelf::state::QsaIndexDType::INT8_SCALED);
+            const auto b_bf16 = shelf::state::qsa_key_state_pool_bytes(1u, l_bf16);
+            const auto b_int8 = shelf::state::qsa_key_state_pool_bytes(1u, l_int8);
+            check(b_bf16.pooled_scales == 0u && b_int8.pooled_scales > 0u,
+                  std::string(label) + " scales presence");
+            check(b_bf16.total() - b_int8.total() == expected_mib * kMiB,
+                  std::string(label) + " exact VRAM savings");
+            const auto cap_bf16 = shelf::state::qsa_key_state_pool_bytes(
+                2u, l_bf16, shelf::state::QsaPoolStorage::PrefixCapture);
+            const auto cap_int8 = shelf::state::qsa_key_state_pool_bytes(
+                2u, l_int8, shelf::state::QsaPoolStorage::PrefixCapture);
+            check(cap_int8.pooled == 0u && cap_int8.pooled_scales == 0u &&
+                      cap_int8.total() == cap_bf16.total(),
+                  std::string(label) + " prefix capture omits pooled keys and scales");
+        };
+        for (const auto ctx : {131072u, 1048576u, 2097152u, 6291456u}) {
+            for (const auto slots : {1u, 4u, 16u}) {
+                for (const auto dtype : {shelf::state::QsaIndexDType::BF16,
+                                         shelf::state::QsaIndexDType::INT8_SCALED}) {
+                    const auto layout = shelf::state::QsaKeyStatePoolLayout::make(
+                        10u, 128u, 4u, ctx / 4u, dtype);
+                    const auto bytes = shelf::state::qsa_key_state_pool_bytes(slots, layout);
+                    const std::uint64_t blocks = static_cast<std::uint64_t>(slots) * 10u * (ctx / 4u);
+                    const bool scaled = dtype == shelf::state::QsaIndexDType::INT8_SCALED;
+                    check(bytes.pooled == blocks * (scaled ? 128u : 256u) &&
+                          bytes.pooled_scales == blocks * (scaled ? 2u : 0u) &&
+                          bytes.partial == slots * 10u * 4u * 128u * 2u &&
+                          bytes.counts == ((slots * 10u * 8u + 255u) / 256u) * 256u,
+                          "per-rank QSA allocation covers all slots and layers");
+                }
+            }
+        }
+        check_savings(1048576u, 315u, "qsa 1Mi");
+        check_savings(2097152u, 630u, "qsa 2Mi");
+        check_savings(6291456u, 1890u, "qsa 6Mi");
+    }
 
     if (g_fail != 0) {
         std::printf("executor footprint: failed=%d\n", g_fail);

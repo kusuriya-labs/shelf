@@ -276,9 +276,9 @@ Qwen4Exp の indexer は `qwen_backbone::emit_qsa_indexer` で Q と K をまと
 1回のカーネルで実行できる。融合は Q の一時値が RoPE で使い終わり、出力への書き込みが
 他の入力を壊さない場合に適用する。prefill と投機検証は各演算を個別に実行する。
 
-`QsaKeyStatePool` は sequence slot ごとに pooled key / partial key / counts を持つ。
+`QsaKeyStatePool` は sequence slot ごとに pooled key（既定は対称 `int8` と別配列のブロック単位 FP16 スケール `pooled_scales`、`SHELF_QSA_INDEX_DTYPE=bf16` で非量子化 BF16 へ切替可能）/ partial key / counts を持つ。`SHELF_QSA_INDEX_DTYPE` は `int8`（未設定時の既定）または `bf16` のみ受理し、不正値は起動エラーとなる。 INT8 化では正規化・回転後の非有限成分を 0 として扱う。全ゼロブロックのスケールは 1 とし、それ以外は正の FP16 表現範囲に収める。
 `QSA_KEY_CACHE` は 4 token が揃った時点で mean → RMSNorm → partial RoPE を行い、
-pooled key を書く。`QSA_SELECT` は score と選択を分ける。score は
+`int8` 時はブロック内の最大絶対値から FP16 スケール（`max_abs / 127`）を求めて対称 INT8 コードとスケールを書き込む。`QSA_SELECT` は score と選択を分ける。`int8` 時の Prefill スコア計算は 128B 整列の INT8 ブロックを exact FP16 フラグメントへ展開して `gfx12` FP16 WMMA で内積を求め、ReLU の正の同次性を利用してブロック末尾で FP16 スケールを 1 回だけ乗算する。Megakernel の Decode / Verify でも同様に FP16 スケールをループ先頭で先読みして 4-head 内積の裏に隠蔽する。Prefix Cache のホストチェックポイントおよび `kv-tier` の状態タグは `index_dtype`（`int8` / `bf16`）を含み、形式間の混線を防ぐ。score は
 `kQsaScoreRowTile × kQsaScoreBlockTile`（2048 row × 8192 block）の workspace に
 書く。全ブロックが収まる行数でスコアをまとめて計算できる場合は、単一パスの
 radix select で上位 k 件を選ぶ。それ以外の場合はブロックをタイルに分け、

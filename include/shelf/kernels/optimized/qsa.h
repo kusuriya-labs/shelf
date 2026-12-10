@@ -54,6 +54,7 @@ inline constexpr std::size_t qsa_select_workspace_bytes() noexcept {
 struct QsaSelectBatchArgs {
     const bf16_t* q = nullptr;
     const bf16_t* pooled_base = nullptr;
+    const uint16_t* pooled_scales_base = nullptr;
     int32_t* selected = nullptr;
     uint8_t* block_mask = nullptr;
     const uint32_t* row_sequence_slots = nullptr;
@@ -71,6 +72,9 @@ struct QsaSelectBatchArgs {
     uint32_t mask_row_bytes = 0;
     uint64_t pooled_slot_stride = 0;
     uint64_t pooled_layer_stride = 0;
+    uint64_t pooled_scale_slot_stride = 0;
+    uint64_t pooled_scale_layer_stride = 0;
+    uint32_t index_dtype = 0;
     float scale = 0.0f;
     uint32_t* dense_counts = nullptr;
 };
@@ -97,6 +101,7 @@ struct QsaRopeArgs {
 struct QsaScoreArgs {
     const bf16_t* q = nullptr;
     const bf16_t* pooled_base = nullptr;
+    const uint16_t* pooled_scales_base = nullptr;
     float* scores = nullptr;
     const uint32_t* row_sequence_slots = nullptr;
     uint32_t rows = 0;
@@ -113,6 +118,9 @@ struct QsaScoreArgs {
     uint32_t q_row_stride = 0;
     uint64_t pooled_slot_stride = 0;
     uint64_t pooled_layer_stride = 0;
+    uint64_t pooled_scale_slot_stride = 0;
+    uint64_t pooled_scale_layer_stride = 0;
+    uint32_t index_dtype = 0;
     float scale = 0.0f;
 };
 
@@ -148,6 +156,7 @@ struct QsaTopkArgs {
 struct QsaScoreBatchedArgs {
     const bf16_t* q = nullptr;
     const bf16_t* pooled_base = nullptr;
+    const uint16_t* pooled_scales_base = nullptr;
     float* scores = nullptr;
     const uint32_t* row_sequence_slots = nullptr;
     const ::shelf::runtime::DeviceRequestDescriptor* requests = nullptr;
@@ -169,6 +178,9 @@ struct QsaScoreBatchedArgs {
     uint32_t q_row_stride = 0;
     uint64_t pooled_slot_stride = 0;
     uint64_t pooled_layer_stride = 0;
+    uint64_t pooled_scale_slot_stride = 0;
+    uint64_t pooled_scale_layer_stride = 0;
+    uint32_t index_dtype = 0;
     float scale = 0.0f;
 };
 
@@ -194,6 +206,7 @@ struct QsaKeyCacheArgs {
     const bf16_t* norm_weight = nullptr;
     const uint32_t* positions = nullptr;
     bf16_t* pooled = nullptr;
+    uint16_t* pooled_scales = nullptr;
     bf16_t* partial = nullptr;
     uint32_t* pool_count = nullptr;
     uint32_t* partial_count = nullptr;
@@ -202,6 +215,7 @@ struct QsaKeyCacheArgs {
     uint32_t head_dim = 0;
     uint32_t compress_ratio = 0;
     uint32_t rotary_dim = 0;
+    uint32_t index_dtype = 0;
     float theta = 10000000.0f;
     float position_scale = 1.0f;
     const double* inv_freq = nullptr;
@@ -218,6 +232,7 @@ struct QsaKeyCacheBatchArgs {
     const uint32_t* positions = nullptr;
     const ::shelf::runtime::DeviceRequestDescriptor* requests = nullptr;
     bf16_t* pooled_base = nullptr;
+    uint16_t* pooled_scales_base = nullptr;
     bf16_t* partial_base = nullptr;
     uint32_t* pool_count_base = nullptr;
     uint32_t* partial_count_base = nullptr;
@@ -242,10 +257,13 @@ struct QsaKeyCacheBatchArgs {
     uint32_t raw_row_stride = 0;
     uint64_t pooled_slot_stride = 0;
     uint64_t pooled_layer_stride = 0;
+    uint64_t pooled_scale_slot_stride = 0;
+    uint64_t pooled_scale_layer_stride = 0;
     uint64_t partial_slot_stride = 0;
     uint64_t partial_layer_stride = 0;
     uint64_t count_slot_stride = 0;
     uint64_t count_layer_stride = 0;
+    uint32_t index_dtype = 0;
     float theta = 10000000.0f;
     float position_scale = 1.0f;
     const double* inv_freq = nullptr;

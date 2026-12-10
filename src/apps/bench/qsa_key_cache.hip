@@ -1,5 +1,6 @@
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/types.h>
+#include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/kernels/fused/qsa_key_cache.h>
 
 #include <hip/hip_runtime.h>
@@ -113,6 +114,16 @@ int run_qsa_key_cache(int argc, char** argv) {
     hipStream_t stream = nullptr;
     if (hipStreamCreate(&stream) != hipSuccess) return 1;
 
+    const auto index_dtype_res = shelf::state::resolve_qsa_index_dtype();
+    if (!index_dtype_res.ok()) {
+        std::fprintf(stderr, "%s\n", index_dtype_res.status().message().c_str());
+        shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
+        return 2;
+    }
+    const shelf::state::QsaIndexDType index_dtype = index_dtype_res.value();
+    const uint32_t index_elem_bytes = shelf::state::qsa_index_elem_bytes(index_dtype);
+    const bool index_has_scale = shelf::state::qsa_index_has_scale(index_dtype);
+
     constexpr uint32_t kHeadDim = shelf::kernel::kQsaHeadDim;
     const uint32_t block_units =
         (o.rows.back() + o.compress - 1u) / o.compress + 1u;
@@ -123,6 +134,7 @@ int run_qsa_key_cache(int argc, char** argv) {
     uint32_t* positions = nullptr;
     shelf::runtime::DeviceRequestDescriptor* requests = nullptr;
     shelf::bf16_t* pooled = nullptr;
+    uint16_t* pooled_scales = nullptr;
     shelf::bf16_t* partial = nullptr;
     uint32_t* pool_counts = nullptr;
     uint32_t* partial_counts = nullptr;
@@ -134,7 +146,11 @@ int run_qsa_key_cache(int argc, char** argv) {
                              (size_t)o.requests *
                                  sizeof(shelf::runtime::DeviceRequestDescriptor)) == hipSuccess;
     ok = ok && hipMalloc(&pooled, (size_t)o.requests * max_blocks * kHeadDim *
-                                      sizeof(shelf::bf16_t)) == hipSuccess;
+                                      index_elem_bytes) == hipSuccess;
+    if (index_has_scale) {
+        ok = ok && hipMalloc(&pooled_scales, (size_t)o.requests * max_blocks *
+                                                 sizeof(uint16_t)) == hipSuccess;
+    }
     ok = ok && hipMalloc(&partial, (size_t)o.requests * o.compress * kHeadDim *
                                        sizeof(shelf::bf16_t)) == hipSuccess;
     ok = ok && hipMalloc(&pool_counts, (size_t)o.requests * max_blocks *
@@ -185,6 +201,7 @@ int run_qsa_key_cache(int argc, char** argv) {
         shelf::gpu::discard_cleanup_result(hipFree(positions));
         shelf::gpu::discard_cleanup_result(hipHostFree(requests));
         shelf::gpu::discard_cleanup_result(hipFree(pooled));
+        shelf::gpu::discard_cleanup_result(hipFree(pooled_scales));
         shelf::gpu::discard_cleanup_result(hipFree(partial));
         shelf::gpu::discard_cleanup_result(hipFree(pool_counts));
         shelf::gpu::discard_cleanup_result(hipFree(partial_counts));
@@ -211,6 +228,7 @@ int run_qsa_key_cache(int argc, char** argv) {
         args.positions = positions;
         args.requests = requests;
         args.pooled_base = pooled;
+        args.pooled_scales_base = pooled_scales;
         args.partial_base = partial;
         args.pool_count_base = pool_counts;
         args.partial_count_base = partial_counts;
@@ -225,10 +243,13 @@ int run_qsa_key_cache(int argc, char** argv) {
         args.raw_row_stride = kHeadDim;
         args.pooled_slot_stride = (uint64_t)max_blocks * kHeadDim;
         args.pooled_layer_stride = (uint64_t)max_blocks * kHeadDim;
+        args.pooled_scale_slot_stride = (uint64_t)max_blocks;
+        args.pooled_scale_layer_stride = (uint64_t)max_blocks;
         args.partial_slot_stride = (uint64_t)o.compress * kHeadDim;
         args.partial_layer_stride = (uint64_t)o.compress * kHeadDim;
         args.count_slot_stride = max_blocks;
         args.count_layer_stride = max_blocks;
+        args.index_dtype = static_cast<uint32_t>(index_dtype);
         args.theta = 10000000.0f;
         args.position_scale = 1.0f;
         args.eps = 1e-6f;
@@ -304,6 +325,7 @@ int run_qsa_key_cache(int argc, char** argv) {
     shelf::gpu::discard_cleanup_result(hipFree(positions));
     shelf::gpu::discard_cleanup_result(hipHostFree(requests));
     shelf::gpu::discard_cleanup_result(hipFree(pooled));
+    shelf::gpu::discard_cleanup_result(hipFree(pooled_scales));
     shelf::gpu::discard_cleanup_result(hipFree(partial));
     shelf::gpu::discard_cleanup_result(hipFree(pool_counts));
     shelf::gpu::discard_cleanup_result(hipFree(partial_counts));

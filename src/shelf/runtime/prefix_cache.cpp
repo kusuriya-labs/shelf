@@ -261,6 +261,8 @@ Result<PrefixRank> make_rank(gpu::GpuArena& arena,
             : nullptr;
         if (qsa_pool != nullptr &&
             (qsa_pool->device_view().pooled_base == nullptr ||
+             (::shelf::state::qsa_index_has_scale(qsa_pool->device_view().index_dtype) &&
+              qsa_pool->device_view().pooled_scales_base == nullptr) ||
              (gdn_pool != nullptr && qsa_pool->max_sequences() < gdn_pool->max_sequences()))) {
             return Status::invalid_argument("QSA keys required for all active slots", __FILE__, __LINE__);
         }

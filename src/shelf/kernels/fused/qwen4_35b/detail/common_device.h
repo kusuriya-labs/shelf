@@ -1212,6 +1212,61 @@ __device__ __forceinline__ float block_reduce_sum_256(float val, SharedT& s, uin
 }
 
 template <typename SharedT>
+__device__ __forceinline__ float block_reduce_max_256(float val, SharedT& s, uint32_t tid) {
+    s.red[tid] = val;
+    lds_barrier();
+    if (tid < 128u) s.red[tid] = fmaxf(s.red[tid], s.red[tid + 128u]);
+    lds_barrier();
+    if (tid < 64u) s.red[tid] = fmaxf(s.red[tid], s.red[tid + 64u]);
+    lds_barrier();
+    if (tid < 32u) {
+        float x = fmaxf(s.red[tid], s.red[tid + 32u]);
+        x = fmaxf(x, __shfl_xor(x, 16u));
+        x = fmaxf(x, __shfl_xor(x, 8u));
+        x = fmaxf(x, __shfl_xor(x, 4u));
+        x = fmaxf(x, __shfl_xor(x, 2u));
+        x = fmaxf(x, __shfl_xor(x, 1u));
+        if (tid == 0u) s.red[0] = x;
+    }
+    lds_barrier();
+    const float mx = s.red[0];
+    lds_barrier();
+    return mx;
+}
+
+template <typename SharedT>
+__device__ __forceinline__ void qsa_mk_store_pooled_block(
+    const state::QsaKeyStatePoolDeviceView& qsa,
+    uint32_t slot, uint32_t state_index, uint32_t pool_cnt,
+    float val, SharedT& s, uint32_t tid) {
+    uint64_t blk_idx =
+        (static_cast<uint64_t>(slot) * qsa.num_qsa_states + state_index) *
+            qsa.max_blocks + pool_cnt;
+    asm("" : "+v"(blk_idx));
+    uint32_t dt = static_cast<uint32_t>(qsa.index_dtype);
+    asm("" : "+v"(dt));
+    if (dt == detail::qsa::kQsaIndexBf16) {
+        if (tid < 128u) qsa.pooled_base[blk_idx * 128u + tid] = to_bf16(val);
+        return;
+    }
+    uint8_t* dst_u8 = reinterpret_cast<uint8_t*>(qsa.pooled_base) + blk_idx * 128u;
+    asm("" : "+v"(dst_u8));
+    val = isfinite(val) ? val : 0.0f;
+    const float max_abs = block_reduce_max_256(tid < 128u ? fabsf(val) : 0.0f, s, tid);
+    if (tid < 128u) {
+        uint16_t scale_bits = 0u;
+        float inv_scale = 1.0f;
+        detail::qsa::qsa_make_fp16_scale(max_abs, scale_bits, inv_scale);
+        dst_u8[tid] = detail::qsa::qsa_encode_int8(val * inv_scale);
+        if (tid == 0u) {
+            uint16_t* sp = qsa.pooled_scales_base + blk_idx;
+            asm("" : "+v"(sp));
+            *sp = scale_bits;
+        }
+    }
+}
+
+template <typename SharedT>
 __device__ __forceinline__ void rmsnorm_groups_bf16_all_ctas(
     const bf16_t* input,
     const bf16_t* weight,
@@ -2346,9 +2401,6 @@ __device__ __forceinline__ void run_qsa_core_impl(
             idx_q[ih * 128u + tid] = to_bf16(y);
         }
     } else if (cta == 22u && slot < args.qsa_state.max_sequences) {
-        bf16_t* pooled = args.qsa_state.pooled_base +
-            static_cast<uint64_t>(slot) * args.qsa_state.pooled_slot_stride +
-            static_cast<uint64_t>(ld.state_index) * args.qsa_state.pooled_layer_stride;
         bf16_t* partial = args.qsa_state.partial_base +
             static_cast<uint64_t>(slot) * args.qsa_state.partial_slot_stride +
             static_cast<uint64_t>(ld.state_index) * args.qsa_state.partial_layer_stride;
@@ -2400,26 +2452,29 @@ __device__ __forceinline__ void run_qsa_core_impl(
                 : 0.0f;
             if (tid < 128u) s.u.rope.pooled_norm[tid] = k_normed;
             lds_barrier();
-            if (tid < 128u && pool_cnt < args.qsa_max_blocks) {
-                const uint32_t start = pos >= args.qsa_compress_ratio - 1u
-                    ? pos - (args.qsa_compress_ratio - 1u) : 0u;
-                bf16_t* dst = pooled + static_cast<uint64_t>(pool_cnt) * 128u;
-                if (tid < 64u) {
-                    const uint32_t j = tid & 31u;
-                    const float frequency = args.rope_has_inv_freq && args.rope_inv_freq != nullptr
-                        ? static_cast<float>(args.rope_inv_freq[j])
-                        : powf(args.rope_theta, -2.0f * static_cast<float>(j) / 64.0f);
-                    const float angle = static_cast<float>(start) * frequency;
-                    const float c = cosf(angle);
-                    const float fsn = sinf(angle);
-                    dst[tid] = tid < 32u
-                        ? to_bf16(s.u.rope.pooled_norm[tid] * c - s.u.rope.pooled_norm[tid + 32u] * fsn)
-                        : to_bf16(s.u.rope.pooled_norm[tid] * c + s.u.rope.pooled_norm[tid - 32u] * fsn);
-                } else {
-                    dst[tid] = to_bf16(k_normed);
+            if (pool_cnt < args.qsa_max_blocks) {
+                float val = 0.0f;
+                if (tid < 128u) {
+                    if (tid < 64u) {
+                        const uint32_t start = pos >= args.qsa_compress_ratio - 1u
+                            ? pos - (args.qsa_compress_ratio - 1u) : 0u;
+                        const uint32_t j = tid & 31u;
+                        const float frequency = args.rope_has_inv_freq && args.rope_inv_freq != nullptr
+                            ? static_cast<float>(args.rope_inv_freq[j])
+                            : powf(args.rope_theta, -2.0f * static_cast<float>(j) / 64.0f);
+                        const float angle = static_cast<float>(start) * frequency;
+                        const float c = cosf(angle);
+                        const float fsn = sinf(angle);
+                        val = tid < 32u
+                            ? (s.u.rope.pooled_norm[tid] * c - s.u.rope.pooled_norm[tid + 32u] * fsn)
+                            : (s.u.rope.pooled_norm[tid] * c + s.u.rope.pooled_norm[tid - 32u] * fsn);
+                    } else {
+                        val = k_normed;
+                    }
                 }
+                qsa_mk_store_pooled_block(args.qsa_state, slot, ld.state_index, pool_cnt, val, s, tid);
+                ++pool_cnt;
             }
-            ++pool_cnt;
             part_cnt = 0u;
         }
         if (tid == 0u) {
@@ -2701,32 +2756,68 @@ __device__ __forceinline__ void run_qsa_core_impl(
         if (slot < args.qsa_state.max_sequences && cta >= 3u) {
             for (uint32_t i = tid; i < 2048u; i += kThreads) s.u.sel.hist[i] = 0u;
             lds_barrier();
-            const bf16_t* pooled = args.qsa_state.pooled_base +
+            const uint64_t pooled_elem_off =
                 static_cast<uint64_t>(slot) * args.qsa_state.pooled_slot_stride +
                 static_cast<uint64_t>(ld.state_index) * args.qsa_state.pooled_layer_stride;
+            const uint32_t idx_dt = static_cast<uint32_t>(args.qsa_state.index_dtype);
             const uint32_t warp = tid >> 5u;
             const uint32_t lane = tid & 31u;
             const uint32_t scorer_ctas = kGrid - 3u;
             const uint32_t gw = (cta - 3u) * 8u + warp;
-            for (uint32_t b = gw; b < visible_blocks; b += scorer_ctas * 8u) {
-                const bf16_t* kp = pooled + static_cast<uint64_t>(b) * 128u + lane * 4u;
-                const float k0 = bf16_ptr(kp + 0u), k1 = bf16_ptr(kp + 1u);
-                const float k2 = bf16_ptr(kp + 2u), k3 = bf16_ptr(kp + 3u);
-                float total = 0.0f;
+            if (idx_dt == detail::qsa::kQsaIndexBf16) {
+                const bf16_t* pooled = args.qsa_state.pooled_base + pooled_elem_off;
+                for (uint32_t b = gw; b < visible_blocks; b += scorer_ctas * 8u) {
+                    const bf16_t* kp = pooled + static_cast<uint64_t>(b) * 128u + lane * 4u;
+                    const float k0 = bf16_ptr(kp + 0u), k1 = bf16_ptr(kp + 1u);
+                    const float k2 = bf16_ptr(kp + 2u), k3 = bf16_ptr(kp + 3u);
+                    float total = 0.0f;
 #pragma unroll
-                for (uint32_t h = 0u; h < 4u; ++h) {
-                    const bf16_t* qp = idx_q + h * 128u + lane * 4u;
-                    float dot = bf16_ptr(qp + 0u) * k0 + bf16_ptr(qp + 1u) * k1 +
-                                bf16_ptr(qp + 2u) * k2 + bf16_ptr(qp + 3u) * k3;
-                    dot += __shfl_xor(dot, 16u); dot += __shfl_xor(dot, 8u);
-                    dot += __shfl_xor(dot, 4u); dot += __shfl_xor(dot, 2u); dot += __shfl_xor(dot, 1u);
-                    total += fmaxf(dot, 0.0f);
+                    for (uint32_t h = 0u; h < 4u; ++h) {
+                        const bf16_t* qp = idx_q + h * 128u + lane * 4u;
+                        float dot = bf16_ptr(qp + 0u) * k0 + bf16_ptr(qp + 1u) * k1 +
+                                    bf16_ptr(qp + 2u) * k2 + bf16_ptr(qp + 3u) * k3;
+                        dot += __shfl_xor(dot, 16u); dot += __shfl_xor(dot, 8u);
+                        dot += __shfl_xor(dot, 4u); dot += __shfl_xor(dot, 2u); dot += __shfl_xor(dot, 1u);
+                        total += fmaxf(dot, 0.0f);
+                    }
+                    if (lane == 0u) {
+                        const float sc_val = total * args.qsa_scale;
+                        args.qsa_scores[b] = sc_val;
+                        const uint32_t bits = sc_val > 0.0f ? __float_as_uint(sc_val) : 0u;
+                        atomicAdd(&s.u.sel.hist[(bits >> 20u) & 0x7FFu], 1u);
+                    }
                 }
-                if (lane == 0u) {
-                    const float sc_val = total * args.qsa_scale;
-                    args.qsa_scores[b] = sc_val;
-                    const uint32_t bits = sc_val > 0.0f ? __float_as_uint(sc_val) : 0u;
-                    atomicAdd(&s.u.sel.hist[(bits >> 20u) & 0x7FFu], 1u);
+            } else {
+                const uint8_t* pooled_u8 =
+                    reinterpret_cast<const uint8_t*>(args.qsa_state.pooled_base) + pooled_elem_off;
+                const uint16_t* scales_layer =
+                    args.qsa_state.pooled_scales_base +
+                    (static_cast<uint64_t>(slot) * args.qsa_state.num_qsa_states +
+                     ld.state_index) *
+                        args.qsa_state.max_blocks;
+                for (uint32_t b = gw; b < visible_blocks; b += scorer_ctas * 8u) {
+                    const uint32_t packed = *reinterpret_cast<const uint32_t*>(
+                        pooled_u8 + static_cast<uint64_t>(b) * 128u + lane * 4u);
+                    const uint16_t raw_scale = lane == 0u ? scales_layer[b] : 0u;
+                    float k0, k1, k2, k3;
+                    detail::qsa::qsa_decode_int8_x4(packed, k0, k1, k2, k3);
+                    float total = 0.0f;
+#pragma unroll
+                    for (uint32_t h = 0u; h < 4u; ++h) {
+                        const bf16_t* qp = idx_q + h * 128u + lane * 4u;
+                        float dot = bf16_ptr(qp + 0u) * k0 + bf16_ptr(qp + 1u) * k1 +
+                                    bf16_ptr(qp + 2u) * k2 + bf16_ptr(qp + 3u) * k3;
+                        dot += __shfl_xor(dot, 16u); dot += __shfl_xor(dot, 8u);
+                        dot += __shfl_xor(dot, 4u); dot += __shfl_xor(dot, 2u); dot += __shfl_xor(dot, 1u);
+                        total += fmaxf(dot, 0.0f);
+                    }
+                    if (lane == 0u) {
+                        const float sc_val =
+                            total * args.qsa_scale * __half2float(__ushort_as_half(raw_scale));
+                        args.qsa_scores[b] = sc_val;
+                        const uint32_t bits = sc_val > 0.0f ? __float_as_uint(sc_val) : 0u;
+                        atomicAdd(&s.u.sel.hist[(bits >> 20u) & 0x7FFu], 1u);
+                    }
                 }
             }
             lds_barrier();
@@ -3312,21 +3403,42 @@ __device__ __forceinline__ void qsa_score_rows_parallel(
     const bf16_t* const idx_q = shared_idx_q + m * 512u;
     __builtin_memcpy(s.u.idx_q + tid * 2u, idx_q + tid * 2u, 2u * sizeof(bf16_t));
     lds_barrier();
-    const bf16_t* const pooled = args.qsa_state.pooled_base +
-        static_cast<uint64_t>(slot) * args.qsa_state.pooled_slot_stride +
-        static_cast<uint64_t>(ld.state_index) * args.qsa_state.pooled_layer_stride;
+    uint32_t idx_dt = static_cast<uint32_t>(args.qsa_state.index_dtype);
+    asm("" : "+v"(idx_dt));
     uint32_t* const dst_scores = scores_base + static_cast<size_t>(wi) * row_stride;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
     const uint32_t gw = local_cta * 8u + warp;
     const uint32_t gstride = local_grid * 8u;
+    uint64_t blk_base =
+        (static_cast<uint64_t>(slot) * args.qsa_state.num_qsa_states + ld.state_index) *
+        args.qsa_state.max_blocks;
+    asm("" : "+v"(blk_base));
+    const uint8_t* pooled_layer =
+        reinterpret_cast<const uint8_t*>(args.qsa_state.pooled_base) +
+        blk_base * (idx_dt == detail::qsa::kQsaIndexBf16 ? 256u : 128u);
+    asm("" : "+v"(pooled_layer));
+
     for (uint32_t blk = gw; blk < visible_blocks; blk += gstride) {
-        const short4_t kv = *reinterpret_cast<const short4_t*>(
-            pooled + static_cast<uint64_t>(blk) * 128u + lane * 4u);
-        const float k0 = bf16_short(kv[0]);
-        const float k1 = bf16_short(kv[1]);
-        const float k2 = bf16_short(kv[2]);
-        const float k3 = bf16_short(kv[3]);
+        uint16_t raw_scale = 0u;
+        if (idx_dt == detail::qsa::kQsaIndexInt8Scaled && lane == 0u) {
+            const uint16_t* sp = args.qsa_state.pooled_scales_base + blk_base + blk;
+            asm("" : "+v"(sp));
+            raw_scale = *sp;
+        }
+        float k0, k1, k2, k3;
+        if (idx_dt == detail::qsa::kQsaIndexBf16) {
+            const short4_t kv = *reinterpret_cast<const short4_t*>(
+                pooled_layer + static_cast<uint64_t>(blk) * 256u + lane * 8u);
+            k0 = bf16_short(kv[0]);
+            k1 = bf16_short(kv[1]);
+            k2 = bf16_short(kv[2]);
+            k3 = bf16_short(kv[3]);
+        } else {
+            const uint32_t packed = *reinterpret_cast<const uint32_t*>(
+                pooled_layer + static_cast<uint64_t>(blk) * 128u + lane * 4u);
+            detail::qsa::qsa_decode_int8_x4(packed, k0, k1, k2, k3);
+        }
         float total = 0.0f;
 #pragma unroll
         for (uint32_t h = 0u; h < 4u; ++h) {
@@ -3342,7 +3454,10 @@ __device__ __forceinline__ void qsa_score_rows_parallel(
             total += fmaxf(dot, 0.0f);
         }
         if (lane == 0u) {
-            const float sc_val = total * args.qsa_scale;
+            float sc_val = total * args.qsa_scale;
+            if (idx_dt == detail::qsa::kQsaIndexInt8Scaled) {
+                sc_val *= __half2float(__ushort_as_half(raw_scale));
+            }
             dst_scores[blk] = sc_val > 0.0f ? __float_as_uint(sc_val) : 0u;
         }
     }
@@ -3444,9 +3559,6 @@ __device__ __forceinline__ void run_qsa_core_batch(
                 idx_q[ih * 128u + tid] = to_bf16(y);
             }
         } else if (sub == qk_subs + 4u && slot < args.qsa_state.max_sequences) {
-            bf16_t* pooled = args.qsa_state.pooled_base +
-                static_cast<uint64_t>(slot) * args.qsa_state.pooled_slot_stride +
-                static_cast<uint64_t>(ld.state_index) * args.qsa_state.pooled_layer_stride;
             bf16_t* partial = args.qsa_state.partial_base +
                 static_cast<uint64_t>(slot) * args.qsa_state.partial_slot_stride +
                 static_cast<uint64_t>(ld.state_index) * args.qsa_state.partial_layer_stride;
@@ -3498,26 +3610,29 @@ __device__ __forceinline__ void run_qsa_core_batch(
                     : 0.0f;
                 if (tid < 128u) s.u.rope.pooled_norm[tid] = k_normed;
                 lds_barrier();
-                if (tid < 128u && pool_cnt < args.qsa_max_blocks) {
-                    const uint32_t start = pos >= args.qsa_compress_ratio - 1u
-                        ? pos - (args.qsa_compress_ratio - 1u) : 0u;
-                    bf16_t* dst = pooled + static_cast<uint64_t>(pool_cnt) * 128u;
-                    if (tid < 64u) {
-                        const uint32_t j = tid & 31u;
-                        const float frequency = args.rope_has_inv_freq && args.rope_inv_freq != nullptr
-                            ? static_cast<float>(args.rope_inv_freq[j])
-                            : powf(args.rope_theta, -2.0f * static_cast<float>(j) / 64.0f);
-                        const float angle = static_cast<float>(start) * frequency;
-                        const float c = cosf(angle);
-                        const float fsn = sinf(angle);
-                        dst[tid] = tid < 32u
-                            ? to_bf16(s.u.rope.pooled_norm[tid] * c - s.u.rope.pooled_norm[tid + 32u] * fsn)
-                            : to_bf16(s.u.rope.pooled_norm[tid] * c + s.u.rope.pooled_norm[tid - 32u] * fsn);
-                    } else {
-                        dst[tid] = to_bf16(k_normed);
+                if (pool_cnt < args.qsa_max_blocks) {
+                    float val = 0.0f;
+                    if (tid < 128u) {
+                        if (tid < 64u) {
+                            const uint32_t start = pos >= args.qsa_compress_ratio - 1u
+                                ? pos - (args.qsa_compress_ratio - 1u) : 0u;
+                            const uint32_t j = tid & 31u;
+                            const float frequency = args.rope_has_inv_freq && args.rope_inv_freq != nullptr
+                                ? static_cast<float>(args.rope_inv_freq[j])
+                                : powf(args.rope_theta, -2.0f * static_cast<float>(j) / 64.0f);
+                            const float angle = static_cast<float>(start) * frequency;
+                            const float c = cosf(angle);
+                            const float fsn = sinf(angle);
+                            val = tid < 32u
+                                ? (s.u.rope.pooled_norm[tid] * c - s.u.rope.pooled_norm[tid + 32u] * fsn)
+                                : (s.u.rope.pooled_norm[tid] * c + s.u.rope.pooled_norm[tid - 32u] * fsn);
+                        } else {
+                            val = k_normed;
+                        }
                     }
+                    qsa_mk_store_pooled_block(args.qsa_state, slot, ld.state_index, pool_cnt, val, s, tid);
+                    ++pool_cnt;
                 }
-                ++pool_cnt;
                 part_cnt = 0u;
             }
             if (tid == 0u) {

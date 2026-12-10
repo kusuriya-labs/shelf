@@ -459,7 +459,8 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
         if (exec_plan.uses_qsa_state) {
             qsa_layout = shelf::state::QsaKeyStatePoolLayout::make(
                 exec_plan.qsa_layers, exec_plan.qsa_head_dim,
-                exec_plan.qsa_compress_ratio, exec_plan.qsa_max_blocks);
+                exec_plan.qsa_compress_ratio, exec_plan.qsa_max_blocks,
+                exec_plan.qsa_index_dtype);
         }
         if (exec_plan.uses_ple_conv_state) {
             ple_layout = shelf::state::PleConvStatePoolLayout::make(

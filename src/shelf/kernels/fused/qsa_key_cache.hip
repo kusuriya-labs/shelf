@@ -16,6 +16,57 @@ using namespace detail::qsa;
 
 constexpr uint32_t kThreads = kQsaThreads;
 
+__device__ __forceinline__ float qsa_rope_value(
+    const float* normed, uint32_t d, uint32_t rotary_dim,
+    float start, float position_scale, const double* inv_freq, float theta) {
+    const uint32_t half = rotary_dim / 2u;
+    if (d < half) {
+        const float exponent = -2.0f * static_cast<float>(d) /
+                               static_cast<float>(rotary_dim);
+        const float frequency = inv_freq != nullptr
+                                    ? static_cast<float>(inv_freq[d])
+                                    : powf(theta, exponent);
+        const float angle = (start / position_scale) * frequency;
+        const float cosine = cosf(angle);
+        const float sine = sinf(angle);
+        return normed[d] * cosine - normed[d + half] * sine;
+    }
+    if (d < rotary_dim) {
+        const uint32_t i = d - half;
+        const float exponent = -2.0f * static_cast<float>(i) /
+                               static_cast<float>(rotary_dim);
+        const float frequency = inv_freq != nullptr
+                                    ? static_cast<float>(inv_freq[i])
+                                    : powf(theta, exponent);
+        const float angle = (start / position_scale) * frequency;
+        const float cosine = cosf(angle);
+        const float sine = sinf(angle);
+        return normed[d] * cosine + normed[i] * sine;
+    }
+    return normed[d];
+}
+
+__device__ __forceinline__ void qsa_store_pooled_block(
+    bf16_t* pooled_layer, uint16_t* scales_layer,
+    uint32_t block_idx, uint32_t head_dim, uint32_t index_dtype,
+    float val, float* scratch, uint32_t d) {
+    if (index_dtype == kQsaIndexBf16) {
+        pooled_layer[static_cast<std::uint64_t>(block_idx) * head_dim + d] = bf16_from(val);
+        return;
+    }
+    uint8_t* dst = reinterpret_cast<uint8_t*>(pooled_layer) +
+                   static_cast<std::uint64_t>(block_idx) * head_dim;
+    val = isfinite(val) ? val : 0.0f;
+    const float max_abs = block_max(scratch, fabsf(val));
+    uint16_t scale_bits = 0u;
+    float inv_scale = 1.0f;
+    qsa_make_fp16_scale(max_abs, scale_bits, inv_scale);
+    dst[d] = qsa_encode_int8(val * inv_scale);
+    if (d == 0u) {
+        scales_layer[block_idx] = scale_bits;
+    }
+}
+
 __device__ __forceinline__ void qsa_update_keys(QsaKeyCacheBatchArgs args) {
     const uint32_t d = threadIdx.x;
     __shared__ float scratch[kQsaHeadDim];
@@ -30,10 +81,19 @@ __device__ __forceinline__ void qsa_update_keys(QsaKeyCacheBatchArgs args) {
         row_count = request.row_count;
     }
     if (slot >= args.max_sequences) return;
-    bf16_t* pooled = args.pooled_base +
-                     static_cast<std::uint64_t>(slot) * args.pooled_slot_stride +
-                     static_cast<std::uint64_t>(args.state_index) *
-                         args.pooled_layer_stride;
+    const std::uint64_t pooled_elem_off =
+        static_cast<std::uint64_t>(slot) * args.pooled_slot_stride +
+        static_cast<std::uint64_t>(args.state_index) * args.pooled_layer_stride;
+    bf16_t* pooled = args.index_dtype == kQsaIndexBf16
+                         ? (args.pooled_base + pooled_elem_off)
+                         : reinterpret_cast<bf16_t*>(
+                               reinterpret_cast<uint8_t*>(args.pooled_base) + pooled_elem_off);
+    uint16_t* pooled_scales =
+        args.pooled_scales_base != nullptr
+            ? (args.pooled_scales_base +
+               static_cast<std::uint64_t>(slot) * args.pooled_scale_slot_stride +
+               static_cast<std::uint64_t>(args.state_index) * args.pooled_scale_layer_stride)
+            : nullptr;
     bf16_t* partial = args.partial_base +
                       static_cast<std::uint64_t>(slot) * args.partial_slot_stride +
                       static_cast<std::uint64_t>(args.state_index) *
@@ -98,41 +158,11 @@ __device__ __forceinline__ void qsa_update_keys(QsaKeyCacheBatchArgs args) {
                 const uint32_t start = position >= args.compress_ratio - 1u
                                            ? position - (args.compress_ratio - 1u)
                                            : 0u;
-                bf16_t* dst =
-                    pooled + static_cast<std::uint64_t>(pool_count) * args.head_dim;
-                const uint32_t half = args.rotary_dim / 2u;
-                if (d < half) {
-                    const float exponent = -2.0f * static_cast<float>(d) /
-                                           static_cast<float>(args.rotary_dim);
-                    const float frequency =
-                        args.inv_freq != nullptr
-                            ? static_cast<float>(args.inv_freq[d])
-                            : powf(args.theta, exponent);
-                    const float angle =
-                        (static_cast<float>(start) / args.position_scale) * frequency;
-                    const float cosine = cosf(angle);
-                    const float sine = sinf(angle);
-                    const float x0 = normed[d];
-                    const float x1 = normed[d + half];
-                    dst[d] = bf16_from(x0 * cosine - x1 * sine);
-                } else if (d < args.rotary_dim) {
-                    const uint32_t i = d - half;
-                    const float exponent = -2.0f * static_cast<float>(i) /
-                                           static_cast<float>(args.rotary_dim);
-                    const float frequency =
-                        args.inv_freq != nullptr
-                            ? static_cast<float>(args.inv_freq[i])
-                            : powf(args.theta, exponent);
-                    const float angle =
-                        (static_cast<float>(start) / args.position_scale) * frequency;
-                    const float cosine = cosf(angle);
-                    const float sine = sinf(angle);
-                    const float x0 = normed[i];
-                    const float x1 = normed[d];
-                    dst[d] = bf16_from(x1 * cosine + x0 * sine);
-                } else {
-                    dst[d] = bf16_from(normed[d]);
-                }
+                const float val = qsa_rope_value(
+                    normed, d, args.rotary_dim, static_cast<float>(start),
+                    args.position_scale, args.inv_freq, args.theta);
+                qsa_store_pooled_block(pooled, pooled_scales, pool_count, args.head_dim,
+                                       args.index_dtype, val, scratch, d);
                 ++pool_count;
             }
             partial_count = 0;
@@ -260,9 +290,19 @@ __global__ __launch_bounds__(kThreads) void qsa_key_cache_blocks_kernel(
     const uint32_t unit = blockIdx.x;
     if (cr < 2u || unit > (rows_here + cr - 1u) / cr + 1u) return;
 
-    bf16_t* pooled = args.pooled_base +
+    const std::uint64_t pooled_elem_off =
         static_cast<std::uint64_t>(slot) * args.pooled_slot_stride +
         static_cast<std::uint64_t>(args.state_index) * args.pooled_layer_stride;
+    bf16_t* pooled = args.index_dtype == kQsaIndexBf16
+                         ? (args.pooled_base + pooled_elem_off)
+                         : reinterpret_cast<bf16_t*>(
+                               reinterpret_cast<uint8_t*>(args.pooled_base) + pooled_elem_off);
+    uint16_t* pooled_scales =
+        args.pooled_scales_base != nullptr
+            ? (args.pooled_scales_base +
+               static_cast<std::uint64_t>(slot) * args.pooled_scale_slot_stride +
+               static_cast<std::uint64_t>(args.state_index) * args.pooled_scale_layer_stride)
+            : nullptr;
     bf16_t* partial = args.partial_base +
         static_cast<std::uint64_t>(slot) * args.partial_slot_stride +
         static_cast<std::uint64_t>(args.state_index) * args.partial_layer_stride;
@@ -323,9 +363,11 @@ __global__ __launch_bounds__(kThreads) void qsa_key_cache_blocks_kernel(
             const float start = position >= cr - 1u
                                     ? static_cast<float>(position - (cr - 1u))
                                     : 0.0f;
-            qsa_rope_store(pooled + static_cast<std::uint64_t>(pool_start) * args.head_dim,
-                           normed, d, args.rotary_dim, start, args.position_scale,
-                           args.inv_freq, args.theta);
+            const float val = qsa_rope_value(
+                normed, d, args.rotary_dim, start, args.position_scale,
+                args.inv_freq, args.theta);
+            qsa_store_pooled_block(pooled, pooled_scales, pool_start, args.head_dim,
+                                   args.index_dtype, val, scratch, d);
         }
     }
 
@@ -349,9 +391,11 @@ __global__ __launch_bounds__(kThreads) void qsa_key_cache_blocks_kernel(
             const float start = position >= cr - 1u
                                     ? static_cast<float>(position - (cr - 1u))
                                     : 0.0f;
-            qsa_rope_store(pooled + static_cast<std::uint64_t>(pool_index) * args.head_dim,
-                           normed, d, args.rotary_dim, start, args.position_scale,
-                           args.inv_freq, args.theta);
+            const float val = qsa_rope_value(
+                normed, d, args.rotary_dim, start, args.position_scale,
+                args.inv_freq, args.theta);
+            qsa_store_pooled_block(pooled, pooled_scales, pool_index, args.head_dim,
+                                   args.index_dtype, val, scratch, d);
         }
     }
 
@@ -446,39 +490,11 @@ __global__ __launch_bounds__(kQsaHeadDim) void qsa_key_cache_kernel(
                     args.positions[row] >= args.compress_ratio - 1u
                         ? args.positions[row] - (args.compress_ratio - 1u)
                         : 0u;
-                shelf::bf16_t* dst =
-                    args.pooled + static_cast<std::uint64_t>(pool_count) * args.head_dim;
-                const uint32_t half = args.rotary_dim / 2u;
-                if (d < half) {
-                    const float exponent = -2.0f * static_cast<float>(d) /
-                                           static_cast<float>(args.rotary_dim);
-                    const float frequency = args.inv_freq != nullptr
-                                                ? static_cast<float>(args.inv_freq[d])
-                                                : powf(args.theta, exponent);
-                    const float angle = (static_cast<float>(start) /
-                                         args.position_scale) * frequency;
-                    const float cosine = cosf(angle);
-                    const float sine = sinf(angle);
-                    const float x0 = normed[d];
-                    const float x1 = normed[d + half];
-                    dst[d] = bf16_from(x0 * cosine - x1 * sine);
-                } else if (d < args.rotary_dim) {
-                    const uint32_t i = d - half;
-                    const float exponent = -2.0f * static_cast<float>(i) /
-                                           static_cast<float>(args.rotary_dim);
-                    const float frequency = args.inv_freq != nullptr
-                                                ? static_cast<float>(args.inv_freq[i])
-                                                : powf(args.theta, exponent);
-                    const float angle = (static_cast<float>(start) /
-                                         args.position_scale) * frequency;
-                    const float cosine = cosf(angle);
-                    const float sine = sinf(angle);
-                    const float x0 = normed[i];
-                    const float x1 = normed[d];
-                    dst[d] = bf16_from(x1 * cosine + x0 * sine);
-                } else {
-                    dst[d] = bf16_from(normed[d]);
-                }
+                const float val = qsa_rope_value(
+                    normed, d, args.rotary_dim, static_cast<float>(start),
+                    args.position_scale, args.inv_freq, args.theta);
+                qsa_store_pooled_block(args.pooled, args.pooled_scales, pool_count,
+                                       args.head_dim, args.index_dtype, val, scratch, d);
                 ++pool_count;
             }
             partial_count = 0;
@@ -503,7 +519,8 @@ hipError_t launch_qsa_key_cache(const QsaKeyCacheArgs& args, hipStream_t stream)
         args.compress_ratio == 0u || args.compress_ratio > 4u ||
         args.rotary_dim == 0u || (args.rotary_dim & 1u) != 0u ||
         args.rotary_dim > args.head_dim || args.position_scale < 1.0f ||
-        args.position_scale > 2.0f) {
+        args.position_scale > 2.0f || args.index_dtype > kQsaIndexInt8Scaled ||
+        (args.index_dtype == kQsaIndexInt8Scaled && args.pooled_scales == nullptr)) {
         return hipErrorInvalidValue;
     }
     qsa_key_cache_kernel<<<1, kQsaHeadDim, 0, stream>>>(args);
@@ -531,12 +548,21 @@ bool key_cache_batch_valid(const QsaKeyCacheBatchArgs& args) {
         args.rotary_dim == 0u || (args.rotary_dim & 1u) != 0u ||
         args.rotary_dim > args.head_dim || args.position_scale < 1.0f ||
         args.position_scale > 2.0f || args.raw_row_stride < args.head_dim ||
-        args.pooled_slot_stride < args.pooled_layer_stride ||
+        args.pooled_layer_stride == 0u ||
+        args.state_index >= args.pooled_slot_stride / args.pooled_layer_stride ||
         args.pooled_layer_stride < static_cast<std::uint64_t>(args.max_blocks) * args.head_dim ||
-        args.partial_slot_stride < args.partial_layer_stride ||
+        args.partial_layer_stride == 0u ||
+        args.state_index >= args.partial_slot_stride / args.partial_layer_stride ||
         args.partial_layer_stride <
             static_cast<std::uint64_t>(args.compress_ratio) * args.head_dim ||
-        args.count_slot_stride < args.count_layer_stride) {
+        args.count_layer_stride == 0u ||
+        args.state_index >= args.count_slot_stride / args.count_layer_stride ||
+        args.index_dtype > kQsaIndexInt8Scaled ||
+        (args.index_dtype == kQsaIndexInt8Scaled &&
+         (args.pooled_scales_base == nullptr ||
+          args.pooled_scale_layer_stride == 0u ||
+          args.state_index >= args.pooled_scale_slot_stride / args.pooled_scale_layer_stride ||
+          args.pooled_scale_layer_stride < args.max_blocks))) {
         return false;
     }
     return true;
@@ -567,7 +593,7 @@ hipError_t launch_qsa_decode_prep(const QsaKeyCacheBatchArgs& args,
 
 hipError_t launch_qsa_key_cache_blocks(const QsaKeyCacheBatchArgs& args,
                                        hipStream_t stream) {
-    if (!key_cache_batch_valid(args) || args.partial_history != nullptr) {
+    if (!key_cache_batch_valid(args) || args.requests == nullptr || args.partial_history != nullptr) {
         return hipErrorInvalidValue;
     }
     const uint32_t blocks = (args.actual_rows + args.compress_ratio - 1u) /

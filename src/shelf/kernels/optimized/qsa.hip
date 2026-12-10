@@ -130,10 +130,18 @@ __global__ __launch_bounds__(kQsaThreads) void qsa_select_batch_kernel(
         return;
     }
 
-    const bf16_t* pooled = args.pooled_base +
-                           static_cast<uint64_t>(slot) * args.pooled_slot_stride +
-                           static_cast<uint64_t>(args.state_index) *
-                               args.pooled_layer_stride;
+    const std::uint64_t pooled_elem_off =
+        static_cast<uint64_t>(slot) * args.pooled_slot_stride +
+        static_cast<uint64_t>(args.state_index) * args.pooled_layer_stride;
+    const bf16_t* pooled_bf16 = args.index_dtype == kQsaIndexBf16
+                                    ? args.pooled_base + pooled_elem_off : nullptr;
+    const uint8_t* pooled_u8 = reinterpret_cast<const uint8_t*>(args.pooled_base) + pooled_elem_off;
+    const uint16_t* pooled_scales =
+        args.pooled_scales_base != nullptr
+            ? (args.pooled_scales_base +
+               static_cast<uint64_t>(slot) * args.pooled_scale_slot_stride +
+               static_cast<uint64_t>(args.state_index) * args.pooled_scale_layer_stride)
+            : nullptr;
 
     const uint32_t warp = t >> 5u;
     const uint32_t lane = t & 31u;
@@ -151,12 +159,22 @@ __global__ __launch_bounds__(kQsaThreads) void qsa_select_batch_kernel(
         for (uint32_t slot_in_warp = 0u; slot_in_warp < kBlocksPerWarp; ++slot_in_warp) {
             const uint32_t b = warp * kBlocksPerWarp + slot_in_warp;
             if (b >= n) continue;
-            const bf16_t* k_row =
-                pooled + static_cast<uint64_t>(base + b) * kQsaHeadDim + lane_dim;
-            const float k0 = bf16_value(k_row + 0u);
-            const float k1 = bf16_value(k_row + 1u);
-            const float k2 = bf16_value(k_row + 2u);
-            const float k3 = bf16_value(k_row + 3u);
+            const uint32_t blk = base + b;
+            const uint16_t raw_scale =
+                (args.index_dtype == kQsaIndexInt8Scaled && lane == 0u) ? pooled_scales[blk] : 0u;
+            float k0, k1, k2, k3;
+            if (args.index_dtype == kQsaIndexBf16) {
+                const bf16_t* k_row =
+                    pooled_bf16 + static_cast<uint64_t>(blk) * kQsaHeadDim + lane_dim;
+                k0 = bf16_value(k_row + 0u);
+                k1 = bf16_value(k_row + 1u);
+                k2 = bf16_value(k_row + 2u);
+                k3 = bf16_value(k_row + 3u);
+            } else {
+                const uint32_t packed = *reinterpret_cast<const uint32_t*>(
+                    pooled_u8 + static_cast<uint64_t>(blk) * kQsaHeadDim + lane_dim);
+                qsa_decode_int8_x4(packed, k0, k1, k2, k3);
+            }
             float total = 0.0f;
             for (uint32_t head = 0u; head < heads; ++head) {
                 const bf16_t* qp = &q_stage[head][lane_dim];
@@ -169,7 +187,13 @@ __global__ __launch_bounds__(kQsaThreads) void qsa_select_batch_kernel(
                 dot += __shfl_xor(dot, 1u);
                 total += fmaxf(dot, 0.0f);
             }
-            if (lane == 0u) block_score[b] = total * args.scale;
+            if (lane == 0u) {
+                float s = args.scale;
+                if (args.index_dtype == kQsaIndexInt8Scaled) {
+                    s *= __half2float(__ushort_as_half(raw_scale));
+                }
+                block_score[b] = total * s;
+            }
         }
         __syncthreads();
         if (t < n) {
@@ -231,9 +255,11 @@ __global__ __launch_bounds__(kQsaThreads) void qsa_select_batch_kernel(
     }
 }
 
-#if defined(__gfx1201__) || defined(__gfx1200__)
+#if defined(__gfx1201__)
 
 using qsa_wbf8_t = short __attribute__((ext_vector_type(8)));
+using qsa_wh8_t = _Float16 __attribute__((ext_vector_type(8)));
+using qsa_wh2_t = _Float16 __attribute__((ext_vector_type(2)));
 using qsa_wf8_t = float __attribute__((ext_vector_type(8)));
 
 __device__ __forceinline__ qsa_wbf8_t qsa_pack_frag(uint2 a, uint2 b) {
@@ -247,11 +273,45 @@ __device__ __forceinline__ qsa_wf8_t qsa_wmma(qsa_wbf8_t a, qsa_wbf8_t b,
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
 }
 
+__device__ __forceinline__ qsa_wf8_t qsa_wmma_f16(qsa_wh8_t a, qsa_wh8_t b,
+                                                  qsa_wf8_t c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+}
+
+__device__ __forceinline__ qsa_wh8_t qsa_int8_to_wh8(uint32_t w0, uint32_t w1) {
+    const uint32_t b0 = w0 ^ 0x80808080u;
+    const uint32_t b1 = w1 ^ 0x80808080u;
+    const qsa_wh2_t bias{-1152.0f16, -1152.0f16};
+    const qsa_wh2_t h0 =
+        __builtin_bit_cast(qsa_wh2_t, __builtin_amdgcn_perm(0x64646464u, b0, 0x04010400u)) + bias;
+    const qsa_wh2_t h1 =
+        __builtin_bit_cast(qsa_wh2_t, __builtin_amdgcn_perm(0x64646464u, b0, 0x04030402u)) + bias;
+    const qsa_wh2_t h2 =
+        __builtin_bit_cast(qsa_wh2_t, __builtin_amdgcn_perm(0x64646464u, b1, 0x04010400u)) + bias;
+    const qsa_wh2_t h3 =
+        __builtin_bit_cast(qsa_wh2_t, __builtin_amdgcn_perm(0x64646464u, b1, 0x04030402u)) + bias;
+    return qsa_wh8_t{h0[0], h0[1], h1[0], h1[1], h2[0], h2[1], h3[0], h3[1]};
+}
+
+__device__ __forceinline__ qsa_wh8_t qsa_bf16_frag_to_wh8(uint2 a, uint2 b) {
+    auto cvt2 = [](uint32_t p) -> qsa_wh2_t {
+        const float f0 = __uint_as_float((p & 0xFFFFu) << 16u);
+        const float f1 = __uint_as_float(p & 0xFFFF0000u);
+        return qsa_wh2_t{static_cast<_Float16>(f0), static_cast<_Float16>(f1)};
+    };
+    const qsa_wh2_t h0 = cvt2(a.x);
+    const qsa_wh2_t h1 = cvt2(a.y);
+    const qsa_wh2_t h2 = cvt2(b.x);
+    const qsa_wh2_t h3 = cvt2(b.y);
+    return qsa_wh8_t{h0[0], h0[1], h1[0], h1[1], h2[0], h2[1], h3[0], h3[1]};
+}
+
 #endif
 
+template <uint32_t kDType>
 __device__ __forceinline__ void qsa_score_cta_body(
     const bf16_t* q_rows, uint32_t q_row_stride,
-    const bf16_t* pooled,
+    const bf16_t* pooled, const uint16_t* pooled_scales,
     float* score_rows, uint32_t score_row_stride,
     uint32_t block_begin, uint32_t block_group, uint32_t block_here,
     uint32_t valid_rows, float scale) {
@@ -259,7 +319,8 @@ __device__ __forceinline__ void qsa_score_cta_body(
     const uint32_t lane = t & 31u;
     const uint32_t mt = t >> 5u;
     if (mt * 4u >= valid_rows) return;
-#if defined(__gfx1201__) || defined(__gfx1200__)
+    constexpr bool kHasScale = (kDType == kQsaIndexInt8Scaled);
+#if defined(__gfx1201__)
     const uint32_t hi = lane >> 4u;
     const uint32_t lo = lane & 15u;
 
@@ -272,14 +333,24 @@ __device__ __forceinline__ void qsa_score_cta_body(
         : nullptr;
 
     qsa_wbf8_t qfrag[8];
+    qsa_wh8_t qfrag_h[8];
 #pragma unroll
     for (uint32_t ks = 0u; ks < 8u; ++ks) {
         if (q_valid) {
             const bf16_t* p = q_ptr + ks * 16u;
-            qfrag[ks] = qsa_pack_frag(*reinterpret_cast<const uint2*>(p),
-                                      *reinterpret_cast<const uint2*>(p + 8u));
+            const uint2 a = *reinterpret_cast<const uint2*>(p);
+            const uint2 b = *reinterpret_cast<const uint2*>(p + 8u);
+            if constexpr (kDType == kQsaIndexInt8Scaled) {
+                qfrag_h[ks] = qsa_bf16_frag_to_wh8(a, b);
+            } else {
+                qfrag[ks] = qsa_pack_frag(a, b);
+            }
         } else {
-            qfrag[ks] = qsa_wbf8_t{};
+            if constexpr (kDType == kQsaIndexInt8Scaled) {
+                qfrag_h[ks] = qsa_wh8_t{};
+            } else {
+                qfrag[ks] = qsa_wbf8_t{};
+            }
         }
     }
 
@@ -295,83 +366,133 @@ __device__ __forceinline__ void qsa_score_cta_body(
 
     const uint32_t b_base = block_begin + block_group;
     const uint32_t b_last = b_base + block_here - 1u;
+    const uint8_t* pooled_u8 = reinterpret_cast<const uint8_t*>(pooled);
 
     uint32_t chunk = 0u;
     for (; chunk + 32u <= block_here; chunk += 32u) {
-        const bf16_t* k0 = pooled +
-            static_cast<uint64_t>(b_base + chunk + lo) * kQsaHeadDim + 4u * hi;
-        const bf16_t* k1 = pooled +
-            static_cast<uint64_t>(b_base + chunk + 16u + lo) * kQsaHeadDim + 4u * hi;
         qsa_wf8_t c0 = {};
         qsa_wf8_t c1 = {};
+        if constexpr (kDType == kQsaIndexBf16) {
+            const bf16_t* k0 = pooled +
+                static_cast<uint64_t>(b_base + chunk + lo) * kQsaHeadDim + 4u * hi;
+            const bf16_t* k1 = pooled +
+                static_cast<uint64_t>(b_base + chunk + 16u + lo) * kQsaHeadDim + 4u * hi;
 #pragma unroll
-        for (uint32_t ks = 0u; ks < 8u; ++ks) {
-            const uint32_t off = ks * 16u;
-            const qsa_wbf8_t fb0 = qsa_pack_frag(
-                *reinterpret_cast<const uint2*>(k0 + off),
-                *reinterpret_cast<const uint2*>(k0 + off + 8u));
-            const qsa_wbf8_t fb1 = qsa_pack_frag(
-                *reinterpret_cast<const uint2*>(k1 + off),
-                *reinterpret_cast<const uint2*>(k1 + off + 8u));
-            c0 = qsa_wmma(qfrag[ks], fb0, c0);
-            c1 = qsa_wmma(qfrag[ks], fb1, c1);
+            for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                const uint32_t off = ks * 16u;
+                const qsa_wbf8_t fb0 = qsa_pack_frag(
+                    *reinterpret_cast<const uint2*>(k0 + off),
+                    *reinterpret_cast<const uint2*>(k0 + off + 8u));
+                const qsa_wbf8_t fb1 = qsa_pack_frag(
+                    *reinterpret_cast<const uint2*>(k1 + off),
+                    *reinterpret_cast<const uint2*>(k1 + off + 8u));
+                c0 = qsa_wmma(qfrag[ks], fb0, c0);
+                c1 = qsa_wmma(qfrag[ks], fb1, c1);
+            }
+        } else {
+            const uint8_t* k0 = pooled_u8 +
+                static_cast<uint64_t>(b_base + chunk + lo) * kQsaHeadDim + 4u * hi;
+            const uint8_t* k1 = pooled_u8 +
+                static_cast<uint64_t>(b_base + chunk + 16u + lo) * kQsaHeadDim + 4u * hi;
+#pragma unroll
+            for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                const uint32_t off = ks * 16u;
+                const qsa_wh8_t fb0 = qsa_int8_to_wh8(
+                    *reinterpret_cast<const uint32_t*>(k0 + off),
+                    *reinterpret_cast<const uint32_t*>(k0 + off + 8u));
+                const qsa_wh8_t fb1 = qsa_int8_to_wh8(
+                    *reinterpret_cast<const uint32_t*>(k1 + off),
+                    *reinterpret_cast<const uint32_t*>(k1 + off + 8u));
+                c0 = qsa_wmma_f16(qfrag_h[ks], fb0, c0);
+                c1 = qsa_wmma_f16(qfrag_h[ks], fb1, c1);
+            }
         }
+        const float sc0 = kHasScale
+            ? (qsa_load_fp16_scale(pooled_scales, b_base + chunk + lo) * scale)
+            : scale;
+        const float sc1 = kHasScale
+            ? (qsa_load_fp16_scale(pooled_scales, b_base + chunk + 16u + lo) * scale)
+            : scale;
         if (ra_valid) {
             dst_a[chunk + lo] =
                 (fmaxf(c0[0], 0.0f) + fmaxf(c0[1], 0.0f) +
-                 fmaxf(c0[2], 0.0f) + fmaxf(c0[3], 0.0f)) * scale;
+                 fmaxf(c0[2], 0.0f) + fmaxf(c0[3], 0.0f)) * sc0;
             dst_a[chunk + 16u + lo] =
                 (fmaxf(c1[0], 0.0f) + fmaxf(c1[1], 0.0f) +
-                 fmaxf(c1[2], 0.0f) + fmaxf(c1[3], 0.0f)) * scale;
+                 fmaxf(c1[2], 0.0f) + fmaxf(c1[3], 0.0f)) * sc1;
         }
         if (rb_valid) {
             dst_b[chunk + lo] =
                 (fmaxf(c0[4], 0.0f) + fmaxf(c0[5], 0.0f) +
-                 fmaxf(c0[6], 0.0f) + fmaxf(c0[7], 0.0f)) * scale;
+                 fmaxf(c0[6], 0.0f) + fmaxf(c0[7], 0.0f)) * sc0;
             dst_b[chunk + 16u + lo] =
                 (fmaxf(c1[4], 0.0f) + fmaxf(c1[5], 0.0f) +
-                 fmaxf(c1[6], 0.0f) + fmaxf(c1[7], 0.0f)) * scale;
+                 fmaxf(c1[6], 0.0f) + fmaxf(c1[7], 0.0f)) * sc1;
         }
     }
     for (; chunk < block_here; chunk += 16u) {
         const uint32_t col = chunk + lo;
         const uint32_t b_idx = (b_base + col <= b_last) ? (b_base + col) : b_last;
-        const bf16_t* k0 = pooled + static_cast<uint64_t>(b_idx) * kQsaHeadDim + 4u * hi;
         qsa_wf8_t c0 = {};
+        if constexpr (kDType == kQsaIndexBf16) {
+            const bf16_t* k0 = pooled + static_cast<uint64_t>(b_idx) * kQsaHeadDim + 4u * hi;
 #pragma unroll
-        for (uint32_t ks = 0u; ks < 8u; ++ks) {
-            const uint32_t off = ks * 16u;
-            const qsa_wbf8_t fb0 = qsa_pack_frag(
-                *reinterpret_cast<const uint2*>(k0 + off),
-                *reinterpret_cast<const uint2*>(k0 + off + 8u));
-            c0 = qsa_wmma(qfrag[ks], fb0, c0);
+            for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                const uint32_t off = ks * 16u;
+                const qsa_wbf8_t fb0 = qsa_pack_frag(
+                    *reinterpret_cast<const uint2*>(k0 + off),
+                    *reinterpret_cast<const uint2*>(k0 + off + 8u));
+                c0 = qsa_wmma(qfrag[ks], fb0, c0);
+            }
+        } else {
+            const uint8_t* k0 = pooled_u8 + static_cast<uint64_t>(b_idx) * kQsaHeadDim + 4u * hi;
+#pragma unroll
+            for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                const uint32_t off = ks * 16u;
+                const qsa_wh8_t fb0 = qsa_int8_to_wh8(
+                    *reinterpret_cast<const uint32_t*>(k0 + off),
+                    *reinterpret_cast<const uint32_t*>(k0 + off + 8u));
+                c0 = qsa_wmma_f16(qfrag_h[ks], fb0, c0);
+            }
         }
         if (col < block_here) {
+            const float sc0 = kHasScale
+                ? (qsa_load_fp16_scale(pooled_scales, b_idx) * scale)
+                : scale;
             if (ra_valid) {
                 dst_a[col] =
                     (fmaxf(c0[0], 0.0f) + fmaxf(c0[1], 0.0f) +
-                     fmaxf(c0[2], 0.0f) + fmaxf(c0[3], 0.0f)) * scale;
+                     fmaxf(c0[2], 0.0f) + fmaxf(c0[3], 0.0f)) * sc0;
             }
             if (rb_valid) {
                 dst_b[col] =
                     (fmaxf(c0[4], 0.0f) + fmaxf(c0[5], 0.0f) +
-                     fmaxf(c0[6], 0.0f) + fmaxf(c0[7], 0.0f)) * scale;
+                     fmaxf(c0[6], 0.0f) + fmaxf(c0[7], 0.0f)) * sc0;
             }
         }
     }
 #else
     const uint32_t lane_dim = lane * (kQsaHeadDim / 32u);
+    const uint8_t* pooled_u8 = reinterpret_cast<const uint8_t*>(pooled);
     for (uint32_t r_off = 0u; r_off < 4u; ++r_off) {
         const uint32_t r = mt * 4u + r_off;
         if (r >= valid_rows) break;
         const bf16_t* q_row = q_rows + static_cast<uint64_t>(r) * q_row_stride;
         for (uint32_t b = 0u; b < block_here; ++b) {
-            const bf16_t* k_row = pooled +
-                static_cast<uint64_t>(block_begin + block_group + b) * kQsaHeadDim + lane_dim;
-            const float k0 = bf16_value(k_row + 0u);
-            const float k1 = bf16_value(k_row + 1u);
-            const float k2 = bf16_value(k_row + 2u);
-            const float k3 = bf16_value(k_row + 3u);
+            const uint32_t blk = block_begin + block_group + b;
+            float k0, k1, k2, k3;
+            if constexpr (kDType == kQsaIndexBf16) {
+                const bf16_t* k_row =
+                    pooled + static_cast<uint64_t>(blk) * kQsaHeadDim + lane_dim;
+                k0 = bf16_value(k_row + 0u);
+                k1 = bf16_value(k_row + 1u);
+                k2 = bf16_value(k_row + 2u);
+                k3 = bf16_value(k_row + 3u);
+            } else {
+                const uint32_t packed = *reinterpret_cast<const uint32_t*>(
+                    pooled_u8 + static_cast<uint64_t>(blk) * kQsaHeadDim + lane_dim);
+                qsa_decode_int8_x4(packed, k0, k1, k2, k3);
+            }
             float total = 0.0f;
             for (uint32_t h = 0u; h < 4u; ++h) {
                 const bf16_t* qp = q_row + static_cast<uint64_t>(h) * kQsaHeadDim + lane_dim;
@@ -385,14 +506,18 @@ __device__ __forceinline__ void qsa_score_cta_body(
                 total += fmaxf(dot, 0.0f);
             }
             if (lane == 0u) {
+                const float sc = kHasScale
+                    ? (qsa_load_fp16_scale(pooled_scales, blk) * scale)
+                    : scale;
                 score_rows[static_cast<uint64_t>(r) * score_row_stride + block_group + b] =
-                    total * scale;
+                    total * sc;
             }
         }
     }
 #endif
 }
 
+template <uint32_t kDType>
 __global__ __launch_bounds__(kQsaThreads, 4) void qsa_score_wmma_kernel(
     QsaScoreArgs args) {
     const uint32_t row_group = blockIdx.x * kQsaScoreRowsPerCta;
@@ -413,12 +538,23 @@ __global__ __launch_bounds__(kQsaThreads, 4) void qsa_score_wmma_kernel(
         while (r + count < valid_rows && args.row_sequence_slots[row + count] == slot) ++count;
         float* dst = args.scores + (static_cast<uint64_t>(args.row_begin) + row) * args.score_row_stride;
         if (slot < args.max_sequences) {
-            const bf16_t* pooled = args.pooled_base +
+            const uint64_t elem_off =
                 static_cast<uint64_t>(slot) * args.pooled_slot_stride +
                 static_cast<uint64_t>(args.state_index) * args.pooled_layer_stride;
-            qsa_score_cta_body(args.q + static_cast<uint64_t>(row) * args.q_row_stride,
-                               args.q_row_stride, pooled, dst, args.score_row_stride,
-                               args.block_begin, block_group, block_here, count, args.scale);
+            const bf16_t* pooled = kDType == kQsaIndexBf16
+                ? (args.pooled_base + elem_off)
+                : reinterpret_cast<const bf16_t*>(
+                      reinterpret_cast<const uint8_t*>(args.pooled_base) + elem_off);
+            const uint16_t* pooled_scales =
+                args.pooled_scales_base != nullptr
+                    ? (args.pooled_scales_base +
+                       static_cast<uint64_t>(slot) * args.pooled_scale_slot_stride +
+                       static_cast<uint64_t>(args.state_index) * args.pooled_scale_layer_stride)
+                    : nullptr;
+            qsa_score_cta_body<kDType>(
+                args.q + static_cast<uint64_t>(row) * args.q_row_stride,
+                args.q_row_stride, pooled, pooled_scales, dst, args.score_row_stride,
+                args.block_begin, block_group, block_here, count, args.scale);
         } else {
             for (uint32_t i = threadIdx.x; i < count * block_here; i += blockDim.x)
                 dst[static_cast<uint64_t>(i / block_here) * args.score_row_stride +
@@ -428,6 +564,7 @@ __global__ __launch_bounds__(kQsaThreads, 4) void qsa_score_wmma_kernel(
     }
 }
 
+template <uint32_t kDType>
 __global__ __launch_bounds__(kQsaThreads, 4) void qsa_score_slices_kernel(
     QsaScoreBatchedArgs args) {
     const ::shelf::runtime::DeviceRequestDescriptor req = args.requests[blockIdx.z];
@@ -470,13 +607,23 @@ __global__ __launch_bounds__(kQsaThreads, 4) void qsa_score_slices_kernel(
                 block_group + i % block_here] = -INFINITY;
         return;
     }
-    const bf16_t* pooled = args.pooled_base +
+    const uint64_t elem_off =
         static_cast<uint64_t>(slot) * args.pooled_slot_stride +
         static_cast<uint64_t>(args.state_index) * args.pooled_layer_stride;
+    const bf16_t* pooled = kDType == kQsaIndexBf16
+        ? (args.pooled_base + elem_off)
+        : reinterpret_cast<const bf16_t*>(
+              reinterpret_cast<const uint8_t*>(args.pooled_base) + elem_off);
+    const uint16_t* pooled_scales =
+        args.pooled_scales_base != nullptr
+            ? (args.pooled_scales_base +
+               static_cast<uint64_t>(slot) * args.pooled_scale_slot_stride +
+               static_cast<uint64_t>(args.state_index) * args.pooled_scale_layer_stride)
+            : nullptr;
 
-    qsa_score_cta_body(
+    qsa_score_cta_body<kDType>(
         args.q + static_cast<uint64_t>(absolute_row) * args.q_row_stride,
-        args.q_row_stride, pooled,
+        args.q_row_stride, pooled, pooled_scales,
         args.scores + static_cast<uint64_t>(absolute_row - args.row_tile_begin) *
                           args.score_row_stride,
         args.score_row_stride, args.block_begin, block_group, block_here,
@@ -1359,6 +1506,12 @@ hipError_t launch_qsa_score_wmma(const QsaScoreArgs& args, hipStream_t stream) {
         args.state_index >= args.pooled_slot_stride / args.pooled_layer_stride ||
         args.pooled_layer_stride <
             (static_cast<uint64_t>(args.block_begin) + args.blocks) * kQsaHeadDim ||
+        args.index_dtype > kQsaIndexInt8Scaled ||
+        (args.index_dtype == kQsaIndexInt8Scaled &&
+         (args.pooled_scales_base == nullptr || args.pooled_scale_layer_stride == 0u ||
+          args.state_index >= args.pooled_scale_slot_stride / args.pooled_scale_layer_stride ||
+          args.pooled_scale_layer_stride <
+              static_cast<uint64_t>(args.block_begin) + args.blocks)) ||
         (!std::isfinite(args.scale) || args.scale == 0.0f)) {
         return hipErrorInvalidValue;
     }
@@ -1368,7 +1521,11 @@ hipError_t launch_qsa_score_wmma(const QsaScoreArgs& args, hipStream_t stream) {
     if (tile == 0u || tile > kQsaScoreBlockTile) return hipErrorInvalidValue;
     const uint32_t block_tiles = (args.blocks + tile - 1u) / tile;
     const dim3 grid(row_groups, block_tiles);
-    qsa_score_wmma_kernel<<<grid, kQsaThreads, 0, stream>>>(args);
+    if (args.index_dtype == kQsaIndexBf16) {
+        qsa_score_wmma_kernel<kQsaIndexBf16><<<grid, kQsaThreads, 0, stream>>>(args);
+    } else {
+        qsa_score_wmma_kernel<kQsaIndexInt8Scaled><<<grid, kQsaThreads, 0, stream>>>(args);
+    }
     return hipGetLastError();
 }
 
@@ -1386,6 +1543,11 @@ hipError_t launch_qsa_score_wmma_batched(const QsaScoreBatchedArgs& args,
         args.state_index >= args.pooled_slot_stride / args.pooled_layer_stride ||
         args.pooled_layer_stride <
             static_cast<uint64_t>(args.max_blocks) * kQsaHeadDim ||
+        args.index_dtype > kQsaIndexInt8Scaled ||
+        (args.index_dtype == kQsaIndexInt8Scaled &&
+         (args.pooled_scales_base == nullptr || args.pooled_scale_layer_stride == 0u ||
+          args.state_index >= args.pooled_scale_slot_stride / args.pooled_scale_layer_stride ||
+          args.pooled_scale_layer_stride < args.max_blocks)) ||
         (!std::isfinite(args.scale) || args.scale == 0.0f)) {
         return hipErrorInvalidValue;
     }
@@ -1394,7 +1556,11 @@ hipError_t launch_qsa_score_wmma_batched(const QsaScoreBatchedArgs& args,
         return hipErrorInvalidValue;
     }
     const dim3 grid(args.max_row_groups, args.max_block_tiles, args.request_count);
-    qsa_score_slices_kernel<<<grid, kQsaThreads, 0, stream>>>(args);
+    if (args.index_dtype == kQsaIndexBf16) {
+        qsa_score_slices_kernel<kQsaIndexBf16><<<grid, kQsaThreads, 0, stream>>>(args);
+    } else {
+        qsa_score_slices_kernel<kQsaIndexInt8Scaled><<<grid, kQsaThreads, 0, stream>>>(args);
+    }
     return hipGetLastError();
 }
 
@@ -1491,10 +1657,16 @@ hipError_t launch_qsa_select_batch(const QsaSelectBatchArgs& args, hipStream_t s
         args.top_k > kQsaSelectMaxTopK || args.head_dim != kQsaHeadDim ||
         args.compress_ratio == 0u || args.max_sequences == 0u ||
         args.q_row_stride < args.n_heads * args.head_dim ||
-        args.pooled_slot_stride < args.pooled_layer_stride ||
+        args.pooled_layer_stride == 0u ||
+        args.state_index >= args.pooled_slot_stride / args.pooled_layer_stride ||
         args.pooled_layer_stride <
             static_cast<uint64_t>(args.blocks) * args.head_dim ||
-        args.scale == 0.0f) {
+        args.index_dtype > kQsaIndexInt8Scaled ||
+        (args.index_dtype == kQsaIndexInt8Scaled &&
+         (args.pooled_scales_base == nullptr || args.pooled_scale_layer_stride == 0u ||
+          args.state_index >= args.pooled_scale_slot_stride / args.pooled_scale_layer_stride ||
+          args.pooled_scale_layer_stride < args.blocks)) ||
+        !std::isfinite(args.scale) || args.scale == 0.0f) {
         return hipErrorInvalidValue;
     }
     const uint32_t mask_words = (args.blocks + 31u) / 32u;

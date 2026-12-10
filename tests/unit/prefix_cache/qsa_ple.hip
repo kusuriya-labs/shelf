@@ -13,17 +13,35 @@ bool seed_extra(const shelf::state::QsaKeyStatePool* qsa,
                 uint32_t position, uint32_t preserve_blocks = 0u) {
     if (qsa != nullptr) {
         const auto view = qsa->device_view();
+        const std::size_t elem_bytes = shelf::state::qsa_index_elem_bytes(view.index_dtype);
         const std::size_t pooled_bytes =
-            static_cast<std::size_t>(view.pooled_slot_stride) * sizeof(bf16_t);
+            static_cast<std::size_t>(view.pooled_slot_stride) * elem_bytes;
         std::vector<uint8_t> pooled(pooled_bytes);
         for (std::size_t i = 0; i < pooled.size(); ++i) pooled[i] = extra_byte(tag, 0, i);
-        const std::size_t pitch = view.pooled_layer_stride * sizeof(bf16_t);
-        const std::size_t skip = preserve_blocks * view.head_dim * sizeof(bf16_t);
-        auto* dst = reinterpret_cast<uint8_t*>(view.pooled_base + slot * view.pooled_slot_stride);
+        const std::size_t pitch = view.pooled_layer_stride * elem_bytes;
+        const std::size_t skip = preserve_blocks * view.head_dim * elem_bytes;
+        auto* dst = reinterpret_cast<uint8_t*>(view.pooled_base) +
+                    static_cast<std::size_t>(slot) * pooled_bytes;
         for (uint32_t layer = 0; layer < view.num_qsa_states; ++layer) {
             const auto offset = layer * pitch + skip;
             if (hipMemcpy(dst + offset, pooled.data() + offset, pitch - skip,
                           hipMemcpyHostToDevice) != hipSuccess) return false;
+        }
+        if (shelf::state::qsa_index_has_scale(view.index_dtype) &&
+            view.pooled_scales_base != nullptr) {
+            const std::size_t scale_bytes =
+                static_cast<std::size_t>(view.scale_slot_stride()) * sizeof(uint16_t);
+            std::vector<uint8_t> scales(scale_bytes);
+            for (std::size_t i = 0; i < scales.size(); ++i) scales[i] = extra_byte(tag, 3, i);
+            const std::size_t spitch = view.scale_layer_stride() * sizeof(uint16_t);
+            const std::size_t sskip = preserve_blocks * sizeof(uint16_t);
+            auto* sdst = reinterpret_cast<uint8_t*>(view.pooled_scales_base) +
+                         static_cast<std::size_t>(slot) * scale_bytes;
+            for (uint32_t layer = 0; layer < view.num_qsa_states; ++layer) {
+                const auto offset = layer * spitch + sskip;
+                if (hipMemcpy(sdst + offset, scales.data() + offset, spitch - sskip,
+                              hipMemcpyHostToDevice) != hipSuccess) return false;
+            }
         }
         const std::size_t partial_bytes =
             static_cast<std::size_t>(view.partial_slot_stride) * sizeof(bf16_t);
@@ -69,21 +87,41 @@ bool verify_extra(const shelf::state::QsaKeyStatePool* qsa,
     if (hipStreamSynchronize(stream) != hipSuccess) return false;
     if (qsa != nullptr) {
         const auto view = qsa->device_view();
+        const std::size_t elem_bytes = shelf::state::qsa_index_elem_bytes(view.index_dtype);
         const std::size_t pooled_bytes =
-            static_cast<std::size_t>(view.pooled_slot_stride) * sizeof(bf16_t);
+            static_cast<std::size_t>(view.pooled_slot_stride) * elem_bytes;
         std::vector<uint8_t> pooled(pooled_bytes);
         if (hipMemcpy(pooled.data(),
-                      view.pooled_base + static_cast<std::size_t>(slot) *
-                          view.pooled_slot_stride,
+                      reinterpret_cast<const uint8_t*>(view.pooled_base) +
+                          static_cast<std::size_t>(slot) * pooled_bytes,
                       pooled.size(), hipMemcpyDeviceToHost) != hipSuccess) {
             return false;
         }
-        const auto pitch = view.pooled_layer_stride * sizeof(bf16_t);
+        const auto pitch = view.pooled_layer_stride * elem_bytes;
         const auto valid = std::min(position / view.compress_ratio, view.max_blocks) *
-                           view.head_dim * sizeof(bf16_t);
+                           view.head_dim * elem_bytes;
         for (std::size_t i = 0; i < pooled.size(); ++i) {
             const uint32_t expected = i % pitch < valid ? tag : dst_tag;
             if (pooled[i] != extra_byte(expected, 0, i)) return false;
+        }
+        if (shelf::state::qsa_index_has_scale(view.index_dtype) &&
+            view.pooled_scales_base != nullptr) {
+            const std::size_t scale_bytes =
+                static_cast<std::size_t>(view.scale_slot_stride()) * sizeof(uint16_t);
+            std::vector<uint8_t> scales(scale_bytes);
+            if (hipMemcpy(scales.data(),
+                          reinterpret_cast<const uint8_t*>(view.pooled_scales_base) +
+                              static_cast<std::size_t>(slot) * scale_bytes,
+                          scales.size(), hipMemcpyDeviceToHost) != hipSuccess) {
+                return false;
+            }
+            const auto spitch = view.scale_layer_stride() * sizeof(uint16_t);
+            const auto svalid = std::min(position / view.compress_ratio, view.max_blocks) *
+                                sizeof(uint16_t);
+            for (std::size_t i = 0; i < scales.size(); ++i) {
+                const uint32_t expected = i % spitch < svalid ? tag : dst_tag;
+                if (scales[i] != extra_byte(expected, 3, i)) return false;
+            }
         }
         const std::size_t partial_bytes =
             static_cast<std::size_t>(view.partial_slot_stride) * sizeof(bf16_t);
@@ -160,7 +198,9 @@ void test_qsa_ple(Env& env) {
     shelf::state::QsaKeyStatePool* cap_qsa = nullptr;
     shelf::state::PleConvStatePool* cap_ple = nullptr;
     check(cache.capture_pools(0u, cap_gdn, cap_qsa, cap_ple).ok() && cap_qsa &&
-          cap_qsa->device_view().pooled_base == nullptr, "QSA capture omits pooled keys");
+          cap_qsa->device_view().pooled_base == nullptr &&
+          cap_qsa->device_view().pooled_scales_base == nullptr,
+          "QSA capture omits pooled keys and scales");
     const auto bytes = shelf::state::qsa_key_state_pool_bytes(config.capture_slots, qsa.layout());
     const auto plan = shelf::runtime::prefix_cache_bytes(config, env.gdn->layout(), &qsa.layout());
     check(cap_qsa && cap_qsa->reserved_bytes() == bytes.partial + bytes.counts &&

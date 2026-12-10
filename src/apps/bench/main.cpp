@@ -1,3 +1,4 @@
+#include <shelf/inference/state/qsa_state_pool.h>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -77,6 +78,11 @@ void usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    const auto qsa_dtype = shelf::state::resolve_qsa_index_dtype();
+    if (!qsa_dtype.ok()) {
+        std::fprintf(stderr, "%s\n", qsa_dtype.status().message().c_str());
+        return 2;
+    }
     if (argc < 2) {
         usage();
         return 2;

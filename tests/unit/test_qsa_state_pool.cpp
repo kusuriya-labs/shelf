@@ -1,5 +1,6 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/inference/state/qsa_state_pool.h>
+#include <shelf/inference/state/state_pool.h>
 #include <shelf/kernels/fused/qsa_key_cache.h>
 #include <shelf/kernels/optimized/qsa.h>
 #include <shelf/runtime/batch/device_batch_context.h>
@@ -9,9 +10,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -63,7 +67,8 @@ int main() {
 
     auto pool_result = shelf::state::QsaKeyStatePool::create(
         arena.value(), kSequences,
-        shelf::state::QsaKeyStatePoolLayout::make(kStates, kHeadDim, kCompress, kBlocks));
+        shelf::state::QsaKeyStatePoolLayout::make(
+            kStates, kHeadDim, kCompress, kBlocks, shelf::state::QsaIndexDType::BF16));
     check(pool_result.ok(), "qsa state pool create");
     if (!pool_result.ok()) {
         std::fprintf(stderr, "%s\n", pool_result.status().message().c_str());
@@ -392,15 +397,16 @@ int main() {
     check(selected_ok, "select matches the pooled keys of each sequence slot");
     check(mask_ok, "block mask marks the selection and the partial tail block");
 
-    {
+    for (const auto cmp_dt : {shelf::state::QsaIndexDType::INT8_SCALED,
+                              shelf::state::QsaIndexDType::BF16}) {
         constexpr std::uint32_t kCmpRows = 40u;
         constexpr std::uint32_t kCmpBlocks = 16u;
         auto serial_pool = shelf::state::QsaKeyStatePool::create(
             arena.value(), 2u,
-            shelf::state::QsaKeyStatePoolLayout::make(1u, kHeadDim, kCompress, kCmpBlocks));
+            shelf::state::QsaKeyStatePoolLayout::make(1u, kHeadDim, kCompress, kCmpBlocks, cmp_dt));
         auto blocks_pool = shelf::state::QsaKeyStatePool::create(
             arena.value(), 2u,
-            shelf::state::QsaKeyStatePoolLayout::make(1u, kHeadDim, kCompress, kCmpBlocks));
+            shelf::state::QsaKeyStatePoolLayout::make(1u, kHeadDim, kCompress, kCmpBlocks, cmp_dt));
         check(serial_pool.ok() && blocks_pool.ok(), "comparison pools create");
         if (serial_pool.ok() && blocks_pool.ok()) {
             check(serial_pool.value().initialize(0u, nullptr).ok(), "serial pool init");
@@ -440,6 +446,7 @@ int main() {
                 a.requests = static_cast<const shelf::runtime::DeviceRequestDescriptor*>(
                     d_cmp_request);
                 a.pooled_base = v.pooled_base;
+                a.pooled_scales_base = v.pooled_scales_base;
                 a.partial_base = v.partial_base;
                 a.pool_count_base = v.pool_count_base;
                 a.partial_count_base = v.partial_count_base;
@@ -454,10 +461,13 @@ int main() {
                 a.raw_row_stride = kHeadDim;
                 a.pooled_slot_stride = v.pooled_slot_stride;
                 a.pooled_layer_stride = v.pooled_layer_stride;
+                a.pooled_scale_slot_stride = v.scale_slot_stride();
+                a.pooled_scale_layer_stride = v.scale_layer_stride();
                 a.partial_slot_stride = v.partial_slot_stride;
                 a.partial_layer_stride = v.partial_layer_stride;
                 a.count_slot_stride = v.count_slot_stride;
                 a.count_layer_stride = v.count_layer_stride;
+                a.index_dtype = static_cast<std::uint32_t>(v.index_dtype);
                 a.theta = 10000000.0f;
                 a.position_scale = 2.0f;
                 return a;
@@ -465,14 +475,26 @@ int main() {
             auto serial_args = make_args(serial_view);
             auto blocks_args = make_args(blocks_view);
 
-            auto read_cmp = [&](shelf::state::QsaKeyStatePool& p, std::vector<shelf::bf16_t>& pooled,
+            auto read_cmp = [&](shelf::state::QsaKeyStatePool& p,
+                                std::vector<std::uint8_t>& pooled,
+                                std::vector<std::uint16_t>& scales,
                                 std::vector<shelf::bf16_t>& partial, std::uint32_t& pool_count,
                                 std::uint32_t& partial_count) {
                 auto state = p.qsa_state(0u, 0u);
-                pooled.resize(kCmpBlocks * kHeadDim);
+                const std::size_t elem_bytes = shelf::state::qsa_index_elem_bytes(cmp_dt);
+                pooled.resize(static_cast<std::size_t>(kCmpBlocks) * kHeadDim * elem_bytes);
+                const void* psrc = cmp_dt == shelf::state::QsaIndexDType::BF16
+                    ? static_cast<const void*>(state.pooled.data<shelf::bf16_t>())
+                    : static_cast<const void*>(state.pooled.data<std::uint8_t>());
+                (void)hipMemcpy(pooled.data(), psrc, pooled.size(), hipMemcpyDeviceToHost);
+                if (shelf::state::qsa_index_has_scale(cmp_dt)) {
+                    scales.resize(kCmpBlocks);
+                    (void)hipMemcpy(scales.data(), state.pooled_scales.data<std::uint16_t>(),
+                                    scales.size() * sizeof(std::uint16_t), hipMemcpyDeviceToHost);
+                } else {
+                    scales.clear();
+                }
                 partial.resize(kCompress * kHeadDim);
-                (void)hipMemcpy(pooled.data(), state.pooled.data<shelf::bf16_t>(),
-                                pooled.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
                 (void)hipMemcpy(partial.data(), state.partial.data<shelf::bf16_t>(),
                                 partial.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
                 (void)hipMemcpy(&pool_count, state.pool_count.data<std::uint32_t>(),
@@ -480,7 +502,9 @@ int main() {
                 (void)hipMemcpy(&partial_count, state.partial_count.data<std::uint32_t>(),
                                 sizeof(partial_count), hipMemcpyDeviceToHost);
             };
-            std::vector<shelf::bf16_t> a_pooled, a_partial, b_pooled, b_partial;
+            std::vector<std::uint8_t> a_pooled, b_pooled;
+            std::vector<std::uint16_t> a_scales, b_scales;
+            std::vector<shelf::bf16_t> a_partial, b_partial;
             std::uint32_t a_pool_count = 0, a_partial_count = 0;
             std::uint32_t b_pool_count = 0, b_partial_count = 0;
 
@@ -505,27 +529,25 @@ int main() {
                                hipSuccess;
                 launched = launched && hipDeviceSynchronize() == hipSuccess;
                 if (!launched) break;
-                read_cmp(serial_pool.value(), a_pooled, a_partial, a_pool_count,
+                read_cmp(serial_pool.value(), a_pooled, a_scales, a_partial, a_pool_count,
                          a_partial_count);
-                read_cmp(blocks_pool.value(), b_pooled, b_partial, b_pool_count,
+                read_cmp(blocks_pool.value(), b_pooled, b_scales, b_partial, b_pool_count,
                          b_partial_count);
                 chunk_match = chunk_match && a_pool_count == b_pool_count &&
                               a_partial_count == b_partial_count &&
-                              std::memcmp(a_pooled.data(), b_pooled.data(),
-                                          a_pooled.size() * sizeof(shelf::bf16_t)) == 0 &&
+                              a_pooled == b_pooled && a_scales == b_scales &&
                               std::memcmp(a_partial.data(), b_partial.data(),
                                           a_partial.size() * sizeof(shelf::bf16_t)) == 0;
             }
             check(launched, "serial and block key cache launches");
             check(chunk_match, "block cache matches the serial path after every chunk");
 
-            read_cmp(serial_pool.value(), a_pooled, a_partial, a_pool_count, a_partial_count);
-            read_cmp(blocks_pool.value(), b_pooled, b_partial, b_pool_count, b_partial_count);
+            read_cmp(serial_pool.value(), a_pooled, a_scales, a_partial, a_pool_count, a_partial_count);
+            read_cmp(blocks_pool.value(), b_pooled, b_scales, b_partial, b_pool_count, b_partial_count);
             check(a_pool_count == b_pool_count, "block cache produces the same block count");
             check(a_partial_count == b_partial_count, "block cache produces the same partial count");
-            check(std::memcmp(a_pooled.data(), b_pooled.data(),
-                              a_pooled.size() * sizeof(shelf::bf16_t)) == 0,
-                  "block cache reproduces pooled keys");
+            check(a_pooled == b_pooled && a_scales == b_scales,
+                  "block cache reproduces pooled keys and scales");
             check(std::memcmp(a_partial.data(), b_partial.data(),
                               a_partial.size() * sizeof(shelf::bf16_t)) == 0,
                   "block cache reproduces partial keys");
@@ -534,6 +556,200 @@ int main() {
             (void)hipFree(d_cmp_positions);
             (void)hipFree(d_cmp_request);
         }
+    }
+
+    {
+        constexpr std::uint32_t kQSeqs = 2u;
+        constexpr std::uint32_t kQStates = 2u;
+        constexpr std::uint32_t kQBlocks = 64u;
+        constexpr std::uint32_t kQRows = kQBlocks * kCompress;
+        constexpr std::uint32_t kQQueryRows = 16u;
+
+        const auto invalid_layout = shelf::state::QsaKeyStatePoolLayout::make(
+            kQStates, kHeadDim, kCompress, kQBlocks,
+            static_cast<shelf::state::QsaIndexDType>(2u));
+        check(!shelf::state::QsaKeyStatePool::create(arena.value(), kQSeqs, invalid_layout).ok(),
+              "invalid QsaIndexDType enum rejected");
+
+        const auto bf16_layout = shelf::state::QsaKeyStatePoolLayout::make(
+            kQStates, kHeadDim, kCompress, kQBlocks, shelf::state::QsaIndexDType::BF16);
+        const auto int8_layout = shelf::state::QsaKeyStatePoolLayout::make(
+            kQStates, kHeadDim, kCompress, kQBlocks, shelf::state::QsaIndexDType::INT8_SCALED);
+        const auto bf16_bytes = shelf::state::qsa_key_state_pool_bytes(kQSeqs, bf16_layout);
+        const auto int8_bytes = shelf::state::qsa_key_state_pool_bytes(kQSeqs, int8_layout);
+        check(int8_bytes.pooled == bf16_bytes.pooled / 2u && int8_bytes.pooled_scales > 0u &&
+                  bf16_bytes.pooled_scales == 0u,
+              "int8 pooled bytes halved with scales");
+
+        auto p_bf16_chk = shelf::state::QsaKeyStatePool::create(arena.value(), kQSeqs, bf16_layout);
+        auto p_int8_chk = shelf::state::QsaKeyStatePool::create(arena.value(), kQSeqs, int8_layout);
+        check(p_bf16_chk.ok() && p_int8_chk.ok(), "dtype mismatch pools create");
+        if (p_bf16_chk.ok() && p_int8_chk.ok()) {
+            check(!p_int8_chk.value().copy_slot_from(0u, p_bf16_chk.value(), 0u, nullptr).ok(),
+                  "copy_slot_from rejects dtype mismatch");
+        }
+
+        auto q_raw = random_bf16(kQRows * kHeadDim, rng);
+        std::fill_n(q_raw.begin(), kCompress * kHeadDim, shelf::bf16_t{});
+        q_raw[kCompress * kHeadDim].data = 0x7fc0u;
+        q_raw[(kQRows - kCompress) * kHeadDim].data = 0x7f80u;
+        const auto q_queries = random_bf16(kQQueryRows * kIndexHeads * kHeadDim, rng);
+        std::vector<std::uint32_t> q_pos(kQRows);
+        for (std::uint32_t i = 0u; i < kQRows; ++i) q_pos[i] = i;
+        std::vector<std::uint32_t> q_query_slots(kQQueryRows, 0u);
+        shelf::runtime::DeviceRequestDescriptor q_req{};
+        q_req.request_handle.slot = 0u;
+        q_req.row_begin = 0u;
+        q_req.row_count = kQRows;
+        q_req.sequence_length = kQRows;
+
+        void* d_qraw = nullptr;
+        void* d_qq = nullptr;
+        void* d_qpos = nullptr;
+        void* d_qslots = nullptr;
+        void* d_qreq = nullptr;
+        void* d_scores_cmp = nullptr;
+        check(hipMalloc(&d_qraw, q_raw.size() * sizeof(shelf::bf16_t)) == hipSuccess, "qtest malloc raw");
+        check(hipMalloc(&d_qq, q_queries.size() * sizeof(shelf::bf16_t)) == hipSuccess, "qtest malloc q");
+        check(hipMalloc(&d_qpos, q_pos.size() * sizeof(std::uint32_t)) == hipSuccess, "qtest malloc pos");
+        check(hipMalloc(&d_qslots, q_query_slots.size() * sizeof(std::uint32_t)) == hipSuccess, "qtest malloc slots");
+        check(hipMalloc(&d_qreq, sizeof(q_req)) == hipSuccess, "qtest malloc req");
+        check(hipMalloc(&d_scores_cmp, kQQueryRows * kQBlocks * sizeof(float)) == hipSuccess, "qtest malloc scores");
+        (void)hipMemcpy(d_qraw, q_raw.data(), q_raw.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_qq, q_queries.data(), q_queries.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_qpos, q_pos.data(), q_pos.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_qslots, q_query_slots.data(), q_query_slots.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_qreq, &q_req, sizeof(q_req), hipMemcpyHostToDevice);
+
+        auto run_score_for_dtype = [&](shelf::state::QsaIndexDType dt,
+                                       std::vector<float>& out_scores) -> bool {
+            const auto layout = shelf::state::QsaKeyStatePoolLayout::make(
+                kQStates, kHeadDim, kCompress, kQBlocks, dt);
+            auto pr = shelf::state::QsaKeyStatePool::create(arena.value(), kQSeqs, layout);
+            if (!pr.ok()) return false;
+            auto p = pr.release();
+            if (!p.initialize(0u, nullptr).ok() || !p.initialize(1u, nullptr).ok()) return false;
+            const auto bv = p.device_view();
+            shelf::kernel::QsaKeyCacheBatchArgs ka{};
+            ka.raw_keys = static_cast<const shelf::bf16_t*>(d_qraw);
+            ka.norm_weight = static_cast<const shelf::bf16_t*>(d_weight);
+            ka.positions = static_cast<const std::uint32_t*>(d_qpos);
+            ka.requests = static_cast<const shelf::runtime::DeviceRequestDescriptor*>(d_qreq);
+            ka.pooled_base = bv.pooled_base;
+            ka.pooled_scales_base = bv.pooled_scales_base;
+            ka.partial_base = bv.partial_base;
+            ka.pool_count_base = bv.pool_count_base;
+            ka.partial_count_base = bv.partial_count_base;
+            ka.num_requests = 1u;
+            ka.actual_rows = kQRows;
+            ka.max_sequences = bv.max_sequences;
+            ka.state_index = 1u;
+            ka.max_blocks = bv.max_blocks;
+            ka.head_dim = bv.head_dim;
+            ka.compress_ratio = bv.compress_ratio;
+            ka.rotary_dim = 64u;
+            ka.raw_row_stride = kHeadDim;
+            ka.pooled_slot_stride = bv.pooled_slot_stride;
+            ka.pooled_layer_stride = bv.pooled_layer_stride;
+            ka.pooled_scale_slot_stride = bv.scale_slot_stride();
+            ka.pooled_scale_layer_stride = bv.scale_layer_stride();
+            ka.partial_slot_stride = bv.partial_slot_stride;
+            ka.partial_layer_stride = bv.partial_layer_stride;
+            ka.count_slot_stride = bv.count_slot_stride;
+            ka.count_layer_stride = bv.count_layer_stride;
+            ka.index_dtype = static_cast<std::uint32_t>(bv.index_dtype);
+            ka.theta = 10000000.0f;
+            ka.position_scale = 1.0f;
+            if (shelf::kernel::launch_qsa_key_cache_blocks(ka, nullptr) != hipSuccess) return false;
+            if (dt == shelf::state::QsaIndexDType::INT8_SCALED) {
+                const auto layer = p.qsa_state(0u, ka.state_index);
+                for (const auto block : {0u, 1u, kQBlocks - 1u}) {
+                    std::vector<std::uint8_t> codes(kHeadDim);
+                    std::uint16_t scale = 0u;
+                    if (hipMemcpy(codes.data(), layer.pooled.data<std::uint8_t>() + block * kHeadDim,
+                                  codes.size(), hipMemcpyDeviceToHost) != hipSuccess ||
+                        hipMemcpy(&scale, layer.pooled_scales.data<std::uint16_t>() + block,
+                                  sizeof(scale), hipMemcpyDeviceToHost) != hipSuccess) return false;
+                    check(scale == 0x3c00u && std::all_of(codes.begin(), codes.end(),
+                          [](auto code) { return code == 0u; }), "zero and nonfinite pooled blocks");
+                }
+            }
+
+            auto adapter = shelf::state::wrap_qsa_state_pool(p);
+            std::vector<std::byte> ckpt(adapter->spec().bytes_per_sequence_slot);
+            if (!adapter->capture_checkpoint(0u, ckpt.data(), nullptr).ok()) return false;
+            if (!adapter->restore_checkpoint(1u, ckpt.data(), nullptr).ok()) return false;
+
+            shelf::kernel::QsaScoreArgs sa{};
+            sa.q = static_cast<const shelf::bf16_t*>(d_qq);
+            sa.pooled_base = bv.pooled_base;
+            sa.pooled_scales_base = bv.pooled_scales_base;
+            sa.scores = static_cast<float*>(d_scores_cmp);
+            sa.row_sequence_slots = static_cast<const std::uint32_t*>(d_qslots);
+            sa.rows = kQQueryRows;
+            sa.row_begin = 0u;
+            sa.block_begin = 0u;
+            sa.blocks = kQBlocks;
+            sa.block_tile = 64u;
+            sa.score_row_stride = kQBlocks;
+            sa.n_heads = kIndexHeads;
+            sa.head_dim = kHeadDim;
+            sa.compress_ratio = kCompress;
+            sa.state_index = 1u;
+            sa.max_sequences = bv.max_sequences;
+            sa.q_row_stride = kIndexHeads * kHeadDim;
+            sa.pooled_slot_stride = bv.pooled_slot_stride;
+            sa.pooled_layer_stride = bv.pooled_layer_stride;
+            sa.pooled_scale_slot_stride = bv.scale_slot_stride();
+            sa.pooled_scale_layer_stride = bv.scale_layer_stride();
+            sa.index_dtype = static_cast<std::uint32_t>(bv.index_dtype);
+            sa.scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+            if (shelf::kernel::launch_qsa_score_wmma(sa, nullptr) != hipSuccess) return false;
+            if (hipDeviceSynchronize() != hipSuccess) return false;
+
+            out_scores.resize(kQQueryRows * kQBlocks);
+            (void)hipMemcpy(out_scores.data(), d_scores_cmp, out_scores.size() * sizeof(float), hipMemcpyDeviceToHost);
+
+            std::vector<std::uint32_t> slot1(kQQueryRows, 1u);
+            (void)hipMemcpy(d_qslots, slot1.data(), slot1.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice);
+            if (shelf::kernel::launch_qsa_score_wmma(sa, nullptr) != hipSuccess) return false;
+            if (hipDeviceSynchronize() != hipSuccess) return false;
+            std::vector<float> restored_scores(kQQueryRows * kQBlocks);
+            (void)hipMemcpy(restored_scores.data(), d_scores_cmp, restored_scores.size() * sizeof(float), hipMemcpyDeviceToHost);
+            (void)hipMemcpy(d_qslots, q_query_slots.data(), q_query_slots.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice);
+            return restored_scores == out_scores;
+        };
+
+        std::vector<float> ref_scores, int8_scores;
+        check(run_score_for_dtype(shelf::state::QsaIndexDType::BF16, ref_scores),
+              "qtest bf16 reference score & checkpoint");
+        check(run_score_for_dtype(shelf::state::QsaIndexDType::INT8_SCALED, int8_scores),
+              "qtest int8 score & checkpoint");
+        double sum_ref = 0.0, sum_q = 0.0;
+        for (std::size_t i = 0u; i < ref_scores.size(); ++i) {
+            sum_ref += ref_scores[i];
+            sum_q += int8_scores[i];
+        }
+        const double mean_ref = sum_ref / static_cast<double>(ref_scores.size());
+        const double mean_q = sum_q / static_cast<double>(int8_scores.size());
+        double cov = 0.0, vref = 0.0, vq = 0.0;
+        for (std::size_t i = 0u; i < ref_scores.size(); ++i) {
+            const double a = ref_scores[i] - mean_ref;
+            const double b = int8_scores[i] - mean_q;
+            cov += a * b;
+            vref += a * a;
+            vq += b * b;
+        }
+        const double corr = cov / std::sqrt(vref * vq);
+        std::fprintf(stderr, "qtest int8 pearson=%.6f\n", corr);
+        check(corr >= 0.999, "qtest int8 score correlation >= 0.999");
+
+        (void)hipFree(d_qraw);
+        (void)hipFree(d_qq);
+        (void)hipFree(d_qpos);
+        (void)hipFree(d_qslots);
+        (void)hipFree(d_qreq);
+        (void)hipFree(d_scores_cmp);
     }
 
 

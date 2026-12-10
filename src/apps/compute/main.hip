@@ -1,3 +1,4 @@
+#include <shelf/inference/state/qsa_state_pool.h>
 #include "arena_budget.h"
 #include "compute_cli.h"
 #include "serve_host_memory.h"
@@ -26,6 +27,11 @@ int run_inkling2_compute(int argc, char** argv);
 }
 
 int main(int argc, char** argv) {
+    const auto qsa_dtype = shelf::state::resolve_qsa_index_dtype();
+    if (!qsa_dtype.ok()) {
+        std::fprintf(stderr, "%s\n", qsa_dtype.status().message().c_str());
+        return 2;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "hy4") return shelf::hy4::compute(argc-1,argv+1);
     if (argc > 1 && std::string_view(argv[1]) == "inkling2") return shelf::app::run_inkling2_compute(argc-1, argv+1);
     shelf::app::ComputeOptions opt;

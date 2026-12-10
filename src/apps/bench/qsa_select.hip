@@ -1,7 +1,9 @@
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/types.h>
+#include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/kernels/optimized/qsa.h>
 
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -136,6 +138,15 @@ int run_qsa_select(int argc, char** argv) {
     constexpr uint32_t kHeadDim = shelf::kernel::kQsaHeadDim;
     constexpr uint32_t kHeads = 4u;
     constexpr uint32_t kWindow = shelf::kernel::kQsaScoreBlockTile;
+    const auto index_dtype_res = shelf::state::resolve_qsa_index_dtype();
+    if (!index_dtype_res.ok()) {
+        std::fprintf(stderr, "%s\n", index_dtype_res.status().message().c_str());
+        shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
+        return 2;
+    }
+    const shelf::state::QsaIndexDType index_dtype = index_dtype_res.value();
+    const uint32_t index_elem_bytes = shelf::state::qsa_index_elem_bytes(index_dtype);
+    const bool index_has_scale = shelf::state::qsa_index_has_scale(index_dtype);
     uint32_t half = shelf::kernel::kQsaSelectChunk;
     while (half < o.top_k) half <<= 1u;
     const uint32_t state_count = half * 2u;
@@ -144,6 +155,7 @@ int run_qsa_select(int argc, char** argv) {
     for (uint32_t blocks : o.blocks) {
         shelf::bf16_t* q = nullptr;
         shelf::bf16_t* pooled = nullptr;
+        uint16_t* pooled_scales = nullptr;
         uint32_t* slots = nullptr;
         uint32_t* positions = nullptr;
         float* scores = nullptr;
@@ -154,6 +166,7 @@ int run_qsa_select(int argc, char** argv) {
         auto free_buffers = [&]() {
             release(q);
             release(pooled);
+            release(pooled_scales);
             release(slots);
             release(positions);
             release(scores);
@@ -180,7 +193,10 @@ int run_qsa_select(int argc, char** argv) {
                 o.legacy_merge == 0u && single_pass_row_tile >= 1u;
             const size_t score_alloc_floats = static_cast<size_t>(rows) * single_pass_stride;
             bool ok = hipMalloc(&q, (size_t)rows * kHeads * kHeadDim * sizeof(shelf::bf16_t)) == hipSuccess;
-            ok = ok && hipMalloc(&pooled, (size_t)2u * blocks * kHeadDim * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&pooled, (size_t)2u * blocks * kHeadDim * index_elem_bytes) == hipSuccess;
+            if (index_has_scale) {
+                ok = ok && hipMalloc(&pooled_scales, (size_t)2u * blocks * sizeof(uint16_t)) == hipSuccess;
+            }
             ok = ok && hipMalloc(&slots, (size_t)rows * sizeof(uint32_t)) == hipSuccess;
             ok = ok && hipMalloc(&positions, (size_t)rows * sizeof(uint32_t)) == hipSuccess;
             ok = ok && hipMalloc(&scores, (size_t)score_alloc_floats * sizeof(float)) == hipSuccess;
@@ -194,7 +210,6 @@ int run_qsa_select(int argc, char** argv) {
             }
             {
                 std::vector<shelf::bf16_t> hq((size_t)rows * kHeads * kHeadDim);
-                std::vector<shelf::bf16_t> hp((size_t)2u * blocks * kHeadDim);
                 std::vector<uint32_t> hs(rows, 0u);
                 std::vector<uint32_t> hpos(rows, blocks * o.compress - 1u);
                 uint64_t seed = 0x9E3779B97F4A7C15ull;
@@ -202,12 +217,26 @@ int run_qsa_select(int argc, char** argv) {
                     seed = h64(seed);
                     value.data = shelf::f32_to_bf16_rne(((int32_t)(seed % 2001u) - 1000) / 1000.0f);
                 }
-                for (auto& value : hp) {
-                    seed = h64(seed);
-                    value.data = shelf::f32_to_bf16_rne(((int32_t)(seed % 2001u) - 1000) / 1000.0f);
-                }
                 ok = hipMemcpy(q, hq.data(), hq.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess;
-                ok = ok && hipMemcpy(pooled, hp.data(), hp.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess;
+                if (index_dtype == shelf::state::QsaIndexDType::BF16) {
+                    std::vector<shelf::bf16_t> hp((size_t)2u * blocks * kHeadDim);
+                    for (auto& value : hp) {
+                        seed = h64(seed);
+                        value.data = shelf::f32_to_bf16_rne(((int32_t)(seed % 2001u) - 1000) / 1000.0f);
+                    }
+                    ok = ok && hipMemcpy(pooled, hp.data(), hp.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess;
+                } else {
+                    std::vector<uint8_t> hp((size_t)2u * blocks * kHeadDim);
+                    for (auto& value : hp) {
+                        seed = h64(seed);
+                        const int8_t qv = static_cast<int8_t>(static_cast<int32_t>(seed % 255u) - 127);
+                        value = static_cast<uint8_t>(qv);
+                    }
+                    ok = ok && hipMemcpy(pooled, hp.data(), hp.size(), hipMemcpyHostToDevice) == hipSuccess;
+                    const uint16_t one = __half_as_ushort(__float2half(1.0f / 127.0f));
+                    std::vector<uint16_t> hsc((size_t)2u * blocks, one);
+                    ok = ok && hipMemcpy(pooled_scales, hsc.data(), hsc.size() * sizeof(uint16_t), hipMemcpyHostToDevice) == hipSuccess;
+                }
                 ok = ok && hipMemcpy(slots, hs.data(), hs.size() * sizeof(uint32_t), hipMemcpyHostToDevice) == hipSuccess;
                 ok = ok && hipMemcpy(positions, hpos.data(), hpos.size() * sizeof(uint32_t), hipMemcpyHostToDevice) == hipSuccess;
                 if (!ok) {
@@ -232,6 +261,7 @@ int run_qsa_select(int argc, char** argv) {
                             shelf::kernel::QsaScoreArgs sa{};
                             sa.q = q + static_cast<size_t>(rc) * kHeads * kHeadDim;
                             sa.pooled_base = pooled;
+                            sa.pooled_scales_base = pooled_scales;
                             sa.scores = scores + static_cast<size_t>(rc) * single_pass_stride;
                             sa.row_sequence_slots = slots + rc;
                             sa.rows = rc_rows;
@@ -248,6 +278,9 @@ int run_qsa_select(int argc, char** argv) {
                             sa.q_row_stride = kHeads * kHeadDim;
                             sa.pooled_slot_stride = (uint64_t)2u * blocks * kHeadDim;
                             sa.pooled_layer_stride = (uint64_t)blocks * kHeadDim;
+                            sa.pooled_scale_slot_stride = (uint64_t)2u * blocks;
+                            sa.pooled_scale_layer_stride = (uint64_t)blocks;
+                            sa.index_dtype = static_cast<uint32_t>(index_dtype);
                             sa.scale = scale;
                             if (shelf::kernel::launch_qsa_score_wmma(sa, stream) != hipSuccess) return false;
                         } else {
@@ -281,6 +314,7 @@ int run_qsa_select(int argc, char** argv) {
                         shelf::kernel::QsaScoreArgs sa{};
                         sa.q = q;
                         sa.pooled_base = pooled;
+                        sa.pooled_scales_base = pooled_scales;
                         sa.scores = scores + bt;
                         sa.row_sequence_slots = slots;
                         sa.rows = rows;
@@ -297,6 +331,9 @@ int run_qsa_select(int argc, char** argv) {
                         sa.q_row_stride = kHeads * kHeadDim;
                         sa.pooled_slot_stride = (uint64_t)2u * blocks * kHeadDim;
                         sa.pooled_layer_stride = (uint64_t)blocks * kHeadDim;
+                        sa.pooled_scale_slot_stride = (uint64_t)2u * blocks;
+                        sa.pooled_scale_layer_stride = (uint64_t)blocks;
+                        sa.index_dtype = static_cast<uint32_t>(index_dtype);
                         sa.scale = scale;
                         if (shelf::kernel::launch_qsa_score_wmma(sa, stream) != hipSuccess) return false;
                     } else {

@@ -178,14 +178,27 @@ void run_reference_unfused(
 
 void read_qsa_slot(
     shelf::state::QsaKeyStatePool& pool, uint32_t slot,
-    std::vector<shelf::bf16_t>& pooled, std::vector<shelf::bf16_t>& partial,
+    std::vector<uint8_t>& pooled, std::vector<uint16_t>& scales,
+    std::vector<shelf::bf16_t>& partial,
     uint32_t& pool_count, uint32_t& partial_count) {
     auto state = pool.qsa_state(slot, 0u);
-    pooled.resize(kBlocks * kIndexDim);
-    partial.resize(kCompress * kIndexDim);
-    check(hipMemcpy(pooled.data(), state.pooled.data<shelf::bf16_t>(),
-                    pooled.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess,
+    const auto dtype = pool.layout().index_dtype;
+    const size_t elem_bytes = shelf::state::qsa_index_elem_bytes(dtype);
+    pooled.resize(static_cast<size_t>(kBlocks) * kIndexDim * elem_bytes);
+    const void* pooled_src = dtype == shelf::state::QsaIndexDType::BF16
+                                 ? static_cast<const void*>(state.pooled.data<shelf::bf16_t>())
+                                 : static_cast<const void*>(state.pooled.data<uint8_t>());
+    check(hipMemcpy(pooled.data(), pooled_src, pooled.size(), hipMemcpyDeviceToHost) == hipSuccess,
           "d2h pooled");
+    if (shelf::state::qsa_index_has_scale(dtype)) {
+        scales.resize(kBlocks);
+        check(hipMemcpy(scales.data(), state.pooled_scales.data<uint16_t>(),
+                        scales.size() * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess,
+              "d2h pooled_scales");
+    } else {
+        scales.clear();
+    }
+    partial.resize(kCompress * kIndexDim);
     check(hipMemcpy(partial.data(), state.partial.data<shelf::bf16_t>(),
                     partial.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess,
           "d2h partial");
@@ -200,12 +213,14 @@ void read_qsa_slot(
 void compare_qsa_slots(
     shelf::state::QsaKeyStatePool& pool, uint32_t fused_slot, uint32_t ref_slot,
     const char* label) {
-    std::vector<shelf::bf16_t> fp, fpart, rp, rpart;
+    std::vector<uint8_t> fp, rp;
+    std::vector<uint16_t> fs, rs;
+    std::vector<shelf::bf16_t> fpart, rpart;
     uint32_t fpc = 0u, fqc = 0u, rpc = 0u, rqc = 0u;
-    read_qsa_slot(pool, fused_slot, fp, fpart, fpc, fqc);
-    read_qsa_slot(pool, ref_slot, rp, rpart, rpc, rqc);
+    read_qsa_slot(pool, fused_slot, fp, fs, fpart, fpc, fqc);
+    read_qsa_slot(pool, ref_slot, rp, rs, rpart, rpc, rqc);
     check(fpc == rpc && fqc == rqc, label);
-    check(std::memcmp(fp.data(), rp.data(), fp.size() * sizeof(shelf::bf16_t)) == 0, label);
+    check(fp == rp && fs == rs, label);
     check(std::memcmp(fpart.data(), rpart.data(), fpart.size() * sizeof(shelf::bf16_t)) == 0, label);
 }
 
@@ -607,32 +622,37 @@ int main() {
                           shelf::state::SpecStatePools{&pool, nullptr}, slot, history, 0u,
                           stream).ok(),
                       "restore spec state");
+                const auto pv = pool.device_view();
                 shelf::kernel::QsaKeyCacheBatchArgs rargs{};
                 rargs.norm_weight = d_k_norm;
                 rargs.raw_keys = history.qsa.key_journal;
                 rargs.positions = d_pos;
                 rargs.raw_row_map = d_row_map;
-                rargs.pooled_base = pool.device_view().pooled_base;
-                rargs.partial_base = pool.device_view().partial_base;
-                rargs.pool_count_base = pool.device_view().pool_count_base;
-                rargs.partial_count_base = pool.device_view().partial_count_base;
+                rargs.pooled_base = pv.pooled_base;
+                rargs.pooled_scales_base = pv.pooled_scales_base;
+                rargs.partial_base = pv.partial_base;
+                rargs.pool_count_base = pv.pool_count_base;
+                rargs.partial_count_base = pv.partial_count_base;
                 rargs.num_requests = 1u;
                 rargs.actual_rows = replay_rows;
                 rargs.replay_slot = slot;
                 rargs.replay_rows = replay_rows;
-                rargs.max_sequences = pool.device_view().max_sequences;
+                rargs.max_sequences = pv.max_sequences;
                 rargs.state_index = 0u;
-                rargs.max_blocks = pool.device_view().max_blocks;
-                rargs.head_dim = pool.device_view().head_dim;
-                rargs.compress_ratio = pool.device_view().compress_ratio;
+                rargs.max_blocks = pv.max_blocks;
+                rargs.head_dim = pv.head_dim;
+                rargs.compress_ratio = pv.compress_ratio;
                 rargs.rotary_dim = kRotary;
                 rargs.raw_row_stride = kIndexDim;
-                rargs.pooled_slot_stride = pool.device_view().pooled_slot_stride;
-                rargs.pooled_layer_stride = pool.device_view().pooled_layer_stride;
-                rargs.partial_slot_stride = pool.device_view().partial_slot_stride;
-                rargs.partial_layer_stride = pool.device_view().partial_layer_stride;
-                rargs.count_slot_stride = pool.device_view().count_slot_stride;
-                rargs.count_layer_stride = pool.device_view().count_layer_stride;
+                rargs.pooled_slot_stride = pv.pooled_slot_stride;
+                rargs.pooled_layer_stride = pv.pooled_layer_stride;
+                rargs.pooled_scale_slot_stride = pv.scale_slot_stride();
+                rargs.pooled_scale_layer_stride = pv.scale_layer_stride();
+                rargs.partial_slot_stride = pv.partial_slot_stride;
+                rargs.partial_layer_stride = pv.partial_layer_stride;
+                rargs.count_slot_stride = pv.count_slot_stride;
+                rargs.count_layer_stride = pv.count_layer_stride;
+                rargs.index_dtype = static_cast<uint32_t>(pv.index_dtype);
                 rargs.theta = 10000000.0f;
                 rargs.position_scale = 1.0f;
                 check(shelf::kernel::launch_qsa_key_cache_batch(rargs, stream) == hipSuccess,

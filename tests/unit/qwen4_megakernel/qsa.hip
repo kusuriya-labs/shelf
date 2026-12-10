@@ -30,7 +30,7 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
 
     auto run_long = [&](bool enable_mega, std::vector<float>& logits_e2e,
                         std::vector<float>& logits_1m,
-                        std::vector<uint16_t>& block_525_1m,
+                        std::vector<float>& block_525_1m,
                         std::vector<uint32_t>& mask_1m) {
         setenv("SHELF_QWEN4_35B_MEGAKERNEL", enable_mega ? "1" : "0", 1);
         auto run_arena_res = shelf::gpu::GpuArena::create(0, 1280ull * 1024ull * 1024ull);
@@ -390,14 +390,43 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
 
                     const auto& qsa_view = ex.host_model_state.qsa;
                     block_525_1m.resize(10u * 128u);
-                    for (uint32_t l = 0u; l < 10u; ++l) {
-                        const shelf::bf16_t* src = qsa_view.pooled_base +
-                            static_cast<size_t>(seq1m_slot) * qsa_view.pooled_slot_stride +
-                            static_cast<size_t>(l) * qsa_view.pooled_layer_stride +
-                            static_cast<size_t>(525u) * 128u;
-                        check(hipMemcpy(block_525_1m.data() + static_cast<size_t>(l) * 128u, src,
-                                        128u * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess,
-                              "copy 1M pooled block 525");
+                    if (qsa_view.index_dtype == shelf::state::QsaIndexDType::BF16) {
+                        std::vector<uint16_t> raw_bf16(128u);
+                        for (uint32_t l = 0u; l < 10u; ++l) {
+                            const shelf::bf16_t* src = qsa_view.pooled_base +
+                                static_cast<size_t>(seq1m_slot) * qsa_view.pooled_slot_stride +
+                                static_cast<size_t>(l) * qsa_view.pooled_layer_stride +
+                                static_cast<size_t>(525u) * 128u;
+                            check(hipMemcpy(raw_bf16.data(), src,
+                                            128u * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess,
+                                  "copy 1M pooled block 525");
+                            for (size_t d = 0u; d < 128u; ++d) {
+                                block_525_1m[static_cast<size_t>(l) * 128u + d] =
+                                    __bfloat162float(__ushort_as_bfloat16(raw_bf16[d]));
+                            }
+                        }
+                    } else {
+                        std::vector<int8_t> raw_i8(128u);
+                        for (uint32_t l = 0u; l < 10u; ++l) {
+                            const uint8_t* src = reinterpret_cast<const uint8_t*>(qsa_view.pooled_base) +
+                                static_cast<size_t>(seq1m_slot) * qsa_view.pooled_slot_stride +
+                                static_cast<size_t>(l) * qsa_view.pooled_layer_stride +
+                                static_cast<size_t>(525u) * 128u;
+                            const uint16_t* sc_src = qsa_view.pooled_scales_base +
+                                static_cast<size_t>(seq1m_slot) * qsa_view.scale_slot_stride() +
+                                static_cast<size_t>(l) * qsa_view.scale_layer_stride() +
+                                525u;
+                            uint16_t raw_sc = 0u;
+                            check(hipMemcpy(raw_i8.data(), src, 128u, hipMemcpyDeviceToHost) == hipSuccess &&
+                                  hipMemcpy(&raw_sc, sc_src, sizeof(uint16_t),
+                                            hipMemcpyDeviceToHost) == hipSuccess,
+                                  "copy 1M pooled block 525 int8");
+                            const float sf = __half2float(__ushort_as_half(raw_sc));
+                            for (size_t d = 0u; d < 128u; ++d) {
+                                block_525_1m[static_cast<size_t>(l) * 128u + d] =
+                                    static_cast<float>(raw_i8[d]) * sf;
+                            }
+                        }
                     }
                 }
             }
@@ -409,7 +438,7 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
     };
 
     std::vector<float> ref_e2e, mega_e2e, ref_1m, mega_1m;
-    std::vector<uint16_t> ref_pooled, mega_pooled;
+    std::vector<float> ref_pooled, mega_pooled;
     std::vector<uint32_t> ref_mask, mega_mask;
     run_long(false, ref_e2e, ref_1m, ref_pooled, ref_mask);
     run_long(true, mega_e2e, mega_1m, mega_pooled, mega_mask);
@@ -456,8 +485,8 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
     if (ref_pooled.size() == mega_pooled.size() && !ref_pooled.empty()) {
         double max_p = 0.0, pdot = 0.0, pna = 0.0, pnb = 0.0;
         for (size_t i = 0u; i < ref_pooled.size(); ++i) {
-            const float a = __bfloat162float(__ushort_as_bfloat16(ref_pooled[i]));
-            const float b = __bfloat162float(__ushort_as_bfloat16(mega_pooled[i]));
+            const float a = ref_pooled[i];
+            const float b = mega_pooled[i];
             max_p = std::max(max_p, std::abs(double(a) - double(b)));
             pdot += double(a) * double(b);
             pna += double(a) * double(a);

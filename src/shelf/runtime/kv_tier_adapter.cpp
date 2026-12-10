@@ -192,7 +192,8 @@ uint64_t compute_kv_tier_state_tag(
         }
         if (bindings->qsa) {
             const auto& q = bindings->qsa->layout();
-            for (auto v : {q.num_qsa_states, q.head_dim, q.compress_ratio, q.max_blocks}) h = fnv1a_mix(h, v);
+            for (auto v : {q.num_qsa_states, q.head_dim, q.compress_ratio, q.max_blocks,
+                           static_cast<uint32_t>(q.index_dtype)}) h = fnv1a_mix(h, v);
         }
         if (bindings->ple) {
             const auto& p = bindings->ple->layout();

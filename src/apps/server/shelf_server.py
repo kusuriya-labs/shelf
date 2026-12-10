@@ -957,6 +957,9 @@ def parse_args(argv=None):
             opts.dfly_adaptive = True
         else:
             parser.error("SHELF_HY4_DFLY_ADAPTIVE must be 0 or 1")
+    env_qsa_index = os.environ.get("SHELF_QSA_INDEX_DTYPE")
+    if env_qsa_index not in (None, "int8", "bf16"):
+        parser.error("SHELF_QSA_INDEX_DTYPE must be int8 or bf16")
     return opts
 
 

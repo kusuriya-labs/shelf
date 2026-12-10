@@ -1983,6 +1983,10 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
 
     args.gdn_state = ctx.model_state.gdn;
     args.qsa_state = ctx.model_state.qsa;
+    if (state::qsa_index_has_scale(args.qsa_state.index_dtype) &&
+        args.qsa_state.pooled_scales_base == nullptr) {
+        return miss("missing qsa pooled scales");
+    }
     args.ple_conv_state_base = ctx.model_state.ple_conv.base;
     args.ple_conv_max_sequences = ctx.model_state.ple_conv.max_sequences;
     args.ple_conv_slot_stride = ctx.model_state.ple_conv.slot_stride;

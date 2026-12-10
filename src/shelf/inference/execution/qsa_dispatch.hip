@@ -59,6 +59,10 @@ const ::shelf::runtime::StateBinding* find_state_binding(const Program& program,
 }
 
 bool qsa_view_ready(const ::shelf::state::QsaKeyStatePoolDeviceView& view) {
+    if (::shelf::state::qsa_index_has_scale(view.index_dtype) &&
+        view.pooled_scales_base == nullptr) {
+        return false;
+    }
     return view.pooled_base != nullptr && view.partial_base != nullptr &&
            view.pool_count_base != nullptr && view.partial_count_base != nullptr &&
            view.max_sequences != 0u && view.max_blocks != 0u &&
@@ -93,6 +97,7 @@ static Result<OptimizedLaunchResult> launch_key_cache(
     ::shelf::kernel::QsaKeyCacheBatchArgs args;
     args.norm_weight = static_cast<const ::shelf::bf16_t*>(weight.device_ptr);
     args.pooled_base = view.pooled_base;
+    args.pooled_scales_base = view.pooled_scales_base;
     args.partial_base = view.partial_base;
     args.pool_count_base = view.pool_count_base;
     args.partial_count_base = view.partial_count_base;
@@ -112,10 +117,13 @@ static Result<OptimizedLaunchResult> launch_key_cache(
     args.rotary_dim = b.rotary_dim;
     args.pooled_slot_stride = view.pooled_slot_stride;
     args.pooled_layer_stride = view.pooled_layer_stride;
+    args.pooled_scale_slot_stride = view.scale_slot_stride();
+    args.pooled_scale_layer_stride = view.scale_layer_stride();
     args.partial_slot_stride = view.partial_slot_stride;
     args.partial_layer_stride = view.partial_layer_stride;
     args.count_slot_stride = view.count_slot_stride;
     args.count_layer_stride = view.count_layer_stride;
+    args.index_dtype = static_cast<uint32_t>(view.index_dtype);
     args.theta = b.scalar_a;
     args.position_scale = b.scalar_b;
     args.inv_freq = ctx.rope_inv_freq;
@@ -371,6 +379,7 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
     ::shelf::kernel::QsaSelectBatchArgs args;
     args.q = static_cast<const ::shelf::bf16_t*>(q.value().ptr);
     args.pooled_base = view.pooled_base;
+    args.pooled_scales_base = view.pooled_scales_base;
     args.block_mask = static_cast<uint8_t*>(mask.value().ptr);
     args.row_sequence_slots = ctx.row_sequence_slots;
     args.positions = ctx.row_positions;
@@ -388,6 +397,9 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
     args.mask_row_bytes = mask.value().row_stride;
     args.pooled_slot_stride = view.pooled_slot_stride;
     args.pooled_layer_stride = view.pooled_layer_stride;
+    args.pooled_scale_slot_stride = view.scale_slot_stride();
+    args.pooled_scale_layer_stride = view.scale_layer_stride();
+    args.index_dtype = static_cast<uint32_t>(view.index_dtype);
     args.scale = b.scalar_a;
     // The tiled path scores and selects per staged request slice, so it needs the staged
     // descriptors to cover every actual row. A padded tail has no slice, and its stale
@@ -556,6 +568,7 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
                         ::shelf::kernel::QsaScoreBatchedArgs ba{};
                         ba.q = args.q;
                         ba.pooled_base = args.pooled_base;
+                        ba.pooled_scales_base = args.pooled_scales_base;
                         ba.scores = ctx.qsa_scores;
                         ba.row_sequence_slots = args.row_sequence_slots;
                         ba.requests = reqs;
@@ -577,6 +590,9 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
                         ba.q_row_stride = args.q_row_stride;
                         ba.pooled_slot_stride = args.pooled_slot_stride;
                         ba.pooled_layer_stride = args.pooled_layer_stride;
+                        ba.pooled_scale_slot_stride = args.pooled_scale_slot_stride;
+                        ba.pooled_scale_layer_stride = args.pooled_scale_layer_stride;
+                        ba.index_dtype = args.index_dtype;
                         ba.scale = args.scale;
                         const hipError_t error =
                             ::shelf::kernel::launch_qsa_score_wmma_batched(ba, stream);
@@ -643,6 +659,7 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
                         ::shelf::kernel::QsaScoreBatchedArgs ba{};
                         ba.q = args.q;
                         ba.pooled_base = args.pooled_base;
+                        ba.pooled_scales_base = args.pooled_scales_base;
                         ba.scores = ctx.qsa_scores;
                         ba.row_sequence_slots = args.row_sequence_slots;
                         ba.requests = reqs;
@@ -664,6 +681,9 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
                         ba.q_row_stride = args.q_row_stride;
                         ba.pooled_slot_stride = args.pooled_slot_stride;
                         ba.pooled_layer_stride = args.pooled_layer_stride;
+                        ba.pooled_scale_slot_stride = args.pooled_scale_slot_stride;
+                        ba.pooled_scale_layer_stride = args.pooled_scale_layer_stride;
+                        ba.index_dtype = args.index_dtype;
                         ba.scale = args.scale;
                         const hipError_t error =
                             ::shelf::kernel::launch_qsa_score_wmma_batched(ba, stream);

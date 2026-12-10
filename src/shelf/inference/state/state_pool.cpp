@@ -23,7 +23,15 @@ std::size_t qsa_pooled_row_bytes(const QsaKeyStatePoolDeviceView& view,
                                  std::uint32_t boundary) noexcept {
     if (view.compress_ratio == 0u) return 0u;
     const std::uint32_t blocks = std::min(view.max_blocks, boundary / view.compress_ratio);
-    return static_cast<std::size_t>(blocks) * view.head_dim * sizeof(bf16_t);
+    return static_cast<std::size_t>(blocks) * view.head_dim *
+           qsa_index_elem_bytes(view.index_dtype);
+}
+
+std::size_t qsa_pooled_scale_row_bytes(const QsaKeyStatePoolDeviceView& view,
+                                       std::uint32_t boundary) noexcept {
+    if (view.compress_ratio == 0u || !qsa_index_has_scale(view.index_dtype)) return 0u;
+    const std::uint32_t blocks = std::min(view.max_blocks, boundary / view.compress_ratio);
+    return static_cast<std::size_t>(blocks) * sizeof(std::uint16_t);
 }
 
 hipError_t copy_qsa_rows(void* dst,
@@ -34,7 +42,22 @@ hipError_t copy_qsa_rows(void* dst,
                          hipStream_t stream) {
     const std::size_t width = qsa_pooled_row_bytes(view, boundary);
     if (width == 0u) return hipSuccess;
-    const std::size_t pitch = static_cast<std::size_t>(view.pooled_layer_stride) * sizeof(bf16_t);
+    const std::size_t pitch =
+        static_cast<std::size_t>(view.pooled_layer_stride) *
+        qsa_index_elem_bytes(view.index_dtype);
+    return hipMemcpy2DAsync(dst, pitch, src, pitch, width, view.num_qsa_states, kind, stream);
+}
+
+hipError_t copy_qsa_scale_rows(void* dst,
+                               const void* src,
+                               const QsaKeyStatePoolDeviceView& view,
+                               std::uint32_t boundary,
+                               hipMemcpyKind kind,
+                               hipStream_t stream) {
+    const std::size_t width = qsa_pooled_scale_row_bytes(view, boundary);
+    if (width == 0u) return hipSuccess;
+    const std::size_t pitch =
+        static_cast<std::size_t>(view.scale_layer_stride()) * sizeof(std::uint16_t);
     return hipMemcpy2DAsync(dst, pitch, src, pitch, width, view.num_qsa_states, kind, stream);
 }
 
@@ -515,15 +538,36 @@ public:
             key_slot = active_slot;
         }
         const QsaKeyStatePoolDeviceView keys = key_pool->device_view();
+        if (src_slot >= view_cache_.max_sequences || key_slot >= keys.max_sequences ||
+            keys.index_dtype != view_cache_.index_dtype || keys.head_dim != view_cache_.head_dim ||
+            keys.max_blocks != view_cache_.max_blocks || keys.compress_ratio != view_cache_.compress_ratio ||
+            keys.num_qsa_states != view_cache_.num_qsa_states) {
+            return Status::invalid_argument("qsa capture checkpoint layout or slot mismatch", __FILE__, __LINE__);
+        }
         if (keys.pooled_base == nullptr) {
             return Status::invalid_state("qsa capture checkpoint missing pooled keys", __FILE__, __LINE__);
         }
         auto* dst = static_cast<std::byte*>(dst_checkpoint_buf);
-        const bf16_t* pooled =
-            keys.pooled_base + static_cast<std::size_t>(key_slot) * keys.pooled_slot_stride;
+        const std::size_t elem_bytes = qsa_index_elem_bytes(keys.index_dtype);
+        const std::byte* pooled =
+            reinterpret_cast<const std::byte*>(keys.pooled_base) +
+            static_cast<std::size_t>(key_slot) * keys.pooled_slot_stride * elem_bytes;
         hipError_t err = copy_qsa_rows(dst, pooled, keys, boundary, hipMemcpyDeviceToHost, stream);
         if (err != hipSuccess) {
             return Status::hip_error("qsa checkpoint pooled D2H", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        if (pooled_scales_bytes_ != 0u) {
+            if (keys.pooled_scales_base == nullptr) {
+                return Status::invalid_state("qsa capture checkpoint missing pooled scales", __FILE__, __LINE__);
+            }
+            const std::uint16_t* scales =
+                keys.pooled_scales_base +
+                static_cast<std::size_t>(key_slot) * keys.scale_slot_stride();
+            err = copy_qsa_scale_rows(dst + pooled_scales_offset_, scales, keys, boundary,
+                                      hipMemcpyDeviceToHost, stream);
+            if (err != hipSuccess) {
+                return Status::hip_error("qsa checkpoint scales D2H", hipGetErrorString(err), __FILE__, __LINE__);
+            }
         }
         const std::byte* partial = reinterpret_cast<const std::byte*>(view_cache_.partial_base) +
             static_cast<std::size_t>(src_slot) * view_cache_.partial_slot_stride * sizeof(bf16_t);
@@ -556,15 +600,33 @@ public:
         if (src_checkpoint_buf == nullptr) {
             return Status::invalid_argument("qsa restore checkpoint null buffer", __FILE__, __LINE__);
         }
+        if (dst_slot >= view_cache_.max_sequences) {
+            return Status::out_of_range("qsa restore checkpoint slot", __FILE__, __LINE__);
+        }
         if (view_cache_.pooled_base == nullptr) {
             return Status::invalid_state("qsa restore checkpoint missing pooled keys", __FILE__, __LINE__);
         }
         const auto* src = static_cast<const std::byte*>(src_checkpoint_buf);
-        bf16_t* pooled =
-            view_cache_.pooled_base + static_cast<std::size_t>(dst_slot) * view_cache_.pooled_slot_stride;
+        const std::size_t elem_bytes = qsa_index_elem_bytes(view_cache_.index_dtype);
+        std::byte* pooled =
+            reinterpret_cast<std::byte*>(view_cache_.pooled_base) +
+            static_cast<std::size_t>(dst_slot) * view_cache_.pooled_slot_stride * elem_bytes;
         hipError_t err = copy_qsa_rows(pooled, src, view_cache_, boundary, hipMemcpyHostToDevice, stream);
         if (err != hipSuccess) {
             return Status::hip_error("qsa checkpoint pooled H2D", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        if (pooled_scales_bytes_ != 0u) {
+            if (view_cache_.pooled_scales_base == nullptr) {
+                return Status::invalid_state("qsa restore checkpoint missing pooled scales", __FILE__, __LINE__);
+            }
+            std::uint16_t* scales =
+                view_cache_.pooled_scales_base +
+                static_cast<std::size_t>(dst_slot) * view_cache_.scale_slot_stride();
+            err = copy_qsa_scale_rows(scales, src + pooled_scales_offset_, view_cache_, boundary,
+                                      hipMemcpyHostToDevice, stream);
+            if (err != hipSuccess) {
+                return Status::hip_error("qsa checkpoint scales H2D", hipGetErrorString(err), __FILE__, __LINE__);
+            }
         }
         std::byte* partial = reinterpret_cast<std::byte*>(view_cache_.partial_base) +
             static_cast<std::size_t>(dst_slot) * view_cache_.partial_slot_stride * sizeof(bf16_t);
@@ -587,11 +649,27 @@ public:
                                        void* checkpoint_buf) const noexcept override {
         if (borrowed_ == nullptr || checkpoint_bytes_ == 0u || checkpoint_buf == nullptr) return;
         const std::size_t width = qsa_pooled_row_bytes(view_cache_, boundary);
-        const std::size_t pitch = static_cast<std::size_t>(view_cache_.pooled_layer_stride) * sizeof(bf16_t);
-        if (width >= pitch) return;
+        const std::size_t pitch =
+            static_cast<std::size_t>(view_cache_.pooled_layer_stride) *
+            qsa_index_elem_bytes(view_cache_.index_dtype);
         auto* dst = static_cast<std::byte*>(checkpoint_buf);
-        for (std::uint32_t layer = 0u; layer < view_cache_.num_qsa_states; ++layer) {
-            std::memset(dst + static_cast<std::size_t>(layer) * pitch + width, 0, pitch - width);
+        if (width < pitch) {
+            for (std::uint32_t layer = 0u; layer < view_cache_.num_qsa_states; ++layer) {
+                std::memset(dst + static_cast<std::size_t>(layer) * pitch + width, 0, pitch - width);
+            }
+        }
+        if (pooled_scales_bytes_ != 0u) {
+            const std::size_t swidth = qsa_pooled_scale_row_bytes(view_cache_, boundary);
+            const std::size_t spitch =
+                static_cast<std::size_t>(view_cache_.scale_layer_stride()) *
+                sizeof(std::uint16_t);
+            if (swidth < spitch) {
+                auto* sdst = dst + pooled_scales_offset_;
+                for (std::uint32_t layer = 0u; layer < view_cache_.num_qsa_states; ++layer) {
+                    std::memset(sdst + static_cast<std::size_t>(layer) * spitch + swidth, 0,
+                                spitch - swidth);
+                }
+            }
         }
     }
 
@@ -628,13 +706,19 @@ private:
     void init_meta() noexcept {
         if (borrowed_ == nullptr) return;
         view_cache_ = borrowed_->device_view();
+        const std::size_t elem_bytes = qsa_index_elem_bytes(view_cache_.index_dtype);
         pooled_bytes_ = static_cast<std::size_t>(borrowed_->num_qsa_states()) *
-            borrowed_->max_blocks() * borrowed_->head_dim() * sizeof(bf16_t);
+            borrowed_->max_blocks() * borrowed_->head_dim() * elem_bytes;
+        pooled_scales_bytes_ = qsa_index_has_scale(view_cache_.index_dtype)
+            ? static_cast<std::size_t>(borrowed_->num_qsa_states()) *
+                  borrowed_->max_blocks() * sizeof(std::uint16_t)
+            : 0u;
         partial_bytes_ = static_cast<std::size_t>(borrowed_->num_qsa_states()) *
             borrowed_->compress_ratio() * borrowed_->head_dim() * sizeof(bf16_t);
         counts_bytes_ = static_cast<std::size_t>(borrowed_->num_qsa_states()) *
             2u * sizeof(std::uint32_t);
-        partial_offset_ = align_256(pooled_bytes_);
+        pooled_scales_offset_ = align_256(pooled_bytes_);
+        partial_offset_ = pooled_scales_offset_ + align_256(pooled_scales_bytes_);
         counts_offset_ = partial_offset_ + align_256(partial_bytes_);
         checkpoint_bytes_ = counts_offset_ + align_256(counts_bytes_);
         spec_.state_id = kStateIdQsaKey;
@@ -652,8 +736,10 @@ private:
     StateSpec spec_{};
     QsaKeyStatePoolDeviceView view_cache_{};
     std::size_t pooled_bytes_ = 0u;
+    std::size_t pooled_scales_bytes_ = 0u;
     std::size_t partial_bytes_ = 0u;
     std::size_t counts_bytes_ = 0u;
+    std::size_t pooled_scales_offset_ = 0u;
     std::size_t partial_offset_ = 0u;
     std::size_t counts_offset_ = 0u;
     std::size_t checkpoint_bytes_ = 0u;
