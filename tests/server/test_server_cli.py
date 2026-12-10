@@ -426,6 +426,41 @@ def main() -> int:
             drafts = value_of(shelf_server.build_compute_argv(opts), "--mtp-drafts")
             checker.check(f"mtp-drafts-{model_type}", drafts == expected_drafts, repr(drafts))
 
+    spec_budget_opts = shelf_server.parse_args([
+        "--model-dir", "models/unused", "--mtp",
+        "--spec-verify-budget", "64", "--spec-budget-policy", "concentrate",
+    ])
+    spec_argv = shelf_server.build_compute_argv(spec_budget_opts)
+    checker.check("spec-verify-budget-argv",
+                  value_of(spec_argv, "--spec-verify-budget") == "64", repr(spec_argv))
+    checker.check("spec-budget-policy-argv",
+                  value_of(spec_argv, "--spec-budget-policy") == "concentrate", repr(spec_argv))
+    spec_default_opts = shelf_server.parse_args(["--model-dir", "models/unused", "--mtp"])
+    spec_default_argv = shelf_server.build_compute_argv(spec_default_opts)
+    checker.check("spec-verify-budget-default-omitted",
+                  "--spec-verify-budget" not in spec_default_argv, repr(spec_default_argv))
+    checker.check("spec-budget-policy-default-omitted",
+                  "--spec-budget-policy" not in spec_default_argv, repr(spec_default_argv))
+    hy4_budget_opts = shelf_server.parse_args([
+        "--model-dir", "body", "--placement", "owners.json", "--dfly-dir", "draft",
+        "--spec-verify-budget", "48", "--spec-budget-policy", "balanced",
+    ])
+    hy4_budget_argv = shelf_server.build_compute_argv(hy4_budget_opts)
+    checker.check("hy4-spec-verify-budget-argv",
+                  value_of(hy4_budget_argv, "--spec-verify-budget") == "48", repr(hy4_budget_argv))
+    checker.check("hy4-spec-budget-policy-argv",
+                  value_of(hy4_budget_argv, "--spec-budget-policy") == "balanced", repr(hy4_budget_argv))
+    for bad_args, expected_err in (
+        (["--spec-verify-budget", "-1"], "--spec-verify-budget must be between 0 and 8192"),
+        (["--spec-verify-budget", "9000"], "--spec-verify-budget must be between 0 and 8192"),
+    ):
+        check_cli_error(checker, bad_args, expected_err)
+    try:
+        shelf_server.parse_args(["--model-dir", "models/unused", "--spec-budget-policy", "greedy"])
+        checker.check("reject---spec-budget-policy-greedy", False, "accepted")
+    except SystemExit:
+        checker.check("reject---spec-budget-policy-greedy", True)
+
     saved_qsa_dtype = os.environ.get("SHELF_QSA_INDEX_DTYPE")
     try:
         for good in (None, "int8", "bf16"):

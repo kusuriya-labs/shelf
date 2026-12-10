@@ -12,6 +12,7 @@
 #include <shelf/inference/scheduling/stop_tokens.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/spec/spec_coordinator.h>
+#include <shelf/runtime/speculative_budget.h>
 #include <shelf/core/status.h>
 #include <hip/hip_runtime.h>
 #include <array>
@@ -101,6 +102,8 @@ struct DFlash2BatcherBinding {
     uint32_t num_drafts = 7u;
     uint32_t tree_budget = 0u;
     bool adaptive = false;
+    uint32_t verify_row_budget_override = 0u;
+    SpecBudgetPolicy budget_policy = SpecBudgetPolicy::Auto;
     bool host_token_ids = false;
     DFlash2BatcherStats* stats = nullptr;
     const std::vector<DFlash2GdnRankBinding>* rank_bindings = nullptr;

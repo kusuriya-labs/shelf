@@ -97,6 +97,8 @@ int main(int argc, char** argv) {
     config.mtp_drafts = resolved.mtp_drafts;
     config.mtp_window = static_cast<uint32_t>(opt.mtp_window);
     config.mtp_sink = static_cast<uint32_t>(opt.mtp_sink);
+    config.spec_verify_budget = static_cast<uint32_t>(opt.spec_verify_budget);
+    config.spec_budget_policy = opt.spec_budget_policy;
     config.ngram.enabled = shelf::app::compute_ngram_enabled(opt);
     config.ngram.num_drafts = static_cast<uint32_t>(opt.ngram_drafts);
     config.ngram.min_match = static_cast<uint32_t>(opt.ngram_min_match);
@@ -380,6 +382,8 @@ int main(int argc, char** argv) {
         dflash_serve.drafts = config.dflash2_drafts;
         dflash_serve.adaptive = opt.dflash2_adaptive;
     }
+    dflash_serve.spec_verify_budget = config.spec_verify_budget;
+    dflash_serve.spec_budget_policy = config.spec_budget_policy;
 
     if (opt.serve_stdio) {
         return shelf::app::run_serve_stdio(*runtime, dflash_serve);

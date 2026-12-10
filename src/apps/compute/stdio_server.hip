@@ -269,6 +269,8 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
     config.dflash_config = dflash.config;
     config.dflash_model_dir = dflash.model_dir;
     config.dflash_drafts = dflash.drafts;
+    config.spec_verify_budget = dflash.spec_verify_budget;
+    config.spec_budget_policy = dflash.spec_budget_policy;
     auto controller_result = shelf::engine::ServeController::create(runtime, config);
     if (!controller_result.ok()) {
         fprintf(stderr, "serve controller create failed: %s\n",

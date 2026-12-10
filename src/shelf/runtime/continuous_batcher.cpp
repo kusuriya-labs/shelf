@@ -2329,15 +2329,19 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
                                        : std::chrono::steady_clock::time_point{};
     if (host_trace) clock_gettime(CLOCK_THREAD_CPUTIME_ID, &state.host_start);
     const bool chain_batch = !dflash_.batch->tree_budget_auto && dflash_.batch->tree_budget == 0u;
-    const uint32_t verify_row_budget = chain_batch ? executor_.verify_batch_row_budget() : 0u;
+    const uint32_t max_batch_rows = std::min({dflash_.batch->max_rows,
+        executor_.config.max_scheduled_output_rows, config_.max_num_batched_tokens});
+    const uint32_t hw_verify_budget = chain_batch ? executor_.verify_batch_row_budget() : 0u;
+    const uint32_t verify_row_budget = dflash_.verify_row_budget_override != 0u
+        ? std::min(dflash_.verify_row_budget_override, max_batch_rows)
+        : (hw_verify_budget != 0u ? std::min(hw_verify_budget, max_batch_rows) : 0u);
     state.adaptive_verify_budget = verify_row_budget;
     state.adaptive_batch_size = dflash_.adaptive
         ? select_dflash2_adaptive(active, dflash_, config_, adaptive_round_, verify_row_budget) : 0u;
     const uint32_t active_count = std::max(1u, static_cast<uint32_t>(active.size()));
     const uint32_t batch_budget_draft_cap =
         DFlash2AdaptiveController::verify_budget_draft_cap(active_count, verify_row_budget);
-    uint32_t verify_rows_per_slot = std::min({dflash_.batch->max_rows,
-        executor_.config.max_scheduled_output_rows, config_.max_num_batched_tokens}) / active_count;
+    uint32_t verify_rows_per_slot = max_batch_rows / active_count;
     if (dflash_.batch->tree_budget != 0u)
         verify_rows_per_slot = std::min(verify_rows_per_slot, 2u * dflash_.batch->tree_budget - 1u);
     const uint32_t verify_cap = executor_.config.custom_decode.verify_draft_cap != 0u
@@ -2348,6 +2352,69 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
     const uint32_t ngram_limit = std::min(batch_budget_draft_cap, dflash_.adaptive || active_count == 1u
         ? std::min(verify_cap, std::max(dflash_.num_drafts, independent_limit))
         : std::min(verify_cap, dflash_.num_drafts));
+    std::unordered_map<uint64_t, uint32_t> fixed_budget_drafts;
+    if (!dflash_.adaptive && verify_row_budget != 0u) {
+        std::vector<uint64_t> req_ids;
+        std::vector<SpecBudgetSession> budget_sessions;
+        uint32_t reserved_other = 0u;
+        req_ids.reserve(active.size());
+        budget_sessions.reserve(active.size());
+        for (RuntimeRequest* request : active) {
+            if (request->state != RequestState::Active) continue;
+            if (request->dflash == nullptr) {
+                if (request->generated_tokens > 0u &&
+                    request->generated_tokens < request->max_new_tokens &&
+                    request->finish_reason == FinishReason::None) ++reserved_other;
+                continue;
+            }
+            if (request->finish_reason != FinishReason::None ||
+                request->generated_tokens >= request->max_new_tokens ||
+                !request->dflash->ready) continue;
+            if (request->structured_dflash) {
+                if (request->draft_mask_state == DraftMaskState::Ready) {
+                    reserved_other += static_cast<uint32_t>(request->pending_drafts.size()) + 1u;
+                }
+                continue;
+            }
+            const uint32_t remaining = request->max_new_tokens - request->generated_tokens;
+            const uint32_t seq_room = request->sequence.max_seq_len > request->sequence.position
+                ? request->sequence.max_seq_len - request->sequence.position
+                : 0u;
+            const uint32_t allowance = thinking_allowance(*request);
+            uint32_t desired = (remaining > 1u && seq_room >= 2u)
+                ? std::min({dflash_.num_drafts, verify_cap, remaining - 1u, seq_room - 1u, allowance})
+                : 0u;
+            if (request->prefix_capture != 0u && config_.page_tokens != 0u && desired > 0u &&
+                (!request->dflash->decoder || !dflash2_can_capture_boundary(*request->dflash->decoder))) {
+                desired = std::min(desired,
+                    config_.page_tokens - request->sequence.position % config_.page_tokens - 1u);
+            }
+            SpecBudgetSession bs{};
+            bs.desired_k = desired;
+            bs.min_useful_k = desired >= 2u ? 2u : desired;
+            bs.has_acc_sample = request->dflash->budget_state.spec_rounds > 0u;
+            bs.acc_ema = request->dflash->budget_state.acc_ema;
+            bs.was_active = request->dflash->budget_state.was_active;
+            bs.active_streak = request->dflash->budget_state.active_streak;
+            bs.idle_streak = request->dflash->budget_state.idle_streak;
+            bs.eligible = desired > 0u;
+            bs.order_key = request->id;
+            req_ids.push_back(request->id);
+            budget_sessions.push_back(bs);
+        }
+        if (!req_ids.empty()) {
+            std::vector<uint32_t> allocated(req_ids.size(), 0u);
+            SpecBudgetConfig bcfg{};
+            bcfg.verify_row_budget = verify_row_budget;
+            bcfg.reserved_rows = reserved_other;
+            bcfg.policy = dflash_.budget_policy;
+            bcfg.engine = SpecEngineKind::DFlash2;
+            (void)allocate_spec_draft_budget(budget_sessions, bcfg, allocated);
+            for (std::size_t idx = 0u; idx < req_ids.size(); ++idx) {
+                fixed_budget_drafts.emplace(req_ids[idx], allocated[idx]);
+            }
+        }
+    }
     state.slots.clear();
     state.slot_requests.clear();
     state.slot_used_ngram.clear();
@@ -2391,7 +2458,7 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
         };
         bool adaptive_ngram_rescue = false;
         if (dflash_.adaptive && !request->structured_dflash && request->dflash->adaptive_rows == 0u) {
-            if (config_.ngram.enabled && draft_room > 0u) {
+            if (config_.ngram.enabled && draft_room > 0u && verify_row_budget == 0u) {
                 const auto prop = hybrid_proposal(ngram_limit, 0u);
                 if (prop.hit) {
                     request->pending_ngram_proposal = prop;
@@ -2414,8 +2481,13 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
         slot.num_drafts = (dflash_.adaptive && !request->structured_dflash && !adaptive_ngram_rescue)
             ? request->dflash->adaptive_rows - 1u
             : dflash_.num_drafts;
-        if (!dflash_.adaptive && !request->structured_dflash && active_count > 1u) {
-            slot.num_drafts = std::min(slot.num_drafts, batch_budget_draft_cap);
+        if (!dflash_.adaptive && !request->structured_dflash) {
+            auto bit = fixed_budget_drafts.find(request->id);
+            if (bit != fixed_budget_drafts.end()) {
+                slot.num_drafts = bit->second;
+            } else if (active_count > 1u) {
+                slot.num_drafts = std::min(slot.num_drafts, batch_budget_draft_cap);
+            }
         }
         if (adaptive_ngram_rescue) slot.num_drafts = request->pending_ngram_proposal.count;
         static const char* const measure_drafts = std::getenv("SHELF_DFLASH2_MEASURE_VERIFY_DRAFTS");
@@ -2429,7 +2501,7 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
         }
         if (!dflash_.adaptive && measure_drafts != nullptr) slot.proposal_drafts = dflash_.num_drafts;
         slot.batch_anchor_only = chain_batch && !request->structured_dflash &&
-            (dflash_.adaptive || (batch_budget_draft_cap == 0u && active_count <= verify_row_budget));
+            (dflash_.adaptive || verify_row_budget != 0u);
         slot.remaining_tokens = remaining;
         slot.page_tokens =
             request->prefix_capture != 0u ? config_.page_tokens : 0u;
@@ -2494,7 +2566,11 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
                    !adaptive_ngram_rescue && slot.num_drafts != 0u && draft_room != 0u) {
             auto& tokens = request->pending_ngram_proposal.tokens;
             const uint32_t row_limit = verify_rows_per_slot ? verify_rows_per_slot - 1u : 0u;
-            const uint32_t model_limit = verify_row_budget >= 16u ? 15u : verify_cap;
+            const uint32_t budget_limit = verify_row_budget != 0u
+                ? (verify_row_budget > 1u ? verify_row_budget - 1u : 0u)
+                : verify_cap;
+            const uint32_t model_limit = std::min(
+                budget_limit, verify_row_budget >= 16u ? 15u : verify_cap);
             uint32_t limit = std::min({row_limit, model_limit, draft_room,
                                        slot.thinking_allowance,
                                        static_cast<uint32_t>(tokens.size())});
@@ -2526,8 +2602,13 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
                 }
             }
         } else if (config_.ngram.enabled && draft_room > 0u) {
-            if (!adaptive_ngram_rescue) {
-                request->pending_ngram_proposal = hybrid_proposal(ngram_limit, slot.num_drafts);
+            const uint32_t eff_ngram_limit = verify_row_budget != 0u
+                ? std::min(ngram_limit, slot.num_drafts)
+                : ngram_limit;
+            if (!adaptive_ngram_rescue && eff_ngram_limit > 0u) {
+                request->pending_ngram_proposal = hybrid_proposal(eff_ngram_limit, slot.num_drafts);
+            } else if (!adaptive_ngram_rescue) {
+                request->pending_ngram_proposal.hit = false;
             }
             if (request->pending_ngram_proposal.hit) {
                 slot.precomputed_drafts = request->pending_ngram_proposal.tokens.data();
@@ -2630,11 +2711,17 @@ Status ContinuousBatcher::commit_dflash2_round_output(
                          static_cast<long long>(request.external_request_id),
                          request.sequence.slot, step.num_accepted, step.emitted_count, step.num_drafts);
         }
+        request.dflash->budget_state.observe_round(step.num_accepted, step.num_drafts);
         if (dflash_.adaptive && !request.structured_dflash) {
-            request.dflash->adaptive.observe(step.num_accepted, step.num_drafts,
-                                             state.slot_used_ngram[i], state.adaptive_batch_size,
-                                             state.adaptive_verify_budget);
-        } else if (config_.ngram.enabled && !state.slot_used_ngram[i]) {
+            if (step.num_drafts > 0u && step.num_drafts != request.dflash->adaptive.current_k &&
+                !state.slot_used_ngram[i]) {
+                request.dflash->adaptive.observe_fixed(step.num_accepted, step.num_drafts);
+            } else {
+                request.dflash->adaptive.observe(step.num_accepted, step.num_drafts,
+                                                 state.slot_used_ngram[i], state.adaptive_batch_size,
+                                                 state.adaptive_verify_budget);
+            }
+        } else if (!state.slot_used_ngram[i] && step.num_drafts > 0u) {
             request.dflash->adaptive.observe_fixed(step.num_accepted, step.num_drafts);
         }
         if (state.slot_used_ngram[i]) {

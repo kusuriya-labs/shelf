@@ -305,6 +305,8 @@ byte order は同一ホスト内での比較を前提とする。
 | `--dfly-dir PATH` | Hy4-Flash DFly2 drafter model directory |
 | `--dfly-drafts N` | default Hy4-Flash DFly2 draft count 2..5 (default 0 = default 4) |
 | `--dfly-adaptive` | enable Hy4-Flash DFly2 adaptive K by default |
+| `--spec-verify-budget N` | default speculative verify row budget sum(1 + K_i) <= N (default 0 = auto) |
+| `--spec-budget-policy MODE` | default speculative budget policy: auto \| concentrate \| balanced (default auto) |
 | `--kv-pool-tokens N` | Hy4-Flash paged KV pool token capacity (default 0 = auto) |
 | `--moe-cpu` | use AVX2 cold experts (single GPU, EXL3) |
 | `--moe-host-experts N` | routed experts per layer kept in host memory (default 0) |

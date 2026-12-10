@@ -5,6 +5,7 @@
 #include <shelf/engine/speculation.h>
 #include <shelf/runtime/dflash2_config.h>
 #include <shelf/runtime/scheduling_types.h>
+#include <shelf/runtime/speculative_budget.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +24,8 @@ struct ServeConfig {
     uint32_t dflash_drafts = 7u;
     bool mtp_enabled = true;
     uint32_t mtp_drafts = 0u;
+    uint32_t spec_verify_budget = 0u;
+    runtime::SpecBudgetPolicy spec_budget_policy = runtime::SpecBudgetPolicy::Auto;
 };
 
 struct ServeSpecStats {

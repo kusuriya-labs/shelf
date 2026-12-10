@@ -295,13 +295,21 @@ static int verify_budget_tests() {
         }
         rt::select_dflash2_adaptive(active, binding, config, round, kBudget);
         uint32_t total_rows = 0u;
+        uint32_t overflow = 0u;
+        uint32_t speculating = 0u;
         for (const auto& req : reqs) {
             total_rows += req.dflash->adaptive_rows;
+            if (req.dflash->adaptive_rows == 0u) ++overflow;
+            if (req.dflash->adaptive_rows > 1u) ++speculating;
             if (c == 16u) {
                 check(req.dflash->adaptive_rows == 4u, "c=16 selects K=3 (4 rows)");
             }
         }
-        if (c > 32u) check(total_rows == 32u, "only admitted anchor rows remain");
+        if (c == 33u) {
+            check(speculating > 0u && total_rows + overflow <= kBudget,
+                  "c=33 concentrates remaining budget instead of dropping all to AR");
+        }
+        if (c >= 64u) check(total_rows == 32u, "saturated budget keeps admitted anchors only");
         check(total_rows <= kBudget, "total verify rows stay within 64-row megakernel budget");
     }
     return g_failures;

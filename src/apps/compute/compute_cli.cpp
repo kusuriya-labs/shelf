@@ -235,6 +235,11 @@ void compute_usage(const char* prog) {
     printf("                         2 for Qwen4 1-layer MTP, 7 otherwise; max %u)\n",
            shelf::models::max_mtp_drafts());
     printf("  --mtp-stats 0|1        print MTP speculative decode statistics (default 1)\n");
+    printf("  --spec-verify-budget N  total speculative verify row budget per step\n"
+           "                         limiting sum(1 + K_i) <= N across active sessions\n"
+           "                         (default 0 = auto)\n");
+    printf("  --spec-budget-policy MODE  speculative verify budget allocation policy:\n"
+           "                         auto | concentrate | balanced (default auto)\n");
     printf("  --ngram                enable online n-gram / suffix speculative decoding\n");
     printf("                         (standalone verify when no drafter, or hybrid prompt copy\n");
     printf("                         with --dflash2-model-dir / --mtp; auto-enabled with --mtp\n");
@@ -764,6 +769,18 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             opt.tuning.dflash2_radix_topn = static_cast<std::uint32_t>(value);
         } else if (std::strcmp(argv[i], "--tp-transport") == 0 && i + 1 < argc) {
             opt.tuning.tp_transport = argv[++i];
+        } else if (std::strcmp(argv[i], "--spec-verify-budget") == 0 && i + 1 < argc) {
+            unsigned long value = 0;
+            if (!parse_uint(argv[++i], value) || value > 8192u) {
+                fprintf(stderr, "bad --spec-verify-budget (expected integer in 0..8192)\n");
+                return kComputeParseError;
+            }
+            opt.spec_verify_budget = value;
+        } else if (std::strcmp(argv[i], "--spec-budget-policy") == 0 && i + 1 < argc) {
+            if (!shelf::runtime::parse_spec_budget_policy(argv[++i], opt.spec_budget_policy)) {
+                fprintf(stderr, "bad --spec-budget-policy (expected auto|concentrate|balanced)\n");
+                return kComputeParseError;
+            }
         } else if (std::strcmp(argv[i], "--loop-adapter") == 0 && i + 1 < argc) {
             opt.loop_adapter = argv[++i];
         } else if (std::strcmp(argv[i], "--loop-depth") == 0 && i + 1 < argc) {

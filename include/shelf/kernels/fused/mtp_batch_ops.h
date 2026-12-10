@@ -8,7 +8,7 @@
 
 namespace shelf::kernel {
 
-inline constexpr uint32_t kMtpBatchOpMaxEntries = 16u;
+inline constexpr uint32_t kMtpBatchOpMaxEntries = 64u;
 inline constexpr uint32_t kMtpMaxShardedRanks = 8u;
 inline constexpr uint32_t kMtpShardedArgmaxSlots = 2u;
 inline constexpr uint32_t kMtpShardedArgmaxMaxRows = 64u;

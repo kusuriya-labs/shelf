@@ -958,7 +958,8 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
         "ngram", "ngram_drafts", "ngram_min_match", "ngram_max_match",
         "dflash2_model_dir", "dflash2_dir", "dflash2_drafts",
         "dflash2_adaptive", "dflash2_max_sessions",
-        "dfly_dir", "dfly_drafts", "dfly_adaptive"
+        "dfly_dir", "dfly_drafts", "dfly_adaptive",
+        "spec_verify_budget", "spec_budget_policy"
     };
     for (const auto& kv : obj.items()) {
         if (!kServeAllowed.count(kv.key())) {
@@ -1002,6 +1003,8 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
     sv.dfly_dir = defaults.dfly_dir;
     sv.dfly_drafts = defaults.dfly_drafts;
     sv.dfly_adaptive = defaults.dfly_adaptive;
+    sv.spec_verify_budget = defaults.spec_verify_budget;
+    sv.spec_budget_policy = defaults.spec_budget_policy;
 
     if (obj.contains("mode")) {
         if (!obj["mode"].is_string() ||
@@ -1251,6 +1254,21 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
             return false;
         }
     }
+    if (obj.contains("spec_verify_budget")) {
+        if (!json_get_int(obj["spec_verify_budget"], sv.spec_verify_budget) ||
+            sv.spec_verify_budget < 0 || sv.spec_verify_budget > 8192) {
+            error = ctx + " (serve): invalid 'spec_verify_budget' (expected 0..8192)";
+            return false;
+        }
+    }
+    if (obj.contains("spec_budget_policy")) {
+        if (!obj["spec_budget_policy"].is_string() ||
+            !shelf::runtime::parse_spec_budget_policy(
+                obj["spec_budget_policy"].get<std::string>(), sv.spec_budget_policy)) {
+            error = ctx + " (serve): invalid 'spec_budget_policy' (expected auto | concentrate | balanced)";
+            return false;
+        }
+    }
     out.serve = std::move(sv);
     return true;
 }
@@ -1303,7 +1321,7 @@ bool parse_shorthand_to_json(const std::string& raw, json& out, std::string& err
                 "tokens_file", "token_file", "prompt_file", "input_ids_file",
                 "decode_backend", "output", "perf_stats_output", "loop_gate",
                 "dump", "dump_logits", "compare", "reference_logits",
-                "dflash2_model_dir", "dflash2_dir", "dfly_dir"
+                "dflash2_model_dir", "dflash2_dir", "dfly_dir", "spec_budget_policy"
             };
             static const std::set<std::string> kBoolKeys = {
                 "ple_prefetch", "compute_logits", "same_suffix", "dump_prefill",
@@ -1492,6 +1510,8 @@ void print_suite_usage(FILE* out) {
         "  --dfly-dir PATH              Hy4-Flash DFly2 drafter model directory\n"
         "  --dfly-drafts N              default Hy4-Flash DFly2 draft count 2..5 (default 0 = default 4)\n"
         "  --dfly-adaptive              enable Hy4-Flash DFly2 adaptive K by default\n"
+        "  --spec-verify-budget N       default speculative verify row budget sum(1 + K_i) <= N (default 0 = auto)\n"
+        "  --spec-budget-policy MODE    default speculative budget policy: auto | concentrate | balanced (default auto)\n"
         "  --kv-pool-tokens N           Hy4-Flash paged KV pool token capacity (default 0 = auto)\n"
         "  --moe-cpu                    use AVX2 cold experts (single GPU, EXL3)\n"
         "  --moe-host-experts N         routed experts per layer kept in host memory (default 0)\n"
@@ -1842,6 +1862,22 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
                 opts.dfly_adaptive = true;
             }
             opts.cli_set.dfly_adaptive = true;
+        } else if (key == "--spec-verify-budget") {
+            std::string raw;
+            if (!need_value(raw) || !parse_int_strict(raw, opts.spec_verify_budget) ||
+                opts.spec_verify_budget < 0 || opts.spec_verify_budget > 8192) {
+                if (error.empty()) error = "invalid --spec-verify-budget (expected 0..8192)";
+                return false;
+            }
+            opts.cli_set.spec_verify_budget = true;
+        } else if (key == "--spec-budget-policy") {
+            std::string raw;
+            if (!need_value(raw) ||
+                !shelf::runtime::parse_spec_budget_policy(raw, opts.spec_budget_policy)) {
+                if (error.empty()) error = "invalid --spec-budget-policy (expected auto|concentrate|balanced)";
+                return false;
+            }
+            opts.cli_set.spec_budget_policy = true;
         } else if (key == "--kv-pool-tokens") {
             std::string raw;
             if (!need_value(raw) || !parse_u64_strict(raw, opts.kv_pool_tokens)) {
@@ -1946,6 +1982,7 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
         "dflash2_model_dir", "dflash2_dir", "dflash2_drafts",
         "dflash2_adaptive", "dflash2_max_sessions",
         "engram_dir", "placement", "dfly_dir", "dfly_drafts", "dfly_adaptive",
+        "spec_verify_budget", "spec_budget_policy",
         "kv_pool_tokens",
         "loop_adapter", "loop_depth", "loop_gate", "loop_cd_alpha",
         "cases"
@@ -2284,6 +2321,23 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
             return false;
         }
         if (!opts.cli_set.dfly_adaptive) opts.dfly_adaptive = b;
+    }
+    if (doc.contains("spec_verify_budget")) {
+        int v = 0;
+        if (!json_get_int(doc["spec_verify_budget"], v) || v < 0 || v > 8192) {
+            error = "spec: invalid 'spec_verify_budget'";
+            return false;
+        }
+        if (!opts.cli_set.spec_verify_budget) opts.spec_verify_budget = v;
+    }
+    if (doc.contains("spec_budget_policy")) {
+        shelf::runtime::SpecBudgetPolicy p = shelf::runtime::SpecBudgetPolicy::Auto;
+        if (!doc["spec_budget_policy"].is_string() ||
+            !shelf::runtime::parse_spec_budget_policy(doc["spec_budget_policy"].get<std::string>(), p)) {
+            error = "spec: invalid 'spec_budget_policy'";
+            return false;
+        }
+        if (!opts.cli_set.spec_budget_policy) opts.spec_budget_policy = p;
     }
     if (doc.contains("kv_pool_tokens")) {
         uint64_t v = 0;
@@ -2664,6 +2718,10 @@ std::string serialize_suite_report_json(const SuiteReport& report) {
             } else if (r.mode == ServeMode::DFly2) {
                 m["dfly_drafts"] = r.dfly_drafts;
                 m["dfly_adaptive"] = r.dfly_adaptive;
+            }
+            if (r.mode != ServeMode::Ar) {
+                m["spec_verify_budget"] = r.spec_verify_budget;
+                m["spec_budget_policy"] = shelf::runtime::spec_budget_policy_name(r.spec_budget_policy);
             }
             json runs_arr = json::array();
             for (const auto& run : r.runs) {

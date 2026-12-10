@@ -280,6 +280,7 @@ shelf_add_test(NAME test_dflash2_tree SOURCE unit/test_dflash2_tree.cpp LABELS "
 shelf_add_test(NAME test_online_ngram SOURCE unit/test_online_ngram.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
 shelf_add_test(NAME test_spec_drafter SOURCE unit/test_spec_drafter.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_mtp shelf_runtime shelf_inference_state)
 shelf_add_test(NAME test_spec_coordinator SOURCE unit/test_spec_coordinator.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_mtp shelf_runtime shelf_inference_state)
+shelf_add_test(NAME test_speculative_budget SOURCE unit/test_speculative_budget.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_spec_budget)
 shelf_add_test(NAME test_kv_pages SOURCE unit/test_kv_pages.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_core)
 add_test(NAME test_gdn_tree_chunk_reference COMMAND python3 "${CMAKE_SOURCE_DIR}/tests/unit/test_gdn_tree_chunk_reference.py")
 set_tests_properties(test_gdn_tree_chunk_reference PROPERTIES LABELS "cpu;required" TIMEOUT 30)

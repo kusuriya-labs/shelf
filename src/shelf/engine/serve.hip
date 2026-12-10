@@ -194,6 +194,8 @@ struct MtpRequest {
     runtime::PostThinkingSamplingState post_thinking{};
     runtime::OnlineNgramMatcher ngram{};
     runtime::JaLangMixRequestState langmix{};
+    uint64_t admit_order = 0u;
+    runtime::SpecSessionBudgetState budget_state{};
 };
 
 struct MtpPendingPrefill {
@@ -231,6 +233,10 @@ struct MtpServeContext {
     uint32_t world_size = 1u;
     bool enabled = false;
     uint32_t drafts = 4;
+    uint32_t spec_verify_budget = 0u;
+    uint32_t auto_verify_budget = 0u;
+    runtime::SpecBudgetPolicy spec_budget_policy = runtime::SpecBudgetPolicy::Auto;
+    uint64_t next_admit_order = 0u;
     shelf::runtime::mtp::MtpSpecBatchContext batch;
     std::vector<std::unique_ptr<MtpRequest>> active;
     std::deque<std::unique_ptr<MtpPendingPrefill>> pending_prefill;
@@ -758,10 +764,11 @@ struct ServeController::Impl {
         mtp.deferred_warmups.clear();
         const uint32_t total_concurrent =
             static_cast<uint32_t>(mtp.active.size() + mtp.pending_prefill.size());
-        const bool ar_regime =
-            shelf::runtime::mtp::mtp_adaptive_drafts(
-                mtp.drafts, total_concurrent, mtp.wide_verify, mtp.multi_rank_async,
-                mtp.world_size) == 0u;
+        const uint32_t eff_budget = mtp_effective_verify_budget();
+        const bool ar_regime = eff_budget != 0u
+            ? (total_concurrent >= eff_budget)
+            : (shelf::runtime::mtp::mtp_adaptive_drafts(
+                   mtp.drafts, total_concurrent, mtp.wide_verify, mtp.multi_rank_async, mtp.world_size) == 0u);
         for (const MtpDeferredWarmup& w : warmups) {
             std::size_t active_idx = mtp.active.size();
             for (std::size_t i = 0u; i < mtp.active.size(); ++i) {
@@ -797,6 +804,21 @@ struct ServeController::Impl {
                 mtp_release(mtp, active_idx);
             }
         }
+    }
+
+    uint32_t mtp_effective_verify_budget() const noexcept {
+        if (mtp.spec_verify_budget != 0u) return mtp.spec_verify_budget;
+        const char* adaptive_env = std::getenv("SHELF_MTP_ADAPTIVE_K");
+        if (adaptive_env != nullptr && adaptive_env[0] == '0' && adaptive_env[1] == '\0') {
+            return 0u;
+        }
+        const char* k1_env = std::getenv("SHELF_MTP_ADAPTIVE_K1_MIN");
+        const char* ar_env = std::getenv("SHELF_MTP_ADAPTIVE_AR_MIN");
+        if ((k1_env != nullptr && k1_env[0] != '\0') ||
+            (ar_env != nullptr && ar_env[0] != '\0')) {
+            return 0u;
+        }
+        return mtp.auto_verify_budget;
     }
 
     void mtp_prefill_step(std::vector<ServeEvent>& events) {
@@ -1066,10 +1088,11 @@ struct ServeController::Impl {
 
         const uint32_t total_concurrent =
             static_cast<uint32_t>(mtp.active.size() + mtp.pending_prefill.size());
-        const bool ar_regime =
-            shelf::runtime::mtp::mtp_adaptive_drafts(
-                mtp.drafts, total_concurrent, mtp.wide_verify, mtp.multi_rank_async,
-                mtp.world_size) == 0u;
+        const uint32_t eff_budget = mtp_effective_verify_budget();
+        const bool ar_regime = eff_budget != 0u
+            ? (total_concurrent >= eff_budget)
+            : (shelf::runtime::mtp::mtp_adaptive_drafts(
+                   mtp.drafts, total_concurrent, mtp.wide_verify, mtp.multi_rank_async, mtp.world_size) == 0u);
 
         std::vector<std::size_t> finished_pending_indices;
         for (const PrefillItem& item : items) {
@@ -1163,6 +1186,7 @@ struct ServeController::Impl {
             drafter.sampling = admitted->post_thinking.resolve(admitted->base_sampling);
             admitted->stochastic = drafter.sampling.temperature != 0.0f;
             admitted->ignore_eos = req.ignore_eos;
+            admitted->admit_order = ++mtp.next_admit_order;
             timing_first_token(admitted->timing);
             push_token(events, admitted->external_id, pending_token);
 
@@ -1221,18 +1245,22 @@ struct ServeController::Impl {
         std::vector<shelf::runtime::mtp::MtpSpecBatchSlot> slots;
         std::vector<std::size_t> indices;
         std::vector<uint64_t> ngram_hits_before;
+        std::vector<runtime::SpecBudgetSession> budget_sessions;
         slots.reserve(mtp.active.size());
         indices.reserve(mtp.active.size());
         ngram_hits_before.reserve(mtp.active.size());
+        budget_sessions.reserve(mtp.active.size());
         const bool capture_boundaries = state.prefix_cache_.has_value();
         uint32_t runnable_requests = 0u;
         for (const auto& req : mtp.active) {
             if (req->generated < req->max_new_tokens) ++runnable_requests;
         }
-        const uint32_t effective_drafts =
-            shelf::runtime::mtp::mtp_adaptive_drafts(
-                mtp.drafts, runnable_requests, mtp.wide_verify, mtp.multi_rank_async,
-                mtp.world_size);
+        const uint32_t eff_budget = mtp_effective_verify_budget();
+        mtp.batch.verify_row_budget = eff_budget;
+        const uint32_t base_drafts = eff_budget != 0u
+            ? mtp.drafts
+            : shelf::runtime::mtp::mtp_adaptive_drafts(
+                  mtp.drafts, runnable_requests, mtp.wide_verify, mtp.multi_rank_async, mtp.world_size);
         for (std::size_t i = 0u; i < mtp.active.size(); ++i) {
             MtpRequest& request = *mtp.active[i];
             if (request.generated >= request.max_new_tokens) continue;
@@ -1243,27 +1271,49 @@ struct ServeController::Impl {
                 static_cast<uint32_t>(request.generated_ids.size());
             slot.sequence = request.sequence.get();
             slot.pending_token = request.pending_token;
-            slot.num_drafts = effective_drafts;
             slot.use_slot_drafts = true;
             slot.remaining_tokens = request.max_new_tokens - request.generated;
+            uint32_t desired_k = base_drafts;
             if (!request.thinking_closed && runtime::thinking_budget_enabled(request.thinking)) {
                 const bool in_soft_close =
                     !request.thinking.soft_close_tokens.empty() &&
                     request.soft_close_index > 0u;
                 if (in_soft_close || request.generated >= request.thinking.tokens) {
                     slot.remaining_tokens = 1u;
-                    slot.num_drafts = 0u;
+                    desired_k = 0u;
                 } else {
                     const uint32_t allowance = request.thinking.tokens - request.generated;
                     slot.remaining_tokens = std::min(slot.remaining_tokens, allowance);
                 }
             }
             slot.page_tokens = capture_boundaries ? state.config_.page_tokens : 0u;
-            if (state.config_.ngram.enabled && slot.num_drafts > 0u) {
-                slot.matcher = &request.ngram;
+            const uint32_t pos = slot.sequence->position;
+            const uint32_t room = pos < slot.drafter->max_seq_len
+                ? slot.drafter->max_seq_len - pos
+                : 0u;
+            desired_k = std::min(desired_k, slot.remaining_tokens > 1u ? slot.remaining_tokens - 1u : 0u);
+            if (room < 2u) desired_k = 0u;
+            else desired_k = std::min(desired_k, room - 1u);
+            if (slot.page_tokens != 0u) {
+                desired_k = std::min(desired_k, slot.page_tokens - pos % slot.page_tokens - 1u);
             }
-            ngram_hits_before.push_back(
-                slot.matcher != nullptr ? slot.matcher->stats().hits : 0u);
+            const bool stop_pending = !request.ignore_eos &&
+                shelf::scheduling::is_stop_token(state.model().hybrid_config().stop_tokens,
+                                                 slot.pending_token);
+            if (stop_pending) desired_k = 0u;
+            runtime::SpecBudgetSession bs{};
+            bs.desired_k = desired_k;
+            bs.min_useful_k = 1u;
+            bs.acc_ema = request.budget_state.acc_ema;
+            bs.has_acc_sample = request.budget_state.spec_rounds > 0u;
+            bs.was_active = request.budget_state.was_active;
+            bs.active_streak = request.budget_state.active_streak;
+            bs.idle_streak = request.budget_state.idle_streak;
+            bs.eligible = desired_k > 0u &&
+                shelf::runtime::mtp::mtp_drafter_can_draft_now(*slot.drafter);
+            bs.order_key = request.admit_order;
+            budget_sessions.push_back(bs);
+            slot.num_drafts = desired_k;
             slot.ignore_eos = request.ignore_eos;
             slot.stop_after_token = request.post_thinking.stop_after_token();
             slots.push_back(slot);
@@ -1275,6 +1325,25 @@ struct ServeController::Impl {
                 mtp_release(mtp, i);
             }
             return;
+        }
+        if (eff_budget != 0u) {
+            std::vector<uint32_t> allocated(slots.size(), 0u);
+            runtime::SpecBudgetConfig bcfg{};
+            bcfg.verify_row_budget = eff_budget;
+            bcfg.policy = mtp.spec_budget_policy;
+            bcfg.engine = runtime::SpecEngineKind::Mtp;
+            (void)runtime::allocate_spec_draft_budget(budget_sessions, bcfg, allocated);
+            for (std::size_t j = 0u; j < slots.size(); ++j) {
+                slots[j].num_drafts = allocated[j];
+            }
+        }
+        for (std::size_t j = 0u; j < slots.size(); ++j) {
+            MtpRequest& request = *mtp.active[indices[j]];
+            if (state.config_.ngram.enabled && slots[j].num_drafts > 0u) {
+                slots[j].matcher = &request.ngram;
+            }
+            ngram_hits_before.push_back(
+                slots[j].matcher != nullptr ? slots[j].matcher->stats().hits : 0u);
         }
         std::vector<shelf::runtime::mtp::MtpBoundaryCapture> boundaries(slots.size());
         std::vector<MtpBoundaryContext> boundary_contexts(slots.size());
@@ -1304,9 +1373,6 @@ struct ServeController::Impl {
         const auto& result = stepped.value();
         mtp.rounds += 1u;
         mtp.lane_rounds += static_cast<uint64_t>(slots.size());
-        if (result.total_rows > slots.size()) {
-            mtp.proposed_drafts += static_cast<uint64_t>(result.total_rows - slots.size());
-        }
         mtp.round_ms += result.round_ms;
         mtp.verify_chunks += result.verify_chunks;
         mtp.draft_forwards += result.draft_forwards;
@@ -1350,6 +1416,8 @@ struct ServeController::Impl {
                 request.post_thinking.resolve(request.base_sampling);
             mtp.batch.drafters[request.drafter_slot]->sampling = next_sampling;
             request.stochastic = next_sampling.temperature != 0.0f;
+            request.budget_state.observe_round(out.num_accepted, out.num_drafts);
+            mtp.proposed_drafts += out.num_drafts;
             mtp.accepted_drafts += out.num_accepted;
             mtp.emitted_tokens += out.emitted_count;
             log_decode_interval(request.external_id, request.timing, request.generated);
@@ -1687,6 +1755,7 @@ struct ServeController::Impl {
         drafter.sampling = admitted->post_thinking.resolve(admitted->base_sampling);
         admitted->stochastic = drafter.sampling.temperature != 0.0f;
         admitted->ignore_eos = request.ignore_eos;
+        admitted->admit_order = ++mtp.next_admit_order;
         timing_first_token(admitted->timing);
         push_token(events, external_request_id, prefill.value().pending_token);
         const bool stop = !admitted->ignore_eos && shelf::scheduling::is_stop_token(
@@ -2153,6 +2222,12 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
         batcher_binding.num_drafts = config.dflash_drafts;
         batcher_binding.tree_budget = self.state.config_.dflash2_tree_budget;
         batcher_binding.adaptive = config.dflash_adaptive;
+        batcher_binding.verify_row_budget_override = config.spec_verify_budget != 0u
+            ? config.spec_verify_budget
+            : self.state.config_.spec_verify_budget;
+        batcher_binding.budget_policy = config.spec_budget_policy != runtime::SpecBudgetPolicy::Auto
+            ? config.spec_budget_policy
+            : self.state.config_.spec_budget_policy;
         batcher_binding.host_token_ids = self.state.config_.dflash2_host_token_ids;
         batcher_binding.stats = &self.dflash_stats;
         batcher_binding.rank_bindings = rank_bindings_ptr;
@@ -2251,6 +2326,15 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
             self.state.config_.tp == 1u && self.state.config_.expert_parallel == 1u &&
             self.state.config_.pipeline_parallel == 1u && !self.mtp.batch.drafters.front()->serial_verify &&
             self.state.executor().verify_batch_row_budget() >= 64u;
+        self.mtp.spec_verify_budget = config.spec_verify_budget != 0u
+            ? config.spec_verify_budget
+            : self.state.config_.spec_verify_budget;
+        self.mtp.spec_budget_policy = config.spec_budget_policy != runtime::SpecBudgetPolicy::Auto
+            ? config.spec_budget_policy
+            : self.state.config_.spec_budget_policy;
+        self.mtp.auto_verify_budget =
+            self.mtp.wide_verify ? self.state.executor().verify_batch_row_budget() : 0u;
+        self.mtp.batch.verify_row_budget = self.mtp_effective_verify_budget();
         self.mtp.multi_rank_async =
             !self.mtp.wide_verify && !self.mtp.batch.drafters.front()->serial_verify &&
             self.mtp.batch.rank_workers != nullptr;

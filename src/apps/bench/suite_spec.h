@@ -2,6 +2,8 @@
 
 #include "bench_runners.h"
 
+#include <shelf/runtime/speculative_budget.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -81,6 +83,9 @@ struct ServeCaseOptions {
     std::string dfly_dir;
     int dfly_drafts = 0;
     bool dfly_adaptive = false;
+    int spec_verify_budget = 0;
+    shelf::runtime::SpecBudgetPolicy spec_budget_policy =
+        shelf::runtime::SpecBudgetPolicy::Auto;
 };
 
 struct ServeConcurrencyResult {
@@ -128,6 +133,9 @@ struct ServeResult {
     bool dflash2_adaptive = false;
     int dfly_drafts = 0;
     bool dfly_adaptive = false;
+    int spec_verify_budget = 0;
+    shelf::runtime::SpecBudgetPolicy spec_budget_policy =
+        shelf::runtime::SpecBudgetPolicy::Auto;
     std::vector<ServeConcurrencyResult> runs;
 };
 
@@ -183,6 +191,8 @@ struct SuiteCliFlags {
     bool dfly_dir = false;
     bool dfly_drafts = false;
     bool dfly_adaptive = false;
+    bool spec_verify_budget = false;
+    bool spec_budget_policy = false;
     bool kv_pool_tokens = false;
 };
 
@@ -231,6 +241,9 @@ struct SuiteOptions {
     std::string dfly_dir;
     int dfly_drafts = 0;
     bool dfly_adaptive = false;
+    int spec_verify_budget = 0;
+    shelf::runtime::SpecBudgetPolicy spec_budget_policy =
+        shelf::runtime::SpecBudgetPolicy::Auto;
     uint64_t kv_pool_tokens = 0;
     std::string spec_path;
     std::string json_out;

@@ -1522,6 +1522,7 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
 namespace {
 struct SlotDfly {
     Hy4DflyAdaptiveController controller;
+    runtime::SpecSessionBudgetState budget_state{};
     size_t accepted = 0;
     size_t proposed = 0;
 
@@ -1540,6 +1541,7 @@ struct BatchLane {
     float *target_probs = nullptr;
     float *draft_probs = nullptr;
     size_t token_cap = 0;
+    uint64_t order_key = 0;
 };
 struct BatchStats {
     size_t rounds = 0, accepted = 0, tokens = 0;
@@ -1555,11 +1557,15 @@ struct BatchLayout {
     int first(int lane) const { return row_offsets.empty() ? lane * max_rows : row_offsets[lane]; }
     int rows(int lane) const { return first(lane + 1) - first(lane); }
 
-    BatchLayout(Ops &op, const std::vector<BatchLane> &lanes, int width, bool ragged) : max_rows(width) {
+    BatchLayout(Ops &op, const std::vector<BatchLane> &lanes, int width, bool ragged,
+                std::span<const int> lane_drafts = {}) : max_rows(width) {
         if (ragged) row_offsets.push_back(0);
-        for (auto &lane : lanes) {
+        for (size_t idx = 0; idx < lanes.size(); ++idx) {
+            const auto &lane = lanes[idx];
             priors.push_back(&lane.history);
-            int rows = ragged ? lane.dfly.controller.current_k + 1 : width;
+            int rows = ragged
+                ? (lane_drafts.empty() ? lane.dfly.controller.current_k + 1 : lane_drafts[idx] + 1)
+                : width;
             if (ragged) {
                 row_starts.insert(row_starts.end(), rows, row_offsets.back());
                 row_offsets.push_back(row_offsets.back() + rows);
@@ -1842,47 +1848,85 @@ struct BatchSync {
     std::array<int, 32> keep{};
 };
 void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &stats, bool adaptive,
-                  const std::function<void(int, int)> &emit, BatchSync *sync = nullptr) try {
+                  const std::function<void(int, int)> &emit, BatchSync *sync = nullptr,
+                  uint32_t spec_verify_budget = 0u,
+                  runtime::SpecBudgetPolicy spec_budget_policy = runtime::SpecBudgetPolicy::Auto) try {
     Ops &op = target.op;
     auto &gpu = op.gpu;
     op.batch_decode = true;
     op.arena.cursor = target.base;
-    int min_rows = max_verify_rows, max_rows = 1, total_rows = 0;
-    const bool concurrency_ar = adaptive && gpu.adaptive_ar_min > 0 && int(lanes.size()) >= gpu.adaptive_ar_min;
-    bool speculative = gpu.batch_draft && !concurrency_ar;
-    bool any_ar = false, any_draft = false;
-    for (auto &lane : lanes) {
-        const int k = lane.dfly.controller.prepare(lanes.size(), adaptive, gpu.adaptive_ar_min);
-        any_ar |= k == 0;
-        any_draft |= k > 0;
-    }
-    const bool mixed_ar = speculative && any_ar && any_draft;
-    speculative &= any_draft;
-    for (auto &lane : lanes) {
+    const uint32_t hw_cap = static_cast<uint32_t>(Hy4GroupedPlan::max_rows);
+    const uint32_t effective_budget =
+        spec_verify_budget > 0u ? std::min(spec_verify_budget, hw_cap) : hw_cap;
+    const int effective_ar_min = spec_verify_budget > 0u ? 0 : gpu.adaptive_ar_min;
+    const bool concurrency_ar =
+        spec_verify_budget == 0u && adaptive && gpu.adaptive_ar_min > 0 && int(lanes.size()) >= gpu.adaptive_ar_min;
+    const bool can_spec = gpu.batch_draft && !concurrency_ar;
+    std::vector<runtime::SpecBudgetSession> budget_sessions(lanes.size());
+    std::vector<uint32_t> allocated_u32(lanes.size(), 0u);
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        auto &lane = lanes[i];
         auto &controller = lane.dfly.controller;
-        if (gpu.batch_draft && adaptive && lanes.size() > 16 && controller.current_k > 4) {
+        int base_k = controller.prepare(lanes.size(), adaptive, effective_ar_min);
+        if (can_spec && adaptive && lanes.size() > 16 && controller.current_k > 4) {
             controller.current_k = 4;
             controller.rounds_since_switch = 0;
             ++controller.switches;
+            base_k = 4;
         }
-        int width = mixed_ar ? min_configured_draft_tokens + 1 : controller.current_k + 1;
-        min_rows = std::min(min_rows, width);
-        max_rows = std::max(max_rows, width);
-        total_rows += width;
-        size_t cap = lane.token_cap ? lane.token_cap : gpu.tokens;
-        speculative &= lane.history.size() + width <= cap && lane.generated.size() + 1 < size_t(lane.limit);
+        const size_t cap = lane.token_cap ? lane.token_cap : gpu.tokens;
+        const size_t kv_room = cap > lane.history.size() ? cap - lane.history.size() : 0;
+        const size_t gen_room = size_t(lane.limit) > lane.generated.size()
+            ? size_t(lane.limit) - lane.generated.size() : 0;
+        const uint32_t room_k = (kv_room >= 2 && gen_room >= 2)
+            ? static_cast<uint32_t>(std::min<size_t>({size_t(max_draft_tokens), kv_room - 1, gen_room - 1}))
+            : 0u;
+        const uint32_t desired = (can_spec && base_k > 0)
+            ? std::min(static_cast<uint32_t>(base_k), room_k) : 0u;
+        auto &bs = budget_sessions[i];
+        bs.desired_k = desired;
+        bs.min_useful_k = desired >= static_cast<uint32_t>(min_configured_draft_tokens)
+            ? static_cast<uint32_t>(min_configured_draft_tokens) : desired;
+        bs.has_acc_sample = lane.dfly.budget_state.spec_rounds > 0u;
+        bs.acc_ema = lane.dfly.budget_state.acc_ema;
+        bs.was_active = lane.dfly.budget_state.was_active;
+        bs.active_streak = lane.dfly.budget_state.active_streak;
+        bs.idle_streak = lane.dfly.budget_state.idle_streak;
+        bs.eligible = desired > 0u;
+        bs.order_key = lane.order_key;
     }
-    speculative &= max_rows > 1 && total_rows <= Hy4GroupedPlan::max_rows;
-    if (speculative && mixed_ar)
-        for (auto &lane : lanes)
-            if (lane.dfly.controller.current_k == 0)
-                lane.dfly.controller.start_probe();
-    int rows = speculative ? max_rows : 1;
-    BatchLayout layout(op, lanes, rows, speculative && min_rows != max_rows);
+    if (can_spec) {
+        runtime::SpecBudgetConfig bcfg{};
+        bcfg.verify_row_budget = effective_budget;
+        bcfg.policy = spec_budget_policy;
+        bcfg.engine = runtime::SpecEngineKind::DFly2;
+        (void)runtime::allocate_spec_draft_budget(budget_sessions, bcfg, allocated_u32);
+    }
+    std::vector<size_t> order(lanes.size());
+    for (size_t i = 0; i < lanes.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return allocated_u32[a] > allocated_u32[b];
+    });
+    std::vector<BatchLane> ordered_lanes;
+    std::vector<int> ordered_k;
+    ordered_lanes.reserve(lanes.size());
+    ordered_k.reserve(lanes.size());
+    size_t num_draft_lanes = 0;
+    for (size_t idx : order) {
+        ordered_lanes.push_back(lanes[idx]);
+        const int k = static_cast<int>(allocated_u32[idx]);
+        ordered_k.push_back(k);
+        if (k > 0) ++num_draft_lanes;
+    }
+    const bool speculative = num_draft_lanes > 0;
+    const int min_rows = speculative ? ordered_k.back() + 1 : 1;
+    const int max_rows = speculative ? ordered_k.front() + 1 : 1;
+    const int rows = speculative ? max_rows : 1;
+    BatchLayout layout(op, ordered_lanes, rows, speculative && min_rows != max_rows, ordered_k);
     if (gpu.kv_pages_total > 0) {
         if (op.rank == 0) {
-            for (size_t i = 0; i < lanes.size(); ++i) {
-                const auto &lane = lanes[i];
+            for (size_t i = 0; i < ordered_lanes.size(); ++i) {
+                const auto &lane = ordered_lanes[i];
                 if (!gpu.allocate_slot_pages(lane.slot, lane.history.size() + layout.rows(i)))
                     throw std::runtime_error("decode_batch の KV ページ割当に失敗しました");
             }
@@ -1899,18 +1943,42 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
     const size_t target_rep_before = perf_stats ? gpu.target_replays : 0;
     std::vector<int> ids;
     if (speculative) {
-        for (auto &lane : lanes)
+        for (size_t r = 0; r < num_draft_lanes; ++r) {
+            auto &lane = ordered_lanes[r];
             if (lane.options.temperature > 0) {
-                int drafts = mixed_ar ? min_configured_draft_tokens : lane.dfly.controller.current_k;
-                if (drafts > 0) {
-                    lane.target_probs = static_cast<float *>(op.arena.next((drafts + 1) * 120832 * sizeof(float)));
-                    lane.draft_probs = static_cast<float *>(op.arena.next(drafts * 120832 * sizeof(float)));
-                }
+                const int drafts = ordered_k[r];
+                lane.target_probs = static_cast<float *>(op.arena.next((drafts + 1) * 120832 * sizeof(float)));
+                lane.draft_probs = static_cast<float *>(op.arena.next(drafts * 120832 * sizeof(float)));
             }
+        }
         if (perf_stats) draft_begin = perf_now();
         if (!gpu.model.dfly_single_gpu || op.rank == 0) {
             size_t mark = op.arena.cursor;
-            ids = propose_batch(target, lanes, layout);
+            if (num_draft_lanes == ordered_lanes.size()) {
+                ids = propose_batch(target, ordered_lanes, layout);
+            } else {
+                std::vector<BatchLane> draft_lanes;
+                std::vector<int> draft_k;
+                draft_lanes.reserve(num_draft_lanes);
+                draft_k.reserve(num_draft_lanes);
+                for (size_t r = 0; r < num_draft_lanes; ++r) {
+                    draft_lanes.push_back(ordered_lanes[r]);
+                    draft_k.push_back(ordered_k[r]);
+                }
+                const bool draft_ragged = draft_k.front() != draft_k.back();
+                BatchLayout draft_layout(op, draft_lanes, max_rows, draft_ragged, draft_k);
+                const std::vector<int> draft_ids = propose_batch(target, draft_lanes, draft_layout);
+                ids.resize(layout.slots.size());
+                for (size_t r = 0; r < num_draft_lanes; ++r) {
+                    const int dfirst = draft_layout.first(int(r));
+                    const int vfirst = layout.first(int(r));
+                    const int width = layout.rows(int(r));
+                    std::copy_n(draft_ids.begin() + dfirst, width, ids.begin() + vfirst);
+                }
+                for (size_t r = num_draft_lanes; r < ordered_lanes.size(); ++r) {
+                    ids[layout.first(int(r))] = ordered_lanes[r].generated.back();
+                }
+            }
             op.arena.cursor = mark;
         }
         if (perf_stats)
@@ -1923,13 +1991,14 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
             gpu.all_barrier->arrive_and_wait();
         }
     } else {
-        for (auto &lane : lanes) ids.push_back(lane.generated.back());
+        for (auto &lane : ordered_lanes) ids.push_back(lane.generated.back());
     }
     if (perf_stats) verify_begin = perf_now();
     BatchGraphParams step;
     std::array<std::vector<uint8_t>, 4> engrams;
     const bool all_greedy =
-        std::all_of(lanes.begin(), lanes.end(), [](const BatchLane &lane) { return lane.options.temperature == 0; });
+        std::all_of(ordered_lanes.begin(), ordered_lanes.end(),
+                    [](const BatchLane &lane) { return lane.options.temperature == 0; });
     Mat h{};
     float *logits = nullptr;
     int *tokens = nullptr;
@@ -1941,7 +2010,7 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
     }
     std::vector<int> next(ids.size());
     if (layout.row_offsets.empty() && gpu.batch_input[op.rank] && target.target_graph && !gpu.target_capture_failed) {
-        auto key = batch_graph_key(target, lanes, rows, false);
+        auto key = batch_graph_key(target, ordered_lanes, rows, false);
         auto plan = capture_cached(op, gpu.target_graphs, gpu.target_victim, gpu.target_capture_failed, key,
             [&](GraphPlan &slot) {
                 Mat hidden = verify_batch(target, layout, ids, rows);
@@ -1977,7 +2046,7 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
         op.arena.cursor = key.workspace;
         if (plan) {
             replayed = true;
-            step = batch_step(op, lanes, ids, false);
+            step = batch_step(op, ordered_lanes, ids, false);
             checked(hipMemcpyAsync(&gpu.batch_input[op.rank]->step, &step, sizeof(step), hipMemcpyHostToDevice, op.stream));
             if (gpu.tp_size > 1) {
                 gather_batch_engram_layers_for_rank(gpu.model, op.rank, gpu.ranks, layout.priors, ids, {},
@@ -2039,7 +2108,7 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
     if (!device) {
         device = static_cast<int *>(op.arena.next(ids.size() * sizeof(int)));
         if (op.rank == 0 || !gpu.lm_head_tp || gpu.tp_size == 1)
-            sample_batch(op, lanes, logits, device, rows, 0, layout.row_offsets);
+            sample_batch(op, ordered_lanes, logits, device, rows, 0, layout.row_offsets);
         if (gpu.tp_size > 1 && gpu.lm_head_tp)
             gpu.tp_broadcast_ids(device, op.rank, int(ids.size()));
     }
@@ -2050,7 +2119,7 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
         if ((step_idx++ % 16) == 0 || !replayed || !layout.row_offsets.empty())
             fprintf(stderr,
                     "hy4_perf_ms batch_step=%zu c=%zu spec=%d rows=%d rag=%d rep=%d drep=%zu trep=%zu draft=%.2f verify=%.2f\n",
-                    step_idx, lanes.size(), int(speculative), rows, int(!layout.row_offsets.empty()), int(replayed),
+                    step_idx, ordered_lanes.size(), int(speculative), rows, int(!layout.row_offsets.empty()), int(replayed),
                     gpu.draft_replays - draft_rep_before, gpu.target_replays - target_rep_before, draft_step_ms,
                     verify_step_ms);
     }
@@ -2061,18 +2130,18 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
     }
     if (std::find(next.begin(), next.end(), -1) != next.end())
         throw std::runtime_error("有効な出力 logit がありません");
-    std::vector<std::vector<int>> lane_actual(lanes.size());
-    std::vector<int> lane_keep(lanes.size(), 1);
-    for (size_t r = 0; r < lanes.size(); ++r) {
-        auto &lane = lanes[r];
-        const int rows = layout.rows(r);
-        lane.max_written = std::max(lane.max_written, lane.history.size() + size_t(rows));
+    std::vector<std::vector<int>> lane_actual(ordered_lanes.size());
+    std::vector<int> lane_keep(ordered_lanes.size(), 1);
+    for (size_t r = 0; r < ordered_lanes.size(); ++r) {
+        auto &lane = ordered_lanes[r];
+        const int lane_rows = layout.rows(int(r));
+        lane.max_written = std::max(lane.max_written, lane.history.size() + size_t(lane_rows));
         if (!sync || op.rank == 0) {
-            int first = layout.first(r), keep = 1;
-            std::vector<int> actual(next.begin() + first, next.begin() + first + rows);
-            if (speculative && rows > 1) {
+            int first = layout.first(int(r)), keep = 1;
+            std::vector<int> actual(next.begin() + first, next.begin() + first + lane_rows);
+            if (speculative && lane_rows > 1) {
                 keep = verify_speculation(op, lane.target_probs, lane.draft_probs, int(lane.history.size()) + 1,
-                                          lane.options.seed, {ids.begin() + first + 1, ids.begin() + first + rows}, actual);
+                                          lane.options.seed, {ids.begin() + first + 1, ids.begin() + first + lane_rows}, actual);
             }
             lane_actual[r] = std::move(actual);
             lane_keep[r] = keep;
@@ -2080,29 +2149,38 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
     }
     if (sync) {
         if (op.rank == 0)
-            for (size_t r = 0; r < lanes.size(); ++r) {
+            for (size_t r = 0; r < ordered_lanes.size(); ++r) {
                 sync->actual[r] = lane_actual[r];
                 sync->keep[r] = lane_keep[r];
             }
         gpu.all_barrier->arrive_and_wait();
-        for (size_t r = 0; r < lanes.size(); ++r) {
+        for (size_t r = 0; r < ordered_lanes.size(); ++r) {
             lane_actual[r] = sync->actual[r];
             lane_keep[r] = sync->keep[r];
         }
         gpu.all_barrier->arrive_and_wait();
     }
-    for (size_t r = 0; r < lanes.size(); ++r) {
-        auto &lane = lanes[r];
-        int first = layout.first(r), rows = layout.rows(r), keep = lane_keep[r];
+    for (size_t r = 0; r < ordered_lanes.size(); ++r) {
+        auto &lane = ordered_lanes[r];
+        int first = layout.first(int(r)), lane_rows = layout.rows(int(r)), keep = lane_keep[r];
         const auto &actual = lane_actual[r];
-        if (speculative && rows > 1) {
+        if (speculative && lane_rows > 1) {
             ++stats.rounds;
             stats.accepted += keep - 1;
-            lane.dfly.proposed += rows - 1;
+            lane.dfly.proposed += lane_rows - 1;
             lane.dfly.accepted += keep - 1;
-            lane.dfly.controller.observe(keep - 1, lanes.size(), adaptive, gpu.adaptive_ar_min);
-        } else if (adaptive && gpu.batch_draft && !concurrency_ar && lane.dfly.controller.current_k == 0) {
-            lane.dfly.controller.observe_ar(lanes.size(), true, gpu.adaptive_ar_min);
+            lane.dfly.budget_state.observe_round(
+                static_cast<uint32_t>(keep - 1), static_cast<uint32_t>(lane_rows - 1));
+            if (lane_rows - 1 == lane.dfly.controller.current_k) {
+                lane.dfly.controller.observe(keep - 1, ordered_lanes.size(), adaptive, effective_ar_min);
+            } else {
+                ++lane.dfly.controller.rounds;
+            }
+        } else {
+            lane.dfly.budget_state.observe_round(0u, 0u);
+            if (adaptive && gpu.batch_draft && !concurrency_ar && lane.dfly.controller.current_k == 0) {
+                lane.dfly.controller.observe_ar(ordered_lanes.size(), true, effective_ar_min);
+            }
         }
         keep = std::min(keep, lane.limit - int(lane.generated.size()));
         if (!lane.ignore_eos) {
@@ -2110,7 +2188,7 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
             if (stop != actual.begin() + keep) keep = int(stop - actual.begin()) + 1;
         }
         if (gpu.batch_draft) {
-            Mat state = target.state.row(lane.slot * max_verify_rows, rows);
+            Mat state = target.state.row(lane.slot * max_verify_rows, lane_rows);
             checked(hipMemcpyAsync(state.p, h.row(first).p, state.bytes(), hipMemcpyDeviceToDevice, op.stream));
             if (keep > 1)
                 checked(hipMemcpyAsync(state.p, state.row(keep - 1).p, state.row(0).bytes(),
@@ -2210,11 +2288,16 @@ std::vector<std::vector<int>> generate_batch(Residency &gpu, const std::vector<s
                 if (generated[rank][s].size() < size_t(counts[s]) &&
                     (options.ignore_eos || generated[rank][s].back() != 120025))
                     lanes.push_back({int(s), int(s), counts[s], histories[rank][s], generated[rank][s], options,
-                                     written[s], slots[s], options.ignore_eos});
+                                     written[s], slots[s], options.ignore_eos, nullptr, nullptr, 0, uint64_t(s)});
             if (lanes.empty())
                 break;
+            const uint32_t batch_budget =
+                options.spec_verify_budget != 0u ? options.spec_verify_budget : gpu.spec_verify_budget;
+            const runtime::SpecBudgetPolicy batch_policy =
+                options.spec_budget_policy != runtime::SpecBudgetPolicy::Auto
+                    ? options.spec_budget_policy : gpu.spec_budget_policy;
             decode_batch(target, lanes, rank_stats[rank], use_adaptive, rank == 0 ? emit : std::function<void(int, int)>{},
-                         gpu.tp_size > 1 ? &sync : nullptr);
+                         gpu.tp_size > 1 ? &sync : nullptr, batch_budget, batch_policy);
         }
     });
     const auto &stats = rank_stats[0];
@@ -2257,6 +2340,8 @@ struct Hy4BatchSession::Impl {
     int draft_tokens;
     int idle_k;
     bool adaptive;
+    uint32_t spec_verify_budget = 0u;
+    runtime::SpecBudgetPolicy spec_budget_policy = runtime::SpecBudgetPolicy::Auto;
     Hy4DflyStats last_dfly;
     size_t finished_switches = 0;
     TpTeam team;
@@ -2284,7 +2369,9 @@ struct Hy4BatchSession::Impl {
     size_t max_prefix_entries = 64;
     Impl(Residency &gpu, Emit emit, Done done, int drafts, bool adaptive)
         : gpu(gpu), draft_tokens(Residency::resolve_draft_tokens(drafts ? drafts : gpu.draft_tokens)),
-          idle_k(draft_tokens), adaptive(adaptive || gpu.adaptive_draft), last_dfly{draft_tokens},
+          idle_k(draft_tokens), adaptive(adaptive || gpu.adaptive_draft),
+          spec_verify_budget(gpu.spec_verify_budget), spec_budget_policy(gpu.spec_budget_policy),
+          last_dfly{draft_tokens},
           team(gpu), emit(std::move(emit)), done(std::move(done)), states(gpu.max_slots),
           slot_swa_gen(gpu.max_slots, 0), slot_reserved_pages(gpu.max_slots, 0),
           max_prefix_entries(std::max<size_t>(size_t(gpu.max_slots) * 4, 64)) {
@@ -2689,11 +2776,12 @@ struct Hy4BatchSession::Impl {
                                  rank == 0 ? state.history : peer_histories[rank][s],
                                  rank == 0 ? state.generated : peer_generated[rank][s],
                                  state.request.options, rank == 0 ? state.max_written : peer_written[s],
-                                 state.dfly[rank], state.request.options.ignore_eos, nullptr, nullptr, cap});
+                                 state.dfly[rank], state.request.options.ignore_eos, nullptr, nullptr, cap,
+                                 state.admit_seq});
             }
             decode_batch(*targets[rank], lanes, rank == 0 ? stats : peer_stats[rank], adaptive,
                          rank == 0 ? emit : std::function<void(int, int)>{},
-                         gpu.tp_size > 1 ? &sync : nullptr);
+                         gpu.tp_size > 1 ? &sync : nullptr, spec_verify_budget, spec_budget_policy);
         });
         bool any_finished = false;
         for (size_t s : active_slots) {
@@ -2729,9 +2817,16 @@ void Hy4BatchSession::set_draft_tokens(int draft_tokens) {
             slot.controller.rounds_since_switch = 0;
             slot.controller.ar_steps_since_switch = 0;
             slot.controller.acc_ema = 0;
+            slot.budget_state.reset();
         }
     }
 }
+void Hy4BatchSession::set_spec_verify_budget(uint32_t budget, runtime::SpecBudgetPolicy policy) {
+    impl->spec_verify_budget = budget;
+    impl->spec_budget_policy = policy;
+}
+uint32_t Hy4BatchSession::spec_verify_budget() const { return impl->spec_verify_budget; }
+runtime::SpecBudgetPolicy Hy4BatchSession::spec_budget_policy() const { return impl->spec_budget_policy; }
 std::optional<Hy4DflyStats> Hy4BatchSession::slot_stats(int slot) const {
     const auto &state = impl->states.at(slot);
     if (!state) return std::nullopt;

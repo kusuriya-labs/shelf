@@ -633,6 +633,8 @@ bool run_serve_case_standard(shelf::engine::ComputeSession& session,
     result_out.ngram = resolve_case_ngram_enabled(sv, tp, ep);
     result_out.dflash2_drafts = sv.dflash2_drafts;
     result_out.dflash2_adaptive = sv.dflash2_adaptive;
+    result_out.spec_verify_budget = sv.spec_verify_budget;
+    result_out.spec_budget_policy = sv.spec_budget_policy;
 
     int64_t next_req_id = 1;
     for (int w = 0; w < sv.warmup; ++w) {
@@ -744,6 +746,8 @@ bool build_single_gpu_serve_compute_config(const SuiteOptions& opts,
     config.mtp_drafts = resolved.mtp_drafts;
     config.mtp_window = static_cast<uint32_t>(sv.mtp_window);
     config.mtp_sink = static_cast<uint32_t>(sv.mtp_sink);
+    config.spec_verify_budget = static_cast<uint32_t>(sv.spec_verify_budget);
+    config.spec_budget_policy = sv.spec_budget_policy;
     config.ngram.enabled = resolve_case_ngram_enabled(sv, 1, 1);
     config.ngram.num_drafts = static_cast<uint32_t>(sv.ngram_drafts);
     config.ngram.min_match = static_cast<uint32_t>(sv.ngram_min_match);
@@ -995,6 +999,8 @@ int run_single_gpu_standard_suite(const SuiteOptions& opts,
                 scfg.dflash_drafts = session->config().dflash2_drafts;
                 scfg.mtp_enabled = spec.serve.mode == ServeMode::Mtp;
                 scfg.mtp_drafts = static_cast<uint32_t>(spec.serve.mtp_drafts);
+                scfg.spec_verify_budget = static_cast<uint32_t>(spec.serve.spec_verify_budget);
+                scfg.spec_budget_policy = spec.serve.spec_budget_policy;
                 auto ctrl_res = shelf::engine::ServeController::create(*session, scfg);
                 if (!ctrl_res.ok()) {
                     std::fprintf(stderr, "serve controller create failed: %s\n",
@@ -1375,6 +1381,8 @@ int run_multi_gpu_standard_suite(const SuiteOptions& opts,
                 scfg.dflash_drafts = static_cast<uint32_t>(spec.serve.dflash2_drafts);
                 scfg.mtp_enabled = spec.serve.mode == ServeMode::Mtp;
                 scfg.mtp_drafts = static_cast<uint32_t>(spec.serve.mtp_drafts);
+                scfg.spec_verify_budget = static_cast<uint32_t>(spec.serve.spec_verify_budget);
+                scfg.spec_budget_policy = spec.serve.spec_budget_policy;
                 auto ctrl_res = shelf::engine::ServeController::create(*session, scfg);
                 if (!ctrl_res.ok()) {
                     std::fprintf(stderr, "serve controller create failed: %s\n",
@@ -1608,6 +1616,8 @@ int run_hy4_suite(const SuiteOptions& opts,
                 ? shelf::hy4::Residency::resolve_draft_tokens(sv.dfly_drafts)
                 : 0;
             sres.dfly_adaptive = sv.mode == ServeMode::DFly2 ? sv.dfly_adaptive : false;
+            sres.spec_verify_budget = sv.spec_verify_budget;
+            sres.spec_budget_policy = sv.spec_budget_policy;
 
             auto run_hy4_batch = [&](int concurrency, ServeConcurrencyResult& out_run) -> bool {
                 struct LaneState {
@@ -1677,6 +1687,11 @@ int run_hy4_suite(const SuiteOptions& opts,
                     is_ar ? true : sv.dfly_adaptive);
                 session_ptr = &session;
                 session.set_prefix_cache(sv.prefix_cache);
+                if (!is_ar) {
+                    session.set_spec_verify_budget(
+                        static_cast<uint32_t>(sv.spec_verify_budget),
+                        sv.spec_budget_policy);
+                }
                 if (sv.prefill_decode_interval >= 0) {
                     session.set_prefill_decode_interval(sv.prefill_decode_interval);
                 }
@@ -1698,6 +1713,9 @@ int run_hy4_suite(const SuiteOptions& opts,
                     req.options.ignore_eos = sv.ignore_eos;
                     req.options.draft_tokens = is_ar ? 0 : sres.dfly_drafts;
                     req.options.adaptive = is_ar ? true : sv.dfly_adaptive;
+                    req.options.spec_verify_budget =
+                        is_ar ? 0u : static_cast<uint32_t>(sv.spec_verify_budget);
+                    req.options.spec_budget_policy = sv.spec_budget_policy;
                     session.admit(std::move(req));
                 }
                 while (session.active() > 0u || session.queued() > 0u) {

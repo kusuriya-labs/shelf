@@ -14,6 +14,8 @@ struct Hy4BackendConfig {
     bool adaptive = false;
     bool prefix_cache = false;
     int prefill_decode_interval = 1;
+    uint32_t spec_verify_budget = 0u;
+    runtime::SpecBudgetPolicy spec_budget_policy = runtime::SpecBudgetPolicy::Auto;
 };
 
 Result<std::unique_ptr<runtime::IInferenceBackend>> create_hy4_backend(

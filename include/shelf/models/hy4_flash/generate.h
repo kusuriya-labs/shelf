@@ -16,6 +16,8 @@ struct Hy4BatchOptions {
     bool ignore_eos = false;
     int draft_tokens = 0;
     bool adaptive = false;
+    uint32_t spec_verify_budget = 0u;
+    runtime::SpecBudgetPolicy spec_budget_policy = runtime::SpecBudgetPolicy::Auto;
 };
 struct Hy4DflyStats {
     int draft_tokens = default_draft_tokens;
@@ -87,6 +89,10 @@ public:
     void cancel(int id);
     void step();
     void set_draft_tokens(int draft_tokens);
+    void set_spec_verify_budget(uint32_t budget,
+                                runtime::SpecBudgetPolicy policy = runtime::SpecBudgetPolicy::Auto);
+    uint32_t spec_verify_budget() const;
+    runtime::SpecBudgetPolicy spec_budget_policy() const;
     int draft_tokens() const;
     std::optional<Hy4DflyStats> slot_stats(int slot) const;
     Hy4DflyStats last_request_stats() const;

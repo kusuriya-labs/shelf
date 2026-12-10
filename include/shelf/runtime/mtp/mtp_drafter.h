@@ -80,6 +80,7 @@ struct MtpIterationOutput {
     std::array<int32_t, kMtpMaxDrafts + 1u> emitted{};
     uint32_t emitted_count = 0;
     int32_t pending_token = -1;
+    uint32_t num_drafts = 0;
     uint32_t num_accepted = 0;
     bool finished = false;
 };
@@ -499,6 +500,7 @@ struct MtpSpecBatchContext {
     uint32_t max_rows = 0u;
     uint32_t max_requests = 0u;
     uint32_t num_drafts = 0u;
+    uint32_t verify_row_budget = 0u;
     bool initialized = false;
     MtpShardedArgmaxSync sharded_argmax_sync{};
     std::unique_ptr<MtpRankWorkerPool, MtpRankWorkerPoolDeleter> rank_workers;
@@ -585,6 +587,8 @@ uint32_t mtp_adaptive_drafts_for_batch(
     uint32_t active_requests,
     uint32_t k1_min = 3u,
     uint32_t ar_min = 7u) noexcept;
+
+bool mtp_drafter_can_draft_now(const MtpDrafter& drafter) noexcept;
 
 uint32_t mtp_adaptive_drafts(
     uint32_t configured_drafts,

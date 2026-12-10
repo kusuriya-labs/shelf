@@ -40,6 +40,7 @@ public:
             config.adaptive);
         session_->set_prefix_cache(config.prefix_cache);
         session_->set_prefill_decode_interval(config.prefill_decode_interval);
+        session_->set_spec_verify_budget(config.spec_verify_budget, config.spec_budget_policy);
     }
 
     ~Hy4Backend() override {
@@ -85,6 +86,8 @@ public:
         hy4_req.options.top_p = req.sampling.top_p;
         hy4_req.options.draft_tokens = config_.draft_tokens;
         hy4_req.options.adaptive = config_.adaptive;
+        hy4_req.options.spec_verify_budget = config_.spec_verify_budget;
+        hy4_req.options.spec_budget_policy = config_.spec_budget_policy;
         try {
             internal_to_external_[internal_id] = external_id;
             external_to_internal_[external_id] = internal_id;

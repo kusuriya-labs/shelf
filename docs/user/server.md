@@ -124,6 +124,8 @@ Ready.
 | `--mtp` | checkpoint の MTP block を drafter として使う（複数 request を同時に処理する） |
 | `--no-mtp` | MTP を無効にする |
 | `--mtp-drafts MTP_DRAFTS` | MTP の draft tokens per round（default 自動: 1 層 Qwen4 は 2、その他は 4） |
+| `--spec-verify-budget SPEC_VERIFY_BUDGET` | 投機デコード（MTP / DFlash2 / DFly2）のステップ総 Verify 行予算 sum(1 + K_i) <= N（既定 0 = 自動） |
+| `--spec-budget-policy {auto,concentrate,balanced}` | Verify 行予算の割当ポリシー: auto \| concentrate \| balanced（既定 auto） |
 | `--ngram` | online n-gram / suffix 投機的デコードを有効にする（単一 GPU の MTP 時は既定有効） |
 | `--no-ngram` | online n-gram ハイブリッド投機を無効にする |
 | `--ngram-drafts NGRAM_DRAFTS` | n-gram の提案長の上限（既定 15、単独時は一致長に応じて 3/7/15） |

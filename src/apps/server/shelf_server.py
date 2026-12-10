@@ -236,6 +236,10 @@ def build_compute_argv(opts) -> list[str]:
             argv += ["--dfly-dir", opts.dfly_dir, "--dfly-drafts", str(opts.dfly_drafts)]
             if opts.dfly_adaptive:
                 argv.append("--dfly-adaptive")
+        if getattr(opts, "spec_verify_budget", 0):
+            argv += ["--spec-verify-budget", str(opts.spec_verify_budget)]
+        if getattr(opts, "spec_budget_policy", "auto") != "auto":
+            argv += ["--spec-budget-policy", opts.spec_budget_policy]
         if not opts.prefix_cache:
             argv += ["--prefix-cache", "0"]
         if getattr(opts, "kv_pool_tokens", None) is not None:
@@ -283,6 +287,10 @@ def build_compute_argv(opts) -> list[str]:
             argv += ["--dflash2-radix-topn", str(opts.dflash2_radix_topn)]
     if opts.mtp:
         argv += ["--mtp", "--mtp-drafts", str(_resolve_server_mtp_drafts(opts.model_dir, opts.mtp_drafts))]
+    if getattr(opts, "spec_verify_budget", 0):
+        argv += ["--spec-verify-budget", str(opts.spec_verify_budget)]
+    if getattr(opts, "spec_budget_policy", "auto") != "auto":
+        argv += ["--spec-budget-policy", opts.spec_budget_policy]
     single_gpu_mtp = (opts.mtp and opts.tensor_parallel == 1 and
                       opts.expert_parallel == 1 and opts.pipeline_parallel == 1)
     if opts.no_ngram:
@@ -880,6 +888,11 @@ def parse_args(argv=None):
     parser.add_argument("--no-mtp", action="store_false", dest="mtp", help="MTP を無効にする")
     parser.add_argument("--mtp-drafts", type=int, default=None,
                         help="MTP の draft tokens per round（default 自動: 1 層 Qwen4 は 2、その他は 4）")
+    parser.add_argument("--spec-verify-budget", type=int, default=0,
+                        help="投機デコード（MTP / DFlash2 / DFly2）のステップ総 Verify 行予算 sum(1 + K_i) <= N（既定 0 = 自動）")
+    parser.add_argument("--spec-budget-policy", default="auto",
+                        choices=("auto", "concentrate", "balanced"),
+                        help="Verify 行予算の割当ポリシー: auto | concentrate | balanced（既定 auto）")
     parser.add_argument("--ngram", action="store_true",
                         help="online n-gram / suffix 投機的デコードを有効にする"
                              "（単一 GPU の MTP 時は既定有効）")
@@ -1035,6 +1048,8 @@ def parse_args(argv=None):
         parser.error("--dflash2-tree-budget auto requires 7 drafts")
     if opts.mtp_drafts is not None and opts.mtp_drafts < 1:
         parser.error("--mtp-drafts must be >= 1")
+    if opts.spec_verify_budget < 0 or opts.spec_verify_budget > 8192:
+        parser.error("--spec-verify-budget must be between 0 and 8192")
     if opts.mtp and opts.dflash2_model_dir:
         parser.error("--mtp and --dflash2-model-dir are mutually exclusive")
     if not 1 <= opts.ngram_drafts <= 64:

@@ -288,7 +288,8 @@ int compute(int argc, char **argv) {
                 "[--max-new-tokens N] [--chunk N] [--prefill-decode-interval N] [--temperature T] [--seed N] "
                 "[--dump-logits PATH] [--repeats N] [--expert-parallel N] [--tensor-parallel N] "
                 "[--max-concurrent-requests N] [--batch-size N] [--batch-input-files PATH1,PATH2,...] "
-                "[--batch-max-new-tokens N1,N2,...] [--prefix-cache 0|1]");
+                "[--batch-max-new-tokens N1,N2,...] [--prefix-cache 0|1] "
+                "[--spec-verify-budget N] [--spec-budget-policy auto|concentrate|balanced]");
             return 0;
         }
         bool implicit = std::string_view(argv[1]).starts_with("--");
@@ -299,6 +300,8 @@ int compute(int argc, char **argv) {
         Path input, logits_file;
         int count = 32, chunk = 64, repeats = 1, ep = 0, tp = 1, batch_size = 1, max_concurrent = 1,
             dfly_drafts = 0, prefix_cache = 1, prefill_decode_interval = -1, moe_host_experts = 0;
+        uint32_t spec_verify_budget = 0;
+        runtime::SpecBudgetPolicy spec_budget_policy = runtime::SpecBudgetPolicy::Auto;
         bool dfly_adaptive = false, moe_cpu = false;
         std::string batch_files, batch_counts;
         float temperature = 0;
@@ -333,6 +336,17 @@ int compute(int argc, char **argv) {
                 draft = value;
             else if (key == "--dfly-drafts")
                 dfly_drafts = Residency::parse_draft_tokens(value);
+            else if (key == "--spec-verify-budget") {
+                uint32_t parsed = 0;
+                auto end = value.data() + value.size();
+                auto [p, err] = std::from_chars(value.data(), end, parsed);
+                if (p != end || err != std::errc{} || parsed > 8192u)
+                    throw std::runtime_error("spec-verify-budget の値が不正です");
+                spec_verify_budget = parsed;
+            } else if (key == "--spec-budget-policy") {
+                if (!runtime::parse_spec_budget_policy(value, spec_budget_policy))
+                    throw std::runtime_error("spec-budget-policy の値が不正です");
+            }
             else if (key == "--presence-penalty") {
                 double penalty = 0.0;
                 auto end = value.data() + value.size();
@@ -471,6 +485,8 @@ int compute(int argc, char **argv) {
         for (;;) {
             Residency gpu(checkpoint, tokens, mode == "generate" ? batch_size : max_concurrent, kv_pool_tokens,
                           dfly_drafts, dfly_adaptive);
+            gpu.spec_verify_budget = spec_verify_budget;
+            gpu.spec_budget_policy = spec_budget_policy;
             try {
                 auto status = gpu.reserve();
                 if (!status.ok())
@@ -496,7 +512,10 @@ int compute(int argc, char **argv) {
                         checkpoint.populate_engram(false);
                     for (int pass = 0; pass < repeats; ++pass) {
                         if (batch_size > 1) {
-                            auto results = generate_batch(gpu, prompts, counts, {chunk, temperature, seed});
+                            Hy4BatchOptions batch_opts{chunk, temperature, seed};
+                            batch_opts.spec_verify_budget = spec_verify_budget;
+                            batch_opts.spec_budget_policy = spec_budget_policy;
+                            auto results = generate_batch(gpu, prompts, counts, batch_opts);
                             for (size_t slot = 0; slot < results.size(); ++slot) {
                                 printf("GENERATED_IDS[%zu]=", slot);
                                 for (size_t i = 0; i < results[slot].size(); ++i)

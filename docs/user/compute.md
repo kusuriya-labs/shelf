@@ -124,6 +124,8 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--mtp-sink N` | attention-sink tokens kept before the window |
 | `--mtp-drafts N` | speculative draft tokens per round (default auto: 2 for Qwen4 1-layer MTP, 7 otherwise; max 31) |
 | `--mtp-stats 0\|1` | print MTP speculative decode statistics (default 1) |
+| `--spec-verify-budget N` | total speculative verify row budget per step limiting sum(1 + K_i) <= N across active sessions (default 0 = auto) |
+| `--spec-budget-policy MODE` | speculative verify budget allocation policy: auto \| concentrate \| balanced (default auto) |
 | `--ngram` | enable online n-gram / suffix speculative decoding (standalone verify when no drafter, or hybrid prompt copy with --dflash2-model-dir / --mtp; auto-enabled with --mtp on single GPU unless --no-ngram is set) |
 | `--no-ngram` | disable online n-gram hybrid speculation |
 | `--ngram-drafts N` | maximum n-gram draft tokens per round (default 15; standalone supports 3, 7, or 15 with HIP Graph verify) |

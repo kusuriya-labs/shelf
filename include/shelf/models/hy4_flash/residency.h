@@ -6,6 +6,7 @@
 #include <shelf/models/hy4_flash/checkpoint.h>
 #include <shelf/models/hy4_flash/sync.h>
 #include <shelf/models/hy4_flash/graph.h>
+#include <shelf/runtime/speculative_budget.h>
 #include <algorithm>
 #include <atomic>
 #include <future>
@@ -90,6 +91,8 @@ struct Residency {
     bool batch_draft;
     bool adaptive_draft = false;
     int adaptive_ar_min = default_adaptive_ar_min;
+    uint32_t spec_verify_budget = 0u;
+    runtime::SpecBudgetPolicy spec_budget_policy = runtime::SpecBudgetPolicy::Auto;
     bool dfly_head_screen = false;
     bool dfly_head_screen_sharded = false;
     uint32_t dfly_head_screen_hot = 32u;

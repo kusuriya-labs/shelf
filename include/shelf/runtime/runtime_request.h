@@ -4,6 +4,7 @@
 #include <shelf/runtime/scheduling_types.h>
 #include <shelf/runtime/dflash2_spec_decoder.h>
 #include <shelf/runtime/dflash2/dflash2_adaptive_state.h>
+#include <shelf/runtime/speculative_budget.h>
 #include <shelf/runtime/ja_langmix_guard.h>
 #include <shelf/runtime/online_ngram.h>
 #include <shelf/inference/scheduling/stop_tokens.h>
@@ -53,6 +54,7 @@ struct DFlash2RequestSession {
     DFlash2SpecTiming timing{};
     uint32_t adaptive_rows = 0;
     DFlash2AdaptiveController adaptive;
+    SpecSessionBudgetState budget_state{};
     int32_t pending_token = -1;
     bool ready = false;
 };

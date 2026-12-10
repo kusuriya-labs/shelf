@@ -9,6 +9,7 @@
 #include <shelf/runtime/online_ngram.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/runtime/scheduling_types.h>
+#include <shelf/runtime/speculative_budget.h>
 #include <shelf/runtime/state_types.h>
 #include <shelf/runtime/runtime_request.h>
 #include <shelf/runtime/prefix_cache.h>
@@ -79,6 +80,8 @@ struct ComputeConfig {
     uint32_t mtp_drafts = 0;
     uint32_t mtp_window = 4096;
     uint32_t mtp_sink = 64;
+    uint32_t spec_verify_budget = 0;
+    runtime::SpecBudgetPolicy spec_budget_policy = runtime::SpecBudgetPolicy::Auto;
     runtime::OnlineNgramConfig ngram{};
     uint32_t hybrid_copy_drafts() const noexcept {
         if (!ngram.enabled || tp != 1u || expert_parallel != 1u ||

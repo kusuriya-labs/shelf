@@ -16,7 +16,7 @@ struct GdnCommitEntry {
 };
 
 struct GdnCommitBatch {
-    static constexpr uint32_t capacity = 16;
+    static constexpr uint32_t capacity = 64;
     uint32_t count = 0;
     GdnCommitEntry entries[capacity]{};
 };

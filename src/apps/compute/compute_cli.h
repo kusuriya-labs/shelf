@@ -6,6 +6,7 @@
 #include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/scheduling_types.h>
+#include <shelf/runtime/speculative_budget.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -92,6 +93,9 @@ struct ComputeOptions {
     unsigned long mtp_window = 4096;
     unsigned long mtp_sink = 64;
     int mtp_stats = 1;
+    unsigned long spec_verify_budget = 0;
+    shelf::runtime::SpecBudgetPolicy spec_budget_policy =
+        shelf::runtime::SpecBudgetPolicy::Auto;
     bool ngram = false;
     bool no_ngram = false;
     unsigned long ngram_drafts = 15;

@@ -4274,6 +4274,12 @@ Status shutdown_mtp_spec_batch_context(MtpSpecBatchContext& context) noexcept {
     return first_error;
 }
 
+bool mtp_drafter_can_draft_now(const MtpDrafter& drafter) noexcept {
+    if (!drafter.needs_block_align) return true;
+    return drafter.window_tokens != 0u && drafter.ring_pages != 0u &&
+           drafter.last_position % kDraftWindowBlockTokens == 0u;
+}
+
 static uint32_t available_drafts(MtpDrafter& drafter, const MtpSpecBatchSlot& slot) {
     const uint32_t cap =
         slot.precomputed_drafts != nullptr ? drafter.verify_capacity : drafter.num_drafts;
@@ -5367,6 +5373,7 @@ Result<MtpSpecBatchOutput> mtp_verify_wavefront(
 
     for (std::size_t i = 0u; i < count; ++i) {
         MtpDrafter& drafter = *slots[i].drafter;
+        results[i].num_drafts = plans[i].decode_only ? 0u : plans[i].drafts;
         results[i].num_accepted = accepted[i];
         if (stopped[i] == 0) {
             drafter.sample_index += committed[i];
@@ -5438,6 +5445,12 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
         ? verify_row_budget : ::shelf::kernel::kGdnRecurrenceVerifyBatchRows;
     const uint32_t chunk_max_rows = std::min({kernel_max_rows, context.max_rows,
         target_config.max_batch_rows, target_config.max_scheduled_output_rows});
+    const uint32_t copy_max_rows = context.verify_row_budget != 0u
+        ? std::min(context.max_rows, context.verify_row_budget)
+        : context.max_rows;
+    const uint32_t copy_chunk_cap = context.verify_row_budget != 0u
+        ? std::min(chunk_max_rows, context.verify_row_budget)
+        : chunk_max_rows;
     auto snap_multi_copy_count = [](uint32_t count, uint32_t base_k) noexcept -> uint32_t {
         if (count <= base_k) return count;
         if (count >= 15u) return 15u;
@@ -5460,7 +5473,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
                 const uint32_t limit = mtp_copy_limit(*slots[0].drafter, *context.target,
                                                       slots[0].sequence->position,
                                                       slots[0].remaining_tokens,
-                                                      slots[0].page_tokens, context.max_rows);
+                                                      slots[0].page_tokens, copy_max_rows);
                 const uint32_t neural_k =
                     std::min(available_drafts(*slots[0].drafter, slots[0]), limit);
                 if (neural_k != 0u) {
@@ -5509,15 +5522,15 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
             }
             if (active_draft_slots > 0u && all_have_matcher) {
                 const uint32_t uniform_cap =
-                    chunk_max_rows >= active_draft_slots * 2u
-                        ? chunk_max_rows / active_draft_slots - 1u
+                    copy_chunk_cap >= active_draft_slots * 2u
+                        ? copy_chunk_cap / active_draft_slots - 1u
                         : 0u;
                 uint32_t skip_total_rows = 0u;
                 for (std::size_t i = 0u; i < slots.size(); ++i) {
                     if (base_drafts[i] == 0u) continue;
                     const uint32_t single_limit = mtp_copy_limit(
                         *slots[i].drafter, *context.target, slots[i].sequence->position,
-                        slots[i].remaining_tokens, slots[i].page_tokens, context.max_rows);
+                        slots[i].remaining_tokens, slots[i].page_tokens, copy_max_rows);
                     const uint32_t max_k = uniform_cap > base_drafts[i]
                         ? std::min(single_limit, uniform_cap)
                         : std::min(single_limit, base_drafts[i]);
@@ -5533,7 +5546,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
                     slots[i].matcher->trim_hybrid_copy(copy_preps[i], snapped);
                     skip_total_rows += snapped + 1u;
                 }
-                if (skip_slots == active_draft_slots && skip_total_rows <= chunk_max_rows) {
+                if (skip_slots == active_draft_slots && skip_total_rows <= copy_chunk_cap) {
                     hybrid_slots.assign(slots.begin(), slots.end());
                     for (std::size_t i = 0u; i < slots.size(); ++i) {
                         if (copy_preps[i].skip_drafter) {
@@ -5555,7 +5568,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
             if (slots[0].precomputed_drafts == nullptr) {
                 extend_mtp_draft_from(copy_preps[0], slots[0].matcher, *slots[0].drafter,
                                       *context.target, drafts[0], slots[0].remaining_tokens,
-                                      slots[0].page_tokens, context.max_rows);
+                                      slots[0].page_tokens, copy_max_rows);
             }
         } else if (!all_skip_applied && slots.size() <= 4u) {
             for (std::size_t i = 0u; i < slots.size(); ++i) {
@@ -5609,7 +5622,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
                 const uint32_t limit = mtp_copy_limit(*slot.drafter, *context.target,
                                                       slot.sequence->position,
                                                       slot.remaining_tokens, slot.page_tokens,
-                                                      context.max_rows);
+                                                      copy_max_rows);
                 const uint32_t neural_k = std::min(effective, limit);
                 if (neural_k != 0u) {
                     copy_prep = slot.matcher->prepare_single_mtp_copy(
@@ -5632,7 +5645,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
             if (slots.size() == 1u && slot.precomputed_drafts == nullptr) {
                 extend_mtp_draft_from(copy_prep, slot.matcher, *slot.drafter, *context.target,
                                       drafts[i], slot.remaining_tokens, slot.page_tokens,
-                                      context.max_rows);
+                                      copy_max_rows);
             }
             if (!drafts[i].decode_only) total_rows += drafts[i].drafts + 1u;
         }
@@ -5824,6 +5837,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
                 slot_out.emitted[0] = tok;
                 slot_out.emitted_count = 1u;
                 slot_out.pending_token = tok;
+                slot_out.num_drafts = 0u;
                 slot_out.num_accepted = 0u;
                 slot_out.finished = !slot.ignore_eos &&
                     shelf::scheduling::is_stop_token(context.target->config.stop_tokens, tok);
@@ -5843,6 +5857,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
                 chunk_committed[c] = accepted_drafts + 1u;
                 MtpIterationOutput slot_out;
                 slot_out.finished = stopped;
+                slot_out.num_drafts = drafts[i].drafts;
                 slot_out.num_accepted = accepted_drafts;
                 slot_out.emitted_count = std::min(
                     static_cast<uint32_t>(accepted_result.emitted_tokens.size()),

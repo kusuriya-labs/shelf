@@ -51,23 +51,36 @@ inline uint32_t select_dflash2_adaptive(std::span<RuntimeRequest*> active,
     const uint32_t batch_size = ordinary + static_cast<uint32_t>(candidates.size());
     std::stable_sort(candidates.begin(), candidates.end(),
                      [](const RuntimeRequest* a, const RuntimeRequest* b) {
-                         const bool sampled_a = a->dflash->adaptive.rounds != 0u;
-                         const bool sampled_b = b->dflash->adaptive.rounds != 0u;
+                         const bool sampled_a = a->dflash->budget_state.spec_rounds != 0u ||
+                             a->dflash->adaptive.rounds != 0u;
+                         const bool sampled_b = b->dflash->budget_state.spec_rounds != 0u ||
+                             b->dflash->adaptive.rounds != 0u;
                          if (sampled_a != sampled_b) return sampled_a;
-                         if (a->dflash->adaptive.acc_ema != b->dflash->adaptive.acc_ema)
-                             return a->dflash->adaptive.acc_ema > b->dflash->adaptive.acc_ema;
+                         const double ema_a = a->dflash->budget_state.spec_rounds != 0u
+                             ? a->dflash->budget_state.acc_ema : a->dflash->adaptive.acc_ema;
+                         const double ema_b = b->dflash->budget_state.spec_rounds != 0u
+                             ? b->dflash->budget_state.acc_ema : b->dflash->adaptive.acc_ema;
+                         if (ema_a != ema_b) return ema_a > ema_b;
                          return a->id < b->id;
                      });
     const uint32_t cap = verify_row_budget == 0u ? dflash2_policy_max_sessions()
         : std::min(dflash2_policy_max_sessions(), verify_row_budget);
-    uint32_t admitted = 0u;
+    std::vector<RuntimeRequest*> admitted_reqs;
+    std::vector<uint32_t> admitted_rooms;
+    std::vector<SpecBudgetSession> budget_sessions;
+    admitted_reqs.reserve(candidates.size());
+    admitted_rooms.reserve(candidates.size());
+    budget_sessions.reserve(candidates.size());
+    uint32_t overflow_ordinary = 0u;
     for (RuntimeRequest* request : candidates) {
         DFlash2RequestSession& session = *request->dflash;
-        if (binding.num_drafts == 0u || admitted >= cap || ordinary + admitted >= cap) {
+        if (binding.num_drafts == 0u || admitted_reqs.size() >= cap ||
+            ordinary + admitted_reqs.size() >= cap) {
             session.adaptive_rows = 0u;
+            ++overflow_ordinary;
             continue;
         }
-        const uint32_t k = session.adaptive.apply_batch_limit(batch_size, verify_row_budget);
+        const uint32_t k = session.adaptive.apply_batch_limit(batch_size, 0u);
         const uint32_t remaining = request->max_new_tokens - request->generated_tokens;
         const uint32_t position = request->sequence.position;
         const uint32_t room = request->sequence.max_seq_len > position
@@ -80,8 +93,33 @@ inline uint32_t select_dflash2_adaptive(std::span<RuntimeRequest*> active,
             (!session.decoder || !dflash2_can_capture_boundary(*session.decoder))) {
             limit = std::min(limit, config.page_tokens - position % config.page_tokens - 1u);
         }
-        session.adaptive_rows = room != 0u ? limit + 1u : 0u;
-        if (session.adaptive_rows != 0u) ++admitted;
+        SpecBudgetSession bs{};
+        bs.desired_k = limit;
+        bs.min_useful_k = limit >= 2u ? 2u : limit;
+        bs.has_acc_sample = session.budget_state.spec_rounds > 0u || session.adaptive.rounds > 0u;
+        bs.acc_ema = session.budget_state.spec_rounds > 0u
+            ? session.budget_state.acc_ema : session.adaptive.acc_ema;
+        bs.was_active = session.budget_state.was_active;
+        bs.active_streak = session.budget_state.active_streak;
+        bs.idle_streak = session.budget_state.idle_streak;
+        bs.eligible = limit > 0u && room != 0u;
+        bs.order_key = request->id;
+        admitted_reqs.push_back(request);
+        admitted_rooms.push_back(room);
+        budget_sessions.push_back(bs);
+    }
+    std::vector<uint32_t> allocated(admitted_reqs.size(), 0u);
+    if (!admitted_reqs.empty()) {
+        SpecBudgetConfig bcfg{};
+        bcfg.verify_row_budget = verify_row_budget;
+        bcfg.reserved_rows = ordinary + overflow_ordinary;
+        bcfg.policy = binding.budget_policy;
+        bcfg.engine = SpecEngineKind::DFlash2;
+        (void)allocate_spec_draft_budget(budget_sessions, bcfg, allocated);
+    }
+    for (std::size_t i = 0u; i < admitted_reqs.size(); ++i) {
+        DFlash2RequestSession& session = *admitted_reqs[i]->dflash;
+        session.adaptive_rows = admitted_rooms[i] != 0u ? allocated[i] + 1u : 0u;
         if (binding.stats != nullptr) {
             auto& counts = binding.stats->adaptive_k_counts;
             if (counts.size() < static_cast<std::size_t>(binding.num_drafts) + 1u)

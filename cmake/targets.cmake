@@ -101,6 +101,11 @@ target_compile_options(shelf_head_screen PRIVATE -Wall -Wextra -Wpedantic -Werro
 set_target_properties(shelf_head_screen PROPERTIES POSITION_INDEPENDENT_CODE ON)
 shelf_set_hip_archs(shelf_head_screen)
 
+add_library(shelf_spec_budget STATIC src/shelf/runtime/speculative_budget.cpp)
+target_compile_features(shelf_spec_budget PRIVATE cxx_std_20)
+target_include_directories(shelf_spec_budget PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_compile_options(shelf_spec_budget PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+
 add_library(shelf_hy4_model STATIC
     src/shelf/models/hy4_flash/checkpoint.cpp
     src/shelf/models/hy4_flash/graph.cpp
@@ -114,7 +119,7 @@ add_library(shelf_hy4_model STATIC
     src/shelf/models/hy4_flash/generate.hip
 )
 target_include_directories(shelf_hy4_model SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_hy4_model PUBLIC shelf_io shelf_gpu shelf_hy4_flash shelf_head_screen shelf_cpu_moe_runtime shelf_quant_reference)
+target_link_libraries(shelf_hy4_model PUBLIC shelf_io shelf_gpu shelf_hy4_flash shelf_head_screen shelf_cpu_moe_runtime shelf_quant_reference shelf_spec_budget)
 set_target_properties(shelf_hy4_model PROPERTIES HIP_ARCHITECTURES gfx1201)
 
 if(SHELF_HIP_GRAPH)
@@ -304,7 +309,7 @@ add_library(shelf_runtime STATIC
 target_compile_features(shelf_runtime PRIVATE cxx_std_20)
 target_include_directories(shelf_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_runtime SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_runtime PUBLIC shelf_core shelf_gpu shelf_kernels_fused)
+target_link_libraries(shelf_runtime PUBLIC shelf_core shelf_gpu shelf_kernels_fused shelf_spec_budget)
 target_compile_options(shelf_runtime PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_runtime)
 

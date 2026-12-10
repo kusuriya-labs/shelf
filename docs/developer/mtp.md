@@ -92,11 +92,12 @@ Qwen4-35B-A3B の受理数、速度、通常生成との ID 一致範囲は
   ring 窓が有効な場合は、MTP 41 層目ウォームアップ自体を省略する。prefix cache 有効時は
   page 境界を保存するため admit 時に `mtp_spec_prefill` を使う。スナップショットは有効な KV の開始位置と sink・境界整列の状態も保存する。
 - 思考トークンの予算を指定した要求では、残りの予算で検証行数を制限する。予算を使い切った場合は次の生成位置に終了トークンを置き、その後のサンプリング設定を適用する。同じラウンドでは、検証バッチの空き枠に境界の要求を 1 行ずつ加える。入りきらない要求と、全要求のドラフト数が 0 のラウンドは `DECODE` で処理する。
-- 各 round では同時実行 request 数 `b` に応じてドラフト数を適応制御する（`SHELF_MTP_ADAPTIVE_K=1`
-  既定有効。単一 GPU で 64 行の Verify Megakernel が使える場合、`b <= 16` は設定値 `K`、`b = 17..32` は `min(K, 1)`、`b >= 33` は `K = 0`。マルチ GPU 非同期 MTP 経路では検証チャンク上限 8 要求に合わせて `K <= 2` は `b <= 8` で `K`・`b >= 9` で `K = 0`、`K >= 3` は `b <= 16` で `K`・`b >= 17` で `K = 0`。その他の構成の切替点は 3 件と 7 件）。
-  `K = 0` のスロットは直列 `B=1` ではなく単一のバッチ `DECODE` forward にまとめて実行する。
-  AR 実行後に同時実行数が減って MTP へ復帰する際は、ring 窓マスクの 4-token ブロック境界
-  （`last_position % 4 == 0`）に揃った時点で `kv_valid_from` を更新して未書込 KV 参照を防ぐ。ring 窓を使わずにドラフト KV に欠落が生じた要求は、終了まで AR を続ける。
+- 各 round では共通の Verify 行予算アロケータ（`include/shelf/runtime/speculative_budget.h`）により、全 active セッションの合計 Verify 行数 `Σ(1 + K_i) <= B` を満たすよう per-session のドラフト数 `K_i` を決定する。
+  - `--spec-verify-budget B`（既定 `0` = 自動）と `--spec-budget-policy auto|concentrate|balanced`（既定 `auto`）を指定できる。MTP の `auto` は `concentrate` となり、単一 GPU で 64 行の Verify Megakernel が使える場合は既定予算 `B = 64` を用いる（`SHELF_MTP_ADAPTIVE_K=0` や `SHELF_MTP_ADAPTIVE_K1_MIN` / `SHELF_MTP_ADAPTIVE_AR_MIN` 指定時は従来のしきい値制御に従う）。
+  - `concentrate` は各セッションの受理率 EMA と粘着ヒステリシス（`fairness_quantum` ラウンド内の継続ボーナス＋待機セッションへの穏やかな aging）に基づき、上位の eligible セッションへ優先的にフル `K` を集中配分し、残りを `K = 0`（1 行アンカー）とする。`needs_block_align` 待ちで当ステップのドラフトが不可能なスロットは割当前に `eligible = false` として除外する。
+  - `K = 0` のスロットはドラフタ forward を実行せず、同じ Target Verify チャンクに 1 行アンカーとして混載する（全スロットが `K = 0` のラウンドやチャンク超過分は単一のバッチ `DECODE` forward で実行する）。
+  - AR 実行後に同時実行数が減って MTP へ復帰する際は、ring 窓マスクの 4-token ブロック境界
+    （`last_position % 4 == 0`）に揃った時点で `kv_valid_from` を更新して未書込 KV 参照を防ぐ。ring 窓を使わずにドラフト KV に欠落が生じた要求は、終了まで AR を続ける。
 - 融合 verify を使う target は active な request の target verify を 1 forward にまとめる。
   融合する request の数は round ごとに変わるため、融合 verify では数値が round の row 数に
   依存しないことが要件になる（下記「verify の行数不変性」）。
@@ -325,9 +326,9 @@ prompt を `executor.config.max_batch_rows` 単位で chunk prefill する。
 `pool.recurrent_base` を直接書き換えずに GDN spec history（conv）と compact log のみを
 記録する。target GDN の snapshot コピーは行わず、次を順に行う。
 
-1. partial accept（`accepted < K`）時は `restore_gdn_spec_conv`（バッチ経路ではチャンク全体を 1 起動で処理する `restore_gdn_spec_conv_batch`）で `gdn_history` から受理 prefix の conv を復元し、QSA / PLE history もバッチ融合カーネル `launch_mtp_restore_spec_state_batch`（`mtp_batch_ops.hip`）で最大 16 要求分を 1 起動で復元する。
+1. partial accept（`accepted < K`）時は `restore_gdn_spec_conv`（バッチ経路ではチャンク全体を 1 起動で処理する `restore_gdn_spec_conv_batch`）で `gdn_history` から受理 prefix の conv を復元し、QSA / PLE history もバッチ融合カーネル `launch_mtp_restore_spec_state_batch`（`mtp_batch_ops.hip`）で最大 64 要求分を 1 起動で復元する。
    同じ起動の復元先スロットは要求ごとに独立し、読み出し元の履歴とは別のプール領域にある。
-2. full accept（`accepted == K`）・partial accept（`accepted < K`）とも、`commit_gdn_compact_log`（バッチ経路ではスロットごとに異なる受理行数を単一カーネルで一括確定する `commit_gdn_compact_log_batch`）を実行して受理 `accepted + 1` row の recurrent state を確定する。バッチ経路はスロット番号、ログの先頭行と受理行数を最大 16 要求分、カーネル引数で値渡しする。0 行の要求は状態を更新しない。
+2. full accept（`accepted == K`）・partial accept（`accepted < K`）とも、`commit_gdn_compact_log`（バッチ経路ではスロットごとに異なる受理行数を単一カーネルで一括確定する `commit_gdn_compact_log_batch`）を実行して受理 `accepted + 1` row の recurrent state を確定する。バッチ経路はスロット番号、ログの先頭行と受理行数を最大 64 要求分、カーネル引数で値渡しする。0 行の要求は状態を更新しない。
 3. target sequence の `position` を `position + accepted + 1` にし、必要な page 数まで
    rollback する。
 
