@@ -40,7 +40,7 @@ __device__ __forceinline__ void gemm(const int8_t *codes, const float *scales, c
                                                 n, groups * 128, groups, 1, 0, 0);
 }
 
-template<int K, int N, int Splits>
+template<int K, int N, int Splits, bool Allow5 = false>
 __device__ __forceinline__ float4 project(const int8_t *codes, const float *scales, Hy4ExpertProjection m,
                                           float *partial, int tile) {
     const int c = tile * 128 + (threadIdx.x & 31) * 4;
@@ -51,8 +51,14 @@ __device__ __forceinline__ float4 project(const int8_t *codes, const float *scal
         const uint32_t *w = m.trellis + (size_t(g) * 4 * N + tile * 64) * m.bits;
         if (m.bits == 3)
             gemm<3>(codes + g * 128, scales + g, w, partial, groups, N);
-        else
+        else if constexpr (Allow5) {
+            if (m.bits == 5)
+                gemm<5>(codes + g * 128, scales + g, w, partial, groups, N);
+            else
+                gemm<4>(codes + g * 128, scales + g, w, partial, groups, N);
+        } else {
             gemm<4>(codes + g * 128, scales + g, w, partial, groups, N);
+        }
         __syncthreads();
         if (threadIdx.x < 32) {
             float4 p = reinterpret_cast<const float4 *>(partial)[threadIdx.x];
@@ -92,7 +98,7 @@ __global__ __launch_bounds__(256) void hy4_persistent_gate_up(const uint16_t *x,
                 return project<1536, 1536, 1>(codes, scales, proj, partial, tile);
             }
             prepare<3072>(x, proj, codes, scales);
-            return project<3072, 1536, 8>(codes, scales, proj, partial, tile);
+            return project<3072, 1536, 8, true>(codes, scales, proj, partial, tile);
         };
         float4 g = run(gate);
         float4 u = run(up);
@@ -119,7 +125,7 @@ __global__ __launch_bounds__(256) void hy4_persistent_down(const Hy4ExpertProjec
         int slot = routed ? (task - 24) / 12 : 16, tile = routed ? task % 12 : task;
         auto m = routed ? experts[3 * work->routes[slot].expert + 2] : shared;
         float4 v = routed ? project<1536, 1536, 1>(work->codes[slot], work->scales[slot], m, partial, tile)
-                          : project<1536, 3072, 4>(work->codes[slot], work->scales[slot], m, partial, tile);
+                          : project<1536, 3072, 4, true>(work->codes[slot], work->scales[slot], m, partial, tile);
         if (threadIdx.x < 32) {
             int c = tile * 128 + threadIdx.x * 4;
             uint16_t *dst = (routed ? work->values[slot] : local) + c;
@@ -145,6 +151,13 @@ __global__ void hy4_persistent_weighted(const Hy4PersistentWork *work, uint16_t 
 hipError_t persistent_experts(const uint16_t *input, const uint16_t *latent, const Hy4ExpertProjection *experts,
                               Hy4SharedExpert shared, Hy4PersistentWork *work, uint16_t *routed_output,
                               uint16_t *shared_output, hipStream_t stream) {
+    auto shared_ok = [](const Hy4ExpertProjection &p, int k, int n) {
+        return p.suh && p.svh && p.trellis && (p.bits == 3 || p.bits == 4 || p.bits == 5) && p.k == k && p.n == n;
+    };
+    if (!input || !latent || !experts || !work || !routed_output || !shared_output ||
+        !shared_ok(shared.gate, 3072, 1536) || !shared_ok(shared.up, 3072, 1536) ||
+        !shared_ok(shared.down, 1536, 3072))
+        return hipErrorInvalidValue;
     hy4_persistent_gate_up<<<192, 256, 0, stream>>>(input, latent, experts, shared, work);
     auto status = hipGetLastError();
     if (status != hipSuccess)

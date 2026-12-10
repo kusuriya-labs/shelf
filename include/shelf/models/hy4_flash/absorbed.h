@@ -2,6 +2,8 @@
 #include <shelf/models/hy4_flash/ops.h>
 
 namespace shelf::hy4 {
+hipError_t shelf_hy4_fold_kv_weight(const uint32_t *trellis, const uint16_t *svh, _Float16 *result, int n, int bits,
+                                    hipStream_t stream = nullptr);
 void fold_kv_weights(Residency &gpu, int rank);
 void attend_absorbed_batch(Ops &op, const std::string &projection, Mat latent, Mat rotary, Mat q, Mat gate,
                            const int *indices, int stride, const int *row_positions, Param sinks, Mat output,

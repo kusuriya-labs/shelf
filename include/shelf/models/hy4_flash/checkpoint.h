@@ -4,8 +4,10 @@
 #include <array>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace shelf::hy4 {
@@ -31,6 +33,12 @@ struct WeightFile {
 };
 
 void copy_weight_host(const Weight &weight, size_t byte_offset, size_t count, void *dst);
+
+int resolve_linear_bits(std::string_view name, const io::StTensorSpec &trellis_spec, bool expert, bool mixed,
+                        std::optional<int> declared_bits = std::nullopt);
+
+Weight split_weight_view(const std::string &key, const Weight &source, int tp_rank, int tp_size,
+                         bool split_lm_head = false, bool dfly_single_gpu = false);
 
 inline int shared_expert_owner_lane(int layer, int tp_size) {
     return tp_size > 1 ? (layer - 1) % tp_size : 0;

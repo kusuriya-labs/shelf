@@ -126,24 +126,24 @@ def is_tp_split_tensor(name):
     if (base.endswith(".self_attn.q_b_proj") or base.endswith(".self_attn.kv_b_proj") or
             base.endswith(".self_attn.linear_gate") or base.endswith(".self_attn.o_proj") or
             base.endswith(".gate_proj") or base.endswith(".up_proj") or base.endswith(".down_proj")):
-        return True
+        split_k = base.endswith((".self_attn.o_proj", ".down_proj"))
+        return name.endswith(".trellis") or name.endswith(".suh" if split_k else ".svh")
     return False
 
 
-def split_checkpoint_sizes(directory):
+def split_checkpoint_sizes(directory, tp):
     import struct
 
     index_path = directory / "model.safetensors.index.json"
     if not index_path.is_file():
-        return None, None
+        return None
     index = json.loads(index_path.read_bytes())["weight_map"]
-    tp_split = 0
-    replicated = 0
+    sizes = [0] * tp
     for shard in set(index.values()):
         with (directory / shard).open("rb") as f:
             header = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))
         for name, spec in header.items():
-            if name == "__metadata__" or name not in index:
+            if name == "__metadata__" or index.get(name) != shard:
                 continue
             if name.startswith("lm_head."):
                 continue
@@ -153,11 +153,15 @@ def split_checkpoint_sizes(directory):
             if ".mlp.experts." in name:
                 continue
             size = (spec["data_offsets"][1] - spec["data_offsets"][0] + 15) & ~15
-            if is_tp_split_tensor(name):
-                tp_split += size
+            if ".mlp.shared_experts." in name:
+                layer = int(name.split(".")[2])
+                sizes[(layer - 1) % tp] += size
             else:
-                replicated += size
-    return tp_split, replicated
+                if is_tp_split_tensor(name):
+                    size = ((size // tp) + 15) & ~15
+                for lane in range(tp):
+                    sizes[lane] += size
+    return sizes
 
 
 def checkpoint_sizes(directory):
@@ -171,7 +175,7 @@ def checkpoint_sizes(directory):
         with (directory / shard).open("rb") as f:
             header = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))
         for name, spec in header.items():
-            if name == "__metadata__" or name not in index:
+            if name == "__metadata__" or index.get(name) != shard:
                 continue
             if name.endswith((".mul1", ".lookup_table", ".multi_head_embedding.embedding.weight",
                               ".multi_head_embedding.embedding.weight.scale")):
@@ -199,7 +203,7 @@ def lm_head_size(directory):
         with (directory / shard).open("rb") as f:
             header = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))
         for name, spec in header.items():
-            if name == "__metadata__" or name not in index or not name.startswith("lm_head."):
+            if name == "__metadata__" or index.get(name) != shard or not name.startswith("lm_head."):
                 continue
             if name.endswith(".mul1"):
                 continue
@@ -249,14 +253,19 @@ def main():
     storage = config["quantization_config"]["linear_storage"]
     folded = sum(meta["original_shape"][1] * 512 * 2 for name, meta in storage.items()
                  if name.endswith(".self_attn.kv_b_proj.weight"))
+    draft_folded = 0
+    if args.draft and (args.draft / "conversion_report.json").is_file():
+        shapes = json.loads((args.draft / "conversion_report.json").read_bytes())["linear_shapes"]
+        draft_folded = sum(n * 512 * 2 for name, (_, n) in shapes.items() if name.endswith(".self_attn.kv_b_proj"))
     matrix_bytes = 41 * 512 * 3 * 40
     tp_div = 1 if args.tensor_parallel in (1, 4) else args.tensor_parallel
     unique_sizes = set(experts.values())
+    expert_scale_bytes = 3 * 1536 if tp_div == 2 else 0
     if len(unique_sizes) == 1:
-        expert_arg = next(iter(unique_sizes)) // tp_div
+        expert_arg = next(iter(unique_sizes)) // tp_div + expert_scale_bytes
         per_layer_sizes = None
     else:
-        per_layer_sizes = [[experts[(layer + 1, e)] // tp_div for e in range(512)] for layer in range(41)]
+        per_layer_sizes = [[experts[(layer + 1, e)] // tp_div + expert_scale_bytes for e in range(512)] for layer in range(41)]
         expert_arg = per_layer_sizes
     graph_bytes = GRAPH_HEADROOM
     base = [int(w * GIB) + matrix_bytes + graph_bytes for w in args.workspace]
@@ -271,27 +280,35 @@ def main():
     lm_split_bytes = lm_bytes if split_lm_head and lm_bytes > 0 else 0
     lm_buf_bytes = (2 * 512 * 3072 * 2 + 2 * 4 * 512 * 8) if lm_split_bytes else 0
     lm_per_rank = lm_split_bytes // physical_ranks if lm_split_bytes else lm_bytes
+    if lm_split_bytes and "lm_head.weight" in storage:
+        head_k = storage["lm_head.weight"]["original_shape"][0]
+        input_scale_bytes = ((head_k + 127) // 128) * 128 * 2
+        lm_per_rank += input_scale_bytes - input_scale_bytes // physical_ranks
     fixed_body = fixed - lm_split_bytes
     if args.tensor_parallel > 1:
-        tp_split, replicated = split_checkpoint_sizes(args.model)
-        if tp_split is None:
-            tp_split, replicated = fixed_body, 0
-        if args.draft:
-            d_tp, d_rep = split_checkpoint_sizes(args.draft)
-            if d_tp is None:
-                d_tp, d_rep = draft, 0
-        else:
-            d_tp, d_rep = 0, 0
+        tp = args.tensor_parallel
+        body_sizes = split_checkpoint_sizes(args.model, tp)
+        if body_sizes is None:
+            body_sizes = [fixed_body // tp] * tp
+        draft_sizes = split_checkpoint_sizes(args.draft, tp) if args.draft else None
+        if draft_sizes is None:
+            draft_sizes = [draft // tp] * tp
+        rank0_draft = bool(args.draft) and os.environ.get("SHELF_HY4_DFLY_SINGLE_GPU") == "1"
         collective_bytes = 4096 * 3072 * 2 + (4096 * 1536 * 2 if args.tensor_parallel == 2 and len(args.capacity) > 1 else 0)
-        local = (routing_bytes + collective_bytes + replicated + tp_split // args.tensor_parallel +
-                 d_rep + d_tp // args.tensor_parallel + kv + indexer + folded // args.tensor_parallel)
+        local = routing_bytes + collective_bytes + kv + indexer + folded // tp
         if lm_split_bytes:
             local += lm_per_rank + lm_buf_bytes + 2 * (2 << 20)
         else:
             local += lm_bytes
-        base = [value + local for value in base]
+        for group in range(len(base)):
+            lanes = [group] if tp == 4 else range(tp)
+            if rank0_draft:
+                lane_draft = [draft + draft_folded if group == 0 and lane == 0 else 0 for lane in range(tp)]
+            else:
+                lane_draft = [size + draft_folded // tp for size in draft_sizes]
+            base[group] += local + max(body_sizes[lane] + lane_draft[lane] for lane in lanes)
     else:
-        base[0] += routing_bytes + fixed_body + draft + kv + indexer + folded
+        base[0] += routing_bytes + fixed_body + draft + draft_folded + kv + indexer + folded
         if lm_split_bytes:
             for r in range(len(base)):
                 base[r] += lm_per_rank + lm_buf_bytes + (2 * (2 << 20) if r == 0 else 0)

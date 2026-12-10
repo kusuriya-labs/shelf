@@ -202,6 +202,29 @@ class Hy4FlashTests(unittest.TestCase):
             self.assertEqual(results["1"]["lm_head_bytes_per_rank"], lm_total // 4)
             self.assertLess(results["1"]["peak_estimate"][0], results["0"]["peak_estimate"][0])
 
+    def test_shared_and_mla_tp_sizes(self):
+        import struct
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            sizes = {
+                "model.layers.1.mlp.shared_experts.gate_proj.trellis": 1600,
+                "model.layers.2.mlp.shared_experts.down_proj.trellis": 960,
+                "model.layers.0.self_attn.kv_b_proj.trellis": 3200,
+                "model.layers.0.self_attn.kv_b_proj.suh": 256,
+                "model.layers.0.self_attn.kv_b_proj.svh": 512,
+                "model.layers.0.self_attn.o_proj.suh": 512,
+                "model.layers.0.self_attn.o_proj.svh": 256,
+            }
+            header = json.dumps({k: {"data_offsets": [0, n]} for k, n in sizes.items()}).encode()
+            (directory / "shard").write_bytes(struct.pack("<Q", len(header)) + header)
+            (directory / "model.safetensors.index.json").write_text(json.dumps(
+                {"weight_map": dict.fromkeys(sizes, "shard")}))
+            for tp in (2, 4):
+                mla = (3200 + 512 + 512) // tp + 256 + 256
+                self.assertEqual(placement.split_checkpoint_sizes(directory, tp),
+                                 [mla + 1600, mla + 960] + [mla] * (tp - 2))
+
     def test_tp4_placement(self):
         experts = dict.fromkeys(range(41 * 512), EXPERT_BYTES)
         with tempfile.TemporaryDirectory() as tmp:
@@ -215,7 +238,7 @@ class Hy4FlashTests(unittest.TestCase):
             with patch.object(sys, "argv", argv), patch.object(placement, "checkpoint_sizes",
                     side_effect=[(4329651680, experts), (424428112, {})]), patch.object(
                     placement, "split_checkpoint_sizes",
-                    side_effect=[(2900 << 20, 1400 << 20), (350 << 20, 74 << 20)]), patch.object(
+                    side_effect=[[2125 << 20] * 4, [162 << 20] * 4]), patch.object(
                     placement, "lm_head_size", return_value=278609920), contextlib.redirect_stdout(output):
                 placement.main()
             result = json.loads(output.getvalue())

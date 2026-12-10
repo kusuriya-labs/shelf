@@ -287,7 +287,8 @@ void launch_fused_linear(const uint16_t *input, const uint16_t *suh, const uint1
 hipError_t shelf_hy4_shared_gate_up(const uint16_t *input, Hy4ExpertProjection gate, Hy4ExpertProjection up,
                                     float *partial, uint16_t *output, int rows, hipStream_t stream) {
     auto supported = [](const Hy4ExpertProjection &matrix) {
-        return matrix.suh && matrix.svh && matrix.trellis && (matrix.bits == 3 || matrix.bits == 4) &&
+        return matrix.suh && matrix.svh && matrix.trellis &&
+               (matrix.bits == 3 || matrix.bits == 4 || matrix.bits == 5) &&
                matrix.k == 3072 && matrix.n == 1536;
     };
     if (!input || !output || !partial || rows < 1 || rows > 16 || !supported(gate) || !supported(up) ||
@@ -295,8 +296,10 @@ hipError_t shelf_hy4_shared_gate_up(const uint16_t *input, Hy4ExpertProjection g
         return hipErrorInvalidValue;
     if (gate.bits == 3)
         launch_shared_pair<3>(input, gate, up, partial, rows, stream);
-    else
+    else if (gate.bits == 4)
         launch_shared_pair<4>(input, gate, up, partial, rows, stream);
+    else
+        launch_shared_pair<5>(input, gate, up, partial, rows, stream);
     auto status = hipGetLastError();
     if (status != hipSuccess) return status;
     shared_swiglu<<<dim3(12, rows), 32, 0, stream>>>(partial, gate.svh, up.svh, output);
@@ -308,13 +311,16 @@ hipError_t shelf_hy4_linear_fused_gemm(const uint16_t *input, const uint16_t *su
                                        int bits, int splits, hipStream_t stream) {
     if (!input || !suh || !trellis || !partial || rows < 1 || rows > 16 || input_width < 1 || output_width < 1 ||
         padded_input < input_width || padded_output < output_width || padded_input % 128 || padded_output % 128 ||
-        splits < 1 || splits > padded_input / 128 || (bits != 3 && bits != 4 && bits != 6))
+        splits < 1 || splits > padded_input / 128 || (bits != 3 && bits != 4 && bits != 5 && bits != 6))
         return hipErrorInvalidValue;
     if (bits == 3)
         launch_fused_linear<3>(input, suh, svh, trellis, partial, output, rows, input_width, output_width,
                                padded_input, padded_output, splits, stream);
     else if (bits == 4)
         launch_fused_linear<4>(input, suh, svh, trellis, partial, output, rows, input_width, output_width,
+                               padded_input, padded_output, splits, stream);
+    else if (bits == 5)
+        launch_fused_linear<5>(input, suh, svh, trellis, partial, output, rows, input_width, output_width,
                                padded_input, padded_output, splits, stream);
     else
         launch_fused_linear<6>(input, suh, svh, trellis, partial, output, rows, input_width, output_width,
@@ -327,6 +333,8 @@ hipError_t shelf_hy4_wmma(const int8_t *codes, const float *scales, const uint32
         launch<3>(codes, scales, weight, partial, rows, k, n, stream, splits);
     else if (bits == 4)
         launch<4>(codes, scales, weight, partial, rows, k, n, stream, splits);
+    else if (bits == 5)
+        launch<5>(codes, scales, weight, partial, rows, k, n, stream, splits);
     else if (bits == 6)
         launch<6>(codes, scales, weight, partial, rows, k, n, stream, splits);
     else

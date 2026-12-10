@@ -292,6 +292,8 @@ hipError_t launch_exl3_mul24_recon_wmma(const uint16_t* trellis, uint32_t bits, 
             exl3_mul24_recon_kernel<3, 1, true><<<grid, 256, 0, stream>>>(words, dense, k);
         else if (bits == 4)
             exl3_mul24_recon_kernel<4, 1, true><<<grid, 256, 0, stream>>>(words, dense, k);
+        else if (bits == 5)
+            exl3_mul24_recon_kernel<5, 1, true><<<grid, 256, 0, stream>>>(words, dense, k);
         else if (bits == 6)
             exl3_mul24_recon_kernel<6, 1, true><<<grid, 256, 0, stream>>>(words, dense, k);
         else

@@ -76,7 +76,7 @@ group_body(const int8_t *__restrict__ codes, const float *__restrict__ scales,
         if (rblock != nullptr)
             trellis += rblock->word_offset;
     }
-    constexpr bool kFast5 = !Half && !K_MAJOR && BITS == 5;
+    constexpr bool kFast5 = !Half && BITS == 5;
     constexpr bool kFast6 = !Half && !K_MAJOR && BITS == 6;
     const uint32_t local_nt = (BITS == 0 && rblock != nullptr) ? (nt & 7u) : nt;
     const uint32_t *tile_base = trellis + static_cast<size_t>(local_nt) * (K_MAJOR ? 1u : (k >> 4u)) * kWords;
@@ -84,20 +84,34 @@ group_body(const int8_t *__restrict__ codes, const float *__restrict__ scales,
     if constexpr (kFast5 || kFast6) {
         constexpr uint32_t kGroupWords = kFast5 ? 320u : 384u;
         constexpr uint32_t kLaneWords = kFast5 ? 10u : 12u;
-        const uint32_t *wp_fast = tile_base + static_cast<size_t>(g0) * kGroupWords + lane;
+        const size_t group_stride = K_MAJOR ? 8u * kt_stride : static_cast<size_t>(kGroupWords);
+        const uint32_t *wp_fast = tile_base + static_cast<size_t>(g0) * group_stride + lane;
+        auto load_fast = [&](const uint32_t *ptr, uint32_t (&dst)[kLaneWords]) {
+            if constexpr (K_MAJOR) {
+                uint32_t lo[5];
+                uint32_t hi[5];
+                fast_load4_rate10(ptr, static_cast<uint32_t>(kt_stride), lane, false, lo);
+                fast_load4_rate10(ptr + 4u * kt_stride, static_cast<uint32_t>(kt_stride), lane, false, hi);
+#pragma unroll
+                for (uint32_t w_i = 0u; w_i < 5u; ++w_i) {
+                    dst[w_i] = lo[w_i];
+                    dst[5u + w_i] = hi[w_i];
+                }
+            } else {
+#pragma unroll
+                for (uint32_t w_i = 0u; w_i < kLaneWords; ++w_i) dst[w_i] = ptr[w_i * 32u];
+            }
+        };
         uint32_t cur_f[kLaneWords];
         uint32_t nxt_f[PIPE ? kLaneWords : 1u]{};
         if constexpr (PIPE) {
-#pragma unroll
-            for (uint32_t w_i = 0u; w_i < kLaneWords; ++w_i) cur_f[w_i] = wp_fast[w_i * 32u];
+            if (g0 < g1) load_fast(wp_fast, cur_f);
         }
         for (uint32_t g = g0; g < g1; ++g) {
             if constexpr (!PIPE) {
-#pragma unroll
-                for (uint32_t w_i = 0u; w_i < kLaneWords; ++w_i) cur_f[w_i] = wp_fast[w_i * 32u];
+                load_fast(wp_fast, cur_f);
             } else if (g + 1u < g1) {
-#pragma unroll
-                for (uint32_t w_i = 0u; w_i < kLaneWords; ++w_i) nxt_f[w_i] = wp_fast[kGroupWords + w_i * 32u];
+                load_fast(wp_fast + group_stride, nxt_f);
             }
             int32x2_t afrag[MT][8];
 #pragma unroll
@@ -145,7 +159,7 @@ group_body(const int8_t *__restrict__ codes, const float *__restrict__ scales,
 #pragma unroll
                 for (uint32_t w_i = 0u; w_i < kLaneWords; ++w_i) cur_f[w_i] = nxt_f[w_i];
             }
-            wp_fast += kGroupWords;
+            wp_fast += group_stride;
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll

@@ -233,12 +233,12 @@ hipError_t shelf_hy4_linear_workspace(const uint16_t *input, const uint16_t *suh
     if (!input || !suh || !svh || !trellis || !codes || !scales || !partial || (!output && !f32_output) || rows < 1 ||
         rows > 65535 || input_width < 1 || output_width < 1 || padded_input < input_width ||
         padded_output < output_width || padded_input % 128 || padded_output % 128 ||
-        (bits != 3 && bits != 4 && bits != 6))
+        (bits != 3 && bits != 4 && bits != 5 && bits != 6))
         return hipErrorInvalidValue;
     if (splits < 1 || splits > padded_input / 128)
         return hipErrorInvalidValue;
     auto status = hipSuccess;
-    const bool use_fused = (rows <= 16 && (bits == 3 || bits == 4 || bits == 6)) &&
+    const bool use_fused = rows <= 16 &&
                            ((splits == 1 && output_width == padded_output) ||
                             (rows <= 6 && (rows == 1 || padded_input <= 3072) &&
                              size_t(rows) * ((padded_input / 128 + splits - 1) / splits) * 132 <= 48u * 1024u));
@@ -257,7 +257,7 @@ hipError_t shelf_hy4_linear_workspace(const uint16_t *input, const uint16_t *suh
         status = hipGetLastError();
         if (status != hipSuccess)
             return status;
-        if (expanded) {
+        if (expanded && (padded_input / 128) % splits == 0) {
             status = shelf::kernel::launch_exl3_mul24_recon_wmma(reinterpret_cast<const uint16_t *>(trellis),
                                                                  bits, expanded, padded_output, padded_input, stream, true);
             if (status == hipSuccess) {

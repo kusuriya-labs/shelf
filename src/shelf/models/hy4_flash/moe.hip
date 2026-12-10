@@ -892,7 +892,8 @@ static Hy4ExpertProjection shared_projection(Ops &op, const std::string &name, i
     const auto *shape = op.gpu.model.shape_of(name, op.rank);
     if (!w || !shape || *shape != std::array<int, 2>{k, n} ||
         w->spec.shape.size() != 3 || w->spec.shape[0] != size_t(k / 16) ||
-        w->spec.shape[1] != size_t(n / 16) || (w->spec.shape[2] != 48 && w->spec.shape[2] != 64))
+        w->spec.shape[1] != size_t(n / 16) ||
+        (w->spec.shape[2] != 48 && w->spec.shape[2] != 64 && w->spec.shape[2] != 80))
         return {};
     return {static_cast<const uint16_t *>(op.param(name + ".suh").p),
             static_cast<const uint16_t *>(op.param(name + ".svh").p), static_cast<const uint32_t *>(op.gpu.device(*w)),

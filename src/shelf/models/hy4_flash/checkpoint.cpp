@@ -90,6 +90,7 @@ Split split_name(const std::string &base, int tp, bool split_lm_head, bool dfly_
     return Split::None;
 }
 Weight make_view(const std::string &key, const Weight &source, Split split, int tp_rank, int tp_size) {
+    require(tp_rank >= 0 && tp_rank < tp_size, "重みを分割する TP rank が範囲外です");
     Weight view = source;
     view.rank = 0;
     view.offset = 0;
@@ -117,7 +118,10 @@ Weight make_view(const std::string &key, const Weight &source, Split split, int 
         view.spec.shape = {local};
         view.bytes = local * element;
     } else if (key.ends_with(".trellis")) {
+        require(source.spec.shape.size() == 3, "trellis の次元数が不正です");
         size_t rows = source.spec.shape.at(0), cols = source.spec.shape.at(1), bits = source.spec.shape.at(2);
+        require(rows && cols && bits && element && source.bytes / rows / cols / bits == element,
+                "trellis の形状とバイト数が一致しません");
         if (split == Split::N) {
             require(cols % tp_size == 0, "trellis の N を TP で分割できません");
             size_t local_cols = cols / tp_size;
@@ -140,6 +144,31 @@ Weight make_view(const std::string &key, const Weight &source, Split split, int 
     }
     return view;
 }
+}
+int resolve_linear_bits(std::string_view name, const io::StTensorSpec &trellis_spec, bool expert, bool mixed,
+                        std::optional<int> declared_bits) {
+    require(trellis_spec.dtype == io::SType::I16 && trellis_spec.shape.size() == 3 && trellis_spec.shape[0] > 0 &&
+                trellis_spec.shape[1] > 0 && trellis_spec.shape[2] > 0 &&
+                trellis_spec.shape[2] % 16 == 0,
+            "trellis の型またはビット幅が不正です: " + std::string(name));
+    const size_t bits_u = trellis_spec.shape[2] / 16;
+    if (name == "lm_head") {
+        require(bits_u == 6, "lm_head は 6 ビットのみ対応します");
+    } else if (expert) {
+        require(bits_u == 4 || (mixed && bits_u == 3), "routed expert のビット幅が不正です: " + std::string(name));
+    } else {
+        require(bits_u == 3 || bits_u == 4 || bits_u == 5 || bits_u == 6,
+                "線形のビット幅が未対応です: " + std::string(name));
+    }
+    const int bits = static_cast<int>(bits_u);
+    if (declared_bits.has_value())
+        require(bits == *declared_bits, "量子化設定と trellis のビット幅が一致しません: " + std::string(name));
+    return bits;
+}
+Weight split_weight_view(const std::string &key, const Weight &source, int tp_rank, int tp_size,
+                         bool split_lm_head, bool dfly_single_gpu) {
+    const Split split = split_name(base_name(key), tp_size, split_lm_head, dfly_single_gpu);
+    return make_view(key, source, split, tp_rank, tp_size);
 }
 void copy_weight_host(const Weight &weight, size_t byte_offset, size_t count, void *dst) {
     if (count == 0)
@@ -362,8 +391,41 @@ Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft,
         require(cfg.at("layer_types").at(i) == (sparse ? "deepseek_sparse_attention" : "sliding_attention"),
                 "attention 層の順序が異なります");
     }
-    for (const auto &[name, meta] : quant.at("linear_storage").items())
-        shape[name.substr(0, name.size() - 7)] = meta.at("original_shape").get<std::array<int, 2>>();
+    std::map<std::string, int> declared_bits;
+    auto record_storage = [&](const Json &storage, bool primary) {
+        require(storage.is_object(), "linear_storage の形式が不正です");
+        for (const auto &[name, meta] : storage.items()) {
+            const std::string stem = name.ends_with(".weight") ? name.substr(0, name.size() - 7) : name;
+            require(meta.is_object(), "linear_storage の項目が不正です: " + stem);
+            if (primary || meta.contains("original_shape")) {
+                const auto &dims = meta.at("original_shape");
+                require(dims.is_array() && dims.size() == 2, "線形の形状が不正です: " + stem);
+                for (const auto &dim : dims)
+                    require(dim.is_number_integer() && dim > 0 && dim <= 120832, "線形の幅が不正です: " + stem);
+                const auto logical = dims.get<std::array<int, 2>>();
+                if (primary)
+                    require(shape.emplace(stem, logical).second, "線形の設定が重複しています: " + stem);
+                else
+                    require(shape.contains(stem) && shape.at(stem) == logical, "線形の形状が設定間で異なります: " + stem);
+            }
+            if (!meta.contains("bits"))
+                continue;
+            const auto &value = meta.at("bits");
+            require(value.is_number_integer() && value >= 3 && value <= 6, "linear_storage のビット幅が不正です: " + stem);
+            const int bits = value.get<int>();
+            auto [it, inserted] = declared_bits.emplace(stem, bits);
+            require(inserted || it->second == bits, "量子化設定のビット幅が矛盾しています: " + stem);
+        }
+    };
+    record_storage(quant.at("linear_storage"), true);
+    if (std::filesystem::is_regular_file(model / "quantization_config.json")) {
+        const auto qc = read_json(model / "quantization_config.json",
+                                  [](int depth, Json::parse_event_t event, Json &value) {
+                                      return depth != 1 || event != Json::parse_event_t::key || value != "tensor_storage";
+                                  });
+        if (qc.contains("linear_storage"))
+            record_storage(qc.at("linear_storage"), false);
+    }
     load(model, false);
     for (int g = 0; g < 4; ++g) {
         int layer = 1 + 10 * g;
@@ -404,15 +466,21 @@ Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft,
             shape[name] = dims.get<std::array<int, 2>>();
         load(draft, true);
     }
+    uint64_t decoder_weights = 0;
+    uint64_t decoder_code_bits = 0;
     for (const auto &[key, w] : source) {
         if (!key.ends_with(".trellis"))
             continue;
         const auto name = key.substr(0, key.size() - 8);
-        const bool expert = name.find(".mlp.experts.") != std::string::npos;
+        const bool expert = expert_name(name);
         auto logical = expert ? std::array<int, 2>{1536, 1536} : shape.at(name);
-        int k = logical[0], n = logical[1], bits = name == "lm_head" ? 6 : 4;
-        if (mixed && expert && w.spec.shape.size() == 3 && w.spec.shape[2] == 48)
-            bits = 3;
+        std::optional<int> decl;
+        if (auto it = declared_bits.find(name); it != declared_bits.end()) {
+            decl = it->second;
+            declared_bits.erase(it);
+        }
+        const int k = logical[0], n = logical[1];
+        const int bits = resolve_linear_bits(name, w.spec, expert, mixed, decl);
         require(k > 0 && n > 0 && k <= 120832 && n <= 120832, "線形の幅が不正です: " + name);
         size_t pk = (k + 127) / 128 * 128, pn = (n + 127) / 128 * 128;
         auto matrix = [&](const std::string &suffix, io::SType dtype, std::vector<size_t> dims) {
@@ -427,7 +495,13 @@ Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft,
         int32_t marker;
         std::memcpy(&marker, source.at(name + ".mul1").host, sizeof(marker));
         require(marker == quantization::exl3::kExl3Mul24Multiplier, "mul24 乗数が不正です");
+        if (mixed && name != "lm_head" && !draft_name(name)) {
+            const uint64_t elements = uint64_t(k) * n;
+            decoder_weights += elements;
+            decoder_code_bits += elements * bits;
+        }
     }
+    require(declared_bits.empty(), "linear_storage の射影に trellis がありません");
     auto raw = [&](const std::string &name, io::SType dtype, std::vector<size_t> dims) {
         const auto &w = source.at(name);
         require(w.spec.dtype == dtype && w.spec.shape == dims, "未量子化 tensor の型・形状が不正です: " + name);
@@ -579,26 +653,40 @@ Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft,
             expert_bits[i - 1][e] = bits;
         }
     if (mixed) {
-        const auto plan = read_json(model / "mixed_plan.json");
         const auto report = read_json(model / "conversion_report.json");
         size_t count = 0;
-        for (int i = 0; i < 41; ++i) {
-            std::array<uint8_t, 512> expected;
-            expected.fill(4);
-            for (const auto &id : plan.at(std::to_string(i + 1))) {
-                int e = id.get<int>();
-                require(e >= 0 && e < 512 && expected[e] == 4, "mixed 計画に不正な expert ID があります");
-                expected[e] = 3;
-                ++count;
+        for (int i = 0; i < 41; ++i)
+            for (int e = 0; e < 512; ++e)
+                if (expert_bits[i][e] == 3)
+                    ++count;
+        const bool has_plan = std::filesystem::is_regular_file(model / "mixed_plan.json");
+        require(has_plan || !report.contains("mixed_3bit_experts"), "mixed 変換の計画がありません");
+        if (has_plan) {
+            const auto plan = read_json(model / "mixed_plan.json");
+            for (int i = 0; i < 41; ++i) {
+                std::array<uint8_t, 512> expected;
+                expected.fill(4);
+                for (const auto &id : plan.at(std::to_string(i + 1))) {
+                    require(id.is_number_integer() && id >= 0 && id < 512, "mixed 計画の expert ID が範囲外です");
+                    int e = id.get<int>();
+                    require(expected[e] == 4, "mixed 計画に不正な expert ID があります");
+                    expected[e] = 3;
+                }
+                require(expert_bits[i] == expected, "mixed 計画と実 expert のビット幅が一致しません");
             }
-            require(expert_bits[i] == expected, "mixed 計画と実 expert のビット幅が一致しません");
         }
-        const auto elements = report.at("decoder_quantized_weights").get<uint64_t>();
-        require(elements > 0 && count == report.at("mixed_3bit_experts").get<size_t>(),
-                "mixed 変換の件数が report と一致しません");
-        const double bpw = 4.0 - double(count * 3ull * 1536 * 1536) / double(elements);
-        require(std::abs(bpw - 3.5) <= 0.0001 &&
-                    std::abs(bpw - report.at("decoder_code_bpw").get<double>()) < 1e-8,
+        const auto &elements = report.at("decoder_quantized_weights");
+        require(elements.is_number_unsigned() && elements == decoder_weights && decoder_weights > 0,
+                "mixed 変換の重み数が実テンソルと一致しません");
+        require(count > 0 && count < 41 * 512, "mixed 変換には 3 bit と 4 bit の routed expert が必要です");
+        if (report.contains("mixed_3bit_experts")) {
+            const auto &expected = report.at("mixed_3bit_experts");
+            require(expected.is_number_unsigned() && expected == count, "mixed 変換の件数が report と一致しません");
+            const double base_bpw = 4.0 - double(count * 3ull * 1536 * 1536) / double(decoder_weights);
+            require(std::abs(base_bpw - 3.5) <= 0.0001, "mixed 計画の基準ビット幅が不正です");
+        }
+        const double bpw = double(decoder_code_bits) / double(decoder_weights);
+        require(std::abs(bpw - report.at("decoder_code_bpw").get<double>()) < 1e-8,
                 "実重みに基づく平均 bpw が一致しません");
     }
     require(!moe_cpu || !mixed, "Hy4 の --moe-cpu は混合ビット幅モデル（mixed_plan）に未対応です");

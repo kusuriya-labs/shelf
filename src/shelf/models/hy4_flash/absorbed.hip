@@ -8,13 +8,16 @@ namespace {
 using namespace shelf::kernel::exl3_detail;
 using namespace shelf::kernel::exl3_detail::mul24;
 
+template <int Bits>
 __global__ void fold(const uint32_t *trellis, const uint16_t *svh, _Float16 *result, int n) {
     __shared__ float shared[128];
+    constexpr unsigned kWords = 8u * Bits;
+    constexpr unsigned kTotalBits = 256u * Bits;
     int out = blockIdx.x * 128 + threadIdx.x, k = blockIdx.y;
     unsigned t = (k % 16) / 8 * 128 + (out % 16) * 8 + k % 8;
-    unsigned bit = ((t + 1) * 4 + 1024 - 16) % 1024;
-    auto tile = trellis + size_t((k / 16) * (n / 16) + out / 16) * 32;
-    uint64_t pair = uint64_t(tile[bit / 32]) << 32 | tile[(bit / 32 + 1) % 32];
+    unsigned bit = ((t + 1) * Bits + kTotalBits - 16) % kTotalBits;
+    auto tile = trellis + (size_t(k / 16) * (n / 16) + out / 16) * kWords;
+    uint64_t pair = uint64_t(tile[bit / 32]) << 32 | tile[(bit / 32 + 1) % kWords];
     unsigned value = __umul24((pair >> (48 - bit % 32)) & 65535, 0xdcd12du);
     int bytes = __builtin_amdgcn_udot4(value, 0x01010101, 0, false);
     float weight = float((bytes - 509) >> 2) * quantization::exl3::kExl3Int8GridStep;
@@ -40,16 +43,34 @@ __global__ void quant_latent(Mat latent, const uint16_t *suh, _Float16 *data, co
         data[blockIdx.y * 512 + col + i] = scale ? rintf(v[i] / scale) * scale : 0;
 }
 }
+hipError_t shelf_hy4_fold_kv_weight(const uint32_t *trellis, const uint16_t *svh, _Float16 *result, int n, int bits,
+                                    hipStream_t stream) {
+    if (!trellis || !svh || !result || n < 128 || n % 128)
+        return hipErrorInvalidValue;
+    const dim3 grid(n / 128, 512);
+    if (bits == 3)
+        fold<3><<<grid, 128, 0, stream>>>(trellis, svh, result, n);
+    else if (bits == 4)
+        fold<4><<<grid, 128, 0, stream>>>(trellis, svh, result, n);
+    else if (bits == 5)
+        fold<5><<<grid, 128, 0, stream>>>(trellis, svh, result, n);
+    else if (bits == 6)
+        fold<6><<<grid, 128, 0, stream>>>(trellis, svh, result, n);
+    else
+        return hipErrorInvalidValue;
+    return hipGetLastError();
+}
 void fold_kv_weights(Residency &gpu, int rank) {
     for (const auto &[key, dest] : gpu.folded[rank]) {
         if (!dest)
             continue;
         auto n = gpu.model.shape_of(key, rank)->at(1);
-        fold<<<dim3(n / 128, 512), 128>>>(
-            static_cast<const uint32_t *>(gpu.device(gpu.model.at(key + ".trellis", rank))),
+        const auto &tw = gpu.model.at(key + ".trellis", rank);
+        const int bits = tw.spec.shape.size() == 3 && tw.spec.shape[2] % 16 == 0 ? int(tw.spec.shape[2] / 16) : 0;
+        checked(shelf_hy4_fold_kv_weight(
+            static_cast<const uint32_t *>(gpu.device(tw)),
             static_cast<const uint16_t *>(gpu.device(gpu.model.at(key + ".svh", rank))),
-            static_cast<_Float16 *>(dest), n);
-        checked(hipGetLastError());
+            static_cast<_Float16 *>(dest), n, bits));
     }
     checked(hipDeviceSynchronize());
 }
