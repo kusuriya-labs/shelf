@@ -100,7 +100,7 @@ Hy4-Flash EXL3-INT8 4 bpw は `shelf-compute hy4 generate` に TP=4・EP=1
 
 同じ PCIe スイッチに接続した Radeon AI PRO R9700（32 GiB）を 2 枚使用する。
 `MODEL` には PLE テーブルを含む Qwen4-35B-A3B EXL3-INT8 4 bpw のディレクトリを指定する。
-`rocm-smi --showtopop2p` で双方向の P2P 接続を確認する。
+`rocm-smi --showtopoaccess` で双方向の P2P 接続を確認する。
 
 ```bash
 ./build/shelf-compute --model-dir "$MODEL" --device 0,1 --tensor-parallel 2 \
