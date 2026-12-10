@@ -95,7 +95,7 @@ python tools/quantize/shelf_quantize.py quantize-inkling2-int8 --model /path/to/
 
 Qwen4（`qwen4_moe` / `qwen4_moe_text` / `qwen4_exp`）の既存チェックポイント（EXL3-INT8 / MXFP4 / BF16）に対し、主幹重みの再量子化なしで各層の `{attn,mlp}_hyper_connection.input_mix_weight_{down,up}` および `hyper_connection_mixer.input_mix_weight_{down,up}` を事前量子化 INT8 W32（`<base>.int8_w32` (`I8`) + `<base>.int8_w32_scales` (`F16`)、`group_size=32`、`int8_w32_fp16_g32`）へ変換し、`quantization_config.json`（`tensor_storage`）と `model.safetensors.index.json` を更新する。
 
-既定の `--hc-quant-min-layer 20` では `L0..L19`（および `mtp.*`）の BF16/FP16 を保持したまま `L20..L39` と `hyper_connection_mixer` のみを `Int8W32` 化する（`--no-mixer` で mixer を除外、`--hc-quant-min-layer` で層境界を変更可能）。`convert` コマンドの既定 `--hc-quant auto` は、40 層・`hc_lowrank=256` の `qwen4_moe` / `qwen4_moe_text` 構成（`Qwen4-35B-A3B`）のみに `int8_w32`（`--hc-quant-min-layer 20`）を自動適用し、それ以外のモデル（48 層・`hc_lowrank=320` の `qwen4_exp` 等）は明示的に `--hc-quant int8_w32` を指定しない限り `bf16` を維持する（`--hc-quant bf16` で常に BF16 維持）。[4 GPU での品質測定](../perf/current.md#flash-next-hc-quant)。
+既定の `--hc-quant-min-layer 20` では `L0..L19`（および `mtp.*`）の BF16/FP16 を保持したまま `L20..L39` と `hyper_connection_mixer` のみを `Int8W32` 化する（`--no-mixer` で mixer を除外、`--hc-quant-min-layer` で層境界を変更可能）。`convert` コマンドの既定 `--hc-quant auto` は、40 層・`hc_lowrank=256` の `qwen4_moe` / `qwen4_moe_text` 構成（`Qwen4-35B-A3B`）のみに `int8_w32`（`--hc-quant-min-layer 20`）を自動適用し、それ以外のモデル（48 層・`hc_lowrank=320` の `qwen4_exp` 等）は明示的に `--hc-quant int8_w32` を指定しない限り `bf16` を維持する（`--hc-quant bf16` で常に BF16 維持）。[Qwen3.8-Flash-Next の HC 量子化の品質測定](../perf/current.md#hc-量子化の品質測定)。
 
 ```bash
 python tools/quantize/shelf_quantize.py quantize-qwen4-hc --model /path/to/qwen4 --out-dir /path/to/out

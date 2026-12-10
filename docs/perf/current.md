@@ -633,6 +633,8 @@ Radeon AI PRO R9700 32 GiB × 4（同一 PCIe スイッチペア `[0,1]` / `[2,3
 
 <a id="flash-next-hc-quant"></a>
 
+#### HC 量子化の品質測定
+
 48 層 `qwen4_exp`（`Qwen3.8-Flash-Next`、4× R9700・`rotg4:k4v4`）での実測検証では、`--hc-quant-min-layer` `24` / `20` / `0` のいずれも英日平均 KL（`0.0591`〜`0.0675`）・Top-1 一致率（`87.2%`〜`90.2%`）で品質基準（`KL <= 0.015` かつ `TOP1 >= 95%`）を満たさず、非 Megakernel 経路では `tg` 速度も FP16 基準（`49.79 tok/s`）を上回らなかったため、自動適用の対象外としている。
 
 [配置と起動方法](../user/multi-gpu.md)

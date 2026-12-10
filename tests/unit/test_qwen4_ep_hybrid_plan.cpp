@@ -537,6 +537,31 @@ void test_tp4_kv_replication_mod4_and_schedule() {
     }
 }
 
+void test_shared_expert_shardable_and_slice_boundaries() {
+    using shelf::qwen4::qwen4_shared_expert_shardable;
+    using shelf::qwen4::qwen4_shared_expert_slice;
+
+    check(!qwen4_shared_expert_shardable(256u, 1u), "a single rank does not shard");
+    check(!qwen4_shared_expert_shardable(0u, 4u), "zero width cannot be sharded");
+    check(!qwen4_shared_expert_shardable(384u, 4u), "TP4 needs at least four blocks");
+    check(qwen4_shared_expert_shardable(512u, 4u), "TP4 accepts one block per rank");
+    check(!qwen4_shared_expert_shardable(513u, 4u), "TP4 rejects a partial block");
+    check(qwen4_shared_expert_shardable(768u, 4u), "TP4 accepts six complete blocks");
+
+    constexpr std::array<std::uint64_t, 4> offsets{0u, 256u, 512u, 640u};
+    constexpr std::array<std::uint64_t, 4> extents{256u, 256u, 128u, 128u};
+    for (std::uint32_t layer = 0; layer <= 4; ++layer) {
+        for (std::uint32_t slice = 0; slice < 4; ++slice) {
+            const auto rank = (layer + slice) % 4;
+            std::uint64_t offset = 0;
+            std::uint64_t extent = 0;
+            qwen4_shared_expert_slice(768u, 4u, rank, layer, offset, extent);
+            check(offset == offsets[slice] && extent == extents[slice],
+                  "TP4 rotates six blocks across ranks and repeats after four layers");
+        }
+    }
+}
+
 void test_shared_expert_sharding_and_ep2_fusion() {
     check(shelf::qwen4::qwen4_should_shard_shared_expert(2u, 1u, 2u),
           "pure TP=2 shards shared expert");
@@ -735,6 +760,7 @@ void test_shared_expert_sharding_and_ep2_fusion() {
 int main() {
     test_tp_plan_lm_head_4way_and_backbone_tp2();
     test_shared_expert_owner_and_schedule();
+    test_shared_expert_shardable_and_slice_boundaries();
     test_shared_expert_sharding_and_ep2_fusion();
     test_graph_key_distinguishes_flags_and_generations();
     test_tp4_moe_workspace_alias();
