@@ -57,12 +57,13 @@ def body(**extra) -> dict:
     return {"model": "shelf", "messages": MESSAGES, **extra}
 
 
-def parse(checked, name, payload, expected):
+def parse(checked, name, payload, expected, *, error_param=None):
     try:
         request = parse_chat_request(
             payload, inference_budget_tokens=CEILING)
     except OpenAIProtocolError as exc:
-        checked.check(name, expected is None, f"rejected {exc.code}")
+        checked.check(name, expected is None and (error_param is None or exc.param == error_param),
+                      f"rejected {exc.code}, param={exc.param}")
         return
     if expected is None:
         checked.check(name, False, "accepted")
@@ -127,7 +128,16 @@ def main() -> int:
     parse(checked, "answer-reserve-negative-rejected", body(answer_reserve_tokens=-1), None)
     parse(checked, "reasoning-close-mode-invalid-rejected", body(reasoning_close_mode="abrupt"), None)
     parse(checked, "reasoning-budget-with-nothink-rejected",
-          body(reasoning_budget_tokens=4096, chat_template_kwargs={"enable_thinking": False}), None)
+          body(reasoning_budget_tokens=4096, chat_template_kwargs={"enable_thinking": False}),
+          None, error_param="reasoning_budget_tokens")
+    parse(checked, "reasoning-effort-with-nothink-rejected",
+          body(reasoning_effort="low", chat_template_kwargs={"enable_thinking": False}),
+          None, error_param="reasoning_effort")
+    parse(checked, "post-thinking-with-nothink-rejected",
+          body(post_thinking={"temperature": 0.5}, chat_template_kwargs={"enable_thinking": False}),
+          None, error_param="post_thinking")
+    parse(checked, "zero-reasoning-budget-with-nothink-accepted",
+          body(reasoning_budget_tokens=0, chat_template_kwargs={"enable_thinking": False}), CEILING)
 
     resp_req = parse_responses_request(
         {
