@@ -122,5 +122,6 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
               const std::function<void(int)> &emit = {}, bool ignore_eos = false,
               Hy4PrefixSlot *prefix_slot = nullptr, Hy4PrefixStats *prefix_stats = nullptr,
               size_t *restored_out = nullptr, int draft_tokens = 0, bool adaptive = false,
-              Hy4DflyStats *stats_out = nullptr);
+              Hy4DflyStats *stats_out = nullptr, uint32_t spec_verify_budget = 0u,
+              runtime::SpecBudgetPolicy policy = runtime::SpecBudgetPolicy::Auto);
 }

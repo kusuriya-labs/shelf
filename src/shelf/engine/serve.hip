@@ -803,7 +803,9 @@ struct ServeController::Impl {
     }
 
     uint32_t mtp_effective_verify_budget() const noexcept {
-        if (mtp.spec_verify_budget != 0u) return mtp.spec_verify_budget;
+        if (mtp.spec_verify_budget != 0u) {
+            return std::min(mtp.spec_verify_budget, mtp.batch.max_rows);
+        }
         const char* adaptive_env = std::getenv("SHELF_MTP_ADAPTIVE_K");
         if (adaptive_env != nullptr && adaptive_env[0] == '0' && adaptive_env[1] == '\0') {
             return 0u;

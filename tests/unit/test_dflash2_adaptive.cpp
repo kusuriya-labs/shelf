@@ -344,6 +344,17 @@ static int verify_budget_tests() {
         if (c == 17u) {
             check(speculating == 0u && total_rows == 17u,
                   "auto B=32 c=17 falls back cleanly to AR");
+            reqs.back().dflash.reset();
+            reqs.back().pending_decode_token = 42;
+            rt::select_dflash2_adaptive(active, binding, config, round, kAutoBudget, true);
+            check(std::all_of(active.begin(), active.end() - 1, [](const auto* r) {
+                      return r->dflash->adaptive_rows == 1u;
+                  }), "ordinary decode requests count toward the AR threshold");
+            active.pop_back();
+            rt::select_dflash2_adaptive(active, binding, config, round, kAutoBudget, true);
+            check(std::all_of(active.begin(), active.end(), [](const auto* r) {
+                      return r->dflash->adaptive_rows == 2u;
+                  }), "the same sessions resume drafting when concurrency returns to 16");
         }
         check(total_rows <= kAutoBudget, "auto B=32 stays within 32-row budget");
     }

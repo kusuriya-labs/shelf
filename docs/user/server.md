@@ -358,6 +358,7 @@ Prefix アフィニティ＋最小負荷ルーティングで振り分ける。
 - `--device` の GPU 数は `data_parallel * pipeline_parallel * expert_parallel * tensor_parallel` と一致させる（重複不可）。`--data-parallel > 1` で `--device` を省略すると `0..N-1` を自動割り当てする。
 - デバイスは先頭から連続するグループに分割されるため、PCIe スイッチ局所性を維持できる。例: `--data-parallel 2 --expert-parallel 2 --device 0,1,2,3` ではレプリカ 0 が `0,1`、レプリカ 1 が `2,3` を担当する。
 - `--max-concurrent-requests` は **1 レプリカあたり** の同時実行上限であり、クラスタ全体の上限は `data_parallel * max_concurrent_requests` である。
+- `--spec-verify-budget` と `--spec-budget-policy` は全レプリカに同じ値を渡す。行予算と自動 AR 切り替えの並列数はレプリカごとに計算する。要求数が行予算を上回る場合も各要求のアンカーは 1 行を使い、ドラフトの割り当ては 0 になる。
 - 各リクエストのトークン列から先頭ブロック単位のハッシュを計算し、最長一致 Prefix を持つ健全レプリカへ優先ルーティングする（飽和時や負荷偏り時は最小負荷の健全レプリカへ自動退避する）。
 - Linux 環境では `--data-parallel > 1` 起動時に匿名 `memfd` を介して PLE テーブルの物理ページをレプリカ間で共有する。共有できない場合は各レプリカが通常の読み込み経路を使う。
 

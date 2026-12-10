@@ -81,7 +81,7 @@ struct SpecBudgetConfig {
 struct SpecBudgetPlan {
     SpecBudgetPolicy resolved_policy = SpecBudgetPolicy::Concentrate;
     uint32_t effective_budget = 0u;
-    uint32_t total_rows = 0u;
+    uint64_t total_rows = 0u;
     uint32_t speculating_sessions = 0u;
 };
 

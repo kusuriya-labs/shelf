@@ -340,7 +340,7 @@ Qwen の PLE テーブルを別の場所から読むには `--ple-dir` または
 
 ### JSON マニフェスト形式
 
-トップレベルには共通設定（`model_dir`, `device`/`devices`, `tensor_parallel`/`tp`, `expert_parallel`/`ep`, `backbone_tp`, `arena_gib`, `page_tokens`, `kv_cache_dtype`, `rope_factor`, `prefill_chunk`, `max_seq_len`, `max_num_batched_tokens`, `max_concurrent_requests`, `prefill_decode_interval`, `prefix_cache`, `ple_dir`, `tokens_file`, `tokens_offset`, `decode_backend`, `mtp`, `mtp_dir`, `mtp_drafts`, `mtp_window`, `mtp_sink`, `ngram`, `ngram_drafts`, `ngram_min_match`, `ngram_max_match`, `dflash2_model_dir`, `dflash2_drafts`, `dflash2_adaptive`, `dflash2_max_sessions`, `engram_dir`, `placement`, `dfly_dir`, `dfly_drafts`, `dfly_adaptive`, `kv_pool_tokens`, `loop_adapter`, `loop_depth`, `loop_gate`, `loop_cd_alpha`）と `cases` 配列を記述する。各ケース要素は `kind`（または `type`: `pp` / `tg` / `batch` / `quality` / `serve` / `spec` / `concurrency`）、任意の `name`、およびケース固有のオプションを持つ。
+トップレベルには共通設定（`model_dir`, `device`/`devices`, `tensor_parallel`/`tp`, `expert_parallel`/`ep`, `backbone_tp`, `arena_gib`, `page_tokens`, `kv_cache_dtype`, `rope_factor`, `prefill_chunk`, `max_seq_len`, `max_num_batched_tokens`, `max_concurrent_requests`, `prefill_decode_interval`, `prefix_cache`, `ple_dir`, `tokens_file`, `tokens_offset`, `decode_backend`, `mtp`, `mtp_dir`, `mtp_drafts`, `mtp_window`, `mtp_sink`, `ngram`, `ngram_drafts`, `ngram_min_match`, `ngram_max_match`, `dflash2_model_dir`, `dflash2_drafts`, `dflash2_adaptive`, `dflash2_max_sessions`, `engram_dir`, `placement`, `dfly_dir`, `dfly_drafts`, `dfly_adaptive`, `spec_verify_budget`, `spec_budget_policy`, `kv_pool_tokens`, `loop_adapter`, `loop_depth`, `loop_gate`, `loop_cd_alpha`）と `cases` 配列を記述する。各ケース要素は `kind`（または `type`: `pp` / `tg` / `batch` / `quality` / `serve` / `spec` / `concurrency`）、任意の `name`、およびケース固有のオプションを持つ。
 
 主なエイリアスと設定:
 - `pp`: `prompt_tokens` / `prompt_len`, `runs` / `repeats`, `tokens_file` / `token_file`, `prefill_chunk`, `ple_prefetch`, `warmup`, `kv_cache_dtype`
@@ -353,7 +353,7 @@ Qwen の PLE テーブルを別の場所から読むには `--ple-dir` または
   - `prompt_tokens` / `prompt_len`、`max_new_tokens` / `gen`、`prompt_file` / `input_ids_file`、`tokens_file` / `token_file`、`tokens_offset`、`unique_prompts`、`warmup`、`repeats` / `runs`
   - `min_tok_s_per_user`: 既定は `0`。ゼロ以下で打切を無効にする。正の指定値未満になった時点で以降のより高い同時接続数を自動スキップする
   - `temperature`, `top_p`, `top_k`, `seed`, `ignore_eos`, `prefix_cache`, `prefill_chunk`, `max_seq_len`, `max_num_batched_tokens`, `prefill_decode_interval`
-  - 方式別オプション: `mtp_drafts`, `mtp_window`, `mtp_sink`, `ngram`, `ngram_drafts`, `ngram_min_match`, `ngram_max_match`, `dflash2_model_dir`, `dflash2_drafts`, `dflash2_adaptive`, `dflash2_max_sessions`, `dfly_dir`, `dfly_drafts`, `dfly_adaptive`
+  - 方式別オプション: `mtp_drafts`, `mtp_window`, `mtp_sink`, `ngram`, `ngram_drafts`, `ngram_min_match`, `ngram_max_match`, `dflash2_model_dir`, `dflash2_drafts`, `dflash2_adaptive`, `dflash2_max_sessions`, `dfly_dir`, `dfly_drafts`, `dfly_adaptive`, `spec_verify_budget`, `spec_budget_policy`
   - `vram_peak_gib` は、要求投入前と完了直後に各 GPU で測った VRAM 使用量の最大値。
   - `decode_tok_s_per_user` は各要求について最初のトークンを除く生成数をデコード秒数で割った値の算術平均。複数回の測定では、この値で並べた中央の測定（偶数回なら上側）の各指標を返す。
   - 出力メトリクス（`runs[]` 各要素）: `decode_tok_s_total`, `decode_tok_s_per_user`, `prefill_tok_s`, `ttft_p50_ms`, `ttft_max_ms`, `vram_peak_gib`, `vram_after_gib`, `kv_used_pages_after`, `early_eos_count`, `output_token_ids_sha256`, `lane0_output_token_ids_sha256`、および投機時の `spec_rounds`, `proposed_drafts`, `accepted_drafts`, `accept_rate`, `mean_accepted`

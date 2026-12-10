@@ -321,6 +321,15 @@ static void test_soft_close_ineligible_and_reserved() {
           "reserved rows are respected within total verify budget");
 }
 
+static void test_unlimited_row_count() {
+    rt::SpecBudgetSession session{};
+    session.desired_k = UINT32_MAX;
+    uint32_t drafts = 0;
+    const auto plan = rt::allocate_spec_draft_budget({&session, 1}, {}, {&drafts, 1});
+    check(drafts == UINT32_MAX && plan.total_rows == uint64_t{UINT32_MAX} + 1u,
+          "unlimited budget counts the anchor and all drafts without overflow");
+}
+
 static void test_budget_state_tracker() {
     rt::SpecSessionBudgetState st{};
     st.observe_round(2u, 2u);
@@ -412,6 +421,7 @@ int main() {
     test_concurrency_sweeps();
     test_ema_concentration_and_hysteresis();
     test_soft_close_ineligible_and_reserved();
+    test_unlimited_row_count();
     test_budget_state_tracker();
     test_randomized_invariants();
     return g_failures ? 1 : 0;

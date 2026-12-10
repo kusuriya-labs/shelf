@@ -1252,7 +1252,8 @@ int Hy4DflyAdaptiveController::observe_ar(int batch_size, bool adaptive, int ar_
 std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count, int chunk, float temperature,
               uint64_t seed, const Path &logits_file, int top_k, float top_p, const std::function<void(int)> &emit,
               bool ignore_eos, Hy4PrefixSlot *prefix_slot, Hy4PrefixStats *prefix_stats, size_t *restored_out,
-              int draft_tokens, bool adaptive, Hy4DflyStats *stats_out) {
+              int draft_tokens, bool adaptive, Hy4DflyStats *stats_out, uint32_t spec_verify_budget,
+              runtime::SpecBudgetPolicy policy) {
     if (ids.empty() || !count || ids.size() + count > gpu.tokens || gpu.tokens > 1048576 || chunk < 1 ||
         chunk > max_prefill_chunk)
         throw std::runtime_error("入力・出力長または prefill chunk が範囲外です");
@@ -1262,6 +1263,9 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
         throw std::invalid_argument("top_k は 0〜64、top_p を使う場合は top_k が必要です");
     const int resolved_drafts = Residency::resolve_draft_tokens(draft_tokens ? draft_tokens : gpu.draft_tokens);
     const bool use_adaptive = adaptive || gpu.adaptive_draft;
+    const uint32_t budget = spec_verify_budget ? spec_verify_budget : gpu.spec_verify_budget;
+    if (policy == runtime::SpecBudgetPolicy::Auto) policy = gpu.spec_budget_policy;
+    const int ar_min = budget || policy != runtime::SpecBudgetPolicy::Auto ? 0 : gpu.adaptive_ar_min;
     size_t restored = 0;
     bool use_snap = false;
     std::vector<std::vector<uint8_t>> pending_restore;
@@ -1398,7 +1402,15 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
         const bool perf_stats = rank == 0 && perf_env && std::string_view(perf_env) == "1";
         while (int(generated.size()) < count && (ignore_eos || generated.back() != 120025)) {
             int anchor = generated.back();
-            const int drafts = target.draft_tokens = controller.prepare(1, use_adaptive, gpu.adaptive_ar_min);
+            int drafts = controller.prepare(1, use_adaptive, ar_min);
+            if (budget) {
+                const uint32_t extra = budget - 1u;
+                if (extra < static_cast<uint32_t>(drafts)) {
+                    drafts = policy == runtime::SpecBudgetPolicy::Balanced || extra >= min_configured_draft_tokens
+                        ? static_cast<int>(extra) : 0;
+                }
+            }
+            target.draft_tokens = drafts;
             const int block_rows = drafts + 1;
             const size_t draft_end = target.history.size() + size_t(block_rows);
             const bool draft_fits_kv = gpu.kv_pages_total == 0 ||
@@ -1416,8 +1428,8 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
                 if (rank == 0 && emit) emit(output[0]);
                 broadcast(output, shared_value);
                 generated.push_back(output[0]);
-                if (gpu.model.has_draft && drafts == 0 && use_adaptive && gpu.adaptive_ar_min != 1)
-                    target.draft_tokens = controller.observe_ar(1, true, gpu.adaptive_ar_min);
+                if (gpu.model.has_draft && controller.current_k == 0 && use_adaptive && ar_min != 1)
+                    target.draft_tokens = controller.observe_ar(1, true, ar_min);
                 continue;
             }
             std::chrono::steady_clock::time_point draft_begin;
@@ -1445,7 +1457,8 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
             stats.proposed += drafts;
             ++stats.histogram[keep - 1];
             target.accept(keep, block_rows);
-            target.draft_tokens = controller.observe(keep - 1, 1, use_adaptive, gpu.adaptive_ar_min);
+            if (drafts == controller.current_k)
+                controller.observe(keep - 1, 1, use_adaptive, ar_min);
             for (int i = 0; i < keep && int(generated.size()) < count; ++i) {
                 append(actual[i]);
                 if (!ignore_eos && actual[i] == 120025)
@@ -1859,9 +1872,9 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
     const uint32_t effective_budget = spec_verify_budget > 0u
         ? std::min(spec_verify_budget, hw_cap)
         : runtime::default_dfly2_auto_verify_budget(hw_cap);
-    const int effective_ar_min = spec_verify_budget > 0u ? 0 : gpu.adaptive_ar_min;
-    const bool concurrency_ar =
-        spec_verify_budget == 0u && adaptive && gpu.adaptive_ar_min > 0 && int(lanes.size()) >= gpu.adaptive_ar_min;
+    const int effective_ar_min = spec_verify_budget || spec_budget_policy != runtime::SpecBudgetPolicy::Auto
+        ? 0 : gpu.adaptive_ar_min;
+    const bool concurrency_ar = adaptive && effective_ar_min > 0 && int(lanes.size()) >= effective_ar_min;
     const bool can_spec = gpu.batch_draft && !concurrency_ar;
     std::vector<runtime::SpecBudgetSession> budget_sessions(lanes.size());
     std::vector<uint32_t> allocated_u32(lanes.size(), 0u);
@@ -2226,7 +2239,8 @@ std::vector<std::vector<int>> generate_batch(Residency &gpu, const std::vector<s
     if (batch == 1) {
         auto output = generate(gpu, prompts.front(), counts.front(), options.chunk, options.temperature,
                                options.seed, {}, options.top_k, options.top_p, [&](int id) { if (emit) emit(0, id); },
-                               options.ignore_eos, nullptr, nullptr, nullptr, resolved_drafts, use_adaptive);
+                               options.ignore_eos, nullptr, nullptr, nullptr, resolved_drafts, use_adaptive, nullptr,
+                               options.spec_verify_budget, options.spec_budget_policy);
         return {std::move(output)};
     }
     auto now = std::chrono::steady_clock::now;

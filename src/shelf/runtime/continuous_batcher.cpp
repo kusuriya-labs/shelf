@@ -2415,7 +2415,9 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
             bcfg.policy = dflash_.budget_policy;
             bcfg.engine = SpecEngineKind::DFlash2;
             bcfg.auto_ar_fallback = auto_ar_fallback;
-            (void)allocate_spec_draft_budget(budget_sessions, bcfg, allocated);
+            if (!(auto_ar_fallback && spec_auto_ar_fallback_triggered(active_count, verify_row_budget))) {
+                (void)allocate_spec_draft_budget(budget_sessions, bcfg, allocated);
+            }
             for (std::size_t idx = 0u; idx < req_ids.size(); ++idx) {
                 fixed_budget_drafts.emplace(req_ids[idx], allocated[idx]);
             }
@@ -2502,7 +2504,7 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
             const unsigned long requested = std::strtoul(measure_drafts, &end, 10);
             if (end != measure_drafts && *end == '\0' && requested > 0u &&
                 requested <= dflash_.num_drafts) {
-                slot.num_drafts = static_cast<uint32_t>(requested);
+                slot.num_drafts = std::min(slot.num_drafts, static_cast<uint32_t>(requested));
             }
         }
         if (!dflash_.adaptive && measure_drafts != nullptr) slot.proposal_drafts = dflash_.num_drafts;

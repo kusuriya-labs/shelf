@@ -383,6 +383,7 @@ def main() -> int:
         "--expert-parallel", "2",
         "--device", "0,1,2,3",
         "--max-concurrent-requests", "32",
+        "--mtp", "--spec-verify-budget", "64", "--spec-budget-policy", "concentrate",
     ])
     dp_ep2_argvs = shelf_server.build_replica_compute_argvs(dp_ep2)
     checker.check("dp2-ep2-replica-count", len(dp_ep2_argvs) == 2, repr(len(dp_ep2_argvs)))
@@ -395,6 +396,12 @@ def main() -> int:
     checker.check("dp2-ep2-replica1-conc",
                   value_of(dp_ep2_argvs[1], "--max-concurrent-requests") == "32",
                   repr(value_of(dp_ep2_argvs[1], "--max-concurrent-requests")))
+
+    checker.check("dp2-ep2-spec-budget", all(
+        value_of(argv, "--spec-verify-budget") == "64" and
+        value_of(argv, "--spec-budget-policy") == "concentrate" for argv in dp_ep2_argvs))
+    check_cli_error(checker, ["--dp", "2", "--spec-verify-budget", "8193"],
+                    "--spec-verify-budget must be between 0 and 8192")
 
     for flag in ("--tp", "--ep", "--pp"):
         args = ["--model-dir", "models/unused", "--dp", "2", flag, "2", "--prefix-cache", "0"]

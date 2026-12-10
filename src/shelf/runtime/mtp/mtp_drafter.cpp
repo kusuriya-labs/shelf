@@ -5201,6 +5201,8 @@ Result<MtpSpecBatchOutput> mtp_verify_wavefront(
     OnlineNgramHybridPrep copy_prep{};
     MtpSpecBatchSlot hybrid_slot{};
     std::span<const MtpSpecBatchSlot> draft_slots = slots;
+    const uint32_t copy_max_rows = context.verify_row_budget != 0u
+        ? std::min(context.max_rows, context.verify_row_budget) : context.max_rows;
     if (count == 1u && slots[0].matcher != nullptr && slots[0].precomputed_drafts == nullptr &&
         (slots[0].ignore_eos ||
          !shelf::scheduling::is_stop_token(context.target->config.stop_tokens,
@@ -5208,7 +5210,7 @@ Result<MtpSpecBatchOutput> mtp_verify_wavefront(
         const uint32_t limit = mtp_copy_limit(*slots[0].drafter, *context.target,
                                               slots[0].sequence->position,
                                               slots[0].remaining_tokens, slots[0].page_tokens,
-                                              context.max_rows);
+                                              copy_max_rows);
         const uint32_t neural_k = std::min(available_drafts(*slots[0].drafter, slots[0]), limit);
         if (neural_k != 0u) {
             copy_prep = slots[0].matcher->prepare_single_mtp_copy(
@@ -5228,7 +5230,7 @@ Result<MtpSpecBatchOutput> mtp_verify_wavefront(
     if (count == 1u && slots[0].precomputed_drafts == nullptr) {
         extend_mtp_draft_from(copy_prep, slots[0].matcher, *slots[0].drafter, *context.target,
                               plans[0], slots[0].remaining_tokens, slots[0].page_tokens,
-                              context.max_rows);
+                              copy_max_rows);
     }
     for (std::size_t i = 0u; i < count; ++i) {
         const MtpSpecBatchSlot& slot = slots[i];
@@ -5525,7 +5527,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
                     copy_chunk_cap >= active_draft_slots * 2u
                         ? copy_chunk_cap / active_draft_slots - 1u
                         : 0u;
-                uint32_t skip_total_rows = 0u;
+                uint32_t skip_total_rows = static_cast<uint32_t>(slots.size()) - active_draft_slots;
                 for (std::size_t i = 0u; i < slots.size(); ++i) {
                     if (base_drafts[i] == 0u) continue;
                     const uint32_t single_limit = mtp_copy_limit(

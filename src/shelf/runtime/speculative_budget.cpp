@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <stdexcept>
 #include <vector>
 
 namespace shelf::runtime {
@@ -176,6 +177,7 @@ SpecBudgetPlan allocate_spec_draft_budget(
         return plan;
     }
 
+    if (n > UINT32_MAX) throw std::length_error("too many speculative sessions");
     const uint32_t active_count = static_cast<uint32_t>(n);
     uint64_t total_desired = 0u;
     uint32_t eligible_count = 0u;
@@ -192,7 +194,7 @@ SpecBudgetPlan allocate_spec_draft_budget(
     if (config.verify_row_budget == 0u) {
         plan.resolved_policy = resolve_spec_budget_policy(
             config.policy, config.engine, eligible_count, UINT32_MAX, max_min_useful);
-        uint32_t rows = active_count;
+        uint64_t rows = active_count;
         for (std::size_t i = 0u; i < n; ++i) {
             if (!sessions[i].eligible || sessions[i].desired_k == 0u) continue;
             out_drafts[i] = sessions[i].desired_k;
