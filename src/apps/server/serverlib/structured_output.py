@@ -81,7 +81,7 @@ def validate_tool_schema(schema, path):
         raise OpenAIProtocolError("invalid parameter name", param=path, code="unsupported_parameter")
 
 
-def tool_structural_tag(tools, choice, forced_name=None):
+def tool_structural_tag(tools, choice, forced_name=None, *, prompt_prefix=""):
     """Build Qwen XML tags; preserve the declared order of schema properties.
 
     Non-strict functions use free text within their tags.  The caller must
@@ -98,7 +98,7 @@ def tool_structural_tag(tools, choice, forced_name=None):
                     "style": "qwen_xml", "any_order": False, "excludes": ["<"]}
                    if function.get("strict") else {"type": "any_text"})
         tags.append({"type": "tag",
-                     "begin": "<tool_call>\n<function=" + function["name"] + ">\n",
+                     "begin": ("<tool_call>\n<function=" + function["name"] + ">\n").removeprefix(prompt_prefix),
                      "content": content,
                      "end": "\n</function>\n</tool_call>"})
     if not tags:

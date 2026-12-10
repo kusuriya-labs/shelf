@@ -24,6 +24,8 @@ from serverlib.openai_protocol import (
     normalize_tools,
     openai_messages_to_hf,
     parse_chat_request,
+    parse_stop,
+    parse_tool_choice,
 )
 from serverlib.responses_protocol import parse_responses_request
 
@@ -216,6 +218,21 @@ class ServerInputTypeValidationTests(unittest.IsolatedAsyncioTestCase):
             ],
         })
 
+    async def test_required_names_are_valid_and_unique(self):
+        for names in (["bad>name"], ["x" * 65], ["valid", "bad name"], ["same", "same"]):
+            functions = [{"name": name} for name in names]
+            with self.subTest(names=names):
+                await self.assert_400("/v1/chat/completions", {
+                    "model": "shelf", "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [{"type": "function", "function": f} for f in functions],
+                    "tool_choice": "required",
+                })
+                await self.assert_400("/v1/responses", {
+                    "model": "shelf", "input": "hi",
+                    "tools": [{"type": "function", **f} for f in functions],
+                    "tool_choice": "required",
+                })
+
     async def test_responses_rejects_invalid_function_names(self):
         for bad_name in INVALID_NAMES:
             with self.subTest(name=bad_name):
@@ -299,6 +316,137 @@ class ServerInputTypeValidationTests(unittest.IsolatedAsyncioTestCase):
                     inference_budget_tokens=128,
                 )
             self.assertEqual(ctx.exception.status, 400)
+
+
+class ProtocolBoundaryUnitTests(unittest.TestCase):
+    BASE = {"model": "shelf", "messages": [{"role": "user", "content": "hi"}]}
+
+    def test_parse_stop_boundaries(self):
+        self.assertEqual(parse_stop(None), ())
+        self.assertEqual(parse_stop("STOP"), ("STOP",))
+        self.assertEqual(parse_stop(["a", "b", "c", "d"]), ("a", "b", "c", "d"))
+        for bad in ("", [], ["a"] * 5, [""], [1], ["a", 2]):
+            with self.subTest(stop=bad):
+                with self.assertRaises(OpenAIProtocolError):
+                    parse_stop(bad)
+
+    def test_parse_tool_choice_boundaries(self):
+        self.assertEqual(parse_tool_choice(None), ("auto", None))
+        self.assertEqual(parse_tool_choice("required"), ("required", None))
+        self.assertEqual(
+            parse_tool_choice({"type": "function", "function": {"name": "f"}}),
+            ("named", "f"))
+        for bad in ("forced", {"type": "function"},
+                    {"type": "function", "function": {"name": ""}},
+                    {"type": "function", "function": {"name": "f", "extra": 1}},
+                    {"type": "other", "function": {"name": "f"}},
+                    {"type": "function", "function": "f"}, 42):
+            with self.subTest(choice=bad):
+                with self.assertRaises(OpenAIProtocolError):
+                    parse_tool_choice(bad)
+
+    def test_sampling_number_boundaries(self):
+        for key, bad in (("temperature", -1), ("temperature", True),
+                         ("temperature", float("nan")), ("temperature", float("inf")),
+                         ("temperature", 1e39), ("temperature", "0.5"),
+                         ("top_p", 0), ("top_p", 1.5), ("top_p", -0.1),
+                         ("min_p", 2), ("top_k", -1)):
+            with self.subTest(key=key, bad=bad):
+                with self.assertRaises(OpenAIProtocolError):
+                    parse_chat_request({**self.BASE, key: bad})
+
+    def test_float32_underflow_boundary(self):
+        for key in ("temperature", "top_p", "min_p"):
+            for nested in (False, True):
+                def request(value):
+                    settings = {key: value}
+                    return parse_chat_request({**self.BASE, **({"post_thinking": settings} if nested else settings)})
+
+                with self.subTest(key=key, nested=nested):
+                    with self.assertRaises(OpenAIProtocolError) as ctx:
+                        request(2 ** -150)
+                    self.assertEqual(ctx.exception.param, f"post_thinking.{key}" if nested else key)
+                    parsed = request(2 ** -149)
+                    self.assertEqual(getattr(parsed.post_thinking if nested else parsed, key), 2 ** -149)
+
+    def test_seed_integer_boundaries(self):
+        for bad in (True, 1.5, 2 ** 63, -(2 ** 63) - 1):
+            with self.subTest(seed=bad):
+                with self.assertRaises(OpenAIProtocolError):
+                    parse_chat_request({**self.BASE, "seed": bad})
+        self.assertEqual(parse_chat_request({**self.BASE, "seed": 0}).seed, 0)
+        self.assertEqual(parse_chat_request({**self.BASE, "seed": -(2 ** 63)}).seed,
+                         -(2 ** 63))
+
+    def test_max_new_tokens_boundaries(self):
+        for bad in (0, -1, 1.5, 2 ** 63, "8", True):
+            with self.subTest(max_tokens=bad):
+                with self.assertRaises(OpenAIProtocolError):
+                    parse_chat_request({**self.BASE, "max_tokens": bad},
+                                       inference_budget_tokens=128)
+        with self.assertRaises(OpenAIProtocolError):
+            parse_chat_request({**self.BASE, "max_tokens": 8,
+                                "max_completion_tokens": 16},
+                               inference_budget_tokens=128)
+        self.assertEqual(
+            parse_chat_request({**self.BASE, "max_completion_tokens": 1000},
+                               inference_budget_tokens=128).max_new_tokens, 128)
+
+    def test_numeric_acceptance_boundaries(self):
+        self.assertEqual(parse_chat_request({**self.BASE, "seed": 2 ** 63 - 1}).seed,
+                         2 ** 63 - 1)
+        for top_k in (0, 2 ** 32 - 1):
+            with self.subTest(top_k=top_k):
+                self.assertEqual(
+                    parse_chat_request({**self.BASE, "top_k": top_k}).top_k, top_k)
+        self.assertEqual(
+            parse_chat_request({**self.BASE, "max_completion_tokens": 2 ** 63 - 1},
+                               inference_budget_tokens=128).max_new_tokens, 128)
+        self.assertEqual(
+            parse_chat_request({**self.BASE, "max_tokens": 16,
+                                "max_completion_tokens": 16},
+                               inference_budget_tokens=128).max_new_tokens, 16)
+
+    def test_assistant_reasoning_field_contract(self):
+        def hf(**extra):
+            return openai_messages_to_hf(
+                [{"role": "assistant", "content": "x", **extra}])
+
+        with self.assertRaises(OpenAIProtocolError) as ctx:
+            hf(reasoning_content="a", reasoning="b")
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(ctx.exception.param, "messages")
+
+        for bad in (5, True, ["a"], {"a": 1}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(OpenAIProtocolError):
+                    hf(reasoning_content=bad)
+                with self.assertRaises(OpenAIProtocolError):
+                    hf(reasoning=bad)
+
+        self.assertEqual(hf(reasoning_content="same", reasoning="same")[0]["reasoning_content"],
+                         "same")
+        self.assertEqual(hf(reasoning="alias")[0]["reasoning_content"], "alias")
+        self.assertNotIn("reasoning_content", hf()[0])
+
+    def test_tool_call_arguments_json_boundaries(self):
+        def hf(arguments):
+            return openai_messages_to_hf(
+                [{"role": "assistant", "content": "",
+                  "tool_calls": [{"id": "c1", "type": "function",
+                                 "function": {"name": "f", "arguments": arguments}}]}])
+
+        for bad in ("not json", "[1, 2]", "null", "42"):
+            with self.subTest(arguments=bad):
+                with self.assertRaises(OpenAIProtocolError) as ctx:
+                    hf(bad)
+                self.assertEqual(ctx.exception.status, 400)
+                self.assertEqual(ctx.exception.param, "messages")
+        for empty in ("", "   "):
+            with self.subTest(arguments=empty):
+                self.assertEqual(hf(empty)[0]["tool_calls"][0]["function"]["arguments"], {})
+        self.assertEqual(hf({"a": 1})[0]["tool_calls"][0]["function"]["arguments"],
+                         {"a": 1})
 
 
 if __name__ == "__main__":

@@ -1227,7 +1227,7 @@ async def _serve(opts) -> int:
             "default_reasoning_close_mode": opts.reasoning_close_mode,
             "soft_close_tokens": len(soft_close_tokens) if len(soft_close_tokens) >= 2 else 0,
             "reasoning_efforts": (
-                list(reasoning_capability.get("efforts") or codec.REASONING_EFFORTS)
+                list(service.supported_reasoning_efforts)
                 if reasoning_capability["thinking"] else []),
         },
     }

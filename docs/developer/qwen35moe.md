@@ -390,13 +390,13 @@ load 時間 / host RSS / 実 checkpoint の `row_ref_exact` 平面数など、�
 ## 6. GPU kernel 契約（routing / grouped linear / combine）
 
 3 つの kernel family は standalone launcher で、`KernelId` も selector も持たない
-（§8）。source は `src/shelf/kernels/optimized/moe/` と
+（§8）。source は `src/shelf/kernels/fused/moe/` と
 `src/shelf/kernels/optimized/linear/mxfp4.hip` の grouped 形。
 
 ### routing / group plan
 
 ```cpp
-// kernels/optimized/moe/router.h
+// kernels/fused/moe/router.h
 launch_moe_router       // 1 workgroup = 1 token: softmax -> top-k -> renormalize
 launch_moe_slot_scan    // 1 workgroup: expert 別 slot 範囲・group table・tile 別 base
 launch_moe_slot_scatter // 1 workgroup = 64 token: slot を group row へ写す
@@ -463,7 +463,7 @@ group row 数が expert 昇順なので、**token の選択を group row 昇順�
 host 側の容量は `include/shelf/runtime/graph/grouped_row_shape.h` が単一源である
 （`grouped_row_tile_count` = `min(rows*top_k, rows*top_k/16 + experts)`、
 `grouped_row_capacity` = 容量行数、`kGroupedRowTile` = 16）。
-`kernels/optimized/moe/router.h` の `moe_group_count_upper_bound` /
+`kernels/fused/moe/router.h` の `moe_group_count_upper_bound` /
 `moe_group_row_capacity` / `moe_slot_tile_count` はこれを呼ぶ alias で、
 `static_assert(kMxfp4GemmRowTile == kGroupedRowTile)` が kernel の行 tile と張り合わせる。
 plan 配列はすべてこの容量で確保する。
@@ -506,7 +506,7 @@ launch_gemm_mxfp4_w4a8_grouped(...)
 ### combine
 
 ```cpp
-// kernels/optimized/moe/combine.h
+// kernels/fused/moe/combine.h
 launch_moe_combine(output, expert_output, sel_weight, slot_row_of,
                    shared_output /*nullable*/, shared_gate /*nullable*/,
                    rows, top_k, features, expert_row_stride, shared_row_stride,

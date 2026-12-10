@@ -260,7 +260,7 @@ def parse_tool_choice(value) -> tuple[str, str | None]:
     raise OpenAIProtocolError("invalid tool_choice", param="tool_choice")
 
 
-def normalize_tools(raw_tools) -> list[dict] | None:
+def normalize_tools(raw_tools, *, required=False) -> list[dict] | None:
     if raw_tools is None:
         return None
 
@@ -319,11 +319,11 @@ def normalize_tools(raw_tools) -> list[dict] | None:
             param="tools",
         )
 
-    if any(t["function"].get("strict") for t in result):
+    if required or any(t["function"].get("strict") for t in result):
         names = [t["function"]["name"] for t in result]
         if (any(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) is None for name in names)
                 or len(set(names)) != len(names)):
-            raise OpenAIProtocolError("strict tools require unique valid function names", param="tools", code="unsupported_parameter")
+            raise OpenAIProtocolError("function names must be unique and match [A-Za-z0-9_-]{1,64}", param="tools", code="unsupported_parameter")
     return result
 
 
@@ -345,6 +345,8 @@ def _number(body: dict, key: str, default: float, *, low: float | None = None,
         raise OpenAIProtocolError(f"{field} must be >= {low}", param=field)
     if high is not None and value > high:
         raise OpenAIProtocolError(f"{field} must be <= {high}", param=field)
+    if key in ("temperature", "top_p", "min_p") and 0.0 < value <= 2.0 ** -150:
+        raise OpenAIProtocolError(f"{field} is too small for float32", param=field)
     return value
 
 
@@ -415,9 +417,6 @@ def parse_post_thinking(
         raw, base_presence_penalty if "presence_penalty" not in raw else 0.0,
         param="post_thinking.presence_penalty"
     )
-    for key, value in (("temperature", temperature), ("top_p", top_p), ("min_p", min_p)):
-        if 0.0 < value <= 2.0 ** -150:
-            raise OpenAIProtocolError(f"post_thinking.{key} is too small for float32", param=f"post_thinking.{key}")
     top_k = _integer(
         raw, "top_k", base_top_k, low=0, high=(1 << 32) - 1, param="post_thinking.top_k"
     )
@@ -597,7 +596,7 @@ def parse_chat_request(body: Any,
         raise OpenAIProtocolError("stream must be a boolean", param="stream")
 
     tool_choice, forced_tool_name = parse_tool_choice(body.get("tool_choice"))
-    tools = normalize_tools(body.get("tools"))
+    tools = normalize_tools(body.get("tools"), required=tool_choice == "required")
     if tool_choice in ("required", "named"):
         if not tools or (forced_tool_name is not None and forced_tool_name not in {tool["function"]["name"] for tool in tools}):
             raise OpenAIProtocolError("tool_choice requires a matching function in tools", param="tool_choice", code="unsupported_parameter")

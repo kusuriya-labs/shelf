@@ -9,7 +9,7 @@ OpenAI互換のchat servingアプリ。model directoryを指定して起動す�
     --port 8123
 ```
 
-Qwen3.8-Flash-Next EXL3-INT8 の単一 GPU 配信では `--moe-cpu` を指定できる。コールドエキスパートの個数と実行用 VRAM の設定は [shelf-compute](compute.md#qwen38-flash-next-の-cpu-併用) を参照。
+Qwen3.8-Flash-Next EXL3-INT8 の単一 GPU 配信では `--moe-cpu` を指定できる。コールドエキスパートの個数と実行用 VRAM の設定は [shelf-compute](compute.md#qwen38-flash-next--hy4-flash-の-cpu-併用) を参照。
 
 起動すると次のエンドポイントが利用できる。
 
@@ -409,7 +409,7 @@ curl http://127.0.0.1:8000/v1/meta
 | `kv_cache_dtype` | KV cache の dtype |
 | `working_set_reserve_gib` | `--working-set-reserve-gib` |
 | `speculative` | 有効時の drafter（`{"method": "dflash2", "drafts": 7}` や `{"method": "dfly2", "drafts": 4, "adaptive": false}` 等）。無効時は `null` |
-| `reasoning` | reasoning の既定（`enabled` / `default_reasoning_effort` / `default_reasoning_budget_tokens` / `default_answer_reserve_tokens` / `default_reasoning_close_mode` / `soft_close_tokens` / `reasoning_efforts`） |
+| `reasoning` | reasoning の既定（`enabled` / `default_reasoning_effort` / `default_reasoning_budget_tokens` / `default_answer_reserve_tokens` / `default_reasoning_close_mode` / `soft_close_tokens`）と、API が受理する別名を含む `reasoning_efforts` |
 | `prefix_cache` | compute の `capabilities.prefix_cache` |
 | `inflight` | 現在 generate 中の request 数 |
 | `queued` | in-flight 上限待ちの request 数（compute 内部の KV admission は含まない） |
@@ -614,7 +614,8 @@ assistant 応答を生成する。
 `tool_choice` は `auto`、`none`、`required`、関数名指定を受け付ける。`none` は tool 定義を model へ渡さない。
 非 strict の `required` と関数名指定では思考を閉じ、tool call の開始部分を prompt に補って生成する。
 その開始部分は prompt token に含み、生成上限には含まない。強制指定では生成完了まで stream 出力を保留する。
-関数名指定は指定した名前以外を返さない。`required` で未定義の関数名が生成された場合はエラーとする。
+非 strict の関数名指定と候補が 1 件の `required` では、関数名までを prompt に含める。
+`required` の候補名は重複のない `[A-Za-z0-9_-]{1,64}` に限る。候補が複数の場合は XGrammar で列挙した名前からモデルが選ぶため、XGrammar が必要で、`ignore_eos=true` は指定できない。
 非 strict の引数の構文と意味はモデルの生成次第で、schema に対する保証はない。生成上限に到達して未完了の
 markup は tool call に変換せず、`length` を返す。tools 未指定や存在しない関数名は 400 とする。
 Chat での関数名指定は `{"type":"function","function":{"name":"get_weather"}}`、

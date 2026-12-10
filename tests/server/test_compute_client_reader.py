@@ -152,6 +152,17 @@ async def cancellation_during_send(checker):
 
 
 async def run(checker: Checker) -> None:
+    for code, raw, expected, error_type in (
+        ("invalid_argument", "input is invalid", "input is invalid", compute_client.ComputeInvalidArgument),
+        ("invalid_argument", "src/example.cpp:17: invalid argument: bad input", "bad input",
+         compute_client.ComputeInvalidArgument),
+        ("internal", "/build/src/example.cpp:18: invalid state: worker stopped", "invalid state: worker stopped",
+         compute_client.ComputeError),
+        ("internal", "example.cpp:19: worker stopped", "worker stopped", compute_client.ComputeError),
+    ):
+        error = compute_client.AsyncComputeClient._error_from_event({"code": code, "message": raw})
+        checker.check(f"client-error-{expected}", type(error) is error_type and str(error) == expected, str(error))
+
     await delayed_grammar_test(checker)
     await cancellation_during_send(checker)
     with tempfile.TemporaryDirectory() as tmp:

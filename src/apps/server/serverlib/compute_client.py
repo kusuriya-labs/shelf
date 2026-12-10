@@ -14,6 +14,7 @@ import ctypes
 from contextlib import aclosing
 import json
 import os
+import re
 import secrets
 import signal
 import sys
@@ -317,7 +318,8 @@ class AsyncComputeClient:
 
     @staticmethod
     def _error_from_event(event: dict) -> ComputeError:
-        message = event.get("message", "compute error")
+        raw = str(event.get("message", "compute error"))
+        message = re.sub(r"^.+?:[0-9]+: (?:invalid argument: )?", "", raw, count=1)
         if event.get("code") == "invalid_argument":
             return ComputeInvalidArgument(message)
         return ComputeError(message)

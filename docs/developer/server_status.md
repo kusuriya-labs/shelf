@@ -88,8 +88,10 @@ HTTP 400（`OpenAIProtocolError`、`code=invalid_request` または `unsupported
   `developer` の文字列のみ受理する。
 - **function.name**: `tools[].function.name`（Responses の `tools[].name` を含み、非 strict
   tool を除外しない）、`tool_choice` の関数名指定、履歴 `assistant.tool_calls[].function.name`、
-  Responses `function_call.name` はすべて非空文字列であることを要求する。strict tool では
+  Responses `function_call.name` はすべて非空文字列であることを要求する。strict tool を含む場合と `tool_choice="required"` の場合は、候補すべてに
   これに加えて `[A-Za-z0-9_-]{1,64}` と重複不可を強制する。
+
+`temperature`、`top_p`、`min_p` は、float32 への変換でゼロになる正の値を主設定と `post_thinking` の両方で拒否する。compute が返したエラーの先頭に付くソース位置は HTTP 応答から除く。
 
 入力型検証の in-process 回帰は `tests/server/test_server_input_types.py` が固定する。
 

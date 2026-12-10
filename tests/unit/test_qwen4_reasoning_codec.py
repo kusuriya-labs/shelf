@@ -7,6 +7,8 @@ import json
 import os
 import sys
 import unittest
+from tempfile import TemporaryDirectory
+from unittest.mock import AsyncMock, patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -18,6 +20,7 @@ from shelf_chat import codec  # noqa: E402
 from serverlib.chat_service import ChatService  # noqa: E402
 from serverlib.openai_protocol import OpenAIProtocolError, parse_chat_request  # noqa: E402
 from serverlib.responses_protocol import parse_responses_request  # noqa: E402
+import shelf_server
 from shelf_server import create_app  # noqa: E402
 
 
@@ -332,6 +335,23 @@ class CodecProbeTests(unittest.TestCase):
 
 
 class ServerQwen4IntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_startup_advertises_accepted_efforts(self):
+        with TemporaryDirectory() as model_dir:
+            (Path(model_dir) / "config.json").write_text('{"model_type":"qwen4"}')
+            opts = shelf_server.parse_args(["--model-dir", model_dir])
+            opts.compute = "unused"
+            with (
+                patch.object(codec, "load_processor", return_value=SyntheticQwen4Processor()),
+                patch.object(shelf_server, "AsyncComputeClient", return_value=AsyncMock()),
+                patch.object(shelf_server.web, "AppRunner", side_effect=RuntimeError("app ready")) as runner,
+                self.assertRaisesRegex(RuntimeError, "app ready"),
+            ):
+                await shelf_server._serve(opts)
+        app = runner.call_args.args[0]
+        efforts = app["server_meta"]["reasoning"]["reasoning_efforts"]
+        self.assertEqual(efforts, ["low", "medium", "high", "xhigh"])
+        self.assertEqual(efforts, list(app["chat_service"].supported_reasoning_efforts))
+
     async def test_chat_and_responses_with_qwen4_efforts_and_enable_thinking(self):
         proc = SyntheticQwen4Processor()
         cap = codec.reasoning_capability(proc)

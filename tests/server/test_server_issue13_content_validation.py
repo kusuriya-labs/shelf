@@ -51,6 +51,14 @@ def run(checker):
     expect_rejected(checker, "parse-no-type",
                     lambda: request([{"text": None}]))
 
+    for bad_list in (["hello"], [1], [["nested"]], [{"text": "a"}, "b"],
+                     [{"type": "text"}], [{"text": "a"}, [1]]):
+        label = f"list-{bad_list!r}"
+        expect_rejected(checker, f"direct-{label}",
+                        lambda bad_list=bad_list: content_to_text(bad_list))
+        expect_rejected(checker, f"parse-{label}",
+                        lambda bad_list=bad_list: request(bad_list))
+
     checker.check("accept-str-parts",
                   content_to_text([{"type": "text", "text": "hello"},
                                    {"text": " world"}]) == "hello world", "")

@@ -315,6 +315,40 @@ def main() -> int:
                       and collect(deltas, reasoning.REASONING) == before
                       and collect(deltas, reasoning.ANSWER) == after.lstrip(), repr(deltas))
 
+    parser = reasoning.GenerationRegionParser(ByteDecoder(), (), token_bytes=token_bytes)
+    empty = reasoning.split_regions(ByteDecoder(), [], (CLOSE,))
+    checker.check("initial-result", parser.result() == empty
+                  and empty == reasoning.RegionText("", "", False, 0, 0), repr(empty))
+    events = parser.feed(tokenize("abc"))
+    checker.check("empty-feed", parser.feed([]) == [], repr(parser.result()))
+    events += parser.finalize()
+    checker.check("empty-close", not parser.closed and parser.reasoning_tokens == 0
+                  and parser.answer_tokens == 0 and parser.token_count == 3
+                  and collect(events, reasoning.REASONING) == parser.reasoning == "abc",
+                  repr(parser.result()))
+    for label, operation in (("feed", lambda: parser.feed([1])), ("finalize", parser.finalize)):
+        try:
+            operation()
+        except RuntimeError:
+            checker.check(label + "-after-finalize", True)
+        else:
+            checker.check(label + "-after-finalize", False, "expected RuntimeError")
+
+    for close in ((CLOSE,), CLOSE_MULTI):
+        for before, after in (("think", ""), ("", "answer"), ("think", "answer")):
+            ids = tokenize(before) + list(close) + tokenize(after)
+            parser, deltas = run(ids, close=close, chunk_sizes=[1] * len(ids))
+            checker.check(f"boundary-counts-{len(close)}-{before}-{after}",
+                          parser.closed and parser.token_count == len(ids)
+                          and parser.reasoning_tokens == len(before) and parser.answer_tokens == len(after)
+                          and collect(deltas, reasoning.REASONING) == parser.text(reasoning.REASONING) == before
+                          and collect(deltas, reasoning.ANSWER) == parser.emitted(reasoning.ANSWER) == after,
+                          repr(parser.result()))
+    parser, _ = run([CLOSE] + tokenize("plain"), thinking=False)
+    checker.check("non-thinking-counts-all-ids",
+                  parser.reasoning_tokens == 0 and parser.answer_tokens == parser.token_count == 6,
+                  repr(parser.result()))
+
     return checker.done()
 
 

@@ -40,6 +40,16 @@ class ToolGrammarTest(unittest.TestCase):
         self.assertFalse(self.accepts("named", call("loose", "anything"), "strict"))
         self.assertTrue(self.accepts("required", call("loose", "anything")))
 
+    def test_non_strict_required_after_prompt_prefix(self):
+        prefix = "<tool_call>\n<function="
+        names = ("weather", "weather_today")
+        tools = [{"function": {"name": name}} for name in names]
+        grammar = xgr.Grammar.from_structural_tag(
+            tool_structural_tag(tools, "required", prompt_prefix=prefix))
+        for name in (*names, "unknown", "weather_x"):
+            suffix = call(name, "<parameter=city>Tokyo</parameter>").removeprefix(prefix)
+            self.assertEqual(_is_grammar_accept_string(grammar, suffix), name in names)
+
     def test_strict_schema(self):
         self.assertFalse(self.accepts("required", self.valid.replace(">2</parameter>", ">bad</parameter>")))
         self.assertFalse(self.accepts("required", self.valid.replace(" a ", "a")))

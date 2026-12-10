@@ -146,14 +146,24 @@ async def run(checker):
                   and result.reasoning_content == reasoning,
                   repr(result))
 
-    forced_answer = ("<tool_call>\n<function=f>\n<parameter=ok>\ntrue\n"
+    forced_answer = ("<parameter=ok>\ntrue\n"
                      "</parameter>\n</function>\n</tool_call>")
     forced_tool = {"type": "function", "function": {"name": "f"}}
     call = {"function": {"name": "f", "arguments": {}}}
     with patch("serverlib.chat_service.codec.parse_answer",
-               return_value={"content": "", "tool_calls": [call]}):
-        result = await service_for(ids(forced_answer)).complete(
-            chat_request(tools=[forced_tool], tool_choice="required"))
+               return_value={"content": "", "tool_calls": [call]}) as parse:
+        service = service_for(ids(forced_answer))
+        result = await service.complete(chat_request(tools=[forced_tool], tool_choice="required"))
+        checker.check("required-prefills-only-name",
+                      parse.call_args.args[1] == "<tool_call>\n<function=f>\n" + forced_answer)
+    alternatives = [forced_tool, {"type": "function", "function": {"name": "fallback"}}]
+    with patch.object(GrammarFactory, "create", return_value=FakeGrammar()) as create:
+        prepared = service.prepare(chat_request(tools=alternatives, tool_choice="required"))
+        tags = create.call_args.args[0]["format"]["elements"]
+        checker.check("required-chooses-declared-name",
+                      prepared.grammar is create.return_value and not prepared.enable_thinking
+                      and prepared.tool_prefix == "<tool_call>\n<function="
+                      and [tag["begin"] for tag in tags] == ["f>\n", "fallback>\n"], repr(tags))
     checker.check("tool-prefix-reasoning-tokens",
                   result.reasoning_tokens == 0
                   and result.reasoning_content == ""

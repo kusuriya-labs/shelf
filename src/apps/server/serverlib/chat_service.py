@@ -265,7 +265,9 @@ class ChatService:
 
         tools = request.tools if request.tool_choice != "none" else None
         strict_tools = bool(tools and any(t["function"].get("strict") for t in tools))
-        if request.ignore_eos and (request.response_schema is not None or strict_tools):
+        choose_tool_name = request.tool_choice == "required" and len(tools or ()) > 1
+        grammar_tools = strict_tools or choose_tool_name
+        if request.ignore_eos and (request.response_schema is not None or grammar_tools):
             raise OpenAIProtocolError("ignore_eos is incompatible with structured output",
                                       param="ignore_eos", code="unsupported_parameter")
         if strict_tools and request.stop:
@@ -276,7 +278,7 @@ class ChatService:
             raise OpenAIProtocolError(
                 "translation template arguments require a PLaMo 3 tokenizer",
                 param="chat_template_kwargs", code="unsupported_parameter")
-        if translation and (request.response_schema is not None or strict_tools):
+        if translation and (request.response_schema is not None or grammar_tools):
             raise OpenAIProtocolError(
                 "structured output is not supported by PLaMo 3 translation models",
                 param="response_format" if request.response_schema is not None else "tools",
@@ -331,8 +333,9 @@ class ChatService:
         tool_prefix = ""
         if request.tool_choice in ("required", "named") and not strict_tools:
             tool_prefix = "<tool_call>\n<function="
-            if request.forced_tool_name is not None:
-                tool_prefix += request.forced_tool_name + ">\n"
+            if not choose_tool_name:
+                name = request.forced_tool_name or tools[0]["function"]["name"]
+                tool_prefix += name + ">\n"
             prefix = ("</think>\n\n" if request.enable_thinking else "") + tool_prefix
             prompt_ids += list(tokenizer.encode(prefix, add_special_tokens=False))
 
@@ -418,10 +421,11 @@ class ChatService:
             raise OpenAIProtocolError("structured output with thinking requires a single close token", param="response_format", code="unsupported_parameter")
         grammar = (self._grammar_factory.create(request.response_schema)
                    if request.response_schema is not None else None)
-        if strict_tools:
+        if grammar_tools:
             from .structured_output import tool_structural_tag
             grammar = self._grammar_factory.create(
-                tool_structural_tag(tools, request.tool_choice, request.forced_tool_name), tools=True)
+                tool_structural_tag(tools, request.tool_choice, request.forced_tool_name,
+                                    prompt_prefix=tool_prefix), tools=True)
         if grammar is not None:
             grammar.after_reasoning = effective_thinking
 

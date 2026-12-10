@@ -3,8 +3,7 @@
 Shelf の現在の作業対象と、今後予定している作業の一覧である。
 完了済み項目は載せない。過去の経緯は Git history を参照。
 
-現行のゴールと性能目標は `docs/developer/objective.md`、現在の性能は
-`docs/perf/current.md` を参照。
+現在の性能は `docs/perf/current.md` を参照。
 
 ## 1. Kernel / runtime 最適化
 

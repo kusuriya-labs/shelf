@@ -230,7 +230,7 @@ EXL3 カーネル群は通常経路を `src/shelf/kernels/optimized/linear/exl3_
 
 ### moe / routing・combine
 
-`src/shelf/kernels/optimized/moe/router.hip` と `combine.hip` は standalone launcher で、
+`src/shelf/kernels/fused/moe/router.hip` と `combine.hip` は standalone launcher で、
 まだ `KernelId` も selector も持たない（graph 配線は未実装。
 [qwen35moe.md](qwen35moe.md) を参照）。
 
