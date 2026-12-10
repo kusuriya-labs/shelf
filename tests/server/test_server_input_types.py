@@ -345,6 +345,52 @@ class ProtocolBoundaryUnitTests(unittest.TestCase):
                 with self.assertRaises(OpenAIProtocolError):
                     parse_tool_choice(bad)
 
+    def test_normalize_tools_rejects_invalid_structure(self):
+        valid = {"type": "function", "function": {"name": "f"}}
+        for tools, param in (
+            ("not-an-array", "tools"),
+            (42, "tools"),
+            (valid, "tools"),
+            ([], "tools"),
+            ([valid, "not-an-object"], "tools[1]"),
+            ([{"type": "web_search", "function": {"name": "f"}}], "tools[0].type"),
+            ([{"type": "function", "function": []}], "tools[0].function.name"),
+            ([{"type": "function", "function": {}}], "tools[0].function.name"),
+            ([{"type": "function", "function": {"name": ""}}], "tools[0].function.name"),
+            ([{"type": "function", "function": {"name": None}}], "tools[0].function.name"),
+        ):
+            with self.subTest(tools=tools):
+                with self.assertRaises(OpenAIProtocolError) as ctx:
+                    normalize_tools(tools)
+                self.assertEqual(ctx.exception.status, 400)
+                self.assertEqual(ctx.exception.param, param)
+
+    def test_normalize_tools_rejects_invalid_strict_fields(self):
+        for fields, param in (
+            ({"strict": "yes"}, "tools[0].function.strict"),
+            ({"strict": 1}, "tools[0].function.strict"),
+            ({"strict": True, "parameters": []}, "tools[0].function.parameters"),
+        ):
+            with self.subTest(fields=fields):
+                with self.assertRaises(OpenAIProtocolError) as ctx:
+                    normalize_tools([{"type": "function", "function": {"name": "f", **fields}}])
+                self.assertEqual(ctx.exception.status, 400)
+                self.assertEqual(ctx.exception.param, param)
+                self.assertEqual(ctx.exception.code, "unsupported_parameter")
+
+    def test_normalize_tools_preserves_only_enabled_strict(self):
+        schema = {"type": "object", "additionalProperties": False}
+        normalized = normalize_tools([
+            {"type": "function", "function": {"name": "f", "description": "d"}},
+            {"type": "function", "function": {"name": "g", "strict": False}},
+            {"type": "function", "function": {"name": "h", "strict": True, "parameters": schema}},
+        ])
+        self.assertEqual(normalized, [
+            {"type": "function", "function": {"name": "f", "description": "d"}},
+            {"type": "function", "function": {"name": "g"}},
+            {"type": "function", "function": {"name": "h", "strict": True, "parameters": schema}},
+        ])
+
     def test_sampling_number_boundaries(self):
         for key, bad in (("temperature", -1), ("temperature", True),
                          ("temperature", float("nan")), ("temperature", float("inf")),
