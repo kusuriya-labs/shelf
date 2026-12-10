@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import tempfile
 import site
 import sys
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 
 user_site = site.getusersitepackages()
@@ -29,6 +32,18 @@ def value_of(argv: list[str], flag: str) -> str | None:
     if index + 1 >= len(argv):
         return None
     return argv[index + 1]
+
+
+def check_cli_error(checker: Checker, args: list[str], expected: str) -> None:
+    stderr = StringIO()
+    try:
+        with redirect_stderr(stderr):
+            shelf_server.parse_args(["--model-dir", "models/unused", *args])
+    except SystemExit as error:
+        diagnostic = stderr.getvalue().rstrip()
+        checker.check(" ".join(args), error.code == 2 and diagnostic.endswith(expected), diagnostic)
+    else:
+        checker.check(" ".join(args), False, "accepted")
 
 
 def main() -> int:
@@ -333,6 +348,31 @@ def main() -> int:
             checker.check(f"reject-{flag}-{bad}", False, "accepted")
         except SystemExit:
             checker.check(f"reject-{flag}-{bad}", True)
+    for arena in ("0", "0.3", "inf", "nan"):
+        check_cli_error(checker, ["--arena-gib", arena], "--arena-gib: expected N > 0.3, -N or auto")
+    arena_opts = shelf_server.parse_args(["--model-dir", "models/unused", "--arena-gib", "0.31"])
+    checker.check("arena-gib-accept-0.31", arena_opts.arena_gib == 0.31, repr(arena_opts.arena_gib))
+
+    for args, expected in (
+        (["--dflash2-model-dir", "draft", "--dflash2-tree-budget", "33"],
+         "serve tree budget must include all draft positions and be at most 32"),
+        (["--dflash2-tree-budget", "8"], "--dflash2-tree-budget requires --dflash2-model-dir"),
+        (["--ngram", "--ngram-min-match", "1"], "--ngram-min-match must be between 2 and 32768"),
+        (["--ngram", "--ngram-min-match", "10", "--ngram-max-match", "5"],
+         "--ngram-max-match must be >= --ngram-min-match"),
+        (["--loop-cd-alpha", "2.1"], "--loop-cd-alpha must be finite and <= 2 (negative selects auto)"),
+        (["--tensor-parallel", "2", "--device", "0,0"], "--device entries must be unique: 0,0"),
+        (["--expert-parallel", "3", "--device", "0,1,2"], "EP=3 には Hy4 の配置表が必要です"),
+    ):
+        check_cli_error(checker, args, expected)
+
+    for model_type, expected_drafts in (("qwen4_moe", "2"), ("qwen3_5_moe", "4")):
+        with tempfile.TemporaryDirectory() as model_dir:
+            config = {"model_type": model_type, "mtp": {"num_hidden_layers": 1}}
+            (Path(model_dir) / "config.json").write_text(json.dumps(config), encoding="utf-8")
+            opts = shelf_server.parse_args(["--model-dir", model_dir, "--mtp"])
+            drafts = value_of(shelf_server.build_compute_argv(opts), "--mtp-drafts")
+            checker.check(f"mtp-drafts-{model_type}", drafts == expected_drafts, repr(drafts))
     return checker.done()
 
 
