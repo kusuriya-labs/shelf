@@ -573,12 +573,15 @@ int main() {
     }
 
     {
-        constexpr uint32_t kBatchSlots = 4u;
+        constexpr uint32_t kBatchSlots = shelf::kernel::GdnCommitBatch::capacity;
         constexpr uint32_t kBatchLayers = 2u;
-        constexpr uint32_t kBatchTotalRows = 12u;
-        const uint32_t row_begins[kBatchSlots] = {0u, 3u, 6u, 9u};
-        const uint32_t row_counts[kBatchSlots] = {1u, 3u, 2u, 0u};
-        const uint32_t hist_rows[kBatchSlots] = {0u, 5u, 7u, 9u};
+        constexpr uint32_t kBatchTotalRows = 3u * kBatchSlots;
+        uint32_t row_begins[kBatchSlots], row_counts[kBatchSlots], hist_rows[kBatchSlots];
+        for (uint32_t s = 0; s < kBatchSlots; ++s) {
+            row_begins[s] = 3u * s;
+            row_counts[s] = (s + 2u) % 4u;
+            hist_rows[s] = row_begins[s] + (row_counts[s] ? row_counts[s] - 1u : 0u);
+        }
 
         const GdnStatePoolLayout blayout =
             GdnStatePoolLayout::make(kBatchLayers, conv_dim, 3u, kNumVHeads, kHeadK, kHeadV);

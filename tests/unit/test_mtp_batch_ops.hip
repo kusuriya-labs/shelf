@@ -30,7 +30,7 @@ void test_restore_spec_state_batch(hipStream_t stream) {
     if (!arena_res.ok()) return;
     shelf::gpu::GpuArena arena = arena_res.release();
 
-    const uint32_t max_slots = 16u;
+    constexpr uint32_t max_slots = shelf::kernel::kMtpBatchOpMaxEntries;
     const uint32_t qsa_states = 10u;
     const uint32_t head_dim = 256u;
     const uint32_t compress_ratio = 4u;
@@ -136,21 +136,14 @@ void test_restore_spec_state_batch(hipStream_t stream) {
                     hist_ple_total * sizeof(uint16_t), hipMemcpyHostToDevice) == hipSuccess,
           "upload hist ple");
 
-    const uint32_t test_slots[] = {0u, 2u, 5u, 7u, 9u, 11u, 14u, 15u};
-    const uint32_t test_rows[] = {1u, 7u, 14u, 20u, 25u, 33u, 40u, 47u};
-    constexpr uint32_t kCount = 8u;
-
-    for (uint32_t i = 0u; i < kCount; ++i) {
-        check(shelf::state::restore_spec_state(
-                  ref_pools, test_slots[i], hist, test_rows[i], stream).ok(),
-              "reference restore_spec_state");
-    }
-
     shelf::kernel::MtpRestoreSpecStateBatchArgs args{};
-    args.count = kCount;
-    for (uint32_t i = 0u; i < kCount; ++i) {
-        args.slots[i] = test_slots[i];
-        args.rows[i] = test_rows[i];
+    args.count = max_slots;
+    for (uint32_t i = 0u; i < args.count; ++i) {
+        args.slots[i] = max_slots - 1u - i;
+        args.rows[i] = (i * 7u) % history_rows;
+        check(shelf::state::restore_spec_state(
+                  ref_pools, args.slots[i], hist, args.rows[i], stream).ok(),
+              "reference restore_spec_state");
     }
     args.qsa_partial_base = reinterpret_cast<uint16_t*>(qv_bat.partial_base);
     args.qsa_hist_partial = reinterpret_cast<const uint16_t*>(hist.qsa.partial);
@@ -216,7 +209,7 @@ void test_restore_spec_state_batch(hipStream_t stream) {
 }
 
 void test_depth_handoff(hipStream_t stream) {
-    constexpr uint32_t kBatch = 16u;
+    constexpr uint32_t kBatch = shelf::kernel::kMtpBatchOpMaxEntries;
     constexpr uint32_t kSrcRows = 48u;
     constexpr uint32_t kRowBytes = 4099u;
 
@@ -255,9 +248,7 @@ void test_depth_handoff(hipStream_t stream) {
     args.hidden_dst = d_hdst;
     args.count = kBatch;
     args.row_bytes = kRowBytes;
-    const uint32_t mapping[kBatch] = {
-        2u, 5u, 8u, 11u, 13u, 15u, 17u, 19u, 20u, 21u, 22u, 23u, 24u, 25u, 26u, 27u};
-    for (uint32_t i = 0u; i < kBatch; ++i) args.src_rows[i] = mapping[i];
+    for (uint32_t i = 0u; i < kBatch; ++i) args.src_rows[i] = (i * 7u) % kSrcRows;
 
     hipGraph_t graph = nullptr;
     hipGraphExec_t exec = nullptr;
@@ -284,7 +275,7 @@ void test_depth_handoff(hipStream_t stream) {
     check(out_prop == sampled, "proposals bit-exact parity");
     bool hidden_match = true;
     for (uint32_t b = 0u; b < kBatch; ++b) {
-        const uint8_t* expected = hidden_src.data() + static_cast<std::size_t>(mapping[b]) * kRowBytes;
+        const uint8_t* expected = hidden_src.data() + static_cast<std::size_t>(args.src_rows[b]) * kRowBytes;
         const uint8_t* actual = out_hdst.data() + static_cast<std::size_t>(b) * kRowBytes;
         if (std::memcmp(expected, actual, kRowBytes) != 0) {
             hidden_match = false;
