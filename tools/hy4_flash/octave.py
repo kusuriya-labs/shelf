@@ -77,11 +77,11 @@ class Cache:
         self.end = end
 
 
-def selected_tokens(group_scores, position):
+def selected_tokens(group_scores, position, limit=2048):
     device = group_scores.device
-    if position < 2048:
+    if position < limit:
         return torch.arange(position + 1, device=device)
     complete, partial = divmod(position, 4)
-    groups = group_scores[:complete].topk(511).indices
+    groups = group_scores[:complete].topk(limit // 4 - 1).indices
     past = (groups[:, None] * 4 + torch.arange(4, device=device)).flatten()
     return torch.cat((past, complete * 4 + torch.arange(partial + 1, device=device)))

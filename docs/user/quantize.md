@@ -165,6 +165,25 @@ python tools/quantize/inkling2_quantize.py --model /path/to/Inkling-2-Mini \
 
 出力は Q/K/V/O とインターリーブ済み expert `w13`・`w2` が 4 bpw、`unembed` が 6 bpw で、既定では `attn.gate_attn` と `controllers`（`down`/`gain`/`forget`）を `int8_w32_fp16_g32` へ事前量子化する（従来の BF16 を維持する場合は `--aux-quant bf16` を指定する）。`hf_quant_config.json` は入力のパラメーター名と論理形状を検査するため保持する。実行形式は `config.json` と各射影の `mul1` マーカーおよび `quantization_config.json` の `tensor_storage` で判定する。
 
+### Hy4-flash の量子化と既存 EXL3-INT8 からの部分再量子化（`tools/hy4_flash/quantize.py`）
+
+`tools/hy4_flash/quantize.py` は `HYV4FlashForConditionalGeneration`（`hy_v4_flash`）の BF16 チェックポイントを EXL3-INT8（mul24）へ量子化する。`shelf_quantize.py` の `allocation.py` と同一の役割判定を用いて、`--bpw` が 5 未満のときは既定で全 42 層の `self_attn` 6 射影（`q_a_proj` / `q_b_proj` / `kv_a_proj_with_mqa` / `kv_b_proj` / `o_proj` / `linear_gate`、252 行列）と L1..L41 の `mlp.shared_experts`（`gate_proj` / `up_proj` / `down_proj`、123 行列）の計 375 行列を最低 5 bpw へ保護する。`self_attn.compressed_indexer.*`（`token_key_projection` を含む）、`mlp.experts.*`（62,976 行列）、`mlp.routed_expert_{down,up}_proj`（82 行列）、L0 密 MLP、`engram_layer.*`、および 5 bpw 以上の層（`lm_head=6` 等）は対象外である。既定保護の無効化には `--no-min-attn-shared-5bit`、射影別の個別指定には `--projection-bpw`（`gate` / `up` / `down` / `shared_expert` / `attn` / `attn_q` / `attn_kvo`）を使用する。
+
+同じ BF16 モデルから作成した従来配分の 4 bpw または 3.5 bpw のチェックポイントを `--reuse-exl3` に指定すると、既定ではこの 375 行列を更新する。3.5 bpw の再利用には元の 3/4-bit expert 配分が必要になる。`--projection-bpw` のモジュール指定は既定保護に優先し、`attn_q` と `attn_kvo` は `attn` に優先する。ヘッドは 6 bit 固定である。
+
+変換には mul24 拡張と ROCm 対応 PyTorch を使う。配分と再利用件数は CPU で `--dry-run-plan` を指定して確認できる。再利用時の Engram 表と埋め込みは再利用元から読む。新規変換では FP8 Engram 表を作業ディレクトリに作成する。`--engram` で変換済みの表を指定することもできる。
+
+出力・作業・BF16 元モデル・再利用元には互いに独立したディレクトリを指定する。変更のないシャードは同一ファイルシステム上でハードリンクされる。出力シャードを直接編集する場合は `--copy-reused` を指定する。中断後は同じ引数で再開できる。既定では出力全体の検証後に完成ディレクトリが現れる。Hy4-flash の C++ 推論ランタイムが読み込めるビット配分は、現時点では従来の 4 bpw と 3.5 bpw である。
+
+```bash
+python tools/hy4_flash/quantize.py \
+  --model /path/to/Hy4-flash \
+  --reuse-exl3 /path/to/Hy4-flash-EXL3-INT8-4bpw \
+  --work /path/to/work \
+  --output /path/to/Hy4-flash-EXL3-INT8-4bpw-protected \
+  --bpw 4 --cal-rows 128 --cal-cols 1024 --seed 0
+```
+
 ### Ngram4 / Ngram5 / Ngram6 / Ngram8（PLE）の正規フロー
 
 Shelf は PLE / N-gram 埋め込みテーブルの正規形式として **`ngram-q`**（`ngram_manifest.json` + `table_*.safetensors`）のみを受理する。旧形式 `exl3_ngram_trellis`（`ngram_embedding.safetensors`）は `convert_model.py` でも既定で無効化されており生成されない。

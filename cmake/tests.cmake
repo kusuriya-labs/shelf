@@ -938,6 +938,7 @@ if(SHELF_BUILD_OPTIONAL_TESTS)
     set(torch_io torch safetensors.torch numpy)
     set(exl3_python ${torch_io} tokenizers pydantic rich.progress triton typing_extensions)
     shelf_optional_python(test_hy4_flash_cpu unit/test_hy4_flash MODULES ${torch_io})
+    shelf_optional_python(test_hy4_flash_quantize unit/test_hy4_flash_quantize MODULES ${torch_io})
     shelf_optional_python(test_exl3_cuda_build unit/test_exl3_cuda_build MODULES ${torch_io})
     shelf_optional_python(test_exl3_distillation unit/test_exl3_distillation PYTEST MODULES ${torch_io})
     shelf_optional_python(test_exl3_hunyuan_v1_dense unit/test_exl3_hunyuan_v1_dense PYTEST

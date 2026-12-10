@@ -7,7 +7,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from checkpoint import Weights
+from checkpoint import embedding_rows, Weights
 from decoder import DecoderLayer
 from octave import encode
 
@@ -86,7 +86,7 @@ def main():
         ids = f.get_slice("input_ids")[0, :n].tolist()
         expected = f.get_slice("hidden")[0, :n].float()
     if not i:
-        x = w.raw("model.embed_tokens.weight")[ids][:, None].expand(-1, 4, -1)
+        x = embedding_rows(w.index, w.raw, ids)[:, None].expand(-1, 4, -1)
     else:
         with safe_open(args.work / f"layer-{i-1:02d}/capture/next.safetensors", framework="pt") as f:
             x = f.get_slice("hidden")[0, :n]

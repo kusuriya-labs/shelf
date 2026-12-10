@@ -16,7 +16,7 @@ def hadamard(x, width):
     return values.reshape(x.shape) * width ** -0.5
 
 
-@lru_cache(maxsize=3)
+@lru_cache(maxsize=8)
 def decode_table(bits):
     t = np.arange(256, dtype=np.uint32)
     bit = ((t + 1) * bits + 256 * bits - 16) % (256 * bits)
@@ -45,7 +45,7 @@ class Projection:
     def __init__(self, trellis, suh, svh, marker, width):
         k, n, size = trellis.shape
         self.bits = size // 16
-        if (marker != 0xDCD12D or self.bits not in (3, 4, 6) or size != self.bits * 16
+        if (marker != 0xDCD12D or not 1 <= self.bits <= 8 or size != self.bits * 16
                 or k * 16 != suh.numel() or n * 16 != svh.numel()
                 or k % 8 or n % 8 or not 0 < width <= n * 16 or n * 16 - width >= 128
                 or suh.dtype != torch.float16 or svh.dtype != torch.float16 or trellis.dtype != torch.int16):
@@ -59,6 +59,12 @@ class Projection:
         scales = rotated.abs().amax(-1, keepdim=True) / 127
         codes = (rotated / torch.where(scales == 0, 1, scales)).round()
         return (codes * scales).reshape(-1, k)
+
+    def apply_codes(self, x, codes):
+        a = self.input_codes(x)
+        partial = a @ codes.float().T
+        y = hadamard(partial * (4 * 887 / 131072), 128) * self.svh
+        return y[:, :self.width].bfloat16()
 
     def cpu(self, x, fp32=False):
         k, n = self.suh.numel(), self.svh.numel()

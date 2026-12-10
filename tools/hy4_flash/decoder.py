@@ -61,7 +61,7 @@ class DecoderLayer:
             k = self.linear(name, e) + self.raw(name + ".bias")
             k = head_norm(k, self.raw(p + f"norm_key.{i}.weight"))
             q = head_norm(x[:, i], self.raw(p + f"norm_query.{i}.weight"))
-            dot = (k * q).sum(-1, keepdim=True) * 3072**-0.5
+            dot = (k * q).sum(-1, keepdim=True) * x.size(-1)**-0.5
             gate = (dot.abs().clamp_min(1e-6).sqrt() * dot.sign()).sigmoid()
             streams.append(gate * v + self.raw(p + f"unified_per_hc_scales.{i}") * v)
         active = torch.tensor([t not in (120002, 120120, 120124) for t in ids], device=x.device)

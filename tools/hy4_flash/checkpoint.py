@@ -14,6 +14,15 @@ def read_json(path):
     return json.loads(path.read_bytes())
 
 
+def embedding_rows(index, load, ids):
+    stem = "model.embed_tokens"
+    if stem + ".int8_w32" in index:
+        codes = load(stem + ".int8_w32")[ids]
+        scales = load(stem + ".int8_w32_scales")[ids]
+        return (codes.unflatten(-1, (-1, 32)).float() * scales.float().unsqueeze(-1)).flatten(-2).bfloat16()
+    return load(stem + ".weight")[ids]
+
+
 class Weights:
     def __init__(self, model, engram, work=None):
         config = read_json(model / "config.json")
@@ -28,8 +37,8 @@ class Weights:
         self.local = {}
         if work is None:
             q = cfg["quantization_config"]
-            if q["mul1_multiplier"] != 0xDCD12D or q["bits"] not in (3.5,4) or q["head_bits"] != 6:
-                raise ValueError("本体 3.5/4 bpw、head 6 bit の mul24 が必要です")
+            if q["mul1_multiplier"] != 0xDCD12D or q["bits"] not in (1, 2, 3, 3.5, 4, 5, 6, 7, 8) or q["head_bits"] != 6:
+                raise ValueError("本体 1〜8 bit または 3.5 bpw、head 6 bit の mul24 が必要です")
             if not (model / "conversion_report.json").is_file():
                 raise ValueError("本体 checkpoint の組立が完了していません")
             self.shapes.update({name[:-7]: item["original_shape"] for name, item in q["linear_storage"].items()})
@@ -65,8 +74,8 @@ class Weights:
 
     def projection(self, name, device):
         file = self.local.get(name)
-        width = 1536
         if ".experts." in name:
+            width = self.config["routed_expert_hidden_size" if name.endswith(".down_proj") else "moe_intermediate_size"]
             if self.work:
                 parts = name.split(".")
                 file = self.work / f"layer-{int(parts[2]):02d}/experts" / (

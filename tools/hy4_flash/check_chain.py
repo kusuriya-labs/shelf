@@ -6,7 +6,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
-from checkpoint import Weights, read_json
+from checkpoint import embedding_rows, Weights, read_json
 import decoder
 from rounding_control import rounding_control
 from contextlib import nullcontext
@@ -50,7 +50,7 @@ def run(args):
             raise ValueError("再開する CPU 照合の入力が異なります")
     else:
         settings.write_text(json.dumps(signature))
-    x = w.raw("model.embed_tokens.weight")[ids][:,None].expand(-1,4,-1)
+    x = embedding_rows(w.index, w.raw, ids)[:,None].expand(-1,4,-1)
     end = read_json(args.work/"progress.json")["last_layer"] + 1
     for i in range(end):
         path = args.result/f"layer-{i:02d}.safetensors"
