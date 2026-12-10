@@ -247,12 +247,12 @@ device 上の params を D2H して eligibility を判断することはない�
 | public contract | `include/shelf/inference/scheduling/sampling_params.h` |
 | device helper / row sampler | `include/shelf/kernels/optimized/sampling_common.h` |
 | top-k path の定数 | `include/shelf/kernels/optimized/sampling_limits.h` |
-| optimized kernel | `include|src/.../kernels/optimized/stochastic_sampling.{h,hip}` |
-| greedy kernel | `include|src/.../kernels/optimized/sampling.{h,hip}` |
-| Top-K selection | `src/.../kernels/optimized/radix_topn.hip` |
-| correctness backend | `src/.../kernels/correctness/detail/output.inc` |
-| dispatch | `src/.../runtime/sampling_dispatch.hip` |
-| selector | `src/.../inference/execution/selectors/sampling_selector.{h,cpp}` |
+| optimized kernel | `include/shelf/kernels/optimized/stochastic_sampling.h` / `src/shelf/kernels/optimized/stochastic_sampling.hip` |
+| greedy kernel | `include/shelf/kernels/optimized/sampling.h` / `src/shelf/kernels/optimized/sampling.hip` |
+| Top-K selection | `src/shelf/kernels/optimized/radix_topn.hip` |
+| correctness backend | `src/shelf/kernels/correctness/detail/output.inc` |
+| dispatch | `include/shelf/inference/execution/sampling_dispatch.h` / `src/shelf/inference/execution/sampling_dispatch.hip` |
+| selector | `include/shelf/inference/execution/selectors/sampling_selector.h` / `src/shelf/inference/execution/selectors/sampling_selector.cpp` |
 
 correctness backend と optimized kernel が同じ方式を使うときは
 `sampling_sample_row` / `sampling_topk_active_row` / `sampling_topk_select_reference`
