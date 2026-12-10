@@ -421,7 +421,7 @@ int prepare_pp_plan(const PpOptions& opts, PreparedPpPlan& plan) {
     plan.rope_profile = rope_profile_result.release();
     if (plan.rope_profile.has_value()) {
         const shelf::Status rope_status = shelf::bench::check_bench_rope_len(
-            *plan.rope_profile, opts.rope_factor, plan.required_seq_len);
+            *plan.rope_profile, opts.rope_factor, static_cast<uint32_t>(opts.prompt_tokens));
         if (!rope_status.ok()) {
             fprintf(stderr, "%s\n", rope_status.message().c_str());
             return 1;
@@ -435,6 +435,9 @@ int prepare_pp_plan(const PpOptions& opts, PreparedPpPlan& plan) {
     plan.chunk = opts.prefill_chunk > 0
         ? std::min(static_cast<uint32_t>(opts.prefill_chunk), plan.exec_max_tokens)
         : plan.exec_max_tokens;
+    if (opts.prefill_chunk > 0) {
+        plan.exec_max_tokens = std::max(plan.chunk, 16u);
+    }
     plan.num_pages = ceil_div(plan.required_seq_len, static_cast<uint32_t>(opts.page_tokens)) + 1u;
     return 0;
 }

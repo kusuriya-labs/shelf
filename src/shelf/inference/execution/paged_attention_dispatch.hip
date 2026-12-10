@@ -18,6 +18,8 @@
 #include <shelf/inference/execution/selectors/sampling_selector.h>
 #include <shelf/inference/execution/selectors/selector_limits.h>
 #include <shelf/kernels/optimized/attention/qsa_sparse.h>
+#include <shelf/kernels/optimized/qsa.h>
+#include <shelf/runtime/program/qsa_mask_policy.h>
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <atomic>
@@ -45,7 +47,12 @@ const ::shelf::runtime::StateBinding* find_state_binding_for_descriptor(
 
 constexpr uint32_t kPrefillKernelMinRows = kPagedAttentionPrefillMinRows;
 constexpr uint32_t kMaskedPrefillMinRows = 256u;
-constexpr uint32_t kQsaSparsePrefillMinTokens = 4097u;
+constexpr uint32_t kQsaSparsePrefillMinTokens = ::shelf::runtime::kQsaSparsePrefillMinTokens;
+static_assert(::shelf::runtime::kQsaSparseBlockTokens == ::shelf::kernel::kQsaSparseBlockTokens);
+static_assert(::shelf::runtime::kQsaSparseHeadDim == ::shelf::kernel::kQsaSparseHeadDim);
+static_assert(::shelf::runtime::qsa_sparse_q_per_kv_supported(::shelf::kernel::kQsaSparseQPerKv, 1u));
+static_assert(::shelf::runtime::qsa_sparse_q_per_kv_supported(::shelf::kernel::kQsaSparseQPerKvOct, 1u));
+static_assert(::shelf::runtime::qsa_sparse_q_per_kv_supported(::shelf::kernel::kQsaSparseQPerKvWide, 1u));
 
 bool qsa_sparse_supported(const PagedAttentionResolvedArgs& args,
                           const HostExecutionContext& ctx) {
@@ -281,11 +288,21 @@ Result<PagedAttentionResolvedArgs> resolve_paged_attention_args(
         c.mask_stride = mask_in.row_stride;
         c.mask_blocks = static_cast<uint32_t>(mask_in.feature_count) * 8u;
         c.mask_block_shift = shift;
-        if (static_cast<uint64_t>(ctx.spec.max_visible_tokens) >
-            static_cast<uint64_t>(c.mask_blocks) << shift)
-            return Status::invalid_state(
-                "paged-attention: block mask does not cover max visible tokens",
-                __FILE__, __LINE__);
+        const bool mask_covers_visible =
+            static_cast<uint64_t>(ctx.spec.max_visible_tokens) <=
+            (static_cast<uint64_t>(c.mask_blocks) << shift);
+        out_args.mask_covers_visible = mask_covers_visible;
+        if (!mask_covers_visible) {
+            const bool qsa_dense_ready =
+                ctx.qsa_dense_blocks != nullptr && ctx.qsa_dense_counts != nullptr &&
+                ctx.qsa_dense_mask_ptr == c.block_mask && ctx.qsa_dense_row_stride != 0u &&
+                ctx.qsa_dense_rows >= rows;
+            if (out_args.qsa_top_k == 0u || !qsa_dense_ready) {
+                return Status::invalid_state(
+                    "paged-attention: block mask does not cover max visible tokens",
+                    __FILE__, __LINE__);
+            }
+        }
     }
     return out_args;
 }
@@ -348,6 +365,7 @@ PagedAttentionPlan plan_paged_attention(
     }();
     const bool tiled_masked_prefill =
         plan.use_prefill && args.common.block_mask != nullptr &&
+        args.mask_covers_visible &&
         args.common.rows >= kMaskedPrefillMinRows &&
         (wmma_prefill_mode > 0 ||
          (wmma_prefill_mode == 0 &&
@@ -684,6 +702,11 @@ PhysicalResolveStatus append_qsa_region(const PagedAttentionResolvedArgs& a,
             static_cast<uint64_t>(row_begin) * ctx.qsa_dense_row_stride);
         k.qsa_dense_counts = reinterpret_cast<uint64_t>(ctx.qsa_dense_counts + row_begin);
         k.qsa_dense_row_stride = ctx.qsa_dense_row_stride;
+        if (!a.mask_covers_visible) {
+            k.common.block_mask = nullptr;
+            k.common.mask_stride = 0u;
+            k.common.mask_blocks = 0u;
+        }
         if (splits <= 1u) {
             k.qsa_union_scratch = reinterpret_cast<uint64_t>(ctx.decode_attn_partials);
             k.qsa_union_scratch_bytes = ctx.decode_attn_partial_bytes;
@@ -813,6 +836,46 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
     }
     const bool mixed = !static_plan && !per_row && ctx.staged_request_count > 1u;
 
+    if (!a.mask_covers_visible && a.common.tree_anc_offsets != nullptr) {
+        const auto plan = plan_paged_attention(a, ctx, false);
+        if (!plan.optimized) return PhysicalResolveStatus::NotApplicable;
+        const uint32_t blocks = (ctx.spec.max_visible_tokens + 3u) / 4u;
+        const uint32_t stride = ::shelf::runtime::qsa_mask_bytes_for_blocks(blocks);
+        uint32_t tile_rows = static_cast<uint32_t>(std::min<uint64_t>(
+            a.common.rows, ctx.qsa_scores_bytes / stride));
+        if (a.kv_dtype == ::shelf::kernel::KVCacheDType::ROTG4) {
+            const uint64_t partial_row_bytes = static_cast<uint64_t>(a.common.q_heads) *
+                plan.splits * (a.common.head_dim + 2u) * sizeof(float);
+            tile_rows = static_cast<uint32_t>(std::min<uint64_t>(
+                tile_rows, ctx.decode_attn_partial_bytes / partial_row_bytes));
+        }
+        if (tile_rows == 0u || ctx.qsa_scores == nullptr)
+            return Status::invalid_state("paged-attention: tree mask scratch missing",
+                                         __FILE__, __LINE__);
+        out.kv_dtype = a.kv_dtype;
+        out.optimized = true;
+        out.splits = plan.splits;
+        for (uint32_t begin = 0u; begin < a.common.rows; begin += tile_rows) {
+            if (out.physical_count >= kPhysicalPagedAttentionMaxKernels)
+                return PhysicalResolveStatus::NotApplicable;
+            auto region = offset_paged_attention_rows(
+                a.common, begin, std::min(tile_rows, a.common.rows - begin));
+            region.block_mask = reinterpret_cast<const uint8_t*>(ctx.qsa_scores);
+            region.mask_stride = stride;
+            region.mask_blocks = blocks;
+            auto& expand = out.kernels[out.physical_count++];
+            expand.variant = PhysicalPagedAttentionVariant::QsaExpandTreeMask;
+            expand.common = region;
+            expand.qsa_dense_blocks = reinterpret_cast<uint64_t>(ctx.qsa_dense_blocks +
+                static_cast<uint64_t>(begin) * ctx.qsa_dense_row_stride);
+            expand.qsa_dense_counts = reinterpret_cast<uint64_t>(ctx.qsa_dense_counts + begin);
+            expand.qsa_dense_row_stride = ctx.qsa_dense_row_stride;
+            if (append_decode_region(a, region, ctx, out, plan.splits) !=
+                PhysicalResolveStatus::Applicable) return PhysicalResolveStatus::NotApplicable;
+        }
+        return PhysicalResolveStatus::Applicable;
+    }
+
     if (!mixed) {
         const bool use_prefill =
             static_plan
@@ -828,6 +891,11 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
             std::getenv("SHELF_DISABLE_QSA_DENSE_NO_MASK") != nullptr;
         const bool drop_mask = plan.mask_all_visible && !keep_dense_mask;
         if (plan.verify_tile) {
+            if (a.common.block_mask != nullptr && !a.mask_covers_visible) {
+                return Status::invalid_state(
+                    "paged-attention: block mask does not cover max visible tokens",
+                    __FILE__, __LINE__);
+            }
             auto& split = out.kernels[out.physical_count++];
             split.common = a.common;
             fill_prefill_pools(a, split);
@@ -846,10 +914,22 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
             return PhysicalResolveStatus::Applicable;
         }
         if (plan.qsa_sparse) {
+            const uint32_t before = out.physical_count;
             if (append_qsa_region(a, a.common, ctx, out, plan.splits) !=
                 PhysicalResolveStatus::Applicable)
                 return PhysicalResolveStatus::NotApplicable;
+            if (!a.mask_covers_visible &&
+                out.kernels[before].qsa_dense_blocks == 0u) {
+                return Status::invalid_state(
+                    "paged-attention: block mask does not cover max visible tokens",
+                    __FILE__, __LINE__);
+            }
             return PhysicalResolveStatus::Applicable;
+        }
+        if (!drop_mask && a.common.block_mask != nullptr && !a.mask_covers_visible) {
+            return Status::invalid_state(
+                "paged-attention: block mask does not cover max visible tokens",
+                __FILE__, __LINE__);
         }
         if (plan.use_prefill) {
             if (append_prefill_region(a, paged_region_mask(a.common, drop_mask), ctx,
@@ -893,10 +973,22 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
             if (append_qsa_region(a, region, ctx, out, plan.splits) !=
                 PhysicalResolveStatus::Applicable)
                 return PhysicalResolveStatus::NotApplicable;
-        } else if (append_decode_region(a, paged_region_mask(region, drop_mask), ctx, out,
-                                        plan.splits) !=
-                   PhysicalResolveStatus::Applicable) {
-            return PhysicalResolveStatus::NotApplicable;
+            if (!a.mask_covers_visible && out.kernels[before].qsa_dense_blocks == 0u) {
+                return Status::invalid_state(
+                    "paged-attention: block mask does not cover max visible tokens",
+                    __FILE__, __LINE__);
+            }
+        } else {
+            if (!drop_mask && a.common.block_mask != nullptr && !a.mask_covers_visible) {
+                return Status::invalid_state(
+                    "paged-attention: block mask does not cover max visible tokens",
+                    __FILE__, __LINE__);
+            }
+            if (append_decode_region(a, paged_region_mask(region, drop_mask), ctx, out,
+                                     plan.splits) !=
+                PhysicalResolveStatus::Applicable) {
+                return PhysicalResolveStatus::NotApplicable;
+            }
         }
         stamp_row_begin(before, 0u);
     }
@@ -906,6 +998,8 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
         const auto& d = ctx.staged_requests[i];
         if (!is_region_request(d)) continue;
         if (d.row_count == 0u) continue;
+        if (d.row_begin > a.common.rows || d.row_count > a.common.rows - d.row_begin)
+            return Status::invalid_state("paged-attention: request rows out of range", __FILE__, __LINE__);
         if (prefill_regions >= kPhysicalPagedAttentionMaxPrefillRegions)
             return PhysicalResolveStatus::NotApplicable;
         ++prefill_regions;
@@ -919,19 +1013,31 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
             if (append_qsa_region(a, region, ctx, out, plan.splits, d.row_begin) !=
                 PhysicalResolveStatus::Applicable)
                 return PhysicalResolveStatus::NotApplicable;
+            if (!a.mask_covers_visible && out.kernels[before].qsa_dense_blocks == 0u) {
+                return Status::invalid_state(
+                    "paged-attention: block mask does not cover max visible tokens",
+                    __FILE__, __LINE__);
+            }
             out.use_prefill = true;
-        } else if (tiled_prefill_supported(region, a.kv_dtype) && d.row_count >= prefill_min_rows) {
-            const uint32_t max_visible =
-                d.execution_class == ::shelf::runtime::ExecutionClass::PREFILL
-                    ? d.sequence_length : 0u;
-            if (append_prefill_region(a, paged_region_mask(region, drop_mask), ctx,
-                                      max_visible, out) != PhysicalResolveStatus::Applicable)
+        } else {
+            if (!drop_mask && a.common.block_mask != nullptr && !a.mask_covers_visible) {
+                return Status::invalid_state(
+                    "paged-attention: block mask does not cover max visible tokens",
+                    __FILE__, __LINE__);
+            }
+            if (tiled_prefill_supported(region, a.kv_dtype) && d.row_count >= prefill_min_rows) {
+                const uint32_t max_visible =
+                    d.execution_class == ::shelf::runtime::ExecutionClass::PREFILL
+                        ? d.sequence_length : 0u;
+                if (append_prefill_region(a, paged_region_mask(region, drop_mask), ctx,
+                                          max_visible, out) != PhysicalResolveStatus::Applicable)
+                    return PhysicalResolveStatus::NotApplicable;
+                out.use_prefill = true;
+            } else if (append_decode_region(a, paged_region_mask(region, drop_mask), ctx, out,
+                                            plan.splits) !=
+                       PhysicalResolveStatus::Applicable) {
                 return PhysicalResolveStatus::NotApplicable;
-            out.use_prefill = true;
-        } else if (append_decode_region(a, paged_region_mask(region, drop_mask), ctx, out,
-                                        plan.splits) !=
-                   PhysicalResolveStatus::Applicable) {
-            return PhysicalResolveStatus::NotApplicable;
+            }
         }
         stamp_row_begin(before, d.row_begin);
     }
@@ -972,6 +1078,13 @@ hipError_t launch_paged_attention_physical(const PhysicalPagedAttentionPlan& pla
     for (uint32_t i = 0u; i < plan.physical_count; ++i) {
         const PhysicalPagedAttentionKernel& k = plan.kernels[i];
         switch (k.variant) {
+            case PhysicalPagedAttentionVariant::QsaExpandTreeMask:
+                herr = ::shelf::kernel::launch_qsa_expand_mask(
+                    reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(k.common.block_mask)),
+                    k.common.mask_stride / 4u, k.common.rows,
+                    reinterpret_cast<const int32_t*>(k.qsa_dense_blocks),
+                    reinterpret_cast<const uint32_t*>(k.qsa_dense_counts), k.qsa_dense_row_stride, stream);
+                break;
             case PhysicalPagedAttentionVariant::VerifySplit:
                 herr = ::shelf::kernel::launch_paged_verify_split(
                     k.common, plan.kv_dtype,

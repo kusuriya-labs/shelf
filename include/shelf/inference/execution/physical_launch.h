@@ -344,6 +344,7 @@ enum class PhysicalPagedAttentionVariant : uint8_t {
     VerifySplit = 24,
     VerifyReduce = 25,
     QsaSparseRotG4Compact = 26,
+    QsaExpandTreeMask = 27,
     Unsupported = 255,
 };
 

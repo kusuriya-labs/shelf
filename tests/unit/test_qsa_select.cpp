@@ -422,6 +422,188 @@ void run_scenario(const Scenario& s, bool split = false, std::uint32_t tiles = 1
             }
         }
         check(dense_only_ok, label + ": single-pass dense-only mode matches");
+
+        if (s.blocks > 1056u) {
+            constexpr std::uint32_t kCapBytes = 132u;
+            constexpr std::uint32_t kGuardBytes = 16u;
+            constexpr std::uint32_t kPaddedRow = kCapBytes + kGuardBytes;
+            void* d_cap_mask = nullptr;
+            bool cap_ok =
+                hipMalloc(&d_cap_mask, static_cast<std::size_t>(rows) * kPaddedRow) == hipSuccess &&
+                hipMemset(d_cap_mask, 0xA5, static_cast<std::size_t>(rows) * kPaddedRow) ==
+                    hipSuccess &&
+                hipMemset(d_dense_blocks, 0xFF,
+                          static_cast<std::size_t>(rows) * dense_stride * sizeof(std::int32_t)) ==
+                    hipSuccess &&
+                hipMemset(d_dense_counts, 0, rows * sizeof(std::uint32_t)) == hipSuccess;
+            if (cap_ok) {
+                shelf::kernel::QsaTopkArgs cap_args = dense_only;
+                cap_args.block_mask = static_cast<std::uint8_t*>(d_cap_mask);
+                cap_args.mask_row_bytes = kCapBytes;
+                for (std::uint32_t r = 0u; r < rows && cap_ok; ++r) {
+                    shelf::kernel::QsaTopkArgs one = cap_args;
+                    one.scores = static_cast<const float*>(d_scores) +
+                        static_cast<std::uint64_t>(r) * cap_args.score_row_stride;
+                    one.block_mask = static_cast<std::uint8_t*>(d_cap_mask) +
+                        static_cast<std::size_t>(r) * kPaddedRow;
+                    one.dense_blocks = static_cast<std::int32_t*>(d_dense_blocks) +
+                        static_cast<std::size_t>(r) * dense_stride;
+                    one.dense_counts = static_cast<std::uint32_t*>(d_dense_counts) + r;
+                    one.positions = static_cast<const std::uint32_t*>(d_positions) + r;
+                    one.rows = 1u;
+                    cap_ok = shelf::kernel::launch_qsa_topk_single_pass(one, nullptr) == hipSuccess;
+                }
+                cap_ok = cap_ok && hipDeviceSynchronize() == hipSuccess;
+            }
+            std::vector<std::uint8_t> got_cap(static_cast<std::size_t>(rows) * kPaddedRow, 0u);
+            std::vector<std::int32_t> got_cap_dense(got_dense.size(), -2);
+            std::vector<std::uint32_t> got_cap_counts(rows, 0u);
+            cap_ok = cap_ok &&
+                hipMemcpy(got_cap.data(), d_cap_mask, got_cap.size(), hipMemcpyDeviceToHost) ==
+                    hipSuccess &&
+                hipMemcpy(got_cap_dense.data(), d_dense_blocks,
+                          got_cap_dense.size() * sizeof(std::int32_t),
+                          hipMemcpyDeviceToHost) == hipSuccess &&
+                hipMemcpy(got_cap_counts.data(), d_dense_counts,
+                          got_cap_counts.size() * sizeof(std::uint32_t),
+                          hipMemcpyDeviceToHost) == hipSuccess;
+            if (cap_ok) {
+                for (std::uint32_t r = 0u; r < rows && cap_ok; ++r) {
+                    if (s.row_slots[r] >= s.max_sequences) continue;
+                    for (std::uint32_t b = 0u; b < kCapBytes; ++b) {
+                        if (got_cap[static_cast<std::size_t>(r) * kPaddedRow + b] !=
+                            got_mask[static_cast<std::size_t>(r) * mask_row_bytes + b]) {
+                            cap_ok = false;
+                            break;
+                        }
+                    }
+                    for (std::uint32_t g = 0u; g < kGuardBytes && cap_ok; ++g) {
+                        if (got_cap[static_cast<std::size_t>(r) * kPaddedRow + kCapBytes + g] !=
+                            0xA5u) {
+                            cap_ok = false;
+                            break;
+                        }
+                    }
+                    if (got_cap_counts[r] != got_dense_counts[r]) cap_ok = false;
+                    const std::size_t off = static_cast<std::size_t>(r) * dense_stride;
+                    for (std::uint32_t i = 0u; i < got_cap_counts[r] && cap_ok; ++i) {
+                        if (got_cap_dense[off + i] != got_dense[off + i]) cap_ok = false;
+                    }
+                }
+            }
+            auto fallback = args;
+            fallback.selected = static_cast<std::int32_t*>(d_dense_blocks);
+            fallback.selected_row_stride = dense_stride;
+            fallback.dense_counts = static_cast<std::uint32_t*>(d_dense_counts);
+            fallback.block_mask = static_cast<std::uint8_t*>(d_cap_mask);
+            fallback.mask_row_bytes = kCapBytes;
+            std::vector<std::uint8_t> fallback_reference(got_mask.size());
+            bool restored = cap_ok &&
+                shelf::kernel::launch_qsa_select_batch(args, nullptr) == hipSuccess &&
+                hipMemcpy(fallback_reference.data(), d_mask, fallback_reference.size(),
+                          hipMemcpyDeviceToHost) == hipSuccess &&
+                shelf::kernel::launch_qsa_select_batch(fallback, nullptr) == hipSuccess &&
+                shelf::kernel::launch_qsa_expand_mask(
+                    static_cast<std::uint32_t*>(d_mask), mask_row_bytes / 4u, rows,
+                    fallback.selected, fallback.dense_counts, dense_stride, nullptr) == hipSuccess;
+            std::vector<std::uint8_t> restored_mask(got_mask.size());
+            restored = restored && hipMemcpy(restored_mask.data(), d_mask, restored_mask.size(),
+                                            hipMemcpyDeviceToHost) == hipSuccess;
+            for (std::uint32_t r = 0u; restored && r < rows; ++r) {
+                const auto off = static_cast<std::size_t>(r) * mask_row_bytes;
+                const auto visible = std::min(s.blocks, s.positions[r] / s.compress + 1u);
+                for (std::uint32_t block = 0u; block < visible; ++block) {
+                    if (block * s.compress > s.positions[r]) break;
+                    const auto byte = off + block / 8u;
+                    if (((fallback_reference[byte] ^ restored_mask[byte]) & (1u << (block % 8u))) != 0u) {
+                        restored = false;
+                        break;
+                    }
+                }
+            }
+            check(restored, label + ": fallback dense list reconstructs visible tree mask");
+            if (d_cap_mask != nullptr) (void)hipFree(d_cap_mask);
+            check(cap_ok, label + ": capped block_mask + dense writes stay in-bounds and match");
+        }
+    }
+
+    if (split && tiles > 1u) {
+        shelf::kernel::QsaScoreArgs sa{};
+        sa.q = static_cast<const shelf::bf16_t*>(d_q);
+        sa.pooled_base = static_cast<const shelf::bf16_t*>(d_pooled);
+        sa.scores = static_cast<float*>(d_scores);
+        sa.row_sequence_slots = static_cast<const std::uint32_t*>(d_slots);
+        sa.rows = rows;
+        sa.row_begin = 0u;
+        sa.score_row_stride = shelf::kernel::kQsaScoreBlockTile;
+        sa.n_heads = s.heads;
+        sa.head_dim = kHeadDim;
+        sa.compress_ratio = s.compress;
+        sa.state_index = kPooledState;
+        sa.max_sequences = s.max_sequences;
+        sa.q_row_stride = s.heads * kHeadDim;
+        sa.pooled_slot_stride = static_cast<std::uint64_t>(kStates) * s.blocks * kHeadDim;
+        sa.pooled_layer_stride = static_cast<std::uint64_t>(s.blocks) * kHeadDim;
+        sa.scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+        shelf::kernel::QsaTopkArgs ta{};
+        ta.scores = static_cast<const float*>(d_scores);
+        ta.state_scores = static_cast<float*>(d_state_scores);
+        ta.state_indices = static_cast<std::int32_t*>(d_state_indices);
+        ta.block_mask = nullptr;
+        ta.selected = nullptr;
+        ta.dense_blocks = static_cast<std::int32_t*>(d_dense_blocks);
+        ta.dense_counts = static_cast<std::uint32_t*>(d_dense_counts);
+        ta.dense_row_stride = dense_stride;
+        ta.positions = static_cast<const std::uint32_t*>(d_positions);
+        ta.rows = rows;
+        ta.score_row_stride = shelf::kernel::kQsaScoreBlockTile;
+        ta.blocks = s.blocks;
+        ta.compress_ratio = s.compress;
+        ta.top_k = s.top_k;
+        bool mw_dense_ok =
+            hipMemset(d_dense_blocks, 0xFF,
+                      static_cast<std::size_t>(rows) * dense_stride * sizeof(std::int32_t)) ==
+                hipSuccess &&
+            hipMemset(d_dense_counts, 0, rows * sizeof(std::uint32_t)) == hipSuccess;
+        const std::uint32_t tile_blocks = (s.blocks + tiles - 1u) / tiles;
+        for (std::uint32_t begin = 0u; begin < s.blocks && mw_dense_ok; begin += tile_blocks) {
+            const std::uint32_t count = std::min(tile_blocks, s.blocks - begin);
+            sa.block_begin = begin;
+            sa.blocks = count;
+            ta.block_begin = begin;
+            ta.block_count = count;
+            ta.first = begin == 0u ? 1u : 0u;
+            ta.last = begin + count >= s.blocks ? 1u : 0u;
+            mw_dense_ok = shelf::kernel::launch_qsa_score_wmma(sa, nullptr) == hipSuccess &&
+                          shelf::kernel::launch_qsa_topk(ta, nullptr) == hipSuccess;
+        }
+        mw_dense_ok = mw_dense_ok && hipDeviceSynchronize() == hipSuccess;
+        std::vector<std::int32_t> got_mw_dense(got_dense.size(), -2);
+        std::vector<std::uint32_t> got_mw_counts(rows, 0u);
+        mw_dense_ok = mw_dense_ok &&
+            hipMemcpy(got_mw_dense.data(), d_dense_blocks,
+                      got_mw_dense.size() * sizeof(std::int32_t),
+                      hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(got_mw_counts.data(), d_dense_counts,
+                      got_mw_counts.size() * sizeof(std::uint32_t),
+                      hipMemcpyDeviceToHost) == hipSuccess;
+        if (mw_dense_ok) {
+            for (std::uint32_t r = 0u; r < rows && mw_dense_ok; ++r) {
+                if (s.row_slots[r] >= s.max_sequences) continue;
+                if (got_mw_counts[r] != got_dense_counts[r]) {
+                    mw_dense_ok = false;
+                    break;
+                }
+                const std::size_t off = static_cast<std::size_t>(r) * dense_stride;
+                for (std::uint32_t i = 0u; i < got_mw_counts[r]; ++i) {
+                    if (got_mw_dense[off + i] != got_dense[off + i]) {
+                        mw_dense_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        check(mw_dense_ok, label + ": multi-window dense-only mode matches");
     }
 
     {
@@ -934,6 +1116,14 @@ int main() {
                   .row_slots = {0u, 0u, 0u},
                   .max_sequences = 1u},
                  true, 1u);
+
+    run_multi_request_compare(
+        "mixed short decode and long prefill at mask boundaries", 2048u,
+        {{0u, 1u, 4095u, 0u}, {1u, 255u, 4225u, 1u}}, false, 512u);
+    run_scenario({.label = "short mask boundary across sequences",
+                  .blocks = 2048u, .compress = 4u, .heads = 4u, .top_k = 512u,
+                  .positions = {4094u, 4095u, 4096u, 4223u, 4224u},
+                  .row_slots = {0u, 1u, 0u, 1u, 0u}, .max_sequences = 2u}, true);
 
     run_multi_request_compare(
         "multi request / different lengths", 256u,

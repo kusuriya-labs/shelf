@@ -10,7 +10,7 @@ namespace qwen_backbone {
 
 namespace {
 
-constexpr std::uint64_t kMaxRopeContextTokens = 1048576ull;
+constexpr std::uint64_t kMaxRopeContextTokens = 6291456ull;
 
 bool finite_positive(double v) {
     return std::isfinite(v) && v > 0.0;
@@ -290,13 +290,9 @@ std::uint32_t rope_max_seq_len_cap(const EffectiveRopeProfile& profile) {
         !std::isfinite(profile.factor) || profile.factor <= 1.0) {
         return profile.original_max_position_embeddings;
     }
-    const std::uint64_t extended =
-        static_cast<std::uint64_t>(static_cast<double>(profile.original_max_position_embeddings) *
-                                   profile.factor);
-    const std::uint64_t capped = extended > kMaxRopeContextTokens
-        ? kMaxRopeContextTokens
-        : extended;
-    return static_cast<std::uint32_t>(capped);
+    const double extended = profile.original_max_position_embeddings * profile.factor;
+    if (extended >= kMaxRopeContextTokens) return kMaxRopeContextTokens;
+    return static_cast<std::uint32_t>(extended);
 }
 
 }

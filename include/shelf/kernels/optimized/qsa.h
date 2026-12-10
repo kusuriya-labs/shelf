@@ -72,6 +72,7 @@ struct QsaSelectBatchArgs {
     uint64_t pooled_slot_stride = 0;
     uint64_t pooled_layer_stride = 0;
     float scale = 0.0f;
+    uint32_t* dense_counts = nullptr;
 };
 
 // Partial rotary in place over the first rotary_dim lanes of each head:
@@ -178,6 +179,10 @@ hipError_t launch_qsa_topk(const QsaTopkArgs& args, hipStream_t stream);
 hipError_t launch_qsa_topk_single_pass(const QsaTopkArgs& args, hipStream_t stream);
 
 hipError_t launch_qsa_pool(const QsaPoolArgs& args, hipStream_t stream);
+hipError_t launch_qsa_expand_mask(uint32_t* mask, uint32_t words, uint32_t rows,
+                                  const int32_t* blocks, const uint32_t* counts,
+                                  uint32_t dense_stride, hipStream_t stream);
+
 hipError_t launch_qsa_select_batch(const QsaSelectBatchArgs& args, hipStream_t stream);
 hipError_t launch_qsa_rope(const QsaRopeArgs& args, hipStream_t stream);
 

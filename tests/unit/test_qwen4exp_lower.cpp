@@ -1,7 +1,12 @@
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/executor_footprint.h>
 #include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/runtime/graph/primitive_graph.h>
+#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/program/qsa_mask_policy.h>
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <string>
 
@@ -454,6 +459,155 @@ int main() {
             }
             check(full_head_rows,
                   "unsplit MTP logits node emits full vocab without tp_combine");
+        }
+    }
+
+    {
+        shelf::qwen4::Qwen4TextConfig qsa_cfg = config;
+        qsa_cfg.num_hidden_layers = 2u;
+        qsa_cfg.full_attention_interval = 2u;
+        qsa_cfg.num_attention_heads = 16u;
+        qsa_cfg.num_key_value_heads = 2u;
+        qsa_cfg.attention_head_dim = 256u;
+        qsa_cfg.indexer.n_heads = 4u;
+        qsa_cfg.indexer.head_dim = 128u;
+        qsa_cfg.indexer.compress_ratio = 4u;
+        qsa_cfg.indexer.budget = 2048u;
+
+        for (const auto rows : {64u, 2048u, 8192u}) {
+            check(shelf::qwen4::mtp_grouped_executor_bytes(qsa_cfg, rows, 4096u) ==
+                      shelf::qwen4::mtp_grouped_executor_bytes(qsa_cfg, rows, 6291456u),
+                  "MTP grouped reserve excludes the separately allocated external window mask");
+        }
+
+        auto check_qsa_program_cap = [&](std::uint32_t q_heads, std::uint32_t tp, bool expect_cap, const char* tag) {
+            shelf::qwen4::Qwen4TextConfig cfg = qsa_cfg;
+            cfg.num_attention_heads = q_heads;
+            cfg.linear_num_key_heads *= tp;
+            cfg.linear_num_value_heads *= tp;
+            cfg.ffn.moe_intermediate_size *= tp;
+            const std::uint32_t qf = (q_heads / tp) * 256u;
+            const std::uint32_t kvf = std::max(2u / tp, 1u) * 256u;
+
+            shelf::qwen4::exp::Qwen4ExpRankWeights qw;
+            qw.embed_tokens = matrix(kVocab, kHidden);
+            qw.lm_head = matrix(kVocab, kHidden);
+            qw.mixer = hyper();
+            qw.layers.resize(2u);
+            qw.ffn.resize(2u);
+            for (std::uint32_t li = 0u; li < 2u; ++li) {
+                auto& l = qw.layers[li];
+                auto& f = qw.ffn[li];
+                l.attn_hyper_connection = hyper();
+                l.mlp_hyper_connection = hyper();
+                l.attention.is_gdn = li == 0u;
+                if (l.attention.is_gdn) {
+                    l.attention.in_proj_qkv = matrix(kGdnConv, kHidden);
+                    l.attention.in_proj_z = matrix(kGdnValue, kHidden);
+                    l.attention.in_proj_b = matrix(kGdnValueHeads, kHidden);
+                    l.attention.in_proj_a = matrix(kGdnValueHeads, kHidden);
+                    l.attention.out_proj = matrix(kHidden, kGdnValue);
+                } else {
+                    l.attention.q_proj = matrix(2u * qf, kHidden);
+                    l.attention.k_proj = matrix(kvf, kHidden);
+                    l.attention.v_proj = matrix(kvf, kHidden);
+                    l.attention.o_proj = matrix(kHidden, qf);
+                    l.attention.index_qk_proj = matrix(5u * 128u, kHidden);
+                }
+                f.router = matrix(kExperts, kHidden);
+                f.shared_gate = matrix(1u, kHidden);
+                f.shared_gate_proj = matrix(kShared, kHidden);
+                f.shared_up_proj = matrix(kShared, kHidden);
+                f.shared_down_proj = matrix(kHidden, kShared);
+                f.gate_experts = matrix(kIntermediate, kHidden);
+                f.gate_experts.experts = kExperts;
+                f.up_experts = matrix(kIntermediate, kHidden);
+                f.up_experts.experts = kExperts;
+                f.down_experts = matrix(kHidden, kIntermediate);
+                f.down_experts.experts = kExperts;
+                f.experts = {kExperts, kExperts, 0u};
+                f.gate_experts_host = empty_host(kIntermediate, kHidden);
+                f.up_experts_host = empty_host(kIntermediate, kHidden);
+                f.down_experts_host = empty_host(kHidden, kIntermediate);
+            }
+
+            const std::array<std::uint32_t, 7> ctx_lens = {
+                2048u, 4096u, 4097u, 131072u, 524288u, 2097152u, 6291456u};
+            std::size_t baseline_r2048_ws = 0u;
+            std::size_t baseline_max_ws = 0u;
+            for (std::uint32_t ctx_len : ctx_lens) {
+                shelf::qwen4::Qwen4LowerOptions lo;
+                lo.max_context_tokens = ctx_len;
+                lo.tp_size = tp;
+                auto lowered_res = shelf::qwen4::lower_qwen4_to_primitives(cfg, qw, lo);
+                check(lowered_res.ok(), tag);
+                if (!lowered_res.ok()) return;
+                auto lowered_val = lowered_res.release();
+                rt::WeightTableView wtv{lowered_val.weights.data(),
+                                        static_cast<std::uint32_t>(lowered_val.weights.size())};
+                rt::StaticParameterTableView ptv{
+                    lowered_val.parameters.data(),
+                    static_cast<std::uint32_t>(lowered_val.parameters.size())};
+                rt::ProgramBuildOptions pbo;
+                pbo.max_token_rows = 2048u;
+                pbo.max_output_rows = 1u;
+                auto pset_res = rt::build_program_set(
+                    lowered_val.graph, wtv, ptv, rt::ExecutionClass::PREFILL, pbo);
+                check(pset_res.ok(), tag);
+                if (!pset_res.ok()) return;
+                const auto& pset = pset_res.value();
+
+                const std::uint32_t blocks = 1u + (ctx_len - 1u) / 4u;
+                const std::uint32_t full_bytes = rt::qsa_mask_bytes_for_blocks(blocks);
+                const auto find_qsa_mask = [](const rt::Program& prog) -> const rt::ValueBinding* {
+                    for (const auto& d : prog.dispatches) {
+                        if (d.kernel_id != rt::KernelId::QSA_SELECT) continue;
+                        return prog.find_value(rt::ValueId{d.output_slots[0]});
+                    }
+                    return nullptr;
+                };
+
+                const auto* p64 = pset.resolve(rt::RowBucket::R64);
+                const auto* p128 = pset.resolve(rt::RowBucket::R128);
+                const auto* p256 = pset.resolve(rt::RowBucket::R256);
+                const auto* p2048 = pset.resolve(rt::RowBucket::R2048);
+                const auto* m64 = p64 ? find_qsa_mask(*p64) : nullptr;
+                const auto* m128 = p128 ? find_qsa_mask(*p128) : nullptr;
+                const auto* m256 = p256 ? find_qsa_mask(*p256) : nullptr;
+                const auto* m2048 = p2048 ? find_qsa_mask(*p2048) : nullptr;
+                const std::uint32_t expected_256 =
+                    expect_cap ? rt::qsa_workspace_mask_bytes(blocks, 4u, 512u, 256u) : full_bytes;
+                const std::uint32_t expected_2048 =
+                    expect_cap ? rt::qsa_workspace_mask_bytes(blocks, 4u, 512u, 2048u) : full_bytes;
+                check(m64 != nullptr && m64->feature_count == full_bytes &&
+                          m128 != nullptr && m128->feature_count == full_bytes,
+                      "R64/R128 keep full QSA block mask");
+                check(m256 != nullptr && m256->feature_count == expected_256 &&
+                          m2048 != nullptr && m2048->feature_count == expected_2048,
+                      "R256/R2048 cap QSA block mask to short bitmask policy");
+                if (expect_cap && ctx_len >= 4097u) {
+                    check(m2048 != nullptr && m2048->feature_count == 132u &&
+                              m2048->row_stride == 144u,
+                          "R2048 QSA mask stays at 132 B (144 B stride) for ctx >= 4097");
+                    std::size_t max_ws = 0u;
+                    for (const auto& prog : pset.programs) {
+                        max_ws = std::max(max_ws, prog.workspace.total_bytes);
+                    }
+                    if (baseline_r2048_ws == 0u) {
+                        baseline_r2048_ws = p2048->workspace.total_bytes;
+                        baseline_max_ws = max_ws;
+                    } else {
+                        check(p2048->workspace.total_bytes == baseline_r2048_ws,
+                              "R2048 workspace bytes stay constant from 4Ki+1 through 6Mi");
+                        check(max_ws == baseline_max_ws,
+                              "max bucket workspace bytes stay constant from 4Ki+1 through 6Mi");
+                    }
+                }
+            }
+        };
+        for (std::uint32_t tp : {1u, 2u, 4u}) {
+            check_qsa_program_cap(16u, tp, tp != 4u, "Qwen4-35B rank mask geometry");
+            check_qsa_program_cap(24u, tp, true, "Qwen3.8-Flash-Next rank mask geometry");
         }
     }
 

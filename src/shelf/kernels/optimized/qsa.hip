@@ -101,7 +101,7 @@ __global__ __launch_bounds__(kQsaThreads) void qsa_select_batch_kernel(
     }
 
     uint32_t* mask_words_ptr = nullptr;
-    const uint32_t mask_words = (args.blocks + 31u) / 32u;
+    const uint32_t mask_words = min((args.blocks + 31u) / 32u, args.mask_row_bytes / 4u);
     if (args.block_mask != nullptr) {
         mask_words_ptr = reinterpret_cast<uint32_t*>(
             args.block_mask + static_cast<uint64_t>(row) * args.mask_row_bytes);
@@ -123,6 +123,7 @@ __global__ __launch_bounds__(kQsaThreads) void qsa_select_batch_kernel(
         reinterpret_cast<int32_t*>(qsa_select_dynamic + count * sizeof(float));
     __syncthreads();
     if (slot >= args.max_sequences) {
+        if (args.dense_counts != nullptr && t == 0u) args.dense_counts[row] = 0u;
         if (out != nullptr) {
             for (uint32_t i = t; i < args.top_k; i += kQsaThreads) out[i] = -1;
         }
@@ -209,15 +210,22 @@ __global__ __launch_bounds__(kQsaThreads) void qsa_select_batch_kernel(
             }
         }
         __syncthreads();
-        for (uint32_t i = t; i < args.top_k; i += kQsaThreads)
+        const uint32_t output_count = args.dense_counts != nullptr ? selected : args.top_k;
+        for (uint32_t i = t; i < output_count; i += kQsaThreads)
             out[i] = i < selected ? indices[i] : -1;
+    }
+    if (args.dense_counts != nullptr && t == 0u) {
+        const bool tail = complete < args.blocks &&
+                          (args.positions[row] + 1u) % args.compress_ratio != 0u;
+        if (tail) out[selected] = static_cast<int32_t>(complete);
+        args.dense_counts[row] = selected + static_cast<uint32_t>(tail);
     }
     if (mask_words_ptr != nullptr) {
         for (uint32_t i = t; i < selected; i += kQsaThreads) {
             const uint32_t block = static_cast<uint32_t>(indices[i]);
-            atomicOr(&mask_words_ptr[block / 32u], 1u << (block % 32u));
+            if (block / 32u < mask_words) atomicOr(&mask_words_ptr[block / 32u], 1u << (block % 32u));
         }
-        if (t == 0u && complete < args.blocks) {
+        if (t == 0u && complete < args.blocks && complete / 32u < mask_words) {
             atomicOr(&mask_words_ptr[complete / 32u], 1u << (complete % 32u));
         }
     }
@@ -824,7 +832,7 @@ __device__ __forceinline__ void qsa_single_pass_emit_all(
                 words[w] = 0u;
         }
         __syncthreads();
-        if (t == 0u && complete < blocks)
+        if (t == 0u && complete < blocks && (complete >> 5u) < mask_words)
             words[complete >> 5u] |= (1u << (complete & 31u));
     }
     if (out != nullptr) {
@@ -1034,7 +1042,7 @@ __device__ void qsa_single_pass_select_and_emit(
         for (uint32_t w = written_words + t; w < mask_words; w += kQsaSinglePassThreads)
             words[w] = 0u;
         __syncthreads();
-        if (t == 0u && complete < blocks)
+        if (t == 0u && complete < blocks && (complete >> 5u) < mask_words)
             words[complete >> 5u] |= (1u << (complete & 31u));
     }
     if (out != nullptr) {
@@ -1070,7 +1078,10 @@ __global__ __launch_bounds__(kQsaSinglePassThreads, 2) void qsa_topk_single_pass
         ? reinterpret_cast<uint32_t*>(
               args.block_mask + static_cast<uint64_t>(row) * args.mask_row_bytes)
         : nullptr;
-    const uint32_t mask_words = (args.blocks + 31u) / 32u;
+    const uint32_t full_mask_words = (args.blocks + 31u) / 32u;
+    const uint32_t cap_mask_words = args.mask_row_bytes / 4u;
+    const uint32_t mask_words =
+        full_mask_words < cap_mask_words ? full_mask_words : cap_mask_words;
     int32_t* out = args.selected != nullptr
         ? args.selected + static_cast<uint64_t>(row) * args.selected_row_stride
         : nullptr;
@@ -1223,15 +1234,19 @@ __global__ __launch_bounds__(kQsaTopkMaxThreads) void qsa_topk_kernel(QsaTopkArg
     if (args.block_mask != nullptr) {
         uint32_t* words = reinterpret_cast<uint32_t*>(
             args.block_mask + static_cast<uint64_t>(row) * args.mask_row_bytes);
-        const uint32_t mask_words = (args.blocks + 31u) / 32u;
+        const uint32_t full_mask_words = (args.blocks + 31u) / 32u;
+        const uint32_t cap_mask_words = args.mask_row_bytes / 4u;
+        const uint32_t mask_words =
+            full_mask_words < cap_mask_words ? full_mask_words : cap_mask_words;
         for (uint32_t i = t; i < mask_words; i += blockDim.x) words[i] = 0u;
         __syncthreads();
         for (uint32_t i = t; i < block_max; i += blockDim.x) {
             const uint32_t block = static_cast<uint32_t>(indices[i]);
-            if (block < args.blocks) atomicOr(&words[block / 32u], 1u << (block % 32u));
+            if (block < args.blocks && (block >> 5u) < mask_words)
+                atomicOr(&words[block >> 5u], 1u << (block & 31u));
         }
-        if (t == 0u && complete < args.blocks)
-            atomicOr(&words[complete / 32u], 1u << (complete % 32u));
+        if (t == 0u && complete < args.blocks && (complete >> 5u) < mask_words)
+            atomicOr(&words[complete >> 5u], 1u << (complete & 31u));
     }
 }
 
@@ -1300,6 +1315,20 @@ __global__ __launch_bounds__(kQsaHeadDim) void qsa_rope_kernel(QsaRopeArgs args)
             base[j] = bf16_from(x0 * s_cos[j] - x1 * s_sin[j]);
             base[j + half] = bf16_from(x1 * s_cos[j] + x0 * s_sin[j]);
         }
+    }
+}
+
+__global__ void qsa_expand_mask_kernel(
+    uint32_t* mask, uint32_t words, const int32_t* blocks, const uint32_t* counts,
+    uint32_t dense_stride) {
+    const uint32_t row = blockIdx.x;
+    auto* dst = mask + static_cast<uint64_t>(row) * words;
+    for (uint32_t i = threadIdx.x; i < words; i += blockDim.x) dst[i] = 0u;
+    __syncthreads();
+    const uint32_t count = min(counts[row], dense_stride);
+    for (uint32_t i = threadIdx.x; i < count; i += blockDim.x) {
+        const uint32_t block = blocks[static_cast<uint64_t>(row) * dense_stride + i];
+        if ((block >> 5u) < words) atomicOr(dst + (block >> 5u), 1u << (block & 31u));
     }
 }
 
@@ -1381,9 +1410,11 @@ hipError_t launch_qsa_topk_single_pass(const QsaTopkArgs& args, hipStream_t stre
         return hipErrorInvalidValue;
     }
     if (args.block_mask != nullptr &&
-        ((args.mask_row_bytes & 3u) != 0u ||
+        (args.mask_row_bytes == 0u ||
+         (args.mask_row_bytes & 3u) != 0u ||
          (reinterpret_cast<uintptr_t>(args.block_mask) & 3u) != 0u ||
-         args.mask_row_bytes < ((static_cast<uint64_t>(args.blocks) + 31u) / 32u) * 4u)) {
+         (!has_dense &&
+          args.mask_row_bytes < ((static_cast<uint64_t>(args.blocks) + 31u) / 32u) * 4u))) {
         return hipErrorInvalidValue;
     }
     if (has_dense &&
@@ -1412,9 +1443,11 @@ hipError_t launch_qsa_topk(const QsaTopkArgs& args, hipStream_t stream) {
         return hipErrorInvalidValue;
     }
     if (args.block_mask != nullptr &&
-        ((args.mask_row_bytes & 3u) != 0u ||
+        (args.mask_row_bytes == 0u ||
+         (args.mask_row_bytes & 3u) != 0u ||
          (reinterpret_cast<uintptr_t>(args.block_mask) & 3u) != 0u ||
-         args.mask_row_bytes < ((static_cast<uint64_t>(args.blocks) + 31u) / 32u) * 4u)) {
+         (!has_dense &&
+          args.mask_row_bytes < ((static_cast<uint64_t>(args.blocks) + 31u) / 32u) * 4u))) {
         return hipErrorInvalidValue;
     }
     if (has_dense &&
@@ -1439,6 +1472,15 @@ hipError_t launch_qsa_topk(const QsaTopkArgs& args, hipStream_t stream) {
     return hipGetLastError();
 }
 
+hipError_t launch_qsa_expand_mask(uint32_t* mask, uint32_t words, uint32_t rows,
+                                  const int32_t* blocks, const uint32_t* counts,
+                                  uint32_t dense_stride, hipStream_t stream) {
+    if (!mask || !blocks || !counts || !words || !dense_stride || !rows)
+        return hipErrorInvalidValue;
+    qsa_expand_mask_kernel<<<rows, 256u, 0u, stream>>>(mask, words, blocks, counts, dense_stride);
+    return hipGetLastError();
+}
+
 hipError_t launch_qsa_select_batch(const QsaSelectBatchArgs& args, hipStream_t stream) {
     if (args.q == nullptr || args.pooled_base == nullptr || args.block_mask == nullptr ||
         args.row_sequence_slots == nullptr || args.positions == nullptr) {
@@ -1456,7 +1498,12 @@ hipError_t launch_qsa_select_batch(const QsaSelectBatchArgs& args, hipStream_t s
         return hipErrorInvalidValue;
     }
     const uint32_t mask_words = (args.blocks + 31u) / 32u;
-    if (args.mask_row_bytes < mask_words * 4u || (args.mask_row_bytes % 4u) != 0u ||
+    if (args.dense_counts != nullptr &&
+        (args.selected == nullptr || args.selected_row_stride <= args.top_k)) {
+        return hipErrorInvalidValue;
+    }
+    if ((args.dense_counts == nullptr && args.mask_row_bytes < mask_words * 4u) ||
+        args.mask_row_bytes == 0u || (args.mask_row_bytes % 4u) != 0u ||
         (reinterpret_cast<uintptr_t>(args.block_mask) % 4u) != 0u) {
         return hipErrorInvalidValue;
     }

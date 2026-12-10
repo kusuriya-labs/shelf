@@ -36,6 +36,7 @@ struct PagedAttentionResolvedArgs {
     // QSA producer). A batch whose visible blocks fit the budget selects every block, so
     // the dense attention path is used instead of the masked one.
     uint32_t qsa_top_k = 0u;
+    bool mask_covers_visible = true;
 };
 
 Result<PagedAttentionResolvedArgs>

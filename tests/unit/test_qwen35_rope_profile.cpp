@@ -339,6 +339,25 @@ int main() {
             }
         }
     }
+    {
+        Qwen35RopeParameters params;
+        params.head_dim = 256;
+        params.max_position_embeddings = 1048576;
+        params.rope_type = "default";
+        params.theta = 10000000.0;
+        params.partial_rotary_factor = 0.25;
+        auto p2 = resolve_effective_rope_profile(params, RopeFactorSelection::Two);
+        check(p2.ok() && rope_max_seq_len_cap(p2.value()) == 2097152u,
+              "1Mi base with yarn factor 2 reaches 2Mi");
+        auto p4 = resolve_effective_rope_profile(params, RopeFactorSelection::Four);
+        check(p4.ok() && rope_max_seq_len_cap(p4.value()) == 4194304u,
+              "1Mi base with yarn factor 4 reaches 4Mi");
+        if (p4.ok()) {
+            auto huge = p4.value();
+            huge.factor = 1e308;
+            check(rope_max_seq_len_cap(huge) == 6291456u, "clip huge factor before conversion");
+        }
+    }
 
     if (g_fail != 0) {
         std::printf("%d FAIL\n", g_fail);

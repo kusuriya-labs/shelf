@@ -4,6 +4,7 @@
 #include <shelf/runtime/program/int8_activation_workspace.h>
 #include <shelf/runtime/program/moe_plan_scratch.h>
 #include <shelf/runtime/program/linear_quant_contract.h>
+#include <shelf/runtime/program/qsa_mask_policy.h>
 #include <shelf/core/memory/alignment.h>
 #include <algorithm>
 #include <cstdio>
@@ -259,6 +260,59 @@ DispatchBinding base_binding(KernelId id) {
     DispatchBinding b{};
     b.kernel_id = id;
     return b;
+}
+
+bool qsa_mask_can_cap_for_bucket(const PrimitiveGraph& graph,
+                                 const QsaSelectNode& select,
+                                 ValueId mask,
+                                 uint32_t token_rows) {
+    if (token_rows <= kQsaFullBitmaskMaxRows) return false;
+    if (select.n_heads != kQsaSelectTiledHeads ||
+        select.head_dim != kQsaSelectHeadDim ||
+        select.compress_ratio != kQsaSparseBlockTokens ||
+        select.top_k == 0u || select.top_k > kQsaSelectMaxTopK) {
+        return false;
+    }
+    if (!qsa_dense_workspace_fits(token_rows, select.top_k)) return false;
+    for (const auto& ext : graph.external_inputs) {
+        if (ext.id == mask.id) return false;
+    }
+    for (const auto& ext : graph.external_outputs) {
+        if (ext.id == mask.id) return false;
+    }
+    for (const auto& vw : graph.views) {
+        if (vw.value.id == mask.id || vw.base.id == mask.id) return false;
+    }
+    bool has_consumer = false;
+    bool current_select = false;
+    for (const auto& node : graph.nodes) {
+        if (std::holds_alternative<QsaSelectNode>(node.node)) {
+            current_select = node.outputs.size() == 1u && node.outputs[0].id == mask.id;
+        }
+        bool uses_mask = false;
+        for (const auto& in : node.inputs) {
+            if (in.id == mask.id) {
+                uses_mask = true;
+                break;
+            }
+        }
+        if (!uses_mask) continue;
+        if (!current_select) return false;
+        has_consumer = true;
+        if (!std::holds_alternative<PagedAttentionNode>(node.node)) return false;
+        const auto& pa = std::get<PagedAttentionNode>(node.node);
+        if (!pa.has_block_mask || pa.block_size != kQsaSparseBlockTokens ||
+            pa.attention.head_dim != kQsaSparseHeadDim ||
+            !qsa_sparse_q_per_kv_supported(pa.attention.query_heads, pa.attention.kv_heads)) {
+            return false;
+        }
+        if (node.inputs.size() != 2u || node.inputs[1].id != mask.id ||
+            node.outputs.size() != 1u ||
+            graph.value_dtype(node.outputs[0]) != ValueDType::F32) {
+            return false;
+        }
+    }
+    return has_consumer;
 }
 
 uint32_t register_state(Ctx& c, StateId sid, PrimitiveStateKind kind, uint32_t state_index) {
@@ -843,6 +897,18 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
             b.input_count = 1;
             auto first = c.produce(node.outputs[0]);
             if (!first.ok()) return first;
+            if (qsa_mask_can_cap_for_bucket(*c.graph, n, node.outputs[0], c.token_rows())) {
+                const uint32_t capped = qsa_workspace_mask_bytes(
+                    n.blocks, n.compress_ratio, n.top_k, c.token_rows());
+                auto& vb = c.plan->values.back();
+                if (capped != 0u && capped < vb.feature_count) {
+                    const uint32_t rows = c.rows_for(vb.row_domain);
+                    const uint32_t elem_bytes = value_dtype_bytes(vb.dtype);
+                    vb.feature_count = capped;
+                    vb.row_stride = ::shelf::gpu::aligned_row_stride(capped, elem_bytes);
+                    vb.bytes = static_cast<uint64_t>(rows) * vb.row_stride * elem_bytes;
+                }
+            }
             b.output_slots[0] = node.outputs[0].id;
             b.output_count = 1;
             c.push(b);

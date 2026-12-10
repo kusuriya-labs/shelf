@@ -5,7 +5,7 @@ namespace shelf::execution {
 namespace {
 
 constexpr uint32_t kSupportedPageTokens = 16u;
-constexpr uint32_t kSupportedMaxVisibleTokens = 1048576u;
+constexpr uint32_t kSupportedMaxVisibleTokens = 6291456u;
 
 }
 

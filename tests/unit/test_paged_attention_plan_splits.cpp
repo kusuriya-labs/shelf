@@ -5,6 +5,7 @@
 #include <shelf/kernels/optimized/attention/paged_attention.h>
 #include <shelf/kernels/optimized/attention/paged_verify.h>
 #include <shelf/kernels/optimized/attention/qsa_sparse.h>
+#include <shelf/runtime/program/qsa_mask_policy.h>
 
 #include <cstdio>
 #include <initializer_list>
@@ -658,6 +659,194 @@ int main() {
                   phys_mismatch.kernels[0].qsa_union_scratch == 0u &&
                   phys_mismatch.kernels[0].qsa_q_rot_scratch == 0u,
               "mismatched qsa_dense_mask_ptr falls back to bitmask safely");
+    }
+
+    {
+        namespace rt = shelf::runtime;
+        constexpr uint32_t kRows = 256u;
+        constexpr uint32_t kMaskBytes = 132u;
+        constexpr uint32_t kMaskStride = 144u;
+        const uint32_t width = 16u * 256u;
+        const uint64_t q_bytes = uint64_t(kRows) * width * 2u;
+        const uint64_t out_bytes = uint64_t(kRows) * width * 4u;
+        const uint64_t mask_bytes = uint64_t(kRows) * kMaskStride;
+
+        rt::Program program{};
+        program.states = {{rt::StateId{0}, rt::PrimitiveStateKind::KV_CACHE, 0u, 0u}};
+        rt::DispatchBinding sel{};
+        sel.kernel_id = rt::KernelId::QSA_SELECT;
+        sel.output_count = 1u;
+        sel.output_slots[0] = 2u;
+        sel.compute_spec = 512u;
+        rt::DispatchBinding pa{};
+        pa.kernel_id = rt::KernelId::PAGED_ATTENTION;
+        pa.descriptor_slot = 1u;
+        pa.group_size = 256u;
+        pa.rotary_dim = 4u;
+        pa.input_count = 2u;
+        pa.input_slots[0] = 0u;
+        pa.input_slots[1] = 2u;
+        pa.output_count = 1u;
+        pa.output_slots[0] = 1u;
+        pa.scalar_a = 1.0f / 16.0f;
+        program.dispatches = {sel, pa};
+        program.values = {
+            {rt::ValueId{0}, rt::ValueStorage::WORKSPACE, ValueDType::BF16,
+             rt::ValueRowDomain::TOKEN_ROWS, 0u, width, width, 0u, q_bytes},
+            {rt::ValueId{1}, rt::ValueStorage::WORKSPACE, ValueDType::F32,
+             rt::ValueRowDomain::TOKEN_ROWS, 0u, width, width, q_bytes, out_bytes},
+            {rt::ValueId{2}, rt::ValueStorage::WORKSPACE, ValueDType::U8,
+             rt::ValueRowDomain::TOKEN_ROWS, 0u, kMaskBytes, kMaskStride,
+             q_bytes + out_bytes, mask_bytes},
+        };
+        rt::DeviceRequestDescriptor req{};
+        req.execution_class = rt::ExecutionClass::PREFILL;
+        req.row_begin = 0u;
+        req.row_count = kRows;
+        HostExecutionContext ctx{};
+        ctx.staged_requests = &req;
+        ctx.staged_request_count = ctx.num_requests = 1u;
+        ctx.num_prefill_requests = 1u;
+        ctx.actual_rows = kRows;
+        std::vector<uint8_t> workspace(q_bytes + out_bytes + mask_bytes, 0u);
+        std::vector<uint32_t> positions(kRows, 4095u);
+        std::vector<uint32_t> slots(kRows, 0u);
+        std::vector<uint32_t> block_table(4096u, 0u);
+        static uint8_t sink_bytes[128]{};
+        std::vector<int32_t> dense_blocks(kRows * 516u, 0);
+        std::vector<uint32_t> dense_counts(kRows, 0u);
+        ctx.workspace = workspace.data();
+        ctx.row_positions = positions.data();
+        ctx.row_sequence_slots = slots.data();
+        ctx.model_state.block_table = {block_table.data(), 1u, 524288u};
+        ctx.model_state.kv_dtype = static_cast<uint32_t>(KVCacheDType::ROTG4);
+        auto& pool = ctx.model_state.kv_rotg4;
+        pool.k_pool = pool.v_pool = sink_bytes;
+        pool.page_tokens = 16u;
+        pool.num_pages = pool.num_attention_layers = 1u;
+        pool.kv_heads = 2u;
+        pool.head_dim = 256u;
+        pool.k_slot_bytes = pool.v_slot_bytes = 136u;
+        pool.format = {4u, 4u, 16u};
+        ctx.decode_attn_partials = kPartials;
+        ctx.decode_attn_partial_bytes = kPlentyBytes;
+        static float qsa_scores_buf[16];
+        ctx.qsa_scores = qsa_scores_buf;
+        ctx.qsa_scores_bytes = sizeof(qsa_scores_buf);
+
+        ctx.spec.max_visible_tokens = 4096u;
+        auto res_4k = shelf::execution::resolve_paged_attention_args(program, 1u, ctx);
+        check(res_4k.ok() && res_4k.value().mask_covers_visible,
+              "capped 132B QSA mask covers ctx == 4096");
+        const auto plan_4k =
+            shelf::execution::plan_paged_attention(res_4k.value(), ctx, true);
+        check(plan_4k.use_prefill && !plan_4k.qsa_sparse,
+              "ctx == 4096 uses tiled masked prefill with capped bitmask");
+
+        ctx.spec.max_visible_tokens = 4097u;
+        auto res_4k1 = shelf::execution::resolve_paged_attention_args(program, 1u, ctx);
+        check(res_4k1.ok() && res_4k1.value().mask_covers_visible,
+              "capped 132B QSA mask still covers ctx == 4097");
+        const auto plan_4k1 =
+            shelf::execution::plan_paged_attention(res_4k1.value(), ctx, true);
+        check(plan_4k1.qsa_sparse, "ctx == 4097 routes capped mask to QSA sparse");
+
+        for (uint32_t visible : {4095u, 4224u}) {
+            ctx.spec.max_visible_tokens = visible;
+            const auto args = shelf::execution::resolve_paged_attention_args(program, 1u, ctx);
+            check(args.ok() && args.value().mask_covers_visible, "visible range fits short mask");
+        }
+        ctx.qsa_dense_blocks = dense_blocks.data();
+        ctx.qsa_dense_counts = dense_counts.data();
+        ctx.qsa_dense_mask_ptr = workspace.data() + q_bytes + out_bytes;
+        ctx.qsa_dense_row_stride = 516u;
+        ctx.qsa_dense_rows = kRows;
+        ctx.spec.max_visible_tokens = 4225u;
+        auto res_over = shelf::execution::resolve_paged_attention_args(program, 1u, ctx);
+        check(res_over.ok() && !res_over.value().mask_covers_visible,
+              "capped 132B QSA mask marks mask_covers_visible=false above 4224 tokens");
+
+        ctx.spec.max_visible_tokens = 2097152u;
+        shelf::execution::PhysicalPagedAttentionPlan phys_2m{};
+        const auto st_2m =
+            shelf::execution::resolve_paged_attention_physical(program, 1u, ctx, phys_2m);
+        check(st_2m.ok() && st_2m.value() == shelf::execution::PhysicalResolveStatus::Applicable &&
+                  phys_2m.physical_count >= 1u &&
+                  phys_2m.kernels[0].qsa_dense_blocks ==
+                      reinterpret_cast<uint64_t>(dense_blocks.data()) &&
+                  phys_2m.kernels[0].common.block_mask == nullptr &&
+                  phys_2m.kernels[0].common.mask_stride == 0u &&
+                  phys_2m.kernels[0].common.mask_blocks == 0u,
+              "capped QSA mask at 2Mi binds dense blocks and clears block_mask/mask_blocks");
+
+        rt::DeviceRequestDescriptor mixed[] = {req, req};
+        mixed[0].execution_class = rt::ExecutionClass::DECODE;
+        mixed[0].row_count = 1u;
+        mixed[0].sequence_length = 4095u;
+        mixed[1].row_begin = 1u;
+        mixed[1].row_count = kRows - 1u;
+        mixed[1].sequence_length = 16384u;
+        ctx.spec.max_visible_tokens = 16384u;
+        ctx.staged_requests = mixed;
+        ctx.staged_request_count = ctx.num_requests = 2u;
+        const auto mixed_plan =
+            shelf::execution::resolve_paged_attention_physical(program, 1u, ctx, phys_2m);
+        bool second_region = false;
+        for (uint32_t i = 0; i < phys_2m.physical_count; ++i) {
+            const auto& k = phys_2m.kernels[i];
+            if (k.row_begin == 1u && k.qsa_dense_blocks != 0u) {
+                second_region = k.qsa_dense_blocks == reinterpret_cast<uint64_t>(
+                    dense_blocks.data() + ctx.qsa_dense_row_stride) &&
+                    k.qsa_dense_counts == reinterpret_cast<uint64_t>(dense_counts.data() + 1u) &&
+                    k.common.block_mask == nullptr;
+            }
+        }
+        check(mixed_plan.ok() && second_region, "mixed decode and prefill bind per-region dense rows");
+        ctx.staged_requests = &req;
+        ctx.staged_request_count = ctx.num_requests = 1u;
+        ctx.spec.tree_anc_offsets = positions.data();
+        ctx.spec.tree_anc_positions = positions.data();
+        ctx.decode_attn_partial_bytes = shelf::execution::kDecodeAttnPartialBytes;
+        std::vector<float> tree_mask(128u * 512u / sizeof(float));
+        ctx.qsa_scores = tree_mask.data();
+        ctx.qsa_scores_bytes = tree_mask.size() * sizeof(float);
+        const auto tree =
+            shelf::execution::resolve_paged_attention_physical(program, 1u, ctx, phys_2m);
+        check(tree.ok() && tree.value() == shelf::execution::PhysicalResolveStatus::Applicable &&
+                  phys_2m.physical_count == 6u &&
+                  phys_2m.kernels[3].qsa_dense_counts ==
+                      reinterpret_cast<uint64_t>(dense_counts.data() + 128u) &&
+                  phys_2m.kernels[4].common.tree_anc_offsets == positions.data() + 128u,
+              "large tree verify restores mask in bounded tiles with matching ancestor rows");
+        ctx.spec.tree_anc_offsets = ctx.spec.tree_anc_positions = nullptr;
+
+        ctx.qsa_dense_mask_ptr = sink_bytes;
+        shelf::execution::PhysicalPagedAttentionPlan phys_missing{};
+        const auto st_missing =
+            shelf::execution::resolve_paged_attention_physical(program, 1u, ctx, phys_missing);
+        check(!st_missing.ok(),
+              "capped QSA mask at 2Mi rejects missing dense table instead of OOB bitmask read");
+
+        check(!shelf::execution::resolve_paged_attention_physical_static_prefill(
+                  program, 1u, ctx, phys_missing).ok(),
+              "static plan also requires the matching dense table");
+
+        program.dispatches[0].compute_spec = 0u;
+        ctx.qsa_dense_blocks = nullptr;
+        ctx.qsa_dense_counts = nullptr;
+        ctx.qsa_dense_mask_ptr = nullptr;
+        const auto st_ext = shelf::execution::resolve_paged_attention_args(program, 1u, ctx);
+        check(!st_ext.ok(),
+              "non-QSA external mask still requires full visibility coverage");
+
+        check(rt::qsa_multi_window_dense_row_tile(2048u, 512u, rt::kQsaTopkWorkspaceBytes) == 2048u,
+              "multi-window dense layout fits full 2048-row tile for top_k 512");
+        check(rt::qsa_multi_window_dense_row_tile(8192u, 512u, rt::kQsaTopkWorkspaceBytes) >= 1024u,
+              "multi-window dense layout fits 8192-row batch for top_k 512");
+        check(rt::qsa_multi_window_dense_row_tile(2048u, 1024u, rt::kQsaTopkWorkspaceBytes) >= 1024u,
+              "multi-window dense layout fits 2048-row batch for top_k 1024");
+        check(rt::qsa_multi_window_dense_row_tile(8192u, 1024u, rt::kQsaTopkWorkspaceBytes) == 0u,
+              "multi-window dense layout rejects 8192 rows x top_k 1024 overflow");
     }
 
     std::printf("\nResults: %d failed\n", failed);
