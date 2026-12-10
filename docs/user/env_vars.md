@@ -106,7 +106,10 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_HY4_DFLY_SINGLE_GPU` | `0` | compute / server / runtime | `1` を指定すると `TP>1` の Hy4-flash DFly2 でドラフト重みを rank 0 単一 GPU へ非分割配置し集団通信なしで実行する（既定 `0` は TP 分散 DFly2） |
 | `SHELF_HY4_DFLY_HEAD_SCREEN` | 自動（`TP<=2` または単一 GPU DFly2 で `1`、`TP=4` で `0`） | compute / server / runtime | Hy4-flash DFly2 の 1 行の語彙射影にロード時構築の 3-bit `head_screen` を使用する（`1` で強制有効、`0` / `off` で無効。TP 分散では語彙分割を使う greedy が対象。Target と複数行は常に 6-bit） |
 | `SHELF_HY4_DFLY_HEAD_SCREEN_HOT` | `32` | compute / server / runtime | `SHELF_HY4_DFLY_HEAD_SCREEN` 有効時に 6-bit 精査する総ブロック数（`0..128`、1 ブロック = 128 語、`0` は 3-bit 近似のみ） |
+| `SHELF_HY4_DFLY_DRAFTS` | `4` | compute / server / bench (suite) / runtime | Hy4-flash DFly2 の 1 ラウンドあたりの候補数（適応モードでは初期値）。`--dfly-drafts` で候補数を指定するとそちらを優先する。環境変数を使う場合、未設定・空なら `4`、有効な値は `2`〜`5` の整数で、不正な値は起動エラーになる。 |
+| `SHELF_HY4_DFLY_ADAPTIVE` | `0` | compute / server / bench (suite) / runtime | `1` で Hy4-flash DFly2 の候補数を受理状況と同時実行数に応じて調整する。`--dfly-adaptive` を指定すると環境変数にかかわらず有効。環境変数を使う場合、未設定・空は `0` と同じで、`0`・`1` 以外の指定は起動エラーになる。`shelf-bench suite` の DFly2 計測では各ケースの `dfly_adaptive` 設定を使う。 |
 | `SHELF_HY4_DFLY_ADAPTIVE_AR_MIN` | `0` | compute / server / runtime | Hy4-flash `--dfly-adaptive` で即座に `K=0`（通常 AR decode）へ退避する最小同時実行数（`0..32`、既定 `0` は同時実行数別の受理率しきい値で自動判定） |
+| `SHELF_HY4_BATCH_DFLY` | 未設定（有効） | compute / server / bench (suite) / runtime | Hy4-flash でドラフト重みを読み込み、複数スロットを確保した場合、値が `0` のときだけバッチ投機を無効にする。単一スロットの DFly2 は通常どおり動作する。server から compute には環境変数として引き継がれる。 |
 | `SHELF_QWEN4_35B_MEGAKERNEL_DEBUG` | 未設定 | runtime | 設定すると Qwen4-35B-A3B megakernel が適用されなかった理由を stderr へ出力する |
 | `SHELF_GDN_RECURRENCE_EXACT` | `0` | runtime | `0`（既定）で lossy、`1` で exact な GDN recurrence 経路を使う |
 | `SHELF_GDN_PREFILL_CHUNKED` | `1` | runtime | `1`（既定）で lossy GDN prefill を並列 `prep` + 逐次 `scan` の chunked 経路で実行する。`0` で従来の v32 経路へ戻す |

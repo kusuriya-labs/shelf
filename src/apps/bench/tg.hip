@@ -59,7 +59,7 @@ void print_usage(FILE* out) {
         "  --device LIST                comma separated GPUs, one per tensor-parallel *\n"
         "                                expert-parallel rank (default 0; e.g. --device 0,2)\n"
         "  --tensor-parallel N          tensor parallel degree 1 | 2 | 4 (default 1)\n"
-        "  --expert-parallel N          expert parallel degree 1 | 2 | 4 (default 1)\n"
+        "  --expert-parallel N          expert parallel degree 1 | 2 | 4 (default 1, alias --ep)\n"
         "  --backbone-tp N              backbone TP degree within EP stage 0 | 1 | 2 (default 0 = auto)\n"
         "  --model-dir PATH             (required)\n"
         "  --page-tokens N              (default 16)\n"

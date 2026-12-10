@@ -151,7 +151,7 @@ backbone kernel の allowlist に登録済みで、prefill の throughput は TP
 | `--compute-logits 0\|1` | (default 1) |
 | `--device LIST` | comma separated GPUs, one per tensor-parallel * expert-parallel rank (default 0; e.g. --device 0,2) |
 | `--tensor-parallel N` | tensor parallel degree 1 \| 2 \| 4 (default 1) |
-| `--expert-parallel N` | expert parallel degree 1 \| 2 \| 4 (default 1) |
+| `--expert-parallel N` | expert parallel degree 1 \| 2 \| 4 (default 1, alias --ep) |
 | `--backbone-tp N` | backbone TP degree within EP stage 0 \| 1 \| 2 (default 0 = auto) |
 | `--model-dir PATH` | (required) |
 | `--page-tokens N` | (default 16) |
@@ -270,7 +270,7 @@ byte order は同一ホスト内での比較を前提とする。
 | `--json-out PATH` | write structured JSON report to PATH (default stdout; - for stdout) |
 | `--device LIST` | comma separated GPUs, one per TP * EP rank (default 0; e.g. --device 0,1) |
 | `--tensor-parallel N` | tensor parallel degree 1 \| 2 \| 4 (default 1) |
-| `--expert-parallel N` | expert parallel degree 1 \| 2 \| 4 (default 1) |
+| `--expert-parallel N` | expert parallel degree 1 \| 2 \| 4 (default 1, alias --ep) |
 | `--backbone-tp N` | backbone TP degree within EP stage 0 \| 1 \| 2 (default 0 = auto) |
 | `--arena-gib N` | VRAM arena limit in GiB or auto (default auto = free VRAM minus 0.8 GiB) |
 | `--page-tokens N` | default KV page size in tokens (default 16) |

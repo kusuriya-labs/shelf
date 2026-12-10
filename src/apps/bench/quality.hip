@@ -53,7 +53,7 @@ void print_usage(FILE* out) {
         "  --device LIST                comma separated GPUs, one per --tensor-parallel * --expert-parallel rank\n"
         "                                (default 0; e.g. --device 0,2)\n"
         "  --tensor-parallel N          1 | 2 | 4 (default 1)\n"
-        "  --expert-parallel N          1 | 2 | 4 (default 1)\n"
+        "  --expert-parallel N          1 | 2 | 4 (default 1, alias --ep)\n"
         "  --backbone-tp N              0 | 1 | 2 (default 0 = auto)\n"
         "  --dump-prefill               prefill の各行も dump（batch 1、TP 1）\n"
         "  --dump PATH                  write teacher-forced logits rows\n"

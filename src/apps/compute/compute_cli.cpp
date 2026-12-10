@@ -171,7 +171,7 @@ void compute_usage(const char* prog) {
     printf("  --device N|N,M         GPU device(s); count must match pipeline_parallel *\n"
            "                         expert_parallel * tensor_parallel (default 0)\n");
     printf("  --tensor-parallel N    tensor parallel degree 1 | 2 | 4 (default 1)\n");
-    printf("  --expert-parallel N    expert parallel degree 1 | 2 | 4 (default 1)\n");
+    printf("  --expert-parallel N    expert parallel degree 1 | 2 | 4 (default 1, alias --ep)\n");
     printf("  --backbone-tp N        backbone TP degree within EP stage 0 | 1 | 2 (default 0 = auto)\n");
     printf("  --pipeline-parallel N  pipeline-parallel stage count (default 1)\n");
     printf("  --kv-cache-dtype TYPE  bf16 | fp8 | rotg4 | rotg4:k4v4 | rotg4:k5v4[:s0|s16] (default bf16)\n");

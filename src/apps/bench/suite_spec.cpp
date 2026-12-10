@@ -1457,7 +1457,7 @@ void print_suite_usage(FILE* out) {
         "  --json-out PATH              write structured JSON report to PATH (default stdout; - for stdout)\n"
         "  --device LIST                comma separated GPUs, one per TP * EP rank (default 0; e.g. --device 0,1)\n"
         "  --tensor-parallel N          tensor parallel degree 1 | 2 | 4 (default 1)\n"
-        "  --expert-parallel N          expert parallel degree 1 | 2 | 4 (default 1)\n"
+        "  --expert-parallel N          expert parallel degree 1 | 2 | 4 (default 1, alias --ep)\n"
         "  --backbone-tp N              backbone TP degree within EP stage 0 | 1 | 2 (default 0 = auto)\n"
         "  --arena-gib N                VRAM arena limit in GiB or auto (default auto = free VRAM minus 0.8 GiB)\n"
         "  --page-tokens N              default KV page size in tokens (default 16)\n"
