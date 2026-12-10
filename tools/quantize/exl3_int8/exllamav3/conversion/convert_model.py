@@ -66,6 +66,10 @@ parser.add_argument("--sigma-reg", type=float, choices=(0.01, 0.025), default=No
 parser.add_argument("--expert-heat", default=None)
 parser.add_argument("--heat-alloc", action="store_true", default=None)
 parser.add_argument("--rowblk-mixed", action="store_true", default=None)
+parser.add_argument("--no-min-attn-shared-5bit", dest="min_attn_shared_5bit", action="store_false", default=None,
+                    help="Disable default 5-bit floor for self_attn (excluding indexer) and shared_expert")
+parser.add_argument("--reuse-exl3", type=str, default=None,
+                    help="Reuse compatible linear weights from the same source checkpoint and out_scales policy")
 parser.add_argument("-rcp", "--recipe", type = str, default = None, help = "Per-tensor bitrate recipe (YAML from sc_optimize.py), used in place of the budgeted allocation from --bits / --head_bits.")
 parser.add_argument("-hb", "--head_bits", type = int, default = None, help = "Bits per weight, output (head) layer, default: 6")
 parser.add_argument("-mb", "--mtp_bits", type = int, default = None, help = "Bits per weight, MTP layers, default: 4")
@@ -104,7 +108,7 @@ head_capture.add_argument("--no_fast_head_capture", dest="fast_head_capture", ac
                           help="Compute all terminal-head logits during capture (debug comparison)")
 
 group = parser.add_mutually_exclusive_group()
-group.add_argument("--out_scales", type = str, default = "always", help = "Enable out channel scales (always/never/auto, default: always)")
+group.add_argument("--out_scales", choices=("always", "never", "auto"), default=None, help = "Enable out channel scales (always/never/auto, default: always)")
 
 parser.add_argument("--override_anyway", action = "store_true", help = "Allow resuming even when overriding settings that will break the existing job.")
 
@@ -192,6 +196,12 @@ def prepare(args) -> (dict, dict, bool, str):
         return None, None, False, "Specify either --bits or --recipe"
     if (args.ngram_bits is not None or args.ngram_file) and not args.legacy_exl3_ngram:
         return None, None, False, "Legacy exl3_ngram_trellis is disabled by default; use shelf_quantize.py convert --ngram ngram4 or ngram_quantize.py"
+    if args.reuse_exl3:
+        if not os.path.isdir(args.reuse_exl3):
+            return None, None, False, f"--reuse-exl3 directory not found: {args.reuse_exl3}"
+        args.reuse_exl3 = str(Path(args.reuse_exl3).resolve())
+        if args.adapter:
+            return None, None, False, "--reuse-exl3 cannot be combined with --adapter"
 
     # Per-tensor recipe: parsed up front so its bitrates can stand in for --bits/--head_bits.
     # The tensor map is stored in the job args below, so a resumed job keeps quantizing to the
@@ -225,6 +235,12 @@ def prepare(args) -> (dict, dict, bool, str):
     if args.resume:
         in_args = load_dict("args.json", in_args)
         in_args["work_dir"] = args.work_dir
+        in_args.setdefault("min_attn_shared_5bit", False)
+        in_args.setdefault("reuse_exl3", "")
+        if in_args["reuse_exl3"]:
+            in_args["reuse_exl3"] = str(Path(in_args["reuse_exl3"]).resolve())
+        if "apply_out_scales" in in_args:
+            in_args["out_scales"] = {True: "always", False: "never", None: "auto"}[in_args["apply_out_scales"]]
         if in_args.pop("hessian_fp16", False):
             raise ValueError(
                 "This checkpoint used the removed hessian_fp16 mode. "
@@ -233,7 +249,12 @@ def prepare(args) -> (dict, dict, bool, str):
             )
 
     from .low_disk import validate_conversion_dirs
-    validate_conversion_dirs(args.in_dir or in_args.get("in_dir"), in_args["work_dir"], args.out_dir or in_args.get("out_dir"))
+    validate_conversion_dirs(
+        args.in_dir or in_args.get("in_dir"),
+        in_args["work_dir"],
+        args.out_dir or in_args.get("out_dir"),
+        reuse_dir=args.reuse_exl3 or in_args.get("reuse_exl3") or None,
+    )
 
     prepare_env(in_args)
 
@@ -246,7 +267,7 @@ def prepare(args) -> (dict, dict, bool, str):
         if arg in args and vars(args)[arg] is not None:
             new = vars(args)[arg]
             if arg in in_args and in_args[arg] != new:
-                if not new and arg != "fast_head_capture":
+                if not new and arg not in ("fast_head_capture", "min_attn_shared_5bit"):
                     # An unset store_true flag (or a zero default) can't be told from "unspecified":
                     # the resumed job's saved value stands (e.g. --hq stays on when resuming without it)
                     return
@@ -275,6 +296,9 @@ def prepare(args) -> (dict, dict, bool, str):
         ("expert_heat", False, ""),
         ("heat_alloc", False, False),
         ("rowblk_mixed", False, False),
+        ("min_attn_shared_5bit", False, True),
+        ("reuse_exl3", False, ""),
+        ("out_scales", False, "always"),
         ("recipe", False, ""),
         ("head_bits", False, recipe_head_bits or 6),
         ("mtp_bits", True, 4),
@@ -315,6 +339,11 @@ def prepare(args) -> (dict, dict, bool, str):
 
     if in_args.get("codebook") != "mul1" or in_args.get("int8_grid"):
         raise ValueError("mul24 以外の codebook と int8-grid は使用できません")
+    if in_args.get("reuse_exl3"):
+        if not os.path.isdir(in_args["reuse_exl3"]):
+            return None, None, False, f"--reuse-exl3 directory not found: {in_args['reuse_exl3']}"
+        if in_args.get("adapter"):
+            return None, None, False, "--reuse-exl3 cannot be combined with --adapter"
 
     # Recipe strategy travels with the job; a stored map from a resumed job wins over the file
     if recipe_tensors is not None and "recipe_strategy" not in in_args:
@@ -323,7 +352,7 @@ def prepare(args) -> (dict, dict, bool, str):
     # Momentary args
     in_args["image_dump"] = args.image_dump
     in_args["verbose"] = args.verbose
-    in_args["apply_out_scales"] = {"always": True, "never": False, "auto": None}[args.out_scales]
+    in_args["apply_out_scales"] = {"always": True, "never": False, "auto": None}[in_args["out_scales"]]
     in_args["max_module"] = args.max_module
 
     if args.resume:
@@ -626,6 +655,12 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
     allow_grouping = not args.get("rowblk_mixed") and state is not None and not args["image_dump"] and not args["verbose"]
     groups = group_quant_linears(linears, strategy, capture_H if allow_grouping else None)
 
+    if state is None and args.get("share_input_su"):
+        capture_H = {}
+        for linear in linears:
+            if _is_gate_up_expert(linear.key) and linear.qmap not in capture_H:
+                capture_H[linear.qmap] = linear.init_H_data(False)
+
     for group in groups:
         quantize_group(args, group, config, strategy, idx, devices, device_ratios, capture_H, state, True)
 
@@ -674,8 +709,12 @@ def quantize_group(args, group, config, strategy, idx, devices, device_ratios, c
         with Timer() as t:
             sr = os.path.join(args["work_dir"], f"images/{linear.key}.reg.jpg") \
                 if args["image_dump"] else None
+            if state is not None or (capture_H is not None and quant_args.get("share_input_su")):
+                hessian = capture_H[linear.qmap]
+            else:
+                hessian = linear.init_H_data(False)
             proxy_err = linear.convert_exl3(
-                capture_H[linear.qmap] if state else linear.init_H_data(False),
+                hessian,
                 quant_args = quant_args,
                 progress_str = f" -- <step>: {linear.key}" if show_progress else None,
                 verbose = args["verbose"],
@@ -1062,7 +1101,12 @@ def clear_temp_files(args):
     if clear_files:
         import stat
         from .low_disk import _paths_overlap, validate_conversion_dirs
-        validate_conversion_dirs(args.get("in_dir"), args["work_dir"], args.get("out_dir"))
+        validate_conversion_dirs(
+            args.get("in_dir"),
+            args["work_dir"],
+            args.get("out_dir"),
+            reuse_dir=args.get("reuse_exl3") or None,
+        )
         work_path = Path(args["work_dir"]).resolve()
         qt_dir = work_path / "qtensors"
         model_path = Path(args["in_dir"]).resolve() if args.get("in_dir") else None
@@ -1097,7 +1141,12 @@ def main(args, job_state):
     global timed_blocks
 
     from .low_disk import validate_conversion_dirs
-    validate_conversion_dirs(args.get("in_dir"), args["work_dir"], args.get("out_dir"))
+    validate_conversion_dirs(
+        args.get("in_dir"),
+        args["work_dir"],
+        args.get("out_dir"),
+        reuse_dir=args.get("reuse_exl3") or None,
+    )
 
     torch.set_printoptions(precision = 5, sci_mode = False, linewidth = 200)
 
@@ -1203,11 +1252,36 @@ def main(args, job_state):
             vision_model = vision_model, vision_bpw = args.get("vision_bits", 16),
             projection_bpw=json.loads(args["projection_bpw"]),
             expert_heat=json.loads(args["expert_heat"]) if args["expert_heat"] else None,
+            min_attn_shared_5bit=args.get("min_attn_shared_5bit", True),
         )
     args["final_bits"] = round(final_bpw, 2)
     print(" -- Quantization strategy, summary:")
     print(print_strategy(strategy))
     print(f" -- Final bitrate (excluding head): {final_bpw:4.2f}" + (" (--hq enabled)" if hq else ""))
+
+    reuse_stc = None
+    reusable_keys = set()
+    if args.get("reuse_exl3"):
+        from ..loader.safetensors import SafetensorsCollection
+        from .reuse import check_reusable_linear, load_reused_exl3_tensors, plan_exl3_reuse
+        reuse_stc = SafetensorsCollection(args["reuse_exl3"], tensor_name_fixes = config.get_tensor_name_fixes())
+        mul1_cache = {}
+        reusable_keys, reuse_stats = plan_exl3_reuse(
+            model,
+            mtp_model,
+            vision_model,
+            config,
+            strategy,
+            reuse_stc,
+            args,
+            is_gate_up_expert=_is_gate_up_expert,
+            mul1_cache=mul1_cache,
+        )
+        print(
+            f" -- EXL3 reuse: reusing {reuse_stats['reused']:,} / {reuse_stats['total']:,} linear tensors "
+            f"from {args['reuse_exl3']} (re-quantizing {reuse_stats['requant']:,})",
+            flush=True,
+        )
 
     # With multiple devices, run the capture and state-advance forward passes with calibration rows split
     # across replicas of the current module, one per device. Calibration rows are independent and the H proxy
@@ -1250,216 +1324,266 @@ def main(args, job_state):
             print(" !! --max_module reached, stopping job")
             sys.exit()
 
-        # Collect output tensors
         phase_times = {"capture": 0.0, "quantize": 0.0, "advance": 0.0}
         q_tensors = {}
         capture_H = None
         ref_states = {}
+        linears = []
+        mod_linears = [m for m in module if isinstance(m, Linear) and m.qmap is not None]
+        all_reused = bool(
+            reuse_stc is not None
+            and mod_linears
+            and not args.get("heat_alloc")
+            and all(l.key in reusable_keys for l in mod_linears)
+        )
+        already_loaded = False
+        skip_advance = False
 
-        # Slice module if necessary
-        slicing = module.num_slices > 1
-        for current_slice in range(module.num_slices):
-
-            # Load current module
-            slice_str = f" (slice {current_slice + 1}/{module.num_slices})" if slicing else ""
-            print(f" -- Loading unquantized module: {module.key}" + slice_str)
-            # Deferred mode batches every tensor of the module into coalesced, multithreaded
-            # engine reads; big sparse layers otherwise pay one synchronous round trip per
-            # expert tensor, which is latency-bound on slow/network storage. can_defer_load()
-            # excludes modules whose load derives copies from unfilled tensors (e.g. sliced
-            # Linears, whose LinearFP16 copies each slice out of its source at construction)
-            defer = module.can_defer_load()
-            if defer:
-                module.config.stc.begin_deferred_load()
-            try:
-                module.load(
-                    torch.device("cpu") if module.caps.get("prefer_cpu") else device,
-                    load_slice = current_slice if slicing else None
-                )
-            finally:
-                if defer:
-                    module.config.stc.end_deferred_load()
-            for m in module:
-                if m.used_alt_key and not slicing:
-                    print(f"     - Cloned {m.key} from {m.alt_key}")
-            module.config.stc.close()
-
-            heat_counts = {}
-            # Skip modules without quant targets
-            qmaps = module.get_qmaps()
-            if len(qmaps) > 0:
-
-                if state is not None:
-                    capture_start = time.monotonic()
-                    fast_head = (args["fast_head_capture"] and isinstance(module, Linear)
-                                 and idx == len(model.modules) - 1)
-                    capture_replicas = None
-                    if parallel_calib and not args.get("heat_alloc") and not module.caps.get("prefer_cpu"):
-                        capture_replicas = load_parallel_calib_modules(
-                            replica_models, idx, devices, current_slice if slicing else None)
-                    if capture_replicas is not None:
-                        try:
-                            capture_H, ref_states = capture_module_parallel(
-                                model,
-                                [module] + capture_replicas,
-                                devices,
-                                eff_ratios("calib"),
-                                state,
-                                original_input_ids,
-                                get_preserve,
-                                put_preserve,
-                                slicing,
-                                current_slice,
-                                f" -- Capturing: {module.key}" + slice_str,
-                                bad_rows,
-                                fast_head=fast_head,
-                            )
-                        finally:
-                            unload_calib_replicas(capture_replicas)
-                    else:
-                        with ProgressBar(f" -- Capturing: {module.key}" + slice_str, len(state)) as progress:
-                            capture_H = {}
-                            ref_states = {}
-                            for i in range(len(state)):
-                                progress.update(i)
-                                if i in bad_rows:
-                                    continue
-                                params = {
-                                    "attn_mode": "flash_attn_nc",
-                                    "capture": capture_H,
-                                    "activate_all_experts": model.calibration_all_experts,
-                                    "input_ids": original_input_ids[i],
-                                }
-                                if args.get("heat_alloc"):
-                                    params["expert_heat_counts"] = heat_counts
-                                if slicing:
-                                     params["q_mlp_slice"] = current_slice
-                                if fast_head and i >= num_ref_states:
-                                    params["capture_only_input"] = True
-                                get_preserve(i, params)
-                                rs = module.prepare_for_device(state[i], params)
-                                rs = module.forward(rs, params)
-                                put_preserve(i, params)
-                                if i < num_ref_states:
-                                    if model.calibration_all_experts:
-                                        # Do not activate all experts for reference state, for error measurement
-                                        params = {
-                                            "attn_mode": "flash_attn_nc",
-                                            "input_ids": original_input_ids[i],
-                                        }
-                                        if slicing:
-                                            params["q_mlp_slice"] = current_slice
-                                        get_preserve(i, params)
-                                        rs = module.prepare_for_device(state[i], params)
-                                        rs = module.forward(rs, params)
-                                        put_preserve(i, params)
-                                    if torch.isfinite(rs).all().item():
-                                        ref_states[i] = rs.cpu()
-                                    else:
-                                        bad_rows.add(i)
-                                        print(f" !! Non-finite reference state in calibration row {i}, excluding row")
-                                rs = None
-                    for submodule in module:
-                        if isinstance(submodule, BlockSparseMLP) and submodule.routed_down_calibration:
-                            pool_sparse_down_hessians(submodule.downs, capture_H)
-                    phase_times["capture"] += time.monotonic() - capture_start
-                    print(f" -- Captured: {module.key}" + slice_str, flush = True)
-
-                    # More feedback
-                    if len(capture_H):
-                        hfb_keys = [re.sub(r'\d+', '*', k) for k in capture_H.keys()]
-                        hfb_keys = sorted(list(set(hfb_keys)))
-                        print(f" -- Hessians: " + ", ".join(hfb_keys))
-                    else:
-                        print(f" !! Hessians: None")
-
-                    # Check for infs or NaNs in H
-                    for k, v in capture_H.items():
-                        infs, nans = v["inf_nan"][0].item(), v["inf_nan"][1].item()
-                        if infs or nans:
-                            numel = v["num_total"]
-                            print(f" !! Warning: {k} state has {infs:,} inf values and {nans:,} NaN values (out of {numel:,})")
-
-                    # Swap captured H to system RAM
-                    for k, v in capture_H.items():
-                        v["H_swap_device"] = v["H"].device
-                        v["H"] = v["H"].cpu()
-
-            # Get submodules to quantize
-            linears = [m for m in module if isinstance(m, Linear) and m.qmap and m.device is not None]
-            for linear in linears:
-                assert linear.key in strategy, \
-                    f" ## Logic error, no quantization strategy for module {linear.key}"
-            assert all(isinstance(linear.inner, LinearFP16) for linear in linears)
-
-            if heat_counts:
-                heat = {}
-                for expert_names, counts in heat_counts.items():
-                    heat.update(zip(expert_names, counts.cpu().tolist()))
-                targets = {l.key: QTarget(l.weights_numel(), strategy[l.key], 0, 0)
-                           for l in linears if ".experts." in l.key}
-                allocate_expert_rates(targets, heat)
-                strategy.update({key: t.target_bpw for key, t in targets.items()})
-
-            # Write images
-            image_dump(args, linears)
-
-            # Move original tensors to system RAM (load to GPU one by one when quantizing)
-            for linear in linears:
-                linear.inner.swap_cpu()
-
-            # Quantize: one linear per device in parallel when the layer has enough
-            # tensors to occupy every device, else tile-split each tensor across devices
-            # (single large tensors, e.g. lm_head)
-            quant_start = time.monotonic()
-            if (
-                len(devices) > 1 and len(linears) >= len(devices) and
-                not args["image_dump"] and not args.get("share_input_su") and
-                all(strategy[l.key] <= 8 for l in linears)
-            ):
-                quantize_linears_parallel(args, linears, config, strategy, idx, devices, eff_ratios("quant_thread"), capture_H, state)
+        if all_reused:
+            reused_tensors = load_reused_exl3_tensors(mod_linears, reuse_stc)
+            print(f" -- Reusing EXL3 module: {module.key} ({len(mod_linears)} tensors)", flush = True)
+            if isinstance(module, Linear) and idx == len(model.modules) - 1:
+                q_tensors = reused_tensors
+                skip_advance = True
             else:
-                quantize_linears_single(args, linears, config, strategy, idx, devices, eff_ratios("quant_tiles"), capture_H, state)
-            phase_times["quantize"] += time.monotonic() - quant_start
+                config.stc.set_new_tensors(reused_tensors)
+                try:
+                    module.load(torch.device("cpu") if module.caps.get("prefer_cpu") else device)
+                finally:
+                    config.stc.set_new_tensors(None)
+                    config.stc.close()
+                for m in module:
+                    if isinstance(m, Linear) and m.key in reusable_keys:
+                        continue
+                    q_tensors.update(m.get_tensors())
+                q_tensors.update(reused_tensors)
+                already_loaded = True
+            del reused_tensors
+        else:
+            slicing = module.num_slices > 1
+            for current_slice in range(module.num_slices):
 
-            # Collect converted module tensors
-            for m in module:
-                q_tensors.update(m.get_tensors())
+                slice_str = f" (slice {current_slice + 1}/{module.num_slices})" if slicing else ""
+                print(f" -- Loading unquantized module: {module.key}" + slice_str)
+                defer = module.can_defer_load()
+                if defer:
+                    module.config.stc.begin_deferred_load()
+                try:
+                    module.load(
+                        torch.device("cpu") if module.caps.get("prefer_cpu") else device,
+                        load_slice = current_slice if slicing else None
+                    )
+                finally:
+                    if defer:
+                        module.config.stc.end_deferred_load()
+                for m in module:
+                    if m.used_alt_key and not slicing:
+                        print(f"     - Cloned {m.key} from {m.alt_key}")
+                module.config.stc.close()
 
-            # Unload module
-            if not module.caps.get("retain_during_quant"):
-                module.unload()
-            capture_H = None
-            config.stc.close()
+                heat_counts = {}
+                qmaps = module.get_qmaps()
+                if len(qmaps) > 0:
 
-        # Save layer tensors to working directory
+                    if state is not None:
+                        capture_start = time.monotonic()
+                        fast_head = (args["fast_head_capture"] and isinstance(module, Linear)
+                                     and idx == len(model.modules) - 1)
+                        capture_replicas = None
+                        if parallel_calib and not args.get("heat_alloc") and not module.caps.get("prefer_cpu"):
+                            capture_replicas = load_parallel_calib_modules(
+                                replica_models, idx, devices, current_slice if slicing else None)
+                        if capture_replicas is not None:
+                            try:
+                                capture_H, ref_states = capture_module_parallel(
+                                    model,
+                                    [module] + capture_replicas,
+                                    devices,
+                                    eff_ratios("calib"),
+                                    state,
+                                    original_input_ids,
+                                    get_preserve,
+                                    put_preserve,
+                                    slicing,
+                                    current_slice,
+                                    f" -- Capturing: {module.key}" + slice_str,
+                                    bad_rows,
+                                    fast_head=fast_head,
+                                )
+                            finally:
+                                unload_calib_replicas(capture_replicas)
+                        else:
+                            with ProgressBar(f" -- Capturing: {module.key}" + slice_str, len(state)) as progress:
+                                capture_H = {}
+                                ref_states = {}
+                                for i in range(len(state)):
+                                    progress.update(i)
+                                    if i in bad_rows:
+                                        continue
+                                    params = {
+                                        "attn_mode": "flash_attn_nc",
+                                        "capture": capture_H,
+                                        "activate_all_experts": model.calibration_all_experts,
+                                        "input_ids": original_input_ids[i],
+                                    }
+                                    if args.get("heat_alloc"):
+                                        params["expert_heat_counts"] = heat_counts
+                                    if slicing:
+                                         params["q_mlp_slice"] = current_slice
+                                    if fast_head and i >= num_ref_states:
+                                        params["capture_only_input"] = True
+                                    get_preserve(i, params)
+                                    rs = module.prepare_for_device(state[i], params)
+                                    rs = module.forward(rs, params)
+                                    put_preserve(i, params)
+                                    if i < num_ref_states:
+                                        if model.calibration_all_experts:
+                                            params = {
+                                                "attn_mode": "flash_attn_nc",
+                                                "input_ids": original_input_ids[i],
+                                            }
+                                            if slicing:
+                                                params["q_mlp_slice"] = current_slice
+                                            get_preserve(i, params)
+                                            rs = module.prepare_for_device(state[i], params)
+                                            rs = module.forward(rs, params)
+                                            put_preserve(i, params)
+                                        if torch.isfinite(rs).all().item():
+                                            ref_states[i] = rs.cpu()
+                                        else:
+                                            bad_rows.add(i)
+                                            print(f" !! Non-finite reference state in calibration row {i}, excluding row")
+                                    rs = None
+                        for submodule in module:
+                            if isinstance(submodule, BlockSparseMLP) and submodule.routed_down_calibration:
+                                pool_sparse_down_hessians(submodule.downs, capture_H)
+                        phase_times["capture"] += time.monotonic() - capture_start
+                        print(f" -- Captured: {module.key}" + slice_str, flush = True)
+
+                        if len(capture_H):
+                            hfb_keys = [re.sub(r'\d+', '*', k) for k in capture_H.keys()]
+                            hfb_keys = sorted(list(set(hfb_keys)))
+                            print(f" -- Hessians: " + ", ".join(hfb_keys))
+                        else:
+                            print(f" !! Hessians: None")
+
+                        for k, v in capture_H.items():
+                            infs, nans = v["inf_nan"][0].item(), v["inf_nan"][1].item()
+                            if infs or nans:
+                                numel = v["num_total"]
+                                print(f" !! Warning: {k} state has {infs:,} inf values and {nans:,} NaN values (out of {numel:,})")
+
+                        for k, v in capture_H.items():
+                            v["H_swap_device"] = v["H"].device
+                            v["H"] = v["H"].cpu()
+
+                linears = [m for m in module if isinstance(m, Linear) and m.qmap and m.device is not None]
+                for linear in linears:
+                    assert linear.key in strategy, \
+                        f" ## Logic error, no quantization strategy for module {linear.key}"
+                assert all(isinstance(linear.inner, LinearFP16) for linear in linears)
+
+                if heat_counts:
+                    heat = {}
+                    for expert_names, counts in heat_counts.items():
+                        heat.update(zip(expert_names, counts.cpu().tolist()))
+                    targets = {l.key: QTarget(l.weights_numel(), strategy[l.key], 0, 0)
+                               for l in linears if ".experts." in l.key}
+                    allocate_expert_rates(targets, heat)
+                    strategy.update({key: t.target_bpw for key, t in targets.items()})
+
+                reused_slice_tensors = {}
+                quant_linears = linears
+                if reuse_stc is not None and linears:
+                    reused_linears = []
+                    quant_linears = []
+                    for linear in linears:
+                        if args.get("heat_alloc") and args.get("share_input_su") and _is_gate_up_expert(linear.key):
+                            can_reuse = False
+                        elif args.get("heat_alloc") and ".experts." in linear.key:
+                            can_reuse, _ = check_reusable_linear(
+                                linear,
+                                strategy[linear.key],
+                                reuse_stc,
+                                config.stc,
+                                rowblk_mixed=bool(args.get("rowblk_mixed")),
+                                mul1_cache=mul1_cache,
+                            )
+                        else:
+                            can_reuse = linear.key in reusable_keys
+                        if can_reuse:
+                            reused_linears.append(linear)
+                        else:
+                            quant_linears.append(linear)
+                    if args.get("share_input_su") and any(_is_gate_up_expert(l.key) for l in quant_linears):
+                        moved = [l for l in reused_linears if _is_gate_up_expert(l.key)]
+                        if moved:
+                            reused_linears = [l for l in reused_linears if not _is_gate_up_expert(l.key)]
+                            quant_linears = quant_linears + moved
+                    if reused_linears:
+                        for linear in reused_linears:
+                            linear.unload()
+                        reused_slice_tensors = load_reused_exl3_tensors(reused_linears, reuse_stc)
+                        print(
+                            f" -- Reused {len(reused_linears)} / {len(linears)} linear tensor(s) in {module.key}" + slice_str,
+                            flush = True,
+                        )
+
+                image_dump(args, quant_linears)
+
+                for linear in quant_linears:
+                    linear.inner.swap_cpu()
+
+                quant_start = time.monotonic()
+                if quant_linears:
+                    if (
+                        len(devices) > 1 and len(quant_linears) >= len(devices) and
+                        not args["image_dump"] and not args.get("share_input_su") and
+                        all(strategy[l.key] <= 8 for l in quant_linears)
+                    ):
+                        quantize_linears_parallel(args, quant_linears, config, strategy, idx, devices, eff_ratios("quant_thread"), capture_H, state)
+                    else:
+                        quantize_linears_single(args, quant_linears, config, strategy, idx, devices, eff_ratios("quant_tiles"), capture_H, state)
+                phase_times["quantize"] += time.monotonic() - quant_start
+
+                for m in module:
+                    q_tensors.update(m.get_tensors())
+                q_tensors.update(reused_slice_tensors)
+                del reused_slice_tensors
+
+                if not module.caps.get("retain_during_quant"):
+                    module.unload()
+                capture_H = None
+                config.stc.close()
+
         clear_temp_files(args)
         save_tensor(q_tensors, f"qtensors/{module.key}.safetensors", args)
 
-        # Output final bpw for layer
         num_bytes = dsize(q_tensors)
         num_bits = num_bytes * 8
         final_bpw = num_bits / module.weights_numel() if module.weights_numel() else None
 
-        # Reload module from memory
-        config.stc.set_new_tensors(q_tensors)
-        module.load(
-            torch.device("cpu") if module.caps.get("prefer_cpu") else device,
-            source = q_tensors
-        )
         advance_replicas = None
-        if state is not None and parallel_calib and not module.caps.get("prefer_cpu"):
-            advance_replicas = load_parallel_calib_modules(
-                replica_models, idx, devices, None, source = q_tensors)
-        config.stc.set_new_tensors(None)
+        if not skip_advance:
+            config.stc.set_new_tensors(q_tensors)
+            try:
+                if not already_loaded:
+                    module.load(
+                        torch.device("cpu") if module.caps.get("prefer_cpu") else device,
+                        source = q_tensors
+                    )
+                if state is not None and parallel_calib and not module.caps.get("prefer_cpu"):
+                    advance_replicas = load_parallel_calib_modules(
+                        replica_models, idx, devices, None, source = q_tensors)
+            finally:
+                config.stc.set_new_tensors(None)
         del q_tensors
 
-        # Advance state
         error = 0
         cos_error = 0
         sqnr_ = 0
         advance_start = time.monotonic()
-        if state is not None:
+        if state is not None and not skip_advance:
             if advance_replicas is not None:
                 try:
                     error, cos_error, sqnr_, num_measured = advance_state_parallel(
@@ -1559,50 +1683,93 @@ def main(args, job_state):
             start_module_time = time.time()
 
             q_tensors = {}
-            print(f" -- Loading unquantized module: {module.key}")
-            defer = module.can_defer_load()
-            if defer:
-                module.config.stc.begin_deferred_load()
-            try:
-                module.load(torch.device("cpu") if module.caps.get("prefer_cpu") else device)
-            finally:
-                if defer:
-                    module.config.stc.end_deferred_load()
-            for m in module:
-                if m.used_alt_key:
-                    print(f"     - Cloned {m.key} from {m.alt_key}")
-            module.config.stc.close()
-
-            linears = [m for m in module if isinstance(m, Linear) and m.qmap and m.device is not None]
-            for linear in linears:
-                assert linear.key in strategy, \
-                    f" ## Logic error, no quantization strategy for module {linear.key}"
-            assert all(isinstance(linear.inner, LinearFP16) for linear in linears)
-
-            # Write images
-            image_dump(args, linears)
-
-            # Move original tensors to system RAM (load to GPU one by one when quantizing)
-            for linear in linears:
-                linear.inner.swap_cpu()
-
-            # Quantize (same dispatch as the main loop)
-            if (
-                len(devices) > 1 and len(linears) >= len(devices) and
-                not args["image_dump"] and not args.get("share_input_su") and
-                all(strategy[l.key] <= 8 for l in linears)
-            ):
-                quantize_linears_parallel(args, linears, config, strategy, idx, devices, eff_ratios("quant_thread"), None, None)
+            mod_linears = [m for m in module if isinstance(m, Linear) and m.qmap is not None]
+            all_reused = bool(
+                reuse_stc is not None
+                and mod_linears
+                and all(l.key in reusable_keys for l in mod_linears)
+            )
+            if all_reused:
+                reused_tensors = load_reused_exl3_tensors(mod_linears, reuse_stc)
+                print(f" -- Reusing EXL3 module: {module.key} ({len(mod_linears)} tensors)", flush = True)
+                if isinstance(module, Linear):
+                    q_tensors = reused_tensors
+                else:
+                    config.stc.set_new_tensors(reused_tensors)
+                    try:
+                        module.load(torch.device("cpu") if module.caps.get("prefer_cpu") else device)
+                    finally:
+                        config.stc.set_new_tensors(None)
+                        config.stc.close()
+                    for m in module:
+                        if isinstance(m, Linear) and m.key in reusable_keys:
+                            continue
+                        q_tensors.update(m.get_tensors())
+                    q_tensors.update(reused_tensors)
+                    module.unload()
+                del reused_tensors
             else:
-                quantize_linears_single(args, linears, config, strategy, idx, devices, eff_ratios("quant_tiles"), None, None)
+                print(f" -- Loading unquantized module: {module.key}")
+                defer = module.can_defer_load()
+                if defer:
+                    module.config.stc.begin_deferred_load()
+                try:
+                    module.load(torch.device("cpu") if module.caps.get("prefer_cpu") else device)
+                finally:
+                    if defer:
+                        module.config.stc.end_deferred_load()
+                for m in module:
+                    if m.used_alt_key:
+                        print(f"     - Cloned {m.key} from {m.alt_key}")
+                module.config.stc.close()
 
-            # Collect converted module tensors
-            for m in module:
-                q_tensors.update(m.get_tensors())
+                linears = [m for m in module if isinstance(m, Linear) and m.qmap and m.device is not None]
+                for linear in linears:
+                    assert linear.key in strategy, \
+                        f" ## Logic error, no quantization strategy for module {linear.key}"
+                assert all(isinstance(linear.inner, LinearFP16) for linear in linears)
 
-            # Unload module
-            module.unload()
-            config.stc.close()
+                reused_slice_tensors = {}
+                quant_linears = linears
+                if reuse_stc is not None and linears:
+                    reused_linears = [l for l in linears if l.key in reusable_keys]
+                    quant_linears = [l for l in linears if l.key not in reusable_keys]
+                    if args.get("share_input_su") and any(_is_gate_up_expert(l.key) for l in quant_linears):
+                        moved = [l for l in reused_linears if _is_gate_up_expert(l.key)]
+                        if moved:
+                            reused_linears = [l for l in reused_linears if not _is_gate_up_expert(l.key)]
+                            quant_linears = quant_linears + moved
+                    if reused_linears:
+                        for linear in reused_linears:
+                            linear.unload()
+                        reused_slice_tensors = load_reused_exl3_tensors(reused_linears, reuse_stc)
+                        print(
+                            f" -- Reused {len(reused_linears)} / {len(linears)} linear tensor(s) in {module.key}",
+                            flush = True,
+                        )
+
+                image_dump(args, quant_linears)
+
+                for linear in quant_linears:
+                    linear.inner.swap_cpu()
+
+                if quant_linears:
+                    if (
+                        len(devices) > 1 and len(quant_linears) >= len(devices) and
+                        not args["image_dump"] and not args.get("share_input_su") and
+                        all(strategy[l.key] <= 8 for l in quant_linears)
+                    ):
+                        quantize_linears_parallel(args, quant_linears, config, strategy, idx, devices, eff_ratios("quant_thread"), None, None)
+                    else:
+                        quantize_linears_single(args, quant_linears, config, strategy, idx, devices, eff_ratios("quant_tiles"), None, None)
+
+                for m in module:
+                    q_tensors.update(m.get_tensors())
+                q_tensors.update(reused_slice_tensors)
+                del reused_slice_tensors
+
+                module.unload()
+                config.stc.close()
 
             # Save layer tensors to working directory
             clear_temp_files(args)
@@ -1630,20 +1797,14 @@ def main(args, job_state):
     if vision_model:
         quantize_side_model(vision_model, "vision model", side_offset)
 
-    if args.get("low_disk"):
-        from .low_disk import safe_rmtree, validate_conversion_dirs
-        validate_conversion_dirs(args.get("in_dir"), args["work_dir"], args.get("out_dir"))
-        for name in ("ckpt", "ckpt_old"):
-            path = os.path.join(args["work_dir"], name)
-            safe_rmtree(path, model_dir=args.get("in_dir"), work_dir=args["work_dir"])
-
     # Compile model
     compile_model(args, model, config, tokenizer, mtp_model, vision_model)
     if args.get("low_disk"):
         from .low_disk import safe_rmtree, validate_conversion_dirs
         validate_conversion_dirs(args.get("in_dir"), args["work_dir"], args.get("out_dir"))
-        qt_path = os.path.join(args["work_dir"], "qtensors")
-        safe_rmtree(qt_path, model_dir=args.get("in_dir"), work_dir=args["work_dir"])
+        for name in ("ckpt", "ckpt_old", "qtensors"):
+            path = os.path.join(args["work_dir"], name)
+            safe_rmtree(path, model_dir=args.get("in_dir"), work_dir=args["work_dir"])
     if manager:
         manager.release(len(all_modules), config.stc)
 

@@ -20,6 +20,11 @@ EXL3-INT8（mul24）および Ngram4 / Ngram5 のオフライン変換・検査�
 
 EXL3-INT8 変換器は、各層のキャリブレーションで KV キャッシュを使わずに順伝播を行う。量子化済みの線形層を再評価するときはトレリスから重みを復元し、行列積を計算する。ROCm と CUDA の両拡張がこの経路を提供する。
 
+- **既定ビット幅保護と `--projection-bpw`**: `create_q_strategy`（`--recipe` 除く）は既定で `self_attn`（`indexer` / `compressed_indexer` / `index_qk_proj` を除く。`GatedDeltaNet` も除外）および共有エキスパート（`shared_expert` / `shared_experts` / `shared_mlp`）の線形層のうち 5 bpw 未満の対象を 5 bpw へ底上げする（既に 5 bpw 以上の層、`lm_head`、Vision、GDN、ルーテッド expert は変更せず、MTP は `mtp_bits <= 8` のみ対象）。`--projection-bpw` は `gate`・`up`・`down`・`shared_expert`・`attn`・`attn_q`・`attn_kvo` を受け付け、モジュール明示指定（`shared_expert` / `attn` / `attn_q` / `attn_kvo`）と `--no-min-attn-shared-5bit` が既定底上げに優先する。
+- `--reuse-exl3` は元チェックポイントを共通とする mul24（`0x00DCD12D`）モデルから線形重みを読み込む。シャードと索引、禁止マーカー（`.s0` / `.mcg`）、`out_scales` を検査する。再利用する行列は trellis の型・寸法、F16 の `suh` / `svh`、行ブロック表、バイアスを照合する。`--share-input-su` では同じ層の routed expert の gate/up をまとめて扱い、全候補の `suh` が一致する場合に再利用する。
+- 中間層の線形重みをすべて再利用できる場合は元モデルから非線形テンソルを補い、その層で校正状態を更新する。部分再利用では元の層で Hessian を取得し、新旧の EXL3 を合わせて順伝播する。末尾の再利用可能な出力ヘッドはコピーだけで完了する。主幹・MTP・量子化対象の Vision の格納情報は出力シャードから生成する。チェックポイント付き部分再量子化では `--low-disk` でもコンパイル成功まで復帰用ファイルを保持する。
+- 低レベル変換器の `--resume` は作業ディレクトリの保護設定、再利用元の実体パス、出力スケール設定を引き継ぐ。保護機能の導入前に開始したジョブは従来の配分で継続する。
+
 ### 複数 GPU による EXL3 変換
 
 校正と量子化後の順伝播では、各ワーカーが専用の GPU とモジュールの複製を持ち、連続した校正行を処理する。ルーティングされた `down_proj` の Gram 行列はトークンごとの外積の和である。各 expert の和と有効トークン数を先頭 GPU に集約してから、1,024 行に満たない expert に層平均を加える。浮動小数点の加算順序は行の分割で変わるため、一般の入力では丸め誤差が生じ得る。

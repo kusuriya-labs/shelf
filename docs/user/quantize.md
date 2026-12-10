@@ -104,11 +104,14 @@ python tools/quantize/shelf_quantize.py quantize-qwen4-hc --model /path/to/qwen4
 
 主な線形層を交互幅で量子化するには `--bpw 2.5`、`--bpw 3.5`、`--bpw 4.5` のいずれかを指定する。例えば 3.5 bpw のタイルには 3 ビットと 4 ビットのシンボルが各 128 個入る。出力ヘッドや量子化対象外の重みを含む配布ファイル全体の平均は異なる。
 
-- `--projection-bpw gate=3 --projection-bpw up=3 --projection-bpw down=4.5` は対応する射影のレートを上書きする。
-- Qwen4 の主幹を 4 bpw、全 Attention 層の `self_attn.{k_proj,v_proj,o_proj}` を 6 bpw にするには `--bpw 4 --projection-bpw attn_kvo=6` を指定する。出力ヘッド・Vision・MTP には各部の設定を使う。
+- 既定では、低レベル変換器 `exl3_int8/convert.py --recipe` によるテンソル別の配分を除き、`self_attn`（`indexer` / `compressed_indexer` / `index_qk_proj` を除く）および共有エキスパート（`shared_expert` / `shared_experts` / `shared_mlp`）の線形層のうち目標レートが 5 bpw 未満のものを 5 bpw へ底上げする（既存の 5 bpw 以上・`lm_head`・Vision・`linear_attn`（GDN）・ルーテッド expert は変更しない。MTP 層も `mtp_bits <= 8` のときは同様に 5 bpw 未満の対象を保護する）。この既定保護を無効にする場合は `--no-min-attn-shared-5bit` を指定する。
+- `--projection-bpw` は `gate`・`up`・`down`・`shared_expert`・`attn`（`indexer` を除く主幹 `self_attn` 全体）・`attn_q`（`q_proj` / `q_a_proj` / `q_b_proj`）・`attn_kvo`（`k_proj` / `v_proj` / `o_proj` / MLA の `kv_a_proj_with_mqa`・`kv_b_proj`）を指定できる（例: `--projection-bpw gate=3 --projection-bpw up=3 --projection-bpw down=4.5` や `--projection-bpw shared_expert=6 --projection-bpw attn_kvo=6`）。`shared_expert`・`attn`・`attn_q`・`attn_kvo` で明示したレートは既定の 5 bpw 底上げより優先される。
+- Qwen4 の主幹を 4 bpw、全 Attention 層の `self_attn.{k_proj,v_proj,o_proj}` を 6 bpw にするには `--bpw 4 --projection-bpw attn_kvo=6` を指定する（既定保護により `self_attn.q_proj` と `shared_expert` および MTP の該当層は 5 bpw、QSA indexer・GDN・ルーテッド expert は 4 bpw となる）。出力ヘッド・Vision・MTP には各部の設定を使う。
+- `--reuse-exl3 <dir>` には、同じ元チェックポイントから作成した EXL3-INT8（mul24）を指定する。入力・作業・出力とは別のディレクトリを使う。テンソル名と形状だけでは元モデルのリビジョンを識別できない。変換器はアダプターの併用と、再利用元にアダプターの適用記録がある場合を拒否する。
+- 再利用元に記録された `out_scales` が今回の設定（既定は `always`）と一致することが必要。ビット幅、格納形式、スケールの形状・型、バイアスが適合する行列をそのままコピーし、ほかの行列を元モデルから量子化する。校正には両方を組み合わせた層の出力を使う。複数シャードを出力した場合は `model.safetensors.index.json` も生成する。
 - 既定の校正データは同梱のウェブ文書、コード、多言語文書、技術文書、百科事典、物語から指定行数・列数を切り出す。Qwen4 の MoE は各 expert に割り当てたトークンで down 射影を校正する。有効行数が 1,024 未満のときは、不足する行数に応じて同じ層の全 expert の平均 Gram 行列を加える。
 - Hessian の対角減衰係数は `--sigma-reg 0.025` が既定で、`0.01` も指定できる。Cholesky 分解に失敗した場合は対角減衰を増やして再試行する。
-- `--rowblk-mixed` は半ビット指定の dense 射影を 128 出力行ずつに分ける。入力方向の標本で上下の整数レートの再構成誤差を比較し、改善量の大きい順に上位 4 分の 1 を高レート、同数の下位ブロックを低レートにする。残りは指定レートを使う。
+- `--rowblk-mixed` は半ビット指定で出力が 512 行以上の dense 射影を 128 出力行ずつに分ける。入力方向の標本で上下の整数レートの再構成誤差を比較し、改善量の大きい順に上位 4 分の 1 を高レート、同数の下位ブロックを低レートにする。残りは指定レートを使う。
 - `--expert-heat heat.json` は、例えば `model.layers.0.mlp.experts.3` のような各 expert の完全名をキー、観測回数を値とした JSON オブジェクトを読み込む。頻度ファイルを持たないときは `--heat-alloc` を指定すると、校正時にルーターが選んだ回数を使う。各層・射影で頻度順にビットを配分する。基準が 3.5 bpw のときは低頻度側を 3 bpw、高頻度側を 4 bpw とし、expert 数が奇数なら中央は 3.5 bpw とする。
 
 目安として、R9700 の `Qwen3.5-2B-BF16` を 4.0 bpw、既定 calibration、8 スレッドで変換した実測では、形式検査まで 16 分 40 秒、VRAM の観測最大約 9.6 GB、作業領域の観測最大約 15.6 GB、出力約 2.6 GB、ホストメモリの最大 RSS 約 33.4 GB だった。使用量は 2 秒間隔の観測値である。出力の整形時には出力先に一時的なコピーも作られるため、出力先にも余裕を持たせる。モデルや環境によって必要量と所要時間は変わる。
@@ -117,7 +120,7 @@ python tools/quantize/shelf_quantize.py quantize-qwen4-hc --model /path/to/qwen4
 
 `convert` サブコマンドは次の省ディスク / クラウド向けオプションをサポートする。
 
-- `--low-disk`: 使用済み作業 `qtensors` / checkpoint を段階的に解放・削除し、出力時の GDN テンソル正規化をインライン実行する。
+- `--low-disk`: 使用済み作業 `qtensors` / checkpoint を段階的に解放し、出力時に GDN テンソルを正規化する。`--reuse-exl3` で再開用チェックポイントを有効にした場合は、コンパイル成功まで作業テンソルとチェックポイントを保持する。
 - `--hf-repo <repo_id>` / `--hf-revision <rev>`: Hugging Face Hub から shard をオンデマンド取得し、最終使用モジュール通過後にローカルキャッシュから自動解放する（`--ngram` との同時指定は不可。ローカル展開後に `ngram_quantize.py` を使用する）。
 - `--adapter <path_or_repo>` / `--adapter-revision <rev>`: PEFT LoRA アダプター（`lora_A`/`lora_B`/`modules_to_save`）を量子化前にベース重みへオンザフライ合成する。
 - `--checkpoint-dtype fp32|bf16|fp16`: 中間再開 checkpoint の保存 dtype（`--low-disk` 時は既定 `bf16`、通常時は `fp32`）。

@@ -215,17 +215,24 @@ def _paths_overlap(a: Path, b: Path) -> bool:
     return a == b or a.is_relative_to(b) or b.is_relative_to(a)
 
 
-def validate_conversion_dirs(in_dir, work_dir, out_dir=None):
+def validate_conversion_dirs(in_dir, work_dir, out_dir=None, reuse_dir=None):
     if not work_dir:
         return
     model_path = Path(in_dir).resolve() if in_dir else None
     work_path = Path(work_dir).resolve()
+    out_path = Path(out_dir).resolve() if out_dir else None
+    reuse_path = Path(reuse_dir).resolve() if reuse_dir else None
     if model_path is not None and _paths_overlap(model_path, work_path):
         raise ValueError(f'入力モデルディレクトリ ({model_path}) と work_dir ({work_path}) を重複・包含させることはできません')
-    if out_dir and model_path is not None:
-        out_path = Path(out_dir).resolve()
-        if _paths_overlap(model_path, out_path):
-            raise ValueError(f'入力モデルディレクトリ ({model_path}) と out_dir ({out_path}) を重複・包含させることはできません')
+    if out_path is not None and model_path is not None and _paths_overlap(model_path, out_path):
+        raise ValueError(f'入力モデルディレクトリ ({model_path}) と out_dir ({out_path}) を重複・包含させることはできません')
+    if reuse_path is not None:
+        if _paths_overlap(reuse_path, work_path):
+            raise ValueError(f'再利用元ディレクトリ ({reuse_path}) と work_dir ({work_path}) を重複・包含させることはできません')
+        if out_path is not None and _paths_overlap(reuse_path, out_path):
+            raise ValueError(f'再利用元ディレクトリ ({reuse_path}) と out_dir ({out_path}) を重複・包含させることはできません')
+        if model_path is not None and _paths_overlap(reuse_path, model_path):
+            raise ValueError(f'再利用元ディレクトリ ({reuse_path}) と入力モデルディレクトリ ({model_path}) を重複・包含させることはできません')
     for sub in ('ckpt', 'ckpt_old', 'ckpt_new', 'qtensors'):
         raw_sub = work_path / sub
         if raw_sub.is_symlink():
@@ -233,8 +240,12 @@ def validate_conversion_dirs(in_dir, work_dir, out_dir=None):
         resolved_sub = raw_sub.resolve()
         if resolved_sub == work_path or not resolved_sub.is_relative_to(work_path):
             raise ValueError(f'作業サブディレクトリ {raw_sub} が work_dir ({work_path}) の外 ({resolved_sub}) を指しています')
+        if out_path is not None and out_path.is_relative_to(resolved_sub):
+            raise ValueError(f'out_dir ({out_path}) を作業サブディレクトリ {resolved_sub} に配置できません')
         if model_path is not None and _paths_overlap(model_path, resolved_sub):
             raise ValueError(f'入力モデルディレクトリ ({model_path}) と work_dir/{sub} ({resolved_sub}) を重複・包含させることはできません')
+        if reuse_path is not None and _paths_overlap(reuse_path, resolved_sub):
+            raise ValueError(f'再利用元ディレクトリ ({reuse_path}) と work_dir/{sub} ({resolved_sub}) を重複・包含させることはできません')
 
 
 def safe_rmtree(target, model_dir=None, work_dir=None):

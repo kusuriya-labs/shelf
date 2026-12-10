@@ -110,7 +110,8 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
     # Write model tensors
     map_dict = {}
     remaining = {}
-    if args.get("low_disk") and not args.get("model_stc"):
+    keep_for_resume = args.get("reuse_exl3") and not args.get("no_checkpoint")
+    if args.get("low_disk") and not args.get("model_stc") and not keep_for_resume:
         for key, filename in qtensors_stc.tensor_file_map.items():
             remaining.setdefault(filename, set()).add(key)
     total_size = 0
@@ -289,6 +290,6 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
 
     # Add extra metadata to quant_config
     print(f" -- Creating quantization_config.json")
-    create_quantization_config_json(out_dir)
+    create_quantization_config_json(out_dir, [side for side in (mtp_model, vision_model) if side])
 
     print(f" -- Finished compiling model to {out_dir}")

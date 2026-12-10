@@ -944,7 +944,7 @@ if(SHELF_BUILD_OPTIONAL_TESTS)
         MODULES ${torch_io} tokenizers ARGS -m "not gpu")
     shelf_optional_python(test_exl3_hunyuan_v1_dense_gpu unit/test_exl3_hunyuan_v1_dense GPU PYTEST
         MODULES ${torch_io} tokenizers transformers exllamav3_ext ARGS -m gpu)
-    shelf_optional_python(test_exl3_quantizer_rates unit/test_exl3_quantizer_rates ARGS ExpertAllocationTest)
+    shelf_optional_python(test_exl3_quantizer_rates unit/test_exl3_quantizer_rates ARGS ExpertAllocationTest TargetRoleClassificationTest)
     shelf_optional_python(test_exl3_quantizer_rates_gpu unit/test_exl3_quantizer_rates GPU
         MODULES ${exl3_python} exllamav3_ext ARGS TileRoundtripTest)
     shelf_optional_python(test_exl3_inkling2_cli unit/test_exl3_inkling2_cli MODULES ${exl3_python})

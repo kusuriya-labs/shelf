@@ -404,6 +404,7 @@ class LowDiskTest(unittest.TestCase):
                 (ckpt_old, work, out),
                 (root, work, out),
                 (ckpt_old, root / 'other_work', ckpt_old),
+                (root / 'model', work, work / 'qtensors' / 'output'),
             ):
                 with self.assertRaises(ValueError):
                     low_disk.validate_conversion_dirs(bad_model, bad_work, bad_out)

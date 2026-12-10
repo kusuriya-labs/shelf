@@ -57,6 +57,89 @@ def allocate_expert_rates(targets, expert_heat):
             ordered[-1-i][2].target_bpw = base + delta
 
 
+PROJECTION_BPW_NAMES = (
+    "gate",
+    "up",
+    "down",
+    "attn_kvo",
+    "attn_q",
+    "attn",
+    "shared_expert",
+)
+
+_GENERIC_PROJECTION_NAMES = frozenset({"gate", "up", "down"})
+_SHARED_EXPERT_RE = re.compile(r"(?:^|\.)(?:mlp|ffn)\.shared_(?:experts?|mlp)\.[^.]+$")
+_ATTN_CLASS_NAMES = frozenset({"Attention", "SlidingAttention", "MLAttention", "DSV4Attention"})
+_ATTN_Q_TAILS = frozenset({"q_proj", "q_a_proj", "q_b_proj", "wq", "wq_a", "wq_b"})
+_ATTN_KVO_TAILS = frozenset({"k_proj", "v_proj", "o_proj", "kv_a_proj_with_mqa", "kv_b_proj"})
+
+
+def is_indexer_key(key: str) -> bool:
+    path = f".{key}."
+    return any(segment in path for segment in (".indexer.", ".compressed_indexer.", ".index_qk_proj."))
+
+
+def is_gdn_key(key: str) -> bool:
+    return ".linear_attn." in f".{key}."
+
+
+def is_shared_expert_key(key: str) -> bool:
+    return ".experts." not in key and _SHARED_EXPERT_RE.search(key) is not None
+
+
+def is_attention_key(
+    key: str,
+    *,
+    in_attn: bool = False,
+    in_gdn: bool = False,
+    in_indexer: bool = False,
+) -> bool:
+    if in_gdn or in_indexer or is_gdn_key(key) or is_indexer_key(key) or ".experts." in key:
+        return False
+    return in_attn or ".self_attn." in key
+
+
+def is_attention_q_key(
+    key: str,
+    *,
+    in_attn: bool = False,
+    in_gdn: bool = False,
+    in_indexer: bool = False,
+) -> bool:
+    if not is_attention_key(key, in_attn=in_attn, in_gdn=in_gdn, in_indexer=in_indexer):
+        return False
+    return key.rsplit(".", 1)[-1] in _ATTN_Q_TAILS
+
+
+def is_attention_kvo_key(
+    key: str,
+    *,
+    in_attn: bool = False,
+    in_gdn: bool = False,
+    in_indexer: bool = False,
+) -> bool:
+    if not is_attention_key(key, in_attn=in_attn, in_gdn=in_gdn, in_indexer=in_indexer):
+        return False
+    return key.rsplit(".", 1)[-1] in _ATTN_KVO_TAILS
+
+
+def classify_target_roles(
+    key: str,
+    *,
+    in_attn: bool = False,
+    in_gdn: bool = False,
+    in_indexer: bool = False,
+    in_shared: bool = False,
+) -> tuple[bool, bool, bool, bool]:
+    is_attn = is_attention_key(key, in_attn=in_attn, in_gdn=in_gdn, in_indexer=in_indexer)
+    is_attn_q = is_attn and key.rsplit(".", 1)[-1] in _ATTN_Q_TAILS
+    is_attn_kvo = is_attn and key.rsplit(".", 1)[-1] in _ATTN_KVO_TAILS
+    is_shared = (in_shared or is_shared_expert_key(key)) and not (
+        in_gdn or in_indexer or is_gdn_key(key) or is_indexer_key(key) or ".experts." in key
+    )
+    return is_attn, is_attn_q, is_attn_kvo, is_shared
+
+
 def create_q_strategy(
     model: Model,
     mtp_model: Model,
@@ -67,7 +150,9 @@ def create_q_strategy(
     hq: bool,
     vision_model: Model = None,
     vision_bpw: int = None,
-    projection_bpw=None, expert_heat=None,
+    projection_bpw=None,
+    expert_heat=None,
+    min_attn_shared_5bit: bool = True,
 ) -> (dict, float):
     """
     Build the per-module quantization bitrate strategy for a converted model.
@@ -88,15 +173,34 @@ def create_q_strategy(
     targets = {}
     aux_targets = {}
     target_groups = {}
+    target_roles = {}
+    aux_is_mtp = {}
 
-    # Collect and initialize targets
-    def _add(module: Module, priority: int, fixed_bpw: int = None):
+    def _add(
+        module: Module,
+        priority: int,
+        fixed_bpw: int = None,
+        in_attn: bool = False,
+        in_gdn: bool = False,
+        in_indexer: bool = False,
+        in_shared: bool = False,
+    ):
         priority = max(priority, module.q_priority)
         nonlocal sum_numel, sum_bits, targets, aux_targets
+        mro_names = {c.__name__ for c in type(module).__mro__}
+        cur_gdn = in_gdn or "GatedDeltaNet" in mro_names
+        cur_indexer = in_indexer or "QSAIndexer" in mro_names
+        cur_attn = (in_attn or bool(mro_names & _ATTN_CLASS_NAMES)) and not cur_gdn and not cur_indexer
         if isinstance(module, Linear) and module.qmap is not None:
+            roles = classify_target_roles(
+                module.key,
+                in_attn=cur_attn,
+                in_gdn=cur_gdn,
+                in_indexer=cur_indexer,
+                in_shared=in_shared,
+            )
+            target_roles[module.key] = roles
             if fixed_bpw is not None:
-                # Uncalibrated side model (vision tower): every eligible Linear gets the same
-                # fixed bitrate outside the main budget
                 numel = module.weights_numel()
                 aux_targets[module.key] = QTarget(
                     numel = numel,
@@ -104,6 +208,7 @@ def create_q_strategy(
                     min_bpw = fixed_bpw,
                     priority = priority
                 )
+                aux_is_mtp[module.key] = False
 
             elif module.qbits_key == "bits":
                 numel = module.weights_numel()
@@ -128,22 +233,31 @@ def create_q_strategy(
                     min_bpw = head_bpw,
                     priority = priority
                 )
+                aux_is_mtp[module.key] = False
 
             elif module.qbits_key == "mtp_bits":
                 numel = module.weights_numel()
                 aux_targets[module.key] = QTarget(
                     numel = numel,
                     target_bpw = mtp_bpw,
-                    # --hq promotes the same select layers (attention, shared experts) inside
-                    # the MTP head as in the trunk; 16 = store unquantized, never promoted
                     min_bpw = min(mtp_bpw + module.select_hq_bits, 8) if mtp_bpw <= 8 else mtp_bpw,
                     priority = priority
                 )
+                aux_is_mtp[module.key] = True
 
             else:
                 raise ValueError("Logic error in create_q_strategy")
+        shared_child = getattr(module, "shared_experts", None)
         for sm in module.modules:
-            _add(sm, priority, fixed_bpw)
+            _add(
+                sm,
+                priority,
+                fixed_bpw,
+                in_attn=cur_attn,
+                in_gdn=cur_gdn,
+                in_indexer=cur_indexer,
+                in_shared=in_shared or (shared_child is not None and sm is shared_child),
+            )
 
     modules = model.modules
     if mtp_model:
@@ -188,19 +302,54 @@ def create_q_strategy(
         if not updates:
             break
 
-    projection_bpw = projection_bpw or {}
+    projection_bpw = {} if projection_bpw is None else projection_bpw
+    if not isinstance(projection_bpw, dict) or any(
+        name not in PROJECTION_BPW_NAMES or type(rate) not in (int, float)
+        or rate not in (1, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8)
+        for name, rate in projection_bpw.items()
+    ):
+        raise ValueError("射影レートの指定が不正です")
     matched = set()
+    explicit_protected = set()
     for key, target in targets.items():
+        is_attn, is_attn_q, is_attn_kvo, is_shared = target_roles[key]
         projection = key.rsplit(".", 1)[-1].removesuffix("_proj")
-        if "attn_kvo" in projection_bpw and key.endswith((".self_attn.k_proj", ".self_attn.v_proj", ".self_attn.o_proj")):
-            projection = "attn_kvo"
-        if projection in projection_bpw:
+        if projection in _GENERIC_PROJECTION_NAMES and projection in projection_bpw:
             target.target_bpw = projection_bpw[projection]
             matched.add(projection)
+        if is_shared and "shared_expert" in projection_bpw:
+            target.target_bpw = projection_bpw["shared_expert"]
+            matched.add("shared_expert")
+            explicit_protected.add(key)
+        if is_attn and "attn" in projection_bpw:
+            target.target_bpw = projection_bpw["attn"]
+            matched.add("attn")
+            explicit_protected.add(key)
+        if is_attn_q and "attn_q" in projection_bpw:
+            target.target_bpw = projection_bpw["attn_q"]
+            matched.add("attn_q")
+            explicit_protected.add(key)
+        if is_attn_kvo and "attn_kvo" in projection_bpw:
+            target.target_bpw = projection_bpw["attn_kvo"]
+            matched.add("attn_kvo")
+            explicit_protected.add(key)
     if matched != set(projection_bpw):
         raise ValueError(f"対象のない射影: {sorted(set(projection_bpw)-matched)}")
     if expert_heat is not None:
         allocate_expert_rates(targets, expert_heat)
+    if min_attn_shared_5bit:
+        for key, target in targets.items():
+            if key in explicit_protected:
+                continue
+            is_attn, _, _, is_shared = target_roles[key]
+            if (is_attn or is_shared) and target.target_bpw < 5:
+                target.target_bpw = 5
+        for key, target in aux_targets.items():
+            if not aux_is_mtp.get(key, False):
+                continue
+            is_attn, _, _, is_shared = target_roles[key]
+            if (is_attn or is_shared) and target.target_bpw <= 8 and target.target_bpw < 5:
+                target.target_bpw = 5
 
     # Apply constraint from --hq:
     final_bits = 0

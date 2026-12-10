@@ -92,12 +92,12 @@ def _has_exl3_declaration(model_dir: Path) -> bool:
     return False
 
 
-def _validate_conversion_dirs(model_dir, work_dir, out_dir):
+def _validate_conversion_dirs(model_dir, work_dir, out_dir, reuse_dir=None):
     import importlib.util
     spec = importlib.util.spec_from_file_location('exl3_low_disk_check', EXT / 'exllamav3/conversion/low_disk.py')
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    mod.validate_conversion_dirs(model_dir, work_dir, out_dir)
+    mod.validate_conversion_dirs(model_dir, work_dir, out_dir, reuse_dir=reuse_dir)
 
 
 def _should_auto_quantize_qwen4_hc(model_dir: Path) -> bool:
@@ -127,9 +127,20 @@ def _should_auto_quantize_qwen4_hc(model_dir: Path) -> bool:
     return _pick('num_hidden_layers') == 40 and _pick('hc_lowrank') == 256
 
 
+PROJECTION_BPW_NAMES = ('gate', 'up', 'down', 'attn_kvo', 'attn_q', 'attn', 'shared_expert')
+
+
 def convert(args):
     import torch
-    _validate_conversion_dirs(args.model, args.work, args.output)
+    raw_reuse = getattr(args, 'reuse_exl3', None)
+    reuse_exl3 = raw_reuse if isinstance(raw_reuse, (str, os.PathLike)) else None
+    no_min_attn_shared_5bit = getattr(args, 'no_min_attn_shared_5bit', False) is True
+    _validate_conversion_dirs(args.model, args.work, args.output, reuse_dir=reuse_exl3)
+    if reuse_exl3 is not None:
+        if not Path(reuse_exl3).is_dir():
+            raise ValueError(f'--reuse-exl3 ディレクトリが存在しません: {reuse_exl3}')
+        if args.adapter:
+            raise ValueError('--reuse-exl3 と --adapter は同時指定できません')
     backend = resolve_backend(_effective_backend(args.backend))
     devices, ratios = resolve_devices(getattr(args, "devices", "0"), getattr(args, "device_ratios", None),
                                      torch.cuda.device_count())
@@ -148,11 +159,15 @@ def convert(args):
     for rule in args.projection_bpw:
         name, value = rule.split("=", 1)
         rate = float(value)
-        if name not in ("gate", "up", "down", "attn_kvo") or name in projections or rate not in (1, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8):
+        if name not in PROJECTION_BPW_NAMES or name in projections or rate not in (1, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8):
             raise ValueError(f"射影レートの指定が不正です: {rule}")
         projections[name] = rate
     if projections:
         cmd.extend(["--projection-bpw", json.dumps(projections)])
+    if no_min_attn_shared_5bit:
+        cmd.append("--no-min-attn-shared-5bit")
+    if reuse_exl3 is not None:
+        cmd.extend(["--reuse-exl3", str(reuse_exl3)])
     if args.heat_alloc:
         cmd.append("--heat-alloc")
     if args.expert_heat:
@@ -215,6 +230,8 @@ def convert(args):
               'hc_quant_arg': hc_quant,
               'hc_quant_min_layer': hc_quant_min_layer,
               'sigma_reg': sigma_reg, 'projection_bpw': projections, 'rowblk_mixed': args.rowblk_mixed,
+              'min_attn_shared_5bit': not no_min_attn_shared_5bit,
+              'reuse_exl3': str(Path(reuse_exl3).resolve()) if reuse_exl3 is not None else None,
               'heat_alloc': args.heat_alloc, 'expert_heat': str(args.expert_heat) if args.expert_heat else None,
               'ngram_model_family': args.ngram_model_family, 'threads': args.threads,
               'seed': args.seed, 'low_disk': args.low_disk, 'hf_repo': args.hf_repo,
@@ -296,7 +313,11 @@ def main():
     c.add_argument('--hc-quant-min-layer', type=int, default=20,
                    help='int8_w32 化する Qwen4 HyperConnection の最小層番号 (既定: 20)')
     c.add_argument('--projection-bpw', metavar='射影=bpw', action='append', default=[],
-                   help='gate、up、down、主幹 self_attn の attn_kvo のレートを個別に指定。繰り返し指定できます')
+                   help='gate、up、down、shared_expert、主幹 self_attn の attn / attn_q / attn_kvo のレートを個別に指定。繰り返し指定できます')
+    c.add_argument('--no-min-attn-shared-5bit', action='store_true',
+                   help='既定の self_attn（indexer 除く）および shared_expert の 5-bit 最低保護を無効化')
+    c.add_argument('--reuse-exl3', type=Path, default=None,
+                   help='同じ元モデル・out_scales の EXL3-INT8 から、ビット幅と格納形式が一致する線形重みを再利用')
     c.add_argument('--rowblk-mixed', action='store_true', help='128 出力行ごとに再構成誤差でビットを配分')
     heat = c.add_mutually_exclusive_group()
     heat.add_argument('--heat-alloc', action='store_true', help='校正コーパスのルーティング回数で expert に配分')

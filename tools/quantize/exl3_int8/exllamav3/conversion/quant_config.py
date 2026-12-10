@@ -1,6 +1,5 @@
 from ..model import Config, Model
 import os, json
-import torch
 
 def update_config(
     config_dict: dict
@@ -13,40 +12,42 @@ def update_config(
 
 
 def create_quantization_config_json(
-    model_dir: str
+    model_dir: str, side_models=()
 ):
     # Create model instance without loading
     config = Config.from_directory(model_dir)
     model = Model.from_config(config)
 
-    # Create tensor map
+    keys = dict.fromkeys(module.key for module in model if not module.modules)
+    for side in side_models:
+        keys.update(dict.fromkeys(m.key for block in side.modules for m in block if not m.modules))
+    linear_keys = {
+        name.removesuffix(".trellis") for name in config.stc.tensor_file_map
+        if name.endswith(".trellis") and config.stc.has_tensor_group(
+            name.removesuffix(".trellis"), [["su", "suh"], ["sv", "svh"]]
+        )
+    }
+    keys.update(dict.fromkeys(sorted(linear_keys)))
     storage_dict = {}
-    for module in model:
-        # Only list leaf nodes
-        if len(module.modules) > 0:
-            continue
-
-        module_dict = {}
-        stored_tensors = config.stc.list_tensors(module.key, only_serializable = True)
-        module_dict["stored_tensors"] = stored_tensors
-
-        qformat = module.quant_format_id()
-        if qformat == "exl3":
-            shape = stored_tensors[f"{module.key}.trellis"]["shape"]
-
-            mul1 = config.stc.get_tensor(f"{module.key}.mul1", optional = True, no_defer = True)
-            mul1_mult = mul1.view(torch.uint32).item() if mul1 is not None else 0
-            mcg = config.stc.get_tensor(f"{module.key}.mcg", optional = True, no_defer = True)
-            mcg_mult = mcg.view(torch.uint32).item() if mcg is not None else 0
-
-            module_dict["quant_format"] = "exl3"
-            module_dict["bits_per_weight"] = shape[-1] // 16
-            if mul1_mult:
-                module_dict["mul1_multiplier"] = mul1_mult
-            if mcg_mult:
-                module_dict["mcg_multiplier"] = mcg_mult
-
-        storage_dict[module.key] = module_dict
+    for key in keys:
+        stored = config.stc.list_tensors(key, only_serializable=True)
+        entry = {"stored_tensors": stored}
+        if key in linear_keys:
+            trellis = stored[f"{key}.trellis"]
+            shape = trellis["shape"]
+            entry["quant_format"] = "exl3"
+            if len(shape) == 3:
+                entry["bits_per_weight"] = shape[-1] / 16
+            else:
+                k = stored[f"{key}.suh"]["shape"][0]
+                n = stored[f"{key}.svh"]["shape"][0]
+                entry["bits_per_weight"] = trellis["n_bytes"] * 8 / (k * n)
+            for suffix in ("mul1", "mcg"):
+                if f"{key}.{suffix}" in stored:
+                    mult = config.stc.get_tensor(f"{key}.{suffix}", no_defer=True)
+                    entry[f"{suffix}_multiplier"] = int(mult.item()) & 0xffffffff
+        storage_dict[key] = entry
+    config.stc.close()
 
     # Grab quantization_config from config.json
     with open(os.path.join(model_dir, "config.json"), "r") as f:

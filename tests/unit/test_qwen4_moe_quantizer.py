@@ -546,6 +546,7 @@ class Qwen4MoeQuantizerTest(unittest.TestCase):
             parsed = convert.parser.parse_args(["-w", str(work_dir), "--resume", "--devices", "0"])
             in_args, _, ok, err = convert.prepare(parsed)
             self.assertTrue(ok, err)
+            self.assertFalse(in_args["min_attn_shared_5bit"])
             self.assertEqual(in_args["devices"], "0")
             self.assertEqual(in_args["device_ratios"], "")
 
@@ -771,6 +772,729 @@ class Qwen4MoeQuantizerTest(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 nq.automatic_specs(root, src_mismatch, 'qwen4exp')
+
+    def test_default_min_5bit_protection_and_selectors_across_architectures(self):
+        from exllamav3.conversion.allocation import create_q_strategy, create_q_strategy_from_recipe
+        from exllamav3.modules import GatedDeltaNet, Linear, Module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _minimal_qwen4_moe_config()
+            (root / 'config.json').write_text(json.dumps(cfg))
+            _write_preprocessor_config(root)
+            _write_compat_tokenizer(root)
+            save_file(
+                {'model.language_model.embed_tokens.weight': torch.zeros((4, 2048), dtype=torch.bfloat16)},
+                str(root / 'model.safetensors'),
+            )
+            config = self.Config.from_directory(str(root))
+            model = self.Model.from_config(config, component='text')
+            mtp_model = self.Model.from_config(config, component='mtp')
+            vis_model = self.Model.from_config(config, component='vision')
+
+            strat, _ = create_q_strategy(model, mtp_model, config, 4, 6, 4, False, vis_model, 6)
+            for p in ('q_proj', 'k_proj', 'v_proj', 'o_proj'):
+                self.assertEqual(strat[f'model.language_model.layers.3.self_attn.{p}'], 5)
+                self.assertEqual(strat[f'mtp.layers.0.self_attn.{p}'], 5)
+            self.assertEqual(strat['model.language_model.layers.3.self_attn.indexer.index_qk_proj'], 4)
+            self.assertEqual(strat['mtp.layers.0.self_attn.indexer.index_qk_proj'], 4)
+            for lidx in range(3):
+                for p in ('in_proj_qkv', 'in_proj_z', 'out_proj'):
+                    self.assertEqual(strat[f'model.language_model.layers.{lidx}.linear_attn.{p}'], 4)
+            for lidx in range(4):
+                for p in ('gate_proj', 'up_proj', 'down_proj'):
+                    self.assertEqual(strat[f'model.language_model.layers.{lidx}.mlp.shared_expert.{p}'], 5)
+                    self.assertEqual(strat[f'model.language_model.layers.{lidx}.mlp.experts.0.{p}'], 4)
+            for p in ('gate_proj', 'up_proj', 'down_proj'):
+                self.assertEqual(strat[f'mtp.layers.0.mlp.shared_expert.{p}'], 5)
+                self.assertEqual(strat[f'mtp.layers.0.mlp.experts.0.{p}'], 4)
+            self.assertEqual(strat['lm_head'], 6)
+            self.assertTrue(all(strat[k] == 6 for k in strat if k.startswith('model.visual.')))
+
+            kvo6, _ = create_q_strategy(
+                model, mtp_model, config, 4, 6, 4, False, vis_model, 6,
+                projection_bpw={'attn_kvo': 6},
+            )
+            self.assertEqual(kvo6['model.language_model.layers.3.self_attn.q_proj'], 5)
+            for p in ('k_proj', 'v_proj', 'o_proj'):
+                self.assertEqual(kvo6[f'model.language_model.layers.3.self_attn.{p}'], 6)
+            self.assertEqual(kvo6['model.language_model.layers.3.self_attn.indexer.index_qk_proj'], 4)
+            self.assertEqual(kvo6['model.language_model.layers.0.mlp.shared_expert.gate_proj'], 5)
+
+            explicit_low, _ = create_q_strategy(
+                model, mtp_model, config, 4, 6, 4, False, vis_model, 6,
+                projection_bpw={'shared_expert': 4, 'attn_q': 4, 'attn_kvo': 6},
+            )
+            self.assertEqual(explicit_low['model.language_model.layers.3.self_attn.q_proj'], 4)
+            self.assertEqual(explicit_low['model.language_model.layers.3.self_attn.k_proj'], 6)
+            self.assertEqual(explicit_low['model.language_model.layers.0.mlp.shared_expert.gate_proj'], 4)
+
+            prec, _ = create_q_strategy(
+                model, mtp_model, config, 3.5, 6, 4, False, vis_model, 6,
+                projection_bpw={'gate': 3, 'up': 3, 'down': 4.5, 'attn': 5, 'attn_kvo': 6},
+            )
+            self.assertEqual(prec['model.language_model.layers.0.mlp.experts.0.gate_proj'], 3)
+            self.assertEqual(prec['model.language_model.layers.0.mlp.experts.0.up_proj'], 3)
+            self.assertEqual(prec['model.language_model.layers.0.mlp.experts.0.down_proj'], 4.5)
+            self.assertEqual(prec['model.language_model.layers.0.mlp.shared_expert.gate_proj'], 5)
+            self.assertEqual(prec['model.language_model.layers.0.mlp.shared_expert.down_proj'], 5)
+            self.assertEqual(prec['model.language_model.layers.3.self_attn.q_proj'], 5)
+            self.assertEqual(prec['model.language_model.layers.3.self_attn.k_proj'], 6)
+
+            with self.assertRaisesRegex(ValueError, '射影レート'):
+                create_q_strategy(model, mtp_model, config, 4, 6, 4, False, projection_bpw={'attn': 4.05})
+            for bpw in (3.05, 4.05):
+                budgeted = [m for m in model if getattr(m, "qbits_key", None) == "bits" and m.qmap]
+                for protect in (False, True):
+                    allocation, final = create_q_strategy(
+                        model, mtp_model, config, bpw, 6, 4, False, vis_model, 6,
+                        min_attn_shared_5bit=protect,
+                    )
+                    expected = sum(allocation[m.key] * m.weights_numel() for m in budgeted)
+                    self.assertAlmostEqual(final, expected / sum(m.weights_numel() for m in budgeted))
+
+            high6, _ = create_q_strategy(model, mtp_model, config, 6, 6, 6, False, vis_model, 6)
+            self.assertTrue(all(v == 6 for v in high6.values()))
+
+            mtp16, _ = create_q_strategy(model, mtp_model, config, 4, 6, 16, False, vis_model, 6)
+            self.assertEqual(mtp16['mtp.layers.0.self_attn.q_proj'], 16)
+            self.assertEqual(mtp16['mtp.layers.0.mlp.shared_expert.gate_proj'], 16)
+
+            opt_out, _ = create_q_strategy(
+                model, mtp_model, config, 4, 6, 4, False, vis_model, 6,
+                min_attn_shared_5bit=False,
+            )
+            self.assertEqual(opt_out['model.language_model.layers.3.self_attn.q_proj'], 4)
+            self.assertEqual(opt_out['model.language_model.layers.0.mlp.shared_expert.gate_proj'], 4)
+            self.assertEqual(opt_out['mtp.layers.0.self_attn.q_proj'], 4)
+            self.assertEqual(opt_out['mtp.layers.0.mlp.shared_expert.gate_proj'], 4)
+
+            recipe_map = {k: 4 for k in opt_out if not k.startswith(('lm_head', 'mtp.', 'model.visual.'))}
+            recipe_strat, _ = create_q_strategy_from_recipe(
+                model, mtp_model, config, recipe_map, 6, 4, vis_model, 6,
+            )
+            self.assertEqual(recipe_strat['model.language_model.layers.3.self_attn.q_proj'], 4)
+            self.assertEqual(recipe_strat['model.language_model.layers.0.mlp.shared_expert.gate_proj'], 4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hy_cfg = {
+                'architectures': ['HYV3ForCausalLM'],
+                'model_type': 'hy_v3',
+                'vocab_size': 1024,
+                'hidden_size': 256,
+                'intermediate_size': 512,
+                'moe_intermediate_size': 256,
+                'num_hidden_layers': 2,
+                'num_attention_heads': 4,
+                'num_key_value_heads': 2,
+                'head_dim': 64,
+                'num_experts': 4,
+                'num_experts_per_tok': 2,
+                'num_shared_experts': 1,
+                'first_k_dense_replace': 1,
+                'num_nextn_predict_layers': 1,
+                'rms_norm_eps': 1e-6,
+                'tie_word_embeddings': False,
+            }
+            (root / 'config.json').write_text(json.dumps(hy_cfg))
+            save_file({'model.embed_tokens.weight': torch.zeros((4, 256), dtype=torch.bfloat16)}, str(root / 'model.safetensors'))
+            config = self.Config.from_directory(str(root))
+            model = self.Model.from_config(config, component='text')
+            mtp_model = self.Model.from_config(config, component='mtp')
+            strat, _ = create_q_strategy(model, mtp_model, config, 3.5, 6, 4, False)
+            self.assertEqual(strat['model.layers.0.self_attn.q_proj'], 5)
+            self.assertEqual(strat['model.layers.0.mlp.gate_proj'], 3.5)
+            self.assertEqual(strat['model.layers.1.self_attn.o_proj'], 5)
+            self.assertEqual(strat['model.layers.1.mlp.shared_mlp.gate_proj'], 5)
+            self.assertEqual(strat['model.layers.1.mlp.shared_mlp.down_proj'], 5)
+            self.assertEqual(strat['model.layers.1.mlp.experts.0.gate_proj'], 3.5)
+            self.assertEqual(strat['model.layers.2.self_attn.q_proj'], 5)
+            self.assertEqual(strat['model.layers.2.mlp.shared_mlp.up_proj'], 5)
+            self.assertEqual(strat['model.layers.2.mlp.experts.0.up_proj'], 4)
+            self.assertEqual(strat['model.layers.2.eh_proj'], 4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            q35_cfg = {
+                'architectures': ['Qwen3_5MoeForCausalLM'],
+                'model_type': 'qwen3_5_moe',
+                'vocab_size': 1024,
+                'hidden_size': 256,
+                'num_hidden_layers': 4,
+                'full_attention_interval': 4,
+                'num_attention_heads': 4,
+                'num_key_value_heads': 2,
+                'head_dim': 64,
+                'linear_num_key_heads': 2,
+                'linear_num_value_heads': 4,
+                'linear_key_head_dim': 64,
+                'linear_value_head_dim': 64,
+                'linear_conv_kernel_dim': 4,
+                'moe_intermediate_size': 256,
+                'shared_expert_intermediate_size': 256,
+                'num_experts': 4,
+                'num_experts_per_tok': 2,
+                'rms_norm_eps': 1e-6,
+                'tie_word_embeddings': False,
+            }
+            (root / 'config.json').write_text(json.dumps(q35_cfg))
+            save_file({'model.language_model.embed_tokens.weight': torch.zeros((4, 256), dtype=torch.bfloat16)}, str(root / 'model.safetensors'))
+            config = self.Config.from_directory(str(root))
+            model = self.Model.from_config(config, component='text')
+            strat, _ = create_q_strategy(model, None, config, 3.05, 6, 4, False)
+            self.assertGreaterEqual(strat['model.language_model.layers.3.self_attn.q_proj'], 5)
+            self.assertGreaterEqual(strat['model.language_model.layers.0.mlp.shared_expert.gate_proj'], 5)
+            self.assertLess(strat['model.language_model.layers.1.linear_attn.out_proj'], 5)
+            self.assertEqual(strat['model.language_model.layers.1.mlp.experts.0.gate_proj'], 3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            qn_cfg = {
+                'architectures': ['Qwen3NextForCausalLM'],
+                'model_type': 'qwen3_next',
+                'vocab_size': 1024,
+                'hidden_size': 256,
+                'num_hidden_layers': 4,
+                'full_attention_interval': 4,
+                'num_attention_heads': 4,
+                'num_key_value_heads': 2,
+                'head_dim': 64,
+                'linear_num_key_heads': 2,
+                'linear_num_value_heads': 4,
+                'linear_key_head_dim': 64,
+                'linear_value_head_dim': 64,
+                'linear_conv_kernel_dim': 4,
+                'moe_intermediate_size': 256,
+                'shared_expert_intermediate_size': 256,
+                'num_experts': 4,
+                'num_experts_per_tok': 2,
+                'rms_norm_eps': 1e-6,
+                'tie_word_embeddings': False,
+                'use_sliding_window': False,
+            }
+            (root / 'config.json').write_text(json.dumps(qn_cfg))
+            save_file({'model.embed_tokens.weight': torch.zeros((4, 256), dtype=torch.bfloat16)}, str(root / 'model.safetensors'))
+            config = self.Config.from_directory(str(root))
+            model = self.Model.from_config(config, component='text')
+            strat, _ = create_q_strategy(model, None, config, 4, 6, 4, False)
+            for p in ('q_proj', 'k_proj', 'v_proj', 'o_proj'):
+                self.assertEqual(strat[f'model.layers.3.self_attn.{p}'], 5)
+            for p in ('gate_proj', 'up_proj', 'down_proj'):
+                self.assertEqual(strat[f'model.layers.0.mlp.shared_expert.{p}'], 5)
+                self.assertEqual(strat[f'model.layers.0.mlp.experts.0.{p}'], 4)
+            self.assertEqual(strat['model.layers.0.linear_attn.out_proj'], 4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exp_cfg = _minimal_qwen4_moe_config()
+            exp_cfg['architectures'] = ['Qwen4ExpForConditionalGeneration']
+            exp_cfg['model_type'] = 'qwen4_exp'
+            exp_cfg['text_config']['model_type'] = 'qwen4_exp_text'
+            (root / 'config.json').write_text(json.dumps(exp_cfg))
+            _write_preprocessor_config(root)
+            save_file({'model.language_model.embed_tokens.weight': torch.zeros((4, 2048), dtype=torch.bfloat16)}, str(root / 'model.safetensors'))
+            config = self.Config.from_directory(str(root))
+            model = self.Model.from_config(config, component='text')
+            mtp_model = self.Model.from_config(config, component='mtp')
+            for target_bpw in (4.0, 3.05):
+                strat_off, _ = create_q_strategy(
+                    model, mtp_model, config, target_bpw, 6, 4, False,
+                    min_attn_shared_5bit=False,
+                )
+                strat, _ = create_q_strategy(model, mtp_model, config, target_bpw, 6, 4, False)
+                for p in ('q_proj', 'k_proj', 'v_proj', 'o_proj'):
+                    self.assertEqual(
+                        strat[f'model.language_model.layers.3.self_attn.{p}'],
+                        max(strat_off[f'model.language_model.layers.3.self_attn.{p}'], 5),
+                    )
+                    self.assertEqual(strat[f'mtp.layers.0.self_attn.{p}'], 5)
+                self.assertEqual(
+                    strat['model.language_model.layers.3.self_attn.indexer.index_qk_proj'],
+                    strat_off['model.language_model.layers.3.self_attn.indexer.index_qk_proj'],
+                )
+                self.assertEqual(strat['mtp.layers.0.self_attn.indexer.index_qk_proj'], 4)
+                for p in ('gate_proj', 'up_proj', 'down_proj'):
+                    self.assertEqual(
+                        strat[f'model.language_model.layers.0.mlp.shared_expert.{p}'],
+                        max(strat_off[f'model.language_model.layers.0.mlp.shared_expert.{p}'], 5),
+                    )
+                    self.assertEqual(strat[f'mtp.layers.0.mlp.shared_expert.{p}'], 5)
+                    self.assertEqual(
+                        strat[f'model.language_model.layers.0.mlp.experts.0.{p}'],
+                        strat_off[f'model.language_model.layers.0.mlp.experts.0.{p}'],
+                    )
+                for lidx in range(3):
+                    for p in ('in_proj_qkv', 'in_proj_z', 'out_proj'):
+                        k = f'model.language_model.layers.{lidx}.linear_attn.{p}'
+                        self.assertEqual(strat[k], strat_off[k])
+
+        hy4_linears = [
+            Linear(None, 'model.layers.1.self_attn.q_a_proj', 128, 128, qmap='block.attn'),
+            Linear(None, 'model.layers.1.self_attn.q_b_proj', 128, 128, qmap='block.attn'),
+            Linear(None, 'model.layers.1.self_attn.kv_a_proj_with_mqa', 128, 128, qmap='block.attn'),
+            Linear(None, 'model.layers.1.self_attn.kv_b_proj', 128, 128, qmap='block.attn'),
+            Linear(None, 'model.layers.1.self_attn.o_proj', 128, 128, qmap='block.attn'),
+            Linear(None, 'model.layers.1.self_attn.linear_gate', 128, 128, qmap='block.attn'),
+            Linear(None, 'model.layers.1.self_attn.compressed_indexer.token_key_projection', 128, 128, qmap='block.attn'),
+            Linear(None, 'model.layers.1.self_attn.compressed_indexer.query_projection', 128, 128, qmap='block.attn'),
+            Linear(None, 'model.layers.1.mlp.shared_experts.gate_proj', 128, 128, qmap='block.mlp'),
+            Linear(None, 'model.layers.1.mlp.shared_experts.up_proj', 128, 128, qmap='block.mlp'),
+            Linear(None, 'model.layers.1.mlp.shared_experts.down_proj', 128, 128, qmap='block.mlp'),
+            Linear(None, 'model.layers.1.mlp.routed_expert_down_proj', 128, 128, qmap='block.mlp'),
+            Linear(None, 'model.layers.1.mlp.experts.0.gate_proj', 128, 128, qmap='block.mlp'),
+        ]
+        gdn_container = GatedDeltaNet(
+            None, 'model.layers.0.self_attn', 0, 128, 64, 64, 2, 2, 1e-6, 4,
+            key_qkv='qkv_proj', key_z='z_proj', key_b='b_proj', key_a='a_proj',
+            key_norm='norm', key_o='o_proj', qmap='block.attn',
+        )
+        synth_model = types.SimpleNamespace(modules=hy4_linears + [gdn_container])
+        hy4_strat, _ = create_q_strategy(
+            synth_model, None, None, 3.5, 6, 4, False,
+            projection_bpw={'attn_kvo': 6},
+        )
+        for p in ('q_a_proj', 'q_b_proj', 'linear_gate'):
+            self.assertEqual(hy4_strat[f'model.layers.1.self_attn.{p}'], 5)
+        for p in ('kv_a_proj_with_mqa', 'kv_b_proj', 'o_proj'):
+            self.assertEqual(hy4_strat[f'model.layers.1.self_attn.{p}'], 6)
+        self.assertEqual(hy4_strat['model.layers.1.self_attn.compressed_indexer.token_key_projection'], 3.5)
+        self.assertEqual(hy4_strat['model.layers.1.self_attn.compressed_indexer.query_projection'], 3.5)
+        for p in ('gate_proj', 'up_proj', 'down_proj'):
+            self.assertEqual(hy4_strat[f'model.layers.1.mlp.shared_experts.{p}'], 5)
+        self.assertEqual(hy4_strat['model.layers.1.mlp.routed_expert_down_proj'], 3.5)
+        self.assertEqual(hy4_strat['model.layers.1.mlp.experts.0.gate_proj'], 3.5)
+        self.assertEqual(hy4_strat['model.layers.0.self_attn.o_proj'], 3.5)
+
+    def test_prepare_persists_min_5bit_and_reuse_exl3(self):
+        from exllamav3.conversion import convert_model as convert
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir, work_dir, out_dir, reuse_dir = (
+                root / 'in', root / 'work', root / 'out', root / 'reuse'
+            )
+            for d in (model_dir, work_dir, out_dir, reuse_dir):
+                d.mkdir()
+            parsed = convert.parser.parse_args([
+                '-i', str(model_dir), '-o', str(out_dir), '-w', str(work_dir),
+                '-b', '4.0', '--no-min-attn-shared-5bit', '--reuse-exl3', str(reuse_dir), '--out_scales', 'auto',
+            ])
+            in_args, _, ok, err = convert.prepare(parsed)
+            self.assertTrue(ok, err)
+            self.assertFalse(in_args['min_attn_shared_5bit'])
+            self.assertEqual(in_args['reuse_exl3'], str(reuse_dir))
+
+            resumed_same = convert.parser.parse_args(['-w', str(work_dir), '--resume'])
+            resumed_args, _, ok2, err2 = convert.prepare(resumed_same)
+            self.assertTrue(ok2, err2)
+            self.assertIsNone(resumed_args['apply_out_scales'])
+            for flag, value in (('--reuse-exl3', str(root / 'other')), ('--out_scales', 'never')):
+                (root / 'other').mkdir(exist_ok=True)
+                with self.assertRaisesRegex(ValueError, 'cannot override'):
+                    convert.prepare(convert.parser.parse_args(['-w', str(work_dir), '--resume', flag, value]))
+            self.assertFalse(resumed_args['min_attn_shared_5bit'])
+            self.assertEqual(resumed_args['reuse_exl3'], str(reuse_dir))
+
+            work_default = root / 'work_default'
+            work_default.mkdir()
+            parsed_def = convert.parser.parse_args([
+                '-i', str(model_dir), '-o', str(out_dir), '-w', str(work_default), '-b', '4.0',
+            ])
+            def_args, _, ok3, err3 = convert.prepare(parsed_def)
+            self.assertTrue(ok3, err3)
+            self.assertTrue(def_args['min_attn_shared_5bit'])
+            resumed_flip = convert.parser.parse_args([
+                '-w', str(work_default), '--resume', '--no-min-attn-shared-5bit',
+            ])
+            with self.assertRaisesRegex(ValueError, 'min_attn_shared_5bit'):
+                convert.prepare(resumed_flip)
+
+    def test_reuse_row_block_layout_and_fractional_metadata(self):
+        from exllamav3.conversion.quant_config import create_quantization_config_json
+        from exllamav3.conversion.reuse import MUL24_MULTIPLIER, check_reusable_linear
+        from exllamav3.loader.safetensors import SafetensorsCollection
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'config.json').write_text(json.dumps({'quantization_config': {'quant_method': 'exl3'}}))
+            tables = {}
+            for key, n in (('small', 128), ('wide', 512)):
+                tables.update({
+                    key + '.suh': torch.ones(128, dtype=torch.float16),
+                    key + '.svh': torch.ones(n, dtype=torch.float16),
+                    key + '.mul1': torch.tensor(MUL24_MULTIPLIER, dtype=torch.int32),
+                })
+            tables['small.trellis'] = torch.zeros(8, 8, 56, dtype=torch.int16)
+            rates = torch.tensor([6, 7, 7, 8], dtype=torch.uint8)
+            offsets = torch.tensor([0, 6, 13, 20, 28], dtype=torch.int64) * 256
+            tables.update({'wide.rowblk_rates': rates, 'wide.rowblk_word_offs': offsets,
+                           'wide.trellis': torch.zeros(2 * int(offsets[-1]), dtype=torch.int16)})
+            save_file(tables, str(root / 'model.safetensors'))
+            stc = SafetensorsCollection(tmp, load_method='python')
+            for key, n in (('small', 128), ('wide', 512)):
+                linear = types.SimpleNamespace(key=key, in_features=128, out_features=n)
+                self.assertTrue(check_reusable_linear(linear, 3.5, stc, None, rowblk_mixed=True)[0])
+                self.assertFalse(check_reusable_linear(linear, 4.5, stc, None, rowblk_mixed=True)[0])
+            with mock.patch.object(self.Config, 'from_directory', return_value=types.SimpleNamespace(stc=stc)), \
+                 mock.patch.object(self.Model, 'from_config', return_value=[]):
+                create_quantization_config_json(tmp)
+            storage = json.loads((root / 'quantization_config.json').read_text())['tensor_storage']
+            self.assertEqual([storage[k]['bits_per_weight'] for k in ('small', 'wide')], [3.5, 3.5])
+            tables['wide.rowblk_word_offs'][1] += 1
+            save_file(tables, str(root / 'model.safetensors'))
+            stc = SafetensorsCollection(tmp, load_method='python')
+            self.assertFalse(check_reusable_linear(linear, 3.5, stc, None, rowblk_mixed=True)[0])
+
+    def test_reuse_exl3_checks_and_end_to_end_cpu_conversion(self):
+        from exllamav3.conversion import convert_model as convert
+        from exllamav3.conversion.reuse import (
+            MUL24_MULTIPLIER,
+            check_reusable_linear,
+            plan_exl3_reuse,
+        )
+        from exllamav3.loader.safetensors import SafetensorsCollection
+        from exllamav3.modules import Linear, Module
+        from exllamav3.modules.quant import LinearEXL3
+        with mock.patch.object(sys, 'path', [str(QUANT_ROOT)] + list(sys.path)):
+            import validate_exl3
+
+        def make_exl3_tensors(prefix, in_f, out_f, bpw, seed, mul1=MUL24_MULTIPLIER, with_bias=False):
+            g = torch.Generator().manual_seed(seed)
+            rate_x2 = int(round(bpw * 2))
+            t = {
+                f'{prefix}.trellis': torch.randint(-32768, 32767, (in_f // 16, out_f // 16, 8 * rate_x2), dtype=torch.int16, generator=g),
+                f'{prefix}.suh': torch.randn((in_f,), dtype=torch.float16, generator=g),
+                f'{prefix}.svh': torch.randn((out_f,), dtype=torch.float16, generator=g),
+                f'{prefix}.mul1': torch.tensor(mul1, dtype=torch.int32),
+            }
+            if with_bias:
+                t[f'{prefix}.bias'] = torch.randn((out_f,), dtype=torch.float16, generator=g)
+            return t
+
+        class DummyNorm(Module):
+            def __init__(self, config, key, dim):
+                super().__init__(config, key, None)
+                self.dim = dim
+                self.weight = None
+
+            def load(self, device, **kwargs):
+                self.device = device
+                self.weight = self.config.stc.get_tensor(f'{self.key}.weight', device, allow_bf16=True, no_defer=True)
+
+            def unload(self):
+                self.device = None
+                self.weight = None
+
+            def get_tensors(self):
+                return {f'{self.key}.weight': self.weight} if self.weight is not None else {}
+
+            def optimizer_targets(self):
+                return []
+
+            def forward(self, x, params, out_dtype=None):
+                return x * self.weight.to(x.dtype)
+
+        class DummyBlock(Module):
+            def __init__(self, config, key, norm, linears):
+                super().__init__(config, key, None)
+                self.norm = norm
+                self.linears = linears
+                self.register_submodule(norm)
+                for l in linears:
+                    self.register_submodule(l)
+
+            def optimizer_targets(self):
+                return []
+
+            def forward(self, x, params, out_dtype=None):
+                y = self.norm.forward(x, params)
+                acc = torch.zeros_like(y)
+                for l in self.linears:
+                    acc = acc + l.forward(y, params, out_dtype=y.dtype)
+                return x + acc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            in_dir, reuse_dir, work_dir, out_dir = root / 'in', root / 'reuse', root / 'work', root / 'out'
+            for d in (in_dir, reuse_dir, work_dir, out_dir):
+                d.mkdir()
+            (in_dir / 'config.json').write_text(json.dumps({
+                'architectures': ['DummyForCausalLM'],
+                'model_type': 'dummy',
+                'hidden_size': 128,
+                'vocab_size': 16384,
+            }))
+            dim = 128
+            src_tensors = {
+                'model.layers.0.norm.weight': torch.ones((dim,), dtype=torch.bfloat16),
+                'model.layers.0.mlp.experts.0.gate_proj.weight': torch.eye(dim, dtype=torch.bfloat16) * 0.25,
+                'model.layers.0.mlp.shared_expert.gate_proj.weight': torch.eye(dim, dtype=torch.bfloat16) * 0.5,
+                'model.layers.1.norm.weight': torch.ones((dim,), dtype=torch.bfloat16),
+                'model.layers.1.linear_attn.out_proj.weight': torch.eye(dim, dtype=torch.bfloat16) * 0.1,
+                'lm_head.weight': torch.zeros(16384, dim, dtype=torch.bfloat16),
+                'vision.block.norm.weight': torch.ones(dim, dtype=torch.bfloat16),
+                'vision.block.proj.weight': torch.eye(dim, dtype=torch.bfloat16),
+                'mtp.layers.0.norm.weight': torch.ones((dim,), dtype=torch.bfloat16),
+                'mtp.layers.0.mlp.experts.0.gate_proj.weight': torch.eye(dim, dtype=torch.bfloat16) * 0.25,
+                'mtp.layers.0.mlp.shared_expert.gate_proj.weight': torch.eye(dim, dtype=torch.bfloat16) * 0.5,
+            }
+            save_file(src_tensors, str(in_dir / 'model.safetensors'))
+
+            reuse_tensors = {}
+            reuse_tensors.update(make_exl3_tensors('model.layers.0.mlp.experts.0.gate_proj', dim, dim, 4, 11))
+            reuse_tensors.update(make_exl3_tensors('model.layers.0.mlp.shared_expert.gate_proj', dim, dim, 4, 12))
+            reuse_tensors.update(make_exl3_tensors('model.layers.1.linear_attn.out_proj', dim, dim, 4, 13))
+            reuse_tensors.update(make_exl3_tensors('lm_head', dim, 16384, 6, 14))
+            reuse_tensors.update(make_exl3_tensors('mtp.layers.0.mlp.experts.0.gate_proj', dim, dim, 4, 15))
+            reuse_tensors.update(make_exl3_tensors('mtp.layers.0.mlp.shared_expert.gate_proj', dim, dim, 4, 16))
+            reuse_tensors.update(make_exl3_tensors('vision.block.proj', dim, dim, 6, 17))
+            save_file(reuse_tensors, str(reuse_dir / 'model.safetensors'))
+
+            policy = {'quantization_config': {'out_scales': 'always', 'quant_method': 'exl3'}}
+            (reuse_dir / 'config.json').write_text(json.dumps(policy))
+            src_stc = SafetensorsCollection(str(in_dir), load_method='python')
+            reuse_stc = SafetensorsCollection(str(reuse_dir), load_method='python')
+            cfg = types.SimpleNamespace(
+                stc=src_stc,
+                architecture='DummyForCausalLM',
+                model_classes={},
+                get_tensor_name_fixes=lambda: {},
+            )
+
+            l0_exp = Linear(cfg, 'model.layers.0.mlp.experts.0.gate_proj', dim, dim, qmap='block.mlp')
+            l0_sh = Linear(cfg, 'model.layers.0.mlp.shared_expert.gate_proj', dim, dim, qmap='block.mlp')
+            l1_gdn = Linear(cfg, 'model.layers.1.linear_attn.out_proj', dim, dim, qmap='block.attn')
+            lm_head = Linear(cfg, 'lm_head', dim, 16384, qmap='block', qbits_key='head_bits')
+            mtp_exp = Linear(cfg, 'mtp.layers.0.mlp.experts.0.gate_proj', dim, dim, qmap='block.mlp', qbits_key='mtp_bits')
+            mtp_sh = Linear(cfg, 'mtp.layers.0.mlp.shared_expert.gate_proj', dim, dim, qmap='block.mlp', qbits_key='mtp_bits')
+
+            b0 = DummyBlock(cfg, 'model.layers.0', DummyNorm(cfg, 'model.layers.0.norm', dim), [l0_exp, l0_sh])
+            b1 = DummyBlock(cfg, 'model.layers.1', DummyNorm(cfg, 'model.layers.1.norm', dim), [l1_gdn])
+            mtp_b0 = DummyBlock(cfg, 'mtp.layers.0', DummyNorm(cfg, 'mtp.layers.0.norm', dim), [mtp_exp, mtp_sh])
+            model = types.SimpleNamespace(
+                modules=[b0, b1, lm_head],
+                first_block_idx=0,
+                calibration_all_experts=False,
+                caps={'can_quantize': True, 'can_resume_quant': True},
+            )
+            mtp_model = types.SimpleNamespace(modules=[mtp_b0])
+            vision_proj = Linear(cfg, 'vision.block.proj', dim, dim, qmap='vision')
+            vision_block = DummyBlock(cfg, 'vision.block', DummyNorm(cfg, 'vision.block.norm', dim), [vision_proj])
+            vision_model = types.SimpleNamespace(modules=[vision_block])
+
+            ok_exp, reason_exp = check_reusable_linear(l0_exp, 4, reuse_stc, src_stc)
+            self.assertTrue(ok_exp, reason_exp)
+            ok_sh, reason_sh = check_reusable_linear(l0_sh, 5, reuse_stc, src_stc)
+            self.assertFalse(ok_sh)
+            self.assertEqual(reason_sh, 'bpw_or_shape_mismatch')
+            ok_unq, reason_unq = check_reusable_linear(l0_exp, 16, reuse_stc, src_stc)
+            self.assertFalse(ok_unq)
+            self.assertEqual(reason_unq, 'unquantized_target')
+
+            bias_dir = root / 'bias_reuse'
+            bias_dir.mkdir()
+            save_file(
+                make_exl3_tensors('model.layers.0.mlp.experts.0.gate_proj', dim, dim, 4, 22, with_bias=True),
+                str(bias_dir / 'model.safetensors'),
+            )
+            ok_bias, reason_bias = check_reusable_linear(
+                l0_exp, 4, SafetensorsCollection(str(bias_dir), load_method='python'), src_stc,
+            )
+            self.assertFalse(ok_bias)
+            self.assertEqual(reason_bias, 'bias_mismatch')
+
+            bias_src_dir = root / 'bias_input'
+            bias_src_dir.mkdir()
+            key = l0_exp.key
+            bias_stc = SafetensorsCollection(str(bias_dir), load_method='python')
+            bias = bias_stc.get_tensor(key + '.bias', 'cpu', no_defer=True)
+            for source_bias, expected in ((bias, True), (bias + 1, False)):
+                save_file({key + '.bias': source_bias}, str(bias_src_dir / 'model.safetensors'))
+                src = SafetensorsCollection(str(bias_src_dir), load_method='python')
+                self.assertEqual(check_reusable_linear(l0_exp, 4, bias_stc, src)[0], expected)
+                src.close()
+
+            su_dir = root / 'su_reuse'
+            su_dir.mkdir()
+            (su_dir / 'config.json').write_text(json.dumps(policy))
+            su_tensors = {}
+            su_tensors.update(make_exl3_tensors('model.layers.0.mlp.experts.0.gate_proj', dim, dim, 4, 31))
+            su_tensors.update(make_exl3_tensors('model.layers.0.mlp.experts.0.up_proj', dim, dim, 4, 32))
+            save_file(su_tensors, str(su_dir / 'model.safetensors'))
+            l0_up = Linear(cfg, 'model.layers.0.mlp.experts.0.up_proj', dim, dim, qmap='block.mlp')
+            su_block = DummyBlock(cfg, 'model.layers.0', DummyNorm(cfg, 'model.layers.0.norm', dim), [l0_exp, l0_up])
+            su_model = types.SimpleNamespace(modules=[su_block])
+            su_reusable, _ = plan_exl3_reuse(
+                su_model, None, None, cfg,
+                {l0_exp.key: 4, l0_up.key: 5},
+                SafetensorsCollection(str(su_dir), load_method='python'),
+                {'share_input_su': True},
+                is_gate_up_expert=convert._is_gate_up_expert,
+            )
+            self.assertEqual(su_reusable, set())
+            def shared_keys():
+                return plan_exl3_reuse(
+                    su_model, None, None, cfg, {l0_exp.key: 4, l0_up.key: 4},
+                    SafetensorsCollection(str(su_dir), load_method='python'),
+                    {'share_input_su': True}, is_gate_up_expert=convert._is_gate_up_expert,
+                )[0]
+            self.assertEqual(shared_keys(), set())
+            su_tensors[l0_up.key + '.suh'] = su_tensors[l0_exp.key + '.suh'].clone()
+            save_file(su_tensors, str(su_dir / 'model.safetensors'))
+            self.assertEqual(shared_keys(), {l0_exp.key, l0_up.key})
+            (su_dir / 'quantization_config.json').write_text(json.dumps({'out_scales': 'never'}))
+            with self.assertRaisesRegex(ValueError, 'out_scales'):
+                shared_keys()
+
+            bad_dir = root / 'bad_reuse'
+            bad_dir.mkdir()
+            bad_tensors = make_exl3_tensors('model.layers.0.mlp.experts.0.gate_proj', dim, dim, 4, 20, mul1=0x12345678)
+            save_file(bad_tensors, str(bad_dir / 'model.safetensors'))
+            with self.assertRaisesRegex(ValueError, 'mul1'):
+                plan_exl3_reuse(
+                    model, None, None, cfg,
+                    {l0_exp.key: 4, l0_sh.key: 5, l1_gdn.key: 4, lm_head.key: 6},
+                    SafetensorsCollection(str(bad_dir)), {},
+                )
+
+            s0_dir = root / 's0_reuse'
+            s0_dir.mkdir()
+            s0_tensors = make_exl3_tensors('model.layers.0.mlp.experts.0.gate_proj', dim, dim, 4, 21)
+            s0_tensors['model.layers.0.mlp.experts.0.gate_proj.s0'] = torch.tensor(0.01, dtype=torch.float32)
+            save_file(s0_tensors, str(s0_dir / 'model.safetensors'))
+            with self.assertRaisesRegex(ValueError, r'\.s0'):
+                plan_exl3_reuse(
+                    model, None, None, cfg,
+                    {l0_exp.key: 4, l0_sh.key: 5, l1_gdn.key: 4, lm_head.key: 6},
+                    SafetensorsCollection(str(s0_dir)), {},
+                )
+
+            quantized_calls = []
+            forward_exl3_keys = []
+
+            def fake_convert_exl3(self_lin, H_data, quant_args, **kwargs):
+                quantized_calls.append((self_lin.key, quant_args['K'], quant_args['half_bit'], int(H_data['count'])))
+                rate = quant_args['K'] + (0.5 if quant_args['half_bit'] else 0.0)
+                t = make_exl3_tensors(self_lin.key, self_lin.in_features, self_lin.out_features, rate, 99 + len(quantized_calls))
+                quant_args['q_fallback'] = False
+                quant_args['zeros'] = False
+                quant_args['g_scale'] = 1.0
+                self_lin.inner = LinearEXL3(
+                    self_lin.config, self_lin.in_features, self_lin.out_features,
+                    None, None, None,
+                    t[f'{self_lin.key}.suh'], t[f'{self_lin.key}.svh'], t[f'{self_lin.key}.trellis'],
+                    None, t[f'{self_lin.key}.mul1'], None, self_lin.out_dtype, key=self_lin.key,
+                )
+                return 0.001
+
+            def fake_exl3_forward(self_inner, x, params, out_dtype=None):
+                forward_exl3_keys.append(self_inner.key)
+                scale = 0.5 if 'shared_expert' in self_inner.key else 0.25
+                return (x.float() * scale).to(out_dtype or x.dtype)
+
+            orig_stc_cls = SafetensorsCollection
+
+            def py_stc(directory, **kwargs):
+                kwargs.setdefault('load_method', 'python')
+                return orig_stc_cls(directory, **kwargs)
+
+            parsed = convert.parser.parse_args([
+                '-i', str(in_dir), '-o', str(out_dir), '-w', str(work_dir),
+                '-b', '4.0', '--reuse-exl3', str(reuse_dir), '--max_module', '0',
+                '--checkpoint_interval', '0', '--shard_size', '1', '--low-disk', '--vision_bits', '6',
+            ])
+            in_args, job_state, ok, err = convert.prepare(parsed)
+            self.assertTrue(ok, err)
+            init_state = [torch.ones((1, 4, dim), dtype=torch.float16) for _ in range(2)]
+            orig_ids = [torch.zeros((1, 4), dtype=torch.long) for _ in range(2)]
+            prepare_state = convert.prepare_state
+            def state_for_run(args, job, *model_args):
+                if job['next_module_idx'] == 0:
+                    return init_state, orig_ids
+                restored, ids = prepare_state(args, job, *model_args)
+                init_state[:] = restored
+                return init_state, ids
+            with mock.patch.object(torch.cuda, 'device_count', return_value=1), \
+                 mock.patch.object(torch.cuda, 'set_device'), \
+                 mock.patch.object(convert.torch, 'device', return_value=torch.device('cpu')), \
+                 mock.patch('exllamav3.loader.safetensors.SafetensorsCollection', py_stc), \
+                 mock.patch.object(convert, 'get_base_model', return_value=(cfg, model, mtp_model, vision_model, None, True)), \
+                 mock.patch.object(convert, 'prepare_state', side_effect=state_for_run), \
+                 mock.patch.object(convert, 'ProgressBar', return_value=nullcontext(mock.Mock())), \
+                 mock.patch('exllamav3.modules.linear.ext.count_inf_nan'), \
+                 mock.patch.object(Linear, 'convert_exl3', fake_convert_exl3), \
+                 mock.patch.object(LinearEXL3, 'forward', fake_exl3_forward), \
+                 mock.patch('exllamav3.conversion.compile.SafetensorsCollection', py_stc), \
+                 mock.patch('exllamav3.conversion.quant_config.Config.from_directory',
+                            side_effect=lambda d: types.SimpleNamespace(stc=py_stc(d))), \
+                 mock.patch('exllamav3.conversion.quant_config.Model.from_config',
+                            return_value=[m for block in model.modules for m in block]):
+                with self.assertRaises(SystemExit):
+                    convert.main(in_args, job_state)
+                resumed = convert.parser.parse_args(['-w', str(work_dir), '--resume'])
+                in_args, job_state, ok, err = convert.prepare(resumed)
+                self.assertTrue(ok, err)
+                self.assertEqual(job_state['next_module_idx'], 1)
+                convert.main(in_args, job_state)
+            self.assertFalse((work_dir / 'qtensors').exists())
+            index = json.loads((out_dir / 'model.safetensors.index.json').read_text())
+            self.assertGreater(len(set(index['weight_map'].values())), 1)
+            self.assertIn('lm_head.trellis', index['weight_map'])
+
+            self.assertEqual(
+                [(k, b, hb) for k, b, hb, _ in quantized_calls],
+                [
+                    ('model.layers.0.mlp.shared_expert.gate_proj', 5, False),
+                    ('mtp.layers.0.mlp.shared_expert.gate_proj', 5, False),
+                ],
+            )
+            self.assertEqual(quantized_calls[0][3], 8)
+            self.assertIn('model.layers.0.mlp.experts.0.gate_proj', forward_exl3_keys)
+            self.assertIn('model.layers.0.mlp.shared_expert.gate_proj', forward_exl3_keys)
+            self.assertIn('model.layers.1.linear_attn.out_proj', forward_exl3_keys)
+            self.assertNotIn('lm_head', forward_exl3_keys)
+            expected_after_b0 = 1.0 + 0.25 + 0.5
+            expected_after_b1 = expected_after_b0 * (1.0 + 0.25)
+            torch.testing.assert_close(
+                init_state[0].float(),
+                torch.full((1, 4, dim), expected_after_b1, dtype=torch.float32),
+            )
+
+            out_stc = SafetensorsCollection(str(out_dir), load_method='python')
+            for reused_key in (
+                'model.layers.0.mlp.experts.0.gate_proj',
+                'model.layers.1.linear_attn.out_proj',
+                'lm_head',
+                'mtp.layers.0.mlp.experts.0.gate_proj',
+            ):
+                for suffix in ('.trellis', '.suh', '.svh', '.mul1'):
+                    tname = reused_key + suffix
+                    self.assertTrue(
+                        torch.equal(
+                            out_stc.get_tensor(tname, 'cpu', allow_bf16=True, no_defer=True),
+                            reuse_tensors[tname],
+                        ),
+                        f'mismatch in reused tensor {tname}',
+                    )
+            for upgraded_key in (
+                'model.layers.0.mlp.shared_expert.gate_proj',
+                'mtp.layers.0.mlp.shared_expert.gate_proj',
+            ):
+                self.assertEqual(
+                    list(out_stc.get_tensor(f'{upgraded_key}.trellis', 'cpu', no_defer=True).shape),
+                    [dim // 16, dim // 16, 80],
+                )
+            qcfg = json.loads((out_dir / 'quantization_config.json').read_text())
+            self.assertEqual(qcfg['out_scales'], 'always')
+            for leaf in (mtp_exp, mtp_sh, mtp_b0.norm, lm_head, l0_exp, l0_sh, l1_gdn, vision_proj):
+                entry = qcfg['tensor_storage'][leaf.key]
+                self.assertEqual(entry['stored_tensors'], out_stc.list_tensors(leaf.key, only_serializable=True))
+                if leaf is not mtp_b0.norm:
+                    self.assertEqual(entry['mul1_multiplier'], MUL24_MULTIPLIER)
+            self.assertTrue(torch.equal(out_stc.get_tensor('vision.block.proj.trellis', 'cpu'),
+                                        reuse_tensors['vision.block.proj.trellis']))
+            self.assertEqual(validate_exl3.validate(out_dir, require_exl3=True), 7)
 
 
 if __name__ == '__main__':
