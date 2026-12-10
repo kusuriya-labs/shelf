@@ -104,11 +104,51 @@ hipError_t launch_tp_sum_hyper_apply_bf16(const TpSumHyperApplyArgs& args,
 hipError_t launch_tp_sum_hyper_apply_rmsnorm_bf16(const TpSumHyperApplyRmsNormArgs& args,
                                                   hipStream_t stream);
 
+struct TpQuadResidualArgs {
+    void* out = nullptr;
+    const void* src_q[4] = {nullptr, nullptr, nullptr, nullptr};
+    uint64_t q_bounds[4] = {0, 0, 0, 0};
+    const void* residual = nullptr;
+    uint64_t rows = 0;
+    uint32_t features = 0;
+    uint32_t src_stride = 0;
+    uint32_t residual_stride = 0;
+    uint32_t output_stride = 0;
+    bool src_is_f32 = false;
+};
+
+struct TpQuadHyperApplyArgs {
+    void* out = nullptr;
+    void* norm_out = nullptr;
+    const void* src_q[4] = {nullptr, nullptr, nullptr, nullptr};
+    uint64_t q_bounds[4] = {0, 0, 0, 0};
+    const void* raw = nullptr;
+    const void* injection = nullptr;
+    const void* norm_weight = nullptr;
+    uint64_t rows = 0;
+    uint32_t hidden = 0;
+    uint32_t hc = 0;
+    uint32_t src_stride = 0;
+    uint32_t raw_stride = 0;
+    uint32_t injection_stride = 0;
+    uint32_t output_stride = 0;
+    uint32_t norm_output_stride = 0;
+    float eps = 1e-6f;
+    bool with_rmsnorm = false;
+    bool src_is_f32 = false;
+};
+
 hipError_t launch_tp_split_residual_bf16(const TpSplitResidualArgs& args,
                                          hipStream_t stream);
 
 hipError_t launch_tp_split_hyper_apply_bf16(const TpSplitHyperApplyArgs& args,
                                             hipStream_t stream);
+
+hipError_t launch_tp_quad_residual_bf16(const TpQuadResidualArgs& args,
+                                        hipStream_t stream);
+
+hipError_t launch_tp_quad_hyper_apply_bf16(const TpQuadHyperApplyArgs& args,
+                                           hipStream_t stream);
 
 enum class Tp4OneShotMode : uint32_t {
     Plain = 0,

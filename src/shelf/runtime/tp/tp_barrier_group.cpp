@@ -85,6 +85,7 @@ void TpBarrierGroup::abort(const Status& reason) noexcept {
     if (aborted_) return;
     if (transport_ != nullptr) transport_->abort_graph_waits();
     aborted_ = true;
+    aborted_flag_.store(true, std::memory_order_release);
     abort_status_ = reason;
     arrived_ = 0;
     cv_.notify_all();
@@ -165,6 +166,7 @@ Status TpBarrierGroup::arrive(int rank, const TpSumTarget& target, hipStream_t s
         if (!st.ok()) {
             transport_->abort_graph_waits();
             aborted_ = true;
+            aborted_flag_.store(true, std::memory_order_release);
             abort_status_ = st;
             arrived_ = 0;
             cv_.notify_all();
@@ -183,6 +185,21 @@ Status TpBarrierGroup::arrive(int rank, const TpSumTarget& target, hipStream_t s
         std::fprintf(stderr, "ARRIVE_CPU_DONE rank=%d aborted=%d\n", rank,
                      aborted_ ? 1 : 0);
     Status result = aborted_ ? abort_status_ : Status::make_ok();
+    return result;
+}
+
+Result<bool> TpBarrierGroup::try_direct_sum(int rank, const TpSumTarget& target, hipStream_t stream,
+                                            bool peer_written) {
+    if (rank < 0 || rank >= rank_count_) {
+        return Status::invalid_argument("tp barrier rank out of range", __FILE__, __LINE__);
+    }
+    if (aborted_flag_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return abort_status_;
+    }
+    if (transport_ == nullptr) return false;
+    auto result = transport_->try_direct_sum(rank, target, stream, peer_written);
+    if (!result.ok()) abort(result.status());
     return result;
 }
 
@@ -229,6 +246,7 @@ Status TpBarrierGroup::argmax_reduce(int rank, const TpArgmaxInvocation& invocat
         if (!st.ok()) {
             transport_->abort_graph_waits();
             aborted_ = true;
+            aborted_flag_.store(true, std::memory_order_release);
             abort_status_ = st;
             arrived_ = 0;
             cv_.notify_all();

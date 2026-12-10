@@ -426,12 +426,18 @@ rank-3 の grouped EXL3 は `LINEAR_EXL3_INT8_GROUPED`（`moe_dispatch.hip` →
   2（16 行未満）・4（16〜27 行）・6（28〜191 行、1 ブロックあたり最大 96 行）・8（192 行以上、1 ブロックあたり最大 128 行）を
   自動選択し、少数行 decode 等の inline 経路は従来どおり GEMM 内回転で融合 group 数 1 または 2（既定 2）を使う。
 - prefill の連続する `gate` + `up` + `SWIGLU` + `down`（`actual_rows > 16`、均一 3/4/5/6 bit・非ホスト退避・`n_tiles == 1`）では、
-  `try_launch_moe_grouped_prefill_fused`（`moe_dispatch.hip`）が 4 回のカーネル起動にまとめる。
+  `try_launch_moe_grouped_prefill_fused`（`moe_dispatch.hip`）が融合経路を選択する。
+  既存の `exl3_accum` または `exl3_dense` が `up` 用 INT8 平面を収容できる場合は、
   `launch_exl3_grouped_activate_pair`（入力 BF16 を 1 回読み `gate`/`up` 双方の INT8 活性・スケールと `Exl3GroupedChunkMap` を生成）→
   `gate` grouped GEMM → `launch_exl3_mul24_grouped_prerot_up_swiglu_activate`（`up` GEMM のエピローグに
-  SwiGLU・`down.suh`・H128 回転・INT8 量子化を融合し、`up` / SwiGLU 中間出力の HBM 往復を省略）→ `down` grouped GEMM。
-  `down` 側の一時 INT8 平面は既存の未使用ワークスペース領域（`down` 活性平面、未使用の SwiGLU / `up` 出力領域、または
-  `gate` 完了後の `gate` 活性平面）を再利用し、ローカルのエキスパート数・行容量・生存中の入出力との非重複を確認できた場合に融合を適用する。
+  SwiGLU・`down.suh`・H128 回転・INT8 量子化を融合し、`up` / SwiGLU 中間出力の HBM 往復を省略）→ `down` grouped GEMM の 4 起動にまとめる。
+  TP=4 Mod-4 等で `exl3_accum` / `exl3_dense` が `up` 用 INT8 平面より小さい場合は、追加 VRAM を確保せず
+  `gate` 用の単一活性平面を `gate` GEMM 完了後に `up` 用へ上書き再利用する 2 パス構成（`exl3_grouped_activate_pair_kernel<false>`）へ自動で切り替え、
+  `Exl3GroupedChunkMap` および `down` 用の一時 INT8 平面を `exl3_accum` / `exl3_dense` へ配置して融合経路を適用する。
+  また `down` の出力幅が 256 の倍数かつ十分な幅（1024 以上）で、エキスパートあたり平均行数が中規模（16〜63 行、またはトークン数 256 以上で 8〜15 行）の場合は、
+  融合グループ数 4 と `down` 側の `n_tiles = 2` を組み合わせて CTA 数と重み読出しを半減する。
+  `down` 側の一時 INT8 平面は既存の未使用ワークスペース領域（`down` 活性平面、未使用の SwiGLU / `up` 出力領域、
+  `gate` 完了後の `gate` 活性平面、または `exl3_accum` / `exl3_dense`）を再利用し、ローカルのエキスパート数・行容量・生存中の入出力との非重複を確認できた場合に融合を適用する。
   直後に共有エキスパート（EXL3 `shared_gate` + `shared_up` + `SWIGLU` + `shared_down`、`rb32_gemmd` 適用対象）が続く場合、
   既定では routed experts 完了後に主ストリームで直列実行する。`SHELF_MOE_SHARED_OVERLAP=1` を指定し、かつ
   既存の `exl3_xrot` / `exl3_dense` / `exl3_rowsum` およびワークスペース領域が routed experts と完全に非重複であることを検証できた場合は、

@@ -5,6 +5,7 @@
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -669,6 +670,159 @@ void test_tp4_oneshot() {
     (void)hipFree(d_norm_out);
 }
 
+void test_quad_combine(std::uint32_t kRows, std::uint32_t kHidden) {
+    constexpr std::uint32_t kHc = 4;
+    const std::uint32_t kWidth = kHc * kHidden;
+    const std::uint32_t bounds[]{0u, kRows / 4u, kRows / 2u, 3u * kRows / 4u, kRows};
+    constexpr float kEps = 1e-6f;
+
+    std::vector<float> f32_q[4];
+    std::vector<shelf::bf16_t> bf16_q[4];
+    for (std::uint32_t q = 0u; q < 4u; ++q) {
+        const auto count = std::max(1u, (bounds[q + 1u] - bounds[q]) * kHidden);
+        f32_q[q].resize(count);
+        bf16_q[q].resize(count);
+        for (std::uint32_t i = 0u; i < count; ++i) {
+            const float v = static_cast<float>(((i * (13u + q * 7u) + q * 29u) % 997u)) * (1.0f / 256.0f) - 2.0f;
+            f32_q[q][i] = v;
+            bf16_q[q][i] = to_bf16(v);
+        }
+    }
+    std::vector<shelf::bf16_t> raw(kRows * kWidth);
+    std::vector<shelf::bf16_t> injection(kRows * kHc);
+    std::vector<shelf::bf16_t> weight(kWidth);
+    for (std::uint32_t i = 0u; i < raw.size(); ++i)
+        raw[i] = to_bf16(static_cast<float>((i * 23u) % 509u) * (1.0f / 256.0f) - 1.0f);
+    raw[0] = to_bf16(0x1p70f);
+    for (std::uint32_t i = 0u; i < injection.size(); ++i)
+        injection[i] = to_bf16(0.25f + 0.1f * static_cast<float>(i % kHc));
+    for (std::uint32_t i = 0u; i < weight.size(); ++i)
+        weight[i] = to_bf16(0.05f * static_cast<float>(static_cast<int>(i % 17u) - 8));
+
+    float* d_f32[4]{};
+    shelf::bf16_t* d_bf16[4]{};
+    for (std::uint32_t q = 0u; q < 4u; ++q) {
+        d_f32[q] = alloc<float>(f32_q[q].size());
+        d_bf16[q] = alloc<shelf::bf16_t>(bf16_q[q].size());
+        upload(d_f32[q], f32_q[q]);
+        upload(d_bf16[q], bf16_q[q]);
+    }
+    shelf::bf16_t* d_raw = alloc<shelf::bf16_t>(raw.size());
+    shelf::bf16_t* d_inj = alloc<shelf::bf16_t>(injection.size());
+    shelf::bf16_t* d_w = alloc<shelf::bf16_t>(weight.size());
+    shelf::bf16_t* d_out = alloc<shelf::bf16_t>(raw.size());
+    shelf::bf16_t* d_nout = alloc<shelf::bf16_t>(raw.size());
+    upload(d_raw, raw);
+    upload(d_inj, injection);
+    upload(d_w, weight);
+
+    for (bool src_f32 : {true, false}) {
+        shelf::kernel::TpQuadResidualArgs rargs{};
+        rargs.out = d_out;
+        rargs.residual = d_raw;
+        for (std::uint32_t q = 0u; q < 4u; ++q) {
+            rargs.src_q[q] = src_f32 ? static_cast<const void*>(d_f32[q]) : static_cast<const void*>(d_bf16[q]);
+            rargs.q_bounds[q] = bounds[q];
+        }
+        rargs.rows = kRows;
+        rargs.features = kHidden;
+        rargs.src_stride = kHidden;
+        rargs.residual_stride = kHidden;
+        rargs.output_stride = kHidden;
+        rargs.src_is_f32 = src_f32;
+        check(shelf::kernel::launch_tp_quad_residual_bf16(rargs, nullptr) == hipSuccess,
+              "quad residual launch");
+        check(hipDeviceSynchronize() == hipSuccess, "quad residual sync");
+        auto invalid = rargs;
+        invalid.output_stride = kHidden - 1u;
+        check(shelf::kernel::launch_tp_quad_residual_bf16(invalid, nullptr) == hipErrorInvalidValue,
+              "quad residual rejects short stride");
+        std::vector<shelf::bf16_t> out(kRows * kHidden);
+        download(out.data(), d_out, out.size());
+        std::uint32_t bad = 0u;
+        for (std::uint32_t r = 0u; r < kRows; ++r) {
+            const std::uint32_t q = static_cast<std::uint32_t>((r >= bounds[1]) + (r >= bounds[2]) + (r >= bounds[3]));
+            const std::uint32_t qr = r - bounds[q];
+            for (std::uint32_t c = 0u; c < kHidden; ++c) {
+                const float y = src_f32 ? f32_q[q][qr * kHidden + c] : from_bf16(bf16_q[q][qr * kHidden + c]);
+                const shelf::bf16_t want = to_bf16(from_bf16(raw[r * kHidden + c]) + y);
+                if (out[r * kHidden + c].data != want.data) ++bad;
+            }
+        }
+        check(bad == 0u, "quad residual matches CPU bit-exact");
+
+        for (bool with_norm : {false, true}) {
+            shelf::kernel::TpQuadHyperApplyArgs hargs{};
+            hargs.out = d_out;
+            hargs.norm_out = with_norm ? d_nout : nullptr;
+            hargs.raw = d_raw;
+            hargs.injection = d_inj;
+            hargs.norm_weight = with_norm ? d_w : nullptr;
+            for (std::uint32_t q = 0u; q < 4u; ++q) {
+                hargs.src_q[q] = src_f32 ? static_cast<const void*>(d_f32[q]) : static_cast<const void*>(d_bf16[q]);
+                hargs.q_bounds[q] = bounds[q];
+            }
+            hargs.rows = kRows;
+            hargs.hidden = kHidden;
+            hargs.hc = kHc;
+            hargs.src_stride = kHidden;
+            hargs.raw_stride = kWidth;
+            hargs.injection_stride = kHc;
+            hargs.output_stride = kWidth;
+            hargs.norm_output_stride = kWidth;
+            hargs.eps = kEps;
+            hargs.with_rmsnorm = with_norm;
+            hargs.src_is_f32 = src_f32;
+            check(shelf::kernel::launch_tp_quad_hyper_apply_bf16(hargs, nullptr) == hipSuccess,
+                  "quad hyper apply launch");
+            check(hipDeviceSynchronize() == hipSuccess, "quad hyper apply sync");
+            std::vector<shelf::bf16_t> hout(raw.size());
+            std::vector<shelf::bf16_t> nout(raw.size());
+            download(hout.data(), d_out, hout.size());
+            if (with_norm) download(nout.data(), d_nout, nout.size());
+            std::uint32_t hbad = 0u;
+            float max_norm = 0.0f;
+            for (std::uint32_t r = 0u; r < kRows; ++r) {
+                const std::uint32_t q = static_cast<std::uint32_t>((r >= bounds[1]) + (r >= bounds[2]) + (r >= bounds[3]));
+                const std::uint32_t qr = r - bounds[q];
+                for (std::uint32_t h = 0u; h < kHc; ++h) {
+                    const float inj = from_bf16(injection[r * kHc + h]);
+                    double ss = 0.0;
+                    std::vector<float> app(kHidden);
+                    for (std::uint32_t c = 0u; c < kHidden; ++c) {
+                        const float y = src_f32 ? f32_q[q][qr * kHidden + c] : from_bf16(bf16_q[q][qr * kHidden + c]);
+                        const shelf::bf16_t want = to_bf16(from_bf16(raw[r * kWidth + h * kHidden + c]) + y * inj);
+                        if (hout[r * kWidth + h * kHidden + c].data != want.data) ++hbad;
+                        app[c] = from_bf16(want);
+                        ss += static_cast<double>(app[c]) * static_cast<double>(app[c]);
+                    }
+                    if (with_norm) {
+                        const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(kHidden) + static_cast<double>(kEps)));
+                        for (std::uint32_t c = 0u; c < kHidden; ++c) {
+                            const float want_n = app[c] * inv * (1.0f + from_bf16(weight[h * kHidden + c]));
+                            const float observed = from_bf16(nout[r * kWidth + h * kHidden + c]);
+                            if (!std::isfinite(observed)) ++hbad;
+                            max_norm = std::fmax(max_norm, std::fabs(observed - from_bf16(to_bf16(want_n))));
+                        }
+                    }
+                }
+            }
+            check(hbad == 0u, "quad hyper apply matches CPU bit-exact");
+            if (with_norm) check(max_norm <= 0.03f, "quad hyper apply rmsnorm matches CPU reference");
+        }
+    }
+
+    for (std::uint32_t q = 0u; q < 4u; ++q) {
+        (void)hipFree(d_f32[q]);
+        (void)hipFree(d_bf16[q]);
+    }
+    (void)hipFree(d_raw);
+    (void)hipFree(d_inj);
+    (void)hipFree(d_w);
+    (void)hipFree(d_out);
+    (void)hipFree(d_nout);
+}
+
 }  // namespace
 
 int main() {
@@ -677,6 +831,8 @@ int main() {
     test_hyper_apply_rmsnorm(1u, 2560u);
     for (auto width : {255u, 2560u, 4096u, 5120u}) test_hyper_apply_rmsnorm(3u, width);
     test_tp4_oneshot();
+    test_quad_combine(16u, 2560u);
+    for (auto rows : {1u, 2u, 3u, 7u}) test_quad_combine(rows, 255u);
     std::printf(g_fail == 0 ? "PASS\n" : "FAIL (%d)\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

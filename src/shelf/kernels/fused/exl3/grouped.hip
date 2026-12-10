@@ -1438,6 +1438,7 @@ __device__ __forceinline__ void build_chunk_map_block(
     }
 }
 
+template <bool kPair>
 __global__ void __launch_bounds__(kActivateThreads) exl3_grouped_activate_pair_kernel(
     const shelf::bf16_t* __restrict__ input,
     const uint16_t* __restrict__ suh_a,
@@ -1489,10 +1490,12 @@ __global__ void __launch_bounds__(kActivateThreads) exl3_grouped_activate_pair_k
     const uint32_t lane = tid & 31u;
     const uint32_t expert = __builtin_amdgcn_readfirstlane(group_expert[group]);
     const uint16_t* sa_e = suh_a + static_cast<size_t>(expert) * suh_a_batch_stride / sizeof(uint16_t);
-    const uint16_t* sb_e = suh_b + static_cast<size_t>(expert) * suh_b_batch_stride / sizeof(uint16_t);
+    const uint16_t* sb_e = kPair
+        ? (suh_b + static_cast<size_t>(expert) * suh_b_batch_stride / sizeof(uint16_t))
+        : nullptr;
     const uint32_t chunks = k / 128u;
     const bool vec_sa = (reinterpret_cast<uintptr_t>(sa_e) & 7u) == 0u;
-    const bool vec_sb = (reinterpret_cast<uintptr_t>(sb_e) & 7u) == 0u;
+    const bool vec_sb = kPair && (reinterpret_cast<uintptr_t>(sb_e) & 7u) == 0u;
     const bool vec_in = (reinterpret_cast<uintptr_t>(input) & 7u) == 0u &&
                         (input_row_stride & 3u) == 0u;
     for (uint32_t c = warp; c < chunks; c += kActivateWarps) {
@@ -1510,18 +1513,20 @@ __global__ void __launch_bounds__(kActivateThreads) exl3_grouped_activate_pair_k
             sa2 = __half2float(__ushort_as_half(sa_e[off + 2u]));
             sa3 = __half2float(__ushort_as_half(sa_e[off + 3u]));
         }
-        float sb0, sb1, sb2, sb3;
-        if (vec_sb) {
-            const uint32x2_t sp = *reinterpret_cast<const uint32x2_t*>(sb_e + off);
-            sb0 = __half2float(__ushort_as_half(static_cast<uint16_t>(sp[0] & 0xFFFFu)));
-            sb1 = __half2float(__ushort_as_half(static_cast<uint16_t>(sp[0] >> 16u)));
-            sb2 = __half2float(__ushort_as_half(static_cast<uint16_t>(sp[1] & 0xFFFFu)));
-            sb3 = __half2float(__ushort_as_half(static_cast<uint16_t>(sp[1] >> 16u)));
-        } else {
-            sb0 = __half2float(__ushort_as_half(sb_e[off + 0u]));
-            sb1 = __half2float(__ushort_as_half(sb_e[off + 1u]));
-            sb2 = __half2float(__ushort_as_half(sb_e[off + 2u]));
-            sb3 = __half2float(__ushort_as_half(sb_e[off + 3u]));
+        float sb0 = 0.0f, sb1 = 0.0f, sb2 = 0.0f, sb3 = 0.0f;
+        if constexpr (kPair) {
+            if (vec_sb) {
+                const uint32x2_t sp = *reinterpret_cast<const uint32x2_t*>(sb_e + off);
+                sb0 = __half2float(__ushort_as_half(static_cast<uint16_t>(sp[0] & 0xFFFFu)));
+                sb1 = __half2float(__ushort_as_half(static_cast<uint16_t>(sp[0] >> 16u)));
+                sb2 = __half2float(__ushort_as_half(static_cast<uint16_t>(sp[1] & 0xFFFFu)));
+                sb3 = __half2float(__ushort_as_half(static_cast<uint16_t>(sp[1] >> 16u)));
+            } else {
+                sb0 = __half2float(__ushort_as_half(sb_e[off + 0u]));
+                sb1 = __half2float(__ushort_as_half(sb_e[off + 1u]));
+                sb2 = __half2float(__ushort_as_half(sb_e[off + 2u]));
+                sb3 = __half2float(__ushort_as_half(sb_e[off + 3u]));
+            }
         }
         for (uint32_t local = 0u; local < rows_in_group; ++local) {
             const int32_t token = s_tok[local];
@@ -1545,10 +1550,12 @@ __global__ void __launch_bounds__(kActivateThreads) exl3_grouped_activate_pair_k
                 x0 * sa0, x1 * sa1, x2 * sa2, x3 * sa3, lane,
                 codes_a + static_cast<size_t>(out_row) * k + off,
                 scales_a + static_cast<size_t>(out_row) * chunks + c);
-            exl3_rotate_quantize_128(
-                x0 * sb0, x1 * sb1, x2 * sb2, x3 * sb3, lane,
-                codes_b + static_cast<size_t>(out_row) * k + off,
-                scales_b + static_cast<size_t>(out_row) * chunks + c);
+            if constexpr (kPair) {
+                exl3_rotate_quantize_128(
+                    x0 * sb0, x1 * sb1, x2 * sb2, x3 * sb3, lane,
+                    codes_b + static_cast<size_t>(out_row) * k + off,
+                    scales_b + static_cast<size_t>(out_row) * chunks + c);
+            }
         }
     }
 }
@@ -1754,13 +1761,14 @@ hipError_t launch_exl3_grouped_activate_pair(
     uint32_t* chunk_count,
     uint32_t chunk_k_groups,
     uint32_t chunk_cap) {
-    if (input == nullptr || suh_a == nullptr || suh_b == nullptr || codes_a == nullptr ||
-        scales_a == nullptr || codes_b == nullptr || scales_b == nullptr ||
+    const bool has_b = suh_b != nullptr || codes_b != nullptr || scales_b != nullptr;
+    if (input == nullptr || suh_a == nullptr || codes_a == nullptr || scales_a == nullptr ||
+        (has_b && (suh_b == nullptr || codes_b == nullptr || scales_b == nullptr)) ||
         group_expert == nullptr || group_rows == nullptr || group_count == nullptr)
         return hipErrorInvalidValue;
     if (row_capacity == 0u || k == 0u || (k % 128u) != 0u ||
         (reinterpret_cast<uintptr_t>(codes_a) & 3u) != 0u ||
-        (reinterpret_cast<uintptr_t>(codes_b) & 3u) != 0u)
+        (has_b && (reinterpret_cast<uintptr_t>(codes_b) & 3u) != 0u))
         return hipErrorInvalidValue;
     const uint32_t group_cap = 1u + (row_capacity - 1u) / kRowTile;
     const bool build_chunks =
@@ -1769,14 +1777,25 @@ hipError_t launch_exl3_grouped_activate_pair(
         (!build_chunks || (chunk_k_groups != 4u && chunk_k_groups != 6u && chunk_k_groups != 8u)))
         return hipErrorInvalidValue;
     const dim3 grid(build_chunks ? (group_cap + 1u) : group_cap);
-    exl3_grouped_activate_pair_kernel<<<grid, kActivateThreads, 0, stream>>>(
-        static_cast<const shelf::bf16_t*>(input),
-        static_cast<const uint16_t*>(suh_a), static_cast<const uint16_t*>(suh_b),
-        static_cast<uint8_t*>(codes_a), scales_a,
-        static_cast<uint8_t*>(codes_b), scales_b,
-        group_expert, group_rows, group_count, group_row_base, row_token,
-        row_capacity, group_cap, k, input_row_stride, suh_a_batch_stride, suh_b_batch_stride,
-        expert_group_begin, chunk_map, chunk_count, chunk_k_groups, chunk_cap);
+    if (has_b) {
+        exl3_grouped_activate_pair_kernel<true><<<grid, kActivateThreads, 0, stream>>>(
+            static_cast<const shelf::bf16_t*>(input),
+            static_cast<const uint16_t*>(suh_a), static_cast<const uint16_t*>(suh_b),
+            static_cast<uint8_t*>(codes_a), scales_a,
+            static_cast<uint8_t*>(codes_b), scales_b,
+            group_expert, group_rows, group_count, group_row_base, row_token,
+            row_capacity, group_cap, k, input_row_stride, suh_a_batch_stride, suh_b_batch_stride,
+            expert_group_begin, chunk_map, chunk_count, chunk_k_groups, chunk_cap);
+    } else {
+        exl3_grouped_activate_pair_kernel<false><<<grid, kActivateThreads, 0, stream>>>(
+            static_cast<const shelf::bf16_t*>(input),
+            static_cast<const uint16_t*>(suh_a), nullptr,
+            static_cast<uint8_t*>(codes_a), scales_a,
+            nullptr, nullptr,
+            group_expert, group_rows, group_count, group_row_base, row_token,
+            row_capacity, group_cap, k, input_row_stride, suh_a_batch_stride, 0u,
+            expert_group_begin, chunk_map, chunk_count, chunk_k_groups, chunk_cap);
+    }
     return hipGetLastError();
 }
 

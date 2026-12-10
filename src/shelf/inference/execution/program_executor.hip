@@ -1997,8 +1997,13 @@ Status execute_program_tp_ranges(
             st = active_barrier->argmax_reduce(active_rank, invocation);
             ctx.argmax_skip_dispatch = segment.argmax_dispatch;
         } else {
-            st = active_barrier->arrive(active_rank, target, stream,
-                                        ctx.tp_peer_armed && ctx.tp_peer_written);
+            const bool peer_written = ctx.tp_peer_armed && ctx.tp_peer_written;
+            auto direct = active_barrier->try_direct_sum(active_rank, target, stream, peer_written);
+            if (!direct.ok()) {
+                st = direct.status();
+            } else if (!direct.value()) {
+                st = active_barrier->arrive(active_rank, target, stream, peer_written);
+            }
         }
         ctx.tp_peer_armed = false;
         ctx.tp_peer_out = nullptr;

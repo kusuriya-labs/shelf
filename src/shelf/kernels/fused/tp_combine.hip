@@ -490,6 +490,183 @@ __global__ __launch_bounds__(256u) void tp_split_hyper_apply_single_kernel(
     }
 }
 
+__device__ __forceinline__ uint32_t tp_quad_index(uint64_t row, const uint64_t (&q_bounds)[4]) {
+    if (row >= q_bounds[2]) {
+        return row >= q_bounds[3] ? 3u : 2u;
+    }
+    return row >= q_bounds[1] ? 1u : 0u;
+}
+
+__global__ __launch_bounds__(kThreads) void tp_quad_residual_bf16_kernel(
+    TpQuadResidualArgs args) {
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    const uintptr_t src_bits = reinterpret_cast<uintptr_t>(args.src_q[0]) |
+                               reinterpret_cast<uintptr_t>(args.src_q[1]) |
+                               reinterpret_cast<uintptr_t>(args.src_q[2]) |
+                               reinterpret_cast<uintptr_t>(args.src_q[3]);
+    if (args.src_is_f32) {
+        const bool vectorized =
+            (src_bits & 15u) == 0u &&
+            ((reinterpret_cast<uintptr_t>(args.out) |
+              reinterpret_cast<uintptr_t>(args.residual)) & 7u) == 0u &&
+            (args.features & 3u) == 0u && (args.src_stride & 3u) == 0u &&
+            (args.residual_stride & 3u) == 0u && (args.output_stride & 3u) == 0u;
+        if (vectorized) {
+            const uint64_t per_row = args.features >> 2u;
+            const uint64_t vectors = args.rows * per_row;
+            for (uint64_t v = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+                 v < vectors; v += stride) {
+                const uint64_t row = v / per_row;
+                const uint64_t col = (v - row * per_row) << 2u;
+                const uint32_t q = tp_quad_index(row, args.q_bounds);
+                const float* src = static_cast<const float*>(args.src_q[q]) +
+                                   (row - args.q_bounds[q]) * args.src_stride + col;
+                const detail::RmsF32x4 yv = detail::rms_load_f32_x4(src);
+                const detail::RmsF32x4 rv = detail::rms_load_bf16_x4(
+                    static_cast<const detail::bf16*>(args.residual) +
+                    row * args.residual_stride + col);
+                detail::RmsF32x4 ov{yv.x0 + rv.x0, yv.x1 + rv.x1, yv.x2 + rv.x2, yv.x3 + rv.x3};
+                *reinterpret_cast<uint64_t*>(
+                    static_cast<uint16_t*>(args.out) + row * args.output_stride + col) =
+                    pack4_bf16(ov);
+            }
+            return;
+        }
+        const uint64_t total = args.rows * args.features;
+        for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < total; i += stride) {
+            const uint64_t row = i / args.features;
+            const uint64_t col = i - row * args.features;
+            const uint32_t q = tp_quad_index(row, args.q_bounds);
+            const float* src = static_cast<const float*>(args.src_q[q]) +
+                               (row - args.q_bounds[q]) * args.src_stride + col;
+            const float value =
+                *src +
+                bf16_to_f32(static_cast<const uint16_t*>(args.residual)[row * args.residual_stride + col]);
+            static_cast<uint16_t*>(args.out)[row * args.output_stride + col] = f32_to_bf16(value);
+        }
+        return;
+    }
+    const bool vectorized =
+        ((src_bits | reinterpret_cast<uintptr_t>(args.out) |
+          reinterpret_cast<uintptr_t>(args.residual)) & 15u) == 0u &&
+        (args.features & 7u) == 0u && (args.src_stride & 7u) == 0u &&
+        (args.residual_stride & 7u) == 0u && (args.output_stride & 7u) == 0u;
+    if (vectorized) {
+        const uint64_t per_row = args.features >> 3u;
+        const uint64_t vectors = args.rows * per_row;
+        for (uint64_t v = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             v < vectors; v += stride) {
+            const uint64_t row = v / per_row;
+            const uint64_t col = (v - row * per_row) << 3u;
+            const uint32_t q = tp_quad_index(row, args.q_bounds);
+            const uint16_t* src = static_cast<const uint16_t*>(args.src_q[q]) +
+                                  (row - args.q_bounds[q]) * args.src_stride + col;
+            float acc[8];
+            load8(src, acc);
+            add8(static_cast<const uint16_t*>(args.residual) +
+                     row * args.residual_stride + col,
+                 acc);
+            store8(static_cast<uint16_t*>(args.out) + row * args.output_stride + col, acc);
+        }
+        return;
+    }
+    const uint64_t total = args.rows * args.features;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < total; i += stride) {
+        const uint64_t row = i / args.features;
+        const uint64_t col = i - row * args.features;
+        const uint32_t q = tp_quad_index(row, args.q_bounds);
+        const uint16_t* src = static_cast<const uint16_t*>(args.src_q[q]) +
+                              (row - args.q_bounds[q]) * args.src_stride + col;
+        const float value =
+            bf16_to_f32(*src) +
+            bf16_to_f32(static_cast<const uint16_t*>(args.residual)[row * args.residual_stride + col]);
+        static_cast<uint16_t*>(args.out)[row * args.output_stride + col] = f32_to_bf16(value);
+    }
+}
+
+template <bool kWithRmsNorm, bool kSrcF32>
+__global__ __launch_bounds__(256u) void tp_quad_hyper_apply_single_kernel(
+    TpQuadHyperApplyArgs args) {
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    const uint64_t row = blockIdx.x;
+    if (row >= args.rows) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t step = blockDim.x << 2u;
+    const uint32_t c0 = tid << 2u;
+    const uint32_t c1 = c0 + step;
+    const uint32_t c2 = c1 + step;
+    const uint32_t c3 = c2 + step;
+    const bool a0 = c0 < args.hidden;
+    const bool a1 = c1 < args.hidden;
+    const bool a2 = c2 < args.hidden;
+    const bool a3 = c3 < args.hidden;
+    const uint32_t q = tp_quad_index(row, args.q_bounds);
+    const uint64_t local_row = row - args.q_bounds[q];
+    detail::RmsF32x4 y0{};
+    detail::RmsF32x4 y1{};
+    detail::RmsF32x4 y2{};
+    detail::RmsF32x4 y3{};
+    if constexpr (kSrcF32) {
+        const float* src_row = static_cast<const float*>(args.src_q[q]) + local_row * args.src_stride;
+        if (a0) y0 = detail::rms_load_f32_x4(src_row + c0);
+        if (a1) y1 = detail::rms_load_f32_x4(src_row + c1);
+        if (a2) y2 = detail::rms_load_f32_x4(src_row + c2);
+        if (a3) y3 = detail::rms_load_f32_x4(src_row + c3);
+    } else {
+        const detail::bf16* src_row =
+            static_cast<const detail::bf16*>(args.src_q[q]) + local_row * args.src_stride;
+        if (a0) y0 = detail::rms_load_bf16_x4(src_row + c0);
+        if (a1) y1 = detail::rms_load_bf16_x4(src_row + c1);
+        if (a2) y2 = detail::rms_load_bf16_x4(src_row + c2);
+        if (a3) y3 = detail::rms_load_bf16_x4(src_row + c3);
+    }
+    __shared__ float wave_sums[8];
+    const detail::bf16* raw_row =
+        static_cast<const detail::bf16*>(args.raw) + row * args.raw_stride;
+    const uint16_t* inj_row =
+        static_cast<const uint16_t*>(args.injection) + row * args.injection_stride;
+    detail::bf16* apply_row =
+        static_cast<detail::bf16*>(args.out) + row * args.output_stride;
+    detail::bf16* norm_row =
+        kWithRmsNorm ? (static_cast<detail::bf16*>(args.norm_out) + row * args.norm_output_stride)
+                     : nullptr;
+    const detail::bf16* weight_base =
+        kWithRmsNorm ? static_cast<const detail::bf16*>(args.norm_weight) : nullptr;
+    for (uint32_t h = 0u; h < args.hc; ++h) {
+        const float gate = bf16_to_f32(inj_row[h]);
+        const uint64_t h_off = static_cast<uint64_t>(h) * args.hidden;
+        uint64_t p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
+        float sum0 = 0.0f;
+        float sum1 = 0.0f;
+        if (a0) apply_chunk4_and_accum(raw_row, h_off, c0, y0, gate, apply_row, p0, sum0, sum1, kWithRmsNorm);
+        if (a1) apply_chunk4_and_accum(raw_row, h_off, c1, y1, gate, apply_row, p1, sum0, sum1, kWithRmsNorm);
+        if (a2) apply_chunk4_and_accum(raw_row, h_off, c2, y2, gate, apply_row, p2, sum0, sum1, kWithRmsNorm);
+        if (a3) apply_chunk4_and_accum(raw_row, h_off, c3, y3, gate, apply_row, p3, sum0, sum1, kWithRmsNorm);
+        if constexpr (kWithRmsNorm) {
+            const float inv = detail::rms_block_inverse_safe(
+                sum0 + sum1, wave_sums, args.hidden, args.eps,
+                [&](size_t base, uint32_t) -> detail::RmsF32x4 {
+                    return detail::rms_load_bf16_x4(apply_row + h_off + base);
+                });
+            if (a0) store_norm_chunk4(p0, weight_base, h_off, c0, inv, norm_row);
+            if (a1) store_norm_chunk4(p1, weight_base, h_off, c1, inv, norm_row);
+            if (a2) store_norm_chunk4(p2, weight_base, h_off, c2, inv, norm_row);
+            if (a3) store_norm_chunk4(p3, weight_base, h_off, c3, inv, norm_row);
+        }
+    }
+}
+
+__device__ float tp_apply_sum(const TpQuadHyperApplyArgs& args, uint64_t row, uint32_t col) {
+    const uint32_t q = tp_quad_index(row, args.q_bounds);
+    const void* src = args.src_q[q];
+    const uint64_t idx = (row - args.q_bounds[q]) * args.src_stride + col;
+    return args.src_is_f32 ? static_cast<const float*>(src)[idx]
+                           : bf16_to_f32(static_cast<const uint16_t*>(src)[idx]);
+}
+
 __device__ float tp_apply_sum(const TpSumHyperApplyRmsNormArgs& args, uint64_t row, uint32_t col) {
     float sum = 0.0f;
     uint32_t p = 0u;
@@ -658,6 +835,142 @@ hipError_t launch_tp_split_hyper_apply_bf16(const TpSplitHyperApplyArgs& args,
                     <<<static_cast<uint32_t>(args.rows), threads, 0, stream>>>(args);
             } else {
                 tp_split_hyper_apply_single_kernel<false, false>
+                    <<<static_cast<uint32_t>(args.rows), threads, 0, stream>>>(args);
+            }
+        }
+        return hipGetLastError();
+    }
+    if (args.with_rmsnorm) {
+        tp_hyper_apply_general_kernel<true>
+            <<<static_cast<uint32_t>(args.rows), threads, 0, stream>>>(args);
+    } else {
+        tp_hyper_apply_general_kernel<false>
+            <<<static_cast<uint32_t>(args.rows), threads, 0, stream>>>(args);
+    }
+    return hipGetLastError();
+}
+
+struct TpQuadView {
+    const void* ptr;
+    uint64_t rows;
+    uint64_t stride_bytes;
+
+    bool valid(uint32_t alignment) const {
+        const auto address = reinterpret_cast<uintptr_t>(ptr);
+        return ptr && (address % alignment) == 0u && stride_bytes != 0u &&
+               rows <= (UINTPTR_MAX - address) / stride_bytes;
+    }
+
+    bool overlaps(const TpQuadView& other) const {
+        if (!rows || !other.rows) return false;
+        const auto a = reinterpret_cast<uintptr_t>(ptr);
+        const auto b = reinterpret_cast<uintptr_t>(other.ptr);
+        return a <= b ? rows > (b - a) / stride_bytes : other.rows > (a - b) / other.stride_bytes;
+    }
+};
+
+template <typename Args>
+static bool tp_quad_sources_valid(const Args& args, TpQuadView out, TpQuadView norm) {
+    const uint32_t size = args.src_is_f32 ? sizeof(float) : sizeof(uint16_t);
+    for (uint32_t q = 0u; q < 4u; ++q) {
+        uint64_t end = q == 3u ? args.rows : args.q_bounds[q + 1u];
+        TpQuadView src{args.src_q[q], end - args.q_bounds[q], uint64_t{size} * args.src_stride};
+        if (!src.valid(size) || src.overlaps(out) || src.overlaps(norm)) return false;
+    }
+    return true;
+}
+
+hipError_t launch_tp_quad_residual_bf16(const TpQuadResidualArgs& args,
+                                        hipStream_t stream) {
+    if (args.out == nullptr || args.residual == nullptr ||
+        args.src_q[0] == nullptr || args.src_q[1] == nullptr ||
+        args.src_q[2] == nullptr || args.src_q[3] == nullptr ||
+        args.rows == 0u || args.features == 0u) {
+        return hipErrorInvalidValue;
+    }
+    if (args.src_stride < args.features || args.residual_stride < args.features ||
+        args.output_stride < args.features ||
+        args.rows > SIZE_MAX / (args.src_is_f32 ? sizeof(float) : sizeof(uint16_t)) / args.src_stride ||
+        args.rows > SIZE_MAX / sizeof(uint16_t) / args.residual_stride ||
+        args.rows > SIZE_MAX / sizeof(uint16_t) / args.output_stride ||
+        args.q_bounds[0] != 0u || args.q_bounds[0] > args.q_bounds[1] ||
+        args.q_bounds[1] > args.q_bounds[2] || args.q_bounds[2] > args.q_bounds[3] ||
+        args.q_bounds[3] > args.rows) {
+        return hipErrorInvalidValue;
+    }
+    const TpQuadView out{args.out, args.rows, 2ull * args.output_stride};
+    const TpQuadView residual{args.residual, args.rows, 2ull * args.residual_stride};
+    if (!out.valid(2u) || !residual.valid(2u) ||
+        (out.overlaps(residual) && (out.ptr != residual.ptr || out.stride_bytes != residual.stride_bytes)) ||
+        !tp_quad_sources_valid(args, out, {})) return hipErrorInvalidValue;
+    tp_quad_residual_bf16_kernel<<<grid_for(args.rows * args.features), kThreads, 0, stream>>>(
+        args);
+    return hipGetLastError();
+}
+
+hipError_t launch_tp_quad_hyper_apply_bf16(const TpQuadHyperApplyArgs& args,
+                                           hipStream_t stream) {
+    if (args.out == nullptr || args.raw == nullptr || args.injection == nullptr ||
+        args.src_q[0] == nullptr || args.src_q[1] == nullptr ||
+        args.src_q[2] == nullptr || args.src_q[3] == nullptr ||
+        args.rows == 0u || args.hidden == 0u || args.hc == 0u) {
+        return hipErrorInvalidValue;
+    }
+    if (args.with_rmsnorm && (args.norm_out == nullptr || args.norm_weight == nullptr)) {
+        return hipErrorInvalidValue;
+    }
+    const uintptr_t src_align_mask = args.src_is_f32 ? 15u : 7u;
+    const uint64_t width = static_cast<uint64_t>(args.hidden) * args.hc;
+    if (args.rows > UINT32_MAX || args.q_bounds[0] != 0u ||
+        args.q_bounds[0] > args.q_bounds[1] || args.q_bounds[1] > args.q_bounds[2] ||
+        args.q_bounds[2] > args.q_bounds[3] || args.q_bounds[3] > args.rows ||
+        args.src_stride < args.hidden || args.raw_stride < width ||
+        args.output_stride < width || args.injection_stride < args.hc ||
+        (args.with_rmsnorm && args.norm_output_stride < width)) {
+        return hipErrorInvalidValue;
+    }
+    const TpQuadView out{args.out, args.rows, 2ull * args.output_stride};
+    const TpQuadView raw{args.raw, args.rows, 2ull * args.raw_stride};
+    const TpQuadView injection{args.injection, args.rows, 2ull * args.injection_stride};
+    const TpQuadView norm{args.norm_out, args.with_rmsnorm ? args.rows : 0u, 2ull * args.norm_output_stride};
+    const TpQuadView weight{args.norm_weight, args.hc, 2ull * args.hidden};
+    if (!out.valid(2u) || !raw.valid(2u) || !injection.valid(2u) || out.overlaps(injection) ||
+        (out.overlaps(raw) && (out.ptr != raw.ptr || out.stride_bytes != raw.stride_bytes)) ||
+        (args.with_rmsnorm && (!norm.valid(2u) || !weight.valid(2u) || norm.overlaps(out) ||
+                              norm.overlaps(raw) || norm.overlaps(injection) ||
+                              norm.overlaps(weight) || out.overlaps(weight))) ||
+        !tp_quad_sources_valid(args, out, norm)) return hipErrorInvalidValue;
+    const uintptr_t src_bits = reinterpret_cast<uintptr_t>(args.src_q[0]) |
+                               reinterpret_cast<uintptr_t>(args.src_q[1]) |
+                               reinterpret_cast<uintptr_t>(args.src_q[2]) |
+                               reinterpret_cast<uintptr_t>(args.src_q[3]);
+    const bool single_ok =
+        args.hidden <= 4096u && (args.hidden & 3u) == 0u &&
+        (args.src_stride & 3u) == 0u && (args.raw_stride & 3u) == 0u &&
+        (args.output_stride & 3u) == 0u &&
+        (!args.with_rmsnorm || (args.norm_output_stride & 3u) == 0u) &&
+        ((src_bits & src_align_mask) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(args.out) |
+          reinterpret_cast<uintptr_t>(args.raw) |
+          (args.with_rmsnorm ? (reinterpret_cast<uintptr_t>(args.norm_out) |
+                                reinterpret_cast<uintptr_t>(args.norm_weight))
+                             : 0u)) & 7u) == 0u;
+    const uint32_t threads = detail::rmsnorm_block_size(args.hidden);
+    if (single_ok) {
+        if (args.with_rmsnorm) {
+            if (args.src_is_f32) {
+                tp_quad_hyper_apply_single_kernel<true, true>
+                    <<<static_cast<uint32_t>(args.rows), threads, 0, stream>>>(args);
+            } else {
+                tp_quad_hyper_apply_single_kernel<true, false>
+                    <<<static_cast<uint32_t>(args.rows), threads, 0, stream>>>(args);
+            }
+        } else {
+            if (args.src_is_f32) {
+                tp_quad_hyper_apply_single_kernel<false, true>
+                    <<<static_cast<uint32_t>(args.rows), threads, 0, stream>>>(args);
+            } else {
+                tp_quad_hyper_apply_single_kernel<false, false>
                     <<<static_cast<uint32_t>(args.rows), threads, 0, stream>>>(args);
             }
         }

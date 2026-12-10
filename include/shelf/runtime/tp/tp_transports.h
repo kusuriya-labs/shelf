@@ -46,6 +46,8 @@ public:
     const char* name() const noexcept override { return "hip-p2p"; }
     Status verify() override;
     Status sum_hidden(const TpSumInvocation& invocation) override;
+    Result<bool> try_direct_sum(int rank, const TpSumTarget& target, hipStream_t stream,
+                                bool peer_written) override;
     bool supports_combine_fusion() const noexcept override;
     bool supports_fused_moe_oneshot() const noexcept override;
     std::size_t inbox_capacity() const noexcept override;
@@ -91,6 +93,12 @@ private:
     Status ensure_buffers(std::size_t bytes, std::size_t rank_count);
     Status signal_sum(const TpSumInvocation& invocation, std::size_t bytes);
     Status hier_sum_4(const TpSumInvocation& invocation, std::size_t bytes);
+    Status launch_hier_sum_4_rank(std::size_t r, std::size_t parity, const TpSumTarget& target,
+                                  void* intra_peer_target_ptr, std::size_t bytes,
+                                  hipStream_t stream, bool use_gpu_sync);
+    Status drain_consumed_for_rank(std::size_t r, std::size_t parity, hipStream_t stream);
+    Status wait_hier_done_for_rank(std::size_t r, std::size_t parity, hipStream_t stream,
+                                   uint32_t peer_mask);
     Status ensure_lm_buffers(std::size_t rows, std::size_t rank_count);
     Status enqueue_sum(const TpSumInvocation& invocation);
     shelf::gpu::DebugRingDevice debug_ring_view(std::size_t rank) const noexcept;
@@ -107,6 +115,24 @@ private:
     std::atomic<std::size_t> inbox_bytes_{0};
     std::atomic<std::uint64_t> buffer_generation_{0};
     std::vector<std::uint64_t> barrier_seq_;
+    enum class DirectPath { Fallback, OneShot, Hierarchical, Pair };
+    struct DirectShape {
+        DirectPath path;
+        uint64_t rows;
+        uint32_t stride;
+        uint32_t features;
+        ValueDType dtype;
+        TpCombineFusion fusion;
+        bool operator==(const DirectShape&) const = default;
+    };
+    struct alignas(64) DirectVote {
+        DirectShape shape[2]{};
+        std::atomic<uint64_t> published{0};
+    };
+    std::array<DirectVote, 4> direct_votes_{};
+    std::array<std::array<uint32_t, 2>, 4> hier_parity_epoch_{};
+    std::array<std::array<uint8_t, 2>, 4> hier_parity_active_{};
+    std::array<std::atomic<bool>, 2> has_pending_consumed_{{false, false}};
     std::vector<std::pair<int, void*>> retired_inbox_;
     std::array<void*, 2> fg_inbox_{{nullptr, nullptr}};
     std::array<uint32_t*, 2> fg_flags_{{nullptr, nullptr}};

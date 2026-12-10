@@ -23,7 +23,8 @@ class ReportTests(unittest.TestCase):
             for path in (inputs, vocab, bench, config):
                 path.write_bytes(path.name.encode())
             args = SimpleNamespace(name="test", data=root, model=model, bench=bench)
-            with patch.dict(os.environ, {"SHELF_API_KEY": "private-value",
+            with patch.dict(os.environ, {"PATH": os.environ.get("PATH", os.defpath),
+                            "SHELF_API_KEY": "private-value",
                             "LD_LIBRARY_PATH": temp, "SHELF_EXL3_MUL24_FUSED_DECODE": "1",
                             "SHELF_EXL3_MUL24_PREFILL_AB": "private-value"}, clear=True):
                 data = result_metadata(args, root / "results/reference", inputs, vocab)

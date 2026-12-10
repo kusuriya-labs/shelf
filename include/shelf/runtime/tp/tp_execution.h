@@ -137,6 +137,15 @@ public:
 
     virtual Status sum_hidden(const TpSumInvocation& invocation) = 0;
 
+    virtual Result<bool> try_direct_sum(int rank, const TpSumTarget& target, hipStream_t stream,
+                                        bool peer_written) {
+        (void)rank;
+        (void)target;
+        (void)stream;
+        (void)peer_written;
+        return false;
+    }
+
     virtual std::size_t inbox_capacity() const noexcept { return 0; }
 
     virtual void advance_barrier(int rank) { (void)rank; }
@@ -253,6 +262,15 @@ public:
 
     virtual Status arrive(int rank, const TpSumTarget& target, hipStream_t stream,
                           bool peer_written) = 0;
+
+    virtual Result<bool> try_direct_sum(int rank, const TpSumTarget& target, hipStream_t stream,
+                                        bool peer_written) {
+        (void)rank;
+        (void)target;
+        (void)stream;
+        (void)peer_written;
+        return false;
+    }
 
     virtual bool supports_combine_fusion() const noexcept { return false; }
 

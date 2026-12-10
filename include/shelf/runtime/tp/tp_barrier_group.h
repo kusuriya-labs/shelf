@@ -3,6 +3,7 @@
 #include <shelf/runtime/tp/tp_argmax.h>
 #include <shelf/runtime/tp/tp_execution.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <mutex>
@@ -26,6 +27,8 @@ public:
     Result<bool> agree_on_continuous_graph(bool eligible) override;
     Status arrive(int rank, const TpSumTarget& target, hipStream_t stream,
                     bool peer_written) override;
+    Result<bool> try_direct_sum(int rank, const TpSumTarget& target, hipStream_t stream,
+                                bool peer_written) override;
     bool supports_combine_fusion() const noexcept override;
     bool supports_fused_moe_oneshot() const noexcept override;
     Status peer_write_target(int rank, std::size_t bytes, hipStream_t stream,
@@ -66,6 +69,7 @@ private:
     uint64_t open_barrier_ = 0;
     uint64_t completed_barriers_ = 0;
     bool aborted_ = false;
+    std::atomic<bool> aborted_flag_{false};
     Status abort_status_;
 };
 

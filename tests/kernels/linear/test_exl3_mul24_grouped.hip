@@ -1232,6 +1232,7 @@ bool run_mod4_parity_case(uint32_t seed) {
     std::vector<float> sum_inline(plane_rows * kHidden, 0.0f);
     std::vector<float> sum_prerot(plane_rows * kHidden, 0.0f);
     std::vector<float> sum_splitk(plane_rows * kHidden, 0.0f);
+    std::vector<float> sum_fused_nt2(plane_rows * kHidden, 0.0f);
     for (uint32_t rank = 0u; rank < 4u; ++rank) {
         const uint32_t p_col = exl3::exl3_mod4_pack_for_width(exl3::kExl3Mod4AxisColN, rank, kInter);
         const uint32_t p_row = exl3::exl3_mod4_pack_for_width(exl3::kExl3Mod4AxisRowK, rank, kInter);
@@ -1327,29 +1328,70 @@ bool run_mod4_parity_case(uint32_t seed) {
         HIP_OK(hipDeviceSynchronize());
         HIP_OK(hipMemcpy(part.data(), dr_out.p, part.size() * 4, hipMemcpyDeviceToHost));
         for (size_t i = 0u; i < part.size(); ++i) sum_splitk[i] += part[i];
+
+        Dev<int8_t> dr_cg(static_cast<size_t>(plane_rows) * kHidden);
+        Dev<float> dr_sg(static_cast<size_t>(plane_rows) * (kHidden / 128u));
+        Dev<uint2> dr_chunks(group_count);
+        Dev<uint32_t> dr_chunk_count(1u);
+        HIP_OK(hipMemset(dr_chunk_count.p, 0, sizeof(uint32_t)));
+        HIP_OK(kernel::launch_exl3_grouped_activate_pair(
+            d_in.p, d_gate_suh.p, nullptr, dr_cg.p, dr_sg.p, nullptr, nullptr,
+            d_ge.p, d_gr.p, d_gc.p, nullptr, nullptr, plane_rows, kHidden, kHidden,
+            static_cast<uint64_t>(kHidden) * 2u, 0u, nullptr,
+            d_eb.p, dr_chunks.p, dr_chunk_count.p, 4u, group_count));
+        const kernel::Exl3GroupedChunkMap cm_r{dr_chunks.p, dr_chunk_count.p, 4u};
+        kernel::Exl3GemmArgs gate_p = gate_r;
+        gate_p.groups = 4u;
+        gate_p.pre_rotated_codes = dr_cg.p;
+        gate_p.pre_rotated_scales = dr_sg.p;
+        HIP_OK(kernel::launch_exl3_mul24_grouped(gate_p, 1u, kMaxLocal / 128u, group_count, nullptr, cm_r));
+        HIP_OK(kernel::launch_exl3_grouped_activate_pair(
+            d_in.p, d_up_suh.p, nullptr, dr_cg.p, dr_sg.p, nullptr, nullptr,
+            d_ge.p, d_gr.p, d_gc.p, nullptr, nullptr, plane_rows, kHidden, kHidden,
+            static_cast<uint64_t>(kHidden) * 2u, 0u, nullptr,
+            nullptr, nullptr, nullptr, 0u, 0u));
+        kernel::Exl3GemmArgs up_p = up_r;
+        up_p.groups = 4u;
+        up_p.pre_rotated_codes = dr_cg.p;
+        up_p.pre_rotated_scales = dr_sg.p;
+        HIP_OK(kernel::launch_exl3_mul24_grouped_prerot_up_swiglu_activate(
+            up_p, dr_mid.p, kMaxLocal, dr_down_suh.p, 128u * 2u,
+            dr_codes.p, dr_scales.p, 1u, kMaxLocal / 128u, group_count, nullptr, cm_r));
+        kernel::Exl3GemmArgs dn_nt2 = dn;
+        dn_nt2.groups = 4u;
+        dn_nt2.pre_rotated_codes = dr_codes.p;
+        dn_nt2.pre_rotated_scales = dr_scales.p;
+        HIP_OK(kernel::launch_exl3_mul24_grouped(dn_nt2, 2u, kHidden / 256u, group_count, nullptr, cm_r));
+        HIP_OK(hipDeviceSynchronize());
+        HIP_OK(hipMemcpy(part.data(), dr_out.p, part.size() * 4, hipMemcpyDeviceToHost));
+        for (size_t i = 0u; i < part.size(); ++i) sum_fused_nt2[i] += part[i];
     }
 
     float max_ref = 1.0f;
     float max_err_inline = 0.0f;
     float max_err_prerot = 0.0f;
     float max_err_splitk = 0.0f;
+    float max_err_fused_nt2 = 0.0f;
     for (uint32_t row = 0u; row < plane_rows; ++row) {
         if (!row_written[row]) continue;
         for (uint32_t c = 0u; c < kHidden; ++c) {
             const size_t i = static_cast<size_t>(row) * kHidden + c;
             const float ref = ref_out[i];
             if (!std::isfinite(ref) || !std::isfinite(sum_inline[i]) ||
-                !std::isfinite(sum_prerot[i]) || !std::isfinite(sum_splitk[i])) return false;
+                !std::isfinite(sum_prerot[i]) || !std::isfinite(sum_splitk[i]) ||
+                !std::isfinite(sum_fused_nt2[i])) return false;
             max_ref = std::fmax(max_ref, std::fabs(ref));
             max_err_inline = std::fmax(max_err_inline, std::fabs(sum_inline[row * kHidden + c] - ref));
             max_err_prerot = std::fmax(max_err_prerot, std::fabs(sum_prerot[row * kHidden + c] - ref));
             max_err_splitk = std::fmax(max_err_splitk, std::fabs(sum_splitk[row * kHidden + c] - ref));
+            max_err_fused_nt2 = std::fmax(max_err_fused_nt2, std::fabs(sum_fused_nt2[row * kHidden + c] - ref));
         }
     }
     const float tol = 1e-3f * max_ref;
-    const bool ok = max_err_inline <= tol && max_err_prerot <= tol && max_err_splitk <= tol;
-    std::printf("mod4-parity: max_ref=%g err_inline=%g err_prerot=%g err_splitk=%g tol=%g %s\n",
-                max_ref, max_err_inline, max_err_prerot, max_err_splitk, tol, ok ? "ok" : "FAIL");
+    const bool ok = max_err_inline <= tol && max_err_prerot <= tol &&
+                    max_err_splitk <= tol && max_err_fused_nt2 <= tol;
+    std::printf("mod4-parity: max_ref=%g err_inline=%g err_prerot=%g err_splitk=%g err_fused_nt2=%g tol=%g %s\n",
+                max_ref, max_err_inline, max_err_prerot, max_err_splitk, max_err_fused_nt2, tol, ok ? "ok" : "FAIL");
     return ok;
 }
 

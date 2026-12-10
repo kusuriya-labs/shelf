@@ -147,8 +147,9 @@ EP 軸だけで分割し、backbone / shared expert は EP group の TP reduce �
   128 要素ブロック単位で列分割し、各ランクが部分和を `MoeCombineNode`（`tp_combine = 1`）で
   合流させる。全方向 P2P が有効な 4 GPU デコード（`SHELF_TP_ONESHOT=1`、既定）では、
   `moe_combine + shared_gate (+ sigmoid) + 4-rank P2P one-shot AllReduce + hyper_apply [+ rms_norm]`
-  を単一カーネルへ融合して実行する。長文脈や少数要求のデコードでは TP=4、
-  事前充填や高並列時の合計スループットを優先する場合は EP=4・Backbone TP=2 が選択肢となる。
+  を単一カーネルへ融合して実行する。Prefill では 3 段階階層 ReduceScatter + AllGather（GPU 側原子バリアによる直接実行 `try_direct_sum`）と、
+  単一活性平面再利用による Mod-4 対応 MoE 融合 prefill（`prerot_up_swiglu_activate`＋`down` 側 `n_tiles = 2`）を自動適用する。
+  長文脈や少数要求のデコードでは TP=4、事前充填や高並列時の合計スループットを優先する場合は EP=4・Backbone TP=2 が選択肢となる。
   条件ごとの比較は [性能測定](../perf/current.md) に記載する。
 - 共有行列を分割せず、EP の層別担当も使わない構成では、backbone の TP rank 0 が共有エキスパートを計算する。
 - EP=4・expert TP=1 の語彙分割では、backbone の並列度にかかわらず、各 rank が `lm_head` の語彙行を 1/4 ずつ持つ。

@@ -1224,14 +1224,14 @@ bool moe_pre_rotate_plane(const ::shelf::runtime::Program& program,
         return false;
     const Result<MoePlanView> plan = resolve_moe_plan(program, b, ctx);
     if (!plan.ok()) return false;
-    if (plan.value().tokens * plan.value().top_k < 128u) return false;
+    if (uint64_t{plan.value().tokens} * plan.value().top_k < 128u) return false;
     const uint64_t code_bytes =
         static_cast<uint64_t>(b.activation_max_rows) * b.activation_kp;
     const uint64_t scale_bytes = static_cast<uint64_t>(b.activation_max_rows) *
                                  (b.activation_kp / 128u) * sizeof(float);
     const uint64_t aligned = (code_bytes + 255ull) & ~std::uint64_t{255ull};
     const auto& range = program.workspace.ranges[b.workspace_slot];
-    if (range.bytes < aligned + scale_bytes) return false;
+    if (aligned > range.bytes || scale_bytes > range.bytes - aligned) return false;
     out.codes = ctx.workspace + range.offset;
     out.scales = reinterpret_cast<float*>(out.codes + aligned);
     return true;
@@ -2161,14 +2161,27 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
         return e != nullptr ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 0u;
     }();
     if (ntiles_override > 1u) return kNone;
+    const bool down_can_nt2 =
+        ntiles_override == 0u &&
+        (dw.rows % (::shelf::kernel::kExl3W16A16OutBlock * 2u)) == 0u &&
+        dw.rows >= ::shelf::kernel::kExl3W16A16OutBlock * 8u &&
+        ::shelf::quantization::exl3::exl3_mod4_axis(dw.payload.exl3.exl3_mod4_packed) !=
+            ::shelf::quantization::exl3::kExl3Mod4AxisColN;
+    const bool prefer_nt2_down =
+        fuse_override == 0u && down_can_nt2 &&
+        avg_expert_rows < 64u &&
+        (avg_expert_rows >= 16u || (avg_expert_rows >= 8u && plan.tokens >= 256u));
     const uint32_t auto_fuse = avg_expert_rows >= 192u
         ? ::shelf::kernel::kExl3GroupedPrefillFuse
-        : (avg_expert_rows >= 28u
-               ? 6u
-               : (avg_expert_rows >= 16u ? 4u : ::shelf::kernel::kExl3GroupedFuse));
+        : (prefer_nt2_down
+               ? 4u
+               : (avg_expert_rows >= 28u
+                      ? 6u
+                      : (avg_expert_rows >= 16u ? 4u : ::shelf::kernel::kExl3GroupedFuse)));
     const uint32_t target_fuse = fuse_override != 0u ? fuse_override : auto_fuse;
     if (target_fuse < 4u) return kNone;
     const uint32_t actual_fuse = target_fuse >= 8u ? 8u : (target_fuse >= 6u ? 6u : 4u);
+    const uint32_t down_n_tiles = (actual_fuse == 4u && down_can_nt2) ? 2u : 1u;
 
     const auto in_res = resolve_host_value(program, ValueId{gd.input_slots[0]}, ctx);
     const auto go_res = resolve_host_value(program, ValueId{gd.output_slots[0]}, ctx);
@@ -2204,14 +2217,19 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
     if ((reinterpret_cast<uintptr_t>(gate_plane.codes) & 15u) != 0u) {
         return kNone;
     }
+    const uint32_t act_rows = plan.row_capacity;
     const uint64_t gu_code_bytes =
-        static_cast<uint64_t>(gd.activation_max_rows) * gw.cols;
+        static_cast<uint64_t>(act_rows) * gw.cols;
     const uint64_t gu_scale_bytes =
-        static_cast<uint64_t>(gd.activation_max_rows) * (gw.cols / 128u) * sizeof(float);
+        static_cast<uint64_t>(act_rows) * (gw.cols / 128u) * sizeof(float);
     const uint64_t gu_aligned = (gu_code_bytes + 255ull) & ~uint64_t{255ull};
     const uint64_t gu_total = gu_aligned + gu_scale_bytes;
+    const uint64_t out_bytes =
+        static_cast<uint64_t>(plan.row_capacity) * out.row_stride *
+        (out.dtype == ValueDType::BF16 ? 2ull : 4ull);
     void* up_scratch = nullptr;
     uint64_t up_scratch_cap = 0u;
+    bool reuse_gate_for_up = false;
     if (ctx.exl3_accum != nullptr && (reinterpret_cast<uintptr_t>(ctx.exl3_accum) & 15u) == 0u &&
         ctx.exl3_accum_bytes >= gu_total) {
         up_scratch = ctx.exl3_accum;
@@ -2222,10 +2240,14 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
         up_scratch = ctx.exl3_dense;
         up_scratch_cap = ctx.exl3_dense_bytes;
     } else {
-        return kNone;
+        reuse_gate_for_up = true;
     }
-    uint8_t* const up_codes = static_cast<uint8_t*>(up_scratch);
-    float* const up_scales = reinterpret_cast<float*>(up_codes + gu_aligned);
+    uint8_t* const up_codes = reuse_gate_for_up
+        ? gate_plane.codes
+        : static_cast<uint8_t*>(up_scratch);
+    float* const up_scales = reuse_gate_for_up
+        ? gate_plane.scales
+        : reinterpret_cast<float*>(up_codes + gu_aligned);
 
     const uint64_t total_slots = static_cast<uint64_t>(plan.tokens) * plan.top_k;
     const uint64_t chunk_bound =
@@ -2240,46 +2262,76 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
     const bool svh_aligned =
         ((reinterpret_cast<uintptr_t>(gw.payload.exl3.svh) | gw.payload.exl3.svh_batch_stride_bytes) & 7u) == 0u &&
         ((reinterpret_cast<uintptr_t>(dw.payload.exl3.svh) | dw.payload.exl3.svh_batch_stride_bytes) & 7u) == 0u;
-    const bool use_chunk_map =
-        svh_aligned && plan.experts <= 65535u && chunk_cap > 0u &&
-        chunk_cap < plan.group_capacity &&
-        up_scratch_cap >= chunk_off + chunk_total_bytes &&
-        !span_overlap(reinterpret_cast<uintptr_t>(up_codes + chunk_off),
-                      reinterpret_cast<uintptr_t>(up_codes + chunk_off + chunk_total_bytes),
-                      reinterpret_cast<uintptr_t>(out.ptr),
-                      reinterpret_cast<uintptr_t>(out.ptr) + static_cast<uint64_t>(plan.row_capacity) *
-                          out.row_stride * (out.dtype == ValueDType::BF16 ? 2u : 4u));
+    if (!svh_aligned) return kNone;
+
+    const uint64_t in_bytes =
+        static_cast<uint64_t>(plan.tokens) * in.row_stride * 2ull;
+    const uint64_t go_bytes =
+        static_cast<uint64_t>(plan.row_capacity) * go.row_stride * 2ull;
+    const uint64_t gate_code_bytes =
+        static_cast<uint64_t>(gd.activation_max_rows) * gw.cols;
+    const uint64_t gate_scale_bytes =
+        static_cast<uint64_t>(gd.activation_max_rows) * (gw.cols / 128u) * sizeof(float);
+    const uint64_t gate_total =
+        ((gate_code_bytes + 255ull) & ~uint64_t{255ull}) + gate_scale_bytes;
+    const uintptr_t gp0 = reinterpret_cast<uintptr_t>(gate_plane.codes);
+    const uintptr_t up0 = reinterpret_cast<uintptr_t>(up_codes);
+    const uintptr_t i0 = reinterpret_cast<uintptr_t>(in.ptr);
+    const uintptr_t g0 = reinterpret_cast<uintptr_t>(go.ptr);
+    const uintptr_t o0 = reinterpret_cast<uintptr_t>(out.ptr);
+
+    uint8_t* chunk_buf = nullptr;
+    bool chunk_in_up = false;
+    bool chunk_in_accum = false;
+    bool chunk_in_dense = false;
+    if (svh_aligned && plan.experts <= 65535u && chunk_cap > 0u &&
+        chunk_cap < plan.group_capacity) {
+        auto try_chunk_buf = [&](void* ptr, uint64_t cap) -> bool {
+            if (ptr == nullptr || cap < chunk_total_bytes) return false;
+            const uintptr_t cp0 = reinterpret_cast<uintptr_t>(ptr);
+            if ((cp0 & 15u) != 0u) return false;
+            if (span_overlap(cp0, cp0 + chunk_total_bytes, o0, o0 + out_bytes) ||
+                span_overlap(cp0, cp0 + chunk_total_bytes, gp0, gp0 + gate_total) ||
+                span_overlap(cp0, cp0 + chunk_total_bytes, g0, g0 + go_bytes) ||
+                span_overlap(cp0, cp0 + chunk_total_bytes, i0, i0 + in_bytes) ||
+                (!reuse_gate_for_up && span_overlap(cp0, cp0 + chunk_total_bytes, up0, up0 + gu_total))) {
+                return false;
+            }
+            chunk_buf = static_cast<uint8_t*>(ptr);
+            return true;
+        };
+        if (!reuse_gate_for_up && up_scratch_cap >= chunk_off + chunk_total_bytes &&
+            try_chunk_buf(up_codes + chunk_off, up_scratch_cap - chunk_off)) {
+            chunk_in_up = true;
+        } else if (try_chunk_buf(ctx.exl3_accum, ctx.exl3_accum_bytes)) {
+            chunk_in_accum = true;
+        } else if (try_chunk_buf(ctx.exl3_dense, ctx.exl3_dense_bytes)) {
+            chunk_in_dense = true;
+        }
+    }
+    const bool use_chunk_map = chunk_buf != nullptr;
     uint2* const chunk_map_ptr = use_chunk_map
-        ? reinterpret_cast<uint2*>(up_codes + chunk_off)
+        ? reinterpret_cast<uint2*>(chunk_buf)
         : nullptr;
     uint32_t* const chunk_count_ptr = use_chunk_map
-        ? reinterpret_cast<uint32_t*>(up_codes + chunk_off + chunk_map_bytes)
+        ? reinterpret_cast<uint32_t*>(chunk_buf + chunk_map_bytes)
         : nullptr;
-    const uint64_t up_span_total = use_chunk_map ? (chunk_off + chunk_total_bytes) : gu_total;
+    const uintptr_t cm0 = use_chunk_map ? reinterpret_cast<uintptr_t>(chunk_buf) : 0u;
+    const uint64_t cm_aligned = (chunk_total_bytes + 255ull) & ~uint64_t{255ull};
+    const uint64_t up_span_total = (use_chunk_map && chunk_in_up) ? (chunk_off + chunk_total_bytes) : gu_total;
 
     const uint64_t down_rows_cap =
         dd.activation_max_rows != 0u ? dd.activation_max_rows : plan.row_capacity;
     const uint64_t down_code_bytes = down_rows_cap * dw.cols;
     const uint64_t down_scale_bytes = down_rows_cap * (dw.cols / 128u) * sizeof(float);
     const uint64_t down_aligned = (down_code_bytes + 255ull) & ~uint64_t{255ull};
+    if (down_scale_bytes > UINT64_MAX - down_aligned) return kNone;
     const uint64_t down_total = down_aligned + down_scale_bytes;
-    const uint64_t in_bytes =
-        static_cast<uint64_t>(plan.tokens) * in.row_stride * 2ull;
-    const uint64_t go_bytes =
-        static_cast<uint64_t>(plan.row_capacity) * go.row_stride * 2ull;
-    const uint64_t out_bytes =
-        static_cast<uint64_t>(plan.row_capacity) * out.row_stride *
-        (out.dtype == ValueDType::BF16 ? 2ull : 4ull);
-    const uintptr_t gp0 = reinterpret_cast<uintptr_t>(gate_plane.codes);
-    const uintptr_t up0 = reinterpret_cast<uintptr_t>(up_codes);
-    const uintptr_t i0 = reinterpret_cast<uintptr_t>(in.ptr);
-    const uintptr_t g0 = reinterpret_cast<uintptr_t>(go.ptr);
-    const uintptr_t o0 = reinterpret_cast<uintptr_t>(out.ptr);
-    if (span_overlap(gp0, gp0 + gu_total, up0, up0 + up_span_total) ||
-        span_overlap(gp0, gp0 + gu_total, g0, g0 + go_bytes) ||
-        span_overlap(up0, up0 + up_span_total, g0, g0 + go_bytes) ||
-        span_overlap(i0, i0 + in_bytes, gp0, gp0 + gu_total) ||
-        span_overlap(i0, i0 + in_bytes, up0, up0 + up_span_total) ||
+    if ((!reuse_gate_for_up && span_overlap(gp0, gp0 + gate_total, up0, up0 + up_span_total)) ||
+        span_overlap(gp0, gp0 + gate_total, g0, g0 + go_bytes) ||
+        (!reuse_gate_for_up && span_overlap(up0, up0 + up_span_total, g0, g0 + go_bytes)) ||
+        span_overlap(i0, i0 + in_bytes, gp0, gp0 + gate_total) ||
+        (!reuse_gate_for_up && span_overlap(i0, i0 + in_bytes, up0, up0 + up_span_total)) ||
         span_overlap(i0, i0 + in_bytes, g0, g0 + go_bytes)) {
         return kNone;
     }
@@ -2288,10 +2340,11 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
         if (ptr == nullptr || cap_bytes < down_total) return false;
         const uintptr_t dp0 = reinterpret_cast<uintptr_t>(ptr);
         if ((dp0 & 15u) != 0u) return false;
-        if (span_overlap(dp0, dp0 + down_total, up0, up0 + up_span_total) ||
+        if (span_overlap(dp0, dp0 + down_total, up0, up0 + (reuse_gate_for_up ? gate_total : up_span_total)) ||
             span_overlap(dp0, dp0 + down_total, g0, g0 + go_bytes) ||
             span_overlap(dp0, dp0 + down_total, i0, i0 + in_bytes) ||
-            span_overlap(dp0, dp0 + down_total, o0, o0 + out_bytes)) {
+            span_overlap(dp0, dp0 + down_total, o0, o0 + out_bytes) ||
+            (use_chunk_map && span_overlap(dp0, dp0 + down_total, cm0, cm0 + chunk_total_bytes))) {
             return false;
         }
         down_plane.codes = static_cast<uint8_t*>(ptr);
@@ -2310,8 +2363,22 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
         const auto* uvb = program.find_value(ValueId{ud.output_slots[0]});
         if (uvb != nullptr) have_down_buf = try_down_buf(uo.ptr, uvb->bytes);
     }
-    if (!have_down_buf) {
-        have_down_buf = try_down_buf(gate_plane.codes, gu_total);
+    if (!have_down_buf && !reuse_gate_for_up) {
+        have_down_buf = try_down_buf(gate_plane.codes, gate_total);
+    }
+    if (!have_down_buf && ctx.exl3_accum != nullptr) {
+        const uint64_t off = chunk_in_accum ? cm_aligned : 0ull;
+        if (ctx.exl3_accum_bytes > off) {
+            have_down_buf = try_down_buf(
+                static_cast<uint8_t*>(ctx.exl3_accum) + off, ctx.exl3_accum_bytes - off);
+        }
+    }
+    if (!have_down_buf && ctx.exl3_dense != nullptr) {
+        const uint64_t off = chunk_in_dense ? cm_aligned : 0ull;
+        if (ctx.exl3_dense_bytes > off) {
+            have_down_buf = try_down_buf(
+                static_cast<uint8_t*>(ctx.exl3_dense) + off, ctx.exl3_dense_bytes - off);
+        }
     }
     if (!have_down_buf) return kNone;
 
@@ -2330,7 +2397,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
         const bool ov_disabled =
             (ov_disable != nullptr && ov_disable[0] != '\0' && std::strcmp(ov_disable, "0") != 0);
         const bool ov_enabled = ov_requested && !ov_disabled;
-        if (ov_enabled && exl3_prefill_swiglu_enabled() &&
+        if (ov_enabled && !reuse_gate_for_up && exl3_prefill_swiglu_enabled() &&
             index + 7u < end && up_scratch != ctx.exl3_dense &&
             ctx.exl3_xrot != nullptr && ctx.exl3_dense != nullptr && ctx.exl3_rowsum != nullptr &&
             plan.tokens >= exl3_dense_min_rows_setting() && (in.row_stride % 4u) == 0u &&
@@ -2438,8 +2505,9 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
                                 const auto& plan_range = program.workspace.ranges[gd.scratch_slot];
                                 const uintptr_t plan0 = reinterpret_cast<uintptr_t>(ctx.workspace + plan_range.offset);
                                 auto overlaps_routed = [&](uintptr_t a0, uintptr_t a1) {
-                                    return span_overlap(a0, a1, plan0, plan0 + plan_range.bytes) ||
-                                        span_overlap(a0, a1, gp0, gp0 + gu_total) ||
+                                    return (use_chunk_map && span_overlap(a0, a1, cm0, cm0 + chunk_total_bytes)) ||
+                                        span_overlap(a0, a1, plan0, plan0 + plan_range.bytes) ||
+                                        span_overlap(a0, a1, gp0, gp0 + gate_total) ||
                                         span_overlap(a0, a1, up0, up0 + up_span_total) ||
                                         span_overlap(a0, a1, g0, g0 + go_bytes) ||
                                         span_overlap(a0, a1, dp0, dp0 + down_total) ||
@@ -2464,6 +2532,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
                                     !span_overlap(ctl0, ctl0 + max_ctl_bytes, i0, i0 + in_bytes) &&
                                     !span_overlap(sdno0, sdno0 + sdno_bytes, plan0, plan0 + plan_range.bytes) &&
                                     !overlaps_shared_scratch(sdno0, sdno0 + sdno_bytes) &&
+                                    (!use_chunk_map || !span_overlap(sdno0, sdno0 + sdno_bytes, cm0, cm0 + chunk_total_bytes)) &&
                                     !span_overlap(sdno0, sdno0 + sdno_bytes, up0, up0 + up_span_total) &&
                                     !span_overlap(sdno0, sdno0 + sdno_bytes, o0, o0 + out_bytes);
                                 if (scratch_ok) {
@@ -2511,7 +2580,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
                                             if (aux != nullptr && acquire_moe_aux_stream(*aux, stream)) {
                                                 shared_plan.enabled = true;
                                                 shared_plan.defer_down_gemm =
-                                                    span_overlap(sdno0, sdno0 + sdno_bytes, gp0, gp0 + gu_total) ||
+                                                    span_overlap(sdno0, sdno0 + sdno_bytes, gp0, gp0 + gate_total) ||
                                                     span_overlap(sdno0, sdno0 + sdno_bytes, g0, g0 + go_bytes) ||
                                                     span_overlap(sdno0, sdno0 + sdno_bytes, dp0, dp0 + down_total);
                                                 shared_plan.swiglu_bf16_intermediate = (ss.flags != 0u);
@@ -2556,11 +2625,14 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
     }
 
     herr = ::shelf::kernel::launch_exl3_grouped_activate_pair(
-        in.ptr, gw.payload.exl3.suh, uw.payload.exl3.suh,
-        gate_plane.codes, gate_plane.scales, up_codes, up_scales,
+        in.ptr, gw.payload.exl3.suh, reuse_gate_for_up ? nullptr : uw.payload.exl3.suh,
+        gate_plane.codes, gate_plane.scales,
+        reuse_gate_for_up ? nullptr : up_codes,
+        reuse_gate_for_up ? nullptr : up_scales,
         g_expert, g_rows, g_count, g_base, plan.arrays.row_token,
-        gd.activation_max_rows, gw.cols, in.row_stride,
-        gw.payload.exl3.suh_batch_stride_bytes, uw.payload.exl3.suh_batch_stride_bytes,
+        act_rows, gw.cols, in.row_stride,
+        gw.payload.exl3.suh_batch_stride_bytes,
+        reuse_gate_for_up ? 0u : uw.payload.exl3.suh_batch_stride_bytes,
         stream, e_begin, chunk_map_ptr, chunk_count_ptr,
         use_chunk_map ? actual_fuse : 0u, use_chunk_map ? chunk_cap : 0u);
     if (herr != hipSuccess) {
@@ -2681,6 +2753,20 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
                                  __FILE__, __LINE__);
     }
 
+    if (reuse_gate_for_up) {
+        herr = ::shelf::kernel::launch_exl3_grouped_activate_pair(
+            in.ptr, uw.payload.exl3.suh, nullptr,
+            up_codes, up_scales, nullptr, nullptr,
+            g_expert, g_rows, g_count, g_base, plan.arrays.row_token,
+            act_rows, uw.cols, in.row_stride,
+            uw.payload.exl3.suh_batch_stride_bytes, 0u,
+            stream, nullptr, nullptr, nullptr, 0u, 0u);
+        if (herr != hipSuccess) {
+            return Status::hip_error("moe prefill up activate launch", hipGetErrorString(herr),
+                                     __FILE__, __LINE__);
+        }
+    }
+
     ::shelf::kernel::Exl3GemmArgs up_args{};
     up_args.trellis = uw.payload.exl3.codes;
     up_args.suh = uw.payload.exl3.suh;
@@ -2746,7 +2832,8 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
     down_args.svh_batch_stride = dw.payload.exl3.svh_batch_stride_bytes;
     down_args.exl3_mod4_packed = dw.payload.exl3.exl3_mod4_packed;
     herr = ::shelf::kernel::launch_exl3_mul24_grouped(
-        down_args, 1u, dw.rows / ::shelf::kernel::kExl3W16A16OutBlock,
+        down_args, down_n_tiles,
+        dw.rows / (::shelf::kernel::kExl3W16A16OutBlock * down_n_tiles),
         gemm_grid_z, stream, chunk_view);
     if (herr != hipSuccess) {
         return Status::hip_error("moe prefill down launch", hipGetErrorString(herr),
@@ -2783,7 +2870,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
         return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 8u};
     }
 
-    record_physical_launch(4u);
+    record_physical_launch(reuse_gate_for_up ? 5u : 4u);
     for (uint32_t i = 0u; i < 4u; ++i) record_optimized_op();
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 4u};
 }
