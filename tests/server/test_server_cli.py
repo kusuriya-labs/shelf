@@ -363,8 +363,60 @@ def main() -> int:
         (["--loop-cd-alpha", "2.1"], "--loop-cd-alpha must be finite and <= 2 (negative selects auto)"),
         (["--tensor-parallel", "2", "--device", "0,0"], "--device entries must be unique: 0,0"),
         (["--expert-parallel", "3", "--device", "0,1,2"], "EP=3 には Hy4 の配置表が必要です"),
+        (["--data-parallel", "0"], "--data-parallel must be >= 1"),
+        (["--dp", "2", "--device", "0,00"], "--device entries must be unique: 0,00"),
+        (["--dp", "2", "--device", "0,,1"], "bad --device: 0,,1"),
+        (["--dp", "-1"], "--data-parallel must be >= 1"),
+        (["--data-parallel", "2", "--expert-parallel", "2", "--device", "0,1,2"],
+         "--device expects 4 entries for --data-parallel 2 * --pipeline-parallel 1 * "
+         "--expert-parallel 2 * --tensor-parallel 1, got 3"),
+        (["--data-parallel", "2", "--expert-parallel", "2", "--device", "0,1,1,2"],
+         "--device entries must be unique: 0,1,1,2"),
+        (["--placement", "owners.json", "--data-parallel", "2"],
+         "Hy4-flash は --data-parallel > 1 に対応していません"),
     ):
         check_cli_error(checker, args, expected)
+
+    dp_ep2 = shelf_server.parse_args([
+        "--model-dir", "models/unused",
+        "--data-parallel", "2",
+        "--expert-parallel", "2",
+        "--device", "0,1,2,3",
+        "--max-concurrent-requests", "32",
+    ])
+    dp_ep2_argvs = shelf_server.build_replica_compute_argvs(dp_ep2)
+    checker.check("dp2-ep2-replica-count", len(dp_ep2_argvs) == 2, repr(len(dp_ep2_argvs)))
+    checker.check("dp2-ep2-replica0-device", value_of(dp_ep2_argvs[0], "--device") == "0,1",
+                  repr(value_of(dp_ep2_argvs[0], "--device")))
+    checker.check("dp2-ep2-replica1-device", value_of(dp_ep2_argvs[1], "--device") == "2,3",
+                  repr(value_of(dp_ep2_argvs[1], "--device")))
+    checker.check("dp2-ep2-replica0-ep", value_of(dp_ep2_argvs[0], "--expert-parallel") == "2",
+                  repr(value_of(dp_ep2_argvs[0], "--expert-parallel")))
+    checker.check("dp2-ep2-replica1-conc",
+                  value_of(dp_ep2_argvs[1], "--max-concurrent-requests") == "32",
+                  repr(value_of(dp_ep2_argvs[1], "--max-concurrent-requests")))
+
+    for flag in ("--tp", "--ep", "--pp"):
+        args = ["--model-dir", "models/unused", "--dp", "2", flag, "2", "--prefix-cache", "0"]
+        if flag == "--ep":
+            args += ["--backbone-tp", "2", "--dflash2-model-dir", "models/draft"]
+        replicas = shelf_server.build_replica_compute_argvs(shelf_server.parse_args(args))
+        checker.check("dp-" + flag[2:] + "-devices",
+                      [value_of(argv, "--device") for argv in replicas] == ["0,1", "2,3"])
+        if flag == "--ep":
+            checker.check("dp-draft-forwarded", all(
+                value_of(argv, "--dflash2-model-dir") == "models/draft" and
+                value_of(argv, "--backbone-tp") == "2" for argv in replicas))
+
+    dp4_auto = shelf_server.parse_args([
+        "--model-dir", "models/unused",
+        "--dp", "4",
+    ])
+    dp4_argvs = shelf_server.build_replica_compute_argvs(dp4_auto)
+    checker.check("dp4-auto-devices", dp4_auto.device == "0,1,2,3", repr(dp4_auto.device))
+    checker.check("dp4-replica-devices",
+                  [value_of(a, "--device") for a in dp4_argvs] == ["0", "1", "2", "3"],
+                  repr([value_of(a, "--device") for a in dp4_argvs]))
 
     for model_type, expected_drafts in (("qwen4_moe", "2"), ("qwen3_5_moe", "4")):
         with tempfile.TemporaryDirectory() as model_dir:

@@ -590,7 +590,8 @@ uint32_t mtp_adaptive_drafts(
     uint32_t configured_drafts,
     uint32_t active_requests,
     bool wide_verify = false,
-    bool multi_rank_async = false) noexcept;
+    bool multi_rank_async = false,
+    uint32_t world_size = 1u) noexcept;
 
 }  // namespace mtp
 

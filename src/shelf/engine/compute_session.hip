@@ -307,7 +307,23 @@ Status ComputeSession::initialize(const ComputeConfig& config,
     } else {
         memory_devices.push_back(state.config_.devices[0]);
     }
-    auto memory_result = gpu::GpuMemoryManager::create(memory_devices, memory_capacity);
+    std::size_t extra_auto_margin = 0u;
+    if (auto_arena && (state.config_.tp > 1u || state.config_.expert_parallel > 1u)) {
+        auto probe = models::probe_model(state.config_.model_dir);
+        if (!probe.ok()) return probe.status();
+        runtime::AutoArenaP2pInputs p2p;
+        p2p.tp_size = state.config_.tp;
+        p2p.ep_size = state.config_.expert_parallel;
+        p2p.backbone_tp_size = state.config_.backbone_tp;
+        p2p.max_batch_rows = state.exec_max_tokens_;
+        p2p.max_output_rows = std::min(state.exec_max_tokens_, std::max(
+            state.config_.max_concurrent_requests, state.config_.max_scheduled_output_rows));
+        p2p.hidden_size = probe.value().geometry.hidden_size;
+        p2p.vocab_size = probe.value().geometry.vocab_size;
+        extra_auto_margin = runtime::auto_arena_p2p_margin_bytes(p2p);
+    }
+    auto memory_result = gpu::GpuMemoryManager::create(
+        memory_devices, memory_capacity, extra_auto_margin);
     if (!memory_result.ok()) return memory_result.status();
     state.memory_.emplace(memory_result.release());
     for (int device : memory_devices) {

@@ -148,6 +148,7 @@ private:
         PinnedHostMapping(const PinnedHostMapping&) = delete;
         PinnedHostMapping& operator=(const PinnedHostMapping&) = delete;
         bool allocate(std::size_t payload) noexcept;
+        bool map_shared_fd(int fd, std::size_t offset, std::size_t payload, bool writable) noexcept;
         bool register_mapped() noexcept;
         [[nodiscard]] void* current_device_pointer() const noexcept;
         void release() noexcept;

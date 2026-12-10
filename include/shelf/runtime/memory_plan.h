@@ -132,6 +132,20 @@ Result<MemoryBudgetDecision> plan_memory_budget(const MemoryPlanInputs& inputs,
 // The safety margin one topology adds to the auto KV budget.
 std::size_t topology_safety_margin(MemoryTopology topology) noexcept;
 
+std::size_t tp_rank_safety_margin_bytes() noexcept;
+
+struct AutoArenaP2pInputs {
+    std::uint32_t tp_size = 1u;
+    std::uint32_t ep_size = 1u;
+    std::uint32_t backbone_tp_size = 0u;
+    std::uint32_t max_batch_rows = 0u;
+    std::uint32_t max_output_rows = 0u;
+    std::size_t hidden_size = 0u;
+    std::size_t vocab_size = 0u;
+};
+
+std::size_t auto_arena_p2p_margin_bytes(const AutoArenaP2pInputs& inputs) noexcept;
+
 // One rank's or stage's resolved KV capacity, as reported by plan_memory_budget.
 struct TopologyCapacityMember {
     std::uint32_t physical_pages = 0;

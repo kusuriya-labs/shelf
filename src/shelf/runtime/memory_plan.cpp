@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <limits>
 #include <string>
 
 namespace shelf {
@@ -12,6 +13,7 @@ namespace runtime {
 namespace {
 
 constexpr std::size_t kPipelineKvSafetyBytes = 2ull * 1024ull * 1024ull * 1024ull;
+constexpr std::size_t kTpRankSafetyMarginBytes = 16ull * 1024ull * 1024ull;
 
 std::uint64_t ceil_div_u64(std::uint64_t value, std::uint64_t divisor) {
     return divisor == 0u ? 0u : (value + divisor - 1u) / divisor;
@@ -21,6 +23,47 @@ std::uint64_t ceil_div_u64(std::uint64_t value, std::uint64_t divisor) {
 
 std::size_t topology_safety_margin(MemoryTopology topology) noexcept {
     return topology == MemoryTopology::PipelineParallel ? kPipelineKvSafetyBytes : 0u;
+}
+
+std::size_t tp_rank_safety_margin_bytes() noexcept {
+    return kTpRankSafetyMarginBytes;
+}
+
+std::size_t auto_arena_p2p_margin_bytes(const AutoArenaP2pInputs& inputs) noexcept {
+    const std::uint32_t tp = std::max<std::uint32_t>(1u, inputs.tp_size);
+    const std::uint32_t ep = std::max<std::uint32_t>(1u, inputs.ep_size);
+    if (tp <= 1u && ep <= 1u) return 0u;
+
+    const bool hybrid_backbone_tp =
+        tp == 1u && ep > 1u && inputs.backbone_tp_size > 1u && inputs.backbone_tp_size < ep &&
+        (ep % inputs.backbone_tp_size) == 0u;
+    std::size_t peer_slots = 0u;
+    if (hybrid_backbone_tp) {
+        peer_slots = static_cast<std::size_t>(inputs.backbone_tp_size - 1u) +
+                     static_cast<std::size_t>(ep - 1u);
+    } else if (tp == 1u && ep > 1u) {
+        peer_slots = static_cast<std::size_t>(ep - 1u);
+    } else if (tp > 1u && ep > 1u) {
+        peer_slots = static_cast<std::size_t>(tp - 1u) + static_cast<std::size_t>(ep - 1u);
+    } else {
+        peer_slots = static_cast<std::size_t>(tp - 1u);
+    }
+    if (peer_slots == 0u) return 0u;
+
+    constexpr auto limit = std::numeric_limits<std::size_t>::max();
+    auto multiply = [](std::size_t a, std::size_t b) {
+        return b != 0u && a > limit / b ? limit : a * b;
+    };
+    const auto output_bytes = multiply(multiply(inputs.max_output_rows, inputs.vocab_size), sizeof(float));
+    const auto token_bytes = multiply(multiply(inputs.max_batch_rows, inputs.hidden_size), 8u);
+    const auto inbox = std::max(output_bytes, token_bytes);
+    constexpr std::size_t probe = 1u << 20;
+    std::size_t per_peer = probe + sizeof(void*);
+    if (inbox > probe) {
+        if (inbox > limit - per_peer - sizeof(void*)) return limit;
+        per_peer += inbox + sizeof(void*);
+    }
+    return multiply(2u * peer_slots, per_peer);
 }
 
 Result<std::size_t> arena_free_bytes(std::size_t capacity, std::size_t used) noexcept {

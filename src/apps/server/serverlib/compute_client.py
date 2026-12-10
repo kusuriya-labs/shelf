@@ -54,6 +54,7 @@ def new_random_seed() -> int:
 
 
 def _set_parent_death_signal() -> None:
+    os.setpgrp()
     if _libc is None:
         return
     _libc.prctl(_PR_SET_PDEATHSIG, int(signal.SIGTERM))
@@ -61,6 +62,10 @@ def _set_parent_death_signal() -> None:
 
 class ComputeError(RuntimeError):
     """Raised when the compute process fails or reports an error event."""
+
+
+class ComputeUnavailableError(ComputeError):
+    pass
 
 
 class ComputeInvalidArgument(ComputeError):
@@ -149,12 +154,25 @@ class ComputeKVStats:
 
 
 class AsyncComputeClient:
-    def __init__(self, argv: list[str], max_inflight: int = 4, log=None, startup_timeout: float = 300.0):
+    def __init__(
+        self,
+        argv: list[str],
+        max_inflight: int = 4,
+        log=None,
+        startup_timeout: float = 300.0,
+        env: Optional[dict[str, str]] = None,
+        pass_fds: tuple[int, ...] = (),
+        log_prefix: str = "[compute] ",
+    ):
         self._token_trace_path = os.environ.get("SHELF_DFLASH2_TOKEN_TIMESTAMPS")
         self._token_trace: dict[int, list[int]] = {}
         self._startup_timeout = startup_timeout
         self._argv = list(argv)
+        self._env = dict(env) if env is not None else None
+        self._pass_fds = tuple(pass_fds)
+        self._log_prefix = log_prefix
         self._log = log if log is not None else sys.stderr
+        self._process_group: Optional[int] = None
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._mailboxes: dict[int, asyncio.Queue] = {}
         self._control: asyncio.Queue = asyncio.Queue()
@@ -182,6 +200,10 @@ class AsyncComputeClient:
         subprocess_kwargs = {}
         if _libc is not None:
             subprocess_kwargs["preexec_fn"] = _set_parent_death_signal
+        if self._env is not None:
+            subprocess_kwargs["env"] = self._env
+        if self._pass_fds:
+            subprocess_kwargs["pass_fds"] = self._pass_fds
         self._proc = await asyncio.create_subprocess_exec(
             *self._argv,
             stdin=asyncio.subprocess.PIPE,
@@ -190,11 +212,12 @@ class AsyncComputeClient:
             limit=_STDOUT_LIMIT_BYTES,
             **subprocess_kwargs,
         )
+        self._process_group = self._proc.pid if _libc is not None else None
         self._stdout_task = asyncio.create_task(self._read_stdout())
         self._stderr_task = asyncio.create_task(self._read_stderr())
         try:
             pong = await self.ping(timeout=self._startup_timeout)
-        except Exception:
+        except BaseException:
             await self.shutdown(timeout=2.0)
             raise
         self.capabilities = ComputeCapabilities.from_pong(pong)
@@ -212,7 +235,7 @@ class AsyncComputeClient:
                 line = await stdout.readline()
 
                 if not line:
-                    await self._broadcast_error(ComputeError(
+                    await self._broadcast_error(ComputeUnavailableError(
                         f"compute process exited with code {self._proc.returncode}"))
                     return
 
@@ -250,7 +273,7 @@ class AsyncComputeClient:
         except Exception as exc:  # noqa: BLE001 - reader death must reach pending requests
             error = ComputeProtocolError(f"compute stdout reader failed: {exc}")
             await self._broadcast_error(error)
-            self._log.write(f"[compute] stdout reader failed: {exc}\n")
+            self._log.write(f"{self._log_prefix}stdout reader failed: {exc}\n")
             self._log.flush()
 
     async def _read_stderr(self) -> None:
@@ -263,7 +286,7 @@ class AsyncComputeClient:
                 if not line:
                     return
                 text = line.decode("utf-8", errors="replace")
-                self._log.write("[compute] " + text)
+                self._log.write(self._log_prefix + text)
                 self._log.flush()
                 if trace_path:
                     try:
@@ -274,7 +297,7 @@ class AsyncComputeClient:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - losing stderr must be visible
-            self._log.write(f"[compute] stderr reader failed: {exc}\n")
+            self._log.write(f"{self._log_prefix}stderr reader failed: {exc}\n")
             self._log.flush()
 
     async def _broadcast_error(self, exc: ComputeError) -> None:
@@ -285,12 +308,27 @@ class AsyncComputeClient:
                 mailbox.put_nowait(exc)
             self._control.put_nowait(exc)
         proc = self._proc
-        if not self._closing and proc is not None and proc.returncode is None:
+        if not self._closing and proc is not None:
+            self._signal_children(signal.SIGKILL)
+            await proc.wait()
+            self._process_group = None
+
+    def _signal_children(self, sig: signal.Signals) -> None:
+        proc = self._proc
+        if proc is None:
+            return
+        group = self._process_group
+        if group is not None and group == proc.pid and group > 1 and group != os.getpgrp():
             try:
-                proc.kill()
+                os.killpg(group, sig)
+            except ProcessLookupError:
+                self._process_group = None
+            return
+        if proc.returncode is None:
+            try:
+                proc.send_signal(sig)
             except ProcessLookupError:
                 pass
-            await proc.wait()
 
     # ----------------------------------------------------------------- protocol
 
@@ -385,6 +423,10 @@ class AsyncComputeClient:
             self._mailboxes.pop(request_id, None)
             self._inflight -= 1
             self._state_changed.notify_all()
+
+    @property
+    def max_inflight(self) -> int:
+        return self._max_inflight
 
     @property
     def inflight(self) -> int:
@@ -626,34 +668,31 @@ class AsyncComputeClient:
             self._shutdown_started = True
 
         proc = self._proc
-        if proc is None or proc.returncode is not None:
+        if proc is None:
             return
 
-        try:
+        async def graceful_shutdown() -> None:
             await self._send({"op": "shutdown"})
-        except ComputeError:
-            pass
-        else:
+            await proc.wait()
+
+        if proc.returncode is None:
             try:
-                while True:
-                    event = await asyncio.wait_for(self._control.get(), timeout=timeout)
-                    if isinstance(event, Exception):
-                        break
-                    if event.get("event") == "shutdown":
-                        break
-            except asyncio.TimeoutError:
+                await asyncio.wait_for(graceful_shutdown(), timeout=timeout)
+            except (ComputeError, asyncio.TimeoutError):
                 pass
-
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
-            proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=timeout)
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
-
+        self._signal_children(signal.SIGTERM)
+        if self._process_group is not None:
+            deadline = asyncio.get_running_loop().time() + timeout
+            while self._process_group is not None and asyncio.get_running_loop().time() < deadline:
+                try:
+                    os.killpg(self._process_group, 0)
+                except ProcessLookupError:
+                    self._process_group = None
+                    break
+                await asyncio.sleep(0.05)
+        self._signal_children(signal.SIGKILL)
+        self._process_group = None
+        await proc.wait()
         for task in (self._stdout_task, self._stderr_task):
             if task is not None and not task.done():
                 task.cancel()

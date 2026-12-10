@@ -18,6 +18,7 @@ shelf-server
     ├── openai_protocol.py      request validation / wire encoding
     ├── responses_protocol.py   Responses API validation / wire encoding
     ├── chat_service.py         HF messages -> chat template -> compute -> response parser
+    ├── replica_router.py       multi-replica DP router (prefix affinity + load balance)
     └── compute_client.py       asyncio native JSONL client
     │ persistent JSONL stdio
     ▼
@@ -38,12 +39,16 @@ compute の親プロセス死亡時の扱い:
 - server が SIGKILL などで cleanup を実行できない場合も、compute subprocess には
   Linux の `PR_SET_PDEATHSIG(SIGTERM)` が設定されるため、server の終了に追従して
   compute も終了する。
-- `ping` に失敗した起動途中の compute も `shutdown()` で停止する。
+- `ping` に失敗した起動途中の compute も `shutdown()` で停止する。各レプリカは専用のプロセスグループを持ち、終了要求後も残る子プロセスには SIGTERM、期限を過ぎると SIGKILL を送る。
+
+DP 起動時の PLE テーブルはサーバーが作る匿名 memfd に置く。各レプリカが独立してファイルを開いて排他ロックを取得し、全行の書き込み後に完了フラグを設定する。公開済みのヘッダーがモデルと一致する場合だけ共有ページを使う。
 
 ## Supported
 
+- `GET /health`（単体時は稼働可否、DP 時は各レプリカの負荷・Prefix ヒット数・稼働サマリーを含む）
+- `GET /readiness`（1 つ以上の健全レプリカが応答可能なら 200、全停止時は 503）
 - `GET /v1/models`（各 model に `context_length` を含む）
-- `GET /v1/meta`（起動オプションの正本値、`inflight` / `queued`、compute の `kv_cache`）
+- `GET /v1/meta`（起動オプションの正本値、`data_parallel`、`inflight` / `queued`、compute の `kv_cache`、DP 時は `replicas`）
 - `POST /v1/chat/completions` と `POST /v1/responses`（非 stream / SSE）
 - 構造化出力: Chat の `json_object` / `json_schema`、Responses の `text.format`
   （`text` / `json_object` / `json_schema`）、strict tool schema の subset（[server.md](../user/server.md)）

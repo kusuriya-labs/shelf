@@ -14,7 +14,8 @@ namespace {
 
 constexpr std::size_t kAutoMarginBytes = 820ull * 1024ull * 1024ull;
 
-Result<std::size_t> resolve_capacity(int physical_device, std::size_t capacity_bytes) {
+Result<std::size_t> resolve_capacity(int physical_device, std::size_t capacity_bytes,
+                                     std::size_t extra_auto_margin_bytes) {
     if (capacity_bytes != 0u) {
         return capacity_bytes;
     }
@@ -30,22 +31,37 @@ Result<std::size_t> resolve_capacity(int physical_device, std::size_t capacity_b
         return Status::insufficient_memory(
             "no VRAM available for the arena", __FILE__, __LINE__);
     }
-    const std::size_t capacity = free_bytes > kAutoMarginBytes
-        ? free_bytes - kAutoMarginBytes
+    const std::size_t margin =
+        extra_auto_margin_bytes <= (static_cast<std::size_t>(-1) - kAutoMarginBytes)
+            ? kAutoMarginBytes + extra_auto_margin_bytes
+            : static_cast<std::size_t>(-1);
+    if (extra_auto_margin_bytes != 0u && free_bytes <= margin) {
+        return Status::insufficient_memory("P2P reserve exceeds free VRAM", __FILE__, __LINE__);
+    }
+    const std::size_t capacity = free_bytes > margin
+        ? free_bytes - margin
         : free_bytes / 2u;
     if (capacity == 0u) {
         return Status::insufficient_memory(
             "no VRAM available for the arena", __FILE__, __LINE__);
     }
-    std::fprintf(stderr, "ARENA auto: device=%d free=%s capacity=%s\n", physical_device,
-                 format_gib(free_bytes).c_str(), format_gib(capacity).c_str());
+    if (extra_auto_margin_bytes != 0u) {
+        std::fprintf(stderr, "ARENA auto: device=%d free=%s capacity=%s p2p_margin=%s\n",
+                     physical_device, format_gib(free_bytes).c_str(),
+                     format_gib(capacity).c_str(),
+                     format_gib(extra_auto_margin_bytes).c_str());
+    } else {
+        std::fprintf(stderr, "ARENA auto: device=%d free=%s capacity=%s\n", physical_device,
+                     format_gib(free_bytes).c_str(), format_gib(capacity).c_str());
+    }
     return capacity;
 }
 
 }  // namespace
 
 Result<GpuMemoryManager> GpuMemoryManager::create(const std::vector<int>& devices,
-                                                  std::size_t capacity_bytes) {
+                                                  std::size_t capacity_bytes,
+                                                  std::size_t extra_auto_margin_bytes) {
     if (devices.empty()) {
         return Status::invalid_argument("devices must not be empty", __FILE__, __LINE__);
     }
@@ -61,7 +77,7 @@ Result<GpuMemoryManager> GpuMemoryManager::create(const std::vector<int>& device
     GpuMemoryManager manager;
     manager.devices_.reserve(devices.size());
     for (int device : devices) {
-        auto capacity = resolve_capacity(device, capacity_bytes);
+        auto capacity = resolve_capacity(device, capacity_bytes, extra_auto_margin_bytes);
         if (!capacity.ok()) return capacity.status();
         auto arena_result = GpuArena::create(device, capacity.value());
         if (!arena_result.ok()) return arena_result.status();

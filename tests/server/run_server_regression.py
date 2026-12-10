@@ -19,6 +19,7 @@ DEFAULT_TIMEOUT_SECONDS = 600
 GROUPS = OrderedDict([
     ("core", [
         "test_server_cli.py",
+        "test_replica_router.py",
         "test_compute_client_reader.py",
         "test_dflash2_grammar_protocol.py",
         "test_compute_adaptive_c32.py",

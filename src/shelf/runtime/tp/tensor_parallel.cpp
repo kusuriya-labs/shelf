@@ -331,8 +331,8 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
     budget_inputs.prefix_capture_bytes = plan.prefix_capture;
     budget_inputs.draft_runtime_bytes = plan.draft_runtime + plan.draft_weights;
     budget_inputs.mtp_reserve_bytes = plan.draft_runtime_mtp;
-    if (config.drafter_config != nullptr && budget_inputs.safety_margin_bytes == 0u) {
-        budget_inputs.safety_margin_bytes = 16ull * 1024ull * 1024ull;
+    if (budget_inputs.safety_margin_bytes == 0u) {
+        budget_inputs.safety_margin_bytes = tp_rank_safety_margin_bytes();
     }
     budget_inputs.page_tokens = config.page_tokens;
     budget_inputs.num_attention_layers = attention_layers;

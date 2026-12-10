@@ -128,3 +128,32 @@ EP=2（`--expert-parallel 2 --tensor-parallel 1`、`axes_overlap` により atte
 単発および継続バッチで MTP を使う場合は `--mtp --mtp-drafts 2` を追加する。融合 Verify の範囲は BF16 KV で 2～8 行、ROTG4 KV で 2～16 行。バッチ全体の検証行数が上限を超えると標準経路を使う。単発の MTP とツリーを使わない DFlash2 は既定で候補をまとめて検証する。greedy でも通常生成と選択する ID が分岐する場合がある。候補を 1 行ずつ検証するには `SHELF_MOE_SERIAL_VERIFY=1` を指定する。
 
 単発・継続バッチの速度と greedy ID の比較は [性能記録](../perf/current.md#行数制限を適用した構成での再測定) を参照。
+
+## 4 枚の R9700 で `shelf-server` のマルチレプリカ Data Parallel（`DP=2 × EP=2` / `DP=4`）を実行する
+
+`shelf-server` の `--data-parallel`（別名 `--dp`）を使うと、複数の独立した `shelf-compute` レプリカを並列起動し、単一の OpenAI 互換エンドポイントから Prefix アフィニティ認識＋負荷分散ルーティングで処理できる。
+
+- **`DP=2 × EP=2`（大容量 KV・長文 512Ki/1Mi コンテキスト重視）**:
+  同一 PCIe スイッチ上のペア（`0,1` と `2,3`）ごとに EP=2 レプリカを 2 基起動する。
+
+```bash
+./build/shelf-server \
+    --model-dir "$MODEL" \
+    --data-parallel 2 --expert-parallel 2 --device 0,1,2,3 \
+    --kv-cache-dtype rotg4:k4v4 --max-seq-len 524288 \
+    --max-concurrent-requests 32 --max-num-batched-tokens 2048 --prefill-chunk 2048 \
+    --mtp --mtp-drafts 2 --prefix-cache 1 --port 8123
+```
+
+- **`DP=4`（4× TP=1、最大スループット重視）**:
+
+```bash
+./build/shelf-server \
+    --model-dir "$MODEL" \
+    --data-parallel 4 --device 0,1,2,3 \
+    --kv-cache-dtype rotg4:k4v4 --max-seq-len 32768 \
+    --max-concurrent-requests 16 --max-num-batched-tokens 2048 --prefill-chunk 2048 \
+    --mtp --mtp-drafts 2 --prefix-cache 1 --port 8123
+```
+
+`--max-concurrent-requests` は 1 レプリカあたりの同時実行数であり、クラスタ合計は `data_parallel * max_concurrent_requests` となる。一部のレプリカが停止しても、新しいリクエストは稼働中のレプリカが処理する。各レプリカの稼働状態・負荷・Prefix ヒット数は `GET /health` および `GET /v1/meta` で確認できる。Linux 環境では PLE テーブルの物理ページを匿名 `memfd` 経由でレプリカ間共有する。

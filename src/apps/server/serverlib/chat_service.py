@@ -28,7 +28,12 @@ from typing import Any, AsyncIterator, Optional
 
 from shelf_chat import codec, reasoning
 
-from .compute_client import ComputeCancelled, ComputeError, ComputeInvalidArgument
+from .compute_client import (
+    ComputeCancelled,
+    ComputeError,
+    ComputeInvalidArgument,
+    ComputeUnavailableError,
+)
 from .openai_protocol import (
     DEFAULT_ANSWER_RESERVE_TOKENS,
     DEFAULT_REASONING_CLOSE_MODE,
@@ -542,6 +547,8 @@ class ChatService:
             )
         except ComputeInvalidArgument as exc:
             raise OpenAIProtocolError(str(exc), param=None) from exc
+        except ComputeUnavailableError as exc:
+            raise ChatServiceError(str(exc), code="service_unavailable", status=503) from exc
         except ComputeCancelled as exc:
             raise ChatServiceError(str(exc), code="cancelled") from exc
         except ComputeError as exc:
@@ -657,6 +664,8 @@ class ChatService:
                     return
         except ComputeInvalidArgument as exc:
             raise OpenAIProtocolError(str(exc)) from exc
+        except ComputeUnavailableError as exc:
+            raise ChatServiceError(str(exc), code="service_unavailable", status=503) from exc
         except ComputeError as exc:
             raise ChatServiceError(str(exc), code="compute_error") from exc
         finally:
@@ -679,6 +688,8 @@ class ChatService:
                     break
         except ComputeInvalidArgument as exc:
             raise OpenAIProtocolError(str(exc)) from exc
+        except ComputeUnavailableError as exc:
+            raise ChatServiceError(str(exc), code="service_unavailable", status=503) from exc
         except ComputeError as exc:
             raise ChatServiceError(str(exc), code="compute_error") from exc
         finally:
@@ -741,6 +752,8 @@ class ChatService:
                     break
         except ComputeInvalidArgument as exc:
             raise OpenAIProtocolError(str(exc)) from exc
+        except ComputeUnavailableError as exc:
+            raise ChatServiceError(str(exc), code="service_unavailable", status=503) from exc
         except ComputeError as exc:
             raise ChatServiceError(str(exc), code="compute_error") from exc
         finally:
@@ -829,6 +842,8 @@ class ChatService:
                     break
         except ComputeInvalidArgument as exc:
             raise OpenAIProtocolError(str(exc)) from exc
+        except ComputeUnavailableError as exc:
+            raise ChatServiceError(str(exc), code="service_unavailable", status=503) from exc
         except ComputeError as exc:
             raise ChatServiceError(str(exc), code="compute_error") from exc
         finally:

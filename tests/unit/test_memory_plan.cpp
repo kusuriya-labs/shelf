@@ -513,6 +513,54 @@ int main() {
               "the shared report keeps the same required bytes");
     }
 
+    {
+        check(rt::tp_rank_safety_margin_bytes() == 16ull * 1024ull * 1024ull,
+              "TP rank safety margin is 16 MiB");
+        auto in = base_inputs();
+        in.arena_capacity = 2ull * 1024ull * 1024ull * 1024ull;
+        in.safety_margin_bytes = rt::tp_rank_safety_margin_bytes();
+        auto decision = rt::plan_memory_budget(in, rt::MemoryTopology::TensorParallel);
+        check(decision.ok() && decision.value().reserve.safety == 16ull * 1024ull * 1024ull,
+              "TP safety margin applies to AR launches");
+
+        rt::AutoArenaP2pInputs single{};
+        single.max_batch_rows = 2048u;
+        single.max_output_rows = 64u;
+        single.hidden_size = 2048u;
+        single.vocab_size = 248320u;
+        check(rt::auto_arena_p2p_margin_bytes(single) == 0u,
+              "single GPU auto arena has zero P2P margin");
+
+        rt::AutoArenaP2pInputs ep2 = single;
+        ep2.ep_size = 2u;
+        ep2.max_output_rows = 192u;
+        const std::size_t inbox_192 = 192ull * 248320ull * sizeof(float) + (1u << 20) + 2u * sizeof(void*);
+        check(rt::auto_arena_p2p_margin_bytes(ep2) == 2ull * 1ull * inbox_192,
+              "EP=2 reserves double-buffered inbox for 1 peer");
+
+        ep2.backbone_tp_size = 2u;
+        check(rt::auto_arena_p2p_margin_bytes(ep2) == 2ull * inbox_192,
+              "overlapping EP and backbone group shares one inbox");
+
+        rt::AutoArenaP2pInputs ep4 = single;
+        ep4.ep_size = 4u;
+        ep4.max_output_rows = 192u;
+        check(rt::auto_arena_p2p_margin_bytes(ep4) == 2ull * 3ull * inbox_192,
+              "EP=4 reserves double-buffered inbox for 3 peers");
+
+        rt::AutoArenaP2pInputs ep4_btp2 = ep4;
+        ep4_btp2.backbone_tp_size = 2u;
+        check(rt::auto_arena_p2p_margin_bytes(ep4_btp2) == 2ull * 4ull * inbox_192,
+              "EP=4 + btp=2 reserves double-buffered inbox for TP and EP peers");
+
+        rt::AutoArenaP2pInputs tp2_ep2 = single;
+        tp2_ep2.tp_size = 2u;
+        tp2_ep2.ep_size = 2u;
+        tp2_ep2.max_output_rows = 192u;
+        check(rt::auto_arena_p2p_margin_bytes(tp2_ep2) == 2ull * 2ull * inbox_192,
+              "TP=2 x EP=2 reserves double-buffered inbox for 2 peer groups");
+    }
+
     std::printf("test_memory_plan: %s\n", g_failed == 0 ? "PASS" : "FAIL");
     return g_failed == 0 ? 0 : 1;
 }

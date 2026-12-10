@@ -28,7 +28,7 @@ Result<DeviceBatchContextStorage> create_device_batch_context(gpu::GpuArena& are
     auto t_ids = allocate_tensor<int32_t>(arena, max_tokens);
     if (!t_ids.ok()) return t_ids.status();
     s.token_ids = t_ids.release();
-    auto t_req = allocate_tensor<DeviceRequestDescriptor>(arena, max_requests * 3u);
+    auto t_req = allocate_tensor<DeviceRequestDescriptor>(arena, static_cast<std::size_t>(max_requests) * 3u);
     if (!t_req.ok()) return t_req.status();
     s.requests = t_req.release();
     auto t_slots = allocate_tensor<uint32_t>(arena, max_tokens);

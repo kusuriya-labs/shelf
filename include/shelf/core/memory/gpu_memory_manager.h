@@ -18,7 +18,8 @@ public:
     // capacity_bytes == 0 sizes each device's arena from its free VRAM minus the runtime
     // margin. A non-zero capacity is applied to every device.
     static Result<GpuMemoryManager> create(const std::vector<int>& devices,
-                                           std::size_t capacity_bytes = 0);
+                                           std::size_t capacity_bytes = 0,
+                                           std::size_t extra_auto_margin_bytes = 0);
 
     ~GpuMemoryManager() noexcept;
 

@@ -19,6 +19,8 @@ http://127.0.0.1:8000/v1
 
 対応範囲は次のとおり。
 
+* `GET /health`
+* `GET /readiness`
 * `GET /v1/models`
 * `GET /v1/meta`
 * `POST /v1/chat/completions`（非stream / stream）
@@ -86,7 +88,7 @@ Ready.
 | `--max-num-batched-tokens MAX_NUM_BATCHED_TOKENS` | 1ステップのトークン数の上限。executor の行数もこの値から決まる（既定 8192） |
 | `--prefill-chunk PREFILL_CHUNK` | 1 ステップの prefill token 数と executor の行数上限（既定は 8192、Hy4 は 1024） |
 | `--kv-pool-tokens KV_POOL_TOKENS` | Hy4 共有 KV ページプールの総 token 容量（未指定時は VRAM から自動算出） |
-| `--max-concurrent-requests MAX_CONCURRENT_REQUESTS` | max in-flight requests (default 4) |
+| `--max-concurrent-requests MAX_CONCURRENT_REQUESTS` | max in-flight requests per replica (default 4) |
 | `--prefill-decode-interval PREFILL_DECODE_INTERVAL` | prefill が N 回連続したら decode を優先する（既定 1、0 で無効） |
 | `--inference-budget-tokens INFERENCE_BUDGET_TOKENS` | max generated tokens per request (default 32768) |
 | `--large-context-tokens LARGE_CONTEXT_TOKENS` | prompt tokens above which the larger inference budget applies (default 262144) |
@@ -96,11 +98,12 @@ Ready.
 | `--answer-reserve-tokens ANSWER_RESERVE_TOKENS` | default answer token reserve kept when a thinking budget is active (default 2048) |
 | `--reasoning-close-mode {soft,hard}` | how to close thinking at reasoning_budget_tokens: soft or hard (default soft) |
 | `--arena-gib N\|auto\|-N` | arena GiB: N - 0.3 (N > 0.3); -N = total VRAM minus (N + 0.3); auto = free VRAM minus 0.8 GiB (default auto) |
-| `--device DEVICE` | comma separated GPU devices, one per rank; count must match pipeline_parallel * expert_parallel * tensor_parallel (default 0) |
-| `--tensor-parallel {1,2,4}` | tensor parallel size forwarded to compute (default 1) |
-| `--expert-parallel {1,2,3,4}` | expert parallel size forwarded to compute (default 1) |
+| `--device DEVICE` | comma separated GPU devices, one per rank; count must match data_parallel * pipeline_parallel * expert_parallel * tensor_parallel (default 0; auto-assigned 0..N-1 when --data-parallel > 1) |
+| `--data-parallel N, --dp N` | number of independent compute replicas routed by prefix affinity and load (default 1) |
+| `--tensor-parallel {1,2,4}, --tp {1,2,4}` | tensor parallel size forwarded to compute (default 1) |
+| `--expert-parallel {1,2,3,4}, --ep {1,2,3,4}` | expert parallel size forwarded to compute (default 1) |
 | `--backbone-tp {0,1,2}` | backbone TP size within EP stage (0 = auto, 1, 2) |
-| `--pipeline-parallel {1,2,4}` | pipeline parallel size forwarded to compute (default 1) |
+| `--pipeline-parallel {1,2,4}, --pp {1,2,4}` | pipeline parallel size forwarded to compute (default 1) |
 | `--kv-cache-dtype KV_CACHE_DTYPE` | KV cache dtype (default bf16) |
 | `--page-tokens PAGE_TOKENS` | paged KV page size in tokens (default 16) |
 | `--mtp-window MTP_WINDOW` | MTP draft attention window in tokens (0 = full context) |
@@ -337,11 +340,33 @@ usage チャンクの例:
 }
 ```
 
-### readiness
+### health / readiness
 
-`GET /readiness` は compute プロセスが生存していれば `{"ready": true}` を返す。
+`GET /health` は稼働中の compute レプリカが 1 つ以上あれば HTTP 200（`{"status": "ok", "healthy": true, "ready": true}`）を返し、全レプリカが停止していれば HTTP 503 を返す。`--data-parallel N`（`N > 1`）指定時は、これに加えて `data_parallel`、`healthy_replicas`、および各レプリカの負荷・Prefix ヒット数・稼働状態を含む `replicas` 配列を返す。
+
+`GET /readiness` は稼働中の compute プロセスが存在すれば `{"ready": true}` を返す。
 生存していない場合は `{"ready": false}` を status 503 で返す。
 Kubernetes の readiness probe などに使う。
+
+### マルチレプリカ Data Parallel（`--data-parallel` / `--dp`）
+
+複数の GPU で独立した `shelf-compute` レプリカを並列起動し、単一の HTTP エンドポイントから
+Prefix アフィニティ＋最小負荷ルーティングで振り分ける。
+
+- `--device` の GPU 数は `data_parallel * pipeline_parallel * expert_parallel * tensor_parallel` と一致させる（重複不可）。`--data-parallel > 1` で `--device` を省略すると `0..N-1` を自動割り当てする。
+- デバイスは先頭から連続するグループに分割されるため、PCIe スイッチ局所性を維持できる。例: `--data-parallel 2 --expert-parallel 2 --device 0,1,2,3` ではレプリカ 0 が `0,1`、レプリカ 1 が `2,3` を担当する。
+- `--max-concurrent-requests` は **1 レプリカあたり** の同時実行上限であり、クラスタ全体の上限は `data_parallel * max_concurrent_requests` である。
+- 各リクエストのトークン列から先頭ブロック単位のハッシュを計算し、最長一致 Prefix を持つ健全レプリカへ優先ルーティングする（飽和時や負荷偏り時は最小負荷の健全レプリカへ自動退避する）。
+- Linux 環境では `--data-parallel > 1` 起動時に匿名 `memfd` を介して PLE テーブルの物理ページをレプリカ間で共有する。共有できない場合は各レプリカが通常の読み込み経路を使う。
+
+```bash
+./build/shelf-server \
+    --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
+    --data-parallel 2 --expert-parallel 2 --device 0,1,2,3 \
+    --kv-cache-dtype rotg4:k4v4 --max-seq-len 524288 \
+    --max-concurrent-requests 32 --max-num-batched-tokens 2048 --prefill-chunk 2048 \
+    --mtp --mtp-drafts 2 --prefix-cache 1 --port 8123
+```
 
 ### metadata
 

@@ -347,19 +347,25 @@ int main() {
         check(mtp_adaptive_drafts(2u, 8u, true) == 2u, "adaptive b=8 keeps K=2");
         check(mtp_adaptive_drafts(2u, 16u, true) == 2u, "adaptive b=16 keeps K=2");
         check(mtp_adaptive_drafts(2u, 17u, true) == 1u, "adaptive b=17 drops to K=1");
-        check(mtp_adaptive_drafts(2u, 32u, true) == 1u, "adaptive b=32 keeps K=1");
-        check(mtp_adaptive_drafts(2u, 33u, true) == 0u, "adaptive b=33 switches to AR");
+        check(mtp_adaptive_drafts(2u, 24u, true) == 1u, "adaptive b=24 keeps K=1");
+        check(mtp_adaptive_drafts(2u, 25u, true) == 0u, "adaptive b=25 switches to AR");
+        check(mtp_adaptive_drafts(2u, 32u, true) == 0u, "adaptive b=32 uses AR");
+        check(mtp_adaptive_drafts(2u, 33u, true) == 0u, "adaptive b=33 uses AR");
         check(mtp_adaptive_drafts(4u, 16u, true) == 4u, "adaptive b=16 keeps K=4");
         check(mtp_adaptive_drafts(4u, 17u, true) == 1u, "adaptive b=17 caps to K=1");
         check(mtp_adaptive_drafts(0u, 1u, true) == 0u, "adaptive configured=0 stays 0");
-        check(mtp_adaptive_drafts(2u, 1u, false, true) == 2u, "multi-rank async K=2 b=1 keeps K=2");
-        check(mtp_adaptive_drafts(2u, 4u, false, true) == 2u, "multi-rank async K=2 b=4 keeps K=2");
-        check(mtp_adaptive_drafts(2u, 8u, false, true) == 2u, "multi-rank async K=2 b=8 keeps K=2");
-        check(mtp_adaptive_drafts(2u, 9u, false, true) == 0u, "multi-rank async K=2 b=9 switches to AR");
-        check(mtp_adaptive_drafts(2u, 16u, false, true) == 0u, "multi-rank async K=2 b=16 uses AR");
-        check(mtp_adaptive_drafts(3u, 8u, false, true) == 3u, "multi-rank async K=3 b=8 keeps K=3");
-        check(mtp_adaptive_drafts(3u, 16u, false, true) == 3u, "multi-rank async K=3 b=16 keeps K=3");
-        check(mtp_adaptive_drafts(3u, 17u, false, true) == 0u, "multi-rank async K=3 b=17 switches to AR");
+        check(mtp_adaptive_drafts(2u, 1u, false, true, 2u) == 2u, "multi-rank async K=2 b=1 keeps K=2");
+        check(mtp_adaptive_drafts(2u, 4u, false, true, 2u) == 2u, "multi-rank async K=2 b=4 keeps K=2");
+        check(mtp_adaptive_drafts(2u, 8u, false, true, 2u) == 2u, "multi-rank async K=2 b=8 keeps K=2");
+        check(mtp_adaptive_drafts(2u, 9u, false, true, 2u) == 0u, "multi-rank async K=2 b=9 switches to AR");
+        check(mtp_adaptive_drafts(2u, 16u, false, true, 2u) == 0u, "multi-rank async K=2 b=16 uses AR");
+        check(mtp_adaptive_drafts(3u, 8u, false, true, 2u) == 3u, "multi-rank async K=3 b=8 keeps K=3");
+        check(mtp_adaptive_drafts(3u, 16u, false, true, 2u) == 3u, "multi-rank async K=3 b=16 keeps K=3");
+        check(mtp_adaptive_drafts(3u, 17u, false, true, 2u) == 0u, "multi-rank async K=3 b=17 switches to AR");
+        check(mtp_adaptive_drafts(2u, 1u, false, true, 4u) == 2u, "4-rank async K=2 b=1 keeps K=2");
+        check(mtp_adaptive_drafts(2u, 4u, false, true, 4u) == 2u, "4-rank async K=2 b=4 keeps K=2");
+        check(mtp_adaptive_drafts(2u, 5u, false, true, 4u) == 0u, "4-rank async K=2 b=5 switches to AR");
+        check(mtp_adaptive_drafts(2u, 8u, false, true, 4u) == 0u, "4-rank async K=2 b=8 uses AR");
         check(mtp_adaptive_drafts_for_batch(2u, 3u, 4u, 9u) == 2u,
               "adaptive custom thresholds respect k1_min");
         check(mtp_adaptive_drafts_for_batch(2u, 8u, 4u, 9u) == 1u,

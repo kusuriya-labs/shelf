@@ -159,7 +159,7 @@ def is_product_source(file_path):
 
 def infer_repo_relative(file_path):
     p = file_path.replace("\\", "/")
-    idx = p.find("/src/")
+    idx = p.rfind("/src/")
     if idx >= 0:
         return p[idx + 1:]
     if p.startswith("src/"):

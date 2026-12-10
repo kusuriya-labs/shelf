@@ -49,7 +49,12 @@ from shelf_chat import codec  # noqa: E402
 from serverlib import openai_protocol, responses_protocol  # noqa: E402
 from serverlib.chat_service import ChatService, StreamDone  # noqa: E402
 from serverlib.responses_service import stream_response  # noqa: E402
-from serverlib.compute_client import AsyncComputeClient, ComputeError  # noqa: E402
+from serverlib.compute_client import (
+    AsyncComputeClient,
+    ComputeError,
+    ComputeUnavailableError,
+)
+from serverlib.replica_router import ReplicaRouter
 from serverlib.openai_protocol import (
     DEFAULT_ANSWER_RESERVE_TOKENS,
     DEFAULT_REASONING_CLOSE_MODE,
@@ -142,6 +147,72 @@ def _resolve_server_mtp_drafts(model_dir, mtp_drafts):
     except ValueError:
         pass
     return 4
+
+
+def partition_replica_devices(devices: list[str], data_parallel: int, replica_width: int) -> list[str]:
+    return [
+        ",".join(devices[i * replica_width : (i + 1) * replica_width])
+        for i in range(data_parallel)
+    ]
+
+
+def build_replica_compute_argvs(opts) -> list[list[str]]:
+    dp = max(1, int(getattr(opts, "data_parallel", 1)))
+    if dp == 1:
+        return [build_compute_argv(opts)]
+    devices = [part.strip() for part in str(opts.device).split(",") if part.strip()]
+    replica_width = opts.pipeline_parallel * opts.expert_parallel * opts.tensor_parallel
+    groups = partition_replica_devices(devices, dp, replica_width)
+    argvs: list[list[str]] = []
+    for group in groups:
+        replica_opts = argparse.Namespace(**vars(opts))
+        replica_opts.device = group
+        argvs.append(build_compute_argv(replica_opts))
+    return argvs
+
+
+def _create_shared_ple_fd() -> int | None:
+    if not hasattr(os, "memfd_create"):
+        return None
+    try:
+        flags = getattr(os, "MFD_CLOEXEC", 0)
+        return os.memfd_create("shelf_ple_table", flags)
+    except OSError:
+        return None
+
+
+def _build_compute_client(opts, *, is_hy4: bool):
+    dp = max(1, int(getattr(opts, "data_parallel", 1)))
+    startup_timeout = 900.0 if is_hy4 else 300.0
+    if dp == 1:
+        return AsyncComputeClient(
+            build_compute_argv(opts),
+            max_inflight=opts.max_concurrent_requests,
+            startup_timeout=startup_timeout,
+        )
+    argvs = build_replica_compute_argvs(opts)
+    devices = [part.strip() for part in str(opts.device).split(",") if part.strip()]
+    replica_width = opts.pipeline_parallel * opts.expert_parallel * opts.tensor_parallel
+    groups = partition_replica_devices(devices, dp, replica_width)
+    shared_ple_fd = _create_shared_ple_fd()
+    env = None
+    pass_fds: tuple[int, ...] = ()
+    if shared_ple_fd is not None:
+        env = dict(os.environ)
+        env["SHELF_PLE_SHARED_FD"] = str(shared_ple_fd)
+        pass_fds = (shared_ple_fd,)
+    replicas = [
+        AsyncComputeClient(
+            argv,
+            max_inflight=opts.max_concurrent_requests,
+            startup_timeout=startup_timeout,
+            env=env,
+            pass_fds=pass_fds,
+            log_prefix=f"[compute:r{idx}] ",
+        )
+        for idx, argv in enumerate(argvs)
+    ]
+    return ReplicaRouter(replicas, devices=groups, shared_ple_fd=shared_ple_fd)
 
 
 def build_compute_argv(opts) -> list[str]:
@@ -371,6 +442,9 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
 
         if chat.stream:
             prepared = await asyncio.to_thread(service.prepare, chat)
+            compute = request.app.get("compute")
+            if isinstance(compute, ReplicaRouter) and not compute.is_alive():
+                raise ComputeUnavailableError("no healthy compute replicas available")
             return await handle_streaming(request, service, chat, prepared)
 
         result = await _complete_watching_disconnect(request, service, chat)
@@ -385,6 +459,10 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
         return web.json_response(
             openai_protocol.error_body(exc.message, code=exc.code),
             status=exc.status)
+    except ComputeUnavailableError as exc:
+        return web.json_response(
+            openai_protocol.error_body(str(exc), code="service_unavailable"),
+            status=503)
     except ComputeError as exc:
         return web.json_response(
             openai_protocol.error_body(str(exc), code="compute_error"),
@@ -415,6 +493,9 @@ async def handle_responses(request: web.Request) -> web.Response:
                 code="model_not_found", status=404)
         if chat.stream:
             prepared = await asyncio.to_thread(service.prepare, chat)
+            compute = request.app.get("compute")
+            if isinstance(compute, ReplicaRouter) and not compute.is_alive():
+                raise ComputeUnavailableError("no healthy compute replicas available")
             return await stream_response(request, service, chat, prepared)
         result = await _complete_watching_disconnect(request, service, chat)
         if result is None:
@@ -426,6 +507,9 @@ async def handle_responses(request: web.Request) -> web.Response:
     except ChatServiceError as exc:
         return web.json_response(openai_protocol.error_body(exc.message, code=exc.code),
                                  status=exc.status)
+    except ComputeUnavailableError as exc:
+        return web.json_response(openai_protocol.error_body(str(exc), code="service_unavailable"),
+                                 status=503)
     except ComputeError as exc:
         return web.json_response(openai_protocol.error_body(str(exc), code="compute_error"),
                                  status=500)
@@ -558,6 +642,8 @@ async def handle_meta(request: web.Request) -> web.Response:
     meta["prefix_cache"] = compute.capabilities.prefix_cache
     meta["inflight"] = compute.inflight
     meta["queued"] = compute.queued
+    if isinstance(compute, ReplicaRouter):
+        meta["replicas"] = compute.health_summary()
     stale = False
     try:
         kv = await compute.kv_stats()
@@ -580,14 +666,29 @@ async def handle_meta(request: web.Request) -> web.Response:
     return web.json_response(meta)
 
 
+async def handle_health(request: web.Request) -> web.Response:
+    compute = request.app["compute"]
+    alive = compute.is_alive()
+    payload: dict = {
+        "status": "ok" if alive else "unhealthy",
+        "healthy": alive,
+        "ready": alive,
+    }
+    if isinstance(compute, ReplicaRouter):
+        payload["data_parallel"] = compute.replica_count
+        payload["healthy_replicas"] = compute.healthy_replica_count()
+        payload["replicas"] = compute.health_summary()
+    return web.json_response(payload, status=200 if alive else 503)
+
+
 async def handle_readiness(request: web.Request) -> web.Response:
-    compute: AsyncComputeClient = request.app["compute"]
+    compute = request.app["compute"]
     if not compute.is_alive():
         return web.json_response({"ready": False}, status=503)
     return web.json_response({"ready": True}, status=200)
 
 
-def create_app(service: ChatService, compute: AsyncComputeClient,
+def create_app(service: ChatService, compute,
                server_meta: dict | None = None) -> web.Application:
     app = web.Application(
         client_max_size=16 * 1024 * 1024
@@ -597,6 +698,7 @@ def create_app(service: ChatService, compute: AsyncComputeClient,
     app["compute"] = compute
     app["server_meta"] = dict(server_meta or {})
 
+    app.router.add_get("/health", handle_health)
     app.router.add_get("/readiness", handle_readiness)
     app.router.add_get("/v1/models", handle_models)
     app.router.add_get("/v1/meta", handle_meta)
@@ -679,7 +781,7 @@ def parse_args(argv=None):
     parser.add_argument("--kv-pool-tokens", type=int, default=None,
                         help="Hy4 共有 KV ページプールの総 token 容量（未指定時は VRAM から自動算出）")
     parser.add_argument("--max-concurrent-requests", type=int, default=4,
-                        help="max in-flight requests (default 4)")
+                        help="max in-flight requests per replica (default 4)")
     parser.add_argument("--prefill-decode-interval", type=int, default=None,
                         help="prefill が N 回連続したら decode を優先する（既定 1、0 で無効）")
 
@@ -712,17 +814,22 @@ def parse_args(argv=None):
                         metavar="N|auto|-N",
                         help="arena GiB: N - 0.3 (N > 0.3); -N = total VRAM minus "
                              "(N + 0.3); auto = free VRAM minus 0.8 GiB (default auto)")
-    parser.add_argument("--device", default="0",
+    parser.add_argument("--device", default=None,
                         help="comma separated GPU devices, one per rank; "
-                             "count must match pipeline_parallel * expert_parallel * "
-                             "tensor_parallel (default 0)")
-    parser.add_argument("--tensor-parallel", type=int, default=1, choices=(1, 2, 4),
+                             "count must match data_parallel * pipeline_parallel * "
+                             "expert_parallel * tensor_parallel (default 0; "
+                             "auto-assigned 0..N-1 when --data-parallel > 1)")
+    parser.add_argument("--data-parallel", "--dp", dest="data_parallel", type=int, default=1,
+                        metavar="N",
+                        help="number of independent compute replicas routed by prefix affinity "
+                             "and load (default 1)")
+    parser.add_argument("--tensor-parallel", "--tp", type=int, default=1, choices=(1, 2, 4),
                         help="tensor parallel size forwarded to compute (default 1)")
-    parser.add_argument("--expert-parallel", type=int, default=1, choices=(1, 2, 3, 4),
+    parser.add_argument("--expert-parallel", "--ep", type=int, default=1, choices=(1, 2, 3, 4),
                         help="expert parallel size forwarded to compute (default 1)")
     parser.add_argument("--backbone-tp", type=int, default=0, choices=(0, 1, 2),
                         help="backbone TP size within EP stage (0 = auto, 1, 2)")
-    parser.add_argument("--pipeline-parallel", type=int, default=1, choices=(1, 2, 4),
+    parser.add_argument("--pipeline-parallel", "--pp", type=int, default=1, choices=(1, 2, 4),
                         help="pipeline parallel size forwarded to compute "
                              "(default 1)")
     parser.add_argument("--kv-cache-dtype", default="bf16",
@@ -825,6 +932,8 @@ def parse_args(argv=None):
     opts._prefill_chunk_explicit = opts.prefill_chunk is not None
     if opts.prefill_chunk is None:
         opts.prefill_chunk = 1024 if is_hy4_hint else 8192
+    if is_hy4_hint and opts.data_parallel > 1:
+        parser.error("Hy4-flash は --data-parallel > 1 に対応していません")
     if is_hy4_hint and opts.backbone_tp:
         parser.error("--backbone-tp は Qwen4Exp 用のオプションです")
     if is_hy4_hint and opts.kv_cache_dtype.startswith("rotg4"):
@@ -832,22 +941,39 @@ def parse_args(argv=None):
     if is_hy4_hint and not 1 <= opts.prefill_chunk <= 4096:
         parser.error("Hy4 の --prefill-chunk は 1〜4096 で指定してください")
 
-    devices = [part.strip() for part in opts.device.split(",") if part.strip()]
-    if not devices or any(not device.isdigit() for device in devices):
+    if opts.data_parallel < 1:
+        parser.error("--data-parallel must be >= 1")
+    replica_width = (opts.pipeline_parallel * opts.expert_parallel *
+                     opts.tensor_parallel)
+    parallel_width = opts.data_parallel * replica_width
+    if opts.device is None:
+        if opts.data_parallel > 1:
+            devices = [str(idx) for idx in range(parallel_width)]
+        else:
+            devices = ["0"]
+    else:
+        devices = [part.strip() for part in opts.device.split(",")]
+    if not devices or any(not device.isascii() or not device.isdecimal() for device in devices):
         parser.error(f"bad --device: {opts.device}")
-    parallel_width = (opts.pipeline_parallel * opts.expert_parallel *
-                      opts.tensor_parallel)
     if opts.expert_parallel == 3 and not opts.placement:
         parser.error("EP=3 には Hy4 の配置表が必要です")
     if opts.backbone_tp > 1 and (opts.tensor_parallel != 1 or opts.expert_parallel <= 1 or
                                  (opts.expert_parallel % opts.backbone_tp) != 0):
         parser.error("--backbone-tp > 1 requires --tensor-parallel 1 and --expert-parallel divisible by --backbone-tp")
     if len(devices) != parallel_width:
+        if opts.data_parallel > 1:
+            parser.error(f"--device expects {parallel_width} entries for "
+                         f"--data-parallel {opts.data_parallel} * "
+                         f"--pipeline-parallel {opts.pipeline_parallel} * "
+                         f"--expert-parallel {opts.expert_parallel} * "
+                         f"--tensor-parallel {opts.tensor_parallel}, "
+                         f"got {len(devices)}")
         parser.error(f"--device expects {parallel_width} entries for "
                      f"--pipeline-parallel {opts.pipeline_parallel} * "
                      f"--expert-parallel {opts.expert_parallel} * "
                      f"--tensor-parallel {opts.tensor_parallel}, "
                      f"got {len(devices)}")
+    devices = [device.lstrip("0") or "0" for device in devices]
     if len(set(devices)) != len(devices):
         parser.error(f"--device entries must be unique: {opts.device}")
     opts.device = ",".join(devices)
@@ -1013,6 +1139,8 @@ async def _serve(opts) -> int:
     if opts.backbone_tp and (is_hy4 or non_reasoning):
         raise SystemExit("--backbone-tp は Qwen4Exp 用のオプションです")
     if is_hy4:
+        if opts.data_parallel > 1:
+            raise SystemExit("Hy4-flash は --data-parallel > 1 に対応していません")
         if (opts.expert_parallel > 1 or opts.tensor_parallel > 1) and not opts.placement:
             raise SystemExit("Hy4-flash の複数 GPU 構成には --placement が必要です")
         opts.is_hy4 = True
@@ -1094,11 +1222,7 @@ async def _serve(opts) -> int:
         if cached is not None and codec.supports_parallel_prepare(prompt_processor):
             setattr(prompt_processor, attr, cached)
 
-    compute = AsyncComputeClient(
-        build_compute_argv(opts),
-        max_inflight=opts.max_concurrent_requests,
-        startup_timeout=900.0 if is_hy4 else 300.0,
-    )
+    compute = _build_compute_client(opts, is_hy4=is_hy4)
     await compute.start()
 
     quant = config.get("quantization_config") or {}
@@ -1209,6 +1333,8 @@ async def _serve(opts) -> int:
         },
         "arena_gib": opts.arena_gib,
         "device": opts.device,
+        "data_parallel": opts.data_parallel,
+        "total_max_concurrent_requests": opts.max_concurrent_requests * opts.data_parallel,
         "tensor_parallel": opts.tensor_parallel,
         "expert_parallel": opts.expert_parallel,
         "pipeline_parallel": opts.pipeline_parallel,
@@ -1254,7 +1380,16 @@ async def _serve(opts) -> int:
     _log(_banner("Model:", f"{opts.model} ({Path(opts.model_dir).name})"))
     _log(_banner("Endpoint:", f"{address}/v1"))
     _log(_banner("Context:", str(opts.max_seq_len)))
-    _log(_banner("Concurrency:", str(opts.max_concurrent_requests)))
+    if opts.data_parallel > 1:
+        replica_width = opts.pipeline_parallel * opts.expert_parallel * opts.tensor_parallel
+        groups = partition_replica_devices(opts.device.split(","), opts.data_parallel, replica_width)
+        group_desc = ", ".join(f"[{g}]" for g in groups)
+        _log(_banner("Data parallel:", f"{opts.data_parallel} replicas (devices: {group_desc})"))
+        _log(_banner("Concurrency:",
+                     f"{opts.max_concurrent_requests} / replica "
+                     f"({opts.max_concurrent_requests * opts.data_parallel} cluster total)"))
+    else:
+        _log(_banner("Concurrency:", str(opts.max_concurrent_requests)))
     _log(_banner("Token budget:", str(opts.max_num_batched_tokens)))
     _log(_banner("KV dtype:", opts.kv_cache_dtype))
     _log(_banner("Prefix cache:",

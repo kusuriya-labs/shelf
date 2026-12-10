@@ -3273,7 +3273,12 @@ bool program_set_needs_exl3_workspace(const ::shelf::runtime::ProgramSet& progra
 
 static void add_arena_alloc(std::size_t& total, std::size_t bytes, std::size_t alignment) noexcept {
     if (bytes == 0u) return;
-    total += (alignment - 1u) + bytes;
+    const auto limit = std::numeric_limits<std::size_t>::max();
+    if (total > limit - (alignment - 1u) || bytes > limit - total - (alignment - 1u)) {
+        total = limit;
+    } else {
+        total += (alignment - 1u) + bytes;
+    }
 }
 
 Result<ExecutorPlan> plan_executor(
@@ -3567,7 +3572,7 @@ Result<ExecutorPlan> plan_executor(
     const std::size_t out_cap = std::max(R, Npad);
     add_arena_alloc(arena_bytes, static_cast<std::size_t>(Npad) * sizeof(int32_t), 128u);
     add_arena_alloc(arena_bytes,
-                    static_cast<std::size_t>(R) * sizeof(::shelf::runtime::DeviceRequestDescriptor),
+                    static_cast<std::size_t>(R) * 3u * sizeof(::shelf::runtime::DeviceRequestDescriptor),
                     128u);
     add_arena_alloc(arena_bytes, static_cast<std::size_t>(Npad) * sizeof(uint32_t), 128u);
     add_arena_alloc(arena_bytes, static_cast<std::size_t>(Npad) * sizeof(uint32_t), 128u);
@@ -3575,7 +3580,7 @@ Result<ExecutorPlan> plan_executor(
     add_arena_alloc(arena_bytes,
                     out_cap * sizeof(::shelf::runtime::DeviceSamplingParams),
                     128u);
-    add_arena_alloc(arena_bytes, sizeof(::shelf::runtime::DeviceBatchContext), 128u);
+    add_arena_alloc(arena_bytes, 3u * sizeof(::shelf::runtime::DeviceBatchContext), 128u);
 
     if (plan.uses_qsa_state) {
         auto index_dtype = ::shelf::state::resolve_qsa_index_dtype();
@@ -3611,7 +3616,12 @@ Result<ExecutorPlan> plan_executor(
         add_arena_alloc(arena_bytes, ple_bytes, ::shelf::state::kPleConvStatePoolAlignment);
     }
 
-    add_arena_alloc(arena_bytes, sizeof(uint32_t), 128u);
+    const bool has_hc = std::any_of(
+        plan.host_weight_slots.begin(), plan.host_weight_slots.end(),
+        [](const auto& slot) { return slot.prefill_w8a8; });
+    constexpr std::size_t hc_words = sizeof(::shelf::kernel::HyperReadWorkState) / sizeof(uint32_t);
+    const std::size_t status_words = 1u + (has_hc ? hc_words : 0u);
+    add_arena_alloc(arena_bytes, status_words * sizeof(uint32_t), 128u);
     add_arena_alloc(arena_bytes, plan.exec_workspace_bytes, 128u);
     add_arena_alloc(arena_bytes,
                     static_cast<std::size_t>(rope_half) * rope_table_count * sizeof(double),
@@ -3643,6 +3653,9 @@ Result<ExecutorPlan> plan_executor(
         }
     }
 
+    if (arena_bytes == std::numeric_limits<std::size_t>::max()) {
+        return Status::invalid_argument("executor arena size overflow", __FILE__, __LINE__);
+    }
     plan.arena_bytes = arena_bytes;
     return plan;
 }
