@@ -33,14 +33,13 @@ pip install 'xgrammar==0.2.9'
 
 ```bash
 export ROCM_PATH="$(rocm-sdk path --root)"
-ARCH=gfx1201
 
-cmake -S . -B build-${ARCH} -G Ninja -DCMAKE_BUILD_TYPE=Release \
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DSHELF_ROCM_ROOT="${ROCM_PATH}" \
   -DCMAKE_PREFIX_PATH="${ROCM_PATH}" \
   -DCMAKE_HIP_COMPILER_ROCM_ROOT="${ROCM_PATH}" \
-  -DCMAKE_HIP_ARCHITECTURES="${ARCH}"
-cmake --build build-${ARCH} --parallel
+  -DCMAKE_HIP_ARCHITECTURES=gfx1201
+cmake --build build --parallel
 ```
 
 Shelfが対象とするのは `gfx1201`（AMD Radeon AI PRO R9700）のみである。
