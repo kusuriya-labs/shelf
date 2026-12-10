@@ -97,6 +97,18 @@ def main() -> int:
     checked.check("small-max-tokens-clamps-default-reserve-safely",
                   resolve_thinking_budget(512, requested_reasoning_budget=256) == (255, 256),
                   str(resolve_thinking_budget(512, requested_reasoning_budget=256)))
+    for limit in (0, -5):
+        for cap in (None, 4096):
+            actual = resolve_thinking_budget(limit, requested_reasoning_budget=cap)
+            checked.check(f"nonpositive-limit-{limit}-cap-{cap}", actual == (0, 0), repr(actual))
+    for limit, expected in ((3, (1, 1)), (2, (1, 0)), (1, (1, 0))):
+        actual = resolve_thinking_budget(limit, requested_reasoning_budget=100)
+        checked.check(f"small-limit-{limit}", actual == expected, f"{actual} != {expected}")
+    actual = resolve_thinking_budget(512, requested_reasoning_budget=256, close_length=4)
+    checked.check("four-token-close", actual == (252, 256), repr(actual))
+    for close_length in (4, 10):
+        actual = resolve_thinking_budget(8, requested_reasoning_budget=100, close_length=close_length)
+        checked.check(f"single-token-close-fallback-{close_length}", actual == (3, 4), repr(actual))
     checked.check("explicit-zero-thinking-budget-disables-server-default",
                   resolve_thinking_budget(BASE_BUDGET, requested_reasoning_budget=0, default_reasoning_budget=4096)
                   == (0, 0),
@@ -122,10 +134,20 @@ def main() -> int:
           body(max_tokens=100000), CEILING)
     parse(checked, "non-positive-rejected",
           body(max_completion_tokens=0), None)
-    parse(checked, "回答予約は真偽値のみ", body(reserve_answer_tokens=0), None)
-    parse(checked, "reasoning-budget-negative-rejected", body(reasoning_budget_tokens=-1), None)
-    parse(checked, "reasoning-budget-bool-rejected", body(reasoning_budget_tokens=True), None)
-    parse(checked, "answer-reserve-negative-rejected", body(answer_reserve_tokens=-1), None)
+    for field in ("reasoning_budget_tokens", "answer_reserve_tokens"):
+        for value in (0, (1 << 32) - 1):
+            request = parse_chat_request(body(**{field: value}), inference_budget_tokens=CEILING)
+            actual = getattr(request, field)
+            checked.check(f"{field}-accepts-{value}", actual == value, repr(actual))
+        for value in (-1, 1 << 32, 1.5, True):
+            parse(checked, f"{field}-rejects-{value!r}", body(**{field: value}), None, error_param=field)
+    for flag in (True, False):
+        request = parse_chat_request(body(reserve_answer_tokens=flag), inference_budget_tokens=CEILING)
+        checked.check(f"reserve_answer_tokens-accepts-{flag}",
+                      request.reserve_answer_tokens is flag, repr(request.reserve_answer_tokens))
+    for value in (0, 1, "true"):
+        parse(checked, f"reserve_answer_tokens-rejects-{value!r}", body(reserve_answer_tokens=value),
+              None, error_param="reserve_answer_tokens")
     parse(checked, "reasoning-close-mode-invalid-rejected", body(reasoning_close_mode="abrupt"), None)
     parse(checked, "reasoning-budget-with-nothink-rejected",
           body(reasoning_budget_tokens=4096, chat_template_kwargs={"enable_thinking": False}),
