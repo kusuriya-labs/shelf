@@ -75,9 +75,6 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--backbone-tp N` | backbone TP degree within EP stage 0 \| 1 \| 2 (default 0 = auto) |
 | `--pipeline-parallel N` | pipeline-parallel stage count (default 1) |
 | `--kv-cache-dtype TYPE` | bf16 \| fp8 \| rotg4 \| rotg4:k4v4 \| rotg4:k5v4[:s0\|s16] (default bf16) |
-| `--kv-vram-tokens N` | RotG4 L2 ホストオフロード時の VRAM 常駐 KV トークン上限（0 = Full-VRAM、超過分を Pinned Mapped Host RAM へ無損失退避） |
-| `--kv-vram-sink-tokens N` | RotG4 L2 ホストオフロード時に VRAM へ固定保護する先頭 Sink トークン数（default 512） |
-| `--kv-l2-cache-mb auto\|0\|N` | RotG4 L2 遠方ブロック用 VRAM 8-way Set-Associative LRU キャッシュ上限 MiB（default auto、`0` で明示無効、Full-VRAM 時は常に無効） |
 | `--rope-factor MODE` | auto \| 1 \| 2 \| 4; static YaRN rope factor (default auto = model config: native unless the checkpoint requests yarn) |
 | `--decode-backend TYPE` | hip (default) |
 | `--verify-weights 0\|1` | verify quantized payload CRC32 on load (default 0) |
@@ -143,6 +140,9 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--kv-tier-dir PATH` | optional L2/L3 kv-tier NVMe cache directory (default disabled) |
 | `--kv-tier-l2-mib N` | kv-tier L2 host RAM capacity in MiB (default 1024) |
 | `--kv-tier-l3-mib N` | kv-tier L3 NVMe capacity in MiB (default 8192) |
+| `--kv-vram-tokens N` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0 = full VRAM) |
+| `--kv-vram-sink-tokens N` | leading sink tokens kept resident in VRAM when L2 offload is active (default 512) |
+| `--kv-l2-cache-mb MODE` | persistent far VRAM 8-way LRU cache for L2 Host KV: auto \| 0 \| N (default auto) |
 | `--loop-adapter PATH` | retrofitted looped Qwen adapter safetensors or directory |
 | `--loop-depth T` | recurrent middle-layer loop passes T >= 1 (default 2 with adapter) |
 | `--loop-gate MODE` | LoopCD-Hidden gate: think \| always \| off (default think) |

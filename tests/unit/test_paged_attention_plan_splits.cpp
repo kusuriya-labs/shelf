@@ -500,6 +500,15 @@ int main() {
         ctx.staged_request_count = 1;
         ctx.actual_outputs = ctx.actual_sampled_outputs = 1;
         const auto greedy = shelf::execution::tp_segment_graph_key(tp_program, ctx);
+        uint64_t replacement_tag = 0u;
+        ctx.model_state.kv_rotg4.far_lru.tags = &replacement_tag;
+        const auto replaced = shelf::execution::tp_segment_graph_key(tp_program, ctx);
+        check(replaced != greedy, "new far cache invalidates the captured graph");
+        ctx.model_state.kv_rotg4.far_lru.num_sets = 1u;
+        check(shelf::execution::tp_segment_graph_key(tp_program, ctx) != replaced,
+              "changed cache geometry invalidates the captured graph");
+        ctx.model_state.kv_rotg4.far_lru = {};
+
         auto& sampling = tp_program.dispatches.emplace_back();
         sampling.kernel_id = rt::KernelId::SAMPLING;
         sampling.rotary_dim = 120832;

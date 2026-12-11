@@ -210,7 +210,7 @@ struct RotG4TierView {
 
 template <KVCacheDType DType, bool kSplit, uint32_t QPerKv, bool kDense>
 __global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
-    const PagedAttentionCommonArgs a, const uint8_t* __restrict__ k_pool,
+    PagedAttentionCommonArgs a, const uint8_t* __restrict__ k_pool,
     const uint8_t* __restrict__ v_pool, const float* __restrict__ k_scales,
     const float* __restrict__ v_scales, const uint16_t* __restrict__ k_sink_pool,
     const uint16_t* __restrict__ v_sink_pool, const uint32_t* __restrict__ page_sink_ids,
@@ -218,6 +218,12 @@ __global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
     float* __restrict__ partials, uint32_t splits,
     const int32_t* __restrict__ dense_blocks, const uint32_t* __restrict__ dense_counts,
     uint32_t dense_row_stride, RotG4TierView tier = {}) {
+    if constexpr (DType == KVCacheDType::ROTG4) {
+        a.layer = 0u;
+        if constexpr (kSplit && !kDense) {
+            asm("" : "+v"(tier.k_host_pool), "+v"(tier.v_host_pool));
+        }
+    }
     static_assert(DType == KVCacheDType::BF16 || DType == KVCacheDType::FP8_E4M3 ||
                       DType == KVCacheDType::ROTG4,
                   "Unsupported QSA Sparse KV dtype");
@@ -1190,7 +1196,7 @@ __device__ __forceinline__ void wmma_exact_f32_fallback(
 
 template <KVCacheDType DType, uint32_t QPerKv, bool kDense>
 __global__ __launch_bounds__(32u, 1u) void qsa_sparse_prefill_wmma_kernel(
-    const PagedAttentionCommonArgs a,
+    PagedAttentionCommonArgs a,
     const uint8_t* __restrict__ k_pool,
     const uint8_t* __restrict__ v_pool,
     const float* __restrict__ k_scales,
@@ -1207,6 +1213,7 @@ __global__ __launch_bounds__(32u, 1u) void qsa_sparse_prefill_wmma_kernel(
     const uint32_t* __restrict__ any_ov_fallback = nullptr,
     RotG4TierView tier = {}) {
 #if defined(__gfx1201__) || defined(__gfx1200__)
+    if constexpr (DType == KVCacheDType::ROTG4) a.layer = 0u;
     if (any_ov_fallback != nullptr && *any_ov_fallback == 0u) return;
     __shared__ WmmaPrefillShared<DType, QPerKv, kDense> s;
 
@@ -2475,7 +2482,7 @@ __global__ __launch_bounds__(256u, 2u) void qsa_sparse_union8_prep_q_rotg4_kerne
 
 template <KVCacheDType DType, uint32_t QPerKv>
 __global__ __launch_bounds__(128u, 3u) void qsa_sparse_union8_wmma_kernel(
-    const PagedAttentionCommonArgs a,
+    PagedAttentionCommonArgs a,
     const uint8_t* __restrict__ k_pool,
     const uint8_t* __restrict__ v_pool,
     const float* __restrict__ k_scales,
@@ -2493,6 +2500,7 @@ __global__ __launch_bounds__(128u, 3u) void qsa_sparse_union8_wmma_kernel(
     uint8_t* __restrict__ tile_fallback,
     uint32_t* __restrict__ any_fallback,
     RotG4TierView tier = {}) {
+    if constexpr (DType == KVCacheDType::ROTG4) a.layer = 0u;
 #if defined(__gfx1201__) || defined(__gfx1200__)
     static_assert(QPerKv <= 8u, "Union8 requires QPerKv <= 8");
     __shared__ Union8Shared<DType> s;
@@ -3408,7 +3416,7 @@ __global__ __launch_bounds__(128u, 3u) void qsa_sparse_union8_wmma_kernel(
 
 template <KVCacheDType DType, uint32_t QPerKv>
 __global__ __launch_bounds__(32u, 1u) void qsa_sparse_union8_fallback_kernel(
-    const PagedAttentionCommonArgs a,
+    PagedAttentionCommonArgs a,
     const uint8_t* __restrict__ k_pool,
     const uint8_t* __restrict__ v_pool,
     const float* __restrict__ k_scales,
@@ -3424,6 +3432,7 @@ __global__ __launch_bounds__(32u, 1u) void qsa_sparse_union8_fallback_kernel(
     const uint8_t* __restrict__ tile_fallback,
     const uint32_t* __restrict__ any_fallback,
     RotG4TierView tier = {}) {
+    if constexpr (DType == KVCacheDType::ROTG4) a.layer = 0u;
 #if defined(__gfx1201__) || defined(__gfx1200__)
     if (any_fallback[1] == 0u) return;
     const uint32_t row = blockIdx.x;
@@ -3938,6 +3947,21 @@ hipError_t launch_qsa_sparse_attention_fp8(
         nullptr, 0u, 0u, RotG4KVCacheFormat{}, partials, splits, stream, q_per_kv, dense);
 }
 
+static void select_rotg4_layer(
+    const PagedAttentionCommonArgs& a, RotG4KVCacheFormat format,
+    uint32_t sink_slots, uint32_t sink_tokens, const uint8_t*& k, const uint8_t*& v,
+    const uint16_t*& sink_k, const uint16_t*& sink_v, QsaSparseDenseBlocks& dense) {
+    const uint32_t pages = dense.vram_num_pages ? dense.vram_num_pages : a.num_pages;
+    const size_t stride = static_cast<size_t>(a.layer) * a.page_tokens * a.kv_heads;
+    const size_t sink_offset = static_cast<size_t>(a.layer) * sink_slots * sink_tokens * a.kv_heads * a.head_dim;
+    if (k) k += stride * pages * rotg4_k_slot_bytes(format);
+    if (v) v += stride * pages * rotg4_v_slot_bytes(format);
+    if (dense.k_host_pool) dense.k_host_pool += stride * dense.host_num_pages * rotg4_k_slot_bytes(format);
+    if (dense.v_host_pool) dense.v_host_pool += stride * dense.host_num_pages * rotg4_v_slot_bytes(format);
+    if (sink_k) sink_k += sink_offset;
+    if (sink_v) sink_v += sink_offset;
+}
+
 hipError_t launch_qsa_sparse_attention_rotg4(
     const PagedAttentionCommonArgs& common,
     const uint8_t* k_pool, const uint8_t* v_pool,
@@ -3946,6 +3970,7 @@ hipError_t launch_qsa_sparse_attention_rotg4(
     uint32_t sink_slot_tokens, RotG4KVCacheFormat format,
     float* partials, uint32_t splits, hipStream_t stream, uint32_t q_per_kv,
     QsaSparseDenseBlocks dense) {
+    select_rotg4_layer(common, format, sink_slots, sink_slot_tokens, k_pool, v_pool, k_sink_pool, v_sink_pool, dense);
     return launch_qsa_sparse_attention_typed_q<KVCacheDType::ROTG4>(
         common, k_pool, v_pool, nullptr, nullptr, k_sink_pool, v_sink_pool,
         page_sink_ids, sink_slots, sink_slot_tokens, format,
@@ -3979,6 +4004,7 @@ hipError_t launch_qsa_sparse_prefill_wmma_rotg4(
     const uint32_t* page_sink_ids, uint32_t sink_slots,
     uint32_t sink_slot_tokens, RotG4KVCacheFormat format,
     hipStream_t stream, uint32_t q_per_kv, QsaSparseDenseBlocks dense) {
+    select_rotg4_layer(common, format, sink_slots, sink_slot_tokens, k_pool, v_pool, k_sink_pool, v_sink_pool, dense);
     return launch_qsa_sparse_prefill_wmma_typed_q<KVCacheDType::ROTG4>(
         common, k_pool, v_pool, nullptr, nullptr, k_sink_pool, v_sink_pool,
         page_sink_ids, sink_slots, sink_slot_tokens, format, stream, q_per_kv, dense);

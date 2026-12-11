@@ -105,9 +105,9 @@ Ready.
 | `--backbone-tp {0,1,2}` | backbone TP size within EP stage (0 = auto, 1, 2) |
 | `--pipeline-parallel {1,2,4}, --pp {1,2,4}` | pipeline parallel size forwarded to compute (default 1) |
 | `--kv-cache-dtype KV_CACHE_DTYPE` | KV cache dtype (default bf16) |
-| `--kv-vram-tokens KV_VRAM_TOKENS` | RotG4 L2 ホストオフロード時の VRAM 常駐 KV トークン上限（0 = Full-VRAM） |
-| `--kv-vram-sink-tokens KV_VRAM_SINK_TOKENS` | RotG4 L2 ホストオフロード時に VRAM へ固定保護する先頭 Sink トークン数（default 512） |
-| `--kv-l2-cache-mb KV_L2_CACHE_MB` | RotG4 L2 遠方ブロック用 VRAM 8-way LRU キャッシュ上限 MiB（`auto` \| `0` \| `N`、default `auto`） |
+| `--kv-vram-tokens KV_VRAM_TOKENS` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0) |
+| `--kv-vram-sink-tokens KV_VRAM_SINK_TOKENS` | leading sink tokens kept resident in VRAM when L2 offload is active |
+| `--kv-l2-cache-mb KV_L2_CACHE_MB` | persistent far VRAM 8-way LRU cache for L2 Host KV: auto \| 0 \| N (default auto) |
 | `--page-tokens PAGE_TOKENS` | paged KV page size in tokens (default 16) |
 | `--mtp-window MTP_WINDOW` | MTP draft attention window in tokens (0 = full context) |
 | `--mtp-sink MTP_SINK` | MTP draft attention sink tokens kept before the window |

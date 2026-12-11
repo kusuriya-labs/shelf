@@ -1933,10 +1933,11 @@ void qwen4_35b_verify_megakernel_kernel(
 
     for (uint32_t li = 0u; li <= args.layer_count; ++li) {
         const bool is_final_mixer = (li == args.layer_count);
-        if (tid < sizeof(Qwen4_35bLayerDesc) / 4u) {
+        const uint32_t layer_tid = kKvDType == KVCacheDType::ROTG4 && kTpSize == 1u ? vector_live_u32(tid) : tid;
+        if (layer_tid < sizeof(Qwen4_35bLayerDesc) / 4u) {
             const uint32_t* src_ld = reinterpret_cast<const uint32_t*>(
                 args.layers + (is_final_mixer ? 0u : li));
-            reinterpret_cast<uint32_t*>(s.ld_buf)[tid] = src_ld[tid];
+            reinterpret_cast<uint32_t*>(s.ld_buf)[layer_tid] = src_ld[layer_tid];
         }
         if (tid == 0u) {
             s.cta_lds = blockIdx.x;

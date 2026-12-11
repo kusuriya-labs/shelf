@@ -5,7 +5,7 @@ namespace shelf::kernel {
 namespace {
 
 template <KVCacheDType kKvDType, uint32_t kTpSize = 1u, bool kEp2 = false>
-__global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
+__global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(kEp2 && kKvDType == KVCacheDType::ROTG4 ? 10 : 12, 12)))
 void qwen4_35b_decode_megakernel_kernel(
     Qwen4_35bMegakernelArgs in_args) {
     const uint32_t tid = threadIdx.x;
