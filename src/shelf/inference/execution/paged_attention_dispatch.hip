@@ -183,6 +183,9 @@ Result<PagedAttentionResolvedArgs> resolve_paged_attention_args(
         epp = kv.page_tokens * ept;
         epl = kv.num_pages * epp;
         out_args.k_rotg4_pool = kv.k_pool; out_args.v_rotg4_pool = kv.v_pool;
+        out_args.k_rotg4_host_pool = kv.k_host_pool; out_args.v_rotg4_host_pool = kv.v_host_pool;
+        out_args.rotg4_vram_num_pages = kv.vram_num_pages != 0u ? kv.vram_num_pages : kv.num_pages;
+        out_args.rotg4_host_num_pages = kv.host_num_pages;
         out_args.k_rotg4_sink_pool = kv.k_sink_pool;
         out_args.v_rotg4_sink_pool = kv.v_sink_pool;
         out_args.rotg4_page_sink_ids = kv.page_sink_ids;
@@ -540,6 +543,10 @@ void fill_prefill_pools(const PagedAttentionResolvedArgs& a,
             k.common.layer = a.rotg4_source_layer;
             k.k_pool = reinterpret_cast<uint64_t>(a.k_rotg4_pool);
             k.v_pool = reinterpret_cast<uint64_t>(a.v_rotg4_pool);
+            k.k_host_pool = reinterpret_cast<uint64_t>(a.k_rotg4_host_pool);
+            k.v_host_pool = reinterpret_cast<uint64_t>(a.v_rotg4_host_pool);
+            k.vram_num_pages = a.rotg4_vram_num_pages;
+            k.host_num_pages = a.rotg4_host_num_pages;
             k.k_extra_pool = reinterpret_cast<uint64_t>(a.k_rotg4_sink_pool);
             k.v_extra_pool = reinterpret_cast<uint64_t>(a.v_rotg4_sink_pool);
             k.page_sink_ids = reinterpret_cast<uint64_t>(a.rotg4_page_sink_ids);
@@ -578,6 +585,10 @@ PhysicalResolveStatus append_decode_region(
         split.common.layer = a.rotg4_source_layer;
         split.k_pool = reinterpret_cast<uint64_t>(a.k_rotg4_pool);
         split.v_pool = reinterpret_cast<uint64_t>(a.v_rotg4_pool);
+        split.k_host_pool = reinterpret_cast<uint64_t>(a.k_rotg4_host_pool);
+        split.v_host_pool = reinterpret_cast<uint64_t>(a.v_rotg4_host_pool);
+        split.vram_num_pages = a.rotg4_vram_num_pages;
+        split.host_num_pages = a.rotg4_host_num_pages;
         split.k_extra_pool = reinterpret_cast<uint64_t>(a.k_rotg4_sink_pool);
         split.v_extra_pool = reinterpret_cast<uint64_t>(a.v_rotg4_sink_pool);
         split.page_sink_ids = reinterpret_cast<uint64_t>(a.rotg4_page_sink_ids);
@@ -722,6 +733,10 @@ PhysicalResolveStatus append_qsa_region(const PagedAttentionResolvedArgs& a,
         k.common.layer = a.rotg4_source_layer;
         k.k_pool = reinterpret_cast<uint64_t>(a.k_rotg4_pool);
         k.v_pool = reinterpret_cast<uint64_t>(a.v_rotg4_pool);
+        k.k_host_pool = reinterpret_cast<uint64_t>(a.k_rotg4_host_pool);
+        k.v_host_pool = reinterpret_cast<uint64_t>(a.v_rotg4_host_pool);
+        k.vram_num_pages = a.rotg4_vram_num_pages;
+        k.host_num_pages = a.rotg4_host_num_pages;
         k.k_extra_pool = reinterpret_cast<uint64_t>(a.k_rotg4_sink_pool);
         k.v_extra_pool = reinterpret_cast<uint64_t>(a.v_rotg4_sink_pool);
         k.page_sink_ids = reinterpret_cast<uint64_t>(a.rotg4_page_sink_ids);
@@ -1135,7 +1150,10 @@ hipError_t launch_paged_attention_physical(const PhysicalPagedAttentionPlan& pla
                     reinterpret_cast<const uint32_t*>(k.page_sink_ids),
                     k.sink_slots, k.sink_slot_tokens,
                     k.rotg4_format, reinterpret_cast<float*>(k.partials),
-                    k.splits, stream);
+                    k.splits, stream,
+                    reinterpret_cast<const uint8_t*>(k.k_host_pool),
+                    reinterpret_cast<const uint8_t*>(k.v_host_pool),
+                    k.vram_num_pages, k.host_num_pages);
                 break;
             case PhysicalPagedAttentionVariant::RotG4Reduce:
                 herr = ::shelf::kernel::launch_attention_paged_rotg4_reduce(
@@ -1206,7 +1224,10 @@ hipError_t launch_paged_attention_physical(const PhysicalPagedAttentionPlan& pla
                             k.sink_slots, k.sink_slot_tokens,
                             k.rotg4_format,
                             reinterpret_cast<void*>(k.partials),
-                            k.blocks_per_head, k.splits, stream);
+                            k.blocks_per_head, k.splits, stream,
+                            reinterpret_cast<const uint8_t*>(k.k_host_pool),
+                            reinterpret_cast<const uint8_t*>(k.v_host_pool),
+                            k.vram_num_pages, k.host_num_pages);
                 } else {
                     herr = ::shelf::kernel::launch_attention_paged_prefill_rotg4(
                         k.common, reinterpret_cast<const uint8_t*>(k.k_pool),
@@ -1215,7 +1236,10 @@ hipError_t launch_paged_attention_physical(const PhysicalPagedAttentionPlan& pla
                         reinterpret_cast<const uint16_t*>(k.v_extra_pool),
                         reinterpret_cast<const uint32_t*>(k.page_sink_ids),
                         k.sink_slots, k.sink_slot_tokens,
-                        k.rotg4_format, stream);
+                        k.rotg4_format, stream,
+                        reinterpret_cast<const uint8_t*>(k.k_host_pool),
+                        reinterpret_cast<const uint8_t*>(k.v_host_pool),
+                        k.vram_num_pages, k.host_num_pages);
                 }
                 break;
             case PhysicalPagedAttentionVariant::QsaSparse:
@@ -1259,7 +1283,10 @@ hipError_t launch_paged_attention_physical(const PhysicalPagedAttentionPlan& pla
                     reinterpret_cast<const uint32_t*>(k.page_sink_ids),
                     k.sink_slots, k.sink_slot_tokens,
                     k.rotg4_format, reinterpret_cast<float*>(k.partials),
-                    k.splits, stream);
+                    k.splits, stream,
+                    reinterpret_cast<const uint8_t*>(k.k_host_pool),
+                    reinterpret_cast<const uint8_t*>(k.v_host_pool),
+                    k.vram_num_pages, k.host_num_pages);
                 break;
             case PhysicalPagedAttentionVariant::QsaSparseRotG4Compact:
                 herr = ::shelf::kernel::launch_qsa_sparse_attention_rotg4(
@@ -1278,7 +1305,11 @@ hipError_t launch_paged_attention_physical(const PhysicalPagedAttentionPlan& pla
                         reinterpret_cast<void*>(k.qsa_union_scratch),
                         k.qsa_union_scratch_bytes,
                         reinterpret_cast<void*>(k.qsa_q_rot_scratch),
-                        k.qsa_q_rot_scratch_bytes});
+                        k.qsa_q_rot_scratch_bytes,
+                        reinterpret_cast<const uint8_t*>(k.k_host_pool),
+                        reinterpret_cast<const uint8_t*>(k.v_host_pool),
+                        k.vram_num_pages,
+                        k.host_num_pages});
                 break;
             case PhysicalPagedAttentionVariant::QsaReduce:
                 herr = ::shelf::kernel::launch_qsa_sparse_reduce(

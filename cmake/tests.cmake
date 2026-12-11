@@ -282,6 +282,11 @@ shelf_add_test(NAME test_spec_drafter SOURCE unit/test_spec_drafter.cpp LABELS "
 shelf_add_test(NAME test_spec_coordinator SOURCE unit/test_spec_coordinator.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_mtp shelf_runtime shelf_inference_state)
 shelf_add_test(NAME test_speculative_budget SOURCE unit/test_speculative_budget.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_spec_budget)
 shelf_add_test(NAME test_kv_pages SOURCE unit/test_kv_pages.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_core)
+shelf_add_test(NAME test_kv_l2_far_lru_cpu SOURCE unit/test_kv_l2_far_lru_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime shelf_models)
+target_sources(test_kv_l2_far_lru_cpu PRIVATE "${CMAKE_SOURCE_DIR}/src/apps/compute/compute_cli.cpp")
+target_include_directories(test_kv_l2_far_lru_cpu PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_include_directories(test_kv_l2_far_lru_cpu SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
+shelf_add_test(NAME test_kv_l2_far_lru_gpu SOURCE unit/test_kv_l2_far_lru_gpu.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_inference_state shelf_kernels_fused shelf_gpu shelf_core)
 add_test(NAME test_gdn_tree_chunk_reference COMMAND python3 "${CMAKE_SOURCE_DIR}/tests/unit/test_gdn_tree_chunk_reference.py")
 set_tests_properties(test_gdn_tree_chunk_reference PROPERTIES LABELS "cpu;required" TIMEOUT 30)
 shelf_add_test(NAME test_thinking_budget SOURCE unit/test_thinking_budget.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime)
@@ -588,6 +593,19 @@ add_test(NAME test_compute_arena_gib_reject_zero
 set_tests_properties(test_compute_arena_gib_reject_zero PROPERTIES
                      LABELS "cpu;required"
                      PASS_REGULAR_EXPRESSION "bad --arena-gib")
+
+add_test(NAME test_compute_kv_l2_cache_mb_auto
+         COMMAND $<TARGET_FILE:shelf-compute> --kv-l2-cache-mb auto)
+set_tests_properties(test_compute_kv_l2_cache_mb_auto PROPERTIES
+                     LABELS "cpu;required"
+                     PASS_REGULAR_EXPRESSION "model-dir required"
+                     FAIL_REGULAR_EXPRESSION "bad --kv-l2-cache-mb")
+
+add_test(NAME test_compute_kv_l2_cache_mb_reject_invalid
+         COMMAND $<TARGET_FILE:shelf-compute> --kv-l2-cache-mb invalid)
+set_tests_properties(test_compute_kv_l2_cache_mb_reject_invalid PROPERTIES
+                     LABELS "cpu;required"
+                     PASS_REGULAR_EXPRESSION "bad --kv-l2-cache-mb")
 
 foreach(value IN ITEMS 0.1 0.3)
     string(REPLACE "." "_" suffix "${value}")

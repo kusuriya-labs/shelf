@@ -157,6 +157,11 @@ int main(int argc, char** argv) {
     config.kv_tier_dir = opt.kv_tier_dir;
     config.kv_tier_l2_bytes = static_cast<uint64_t>(opt.kv_tier_l2_mib) * 1024ull * 1024ull;
     config.kv_tier_l3_bytes = static_cast<uint64_t>(opt.kv_tier_l3_mib) * 1024ull * 1024ull;
+    config.kv_vram_tokens = static_cast<uint32_t>(opt.kv_vram_tokens);
+    config.kv_vram_sink_tokens = static_cast<uint32_t>(opt.kv_vram_sink_tokens);
+    config.kv_l2_cache = opt.kv_l2_cache_set
+        ? opt.kv_l2_cache
+        : shelf::state::default_kv_l2_cache_config();
     config.working_set_reserve_bytes =
         static_cast<std::size_t>(opt.working_set_reserve_gib) * 1024ull * 1024ull * 1024ull;
     config.loop_adapter = opt.loop_adapter;

@@ -256,6 +256,7 @@ Status release_paged_sequence_state(PagedSequenceState& seq, hipStream_t stream)
     seq.state_pools_ = nullptr;
     seq.max_blocks_ = 0;
     seq.ring_blocks_ = 0;
+    seq.evict_cursor_ = 0;
 
     return Status::make_ok();
 }
@@ -298,6 +299,76 @@ Status reserve_sequence_append(
     if (required_blocks > seq.max_blocks_) {
         return Status::out_of_range(
             "required_blocks exceeds max_blocks_per_sequence", __FILE__, __LINE__);
+    }
+
+    if (seq.kv_pool_->is_tiered() && !seq.is_ring()) {
+        const uint32_t vram_pages = seq.kv_pool_->vram_num_pages();
+        const uint32_t sink_pages = std::min<uint32_t>(
+            seq.kv_pool_->vram_sink_tokens() / page_tokens, vram_pages / 4u);
+        const uint32_t headroom = std::min<uint32_t>(512u, vram_pages / 8u);
+        const uint32_t hot_recent =
+            (vram_pages > sink_pages + headroom) ? (vram_pages - sink_pages - headroom) : 0u;
+        const uint32_t cur_blocks = static_cast<uint32_t>(seq.block_table.size());
+        uint32_t evict_end = 0u;
+        if (required_blocks > sink_pages + hot_recent) {
+            evict_end = std::min<uint32_t>(required_blocks - hot_recent, cur_blocks);
+        }
+        const uint32_t vram_free = seq.kv_pool_->num_vram_free_pages();
+        if (vram_free < new_blocks && cur_blocks > sink_pages + 1u) {
+            const uint32_t shortage = new_blocks - vram_free;
+            const uint32_t evict_start_cur = std::max<uint32_t>(seq.evict_cursor_, sink_pages);
+            const uint32_t max_safe_end = cur_blocks - 1u;
+            const uint32_t pressure_end = std::min<uint32_t>(evict_start_cur + shortage, max_safe_end);
+            if (pressure_end > evict_end) {
+                evict_end = pressure_end;
+            }
+        }
+        const uint32_t evict_start = std::max<uint32_t>(seq.evict_cursor_, sink_pages);
+        if (evict_start < evict_end) {
+            std::vector<std::pair<PageId, PageId>> pairs;
+            std::vector<uint32_t> indices;
+            pairs.reserve(evict_end - evict_start);
+            indices.reserve(evict_end - evict_start);
+            for (uint32_t idx = evict_start; idx < evict_end; ++idx) {
+                const PageId pg = seq.block_table[idx];
+                if (!seq.kv_pool_->is_evictable_vram(pg)) continue;
+                auto host_res = seq.kv_pool_->allocate_host();
+                if (!host_res.ok()) break;
+                pairs.emplace_back(pg, host_res.release());
+                indices.push_back(idx);
+            }
+            if (!pairs.empty()) {
+                Status ev_st = seq.kv_pool_->evict_pages_to_host(pairs, stream);
+                if (!ev_st.ok()) {
+                    for (const auto& p : pairs) (void)seq.kv_pool_->release(p.second);
+                    return ev_st;
+                }
+                for (std::size_t k = 0; k < pairs.size(); ++k) {
+                    seq.block_table[indices[k]] = pairs[k].second;
+                }
+                const uint32_t dirty_lo = indices.front();
+                const uint32_t dirty_hi = indices.back() + 1u;
+                auto device_table = seq.seq_pool_->device_block_table(seq.slot);
+                const hipError_t uerr = hipMemcpyAsync(
+                    device_table.data<uint32_t>() + dirty_lo,
+                    seq.block_table.data() + dirty_lo,
+                    static_cast<std::size_t>(dirty_hi - dirty_lo) * sizeof(uint32_t),
+                    hipMemcpyHostToDevice,
+                    stream);
+                if (uerr != hipSuccess) {
+                    for (std::size_t k = 0; k < pairs.size(); ++k) {
+                        seq.block_table[indices[k]] = pairs[k].first;
+                        (void)seq.kv_pool_->release(pairs[k].second);
+                    }
+                    return Status::hip_error("reserve_sequence_append evict block table upload",
+                                             hipGetErrorString(uerr), __FILE__, __LINE__);
+                }
+                for (const auto& p : pairs) {
+                    (void)seq.kv_pool_->release(p.first);
+                }
+            }
+            seq.evict_cursor_ = evict_end;
+        }
     }
 
     if (new_blocks > seq.kv_pool_->num_free_pages()) {
@@ -351,6 +422,10 @@ Status reserve_sequence_append(
             hipGetErrorString(err),
             __FILE__, __LINE__);
     }
+    if (seq.kv_pool_->has_pending_host_epoch_updates()) {
+        Status est = seq.kv_pool_->sync_host_page_epochs(stream);
+        if (!est.ok()) return est;
+    }
 
     return Status::make_ok();
 }
@@ -392,6 +467,9 @@ Status rollback_sequence_append(
     }
 
     seq.block_table.resize(old_block_count);
+    if (seq.evict_cursor_ > old_block_count) {
+        seq.evict_cursor_ = old_block_count;
+    }
 
     if (!first_error.ok()) {
         seq.mark_poisoned();
@@ -552,6 +630,10 @@ Status PagedSequenceState::append_pages(
         }
         block_table.push_back(page);
     }
+    if (kv_pool_->is_tiered()) {
+        evict_cursor_ = std::max<uint32_t>(
+            evict_cursor_, static_cast<uint32_t>(block_table.size()));
+    }
     auto device_table = seq_pool_->device_block_table(slot);
     const hipError_t err = hipMemcpyAsync(
         device_table.data<uint32_t>() + old_size,
@@ -566,6 +648,10 @@ Status PagedSequenceState::append_pages(
         block_table.resize(old_size);
         return Status::hip_error("append_pages hipMemcpyAsync", hipGetErrorString(err),
                                  __FILE__, __LINE__);
+    }
+    if (kv_pool_->has_pending_host_epoch_updates()) {
+        Status est = kv_pool_->sync_host_page_epochs(stream);
+        if (!est.ok()) return est;
     }
     return Status::make_ok();
 }
@@ -601,6 +687,7 @@ void runtime_install_sequence_state(
     dst.state_pools_ = std::exchange(src.state_pools_, nullptr);
     dst.max_blocks_ = std::exchange(src.max_blocks_, 0);
     dst.ring_blocks_ = std::exchange(src.ring_blocks_, 0);
+    dst.evict_cursor_ = std::exchange(src.evict_cursor_, 0);
     dst.poisoned_ = std::exchange(src.poisoned_, false);
 }
 

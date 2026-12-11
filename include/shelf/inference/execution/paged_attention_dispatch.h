@@ -25,6 +25,10 @@ struct PagedAttentionResolvedArgs {
     const float* v_scale_pool = nullptr;
     const uint8_t* k_rotg4_pool = nullptr;
     const uint8_t* v_rotg4_pool = nullptr;
+    const uint8_t* k_rotg4_host_pool = nullptr;
+    const uint8_t* v_rotg4_host_pool = nullptr;
+    uint32_t rotg4_vram_num_pages = 0u;
+    uint32_t rotg4_host_num_pages = 0u;
     const uint16_t* k_rotg4_sink_pool = nullptr;
     const uint16_t* v_rotg4_sink_pool = nullptr;
     const uint32_t* rotg4_page_sink_ids = nullptr;

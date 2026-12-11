@@ -257,6 +257,7 @@ MEMORY_PLAN tp rank 0 executor footprint: 1.16 GiB (reserve 2.06 GiB)
 `draft weights` の見積（safetensors 合計）と対応させる。
 
 KV の予算決定は `runtime/memory_plan.h` の純粋関数 `plan_memory_budget` が行う。
+RotG4 の L2 ホストオフロードが有効（`--kv-vram-tokens` または `SHELF_KV_VRAM_TOKENS` により `host_num_pages > 0`）な場合、`PagedKVPool` は統一ページ ID 空間（`[0, vram_num_pages)` = GPU VRAM、`[vram_num_pages, total_num_pages)` = `hipHostMallocMapped | hipHostMallocPortable` の Pinned Mapped Host RAM）を構築する。先頭 Sink ページ（既定 512 トークン）を VRAM へ固定保護しつつ、超過ページを GPU カーネル `rotg4_evict_pages_to_host_kernel` でホスト側へ無損失退避し、遠方アクセス時はオンデマンドゼロコピー読込と 8-way Set-Associative 遠方 VRAM LRU キャッシュを組み合わせる。ホストページごとの単調増加世代番号 `host_page_epoch`（デバイス配列 `d_host_page_epoch` を含む）を確保・退避書込・解放再利用ごとに更新し、`Executor::submit_batch` 冒頭で同期することで O(1) の Stale 防止を実現する。遠方 LRU キャッシュのサイジングは純粋関数 `plan_rotg4_far_lru`（`include/shelf/inference/state/rotg4_far_lru.h`）が行い、`host_num_pages == 0` では常に無効（0 B・分岐 0）、`host_num_pages > 0` では既定 `auto` で `clamp_pow2(max(2048, active_seqs * 1024), 1024, 4096)` を `min(空き VRAM の 2%, 256 MiB)` でキャップし、`1024 blks/層` 未満しか収まらない場合は自動無効化する。起動時メモリ内訳ログには `kv l2 far-lru ...` を出力し、`PagedKVPool::read_far_lru_stats()` でヒット数・ミス数・溢れフォールバック数を観測できる。
 `MemoryPlanInputs` は snapshot 時点の `arena_capacity` / `arena_used`、compile 済みの
 `required_executor_bytes`、未割当の prefix / draft / spec / transport / optional reserve、
 KV geometry、明示 pages、要求 context を持つ。`MemoryBudgetDecision` は free、将来予約、

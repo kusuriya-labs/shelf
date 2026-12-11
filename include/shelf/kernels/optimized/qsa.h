@@ -41,6 +41,18 @@ inline constexpr uint32_t kQsaScoreRowTile = 2048u;
 inline constexpr uint32_t kQsaScoreBlockTile = 8192u;
 inline constexpr uint32_t kQsaScoreRowsPerCta = 16u;
 inline constexpr uint32_t kQsaScoreBlocksPerCta = 1024u;
+inline constexpr uint32_t kQsaCoarseGroupSize = 16u;
+inline constexpr uint32_t kQsaCoarseMaxTopM = 512u;
+
+struct QsaTwoStageConfig {
+    bool enabled = true;
+    uint32_t coarse_top_m = 256u;
+    uint32_t min_blocks = 147456u;
+    float lambda_rope = 0.5f;
+    float lambda_nope = 1.0f;
+};
+
+QsaTwoStageConfig qsa_two_stage_config() noexcept;
 
 inline constexpr std::size_t qsa_select_workspace_bytes() noexcept {
     const std::size_t scores = static_cast<std::size_t>(kQsaScoreRowTile) *
@@ -184,6 +196,109 @@ struct QsaScoreBatchedArgs {
     float scale = 0.0f;
 };
 
+struct QsaCoarseRebuildArgs {
+    const bf16_t* pooled_base = nullptr;
+    const uint16_t* pooled_scales_base = nullptr;
+    bf16_t* coarse_base = nullptr;
+    uint32_t slot = 0;
+    uint32_t num_qsa_states = 0;
+    uint32_t coarse_blocks = 0;
+    uint32_t max_blocks = 0;
+    uint32_t max_coarse_blocks = 0;
+    uint32_t head_dim = 0;
+    uint32_t index_dtype = 0;
+    uint64_t pooled_slot_stride = 0;
+    uint64_t pooled_layer_stride = 0;
+    uint64_t pooled_scale_slot_stride = 0;
+    uint64_t pooled_scale_layer_stride = 0;
+    uint64_t coarse_slot_stride = 0;
+    uint64_t coarse_layer_stride = 0;
+};
+
+struct QsaCoarseScoreBatchedArgs {
+    const bf16_t* q = nullptr;
+    const bf16_t* coarse_base = nullptr;
+    float* scores = nullptr;
+    const uint32_t* row_sequence_slots = nullptr;
+    const ::shelf::runtime::DeviceRequestDescriptor* requests = nullptr;
+    uint32_t request_count = 0;
+    uint32_t row_tile_begin = 0;
+    uint32_t row_tile_rows = 0;
+    uint32_t coarse_begin = 0;
+    uint32_t coarse_count = 0;
+    uint32_t block_tile = kQsaScoreBlocksPerCta;
+    uint32_t max_row_groups = 0;
+    uint32_t max_block_tiles = 0;
+    uint32_t max_coarse_blocks = 0;
+    uint32_t score_row_stride = 0;
+    uint32_t n_heads = 0;
+    uint32_t head_dim = 0;
+    uint32_t compress_ratio = 0;
+    uint32_t state_index = 0;
+    uint32_t max_sequences = 0;
+    uint32_t q_row_stride = 0;
+    uint64_t coarse_slot_stride = 0;
+    uint64_t coarse_layer_stride = 0;
+    float scale = 0.0f;
+    float lambda_rope = 0.5f;
+    float lambda_nope = 1.0f;
+};
+
+struct QsaCoarseTopkArgs {
+    const float* scores = nullptr;
+    const uint32_t* positions = nullptr;
+    int32_t* coarse_selected = nullptr;
+    uint32_t* coarse_counts = nullptr;
+    uint32_t rows = 0;
+    uint32_t coarse_count = 0;
+    uint32_t score_row_stride = 0;
+    uint32_t max_blocks = 0;
+    uint32_t max_coarse_blocks = 0;
+    uint32_t compress_ratio = 0;
+    uint32_t top_m = 0;
+    uint32_t selected_row_stride = 0;
+};
+
+struct QsaFineStage2Args {
+    const bf16_t* q = nullptr;
+    const bf16_t* pooled_base = nullptr;
+    const uint16_t* pooled_scales_base = nullptr;
+    const int32_t* coarse_selected = nullptr;
+    const uint32_t* coarse_counts = nullptr;
+    const uint32_t* row_sequence_slots = nullptr;
+    const uint32_t* positions = nullptr;
+    float* fine_scores = nullptr;
+    uint8_t* block_mask = nullptr;
+    int32_t* selected = nullptr;
+    int32_t* dense_blocks = nullptr;
+    uint32_t* dense_counts = nullptr;
+    uint32_t rows = 0;
+    uint32_t max_blocks = 0;
+    uint32_t compress_ratio = 0;
+    uint32_t top_k = 0;
+    uint32_t state_index = 0;
+    uint32_t max_sequences = 0;
+    uint32_t q_row_stride = 0;
+    uint32_t coarse_row_stride = 0;
+    uint32_t fine_score_row_stride = 0;
+    uint32_t mask_row_bytes = 0;
+    uint32_t selected_row_stride = 0;
+    uint32_t dense_row_stride = 0;
+    uint64_t pooled_slot_stride = 0;
+    uint64_t pooled_layer_stride = 0;
+    uint64_t pooled_scale_slot_stride = 0;
+    uint64_t pooled_scale_layer_stride = 0;
+    uint32_t index_dtype = 0;
+    float scale = 0.0f;
+};
+
+hipError_t launch_qsa_coarse_rebuild(const QsaCoarseRebuildArgs& args, hipStream_t stream);
+hipError_t launch_qsa_coarse_score_wmma_batched(const QsaCoarseScoreBatchedArgs& args,
+                                                hipStream_t stream);
+hipError_t launch_qsa_coarse_topk(const QsaCoarseTopkArgs& args, hipStream_t stream);
+hipError_t launch_qsa_fine_score_selected(const QsaFineStage2Args& args, hipStream_t stream);
+hipError_t launch_qsa_fine_topk_selected(const QsaFineStage2Args& args, hipStream_t stream);
+
 hipError_t launch_qsa_score_wmma(const QsaScoreArgs& args, hipStream_t stream);
 hipError_t launch_qsa_score_wmma_batched(const QsaScoreBatchedArgs& args,
                                          hipStream_t stream);
@@ -233,6 +348,7 @@ struct QsaKeyCacheBatchArgs {
     const ::shelf::runtime::DeviceRequestDescriptor* requests = nullptr;
     bf16_t* pooled_base = nullptr;
     uint16_t* pooled_scales_base = nullptr;
+    bf16_t* coarse_base = nullptr;
     bf16_t* partial_base = nullptr;
     uint32_t* pool_count_base = nullptr;
     uint32_t* partial_count_base = nullptr;
@@ -251,6 +367,7 @@ struct QsaKeyCacheBatchArgs {
     uint32_t max_sequences = 0;
     uint32_t state_index = 0;
     uint32_t max_blocks = 0;
+    uint32_t max_coarse_blocks = 0;
     uint32_t head_dim = 0;
     uint32_t compress_ratio = 0;
     uint32_t rotary_dim = 0;
@@ -259,6 +376,8 @@ struct QsaKeyCacheBatchArgs {
     uint64_t pooled_layer_stride = 0;
     uint64_t pooled_scale_slot_stride = 0;
     uint64_t pooled_scale_layer_stride = 0;
+    uint64_t coarse_slot_stride = 0;
+    uint64_t coarse_layer_stride = 0;
     uint64_t partial_slot_stride = 0;
     uint64_t partial_layer_stride = 0;
     uint64_t count_slot_stride = 0;

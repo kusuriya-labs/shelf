@@ -2,6 +2,7 @@
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 #include <shelf/kernels/fused/detail/qsa_common.h>
 #include <shelf/kernels/fused/detail/rotg4_common.h>
+#include <shelf/kernels/fused/detail/rotg4_far_lru_device.h>
 #include <shelf/kernels/fused/exl3/group_body.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/unpack_fast.h>
 #include <shelf/runtime/program/device_program.h>
@@ -1266,6 +1267,47 @@ __device__ __forceinline__ void qsa_mk_store_pooled_block(
     }
 }
 
+__device__ __forceinline__ void qsa_mk_update_coarse_block(
+    const state::QsaKeyStatePoolDeviceView& qsa,
+    uint32_t slot, uint32_t state_index, uint32_t pool_cnt,
+    uint32_t tid) {
+    if (qsa.coarse_base == nullptr || (pool_cnt & 15u) != 0u) return;
+    const uint32_t cg = (pool_cnt >> 4u) - 1u;
+    if (cg >= qsa.max_coarse_blocks) return;
+    __threadfence_block();
+    lds_barrier();
+    if (tid < 128u) {
+        const uint64_t pooled_elem_off =
+            static_cast<uint64_t>(slot) * qsa.pooled_slot_stride +
+            static_cast<uint64_t>(state_index) * qsa.pooled_layer_stride;
+        const uint32_t idx_dt = static_cast<uint32_t>(qsa.index_dtype);
+        const bf16_t* pooled = idx_dt == detail::qsa::kQsaIndexBf16
+            ? (qsa.pooled_base + pooled_elem_off)
+            : reinterpret_cast<const bf16_t*>(
+                  reinterpret_cast<const uint8_t*>(qsa.pooled_base) + pooled_elem_off);
+        const uint16_t* scales_layer = qsa.pooled_scales_base != nullptr
+            ? (qsa.pooled_scales_base +
+               (static_cast<uint64_t>(slot) * qsa.num_qsa_states + state_index) *
+                   qsa.max_blocks)
+            : nullptr;
+        bf16_t* coarse_layer = qsa.coarse_base +
+            static_cast<uint64_t>(slot) * qsa.coarse_slot_stride +
+            static_cast<uint64_t>(state_index) * qsa.coarse_layer_stride;
+        const uint32_t b0 = cg << 4u;
+        float kmax = detail::qsa::qsa_load_pooled_elem(pooled, scales_layer, b0, 128u, idx_dt, tid);
+        float kmin = kmax;
+        for (uint32_t bi = 1u; bi < 16u; ++bi) {
+            const float kv = detail::qsa::qsa_load_pooled_elem(
+                pooled, scales_layer, b0 + bi, 128u, idx_dt, tid);
+            kmax = fmaxf(kmax, kv);
+            kmin = fminf(kmin, kv);
+        }
+        bf16_t* cdst = coarse_layer + static_cast<uint64_t>(cg) * 256u;
+        cdst[tid] = to_bf16(kmax);
+        cdst[128u + tid] = to_bf16(kmin);
+    }
+}
+
 template <typename SharedT>
 __device__ __forceinline__ void rmsnorm_groups_bf16_all_ctas(
     const bf16_t* input,
@@ -2032,6 +2074,70 @@ __device__ __forceinline__ void qsa_pick_bin_and_zero(
 }
 
 template <typename SharedT>
+__device__ __forceinline__ void qsa_pick_bin_and_zero_ptr(
+    uint32_t* hist,
+    uint32_t num_bins,
+    uint32_t bins_per_thread,
+    uint32_t shift,
+    uint32_t rem_in,
+    uint32_t* thresh_out,
+    uint32_t* rem_out,
+    SharedT& s,
+    uint32_t tid) {
+    uint32_t local_cnt = 0u;
+    for (uint32_t k = 0u; k < bins_per_thread; ++k) {
+        local_cnt += hist[(num_bins - 1u) - (tid * bins_per_thread + k)];
+    }
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    uint32_t w_incl = local_cnt;
+#pragma unroll
+    for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+        const uint32_t v = __shfl_up(w_incl, off, 32);
+        if (lane >= off) w_incl += v;
+    }
+    if (lane == 31u) s.red[warp] = __uint_as_float(w_incl);
+    lds_barrier();
+    if (warp == 0u) {
+        uint32_t ws = (lane < 8u) ? __float_as_uint(s.red[lane]) : 0u;
+#pragma unroll
+        for (uint32_t off = 1u; off < 8u; off <<= 1u) {
+            const uint32_t v = __shfl_up(ws, off, 32);
+            if (lane >= off) ws += v;
+        }
+        if (lane < 8u) s.red[8u + lane] = __uint_as_float(ws);
+    }
+    lds_barrier();
+    const uint32_t total = __float_as_uint(s.red[15u]);
+    const uint32_t warp_base = (warp > 0u) ? __float_as_uint(s.red[8u + warp - 1u]) : 0u;
+    const uint32_t incl = warp_base + w_incl;
+    const uint32_t excl = incl - local_cnt;
+    if (total < rem_in) {
+        if (tid == 0u) {
+            if (shift == 20u) *thresh_out = 0u;
+            *rem_out = rem_in - total;
+        }
+    } else if (excl < rem_in && incl >= rem_in) {
+        uint32_t r = rem_in - excl;
+        for (uint32_t k = 0u; k < bins_per_thread; ++k) {
+            const uint32_t bin = (num_bins - 1u) - (tid * bins_per_thread + k);
+            const uint32_t c = hist[bin];
+            if (c >= r) {
+                if (shift == 20u) *thresh_out = bin << 20u;
+                else *thresh_out |= bin << shift;
+                *rem_out = r;
+                break;
+            }
+            r -= c;
+        }
+    }
+    __syncthreads();
+    for (uint32_t k = 0u; k < bins_per_thread; ++k) {
+        hist[tid * bins_per_thread + k] = 0u;
+    }
+}
+
+template <typename SharedT>
 __device__ __forceinline__ void qsa_pick_bin_local(
     const uint32_t* hist,
     uint32_t num_bins,
@@ -2206,6 +2312,24 @@ __device__ __forceinline__ void qsa_cta_local_topk(
     }
 }
 
+__device__ __forceinline__ uint64_t rotg4_tiered_gvec(
+    const Qwen4_35bMegakernelArgs& args,
+    uint32_t state_index,
+    uint32_t phys,
+    uint32_t pt,
+    uint32_t tok_in_pg,
+    uint32_t kv_head,
+    bool& is_host_out) {
+    const uint32_t vram_pages =
+        args.rotg4_vram_num_pages != 0u ? args.rotg4_vram_num_pages : args.rotg4_num_pages;
+    is_host_out = (args.k_rotg4_host_pool != nullptr) && (phys >= vram_pages);
+    const uint32_t local_phys = is_host_out ? (phys - vram_pages) : phys;
+    const uint32_t stride_pages = is_host_out ? args.rotg4_host_num_pages : vram_pages;
+    return (static_cast<uint64_t>(state_index) * stride_pages + local_phys) *
+               pt * args.rotg4_kv_heads +
+           static_cast<uint64_t>(tok_in_pg) * args.rotg4_kv_heads + kv_head;
+}
+
 __device__ __forceinline__ void rotg4_attn_step(
     const Qwen4_35bMegakernelArgs& args,
     uint32_t state_index,
@@ -2218,7 +2342,8 @@ __device__ __forceinline__ void rotg4_attn_step(
     uint32_t tok_in_pg,
     uint32_t sid,
     bool use_sink,
-    uint64_t gvec,
+    const uint8_t* ks,
+    const uint8_t* vs,
     float g4_lut,
     const float (&q_reg)[8],
     float& m_run,
@@ -2240,7 +2365,6 @@ __device__ __forceinline__ void rotg4_attn_step(
             dot = __fmaf_rn(q_reg[j], __half2float(__ushort_as_half(h[j])), dot);
         }
     } else {
-        const uint8_t* ks = args.k_rotg4_pool + gvec * k_slot_bytes;
         const uint64_t khdr = rot::load_rotg4_hdr(ks, k_slot_bytes);
         const uint32_t kmode = rot::unpack_rotg4_mode(khdr);
         k_svec = rot::unpack_rotg4_eff_svec(khdr);
@@ -2291,7 +2415,6 @@ __device__ __forceinline__ void rotg4_attn_step(
             o_acc[j] = __fmaf_rn(p, __half2float(__ushort_as_half(h[j])), o_acc[j] * alpha);
         }
     } else {
-        const uint8_t* vs = args.v_rotg4_pool + gvec * 136u;
         const uint64_t vhdr = rot::load_rotg4_hdr(vs, 136u);
         const uint32_t vmode = rot::unpack_rotg4_mode(vhdr);
         const float v_svec = rot::unpack_rotg4_eff_svec(vhdr);
@@ -2315,6 +2438,81 @@ __device__ __forceinline__ void rotg4_attn_step(
             }
         }
     }
+}
+
+template <typename SharedT>
+__device__ __forceinline__ void rotg4_far_lru_run_ar(
+    const Qwen4_35bMegakernelArgs& args,
+    uint32_t state_index,
+    uint32_t slot,
+    uint32_t visible_tok,
+    uint32_t sel_cnt,
+    Qwen4_35bCtrl* ctrl,
+    uint64_t& next_epoch,
+    SharedT& s,
+    uint32_t cta,
+    uint32_t tid) {
+    const auto& lru = args.far_lru;
+    const uint32_t pt = args.rotg4_page_tokens;
+    const uint32_t vram_pages =
+        args.rotg4_vram_num_pages != 0u ? args.rotg4_vram_num_pages : args.rotg4_num_pages;
+    const bool valid_geom = (pt >= 4u) && ((pt & 3u) == 0u) &&
+        (args.qsa_compress_ratio == 4u) && (state_index < lru.num_layers);
+    const uint32_t bpg = pt >> 2u;
+    const uint32_t* const bt = args.table.block_tables +
+        static_cast<size_t>(slot) * args.table.block_table_stride;
+
+    if (cta == 0u && tid == 0u) {
+        lru.miss_count[0] = 0u;
+        if (state_index < lru.num_layers) {
+            lru.layer_tick[state_index] = lru.layer_tick[state_index] + 1u;
+        }
+    }
+    for (uint32_t idx = cta * kThreads + tid; idx < sel_cnt; idx += kGrid * kThreads) {
+        lru.slot_map[idx] = -1;
+        uint16_t set_out = 0xFFFFu;
+        if (valid_geom) {
+            const uint32_t blk = ctrl->qsa_sel_blocks[idx];
+            const uint32_t tok0 = blk * 4u;
+            if (tok0 + 8u <= visible_tok && tok0 >= args.rotg4_format.sink_tokens) {
+                const uint32_t pg_idx = tok0 / pt;
+                if (pg_idx < args.table.block_table_stride) {
+                    const uint32_t phys = bt[pg_idx];
+                    if (phys >= vram_pages && phys < args.rotg4_num_pages) {
+                        const uint32_t local_pg = phys - vram_pages;
+                        if (local_pg < args.rotg4_host_num_pages) {
+                            const uint32_t sub_blk = (tok0 % pt) >> 2u;
+                            const uint32_t phys_blk =
+                                detail::rotg4_far_lru_phys_blk(local_pg, sub_blk, bpg);
+                            const uint32_t ep = args.rotg4_host_page_epoch != nullptr
+                                ? args.rotg4_host_page_epoch[local_pg]
+                                : 1u;
+                            const uint64_t tag =
+                                (static_cast<uint64_t>(ep) << 32u) | static_cast<uint64_t>(phys_blk);
+                            const uint32_t set =
+                                detail::rotg4_far_lru_hash(phys_blk) & (lru.num_sets - 1u);
+                            lru.lookup_tag[idx] = tag;
+                            set_out = static_cast<uint16_t>(set);
+                        }
+                    }
+                }
+            }
+        }
+        lru.lookup_set[idx] = set_out;
+    }
+    grid_barrier(ctrl, next_epoch, tid);
+
+    detail::rotg4_far_lru_step_a2(
+        lru, state_index, sel_cnt, cta, kGrid, tid,
+        s.u.sel.hist, reinterpret_cast<uint32_t*>(s.red));
+    grid_barrier(ctrl, next_epoch, tid);
+
+    const uint32_t k_slot_bytes = (args.rotg4_format.k_bits == 5u) ? 168u : 136u;
+    detail::rotg4_far_lru_step_b(
+        lru, args.k_rotg4_host_pool, args.v_rotg4_host_pool,
+        args.rotg4_host_num_pages, pt, args.rotg4_kv_heads, k_slot_bytes,
+        state_index, cta, kGrid, tid);
+    grid_barrier(ctrl, next_epoch, tid);
 }
 
 template <KVCacheDType kKvDType, bool kSpecCapture, typename SharedT>
@@ -2474,6 +2672,7 @@ __device__ __forceinline__ void run_qsa_core_impl(
                 }
                 qsa_mk_store_pooled_block(args.qsa_state, slot, ld.state_index, pool_cnt, val, s, tid);
                 ++pool_cnt;
+                qsa_mk_update_coarse_block(args.qsa_state, slot, ld.state_index, pool_cnt, tid);
             }
             part_cnt = 0u;
         }
@@ -2525,8 +2724,11 @@ __device__ __forceinline__ void run_qsa_core_impl(
             if (phys < args.rotg4_num_pages) {
                 const uint32_t warp = tid >> 5u;
                 const uint32_t lane = tid & 31u;
+                const uint32_t vram_pages =
+                    args.rotg4_vram_num_pages != 0u ? args.rotg4_vram_num_pages : args.rotg4_num_pages;
                 uint32_t sid = 0xFFFFFFFFu;
-                if (args.rotg4_format.sink_tokens > 0u && pos < args.rotg4_format.sink_tokens &&
+                if (args.rotg4_format.sink_tokens > 0u &&
+                    pos < args.rotg4_format.sink_tokens &&
                     args.rotg4_page_sink_ids != nullptr && args.rotg4_sink_slots > 0u &&
                     tok_in_pg < args.rotg4_sink_slot_tokens) {
                     sid = args.rotg4_page_sink_ids[phys];
@@ -2556,14 +2758,19 @@ __device__ __forceinline__ void run_qsa_core_impl(
                         for (uint32_t j = 0u; j < 8u; ++j)
                             dst[j] = __half_as_ushort(__float2half(x[j]));
                     } else {
-                        const uint64_t global_vec =
-                            (static_cast<uint64_t>(ld.state_index) * args.rotg4_num_pages + phys) *
-                                page_tokens * args.rotg4_kv_heads +
-                            static_cast<uint64_t>(tok_in_pg) * args.rotg4_kv_heads + kv_head;
+                        bool is_host = false;
+                        const uint64_t global_vec = rotg4_tiered_gvec(
+                            args, ld.state_index, phys, page_tokens, tok_in_pg, kv_head, is_host);
+                        if (is_host && is_k && lane == 0u && kv_head == 0u) {
+                            detail::rotg4_far_lru_invalidate_host_blk(
+                                args.far_lru, ld.state_index, phys - vram_pages, tok_in_pg, page_tokens);
+                        }
                         const uint32_t k_bytes = (args.rotg4_format.k_bits == 5u) ? 168u : 136u;
+                        uint8_t* k_mut = is_host ? args.k_rotg4_host_pool_mut : args.k_rotg4_pool_mut;
+                        uint8_t* v_mut = is_host ? args.v_rotg4_host_pool_mut : args.v_rotg4_pool_mut;
                         uint8_t* slot_ptr = is_k
-                            ? (args.k_rotg4_pool_mut + global_vec * k_bytes)
-                            : (args.v_rotg4_pool_mut + global_vec * 136u);
+                            ? (k_mut + global_vec * k_bytes)
+                            : (v_mut + global_vec * 136u);
                         const uint32_t bits = is_k ? args.rotg4_format.k_bits : 4u;
                         const uint32_t g = lane >> 2u;
                         float sq = 0.0f, amax = 0.0f;
@@ -2743,6 +2950,356 @@ __device__ __forceinline__ void run_qsa_core_impl(
                     mval |= (1u << (complete - base_b));
                 }
                 mask_u32[i] = mval;
+            }
+        }
+        grid_barrier(ctrl, next_epoch, tid);
+    } else if (args.qsa_two_stage != 0u &&
+               args.qsa_state.coarse_base != nullptr &&
+               slot < args.qsa_state.max_sequences &&
+               visible_blocks >= args.qsa_two_stage_min_blocks &&
+               (visible_blocks >> 4u) > args.qsa_coarse_top_m &&
+               (visible_blocks >> 4u) <= args.qsa_state.max_coarse_blocks) {
+        const uint32_t num_coarse = visible_blocks >> 4u;
+        const uint32_t top_m = args.qsa_coarse_top_m < kQwen4_35bIdxTopK
+            ? args.qsa_coarse_top_m
+            : kQwen4_35bIdxTopK;
+        if (cta == 0u && tid == 0u) {
+            ctrl->qsa_select_threshold = 0u;
+            ctrl->qsa_selected_count = top_m;
+        }
+        if (cta >= 3u) {
+            for (uint32_t i = tid; i < 2048u; i += kThreads) s.u.sel.hist[i] = 0u;
+            lds_barrier();
+            const bf16_t* coarse = args.qsa_state.coarse_base +
+                static_cast<uint64_t>(slot) * args.qsa_state.coarse_slot_stride +
+                static_cast<uint64_t>(ld.state_index) * args.qsa_state.coarse_layer_stride;
+            const uint32_t warp = tid >> 5u;
+            const uint32_t lane = tid & 31u;
+            const uint32_t lane_dim = lane * 4u;
+            const float lam = lane_dim < 64u ? args.qsa_coarse_lambda_rope : args.qsa_coarse_lambda_nope;
+            const float alpha = 0.5f * (1.0f + lam);
+            const float beta = 0.5f * (1.0f - lam);
+            const uint32_t scorer_ctas = kGrid - 3u;
+            const uint32_t gw = (cta - 3u) * 8u + warp;
+            for (uint32_t cg = gw; cg < num_coarse; cg += scorer_ctas * 8u) {
+                const bf16_t* kmax_p = coarse + static_cast<uint64_t>(cg) * 256u + lane_dim;
+                const bf16_t* kmin_p = kmax_p + 128u;
+                const float kx0 = bf16_ptr(kmax_p + 0u), kx1 = bf16_ptr(kmax_p + 1u);
+                const float kx2 = bf16_ptr(kmax_p + 2u), kx3 = bf16_ptr(kmax_p + 3u);
+                const float kn0 = bf16_ptr(kmin_p + 0u), kn1 = bf16_ptr(kmin_p + 1u);
+                const float kn2 = bf16_ptr(kmin_p + 2u), kn3 = bf16_ptr(kmin_p + 3u);
+                float total = 0.0f;
+#pragma unroll
+                for (uint32_t h = 0u; h < 4u; ++h) {
+                    const bf16_t* qp = idx_q + h * 128u + lane_dim;
+                    const float q0 = bf16_ptr(qp + 0u), q1 = bf16_ptr(qp + 1u);
+                    const float q2 = bf16_ptr(qp + 2u), q3 = bf16_ptr(qp + 3u);
+                    float dot = (q0 >= 0.0f ? (alpha * q0 * kx0 + beta * q0 * kn0) : (beta * q0 * kx0 + alpha * q0 * kn0)) +
+                                (q1 >= 0.0f ? (alpha * q1 * kx1 + beta * q1 * kn1) : (beta * q1 * kx1 + alpha * q1 * kn1)) +
+                                (q2 >= 0.0f ? (alpha * q2 * kx2 + beta * q2 * kn2) : (beta * q2 * kx2 + alpha * q2 * kn2)) +
+                                (q3 >= 0.0f ? (alpha * q3 * kx3 + beta * q3 * kn3) : (beta * q3 * kx3 + alpha * q3 * kn3));
+                    dot += __shfl_xor(dot, 16u); dot += __shfl_xor(dot, 8u);
+                    dot += __shfl_xor(dot, 4u); dot += __shfl_xor(dot, 2u); dot += __shfl_xor(dot, 1u);
+                    total += fmaxf(dot, 0.0f);
+                }
+                if (lane == 0u) {
+                    const float sc_val = total * args.qsa_scale;
+                    args.qsa_scores[cg] = sc_val;
+                    const uint32_t bits = sc_val > 0.0f ? __float_as_uint(sc_val) : 0u;
+                    atomicAdd(&s.u.sel.hist[(bits >> 20u) & 0x7FFu], 1u);
+                }
+            }
+            lds_barrier();
+            for (uint32_t i = tid; i < 2048u; i += kThreads) {
+                const uint32_t v = s.u.sel.hist[i];
+                if (v != 0u) atomicAdd(&ctrl->qsa_hist_a[i], v);
+            }
+        }
+        grid_barrier(ctrl, next_epoch, tid);
+        if (cta == 0u) {
+            qsa_pick_bin_and_zero(ctrl->qsa_hist_a, 2048u, 8u, 20u, top_m, ctrl, s, tid);
+        }
+        grid_barrier(ctrl, next_epoch, tid);
+
+        {
+            for (uint32_t i = tid; i < 1024u; i += kThreads) s.u.sel.hist[i] = 0u;
+            lds_barrier();
+            const uint32_t prefix_val = ctrl->qsa_select_threshold;
+            for (uint32_t b = cta * kThreads + tid; b < num_coarse; b += kGrid * kThreads) {
+                const float sv = args.qsa_scores[b];
+                const uint32_t bits = sv > 0.0f ? __float_as_uint(sv) : 0u;
+                if ((bits & 0xFFF00000u) == prefix_val) {
+                    atomicAdd(&s.u.sel.hist[(bits >> 10u) & 0x3FFu], 1u);
+                }
+            }
+            lds_barrier();
+            for (uint32_t i = tid; i < 1024u; i += kThreads) {
+                const uint32_t v = s.u.sel.hist[i];
+                if (v != 0u) atomicAdd(&ctrl->qsa_hist_b[i], v);
+            }
+            grid_barrier(ctrl, next_epoch, tid);
+            if (cta == 0u) {
+                qsa_pick_bin_and_zero(ctrl->qsa_hist_b, 1024u, 4u, 10u,
+                                      ctrl->qsa_selected_count, ctrl, s, tid);
+            }
+            grid_barrier(ctrl, next_epoch, tid);
+        }
+
+        {
+            for (uint32_t i = tid; i < 1024u; i += kThreads) s.u.sel.hist[i] = 0u;
+            lds_barrier();
+            const uint32_t prefix_val = ctrl->qsa_select_threshold;
+            for (uint32_t b = cta * kThreads + tid; b < num_coarse; b += kGrid * kThreads) {
+                const float sv = args.qsa_scores[b];
+                const uint32_t bits = sv > 0.0f ? __float_as_uint(sv) : 0u;
+                if ((bits & 0xFFFFFC00u) == prefix_val) {
+                    atomicAdd(&s.u.sel.hist[bits & 0x3FFu], 1u);
+                }
+            }
+            lds_barrier();
+            for (uint32_t i = tid; i < 1024u; i += kThreads) {
+                const uint32_t v = s.u.sel.hist[i];
+                if (v != 0u) atomicAdd(&ctrl->qsa_hist_a[i], v);
+            }
+            grid_barrier(ctrl, next_epoch, tid);
+            if (cta == 0u) {
+                qsa_pick_bin_and_zero(ctrl->qsa_hist_a, 1024u, 4u, 0u,
+                                      ctrl->qsa_selected_count, ctrl, s, tid);
+            }
+            grid_barrier(ctrl, next_epoch, tid);
+        }
+
+        const uint32_t thresh = ctrl->qsa_select_threshold;
+        const uint32_t b0 = static_cast<uint32_t>((static_cast<uint64_t>(cta) * num_coarse) / kGrid);
+        const uint32_t b1 = static_cast<uint32_t>((static_cast<uint64_t>(cta + 1u) * num_coarse) / kGrid);
+        {
+            uint32_t l_gt = 0u, l_eq = 0u;
+            for (uint32_t b = b0 + tid; b < b1; b += kThreads) {
+                const float sv = args.qsa_scores[b];
+                const uint32_t bits = sv > 0.0f ? __float_as_uint(sv) : 0u;
+                if (bits > thresh) ++l_gt;
+                else if (bits == thresh) ++l_eq;
+            }
+            const uint32_t warp = tid >> 5u;
+            const uint32_t lane = tid & 31u;
+#pragma unroll
+            for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+                l_gt += __shfl_down(l_gt, off, 32);
+                l_eq += __shfl_down(l_eq, off, 32);
+            }
+            if (lane == 0u) {
+                s.red[warp] = __uint_as_float(l_gt);
+                s.red[8u + warp] = __uint_as_float(l_eq);
+            }
+            lds_barrier();
+            if (warp == 0u) {
+                uint32_t wg = (lane < 8u) ? __float_as_uint(s.red[lane]) : 0u;
+                uint32_t we = (lane < 8u) ? __float_as_uint(s.red[8u + lane]) : 0u;
+#pragma unroll
+                for (uint32_t off = 4u; off > 0u; off >>= 1u) {
+                    wg += __shfl_down(wg, off, 32);
+                    we += __shfl_down(we, off, 32);
+                }
+                if (lane == 0u) {
+                    ctrl->qsa_cta_gt[cta] = wg;
+                    ctrl->qsa_cta_eq[cta] = we;
+                }
+            }
+        }
+        grid_barrier(ctrl, next_epoch, tid);
+
+        {
+            constexpr uint32_t kGridWarps = (kGrid + 31u) / 32u;
+            const uint32_t lane = tid & 31u;
+            const uint32_t warp = tid >> 5u;
+            const uint32_t cg_cnt = (tid < kGrid) ? ctrl->qsa_cta_gt[tid] : 0u;
+            const uint32_t ce_cnt = (tid < kGrid) ? ctrl->qsa_cta_eq[tid] : 0u;
+            uint32_t wg = cg_cnt, we = ce_cnt;
+            if (tid < kGrid) {
+#pragma unroll
+                for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+                    const uint32_t vg = __shfl_up(wg, off, 32);
+                    const uint32_t ve = __shfl_up(we, off, 32);
+                    if (lane >= off) { wg += vg; we += ve; }
+                }
+                if (lane == 31u || tid + 1u == kGrid) {
+                    s.red[warp] = __uint_as_float(wg);
+                    s.red[8u + warp] = __uint_as_float(we);
+                }
+            }
+            lds_barrier();
+            if (warp == 0u && lane < kGridWarps) {
+                uint32_t wsg = __float_as_uint(s.red[lane]);
+                uint32_t wse = __float_as_uint(s.red[8u + lane]);
+#pragma unroll
+                for (uint32_t off = 1u; off < 8u; off <<= 1u) {
+                    const uint32_t vg = __shfl_up(wsg, off, 32);
+                    const uint32_t ve = __shfl_up(wse, off, 32);
+                    if (lane >= off) { wsg += vg; wse += ve; }
+                }
+                s.red[16u + lane] = __uint_as_float(wsg);
+                s.red[24u + lane] = __uint_as_float(wse);
+            }
+            lds_barrier();
+            if (tid < kGrid) {
+                const uint32_t excl_g =
+                    ((warp > 0u) ? __float_as_uint(s.red[16u + warp - 1u]) : 0u) + wg - cg_cnt;
+                const uint32_t excl_e =
+                    ((warp > 0u) ? __float_as_uint(s.red[24u + warp - 1u]) : 0u) + we - ce_cnt;
+                const uint32_t total_gt = __float_as_uint(s.red[16u + kGridWarps - 1u]);
+                const uint32_t total_eq = __float_as_uint(s.red[24u + kGridWarps - 1u]);
+                const uint32_t need = (total_gt < top_m) ? (top_m - total_gt) : 0u;
+                if (tid == cta) {
+                    const uint32_t eq_avail = (need > excl_e) ? (need - excl_e) : 0u;
+                    const uint32_t take_eq = (ce_cnt < eq_avail) ? ce_cnt : eq_avail;
+                    const uint32_t eq_taken_before = (excl_e < need) ? excl_e : need;
+                    s.red[32u] = __uint_as_float(excl_g + eq_taken_before);
+                    s.red[33u] = __uint_as_float(take_eq);
+                }
+                if (cta == 0u && tid == 0u) {
+                    const uint32_t eq_tot_taken = (total_eq < need) ? total_eq : need;
+                    uint32_t c_cnt = total_gt + eq_tot_taken;
+                    if (c_cnt > top_m) c_cnt = top_m;
+                    if ((visible_blocks & 15u) != 0u && c_cnt < kQwen4_35bIdxTopK + 1u) {
+                        ctrl->qsa_sel_coarse[c_cnt++] = num_coarse;
+                    }
+                    ctrl->qsa_sel_coarse_cnt = c_cnt;
+                }
+            }
+            lds_barrier();
+            uint32_t out_base = __float_as_uint(s.red[32u]);
+            uint32_t eq_rem = __float_as_uint(s.red[33u]);
+            for (uint32_t chunk = b0; chunk < b1; chunk += kThreads) {
+                const uint32_t b = chunk + tid;
+                uint32_t is_gt = 0u, is_eq = 0u;
+                if (b < b1) {
+                    const float sv = args.qsa_scores[b];
+                    const uint32_t bits = sv > 0.0f ? __float_as_uint(sv) : 0u;
+                    is_gt = (bits > thresh) ? 1u : 0u;
+                    is_eq = (bits == thresh) ? 1u : 0u;
+                }
+                uint32_t p = (is_gt << 16u) | is_eq;
+#pragma unroll
+                for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+                    const uint32_t v = __shfl_up(p, off, 32);
+                    if (lane >= off) p += v;
+                }
+                if (lane == 31u) s.red[warp] = __uint_as_float(p);
+                lds_barrier();
+                if (warp == 0u) {
+                    uint32_t ws = (lane < 8u) ? __float_as_uint(s.red[lane]) : 0u;
+#pragma unroll
+                    for (uint32_t off = 1u; off < 8u; off <<= 1u) {
+                        const uint32_t v = __shfl_up(ws, off, 32);
+                        if (lane >= off) ws += v;
+                    }
+                    if (lane < 8u) s.red[8u + lane] = __uint_as_float(ws);
+                }
+                lds_barrier();
+                const uint32_t wbase = (warp > 0u) ? __float_as_uint(s.red[8u + warp - 1u]) : 0u;
+                const uint32_t incl = wbase + p;
+                const uint32_t excl = incl - ((is_gt << 16u) | is_eq);
+                const uint32_t gt_excl = excl >> 16u;
+                const uint32_t eq_excl = excl & 0xFFFFu;
+                const uint32_t tot = __float_as_uint(s.red[15u]);
+                const uint32_t chunk_gt = tot >> 16u;
+                const uint32_t chunk_eq = tot & 0xFFFFu;
+                const uint32_t chunk_eq_taken = (chunk_eq < eq_rem) ? chunk_eq : eq_rem;
+                if ((is_gt != 0u) || (is_eq != 0u && eq_excl < eq_rem)) {
+                    const uint32_t eq_before_me = (eq_excl < eq_rem) ? eq_excl : eq_rem;
+                    const uint32_t dst_idx = out_base + gt_excl + eq_before_me;
+                    if (dst_idx < kQwen4_35bIdxTopK + 1u) {
+                        ctrl->qsa_sel_coarse[dst_idx] = b;
+                    }
+                }
+                out_base += chunk_gt + chunk_eq_taken;
+                eq_rem -= chunk_eq_taken;
+                lds_barrier();
+            }
+        }
+        grid_barrier(ctrl, next_epoch, tid);
+
+        const uint32_t c_cnt = ctrl->qsa_sel_coarse_cnt;
+        const uint32_t last_valid = ((visible_blocks & 15u) != 0u) ? (visible_blocks & 15u) : 16u;
+        const uint32_t valid_fine = c_cnt > 0u ? ((c_cnt - 1u) * 16u + last_valid) : 0u;
+        uint32_t* fine_scores_u32 = reinterpret_cast<uint32_t*>(args.qsa_scores);
+        {
+            const uint64_t pooled_elem_off =
+                static_cast<uint64_t>(slot) * args.qsa_state.pooled_slot_stride +
+                static_cast<uint64_t>(ld.state_index) * args.qsa_state.pooled_layer_stride;
+            const uint32_t idx_dt = static_cast<uint32_t>(args.qsa_state.index_dtype);
+            const uint32_t warp = tid >> 5u;
+            const uint32_t lane = tid & 31u;
+            const uint32_t gw = cta * 8u + warp;
+            if (idx_dt == detail::qsa::kQsaIndexBf16) {
+                const bf16_t* pooled = args.qsa_state.pooled_base + pooled_elem_off;
+                for (uint32_t f = gw; f < valid_fine; f += kGrid * 8u) {
+                    const uint32_t cg = ctrl->qsa_sel_coarse[f >> 4u];
+                    const uint32_t b = (cg << 4u) + (f & 15u);
+                    const bf16_t* kp = pooled + static_cast<uint64_t>(b) * 128u + lane * 4u;
+                    const float k0 = bf16_ptr(kp + 0u), k1 = bf16_ptr(kp + 1u);
+                    const float k2 = bf16_ptr(kp + 2u), k3 = bf16_ptr(kp + 3u);
+                    float total = 0.0f;
+#pragma unroll
+                    for (uint32_t h = 0u; h < 4u; ++h) {
+                        const bf16_t* qp = idx_q + h * 128u + lane * 4u;
+                        float dot = bf16_ptr(qp + 0u) * k0 + bf16_ptr(qp + 1u) * k1 +
+                                    bf16_ptr(qp + 2u) * k2 + bf16_ptr(qp + 3u) * k3;
+                        dot += __shfl_xor(dot, 16u); dot += __shfl_xor(dot, 8u);
+                        dot += __shfl_xor(dot, 4u); dot += __shfl_xor(dot, 2u); dot += __shfl_xor(dot, 1u);
+                        total += fmaxf(dot, 0.0f);
+                    }
+                    if (lane == 0u) {
+                        const float sc_val = total * args.qsa_scale;
+                        fine_scores_u32[f] = sc_val > 0.0f ? __float_as_uint(sc_val) : 0u;
+                    }
+                }
+            } else {
+                const uint8_t* pooled_u8 =
+                    reinterpret_cast<const uint8_t*>(args.qsa_state.pooled_base) + pooled_elem_off;
+                const uint16_t* scales_layer =
+                    args.qsa_state.pooled_scales_base +
+                    (static_cast<uint64_t>(slot) * args.qsa_state.num_qsa_states +
+                     ld.state_index) *
+                        args.qsa_state.max_blocks;
+                for (uint32_t f = gw; f < valid_fine; f += kGrid * 8u) {
+                    const uint32_t cg = ctrl->qsa_sel_coarse[f >> 4u];
+                    const uint32_t b = (cg << 4u) + (f & 15u);
+                    const uint32_t packed = *reinterpret_cast<const uint32_t*>(
+                        pooled_u8 + static_cast<uint64_t>(b) * 128u + lane * 4u);
+                    const uint16_t raw_scale = lane == 0u ? scales_layer[b] : 0u;
+                    float k0, k1, k2, k3;
+                    detail::qsa::qsa_decode_int8_x4(packed, k0, k1, k2, k3);
+                    float total = 0.0f;
+#pragma unroll
+                    for (uint32_t h = 0u; h < 4u; ++h) {
+                        const bf16_t* qp = idx_q + h * 128u + lane * 4u;
+                        float dot = bf16_ptr(qp + 0u) * k0 + bf16_ptr(qp + 1u) * k1 +
+                                    bf16_ptr(qp + 2u) * k2 + bf16_ptr(qp + 3u) * k3;
+                        dot += __shfl_xor(dot, 16u); dot += __shfl_xor(dot, 8u);
+                        dot += __shfl_xor(dot, 4u); dot += __shfl_xor(dot, 2u); dot += __shfl_xor(dot, 1u);
+                        total += fmaxf(dot, 0.0f);
+                    }
+                    if (lane == 0u) {
+                        const float sc_val =
+                            total * args.qsa_scale * __half2float(__ushort_as_half(raw_scale));
+                        fine_scores_u32[f] = sc_val > 0.0f ? __float_as_uint(sc_val) : 0u;
+                    }
+                }
+            }
+        }
+        grid_barrier(ctrl, next_epoch, tid);
+        if (cta == 0u) {
+            qsa_cta_local_topk(
+                fine_scores_u32, valid_fine, complete, args.qsa_max_blocks, args.qsa_top_k,
+                ctrl->qsa_sel_blocks, &ctrl->qsa_selected_count, s, tid);
+            lds_barrier();
+            const uint32_t eff_k = (args.qsa_top_k < valid_fine) ? args.qsa_top_k : valid_fine;
+            const uint32_t capped_k = eff_k < kQwen4_35bIdxTopK ? eff_k : kQwen4_35bIdxTopK;
+            for (uint32_t i = tid; i < capped_k; i += kThreads) {
+                const uint32_t cand = ctrl->qsa_sel_blocks[i];
+                ctrl->qsa_sel_blocks[i] =
+                    (ctrl->qsa_sel_coarse[cand >> 4u] << 4u) + (cand & 15u);
             }
         }
         grid_barrier(ctrl, next_epoch, tid);
@@ -3158,6 +3715,12 @@ __device__ __forceinline__ void run_qsa_core_impl(
         }
         grid_barrier(ctrl, next_epoch, tid);
     } else {
+        if (args.far_lru.num_sets != 0u && args.k_rotg4_host_pool != nullptr &&
+            slot < args.table.max_sequences) {
+            rotg4_far_lru_run_ar(
+                args, ld.state_index, slot, visible_tok, sel_cnt,
+                ctrl, next_epoch, s, cta, tid);
+        }
         if (cta < qsa_kv_heads * kQwen4_35bAttnSplits) {
             const uint32_t wave = tid >> 5u;
             const uint32_t lane = tid & 31u;
@@ -3192,6 +3755,8 @@ __device__ __forceinline__ void run_qsa_core_impl(
                     (args.rotg4_format.sink_tokens > 0u) &&
                     (args.rotg4_page_sink_ids != nullptr) && (args.rotg4_sink_slots > 0u) &&
                     (args.k_rotg4_sink_pool != nullptr) && (args.v_rotg4_sink_pool != nullptr);
+                const bool has_far_lru =
+                    (args.far_lru.num_sets != 0u) && (args.k_rotg4_host_pool != nullptr);
 
                 for (uint32_t sb = sb_begin; sb < sb_end; ++sb) {
                     const uint32_t blk = ctrl->qsa_sel_blocks[sb];
@@ -3199,27 +3764,42 @@ __device__ __forceinline__ void run_qsa_core_impl(
                     if (tok0 >= visible_tok) continue;
                     const uint32_t cells = (visible_tok - tok0 < args.qsa_compress_ratio)
                         ? (visible_tok - tok0) : args.qsa_compress_ratio;
+                    const int32_t lru_slot = has_far_lru ? args.far_lru.slot_map[sb] : -1;
                     for (uint32_t c = 0u; c < cells; ++c) {
-                        const uint32_t kpos = tok0 + c;
-                        const uint32_t pg_idx = kpos / pt;
-                        const uint32_t tok_in_pg = kpos % pt;
-                        const uint32_t phys = pg_idx < args.table.block_table_stride
-                            ? bt[pg_idx] : args.rotg4_num_pages;
-                        if (phys >= args.rotg4_num_pages) continue;
+                        uint32_t tok_in_pg = 0u;
                         uint32_t sid = 0xFFFFFFFFu;
-                        if (has_sink_pools && kpos < args.rotg4_format.sink_tokens &&
-                            tok_in_pg < args.rotg4_sink_slot_tokens) {
-                            sid = args.rotg4_page_sink_ids[phys];
+                        bool use_sink = false;
+                        const uint8_t* ks = nullptr;
+                        const uint8_t* vs = nullptr;
+                        if (lru_slot >= 0) {
+                            const uint64_t cslot =
+                                static_cast<uint64_t>(ld.state_index) * args.far_lru.slots_per_layer +
+                                static_cast<uint32_t>(lru_slot);
+                            const uint64_t so = static_cast<uint64_t>(c) * args.rotg4_kv_heads + kv_head;
+                            ks = args.far_lru.k_cache + cslot * args.far_lru.k_blk_bytes + so * k_slot_bytes;
+                            vs = args.far_lru.v_cache + cslot * args.far_lru.v_blk_bytes + so * 136u;
+                        } else {
+                            const uint32_t kpos = tok0 + c;
+                            const uint32_t pg_idx = kpos / pt;
+                            tok_in_pg = kpos % pt;
+                            const uint32_t phys = pg_idx < args.table.block_table_stride
+                                ? bt[pg_idx] : args.rotg4_num_pages;
+                            if (phys >= args.rotg4_num_pages) continue;
+                            bool is_host = false;
+                            const uint64_t gvec = rotg4_tiered_gvec(
+                                args, ld.state_index, phys, pt, tok_in_pg, kv_head, is_host);
+                            if (has_sink_pools && kpos < args.rotg4_format.sink_tokens &&
+                                tok_in_pg < args.rotg4_sink_slot_tokens) {
+                                sid = args.rotg4_page_sink_ids[phys];
+                            }
+                            use_sink = has_sink_pools && (sid < args.rotg4_sink_slots);
+                            ks = (is_host ? args.k_rotg4_host_pool : args.k_rotg4_pool) + gvec * k_slot_bytes;
+                            vs = (is_host ? args.v_rotg4_host_pool : args.v_rotg4_pool) + gvec * 136u;
                         }
-                        const bool use_sink = has_sink_pools && (sid < args.rotg4_sink_slots);
-                        const uint64_t gvec =
-                            (static_cast<uint64_t>(ld.state_index) * args.rotg4_num_pages + phys) *
-                                pt * args.rotg4_kv_heads +
-                            static_cast<uint64_t>(tok_in_pg) * args.rotg4_kv_heads + kv_head;
                         rotg4_attn_step(
                             args, ld.state_index, kv_head, lane, g, k_slot_bytes,
                             sink_elems_tok, sink_elems_slot, tok_in_pg, sid, use_sink,
-                            gvec, g4_lut, q_reg, m_run, l_run, o_acc);
+                            ks, vs, g4_lut, q_reg, m_run, l_run, o_acc);
                     }
                 }
             }
@@ -3463,6 +4043,564 @@ __device__ __forceinline__ void qsa_score_rows_parallel(
     }
 }
 
+__device__ __forceinline__ void qsa_coarse_score_rows_parallel(
+    const Qwen4_35bMegakernelArgs& args,
+    const Qwen4_35bLayerDesc& ld,
+    const bf16_t* shared_idx_q,
+    uint32_t* scores_base,
+    uint32_t row_stride,
+    uint64_t list_lo,
+    uint64_t list_hi,
+    uint32_t w0,
+    uint32_t wave_n,
+    uint32_t scta,
+    uint32_t sgrid,
+    Qwen4VerifySharedMem& s,
+    uint32_t tid) {
+    if (scta >= sgrid || wave_n == 0u) return;
+    const uint32_t wi = (scta * wave_n) / sgrid;
+    const uint32_t cta_begin = (wi * sgrid + wave_n - 1u) / wave_n;
+    const uint32_t cta_end = ((wi + 1u) * sgrid + wave_n - 1u) / wave_n;
+    const uint32_t local_cta = scta - cta_begin;
+    const uint32_t local_grid = cta_end - cta_begin;
+    const uint32_t m = unpack_qsa_active_m(list_lo, list_hi, w0 + wi);
+    const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
+    const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
+    const uint32_t complete = (pos + 1u) / args.qsa_compress_ratio;
+    const uint32_t visible_blocks = complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks;
+    const uint32_t num_coarse = visible_blocks >> 4u;
+    const bf16_t* const idx_q = shared_idx_q + m * 512u;
+    __builtin_memcpy(s.u.idx_q + tid * 2u, idx_q + tid * 2u, 2u * sizeof(bf16_t));
+    lds_barrier();
+    const bf16_t* const coarse = args.qsa_state.coarse_base +
+        static_cast<uint64_t>(slot) * args.qsa_state.coarse_slot_stride +
+        static_cast<uint64_t>(ld.state_index) * args.qsa_state.coarse_layer_stride;
+    uint32_t* const dst_scores = scores_base + static_cast<size_t>(wi) * row_stride;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t lane_dim = lane * 4u;
+    const float lam = lane_dim < 64u ? args.qsa_coarse_lambda_rope : args.qsa_coarse_lambda_nope;
+    const float alpha = 0.5f * (1.0f + lam);
+    const float beta = 0.5f * (1.0f - lam);
+    const uint32_t gw = local_cta * 8u + warp;
+    const uint32_t gstride = local_grid * 8u;
+    for (uint32_t cg = gw; cg < num_coarse; cg += gstride) {
+        const bf16_t* kmax_p = coarse + static_cast<uint64_t>(cg) * 256u + lane_dim;
+        const bf16_t* kmin_p = kmax_p + 128u;
+        const float kx0 = bf16_ptr(kmax_p + 0u), kx1 = bf16_ptr(kmax_p + 1u);
+        const float kx2 = bf16_ptr(kmax_p + 2u), kx3 = bf16_ptr(kmax_p + 3u);
+        const float kn0 = bf16_ptr(kmin_p + 0u), kn1 = bf16_ptr(kmin_p + 1u);
+        const float kn2 = bf16_ptr(kmin_p + 2u), kn3 = bf16_ptr(kmin_p + 3u);
+        float total = 0.0f;
+#pragma unroll
+        for (uint32_t h = 0u; h < 4u; ++h) {
+            short4_t qv;
+            __builtin_memcpy(&qv, s.u.idx_q + h * 128u + lane_dim, sizeof(qv));
+            const float q0 = bf16_short(qv[0]), q1 = bf16_short(qv[1]);
+            const float q2 = bf16_short(qv[2]), q3 = bf16_short(qv[3]);
+            float dot = (q0 >= 0.0f ? (alpha * q0 * kx0 + beta * q0 * kn0) : (beta * q0 * kx0 + alpha * q0 * kn0)) +
+                        (q1 >= 0.0f ? (alpha * q1 * kx1 + beta * q1 * kn1) : (beta * q1 * kx1 + alpha * q1 * kn1)) +
+                        (q2 >= 0.0f ? (alpha * q2 * kx2 + beta * q2 * kn2) : (beta * q2 * kx2 + alpha * q2 * kn2)) +
+                        (q3 >= 0.0f ? (alpha * q3 * kx3 + beta * q3 * kn3) : (beta * q3 * kx3 + alpha * q3 * kn3));
+            dot += __shfl_xor(dot, 16u);
+            dot += __shfl_xor(dot, 8u);
+            dot += __shfl_xor(dot, 4u);
+            dot += __shfl_xor(dot, 2u);
+            dot += __shfl_xor(dot, 1u);
+            total += fmaxf(dot, 0.0f);
+        }
+        if (lane == 0u) {
+            const float sc_val = total * args.qsa_scale;
+            dst_scores[cg] = sc_val > 0.0f ? __float_as_uint(sc_val) : 0u;
+        }
+    }
+}
+
+__device__ __forceinline__ void qsa_fine_score_rows_parallel(
+    const Qwen4_35bMegakernelArgs& args,
+    const Qwen4_35bLayerDesc& ld,
+    const bf16_t* shared_idx_q,
+    uint32_t* scores_base,
+    uint32_t row_stride,
+    uint64_t list_lo,
+    uint64_t list_hi,
+    uint32_t w0,
+    uint32_t wave_n,
+    uint32_t scta,
+    uint32_t sgrid,
+    Qwen4VerifySharedMem& s,
+    uint32_t tid) {
+    if (scta >= sgrid || wave_n == 0u) return;
+    const uint32_t wi = (scta * wave_n) / sgrid;
+    const uint32_t cta_begin = (wi * sgrid + wave_n - 1u) / wave_n;
+    const uint32_t cta_end = ((wi + 1u) * sgrid + wave_n - 1u) / wave_n;
+    const uint32_t local_cta = scta - cta_begin;
+    const uint32_t local_grid = cta_end - cta_begin;
+    const uint32_t m = unpack_qsa_active_m(list_lo, list_hi, w0 + wi);
+    const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
+    const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
+    const uint32_t complete = (pos + 1u) / args.qsa_compress_ratio;
+    const uint32_t visible_blocks = complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks;
+    const uint32_t c_cnt = args.verify_ctrl->qsa_batch_sel_coarse_cnt[m];
+    const uint32_t last_valid = ((visible_blocks & 15u) != 0u) ? (visible_blocks & 15u) : 16u;
+    const uint32_t valid_fine = c_cnt > 0u ? ((c_cnt - 1u) * 16u + last_valid) : 0u;
+    const bf16_t* const idx_q = shared_idx_q + m * 512u;
+    __builtin_memcpy(s.u.idx_q + tid * 2u, idx_q + tid * 2u, 2u * sizeof(bf16_t));
+    lds_barrier();
+    uint32_t idx_dt = static_cast<uint32_t>(args.qsa_state.index_dtype);
+    asm("" : "+v"(idx_dt));
+    uint32_t* const dst_scores = scores_base + static_cast<size_t>(wi) * row_stride;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t gw = local_cta * 8u + warp;
+    const uint32_t gstride = local_grid * 8u;
+    uint64_t blk_base =
+        (static_cast<uint64_t>(slot) * args.qsa_state.num_qsa_states + ld.state_index) *
+        args.qsa_state.max_blocks;
+    asm("" : "+v"(blk_base));
+    const uint8_t* pooled_layer =
+        reinterpret_cast<const uint8_t*>(args.qsa_state.pooled_base) +
+        blk_base * (idx_dt == detail::qsa::kQsaIndexBf16 ? 256u : 128u);
+    asm("" : "+v"(pooled_layer));
+    const uint32_t* const coarse_sel = args.verify_ctrl->qsa_batch_sel_coarse[m];
+
+    for (uint32_t f = gw; f < valid_fine; f += gstride) {
+        const uint32_t cg = coarse_sel[f >> 4u];
+        const uint32_t blk = (cg << 4u) + (f & 15u);
+        uint16_t raw_scale = 0u;
+        if (idx_dt == detail::qsa::kQsaIndexInt8Scaled && lane == 0u) {
+            const uint16_t* sp = args.qsa_state.pooled_scales_base + blk_base + blk;
+            asm("" : "+v"(sp));
+            raw_scale = *sp;
+        }
+        float k0, k1, k2, k3;
+        if (idx_dt == detail::qsa::kQsaIndexBf16) {
+            const short4_t kv = *reinterpret_cast<const short4_t*>(
+                pooled_layer + static_cast<uint64_t>(blk) * 256u + lane * 8u);
+            k0 = bf16_short(kv[0]);
+            k1 = bf16_short(kv[1]);
+            k2 = bf16_short(kv[2]);
+            k3 = bf16_short(kv[3]);
+        } else {
+            const uint32_t packed = *reinterpret_cast<const uint32_t*>(
+                pooled_layer + static_cast<uint64_t>(blk) * 128u + lane * 4u);
+            detail::qsa::qsa_decode_int8_x4(packed, k0, k1, k2, k3);
+        }
+        float total = 0.0f;
+#pragma unroll
+        for (uint32_t h = 0u; h < 4u; ++h) {
+            short4_t qv;
+            __builtin_memcpy(&qv, s.u.idx_q + h * 128u + lane * 4u, sizeof(qv));
+            float dot = bf16_short(qv[0]) * k0 + bf16_short(qv[1]) * k1 +
+                        bf16_short(qv[2]) * k2 + bf16_short(qv[3]) * k3;
+            dot += __shfl_xor(dot, 16u);
+            dot += __shfl_xor(dot, 8u);
+            dot += __shfl_xor(dot, 4u);
+            dot += __shfl_xor(dot, 2u);
+            dot += __shfl_xor(dot, 1u);
+            total += fmaxf(dot, 0.0f);
+        }
+        if (lane == 0u) {
+            float sc_val = total * args.qsa_scale;
+            if (idx_dt == detail::qsa::kQsaIndexInt8Scaled) {
+                sc_val *= __half2float(__ushort_as_half(raw_scale));
+            }
+            dst_scores[f] = sc_val > 0.0f ? __float_as_uint(sc_val) : 0u;
+        }
+    }
+}
+
+template <uint32_t kStageMode>
+__device__ __forceinline__ void qsa_multi_cta_topk_wave(
+    const Qwen4_35bMegakernelArgs& args,
+    uint32_t* scores_base,
+    uint32_t row_stride,
+    uint32_t* topk_ws,
+    uint64_t list_lo,
+    uint64_t list_hi,
+    uint32_t w0,
+    uint32_t wave_n,
+    uint32_t k_target,
+    uint64_t& next_epoch,
+    Qwen4VerifySharedMem& s,
+    uint32_t cta,
+    uint32_t tid) {
+    if (wave_n == 0u) return;
+    uint32_t* const hist_all = topk_ws;
+    uint32_t* const cta_gt = topk_ws + 16u * 2048u;
+    uint32_t* const cta_eq = cta_gt + kGrid;
+    uint32_t* const row_thresh = cta_eq + kGrid;
+    uint32_t* const row_rem = row_thresh + 16u;
+
+    const uint32_t wi = (cta * wave_n) / kGrid;
+    const uint32_t cta_begin = (wi * kGrid + wave_n - 1u) / wave_n;
+    const uint32_t cta_end = ((wi + 1u) * kGrid + wave_n - 1u) / wave_n;
+    const uint32_t local_cta = cta - cta_begin;
+    const uint32_t local_grid = cta_end - cta_begin;
+    const uint32_t m = unpack_qsa_active_m(list_lo, list_hi, w0 + wi);
+    const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
+    const uint32_t complete = (pos + 1u) / args.qsa_compress_ratio;
+    const uint32_t visible_blocks = complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks;
+
+    uint32_t n_items = 0u;
+    bool append_partial = false;
+    uint32_t partial_id = 0u;
+    uint32_t* out_blocks = nullptr;
+    uint32_t* out_cnt = nullptr;
+    const uint32_t* coarse_sel = nullptr;
+    if constexpr (kStageMode == 1u) {
+        const uint32_t num_coarse = visible_blocks >> 4u;
+        n_items = num_coarse;
+        append_partial = ((visible_blocks & 15u) != 0u);
+        partial_id = num_coarse;
+        out_blocks = args.verify_ctrl->qsa_batch_sel_coarse[m];
+        out_cnt = &args.verify_ctrl->qsa_batch_sel_coarse_cnt[m];
+    } else if constexpr (kStageMode == 2u) {
+        const uint32_t c_cnt = args.verify_ctrl->qsa_batch_sel_coarse_cnt[m];
+        const uint32_t last_valid = ((visible_blocks & 15u) != 0u) ? (visible_blocks & 15u) : 16u;
+        n_items = c_cnt > 0u ? ((c_cnt - 1u) * 16u + last_valid) : 0u;
+        append_partial = (complete < args.qsa_max_blocks);
+        partial_id = complete;
+        out_blocks = args.verify_ctrl->qsa_batch_sel_blocks[m];
+        out_cnt = &args.verify_ctrl->qsa_batch_sel_cnt[m];
+        coarse_sel = args.verify_ctrl->qsa_batch_sel_coarse[m];
+    } else {
+        n_items = visible_blocks;
+        append_partial = (complete < args.qsa_max_blocks);
+        partial_id = complete;
+        out_blocks = args.verify_ctrl->qsa_batch_sel_blocks[m];
+        out_cnt = &args.verify_ctrl->qsa_batch_sel_cnt[m];
+    }
+
+    const uint32_t* const row_scores = scores_base + static_cast<size_t>(wi) * row_stride;
+    uint32_t* const row_hist = hist_all + static_cast<size_t>(wi) * 2048u;
+
+    const uint32_t hist_total = wave_n * 2048u;
+    for (uint32_t i = cta * kThreads + tid; i < hist_total; i += kGrid * kThreads) {
+        hist_all[i] = 0u;
+    }
+    if (local_cta == 0u && tid == 0u) {
+        row_thresh[wi] = 0u;
+        row_rem[wi] = k_target;
+    }
+    grid_barrier(args.ctrl, next_epoch, tid);
+
+    {
+        for (uint32_t i = tid; i < 2048u; i += kThreads) s.u.sel.hist[i] = 0u;
+        lds_barrier();
+        for (uint32_t i = local_cta * kThreads + tid; i < n_items; i += local_grid * kThreads) {
+            atomicAdd(&s.u.sel.hist[(row_scores[i] >> 20u) & 0x7FFu], 1u);
+        }
+        lds_barrier();
+        for (uint32_t i = tid; i < 2048u; i += kThreads) {
+            const uint32_t v = s.u.sel.hist[i];
+            if (v != 0u) atomicAdd(&row_hist[i], v);
+        }
+        grid_barrier(args.ctrl, next_epoch, tid);
+        if (local_cta == 0u) {
+            qsa_pick_bin_and_zero_ptr(
+                row_hist, 2048u, 8u, 20u, k_target, &row_thresh[wi], &row_rem[wi], s, tid);
+        }
+        grid_barrier(args.ctrl, next_epoch, tid);
+    }
+
+    {
+        for (uint32_t i = tid; i < 1024u; i += kThreads) s.u.sel.hist[i] = 0u;
+        lds_barrier();
+        const uint32_t prefix = row_thresh[wi];
+        for (uint32_t i = local_cta * kThreads + tid; i < n_items; i += local_grid * kThreads) {
+            const uint32_t bits = row_scores[i];
+            if ((bits & 0xFFF00000u) == prefix) {
+                atomicAdd(&s.u.sel.hist[(bits >> 10u) & 0x3FFu], 1u);
+            }
+        }
+        lds_barrier();
+        for (uint32_t i = tid; i < 1024u; i += kThreads) {
+            const uint32_t v = s.u.sel.hist[i];
+            if (v != 0u) atomicAdd(&row_hist[i], v);
+        }
+        grid_barrier(args.ctrl, next_epoch, tid);
+        if (local_cta == 0u) {
+            qsa_pick_bin_and_zero_ptr(
+                row_hist, 1024u, 4u, 10u, row_rem[wi], &row_thresh[wi], &row_rem[wi], s, tid);
+        }
+        grid_barrier(args.ctrl, next_epoch, tid);
+    }
+
+    {
+        for (uint32_t i = tid; i < 1024u; i += kThreads) s.u.sel.hist[i] = 0u;
+        lds_barrier();
+        const uint32_t prefix = row_thresh[wi];
+        for (uint32_t i = local_cta * kThreads + tid; i < n_items; i += local_grid * kThreads) {
+            const uint32_t bits = row_scores[i];
+            if ((bits & 0xFFFFFC00u) == prefix) {
+                atomicAdd(&s.u.sel.hist[bits & 0x3FFu], 1u);
+            }
+        }
+        lds_barrier();
+        for (uint32_t i = tid; i < 1024u; i += kThreads) {
+            const uint32_t v = s.u.sel.hist[i];
+            if (v != 0u) atomicAdd(&row_hist[i], v);
+        }
+        grid_barrier(args.ctrl, next_epoch, tid);
+        if (local_cta == 0u) {
+            qsa_pick_bin_and_zero_ptr(
+                row_hist, 1024u, 4u, 0u, row_rem[wi], &row_thresh[wi], &row_rem[wi], s, tid);
+        }
+        grid_barrier(args.ctrl, next_epoch, tid);
+    }
+
+    const uint32_t thresh = row_thresh[wi];
+    const uint32_t b0 = static_cast<uint32_t>((static_cast<uint64_t>(local_cta) * n_items) / local_grid);
+    const uint32_t b1 = static_cast<uint32_t>((static_cast<uint64_t>(local_cta + 1u) * n_items) / local_grid);
+    {
+        uint32_t l_gt = 0u, l_eq = 0u;
+        for (uint32_t b = b0 + tid; b < b1; b += kThreads) {
+            const uint32_t bits = row_scores[b];
+            if (bits > thresh) ++l_gt;
+            else if (bits == thresh) ++l_eq;
+        }
+        const uint32_t warp = tid >> 5u;
+        const uint32_t lane = tid & 31u;
+#pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+            l_gt += __shfl_down(l_gt, off, 32);
+            l_eq += __shfl_down(l_eq, off, 32);
+        }
+        if (lane == 0u) {
+            s.red[warp] = __uint_as_float(l_gt);
+            s.red[8u + warp] = __uint_as_float(l_eq);
+        }
+        lds_barrier();
+        if (warp == 0u) {
+            uint32_t wg = (lane < 8u) ? __float_as_uint(s.red[lane]) : 0u;
+            uint32_t we = (lane < 8u) ? __float_as_uint(s.red[8u + lane]) : 0u;
+#pragma unroll
+            for (uint32_t off = 4u; off > 0u; off >>= 1u) {
+                wg += __shfl_down(wg, off, 32);
+                we += __shfl_down(we, off, 32);
+            }
+            if (lane == 0u) {
+                cta_gt[cta] = wg;
+                cta_eq[cta] = we;
+            }
+        }
+    }
+    grid_barrier(args.ctrl, next_epoch, tid);
+
+    {
+        const uint32_t lg_warps = (local_grid + 31u) / 32u;
+        const uint32_t lane = tid & 31u;
+        const uint32_t warp = tid >> 5u;
+        const uint32_t cg_cnt = (tid < local_grid) ? cta_gt[cta_begin + tid] : 0u;
+        const uint32_t ce_cnt = (tid < local_grid) ? cta_eq[cta_begin + tid] : 0u;
+        uint32_t wg = cg_cnt, we = ce_cnt;
+        if (tid < local_grid) {
+#pragma unroll
+            for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+                const uint32_t vg = __shfl_up(wg, off, 32);
+                const uint32_t ve = __shfl_up(we, off, 32);
+                if (lane >= off) { wg += vg; we += ve; }
+            }
+            if (lane == 31u || tid + 1u == local_grid) {
+                s.red[warp] = __uint_as_float(wg);
+                s.red[8u + warp] = __uint_as_float(we);
+            }
+        }
+        lds_barrier();
+        if (warp == 0u && lane < lg_warps) {
+            uint32_t wsg = __float_as_uint(s.red[lane]);
+            uint32_t wse = __float_as_uint(s.red[8u + lane]);
+#pragma unroll
+            for (uint32_t off = 1u; off < 8u; off <<= 1u) {
+                const uint32_t vg = __shfl_up(wsg, off, 32);
+                const uint32_t ve = __shfl_up(wse, off, 32);
+                if (lane >= off) { wsg += vg; wse += ve; }
+            }
+            s.red[16u + lane] = __uint_as_float(wsg);
+            s.red[24u + lane] = __uint_as_float(wse);
+        }
+        lds_barrier();
+        if (tid < local_grid) {
+            const uint32_t excl_g =
+                ((warp > 0u) ? __float_as_uint(s.red[16u + warp - 1u]) : 0u) + wg - cg_cnt;
+            const uint32_t excl_e =
+                ((warp > 0u) ? __float_as_uint(s.red[24u + warp - 1u]) : 0u) + we - ce_cnt;
+            const uint32_t total_gt = __float_as_uint(s.red[16u + lg_warps - 1u]);
+            const uint32_t total_eq = __float_as_uint(s.red[24u + lg_warps - 1u]);
+            const uint32_t need = (total_gt < k_target) ? (k_target - total_gt) : 0u;
+            if (tid == local_cta) {
+                const uint32_t eq_avail = (need > excl_e) ? (need - excl_e) : 0u;
+                const uint32_t take_eq = (ce_cnt < eq_avail) ? ce_cnt : eq_avail;
+                const uint32_t eq_taken_before = (excl_e < need) ? excl_e : need;
+                s.red[32u] = __uint_as_float(excl_g + eq_taken_before);
+                s.red[33u] = __uint_as_float(take_eq);
+            }
+            if (local_cta == 0u && tid == 0u) {
+                const uint32_t eq_tot_taken = (total_eq < need) ? total_eq : need;
+                uint32_t sel_cnt = total_gt + eq_tot_taken;
+                if (sel_cnt > k_target) sel_cnt = k_target;
+                if (append_partial && sel_cnt < kQwen4_35bIdxTopK + 1u) {
+                    out_blocks[sel_cnt++] = partial_id;
+                }
+                *out_cnt = sel_cnt;
+            }
+        }
+        lds_barrier();
+        uint32_t out_base = __float_as_uint(s.red[32u]);
+        uint32_t eq_rem = __float_as_uint(s.red[33u]);
+        for (uint32_t chunk = b0; chunk < b1; chunk += kThreads) {
+            const uint32_t b = chunk + tid;
+            uint32_t is_gt = 0u, is_eq = 0u;
+            if (b < b1) {
+                const uint32_t bits = row_scores[b];
+                is_gt = (bits > thresh) ? 1u : 0u;
+                is_eq = (bits == thresh) ? 1u : 0u;
+            }
+            uint32_t p = (is_gt << 16u) | is_eq;
+#pragma unroll
+            for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+                const uint32_t v = __shfl_up(p, off, 32);
+                if (lane >= off) p += v;
+            }
+            if (lane == 31u) s.red[warp] = __uint_as_float(p);
+            lds_barrier();
+            if (warp == 0u) {
+                uint32_t ws = (lane < 8u) ? __float_as_uint(s.red[lane]) : 0u;
+#pragma unroll
+                for (uint32_t off = 1u; off < 8u; off <<= 1u) {
+                    const uint32_t v = __shfl_up(ws, off, 32);
+                    if (lane >= off) ws += v;
+                }
+                if (lane < 8u) s.red[8u + lane] = __uint_as_float(ws);
+            }
+            lds_barrier();
+            const uint32_t wbase = (warp > 0u) ? __float_as_uint(s.red[8u + warp - 1u]) : 0u;
+            const uint32_t incl = wbase + p;
+            const uint32_t excl = incl - ((is_gt << 16u) | is_eq);
+            const uint32_t gt_excl = excl >> 16u;
+            const uint32_t eq_excl = excl & 0xFFFFu;
+            const uint32_t tot = __float_as_uint(s.red[15u]);
+            const uint32_t chunk_gt = tot >> 16u;
+            const uint32_t chunk_eq = tot & 0xFFFFu;
+            const uint32_t chunk_eq_taken = (chunk_eq < eq_rem) ? chunk_eq : eq_rem;
+            if ((is_gt != 0u) || (is_eq != 0u && eq_excl < eq_rem)) {
+                const uint32_t eq_before_me = (eq_excl < eq_rem) ? eq_excl : eq_rem;
+                const uint32_t dst_idx = out_base + gt_excl + eq_before_me;
+                if (dst_idx < kQwen4_35bIdxTopK + 1u) {
+                    if constexpr (kStageMode == 2u) {
+                        out_blocks[dst_idx] = (coarse_sel[b >> 4u] << 4u) | (b & 15u);
+                    } else {
+                        out_blocks[dst_idx] = b;
+                    }
+                }
+            }
+            out_base += chunk_gt + chunk_eq_taken;
+            eq_rem -= chunk_eq_taken;
+            lds_barrier();
+        }
+    }
+    grid_barrier(args.ctrl, next_epoch, tid);
+}
+
+__device__ __forceinline__ void rotg4_far_lru_run_batch(
+    const Qwen4_35bMegakernelArgs& args,
+    uint32_t state_index,
+    uint32_t batch_n,
+    uint64_t active_lo,
+    uint64_t active_hi,
+    uint64_t& next_epoch,
+    Qwen4VerifySharedMem& s,
+    uint32_t cta,
+    uint32_t tid) {
+    const auto& lru = args.far_lru;
+    const uint32_t pt = args.rotg4_page_tokens;
+    const uint32_t vram_pages =
+        args.rotg4_vram_num_pages != 0u ? args.rotg4_vram_num_pages : args.rotg4_num_pages;
+    const bool valid_geom = (pt >= 4u) && ((pt & 3u) == 0u) &&
+        (args.qsa_compress_ratio == 4u) && (state_index < lru.num_layers);
+    const uint32_t bpg = pt >> 2u;
+    constexpr uint32_t kRowStride = kQwen4_35bIdxTopK + 1u;
+    const uint32_t total_lookups = batch_n * kRowStride;
+
+    if (cta == 0u && tid == 0u) {
+        lru.miss_count[0] = 0u;
+        if (state_index < lru.num_layers) {
+            lru.layer_tick[state_index] = lru.layer_tick[state_index] + 1u;
+        }
+    }
+    for (uint32_t idx = cta * kThreads + tid; idx < total_lookups; idx += kGrid * kThreads) {
+        lru.slot_map[idx] = -1;
+        uint16_t set_out = 0xFFFFu;
+        if (valid_geom) {
+            const uint32_t b = idx / kRowStride;
+            const uint32_t sb = idx - b * kRowStride;
+            const uint32_t m = unpack_qsa_active_m(active_lo, active_hi, b);
+            const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
+            if (slot < args.table.max_sequences) {
+                const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
+                const uint32_t complete = (pos + 1u) / args.qsa_compress_ratio;
+                const uint32_t visible_blocks =
+                    complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks;
+                const bool all_vis = (visible_blocks <= args.qsa_top_k);
+                uint32_t sel_cnt = 0u;
+                if (all_vis) {
+                    sel_cnt = visible_blocks + ((complete < args.qsa_max_blocks) ? 1u : 0u);
+                } else if (slot < args.qsa_state.max_sequences) {
+                    sel_cnt = args.verify_ctrl->qsa_batch_sel_cnt[m];
+                }
+                if (sel_cnt > kRowStride) sel_cnt = kRowStride;
+                if (sb < sel_cnt) {
+                    const uint32_t blk = all_vis
+                        ? ((sb < visible_blocks) ? sb : complete)
+                        : args.verify_ctrl->qsa_batch_sel_blocks[m][sb];
+                    const uint32_t tok0 = blk * 4u;
+                    const uint32_t visible_tok = pos + 1u;
+                    if (tok0 + 12u <= visible_tok && tok0 >= args.rotg4_format.sink_tokens) {
+                        const uint32_t pg_idx = tok0 / pt;
+                        if (pg_idx < args.table.block_table_stride) {
+                            const uint32_t* const bt = args.table.block_tables +
+                                static_cast<size_t>(slot) * args.table.block_table_stride;
+                            const uint32_t phys = bt[pg_idx];
+                            if (phys >= vram_pages && phys < args.rotg4_num_pages) {
+                                const uint32_t local_pg = phys - vram_pages;
+                                if (local_pg < args.rotg4_host_num_pages) {
+                                    const uint32_t sub_blk = (tok0 % pt) >> 2u;
+                                    const uint32_t phys_blk =
+                                        detail::rotg4_far_lru_phys_blk(local_pg, sub_blk, bpg);
+                                    const uint32_t ep = args.rotg4_host_page_epoch != nullptr
+                                        ? args.rotg4_host_page_epoch[local_pg]
+                                        : 1u;
+                                    const uint64_t tag = (static_cast<uint64_t>(ep) << 32u) |
+                                        static_cast<uint64_t>(phys_blk);
+                                    const uint32_t set =
+                                        detail::rotg4_far_lru_hash(phys_blk) & (lru.num_sets - 1u);
+                                    lru.lookup_tag[idx] = tag;
+                                    set_out = static_cast<uint16_t>(set);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        lru.lookup_set[idx] = set_out;
+    }
+    grid_barrier(args.ctrl, next_epoch, tid);
+
+    detail::rotg4_far_lru_step_a2(
+        lru, state_index, total_lookups, cta, kGrid, tid,
+        s.u.sel.hist, reinterpret_cast<uint32_t*>(s.red));
+    grid_barrier(args.ctrl, next_epoch, tid);
+
+    const uint32_t k_slot_bytes = (args.rotg4_format.k_bits == 5u) ? 168u : 136u;
+    detail::rotg4_far_lru_step_b(
+        lru, args.k_rotg4_host_pool, args.v_rotg4_host_pool,
+        args.rotg4_host_num_pages, pt, args.rotg4_kv_heads, k_slot_bytes,
+        state_index, cta, kGrid, tid);
+    grid_barrier(args.ctrl, next_epoch, tid);
+}
+
 template <KVCacheDType kKvDType, uint32_t kTpSize = 1u>
 __device__ __forceinline__ void run_qsa_core_batch(
     const Qwen4_35bMegakernelArgs& args,
@@ -3632,6 +4770,7 @@ __device__ __forceinline__ void run_qsa_core_batch(
                     }
                     qsa_mk_store_pooled_block(args.qsa_state, slot, ld.state_index, pool_cnt, val, s, tid);
                     ++pool_cnt;
+                    qsa_mk_update_coarse_block(args.qsa_state, slot, ld.state_index, pool_cnt, tid);
                 }
                 part_cnt = 0u;
             }
@@ -3661,10 +4800,10 @@ __device__ __forceinline__ void run_qsa_core_batch(
     }
     grid_barrier(args.ctrl, next_epoch, tid);
 
-    uint64_t sparse_lo = 0ull;
-    uint64_t sparse_hi = 0ull;
-    uint32_t sparse_cnt = 0u;
-    uint32_t max_vis_blocks = 0u;
+    uint64_t ts_lo = 0ull, ts_hi = 0ull;
+    uint32_t ts_cnt = 0u, ts_max_coarse = 0u;
+    uint64_t os_lo = 0ull, os_hi = 0ull;
+    uint32_t os_cnt = 0u, os_max_vis = 0u;
     for (uint32_t b = 0u; b < batch_n; ++b) {
         const uint32_t m = unpack_qsa_active_m(active_lo, active_hi, b);
         const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
@@ -3673,24 +4812,52 @@ __device__ __forceinline__ void run_qsa_core_batch(
         const uint32_t visible_blocks = complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks;
         if (visible_blocks > args.qsa_top_k && slot < args.qsa_state.max_sequences) {
             const uint64_t mv = static_cast<uint64_t>(m);
-            if (sparse_cnt < 8u) sparse_lo |= mv << (sparse_cnt * 8u);
-            else sparse_hi |= mv << ((sparse_cnt - 8u) * 8u);
-            ++sparse_cnt;
-            if (visible_blocks > max_vis_blocks) max_vis_blocks = visible_blocks;
+            const uint32_t num_coarse = visible_blocks >> 4u;
+            const bool use_ts =
+                (args.qsa_two_stage != 0u) &&
+                (args.qsa_state.coarse_base != nullptr) &&
+                (visible_blocks >= args.qsa_two_stage_min_blocks) &&
+                (num_coarse > args.qsa_coarse_top_m) &&
+                (num_coarse <= args.qsa_state.max_coarse_blocks);
+            if (use_ts) {
+                if (ts_cnt < 8u) ts_lo |= mv << (ts_cnt * 8u);
+                else ts_hi |= mv << ((ts_cnt - 8u) * 8u);
+                ++ts_cnt;
+                if (num_coarse > ts_max_coarse) ts_max_coarse = num_coarse;
+            } else {
+                if (os_cnt < 8u) os_lo |= mv << (os_cnt * 8u);
+                else os_hi |= mv << ((os_cnt - 8u) * 8u);
+                ++os_cnt;
+                if (visible_blocks > os_max_vis) os_max_vis = visible_blocks;
+            }
         }
     }
     constexpr size_t kYprimeFloats = static_cast<size_t>(kQwen4_35bVerifyMaxM) * 16384u;
     uint32_t* const yprime_u32 = reinterpret_cast<uint32_t*>(args.scratch + kQwen4_35bVerifyOffYprime);
-    const uint32_t row_stride = (max_vis_blocks + 31u) & ~31u;
-    const uint32_t wave_cap = (sparse_cnt > 0u && row_stride > 0u && row_stride <= kYprimeFloats)
-        ? static_cast<uint32_t>(kYprimeFloats / row_stride)
+    uint32_t* const topk_ws = reinterpret_cast<uint32_t*>(attn_partials);
+    const uint32_t ts_row_stride = (ts_max_coarse + 31u) & ~31u;
+    const uint32_t ts_wave_cap = (ts_cnt > 0u && ts_row_stride > 0u && ts_row_stride <= kYprimeFloats)
+        ? static_cast<uint32_t>(kYprimeFloats / ts_row_stride)
         : 0u;
-    const uint32_t wave0_n = (wave_cap > 0u)
-        ? (sparse_cnt < wave_cap ? sparse_cnt : wave_cap)
-        : (sparse_cnt > 0u && args.qsa_scores != nullptr ? 1u : 0u);
-    uint32_t* const scores_buf = (wave_cap > 0u)
+    const uint32_t ts_wave0_n = (ts_wave_cap > 0u)
+        ? (ts_cnt < ts_wave_cap ? ts_cnt : ts_wave_cap)
+        : (ts_cnt > 0u && args.qsa_scores != nullptr ? 1u : 0u);
+    uint32_t* const ts_scores_buf = (ts_wave_cap > 0u)
         ? yprime_u32
         : reinterpret_cast<uint32_t*>(args.qsa_scores);
+
+    const uint32_t os_row_stride = (os_max_vis + 31u) & ~31u;
+    const uint32_t os_wave_cap = (os_cnt > 0u && os_row_stride > 0u && os_row_stride <= kYprimeFloats)
+        ? static_cast<uint32_t>(kYprimeFloats / os_row_stride)
+        : 0u;
+    const uint32_t os_wave0_n = (os_wave_cap > 0u)
+        ? (os_cnt < os_wave_cap ? os_cnt : os_wave_cap)
+        : (os_cnt > 0u && args.qsa_scores != nullptr ? 1u : 0u);
+    uint32_t* const os_scores_buf = (os_wave_cap > 0u)
+        ? yprime_u32
+        : reinterpret_cast<uint32_t*>(args.qsa_scores);
+    const bool overlap_ts = (ts_wave0_n > 0u);
+    const bool overlap_os = (!overlap_ts && os_wave0_n > 0u);
     const uint32_t kv_ctas = batch_n * (kTpSize == 2u ? 1u : 2u);
 
     if (cta < kv_ctas) {
@@ -3728,11 +4895,21 @@ __device__ __forceinline__ void run_qsa_core_batch(
                 if (phys < args.rotg4_num_pages) {
                     const uint32_t warp = tid >> 5u;
                     const uint32_t lane = tid & 31u;
+                    bool is_host = false;
+                    const uint64_t global_vec = rotg4_tiered_gvec(
+                        args, ld.state_index, phys, page_tokens, tok_in_pg, kv_head, is_host);
                     uint32_t sid = 0xFFFFFFFFu;
                     if (args.rotg4_format.sink_tokens > 0u && pos < args.rotg4_format.sink_tokens &&
                         args.rotg4_page_sink_ids != nullptr && args.rotg4_sink_slots > 0u &&
                         tok_in_pg < args.rotg4_sink_slot_tokens) {
                         sid = args.rotg4_page_sink_ids[phys];
+                    }
+                    if (is_host && tid == 0u && args.far_lru.num_sets != 0u) {
+                        const uint32_t vram_pages = args.rotg4_vram_num_pages != 0u
+                            ? args.rotg4_vram_num_pages
+                            : args.rotg4_num_pages;
+                        detail::rotg4_far_lru_invalidate_host_blk(
+                            args.far_lru, ld.state_index, phys - vram_pages, tok_in_pg, page_tokens);
                     }
                     if (warp < 2u) {
                         const bool is_k = (warp == 0u);
@@ -3759,14 +4936,10 @@ __device__ __forceinline__ void run_qsa_core_batch(
                             for (uint32_t j = 0u; j < 8u; ++j)
                                 dst[j] = __half_as_ushort(__float2half(x[j]));
                         } else {
-                            const uint64_t global_vec =
-                                (static_cast<uint64_t>(ld.state_index) * args.rotg4_num_pages + phys) *
-                                    page_tokens * args.rotg4_kv_heads +
-                                static_cast<uint64_t>(tok_in_pg) * args.rotg4_kv_heads + kv_head;
                             const uint32_t k_bytes = (args.rotg4_format.k_bits == 5u) ? 168u : 136u;
                             uint8_t* slot_ptr = is_k
-                                ? (args.k_rotg4_pool_mut + global_vec * k_bytes)
-                                : (args.v_rotg4_pool_mut + global_vec * 136u);
+                                ? ((is_host ? args.k_rotg4_host_pool_mut : args.k_rotg4_pool_mut) + global_vec * k_bytes)
+                                : ((is_host ? args.v_rotg4_host_pool_mut : args.v_rotg4_pool_mut) + global_vec * 136u);
                             const uint32_t bits = is_k ? args.rotg4_format.k_bits : 4u;
                             const uint32_t g = lane >> 2u;
                             float sq = 0.0f, amax = 0.0f;
@@ -3917,48 +5090,111 @@ __device__ __forceinline__ void run_qsa_core_batch(
                 }
             }
         }
-    } else if (wave0_n > 0u) {
+    } else if (overlap_ts) {
+        qsa_coarse_score_rows_parallel(
+            args, ld, shared_idx_q, ts_scores_buf, ts_row_stride,
+            ts_lo, ts_hi, 0u, ts_wave0_n,
+            cta - kv_ctas, kGrid - kv_ctas, s, tid);
+    } else if (overlap_os) {
         qsa_score_rows_parallel(
-            args, ld, shared_idx_q, scores_buf, row_stride,
-            sparse_lo, sparse_hi, 0u, wave0_n,
+            args, ld, shared_idx_q, os_scores_buf, os_row_stride,
+            os_lo, os_hi, 0u, os_wave0_n,
             cta - kv_ctas, kGrid - kv_ctas, s, tid);
     }
     grid_barrier(args.ctrl, next_epoch, tid);
 
-    if (wave0_n > 0u) {
-        if (cta < wave0_n) {
-            const uint32_t m = unpack_qsa_active_m(sparse_lo, sparse_hi, cta);
-            const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
-            const uint32_t complete = (pos + 1u) / args.qsa_compress_ratio;
-            const uint32_t visible_blocks = complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks;
-            const uint32_t* const row_scores = scores_buf + static_cast<size_t>(cta) * row_stride;
-            qsa_cta_local_topk(
-                row_scores, visible_blocks, complete, args.qsa_max_blocks, args.qsa_top_k,
-                args.verify_ctrl->qsa_batch_sel_blocks[m],
-                &args.verify_ctrl->qsa_batch_sel_cnt[m], s, tid);
-        }
-        grid_barrier(args.ctrl, next_epoch, tid);
+    if (ts_wave0_n > 0u) {
+        const uint32_t top_m = args.qsa_coarse_top_m < kQwen4_35bIdxTopK
+            ? args.qsa_coarse_top_m
+            : kQwen4_35bIdxTopK;
+        qsa_multi_cta_topk_wave<1u>(
+            args, ts_scores_buf, ts_row_stride, topk_ws,
+            ts_lo, ts_hi, 0u, ts_wave0_n, top_m, next_epoch, s, cta, tid);
 
-        const uint32_t step = wave_cap > 0u ? wave_cap : 1u;
-        for (uint32_t w0 = wave0_n; w0 < sparse_cnt; w0 += step) {
-            const uint32_t wn = (sparse_cnt - w0) < step ? (sparse_cnt - w0) : step;
-            qsa_score_rows_parallel(
-                args, ld, shared_idx_q, scores_buf, row_stride,
-                sparse_lo, sparse_hi, w0, wn,
-                cta, kGrid, s, tid);
+        const uint32_t ts_step = ts_wave_cap > 0u ? ts_wave_cap : 1u;
+        for (uint32_t w0 = ts_wave0_n; w0 < ts_cnt; w0 += ts_step) {
+            const uint32_t wn = (ts_cnt - w0) < ts_step ? (ts_cnt - w0) : ts_step;
+            qsa_coarse_score_rows_parallel(
+                args, ld, shared_idx_q, ts_scores_buf, ts_row_stride,
+                ts_lo, ts_hi, w0, wn, cta, kGrid, s, tid);
             grid_barrier(args.ctrl, next_epoch, tid);
-            if (cta < wn) {
-                const uint32_t m = unpack_qsa_active_m(sparse_lo, sparse_hi, w0 + cta);
+            qsa_multi_cta_topk_wave<1u>(
+                args, ts_scores_buf, ts_row_stride, topk_ws,
+                ts_lo, ts_hi, w0, wn, top_m, next_epoch, s, cta, tid);
+        }
+
+        const uint32_t fine_row_stride = (((top_m + 1u) * 16u) + 31u) & ~31u;
+        qsa_fine_score_rows_parallel(
+            args, ld, shared_idx_q, yprime_u32, fine_row_stride,
+            ts_lo, ts_hi, 0u, ts_cnt, cta, kGrid, s, tid);
+        grid_barrier(args.ctrl, next_epoch, tid);
+        qsa_multi_cta_topk_wave<2u>(
+            args, yprime_u32, fine_row_stride, topk_ws,
+            ts_lo, ts_hi, 0u, ts_cnt, args.qsa_top_k, next_epoch, s, cta, tid);
+    }
+
+    if (os_wave0_n > 0u) {
+        if (!overlap_os) {
+            qsa_score_rows_parallel(
+                args, ld, shared_idx_q, os_scores_buf, os_row_stride,
+                os_lo, os_hi, 0u, os_wave0_n, cta, kGrid, s, tid);
+            grid_barrier(args.ctrl, next_epoch, tid);
+        }
+        if (os_max_vis > 2048u) {
+            qsa_multi_cta_topk_wave<0u>(
+                args, os_scores_buf, os_row_stride, topk_ws,
+                os_lo, os_hi, 0u, os_wave0_n, args.qsa_top_k, next_epoch, s, cta, tid);
+        } else {
+            if (cta < os_wave0_n) {
+                const uint32_t m = unpack_qsa_active_m(os_lo, os_hi, cta);
                 const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
                 const uint32_t complete = (pos + 1u) / args.qsa_compress_ratio;
-                const uint32_t visible_blocks = complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks;
-                const uint32_t* const row_scores = scores_buf + static_cast<size_t>(cta) * row_stride;
+                const uint32_t visible_blocks =
+                    complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks;
+                const uint32_t* const row_scores = os_scores_buf + static_cast<size_t>(cta) * os_row_stride;
                 qsa_cta_local_topk(
                     row_scores, visible_blocks, complete, args.qsa_max_blocks, args.qsa_top_k,
                     args.verify_ctrl->qsa_batch_sel_blocks[m],
                     &args.verify_ctrl->qsa_batch_sel_cnt[m], s, tid);
             }
             grid_barrier(args.ctrl, next_epoch, tid);
+        }
+
+        const uint32_t step = os_wave_cap > 0u ? os_wave_cap : 1u;
+        for (uint32_t w0 = os_wave0_n; w0 < os_cnt; w0 += step) {
+            const uint32_t wn = (os_cnt - w0) < step ? (os_cnt - w0) : step;
+            qsa_score_rows_parallel(
+                args, ld, shared_idx_q, os_scores_buf, os_row_stride,
+                os_lo, os_hi, w0, wn, cta, kGrid, s, tid);
+            grid_barrier(args.ctrl, next_epoch, tid);
+            if (os_max_vis > 2048u) {
+                qsa_multi_cta_topk_wave<0u>(
+                    args, os_scores_buf, os_row_stride, topk_ws,
+                    os_lo, os_hi, w0, wn, args.qsa_top_k, next_epoch, s, cta, tid);
+            } else {
+                if (cta < wn) {
+                    const uint32_t m = unpack_qsa_active_m(os_lo, os_hi, w0 + cta);
+                    const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
+                    const uint32_t complete = (pos + 1u) / args.qsa_compress_ratio;
+                    const uint32_t visible_blocks =
+                        complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks;
+                    const uint32_t* const row_scores =
+                        os_scores_buf + static_cast<size_t>(cta) * os_row_stride;
+                    qsa_cta_local_topk(
+                        row_scores, visible_blocks, complete, args.qsa_max_blocks, args.qsa_top_k,
+                        args.verify_ctrl->qsa_batch_sel_blocks[m],
+                        &args.verify_ctrl->qsa_batch_sel_cnt[m], s, tid);
+                }
+                grid_barrier(args.ctrl, next_epoch, tid);
+            }
+        }
+    }
+
+    if constexpr (kKvDType != KVCacheDType::BF16) {
+        if (args.far_lru.num_sets != 0u && args.k_rotg4_host_pool != nullptr) {
+            rotg4_far_lru_run_batch(
+                args, ld.state_index, batch_n, active_lo, active_hi,
+                next_epoch, s, cta, tid);
         }
     }
 
@@ -4095,6 +5331,12 @@ __device__ __forceinline__ void run_qsa_core_batch(
                     (args.rotg4_format.sink_tokens > 0u) &&
                     (args.rotg4_page_sink_ids != nullptr) && (args.rotg4_sink_slots > 0u) &&
                     (args.k_rotg4_sink_pool != nullptr) && (args.v_rotg4_sink_pool != nullptr);
+                const bool has_far_lru =
+                    (args.far_lru.num_sets != 0u) && (args.k_rotg4_host_pool != nullptr);
+                const uint64_t lru_layer_base = has_far_lru
+                    ? static_cast<uint64_t>(ld.state_index) * args.far_lru.slots_per_layer
+                    : 0ull;
+                const uint32_t lru_row_base = b * (kQwen4_35bIdxTopK + 1u);
 
                 for (uint32_t sb = sb_begin; sb < sb_end; ++sb) {
                     const uint32_t blk = all_vis
@@ -4104,28 +5346,49 @@ __device__ __forceinline__ void run_qsa_core_batch(
                     if (tok0 >= visible_tok) continue;
                     const uint32_t cells = (visible_tok - tok0 < args.qsa_compress_ratio)
                         ? (visible_tok - tok0) : args.qsa_compress_ratio;
+                    const int32_t lru_slot = has_far_lru ? args.far_lru.slot_map[lru_row_base + sb] : -1;
                     const bool block_may_sink = has_sink_pools && (tok0 < args.rotg4_format.sink_tokens);
-                    if (pt_pow2 && ((tok0 & pt_mask) + cells <= pt)) {
-                        const uint32_t pg_idx = tok0 >> pt_shift;
-                        const uint32_t phys = pg_idx < args.table.block_table_stride
-                            ? bt[pg_idx] : args.rotg4_num_pages;
-                        if (phys >= args.rotg4_num_pages) continue;
-                        const uint32_t tok_in_pg0 = tok0 & pt_mask;
-                        const uint64_t gvec_base =
-                            (static_cast<uint64_t>(ld.state_index) * args.rotg4_num_pages + phys) *
-                                pt * args.rotg4_kv_heads +
-                            static_cast<uint64_t>(tok_in_pg0) * args.rotg4_kv_heads + kv_head;
-                        const uint32_t page_sid = block_may_sink ? args.rotg4_page_sink_ids[phys] : 0xFFFFFFFFu;
+                    if (lru_slot >= 0 || (pt_pow2 && ((tok0 & pt_mask) + cells <= pt))) {
+                        const uint8_t* k_base = nullptr;
+                        const uint8_t* v_base = nullptr;
+                        uint32_t tok_in_pg0 = 0u;
+                        uint32_t page_sid = 0xFFFFFFFFu;
+                        bool check_sink = false;
+                        if (lru_slot >= 0) {
+                            const uint64_t cslot = lru_layer_base + static_cast<uint32_t>(lru_slot);
+                            k_base = args.far_lru.k_cache + cslot * args.far_lru.k_blk_bytes +
+                                     static_cast<uint64_t>(kv_head) * k_slot_bytes;
+                            v_base = args.far_lru.v_cache + cslot * args.far_lru.v_blk_bytes +
+                                     static_cast<uint64_t>(kv_head) * 136u;
+                        } else {
+                            const uint32_t pg_idx = tok0 >> pt_shift;
+                            const uint32_t phys = pg_idx < args.table.block_table_stride
+                                ? bt[pg_idx] : args.rotg4_num_pages;
+                            if (phys >= args.rotg4_num_pages) continue;
+                            tok_in_pg0 = tok0 & pt_mask;
+                            bool is_host = false;
+                            const uint64_t gvec_base = rotg4_tiered_gvec(
+                                args, ld.state_index, phys, pt, tok_in_pg0, kv_head, is_host);
+                            page_sid = block_may_sink ? args.rotg4_page_sink_ids[phys] : 0xFFFFFFFFu;
+                            check_sink = block_may_sink;
+                            k_base = (is_host ? args.k_rotg4_host_pool : args.k_rotg4_pool) +
+                                     gvec_base * k_slot_bytes;
+                            v_base = (is_host ? args.v_rotg4_host_pool : args.v_rotg4_pool) +
+                                     gvec_base * 136u;
+                        }
+                        const uint64_t k_step = static_cast<uint64_t>(args.rotg4_kv_heads) * k_slot_bytes;
+                        const uint64_t v_step = static_cast<uint64_t>(args.rotg4_kv_heads) * 136u;
                         for (uint32_t c = 0u; c < cells; ++c) {
                             const uint32_t tok_in_pg = tok_in_pg0 + c;
-                            const bool use_sink = block_may_sink &&
+                            const bool use_sink = check_sink &&
                                 (tok0 + c < args.rotg4_format.sink_tokens) &&
                                 (tok_in_pg < args.rotg4_sink_slot_tokens) &&
                                 (page_sid < args.rotg4_sink_slots);
                             rotg4_attn_step(
                                 args, ld.state_index, kv_head, lane, g, k_slot_bytes,
                                 sink_elems_tok, sink_elems_slot, tok_in_pg, page_sid, use_sink,
-                                gvec_base + static_cast<uint64_t>(c) * args.rotg4_kv_heads,
+                                k_base + static_cast<uint64_t>(c) * k_step,
+                                v_base + static_cast<uint64_t>(c) * v_step,
                                 g4_lut, q_reg, m_run, l_run, o_acc);
                         }
                     } else {
@@ -4136,20 +5399,23 @@ __device__ __forceinline__ void run_qsa_core_batch(
                             const uint32_t phys = pg_idx < args.table.block_table_stride
                                 ? bt[pg_idx] : args.rotg4_num_pages;
                             if (phys >= args.rotg4_num_pages) continue;
+                            bool is_host = false;
+                            const uint64_t gvec = rotg4_tiered_gvec(
+                                args, ld.state_index, phys, pt, tok_in_pg, kv_head, is_host);
                             uint32_t sid = 0xFFFFFFFFu;
                             if (block_may_sink && kpos < args.rotg4_format.sink_tokens &&
                                 tok_in_pg < args.rotg4_sink_slot_tokens) {
                                 sid = args.rotg4_page_sink_ids[phys];
                             }
                             const bool use_sink = block_may_sink && (sid < args.rotg4_sink_slots);
-                            const uint64_t gvec =
-                                (static_cast<uint64_t>(ld.state_index) * args.rotg4_num_pages + phys) *
-                                    pt * args.rotg4_kv_heads +
-                                static_cast<uint64_t>(tok_in_pg) * args.rotg4_kv_heads + kv_head;
+                            const uint8_t* const ks =
+                                (is_host ? args.k_rotg4_host_pool : args.k_rotg4_pool) + gvec * k_slot_bytes;
+                            const uint8_t* const vs =
+                                (is_host ? args.v_rotg4_host_pool : args.v_rotg4_pool) + gvec * 136u;
                             rotg4_attn_step(
                                 args, ld.state_index, kv_head, lane, g, k_slot_bytes,
                                 sink_elems_tok, sink_elems_slot, tok_in_pg, sid, use_sink,
-                                gvec, g4_lut, q_reg, m_run, l_run, o_acc);
+                                ks, vs, g4_lut, q_reg, m_run, l_run, o_acc);
                         }
                     }
                 }

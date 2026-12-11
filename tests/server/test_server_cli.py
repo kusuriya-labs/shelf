@@ -489,6 +489,25 @@ def main() -> int:
             os.environ.pop("SHELF_QSA_INDEX_DTYPE", None)
         else:
             os.environ["SHELF_QSA_INDEX_DTYPE"] = saved_qsa_dtype
+
+    kv_l2_opts = shelf_server.parse_args([
+        "--model-dir", "models/unused", "--device", "0",
+        "--kv-vram-tokens", "262144",
+        "--kv-vram-sink-tokens", "1024",
+        "--kv-l2-cache-mb", "64",
+    ])
+    kv_l2_argv = shelf_server.build_compute_argv(kv_l2_opts)
+    checker.check("kv-vram-tokens-forwarded",
+                  value_of(kv_l2_argv, "--kv-vram-tokens") == "262144", repr(kv_l2_argv))
+    checker.check("kv-vram-sink-tokens-forwarded",
+                  value_of(kv_l2_argv, "--kv-vram-sink-tokens") == "1024", repr(kv_l2_argv))
+    checker.check("kv-l2-cache-mb-forwarded",
+                  value_of(kv_l2_argv, "--kv-l2-cache-mb") == "64", repr(kv_l2_argv))
+    kv_l2_default_argv = shelf_server.build_compute_argv(
+        shelf_server.parse_args(["--model-dir", "models/unused", "--device", "0"]))
+    checker.check("kv-l2-cache-mb-default-auto",
+                  value_of(kv_l2_default_argv, "--kv-l2-cache-mb") == "auto",
+                  repr(kv_l2_default_argv))
     return checker.done()
 
 

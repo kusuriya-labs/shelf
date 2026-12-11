@@ -230,7 +230,11 @@ launch_attention_paged_prefill_rotg4(
     uint32_t sink_slots,
     uint32_t sink_slot_tokens,
     RotG4KVCacheFormat format,
-    hipStream_t stream);
+    hipStream_t stream,
+    const uint8_t* k_host_pool = nullptr,
+    const uint8_t* v_host_pool = nullptr,
+    uint32_t vram_num_pages = 0u,
+    uint32_t host_num_pages = 0u);
 
 hipError_t
 launch_attention_paged_prefill_rotg4_splitkv(
@@ -246,7 +250,11 @@ launch_attention_paged_prefill_rotg4_splitkv(
     void* scratch,
     uint64_t scratch_bytes,
     uint32_t max_visible_tokens,
-    hipStream_t stream);
+    hipStream_t stream,
+    const uint8_t* k_host_pool = nullptr,
+    const uint8_t* v_host_pool = nullptr,
+    uint32_t vram_num_pages = 0u,
+    uint32_t host_num_pages = 0u);
 
 hipError_t
 launch_attention_paged_prefill_fp8_e4m3(

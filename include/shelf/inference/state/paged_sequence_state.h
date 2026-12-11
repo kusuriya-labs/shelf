@@ -41,6 +41,7 @@ struct PagedSequenceState {
           state_pools_(std::exchange(other.state_pools_, nullptr)),
           max_blocks_(std::exchange(other.max_blocks_, 0)),
           ring_blocks_(std::exchange(other.ring_blocks_, 0)),
+          evict_cursor_(std::exchange(other.evict_cursor_, 0)),
           poisoned_(std::exchange(other.poisoned_, false)) {}
 
     SequenceSlotId slot;
@@ -87,6 +88,7 @@ struct PagedSequenceState {
     StatePoolSet* state_pools_ = nullptr;
     uint32_t max_blocks_ = 0;
     uint32_t ring_blocks_ = 0;
+    uint32_t evict_cursor_ = 0;
     bool poisoned_ = false;
 
     friend Result<PagedSequenceState> create_paged_sequence_state(

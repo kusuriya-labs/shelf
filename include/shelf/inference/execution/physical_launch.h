@@ -298,6 +298,10 @@ struct PhysicalKvAppendLaunch {
     ::shelf::kernel::KvAppendCommonArgs common{};
     uint64_t k_pool = 0;
     uint64_t v_pool = 0;
+    uint64_t k_host_pool = 0;
+    uint64_t v_host_pool = 0;
+    uint32_t vram_num_pages = 0;
+    uint32_t host_num_pages = 0;
     uint64_t k_scale_pool = 0;
     uint64_t v_scale_pool = 0;
     uint64_t k_extra_pool = 0;
@@ -353,6 +357,10 @@ struct PhysicalPagedAttentionKernel {
     ::shelf::kernel::PagedAttentionCommonArgs common{};
     uint64_t k_pool = 0;
     uint64_t v_pool = 0;
+    uint64_t k_host_pool = 0;
+    uint64_t v_host_pool = 0;
+    uint32_t vram_num_pages = 0;
+    uint32_t host_num_pages = 0;
     uint64_t k_scale_pool = 0;
     uint64_t v_scale_pool = 0;
     uint64_t k_extra_pool = 0;

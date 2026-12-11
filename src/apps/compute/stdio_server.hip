@@ -334,22 +334,35 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     {"restores", stats.restores},
                     {"evictions", stats.evictions},
                 };
+                nlohmann::json kv_obj = {
+                    {"page_tokens", stats.page_tokens},
+                    {"total_pages", stats.total_pages},
+                    {"used_pages", stats.used_pages},
+                    {"free_pages", stats.free_pages},
+                    {"capacity_tokens", stats.total_pages * stats.page_tokens},
+                    {"free_tokens", stats.free_pages * stats.page_tokens},
+                    {"active_requests", stats.active_requests},
+                    {"queued_requests", stats.queued_requests},
+                    {"banker_safe", stats.banker_safe},
+                    {"overcommit_pages", stats.overcommit_pages},
+                };
+                if (runtime.far_lru_active()) {
+                    const auto lru_res = runtime.far_lru_stats();
+                    if (lru_res.ok()) {
+                        const auto& st = lru_res.value();
+                        kv_obj["far_lru"] = {
+                            {"enabled", true},
+                            {"hits", st.hits},
+                            {"misses", st.misses},
+                            {"overflow_fallbacks", st.overflow_fallbacks},
+                            {"total_lookups", st.total_lookups},
+                        };
+                    }
+                }
                 emit_json(nlohmann::json{
                     {"event", "stats"},
                     {"prefix", std::move(prefix)},
-                    {"kv",
-                     {
-                         {"page_tokens", stats.page_tokens},
-                         {"total_pages", stats.total_pages},
-                         {"used_pages", stats.used_pages},
-                         {"free_pages", stats.free_pages},
-                         {"capacity_tokens", stats.total_pages * stats.page_tokens},
-                         {"free_tokens", stats.free_pages * stats.page_tokens},
-                         {"active_requests", stats.active_requests},
-                         {"queued_requests", stats.queued_requests},
-                         {"banker_safe", stats.banker_safe},
-                         {"overcommit_pages", stats.overcommit_pages},
-                     }},
+                    {"kv", std::move(kv_obj)},
                 });
                 continue;
             }

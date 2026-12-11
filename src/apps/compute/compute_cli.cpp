@@ -264,6 +264,9 @@ void compute_usage(const char* prog) {
     printf("  --kv-tier-dir PATH     optional L2/L3 kv-tier NVMe cache directory (default disabled)\n");
     printf("  --kv-tier-l2-mib N     kv-tier L2 host RAM capacity in MiB (default 1024)\n");
     printf("  --kv-tier-l3-mib N     kv-tier L3 NVMe capacity in MiB (default 8192)\n");
+    printf("  --kv-vram-tokens N     cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0 = full VRAM)\n");
+    printf("  --kv-vram-sink-tokens N  leading sink tokens kept resident in VRAM when L2 offload is active (default 16384)\n");
+    printf("  --kv-l2-cache-mb MODE  persistent far VRAM 8-way LRU cache for L2 Host KV: auto | 0 | N (default auto)\n");
     printf("  --loop-adapter PATH    retrofitted looped Qwen adapter safetensors or directory\n");
     printf("  --loop-depth T         recurrent middle-layer loop passes T >= 1 (default 2 with adapter)\n");
     printf("  --loop-gate MODE       LoopCD-Hidden gate: think | always | off (default think)\n");
@@ -651,6 +654,23 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 fprintf(stderr, "bad --kv-tier-l3-mib\n");
                 return kComputeParseError;
             }
+        } else if (std::strcmp(argv[i], "--kv-vram-tokens") == 0 && i + 1 < argc) {
+            if (!parse_uint(argv[++i], opt.kv_vram_tokens) || opt.kv_vram_tokens > UINT32_MAX) {
+                fprintf(stderr, "bad --kv-vram-tokens\n");
+                return kComputeParseError;
+            }
+        } else if (std::strcmp(argv[i], "--kv-vram-sink-tokens") == 0 && i + 1 < argc) {
+            if (!parse_uint(argv[++i], opt.kv_vram_sink_tokens) ||
+                opt.kv_vram_sink_tokens >= shelf::state::kDefaultVramSinkTokens) {
+                fprintf(stderr, "bad --kv-vram-sink-tokens\n");
+                return kComputeParseError;
+            }
+        } else if (std::strcmp(argv[i], "--kv-l2-cache-mb") == 0 && i + 1 < argc) {
+            if (!shelf::state::parse_kv_l2_cache_mb(argv[++i], opt.kv_l2_cache)) {
+                fprintf(stderr, "bad --kv-l2-cache-mb (expected auto, 0, or positive MiB)\n");
+                return kComputeParseError;
+            }
+            opt.kv_l2_cache_set = true;
         } else if (std::strcmp(argv[i], "--serve-stdio") == 0) {
             serve_stdio = true;
         } else if (std::strcmp(argv[i], "--moe-cpu") == 0) {

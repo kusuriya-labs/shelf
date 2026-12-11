@@ -164,6 +164,32 @@ __device__ __forceinline__ void qsa_update_keys(QsaKeyCacheBatchArgs args) {
                 qsa_store_pooled_block(pooled, pooled_scales, pool_count, args.head_dim,
                                        args.index_dtype, val, scratch, d);
                 ++pool_count;
+                if (args.coarse_base != nullptr && (pool_count & 15u) == 0u) {
+                    const uint32_t cg = (pool_count >> 4u) - 1u;
+                    if (cg < args.max_coarse_blocks) {
+                        __threadfence_block();
+                        __syncthreads();
+                        bf16_t* coarse_layer =
+                            args.coarse_base +
+                            static_cast<std::uint64_t>(slot) * args.coarse_slot_stride +
+                            static_cast<std::uint64_t>(args.state_index) *
+                                args.coarse_layer_stride;
+                        const uint32_t b0 = cg << 4u;
+                        float kmax = qsa_load_pooled_elem(
+                            pooled, pooled_scales, b0, args.head_dim, args.index_dtype, d);
+                        float kmin = kmax;
+                        for (uint32_t bi = 1u; bi < 16u; ++bi) {
+                            const float kv = qsa_load_pooled_elem(
+                                pooled, pooled_scales, b0 + bi, args.head_dim, args.index_dtype, d);
+                            kmax = fmaxf(kmax, kv);
+                            kmin = fminf(kmin, kv);
+                        }
+                        bf16_t* cdst =
+                            coarse_layer + static_cast<std::uint64_t>(cg) * 2u * args.head_dim;
+                        cdst[d] = bf16_from(kmax);
+                        cdst[args.head_dim + d] = bf16_from(kmin);
+                    }
+                }
             }
             partial_count = 0;
             __syncthreads();
@@ -422,8 +448,72 @@ __global__ __launch_bounds__(kThreads) void qsa_key_cache_blocks_kernel(
     }
 }
 
-// Written after the block kernel: the counters are shared by every block CTA, so they
-// cannot change while the block kernel is running.
+__global__ __launch_bounds__(kThreads) void qsa_key_cache_coarse_blocks_kernel(
+    QsaKeyCacheBatchArgs args) {
+    const uint32_t d = threadIdx.x;
+    const ::shelf::runtime::DeviceRequestDescriptor request = args.requests[blockIdx.y];
+    const uint32_t slot = request.request_handle.slot;
+    if (slot >= args.max_sequences || args.coarse_base == nullptr ||
+        args.max_coarse_blocks == 0u) {
+        return;
+    }
+    const uint32_t row_begin = request.row_begin;
+    const uint32_t row_end = row_begin + request.row_count < args.actual_rows
+                                 ? row_begin + request.row_count
+                                 : args.actual_rows;
+    if (row_end <= row_begin) return;
+    const uint32_t rows_here = row_end - row_begin;
+    const uint32_t cr = args.compress_ratio;
+    if (cr < 2u) return;
+    const uint32_t* pool_count_ptr = args.pool_count_base +
+        static_cast<std::uint64_t>(slot) * args.count_slot_stride +
+        static_cast<std::uint64_t>(args.state_index) * args.count_layer_stride;
+    const uint32_t* partial_count_ptr = args.partial_count_base +
+        static_cast<std::uint64_t>(slot) * args.count_slot_stride +
+        static_cast<std::uint64_t>(args.state_index) * args.count_layer_stride;
+    const uint32_t pending = *partial_count_ptr;
+    const uint32_t pool_start = *pool_count_ptr;
+    if (pending != 0u && rows_here < cr - pending) return;
+    const uint32_t head = pending == 0u ? 0u : cr - pending;
+    const uint32_t body = (rows_here - head) / cr;
+    uint32_t next_pool = pool_start + (head != 0u ? 1u : 0u) + body;
+    if (next_pool > args.max_blocks) next_pool = args.max_blocks;
+    const uint32_t c_begin = pool_start >> 4u;
+    const uint32_t c_end = next_pool >> 4u;
+    const uint32_t cg = c_begin + blockIdx.x;
+    if (cg >= c_end || cg >= args.max_coarse_blocks) return;
+
+    const std::uint64_t pooled_elem_off =
+        static_cast<std::uint64_t>(slot) * args.pooled_slot_stride +
+        static_cast<std::uint64_t>(args.state_index) * args.pooled_layer_stride;
+    const bf16_t* pooled = args.index_dtype == kQsaIndexBf16
+        ? (args.pooled_base + pooled_elem_off)
+        : reinterpret_cast<const bf16_t*>(
+              reinterpret_cast<const uint8_t*>(args.pooled_base) + pooled_elem_off);
+    const uint16_t* pooled_scales = args.pooled_scales_base != nullptr
+        ? (args.pooled_scales_base +
+           static_cast<std::uint64_t>(slot) * args.pooled_scale_slot_stride +
+           static_cast<std::uint64_t>(args.state_index) * args.pooled_scale_layer_stride)
+        : nullptr;
+    bf16_t* coarse = args.coarse_base +
+        static_cast<std::uint64_t>(slot) * args.coarse_slot_stride +
+        static_cast<std::uint64_t>(args.state_index) * args.coarse_layer_stride;
+    const uint32_t b0 = cg << 4u;
+    float kmax = qsa_load_pooled_elem(
+        pooled, pooled_scales, b0, args.head_dim, args.index_dtype, d);
+    float kmin = kmax;
+#pragma unroll
+    for (uint32_t bi = 1u; bi < 16u; ++bi) {
+        const float kv = qsa_load_pooled_elem(
+            pooled, pooled_scales, b0 + bi, args.head_dim, args.index_dtype, d);
+        kmax = fmaxf(kmax, kv);
+        kmin = fminf(kmin, kv);
+    }
+    bf16_t* cdst = coarse + static_cast<std::uint64_t>(cg) * 2u * args.head_dim;
+    cdst[d] = bf16_from(kmax);
+    cdst[args.head_dim + d] = bf16_from(kmin);
+}
+
 __global__ void qsa_key_cache_counts_kernel(QsaKeyCacheBatchArgs args) {
     if (threadIdx.x != 0u) return;
     const ::shelf::runtime::DeviceRequestDescriptor request = args.requests[blockIdx.x];
@@ -519,7 +609,7 @@ hipError_t launch_qsa_key_cache(const QsaKeyCacheArgs& args, hipStream_t stream)
         args.compress_ratio == 0u || args.compress_ratio > 4u ||
         args.rotary_dim == 0u || (args.rotary_dim & 1u) != 0u ||
         args.rotary_dim > args.head_dim || args.position_scale < 1.0f ||
-        args.position_scale > 2.0f || args.index_dtype > kQsaIndexInt8Scaled ||
+        args.position_scale > 8.0f || args.index_dtype > kQsaIndexInt8Scaled ||
         (args.index_dtype == kQsaIndexInt8Scaled && args.pooled_scales == nullptr)) {
         return hipErrorInvalidValue;
     }
@@ -547,7 +637,7 @@ bool key_cache_batch_valid(const QsaKeyCacheBatchArgs& args) {
         args.compress_ratio == 0u || args.compress_ratio > 4u ||
         args.rotary_dim == 0u || (args.rotary_dim & 1u) != 0u ||
         args.rotary_dim > args.head_dim || args.position_scale < 1.0f ||
-        args.position_scale > 2.0f || args.raw_row_stride < args.head_dim ||
+        args.position_scale > 8.0f || args.raw_row_stride < args.head_dim ||
         args.pooled_layer_stride == 0u ||
         args.state_index >= args.pooled_slot_stride / args.pooled_layer_stride ||
         args.pooled_layer_stride < static_cast<std::uint64_t>(args.max_blocks) * args.head_dim ||
@@ -601,6 +691,11 @@ hipError_t launch_qsa_key_cache_blocks(const QsaKeyCacheBatchArgs& args,
                             1u;
     const dim3 grid(blocks, args.num_requests);
     qsa_key_cache_blocks_kernel<<<grid, kQsaHeadDim, 0, stream>>>(args);
+    if (args.coarse_base != nullptr && args.max_coarse_blocks > 0u) {
+        const uint32_t coarse_units = (blocks + 15u) / 16u + 1u;
+        const dim3 cgrid(coarse_units, args.num_requests);
+        qsa_key_cache_coarse_blocks_kernel<<<cgrid, kQsaHeadDim, 0, stream>>>(args);
+    }
     qsa_key_cache_counts_kernel<<<args.num_requests, 1, 0, stream>>>(args);
     return hipGetLastError();
 }

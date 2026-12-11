@@ -6,6 +6,7 @@
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/inference/state/spec_state_history.h>
+#include <shelf/kernels/optimized/qsa.h>
 
 #include <algorithm>
 #include <cstring>
@@ -641,6 +642,37 @@ public:
             counts, src + counts_offset_, counts_bytes_, hipMemcpyHostToDevice, stream);
         if (err != hipSuccess) {
             return Status::hip_error("qsa checkpoint counts H2D", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        if (view_cache_.coarse_base != nullptr && view_cache_.max_coarse_blocks > 0u &&
+            view_cache_.compress_ratio > 0u) {
+            const uint32_t restored_blocks = std::min(
+                view_cache_.max_blocks, boundary / view_cache_.compress_ratio);
+            const uint32_t coarse_blocks = std::min(
+                view_cache_.max_coarse_blocks, restored_blocks / kQsaCoarseGroup);
+            if (coarse_blocks > 0u) {
+                ::shelf::kernel::QsaCoarseRebuildArgs ra{};
+                ra.pooled_base = view_cache_.pooled_base;
+                ra.pooled_scales_base = view_cache_.pooled_scales_base;
+                ra.coarse_base = view_cache_.coarse_base;
+                ra.slot = dst_slot;
+                ra.num_qsa_states = view_cache_.num_qsa_states;
+                ra.coarse_blocks = coarse_blocks;
+                ra.max_blocks = view_cache_.max_blocks;
+                ra.max_coarse_blocks = view_cache_.max_coarse_blocks;
+                ra.head_dim = view_cache_.head_dim;
+                ra.index_dtype = static_cast<uint32_t>(view_cache_.index_dtype);
+                ra.pooled_slot_stride = view_cache_.pooled_slot_stride;
+                ra.pooled_layer_stride = view_cache_.pooled_layer_stride;
+                ra.pooled_scale_slot_stride = view_cache_.scale_slot_stride();
+                ra.pooled_scale_layer_stride = view_cache_.scale_layer_stride();
+                ra.coarse_slot_stride = view_cache_.coarse_slot_stride;
+                ra.coarse_layer_stride = view_cache_.coarse_layer_stride;
+                err = ::shelf::kernel::launch_qsa_coarse_rebuild(ra, stream);
+                if (err != hipSuccess) {
+                    return Status::hip_error("qsa checkpoint coarse rebuild",
+                                             hipGetErrorString(err), __FILE__, __LINE__);
+                }
+            }
         }
         return Status::make_ok();
     }

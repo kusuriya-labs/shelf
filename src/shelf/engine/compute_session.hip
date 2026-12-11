@@ -495,7 +495,14 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     if (kv_page_bytes == 0u) {
         return Status::invalid_state("KV page geometry is zero", __FILE__, __LINE__);
     }
-    const uint32_t required_pages = ceil_div(max_seq + 1u, state.config_.page_tokens) + 1u;
+    const uint32_t vram_tokens_cap =
+        state.config_.kv_cache_dtype == kernel::KVCacheDType::ROTG4
+            ? (state.config_.kv_vram_tokens != 0u ? state.config_.kv_vram_tokens
+                                                  : state::kv_vram_tokens_override())
+            : 0u;
+    const uint32_t required_pages = vram_tokens_cap > 0u
+        ? (ceil_div(vram_tokens_cap, state.config_.page_tokens) + 1u)
+        : (ceil_div(max_seq + 1u, state.config_.page_tokens) + 1u);
     const std::size_t kv_required_bytes = required_pages * kv_page_bytes +
         state::PagedKVPool::sink_overhead_bytes(required_pages, state.config_.page_tokens,
             num_attn_layers, kv_heads, head_dim, state.config_.kv_cache_dtype,
@@ -592,6 +599,10 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     prepare_request.budget.rotg4_format = state.config_.rotg4_kv_format;
     prepare_request.budget.requested_context_tokens =
         static_cast<std::uint64_t>(max_seq) + 1u;
+    prepare_request.budget.kv_vram_tokens = state.config_.kv_vram_tokens;
+    prepare_request.budget.kv_vram_sink_tokens = state.config_.kv_vram_sink_tokens;
+    prepare_request.budget.max_concurrent_requests = max_concurrent;
+    prepare_request.budget.kv_l2_cache = state.config_.kv_l2_cache;
 
     auto prepared = runtime::prepare_local_runtime(std::move(prepare_request));
     if (!prepared.ok()) {
@@ -665,6 +676,18 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
 
     MemoryPlan final_plan = make_plan(
         state.local_.kv_pool().reserved_bytes(), physical_capacity_tokens);
+    final_plan.kv_vram_tokens =
+        (state.local_.kv_pool().vram_num_pages() > 0u
+             ? state.local_.kv_pool().vram_num_pages() - 1u
+             : 0u) *
+        state.config_.page_tokens;
+    final_plan.kv_host_bytes = state.local_.kv_pool().host_reserved_bytes();
+    final_plan.kv_host_pages = state.local_.kv_pool().host_num_pages();
+    final_plan.far_lru_bytes = state.local_.kv_pool().far_lru_reserved_bytes();
+    final_plan.far_lru_slots_per_layer = state.local_.kv_pool().far_lru_view().slots_per_layer;
+    final_plan.far_lru_num_sets = state.local_.kv_pool().far_lru_view().num_sets;
+    final_plan.far_lru_mode = budget.far_lru.mode;
+    final_plan.far_lru_reason = budget.far_lru.reason;
     final_plan.measured_left = true;
     final_plan.left_bytes = state.arena_->capacity() - state.arena_->used();
     runtime::print_memory_plan(final_plan);
@@ -1370,6 +1393,22 @@ Status ComputeSession::shutdown() {
         state.pp_model_ = nullptr;
         state.pp_coordinator_.reset();
     }
+    if (state.local_.kv_pool_ready() && state.local_.kv_pool().has_far_lru()) {
+        const auto lru_res = state.local_.kv_pool().read_far_lru_stats(state.stream_);
+        if (lru_res.ok() && lru_res.value().total_lookups > 0u) {
+            const auto& st = lru_res.value();
+            const double rate = 100.0 * static_cast<double>(st.hits) /
+                                static_cast<double>(st.total_lookups);
+            fprintf(stderr,
+                    "kv l2 far-lru stats: lookups=%llu hits=%llu (%.2f%%) misses=%llu overflows=%llu\n",
+                    static_cast<unsigned long long>(st.total_lookups),
+                    static_cast<unsigned long long>(st.hits),
+                    rate,
+                    static_cast<unsigned long long>(st.misses),
+                    static_cast<unsigned long long>(st.overflow_fallbacks));
+            fflush(stderr);
+        }
+    }
     Status local_st = state.local_.shutdown();
     if (!local_st.ok() && first_error.ok()) first_error = local_st;
     state.model_.reset();
@@ -1464,6 +1503,20 @@ runtime::KVCapacitySnapshot ComputeSession::kv_capacity_snapshot() const {
         return {};
     }
     return impl_->batcher_->kv_capacity_snapshot();
+}
+
+bool ComputeSession::far_lru_active() const noexcept {
+    if (!impl_ || impl_->shutdown_ || !impl_->local_.kv_pool_ready()) {
+        return false;
+    }
+    return impl_->local_.kv_pool().has_far_lru();
+}
+
+Result<state::FarLruStats> ComputeSession::far_lru_stats() const {
+    if (!impl_ || impl_->shutdown_ || !impl_->local_.kv_pool_ready()) {
+        return state::FarLruStats{};
+    }
+    return impl_->local_.kv_pool().read_far_lru_stats(impl_->stream_);
 }
 
 std::size_t ComputeSession::queued_request_count() const noexcept {

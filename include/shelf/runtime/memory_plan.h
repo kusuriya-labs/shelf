@@ -2,6 +2,7 @@
 
 #include <shelf/core/status.h>
 #include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/kernels/kv_types.h>
 
 #include <cstddef>
@@ -58,11 +59,12 @@ struct MemoryPlanInputs {
     kernel::KVCacheDType dtype = kernel::KVCacheDType::BF16;
     kernel::RotG4KVCacheFormat rotg4_format{};
 
-    // A fixed page count. Non-zero keeps it, after the topology's own validation: only the
-    // tensor-parallel path rejected a count the budget cannot hold.
     std::uint32_t explicit_pages = 0;
-    // The context a single request must fit, in tokens (max_seq_len + 1 for a full turn).
     std::uint64_t requested_context_tokens = 0;
+    std::uint32_t kv_vram_tokens = 0;
+    std::uint32_t kv_vram_sink_tokens = state::kDefaultVramSinkTokens;
+    std::uint32_t max_concurrent_requests = 1;
+    state::FarLruConfig kv_l2_cache{};
 };
 
 // The itemized future reserve a decision used. `total()` is exactly the number the KV budget
@@ -114,9 +116,12 @@ struct MemoryBudgetDecision {
     std::size_t kv_budget_bytes = 0;
     std::size_t page_bytes = 0;
     std::uint32_t physical_pages = 0;
+    std::uint32_t host_pages = 0;
+    std::uint32_t vram_sink_tokens = 16384u;
     std::uint32_t usable_pages = 0;
     std::uint32_t usable_tokens = 0;
     bool explicit_pages = false;
+    state::FarLruPlan far_lru{};
     MemoryReserveTerms reserve;
 };
 
@@ -194,6 +199,14 @@ struct MemoryPlanReport {
     std::size_t workspace = 0;
     std::size_t kv = 0;
     std::uint32_t kv_tokens = 0;
+    std::uint32_t kv_vram_tokens = 0;
+    std::size_t kv_host_bytes = 0;
+    std::uint32_t kv_host_pages = 0;
+    std::size_t far_lru_bytes = 0;
+    std::uint32_t far_lru_slots_per_layer = 0;
+    std::uint32_t far_lru_num_sets = 0;
+    state::FarLruMode far_lru_mode = state::FarLruMode::Auto;
+    const char* far_lru_reason = "off";
     std::size_t prefix_state = 0;
     std::size_t prefix_capture = 0;
     bool prefix_enabled = false;
@@ -204,7 +217,8 @@ struct MemoryPlanReport {
         return prefix_state + prefix_capture;
     }
     [[nodiscard]] std::size_t required_bytes() const noexcept {
-        return target_weights + draft_weights + draft_runtime + workspace + kv + prefix_bytes();
+        return target_weights + draft_weights + draft_runtime + workspace + kv + far_lru_bytes +
+               prefix_bytes();
     }
 };
 

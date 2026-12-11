@@ -98,6 +98,7 @@ static Result<OptimizedLaunchResult> launch_key_cache(
     args.norm_weight = static_cast<const ::shelf::bf16_t*>(weight.device_ptr);
     args.pooled_base = view.pooled_base;
     args.pooled_scales_base = view.pooled_scales_base;
+    args.coarse_base = view.coarse_base;
     args.partial_base = view.partial_base;
     args.pool_count_base = view.pool_count_base;
     args.partial_count_base = view.partial_count_base;
@@ -112,6 +113,7 @@ static Result<OptimizedLaunchResult> launch_key_cache(
         return bad("qsa state_index out of range");
     args.state_index = state->state_index;
     args.max_blocks = view.max_blocks;
+    args.max_coarse_blocks = view.max_coarse_blocks;
     args.head_dim = view.head_dim;
     args.compress_ratio = b.group_size;
     args.rotary_dim = b.rotary_dim;
@@ -119,6 +121,8 @@ static Result<OptimizedLaunchResult> launch_key_cache(
     args.pooled_layer_stride = view.pooled_layer_stride;
     args.pooled_scale_slot_stride = view.scale_slot_stride();
     args.pooled_scale_layer_stride = view.scale_layer_stride();
+    args.coarse_slot_stride = view.coarse_slot_stride;
+    args.coarse_layer_stride = view.coarse_layer_stride;
     args.partial_slot_stride = view.partial_slot_stride;
     args.partial_layer_stride = view.partial_layer_stride;
     args.count_slot_stride = view.count_slot_stride;
@@ -430,19 +434,22 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
             }
             const uint32_t batch_active_blocks =
                 qsa_active_block_limit(args, ctx, batch_max_seq_len);
-            const uint32_t single_pass_stride =
-                batch_active_blocks != 0u ? ((batch_active_blocks + 31u) & ~31u) : 0u;
+            const auto two_stage_cfg = ::shelf::kernel::qsa_two_stage_config();
+            const uint32_t batch_coarse_blocks = batch_active_blocks >> 4u;
+            const uint32_t coarse_top_m = two_stage_cfg.coarse_top_m;
+            const uint32_t coarse_stride =
+                batch_coarse_blocks != 0u ? ((batch_coarse_blocks + 31u) & ~31u) : 0u;
             const uint64_t score_floats =
                 static_cast<uint64_t>(::shelf::kernel::kQsaScoreRowTile) *
                 ::shelf::kernel::kQsaScoreBlockTile;
-            const uint32_t single_pass_row_tile =
-                single_pass_stride != 0u
+            const uint32_t fine_stride = ((coarse_top_m + 1u) * 16u + 31u) & ~31u;
+            const uint32_t coarse_sel_stride = (coarse_top_m + 1u + 3u) & ~3u;
+            const uint32_t two_stage_row_tile =
+                (coarse_stride != 0u && fine_stride != 0u)
                     ? static_cast<uint32_t>(std::min<uint64_t>(
                           ::shelf::kernel::kQsaScoreRowTile,
-                          score_floats / single_pass_stride))
+                          score_floats / std::max(coarse_stride, fine_stride)))
                     : 0u;
-            const bool use_single_pass =
-                batch_active_blocks != 0u && single_pass_row_tile >= 16u;
 
             const uint32_t dense_stride = ::shelf::runtime::qsa_dense_row_stride(args.top_k);
             const uint64_t dense_counts_bytes =
@@ -451,6 +458,184 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
                 static_cast<uint64_t>(args.rows) * dense_stride * sizeof(int32_t);
             const uint64_t dense_total_bytes =
                 (dense_counts_bytes + dense_blocks_bytes + 255ull) & ~255ull;
+            const uint64_t coarse_scratch_bytes =
+                ((static_cast<uint64_t>(two_stage_row_tile) * sizeof(uint32_t) + 255ull) & ~255ull) +
+                static_cast<uint64_t>(two_stage_row_tile) * coarse_sel_stride * sizeof(int32_t);
+            const bool use_two_stage =
+                two_stage_cfg.enabled &&
+                view.coarse_base != nullptr &&
+                view.max_coarse_blocks > 0u &&
+                batch_active_blocks >= two_stage_cfg.min_blocks &&
+                batch_coarse_blocks > coarse_top_m &&
+                two_stage_row_tile >= 16u &&
+                args.top_k != 0u &&
+                dense_total_bytes + coarse_scratch_bytes <= ctx.qsa_topk_workspace_bytes;
+
+            if (use_two_stage) {
+                const uint32_t max_vis =
+                    ctx.spec.max_visible_tokens != 0u ? ctx.spec.max_visible_tokens : batch_max_seq_len;
+                const bool write_bitmask = mask_covers_all_blocks ||
+                    static_cast<uint64_t>(max_vis) <= mask_capacity_blocks * args.compress_ratio;
+                uint8_t* dense_base = reinterpret_cast<uint8_t*>(ctx.qsa_topk_scores);
+                uint32_t* dense_counts_base = reinterpret_cast<uint32_t*>(dense_base);
+                int32_t* dense_blocks_base =
+                    reinterpret_cast<int32_t*>(dense_base + dense_counts_bytes);
+                uint32_t* coarse_counts_buf =
+                    reinterpret_cast<uint32_t*>(dense_base + dense_total_bytes);
+                const uint64_t coarse_counts_pad =
+                    (static_cast<uint64_t>(two_stage_row_tile) * sizeof(uint32_t) + 255ull) & ~255ull;
+                int32_t* coarse_sel_buf =
+                    reinterpret_cast<int32_t*>(dense_base + dense_total_bytes + coarse_counts_pad);
+
+                uint32_t launches = 0u;
+                for (uint32_t rc = 0u; rc < args.rows; rc += two_stage_row_tile) {
+                    const uint32_t rc_rows = args.rows - rc < two_stage_row_tile
+                        ? args.rows - rc
+                        : two_stage_row_tile;
+                    uint32_t slice_count = 0u;
+                    uint32_t tile_max_seq_len = 0u;
+                    uint32_t max_row_groups = 0u;
+                    for (uint32_t i = 0u; i < req_count; ++i) {
+                        const auto& req = reqs[i];
+                        const uint32_t begin = std::max(req.row_begin, rc);
+                        const uint32_t end = std::min(req.row_begin + req.row_count, rc + rc_rows);
+                        if (end <= begin) continue;
+                        ++slice_count;
+                        const uint32_t groups =
+                            (end - begin + ::shelf::kernel::kQsaScoreRowsPerCta - 1u) /
+                            ::shelf::kernel::kQsaScoreRowsPerCta;
+                        if (groups > max_row_groups) max_row_groups = groups;
+                        if (req.sequence_length > tile_max_seq_len)
+                            tile_max_seq_len = req.sequence_length;
+                    }
+                    const uint32_t tile_active_blocks =
+                        qsa_active_block_limit(args, ctx, tile_max_seq_len);
+                    const uint32_t tile_coarse =
+                        std::min(tile_active_blocks >> 4u, view.max_coarse_blocks);
+                    const uint32_t tile_coarse_stride =
+                        tile_coarse != 0u ? ((tile_coarse + 31u) & ~31u) : 32u;
+                    const uint32_t block_tile =
+                        rc_rows < 64u ? 64u : (rc_rows < 256u ? 256u : ::shelf::kernel::kQsaScoreBlocksPerCta);
+                    if (slice_count != 0u && tile_coarse != 0u) {
+                        ::shelf::kernel::QsaCoarseScoreBatchedArgs ca{};
+                        ca.q = args.q;
+                        ca.coarse_base = view.coarse_base;
+                        ca.scores = ctx.qsa_scores;
+                        ca.row_sequence_slots = args.row_sequence_slots;
+                        ca.requests = reqs;
+                        ca.request_count = req_count;
+                        ca.row_tile_begin = rc;
+                        ca.row_tile_rows = rc_rows;
+                        ca.coarse_begin = 0u;
+                        ca.coarse_count = tile_coarse;
+                        ca.block_tile = block_tile;
+                        ca.max_row_groups = max_row_groups;
+                        ca.max_block_tiles = (tile_coarse + block_tile - 1u) / block_tile;
+                        ca.max_coarse_blocks = view.max_coarse_blocks;
+                        ca.score_row_stride = tile_coarse_stride;
+                        ca.n_heads = args.n_heads;
+                        ca.head_dim = args.head_dim;
+                        ca.compress_ratio = args.compress_ratio;
+                        ca.state_index = args.state_index;
+                        ca.max_sequences = args.max_sequences;
+                        ca.q_row_stride = args.q_row_stride;
+                        ca.coarse_slot_stride = view.coarse_slot_stride;
+                        ca.coarse_layer_stride = view.coarse_layer_stride;
+                        ca.scale = args.scale;
+                        ca.lambda_rope = two_stage_cfg.lambda_rope;
+                        ca.lambda_nope = two_stage_cfg.lambda_nope;
+                        const hipError_t error =
+                            ::shelf::kernel::launch_qsa_coarse_score_wmma_batched(ca, stream);
+                        if (error != hipSuccess)
+                            return Status::hip_error("qsa coarse score launch",
+                                                     hipGetErrorString(error), __FILE__, __LINE__);
+                        ++launches;
+                    }
+                    ::shelf::kernel::QsaCoarseTopkArgs cta{};
+                    cta.scores = ctx.qsa_scores;
+                    cta.positions = args.positions + rc;
+                    cta.coarse_selected = coarse_sel_buf;
+                    cta.coarse_counts = coarse_counts_buf;
+                    cta.rows = rc_rows;
+                    cta.coarse_count = tile_coarse;
+                    cta.score_row_stride = tile_coarse_stride;
+                    cta.max_blocks = args.blocks;
+                    cta.max_coarse_blocks = view.max_coarse_blocks;
+                    cta.compress_ratio = args.compress_ratio;
+                    cta.top_m = coarse_top_m;
+                    cta.selected_row_stride = coarse_sel_stride;
+                    hipError_t error = ::shelf::kernel::launch_qsa_coarse_topk(cta, stream);
+                    if (error != hipSuccess)
+                        return Status::hip_error("qsa coarse topk launch",
+                                                 hipGetErrorString(error), __FILE__, __LINE__);
+                    ++launches;
+
+                    ::shelf::kernel::QsaFineStage2Args fa{};
+                    fa.q = args.q + static_cast<uint64_t>(rc) * args.q_row_stride;
+                    fa.pooled_base = args.pooled_base;
+                    fa.pooled_scales_base = args.pooled_scales_base;
+                    fa.coarse_selected = coarse_sel_buf;
+                    fa.coarse_counts = coarse_counts_buf;
+                    fa.row_sequence_slots = args.row_sequence_slots + rc;
+                    fa.positions = args.positions + rc;
+                    fa.fine_scores = ctx.qsa_scores;
+                    fa.block_mask = write_bitmask
+                        ? args.block_mask + static_cast<uint64_t>(rc) * args.mask_row_bytes
+                        : nullptr;
+                    fa.selected = args.selected != nullptr
+                        ? args.selected + static_cast<uint64_t>(rc) * args.selected_row_stride
+                        : nullptr;
+                    fa.dense_blocks = dense_blocks_base + static_cast<uint64_t>(rc) * dense_stride;
+                    fa.dense_counts = dense_counts_base + rc;
+                    fa.rows = rc_rows;
+                    fa.max_blocks = args.blocks;
+                    fa.compress_ratio = args.compress_ratio;
+                    fa.top_k = args.top_k;
+                    fa.state_index = args.state_index;
+                    fa.max_sequences = args.max_sequences;
+                    fa.q_row_stride = args.q_row_stride;
+                    fa.coarse_row_stride = coarse_sel_stride;
+                    fa.fine_score_row_stride = fine_stride;
+                    fa.mask_row_bytes = args.mask_row_bytes;
+                    fa.selected_row_stride = args.selected_row_stride;
+                    fa.dense_row_stride = dense_stride;
+                    fa.pooled_slot_stride = args.pooled_slot_stride;
+                    fa.pooled_layer_stride = args.pooled_layer_stride;
+                    fa.pooled_scale_slot_stride = args.pooled_scale_slot_stride;
+                    fa.pooled_scale_layer_stride = args.pooled_scale_layer_stride;
+                    fa.index_dtype = args.index_dtype;
+                    fa.scale = args.scale;
+                    error = ::shelf::kernel::launch_qsa_fine_score_selected(fa, stream);
+                    if (error != hipSuccess)
+                        return Status::hip_error("qsa fine score launch",
+                                                 hipGetErrorString(error), __FILE__, __LINE__);
+                    ++launches;
+                    error = ::shelf::kernel::launch_qsa_fine_topk_selected(fa, stream);
+                    if (error != hipSuccess)
+                        return Status::hip_error("qsa fine topk launch",
+                                                 hipGetErrorString(error), __FILE__, __LINE__);
+                    ++launches;
+                }
+                ctx.qsa_dense_blocks = dense_blocks_base;
+                ctx.qsa_dense_counts = dense_counts_base;
+                ctx.qsa_dense_mask_ptr = mask.value().ptr;
+                ctx.qsa_dense_row_stride = dense_stride;
+                ctx.qsa_dense_rows = args.rows;
+                record_physical_launch(launches);
+                record_optimized_op();
+                return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
+            }
+
+            const uint32_t single_pass_stride =
+                batch_active_blocks != 0u ? ((batch_active_blocks + 31u) & ~31u) : 0u;
+            const uint32_t single_pass_row_tile =
+                single_pass_stride != 0u
+                    ? static_cast<uint32_t>(std::min<uint64_t>(
+                          ::shelf::kernel::kQsaScoreRowTile,
+                          score_floats / single_pass_stride))
+                    : 0u;
+            const bool use_single_pass =
+                batch_active_blocks != 0u && single_pass_row_tile >= 16u;
             const uint32_t mw_dense_row_tile = use_single_pass
                 ? 0u
                 : ::shelf::runtime::qsa_multi_window_dense_row_tile(

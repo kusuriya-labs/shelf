@@ -183,6 +183,31 @@ __device__ __forceinline__ uint32_t qsa_visible_blocks(uint32_t visible, uint32_
     return min(blocks, mask_blocks);
 }
 
+struct RotG4TierView {
+    const uint8_t* k_host_pool = nullptr;
+    const uint8_t* v_host_pool = nullptr;
+    uint32_t vram_num_pages = 0u;
+    uint32_t host_num_pages = 0u;
+};
+
+[[maybe_unused]] __device__ __forceinline__ const uint8_t* rotg4_tiered_slot_ptr(
+    const uint8_t* vram_layer,
+    const uint8_t* host_layer,
+    uint32_t phys,
+    uint32_t vram_pages,
+    uint32_t page_tokens,
+    uint32_t off,
+    uint32_t kv_heads,
+    uint32_t h_kv,
+    uint32_t slot_bytes) {
+    const bool is_host = (host_layer != nullptr) && (phys >= vram_pages);
+    const uint32_t local_phys = is_host ? (phys - vram_pages) : phys;
+    const uint8_t* base = is_host ? host_layer : vram_layer;
+    const std::size_t vec =
+        (static_cast<std::size_t>(local_phys) * page_tokens + off) * kv_heads + h_kv;
+    return base + vec * slot_bytes;
+}
+
 template <KVCacheDType DType, bool kSplit, uint32_t QPerKv, bool kDense>
 __global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
     const PagedAttentionCommonArgs a, const uint8_t* __restrict__ k_pool,
@@ -192,7 +217,7 @@ __global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
     uint32_t sink_slots, uint32_t sink_slot_tokens, RotG4KVCacheFormat rotg4_format,
     float* __restrict__ partials, uint32_t splits,
     const int32_t* __restrict__ dense_blocks, const uint32_t* __restrict__ dense_counts,
-    uint32_t dense_row_stride) {
+    uint32_t dense_row_stride, RotG4TierView tier = {}) {
     static_assert(DType == KVCacheDType::BF16 || DType == KVCacheDType::FP8_E4M3 ||
                       DType == KVCacheDType::ROTG4,
                   "Unsupported QSA Sparse KV dtype");
@@ -249,8 +274,12 @@ __global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
             a.block_tables + static_cast<std::size_t>(slot) * a.block_table_stride;
         const uint32_t elem_bytes =
             DType == KVCacheDType::FP8_E4M3 ? 1u : static_cast<uint32_t>(sizeof(bf16));
+        const uint32_t vram_pages =
+            (DType == KVCacheDType::ROTG4 && tier.vram_num_pages != 0u) ? tier.vram_num_pages : a.num_pages;
         const std::size_t vecs_per_layer =
-            static_cast<std::size_t>(a.num_pages) * a.page_tokens * a.kv_heads;
+            static_cast<std::size_t>(vram_pages) * a.page_tokens * a.kv_heads;
+        const std::size_t host_vecs_per_layer =
+            static_cast<std::size_t>(tier.host_num_pages) * a.page_tokens * a.kv_heads;
         const uint32_t k_slot_bytes =
             DType == KVCacheDType::ROTG4 ? rotg4_k_slot_bytes(rotg4_format) : 0u;
         const uint32_t v_slot_bytes =
@@ -261,6 +290,12 @@ __global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
         const uint8_t* v_layer = (DType == KVCacheDType::ROTG4)
             ? (v_pool + static_cast<std::size_t>(a.layer) * vecs_per_layer * v_slot_bytes)
             : (v_pool + static_cast<std::size_t>(a.layer) * a.elems_per_layer * elem_bytes);
+        const uint8_t* k_host_layer = (DType == KVCacheDType::ROTG4 && tier.k_host_pool != nullptr)
+            ? (tier.k_host_pool + static_cast<std::size_t>(a.layer) * host_vecs_per_layer * k_slot_bytes)
+            : nullptr;
+        const uint8_t* v_host_layer = (DType == KVCacheDType::ROTG4 && tier.v_host_pool != nullptr)
+            ? (tier.v_host_pool + static_cast<std::size_t>(a.layer) * host_vecs_per_layer * v_slot_bytes)
+            : nullptr;
         const float* k_scale_layer = (DType == KVCacheDType::FP8_E4M3 && k_scales != nullptr)
             ? k_scales + static_cast<std::size_t>(a.layer) * a.num_pages *
                              a.page_tokens * a.kv_heads
@@ -284,9 +319,15 @@ __global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
                 typename QsaKVReader<DType>::Block vr;
                 std::size_t rotg4_token_head = 0u;
                 uint32_t rotg4_sid = 0xFFFFFFFFu;
+                const uint8_t* rotg4_k_base = k_layer;
+                const uint8_t* rotg4_v_base = v_layer;
                 if constexpr (DType == KVCacheDType::ROTG4) {
+                    const bool is_host = (k_host_layer != nullptr) && (phys >= vram_pages);
+                    const uint32_t local_phys = is_host ? (phys - vram_pages) : phys;
+                    rotg4_k_base = is_host ? k_host_layer : k_layer;
+                    rotg4_v_base = is_host ? v_host_layer : v_layer;
                     rotg4_token_head =
-                        (static_cast<std::size_t>(phys) * a.page_tokens + off) * a.kv_heads +
+                        (static_cast<std::size_t>(local_phys) * a.page_tokens + off) * a.kv_heads +
                         h_kv;
                     if (rotg4_format.sink_tokens > 0u && token0 < rotg4_format.sink_tokens &&
                         page_sink_ids != nullptr && sink_slots > 0u && off < sink_slot_tokens &&
@@ -334,8 +375,8 @@ __global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
                             (rotg4_sid < sink_slots) && off + c < sink_slot_tokens &&
                             token0 + c < rotg4_format.sink_tokens;
                         const uint8_t* k_slot_ptr =
-                            k_layer + (rotg4_token_head +
-                                       static_cast<std::size_t>(c) * a.kv_heads) * k_slot_bytes;
+                            rotg4_k_base + (rotg4_token_head +
+                                            static_cast<std::size_t>(c) * a.kv_heads) * k_slot_bytes;
                         const uint16_t* k_sink_ptr =
                             sink_c && k_sink_pool != nullptr ? (k_sink_pool + sink_base_off +
                                       static_cast<std::size_t>(c) * sink_tok_stride)
@@ -418,8 +459,8 @@ __global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
                             (rotg4_sid < sink_slots) && off + c < sink_slot_tokens &&
                             token0 + c < rotg4_format.sink_tokens;
                         const uint8_t* v_slot_ptr =
-                            v_layer + (rotg4_token_head +
-                                       static_cast<std::size_t>(c) * a.kv_heads) * v_slot_bytes;
+                            rotg4_v_base + (rotg4_token_head +
+                                            static_cast<std::size_t>(c) * a.kv_heads) * v_slot_bytes;
                         const uint16_t* v_sink_ptr =
                             sink_c && v_sink_pool != nullptr ? (v_sink_pool + sink_base_off +
                                       static_cast<std::size_t>(c) * sink_tok_stride)
@@ -741,6 +782,8 @@ template <KVCacheDType DType>
 __device__ __forceinline__ void wmma_decode_v8_f32_exact(
     const PagedAttentionCommonArgs& a,
     const uint8_t* __restrict__ v_pool_layer,
+    const uint8_t* __restrict__ v_host_layer,
+    uint32_t vram_pages,
     const float* __restrict__ v_scale_layer,
     const uint16_t* __restrict__ v_sink_pool,
     const uint32_t* __restrict__ page_sink_ids,
@@ -766,9 +809,9 @@ __device__ __forceinline__ void wmma_decode_v8_f32_exact(
                 out[d] = __half2float(__ushort_as_half(v_sink_pool[soff + d]));
             }
         } else {
-            const std::size_t vec =
-                (static_cast<std::size_t>(phys) * a.page_tokens + off_c) * a.kv_heads + h_kv;
-            const uint8_t* slot_ptr = v_pool_layer + vec * kWmmaVSlotBytes4;
+            const uint8_t* slot_ptr = rotg4_tiered_slot_ptr(
+                v_pool_layer, v_host_layer, phys, vram_pages,
+                a.page_tokens, off_c, a.kv_heads, h_kv, kWmmaVSlotBytes4);
             rot::decode_rotg4_rot8(slot_ptr, 4u, dim_base >> 3u, out);
         }
     } else if constexpr (DType == KVCacheDType::FP8_E4M3) {
@@ -927,7 +970,7 @@ __device__ __forceinline__ void wmma_exact_f32_fallback(
     const uint32_t* __restrict__ dense_counts,
     uint32_t dense_row_stride,
     uint32_t row0, uint32_t rows_in_wave, uint32_t h_kv,
-    uint32_t lane) {
+    uint32_t lane, RotG4TierView tier = {}) {
     const uint32_t dim_base = lane * 8u;
     const uint32_t total_m = rows_in_wave * QPerKv;
 #pragma nounroll
@@ -1005,8 +1048,12 @@ __device__ __forceinline__ void wmma_exact_f32_fallback(
                 a.block_tables[static_cast<std::size_t>(slot) * a.block_table_stride + page];
             if (phys >= a.num_pages) continue;
 
+            const uint32_t vram_pages =
+                (DType == KVCacheDType::ROTG4 && tier.vram_num_pages != 0u) ? tier.vram_num_pages : a.num_pages;
             const std::size_t vecs_per_layer =
-                static_cast<std::size_t>(a.num_pages) * a.page_tokens * a.kv_heads;
+                static_cast<std::size_t>(vram_pages) * a.page_tokens * a.kv_heads;
+            const std::size_t host_vecs_per_layer =
+                static_cast<std::size_t>(tier.host_num_pages) * a.page_tokens * a.kv_heads;
             const uint32_t k_slot_bytes =
                 (DType == KVCacheDType::ROTG4) ? rotg4_k_slot_bytes(rotg4_format) : 0u;
             const uint8_t* k_pool_layer = [&]() -> const uint8_t* {
@@ -1027,6 +1074,12 @@ __device__ __forceinline__ void wmma_exact_f32_fallback(
                     return v_pool + static_cast<std::size_t>(a.layer) * a.elems_per_layer * sizeof(bf16);
                 }
             }();
+            const uint8_t* k_host_layer = (DType == KVCacheDType::ROTG4 && tier.k_host_pool != nullptr)
+                ? (tier.k_host_pool + static_cast<std::size_t>(a.layer) * host_vecs_per_layer * k_slot_bytes)
+                : nullptr;
+            const uint8_t* v_host_layer = (DType == KVCacheDType::ROTG4 && tier.v_host_pool != nullptr)
+                ? (tier.v_host_pool + static_cast<std::size_t>(a.layer) * host_vecs_per_layer * kWmmaVSlotBytes4)
+                : nullptr;
             const float* k_scale_layer = (DType == KVCacheDType::FP8_E4M3)
                 ? (k_scales + static_cast<std::size_t>(a.layer) * vecs_per_layer)
                 : nullptr;
@@ -1055,11 +1108,11 @@ __device__ __forceinline__ void wmma_exact_f32_fallback(
                         for (uint32_t d = 0u; d < 8u; ++d)
                             kx[d] = __half2float(__ushort_as_half(k_sink_pool[soff + d]));
                     } else {
-                        const std::size_t vec =
-                            (static_cast<std::size_t>(phys) * a.page_tokens + toff) *
-                                a.kv_heads + h_kv;
+                        const uint8_t* k_slot_ptr = rotg4_tiered_slot_ptr(
+                            k_pool_layer, k_host_layer, phys, vram_pages,
+                            a.page_tokens, toff, a.kv_heads, h_kv, k_slot_bytes);
                         rot::decode_rotg4_rot8(
-                            k_pool_layer + vec * k_slot_bytes, rotg4_format.k_bits, lane, kx);
+                            k_slot_ptr, rotg4_format.k_bits, lane, kx);
                     }
                 } else if constexpr (DType == KVCacheDType::FP8_E4M3) {
                     const std::size_t elem =
@@ -1113,7 +1166,7 @@ __device__ __forceinline__ void wmma_exact_f32_fallback(
                 if (p != 0.0f) {
                     float vx[8];
                     wmma_decode_v8_f32_exact<DType>(
-                        a, v_pool_layer, v_scale_layer, v_sink_pool,
+                        a, v_pool_layer, v_host_layer, vram_pages, v_scale_layer, v_sink_pool,
                         page_sink_ids, sink_slots, sink_slot_tokens,
                         rotg4_format, h_kv, phys, toff, tpos, dim_base, vx);
 #pragma unroll
@@ -1151,7 +1204,8 @@ __global__ __launch_bounds__(32u, 1u) void qsa_sparse_prefill_wmma_kernel(
     const uint32_t* __restrict__ dense_counts,
     uint32_t dense_row_stride,
     const int32_t* __restrict__ union_len_filter = nullptr,
-    const uint32_t* __restrict__ any_ov_fallback = nullptr) {
+    const uint32_t* __restrict__ any_ov_fallback = nullptr,
+    RotG4TierView tier = {}) {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     if (any_ov_fallback != nullptr && *any_ov_fallback == 0u) return;
     __shared__ WmmaPrefillShared<DType, QPerKv, kDense> s;
@@ -1243,8 +1297,12 @@ __global__ __launch_bounds__(32u, 1u) void qsa_sparse_prefill_wmma_kernel(
         if (slot_valid && vis > 0u) {
             const uint32_t bpg = a.page_tokens / kR;
             const uint64_t max_tbl = static_cast<uint64_t>(a.block_table_stride) * bpg;
+            const uint32_t vram_pages =
+                (DType == KVCacheDType::ROTG4 && tier.vram_num_pages != 0u) ? tier.vram_num_pages : a.num_pages;
             const std::size_t vecs_per_layer =
-                static_cast<std::size_t>(a.num_pages) * a.page_tokens * a.kv_heads;
+                static_cast<std::size_t>(vram_pages) * a.page_tokens * a.kv_heads;
+            const std::size_t host_vecs_per_layer =
+                static_cast<std::size_t>(tier.host_num_pages) * a.page_tokens * a.kv_heads;
             const uint32_t k_slot_bytes =
                 (DType == KVCacheDType::ROTG4) ? rotg4_k_slot_bytes(rotg4_format) : 0u;
             const uint8_t* k_layer = [&]() -> const uint8_t* {
@@ -1265,6 +1323,12 @@ __global__ __launch_bounds__(32u, 1u) void qsa_sparse_prefill_wmma_kernel(
                     return v_pool + static_cast<std::size_t>(a.layer) * a.elems_per_layer * sizeof(bf16);
                 }
             }();
+            const uint8_t* k_host_layer = (DType == KVCacheDType::ROTG4 && tier.k_host_pool != nullptr)
+                ? (tier.k_host_pool + static_cast<std::size_t>(a.layer) * host_vecs_per_layer * k_slot_bytes)
+                : nullptr;
+            const uint8_t* v_host_layer = (DType == KVCacheDType::ROTG4 && tier.v_host_pool != nullptr)
+                ? (tier.v_host_pool + static_cast<std::size_t>(a.layer) * host_vecs_per_layer * kWmmaVSlotBytes4)
+                : nullptr;
             const float* k_scale_layer = (DType == KVCacheDType::FP8_E4M3)
                 ? (k_scales + static_cast<std::size_t>(a.layer) * vecs_per_layer)
                 : nullptr;
@@ -1463,10 +1527,12 @@ __global__ __launch_bounds__(32u, 1u) void qsa_sparse_prefill_wmma_kernel(
                         k_tok_valid && (sid < sink_slots) && (k_sink_pool != nullptr);
                     const bool v_use_sink =
                         k_tok_valid && (sid < sink_slots) && (v_sink_pool != nullptr);
-                    const std::size_t vec =
-                        (static_cast<std::size_t>(k_phys) * a.page_tokens + k_off_c) *
-                            a.kv_heads + h_kv;
-                    const uint8_t* k_slot = k_layer + vec * k_slot_bytes;
+                    const uint8_t* k_slot = rotg4_tiered_slot_ptr(
+                        k_layer, k_host_layer, k_phys, vram_pages,
+                        a.page_tokens, k_off_c, a.kv_heads, h_kv, k_slot_bytes);
+                    const uint8_t* v_slot_k = rotg4_tiered_slot_ptr(
+                        v_layer, v_host_layer, k_phys, vram_pages,
+                        a.page_tokens, k_off_c, a.kv_heads, h_kv, kWmmaVSlotBytes4);
                     const uint32_t kbits = rotg4_format.k_bits;
                     const bool k_fast_4bit = (kbits == 4u) && !__any(k_use_sink);
 
@@ -1478,7 +1544,7 @@ __global__ __launch_bounds__(32u, 1u) void qsa_sparse_prefill_wmma_kernel(
                         }
                         const uint64_t khdr = rot::load_rotg4_hdr(k_slot, k_slot_bytes);
                         const uint64_t vhdr_me = (hi == 0u)
-                            ? rot::load_rotg4_hdr(v_layer + vec * kWmmaVSlotBytes4, kWmmaVSlotBytes4)
+                            ? rot::load_rotg4_hdr(v_slot_k, kWmmaVSlotBytes4)
                             : 0ull;
                         __builtin_amdgcn_sched_barrier(0);
                         const uint32_t kmode = rot::unpack_rotg4_mode(khdr);
@@ -1512,7 +1578,7 @@ __global__ __launch_bounds__(32u, 1u) void qsa_sparse_prefill_wmma_kernel(
                     } else {
                         const uint64_t khdr = rot::load_rotg4_hdr(k_slot, k_slot_bytes);
                         const uint64_t vhdr_me = (hi == 0u)
-                            ? rot::load_rotg4_hdr(v_layer + vec * kWmmaVSlotBytes4, kWmmaVSlotBytes4)
+                            ? rot::load_rotg4_hdr(v_slot_k, kWmmaVSlotBytes4)
                             : 0ull;
                         const uint32_t kmode = rot::unpack_rotg4_mode(khdr);
                         k_svec_me = scale_log2e *
@@ -1555,14 +1621,12 @@ __global__ __launch_bounds__(32u, 1u) void qsa_sparse_prefill_wmma_kernel(
                             s_acc = wmma_f16_16x16x16(kf1, load_q_frag(g, 1u), s_acc);
                         }
                     }
-                    const uint8_t* vp0 =
-                        v_layer +
-                        ((static_cast<std::size_t>(v_phys0) * a.page_tokens + v_off0) *
-                             a.kv_heads + h_kv) * kWmmaVSlotBytes4;
-                    const uint8_t* vp1 =
-                        v_layer +
-                        ((static_cast<std::size_t>(v_phys1) * a.page_tokens + v_off1) *
-                             a.kv_heads + h_kv) * kWmmaVSlotBytes4;
+                    const uint8_t* vp0 = rotg4_tiered_slot_ptr(
+                        v_layer, v_host_layer, v_phys0, vram_pages,
+                        a.page_tokens, v_off0, a.kv_heads, h_kv, kWmmaVSlotBytes4);
+                    const uint8_t* vp1 = rotg4_tiered_slot_ptr(
+                        v_layer, v_host_layer, v_phys1, vram_pages,
+                        a.page_tokens, v_off1, a.kv_heads, h_kv, kWmmaVSlotBytes4);
 #pragma unroll
                     for (uint32_t g = 0u; g < 8u; ++g) {
                         va[g] = *reinterpret_cast<const uint32_t*>(vp0 + 16u * g + 4u * sub4);
@@ -1931,7 +1995,7 @@ __global__ __launch_bounds__(32u, 1u) void qsa_sparse_prefill_wmma_kernel(
             a, k_pool, v_pool, k_scales, v_scales,
             k_sink_pool, v_sink_pool, page_sink_ids, sink_slots, sink_slot_tokens,
             rotg4_format, dense_blocks, dense_counts, dense_row_stride,
-            row, 1u, h_kv, lane);
+            row, 1u, h_kv, lane, tier);
     }
 #else
     (void)a;
@@ -1950,6 +2014,7 @@ __global__ __launch_bounds__(32u, 1u) void qsa_sparse_prefill_wmma_kernel(
     (void)dense_row_stride;
     (void)union_len_filter;
     (void)any_ov_fallback;
+    (void)tier;
 #endif
 }
 
@@ -2426,7 +2491,8 @@ __global__ __launch_bounds__(128u, 3u) void qsa_sparse_union8_wmma_kernel(
     const uint16_t* __restrict__ q_rot,
     const uint8_t* __restrict__ q_nf,
     uint8_t* __restrict__ tile_fallback,
-    uint32_t* __restrict__ any_fallback) {
+    uint32_t* __restrict__ any_fallback,
+    RotG4TierView tier = {}) {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     static_assert(QPerKv <= 8u, "Union8 requires QPerKv <= 8");
     __shared__ Union8Shared<DType> s;
@@ -2503,8 +2569,12 @@ __global__ __launch_bounds__(128u, 3u) void qsa_sparse_union8_wmma_kernel(
         a.block_tables + static_cast<std::size_t>(seq_slot) * a.block_table_stride;
     const uint32_t vis_me = q_live ? (a.row_positions[my_q] + 1u) : 0u;
     const uint32_t bpg = a.page_tokens / kR;
+    const uint32_t vram_pages =
+        (DType == KVCacheDType::ROTG4 && tier.vram_num_pages != 0u) ? tier.vram_num_pages : a.num_pages;
     const std::size_t vecs_per_layer =
-        static_cast<std::size_t>(a.num_pages) * a.page_tokens * a.kv_heads;
+        static_cast<std::size_t>(vram_pages) * a.page_tokens * a.kv_heads;
+    const std::size_t host_vecs_per_layer =
+        static_cast<std::size_t>(tier.host_num_pages) * a.page_tokens * a.kv_heads;
     const uint32_t k_slot_bytes =
         (DType == KVCacheDType::ROTG4) ? rotg4_k_slot_bytes(rotg4_format) : 0u;
 
@@ -2526,6 +2596,12 @@ __global__ __launch_bounds__(128u, 3u) void qsa_sparse_union8_wmma_kernel(
             return v_pool + static_cast<std::size_t>(a.layer) * a.elems_per_layer * sizeof(bf16);
         }
     }();
+    const uint8_t* k_host_layer = (DType == KVCacheDType::ROTG4 && tier.k_host_pool != nullptr)
+        ? (tier.k_host_pool + static_cast<std::size_t>(a.layer) * host_vecs_per_layer * k_slot_bytes)
+        : nullptr;
+    const uint8_t* v_host_layer = (DType == KVCacheDType::ROTG4 && tier.v_host_pool != nullptr)
+        ? (tier.v_host_pool + static_cast<std::size_t>(a.layer) * host_vecs_per_layer * kWmmaVSlotBytes4)
+        : nullptr;
     const float* k_scale_layer = (DType == KVCacheDType::FP8_E4M3)
         ? (k_scales + static_cast<std::size_t>(a.layer) * vecs_per_layer)
         : nullptr;
@@ -2595,9 +2671,9 @@ __global__ __launch_bounds__(128u, 3u) void qsa_sparse_union8_wmma_kernel(
             }
             const bool k_sink = tok_ok && (sid < sink_slots) && (k_sink_pool != nullptr);
             const bool v_sink = tok_ok && (sid < sink_slots) && (v_sink_pool != nullptr);
-            const std::size_t vec =
-                (static_cast<std::size_t>(phys) * a.page_tokens + off_c) * a.kv_heads + h_kv;
-            const uint8_t* k_slot = k_layer + vec * k_slot_bytes;
+            const uint8_t* k_slot = rotg4_tiered_slot_ptr(
+                k_layer, k_host_layer, phys, vram_pages,
+                a.page_tokens, off_c, a.kv_heads, h_kv, k_slot_bytes);
             __builtin_memcpy(&p_kw0, k_slot + 32u * k_sub, sizeof(p_kw0));
             __builtin_memcpy(&p_kw1, k_slot + 32u * k_sub + 16u, sizeof(p_kw1));
             uint32_t kh_lo = 0u;
@@ -2675,9 +2751,9 @@ __global__ __launch_bounds__(128u, 3u) void qsa_sparse_union8_wmma_kernel(
                     const uint32_t blk_s = tok_ok ? ublks[ub_s] : ublks[step * 8u];
                     const uint32_t phys_s = block_table[blk_s / bpg];
                     const uint32_t off_c = (blk_s % bpg) * kR + k_cinb;
-                    const std::size_t vec_s =
-                        (static_cast<std::size_t>(phys_s) * a.page_tokens + off_c) * a.kv_heads + h_kv;
-                    const uint8_t* k_slot_s = k_layer + vec_s * k_slot_bytes;
+                    const uint8_t* k_slot_s = rotg4_tiered_slot_ptr(
+                        k_layer, k_host_layer, phys_s, vram_pages,
+                        a.page_tokens, off_c, a.kv_heads, h_kv, k_slot_bytes);
                     const uint16_t* k_sink_tok = k_sink
                         ? (k_sink_pool +
                            ((static_cast<std::size_t>(a.layer) * sink_slots + p_sid) *
@@ -2731,10 +2807,10 @@ __global__ __launch_bounds__(128u, 3u) void qsa_sparse_union8_wmma_kernel(
                     const uint32_t vblk = s.step_blk[vb];
                     const uint32_t vphys = s.step_phys[vb];
                     const uint32_t voff = (vblk % bpg) * kR + vc;
-                    const std::size_t vec_v =
-                        (static_cast<std::size_t>(vphys) * a.page_tokens + voff) * a.kv_heads + h_kv;
-                    pf_vhdr = rot::load_rotg4_hdr(
-                        v_layer + vec_v * kWmmaVSlotBytes4, kWmmaVSlotBytes4);
+                    const uint8_t* v_slot_p = rotg4_tiered_slot_ptr(
+                        v_layer, v_host_layer, vphys, vram_pages,
+                        a.page_tokens, voff, a.kv_heads, h_kv, kWmmaVSlotBytes4);
+                    pf_vhdr = rot::load_rotg4_hdr(v_slot_p, kWmmaVSlotBytes4);
                 }
             }
 
@@ -2790,10 +2866,11 @@ __global__ __launch_bounds__(128u, 3u) void qsa_sparse_union8_wmma_kernel(
                 const uint32_t blk_h = s.step_blk[blk_idx];
                 const uint32_t phys_h = s.step_phys[blk_idx];
                 const uint32_t v_off0 = (blk_h % bpg) * kR;
-                const std::size_t base_v =
-                    (static_cast<std::size_t>(phys_h) * a.page_tokens + v_off0) * a.kv_heads + h_kv;
                 const std::size_t tok_v_stride = static_cast<std::size_t>(a.kv_heads) * kWmmaVSlotBytes4;
-                const uint8_t* vp0 = v_layer + base_v * kWmmaVSlotBytes4 + 16u * t_grp + 4u * t_word;
+                const uint8_t* vp0 = rotg4_tiered_slot_ptr(
+                    v_layer, v_host_layer, phys_h, vram_pages,
+                    a.page_tokens, v_off0, a.kv_heads, h_kv, kWmmaVSlotBytes4) +
+                    16u * t_grp + 4u * t_word;
 #pragma unroll
                 for (uint32_t r = 0u; r < 4u; ++r) {
                     dst_vw[r] = *reinterpret_cast<const uint32_t*>(vp0 + r * tok_v_stride);
@@ -3325,6 +3402,7 @@ __global__ __launch_bounds__(128u, 3u) void qsa_sparse_union8_wmma_kernel(
     (void)q_nf;
     (void)tile_fallback;
     (void)any_fallback;
+    (void)tier;
 #endif
 }
 
@@ -3344,7 +3422,8 @@ __global__ __launch_bounds__(32u, 1u) void qsa_sparse_union8_fallback_kernel(
     const uint32_t* __restrict__ dense_counts,
     uint32_t dense_row_stride,
     const uint8_t* __restrict__ tile_fallback,
-    const uint32_t* __restrict__ any_fallback) {
+    const uint32_t* __restrict__ any_fallback,
+    RotG4TierView tier = {}) {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     if (any_fallback[1] == 0u) return;
     const uint32_t row = blockIdx.x;
@@ -3356,7 +3435,7 @@ __global__ __launch_bounds__(32u, 1u) void qsa_sparse_union8_fallback_kernel(
         a, k_pool, v_pool, k_scales, v_scales,
         k_sink_pool, v_sink_pool, page_sink_ids, sink_slots, sink_slot_tokens,
         rotg4_format, dense_blocks, dense_counts, dense_row_stride,
-        row, 1u, h_kv, threadIdx.x);
+        row, 1u, h_kv, threadIdx.x, tier);
 #else
     (void)a;
     (void)k_pool;
@@ -3374,6 +3453,7 @@ __global__ __launch_bounds__(32u, 1u) void qsa_sparse_union8_fallback_kernel(
     (void)dense_row_stride;
     (void)tile_fallback;
     (void)any_fallback;
+    (void)tier;
 #endif
 }
 
@@ -3582,12 +3662,14 @@ static bool try_launch_qsa_sparse_union8_wmma(
             if (err_out != hipSuccess) return true;
         }
 
+        const RotG4TierView tier{
+            dense.k_host_pool, dense.v_host_pool, dense.vram_num_pages, dense.host_num_pages};
         const dim3 grid(n_tiles, common.kv_heads);
         qsa_sparse_union8_wmma_kernel<DType, QPerKv><<<grid, 128u, 0, stream>>>(
             common, k_pool, v_pool, k_scales, v_scales,
             k_sink_pool, v_sink_pool, page_sink_ids, sink_slots, sink_slot_tokens,
             rotg4_format, union_blks, union_mask, union_len, q_rot, q_nf,
-            tile_fallback, any_fallback);
+            tile_fallback, any_fallback, tier);
         err_out = hipGetLastError();
         if (err_out != hipSuccess) return true;
 
@@ -3596,7 +3678,7 @@ static bool try_launch_qsa_sparse_union8_wmma(
             common, k_pool, v_pool, k_scales, v_scales,
             k_sink_pool, v_sink_pool, page_sink_ids, sink_slots, sink_slot_tokens,
             rotg4_format, dense.blocks, dense.counts, dense.row_stride,
-            union_len, any_fallback);
+            union_len, any_fallback, tier);
         err_out = hipGetLastError();
         if (err_out != hipSuccess) return true;
 
@@ -3604,7 +3686,7 @@ static bool try_launch_qsa_sparse_union8_wmma(
             common, k_pool, v_pool, k_scales, v_scales,
             k_sink_pool, v_sink_pool, page_sink_ids, sink_slots, sink_slot_tokens,
             rotg4_format, dense.blocks, dense.counts, dense.row_stride,
-            tile_fallback, any_fallback);
+            tile_fallback, any_fallback, tier);
         err_out = hipGetLastError();
         return true;
     }
@@ -3646,6 +3728,8 @@ hipError_t launch_qsa_sparse_prefill_wmma_typed(
          (reinterpret_cast<uintptr_t>(common.block_mask) & 3u) != 0u))
         return hipErrorInvalidValue;
     if (common.tree_anc_offsets != nullptr) return hipErrorInvalidValue;
+    const RotG4TierView tier{
+        dense.k_host_pool, dense.v_host_pool, dense.vram_num_pages, dense.host_num_pages};
     if (!detail::device_supports_gfx12_wmma()) {
         const dim3 grid(1u, common.kv_heads, common.rows);
         const dim3 block(32u, kWarps<QPerKv>);
@@ -3653,12 +3737,12 @@ hipError_t launch_qsa_sparse_prefill_wmma_typed(
             qsa_sparse_attention_kernel<DType, false, QPerKv, true><<<grid, block, 0, stream>>>(
                 common, k_pool, v_pool, k_scales, v_scales, k_sink_pool, v_sink_pool,
                 page_sink_ids, sink_slots, sink_slot_tokens, rotg4_format, nullptr, 1u,
-                dense.blocks, dense.counts, dense.row_stride);
+                dense.blocks, dense.counts, dense.row_stride, tier);
         } else {
             qsa_sparse_attention_kernel<DType, false, QPerKv, false><<<grid, block, 0, stream>>>(
                 common, k_pool, v_pool, k_scales, v_scales, k_sink_pool, v_sink_pool,
                 page_sink_ids, sink_slots, sink_slot_tokens, rotg4_format, nullptr, 1u,
-                nullptr, nullptr, 0u);
+                nullptr, nullptr, 0u, tier);
         }
         return hipGetLastError();
     }
@@ -3675,12 +3759,12 @@ hipError_t launch_qsa_sparse_prefill_wmma_typed(
         qsa_sparse_prefill_wmma_kernel<DType, QPerKv, true><<<grid, 32u, 0, stream>>>(
             common, k_pool, v_pool, k_scales, v_scales, k_sink_pool, v_sink_pool,
             page_sink_ids, sink_slots, sink_slot_tokens, rotg4_format,
-            dense.blocks, dense.counts, dense.row_stride);
+            dense.blocks, dense.counts, dense.row_stride, nullptr, nullptr, tier);
     } else {
         qsa_sparse_prefill_wmma_kernel<DType, QPerKv, false><<<grid, 32u, 0, stream>>>(
             common, k_pool, v_pool, k_scales, v_scales, k_sink_pool, v_sink_pool,
             page_sink_ids, sink_slots, sink_slot_tokens, rotg4_format,
-            nullptr, nullptr, 0u);
+            nullptr, nullptr, 0u, nullptr, nullptr, tier);
     }
     return hipGetLastError();
 }
@@ -3757,21 +3841,25 @@ hipError_t launch_qsa_sparse_attention_typed(
                 return uerr;
             }
         }
+        const RotG4TierView tier{
+            dense.k_host_pool, dense.v_host_pool, dense.vram_num_pages, dense.host_num_pages};
         const dim3 grid(common.rows, common.kv_heads);
         if (use_dense) {
             qsa_sparse_prefill_wmma_kernel<DType, QPerKv, true><<<grid, 32u, 0, stream>>>(
                 common, k_pool, v_pool, k_scales, v_scales, k_sink_pool, v_sink_pool,
                 page_sink_ids, sink_slots, sink_slot_tokens, rotg4_format,
-                dense.blocks, dense.counts, dense.row_stride);
+                dense.blocks, dense.counts, dense.row_stride, nullptr, nullptr, tier);
         } else {
             qsa_sparse_prefill_wmma_kernel<DType, QPerKv, false><<<grid, 32u, 0, stream>>>(
                 common, k_pool, v_pool, k_scales, v_scales, k_sink_pool, v_sink_pool,
                 page_sink_ids, sink_slots, sink_slot_tokens, rotg4_format,
-                nullptr, nullptr, 0u);
+                nullptr, nullptr, 0u, nullptr, nullptr, tier);
         }
         return hipGetLastError();
     }
 
+    const RotG4TierView tier{
+        dense.k_host_pool, dense.v_host_pool, dense.vram_num_pages, dense.host_num_pages};
     const dim3 grid(splits > 1u ? splits : 1u, common.kv_heads, common.rows);
     const dim3 block(32u, kWarps<QPerKv>);
     if (splits > 1u) {
@@ -3779,24 +3867,24 @@ hipError_t launch_qsa_sparse_attention_typed(
             qsa_sparse_attention_kernel<DType, true, QPerKv, true><<<grid, block, 0, stream>>>(
                 common, k_pool, v_pool, k_scales, v_scales, k_sink_pool, v_sink_pool,
                 page_sink_ids, sink_slots, sink_slot_tokens, rotg4_format, partials, splits,
-                dense.blocks, dense.counts, dense.row_stride);
+                dense.blocks, dense.counts, dense.row_stride, tier);
         } else {
             qsa_sparse_attention_kernel<DType, true, QPerKv, false><<<grid, block, 0, stream>>>(
                 common, k_pool, v_pool, k_scales, v_scales, k_sink_pool, v_sink_pool,
                 page_sink_ids, sink_slots, sink_slot_tokens, rotg4_format, partials, splits,
-                nullptr, nullptr, 0u);
+                nullptr, nullptr, 0u, tier);
         }
     } else {
         if (use_dense) {
             qsa_sparse_attention_kernel<DType, false, QPerKv, true><<<grid, block, 0, stream>>>(
                 common, k_pool, v_pool, k_scales, v_scales, k_sink_pool, v_sink_pool,
                 page_sink_ids, sink_slots, sink_slot_tokens, rotg4_format, partials, splits,
-                dense.blocks, dense.counts, dense.row_stride);
+                dense.blocks, dense.counts, dense.row_stride, tier);
         } else {
             qsa_sparse_attention_kernel<DType, false, QPerKv, false><<<grid, block, 0, stream>>>(
                 common, k_pool, v_pool, k_scales, v_scales, k_sink_pool, v_sink_pool,
                 page_sink_ids, sink_slots, sink_slot_tokens, rotg4_format, partials, splits,
-                nullptr, nullptr, 0u);
+                nullptr, nullptr, 0u, tier);
         }
     }
     return hipGetLastError();

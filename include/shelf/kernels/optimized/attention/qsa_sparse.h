@@ -26,6 +26,10 @@ struct QsaSparseDenseBlocks {
     uint64_t union_scratch_bytes = 0u;
     void* q_rot_scratch = nullptr;
     uint64_t q_rot_scratch_bytes = 0u;
+    const uint8_t* k_host_pool = nullptr;
+    const uint8_t* v_host_pool = nullptr;
+    uint32_t vram_num_pages = 0u;
+    uint32_t host_num_pages = 0u;
 };
 
 uint64_t qsa_sparse_union8_scratch_bytes(uint32_t rows, uint32_t kv_heads = 8u);

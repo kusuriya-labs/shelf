@@ -140,10 +140,61 @@ Result<MemoryBudgetDecision> plan_memory_budget(const MemoryPlanInputs& inputs,
                                            __LINE__);
     }
 
-    // The sink page is not usable KV. `pages_fit` counts physical pages, so one is taken out.
     const std::uint32_t fit_usable = pages_fit - 1u;
     const std::uint64_t requested = inputs.requested_context_tokens;
     const std::uint64_t required_pages = ceil_div_u64(requested, inputs.page_tokens);
+    const std::uint32_t vram_tokens_cap =
+        (inputs.dtype == kernel::KVCacheDType::ROTG4 && inputs.explicit_pages == 0u)
+            ? (inputs.kv_vram_tokens != 0u ? inputs.kv_vram_tokens
+                                           : state::kv_vram_tokens_override())
+            : 0u;
+    if (vram_tokens_cap > 0u) {
+        const std::uint64_t vram_usable_req =
+            ceil_div_u64(vram_tokens_cap, inputs.page_tokens);
+        if (vram_usable_req == 0u || static_cast<std::uint64_t>(fit_usable) < vram_usable_req) {
+            return Status::insufficient_memory(
+                "the arena budget fits " +
+                    std::to_string(static_cast<std::uint64_t>(fit_usable) * inputs.page_tokens) +
+                    " VRAM KV tokens but kv_vram_tokens needs " +
+                    std::to_string(vram_tokens_cap),
+                __FILE__, __LINE__);
+        }
+        decision.physical_pages = static_cast<std::uint32_t>(vram_usable_req + 1u);
+        const std::uint64_t seqs = std::max<std::uint32_t>(1u, inputs.max_concurrent_requests);
+        const std::uint64_t host_pages_req =
+            required_pages > 0u ? (required_pages * seqs + 256u) : vram_usable_req;
+        decision.host_pages = static_cast<std::uint32_t>(host_pages_req);
+        decision.vram_sink_tokens =
+            inputs.kv_vram_sink_tokens == state::kDefaultVramSinkTokens
+                ? state::kv_sink_tokens_override()
+                : inputs.kv_vram_sink_tokens;
+        const std::size_t vram_kv_actual =
+            static_cast<std::size_t>(decision.physical_pages) * decision.page_bytes +
+            state::PagedKVPool::sink_overhead_bytes(
+                decision.physical_pages, inputs.page_tokens, inputs.num_attention_layers,
+                inputs.kv_heads, inputs.head_dim, inputs.dtype, inputs.rotg4_format) +
+            state::PagedKVPool::host_epoch_bytes(decision.host_pages);
+        if (vram_kv_actual > decision.kv_budget_bytes) {
+            return Status::insufficient_memory(
+                "tiered VRAM KV + host epoch metadata exceeds arena KV budget",
+                __FILE__, __LINE__);
+        }
+        const std::size_t remaining_free_vram = decision.kv_budget_bytes - vram_kv_actual;
+        state::FarLruPlanInputs lru_in{};
+        lru_in.host_num_pages = decision.host_pages;
+        lru_in.num_layers = inputs.num_attention_layers;
+        lru_in.active_seqs = std::max<std::uint32_t>(1u, inputs.max_concurrent_requests);
+        lru_in.kv_heads = inputs.kv_heads;
+        lru_in.compress_ratio = 4u;
+        lru_in.rotg4_format = inputs.rotg4_format;
+        lru_in.free_vram_bytes = remaining_free_vram;
+        lru_in.config = inputs.kv_l2_cache;
+        decision.far_lru = state::plan_rotg4_far_lru(lru_in);
+        decision.usable_pages =
+            static_cast<std::uint32_t>(vram_usable_req) + decision.host_pages;
+        decision.usable_tokens = decision.usable_pages * inputs.page_tokens;
+        return decision;
+    }
     if (static_cast<std::uint64_t>(fit_usable) < required_pages) {
         return Status::insufficient_memory(
             "the arena budget fits " +
@@ -276,6 +327,25 @@ void print_memory_plan(const MemoryPlanReport& report, const char* scope) {
                  gpu::format_gib(report.available_bytes).c_str(),
                  gpu::format_gib(report.arena_capacity).c_str(),
                  gpu::format_gib(left).c_str());
+    if (report.kv_host_pages > 0u) {
+        std::fprintf(stderr,
+                     "  KV tiered VRAM    %s (%u tokens) + Host L2 %s (%u pages)\n",
+                     gpu::format_gib(report.kv).c_str(), report.kv_vram_tokens,
+                     gpu::format_gib(report.kv_host_bytes).c_str(), report.kv_host_pages);
+        if (report.far_lru_slots_per_layer > 0u) {
+            const double mib =
+                static_cast<double>(report.far_lru_bytes) / (1024.0 * 1024.0);
+            std::fprintf(stderr,
+                         "  kv l2 far-lru     %.2f MiB (%u blks/layer, %u sets x 8-way, mode=%s)\n",
+                         mib, report.far_lru_slots_per_layer, report.far_lru_num_sets,
+                         state::far_lru_mode_name(report.far_lru_mode));
+        } else {
+            std::fprintf(stderr,
+                         "  kv l2 far-lru     off (mode=%s, reason=%s)\n",
+                         state::far_lru_mode_name(report.far_lru_mode),
+                         report.far_lru_reason != nullptr ? report.far_lru_reason : "off");
+        }
+    }
     std::fflush(stderr);
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/core/memory/tensor.h>
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/types.h>
@@ -8,10 +9,18 @@
 #include <shelf/kernels/kv_types.h>
 #include <hip/hip_runtime.h>
 #include <functional>
+#include <memory>
+#include <span>
+#include <utility>
 #include <vector>
 
 namespace shelf {
 namespace state {
+
+inline constexpr uint32_t kDefaultVramSinkTokens = 0xFFFFFFFFu;
+
+uint32_t kv_vram_tokens_override() noexcept;
+uint32_t kv_sink_tokens_override() noexcept;
 
 using ::shelf::kernel::KVCacheDType;
 using ::shelf::kernel::fp8e4m3_storage_t;
@@ -94,11 +103,16 @@ inline constexpr uint32_t kInvalidSinkSlot = 0xFFFFFFFFu;
 struct PagedKVPoolRotG4View {
     uint8_t* k_pool = nullptr;
     uint8_t* v_pool = nullptr;
+    uint8_t* k_host_pool = nullptr;
+    uint8_t* v_host_pool = nullptr;
+    const uint32_t* host_page_epoch = nullptr;
     uint16_t* k_sink_pool = nullptr;
     uint16_t* v_sink_pool = nullptr;
     const uint32_t* page_sink_ids = nullptr;
     uint32_t page_tokens = 0;
     uint32_t num_pages = 0;
+    uint32_t vram_num_pages = 0;
+    uint32_t host_num_pages = 0;
     uint32_t num_attention_layers = 0;
     uint32_t kv_heads = 0;
     uint32_t head_dim = 0;
@@ -115,6 +129,7 @@ struct PagedKVPoolRotG4View {
     uint32_t sink_elems_per_slot = 0;
     uint32_t sink_elems_per_layer = 0;
     RotG4KVCacheFormat format{};
+    RotG4FarLruDeviceView far_lru{};
 };
 
 class PagedKVPool {
@@ -142,7 +157,12 @@ class PagedKVPool {
         uint32_t kv_heads,
         uint32_t head_dim,
         KVCacheDType dtype,
-        RotG4KVCacheFormat rotg4_format = {});
+        RotG4KVCacheFormat rotg4_format = {},
+        uint32_t host_pages = 0u,
+        uint32_t far_lru_slots_per_layer = 0u,
+        uint32_t vram_sink_tokens = kDefaultVramSinkTokens);
+
+    static std::size_t host_epoch_bytes(uint32_t host_pages) noexcept;
 
     static std::size_t page_bytes(
         uint32_t page_tokens,
@@ -181,6 +201,33 @@ class PagedKVPool {
 
     Result<PageId> allocate();
 
+    Result<PageId> allocate_host();
+
+    Status evict_pages_to_host(
+        std::span<const std::pair<PageId, PageId>> pairs,
+        hipStream_t stream);
+
+    Status sync_host_page_epochs(hipStream_t stream);
+
+    bool has_pending_host_epoch_updates() const noexcept {
+        return !pending_host_epoch_pages_.empty();
+    }
+
+    uint32_t host_page_epoch(PageId page) const noexcept {
+        if (page < vram_num_pages_ || page >= num_pages_) return 0u;
+        return host_page_epoch_[page - vram_num_pages_];
+    }
+
+    const uint32_t* d_host_page_epoch() const noexcept {
+        return d_host_page_epoch_.ndim() > 0u ? d_host_page_epoch_.data<uint32_t>() : nullptr;
+    }
+
+    const RotG4FarLruDeviceView& far_lru_view() const noexcept { return far_lru_view_; }
+    bool has_far_lru() const noexcept { return far_lru_view_.num_sets != 0u; }
+    std::size_t far_lru_reserved_bytes() const noexcept { return far_lru_reserved_bytes_; }
+    Result<FarLruStats> read_far_lru_stats(hipStream_t stream = nullptr) const;
+    Status reset_far_lru_stats(hipStream_t stream = nullptr);
+
     Status adopt(PageId page);
 
     Status attach(PageId page);
@@ -218,6 +265,13 @@ class PagedKVPool {
     RotG4KVCacheFormat rotg4_format() const noexcept { return rotg4_format_; }
 
     uint32_t num_pages() const noexcept { return num_pages_; }
+    uint32_t vram_num_pages() const noexcept { return vram_num_pages_; }
+    uint32_t host_num_pages() const noexcept { return host_num_pages_; }
+    uint32_t vram_sink_tokens() const noexcept { return vram_sink_tokens_; }
+    bool is_tiered() const noexcept { return host_num_pages_ != 0u; }
+    uint8_t* k_host_pool_dev() const noexcept { return k_host_dev_; }
+    uint8_t* v_host_pool_dev() const noexcept { return v_host_dev_; }
+    std::size_t host_reserved_bytes() const noexcept { return host_reserved_bytes_; }
     uint32_t page_tokens() const noexcept { return page_tokens_; }
     uint32_t num_attention_layers() const noexcept { return num_attention_layers_; }
     uint32_t kv_heads() const noexcept { return kv_heads_; }
@@ -236,10 +290,21 @@ class PagedKVPool {
 
     bool has_shared_pages() const noexcept { return shared_pages_ != 0; }
     uint32_t sequence_refs(PageId page) const noexcept { return page < seq_refs_.size() ? seq_refs_[page] : 0u; }
+    uint32_t cache_refs(PageId page) const noexcept { return page < cache_refs_.size() ? cache_refs_[page] : 0u; }
+    bool is_evictable_vram(PageId page) const noexcept {
+        return page < vram_num_pages_ && page < seq_refs_.size() &&
+               seq_refs_[page] == 1u && cache_refs_[page] == 0u;
+    }
     uint32_t num_free_pages() const noexcept { return num_pages_ - used_count_; }
 
     uint32_t num_truly_free_pages() const noexcept {
+        return static_cast<uint32_t>(free_list_.size() + host_free_list_.size());
+    }
+    uint32_t num_vram_free_pages() const noexcept {
         return static_cast<uint32_t>(free_list_.size());
+    }
+    uint32_t num_host_free_pages() const noexcept {
+        return static_cast<uint32_t>(host_free_list_.size());
     }
 
     void set_reclaimer(std::function<bool(uint32_t)> reclaimer, const void* owner = nullptr) {
@@ -252,16 +317,46 @@ class PagedKVPool {
     }
 
     std::size_t used_bytes() const noexcept {
-        return reserved_bytes_ - free_bytes();
+        const std::size_t fb = free_bytes();
+        return reserved_bytes_ > fb ? reserved_bytes_ - fb : 0u;
     }
 
     std::size_t free_bytes() const noexcept {
-        return static_cast<std::size_t>(num_free_pages()) * bytes_per_page();
+        const uint32_t free_vram = is_tiered() ? num_vram_free_pages() : num_free_pages();
+        return static_cast<std::size_t>(free_vram) * bytes_per_page();
     }
 
  private:
+    struct HipHostDeleter {
+        void operator()(void* ptr) const noexcept {
+            if (ptr != nullptr) (void)hipHostFree(ptr);
+        }
+    };
+    using HostBufPtr = std::shared_ptr<void>;
+
+    void bump_host_page_epoch(PageId page);
+
     gpu::Tensor k_pool_;
     gpu::Tensor v_pool_;
+    HostBufPtr k_host_buf_;
+    HostBufPtr v_host_buf_;
+    HostBufPtr evict_ring_buf_;
+    uint8_t* k_host_dev_ = nullptr;
+    uint8_t* v_host_dev_ = nullptr;
+    void* evict_ring_dev_ = nullptr;
+    uint32_t evict_ring_cursor_ = 0u;
+    std::size_t host_reserved_bytes_ = 0u;
+    uint32_t vram_num_pages_ = 0u;
+    uint32_t host_num_pages_ = 0u;
+    uint32_t vram_sink_tokens_ = kDefaultVramSinkTokens;
+    std::vector<uint32_t> host_free_list_;
+    std::vector<uint32_t> host_page_epoch_;
+    gpu::Tensor d_host_page_epoch_;
+    std::vector<uint8_t> host_epoch_dirty_;
+    std::vector<uint32_t> pending_host_epoch_pages_;
+    gpu::Tensor far_lru_memory_;
+    RotG4FarLruDeviceView far_lru_view_{};
+    std::size_t far_lru_reserved_bytes_ = 0u;
     gpu::Tensor k_scale_pool_;
     gpu::Tensor v_scale_pool_;
     gpu::Tensor k_sink_pool_;
@@ -347,12 +442,17 @@ inline PagedKVPoolRotG4View make_paged_kv_rotg4_view(const PagedKVPool& pool) {
     PagedKVPoolRotG4View v{};
     v.k_pool = pool.k_pool().data<uint8_t>();
     v.v_pool = pool.v_pool().data<uint8_t>();
+    v.k_host_pool = pool.k_host_pool_dev();
+    v.v_host_pool = pool.v_host_pool_dev();
+    v.host_page_epoch = pool.d_host_page_epoch();
     v.k_sink_pool = pool.k_sink_pool().ndim() > 0 ? pool.k_sink_pool().data<uint16_t>() : nullptr;
     v.v_sink_pool = pool.v_sink_pool().ndim() > 0 ? pool.v_sink_pool().data<uint16_t>() : nullptr;
     v.page_sink_ids =
         pool.d_page_sink_id().ndim() > 0 ? pool.d_page_sink_id().data<uint32_t>() : nullptr;
     v.page_tokens = pool.page_tokens();
     v.num_pages = pool.num_pages();
+    v.vram_num_pages = pool.vram_num_pages();
+    v.host_num_pages = pool.host_num_pages();
     v.num_attention_layers = pool.num_attention_layers();
     v.kv_heads = pool.kv_heads();
     v.head_dim = pool.head_dim();
@@ -363,13 +463,14 @@ inline PagedKVPoolRotG4View make_paged_kv_rotg4_view(const PagedKVPool& pool) {
     v.v_bytes_per_token = v.kv_heads * v.v_slot_bytes;
     v.k_bytes_per_page = v.page_tokens * v.k_bytes_per_token;
     v.v_bytes_per_page = v.page_tokens * v.v_bytes_per_token;
-    v.k_bytes_per_layer = v.num_pages * v.k_bytes_per_page;
-    v.v_bytes_per_layer = v.num_pages * v.v_bytes_per_page;
+    v.k_bytes_per_layer = v.vram_num_pages * v.k_bytes_per_page;
+    v.v_bytes_per_layer = v.vram_num_pages * v.v_bytes_per_page;
     v.sink_slots = pool.sink_slots();
     v.sink_slot_tokens = pool.sink_slot_tokens();
     const uint32_t sink_elems_per_token = v.kv_heads * v.head_dim;
     v.sink_elems_per_slot = v.sink_slot_tokens * sink_elems_per_token;
     v.sink_elems_per_layer = v.sink_slots * v.sink_elems_per_slot;
+    v.far_lru = pool.far_lru_view();
     return v;
 }
 

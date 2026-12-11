@@ -84,4 +84,20 @@ __device__ __forceinline__ void qsa_decode_int8_x4(
     v3 = static_cast<float>(static_cast<int8_t>((packed >> 24u) & 0xFFu));
 }
 
+__device__ __forceinline__ float qsa_load_pooled_elem(
+    const shelf::bf16_t* pooled_layer,
+    const uint16_t* scales_layer,
+    uint32_t block_idx,
+    uint32_t head_dim,
+    uint32_t index_dtype,
+    uint32_t d) {
+    if (index_dtype == kQsaIndexBf16) {
+        return bf16_value(pooled_layer + static_cast<std::uint64_t>(block_idx) * head_dim + d);
+    }
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(pooled_layer) +
+                         static_cast<std::uint64_t>(block_idx) * head_dim;
+    const float q = static_cast<float>(static_cast<int8_t>(src[d]));
+    return q * qsa_load_fp16_scale(scales_layer, block_idx);
+}
+
 }

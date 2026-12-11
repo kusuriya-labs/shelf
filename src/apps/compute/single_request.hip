@@ -317,6 +317,22 @@ void print_common_tail(shelf::engine::ComputeSession& runtime,
     printf("KV_CACHE_DTYPE=%s\n", kv_cache_dtype.c_str());
     printf("KV_POOL_RESERVED_BYTES=%llu\n",
            static_cast<unsigned long long>(usage.kv_reserved_bytes));
+    if (runtime.far_lru_active()) {
+        const auto lru_res = runtime.far_lru_stats();
+        if (lru_res.ok()) {
+            const auto& st = lru_res.value();
+            const double rate = st.total_lookups > 0u
+                ? (100.0 * static_cast<double>(st.hits) / static_cast<double>(st.total_lookups))
+                : 0.0;
+            printf("KV_L2_FAR_LRU_HITS=%llu\n", static_cast<unsigned long long>(st.hits));
+            printf("KV_L2_FAR_LRU_MISSES=%llu\n", static_cast<unsigned long long>(st.misses));
+            printf("KV_L2_FAR_LRU_OVERFLOWS=%llu\n",
+                   static_cast<unsigned long long>(st.overflow_fallbacks));
+            printf("KV_L2_FAR_LRU_LOOKUPS=%llu\n",
+                   static_cast<unsigned long long>(st.total_lookups));
+            printf("KV_L2_FAR_LRU_HIT_RATE=%.2f\n", rate);
+        }
+    }
     print_generated_ids(generated);
     (void)info;
 }
@@ -487,6 +503,22 @@ int run_single_shot(shelf::engine::ComputeSession& runtime,
     printf("KV_CACHE_DTYPE=%s\n", kv_cache_dtype.c_str());
     printf("KV_POOL_RESERVED_BYTES=%llu\n",
            static_cast<unsigned long long>(usage.kv_reserved_bytes));
+    if (runtime.far_lru_active()) {
+        const auto lru_res = runtime.far_lru_stats();
+        if (lru_res.ok()) {
+            const auto& st = lru_res.value();
+            const double rate = st.total_lookups > 0u
+                ? (100.0 * static_cast<double>(st.hits) / static_cast<double>(st.total_lookups))
+                : 0.0;
+            printf("KV_L2_FAR_LRU_HITS=%llu\n", static_cast<unsigned long long>(st.hits));
+            printf("KV_L2_FAR_LRU_MISSES=%llu\n", static_cast<unsigned long long>(st.misses));
+            printf("KV_L2_FAR_LRU_OVERFLOWS=%llu\n",
+                   static_cast<unsigned long long>(st.overflow_fallbacks));
+            printf("KV_L2_FAR_LRU_LOOKUPS=%llu\n",
+                   static_cast<unsigned long long>(st.total_lookups));
+            printf("KV_L2_FAR_LRU_HIT_RATE=%.2f\n", rate);
+        }
+    }
     if (runtime.config().ngram.enabled && runtime.config().ngram.stats) {
         const shelf::runtime::OnlineNgramStats ng = runtime.ngram_stats();
         printf("NGRAM_ROUNDS=%llu\n", static_cast<unsigned long long>(ng.rounds));

@@ -11,7 +11,7 @@ namespace shelf::app {
 
 struct JsonlInput {
     static constexpr size_t drain_limit = 256 * 1024;
-    static constexpr size_t buffer_limit = 8 * 1024 * 1024;
+    static constexpr size_t buffer_limit = 64 * 1024 * 1024;
     int fd;
     std::string buffer;
     size_t begin = 0;

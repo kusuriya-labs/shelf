@@ -36,7 +36,11 @@ void rotg4_split_wmma(
     float* __restrict__ partials,
     uint32_t splits,
     uint32_t q_head_base,
-    uint32_t q_per_kv_total) {
+    uint32_t q_per_kv_total,
+    const uint8_t* __restrict__ k_host_pool,
+    const uint8_t* __restrict__ v_host_pool,
+    uint32_t vram_num_pages,
+    uint32_t host_num_pages) {
     __shared__ union {
         _Float16 q_lds[16][256];
         struct {
@@ -157,10 +161,16 @@ void rotg4_split_wmma(
         }
     }
 
+    const uint32_t vram_pages =
+        vram_num_pages != 0u ? vram_num_pages : args.num_pages;
     const uint64_t vecs_per_layer =
-        static_cast<uint64_t>(args.num_pages) * args.page_tokens * args.kv_heads;
+        static_cast<uint64_t>(vram_pages) * args.page_tokens * args.kv_heads;
     const uint64_t layer_vec_base =
         static_cast<uint64_t>(args.layer) * vecs_per_layer;
+    const uint64_t host_vecs_per_layer =
+        static_cast<uint64_t>(host_num_pages) * args.page_tokens * args.kv_heads;
+    const uint64_t host_layer_vec_base =
+        static_cast<uint64_t>(args.layer) * host_vecs_per_layer;
     const uint64_t sink_elems_tok = static_cast<uint64_t>(args.kv_heads) * 256u;
     const uint64_t sink_elems_slot =
         static_cast<uint64_t>(sink_slot_tokens) * sink_elems_tok;
@@ -238,12 +248,17 @@ void rotg4_split_wmma(
                         v_svec[t] = 1.0f;
                     }
                 } else if (phys < args.num_pages) {
-                    const uint64_t global_vec = layer_vec_base +
-                        ((static_cast<uint64_t>(phys) * args.page_tokens + tok_in_pg) *
+                    const bool is_host =
+                        (k_host_pool != nullptr && v_host_pool != nullptr && phys >= vram_pages);
+                    const uint32_t local_phys = is_host ? (phys - vram_pages) : phys;
+                    const uint64_t global_vec = (is_host ? host_layer_vec_base : layer_vec_base) +
+                        ((static_cast<uint64_t>(local_phys) * args.page_tokens + tok_in_pg) *
                          args.kv_heads) +
                         kv_head;
-                    const uint8_t* k_slot = k_pool + global_vec * kKSlotBytes;
-                    const uint8_t* v_slot = v_pool + global_vec * kVSlotBytes;
+                    const uint8_t* k_slot =
+                        (is_host ? k_host_pool : k_pool) + global_vec * kKSlotBytes;
+                    const uint8_t* v_slot =
+                        (is_host ? v_host_pool : v_pool) + global_vec * kVSlotBytes;
 
                     // K 復号
                     const uint64_t khdr = load_rotg4_hdr(k_slot, kKSlotBytes);
@@ -482,7 +497,11 @@ hipError_t launch_rotg4_split_impl(
     RotG4KVCacheFormat format,
     float* partials,
     uint32_t splits,
-    hipStream_t stream) {
+    hipStream_t stream,
+    const uint8_t* k_host_pool,
+    const uint8_t* v_host_pool,
+    uint32_t vram_num_pages,
+    uint32_t host_num_pages) {
     if (common.rows == 0u) return hipSuccess;
     if (common.head_dim != 256u || common.q_heads == 0u || common.kv_heads == 0u ||
         common.q_heads % common.kv_heads != 0u || common.page_tokens == 0u ||
@@ -502,13 +521,15 @@ hipError_t launch_rotg4_split_impl(
                 <<<static_cast<uint32_t>(grid), kRotG4WmmaThreads, 0u, stream>>>(
                     common, k_pool, v_pool, k_sink_pool, v_sink_pool,
                     page_sink_ids, sink_slots, sink_slot_tokens, format,
-                    partials, splits, q_base, q_per_kv);
+                    partials, splits, q_base, q_per_kv,
+                    k_host_pool, v_host_pool, vram_num_pages, host_num_pages);
         } else {
             rotg4_split_wmma<4u, kQsa>
                 <<<static_cast<uint32_t>(grid), kRotG4WmmaThreads, 0u, stream>>>(
                     common, k_pool, v_pool, k_sink_pool, v_sink_pool,
                     page_sink_ids, sink_slots, sink_slot_tokens, format,
-                    partials, splits, q_base, q_per_kv);
+                    partials, splits, q_base, q_per_kv,
+                    k_host_pool, v_host_pool, vram_num_pages, host_num_pages);
         }
     }
     return hipGetLastError();
@@ -528,10 +549,15 @@ hipError_t launch_attention_paged_rotg4_split(
     RotG4KVCacheFormat format,
     float* partials,
     uint32_t splits,
-    hipStream_t stream) {
+    hipStream_t stream,
+    const uint8_t* k_host_pool,
+    const uint8_t* v_host_pool,
+    uint32_t vram_num_pages,
+    uint32_t host_num_pages) {
     return launch_rotg4_split_impl<false>(
         common, k_pool, v_pool, k_sink_pool, v_sink_pool, page_sink_ids,
-        sink_slots, sink_slot_tokens, format, partials, splits, stream);
+        sink_slots, sink_slot_tokens, format, partials, splits, stream,
+        k_host_pool, v_host_pool, vram_num_pages, host_num_pages);
 }
 
 hipError_t launch_attention_paged_rotg4_qsa_split(
@@ -546,10 +572,15 @@ hipError_t launch_attention_paged_rotg4_qsa_split(
     RotG4KVCacheFormat format,
     float* partials,
     uint32_t splits,
-    hipStream_t stream) {
+    hipStream_t stream,
+    const uint8_t* k_host_pool,
+    const uint8_t* v_host_pool,
+    uint32_t vram_num_pages,
+    uint32_t host_num_pages) {
     return launch_rotg4_split_impl<true>(
         common, k_pool, v_pool, k_sink_pool, v_sink_pool, page_sink_ids,
-        sink_slots, sink_slot_tokens, format, partials, splits, stream);
+        sink_slots, sink_slot_tokens, format, partials, splits, stream,
+        k_host_pool, v_host_pool, vram_num_pages, host_num_pages);
 }
 
 hipError_t launch_attention_paged_rotg4_reduce(

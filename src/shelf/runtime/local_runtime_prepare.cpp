@@ -62,9 +62,12 @@ Result<std::size_t> finalize_local_runtime(
         if (!pools.ok()) return pools;
     }
 
-    Status kv = local.create_kv_pool(prepared.budget.physical_pages, page_tokens,
-                                     num_attention_layers, kv_heads, head_dim, dtype,
-                                     rotg4_format);
+    Status kv = local.create_kv_pool(
+        prepared.budget.physical_pages, page_tokens,
+        num_attention_layers, kv_heads, head_dim, dtype, rotg4_format,
+        prepared.budget.host_pages,
+        prepared.budget.far_lru.enabled ? prepared.budget.far_lru.slots_per_layer : 0u,
+        prepared.budget.vram_sink_tokens);
     if (!kv.ok()) {
         (void)local.shutdown();
         return kv;
@@ -72,6 +75,16 @@ Result<std::size_t> finalize_local_runtime(
 
     MemoryPlanReport report = prepared.report;
     report.kv = local.kv_pool().reserved_bytes();
+    report.kv_vram_tokens =
+        (local.kv_pool().vram_num_pages() > 0u ? local.kv_pool().vram_num_pages() - 1u : 0u) *
+        page_tokens;
+    report.kv_host_bytes = local.kv_pool().host_reserved_bytes();
+    report.kv_host_pages = local.kv_pool().host_num_pages();
+    report.far_lru_bytes = local.kv_pool().far_lru_reserved_bytes();
+    report.far_lru_slots_per_layer = local.kv_pool().far_lru_view().slots_per_layer;
+    report.far_lru_num_sets = local.kv_pool().far_lru_view().num_sets;
+    report.far_lru_mode = prepared.budget.far_lru.mode;
+    report.far_lru_reason = prepared.budget.far_lru.reason;
     local.set_memory_plan(report);
 
     const std::size_t used_before = local.arena().used();

@@ -8,8 +8,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace shelf::app {
@@ -353,8 +355,44 @@ inline bool parse_stdio_post_thinking(
     return true;
 }
 
+inline bool load_cached_prefix_ids_file(const std::string& path,
+                                        std::size_t vocab_size,
+                                        std::vector<int32_t>& out,
+                                        StdioParseError& error) {
+    static std::unordered_map<std::string, std::vector<int32_t>> cache;
+    auto it = cache.find(path);
+    if (it == cache.end()) {
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f.is_open()) {
+            error = {"invalid_argument", "cannot open prefix_ids_file: " + path};
+            return false;
+        }
+        const std::streamsize sz = f.tellg();
+        if (sz <= 0 || (sz % static_cast<std::streamsize>(sizeof(int32_t))) != 0) {
+            error = {"invalid_argument", "invalid prefix_ids_file size: " + path};
+            return false;
+        }
+        std::vector<int32_t> loaded(static_cast<std::size_t>(sz) / sizeof(int32_t));
+        f.seekg(0, std::ios::beg);
+        if (!f.read(reinterpret_cast<char*>(loaded.data()), sz)) {
+            error = {"invalid_argument", "failed reading prefix_ids_file: " + path};
+            return false;
+        }
+        for (int32_t tid : loaded) {
+            if (tid < 0 || (vocab_size > 0 && static_cast<std::size_t>(tid) >= vocab_size)) {
+                error = {"invalid_argument", "prefix_ids_file token_id out of range"};
+                return false;
+            }
+        }
+        it = cache.emplace(path, std::move(loaded)).first;
+    }
+    out.insert(out.end(), it->second.begin(), it->second.end());
+    return true;
+}
+
 inline bool is_allowed_generate_field(const std::string& key, bool mtp_path) {
     if (key == "op" || key == "request_id" || key == "input_ids" ||
+        key == "prefix_ids_file" ||
         key == "max_new_tokens" || key == "temperature" || key == "top_p" ||
         key == "min_p" || key == "presence_penalty" || key == "top_k" || key == "seed" ||
         key == "ignore_eos" || key == "reasoning_budget_tokens" ||
@@ -384,13 +422,25 @@ inline bool parse_stdio_generate_fields(const nlohmann::json& request,
         }
     }
 
+    out.input_ids.clear();
+    const bool has_prefix_file = request.contains("prefix_ids_file");
+    if (has_prefix_file) {
+        if (!request["prefix_ids_file"].is_string() ||
+            request["prefix_ids_file"].get<std::string>().empty()) {
+            error = {"invalid_argument", "prefix_ids_file must be a non-empty string"};
+            return false;
+        }
+        if (!load_cached_prefix_ids_file(request["prefix_ids_file"].get<std::string>(),
+                                         vocab_size, out.input_ids, error)) {
+            return false;
+        }
+    }
     if (!request.contains("input_ids") || !request["input_ids"].is_array() ||
-        request["input_ids"].empty()) {
+        (!has_prefix_file && request["input_ids"].empty())) {
         error = {"invalid_argument", "input_ids must be a non-empty array"};
         return false;
     }
-    out.input_ids.clear();
-    out.input_ids.reserve(request["input_ids"].size());
+    out.input_ids.reserve(out.input_ids.size() + request["input_ids"].size());
     for (const auto& value : request["input_ids"]) {
         int32_t token_id = 0;
         if (!parse_stdio_int32(value, token_id)) {

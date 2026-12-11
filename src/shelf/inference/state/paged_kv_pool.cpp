@@ -1,12 +1,36 @@
 #include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/kernels/fused/kv_append_rotg4.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace shelf {
 namespace state {
+
+uint32_t kv_vram_tokens_override() noexcept {
+    const char* env = std::getenv("SHELF_KV_VRAM_TOKENS");
+    if (env == nullptr || env[0] == '\0') return 0u;
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(env, &end, 10);
+    if (end == env || end == nullptr || *end != '\0') return 0u;
+    return v > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(v);
+}
+
+uint32_t kv_sink_tokens_override() noexcept {
+    const char* env = std::getenv("SHELF_KV_SINK_TOKENS");
+    if (env == nullptr || env[0] == '\0') return kDefaultVramSinkTokens;
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(env, &end, 10);
+    if (end == env || end == nullptr || *end != '\0') return kDefaultVramSinkTokens;
+    return v > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(v);
+}
+
 namespace {
+constexpr uint32_t kEvictRingSlots = 2048u;
+constexpr uint32_t kEvictMaxBatch = 1024u;
 
 inline std::size_t rotg4_sink_elems_per_slot(
     uint32_t page_tokens,
@@ -130,6 +154,11 @@ Result<PagedKVPool> PagedKVPool::create(
                   kv_heads, head_dim, KVCacheDType::BF16);
 }
 
+std::size_t PagedKVPool::host_epoch_bytes(uint32_t host_pages) noexcept {
+    if (host_pages == 0u) return 0u;
+    return 2u * gpu::align_up(static_cast<std::size_t>(host_pages) * sizeof(uint32_t), 256u);
+}
+
 Result<PagedKVPool> PagedKVPool::create(
     gpu::GpuArena& arena,
     uint32_t num_pages,
@@ -138,7 +167,10 @@ Result<PagedKVPool> PagedKVPool::create(
     uint32_t kv_heads,
     uint32_t head_dim,
     KVCacheDType dtype,
-    RotG4KVCacheFormat rotg4_format) {
+    RotG4KVCacheFormat rotg4_format,
+    uint32_t host_pages,
+    uint32_t far_lru_slots_per_layer,
+    uint32_t vram_sink_tokens) {
     if (num_pages == 0) return Status::invalid_argument("num_pages must be > 0", __FILE__, __LINE__);
     if (page_tokens == 0) return Status::invalid_argument("page_tokens must be > 0", __FILE__, __LINE__);
     if (num_attention_layers == 0) return Status::invalid_argument("num_attention_layers must be > 0", __FILE__, __LINE__);
@@ -155,37 +187,60 @@ Result<PagedKVPool> PagedKVPool::create(
         !::shelf::kernel::rotg4_format_valid(rotg4_format)) {
         return Status::invalid_argument("invalid RotG4 KV cache format", __FILE__, __LINE__);
     }
+    if (host_pages != 0u && dtype != KVCacheDType::ROTG4) {
+        return Status::unsupported("host L2 KV offload requires RotG4 KV cache", __FILE__, __LINE__);
+    }
+    if (far_lru_slots_per_layer != 0u) {
+        if (host_pages == 0u || dtype != KVCacheDType::ROTG4) {
+            return Status::invalid_argument("Far-LRU cache requires tiered RotG4 KV pool", __FILE__, __LINE__);
+        }
+        if (far_lru_slots_per_layer < kFarLruWays ||
+            (far_lru_slots_per_layer & (far_lru_slots_per_layer - 1u)) != 0u ||
+            page_tokens < 4u || (page_tokens % 4u) != 0u) {
+            return Status::invalid_argument("invalid Far-LRU cache geometry", __FILE__, __LINE__);
+        }
+    }
+
+    const uint32_t vram_pages = num_pages;
+    const uint32_t total_pages = vram_pages + host_pages;
+    if (total_pages < vram_pages) {
+        return Status::overflow("total KV pages overflow", __FILE__, __LINE__);
+    }
 
     const bool rotg4 = dtype == KVCacheDType::ROTG4;
     const auto k_width = rotg4 ? ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format) : head_dim;
     const auto v_width = rotg4 ? ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format) : head_dim;
     const uint64_t page_heads = static_cast<uint64_t>(page_tokens) * kv_heads;
-    if (page_heads > UINT32_MAX / std::max(k_width, v_width) / num_pages) {
+    if (page_heads > UINT32_MAX / std::max(k_width, v_width) / std::max(vram_pages, host_pages)) {
         return Status::overflow("KV layer stride exceeds device range", __FILE__, __LINE__);
     }
     if ((dtype == KVCacheDType::BF16 && page_heads > UINT32_MAX / sizeof(bf16_t) / head_dim) ||
         (dtype == KVCacheDType::FP8_E4M3 && page_heads > UINT32_MAX / sizeof(float))) {
         return Status::overflow("KV page byte stride exceeds device range", __FILE__, __LINE__);
     }
-    const uint32_t sink_slots = rotg4 ? max_sink_slots(num_pages, page_tokens, rotg4_format) : 0;
+    const uint32_t sink_slots = rotg4 ? max_sink_slots(vram_pages, page_tokens, rotg4_format) : 0;
     const uint32_t sink_tokens = std::min(page_tokens, uint32_t(rotg4_format.sink_tokens));
     if (sink_slots && static_cast<uint64_t>(sink_tokens) * kv_heads >
                           UINT32_MAX / head_dim / sink_slots) {
         return Status::overflow("KV sink stride exceeds device range", __FILE__, __LINE__);
     }
-    const uint64_t layer_heads = page_heads * num_pages;
+    const uint64_t layer_heads = page_heads * vram_pages;
     const uint64_t pair_bytes = rotg4 ? k_width + v_width :
         dtype == KVCacheDType::BF16 ? uint64_t(head_dim) * 2 * sizeof(bf16_t) :
                                      uint64_t(head_dim) * 2 + 2 * sizeof(float);
     const uint64_t sink_layer_bytes = uint64_t(sink_slots) * sink_tokens * kv_heads * head_dim * 4;
     const uint64_t layer_bytes = layer_heads * pair_bytes + sink_layer_bytes;
-    const uint64_t index_bytes = sink_slots ? uint64_t(num_pages) * sizeof(uint32_t) : 0;
+    const uint64_t index_bytes = sink_slots ? uint64_t(vram_pages) * sizeof(uint32_t) : 0;
     if (layer_bytes > (SIZE_MAX - index_bytes) / num_attention_layers) {
         return Status::overflow("KV pool byte count exceeds host range", __FILE__, __LINE__);
     }
 
     PagedKVPool pool;
-    pool.num_pages_ = num_pages;
+    pool.num_pages_ = total_pages;
+    pool.vram_num_pages_ = vram_pages;
+    pool.host_num_pages_ = host_pages;
+    pool.vram_sink_tokens_ =
+        vram_sink_tokens == kDefaultVramSinkTokens ? kv_sink_tokens_override() : vram_sink_tokens;
     pool.page_tokens_ = page_tokens;
     pool.num_attention_layers_ = num_attention_layers;
     pool.kv_heads_ = kv_heads;
@@ -248,15 +303,15 @@ Result<PagedKVPool> PagedKVPool::create(
             pool.v_sink_pool_ = vs_tensor.release();
 
             auto pid_alloc = arena.allocate_aligned(
-                static_cast<std::size_t>(num_pages) * sizeof(uint32_t), 256);
+                static_cast<std::size_t>(total_pages) * sizeof(uint32_t), 256);
             if (!pid_alloc.ok()) return pid_alloc.status();
             auto pid_tensor = gpu::Tensor::create<uint32_t>(
-                pid_alloc.release(), {num_pages}, {1});
+                pid_alloc.release(), {total_pages}, {1});
             if (!pid_tensor.ok()) return pid_tensor.status();
             pool.d_page_sink_id_ = pid_tensor.release();
             const hipError_t init_err = hipMemset(
                 pool.d_page_sink_id_.data<uint32_t>(), 0xFF,
-                static_cast<std::size_t>(num_pages) * sizeof(uint32_t));
+                static_cast<std::size_t>(total_pages) * sizeof(uint32_t));
             if (init_err != hipSuccess) {
                 return Status::hip_error("init RotG4 page_sink_id table",
                                          hipGetErrorString(init_err), __FILE__, __LINE__);
@@ -264,16 +319,161 @@ Result<PagedKVPool> PagedKVPool::create(
 
             pool.sink_slots_ = s_slots;
             pool.sink_slot_tokens_ = s_toks;
-            pool.page_sink_id_.assign(num_pages, kInvalidSinkSlot);
-            pool.device_sink_dirty_.assign(num_pages, 0u);
+            pool.page_sink_id_.assign(total_pages, kInvalidSinkSlot);
+            pool.device_sink_dirty_.assign(total_pages, 0u);
             pool.sink_free_list_.resize(s_slots);
             for (uint32_t i = 0; i < s_slots; ++i) {
                 pool.sink_free_list_[i] = s_slots - 1u - i;
             }
             sink_reserved = 2u * sink_bytes +
-                static_cast<std::size_t>(num_pages) * sizeof(uint32_t);
+                static_cast<std::size_t>(total_pages) * sizeof(uint32_t);
         }
         pool.reserved_bytes_ = k_bytes + v_bytes + sink_reserved;
+        if (host_pages != 0u) {
+            const std::size_t host_slots = static_cast<std::size_t>(num_attention_layers) *
+                                           host_pages * page_tokens * kv_heads;
+            const std::size_t k_host_bytes =
+                host_slots * ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format);
+            const std::size_t v_host_bytes =
+                host_slots * ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format);
+            auto alloc_mapped = [](std::size_t bytes, HostBufPtr& holder, void*& dev_out) -> Status {
+                void* host_ptr = nullptr;
+                hipError_t err = hipHostMalloc(
+                    &host_ptr, bytes,
+                    hipHostMallocMapped | hipHostMallocPortable);
+                if (err != hipSuccess) {
+                    err = hipHostMalloc(&host_ptr, bytes, hipHostMallocMapped);
+                }
+                if (err != hipSuccess || host_ptr == nullptr) {
+                    return Status::hip_error("hipHostMalloc L2 KV pool",
+                                             hipGetErrorString(err), __FILE__, __LINE__);
+                }
+                holder.reset(host_ptr, HipHostDeleter{});
+                err = hipHostGetDevicePointer(&dev_out, host_ptr, 0u);
+                if (err != hipSuccess || dev_out == nullptr) {
+                    holder.reset();
+                    return Status::hip_error("hipHostGetDevicePointer L2 KV pool",
+                                             hipGetErrorString(err), __FILE__, __LINE__);
+                }
+                return Status::make_ok();
+            };
+            void* kd = nullptr;
+            void* vd = nullptr;
+            Status st = alloc_mapped(k_host_bytes, pool.k_host_buf_, kd);
+            if (!st.ok()) return st;
+            st = alloc_mapped(v_host_bytes, pool.v_host_buf_, vd);
+            if (!st.ok()) return st;
+            pool.k_host_dev_ = static_cast<uint8_t*>(kd);
+            pool.v_host_dev_ = static_cast<uint8_t*>(vd);
+            pool.host_reserved_bytes_ = k_host_bytes + v_host_bytes;
+
+            const std::size_t ring_bytes =
+                static_cast<std::size_t>(kEvictRingSlots) * kEvictMaxBatch *
+                sizeof(::shelf::kernel::RotG4EvictPagePair);
+            void* ring_host = nullptr;
+            hipError_t rerr = hipHostMalloc(
+                &ring_host, ring_bytes,
+                hipHostMallocMapped | hipHostMallocCoherent | hipHostMallocPortable);
+            if (rerr != hipSuccess) {
+                rerr = hipHostMalloc(&ring_host, ring_bytes,
+                                     hipHostMallocMapped | hipHostMallocCoherent);
+            }
+            if (rerr != hipSuccess || ring_host == nullptr) {
+                return Status::hip_error("hipHostMalloc evict ring",
+                                         hipGetErrorString(rerr), __FILE__, __LINE__);
+            }
+            pool.evict_ring_buf_.reset(ring_host, HipHostDeleter{});
+            rerr = hipHostGetDevicePointer(&pool.evict_ring_dev_, ring_host, 0u);
+            if (rerr != hipSuccess || pool.evict_ring_dev_ == nullptr) {
+                return Status::hip_error("hipHostGetDevicePointer evict ring",
+                                         hipGetErrorString(rerr), __FILE__, __LINE__);
+            }
+
+            pool.host_page_epoch_.assign(host_pages, 1u);
+            pool.host_epoch_dirty_.assign(host_pages, 0u);
+            const std::size_t epoch_bytes =
+                gpu::align_up(static_cast<std::size_t>(host_pages) * sizeof(uint32_t), 256u);
+            auto epoch_alloc = arena.allocate_aligned(epoch_bytes, 256u);
+            if (!epoch_alloc.ok()) return epoch_alloc.status();
+            auto epoch_tensor = gpu::Tensor::create<uint32_t>(
+                epoch_alloc.release(), {host_pages}, {1});
+            if (!epoch_tensor.ok()) return epoch_tensor.status();
+            pool.d_host_page_epoch_ = epoch_tensor.release();
+            const hipError_t eerr = hipMemcpy(
+                pool.d_host_page_epoch_.data<uint32_t>(),
+                pool.host_page_epoch_.data(),
+                static_cast<std::size_t>(host_pages) * sizeof(uint32_t),
+                hipMemcpyHostToDevice);
+            if (eerr != hipSuccess) {
+                return Status::hip_error("init d_host_page_epoch",
+                                         hipGetErrorString(eerr), __FILE__, __LINE__);
+            }
+            pool.reserved_bytes_ += epoch_bytes;
+
+            if (far_lru_slots_per_layer != 0u) {
+                const uint32_t k_blk_bytes =
+                    4u * kv_heads * ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format);
+                const uint32_t v_blk_bytes =
+                    4u * kv_heads * ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format);
+                const std::size_t total_slots =
+                    static_cast<std::size_t>(num_attention_layers) * far_lru_slots_per_layer;
+                const std::size_t k_cbytes = gpu::align_up(total_slots * k_blk_bytes, kFarLruAlignment);
+                const std::size_t v_cbytes = gpu::align_up(total_slots * v_blk_bytes, kFarLruAlignment);
+                const std::size_t tag_bytes = gpu::align_up(total_slots * sizeof(uint64_t), kFarLruAlignment);
+                const std::size_t tick_bytes = gpu::align_up(total_slots * sizeof(uint32_t), kFarLruAlignment);
+                const std::size_t ltick_bytes =
+                    gpu::align_up(static_cast<std::size_t>(num_attention_layers) * sizeof(uint32_t), kFarLruAlignment);
+                const std::size_t stats_bytes = kFarLruAlignment;
+                const std::size_t slot_map_bytes =
+                    gpu::align_up(static_cast<std::size_t>(kFarLruMaxLookups) * sizeof(int32_t), kFarLruAlignment);
+                const std::size_t ltag_bytes =
+                    gpu::align_up(static_cast<std::size_t>(kFarLruMaxLookups) * sizeof(uint64_t), kFarLruAlignment);
+                const std::size_t lset_bytes =
+                    gpu::align_up(static_cast<std::size_t>(kFarLruMaxLookups) * sizeof(uint16_t), kFarLruAlignment);
+                const std::size_t miss_bytes =
+                    gpu::align_up(static_cast<std::size_t>(far_lru_slots_per_layer) * sizeof(FarLruMissEntry), kFarLruAlignment);
+                const std::size_t mcnt_bytes = kFarLruAlignment;
+                const std::size_t total_lru_bytes =
+                    k_cbytes + v_cbytes + tag_bytes + tick_bytes + ltick_bytes + stats_bytes +
+                    slot_map_bytes + ltag_bytes + lset_bytes + miss_bytes + mcnt_bytes;
+
+                auto lru_alloc = arena.allocate_aligned(total_lru_bytes, kFarLruAlignment);
+                if (!lru_alloc.ok()) return lru_alloc.status();
+                auto lru_tensor = gpu::Tensor::create<uint8_t>(
+                    lru_alloc.release(), {total_lru_bytes}, {1});
+                if (!lru_tensor.ok()) return lru_tensor.status();
+                pool.far_lru_memory_ = lru_tensor.release();
+                pool.far_lru_reserved_bytes_ = total_lru_bytes;
+
+                uint8_t* base = pool.far_lru_memory_.data<uint8_t>();
+                std::size_t off = 0u;
+                RotG4FarLruDeviceView v{};
+                v.k_cache = base + off; off += k_cbytes;
+                v.v_cache = base + off; off += v_cbytes;
+                const std::size_t meta_off = off;
+                v.tags = reinterpret_cast<uint64_t*>(base + off); off += tag_bytes;
+                v.lru_tick = reinterpret_cast<uint32_t*>(base + off); off += tick_bytes;
+                v.layer_tick = reinterpret_cast<uint32_t*>(base + off); off += ltick_bytes;
+                v.stats = reinterpret_cast<uint64_t*>(base + off); off += stats_bytes;
+                v.slot_map = reinterpret_cast<int32_t*>(base + off); off += slot_map_bytes;
+                v.lookup_tag = reinterpret_cast<uint64_t*>(base + off); off += ltag_bytes;
+                v.lookup_set = reinterpret_cast<uint16_t*>(base + off); off += lset_bytes;
+                v.miss_list = reinterpret_cast<FarLruMissEntry*>(base + off); off += miss_bytes;
+                v.miss_count = reinterpret_cast<uint32_t*>(base + off); off += mcnt_bytes;
+                v.slots_per_layer = far_lru_slots_per_layer;
+                v.num_sets = far_lru_slots_per_layer >> 3u;
+                v.num_layers = num_attention_layers;
+                v.k_blk_bytes = k_blk_bytes;
+                v.v_blk_bytes = v_blk_bytes;
+                v.max_misses = far_lru_slots_per_layer;
+                const hipError_t zerr = hipMemset(base + meta_off, 0, total_lru_bytes - meta_off);
+                if (zerr != hipSuccess) {
+                    return Status::hip_error("init Far-LRU metadata",
+                                             hipGetErrorString(zerr), __FILE__, __LINE__);
+                }
+                pool.far_lru_view_ = v;
+            }
+        }
     } else if (dtype == KVCacheDType::FP8_E4M3) {
         auto k_alloc = arena.allocate_aligned(pool_elems * sizeof(fp8e4m3_storage_t), 256);
         if (!k_alloc.ok()) return k_alloc.status();
@@ -318,33 +518,52 @@ Result<PagedKVPool> PagedKVPool::create(
         pool.reserved_bytes_ = 2 * pool_elems * sizeof(bf16_t);
     }
 
-    pool.in_use_.assign(num_pages, false);
-    pool.free_list_.resize(num_pages);
-    pool.seq_refs_.assign(num_pages, 0);
-    pool.cache_refs_.assign(num_pages, 0);
-    pool.page_state_.assign(num_pages, kPageFree);
-    pool.free_pos_.assign(num_pages, 0);
-    pool.cached_pos_.assign(num_pages, 0);
-    for (uint32_t i = 0; i < num_pages; ++i) {
+    pool.in_use_.assign(total_pages, false);
+    pool.free_list_.resize(vram_pages);
+    pool.host_free_list_.resize(host_pages);
+    pool.seq_refs_.assign(total_pages, 0);
+    pool.cache_refs_.assign(total_pages, 0);
+    pool.page_state_.assign(total_pages, kPageFree);
+    pool.free_pos_.assign(total_pages, 0);
+    pool.cached_pos_.assign(total_pages, 0);
+    for (uint32_t i = 0; i < vram_pages; ++i) {
         pool.free_list_[i] = i;
         pool.free_pos_[i] = i;
+    }
+    for (uint32_t i = 0; i < host_pages; ++i) {
+        const PageId pid = vram_pages + i;
+        pool.host_free_list_[i] = pid;
+        pool.free_pos_[pid] = i;
     }
 
     return Result<PagedKVPool>(std::move(pool));
 }
 
+void PagedKVPool::bump_host_page_epoch(PageId page) {
+    if (page < vram_num_pages_ || page >= num_pages_) return;
+    const uint32_t local = page - vram_num_pages_;
+    uint32_t ep = host_page_epoch_[local] + 1u;
+    if (ep == 0u) ep = 1u;
+    host_page_epoch_[local] = ep;
+    if (host_epoch_dirty_[local] == 0u) {
+        host_epoch_dirty_[local] = 1u;
+        pending_host_epoch_pages_.push_back(local);
+    }
+}
+
 void PagedKVPool::free_remove(PageId page) {
+    auto& list = (page < vram_num_pages_) ? free_list_ : host_free_list_;
     const uint32_t pos = free_pos_[page];
-    if (pos >= free_list_.size() || free_list_[pos] != page) {
+    if (pos >= list.size() || list[pos] != page) {
         std::fprintf(stderr,
                      "KV_POOL free_remove inconsistent page=%u pos=%u size=%zu\n",
-                     page, pos, free_list_.size());
+                     page, pos, list.size());
         return;
     }
-    const PageId last = free_list_.back();
-    free_list_[pos] = last;
+    const PageId last = list.back();
+    list[pos] = last;
     free_pos_[last] = pos;
-    free_list_.pop_back();
+    list.pop_back();
     free_pos_[page] = kInvalidPageId;
 }
 
@@ -364,22 +583,168 @@ void PagedKVPool::cached_remove(PageId page) {
 }
 
 Result<PageId> PagedKVPool::allocate() {
-    if (free_list_.empty() && reclaimer_) {
+    if (free_list_.empty() && host_free_list_.empty() && reclaimer_) {
         (void)reclaimer_(1u);
     }
-    if (free_list_.empty()) {
+    auto& list = !free_list_.empty() ? free_list_ : host_free_list_;
+    if (list.empty()) {
         return Status::insufficient_memory("KV page pool exhausted", __FILE__, __LINE__);
     }
 
-    PageId page = free_list_.back();
-    free_list_.pop_back();
+    PageId page = list.back();
+    list.pop_back();
     free_pos_[page] = kInvalidPageId;
     page_state_[page] = kPageSeq;
     seq_refs_[page] = 1u;
     in_use_[page] = true;
     ++used_count_;
+    if (page >= vram_num_pages_) {
+        bump_host_page_epoch(page);
+    }
 
     return page;
+}
+
+Result<PageId> PagedKVPool::allocate_host() {
+    if (host_free_list_.empty() && reclaimer_) {
+        (void)reclaimer_(1u);
+    }
+    if (host_free_list_.empty()) {
+        return Status::insufficient_memory("KV host L2 pool exhausted", __FILE__, __LINE__);
+    }
+    PageId page = host_free_list_.back();
+    host_free_list_.pop_back();
+    free_pos_[page] = kInvalidPageId;
+    page_state_[page] = kPageSeq;
+    seq_refs_[page] = 1u;
+    in_use_[page] = true;
+    ++used_count_;
+    bump_host_page_epoch(page);
+    return page;
+}
+
+Status PagedKVPool::sync_host_page_epochs(hipStream_t stream) {
+    if (pending_host_epoch_pages_.empty()) return Status::make_ok();
+    if (!is_tiered() || d_host_page_epoch_.ndim() == 0u ||
+        evict_ring_buf_ == nullptr || evict_ring_dev_ == nullptr) {
+        for (const uint32_t local : pending_host_epoch_pages_) {
+            if (local < host_epoch_dirty_.size()) host_epoch_dirty_[local] = 0u;
+        }
+        pending_host_epoch_pages_.clear();
+        return Status::make_ok();
+    }
+    std::size_t off = 0u;
+    while (off < pending_host_epoch_pages_.size()) {
+        const uint32_t chunk = static_cast<uint32_t>(
+            std::min<std::size_t>(kEvictMaxBatch, pending_host_epoch_pages_.size() - off));
+        const uint32_t slot = evict_ring_cursor_++ % kEvictRingSlots;
+        auto* host_slot =
+            static_cast<::shelf::kernel::RotG4HostEpochUpdate*>(evict_ring_buf_.get()) +
+            static_cast<std::size_t>(slot) * kEvictMaxBatch;
+        const auto* dev_slot =
+            static_cast<const ::shelf::kernel::RotG4HostEpochUpdate*>(evict_ring_dev_) +
+            static_cast<std::size_t>(slot) * kEvictMaxBatch;
+        for (uint32_t i = 0u; i < chunk; ++i) {
+            const uint32_t local = pending_host_epoch_pages_[off + i];
+            host_epoch_dirty_[local] = 0u;
+            host_slot[i].host_local_page = local;
+            host_slot[i].epoch = host_page_epoch_[local];
+        }
+        const hipError_t err = ::shelf::kernel::launch_rotg4_update_host_epochs(
+            d_host_page_epoch_.data<uint32_t>(), host_num_pages_, dev_slot, chunk, stream);
+        if (err != hipSuccess) {
+            for (std::size_t j = off + chunk; j < pending_host_epoch_pages_.size(); ++j) {
+                host_epoch_dirty_[pending_host_epoch_pages_[j]] = 0u;
+            }
+            pending_host_epoch_pages_.clear();
+            return Status::hip_error("launch_rotg4_update_host_epochs",
+                                     hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        off += chunk;
+    }
+    pending_host_epoch_pages_.clear();
+    return Status::make_ok();
+}
+
+Status PagedKVPool::evict_pages_to_host(
+    std::span<const std::pair<PageId, PageId>> pairs,
+    hipStream_t stream) {
+    if (pairs.empty()) return Status::make_ok();
+    if (!is_tiered() || k_host_dev_ == nullptr || v_host_dev_ == nullptr ||
+        evict_ring_buf_ == nullptr || evict_ring_dev_ == nullptr) {
+        return Status::invalid_state("evict_pages_to_host requires tiered RotG4 KV pool",
+                                     __FILE__, __LINE__);
+    }
+    std::size_t off = 0u;
+    while (off < pairs.size()) {
+        const uint32_t chunk = static_cast<uint32_t>(
+            std::min<std::size_t>(kEvictMaxBatch, pairs.size() - off));
+        const uint32_t slot = evict_ring_cursor_++ % kEvictRingSlots;
+        auto* host_slot = static_cast<::shelf::kernel::RotG4EvictPagePair*>(evict_ring_buf_.get()) +
+                          static_cast<std::size_t>(slot) * kEvictMaxBatch;
+        const auto* dev_slot =
+            static_cast<const ::shelf::kernel::RotG4EvictPagePair*>(evict_ring_dev_) +
+            static_cast<std::size_t>(slot) * kEvictMaxBatch;
+        for (uint32_t i = 0u; i < chunk; ++i) {
+            const PageId vram_pg = pairs[off + i].first;
+            const PageId host_pg = pairs[off + i].second;
+            if (vram_pg >= vram_num_pages_ || host_pg < vram_num_pages_ || host_pg >= num_pages_) {
+                return Status::out_of_range("evict_pages_to_host page id out of range",
+                                            __FILE__, __LINE__);
+            }
+            host_slot[i].src_vram_page = vram_pg;
+            host_slot[i].dst_host_local_page = host_pg - vram_num_pages_;
+            bump_host_page_epoch(host_pg);
+        }
+        const hipError_t err = ::shelf::kernel::launch_rotg4_evict_pages_to_host(
+            k_pool_.data<uint8_t>(), v_pool_.data<uint8_t>(),
+            k_host_dev_, v_host_dev_,
+            vram_num_pages_, host_num_pages_,
+            num_attention_layers_, page_tokens_, kv_heads_, rotg4_format_,
+            dev_slot, chunk, stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("launch_rotg4_evict_pages_to_host",
+                                     hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        off += chunk;
+    }
+    return sync_host_page_epochs(stream);
+}
+
+Result<FarLruStats> PagedKVPool::read_far_lru_stats(hipStream_t stream) const {
+    FarLruStats out{};
+    if (far_lru_view_.stats == nullptr || far_lru_view_.num_sets == 0u) {
+        return out;
+    }
+    uint64_t raw[4]{};
+    hipError_t err = hipSuccess;
+    if (stream != nullptr) {
+        err = hipMemcpyAsync(raw, far_lru_view_.stats, sizeof(raw), hipMemcpyDeviceToHost, stream);
+        if (err == hipSuccess) err = hipStreamSynchronize(stream);
+    } else {
+        err = hipMemcpy(raw, far_lru_view_.stats, sizeof(raw), hipMemcpyDeviceToHost);
+    }
+    if (err != hipSuccess) {
+        return Status::hip_error("read_far_lru_stats", hipGetErrorString(err), __FILE__, __LINE__);
+    }
+    out.hits = raw[0];
+    out.misses = raw[1];
+    out.overflow_fallbacks = raw[2];
+    out.total_lookups = raw[3];
+    return out;
+}
+
+Status PagedKVPool::reset_far_lru_stats(hipStream_t stream) {
+    if (far_lru_view_.stats == nullptr || far_lru_view_.num_sets == 0u) {
+        return Status::make_ok();
+    }
+    const hipError_t err = stream != nullptr
+        ? hipMemsetAsync(far_lru_view_.stats, 0, 4u * sizeof(uint64_t), stream)
+        : hipMemset(far_lru_view_.stats, 0, 4u * sizeof(uint64_t));
+    if (err != hipSuccess) {
+        return Status::hip_error("reset_far_lru_stats", hipGetErrorString(err), __FILE__, __LINE__);
+    }
+    return Status::make_ok();
 }
 
 Status PagedKVPool::adopt(PageId page) {
@@ -394,6 +759,9 @@ Status PagedKVPool::adopt(PageId page) {
     seq_refs_[page] = 1u;
     in_use_[page] = true;
     ++used_count_;
+    if (page >= vram_num_pages_) {
+        bump_host_page_epoch(page);
+    }
     return Status::make_ok();
 }
 
@@ -444,8 +812,12 @@ Status PagedKVPool::release_cache(PageId page) {
         cached_remove(page);
         --cached_count_;
         page_state_[page] = kPageFree;
-        free_pos_[page] = static_cast<uint32_t>(free_list_.size());
-        free_list_.push_back(page);
+        auto& list = (page < vram_num_pages_) ? free_list_ : host_free_list_;
+        free_pos_[page] = static_cast<uint32_t>(list.size());
+        list.push_back(page);
+        if (page >= vram_num_pages_) {
+            bump_host_page_epoch(page);
+        }
         release_sink_page(page);
     }
     return Status::make_ok();
@@ -471,8 +843,12 @@ Status PagedKVPool::release(PageId page) {
         ++cached_count_;
     } else {
         page_state_[page] = kPageFree;
-        free_pos_[page] = static_cast<uint32_t>(free_list_.size());
-        free_list_.push_back(page);
+        auto& list = (page < vram_num_pages_) ? free_list_ : host_free_list_;
+        free_pos_[page] = static_cast<uint32_t>(list.size());
+        list.push_back(page);
+        if (page >= vram_num_pages_) {
+            bump_host_page_epoch(page);
+        }
         release_sink_page(page);
     }
     return Status::make_ok();
@@ -511,7 +887,8 @@ Status PagedKVPool::clear_sink_device_if_dirty(PageId page, hipStream_t stream) 
 
 Status PagedKVPool::ensure_sink_page(PageId page, hipStream_t stream) {
     if (dtype_ != KVCacheDType::ROTG4 || sink_slots_ == 0u ||
-        page >= num_pages_ || d_page_sink_id_.ndim() == 0u) {
+        page >= num_pages_ || d_page_sink_id_.ndim() == 0u ||
+        page >= page_sink_id_.size()) {
         return Status::make_ok();
     }
     if (page_sink_id_[page] != kInvalidSinkSlot) {
@@ -576,13 +953,13 @@ Status PagedKVPool::release_many(const std::vector<PageId>& pages) {
 
 gpu::Tensor PagedKVPool::k_view(uint32_t layer, PageId page) const {
     if (layer >= num_attention_layers_) return gpu::Tensor{};
-    if (page >= num_pages_) return gpu::Tensor{};
+    if (page >= vram_num_pages_) return gpu::Tensor{};
 
     std::size_t elems_per_page = dtype_ == KVCacheDType::ROTG4
         ? static_cast<std::size_t>(page_tokens_) * kv_heads_ *
               ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format_)
         : static_cast<std::size_t>(page_tokens_) * kv_heads_ * head_dim_;
-    std::size_t elems_per_layer = static_cast<std::size_t>(num_pages_) * elems_per_page;
+    std::size_t elems_per_layer = static_cast<std::size_t>(vram_num_pages_) * elems_per_page;
 
     std::size_t layer_offset = static_cast<std::size_t>(layer) * elems_per_layer;
     std::size_t page_offset = layer_offset + static_cast<std::size_t>(page) * elems_per_page;
@@ -601,13 +978,13 @@ gpu::Tensor PagedKVPool::k_view(uint32_t layer, PageId page) const {
 
 gpu::Tensor PagedKVPool::v_view(uint32_t layer, PageId page) const {
     if (layer >= num_attention_layers_) return gpu::Tensor{};
-    if (page >= num_pages_) return gpu::Tensor{};
+    if (page >= vram_num_pages_) return gpu::Tensor{};
 
     std::size_t elems_per_page = dtype_ == KVCacheDType::ROTG4
         ? static_cast<std::size_t>(page_tokens_) * kv_heads_ *
               ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format_)
         : static_cast<std::size_t>(page_tokens_) * kv_heads_ * head_dim_;
-    std::size_t elems_per_layer = static_cast<std::size_t>(num_pages_) * elems_per_page;
+    std::size_t elems_per_layer = static_cast<std::size_t>(vram_num_pages_) * elems_per_page;
 
     std::size_t layer_offset = static_cast<std::size_t>(layer) * elems_per_layer;
     std::size_t page_offset = layer_offset + static_cast<std::size_t>(page) * elems_per_page;
@@ -681,23 +1058,41 @@ Status PagedKVPool::copy_page_from(
     }
 
     for (uint32_t layer = 0; layer < num_attention_layers_; ++layer) {
-        const gpu::Tensor src_k = src.k_view(layer, src_page);
-        const gpu::Tensor src_v = src.v_view(layer, src_page);
-        const gpu::Tensor dst_k = k_view(layer, dst_page);
-        const gpu::Tensor dst_v = v_view(layer, dst_page);
-        if (src_k.ndim() == 0 || src_v.ndim() == 0 || dst_k.ndim() == 0 || dst_v.ndim() == 0) {
-            return Status::invalid_state("KV page copy view unavailable", __FILE__, __LINE__);
-        }
-
         if (dtype_ == KVCacheDType::ROTG4) {
+            const bool src_host = src_page >= src.vram_num_pages_;
+            const bool dst_host = dst_page >= vram_num_pages_;
+            const uint8_t* src_k_ptr = src_host
+                ? (src.k_host_dev_ +
+                   (static_cast<std::size_t>(layer) * src.host_num_pages_ +
+                    (src_page - src.vram_num_pages_)) * rotg4_k_bytes)
+                : src.k_view(layer, src_page).data<uint8_t>();
+            const uint8_t* src_v_ptr = src_host
+                ? (src.v_host_dev_ +
+                   (static_cast<std::size_t>(layer) * src.host_num_pages_ +
+                    (src_page - src.vram_num_pages_)) * rotg4_v_bytes)
+                : src.v_view(layer, src_page).data<uint8_t>();
+            uint8_t* dst_k_ptr = dst_host
+                ? (k_host_dev_ +
+                   (static_cast<std::size_t>(layer) * host_num_pages_ +
+                    (dst_page - vram_num_pages_)) * rotg4_k_bytes)
+                : k_view(layer, dst_page).data<uint8_t>();
+            uint8_t* dst_v_ptr = dst_host
+                ? (v_host_dev_ +
+                   (static_cast<std::size_t>(layer) * host_num_pages_ +
+                    (dst_page - vram_num_pages_)) * rotg4_v_bytes)
+                : v_view(layer, dst_page).data<uint8_t>();
+            if (src_k_ptr == nullptr || src_v_ptr == nullptr ||
+                dst_k_ptr == nullptr || dst_v_ptr == nullptr) {
+                return Status::invalid_state("KV page copy pointer unavailable", __FILE__, __LINE__);
+            }
             hipError_t err = hipMemcpyAsync(
-                dst_k.data<uint8_t>(), src_k.data<uint8_t>(), rotg4_k_bytes,
+                dst_k_ptr, src_k_ptr, rotg4_k_bytes,
                 hipMemcpyDeviceToDevice, stream);
             if (err != hipSuccess) {
                 return Status::hip_error("copy_page_from RotG4 K", hipGetErrorString(err), __FILE__, __LINE__);
             }
             err = hipMemcpyAsync(
-                dst_v.data<uint8_t>(), src_v.data<uint8_t>(), rotg4_v_bytes,
+                dst_v_ptr, src_v_ptr, rotg4_v_bytes,
                 hipMemcpyDeviceToDevice, stream);
             if (err != hipSuccess) {
                 return Status::hip_error("copy_page_from RotG4 V", hipGetErrorString(err), __FILE__, __LINE__);
@@ -734,7 +1129,16 @@ Status PagedKVPool::copy_page_from(
                                              hipGetErrorString(err), __FILE__, __LINE__);
                 }
             }
-        } else if (dtype_ == KVCacheDType::FP8_E4M3) {
+            continue;
+        }
+        const gpu::Tensor src_k = src.k_view(layer, src_page);
+        const gpu::Tensor src_v = src.v_view(layer, src_page);
+        const gpu::Tensor dst_k = k_view(layer, dst_page);
+        const gpu::Tensor dst_v = v_view(layer, dst_page);
+        if (src_k.ndim() == 0 || src_v.ndim() == 0 || dst_k.ndim() == 0 || dst_v.ndim() == 0) {
+            return Status::invalid_state("KV page copy view unavailable", __FILE__, __LINE__);
+        }
+        if (dtype_ == KVCacheDType::FP8_E4M3) {
             hipError_t err = hipMemcpyAsync(
                 dst_k.data<fp8e4m3_storage_t>(), src_k.data<fp8e4m3_storage_t>(),
                 kv_bytes, hipMemcpyDeviceToDevice, stream);
@@ -780,6 +1184,12 @@ Status PagedKVPool::copy_page_from(
                 return Status::hip_error("copy_page_from V", hipGetErrorString(err), __FILE__, __LINE__);
             }
         }
+    }
+
+    if (dst_page >= vram_num_pages_) {
+        bump_host_page_epoch(dst_page);
+        Status est = sync_host_page_epochs(stream);
+        if (!est.ok()) return est;
     }
 
     return Status::make_ok();

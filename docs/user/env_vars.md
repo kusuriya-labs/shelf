@@ -39,6 +39,13 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_INKLING2_SPEC` | `0` | Inkling `bench` (`tg --mode greedy`) | `1` で同梱 DSpark ドラフタによる 8 行 verify 投機デコードを実行する（`SHELF_INKLING2_FEATURES=device` 必須・BF16 語彙射影ターゲットのみ対応） |
 | `SHELF_INKLING2_TRACE_FILE` | 未設定 | Inkling `bench` (`tg --mode greedy`) | `SHELF_INKLING2_FEATURES=1` 時に特徴量軌跡（`PSFEAT01`）を書き出すファイルパス |
 | `SHELF_KV_POOL_PAGES` | 未設定（自動計算） | compute | 物理 KV pool のページ数を明示指定する（PP 等で全 stage のページ数を揃える用途） |
+| `SHELF_KV_VRAM_TOKENS` | `0` | compute / server / runtime | `--kv-vram-tokens` 未指定時の RotG4 VRAM 常駐 KV トークン上限（0 で Full-VRAM、正値で超過分を Pinned Mapped Host RAM へ無損失退避） |
+| `SHELF_KV_SINK_TOKENS` | `512` | compute / server / runtime | `--kv-vram-sink-tokens` 未指定時に VRAM へ固定保護する先頭 Sink トークン数 |
+| `SHELF_KV_L2_CACHE_MB` | `auto` | compute / server / runtime | `--kv-l2-cache-mb` 未指定時の遠方 VRAM 8-way LRU キャッシュ上限（`auto` \| `0` \| `N` MiB） |
+| `SHELF_QSA_TWO_STAGE` | `auto` | Qwen4 compute / server / bench / runtime | 2 段階層 Coarse-to-Fine QSA Indexer の制御（既定 `auto` は `147,456` ブロック以上≒576Ki 超で自動有効、`1` で 8,192 ブロック以上から強制有効、`0` で 1 段階走査へ固定） |
+| `SHELF_QSA_COARSE_TOPM` | `256` | Qwen4 compute / server / bench / runtime | 2 段階層 QSA の第 1 段階（64 トークン粗スーパーブロック）で選択する上位件数 |
+| `SHELF_QSA_COARSE_LAMBDA_ROPE` | `0.5` | Qwen4 compute / server / bench / runtime | 2 段階層 QSA の RoPE 次元に対する粗スコア係数 $\lambda_{\text{rope}}$ |
+| `SHELF_QSA_COARSE_LAMBDA_NOPE` | `1.0` | Qwen4 compute / server / bench / runtime | 2 段階層 QSA の NoPE 次元に対する粗スコア係数 $\lambda_{\text{nope}}$ |
 | `SHELF_HC_KEEP_FP16` | `0` | Qwen4・Qwen3.8-Flash-Next compute / server / bench | `1` で本体の HyperConnection に従来のロード形式と演算を使う。未量子化の行列は BF16 のまま保持し、事前量子化済みの行列は BF16 活性化で計算する |
 | `SHELF_QSA_INDEX_DTYPE` | `int8` | Qwen4・Qwen3.8-Flash-Next compute / server / bench / runtime | QSA Indexer Key の格納形式を選ぶ。既定（未設定・`int8`）はブロック単位 FP16 スケール付き対称 INT8、`bf16` は非量子化 BF16（比較・切り分け用）。`int8`・`bf16` 以外の値は起動エラーになる |
 | `SHELF_LM_HEAD_INT8` | `1` | compute / bench / runtime | `1` で BF16 の `lm_head` をロード時に INT8 W32 へ量子化する（`--lm-head-int8` と同等） |

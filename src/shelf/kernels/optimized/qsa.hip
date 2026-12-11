@@ -7,8 +7,41 @@
 #include <cmath>
 #include <cstdint>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 
 namespace shelf::kernel {
+
+QsaTwoStageConfig qsa_two_stage_config() noexcept {
+    QsaTwoStageConfig c{};
+    const char* en = std::getenv("SHELF_QSA_TWO_STAGE");
+    if (en != nullptr && en[0] != '\0') {
+        if (std::strcmp(en, "0") == 0) {
+            c.enabled = false;
+        } else if (std::strcmp(en, "auto") != 0) {
+            c.enabled = true;
+            c.min_blocks = 8192u;
+        }
+    }
+    if (const char* tm = std::getenv("SHELF_QSA_COARSE_TOPM"); tm != nullptr && tm[0] != '\0') {
+        const unsigned long v = std::strtoul(tm, nullptr, 10);
+        if (v >= 32ul && v <= kQsaCoarseMaxTopM) c.coarse_top_m = static_cast<uint32_t>(v);
+    }
+    if (const char* mb = std::getenv("SHELF_QSA_TWO_STAGE_MIN_BLOCKS"); mb != nullptr && mb[0] != '\0') {
+        const unsigned long v = std::strtoul(mb, nullptr, 10);
+        if (v >= 512ul) c.min_blocks = static_cast<uint32_t>(v);
+    }
+    if (const char* lr = std::getenv("SHELF_QSA_COARSE_LAMBDA_ROPE"); lr != nullptr && lr[0] != '\0') {
+        const float v = std::strtof(lr, nullptr);
+        if (std::isfinite(v) && v >= 0.0f && v <= 1.0f) c.lambda_rope = v;
+    }
+    if (const char* ln = std::getenv("SHELF_QSA_COARSE_LAMBDA_NOPE"); ln != nullptr && ln[0] != '\0') {
+        const float v = std::strtof(ln, nullptr);
+        if (std::isfinite(v) && v >= 0.0f && v <= 1.0f) c.lambda_nope = v;
+    }
+    return c;
+}
+
 namespace {
 
 constexpr uint32_t kThreads = kQsaThreads;
@@ -1465,6 +1498,470 @@ __global__ __launch_bounds__(kQsaHeadDim) void qsa_rope_kernel(QsaRopeArgs args)
     }
 }
 
+__global__ __launch_bounds__(kQsaHeadDim) void qsa_coarse_rebuild_kernel(
+    QsaCoarseRebuildArgs args) {
+    const uint32_t cg = blockIdx.x;
+    const uint32_t state_idx = blockIdx.y;
+    const uint32_t d = threadIdx.x;
+    if (cg >= args.coarse_blocks || cg >= args.max_coarse_blocks ||
+        state_idx >= args.num_qsa_states) {
+        return;
+    }
+    const uint64_t pooled_elem_off =
+        static_cast<uint64_t>(args.slot) * args.pooled_slot_stride +
+        static_cast<uint64_t>(state_idx) * args.pooled_layer_stride;
+    const bf16_t* pooled = args.index_dtype == kQsaIndexBf16
+        ? (args.pooled_base + pooled_elem_off)
+        : reinterpret_cast<const bf16_t*>(
+              reinterpret_cast<const uint8_t*>(args.pooled_base) + pooled_elem_off);
+    const uint16_t* scales = args.pooled_scales_base != nullptr
+        ? (args.pooled_scales_base +
+           static_cast<uint64_t>(args.slot) * args.pooled_scale_slot_stride +
+           static_cast<uint64_t>(state_idx) * args.pooled_scale_layer_stride)
+        : nullptr;
+    bf16_t* coarse = args.coarse_base +
+        static_cast<uint64_t>(args.slot) * args.coarse_slot_stride +
+        static_cast<uint64_t>(state_idx) * args.coarse_layer_stride;
+    const uint32_t b0 = cg << 4u;
+    if (b0 + 16u > args.max_blocks) return;
+    float kmax = qsa_load_pooled_elem(pooled, scales, b0, args.head_dim, args.index_dtype, d);
+    float kmin = kmax;
+#pragma unroll
+    for (uint32_t bi = 1u; bi < 16u; ++bi) {
+        const float kv =
+            qsa_load_pooled_elem(pooled, scales, b0 + bi, args.head_dim, args.index_dtype, d);
+        kmax = fmaxf(kmax, kv);
+        kmin = fminf(kmin, kv);
+    }
+    bf16_t* cdst = coarse + static_cast<uint64_t>(cg) * 2u * args.head_dim;
+    cdst[d] = bf16_from(kmax);
+    cdst[args.head_dim + d] = bf16_from(kmin);
+}
+
+__device__ __forceinline__ void qsa_coarse_score_cta_body(
+    const bf16_t* q_rows, uint32_t q_row_stride,
+    const bf16_t* coarse,
+    float* score_rows, uint32_t score_row_stride,
+    uint32_t coarse_begin, uint32_t coarse_group, uint32_t coarse_here,
+    uint32_t valid_rows, float scale, float lambda_rope, float lambda_nope) {
+    const uint32_t t = threadIdx.x;
+    const uint32_t lane = t & 31u;
+    const uint32_t mt = t >> 5u;
+    if (mt * 4u >= valid_rows) return;
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    const uint32_t hi = lane >> 4u;
+    const uint32_t lo = lane & 15u;
+
+    const uint32_t r_lane = mt * 4u + (lo >> 2u);
+    const uint32_t h_lane = lo & 3u;
+    const bool q_valid = r_lane < valid_rows;
+    const bf16_t* q_ptr = q_valid
+        ? (q_rows + static_cast<uint64_t>(r_lane) * q_row_stride +
+           static_cast<uint64_t>(h_lane) * kQsaHeadDim + 4u * hi)
+        : nullptr;
+
+    qsa_wbf8_t qfrag_max[8];
+    qsa_wbf8_t qfrag_min[8];
+#pragma unroll
+    for (uint32_t ks = 0u; ks < 8u; ++ks) {
+        if (q_valid) {
+            const float lam = ks < 4u ? lambda_rope : lambda_nope;
+            const float alpha = 0.5f * (1.0f + lam);
+            const float beta = 0.5f * (1.0f - lam);
+            const bf16_t* p = q_ptr + ks * 16u;
+            qsa_wbf8_t fm{};
+            qsa_wbf8_t fn{};
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const float v0 = bf16_value(p + j);
+                const float v1 = bf16_value(p + 8u + j);
+                const float hi0 = v0 >= 0.0f ? (alpha * v0) : (beta * v0);
+                const float lo0 = v0 >= 0.0f ? (beta * v0) : (alpha * v0);
+                const float hi1 = v1 >= 0.0f ? (alpha * v1) : (beta * v1);
+                const float lo1 = v1 >= 0.0f ? (beta * v1) : (alpha * v1);
+                fm[j] = static_cast<short>(bf16_from(hi0).data);
+                fn[j] = static_cast<short>(bf16_from(lo0).data);
+                fm[4u + j] = static_cast<short>(bf16_from(hi1).data);
+                fn[4u + j] = static_cast<short>(bf16_from(lo1).data);
+            }
+            qfrag_max[ks] = fm;
+            qfrag_min[ks] = fn;
+        } else {
+            qfrag_max[ks] = qsa_wbf8_t{};
+            qfrag_min[ks] = qsa_wbf8_t{};
+        }
+    }
+
+    const uint32_t ra = mt * 4u + 2u * hi;
+    const bool ra_valid = ra < valid_rows;
+    const bool rb_valid = ra + 1u < valid_rows;
+    float* dst_a = ra_valid
+        ? (score_rows + static_cast<uint64_t>(ra) * score_row_stride + coarse_group)
+        : nullptr;
+    float* dst_b = rb_valid
+        ? (score_rows + static_cast<uint64_t>(ra + 1u) * score_row_stride + coarse_group)
+        : nullptr;
+
+    const uint32_t c_base = coarse_begin + coarse_group;
+    const uint32_t c_last = c_base + coarse_here - 1u;
+
+    for (uint32_t chunk = 0u; chunk < coarse_here; chunk += 16u) {
+        const uint32_t col = chunk + lo;
+        const uint32_t c_idx = (c_base + col <= c_last) ? (c_base + col) : c_last;
+        const bf16_t* kmax_p =
+            coarse + static_cast<uint64_t>(c_idx) * (2u * kQsaHeadDim) + 4u * hi;
+        const bf16_t* kmin_p = kmax_p + kQsaHeadDim;
+        qsa_wf8_t c0 = {};
+#pragma unroll
+        for (uint32_t ks = 0u; ks < 8u; ++ks) {
+            const uint32_t off = ks * 16u;
+            const qsa_wbf8_t fb_max = qsa_pack_frag(
+                *reinterpret_cast<const uint2*>(kmax_p + off),
+                *reinterpret_cast<const uint2*>(kmax_p + off + 8u));
+            const qsa_wbf8_t fb_min = qsa_pack_frag(
+                *reinterpret_cast<const uint2*>(kmin_p + off),
+                *reinterpret_cast<const uint2*>(kmin_p + off + 8u));
+            c0 = qsa_wmma(qfrag_max[ks], fb_max, c0);
+            c0 = qsa_wmma(qfrag_min[ks], fb_min, c0);
+        }
+        if (col < coarse_here) {
+            if (ra_valid) {
+                dst_a[col] =
+                    (fmaxf(c0[0], 0.0f) + fmaxf(c0[1], 0.0f) +
+                     fmaxf(c0[2], 0.0f) + fmaxf(c0[3], 0.0f)) * scale;
+            }
+            if (rb_valid) {
+                dst_b[col] =
+                    (fmaxf(c0[4], 0.0f) + fmaxf(c0[5], 0.0f) +
+                     fmaxf(c0[6], 0.0f) + fmaxf(c0[7], 0.0f)) * scale;
+            }
+        }
+    }
+#else
+    const uint32_t lane_dim = lane * (kQsaHeadDim / 32u);
+    const float lam = lane_dim < 64u ? lambda_rope : lambda_nope;
+    const float alpha = 0.5f * (1.0f + lam);
+    const float beta = 0.5f * (1.0f - lam);
+    for (uint32_t r_off = 0u; r_off < 4u; ++r_off) {
+        const uint32_t r = mt * 4u + r_off;
+        if (r >= valid_rows) break;
+        const bf16_t* q_row = q_rows + static_cast<uint64_t>(r) * q_row_stride;
+        for (uint32_t c = 0u; c < coarse_here; ++c) {
+            const bf16_t* kmx = coarse +
+                static_cast<uint64_t>(coarse_begin + coarse_group + c) * (2u * kQsaHeadDim) + lane_dim;
+            const bf16_t* kmn = kmx + kQsaHeadDim;
+            float total = 0.0f;
+            for (uint32_t h = 0u; h < 4u; ++h) {
+                const bf16_t* qp = q_row + static_cast<uint64_t>(h) * kQsaHeadDim + lane_dim;
+                float dot = 0.0f;
+#pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    const float qv = bf16_value(qp + j);
+                    const float qhi = qv >= 0.0f ? (alpha * qv) : (beta * qv);
+                    const float qlo = qv >= 0.0f ? (beta * qv) : (alpha * qv);
+                    dot += qhi * bf16_value(kmx + j) + qlo * bf16_value(kmn + j);
+                }
+                dot += __shfl_xor(dot, 16u);
+                dot += __shfl_xor(dot, 8u);
+                dot += __shfl_xor(dot, 4u);
+                dot += __shfl_xor(dot, 2u);
+                dot += __shfl_xor(dot, 1u);
+                total += fmaxf(dot, 0.0f);
+            }
+            if (lane == 0u) {
+                score_rows[static_cast<uint64_t>(r) * score_row_stride + coarse_group + c] =
+                    total * scale;
+            }
+        }
+    }
+#endif
+}
+
+__global__ __launch_bounds__(kQsaThreads, 4) void qsa_coarse_score_slices_kernel(
+    QsaCoarseScoreBatchedArgs args) {
+    const ::shelf::runtime::DeviceRequestDescriptor req = args.requests[blockIdx.z];
+    const uint32_t tile_end = args.row_tile_begin + args.row_tile_rows;
+    const uint32_t request_end = req.row_begin + req.row_count;
+    const uint32_t begin = req.row_begin > args.row_tile_begin
+        ? req.row_begin
+        : args.row_tile_begin;
+    const uint32_t end = request_end < tile_end ? request_end : tile_end;
+    if (end <= begin) return;
+    const uint32_t row_group = blockIdx.x * kQsaScoreRowsPerCta;
+    const uint32_t window_rows = end - begin;
+    if (row_group >= window_rows) return;
+    const uint32_t valid_rows = window_rows - row_group < kQsaScoreRowsPerCta
+        ? window_rows - row_group
+        : kQsaScoreRowsPerCta;
+
+    const uint32_t request_coarse = (req.sequence_length / args.compress_ratio) >> 4u;
+    const uint32_t slice_coarse = request_coarse < args.max_coarse_blocks
+        ? request_coarse
+        : args.max_coarse_blocks;
+    if (slice_coarse <= args.coarse_begin) return;
+    const uint32_t coarse_here_total = slice_coarse - args.coarse_begin < args.coarse_count
+        ? slice_coarse - args.coarse_begin
+        : args.coarse_count;
+    const uint32_t block_tile = args.block_tile == 0u ? kQsaScoreBlocksPerCta : args.block_tile;
+    const uint32_t coarse_group = blockIdx.y * block_tile;
+    if (coarse_group >= coarse_here_total) return;
+    const uint32_t coarse_here = coarse_here_total - coarse_group < block_tile
+        ? coarse_here_total - coarse_group
+        : block_tile;
+
+    const uint32_t absolute_row = begin + row_group;
+    const uint32_t slot = args.row_sequence_slots[absolute_row];
+    if (slot >= args.max_sequences) {
+        float* dst = args.scores +
+            static_cast<uint64_t>(absolute_row - args.row_tile_begin) * args.score_row_stride;
+        for (uint32_t i = threadIdx.x; i < valid_rows * coarse_here; i += blockDim.x)
+            dst[static_cast<uint64_t>(i / coarse_here) * args.score_row_stride +
+                coarse_group + i % coarse_here] = -INFINITY;
+        return;
+    }
+    const bf16_t* coarse = args.coarse_base +
+        static_cast<uint64_t>(slot) * args.coarse_slot_stride +
+        static_cast<uint64_t>(args.state_index) * args.coarse_layer_stride;
+
+    qsa_coarse_score_cta_body(
+        args.q + static_cast<uint64_t>(absolute_row) * args.q_row_stride,
+        args.q_row_stride, coarse,
+        args.scores + static_cast<uint64_t>(absolute_row - args.row_tile_begin) *
+                          args.score_row_stride,
+        args.score_row_stride, args.coarse_begin, coarse_group, coarse_here,
+        valid_rows, args.scale, args.lambda_rope, args.lambda_nope);
+}
+
+__global__ __launch_bounds__(kQsaSinglePassThreads, 2) void qsa_coarse_topk_kernel(
+    QsaCoarseTopkArgs args) {
+    const uint32_t row = blockIdx.x;
+    if (row >= args.rows) return;
+    __shared__ QsaSinglePassScratch scratch;
+
+    const uint32_t top_m =
+        args.top_m < kQsaCoarseMaxTopM ? args.top_m : kQsaCoarseMaxTopM;
+    const uint32_t vis_tokens = args.positions[row] + 1u;
+    const uint32_t complete_fine = vis_tokens / args.compress_ratio;
+    const uint32_t visible_fine = complete_fine < args.max_blocks ? complete_fine : args.max_blocks;
+    const uint32_t complete_coarse = visible_fine >> 4u;
+    const uint32_t usable = complete_coarse < args.coarse_count ? complete_coarse : args.coarse_count;
+    const uint32_t k = usable < top_m ? usable : top_m;
+    const bool has_partial_coarse = (visible_fine & 15u) != 0u;
+
+    int32_t* dst = args.coarse_selected +
+        static_cast<uint64_t>(row) * args.selected_row_stride;
+    uint32_t* dst_cnt = args.coarse_counts + row;
+
+    qsa_single_pass_select_and_emit(
+        args.scores + static_cast<uint64_t>(row) * args.score_row_stride,
+        usable, k, top_m, (args.max_blocks + 15u) >> 4u, complete_coarse, has_partial_coarse,
+        &scratch, nullptr, 0u, nullptr, dst, dst_cnt);
+}
+
+__global__ __launch_bounds__(256u, 2) void qsa_fine_score_selected_kernel(
+    QsaFineStage2Args args) {
+    const uint32_t row = blockIdx.x;
+    if (row >= args.rows) return;
+    const uint32_t t = threadIdx.x;
+    const uint32_t warp = t >> 5u;
+    const uint32_t lane = t & 31u;
+
+    __shared__ bf16_t q_stage[4][kQsaHeadDim];
+    const bf16_t* q_row = args.q + static_cast<uint64_t>(row) * args.q_row_stride;
+    for (uint32_t i = t; i < 4u * kQsaHeadDim; i += 256u) {
+        q_stage[i >> 7u][i & 127u] = q_row[i];
+    }
+    __syncthreads();
+
+    const uint32_t slot = args.row_sequence_slots[row];
+    const uint32_t complete = min((args.positions[row] + 1u) / args.compress_ratio, args.max_blocks);
+    const uint32_t c_cnt = args.coarse_counts[row];
+    if (c_cnt == 0u || slot >= args.max_sequences) return;
+
+    const int32_t* c_sel = args.coarse_selected +
+        static_cast<uint64_t>(row) * args.coarse_row_stride;
+    const uint64_t pooled_elem_off =
+        static_cast<uint64_t>(slot) * args.pooled_slot_stride +
+        static_cast<uint64_t>(args.state_index) * args.pooled_layer_stride;
+    float* dst_scores = args.fine_scores +
+        static_cast<uint64_t>(row) * args.fine_score_row_stride;
+
+    const uint32_t last_cg = static_cast<uint32_t>(c_sel[c_cnt - 1u]);
+    const uint32_t last_base = last_cg << 4u;
+    const uint32_t last_valid = (last_base < complete)
+        ? min(16u, complete - last_base)
+        : 0u;
+    const uint32_t valid_fine = min(
+        (c_cnt - 1u) * 16u + last_valid, args.fine_score_row_stride);
+
+    const uint32_t lane_dim = lane * 4u;
+    if (args.index_dtype == kQsaIndexBf16) {
+        const bf16_t* pooled = args.pooled_base + pooled_elem_off;
+        for (uint32_t f = warp; f < valid_fine; f += 8u) {
+            const uint32_t cg = static_cast<uint32_t>(c_sel[f >> 4u]);
+            const uint32_t blk = (cg << 4u) + (f & 15u);
+            const bf16_t* kp = pooled + static_cast<uint64_t>(blk) * kQsaHeadDim + lane_dim;
+            const float k0 = bf16_value(kp + 0u);
+            const float k1 = bf16_value(kp + 1u);
+            const float k2 = bf16_value(kp + 2u);
+            const float k3 = bf16_value(kp + 3u);
+            float total = 0.0f;
+#pragma unroll
+            for (uint32_t h = 0u; h < 4u; ++h) {
+                const bf16_t* qp = &q_stage[h][lane_dim];
+                float dot = bf16_value(qp + 0u) * k0 + bf16_value(qp + 1u) * k1 +
+                            bf16_value(qp + 2u) * k2 + bf16_value(qp + 3u) * k3;
+                dot += __shfl_xor(dot, 16u);
+                dot += __shfl_xor(dot, 8u);
+                dot += __shfl_xor(dot, 4u);
+                dot += __shfl_xor(dot, 2u);
+                dot += __shfl_xor(dot, 1u);
+                total += fmaxf(dot, 0.0f);
+            }
+            if (lane == 0u) {
+                dst_scores[f] = total * args.scale;
+            }
+        }
+    } else {
+        const uint8_t* pooled_u8 =
+            reinterpret_cast<const uint8_t*>(args.pooled_base) + pooled_elem_off;
+        const uint16_t* scales_layer =
+            args.pooled_scales_base +
+            static_cast<uint64_t>(slot) * args.pooled_scale_slot_stride +
+            static_cast<uint64_t>(args.state_index) * args.pooled_scale_layer_stride;
+        for (uint32_t f = warp; f < valid_fine; f += 8u) {
+            const uint32_t cg = static_cast<uint32_t>(c_sel[f >> 4u]);
+            const uint32_t blk = (cg << 4u) + (f & 15u);
+            const uint32_t packed = *reinterpret_cast<const uint32_t*>(
+                pooled_u8 + static_cast<uint64_t>(blk) * kQsaHeadDim + lane_dim);
+            const uint16_t raw_scale = lane == 0u ? scales_layer[blk] : 0u;
+            float k0, k1, k2, k3;
+            qsa_decode_int8_x4(packed, k0, k1, k2, k3);
+            float total = 0.0f;
+#pragma unroll
+            for (uint32_t h = 0u; h < 4u; ++h) {
+                const bf16_t* qp = &q_stage[h][lane_dim];
+                float dot = bf16_value(qp + 0u) * k0 + bf16_value(qp + 1u) * k1 +
+                            bf16_value(qp + 2u) * k2 + bf16_value(qp + 3u) * k3;
+                dot += __shfl_xor(dot, 16u);
+                dot += __shfl_xor(dot, 8u);
+                dot += __shfl_xor(dot, 4u);
+                dot += __shfl_xor(dot, 2u);
+                dot += __shfl_xor(dot, 1u);
+                total += fmaxf(dot, 0.0f);
+            }
+            if (lane == 0u) {
+                dst_scores[f] = total * args.scale * __half2float(__ushort_as_half(raw_scale));
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(kQsaSinglePassThreads, 2) void qsa_fine_topk_selected_kernel(
+    QsaFineStage2Args args) {
+    const uint32_t row = blockIdx.x;
+    if (row >= args.rows) return;
+    const uint32_t t = threadIdx.x;
+    __shared__ QsaSinglePassScratch scratch;
+    __shared__ int32_t sel_idx[kQsaSelectMaxTopK];
+    __shared__ uint32_t sel_cnt_s;
+
+    const uint32_t top_k =
+        args.top_k < kQsaSelectMaxTopK ? args.top_k : kQsaSelectMaxTopK;
+    const uint32_t vis_tokens = args.positions[row] + 1u;
+    const uint32_t complete = vis_tokens / args.compress_ratio;
+    const uint32_t visible = complete < args.max_blocks ? complete : args.max_blocks;
+    const bool has_partial_tail =
+        (complete < args.max_blocks) && ((vis_tokens % args.compress_ratio) != 0u);
+
+    const uint32_t c_cnt = args.coarse_counts[row];
+    const int32_t* c_sel = args.coarse_selected +
+        static_cast<uint64_t>(row) * args.coarse_row_stride;
+    uint32_t valid_fine = 0u;
+    if (c_cnt > 0u) {
+        const uint32_t last_cg = static_cast<uint32_t>(c_sel[c_cnt - 1u]);
+        const uint32_t last_base = last_cg << 4u;
+        const uint32_t last_valid = (last_base < visible)
+            ? min(16u, visible - last_base)
+            : 0u;
+        valid_fine = min((c_cnt - 1u) * 16u + last_valid, args.fine_score_row_stride);
+    }
+    const uint32_t k = valid_fine < top_k ? valid_fine : top_k;
+
+    qsa_single_pass_select_and_emit(
+        args.fine_scores + static_cast<uint64_t>(row) * args.fine_score_row_stride,
+        valid_fine, k, k, valid_fine, valid_fine, false,
+        &scratch, nullptr, 0u, nullptr, sel_idx, &sel_cnt_s);
+    __syncthreads();
+
+    for (uint32_t i = t; i < k; i += kQsaSinglePassThreads) {
+        const uint32_t cand = static_cast<uint32_t>(sel_idx[i]);
+        const uint32_t cg = static_cast<uint32_t>(c_sel[cand >> 4u]);
+        sel_idx[i] = static_cast<int32_t>((cg << 4u) + (cand & 15u));
+    }
+    __syncthreads();
+
+    if (k > 1u) {
+        uint32_t width = 1u;
+        while (width < k) width <<= 1u;
+        for (uint32_t i = k + t; i < width; i += kQsaSinglePassThreads) sel_idx[i] = INT32_MAX;
+        __syncthreads();
+        for (uint32_t size = 2u; size <= width; size <<= 1u) {
+            for (uint32_t dist = size >> 1u; dist > 0u; dist >>= 1u) {
+                for (uint32_t pair = t; pair < width / 2u; pair += kQsaSinglePassThreads) {
+                    const uint32_t i = (pair / dist) * (dist * 2u) + (pair % dist);
+                    const int32_t x = sel_idx[i];
+                    const int32_t y = sel_idx[i + dist];
+                    const bool asc = (i & size) == 0u;
+                    sel_idx[i] = asc ? min(x, y) : max(x, y);
+                    sel_idx[i + dist] = asc ? max(x, y) : min(x, y);
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    if (args.selected != nullptr) {
+        int32_t* out = args.selected + static_cast<uint64_t>(row) * args.selected_row_stride;
+        for (uint32_t i = t; i < args.top_k; i += kQsaSinglePassThreads) {
+            out[i] = i < k ? sel_idx[i] : -1;
+        }
+    }
+    if (args.dense_blocks != nullptr && args.dense_counts != nullptr) {
+        int32_t* db = args.dense_blocks + static_cast<uint64_t>(row) * args.dense_row_stride;
+        for (uint32_t i = t; i < k; i += kQsaSinglePassThreads) {
+            db[i] = sel_idx[i];
+        }
+        if (t == 0u) {
+            uint32_t cnt = k;
+            if (has_partial_tail) {
+                db[cnt] = static_cast<int32_t>(complete);
+                ++cnt;
+            }
+            args.dense_counts[row] = cnt;
+        }
+    }
+    if (args.block_mask != nullptr) {
+        uint32_t* words = reinterpret_cast<uint32_t*>(
+            args.block_mask + static_cast<uint64_t>(row) * args.mask_row_bytes);
+        const uint32_t full_mask_words = (args.max_blocks + 31u) / 32u;
+        const uint32_t cap_mask_words = args.mask_row_bytes / 4u;
+        const uint32_t mask_words =
+            full_mask_words < cap_mask_words ? full_mask_words : cap_mask_words;
+        for (uint32_t i = t; i < mask_words; i += kQsaSinglePassThreads) words[i] = 0u;
+        __syncthreads();
+        for (uint32_t i = t; i < k; i += kQsaSinglePassThreads) {
+            const uint32_t blk = static_cast<uint32_t>(sel_idx[i]);
+            if (blk < args.max_blocks && (blk >> 5u) < mask_words) {
+                atomicOr(&words[blk >> 5u], 1u << (blk & 31u));
+            }
+        }
+        if (t == 0u && complete < args.max_blocks && (complete >> 5u) < mask_words) {
+            atomicOr(&words[complete >> 5u], 1u << (complete & 31u));
+        }
+    }
+}
+
 __global__ void qsa_expand_mask_kernel(
     uint32_t* mask, uint32_t words, const int32_t* blocks, const uint32_t* counts,
     uint32_t dense_stride) {
@@ -1480,6 +1977,85 @@ __global__ void qsa_expand_mask_kernel(
 }
 
 }  // namespace
+
+hipError_t launch_qsa_coarse_rebuild(const QsaCoarseRebuildArgs& args, hipStream_t stream) {
+    if (args.pooled_base == nullptr || args.coarse_base == nullptr ||
+        args.num_qsa_states == 0u || args.coarse_blocks == 0u ||
+        args.max_coarse_blocks == 0u || args.head_dim != kQsaHeadDim ||
+        args.index_dtype > kQsaIndexInt8Scaled ||
+        (args.index_dtype == kQsaIndexInt8Scaled && args.pooled_scales_base == nullptr)) {
+        return hipErrorInvalidValue;
+    }
+    const dim3 grid(args.coarse_blocks, args.num_qsa_states);
+    qsa_coarse_rebuild_kernel<<<grid, kQsaHeadDim, 0, stream>>>(args);
+    return hipGetLastError();
+}
+
+hipError_t launch_qsa_coarse_score_wmma_batched(const QsaCoarseScoreBatchedArgs& args,
+                                                hipStream_t stream) {
+    if (args.q == nullptr || args.coarse_base == nullptr || args.scores == nullptr ||
+        args.row_sequence_slots == nullptr || args.requests == nullptr ||
+        args.request_count == 0u || args.row_tile_rows == 0u || args.coarse_count == 0u ||
+        args.max_row_groups == 0u || args.max_block_tiles == 0u || args.max_coarse_blocks == 0u ||
+        args.n_heads != 4u || args.head_dim != kQsaHeadDim ||
+        args.compress_ratio == 0u || args.max_sequences == 0u ||
+        args.score_row_stride < args.coarse_count ||
+        args.q_row_stride < 4u * kQsaHeadDim ||
+        args.coarse_layer_stride == 0u ||
+        (!std::isfinite(args.scale) || args.scale == 0.0f)) {
+        return hipErrorInvalidValue;
+    }
+    const uint32_t tile = args.block_tile == 0u ? kQsaScoreBlocksPerCta : args.block_tile;
+    if (tile == 0u || tile > kQsaScoreBlockTile) return hipErrorInvalidValue;
+    const dim3 grid(args.max_row_groups, args.max_block_tiles, args.request_count);
+    qsa_coarse_score_slices_kernel<<<grid, kQsaThreads, 0, stream>>>(args);
+    return hipGetLastError();
+}
+
+hipError_t launch_qsa_coarse_topk(const QsaCoarseTopkArgs& args, hipStream_t stream) {
+    if (args.scores == nullptr || args.positions == nullptr ||
+        args.coarse_selected == nullptr || args.coarse_counts == nullptr ||
+        args.rows == 0u || args.top_m == 0u || args.top_m > kQsaCoarseMaxTopM ||
+        args.compress_ratio == 0u || args.score_row_stride < args.coarse_count ||
+        args.selected_row_stride < args.top_m + 1u) {
+        return hipErrorInvalidValue;
+    }
+    qsa_coarse_topk_kernel<<<args.rows, kQsaSinglePassThreads, 0, stream>>>(args);
+    return hipGetLastError();
+}
+
+hipError_t launch_qsa_fine_score_selected(const QsaFineStage2Args& args, hipStream_t stream) {
+    if (args.q == nullptr || args.pooled_base == nullptr ||
+        args.coarse_selected == nullptr || args.coarse_counts == nullptr ||
+        args.row_sequence_slots == nullptr || args.positions == nullptr ||
+        args.fine_scores == nullptr || args.rows == 0u ||
+        args.compress_ratio == 0u || args.max_sequences == 0u ||
+        args.q_row_stride < 4u * kQsaHeadDim || args.fine_score_row_stride == 0u ||
+        args.index_dtype > kQsaIndexInt8Scaled ||
+        (args.index_dtype == kQsaIndexInt8Scaled && args.pooled_scales_base == nullptr) ||
+        (!std::isfinite(args.scale) || args.scale == 0.0f)) {
+        return hipErrorInvalidValue;
+    }
+    qsa_fine_score_selected_kernel<<<args.rows, 256u, 0, stream>>>(args);
+    return hipGetLastError();
+}
+
+hipError_t launch_qsa_fine_topk_selected(const QsaFineStage2Args& args, hipStream_t stream) {
+    const bool has_dense = args.dense_blocks != nullptr || args.dense_counts != nullptr;
+    if (args.fine_scores == nullptr || args.coarse_selected == nullptr ||
+        args.coarse_counts == nullptr || args.positions == nullptr ||
+        args.rows == 0u || args.top_k == 0u || args.top_k > kQsaSelectMaxTopK ||
+        args.compress_ratio == 0u || args.fine_score_row_stride == 0u) {
+        return hipErrorInvalidValue;
+    }
+    if (args.block_mask == nullptr && !has_dense) return hipErrorInvalidValue;
+    if (has_dense && (args.dense_blocks == nullptr || args.dense_counts == nullptr ||
+                      args.dense_row_stride < args.top_k + 1u)) {
+        return hipErrorInvalidValue;
+    }
+    qsa_fine_topk_selected_kernel<<<args.rows, kQsaSinglePassThreads, 0, stream>>>(args);
+    return hipGetLastError();
+}
 
 hipError_t launch_qsa_pool(const QsaPoolArgs& args, hipStream_t stream) {
     if (args.raw_keys == nullptr || args.norm_weight == nullptr || args.pooled == nullptr) {
@@ -1695,7 +2271,7 @@ hipError_t launch_qsa_rope(const QsaRopeArgs& args, hipStream_t stream) {
     if (args.rows == 0u || args.heads == 0u || args.head_dim == 0u ||
         args.rotary_dim == 0u || (args.rotary_dim & 1u) != 0u ||
         args.rotary_dim > args.head_dim || args.head_dim != kQsaHeadDim ||
-        args.position_scale < 1.0f || args.position_scale > 2.0f) {
+        args.position_scale < 1.0f || args.position_scale > 8.0f) {
         return hipErrorInvalidValue;
     }
     qsa_rope_kernel<<<args.rows, kQsaHeadDim, 0, stream>>>(args);

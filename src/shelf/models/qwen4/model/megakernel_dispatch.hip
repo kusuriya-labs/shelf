@@ -2,6 +2,7 @@
 
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
+#include <shelf/kernels/optimized/qsa.h>
 #include <shelf/weights/matrix_weight.h>
 
 #include <hip/hip_runtime.h>
@@ -1963,6 +1964,11 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         args.v_rotg4_pool = rg.v_pool;
         args.k_rotg4_pool_mut = rg.k_pool;
         args.v_rotg4_pool_mut = rg.v_pool;
+        args.k_rotg4_host_pool = rg.k_host_pool;
+        args.v_rotg4_host_pool = rg.v_host_pool;
+        args.k_rotg4_host_pool_mut = rg.k_host_pool;
+        args.v_rotg4_host_pool_mut = rg.v_host_pool;
+        args.rotg4_host_page_epoch = rg.host_page_epoch;
         args.k_rotg4_sink_pool = rg.k_sink_pool;
         args.v_rotg4_sink_pool = rg.v_sink_pool;
         args.k_rotg4_sink_pool_mut = rg.k_sink_pool;
@@ -1971,9 +1977,12 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         args.rotg4_sink_slots = rg.sink_slots;
         args.rotg4_sink_slot_tokens = rg.sink_slot_tokens;
         args.rotg4_num_pages = rg.num_pages;
+        args.rotg4_vram_num_pages = rg.vram_num_pages != 0u ? rg.vram_num_pages : rg.num_pages;
+        args.rotg4_host_num_pages = rg.host_num_pages;
         args.rotg4_page_tokens = rg.page_tokens;
         args.rotg4_kv_heads = rg.kv_heads;
         args.rotg4_format = rg.format;
+        args.far_lru = rg.far_lru;
     } else {
         if (!args.kv_bf16.k_pool || !args.kv_bf16.v_pool ||
             args.kv_bf16.kv_heads != expected_kv_heads || args.kv_bf16.head_dim != 256u) {
@@ -1997,6 +2006,14 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     args.qsa_max_blocks = p.qsa_max_blocks;
     args.qsa_top_k = p.qsa_top_k;
     args.qsa_scale = p.qsa_scale;
+    {
+        const auto ts = ::shelf::kernel::qsa_two_stage_config();
+        args.qsa_two_stage = ts.enabled ? 1u : 0u;
+        args.qsa_coarse_top_m = ts.coarse_top_m;
+        args.qsa_two_stage_min_blocks = ts.min_blocks;
+        args.qsa_coarse_lambda_rope = ts.lambda_rope;
+        args.qsa_coarse_lambda_nope = ts.lambda_nope;
+    }
     args.qsa_scores = entry->dev_qsa_scores;
     args.block_mask = entry->dev_block_mask;
     args.mask_bytes = p.mask_bytes;

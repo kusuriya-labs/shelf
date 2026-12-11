@@ -9,6 +9,22 @@
 namespace shelf {
 namespace state {
 
+uint32_t default_qsa_coarse_group(uint32_t max_blocks) noexcept {
+    if (max_blocks < kQsaCoarseGroup) return 0u;
+    const char* env = std::getenv("SHELF_QSA_TWO_STAGE");
+    if (env != nullptr && env[0] != '\0') {
+        if (std::strcmp(env, "0") == 0) return 0u;
+        if (std::strcmp(env, "auto") != 0) return kQsaCoarseGroup;
+    }
+    uint32_t min_blocks = kQsaTwoStageAutoMinBlocks;
+    if (const char* mb = std::getenv("SHELF_QSA_TWO_STAGE_MIN_BLOCKS");
+        mb != nullptr && mb[0] != '\0') {
+        const unsigned long v = std::strtoul(mb, nullptr, 10);
+        if (v >= 512ul) min_blocks = static_cast<uint32_t>(v);
+    }
+    return max_blocks >= min_blocks ? kQsaCoarseGroup : 0u;
+}
+
 Result<QsaIndexDType> resolve_qsa_index_dtype() {
     const char* env = std::getenv("SHELF_QSA_INDEX_DTYPE");
     if (env == nullptr || std::strcmp(env, "int8") == 0) {
@@ -37,6 +53,11 @@ std::size_t pooled_scale_slot_elems(const QsaKeyStatePoolLayout& layout) {
     return static_cast<std::size_t>(layout.num_qsa_states) * layout.max_blocks;
 }
 
+std::size_t coarse_slot_elems(const QsaKeyStatePoolLayout& layout) {
+    return static_cast<std::size_t>(layout.num_qsa_states) * layout.max_coarse_blocks() *
+           2u * layout.head_dim;
+}
+
 std::size_t partial_slot_elems(const QsaKeyStatePoolLayout& layout) {
     return static_cast<std::size_t>(layout.num_qsa_states) * layout.compress_ratio *
            layout.head_dim;
@@ -53,12 +74,16 @@ QsaKeyStatePoolBytes qsa_key_state_pool_bytes(
     const std::size_t slots = static_cast<std::size_t>(max_sequences);
     const std::size_t elem_bytes = qsa_index_elem_bytes(layout.index_dtype);
     const bool has_scales = qsa_index_has_scale(layout.index_dtype);
+    const std::size_t coarse_elems = coarse_slot_elems(layout);
     return QsaKeyStatePoolBytes{
         .pooled = storage == QsaPoolStorage::PrefixCapture ? 0u :
             ::shelf::gpu::align_up(slots * pooled_slot_elems(layout) * elem_bytes,
                                    kQsaKeyStatePoolAlignment),
         .pooled_scales = (storage == QsaPoolStorage::PrefixCapture || !has_scales) ? 0u :
             ::shelf::gpu::align_up(slots * pooled_scale_slot_elems(layout) * sizeof(uint16_t),
+                                   kQsaKeyStatePoolAlignment),
+        .coarse = (storage == QsaPoolStorage::PrefixCapture || coarse_elems == 0u) ? 0u :
+            ::shelf::gpu::align_up(slots * coarse_elems * sizeof(bf16_t),
                                    kQsaKeyStatePoolAlignment),
         .partial =
             ::shelf::gpu::align_up(slots * partial_slot_elems(layout) * sizeof(bf16_t),
@@ -160,6 +185,7 @@ Result<QsaKeyStatePool> QsaKeyStatePool::create(
     const auto pool_bytes = qsa_key_state_pool_bytes(max_sequences, layout, storage);
     const std::size_t pooled_bytes = pool_bytes.pooled;
     const std::size_t pooled_scale_bytes = pool_bytes.pooled_scales;
+    const std::size_t coarse_bytes = pool_bytes.coarse;
     const std::size_t partial_bytes = pool_bytes.partial;
     const std::size_t count_bytes = pool_bytes.counts;
 
@@ -208,6 +234,27 @@ Result<QsaKeyStatePool> QsaKeyStatePool::create(
         if (!scales.ok()) return scales.status();
         pool.pooled_scales_memory_ = scales.value();
     }
+    if (coarse_bytes != 0u) {
+        auto coarse_alloc = arena.allocate_aligned(coarse_bytes, kQsaKeyStatePoolAlignment);
+        if (!coarse_alloc.ok()) return coarse_alloc.status();
+        const uint32_t coarse_blocks = layout.max_coarse_blocks();
+        std::size_t coarse_shape[4] = {
+            static_cast<std::size_t>(max_sequences),
+            layout.num_qsa_states,
+            coarse_blocks,
+            static_cast<std::size_t>(2u) * layout.head_dim,
+        };
+        std::size_t coarse_strides[4] = {
+            coarse_slot_elems(layout),
+            static_cast<std::size_t>(coarse_blocks) * 2u * layout.head_dim,
+            static_cast<std::size_t>(2u) * layout.head_dim,
+            1,
+        };
+        auto coarse = gpu::Tensor::create<bf16_t>(coarse_alloc.value(), coarse_shape, 4,
+                                                  coarse_strides);
+        if (!coarse.ok()) return coarse.status();
+        pool.coarse_memory_ = coarse.value();
+    }
     auto partial_alloc = arena.allocate_aligned(partial_bytes, kQsaKeyStatePoolAlignment);
     if (!partial_alloc.ok()) return partial_alloc.status();
     auto count_alloc = arena.allocate_aligned(count_bytes, kQsaKeyStatePoolAlignment);
@@ -245,7 +292,7 @@ Result<QsaKeyStatePool> QsaKeyStatePool::create(
 
     pool.partial_memory_ = partial.value();
     pool.count_memory_ = counts.value();
-    pool.reserved_bytes_ = pooled_bytes + pooled_scale_bytes + partial_bytes + count_bytes;
+    pool.reserved_bytes_ = pooled_bytes + pooled_scale_bytes + coarse_bytes + partial_bytes + count_bytes;
     pool.initialized_.resize(max_sequences, false);
     return pool;
 }
@@ -289,6 +336,17 @@ Status QsaKeyStatePool::reset(SequenceSlotId slot, hipStream_t stream) {
         hipError_t err = hipMemsetAsync(scales, 0, scale_elems * sizeof(uint16_t), stream);
         if (err != hipSuccess) {
             return Status::hip_error("reset pooled scales", hipGetErrorString(err), __FILE__,
+                                     __LINE__);
+        }
+    }
+    if (coarse_memory_.ndim() != 0u) {
+        bf16_t* coarse =
+            coarse_memory_.data<bf16_t>() + static_cast<std::size_t>(slot) *
+                                                coarse_slot_elems(layout_);
+        const std::size_t coarse_bytes = coarse_slot_elems(layout_) * sizeof(bf16_t);
+        hipError_t err = hipMemsetAsync(coarse, 0, coarse_bytes, stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("reset coarse keys", hipGetErrorString(err), __FILE__,
                                      __LINE__);
         }
     }
@@ -382,6 +440,21 @@ Status QsaKeyStatePool::copy_slot_from(SequenceSlotId dst_slot,
                                         hipMemcpyDeviceToDevice, stream);
         if (err != hipSuccess) {
             return Status::hip_error("copy_slot_from pooled scales", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+    }
+    if (coarse_memory_.ndim() != 0u && src.coarse_memory_.ndim() != 0u &&
+        a.coarse_group == b.coarse_group) {
+        const std::size_t coarse_elems = coarse_slot_elems(layout_);
+        bf16_t* dst_coarse = coarse_memory_.data<bf16_t>() +
+                             static_cast<std::size_t>(dst_slot) * coarse_elems;
+        const bf16_t* src_coarse = src.coarse_memory_.data<bf16_t>() +
+                                   static_cast<std::size_t>(src_slot) * coarse_elems;
+        hipError_t err = hipMemcpyAsync(dst_coarse, src_coarse,
+                                        coarse_elems * sizeof(bf16_t),
+                                        hipMemcpyDeviceToDevice, stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("copy_slot_from coarse", hipGetErrorString(err),
                                      __FILE__, __LINE__);
         }
     }
@@ -500,6 +573,7 @@ QsaKeyState QsaKeyStatePool::qsa_state(SequenceSlotId slot,
     return QsaKeyState{
         .pooled = pooled_tensor,
         .pooled_scales = pooled_scales_tensor,
+        .coarse = gpu::Tensor{},
         .partial = partial.value(),
         .pool_count = pool_count.value(),
         .partial_count = partial_count.value(),

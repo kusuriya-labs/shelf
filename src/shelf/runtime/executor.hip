@@ -3600,6 +3600,10 @@ Result<ExecutorPlan> plan_executor(
             add_arena_alloc(arena_bytes, qsa_bytes.pooled_scales,
                             ::shelf::state::kQsaKeyStatePoolAlignment);
         }
+        if (qsa_bytes.coarse != 0u) {
+            add_arena_alloc(arena_bytes, qsa_bytes.coarse,
+                            ::shelf::state::kQsaKeyStatePoolAlignment);
+        }
         add_arena_alloc(arena_bytes, qsa_bytes.partial, ::shelf::state::kQsaKeyStatePoolAlignment);
         add_arena_alloc(arena_bytes, qsa_bytes.counts, ::shelf::state::kQsaKeyStatePoolAlignment);
     }
@@ -3981,6 +3985,7 @@ Result<Executor> create_executor_from_plan(
         }
         ex.state_pools.populate_device_views(ms.state_table);
         ex.host_model_state = ms;
+        ex.kv_pool = &kv_pool;
     }
 
     const bool has_hc = std::any_of(plan.host_weight_slots.begin(), plan.host_weight_slots.end(),
@@ -4617,8 +4622,7 @@ Result<PendingBatch> submit_batch(
     const ScheduledBatch& batch,
     hipStream_t stream) {
     ExecuteBatchOptions options;
-    return submit_co_batch(
-        executor, batch, stream, options);
+    return submit_batch(executor, batch, stream, options);
 }
 
 Result<PendingBatch> submit_batch(
@@ -4626,6 +4630,10 @@ Result<PendingBatch> submit_batch(
     const ScheduledBatch& batch,
     hipStream_t stream,
     const ExecuteBatchOptions& options) {
+    if (executor.kv_pool != nullptr && executor.kv_pool->has_pending_host_epoch_updates()) {
+        Status st = executor.kv_pool->sync_host_page_epochs(stream);
+        if (!st.ok()) return st;
+    }
     return submit_co_batch(
         executor, batch, stream, options);
 }

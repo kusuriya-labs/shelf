@@ -36,7 +36,10 @@ public:
     Status create_kv_pool(std::uint32_t physical_pages, std::uint32_t page_tokens,
                           std::uint32_t num_attention_layers, std::uint32_t kv_heads,
                           std::uint32_t head_dim, kernel::KVCacheDType dtype,
-                          kernel::RotG4KVCacheFormat rotg4_format);
+                          kernel::RotG4KVCacheFormat rotg4_format,
+                          std::uint32_t host_pages = 0u,
+                          std::uint32_t far_lru_slots_per_layer = 0u,
+                          std::uint32_t vram_sink_tokens = state::kDefaultVramSinkTokens);
 
     Status create_executor(ExecutorPlan&& plan);
 

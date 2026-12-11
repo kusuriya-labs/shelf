@@ -110,6 +110,9 @@ Result<KvAppendResolvedArgs> resolve_kv_append_args(
         epp = kv.page_tokens * ept;
         epl = kv.num_pages * epp;
         out.k_rotg4_pool = kv.k_pool; out.v_rotg4_pool = kv.v_pool;
+        out.k_rotg4_host_pool = kv.k_host_pool; out.v_rotg4_host_pool = kv.v_host_pool;
+        out.rotg4_vram_num_pages = kv.vram_num_pages != 0u ? kv.vram_num_pages : kv.num_pages;
+        out.rotg4_host_num_pages = kv.host_num_pages;
         out.k_rotg4_sink_pool = kv.k_sink_pool; out.v_rotg4_sink_pool = kv.v_sink_pool;
         out.rotg4_page_sink_ids = kv.page_sink_ids;
         out.rotg4_sink_slots = kv.sink_slots;
@@ -211,6 +214,10 @@ Result<PhysicalResolveStatus> resolve_kv_append_physical(
             out.variant = PhysicalKvAppendVariant::RotG4;
             out.k_pool = reinterpret_cast<uint64_t>(a.k_rotg4_pool);
             out.v_pool = reinterpret_cast<uint64_t>(a.v_rotg4_pool);
+            out.k_host_pool = reinterpret_cast<uint64_t>(a.k_rotg4_host_pool);
+            out.v_host_pool = reinterpret_cast<uint64_t>(a.v_rotg4_host_pool);
+            out.vram_num_pages = a.rotg4_vram_num_pages;
+            out.host_num_pages = a.rotg4_host_num_pages;
             out.k_extra_pool = reinterpret_cast<uint64_t>(a.k_rotg4_sink_pool);
             out.v_extra_pool = reinterpret_cast<uint64_t>(a.v_rotg4_sink_pool);
             out.page_sink_ids = reinterpret_cast<uint64_t>(a.rotg4_page_sink_ids);
@@ -252,7 +259,12 @@ hipError_t launch_kv_append_physical(const PhysicalKvAppendLaunch& d,
                 reinterpret_cast<uint16_t*>(d.k_extra_pool),
                 reinterpret_cast<uint16_t*>(d.v_extra_pool),
                 reinterpret_cast<const uint32_t*>(d.page_sink_ids),
-                d.sink_slots, d.sink_slot_tokens, d.rotg4_format, stream);
+                d.sink_slots, d.sink_slot_tokens, d.rotg4_format, stream,
+                ::shelf::kernel::RotG4HostPoolView{
+                    reinterpret_cast<uint8_t*>(d.k_host_pool),
+                    reinterpret_cast<uint8_t*>(d.v_host_pool),
+                    d.vram_num_pages,
+                    d.host_num_pages});
         default:
             return hipErrorNotSupported;
     }

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <shelf/core/status.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/models/model_info.h>
 #include <shelf/models/model_policy.h>
 #include <shelf/runtime/dflash2_config.h>
@@ -109,6 +111,9 @@ struct ComputeConfig {
     uint32_t pipeline_parallel = 1;
     kernel::KVCacheDType kv_cache_dtype = kernel::KVCacheDType::BF16;
     kernel::RotG4KVCacheFormat rotg4_kv_format{};
+    uint32_t kv_vram_tokens = 0;
+    uint32_t kv_vram_sink_tokens = state::kDefaultVramSinkTokens;
+    state::FarLruConfig kv_l2_cache{};
     bool verify_weights = false;
     uint32_t max_scheduled_output_rows = 0;
     std::array<uint32_t, runtime::kMaxTargetHiddenTaps> target_hidden_taps{};
@@ -260,6 +265,8 @@ class ComputeSession {
     runtime::OnlineNgramStats ngram_stats() const noexcept;
     std::string prefix_cache_error() const;
     runtime::KVCapacitySnapshot kv_capacity_snapshot() const;
+    Result<state::FarLruStats> far_lru_stats() const;
+    bool far_lru_active() const noexcept;
     std::size_t queued_request_count() const noexcept;
 
     models::ModelInfo model_info() const;

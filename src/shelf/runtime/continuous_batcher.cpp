@@ -532,7 +532,7 @@ void ContinuousBatcher::prefix_save_prefill(RuntimeRequest& request) {
         const bool tail_boundary = position == request.prefix_tail_position;
         const bool junction = position == request.prefix_junction_position;
         const bool input_end = position == request.input_tokens.size();
-        const uint32_t interval = prefix_cache_->save_interval();
+        const uint32_t interval = kv_pool_.is_tiered() ? 0u : prefix_cache_->save_interval();
         const bool periodic = interval != 0u &&
             position >= request.prefix_last_save_position + interval;
         if (!split_point && !tail_boundary && !junction && !input_end && !periodic) return;

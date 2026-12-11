@@ -249,7 +249,8 @@ void kv_append_rotg4_kernel(
     const uint32_t* page_sink_ids,
     uint32_t sink_slots,
     uint32_t sink_slot_tokens,
-    RotG4KVCacheFormat format) {
+    RotG4KVCacheFormat format,
+    RotG4HostPoolView host_view) {
     const uint32_t task = static_cast<uint32_t>(blockIdx.x);
     const uint32_t kv_head = task % common.kv_heads;
     const uint32_t row = task / common.kv_heads;
@@ -263,6 +264,15 @@ void kv_append_rotg4_kernel(
     const uint32_t page = common.block_tables[
         static_cast<uint64_t>(slot) * common.block_table_stride + page_idx];
     if (page >= common.num_pages) return;
+    const uint32_t vram_pages =
+        host_view.vram_num_pages != 0u ? host_view.vram_num_pages : common.num_pages;
+    const bool is_host = (page >= vram_pages);
+    const uint32_t local_page = is_host ? (page - vram_pages) : page;
+    const uint32_t stride_pages = is_host ? host_view.host_num_pages : vram_pages;
+    if (is_host && (host_view.k_host_pool == nullptr || host_view.v_host_pool == nullptr ||
+                    local_page >= host_view.host_num_pages)) {
+        return;
+    }
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t warp = tid >> 5u;
@@ -290,7 +300,6 @@ void kv_append_rotg4_kernel(
         x[j] = fminf(65504.0f, fmaxf(-65504.0f, x[j]));
     }
 
-    // Sink-16 対象なら RHT-256 後の高精度 FP16 を Sink プールへ同時退避
     if (pos < format.sink_tokens && page_sink_ids != nullptr &&
         sink_slots > 0u && tok_in_page < sink_slot_tokens) {
         const uint32_t sid = page_sink_ids[page];
@@ -319,21 +328,78 @@ void kv_append_rotg4_kernel(
     }
 
     const uint64_t vec_idx =
-        ((static_cast<uint64_t>(page) * common.page_tokens + tok_in_page) *
+        ((static_cast<uint64_t>(local_page) * common.page_tokens + tok_in_page) *
          common.kv_heads) +
         kv_head;
     const uint64_t vecs_per_layer =
-        static_cast<uint64_t>(common.num_pages) * common.page_tokens * common.kv_heads;
+        static_cast<uint64_t>(stride_pages) * common.page_tokens * common.kv_heads;
     const uint64_t global_vec =
         static_cast<uint64_t>(common.layer) * vecs_per_layer + vec_idx;
 
+    uint8_t* dst_k_pool = is_host ? host_view.k_host_pool : k_pool;
+    uint8_t* dst_v_pool = is_host ? host_view.v_host_pool : v_pool;
     if (is_v) {
-        uint8_t* v_slot = v_pool + global_vec * 136ull;
+        uint8_t* v_slot = dst_v_pool + global_vec * 136ull;
         encode_rotg4_warp<4u>(x, lane, v_slot);
     } else {
         constexpr uint32_t kKSlotBytes = (kKBits == 5u) ? 168u : 136u;
-        uint8_t* k_slot = k_pool + global_vec * kKSlotBytes;
+        uint8_t* k_slot = dst_k_pool + global_vec * kKSlotBytes;
         encode_rotg4_warp<kKBits>(x, lane, k_slot);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void rotg4_evict_pages_to_host_kernel(
+    const uint8_t* __restrict__ k_vram_pool,
+    const uint8_t* __restrict__ v_vram_pool,
+    uint8_t* __restrict__ k_host_pool,
+    uint8_t* __restrict__ v_host_pool,
+    uint32_t vram_num_pages,
+    uint32_t host_num_pages,
+    uint32_t k_page_bytes,
+    uint32_t v_page_bytes,
+    const RotG4EvictPagePair* __restrict__ pairs,
+    uint32_t pair_count) {
+    const uint32_t pair_idx = blockIdx.x;
+    const uint32_t layer = blockIdx.y;
+    if (pair_idx >= pair_count) return;
+    const RotG4EvictPagePair p = pairs[pair_idx];
+    if (p.src_vram_page >= vram_num_pages || p.dst_host_local_page >= host_num_pages) return;
+
+    const uint64_t src_k_off =
+        (static_cast<uint64_t>(layer) * vram_num_pages + p.src_vram_page) * k_page_bytes;
+    const uint64_t dst_k_off =
+        (static_cast<uint64_t>(layer) * host_num_pages + p.dst_host_local_page) * k_page_bytes;
+    const uint64_t src_v_off =
+        (static_cast<uint64_t>(layer) * vram_num_pages + p.src_vram_page) * v_page_bytes;
+    const uint64_t dst_v_off =
+        (static_cast<uint64_t>(layer) * host_num_pages + p.dst_host_local_page) * v_page_bytes;
+
+    const uint32_t k_u4 = k_page_bytes >> 4u;
+    const uint4* sk = reinterpret_cast<const uint4*>(k_vram_pool + src_k_off);
+    uint4* dk = reinterpret_cast<uint4*>(k_host_pool + dst_k_off);
+    for (uint32_t i = threadIdx.x; i < k_u4; i += blockDim.x) {
+        dk[i] = sk[i];
+    }
+    const uint32_t v_u4 = v_page_bytes >> 4u;
+    const uint4* sv = reinterpret_cast<const uint4*>(v_vram_pool + src_v_off);
+    uint4* dv = reinterpret_cast<uint4*>(v_host_pool + dst_v_off);
+    for (uint32_t i = threadIdx.x; i < v_u4; i += blockDim.x) {
+        dv[i] = sv[i];
+    }
+}
+
+__global__ __launch_bounds__(256)
+void rotg4_update_host_epochs_kernel(
+    uint32_t* __restrict__ d_host_page_epoch,
+    uint32_t host_num_pages,
+    const RotG4HostEpochUpdate* __restrict__ updates,
+    uint32_t update_count) {
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= update_count) return;
+    const RotG4HostEpochUpdate u = updates[idx];
+    if (u.host_local_page < host_num_pages) {
+        d_host_page_epoch[u.host_local_page] = u.epoch;
     }
 }
 
@@ -349,7 +415,8 @@ hipError_t launch_kv_append_rotg4(
     uint32_t sink_slots,
     uint32_t sink_slot_tokens,
     RotG4KVCacheFormat format,
-    hipStream_t stream) {
+    hipStream_t stream,
+    RotG4HostPoolView host_view) {
     if (common.rows == 0u) return hipSuccess;
     if (k_pool == nullptr || v_pool == nullptr ||
         common.k_input == nullptr || common.v_input == nullptr ||
@@ -368,12 +435,59 @@ hipError_t launch_kv_append_rotg4(
     if (format.k_bits == 5u) {
         kv_append_rotg4_kernel<5u><<<grid, block, 0u, stream>>>(
             common, k_pool, v_pool, k_sink_pool, v_sink_pool, page_sink_ids,
-            sink_slots, sink_slot_tokens, format);
+            sink_slots, sink_slot_tokens, format, host_view);
     } else {
         kv_append_rotg4_kernel<4u><<<grid, block, 0u, stream>>>(
             common, k_pool, v_pool, k_sink_pool, v_sink_pool, page_sink_ids,
-            sink_slots, sink_slot_tokens, format);
+            sink_slots, sink_slot_tokens, format, host_view);
     }
+    return hipGetLastError();
+}
+
+hipError_t launch_rotg4_evict_pages_to_host(
+    const uint8_t* k_vram_pool,
+    const uint8_t* v_vram_pool,
+    uint8_t* k_host_pool,
+    uint8_t* v_host_pool,
+    uint32_t vram_num_pages,
+    uint32_t host_num_pages,
+    uint32_t num_attention_layers,
+    uint32_t page_tokens,
+    uint32_t kv_heads,
+    RotG4KVCacheFormat format,
+    const RotG4EvictPagePair* pairs,
+    uint32_t pair_count,
+    hipStream_t stream) {
+    if (pair_count == 0u) return hipSuccess;
+    if (k_vram_pool == nullptr || v_vram_pool == nullptr ||
+        k_host_pool == nullptr || v_host_pool == nullptr ||
+        pairs == nullptr || vram_num_pages == 0u || host_num_pages == 0u ||
+        num_attention_layers == 0u || page_tokens == 0u || kv_heads == 0u ||
+        !rotg4_format_valid(format)) {
+        return hipErrorInvalidValue;
+    }
+    const uint32_t k_page_bytes = page_tokens * kv_heads * rotg4_k_slot_bytes(format);
+    const uint32_t v_page_bytes = page_tokens * kv_heads * rotg4_v_slot_bytes(format);
+    const dim3 grid(pair_count, num_attention_layers);
+    rotg4_evict_pages_to_host_kernel<<<grid, 256u, 0u, stream>>>(
+        k_vram_pool, v_vram_pool, k_host_pool, v_host_pool,
+        vram_num_pages, host_num_pages, k_page_bytes, v_page_bytes, pairs, pair_count);
+    return hipGetLastError();
+}
+
+hipError_t launch_rotg4_update_host_epochs(
+    uint32_t* d_host_page_epoch,
+    uint32_t host_num_pages,
+    const RotG4HostEpochUpdate* updates,
+    uint32_t update_count,
+    hipStream_t stream) {
+    if (update_count == 0u) return hipSuccess;
+    if (d_host_page_epoch == nullptr || updates == nullptr || host_num_pages == 0u) {
+        return hipErrorInvalidValue;
+    }
+    const uint32_t blocks = (update_count + 255u) / 256u;
+    rotg4_update_host_epochs_kernel<<<blocks, 256u, 0u, stream>>>(
+        d_host_page_epoch, host_num_pages, updates, update_count);
     return hipGetLastError();
 }
 

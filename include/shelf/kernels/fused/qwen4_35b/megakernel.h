@@ -4,6 +4,7 @@
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
+#include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/kernels/kv_types.h>
 #include <shelf/runtime/program/program.h>
@@ -72,6 +73,8 @@ struct alignas(64) Qwen4_35bCtrl {
     uint32_t qsa_cta_gt[kQwen4_35bGrid];
     uint32_t qsa_cta_eq[kQwen4_35bGrid];
     uint32_t qsa_sel_blocks[kQwen4_35bIdxTopK + 1u];
+    uint32_t qsa_sel_coarse_cnt;
+    uint32_t qsa_sel_coarse[kQwen4_35bIdxTopK + 1u];
     uint32_t tp_seq;
     uint32_t local_expert_count;
     uint8_t local_slots[kQwen4_35bTopK];
@@ -176,6 +179,8 @@ struct alignas(64) Qwen4_35bVerifyCtrl {
     uint32_t run_slot[kQwen4_35bVerifyMaxM];
     uint32_t qsa_batch_sel_cnt[kQwen4_35bVerifyMaxM];
     uint32_t qsa_batch_sel_blocks[kQwen4_35bVerifyMaxM][kQwen4_35bIdxTopK + 1u];
+    uint32_t qsa_batch_sel_coarse_cnt[kQwen4_35bVerifyMaxM];
+    uint32_t qsa_batch_sel_coarse[kQwen4_35bVerifyMaxM][kQwen4_35bIdxTopK + 1u];
 };
 
 inline constexpr size_t kQwen4_35bVerifyOffHyperA = 0u;
@@ -357,6 +362,11 @@ struct Qwen4_35bMegakernelArgs {
     const uint8_t* v_rotg4_pool = nullptr;
     uint8_t* k_rotg4_pool_mut = nullptr;
     uint8_t* v_rotg4_pool_mut = nullptr;
+    const uint8_t* k_rotg4_host_pool = nullptr;
+    const uint8_t* v_rotg4_host_pool = nullptr;
+    uint8_t* k_rotg4_host_pool_mut = nullptr;
+    uint8_t* v_rotg4_host_pool_mut = nullptr;
+    const uint32_t* rotg4_host_page_epoch = nullptr;
     const uint16_t* k_rotg4_sink_pool = nullptr;
     const uint16_t* v_rotg4_sink_pool = nullptr;
     uint16_t* k_rotg4_sink_pool_mut = nullptr;
@@ -365,9 +375,12 @@ struct Qwen4_35bMegakernelArgs {
     uint32_t rotg4_sink_slots = 0;
     uint32_t rotg4_sink_slot_tokens = 0;
     uint32_t rotg4_num_pages = 0;
+    uint32_t rotg4_vram_num_pages = 0;
+    uint32_t rotg4_host_num_pages = 0;
     uint32_t rotg4_page_tokens = 0;
     uint32_t rotg4_kv_heads = 0;
     RotG4KVCacheFormat rotg4_format{};
+    state::RotG4FarLruDeviceView far_lru{};
 
     state::GdnStatePoolDeviceView gdn_state{};
     state::QsaKeyStatePoolDeviceView qsa_state{};
@@ -382,6 +395,11 @@ struct Qwen4_35bMegakernelArgs {
     uint32_t qsa_max_blocks = 0;
     uint32_t qsa_top_k = kQwen4_35bIdxTopK;
     float qsa_scale = 0.0f;
+    uint32_t qsa_two_stage = 0;
+    uint32_t qsa_coarse_top_m = 256u;
+    uint32_t qsa_two_stage_min_blocks = 147456u;
+    float qsa_coarse_lambda_rope = 0.5f;
+    float qsa_coarse_lambda_nope = 1.0f;
 
     float* qsa_scores = nullptr;
     uint8_t* block_mask = nullptr;

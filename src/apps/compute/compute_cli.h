@@ -2,6 +2,8 @@
 
 #include <shelf/core/runtime_tuning.h>
 #include <shelf/core/status.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/io/token_ids.h>
 #include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/loop_gate.h>
@@ -66,6 +68,10 @@ struct ComputeOptions {
     unsigned long backbone_tp = 0;
     unsigned long pipeline_parallel = 1;
     std::string kv_cache_dtype = "bf16";
+    unsigned long kv_vram_tokens = 0;
+    unsigned long kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;
+    shelf::state::FarLruConfig kv_l2_cache = shelf::state::default_kv_l2_cache_config();
+    bool kv_l2_cache_set = false;
     shelf::runtime::DecodeBackend decode_backend =
         shelf::runtime::DecodeBackend::Hip;
     int verify_weights = 0;
