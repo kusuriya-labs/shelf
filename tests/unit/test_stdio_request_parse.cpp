@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <limits>
 #include <string>
+#include <unistd.h>
 
 using nlohmann::json;
 using shelf::app::StdioParsedGenerate;
@@ -533,6 +534,22 @@ int main() {
     const json ping{{"op", "ping"}};
     const auto* operation = shelf::app::stdio_operation(ping);
     check(operation && *operation == "ping", "valid operation after invalid input");
+    char path[] = "/tmp/shelf-prefix-XXXXXX";
+    int fd = mkstemp(path);
+    check(fd >= 0, "create prefix fixture");
+    if (fd >= 0) {
+        std::vector<int32_t> out;
+        StdioParseError error;
+        int32_t id = 17;
+        check(write(fd, &id, sizeof(id)) == sizeof(id), "write prefix fixture");
+        check(!shelf::app::load_prefix_ids_file(path, 0, 32, out, error), "prefix length limit");
+        check(shelf::app::load_prefix_ids_file(path, 1, 32, out, error) && out[0] == id, "prefix read");
+        id = 31;
+        check(pwrite(fd, &id, sizeof(id), 0) == sizeof(id), "replace prefix contents");
+        check(!shelf::app::load_prefix_ids_file(path, 1, 24, out, error), "validate current prefix contents");
+        close(fd);
+        unlink(path);
+    }
     test_integer_primitives();
     test_request_id();
     test_sampling();

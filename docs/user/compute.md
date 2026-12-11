@@ -509,6 +509,7 @@ request:
 | field | 受理範囲 | 備考 |
 | --- | --- | --- |
 | `request_id` | 符号付き 64bit 整数（`INT64_MIN` 〜 `INT64_MAX`） | `generate` / `cancel` / `mask` / `draft_masks` 共通 |
+| `prefix_ids_file` | 任意。ローカルの標準入出力プロトコルで使用する、符号付き 32 ビット整数列の通常ファイル | 内容を `input_ids` の前に連結する。ファイル指定時は空の `input_ids` も可。合計の長さと語彙範囲は同じ制限に従う |
 | `input_ids` 各要素 | `0 <= id < vocab_size`（かつ 32bit 符号付き整数範囲内） | 空配列・非整数・語彙範囲外は `invalid_argument` |
 | `max_new_tokens` | `1 <= v <= UINT32_MAX` | `input_ids.size() + max_new_tokens <= max_seq_len` も満たす必要がある |
 | `top_k` | `0 <= v <= UINT32_MAX` | `0` は無効 |
