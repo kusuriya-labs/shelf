@@ -12,7 +12,7 @@ admission / prefill / decode / 出力末尾で lookup・restore・save を行う
 `--prefix-cache-strategy` が entry の管理方式を選ぶ。KV の保存形式（`PrefixKVStore` の
 radix tree / page 共有）と family state の保存・復元は共通である。
 
-- `radix`（既定）: prefix ごとに entry を作り、entry 単位で LRU する。
+- `radix`（既定）: prefix ごとに entry を作り、保持ポリシー（`--prefix-cache-policy`、既定 `geometric`）に従って管理する。
   save 点は 3 種類である（[save](#save)）。
 - `slot`: request ごとに固定 slot を予約し、**1 slot に付き entry 1 個**だけを保持する。
   保存位置は入力末尾の直前の page 境界
@@ -90,14 +90,25 @@ arena の予約に入るのは capture slot 分だけであり、checkpoint 本�
 使う。したがって `--prefix-cache-checkpoints` を増やしても VRAM は増えず、
 `--max-concurrent-requests` を増やしたときだけ capture slot が増える。
 
-## eviction
+## retention policy と eviction
 
+`--prefix-cache-policy` が `radix` 戦略時のチェックポイント保持と追い出し優先順位を決める（`slot` 戦略は固定 1-entry-per-slot 管理のため影響を受けない）。
+
+- `geometric`（既定・`GeometricBackoff`）:
+  - 同一枝の先端（`tip`）が伸びて新しい checkpoint が保存された際、各スケール $S = \text{interval} \times 2^k$ の先端バケットおよび直前バケットの最も浅い checkpoint と `tip` だけを保持し、それ以外の過去の中間 checkpoint を即座に間引く（`entries_pruned` に計上）。
+  - 等間隔で保存し、容量追い出しがない単一枝の保持数はコンテキスト長の対数で増える。`interval=16384` で `512Ki / 1Mi / 2Mi` に達した時点のサイジング目安はそれぞれ 7 / 8 / 9 枠。実際の再 prefill 長は、保存に成功した境界と復元可能な先祖の位置で決まる。
+  - **先端・共通分岐点保護**: 誘導 checkpoint 木上で複数の生きた枝が分岐するノード（子 checkpoint 数 $\ge 2$）、最頻 hit で pin されたノード、および各セッションの最新先端（子 checkpoint 数 $0$）は幾何間引きから保護する。枝を伸ばしたときの間引きは最も近い共通分岐点で止め、兄弟枝も利用する祖先を保持する。
+- `tip-only`: 共有分岐点・pin されたノード以外の過去 checkpoint を間引き、各枝の最新先端だけを保持する。
+- `keep-all`: 幾何間引きを行わず、従来の単純 LRU + 単一 pin 追い出しを行う（比較・切り分け用）。
+
+グローバル枠満杯時の eviction 優先順位:
+
+- `geometric` / `tip-only` では、checkpoint slot 不足時にまず保存対象の同一枝上で間引き予定の過去中間 checkpoint を回収し、該当がなければ **Tier 0（過去の中間 checkpoint）→ Tier 1（非 pin 先端）→ Tier 2（非 pin 共通分岐点）→ Tier 3（pin 済み）** の順に LRU 追い出しを行う。長文 prefill の途中保存が他セッションの最新先端や共有システムプロンプトを追い出すスラッシングを防ぐ。
 - prefix cache は page quota を持たない。KV pool の page を active request と共有し、
   物理 page が不足したら `PagedKVPool` の reclaimer が
   `PrefixKVStore::reclaim_pages` を呼ぶ。
 - `reclaim_pages` は entry を持たない refcount 0 の leaf node を削除し、
-  それでも不足すれば LRU entry を evict する。
-- checkpoint slot が不足した場合も LRU entry を evict する。
+  それでも不足すれば物理ページを即座に回収できる非 pin 先端（`keep-all` では LRU）から entry を evict する。
 - save は page を新規 allocate しない。したがって容量不足で save を fail-closed にはしない。
 
 ### pin
@@ -177,14 +188,21 @@ save の失敗で entry を作らない場合も、既存 entry は残す。`min
 option の一覧と既定値は [../user/compute.md](../user/compute.md) の options を正本とする。
 `--prefix-cache` は ON/OFF のみで、KV 容量は指定しない。
 `--prefix-cache-checkpoints` は host memory に保持する checkpoint 数を決める
-（既定 16。1 会話あたり「前 turn の tail + 今回の tail + 分岐点 + 定期」で 4〜6 個、
-256k まで使う場合は 32）。
+（既定 `auto`、明示指定 `1..65535`）。`auto` ではモデルの 1 slot あたりの実測バイト数
+（全 rank の GDN / QSA / PLE + `spec_ring_bytes`、`SHELF_GDN_PREFIX_STATE_DTYPE=int8` 圧縮も反映）と
+`want = max_concurrent_requests × (held_per_seq + 1)`（最小実用目標 `max(16, want)`）を計算し、
+利用可能ホスト RAM の 12.5% を目安とし、予算に 8 枠が収まらない場合は 8 枠を目指す。
+16 GiB と空き容量から求めた上限を優先し、1 枠も収まらない場合は初期化エラーを返す。
+`MemAvailable` が得られない場合は `MemTotal` または `sysconf` の物理 RAM の 75% を使い、両方とも取得できない場合は 16 GiB を利用可能量とする。
+全ランク合計の状態サイズが 0 の場合、ホスト状態バッファの確保は不要である。KV tier 使用時は既存の保存形式と互換の 1 バイトを各空スロットに持つ。
+保存間隔が 0 のときは定期保存を停止し、`geometric` は入力境界などの間引きに既定間隔を使う。`stats.prefix.pruned` は幾何間引きおよび `tip-only` による間引き件数を示す。
 capture slot 数は `--max-concurrent-requests` から決まり、CLI では指定しない
 （slot strategy は 0）。
+`--prefix-cache-policy` は保持ポリシーを `geometric`（既定）/ `keep-all` / `tip-only` から選ぶ。
 `--prefix-cache-save-interval` は定期 checkpoint の間隔を決める（既定 16384）。
 短くすると分岐からの再 prefill は減るが、checkpoint の生成数と copy が増える。
 
-作成に失敗したときは prefix cache を無効化して続行し、警告を 1 行 stderr に出す。
+作成に失敗したときは compute の初期化エラーを返す。
 `--serve-stdio` の stdout（JSONL protocol）には混ぜない。
 
 ## protocol
@@ -192,7 +210,17 @@ capture slot 数は `--max-concurrent-requests` から決まり、CLI では指�
 `ping` の応答:
 
 ```json
-{"event":"pong","protocol_version":1,"capabilities":{"prefix_cache":true}}
+{
+  "event": "pong",
+  "protocol_version": 1,
+  "capabilities": {
+    "prefix_cache": true,
+    "prefix_cache_checkpoints": 32,
+    "prefix_cache_checkpoints_auto": true,
+    "prefix_cache_policy": "geometric",
+    "prefix_cache_host_bytes": 2516582400
+  }
+}
 ```
 
 `capabilities.prefix_cache` は `PrefixCache::create` の成功時のみ `true` である。

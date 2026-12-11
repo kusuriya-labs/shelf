@@ -413,8 +413,11 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     prefix_config.capture_slots = state.config_.max_concurrent_requests;
     prefix_config.spec_ring_bytes = state.config_.prefix_cache_spec_ring_bytes;
     prefix_config.strategy = state.config_.prefix_cache_strategy;
+    prefix_config.policy = state.config_.prefix_cache_policy;
     prefix_config.slot_count = state.config_.prefix_cache_slot_count;
     prefix_config.save_interval = state.config_.prefix_cache_save_interval;
+    prefix_config.auto_max_concurrent_requests = state.config_.max_concurrent_requests;
+    prefix_config.auto_max_seq_len = state.config_.max_seq_len;
     prefix_config.kv_tier_dir = state.config_.kv_tier_dir;
     prefix_config.kv_tier_l2_bytes = state.config_.kv_tier_l2_bytes;
     prefix_config.kv_tier_l3_bytes = state.config_.kv_tier_l3_bytes;
@@ -856,6 +859,7 @@ Status ComputeSession::initialize_pipeline_parallel() {
             tp.prefix_checkpoints = state.config_.prefix_cache_checkpoints;
             tp.prefix_spec_ring_bytes = state.config_.prefix_cache_spec_ring_bytes;
             tp.prefix_strategy = state.config_.prefix_cache_strategy;
+            tp.prefix_policy = state.config_.prefix_cache_policy;
             tp.prefix_slot_count = state.config_.prefix_cache_slot_count;
             tp.prefix_save_interval = state.config_.prefix_cache_save_interval;
             tp.tp_combine_f32 = state.config_.tp_combine_f32;
@@ -956,6 +960,7 @@ Status ComputeSession::initialize_tensor_parallel() {
     tp_config.prefix_checkpoints = state.config_.prefix_cache_checkpoints;
     tp_config.prefix_spec_ring_bytes = state.config_.prefix_cache_spec_ring_bytes;
     tp_config.prefix_strategy = state.config_.prefix_cache_strategy;
+    tp_config.prefix_policy = state.config_.prefix_cache_policy;
     tp_config.prefix_slot_count = state.config_.prefix_cache_slot_count;
     tp_config.prefix_save_interval = state.config_.prefix_cache_save_interval;
     if (state.config_.draft_config_ready) {
@@ -1151,8 +1156,11 @@ Status ComputeSession::initialize_parallel_requests() {
         prefix_config.capture_slots = state.config_.max_concurrent_requests;
         prefix_config.spec_ring_bytes = state.config_.prefix_cache_spec_ring_bytes;
         prefix_config.strategy = state.config_.prefix_cache_strategy;
+        prefix_config.policy = state.config_.prefix_cache_policy;
         prefix_config.slot_count = state.config_.prefix_cache_slot_count;
         prefix_config.save_interval = state.config_.prefix_cache_save_interval;
+        prefix_config.auto_max_concurrent_requests = state.config_.max_concurrent_requests;
+        prefix_config.auto_max_seq_len = state.config_.max_seq_len;
         if (prefix_config.strategy == runtime::PrefixCacheStrategy::Slot) {
             prefix_config.checkpoints = prefix_config.slot_count + 1u;
             prefix_config.capture_slots = 0u;
@@ -1447,6 +1455,34 @@ bool ComputeSession::dflash2_batcher_active() const noexcept {
 
 bool ComputeSession::prefix_cache_active() const noexcept {
     return impl_->prefix_cache_.has_value();
+}
+
+uint32_t ComputeSession::prefix_cache_checkpoints() const noexcept {
+    if (impl_->prefix_cache_.has_value()) {
+        return impl_->prefix_cache_->checkpoints();
+    }
+    return 0u;
+}
+
+bool ComputeSession::prefix_cache_checkpoints_auto() const noexcept {
+    if (impl_->prefix_cache_.has_value()) {
+        return impl_->prefix_cache_->checkpoints_auto();
+    }
+    return impl_->config_.prefix_cache_checkpoints == 0u;
+}
+
+runtime::PrefixCachePolicy ComputeSession::prefix_cache_policy() const noexcept {
+    if (impl_->prefix_cache_.has_value()) {
+        return impl_->prefix_cache_->policy();
+    }
+    return impl_->config_.prefix_cache_policy;
+}
+
+std::size_t ComputeSession::prefix_cache_host_bytes() const noexcept {
+    if (impl_->prefix_cache_.has_value()) {
+        return impl_->prefix_cache_->reserved_bytes();
+    }
+    return 0u;
 }
 
 bool ComputeSession::kv_tier_active() const noexcept {

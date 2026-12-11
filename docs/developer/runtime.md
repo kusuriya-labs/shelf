@@ -537,10 +537,15 @@ host-side request objectは解放しない。
 
 prefix cache は compute アプリが所有する `PrefixCache`
 （`shelf/runtime/prefix_cache.h`）である。radix tree 上の
-page 単位 prefix KV は active KV pool の page を共有し、GDN state と ring を
-VRAM の shadow slot に保持する。
+page 単位 prefix KV は active KV pool の page を共有し、GDN / QSA / PLE state と
+drafter ring を pinned host memory の checkpoint slot に保持する。
+既定の保持ポリシーは `geometric`（`GeometricBackoff`）であり、同一枝の成長時に
+先端と共通分岐点を保護しつつ過去の中間 checkpoint を $O(\log_2(\text{ctx}/\text{interval}))$
+へ間引き、枠満杯時も過去の中間 checkpoint を優先追い出しする。
+`--prefix-cache-checkpoints auto`（既定）は実測の 1 slot バイト数と `/proc/meminfo`
+の利用可能ホスト RAM（目安 12.5%、上限 16 GiB、最低目標 8 枠）から枠数を自動決定する。
 `ContinuousBatcher` が request admission 時に lookup・restore、
 prefill 完了時・decode 境界通過時・出力末尾で save を行う。
-`PrefixCache::create` に失敗した場合は無効化して続行し、
+作成失敗はセッションの初期化エラーになる。`--prefix-cache 0` では作成を省略し、
 `ping` の `capabilities.prefix_cache` は `false` になる。詳細は
 [prefix_cache.md](prefix_cache.md) を参照。

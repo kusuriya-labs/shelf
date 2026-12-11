@@ -83,13 +83,29 @@ class ComputeCancelled(ComputeError):
 @dataclass(frozen=True)
 class ComputeCapabilities:
     prefix_cache: bool = False
+    prefix_cache_checkpoints: Optional[int] = None
+    prefix_cache_checkpoints_auto: Optional[bool] = None
+    prefix_cache_policy: Optional[str] = None
+    prefix_cache_host_bytes: Optional[int] = None
 
     @classmethod
     def from_pong(cls, pong: dict) -> "ComputeCapabilities":
         caps = pong.get("capabilities") or {}
         if not isinstance(caps, dict):
             caps = {}
-        return cls(prefix_cache=bool(caps.get("prefix_cache", False)))
+        checkpoints = _non_negative_int(caps.get("prefix_cache_checkpoints"))
+        host_bytes = _non_negative_int(caps.get("prefix_cache_host_bytes"))
+        raw_auto = caps.get("prefix_cache_checkpoints_auto")
+        checkpoints_auto = raw_auto if isinstance(raw_auto, bool) else None
+        raw_policy = caps.get("prefix_cache_policy")
+        policy = raw_policy if isinstance(raw_policy, str) and raw_policy else None
+        return cls(
+            prefix_cache=bool(caps.get("prefix_cache", False)),
+            prefix_cache_checkpoints=checkpoints,
+            prefix_cache_checkpoints_auto=checkpoints_auto,
+            prefix_cache_policy=policy,
+            prefix_cache_host_bytes=host_bytes,
+        )
 
 
 def _non_negative_int(value) -> Optional[int]:

@@ -318,7 +318,14 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                 emit_json(nlohmann::json{
                     {"event", "pong"},
                     {"protocol_version", 1},
-                    {"capabilities", {{"prefix_cache", runtime.prefix_cache_active()}}},
+                    {"capabilities", {
+                        {"prefix_cache", runtime.prefix_cache_active()},
+                        {"prefix_cache_checkpoints", runtime.prefix_cache_checkpoints()},
+                        {"prefix_cache_checkpoints_auto", runtime.prefix_cache_checkpoints_auto()},
+                        {"prefix_cache_policy",
+                         shelf::runtime::prefix_cache_policy_name(runtime.prefix_cache_policy())},
+                        {"prefix_cache_host_bytes", runtime.prefix_cache_host_bytes()},
+                    }},
                 });
                 continue;
             }
@@ -333,6 +340,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     {"misses", stats.misses},
                     {"restores", stats.restores},
                     {"evictions", stats.evictions},
+                    {"pruned", stats.pruned},
                 };
                 nlohmann::json kv_obj = {
                     {"page_tokens", stats.page_tokens},

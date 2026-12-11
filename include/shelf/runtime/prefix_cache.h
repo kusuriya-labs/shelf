@@ -25,7 +25,15 @@ namespace runtime {
 
 struct Executor;
 
+using ::shelf::inference::prefix::CheckpointAutoBound;
+using ::shelf::inference::prefix::CheckpointAutoPlan;
+using ::shelf::inference::prefix::CheckpointAutoRequest;
+using ::shelf::inference::prefix::PrefixCachePolicy;
 using ::shelf::inference::prefix::PrefixKVStore;
+using ::shelf::inference::prefix::checkpoint_auto_bound_name;
+using ::shelf::inference::prefix::parse_prefix_cache_policy;
+using ::shelf::inference::prefix::prefix_cache_policy_name;
+using ::shelf::inference::prefix::resolve_prefix_cache_checkpoints;
 using ::shelf::state::PageId;
 
 enum class PrefixCacheStrategy : uint8_t {
@@ -34,13 +42,17 @@ enum class PrefixCacheStrategy : uint8_t {
 };
 
 struct PrefixCacheConfig {
-    uint32_t checkpoints = 16;
+    uint32_t checkpoints = 0;
     uint32_t capture_slots = 0;
     uint32_t min_prefix_tokens = 64;
-    uint32_t save_interval = 16384;
+    uint32_t save_interval = ::shelf::inference::prefix::kDefaultPrefixSaveInterval;
     uint32_t spec_ring_bytes = 0;
     PrefixCacheStrategy strategy = PrefixCacheStrategy::Radix;
+    PrefixCachePolicy policy = PrefixCachePolicy::Geometric;
     uint32_t slot_count = 0;
+    uint32_t auto_max_concurrent_requests = 1;
+    uint32_t auto_max_seq_len = 32768;
+    uint64_t auto_available_host_ram_bytes = 0;
     std::string kv_tier_dir;
     uint64_t kv_tier_l2_bytes = 1024ull * 1024ull * 1024ull;
     uint64_t kv_tier_l3_bytes = 8ull * 1024ull * 1024ull * 1024ull;
@@ -123,6 +135,7 @@ struct PrefixCacheStats {
     uint64_t captures_started = 0;
     uint64_t captures_cancelled = 0;
     uint64_t entries_evicted = 0;
+    uint64_t entries_pruned = 0;
     uint64_t pages_evicted = 0;
     uint32_t entries = 0;
     uint32_t used_pages = 0;
@@ -190,6 +203,14 @@ class PrefixCache {
                      uint32_t max_position = 0xFFFFFFFFu);
 
     PrefixCacheStrategy strategy() const noexcept { return config_.strategy; }
+
+    PrefixCachePolicy policy() const noexcept { return config_.policy; }
+
+    uint32_t checkpoints() const noexcept { return resolved_plan_.checkpoints; }
+
+    bool checkpoints_auto() const noexcept { return resolved_plan_.is_auto; }
+
+    const CheckpointAutoPlan& checkpoint_plan() const noexcept { return resolved_plan_; }
 
     uint32_t save_interval() const noexcept { return config_.save_interval; }
 
@@ -315,6 +336,9 @@ class PrefixCache {
         bool ignore_short_prefix);
 
     Result<uint32_t> acquire_state_slot(hipStream_t stream);
+    Result<uint32_t> acquire_state_slot_for_save(std::span<const uint32_t> tokens,
+                                                 uint32_t position,
+                                                 hipStream_t stream);
 
     Status offload_to_tier(
         const PagedSequenceState& seq,
@@ -366,6 +390,7 @@ class PrefixCache {
     uint64_t next_tier_entry_id_ = 1u;
     TpBatchHook* tp_hook_ = nullptr;
     PrefixCacheConfig config_;
+    CheckpointAutoPlan resolved_plan_;
     uint32_t page_tokens_ = 16;
     std::vector<CaptureState> captures_;
     PrefixCacheStats stats_;

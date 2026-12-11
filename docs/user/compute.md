@@ -134,8 +134,9 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--ngram-stats 0\|1` | print online n-gram statistics (default 1) |
 | `--prefix-cache 0\|1` | enable prefix cache (default 1) |
 | `--working-set-reserve-gib N` | arena headroom kept free for the working set (executor workspace allocated after the memory plan; 0 = size it from the row bucket, default 0) |
-| `--prefix-cache-checkpoints N` | stored prefix checkpoints in host memory (default 16) |
+| `--prefix-cache-checkpoints MODE` | stored prefix checkpoints in host memory: auto \| 1..65535 (default auto) |
 | `--prefix-cache-strategy MODE` | radix \| slot (default radix) |
+| `--prefix-cache-policy MODE` | geometric \| keep-all \| tip-only (default geometric) |
 | `--prefix-cache-save-interval N` | periodic checkpoint spacing in tokens; 0 = disable periodic checkpoints (default 16384) |
 | `--kv-tier-dir PATH` | optional L2/L3 kv-tier NVMe cache directory (default disabled) |
 | `--kv-tier-l2-mib N` | kv-tier L2 host RAM capacity in MiB (default 1024) |
@@ -170,7 +171,10 @@ DFlash2 の drafter（weight と session pool 等の runtime 領域）、また�
 
 prefix cache の VRAM は rolling capture 用の slot だけで、その数は
 `--max-concurrent-requests`（slot 方式は 0）で決まる。checkpoint 本体は
-`--prefix-cache-checkpoints` 個を pinned host memory に置くため arena を使わない。
+pinned host memory に置くため arena を使わない。`--prefix-cache-checkpoints auto`（既定）では、
+モデルの 1 checkpoint あたりのホスト RAM サイズ、`--max-concurrent-requests`、`--max-seq-len`、
+保持ポリシー（`--prefix-cache-policy`、既定 `geometric`）から必要枠数を算出し、
+利用可能ホスト RAM の 12.5% を目安に自動決定する。最低目標の 8 枠を確保する場合も 16 GiB と空き容量から求めた上限を守る。明示数値 `1..65535` はこの自動調整の対象外となる。
 KV を増やすには `--arena-gib` を増やすか、`--working-set-reserve-gib` を減らす。
 prefix cache は KV を予約しない（active KV pool の page を共有する）。
 既定は `0`（auto）で、executor が plan 後に確保する量を row bucket から推定して予約する。

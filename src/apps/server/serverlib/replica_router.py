@@ -94,11 +94,20 @@ class ReplicaRouter:
                     state.ready = True
             if first_error is not None:
                 raise first_error
+            first_caps = self._states[0].client.capabilities if self._states else ComputeCapabilities()
+            checkpoints = [getattr(s.client.capabilities, "prefix_cache_checkpoints", None)
+                           for s in self._states]
+            host_bytes = [getattr(s.client.capabilities, "prefix_cache_host_bytes", None)
+                          for s in self._states]
             self.capabilities = ComputeCapabilities(
                 prefix_cache=all(
                     bool(getattr(state.client.capabilities, "prefix_cache", False))
                     for state in self._states
-                )
+                ),
+                prefix_cache_checkpoints=sum(checkpoints) if None not in checkpoints else None,
+                prefix_cache_checkpoints_auto=getattr(first_caps, "prefix_cache_checkpoints_auto", None),
+                prefix_cache_policy=getattr(first_caps, "prefix_cache_policy", None),
+                prefix_cache_host_bytes=sum(host_bytes) if None not in host_bytes else None,
             )
         except BaseException:
             await self.shutdown(timeout=5.0)

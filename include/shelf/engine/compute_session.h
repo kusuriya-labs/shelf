@@ -122,10 +122,12 @@ struct ComputeConfig {
     ::shelf::runtime::DecodeBackend decode_backend =
         ::shelf::runtime::DecodeBackend::Hip;
     bool prefix_cache = true;
-    uint32_t prefix_cache_checkpoints = 16;
+    uint32_t prefix_cache_checkpoints = 0;
     uint32_t prefix_cache_spec_ring_bytes = 0;
     runtime::PrefixCacheStrategy prefix_cache_strategy =
         runtime::PrefixCacheStrategy::Radix;
+    runtime::PrefixCachePolicy prefix_cache_policy =
+        runtime::PrefixCachePolicy::Geometric;
     uint32_t prefix_cache_slot_count = 0;
     uint32_t prefix_cache_save_interval = 16384;
     std::string kv_tier_dir;
@@ -256,6 +258,10 @@ class ComputeSession {
     bool dflash2_host_token_ids() const noexcept;
     bool dflash2_batcher_active() const noexcept;
     bool prefix_cache_active() const noexcept;
+    uint32_t prefix_cache_checkpoints() const noexcept;
+    bool prefix_cache_checkpoints_auto() const noexcept;
+    runtime::PrefixCachePolicy prefix_cache_policy() const noexcept;
+    std::size_t prefix_cache_host_bytes() const noexcept;
     bool kv_tier_active() const noexcept;
     Result<std::size_t> drain_kv_tier_l2_to_l3();
     Status evict_hot_prefix_cache();

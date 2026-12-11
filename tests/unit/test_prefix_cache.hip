@@ -70,6 +70,11 @@ int main() {
               "empty GDN slot release");
         Env empty_env = env;
         empty_env.gdn = &empty;
+        {
+            auto stateless = make_cache(empty_env, *env.kv_bf16, PrefixCacheConfig{});
+            check(stateless && stateless->checkpoints_auto() && stateless->reserved_bytes() == 0u,
+                  "attention-only auto cache needs no pinned host state");
+        }
         test_roundtrip(empty_env, *env.kv_bf16, 80);
     }
 
@@ -91,6 +96,8 @@ int main() {
     run("pin", test_pin);
     run("qsa-ple", test_qsa_ple);
     run("slot", test_slot);
+    run("geometric-retention", test_geometric_retention);
+    run("auto-checkpoints", test_auto_checkpoints);
     run("seq-ring", test_sequence_ring_rewind);
     run("ring", test_spec_ring);
     run("tier-formats", test_tier_formats);

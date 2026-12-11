@@ -46,6 +46,25 @@ Result<PrefixKVStore> PrefixKVStore::create(
     return store;
 }
 
+Result<PrefixKVStore> PrefixKVStore::create_detached(
+    uint32_t page_tokens,
+    const PrefixKVConfig& config) {
+    if (page_tokens == 0u) {
+        return Status::invalid_argument("page_tokens must be > 0", __FILE__, __LINE__);
+    }
+    if (config.min_prefix_tokens < 1u) {
+        return Status::invalid_argument("min_prefix_tokens must be > 0", __FILE__,
+                                        __LINE__);
+    }
+    PrefixKVStore store;
+    store.kv0_ = nullptr;
+    store.config_ = config;
+    store.page_tokens_ = page_tokens;
+    store.nodes_.emplace_back();
+    store.entries_.reserve(64);
+    return store;
+}
+
 PrefixKVStore::PrefixKVStore(PrefixKVStore&& other) noexcept
     : pools_(std::move(other.pools_)),
       shard_hot_index_(std::move(other.shard_hot_index_)),
@@ -101,7 +120,7 @@ PagedKVPool* PrefixKVStore::pool_for_rank(uint32_t rank) const {
 }
 
 void PrefixKVStore::bind_pools() {
-    if (pools_bound_) return;
+    if (pools_bound_ || pools_.empty()) return;
     pools_bound_ = true;
     for (uint32_t rank = 0; rank < pools_.size(); ++rank) {
         PagedKVPool* pool = pools_[rank];
@@ -308,6 +327,13 @@ PrefixKVStore::Entry* PrefixKVStore::find_entry(uint64_t id) {
     return nullptr;
 }
 
+const PrefixKVStore::Entry* PrefixKVStore::find_entry(uint64_t id) const {
+    for (const Entry& entry : entries_) {
+        if (entry.id == id) return &entry;
+    }
+    return nullptr;
+}
+
 PrefixKVStore::Entry* PrefixKVStore::find_lru_entry(bool skip_pinned) {
     Entry* best = nullptr;
     for (Entry& entry : entries_) {
@@ -315,6 +341,113 @@ PrefixKVStore::Entry* PrefixKVStore::find_lru_entry(bool skip_pinned) {
         if (best == nullptr || entry.last_used < best->last_used) best = &entry;
     }
     return best;
+}
+
+std::vector<uint32_t> PrefixKVStore::compute_child_entry_counts() const {
+    std::vector<uint32_t> counts(nodes_.size(), 0u);
+    for (const Entry& entry : entries_) {
+        uint32_t cur = entry.node;
+        while (cur != 0u && cur < nodes_.size()) {
+            cur = nodes_[cur].parent;
+            if (cur == 0u || cur >= nodes_.size()) break;
+            if (nodes_[cur].entry_id != 0u) {
+                ++counts[cur];
+                break;
+            }
+        }
+    }
+    return counts;
+}
+
+PrefixKVStore::Entry* PrefixKVStore::find_victim_entry(uint32_t prospective_parent) {
+    if (entries_.empty()) return nullptr;
+    if (config_.policy == PrefixCachePolicy::KeepAll) {
+        Entry* lru = find_lru_entry(true);
+        return lru != nullptr ? lru : find_lru_entry(false);
+    }
+    auto child_counts = compute_child_entry_counts();
+    if (prospective_parent < child_counts.size()) ++child_counts[prospective_parent];
+    Entry* best = nullptr;
+    uint8_t best_tier = 4u;
+    for (Entry& entry : entries_) {
+        uint8_t tier = 3u;
+        if (!is_pinned(entry.id)) {
+            const uint32_t children =
+                entry.node < child_counts.size() ? child_counts[entry.node] : 0u;
+            if (children == 1u) {
+                tier = 0u;
+            } else if (children == 0u) {
+                tier = 1u;
+            } else {
+                tier = 2u;
+            }
+        }
+        if (best == nullptr || tier < best_tier ||
+            (tier == best_tier && entry.last_used < best->last_used)) {
+            best = &entry;
+            best_tier = tier;
+        }
+    }
+    return best;
+}
+
+PrefixKVStore::Entry* PrefixKVStore::find_reclaim_victim() {
+    if (entries_.empty()) return nullptr;
+    if (config_.policy == PrefixCachePolicy::KeepAll) {
+        Entry* lru = find_lru_entry(true);
+        return lru != nullptr ? lru : find_lru_entry(false);
+    }
+    const std::vector<uint32_t> child_counts = compute_child_entry_counts();
+    Entry* best_tip = nullptr;
+    for (Entry& entry : entries_) {
+        if (is_pinned(entry.id)) continue;
+        const uint32_t children =
+            entry.node < child_counts.size() ? child_counts[entry.node] : 0u;
+        if (children != 0u) continue;
+        if (best_tip == nullptr || entry.last_used < best_tip->last_used) {
+            best_tip = &entry;
+        }
+    }
+    if (best_tip != nullptr) return best_tip;
+    return find_victim_entry();
+}
+
+void PrefixKVStore::prune_chain(uint64_t tip_entry_id) {
+    if (config_.policy == PrefixCachePolicy::KeepAll) return;
+    const Entry* tip = find_entry(tip_entry_id);
+    if (tip == nullptr) return;
+    const std::vector<uint32_t> child_counts = compute_child_entry_counts();
+    if (tip->node >= child_counts.size() || child_counts[tip->node] != 0u) return;
+
+    std::vector<uint64_t> chain_ids;
+    std::vector<uint32_t> chain_positions;
+    uint32_t cur = tip->node;
+    while (cur != 0u && cur < nodes_.size()) {
+        if (child_counts[cur] >= 2u) break;
+        if (nodes_[cur].entry_id != 0u) {
+            const Entry* e = find_entry(nodes_[cur].entry_id);
+            if (e != nullptr) {
+                chain_ids.push_back(e->id);
+                chain_positions.push_back(e->position);
+            }
+        }
+        cur = nodes_[cur].parent;
+    }
+    if (chain_ids.size() <= 1u) return;
+    std::reverse(chain_ids.begin(), chain_ids.end());
+    std::reverse(chain_positions.begin(), chain_positions.end());
+
+    std::vector<uint32_t> keep;
+    select_retained_positions(config_.policy, chain_positions, config_.save_interval, keep);
+
+    for (std::size_t i = 0; i + 1u < chain_ids.size(); ++i) {
+        if (std::binary_search(keep.begin(), keep.end(), chain_positions[i])) {
+            continue;
+        }
+        if (is_pinned(chain_ids[i])) continue;
+        remove_entry(chain_ids[i]);
+        ++stats_.entries_pruned;
+    }
 }
 
 void PrefixKVStore::update_pin() {
@@ -343,7 +476,7 @@ void PrefixKVStore::remove_entry(uint64_t id) {
         Entry removed = std::move(entries_[i]);
         if (i + 1 != entries_.size()) entries_[i] = std::move(entries_.back());
         entries_.pop_back();
-        if (pinned_entry_id_ == id) pinned_entry_id_ = 0;
+        if (pinned_entry_id_ == id) update_pin();
         if (removed.node < nodes_.size() && nodes_[removed.node].entry_id == id) {
             nodes_[removed.node].entry_id = 0;
         }
@@ -360,6 +493,16 @@ void PrefixKVStore::remove_entry(uint64_t id) {
 Result<PageId> PrefixKVStore::alloc_hot_page(
     PageId pool_page,
     const std::vector<PageId>& shard_pages) {
+    for (std::size_t r = 0; r < pools_.size(); ++r) {
+        const PageId page = r == 0 ? pool_page : shard_pages[r - 1];
+        const Status st = pools_[r]->retain_cache(page);
+        if (!st.ok()) {
+            for (std::size_t j = 0; j < r; ++j) {
+                (void)pools_[j]->release_cache(j == 0 ? pool_page : shard_pages[j - 1]);
+            }
+            return st;
+        }
+    }
     PageId logical;
     if (!page_free_.empty()) {
         logical = page_free_.back();
@@ -375,22 +518,7 @@ Result<PageId> PrefixKVStore::alloc_hot_page(
             index.resize(static_cast<std::size_t>(logical) + 1u, kInvalidPageId);
         }
     }
-    const Status retain_st = pools_[0]->retain_cache(pool_page);
-    if (!retain_st.ok()) return retain_st;
     for (std::size_t r = 1; r < pools_.size(); ++r) {
-        if (r - 1 >= shard_pages.size() || shard_pages[r - 1] == kInvalidPageId) {
-            (void)pools_[0]->release_cache(pool_page);
-            return Status::invalid_state("prefix cache shard page missing", __FILE__,
-                                         __LINE__);
-        }
-        const Status st = pools_[r]->retain_cache(shard_pages[r - 1]);
-        if (!st.ok()) {
-            (void)pools_[0]->release_cache(pool_page);
-            for (std::size_t j = 1; j < r; ++j) {
-                (void)pools_[j]->release_cache(shard_pages[j - 1]);
-            }
-            return st;
-        }
         shard_hot_index_[r][logical] = shard_pages[r - 1];
     }
     page_index_[logical] = pool_page;
@@ -403,12 +531,14 @@ void PrefixKVStore::release_hot_refs(PageId page) {
     if (page >= page_index_.size()) return;
     const PageId pool_page = page_index_[page];
     if (pool_page == kInvalidPageId) return;
-    (void)pools_[0]->release_cache(pool_page);
-    for (std::size_t r = 1; r < pools_.size(); ++r) {
-        if (page < shard_hot_index_[r].size() &&
-            shard_hot_index_[r][page] != kInvalidPageId) {
-            (void)pools_[r]->release_cache(shard_hot_index_[r][page]);
-            shard_hot_index_[r][page] = kInvalidPageId;
+    if (!pools_.empty()) {
+        (void)pools_[0]->release_cache(pool_page);
+        for (std::size_t r = 1; r < pools_.size(); ++r) {
+            if (page < shard_hot_index_[r].size() &&
+                shard_hot_index_[r][page] != kInvalidPageId) {
+                (void)pools_[r]->release_cache(shard_hot_index_[r][page]);
+                shard_hot_index_[r][page] = kInvalidPageId;
+            }
         }
     }
     if (hot_pages_used_ > 0) --hot_pages_used_;
@@ -495,6 +625,7 @@ void PrefixKVStore::register_entry(SavePlan& plan, std::span<const uint32_t> tok
     entries_.push_back(std::move(entry));
     nodes_[endpoint].entry_id = id;
     ++stats_.saves;
+    prune_chain(id);
 }
 
 Result<uint64_t> PrefixKVStore::save(
@@ -504,7 +635,8 @@ Result<uint64_t> PrefixKVStore::save(
     uint64_t payload,
     hipStream_t stream) {
     bind_pools();
-    if (seqs.rank_count() != pools_.size()) {
+    if ((!pools_.empty() && seqs.rank_count() != pools_.size()) ||
+        (pools_.empty() && seqs.rank_count() != 1u)) {
         return Status::invalid_argument("prefix sequence rank count mismatch", __FILE__,
                                         __LINE__);
     }
@@ -518,8 +650,9 @@ Result<uint64_t> PrefixKVStore::save(
     }
     st = fill_pages(plan, seqs);
     if (!st.ok()) return st;
+    const uint64_t saved_id = next_entry_id_;
     register_entry(plan, tokens, payload);
-    return entries_.back().id;
+    return saved_id;
 }
 
 PrefixKVHit PrefixKVStore::lookup(std::span<const uint32_t> tokens,
@@ -555,7 +688,7 @@ Status PrefixKVStore::restore_pages(
     if (entry == nullptr) {
         return Status::invalid_argument("prefix entry not found", __FILE__, __LINE__);
     }
-    if (seqs.rank_count() != pools_.size()) {
+    if (pools_.empty() || seqs.rank_count() != pools_.size()) {
         return Status::invalid_argument("prefix sequence rank count mismatch", __FILE__,
                                         __LINE__);
     }
@@ -619,16 +752,97 @@ Result<uint32_t> PrefixKVStore::position_for(uint64_t entry_id) const {
 }
 
 Result<uint64_t> PrefixKVStore::evict_lru() {
-    Entry* lru = find_lru_entry(true);
-    if (lru == nullptr) lru = find_lru_entry(false);
-    if (lru == nullptr) {
+    return evict_capacity_entry(kInvalidNode);
+}
+
+Result<uint64_t> PrefixKVStore::evict_capacity_entry(uint32_t prospective_parent) {
+    Entry* victim = find_victim_entry(prospective_parent);
+    if (victim == nullptr) {
         return Status::insufficient_memory("prefix cache has no entries to evict",
                                            __FILE__, __LINE__);
     }
-    const uint64_t id = lru->id;
+    const uint64_t id = victim->id;
     remove_entry(id);
     ++stats_.entries_evicted;
     return id;
+}
+
+Result<uint64_t> PrefixKVStore::evict_for_save(std::span<const uint32_t> tokens,
+                                               uint32_t position) {
+    if (config_.policy != PrefixCachePolicy::KeepAll &&
+        position >= config_.min_prefix_tokens &&
+        tokens.size() >= position &&
+        page_tokens_ > 0u) {
+        const uint32_t query_pages = position / page_tokens_;
+        uint32_t node = 0u;
+        uint32_t consumed = 0u;
+        bool extending_leaf = true;
+        std::vector<uint64_t> ancestor_ids;
+        std::vector<uint32_t> ancestor_positions;
+        std::vector<uint32_t> ancestor_nodes;
+        while (consumed < query_pages) {
+            uint32_t child = kInvalidNode;
+            uint32_t matched_edge_pages = 0u;
+            if (!find_child(node, tokens, query_pages, consumed, child, matched_edge_pages)) {
+                if (!nodes_[node].children.empty()) extending_leaf = false;
+                break;
+            }
+            const uint32_t edge_pages =
+                static_cast<uint32_t>(nodes_[child].edge_pages.size());
+            consumed += matched_edge_pages;
+            if (matched_edge_pages < edge_pages) {
+                extending_leaf = false;
+                break;
+            }
+            node = child;
+            if (nodes_[child].entry_id != 0u) {
+                const Entry* e = find_entry(nodes_[child].entry_id);
+                if (e != nullptr) {
+                    if (e->position == query_pages * page_tokens_) {
+                        const uint64_t id = e->id;
+                        remove_entry(id);
+                        return id;
+                    }
+                    ancestor_ids.push_back(e->id);
+                    ancestor_positions.push_back(e->position);
+                    ancestor_nodes.push_back(child);
+                }
+            }
+        }
+        if (extending_leaf && node != 0u && nodes_[node].children.empty() &&
+            !ancestor_positions.empty()) {
+            const std::vector<uint32_t> child_counts = compute_child_entry_counts();
+            std::size_t first = ancestor_ids.size();
+            while (first > 0u && child_counts[ancestor_nodes[first - 1u]] < 2u) --first;
+            std::vector<uint32_t> tentative(ancestor_positions.begin() + first, ancestor_positions.end());
+            tentative.push_back(position);
+            std::vector<uint32_t> keep;
+            select_retained_positions(config_.policy, tentative, config_.save_interval, keep);
+            uint64_t victim_id = 0u;
+            uint64_t victim_last_used = 0u;
+            for (std::size_t i = first; i < ancestor_ids.size(); ++i) {
+                if (std::binary_search(keep.begin(), keep.end(), ancestor_positions[i])) {
+                    continue;
+                }
+                if (is_pinned(ancestor_ids[i])) continue;
+                const Entry* e = find_entry(ancestor_ids[i]);
+                if (e == nullptr) continue;
+                if (victim_id == 0u || e->last_used < victim_last_used) {
+                    victim_id = e->id;
+                    victim_last_used = e->last_used;
+                }
+            }
+            if (victim_id != 0u) {
+                remove_entry(victim_id);
+                ++stats_.entries_pruned;
+                return victim_id;
+            }
+        }
+        if (consumed < query_pages && !ancestor_nodes.empty()) {
+            return evict_capacity_entry(ancestor_nodes.back());
+        }
+    }
+    return evict_lru();
 }
 
 Result<uint64_t> PrefixKVStore::lru_entry_id() const {
@@ -697,10 +911,9 @@ Status PrefixKVStore::reclaim_pages(uint32_t rank, uint32_t needed) {
     for (uint32_t guard = 0;
          guard < limit && pool->num_truly_free_pages() < needed; ++guard) {
         if (evict_one_leaf({})) continue;
-        Entry* lru = find_lru_entry(true);
-        if (lru == nullptr) lru = find_lru_entry(false);
-        if (lru == nullptr) break;
-        const uint64_t id = lru->id;
+        Entry* victim = find_reclaim_victim();
+        if (victim == nullptr) break;
+        const uint64_t id = victim->id;
         remove_entry(id);
         ++stats_.entries_evicted;
     }

@@ -340,7 +340,12 @@ struct ServeController::Impl {
     }
 
     void store_snapshot(shelf::runtime::mtp::MtpDraftSnapshot&& snapshot) {
-        mtp.snapshots.store(std::move(snapshot), state.config_.prefix_cache_checkpoints);
+        const uint32_t limit = state.prefix_cache_.has_value()
+            ? state.prefix_cache_->checkpoints()
+            : (state.config_.prefix_cache_checkpoints != 0u
+                   ? state.config_.prefix_cache_checkpoints
+                   : shelf::inference::prefix::kAutoCheckpointsMinTarget);
+        mtp.snapshots.store(std::move(snapshot), limit);
     }
 
     void emit_tokens(std::vector<ServeEvent>& events, ServeGeneration& generation) {
@@ -2611,6 +2616,7 @@ ServeStats ServeController::stats() const {
         out.misses = prefix_stats.misses;
         out.restores = prefix_stats.restores;
         out.evictions = prefix_stats.entries_evicted;
+        out.pruned = prefix_stats.entries_pruned;
     }
     const runtime::KVCapacitySnapshot snapshot = impl_->session.kv_capacity_snapshot();
     out.total_pages = snapshot.total_pages;

@@ -114,8 +114,9 @@ Ready.
 | `--working-set-reserve-gib WORKING_SET_RESERVE_GIB` | arena headroom kept free for the working set (0 = size it from the row bucket, default 0) |
 | `--rope-factor {auto,1,2,4}` | static YaRN rope factor forwarded to compute (default auto) |
 | `--prefix-cache {0,1}` | enable prefix cache (default 1) |
-| `--prefix-cache-checkpoints PREFIX_CACHE_CHECKPOINTS` | ホストに保存する prefix checkpoint 数（既定 16） |
+| `--prefix-cache-checkpoints auto\|N` | ホストに保存する prefix checkpoint 数: auto \| 1..65535（既定 auto） |
 | `--prefix-cache-strategy {radix,slot,off}` | prefix cache entry strategy (default radix) |
+| `--prefix-cache-policy {geometric,keep-all,tip-only}` | prefix checkpoint retention policy: geometric \| keep-all \| tip-only (default geometric) |
 | `--prefix-cache-save-interval PREFIX_CACHE_SAVE_INTERVAL` | periodic prefix checkpoint spacing in tokens; 0 disables periodic checkpoints (default 16384) |
 | `--dflash2-model-dir DFLASH2_MODEL_DIR` | DFlash2 draft model directory (enables speculative decoding) |
 | `--dflash2-drafts DFLASH2_DRAFTS` | speculative draft tokens per round (default 7) |
@@ -767,9 +768,14 @@ page を refcount 付きで共有し、GDN state だけを page 単位で保持�
   （[../developer/prefix_cache.md](../developer/prefix_cache.md)）
 
 `--prefix-cache` / `--prefix-cache-checkpoints` / `--prefix-cache-strategy` /
-`--prefix-cache-save-interval` は `shelf-compute` へそのまま転送される。
-`GET /v1/meta` の `prefix_cache_strategy` / `prefix_cache_checkpoints` /
-`prefix_cache_save_interval` が起動時の設定を示す。
+`--prefix-cache-policy` / `--prefix-cache-save-interval` は `shelf-compute` へそのまま転送される。
+`GET /v1/meta` の `prefix_cache_strategy` / `prefix_cache_policy` /
+`prefix_cache_checkpoints` / `prefix_cache_checkpoints_mode` /
+`prefix_cache_checkpoints_display` / `prefix_cache_host_bytes` /
+`prefix_cache_save_interval` が起動時に解決された設定とホスト RAM 確保量を示す。データ並列では、チェックポイント数と確保バイト数は全レプリカの合計である。
+既定の `--prefix-cache-checkpoints auto` と `--prefix-cache-policy geometric` により、
+各セッションの過去 checkpoint は幾何学的に間引かれつつ先端と共通分岐点が保護され、
+利用可能ホスト RAM の 12.5% を目安に枠数が決まる。最低目標の 8 枠を確保する場合も 16 GiB と空き容量から求めた上限を守る。
 prefix cache の VRAM は `--max-concurrent-requests` で決まり、
 `--prefix-cache-checkpoints` は host memory だけを増やす。
 

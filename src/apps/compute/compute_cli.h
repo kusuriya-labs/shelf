@@ -2,6 +2,7 @@
 
 #include <shelf/core/runtime_tuning.h>
 #include <shelf/core/status.h>
+#include <shelf/inference/prefix/prefix_retention.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/io/token_ids.h>
@@ -109,8 +110,10 @@ struct ComputeOptions {
     unsigned long ngram_max_match = 32;
     int ngram_stats = 1;
     int prefix_cache_enabled = 1;
-    unsigned long prefix_cache_checkpoints = 16;
+    unsigned long prefix_cache_checkpoints = 0;
     int prefix_cache_strategy = 0;
+    shelf::inference::prefix::PrefixCachePolicy prefix_cache_policy =
+        shelf::inference::prefix::PrefixCachePolicy::Geometric;
     unsigned long prefix_cache_save_interval = 16384;
     std::string kv_tier_dir;
     unsigned long kv_tier_l2_mib = 1024;

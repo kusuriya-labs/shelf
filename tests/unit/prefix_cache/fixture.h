@@ -103,6 +103,8 @@ void test_captured_boundary(Env& env);
 void test_eviction(Env& env);
 void test_pin(Env& env);
 void test_slot(Env& env);
+void test_geometric_retention(Env& env);
+void test_auto_checkpoints(Env& env);
 void test_tier_formats(Env& env);
 void test_sequence_ring_rewind(Env& env);
 void test_spec_ring(Env& env);

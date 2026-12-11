@@ -18,7 +18,7 @@ CMake オプション（`SHELF_ROCM_ROOT` / `SHELF_LIBCXX_LLVM_ROOT` / `SHELF_LO
 
 `HSA_USERPTR_FOR_PAGED_MEM`、`HSA_USE_SVM`、`HSA_SVM_FOR_PAGED_MEM` のいずれかを
 起動環境で設定すると、compute はこの 3 変数を起動時のまま ROCr に渡す。標準構成では、ホストに常駐する
-embedding、prefix checkpoint、offload 用バッファもドライバの GTT 容量を消費する。
+embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` では利用可能ホスト RAM の 12.5% を目安に、最大 16 GiB で自動決定）、offload 用バッファもドライバの GTT 容量を消費する。
 各 GPU の `/sys/class/drm/card*/device/mem_info_gtt_total` と `mem_info_gtt_used`
 で容量と使用量を確認できる。複数 GPU では、ホストメモリを計上するカードが計算用 GPU と
 異なる場合がある。ホストへの大規模な offload で GTT が不足する場合は、
@@ -216,6 +216,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_TP_GRAPH_DEBUG` | 未設定 | runtime | 設定すると TP segment graph / continuous graph の replay 詳細を stderr へ出力する |
 | `SHELF_MEM_DEBUG` | 未設定 | compute | 設定するとメモリ確保・解放の診断ログを出力する |
 | `SHELF_WS_DEBUG` | 未設定 | runtime | 設定すると program workspace 割り当て詳細を出力する |
+| `SHELF_GDN_PREFIX_STATE_DTYPE` | `fp32` | runtime | prefix cache のホスト側 GDN checkpoint 格納形式（`fp32` / `int8`）。`int8` では 1 slot サイズが減るため `--prefix-cache-checkpoints auto` の自動算出にも反映される |
 | `SHELF_PFXDBG` | 未設定 | runtime | 設定すると prefix cache の検索・保存・復元トレースを出力する |
 | `SHELF_OP_DUMP` / `SHELF_OP_SYNC` / `SHELF_OP_FALLBACK_DEBUG` | 未設定 | runtime | 演算単位のダンプ・同期・fallback 診断（設定時は各種融合が無効化され速度が低下する） |
 | `SHELF_LINEAR_INPUT_DUMP`（`_MAX_ROWS`, `_MAX_TENSORS`） | 未設定 | runtime | linear 入力テンソルをダンプする |

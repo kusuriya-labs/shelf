@@ -148,6 +148,7 @@ int main(int argc, char** argv) {
     config.prefix_cache_strategy = opt.prefix_cache_strategy == 1
         ? shelf::runtime::PrefixCacheStrategy::Slot
         : shelf::runtime::PrefixCacheStrategy::Radix;
+    config.prefix_cache_policy = opt.prefix_cache_policy;
     config.prefix_cache_slot_count = config.prefix_cache_strategy ==
             shelf::runtime::PrefixCacheStrategy::Slot
         ? config.max_concurrent_requests

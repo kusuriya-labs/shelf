@@ -234,8 +234,9 @@ class ComputeHarness:
                  devices: str | None = None,
                  auto_arena: bool = False,
                  prefix_cache_enabled: bool = True,
-                 prefix_cache_checkpoints: int | None = None,
+                 prefix_cache_checkpoints: int | str | None = None,
                  prefix_cache_strategy: str | None = None,
+                 prefix_cache_policy: str | None = None,
                  prefix_cache_save_interval: int | None = None,
                  max_num_batched_tokens: int | None = None,
                  prefill_chunk: int | None = None,
@@ -252,6 +253,7 @@ class ComputeHarness:
         self.prefix_cache_enabled = prefix_cache_enabled
         self.prefix_cache_checkpoints = prefix_cache_checkpoints
         self.prefix_cache_strategy = prefix_cache_strategy
+        self.prefix_cache_policy = prefix_cache_policy
         self.prefix_cache_save_interval = prefix_cache_save_interval
         self.max_num_batched_tokens = max_num_batched_tokens
         self.prefill_chunk = prefill_chunk
@@ -316,6 +318,11 @@ class ComputeHarness:
             strategy = os.environ.get("SHELF_TEST_PREFIX_CACHE_STRATEGY")
         if strategy:
             argv += ["--prefix-cache-strategy", strategy]
+        policy = self.prefix_cache_policy
+        if policy is None:
+            policy = os.environ.get("SHELF_TEST_PREFIX_CACHE_POLICY")
+        if policy:
+            argv += ["--prefix-cache-policy", policy]
         save_interval = self.prefix_cache_save_interval
         if save_interval is None:
             save_interval = _env_int("SHELF_TEST_PREFIX_CACHE_SAVE_INTERVAL")

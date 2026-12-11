@@ -65,6 +65,7 @@ def main() -> int:
         "--prefix-cache-checkpoints", "6",
         "--prefix-cache-save-interval", "4096",
         "--prefix-cache-strategy", "slot",
+        "--prefix-cache-policy", "keep-all",
     ])
     argv = shelf_server.build_compute_argv(opts)
     checker.check("enabled-forwarded", value_of(argv, "--prefix-cache") == "0",
@@ -78,6 +79,57 @@ def main() -> int:
     checker.check("strategy-forwarded",
                   value_of(argv, "--prefix-cache-strategy") == "slot",
                   repr(value_of(argv, "--prefix-cache-strategy")))
+    checker.check("policy-forwarded",
+                  value_of(argv, "--prefix-cache-policy") == "keep-all",
+                  repr(value_of(argv, "--prefix-cache-policy")))
+
+    auto_opts = shelf_server.parse_args([
+        "--model-dir", "models/unused",
+        "--device", "0",
+        "--prefix-cache-checkpoints", "auto",
+        "--prefix-cache-policy", "tip-only",
+    ])
+    auto_argv = shelf_server.build_compute_argv(auto_opts)
+    checker.check("checkpoints-auto-forwarded",
+                  value_of(auto_argv, "--prefix-cache-checkpoints") == "auto",
+                  repr(value_of(auto_argv, "--prefix-cache-checkpoints")))
+    checker.check("policy-tip-only-forwarded",
+                  value_of(auto_argv, "--prefix-cache-policy") == "tip-only",
+                  repr(value_of(auto_argv, "--prefix-cache-policy")))
+    for bad_cp in ("0", "-1", "65536", "abc"):
+        try:
+            shelf_server.parse_args([
+                "--model-dir", "models/unused",
+                "--prefix-cache-checkpoints", bad_cp,
+            ])
+            checker.check(f"checkpoints-reject-{bad_cp}", False, "accepted")
+        except SystemExit:
+            checker.check(f"checkpoints-reject-{bad_cp}", True)
+    try:
+        shelf_server.parse_args([
+            "--model-dir", "models/unused",
+            "--prefix-cache-policy", "lru",
+        ])
+        checker.check("policy-reject-lru", False, "accepted")
+    except SystemExit:
+        checker.check("policy-reject-lru", True)
+
+    from serverlib.compute_client import ComputeCapabilities
+    caps = ComputeCapabilities.from_pong({
+        "event": "pong",
+        "protocol_version": 1,
+        "capabilities": {
+            "prefix_cache": True,
+            "prefix_cache_checkpoints": 36,
+            "prefix_cache_checkpoints_auto": True,
+            "prefix_cache_policy": "geometric",
+            "prefix_cache_host_bytes": 2831155200,
+        },
+    })
+    checker.check("caps-checkpoints", caps.prefix_cache_checkpoints == 36, repr(caps))
+    checker.check("caps-checkpoints-auto", caps.prefix_cache_checkpoints_auto is True, repr(caps))
+    checker.check("caps-policy", caps.prefix_cache_policy == "geometric", repr(caps))
+    checker.check("caps-host-bytes", caps.prefix_cache_host_bytes == 2831155200, repr(caps))
 
     chunk = shelf_server.parse_args([
         "--model-dir", "models/unused",
@@ -131,8 +183,11 @@ def main() -> int:
                   value_of(default_argv, "--prefix-cache-strategy") == "radix",
                   repr(value_of(default_argv, "--prefix-cache-strategy")))
     checker.check("default-checkpoints",
-                  value_of(default_argv, "--prefix-cache-checkpoints") == "16",
+                  value_of(default_argv, "--prefix-cache-checkpoints") == "auto",
                   repr(value_of(default_argv, "--prefix-cache-checkpoints")))
+    checker.check("default-policy",
+                  value_of(default_argv, "--prefix-cache-policy") == "geometric",
+                  repr(value_of(default_argv, "--prefix-cache-policy")))
     checker.check("default-save-interval",
                   value_of(default_argv, "--prefix-cache-save-interval") == "16384",
                   repr(value_of(default_argv, "--prefix-cache-save-interval")))

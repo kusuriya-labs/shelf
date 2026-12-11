@@ -223,4 +223,95 @@ void test_slot(Env& env) {
     free_seq(seq_a, env.stream);
 }
 
+void test_geometric_retention(Env& env) {
+    PrefixCacheConfig config;
+    config.checkpoints = 8;
+    config.min_prefix_tokens = 4;
+    config.save_interval = 4;
+    config.policy = shelf::runtime::PrefixCachePolicy::Geometric;
+    auto cache_opt = make_cache(env, *env.kv_bf16, config);
+    check(cache_opt.has_value(), "geom cache create");
+    if (!cache_opt.has_value()) return;
+    PrefixCache& cache = *cache_opt;
+
+    auto seq_sys = make_seq(env, *env.kv_bf16);
+    auto seq_b = make_seq(env, *env.kv_bf16);
+    auto seq_a = make_seq(env, *env.kv_bf16);
+    check(seq_sys.has_value() && seq_b.has_value() && seq_a.has_value(), "geom seqs");
+    if (!seq_sys.has_value() || !seq_b.has_value() || !seq_a.has_value()) return;
+
+    const std::vector<uint32_t> tokens_sys = make_tokens(8, 50000);
+    check(append_tokens(*seq_sys, 8, env.stream), "geom append sys");
+    check(seed_kv(*env.kv_bf16, *seq_sys, 61, env.stream), "geom seed kv sys");
+    check(seed_state(*env.gdn, seq_sys->slot, 61, env.stream), "geom seed state sys");
+    check(cache.save_input_boundary(*seq_sys, tokens_sys, 8, env.stream).ok(), "geom save sys");
+
+    std::vector<uint32_t> tokens_b = tokens_sys;
+    for (uint32_t i = 0; i < 8; ++i) tokens_b.push_back(60000u + i);
+    check(append_tokens(*seq_b, 16, env.stream), "geom append b");
+    check(seed_kv(*env.kv_bf16, *seq_b, 62, env.stream), "geom seed kv b");
+    check(seed_state(*env.gdn, seq_b->slot, 62, env.stream), "geom seed state b");
+    check(cache.save_input_boundary(*seq_b, tokens_b, 16, env.stream).ok(), "geom save b tip");
+
+    std::vector<uint32_t> tokens_a = tokens_sys;
+    check(append_tokens(*seq_a, 8, env.stream), "geom append a sys");
+    for (uint32_t pos = 12; pos <= 40; pos += 4) {
+        for (uint32_t i = 0; i < 4; ++i) tokens_a.push_back(70000u + pos + i);
+        check(append_tokens(*seq_a, 4, env.stream), "geom append a step");
+        check(seed_kv(*env.kv_bf16, *seq_a, 63 + pos, env.stream), "geom seed kv a");
+        check(seed_state(*env.gdn, seq_a->slot, 63 + pos, env.stream), "geom seed state a");
+        check(cache.save_input_boundary(*seq_a, tokens_a, pos, env.stream).ok(), "geom save a step");
+    }
+
+    const PrefixCacheStats st = cache.stats();
+    check(st.entries_pruned > 0, "geom pruned intermediate checkpoints on GPU cache");
+    check(st.entries_evicted == 0, "geom zero capacity evictions");
+
+    const PrefixHit hit_sys = cache.lookup(tokens_sys);
+    const PrefixHit hit_b = cache.lookup(tokens_b);
+    const PrefixHit hit_a = cache.lookup(tokens_a);
+    check(hit_sys.hit() && hit_sys.state_position == 8, "geom shared branch sys survives");
+    check(hit_b.hit() && hit_b.state_position == 16, "geom sibling session tip survives");
+    check(hit_a.hit() && hit_a.state_position == 40, "geom active session tip survives");
+
+    auto dst = make_seq(env, *env.kv_bf16);
+    check(dst.has_value(), "geom dst");
+    if (dst.has_value()) {
+        check(cache.restore(hit_b.entry_id, *dst, env.stream).ok(), "geom restore sibling tip");
+        if (hipStreamSynchronize(env.stream) == hipSuccess) {
+            check(verify_state(*env.gdn, dst->slot, 62, env.stream),
+                  "geom sibling restored state exact");
+        } else {
+            check(false, "geom restore sync");
+        }
+        free_seq(dst, env.stream);
+    }
+
+    free_seq(seq_a, env.stream);
+    free_seq(seq_b, env.stream);
+    free_seq(seq_sys, env.stream);
+    check(cache.shutdown().ok(), "geom shutdown");
+    check(env.kv_bf16->num_truly_free_pages() == env.kv_bf16->num_pages(),
+          "geom shutdown releases every pool page");
+}
+
+void test_auto_checkpoints(Env& env) {
+    PrefixCacheConfig config;
+    config.checkpoints = 0;
+    config.min_prefix_tokens = 4;
+    config.save_interval = 16384;
+    config.auto_max_concurrent_requests = 4;
+    config.auto_max_seq_len = 524288;
+    config.auto_available_host_ram_bytes = 112ull * 1024ull * 1024ull * 1024ull;
+    auto cache_opt = make_cache(env, *env.kv_bf16, config);
+    check(cache_opt.has_value(), "auto cache create");
+    if (!cache_opt.has_value()) return;
+    PrefixCache& cache = *cache_opt;
+    check(cache.checkpoints_auto(), "auto checkpoints flag true");
+    check(cache.checkpoints() == 32u, "auto c=4 512Ki resolves to 32");
+    check(cache.reserved_bytes() > 0u, "auto reserves host bytes");
+    check(cache.policy() == shelf::runtime::PrefixCachePolicy::Geometric,
+          "auto default policy is geometric");
+}
+
 }

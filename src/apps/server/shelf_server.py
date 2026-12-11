@@ -266,6 +266,7 @@ def build_compute_argv(opts) -> list[str]:
         "--prefix-cache", str(opts.prefix_cache),
         "--prefix-cache-checkpoints", str(opts.prefix_cache_checkpoints),
         "--prefix-cache-strategy", opts.prefix_cache_strategy if opts.prefix_cache_strategy != "off" else "radix",
+        "--prefix-cache-policy", opts.prefix_cache_policy,
         "--prefix-cache-save-interval", str(opts.prefix_cache_save_interval),
     ]
     if opts.kv_vram_tokens is not None:
@@ -767,6 +768,18 @@ def tree_budget_value(text: str):
         raise argparse.ArgumentTypeError("expected an integer or auto") from exc
 
 
+def prefix_cache_checkpoints_value(text: str):
+    if text == "auto":
+        return text
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected auto or an integer between 1 and 65535") from exc
+    if not 1 <= value <= 65535:
+        raise argparse.ArgumentTypeError("must be between 1 and 65535")
+    return value
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Shelf Server")
     parser.add_argument("--model-dir", required=True, help="model directory")
@@ -867,11 +880,15 @@ def parse_args(argv=None):
                         help="static YaRN rope factor forwarded to compute (default auto)")
     parser.add_argument("--prefix-cache", type=int, default=1, choices=(0, 1),
                         help="enable prefix cache (default 1)")
-    parser.add_argument("--prefix-cache-checkpoints", type=int, default=16,
-                        help="ホストに保存する prefix checkpoint 数（既定 %(default)s）")
+    parser.add_argument("--prefix-cache-checkpoints", type=prefix_cache_checkpoints_value,
+                        default="auto", metavar="auto|N",
+                        help="ホストに保存する prefix checkpoint 数: auto | 1..65535（既定 %(default)s）")
     parser.add_argument("--prefix-cache-strategy", default="radix",
                         choices=("radix", "slot", "off"),
                         help="prefix cache entry strategy (default radix)")
+    parser.add_argument("--prefix-cache-policy", default="geometric",
+                        choices=("geometric", "keep-all", "tip-only"),
+                        help="prefix checkpoint retention policy: geometric | keep-all | tip-only (default geometric)")
     parser.add_argument("--prefix-cache-save-interval", type=int, default=16384,
                         help="periodic prefix checkpoint spacing in tokens; "
                              "0 disables periodic checkpoints (default 16384)")
@@ -1046,8 +1063,8 @@ def parse_args(argv=None):
         parser.error("--dflash2-tree-budget must be between 0 and 512")
     if opts.dflash2_tree_budget not in (0, "auto") and not opts.dflash2_model_dir:
         parser.error("--dflash2-tree-budget requires --dflash2-model-dir")
-    if not 1 <= opts.prefix_cache_checkpoints <= 65535:
-        parser.error("--prefix-cache-checkpoints must be between 1 and 65535")
+    if opts.prefix_cache_checkpoints != "auto" and not 1 <= opts.prefix_cache_checkpoints <= 65535:
+        parser.error("--prefix-cache-checkpoints must be auto or between 1 and 65535")
     if not 0 <= opts.prefix_cache_save_interval <= 65536:
         parser.error("--prefix-cache-save-interval must be between 0 and 65536")
     if not 1 <= opts.dflash2_drafts <= 15:
@@ -1338,6 +1355,50 @@ async def _serve(opts) -> int:
         else default_presence_penalty
     )
 
+    raw_cap_checkpoints = getattr(compute.capabilities, "prefix_cache_checkpoints", None)
+    cap_checkpoints = (
+        raw_cap_checkpoints
+        if isinstance(raw_cap_checkpoints, int) and not isinstance(raw_cap_checkpoints, bool)
+        else None
+    )
+    raw_cap_policy = getattr(compute.capabilities, "prefix_cache_policy", None)
+    cap_policy = (
+        raw_cap_policy
+        if isinstance(raw_cap_policy, str) and raw_cap_policy
+        else None
+    )
+    raw_cap_host_bytes = getattr(compute.capabilities, "prefix_cache_host_bytes", None)
+    cap_host_bytes = (
+        raw_cap_host_bytes
+        if isinstance(raw_cap_host_bytes, int) and not isinstance(raw_cap_host_bytes, bool)
+        else 0
+    )
+    resolved_prefix_checkpoints = (
+        cap_checkpoints
+        if cap_checkpoints is not None
+        else (0 if not compute.capabilities.prefix_cache else opts.prefix_cache_checkpoints)
+    )
+    resolved_prefix_policy = (
+        cap_policy if cap_policy is not None else (
+            "keep-all" if opts.prefix_cache_strategy == "slot" else opts.prefix_cache_policy)
+    )
+    resolved_prefix_host_bytes = cap_host_bytes
+    auto_checkpoints = getattr(compute.capabilities, "prefix_cache_checkpoints_auto", None)
+    if not isinstance(auto_checkpoints, bool):
+        auto_checkpoints = opts.prefix_cache_checkpoints == "auto"
+    prefix_checkpoints_mode = "auto" if auto_checkpoints else "explicit"
+    prefix_checkpoints_display = (
+        f"auto -> {resolved_prefix_checkpoints}"
+        if (compute.capabilities.prefix_cache and prefix_checkpoints_mode == "auto"
+            and isinstance(resolved_prefix_checkpoints, int))
+        else str(resolved_prefix_checkpoints)
+    )
+    prefix_host_ram_desc = (
+        f"{resolved_prefix_host_bytes / (1024 ** 3):.2f} GiB"
+        if resolved_prefix_host_bytes >= 1024 ** 3
+        else f"{resolved_prefix_host_bytes / (1024 ** 2):.1f} MiB"
+    )
+
     server_meta = {
         "model": opts.model,
         "max_seq_len": opts.max_seq_len,
@@ -1367,7 +1428,11 @@ async def _serve(opts) -> int:
         "kv_cache_dtype": opts.kv_cache_dtype,
         "working_set_reserve_gib": opts.working_set_reserve_gib,
         "prefix_cache_strategy": opts.prefix_cache_strategy,
-        "prefix_cache_checkpoints": opts.prefix_cache_checkpoints,
+        "prefix_cache_policy": resolved_prefix_policy,
+        "prefix_cache_checkpoints": resolved_prefix_checkpoints,
+        "prefix_cache_checkpoints_mode": prefix_checkpoints_mode,
+        "prefix_cache_checkpoints_display": prefix_checkpoints_display,
+        "prefix_cache_host_bytes": resolved_prefix_host_bytes,
         "prefix_cache_save_interval": opts.prefix_cache_save_interval,
         "speculative": speculative,
         "reasoning": {
@@ -1421,7 +1486,9 @@ async def _serve(opts) -> int:
     _log(_banner("Prefix cache:",
                  f"{'enabled' if compute.capabilities.prefix_cache else 'disabled'} "
                  f"(strategy={opts.prefix_cache_strategy}, "
-                 f"checkpoints={opts.prefix_cache_checkpoints}, "
+                 f"policy={resolved_prefix_policy}, "
+                 f"checkpoints={prefix_checkpoints_display}, "
+                 f"host_ram={prefix_host_ram_desc}, "
                  f"save_interval={opts.prefix_cache_save_interval}, "
                  f"capabilities.prefix_cache="
                  f"{str(compute.capabilities.prefix_cache).lower()})"))

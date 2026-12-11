@@ -1,5 +1,6 @@
 #pragma once
 
+#include <shelf/inference/prefix/prefix_retention.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/core/memory/arena.h>
@@ -45,6 +46,8 @@ class PrefixSequenceSet {
 struct PrefixKVConfig {
     uint32_t min_prefix_tokens = 64;
     uint32_t entry_capacity = 0;
+    PrefixCachePolicy policy = PrefixCachePolicy::Geometric;
+    uint32_t save_interval = kDefaultPrefixSaveInterval;
 };
 
 struct PrefixKVStats {
@@ -55,6 +58,7 @@ struct PrefixKVStats {
     uint64_t misses = 0;
     uint64_t restores = 0;
     uint64_t entries_evicted = 0;
+    uint64_t entries_pruned = 0;
     uint64_t pages_evicted = 0;
     uint32_t entries = 0;
     uint32_t hot_pages = 0;
@@ -78,6 +82,10 @@ class PrefixKVStore {
         gpu::GpuArena& arena,
         PagedKVPool& kv0,
         const std::vector<PagedKVPool*>& extra_rank_kvs,
+        const PrefixKVConfig& config);
+
+    static Result<PrefixKVStore> create_detached(
+        uint32_t page_tokens,
         const PrefixKVConfig& config);
 
     PrefixKVStore(PrefixKVStore&&) noexcept;
@@ -104,8 +112,10 @@ class PrefixKVStore {
     Result<uint64_t> payload_for(uint64_t entry_id) const;
     Result<uint32_t> position_for(uint64_t entry_id) const;
     Result<uint64_t> evict_lru();
+    Result<uint64_t> evict_for_save(std::span<const uint32_t> tokens, uint32_t position);
     Result<uint64_t> lru_entry_id() const;
     std::vector<uint64_t> lru_entry_ids() const;
+    PrefixCachePolicy policy() const noexcept { return config_.policy; }
 
     Status erase(uint64_t entry_id);
 
@@ -170,7 +180,13 @@ class PrefixKVStore {
     uint32_t alloc_node();
     void remove_node(uint32_t node);
     Entry* find_entry(uint64_t id);
+    const Entry* find_entry(uint64_t id) const;
     Entry* find_lru_entry(bool skip_pinned);
+    std::vector<uint32_t> compute_child_entry_counts() const;
+    Entry* find_victim_entry(uint32_t prospective_parent = kInvalidNode);
+    Result<uint64_t> evict_capacity_entry(uint32_t prospective_parent);
+    Entry* find_reclaim_victim();
+    void prune_chain(uint64_t tip_entry_id);
     void remove_entry(uint64_t id);
     void update_pin();
     bool is_pinned(uint64_t id) const noexcept {

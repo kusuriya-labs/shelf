@@ -36,7 +36,11 @@ void test_packed_rank_capture(Env& env) {
     check(!PrefixCache::create(*env.arena, bindings, config, {rank}).ok(), "reject invalid GDN dtype");
     setenv("SHELF_GDN_PREFIX_STATE_DTYPE", "", 1);
     {
+        auto single = PrefixCache::create(*env.arena, bindings, config);
         auto empty_env = PrefixCache::create(*env.arena, bindings, config, {rank});
+        check(single.ok() && empty_env.ok() &&
+              empty_env.value().reserved_bytes() == 2u * single.value().reserved_bytes(),
+              "checkpoint includes state from both ranks");
         check(empty_env.ok() && empty_env.value().shutdown().ok(), "empty GDN dtype defaults to fp32");
     }
     setenv("SHELF_GDN_PREFIX_STATE_DTYPE", "int8", 1);

@@ -106,6 +106,7 @@ struct ServeStats {
     uint64_t misses = 0;
     uint64_t restores = 0;
     uint64_t evictions = 0;
+    uint64_t pruned = 0;
     uint64_t page_tokens = 0;
     uint64_t total_pages = 0;
     uint64_t used_pages = 0;

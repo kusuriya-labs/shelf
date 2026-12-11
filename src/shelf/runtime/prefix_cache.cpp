@@ -8,6 +8,7 @@
 #include <string_view>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <tuple>
@@ -222,7 +223,7 @@ HostLayout make_host_layout(const std::vector<PrefixRank>& ranks,
     layout.ring = offset;
     offset += align_host(ring_bytes);
     layout.ring_bytes = ring_bytes;
-    layout.slot_bytes = offset == 0u ? 1u : offset;
+    layout.slot_bytes = offset;
     return layout;
 }
 
@@ -400,13 +401,13 @@ class FamilyPrefixState {
         gpu::GpuArena& arena,
         const PrefixStateBindings& bindings,
         const std::vector<PrefixCacheRankContext>& extra_ranks,
-        const PrefixCacheConfig& config) {
+        const PrefixCacheConfig& config,
+        CheckpointAutoPlan& resolved_plan_out) {
         const char* dtype = std::getenv("SHELF_GDN_PREFIX_STATE_DTYPE");
         const std::string_view format = (dtype != nullptr && dtype[0] != '\0') ? dtype : "fp32";
         if (format != "fp32" && format != "int8")
             return Status::invalid_argument("SHELF_GDN_PREFIX_STATE_DTYPE requires fp32 or int8", __FILE__, __LINE__);
         auto state = std::unique_ptr<FamilyPrefixState>(new FamilyPrefixState());
-        state->checkpoints_ = config.checkpoints;
         state->capture_slots_ = config.capture_slots;
         state->ranks_.reserve(1u + extra_ranks.size());
         {
@@ -432,16 +433,38 @@ class FamilyPrefixState {
         state->exact_layout_ = make_host_layout(state->ranks_, config.spec_ring_bytes, false);
         state->layout_ = format == "int8"
             ? make_host_layout(state->ranks_, config.spec_ring_bytes, true) : state->exact_layout_;
+        if (state->layout_.slot_bytes == 0u &&
+            (config.shared_kv_tier || !config.kv_tier_dir.empty())) {
+            state->layout_.slot_bytes = 1u;
+            state->exact_layout_.slot_bytes = 1u;
+        }
+        CheckpointAutoRequest plan_req;
+        plan_req.policy = config.policy;
+        plan_req.requested_checkpoints = config.checkpoints;
+        plan_req.max_concurrent_requests =
+            config.auto_max_concurrent_requests != 0u ? config.auto_max_concurrent_requests : 1u;
+        plan_req.max_seq_len = config.auto_max_seq_len;
+        plan_req.save_interval = config.save_interval;
+        plan_req.slot_bytes = state->layout_.slot_bytes;
+        plan_req.available_host_ram_bytes = config.auto_available_host_ram_bytes;
+        resolved_plan_out = resolve_prefix_cache_checkpoints(plan_req);
+        const uint32_t checkpoints = resolved_plan_out.checkpoints;
+        if (checkpoints == 0u ||
+            state->layout_.slot_bytes > std::numeric_limits<std::size_t>::max() / checkpoints) {
+            return Status::insufficient_memory("prefix checkpoint exceeds host memory budget",
+                                               __FILE__, __LINE__);
+        }
+        state->checkpoints_ = checkpoints;
         const Status allocate_st =
-            state->host_.allocate(state->layout_.slot_bytes * config.checkpoints);
+            state->host_.allocate(state->layout_.slot_bytes * checkpoints);
         if (!allocate_st.ok()) return allocate_st;
-        state->ring_length_.assign(config.checkpoints, 0u);
-        state->ring_next_.assign(config.checkpoints, 0u);
-        state->ring_saved_.assign(config.checkpoints, 0u);
+        state->ring_length_.assign(checkpoints, 0u);
+        state->ring_next_.assign(checkpoints, 0u);
+        state->ring_saved_.assign(checkpoints, 0u);
         for (uint32_t i = config.capture_slots; i-- > 0;) {
             state->capture_free_.push_back(i);
         }
-        for (uint32_t i = config.checkpoints; i-- > 0;) {
+        for (uint32_t i = checkpoints; i-- > 0;) {
             state->check_free_.push_back(i);
         }
         return state;
@@ -515,6 +538,7 @@ class FamilyPrefixState {
                 scope.emplace(created.release());
                 use = rank.stream;
             }
+            if (rank.active_pools().empty()) continue;
             if (rank.capture.empty()) {
                 return Status::invalid_state("prefix capture pool missing", __FILE__, __LINE__);
             }
@@ -538,7 +562,7 @@ class FamilyPrefixState {
     Status restore_active(uint32_t check_slot, const PrefixSequenceSetAdapter& seqs,
                           uint32_t boundary, hipStream_t stream, std::byte* exact = nullptr) {
         std::byte* slot_ptr = host_slot(check_slot);
-        if (slot_ptr == nullptr) {
+        if (check_slot >= checkpoints_) {
             return Status::invalid_argument("prefix checkpoint slot out of range",
                                             __FILE__, __LINE__);
         }
@@ -551,6 +575,7 @@ class FamilyPrefixState {
     Status transfer(const PrefixSequenceSetAdapter& seqs, uint32_t boundary, hipStream_t stream,
                     const HostLayout& layout, std::byte* base, hipMemcpyKind direction,
                     std::optional<uint32_t> capture_slot = {}) {
+        if (layout.slot_bytes == 0u) return Status::make_ok();
         if (!base) return Status::invalid_argument("invalid prefix checkpoint", __FILE__, __LINE__);
         for (uint32_t r = 0; r < ranks_.size(); ++r) {
             PrefixRank& rank = ranks_[r];
@@ -562,6 +587,7 @@ class FamilyPrefixState {
                 scope.emplace(created.release());
                 use = rank.stream;
             }
+            if (rank.active_pools().empty()) continue;
             if (capture_slot && rank.capture.empty()) {
                 return Status::invalid_state("prefix capture pool missing", __FILE__, __LINE__);
             }
@@ -835,23 +861,33 @@ Result<PrefixCache> PrefixCache::create(
         return Status::unsupported("kv-tier requires rotg4:s0 for RotG4 KV", __FILE__, __LINE__);
     }
 
-    if (config.checkpoints == 0u) {
-        return Status::invalid_argument("prefix checkpoints must be > 0", __FILE__,
-                                        __LINE__);
+    PrefixCacheConfig resolved_config = config;
+    if (config.checkpoints > inference::prefix::kMaxPrefixCheckpoints ||
+        config.slot_count >= inference::prefix::kMaxPrefixCheckpoints) {
+        return Status::invalid_argument("prefix checkpoint count out of range", __FILE__, __LINE__);
     }
     uint32_t reuse_slots = 0u;
-    if (config.strategy == PrefixCacheStrategy::Slot) {
-        reuse_slots = config.slot_count != 0u
-            ? config.slot_count
-            : config.checkpoints - 1u;
-        if (reuse_slots == 0u || reuse_slots + 1u > config.checkpoints) {
+    if (resolved_config.strategy == PrefixCacheStrategy::Slot) {
+        resolved_config.policy = PrefixCachePolicy::KeepAll;
+        if (resolved_config.slot_count != 0u) {
+            reuse_slots = resolved_config.slot_count;
+            if (resolved_config.checkpoints == 0u) {
+                resolved_config.checkpoints = reuse_slots + 1u;
+            }
+        } else if (resolved_config.checkpoints >= 2u) {
+            reuse_slots = resolved_config.checkpoints - 1u;
+        }
+        if (reuse_slots == 0u || reuse_slots + 1u > resolved_config.checkpoints) {
             return Status::invalid_argument(
                 "slot strategy needs slot_count + 1 checkpoints", __FILE__,
                 __LINE__);
         }
     }
-    auto state = FamilyPrefixState::create(arena, bindings, extra_ranks, config);
+    CheckpointAutoPlan resolved_plan;
+    auto state = FamilyPrefixState::create(
+        arena, bindings, extra_ranks, resolved_config, resolved_plan);
     if (!state.ok()) return state.status();
+    resolved_config.checkpoints = resolved_plan.checkpoints;
 
     std::vector<PagedKVPool*> extra_kv;
     extra_kv.reserve(extra_ranks.size());
@@ -863,18 +899,39 @@ Result<PrefixCache> PrefixCache::create(
         extra_kv.push_back(ctx.active_kv);
     }
     PrefixKVConfig kv_config;
-    kv_config.min_prefix_tokens = config.min_prefix_tokens;
-    kv_config.entry_capacity = config.checkpoints;
+    kv_config.min_prefix_tokens = resolved_config.min_prefix_tokens;
+    kv_config.entry_capacity = resolved_plan.checkpoints;
+    kv_config.policy = resolved_config.policy;
+    kv_config.save_interval = resolved_config.save_interval;
     auto kv = PrefixKVStore::create(arena, active_kv_pool, extra_kv, kv_config);
     if (!kv.ok()) return kv.status();
 
     PrefixCache cache;
-    cache.config_ = config;
+    cache.config_ = resolved_config;
+    cache.resolved_plan_ = resolved_plan;
     cache.page_tokens_ = active_kv_pool.page_tokens();
     cache.state_ = state.release();
     cache.kv_ = std::make_unique<PrefixKVStore>(kv.release());
     cache.aux_ = std::make_shared<AuxTable>();
-    cache.captures_.resize(config.capture_slots);
+    cache.captures_.resize(resolved_config.capture_slots);
+    const double slot_mib = static_cast<double>(resolved_plan.slot_bytes) / (1024.0 * 1024.0);
+    const double host_gib = static_cast<double>(cache.state_->host_bytes()) /
+        (1024.0 * 1024.0 * 1024.0);
+    std::fprintf(
+        stderr,
+        "[prefix_cache] strategy=%s policy=%s checkpoints=%u (%s, want=%u, held_per_seq=%u, "
+        "slot=%.1f MiB, host_ram=%.2f GiB, bound=%s) save_interval=%u\n",
+        resolved_config.strategy == PrefixCacheStrategy::Slot ? "slot" : "radix",
+        prefix_cache_policy_name(kv_config.policy),
+        resolved_plan.checkpoints,
+        resolved_plan.is_auto ? "auto" : "explicit",
+        resolved_plan.want,
+        resolved_plan.held_per_seq,
+        slot_mib,
+        host_gib,
+        checkpoint_auto_bound_name(resolved_plan.bound),
+        resolved_config.save_interval);
+    std::fflush(stderr);
     if (config.shared_kv_tier != nullptr || !config.kv_tier_dir.empty()) {
         if (!extra_ranks.empty()) {
             return Status::unsupported(
@@ -985,6 +1042,17 @@ Result<uint32_t> PrefixCache::acquire_state_slot(hipStream_t) {
     auto checkpoint = state_->acquire_checkpoint_slot();
     if (checkpoint.ok()) return checkpoint;
     auto evicted = kv_->evict_lru();
+    if (!evicted.ok()) return checkpoint;
+    return state_->acquire_checkpoint_slot();
+}
+
+Result<uint32_t> PrefixCache::acquire_state_slot_for_save(
+    std::span<const uint32_t> tokens,
+    uint32_t position,
+    hipStream_t) {
+    auto checkpoint = state_->acquire_checkpoint_slot();
+    if (checkpoint.ok()) return checkpoint;
+    auto evicted = kv_->evict_for_save(tokens, position);
     if (!evicted.ok()) return checkpoint;
     return state_->acquire_checkpoint_slot();
 }
@@ -1199,7 +1267,7 @@ Status PrefixCache::save_input_boundary(
                                      __LINE__);
     }
     if (seqs.has_unprotected_sink_page(seq.position)) return Status::make_ok();
-    auto checkpoint = acquire_state_slot(stream);
+    auto checkpoint = acquire_state_slot_for_save(tokens, input_len, stream);
     if (!checkpoint.ok()) return checkpoint.status();
     const uint32_t check_slot = checkpoint.value();
     Status st = state_->save_active(check_slot, seqs, seq.position, stream);
@@ -1377,7 +1445,7 @@ Result<bool> PrefixCache::commit_captured_checkpoint(
         }
         return false;
     }
-    auto checkpoint = acquire_state_slot(stream);
+    auto checkpoint = acquire_state_slot_for_save(saved_tokens, boundary, stream);
     if (!checkpoint.ok()) {
         return checkpoint.status();
     }
@@ -1674,6 +1742,7 @@ PrefixCacheStats PrefixCache::stats() const noexcept {
         out.misses = kv_stats.misses;
         out.restores = kv_stats.restores;
         out.entries_evicted = kv_stats.entries_evicted;
+        out.entries_pruned = kv_stats.entries_pruned;
         out.pages_evicted = kv_stats.pages_evicted;
         out.entries = kv_stats.entries;
         out.used_pages = kv_stats.hot_pages;

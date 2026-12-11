@@ -256,9 +256,10 @@ void compute_usage(const char* prog) {
     printf("                                 (executor workspace allocated after the\n");
     printf("                                 memory plan; 0 = size it from the row\n");
     printf("                                 bucket, default 0)\n");
-    printf("  --prefix-cache-checkpoints N   stored prefix checkpoints in host memory\n");
-    printf("                                 (default 16)\n");
+    printf("  --prefix-cache-checkpoints MODE  stored prefix checkpoints in host memory:\n");
+    printf("                                 auto | 1..65535 (default auto)\n");
     printf("  --prefix-cache-strategy MODE   radix | slot (default radix)\n");
+    printf("  --prefix-cache-policy MODE     geometric | keep-all | tip-only (default geometric)\n");
     printf("  --prefix-cache-save-interval N  periodic checkpoint spacing in tokens;\n");
     printf("                                 0 = disable periodic checkpoints (default 16384)\n");
     printf("  --kv-tier-dir PATH     optional L2/L3 kv-tier NVMe cache directory (default disabled)\n");
@@ -339,6 +340,7 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
     auto& prefix_cache_enabled = opt.prefix_cache_enabled;
     auto& prefix_cache_checkpoints = opt.prefix_cache_checkpoints;
     auto& prefix_cache_strategy = opt.prefix_cache_strategy;
+    auto& prefix_cache_policy = opt.prefix_cache_policy;
     auto& prefix_cache_save_interval = opt.prefix_cache_save_interval;
     auto& working_set_reserve_gib = opt.working_set_reserve_gib;
     auto& rope_factor = opt.rope_factor;
@@ -619,9 +621,12 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             }
         } else if (std::strcmp(argv[i], "--prefix-cache-checkpoints") == 0 &&
                    i + 1 < argc) {
-            if (!parse_uint(argv[++i], prefix_cache_checkpoints) ||
-                prefix_cache_checkpoints == 0 || prefix_cache_checkpoints > 65535) {
-                fprintf(stderr, "bad --prefix-cache-checkpoints (expected 1..65535)\n");
+            const char* value = argv[++i];
+            if (std::strcmp(value, "auto") == 0) {
+                prefix_cache_checkpoints = 0;
+            } else if (!parse_uint(value, prefix_cache_checkpoints) ||
+                       prefix_cache_checkpoints == 0 || prefix_cache_checkpoints > 65535) {
+                fprintf(stderr, "bad --prefix-cache-checkpoints (expected auto or 1..65535)\n");
                 return kComputeParseError;
             }
         } else if (std::strcmp(argv[i], "--prefix-cache-strategy") == 0 &&
@@ -633,6 +638,13 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 prefix_cache_strategy = 1;
             } else {
                 fprintf(stderr, "bad --prefix-cache-strategy (expected radix or slot)\n");
+                return kComputeParseError;
+            }
+        } else if (std::strcmp(argv[i], "--prefix-cache-policy") == 0 &&
+                   i + 1 < argc) {
+            const char* value = argv[++i];
+            if (!shelf::inference::prefix::parse_prefix_cache_policy(value, prefix_cache_policy)) {
+                fprintf(stderr, "bad --prefix-cache-policy (expected geometric, keep-all, or tip-only)\n");
                 return kComputeParseError;
             }
         } else if (std::strcmp(argv[i], "--prefix-cache-save-interval") == 0 &&

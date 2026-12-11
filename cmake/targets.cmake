@@ -418,6 +418,7 @@ target_compile_options(shelf_inference_scheduling PRIVATE -Wall -Wextra -Wpedant
 # per-family adapter.
 add_library(shelf_inference_prefix STATIC
     src/shelf/inference/prefix/prefix_kv_cache.cpp
+    src/shelf/inference/prefix/prefix_retention.cpp
 )
 target_compile_features(shelf_inference_prefix PRIVATE cxx_std_20)
 target_include_directories(shelf_inference_prefix PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")

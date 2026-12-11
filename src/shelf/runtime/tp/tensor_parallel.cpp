@@ -197,8 +197,11 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
         prefix_config.capture_slots = config.max_scheduled_requests;
         prefix_config.spec_ring_bytes = config.prefix_spec_ring_bytes;
         prefix_config.strategy = config.prefix_strategy;
+        prefix_config.policy = config.prefix_policy;
         prefix_config.slot_count = config.prefix_slot_count;
         prefix_config.save_interval = config.prefix_save_interval;
+        prefix_config.auto_max_concurrent_requests = config.max_scheduled_requests;
+        prefix_config.auto_max_seq_len = config.max_seq_len;
         if (prefix_config.strategy == PrefixCacheStrategy::Slot) {
             prefix_config.checkpoints = prefix_config.slot_count + 1u;
             prefix_config.capture_slots = 0u;
@@ -565,6 +568,7 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         rank_config.prefix_checkpoints = config.prefix_checkpoints;
         rank_config.prefix_spec_ring_bytes = config.prefix_spec_ring_bytes;
         rank_config.prefix_strategy = config.prefix_strategy;
+        rank_config.prefix_policy = config.prefix_policy;
         rank_config.prefix_slot_count = config.prefix_slot_count;
         rank_config.prefix_save_interval = config.prefix_save_interval;
         rank_config.load_private_weights = config.load_private_weights;
