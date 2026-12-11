@@ -1619,9 +1619,8 @@ Result<PendingBatch> submit_co_batch(
         }
         return ctx.model_state.kv_bf16.k_pool;
     };
+    const auto live_stage_key = ::shelf::execution::qsa_two_stage_graph_key(ctx);
     const void* const live_kv_pool_ptr = snapshot_kv_pool_ptr();
-    const void* const live_qsa_pooled_base = ctx.model_state.qsa.pooled_base;
-    const void* const live_qsa_partial_base = ctx.model_state.qsa.partial_base;
     const void* const live_ple_conv_base = ctx.model_state.ple_conv.base;
     const bool live_first_stage = !stage_enabled || executor.config.stage.first();
     const bool live_last_stage = last_stage;
@@ -1694,8 +1693,9 @@ Result<PendingBatch> submit_co_batch(
             s.input_mask_bytes != live_input_mask_bytes ||
             s.batch_context_ptr != executor.batch_context ||
             s.kv_pool_ptr != live_kv_pool_ptr ||
-            s.qsa_pooled_base != live_qsa_pooled_base ||
-            s.qsa_partial_base != live_qsa_partial_base ||
+            s.qsa_stage_key != live_stage_key ||
+            s.rotg4_view != ctx.model_state.kv_rotg4 ||
+            s.qsa_view != ctx.model_state.qsa ||
             s.ple_conv_base != live_ple_conv_base) {
             return false;
         }
@@ -2316,8 +2316,9 @@ Result<PendingBatch> submit_co_batch(
                             gslot->presence_bitset_words = live_presence_words;
                             gslot->batch_context_ptr = executor.batch_context;
                             gslot->kv_pool_ptr = live_kv_pool_ptr;
-                            gslot->qsa_pooled_base = live_qsa_pooled_base;
-                            gslot->qsa_partial_base = live_qsa_partial_base;
+                            gslot->qsa_stage_key = live_stage_key;
+                            gslot->rotg4_view = ctx.model_state.kv_rotg4;
+                            gslot->qsa_view = ctx.model_state.qsa;
                             gslot->ple_conv_base = live_ple_conv_base;
                             gslot->tree_anc_offsets = options.tree_anc_offsets;
                             gslot->tree_anc_positions = options.tree_anc_positions;

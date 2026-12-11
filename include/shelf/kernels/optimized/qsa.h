@@ -45,6 +45,7 @@ inline constexpr uint32_t kQsaCoarseGroupSize = 16u;
 inline constexpr uint32_t kQsaCoarseMaxTopM = 512u;
 
 struct QsaTwoStageConfig {
+    bool operator==(const QsaTwoStageConfig&) const noexcept = default;
     bool enabled = true;
     uint32_t coarse_top_m = 256u;
     uint32_t min_blocks = 147456u;

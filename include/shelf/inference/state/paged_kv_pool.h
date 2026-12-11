@@ -101,6 +101,7 @@ struct PagedKVPoolFP8View {
 inline constexpr uint32_t kInvalidSinkSlot = 0xFFFFFFFFu;
 
 struct PagedKVPoolRotG4View {
+    bool operator==(const PagedKVPoolRotG4View&) const noexcept = default;
     uint8_t* k_pool = nullptr;
     uint8_t* v_pool = nullptr;
     uint8_t* k_host_pool = nullptr;
@@ -340,11 +341,8 @@ class PagedKVPool {
     gpu::Tensor v_pool_;
     HostBufPtr k_host_buf_;
     HostBufPtr v_host_buf_;
-    HostBufPtr evict_ring_buf_;
     uint8_t* k_host_dev_ = nullptr;
     uint8_t* v_host_dev_ = nullptr;
-    void* evict_ring_dev_ = nullptr;
-    uint32_t evict_ring_cursor_ = 0u;
     std::size_t host_reserved_bytes_ = 0u;
     uint32_t vram_num_pages_ = 0u;
     uint32_t host_num_pages_ = 0u;
@@ -352,6 +350,7 @@ class PagedKVPool {
     std::vector<uint32_t> host_free_list_;
     std::vector<uint32_t> host_page_epoch_;
     gpu::Tensor d_host_page_epoch_;
+    bool reset_far_lru_tags_ = false;
     std::vector<uint8_t> host_epoch_dirty_;
     std::vector<uint32_t> pending_host_epoch_pages_;
     gpu::Tensor far_lru_memory_;

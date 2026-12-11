@@ -50,6 +50,7 @@ struct QsaKeyState {
 };
 
 struct QsaKeyStatePoolDeviceView {
+    bool operator==(const QsaKeyStatePoolDeviceView&) const noexcept = default;
     bf16_t* pooled_base = nullptr;
     uint16_t* pooled_scales_base = nullptr;
     bf16_t* coarse_base = nullptr;

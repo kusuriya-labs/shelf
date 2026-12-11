@@ -497,8 +497,7 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     }
     const uint32_t vram_tokens_cap =
         state.config_.kv_cache_dtype == kernel::KVCacheDType::ROTG4
-            ? (state.config_.kv_vram_tokens != 0u ? state.config_.kv_vram_tokens
-                                                  : state::kv_vram_tokens_override())
+            ? state.config_.kv_vram_tokens
             : 0u;
     const uint32_t required_pages = vram_tokens_cap > 0u
         ? (ceil_div(vram_tokens_cap, state.config_.page_tokens) + 1u)

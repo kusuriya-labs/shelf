@@ -40,8 +40,9 @@ __device__ __forceinline__ void rotg4_far_lru_invalidate_host_blk(
         (static_cast<uint64_t>(set) << 3u);
 #pragma unroll
     for (uint32_t w = 0u; w < 8u; ++w) {
-        if ((set_tags[w] & 0xFFFFFFFFull) == static_cast<uint64_t>(phys_blk)) {
-            set_tags[w] = 0ull;
+        const uint64_t tag = __atomic_load_n(set_tags + w, __ATOMIC_RELAXED);
+        if (tag != 0ull && static_cast<uint32_t>(tag) == phys_blk) {
+            __atomic_store_n(set_tags + w, 0ull, __ATOMIC_RELAXED);
         }
     }
 }
@@ -148,7 +149,7 @@ __device__ __forceinline__ void rotg4_far_lru_step_a2(
                         ++local_hits;
                     } else {
                         uint32_t victim = 8u;
-                        uint32_t best_tick = 0xFFFFFFFFu;
+                        uint32_t oldest_age = 0u;
 #pragma unroll
                         for (uint32_t w = 0u; w < 8u; ++w) {
                             if ((pin_mask & (1u << w)) != 0u) continue;
@@ -156,9 +157,10 @@ __device__ __forceinline__ void rotg4_far_lru_step_a2(
                                 victim = w;
                                 break;
                             }
-                            if (victim == 8u || st_ticks[w] < best_tick) {
+                            const uint32_t age = cur_tick - st_ticks[w];
+                            if (victim == 8u || age > oldest_age) {
                                 victim = w;
-                                best_tick = st_ticks[w];
+                                oldest_age = age;
                             }
                         }
                         if (victim == 8u) {

@@ -268,7 +268,7 @@ def build_compute_argv(opts) -> list[str]:
         "--prefix-cache-strategy", opts.prefix_cache_strategy if opts.prefix_cache_strategy != "off" else "radix",
         "--prefix-cache-save-interval", str(opts.prefix_cache_save_interval),
     ]
-    if opts.kv_vram_tokens > 0:
+    if opts.kv_vram_tokens is not None:
         argv += ["--kv-vram-tokens", str(opts.kv_vram_tokens)]
     if opts.kv_vram_sink_tokens is not None:
         argv += ["--kv-vram-sink-tokens", str(opts.kv_vram_sink_tokens)]
@@ -848,11 +848,11 @@ def parse_args(argv=None):
     parser.add_argument("--kv-cache-dtype", default="bf16",
                         type=kv_cache_dtype_value,
                         help="KV cache dtype (default bf16)")
-    parser.add_argument("--kv-vram-tokens", type=int, default=0,
+    parser.add_argument("--kv-vram-tokens", type=int, default=None,
                         help="cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0)")
     parser.add_argument("--kv-vram-sink-tokens", type=int, default=None,
                         help="leading sink tokens kept resident in VRAM when L2 offload is active")
-    parser.add_argument("--kv-l2-cache-mb", default="auto",
+    parser.add_argument("--kv-l2-cache-mb", default=os.environ.get("SHELF_KV_L2_CACHE_MB", "auto"),
                         help="persistent far VRAM 8-way LRU cache for L2 Host KV: auto | 0 | N (default auto)")
     parser.add_argument("--page-tokens", type=int, default=16,
                         help="paged KV page size in tokens (default 16)")

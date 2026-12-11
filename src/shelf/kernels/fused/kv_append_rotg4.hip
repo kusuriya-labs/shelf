@@ -1,4 +1,5 @@
 #include <shelf/kernels/fused/kv_append_rotg4.h>
+#include <shelf/kernels/fused/detail/rotg4_far_lru_device.h>
 #include <shelf/kernels/fused/detail/rotg4_common.h>
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -269,6 +270,10 @@ void kv_append_rotg4_kernel(
     const bool is_host = (page >= vram_pages);
     const uint32_t local_page = is_host ? (page - vram_pages) : page;
     const uint32_t stride_pages = is_host ? host_view.host_num_pages : vram_pages;
+    if (is_host && local_page < host_view.host_num_pages && kv_head == 0u && threadIdx.x == 0u) {
+        detail::rotg4_far_lru_invalidate_host_blk(host_view.far_lru, common.layer, local_page,
+                                                  pos % common.page_tokens, common.page_tokens);
+    }
     if (is_host && (host_view.k_host_pool == nullptr || host_view.v_host_pool == nullptr ||
                     local_page >= host_view.host_num_pages)) {
         return;
@@ -358,12 +363,12 @@ void rotg4_evict_pages_to_host_kernel(
     uint32_t host_num_pages,
     uint32_t k_page_bytes,
     uint32_t v_page_bytes,
-    const RotG4EvictPagePair* __restrict__ pairs,
+    RotG4PageBatch<RotG4EvictPagePair> pairs,
     uint32_t pair_count) {
     const uint32_t pair_idx = blockIdx.x;
     const uint32_t layer = blockIdx.y;
     if (pair_idx >= pair_count) return;
-    const RotG4EvictPagePair p = pairs[pair_idx];
+    const RotG4EvictPagePair p = pairs.entries[pair_idx];
     if (p.src_vram_page >= vram_num_pages || p.dst_host_local_page >= host_num_pages) return;
 
     const uint64_t src_k_off =
@@ -393,11 +398,11 @@ __global__ __launch_bounds__(256)
 void rotg4_update_host_epochs_kernel(
     uint32_t* __restrict__ d_host_page_epoch,
     uint32_t host_num_pages,
-    const RotG4HostEpochUpdate* __restrict__ updates,
+    RotG4PageBatch<RotG4HostEpochUpdate> updates,
     uint32_t update_count) {
     const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= update_count) return;
-    const RotG4HostEpochUpdate u = updates[idx];
+    const RotG4HostEpochUpdate u = updates.entries[idx];
     if (u.host_local_page < host_num_pages) {
         d_host_page_epoch[u.host_local_page] = u.epoch;
     }
@@ -455,13 +460,13 @@ hipError_t launch_rotg4_evict_pages_to_host(
     uint32_t page_tokens,
     uint32_t kv_heads,
     RotG4KVCacheFormat format,
-    const RotG4EvictPagePair* pairs,
+    const RotG4PageBatch<RotG4EvictPagePair>& pairs,
     uint32_t pair_count,
     hipStream_t stream) {
     if (pair_count == 0u) return hipSuccess;
     if (k_vram_pool == nullptr || v_vram_pool == nullptr ||
         k_host_pool == nullptr || v_host_pool == nullptr ||
-        pairs == nullptr || vram_num_pages == 0u || host_num_pages == 0u ||
+        pair_count > kRotG4PageBatch || vram_num_pages == 0u || host_num_pages == 0u ||
         num_attention_layers == 0u || page_tokens == 0u || kv_heads == 0u ||
         !rotg4_format_valid(format)) {
         return hipErrorInvalidValue;
@@ -478,11 +483,11 @@ hipError_t launch_rotg4_evict_pages_to_host(
 hipError_t launch_rotg4_update_host_epochs(
     uint32_t* d_host_page_epoch,
     uint32_t host_num_pages,
-    const RotG4HostEpochUpdate* updates,
+    const RotG4PageBatch<RotG4HostEpochUpdate>& updates,
     uint32_t update_count,
     hipStream_t stream) {
     if (update_count == 0u) return hipSuccess;
-    if (d_host_page_epoch == nullptr || updates == nullptr || host_num_pages == 0u) {
+    if (d_host_page_epoch == nullptr || update_count > kRotG4PageBatch || host_num_pages == 0u) {
         return hipErrorInvalidValue;
     }
     const uint32_t blocks = (update_count + 255u) / 256u;

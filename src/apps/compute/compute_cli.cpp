@@ -265,7 +265,7 @@ void compute_usage(const char* prog) {
     printf("  --kv-tier-l2-mib N     kv-tier L2 host RAM capacity in MiB (default 1024)\n");
     printf("  --kv-tier-l3-mib N     kv-tier L3 NVMe capacity in MiB (default 8192)\n");
     printf("  --kv-vram-tokens N     cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0 = full VRAM)\n");
-    printf("  --kv-vram-sink-tokens N  leading sink tokens kept resident in VRAM when L2 offload is active (default 16384)\n");
+    printf("  --kv-vram-sink-tokens N  leading sink tokens kept resident in VRAM when L2 offload is active (default 512)\n");
     printf("  --kv-l2-cache-mb MODE  persistent far VRAM 8-way LRU cache for L2 Host KV: auto | 0 | N (default auto)\n");
     printf("  --loop-adapter PATH    retrofitted looped Qwen adapter safetensors or directory\n");
     printf("  --loop-depth T         recurrent middle-layer loop passes T >= 1 (default 2 with adapter)\n");

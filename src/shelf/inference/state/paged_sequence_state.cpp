@@ -304,7 +304,8 @@ Status reserve_sequence_append(
     if (seq.kv_pool_->is_tiered() && !seq.is_ring()) {
         const uint32_t vram_pages = seq.kv_pool_->vram_num_pages();
         const uint32_t sink_pages = std::min<uint32_t>(
-            seq.kv_pool_->vram_sink_tokens() / page_tokens, vram_pages / 4u);
+            static_cast<uint32_t>((static_cast<uint64_t>(seq.kv_pool_->vram_sink_tokens()) + page_tokens - 1u) / page_tokens),
+            vram_pages / 4u);
         const uint32_t headroom = std::min<uint32_t>(512u, vram_pages / 8u);
         const uint32_t hot_recent =
             (vram_pages > sink_pages + headroom) ? (vram_pages - sink_pages - headroom) : 0u;
@@ -331,7 +332,8 @@ Status reserve_sequence_append(
             indices.reserve(evict_end - evict_start);
             for (uint32_t idx = evict_start; idx < evict_end; ++idx) {
                 const PageId pg = seq.block_table[idx];
-                if (!seq.kv_pool_->is_evictable_vram(pg)) continue;
+                if (!seq.kv_pool_->is_evictable_vram(pg) ||
+                    seq.kv_pool_->page_sink_slot(pg) != kInvalidSinkSlot) continue;
                 auto host_res = seq.kv_pool_->allocate_host();
                 if (!host_res.ok()) break;
                 pairs.emplace_back(pg, host_res.release());

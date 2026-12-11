@@ -16,6 +16,46 @@ using namespace detail::qsa;
 
 constexpr uint32_t kThreads = kQsaThreads;
 
+__global__ __launch_bounds__(kQsaHeadDim) void qsa_coarse_rebuild_kernel(
+    QsaCoarseRebuildArgs args) {
+    const uint32_t cg = blockIdx.x;
+    const uint32_t state_idx = blockIdx.y;
+    const uint32_t d = threadIdx.x;
+    if (cg >= args.coarse_blocks || cg >= args.max_coarse_blocks ||
+        state_idx >= args.num_qsa_states) {
+        return;
+    }
+    const uint64_t pooled_elem_off =
+        static_cast<uint64_t>(args.slot) * args.pooled_slot_stride +
+        static_cast<uint64_t>(state_idx) * args.pooled_layer_stride;
+    const bf16_t* pooled = args.index_dtype == kQsaIndexBf16
+        ? (args.pooled_base + pooled_elem_off)
+        : reinterpret_cast<const bf16_t*>(
+              reinterpret_cast<const uint8_t*>(args.pooled_base) + pooled_elem_off);
+    const uint16_t* scales = args.pooled_scales_base != nullptr
+        ? (args.pooled_scales_base +
+           static_cast<uint64_t>(args.slot) * args.pooled_scale_slot_stride +
+           static_cast<uint64_t>(state_idx) * args.pooled_scale_layer_stride)
+        : nullptr;
+    bf16_t* coarse = args.coarse_base +
+        static_cast<uint64_t>(args.slot) * args.coarse_slot_stride +
+        static_cast<uint64_t>(state_idx) * args.coarse_layer_stride;
+    const uint32_t b0 = cg << 4u;
+    if (b0 + 16u > args.max_blocks) return;
+    float kmax = qsa_load_pooled_elem(pooled, scales, b0, args.head_dim, args.index_dtype, d);
+    float kmin = kmax;
+#pragma unroll
+    for (uint32_t bi = 1u; bi < 16u; ++bi) {
+        const float kv =
+            qsa_load_pooled_elem(pooled, scales, b0 + bi, args.head_dim, args.index_dtype, d);
+        kmax = fmaxf(kmax, kv);
+        kmin = fminf(kmin, kv);
+    }
+    bf16_t* cdst = coarse + static_cast<uint64_t>(cg) * 2u * args.head_dim;
+    cdst[d] = bf16_from(kmax);
+    cdst[args.head_dim + d] = bf16_from(kmin);
+}
+
 __device__ __forceinline__ float qsa_rope_value(
     const float* normed, uint32_t d, uint32_t rotary_dim,
     float start, float position_scale, const double* inv_freq, float theta) {
@@ -659,6 +699,19 @@ bool key_cache_batch_valid(const QsaKeyCacheBatchArgs& args) {
 }
 
 }  // namespace
+
+hipError_t launch_qsa_coarse_rebuild(const QsaCoarseRebuildArgs& args, hipStream_t stream) {
+    if (args.pooled_base == nullptr || args.coarse_base == nullptr ||
+        args.num_qsa_states == 0u || args.coarse_blocks == 0u ||
+        args.max_coarse_blocks == 0u || args.head_dim != kQsaHeadDim ||
+        args.index_dtype > kQsaIndexInt8Scaled ||
+        (args.index_dtype == kQsaIndexInt8Scaled && args.pooled_scales_base == nullptr)) {
+        return hipErrorInvalidValue;
+    }
+    const dim3 grid(args.coarse_blocks, args.num_qsa_states);
+    qsa_coarse_rebuild_kernel<<<grid, kQsaHeadDim, 0, stream>>>(args);
+    return hipGetLastError();
+}
 
 hipError_t launch_qsa_key_cache_batch(const QsaKeyCacheBatchArgs& args,
                                       hipStream_t stream) {

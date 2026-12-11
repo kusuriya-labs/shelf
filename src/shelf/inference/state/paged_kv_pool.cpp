@@ -21,17 +21,14 @@ uint32_t kv_vram_tokens_override() noexcept {
 
 uint32_t kv_sink_tokens_override() noexcept {
     const char* env = std::getenv("SHELF_KV_SINK_TOKENS");
-    if (env == nullptr || env[0] == '\0') return kDefaultVramSinkTokens;
+    if (env == nullptr || env[0] == '\0') return 512u;
     char* end = nullptr;
     const unsigned long v = std::strtoul(env, &end, 10);
-    if (end == env || end == nullptr || *end != '\0') return kDefaultVramSinkTokens;
+    if (end == env || end == nullptr || *end != '\0' || *env == '-' || v >= UINT32_MAX) return 512u;
     return v > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(v);
 }
 
 namespace {
-constexpr uint32_t kEvictRingSlots = 2048u;
-constexpr uint32_t kEvictMaxBatch = 1024u;
-
 inline std::size_t rotg4_sink_elems_per_slot(
     uint32_t page_tokens,
     uint32_t kv_heads,
@@ -230,7 +227,7 @@ Result<PagedKVPool> PagedKVPool::create(
                                      uint64_t(head_dim) * 2 + 2 * sizeof(float);
     const uint64_t sink_layer_bytes = uint64_t(sink_slots) * sink_tokens * kv_heads * head_dim * 4;
     const uint64_t layer_bytes = layer_heads * pair_bytes + sink_layer_bytes;
-    const uint64_t index_bytes = sink_slots ? uint64_t(vram_pages) * sizeof(uint32_t) : 0;
+    const uint64_t index_bytes = sink_slots ? uint64_t(total_pages) * sizeof(uint32_t) : 0;
     if (layer_bytes > (SIZE_MAX - index_bytes) / num_attention_layers) {
         return Status::overflow("KV pool byte count exceeds host range", __FILE__, __LINE__);
     }
@@ -366,28 +363,6 @@ Result<PagedKVPool> PagedKVPool::create(
             pool.k_host_dev_ = static_cast<uint8_t*>(kd);
             pool.v_host_dev_ = static_cast<uint8_t*>(vd);
             pool.host_reserved_bytes_ = k_host_bytes + v_host_bytes;
-
-            const std::size_t ring_bytes =
-                static_cast<std::size_t>(kEvictRingSlots) * kEvictMaxBatch *
-                sizeof(::shelf::kernel::RotG4EvictPagePair);
-            void* ring_host = nullptr;
-            hipError_t rerr = hipHostMalloc(
-                &ring_host, ring_bytes,
-                hipHostMallocMapped | hipHostMallocCoherent | hipHostMallocPortable);
-            if (rerr != hipSuccess) {
-                rerr = hipHostMalloc(&ring_host, ring_bytes,
-                                     hipHostMallocMapped | hipHostMallocCoherent);
-            }
-            if (rerr != hipSuccess || ring_host == nullptr) {
-                return Status::hip_error("hipHostMalloc evict ring",
-                                         hipGetErrorString(rerr), __FILE__, __LINE__);
-            }
-            pool.evict_ring_buf_.reset(ring_host, HipHostDeleter{});
-            rerr = hipHostGetDevicePointer(&pool.evict_ring_dev_, ring_host, 0u);
-            if (rerr != hipSuccess || pool.evict_ring_dev_ == nullptr) {
-                return Status::hip_error("hipHostGetDevicePointer evict ring",
-                                         hipGetErrorString(rerr), __FILE__, __LINE__);
-            }
 
             pool.host_page_epoch_.assign(host_pages, 1u);
             pool.host_epoch_dirty_.assign(host_pages, 0u);
@@ -543,7 +518,10 @@ void PagedKVPool::bump_host_page_epoch(PageId page) {
     if (page < vram_num_pages_ || page >= num_pages_) return;
     const uint32_t local = page - vram_num_pages_;
     uint32_t ep = host_page_epoch_[local] + 1u;
-    if (ep == 0u) ep = 1u;
+    if (ep == 0u) {
+        ep = 1u;
+        reset_far_lru_tags_ = has_far_lru();
+    }
     host_page_epoch_[local] = ep;
     if (host_epoch_dirty_[local] == 0u) {
         host_epoch_dirty_[local] = 1u;
@@ -625,43 +603,32 @@ Result<PageId> PagedKVPool::allocate_host() {
 
 Status PagedKVPool::sync_host_page_epochs(hipStream_t stream) {
     if (pending_host_epoch_pages_.empty()) return Status::make_ok();
-    if (!is_tiered() || d_host_page_epoch_.ndim() == 0u ||
-        evict_ring_buf_ == nullptr || evict_ring_dev_ == nullptr) {
-        for (const uint32_t local : pending_host_epoch_pages_) {
-            if (local < host_epoch_dirty_.size()) host_epoch_dirty_[local] = 0u;
-        }
-        pending_host_epoch_pages_.clear();
-        return Status::make_ok();
+    if (reset_far_lru_tags_) {
+        const auto& lru = far_lru_view_;
+        const size_t bytes = static_cast<size_t>(lru.num_layers) * lru.slots_per_layer * sizeof(uint64_t);
+        const hipError_t err = hipMemsetAsync(lru.tags, 0, bytes, stream);
+        if (err != hipSuccess) return Status::hip_error("invalidate Far-LRU tags", hipGetErrorString(err), __FILE__, __LINE__);
+        reset_far_lru_tags_ = false;
     }
     std::size_t off = 0u;
     while (off < pending_host_epoch_pages_.size()) {
         const uint32_t chunk = static_cast<uint32_t>(
-            std::min<std::size_t>(kEvictMaxBatch, pending_host_epoch_pages_.size() - off));
-        const uint32_t slot = evict_ring_cursor_++ % kEvictRingSlots;
-        auto* host_slot =
-            static_cast<::shelf::kernel::RotG4HostEpochUpdate*>(evict_ring_buf_.get()) +
-            static_cast<std::size_t>(slot) * kEvictMaxBatch;
-        const auto* dev_slot =
-            static_cast<const ::shelf::kernel::RotG4HostEpochUpdate*>(evict_ring_dev_) +
-            static_cast<std::size_t>(slot) * kEvictMaxBatch;
+            std::min<std::size_t>(::shelf::kernel::kRotG4PageBatch, pending_host_epoch_pages_.size() - off));
+        ::shelf::kernel::RotG4PageBatch<::shelf::kernel::RotG4HostEpochUpdate> batch{};
         for (uint32_t i = 0u; i < chunk; ++i) {
             const uint32_t local = pending_host_epoch_pages_[off + i];
-            host_epoch_dirty_[local] = 0u;
-            host_slot[i].host_local_page = local;
-            host_slot[i].epoch = host_page_epoch_[local];
+            batch.entries[i].host_local_page = local;
+            batch.entries[i].epoch = host_page_epoch_[local];
         }
         const hipError_t err = ::shelf::kernel::launch_rotg4_update_host_epochs(
-            d_host_page_epoch_.data<uint32_t>(), host_num_pages_, dev_slot, chunk, stream);
+            d_host_page_epoch_.data<uint32_t>(), host_num_pages_, batch, chunk, stream);
         if (err != hipSuccess) {
-            for (std::size_t j = off + chunk; j < pending_host_epoch_pages_.size(); ++j) {
-                host_epoch_dirty_[pending_host_epoch_pages_[j]] = 0u;
-            }
-            pending_host_epoch_pages_.clear();
             return Status::hip_error("launch_rotg4_update_host_epochs",
                                      hipGetErrorString(err), __FILE__, __LINE__);
         }
         off += chunk;
     }
+    for (const uint32_t local : pending_host_epoch_pages_) host_epoch_dirty_[local] = 0u;
     pending_host_epoch_pages_.clear();
     return Status::make_ok();
 }
@@ -670,21 +637,15 @@ Status PagedKVPool::evict_pages_to_host(
     std::span<const std::pair<PageId, PageId>> pairs,
     hipStream_t stream) {
     if (pairs.empty()) return Status::make_ok();
-    if (!is_tiered() || k_host_dev_ == nullptr || v_host_dev_ == nullptr ||
-        evict_ring_buf_ == nullptr || evict_ring_dev_ == nullptr) {
+    if (!is_tiered() || k_host_dev_ == nullptr || v_host_dev_ == nullptr) {
         return Status::invalid_state("evict_pages_to_host requires tiered RotG4 KV pool",
                                      __FILE__, __LINE__);
     }
     std::size_t off = 0u;
     while (off < pairs.size()) {
         const uint32_t chunk = static_cast<uint32_t>(
-            std::min<std::size_t>(kEvictMaxBatch, pairs.size() - off));
-        const uint32_t slot = evict_ring_cursor_++ % kEvictRingSlots;
-        auto* host_slot = static_cast<::shelf::kernel::RotG4EvictPagePair*>(evict_ring_buf_.get()) +
-                          static_cast<std::size_t>(slot) * kEvictMaxBatch;
-        const auto* dev_slot =
-            static_cast<const ::shelf::kernel::RotG4EvictPagePair*>(evict_ring_dev_) +
-            static_cast<std::size_t>(slot) * kEvictMaxBatch;
+            std::min<std::size_t>(::shelf::kernel::kRotG4PageBatch, pairs.size() - off));
+        ::shelf::kernel::RotG4PageBatch<::shelf::kernel::RotG4EvictPagePair> batch{};
         for (uint32_t i = 0u; i < chunk; ++i) {
             const PageId vram_pg = pairs[off + i].first;
             const PageId host_pg = pairs[off + i].second;
@@ -692,8 +653,8 @@ Status PagedKVPool::evict_pages_to_host(
                 return Status::out_of_range("evict_pages_to_host page id out of range",
                                             __FILE__, __LINE__);
             }
-            host_slot[i].src_vram_page = vram_pg;
-            host_slot[i].dst_host_local_page = host_pg - vram_num_pages_;
+            batch.entries[i].src_vram_page = vram_pg;
+            batch.entries[i].dst_host_local_page = host_pg - vram_num_pages_;
             bump_host_page_epoch(host_pg);
         }
         const hipError_t err = ::shelf::kernel::launch_rotg4_evict_pages_to_host(
@@ -701,7 +662,7 @@ Status PagedKVPool::evict_pages_to_host(
             k_host_dev_, v_host_dev_,
             vram_num_pages_, host_num_pages_,
             num_attention_layers_, page_tokens_, kv_heads_, rotg4_format_,
-            dev_slot, chunk, stream);
+            batch, chunk, stream);
         if (err != hipSuccess) {
             return Status::hip_error("launch_rotg4_evict_pages_to_host",
                                      hipGetErrorString(err), __FILE__, __LINE__);

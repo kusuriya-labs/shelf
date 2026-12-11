@@ -111,7 +111,7 @@ struct ComputeConfig {
     uint32_t pipeline_parallel = 1;
     kernel::KVCacheDType kv_cache_dtype = kernel::KVCacheDType::BF16;
     kernel::RotG4KVCacheFormat rotg4_kv_format{};
-    uint32_t kv_vram_tokens = 0;
+    uint32_t kv_vram_tokens = state::kv_vram_tokens_override();
     uint32_t kv_vram_sink_tokens = state::kDefaultVramSinkTokens;
     state::FarLruConfig kv_l2_cache{};
     bool verify_weights = false;

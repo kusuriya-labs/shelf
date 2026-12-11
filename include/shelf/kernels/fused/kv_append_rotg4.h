@@ -1,4 +1,5 @@
 #pragma once
+#include <shelf/inference/state/rotg4_far_lru.h>
 
 #include <shelf/kernels/kv_types.h>
 #include <shelf/kernels/optimized/kv_append.h>
@@ -13,6 +14,7 @@ struct RotG4HostPoolView {
     uint8_t* v_host_pool = nullptr;
     uint32_t vram_num_pages = 0u;
     uint32_t host_num_pages = 0u;
+    ::shelf::state::RotG4FarLruDeviceView far_lru{};
 };
 
 struct alignas(8) RotG4EvictPagePair {
@@ -23,6 +25,13 @@ struct alignas(8) RotG4EvictPagePair {
 struct alignas(8) RotG4HostEpochUpdate {
     uint32_t host_local_page = 0u;
     uint32_t epoch = 0u;
+};
+
+inline constexpr uint32_t kRotG4PageBatch = 128u;
+
+template <typename T>
+struct RotG4PageBatch {
+    T entries[kRotG4PageBatch];
 };
 
 hipError_t launch_kv_append_rotg4(
@@ -49,14 +58,14 @@ hipError_t launch_rotg4_evict_pages_to_host(
     uint32_t page_tokens,
     uint32_t kv_heads,
     RotG4KVCacheFormat format,
-    const RotG4EvictPagePair* pairs,
+    const RotG4PageBatch<RotG4EvictPagePair>& pairs,
     uint32_t pair_count,
     hipStream_t stream);
 
 hipError_t launch_rotg4_update_host_epochs(
     uint32_t* d_host_page_epoch,
     uint32_t host_num_pages,
-    const RotG4HostEpochUpdate* updates,
+    const RotG4PageBatch<RotG4HostEpochUpdate>& updates,
     uint32_t update_count,
     hipStream_t stream);
 

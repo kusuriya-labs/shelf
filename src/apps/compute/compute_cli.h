@@ -68,7 +68,7 @@ struct ComputeOptions {
     unsigned long backbone_tp = 0;
     unsigned long pipeline_parallel = 1;
     std::string kv_cache_dtype = "bf16";
-    unsigned long kv_vram_tokens = 0;
+    unsigned long kv_vram_tokens = shelf::state::kv_vram_tokens_override();
     unsigned long kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;
     shelf::state::FarLruConfig kv_l2_cache = shelf::state::default_kv_l2_cache_config();
     bool kv_l2_cache_set = false;

@@ -13,6 +13,14 @@ namespace shelf::execution {
 
 struct HostExecutionContext;
 
+struct QsaTwoStageGraphKey {
+    kernel::QsaTwoStageConfig config{};
+    bool all_prefixes_long = false;
+    bool operator==(const QsaTwoStageGraphKey&) const noexcept = default;
+};
+
+QsaTwoStageGraphKey qsa_two_stage_graph_key(const HostExecutionContext& ctx) noexcept;
+
 inline uint32_t qsa_active_block_limit(uint32_t pool_blocks,
                                        uint32_t compress_ratio,
                                        uint32_t max_visible_tokens,

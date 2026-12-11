@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import tempfile
+from unittest.mock import patch
 import site
 import sys
 from contextlib import redirect_stderr
@@ -505,6 +506,9 @@ def main() -> int:
                   value_of(kv_l2_argv, "--kv-l2-cache-mb") == "64", repr(kv_l2_argv))
     kv_l2_default_argv = shelf_server.build_compute_argv(
         shelf_server.parse_args(["--model-dir", "models/unused", "--device", "0"]))
+    with patch.dict(os.environ, {"SHELF_KV_L2_CACHE_MB": "0"}):
+        env_opts = shelf_server.parse_args(["--model-dir", "models/unused"])
+        checker.check("kv-l2-cache-mb-env", env_opts.kv_l2_cache_mb == "0", repr(env_opts.kv_l2_cache_mb))
     checker.check("kv-l2-cache-mb-default-auto",
                   value_of(kv_l2_default_argv, "--kv-l2-cache-mb") == "auto",
                   repr(kv_l2_default_argv))

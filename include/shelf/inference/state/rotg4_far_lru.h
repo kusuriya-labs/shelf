@@ -78,6 +78,7 @@ struct FarLruStats {
 };
 
 struct RotG4FarLruDeviceView {
+    bool operator==(const RotG4FarLruDeviceView&) const noexcept = default;
     uint8_t* k_cache = nullptr;
     uint8_t* v_cache = nullptr;
     uint64_t* tags = nullptr;
@@ -179,7 +180,7 @@ inline FarLruPlan plan_rotg4_far_lru(const FarLruPlanInputs& in) noexcept {
         in.compress_ratio * in.kv_heads * kernel::rotg4_k_slot_bytes(in.rotg4_format);
     const uint32_t v_blk_bytes =
         in.compress_ratio * in.kv_heads * kernel::rotg4_v_slot_bytes(in.rotg4_format);
-    const uint32_t seqs = std::max<uint32_t>(1u, in.active_seqs);
+    const uint32_t seqs = std::clamp<uint32_t>(in.active_seqs, 1u, kFarLruMaxSlots / 1024u);
     const uint32_t want = std::max<uint32_t>(2048u, seqs * 1024u);
     uint32_t target = kFarLruMinSlots;
     while (target < want && target < kFarLruMaxSlots) {

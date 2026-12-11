@@ -929,6 +929,9 @@ TpSegmentGraphKey tp_segment_graph_key(const ::shelf::runtime::Program& program,
                                        HostExecutionContext& ctx) {
     TpSegmentGraphKey key{};
     key.role = static_cast<uint32_t>(ctx.role);
+    key.qsa_stage_key = qsa_two_stage_graph_key(ctx);
+    key.rotg4_view = ctx.model_state.kv_rotg4;
+    key.qsa_view = ctx.model_state.qsa;
     key.actual_rows = ctx.actual_rows;
     key.num_requests = ctx.num_requests;
     key.num_verify_requests = ctx.num_verify_requests;

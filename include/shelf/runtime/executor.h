@@ -424,8 +424,9 @@ struct GraphCacheSlot {
     uint32_t presence_bitset_words = 0;
     const void* batch_context_ptr = nullptr;
     const void* kv_pool_ptr = nullptr;
-    const void* qsa_pooled_base = nullptr;
-    const void* qsa_partial_base = nullptr;
+    ::shelf::execution::QsaTwoStageGraphKey qsa_stage_key{};
+    ::shelf::state::PagedKVPoolRotG4View rotg4_view{};
+    ::shelf::state::QsaKeyStatePoolDeviceView qsa_view{};
     const void* ple_conv_base = nullptr;
     const void* token_device_src = nullptr;
     const void* tree_anc_offsets = nullptr;

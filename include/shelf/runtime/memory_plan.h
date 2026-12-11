@@ -61,7 +61,7 @@ struct MemoryPlanInputs {
 
     std::uint32_t explicit_pages = 0;
     std::uint64_t requested_context_tokens = 0;
-    std::uint32_t kv_vram_tokens = 0;
+    std::uint32_t kv_vram_tokens = state::kv_vram_tokens_override();
     std::uint32_t kv_vram_sink_tokens = state::kDefaultVramSinkTokens;
     std::uint32_t max_concurrent_requests = 1;
     state::FarLruConfig kv_l2_cache{};

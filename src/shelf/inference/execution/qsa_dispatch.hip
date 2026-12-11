@@ -24,6 +24,21 @@ using ::shelf::runtime::ValueDType;
 using ::shelf::runtime::ValueId;
 using ::shelf::runtime::ValueRowDomain;
 
+QsaTwoStageGraphKey qsa_two_stage_graph_key(const HostExecutionContext& ctx) noexcept {
+    QsaTwoStageGraphKey key{};
+    const auto& qsa = ctx.model_state.qsa;
+    if (!qsa.coarse_base || !qsa.compress_ratio) return key;
+    key.config = kernel::qsa_two_stage_config();
+    if (!ctx.staged_requests || !ctx.staged_request_count || !key.config.enabled) return key;
+    uint32_t min_prefix = UINT32_MAX;
+    for (uint32_t i = 0; i < ctx.staged_request_count; ++i) {
+        const auto& req = ctx.staged_requests[i];
+        if (req.row_count) min_prefix = std::min(min_prefix, req.prefix_length);
+    }
+    key.all_prefixes_long = min_prefix != UINT32_MAX && min_prefix / qsa.compress_ratio >= key.config.min_blocks;
+    return key;
+}
+
 namespace {
 
 static_assert(::shelf::runtime::kQsaSelectHeadDim == ::shelf::kernel::kQsaHeadDim);
@@ -434,7 +449,8 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
             }
             const uint32_t batch_active_blocks =
                 qsa_active_block_limit(args, ctx, batch_max_seq_len);
-            const auto two_stage_cfg = ::shelf::kernel::qsa_two_stage_config();
+            const auto stage_key = qsa_two_stage_graph_key(ctx);
+            const auto& two_stage_cfg = stage_key.config;
             const uint32_t batch_coarse_blocks = batch_active_blocks >> 4u;
             const uint32_t coarse_top_m = two_stage_cfg.coarse_top_m;
             const uint32_t coarse_stride =
@@ -465,7 +481,7 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
                 two_stage_cfg.enabled &&
                 view.coarse_base != nullptr &&
                 view.max_coarse_blocks > 0u &&
-                batch_active_blocks >= two_stage_cfg.min_blocks &&
+                stage_key.all_prefixes_long &&
                 batch_coarse_blocks > coarse_top_m &&
                 two_stage_row_tile >= 16u &&
                 args.top_k != 0u &&

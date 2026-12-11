@@ -61,7 +61,7 @@ __global__ void far_lru_test_step_b_kernel(
 void test_paged_kv_pool_host_epoch_and_evict() {
     constexpr uint32_t kLayers = 2u;
     constexpr uint32_t kVramPages = 4u;
-    constexpr uint32_t kHostPages = 4u;
+    constexpr uint32_t kHostPages = 257u;
     constexpr uint32_t kPageTokens = 16u;
     constexpr uint32_t kKvHeads = 2u;
     constexpr uint32_t kHeadDim = 256u;
@@ -102,13 +102,24 @@ void test_paged_kv_pool_host_epoch_and_evict() {
               "initial host_page_epoch == 1");
     }
 
+    std::vector<PageId> pages;
+    for (uint32_t i = 0u; i < kHostPages; ++i) {
+        auto page = pool.allocate_host();
+        check(page.ok(), "allocate epoch batch");
+        if (!page.ok()) return;
+        pages.push_back(page.value());
+    }
+    for (PageId page : pages) check(pool.release(page).ok(), "release epoch batch");
+    const auto batch_epochs = read_device_epochs();
+    for (auto epoch : batch_epochs) check(epoch == 3u, "epoch batch boundary");
+
     auto h0_res = pool.allocate_host();
     check(h0_res.ok(), "allocate_host h0");
     const uint32_t h0 = h0_res.value();
     check(h0 >= kVramPages && h0 < kVramPages + kHostPages, "h0 is host page");
     const uint32_t h0_local = h0 - kVramPages;
     const uint32_t ep_after_alloc = pool.host_page_epoch(h0);
-    check(ep_after_alloc == 2u, "epoch incremented on allocate_host");
+    check(ep_after_alloc == 4u, "epoch incremented on allocate_host");
     check(read_device_epochs()[h0_local] == ep_after_alloc, "gpu epoch synced after alloc");
 
     check(pool.retain_cache(h0).ok(), "retain_cache h0");

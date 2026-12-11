@@ -16,7 +16,7 @@ constexpr std::size_t kPipelineKvSafetyBytes = 2ull * 1024ull * 1024ull * 1024ul
 constexpr std::size_t kTpRankSafetyMarginBytes = 16ull * 1024ull * 1024ull;
 
 std::uint64_t ceil_div_u64(std::uint64_t value, std::uint64_t divisor) {
-    return divisor == 0u ? 0u : (value + divisor - 1u) / divisor;
+    return divisor == 0u ? 0u : value / divisor + (value % divisor != 0u);
 }
 
 }  // namespace
@@ -145,8 +145,7 @@ Result<MemoryBudgetDecision> plan_memory_budget(const MemoryPlanInputs& inputs,
     const std::uint64_t required_pages = ceil_div_u64(requested, inputs.page_tokens);
     const std::uint32_t vram_tokens_cap =
         (inputs.dtype == kernel::KVCacheDType::ROTG4 && inputs.explicit_pages == 0u)
-            ? (inputs.kv_vram_tokens != 0u ? inputs.kv_vram_tokens
-                                           : state::kv_vram_tokens_override())
+            ? inputs.kv_vram_tokens
             : 0u;
     if (vram_tokens_cap > 0u) {
         const std::uint64_t vram_usable_req =
@@ -161,8 +160,15 @@ Result<MemoryBudgetDecision> plan_memory_budget(const MemoryPlanInputs& inputs,
         }
         decision.physical_pages = static_cast<std::uint32_t>(vram_usable_req + 1u);
         const std::uint64_t seqs = std::max<std::uint32_t>(1u, inputs.max_concurrent_requests);
+        if (required_pages > (UINT32_MAX - 256u) / seqs) {
+            return Status::overflow("tiered KV host page count", __FILE__, __LINE__);
+        }
         const std::uint64_t host_pages_req =
             required_pages > 0u ? (required_pages * seqs + 256u) : vram_usable_req;
+        if (vram_usable_req + host_pages_req > UINT32_MAX / inputs.page_tokens ||
+            vram_usable_req + host_pages_req >= UINT32_MAX) {
+            return Status::overflow("tiered KV token capacity", __FILE__, __LINE__);
+        }
         decision.host_pages = static_cast<std::uint32_t>(host_pages_req);
         decision.vram_sink_tokens =
             inputs.kv_vram_sink_tokens == state::kDefaultVramSinkTokens

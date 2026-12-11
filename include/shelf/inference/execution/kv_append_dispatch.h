@@ -1,4 +1,5 @@
 #pragma once
+#include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/core/status.h>
 #include <shelf/runtime/program/program.h>
 #include <shelf/kernels/optimized/kv_append.h>
@@ -13,6 +14,7 @@ namespace shelf::execution {
 struct HostExecutionContext;
 
 struct KvAppendResolvedArgs {
+    ::shelf::state::RotG4FarLruDeviceView far_lru{};
     ::shelf::kernel::KVCacheDType kv_dtype = ::shelf::kernel::KVCacheDType::BF16;
     ::shelf::kernel::KvAppendCommonArgs common;
     bf16_t* k_bf16_pool = nullptr;

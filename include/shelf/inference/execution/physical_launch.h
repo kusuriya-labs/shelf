@@ -1,4 +1,5 @@
 #pragma once
+#include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/core/status.h>
 #include <shelf/kernels/optimized/activation_quantize.h>
 #include <shelf/kernels/optimized/elementwise.h>
@@ -294,6 +295,7 @@ enum class PhysicalKvAppendVariant : uint8_t {
 };
 
 struct PhysicalKvAppendLaunch {
+    ::shelf::state::RotG4FarLruDeviceView far_lru{};
     PhysicalKvAppendVariant variant = PhysicalKvAppendVariant::Unsupported;
     ::shelf::kernel::KvAppendCommonArgs common{};
     uint64_t k_pool = 0;

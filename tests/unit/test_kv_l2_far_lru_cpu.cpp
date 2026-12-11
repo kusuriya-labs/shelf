@@ -225,6 +225,8 @@ void test_compute_cli_parse() {
 }
 
 int main() {
+    unsetenv("SHELF_KV_SINK_TOKENS");
+    check(kv_sink_tokens_override() == 512u, "default VRAM sink");
     test_parse_kv_l2_cache_mb();
     test_auto_sizing();
     test_compute_cli_parse();

@@ -1,4 +1,5 @@
 #pragma once
+#include <shelf/inference/execution/qsa_dispatch.h>
 #include <shelf/core/status.h>
 #include <shelf/kernels/fused/hyper_connection.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
@@ -94,6 +95,9 @@ struct PrefixBoundaryCaptureTarget {
 };
 
 struct TpSegmentGraphKey {
+    ::shelf::execution::QsaTwoStageGraphKey qsa_stage_key{};
+    ::shelf::state::PagedKVPoolRotG4View rotg4_view{};
+    ::shelf::state::QsaKeyStatePoolDeviceView qsa_view{};
     uint32_t role = 0;
     uint32_t actual_rows = 0;
     uint32_t num_requests = 0;

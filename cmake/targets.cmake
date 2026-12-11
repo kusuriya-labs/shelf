@@ -395,7 +395,7 @@ add_library(shelf_inference_state STATIC
 )
 target_compile_features(shelf_inference_state PRIVATE cxx_std_20)
 target_include_directories(shelf_inference_state PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(shelf_inference_state PUBLIC shelf_core shelf_gpu)
+target_link_libraries(shelf_inference_state PUBLIC shelf_core shelf_gpu PRIVATE shelf_kernels_fused)
 target_compile_options(shelf_inference_state PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_inference_state)
 

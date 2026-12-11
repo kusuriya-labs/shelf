@@ -42,7 +42,8 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_KV_VRAM_TOKENS` | `0` | compute / server / runtime | `--kv-vram-tokens` 未指定時の RotG4 VRAM 常駐 KV トークン上限（0 で Full-VRAM、正値で超過分を Pinned Mapped Host RAM へ無損失退避） |
 | `SHELF_KV_SINK_TOKENS` | `512` | compute / server / runtime | `--kv-vram-sink-tokens` 未指定時に VRAM へ固定保護する先頭 Sink トークン数 |
 | `SHELF_KV_L2_CACHE_MB` | `auto` | compute / server / runtime | `--kv-l2-cache-mb` 未指定時の遠方 VRAM 8-way LRU キャッシュ上限（`auto` \| `0` \| `N` MiB） |
-| `SHELF_QSA_TWO_STAGE` | `auto` | Qwen4 compute / server / bench / runtime | 2 段階層 Coarse-to-Fine QSA Indexer の制御（既定 `auto` は `147,456` ブロック以上≒576Ki 超で自動有効、`1` で 8,192 ブロック以上から強制有効、`0` で 1 段階走査へ固定） |
+| `SHELF_QSA_TWO_STAGE` | `auto` | Qwen4 compute / server / bench / runtime | 2 段階層 Coarse-to-Fine QSA Indexer の制御（既定 `auto` は `147,456` ブロック以上（576 Ki トークン以上）で自動有効、`1` で 8,192 ブロック以上から強制有効、`0` で 1 段階走査へ固定） |
+| `SHELF_QSA_TWO_STAGE_MIN_BLOCKS` | 自動設定 | Qwen4 runtime | 2 段階走査の開始しきい値を 512 以上の細ブロック数で指定する |
 | `SHELF_QSA_COARSE_TOPM` | `256` | Qwen4 compute / server / bench / runtime | 2 段階層 QSA の第 1 段階（64 トークン粗スーパーブロック）で選択する上位件数 |
 | `SHELF_QSA_COARSE_LAMBDA_ROPE` | `0.5` | Qwen4 compute / server / bench / runtime | 2 段階層 QSA の RoPE 次元に対する粗スコア係数 $\lambda_{\text{rope}}$ |
 | `SHELF_QSA_COARSE_LAMBDA_NOPE` | `1.0` | Qwen4 compute / server / bench / runtime | 2 段階層 QSA の NoPE 次元に対する粗スコア係数 $\lambda_{\text{nope}}$ |
