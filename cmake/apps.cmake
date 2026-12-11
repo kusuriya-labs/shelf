@@ -80,6 +80,9 @@ if(SHELF_BUILD_BENCHMARKS AND NOT SHELF_HY4_ONLY)
         src/apps/bench/batch.hip
         src/apps/bench/suite_spec.cpp
         src/apps/bench/suite.hip
+        src/apps/bench/kv_tier_common.cpp
+        src/apps/bench/kv_tier.hip
+        src/apps/bench/multi_turn.hip
         src/apps/bench/gemm.hip
         src/apps/bench/exl3_int8.hip
         src/apps/bench/activation_quantize.hip

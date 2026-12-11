@@ -75,7 +75,7 @@ Shelf がビルド・実行対象とするのは **`gfx1201`（RDNA4）のみ**�
 - [compute.md](compute.md) — `shelf-compute`（単発推論・`--serve-stdio`・EXL3-INT8 prefill・DFlash2 / MTP / Online N-gram・`--ja-langmix-guard`・`post_thinking` 思考終了後サンプリング切り替え・`--prefill-decode-interval`・YaRN・Prefix Cache / `kv-tier`・PLaMo 3 / Hy-MT3 / Inkling-2-Mini）
 - [hy4_flash.md](hy4_flash.md) — Hy4-flash の expert 並列
 - [server.md](server.md) — `shelf-server`（OpenAI Chat Completions / Responses API・`--ja-langmix-guard`・`post_thinking`・エージェント接続・構造化出力）
-- [bench.md](bench.md) — `shelf-bench`（`pp` / `tg` / `batch` / `quality` / microbench）
+- [bench.md](bench.md) — `shelf-bench`（`pp` / `tg` / `batch` / `suite` / `kv-tier` / `multi-turn` / `quality` / microbench）
 - [multi-gpu.md](multi-gpu.md) — PP / EP / TP によるマルチ GPU 実行とモデル別対応
 - [env_vars.md](env_vars.md) — `SHELF_*` 環境変数リファレンス（正本）
 - [recipes/qwen3.8-27b-128k-16gib.md](recipes/qwen3.8-27b-128k-16gib.md) — 16 GiB VRAM で Qwen3.8-27B 128Ki コンテキストを動かす構成例

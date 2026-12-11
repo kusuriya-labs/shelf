@@ -846,8 +846,9 @@ Result<StepResult> ContinuousBatcher::step() {
                     ring_out.v = request.dflash->context->v_ring.data<bf16_t>();
                     ring_out_ptr = &ring_out;
                 }
+                const auto restore_start = std::chrono::steady_clock::now();
                 const Status restore_st = prefix_cache_->restore(
-                    hit.entry_id, request.sequence, stream_, ring_out_ptr);
+                    hit.entry_id, request.sequence, stream_, ring_out_ptr, &request.restore_tier);
                 if (!restore_st.ok()) {
                     request.error_message = restore_st.message();
 
@@ -865,6 +866,8 @@ Result<StepResult> ContinuousBatcher::step() {
                         request.dflash->context->next_position = ring_out.next_position;
                     }
                 }
+                request.restore_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - restore_start).count();
                 request.restored_tokens = hit.state_position;
                 if (tp_batch_hook_ != nullptr) {
                     auto mirror_st = tp_batch_hook_->on_sequence_restored(request.sequence);

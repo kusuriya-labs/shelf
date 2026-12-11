@@ -9,6 +9,8 @@ int run_tg(int argc, char** argv);
 int run_quality(int argc, char** argv);
 int run_batch(int argc, char** argv);
 int run_suite(int argc, char** argv);
+int run_kv_tier(int argc, char** argv);
+int run_multi_turn(int argc, char** argv);
 int run_activation_quantize(int argc, char** argv);
 int run_gemm(int argc, char** argv);
 int run_exl3_int8(int argc, char** argv);
@@ -38,6 +40,8 @@ void usage() {
     std::printf("  tg                 decode / token-generation benchmark\n");
     std::printf("  batch              continuous-batching / prefix-cache benchmark\n");
     std::printf("  suite              single-load multi-case benchmark suite (pp / tg / batch / quality / serve)\n");
+    std::printf("  kv-tier            KV cache tiering benchmark (Cold / L1 VRAM / L2 RAM / L3 NVMe)\n");
+    std::printf("  multi-turn         multi-turn agentic serving benchmark across KV cache tiers\n");
     std::printf("\n");
     std::printf("Linear:\n");
     std::printf("  activation-quantize A8 activation quantization micro-benchmark\n");
@@ -97,6 +101,8 @@ int main(int argc, char** argv) {
     if (sub == "quality") return run_quality(argc - 1, argv + 1);
     if (sub == "batch") return run_batch(argc - 1, argv + 1);
     if (sub == "suite") return run_suite(argc - 1, argv + 1);
+    if (sub == "kv-tier") return run_kv_tier(argc - 1, argv + 1);
+    if (sub == "multi-turn") return run_multi_turn(argc - 1, argv + 1);
     if (sub == "activation-quantize") return run_activation_quantize(argc - 1, argv + 1);
     if (sub == "gemm") return run_gemm(argc - 1, argv + 1);
     if (sub == "exl3-int8") return run_exl3_int8(argc - 1, argv + 1);

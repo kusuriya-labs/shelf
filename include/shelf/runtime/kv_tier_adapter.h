@@ -38,6 +38,7 @@ struct KvTierAdapterConfig {
     bool enable_crc32 = true;
     bool enable_prefetch_cost_cutoff = false;
     bool cleanup_l3_on_drop = false;
+    bool l3_sync_io = false;
 };
 
 struct KvTierTenantScope {
@@ -133,7 +134,8 @@ class KvTierAdapter {
         std::span<const uint32_t> tokens,
         std::size_t num_pages,
         void* out_packed_pages,
-        std::size_t page_bytes);
+        std::size_t page_bytes,
+        uint8_t* deepest_tier = nullptr);
 
     Status put_state_raw(
         KvTierTenantScope scope,
@@ -151,7 +153,8 @@ class KvTierAdapter {
         std::span<std::byte> out_state_bytes,
         uint32_t& out_ring_length,
         uint32_t& out_ring_next_position,
-        KvTierStateFormat format = KvTierStateFormat::Fp32);
+        KvTierStateFormat format = KvTierStateFormat::Fp32,
+        uint8_t* deepest_tier = nullptr);
 
     Status offload_checkpoint(
         KvTierTenantScope scope,
@@ -178,7 +181,8 @@ class KvTierAdapter {
         uint32_t& out_ring_length,
         uint32_t& out_ring_next_position,
         hipStream_t stream,
-        KvTierStateFormat format = KvTierStateFormat::Fp32);
+        KvTierStateFormat format = KvTierStateFormat::Fp32,
+        uint8_t* deepest_tier = nullptr);
 
     Result<std::size_t> drain_l2_to_l3();
 

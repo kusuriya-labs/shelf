@@ -1580,7 +1580,8 @@ Status PrefixCache::restore_from_tier(
     uint64_t entry_id,
     PagedSequenceState& dst,
     hipStream_t stream,
-    SpecRingOut* ring) {
+    SpecRingOut* ring,
+    uint8_t* source_tier) {
     if (kv_tier_ == nullptr || !state_ || !kv_) {
         return Status::invalid_state("kv-tier restore unavailable", __FILE__, __LINE__);
     }
@@ -1631,7 +1632,7 @@ Status PrefixCache::restore_from_tier(
     if (st.ok()) st = kv_tier_->restore_checkpoint(
         scope, rec.tokens, rec.matched_pages, rec.exact ? exact_tier_tag_ : kv_tier_state_tag_, kv_pool,
         dst_pages, cold_codec_, bytes, ring_len, ring_next, stream,
-        rec.exact ? KvTierStateFormat::Fp32 : state_->tier_format());
+        rec.exact ? KvTierStateFormat::Fp32 : state_->tier_format(), source_tier);
     if (!st.ok()) {
         state_->release_checkpoint_slot(check_slot);
         (void)kv_pool.release_many(dst_pages);
@@ -1684,13 +1685,15 @@ Status PrefixCache::restore(
     uint64_t entry_id,
     PagedSequenceState& dst,
     hipStream_t stream,
-    SpecRingOut* ring) {
+    SpecRingOut* ring,
+    uint8_t* source_tier) {
     if (!kv_ || !state_ || !aux_) {
         return Status::invalid_state("prefix cache is not ready", __FILE__, __LINE__);
     }
     constexpr uint64_t kTierEntryBit = 1ull << 63;
+    if (source_tier) *source_tier = 1u;
     if ((entry_id & kTierEntryBit) != 0u) {
-        return restore_from_tier(entry_id, dst, stream, ring);
+        return restore_from_tier(entry_id, dst, stream, ring, source_tier);
     }
     auto payload = kv_->payload_for(entry_id);
     if (!payload.ok()) return payload.status();

@@ -108,6 +108,8 @@ struct RuntimeRequest {
     std::vector<int32_t> generated;
 
     uint32_t restored_tokens = 0;
+    uint8_t restore_tier = 0;
+    double restore_ms = 0.0;
     uint32_t prefix_capture = 0;
     uint32_t prefix_boundary_pos = 0;
     uint32_t prefix_slot = 0xFFFFFFFFu;

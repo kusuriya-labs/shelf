@@ -310,6 +310,10 @@ shelf_add_test(NAME test_bench_suite SOURCE unit/test_bench_suite.cpp LABELS "cp
 target_sources(test_bench_suite PRIVATE "${CMAKE_SOURCE_DIR}/src/apps/bench/suite_spec.cpp")
 target_include_directories(test_bench_suite PRIVATE "${CMAKE_SOURCE_DIR}/src/apps/bench")
 target_include_directories(test_bench_suite SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
+shelf_add_test(NAME test_bench_kv_tier_multi_turn SOURCE unit/test_bench_kv_tier_multi_turn.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_inference_prefix)
+target_sources(test_bench_kv_tier_multi_turn PRIVATE "${CMAKE_SOURCE_DIR}/src/apps/bench/kv_tier_common.cpp")
+target_include_directories(test_bench_kv_tier_multi_turn PRIVATE "${CMAKE_SOURCE_DIR}/src/apps/bench")
+target_include_directories(test_bench_kv_tier_multi_turn SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 shelf_add_test(NAME test_qwen35_config_tie SOURCE unit/test_qwen35_config_tie.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35)
 shelf_add_test(NAME test_moe_config SOURCE unit/test_moe_config.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_qwen35)
 shelf_add_test(NAME test_plamo3_lowering SOURCE unit/test_plamo3_lowering.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models)
@@ -813,6 +817,8 @@ if(SHELF_BUILD_BENCHMARKS)
             quality
             batch
             suite
+            kv-tier
+            multi-turn
             activation-quantize
             gemm
             exl3-int8

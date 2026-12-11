@@ -8,6 +8,8 @@ E2E:
   tg                 decode / token-generation benchmark
   batch              continuous-batching / prefix-cache benchmark
   suite              single-load multi-case benchmark suite (pp / tg / batch / quality / serve)
+  kv-tier            KV cache tiering benchmark (Cold / L1 VRAM / L2 RAM / L3 NVMe)
+  multi-turn         multi-turn agentic serving benchmark across KV cache tiers
 
 Linear:
   activation-quantize A8 activation quantization micro-benchmark
@@ -40,7 +42,7 @@ Quality:
   quality            teacher-forced logits dump / quality comparison
 ```
 
-`--model-dir` は pp / tg / batch / quality / suite で必須（`suite` は JSON マニフェストの `model_dir` でも指定可）。他は model 不要。
+`--model-dir` は pp / tg / batch / quality / suite / kv-tier / multi-turn で必須（`suite` は JSON マニフェストの `model_dir` でも指定可）。他は model 不要。
 
 GEMV/GEMM are compute kinds. WMMA is an internal GEMM implementation
 detail and is not a `--variant` value.
@@ -387,6 +389,71 @@ Qwen の PLE テーブルを別の場所から読むには `--ple-dir` または
   --case 'serve:mode=ar,concurrencies=1+4,prompt_tokens=512,gen=64' \
   --case 'serve:mode=dfly2,concurrencies=1+4,prompt_tokens=512,gen=64,dfly_drafts=4' \
   --json-out /tmp/suite_hy4.json
+```
+
+## kv-tier
+
+1 回のモデルロードで、単一 GPU 上のプレフィックス再利用を Cold（再計算）・L1 VRAM・L2 Host RAM・L3 NVMe SSD の 4 階層に分離計測し、構造化 JSON（`schema_version: 1`, `benchmark: "kv-tier"`）を出力する。`-DSHELF_ENABLE_KV_TIER=ON -DSHELF_KV_TIER_DIR=<path>` でビルドする必要がある（`SHELF_ENABLE_KV_TIER=OFF` 時は引数確認と `--help` のみ動作し、実行時にエラー終了する）。
+
+RotG4 を使用する場合は `kv-tier` の契約に従い `:s0`（既定 `rotg4:k4v4:s0`）を指定する。
+
+| option | 説明 |
+| --- | --- |
+| `--model-dir PATH` | model directory (required) |
+| `--prompt-corpus PATH` | whitespace-separated int32 token IDs; length >= `max(contexts)` with a suffix corpus, otherwise >= `max(contexts) + suffix_tokens` (required) |
+| `--suffix-corpus PATH` | optional suffix token IDs (default: slice immediately after each context prefix) |
+| `--out PATH` | output JSON file path (required) |
+| `--contexts CSV` | comma-separated prefix lengths in tokens, multiples of 16 (default: `16384,131072`) |
+| `--suffix-tokens N` | suffix token count appended after cached prefix (default: `128`) |
+| `--max-new N` | generated tokens per tier measurement (default: `16`) |
+| `--kv-cache-dtype SPEC` | `bf16` \| `fp8` \| `rotg4[:FORMAT]` (default: `rotg4:k4v4:s0`; RotG4 requires `:s0`) |
+| `--l1-checkpoints N` | L1 prefix cache checkpoint count (default: `4`) |
+| `--l2-mib N` | `kv-tier` L2 host RAM capacity in MiB (default: `2048`) |
+| `--l3-mib N` | `kv-tier` L3 NVMe SSD capacity in MiB (default: `8192`) |
+| `--l3-dir PATH` | 実行ごとの一時ディレクトリを作成・清掃する親ディレクトリ (default: `/tmp/shelf_kv_tier_bench`) |
+| `--device ID` | GPU device index (default: `0`) |
+
+```bash
+./build/shelf-bench kv-tier \
+  --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
+  --prompt-corpus /path/to/code_corpus_ids.txt \
+  --contexts 16384,131072 \
+  --out /tmp/kv_tier_result.json
+```
+
+## multi-turn
+
+1 回のモデルロードで、複数セッション・マルチターンのエージェント負荷を `cache_off` / `l1_only` / `l1_l2_ram` / `l1_l2_l3_ssd` の各モードで連続計測し、スループット・P90 インタラクティビティ・P50/P90 TTFT・階層別ヒット率・再計算回避率を構造化 JSON（`schema_version: 1`, `benchmark: "multi-turn"`）で出力する。`l1_l2_ram` / `l1_l2_l3_ssd` / `all` には `-DSHELF_ENABLE_KV_TIER=ON` ビルドが必要。
+
+既定の `--sessions 12 --turns 8 --max-conc 4` では 3 グループ（foreground / warm / background）の 24-wave 3 階層バーストスケジュールを使用する。その他の値でも任意のセッション数・ターン数・同時実行数で動作する一般化バーストスケジュールを用いる。
+
+| option | 説明 |
+| --- | --- |
+| `--model-dir PATH` | model directory (required) |
+| `--prompt-corpus PATH` | whitespace-separated int32 token IDs (required) |
+| `--suffix-corpus PATH` | optional per-turn user prompt token IDs (default: deterministic slice from `--prompt-corpus`) |
+| `--out PATH` | output JSON file path (required) |
+| `--mode MODE` | `all` \| `cache_off` \| `l1_only` \| `l1_l2_ram` \| `l1_l2_l3_ssd` (default: `all`) |
+| `--sessions N` | total session count (default: `12`) |
+| `--turns N` | turns per session (default: `8`) |
+| `--prefix-tokens N` | initial prefix tokens per session, multiple of 16 >= 32 (default: `16384`) |
+| `--turn-prompt-tokens N` | appended user prompt tokens per turn > 0 (default: `128`) |
+| `--turn-gen-tokens N` | generated tokens per turn (default: `128`) |
+| `--max-conc N` | concurrent sessions per wave (default: `4`) |
+| `--l1-checkpoints N` | L1 prefix cache checkpoints (default: `4`) |
+| `--l2-mib N` | `kv-tier` L2 host RAM capacity in MiB (default: `2048`) |
+| `--l3-mib N` | `kv-tier` L3 NVMe SSD capacity in MiB (default: `8192`) |
+| `--kv-cache-dtype SPEC` | `bf16` \| `fp8` \| `rotg4[:FORMAT]` (default: `rotg4:k4v4:s0`; tier modes require `:s0`) |
+| `--prefix-cache-policy MODE` | `geometric` \| `keep-all` \| `tip-only` (default: `geometric`) |
+| `--l3-dir PATH` | 実行ごとの一時ディレクトリを作成・清掃する親ディレクトリ (default: `/tmp/shelf_multi_turn_bench`) |
+| `--device ID` | GPU device index (default: `0`) |
+
+```bash
+./build/shelf-bench multi-turn \
+  --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
+  --prompt-corpus /path/to/code_corpus_ids.txt \
+  --mode all \
+  --out /tmp/multi_turn_result.json
 ```
 
 ## activation-quantize

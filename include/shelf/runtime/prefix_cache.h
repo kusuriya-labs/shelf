@@ -287,7 +287,8 @@ class PrefixCache {
         uint64_t entry_id,
         PagedSequenceState& dst,
         hipStream_t stream,
-        SpecRingOut* ring = nullptr);
+        SpecRingOut* ring = nullptr,
+        uint8_t* source_tier = nullptr);
 
     PrefixCacheStats stats() const noexcept;
 
@@ -351,7 +352,8 @@ class PrefixCache {
         uint64_t entry_id,
         PagedSequenceState& dst,
         hipStream_t stream,
-        SpecRingOut* ring);
+        SpecRingOut* ring,
+        uint8_t* source_tier = nullptr);
 
     struct AuxSlot {
         uint32_t check_slot = 0;

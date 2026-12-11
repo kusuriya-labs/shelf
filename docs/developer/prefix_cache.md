@@ -351,4 +351,7 @@ eviction、pin、slot、ring を GPU 上で固定する。
 `tests/unit/test_prefix_cache_batcher.hip` が 1 chunk に収まる prompt でも tail が
 保存され、次の request が restore することを固定する。
 `tests/unit/test_kv_tier_adapter.cpp`（`cpu;required`）、`tests/unit/test_cold_page_codec.hip`（`gpu1;required`）、および `tests/unit/test_kv_tier_e2e.hip`（`SHELF_ENABLE_KV_TIER=ON` 時 `gpu1;optional;external_files`）が `kv-tier` アダプタと `ColdPageCodec` の契約を固定する。
+階層別プレフィックス再利用およびマルチターン負荷の再現ベンチマークは `shelf-bench kv-tier` / `shelf-bench multi-turn`（`src/apps/bench/kv_tier_common.{h,cpp}`, `kv_tier.hip`, `multi_turn.hip`、CPU 単体テスト `tests/unit/test_bench_kv_tier_multi_turn.cpp`）で提供する。
 `tests/server/test_compute_prefix_contract.py` が JSONL contract を固定する。
+
+マルチターン計測では、復元した KV ページと状態が実際に読まれた最深の階層をリクエストごとに記録する。ホット復元は L1、L2 と L3 が混在する復元は L3 として集計する。

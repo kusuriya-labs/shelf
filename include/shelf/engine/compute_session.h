@@ -158,6 +158,8 @@ struct RequestView {
     std::size_t input_tokens_size = 0;
     uint32_t sequence_position = 0;
     uint32_t restored_tokens = 0;
+    uint8_t restore_tier = 0;
+    double restore_ms = 0.0;
     uint32_t generated_tokens = 0;
     bool dflash_used = false;
     const runtime::DFlash2RequestStats* dflash_stats = nullptr;

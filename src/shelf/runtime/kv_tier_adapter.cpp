@@ -240,6 +240,7 @@ Result<std::unique_ptr<KvTierAdapter>> KvTierAdapter::create(
     c_cfg.l3_queue_depth = config.l3_queue_depth;
     c_cfg.l3_ring_count = config.l3_ring_count;
     c_cfg.l3_o_direct = config.l3_o_direct;
+    c_cfg.l3_io_backend = config.l3_sync_io ? 1u : 0u;
     c_cfg.two_hit_admission = config.two_hit_admission;
     c_cfg.enable_crc32 = config.enable_crc32;
     c_cfg.enable_prefetch_cost_cutoff = config.enable_prefetch_cost_cutoff;
@@ -406,8 +407,10 @@ Status KvTierAdapter::get_pages_raw(
     std::span<const uint32_t> tokens,
     std::size_t num_pages,
     void* out_packed_pages,
-    std::size_t page_bytes) {
+    std::size_t page_bytes,
+    uint8_t* deepest_tier) {
 #if !defined(SHELF_HAS_KV_TIER) || !SHELF_HAS_KV_TIER
+    (void)deepest_tier;
     (void)scope;
     (void)tokens;
     (void)num_pages;
@@ -454,6 +457,7 @@ Status KvTierAdapter::get_pages_raw(
         if (rc != KV_TIER_OK)
             return status_from_rc(rc, "kv_tier_get_pages_batch failed", __LINE__);
         for (std::size_t i = 0; i < count; ++i) {
+            if (deepest_tier) *deepest_tier = std::max(*deepest_tier, out_tiers[i]);
             if (out_tiers[i] == KV_TIER_NONE || out_lens[i] != page_bytes)
                 return Status::out_of_range("kv_tier_get_pages_batch incomplete hit", __FILE__, __LINE__);
         }
@@ -532,8 +536,10 @@ Status KvTierAdapter::get_state_raw(
     std::span<std::byte> out_state_bytes,
     uint32_t& out_ring_length,
     uint32_t& out_ring_next_position,
-    KvTierStateFormat format) {
+    KvTierStateFormat format,
+    uint8_t* deepest_tier) {
 #if !defined(SHELF_HAS_KV_TIER) || !SHELF_HAS_KV_TIER
+    (void)deepest_tier;
     (void)format;
     (void)scope;
     (void)tokens;
@@ -588,6 +594,7 @@ Status KvTierAdapter::get_state_raw(
         std::memcpy(out_state_bytes.data(),
                     state_staging_.data() + sizeof(hdr), out_state_bytes.size());
     }
+    if (deepest_tier) *deepest_tier = std::max(*deepest_tier, got_tier);
     out_ring_length = hdr.ring_length;
     out_ring_next_position = hdr.ring_next_position;
     return Status::make_ok();
@@ -654,8 +661,10 @@ Status KvTierAdapter::restore_checkpoint(
     uint32_t& out_ring_length,
     uint32_t& out_ring_next_position,
     hipStream_t stream,
-    KvTierStateFormat format) {
+    KvTierStateFormat format,
+    uint8_t* deepest_tier) {
 #if !defined(SHELF_HAS_KV_TIER) || !SHELF_HAS_KV_TIER
+    (void)deepest_tier;
     (void)format;
     (void)scope;
     (void)tokens;
@@ -680,7 +689,7 @@ Status KvTierAdapter::restore_checkpoint(
         tokens.subspan(0u, static_cast<std::size_t>(matched_pages) * page_tokens_);
     std::vector<uint8_t> local_pages(total_kv_bytes);
     const Status get_kv_st = get_pages_raw(
-        scope, matched_tokens, matched_pages, local_pages.data(), page_bytes);
+        scope, matched_tokens, matched_pages, local_pages.data(), page_bytes, deepest_tier);
     if (!get_kv_st.ok()) return get_kv_st;
 
     const Status unpack_st = codec.unpack_pages_from_host(
@@ -689,7 +698,7 @@ Status KvTierAdapter::restore_checkpoint(
 
     return get_state_raw(
         scope, matched_tokens, state_tag, out_state_bytes,
-        out_ring_length, out_ring_next_position, format);
+        out_ring_length, out_ring_next_position, format, deepest_tier);
 #endif
 }
 
