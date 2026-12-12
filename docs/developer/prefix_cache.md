@@ -357,6 +357,7 @@ eviction、pin、slot、ring を GPU 上で固定する。
 `tests/unit/test_prefix_cache_batcher.hip` が 1 chunk に収まる prompt でも tail が
 保存され、次の request が restore することを固定する。
 `tests/unit/test_kv_tier_adapter.cpp`（`cpu;required`）、`tests/unit/test_cold_page_codec.hip`（`gpu1;required`）、および `tests/unit/test_kv_tier_e2e.hip`（`SHELF_ENABLE_KV_TIER=ON` 時 `gpu1;optional;external_files`）が `kv-tier` アダプタと `ColdPageCodec` の契約を固定する。
+セッション間の L3 復元試験では、キャッシュ無効時と保存時で入力の分割位置をそろえる。プレフィックスを余りなく処理できるページ単位のチャンク幅を選び、最後の 16 トークンを別に処理する。入力の分割に伴う数値差を切り分けた上で、キャッシュ無効時と L1、L1 と L2、L1 と別セッションの L3 の間で、先頭のロジットのビット列と全生成 ID の一致を確認する。
 階層別プレフィックス再利用およびマルチターン負荷の再現ベンチマークは `shelf-bench kv-tier` / `shelf-bench multi-turn`（`src/apps/bench/kv_tier_common.{h,cpp}`, `kv_tier.hip`, `multi_turn.hip`、CPU 単体テスト `tests/unit/test_bench_kv_tier_multi_turn.cpp`）で提供する。
 `tests/server/test_compute_prefix_contract.py` が JSONL contract を固定する。
 

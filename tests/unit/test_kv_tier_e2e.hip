@@ -1,8 +1,10 @@
 #include <shelf/engine/compute_session.h>
 #include <shelf/models/model_policy.h>
+#include <shelf/runtime/execution/row_bucket.h>
 #include <shelf/runtime/kv_tier_adapter.h>
 
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +31,7 @@ using shelf::runtime::SamplingConfig;
 
 int g_pass = 0;
 int g_fail = 0;
+constexpr uint32_t kPageTokens = 16u;
 
 void check(bool cond, const char* name) {
     if (cond) {
@@ -128,6 +131,7 @@ bool matches_restore(const RunOutcome& reference, const RunOutcome& restored) {
 shelf::Result<ComputeConfig> base_config(
     const std::string& model_dir,
     uint32_t max_seq_len,
+    uint32_t prefill_chunk,
     bool prefix_cache) {
     shelf::models::ModelRuntimeRequest requested;
     requested.model_dir = model_dir;
@@ -146,7 +150,8 @@ shelf::Result<ComputeConfig> base_config(
     cfg.resolved_ready = true;
     cfg.max_seq_len = max_seq_len;
     cfg.max_concurrent_requests = 1u;
-    cfg.page_tokens = 16u;
+    cfg.page_tokens = kPageTokens;
+    cfg.max_num_batched_tokens = prefill_chunk;
     cfg.sampled_ids_only = false;
     cfg.require_exact_logits = true;
     cfg.arena_mode = ArenaBudgetMode::Auto;
@@ -204,17 +209,24 @@ int main() {
     std::filesystem::create_directories(l3_dir, ec);
     { std::ofstream(marker) << "shelf kv-tier e2e scratch\n"; }
 
+    constexpr uint32_t kSuffixTokens = kPageTokens;
+    constexpr uint32_t kMaxNewTokens = 16u;
+    constexpr uint32_t kExtraTokens = kSuffixTokens + kMaxNewTokens + 64u;
     uint32_t cached_prefix_tokens = 4080u;
     if (const char* tok_env = std::getenv("SHELF_KV_TIER_E2E_TOKENS")) {
         const unsigned long parsed = std::strtoul(tok_env, nullptr, 10);
-        if (parsed >= 256ul && (parsed % 16ul) == 0ul) {
+        if (parsed >= 256ul && parsed <= UINT32_MAX - kExtraTokens && parsed % kPageTokens == 0u) {
             cached_prefix_tokens = static_cast<uint32_t>(parsed);
         }
     }
-    constexpr uint32_t kSuffixTokens = 16u;
-    constexpr uint32_t kMaxNewTokens = 16u;
     const uint32_t total_prompt_tokens = cached_prefix_tokens + kSuffixTokens;
-    const uint32_t max_seq_len = total_prompt_tokens + kMaxNewTokens + 64u;
+    const uint32_t max_seq_len = cached_prefix_tokens + kExtraTokens;
+    uint32_t prefill_chunk = shelf::runtime::row_bucket_limit(shelf::runtime::RowBucket::R8192);
+    while (prefill_chunk > kPageTokens && cached_prefix_tokens % prefill_chunk != 0u) {
+        prefill_chunk -= kPageTokens;
+    }
+    std::printf("E2E_PREFILL chunk=%u prefix=%u suffix=%u\n",
+                prefill_chunk, cached_prefix_tokens, kSuffixTokens);
 
     std::vector<int32_t> prompt(total_prompt_tokens);
     for (uint32_t i = 0; i < total_prompt_tokens; ++i) {
@@ -224,7 +236,7 @@ int main() {
     RunOutcome baseline;
     std::size_t kv_page_bytes = 0u;
     {
-        auto cfg0_res = base_config(model_dir, max_seq_len, false);
+        auto cfg0_res = base_config(model_dir, max_seq_len, prefill_chunk, false);
         check(cfg0_res.ok(), "baseline_config_resolve");
         if (!cfg0_res.ok()) {
             std::fprintf(stderr, "resolve error: %s\n", cfg0_res.status().message().c_str());
@@ -242,7 +254,7 @@ int main() {
         std::unique_ptr<ComputeSession> sess = sess_res.release();
         const auto info = sess->model_info();
         kv_page_bytes = shelf::state::PagedKVPool::page_bytes(
-            16u, static_cast<uint32_t>(info.attention_layers),
+            kPageTokens, static_cast<uint32_t>(info.attention_layers),
             static_cast<uint32_t>(info.num_key_value_heads),
             static_cast<uint32_t>(info.attention_head_dim),
             cfg0_res.value().kv_cache_dtype, cfg0_res.value().rotg4_kv_format);
@@ -266,7 +278,7 @@ int main() {
     tier_cfg.enable_crc32 = true;
     tier_cfg.cleanup_l3_on_drop = true;
 
-    auto tier_res = KvTierAdapter::create(tier_cfg, 16u);
+    auto tier_res = KvTierAdapter::create(tier_cfg, kPageTokens);
     check(tier_res.ok(), "shared_kv_tier_create");
     if (!tier_res.ok()) {
         std::filesystem::remove_all(l3_dir, ec);
@@ -276,7 +288,7 @@ int main() {
 
     RunOutcome hot;
     {
-        auto cfg1_res = base_config(model_dir, max_seq_len, true);
+        auto cfg1_res = base_config(model_dir, max_seq_len, prefill_chunk, true);
         if (!cfg1_res.ok()) {
             std::fprintf(stderr, "cfg1 resolve error: %s\n",
                          cfg1_res.status().message().c_str());
@@ -302,6 +314,7 @@ int main() {
         const auto hot_stats = sess1->prefix_cache_stats();
         check(hot.ok && hot.restored_tokens == cached_prefix_tokens &&
                   hot_stats.restores == 1u && hot_stats.tier_restores == 0u, "l1_restore");
+        check(matches_restore(baseline, hot), "l1_matches_uncached_logits_and_tokens");
         check(sess1->evict_hot_prefix_cache().ok(), "evict_before_l2_restore");
         auto before_l2 = shared_tier->stats();
         const auto ram = run_generation(*sess1, prompt, kMaxNewTokens);
@@ -312,7 +325,7 @@ int main() {
                   after_l2.value().l3_hits == before_l2.value().l3_hits, "l2_restore");
         check(matches_restore(hot, ram), "l2_matches_l1_logits_and_tokens");
         auto drained = sess1->drain_kv_tier_l2_to_l3();
-        const uint32_t expected_pages = cached_prefix_tokens / 16u;
+        const uint32_t expected_pages = cached_prefix_tokens / kPageTokens;
         check(drained.ok() && drained.value() >= expected_pages + 1u,
               "session1_drain_l2_to_l3");
         auto st1 = shared_tier->stats();
@@ -325,7 +338,7 @@ int main() {
 
     RunOutcome restored;
     {
-        auto cfg2_res = base_config(model_dir, max_seq_len, true);
+        auto cfg2_res = base_config(model_dir, max_seq_len, prefill_chunk, true);
         if (!cfg2_res.ok()) {
             std::fprintf(stderr, "cfg2 resolve error: %s\n",
                          cfg2_res.status().message().c_str());
@@ -348,7 +361,7 @@ int main() {
         restored = run_generation(*sess2, prompt, kMaxNewTokens);
         const PrefixCacheStats pfx2 = sess2->prefix_cache_stats();
         auto st2 = shared_tier->stats();
-        const uint32_t expected_pages = cached_prefix_tokens / 16u;
+        const uint32_t expected_pages = cached_prefix_tokens / kPageTokens;
         check(restored.ok && restored.restored_tokens == cached_prefix_tokens,
               "session2_restored_prefix_tokens");
         check(pfx2.tier_hits >= 1u && pfx2.tier_restores >= 1u,
