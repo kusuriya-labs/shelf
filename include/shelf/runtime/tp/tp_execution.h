@@ -70,9 +70,11 @@ struct TpMoeCombineSource {
     bool include_experts = false;
     bool gate_sigmoid = false;
     bool gate_bf16 = false;
+    bool packed = false;
     const void* expert_output = nullptr;
     const float* sel_weight = nullptr;
     const int32_t* slot_row_of = nullptr;
+    const uint32_t* tok_count = nullptr;
     const void* shared_output = nullptr;
     const void* shared_gate_weight = nullptr;
     uint32_t top_k = 0;
@@ -177,6 +179,8 @@ public:
 
     virtual bool supports_fused_moe_oneshot() const noexcept { return false; }
 
+    virtual bool supports_fused_moe_twoshot() const noexcept { return false; }
+
     virtual Status peer_write_target(int rank, std::size_t bytes, hipStream_t stream,
                                      void*& peer_out) {
         (void)rank;
@@ -279,6 +283,8 @@ public:
     virtual bool supports_combine_fusion() const noexcept { return false; }
 
     virtual bool supports_fused_moe_oneshot() const noexcept { return false; }
+
+    virtual bool supports_fused_moe_twoshot() const noexcept { return false; }
 
     virtual Status reserve(std::size_t bytes) {
         (void)bytes;

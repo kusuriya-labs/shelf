@@ -60,6 +60,7 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_TP_ONESHOT` | `1` | runtime | `0` で全方向 P2P 有効な 4 GPU デコード時の最大 16 行の BF16 用ワンショット AllReduce（`moe_combine + shared_gate + AR + hyper_apply [+ rms_norm]` 融合を含む）を無効にし、従来のブロードキャスト＋バリア経路へ戻す |
 | `SHELF_TP_HIER` | `1` | runtime | `0` で 4 GPU のイベント経路で、全方向 P2P を利用する階層通信を無効にする |
 | `SHELF_TP_HIER_MIN_BYTES` | `262144` | runtime | 4 GPU の階層通信を選ぶ最小入力サイズ。各 rank の行数 × 行ストライド × 2 バイトで判定する |
+| `SHELF_TP_PREFILL_TI8` | `1` | runtime | `0` で prefill（`rows > 64`、全方向 P2P 有効）向けのスイッチ認識 4-GPU 2-Shot `ti8` 圧縮 AllReduce および 2-GPU 同一スイッチ単一カーネル AllReduce（カーネル内スピンバリア統合）を無効にし、従来の多段バリア経路へ戻す |
 | `SHELF_TP_SIGNAL_BARRIER` | 未設定 | compute / server / bench / tests | `1` で StreamSignal を強制、`0` で Event に固定する |
 | `SHELF_TP_DEBUG` | 未設定 | runtime | `1` で TP workspace の reserve / 拡張ログを stderr に出す |
 | `SHELF_PCIE_FRAC` | `0.25` | compute / server / bench | ランタイムが使用してよい PCIe 帯域の割合（`--pcie-frac` と同等） |
@@ -79,6 +80,7 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_EXL3_GROUPED_FUSE` | 自動（inline `2`、prefill `2/4/6/8`） | runtime | grouped EXL3（MoE）の融合グループ数（1 グループ 16 行）。事前回転では `1 / 2 / 4 / 6 / 8`、n-tile が 2 のときは最大 4。inline 経路は最大 2 |
 | `SHELF_EXL3_GROUPED_NTILES` | `0`（自動） | runtime | grouped EXL3（MoE）の n-tile 数を `1` または `2` に固定する。出力幅は `128 × n-tile 数` の倍数が必要 |
 | `SHELF_MOE_SHARED_OVERLAP` | `0` | runtime | `1` を設定すると MoE prefill 融合経路で補助ストリームによる共有エキスパート並列実行を有効化する（既定は主ストリーム直列実行。`SHELF_DISABLE_MOE_SHARED_OVERLAP` が優先して無効化する） |
+| `SHELF_MOE_DOWN_COMBINE_FUSE` | `1` | runtime | `0` で MoE prefill における `down_proj` エピローグの決定論的トークン順パック結合および 4-GPU 2-Shot `ti8` AllReduce への `moe_combine` 融合を無効化する |
 | `SHELF_DISABLE_MOE_SHARED_OVERLAP` | 未設定 | runtime | `0` 以外の空でない値を設定すると `SHELF_MOE_SHARED_OVERLAP` の指定より優先して共有エキスパート並列実行を無効化する（後方互換） |
 | `SHELF_MOE_PERSISTENT` | `1` | runtime | `0` で MoE の単一行 decode 用 Persistent-M1 経路（Qwen3.5 MoE および Qwen3.8-Flash-Next EP=4）を無効にする |
 | `SHELF_MOE_PERSISTENT_EP4` | `SHELF_MOE_PERSISTENT` に追従 | runtime | `0` で Qwen3.8-Flash-Next EP=4（`hidden=2560`・`intermediate=640`・`experts=512/128`）向けの非キャプチャ単一行 Persistent-M1 経路を無効にする |

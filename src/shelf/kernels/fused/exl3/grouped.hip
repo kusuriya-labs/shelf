@@ -162,7 +162,8 @@ __device__ __forceinline__ float exl3_swiglu_value(
     return __bfloat162float(__float2bfloat16(u * a));
 }
 
-template <uint32_t kGroups, uint32_t kNTiles, uint32_t RateX2, bool kNMajor, bool kFusedUpSwiglu = false>
+template <uint32_t kGroups, uint32_t kNTiles, uint32_t RateX2, bool kNMajor,
+          bool kFusedUpSwiglu = false, bool kFusedCombine = false>
 __device__ __forceinline__ void gemm_mul24_grouped_prerot_body(
     Exl3GemmArgs args,
     Exl3GroupedChunkMap chunk_map = {},
@@ -172,7 +173,8 @@ __device__ __forceinline__ void gemm_mul24_grouped_prerot_body(
     uint64_t down_suh_batch_stride = 0u,
     uint8_t* down_codes = nullptr,
     float* down_scales = nullptr,
-    uint32_t bf16_intermediate = 0u) {
+    uint32_t bf16_intermediate = 0u,
+    Exl3GroupedCombineEpilogue combine = {}) {
     constexpr uint32_t kOutBlock = kOutBlockBase * kNTiles;
     constexpr uint32_t kNTilesPerBlock = kOutBlock / 16u;
     constexpr uint32_t kRows = kRowTile * kGroups;
@@ -745,6 +747,20 @@ __device__ __forceinline__ void gemm_mul24_grouped_prerot_body(
                     if (lane == 0u) {
                         down_scales[static_cast<size_t>(out_row) * down_chunks + down_chunk_idx + cb] = qscale;
                     }
+                } else if constexpr (kFusedCombine) {
+                    const uint32_t out_row = group_base * kRowTile + r;
+                    if (out_row < combine.row_capacity) {
+                        const int32_t dst_slot = combine.row_dst_slot[out_row];
+                        if (dst_slot >= 0 && static_cast<uint32_t>(dst_slot) < combine.max_dst_slots) {
+                            const uint32_t b0 = __bfloat16_as_ushort(__float2bfloat16(y0));
+                            const uint32_t b1 = __bfloat16_as_ushort(__float2bfloat16(y1));
+                            const uint32_t b2 = __bfloat16_as_ushort(__float2bfloat16(y2));
+                            const uint32_t b3 = __bfloat16_as_ushort(__float2bfloat16(y3));
+                            shelf::bf16_t* dst = static_cast<shelf::bf16_t*>(combine.packed_bf16) +
+                                static_cast<uint64_t>(static_cast<uint32_t>(dst_slot)) * combine.row_stride + col;
+                            *reinterpret_cast<uint2*>(dst) = make_uint2(b0 | (b1 << 16u), b2 | (b3 << 16u));
+                        }
+                    }
                 } else {
                     const uint64_t out_base = static_cast<uint64_t>(r) * args.output_row_stride + col;
                     if (args.output_dtype == 0u) {
@@ -799,9 +815,73 @@ void gemm_mul24_grouped_kernel_prerot_up_swiglu(
     uint8_t* down_codes,
     float* down_scales,
     uint32_t bf16_intermediate) {
-    gemm_mul24_grouped_prerot_body<kGroups, 1u, RateX2, false, true>(
+    gemm_mul24_grouped_prerot_body<kGroups, 1u, RateX2, false, true, false>(
         up, chunk_map, gate_out, gate_row_stride, down_suh, down_suh_batch_stride,
         down_codes, down_scales, bf16_intermediate);
+}
+
+template <uint32_t kGroups, uint32_t kNTiles, uint32_t RateX2>
+__global__ __launch_bounds__(kThreads)
+void gemm_mul24_grouped_kernel_prerot_down_combine(
+    Exl3GemmArgs args,
+    Exl3GroupedChunkMap chunk_map,
+    Exl3GroupedCombineEpilogue combine) {
+    gemm_mul24_grouped_prerot_body<kGroups, kNTiles, RateX2, false, false, true>(
+        args, chunk_map, nullptr, 0u, nullptr, 0u, nullptr, nullptr, 0u, combine);
+}
+
+__global__ __launch_bounds__(128u)
+void exl3_grouped_combine_prep_kernel(
+    int32_t* __restrict__ row_dst_slot,
+    float* __restrict__ packed_weight,
+    uint32_t* __restrict__ tok_count,
+    const float* __restrict__ sel_weight,
+    const int32_t* __restrict__ slot_row_of,
+    uint32_t tokens,
+    uint32_t top_k,
+    uint32_t row_capacity) {
+    constexpr uint32_t kWarps = 4u;
+    constexpr uint32_t kMaxK = 32u;
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t t = blockIdx.x * kWarps + warp;
+    if (t >= tokens) return;
+
+    __shared__ int32_t s_row[kWarps][kMaxK];
+    __shared__ float s_w[kWarps][kMaxK];
+    const uint64_t base = static_cast<uint64_t>(t) * top_k;
+
+    if (lane < top_k) {
+        s_row[warp][lane] = slot_row_of[base + lane];
+        s_w[warp][lane] = sel_weight[base + lane];
+    }
+    __syncwarp();
+
+    if (lane == 0u) {
+        for (uint32_t i = 1u; i < top_k; ++i) {
+            const int32_t kr = s_row[warp][i];
+            const float kw = s_w[warp][i];
+            int32_t j = static_cast<int32_t>(i) - 1;
+            while (j >= 0 && s_row[warp][j] > kr) {
+                s_row[warp][j + 1] = s_row[warp][j];
+                s_w[warp][j + 1] = s_w[warp][j];
+                --j;
+            }
+            s_row[warp][j + 1] = kr;
+            s_w[warp][j + 1] = kw;
+        }
+        uint32_t cnt = 0u;
+        for (uint32_t i = 0u; i < top_k; ++i) {
+            const int32_t r = s_row[warp][i];
+            if (r >= 0 && static_cast<uint32_t>(r) < row_capacity) {
+                const uint32_t slot = static_cast<uint32_t>(base) + cnt;
+                row_dst_slot[r] = static_cast<int32_t>(slot);
+                packed_weight[slot] = s_w[warp][i];
+                ++cnt;
+            }
+        }
+        tok_count[t] = cnt;
+    }
 }
 
 template <uint32_t kGroups, uint32_t kNTiles, uint32_t RateX2, bool kPairK, bool kNMajor>
@@ -2052,6 +2132,91 @@ hipError_t launch_exl3_mul24_grouped_prerot_up_swiglu_activate(
     if (up.groups >= 8u) return launch_rate.template operator()<8u>();
     if (up.groups >= 6u) return launch_rate.template operator()<6u>();
     return launch_rate.template operator()<4u>();
+}
+
+hipError_t launch_exl3_grouped_combine_prep(
+    int32_t* row_dst_slot,
+    float* packed_weight,
+    uint32_t* tok_count,
+    const float* sel_weight,
+    const int32_t* slot_row_of,
+    uint32_t tokens,
+    uint32_t top_k,
+    uint32_t row_capacity,
+    hipStream_t stream) {
+    if (row_dst_slot == nullptr || packed_weight == nullptr || tok_count == nullptr ||
+        sel_weight == nullptr || slot_row_of == nullptr || tokens == 0u ||
+        top_k == 0u || top_k > 32u || row_capacity == 0u) {
+        return hipErrorInvalidValue;
+    }
+    const uint64_t total_slots64 = static_cast<uint64_t>(tokens) * top_k;
+    if (total_slots64 > UINT32_MAX) return hipErrorInvalidValue;
+    const hipError_t merr = hipMemsetAsync(
+        row_dst_slot, 0xFF, static_cast<size_t>(row_capacity) * sizeof(int32_t), stream);
+    if (merr != hipSuccess) return merr;
+    const uint32_t blocks = (tokens + 3u) / 4u;
+    exl3_grouped_combine_prep_kernel<<<blocks, 128u, 0, stream>>>(
+        row_dst_slot, packed_weight, tok_count, sel_weight, slot_row_of,
+        tokens, top_k, row_capacity);
+    return hipGetLastError();
+}
+
+hipError_t launch_exl3_mul24_grouped_prerot_down_combine(
+    const Exl3GemmArgs& args,
+    const Exl3GroupedCombineEpilogue& combine,
+    uint32_t n_tiles,
+    uint32_t grid_x,
+    uint32_t grid_z,
+    hipStream_t stream,
+    Exl3GroupedChunkMap chunk_map) {
+    if (!detail::device_supports_gfx12_wmma()) return hipErrorNotSupported;
+    if (n_tiles != 1u && n_tiles != 2u) return hipErrorInvalidValue;
+    if (n_tiles == 2u && quantization::exl3::exl3_mod4_axis(args.exl3_mod4_packed) ==
+                             quantization::exl3::kExl3Mod4AxisColN) {
+        return hipErrorInvalidValue;
+    }
+    const uint32_t tile_groups = n_tiles == 2u ? 4u : (args.groups >= 8u ? 8u : args.groups >= 6u ? 6u : 4u);
+    if (!chunk_map.valid_for(tile_groups)) return hipErrorInvalidValue;
+    if (args.trellis == nullptr || args.svh == nullptr || args.pre_rotated_codes == nullptr ||
+        args.pre_rotated_scales == nullptr || args.group_expert == nullptr ||
+        args.group_rows == nullptr || args.group_count == nullptr ||
+        combine.packed_bf16 == nullptr || combine.row_dst_slot == nullptr ||
+        combine.max_dst_slots == 0u || combine.row_stride < args.out_features ||
+        (combine.row_stride & 3u) != 0u || (reinterpret_cast<uintptr_t>(combine.packed_bf16) & 7u) != 0u ||
+        combine.row_capacity == 0u) {
+        return hipErrorInvalidValue;
+    }
+    if (args.nmajor || args.expert_rates != nullptr || args.k == 0u || (args.k % 128u) != 0u ||
+        args.out_features == 0u || args.out_features % (kOutBlockBase * n_tiles) != 0u ||
+        grid_x != args.out_features / (kOutBlockBase * n_tiles) || grid_z == 0u ||
+        (reinterpret_cast<uintptr_t>(args.pre_rotated_codes) & 15u) != 0u ||
+        ((reinterpret_cast<uintptr_t>(args.svh) | args.svh_batch_stride) & 7u) != 0u ||
+        args.groups < 4u) {
+        return hipErrorNotSupported;
+    }
+    const uint32_t rate_x2 = 2u * args.ka + args.half;
+    if (rate_x2 != 6u && rate_x2 != 8u && rate_x2 != 10u && rate_x2 != 12u) return hipErrorNotSupported;
+    const dim3 grid(grid_x, 1u, grid_z);
+    auto launch_rate = [&]<uint32_t kG, uint32_t kNT>() -> hipError_t {
+        if (rate_x2 == 8u) {
+            gemm_mul24_grouped_kernel_prerot_down_combine<kG, kNT, 8u>
+                <<<grid, kThreads, 0, stream>>>(args, chunk_map, combine);
+        } else if (rate_x2 == 10u) {
+            gemm_mul24_grouped_kernel_prerot_down_combine<kG, kNT, 10u>
+                <<<grid, kThreads, 0, stream>>>(args, chunk_map, combine);
+        } else if (rate_x2 == 12u) {
+            gemm_mul24_grouped_kernel_prerot_down_combine<kG, kNT, 12u>
+                <<<grid, kThreads, 0, stream>>>(args, chunk_map, combine);
+        } else {
+            gemm_mul24_grouped_kernel_prerot_down_combine<kG, kNT, 6u>
+                <<<grid, kThreads, 0, stream>>>(args, chunk_map, combine);
+        }
+        return hipGetLastError();
+    };
+    if (n_tiles == 2u) return launch_rate.template operator()<4u, 2u>();
+    if (args.groups >= 8u) return launch_rate.template operator()<8u, 1u>();
+    if (args.groups >= 6u) return launch_rate.template operator()<6u, 1u>();
+    return launch_rate.template operator()<4u, 1u>();
 }
 
 hipError_t launch_exl3_grouped_swiglu_activate(

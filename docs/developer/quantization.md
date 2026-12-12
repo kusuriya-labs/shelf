@@ -443,6 +443,10 @@ rank-3 の grouped EXL3 は `LINEAR_EXL3_INT8_GROUPED`（`moe_dispatch.hip` →
   `Exl3GroupedChunkMap` および `down` 用の一時 INT8 平面を `exl3_accum` / `exl3_dense` へ配置して融合経路を適用する。
   また `down` の出力幅が 256 の倍数かつ十分な幅（1024 以上）で、エキスパートあたり平均行数が中規模（16〜63 行、またはトークン数 256 以上で 8〜15 行）の場合は、
   融合グループ数 4 と `down` 側の `n_tiles = 2` を組み合わせて CTA 数と重み読出しを半減する。
+  さらに同一セグメント内に `down` の出力を排他的に消費する `MOE_COMBINE` が存在し、`SHELF_MOE_DOWN_COMBINE_FUSE`（既定 `1`）が有効な場合は、
+  `launch_exl3_grouped_combine_prep` で各トークンの有効スロットをエキスパート昇順に整列した変換表（`row_dst_slot`・`packed_weight`・`tok_count`）を未使用の grouped 出力領域末尾に構築し、
+  `launch_exl3_mul24_grouped_prerot_down_combine` のエピローグがアトミック演算を使わず 64 bit コアレスド書込みのままトークン順の密パック BF16 領域へ直接出力する。
+  後続の `MOE_COMBINE`（および `SIGMOID` / `HYPER_APPLY` / `RMS_NORM` 融合経路）は `launch_moe_combine_from_packed` または `packed_bf16` 経由でソート・間接参照なしに連続行を固定順序で合算するため、非融合経路とビット完全一致を保ちつつキャッシュ局所性を高める（追加 VRAM 確保なし）。
   `down` 側の一時 INT8 平面は既存の未使用ワークスペース領域（`down` 活性平面、未使用の SwiGLU / `up` 出力領域、
   `gate` 完了後の `gate` 活性平面、または `exl3_accum` / `exl3_dense`）を再利用し、ローカルのエキスパート数・行容量・生存中の入出力との非重複を確認できた場合に融合を適用する。
   直後に共有エキスパート（EXL3 `shared_gate` + `shared_up` + `SWIGLU` + `shared_down`、`rb32_gemmd` 適用対象）が続く場合、

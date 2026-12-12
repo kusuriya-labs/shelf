@@ -115,4 +115,32 @@ hipError_t launch_exl3_mul24_grouped_prerot_up_swiglu_activate(
     hipStream_t stream,
     Exl3GroupedChunkMap chunk_map = {});
 
+struct Exl3GroupedCombineEpilogue {
+    void* packed_bf16 = nullptr;
+    const int32_t* row_dst_slot = nullptr;
+    uint32_t max_dst_slots = 0u;
+    uint32_t row_stride = 0u;
+    uint32_t row_capacity = 0u;
+};
+
+hipError_t launch_exl3_grouped_combine_prep(
+    int32_t* row_dst_slot,
+    float* packed_weight,
+    uint32_t* tok_count,
+    const float* sel_weight,
+    const int32_t* slot_row_of,
+    uint32_t tokens,
+    uint32_t top_k,
+    uint32_t row_capacity,
+    hipStream_t stream);
+
+hipError_t launch_exl3_mul24_grouped_prerot_down_combine(
+    const Exl3GemmArgs& args,
+    const Exl3GroupedCombineEpilogue& combine,
+    uint32_t n_tiles,
+    uint32_t grid_x,
+    uint32_t grid_z,
+    hipStream_t stream,
+    Exl3GroupedChunkMap chunk_map = {});
+
 }  // namespace shelf::kernel

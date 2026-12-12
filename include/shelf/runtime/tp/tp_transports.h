@@ -50,6 +50,7 @@ public:
                                 bool peer_written) override;
     bool supports_combine_fusion() const noexcept override;
     bool supports_fused_moe_oneshot() const noexcept override;
+    bool supports_fused_moe_twoshot() const noexcept override;
     std::size_t inbox_capacity() const noexcept override;
     void advance_barrier(int rank) override;
     bool stream_signal_ready() const noexcept override;
@@ -84,9 +85,19 @@ private:
     Status enable_peer_access();
     Status ensure_fg_p2p_buffers();
     Status ensure_fg4_p2p_buffers();
+    Status ensure_ti8_p2p_buffers();
     Status ensure_graph_sync_buffers();
     bool fg4_oneshot_ready() const noexcept;
+    bool ti8_twoshot_ready() const noexcept;
+    bool ti8_twoshot_eligible(const TpSumTarget& target, std::size_t bytes) const noexcept;
+    bool pair_intra_ready() const noexcept;
+    bool pair_intra_eligible(const TpSumTarget& target, std::size_t bytes) const noexcept;
     Status launch_fg4_oneshot(std::size_t rank, const TpSumTarget& target, hipStream_t stream);
+    Status launch_twoshot_ti8_4_rank(std::size_t r, std::size_t parity, const TpSumTarget& target,
+                                     std::size_t bytes, hipStream_t stream);
+    Status launch_pair_intra_2_rank(std::size_t r, std::size_t parity, const TpSumTarget& target,
+                                    std::size_t bytes, hipStream_t stream, bool peer_written);
+    Status twoshot_ti8_sum_4(const TpSumInvocation& invocation, std::size_t bytes);
     void abort_graph_waits() noexcept override;
     bool has_unique_devices() const noexcept;
     Status ensure_link_staging(std::size_t bytes, std::size_t rank_count);
@@ -115,7 +126,7 @@ private:
     std::atomic<std::size_t> inbox_bytes_{0};
     std::atomic<std::uint64_t> buffer_generation_{0};
     std::vector<std::uint64_t> barrier_seq_;
-    enum class DirectPath { Fallback, OneShot, Hierarchical, Pair };
+    enum class DirectPath { Fallback, OneShot, TwoShotTi8, PairIntra, Hierarchical, Pair };
     struct DirectShape {
         DirectPath path;
         uint64_t rows;
@@ -123,6 +134,7 @@ private:
         uint32_t features;
         ValueDType dtype;
         TpCombineFusion fusion;
+        bool moe_combine_active;
         bool operator==(const DirectShape&) const = default;
     };
     struct alignas(64) DirectVote {
@@ -132,6 +144,11 @@ private:
     std::array<DirectVote, 4> direct_votes_{};
     std::array<std::array<uint32_t, 2>, 4> hier_parity_epoch_{};
     std::array<std::array<uint8_t, 2>, 4> hier_parity_active_{};
+    std::array<uint32_t*, 4> ti8_flags_{{nullptr, nullptr, nullptr, nullptr}};
+    std::array<uint32_t*, 4> ti8_done_counter_{{nullptr, nullptr, nullptr, nullptr}};
+    std::array<uint32_t, 4> ti8_seq_{{0u, 0u, 0u, 0u}};
+    std::array<uint8_t, 4> ti8_prev_used_{{0u, 0u, 0u, 0u}};
+    std::array<uint8_t, 4> ti8_last_parity_{{0u, 0u, 0u, 0u}};
     std::array<std::atomic<bool>, 2> has_pending_consumed_{{false, false}};
     std::vector<std::pair<int, void*>> retired_inbox_;
     std::array<void*, 2> fg_inbox_{{nullptr, nullptr}};

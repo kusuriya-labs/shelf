@@ -1616,6 +1616,59 @@ static Result<OptimizedLaunchResult> moe_combine_launch(
         ctx.cpu_projection = 0;
         ctx.cpu_split = false;
     }
+    const bool pre_packed = include_experts && ctx.moe_down_packed_active &&
+                            ctx.moe_down_packed_slot == b.input_slots[0];
+    if (pre_packed) {
+        if (cold != nullptr || ctx.moe_down_packed_bf16 == nullptr ||
+            ctx.moe_down_packed_weight == nullptr || ctx.moe_down_packed_tok_count == nullptr ||
+            ctx.moe_down_packed_tokens != plan.value().tokens ||
+            ctx.moe_down_packed_top_k != plan.value().top_k ||
+            ctx.moe_down_packed_stride < out.feature_count) {
+            ctx.moe_down_packed_active = false;
+            return bad("moe combine: pre-packed state mismatch");
+        }
+        const bool peer_write_packed =
+            ctx.tp_peer_armed && ctx.tp_peer_out != nullptr &&
+            b.output_slots[0] == ctx.tp_peer_value &&
+            plan.value().tokens == ctx.actual_rows &&
+            out.row_stride == out.feature_count && (out.feature_count & 7u) == 0u &&
+            (ctx.moe_down_packed_stride & 7u) == 0u &&
+            (reinterpret_cast<uintptr_t>(ctx.moe_down_packed_bf16) & 15u) == 0u &&
+            (!include_shared || ((shared.row_stride & 7u) == 0u &&
+                                 (reinterpret_cast<uintptr_t>(shared.ptr) & 15u) == 0u)) &&
+            (reinterpret_cast<uintptr_t>(out.ptr) & 15u) == 0u &&
+            (reinterpret_cast<uintptr_t>(ctx.tp_peer_out) & 15u) == 0u;
+        const auto* pk_bf16 = static_cast<const ::shelf::bf16_t*>(ctx.moe_down_packed_bf16);
+        const float* pk_w = ctx.moe_down_packed_weight;
+        const uint32_t* pk_cnt = ctx.moe_down_packed_tok_count;
+        const uint32_t pk_stride = ctx.moe_down_packed_stride;
+        ctx.moe_down_packed_active = false;
+        ctx.moe_down_packed_slot = UINT32_MAX;
+        ctx.moe_down_packed_bf16 = nullptr;
+        ctx.moe_down_packed_weight = nullptr;
+        ctx.moe_down_packed_tok_count = nullptr;
+        ctx.moe_down_packed_tokens = 0u;
+        ctx.moe_down_packed_top_k = 0u;
+        ctx.moe_down_packed_stride = 0u;
+        const hipError_t herr = ::shelf::kernel::launch_moe_combine_from_packed(
+            static_cast<::shelf::bf16_t*>(out.ptr), pk_bf16, pk_w, pk_cnt,
+            include_shared ? static_cast<const ::shelf::bf16_t*>(shared.ptr) : nullptr,
+            include_shared ? gate.ptr : nullptr,
+            plan.value().tokens, plan.value().top_k, out.feature_count,
+            out.row_stride, pk_stride,
+            include_shared ? shared.row_stride : out.feature_count,
+            include_shared ? gate.row_stride : 0u, stream,
+            gate_logits != nullptr, gate_logits != nullptr && gate_bf16,
+            peer_write_packed ? static_cast<::shelf::bf16_t*>(ctx.tp_peer_out) : nullptr);
+        if (herr != hipSuccess)
+            return Status::hip_error("moe combine from packed launch", hipGetErrorString(herr),
+                                     __FILE__, __LINE__);
+        if (peer_write_packed) ctx.tp_peer_written = true;
+        record_physical_launch(1u);
+        record_optimized_op();
+        return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
+    }
+
     const bool peer_write =
         ctx.tp_peer_armed && ctx.tp_peer_out != nullptr &&
         b.output_slots[0] == ctx.tp_peer_value &&
@@ -1875,8 +1928,20 @@ Result<OptimizedLaunchResult> try_launch_moe_combine_hyper_apply(
         }
     }
 
+    const bool pre_packed = include_experts && ctx.moe_down_packed_active &&
+                            ctx.moe_down_packed_slot == comb.input_slots[0];
+    if (pre_packed &&
+        (ctx.moe_down_packed_bf16 == nullptr || ctx.moe_down_packed_weight == nullptr ||
+         ctx.moe_down_packed_tok_count == nullptr || ctx.moe_down_packed_tokens != rows ||
+         ctx.moe_down_packed_top_k != plan.value().top_k || ctx.moe_down_packed_stride < hidden)) {
+        return kNone;
+    }
+
     ::shelf::kernel::MoeCombineHyperApplyArgs args{};
     args.expert_output = include_experts ? static_cast<const ::shelf::bf16_t*>(expert.ptr) : nullptr;
+    args.packed_bf16 = pre_packed ? static_cast<const ::shelf::bf16_t*>(ctx.moe_down_packed_bf16) : nullptr;
+    args.packed_weight = pre_packed ? ctx.moe_down_packed_weight : nullptr;
+    args.tok_count = pre_packed ? ctx.moe_down_packed_tok_count : nullptr;
     args.sel_weight = plan.value().arrays.sel_weight;
     args.slot_row_of = plan.value().arrays.slot_row_of;
     args.shared_output = include_shared ? static_cast<const ::shelf::bf16_t*>(shared.ptr) : nullptr;
@@ -1893,6 +1958,7 @@ Result<OptimizedLaunchResult> try_launch_moe_combine_hyper_apply(
     args.hc = hc;
     args.hidden = hidden;
     args.expert_row_stride = include_experts ? expert.row_stride : hidden;
+    args.packed_row_stride = pre_packed ? ctx.moe_down_packed_stride : 0u;
     args.shared_row_stride = include_shared ? shared.row_stride : hidden;
     args.shared_gate_row_stride = include_shared ? gate.row_stride : 0u;
     args.raw_stride = raw.row_stride;
@@ -1923,6 +1989,16 @@ Result<OptimizedLaunchResult> try_launch_moe_combine_hyper_apply(
     if (herr != hipSuccess) {
         return Status::hip_error("moe combine+hyper_apply launch", hipGetErrorString(herr),
                                  __FILE__, __LINE__);
+    }
+    if (pre_packed) {
+        ctx.moe_down_packed_active = false;
+        ctx.moe_down_packed_slot = UINT32_MAX;
+        ctx.moe_down_packed_bf16 = nullptr;
+        ctx.moe_down_packed_weight = nullptr;
+        ctx.moe_down_packed_tok_count = nullptr;
+        ctx.moe_down_packed_tokens = 0u;
+        ctx.moe_down_packed_top_k = 0u;
+        ctx.moe_down_packed_stride = 0u;
     }
     record_physical_launch(1u);
     record_optimized_op();
@@ -2807,6 +2883,71 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
                                  __FILE__, __LINE__);
     }
 
+    const uint32_t down_rate_x2 = 2u * dw.payload.exl3.ka + dw.payload.exl3.half_rate;
+    const char* fuse_dc_env = std::getenv("SHELF_MOE_DOWN_COMBINE_FUSE");
+    const bool fuse_dc_enabled =
+        fuse_dc_env == nullptr || fuse_dc_env[0] == '\0' || fuse_dc_env[0] != '0';
+    bool fuse_down_combine = false;
+    void* packed_bf16_ptr = nullptr;
+    int32_t* packed_row_dst_ptr = nullptr;
+    float* packed_weight_ptr = nullptr;
+    uint32_t* packed_tok_cnt_ptr = nullptr;
+    if (fuse_dc_enabled && ctx.cpu_projection == 0u && !ctx.moe_down_packed_active &&
+        out.dtype == ValueDType::BF16 && (reinterpret_cast<uintptr_t>(out.ptr) & 15u) == 0u &&
+        (dw.rows & 7u) == 0u && plan.top_k > 0u && plan.top_k <= 32u &&
+        (down_rate_x2 == 6u || down_rate_x2 == 8u || down_rate_x2 == 10u || down_rate_x2 == 12u) &&
+        plan.arrays.sel_weight != nullptr && plan.arrays.slot_row_of != nullptr &&
+        (!ctx.tp_peer_armed || dd.output_slots[0] != ctx.tp_peer_value)) {
+        const ::shelf::runtime::ValueBinding* out_vb =
+            program.find_value(ValueId{dd.output_slots[0]});
+        const uint64_t total_slots64 = static_cast<uint64_t>(plan.tokens) * plan.top_k;
+        const uint64_t pk_bytes = total_slots64 * dw.rows * sizeof(::shelf::bf16_t);
+        const uint64_t pk_aligned = (pk_bytes + 255ull) & ~uint64_t{255ull};
+        const uint64_t dst_bytes =
+            (static_cast<uint64_t>(plan.row_capacity) * sizeof(int32_t) + 255ull) & ~uint64_t{255ull};
+        const uint64_t wt_bytes =
+            (total_slots64 * sizeof(float) + 255ull) & ~uint64_t{255ull};
+        const uint64_t cnt_bytes = static_cast<uint64_t>(plan.tokens) * sizeof(uint32_t);
+        const uint64_t meta_total = dst_bytes + wt_bytes + cnt_bytes;
+        const uint64_t avail_bytes =
+            out_vb != nullptr ? std::min<uint64_t>(out_vb->bytes, out_bytes) : 0ull;
+        if (out_vb != nullptr && total_slots64 <= UINT32_MAX &&
+            (out_vb->storage == ::shelf::runtime::ValueStorage::WORKSPACE ||
+             out_vb->storage == ::shelf::runtime::ValueStorage::WORKSPACE_VIEW) &&
+            avail_bytes >= pk_aligned && meta_total <= avail_bytes - pk_aligned) {
+            size_t comb_idx = end;
+            bool slot_clean = true;
+            for (size_t j = index + 4u; j < end; ++j) {
+                const auto& dj = program.dispatches[j];
+                if (dj.kernel_id == KernelId::MOE_COMBINE && dj.input_count == 3u &&
+                    dj.output_count == 1u && dj.input_slots[0] == dd.output_slots[0] &&
+                    (dj.flags & 1u) != 0u &&
+                    dj.scratch_slot == gd.scratch_slot && dj.scratch_tokens == gd.scratch_tokens &&
+                    dj.scratch_experts == gd.scratch_experts && dj.scratch_top_k == gd.scratch_top_k) {
+                    comb_idx = j;
+                    break;
+                }
+                for (uint32_t k = 0u; k < dj.input_count; ++k) {
+                    if (dj.input_slots[k] == dd.output_slots[0]) slot_clean = false;
+                }
+                for (uint32_t k = 0u; k < dj.output_count; ++k) {
+                    if (dj.output_slots[k] == dd.output_slots[0]) slot_clean = false;
+                }
+                if (!slot_clean) break;
+            }
+            if (slot_clean && comb_idx < end &&
+                program.has_exclusive_workspace_input(comb_idx, 0u)) {
+                fuse_down_combine = true;
+                auto* base_u8 = static_cast<uint8_t*>(out.ptr);
+                packed_bf16_ptr = base_u8;
+                packed_row_dst_ptr = reinterpret_cast<int32_t*>(base_u8 + pk_aligned);
+                packed_weight_ptr = reinterpret_cast<float*>(base_u8 + pk_aligned + dst_bytes);
+                packed_tok_cnt_ptr = reinterpret_cast<uint32_t*>(
+                    base_u8 + pk_aligned + dst_bytes + wt_bytes);
+            }
+        }
+    }
+
     ::shelf::kernel::Exl3GemmArgs down_args{};
     down_args.trellis = dw.payload.exl3.codes;
     down_args.suh = dw.payload.exl3.suh;
@@ -2834,13 +2975,46 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
     down_args.suh_batch_stride = dw.payload.exl3.suh_batch_stride_bytes;
     down_args.svh_batch_stride = dw.payload.exl3.svh_batch_stride_bytes;
     down_args.exl3_mod4_packed = dw.payload.exl3.exl3_mod4_packed;
-    herr = ::shelf::kernel::launch_exl3_mul24_grouped(
-        down_args, down_n_tiles,
-        dw.rows / (::shelf::kernel::kExl3W16A16OutBlock * down_n_tiles),
-        gemm_grid_z, stream, chunk_view);
-    if (herr != hipSuccess) {
-        return Status::hip_error("moe prefill down launch", hipGetErrorString(herr),
-                                 __FILE__, __LINE__);
+    if (fuse_down_combine) {
+        herr = ::shelf::kernel::launch_exl3_grouped_combine_prep(
+            packed_row_dst_ptr, packed_weight_ptr, packed_tok_cnt_ptr,
+            plan.arrays.sel_weight, plan.arrays.slot_row_of,
+            plan.tokens, plan.top_k, plan.row_capacity, stream);
+        if (herr != hipSuccess) {
+            return Status::hip_error("moe prefill down combine prep launch", hipGetErrorString(herr),
+                                     __FILE__, __LINE__);
+        }
+        ::shelf::kernel::Exl3GroupedCombineEpilogue epilogue{};
+        epilogue.packed_bf16 = packed_bf16_ptr;
+        epilogue.row_dst_slot = packed_row_dst_ptr;
+        epilogue.max_dst_slots = plan.tokens * plan.top_k;
+        epilogue.row_stride = dw.rows;
+        epilogue.row_capacity = plan.row_capacity;
+        herr = ::shelf::kernel::launch_exl3_mul24_grouped_prerot_down_combine(
+            down_args, epilogue, down_n_tiles,
+            dw.rows / (::shelf::kernel::kExl3W16A16OutBlock * down_n_tiles),
+            gemm_grid_z, stream, chunk_view);
+        if (herr != hipSuccess) {
+            return Status::hip_error("moe prefill down combine launch", hipGetErrorString(herr),
+                                     __FILE__, __LINE__);
+        }
+        ctx.moe_down_packed_active = true;
+        ctx.moe_down_packed_slot = dd.output_slots[0];
+        ctx.moe_down_packed_bf16 = packed_bf16_ptr;
+        ctx.moe_down_packed_weight = packed_weight_ptr;
+        ctx.moe_down_packed_tok_count = packed_tok_cnt_ptr;
+        ctx.moe_down_packed_tokens = plan.tokens;
+        ctx.moe_down_packed_top_k = plan.top_k;
+        ctx.moe_down_packed_stride = dw.rows;
+    } else {
+        herr = ::shelf::kernel::launch_exl3_mul24_grouped(
+            down_args, down_n_tiles,
+            dw.rows / (::shelf::kernel::kExl3W16A16OutBlock * down_n_tiles),
+            gemm_grid_z, stream, chunk_view);
+        if (herr != hipSuccess) {
+            return Status::hip_error("moe prefill down launch", hipGetErrorString(herr),
+                                     __FILE__, __LINE__);
+        }
     }
 
     if (shared_plan.enabled) {

@@ -166,6 +166,13 @@ routed expert partial
   `HostMediatedTpTransport` は reference / fallback。
   `verify()` が失敗した場合は stderr に出して host 経路へ切り替える。
   `SHELF_TP_TRANSPORT=auto|p2p|host` で強制できる。
+- 4 rank の全方向 P2P と細粒度同期領域が有効な構成で、`rows > 64` の BF16 入力（特徴幅が 32 の倍数・16 バイト整列・融合ビュー非重複・`SHELF_TP_PREFILL_TI8=1` 既定）には、
+  PCIe スイッチトポロジ認識の単一カーネル 2-Shot `ti8` 圧縮 AllReduce（`tp4_twoshot_ti8_ar_bf16_kernel<kMode, kHasMoe>`）を優先選択する。
+  行を前半・後半に 2 分割し、同一スイッチ内ペアで担当外半分の BF16 縮約を行った後、8 要素単位の適応圧縮（`ti8`、12 バイト／8 要素＝BF16 比 75.0%、通常グループは 8 要素 10-bit 対称量子化、巨大外れ値 `m1 > 6*m2` および非有限値混在時は最大要素 FP21 厳密保持＋残り 7 要素 8-bit 量子化、1 スレッド完結・コアレスド書込み）でクロススイッチ 1 対 1 交換を行う。
+  全 4 ランクで厳密丸め固定順序加算（`sw0 + sw1`）後に同一スイッチ内へ BF16 配信し、`MoE Combine (+ Sigmoid)` 入力融合（`SHELF_MOE_DOWN_COMBINE_FUSE=1` 既定）および `Plain` / `ResidualAdd` / `HyperApply` / `HyperApplyRmsNorm`（行単位の 1 回レジスタキャッシュ）のエピローグまで 1 カーネル内で完結させる。
+  さらに 2 rank の全方向 P2P（`EP4+BB-TP2` のバックボーン TP2 等、`!peer_written && rows > 64`）でも、細粒度同期フラグを用いた単一カーネル無損失同一スイッチ AllReduce（`tp2_intra_ar_bf16_kernel<kMode>`、直接 FP32 固定順序 `rank0 + rank1` 加算＋行単位レジスタキャッシュ融合エピローグ）で外部バリア起動を省く。
+  段階間同期は細粒度デバイスメモリ上のタイル別到着フラグによるカーネル内スピン（システムスコープ acquire/release、世代番号周回対応、タイムアウトおよび中断信号対応、28 KiB／rank）へ統合し、外部の `tp_graph_barrier_kernel` 起動を省く。
+  `SHELF_TP_PREFILL_TI8=0` または適用条件外の形状・トポロジでは、下記の非圧縮 3 段階階層通信または標準経路へ安全にフォールバックする。
 - 4 rank の全方向 P2P が有効な構成で、BF16 入力が既定で 256 KiB 以上の場合にトポロジ認識の 3 段階階層
   ReduceScatter + AllGather 通信を選択する（`SHELF_TP_HIER` で制御）。行数は 4 以上、行ストライドは 8 要素の倍数、
   入力の先頭は 16 バイト境界とする。連続 HIP Graph は独自のバリアを使用する。

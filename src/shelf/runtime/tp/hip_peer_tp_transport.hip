@@ -651,6 +651,11 @@ bool tp_hier_enabled() {
     return enabled;
 }
 
+bool tp_prefill_ti8_enabled() {
+    const char* env = std::getenv("SHELF_TP_PREFILL_TI8");
+    return env == nullptr || env[0] == '\0' || env[0] != '0';
+}
+
 std::size_t tp_hier_min_bytes() {
     static const std::size_t min_bytes = [] {
         const char* env = std::getenv("SHELF_TP_HIER_MIN_BYTES");
@@ -848,6 +853,14 @@ Status HipPeerTpTransport::shutdown() {
         if (r < 4u && fg4_seq_[r]) {
             record(hipFree(fg4_seq_[r]), "tp fg4 seq release");
             fg4_seq_[r] = nullptr;
+        }
+        if (r < 4u && ti8_flags_[r]) {
+            record(hipFree(ti8_flags_[r]), "tp ti8 flags release");
+            ti8_flags_[r] = nullptr;
+        }
+        if (r < 4u && ti8_done_counter_[r]) {
+            record(hipFree(ti8_done_counter_[r]), "tp ti8 done counter release");
+            ti8_done_counter_[r] = nullptr;
         }
     }
     if (graph_sync_host_ != nullptr) {
@@ -1369,6 +1382,7 @@ Status HipPeerTpTransport::launch_hier_sum_4_rank(std::size_t r, std::size_t par
 
     const uint32_t next_epoch = ++hier_parity_epoch_[r][parity];
     hier_parity_active_[r][parity] = 1u;
+    ti8_prev_used_[r] = 0u;
     tp_hier_signal_done_kernel<<<1u, 32u, 0, stream>>>(
         sync_base + (4u + static_cast<uint32_t>(parity)) * kMaxGraphRanks,
         static_cast<uint32_t>(r), next_epoch);
@@ -1425,6 +1439,7 @@ Status HipPeerTpTransport::hier_sum_4(const TpSumInvocation& invocation, std::si
     const bool stage3_in_inbox = max_q_out_bytes <= tail_off;
 
     for (std::size_t r = 0u; r < 4u; ++r) {
+        ti8_prev_used_[r] = 0u;
         auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
         if (!scope.ok()) return scope.status();
         Status dst = drain_consumed_for_rank(r, parity, invocation.streams[r]);
@@ -1456,6 +1471,7 @@ Status HipPeerTpTransport::hier_sum_4(const TpSumInvocation& invocation, std::si
     }
 
     for (std::size_t r = 0u; r < 4u; ++r) {
+        ti8_prev_used_[r] = 0u;
         auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
         if (!scope.ok()) return scope.status();
         for (std::size_t q = 0u; q < 4u; ++q) {
@@ -1499,6 +1515,7 @@ Status HipPeerTpTransport::hier_sum_4(const TpSumInvocation& invocation, std::si
     }
 
     for (std::size_t r = 0u; r < 4u; ++r) {
+        ti8_prev_used_[r] = 0u;
         auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
         if (!scope.ok()) return scope.status();
         const std::size_t intra = topo.intra[r];
@@ -1536,6 +1553,7 @@ Status HipPeerTpTransport::hier_sum_4(const TpSumInvocation& invocation, std::si
     }
 
     for (std::size_t r = 0u; r < 4u; ++r) {
+        ti8_prev_used_[r] = 0u;
         auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
         if (!scope.ok()) return scope.status();
         const std::size_t intra = topo.intra[r];
@@ -1651,9 +1669,16 @@ Result<bool> HipPeerTpTransport::try_direct_sum(int rank, const TpSumTarget& tar
         if ((rank_count == 2u || rank_count == 4u) && !peer_written && fg4_oneshot_ready() &&
             tp4_oneshot_target_eligible(target)) {
             path = DirectPath::OneShot;
+        } else if (rank_count == 4u && !peer_written && bytes <= inbox_cap &&
+                   ti8_twoshot_ready() && ti8_twoshot_eligible(target, bytes)) {
+            path = DirectPath::TwoShotTi8;
         } else if (!target.moe_combine.active && bytes <= inbox_cap) {
             if (rank_count == 2u) {
-                path = DirectPath::Pair;
+                if (!peer_written && pair_intra_ready() && pair_intra_eligible(target, bytes)) {
+                    path = DirectPath::PairIntra;
+                } else {
+                    path = DirectPath::Pair;
+                }
             } else if (tp_hier_enabled() && !peer_written && bytes >= tp_hier_min_bytes() &&
                        target.dtype == ValueDType::BF16 && (target.rows & 3u) == 0u &&
                        (target.row_stride & 7u) == 0u &&
@@ -1668,7 +1693,7 @@ Result<bool> HipPeerTpTransport::try_direct_sum(int rank, const TpSumTarget& tar
     const uint64_t epoch = vote.published.load(std::memory_order_relaxed) + 1u;
     const auto slot = static_cast<std::size_t>(epoch & 1u);
     const DirectShape shape{path, target.rows, target.row_stride, target.feature_count,
-                            target.dtype, target.fusion};
+                            target.dtype, target.fusion, target.moe_combine.active};
     vote.shape[slot] = shape;
     vote.published.store(epoch, std::memory_order_release);
     bool agreed = true;
@@ -1689,7 +1714,38 @@ Result<bool> HipPeerTpTransport::try_direct_sum(int rank, const TpSumTarget& tar
     if (path == DirectPath::OneShot) {
         auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
         if (!scope.ok()) return scope.status();
+        ti8_prev_used_[r] = 0u;
         Status st = launch_fg4_oneshot(r, target, stream);
+        if (!st.ok()) return st;
+        ++barrier_seq_[r];
+        return true;
+    }
+
+    if (path == DirectPath::TwoShotTi8) {
+        const std::size_t parity = static_cast<std::size_t>(barrier_seq_[r] & 1u);
+        if (has_pending_consumed_[parity].load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+            if (!scope.ok()) return scope.status();
+            Status dst = drain_consumed_for_rank(r, parity, stream);
+            if (!dst.ok()) return dst;
+        }
+        Status st = launch_twoshot_ti8_4_rank(r, parity, target, bytes, stream);
+        if (!st.ok()) return st;
+        ++barrier_seq_[r];
+        return true;
+    }
+
+    if (path == DirectPath::PairIntra) {
+        const std::size_t parity = static_cast<std::size_t>(barrier_seq_[r] & 1u);
+        if (has_pending_consumed_[parity].load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+            if (!scope.ok()) return scope.status();
+            Status dst = drain_consumed_for_rank(r, parity, stream);
+            if (!dst.ok()) return dst;
+        }
+        Status st = launch_pair_intra_2_rank(r, parity, target, bytes, stream, peer_written);
         if (!st.ok()) return st;
         ++barrier_seq_[r];
         return true;
@@ -1714,6 +1770,7 @@ Result<bool> HipPeerTpTransport::try_direct_sum(int rank, const TpSumTarget& tar
         const std::size_t parity = static_cast<std::size_t>(barrier_seq_[r] & 1u);
         auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
         if (!scope.ok()) return scope.status();
+        ti8_prev_used_[r] = 0u;
         if (!peer_written) {
             if (has_pending_consumed_[parity].load(std::memory_order_acquire)) {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -1772,6 +1829,7 @@ Status HipPeerTpTransport::enqueue_sum(const TpSumInvocation& invocation) {
         }
         if (oneshot_ok) {
             for (std::size_t r = 0u; r < rank_count; ++r) {
+                if (r < 4u) ti8_prev_used_[r] = 0u;
                 auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
                 if (!scope.ok()) return scope.status();
                 Status ost = launch_fg4_oneshot(r, invocation.targets[r], invocation.streams[r]);
@@ -1788,6 +1846,20 @@ Status HipPeerTpTransport::enqueue_sum(const TpSumInvocation& invocation) {
     }
     if (inbox_bytes_.load(std::memory_order_relaxed) < bytes) {
         return Status::unsupported("tp inbox is not reserved", __FILE__, __LINE__);
+    }
+    if (rank_count == 4u && !invocation.peer_write_complete && ti8_twoshot_ready()) {
+        bool ti8_ok = true;
+        const TpCombineFusion fusion0 = invocation.targets[0].fusion;
+        for (std::size_t r = 0u; r < 4u; ++r) {
+            if (invocation.targets[r].fusion != fusion0 ||
+                !ti8_twoshot_eligible(invocation.targets[r], bytes)) {
+                ti8_ok = false;
+                break;
+            }
+        }
+        if (ti8_ok) {
+            return twoshot_ti8_sum_4(invocation, bytes);
+        }
     }
     if (rank_count == 4u && tp_hier_enabled() && !tp_reduce_legacy() &&
         !invocation.peer_write_complete && tp_peer_link_map_all(peer_link_) &&
@@ -1818,6 +1890,7 @@ Status HipPeerTpTransport::enqueue_sum(const TpSumInvocation& invocation) {
     const bool need_link_staging = !link_staging_.empty();
     const uint32_t all_peer_mask = (1u << static_cast<uint32_t>(rank_count)) - 1u;
     for (std::size_t r = 0; r < rank_count; ++r) {
+        if (r < 4u) ti8_prev_used_[r] = 0u;
         auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
         if (!scope.ok()) return scope.status();
         const bool rank_written = invocation.peer_written.empty()
@@ -2380,6 +2453,431 @@ bool HipPeerTpTransport::supports_fused_moe_oneshot() const noexcept {
     return fg4_oneshot_ready();
 }
 
+bool HipPeerTpTransport::supports_fused_moe_twoshot() const noexcept {
+    return ti8_twoshot_ready();
+}
+
+Status HipPeerTpTransport::ensure_ti8_p2p_buffers() {
+    const std::size_t rank_count = devices_.size();
+    if ((rank_count != 2u && rank_count != 4u) || graph_sync_host_ == nullptr ||
+        !peer_access_enabled_ || tp_reduce_legacy() || !tp_peer_link_map_all(peer_link_) ||
+        !has_unique_devices()) {
+        return Status::make_ok();
+    }
+    bool all_ready = true;
+    for (std::size_t r = 0u; r < rank_count; ++r) {
+        if (ti8_flags_[r] == nullptr || ti8_done_counter_[r] == nullptr) {
+            all_ready = false;
+            break;
+        }
+    }
+    if (all_ready) return Status::make_ok();
+    constexpr std::size_t kTi8FlagsBytes =
+        2ull * 3ull * ::shelf::kernel::kTp4TwoShotMaxTiles *
+        ::shelf::kernel::kTp4TwoShotFlagStride * sizeof(uint32_t);
+    constexpr std::size_t kTi8CounterBytes = 32ull * sizeof(uint32_t);
+    auto release_partial = [&]() {
+        for (std::size_t q = 0u; q < rank_count; ++q) {
+            auto sc = shelf::gpu::ScopedDevice::create(devices_[q]);
+            if (!sc.ok()) continue;
+            if (ti8_flags_[q] != nullptr) {
+                shelf::gpu::discard_cleanup_result(hipFree(ti8_flags_[q]));
+                ti8_flags_[q] = nullptr;
+            }
+            if (ti8_done_counter_[q] != nullptr) {
+                shelf::gpu::discard_cleanup_result(hipFree(ti8_done_counter_[q]));
+                ti8_done_counter_[q] = nullptr;
+            }
+        }
+    };
+    for (std::size_t r = 0u; r < rank_count; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+        if (!scope.ok()) return scope.status();
+        void* pf = nullptr;
+        hipError_t err = hipExtMallocWithFlags(&pf, kTi8FlagsBytes, hipDeviceMallocFinegrained);
+        if (err != hipSuccess) {
+            shelf::gpu::discard_cleanup_result(hipGetLastError());
+            release_partial();
+            return Status::make_ok();
+        }
+        ti8_flags_[r] = static_cast<uint32_t*>(pf);
+        err = hipMemset(ti8_flags_[r], 0, kTi8FlagsBytes);
+        if (err != hipSuccess) {
+            release_partial();
+            return Status::hip_error("hipMemset tp ti8 flags", hipGetErrorString(err), __FILE__,
+                                     __LINE__);
+        }
+        void* pc = nullptr;
+        err = hipExtMallocWithFlags(&pc, kTi8CounterBytes, hipDeviceMallocFinegrained);
+        if (err != hipSuccess) {
+            shelf::gpu::discard_cleanup_result(hipGetLastError());
+            release_partial();
+            return Status::make_ok();
+        }
+        ti8_done_counter_[r] = static_cast<uint32_t*>(pc);
+        err = hipMemset(ti8_done_counter_[r], 0, kTi8CounterBytes);
+        if (err == hipSuccess) err = hipStreamSynchronize(nullptr);
+        if (err != hipSuccess) {
+            release_partial();
+            return Status::hip_error("hipMemset tp ti8 done counter", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+        ti8_seq_[r] = 0u;
+        ti8_prev_used_[r] = 0u;
+        ti8_last_parity_[r] = 0u;
+    }
+    return Status::make_ok();
+}
+
+bool HipPeerTpTransport::ti8_twoshot_ready() const noexcept {
+    if (!verified_ || devices_.size() != 4u || !peer_access_enabled_ || !tp_prefill_ti8_enabled() ||
+        tp_reduce_legacy() || !tp_peer_link_map_all(peer_link_) || !has_unique_devices() ||
+        graph_sync_host_ == nullptr || graph_sync_dev_.size() != 4u) {
+        return false;
+    }
+    for (std::size_t r = 0u; r < 4u; ++r) {
+        if (ti8_flags_[r] == nullptr || ti8_done_counter_[r] == nullptr ||
+            graph_sync_dev_[r] == nullptr) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool HipPeerTpTransport::ti8_twoshot_eligible(const TpSumTarget& target,
+                                              std::size_t bytes) const noexcept {
+    if (target.dtype != ValueDType::BF16) return false;
+    if (target.rows < 2u || target.rows > UINT32_MAX) return false;
+    if (target.rows <= 64u && (fg4_oneshot_ready() || bytes < tp_hier_min_bytes())) return false;
+    if (target.feature_count == 0u || (target.feature_count & 31u) != 0u) return false;
+    if (target.row_stride < target.feature_count || (target.row_stride & 7u) != 0u) return false;
+    if ((reinterpret_cast<uintptr_t>(target.ptr) & 15u) != 0u) return false;
+    if (!tp_hier_target_views_disjoint(target)) return false;
+    if (target.moe_combine.active) {
+        const auto& m = target.moe_combine;
+        if (m.packed || m.top_k == 0u || m.top_k > 16u) return false;
+        if (m.include_experts) {
+            if (m.expert_output == nullptr || m.sel_weight == nullptr ||
+                m.slot_row_of == nullptr ||
+                m.expert_row_stride < target.feature_count || (m.expert_row_stride & 7u) != 0u ||
+                (reinterpret_cast<uintptr_t>(m.expert_output) & 15u) != 0u) {
+                return false;
+            }
+        }
+        if (m.shared_output != nullptr) {
+            if (m.shared_gate_weight == nullptr ||
+                m.shared_row_stride < target.feature_count || (m.shared_row_stride & 7u) != 0u ||
+                m.shared_gate_row_stride == 0u ||
+                (reinterpret_cast<uintptr_t>(m.shared_output) & 15u) != 0u) {
+                return false;
+            }
+        }
+    }
+    if (target.fusion == TpCombineFusion::ResidualAdd) {
+        if (target.residual == nullptr || target.fusion_output == nullptr ||
+            target.residual_row_stride < target.feature_count ||
+            target.output_row_stride < target.feature_count ||
+            (target.residual_row_stride & 7u) != 0u ||
+            (target.output_row_stride & 7u) != 0u ||
+            ((reinterpret_cast<uintptr_t>(target.residual) |
+              reinterpret_cast<uintptr_t>(target.fusion_output)) & 15u) != 0u) {
+            return false;
+        }
+    } else if (target.fusion == TpCombineFusion::HyperApply ||
+               target.fusion == TpCombineFusion::HyperApplyRmsNorm) {
+        const uint64_t width = static_cast<uint64_t>(target.hidden) * target.hc;
+        if (target.hidden != target.feature_count || target.hc == 0u ||
+            target.residual == nullptr || target.injection == nullptr ||
+            target.fusion_output == nullptr ||
+            target.residual_row_stride < width || target.output_row_stride < width ||
+            target.injection_row_stride < target.hc ||
+            (target.residual_row_stride & 7u) != 0u ||
+            (target.output_row_stride & 7u) != 0u ||
+            ((reinterpret_cast<uintptr_t>(target.residual) |
+              reinterpret_cast<uintptr_t>(target.fusion_output)) & 15u) != 0u) {
+            return false;
+        }
+        if (target.fusion == TpCombineFusion::HyperApplyRmsNorm) {
+            if (target.norm_weight == nullptr || target.norm_output == nullptr ||
+                target.norm_output_row_stride < width || (target.norm_output_row_stride & 7u) != 0u ||
+                ((reinterpret_cast<uintptr_t>(target.norm_weight) |
+                  reinterpret_cast<uintptr_t>(target.norm_output)) & 15u) != 0u) {
+                return false;
+            }
+        }
+    }
+    const std::size_t inbox_cap = inbox_bytes_.load(std::memory_order_acquire);
+    const uint64_t max_half_rows = (target.rows + 1u) >> 1u;
+    const uint64_t s13_bytes = max_half_rows * target.feature_count * sizeof(uint16_t);
+    const uint64_t s2_groups = max_half_rows * (target.feature_count >> 5u);
+    const uint64_t s2_bytes = ::shelf::kernel::tp_ti8_buffer_bytes(s2_groups);
+    const uint64_t s2_stride = (s2_bytes + 255ull) & ~uint64_t{255ull};
+    return bytes <= inbox_cap && s13_bytes <= inbox_cap && s2_stride + s2_bytes <= inbox_cap;
+}
+
+Status HipPeerTpTransport::launch_twoshot_ti8_4_rank(std::size_t r, std::size_t parity,
+                                                     const TpSumTarget& target,
+                                                     std::size_t bytes, hipStream_t stream) {
+    (void)bytes;
+    auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+    if (!scope.ok()) return scope.status();
+
+    const bool can_skip_wait = ti8_prev_used_[r] != 0u && ti8_last_parity_[r] != parity;
+    if (!can_skip_wait) {
+        Status wst = wait_hier_done_for_rank(r, parity, stream, 0xFu);
+        if (!wst.ok()) return wst;
+    }
+
+    const auto& topo = hier_topo_;
+    const std::size_t intra = topo.intra[r];
+    const std::size_t cross = topo.cross[r];
+    const std::size_t diag = topo.diag[r];
+
+    const uint64_t max_half_rows = (target.rows + 1u) >> 1u;
+    const uint64_t s2_groups = max_half_rows * (target.feature_count >> 5u);
+    const uint64_t s2_bytes = ::shelf::kernel::tp_ti8_buffer_bytes(s2_groups);
+    const uint64_t s2_stride = (s2_bytes + 255ull) & ~uint64_t{255ull};
+
+    uint32_t next_seq = ti8_seq_[r] + 1u;
+    if (next_seq == 0u) next_seq = 1u;
+    ti8_seq_[r] = next_seq;
+
+    const uint32_t next_epoch = ++hier_parity_epoch_[r][parity];
+    hier_parity_active_[r][parity] = 1u;
+
+    ::shelf::kernel::Tp4TwoShotTi8Args args{};
+    args.self_rank = static_cast<uint32_t>(r);
+    args.intra_rank = static_cast<uint32_t>(intra);
+    args.cross_rank = static_cast<uint32_t>(cross);
+    args.half_owner = topo.half_owner[r];
+    args.is_sw0 = r < cross ? 1u : 0u;
+    switch (target.fusion) {
+        case TpCombineFusion::None:
+            args.mode = ::shelf::kernel::Tp4OneShotMode::Plain;
+            break;
+        case TpCombineFusion::ResidualAdd:
+            args.mode = ::shelf::kernel::Tp4OneShotMode::ResidualAdd;
+            break;
+        case TpCombineFusion::HyperApply:
+            args.mode = ::shelf::kernel::Tp4OneShotMode::HyperApply;
+            break;
+        case TpCombineFusion::HyperApplyRmsNorm:
+            args.mode = ::shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm;
+            break;
+    }
+    args.rows = static_cast<uint32_t>(target.rows);
+    args.hidden = target.feature_count;
+    args.hc = target.hc;
+    args.own_stride = target.row_stride;
+    args.raw_stride = target.residual_row_stride;
+    args.injection_stride = target.injection_row_stride;
+    args.output_stride = target.output_row_stride;
+    args.norm_output_stride = target.norm_output_row_stride;
+    args.seq = next_seq;
+    args.parity = static_cast<uint32_t>(parity);
+    args.done_epoch = next_epoch;
+    args.eps = target.norm_eps;
+    args.my_s1_recv = inbox_[r][intra][parity];
+    args.intra_s1_recv = inbox_[intra][r][parity];
+    args.my_s2_recv = inbox_[r][cross][parity];
+    args.cross_s2_recv = inbox_[cross][r][parity];
+    args.my_s2_self = static_cast<uint8_t*>(inbox_[r][cross][parity]) + s2_stride;
+    args.my_s3_recv = inbox_[r][diag][parity];
+    args.intra_s3_recv = inbox_[intra][topo.diag[intra]][parity];
+    args.my_flags = ti8_flags_[r];
+    args.intra_flags = ti8_flags_[intra];
+    args.cross_flags = ti8_flags_[cross];
+    args.my_done_counter = ti8_done_counter_[r];
+    args.done_slot = graph_sync_dev_[r] + kHierSyncBaseOffset +
+                     (4u + static_cast<uint32_t>(parity)) * kMaxGraphRanks;
+    args.aborted = graph_sync_dev_[r] + kGraphAbortOffset;
+    args.own = target.ptr;
+    args.plain_out = target.ptr;
+    args.raw = target.residual;
+    args.injection = target.injection;
+    args.out = target.fusion_output;
+    args.norm_weight = target.norm_weight;
+    args.norm_out = target.norm_output;
+    if (target.moe_combine.active) {
+        args.has_moe_combine = true;
+        args.moe_include_experts = target.moe_combine.include_experts;
+        args.moe_gate_sigmoid = target.moe_combine.gate_sigmoid;
+        args.moe_gate_bf16 = target.moe_combine.gate_bf16;
+        args.moe_packed = target.moe_combine.packed;
+        args.moe_top_k = target.moe_combine.top_k;
+        args.moe_expert_row_stride = target.moe_combine.expert_row_stride;
+        args.moe_shared_row_stride = target.moe_combine.shared_row_stride;
+        args.moe_shared_gate_row_stride = target.moe_combine.shared_gate_row_stride;
+        args.moe_expert_output = target.moe_combine.expert_output;
+        args.moe_sel_weight = target.moe_combine.sel_weight;
+        args.moe_slot_row_of = target.moe_combine.slot_row_of;
+        args.moe_tok_count = target.moe_combine.tok_count;
+        args.moe_shared_output = target.moe_combine.shared_output;
+        args.moe_shared_gate_weight = target.moe_combine.shared_gate_weight;
+    }
+
+    const hipError_t err = ::shelf::kernel::launch_tp4_twoshot_ti8_ar_bf16(args, stream);
+    if (err != hipSuccess) {
+        return Status::hip_error("tp4 twoshot ti8 allreduce launch", hipGetErrorString(err),
+                                 __FILE__, __LINE__);
+    }
+    ti8_prev_used_[r] = 1u;
+    ti8_last_parity_[r] = static_cast<uint8_t>(parity);
+    return Status::make_ok();
+}
+
+bool HipPeerTpTransport::pair_intra_ready() const noexcept {
+    if (!verified_ || devices_.size() != 2u || !peer_access_enabled_ || !tp_prefill_ti8_enabled() ||
+        tp_reduce_legacy() || !tp_peer_link_map_all(peer_link_) || !has_unique_devices() ||
+        graph_sync_host_ == nullptr || graph_sync_dev_.size() != 2u) {
+        return false;
+    }
+    for (std::size_t r = 0u; r < 2u; ++r) {
+        if (ti8_flags_[r] == nullptr || ti8_done_counter_[r] == nullptr ||
+            graph_sync_dev_[r] == nullptr) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool HipPeerTpTransport::pair_intra_eligible(const TpSumTarget& target,
+                                             std::size_t bytes) const noexcept {
+    if (target.moe_combine.active || target.dtype != ValueDType::BF16) return false;
+    if (target.rows <= 64u || target.rows > UINT32_MAX) return false;
+    if (target.feature_count == 0u || (target.feature_count & 7u) != 0u) return false;
+    if (target.row_stride < target.feature_count || (target.row_stride & 7u) != 0u) return false;
+    if ((reinterpret_cast<uintptr_t>(target.ptr) & 15u) != 0u) return false;
+    if (!tp_hier_target_views_disjoint(target)) return false;
+    if (target.fusion == TpCombineFusion::ResidualAdd) {
+        if (target.residual == nullptr || target.fusion_output == nullptr ||
+            target.residual_row_stride < target.feature_count ||
+            target.output_row_stride < target.feature_count ||
+            (target.residual_row_stride & 7u) != 0u ||
+            (target.output_row_stride & 7u) != 0u ||
+            ((reinterpret_cast<uintptr_t>(target.residual) |
+              reinterpret_cast<uintptr_t>(target.fusion_output)) & 15u) != 0u) {
+            return false;
+        }
+    } else if (target.fusion == TpCombineFusion::HyperApply ||
+               target.fusion == TpCombineFusion::HyperApplyRmsNorm) {
+        const uint64_t width = static_cast<uint64_t>(target.hidden) * target.hc;
+        if (target.hidden != target.feature_count || target.hc == 0u ||
+            target.residual == nullptr || target.injection == nullptr ||
+            target.fusion_output == nullptr ||
+            target.residual_row_stride < width || target.output_row_stride < width ||
+            target.injection_row_stride < target.hc ||
+            (target.residual_row_stride & 7u) != 0u ||
+            (target.output_row_stride & 7u) != 0u ||
+            ((reinterpret_cast<uintptr_t>(target.residual) |
+              reinterpret_cast<uintptr_t>(target.fusion_output)) & 15u) != 0u) {
+            return false;
+        }
+        if (target.fusion == TpCombineFusion::HyperApplyRmsNorm) {
+            if (target.norm_weight == nullptr || target.norm_output == nullptr ||
+                target.norm_output_row_stride < width || (target.norm_output_row_stride & 7u) != 0u ||
+                ((reinterpret_cast<uintptr_t>(target.norm_weight) |
+                  reinterpret_cast<uintptr_t>(target.norm_output)) & 15u) != 0u) {
+                return false;
+            }
+        }
+    }
+    const std::size_t inbox_cap = inbox_bytes_.load(std::memory_order_acquire);
+    const uint64_t packed_bytes = target.rows * target.feature_count * sizeof(uint16_t);
+    return bytes <= inbox_cap && packed_bytes <= inbox_cap;
+}
+
+Status HipPeerTpTransport::launch_pair_intra_2_rank(std::size_t r, std::size_t parity,
+                                                    const TpSumTarget& target,
+                                                    std::size_t bytes, hipStream_t stream,
+                                                    bool peer_written) {
+    (void)bytes;
+    auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+    if (!scope.ok()) return scope.status();
+
+    const bool can_skip_wait = peer_written || (ti8_prev_used_[r] != 0u && ti8_last_parity_[r] != parity);
+    if (!can_skip_wait) {
+        Status wst = wait_hier_done_for_rank(r, parity, stream, 0x3u);
+        if (!wst.ok()) return wst;
+    }
+
+    const std::size_t peer = 1u - r;
+    uint32_t next_seq = ti8_seq_[r] + 1u;
+    if (next_seq == 0u) next_seq = 1u;
+    ti8_seq_[r] = next_seq;
+
+    const uint32_t next_epoch = ++hier_parity_epoch_[r][parity];
+    hier_parity_active_[r][parity] = 1u;
+
+    ::shelf::kernel::Tp2IntraArArgs args{};
+    args.self_rank = static_cast<uint32_t>(r);
+    args.peer_written = peer_written;
+    switch (target.fusion) {
+        case TpCombineFusion::None:
+            args.mode = ::shelf::kernel::Tp4OneShotMode::Plain;
+            break;
+        case TpCombineFusion::ResidualAdd:
+            args.mode = ::shelf::kernel::Tp4OneShotMode::ResidualAdd;
+            break;
+        case TpCombineFusion::HyperApply:
+            args.mode = ::shelf::kernel::Tp4OneShotMode::HyperApply;
+            break;
+        case TpCombineFusion::HyperApplyRmsNorm:
+            args.mode = ::shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm;
+            break;
+    }
+    args.rows = static_cast<uint32_t>(target.rows);
+    args.hidden = target.feature_count;
+    args.hc = target.hc;
+    args.own_stride = target.row_stride;
+    args.raw_stride = target.residual_row_stride;
+    args.injection_stride = target.injection_row_stride;
+    args.output_stride = target.output_row_stride;
+    args.norm_output_stride = target.norm_output_row_stride;
+    args.seq = next_seq;
+    args.parity = static_cast<uint32_t>(parity);
+    args.done_epoch = next_epoch;
+    args.eps = target.norm_eps;
+    args.my_recv = inbox_[r][peer][parity];
+    args.peer_recv = inbox_[peer][r][parity];
+    args.my_flags = ti8_flags_[r];
+    args.peer_flags = ti8_flags_[peer];
+    args.my_done_counter = ti8_done_counter_[r];
+    args.done_slot = graph_sync_dev_[r] + kHierSyncBaseOffset +
+                     (4u + static_cast<uint32_t>(parity)) * kMaxGraphRanks;
+    args.aborted = graph_sync_dev_[r] + kGraphAbortOffset;
+    args.own = target.ptr;
+    args.plain_out = target.ptr;
+    args.raw = target.residual;
+    args.injection = target.injection;
+    args.out = target.fusion_output;
+    args.norm_weight = target.norm_weight;
+    args.norm_out = target.norm_output;
+
+    const hipError_t err = ::shelf::kernel::launch_tp2_intra_ar_bf16(args, stream);
+    if (err != hipSuccess) {
+        return Status::hip_error("tp2 intra allreduce launch", hipGetErrorString(err),
+                                 __FILE__, __LINE__);
+    }
+    ti8_prev_used_[r] = 1u;
+    ti8_last_parity_[r] = static_cast<uint8_t>(parity);
+    return Status::make_ok();
+}
+
+Status HipPeerTpTransport::twoshot_ti8_sum_4(const TpSumInvocation& invocation, std::size_t bytes) {
+    const std::size_t parity = static_cast<std::size_t>(barrier_seq_[0] & 1u);
+    for (std::size_t r = 0u; r < 4u; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+        if (!scope.ok()) return scope.status();
+        Status dst = drain_consumed_for_rank(r, parity, invocation.streams[r]);
+        if (!dst.ok()) return dst;
+        Status st = launch_twoshot_ti8_4_rank(r, parity, invocation.targets[r], bytes,
+                                              invocation.streams[r]);
+        if (!st.ok()) return st;
+    }
+    return Status::make_ok();
+}
+
 Status HipPeerTpTransport::launch_fg4_oneshot(std::size_t rank, const TpSumTarget& target,
                                               hipStream_t stream) {
     const std::size_t rank_count = devices_.size();
@@ -2689,7 +3187,8 @@ Status HipPeerTpTransport::verify() {
     st = ensure_fg_p2p_buffers();
     if (!st.ok()) return st;
     bool need_sync = (devices_.size() == 2u || devices_.size() == 4u) &&
-                     (tp_oneshot_enabled() || tp_hier_enabled()) && !tp_reduce_legacy();
+                     (tp_oneshot_enabled() || tp_hier_enabled() || tp_prefill_ti8_enabled()) &&
+                     !tp_reduce_legacy();
 #ifdef SHELF_HIP_GRAPH
     const char* continuous = std::getenv("SHELF_TP_CONTINUOUS_GRAPH");
     need_sync = need_sync || continuous == nullptr || continuous[0] != '0';
@@ -2699,6 +3198,8 @@ Status HipPeerTpTransport::verify() {
         if (!st.ok()) return st;
     }
     st = ensure_fg4_p2p_buffers();
+    if (!st.ok()) return st;
+    st = ensure_ti8_p2p_buffers();
     if (!st.ok()) return st;
 
     const std::size_t rank_count = devices_.size();

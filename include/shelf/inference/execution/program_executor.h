@@ -305,6 +305,14 @@ struct HostExecutionContext {
     CustomLayerDispatchFn custom_layer_dispatch = nullptr;
     bool tp_peer_armed = false;
     bool tp_peer_written = false;
+    bool moe_down_packed_active = false;
+    uint32_t moe_down_packed_slot = UINT32_MAX;
+    const void* moe_down_packed_bf16 = nullptr;
+    const float* moe_down_packed_weight = nullptr;
+    const uint32_t* moe_down_packed_tok_count = nullptr;
+    uint32_t moe_down_packed_tokens = 0u;
+    uint32_t moe_down_packed_top_k = 0u;
+    uint32_t moe_down_packed_stride = 0u;
     bool sampled_ids_only = false;
     bool block_mask_all_ones = false;
     uint32_t argmax_skip_dispatch = UINT32_MAX;

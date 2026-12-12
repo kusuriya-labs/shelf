@@ -31,6 +31,7 @@ public:
                                 bool peer_written) override;
     bool supports_combine_fusion() const noexcept override;
     bool supports_fused_moe_oneshot() const noexcept override;
+    bool supports_fused_moe_twoshot() const noexcept override;
     Status peer_write_target(int rank, std::size_t bytes, hipStream_t stream,
                              void*& peer_out) override;
     Status peer_write_target_graph(int rank, std::size_t bytes, uint32_t parity,

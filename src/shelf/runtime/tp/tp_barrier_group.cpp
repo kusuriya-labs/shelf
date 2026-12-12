@@ -280,6 +280,10 @@ bool TpBarrierGroup::supports_fused_moe_oneshot() const noexcept {
     return transport_ != nullptr && transport_->supports_fused_moe_oneshot();
 }
 
+bool TpBarrierGroup::supports_fused_moe_twoshot() const noexcept {
+    return transport_ != nullptr && transport_->supports_fused_moe_twoshot();
+}
+
 Status TpBarrierGroup::peer_write_target(int rank, std::size_t bytes, hipStream_t stream,
                                          void*& peer_out) {
     if (rank < 0 || rank >= rank_count_) {

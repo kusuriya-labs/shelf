@@ -133,6 +133,44 @@ __device__ __forceinline__ uint4 combine_vec8_element(
     return pack_bf16x8(acc);
 }
 
+__device__ __forceinline__ uint4 combine_from_packed_vec8_element(
+    const shelf::bf16_t* __restrict__ packed_bf16,
+    const float* __restrict__ packed_weight,
+    const shelf::bf16_t* __restrict__ shared_output,
+    float gate,
+    uint32_t t,
+    uint32_t f,
+    uint32_t top_k,
+    uint32_t cnt,
+    uint32_t packed_row_stride,
+    uint32_t shared_row_stride) {
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const size_t base_slot = static_cast<size_t>(t) * top_k;
+    const shelf::bf16_t* row_ptr = packed_bf16 + base_slot * packed_row_stride + f;
+    const float* w_ptr = packed_weight + base_slot;
+    uint32_t j = 0u;
+    for (; j + 4u <= cnt; j += 4u) {
+        const uint4 v0 = *reinterpret_cast<const uint4*>(row_ptr + static_cast<size_t>(j + 0u) * packed_row_stride);
+        const uint4 v1 = *reinterpret_cast<const uint4*>(row_ptr + static_cast<size_t>(j + 1u) * packed_row_stride);
+        const uint4 v2 = *reinterpret_cast<const uint4*>(row_ptr + static_cast<size_t>(j + 2u) * packed_row_stride);
+        const uint4 v3 = *reinterpret_cast<const uint4*>(row_ptr + static_cast<size_t>(j + 3u) * packed_row_stride);
+        fma_bf16x8(v0, w_ptr[j + 0u], acc);
+        fma_bf16x8(v1, w_ptr[j + 1u], acc);
+        fma_bf16x8(v2, w_ptr[j + 2u], acc);
+        fma_bf16x8(v3, w_ptr[j + 3u], acc);
+    }
+    for (; j < cnt; ++j) {
+        const uint4 v = *reinterpret_cast<const uint4*>(row_ptr + static_cast<size_t>(j) * packed_row_stride);
+        fma_bf16x8(v, w_ptr[j], acc);
+    }
+    if (shared_output != nullptr) {
+        const uint4 sv = *reinterpret_cast<const uint4*>(
+            shared_output + static_cast<size_t>(t) * shared_row_stride + f);
+        fma_bf16x8(sv, gate, acc);
+    }
+    return pack_bf16x8(acc);
+}
+
 __device__ __forceinline__ uint4 apply_bf16x8(uint4 rv, const float (&yv)[8], float inj) {
     const uint32_t rw[4] = {rv.x, rv.y, rv.z, rv.w};
     uint32_t ow[4];
@@ -445,6 +483,81 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_vec8_kernel(
     }
 }
 
+template <bool PeerOut = false>
+__global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_from_packed_vec8_kernel(
+    shelf::bf16_t* __restrict__ output,
+    const shelf::bf16_t* __restrict__ packed_bf16,
+    const float* __restrict__ packed_weight,
+    const uint32_t* __restrict__ tok_count,
+    const shelf::bf16_t* __restrict__ shared_output,
+    const void* __restrict__ shared_gate_weight,
+    uint32_t rows,
+    uint32_t top_k,
+    uint32_t features,
+    uint32_t output_row_stride,
+    uint32_t packed_row_stride,
+    uint32_t shared_row_stride,
+    uint32_t shared_gate_row_stride,
+    bool gate_sigmoid,
+    bool gate_bf16,
+    shelf::bf16_t* __restrict__ peer_output) {
+    const uint32_t t = blockIdx.x;
+    if (t >= rows) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t f = (blockIdx.y * kCombineVec8Threads + tid) * 8u;
+    if (f >= features) return;
+    const uint32_t cnt = tok_count[t];
+    float gate = 0.0f;
+    if (shared_output != nullptr) {
+        gate = load_shared_gate(shared_gate_weight, t, shared_gate_row_stride,
+                                gate_sigmoid, gate_bf16);
+    }
+    const uint4 out_pack = combine_from_packed_vec8_element(
+        packed_bf16, packed_weight, shared_output, gate, t, f, top_k, cnt,
+        packed_row_stride, shared_row_stride);
+    *reinterpret_cast<uint4*>(output + static_cast<size_t>(t) * output_row_stride + f) = out_pack;
+    if constexpr (PeerOut) {
+        *reinterpret_cast<uint4*>(peer_output + static_cast<size_t>(t) * features + f) = out_pack;
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
+__global__ void __launch_bounds__(kCombineThreads) moe_combine_from_packed_scalar_kernel(
+    shelf::bf16_t* __restrict__ output,
+    const shelf::bf16_t* __restrict__ packed_bf16,
+    const float* __restrict__ packed_weight,
+    const uint32_t* __restrict__ tok_count,
+    const shelf::bf16_t* __restrict__ shared_output,
+    const void* __restrict__ shared_gate_weight,
+    uint32_t rows,
+    uint32_t top_k,
+    uint32_t features,
+    uint32_t output_row_stride,
+    uint32_t packed_row_stride,
+    uint32_t shared_row_stride,
+    uint32_t shared_gate_row_stride,
+    bool gate_sigmoid,
+    bool gate_bf16) {
+    const uint32_t t = blockIdx.x;
+    if (t >= rows) return;
+    const uint32_t f = blockIdx.y * kCombineThreads + threadIdx.x;
+    if (f >= features) return;
+    const uint32_t cnt = tok_count[t];
+    const size_t base_slot = static_cast<size_t>(t) * top_k;
+    float acc = 0.0f;
+    for (uint32_t j = 0u; j < cnt; ++j) {
+        const float v = bf16_f32(packed_bf16[(base_slot + j) * packed_row_stride + f]);
+        acc = __fmaf_rn(packed_weight[base_slot + j], v, acc);
+    }
+    if (shared_output != nullptr) {
+        const float gate = load_shared_gate(shared_gate_weight, t, shared_gate_row_stride,
+                                            gate_sigmoid, gate_bf16);
+        acc = __fmaf_rn(gate, bf16_f32(shared_output[static_cast<size_t>(t) * shared_row_stride + f]), acc);
+    }
+    output[static_cast<size_t>(t) * output_row_stride + f] =
+        shelf::bf16_t{__bfloat16_as_ushort(__float2bfloat16(acc))};
+}
+
 template <bool kWithRmsNorm>
 __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_hc4_single_kernel(
     MoeCombineHyperApplyArgs args) {
@@ -463,7 +576,10 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_h
     __shared__ float s_inv[kHc];
     __shared__ uint32_t s_rescale[kHc];
 
-    load_and_sort_slots(args.slot_row_of, args.sel_weight, s_row, s_weight, t, args.top_k, tid);
+    const uint32_t packed_cnt = args.packed_bf16 != nullptr ? args.tok_count[t] : 0u;
+    if (args.packed_bf16 == nullptr) {
+        load_and_sort_slots(args.slot_row_of, args.sel_weight, s_row, s_weight, t, args.top_k, tid);
+    }
 
     float gate = 0.0f;
     if (args.shared_output != nullptr) {
@@ -473,9 +589,13 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_h
 
     float yv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     if (active) {
-        const uint4 y_pack = combine_vec8_element(
-            args.expert_output, s_row, s_weight, args.shared_output, gate, t, f, args.top_k,
-            args.expert_row_stride, args.shared_row_stride, args.include_experts);
+        const uint4 y_pack = args.packed_bf16 != nullptr
+            ? combine_from_packed_vec8_element(
+                  args.packed_bf16, args.packed_weight, args.shared_output, gate, t, f,
+                  args.top_k, packed_cnt, args.packed_row_stride, args.shared_row_stride)
+            : combine_vec8_element(
+                  args.expert_output, s_row, s_weight, args.shared_output, gate, t, f, args.top_k,
+                  args.expert_row_stride, args.shared_row_stride, args.include_experts);
         unpack_bf16x8(y_pack, yv);
     }
 
@@ -586,7 +706,10 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_g
     __shared__ float s_weight[kCombineMaxTopK];
     __shared__ float wave_sums[8];
 
-    load_and_sort_slots(args.slot_row_of, args.sel_weight, s_row, s_weight, t, args.top_k, tid);
+    const uint32_t packed_cnt = args.packed_bf16 != nullptr ? args.tok_count[t] : 0u;
+    if (args.packed_bf16 == nullptr) {
+        load_and_sort_slots(args.slot_row_of, args.sel_weight, s_row, s_weight, t, args.top_k, tid);
+    }
 
     float gate = 0.0f;
     if (args.shared_output != nullptr) {
@@ -599,13 +722,21 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_g
     uint32_t chunk = 0u;
     for (size_t f = tid * 8u; f < args.hidden; f += kCombineVec8Threads * 8u, ++chunk) {
         if (chunk == 0u) {
-            y0 = combine_vec8_element(
-                args.expert_output, s_row, s_weight, args.shared_output, gate, t, f, args.top_k,
-                args.expert_row_stride, args.shared_row_stride, args.include_experts);
+            y0 = args.packed_bf16 != nullptr
+                ? combine_from_packed_vec8_element(
+                      args.packed_bf16, args.packed_weight, args.shared_output, gate, t, f,
+                      args.top_k, packed_cnt, args.packed_row_stride, args.shared_row_stride)
+                : combine_vec8_element(
+                      args.expert_output, s_row, s_weight, args.shared_output, gate, t, f, args.top_k,
+                      args.expert_row_stride, args.shared_row_stride, args.include_experts);
         } else if (chunk == 1u) {
-            y1 = combine_vec8_element(
-                args.expert_output, s_row, s_weight, args.shared_output, gate, t, f, args.top_k,
-                args.expert_row_stride, args.shared_row_stride, args.include_experts);
+            y1 = args.packed_bf16 != nullptr
+                ? combine_from_packed_vec8_element(
+                      args.packed_bf16, args.packed_weight, args.shared_output, gate, t, f,
+                      args.top_k, packed_cnt, args.packed_row_stride, args.shared_row_stride)
+                : combine_vec8_element(
+                      args.expert_output, s_row, s_weight, args.shared_output, gate, t, f, args.top_k,
+                      args.expert_row_stride, args.shared_row_stride, args.include_experts);
         }
     }
 
@@ -630,10 +761,14 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_g
             if (chunk == 0u) y_pack = y0;
             else if (chunk == 1u) y_pack = y1;
             else {
-                y_pack = combine_vec8_element(
-                    args.expert_output, s_row, s_weight, args.shared_output, gate, t, f,
-                    args.top_k, args.expert_row_stride, args.shared_row_stride,
-                    args.include_experts);
+                y_pack = args.packed_bf16 != nullptr
+                    ? combine_from_packed_vec8_element(
+                          args.packed_bf16, args.packed_weight, args.shared_output, gate, t, f,
+                          args.top_k, packed_cnt, args.packed_row_stride, args.shared_row_stride)
+                    : combine_vec8_element(
+                          args.expert_output, s_row, s_weight, args.shared_output, gate, t, f,
+                          args.top_k, args.expert_row_stride, args.shared_row_stride,
+                          args.include_experts);
             }
             float yv[8];
             unpack_bf16x8(y_pack, yv);
@@ -765,23 +900,100 @@ hipError_t launch_moe_combine(
     return hipGetLastError();
 }
 
+hipError_t launch_moe_combine_from_packed(
+    shelf::bf16_t* output,
+    const shelf::bf16_t* packed_bf16,
+    const float* packed_weight,
+    const uint32_t* tok_count,
+    const shelf::bf16_t* shared_output,
+    const void* shared_gate_weight,
+    uint32_t rows,
+    uint32_t top_k,
+    uint32_t features,
+    uint32_t output_row_stride,
+    uint32_t packed_row_stride,
+    uint32_t shared_row_stride,
+    uint32_t shared_gate_row_stride,
+    hipStream_t stream,
+    bool gate_sigmoid,
+    bool gate_bf16,
+    shelf::bf16_t* peer_output) {
+    if (output == nullptr || packed_bf16 == nullptr || packed_weight == nullptr ||
+        tok_count == nullptr || rows == 0u || top_k == 0u || top_k > kCombineMaxTopK ||
+        features == 0u) {
+        return hipErrorInvalidValue;
+    }
+    if ((shared_output == nullptr) != (shared_gate_weight == nullptr)) {
+        return hipErrorInvalidValue;
+    }
+    if (output_row_stride < features || packed_row_stride < features) {
+        return hipErrorInvalidValue;
+    }
+    if (shared_output != nullptr &&
+        (shared_row_stride < features || shared_gate_row_stride == 0u)) {
+        return hipErrorInvalidValue;
+    }
+    const bool vec8_ok =
+        (features & 7u) == 0u && (output_row_stride & 7u) == 0u &&
+        (packed_row_stride & 7u) == 0u &&
+        (reinterpret_cast<uintptr_t>(output) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(packed_bf16) & 15u) == 0u &&
+        (shared_output == nullptr ||
+         ((shared_row_stride & 7u) == 0u && (reinterpret_cast<uintptr_t>(shared_output) & 15u) == 0u));
+    if (peer_output != nullptr &&
+        (!vec8_ok || output_row_stride != features || (reinterpret_cast<uintptr_t>(peer_output) & 15u) != 0u)) {
+        return hipErrorInvalidValue;
+    }
+    if (vec8_ok) {
+        const uint32_t vec_cols = features >> 3u;
+        const dim3 grid(rows, (vec_cols + kCombineVec8Threads - 1u) / kCombineVec8Threads);
+        if (peer_output != nullptr) {
+            moe_combine_from_packed_vec8_kernel<true><<<grid, kCombineVec8Threads, 0, stream>>>(
+                output, packed_bf16, packed_weight, tok_count, shared_output, shared_gate_weight,
+                rows, top_k, features, output_row_stride, packed_row_stride, shared_row_stride,
+                shared_gate_row_stride, gate_sigmoid, gate_bf16, peer_output);
+        } else {
+            moe_combine_from_packed_vec8_kernel<false><<<grid, kCombineVec8Threads, 0, stream>>>(
+                output, packed_bf16, packed_weight, tok_count, shared_output, shared_gate_weight,
+                rows, top_k, features, output_row_stride, packed_row_stride, shared_row_stride,
+                shared_gate_row_stride, gate_sigmoid, gate_bf16, nullptr);
+        }
+        return hipGetLastError();
+    }
+    const dim3 grid(rows, (features + kCombineThreads - 1u) / kCombineThreads);
+    moe_combine_from_packed_scalar_kernel<<<grid, kCombineThreads, 0, stream>>>(
+        output, packed_bf16, packed_weight, tok_count, shared_output, shared_gate_weight,
+        rows, top_k, features, output_row_stride, packed_row_stride, shared_row_stride,
+        shared_gate_row_stride, gate_sigmoid, gate_bf16);
+    return hipGetLastError();
+}
+
 bool moe_combine_hyper_apply_eligible(const MoeCombineHyperApplyArgs& args) noexcept {
-    if (args.sel_weight == nullptr || args.slot_row_of == nullptr ||
-        args.raw == nullptr || args.injection == nullptr || args.apply_output == nullptr) {
+    if (args.raw == nullptr || args.injection == nullptr || args.apply_output == nullptr) {
         return false;
     }
-    if (args.include_experts && args.expert_output == nullptr) return false;
+    if (args.top_k == 0u || args.top_k > kCombineMaxTopK) return false;
+    if (args.packed_bf16 == nullptr) {
+        if (args.sel_weight == nullptr || args.slot_row_of == nullptr) return false;
+        if (args.include_experts && args.expert_output == nullptr) return false;
+    } else {
+        if (args.packed_weight == nullptr || args.tok_count == nullptr ||
+            args.packed_row_stride < args.hidden ||
+            (args.packed_row_stride & 7u) != 0u ||
+            (reinterpret_cast<uintptr_t>(args.packed_bf16) & 15u) != 0u) {
+            return false;
+        }
+    }
     if ((args.shared_output == nullptr) != (args.shared_gate_weight == nullptr)) return false;
     if (args.with_rmsnorm && (args.norm_weight == nullptr || args.norm_output == nullptr)) {
         return false;
     }
     if (args.rows == 0u || args.hc == 0u || args.hc > 8u || args.hidden == 0u) return false;
-    if (args.top_k == 0u || args.top_k > kCombineMaxTopK) return false;
     if ((args.hidden & 7u) != 0u) return false;
     const uint64_t width64 = static_cast<uint64_t>(args.hc) * args.hidden;
     if (width64 > UINT32_MAX) return false;
     const uint32_t width = static_cast<uint32_t>(width64);
-    if (args.include_experts &&
+    if (args.packed_bf16 == nullptr && args.include_experts &&
         (args.expert_row_stride < args.hidden || (args.expert_row_stride & 7u) != 0u ||
          (reinterpret_cast<uintptr_t>(args.expert_output) & 15u) != 0u)) {
         return false;

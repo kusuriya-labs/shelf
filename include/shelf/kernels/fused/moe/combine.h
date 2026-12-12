@@ -63,6 +63,9 @@ inline hipError_t launch_moe_combine(
 
 struct MoeCombineHyperApplyArgs {
     const shelf::bf16_t* expert_output = nullptr;
+    const shelf::bf16_t* packed_bf16 = nullptr;
+    const float* packed_weight = nullptr;
+    const uint32_t* tok_count = nullptr;
     const float* sel_weight = nullptr;
     const int32_t* slot_row_of = nullptr;
     const shelf::bf16_t* shared_output = nullptr;
@@ -77,6 +80,7 @@ struct MoeCombineHyperApplyArgs {
     uint32_t hc = 0u;
     uint32_t hidden = 0u;
     uint32_t expert_row_stride = 0u;
+    uint32_t packed_row_stride = 0u;
     uint32_t shared_row_stride = 0u;
     uint32_t shared_gate_row_stride = 0u;
     uint32_t raw_stride = 0u;
@@ -89,6 +93,25 @@ struct MoeCombineHyperApplyArgs {
     bool gate_bf16 = false;
     bool with_rmsnorm = false;
 };
+
+hipError_t launch_moe_combine_from_packed(
+    shelf::bf16_t* output,
+    const shelf::bf16_t* packed_bf16,
+    const float* packed_weight,
+    const uint32_t* tok_count,
+    const shelf::bf16_t* shared_output,
+    const void* shared_gate_weight,
+    uint32_t rows,
+    uint32_t top_k,
+    uint32_t features,
+    uint32_t output_row_stride,
+    uint32_t packed_row_stride,
+    uint32_t shared_row_stride,
+    uint32_t shared_gate_row_stride,
+    hipStream_t stream,
+    bool gate_sigmoid = false,
+    bool gate_bf16 = false,
+    shelf::bf16_t* peer_output = nullptr);
 
 bool moe_combine_hyper_apply_eligible(const MoeCombineHyperApplyArgs& args) noexcept;
 
