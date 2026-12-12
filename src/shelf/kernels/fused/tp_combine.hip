@@ -1447,7 +1447,7 @@ hipError_t launch_tp4_oneshot_ar_bf16(const Tp4OneShotArgs& args, hipStream_t st
 namespace {
 
 constexpr uint32_t kTwoShotThreads = 256u;
-constexpr uint32_t kTwoShotMaxSpin = 1u << 28u;
+constexpr uint32_t kTwoShotMaxSpin = 1u << 23u;
 
 __device__ __forceinline__ uint64_t ti8_flag_offset(uint32_t parity, uint32_t stage, uint32_t tile) {
     return (static_cast<uint64_t>((parity * 3u + stage) * kTp4TwoShotMaxTiles) + tile) *
@@ -2117,7 +2117,7 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp4_twoshot_ti8_ar_bf16_kerne
     }
 
     const uint64_t vec8_per_row = s_args.hidden >> 3u;
-    const uint32_t my_rows = (s_args.rows >> 1u) + (s_args.half_owner & s_args.rows);
+    const uint32_t my_rows = (s_args.rows >> 1u) + (s_args.half_owner ? (s_args.rows & 1u) : 0u);
     ti8_apply_epilogue_rows<kMode>(
         s_args, s_args.my_s1_recv, s_bounds[0], s_bounds[2], s_bounds[3],
         wave_sums, s_inv, s_rescale, s_scale, my_rows * vec8_per_row);
@@ -2228,6 +2228,8 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp_ti8_roundtrip_bf16_kernel(
 
 hipError_t launch_tp4_twoshot_ti8_ar_bf16(const Tp4TwoShotTi8Args& args, hipStream_t stream) {
     if (args.self_rank >= 4u || args.intra_rank >= 4u || args.cross_rank >= 4u ||
+        args.self_rank == args.intra_rank || args.self_rank == args.cross_rank ||
+        args.intra_rank == args.cross_rank || args.is_sw0 > 1u ||
         args.half_owner > 1u || args.parity > 1u || args.rows < 2u ||
         args.hidden == 0u || (args.hidden & 31u) != 0u || args.seq == 0u) {
         return hipErrorInvalidValue;

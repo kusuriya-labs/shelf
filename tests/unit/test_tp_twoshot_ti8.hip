@@ -366,6 +366,15 @@ void run_simulated_4rank(std::uint32_t rows, std::uint32_t hidden,
             }
         }
         check(ranks_bit_exact, "twoshot all 4 ranks bit-identical");
+        std::vector<std::uint32_t> host_flags(kFlagWords);
+        std::vector<std::uint32_t> host_done(4);
+        download(host_done, done_slot);
+        for (unsigned r = 0; r < 4; ++r) {
+            download(host_flags, flags[r]);
+            check(std::all_of(host_flags.begin(), host_flags.end(), [](auto x) { return x == 0u; }),
+                  "all flags consumed before generation reuse");
+            check(host_done[r] == rd + 1u, "every rank published completion");
+        }
 
         double dot = 0.0;
         double na = 0.0;
@@ -515,6 +524,14 @@ void test_abort_exits_cleanly() {
     std::vector<uint32_t> done(4);
     download(done, done_slot);
     check(done[0] == 0u, "aborted reduction did not signal completion");
+    check(hipMemset(aborted, 0, sizeof(uint32_t)) == hipSuccess, "clear pre-set test abort");
+    check(shelf::kernel::launch_tp4_twoshot_ti8_ar_bf16(args, nullptr) == hipSuccess,
+          "missing peer launch");
+    check(hipDeviceSynchronize() == hipSuccess, "missing peer exits without hang");
+    std::vector<uint32_t> status(1);
+    download(status, aborted);
+    download(done, done_slot);
+    check(status[0] == 1u && done[0] == 0u, "missing peer signals abort, not completion");
 
     (void)hipFree(s1);
     (void)hipFree(s2);
@@ -571,6 +588,7 @@ void run_simulated_2rank(std::uint32_t rows, std::uint32_t hidden,
         d_nw[r] = alloc_dev<shelf::bf16_t>(h_nw.size());
         d_nout[r] = alloc_dev<shelf::bf16_t>(wide_elems);
         d_recv[r] = alloc_dev<std::uint8_t>(recv_bytes);
+        if (written) upload(reinterpret_cast<shelf::bf16_t*>(d_recv[r]), h_own[1 - r]);
         d_flags[r] = alloc_fg<std::uint32_t>(kFlagWords);
         d_cnt[r] = alloc_fg<std::uint32_t>(32u);
         upload(d_own[r], h_own[r]);
@@ -583,7 +601,6 @@ void run_simulated_2rank(std::uint32_t rows, std::uint32_t hidden,
         shelf::kernel::Tp2IntraArArgs args{};
         args.self_rank = static_cast<std::uint32_t>(r);
         args.peer_written = written;
-        if (written) upload(reinterpret_cast<shelf::bf16_t*>(d_recv[r]), h_own[1 - r]);
         args.mode = mode;
         args.rows = rows;
         args.hidden = hidden;
@@ -666,6 +683,7 @@ void run_simulated_2rank(std::uint32_t rows, std::uint32_t hidden,
 }
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess || count == 0) {
         std::printf("SKIP no HIP device\n");
