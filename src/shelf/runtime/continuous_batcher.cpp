@@ -1899,7 +1899,7 @@ Result<StepResult> ContinuousBatcher::step() {
         plan.batch.num_prefill_requests > 0u &&
         plan.batch.num_decode_requests == 0u &&
         plan.batch.num_verify_requests == 0u;
-    const bool ple_on = pure_prefill && ple_prefetch_enabled() &&
+    const bool ple_on = pure_prefill && !executor_.config.stage.enabled && ple_prefetch_enabled() &&
                         executor_.external_input_stateless && executor_.external_prefix_restore;
     std::vector<bf16_t> ple_buf;
     bool have_ple = false;

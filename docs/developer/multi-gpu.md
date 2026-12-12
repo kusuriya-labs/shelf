@@ -276,6 +276,7 @@ DFlash2 の語彙分割ヘッドは各区間から代表 rank を一つ選び、
   pool と Executor は `LocalRuntime` が一つだけ持つ。PP 内 TP の stage は
   `TpCoordinator` が保持する先頭 rank の `LocalRuntime` を参照し、stage 専用の
   追加 Executor / Pool を作らない。
+- PP ではステージごとに入力を処理する。ランク別の実行オプションを必要とするバッチャーの PLE 先読みは行わない。
 - 各 stage の容量は内部の全 rank で確保できる最小ページ数と最小予算で決まる。要求のミラーは先頭 rank のハンドルをキーに管理し、実行時には所有 rank のハンドルを渡す。
 - KV page 数は stage 0 の auto-fit を全 stage で共有する。block table の page ID を
   stage 間で一致させるためである。stage 0 より容量の小さい stage が同じ page 数を
