@@ -129,6 +129,12 @@ void test_ti8_roundtrip_tiers_and_edges() {
         }
     }
 
+    for (std::uint32_t i = 0u; i < 8u; ++i) {
+        src[6u * 32u + 8u + i].data = static_cast<uint16_t>(i + 1);
+        src[6u * 32u + 16u + i].data = static_cast<uint16_t>(0x8100u + i);
+    }
+    src[7u * 32u + 3u].data = 0x7F80u;
+    src[7u * 32u + 4u].data = 0xFF80u;
     const std::uint64_t wire_bytes = shelf::kernel::tp_ti8_buffer_bytes(kGroups);
     const double ratio = static_cast<double>(wire_bytes) / static_cast<double>(kElems * 2u);
     check(ratio <= 0.76, "ti8 wire size at most 76% of bf16");
@@ -158,6 +164,10 @@ void test_ti8_roundtrip_tiers_and_edges() {
         if (i != 7u && !std::isfinite(from_bf16(dst[6u * 32u + i]))) g6_fin = false;
     }
     check(g6_fin, "ti8 single nan leaves other elements finite");
+    for (unsigned i = 8; i < 24; ++i)
+        check(dst[6u * 32u + i].data == src[6u * 32u + i].data, "tiny scale and subnormal");
+    check(dst[7u * 32u + 3u].data == 0x7F80u && dst[7u * 32u + 4u].data == 0xFF80u,
+          "both infinities share a group with NaN");
     check(std::isnan(from_bf16(dst[7u * 32u + 2u])), "ti8 multi nonfin nan preserved");
     check(std::isinf(from_bf16(dst[7u * 32u + 11u])) && from_bf16(dst[7u * 32u + 11u]) > 0.0f,
           "ti8 multi nonfin +inf preserved");
@@ -193,7 +203,7 @@ void test_ti8_roundtrip_tiers_and_edges() {
 
 void run_simulated_4rank(std::uint32_t rows, std::uint32_t hidden,
                          shelf::kernel::Tp4OneShotMode mode, std::uint32_t seq_start,
-                         std::uint32_t rounds) {
+                         std::uint32_t rounds, bool fp32 = false) {
     constexpr std::uint32_t kHc = 4u;
     const std::uint32_t stride = hidden;
     const std::uint32_t width = hidden * kHc;
@@ -202,7 +212,7 @@ void run_simulated_4rank(std::uint32_t rows, std::uint32_t hidden,
     const std::uint32_t half_owner[4] = {0u, 1u, 0u, 1u};
 
     const std::uint64_t max_half_rows = (rows + 1u) >> 1u;
-    const std::uint64_t s13_bytes = max_half_rows * hidden * sizeof(uint16_t);
+    const std::uint64_t s13_bytes = max_half_rows * hidden * sizeof(float);
     const std::uint64_t s2_groups = max_half_rows * (hidden >> 5u);
     const std::uint64_t s2_bytes = shelf::kernel::tp_ti8_buffer_bytes(s2_groups);
     const std::uint64_t s2_stride = (s2_bytes + 255ull) & ~std::uint64_t{255ull};
@@ -244,7 +254,7 @@ void run_simulated_4rank(std::uint32_t rows, std::uint32_t hidden,
               "create nonblocking stream");
         for (std::uint32_t p = 0u; p < 2u; ++p) {
             s1_buf[r][p] = alloc_dev<std::uint8_t>(std::max<std::size_t>(s13_bytes, 256u));
-            s2_buf[r][p] = alloc_dev<std::uint8_t>(std::max<std::size_t>(s2_stride + s2_bytes, 256u));
+            s2_buf[r][p] = alloc_dev<std::uint8_t>(std::max<std::size_t>(s2_stride + s2_bytes, s13_bytes));
             s3_buf[r][p] = alloc_dev<std::uint8_t>(std::max<std::size_t>(s13_bytes, 256u));
         }
         flags[r] = alloc_fg<std::uint32_t>(kFlagWords);
@@ -294,6 +304,7 @@ void run_simulated_4rank(std::uint32_t rows, std::uint32_t hidden,
             args.output_stride = (mode == shelf::kernel::Tp4OneShotMode::ResidualAdd) ? hidden : width;
             args.norm_output_stride = width;
             args.seq = seq;
+            args.fp32_exchange = fp32;
             args.parity = parity;
             args.done_epoch = rd + 1u;
             args.eps = 1e-6f;
@@ -366,6 +377,12 @@ void run_simulated_4rank(std::uint32_t rows, std::uint32_t hidden,
                             from_bf16(h_own[2][i]) + from_bf16(h_own[3][i]);
                 if (mode == shelf::kernel::Tp4OneShotMode::ResidualAdd) {
                     ref += from_bf16(h_raw[i]);
+                }
+                if (fp32) {
+                    float pair = (from_bf16(h_own[0][i]) + from_bf16(h_own[1][i])) +
+                                 (from_bf16(h_own[2][i]) + from_bf16(h_own[3][i]));
+                    if (mode == shelf::kernel::Tp4OneShotMode::ResidualAdd) pair += from_bf16(h_raw[i]);
+                    check(to_bf16(pair).data == got[0][i].data, "fp32 paired reduction before rounding");
                 }
                 const double a = ref;
                 const double b = from_bf16(got[0][i]);
@@ -445,7 +462,7 @@ void run_simulated_4rank(std::uint32_t rows, std::uint32_t hidden,
 void test_abort_exits_cleanly() {
     constexpr std::uint32_t kRows = 4u;
     constexpr std::uint32_t kHidden = 256u;
-    const std::uint64_t s13_bytes = 2u * kHidden * sizeof(std::uint16_t);
+    const std::uint64_t s13_bytes = 2u * kHidden * sizeof(float);
     const std::uint64_t s2_bytes = shelf::kernel::tp_ti8_buffer_bytes(2u * (kHidden >> 5u));
     const std::uint64_t s2_stride = (s2_bytes + 255ull) & ~std::uint64_t{255ull};
     constexpr std::size_t kFlagWords =
@@ -495,6 +512,9 @@ void test_abort_exits_cleanly() {
     check(shelf::kernel::launch_tp4_twoshot_ti8_ar_bf16(args, nullptr) == hipSuccess,
           "abort launch");
     check(hipDeviceSynchronize() == hipSuccess, "abort exits without hang");
+    std::vector<uint32_t> done(4);
+    download(done, done_slot);
+    check(done[0] == 0u, "aborted reduction did not signal completion");
 
     (void)hipFree(s1);
     (void)hipFree(s2);
@@ -508,7 +528,7 @@ void test_abort_exits_cleanly() {
 }
 
 void run_simulated_2rank(std::uint32_t rows, std::uint32_t hidden,
-                         shelf::kernel::Tp4OneShotMode mode) {
+                         shelf::kernel::Tp4OneShotMode mode, bool written = false) {
     constexpr std::uint32_t kHc = 4u;
     const std::size_t elems = static_cast<std::size_t>(rows) * hidden;
     const std::size_t wide_elems = static_cast<std::size_t>(rows) * hidden * kHc;
@@ -562,6 +582,8 @@ void run_simulated_2rank(std::uint32_t rows, std::uint32_t hidden,
     for (int r = 0; r < 2; ++r) {
         shelf::kernel::Tp2IntraArArgs args{};
         args.self_rank = static_cast<std::uint32_t>(r);
+        args.peer_written = written;
+        if (written) upload(reinterpret_cast<shelf::bf16_t*>(d_recv[r]), h_own[1 - r]);
         args.mode = mode;
         args.rows = rows;
         args.hidden = hidden;
@@ -658,6 +680,8 @@ int main() {
     run_simulated_2rank(19u, 2560u, shelf::kernel::Tp4OneShotMode::Plain);
     run_simulated_2rank(17u, 2560u, shelf::kernel::Tp4OneShotMode::ResidualAdd);
     run_simulated_2rank(23u, 2560u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm);
+    run_simulated_4rank(21u, 288u, shelf::kernel::Tp4OneShotMode::ResidualAdd, 0u, 3u, true);
+    run_simulated_2rank(65u, 264u, shelf::kernel::Tp4OneShotMode::Plain, true);
     test_abort_exits_cleanly();
     if (g_fail != 0) {
         std::printf("FAILED %d checks\n", g_fail);

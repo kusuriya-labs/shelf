@@ -373,6 +373,28 @@ void test_tp4_moe_workspace_alias() {
     check(shelf::runtime::tp4_oneshot_target_eligible(target), "oneshot supports 64 verify rows");
     target.rows = 65;
     check(!shelf::runtime::tp4_oneshot_target_eligible(target), "oneshot rejects >64 rows");
+    target.row_stride = target.feature_count = 32u;
+    for (unsigned rows = 1; rows <= 64; ++rows) {
+        target.rows = rows;
+        check(!shelf::runtime::tp4_twoshot_target_eligible(target, 8192), "short input");
+    }
+    for (auto rows : {65u, 2047u, 2048u, 8192u}) {
+        target.rows = rows;
+        const auto bytes = (rows + (rows & 1u)) * 64u;
+        check(shelf::runtime::tp4_twoshot_target_eligible(target, bytes), "exact capacity");
+        check(!shelf::runtime::tp4_twoshot_target_eligible(target, bytes - 1u), "short inbox");
+    }
+    target.feature_count = 31u;
+    check(!shelf::runtime::tp4_twoshot_target_eligible(target, SIZE_MAX), "unaligned width");
+    target.feature_count = 32u;
+    m.active = m.include_experts = true;
+    m.top_k = 1;
+    m.sel_weight = weights.data();
+    m.slot_row_of = slots.data();
+    m.expert_rows = 16;
+    m.expert_row_stride = 32;
+    m.expert_output = workspace.data();
+    check(!shelf::runtime::tp4_twoshot_target_eligible(target, SIZE_MAX), "expert aliases output");
 }
 
 void test_tp4_kv_replication_mod4_and_schedule() {

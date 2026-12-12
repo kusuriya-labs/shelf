@@ -292,6 +292,8 @@ void run_down_combine_case(std::uint32_t tokens, std::uint32_t experts, std::uin
     download(ref_out, d_ref_out);
     download(fused_out, d_fused_out);
 
+    check(std::memcmp(ref_out.data(), fused_out.data(), ref_out.size() * sizeof(ref_out[0])) == 0,
+          "packed combine matches every BF16 bit");
     if (inject_nan) {
         std::size_t ref_nan = 0u;
         std::size_t fused_nan = 0u;
@@ -399,7 +401,8 @@ void run_down_combine_case(std::uint32_t tokens, std::uint32_t experts, std::uin
         for (std::size_t i = 0u; i < nm_ref.size(); ++i) {
             max_diff = std::fmax(max_diff, std::fabs(from_bf16(nm_ref[i]) - from_bf16(nm_f[i])));
         }
-        check(max_diff == 0.0f, "combine_hyper_apply packed bit-exact matches ref");
+        check(max_diff == 0.0f && std::memcmp(nm_ref.data(), nm_f.data(), nm_ref.size() * sizeof(nm_ref[0])) == 0,
+              "combine_hyper_apply packed bit-exact matches ref");
 
         (void)hipFree(d_raw);
         (void)hipFree(d_inj);
@@ -447,6 +450,7 @@ int main() {
         std::printf("SKIP gfx12 wmma unsupported\n");
         return 0;
     }
+    run_down_combine_case(65u, 32u, 16u, 256u, 256u, 4u, 1u, true, true, true, false, false);
     run_down_combine_case(1u, 8u, 4u, 256u, 256u, 4u, 1u, false, false, false, false, false);
     run_down_combine_case(17u, 8u, 4u, 256u, 256u, 4u, 1u, true, true, false, false, false);
     run_down_combine_case(64u, 16u, 4u, 256u, 512u, 4u, 2u, true, true, true, false, false);

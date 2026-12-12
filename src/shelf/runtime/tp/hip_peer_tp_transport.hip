@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -727,6 +728,12 @@ TpSwitchTopology4 resolve_pcie_switch_topology_4(
     const uint8_t q0 = chosen[2];
     const uint8_t q1 = chosen[3];
     TpSwitchTopology4 topo{};
+    const auto depth = [&](uint8_t a, uint8_t b) {
+        return pcie_common_prefix_depth(sysfs_paths[a], sysfs_paths[b]);
+    };
+    const auto across = std::max({depth(p0, q0), depth(p0, q1), depth(p1, q0), depth(p1, q1)});
+    topo.symmetric = depth(p0, p1) == depth(q0, q1) && depth(p0, p1) > across &&
+                     sysfs_paths[p0] != sysfs_paths[p1] && sysfs_paths[q0] != sysfs_paths[q1];
     topo.intra[p0] = p1;
     topo.intra[p1] = p0;
     topo.intra[q0] = q1;
@@ -1662,6 +1669,8 @@ Result<bool> HipPeerTpTransport::try_direct_sum(int rank, const TpSumTarget& tar
     }
     if ((rank_count != 2u && rank_count != 4u) || graph_sync_host_ == nullptr) return false;
     const std::size_t r = static_cast<std::size_t>(rank);
+    if (graph_waits_aborted())
+        return Status::invalid_state("tp device barrier aborted", __FILE__, __LINE__);
     const std::size_t bytes = tp_target_bytes(target);
     const std::size_t inbox_cap = inbox_bytes_.load(std::memory_order_acquire);
     DirectPath path = DirectPath::Fallback;
@@ -1818,6 +1827,8 @@ Status HipPeerTpTransport::enqueue_sum(const TpSumInvocation& invocation) {
     if (!st.ok()) return st;
 
     std::lock_guard<std::mutex> lock(mutex_);
+    if (graph_waits_aborted())
+        return Status::invalid_state("tp device barrier aborted", __FILE__, __LINE__);
     if ((rank_count == 2u || rank_count == 4u) && !invocation.peer_write_complete &&
         fg4_oneshot_ready()) {
         bool oneshot_ok = true;
@@ -1838,16 +1849,12 @@ Status HipPeerTpTransport::enqueue_sum(const TpSumInvocation& invocation) {
             return Status::make_ok();
         }
     }
-    for (std::size_t r = 0u; r < rank_count; ++r) {
-        if (invocation.targets[r].moe_combine.active) {
-            return Status::unsupported("fused moe combine requires 2- or 4-rank oneshot allreduce",
-                                       __FILE__, __LINE__);
-        }
-    }
     if (inbox_bytes_.load(std::memory_order_relaxed) < bytes) {
         return Status::unsupported("tp inbox is not reserved", __FILE__, __LINE__);
     }
-    if (rank_count == 4u && !invocation.peer_write_complete && ti8_twoshot_ready()) {
+    if (rank_count == 4u && !invocation.peer_write_complete && ti8_twoshot_ready() &&
+        std::none_of(invocation.peer_written.begin(), invocation.peer_written.end(),
+                     [](auto v) { return v != 0; })) {
         bool ti8_ok = true;
         const TpCombineFusion fusion0 = invocation.targets[0].fusion;
         for (std::size_t r = 0u; r < 4u; ++r) {
@@ -1859,6 +1866,12 @@ Status HipPeerTpTransport::enqueue_sum(const TpSumInvocation& invocation) {
         }
         if (ti8_ok) {
             return twoshot_ti8_sum_4(invocation, bytes);
+        }
+    }
+    for (std::size_t r = 0u; r < rank_count; ++r) {
+        if (invocation.targets[r].moe_combine.active) {
+            return Status::unsupported("fused moe combine requires a compatible allreduce",
+                                       __FILE__, __LINE__);
         }
     }
     if (rank_count == 4u && tp_hier_enabled() && !tp_reduce_legacy() &&
@@ -2459,7 +2472,8 @@ bool HipPeerTpTransport::supports_fused_moe_twoshot() const noexcept {
 
 Status HipPeerTpTransport::ensure_ti8_p2p_buffers() {
     const std::size_t rank_count = devices_.size();
-    if ((rank_count != 2u && rank_count != 4u) || graph_sync_host_ == nullptr ||
+    if (!tp_prefill_ti8_enabled() || (rank_count == 4u && !hier_topo_.symmetric) ||
+        (rank_count != 2u && rank_count != 4u) || graph_sync_host_ == nullptr ||
         !peer_access_enabled_ || tp_reduce_legacy() || !tp_peer_link_map_all(peer_link_) ||
         !has_unique_devices()) {
         return Status::make_ok();
@@ -2530,7 +2544,8 @@ Status HipPeerTpTransport::ensure_ti8_p2p_buffers() {
 }
 
 bool HipPeerTpTransport::ti8_twoshot_ready() const noexcept {
-    if (!verified_ || devices_.size() != 4u || !peer_access_enabled_ || !tp_prefill_ti8_enabled() ||
+    if (!verified_ || devices_.size() != 4u || !hier_topo_.symmetric ||
+        !peer_access_enabled_ || !tp_prefill_ti8_enabled() ||
         tp_reduce_legacy() || !tp_peer_link_map_all(peer_link_) || !has_unique_devices() ||
         graph_sync_host_ == nullptr || graph_sync_dev_.size() != 4u) {
         return false;
@@ -2546,73 +2561,8 @@ bool HipPeerTpTransport::ti8_twoshot_ready() const noexcept {
 
 bool HipPeerTpTransport::ti8_twoshot_eligible(const TpSumTarget& target,
                                               std::size_t bytes) const noexcept {
-    if (target.dtype != ValueDType::BF16) return false;
-    if (target.rows < 2u || target.rows > UINT32_MAX) return false;
-    if (target.rows <= 64u && (fg4_oneshot_ready() || bytes < tp_hier_min_bytes())) return false;
-    if (target.feature_count == 0u || (target.feature_count & 31u) != 0u) return false;
-    if (target.row_stride < target.feature_count || (target.row_stride & 7u) != 0u) return false;
-    if ((reinterpret_cast<uintptr_t>(target.ptr) & 15u) != 0u) return false;
-    if (!tp_hier_target_views_disjoint(target)) return false;
-    if (target.moe_combine.active) {
-        const auto& m = target.moe_combine;
-        if (m.packed || m.top_k == 0u || m.top_k > 16u) return false;
-        if (m.include_experts) {
-            if (m.expert_output == nullptr || m.sel_weight == nullptr ||
-                m.slot_row_of == nullptr ||
-                m.expert_row_stride < target.feature_count || (m.expert_row_stride & 7u) != 0u ||
-                (reinterpret_cast<uintptr_t>(m.expert_output) & 15u) != 0u) {
-                return false;
-            }
-        }
-        if (m.shared_output != nullptr) {
-            if (m.shared_gate_weight == nullptr ||
-                m.shared_row_stride < target.feature_count || (m.shared_row_stride & 7u) != 0u ||
-                m.shared_gate_row_stride == 0u ||
-                (reinterpret_cast<uintptr_t>(m.shared_output) & 15u) != 0u) {
-                return false;
-            }
-        }
-    }
-    if (target.fusion == TpCombineFusion::ResidualAdd) {
-        if (target.residual == nullptr || target.fusion_output == nullptr ||
-            target.residual_row_stride < target.feature_count ||
-            target.output_row_stride < target.feature_count ||
-            (target.residual_row_stride & 7u) != 0u ||
-            (target.output_row_stride & 7u) != 0u ||
-            ((reinterpret_cast<uintptr_t>(target.residual) |
-              reinterpret_cast<uintptr_t>(target.fusion_output)) & 15u) != 0u) {
-            return false;
-        }
-    } else if (target.fusion == TpCombineFusion::HyperApply ||
-               target.fusion == TpCombineFusion::HyperApplyRmsNorm) {
-        const uint64_t width = static_cast<uint64_t>(target.hidden) * target.hc;
-        if (target.hidden != target.feature_count || target.hc == 0u ||
-            target.residual == nullptr || target.injection == nullptr ||
-            target.fusion_output == nullptr ||
-            target.residual_row_stride < width || target.output_row_stride < width ||
-            target.injection_row_stride < target.hc ||
-            (target.residual_row_stride & 7u) != 0u ||
-            (target.output_row_stride & 7u) != 0u ||
-            ((reinterpret_cast<uintptr_t>(target.residual) |
-              reinterpret_cast<uintptr_t>(target.fusion_output)) & 15u) != 0u) {
-            return false;
-        }
-        if (target.fusion == TpCombineFusion::HyperApplyRmsNorm) {
-            if (target.norm_weight == nullptr || target.norm_output == nullptr ||
-                target.norm_output_row_stride < width || (target.norm_output_row_stride & 7u) != 0u ||
-                ((reinterpret_cast<uintptr_t>(target.norm_weight) |
-                  reinterpret_cast<uintptr_t>(target.norm_output)) & 15u) != 0u) {
-                return false;
-            }
-        }
-    }
-    const std::size_t inbox_cap = inbox_bytes_.load(std::memory_order_acquire);
-    const uint64_t max_half_rows = (target.rows + 1u) >> 1u;
-    const uint64_t s13_bytes = max_half_rows * target.feature_count * sizeof(uint16_t);
-    const uint64_t s2_groups = max_half_rows * (target.feature_count >> 5u);
-    const uint64_t s2_bytes = ::shelf::kernel::tp_ti8_buffer_bytes(s2_groups);
-    const uint64_t s2_stride = (s2_bytes + 255ull) & ~uint64_t{255ull};
-    return bytes <= inbox_cap && s13_bytes <= inbox_cap && s2_stride + s2_bytes <= inbox_cap;
+    const auto cap = inbox_bytes_.load(std::memory_order_acquire);
+    return bytes <= cap && tp4_twoshot_target_eligible(target, cap);
 }
 
 Status HipPeerTpTransport::launch_twoshot_ti8_4_rank(std::size_t r, std::size_t parity,
@@ -2650,7 +2600,9 @@ Status HipPeerTpTransport::launch_twoshot_ti8_4_rank(std::size_t r, std::size_t 
     args.intra_rank = static_cast<uint32_t>(intra);
     args.cross_rank = static_cast<uint32_t>(cross);
     args.half_owner = topo.half_owner[r];
-    args.is_sw0 = r < cross ? 1u : 0u;
+    args.is_sw0 = (topo.quarter_owner[r] & 1u) == 0u;
+    const char* mode = std::getenv("SHELF_TP_PREFILL_TI8");
+    args.fp32_exchange = mode && std::string_view(mode) == "fp32";
     switch (target.fusion) {
         case TpCombineFusion::None:
             args.mode = ::shelf::kernel::Tp4OneShotMode::Plain;
@@ -2703,7 +2655,7 @@ Status HipPeerTpTransport::launch_twoshot_ti8_4_rank(std::size_t r, std::size_t 
         args.moe_include_experts = target.moe_combine.include_experts;
         args.moe_gate_sigmoid = target.moe_combine.gate_sigmoid;
         args.moe_gate_bf16 = target.moe_combine.gate_bf16;
-        args.moe_packed = target.moe_combine.packed;
+        args.moe_expert_rows = target.moe_combine.expert_rows;
         args.moe_top_k = target.moe_combine.top_k;
         args.moe_expert_row_stride = target.moe_combine.expert_row_stride;
         args.moe_shared_row_stride = target.moe_combine.shared_row_stride;
@@ -2711,7 +2663,6 @@ Status HipPeerTpTransport::launch_twoshot_ti8_4_rank(std::size_t r, std::size_t 
         args.moe_expert_output = target.moe_combine.expert_output;
         args.moe_sel_weight = target.moe_combine.sel_weight;
         args.moe_slot_row_of = target.moe_combine.slot_row_of;
-        args.moe_tok_count = target.moe_combine.tok_count;
         args.moe_shared_output = target.moe_combine.shared_output;
         args.moe_shared_gate_weight = target.moe_combine.shared_gate_weight;
     }
@@ -2795,7 +2746,9 @@ Status HipPeerTpTransport::launch_pair_intra_2_rank(std::size_t r, std::size_t p
     auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
     if (!scope.ok()) return scope.status();
 
-    const bool can_skip_wait = peer_written || (ti8_prev_used_[r] != 0u && ti8_last_parity_[r] != parity);
+    if (peer_written)
+        return Status::invalid_argument("tp2 intra requires local input", __FILE__, __LINE__);
+    const bool can_skip_wait = ti8_prev_used_[r] != 0u && ti8_last_parity_[r] != parity;
     if (!can_skip_wait) {
         Status wst = wait_hier_done_for_rank(r, parity, stream, 0x3u);
         if (!wst.ok()) return wst;
@@ -2999,6 +2952,11 @@ Status HipPeerTpTransport::ensure_graph_sync_buffers() {
         }
     }
     return Status::make_ok();
+}
+
+bool HipPeerTpTransport::graph_waits_aborted() const noexcept {
+    return graph_sync_host_ && std::atomic_ref<uint32_t>(graph_sync_host_[kGraphAbortOffset])
+                                   .load(std::memory_order_acquire) != 0u;
 }
 
 void HipPeerTpTransport::abort_graph_waits() noexcept {

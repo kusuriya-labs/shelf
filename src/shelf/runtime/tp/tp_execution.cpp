@@ -40,10 +40,9 @@ static bool tp_moe_inputs_disjoint(const TpSumTarget& t, const void* out,
            disjoint(m.slot_row_of, rows, 2u * m.top_k);
 }
 
-bool tp4_oneshot_target_eligible(const TpSumTarget& t) noexcept {
+static bool tp4_target_layout(const TpSumTarget& t) noexcept {
     if (t.dtype != ValueDType::BF16) return false;
-    if (t.rows == 0u || t.rows > 64u) return false;
-    if (t.feature_count == 0u || t.feature_count > 4096u || (t.feature_count & 7u) != 0u) {
+    if (t.feature_count == 0u || (t.feature_count & 7u) != 0u) {
         return false;
     }
     const auto aligned16 = [](const void* p) noexcept {
@@ -89,7 +88,7 @@ bool tp4_oneshot_target_eligible(const TpSumTarget& t) noexcept {
     }
     if (t.fusion == TpCombineFusion::HyperApply ||
         t.fusion == TpCombineFusion::HyperApplyRmsNorm) {
-        const uint32_t width = 4u * t.hidden;
+        const uint64_t width = 4ull * t.hidden;
         if (t.hc != 4u || t.hidden != t.feature_count) return false;
         if (!aligned16(t.residual) || t.injection == nullptr || !aligned16(t.fusion_output)) {
             return false;
@@ -108,6 +107,27 @@ bool tp4_oneshot_target_eligible(const TpSumTarget& t) noexcept {
         return true;
     }
     return false;
+}
+
+bool tp4_oneshot_target_eligible(const TpSumTarget& t) noexcept {
+    return t.rows != 0u && t.rows <= 64u && t.feature_count <= 4096u && tp4_target_layout(t);
+}
+
+bool tp4_twoshot_target_eligible(const TpSumTarget& t, std::size_t capacity) noexcept {
+    if (t.rows <= 64u || t.rows > UINT32_MAX || !t.ptr ||
+        (reinterpret_cast<uintptr_t>(t.ptr) & 15u) || (t.feature_count & 31u) ||
+        t.row_stride < t.feature_count || (t.row_stride & 7u) ||
+        !tp4_target_layout(t) || !tp_norm_outputs_disjoint(t)) return false;
+    if (t.rows > capacity / sizeof(uint16_t) / t.row_stride ||
+        (t.rows + 1u) / 2u > capacity / sizeof(float) / t.feature_count) return false;
+    if (t.fusion == TpCombineFusion::None) return true;
+    auto overlaps = [&](const void* p, uint64_t rows, uint32_t stride) {
+        return !tp_bf16_views_disjoint(t.ptr, t.rows, t.row_stride, p, rows, stride);
+    };
+    return !overlaps(t.residual, t.rows, t.residual_row_stride) &&
+           !overlaps(t.fusion_output, t.rows, t.output_row_stride) &&
+           !overlaps(t.injection, t.rows, t.injection_row_stride) &&
+           !overlaps(t.norm_weight, t.hc, t.hidden);
 }
 
 namespace {

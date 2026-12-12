@@ -93,11 +93,13 @@ void TpBarrierGroup::abort(const Status& reason) noexcept {
 
 bool TpBarrierGroup::aborted() const noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
-    return aborted_;
+    return aborted_ || (transport_ && transport_->graph_waits_aborted());
 }
 
 Status TpBarrierGroup::abort_status() const noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!aborted_ && transport_ && transport_->graph_waits_aborted())
+        return Status::invalid_state("tp device barrier aborted", __FILE__, __LINE__);
     if (!aborted_) return Status::make_ok();
     return abort_status_;
 }

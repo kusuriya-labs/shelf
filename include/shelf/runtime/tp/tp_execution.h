@@ -70,11 +70,9 @@ struct TpMoeCombineSource {
     bool include_experts = false;
     bool gate_sigmoid = false;
     bool gate_bf16 = false;
-    bool packed = false;
     const void* expert_output = nullptr;
     const float* sel_weight = nullptr;
     const int32_t* slot_row_of = nullptr;
-    const uint32_t* tok_count = nullptr;
     const void* shared_output = nullptr;
     const void* shared_gate_weight = nullptr;
     uint32_t top_k = 0;
@@ -110,6 +108,7 @@ bool tp_bf16_views_disjoint(const void* a, uint64_t a_rows, uint64_t a_stride,
                             const void* b, uint64_t b_rows, uint64_t b_stride) noexcept;
 bool tp_norm_outputs_disjoint(const TpSumTarget& target) noexcept;
 bool tp4_oneshot_target_eligible(const TpSumTarget& target) noexcept;
+bool tp4_twoshot_target_eligible(const TpSumTarget& target, std::size_t capacity) noexcept;
 
 struct TpFineGrainedP2PView {
     void* my_inbox = nullptr;
@@ -221,6 +220,7 @@ public:
     }
 
     virtual void abort_graph_waits() noexcept {}
+    virtual bool graph_waits_aborted() const noexcept { return false; }
 
     virtual bool supports_graph_capture() const noexcept { return false; }
 

@@ -1,4 +1,5 @@
 #include <shelf/kernels/fused/exl3/grouped.h>
+#include <shelf/kernels/fused/moe/router.h>
 #include <shelf/kernels/optimized/detail/device_arch.h>
 #include <shelf/kernels/optimized/detail/lds_barrier_device.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
@@ -204,6 +205,9 @@ __device__ __forceinline__ void gemm_mul24_grouped_prerot_body(
         group_base = __builtin_amdgcn_readfirstlane(cm.y);
         if (active_rows == 0u) return;
         if (active_rows > kRows) active_rows = kRows;
+        if constexpr (kFusedCombine) {
+            if (static_cast<uint64_t>(group_base) * kRowTile + active_rows > combine.row_capacity) return;
+        }
         if (args.exl3_mod4_packed != 0u) {
             using namespace ::shelf::quantization::exl3;
             const uint32_t axis = exl3_mod4_axis(args.exl3_mod4_packed);
@@ -841,7 +845,7 @@ void exl3_grouped_combine_prep_kernel(
     uint32_t top_k,
     uint32_t row_capacity) {
     constexpr uint32_t kWarps = 4u;
-    constexpr uint32_t kMaxK = 32u;
+    constexpr uint32_t kMaxK = kMoeRouterMaxTopK;
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t t = blockIdx.x * kWarps + warp;
@@ -2146,11 +2150,11 @@ hipError_t launch_exl3_grouped_combine_prep(
     hipStream_t stream) {
     if (row_dst_slot == nullptr || packed_weight == nullptr || tok_count == nullptr ||
         sel_weight == nullptr || slot_row_of == nullptr || tokens == 0u ||
-        top_k == 0u || top_k > 32u || row_capacity == 0u) {
+        top_k == 0u || top_k > kMoeRouterMaxTopK || row_capacity == 0u) {
         return hipErrorInvalidValue;
     }
     const uint64_t total_slots64 = static_cast<uint64_t>(tokens) * top_k;
-    if (total_slots64 > UINT32_MAX) return hipErrorInvalidValue;
+    if (total_slots64 > INT32_MAX) return hipErrorInvalidValue;
     const hipError_t merr = hipMemsetAsync(
         row_dst_slot, 0xFF, static_cast<size_t>(row_capacity) * sizeof(int32_t), stream);
     if (merr != hipSuccess) return merr;
@@ -2181,7 +2185,8 @@ hipError_t launch_exl3_mul24_grouped_prerot_down_combine(
         args.pre_rotated_scales == nullptr || args.group_expert == nullptr ||
         args.group_rows == nullptr || args.group_count == nullptr ||
         combine.packed_bf16 == nullptr || combine.row_dst_slot == nullptr ||
-        combine.max_dst_slots == 0u || combine.row_stride < args.out_features ||
+        combine.max_dst_slots == 0u || combine.max_dst_slots > INT32_MAX ||
+        combine.row_stride < args.out_features || args.output == nullptr || args.output_dtype != 0u ||
         (combine.row_stride & 3u) != 0u || (reinterpret_cast<uintptr_t>(combine.packed_bf16) & 7u) != 0u ||
         combine.row_capacity == 0u) {
         return hipErrorInvalidValue;

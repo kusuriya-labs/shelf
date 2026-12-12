@@ -80,6 +80,10 @@ int main() {
             "/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.0/0000:02:00.0/0000:03:04.0/0000:0c:00.0/0000:13:00.0",
         };
         const auto topo = shelf::runtime::resolve_pcie_switch_topology_4(rocm_dev_paths);
+        check(topo.symmetric, "two distinct switches");
+        auto asymmetric = rocm_dev_paths;
+        asymmetric[3] = "/sys/devices/pci0000:10/0000:11:00.0";
+        check(!shelf::runtime::resolve_pcie_switch_topology_4(asymmetric).symmetric, "asymmetric links");
         check(topo.intra[0] == 1u && topo.intra[1] == 0u &&
               topo.intra[2] == 3u && topo.intra[3] == 2u,
               "intra-switch partners are (0,1) and (2,3)");
@@ -106,6 +110,7 @@ int main() {
             "/sys/devices/pci0000:00/0000:02:00.0/0000:03:04.0/0000:13:00.0",
         };
         const auto topo = shelf::runtime::resolve_pcie_switch_topology_4(permuted_paths);
+        check(topo.symmetric, "permuted switches");
         check(topo.intra[0] == 2u && topo.intra[2] == 0u &&
               topo.intra[1] == 3u && topo.intra[3] == 1u,
               "permuted intra-switch partners are (0,2) and (1,3)");
@@ -124,6 +129,7 @@ int main() {
         check(topo.intra[0] == 1u && topo.intra[2] == 3u,
               "flat 4-GPU topology falls back cleanly to (0,1)/(2,3)");
         const auto empty_topo = shelf::runtime::resolve_pcie_switch_topology_4({});
+        check(!topo.symmetric && !empty_topo.symmetric, "no switch information");
         check(empty_topo.intra[0] == 1u && empty_topo.intra[2] == 3u,
               "empty sysfs paths fall back cleanly to (0,1)/(2,3)");
     }

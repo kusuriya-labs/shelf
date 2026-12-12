@@ -16,6 +16,7 @@
 namespace shelf::runtime {
 
 struct TpSwitchTopology4 {
+    bool symmetric = false;
     std::array<uint8_t, 4> intra{{1u, 0u, 3u, 2u}};
     std::array<uint8_t, 4> cross{{2u, 3u, 0u, 1u}};
     std::array<uint8_t, 4> diag{{3u, 2u, 1u, 0u}};
@@ -99,6 +100,7 @@ private:
                                     std::size_t bytes, hipStream_t stream, bool peer_written);
     Status twoshot_ti8_sum_4(const TpSumInvocation& invocation, std::size_t bytes);
     void abort_graph_waits() noexcept override;
+    bool graph_waits_aborted() const noexcept override;
     bool has_unique_devices() const noexcept;
     Status ensure_link_staging(std::size_t bytes, std::size_t rank_count);
     Status ensure_buffers(std::size_t bytes, std::size_t rank_count);

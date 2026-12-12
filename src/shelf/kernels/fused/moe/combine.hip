@@ -506,7 +506,7 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_from_packed_v
     const uint32_t tid = threadIdx.x;
     const uint32_t f = (blockIdx.y * kCombineVec8Threads + tid) * 8u;
     if (f >= features) return;
-    const uint32_t cnt = tok_count[t];
+    const uint32_t cnt = min(top_k, tok_count[t]);
     float gate = 0.0f;
     if (shared_output != nullptr) {
         gate = load_shared_gate(shared_gate_weight, t, shared_gate_row_stride,
@@ -542,7 +542,7 @@ __global__ void __launch_bounds__(kCombineThreads) moe_combine_from_packed_scala
     if (t >= rows) return;
     const uint32_t f = blockIdx.y * kCombineThreads + threadIdx.x;
     if (f >= features) return;
-    const uint32_t cnt = tok_count[t];
+    const uint32_t cnt = min(top_k, tok_count[t]);
     const size_t base_slot = static_cast<size_t>(t) * top_k;
     float acc = 0.0f;
     for (uint32_t j = 0u; j < cnt; ++j) {
@@ -576,7 +576,7 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_h
     __shared__ float s_inv[kHc];
     __shared__ uint32_t s_rescale[kHc];
 
-    const uint32_t packed_cnt = args.packed_bf16 != nullptr ? args.tok_count[t] : 0u;
+    const uint32_t packed_cnt = args.packed_bf16 != nullptr ? min(args.top_k, args.tok_count[t]) : 0u;
     if (args.packed_bf16 == nullptr) {
         load_and_sort_slots(args.slot_row_of, args.sel_weight, s_row, s_weight, t, args.top_k, tid);
     }
@@ -706,7 +706,7 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_g
     __shared__ float s_weight[kCombineMaxTopK];
     __shared__ float wave_sums[8];
 
-    const uint32_t packed_cnt = args.packed_bf16 != nullptr ? args.tok_count[t] : 0u;
+    const uint32_t packed_cnt = args.packed_bf16 != nullptr ? min(args.top_k, args.tok_count[t]) : 0u;
     if (args.packed_bf16 == nullptr) {
         load_and_sort_slots(args.slot_row_of, args.sel_weight, s_row, s_weight, t, args.top_k, tid);
     }
@@ -926,7 +926,9 @@ hipError_t launch_moe_combine_from_packed(
     if ((shared_output == nullptr) != (shared_gate_weight == nullptr)) {
         return hipErrorInvalidValue;
     }
-    if (output_row_stride < features || packed_row_stride < features) {
+    if (output_row_stride < features || packed_row_stride < features ||
+        rows > INT32_MAX / top_k || output == packed_bf16 || peer_output == packed_bf16 ||
+        peer_output == output) {
         return hipErrorInvalidValue;
     }
     if (shared_output != nullptr &&

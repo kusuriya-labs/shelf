@@ -1,7 +1,6 @@
 #include <shelf/inference/execution/sampling_dispatch.h>
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/inference/execution/program_executor.h>
-#include <shelf/kernels/fused/tp_combine.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/inference/execution/physical_launch.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
@@ -1244,7 +1243,7 @@ static Result<bool> try_bind_tp_moe_combine(
     const char* fuse_dc_env = std::getenv("SHELF_MOE_DOWN_COMBINE_FUSE");
     const bool fuse_dc_on =
         fuse_dc_env == nullptr || fuse_dc_env[0] == '\0' || fuse_dc_env[0] != '0';
-    const bool twoshot_ok = fuse_dc_on && active_barrier != nullptr &&
+    const bool twoshot_ok = !ctx.capturing_graph && fuse_dc_on && active_barrier != nullptr &&
                             active_barrier->supports_fused_moe_twoshot();
     if (dump_or_sync || (!oneshot_ok && !twoshot_ok) ||
         segment.producer_moe_combine_dispatch == UINT32_MAX ||
@@ -1305,6 +1304,9 @@ static Result<bool> try_bind_tp_moe_combine(
             expert.row_stride < target.feature_count) {
             return false;
         }
+        const auto* binding = program.find_value(::shelf::runtime::ValueId{comb.input_slots[0]});
+        if (!binding || plan.row_capacity > binding->bytes / sizeof(uint16_t) / expert.row_stride)
+            return false;
         fused.moe_combine.expert_rows = plan.row_capacity;
         fused.moe_combine.expert_output = expert.ptr;
         fused.moe_combine.expert_row_stride = expert.row_stride;
@@ -1345,65 +1347,9 @@ static Result<bool> try_bind_tp_moe_combine(
 
     if (use_oneshot) {
         if (!::shelf::runtime::tp4_oneshot_target_eligible(fused)) return false;
-    } else {
-        if (fused.row_stride < fused.feature_count || (fused.row_stride & 7u) != 0u ||
-            (reinterpret_cast<uintptr_t>(fused.ptr) & 15u) != 0u ||
-            !::shelf::runtime::tp_norm_outputs_disjoint(fused)) {
-            return false;
-        }
-        if (fused.moe_combine.include_experts &&
-            ((fused.moe_combine.expert_row_stride & 7u) != 0u ||
-             (reinterpret_cast<uintptr_t>(fused.moe_combine.expert_output) & 15u) != 0u)) {
-            return false;
-        }
-        if (fused.moe_combine.shared_output != nullptr &&
-            ((fused.moe_combine.shared_row_stride & 7u) != 0u ||
-             (reinterpret_cast<uintptr_t>(fused.moe_combine.shared_output) & 15u) != 0u)) {
-            return false;
-        }
-        const std::size_t inbox_cap = active_barrier->graph_inbox_capacity();
-        const uint64_t bytes = fused.rows * static_cast<uint64_t>(fused.row_stride) * 2ull;
-        const uint64_t max_half_rows = (fused.rows + 1u) >> 1u;
-        const uint64_t s13_bytes = max_half_rows * fused.feature_count * 2ull;
-        const uint64_t s2_groups = max_half_rows * (fused.feature_count >> 5u);
-        const uint64_t s2_bytes = ::shelf::kernel::tp_ti8_buffer_bytes(s2_groups);
-        const uint64_t s2_stride = (s2_bytes + 255ull) & ~uint64_t{255ull};
-        if (inbox_cap == 0u || bytes > inbox_cap || s13_bytes > inbox_cap ||
-            s2_stride + s2_bytes > inbox_cap) {
-            return false;
-        }
-        if (fused.fusion == ::shelf::runtime::TpCombineFusion::ResidualAdd) {
-            if (fused.residual == nullptr || fused.fusion_output == nullptr ||
-                fused.residual_row_stride < fused.feature_count ||
-                fused.output_row_stride < fused.feature_count ||
-                (fused.residual_row_stride & 7u) != 0u ||
-                (fused.output_row_stride & 7u) != 0u ||
-                ((reinterpret_cast<uintptr_t>(fused.residual) |
-                  reinterpret_cast<uintptr_t>(fused.fusion_output)) & 15u) != 0u) {
-                return false;
-            }
-        } else if (fused.fusion == ::shelf::runtime::TpCombineFusion::HyperApply ||
-                   fused.fusion == ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm) {
-            const uint64_t width = static_cast<uint64_t>(fused.hidden) * fused.hc;
-            if (fused.hidden != fused.feature_count || fused.hc == 0u ||
-                fused.residual == nullptr || fused.injection == nullptr ||
-                fused.fusion_output == nullptr ||
-                fused.residual_row_stride < width || fused.output_row_stride < width ||
-                fused.injection_row_stride < fused.hc ||
-                (fused.residual_row_stride & 7u) != 0u ||
-                (fused.output_row_stride & 7u) != 0u ||
-                ((reinterpret_cast<uintptr_t>(fused.residual) |
-                  reinterpret_cast<uintptr_t>(fused.fusion_output)) & 15u) != 0u) {
-                return false;
-            }
-            if (fused.fusion == ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm &&
-                (fused.norm_weight == nullptr || fused.norm_output == nullptr ||
-                 fused.norm_output_row_stride < width || (fused.norm_output_row_stride & 7u) != 0u ||
-                 ((reinterpret_cast<uintptr_t>(fused.norm_weight) |
-                   reinterpret_cast<uintptr_t>(fused.norm_output)) & 15u) != 0u)) {
-                return false;
-            }
-        }
+    } else if (!::shelf::runtime::tp4_twoshot_target_eligible(
+                   fused, active_barrier->graph_inbox_capacity())) {
+        return false;
     }
     target = fused;
     run_end = skip_begin;

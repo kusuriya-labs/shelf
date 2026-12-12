@@ -5,6 +5,7 @@
 #include <hip/hip_runtime.h>
 
 #include <cfloat>
+#include <type_traits>
 #include <cmath>
 #include <cstdint>
 
@@ -1453,6 +1454,19 @@ __device__ __forceinline__ uint64_t ti8_flag_offset(uint32_t parity, uint32_t st
            kTp4TwoShotFlagStride;
 }
 
+__device__ __forceinline__ uint16_t ti8_scale(float peak, float divisor) {
+    const uint16_t bits = f32_to_bf16(peak / divisor);
+    return bits == 0u ? 1u : bits;
+}
+
+__device__ __forceinline__ float ti8_reciprocal(float scale) {
+    return scale < FLT_MIN ? 1.0f / (scale * 0x1p32f) : 1.0f / scale;
+}
+
+__device__ __forceinline__ int32_t ti8_round(float x, float scale, float inv) {
+    return static_cast<int32_t>(rintf((scale < FLT_MIN ? x * 0x1p32f : x) * inv));
+}
+
 __device__ __forceinline__ void ti8_encode_vec8_q10(const float (&v)[8], uint2& c01_out,
                                                     uint32_t& c2_out) {
     bool has_nf = false;
@@ -1481,23 +1495,13 @@ __device__ __forceinline__ void ti8_encode_vec8_q10(const float (&v)[8], uint2& 
     }
     if (!has_nf && !(m1 > 6.0f * m2 && m1 > 0.0f)) {
         const float amax = m1 > 0.0f ? m1 : 0.0f;
-        const float raw_s = amax / 508.0f;
-        uint16_t s_bits = 0x3F80u;
-        float s = 1.0f;
-        if (raw_s > 0.0f && isfinite(raw_s)) {
-            s_bits = static_cast<uint16_t>(f32_to_bf16(raw_s) & 0x7FFFu);
-            s = bf16_to_f32(s_bits);
-            if (!(s > 0.0f) || !isfinite(s)) {
-                s_bits = 0x3F80u;
-                s = 1.0f;
-            }
-        }
-        const uint32_t m15 = static_cast<uint32_t>(s_bits) & 0x7FFFu;
-        const float inv = 1.0f / s;
+        const uint16_t m15 = ti8_scale(amax, 508.0f);
+        const float s = bf16_to_f32(m15);
+        const float inv = ti8_reciprocal(s);
         uint32_t q[8];
 #pragma unroll
         for (uint32_t i = 0u; i < 8u; ++i) {
-            int32_t qi = static_cast<int32_t>(rintf(v[i] * inv));
+            int32_t qi = ti8_round(v[i], s, inv);
             qi = qi < -511 ? -511 : (qi > 511 ? 511 : qi);
             q[i] = static_cast<uint32_t>(qi) & 0x3FFu;
         }
@@ -1518,19 +1522,9 @@ __device__ __forceinline__ void ti8_encode_vec8_q10(const float (&v)[8], uint2& 
 
     const float amax_rest = has_nf ? (m1 > 0.0f ? m1 : 0.0f) : m2;
     const float qdiv = has_nf ? 125.0f : 126.0f;
-    const float raw_s = amax_rest / qdiv;
-    uint16_t s_bits = 0x3F80u;
-    float s = 1.0f;
-    if (raw_s > 0.0f && isfinite(raw_s)) {
-        s_bits = static_cast<uint16_t>(f32_to_bf16(raw_s) & 0x7FFFu);
-        s = bf16_to_f32(s_bits);
-        if (!(s > 0.0f) || !isfinite(s)) {
-            s_bits = 0x3F80u;
-            s = 1.0f;
-        }
-    }
-    const uint32_t m15 = static_cast<uint32_t>(s_bits) & 0x7FFFu;
-    const float inv = 1.0f / s;
+    const uint16_t m15 = ti8_scale(amax_rest, qdiv);
+    const float s = bf16_to_f32(m15);
+    const float inv = ti8_reciprocal(s);
     const int32_t lim = has_nf ? 126 : 127;
     uint32_t q7[7];
     uint32_t pos = 0u;
@@ -1543,7 +1537,7 @@ __device__ __forceinline__ void ti8_encode_vec8_q10(const float (&v)[8], uint2& 
         } else if (has_nf && isinf(v[i])) {
             qi = v[i] > 0.0f ? 127 : -127;
         } else {
-            qi = static_cast<int32_t>(rintf(v[i] * inv));
+            qi = ti8_round(v[i], s, inv);
             qi = qi < -lim ? -lim : (qi > lim ? lim : qi);
         }
         q7[pos++] = static_cast<uint32_t>(qi) & 0xFFu;
@@ -1617,7 +1611,9 @@ __device__ __forceinline__ bool ti8_wait_flag(uint32_t* my_flag, uint32_t seq, u
                                               uint32_t& s_aborted) {
     if (threadIdx.x == 0u) {
         uint32_t spin = 0u;
-        while (__hip_atomic_load(my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != seq) {
+        if (aborted && __hip_atomic_load(aborted, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM))
+            s_aborted = 1u;
+        while (!s_aborted && __hip_atomic_load(my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != seq) {
             ++spin;
             if ((spin & 63u) == 0u && aborted != nullptr &&
                 __hip_atomic_load(aborted, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
@@ -1633,6 +1629,7 @@ __device__ __forceinline__ bool ti8_wait_flag(uint32_t* my_flag, uint32_t seq, u
             }
             __builtin_amdgcn_s_sleep(1);
         }
+        if (!s_aborted) __hip_atomic_store(my_flag, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
     __syncthreads();
     if (s_aborted != 0u) return false;
@@ -1691,7 +1688,7 @@ __device__ __forceinline__ uint4 ti8_compute_moe_vec8(
         const uint32_t estride = args.moe_expert_row_stride;
         for (uint32_t j = 0u; j < top_k; ++j) {
             const int32_t r = s_row[j];
-            if (r < 0) continue;
+            if (static_cast<uint32_t>(r) >= args.moe_expert_rows) continue;
             const uint4 v = *reinterpret_cast<const uint4*>(
                 expert_out + static_cast<size_t>(r) * estride + col);
             fma_u4_bf16x8(v, s_weight[j], acc);
@@ -1706,21 +1703,38 @@ __device__ __forceinline__ uint4 ti8_compute_moe_vec8(
     return pack_u4_bf16x8(acc);
 }
 
-template <bool kHasMoe>
+__device__ __forceinline__ void tp_store_pair(void* ptr, uint64_t offset, uint64_t plane,
+                                              const float (&v)[8]) {
+    auto* dst = static_cast<float4*>(ptr);
+    dst[offset] = make_float4(v[0], v[1], v[2], v[3]);
+    dst[offset + plane] = make_float4(v[4], v[5], v[6], v[7]);
+}
+
+__device__ __forceinline__ void tp_load_pair(const void* ptr, uint64_t offset, uint64_t plane,
+                                             float (&v)[8]) {
+    const auto* src = static_cast<const float4*>(ptr);
+    const float4 a = src[offset];
+    const float4 b = src[offset + plane];
+    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+    v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+}
+
 __device__ __forceinline__ void ti8_decode_sum_vec8(
-    const Tp4TwoShotTi8Args& args, uint32_t lr, uint32_t v_idx,
-    uint32_t vec8_per_row, uint64_t wire_plane1_off, float (&sum)[8]) {
+    const Tp4TwoShotTi8Args& args, uint64_t offset, uint64_t plane, float (&sum)[8]) {
     float v_self[8];
     float v_cross[8];
-    const uint64_t s1_off = static_cast<uint64_t>(lr) * vec8_per_row + v_idx;
-    const auto* self_c01 = static_cast<const uint2*>(args.my_s2_self);
-    const auto* self_c2 = reinterpret_cast<const uint32_t*>(
-        static_cast<const uint8_t*>(args.my_s2_self) + wire_plane1_off);
-    const auto* recv_c01 = static_cast<const uint2*>(args.my_s2_recv);
-    const auto* recv_c2 = reinterpret_cast<const uint32_t*>(
-        static_cast<const uint8_t*>(args.my_s2_recv) + wire_plane1_off);
-    ti8_decode_vec8_q10(self_c01[s1_off], self_c2[s1_off], v_self);
-    ti8_decode_vec8_q10(recv_c01[s1_off], recv_c2[s1_off], v_cross);
+    if (args.fp32_exchange) {
+        tp_load_pair(args.my_s1_recv, offset, plane, v_self);
+        tp_load_pair(args.my_s2_recv, offset, plane, v_cross);
+    } else {
+        const auto decode = [&](const void* p, float (&v)[8]) {
+            const auto* words = static_cast<const uint2*>(p);
+            const auto* tail = reinterpret_cast<const uint32_t*>(words + plane);
+            ti8_decode_vec8_q10(words[offset], tail[offset], v);
+        };
+        decode(args.my_s2_self, v_self);
+        decode(args.my_s2_recv, v_cross);
+    }
 #pragma unroll
     for (uint32_t i = 0u; i < 8u; ++i) {
         sum[i] = args.is_sw0 != 0u ? __fadd_rn(v_self[i], v_cross[i])
@@ -1728,43 +1742,30 @@ __device__ __forceinline__ void ti8_decode_sum_vec8(
     }
 }
 
-template <Tp4OneShotMode kMode, int kSrcKind, bool kHasMoe = false, typename ArgsT>
+template <Tp4OneShotMode kMode, typename ArgsT>
 __device__ __forceinline__ void ti8_apply_epilogue_rows(
     const ArgsT& args, const void* src_buf, uint32_t dst_row_base,
     uint32_t local_r0, uint32_t local_r1, float (&wave_sums)[8], float& s_inv,
-    uint32_t& s_rescale, float& s_scale, uint64_t wire_plane1_off = 0ull) {
+    uint32_t& s_rescale, float& s_scale, uint64_t plane = 0ull) {
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t wave = tid >> 5u;
     const uint32_t vec8_per_row = args.hidden >> 3u;
-    auto load_src_pk = [&](uint32_t lr, uint32_t v) -> uint4 {
-        if constexpr (kSrcKind == 2) {
-            float sum[8];
-            ti8_decode_sum_vec8<kHasMoe>(args, lr, v, vec8_per_row, wire_plane1_off, sum);
-            return pack_u4_bf16x8(sum);
-        } else {
-            const uint4* srow = static_cast<const uint4*>(src_buf) + static_cast<uint64_t>(lr) * vec8_per_row;
-            return srow[v];
-        }
-    };
     auto load_src_f32 = [&](uint32_t lr, uint32_t v, float (&yv)[8]) {
-        if constexpr (kSrcKind == 3) {
+        const uint64_t offset = static_cast<uint64_t>(lr) * vec8_per_row + v;
+        if constexpr (std::is_same_v<ArgsT, Tp2IntraArArgs>) {
             const uint32_t row = dst_row_base + lr;
             const uint4* own_row = reinterpret_cast<const uint4*>(
                 static_cast<const uint16_t*>(args.own) +
                 static_cast<uint64_t>(row) * args.own_stride);
-            const uint4* peer_row =
-                static_cast<const uint4*>(src_buf) + static_cast<uint64_t>(lr) * vec8_per_row;
+            const uint4 peer = static_cast<const uint4*>(src_buf)[offset];
 #pragma unroll
             for (uint32_t k = 0u; k < 8u; ++k) yv[k] = 0.0f;
             const bool rank0 = args.self_rank == 0u;
-            add_u4_bf16x8(rank0 ? own_row[v] : peer_row[v], yv);
-            add_u4_bf16x8(rank0 ? peer_row[v] : own_row[v], yv);
+            add_u4_bf16x8(rank0 ? own_row[v] : peer, yv);
+            add_u4_bf16x8(rank0 ? peer : own_row[v], yv);
         } else {
-            const uint4 pk = load_src_pk(lr, v);
-#pragma unroll
-            for (uint32_t k = 0u; k < 8u; ++k) yv[k] = 0.0f;
-            add_u4_bf16x8(pk, yv);
+            tp_load_pair(src_buf, offset, plane, yv);
         }
     };
     if constexpr (kMode == Tp4OneShotMode::Plain) {
@@ -1773,7 +1774,9 @@ __device__ __forceinline__ void ti8_apply_epilogue_rows(
             const uint32_t row = dst_row_base + lr;
             uint4* drow = reinterpret_cast<uint4*>(plain_base + static_cast<uint64_t>(row) * args.own_stride);
             for (uint32_t v = tid; v < vec8_per_row; v += kTwoShotThreads) {
-                drow[v] = load_src_pk(lr, v);
+                float acc[8];
+                load_src_f32(lr, v, acc);
+                drow[v] = pack_u4_bf16x8(acc);
             }
         }
     } else if constexpr (kMode == Tp4OneShotMode::ResidualAdd) {
@@ -1826,18 +1829,11 @@ __device__ __forceinline__ void ti8_apply_epilogue_rows(
             const uint16_t* inj_row = inj_base + static_cast<uint64_t>(row) * args.injection_stride;
             uint16_t* out_row = out_base + static_cast<uint64_t>(row) * args.output_stride;
             uint16_t* norm_row = norm_base + static_cast<uint64_t>(row) * args.norm_output_stride;
-            uint4 ypk0 = make_uint4(0u, 0u, 0u, 0u);
-            uint4 ypk1 = make_uint4(0u, 0u, 0u, 0u);
             float yf0[8];
             float yf1[8];
             if (fast_cache) {
-                if constexpr (kSrcKind == 3) {
-                    if (tid < vec8_per_row) load_src_f32(lr, tid, yf0);
-                    if (tid + kTwoShotThreads < vec8_per_row) load_src_f32(lr, tid + kTwoShotThreads, yf1);
-                } else {
-                    if (tid < vec8_per_row) ypk0 = load_src_pk(lr, tid);
-                    if (tid + kTwoShotThreads < vec8_per_row) ypk1 = load_src_pk(lr, tid + kTwoShotThreads);
-                }
+                if (tid < vec8_per_row) load_src_f32(lr, tid, yf0);
+                if (tid + kTwoShotThreads < vec8_per_row) load_src_f32(lr, tid + kTwoShotThreads, yf1);
             }
             for (uint32_t h = 0u; h < args.hc; ++h) {
                 const float inj = bf16_to_f32(inj_row[h]);
@@ -1850,26 +1846,14 @@ __device__ __forceinline__ void ti8_apply_epilogue_rows(
                     if (tid < vec8_per_row) {
                         const uint32_t col = tid << 3u;
                         const uint4 rv = *reinterpret_cast<const uint4*>(raw_row + h_off + col);
-                        if constexpr (kSrcKind == 3) {
-                            ac0 = apply_u4_bf16x8(rv, yf0, inj);
-                        } else {
-                            float yv[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-                            add_u4_bf16x8(ypk0, yv);
-                            ac0 = apply_u4_bf16x8(rv, yv, inj);
-                        }
+                        ac0 = apply_u4_bf16x8(rv, yf0, inj);
                         *reinterpret_cast<uint4*>(out_row + h_off + col) = ac0;
                         accum_sq_u4_bf16x8(ac0, sum0, sum1);
                     }
                     if (tid + kTwoShotThreads < vec8_per_row) {
                         const uint32_t col = (tid + kTwoShotThreads) << 3u;
                         const uint4 rv = *reinterpret_cast<const uint4*>(raw_row + h_off + col);
-                        if constexpr (kSrcKind == 3) {
-                            ac1 = apply_u4_bf16x8(rv, yf1, inj);
-                        } else {
-                            float yv[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-                            add_u4_bf16x8(ypk1, yv);
-                            ac1 = apply_u4_bf16x8(rv, yv, inj);
-                        }
+                        ac1 = apply_u4_bf16x8(rv, yf1, inj);
                         *reinterpret_cast<uint4*>(out_row + h_off + col) = ac1;
                         accum_sq_u4_bf16x8(ac1, sum0, sum1);
                     }
@@ -2077,6 +2061,12 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp4_twoshot_ti8_ar_bf16_kerne
                     : own_row[v_idx];
                 add_u4_bf16x8(own_v, acc);
                 add_u4_bf16x8(s1_row[v_idx], acc);
+                if (s_args.fp32_exchange) {
+                    const uint64_t plane = wire_plane1_off / sizeof(uint2);
+                    tp_store_pair(s_args.cross_s2_recv, row_vbase + v_idx, plane, acc);
+                    tp_store_pair(s_args.my_s1_recv, row_vbase + v_idx, plane, acc);
+                    continue;
+                }
                 uint2 c01{};
                 uint32_t c2 = 0u;
                 ti8_encode_vec8_q10(acc, c01, c2);
@@ -2108,13 +2098,14 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp4_twoshot_ti8_ar_bf16_kerne
         const uint32_t my_r0 = s_bounds[2];
         const uint32_t my_r1 = s_bounds[3];
         const uint32_t vec8_per_row = s_args.hidden >> 3u;
-        const uint64_t wire_plane1_off = static_cast<uint64_t>(my_half_rows) * vec8_per_row * 8ull;
+        const uint64_t plane = static_cast<uint64_t>(my_half_rows) * vec8_per_row;
         for (uint32_t lr = my_r0; lr < my_r1; ++lr) {
             for (uint32_t v_idx = tid; v_idx < vec8_per_row; v_idx += kTwoShotThreads) {
                 float sum[8];
-                ti8_decode_sum_vec8<kHasMoe>(s_args, lr, v_idx, vec8_per_row, wire_plane1_off, sum);
-                const uint64_t u_off = static_cast<uint64_t>(lr) * vec8_per_row + v_idx;
-                static_cast<uint4*>(s_args.intra_s3_recv)[u_off] = pack_u4_bf16x8(sum);
+                const uint64_t off = static_cast<uint64_t>(lr) * vec8_per_row + v_idx;
+                ti8_decode_sum_vec8(s_args, off, plane, sum);
+                tp_store_pair(s_args.intra_s3_recv, off, plane, sum);
+                tp_store_pair(s_args.my_s1_recv, off, plane, sum);
             }
         }
     }
@@ -2125,24 +2116,20 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp4_twoshot_ti8_ar_bf16_kerne
                            __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 
-    {
-        const uint32_t rows0 = s_args.rows >> 1u;
-        const uint32_t my_half_rows = s_args.half_owner == 0u ? rows0 : (s_args.rows - rows0);
-        const uint32_t vec8_per_row = s_args.hidden >> 3u;
-        const uint64_t wire_plane1_off = static_cast<uint64_t>(my_half_rows) * vec8_per_row * 8ull;
-        ti8_apply_epilogue_rows<kMode, 2, kHasMoe>(
-            s_args, nullptr, s_bounds[0], s_bounds[2], s_bounds[3],
-            wave_sums, s_inv, s_rescale, s_scale, wire_plane1_off);
-    }
+    const uint64_t vec8_per_row = s_args.hidden >> 3u;
+    const uint32_t my_rows = (s_args.rows >> 1u) + (s_args.half_owner & s_args.rows);
+    ti8_apply_epilogue_rows<kMode>(
+        s_args, s_args.my_s1_recv, s_bounds[0], s_bounds[2], s_bounds[3],
+        wave_sums, s_inv, s_rescale, s_scale, my_rows * vec8_per_row);
 
     if (!ti8_wait_flag(s_args.my_flags + ti8_flag_offset(s_args.parity, 2u, b), s_args.seq,
                        s_args.aborted, s_aborted)) {
         return;
     }
 
-    ti8_apply_epilogue_rows<kMode, 0, kHasMoe>(
+    ti8_apply_epilogue_rows<kMode>(
         s_args, s_args.my_s3_recv, s_bounds[1], s_bounds[4], s_bounds[5],
-        wave_sums, s_inv, s_rescale, s_scale);
+        wave_sums, s_inv, s_rescale, s_scale, (s_args.rows - my_rows) * vec8_per_row);
 
     __syncthreads();
     if (tid == 0u && s_args.my_done_counter != nullptr && s_args.done_slot != nullptr) {
@@ -2198,46 +2185,8 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp2_intra_ar_bf16_kernel(
         return;
     }
 
-    uint4* recv_buf = static_cast<uint4*>(args.my_recv);
-    const bool rank0 = args.self_rank == 0u;
-    if constexpr (kMode == Tp4OneShotMode::Plain) {
-        uint16_t* plain_base = static_cast<uint16_t*>(args.plain_out);
-        for (uint32_t row = r0; row < r1; ++row) {
-            const uint4* own_row = reinterpret_cast<const uint4*>(
-                own_base + static_cast<uint64_t>(row) * args.own_stride);
-            const uint4* peer_row = recv_buf + static_cast<uint64_t>(row) * vec8_per_row;
-            uint4* out_row = reinterpret_cast<uint4*>(
-                plain_base + static_cast<uint64_t>(row) * args.own_stride);
-            for (uint32_t v = tid; v < vec8_per_row; v += kTwoShotThreads) {
-                float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-                add_u4_bf16x8(rank0 ? own_row[v] : peer_row[v], acc);
-                add_u4_bf16x8(rank0 ? peer_row[v] : own_row[v], acc);
-                out_row[v] = pack_u4_bf16x8(acc);
-            }
-        }
-    } else if constexpr (kMode == Tp4OneShotMode::ResidualAdd) {
-        const uint16_t* raw_base = static_cast<const uint16_t*>(args.raw);
-        uint16_t* out_base = static_cast<uint16_t*>(args.out);
-        for (uint32_t row = r0; row < r1; ++row) {
-            const uint4* own_row = reinterpret_cast<const uint4*>(
-                own_base + static_cast<uint64_t>(row) * args.own_stride);
-            const uint4* peer_row = recv_buf + static_cast<uint64_t>(row) * vec8_per_row;
-            const uint4* raw_row = reinterpret_cast<const uint4*>(
-                raw_base + static_cast<uint64_t>(row) * args.raw_stride);
-            uint4* out_row = reinterpret_cast<uint4*>(
-                out_base + static_cast<uint64_t>(row) * args.output_stride);
-            for (uint32_t v = tid; v < vec8_per_row; v += kTwoShotThreads) {
-                float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-                add_u4_bf16x8(rank0 ? own_row[v] : peer_row[v], acc);
-                add_u4_bf16x8(rank0 ? peer_row[v] : own_row[v], acc);
-                add_u4_bf16x8(raw_row[v], acc);
-                out_row[v] = pack_u4_bf16x8(acc);
-            }
-        }
-    } else {
-        ti8_apply_epilogue_rows<kMode, 3>(
-            args, recv_buf, 0u, r0, r1, wave_sums, s_inv, s_rescale, s_scale);
-    }
+    ti8_apply_epilogue_rows<kMode>(
+        args, args.my_recv, 0u, r0, r1, wave_sums, s_inv, s_rescale, s_scale);
 
     __syncthreads();
     if (tid == 0u && args.my_done_counter != nullptr && args.done_slot != nullptr) {
@@ -2300,7 +2249,8 @@ hipError_t launch_tp4_twoshot_ti8_ar_bf16(const Tp4TwoShotTi8Args& args, hipStre
         return hipErrorInvalidValue;
     }
     if (args.has_moe_combine) {
-        if (args.moe_packed || args.moe_top_k == 0u || args.moe_top_k > 16u) {
+        if ((args.moe_include_experts && !args.moe_expert_rows) ||
+            args.moe_top_k == 0u || args.moe_top_k > 16u) {
             return hipErrorInvalidValue;
         }
         if (args.moe_include_experts) {
@@ -2385,7 +2335,8 @@ hipError_t launch_tp4_twoshot_ti8_ar_bf16(const Tp4TwoShotTi8Args& args, hipStre
 }
 
 hipError_t launch_tp2_intra_ar_bf16(const Tp2IntraArArgs& args, hipStream_t stream) {
-    if (args.self_rank >= 2u || args.parity > 1u || args.rows == 0u ||
+    if ((args.peer_written && args.own_stride != args.hidden) ||
+        args.self_rank >= 2u || args.parity > 1u || args.rows == 0u ||
         args.hidden == 0u || (args.hidden & 7u) != 0u ||
         args.own_stride < args.hidden || (args.own_stride & 7u) != 0u || args.seq == 0u) {
         return hipErrorInvalidValue;
@@ -2451,7 +2402,6 @@ hipError_t launch_tp2_intra_ar_bf16(const Tp2IntraArArgs& args, hipStream_t stre
     };
     return args.peer_written ? launch_tp2.template operator()<true>()
                              : launch_tp2.template operator()<false>();
-    return hipErrorInvalidValue;
 }
 
 hipError_t launch_tp_ti8_roundtrip_bf16(const void* src, void* wire, void* dst,

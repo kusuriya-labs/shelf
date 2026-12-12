@@ -2894,7 +2894,11 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
     uint32_t* packed_tok_cnt_ptr = nullptr;
     if (fuse_dc_enabled && ctx.cpu_projection == 0u && !ctx.moe_down_packed_active &&
         out.dtype == ValueDType::BF16 && (reinterpret_cast<uintptr_t>(out.ptr) & 15u) == 0u &&
-        (dw.rows & 7u) == 0u && plan.top_k > 0u && plan.top_k <= 32u &&
+        (dw.rows & 7u) == 0u && plan.top_k > 0u &&
+        plan.top_k <= ::shelf::kernel::kMoeRouterMaxTopK &&
+        plan.tokens <= INT32_MAX / plan.top_k &&
+        ((reinterpret_cast<uintptr_t>(dw.payload.exl3.svh) |
+          dw.payload.exl3.svh_batch_stride_bytes) & 7u) == 0u &&
         (down_rate_x2 == 6u || down_rate_x2 == 8u || down_rate_x2 == 10u || down_rate_x2 == 12u) &&
         plan.arrays.sel_weight != nullptr && plan.arrays.slot_row_of != nullptr &&
         (!ctx.tp_peer_armed || dd.output_slots[0] != ctx.tp_peer_value)) {
@@ -2911,9 +2915,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
         const uint64_t meta_total = dst_bytes + wt_bytes + cnt_bytes;
         const uint64_t avail_bytes =
             out_vb != nullptr ? std::min<uint64_t>(out_vb->bytes, out_bytes) : 0ull;
-        if (out_vb != nullptr && total_slots64 <= UINT32_MAX &&
-            (out_vb->storage == ::shelf::runtime::ValueStorage::WORKSPACE ||
-             out_vb->storage == ::shelf::runtime::ValueStorage::WORKSPACE_VIEW) &&
+        if (out_vb != nullptr && out_vb->storage == ::shelf::runtime::ValueStorage::WORKSPACE &&
             avail_bytes >= pk_aligned && meta_total <= avail_bytes - pk_aligned) {
             size_t comb_idx = end;
             bool slot_clean = true;
@@ -3042,12 +3044,12 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
                                          hipGetErrorString(herr), __FILE__, __LINE__);
             }
         }
-        record_physical_launch(10u);
+        record_physical_launch(fuse_down_combine ? 12u : 10u);
         for (uint32_t i = 0u; i < 8u; ++i) record_optimized_op();
         return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 8u};
     }
 
-    record_physical_launch(reuse_gate_for_up ? 5u : 4u);
+    record_physical_launch((reuse_gate_for_up ? 5u : 4u) + (fuse_down_combine ? 2u : 0u));
     for (uint32_t i = 0u; i < 4u; ++i) record_optimized_op();
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 4u};
 }

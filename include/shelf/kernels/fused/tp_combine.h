@@ -255,7 +255,8 @@ struct Tp4TwoShotTi8Args {
     bool moe_include_experts = false;
     bool moe_gate_sigmoid = false;
     bool moe_gate_bf16 = false;
-    bool moe_packed = false;
+    bool fp32_exchange = false;
+    uint32_t moe_expert_rows = 0u;
     uint32_t moe_top_k = 0u;
     uint32_t moe_expert_row_stride = 0u;
     uint32_t moe_shared_row_stride = 0u;
@@ -263,7 +264,6 @@ struct Tp4TwoShotTi8Args {
     const void* moe_expert_output = nullptr;
     const float* moe_sel_weight = nullptr;
     const int32_t* moe_slot_row_of = nullptr;
-    const uint32_t* moe_tok_count = nullptr;
     const void* moe_shared_output = nullptr;
     const void* moe_shared_gate_weight = nullptr;
 };
