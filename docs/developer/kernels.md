@@ -297,6 +297,8 @@ FP8 KV の 128 次元タイルは低レベルの kernel 試験と `shelf-bench p
 専用経路を使う。BF16・FP8・RotG4 のどの形式でも 1 workgroup が 1 KV head と 1 split を担当し、
 各 wave は query 行と GQA head の組み合わせを 16 個ずつ処理する。各ページの K/V は
 workgroup 内で共有する。各行が device 側の位置で causal mask を適用する。
+RotG4 の階層 KV では、物理ページ番号で VRAM とホストの格納先を選び、各領域のページ数を
+層ストライドに使う。フル VRAM では格納先の分岐を含まないカーネルを使う。
 
 部分結果は `[行][query head][split]` ごとに最大値・指数和・256 次元の未正規化出力を持つ。
 RotG4 は同じ一時領域の末尾に回転済みの Q を置き、split 間で再利用して回転空間で直接計算し、

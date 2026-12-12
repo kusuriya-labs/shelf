@@ -3038,6 +3038,9 @@ Status ContinuousBatcher::plan_ngram_round(SchedulePlan& plan,
 Status ContinuousBatcher::commit_ngram_verify(RuntimeRequest& req, const ScheduledRequest& scheduled,
                                              uint32_t request_index, const int32_t* drafts, const int32_t* sampled) {
     const uint32_t k = scheduled.num_tokens - 1u;
+    if (std::any_of(sampled, sampled + scheduled.num_tokens, [](int32_t id) { return id < 0; })) {
+        return Status::invalid_state("ngram verify returned an invalid token", __FILE__, __LINE__);
+    }
     SpecVerifyResult verify;
     DFlash2TreeWalk walk;
     Status st = Status::make_ok();

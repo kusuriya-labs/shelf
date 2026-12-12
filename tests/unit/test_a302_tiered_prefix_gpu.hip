@@ -6,6 +6,7 @@
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/kernels/kv_types.h>
+#include <shelf/kernels/optimized/attention/paged_verify.h>
 #include <shelf/runtime/kv_tier_adapter.h>
 #include <shelf/runtime/dflash2_spec_decoder.h>
 #include <shelf/runtime/prefix_cache.h>
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -113,6 +115,79 @@ std::vector<uint32_t> make_tokens(uint32_t count, uint32_t base) {
     return out;
 }
 
+void test_verify_tiers(GpuArena& arena, PagedKVPool& pool, ColdPageCodec& codec, hipStream_t stream) {
+    using namespace shelf::kernel;
+    const auto view = shelf::state::make_paged_kv_rotg4_view(pool);
+    const PageId ids[] = {0u, 1u, 14u};
+    const auto bytes = ColdPageCodec::packed_page_bytes(pool);
+    std::vector<uint8_t> packed(3u * bytes, 0x33u);
+    std::fill_n(packed.begin(), bytes, 0x25u);
+    check(codec.unpack_pages_from_host(pool, ids, packed.data(), packed.size(), stream).ok(),
+          "seed duplicate VRAM and host pages for verify");
+    constexpr unsigned heads = 24u, splits = 2u, width = heads * 256u;
+    auto scratch = arena.allocate_aligned(
+        paged_verify_workspace_bytes(16u, heads, splits, KVCacheDType::ROTG4), 256u);
+    auto query = arena.allocate_aligned(16u * width * sizeof(shelf::bf16_t), 256u);
+    auto out = arena.allocate_aligned(16u * width * sizeof(float), 256u);
+    auto meta = arena.allocate_aligned(34u * sizeof(uint32_t), 256u);
+    if (!scratch.ok() || !query.ok() || !out.ok() || !meta.ok()) {
+        check(false, "allocate verify workspace");
+        return;
+    }
+    auto* partials = static_cast<float*>(scratch.value().data());
+    auto* indices = static_cast<uint32_t*>(meta.value().data());
+    PagedAttentionCommonArgs a{};
+    a.q = static_cast<const shelf::bf16_t*>(query.value().data());
+    a.output = out.value().data();
+    a.output_dtype = PagedAttentionOutputDType::F32;
+    a.q_row_stride = a.output_row_stride = width;
+    a.row_sequence_slots = indices;
+    a.row_positions = indices + 16;
+    a.block_tables = indices + 32;
+    a.block_table_stride = 2;
+    a.max_sequences = 1;
+    a.layer = 1;
+    a.page_tokens = 16u;
+    a.num_attention_layers = 2u;
+    a.q_heads = heads;
+    a.kv_heads = 2;
+    a.head_dim = 256u;
+    a.scale = 0.0625f;
+    check(hipMemsetAsync(query.value().data(), 0x3c, 16u * width * sizeof(shelf::bf16_t), stream) == hipSuccess,
+          "initialize verify queries");
+    for (auto rows : {8u, 16u}) {
+        a.rows = rows;
+        std::vector<float> reference(rows * width), actual(rows * width);
+        for (bool tiered : {false, true}) {
+            uint32_t table[34]{};
+            for (unsigned i = 0; i < rows; ++i) table[16u + i] = 16u + i;
+            table[33] = tiered ? 14u : 1u;
+            a.num_pages = tiered ? pool.num_pages() : pool.vram_num_pages();
+            PagedVerifyCache cache{};
+            cache.k = view.k_pool;
+            cache.v = view.v_pool;
+            cache.format = pool.rotg4_format();
+            if (tiered) {
+                cache.k_host = view.k_host_pool;
+                cache.v_host = view.v_host_pool;
+                cache.vram_pages = pool.vram_num_pages();
+                cache.host_pages = pool.host_num_pages();
+            }
+            auto& result = tiered ? actual : reference;
+            check(hipMemcpyAsync(indices, table, sizeof(table), hipMemcpyHostToDevice, stream) == hipSuccess &&
+                  launch_paged_verify_split(a, KVCacheDType::ROTG4, cache, partials, splits, stream) == hipSuccess &&
+                  launch_paged_verify_reduce(a, KVCacheDType::ROTG4, partials, splits, stream) == hipSuccess &&
+                  hipMemcpyAsync(result.data(), a.output, result.size() * sizeof(float),
+                                 hipMemcpyDeviceToHost, stream) == hipSuccess &&
+                  hipStreamSynchronize(stream) == hipSuccess, "mixed verify execution");
+        }
+        check(reference == actual &&
+              std::any_of(actual.begin(), actual.end(), [](float v) { return v != 0.f; }) &&
+              std::all_of(actual.begin(), actual.end(), [](float v) { return std::isfinite(v); }),
+              "mixed and full-VRAM verify agree on layer 1");
+    }
+}
+
 void test_cold_page_codec_mixed_tiered(GpuArena& arena, hipStream_t stream) {
     const RotG4KVCacheFormat fmt{4u, 4u, 0u};
     auto pool_res = PagedKVPool::create(
@@ -127,6 +202,7 @@ void test_cold_page_codec_mixed_tiered(GpuArena& arena, hipStream_t stream) {
     if (!codec_res.ok()) return;
     ColdPageCodec codec = codec_res.release();
 
+    test_verify_tiers(arena, pool, codec, stream);
     const std::vector<PageId> src_pages = {1u, 14u, 5u, 22u, 11u, 12u, 0u, 27u};
     const std::vector<PageId> dst_pages = {13u, 2u, 25u, 6u, 19u, 3u, 20u, 8u};
     std::vector<uint8_t> expected;

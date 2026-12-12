@@ -32,6 +32,10 @@ struct PagedVerifyCache {
     uint32_t sink_slots = 0;
     uint32_t sink_slot_tokens = 0;
     RotG4KVCacheFormat format{};
+    const uint8_t* k_host = nullptr;
+    const uint8_t* v_host = nullptr;
+    uint32_t vram_pages = 0u;
+    uint32_t host_pages = 0u;
 };
 
 hipError_t launch_paged_verify_split(const PagedAttentionCommonArgs& args, KVCacheDType dtype,

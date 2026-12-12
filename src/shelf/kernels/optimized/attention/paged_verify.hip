@@ -55,7 +55,7 @@ __global__ void rotate_queries(PagedAttentionCommonArgs a, short* rotated) {
         dst[e] = half_bits(x[e]);
 }
 
-template <KVCacheDType dtype, unsigned waves, unsigned kKBits = 4u>
+template <KVCacheDType dtype, unsigned waves, unsigned kKBits, bool tiered>
 __global__ __launch_bounds__(waves * 32) void verify_pages(PagedAttentionCommonArgs a, PagedVerifyCache cache,
                                                            float* partials, unsigned splits) {
     constexpr bool use_fp16 = (dtype == KVCacheDType::ROTG4);
@@ -95,11 +95,15 @@ __global__ __launch_bounds__(waves * 32) void verify_pages(PagedAttentionCommonA
         const unsigned phys = table[pg];
         if (phys >= a.num_pages)
             continue;
+        const bool host = tiered && phys >= cache.vram_pages;
+        const unsigned stride = tiered ? (host ? cache.host_pages : cache.vram_pages) : a.num_pages;
+        const unsigned local_page = host ? phys - cache.vram_pages : phys;
+        const size_t page_index = size_t(a.layer) * stride + local_page;
         detail::lds_barrier();
         for (unsigned item = tid; item < 16 * 32; item += waves * 32) {
             const unsigned token = item / 32, dim = (item & 31) * 8;
             const unsigned source_token = min(token, last - pg * 16);
-            const size_t vec = ((size_t(a.layer) * a.num_pages + phys) * 16 + source_token) * a.kv_heads + kv_head;
+            const size_t vec = (page_index * 16 + source_token) * a.kv_heads + kv_head;
             if constexpr (dtype == KVCacheDType::ROTG4) {
                 const unsigned pos = pg * 16u + source_token;
                 const unsigned sid =
@@ -126,7 +130,7 @@ __global__ __launch_bounds__(waves * 32) void verify_pages(PagedAttentionCommonA
                 } else {
                     {
                         constexpr unsigned kKBytes = (kKBits == 5u) ? 168u : 136u;
-                        const auto* ks = static_cast<const uint8_t*>(cache.k) + vec * kKBytes;
+                        const auto* ks = (host ? cache.k_host : static_cast<const uint8_t*>(cache.k)) + vec * kKBytes;
                         const unsigned g = dim >> 5u;
                         const uint64_t khdr = detail::rotg4::load_rotg4_hdr(ks, kKBytes);
                         const uint32_t kmode = detail::rotg4::unpack_rotg4_mode(khdr);
@@ -158,7 +162,7 @@ __global__ __launch_bounds__(waves * 32) void verify_pages(PagedAttentionCommonA
                     }
                     {
                         constexpr unsigned kVBytes = 136u;
-                        const auto* vs = static_cast<const uint8_t*>(cache.v) + vec * kVBytes;
+                        const auto* vs = (host ? cache.v_host : static_cast<const uint8_t*>(cache.v)) + vec * kVBytes;
                         const unsigned g = dim >> 5u;
                         const uint64_t vhdr = detail::rotg4::load_rotg4_hdr(vs, kVBytes);
                         const uint32_t vmode = detail::rotg4::unpack_rotg4_mode(vhdr);
@@ -324,7 +328,11 @@ hipError_t launch_paged_verify_split(const PagedAttentionCommonArgs& a, KVCacheD
         (dtype == KVCacheDType::FP8_E4M3 && (!cache.k_scale || !cache.v_scale)) ||
         (dtype == KVCacheDType::ROTG4 && !rotg4_format_valid(cache.format)))
         return hipErrorInvalidValue;
-    auto launch = [&]<KVCacheDType type, unsigned kKBits = 4u>() {
+    if (cache.host_pages != 0u &&
+        (dtype != KVCacheDType::ROTG4 || !cache.k_host || !cache.v_host || !cache.vram_pages ||
+         uint64_t(cache.vram_pages) + cache.host_pages != a.num_pages))
+        return hipErrorInvalidValue;
+    auto launch = [&]<KVCacheDType type, unsigned kKBits = 4u, bool tiered = false>() {
         if constexpr (type == KVCacheDType::ROTG4) {
             short* rotated = reinterpret_cast<short*>(partials + size_t(a.rows) * a.q_heads * splits *
                                                                      kPagedVerifyPartialFloats);
@@ -334,13 +342,18 @@ hipError_t launch_paged_verify_split(const PagedAttentionCommonArgs& a, KVCacheD
         }
         const unsigned q_groups = a.q_heads / 6u;
         if (a.rows > 8)
-            verify_pages<type, 6, kKBits><<<dim3(splits, q_groups), 192, 0, stream>>>(a, cache, partials, splits);
+            verify_pages<type, 6, kKBits, tiered><<<dim3(splits, q_groups), 192, 0, stream>>>(a, cache, partials, splits);
         else
-            verify_pages<type, 3, kKBits><<<dim3(splits, q_groups), 96, 0, stream>>>(a, cache, partials, splits);
+            verify_pages<type, 3, kKBits, tiered><<<dim3(splits, q_groups), 96, 0, stream>>>(a, cache, partials, splits);
         return hipGetLastError();
     };
     switch (dtype) {
     case KVCacheDType::ROTG4:
+        if (cache.host_pages != 0u) {
+            if (cache.format.k_bits == 5u)
+                return launch.template operator()<KVCacheDType::ROTG4, 5u, true>();
+            return launch.template operator()<KVCacheDType::ROTG4, 4u, true>();
+        }
         if (cache.format.k_bits == 5u)
             return launch.template operator()<KVCacheDType::ROTG4, 5u>();
         return launch.template operator()<KVCacheDType::ROTG4, 4u>();

@@ -1144,7 +1144,10 @@ hipError_t launch_paged_attention_physical(const PhysicalPagedAttentionPlan& pla
                      reinterpret_cast<const uint16_t*>(k.k_extra_pool),
                      reinterpret_cast<const uint16_t*>(k.v_extra_pool),
                      reinterpret_cast<const uint32_t*>(k.page_sink_ids),
-                     k.sink_slots, k.sink_slot_tokens, k.rotg4_format},
+                     k.sink_slots, k.sink_slot_tokens, k.rotg4_format,
+                     reinterpret_cast<const uint8_t*>(k.k_host_pool),
+                     reinterpret_cast<const uint8_t*>(k.v_host_pool),
+                     k.vram_num_pages, k.host_num_pages},
                     reinterpret_cast<float*>(k.partials), k.splits, stream);
                 break;
             case PhysicalPagedAttentionVariant::VerifyReduce:
