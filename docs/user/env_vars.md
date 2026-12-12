@@ -92,9 +92,9 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_GRAPH_VERIFY` | `1` | runtime | `0` で DFlash2 / MTP の verify HIP graph 実行を無効にする |
 | `SHELF_MTP_FUSED_VERIFY` | `1` | compute / server / runtime | `0` で qwen4exp の MTP verify を K+1 行の融合 forward から 1 request 1 行の直列 verify に戻す |
 | `SHELF_MTP_WAVEFRONT` | `0` | compute / server / runtime | `1` で qwen4exp MTP の最大 4 request Wavefront verify batch を有効にする |
-| `SHELF_MTP_ADAPTIVE_K` | `1` | compute / server / runtime | 同時実行数 `b` に応じて MTP ドラフト数を適応制御する（単一 GPU の 64 行 Verify Megakernel では `b <= 16`: 設定値 `K`、`b = 17..24`: `min(K, 1)`、`b >= 25`: `0`。Flash-Next の分割ドラフターの非同期実行では K=1 は 9 件、K≥2 は 17 件から 0。ほかの分割ドラフターの非同期実行は 4 ランク以上で 5 件、それ以外は K≤2 で 9 件、K≥3 で 17 件から 0。その他の構成では 3 件で最大 1、7 件で 0。しきい値は `SHELF_MTP_ADAPTIVE_K1_MIN` / `SHELF_MTP_ADAPTIVE_AR_MIN` で上書き可）。`0` で無効化し固定 `K` に戻す |
-| `SHELF_MTP_ADAPTIVE_K1_MIN` | `17 / 9 / 5 / 3` | serve | ドラフト数を最大 1 にする最小同時実行数 |
-| `SHELF_MTP_ADAPTIVE_AR_MIN` | `25 / 17 / 9 / 7 / 5` | serve | ドラフトを停止する最小同時実行数。このしきい値を優先する |
+| `SHELF_MTP_ADAPTIVE_K` | `1` | compute / server / runtime | 同時実行数 `b` に応じて MTP ドラフト数を適応制御する（単一 GPU の 64 行 Verify Megakernel では `b <= 16`: 設定値 `K`、`b = 17..24`: `min(K, 1)`、`b >= 25`: `0`。Flash-Next の分割ドラフターの非同期実行では 4 ランク以上で 4 件から 0、2 ランクでは K=1 は 9 件、K≥2 は 17 件から 0。ほかの分割ドラフターの非同期実行は 4 ランク以上で 5 件、それ以外は K≤2 で 9 件、K≥3 で 17 件から 0。その他の構成では 3 件で最大 1、7 件で 0。しきい値は `SHELF_MTP_ADAPTIVE_K1_MIN` / `SHELF_MTP_ADAPTIVE_AR_MIN` で上書き可）。`0` で無効化し固定 `K` に戻す |
+| `SHELF_MTP_ADAPTIVE_K1_MIN` | `17 / 9 / 5 / 4 / 3` | serve | ドラフト数を最大 1 にする最小同時実行数 |
+| `SHELF_MTP_ADAPTIVE_AR_MIN` | `25 / 17 / 9 / 7 / 5 / 4` | serve | ドラフトを停止する最小同時実行数。このしきい値を優先する |
 | `SHELF_MTP_MULTI_RANK_ASYNC` | `1` | compute / server | 分割した MTP ドラフターを各 GPU で非同期に進める。`0` で同期経路を使用する |
 | `SHELF_MTP_DRAFT0_GRAPH` | `1` | serve / runtime | `0` で 5 要求以上の共有 MTP バッチ Depth 0（複数行）における HIP Graph キャプチャ・再生を無効化する |
 | `SHELF_SERVE_WARMUP` | `1` | compute (`--serve-stdio`) / server | `0` で単一 GPU の MTP ドラフターが READY 通知前に行う事前充填を省略する。系列長、KV の空き、ドラフト窓が足りない場合や、状態の退避に 256 MiB を超えるホストメモリが必要な場合も省略する |

@@ -6419,7 +6419,7 @@ uint32_t mtp_adaptive_drafts(
     uint32_t default_ar_min = wide_verify ? 25u : 7u;
     if (!wide_verify && multi_rank_async) {
         if (extended_async_verify) {
-            default_ar_min = configured_drafts >= 2u ? 17u : 9u;
+            default_ar_min = world_size >= 4u ? 4u : (configured_drafts >= 2u ? 17u : 9u);
         } else if (world_size >= 4u) {
             default_ar_min = 5u;
         } else {

@@ -99,7 +99,7 @@ Qwen4-35B-A3B の受理数、速度、通常生成との ID 一致範囲は
   - `K = 0` のスロットはドラフタ forward を実行せず、同じ Target Verify チャンクに 1 行アンカーとして混載する（全スロットが `K = 0` のラウンドやチャンク超過分は単一のバッチ `DECODE` forward で実行する）。
   - AR 実行後に同時実行数が減って MTP へ復帰する際は、ring 窓マスクの 4-token ブロック境界
     （`last_position % 4 == 0`）に揃った時点で `kv_valid_from` を更新して未書込 KV 参照を防ぐ。ring 窓を使わずにドラフト KV に欠落が生じた要求は、終了まで AR を続ける。
-  - 行予算を使わない Flash-Next の非同期マルチランク経路では、K≥2 は 16 要求まで、K=1 は 8 要求まで設定値を使い、それを超えると AR に切り替える。
+  - 行予算を使わない Flash-Next の非同期マルチランク経路では、4 ランク以上は 3 要求まで設定値を使い 4 要求以上で AR に切り替える（2 ランクでは K≥2 は 16 要求まで、K=1 は 8 要求まで設定値を使い、それを超えると AR に切り替える）。`SHELF_MTP_ADAPTIVE_K=0` や明示 `--spec-verify-budget` 指定時はその設定を優先する。
 - 融合 verify を使う target は active な request の target verify を 1 forward にまとめる。
   融合する request の数は round ごとに変わるため、融合 verify では数値が round の row 数に
   依存しないことが要件になる（下記「verify の行数不変性」）。
