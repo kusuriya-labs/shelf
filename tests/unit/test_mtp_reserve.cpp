@@ -2,6 +2,7 @@
 #include <shelf/inference/state/gdn_state.h>
 #include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
 #include <shelf/models/model_policy.h>
+#include <shelf/models/qwen4/model/mtp_verify.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/runtime/kv_pages.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
@@ -39,7 +40,21 @@ static shelf::qwen_hybrid::QwenHybridConfig reference_config() {
     return config;
 }
 
-int main() {
+int main(int argc, char** argv) {
+    using shelf::runtime::mtp::AsyncVerifyProfile;
+    using shelf::runtime::mtp::mtp_adaptive_drafts;
+    if (argc == 2) {
+        const auto drafts = [](uint32_t b) {
+            return mtp_adaptive_drafts(2u, b, false, true, 4u, AsyncVerifyProfile::FlashNext);
+        };
+        const std::string mode = argv[1];
+        if (mode == "--fixed") return drafts(16u) == 2u ? 0 : 1;
+        if (mode == "--ar-only") return drafts(4u) == 1u && drafts(8u) == 0u ? 0 : 1;
+        if (mode == "--thresholds") {
+            return drafts(4u) == 2u && drafts(5u) == 1u && drafts(8u) == 0u ? 0 : 1;
+        }
+        return 1;
+    }
     check(mtp_spec_rows(1u, 4u) == 5u, "one slot reserves one verify round");
     check(mtp_spec_rows(3u, 7u) == 24u, "every slot reserves its own verify round");
     check(mtp_spec_rows(0u, 4u) == 0u, "no slots reserve nothing");
@@ -337,7 +352,6 @@ int main() {
         ::unsetenv("SHELF_MTP_ADAPTIVE_K1_MIN");
         ::unsetenv("SHELF_MTP_ADAPTIVE_AR_MIN");
         ::unsetenv("SHELF_MTP_ADAPTIVE_K");
-        using shelf::runtime::mtp::mtp_adaptive_drafts;
         check(mtp_adaptive_drafts(2u, 3u, false) == 1u, "standard verify caps at three requests");
         check(mtp_adaptive_drafts(2u, 7u, false) == 0u, "standard verify uses AR at seven requests");
         check(mtp_adaptive_drafts(2u, 0u, true) == 2u, "adaptive b=0 keeps configured");
@@ -366,29 +380,40 @@ int main() {
         check(mtp_adaptive_drafts(2u, 4u, false, true, 4u) == 2u, "4-rank async K=2 b=4 keeps K=2");
         check(mtp_adaptive_drafts(2u, 5u, false, true, 4u) == 0u, "4-rank async K=2 b=5 switches to AR");
         check(mtp_adaptive_drafts(2u, 8u, false, true, 4u) == 0u, "4-rank async K=2 b=8 uses AR");
-        check(mtp_adaptive_drafts(1u, 8u, false, true, 2u, true) == 1u, "2-rank extended async K=1 b=8 keeps K=1");
-        check(mtp_adaptive_drafts(1u, 9u, false, true, 2u, true) == 0u, "2-rank extended async K=1 b=9 switches to AR");
-        check(mtp_adaptive_drafts(2u, 1u, false, true, 2u, true) == 2u, "2-rank extended async K=2 b=1 keeps K=2");
-        check(mtp_adaptive_drafts(2u, 4u, false, true, 2u, true) == 2u, "2-rank extended async K=2 b=4 keeps K=2");
-        check(mtp_adaptive_drafts(2u, 8u, false, true, 2u, true) == 2u, "2-rank extended async K=2 b=8 keeps K=2");
-        check(mtp_adaptive_drafts(2u, 16u, false, true, 2u, true) == 2u, "2-rank extended async K=2 b=16 keeps K=2");
-        check(mtp_adaptive_drafts(2u, 17u, false, true, 2u, true) == 0u, "2-rank extended async K=2 b=17 switches to AR");
-        check(mtp_adaptive_drafts(3u, 8u, false, true, 2u, true) == 3u, "2-rank extended async K=3 b=8 keeps K=3");
-        check(mtp_adaptive_drafts(3u, 16u, false, true, 2u, true) == 3u, "2-rank extended async K=3 b=16 keeps K=3");
-        check(mtp_adaptive_drafts(3u, 17u, false, true, 2u, true) == 0u, "2-rank extended async K=3 b=17 switches to AR");
-        check(mtp_adaptive_drafts(1u, 1u, false, true, 4u, true) == 1u, "4-rank extended async K=1 b=1 keeps K=1");
-        check(mtp_adaptive_drafts(1u, 3u, false, true, 4u, true) == 1u, "4-rank extended async K=1 b=3 keeps K=1");
-        check(mtp_adaptive_drafts(1u, 4u, false, true, 4u, true) == 0u, "4-rank extended async K=1 b=4 switches to AR");
-        check(mtp_adaptive_drafts(2u, 1u, false, true, 4u, true) == 2u, "4-rank extended async K=2 b=1 keeps K=2");
-        check(mtp_adaptive_drafts(2u, 2u, false, true, 4u, true) == 2u, "4-rank extended async K=2 b=2 keeps K=2");
-        check(mtp_adaptive_drafts(2u, 3u, false, true, 4u, true) == 2u, "4-rank extended async K=2 b=3 keeps K=2");
-        check(mtp_adaptive_drafts(2u, 4u, false, true, 4u, true) == 0u, "4-rank extended async K=2 b=4 switches to AR");
-        check(mtp_adaptive_drafts(2u, 8u, false, true, 4u, true) == 0u, "4-rank extended async K=2 b=8 uses AR");
-        check(mtp_adaptive_drafts(2u, 16u, false, true, 4u, true) == 0u, "4-rank extended async K=2 b=16 uses AR");
-        check(mtp_adaptive_drafts(3u, 1u, false, true, 4u, true) == 3u, "4-rank extended async K=3 b=1 keeps K=3");
-        check(mtp_adaptive_drafts(3u, 3u, false, true, 4u, true) == 3u, "4-rank extended async K=3 b=3 keeps K=3");
-        check(mtp_adaptive_drafts(3u, 4u, false, true, 4u, true) == 0u, "4-rank extended async K=3 b=4 switches to AR");
-        check(mtp_adaptive_drafts(3u, 16u, false, true, 4u, true) == 0u, "4-rank extended async K=3 b=16 uses AR");
+        shelf::qwen4::Qwen4TextConfig cfg;
+        cfg.hidden_size = 2560u;
+        cfg.num_hidden_layers = 48u;
+        cfg.ffn.num_experts = 512u;
+        cfg.ffn.num_experts_per_tok = 10u;
+        const auto flash = shelf::qwen4::mtp_async_verify_profile(cfg);
+        check(flash == AsyncVerifyProfile::FlashNext, "Flash-Next geometry");
+        cfg.ffn.num_experts_per_tok = 8u;
+        check(shelf::qwen4::mtp_async_verify_profile(cfg) == AsyncVerifyProfile::Extended,
+              "different routing keeps extended defaults");
+        cfg.hidden_size = 2048u;
+        cfg.num_hidden_layers = 40u;
+        cfg.ffn.num_experts = 256u;
+        const auto qwen4 = shelf::qwen4::mtp_async_verify_profile(cfg);
+        check(qwen4 == AsyncVerifyProfile::Extended, "Qwen4-35B geometry");
+        for (uint32_t k : {1u, 2u, 3u}) {
+            const uint32_t limit = k == 1u ? 9u : 17u;
+            for (uint32_t b : {0u, 1u, 2u, 3u, 4u, 5u, 8u, 9u, 16u, 17u}) {
+                check(mtp_adaptive_drafts(k, b, false, true, 2u, flash) == (b < limit ? k : 0u),
+                      "2-rank Flash-Next keeps extended thresholds");
+                for (uint32_t ranks : {2u, 4u}) {
+                    check(mtp_adaptive_drafts(k, b, false, true, ranks, qwen4) == (b < limit ? k : 0u),
+                          "Qwen4 extended thresholds are independent of rank count");
+                }
+                for (uint32_t ranks : {4u, 8u}) {
+                    check(mtp_adaptive_drafts(k, b, false, true, ranks, flash) == (b < 4u ? k : 0u),
+                          "Flash-Next switches to AR at four requests");
+                }
+            }
+        }
+        check(mtp_adaptive_drafts(2u, 4u, false, false, 4u, flash) == 1u,
+              "synchronous verify ignores the async profile");
+        check(mtp_adaptive_drafts(2u, 4u, true, true, 4u, flash) == 2u,
+              "wide verify takes precedence over the async profile");
         check(mtp_adaptive_drafts_for_batch(2u, 3u, 4u, 9u) == 2u,
               "adaptive custom thresholds respect k1_min");
         check(mtp_adaptive_drafts_for_batch(2u, 8u, 4u, 9u) == 1u,

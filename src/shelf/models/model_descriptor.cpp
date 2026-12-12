@@ -35,6 +35,7 @@
 #include <shelf/models/qwen4/exp/tp_rank_model.h>
 #include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/model/mtp_verify.h>
 #include <shelf/models/qwen4/model/executor_footprint.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
 #include <shelf/models/qwen4/model/state_pool_layouts.h>
@@ -843,7 +844,7 @@ public:
         if (!lowered.ok()) return lowered.status();
         input.lowered = lowered.release();
         input.exl3_linear_shape = shelf::qwen4::exp::mtp_exl3_linear_shape(model_->weights());
-        input.extended_async_verify = true;
+        input.async_verify = shelf::qwen4::mtp_async_verify_profile(model_->text_config());
         note_qwen4_head_override(lm_head_override, input.exl3_linear_shape);
         input.hidden_width = mtp_token_hidden_width();
         input.wide_hidden = true;

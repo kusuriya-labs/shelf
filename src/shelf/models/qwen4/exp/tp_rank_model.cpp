@@ -14,6 +14,7 @@
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
 #include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/model/mtp_verify.h>
 #include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/qwen4/model/state_pool_layouts.h>
 #include <shelf/models/tp_rank_model.h>
@@ -222,7 +223,7 @@ public:
         input.hidden_width =
             static_cast<std::uint32_t>(cfg.hc_count * cfg.hidden_size);
         input.wide_hidden = true;
-        input.extended_async_verify = true;
+        input.async_verify = shelf::qwen4::mtp_async_verify_profile(cfg);
         return input;
     }
 

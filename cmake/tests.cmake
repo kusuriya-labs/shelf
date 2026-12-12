@@ -293,6 +293,16 @@ set_tests_properties(test_gdn_tree_chunk_reference PROPERTIES LABELS "cpu;requir
 shelf_add_test(NAME test_thinking_budget SOURCE unit/test_thinking_budget.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime)
 shelf_add_test(NAME test_dflash2_footprint SOURCE unit/test_dflash2_footprint.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime)
 shelf_add_test(NAME test_mtp_reserve SOURCE unit/test_mtp_reserve.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models shelf_qwen35_runtime)
+foreach(mode IN ITEMS fixed ar-only thresholds)
+    add_test(NAME test_mtp_adaptive_${mode} COMMAND test_mtp_reserve --${mode})
+    set_tests_properties(test_mtp_adaptive_${mode} PROPERTIES LABELS "cpu;required" TIMEOUT 30)
+endforeach()
+set_tests_properties(test_mtp_adaptive_fixed PROPERTIES ENVIRONMENT
+    "SHELF_MTP_ADAPTIVE_K=0;SHELF_MTP_ADAPTIVE_K1_MIN=2;SHELF_MTP_ADAPTIVE_AR_MIN=4")
+set_tests_properties(test_mtp_adaptive_ar-only PROPERTIES ENVIRONMENT
+    "SHELF_MTP_ADAPTIVE_K=1;SHELF_MTP_ADAPTIVE_K1_MIN=;SHELF_MTP_ADAPTIVE_AR_MIN=8")
+set_tests_properties(test_mtp_adaptive_thresholds PROPERTIES ENVIRONMENT
+    "SHELF_MTP_ADAPTIVE_K=1;SHELF_MTP_ADAPTIVE_K1_MIN=5;SHELF_MTP_ADAPTIVE_AR_MIN=8")
 shelf_add_test(NAME test_mtp_prefill_batch SOURCE unit/test_mtp_prefill_batch.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime)
 shelf_add_test(NAME test_mtp_prefill_1tok SOURCE unit/test_mtp_prefill_1tok.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_qwen35_runtime shelf_qwen35)
 shelf_add_test(NAME test_mtp_batch_ops SOURCE unit/test_mtp_batch_ops.hip LABELS "gpu1;required" TIMEOUT 60 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_fused shelf_inference_state)

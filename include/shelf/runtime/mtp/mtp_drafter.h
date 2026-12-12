@@ -34,6 +34,8 @@ namespace mtp {
 constexpr uint32_t kMtpMaxDrafts = 31u;
 constexpr uint32_t kMtpMaxPrefillRows = 512u;
 
+enum class AsyncVerifyProfile : uint8_t { Standard, Extended, FlashNext };
+
 struct MtpDrafterConfig {
     bool serial_verify = false;
     bool require_exact_logits = false;
@@ -269,7 +271,7 @@ struct MtpDrafterInput {
     // (hc * hidden); the target families feed the final normed hidden.
     std::uint32_t hidden_width = 0;
     bool wide_hidden = false;
-    bool extended_async_verify = false;
+    AsyncVerifyProfile async_verify = AsyncVerifyProfile::Standard;
 };
 
 // The row count the drafter's executor runs at: its own batch limit, widened to hold the
@@ -597,7 +599,7 @@ uint32_t mtp_adaptive_drafts(
     bool wide_verify = false,
     bool multi_rank_async = false,
     uint32_t world_size = 1u,
-    bool extended_async_verify = false) noexcept;
+    AsyncVerifyProfile async_verify = AsyncVerifyProfile::Standard) noexcept;
 
 }  // namespace mtp
 
