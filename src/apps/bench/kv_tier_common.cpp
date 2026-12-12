@@ -482,6 +482,8 @@ std::string multi_turn_usage_text() {
         "                              kv-tier modes require :s0 for RotG4)\n"
         "  --prefix-cache-policy MODE  geometric | keep-all | tip-only (default: geometric)\n"
         "  --l3-dir PATH               temporary L3 directory (default: /tmp/shelf_multi_turn_bench)\n"
+        "  --mtp                       enable MTP speculative decoding (default: off)\n"
+        "  --mtp-drafts N              MTP draft tokens per round 1..16 (implies --mtp; default: model default)\n"
         "  --device ID                 GPU device index (default: 0)\n"
         "  -h, --help                  show this help\n";
 }
@@ -609,6 +611,16 @@ bool parse_multi_turn_cli(int argc, char** argv,
                 error = "--l3-dir must not be empty";
                 return false;
             }
+        } else if (arg == "--mtp") {
+            opts.mtp = true;
+        } else if (arg == "--mtp-drafts") {
+            if (!require_value(i, "--mtp-drafts", val)) return false;
+            if (!parse_u32_strict(val, opts.mtp_drafts) ||
+                opts.mtp_drafts == 0u || opts.mtp_drafts > 16u) {
+                error = "bad --mtp-drafts (expected 1..16)";
+                return false;
+            }
+            opts.mtp = true;
         } else if (arg == "--device") {
             if (!require_value(i, "--device", val)) return false;
             if (!parse_int_strict(val, opts.device) || opts.device < 0) {
@@ -736,6 +748,8 @@ std::string serialize_multi_turn_report_json(const MultiTurnBenchReport& report)
     root["kv_dtype"] = report.kv_dtype;
     root["prefix_cache_policy"] = report.prefix_cache_policy;
     root["io_backend"] = report.io_backend;
+    root["mtp_enabled"] = report.mtp_enabled;
+    root["mtp_drafts"] = report.mtp_drafts;
     root["workload"] = {
         {"sessions", report.workload.sessions},
         {"turns_per_session", report.workload.turns_per_session},
@@ -796,6 +810,14 @@ std::string serialize_multi_turn_report_json(const MultiTurnBenchReport& report)
                 {"l3_bytes_read", m.kv_tier_stats.l3_bytes_read},
                 {"crc_failures", m.kv_tier_stats.crc_failures},
                 {"active_leases", m.kv_tier_stats.active_leases},
+            }},
+            {"mtp_mean_accept", round2(m.mtp_mean_accept)},
+            {"mtp_accept_rate", round2(m.mtp_accept_rate)},
+            {"mtp_stats", {
+                {"rounds", m.mtp_rounds},
+                {"lane_rounds", m.mtp_lane_rounds},
+                {"proposed_drafts", m.mtp_proposed_drafts},
+                {"accepted_drafts", m.mtp_accepted_drafts},
             }},
         });
     }

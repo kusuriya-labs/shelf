@@ -106,6 +106,8 @@ struct MultiTurnBenchOptions {
     shelf::inference::prefix::PrefixCachePolicy prefix_cache_policy =
         shelf::inference::prefix::PrefixCachePolicy::Geometric;
     std::string l3_dir = "/tmp/shelf_multi_turn_bench";
+    bool mtp = false;
+    uint32_t mtp_drafts = 0u;
     int device = 0;
 };
 
@@ -171,6 +173,12 @@ struct MultiTurnModeResult {
     int count_miss = 0;
     MultiTurnPrefixStats prefix_stats;
     MultiTurnKvTierStats kv_tier_stats;
+    uint64_t mtp_rounds = 0u;
+    uint64_t mtp_lane_rounds = 0u;
+    uint64_t mtp_proposed_drafts = 0u;
+    uint64_t mtp_accepted_drafts = 0u;
+    double mtp_accept_rate = 0.0;
+    double mtp_mean_accept = 0.0;
 };
 
 struct MultiTurnBenchReport {
@@ -180,6 +188,8 @@ struct MultiTurnBenchReport {
     std::string kv_dtype;
     std::string prefix_cache_policy;
     std::string io_backend;
+    bool mtp_enabled = false;
+    uint32_t mtp_drafts = 0u;
     MultiTurnWorkloadSummary workload;
     std::vector<MultiTurnModeResult> modes;
 };

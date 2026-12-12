@@ -135,6 +135,46 @@ bool test_roundtrip_dtype(
         (void)codec.shutdown();
         return false;
     }
+    void* pinned_packed = nullptr;
+    if (hipHostMalloc(&pinned_packed, src_pages.size() * page_bytes, hipHostMallocDefault) != hipSuccess ||
+        pinned_packed == nullptr) {
+        (void)codec.shutdown();
+        return false;
+    }
+    std::memset(pinned_packed, 0, src_pages.size() * page_bytes);
+    bool async_ok = true;
+    for (std::size_t off = 0u; off < src_pages.size(); off += 4u) {
+        const std::size_t n = std::min<std::size_t>(4u, src_pages.size() - off);
+        if (!codec.pack_pages_to_host_async(
+                pool, std::span<const PageId>(src_pages.data() + off, n),
+                static_cast<uint8_t*>(pinned_packed) + off * page_bytes,
+                n * page_bytes, stream).ok()) {
+            async_ok = false;
+            break;
+        }
+    }
+    if (async_ok && hipStreamSynchronize(stream) != hipSuccess) async_ok = false;
+    if (async_ok && std::memcmp(pinned_packed, host_packed.data(), host_packed.size()) != 0) {
+        async_ok = false;
+    }
+    if (async_ok) {
+        for (std::size_t off = 0u; off < dst_pages.size(); off += 4u) {
+            const std::size_t n = std::min<std::size_t>(4u, dst_pages.size() - off);
+            if (!codec.unpack_pages_from_host_async(
+                    pool, std::span<const PageId>(dst_pages.data() + off, n),
+                    static_cast<const uint8_t*>(pinned_packed) + off * page_bytes,
+                    n * page_bytes, stream).ok()) {
+                async_ok = false;
+                break;
+            }
+        }
+        if (async_ok && hipStreamSynchronize(stream) != hipSuccess) async_ok = false;
+    }
+    (void)hipHostFree(pinned_packed);
+    if (!async_ok) {
+        (void)codec.shutdown();
+        return false;
+    }
     if (dtype == KVCacheDType::ROTG4 && fmt.sink_tokens != 0u) {
         if (!pool.adopt(src_pages.back()).ok() ||
             !pool.ensure_sink_page(src_pages.back(), stream).ok()) return false;

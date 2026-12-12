@@ -311,6 +311,7 @@ class PrefixCache {
         bool exact = false;
         uint64_t entry_id = 0u;
         std::vector<uint32_t> tokens;
+        std::vector<std::array<uint8_t, 32>> chunk_keys;
         uint32_t matched_pages = 0u;
         uint32_t state_position = 0u;
     };

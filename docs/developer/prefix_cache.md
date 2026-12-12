@@ -71,8 +71,10 @@ KV 以外の running state は `FamilyPrefixState`が管理する。
   圧縮転送用の GPU 作業領域（圧縮後の再帰状態と同じサイズ）は初回転送時に rank ごとに確保して再利用し、イベントで stream 間の順序を保ち、`shutdown` 時に解放する。
   GPU の一時キャプチャは元の精度で保持する。畳み込み履歴、QSA、PLE、ring は同じ形式で転送する。
 - 単一 rank の kv-tier では FP32 のヘッダーは version 1、INT8 は version 2 である。
-  状態と KV ページの名前空間は保存形式ごとに分ける。INT8 モードでも以前の FP32 エントリを
-  検索し、より長い一致があれば FP32 のまま復元する。L3 から多数の KV ページを読むときは、
+  状態と KV ページの名前空間は保存形式ごとに分ける。INT8 モードでも INT8 側で状態が
+  ヒットしない場合は以前の FP32 エントリを検索して復元する（INT8 ヒット時や L1 完全一致時は
+  不要な再検索を行わない）。`lookup_prefix` で算出したチャンクキー列は `restore_from_tier` へ
+  引き継ぎ、復元時の再ハッシュを省略する。L3 から多数の KV ページを読むときは、
   4 KiB にそろえた各ページがステージング領域と L2 の容量に収まる単位で読み出す。
 - rolling capture は GDN、PLE、QSA の部分ブロック（`partial`）とカウンタを
   ページ境界で GPU 上に退避する。通常の decode と prefill のインライン capture は
@@ -332,13 +334,15 @@ drafter ring の保存先は `PrefixCacheConfig::spec_ring_bytes` で指定す�
 
 - `PagedKVPool` の Layer-Major 配置（`k_pool` / `v_pool`、FP8 時は `k_scale_pool` / `v_scale_pool` を含む）と、1 論理ページ単位の連続バイト列（Page-First）を相互変換する HIP カーネル `cold_page_transfer_kernel<kPack>` を提供する。
 - `BF16`・`FP8_E4M3`・`ROTG4` の量子化本体を転送する。FP16 Sink スロットを持つページの転送は拒否する。RotG4 の L2/L3 連携には `:s0` を指定する。16 バイト境界に整列したデータは `uint4` で転送する。
-- `pack_pages_device` / `unpack_pages_device` / `pack_pages_to_host` / `unpack_pages_from_host` を提供し、内部ステージング領域は `shutdown()` で明示解放する。
+- `pack_pages_device` / `unpack_pages_device` / `pack_pages_to_host` / `unpack_pages_from_host` および 2 スロット非同期転送用の `pack_pages_to_host_async` / `unpack_pages_from_host_async` を提供し、内部のデバイス・ページ ID ステージング領域（2 スロット）は `shutdown()` で明示解放する。
 
 ### `KvTierAdapter` と `PrefixCache` 統合
 
 実装は `include/shelf/runtime/kv_tier_adapter.h`・`src/shelf/runtime/kv_tier_adapter.cpp`・`src/shelf/runtime/prefix_cache.cpp`。
 
-- `KvTierAdapter` は `kv_tier_handle*`（L1/L2/L3 + 連鎖 SHA-256 Radix 索引、L3 は `O_DIRECT` + `io_uring`）とホスト側ステージング（`io_mutex_` で排他制御）のみを所有し、VRAM を保持しない。`PrefixCacheConfig::shared_kv_tier` として渡すことで、`ComputeSession` 破棄後も複数セッション間で L2/L3 ストアを共有できる。
+- `KvTierAdapter` は `kv_tier_handle*`（L1/L2/L3 + 連鎖 SHA-256 Radix 索引、L3 は `O_DIRECT` + `io_uring`）と再利用可能なホスト側ステージング（2 スロットの pinned host 転送バッファ最大 32 MiB/スロットおよび状態バッファ、`io_mutex_` で排他制御）を所有し、VRAM を保持しない。オフロードおよび復元では 2 スロットの pinned バッファと `ColdPageCodec` の非同期 API により L2/L3 読み書きと GPU H2D/D2H・パック／アンパックをパイプライン化する。オフロード時は L2 SLRU Protected 昇格済みページと L3 既存ページへの重複書き込みを抑止し（未昇格の L2 Probation ページのみ 2 回目のタッチで Protected 昇格）、復元時は未読チャンクと状態ブロブを RAII ピンガードで保護して分割読込中の自己追い出しを防止する。`PrefixCacheConfig::shared_kv_tier` として渡すことで、`ComputeSession` 破棄後も複数セッション間で L2/L3 ストアを共有できる。
+- `lookup_prefix` は先頭チャンクの即時プローブでミス時の全チャンク再ハッシュを避け、256 チャンク単位の段階照合と単一チャンク単位の状態バックトラックで一致長とチャンクキー列を返す。
+- MTP サービング（`ServeController`）で `kv-tier` が有効な場合、ドラフタ用 `MtpSnapshotCache` の保持上限をホスト RAM 上限（1 GiB、32〜256 枠）まで拡張し、L1 から追い出されて L2/L3 に退避したチェックポイントでもドラフタ KV リングを復元して投機デコードを継続できるようにする。
 - 共有 tier のページと checkpoint は、テナント、共有名前空間、KV の形状、状態サイズ、RoPE とループの設定、モデルおよびアダプターのファイル識別情報で区別する。識別にはファイルのパス、デバイス番号、inode、サイズ、変更時刻（ctime）を使うため、同じ場所で重みを置き換えた場合も新しい名前空間を使う。
 - テナント分離（`KvTierTenantScope {tenant_id, shared_namespace}`）、プール形状と状態サイズから算出するレイアウト識別 `state_tag`（`compute_kv_tier_state_tag`）、`SpecRing` メタデータ（`ring_length` / `ring_next_position`）を含む `StateBlob` ヘッダ直列化、および RAII ガードによるリース即時解放を備える。
 - `PrefixCacheConfig` の `kv_tier_dir` / `kv_tier_l2_bytes` / `kv_tier_l3_bytes`（CLI: `--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib`、既定無効）または `shared_kv_tier` が有効なとき、checkpoint 保存時に `offload_checkpoint` で L2/L3 へ退避し（失敗時はホットキャッシュを阻害しない fail-open）、ホットキャッシュミス時は `lookup_prefix` → `restore_from_tier` で KV ページとハイブリッド状態（GDN / DFlash2 ring 等）を VRAM へ復元する。

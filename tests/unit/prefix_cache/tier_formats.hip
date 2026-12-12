@@ -66,6 +66,37 @@ void test_tier_formats(Env& env) {
               verify_state(*env.gdn, restored->slot, 31, env.stream),
               "packed reader restores legacy KV and GDN state byte-for-byte");
         free_seq(restored, env.stream);
+
+        const uint64_t l1_lookups_before = config.shared_kv_tier->lookup_prefix_calls();
+        const auto hot_hit = packed_cache->lookup(packed);
+        check(hot_hit.hit() && hot_hit.state_position == 8 &&
+              config.shared_kv_tier->lookup_prefix_calls() == l1_lookups_before,
+              "full L1 hit skips redundant kv-tier lookup_prefix");
+
+        check(packed_cache->evict_all_hot(env.stream).ok(), "evict hot packed entry");
+        std::vector<uint32_t> packed_ext = packed;
+        packed_ext.insert(packed_ext.end(), 8u, 999u);
+        const uint64_t tier_lookups_before = config.shared_kv_tier->lookup_prefix_calls();
+        const auto tier_hit = packed_cache->lookup(packed_ext, static_cast<uint32_t>(packed_ext.size() - 1u));
+        check(tier_hit.hit() && tier_hit.state_position == 8 &&
+              config.shared_kv_tier->lookup_prefix_calls() == tier_lookups_before + 1u,
+              "packed tier hit performs single lookup_prefix without legacy rescan");
+
+        const uint64_t allocs_before = config.shared_kv_tier->pinned_buffer_allocations();
+        for (int r = 0; r < 2; ++r) {
+            const auto repeat_hit = (r == 0)
+                ? tier_hit
+                : packed_cache->lookup(packed_ext, static_cast<uint32_t>(packed_ext.size() - 1u));
+            auto dst = make_seq(env, *env.kv_bf16);
+            check(repeat_hit.hit() && dst &&
+                  packed_cache->restore(repeat_hit.entry_id, *dst, env.stream).ok() &&
+                  verify_kv(*env.kv_bf16, *dst, 31, env.stream),
+                  "repeated tier restore succeeds with pinned staging reuse");
+            free_seq(dst, env.stream);
+        }
+        check(config.shared_kv_tier->pinned_buffer_allocations() == allocs_before &&
+              allocs_before >= 1u,
+              "pinned transfer buffer is reused across restores without reallocation");
     }
     free_seq(seq, env.stream);
 }

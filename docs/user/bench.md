@@ -397,21 +397,24 @@ Qwen の PLE テーブルを別の場所から読むには `--ple-dir` または
 
 RotG4 を使用する場合は `kv-tier` の契約に従い `:s0`（既定 `rotg4:k4v4:s0`）を指定する。
 
+<!-- cli:bench-kv-tier -->
 | option | 説明 |
 | --- | --- |
 | `--model-dir PATH` | model directory (required) |
-| `--prompt-corpus PATH` | whitespace-separated int32 token IDs; length >= `max(contexts)` with a suffix corpus, otherwise >= `max(contexts) + suffix_tokens` (required) |
-| `--suffix-corpus PATH` | optional suffix token IDs (default: slice immediately after each context prefix) |
+| `--prompt-corpus PATH` | whitespace-separated int32 token IDs (required) |
+| `--suffix-corpus PATH` | optional suffix token IDs (default: slice after prefix) |
 | `--out PATH` | output JSON file path (required) |
-| `--contexts CSV` | comma-separated prefix lengths in tokens, multiples of 16 (default: `16384,131072`) |
-| `--suffix-tokens N` | suffix token count appended after cached prefix (default: `128`) |
-| `--max-new N` | generated tokens per tier measurement (default: `16`) |
-| `--kv-cache-dtype SPEC` | `bf16` \| `fp8` \| `rotg4[:FORMAT]` (default: `rotg4:k4v4:s0`; RotG4 requires `:s0`) |
-| `--l1-checkpoints N` | L1 prefix cache checkpoint count (default: `4`) |
-| `--l2-mib N` | `kv-tier` L2 host RAM capacity in MiB (default: `2048`) |
-| `--l3-mib N` | `kv-tier` L3 NVMe SSD capacity in MiB (default: `8192`) |
-| `--l3-dir PATH` | 実行ごとの一時ディレクトリを作成・清掃する親ディレクトリ (default: `/tmp/shelf_kv_tier_bench`) |
-| `--device ID` | GPU device index (default: `0`) |
+| `--contexts CSV` | comma-separated prefix lengths (default: 16384,131072) |
+| `--suffix-tokens N` | suffix token count per context (default: 128) |
+| `--max-new N` | decode tokens per measurement (default: 16) |
+| `--kv-cache-dtype SPEC` | bf16 \| fp8 \| rotg4[:FORMAT] (default: rotg4:k4v4:s0; kv-tier requires :s0 for RotG4) |
+| `--l1-checkpoints N` | L1 prefix cache checkpoints (default: 4) |
+| `--l2-mib N` | kv-tier L2 host RAM capacity in MiB (default: 2048) |
+| `--l3-mib N` | kv-tier L3 NVMe SSD capacity in MiB (default: 8192) |
+| `--l3-dir PATH` | temporary L3 directory (default: /tmp/shelf_kv_tier_bench) |
+| `--device ID` | GPU device index (default: 0) |
+| `-h, --help` | show this help |
+<!-- /cli:bench-kv-tier -->
 
 ```bash
 ./build/shelf-bench kv-tier \
@@ -427,26 +430,33 @@ RotG4 を使用する場合は `kv-tier` の契約に従い `:s0`（既定 `rotg
 
 既定の `--sessions 12 --turns 8 --max-conc 4` では 3 グループ（foreground / warm / background）の 24-wave 3 階層バーストスケジュールを使用する。その他の値でも任意のセッション数・ターン数・同時実行数で動作する一般化バーストスケジュールを用いる。
 
+<!-- cli:bench-multi-turn -->
 | option | 説明 |
 | --- | --- |
 | `--model-dir PATH` | model directory (required) |
 | `--prompt-corpus PATH` | whitespace-separated int32 token IDs (required) |
-| `--suffix-corpus PATH` | optional per-turn user prompt token IDs (default: deterministic slice from `--prompt-corpus`) |
+| `--suffix-corpus PATH` | optional per-turn prompt token IDs |
 | `--out PATH` | output JSON file path (required) |
-| `--mode MODE` | `all` \| `cache_off` \| `l1_only` \| `l1_l2_ram` \| `l1_l2_l3_ssd` (default: `all`) |
-| `--sessions N` | total session count (default: `12`) |
-| `--turns N` | turns per session (default: `8`) |
-| `--prefix-tokens N` | initial prefix tokens per session, multiple of 16 >= 32 (default: `16384`) |
-| `--turn-prompt-tokens N` | appended user prompt tokens per turn > 0 (default: `128`) |
-| `--turn-gen-tokens N` | generated tokens per turn (default: `128`) |
-| `--max-conc N` | concurrent sessions per wave (default: `4`) |
-| `--l1-checkpoints N` | L1 prefix cache checkpoints (default: `4`) |
-| `--l2-mib N` | `kv-tier` L2 host RAM capacity in MiB (default: `2048`) |
-| `--l3-mib N` | `kv-tier` L3 NVMe SSD capacity in MiB (default: `8192`) |
-| `--kv-cache-dtype SPEC` | `bf16` \| `fp8` \| `rotg4[:FORMAT]` (default: `rotg4:k4v4:s0`; tier modes require `:s0`) |
-| `--prefix-cache-policy MODE` | `geometric` \| `keep-all` \| `tip-only` (default: `geometric`) |
-| `--l3-dir PATH` | 実行ごとの一時ディレクトリを作成・清掃する親ディレクトリ (default: `/tmp/shelf_multi_turn_bench`) |
-| `--device ID` | GPU device index (default: `0`) |
+| `--mode MODE` | all \| cache_off \| l1_only \| l1_l2_ram \| l1_l2_l3_ssd (default: all) |
+| `--sessions N` | total concurrent-pool sessions (default: 12) |
+| `--turns N` | turns per session (default: 8) |
+| `--prefix-tokens N` | initial prefix length per session (default: 16384) |
+| `--turn-prompt-tokens N` | appended user tokens per turn > 0 (default: 128) |
+| `--turn-gen-tokens N` | generated tokens per turn (default: 128) |
+| `--max-conc N` | concurrent sessions per wave (default: 4) |
+| `--l1-checkpoints N` | L1 prefix cache checkpoints (default: 4) |
+| `--l2-mib N` | kv-tier L2 host RAM capacity in MiB (default: 2048) |
+| `--l3-mib N` | kv-tier L3 NVMe SSD capacity in MiB (default: 8192) |
+| `--kv-cache-dtype SPEC` | bf16 \| fp8 \| rotg4[:FORMAT] (default: rotg4:k4v4:s0; kv-tier modes require :s0 for RotG4) |
+| `--prefix-cache-policy MODE` | geometric \| keep-all \| tip-only (default: geometric) |
+| `--l3-dir PATH` | temporary L3 directory (default: /tmp/shelf_multi_turn_bench) |
+| `--mtp` | enable MTP speculative decoding (default: off) |
+| `--mtp-drafts N` | MTP draft tokens per round 1..16 (implies --mtp; default: model default) |
+| `--device ID` | GPU device index (default: 0) |
+| `-h, --help` | show this help |
+<!-- /cli:bench-multi-turn -->
+
+`--mtp`（または `--mtp-drafts N`）を指定すると、`ServeController` 経由で MTP 投機デコード（既定はモデル既定の `K`、Qwen4 1 層 MTP は `K=2`）と L1/L2/L3 KV キャッシュ復元を併用して計測する。出力 JSON（`schema_version: 1`）には後方互換でトップレベルに `mtp_enabled`・`mtp_drafts`、各モードに `mtp_mean_accept`・`mtp_accept_rate`・`mtp_stats` を記録する。
 
 ```bash
 ./build/shelf-bench multi-turn \

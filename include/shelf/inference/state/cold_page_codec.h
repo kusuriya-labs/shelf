@@ -54,8 +54,33 @@ class ColdPageCodec {
         std::size_t src_bytes,
         hipStream_t stream);
 
+    Status pack_pages_to_host_async(
+        const PagedKVPool& pool,
+        std::span<const PageId> page_ids,
+        void* dst_host_packed,
+        std::size_t dst_bytes,
+        hipStream_t stream);
+
+    Status unpack_pages_from_host_async(
+        PagedKVPool& pool,
+        std::span<const PageId> page_ids,
+        const void* src_host_packed,
+        std::size_t src_bytes,
+        hipStream_t stream);
+
  private:
-    Status ensure_staging(std::size_t required_bytes);
+    static constexpr uint32_t kStagingSlots = 2u;
+
+    Status ensure_staging(uint32_t slot, std::size_t required_bytes);
+
+    Status launch_transfer_slot(
+        uint32_t slot,
+        const PagedKVPool& pool,
+        std::span<const PageId> page_ids,
+        void* packed_device,
+        bool pack,
+        hipStream_t stream,
+        bool record_event = true);
 
     Status launch_transfer(
         const PagedKVPool& pool,
@@ -65,11 +90,13 @@ class ColdPageCodec {
         hipStream_t stream);
 
     uint32_t max_batch_pages_ = 0u;
-    hipEvent_t ids_consumed_ = nullptr;
-    PageId* d_page_ids_ = nullptr;
-    PageId* h_page_ids_ = nullptr;
-    void* d_staging_ = nullptr;
-    std::size_t d_staging_bytes_ = 0u;
+    uint32_t slot_cursor_ = 0u;
+    hipEvent_t ids_consumed_[kStagingSlots]{};
+    bool ids_recorded_[kStagingSlots]{};
+    PageId* d_page_ids_[kStagingSlots]{};
+    PageId* h_page_ids_[kStagingSlots]{};
+    void* d_staging_[kStagingSlots]{};
+    std::size_t d_staging_bytes_[kStagingSlots]{};
 };
 
 }

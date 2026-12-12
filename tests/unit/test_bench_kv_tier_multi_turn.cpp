@@ -225,8 +225,39 @@ void test_multi_turn_cli_and_schedule() {
               opts.l1_checkpoints == 4 && opts.l2_mib == 2048u &&
               opts.l3_mib == 8192u && opts.kv_cache_dtype == "rotg4:k4v4:s0" &&
               opts.prefix_cache_policy_name == "geometric" &&
-              opts.prefix_cache_policy == shelf::inference::prefix::PrefixCachePolicy::Geometric,
+              opts.prefix_cache_policy == shelf::inference::prefix::PrefixCachePolicy::Geometric &&
+              !opts.mtp && opts.mtp_drafts == 0u,
           "multi-turn defaults");
+
+    check(parse_multi_turn_vec({
+              "multi-turn", "--model-dir", "/m", "--prompt-corpus", "/p", "--out", "/o",
+              "--mtp",
+          }, opts, help, err) && opts.mtp && opts.mtp_drafts == 0u,
+          "multi-turn --mtp enables MTP with model default drafts");
+
+    check(parse_multi_turn_vec({
+              "multi-turn", "--model-dir", "/m", "--prompt-corpus", "/p", "--out", "/o",
+              "--mtp", "--mtp-drafts", "2",
+          }, opts, help, err) && opts.mtp && opts.mtp_drafts == 2u,
+          "multi-turn --mtp --mtp-drafts 2");
+
+    check(parse_multi_turn_vec({
+              "multi-turn", "--model-dir", "/m", "--prompt-corpus", "/p", "--out", "/o",
+              "--mtp-drafts", "3",
+          }, opts, help, err) && opts.mtp && opts.mtp_drafts == 3u,
+          "multi-turn --mtp-drafts implies --mtp");
+
+    check(!parse_multi_turn_vec({
+              "multi-turn", "--model-dir", "/m", "--prompt-corpus", "/p", "--out", "/o",
+              "--mtp-drafts", "0",
+          }, opts, help, err),
+          "multi-turn rejects --mtp-drafts 0");
+
+    check(!parse_multi_turn_vec({
+              "multi-turn", "--model-dir", "/m", "--prompt-corpus", "/p", "--out", "/o",
+              "--mtp-drafts", "17",
+          }, opts, help, err),
+          "multi-turn rejects --mtp-drafts > 16");
 
     // Non-tier modes allow sink_tokens=16 rotg4:k4v4
     check(parse_multi_turn_vec({
@@ -423,7 +454,9 @@ void test_json_serialization() {
     mrep.modes.push_back(m);
 
     const json mj = json::parse(serialize_multi_turn_report_json(mrep));
-    check(mj["schema_version"] == 1 && mj["benchmark"] == "multi-turn", "multi-turn header");
+    check(mj["schema_version"] == 1 && mj["benchmark"] == "multi-turn" &&
+              mj["mtp_enabled"] == false && mj["mtp_drafts"] == 0,
+          "multi-turn header");
     check(mj["prefix_cache_policy"] == "geometric" &&
               mj["workload"]["kv_page_bytes"] == 87040 &&
               std::fabs(mj["workload"]["overflow_ratio"].get<double>() - 3.0) < 1e-6,
@@ -433,8 +466,28 @@ void test_json_serialization() {
               mj["modes"][0]["counts"]["l1"] == 28 &&
               mj["modes"][0]["counts"]["l3"] == 32 &&
               mj["modes"][0]["prefix_stats"]["tier_restores"] == 56 &&
-              mj["modes"][0]["kv_tier_stats"]["l3_hits"] == 452,
+              mj["modes"][0]["kv_tier_stats"]["l3_hits"] == 452 &&
+              std::fabs(mj["modes"][0]["mtp_mean_accept"].get<double>()) < 1e-9,
           "multi-turn mode fields");
+
+    mrep.mtp_enabled = true;
+    mrep.mtp_drafts = 2u;
+    mrep.modes[0].mtp_rounds = 1500u;
+    mrep.modes[0].mtp_lane_rounds = 5600u;
+    mrep.modes[0].mtp_proposed_drafts = 11200u;
+    mrep.modes[0].mtp_accepted_drafts = 6608u;
+    mrep.modes[0].mtp_accept_rate = 0.59;
+    mrep.modes[0].mtp_mean_accept = 1.18;
+    const json mj_mtp = json::parse(serialize_multi_turn_report_json(mrep));
+    check(mj_mtp["schema_version"] == 1 && mj_mtp["mtp_enabled"] == true &&
+              mj_mtp["mtp_drafts"] == 2 &&
+              std::fabs(mj_mtp["modes"][0]["mtp_mean_accept"].get<double>() - 1.18) < 1e-6 &&
+              std::fabs(mj_mtp["modes"][0]["mtp_accept_rate"].get<double>() - 0.59) < 1e-6 &&
+              mj_mtp["modes"][0]["mtp_stats"]["rounds"] == 1500 &&
+              mj_mtp["modes"][0]["mtp_stats"]["lane_rounds"] == 5600 &&
+              mj_mtp["modes"][0]["mtp_stats"]["proposed_drafts"] == 11200 &&
+              mj_mtp["modes"][0]["mtp_stats"]["accepted_drafts"] == 6608,
+          "multi-turn mtp json fields");
 }
 
 }  // namespace

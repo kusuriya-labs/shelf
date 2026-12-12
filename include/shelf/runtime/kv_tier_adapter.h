@@ -6,12 +6,14 @@
 #include <hip/hip_runtime.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 struct kv_tier_handle;
@@ -120,7 +122,8 @@ class KvTierAdapter {
         KvTierTenantScope scope,
         std::span<const uint32_t> tokens,
         uint64_t state_tag,
-        uint32_t max_position = 0xFFFFFFFFu) const;
+        uint32_t max_position = 0xFFFFFFFFu,
+        std::vector<std::array<uint8_t, 32>>* out_matched_keys = nullptr) const;
 
     Status put_pages_raw(
         KvTierTenantScope scope,
@@ -182,21 +185,81 @@ class KvTierAdapter {
         uint32_t& out_ring_next_position,
         hipStream_t stream,
         KvTierStateFormat format = KvTierStateFormat::Fp32,
-        uint8_t* deepest_tier = nullptr);
+        uint8_t* deepest_tier = nullptr,
+        std::span<const std::array<uint8_t, 32>> precomputed_keys = {});
 
     Result<std::size_t> drain_l2_to_l3();
 
     Result<KvTierStats> stats() const;
 
+    uint64_t lookup_prefix_calls() const noexcept {
+        return lookup_prefix_calls_.load(std::memory_order_relaxed);
+    }
+
+    uint64_t pinned_buffer_allocations() const noexcept {
+        return pinned_buffer_allocations_.load(std::memory_order_relaxed);
+    }
+
+    std::size_t pinned_buffer_slot_bytes() const noexcept {
+        return pinned_slot_bytes_;
+    }
+
  private:
+    static constexpr uint32_t kPinnedSlots = 2u;
+
     KvTierAdapter() = default;
+
+    Status ensure_state_staging_locked(std::size_t required_bytes);
+    Status ensure_pinned_ring_locked(std::size_t required_bytes);
+    Status sync_pinned_ring_locked() noexcept;
+    Status release_pinned_ring_locked() noexcept;
+    Status put_pages_with_keys(
+        KvTierTenantScope scope,
+        std::span<const std::array<uint8_t, 32>> keys,
+        const void* packed_pages,
+        std::size_t page_bytes);
+    Status get_pages_with_keys(
+        KvTierTenantScope scope,
+        std::span<const std::array<uint8_t, 32>> keys,
+        void* out_packed_pages,
+        std::size_t page_bytes,
+        uint8_t* deepest_tier);
+    Status put_state_with_key_locked(
+        KvTierTenantScope scope,
+        const std::array<uint8_t, 32>& prefix_key,
+        uint64_t state_tag,
+        std::span<const std::byte> state_bytes,
+        uint32_t ring_length,
+        uint32_t ring_next_position,
+        KvTierStateFormat format);
+    Status get_state_with_key_locked(
+        KvTierTenantScope scope,
+        const std::array<uint8_t, 32>& prefix_key,
+        uint64_t state_tag,
+        std::span<std::byte> out_state_bytes,
+        uint32_t& out_ring_length,
+        uint32_t& out_ring_next_position,
+        KvTierStateFormat format,
+        uint8_t* deepest_tier);
 
     KvTierAdapterConfig config_;
     uint32_t page_tokens_ = 16u;
-    [[maybe_unused]] kv_tier_handle* handle_ = nullptr;  // SHELF_ENABLE_KV_TIER=OFF では未使用
+    [[maybe_unused]] kv_tier_handle* handle_ = nullptr;
     mutable std::mutex io_mutex_;
-    std::vector<uint8_t> page_staging_;
-    std::vector<uint8_t> state_staging_;
+    [[maybe_unused]] uint8_t* state_staging_ = nullptr;
+    [[maybe_unused]] std::size_t state_staging_cap_ = 0u;
+    [[maybe_unused]] void* pinned_host_[kPinnedSlots]{};
+    [[maybe_unused]] hipEvent_t pinned_events_[kPinnedSlots]{};
+    [[maybe_unused]] bool pinned_event_recorded_[kPinnedSlots]{};
+    [[maybe_unused]] std::size_t pinned_slot_bytes_ = 0u;
+    [[maybe_unused]] int pinned_device_ = -1;
+    [[maybe_unused]] std::vector<uint8_t*> batch_ptrs_;
+    [[maybe_unused]] std::vector<std::size_t> batch_caps_;
+    [[maybe_unused]] std::vector<std::size_t> batch_lens_;
+    [[maybe_unused]] std::vector<uint8_t> batch_tiers_;
+    [[maybe_unused]] std::unordered_set<uint64_t> l2_promoted_keys_;
+    mutable std::atomic<uint64_t> lookup_prefix_calls_{0u};
+    std::atomic<uint64_t> pinned_buffer_allocations_{0u};
 };
 
 }

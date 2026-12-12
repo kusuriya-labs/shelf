@@ -33,6 +33,8 @@ def sources(build_dir: Path) -> list[Source]:
         Source("bench-pp", REPO_ROOT / "docs/user/bench.md", (bench, "pp", "--help"), False),
         Source("bench-tg", REPO_ROOT / "docs/user/bench.md", (bench, "tg", "--help"), False),
         Source("bench-suite", REPO_ROOT / "docs/user/bench.md", (bench, "suite", "--help"), False),
+        Source("bench-kv-tier", REPO_ROOT / "docs/user/bench.md", (bench, "kv-tier", "--help"), False),
+        Source("bench-multi-turn", REPO_ROOT / "docs/user/bench.md", (bench, "multi-turn", "--help"), False),
     ]
 
 

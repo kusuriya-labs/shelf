@@ -58,12 +58,21 @@ int unmaps = 0, releases = 0, frees = 0;
 void* memset_destination;
 size_t memset_bytes;
 std::vector<std::function<void()>> queue;
-std::vector<std::function<void()>> recorded;
+std::map<hipEvent_t, std::size_t> event_marks;
+uintptr_t next_event_id = 1u;
 const void* pack_kernel = nullptr;
 
+void flush_queue_prefix(std::size_t count) {
+    const std::size_t n = std::min(count, queue.size());
+    for (std::size_t i = 0u; i < n; ++i) queue[i]();
+    queue.erase(queue.begin(), queue.begin() + static_cast<std::ptrdiff_t>(n));
+    for (auto& [ev, mark] : event_marks) {
+        mark = mark > n ? mark - n : 0u;
+    }
+}
+
 void flush_queue() {
-    for (auto& operation : queue) operation();
-    queue.clear();
+    flush_queue_prefix(queue.size());
 }
 
 void test_arena() {
@@ -496,20 +505,26 @@ hipError_t hipMemAddressFree(void* ptr, size_t) {
     return free_failures-- > 0 ? hipErrorUnknown : hipFree(ptr);
 }
 hipError_t hipEventCreateWithFlags(hipEvent_t* event, unsigned) {
-    *event = reinterpret_cast<hipEvent_t>(1);
+    *event = reinterpret_cast<hipEvent_t>(next_event_id++);
+    event_marks[*event] = 0u;
     return hipSuccess;
 }
-hipError_t hipEventRecord(hipEvent_t, hipStream_t) {
-    require(recorded.empty(), "previous event completed");
-    recorded.swap(queue);
+hipError_t hipEventRecord(hipEvent_t event, hipStream_t) {
+    require(event_marks.contains(event), "record known event");
+    require(event_marks[event] == 0u, "previous event completed");
+    event_marks[event] = queue.size();
     return hipSuccess;
 }
-hipError_t hipEventSynchronize(hipEvent_t) {
-    for (auto& operation : recorded) operation();
-    recorded.clear();
+hipError_t hipEventSynchronize(hipEvent_t event) {
+    require(event_marks.contains(event), "sync known event");
+    flush_queue_prefix(event_marks[event]);
+    event_marks[event] = 0u;
     return hipSuccess;
 }
-hipError_t hipEventDestroy(hipEvent_t) { return hipSuccess; }
+hipError_t hipEventDestroy(hipEvent_t event) {
+    event_marks.erase(event);
+    return hipSuccess;
+}
 hipError_t __hipPushCallConfiguration(dim3, dim3, size_t, hipStream_t) { return hipSuccess; }
 hipError_t __hipPopCallConfiguration(dim3* grid, dim3* block, size_t* shared, hipStream_t* stream) {
     *grid = dim3(1);

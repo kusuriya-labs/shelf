@@ -177,6 +177,7 @@ struct MtpRequest {
     uint32_t max_new_tokens = 0u;
     uint32_t generated = 0u;
     uint32_t restored_tokens = 0u;
+    uint8_t restore_tier = 0u;
     std::size_t prompt_tokens = 0u;
     std::vector<int32_t> generated_ids;
     std::vector<int32_t> input_tokens;
@@ -204,6 +205,7 @@ struct MtpPendingPrefill {
     uint32_t drafter_slot = 0u;
     uint32_t max_new_tokens = 0u;
     uint32_t restored_tokens = 0u;
+    uint8_t restore_tier = 0u;
     uint32_t processed_tokens = 0u;
     std::vector<int32_t> input_tokens;
     MtpRequestTiming timing;
@@ -275,7 +277,8 @@ struct MtpSnapshotSaveContext {
     bool should_save(uint32_t position) const {
         if (page_tokens == 0u || position == 0u || position % page_tokens != 0u ||
             position > input_ids->size() || drafter->ring_pages == 0u) return false;
-        return last_save_position == 0u || position == input_ids->size() ||
+        return (save_interval != 0u && last_save_position == 0u) ||
+               position == input_ids->size() ||
                position == tail_position || position == junction_position ||
                (save_interval != 0u && position >= last_save_position &&
                 position - last_save_position >= save_interval);
@@ -340,11 +343,21 @@ struct ServeController::Impl {
     }
 
     void store_snapshot(shelf::runtime::mtp::MtpDraftSnapshot&& snapshot) {
-        const uint32_t limit = state.prefix_cache_.has_value()
+        uint32_t limit = state.prefix_cache_.has_value()
             ? state.prefix_cache_->checkpoints()
             : (state.config_.prefix_cache_checkpoints != 0u
                    ? state.config_.prefix_cache_checkpoints
                    : shelf::inference::prefix::kAutoCheckpointsMinTarget);
+        if (state.prefix_cache_.has_value() && state.prefix_cache_->kv_tier_active()) {
+            std::size_t snap_bytes = snapshot.hidden.size();
+            for (const auto& r : snapshot.ring_k) snap_bytes += r.size();
+            for (const auto& r : snapshot.ring_v) snap_bytes += r.size();
+            constexpr std::size_t kTierSnapshotHostBudget = 1024ull * 1024ull * 1024ull;
+            const uint32_t budget_cap = snap_bytes > 0u
+                ? static_cast<uint32_t>(std::min<std::size_t>(256u, kTierSnapshotHostBudget / snap_bytes))
+                : 256u;
+            limit = std::max(limit, std::max<uint32_t>(32u, budget_cap));
+        }
         mtp.snapshots.store(std::move(snapshot), limit);
     }
 
@@ -401,6 +414,7 @@ struct ServeController::Impl {
             done.finish_reason = finish_reason_name(request.finish_reason);
             done.prompt_tokens = request.input_tokens_size;
             done.restored_tokens = request.restored_tokens;
+            done.restore_tier = request.restore_tier;
             done.dflash_stats = *request.dflash_stats;
             done.prefill_tokens = request.input_tokens_size - request.restored_tokens;
             done.cache_checkpoint_tokens = 0;
@@ -606,6 +620,7 @@ struct ServeController::Impl {
         done.finish_reason = reason;
         done.prompt_tokens = request.prompt_tokens;
         done.restored_tokens = request.restored_tokens;
+        done.restore_tier = request.restore_tier;
         done.prefill_tokens = request.prompt_tokens - request.restored_tokens;
         done.cache_checkpoint_tokens = 0;
         push_event(events, std::move(done));
@@ -1178,6 +1193,7 @@ struct ServeController::Impl {
             admitted->pending_token = pending_token;
             admitted->max_new_tokens = req.max_new_tokens;
             admitted->restored_tokens = req.restored_tokens;
+            admitted->restore_tier = req.restore_tier;
             admitted->prompt_tokens = req.input_tokens.size();
             admitted->input_tokens = std::move(req.input_tokens);
             admitted->generated = 1u;
@@ -1551,6 +1567,7 @@ struct ServeController::Impl {
             }
         }
         uint32_t restored_tokens = 0u;
+        uint8_t restore_tier = 0u;
         uint32_t junction_position = 0u;
         shelf::runtime::mtp::MtpDraftSnapshot restored_snapshot;
         bool has_snapshot = false;
@@ -1571,8 +1588,9 @@ struct ServeController::Impl {
                 const uint64_t key =
                     shelf::runtime::mtp::mtp_prefix_key(prefix, hit.state_position);
                 if (const auto* snapshot = mtp.snapshots.lookup(key)) {
+                    uint8_t tier_source = 0u;
                     const shelf::Status restored =
-                        cache->restore(hit.entry_id, *sequence, state.stream());
+                        cache->restore(hit.entry_id, *sequence, state.stream(), nullptr, &tier_source);
                     if (restored.ok()) {
                         const std::span<const int32_t> restored_prefix(
                             request.input_ids.data(), hit.state_position);
@@ -1603,6 +1621,7 @@ struct ServeController::Impl {
                         restored_snapshot = *snapshot;
                         has_snapshot = true;
                         restored_tokens = hit.state_position;
+                        restore_tier = tier_source;
                     } else {
                         outcome.code = "internal";
                         outcome.message = "prefix restore failed: " + restored.message();
@@ -1664,6 +1683,7 @@ struct ServeController::Impl {
             pending->drafter_slot = slot;
             pending->max_new_tokens = request.max_new_tokens;
             pending->restored_tokens = restored_tokens;
+            pending->restore_tier = restore_tier;
             pending->processed_tokens = restored_tokens;
             pending->input_tokens = request.input_ids;
             pending->timing = timing;
@@ -1748,6 +1768,7 @@ struct ServeController::Impl {
         admitted->pending_token = prefill.value().pending_token;
         admitted->max_new_tokens = request.max_new_tokens;
         admitted->restored_tokens = restored_tokens;
+        admitted->restore_tier = restore_tier;
         admitted->prompt_tokens = request.input_ids.size();
         admitted->input_tokens = request.input_ids;
         admitted->generated = 1u;

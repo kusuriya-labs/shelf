@@ -954,7 +954,7 @@ Result<PrefixCache> PrefixCache::create(
             if (!ns.ok()) return ns.status();
         }
         cache.config_.kv_tier_shared_namespace = ns.value();
-        auto codec_res = ::shelf::state::ColdPageCodec::create(64u);
+        auto codec_res = ::shelf::state::ColdPageCodec::create(256u);
         if (!codec_res.ok()) return codec_res.status();
         cache.cold_codec_ = codec_res.release();
         if (config.shared_kv_tier != nullptr) {
@@ -1074,19 +1074,25 @@ PrefixHit PrefixCache::lookup(const std::vector<uint32_t>& tokens,
             out.slot = it->second.reuse_slot;
         }
     }
-    if (kv_tier_ != nullptr && tokens.size() >= page_tokens_) {
+    const std::size_t max_aligned_tokens =
+        (std::min<std::size_t>(tokens.size(), max_position) / page_tokens_) * page_tokens_;
+    if (kv_tier_ != nullptr && max_aligned_tokens >= page_tokens_ &&
+        (!out.hit() || out.state_position < max_aligned_tokens)) {
         const KvTierTenantScope scope{
             config_.kv_tier_tenant_id, config_.kv_tier_shared_namespace};
+        std::vector<std::array<uint8_t, 32>> tier_keys;
         auto tier_res = kv_tier_->lookup_prefix(
-            scope, tokens, kv_tier_state_tag_, max_position);
+            scope, tokens, kv_tier_state_tag_, max_position, &tier_keys);
         bool exact = false;
-        if (state_->tier_format() == KvTierStateFormat::GdnInt8 && (!tier_res.ok() || !tier_res.value().has_state_hit ||
-            tier_res.value().matched_chunks < std::min<std::size_t>(max_position, tokens.size()) / page_tokens_)) {
+        if (state_->tier_format() == KvTierStateFormat::GdnInt8 &&
+            (!tier_res.ok() || !tier_res.value().has_state_hit)) {
+            std::vector<std::array<uint8_t, 32>> legacy_keys;
             auto legacy = kv_tier_->lookup_prefix({scope.tenant_id, exact_tier_namespace_},
-                                                  tokens, exact_tier_tag_, max_position);
-            if (legacy.ok() && legacy.value().has_state_hit && (!tier_res.ok() ||
-                !tier_res.value().has_state_hit || legacy.value().matched_chunks > tier_res.value().matched_chunks)) {
+                                                  tokens, exact_tier_tag_, max_position,
+                                                  &legacy_keys);
+            if (legacy.ok() && legacy.value().has_state_hit) {
                 tier_res = std::move(legacy);
+                tier_keys = std::move(legacy_keys);
                 exact = true;
             }
         }
@@ -1106,6 +1112,7 @@ PrefixHit PrefixCache::lookup(const std::vector<uint32_t>& tokens,
                 rec.entry_id = tier_id;
                 rec.exact = exact;
                 rec.tokens.assign(tokens.begin(), tokens.begin() + tier_pos);
+                rec.chunk_keys = std::move(tier_keys);
                 rec.matched_pages = static_cast<uint32_t>(th.matched_chunks);
                 rec.state_position = tier_pos;
                 tier_hits_.push_back(std::move(rec));
@@ -1632,7 +1639,7 @@ Status PrefixCache::restore_from_tier(
     if (st.ok()) st = kv_tier_->restore_checkpoint(
         scope, rec.tokens, rec.matched_pages, rec.exact ? exact_tier_tag_ : kv_tier_state_tag_, kv_pool,
         dst_pages, cold_codec_, bytes, ring_len, ring_next, stream,
-        rec.exact ? KvTierStateFormat::Fp32 : state_->tier_format(), source_tier);
+        rec.exact ? KvTierStateFormat::Fp32 : state_->tier_format(), source_tier, rec.chunk_keys);
     if (!st.ok()) {
         state_->release_checkpoint_slot(check_slot);
         (void)kv_pool.release_many(dst_pages);

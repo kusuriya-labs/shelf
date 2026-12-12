@@ -2,6 +2,7 @@
 
 #include <shelf/core/memory/arena.h>
 #include <shelf/engine/compute_session.h>
+#include <shelf/engine/serve.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/model_info.h>
@@ -28,6 +29,12 @@ using shelf::engine::ArenaBudgetMode;
 using shelf::engine::ComputeConfig;
 using shelf::engine::ComputeSession;
 using shelf::engine::RequestView;
+using shelf::engine::ServeConfig;
+using shelf::engine::ServeController;
+using shelf::engine::ServeEvent;
+using shelf::engine::ServePrefillHooks;
+using shelf::engine::ServeRequestSpec;
+using shelf::engine::ServeSpecStats;
 using shelf::runtime::KvTierAdapter;
 using shelf::runtime::KvTierAdapterConfig;
 using shelf::runtime::KvTierStats;
@@ -76,6 +83,7 @@ bool run_single_mode(const MultiTurnBenchOptions& opts,
                      std::size_t kv_page_bytes,
                      bool sync_io,
                      uint64_t& observed_per_session_state_bytes,
+                     uint32_t& resolved_mtp_drafts,
                      MultiTurnModeResult& out) {
     const bool use_prefix = (mode != "cache_off");
     const bool use_tier = (mode == "l1_l2_ram" || mode == "l1_l2_l3_ssd");
@@ -116,6 +124,8 @@ bool run_single_mode(const MultiTurnBenchOptions& opts,
     req.tensor_parallel = 1u;
     req.expert_parallel = 1u;
     req.pipeline_parallel = 1u;
+    req.mtp = opts.mtp;
+    req.mtp_drafts = opts.mtp_drafts;
     auto resolved_res = shelf::models::resolve_model_options(req);
     if (!resolved_res.ok()) {
         std::fprintf(stderr, "[multi-turn] resolve_model_options failed: %s\n",
@@ -145,6 +155,16 @@ bool run_single_mode(const MultiTurnBenchOptions& opts,
     cfg.prefix_cache_checkpoints = static_cast<uint32_t>(opts.l1_checkpoints);
     cfg.prefix_cache_policy = opts.prefix_cache_policy;
     cfg.prefix_cache_save_interval = 0u;
+    cfg.mtp = opts.mtp;
+    cfg.mtp_serve = opts.mtp;
+    if (opts.mtp) {
+        cfg.mtp_drafts = resolved.mtp_drafts;
+        resolved_mtp_drafts = cfg.mtp_drafts;
+        const uint32_t verify_rows = cfg.mtp_drafts + 1u;
+        const uint32_t batch_rows = std::max<uint32_t>(cfg.max_concurrent_requests * verify_rows, 1u);
+        if (cfg.max_num_batched_tokens < batch_rows) cfg.max_num_batched_tokens = batch_rows;
+        cfg.max_scheduled_output_rows = batch_rows;
+    }
     if (resolved.has_rope_profile) cfg.rope_profile = resolved.rope_profile;
 
     std::shared_ptr<KvTierAdapter> shared_tier;
@@ -193,7 +213,24 @@ bool run_single_mode(const MultiTurnBenchOptions& opts,
     }
     auto sess = sess_res.release();
 
-    // Observe per-session state bytes from live session geometry.
+    std::unique_ptr<ServeController> serve;
+    if (opts.mtp) {
+        ServeConfig scfg;
+        scfg.mtp_enabled = true;
+        scfg.mtp_drafts = cfg.mtp_drafts;
+        auto ctrl_res = ServeController::create(*sess, scfg);
+        if (!ctrl_res.ok()) {
+            std::fprintf(stderr, "[multi-turn] ServeController::create failed: %s\n",
+                         ctrl_res.status().message().c_str());
+            (void)sess->shutdown();
+            sess.reset();
+            if (shared_tier) (void)shared_tier->shutdown();
+            (void)arena.rewind(weight_mark, stream);
+            return false;
+        }
+        serve = ctrl_res.release();
+    }
+
     if (use_prefix && sess->prefix_cache_checkpoints() > 0u &&
         sess->prefix_cache_host_bytes() > 0u) {
         observed_per_session_state_bytes =
@@ -205,6 +242,7 @@ bool run_single_mode(const MultiTurnBenchOptions& opts,
     }
 
     auto cleanup_mode = [&]() -> bool {
+        serve.reset();
         const Status closed = sess->shutdown();
         sess.reset();
         const bool tier_closed = !shared_tier || shared_tier->shutdown().ok();
@@ -217,8 +255,55 @@ bool run_single_mode(const MultiTurnBenchOptions& opts,
         return closed.ok() && tier_closed;
     };
 
-    // Warmup batch (small 64-tok requests to warm HIP Graphs).
-    {
+    int64_t next_ext_id = 1;
+    if (serve) {
+        SamplingConfig sc{};
+        sc.temperature = 0.0f;
+        sc.seed = 1u;
+        ServePrefillHooks hooks{};
+        std::vector<ServeEvent> events;
+        for (int i = 0; i < opts.max_conc; ++i) {
+            ServeRequestSpec sreq;
+            sreq.request_id = next_ext_id++;
+            sreq.input_ids.assign(64u, 500 + i);
+            sreq.max_new_tokens = 16u;
+            sreq.sampling = sc;
+            sreq.ignore_eos = true;
+            events.clear();
+            auto ar = serve->admit(sreq, hooks, events);
+            if (!ar.ok() || !ar.value().accepted) {
+                std::fprintf(stderr, "[multi-turn] MTP warmup admit failed: %s\n",
+                             !ar.ok() ? ar.status().message().c_str()
+                                      : ar.value().message.c_str());
+                (void)cleanup_mode();
+                return false;
+            }
+            for (const auto& ev : events) {
+                if (ev.kind == ServeEvent::Kind::Error) {
+                    std::fprintf(stderr, "[multi-turn] MTP warmup error: %s\n",
+                                 ev.message.c_str());
+                    (void)cleanup_mode();
+                    return false;
+                }
+            }
+        }
+        while (serve->busy()) {
+            events.clear();
+            serve->step(events);
+            for (const auto& ev : events) {
+                if (ev.kind == ServeEvent::Kind::Error) {
+                    std::fprintf(stderr, "[multi-turn] MTP warmup step error: %s\n",
+                                 ev.message.c_str());
+                    (void)cleanup_mode();
+                    return false;
+                }
+            }
+        }
+        if (use_prefix && !sess->evict_hot_prefix_cache().ok()) {
+            (void)cleanup_mode();
+            return false;
+        }
+    } else {
         SamplingConfig sc{};
         sc.temperature = 0.0f;
         sc.seed = 1u;
@@ -233,7 +318,10 @@ bool run_single_mode(const MultiTurnBenchOptions& opts,
                 (void)cleanup_mode();
                 return false;
             }
-            if (!sess->set_ignore_eos(r.value(), true).ok()) return false;
+            if (!sess->set_ignore_eos(r.value(), true).ok()) {
+                (void)cleanup_mode();
+                return false;
+            }
             wids.push_back(r.value());
         }
         while (sess->has_pending()) {
@@ -250,9 +338,15 @@ bool run_single_mode(const MultiTurnBenchOptions& opts,
             }
         }
         for (uint64_t id : wids) {
-            if (!sess->retire(id).ok()) return false;
+            if (!sess->retire(id).ok()) {
+                (void)cleanup_mode();
+                return false;
+            }
         }
-        if (use_prefix && !sess->evict_hot_prefix_cache().ok()) return false;
+        if (use_prefix && !sess->evict_hot_prefix_cache().ok()) {
+            (void)cleanup_mode();
+            return false;
+        }
     }
 
     std::vector<int> session_turn_count(static_cast<std::size_t>(opts.sessions), 0);
@@ -267,135 +361,297 @@ bool run_single_mode(const MultiTurnBenchOptions& opts,
     int hits_l3 = 0;
     int misses = 0;
 
+    const ServeSpecStats spec_before = serve ? serve->spec_stats() : ServeSpecStats{};
     const auto bench_t0 = std::chrono::steady_clock::now();
 
     for (std::size_t w = 0u; w < waves.size(); ++w) {
         const auto& wave_sids = waves[w];
 
-        struct Inflight {
-            int sid = 0;
-            int turn = 0;
-            uint64_t req_id = 0u;
-            uint32_t prompt_len = 0u;
-            std::chrono::steady_clock::time_point t_sub;
-            bool ttft_seen = false;
-            double ttft_ms = 0.0;
-            double e2e_ms = 0.0;
-        };
-        std::vector<Inflight> batch;
-        batch.reserve(wave_sids.size());
+        if (serve) {
+            struct MtpInflight {
+                int sid = 0;
+                int turn = 0;
+                int64_t ext_id = 0;
+                uint32_t prompt_len = 0u;
+                std::chrono::steady_clock::time_point t_sub;
+                bool ttft_seen = false;
+                bool done = false;
+                double ttft_ms = 0.0;
+                double e2e_ms = 0.0;
+                uint32_t restored_tokens = 0u;
+                uint8_t restore_tier = 0u;
+                std::vector<int32_t> generated_ids;
+            };
+            std::vector<MtpInflight> batch;
+            batch.reserve(wave_sids.size());
+            const auto wave_t0 = std::chrono::steady_clock::now();
+            ServePrefillHooks hooks{};
+            std::vector<ServeEvent> events;
 
-        for (int sid : wave_sids) {
-            const int tidx = session_turn_count[static_cast<std::size_t>(sid)]++;
-            if (tidx > 0) {
-                auto& hist = session_histories[static_cast<std::size_t>(sid)];
-                for (int j = 0; j < opts.turn_prompt_tokens; ++j) {
-                    const std::size_t idx =
-                        (std::size_t(j) + std::size_t(sid) * 17u + std::size_t(tidx) * 31u) % suffix_tokens.size();
-                    hist.push_back(suffix_tokens[idx]);
+            auto handle_events = [&](const std::vector<ServeEvent>& evs) -> bool {
+                const auto now = std::chrono::steady_clock::now();
+                for (const auto& ev : evs) {
+                    if (ev.kind == ServeEvent::Kind::Error) {
+                        std::fprintf(stderr, "[multi-turn] wave %zu req %lld error: %s\n",
+                                     w, static_cast<long long>(ev.request_id), ev.message.c_str());
+                        return false;
+                    }
+                    for (auto& inf : batch) {
+                        if (inf.ext_id != ev.request_id) continue;
+                        if (ev.kind == ServeEvent::Kind::Token) {
+                            if (!inf.ttft_seen) {
+                                inf.ttft_seen = true;
+                                inf.ttft_ms = std::chrono::duration<double, std::milli>(
+                                    now - inf.t_sub).count();
+                            }
+                        } else if (ev.kind == ServeEvent::Kind::Done) {
+                            if (!inf.ttft_seen) {
+                                inf.ttft_seen = true;
+                                inf.ttft_ms = std::chrono::duration<double, std::milli>(
+                                    now - inf.t_sub).count();
+                            }
+                            inf.e2e_ms = std::chrono::duration<double, std::milli>(
+                                now - inf.t_sub).count();
+                            inf.restored_tokens = static_cast<uint32_t>(ev.restored_tokens);
+                            inf.restore_tier = ev.restore_tier;
+                            inf.generated_ids = ev.generated_ids;
+                            inf.done = true;
+                        }
+                        break;
+                    }
+                }
+                return true;
+            };
+
+            for (int sid : wave_sids) {
+                const int tidx = session_turn_count[static_cast<std::size_t>(sid)]++;
+                if (tidx > 0) {
+                    auto& hist = session_histories[static_cast<std::size_t>(sid)];
+                    for (int j = 0; j < opts.turn_prompt_tokens; ++j) {
+                        const std::size_t idx =
+                            (std::size_t(j) + std::size_t(sid) * 17u + std::size_t(tidx) * 31u) %
+                            suffix_tokens.size();
+                        hist.push_back(suffix_tokens[idx]);
+                    }
+                }
+                const auto& prompt = session_histories[static_cast<std::size_t>(sid)];
+                SamplingConfig sc{};
+                sc.temperature = 0.0f;
+                sc.top_p = 1.0f;
+                sc.seed = 1u;
+
+                const int64_t ext_id = next_ext_id++;
+                batch.push_back(MtpInflight{
+                    sid, tidx, ext_id, static_cast<uint32_t>(prompt.size()),
+                    wave_t0, false, false, 0.0, 0.0, 0u, 0u, {}
+                });
+
+                ServeRequestSpec sreq;
+                sreq.request_id = ext_id;
+                sreq.input_ids = prompt;
+                sreq.max_new_tokens = static_cast<uint32_t>(opts.turn_gen_tokens);
+                sreq.sampling = sc;
+                sreq.ignore_eos = true;
+
+                events.clear();
+                auto ar = serve->admit(sreq, hooks, events);
+                if (!ar.ok() || !ar.value().accepted) {
+                    std::fprintf(stderr, "[multi-turn] wave %zu sid %d MTP admit failed: %s\n",
+                                 w, sid,
+                                 !ar.ok() ? ar.status().message().c_str()
+                                          : ar.value().message.c_str());
+                    (void)cleanup_mode();
+                    return false;
+                }
+                if (!handle_events(events)) {
+                    (void)cleanup_mode();
+                    return false;
                 }
             }
-            const auto& prompt = session_histories[static_cast<std::size_t>(sid)];
-            SamplingConfig sc{};
-            sc.temperature = 0.0f;
-            sc.top_p = 1.0f;
-            sc.seed = 1u;
 
-            const auto t_sub = std::chrono::steady_clock::now();
-            auto sub = sess->submit(prompt, static_cast<uint32_t>(opts.turn_gen_tokens), sc);
-            if (!sub.ok()) {
-                std::fprintf(stderr, "[multi-turn] wave %zu sid %d submit failed: %s\n",
-                             w, sid, sub.status().message().c_str());
-                (void)cleanup_mode();
-                return false;
+            while (serve->busy()) {
+                events.clear();
+                serve->step(events);
+                if (!handle_events(events)) {
+                    (void)cleanup_mode();
+                    return false;
+                }
             }
-            if (!sess->set_ignore_eos(sub.value(), true).ok()) return false;
-
-            batch.push_back(Inflight{
-                sid, tidx, sub.value(), static_cast<uint32_t>(prompt.size()),
-                t_sub, false, 0.0, 0.0
-            });
-        }
-
-        while (sess->has_pending()) {
-            auto st = sess->step();
-            if (!st.ok()) {
-                std::fprintf(stderr, "[multi-turn] wave %zu step failed: %s\n",
-                             w, st.status().message().c_str());
-                (void)cleanup_mode();
-                return false;
-            }
-            if (!sess->synchronize().ok()) {
-                (void)cleanup_mode();
-                return false;
-            }
-            const auto now = std::chrono::steady_clock::now();
 
             for (auto& inf : batch) {
-                const RequestView v = sess->request(inf.req_id);
-                if (!v.found) continue;
-                if (!inf.ttft_seen && v.generated_size >= 1u) {
-                    inf.ttft_seen = true;
+                if (!inf.done || (inf.restored_tokens == 0u) != (inf.restore_tier == 0u) ||
+                    inf.restore_tier > 3u ||
+                    inf.generated_ids.size() != static_cast<std::size_t>(opts.turn_gen_tokens)) {
+                    std::fprintf(stderr,
+                                 "[multi-turn] wave %zu sid %d MTP incomplete: done=%d gen=%zu "
+                                 "restored=%u tier=%u\n",
+                                 w, inf.sid, static_cast<int>(inf.done), inf.generated_ids.size(),
+                                 inf.restored_tokens, static_cast<unsigned>(inf.restore_tier));
+                    (void)cleanup_mode();
+                    return false;
+                }
+                session_histories[static_cast<std::size_t>(inf.sid)].insert(
+                    session_histories[static_cast<std::size_t>(inf.sid)].end(),
+                    inf.generated_ids.begin(), inf.generated_ids.end());
+
+                if (inf.restore_tier == 1u) ++hits_l1;
+                else if (inf.restore_tier == 2u) ++hits_l2;
+                else if (inf.restore_tier == 3u) ++hits_l3;
+                else ++misses;
+
+                total_gen_tokens += inf.generated_ids.size();
+                total_prompt_tokens += inf.prompt_len;
+                total_restored_tokens += inf.restored_tokens;
+
+                TurnRecord rec;
+                rec.session_id = inf.sid;
+                rec.turn_idx = inf.turn;
+                rec.prompt_tokens = inf.prompt_len;
+                rec.restored_tokens = inf.restored_tokens;
+                rec.generated_tokens = static_cast<uint32_t>(inf.generated_ids.size());
+                rec.ttft_ms = inf.ttft_ms;
+                rec.e2e_ms = inf.e2e_ms;
+                rec.interactivity_tps =
+                    static_cast<double>(inf.generated_ids.size()) /
+                    std::max(1e-6, inf.e2e_ms / 1000.0);
+                records.push_back(std::move(rec));
+            }
+        } else {
+            struct Inflight {
+                int sid = 0;
+                int turn = 0;
+                uint64_t req_id = 0u;
+                uint32_t prompt_len = 0u;
+                std::chrono::steady_clock::time_point t_sub;
+                bool ttft_seen = false;
+                double ttft_ms = 0.0;
+                double e2e_ms = 0.0;
+            };
+            std::vector<Inflight> batch;
+            batch.reserve(wave_sids.size());
+
+            for (int sid : wave_sids) {
+                const int tidx = session_turn_count[static_cast<std::size_t>(sid)]++;
+                if (tidx > 0) {
+                    auto& hist = session_histories[static_cast<std::size_t>(sid)];
+                    for (int j = 0; j < opts.turn_prompt_tokens; ++j) {
+                        const std::size_t idx =
+                            (std::size_t(j) + std::size_t(sid) * 17u + std::size_t(tidx) * 31u) %
+                            suffix_tokens.size();
+                        hist.push_back(suffix_tokens[idx]);
+                    }
+                }
+                const auto& prompt = session_histories[static_cast<std::size_t>(sid)];
+                SamplingConfig sc{};
+                sc.temperature = 0.0f;
+                sc.top_p = 1.0f;
+                sc.seed = 1u;
+
+                const auto t_sub = std::chrono::steady_clock::now();
+                auto sub = sess->submit(prompt, static_cast<uint32_t>(opts.turn_gen_tokens), sc);
+                if (!sub.ok()) {
+                    std::fprintf(stderr, "[multi-turn] wave %zu sid %d submit failed: %s\n",
+                                 w, sid, sub.status().message().c_str());
+                    (void)cleanup_mode();
+                    return false;
+                }
+                if (!sess->set_ignore_eos(sub.value(), true).ok()) {
+                    (void)cleanup_mode();
+                    return false;
+                }
+
+                batch.push_back(Inflight{
+                    sid, tidx, sub.value(), static_cast<uint32_t>(prompt.size()),
+                    t_sub, false, 0.0, 0.0
+                });
+            }
+
+            while (sess->has_pending()) {
+                auto st = sess->step();
+                if (!st.ok()) {
+                    std::fprintf(stderr, "[multi-turn] wave %zu step failed: %s\n",
+                                 w, st.status().message().c_str());
+                    (void)cleanup_mode();
+                    return false;
+                }
+                if (!sess->synchronize().ok()) {
+                    (void)cleanup_mode();
+                    return false;
+                }
+                const auto now = std::chrono::steady_clock::now();
+
+                for (auto& inf : batch) {
+                    const RequestView v = sess->request(inf.req_id);
+                    if (!v.found) continue;
+                    if (!inf.ttft_seen && v.generated_size >= 1u) {
+                        inf.ttft_seen = true;
+                        inf.ttft_ms =
+                            std::chrono::duration<double, std::milli>(now - inf.t_sub).count();
+                    }
+                    if (inf.e2e_ms == 0.0 && v.state == RequestState::Finished) {
+                        inf.e2e_ms =
+                            std::chrono::duration<double, std::milli>(now - inf.t_sub).count();
+                    }
+                }
+            }
+
+            const auto wave_end = std::chrono::steady_clock::now();
+            for (auto& inf : batch) {
+                const RequestView fv = sess->request(inf.req_id);
+                if (!fv.found || fv.state != RequestState::Finished || fv.generated == nullptr) {
+                    std::fprintf(stderr,
+                                 "[multi-turn] wave %zu sid %d did not finish (found=%d state=%d "
+                                 "reason=%d err=%s)\n",
+                                 w, inf.sid, static_cast<int>(fv.found),
+                                 static_cast<int>(fv.state), static_cast<int>(fv.finish_reason),
+                                 fv.error_message != nullptr ? fv.error_message : "(none)");
+                    (void)cleanup_mode();
+                    return false;
+                }
+                if (!inf.ttft_seen) {
                     inf.ttft_ms =
-                        std::chrono::duration<double, std::milli>(now - inf.t_sub).count();
+                        std::chrono::duration<double, std::milli>(wave_end - inf.t_sub).count();
                 }
-                if (inf.e2e_ms == 0.0 && v.state == RequestState::Finished) {
+                if (inf.e2e_ms == 0.0) {
                     inf.e2e_ms =
-                        std::chrono::duration<double, std::milli>(now - inf.t_sub).count();
+                        std::chrono::duration<double, std::milli>(wave_end - inf.t_sub).count();
+                }
+                const auto tier = fv.restore_tier;
+                if ((fv.restored_tokens == 0u) != (tier == 0u) || tier > 3u ||
+                    fv.generated_size != static_cast<std::size_t>(opts.turn_gen_tokens)) {
+                    (void)cleanup_mode();
+                    return false;
+                }
+                session_histories[static_cast<std::size_t>(inf.sid)].insert(
+                    session_histories[static_cast<std::size_t>(inf.sid)].end(),
+                    fv.generated, fv.generated + fv.generated_size);
+
+                if (tier == 1u) ++hits_l1;
+                else if (tier == 2u) ++hits_l2;
+                else if (tier == 3u) ++hits_l3;
+                else ++misses;
+
+                total_gen_tokens += fv.generated_size;
+                total_prompt_tokens += inf.prompt_len;
+                total_restored_tokens += fv.restored_tokens;
+
+                TurnRecord rec;
+                rec.session_id = inf.sid;
+                rec.turn_idx = inf.turn;
+                rec.prompt_tokens = inf.prompt_len;
+                rec.restored_tokens = fv.restored_tokens;
+                rec.generated_tokens = static_cast<uint32_t>(fv.generated_size);
+                rec.ttft_ms = inf.ttft_ms;
+                rec.e2e_ms = inf.e2e_ms;
+                rec.interactivity_tps =
+                    static_cast<double>(fv.generated_size) / std::max(1e-6, inf.e2e_ms / 1000.0);
+                records.push_back(std::move(rec));
+
+                if (!sess->retire(inf.req_id).ok()) {
+                    (void)cleanup_mode();
+                    return false;
                 }
             }
-
-        }
-
-        const auto wave_end = std::chrono::steady_clock::now();
-        for (auto& inf : batch) {
-            const RequestView fv = sess->request(inf.req_id);
-            if (!fv.found || fv.state != RequestState::Finished || fv.generated == nullptr) {
-                std::fprintf(stderr, "[multi-turn] wave %zu sid %d did not finish\n",
-                             w, inf.sid);
-                (void)cleanup_mode();
-                return false;
-            }
-            if (!inf.ttft_seen) {
-                inf.ttft_ms =
-                    std::chrono::duration<double, std::milli>(wave_end - inf.t_sub).count();
-            }
-            if (inf.e2e_ms == 0.0) {
-                inf.e2e_ms =
-                    std::chrono::duration<double, std::milli>(wave_end - inf.t_sub).count();
-            }
-            const auto tier = fv.restore_tier;
-            if ((fv.restored_tokens == 0u) != (tier == 0u) || tier > 3u ||
-                fv.generated_size != static_cast<std::size_t>(opts.turn_gen_tokens)) {
-                (void)cleanup_mode();
-                return false;
-            }
-            session_histories[static_cast<std::size_t>(inf.sid)].insert(
-                session_histories[static_cast<std::size_t>(inf.sid)].end(),
-                fv.generated, fv.generated + fv.generated_size);
-
-            if (tier == 1u) ++hits_l1;
-            else if (tier == 2u) ++hits_l2;
-            else if (tier == 3u) ++hits_l3;
-            else ++misses;
-
-            total_gen_tokens += fv.generated_size;
-            total_prompt_tokens += inf.prompt_len;
-            total_restored_tokens += fv.restored_tokens;
-
-            TurnRecord rec;
-            rec.session_id = inf.sid;
-            rec.turn_idx = inf.turn;
-            rec.prompt_tokens = inf.prompt_len;
-            rec.restored_tokens = fv.restored_tokens;
-            rec.generated_tokens = static_cast<uint32_t>(fv.generated_size);
-            rec.ttft_ms = inf.ttft_ms;
-            rec.e2e_ms = inf.e2e_ms;
-            rec.interactivity_tps =
-                static_cast<double>(fv.generated_size) / std::max(1e-6, inf.e2e_ms / 1000.0);
-            records.push_back(std::move(rec));
-
-            if (!sess->retire(inf.req_id).ok()) return false;
         }
 
         std::printf("  [%s] wave %zu/%zu: hits=(L1=%d L2=%d L3=%d miss=%d)\n",
@@ -405,6 +661,7 @@ bool run_single_mode(const MultiTurnBenchOptions& opts,
 
     const double total_wall_s =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - bench_t0).count();
+    const ServeSpecStats spec_after = serve ? serve->spec_stats() : ServeSpecStats{};
 
     std::vector<double> ttfts;
     std::vector<double> interactivities;
@@ -432,6 +689,18 @@ bool run_single_mode(const MultiTurnBenchOptions& opts,
         kt_final = stats.value();
     }
     const auto pfx_final = sess->prefix_cache_stats();
+    if (use_prefix && !sess->evict_hot_prefix_cache().ok()) {
+        (void)cleanup_mode();
+        return false;
+    }
+    const auto pool_after = sess->pool_usage();
+    if (pool_after.kv_used_pages != 0u || pool_after.sequence_used_slots != 0u) {
+        std::fprintf(stderr,
+                     "[multi-turn] [%s] resource leak detected: kv_used_pages=%u seq_slots=%u\n",
+                     mode.c_str(), pool_after.kv_used_pages, pool_after.sequence_used_slots);
+        (void)cleanup_mode();
+        return false;
+    }
 
     out = MultiTurnModeResult{};
     out.id = mode;
@@ -475,15 +744,43 @@ bool run_single_mode(const MultiTurnBenchOptions& opts,
     out.kv_tier_stats.crc_failures = kt_final.crc_failures;
     out.kv_tier_stats.active_leases = kt_final.active_leases;
 
-    std::printf("DONE [%s]: throughput=%.1f tok/s p90_inter=%.1f p50_ttft=%.1fms "
-                "p90_ttft=%.1fms hit=%.1f%% (L1=%.1f L2=%.1f L3=%.1f) "
-                "recompute_avoided=%.1f%% crc=%llu leases=%llu\n",
-                mode.c_str(), total_throughput_tps, p90_interactivity_tps,
-                p50_ttft_ms, p90_ttft_ms, out.hit_rate_total_pct,
-                out.hit_rate_l1_pct, out.hit_rate_l2_pct, out.hit_rate_l3_pct,
-                out.recompute_avoided_pct,
-                static_cast<unsigned long long>(kt_final.crc_failures),
-                static_cast<unsigned long long>(kt_final.active_leases));
+    if (opts.mtp) {
+        out.mtp_rounds = spec_after.rounds - spec_before.rounds;
+        out.mtp_lane_rounds = spec_after.lane_rounds - spec_before.lane_rounds;
+        out.mtp_proposed_drafts = spec_after.proposed_drafts - spec_before.proposed_drafts;
+        out.mtp_accepted_drafts = spec_after.accepted_drafts - spec_before.accepted_drafts;
+        out.mtp_accept_rate = out.mtp_proposed_drafts > 0u
+            ? static_cast<double>(out.mtp_accepted_drafts) /
+                  static_cast<double>(out.mtp_proposed_drafts)
+            : 0.0;
+        out.mtp_mean_accept = out.mtp_lane_rounds > 0u
+            ? static_cast<double>(out.mtp_accepted_drafts) /
+                  static_cast<double>(out.mtp_lane_rounds)
+            : 0.0;
+    }
+
+    if (opts.mtp) {
+        std::printf("DONE [%s]: throughput=%.1f tok/s p90_inter=%.1f p50_ttft=%.1fms "
+                    "p90_ttft=%.1fms hit=%.1f%% (L1=%.1f L2=%.1f L3=%.1f) "
+                    "recompute_avoided=%.1f%% mtp_mean_accept=%.2f mtp_accept_rate=%.2f "
+                    "crc=%llu leases=%llu\n",
+                    mode.c_str(), total_throughput_tps, p90_interactivity_tps,
+                    p50_ttft_ms, p90_ttft_ms, out.hit_rate_total_pct,
+                    out.hit_rate_l1_pct, out.hit_rate_l2_pct, out.hit_rate_l3_pct,
+                    out.recompute_avoided_pct, out.mtp_mean_accept, out.mtp_accept_rate,
+                    static_cast<unsigned long long>(kt_final.crc_failures),
+                    static_cast<unsigned long long>(kt_final.active_leases));
+    } else {
+        std::printf("DONE [%s]: throughput=%.1f tok/s p90_inter=%.1f p50_ttft=%.1fms "
+                    "p90_ttft=%.1fms hit=%.1f%% (L1=%.1f L2=%.1f L3=%.1f) "
+                    "recompute_avoided=%.1f%% crc=%llu leases=%llu\n",
+                    mode.c_str(), total_throughput_tps, p90_interactivity_tps,
+                    p50_ttft_ms, p90_ttft_ms, out.hit_rate_total_pct,
+                    out.hit_rate_l1_pct, out.hit_rate_l2_pct, out.hit_rate_l3_pct,
+                    out.recompute_avoided_pct,
+                    static_cast<unsigned long long>(kt_final.crc_failures),
+                    static_cast<unsigned long long>(kt_final.active_leases));
+    }
     std::fflush(stdout);
 
     return cleanup_mode();
@@ -592,7 +889,8 @@ int run_multi_turn(int argc, char** argv) {
     }
     auto arena = std::make_unique<shelf::gpu::GpuArena>(arena_res.release());
 
-    auto model_res = shelf::models::LoadedModel::load(opts.model_dir, *arena, stream);
+    auto model_res = shelf::models::LoadedModel::load(
+        opts.model_dir, *arena, stream, false, opts.mtp);
     if (!model_res.ok()) {
         std::fprintf(stderr, "error: LoadedModel::load failed: %s\n",
                      model_res.status().message().c_str());
@@ -646,19 +944,23 @@ int run_multi_turn(int argc, char** argv) {
     report.kv_dtype = opts.kv_cache_dtype;
     report.prefix_cache_policy = opts.prefix_cache_policy_name;
     report.io_backend = shelf::bench::probe_io_uring_backend();
+    report.mtp_enabled = opts.mtp;
 
     uint64_t per_session_state_bytes = 0u;
+    uint32_t resolved_mtp_drafts = opts.mtp_drafts;
     report.modes.reserve(modes.size());
     for (const auto& mode : modes) {
         MultiTurnModeResult mres;
         if (!run_single_mode(opts, mode, base_tokens, suffix_tokens, waves,
                              *loaded_model, *arena, stream, weight_mark,
-                             kv_page_bytes, report.io_backend == "o_direct_sync", per_session_state_bytes, mres)) {
+                             kv_page_bytes, report.io_backend == "o_direct_sync",
+                             per_session_state_bytes, resolved_mtp_drafts, mres)) {
             cleanup_gpu();
             return 1;
         }
         report.modes.push_back(std::move(mres));
     }
+    report.mtp_drafts = opts.mtp ? resolved_mtp_drafts : 0u;
 
     if (!cleanup_gpu().ok()) return 1;
 

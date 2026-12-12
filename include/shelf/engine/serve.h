@@ -82,6 +82,7 @@ struct ServeEvent {
     std::vector<int32_t> generated_ids;
     uint64_t prompt_tokens = 0;
     uint64_t restored_tokens = 0;
+    uint8_t restore_tier = 0;
     uint64_t prefill_tokens = 0;
     uint64_t cache_checkpoint_tokens = 0;
     runtime::DFlash2RequestStats dflash_stats{};

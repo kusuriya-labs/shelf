@@ -4,12 +4,15 @@
 #include <kv_tier.h>
 #endif
 
+#include <shelf/core/gpu/scoped_device.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <sys/stat.h>
 #include <nlohmann/json.hpp>
@@ -51,20 +54,28 @@ kv_tier_scope_t to_c_scope(KvTierTenantScope scope) noexcept {
 
 Status status_from_rc(int32_t rc, const char* op, int line) {
     if (rc == KV_TIER_OK) return Status::make_ok();
+    const char* detail = "unknown";
+    switch (rc) {
+        case KV_TIER_ERR_INVALID_ARG: detail = "invalid_arg"; break;
+        case KV_TIER_ERR_NOT_FOUND: detail = "not_found"; break;
+        case KV_TIER_ERR_OOM: detail = "oom"; break;
+        case KV_TIER_ERR_IO: detail = "io"; break;
+        case KV_TIER_ERR_CRC: detail = "crc"; break;
+        case KV_TIER_ERR_DEADLINE: detail = "deadline"; break;
+        case KV_TIER_ERR_COST_ABORTED: detail = "cost_aborted"; break;
+        case KV_TIER_ERR_INTERNAL: detail = "internal"; break;
+        default: break;
+    }
+    const std::string text = std::string(op) + " (" + detail + ")";
     switch (rc) {
         case KV_TIER_ERR_INVALID_ARG:
-            return Status::invalid_argument(op, __FILE__, line);
+            return Status::invalid_argument(text.c_str(), __FILE__, line);
         case KV_TIER_ERR_NOT_FOUND:
-            return Status::out_of_range(op, __FILE__, line);
+            return Status::out_of_range(text.c_str(), __FILE__, line);
         case KV_TIER_ERR_OOM:
-            return Status::insufficient_memory(op, __FILE__, line);
-        case KV_TIER_ERR_IO:
-        case KV_TIER_ERR_CRC:
-        case KV_TIER_ERR_DEADLINE:
-        case KV_TIER_ERR_COST_ABORTED:
-        case KV_TIER_ERR_INTERNAL:
+            return Status::insufficient_memory(text.c_str(), __FILE__, line);
         default:
-            return Status::invalid_state(op, __FILE__, line);
+            return Status::invalid_state(text.c_str(), __FILE__, line);
     }
 }
 
@@ -83,6 +94,14 @@ struct SingleLeaseGuard {
         if (lease != nullptr) kv_tier_release_lease(lease);
     }
 };
+
+uint64_t chunk_key_prefix64(const std::array<uint8_t, 32>& key) noexcept {
+    uint64_t h = 0u;
+    std::memcpy(&h, key.data(), sizeof(h));
+    return h;
+}
+
+constexpr std::size_t kMaxPromotedTrackedKeys = 131072u;
 #endif
 
 }
@@ -264,18 +283,377 @@ KvTierAdapter::~KvTierAdapter() noexcept {
 }
 
 Status KvTierAdapter::shutdown() noexcept {
+    Status first_error = Status::make_ok();
 #if defined(SHELF_HAS_KV_TIER) && SHELF_HAS_KV_TIER
     std::lock_guard<std::mutex> lock(io_mutex_);
+    const Status pin_st = release_pinned_ring_locked();
+    if (!pin_st.ok() && first_error.ok()) first_error = pin_st;
     if (handle_ != nullptr) {
         kv_tier_destroy(handle_);
         handle_ = nullptr;
     }
-    page_staging_.clear();
-    page_staging_.shrink_to_fit();
-    state_staging_.clear();
-    state_staging_.shrink_to_fit();
+    if (state_staging_ != nullptr) {
+        std::free(state_staging_);
+        state_staging_ = nullptr;
+        state_staging_cap_ = 0u;
+    }
+    batch_ptrs_.clear();
+    batch_ptrs_.shrink_to_fit();
+    batch_caps_.clear();
+    batch_caps_.shrink_to_fit();
+    batch_lens_.clear();
+    batch_lens_.shrink_to_fit();
+    batch_tiers_.clear();
+    batch_tiers_.shrink_to_fit();
+    l2_promoted_keys_.clear();
 #endif
+    return first_error;
+}
+
+Status KvTierAdapter::ensure_state_staging_locked(std::size_t required_bytes) {
+#if !defined(SHELF_HAS_KV_TIER) || !SHELF_HAS_KV_TIER
+    (void)required_bytes;
+    return Status::unsupported("kv-tier disabled", __FILE__, __LINE__);
+#else
+    if (required_bytes == 0u || required_bytes <= state_staging_cap_) {
+        return Status::make_ok();
+    }
+    void* raw = std::malloc(required_bytes);
+    if (raw == nullptr) {
+        return Status::insufficient_memory("kv-tier state staging allocation failed",
+                                           __FILE__, __LINE__);
+    }
+    if (state_staging_ != nullptr) {
+        std::free(state_staging_);
+    }
+    state_staging_ = static_cast<uint8_t*>(raw);
+    state_staging_cap_ = required_bytes;
     return Status::make_ok();
+#endif
+}
+
+Status KvTierAdapter::sync_pinned_ring_locked() noexcept {
+#if !defined(SHELF_HAS_KV_TIER) || !SHELF_HAS_KV_TIER
+    return Status::make_ok();
+#else
+    Status first_error = Status::make_ok();
+    for (uint32_t s = 0u; s < kPinnedSlots; ++s) {
+        if (pinned_event_recorded_[s] && pinned_events_[s] != nullptr) {
+            const hipError_t wait = hipEventSynchronize(pinned_events_[s]);
+            pinned_event_recorded_[s] = false;
+            if (wait != hipSuccess && first_error.ok()) {
+                first_error = Status::hip_error("kv-tier pinned event sync",
+                                                hipGetErrorString(wait), __FILE__, __LINE__);
+            }
+        }
+    }
+    return first_error;
+#endif
+}
+
+Status KvTierAdapter::release_pinned_ring_locked() noexcept {
+#if !defined(SHELF_HAS_KV_TIER) || !SHELF_HAS_KV_TIER
+    return Status::make_ok();
+#else
+    bool any = false;
+    for (uint32_t s = 0u; s < kPinnedSlots; ++s) {
+        if (pinned_host_[s] != nullptr || pinned_events_[s] != nullptr) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) {
+        pinned_slot_bytes_ = 0u;
+        pinned_device_ = -1;
+        return Status::make_ok();
+    }
+    Status first_error = Status::make_ok();
+    std::optional<gpu::ScopedDevice> scope;
+    if (pinned_device_ >= 0) {
+        auto created = gpu::ScopedDevice::create(pinned_device_);
+        if (created.ok()) {
+            scope.emplace(created.release());
+        } else if (first_error.ok()) {
+            first_error = created.status();
+        }
+    }
+    const Status sync_st = sync_pinned_ring_locked();
+    if (!sync_st.ok() && first_error.ok()) first_error = sync_st;
+    for (uint32_t s = 0u; s < kPinnedSlots; ++s) {
+        if (pinned_events_[s] != nullptr) {
+            const hipError_t err = hipEventDestroy(pinned_events_[s]);
+            pinned_events_[s] = nullptr;
+            pinned_event_recorded_[s] = false;
+            if (err != hipSuccess && first_error.ok()) {
+                first_error = Status::hip_error("kv-tier pinned event destroy",
+                                                hipGetErrorString(err), __FILE__, __LINE__);
+            }
+        }
+        if (pinned_host_[s] != nullptr) {
+            const hipError_t err = hipHostFree(pinned_host_[s]);
+            pinned_host_[s] = nullptr;
+            if (err != hipSuccess && first_error.ok()) {
+                first_error = Status::hip_error("kv-tier pinned host free",
+                                                hipGetErrorString(err), __FILE__, __LINE__);
+            }
+        }
+    }
+    pinned_slot_bytes_ = 0u;
+    pinned_device_ = -1;
+    return first_error;
+#endif
+}
+
+Status KvTierAdapter::ensure_pinned_ring_locked(std::size_t required_bytes) {
+#if !defined(SHELF_HAS_KV_TIER) || !SHELF_HAS_KV_TIER
+    (void)required_bytes;
+    return Status::unsupported("kv-tier disabled", __FILE__, __LINE__);
+#else
+    if (required_bytes == 0u) return Status::make_ok();
+    if (pinned_slot_bytes_ >= required_bytes &&
+        pinned_host_[0] != nullptr && pinned_host_[1] != nullptr &&
+        pinned_events_[0] != nullptr && pinned_events_[1] != nullptr) {
+        return Status::make_ok();
+    }
+    const Status rel = release_pinned_ring_locked();
+    if (!rel.ok()) return rel;
+
+    int dev = -1;
+    hipError_t err = hipGetDevice(&dev);
+    if (err != hipSuccess) {
+        return Status::hip_error("kv-tier hipGetDevice", hipGetErrorString(err),
+                                 __FILE__, __LINE__);
+    }
+    pinned_device_ = dev;
+    for (uint32_t s = 0u; s < kPinnedSlots; ++s) {
+        err = hipHostMalloc(&pinned_host_[s], required_bytes, hipHostMallocDefault);
+        if (err != hipSuccess || pinned_host_[s] == nullptr) {
+            (void)release_pinned_ring_locked();
+            return Status::hip_error("kv-tier hipHostMalloc staging", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+        err = hipEventCreateWithFlags(&pinned_events_[s], hipEventDisableTiming);
+        if (err != hipSuccess || pinned_events_[s] == nullptr) {
+            (void)release_pinned_ring_locked();
+            return Status::hip_error("kv-tier hipEventCreate staging", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+        pinned_event_recorded_[s] = false;
+    }
+    pinned_slot_bytes_ = required_bytes;
+    pinned_buffer_allocations_.fetch_add(1u, std::memory_order_relaxed);
+    return Status::make_ok();
+#endif
+}
+
+Status KvTierAdapter::put_pages_with_keys(
+    KvTierTenantScope scope,
+    std::span<const std::array<uint8_t, 32>> keys,
+    const void* packed_pages,
+    std::size_t page_bytes) {
+#if !defined(SHELF_HAS_KV_TIER) || !SHELF_HAS_KV_TIER
+    (void)scope;
+    (void)keys;
+    (void)packed_pages;
+    (void)page_bytes;
+    return Status::unsupported("kv-tier disabled", __FILE__, __LINE__);
+#else
+    if (handle_ == nullptr) {
+        return Status::invalid_state("kv-tier adapter is closed", __FILE__, __LINE__);
+    }
+    if (keys.empty()) return Status::make_ok();
+    if (packed_pages == nullptr || page_bytes == 0u) {
+        return Status::invalid_argument("invalid packed page payload", __FILE__, __LINE__);
+    }
+    const kv_tier_scope_t c_scope = to_c_scope(scope);
+    const uint8_t* bytes = static_cast<const uint8_t*>(packed_pages);
+    for (std::size_t i = 0u; i < keys.size(); ++i) {
+        SingleLeaseGuard guard;
+        const int32_t rc = kv_tier_put_page(
+            handle_, c_scope, keys[i].data(), bytes + i * page_bytes, page_bytes,
+            page_tokens_, -1, false, &guard.lease);
+        if (rc != KV_TIER_OK) {
+            return status_from_rc(rc, "kv_tier_put_page failed", __LINE__);
+        }
+    }
+    return Status::make_ok();
+#endif
+}
+
+Status KvTierAdapter::get_pages_with_keys(
+    KvTierTenantScope scope,
+    std::span<const std::array<uint8_t, 32>> keys,
+    void* out_packed_pages,
+    std::size_t page_bytes,
+    uint8_t* deepest_tier) {
+#if !defined(SHELF_HAS_KV_TIER) || !SHELF_HAS_KV_TIER
+    (void)scope;
+    (void)keys;
+    (void)out_packed_pages;
+    (void)page_bytes;
+    (void)deepest_tier;
+    return Status::unsupported("kv-tier disabled", __FILE__, __LINE__);
+#else
+    if (handle_ == nullptr) {
+        return Status::invalid_state("kv-tier adapter is closed", __FILE__, __LINE__);
+    }
+    const std::size_t num_pages = keys.size();
+    if (num_pages == 0u) return Status::make_ok();
+    if (out_packed_pages == nullptr || page_bytes == 0u) {
+        return Status::invalid_argument("invalid output packed page buffer", __FILE__, __LINE__);
+    }
+    uint8_t* out_base = static_cast<uint8_t*>(out_packed_pages);
+    const std::size_t staging_page = (page_bytes + 4095u) & ~std::size_t(4095u);
+    if (staging_page < page_bytes) {
+        return Status::invalid_argument("kv-tier page size overflow", __FILE__, __LINE__);
+    }
+    const auto budget = std::min(config_.l2_capacity_bytes, config_.staging_pool_bytes);
+    const auto batch = std::min(num_pages, std::max<std::size_t>(1u, budget / staging_page));
+    std::vector<uint8_t*> out_ptrs(batch);
+    std::vector<std::size_t> out_caps(batch, page_bytes);
+    std::vector<std::size_t> out_lens(batch);
+    std::vector<uint8_t> out_tiers(batch);
+    for (std::size_t first = 0u; first < num_pages; first += batch) {
+        const auto count = std::min(batch, num_pages - first);
+        for (std::size_t i = 0u; i < count; ++i) {
+            out_ptrs[i] = out_base + (first + i) * page_bytes;
+        }
+        LeaseVecGuard guard;
+        guard.leases.resize(count);
+        const int32_t rc = kv_tier_get_pages_batch(
+            handle_, to_c_scope(scope), keys[first].data(), count,
+            out_ptrs.data(), out_caps.data(), out_lens.data(), out_tiers.data(),
+            0u, guard.leases.data());
+        if (rc != KV_TIER_OK) {
+            return status_from_rc(rc, "kv_tier_get_pages_batch failed", __LINE__);
+        }
+        for (std::size_t i = 0u; i < count; ++i) {
+            if (deepest_tier) *deepest_tier = std::max(*deepest_tier, out_tiers[i]);
+            if (out_tiers[i] == KV_TIER_NONE || out_lens[i] != page_bytes) {
+                return Status::out_of_range("kv_tier_get_pages_batch incomplete hit",
+                                            __FILE__, __LINE__);
+            }
+        }
+    }
+    return Status::make_ok();
+#endif
+}
+
+Status KvTierAdapter::put_state_with_key_locked(
+    KvTierTenantScope scope,
+    const std::array<uint8_t, 32>& prefix_key,
+    uint64_t state_tag,
+    std::span<const std::byte> state_bytes,
+    uint32_t ring_length,
+    uint32_t ring_next_position,
+    KvTierStateFormat format) {
+#if !defined(SHELF_HAS_KV_TIER) || !SHELF_HAS_KV_TIER
+    (void)scope;
+    (void)prefix_key;
+    (void)state_tag;
+    (void)state_bytes;
+    (void)ring_length;
+    (void)ring_next_position;
+    (void)format;
+    return Status::unsupported("kv-tier disabled", __FILE__, __LINE__);
+#else
+    if (handle_ == nullptr) {
+        return Status::invalid_state("kv-tier adapter is closed", __FILE__, __LINE__);
+    }
+    const kv_tier_scope_t c_scope = to_c_scope(scope);
+    uint8_t state_key[32]{};
+    int32_t rc = kv_tier_compute_state_key(
+        c_scope, prefix_key.data(), state_tag, state_key);
+    if (rc != KV_TIER_OK) {
+        return status_from_rc(rc, "kv_tier_compute_state_key failed", __LINE__);
+    }
+    const std::size_t total_len = sizeof(KvTierStateHeader) + state_bytes.size();
+    const Status st = ensure_state_staging_locked(total_len);
+    if (!st.ok()) return st;
+
+    KvTierStateHeader hdr{};
+    hdr.magic = kStateBlobMagic;
+    hdr.version = static_cast<uint32_t>(format);
+    hdr.ring_length = ring_length;
+    hdr.ring_next_position = ring_next_position;
+    hdr.payload_bytes = static_cast<uint64_t>(state_bytes.size());
+    std::memcpy(state_staging_, &hdr, sizeof(hdr));
+    if (!state_bytes.empty()) {
+        std::memcpy(state_staging_ + sizeof(hdr), state_bytes.data(), state_bytes.size());
+    }
+
+    SingleLeaseGuard guard;
+    rc = kv_tier_put_state(
+        handle_, c_scope, state_key, state_staging_, total_len,
+        -1, false, &guard.lease);
+    if (rc != KV_TIER_OK) {
+        return status_from_rc(rc, "kv_tier_put_state failed", __LINE__);
+    }
+    return Status::make_ok();
+#endif
+}
+
+Status KvTierAdapter::get_state_with_key_locked(
+    KvTierTenantScope scope,
+    const std::array<uint8_t, 32>& prefix_key,
+    uint64_t state_tag,
+    std::span<std::byte> out_state_bytes,
+    uint32_t& out_ring_length,
+    uint32_t& out_ring_next_position,
+    KvTierStateFormat format,
+    uint8_t* deepest_tier) {
+#if !defined(SHELF_HAS_KV_TIER) || !SHELF_HAS_KV_TIER
+    (void)scope;
+    (void)prefix_key;
+    (void)state_tag;
+    (void)out_state_bytes;
+    (void)out_ring_length;
+    (void)out_ring_next_position;
+    (void)format;
+    (void)deepest_tier;
+    return Status::unsupported("kv-tier disabled", __FILE__, __LINE__);
+#else
+    if (handle_ == nullptr) {
+        return Status::invalid_state("kv-tier adapter is closed", __FILE__, __LINE__);
+    }
+    const kv_tier_scope_t c_scope = to_c_scope(scope);
+    uint8_t state_key[32]{};
+    int32_t rc = kv_tier_compute_state_key(
+        c_scope, prefix_key.data(), state_tag, state_key);
+    if (rc != KV_TIER_OK) {
+        return status_from_rc(rc, "kv_tier_compute_state_key failed", __LINE__);
+    }
+    const std::size_t cap = sizeof(KvTierStateHeader) + out_state_bytes.size();
+    const Status st = ensure_state_staging_locked(cap);
+    if (!st.ok()) return st;
+
+    std::size_t got_len = 0u;
+    uint8_t got_tier = 0u;
+    SingleLeaseGuard guard;
+    rc = kv_tier_get_state(
+        handle_, c_scope, state_key, state_staging_, cap,
+        &got_len, &got_tier, 0u, &guard.lease);
+    if (rc != KV_TIER_OK) {
+        return status_from_rc(rc, "kv_tier_get_state failed", __LINE__);
+    }
+    if (got_len < sizeof(KvTierStateHeader)) {
+        return Status::invalid_state("corrupt kv-tier state header", __FILE__, __LINE__);
+    }
+    KvTierStateHeader hdr{};
+    std::memcpy(&hdr, state_staging_, sizeof(hdr));
+    if (hdr.magic != kStateBlobMagic || hdr.version != static_cast<uint32_t>(format) ||
+        hdr.payload_bytes != out_state_bytes.size() ||
+        got_len != sizeof(hdr) + hdr.payload_bytes) {
+        return Status::invalid_state("kv-tier state payload mismatch", __FILE__, __LINE__);
+    }
+    if (!out_state_bytes.empty()) {
+        std::memcpy(out_state_bytes.data(), state_staging_ + sizeof(hdr), out_state_bytes.size());
+    }
+    if (deepest_tier) *deepest_tier = std::max(*deepest_tier, got_tier);
+    out_ring_length = hdr.ring_length;
+    out_ring_next_position = hdr.ring_next_position;
+    return Status::make_ok();
+#endif
 }
 
 Status KvTierAdapter::compute_chunk_keys(
@@ -308,12 +686,14 @@ Result<KvTierPrefixHit> KvTierAdapter::lookup_prefix(
     KvTierTenantScope scope,
     std::span<const uint32_t> tokens,
     uint64_t state_tag,
-    uint32_t max_position) const {
+    uint32_t max_position,
+    std::vector<std::array<uint8_t, 32>>* out_matched_keys) const {
 #if !defined(SHELF_HAS_KV_TIER) || !SHELF_HAS_KV_TIER
     (void)scope;
     (void)tokens;
     (void)state_tag;
     (void)max_position;
+    (void)out_matched_keys;
     return Status::unsupported("kv-tier disabled", __FILE__, __LINE__);
 #else
     if (handle_ == nullptr) {
@@ -322,38 +702,100 @@ Result<KvTierPrefixHit> KvTierAdapter::lookup_prefix(
     const std::size_t capped_tokens = std::min<std::size_t>(tokens.size(), max_position);
     const std::size_t max_chunks = capped_tokens / page_tokens_;
     KvTierPrefixHit out{};
+    if (out_matched_keys != nullptr) out_matched_keys->clear();
     if (max_chunks == 0u) return out;
 
-    std::vector<std::array<uint8_t, 32>> keys;
-    const Status key_st = compute_chunk_keys(scope, tokens.subspan(0u, max_chunks * page_tokens_), keys);
-    if (!key_st.ok()) return key_st;
-
+    lookup_prefix_calls_.fetch_add(1u, std::memory_order_relaxed);
     const kv_tier_scope_t c_scope = to_c_scope(scope);
-    kv_tier_prefix_result_t res{};
-    int32_t rc = kv_tier_lookup_prefix(
-        handle_, c_scope, keys.data()->data(), keys.size(), true, state_tag,
-        nullptr, &res);
+
+    std::array<uint8_t, 32> key0{};
+    int32_t rc = kv_tier_compute_chunk_key(
+        c_scope, nullptr, tokens.data(), page_tokens_, key0.data());
+    if (rc != KV_TIER_OK) {
+        return status_from_rc(rc, "kv_tier_compute_chunk_key failed", __LINE__);
+    }
+    uint8_t tier0 = KV_TIER_NONE;
+    kv_tier_prefix_result_t res0{};
+    rc = kv_tier_lookup_prefix(
+        handle_, c_scope, key0.data(), 1u, false, 0u, &tier0, &res0);
     if (rc != KV_TIER_OK) {
         return status_from_rc(rc, "kv_tier_lookup_prefix failed", __LINE__);
     }
-    if (res.matched_chunks > 0u && !res.has_state_hit) {
-        for (std::size_t k = res.matched_chunks - 1u; k >= 1u; --k) {
-            kv_tier_prefix_result_t back_res{};
-            rc = kv_tier_lookup_prefix(
-                handle_, c_scope, keys.data()->data(), k, true, state_tag,
-                nullptr, &back_res);
-            if (rc == KV_TIER_OK && back_res.has_state_hit) {
-                res = back_res;
-                break;
+    if (res0.matched_chunks == 0u) {
+        return out;
+    }
+
+    std::vector<std::array<uint8_t, 32>> matched_keys;
+    std::vector<uint8_t> matched_tiers;
+    matched_keys.reserve(max_chunks);
+    matched_tiers.reserve(max_chunks);
+    matched_keys.push_back(key0);
+    matched_tiers.push_back(tier0);
+
+    constexpr std::size_t kLookupBatch = 256u;
+    std::vector<std::array<uint8_t, 32>> batch_keys;
+    std::vector<uint8_t> batch_tiers;
+    for (std::size_t start = 1u; start < max_chunks; start += kLookupBatch) {
+        const std::size_t batch_len = std::min(kLookupBatch, max_chunks - start);
+        batch_keys.resize(batch_len);
+        batch_tiers.resize(batch_len);
+        for (std::size_t i = 0u; i < batch_len; ++i) {
+            const uint8_t* parent = (i == 0u) ? matched_keys.back().data()
+                                              : batch_keys[i - 1u].data();
+            rc = kv_tier_compute_chunk_key(
+                c_scope, parent, tokens.data() + (start + i) * page_tokens_,
+                page_tokens_, batch_keys[i].data());
+            if (rc != KV_TIER_OK) {
+                return status_from_rc(rc, "kv_tier_compute_chunk_key failed", __LINE__);
             }
         }
+        kv_tier_prefix_result_t batch_res{};
+        rc = kv_tier_lookup_prefix(
+            handle_, c_scope, batch_keys.data()->data(), batch_len, false, 0u,
+            batch_tiers.data(), &batch_res);
+        if (rc != KV_TIER_OK) {
+            return status_from_rc(rc, "kv_tier_lookup_prefix failed", __LINE__);
+        }
+        const std::size_t got = std::min(batch_res.matched_chunks, batch_len);
+        matched_keys.insert(matched_keys.end(), batch_keys.begin(), batch_keys.begin() + got);
+        matched_tiers.insert(matched_tiers.end(), batch_tiers.begin(), batch_tiers.begin() + got);
+        if (got < batch_len) break;
     }
-    out.matched_chunks = res.matched_chunks;
-    out.l1_chunks = res.l1_chunks;
-    out.l2_chunks = res.l2_chunks;
-    out.l3_chunks = res.l3_chunks;
-    out.has_state_hit = res.has_state_hit;
-    out.state_tier = res.state_tier;
+
+    std::size_t final_chunks = matched_keys.size();
+    bool has_state_hit = false;
+    uint8_t state_tier = KV_TIER_NONE;
+    for (std::size_t k = matched_keys.size(); k >= 1u; --k) {
+        kv_tier_prefix_result_t st_res{};
+        rc = kv_tier_lookup_prefix(
+            handle_, c_scope, matched_keys[k - 1u].data(), 1u, true, state_tag,
+            nullptr, &st_res);
+        if (rc != KV_TIER_OK) {
+            if (k == matched_keys.size()) {
+                return status_from_rc(rc, "kv_tier_lookup_prefix failed", __LINE__);
+            }
+            continue;
+        }
+        if (st_res.has_state_hit) {
+            final_chunks = k;
+            has_state_hit = true;
+            state_tier = st_res.state_tier;
+            break;
+        }
+    }
+
+    out.matched_chunks = final_chunks;
+    out.has_state_hit = has_state_hit;
+    out.state_tier = state_tier;
+    for (std::size_t i = 0u; i < final_chunks; ++i) {
+        if (matched_tiers[i] == KV_TIER_L1_VRAM) ++out.l1_chunks;
+        else if (matched_tiers[i] == KV_TIER_L2_RAM) ++out.l2_chunks;
+        else if (matched_tiers[i] == KV_TIER_L3_SSD) ++out.l3_chunks;
+    }
+    if (out_matched_keys != nullptr) {
+        matched_keys.resize(final_chunks);
+        *out_matched_keys = std::move(matched_keys);
+    }
     return out;
 #endif
 }
@@ -386,19 +828,7 @@ Status KvTierAdapter::put_pages_raw(
     const Status key_st = compute_chunk_keys(
         scope, tokens.subspan(0u, num_pages * page_tokens_), keys);
     if (!key_st.ok()) return key_st;
-
-    const kv_tier_scope_t c_scope = to_c_scope(scope);
-    const uint8_t* bytes = static_cast<const uint8_t*>(packed_pages);
-    for (std::size_t i = 0u; i < num_pages; ++i) {
-        SingleLeaseGuard guard;
-        const int32_t rc = kv_tier_put_page(
-            handle_, c_scope, keys[i].data(), bytes + i * page_bytes, page_bytes,
-            page_tokens_, -1, false, &guard.lease);
-        if (rc != KV_TIER_OK) {
-            return status_from_rc(rc, "kv_tier_put_page failed", __LINE__);
-        }
-    }
-    return Status::make_ok();
+    return put_pages_with_keys(scope, keys, packed_pages, page_bytes);
 #endif
 }
 
@@ -432,37 +862,7 @@ Status KvTierAdapter::get_pages_raw(
     const Status key_st = compute_chunk_keys(
         scope, tokens.subspan(0u, num_pages * page_tokens_), keys);
     if (!key_st.ok()) return key_st;
-
-    uint8_t* out_base = static_cast<uint8_t*>(out_packed_pages);
-    const std::size_t staging_page = (page_bytes + 4095u) & ~std::size_t(4095u);
-    if (staging_page < page_bytes)
-        return Status::invalid_argument("kv-tier page size overflow", __FILE__, __LINE__);
-    const auto budget = std::min(config_.l2_capacity_bytes, config_.staging_pool_bytes);
-    const auto batch = std::min(num_pages, std::max<std::size_t>(1, budget / staging_page));
-    std::vector<uint8_t*> out_ptrs(batch);
-    std::vector<std::size_t> out_caps(batch, page_bytes);
-    std::vector<std::size_t> out_lens(batch);
-    std::vector<uint8_t> out_tiers(batch);
-    for (std::size_t first = 0; first < num_pages; first += batch) {
-        const auto count = std::min(batch, num_pages - first);
-        for (std::size_t i = 0; i < count; ++i)
-            out_ptrs[i] = out_base + (first + i) * page_bytes;
-
-        LeaseVecGuard guard;
-        guard.leases.resize(count);
-        const int32_t rc = kv_tier_get_pages_batch(
-            handle_, to_c_scope(scope), keys[first].data(), count,
-            out_ptrs.data(), out_caps.data(), out_lens.data(), out_tiers.data(),
-            0u, guard.leases.data());
-        if (rc != KV_TIER_OK)
-            return status_from_rc(rc, "kv_tier_get_pages_batch failed", __LINE__);
-        for (std::size_t i = 0; i < count; ++i) {
-            if (deepest_tier) *deepest_tier = std::max(*deepest_tier, out_tiers[i]);
-            if (out_tiers[i] == KV_TIER_NONE || out_lens[i] != page_bytes)
-                return Status::out_of_range("kv_tier_get_pages_batch incomplete hit", __FILE__, __LINE__);
-        }
-    }
-    return Status::make_ok();
+    return get_pages_with_keys(scope, keys, out_packed_pages, page_bytes, deepest_tier);
 #endif
 }
 
@@ -494,38 +894,9 @@ Status KvTierAdapter::put_state_raw(
     std::vector<std::array<uint8_t, 32>> keys;
     const Status key_st = compute_chunk_keys(scope, tokens, keys);
     if (!key_st.ok()) return key_st;
-
-    const kv_tier_scope_t c_scope = to_c_scope(scope);
-    uint8_t state_key[32]{};
-    int32_t rc = kv_tier_compute_state_key(
-        c_scope, keys.back().data(), state_tag, state_key);
-    if (rc != KV_TIER_OK) {
-        return status_from_rc(rc, "kv_tier_compute_state_key failed", __LINE__);
-    }
-
-    const std::size_t total_len = sizeof(KvTierStateHeader) + state_bytes.size();
     std::lock_guard<std::mutex> lock(io_mutex_);
-    if (state_staging_.size() < total_len) state_staging_.resize(total_len);
-    KvTierStateHeader hdr{};
-    hdr.magic = kStateBlobMagic;
-    hdr.version = static_cast<uint32_t>(format);
-    hdr.ring_length = ring_length;
-    hdr.ring_next_position = ring_next_position;
-    hdr.payload_bytes = static_cast<uint64_t>(state_bytes.size());
-    std::memcpy(state_staging_.data(), &hdr, sizeof(hdr));
-    if (!state_bytes.empty()) {
-        std::memcpy(state_staging_.data() + sizeof(hdr),
-                    state_bytes.data(), state_bytes.size());
-    }
-
-    SingleLeaseGuard guard;
-    rc = kv_tier_put_state(
-        handle_, c_scope, state_key, state_staging_.data(), total_len,
-        -1, false, &guard.lease);
-    if (rc != KV_TIER_OK) {
-        return status_from_rc(rc, "kv_tier_put_state failed", __LINE__);
-    }
-    return Status::make_ok();
+    return put_state_with_key_locked(
+        scope, keys.back(), state_tag, state_bytes, ring_length, ring_next_position, format);
 #endif
 }
 
@@ -559,45 +930,10 @@ Status KvTierAdapter::get_state_raw(
     std::vector<std::array<uint8_t, 32>> keys;
     const Status key_st = compute_chunk_keys(scope, tokens, keys);
     if (!key_st.ok()) return key_st;
-
-    const kv_tier_scope_t c_scope = to_c_scope(scope);
-    uint8_t state_key[32]{};
-    int32_t rc = kv_tier_compute_state_key(
-        c_scope, keys.back().data(), state_tag, state_key);
-    if (rc != KV_TIER_OK) {
-        return status_from_rc(rc, "kv_tier_compute_state_key failed", __LINE__);
-    }
-
-    const std::size_t cap = sizeof(KvTierStateHeader) + out_state_bytes.size();
     std::lock_guard<std::mutex> lock(io_mutex_);
-    if (state_staging_.size() < cap) state_staging_.resize(cap);
-    std::size_t got_len = 0u;
-    uint8_t got_tier = 0u;
-    SingleLeaseGuard guard;
-    rc = kv_tier_get_state(
-        handle_, c_scope, state_key, state_staging_.data(), cap,
-        &got_len, &got_tier, 0u, &guard.lease);
-    if (rc != KV_TIER_OK) {
-        return status_from_rc(rc, "kv_tier_get_state failed", __LINE__);
-    }
-    if (got_len < sizeof(KvTierStateHeader)) {
-        return Status::invalid_state("corrupt kv-tier state header", __FILE__, __LINE__);
-    }
-    KvTierStateHeader hdr{};
-    std::memcpy(&hdr, state_staging_.data(), sizeof(hdr));
-    if (hdr.magic != kStateBlobMagic || hdr.version != static_cast<uint32_t>(format) ||
-        hdr.payload_bytes != out_state_bytes.size() ||
-        got_len != sizeof(hdr) + hdr.payload_bytes) {
-        return Status::invalid_state("kv-tier state payload mismatch", __FILE__, __LINE__);
-    }
-    if (!out_state_bytes.empty()) {
-        std::memcpy(out_state_bytes.data(),
-                    state_staging_.data() + sizeof(hdr), out_state_bytes.size());
-    }
-    if (deepest_tier) *deepest_tier = std::max(*deepest_tier, got_tier);
-    out_ring_length = hdr.ring_length;
-    out_ring_next_position = hdr.ring_next_position;
-    return Status::make_ok();
+    return get_state_with_key_locked(
+        scope, keys.back(), state_tag, out_state_bytes,
+        out_ring_length, out_ring_next_position, format, deepest_tier);
 #endif
 }
 
@@ -627,25 +963,149 @@ Status KvTierAdapter::offload_checkpoint(
     (void)stream;
     return Status::unsupported("kv-tier disabled", __FILE__, __LINE__);
 #else
+    if (handle_ == nullptr) {
+        return Status::invalid_state("kv-tier adapter is closed", __FILE__, __LINE__);
+    }
     if (page_ids.empty()) return Status::make_ok();
     const std::size_t page_bytes = ColdPageCodec::packed_page_bytes(kv_pool);
-    const std::size_t total_kv_bytes = page_ids.size() * page_bytes;
-    {
-        std::lock_guard<std::mutex> lock(io_mutex_);
-        if (page_staging_.size() < total_kv_bytes) {
-            page_staging_.resize(total_kv_bytes);
-        }
-        const Status pack_st = codec.pack_pages_to_host(
-            kv_pool, page_ids, page_staging_.data(), total_kv_bytes, stream);
-        if (!pack_st.ok()) return pack_st;
-        // put_pages_raw は io_mutex_ を取らないため、staging 読み出し中も保持して並行利用の競合を防ぐ。
-        const Status put_kv_st = put_pages_raw(
-            scope, tokens, page_staging_.data(), page_bytes, page_ids.size());
-        if (!put_kv_st.ok()) return put_kv_st;
+    if (page_bytes == 0u) {
+        return Status::invalid_argument("kv-tier packed page size is zero", __FILE__, __LINE__);
     }
-    return put_state_raw(
-        scope, tokens.subspan(0u, page_ids.size() * page_tokens_), state_tag,
-        state_bytes, ring_length, ring_next_position, format);
+    const std::size_t needed_tokens = page_ids.size() * page_tokens_;
+    if (tokens.size() < needed_tokens) {
+        return Status::invalid_argument("insufficient tokens for offload_checkpoint",
+                                        __FILE__, __LINE__);
+    }
+    std::vector<std::array<uint8_t, 32>> keys;
+    const Status key_st = compute_chunk_keys(scope, tokens.subspan(0u, needed_tokens), keys);
+    if (!key_st.ok()) return key_st;
+
+    const kv_tier_scope_t c_scope = to_c_scope(scope);
+    std::vector<uint8_t> probe_tiers(keys.size(), KV_TIER_NONE);
+    kv_tier_prefix_result_t existing{};
+    const int32_t probe_rc = kv_tier_lookup_prefix(
+        handle_, c_scope, keys.data()->data(), keys.size(), true, state_tag,
+        probe_tiers.data(), &existing);
+
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    std::vector<std::size_t> put_indices;
+    std::vector<uint8_t> put_was_l2;
+    put_indices.reserve(page_ids.size());
+    put_was_l2.reserve(page_ids.size());
+    const std::size_t matched = (probe_rc == KV_TIER_OK)
+        ? std::min<std::size_t>(existing.matched_chunks, page_ids.size())
+        : 0u;
+    for (std::size_t i = 0u; i < page_ids.size(); ++i) {
+        uint8_t tier = KV_TIER_NONE;
+        if (i < matched) {
+            tier = probe_tiers[i];
+        } else if (probe_rc == KV_TIER_OK && matched > 0u) {
+            kv_tier_prefix_result_t single_res{};
+            uint8_t single_tier = KV_TIER_NONE;
+            const int32_t s_rc = kv_tier_lookup_prefix(
+                handle_, c_scope, keys[i].data(), 1u, false, 0u, &single_tier, &single_res);
+            if (s_rc == KV_TIER_OK && single_res.matched_chunks > 0u) {
+                tier = single_tier;
+            }
+        }
+        if (tier == KV_TIER_L3_SSD) {
+            continue;
+        }
+        const bool is_l2 = (tier == KV_TIER_L1_VRAM || tier == KV_TIER_L2_RAM);
+        if (is_l2 && l2_promoted_keys_.contains(chunk_key_prefix64(keys[i]))) {
+            continue;
+        }
+        put_indices.push_back(i);
+        put_was_l2.push_back(is_l2 ? 1u : 0u);
+    }
+
+    if (probe_rc == KV_TIER_OK && put_indices.empty() && existing.has_state_hit) {
+        return Status::make_ok();
+    }
+
+    const std::size_t delta_pages = put_indices.size();
+    if (delta_pages > 0u) {
+        constexpr std::size_t kMaxPinnedSlotBytes = 32ull * 1024ull * 1024ull;
+        const std::size_t pinned_max_pages =
+            std::max<std::size_t>(1u, kMaxPinnedSlotBytes / page_bytes);
+        const std::size_t codec_max_pages = std::max<std::size_t>(1u, codec.max_batch_pages());
+        const std::size_t chunk_pages =
+            std::min<std::size_t>(delta_pages, std::min(pinned_max_pages, codec_max_pages));
+
+        const Status pin_st = ensure_pinned_ring_locked(chunk_pages * page_bytes);
+        if (!pin_st.ok()) return pin_st;
+
+        std::vector<PageId> delta_page_ids(delta_pages);
+        std::vector<std::array<uint8_t, 32>> delta_keys(delta_pages);
+        for (std::size_t k = 0u; k < delta_pages; ++k) {
+            const std::size_t idx = put_indices[k];
+            delta_page_ids[k] = page_ids[idx];
+            delta_keys[k] = keys[idx];
+        }
+        const std::size_t num_chunks = (delta_pages + chunk_pages - 1u) / chunk_pages;
+        auto launch_chunk = [&](std::size_t c) -> Status {
+            const std::size_t first = c * chunk_pages;
+            const std::size_t count = std::min(chunk_pages, delta_pages - first);
+            const uint32_t slot = static_cast<uint32_t>(c % kPinnedSlots);
+            const Status pack_st = codec.pack_pages_to_host_async(
+                kv_pool, std::span<const PageId>(delta_page_ids.data() + first, count),
+                pinned_host_[slot], count * page_bytes, stream);
+            if (!pack_st.ok()) return pack_st;
+            const hipError_t rec = hipEventRecord(pinned_events_[slot], stream);
+            if (rec != hipSuccess) {
+                return Status::hip_error("kv-tier offload record", hipGetErrorString(rec),
+                                         __FILE__, __LINE__);
+            }
+            pinned_event_recorded_[slot] = true;
+            return Status::make_ok();
+        };
+
+        Status st = launch_chunk(0u);
+        for (std::size_t c = 0u; c < num_chunks && st.ok(); ++c) {
+            const std::size_t first = c * chunk_pages;
+            const std::size_t count = std::min(chunk_pages, delta_pages - first);
+            const uint32_t slot = static_cast<uint32_t>(c % kPinnedSlots);
+            const hipError_t wait = hipEventSynchronize(pinned_events_[slot]);
+            pinned_event_recorded_[slot] = false;
+            if (wait != hipSuccess) {
+                st = Status::hip_error("kv-tier offload wait", hipGetErrorString(wait),
+                                       __FILE__, __LINE__);
+                break;
+            }
+            if (c + 1u < num_chunks) {
+                st = launch_chunk(c + 1u);
+                if (!st.ok()) break;
+            }
+            st = put_pages_with_keys(
+                scope,
+                std::span<const std::array<uint8_t, 32>>(delta_keys.data() + first, count),
+                pinned_host_[slot], page_bytes);
+            if (st.ok()) {
+                for (std::size_t i = 0u; i < count; ++i) {
+                    const uint64_t kh = chunk_key_prefix64(delta_keys[first + i]);
+                    if (put_was_l2[first + i] != 0u) {
+                        if (l2_promoted_keys_.size() >= kMaxPromotedTrackedKeys) {
+                            l2_promoted_keys_.clear();
+                        }
+                        l2_promoted_keys_.insert(kh);
+                    } else {
+                        l2_promoted_keys_.erase(kh);
+                    }
+                }
+            }
+        }
+        const Status sync_st = sync_pinned_ring_locked();
+        if (!st.ok()) return st;
+        if (!sync_st.ok()) return sync_st;
+    }
+
+    if (probe_rc == KV_TIER_OK && existing.matched_chunks == page_ids.size() &&
+        existing.has_state_hit) {
+        return Status::make_ok();
+    }
+
+    return put_state_with_key_locked(
+        scope, keys.back(), state_tag, state_bytes, ring_length, ring_next_position, format);
 #endif
 }
 
@@ -662,7 +1122,8 @@ Status KvTierAdapter::restore_checkpoint(
     uint32_t& out_ring_next_position,
     hipStream_t stream,
     KvTierStateFormat format,
-    uint8_t* deepest_tier) {
+    uint8_t* deepest_tier,
+    std::span<const std::array<uint8_t, 32>> precomputed_keys) {
 #if !defined(SHELF_HAS_KV_TIER) || !SHELF_HAS_KV_TIER
     (void)deepest_tier;
     (void)format;
@@ -677,28 +1138,180 @@ Status KvTierAdapter::restore_checkpoint(
     (void)out_ring_length;
     (void)out_ring_next_position;
     (void)stream;
+    (void)precomputed_keys;
     return Status::unsupported("kv-tier disabled", __FILE__, __LINE__);
 #else
+    if (handle_ == nullptr) {
+        return Status::invalid_state("kv-tier adapter is closed", __FILE__, __LINE__);
+    }
     if (dst_page_ids.size() != matched_pages) {
         return Status::invalid_argument("dst_page_ids size mismatch", __FILE__, __LINE__);
     }
     if (matched_pages == 0u) return Status::make_ok();
     const std::size_t page_bytes = ColdPageCodec::packed_page_bytes(kv_pool);
-    const std::size_t total_kv_bytes = static_cast<std::size_t>(matched_pages) * page_bytes;
-    const std::span<const uint32_t> matched_tokens =
-        tokens.subspan(0u, static_cast<std::size_t>(matched_pages) * page_tokens_);
-    std::vector<uint8_t> local_pages(total_kv_bytes);
-    const Status get_kv_st = get_pages_raw(
-        scope, matched_tokens, matched_pages, local_pages.data(), page_bytes, deepest_tier);
-    if (!get_kv_st.ok()) return get_kv_st;
+    if (page_bytes == 0u) {
+        return Status::invalid_argument("kv-tier packed page size is zero", __FILE__, __LINE__);
+    }
+    const std::size_t staging_page = (page_bytes + 4095u) & ~std::size_t(4095u);
+    if (staging_page < page_bytes) {
+        return Status::invalid_argument("kv-tier page size overflow", __FILE__, __LINE__);
+    }
 
-    const Status unpack_st = codec.unpack_pages_from_host(
-        kv_pool, dst_page_ids, local_pages.data(), total_kv_bytes, stream);
-    if (!unpack_st.ok()) return unpack_st;
+    std::vector<std::array<uint8_t, 32>> computed_keys;
+    std::span<const std::array<uint8_t, 32>> keys_span;
+    if (precomputed_keys.size() >= matched_pages) {
+        keys_span = precomputed_keys.subspan(0u, matched_pages);
+    } else {
+        const std::size_t needed_tokens = static_cast<std::size_t>(matched_pages) * page_tokens_;
+        if (tokens.size() < needed_tokens) {
+            return Status::invalid_argument("insufficient tokens for restore_checkpoint",
+                                            __FILE__, __LINE__);
+        }
+        const Status key_st = compute_chunk_keys(
+            scope, tokens.subspan(0u, needed_tokens), computed_keys);
+        if (!key_st.ok()) return key_st;
+        keys_span = computed_keys;
+    }
 
-    return get_state_raw(
-        scope, matched_tokens, state_tag, out_state_bytes,
-        out_ring_length, out_ring_next_position, format, deepest_tier);
+    constexpr std::size_t kMaxPinnedSlotBytes = 32ull * 1024ull * 1024ull;
+    const std::size_t tier_budget = std::min(config_.l2_capacity_bytes, config_.staging_pool_bytes);
+    const std::size_t tier_max_pages = std::max<std::size_t>(1u, tier_budget / staging_page);
+    const std::size_t pinned_max_pages = std::max<std::size_t>(1u, kMaxPinnedSlotBytes / page_bytes);
+    const std::size_t codec_max_pages = std::max<std::size_t>(1u, codec.max_batch_pages());
+    const std::size_t chunk_pages = std::min<std::size_t>(
+        matched_pages, std::min({tier_max_pages, pinned_max_pages, codec_max_pages}));
+
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    const Status pin_st = ensure_pinned_ring_locked(chunk_pages * page_bytes);
+    if (!pin_st.ok()) return pin_st;
+
+    if (batch_ptrs_.size() < chunk_pages) {
+        batch_ptrs_.resize(chunk_pages);
+        batch_caps_.assign(chunk_pages, page_bytes);
+        batch_lens_.resize(chunk_pages);
+        batch_tiers_.resize(chunk_pages);
+    } else if (batch_caps_.empty() || batch_caps_[0] != page_bytes) {
+        std::fill(batch_caps_.begin(), batch_caps_.begin() + chunk_pages, page_bytes);
+    }
+
+    const kv_tier_scope_t c_scope = to_c_scope(scope);
+    constexpr uint8_t kRestorePinSlot = 7u;
+    uint8_t state_key[32]{};
+    const int32_t sk_rc = kv_tier_compute_state_key(
+        c_scope, keys_span[matched_pages - 1u].data(), state_tag, state_key);
+    if (sk_rc != KV_TIER_OK) {
+        return status_from_rc(sk_rc, "kv_tier_compute_state_key failed", __LINE__);
+    }
+    struct RestorePinGuard {
+        kv_tier_handle_t* handle = nullptr;
+        kv_tier_scope_t scope{};
+        std::span<const std::array<uint8_t, 32>> keys;
+        std::size_t pinned_begin = 0u;
+        std::size_t pinned_end = 0u;
+        const uint8_t* state_key_ptr = nullptr;
+        bool state_pinned = false;
+        void unpin_range(std::size_t upto) {
+            while (pinned_begin < upto && pinned_begin < pinned_end) {
+                (void)kv_tier_unpin_block(
+                    handle, scope, keys[pinned_begin].data(), kRestorePinSlot);
+                ++pinned_begin;
+            }
+        }
+        ~RestorePinGuard() {
+            unpin_range(pinned_end);
+            if (state_pinned && state_key_ptr != nullptr) {
+                (void)kv_tier_unpin_block(handle, scope, state_key_ptr, kRestorePinSlot);
+            }
+        }
+    };
+    RestorePinGuard pin_guard;
+    pin_guard.handle = handle_;
+    pin_guard.scope = c_scope;
+    pin_guard.keys = keys_span;
+    pin_guard.state_key_ptr = state_key;
+    if (kv_tier_pin_block(handle_, c_scope, state_key, kRestorePinSlot) == KV_TIER_OK) {
+        pin_guard.state_pinned = true;
+    } else {
+        return Status::out_of_range("kv-tier restore state evicted before read",
+                                    __FILE__, __LINE__);
+    }
+    for (std::size_t i = 0u; i < matched_pages; ++i) {
+        if (kv_tier_pin_block(handle_, c_scope, keys_span[i].data(), kRestorePinSlot) !=
+            KV_TIER_OK) {
+            return Status::out_of_range("kv-tier restore page evicted before read",
+                                        __FILE__, __LINE__);
+        }
+        pin_guard.pinned_end = i + 1u;
+    }
+
+    Status st = Status::make_ok();
+    std::size_t chunk_idx = 0u;
+    for (std::size_t first = 0u; first < matched_pages; first += chunk_pages) {
+        const std::size_t count = std::min<std::size_t>(chunk_pages, matched_pages - first);
+        const uint32_t slot = static_cast<uint32_t>((chunk_idx++) % kPinnedSlots);
+        if (pinned_event_recorded_[slot]) {
+            const hipError_t wait = hipEventSynchronize(pinned_events_[slot]);
+            pinned_event_recorded_[slot] = false;
+            if (wait != hipSuccess) {
+                st = Status::hip_error("kv-tier restore pinned wait", hipGetErrorString(wait),
+                                       __FILE__, __LINE__);
+                break;
+            }
+        }
+        uint8_t* slot_base = static_cast<uint8_t*>(pinned_host_[slot]);
+        for (std::size_t i = 0u; i < count; ++i) {
+            batch_ptrs_[i] = slot_base + i * page_bytes;
+        }
+        {
+            LeaseVecGuard guard;
+            guard.leases.resize(count);
+            const int32_t rc = kv_tier_get_pages_batch(
+                handle_, c_scope, keys_span[first].data(), count,
+                batch_ptrs_.data(), batch_caps_.data(), batch_lens_.data(), batch_tiers_.data(),
+                0u, guard.leases.data());
+            if (rc != KV_TIER_OK) {
+                st = status_from_rc(rc, "kv_tier_get_pages_batch failed", __LINE__);
+                break;
+            }
+            for (std::size_t i = 0u; i < count; ++i) {
+                if (deepest_tier) *deepest_tier = std::max(*deepest_tier, batch_tiers_[i]);
+                if (batch_tiers_[i] == KV_TIER_NONE || batch_lens_[i] != page_bytes) {
+                    st = Status::out_of_range("kv_tier_get_pages_batch incomplete hit",
+                                              __FILE__, __LINE__);
+                    break;
+                }
+                if (batch_tiers_[i] == KV_TIER_L1_VRAM || batch_tiers_[i] == KV_TIER_L2_RAM) {
+                    if (l2_promoted_keys_.size() >= kMaxPromotedTrackedKeys) {
+                        l2_promoted_keys_.clear();
+                    }
+                    l2_promoted_keys_.insert(chunk_key_prefix64(keys_span[first + i]));
+                } else {
+                    l2_promoted_keys_.erase(chunk_key_prefix64(keys_span[first + i]));
+                }
+            }
+        }
+        pin_guard.unpin_range(first + count);
+        if (!st.ok()) break;
+
+        st = codec.unpack_pages_from_host_async(
+            kv_pool, dst_page_ids.subspan(first, count), slot_base, count * page_bytes, stream);
+        if (!st.ok()) break;
+        const hipError_t rec = hipEventRecord(pinned_events_[slot], stream);
+        if (rec != hipSuccess) {
+            st = Status::hip_error("kv-tier restore record", hipGetErrorString(rec),
+                                   __FILE__, __LINE__);
+            break;
+        }
+        pinned_event_recorded_[slot] = true;
+    }
+
+    if (st.ok()) {
+        st = get_state_with_key_locked(
+            scope, keys_span[matched_pages - 1u], state_tag, out_state_bytes,
+            out_ring_length, out_ring_next_position, format, deepest_tier);
+    }
+    const Status sync_st = sync_pinned_ring_locked();
+    return st.ok() ? sync_st : st;
 #endif
 }
 
@@ -713,6 +1326,10 @@ Result<std::size_t> KvTierAdapter::drain_l2_to_l3() {
     const int32_t rc = kv_tier_drain_l2_to_l3(handle_, &drained);
     if (rc != KV_TIER_OK) {
         return status_from_rc(rc, "kv_tier_drain_l2_to_l3 failed", __LINE__);
+    }
+    {
+        std::lock_guard<std::mutex> lock(io_mutex_);
+        l2_promoted_keys_.clear();
     }
     return drained;
 #endif

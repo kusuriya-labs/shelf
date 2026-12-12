@@ -154,10 +154,31 @@ int main() {
     for (uint32_t i = 0; i < kPageTokens * 2u; ++i) {
         extended_tokens.push_back(50000u + i);
     }
-    auto hit_ext = adapter->lookup_prefix(scope_a, extended_tokens, kStateTag);
+    std::vector<std::array<uint8_t, 32>> ext_keys;
+    std::vector<std::array<uint8_t, 32>> expected_keys;
+    check(adapter->compute_chunk_keys(scope_a, tokens, expected_keys).ok(),
+          "compute_expected_keys");
+    const uint64_t lookups_before = adapter->lookup_prefix_calls();
+    auto hit_ext = adapter->lookup_prefix(scope_a, extended_tokens, kStateTag, 0xFFFFFFFFu, &ext_keys);
     check(hit_ext.ok() && hit_ext.value().matched_chunks == kNumPages &&
-              hit_ext.value().has_state_hit,
-          "lookup_prefix_extended_prompt");
+              hit_ext.value().has_state_hit && ext_keys == expected_keys &&
+              adapter->lookup_prefix_calls() == lookups_before + 1u,
+          "lookup_prefix_extended_prompt_and_keys");
+
+    std::vector<uint8_t> extra_page(kPageBytes, 0x5au);
+    std::vector<uint32_t> extra_tokens = tokens;
+    for (uint32_t i = 0; i < kPageTokens; ++i) extra_tokens.push_back(60000u + i);
+    std::vector<uint8_t> nine_pages(packed_in.size() + kPageBytes);
+    std::memcpy(nine_pages.data(), packed_in.data(), packed_in.size());
+    std::memcpy(nine_pages.data() + packed_in.size(), extra_page.data(), kPageBytes);
+    check(adapter->put_pages_raw(scope_a, extra_tokens, nine_pages.data(), kPageBytes, kNumPages + 1u).ok(),
+          "put_trailing_page_without_state");
+    check(adapter->drain_l2_to_l3().ok(), "drain_after_trailing_page");
+    std::vector<std::array<uint8_t, 32>> back_keys;
+    auto hit_back = adapter->lookup_prefix(scope_a, extra_tokens, kStateTag, 0xFFFFFFFFu, &back_keys);
+    check(hit_back.ok() && hit_back.value().matched_chunks == kNumPages &&
+              hit_back.value().has_state_hit && back_keys == expected_keys,
+          "lookup_prefix_backtracks_to_state_boundary");
 
     std::vector<uint8_t> packed_out(kNumPages * kPageBytes, 0u);
     check(adapter->get_pages_raw(scope_a, tokens, kNumPages, packed_out.data(), kPageBytes).ok(),
