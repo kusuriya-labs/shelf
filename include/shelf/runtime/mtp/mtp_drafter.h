@@ -167,6 +167,8 @@ struct MtpDraftShared {
     uint32_t draft_proposals_stride = 0;
     uint8_t* mask_staging_pinned[2] = {nullptr, nullptr};
     std::size_t mask_staging_bytes = 0u;
+    mutable uint8_t* ring_staging_pinned = nullptr;
+    mutable std::size_t ring_staging_bytes = 0u;
     int32_t* proposals_pinned = nullptr;
     int32_t* proposals_pinned_device = nullptr;
     std::size_t proposals_pinned_elems = 0u;
@@ -211,6 +213,8 @@ struct MtpDrafter {
     int32_t* draft_step_tokens_device = nullptr;
     uint8_t* mask_staging_pinned[2] = {nullptr, nullptr};
     std::size_t mask_staging_bytes = 0u;
+    mutable uint8_t* ring_staging_pinned = nullptr;
+    mutable std::size_t ring_staging_bytes = 0u;
     int32_t* proposals_pinned = nullptr;
     int32_t* proposals_pinned_device = nullptr;
     MtpShardedHeadInfo sharded_head{};
@@ -393,8 +397,11 @@ struct MtpSpecBatchSlot {
     bool use_slot_drafts = false;
     uint32_t remaining_tokens = 0u;
     uint32_t page_tokens = 0u;
+    uint32_t capture_page_tokens = 0u;
     bool ignore_eos = false;
     MtpBoundaryCapture* boundary_capture = nullptr;
+    void (*capture_target_boundary)(void* context, uint32_t position) = nullptr;
+    void* capture_target_context = nullptr;
     const int32_t* precomputed_drafts = nullptr;
     int32_t stop_after_token = -1;
     OnlineNgramMatcher* matcher = nullptr;
@@ -445,9 +452,23 @@ class MtpSnapshotCache {
 
 uint64_t mtp_prefix_key(const std::vector<uint32_t>& tokens, uint32_t position);
 
+Status mtp_seed_drafter_after_restore(MtpDrafter& drafter,
+                                      int32_t next_token,
+                                      uint32_t start_position,
+                                      hipStream_t stream);
+
 Result<MtpDraftSnapshot> mtp_save_draft_snapshot(const MtpDrafter& drafter,
                                                  uint32_t prefix_position,
                                                  hipStream_t stream);
+
+Result<MtpDraftSnapshot> mtp_save_draft_snapshot_at_boundary(
+    MtpDrafter& drafter,
+    uint32_t boundary,
+    uint32_t kv_valid_from,
+    bool sink_valid,
+    bool needs_block_align,
+    uint64_t sample_index,
+    hipStream_t stream);
 
 Status mtp_restore_draft_snapshot(MtpDrafter& drafter,
                                   const MtpDraftSnapshot& snapshot,

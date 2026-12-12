@@ -74,4 +74,4 @@ Verify / AllReduce / Megakernel / KV / Prefix Cache の性能改善を行った�
 | `shelf-bench multi-turn --mtp` | **OFF**（`--mtp` / `--mtp-drafts N` 指定時のみ ON、`N` 省略時はモデルの `default_mtp_drafts`） | `src/apps/bench/kv_tier_common.h`・`src/apps/bench/multi_turn.hip` | 既存 AR ベンチ CLI 互換を維持。MTP ドラフト長（Qwen4-35B-A3B `K=2`）・`auto_verify_budget`（`B=64`）は第 1 節の正本値から変更なし |
 | `ColdPageCodec` バッチ上限（`PrefixCache` 経由） | `256` ページ／回（2 スロット非同期ステージング） | `src/shelf/runtime/prefix_cache.cpp`・`src/shelf/inference/state/cold_page_codec.hip` | `kv-tier` L2/L3 オフロード・復元での GPU パック／アンパックと D2H/H2D を二重バッファ化 |
 | `KvTierAdapter` pinned 転送バッファ | 2 スロット × 最大 `32 MiB`（遅延確保・復元間再利用、`shutdown()` で解放） | `src/shelf/runtime/kv_tier_adapter.cpp` | 復元ごとのページング可能一時バッファ確保と二重 `lookup_prefix` を排除 |
-| MTP `kv-tier` 併用時 `MtpSnapshotCache` 上限 | `max(l1_checkpoints, max(32, min(256, 1 GiB / snapshot_bytes)))` | `src/shelf/engine/serve.hip` | L1 退避後も L2/L3 復元と同期してドラフタ KV リングを復元するため保持枠を拡張 |
+| MTP Prefix Cache 併用時 `MtpSnapshotCache` 上限 | `max(l1_checkpoints, max(32, min(256, 1 GiB / snapshot_bytes)))` | `src/shelf/engine/serve.hip` | 幾何間引き下の L1 保持や L2/L3 退避後でもドラフタ KV リングを復元するため保持枠を拡張（リング転送は pinned ステージング経由） |

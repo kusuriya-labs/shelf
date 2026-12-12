@@ -422,9 +422,6 @@ bool run_serve_batch_standard(shelf::engine::ComputeSession& session,
         return true;
     };
 
-    const uint32_t pdi = session.config().prefill_decode_interval;
-    const bool stagger_mtp_admit =
-        serve.mtp_enabled() && serve.stats().prefix_enabled && pdi != 0u;
     std::size_t next_admit = 0;
 
     auto admit_one = [&](std::size_t idx) -> bool {
@@ -454,16 +451,11 @@ bool run_serve_batch_standard(shelf::engine::ComputeSession& session,
     };
 
     while (next_admit < lanes.size() || done_count < lanes.size()) {
-        uint32_t admitted_this_turn = 0;
         while (next_admit < lanes.size()) {
             if (!admit_one(next_admit++)) {
                 std::vector<shelf::engine::ServeEvent> cancel_ev;
                 serve.cancel_all_inflight(cancel_ev);
                 return false;
-            }
-            ++admitted_this_turn;
-            if (stagger_mtp_admit && serve.has_mtp_active() && admitted_this_turn >= pdi) {
-                break;
             }
         }
         if ((serve.mtp_enabled() && serve.has_mtp_active()) || serve.has_inflight()) {

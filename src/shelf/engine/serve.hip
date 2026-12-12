@@ -79,25 +79,6 @@ void mtp_prefill_progress(void* context, uint32_t processed_tokens, double elaps
     log->last_tokens = processed_tokens;
 }
 
-struct MtpPrefillHooksContext {
-    const ServePrefillHooks* hooks = nullptr;
-    MtpPrefillLog log;
-    bool cancelled = false;
-};
-
-void mtp_prefill_report(void* context, uint32_t processed_tokens, double elapsed_ms) {
-    auto* hooks = static_cast<MtpPrefillHooksContext*>(context);
-    mtp_prefill_progress(&hooks->log, processed_tokens, elapsed_ms);
-    if (hooks->hooks->report) hooks->hooks->report(processed_tokens, elapsed_ms);
-}
-
-bool mtp_prefill_should_stop(void* context) {
-    auto* hooks = static_cast<MtpPrefillHooksContext*>(context);
-    const bool stop = hooks->hooks->should_stop ? hooks->hooks->should_stop() : false;
-    if (stop) hooks->cancelled = true;
-    return stop;
-}
-
 struct MtpRequestTiming {
     std::chrono::steady_clock::time_point submitted_at;
     std::chrono::steady_clock::time_point first_token_at;
@@ -183,7 +164,10 @@ struct MtpRequest {
     std::vector<int32_t> input_tokens;
     runtime::CaptureId prefix_capture = 0u;
     uint32_t tail_position = 0u;
-    shelf::runtime::mtp::MtpDraftSnapshot tail_snapshot;
+    uint32_t tail_kv_valid_from = 0u;
+    bool tail_sink_valid = true;
+    bool tail_needs_block_align = false;
+    uint64_t tail_sample_index = 0u;
     MtpRequestTiming timing;
     double prefill_ms = 0.0;
     bool stochastic = false;
@@ -218,6 +202,36 @@ struct MtpPendingPrefill {
     runtime::JaLangMixRequestState langmix{};
     MtpPrefillLog log{};
     bool ple_history_stale = false;
+    uint32_t save_interval = 0u;
+    uint32_t last_save_position = 0u;
+    uint32_t page_tokens = 0u;
+    uint32_t tail_position = 0u;
+    uint32_t junction_position = 0u;
+
+    bool should_save(uint32_t position, const shelf::runtime::mtp::MtpDrafter& drafter) const noexcept {
+        if (page_tokens == 0u || position == 0u || position % page_tokens != 0u ||
+            position > input_tokens.size() || drafter.ring_pages == 0u) return false;
+        return (save_interval != 0u && last_save_position == 0u) ||
+               position == input_tokens.size() ||
+               position == tail_position || position == junction_position ||
+               (save_interval != 0u && position >= last_save_position &&
+                position - last_save_position >= save_interval);
+    }
+
+    uint32_t warmup_horizon(uint32_t chunk_end, uint32_t prompt_len,
+                            bool will_save, bool before_suffix) const noexcept {
+        if (will_save) return before_suffix ? chunk_end : std::min(prompt_len, chunk_end + 1u);
+        if (save_interval != 0u && last_save_position == 0u) {
+            return std::min(prompt_len, chunk_end + 1u);
+        }
+        uint32_t horizon = prompt_len;
+        if (tail_position > chunk_end) horizon = std::min(horizon, tail_position);
+        if (junction_position > chunk_end) horizon = std::min(horizon, junction_position);
+        if (save_interval != 0u && last_save_position + save_interval > chunk_end) {
+            horizon = std::min(horizon, last_save_position + save_interval);
+        }
+        return horizon;
+    }
 };
 
 struct MtpDeferredWarmup {
@@ -260,29 +274,6 @@ struct MtpServeContext {
     runtime::mtp::MtpSnapshotCache snapshots;
     runtime::OnlineNgramStats completed_ngram_stats{};
     std::unique_ptr<shelf::runtime::PlePrefetchWorker> ple_worker;
-};
-
-struct MtpSnapshotSaveContext {
-    ServeController* controller = nullptr;
-    MtpServeContext* mtp = nullptr;
-    shelf::runtime::mtp::MtpDrafter* drafter = nullptr;
-    const std::vector<int32_t>* input_ids = nullptr;
-    shelf::state::PagedSequenceState* target_sequence = nullptr;
-    uint32_t save_interval = 0u;
-    uint32_t last_save_position = 0u;
-    uint32_t page_tokens = 0u;
-    uint32_t tail_position = 0u;
-    uint32_t junction_position = 0u;
-
-    bool should_save(uint32_t position) const {
-        if (page_tokens == 0u || position == 0u || position % page_tokens != 0u ||
-            position > input_ids->size() || drafter->ring_pages == 0u) return false;
-        return (save_interval != 0u && last_save_position == 0u) ||
-               position == input_ids->size() ||
-               position == tail_position || position == junction_position ||
-               (save_interval != 0u && position >= last_save_position &&
-                position - last_save_position >= save_interval);
-    }
 };
 
 struct MtpBoundaryContext {
@@ -348,13 +339,13 @@ struct ServeController::Impl {
             : (state.config_.prefix_cache_checkpoints != 0u
                    ? state.config_.prefix_cache_checkpoints
                    : shelf::inference::prefix::kAutoCheckpointsMinTarget);
-        if (state.prefix_cache_.has_value() && state.prefix_cache_->kv_tier_active()) {
+        if (state.prefix_cache_.has_value()) {
             std::size_t snap_bytes = snapshot.hidden.size();
             for (const auto& r : snapshot.ring_k) snap_bytes += r.size();
             for (const auto& r : snapshot.ring_v) snap_bytes += r.size();
-            constexpr std::size_t kTierSnapshotHostBudget = 1024ull * 1024ull * 1024ull;
+            constexpr std::size_t kSnapshotHostBudget = 1024ull * 1024ull * 1024ull;
             const uint32_t budget_cap = snap_bytes > 0u
-                ? static_cast<uint32_t>(std::min<std::size_t>(256u, kTierSnapshotHostBudget / snap_bytes))
+                ? static_cast<uint32_t>(std::min<std::size_t>(256u, kSnapshotHostBudget / snap_bytes))
                 : 256u;
             limit = std::max(limit, std::max<uint32_t>(32u, budget_cap));
         }
@@ -634,8 +625,9 @@ struct ServeController::Impl {
         request.prefix_capture = 0u;
         const uint32_t position = request.tail_position;
         const bool usable = tail_eligible && position > 0u &&
-                            !request.tail_snapshot.ring_k.empty() &&
-                            position <= request.sequence->position;
+                            request.sequence != nullptr &&
+                            position <= request.sequence->position &&
+                            request.drafter_slot < mtp.batch.drafters.size();
         if (usable) {
             std::vector<uint32_t> tokens;
             tokens.reserve(position);
@@ -648,21 +640,27 @@ struct ServeController::Impl {
                 tokens.push_back(static_cast<uint32_t>(request.generated_ids[i]));
             }
             if (tokens.size() == position) {
-                const shelf::Status saved = cache->save_output_tail(
-                    capture, *request.sequence, tokens, position, state.stream(), nullptr);
-                if (saved.ok()) {
-                    request.tail_snapshot.key =
-                        shelf::runtime::mtp::mtp_prefix_key(tokens, position);
-                    store_snapshot(std::move(request.tail_snapshot));
-                    if (std::getenv("SHELF_PFXDBG") != nullptr) {
-                        std::fprintf(stderr, "PFXDBG mtp save_output_tail pos=%u ok\n",
-                                     position);
+                auto& drafter = *mtp.batch.drafters[request.drafter_slot];
+                auto snapshot = shelf::runtime::mtp::mtp_save_draft_snapshot_at_boundary(
+                    drafter, position, request.tail_kv_valid_from, request.tail_sink_valid,
+                    request.tail_needs_block_align, request.tail_sample_index, state.stream());
+                if (snapshot.ok()) {
+                    const shelf::Status saved = cache->save_output_tail(
+                        capture, *request.sequence, tokens, position, state.stream(), nullptr);
+                    if (saved.ok()) {
+                        snapshot.value().key =
+                            shelf::runtime::mtp::mtp_prefix_key(tokens, position);
+                        store_snapshot(std::move(snapshot.value()));
+                        if (std::getenv("SHELF_PFXDBG") != nullptr) {
+                            std::fprintf(stderr, "PFXDBG mtp save_output_tail pos=%u ok\n",
+                                         position);
+                        }
+                        return;
                     }
-                    return;
-                }
-                if (std::getenv("SHELF_PFXDBG") != nullptr) {
-                    std::fprintf(stderr, "PFXDBG mtp save_output_tail pos=%u: %s\n",
-                                 position, saved.message().c_str());
+                    if (std::getenv("SHELF_PFXDBG") != nullptr) {
+                        std::fprintf(stderr, "PFXDBG mtp save_output_tail pos=%u: %s\n",
+                                     position, saved.message().c_str());
+                    }
                 }
             }
         }
@@ -692,27 +690,23 @@ struct ServeController::Impl {
         context.active.pop_back();
     }
 
-    shelf::Status mtp_save_boundary(void* opaque, uint32_t position, hipStream_t stream) {
-        auto* context = static_cast<MtpSnapshotSaveContext*>(opaque);
-        if (context == nullptr || context->controller == nullptr ||
-            context->drafter == nullptr || context->target_sequence == nullptr ||
-            context->input_ids == nullptr) {
-            return shelf::Status::make_ok();
-        }
+    shelf::Status mtp_save_boundary(MtpPendingPrefill& req,
+                                    shelf::runtime::mtp::MtpDrafter& drafter,
+                                    uint32_t position, hipStream_t stream) {
         auto* cache = state.prefix_cache_.has_value() ? &state.prefix_cache_.value() : nullptr;
-        if (cache == nullptr || !context->should_save(position)) {
+        if (cache == nullptr || req.sequence == nullptr || !req.should_save(position, drafter)) {
             return shelf::Status::make_ok();
         }
-        const uint32_t mtp_pos = context->drafter->sequence->position;
+        const uint32_t mtp_pos = drafter.sequence->position;
         if (mtp_pos != position && mtp_pos + 1u != position) {
             return shelf::Status::make_ok();
         }
         std::vector<uint32_t> tokens(position);
         for (uint32_t i = 0u; i < position; ++i)
-            tokens[i] = static_cast<uint32_t>((*context->input_ids)[i]);
+            tokens[i] = static_cast<uint32_t>(req.input_tokens[i]);
         const uint64_t saves_before = cache->stats().saves;
         const shelf::Status saved = cache->save_input_boundary(
-            *context->target_sequence, tokens, position, stream, nullptr);
+            *req.sequence, tokens, position, stream, nullptr);
         if (!saved.ok()) {
             if (std::getenv("SHELF_PFXDBG") != nullptr) {
                 std::fprintf(stderr, "PFXDBG mtp save %u: %s\n", position,
@@ -721,13 +715,13 @@ struct ServeController::Impl {
             return shelf::Status::make_ok();
         }
         if (cache->stats().saves == saves_before) return shelf::Status::make_ok();
-        context->last_save_position = position;
+        req.last_save_position = position;
         auto snapshot = shelf::runtime::mtp::mtp_save_draft_snapshot(
-            *context->drafter, position, stream);
+            drafter, position, stream);
         if (snapshot.ok()) {
             snapshot.value().key =
                 shelf::runtime::mtp::mtp_prefix_key(tokens, position);
-            context->controller->impl_->store_snapshot(std::move(snapshot.value()));
+            store_snapshot(std::move(snapshot.value()));
         }
         if (std::getenv("SHELF_PFXDBG") != nullptr) {
             std::fprintf(stderr, "PFXDBG mtp save %u ok\n", position);
@@ -735,8 +729,7 @@ struct ServeController::Impl {
         return shelf::Status::make_ok();
     }
 
-    static void mtp_capture_boundary(void* context, uint32_t position,
-                                     shelf::runtime::mtp::MtpDraftSnapshot& snapshot) {
+    static void mtp_capture_target_boundary(void* context, uint32_t position) {
         auto* boundary = static_cast<MtpBoundaryContext*>(context);
         if (boundary == nullptr || boundary->controller == nullptr ||
             boundary->request == nullptr)
@@ -750,8 +743,12 @@ struct ServeController::Impl {
         const shelf::Status st = cache->capture_boundary(
             request.prefix_capture, *request.sequence, self.state.stream());
         if (!st.ok()) return;
+        const auto& drafter = *self.mtp.batch.drafters[request.drafter_slot];
         request.tail_position = position;
-        request.tail_snapshot = std::move(snapshot);
+        request.tail_kv_valid_from = drafter.kv_valid_from;
+        request.tail_sink_valid = drafter.sink_valid;
+        request.tail_needs_block_align = drafter.needs_block_align;
+        request.tail_sample_index = drafter.sample_index;
     }
 
     void mtp_release_pending(MtpServeContext& context, std::size_t index) {
@@ -892,9 +889,10 @@ struct ServeController::Impl {
             MtpPendingPrefill& req = *mtp.pending_prefill[idx];
             const uint32_t prompt_len = static_cast<uint32_t>(req.input_tokens.size());
             if (req.processed_tokens >= prompt_len) continue;
-            const uint32_t remaining = prompt_len - req.processed_tokens;
-            const uint32_t take = std::min(remaining, budget_left);
-            const uint32_t end = req.processed_tokens + take;
+            const uint32_t end = shelf::runtime::mtp::mtp_prefill_chunk_end(
+                req.processed_tokens, prompt_len, budget_left,
+                req.tail_position, req.junction_position);
+            const uint32_t take = end - req.processed_tokens;
             const bool final_chunk = (end == prompt_len);
             if (final_chunk && output_count >= out_cap) break;
 
@@ -996,9 +994,10 @@ struct ServeController::Impl {
                 const MtpPendingPrefill& req = *mtp.pending_prefill[idx];
                 const uint32_t prompt_len = static_cast<uint32_t>(req.input_tokens.size());
                 if (sim_pos[idx] >= prompt_len) continue;
-                const uint32_t remaining = prompt_len - sim_pos[idx];
-                const uint32_t take = std::min(remaining, next_budget);
-                const uint32_t next_end = sim_pos[idx] + take;
+                const uint32_t next_end = shelf::runtime::mtp::mtp_prefill_chunk_end(
+                    sim_pos[idx], prompt_len, next_budget,
+                    req.tail_position, req.junction_position);
+                const uint32_t take = next_end - sim_pos[idx];
                 const bool next_final = (next_end == prompt_len);
                 if (next_final && next_outputs >= out_cap) break;
                 next_keys.push_back(shelf::runtime::PlePrefetchKey{
@@ -1127,6 +1126,9 @@ struct ServeController::Impl {
             static_cast<uint32_t>(mtp.active.size() + mtp.pending_prefill.size());
         const bool ar_regime = mtp_in_ar_regime(total_concurrent);
 
+        const bool has_prefix = state.prefix_cache_.has_value();
+        const bool radix_prefix =
+            has_prefix && state.prefix_cache_->strategy() == runtime::PrefixCacheStrategy::Radix;
         std::vector<std::size_t> finished_pending_indices;
         for (const PrefillItem& item : items) {
             MtpPendingPrefill& req = *mtp.pending_prefill[item.pending_idx];
@@ -1138,21 +1140,29 @@ struct ServeController::Impl {
                                           chunk_done - req.prefill_started)
                                           .count();
             mtp_prefill_progress(&req.log, item.prompt_end, elapsed_ms);
+            const bool will_save = has_prefix && req.should_save(item.prompt_end, drafter);
+            const bool skip_draft_warmup =
+                (ar_regime || drafter.needs_block_align) &&
+                drafter.window_tokens != 0u && drafter.ring_pages != 0u;
 
             if (!item.final_chunk) {
-                if ((ar_regime || drafter.needs_block_align) &&
-                    drafter.window_tokens != 0u && drafter.ring_pages != 0u) {
+                if (skip_draft_warmup) {
                     if (drafter.kv_valid_from < item.prompt_end) {
                         drafter.kv_valid_from = item.prompt_end;
                         drafter.needs_block_align = true;
                     }
                     drafter.sink_valid = false;
                 } else {
+                    const bool before_suffix = will_save && radix_prefix;
+                    const uint32_t build_end = before_suffix ? item.prompt_end - 1u : item.prompt_end;
+                    const uint32_t horizon = has_prefix
+                        ? req.warmup_horizon(item.prompt_end, prompt_len, will_save, before_suffix)
+                        : prompt_len;
                     const shelf::Status warmup_st =
                         shelf::runtime::mtp::mtp_warmup_draft_from_hidden(
                             drafter, target.normed_token_hidden, item.row_begin,
-                            req.input_tokens.data(), item.prompt_begin, item.prompt_end,
-                            prompt_len, state.stream());
+                            req.input_tokens.data(), item.prompt_begin, build_end,
+                            horizon, state.stream());
                     if (!warmup_st.ok()) {
                         ServeEvent error;
                         error.kind = ServeEvent::Kind::Error;
@@ -1161,6 +1171,49 @@ struct ServeController::Impl {
                         push_event(events, std::move(error));
                         push_terminal(req.external_id);
                         finished_pending_indices.push_back(item.pending_idx);
+                        continue;
+                    }
+                    if (before_suffix) {
+                        const uint32_t last_row = item.prompt_end - 1u;
+                        const shelf::Status cache_st = shelf::runtime::mtp::mtp_cache_target_hidden(
+                            drafter, target, item.row_begin + (last_row - item.prompt_begin),
+                            1u, 0u, state.stream());
+                        if (!cache_st.ok()) {
+                            ServeEvent error;
+                            error.kind = ServeEvent::Kind::Error;
+                            error.request_id = req.external_id;
+                            error.message = "mtp prefill boundary hidden cache failed: " +
+                                            cache_st.message();
+                            push_event(events, std::move(error));
+                            push_terminal(req.external_id);
+                            finished_pending_indices.push_back(item.pending_idx);
+                            continue;
+                        }
+                        drafter.last_tokens.assign(1u, req.input_tokens[last_row]);
+                        drafter.last_position = last_row;
+                        drafter.last_hidden_offset = 0u;
+                    }
+                    if (will_save) {
+                        (void)mtp_save_boundary(req, drafter, item.prompt_end, state.stream());
+                    }
+                    if (before_suffix) {
+                        const shelf::Status tail_st =
+                            shelf::runtime::mtp::mtp_warmup_draft_from_hidden(
+                                drafter, target.normed_token_hidden,
+                                item.row_begin + (item.prompt_end - 1u - item.prompt_begin),
+                                req.input_tokens.data(), item.prompt_end - 1u, item.prompt_end,
+                                std::min(prompt_len, item.prompt_end + 1u), state.stream());
+                        if (!tail_st.ok()) {
+                            ServeEvent error;
+                            error.kind = ServeEvent::Kind::Error;
+                            error.request_id = req.external_id;
+                            error.message = "mtp prefill boundary followup failed: " +
+                                            tail_st.message();
+                            push_event(events, std::move(error));
+                            push_terminal(req.external_id);
+                            finished_pending_indices.push_back(item.pending_idx);
+                            continue;
+                        }
                     }
                 }
                 continue;
@@ -1185,6 +1238,30 @@ struct ServeController::Impl {
             drafter.last_tokens.assign(1u, req.input_tokens[last_row]);
             drafter.last_position = last_row;
             drafter.last_hidden_offset = 0u;
+            const uint32_t build_end =
+                (item.prompt_end - item.prompt_begin) > 1u ? last_row : item.prompt_begin;
+            bool final_warmed = false;
+            if (will_save && !skip_draft_warmup) {
+                if (build_end > item.prompt_begin) {
+                    const shelf::Status warmup_st =
+                        shelf::runtime::mtp::mtp_warmup_draft_from_hidden(
+                            drafter, target.normed_token_hidden, item.row_begin,
+                            req.input_tokens.data(), item.prompt_begin, build_end,
+                            prompt_len, state.stream());
+                    if (!warmup_st.ok()) {
+                        ServeEvent error;
+                        error.kind = ServeEvent::Kind::Error;
+                        error.request_id = req.external_id;
+                        error.message = "mtp prefill final warmup failed: " + warmup_st.message();
+                        push_event(events, std::move(error));
+                        push_terminal(req.external_id);
+                        finished_pending_indices.push_back(item.pending_idx);
+                        continue;
+                    }
+                }
+                (void)mtp_save_boundary(req, drafter, prompt_len, state.stream());
+                final_warmed = true;
+            }
 
             auto admitted = std::make_unique<MtpRequest>();
             admitted->external_id = req.external_id;
@@ -1233,16 +1310,13 @@ struct ServeController::Impl {
                                                                  state.stream());
                 mtp.free_slots.push_back(admitted->drafter_slot);
             } else {
-                const uint32_t build_end =
-                    (item.prompt_end - item.prompt_begin) > 1u ? last_row : item.prompt_begin;
-                if ((ar_regime || drafter.needs_block_align) &&
-                    drafter.window_tokens != 0u && drafter.ring_pages != 0u) {
+                if (skip_draft_warmup) {
                     if (drafter.kv_valid_from < prompt_len) {
                         drafter.kv_valid_from = prompt_len;
                         drafter.needs_block_align = true;
                     }
                     drafter.sink_valid = false;
-                } else if (build_end > item.prompt_begin) {
+                } else if (!final_warmed && build_end > item.prompt_begin) {
                     MtpDeferredWarmup w;
                     w.external_id = admitted->external_id;
                     w.drafter_slot = admitted->drafter_slot;
@@ -1251,6 +1325,11 @@ struct ServeController::Impl {
                     w.prompt_end = build_end;
                     w.prompt_count = prompt_len;
                     mtp.deferred_warmups.push_back(w);
+                }
+                if (has_prefix) {
+                    auto capture = state.prefix_cache_->begin_capture(
+                        *admitted->sequence, state.stream());
+                    if (capture.ok()) admitted->prefix_capture = capture.value();
                 }
                 mtp.active.push_back(std::move(admitted));
             }
@@ -1284,7 +1363,9 @@ struct ServeController::Impl {
         indices.reserve(mtp.active.size());
         ngram_hits_before.reserve(mtp.active.size());
         budget_sessions.reserve(mtp.active.size());
-        const bool capture_boundaries = state.prefix_cache_.has_value();
+        const bool has_extra_spec_state =
+            state.executor().qsa_state_pool != nullptr ||
+            state.executor().ple_conv_state_pool != nullptr;
         uint32_t runnable_requests = 0u;
         for (const auto& req : mtp.active) {
             if (req->generated < req->max_new_tokens) ++runnable_requests;
@@ -1321,7 +1402,7 @@ struct ServeController::Impl {
                     slot.remaining_tokens = std::min(slot.remaining_tokens, allowance);
                 }
             }
-            slot.page_tokens = capture_boundaries ? state.config_.page_tokens : 0u;
+            slot.page_tokens = 0u;
             const uint32_t pos = slot.sequence->position;
             const uint32_t room = pos < slot.drafter->max_seq_len
                 ? slot.drafter->max_seq_len - pos
@@ -1329,8 +1410,25 @@ struct ServeController::Impl {
             desired_k = std::min(desired_k, slot.remaining_tokens > 1u ? slot.remaining_tokens - 1u : 0u);
             if (room < 2u) desired_k = 0u;
             else desired_k = std::min(desired_k, room - 1u);
-            if (slot.page_tokens != 0u) {
-                desired_k = std::min(desired_k, slot.page_tokens - pos % slot.page_tokens - 1u);
+            if (request.prefix_capture != 0u && state.config_.page_tokens != 0u) {
+                const uint32_t pt = state.config_.page_tokens;
+                if (request.ignore_eos) {
+                    const uint32_t prompt_end = static_cast<uint32_t>(request.prompt_tokens);
+                    const uint32_t end_pos = prompt_end + request.max_new_tokens - 1u;
+                    const uint32_t final_boundary = (end_pos / pt) * pt;
+                    if (final_boundary > prompt_end && pos < final_boundary &&
+                        pos + desired_k + 1u > final_boundary) {
+                        const uint32_t to_boundary = final_boundary - pos;
+                        if (to_boundary > 1u) {
+                            desired_k = std::min(desired_k, to_boundary - 1u);
+                        }
+                    }
+                } else if (has_extra_spec_state && request.tail_position == 0u) {
+                    const uint32_t to_boundary = pt - pos % pt;
+                    if (to_boundary > 1u) {
+                        desired_k = std::min(desired_k, to_boundary - 1u);
+                    }
+                }
             }
             const bool stop_pending = !request.ignore_eos &&
                 shelf::scheduling::is_stop_token(state.model().hybrid_config().stop_tokens,
@@ -1381,16 +1479,31 @@ struct ServeController::Impl {
             ngram_hits_before.push_back(
                 slots[j].matcher != nullptr ? slots[j].matcher->stats().hits : 0u);
         }
-        std::vector<shelf::runtime::mtp::MtpBoundaryCapture> boundaries(slots.size());
         std::vector<MtpBoundaryContext> boundary_contexts(slots.size());
         for (std::size_t j = 0u; j < slots.size(); ++j) {
             MtpRequest& request = *mtp.active[indices[j]];
-            if (request.prefix_capture == 0u) continue;
+            if (request.prefix_capture == 0u || state.config_.page_tokens == 0u) continue;
+            const uint32_t pt = state.config_.page_tokens;
+            if (request.ignore_eos) {
+                const uint32_t prompt_end = static_cast<uint32_t>(request.prompt_tokens);
+                const uint32_t end_pos = prompt_end + request.max_new_tokens - 1u;
+                const uint32_t final_boundary = (end_pos / pt) * pt;
+                if (final_boundary <= prompt_end) continue;
+                const uint32_t pos = request.sequence->position;
+                const uint32_t max_end = pos + slots[j].num_drafts + 1u;
+                const uint32_t backup_boundary =
+                    final_boundary > prompt_end + pt ? final_boundary - pt : 0u;
+                const bool near_final = pos < final_boundary && max_end >= final_boundary;
+                const bool near_backup = request.tail_position == 0u &&
+                    backup_boundary > prompt_end && pos < backup_boundary &&
+                    max_end >= backup_boundary;
+                if (!near_final && !near_backup) continue;
+            }
             boundary_contexts[j].controller = this_controller;
             boundary_contexts[j].request = &request;
-            boundaries[j].context = &boundary_contexts[j];
-            boundaries[j].capture = mtp_capture_boundary;
-            slots[j].boundary_capture = &boundaries[j];
+            slots[j].capture_page_tokens = pt;
+            slots[j].capture_target_context = &boundary_contexts[j];
+            slots[j].capture_target_boundary = mtp_capture_target_boundary;
         }
         auto stepped = shelf::runtime::mtp::mtp_spec_step_batch(mtp.batch, slots);
         if (!stepped.ok()) {
@@ -1491,6 +1604,8 @@ struct ServeController::Impl {
     shelf::Result<ServeAdmitResult> mtp_admit(const ServeRequestSpec& request,
                                                const ServePrefillHooks& hooks,
                                                std::vector<ServeEvent>& events) {
+        (void)hooks;
+        (void)events;
         ServeAdmitResult outcome;
         const int64_t external_request_id = request.request_id;
         MtpRequestTiming timing;
@@ -1657,6 +1772,15 @@ struct ServeController::Impl {
                 (void)shelf::state::release_paged_sequence_state(*sequence, state.stream());
                 return outcome;
             }
+            const shelf::Status seeded = shelf::runtime::mtp::mtp_seed_drafter_after_restore(
+                drafter, request.input_ids[restored_tokens], restored_tokens, state.stream());
+            if (!seeded.ok()) {
+                outcome.code = "internal";
+                outcome.message = "mtp snapshot seed failed: " + seeded.message();
+                if (tp != nullptr) (void)tp->on_sequence_released(*sequence);
+                (void)shelf::state::release_paged_sequence_state(*sequence, state.stream());
+                return outcome;
+            }
             if (std::getenv("SHELF_PFXDBG") != nullptr) {
                 std::fprintf(stderr,
                              "PFXDBG mtp restored prefix=%u target=%u mtp=%u last=%u\n",
@@ -1676,145 +1800,39 @@ struct ServeController::Impl {
         }
         runtime::SamplingConfig prefill_sampling = post_thinking.resolve(base_sampling);
         drafter.sampling = prefill_sampling;
-        if (!state.prefix_cache_.has_value()) {
-            auto pending = std::make_unique<MtpPendingPrefill>();
-            pending->external_id = external_request_id;
-            pending->sequence = std::move(sequence);
-            pending->drafter_slot = slot;
-            pending->max_new_tokens = request.max_new_tokens;
-            pending->restored_tokens = restored_tokens;
-            pending->restore_tier = restore_tier;
-            pending->processed_tokens = restored_tokens;
-            pending->input_tokens = request.input_ids;
-            pending->timing = timing;
-            pending->prefill_started = std::chrono::steady_clock::now();
-            pending->ignore_eos = request.ignore_eos;
-            pending->thinking = request.thinking;
-            pending->base_sampling = base_sampling;
-            pending->post_thinking = post_thinking;
-            pending->langmix = std::move(langmix);
-            pending->log.external_id = external_request_id;
-            mtp.pending_prefill.push_back(std::move(pending));
-            outcome.accepted = true;
-            return outcome;
-        }
-        MtpPrefillHooksContext hooks_context;
-        hooks_context.hooks = &hooks;
-        hooks_context.log.external_id = external_request_id;
-        shelf::runtime::mtp::MtpPrefillProgress prefill_progress;
-        prefill_progress.context = &hooks_context;
-        prefill_progress.report = mtp_prefill_report;
-        prefill_progress.should_stop = mtp_prefill_should_stop;
-        prefill_progress.stop_context = &hooks_context;
-        const uint32_t prompt_len = static_cast<uint32_t>(request.input_ids.size());
-        const uint32_t page_tokens = state.config_.page_tokens;
-        const uint32_t tail_position =
-            state.prefix_cache_.has_value() && page_tokens != 0u && prompt_len > page_tokens
-                ? (prompt_len - 1u) / page_tokens * page_tokens
-                : 0u;
-        MtpSnapshotSaveContext snapshot_save;
-        snapshot_save.controller = this_controller;
-        snapshot_save.mtp = &mtp;
-        snapshot_save.drafter = &drafter;
-        snapshot_save.input_ids = &request.input_ids;
-        snapshot_save.target_sequence = sequence.get();
-        snapshot_save.save_interval = state.config_.prefix_cache_save_interval;
-        snapshot_save.page_tokens = page_tokens;
-        snapshot_save.tail_position = tail_position;
-        snapshot_save.junction_position = junction_position;
-        shelf::runtime::mtp::MtpPrefillBoundary boundary;
-        boundary.context = &snapshot_save;
-        if (state.prefix_cache_->strategy() == runtime::PrefixCacheStrategy::Radix) {
-            boundary.save_before_suffix = [](void* opaque, uint32_t position) {
-                return static_cast<MtpSnapshotSaveContext*>(opaque)->should_save(position);
-            };
-        }
-        boundary.save = [](void* opaque, uint32_t position, hipStream_t stream) {
-            auto* context = static_cast<MtpSnapshotSaveContext*>(opaque);
-            return context->controller->impl_->mtp_save_boundary(context, position, stream);
-        };
-        const auto prefill_started = std::chrono::steady_clock::now();
-        auto prefill = shelf::runtime::mtp::mtp_spec_prefill(
-            drafter, state.executor(), *sequence, request.input_ids.data(), prompt_len,
-            prefill_sampling, &prefill_progress, &boundary, restored_tokens, tail_position, junction_position);
-        const double prefill_ms = std::chrono::duration<double, std::milli>(
-                                      std::chrono::steady_clock::now() - prefill_started)
-                                      .count();
-        const bool cancelled = hooks_context.cancelled;
-        if (!prefill.ok()) {
-            if (cancelled) {
-                MtpRequest cancelled_request;
-                cancelled_request.external_id = external_request_id;
-                cancelled_request.prompt_tokens = request.input_ids.size();
-                cancelled_request.timing = timing;
-                cancelled_request.prefill_ms = prefill_ms;
-                mtp_emit_done(events, cancelled_request, "cancelled");
-                outcome.accepted = true;
-                outcome.cancelled = true;
-            } else {
-                outcome.code = "internal";
-                outcome.message = "mtp prefill failed: " + prefill.status().message();
-            }
-            mtp.free_slots.push_back(slot);
-            if (tp != nullptr) (void)tp->on_sequence_released(*sequence);
-            (void)shelf::state::release_paged_sequence_state(*sequence, state.stream());
-            return outcome;
-        }
-
-        auto admitted = std::make_unique<MtpRequest>();
-        admitted->external_id = external_request_id;
-        admitted->sequence = std::move(sequence);
-        admitted->drafter_slot = slot;
-        admitted->pending_token = prefill.value().pending_token;
-        admitted->max_new_tokens = request.max_new_tokens;
-        admitted->restored_tokens = restored_tokens;
-        admitted->restore_tier = restore_tier;
-        admitted->prompt_tokens = request.input_ids.size();
-        admitted->input_tokens = request.input_ids;
-        admitted->generated = 1u;
-        admitted->generated_ids.push_back(prefill.value().pending_token);
-        admitted->timing = timing;
-        admitted->prefill_ms = prefill_ms;
-        admitted->thinking = request.thinking;
-        if (admitted->thinking.close_token >= 0 &&
-            admitted->pending_token == admitted->thinking.close_token) {
-            admitted->thinking_closed = true;
-        }
-        admitted->base_sampling = base_sampling;
-        admitted->post_thinking = post_thinking;
-        admitted->post_thinking.ingest_token(admitted->pending_token);
-        if (state.config_.ngram.enabled) {
-            admitted->ngram.configure(state.config_.ngram);
-            admitted->ngram.ingest_span(admitted->input_tokens);
-            admitted->ngram.ingest_timed(admitted->pending_token);
-        }
-        if (shelf::runtime::ja_langmix_guard_enabled()) {
-            admitted->langmix = std::move(langmix);
-            admitted->langmix.ingest_token(admitted->pending_token);
-            admitted->base_sampling.langmix_guard_flags = admitted->langmix.active_flags();
-        }
-        drafter.sampling = admitted->post_thinking.resolve(admitted->base_sampling);
-        admitted->stochastic = drafter.sampling.temperature != 0.0f;
-        admitted->ignore_eos = request.ignore_eos;
-        admitted->admit_order = ++mtp.next_admit_order;
-        timing_first_token(admitted->timing);
-        push_token(events, external_request_id, prefill.value().pending_token);
-        const bool stop = !admitted->ignore_eos && shelf::scheduling::is_stop_token(
-            state.model().hybrid_config().stop_tokens, prefill.value().pending_token);
-        if (stop || admitted->generated >= admitted->max_new_tokens) {
-            mtp_emit_done(events, *admitted, stop ? "stop" : "length");
-            if (tp != nullptr) (void)tp->on_sequence_released(*admitted->sequence);
-            (void)shelf::state::release_paged_sequence_state(*admitted->sequence,
-                                                             state.stream());
-            mtp.free_slots.push_back(slot);
-            outcome.accepted = true;
-            return outcome;
-        }
+        auto pending = std::make_unique<MtpPendingPrefill>();
+        pending->external_id = external_request_id;
+        pending->sequence = std::move(sequence);
+        pending->drafter_slot = slot;
+        pending->max_new_tokens = request.max_new_tokens;
+        pending->restored_tokens = restored_tokens;
+        pending->restore_tier = restore_tier;
+        pending->processed_tokens = restored_tokens;
+        pending->input_tokens = request.input_ids;
+        pending->timing = timing;
+        pending->prefill_started = std::chrono::steady_clock::now();
+        pending->ignore_eos = request.ignore_eos;
+        pending->thinking = request.thinking;
+        pending->base_sampling = base_sampling;
+        pending->post_thinking = post_thinking;
+        pending->langmix = std::move(langmix);
+        pending->log.external_id = external_request_id;
         if (state.prefix_cache_.has_value()) {
-            auto capture = state.prefix_cache_->begin_capture(*admitted->sequence, state.stream());
-            if (capture.ok()) admitted->prefix_capture = capture.value();
+            const uint32_t prompt_len = static_cast<uint32_t>(request.input_ids.size());
+            const uint32_t page_tokens = state.config_.page_tokens;
+            pending->save_interval = state.config_.prefix_cache_save_interval;
+            pending->page_tokens = page_tokens;
+            const bool skip_aligned_tail =
+                page_tokens != 0u && prompt_len % page_tokens == 0u &&
+                request.max_new_tokens > page_tokens &&
+                state.config_.prefix_cache_save_interval == 0u;
+            pending->tail_position =
+                !skip_aligned_tail && page_tokens != 0u && prompt_len > page_tokens
+                    ? (prompt_len - 1u) / page_tokens * page_tokens
+                    : 0u;
+            pending->junction_position = junction_position;
         }
-        mtp.active.push_back(std::move(admitted));
+        mtp.pending_prefill.push_back(std::move(pending));
         outcome.accepted = true;
         return outcome;
     }
