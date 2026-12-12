@@ -47,12 +47,15 @@ __global__ void cold_page_transfer_kernel(
     uint8_t* __restrict__ k_scale_pool,
     uint8_t* __restrict__ v_scale_pool,
     const PageId* __restrict__ page_ids,
-    uint32_t num_pages,
+    uint32_t vram_num_pages,
     uint32_t k_bytes_per_page,
     uint32_t v_bytes_per_page,
     uint32_t scale_bytes_per_page,
     std::size_t layer_packed_bytes,
-    std::size_t page_packed_bytes) {
+    std::size_t page_packed_bytes,
+    uint8_t* __restrict__ k_host_pool,
+    uint8_t* __restrict__ v_host_pool,
+    uint32_t host_num_pages) {
     const uint32_t batch_idx = blockIdx.x;
     const uint32_t layer = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -65,10 +68,13 @@ __global__ void cold_page_transfer_kernel(
     uint8_t* packed_k = packed_layer;
     uint8_t* packed_v = packed_k + k_bytes_per_page;
 
-    const std::size_t slot_index =
-        static_cast<std::size_t>(layer) * num_pages + page_id;
-    uint8_t* pool_k = k_pool + slot_index * k_bytes_per_page;
-    uint8_t* pool_v = v_pool + slot_index * v_bytes_per_page;
+    const bool is_host =
+        k_host_pool != nullptr && v_host_pool != nullptr && page_id >= vram_num_pages;
+    const std::size_t slot_index = is_host
+        ? (static_cast<std::size_t>(layer) * host_num_pages + (page_id - vram_num_pages))
+        : (static_cast<std::size_t>(layer) * vram_num_pages + page_id);
+    uint8_t* pool_k = (is_host ? k_host_pool : k_pool) + slot_index * k_bytes_per_page;
+    uint8_t* pool_v = (is_host ? v_host_pool : v_pool) + slot_index * v_bytes_per_page;
 
     if constexpr (kPack) {
         copy_slice_bytes(packed_k, pool_k, k_bytes_per_page, tid, stride);
@@ -110,8 +116,12 @@ Status validate_cold_pages(const PagedKVPool& pool, std::span<const PageId> page
 struct PoolByteLayout {
     uint8_t* k_pool = nullptr;
     uint8_t* v_pool = nullptr;
+    uint8_t* k_host_pool = nullptr;
+    uint8_t* v_host_pool = nullptr;
     uint8_t* k_scale_pool = nullptr;
     uint8_t* v_scale_pool = nullptr;
+    uint32_t vram_num_pages = 0u;
+    uint32_t host_num_pages = 0u;
     uint32_t k_bytes_per_page = 0u;
     uint32_t v_bytes_per_page = 0u;
     uint32_t scale_bytes_per_page = 0u;
@@ -125,10 +135,14 @@ Result<PoolByteLayout> describe_pool_layout(const PagedKVPool& pool) {
         return Status::invalid_argument("invalid KV pool geometry", __FILE__, __LINE__);
     }
     PoolByteLayout layout;
+    layout.vram_num_pages = pool.vram_num_pages() != 0u ? pool.vram_num_pages() : pool.num_pages();
+    layout.host_num_pages = pool.host_num_pages();
     if (pool.dtype() == KVCacheDType::ROTG4) {
         const PagedKVPoolRotG4View view = make_paged_kv_rotg4_view(pool);
         layout.k_pool = view.k_pool;
         layout.v_pool = view.v_pool;
+        layout.k_host_pool = view.k_host_pool;
+        layout.v_host_pool = view.v_host_pool;
         layout.k_bytes_per_page = view.k_bytes_per_page;
         layout.v_bytes_per_page = view.v_bytes_per_page;
         layout.scale_bytes_per_page = 0u;
@@ -369,18 +383,20 @@ Status ColdPageCodec::launch_transfer_slot(
         hipLaunchKernelGGL(
             cold_page_transfer_kernel<true>, grid, block, 0, stream,
             chunk_packed, layout.k_pool, layout.v_pool, layout.k_scale_pool,
-            layout.v_scale_pool, d_page_ids_[slot], pool.num_pages(),
+            layout.v_scale_pool, d_page_ids_[slot], layout.vram_num_pages,
             layout.k_bytes_per_page, layout.v_bytes_per_page,
             layout.scale_bytes_per_page, layout.layer_packed_bytes,
-            layout.page_packed_bytes);
+            layout.page_packed_bytes, layout.k_host_pool, layout.v_host_pool,
+            layout.host_num_pages);
     } else {
         hipLaunchKernelGGL(
             cold_page_transfer_kernel<false>, grid, block, 0, stream,
             chunk_packed, layout.k_pool, layout.v_pool, layout.k_scale_pool,
-            layout.v_scale_pool, d_page_ids_[slot], pool.num_pages(),
+            layout.v_scale_pool, d_page_ids_[slot], layout.vram_num_pages,
             layout.k_bytes_per_page, layout.v_bytes_per_page,
             layout.scale_bytes_per_page, layout.layer_packed_bytes,
-            layout.page_packed_bytes);
+            layout.page_packed_bytes, layout.k_host_pool, layout.v_host_pool,
+            layout.host_num_pages);
     }
     const hipError_t launch_err = hipGetLastError();
     if (record_event) {
@@ -454,8 +470,18 @@ Status ColdPageCodec::unpack_pages_device(
             if (!clear.ok()) return clear;
         }
     }
-    return launch_transfer(pool, page_ids, const_cast<void*>(src_device_packed),
-                           false, stream);
+    Status st = launch_transfer(pool, page_ids, const_cast<void*>(src_device_packed),
+                                false, stream);
+    if (!st.ok()) return st;
+    if (pool.is_tiered()) {
+        for (PageId page : page_ids) {
+            if (page >= pool.vram_num_pages()) pool.mark_host_page_written(page);
+        }
+        if (pool.has_pending_host_epoch_updates()) {
+            return pool.sync_host_page_epochs(stream);
+        }
+    }
+    return Status::make_ok();
 }
 
 namespace {
@@ -560,7 +586,17 @@ Status ColdPageCodec::unpack_pages_from_host_async(
                                  __FILE__, __LINE__);
     }
     const Status st = launch_transfer_slot(slot, pool, page_ids, d_staging_[slot], false, stream);
-    return st.ok() ? st : drain_failed_transfer(stream, st);
+    if (!st.ok()) return drain_failed_transfer(stream, st);
+    if (pool.is_tiered()) {
+        for (PageId page : page_ids) {
+            if (page >= pool.vram_num_pages()) pool.mark_host_page_written(page);
+        }
+        if (pool.has_pending_host_epoch_updates()) {
+            Status est = pool.sync_host_page_epochs(stream);
+            if (!est.ok()) return drain_failed_transfer(stream, est);
+        }
+    }
+    return Status::make_ok();
 }
 
 Status ColdPageCodec::pack_pages_to_host(

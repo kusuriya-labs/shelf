@@ -46,6 +46,9 @@ struct PipelineStageRuntimeConfig {
     hipStream_t stream = nullptr;
     std::size_t working_set_reserve_bytes = 0;
     std::uint32_t kv_pool_pages = 0;
+    std::uint32_t kv_vram_tokens = state::kv_vram_tokens_override();
+    std::uint32_t kv_vram_sink_tokens = state::kDefaultVramSinkTokens;
+    state::FarLruConfig kv_l2_cache{};
     ::shelf::runtime::EffectiveRopeProfile rope_profile;
     ::shelf::weights::ModelLoadOptions load_options;
     PipelineStageModelBuilder build_stage_model = nullptr;
@@ -123,6 +126,9 @@ struct PipelineParallelConfig {
     ::shelf::kernel::RotG4KVCacheFormat rotg4_kv_format{};
     gpu::GpuMemoryManager* memory = nullptr;
     std::size_t working_set_reserve_bytes = 0;
+    std::uint32_t kv_vram_tokens = state::kv_vram_tokens_override();
+    std::uint32_t kv_vram_sink_tokens = state::kDefaultVramSinkTokens;
+    state::FarLruConfig kv_l2_cache{};
     ::shelf::runtime::EffectiveRopeProfile rope_profile;
     ::shelf::weights::ModelLoadOptions load_options;
     PipelineStageModelBuilder build_stage_model = nullptr;

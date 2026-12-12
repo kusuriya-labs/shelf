@@ -151,6 +151,9 @@ bool run_single_mode(const MultiTurnBenchOptions& opts,
     cfg.private_target_lm_head = resolved.private_target_lm_head;
     cfg.kv_cache_dtype = opts.kv_dtype;
     cfg.rotg4_kv_format = opts.rotg4_format;
+    cfg.kv_vram_tokens = opts.kv_vram_tokens;
+    cfg.kv_vram_sink_tokens = opts.kv_vram_sink_tokens;
+    cfg.kv_l2_cache = opts.kv_l2_cache;
     cfg.prefix_cache = use_prefix;
     cfg.prefix_cache_checkpoints = static_cast<uint32_t>(opts.l1_checkpoints);
     cfg.prefix_cache_policy = opts.prefix_cache_policy;

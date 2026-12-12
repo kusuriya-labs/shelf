@@ -1480,6 +1480,9 @@ void print_suite_usage(FILE* out) {
         "  --arena-gib N                VRAM arena limit in GiB or auto (default auto = free VRAM minus 0.8 GiB)\n"
         "  --page-tokens N              default KV page size in tokens (default 16)\n"
         "  --kv-cache-dtype SPEC        default KV cache dtype: bf16|fp8|rotg4[:FORMAT] (default bf16)\n"
+        "  --kv-vram-tokens N           cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0 = full VRAM)\n"
+        "  --kv-vram-sink-tokens N      leading sink tokens kept resident in VRAM when L2 offload is active (default 512)\n"
+        "  --kv-l2-cache-mb MODE        far VRAM 8-way LRU cache for L2 Host KV: auto | 0 | N (default auto)\n"
         "  --rope-factor FACTOR         default RoPE scaling: auto | 1 | 2 | 4 (default auto)\n"
         "  --prefill-chunk N            default prefill chunk size (default 0 = auto)\n"
         "  --max-seq-len N              default max sequence length for serve cases (default 0 = auto)\n"
@@ -1667,6 +1670,29 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
             }
             opts.kv_cache_dtype = raw;
             opts.cli_set.kv_cache_dtype = true;
+        } else if (key == "--kv-vram-tokens") {
+            std::string raw;
+            if (!need_value(raw) || !parse_u32_strict(raw, opts.kv_vram_tokens)) {
+                if (error.empty()) error = "invalid --kv-vram-tokens";
+                return false;
+            }
+            opts.cli_set.kv_vram_tokens = true;
+        } else if (key == "--kv-vram-sink-tokens") {
+            std::string raw;
+            if (!need_value(raw) || !parse_u32_strict(raw, opts.kv_vram_sink_tokens) ||
+                opts.kv_vram_sink_tokens >= shelf::state::kDefaultVramSinkTokens) {
+                if (error.empty()) error = "invalid --kv-vram-sink-tokens";
+                return false;
+            }
+            opts.cli_set.kv_vram_sink_tokens = true;
+        } else if (key == "--kv-l2-cache-mb") {
+            std::string raw;
+            if (!need_value(raw) ||
+                !shelf::state::parse_kv_l2_cache_mb(raw.c_str(), opts.kv_l2_cache)) {
+                if (error.empty()) error = "invalid --kv-l2-cache-mb (expected auto, 0, or positive MiB)";
+                return false;
+            }
+            opts.cli_set.kv_l2_cache = true;
         } else if (key == "--rope-factor") {
             std::string raw;
             if (!need_value(raw) || !valid_rope_factor(raw)) {
@@ -1973,6 +1999,7 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
         "model_dir", "device", "devices",
         "tensor_parallel", "tp", "expert_parallel", "ep", "backbone_tp",
         "arena_gib", "page_tokens", "kv_cache_dtype", "rope_factor",
+        "kv_vram_tokens", "kv_vram_sink_tokens", "kv_l2_cache_mb",
         "prefill_chunk", "max_seq_len", "max_num_batched_tokens",
         "max_concurrent_requests", "prefill_decode_interval", "prefix_cache",
         "ple_dir",
@@ -2090,6 +2117,40 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
             opts.kv_cache_dtype = raw;
             opts.rotg4_format = fmt;
         }
+    }
+    if (doc.contains("kv_vram_tokens")) {
+        const auto& v = doc["kv_vram_tokens"];
+        if (!v.is_number_integer() || v.get<int64_t>() < 0 || v.get<int64_t>() > UINT32_MAX) {
+            error = "spec: 'kv_vram_tokens' must be a uint32";
+            return false;
+        }
+        if (!opts.cli_set.kv_vram_tokens) opts.kv_vram_tokens = static_cast<uint32_t>(v.get<int64_t>());
+    }
+    if (doc.contains("kv_vram_sink_tokens")) {
+        const auto& v = doc["kv_vram_sink_tokens"];
+        if (!v.is_number_integer() || v.get<int64_t>() < 0 ||
+            static_cast<uint64_t>(v.get<int64_t>()) >= shelf::state::kDefaultVramSinkTokens) {
+            error = "spec: 'kv_vram_sink_tokens' must be a uint32";
+            return false;
+        }
+        if (!opts.cli_set.kv_vram_sink_tokens) opts.kv_vram_sink_tokens = static_cast<uint32_t>(v.get<int64_t>());
+    }
+    if (doc.contains("kv_l2_cache_mb")) {
+        std::string raw;
+        if (doc["kv_l2_cache_mb"].is_string()) {
+            raw = doc["kv_l2_cache_mb"].get<std::string>();
+        } else if (doc["kv_l2_cache_mb"].is_number_integer()) {
+            raw = std::to_string(doc["kv_l2_cache_mb"].get<int64_t>());
+        } else {
+            error = "spec: 'kv_l2_cache_mb' must be 'auto' or an integer";
+            return false;
+        }
+        shelf::state::FarLruConfig parsed{};
+        if (!shelf::state::parse_kv_l2_cache_mb(raw.c_str(), parsed)) {
+            error = "spec: invalid 'kv_l2_cache_mb': " + raw;
+            return false;
+        }
+        if (!opts.cli_set.kv_l2_cache) opts.kv_l2_cache = parsed;
     }
     if (doc.contains("rope_factor")) {
         std::string rf;

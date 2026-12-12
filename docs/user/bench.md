@@ -82,6 +82,9 @@ Qwen の RoPE 設定はモデルから自動で読み取り、この合計が Ro
 | `--model-dir PATH` | (required) |
 | `--page-tokens N` | (default 16) |
 | `--kv-cache-dtype bf16\|fp8\|rotg4[:FORMAT]` | (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4) |
+| `--kv-vram-tokens N` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0) |
+| `--kv-vram-sink-tokens N` | leading sink tokens kept resident in VRAM (default 512) |
+| `--kv-l2-cache-mb MODE` | far VRAM 8-way LRU cache: auto \| 0 \| N (default auto) |
 | `--rope-factor auto \| 1 \| 2 \| 4` | (default auto) |
 | `--arena-gib N` | (default auto = free VRAM minus 0.8 GiB) |
 | `--moe-cpu` | use AVX2 cold experts (single GPU, EXL3) |
@@ -158,6 +161,9 @@ backbone kernel の allowlist に登録済みで、prefill の throughput は TP
 | `--model-dir PATH` | (required) |
 | `--page-tokens N` | (default 16) |
 | `--kv-cache-dtype bf16\|fp8\|rotg4[:FORMAT]` | (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4) |
+| `--kv-vram-tokens N` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0) |
+| `--kv-vram-sink-tokens N` | leading sink tokens kept resident in VRAM (default 512) |
+| `--kv-l2-cache-mb MODE` | far VRAM 8-way LRU cache: auto \| 0 \| N (default auto) |
 | `--rope-factor auto \| 1 \| 2 \| 4` | (default auto) |
 | `--arena-gib N` | (default auto = free VRAM minus 0.8 GiB) |
 | `--moe-cpu` | use AVX2 cold experts (single GPU, EXL3) |
@@ -277,6 +283,9 @@ byte order は同一ホスト内での比較を前提とする。
 | `--arena-gib N` | VRAM arena limit in GiB or auto (default auto = free VRAM minus 0.8 GiB) |
 | `--page-tokens N` | default KV page size in tokens (default 16) |
 | `--kv-cache-dtype SPEC` | default KV cache dtype: bf16\|fp8\|rotg4[:FORMAT] (default bf16) |
+| `--kv-vram-tokens N` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0 = full VRAM) |
+| `--kv-vram-sink-tokens N` | leading sink tokens kept resident in VRAM when L2 offload is active (default 512) |
+| `--kv-l2-cache-mb MODE` | far VRAM 8-way LRU cache for L2 Host KV: auto \| 0 \| N (default auto) |
 | `--rope-factor FACTOR` | default RoPE scaling: auto \| 1 \| 2 \| 4 (default auto) |
 | `--prefill-chunk N` | default prefill chunk size (default 0 = auto) |
 | `--max-seq-len N` | default max sequence length for serve cases (default 0 = auto) |
@@ -408,6 +417,9 @@ RotG4 を使用する場合は `kv-tier` の契約に従い `:s0`（既定 `rotg
 | `--suffix-tokens N` | suffix token count per context (default: 128) |
 | `--max-new N` | decode tokens per measurement (default: 16) |
 | `--kv-cache-dtype SPEC` | bf16 \| fp8 \| rotg4[:FORMAT] (default: rotg4:k4v4:s0; kv-tier requires :s0 for RotG4) |
+| `--kv-vram-tokens N` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0) |
+| `--kv-vram-sink-tokens N leading sink tokens kept resident in VRAM (default 512)` |  |
+| `--kv-l2-cache-mb MODE` | far VRAM 8-way LRU cache: auto \| 0 \| N (default auto) |
 | `--l1-checkpoints N` | L1 prefix cache checkpoints (default: 4) |
 | `--l2-mib N` | kv-tier L2 host RAM capacity in MiB (default: 2048) |
 | `--l3-mib N` | kv-tier L3 NVMe SSD capacity in MiB (default: 8192) |
@@ -450,6 +462,9 @@ RotG4 を使用する場合は `kv-tier` の契約に従い `:s0`（既定 `rotg
 | `--l2-mib N` | kv-tier L2 host RAM capacity in MiB (default: 2048) |
 | `--l3-mib N` | kv-tier L3 NVMe SSD capacity in MiB (default: 8192) |
 | `--kv-cache-dtype SPEC` | bf16 \| fp8 \| rotg4[:FORMAT] (default: rotg4:k4v4:s0; kv-tier modes require :s0 for RotG4) |
+| `--kv-vram-tokens N` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0) |
+| `--kv-vram-sink-tokens N` | leading sink tokens kept resident in VRAM (default 512) |
+| `--kv-l2-cache-mb MODE` | far VRAM 8-way LRU cache: auto \| 0 \| N (default auto) |
 | `--prefix-cache-policy MODE` | geometric \| keep-all \| tip-only (default: geometric) |
 | `--l3-dir PATH` | temporary L3 directory (default: /tmp/shelf_multi_turn_bench) |
 | `--mtp` | enable MTP speculative decoding (default: off) |

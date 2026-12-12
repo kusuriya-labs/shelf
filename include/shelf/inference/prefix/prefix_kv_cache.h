@@ -121,7 +121,10 @@ class PrefixKVStore {
 
     void set_evict_callback(EvictCallback callback) { evict_callback_ = std::move(callback); }
 
-    Status reclaim_pages(uint32_t rank, uint32_t needed);
+    Status reclaim_pages(uint32_t rank, uint32_t needed,
+                         ::shelf::state::KVReclaimTarget target = ::shelf::state::KVReclaimTarget::Any);
+
+    void migrate_physical_page(uint32_t rank, PageId old_page, PageId new_page);
 
     PrefixKVStats stats() const noexcept;
 
@@ -195,6 +198,8 @@ class PrefixKVStore {
 
     Result<PageId> alloc_hot_page(PageId pool_page,
                                   const std::vector<PageId>& shard_pages);
+    void link_phys_page(uint32_t rank, PageId phys_page, PageId logical_page);
+    void unlink_phys_page(uint32_t rank, PageId phys_page, PageId logical_page);
     void release_hot_refs(PageId page);
     void release_page(PageId page);
 
@@ -208,6 +213,8 @@ class PrefixKVStore {
 
     std::vector<PagedKVPool*> pools_;
     std::vector<std::vector<uint32_t>> shard_hot_index_;
+    std::vector<std::vector<PageId>> phys_head_;
+    std::vector<std::vector<PageId>> logical_next_;
 
     PagedKVPool* kv0_ = nullptr;
     PrefixKVConfig config_;

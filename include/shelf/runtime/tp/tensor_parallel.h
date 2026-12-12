@@ -104,6 +104,9 @@ struct TpRankRuntimeConfig {
     hipStream_t stream = nullptr;
     std::size_t working_set_reserve_bytes = 0;
     std::uint32_t kv_pool_pages = 0;
+    std::uint32_t kv_vram_tokens = state::kv_vram_tokens_override();
+    std::uint32_t kv_vram_sink_tokens = state::kDefaultVramSinkTokens;
+    state::FarLruConfig kv_l2_cache{};
     const DFlash2Config* drafter_config = nullptr;
     std::size_t drafter_weights_bytes = 0;
     std::uint32_t drafter_drafts = 0;
@@ -176,6 +179,11 @@ public:
     }
 
 private:
+    friend class TpCoordinator;
+    struct PreparedRank;
+    static Result<std::unique_ptr<PreparedRank>> prepare(const TpRankRuntimeConfig& config);
+    static Result<std::unique_ptr<TpRankRuntime>> finalize(std::unique_ptr<PreparedRank> prepared);
+
     TpRankRuntime() = default;
     std::size_t kv_budget_bytes_ = 0;
 
@@ -217,6 +225,9 @@ struct TpCoordinatorConfig {
     gpu::GpuMemoryManager* memory = nullptr;
     std::size_t working_set_reserve_bytes = 0;
     std::uint32_t kv_pool_pages = 0;
+    std::uint32_t kv_vram_tokens = state::kv_vram_tokens_override();
+    std::uint32_t kv_vram_sink_tokens = state::kDefaultVramSinkTokens;
+    state::FarLruConfig kv_l2_cache{};
     const DFlash2Config* drafter_config = nullptr;
     std::size_t drafter_weights_bytes = 0;
     std::uint32_t drafter_drafts = 0;

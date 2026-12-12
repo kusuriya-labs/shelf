@@ -2,6 +2,8 @@
 
 #include "bench_runners.h"
 
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/runtime/speculative_budget.h>
 
 #include <cstddef>
@@ -63,6 +65,9 @@ struct ServeCaseOptions {
     int page_tokens = 16;
     std::string kv_cache_dtype = "bf16";
     shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+    uint32_t kv_vram_tokens = shelf::state::kv_vram_tokens_override();
+    uint32_t kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;
+    shelf::state::FarLruConfig kv_l2_cache = shelf::state::default_kv_l2_cache_config();
     std::string rope_factor = "auto";
     int prefill_chunk = 0;
     int max_seq_len = 0;
@@ -194,6 +199,9 @@ struct SuiteCliFlags {
     bool spec_verify_budget = false;
     bool spec_budget_policy = false;
     bool kv_pool_tokens = false;
+    bool kv_vram_tokens = false;
+    bool kv_vram_sink_tokens = false;
+    bool kv_l2_cache = false;
 };
 
 struct SuiteOptions {
@@ -207,6 +215,9 @@ struct SuiteOptions {
     int page_tokens = 16;
     std::string kv_cache_dtype = "bf16";
     shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+    uint32_t kv_vram_tokens = shelf::state::kv_vram_tokens_override();
+    uint32_t kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;
+    shelf::state::FarLruConfig kv_l2_cache = shelf::state::default_kv_l2_cache_config();
     std::string rope_factor = "auto";
     std::string tokens_file;
     int tokens_offset = 0;

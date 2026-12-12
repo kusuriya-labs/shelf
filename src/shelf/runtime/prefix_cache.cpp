@@ -323,7 +323,9 @@ class HostCheckpointBlock {
 
 class PrefixSequenceAdapter final : public PrefixSequence {
  public:
-    explicit PrefixSequenceAdapter(PagedSequenceState& state) : state_(state) {}
+    explicit PrefixSequenceAdapter(PagedSequenceState& state, int device = -1,
+                                   hipStream_t rank_stream = nullptr)
+        : state_(state), device_(device), rank_stream_(rank_stream) {}
 
     PagedKVPool& kv_pool() override { return *state_.kv_pool(); }
     uint32_t position() const override { return state_.position; }
@@ -334,22 +336,41 @@ class PrefixSequenceAdapter final : public PrefixSequence {
     Status append_pages(std::span<const PageId> pages,
                         std::span<const uint8_t> owned,
                         hipStream_t stream) override {
-        return state_.append_pages(pages, owned, stream);
+        std::optional<gpu::ScopedDevice> scope;
+        hipStream_t use = stream;
+        if (device_ >= 0) {
+            auto created = gpu::ScopedDevice::create(device_);
+            if (!created.ok()) return created.status();
+            scope.emplace(created.release());
+            if (rank_stream_ != nullptr) use = rank_stream_;
+        }
+        return state_.append_pages(pages, owned, use);
     }
     Status commit_prefix(uint32_t tokens) override {
         return commit_sequence_append(state_, state_.request_handle(), tokens);
     }
     Status rollback_pages(uint32_t page_count, hipStream_t stream) override {
-        return rollback_sequence_append(state_, page_count, stream);
+        std::optional<gpu::ScopedDevice> scope;
+        hipStream_t use = stream;
+        if (device_ >= 0) {
+            auto created = gpu::ScopedDevice::create(device_);
+            if (!created.ok()) return created.status();
+            scope.emplace(created.release());
+            if (rank_stream_ != nullptr) use = rank_stream_;
+        }
+        return rollback_sequence_append(state_, page_count, use);
     }
 
  private:
     PagedSequenceState& state_;
+    int device_ = -1;
+    hipStream_t rank_stream_ = nullptr;
 };
 
 class PrefixSequenceSetAdapter final : public PrefixSequenceSet {
  public:
-    PrefixSequenceSetAdapter(const PagedSequenceState& source, TpBatchHook* hook) {
+    PrefixSequenceSetAdapter(const PagedSequenceState& source, TpBatchHook* hook,
+                             std::span<const std::pair<int, hipStream_t>> rank_targets = {}) {
         const uint32_t count = hook != nullptr ? hook->on_prefix_rank_count() : 1u;
         ranks_.reserve(count);
         for (uint32_t r = 0; r < count; ++r) {
@@ -361,8 +382,10 @@ class PrefixSequenceSetAdapter final : public PrefixSequenceSet {
                 wrappers_.clear();
                 return;
             }
+            const int dev = r < rank_targets.size() ? rank_targets[r].first : -1;
+            const hipStream_t rstream = r < rank_targets.size() ? rank_targets[r].second : nullptr;
             ranks_.push_back(seq);
-            wrappers_.push_back(std::make_unique<PrefixSequenceAdapter>(*seq));
+            wrappers_.push_back(std::make_unique<PrefixSequenceAdapter>(*seq, dev, rstream));
         }
     }
 
@@ -719,6 +742,13 @@ class FamilyPrefixState {
     uint32_t capture_slots() const noexcept { return capture_slots_; }
 
     std::size_t rank_count() const noexcept { return ranks_.size(); }
+
+    std::vector<std::pair<int, hipStream_t>> rank_targets() const {
+        std::vector<std::pair<int, hipStream_t>> out;
+        out.reserve(ranks_.size());
+        for (const PrefixRank& r : ranks_) out.emplace_back(r.device, r.stream);
+        return out;
+    }
 
     ::shelf::state::StatePoolSet* capture_state_pools(uint32_t rank) noexcept {
         if (rank >= ranks_.size()) return nullptr;
@@ -1600,7 +1630,8 @@ Result<bool> PrefixCache::restore_from_tier(
     }
     const TierHitRecord rec = std::move(*hit_it);
     tier_hits_.erase(hit_it);
-    PrefixSequenceSetAdapter seqs(dst, tp_hook_);
+    const auto rank_targets = state_->rank_targets();
+    PrefixSequenceSetAdapter seqs(dst, tp_hook_, rank_targets);
     if (!seqs.valid() || seqs.rank_count() != 1u) {
         return Status::invalid_state("kv-tier restore requires single-rank sequence",
                                      __FILE__, __LINE__);
@@ -1610,15 +1641,53 @@ Result<bool> PrefixCache::restore_from_tier(
                                     __FILE__, __LINE__);
     }
     PagedKVPool& kv_pool = seqs.rank(0u).kv_pool();
+    if (rec.matched_pages > kv_pool.num_free_pages()) {
+        if (source_tier) *source_tier = 0u;
+        return false;
+    }
     std::vector<PageId> dst_pages;
     dst_pages.reserve(rec.matched_pages);
-    for (uint32_t i = 0u; i < rec.matched_pages; ++i) {
-        auto page_res = kv_pool.allocate();
-        if (!page_res.ok()) {
-            (void)kv_pool.release_many(dst_pages);
-            return page_res.status();
+    if (kv_pool.is_tiered()) {
+        const uint32_t vram_pages = kv_pool.vram_num_pages();
+        const uint32_t sink_pages = std::min<uint32_t>(
+            static_cast<uint32_t>((static_cast<uint64_t>(kv_pool.vram_sink_tokens()) + page_tokens_ - 1u) / page_tokens_),
+            vram_pages / 4u);
+        const uint32_t headroom = std::min<uint32_t>(512u, vram_pages / 8u);
+        const uint32_t vram_budget = vram_pages > headroom ? vram_pages - headroom : vram_pages;
+        const uint32_t want_vram = std::min<uint32_t>(rec.matched_pages, vram_budget);
+        if (kv_pool.num_vram_free_pages() < want_vram) {
+            auto demoted = kv_pool.demote_cached_vram_pages(
+                want_vram - kv_pool.num_vram_free_pages(), stream);
+            if (!demoted.ok()) return demoted.status();
         }
-        dst_pages.push_back(page_res.release());
+        const uint32_t vram_avail = kv_pool.num_vram_free_pages();
+        const uint32_t keep_sink = std::min<uint32_t>(sink_pages, std::min<uint32_t>(rec.matched_pages, vram_avail));
+        const uint32_t rem_vram = std::min<uint32_t>(
+            vram_avail > keep_sink ? vram_avail - keep_sink : 0u,
+            vram_budget > keep_sink ? vram_budget - keep_sink : 0u);
+        const uint32_t keep_tail = std::min<uint32_t>(rec.matched_pages - keep_sink, rem_vram);
+        const uint32_t middle_end = rec.matched_pages - keep_tail;
+        for (uint32_t i = 0u; i < rec.matched_pages; ++i) {
+            const bool prefer_host = (i >= keep_sink && i < middle_end);
+            auto page_res = prefer_host ? kv_pool.allocate_host() : kv_pool.allocate();
+            if (!page_res.ok() && prefer_host) {
+                page_res = kv_pool.allocate();
+            }
+            if (!page_res.ok()) {
+                (void)kv_pool.release_many(dst_pages);
+                return page_res.status();
+            }
+            dst_pages.push_back(page_res.release());
+        }
+    } else {
+        for (uint32_t i = 0u; i < rec.matched_pages; ++i) {
+            auto page_res = kv_pool.allocate();
+            if (!page_res.ok()) {
+                (void)kv_pool.release_many(dst_pages);
+                return page_res.status();
+            }
+            dst_pages.push_back(page_res.release());
+        }
     }
     auto checkpoint = acquire_state_slot(stream);
     if (!checkpoint.ok()) {
@@ -1728,7 +1797,8 @@ Result<bool> PrefixCache::try_restore(
     if (it == aux_->slots.end()) {
         return Status::invalid_state("prefix aux slot missing", __FILE__, __LINE__);
     }
-    PrefixSequenceSetAdapter seqs(dst, tp_hook_);
+    const auto rank_targets = state_->rank_targets();
+    PrefixSequenceSetAdapter seqs(dst, tp_hook_, rank_targets);
     if (!seqs.valid() || seqs.rank_count() != state_->rank_count()) {
         return Status::invalid_state("prefix cache rank sequence missing", __FILE__,
                                      __LINE__);

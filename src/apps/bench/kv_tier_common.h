@@ -1,6 +1,8 @@
 #pragma once
 
 #include <shelf/inference/prefix/prefix_retention.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/kernels/kv_types.h>
 
 #include <cstdint>
@@ -21,6 +23,9 @@ struct KvTierBenchOptions {
     std::string kv_cache_dtype = "rotg4:k4v4:s0";
     shelf::kernel::KVCacheDType kv_dtype = shelf::kernel::KVCacheDType::ROTG4;
     shelf::kernel::RotG4KVCacheFormat rotg4_format{4u, 4u, 0u};
+    uint32_t kv_vram_tokens = shelf::state::kv_vram_tokens_override();
+    uint32_t kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;
+    shelf::state::FarLruConfig kv_l2_cache = shelf::state::default_kv_l2_cache_config();
     uint32_t l1_checkpoints = 4u;
     uint64_t l2_mib = 2048u;
     uint64_t l3_mib = 8192u;
@@ -102,6 +107,9 @@ struct MultiTurnBenchOptions {
     std::string kv_cache_dtype = "rotg4:k4v4:s0";
     shelf::kernel::KVCacheDType kv_dtype = shelf::kernel::KVCacheDType::ROTG4;
     shelf::kernel::RotG4KVCacheFormat rotg4_format{4u, 4u, 0u};
+    uint32_t kv_vram_tokens = shelf::state::kv_vram_tokens_override();
+    uint32_t kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;
+    shelf::state::FarLruConfig kv_l2_cache = shelf::state::default_kv_l2_cache_config();
     std::string prefix_cache_policy_name = "geometric";
     shelf::inference::prefix::PrefixCachePolicy prefix_cache_policy =
         shelf::inference::prefix::PrefixCachePolicy::Geometric;

@@ -1180,14 +1180,40 @@ Status gather_spec_kv_path(PagedSequenceState& sequence, uint32_t position,
                 const auto view = shelf::state::make_paged_kv_rotg4_view(pool);
                 const std::size_t kb = view.k_bytes_per_token;
                 const std::size_t vb = view.v_bytes_per_token;
-                Status st = copy(view.k_pool + dst * kb, view.k_pool + src * kb, kb);
+                const uint32_t vram_pages = view.vram_num_pages != 0u ? view.vram_num_pages : view.num_pages;
+                const bool src_host = view.k_host_pool != nullptr && view.v_host_pool != nullptr &&
+                                      src_page >= vram_pages;
+                const bool dst_host = view.k_host_pool != nullptr && view.v_host_pool != nullptr &&
+                                      dst_page >= vram_pages;
+                const std::size_t src_idx = src_host
+                    ? (static_cast<std::size_t>(layer) * view.host_num_pages + (src_page - vram_pages)) * page_tokens +
+                          src_pos % page_tokens
+                    : (static_cast<std::size_t>(layer) * vram_pages + src_page) * page_tokens +
+                          src_pos % page_tokens;
+                const std::size_t dst_idx = dst_host
+                    ? (static_cast<std::size_t>(layer) * view.host_num_pages + (dst_page - vram_pages)) * page_tokens +
+                          dst_pos % page_tokens
+                    : (static_cast<std::size_t>(layer) * vram_pages + dst_page) * page_tokens +
+                          dst_pos % page_tokens;
+                const uint8_t* src_k = (src_host ? view.k_host_pool : view.k_pool) + src_idx * kb;
+                const uint8_t* src_v = (src_host ? view.v_host_pool : view.v_pool) + src_idx * vb;
+                uint8_t* dst_k = (dst_host ? view.k_host_pool : view.k_pool) + dst_idx * kb;
+                uint8_t* dst_v = (dst_host ? view.v_host_pool : view.v_pool) + dst_idx * vb;
+                Status st = copy(dst_k, src_k, kb);
                 if (!st.ok()) return st;
-                st = copy(view.v_pool + dst * vb, view.v_pool + src * vb, vb);
+                st = copy(dst_v, src_v, vb);
                 if (!st.ok()) return st;
+                if (dst_host && layer + 1u == pool.num_attention_layers()) {
+                    pool.mark_host_page_written(static_cast<shelf::state::PageId>(dst_page));
+                }
             } else {
                 return Status::unsupported("dflash2 tree KV dtype", __FILE__, __LINE__);
             }
         }
+    }
+    if (pool.has_pending_host_epoch_updates()) {
+        Status est = pool.sync_host_page_epochs(stream);
+        if (!est.ok()) return est;
     }
     return Status::make_ok();
 }

@@ -163,6 +163,15 @@ Result<PagedSequenceState> create_paged_sequence_state(
             (void)seq_pool.release_handle(handle);
             return Status::invalid_argument("ring_blocks exceeds the KV pool", __FILE__, __LINE__);
         }
+        if (kv_pool.is_tiered() && kv_pool.num_vram_free_pages() < ring_blocks) {
+            auto demoted = kv_pool.demote_cached_vram_pages(
+                ring_blocks - kv_pool.num_vram_free_pages(), stream);
+            if (!demoted.ok()) {
+                (void)state_pools.release_all(state.slot, stream);
+                (void)seq_pool.release_handle(handle);
+                return demoted.status();
+            }
+        }
         std::vector<PageId> ring;
         ring.reserve(ring_blocks);
         Status acquire = Status::make_ok();
@@ -176,6 +185,15 @@ Result<PagedSequenceState> create_paged_sequence_state(
             (void)state_pools.release_all(state.slot, stream);
             (void)seq_pool.release_handle(handle);
             return acquire;
+        }
+        if (kv_pool.is_tiered()) {
+            Status epoch_st = kv_pool.sync_host_page_epochs(stream);
+            if (!epoch_st.ok()) {
+                for (PageId page : ring) (void)kv_pool.release(page);
+                (void)state_pools.release_all(state.slot, stream);
+                (void)seq_pool.release_handle(handle);
+                return epoch_st;
+            }
         }
         state.block_table.resize(max_blocks_per_seq);
         for (uint32_t i = 0; i < max_blocks_per_seq; ++i) state.block_table[i] = ring[i % ring_blocks];
@@ -310,11 +328,16 @@ Status reserve_sequence_append(
         const uint32_t hot_recent =
             (vram_pages > sink_pages + headroom) ? (vram_pages - sink_pages - headroom) : 0u;
         const uint32_t cur_blocks = static_cast<uint32_t>(seq.block_table.size());
+        uint32_t vram_free = seq.kv_pool_->num_vram_free_pages();
+        if (vram_free < new_blocks) {
+            auto demoted = seq.kv_pool_->demote_cached_vram_pages(new_blocks - vram_free, stream);
+            if (!demoted.ok()) return demoted.status();
+            vram_free = seq.kv_pool_->num_vram_free_pages();
+        }
         uint32_t evict_end = 0u;
         if (required_blocks > sink_pages + hot_recent) {
             evict_end = std::min<uint32_t>(required_blocks - hot_recent, cur_blocks);
         }
-        const uint32_t vram_free = seq.kv_pool_->num_vram_free_pages();
         if (vram_free < new_blocks && cur_blocks > sink_pages + 1u) {
             const uint32_t shortage = new_blocks - vram_free;
             const uint32_t evict_start_cur = std::max<uint32_t>(seq.evict_cursor_, sink_pages);
@@ -330,14 +353,26 @@ Status reserve_sequence_append(
             std::vector<uint32_t> indices;
             pairs.reserve(evict_end - evict_start);
             indices.reserve(evict_end - evict_start);
+            uint32_t new_cursor = evict_start;
+            bool cursor_blocked = false;
             for (uint32_t idx = evict_start; idx < evict_end; ++idx) {
                 const PageId pg = seq.block_table[idx];
-                if (!seq.kv_pool_->is_evictable_vram(pg) ||
-                    seq.kv_pool_->page_sink_slot(pg) != kInvalidSinkSlot) continue;
+                if (pg >= vram_pages || seq.kv_pool_->page_sink_slot(pg) != kInvalidSinkSlot) {
+                    if (!cursor_blocked) new_cursor = idx + 1u;
+                    continue;
+                }
+                if (!seq.kv_pool_->is_evictable_vram(pg)) {
+                    cursor_blocked = true;
+                    continue;
+                }
                 auto host_res = seq.kv_pool_->allocate_host();
-                if (!host_res.ok()) break;
+                if (!host_res.ok()) {
+                    cursor_blocked = true;
+                    break;
+                }
                 pairs.emplace_back(pg, host_res.release());
                 indices.push_back(idx);
+                if (!cursor_blocked) new_cursor = idx + 1u;
             }
             if (!pairs.empty()) {
                 Status ev_st = seq.kv_pool_->evict_pages_to_host(pairs, stream);
@@ -366,10 +401,14 @@ Status reserve_sequence_append(
                                              hipGetErrorString(uerr), __FILE__, __LINE__);
                 }
                 for (const auto& p : pairs) {
+                    if (seq.kv_pool_->cache_refs(p.first) != 0u) {
+                        Status mig_st = seq.kv_pool_->migrate_active_cache_refs(p.first, p.second);
+                        if (!mig_st.ok()) return mig_st;
+                    }
                     (void)seq.kv_pool_->release(p.first);
                 }
             }
-            seq.evict_cursor_ = evict_end;
+            seq.evict_cursor_ = new_cursor;
         }
     }
 
@@ -497,13 +536,67 @@ Status import_sequence_block_table(
         if (!st.ok()) return st;
     }
     const std::size_t old_size = dst.block_table.size();
+    std::vector<std::pair<PageId, PageId>> migrated_pairs;
+    std::vector<uint32_t> migrated_indices;
     for (std::size_t i = 0; i < old_size; ++i) {
-        if (dst.block_table[i] != src.block_table[i]) {
-            return Status::invalid_state(
-                "pipeline mirror block table diverged from stage0", __FILE__, __LINE__);
+        if (dst.block_table[i] == src.block_table[i]) continue;
+        if (dst.kv_pool_->is_tiered() &&
+            dst.block_table[i] < dst.kv_pool_->vram_num_pages() &&
+            src.block_table[i] >= dst.kv_pool_->vram_num_pages() &&
+            src.block_table[i] < dst.kv_pool_->num_pages() &&
+            dst.kv_pool_->is_evictable_vram(dst.block_table[i])) {
+            Status adopt_st = dst.kv_pool_->adopt(src.block_table[i]);
+            if (!adopt_st.ok()) {
+                for (const auto& p : migrated_pairs) (void)dst.kv_pool_->release(p.second);
+                return adopt_st;
+            }
+            migrated_pairs.emplace_back(dst.block_table[i], src.block_table[i]);
+            migrated_indices.push_back(static_cast<uint32_t>(i));
+            continue;
         }
+        for (const auto& p : migrated_pairs) (void)dst.kv_pool_->release(p.second);
+        return Status::invalid_state(
+            "pipeline mirror block table diverged from stage0", __FILE__, __LINE__);
+    }
+    if (!migrated_pairs.empty()) {
+        Status ev_st = dst.kv_pool_->evict_pages_to_host(migrated_pairs, stream);
+        if (!ev_st.ok()) {
+            for (const auto& p : migrated_pairs) (void)dst.kv_pool_->release(p.second);
+            return ev_st;
+        }
+        for (std::size_t k = 0; k < migrated_pairs.size(); ++k) {
+            dst.block_table[migrated_indices[k]] = migrated_pairs[k].second;
+        }
+        const uint32_t dirty_lo = migrated_indices.front();
+        const uint32_t dirty_hi = migrated_indices.back() + 1u;
+        auto device_table = dst.seq_pool_->device_block_table(dst.slot);
+        const hipError_t uerr = hipMemcpyAsync(
+            device_table.data<uint32_t>() + dirty_lo,
+            dst.block_table.data() + dirty_lo,
+            static_cast<std::size_t>(dirty_hi - dirty_lo) * sizeof(uint32_t),
+            hipMemcpyHostToDevice, stream);
+        if (uerr != hipSuccess) {
+            for (std::size_t k = 0; k < migrated_pairs.size(); ++k) {
+                dst.block_table[migrated_indices[k]] = migrated_pairs[k].first;
+                (void)dst.kv_pool_->release(migrated_pairs[k].second);
+            }
+            return Status::hip_error("import_sequence_block_table evict upload",
+                                     hipGetErrorString(uerr), __FILE__, __LINE__);
+        }
+        for (const auto& p : migrated_pairs) {
+            if (dst.kv_pool_->cache_refs(p.first) != 0u) {
+                Status mig_st = dst.kv_pool_->migrate_active_cache_refs(p.first, p.second);
+                if (!mig_st.ok()) return mig_st;
+            }
+            (void)dst.kv_pool_->release(p.first);
+        }
+        dst.evict_cursor_ = src.evict_cursor_;
     }
     if (old_size == src.block_table.size()) {
+        if (dst.kv_pool_->has_pending_host_epoch_updates()) {
+            Status est = dst.kv_pool_->sync_host_page_epochs(stream);
+            if (!est.ok()) return est;
+        }
         return Status::make_ok();
     }
 
@@ -551,6 +644,10 @@ Status import_sequence_block_table(
         return Status::hip_error(
             "import_sequence_block_table hipMemcpyAsync", hipGetErrorString(err),
             __FILE__, __LINE__);
+    }
+    if (dst.kv_pool_->has_pending_host_epoch_updates()) {
+        Status est = dst.kv_pool_->sync_host_page_epochs(stream);
+        if (!est.ok()) return est;
     }
     return Status::make_ok();
 }
@@ -633,8 +730,10 @@ Status PagedSequenceState::append_pages(
         block_table.push_back(page);
     }
     if (kv_pool_->is_tiered()) {
-        evict_cursor_ = std::max<uint32_t>(
-            evict_cursor_, static_cast<uint32_t>(block_table.size()));
+        const uint32_t vram_pages = kv_pool_->vram_num_pages();
+        while (evict_cursor_ < block_table.size() && block_table[evict_cursor_] >= vram_pages) {
+            ++evict_cursor_;
+        }
     }
     auto device_table = seq_pool_->device_block_table(slot);
     const hipError_t err = hipMemcpyAsync(

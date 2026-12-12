@@ -562,7 +562,7 @@ void PagedKVPool::cached_remove(PageId page) {
 
 Result<PageId> PagedKVPool::allocate() {
     if (free_list_.empty() && host_free_list_.empty() && reclaimer_) {
-        (void)reclaimer_(1u);
+        (void)reclaimer_(1u, KVReclaimTarget::Any);
     }
     auto& list = !free_list_.empty() ? free_list_ : host_free_list_;
     if (list.empty()) {
@@ -585,7 +585,7 @@ Result<PageId> PagedKVPool::allocate() {
 
 Result<PageId> PagedKVPool::allocate_host() {
     if (host_free_list_.empty() && reclaimer_) {
-        (void)reclaimer_(1u);
+        (void)reclaimer_(1u, KVReclaimTarget::Host);
     }
     if (host_free_list_.empty()) {
         return Status::insufficient_memory("KV host L2 pool exhausted", __FILE__, __LINE__);
@@ -672,6 +672,98 @@ Status PagedKVPool::evict_pages_to_host(
     return sync_host_page_epochs(stream);
 }
 
+Status PagedKVPool::migrate_active_cache_refs(PageId vram_page, PageId host_page) {
+    if (vram_page >= vram_num_pages_ || host_page < vram_num_pages_ || host_page >= num_pages_) {
+        return Status::out_of_range("migrate_active_cache_refs page id out of range",
+                                    __FILE__, __LINE__);
+    }
+    if (cache_refs_[vram_page] == 0u) return Status::make_ok();
+    if (!page_migrator_) {
+        return Status::invalid_state("migrate_active_cache_refs requires page migrator",
+                                     __FILE__, __LINE__);
+    }
+    if (page_state_[vram_page] != kPageSeq || seq_refs_[vram_page] != 1u ||
+        page_state_[host_page] != kPageSeq || seq_refs_[host_page] != 1u ||
+        cache_refs_[host_page] != 0u) {
+        return Status::invalid_state("migrate_active_cache_refs invalid page state",
+                                     __FILE__, __LINE__);
+    }
+    cache_refs_[host_page] = cache_refs_[vram_page];
+    cache_refs_[vram_page] = 0u;
+    page_migrator_(vram_page, host_page);
+    return Status::make_ok();
+}
+
+Result<uint32_t> PagedKVPool::demote_cached_vram_pages(uint32_t needed, hipStream_t stream) {
+    if (needed == 0u || !is_tiered() || !page_migrator_ || cached_list_.empty()) {
+        return 0u;
+    }
+    uint32_t avail_vram_cached = 0u;
+    for (PageId pg : cached_list_) {
+        if (pg < vram_num_pages_ && page_state_[pg] == kPageCached &&
+            seq_refs_[pg] == 0u && cache_refs_[pg] > 0u &&
+            page_sink_slot(pg) == kInvalidSinkSlot) {
+            ++avail_vram_cached;
+            if (avail_vram_cached >= needed) break;
+        }
+    }
+    if (avail_vram_cached == 0u) return 0u;
+
+    std::vector<PageId> host_pages;
+    host_pages.reserve(avail_vram_cached);
+    for (uint32_t i = 0u; i < avail_vram_cached; ++i) {
+        auto h = allocate_host();
+        if (!h.ok()) break;
+        host_pages.push_back(h.release());
+    }
+    if (host_pages.empty()) return 0u;
+
+    std::vector<std::pair<PageId, PageId>> pairs;
+    pairs.reserve(host_pages.size());
+    for (PageId pg : cached_list_) {
+        if (pairs.size() >= host_pages.size()) break;
+        if (pg < vram_num_pages_ && page_state_[pg] == kPageCached &&
+            seq_refs_[pg] == 0u && cache_refs_[pg] > 0u &&
+            page_sink_slot(pg) == kInvalidSinkSlot) {
+            pairs.emplace_back(pg, host_pages[pairs.size()]);
+        }
+    }
+    for (std::size_t i = pairs.size(); i < host_pages.size(); ++i) {
+        (void)release(host_pages[i]);
+    }
+    if (pairs.empty()) return 0u;
+
+    Status ev_st = evict_pages_to_host(pairs, stream);
+    if (!ev_st.ok()) {
+        for (const auto& p : pairs) (void)release(p.second);
+        return ev_st;
+    }
+
+    for (const auto& p : pairs) {
+        const PageId vram_pg = p.first;
+        const PageId host_pg = p.second;
+        const uint32_t refs = cache_refs_[vram_pg];
+        cached_remove(vram_pg);
+        --cached_count_;
+        cache_refs_[vram_pg] = 0u;
+        page_state_[vram_pg] = kPageFree;
+        free_pos_[vram_pg] = static_cast<uint32_t>(free_list_.size());
+        free_list_.push_back(vram_pg);
+
+        seq_refs_[host_pg] = 0u;
+        in_use_[host_pg] = false;
+        --used_count_;
+        cache_refs_[host_pg] = refs;
+        page_state_[host_pg] = kPageCached;
+        cached_pos_[host_pg] = static_cast<uint32_t>(cached_list_.size());
+        cached_list_.push_back(host_pg);
+        ++cached_count_;
+
+        page_migrator_(vram_pg, host_pg);
+    }
+    return static_cast<uint32_t>(pairs.size());
+}
+
 Result<FarLruStats> PagedKVPool::read_far_lru_stats(hipStream_t stream) const {
     FarLruStats out{};
     if (far_lru_view_.stats == nullptr || far_lru_view_.num_sets == 0u) {
@@ -754,6 +846,8 @@ Status PagedKVPool::retain_cache(PageId page) {
     if (page_state_[page] == kPageFree) {
         free_remove(page);
         page_state_[page] = kPageCached;
+        cached_pos_[page] = static_cast<uint32_t>(cached_list_.size());
+        cached_list_.push_back(page);
         ++cached_count_;
     }
     ++cache_refs_[page];

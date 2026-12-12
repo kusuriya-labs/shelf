@@ -156,17 +156,20 @@ struct TopologyCapacityMember {
     std::uint32_t physical_pages = 0;
     std::uint32_t usable_tokens = 0;
     std::size_t kv_budget_bytes = 0;
+    std::uint32_t vram_pages = 0;
+    std::uint32_t host_pages = 0;
+    std::uint32_t far_lru_slots_per_layer = 0;
 };
 
-// The capacity a distributed launch may actually use. Every rank or stage address the same
-// sequence and page numbers, so the shared capacity is the smallest usable one, and every
-// member must hold at least that many physical pages.
 struct TopologyCapacity {
     std::uint32_t physical_pages = 0;
     std::uint32_t usable_tokens = 0;
     std::uint32_t limiting_member = 0;
     bool consistent = true;
     std::size_t kv_budget_bytes = 0;
+    std::uint32_t vram_pages = 0;
+    std::uint32_t host_pages = 0;
+    std::uint32_t far_lru_slots_per_layer = 0;
 };
 
 // Fails when a member's reported usable tokens do not follow its physical pages (minus the
@@ -182,6 +185,12 @@ Status check_inherited_pages(std::size_t budget_bytes, std::uint32_t inherited_p
                              std::uint32_t kv_heads, std::uint32_t head_dim,
                              kernel::KVCacheDType dtype,
                              kernel::RotG4KVCacheFormat rotg4_format);
+
+bool host_kv_overcommit_allowed() noexcept;
+std::size_t read_available_host_memory_bytes() noexcept;
+Status check_host_kv_memory_budget(std::size_t requested_bytes,
+                                   std::size_t available_host_bytes,
+                                   bool allow_overcommit = host_kv_overcommit_allowed());
 
 // The one memory-plan report Single, TP and PP print. It is the only type that carries the
 // log breakdown: the previous engine-local struct and the TP rank struct duplicated it.

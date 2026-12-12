@@ -155,6 +155,10 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
     budget_inputs.explicit_pages = config.kv_pool_pages;
     budget_inputs.requested_context_tokens =
         static_cast<std::uint64_t>(config.max_seq_len) + 1u;
+    budget_inputs.kv_vram_tokens = config.kv_vram_tokens;
+    budget_inputs.kv_vram_sink_tokens = config.kv_vram_sink_tokens;
+    budget_inputs.max_concurrent_requests = config.max_scheduled_requests;
+    budget_inputs.kv_l2_cache = config.kv_l2_cache;
 
     runtime::LocalRuntimePrepareRequest prepare_request;
     prepare_request.plan = std::move(exec_plan);
@@ -269,6 +273,7 @@ Status PipelineParallelCoordinator::initialize(const PipelineParallelConfig& con
     }
 
     std::uint32_t kv_pages = 0;
+    bool stage0_tiered = false;
     stages_.reserve(config.stages.size());
     for (std::size_t i = 0; i < config.stages.size(); ++i) {
         auto arena = config.memory->arena_for(config.devices[i]);
@@ -294,10 +299,17 @@ Status PipelineParallelCoordinator::initialize(const PipelineParallelConfig& con
         stage_config.kv_cache_dtype = config.kv_cache_dtype;
         stage_config.rotg4_kv_format = config.rotg4_kv_format;
         stage_config.working_set_reserve_bytes = config.working_set_reserve_bytes;
-        stage_config.kv_pool_pages = i == 0 ? 0u : kv_pages;
-        if (!stage_config.tp.devices.empty() && i != 0 &&
-            stage_config.tp.kv_pool_pages == 0u) {
-            stage_config.tp.kv_pool_pages = kv_pages;
+        stage_config.kv_vram_tokens = config.kv_vram_tokens;
+        stage_config.kv_vram_sink_tokens = config.kv_vram_sink_tokens;
+        stage_config.kv_l2_cache = config.kv_l2_cache;
+        stage_config.kv_pool_pages = (i == 0 || stage0_tiered) ? 0u : kv_pages;
+        if (!stage_config.tp.devices.empty()) {
+            stage_config.tp.kv_vram_tokens = config.kv_vram_tokens;
+            stage_config.tp.kv_vram_sink_tokens = config.kv_vram_sink_tokens;
+            stage_config.tp.kv_l2_cache = config.kv_l2_cache;
+            if (i != 0 && !stage0_tiered && stage_config.tp.kv_pool_pages == 0u) {
+                stage_config.tp.kv_pool_pages = kv_pages;
+            }
         }
         stage_config.rope_profile = config.rope_profile;
         stage_config.load_options = config.load_options;
@@ -307,14 +319,14 @@ Status PipelineParallelCoordinator::initialize(const PipelineParallelConfig& con
         stages_.push_back(stage_result.release());
         if (i == 0) {
             kv_pages = stages_.back()->kv_pool_pages();
+            stage0_tiered = stages_.back()->kv_pool().is_tiered();
         } else {
-            // Later stages inherit stage 0's page count so every stage holds the same pages.
-            // The inherited count must fit this stage's own pre-KV budget; the planning safety
-            // margin is not part of that check.
             if (stages_.back()->kv_pool_pages() < kv_pages)
                 return Status::insufficient_memory("pipeline stage KV pool is too small", __FILE__, __LINE__);
+            const std::uint32_t vram_check_pages =
+                stage0_tiered ? stages_.back()->kv_pool().vram_num_pages() : kv_pages;
             Status fits = check_inherited_pages(
-                stages_.back()->kv_budget_bytes(), kv_pages, config.page_tokens,
+                stages_.back()->kv_budget_bytes(), vram_check_pages, config.page_tokens,
                 stages_.back()->kv_geometry().num_attention_layers,
                 stages_.back()->kv_geometry().kv_heads,
                 stages_.back()->kv_geometry().head_dim, config.kv_cache_dtype,
@@ -332,6 +344,9 @@ Status PipelineParallelCoordinator::initialize(const PipelineParallelConfig& con
         members[i].kv_budget_bytes = stages_[i]->kv_budget_bytes();
         members[i].physical_pages = stages_[i]->kv_pool_pages();
         members[i].usable_tokens = stages_[i]->kv_usable_tokens();
+        members[i].vram_pages = stages_[i]->kv_pool().vram_num_pages();
+        members[i].host_pages = stages_[i]->kv_pool().host_num_pages();
+        members[i].far_lru_slots_per_layer = stages_[i]->kv_pool().far_lru_view().slots_per_layer;
     }
     auto capacity = topology_capacity(members.data(), members.size(), page_tokens_);
     if (!capacity.ok()) return capacity.status();

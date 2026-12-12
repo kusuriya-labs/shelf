@@ -19,6 +19,12 @@ namespace state {
 
 inline constexpr uint32_t kDefaultVramSinkTokens = 0xFFFFFFFFu;
 
+enum class KVReclaimTarget : uint8_t {
+    Any = 0,
+    Vram = 1,
+    Host = 2,
+};
+
 uint32_t kv_vram_tokens_override() noexcept;
 uint32_t kv_sink_tokens_override() noexcept;
 
@@ -208,6 +214,12 @@ class PagedKVPool {
         std::span<const std::pair<PageId, PageId>> pairs,
         hipStream_t stream);
 
+    Status migrate_active_cache_refs(PageId vram_page, PageId host_page);
+
+    Result<uint32_t> demote_cached_vram_pages(uint32_t needed, hipStream_t stream);
+
+    void mark_host_page_written(PageId page) { bump_host_page_epoch(page); }
+
     Status sync_host_page_epochs(hipStream_t stream);
 
     bool has_pending_host_epoch_updates() const noexcept {
@@ -294,7 +306,8 @@ class PagedKVPool {
     uint32_t cache_refs(PageId page) const noexcept { return page < cache_refs_.size() ? cache_refs_[page] : 0u; }
     bool is_evictable_vram(PageId page) const noexcept {
         return page < vram_num_pages_ && page < seq_refs_.size() &&
-               seq_refs_[page] == 1u && cache_refs_[page] == 0u;
+               seq_refs_[page] == 1u &&
+               (cache_refs_[page] == 0u || static_cast<bool>(page_migrator_));
     }
     uint32_t num_free_pages() const noexcept { return num_pages_ - used_count_; }
 
@@ -308,7 +321,8 @@ class PagedKVPool {
         return static_cast<uint32_t>(host_free_list_.size());
     }
 
-    void set_reclaimer(std::function<bool(uint32_t)> reclaimer, const void* owner = nullptr) {
+    void set_reclaimer(std::function<bool(uint32_t, KVReclaimTarget)> reclaimer,
+                       const void* owner = nullptr) {
         reclaimer_owner_ = owner;
         reclaimer_ = std::move(reclaimer);
     }
@@ -316,6 +330,18 @@ class PagedKVPool {
     void clear_reclaimer(const void* owner) {
         if (reclaimer_owner_ == owner) set_reclaimer({});
     }
+
+    void set_page_migrator(std::function<void(PageId, PageId)> migrator,
+                           const void* owner = nullptr) {
+        page_migrator_owner_ = owner;
+        page_migrator_ = std::move(migrator);
+    }
+
+    void clear_page_migrator(const void* owner) {
+        if (page_migrator_owner_ == owner) set_page_migrator({});
+    }
+
+    bool has_page_migrator() const noexcept { return static_cast<bool>(page_migrator_); }
 
     std::size_t used_bytes() const noexcept {
         const std::size_t fb = free_bytes();
@@ -396,8 +422,10 @@ class PagedKVPool {
     std::vector<uint32_t> cached_pos_;
     uint32_t shared_pages_ = 0;
     uint32_t cached_count_ = 0;
-    std::function<bool(uint32_t)> reclaimer_;
+    std::function<bool(uint32_t, KVReclaimTarget)> reclaimer_;
     const void* reclaimer_owner_ = nullptr;
+    std::function<void(PageId, PageId)> page_migrator_;
+    const void* page_migrator_owner_ = nullptr;
 
     std::size_t reserved_bytes_;
     uint32_t used_count_;

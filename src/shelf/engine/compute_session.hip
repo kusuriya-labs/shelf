@@ -2,6 +2,7 @@
 
 #include "compute_session_impl.h"
 
+#include <shelf/core/gpu/scoped_device.h>
 #include <shelf/core/memory/size_format.h>
 #include <shelf/inference/execution/gemm_lt.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
@@ -55,9 +56,9 @@ using MemoryPlan = runtime::MemoryPlanReport;
 
 void print_host_memory(const std::vector<std::size_t>& embeddings,
                        std::size_t ple_bytes, std::size_t offload_bytes,
-                       std::size_t prefix_bytes, const char* scope = "",
-                       const char* unit = "rank") {
-    std::size_t total = prefix_bytes + ple_bytes + offload_bytes;
+                       std::size_t prefix_bytes, std::size_t kv_host_bytes = 0u,
+                       const char* scope = "", const char* unit = "rank") {
+    std::size_t total = prefix_bytes + ple_bytes + offload_bytes + kv_host_bytes;
     for (std::size_t bytes : embeddings) total += bytes;
     if (total == 0u) return;
     fprintf(stderr, "MEMORY_PLAN host memory%s\n", scope);
@@ -77,6 +78,10 @@ void print_host_memory(const std::vector<std::size_t>& embeddings,
     if (offload_bytes != 0u) {
         fprintf(stderr, "  offload experts      %s\n",
                 gpu::format_gib(offload_bytes).c_str());
+    }
+    if (kv_host_bytes != 0u) {
+        fprintf(stderr, "  KV Host L2 (pinned)  %s\n",
+                gpu::format_gib(kv_host_bytes).c_str());
     }
     if (prefix_bytes != 0u) {
         fprintf(stderr, "  prefix checkpoint    %s\n",
@@ -185,6 +190,12 @@ Status ComputeSession::initialize(const ComputeConfig& config,
     if (state.config_.pipeline_parallel == 0) {
         return Status::invalid_argument(
             "pipeline_parallel must be positive", __FILE__, __LINE__);
+    }
+    if (state.config_.kv_vram_tokens > 0u &&
+        state.config_.kv_cache_dtype != kernel::KVCacheDType::ROTG4) {
+        std::fprintf(stderr,
+                     "[kv_l2] --kv-vram-tokens=%u ignored: host L2 KV offload requires --kv-cache-dtype rotg4\n",
+                     state.config_.kv_vram_tokens);
     }
     if (state.config_.mtp &&
         state.config_.kv_cache_dtype == kernel::KVCacheDType::ROTG4) {
@@ -612,6 +623,13 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
         return prepared.status();
     }
     const runtime::MemoryBudgetDecision& budget = prepared.value().budget;
+    if (budget.host_pages > 0u) {
+        const std::size_t host_kv_bytes =
+            static_cast<std::size_t>(budget.host_pages) * budget.page_bytes;
+        Status host_ok = runtime::check_host_kv_memory_budget(
+            host_kv_bytes, runtime::read_available_host_memory_bytes());
+        if (!host_ok.ok()) return host_ok;
+    }
     const uint32_t physical_capacity_tokens = budget.usable_tokens;
     fprintf(stderr,
             "MEMORY_PLAN reserve: executor=%s prefix=%s (state %s capture %s) draft=%s "
@@ -698,7 +716,8 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     print_host_memory({static_cast<std::size_t>(host_bytes.embedding)},
                       static_cast<std::size_t>(host_bytes.ple_table),
                       static_cast<std::size_t>(host_bytes.offload_experts),
-                      state.prefix_cache_.has_value() ? state.prefix_cache_->reserved_bytes() : 0u);
+                      state.prefix_cache_.has_value() ? state.prefix_cache_->reserved_bytes() : 0u,
+                      state.local_.kv_pool().host_reserved_bytes());
 
     if (std::getenv("SHELF_BATCH_TRACE") != nullptr) {
         const std::size_t left = state.arena_->capacity() - state.arena_->used();
@@ -826,6 +845,9 @@ Status ComputeSession::initialize_pipeline_parallel() {
     pp_config.rotg4_kv_format = state.config_.rotg4_kv_format;
     pp_config.memory = &*state.memory_;
     pp_config.working_set_reserve_bytes = state.config_.working_set_reserve_bytes;
+    pp_config.kv_vram_tokens = state.config_.kv_vram_tokens;
+    pp_config.kv_vram_sink_tokens = state.config_.kv_vram_sink_tokens;
+    pp_config.kv_l2_cache = state.config_.kv_l2_cache;
     if (state.config_.rope_profile.has_value()) {
         pp_config.rope_profile = *state.config_.rope_profile;
     }
@@ -855,6 +877,9 @@ Status ComputeSession::initialize_pipeline_parallel() {
             tp.rotg4_kv_format = state.config_.rotg4_kv_format;
             tp.memory = &*state.memory_;
             tp.working_set_reserve_bytes = state.config_.working_set_reserve_bytes;
+            tp.kv_vram_tokens = state.config_.kv_vram_tokens;
+            tp.kv_vram_sink_tokens = state.config_.kv_vram_sink_tokens;
+            tp.kv_l2_cache = state.config_.kv_l2_cache;
             tp.prefix_cache = state.config_.prefix_cache;
             tp.prefix_checkpoints = state.config_.prefix_cache_checkpoints;
             tp.prefix_spec_ring_bytes = state.config_.prefix_cache_spec_ring_bytes;
@@ -917,10 +942,21 @@ Status ComputeSession::initialize_pipeline_parallel() {
     for (std::size_t index = 0; index < state.pp_coordinator_->stage_count(); ++index) {
         host_embeddings.push_back(state.pp_coordinator_->stage(index).host_pinned_bytes());
     }
+    std::size_t pp_host_kv = 0u;
+    for (std::size_t index = 0; index < state.pp_coordinator_->stage_count(); ++index) {
+        auto& st = state.pp_coordinator_->stage(index);
+        if (st.tp() != nullptr) {
+            for (int r = 0; r < st.tp()->tp_size(); ++r) {
+                pp_host_kv += st.tp()->rank(static_cast<std::size_t>(r)).kv_pool().host_reserved_bytes();
+            }
+        } else {
+            pp_host_kv += st.kv_pool().host_reserved_bytes();
+        }
+    }
     char host_scope[32];
     std::snprintf(host_scope, sizeof(host_scope), " pipeline=%u",
                   static_cast<unsigned>(state.config_.pipeline_parallel));
-    print_host_memory(host_embeddings, 0u, 0u, 0u, host_scope, "stage");
+    print_host_memory(host_embeddings, 0u, 0u, 0u, pp_host_kv, host_scope, "stage");
 
     runtime::ContinuousBatcherConfig batcher_config;
     batcher_config.max_num_batched_tokens = state.exec_max_tokens_;
@@ -956,6 +992,9 @@ Status ComputeSession::initialize_tensor_parallel() {
     tp_config.rotg4_kv_format = state.config_.rotg4_kv_format;
     tp_config.memory = &*state.memory_;
     tp_config.working_set_reserve_bytes = state.config_.working_set_reserve_bytes;
+    tp_config.kv_vram_tokens = state.config_.kv_vram_tokens;
+    tp_config.kv_vram_sink_tokens = state.config_.kv_vram_sink_tokens;
+    tp_config.kv_l2_cache = state.config_.kv_l2_cache;
     tp_config.prefix_cache = state.config_.prefix_cache;
     tp_config.prefix_checkpoints = state.config_.prefix_cache_checkpoints;
     tp_config.prefix_spec_ring_bytes = state.config_.prefix_cache_spec_ring_bytes;
@@ -1103,10 +1142,13 @@ Status ComputeSession::initialize_tensor_parallel() {
     host_embeddings.reserve(static_cast<std::size_t>(state.tp_coordinator_->tp_size()));
     std::uint64_t host_ple = 0u;
     std::uint64_t host_offload = 0u;
+    std::size_t total_kv_host_bytes = 0u;
     for (int r = 0; r < state.tp_coordinator_->tp_size(); ++r) {
         const shelf::runtime::TpRankModel* rank_model =
             state.tp_coordinator_->rank(static_cast<std::size_t>(r)).rank_model();
         host_embeddings.push_back(rank_model != nullptr ? rank_model->host_pinned_bytes() : 0u);
+        total_kv_host_bytes +=
+            state.tp_coordinator_->rank(static_cast<std::size_t>(r)).kv_pool().host_reserved_bytes();
         if (rank_model == nullptr) continue;
         host_offload += rank_model->host_offload_expert_bytes();
         if (r == 0) host_ple = rank_model->host_ple_table_bytes();
@@ -1116,7 +1158,7 @@ Status ComputeSession::initialize_tensor_parallel() {
     print_host_memory(host_embeddings, static_cast<std::size_t>(host_ple),
                       static_cast<std::size_t>(host_offload),
                       state.prefix_cache_.has_value() ? state.prefix_cache_->reserved_bytes() : 0u,
-                      host_scope);
+                      total_kv_host_bytes, host_scope);
 
     return Status::make_ok();
 }
@@ -1400,6 +1442,27 @@ Status ComputeSession::shutdown() {
     first_error = release_requests();
 
     if (state.tp_coordinator_ != nullptr) {
+        for (int r = 0; r < state.tp_coordinator_->tp_size(); ++r) {
+            auto& rank = state.tp_coordinator_->rank(static_cast<std::size_t>(r));
+            if (!rank.local().kv_pool_ready() || !rank.kv_pool().has_far_lru()) continue;
+            auto scope = shelf::gpu::ScopedDevice::create(rank.device_id());
+            if (!scope.ok()) continue;
+            const auto lru_res = rank.kv_pool().read_far_lru_stats(rank.stream());
+            if (lru_res.ok() && lru_res.value().total_lookups > 0u) {
+                const auto& st = lru_res.value();
+                const double rate = 100.0 * static_cast<double>(st.hits) /
+                                    static_cast<double>(st.total_lookups);
+                fprintf(stderr,
+                        "kv l2 far-lru stats [rank=%d]: lookups=%llu hits=%llu (%.2f%%) misses=%llu overflows=%llu\n",
+                        r,
+                        static_cast<unsigned long long>(st.total_lookups),
+                        static_cast<unsigned long long>(st.hits),
+                        rate,
+                        static_cast<unsigned long long>(st.misses),
+                        static_cast<unsigned long long>(st.overflow_fallbacks));
+                fflush(stderr);
+            }
+        }
         Status st = state.tp_coordinator_->shutdown();
         if (!st.ok() && first_error.ok()) first_error = st;
         state.tp_coordinator_ = nullptr;
@@ -1551,14 +1614,29 @@ runtime::KVCapacitySnapshot ComputeSession::kv_capacity_snapshot() const {
 }
 
 bool ComputeSession::far_lru_active() const noexcept {
-    if (!impl_ || impl_->shutdown_ || !impl_->local_.kv_pool_ready()) {
+    if (!impl_ || impl_->shutdown_) {
+        return false;
+    }
+    if (impl_->borrowed_local_ != nullptr) {
+        return impl_->borrowed_local_->kv_pool_ready() && impl_->borrowed_local_->kv_pool().has_far_lru();
+    }
+    if (!impl_->local_.kv_pool_ready()) {
         return false;
     }
     return impl_->local_.kv_pool().has_far_lru();
 }
 
 Result<state::FarLruStats> ComputeSession::far_lru_stats() const {
-    if (!impl_ || impl_->shutdown_ || !impl_->local_.kv_pool_ready()) {
+    if (!impl_ || impl_->shutdown_) {
+        return state::FarLruStats{};
+    }
+    if (impl_->borrowed_local_ != nullptr) {
+        if (!impl_->borrowed_local_->kv_pool_ready()) return state::FarLruStats{};
+        auto scope = shelf::gpu::ScopedDevice::create(impl_->borrowed_local_->device_id());
+        if (!scope.ok()) return scope.status();
+        return impl_->borrowed_local_->kv_pool().read_far_lru_stats(impl_->borrowed_local_->stream());
+    }
+    if (!impl_->local_.kv_pool_ready()) {
         return state::FarLruStats{};
     }
     return impl_->local_.kv_pool().read_far_lru_stats(impl_->stream_);

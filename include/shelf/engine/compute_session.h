@@ -113,7 +113,7 @@ struct ComputeConfig {
     kernel::RotG4KVCacheFormat rotg4_kv_format{};
     uint32_t kv_vram_tokens = state::kv_vram_tokens_override();
     uint32_t kv_vram_sink_tokens = state::kDefaultVramSinkTokens;
-    state::FarLruConfig kv_l2_cache{};
+    state::FarLruConfig kv_l2_cache = state::default_kv_l2_cache_config();
     bool verify_weights = false;
     uint32_t max_scheduled_output_rows = 0;
     std::array<uint32_t, runtime::kMaxTargetHiddenTaps> target_hidden_taps{};

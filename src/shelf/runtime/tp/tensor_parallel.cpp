@@ -77,7 +77,20 @@ TpRankRuntime::~TpRankRuntime() noexcept {
     (void)local_.shutdown();
 }
 
-Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
+struct TpRankRuntime::PreparedRank {
+    std::unique_ptr<TpRankRuntime> rank;
+    TpRankRuntimeConfig config;
+    LocalRuntimePrepare prepared;
+    TpRankMemoryPlan plan;
+    std::size_t reserved = 0;
+    std::uint32_t max_blocks_per_sequence = 0;
+    state::GdnStatePoolLayout gdn_layout{};
+    std::uint32_t attention_layers = 0;
+    std::uint32_t local_kv_heads = 0;
+    std::uint32_t head_dim = 0;
+};
+
+Result<std::unique_ptr<TpRankRuntime::PreparedRank>> TpRankRuntime::prepare(
     const TpRankRuntimeConfig& config) {
     if (config.tp_size < 1) {
         return Status::invalid_argument("tp_size must be at least 1", __FILE__, __LINE__);
@@ -101,9 +114,6 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
 
     gpu::GpuArena& arena = *config.arena;
 
-    // The rank's model is the caller's choice: which family the checkpoint is, and therefore
-    // which weights this rank loads and which local geometry it runs with, is not something
-    // the rank runtime can decide.
     if (config.build_rank_model == nullptr) {
         return Status::invalid_argument(
             "tp rank runtime requires a rank model builder", __FILE__, __LINE__);
@@ -346,6 +356,10 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
     budget_inputs.explicit_pages = config.kv_pool_pages;
     budget_inputs.requested_context_tokens =
         static_cast<std::uint64_t>(config.max_seq_len) + 1u;
+    budget_inputs.kv_vram_tokens = config.kv_vram_tokens;
+    budget_inputs.kv_vram_sink_tokens = config.kv_vram_sink_tokens;
+    budget_inputs.max_concurrent_requests = config.max_scheduled_requests;
+    budget_inputs.kv_l2_cache = config.kv_l2_cache;
     runtime::LocalRuntimePrepareRequest prepare_request;
     prepare_request.plan = std::move(exec_plan);
     prepare_request.budget = std::move(budget_inputs);
@@ -356,24 +370,71 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
     prepare_request.prefix_enabled = config.prefix_cache;
     auto prepared = prepare_local_runtime(std::move(prepare_request));
     if (!prepared.ok()) return prepared.status();
-    rank->kv_budget_bytes_ = prepared.value().budget.kv_budget_bytes;
-    plan.kv_tokens = prepared.value().budget.usable_tokens;
+
+    auto out = std::make_unique<PreparedRank>();
+    out->rank = std::move(rank);
+    out->config = config;
+    out->prepared = prepared.release();
+    out->plan = plan;
+    out->reserved = reserved;
+    out->max_blocks_per_sequence = max_blocks_per_sequence;
+    out->gdn_layout = gdn_layout;
+    out->attention_layers = attention_layers;
+    out->local_kv_heads = local_kv_heads;
+    out->head_dim = head_dim;
+    return out;
+}
+
+Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::finalize(
+    std::unique_ptr<PreparedRank> prepared_rank) {
+    auto scope = shelf::gpu::ScopedDevice::create(prepared_rank->config.device_id);
+    if (!scope.ok()) return scope.status();
+    std::unique_ptr<TpRankRuntime> rank = std::move(prepared_rank->rank);
+    const TpRankRuntimeConfig& config = prepared_rank->config;
+    TpRankMemoryPlan plan = prepared_rank->plan;
+    rank->kv_budget_bytes_ = prepared_rank->prepared.budget.kv_budget_bytes;
+    plan.kv_tokens = prepared_rank->prepared.budget.usable_tokens;
 
     auto finalized = finalize_local_runtime(
-        rank->local_, std::move(prepared.value()), config.max_scheduled_requests,
-        max_blocks_per_sequence, gdn_layout, config.page_tokens, attention_layers,
-        local_kv_heads, head_dim, config.kv_cache_dtype, config.rotg4_kv_format);
+        rank->local_, std::move(prepared_rank->prepared), config.max_scheduled_requests,
+        prepared_rank->max_blocks_per_sequence, prepared_rank->gdn_layout, config.page_tokens,
+        prepared_rank->attention_layers, prepared_rank->local_kv_heads,
+        prepared_rank->head_dim, config.kv_cache_dtype, config.rotg4_kv_format);
     if (!finalized.ok()) return finalized.status();
-    plan.kv = rank->kv_pool().reserved_bytes();
+    const MemoryPlanReport& local_plan = rank->local_.memory_plan();
+    plan.kv = local_plan.kv;
+    plan.kv_vram_tokens = local_plan.kv_vram_tokens;
+    plan.kv_host_bytes = local_plan.kv_host_bytes;
+    plan.kv_host_pages = local_plan.kv_host_pages;
+    plan.far_lru_bytes = local_plan.far_lru_bytes;
+    plan.far_lru_slots_per_layer = local_plan.far_lru_slots_per_layer;
+    plan.far_lru_num_sets = local_plan.far_lru_num_sets;
+    plan.far_lru_mode = local_plan.far_lru_mode;
+    plan.far_lru_reason = local_plan.far_lru_reason;
     rank->local_.set_memory_plan(plan);
 
     std::fprintf(stderr,
                  "MEMORY_PLAN tp rank %u executor footprint: %s (reserve %s)\n",
                  static_cast<unsigned>(config.tp_rank),
                  gpu::format_gib(finalized.value()).c_str(),
-                 gpu::format_gib(reserved).c_str());
+                 gpu::format_gib(prepared_rank->reserved).c_str());
 
     return rank;
+}
+
+Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
+    const TpRankRuntimeConfig& config) {
+    auto prepared = prepare(config);
+    if (!prepared.ok()) return prepared.status();
+    const auto& budget = prepared.value()->prepared.budget;
+    if (budget.host_pages > 0u) {
+        const std::size_t host_bytes =
+            static_cast<std::size_t>(budget.host_pages) * budget.page_bytes;
+        Status host_ok = check_host_kv_memory_budget(
+            host_bytes, read_available_host_memory_bytes());
+        if (!host_ok.ok()) return host_ok;
+    }
+    return finalize(prepared.release());
 }
 
 const ModelGeometry& TpRankRuntime::geometry() const {
@@ -524,6 +585,7 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
     }
 
     struct RankSlot {
+        std::unique_ptr<TpRankRuntime::PreparedRank> prepared;
         std::unique_ptr<TpRankRuntime> runtime;
         Status status = Status::make_ok();
     };
@@ -557,6 +619,9 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         rank_config.stream = streams[r];
         rank_config.working_set_reserve_bytes = config.working_set_reserve_bytes;
         rank_config.kv_pool_pages = config.kv_pool_pages;
+        rank_config.kv_vram_tokens = config.kv_vram_tokens;
+        rank_config.kv_vram_sink_tokens = config.kv_vram_sink_tokens;
+        rank_config.kv_l2_cache = config.kv_l2_cache;
         rank_config.drafter_config = config.drafter_config;
         rank_config.drafter_footprint = config.drafter_footprint;
         rank_config.mtp_reserve = config.mtp_reserve;
@@ -585,17 +650,82 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         rank_config.mtp_batch = config.mtp_batch;
         loaders.emplace_back(
             [&slots, r, rank_config = std::move(rank_config)]() {
-                auto rank_result = TpRankRuntime::create(rank_config);
-                if (rank_result.ok()) {
-                    slots[r].runtime = rank_result.release();
+                auto prep_result = TpRankRuntime::prepare(rank_config);
+                if (prep_result.ok()) {
+                    slots[r].prepared = prep_result.release();
                 } else {
-                    slots[r].status = rank_result.status();
+                    slots[r].status = prep_result.status();
                 }
             });
     }
     for (std::thread& loader : loaders) loader.join();
     if (model_prefetch.joinable()) model_prefetch.join();
     if (config.release_rank_model != nullptr) config.release_rank_model();
+    for (RankSlot& slot : slots) {
+        if (!slot.status.ok()) return slot.status;
+    }
+
+    bool any_tiered = false;
+    std::size_t total_host_kv_bytes = 0u;
+    for (const RankSlot& slot : slots) {
+        const auto& b = slot.prepared->prepared.budget;
+        if (b.host_pages > 0u) {
+            any_tiered = true;
+            total_host_kv_bytes += static_cast<std::size_t>(b.host_pages) * b.page_bytes;
+        }
+    }
+    if (any_tiered) {
+        const auto& b0 = slots[0].prepared->prepared.budget;
+        bool all_far_lru_enabled = true;
+        std::uint32_t min_far_lru_slots = UINT32_MAX;
+        const char* disabled_reason = "off";
+        for (const RankSlot& slot : slots) {
+            const auto& b = slot.prepared->prepared.budget;
+            if (b.physical_pages != b0.physical_pages || b.host_pages != b0.host_pages) {
+                return Status::invalid_state(
+                    "tiered KV vram_pages or host_pages diverged across TP/EP ranks",
+                    __FILE__, __LINE__);
+            }
+            if (!b.far_lru.enabled || b.far_lru.slots_per_layer == 0u) {
+                all_far_lru_enabled = false;
+                if (b.far_lru.reason != nullptr) disabled_reason = b.far_lru.reason;
+            } else {
+                min_far_lru_slots = std::min(min_far_lru_slots, b.far_lru.slots_per_layer);
+            }
+        }
+        for (RankSlot& slot : slots) {
+            auto& lru = slot.prepared->prepared.budget.far_lru;
+            if (!all_far_lru_enabled) {
+                lru.enabled = false;
+                lru.slots_per_layer = 0u;
+                lru.num_sets = 0u;
+                lru.total_bytes = 0u;
+                lru.reason = disabled_reason;
+            } else if (lru.slots_per_layer != min_far_lru_slots) {
+                lru.slots_per_layer = min_far_lru_slots;
+                lru.num_sets = min_far_lru_slots >> 3u;
+                lru.total_bytes = state::rotg4_far_lru_total_bytes(
+                    lru.num_layers, min_far_lru_slots, lru.k_blk_bytes, lru.v_blk_bytes);
+            }
+        }
+        Status host_ok = check_host_kv_memory_budget(
+            total_host_kv_bytes, read_available_host_memory_bytes());
+        if (!host_ok.ok()) return host_ok;
+    }
+
+    std::vector<std::thread> finalizers;
+    finalizers.reserve(devices_.size());
+    for (std::size_t r = 0; r < devices_.size(); ++r) {
+        finalizers.emplace_back([&slots, r]() {
+            auto fin = TpRankRuntime::finalize(std::move(slots[r].prepared));
+            if (fin.ok()) {
+                slots[r].runtime = fin.release();
+            } else {
+                slots[r].status = fin.status();
+            }
+        });
+    }
+    for (std::thread& fin : finalizers) fin.join();
     for (RankSlot& slot : slots) {
         if (!slot.status.ok()) return slot.status;
         ranks_.push_back(std::move(slot.runtime));
@@ -711,6 +841,9 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         members[r].kv_budget_bytes = ranks_[r]->kv_budget_bytes();
         members[r].physical_pages = ranks_[r]->kv_pool().num_pages();
         members[r].usable_tokens = ranks_[r]->kv_usable_tokens();
+        members[r].vram_pages = ranks_[r]->kv_pool().vram_num_pages();
+        members[r].host_pages = ranks_[r]->kv_pool().host_num_pages();
+        members[r].far_lru_slots_per_layer = ranks_[r]->kv_pool().far_lru_view().slots_per_layer;
     }
     auto capacity = topology_capacity(members.data(), members.size(), config.page_tokens);
     if (!capacity.ok()) return capacity.status();
@@ -1005,6 +1138,46 @@ Result<BatchExecutionOutput> TpCoordinator::on_execute(
             std::span<const ScheduledRequest>(request_storage[r]);
     }
 
+    struct RankReservation {
+        std::size_t rank = 0;
+        PagedSequenceState* seq = nullptr;
+        std::uint32_t old_blocks = 0;
+    };
+    std::vector<RankReservation> pre_reserved;
+    pre_reserved.reserve(rank_count * batch.requests.size());
+    for (std::size_t r = 0; r < rank_count; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(ranks_[r]->device_id());
+        if (!scope.ok()) {
+            for (std::size_t k = pre_reserved.size(); k-- > 0;) {
+                auto rb_scope = shelf::gpu::ScopedDevice::create(ranks_[pre_reserved[k].rank]->device_id());
+                (void)rb_scope;
+                (void)rollback_sequence_append(
+                    *pre_reserved[k].seq, pre_reserved[k].old_blocks,
+                    ranks_[pre_reserved[k].rank]->stream());
+            }
+            return scope.status();
+        }
+        for (const ScheduledRequest& req : rank_batches[r].requests) {
+            if (req.sequence == nullptr || req.num_tokens == 0u) continue;
+            const std::uint32_t old_blocks =
+                static_cast<std::uint32_t>(req.sequence->block_table.size());
+            Status res_st = reserve_sequence_append(
+                *req.sequence, req.num_tokens, ranks_[r]->stream());
+            if (!res_st.ok()) {
+                for (std::size_t k = pre_reserved.size(); k-- > 0;) {
+                    auto rb_scope = shelf::gpu::ScopedDevice::create(
+                        ranks_[pre_reserved[k].rank]->device_id());
+                    (void)rb_scope;
+                    (void)rollback_sequence_append(
+                        *pre_reserved[k].seq, pre_reserved[k].old_blocks,
+                        ranks_[pre_reserved[k].rank]->stream());
+                }
+                return res_st;
+            }
+            pre_reserved.push_back(RankReservation{r, req.sequence, old_blocks});
+        }
+    }
+
     for (std::size_t r = 0; r < workers_.size(); ++r) {
         Worker* worker = workers_[r].get();
         {
@@ -1095,6 +1268,46 @@ Result<BatchExecutionOutput> TpCoordinator::on_execute_aux(
         }
         rank_batches[r].requests =
             std::span<const ScheduledRequest>(request_storage[r]);
+    }
+
+    struct RankReservation {
+        std::size_t rank = 0;
+        PagedSequenceState* seq = nullptr;
+        std::uint32_t old_blocks = 0;
+    };
+    std::vector<RankReservation> pre_reserved;
+    pre_reserved.reserve(rank_count * batch.requests.size());
+    for (std::size_t r = 0; r < rank_count; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(ranks_[r]->device_id());
+        if (!scope.ok()) {
+            for (std::size_t k = pre_reserved.size(); k-- > 0;) {
+                auto rb_scope = shelf::gpu::ScopedDevice::create(ranks_[pre_reserved[k].rank]->device_id());
+                (void)rb_scope;
+                (void)rollback_sequence_append(
+                    *pre_reserved[k].seq, pre_reserved[k].old_blocks,
+                    ranks_[pre_reserved[k].rank]->stream());
+            }
+            return scope.status();
+        }
+        for (const ScheduledRequest& req : rank_batches[r].requests) {
+            if (req.sequence == nullptr || req.num_tokens == 0u) continue;
+            const std::uint32_t old_blocks =
+                static_cast<std::uint32_t>(req.sequence->block_table.size());
+            Status res_st = reserve_sequence_append(
+                *req.sequence, req.num_tokens, ranks_[r]->stream());
+            if (!res_st.ok()) {
+                for (std::size_t k = pre_reserved.size(); k-- > 0;) {
+                    auto rb_scope = shelf::gpu::ScopedDevice::create(
+                        ranks_[pre_reserved[k].rank]->device_id());
+                    (void)rb_scope;
+                    (void)rollback_sequence_append(
+                        *pre_reserved[k].seq, pre_reserved[k].old_blocks,
+                        ranks_[pre_reserved[k].rank]->stream());
+                }
+                return res_st;
+            }
+            pre_reserved.push_back(RankReservation{r, req.sequence, old_blocks});
+        }
     }
 
     for (std::size_t r = 0; r < workers_.size(); ++r) {
@@ -1207,7 +1420,14 @@ std::string TpCoordinator::debug_report() const {
         out << "  rank" << r << " device=" << runtime.device_id()
             << " weight_bytes=" << runtime.weight_bytes()
             << " kv_bytes=" << runtime.kv_bytes()
-            << " gdn_state_bytes=" << runtime.gdn_state_bytes() << "\n";
+            << " gdn_state_bytes=" << runtime.gdn_state_bytes();
+        if (runtime.local().kv_pool_ready() && runtime.local().kv_pool().is_tiered()) {
+            const auto& kv = runtime.local().kv_pool();
+            out << " vram_pages=" << kv.vram_num_pages()
+                << " host_pages=" << kv.host_num_pages()
+                << " far_lru_slots=" << kv.far_lru_view().slots_per_layer;
+        }
+        out << "\n";
     }
     return out.str();
 }

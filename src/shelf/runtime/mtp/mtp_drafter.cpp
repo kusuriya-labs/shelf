@@ -990,6 +990,7 @@ public:
         } else {
             auto available = pool;
             available.set_reclaimer({});
+            available.set_page_migrator({});
             const uint32_t n = tokens / pool.page_tokens() + (tokens % pool.page_tokens() != 0u);
             for (uint32_t i = 0; i < n; ++i) {
                 auto page = available.allocate();

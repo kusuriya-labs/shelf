@@ -64,6 +64,9 @@ void print_usage(FILE* out) {
         "  --model-dir PATH             (required)\n"
         "  --page-tokens N              (default 16)\n"
         "  --kv-cache-dtype bf16|fp8|rotg4[:FORMAT]  (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4)\n"
+        "  --kv-vram-tokens N         cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0)\n"
+        "  --kv-vram-sink-tokens N    leading sink tokens kept resident in VRAM (default 512)\n"
+        "  --kv-l2-cache-mb MODE      far VRAM 8-way LRU cache: auto | 0 | N (default auto)\n"
         "  --rope-factor auto | 1 | 2 | 4  (default auto)\n"
         "  --arena-gib N                (default auto = free VRAM minus 0.8 GiB)\n"
         "  --moe-cpu                    use AVX2 cold experts (single GPU, EXL3)\n"
@@ -265,6 +268,27 @@ bool parse_args(int argc, char** argv, TgOptions& opts) {
             if (!shelf::bench::parse_kv_cache_dtype(
                     opts.kv_cache_dtype, parsed, opts.rotg4_format)) {
                 fprintf(stderr, "invalid --kv-cache-dtype\n");
+                return false;
+            }
+        } else if (key == "--kv-vram-tokens") {
+            int val = 0;
+            if (!parse_int(need_value(), val) || val < 0) {
+                fprintf(stderr, "invalid --kv-vram-tokens\n");
+                return false;
+            }
+            opts.kv_vram_tokens = static_cast<uint32_t>(val);
+        } else if (key == "--kv-vram-sink-tokens") {
+            int val = 0;
+            if (!parse_int(need_value(), val) || val < 0 ||
+                static_cast<uint32_t>(val) >= shelf::state::kDefaultVramSinkTokens) {
+                fprintf(stderr, "invalid --kv-vram-sink-tokens\n");
+                return false;
+            }
+            opts.kv_vram_sink_tokens = static_cast<uint32_t>(val);
+        } else if (key == "--kv-l2-cache-mb") {
+            const std::string raw = need_value();
+            if (!shelf::state::parse_kv_l2_cache_mb(raw.c_str(), opts.kv_l2_cache)) {
+                fprintf(stderr, "invalid --kv-l2-cache-mb\n");
                 return false;
             }
         } else if (key == "--rope-factor") {
@@ -1255,9 +1279,29 @@ int run_tg_loaded(const TgOptions& opts,
     }
     auto rec_pool = std::make_unique<shelf::state::GdnStatePool>(rec_pool_result.release());
 
+    uint32_t kv_vram_pages = plan.num_pages;
+    uint32_t kv_host_pages = 0u;
+    uint32_t kv_far_lru_slots = 0u;
+    if (plan.kv_dtype == shelf::kernel::KVCacheDType::ROTG4 && opts.kv_vram_tokens > 0u) {
+        const uint32_t pt = static_cast<uint32_t>(opts.page_tokens);
+        kv_vram_pages = (opts.kv_vram_tokens + pt - 1u) / pt + 1u;
+        kv_host_pages = plan.num_pages + 256u;
+        shelf::state::FarLruPlanInputs lru_in{};
+        lru_in.host_num_pages = kv_host_pages;
+        lru_in.num_layers = num_attn_layers;
+        lru_in.active_seqs = 1u;
+        lru_in.kv_heads = kv_heads;
+        lru_in.compress_ratio = 4u;
+        lru_in.rotg4_format = plan.rotg4_format;
+        lru_in.free_vram_bytes = arena.capacity() > arena.used() ? arena.capacity() - arena.used() : 0u;
+        lru_in.config = opts.kv_l2_cache;
+        const auto lru_plan = shelf::state::plan_rotg4_far_lru(lru_in);
+        kv_far_lru_slots = lru_plan.enabled ? lru_plan.slots_per_layer : 0u;
+    }
     auto kv_pool_result = shelf::state::PagedKVPool::create(
-        arena, plan.num_pages, static_cast<uint32_t>(opts.page_tokens),
-        num_attn_layers, kv_heads, head_dim, plan.kv_dtype, plan.rotg4_format);
+        arena, kv_vram_pages, static_cast<uint32_t>(opts.page_tokens),
+        num_attn_layers, kv_heads, head_dim, plan.kv_dtype, plan.rotg4_format,
+        kv_host_pages, kv_far_lru_slots, opts.kv_vram_sink_tokens);
     if (!kv_pool_result.ok()) {
         fprintf(stderr, "PagedKVPool::create failed: %s\n",
                 kv_pool_result.status().message().c_str());
@@ -1468,6 +1512,9 @@ int run_tg(int argc, char** argv) {
     tp_cfg.page_tokens = static_cast<uint32_t>(opts.page_tokens);
     tp_cfg.kv_cache_dtype = plan.kv_dtype;
     tp_cfg.rotg4_kv_format = plan.rotg4_format;
+    tp_cfg.kv_vram_tokens = opts.kv_vram_tokens;
+    tp_cfg.kv_vram_sink_tokens = opts.kv_vram_sink_tokens;
+    tp_cfg.kv_l2_cache = opts.kv_l2_cache;
     if (plan.rope_profile.has_value()) tp_cfg.rope_profile = *plan.rope_profile;
     auto memory_result = shelf::gpu::GpuMemoryManager::create(opts.devices, arena_bytes);
     if (!memory_result.ok()) {

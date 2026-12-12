@@ -260,6 +260,9 @@ std::string kv_tier_usage_text() {
         "  --max-new N             decode tokens per measurement (default: 16)\n"
         "  --kv-cache-dtype SPEC   bf16 | fp8 | rotg4[:FORMAT] (default: rotg4:k4v4:s0;\n"
         "                          kv-tier requires :s0 for RotG4)\n"
+        "  --kv-vram-tokens N      cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0)\n"
+        "  --kv-vram-sink-tokens N leading sink tokens kept resident in VRAM (default 512)\n"
+        "  --kv-l2-cache-mb MODE   far VRAM 8-way LRU cache: auto | 0 | N (default auto)\n"
         "  --l1-checkpoints N      L1 prefix cache checkpoints (default: 4)\n"
         "  --l2-mib N              kv-tier L2 host RAM capacity in MiB (default: 2048)\n"
         "  --l3-mib N              kv-tier L3 NVMe SSD capacity in MiB (default: 8192)\n"
@@ -323,6 +326,24 @@ bool parse_kv_tier_cli(int argc, char** argv,
             opts.kv_cache_dtype = val;
             if (!parse_kv_dtype_local(opts.kv_cache_dtype, opts.kv_dtype, opts.rotg4_format)) {
                 error = "bad --kv-cache-dtype: " + opts.kv_cache_dtype;
+                return false;
+            }
+        } else if (arg == "--kv-vram-tokens") {
+            if (!require_value(i, "--kv-vram-tokens", val)) return false;
+            if (!parse_u32_strict(val, opts.kv_vram_tokens)) {
+                error = "bad --kv-vram-tokens";
+                return false;
+            }
+        } else if (arg == "--kv-vram-sink-tokens") {
+            if (!require_value(i, "--kv-vram-sink-tokens", val)) return false;
+            if (!parse_u32_strict(val, opts.kv_vram_sink_tokens)) {
+                error = "bad --kv-vram-sink-tokens";
+                return false;
+            }
+        } else if (arg == "--kv-l2-cache-mb") {
+            if (!require_value(i, "--kv-l2-cache-mb", val)) return false;
+            if (!shelf::state::parse_kv_l2_cache_mb(val, opts.kv_l2_cache)) {
+                error = "bad --kv-l2-cache-mb (expected auto, 0, or positive MiB)";
                 return false;
             }
         } else if (arg == "--l1-checkpoints") {
@@ -480,6 +501,9 @@ std::string multi_turn_usage_text() {
         "  --l3-mib N                  kv-tier L3 NVMe SSD capacity in MiB (default: 8192)\n"
         "  --kv-cache-dtype SPEC       bf16 | fp8 | rotg4[:FORMAT] (default: rotg4:k4v4:s0;\n"
         "                              kv-tier modes require :s0 for RotG4)\n"
+        "  --kv-vram-tokens N          cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0)\n"
+        "  --kv-vram-sink-tokens N     leading sink tokens kept resident in VRAM (default 512)\n"
+        "  --kv-l2-cache-mb MODE       far VRAM 8-way LRU cache: auto | 0 | N (default auto)\n"
         "  --prefix-cache-policy MODE  geometric | keep-all | tip-only (default: geometric)\n"
         "  --l3-dir PATH               temporary L3 directory (default: /tmp/shelf_multi_turn_bench)\n"
         "  --mtp                       enable MTP speculative decoding (default: off)\n"
@@ -594,6 +618,24 @@ bool parse_multi_turn_cli(int argc, char** argv,
             opts.kv_cache_dtype = val;
             if (!parse_kv_dtype_local(opts.kv_cache_dtype, opts.kv_dtype, opts.rotg4_format)) {
                 error = "bad --kv-cache-dtype: " + opts.kv_cache_dtype;
+                return false;
+            }
+        } else if (arg == "--kv-vram-tokens") {
+            if (!require_value(i, "--kv-vram-tokens", val)) return false;
+            if (!parse_u32_strict(val, opts.kv_vram_tokens)) {
+                error = "bad --kv-vram-tokens";
+                return false;
+            }
+        } else if (arg == "--kv-vram-sink-tokens") {
+            if (!require_value(i, "--kv-vram-sink-tokens", val)) return false;
+            if (!parse_u32_strict(val, opts.kv_vram_sink_tokens)) {
+                error = "bad --kv-vram-sink-tokens";
+                return false;
+            }
+        } else if (arg == "--kv-l2-cache-mb") {
+            if (!require_value(i, "--kv-l2-cache-mb", val)) return false;
+            if (!shelf::state::parse_kv_l2_cache_mb(val, opts.kv_l2_cache)) {
+                error = "bad --kv-l2-cache-mb (expected auto, 0, or positive MiB)";
                 return false;
             }
         } else if (arg == "--prefix-cache-policy") {

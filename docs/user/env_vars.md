@@ -39,9 +39,10 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_INKLING2_SPEC` | `0` | Inkling `bench` (`tg --mode greedy`) | `1` で同梱 DSpark ドラフタによる 8 行 verify 投機デコードを実行する（`SHELF_INKLING2_FEATURES=device` 必須・BF16 語彙射影ターゲットのみ対応） |
 | `SHELF_INKLING2_TRACE_FILE` | 未設定 | Inkling `bench` (`tg --mode greedy`) | `SHELF_INKLING2_FEATURES=1` 時に特徴量軌跡（`PSFEAT01`）を書き出すファイルパス |
 | `SHELF_KV_POOL_PAGES` | 未設定（自動計算） | compute | 物理 KV pool のページ数を明示指定する（PP 等で全 stage のページ数を揃える用途） |
-| `SHELF_KV_VRAM_TOKENS` | `0` | compute / server / runtime | `--kv-vram-tokens` 未指定時の RotG4 VRAM 常駐 KV トークン上限（0 で Full-VRAM、正値で超過分を Pinned Mapped Host RAM へ無損失退避） |
-| `SHELF_KV_SINK_TOKENS` | `512` | compute / server / runtime | `--kv-vram-sink-tokens` 未指定時に VRAM へ固定保護する先頭 Sink トークン数 |
-| `SHELF_KV_L2_CACHE_MB` | `auto` | compute / server / runtime | `--kv-l2-cache-mb` 未指定時の遠方 VRAM 8-way LRU キャッシュ上限（`auto` \| `0` \| `N` MiB） |
+| `SHELF_KV_VRAM_TOKENS` | `0` | compute / server / bench / runtime | `--kv-vram-tokens` 未指定時の RotG4 VRAM 常駐 KV トークン上限（0 で Full-VRAM、正値で超過分を Pinned Mapped Host RAM へ無損失退避。1-GPU・TP/EP・PP 全トポロジ対応） |
+| `SHELF_KV_SINK_TOKENS` | `512` | compute / server / bench / runtime | `--kv-vram-sink-tokens` 未指定時に VRAM へ固定保護する先頭 Sink トークン数 |
+| `SHELF_KV_L2_CACHE_MB` | `auto` | compute / server / bench / runtime | `--kv-l2-cache-mb` 未指定時の遠方 VRAM 8-way LRU キャッシュ上限（`auto` \| `0` \| `N` MiB） |
+| `SHELF_KV_HOST_ALLOW_OVERCOMMIT` | `0` | compute / server / bench / runtime | `1` で RotG4 L2 ホスト KV 確保時のホスト RAM 余裕チェック（`/proc/meminfo` `MemAvailable` 基準・`max(4 GiB, 10%)` 余裕確保）を明示的に無効化する |
 | `SHELF_QSA_TWO_STAGE` | `auto` | Qwen4 compute / server / bench / runtime | 2 段階層 Coarse-to-Fine QSA Indexer の制御（既定 `auto` は `147,456` ブロック以上（576 Ki トークン以上）で自動有効、`1` で 8,192 ブロック以上から強制有効、`0` で 1 段階走査へ固定） |
 | `SHELF_QSA_TWO_STAGE_MIN_BLOCKS` | 自動設定 | Qwen4 runtime | 2 段階走査の開始しきい値を 512 以上の細ブロック数で指定する |
 | `SHELF_QSA_COARSE_TOPM` | `256` | Qwen4 compute / server / bench / runtime | 2 段階層 QSA の第 1 段階（64 トークン粗スーパーブロック）で選択する上位件数 |

@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <limits>
 #include <string>
 
@@ -174,11 +177,17 @@ Result<MemoryBudgetDecision> plan_memory_budget(const MemoryPlanInputs& inputs,
             inputs.kv_vram_sink_tokens == state::kDefaultVramSinkTokens
                 ? state::kv_sink_tokens_override()
                 : inputs.kv_vram_sink_tokens;
+        const std::size_t host_sink_id_bytes =
+            inputs.rotg4_format.sink_tokens > 0u
+                ? ((static_cast<std::size_t>(decision.host_pages) * sizeof(std::uint32_t) + 255u) &
+                   ~static_cast<std::size_t>(255u))
+                : 0u;
         const std::size_t vram_kv_actual =
             static_cast<std::size_t>(decision.physical_pages) * decision.page_bytes +
             state::PagedKVPool::sink_overhead_bytes(
                 decision.physical_pages, inputs.page_tokens, inputs.num_attention_layers,
                 inputs.kv_heads, inputs.head_dim, inputs.dtype, inputs.rotg4_format) +
+            host_sink_id_bytes +
             state::PagedKVPool::host_epoch_bytes(decision.host_pages);
         if (vram_kv_actual > decision.kv_budget_bytes) {
             return Status::insufficient_memory(
@@ -237,8 +246,7 @@ Result<TopologyCapacity> topology_capacity(const TopologyCapacityMember* members
     if (page_tokens == 0u) {
         return Status::invalid_argument("page_tokens must be positive", __FILE__, __LINE__);
     }
-    // A member whose usable tokens do not follow its physical pages would let the scheduler
-    // hand out pages the pool cannot hold.
+    bool any_tiered = false;
     for (std::size_t i = 0; i < count; ++i) {
         const std::uint32_t usable_pages =
             members[i].physical_pages > 0u ? members[i].physical_pages - 1u : 0u;
@@ -247,11 +255,37 @@ Result<TopologyCapacity> topology_capacity(const TopologyCapacityMember* members
                 "a rank's usable tokens do not match its physical pages", __FILE__,
                 __LINE__);
         }
+        if (members[i].host_pages > 0u) any_tiered = true;
+    }
+    if (any_tiered) {
+        for (std::size_t i = 0; i < count; ++i) {
+            if (members[i].vram_pages == 0u || members[i].host_pages == 0u) {
+                return Status::invalid_state(
+                    "tiered KV offload must be enabled uniformly across all ranks",
+                    __FILE__, __LINE__);
+            }
+            if (static_cast<std::uint64_t>(members[i].vram_pages) + members[i].host_pages !=
+                members[i].physical_pages) {
+                return Status::invalid_state(
+                    "tiered KV physical pages do not equal vram_pages + host_pages",
+                    __FILE__, __LINE__);
+            }
+            if (members[i].vram_pages != members[0].vram_pages ||
+                members[i].host_pages != members[0].host_pages ||
+                members[i].far_lru_slots_per_layer != members[0].far_lru_slots_per_layer) {
+                return Status::invalid_state(
+                    "tiered KV vram_pages / host_pages / far_lru capacities diverge across ranks",
+                    __FILE__, __LINE__);
+            }
+        }
     }
     TopologyCapacity capacity;
     capacity.kv_budget_bytes = members[0].kv_budget_bytes;
     capacity.physical_pages = members[0].physical_pages;
     capacity.usable_tokens = members[0].usable_tokens;
+    capacity.vram_pages = members[0].vram_pages;
+    capacity.host_pages = members[0].host_pages;
+    capacity.far_lru_slots_per_layer = members[0].far_lru_slots_per_layer;
     for (std::size_t i = 1; i < count; ++i) {
         capacity.kv_budget_bytes = std::min(capacity.kv_budget_bytes, members[i].kv_budget_bytes);
         if (members[i].usable_tokens < capacity.usable_tokens) {
@@ -281,6 +315,54 @@ Status check_inherited_pages(std::size_t budget_bytes, std::uint32_t inherited_p
         return Status::insufficient_memory(
             "an inherited KV page count does not fit this member's budget", __FILE__,
             __LINE__);
+    }
+    return Status::make_ok();
+}
+
+bool host_kv_overcommit_allowed() noexcept {
+    const char* env = std::getenv("SHELF_KV_HOST_ALLOW_OVERCOMMIT");
+    return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+}
+
+std::size_t read_available_host_memory_bytes() noexcept {
+    std::ifstream in("/proc/meminfo");
+    if (!in.is_open()) return 0u;
+    std::string line;
+    std::size_t mem_available_kib = 0u;
+    std::size_t mem_free_kib = 0u;
+    while (std::getline(in, line)) {
+        if (line.rfind("MemAvailable:", 0) == 0) {
+            std::sscanf(line.c_str() + 13, "%zu", &mem_available_kib);
+            break;
+        }
+        if (line.rfind("MemFree:", 0) == 0) {
+            std::sscanf(line.c_str() + 8, "%zu", &mem_free_kib);
+        }
+    }
+    const std::size_t kib = mem_available_kib != 0u ? mem_available_kib : mem_free_kib;
+    return kib * 1024ull;
+}
+
+Status check_host_kv_memory_budget(std::size_t requested_bytes,
+                                   std::size_t available_host_bytes,
+                                   bool allow_overcommit) {
+    if (requested_bytes == 0u || available_host_bytes == 0u || allow_overcommit) {
+        return Status::make_ok();
+    }
+    constexpr std::size_t kMinHostHeadroomBytes = 4ull * 1024ull * 1024ull * 1024ull;
+    const std::size_t headroom =
+        std::max<std::size_t>(kMinHostHeadroomBytes, available_host_bytes / 10u);
+    const std::size_t usable_host =
+        available_host_bytes > headroom ? available_host_bytes - headroom : 0u;
+    if (requested_bytes > usable_host) {
+        return Status::insufficient_memory(
+            "tiered Host L2 KV needs " + gpu::format_gib(requested_bytes) +
+                " pinned host RAM but safe available host budget is " +
+                gpu::format_gib(usable_host) + " (available " +
+                gpu::format_gib(available_host_bytes) +
+                "; lower --max-seq-len / --max-concurrent-requests or set "
+                "SHELF_KV_HOST_ALLOW_OVERCOMMIT=1)",
+            __FILE__, __LINE__);
     }
     return Status::make_ok();
 }

@@ -39,6 +39,11 @@ Result<PrefixKVStore> PrefixKVStore::create(
         store.pools_.push_back(pool);
     }
     store.shard_hot_index_.resize(store.pools_.size());
+    store.phys_head_.resize(store.pools_.size());
+    store.logical_next_.resize(store.pools_.size());
+    for (std::size_t r = 0; r < store.pools_.size(); ++r) {
+        store.phys_head_[r].assign(store.pools_[r]->num_pages(), kInvalidPageId);
+    }
     store.nodes_.emplace_back();
     store.entries_.reserve(64);
     store.page_index_.reserve(kv0.num_pages());
@@ -68,6 +73,8 @@ Result<PrefixKVStore> PrefixKVStore::create_detached(
 PrefixKVStore::PrefixKVStore(PrefixKVStore&& other) noexcept
     : pools_(std::move(other.pools_)),
       shard_hot_index_(std::move(other.shard_hot_index_)),
+      phys_head_(std::move(other.phys_head_)),
+      logical_next_(std::move(other.logical_next_)),
       kv0_(std::exchange(other.kv0_, nullptr)),
       config_(other.config_),
       page_tokens_(other.page_tokens_),
@@ -91,6 +98,8 @@ PrefixKVStore& PrefixKVStore::operator=(PrefixKVStore&& other) noexcept {
     shutdown();
     pools_ = std::move(other.pools_);
     shard_hot_index_ = std::move(other.shard_hot_index_);
+    phys_head_ = std::move(other.phys_head_);
+    logical_next_ = std::move(other.logical_next_);
     kv0_ = std::exchange(other.kv0_, nullptr);
     config_ = other.config_;
     page_tokens_ = other.page_tokens_;
@@ -124,8 +133,11 @@ void PrefixKVStore::bind_pools() {
     pools_bound_ = true;
     for (uint32_t rank = 0; rank < pools_.size(); ++rank) {
         PagedKVPool* pool = pools_[rank];
-        pool->set_reclaimer([this, rank](uint32_t needed) {
-            return reclaim_pages(rank, needed).ok();
+        pool->set_reclaimer([this, rank](uint32_t needed, ::shelf::state::KVReclaimTarget target) {
+            return reclaim_pages(rank, needed, target).ok();
+        }, this);
+        pool->set_page_migrator([this, rank](PageId old_page, PageId new_page) {
+            migrate_physical_page(rank, old_page, new_page);
         }, this);
     }
 }
@@ -140,11 +152,16 @@ Status PrefixKVStore::shutdown() noexcept {
         }
     }
     if (pools_bound_) {
-        for (PagedKVPool* pool : pools_) pool->clear_reclaimer(this);
+        for (PagedKVPool* pool : pools_) {
+            pool->clear_reclaimer(this);
+            pool->clear_page_migrator(this);
+        }
         pools_bound_ = false;
     }
     pools_.clear();
     shard_hot_index_.clear();
+    phys_head_.clear();
+    logical_next_.clear();
     nodes_.clear();
     node_free_.clear();
     entries_.clear();
@@ -490,6 +507,51 @@ void PrefixKVStore::remove_entry(uint64_t id) {
     }
 }
 
+void PrefixKVStore::link_phys_page(uint32_t rank, PageId phys_page, PageId logical_page) {
+    if (rank >= phys_head_.size() || phys_page >= phys_head_[rank].size()) return;
+    if (logical_next_[rank].size() <= logical_page) {
+        logical_next_[rank].resize(static_cast<std::size_t>(logical_page) + 1u, kInvalidPageId);
+    }
+    logical_next_[rank][logical_page] = phys_head_[rank][phys_page];
+    phys_head_[rank][phys_page] = logical_page;
+}
+
+void PrefixKVStore::unlink_phys_page(uint32_t rank, PageId phys_page, PageId logical_page) {
+    if (rank >= phys_head_.size() || phys_page >= phys_head_[rank].size()) return;
+    PageId* cur = &phys_head_[rank][phys_page];
+    while (*cur != kInvalidPageId) {
+        if (*cur == logical_page) {
+            *cur = logical_next_[rank][logical_page];
+            logical_next_[rank][logical_page] = kInvalidPageId;
+            return;
+        }
+        cur = &logical_next_[rank][*cur];
+    }
+}
+
+void PrefixKVStore::migrate_physical_page(uint32_t rank, PageId old_page, PageId new_page) {
+    if (rank >= phys_head_.size() || old_page == new_page ||
+        old_page >= phys_head_[rank].size() || new_page >= phys_head_[rank].size()) {
+        return;
+    }
+    PageId head = phys_head_[rank][old_page];
+    if (head == kInvalidPageId) return;
+    phys_head_[rank][old_page] = kInvalidPageId;
+    PageId tail = head;
+    PageId cur = head;
+    while (cur != kInvalidPageId) {
+        if (rank == 0u) {
+            if (cur < page_index_.size()) page_index_[cur] = new_page;
+        } else if (rank < shard_hot_index_.size() && cur < shard_hot_index_[rank].size()) {
+            shard_hot_index_[rank][cur] = new_page;
+        }
+        tail = cur;
+        cur = logical_next_[rank][cur];
+    }
+    logical_next_[rank][tail] = phys_head_[rank][new_page];
+    phys_head_[rank][new_page] = head;
+}
+
 Result<PageId> PrefixKVStore::alloc_hot_page(
     PageId pool_page,
     const std::vector<PageId>& shard_pages) {
@@ -512,6 +574,7 @@ Result<PageId> PrefixKVStore::alloc_hot_page(
         page_index_.push_back(kInvalidPageId);
         page_refcount_.push_back(0);
         for (auto& index : shard_hot_index_) index.push_back(kInvalidPageId);
+        for (auto& next : logical_next_) next.push_back(kInvalidPageId);
     }
     for (auto& index : shard_hot_index_) {
         if (index.size() <= logical) {
@@ -520,8 +583,10 @@ Result<PageId> PrefixKVStore::alloc_hot_page(
     }
     for (std::size_t r = 1; r < pools_.size(); ++r) {
         shard_hot_index_[r][logical] = shard_pages[r - 1];
+        link_phys_page(static_cast<uint32_t>(r), shard_pages[r - 1], logical);
     }
     page_index_[logical] = pool_page;
+    link_phys_page(0u, pool_page, logical);
     page_refcount_[logical] = 0;
     ++hot_pages_used_;
     return logical;
@@ -532,11 +597,14 @@ void PrefixKVStore::release_hot_refs(PageId page) {
     const PageId pool_page = page_index_[page];
     if (pool_page == kInvalidPageId) return;
     if (!pools_.empty()) {
+        unlink_phys_page(0u, pool_page, page);
         (void)pools_[0]->release_cache(pool_page);
         for (std::size_t r = 1; r < pools_.size(); ++r) {
             if (page < shard_hot_index_[r].size() &&
                 shard_hot_index_[r][page] != kInvalidPageId) {
-                (void)pools_[r]->release_cache(shard_hot_index_[r][page]);
+                const PageId shard_pg = shard_hot_index_[r][page];
+                unlink_phys_page(static_cast<uint32_t>(r), shard_pg, page);
+                (void)pools_[r]->release_cache(shard_pg);
                 shard_hot_index_[r][page] = kInvalidPageId;
             }
         }
@@ -901,15 +969,27 @@ bool PrefixKVStore::evict_one_leaf(const std::vector<uint32_t>& visited) {
     return true;
 }
 
-Status PrefixKVStore::reclaim_pages(uint32_t rank, uint32_t needed) {
+Status PrefixKVStore::reclaim_pages(uint32_t rank, uint32_t needed,
+                                    ::shelf::state::KVReclaimTarget target) {
     PagedKVPool* pool = pool_for_rank(rank);
     if (pool == nullptr) {
         return Status::invalid_argument("prefix rank out of range", __FILE__, __LINE__);
     }
-    if (pool->num_truly_free_pages() >= needed) return Status::make_ok();
+    auto available_for_target = [pool, target]() -> uint32_t {
+        switch (target) {
+            case ::shelf::state::KVReclaimTarget::Vram:
+                return pool->num_vram_free_pages();
+            case ::shelf::state::KVReclaimTarget::Host:
+                return pool->num_host_free_pages();
+            case ::shelf::state::KVReclaimTarget::Any:
+            default:
+                return pool->num_truly_free_pages();
+        }
+    };
+    if (available_for_target() >= needed) return Status::make_ok();
     const uint32_t limit = static_cast<uint32_t>(entries_.size() + nodes_.size()) + 16u;
     for (uint32_t guard = 0;
-         guard < limit && pool->num_truly_free_pages() < needed; ++guard) {
+         guard < limit && available_for_target() < needed; ++guard) {
         if (evict_one_leaf({})) continue;
         Entry* victim = find_reclaim_victim();
         if (victim == nullptr) break;
@@ -917,7 +997,7 @@ Status PrefixKVStore::reclaim_pages(uint32_t rank, uint32_t needed) {
         remove_entry(id);
         ++stats_.entries_evicted;
     }
-    if (pool->num_truly_free_pages() < needed) {
+    if (available_for_target() < needed) {
         return Status::insufficient_memory("prefix cache cannot reclaim KV pages",
                                            __FILE__, __LINE__);
     }

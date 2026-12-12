@@ -1,6 +1,8 @@
 #pragma once
 
 #include <shelf/core/memory/arena.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/kernels/kv_types.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/runtime/decode_backend.h>
@@ -57,6 +59,9 @@ struct PpOptions {
     int page_tokens = 16;
     std::string kv_cache_dtype = "bf16";
     shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+    uint32_t kv_vram_tokens = shelf::state::kv_vram_tokens_override();
+    uint32_t kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;
+    shelf::state::FarLruConfig kv_l2_cache = shelf::state::default_kv_l2_cache_config();
     std::string rope_factor = "auto";
     double arena_gib = 0.0;
     bool arena_auto = true;
@@ -110,6 +115,9 @@ struct TgOptions {
     int page_tokens = 16;
     std::string kv_cache_dtype = "bf16";
     shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+    uint32_t kv_vram_tokens = shelf::state::kv_vram_tokens_override();
+    uint32_t kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;
+    shelf::state::FarLruConfig kv_l2_cache = shelf::state::default_kv_l2_cache_config();
     std::string rope_factor = "auto";
     double arena_gib = 0.0;
     bool arena_auto = true;
@@ -165,6 +173,9 @@ struct BatchOptions {
     int page_tokens = 16;
     std::string kv_cache_dtype = "bf16";
     shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+    uint32_t kv_vram_tokens = shelf::state::kv_vram_tokens_override();
+    uint32_t kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;
+    shelf::state::FarLruConfig kv_l2_cache = shelf::state::default_kv_l2_cache_config();
     std::string rope_factor = "auto";
     double arena_gib = 0.0;
     bool arena_auto = true;

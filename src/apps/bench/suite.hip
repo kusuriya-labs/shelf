@@ -770,6 +770,9 @@ bool build_single_gpu_serve_compute_config(const SuiteOptions& opts,
     }
     config.kv_cache_dtype = kv_dtype;
     config.rotg4_kv_format = rotg4;
+    config.kv_vram_tokens = opts.kv_vram_tokens;
+    config.kv_vram_sink_tokens = opts.kv_vram_sink_tokens;
+    config.kv_l2_cache = opts.kv_l2_cache;
 
     config.max_num_batched_tokens = static_cast<uint32_t>(sv.max_num_batched_tokens);
     if (sv.prefill_chunk > 0 &&
@@ -1263,6 +1266,9 @@ int run_multi_gpu_standard_suite(const SuiteOptions& opts,
     }
     config.kv_cache_dtype = kv_dtype;
     config.rotg4_kv_format = rotg4;
+    config.kv_vram_tokens = opts.kv_vram_tokens;
+    config.kv_vram_sink_tokens = opts.kv_vram_sink_tokens;
+    config.kv_l2_cache = opts.kv_l2_cache;
 
     config.max_num_batched_tokens = static_cast<uint32_t>(std::max(max_batched_tokens, max_concurrent));
     config.max_num_batched_tokens = std::max(config.max_num_batched_tokens, ngram_rows);
