@@ -284,7 +284,7 @@ int compute(int argc, char **argv) {
             puts(
                 "shelf-compute [hy4] [inspect|reserve|generate|serve] --model-dir PATH --engram-dir PATH [--placement "
                 "PATH] [--dfly-dir PATH] [--dfly-drafts N] [--dfly-adaptive] [--moe-cpu] [--moe-host-experts N] "
-                "[--max-seq-len N] [--kv-pool-tokens N] [--input-ids-file PATH] "
+                "[--device N|N,M] [--max-seq-len N] [--kv-pool-tokens N] [--input-ids-file PATH] "
                 "[--max-new-tokens N] [--chunk N] [--prefill-decode-interval N] [--temperature T] [--seed N] "
                 "[--dump-logits PATH] [--repeats N] [--expert-parallel N] [--tensor-parallel N] "
                 "[--max-concurrent-requests N] [--batch-size N] [--batch-input-files PATH1,PATH2,...] "
@@ -304,6 +304,7 @@ int compute(int argc, char **argv) {
         runtime::SpecBudgetPolicy spec_budget_policy = runtime::SpecBudgetPolicy::Auto;
         bool dfly_adaptive = false, moe_cpu = false;
         std::string batch_files, batch_counts;
+        std::vector<int> devices;
         float temperature = 0;
         uint64_t seed = 0;
         for (int i = implicit ? 1 : 2; i < argc;) {
@@ -370,7 +371,30 @@ int compute(int argc, char **argv) {
                 batch_counts = value;
             else if (key == "--input-ids-file")
                 input = value;
-            else if (key == "--expert-parallel" || key == "--tensor-parallel") {
+            else if (key == "--device") {
+                devices.clear();
+                std::size_t pos = 0;
+                if (value.empty())
+                    throw std::runtime_error("device の値が不正です");
+                while (pos < value.size()) {
+                    const std::size_t comma = value.find(',', pos);
+                    const std::string_view part =
+                        comma == std::string_view::npos ? value.substr(pos) : value.substr(pos, comma - pos);
+                    if (part.empty())
+                        throw std::runtime_error("device の値が不正です");
+                    int dev = -1;
+                    auto [p, err] = std::from_chars(part.data(), part.data() + part.size(), dev);
+                    if (p != part.data() + part.size() || err != std::errc{} || dev < 0 || dev > 65535)
+                        throw std::runtime_error("device の値が不正です");
+                    if (std::find(devices.begin(), devices.end(), dev) != devices.end())
+                        throw std::runtime_error("device の値が重複しています");
+                    devices.push_back(dev);
+                    if (comma == std::string_view::npos) break;
+                    pos = comma + 1;
+                    if (pos == value.size())
+                        throw std::runtime_error("device の値が不正です");
+                }
+            } else if (key == "--expert-parallel" || key == "--tensor-parallel") {
                 auto &dest = key == "--tensor-parallel" ? tp : ep;
                 auto [p, err] = std::from_chars(value.data(), value.data() + value.size(), dest);
                 if (p != value.data() + value.size() || err != std::errc{} || dest < 1 || dest > 4)
@@ -422,18 +446,32 @@ int compute(int argc, char **argv) {
         if (!topology.ok())
             throw std::runtime_error(topology.message());
         int visible = 0;
-        if (hipGetDeviceCount(&visible) != hipSuccess || visible < 1 || visible > 4)
+        if (hipGetDeviceCount(&visible) != hipSuccess || visible < 1)
             throw std::runtime_error("R9700 を 1〜4 台指定してください");
+        if (devices.empty()) {
+            if (visible > 4)
+                throw std::runtime_error("R9700 を 1〜4 台指定してください");
+            devices.reserve(static_cast<std::size_t>(visible));
+            for (int d = 0; d < visible; ++d) devices.push_back(d);
+        } else {
+            if (devices.size() > 4u)
+                throw std::runtime_error("R9700 を 1〜4 台指定してください");
+            for (int d : devices) {
+                if (d < 0 || d >= visible)
+                    throw std::runtime_error("--device の番号が可視 GPU 範囲外です");
+            }
+        }
+        const int target_devices = static_cast<int>(devices.size());
         if (!ep)
-            ep = visible / tp;
-        if (ep * tp != visible)
+            ep = target_devices / tp;
+        if (ep * tp != target_devices)
             throw std::runtime_error("EP × TP と GPU 数が一致しません");
         if (placement.empty() && (ep != 1 || tp != 1))
             throw std::runtime_error("複数 GPU 構成では配置表が必要です");
         Owners owners{};
         if (!placement.empty())
             owners = read_owners(placement);
-        Checkpoint checkpoint(model, engram, draft, owners, ep, tp, moe_host_experts, moe_cpu);
+        Checkpoint checkpoint(model, engram, draft, owners, ep, tp, moe_host_experts, moe_cpu, devices);
         if (mode == "serve" && (tokens > 2097152 || chunk > max_prefill_chunk))
             throw std::invalid_argument("サーバーの予約長または chunk が範囲外です");
         fprintf(mode == "serve" ? stderr : stdout, "DFly=%d weight_bytes=%zu,%zu,%zu,%zu\n", checkpoint.has_draft, checkpoint.bytes[0],

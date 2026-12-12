@@ -219,7 +219,8 @@ def build_compute_argv(opts) -> list[str]:
     if (getattr(opts, "placement", None) or getattr(opts, "is_hy4", False) or
             getattr(opts, "engram_dir", None) or getattr(opts, "dfly_dir", None)):
         argv = [opts.compute, "hy4", "serve", "--model-dir", opts.model_dir,
-                "--engram-dir", opts.engram_dir or opts.model_dir]
+                "--engram-dir", opts.engram_dir or opts.model_dir,
+                "--device", str(opts.device)]
         if getattr(opts, "placement", None):
             argv += ["--placement", opts.placement]
         argv += ["--max-seq-len", str(opts.max_seq_len), "--chunk", str(opts.prefill_chunk),
@@ -273,6 +274,12 @@ def build_compute_argv(opts) -> list[str]:
         argv += ["--kv-vram-tokens", str(opts.kv_vram_tokens)]
     if opts.kv_vram_sink_tokens is not None:
         argv += ["--kv-vram-sink-tokens", str(opts.kv_vram_sink_tokens)]
+    if getattr(opts, "kv_tier_dir", None):
+        argv += ["--kv-tier-dir", opts.kv_tier_dir]
+    if getattr(opts, "kv_tier_l2_mib", None) is not None:
+        argv += ["--kv-tier-l2-mib", str(opts.kv_tier_l2_mib)]
+    if getattr(opts, "kv_tier_l3_mib", None) is not None:
+        argv += ["--kv-tier-l3-mib", str(opts.kv_tier_l3_mib)]
     if opts.prefill_chunk is not None:
         argv += ["--prefill-chunk", str(opts.prefill_chunk)]
     if opts.prefill_decode_interval is not None:
@@ -293,6 +300,8 @@ def build_compute_argv(opts) -> list[str]:
             argv += ["--dflash2-radix-topn", str(opts.dflash2_radix_topn)]
     if opts.mtp:
         argv += ["--mtp", "--mtp-drafts", str(_resolve_server_mtp_drafts(opts.model_dir, opts.mtp_drafts))]
+        if getattr(opts, "mtp_dir", None):
+            argv += ["--mtp-dir", opts.mtp_dir]
     if getattr(opts, "spec_verify_budget", 0):
         argv += ["--spec-verify-budget", str(opts.spec_verify_budget)]
     if getattr(opts, "spec_budget_policy", "auto") != "auto":
@@ -867,6 +876,12 @@ def parse_args(argv=None):
                         help="leading sink tokens kept resident in VRAM when L2 offload is active")
     parser.add_argument("--kv-l2-cache-mb", default=os.environ.get("SHELF_KV_L2_CACHE_MB", "auto"),
                         help="persistent far VRAM 8-way LRU cache for L2 Host KV: auto | 0 | N (default auto)")
+    parser.add_argument("--kv-tier-dir", default=None,
+                        help="optional L2/L3 kv-tier NVMe cache directory (default disabled)")
+    parser.add_argument("--kv-tier-l2-mib", type=int, default=None,
+                        help="kv-tier L2 host RAM capacity in MiB (default 1024)")
+    parser.add_argument("--kv-tier-l3-mib", type=int, default=None,
+                        help="kv-tier L3 NVMe capacity in MiB (default 8192)")
     parser.add_argument("--page-tokens", type=int, default=16,
                         help="paged KV page size in tokens (default 16)")
     parser.add_argument("--mtp-window", type=int, default=4096,
@@ -889,9 +904,9 @@ def parse_args(argv=None):
     parser.add_argument("--prefix-cache-policy", default="geometric",
                         choices=("geometric", "keep-all", "tip-only"),
                         help="prefix checkpoint retention policy: geometric | keep-all | tip-only (default geometric)")
-    parser.add_argument("--prefix-cache-save-interval", type=int, default=16384,
+    parser.add_argument("--prefix-cache-save-interval", type=int, default=4096,
                         help="periodic prefix checkpoint spacing in tokens; "
-                             "0 disables periodic checkpoints (default 16384)")
+                             "0 disables periodic checkpoints (default 4096)")
 
     parser.add_argument("--dflash2-model-dir", default=None,
                         help="DFlash2 draft model directory (enables speculative decoding)")
@@ -914,6 +929,8 @@ def parse_args(argv=None):
                         help="checkpoint の MTP block を drafter として使う"
                              "（複数 request を同時に処理する）")
     parser.add_argument("--no-mtp", action="store_false", dest="mtp", help="MTP を無効にする")
+    parser.add_argument("--mtp-dir", default=None,
+                        help="load the qwen35moe MTP tensors from this checkpoint (requires --mtp on one device)")
     parser.add_argument("--mtp-drafts", type=int, default=None,
                         help="MTP の draft tokens per round（default 自動: 1 層 Qwen4 は 2、その他は 4）")
     parser.add_argument("--spec-verify-budget", type=int, default=0,
@@ -979,6 +996,10 @@ def parse_args(argv=None):
         parser.error("--backbone-tp は Qwen4Exp 用のオプションです")
     if is_hy4_hint and opts.kv_cache_dtype.startswith("rotg4"):
         parser.error("Hy4-flash の MLA KV は RotG4 に対応していません")
+    if is_hy4_hint and (opts.kv_tier_dir is not None or opts.kv_tier_l2_mib is not None or opts.kv_tier_l3_mib is not None):
+        parser.error("Hy4-flash は --kv-tier-* に対応していません")
+    if is_hy4_hint and opts.mtp_dir is not None:
+        parser.error("Hy4-flash は --mtp-dir に対応していません")
     if is_hy4_hint and not 1 <= opts.prefill_chunk <= 4096:
         parser.error("Hy4 の --prefill-chunk は 1〜4096 で指定してください")
 
@@ -1067,6 +1088,26 @@ def parse_args(argv=None):
         parser.error("--prefix-cache-checkpoints must be auto or between 1 and 65535")
     if not 0 <= opts.prefix_cache_save_interval <= 65536:
         parser.error("--prefix-cache-save-interval must be between 0 and 65536")
+    if opts.kv_tier_dir is not None and not opts.kv_tier_dir.strip():
+        parser.error("--kv-tier-dir must be a non-empty path")
+    if opts.kv_tier_l2_mib is not None and opts.kv_tier_l2_mib < 1:
+        parser.error("--kv-tier-l2-mib must be >= 1")
+    if opts.kv_tier_l3_mib is not None and opts.kv_tier_l3_mib < 1:
+        parser.error("--kv-tier-l3-mib must be >= 1")
+    if opts.kv_tier_dir is not None:
+        if not opts.prefix_cache:
+            parser.error("--kv-tier-dir requires --prefix-cache 1")
+        if (opts.data_parallel != 1 or opts.tensor_parallel != 1 or
+                opts.expert_parallel != 1 or opts.pipeline_parallel != 1):
+            parser.error(
+                "--kv-tier-dir requires single-rank single-replica execution "
+                "(--data-parallel 1, --tensor-parallel 1, --expert-parallel 1, --pipeline-parallel 1)")
+    if opts.mtp_dir is not None and not opts.mtp_dir.strip():
+        parser.error("--mtp-dir must be a non-empty path")
+    if opts.mtp_dir is not None and (
+            not opts.mtp or opts.tensor_parallel != 1 or
+            opts.expert_parallel != 1 or opts.pipeline_parallel != 1):
+        parser.error("--mtp-dir requires --mtp on one device")
     if not 1 <= opts.dflash2_drafts <= 15:
         parser.error("--dflash2-drafts must be between 1 and 15")
     if opts.dflash2_tree_budget not in (0, "auto") and not (
@@ -1144,6 +1185,18 @@ def _validate_model_dirs(opts) -> None:
             raise SystemExit(f"dflash2 model directory not found: {dflash2_dir}")
         opts.dflash2_model_dir = str(dflash2_dir)
 
+    if opts.mtp_dir:
+        mtp_dir = Path(opts.mtp_dir).resolve()
+        if not mtp_dir.is_dir():
+            raise SystemExit(f"mtp directory not found: {mtp_dir}")
+        opts.mtp_dir = str(mtp_dir)
+
+    if opts.kv_tier_dir:
+        kv_tier_path = Path(opts.kv_tier_dir).resolve()
+        if kv_tier_path.exists() and not kv_tier_path.is_dir():
+            raise SystemExit(f"kv-tier path is not a directory: {kv_tier_path}")
+        opts.kv_tier_dir = str(kv_tier_path)
+
     if opts.loop_adapter:
         loop_path = Path(opts.loop_adapter).resolve()
         if not loop_path.exists():
@@ -1166,6 +1219,21 @@ def speculative_meta(opts) -> dict | None:
         return {"method": "dfly2", "drafts": opts.dfly_drafts, "adaptive": bool(opts.dfly_adaptive)}
     if opts.dflash2_model_dir:
         return {"method": "dflash2", "drafts": opts.dflash2_drafts}
+    if opts.mtp:
+        single_gpu = (opts.tensor_parallel == 1 and
+                      opts.expert_parallel == 1 and opts.pipeline_parallel == 1)
+        ngram_on = bool(not getattr(opts, "no_ngram", False) and (
+            getattr(opts, "ngram", False) or single_gpu))
+        meta: dict = {
+            "method": "mtp",
+            "drafts": _resolve_server_mtp_drafts(opts.model_dir, opts.mtp_drafts),
+            "ngram": ngram_on,
+        }
+        if getattr(opts, "mtp_dir", None):
+            meta["mtp_dir"] = Path(opts.mtp_dir).name
+        return meta
+    if getattr(opts, "ngram", False) and not getattr(opts, "no_ngram", False):
+        return {"method": "ngram", "drafts": opts.ngram_drafts}
     return None
 
 
@@ -1196,9 +1264,11 @@ async def _serve(opts) -> int:
     elif opts.placement or opts.dfly_dir or opts.engram_dir:
         raise SystemExit("Hy4-flash 以外では --placement / --dfly-dir / --engram-dir を指定できません")
     if is_hy4:
-        if (opts.ngram or opts.mtp or opts.dflash2_model_dir or opts.pipeline_parallel != 1 or
-                opts.ja_langmix_guard or opts.logit_bias_file):
+        if (opts.ngram or opts.mtp or opts.mtp_dir or opts.dflash2_model_dir or
+                opts.pipeline_parallel != 1 or opts.ja_langmix_guard or opts.logit_bias_file):
             raise SystemExit("Hy4-flash は --dfly-dir に対応します（--ja-langmix-guard / --logit-bias-file は非対応）")
+        if opts.kv_tier_dir is not None or opts.kv_tier_l2_mib is not None or opts.kv_tier_l3_mib is not None:
+            raise SystemExit("Hy4-flash は --kv-tier-* に対応していません")
         if opts.default_presence_penalty is not None and opts.default_presence_penalty != 0.0:
             raise SystemExit("Hy4-flash は --default-presence-penalty に対応していません")
         if opts.reasoning_budget_tokens > 0:
@@ -1495,6 +1565,23 @@ async def _serve(opts) -> int:
     if opts.dflash2_model_dir:
         _log(_banner("Speculative:", f"DFlash2 ({opts.dflash2_drafts} drafts)"))
         _log(_banner("Draft model:", Path(opts.dflash2_model_dir).name))
+    elif opts.mtp:
+        mtp_drafts = (speculative["drafts"] if speculative
+                      else _resolve_server_mtp_drafts(opts.model_dir, opts.mtp_drafts))
+        ngram_suffix = ", ngram=on" if (speculative and speculative.get("ngram")) else ""
+        _log(_banner("Speculative:", f"MTP ({mtp_drafts} drafts{ngram_suffix})"))
+        if getattr(opts, "mtp_dir", None):
+            _log(_banner("MTP drafter:", Path(opts.mtp_dir).name))
+    elif speculative and speculative.get("method") == "dfly2":
+        adaptive_suffix = ", adaptive" if speculative.get("adaptive") else ""
+        _log(_banner("Speculative:", f"DFly2 ({speculative['drafts']} drafts{adaptive_suffix})"))
+        _log(_banner("Draft model:", Path(opts.dfly_dir).name))
+    elif speculative and speculative.get("method") == "ngram":
+        _log(_banner("Speculative:", f"N-gram ({speculative['drafts']} drafts)"))
+    if getattr(opts, "kv_tier_dir", None):
+        l2_desc = opts.kv_tier_l2_mib if opts.kv_tier_l2_mib is not None else 1024
+        l3_desc = opts.kv_tier_l3_mib if opts.kv_tier_l3_mib is not None else 8192
+        _log(_banner("KV tier:", f"{opts.kv_tier_dir} (L2={l2_desc} MiB, L3={l3_desc} MiB)"))
     thinking_desc = (
         f"thinking {resolved_thinking_budget}, answer reserve {resolved_answer_reserve}, "
         f"close={opts.reasoning_close_mode}"

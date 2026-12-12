@@ -189,7 +189,7 @@ def main() -> int:
                   value_of(default_argv, "--prefix-cache-policy") == "geometric",
                   repr(value_of(default_argv, "--prefix-cache-policy")))
     checker.check("default-save-interval",
-                  value_of(default_argv, "--prefix-cache-save-interval") == "16384",
+                  value_of(default_argv, "--prefix-cache-save-interval") == "4096",
                   repr(value_of(default_argv, "--prefix-cache-save-interval")))
     checker.check("既定の prefill chunk を転送する",
                   value_of(default_argv, "--prefill-chunk") == "8192",
@@ -242,7 +242,7 @@ def main() -> int:
     ])
     checker.check("hy4-ep3", shelf_server.build_compute_argv(hy4) == [
         "shelf-compute", "hy4", "serve", "--model-dir", "body", "--engram-dir", "fp8",
-        "--placement", "owners.json", "--max-seq-len", "2304", "--chunk", "1024",
+        "--device", "0", "--placement", "owners.json", "--max-seq-len", "2304", "--chunk", "1024",
         "--max-concurrent-requests", "4", "--dfly-dir", "draft", "--dfly-drafts", "4",
     ])
     checker.check("hy4-meta-default",
@@ -567,6 +567,115 @@ def main() -> int:
     checker.check("kv-l2-cache-mb-default-auto",
                   value_of(kv_l2_default_argv, "--kv-l2-cache-mb") == "auto",
                   repr(kv_l2_default_argv))
+
+    kv_tier_opts = shelf_server.parse_args([
+        "--model-dir", "models/unused", "--device", "0",
+        "--kv-tier-dir", "/tmp/shelf_kv_tier_test",
+        "--kv-tier-l2-mib", "2048",
+        "--kv-tier-l3-mib", "16384",
+    ])
+    kv_tier_argv = shelf_server.build_compute_argv(kv_tier_opts)
+    checker.check("kv-tier-dir-forwarded",
+                  value_of(kv_tier_argv, "--kv-tier-dir") == "/tmp/shelf_kv_tier_test", repr(kv_tier_argv))
+    checker.check("kv-tier-l2-mib-forwarded",
+                  value_of(kv_tier_argv, "--kv-tier-l2-mib") == "2048", repr(kv_tier_argv))
+    checker.check("kv-tier-l3-mib-forwarded",
+                  value_of(kv_tier_argv, "--kv-tier-l3-mib") == "16384", repr(kv_tier_argv))
+    for bad_args, expected_err in (
+        (["--kv-tier-dir", ""], "--kv-tier-dir must be a non-empty path"),
+        (["--kv-tier-l2-mib", "0"], "--kv-tier-l2-mib must be >= 1"),
+        (["--kv-tier-l3-mib", "0"], "--kv-tier-l3-mib must be >= 1"),
+        (["--kv-tier-dir", "/tmp/tier", "--prefix-cache", "0"], "--kv-tier-dir requires --prefix-cache 1"),
+        (["--kv-tier-dir", "/tmp/tier", "--tp", "2", "--device", "0,1"],
+         "--kv-tier-dir requires single-rank single-replica execution (--data-parallel 1, --tensor-parallel 1, --expert-parallel 1, --pipeline-parallel 1)"),
+        (["--kv-tier-dir", "/tmp/tier", "--ep", "2", "--device", "0,1"],
+         "--kv-tier-dir requires single-rank single-replica execution (--data-parallel 1, --tensor-parallel 1, --expert-parallel 1, --pipeline-parallel 1)"),
+        (["--kv-tier-dir", "/tmp/tier", "--dp", "2", "--device", "0,1"],
+         "--kv-tier-dir requires single-rank single-replica execution (--data-parallel 1, --tensor-parallel 1, --expert-parallel 1, --pipeline-parallel 1)"),
+        (["--placement", "owners.json", "--kv-tier-dir", "/tmp/tier"],
+         "Hy4-flash は --kv-tier-* に対応していません"),
+        (["--mtp-dir", "/tmp/mtp"], "--mtp-dir requires --mtp on one device"),
+        (["--mtp", "--mtp-dir", ""], "--mtp-dir must be a non-empty path"),
+        (["--mtp", "--mtp-dir", "/tmp/mtp", "--tp", "2", "--device", "0,1"],
+         "--mtp-dir requires --mtp on one device"),
+        (["--mtp", "--mtp-dir", "/tmp/mtp", "--ep", "2", "--device", "0,1"],
+         "--mtp-dir requires --mtp on one device"),
+        (["--placement", "owners.json", "--mtp", "--mtp-dir", "/tmp/mtp"],
+         "Hy4-flash は --mtp-dir に対応していません"),
+    ):
+        check_cli_error(checker, bad_args, expected_err)
+
+    mtp_dir_opts = shelf_server.parse_args([
+        "--model-dir", "models/unused", "--device", "0", "--mtp", "--mtp-dir", "/tmp/external_mtp",
+    ])
+    mtp_dir_argv = shelf_server.build_compute_argv(mtp_dir_opts)
+    checker.check("mtp-dir-forwarded",
+                  value_of(mtp_dir_argv, "--mtp-dir") == "/tmp/external_mtp", repr(mtp_dir_argv))
+    checker.check("mtp-meta-with-dir",
+                  shelf_server.speculative_meta(mtp_dir_opts) == {
+                      "method": "mtp", "drafts": 4, "ngram": True, "mtp_dir": "external_mtp"},
+                  repr(shelf_server.speculative_meta(mtp_dir_opts)))
+
+    with tempfile.TemporaryDirectory() as model_dir:
+        config = {"model_type": "qwen4_moe", "mtp": {"num_hidden_layers": 1}}
+        (Path(model_dir) / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        mtp_q4 = shelf_server.parse_args(["--model-dir", model_dir, "--mtp"])
+        checker.check("mtp-meta-qwen4-auto",
+                      shelf_server.speculative_meta(mtp_q4) == {"method": "mtp", "drafts": 2, "ngram": True},
+                      repr(shelf_server.speculative_meta(mtp_q4)))
+        mtp_q4_no_ngram = shelf_server.parse_args(["--model-dir", model_dir, "--mtp", "--no-ngram"])
+        checker.check("mtp-meta-qwen4-no-ngram",
+                      shelf_server.speculative_meta(mtp_q4_no_ngram) == {"method": "mtp", "drafts": 2, "ngram": False},
+                      repr(shelf_server.speculative_meta(mtp_q4_no_ngram)))
+        mtp_ep2 = shelf_server.parse_args([
+            "--model-dir", model_dir, "--mtp", "--ep", "2", "--device", "0,1",
+        ])
+        checker.check("mtp-meta-ep2-ngram-off",
+                      shelf_server.speculative_meta(mtp_ep2) == {"method": "mtp", "drafts": 2, "ngram": False},
+                      repr(shelf_server.speculative_meta(mtp_ep2)))
+        mtp_ep2_ngram = shelf_server.parse_args([
+            "--model-dir", model_dir, "--mtp", "--ep", "2", "--device", "0,1", "--ngram",
+        ])
+        checker.check("mtp-meta-ep2-ngram-on",
+                      shelf_server.speculative_meta(mtp_ep2_ngram) == {"method": "mtp", "drafts": 2, "ngram": True},
+                      repr(shelf_server.speculative_meta(mtp_ep2_ngram)))
+
+    standalone_ngram = shelf_server.parse_args(["--model-dir", "models/unused", "--ngram"])
+    checker.check("standalone-ngram-meta",
+                  shelf_server.speculative_meta(standalone_ngram) == {"method": "ngram", "drafts": 15},
+                  repr(shelf_server.speculative_meta(standalone_ngram)))
+
+    hy4_dev_single = shelf_server.parse_args([
+        "--model-dir", "body", "--engram-dir", "fp8", "--device", "2", "--moe-cpu",
+    ])
+    checker.check("hy4-device-single-forwarded",
+                  value_of(shelf_server.build_compute_argv(hy4_dev_single), "--device") == "2",
+                  repr(shelf_server.build_compute_argv(hy4_dev_single)))
+    hy4_dev_tp2 = shelf_server.parse_args([
+        "--model-dir", "body", "--placement", "owners.json", "--tp", "2", "--device", "2,3",
+    ])
+    checker.check("hy4-device-tp2-forwarded",
+                  value_of(shelf_server.build_compute_argv(hy4_dev_tp2), "--device") == "2,3",
+                  repr(shelf_server.build_compute_argv(hy4_dev_tp2)))
+
+    with tempfile.TemporaryDirectory() as model_dir:
+        missing_mtp = shelf_server.parse_args([
+            "--model-dir", model_dir, "--mtp", "--mtp-dir", str(Path(model_dir) / "missing_mtp"),
+        ])
+        try:
+            shelf_server._validate_model_dirs(missing_mtp)
+            checker.check("validate-missing-mtp-dir-rejected", False, "accepted")
+        except SystemExit as exc:
+            checker.check("validate-missing-mtp-dir-rejected", "mtp directory not found" in str(exc), str(exc))
+
+    with tempfile.TemporaryDirectory() as model_dir:
+        (Path(model_dir) / "config.json").write_text('{"model_type":"hy_v4_flash"}')
+        hy4_tier = shelf_server.parse_args(["--model-dir", model_dir, "--kv-tier-dir", "/tmp/tier"])
+        try:
+            asyncio.run(shelf_server._serve(hy4_tier))
+            checker.check("auto-hy4-kv-tier-rejected", False, "accepted")
+        except SystemExit as error:
+            checker.check("auto-hy4-kv-tier-rejected", "--kv-tier" in str(error), str(error))
     return checker.done()
 
 

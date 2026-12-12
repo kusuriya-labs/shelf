@@ -164,7 +164,10 @@ save は page 揃え位置でのみ発生する。radix では次の位置を保
   `save_input_boundary` / `save_slot_boundary` で保存する。
 - 入力末尾（input end）: sequence position が入力長と一致し、page 揃えである場合。
   同じ prompt を延長する request の restore 点になる。
-- 定期 checkpoint: 直前の save から `--prefix-cache-save-interval`（既定 16384）以上
+- 境界ヒント（`prefix_cache_save_hint`）: Radix モード時に JSONL の `prefix_cache_save_hint` が
+  指定され、`page_tokens` 切り下げ位置が `min_prefix_tokens` 以上かつ復元位置より先・入力末尾より手前の場合、
+  その位置で prefill を区切って保存する（`shelf-server` は先頭 `system`/`developer` + `tools` 末尾を送る）。
+- 定期 checkpoint: 直前の save から `--prefix-cache-save-interval`（既定 4096）以上
   進んだ chunk 末端。分岐位置が入力末尾から遠い会話の再読みを短くする。
   prefill chunk 末端でしか作らないため、間隔は下限として働く。restore 位置が
   間隔の倍数でなくても発火する。`0` を指定すると定期 checkpoint を作らない。
@@ -201,7 +204,7 @@ option の一覧と既定値は [../user/compute.md](../user/compute.md) の opt
 capture slot 数は `--max-concurrent-requests` から決まり、CLI では指定しない
 （slot strategy は 0）。
 `--prefix-cache-policy` は保持ポリシーを `geometric`（既定）/ `keep-all` / `tip-only` から選ぶ。
-`--prefix-cache-save-interval` は定期 checkpoint の間隔を決める（既定 16384）。
+`--prefix-cache-save-interval` は定期 checkpoint の間隔を決める（既定 4096）。
 短くすると分岐からの再 prefill は減るが、checkpoint の生成数と copy が増える。
 
 作成に失敗したときは compute の初期化エラーを返す。
@@ -235,8 +238,10 @@ slot 数、radix では 0）、`entries`、`saves`、`hits`、`misses`、`restor
 `generate` の `prefix_cache_checkpoint_position` は `0` のみ受理する。
 非 `0` は `event=error` / `code=invalid_argument` で拒否し、silent ignore はしない。
 prefix の再利用位置は compute 側の radix lookup に一元化されており、
-server は常に `0` を送る。この validation は serve protocol 境界で行い、
+server は `prefix_cache_checkpoint_position = 0` を送る。この validation は serve protocol 境界で行い、
 Qwen runtime や GPU へこの値は渡さない。
+任意の `prefix_cache_save_hint`（uint32、既定 `0`）を指定すると、Radix モードの prefill 中に
+指定境界（`page_tokens` 揃え）でのチェックポイント保存ヒントとして扱う。
 
 `done` event:
 

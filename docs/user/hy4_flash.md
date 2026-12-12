@@ -1,6 +1,6 @@
 # Hy4-flash の実行
 
-Hy4-flash の 4 bpw EXL3-INT8 checkpoint、FP8 Engram、対応する DFly checkpoint を使用する。対象 GPU は gfx1201 の R9700 であり、`ROCR_VISIBLE_DEVICES` で使用する GPU を順番に指定する。FP8 Engram はホストメモリに置くため、VRAM とは別に約 61 GiB の空きメモリが必要である。
+Hy4-flash の 4 bpw EXL3-INT8 checkpoint、FP8 Engram、対応する DFly checkpoint を使用する。対象 GPU は gfx1201 の R9700 であり、`--device`（例: `--device 0` や `--device 0,1,2,3`）または `ROCR_VISIBLE_DEVICES` で使用する GPU を指定する。FP8 Engram はホストメモリに置くため、VRAM とは別に約 61 GiB の空きメモリが必要である。
 
 以下は 3 台、2Mi 予約の例である。GPU UUID とパスは環境に合わせて指定する。4 台では `--capacity` の値を 4 個、UUID も 4 個指定する。`--work` を省くと expert の選択頻度は均等と仮定する。
 

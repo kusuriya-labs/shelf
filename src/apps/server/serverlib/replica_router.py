@@ -186,6 +186,12 @@ class ReplicaRouter:
         queued_requests = sum(s.queued_requests for s in valid)
         banker_safe = all(s.banker_safe for s in valid)
         overcommit_pages = sum(s.overcommit_pages for s in valid)
+        merged_draft_slots: Optional[list[dict]] = None
+        if any(s.draft_slots is not None for s in valid):
+            merged_draft_slots = []
+            for s in valid:
+                if s.draft_slots:
+                    merged_draft_slots.extend(s.draft_slots)
         merged = ComputeKVStats(
             page_tokens=page_tokens,
             total_pages=total_pages,
@@ -197,7 +203,7 @@ class ReplicaRouter:
             queued_requests=queued_requests,
             banker_safe=banker_safe,
             overcommit_pages=overcommit_pages,
-            draft_slots=None,
+            draft_slots=merged_draft_slots,
         )
         self._last_kv_stats = merged
         return merged
@@ -304,6 +310,7 @@ class ReplicaRouter:
         reasoning_open_token: int = -1,
         presence_penalty: float = 0.0,
         reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
+        prefix_cache_save_hint: int = 0,
     ) -> dict:
         async with aclosing(
             self.generate_stream(
@@ -323,6 +330,7 @@ class ReplicaRouter:
                 reasoning_open_token=reasoning_open_token,
                 presence_penalty=presence_penalty,
                 reasoning_soft_close_tokens=reasoning_soft_close_tokens,
+                prefix_cache_save_hint=prefix_cache_save_hint,
             )
         ) as stream:
             async for event in stream:
@@ -351,6 +359,7 @@ class ReplicaRouter:
         reasoning_open_token: int = -1,
         presence_penalty: float = 0.0,
         reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
+        prefix_cache_save_hint: int = 0,
     ) -> AsyncIterator[dict]:
         state, hashes, prefix_hit = self._select_replica(input_ids)
         prompt_tokens = len(input_ids)
@@ -360,9 +369,9 @@ class ReplicaRouter:
         if prefix_hit:
             state.prefix_hits += 1
         try:
-            if hashes:
-                self._record_prefix(hashes, state.replica_id)
-
+            extra_kwargs: dict[str, Any] = {}
+            if prefix_cache_save_hint > 0:
+                extra_kwargs["prefix_cache_save_hint"] = prefix_cache_save_hint
             stream = state.client.generate_stream(
                 input_ids,
                 max_new_tokens,
@@ -380,9 +389,17 @@ class ReplicaRouter:
                 reasoning_open_token=reasoning_open_token,
                 presence_penalty=presence_penalty,
                 reasoning_soft_close_tokens=reasoning_soft_close_tokens,
+                **extra_kwargs,
             )
             async with aclosing(stream):
                 async for event in stream:
+                    done = event.get("done")
+                    if (
+                        hashes
+                        and isinstance(done, dict)
+                        and done.get("finish_reason") not in ("cancelled", "error")
+                    ):
+                        self._record_prefix(hashes, state.replica_id)
                     yield event
         finally:
             state.inflight_requests -= 1

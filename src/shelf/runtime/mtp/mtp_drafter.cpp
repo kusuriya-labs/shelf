@@ -2848,10 +2848,12 @@ Result<MtpDraftSnapshot> mtp_save_draft_snapshot_at_boundary(
 }
 
 uint32_t mtp_prefill_chunk_end(uint32_t begin, uint32_t prompt_count, uint32_t chunk_limit,
-                               uint32_t tail_position, uint32_t junction_position) noexcept {
+                               uint32_t tail_position, uint32_t junction_position,
+                               uint32_t hint_position) noexcept {
     uint32_t end = begin + std::min(prompt_count - begin, chunk_limit);
     if (tail_position > begin) end = std::min(end, tail_position);
     if (junction_position > begin) end = std::min(end, junction_position);
+    if (hint_position > begin) end = std::min(end, hint_position);
     return end;
 }
 

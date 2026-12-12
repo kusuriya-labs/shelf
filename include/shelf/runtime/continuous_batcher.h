@@ -171,6 +171,7 @@ class ContinuousBatcher {
 
     Status set_external_request_id(uint64_t id, int64_t external_request_id);
     Status set_ignore_eos(uint64_t id, bool ignore_eos);
+    Status set_prefix_cache_save_hint(uint64_t id, uint32_t hint_position);
 
     std::size_t queued_count() const noexcept;
     std::size_t active_count() const noexcept;

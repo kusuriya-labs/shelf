@@ -114,7 +114,7 @@ struct ComputeOptions {
     int prefix_cache_strategy = 0;
     shelf::inference::prefix::PrefixCachePolicy prefix_cache_policy =
         shelf::inference::prefix::PrefixCachePolicy::Geometric;
-    unsigned long prefix_cache_save_interval = 16384;
+    unsigned long prefix_cache_save_interval = 4096;
     std::string kv_tier_dir;
     unsigned long kv_tier_l2_mib = 1024;
     unsigned long kv_tier_l3_mib = 8192;

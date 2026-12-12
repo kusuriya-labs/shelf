@@ -127,6 +127,10 @@ int main() {
     check(mtp_prefill_chunk_end(144u, 145u, 256u, 144u, 144u) == 145u, "final suffix");
     check(mtp_prefill_chunk_end(64u, 145u, 32u, 144u, 0u) == 96u, "ordinary chunk");
     check(mtp_prefill_chunk_end(64u, 145u, 256u, 144u, 144u) == 144u, "coincident boundaries");
+    check(mtp_prefill_chunk_end(0u, 145u, 256u, 144u, 0u, 96u) == 96u, "hint before tail");
+    check(mtp_prefill_chunk_end(96u, 145u, 256u, 144u, 0u, 96u) == 144u, "tail after hint");
+    check(mtp_prefill_chunk_end(0u, 145u, 256u, 144u, 112u, 80u) == 80u, "hint before junction");
+    check(mtp_prefill_chunk_end(80u, 145u, 256u, 144u, 112u, 80u) == 112u, "junction after hint");
 
     shelf::state::PagedSequenceState seq;
     seq.slot = 0u;

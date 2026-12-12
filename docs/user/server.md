@@ -108,6 +108,9 @@ Ready.
 | `--kv-vram-tokens KV_VRAM_TOKENS` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0) |
 | `--kv-vram-sink-tokens KV_VRAM_SINK_TOKENS` | leading sink tokens kept resident in VRAM when L2 offload is active |
 | `--kv-l2-cache-mb KV_L2_CACHE_MB` | persistent far VRAM 8-way LRU cache for L2 Host KV: auto \| 0 \| N (default auto) |
+| `--kv-tier-dir KV_TIER_DIR` | optional L2/L3 kv-tier NVMe cache directory (default disabled) |
+| `--kv-tier-l2-mib KV_TIER_L2_MIB` | kv-tier L2 host RAM capacity in MiB (default 1024) |
+| `--kv-tier-l3-mib KV_TIER_L3_MIB` | kv-tier L3 NVMe capacity in MiB (default 8192) |
 | `--page-tokens PAGE_TOKENS` | paged KV page size in tokens (default 16) |
 | `--mtp-window MTP_WINDOW` | MTP draft attention window in tokens (0 = full context) |
 | `--mtp-sink MTP_SINK` | MTP draft attention sink tokens kept before the window |
@@ -117,7 +120,7 @@ Ready.
 | `--prefix-cache-checkpoints auto\|N` | ホストに保存する prefix checkpoint 数: auto \| 1..65535（既定 auto） |
 | `--prefix-cache-strategy {radix,slot,off}` | prefix cache entry strategy (default radix) |
 | `--prefix-cache-policy {geometric,keep-all,tip-only}` | prefix checkpoint retention policy: geometric \| keep-all \| tip-only (default geometric) |
-| `--prefix-cache-save-interval PREFIX_CACHE_SAVE_INTERVAL` | periodic prefix checkpoint spacing in tokens; 0 disables periodic checkpoints (default 16384) |
+| `--prefix-cache-save-interval PREFIX_CACHE_SAVE_INTERVAL` | periodic prefix checkpoint spacing in tokens; 0 disables periodic checkpoints (default 4096) |
 | `--dflash2-model-dir DFLASH2_MODEL_DIR` | DFlash2 draft model directory (enables speculative decoding) |
 | `--dflash2-drafts DFLASH2_DRAFTS` | speculative draft tokens per round (default 7) |
 | `--dflash2-tree-budget N\|auto` | tree verify rows: auto uses 10 for one decoding request if speculative, 8 otherwise (default 0; 0 disables) |
@@ -127,6 +130,7 @@ Ready.
 | `--dflash2-radix-topn DFLASH2_RADIX_TOPN` | 互換用の引数。現在は実行経路に影響しない |
 | `--mtp` | checkpoint の MTP block を drafter として使う（複数 request を同時に処理する） |
 | `--no-mtp` | MTP を無効にする |
+| `--mtp-dir MTP_DIR` | load the qwen35moe MTP tensors from this checkpoint (requires --mtp on one device) |
 | `--mtp-drafts MTP_DRAFTS` | MTP の draft tokens per round（default 自動: 1 層 Qwen4 は 2、その他は 4） |
 | `--spec-verify-budget SPEC_VERIFY_BUDGET` | 投機デコード（MTP / DFlash2 / DFly2）のステップ総 Verify 行予算 sum(1 + K_i) <= N（既定 0 = 自動） |
 | `--spec-budget-policy {auto,concentrate,balanced}` | Verify 行予算の割当ポリシー: auto \| concentrate \| balanced（既定 auto） |
@@ -440,7 +444,7 @@ curl http://127.0.0.1:8000/v1/meta
 | `device` / `tensor_parallel` / `expert_parallel` / `pipeline_parallel` | `--device` / `--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` |
 | `kv_cache_dtype` | KV cache の dtype |
 | `working_set_reserve_gib` | `--working-set-reserve-gib` |
-| `speculative` | 有効時の drafter（`{"method": "dflash2", "drafts": 7}` や `{"method": "dfly2", "drafts": 4, "adaptive": false}` 等）。無効時は `null` |
+| `speculative` | 有効時の drafter（`{"method": "mtp", "drafts": 2, "ngram": true}`・`{"method": "dflash2", "drafts": 7}`・`{"method": "dfly2", "drafts": 4, "adaptive": false}`・`{"method": "ngram", "drafts": 15}` 等）。無効時は `null` |
 | `reasoning` | reasoning の既定（`enabled` / `default_reasoning_effort` / `default_reasoning_budget_tokens` / `default_answer_reserve_tokens` / `default_reasoning_close_mode` / `soft_close_tokens`）と、API が受理する別名を含む `reasoning_efforts` |
 | `prefix_cache` | compute の `capabilities.prefix_cache` |
 | `inflight` | 現在 generate 中の request 数 |
@@ -697,14 +701,14 @@ request の KV / GDN / token stream には影響しない。
 message として扱う。tool は `type: function`、`name`、`description`、
 `parameters` を同じ object に置く。tool の実行と結果の再送はクライアントが行う。
 
-`max_output_tokens`、`temperature`、`top_p`、`presence_penalty`、`seed`、`post_thinking`、`reasoning.effort`
-（`low` / `medium` / `xhigh`、Qwen4 は `high` も可）、`reasoning_budget_tokens`、`answer_reserve_tokens`、`reasoning_close_mode`（`soft` / `hard`）、`tool_choice`（`auto` / `none` / `required` / 関数名指定）、
+`max_output_tokens`、`temperature`、`top_p`、`min_p`、`top_k`、`presence_penalty`、`seed`、`post_thinking`、`reasoning.effort`
+（`low` / `medium` / `xhigh`、Qwen4 は `high` も可）、`enable_thinking`、`preserve_thinking`、`chat_template_kwargs`、`reserve_answer_tokens`、`stop`、`reasoning_budget_tokens`、`answer_reserve_tokens`、`reasoning_close_mode`（`soft` / `hard`）、`tool_choice`（`auto` / `none` / `required` / 関数名指定）、
 `parallel_tool_calls: true`、`truncation: disabled`、空の `include` または
 `include: ["reasoning.encrypted_content"]` を受け付ける。後者を指定しても暗号化された思考は返さない。
 `reasoning.summary: "auto"` は受理するが summary の生成は指定できない。
 Responses では `metadata`、`user`、`prompt_cache_key`、`client_metadata`、
 `parallel_tool_calls: true` を受理するが使用しない。
-`store` は `false` のみ受理し、`true` は拒否する。履歴はリクエストごとに送る。usage の `input_tokens_details.cached_tokens` は
+`/v1/responses` はステートレスなため、`store` は `false` のみ受理し、`true` および `previous_response_id` / `conversation` は会話履歴を `input` へ再送するよう案内するエラーメッセージ付きで HTTP 400 を返す。usage の `input_tokens_details.cached_tokens` は
 compute の prefix cache の復元数である。非 stream の `output_tokens_details` は
 reasoning token 数を含む。stream では reasoning token 数を取得できない。
 出力上限に達すると `status: "incomplete"`、`incomplete_details.reason: "max_output_tokens"` を返し、
@@ -752,9 +756,10 @@ prefix cache は compute runtime が提供する。共有 prefix の paged KV �
 page を refcount 付きで共有し、GDN state だけを page 単位で保持する。
 共有 prefix への extension や multi-turn の会話で prefill を省略する。
 
-- server は常に `prefix_cache_checkpoint_position = 0` を送る（prefix の再利用位置は
-  compute 側の radix lookup に一元化されている）
-- raw JSONL client が `0` を超える値を送った場合は `invalid_argument` で拒否する
+- server は `prefix_cache_checkpoint_position = 0` を送り、先頭に `system` / `developer` メッセージを持つ
+  チャット要求では、その末尾境界を `prefix_cache_save_hint` として compute 側へ渡す
+  （共通システムプロンプトを共有する別セッション・並列要求でも初回から Radix Prefix Cache にヒットする）
+- raw JSONL client が `prefix_cache_checkpoint_position` に `0` を超える値を送った場合は `invalid_argument` で拒否する
 - `capabilities.prefix_cache` は prefix cache の作成成功時 `true`
 - `done` の `restored_tokens` に復元 token 数が入り、`prefill_tokens` は
   `input - restored_tokens` になる
@@ -768,7 +773,9 @@ page を refcount 付きで共有し、GDN state だけを page 単位で保持�
   （[../developer/prefix_cache.md](../developer/prefix_cache.md)）
 
 `--prefix-cache` / `--prefix-cache-checkpoints` / `--prefix-cache-strategy` /
-`--prefix-cache-policy` / `--prefix-cache-save-interval` は `shelf-compute` へそのまま転送される。
+`--prefix-cache-policy` / `--prefix-cache-save-interval`（既定 `4096`）および単一 GPU・単一レプリカ時の
+`--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib` は `shelf-compute` へ転送される。
+TP/EP/PP/DP 構成や Hy4-flash、または `--prefix-cache 0` と `--kv-tier-dir` を併用した場合はサイレント無視せず起動時エラーで拒否する。
 `GET /v1/meta` の `prefix_cache_strategy` / `prefix_cache_policy` /
 `prefix_cache_checkpoints` / `prefix_cache_checkpoints_mode` /
 `prefix_cache_checkpoints_display` / `prefix_cache_host_bytes` /

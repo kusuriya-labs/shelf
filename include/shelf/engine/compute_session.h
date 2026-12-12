@@ -129,7 +129,7 @@ struct ComputeConfig {
     runtime::PrefixCachePolicy prefix_cache_policy =
         runtime::PrefixCachePolicy::Geometric;
     uint32_t prefix_cache_slot_count = 0;
-    uint32_t prefix_cache_save_interval = 16384;
+    uint32_t prefix_cache_save_interval = 4096;
     std::string kv_tier_dir;
     uint64_t kv_tier_l2_bytes = 1024ull * 1024ull * 1024ull;
     uint64_t kv_tier_l3_bytes = 8ull * 1024ull * 1024ull * 1024ull;
@@ -248,6 +248,7 @@ class ComputeSession {
 
     Status set_external_request_id(uint64_t id, int64_t external_request_id);
     Status set_ignore_eos(uint64_t id, bool ignore_eos);
+    Status set_prefix_cache_save_hint(uint64_t id, uint32_t hint_position);
     Status cancel(uint64_t id);
     Status retire(uint64_t id);
     Status cancel_all();

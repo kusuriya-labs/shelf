@@ -203,11 +203,11 @@ Status Residency::reserve() {
         return topology;
     int count = 0;
     check(hipGetDeviceCount(&count));
-    if (count < 1 || count > 4)
+    if (count < 1)
         throw std::runtime_error("R9700 を 1〜4 台指定してください");
-    if (count != model.ranks)
+    if (model.ranks < 1 || model.ranks > 4 || model.ranks > count)
         throw std::runtime_error("EP × TP と GPU 数が一致しません");
-    ranks = count;
+    ranks = model.ranks;
     lm_head_tp = model.split_lm_head;
     lm_host_fallback = false;
     lm_parity = 0;
@@ -218,12 +218,19 @@ Status Residency::reserve() {
     const auto vmm = std::getenv("SHELF_ARENA_VMM");
     if (!multi_gpu_vmm_allowed(ranks, vmm ? vmm : ""))
         throw std::runtime_error("Hy4 の複数 GPU 実行では SHELF_ARENA_VMM=1 を使用できません");
-    for (int device = 0; device < count; ++device) {
+    for (int r = 0; r < ranks; ++r) {
+        const int device = model.devices[r];
+        if (device < 0 || device >= count)
+            throw std::runtime_error("指定された GPU 番号が範囲外です");
+        for (int prev = 0; prev < r; ++prev) {
+            if (physical[prev] == device)
+                throw std::runtime_error("指定された GPU 番号が重複しています");
+        }
         hipDeviceProp_t props{};
         check(hipGetDeviceProperties(&props, device));
         if (!std::string_view(props.gcnArchName).starts_with("gfx1201"))
             throw std::runtime_error("gfx1201 の R9700 のみ指定してください");
-        physical[device] = device;
+        physical[r] = device;
     }
     std::array<size_t, 4> available{}, base_overhead{}, overhead{};
     std::array<int64_t, 4> remaining{};

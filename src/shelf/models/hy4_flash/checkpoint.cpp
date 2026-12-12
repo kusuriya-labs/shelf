@@ -340,9 +340,16 @@ bool Checkpoint::resolve_dfly_single_gpu(int tp_size, bool has_draft) {
     throw std::invalid_argument("SHELF_HY4_DFLY_SINGLE_GPU は 0 または 1 で指定してください");
 }
 Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft, const Owners &layout,
-                       int ep_size, int tp_size, int requested_host_experts, bool requested_moe_cpu)
+                       int ep_size, int tp_size, int requested_host_experts, bool requested_moe_cpu,
+                       const std::vector<int> &requested_devices)
     : owners(layout), has_draft(!draft.empty()), ep(ep_size), tp(tp_size), ranks(ep_size * tp_size),
       host_experts(requested_host_experts), moe_cpu(requested_moe_cpu) {
+    if (!requested_devices.empty()) {
+        require(static_cast<int>(requested_devices.size()) == ranks, "EP × TP と GPU 数が一致しません");
+        for (int r = 0; r < ranks; ++r) {
+            devices[r] = requested_devices[r];
+        }
+    }
     if (!moe_cpu) {
         const char *env = std::getenv("SHELF_MOE_CPU");
         if (env && *env) {
@@ -711,7 +718,7 @@ Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft,
                     "SHELF_MOE_CPU_RESERVE_MIB が不正です");
         }
         size_t free_vram = 0, total_vram = 0;
-        require(hipSetDevice(0) == hipSuccess && hipMemGetInfo(&free_vram, &total_vram) == hipSuccess,
+        require(hipSetDevice(devices[0]) == hipSuccess && hipMemGetInfo(&free_vram, &total_vram) == hipSuccess,
                 "GPU 空き容量の取得に失敗しました");
         const size_t body = (bytes[0] + 15) & ~size_t(15);
         require(body < free_vram && reserve_mib <= ((free_vram - body - 1) >> 20),

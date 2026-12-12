@@ -33,6 +33,7 @@ __all__ = [
     "TOOL_RESPONSE_TEMPLATE",
     "load_processor",
     "prompt_ids",
+    "prefix_ids",
     "decode_generated",
     "tool_calling_available",
     "streaming_tool_calling_available",
@@ -164,6 +165,20 @@ def prompt_ids(
     """
     return _render(
         processor, messages, tools, enable_thinking, True,
+        reasoning_effort, preserve_thinking, template_kwargs)
+
+
+def prefix_ids(
+    processor,
+    messages: list[dict],
+    tools: Optional[list[dict]] = None,
+    enable_thinking: bool = True,
+    reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT,
+    preserve_thinking: bool = True,
+    template_kwargs: Optional[dict[str, Any]] = None,
+) -> list[int]:
+    return _render(
+        processor, messages, tools, enable_thinking, False,
         reasoning_effort, preserve_thinking, template_kwargs)
 
 

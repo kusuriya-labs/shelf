@@ -207,6 +207,7 @@ struct MtpPendingPrefill {
     uint32_t page_tokens = 0u;
     uint32_t tail_position = 0u;
     uint32_t junction_position = 0u;
+    uint32_t hint_position = 0u;
 
     bool should_save(uint32_t position, const shelf::runtime::mtp::MtpDrafter& drafter) const noexcept {
         if (page_tokens == 0u || position == 0u || position % page_tokens != 0u ||
@@ -214,6 +215,7 @@ struct MtpPendingPrefill {
         return (save_interval != 0u && last_save_position == 0u) ||
                position == input_tokens.size() ||
                position == tail_position || position == junction_position ||
+               position == hint_position ||
                (save_interval != 0u && position >= last_save_position &&
                 position - last_save_position >= save_interval);
     }
@@ -227,6 +229,7 @@ struct MtpPendingPrefill {
         uint32_t horizon = prompt_len;
         if (tail_position > chunk_end) horizon = std::min(horizon, tail_position);
         if (junction_position > chunk_end) horizon = std::min(horizon, junction_position);
+        if (hint_position > chunk_end) horizon = std::min(horizon, hint_position);
         if (save_interval != 0u && last_save_position + save_interval > chunk_end) {
             horizon = std::min(horizon, last_save_position + save_interval);
         }
@@ -884,7 +887,7 @@ struct ServeController::Impl {
             if (req.processed_tokens >= prompt_len) continue;
             const uint32_t end = shelf::runtime::mtp::mtp_prefill_chunk_end(
                 req.processed_tokens, prompt_len, budget_left,
-                req.tail_position, req.junction_position);
+                req.tail_position, req.junction_position, req.hint_position);
             const uint32_t take = end - req.processed_tokens;
             const bool final_chunk = (end == prompt_len);
             if (final_chunk && output_count >= out_cap) break;
@@ -989,7 +992,7 @@ struct ServeController::Impl {
                 if (sim_pos[idx] >= prompt_len) continue;
                 const uint32_t next_end = shelf::runtime::mtp::mtp_prefill_chunk_end(
                     sim_pos[idx], prompt_len, next_budget,
-                    req.tail_position, req.junction_position);
+                    req.tail_position, req.junction_position, req.hint_position);
                 const uint32_t take = next_end - sim_pos[idx];
                 const bool next_final = (next_end == prompt_len);
                 if (next_final && next_outputs >= out_cap) break;
@@ -1826,6 +1829,18 @@ struct ServeController::Impl {
                     ? (prompt_len - 1u) / page_tokens * page_tokens
                     : 0u;
             pending->junction_position = junction_position;
+            if (request.prefix_cache_save_hint != 0u && page_tokens != 0u &&
+                state.prefix_cache_->strategy() == runtime::PrefixCacheStrategy::Radix) {
+                const uint32_t aligned =
+                    (request.prefix_cache_save_hint / page_tokens) * page_tokens;
+                if (aligned >= state.prefix_cache_->min_prefix_tokens() &&
+                    aligned > restored_tokens &&
+                    aligned < prompt_len &&
+                    aligned != pending->tail_position &&
+                    aligned != junction_position) {
+                    pending->hint_position = aligned;
+                }
+            }
         }
         mtp.pending_prefill.push_back(std::move(pending));
         outcome.accepted = true;
@@ -1924,6 +1939,18 @@ struct ServeController::Impl {
                 (void)session.retire(generation.internal_request_id);
                 outcome.code = "internal";
                 outcome.message = ignore_eos_status.message();
+                return outcome;
+            }
+        }
+        if (request.prefix_cache_save_hint != 0u) {
+            const shelf::Status hint_status =
+                session.set_prefix_cache_save_hint(generation.internal_request_id,
+                                                   request.prefix_cache_save_hint);
+            if (!hint_status.ok()) {
+                (void)session.cancel(generation.internal_request_id);
+                (void)session.retire(generation.internal_request_id);
+                outcome.code = "internal";
+                outcome.message = hint_status.message();
                 return outcome;
             }
         }

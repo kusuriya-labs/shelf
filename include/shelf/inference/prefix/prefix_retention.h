@@ -16,7 +16,7 @@ enum class PrefixCachePolicy : uint8_t {
     TipOnly = 2,
 };
 
-inline constexpr uint32_t kDefaultPrefixSaveInterval = 16384u;
+inline constexpr uint32_t kDefaultPrefixSaveInterval = 4096u;
 inline constexpr uint32_t kAutoCheckpointsMinTarget = 16u;
 inline constexpr uint32_t kAutoCheckpointsFloor = 8u;
 inline constexpr uint32_t kMaxPrefixCheckpoints = 65535u;

@@ -210,6 +210,7 @@ bool parse_generate(shelf::engine::ServeController& serve,
     spec.input_ids = std::move(parsed.input_ids);
     spec.max_new_tokens = parsed.max_new_tokens;
     spec.ignore_eos = parsed.ignore_eos;
+    spec.prefix_cache_save_hint = parsed.prefix_cache_save_hint;
     spec.sampling = parsed.sampling;
     spec.post_thinking = parsed.post_thinking;
     spec.thinking.tokens = parsed.thinking.tokens;

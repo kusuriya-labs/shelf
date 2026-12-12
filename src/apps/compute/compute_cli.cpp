@@ -261,7 +261,7 @@ void compute_usage(const char* prog) {
     printf("  --prefix-cache-strategy MODE   radix | slot (default radix)\n");
     printf("  --prefix-cache-policy MODE     geometric | keep-all | tip-only (default geometric)\n");
     printf("  --prefix-cache-save-interval N  periodic checkpoint spacing in tokens;\n");
-    printf("                                 0 = disable periodic checkpoints (default 16384)\n");
+    printf("                                 0 = disable periodic checkpoints (default 4096)\n");
     printf("  --kv-tier-dir PATH     optional L2/L3 kv-tier NVMe cache directory (default disabled)\n");
     printf("  --kv-tier-l2-mib N     kv-tier L2 host RAM capacity in MiB (default 1024)\n");
     printf("  --kv-tier-l3-mib N     kv-tier L3 NVMe capacity in MiB (default 8192)\n");
@@ -956,6 +956,17 @@ int validate_compute_options(const ComputeOptions& opt) {
     if (dflash_enabled) {
         if (!dump_logits_path.empty()) {
             fprintf(stderr, "dflash2 speculative decoding does not support --dump-logits\n");
+            return kComputeParseError;
+        }
+    }
+    if (!opt.kv_tier_dir.empty()) {
+        if (!prefix_cache_enabled) {
+            fprintf(stderr, "--kv-tier-dir requires --prefix-cache 1\n");
+            return kComputeParseError;
+        }
+        if (tp != 1u || expert_parallel != 1u || pipeline_parallel != 1u) {
+            fprintf(stderr,
+                    "--kv-tier-dir requires single-rank execution (--tensor-parallel 1, --expert-parallel 1, --pipeline-parallel 1)\n");
             return kComputeParseError;
         }
     }

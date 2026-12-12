@@ -214,6 +214,8 @@ class PrefixCache {
 
     uint32_t save_interval() const noexcept { return config_.save_interval; }
 
+    uint32_t min_prefix_tokens() const noexcept { return config_.min_prefix_tokens; }
+
     uint32_t page_tokens() const noexcept { return page_tokens_; }
 
     uint32_t junction_position(const PrefixHit& hit, uint32_t restored, uint32_t input_len) const noexcept {

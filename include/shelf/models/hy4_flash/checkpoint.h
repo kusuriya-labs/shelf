@@ -57,7 +57,8 @@ inline bool shared_expert_owned(int layer, int rank, int tp_size) {
 struct Checkpoint {
     Checkpoint() = default;
     Checkpoint(const Path &model, const Path &engram, const Path &draft, const Owners &owners, int ep_size,
-               int tp_size, int host_experts = 0, bool moe_cpu = false);
+               int tp_size, int host_experts = 0, bool moe_cpu = false,
+               const std::vector<int> &requested_devices = {});
     const Weight &at(const std::string &key, int rank) const;
     const Weight *find(const std::string &key, int rank) const;
     const std::array<int, 2> *shape_of(const std::string &key, int rank) const;
@@ -91,6 +92,7 @@ struct Checkpoint {
     int ep = 1;
     int tp = 1;
     int ranks = 1;
+    std::array<int, 4> devices{0, 1, 2, 3};
     int host_experts = 0;
     bool moe_cpu = false;
     std::vector<std::string> deferred_expert_keys;

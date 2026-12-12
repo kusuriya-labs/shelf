@@ -425,6 +425,46 @@ void test_generate_issue59_and_contracts() {
                   err.message.find("prefix_cache_checkpoint_position must be 0") != std::string::npos,
               "checkpoint uint64_max rejected");
     }
+
+    {
+        StdioParsedGenerate out;
+        StdioParseError err;
+        check(parse_stdio_generate_fields(
+                  parse_json(R"({"op":"generate","request_id":15,"input_ids":[1,2,3],"max_new_tokens":4,"prefix_cache_save_hint":64})"),
+                  false, kMaxSeq, kVocab, out, err) &&
+                  out.prefix_cache_save_hint == 64u,
+              "prefix_cache_save_hint accepted on non-mtp path");
+    }
+
+    {
+        StdioParsedGenerate out;
+        StdioParseError err;
+        check(parse_stdio_generate_fields(
+                  parse_json(R"({"op":"generate","request_id":16,"input_ids":[1,2,3],"max_new_tokens":4,"prefix_cache_save_hint":128})"),
+                  true, kMaxSeq, kVocab, out, err) &&
+                  out.prefix_cache_save_hint == 128u,
+              "prefix_cache_save_hint accepted on mtp path");
+    }
+
+    {
+        StdioParsedGenerate out;
+        StdioParseError err;
+        check(!parse_stdio_generate_fields(
+                  parse_json(R"({"op":"generate","request_id":17,"input_ids":[1,2,3],"max_new_tokens":4,"prefix_cache_save_hint":-1})"),
+                  false, kMaxSeq, kVocab, out, err) &&
+                  err.code == "invalid_argument",
+              "negative prefix_cache_save_hint rejected");
+    }
+
+    {
+        StdioParsedGenerate out;
+        StdioParseError err;
+        check(!parse_stdio_generate_fields(
+                  parse_json(R"({"op":"generate","request_id":18,"input_ids":[1,2,3],"max_new_tokens":4,"prefix_cache_save_hint":"64"})"),
+                  false, kMaxSeq, kVocab, out, err) &&
+                  err.code == "invalid_argument",
+              "string prefix_cache_save_hint rejected");
+    }
 }
 
 void test_post_thinking() {

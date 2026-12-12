@@ -342,7 +342,8 @@ Result<MtpPrefillOutput> mtp_spec_prefill(
     uint32_t junction_position = 0u);
 
 uint32_t mtp_prefill_chunk_end(uint32_t begin, uint32_t prompt_count, uint32_t chunk_limit,
-                               uint32_t tail_position, uint32_t junction_position) noexcept;
+                               uint32_t tail_position, uint32_t junction_position,
+                               uint32_t hint_position = 0u) noexcept;
 
 Result<MtpIterationOutput> mtp_spec_step(
     MtpDrafter& drafter,

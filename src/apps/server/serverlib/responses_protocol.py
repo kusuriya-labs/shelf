@@ -117,7 +117,7 @@ def input_messages(value):
 def parse_responses_request(body, *, inference_budget_tokens,
                             supported_efforts=None,
                             default_presence_penalty=0.0):
-    allowed = {"model", "input", "instructions", "tools", "tool_choice", "max_output_tokens", "temperature", "top_p", "presence_penalty", "seed", "post_thinking", "reasoning", "reasoning_budget_tokens", "answer_reserve_tokens", "reasoning_close_mode", "store", "metadata", "user", "parallel_tool_calls", "truncation", "include", "stream", "previous_response_id", "conversation", "text", "prompt_cache_key", "client_metadata", "ignore_eos"}
+    allowed = {"model", "input", "instructions", "tools", "tool_choice", "max_output_tokens", "temperature", "top_p", "min_p", "top_k", "presence_penalty", "seed", "post_thinking", "reasoning", "reasoning_budget_tokens", "answer_reserve_tokens", "reasoning_close_mode", "reserve_answer_tokens", "enable_thinking", "preserve_thinking", "chat_template_kwargs", "stop", "store", "metadata", "user", "parallel_tool_calls", "truncation", "include", "stream", "previous_response_id", "conversation", "text", "prompt_cache_key", "client_metadata", "ignore_eos"}
     if not isinstance(body, dict):
         raise OpenAIProtocolError("request body must be a JSON object")
     for key in body:
@@ -125,7 +125,7 @@ def parse_responses_request(body, *, inference_budget_tokens,
             reject(key)
     for key in ("previous_response_id", "conversation"):
         if body.get(key) is not None:
-            reject(key)
+            reject(key, f"{key} is not supported; /v1/responses is stateless, resend the conversation history in input")
     response_format = None
     if body.get("text") is not None:
         fields(body["text"], {"format"}, "text")
@@ -150,9 +150,27 @@ def parse_responses_request(body, *, inference_budget_tokens,
     chat = {"model": body.get("model"), "messages": messages}
     if response_format is not None:
         chat["response_format"] = response_format
-    for source, target in (("ignore_eos", "ignore_eos"), ("stream", "stream"), ("max_output_tokens", "max_tokens"), ("temperature", "temperature"), ("top_p", "top_p"), ("presence_penalty", "presence_penalty"), ("seed", "seed"), ("post_thinking", "post_thinking"), ("reasoning_budget_tokens", "reasoning_budget_tokens"), ("answer_reserve_tokens", "answer_reserve_tokens"), ("reasoning_close_mode", "reasoning_close_mode"), ("tool_choice", "tool_choice")):
+    for source, target in (("ignore_eos", "ignore_eos"), ("stream", "stream"), ("max_output_tokens", "max_tokens"), ("temperature", "temperature"), ("top_p", "top_p"), ("min_p", "min_p"), ("top_k", "top_k"), ("presence_penalty", "presence_penalty"), ("seed", "seed"), ("post_thinking", "post_thinking"), ("reasoning_budget_tokens", "reasoning_budget_tokens"), ("answer_reserve_tokens", "answer_reserve_tokens"), ("reasoning_close_mode", "reasoning_close_mode"), ("reserve_answer_tokens", "reserve_answer_tokens"), ("stop", "stop"), ("tool_choice", "tool_choice")):
         if source in body:
             chat[target] = body[source]
+    template_kwargs = None
+    if body.get("chat_template_kwargs") is not None:
+        raw_kwargs = body["chat_template_kwargs"]
+        if not isinstance(raw_kwargs, dict):
+            raise OpenAIProtocolError("chat_template_kwargs must be an object", param="chat_template_kwargs")
+        template_kwargs = dict(raw_kwargs)
+    for key in ("enable_thinking", "preserve_thinking"):
+        if body.get(key) is not None:
+            value = body[key]
+            if not isinstance(value, bool):
+                raise OpenAIProtocolError(f"{key} must be a boolean", param=key)
+            if template_kwargs is None:
+                template_kwargs = {}
+            elif key in template_kwargs and template_kwargs[key] != value:
+                raise OpenAIProtocolError(f"{key} conflicts with chat_template_kwargs.{key}", param=key)
+            template_kwargs[key] = value
+    if template_kwargs is not None:
+        chat["chat_template_kwargs"] = template_kwargs
     choice = chat.get("tool_choice")
     if isinstance(choice, dict):
         fields(choice, {"type", "name"}, "tool_choice")
@@ -195,7 +213,7 @@ def parse_responses_request(body, *, inference_budget_tokens,
         if body.get(key) is not None and not isinstance(body[key], bool):
             raise OpenAIProtocolError(f"{key} must be a boolean", param=key)
     if body.get("store") is True:
-        reject("store", "store=true is not supported")
+        reject("store", "store=true is not supported; /v1/responses is stateless and does not persist responses")
     if body.get("prompt_cache_key") is not None and not isinstance(body["prompt_cache_key"], str):
         raise OpenAIProtocolError("prompt_cache_key must be a string", param="prompt_cache_key")
     if body.get("client_metadata") is not None and not isinstance(body["client_metadata"], dict):

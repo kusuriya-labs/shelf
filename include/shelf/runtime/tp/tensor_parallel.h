@@ -115,7 +115,7 @@ struct TpRankRuntimeConfig {
     PrefixCacheStrategy prefix_strategy = PrefixCacheStrategy::Radix;
     PrefixCachePolicy prefix_policy = PrefixCachePolicy::Geometric;
     std::uint32_t prefix_slot_count = 0;
-    std::uint32_t prefix_save_interval = 16384;
+    std::uint32_t prefix_save_interval = 4096;
     PrivateWeightLoader load_private_weights;
     std::array<std::uint32_t, kMaxTargetHiddenTaps> target_hidden_taps{};
     std::uint32_t target_hidden_tap_count = 0;
@@ -228,7 +228,7 @@ struct TpCoordinatorConfig {
     PrefixCacheStrategy prefix_strategy = PrefixCacheStrategy::Radix;
     PrefixCachePolicy prefix_policy = PrefixCachePolicy::Geometric;
     std::uint32_t prefix_slot_count = 0;
-    std::uint32_t prefix_save_interval = 16384;
+    std::uint32_t prefix_save_interval = 4096;
     PrivateWeightLoader load_private_weights;
     std::array<std::uint32_t, kMaxTargetHiddenTaps> target_hidden_taps{};
     std::uint32_t target_hidden_tap_count = 0;

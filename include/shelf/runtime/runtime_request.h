@@ -115,6 +115,7 @@ struct RuntimeRequest {
     uint32_t prefix_slot = 0xFFFFFFFFu;
     uint32_t prefix_save_position = 0;
     uint32_t prefix_junction_position = 0;
+    uint32_t prefix_hint_position = 0;
     uint32_t prefix_last_save_position = 0;
     uint32_t prefix_tail_position = 0;
     uint32_t prefix_tail_captured_pos = 0;

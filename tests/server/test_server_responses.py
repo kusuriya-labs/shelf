@@ -220,7 +220,8 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(response.status, 400, await response.text())
                     self.assertEqual((await response.json())["error"]["param"], key)
         for key, values in {"max_output_tokens": integer_bad, "seed": cases["seed"],
-                            "temperature": cases["temperature"], "top_p": cases["top_p"]}.items():
+                            "temperature": cases["temperature"], "top_p": cases["top_p"],
+                            "min_p": cases["min_p"], "top_k": cases["top_k"]}.items():
             for value in values:
                 with self.subTest(endpoint="responses", key=key, value=value):
                     response = await self.post(**{key: value})
@@ -230,7 +231,7 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
             response = await self.client.post('/v1/chat/completions', json={
                 "model": "shelf", "messages": [{"role": "user", "content": "hello"}], key: None})
             self.assertEqual(response.status, 200, await response.text())
-        for key in ("max_output_tokens", "seed", "temperature", "top_p"):
+        for key in ("max_output_tokens", "seed", "temperature", "top_p", "min_p", "top_k"):
             response = await self.post(**{key: None})
             self.assertEqual(response.status, 200, await response.text())
         response = await self.client.post('/v1/chat/completions', json={
@@ -280,6 +281,54 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
         await response.content.readline()
         response.close()
         await asyncio.wait_for(self.service.closed.wait(), 2)
+
+    async def test_responses_sampling_and_thinking_parity(self):
+        response = await self.post(
+            min_p=0.05,
+            top_k=40,
+            enable_thinking=False,
+            preserve_thinking=False,
+            reserve_answer_tokens=False,
+            stop=["END"],
+        )
+        self.assertEqual(response.status, 200, await response.text())
+        req = self.service.request
+        self.assertAlmostEqual(req.min_p, 0.05)
+        self.assertEqual(req.top_k, 40)
+        self.assertFalse(req.enable_thinking)
+        self.assertFalse(req.preserve_thinking)
+        self.assertIs(req.reserve_answer_tokens, False)
+        self.assertEqual(req.stop, ("END",))
+
+        response_kwargs = await self.post(
+            chat_template_kwargs={"enable_thinking": False, "preserve_thinking": True},
+        )
+        self.assertEqual(response_kwargs.status, 200, await response_kwargs.text())
+        self.assertFalse(self.service.request.enable_thinking)
+        self.assertTrue(self.service.request.preserve_thinking)
+
+        for bad_extra, expected_param in (
+            ({"enable_thinking": "no"}, "enable_thinking"),
+            ({"preserve_thinking": 1}, "preserve_thinking"),
+            ({"chat_template_kwargs": "bad"}, "chat_template_kwargs"),
+            ({"enable_thinking": True, "chat_template_kwargs": {"enable_thinking": False}}, "enable_thinking"),
+            ({"preserve_thinking": False, "chat_template_kwargs": {"preserve_thinking": True}}, "preserve_thinking"),
+        ):
+            bad_resp = await self.post(**bad_extra)
+            self.assertEqual(bad_resp.status, 400, await bad_resp.text())
+            self.assertEqual((await bad_resp.json())["error"]["param"], expected_param)
+
+        for stateless_extra, param in (
+            ({"previous_response_id": "resp_abc"}, "previous_response_id"),
+            ({"conversation": "conv_1"}, "conversation"),
+            ({"store": True}, "store"),
+        ):
+            st_resp = await self.post(**stateless_extra)
+            self.assertEqual(st_resp.status, 400, await st_resp.text())
+            err = (await st_resp.json())["error"]
+            self.assertEqual(err["param"], param)
+            self.assertEqual(err["code"], "unsupported_parameter")
+            self.assertIn("stateless", err["message"])
 
 
 class FinishReasonTests(unittest.TestCase):

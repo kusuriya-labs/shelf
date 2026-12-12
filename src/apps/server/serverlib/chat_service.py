@@ -23,6 +23,7 @@ import json
 import os
 import re
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Optional
 
@@ -64,6 +65,7 @@ class PreparedChat:
     grammar: Any = None
     reasoning_open_token: int = -1
     post_thinking: Optional[PostThinkingSampling] = None
+    prefix_cache_save_hint: int = 0
 
 
 @dataclass(frozen=True)
@@ -194,6 +196,8 @@ class ChatService:
         )
         from .structured_output import GrammarFactory
         self._grammar_factory = GrammarFactory(self._prompt_processor, vocab_size)
+        self._prefix_hint_lock = threading.Lock()
+        self._prefix_hint_cache: OrderedDict[tuple, tuple[int, tuple[int, ...], tuple[int, ...]]] = OrderedDict()
 
     @property
     def model_name(self) -> str:
@@ -264,6 +268,68 @@ class ChatService:
     def prepare(self, request: ChatRequest) -> PreparedChat:
         with self._prepare_lock:
             return self._prepare(request)
+
+    def _compute_prefix_save_hint(
+        self,
+        messages: list[dict],
+        tools: Optional[list[dict]],
+        request: ChatRequest,
+        template_kwargs: Optional[dict[str, Any]],
+        prompt_ids: list[int],
+    ) -> int:
+        sys_end = 0
+        while sys_end < len(messages) and messages[sys_end].get("role") in ("system", "developer"):
+            sys_end += 1
+        if sys_end == 0 or sys_end >= len(messages):
+            return 0
+        key = (
+            tuple((m.get("role"), m.get("content")) for m in messages[:sys_end]),
+            json.dumps(tools, sort_keys=True, ensure_ascii=False) if tools else None,
+            bool(request.enable_thinking),
+            request.reasoning_effort if request.enable_thinking else None,
+            bool(request.preserve_thinking),
+            json.dumps(template_kwargs, sort_keys=True, ensure_ascii=False) if template_kwargs else None,
+        )
+        with self._prefix_hint_lock:
+            cached = self._prefix_hint_cache.get(key)
+            if cached is not None:
+                length, head, tail = cached
+                if (0 < length < len(prompt_ids)
+                        and tuple(prompt_ids[:len(head)]) == head
+                        and tuple(prompt_ids[length - len(tail):length]) == tail):
+                    self._prefix_hint_cache.move_to_end(key)
+                    return length
+        try:
+            prefix = codec.prefix_ids(
+                self._prompt_processor,
+                messages[:sys_end],
+                tools=tools,
+                enable_thinking=request.enable_thinking,
+                reasoning_effort=(request.reasoning_effort if request.enable_thinking else None),
+                preserve_thinking=request.preserve_thinking,
+                template_kwargs=template_kwargs,
+            )
+        except Exception:
+            return 0
+        limit = min(len(prefix), len(prompt_ids) - 1)
+        if limit <= 0:
+            return 0
+        if len(prefix) <= limit and prompt_ids[:len(prefix)] == prefix:
+            lcp = len(prefix)
+        else:
+            lcp = 0
+            while lcp < limit and prompt_ids[lcp] == prefix[lcp]:
+                lcp += 1
+        if lcp <= 0:
+            return 0
+        head = tuple(prompt_ids[:min(16, lcp)])
+        tail = tuple(prompt_ids[max(0, lcp - 16):lcp])
+        with self._prefix_hint_lock:
+            self._prefix_hint_cache[key] = (lcp, head, tail)
+            self._prefix_hint_cache.move_to_end(key)
+            while len(self._prefix_hint_cache) > 64:
+                self._prefix_hint_cache.popitem(last=False)
+        return lcp
 
     def _prepare(self, request: ChatRequest) -> PreparedChat:
         messages = openai_messages_to_hf(request.messages)
@@ -434,6 +500,12 @@ class ChatService:
         if grammar is not None:
             grammar.after_reasoning = effective_thinking
 
+        prefix_save_hint = 0
+        if not getattr(tokenizer, "_shelf_hy4", False) and not translation:
+            prefix_save_hint = self._compute_prefix_save_hint(
+                messages, tools, request, template_kwargs, prompt_ids
+            )
+
         return PreparedChat(
             prompt_ids=prompt_ids,
             tools=tools,
@@ -446,6 +518,7 @@ class ChatService:
             reasoning_soft_close_tokens=reasoning_soft_close_tokens,
             grammar=grammar,
             post_thinking=effective_post_thinking,
+            prefix_cache_save_hint=prefix_save_hint,
         )
 
     # ----------------------------------------------------------------- non-stream
@@ -530,6 +603,8 @@ class ChatService:
             extra["reasoning_open_token"] = prepared.reasoning_open_token
         if prepared.reasoning_soft_close_tokens:
             extra["reasoning_soft_close_tokens"] = prepared.reasoning_soft_close_tokens
+        if prepared.prefix_cache_save_hint > 0:
+            extra["prefix_cache_save_hint"] = prepared.prefix_cache_save_hint
         try:
             return await self._compute.generate(
                 prepared.prompt_ids,
@@ -615,6 +690,8 @@ class ChatService:
             kwargs["reasoning_open_token"] = prepared.reasoning_open_token
         if prepared.reasoning_soft_close_tokens:
             kwargs["reasoning_soft_close_tokens"] = prepared.reasoning_soft_close_tokens
+        if prepared.prefix_cache_save_hint > 0:
+            kwargs["prefix_cache_save_hint"] = prepared.prefix_cache_save_hint
         return self._compute.generate_stream(
             prepared.prompt_ids,
             prepared.max_new_tokens,

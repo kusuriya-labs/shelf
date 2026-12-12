@@ -137,7 +137,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--prefix-cache-checkpoints MODE` | stored prefix checkpoints in host memory: auto \| 1..65535 (default auto) |
 | `--prefix-cache-strategy MODE` | radix \| slot (default radix) |
 | `--prefix-cache-policy MODE` | geometric \| keep-all \| tip-only (default geometric) |
-| `--prefix-cache-save-interval N` | periodic checkpoint spacing in tokens; 0 = disable periodic checkpoints (default 16384) |
+| `--prefix-cache-save-interval N` | periodic checkpoint spacing in tokens; 0 = disable periodic checkpoints (default 4096) |
 | `--kv-tier-dir PATH` | optional L2/L3 kv-tier NVMe cache directory (default disabled) |
 | `--kv-tier-l2-mib N` | kv-tier L2 host RAM capacity in MiB (default 1024) |
 | `--kv-tier-l3-mib N` | kv-tier L3 NVMe capacity in MiB (default 8192) |
@@ -525,6 +525,8 @@ request:
 `prefix_cache_checkpoint_position` は整数 `0` のみ受理し、それ以外は
 `invalid_argument` で拒否する。prefix の再利用位置は compute 側の prefix cache が
 radix lookup で決め、checkpoint による指定は受け付けない。silent ignore はしない。
+任意の `prefix_cache_save_hint`（非負 32bit 整数、省略時 `0`）を指定すると、Radix モード時に
+その位置（`page_tokens` 切り下げ）を共通 prefix 境界ヒントとしてチェックポイント保存対象に含める。
 
 thinking を生成途中で閉じる field は省略できる。
 

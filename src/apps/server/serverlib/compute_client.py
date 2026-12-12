@@ -471,6 +471,7 @@ class AsyncComputeClient:
         reasoning_open_token: int = -1,
         presence_penalty: float = 0.0,
         reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
+        prefix_cache_save_hint: int = 0,
     ) -> None:
         resolved_seed = new_random_seed() if seed is None else int(seed)
         payload = {
@@ -485,6 +486,8 @@ class AsyncComputeClient:
             "seed": resolved_seed,
             "prefix_cache_checkpoint_position": int(prefix_cache_checkpoint_position),
         }
+        if prefix_cache_save_hint > 0:
+            payload["prefix_cache_save_hint"] = int(prefix_cache_save_hint)
         if presence_penalty != 0.0:
             payload["presence_penalty"] = float(presence_penalty)
         if ignore_eos:
@@ -551,6 +554,7 @@ class AsyncComputeClient:
         reasoning_open_token: int = -1,
         presence_penalty: float = 0.0,
         reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
+        prefix_cache_save_hint: int = 0,
     ) -> dict:
         async with aclosing(self.generate_stream(
             input_ids, max_new_tokens, temperature, top_p, min_p, top_k, seed,
@@ -559,7 +563,8 @@ class AsyncComputeClient:
             post_thinking=post_thinking,
             reasoning_open_token=reasoning_open_token,
             presence_penalty=presence_penalty,
-            reasoning_soft_close_tokens=reasoning_soft_close_tokens)) as stream:
+            reasoning_soft_close_tokens=reasoning_soft_close_tokens,
+            prefix_cache_save_hint=prefix_cache_save_hint)) as stream:
             async for event in stream:
                 if "done" in event:
                     done = event["done"]
@@ -586,6 +591,7 @@ class AsyncComputeClient:
         reasoning_open_token: int = -1,
         presence_penalty: float = 0.0,
         reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
+        prefix_cache_save_hint: int = 0,
     ) -> AsyncIterator[dict]:
         """Yield ``{"token_id": N}`` events, then one ``{"done": event}``.
 
@@ -610,7 +616,8 @@ class AsyncComputeClient:
                 ignore_eos=ignore_eos, post_thinking=post_thinking,
                 reasoning_open_token=reasoning_open_token,
                 presence_penalty=presence_penalty,
-                reasoning_soft_close_tokens=reasoning_soft_close_tokens)
+                reasoning_soft_close_tokens=reasoning_soft_close_tokens,
+                prefix_cache_save_hint=prefix_cache_save_hint)
 
             sent = True
 

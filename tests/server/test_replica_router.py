@@ -221,6 +221,81 @@ async def run_async_tests(checker: Checker) -> None:
     await router.shutdown()
     checker.check("router-shutdown-all", r0.shutdown_called and r1.shutdown_called)
 
+    c0 = FakeReplicaClient(0, max_inflight=4)
+    c1 = FakeReplicaClient(1, max_inflight=4)
+    cancel_router = ReplicaRouter([c0, c1], devices=["0", "1"], prefix_block_tokens=16)
+    await cancel_router.start()
+
+    c0.delay = 0.2
+    cancel_prefix = list(range(7000, 7064))
+    stream = cancel_router.generate_stream(cancel_prefix + [1], max_new_tokens=4)
+    first = await stream.__anext__()
+    checker.check("cancel-no-record-first-token", first["token_id"] == 100, repr(first))
+    await stream.aclose()
+    c0.delay = 0.0
+    after_cancel = await cancel_router.generate(cancel_prefix + [2], max_new_tokens=4)
+    checker.check("cancelled-stream-does-not-record-prefix",
+                  after_cancel["generated_ids"] == [101]
+                  and cancel_router.health_summary()[0]["prefix_hits"] == 0,
+                  f"{after_cancel} {cancel_router.health_summary()}")
+
+    err_prefix = list(range(8000, 8064))
+    orig_c0_stream = c0.generate_stream
+
+    async def failing_stream(input_ids, max_new_tokens, **kwargs):
+        raise ComputeError("prefill failed")
+        yield {}
+
+    c0.generate_stream = failing_stream
+    try:
+        await cancel_router.generate(err_prefix + [1], max_new_tokens=4)
+        checker.check("error-stream-raises", False, "expected ComputeError")
+    except ComputeError:
+        checker.check("error-stream-raises", True)
+    c0.generate_stream = orig_c0_stream
+    after_error = await cancel_router.generate(err_prefix + [2], max_new_tokens=4)
+    checker.check("failed-stream-does-not-record-prefix",
+                  after_error["generated_ids"] == [101]
+                  and cancel_router.health_summary()[0]["prefix_hits"] == 0,
+                  f"{after_error} {cancel_router.health_summary()}")
+
+    done_cancel_prefix = list(range(9000, 9064))
+
+    async def cancelled_done_stream(input_ids, max_new_tokens, **kwargs):
+        yield {"done": {"event": "done", "finish_reason": "cancelled", "generated_ids": []}}
+
+    c0.generate_stream = cancelled_done_stream
+    events_cancelled = [e async for e in cancel_router.generate_stream(done_cancel_prefix + [1], max_new_tokens=4)]
+    checker.check("cancelled-done-event-yielded",
+                  len(events_cancelled) == 1 and events_cancelled[0]["done"]["finish_reason"] == "cancelled",
+                  repr(events_cancelled))
+    c0.generate_stream = orig_c0_stream
+    after_done_cancel = await cancel_router.generate(done_cancel_prefix + [2], max_new_tokens=4)
+    checker.check("cancelled-finish-reason-does-not-record-prefix",
+                  after_done_cancel["generated_ids"] == [101]
+                  and cancel_router.health_summary()[0]["prefix_hits"] == 0,
+                  f"{after_done_cancel} {cancel_router.health_summary()}")
+
+    after_done_cancel_hit = await cancel_router.generate(done_cancel_prefix + [3], max_new_tokens=4)
+    checker.check("completed-request-records-prefix",
+                  after_done_cancel_hit["generated_ids"] == [101]
+                  and cancel_router.health_summary()[1]["prefix_hits"] == 1,
+                  f"{after_done_cancel_hit} {cancel_router.health_summary()}")
+
+    async def stats_with_slots(timeout: float = 5.0):
+        return ComputeKVStats(
+            page_tokens=16, total_pages=10, used_pages=1, free_pages=9,
+            capacity_tokens=160, free_tokens=144, active_requests=1, queued_requests=0,
+            banker_safe=True, overcommit_pages=0, draft_slots=[{"slot": 0, "draft_tokens": 4}],
+        )
+
+    c0.kv_stats = stats_with_slots
+    merged_slots_kv = await cancel_router.kv_stats()
+    checker.check("kv-stats-preserves-draft-slots",
+                  merged_slots_kv is not None and merged_slots_kv.draft_slots == [{"slot": 0, "draft_tokens": 4}],
+                  repr(merged_slots_kv))
+    await cancel_router.shutdown()
+
     h0 = FakeReplicaClient(0, max_inflight=8)
     h1 = FakeReplicaClient(1, max_inflight=8)
     http_router = ReplicaRouter([h0, h1], devices=["0,1", "2,3"], prefix_block_tokens=16)

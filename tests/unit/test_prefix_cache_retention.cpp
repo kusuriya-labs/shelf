@@ -451,7 +451,21 @@ void test_auto_sizing() {
     }
 
     {
+        check(kDefaultPrefixSaveInterval == 4096u, "default prefix save interval is 4096");
         CheckpointAutoRequest req;
+        req.max_concurrent_requests = 4u;
+        req.max_seq_len = 524288u;
+        req.slot_bytes = 75ull * kMiB;
+        req.available_host_ram_bytes = 112ull * kGiB;
+        const CheckpointAutoPlan p = resolve_prefix_cache_checkpoints(req);
+        check(p.is_auto && p.held_per_seq == 9u && p.want == 40u &&
+                  p.checkpoints == 40u && p.bound == CheckpointAutoBound::Want,
+              "auto c=4 512Ki at default 4096 interval resolves to 40");
+    }
+
+    {
+        CheckpointAutoRequest req;
+        req.save_interval = 16384u;
         req.max_concurrent_requests = 4u;
         req.max_seq_len = 524288u;
         req.slot_bytes = 75ull * kMiB;
@@ -464,6 +478,7 @@ void test_auto_sizing() {
 
     {
         CheckpointAutoRequest req;
+        req.save_interval = 16384u;
         req.max_concurrent_requests = 4u;
         req.max_seq_len = 1048576u;
         req.slot_bytes = 75ull * kMiB;
@@ -476,6 +491,7 @@ void test_auto_sizing() {
 
     {
         CheckpointAutoRequest req;
+        req.save_interval = 16384u;
         req.max_concurrent_requests = 16u;
         req.max_seq_len = 1048576u;
         req.slot_bytes = 75ull * kMiB;

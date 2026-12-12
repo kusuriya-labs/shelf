@@ -40,6 +40,7 @@ struct StdioParsedGenerate {
     std::vector<int32_t> input_ids;
     uint32_t max_new_tokens = 0;
     bool ignore_eos = false;
+    uint32_t prefix_cache_save_hint = 0;
     shelf::scheduling::SamplingConfig sampling{};
     shelf::scheduling::PostThinkingSampling post_thinking{};
     StdioParsedThinking thinking{};
@@ -394,7 +395,8 @@ inline bool is_allowed_generate_field(const std::string& key, bool mtp_path) {
         key == "reasoning_open_token" || key == "reasoning_close_token" ||
         key == "reasoning_soft_close_tokens" ||
         key == "post_thinking" ||
-        key == "prefix_cache_checkpoint_position") {
+        key == "prefix_cache_checkpoint_position" ||
+        key == "prefix_cache_save_hint") {
         return true;
     }
     if (!mtp_path &&
@@ -478,6 +480,16 @@ inline bool parse_stdio_generate_fields(const nlohmann::json& request,
                      "resolved by the compute-side prefix cache"};
             return false;
         }
+    }
+
+    if (request.contains("prefix_cache_save_hint")) {
+        uint32_t hint = 0;
+        if (!parse_stdio_uint32(request["prefix_cache_save_hint"], hint)) {
+            error = {"invalid_argument",
+                     "prefix_cache_save_hint must be a non-negative integer"};
+            return false;
+        }
+        out.prefix_cache_save_hint = hint;
     }
 
     const uint64_t input_len = static_cast<uint64_t>(out.input_ids.size());

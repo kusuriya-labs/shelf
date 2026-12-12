@@ -1339,6 +1339,14 @@ Status ComputeSession::set_ignore_eos(uint64_t id, bool ignore_eos) {
     return state.batcher_->set_ignore_eos(id, ignore_eos);
 }
 
+Status ComputeSession::set_prefix_cache_save_hint(uint64_t id, uint32_t hint_position) {
+    Impl& state = *impl_;
+    if (state.batcher_ == nullptr) {
+        return Status::invalid_state("runtime not initialized", __FILE__, __LINE__);
+    }
+    return state.batcher_->set_prefix_cache_save_hint(id, hint_position);
+}
+
 Status ComputeSession::cancel_all() {
     if (impl_->batcher_ == nullptr) {
         return Status::make_ok();

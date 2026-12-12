@@ -368,6 +368,15 @@ Status ContinuousBatcher::set_ignore_eos(uint64_t id, bool ignore_eos) {
     return Status::make_ok();
 }
 
+Status ContinuousBatcher::set_prefix_cache_save_hint(uint64_t id, uint32_t hint_position) {
+    auto it = request_index_.find(id);
+    if (it == request_index_.end()) {
+        return Status::invalid_argument("request id not found", __FILE__, __LINE__);
+    }
+    it->second->prefix_hint_position = hint_position;
+    return Status::make_ok();
+}
+
 std::size_t ContinuousBatcher::queued_count() const noexcept {
     std::size_t n = 0;
     for (const auto& r : requests_) {
@@ -545,8 +554,18 @@ void ContinuousBatcher::prefix_save_prefill(RuntimeRequest& request) {
             const uint32_t tail = input_len > config_.page_tokens
                 ? ((input_len - 1u) / config_.page_tokens) * config_.page_tokens
                 : 0u;
+            uint32_t next_split = 0u;
+            if (request.prefix_junction_position > position) {
+                next_split = request.prefix_junction_position;
+            }
+            if (request.prefix_hint_position > position &&
+                (next_split == 0u || request.prefix_hint_position < next_split)) {
+                next_split = request.prefix_hint_position;
+            }
             request.prefix_save_position =
-                prefix_cache_->capture_slots() > 0u ? 0u : (tail > position ? tail : 0u);
+                next_split != 0u
+                    ? next_split
+                    : (prefix_cache_->capture_slots() > 0u ? 0u : (tail > position ? tail : 0u));
         }
     }
     const std::vector<uint32_t> tokens(
@@ -928,15 +947,32 @@ Result<StepResult> ContinuousBatcher::step() {
                 const uint32_t junction = prefix_cache_->junction_position(
                     hit, request.restored_tokens, input_len);
                 request.prefix_junction_position = junction;
+                uint32_t hint = 0u;
+                if (request.prefix_hint_position != 0u && config_.page_tokens != 0u) {
+                    const uint32_t aligned =
+                        (request.prefix_hint_position / config_.page_tokens) * config_.page_tokens;
+                    if (aligned >= prefix_cache_->min_prefix_tokens() &&
+                        aligned > request.restored_tokens &&
+                        aligned < input_len &&
+                        aligned != tail &&
+                        aligned != junction) {
+                        hint = aligned;
+                    }
+                }
+                request.prefix_hint_position = hint;
+                uint32_t first_split = junction;
+                if (hint != 0u && (first_split == 0u || hint < first_split)) {
+                    first_split = hint;
+                }
                 if (prefix_cache_->capture_slots() > 0u) {
                     request.prefix_tail_position =
                         tail > request.restored_tokens ? tail : 0u;
-                    request.prefix_save_position = junction;
+                    request.prefix_save_position = first_split;
                 } else {
                     request.prefix_save_position =
-                        junction != 0u ? junction : tail;
+                        first_split != 0u ? first_split : tail;
                     if (request.dflash == nullptr && request.max_new_tokens <= 1u &&
-                        request.restored_tokens != 0u && junction == 0u &&
+                        request.restored_tokens != 0u && first_split == 0u &&
                         matched < tail && input_len % config_.page_tokens != 0u) {
                         uint64_t branch = hit.entry_id;
                         for (uint32_t i = matched; i < matched + config_.page_tokens; ++i) {

@@ -56,6 +56,7 @@ struct ServeRequestSpec {
     int32_t grammar_close_token = -1;
     bool has_token_bitmask = false;
     bool ignore_eos = false;
+    uint32_t prefix_cache_save_hint = 0;
     std::vector<uint32_t> token_bitmask;
 
     bool valid_initial_mask(std::uint32_t vocab_size) const noexcept {
