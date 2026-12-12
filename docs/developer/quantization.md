@@ -502,7 +502,7 @@ QK^T と PV を fp8 WMMA（e4m3）で計算する。契約は次のとおり。
 - 診断は `shelf-bench quality` の `--score-start-position` で採点位置を固定して行う
   （[testing.md](testing.md)）。
 
-### ti8
+## ti8
 
 4 ランクの [2-Shot AllReduce](multi-gpu.md) でスイッチ間を移動する FP32 部分和を 8 要素ずつ 12 バイトに収める。
 重みや KV キャッシュは変更しない。絶対値の上位 2 個を `m1`、`m2` とする。
