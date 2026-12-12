@@ -201,6 +201,7 @@ class KvTierAdapter {
     }
 
     std::size_t pinned_buffer_slot_bytes() const noexcept {
+        std::lock_guard<std::mutex> lock(io_mutex_);
         return pinned_slot_bytes_;
     }
 

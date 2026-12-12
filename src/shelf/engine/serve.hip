@@ -334,22 +334,7 @@ struct ServeController::Impl {
     }
 
     void store_snapshot(shelf::runtime::mtp::MtpDraftSnapshot&& snapshot) {
-        uint32_t limit = state.prefix_cache_.has_value()
-            ? state.prefix_cache_->checkpoints()
-            : (state.config_.prefix_cache_checkpoints != 0u
-                   ? state.config_.prefix_cache_checkpoints
-                   : shelf::inference::prefix::kAutoCheckpointsMinTarget);
-        if (state.prefix_cache_.has_value()) {
-            std::size_t snap_bytes = snapshot.hidden.size();
-            for (const auto& r : snapshot.ring_k) snap_bytes += r.size();
-            for (const auto& r : snapshot.ring_v) snap_bytes += r.size();
-            constexpr std::size_t kSnapshotHostBudget = 1024ull * 1024ull * 1024ull;
-            const uint32_t budget_cap = snap_bytes > 0u
-                ? static_cast<uint32_t>(std::min<std::size_t>(256u, kSnapshotHostBudget / snap_bytes))
-                : 256u;
-            limit = std::max(limit, std::max<uint32_t>(32u, budget_cap));
-        }
-        mtp.snapshots.store(std::move(snapshot), limit);
+        mtp.snapshots.store(std::move(snapshot), 256u);
     }
 
     void emit_tokens(std::vector<ServeEvent>& events, ServeGeneration& generation) {
@@ -648,6 +633,12 @@ struct ServeController::Impl {
                     const shelf::Status saved = cache->save_output_tail(
                         capture, *request.sequence, tokens, position, state.stream(), nullptr);
                     if (saved.ok()) {
+                        if (snapshot.value().mtp_position == position &&
+                            position >= request.prompt_tokens &&
+                            position - request.prompt_tokens < request.generated_ids.size()) {
+                            snapshot.value().suffix_token =
+                                request.generated_ids[position - request.prompt_tokens];
+                        }
                         snapshot.value().key =
                             shelf::runtime::mtp::mtp_prefix_key(tokens, position);
                         store_snapshot(std::move(snapshot.value()));
@@ -719,6 +710,8 @@ struct ServeController::Impl {
         auto snapshot = shelf::runtime::mtp::mtp_save_draft_snapshot(
             drafter, position, stream);
         if (snapshot.ok()) {
+            if (mtp_pos == position && position < req.input_tokens.size())
+                snapshot.value().suffix_token = req.input_tokens[position];
             snapshot.value().key =
                 shelf::runtime::mtp::mtp_prefix_key(tokens, position);
             store_snapshot(std::move(snapshot.value()));
@@ -1702,11 +1695,13 @@ struct ServeController::Impl {
             if (hit.hit() && hit.state_position < prefix.size()) {
                 const uint64_t key =
                     shelf::runtime::mtp::mtp_prefix_key(prefix, hit.state_position);
-                if (const auto* snapshot = mtp.snapshots.lookup(key)) {
+                if (const auto* snapshot = mtp.snapshots.lookup(key);
+                    snapshot && snapshot->matches(hit.state_position,
+                                                  request.input_ids[hit.state_position])) {
                     uint8_t tier_source = 0u;
-                    const shelf::Status restored =
-                        cache->restore(hit.entry_id, *sequence, state.stream(), nullptr, &tier_source);
-                    if (restored.ok()) {
+                    const auto restored =
+                        cache->try_restore(hit.entry_id, *sequence, state.stream(), nullptr, &tier_source);
+                    if (restored.ok() && restored.value()) {
                         const std::span<const int32_t> restored_prefix(
                             request.input_ids.data(), hit.state_position);
                         if (tp != nullptr) {
@@ -1737,9 +1732,9 @@ struct ServeController::Impl {
                         has_snapshot = true;
                         restored_tokens = hit.state_position;
                         restore_tier = tier_source;
-                    } else {
+                    } else if (!restored.ok()) {
                         outcome.code = "internal";
-                        outcome.message = "prefix restore failed: " + restored.message();
+                        outcome.message = "prefix restore failed: " + restored.status().message();
                         if (tp != nullptr) (void)tp->on_sequence_released(*sequence);
                         (void)shelf::state::release_paged_sequence_state(*sequence,
                                                                          state.stream());
@@ -2515,6 +2510,7 @@ bool ServeController::cancel(int64_t external_request_id,
             cancelled_request.external_id = external_request_id;
             cancelled_request.prompt_tokens = impl_->mtp.pending_prefill[i]->input_tokens.size();
             cancelled_request.restored_tokens = impl_->mtp.pending_prefill[i]->restored_tokens;
+            cancelled_request.restore_tier = impl_->mtp.pending_prefill[i]->restore_tier;
             cancelled_request.timing = impl_->mtp.pending_prefill[i]->timing;
             cancelled_request.prefill_ms = impl_->mtp.pending_prefill[i]->prefill_ms;
             impl_->mtp_emit_done(events, cancelled_request, "cancelled");

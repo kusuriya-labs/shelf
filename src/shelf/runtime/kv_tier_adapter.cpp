@@ -70,6 +70,7 @@ Status status_from_rc(int32_t rc, const char* op, int line) {
     switch (rc) {
         case KV_TIER_ERR_INVALID_ARG:
             return Status::invalid_argument(text.c_str(), __FILE__, line);
+        case KV_TIER_ERR_CRC:
         case KV_TIER_ERR_NOT_FOUND:
             return Status::out_of_range(text.c_str(), __FILE__, line);
         case KV_TIER_ERR_OOM:
@@ -410,7 +411,13 @@ Status KvTierAdapter::ensure_pinned_ring_locked(std::size_t required_bytes) {
     return Status::unsupported("kv-tier disabled", __FILE__, __LINE__);
 #else
     if (required_bytes == 0u) return Status::make_ok();
-    if (pinned_slot_bytes_ >= required_bytes &&
+    int dev = -1;
+    hipError_t err = hipGetDevice(&dev);
+    if (err != hipSuccess) {
+        return Status::hip_error("kv-tier hipGetDevice", hipGetErrorString(err),
+                                 __FILE__, __LINE__);
+    }
+    if (pinned_device_ == dev && pinned_slot_bytes_ >= required_bytes &&
         pinned_host_[0] != nullptr && pinned_host_[1] != nullptr &&
         pinned_events_[0] != nullptr && pinned_events_[1] != nullptr) {
         return Status::make_ok();
@@ -418,12 +425,6 @@ Status KvTierAdapter::ensure_pinned_ring_locked(std::size_t required_bytes) {
     const Status rel = release_pinned_ring_locked();
     if (!rel.ok()) return rel;
 
-    int dev = -1;
-    hipError_t err = hipGetDevice(&dev);
-    if (err != hipSuccess) {
-        return Status::hip_error("kv-tier hipGetDevice", hipGetErrorString(err),
-                                 __FILE__, __LINE__);
-    }
     pinned_device_ = dev;
     for (uint32_t s = 0u; s < kPinnedSlots; ++s) {
         err = hipHostMalloc(&pinned_host_[s], required_bytes, hipHostMallocDefault);
@@ -696,6 +697,7 @@ Result<KvTierPrefixHit> KvTierAdapter::lookup_prefix(
     (void)out_matched_keys;
     return Status::unsupported("kv-tier disabled", __FILE__, __LINE__);
 #else
+    std::lock_guard<std::mutex> lock(io_mutex_);
     if (handle_ == nullptr) {
         return Status::invalid_state("kv-tier adapter is closed", __FILE__, __LINE__);
     }
@@ -814,6 +816,7 @@ Status KvTierAdapter::put_pages_raw(
     (void)num_pages;
     return Status::unsupported("kv-tier disabled", __FILE__, __LINE__);
 #else
+    std::lock_guard<std::mutex> lock(io_mutex_);
     if (handle_ == nullptr) {
         return Status::invalid_state("kv-tier adapter is closed", __FILE__, __LINE__);
     }
@@ -848,6 +851,7 @@ Status KvTierAdapter::get_pages_raw(
     (void)page_bytes;
     return Status::unsupported("kv-tier disabled", __FILE__, __LINE__);
 #else
+    std::lock_guard<std::mutex> lock(io_mutex_);
     if (handle_ == nullptr) {
         return Status::invalid_state("kv-tier adapter is closed", __FILE__, __LINE__);
     }
@@ -884,6 +888,7 @@ Status KvTierAdapter::put_state_raw(
     (void)ring_next_position;
     return Status::unsupported("kv-tier disabled", __FILE__, __LINE__);
 #else
+    std::lock_guard<std::mutex> lock(io_mutex_);
     if (handle_ == nullptr) {
         return Status::invalid_state("kv-tier adapter is closed", __FILE__, __LINE__);
     }
@@ -894,7 +899,6 @@ Status KvTierAdapter::put_state_raw(
     std::vector<std::array<uint8_t, 32>> keys;
     const Status key_st = compute_chunk_keys(scope, tokens, keys);
     if (!key_st.ok()) return key_st;
-    std::lock_guard<std::mutex> lock(io_mutex_);
     return put_state_with_key_locked(
         scope, keys.back(), state_tag, state_bytes, ring_length, ring_next_position, format);
 #endif
@@ -920,6 +924,7 @@ Status KvTierAdapter::get_state_raw(
     (void)out_ring_next_position;
     return Status::unsupported("kv-tier disabled", __FILE__, __LINE__);
 #else
+    std::lock_guard<std::mutex> lock(io_mutex_);
     if (handle_ == nullptr) {
         return Status::invalid_state("kv-tier adapter is closed", __FILE__, __LINE__);
     }
@@ -930,7 +935,6 @@ Status KvTierAdapter::get_state_raw(
     std::vector<std::array<uint8_t, 32>> keys;
     const Status key_st = compute_chunk_keys(scope, tokens, keys);
     if (!key_st.ok()) return key_st;
-    std::lock_guard<std::mutex> lock(io_mutex_);
     return get_state_with_key_locked(
         scope, keys.back(), state_tag, out_state_bytes,
         out_ring_length, out_ring_next_position, format, deepest_tier);
@@ -963,6 +967,7 @@ Status KvTierAdapter::offload_checkpoint(
     (void)stream;
     return Status::unsupported("kv-tier disabled", __FILE__, __LINE__);
 #else
+    std::lock_guard<std::mutex> lock(io_mutex_);
     if (handle_ == nullptr) {
         return Status::invalid_state("kv-tier adapter is closed", __FILE__, __LINE__);
     }
@@ -987,7 +992,6 @@ Status KvTierAdapter::offload_checkpoint(
         handle_, c_scope, keys.data()->data(), keys.size(), true, state_tag,
         probe_tiers.data(), &existing);
 
-    std::lock_guard<std::mutex> lock(io_mutex_);
     std::vector<std::size_t> put_indices;
     std::vector<uint8_t> put_was_l2;
     put_indices.reserve(page_ids.size());
@@ -999,7 +1003,7 @@ Status KvTierAdapter::offload_checkpoint(
         uint8_t tier = KV_TIER_NONE;
         if (i < matched) {
             tier = probe_tiers[i];
-        } else if (probe_rc == KV_TIER_OK && matched > 0u) {
+        } else if (probe_rc == KV_TIER_OK && i > matched) {
             kv_tier_prefix_result_t single_res{};
             uint8_t single_tier = KV_TIER_NONE;
             const int32_t s_rc = kv_tier_lookup_prefix(
@@ -1019,7 +1023,8 @@ Status KvTierAdapter::offload_checkpoint(
         put_was_l2.push_back(is_l2 ? 1u : 0u);
     }
 
-    if (probe_rc == KV_TIER_OK && put_indices.empty() && existing.has_state_hit) {
+    if (probe_rc == KV_TIER_OK && existing.matched_chunks == page_ids.size() &&
+        put_indices.empty() && existing.has_state_hit) {
         return Status::make_ok();
     }
 
@@ -1095,8 +1100,13 @@ Status KvTierAdapter::offload_checkpoint(
             }
         }
         const Status sync_st = sync_pinned_ring_locked();
-        if (!st.ok()) return st;
-        if (!sync_st.ok()) return sync_st;
+        if (!st.ok() || !sync_st.ok()) {
+            const hipError_t drained = hipStreamSynchronize(stream);
+            if (drained != hipSuccess)
+                return Status::hip_error("kv-tier offload sync", hipGetErrorString(drained),
+                                         __FILE__, __LINE__);
+            return !sync_st.ok() ? sync_st : st;
+        }
     }
 
     if (probe_rc == KV_TIER_OK && existing.matched_chunks == page_ids.size() &&
@@ -1141,6 +1151,7 @@ Status KvTierAdapter::restore_checkpoint(
     (void)precomputed_keys;
     return Status::unsupported("kv-tier disabled", __FILE__, __LINE__);
 #else
+    std::lock_guard<std::mutex> lock(io_mutex_);
     if (handle_ == nullptr) {
         return Status::invalid_state("kv-tier adapter is closed", __FILE__, __LINE__);
     }
@@ -1181,7 +1192,6 @@ Status KvTierAdapter::restore_checkpoint(
     const std::size_t chunk_pages = std::min<std::size_t>(
         matched_pages, std::min({tier_max_pages, pinned_max_pages, codec_max_pages}));
 
-    std::lock_guard<std::mutex> lock(io_mutex_);
     const Status pin_st = ensure_pinned_ring_locked(chunk_pages * page_bytes);
     if (!pin_st.ok()) return pin_st;
 
@@ -1190,8 +1200,8 @@ Status KvTierAdapter::restore_checkpoint(
         batch_caps_.assign(chunk_pages, page_bytes);
         batch_lens_.resize(chunk_pages);
         batch_tiers_.resize(chunk_pages);
-    } else if (batch_caps_.empty() || batch_caps_[0] != page_bytes) {
-        std::fill(batch_caps_.begin(), batch_caps_.begin() + chunk_pages, page_bytes);
+    } else if (batch_caps_[0] != page_bytes) {
+        std::fill(batch_caps_.begin(), batch_caps_.end(), page_bytes);
     }
 
     const kv_tier_scope_t c_scope = to_c_scope(scope);
@@ -1311,7 +1321,13 @@ Status KvTierAdapter::restore_checkpoint(
             out_ring_length, out_ring_next_position, format, deepest_tier);
     }
     const Status sync_st = sync_pinned_ring_locked();
-    return st.ok() ? sync_st : st;
+    if (!st.ok() || !sync_st.ok()) {
+        const hipError_t drained = hipStreamSynchronize(stream);
+        if (drained != hipSuccess)
+            return Status::hip_error("kv-tier restore sync", hipGetErrorString(drained),
+                                     __FILE__, __LINE__);
+    }
+    return !sync_st.ok() ? sync_st : st;
 #endif
 }
 
@@ -1319,6 +1335,7 @@ Result<std::size_t> KvTierAdapter::drain_l2_to_l3() {
 #if !defined(SHELF_HAS_KV_TIER) || !SHELF_HAS_KV_TIER
     return Status::unsupported("kv-tier disabled", __FILE__, __LINE__);
 #else
+    std::lock_guard<std::mutex> lock(io_mutex_);
     if (handle_ == nullptr) {
         return Status::invalid_state("kv-tier adapter is closed", __FILE__, __LINE__);
     }
@@ -1327,10 +1344,7 @@ Result<std::size_t> KvTierAdapter::drain_l2_to_l3() {
     if (rc != KV_TIER_OK) {
         return status_from_rc(rc, "kv_tier_drain_l2_to_l3 failed", __LINE__);
     }
-    {
-        std::lock_guard<std::mutex> lock(io_mutex_);
-        l2_promoted_keys_.clear();
-    }
+    l2_promoted_keys_.clear();
     return drained;
 #endif
 }
@@ -1339,6 +1353,7 @@ Result<KvTierStats> KvTierAdapter::stats() const {
 #if !defined(SHELF_HAS_KV_TIER) || !SHELF_HAS_KV_TIER
     return Status::unsupported("kv-tier disabled", __FILE__, __LINE__);
 #else
+    std::lock_guard<std::mutex> lock(io_mutex_);
     if (handle_ == nullptr) {
         return Status::invalid_state("kv-tier adapter is closed", __FILE__, __LINE__);
     }

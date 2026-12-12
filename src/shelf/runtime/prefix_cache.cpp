@@ -1583,7 +1583,7 @@ Status PrefixCache::offload_to_tier(
     return Status::make_ok();
 }
 
-Status PrefixCache::restore_from_tier(
+Result<bool> PrefixCache::restore_from_tier(
     uint64_t entry_id,
     PagedSequenceState& dst,
     hipStream_t stream,
@@ -1598,7 +1598,8 @@ Status PrefixCache::restore_from_tier(
     if (hit_it == tier_hits_.end()) {
         return Status::invalid_argument("kv-tier entry not found", __FILE__, __LINE__);
     }
-    const TierHitRecord rec = *hit_it;
+    const TierHitRecord rec = std::move(*hit_it);
+    tier_hits_.erase(hit_it);
     PrefixSequenceSetAdapter seqs(dst, tp_hook_);
     if (!seqs.valid() || seqs.rank_count() != 1u) {
         return Status::invalid_state("kv-tier restore requires single-rank sequence",
@@ -1642,7 +1643,15 @@ Status PrefixCache::restore_from_tier(
         rec.exact ? KvTierStateFormat::Fp32 : state_->tier_format(), source_tier, rec.chunk_keys);
     if (!st.ok()) {
         state_->release_checkpoint_slot(check_slot);
-        (void)kv_pool.release_many(dst_pages);
+        const Status released = kv_pool.release_many(dst_pages);
+        const Status closed = legacy.shutdown();
+        if (!released.ok()) return released;
+        if (!closed.ok()) return closed;
+        if (st.code() == Status::Code::out_of_range ||
+            st.code() == Status::Code::insufficient_memory) {
+            if (source_tier) *source_tier = 0u;
+            return false;
+        }
         return st;
     }
     st = state_->restore_active(check_slot, seqs, rec.state_position, stream, legacy.data());
@@ -1679,16 +1688,25 @@ Status PrefixCache::restore_from_tier(
         (void)seqs.rank(0u).rollback_pages(0u, stream);
         return st;
     }
-    tier_hits_.erase(std::remove_if(
-        tier_hits_.begin(), tier_hits_.end(),
-        [entry_id](const TierHitRecord& item) { return item.entry_id == entry_id; }),
-        tier_hits_.end());
     ++stats_.restores;
     ++stats_.tier_restores;
-    return Status::make_ok();
+    return true;
 }
 
 Status PrefixCache::restore(
+    uint64_t entry_id,
+    PagedSequenceState& dst,
+    hipStream_t stream,
+    SpecRingOut* ring,
+    uint8_t* source_tier) {
+    auto restored = try_restore(entry_id, dst, stream, ring, source_tier);
+    if (!restored.ok()) return restored.status();
+    if (!restored.value())
+        return Status::out_of_range("kv-tier checkpoint unavailable", __FILE__, __LINE__);
+    return Status::make_ok();
+}
+
+Result<bool> PrefixCache::try_restore(
     uint64_t entry_id,
     PagedSequenceState& dst,
     hipStream_t stream,
@@ -1740,7 +1758,7 @@ Status PrefixCache::restore(
         }
     }
     ++stats_.restores;
-    return Status::make_ok();
+    return true;
 }
 
 PrefixCacheStats PrefixCache::stats() const noexcept {

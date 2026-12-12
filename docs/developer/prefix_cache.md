@@ -334,7 +334,7 @@ drafter ring の保存先は `PrefixCacheConfig::spec_ring_bytes` で指定す�
 
 - `PagedKVPool` の Layer-Major 配置（`k_pool` / `v_pool`、FP8 時は `k_scale_pool` / `v_scale_pool` を含む）と、1 論理ページ単位の連続バイト列（Page-First）を相互変換する HIP カーネル `cold_page_transfer_kernel<kPack>` を提供する。
 - `BF16`・`FP8_E4M3`・`ROTG4` の量子化本体を転送する。FP16 Sink スロットを持つページの転送は拒否する。RotG4 の L2/L3 連携には `:s0` を指定する。16 バイト境界に整列したデータは `uint4` で転送する。
-- `pack_pages_device` / `unpack_pages_device` / `pack_pages_to_host` / `unpack_pages_from_host` および 2 スロット非同期転送用の `pack_pages_to_host_async` / `unpack_pages_from_host_async` を提供し、内部のデバイス・ページ ID ステージング領域（2 スロット）は `shutdown()` で明示解放する。
+- `pack_pages_device` / `unpack_pages_device` / `pack_pages_to_host` / `unpack_pages_from_host` および 2 スロット非同期転送用の `pack_pages_to_host_async` / `unpack_pages_from_host_async` を提供し、内部のデバイス・ページ ID ステージング領域（2 スロット）は `shutdown()` で明示解放する。非同期 API の呼び出し側は指定ストリームで転送が完了するまでホストバッファを保持する。転送の途中でエラーが発生した場合は、投入済みの処理を同期してからエラーを返す。
 
 ### `KvTierAdapter` と `PrefixCache` 統合
 
@@ -342,7 +342,9 @@ drafter ring の保存先は `PrefixCacheConfig::spec_ring_bytes` で指定す�
 
 - `KvTierAdapter` は `kv_tier_handle*`（L1/L2/L3 + 連鎖 SHA-256 Radix 索引、L3 は `O_DIRECT` + `io_uring`）と再利用可能なホスト側ステージング（2 スロットの pinned host 転送バッファ最大 32 MiB/スロットおよび状態バッファ、`io_mutex_` で排他制御）を所有し、VRAM を保持しない。オフロードおよび復元では 2 スロットの pinned バッファと `ColdPageCodec` の非同期 API により L2/L3 読み書きと GPU H2D/D2H・パック／アンパックをパイプライン化する。オフロード時は L2 SLRU Protected 昇格済みページと L3 既存ページへの重複書き込みを抑止し（未昇格の L2 Probation ページのみ 2 回目のタッチで Protected 昇格）、復元時は未読チャンクと状態ブロブを RAII ピンガードで保護して分割読込中の自己追い出しを防止する。`PrefixCacheConfig::shared_kv_tier` として渡すことで、`ComputeSession` 破棄後も複数セッション間で L2/L3 ストアを共有できる。
 - `lookup_prefix` は先頭チャンクの即時プローブでミス時の全チャンク再ハッシュを避け、256 チャンク単位の段階照合と単一チャンク単位の状態バックトラックで一致長とチャンクキー列を返す。
-- MTP サービング（`ServeController`）で Prefix Cache が有効な場合、`mtp_admit` では同期 prefill を行わず lookup / restore のみを完了して `pending_prefill` へ積み、バッチ prefill（`mtp_prefill_step`）側で入力境界保存とドラフタウォームアップを実行する（同一ウェーブ内の L1 自己追い出しを防止）。デコード中は 16 トークンごとの `desired_k` 0 クランプおよび同期 D2H スナップショット取得を行わず、`capture_target_boundary` でターゲット側 GDN/状態のみ非同期 D2D キャプチャし、リクエスト終了時（`mtp_finish_prefix`）に `mtp_save_draft_snapshot_at_boundary`（pinned ステージング経由）で 1 回だけドラフタリングを保存する。`MtpSnapshotCache` の保持上限はホスト RAM 上限（1 GiB、32〜256 枠）まで拡張し、幾何間引き下の L1 や L2/L3 退避後でもドラフタ KV リングを復元して投機デコードを継続できるようにする。
+- MTP サービング（`ServeController`）で Prefix Cache が有効な場合、`mtp_admit` では同期 prefill を行わず lookup / restore のみを完了して `pending_prefill` へ積み、バッチ prefill（`mtp_prefill_step`）側で入力境界保存とドラフタウォームアップを実行する（同一ウェーブ内の L1 自己追い出しを防止）。デコード中は 16 トークンごとの `desired_k` 0 クランプおよび同期 D2H スナップショット取得を行わず、`capture_target_boundary` でターゲット側 GDN/状態のみ非同期 D2D キャプチャし、リクエスト終了時（`mtp_finish_prefix`）に `mtp_save_draft_snapshot_at_boundary`（pinned ステージング経由）で 1 回だけドラフタリングを保存する。保持件数と容量は[既定ポリシー](default_policies.md)を参照。
+- ドラフタが境界の 1 行手前まで処理済みの場合は、保存した隠れ状態と今回の後続トークンで最後の行を補う。境界まで処理済みの場合、最後の行には後続の先頭トークンが含まれるため、そのトークンも一致するときだけ再利用する。欠損や不一致がある場合は入力から再計算する。
+- `PrefixCache::try_restore` は、L2/L3 の読み出し時に CRC 不一致、追い出し、容量不足を検出した場合、転送を同期し、一時ページと状態スロットを解放して `false` を返す。AR と MTP は復元トークン数と階層を 0 として入力を再計算する。GPU エラーや復元先の状態を書き換えた後の失敗は呼び出し側に伝える。復元を必須とする `restore` はミスもエラーとして扱う。
 - 共有 tier のページと checkpoint は、テナント、共有名前空間、KV の形状、状態サイズ、RoPE とループの設定、モデルおよびアダプターのファイル識別情報で区別する。識別にはファイルのパス、デバイス番号、inode、サイズ、変更時刻（ctime）を使うため、同じ場所で重みを置き換えた場合も新しい名前空間を使う。
 - テナント分離（`KvTierTenantScope {tenant_id, shared_namespace}`）、プール形状と状態サイズから算出するレイアウト識別 `state_tag`（`compute_kv_tier_state_tag`）、`SpecRing` メタデータ（`ring_length` / `ring_next_position`）を含む `StateBlob` ヘッダ直列化、および RAII ガードによるリース即時解放を備える。
 - `PrefixCacheConfig` の `kv_tier_dir` / `kv_tier_l2_bytes` / `kv_tier_l3_bytes`（CLI: `--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib`、既定無効）または `shared_kv_tier` が有効なとき、checkpoint 保存時に `offload_checkpoint` で L2/L3 へ退避し（失敗時はホットキャッシュを阻害しない fail-open）、ホットキャッシュミス時は `lookup_prefix` → `restore_from_tier` で KV ページとハイブリッド状態（GDN / DFlash2 ring 等）を VRAM へ復元する。

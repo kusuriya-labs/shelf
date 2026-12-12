@@ -430,6 +430,8 @@ RotG4 を使用する場合は `kv-tier` の契約に従い `:s0`（既定 `rotg
 
 既定の `--sessions 12 --turns 8 --max-conc 4` では 3 グループ（foreground / warm / background）の 24-wave 3 階層バーストスケジュールを使用する。その他の値でも任意のセッション数・ターン数・同時実行数で動作する一般化バーストスケジュールを用いる。
 
+`l1_l2_ram` は SSD にページを退避できない設定で測定する。L2 が満杯になると、追加の保存に対して `kv-tier offload failed (continuing)` と `oom` が表示されることがある。推論は続行し、保存できなかった分は次回の要求で再計算する。これは階層ストアの容量に関する警告であり、GPU のメモリ使用量は別途確認する。
+
 <!-- cli:bench-multi-turn -->
 | option | 説明 |
 | --- | --- |
@@ -457,6 +459,8 @@ RotG4 を使用する場合は `kv-tier` の契約に従い `:s0`（既定 `rotg
 <!-- /cli:bench-multi-turn -->
 
 `--mtp`（または `--mtp-drafts N`）を指定すると、`ServeController` 経由で MTP 投機デコード（既定はモデル既定の `K`、Qwen4 1 層 MTP は `K=2`）と L1/L2/L3 KV キャッシュ復元を併用して計測する。出力 JSON（`schema_version: 1`）には後方互換でトップレベルに `mtp_enabled`・`mtp_drafts`、各モードに `mtp_mean_accept`・`mtp_accept_rate`・`mtp_stats` を記録する。
+
+`mtp_mean_accept` は受容した候補数を各要求のラウンド数の合計（`lane_rounds`）で割った値で、`mtp_accept_rate` は提案した候補数に対する受容数の比率である。分母が 0 の場合は 0 を記録する。既定の AR 計測では `mtp_enabled=false` となり、`mtp_drafts` と各モードの MTP 指標はすべて 0 になる。復元時に CRC 不一致が発生するとサービングは入力を再計算するが、ベンチマークでは CRC 不一致や未解放のリースを検出した時点で計測を失敗とする。
 
 ```bash
 ./build/shelf-bench multi-turn \

@@ -458,6 +458,17 @@ Status ColdPageCodec::unpack_pages_device(
                            false, stream);
 }
 
+namespace {
+
+Status drain_failed_transfer(hipStream_t stream, const Status& error) {
+    const auto sync = hipStreamSynchronize(stream);
+    if (sync != hipSuccess)
+        return Status::hip_error("ColdPageCodec drain", hipGetErrorString(sync), __FILE__, __LINE__);
+    return error;
+}
+
+}
+
 Status ColdPageCodec::pack_pages_to_host_async(
     const PagedKVPool& pool,
     std::span<const PageId> page_ids,
@@ -483,12 +494,12 @@ Status ColdPageCodec::pack_pages_to_host_async(
     if (!stage_st.ok()) return stage_st;
     const Status pack_st = launch_transfer_slot(
         slot, pool, page_ids, d_staging_[slot], true, stream, false);
-    if (!pack_st.ok()) return pack_st;
+    if (!pack_st.ok()) return drain_failed_transfer(stream, pack_st);
     const hipError_t d2h = hipMemcpyAsync(
         dst_host_packed, d_staging_[slot], needed, hipMemcpyDeviceToHost, stream);
     if (d2h != hipSuccess) {
-        return Status::hip_error("ColdPageCodec D2H", hipGetErrorString(d2h),
-                                 __FILE__, __LINE__);
+        return drain_failed_transfer(stream, Status::hip_error(
+            "ColdPageCodec D2H", hipGetErrorString(d2h), __FILE__, __LINE__));
     }
     const hipError_t record = hipEventRecord(ids_consumed_[slot], stream);
     if (record != hipSuccess) {
@@ -548,7 +559,8 @@ Status ColdPageCodec::unpack_pages_from_host_async(
         return Status::hip_error("ColdPageCodec H2D", hipGetErrorString(h2d),
                                  __FILE__, __LINE__);
     }
-    return launch_transfer_slot(slot, pool, page_ids, d_staging_[slot], false, stream);
+    const Status st = launch_transfer_slot(slot, pool, page_ids, d_staging_[slot], false, stream);
+    return st.ok() ? st : drain_failed_transfer(stream, st);
 }
 
 Status ColdPageCodec::pack_pages_to_host(
@@ -558,6 +570,8 @@ Status ColdPageCodec::pack_pages_to_host(
     std::size_t dst_bytes,
     hipStream_t stream) {
     if (page_ids.empty()) return Status::make_ok();
+    if (max_batch_pages_ == 0u)
+        return Status::invalid_state("ColdPageCodec is not initialized", __FILE__, __LINE__);
     const Status valid = validate_cold_pages(pool, page_ids);
     if (!valid.ok()) return valid;
     if (dst_host_packed == nullptr) {
@@ -578,7 +592,7 @@ Status ColdPageCodec::pack_pages_to_host(
         uint8_t* dst_ptr = static_cast<uint8_t*>(dst_host_packed) + offset * page_bytes;
         const Status pack_st = pack_pages_to_host_async(
             pool, page_ids.subspan(offset, chunk), dst_ptr, chunk * page_bytes, stream);
-        if (!pack_st.ok()) return pack_st;
+        if (!pack_st.ok()) return drain_failed_transfer(stream, pack_st);
         offset += chunk;
     }
     const hipError_t sync_err = hipStreamSynchronize(stream);
@@ -596,6 +610,8 @@ Status ColdPageCodec::unpack_pages_from_host(
     std::size_t src_bytes,
     hipStream_t stream) {
     if (page_ids.empty()) return Status::make_ok();
+    if (max_batch_pages_ == 0u)
+        return Status::invalid_state("ColdPageCodec is not initialized", __FILE__, __LINE__);
     const Status valid = validate_cold_pages(pool, page_ids);
     if (!valid.ok()) return valid;
     if (src_host_packed == nullptr) {
@@ -617,7 +633,7 @@ Status ColdPageCodec::unpack_pages_from_host(
             static_cast<const uint8_t*>(src_host_packed) + offset * page_bytes;
         const Status unpack_st = unpack_pages_from_host_async(
             pool, page_ids.subspan(offset, chunk), src_ptr, chunk * page_bytes, stream);
-        if (!unpack_st.ok()) return unpack_st;
+        if (!unpack_st.ok()) return drain_failed_transfer(stream, unpack_st);
         offset += chunk;
     }
     const hipError_t sync_err = hipStreamSynchronize(stream);

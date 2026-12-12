@@ -424,6 +424,7 @@ struct MtpDraftSnapshot {
     uint64_t key = 0;
     uint32_t prefix_position = 0;
     uint32_t mtp_position = 0;
+    int32_t suffix_token = -1;
     uint32_t kv_valid_from = 0u;
     bool sink_valid = true;
     bool needs_block_align = false;
@@ -433,6 +434,20 @@ struct MtpDraftSnapshot {
     std::vector<uint8_t> hidden;
     std::vector<std::vector<uint8_t>> ring_k;
     std::vector<std::vector<uint8_t>> ring_v;
+
+    bool matches(uint32_t position, int32_t next_token) const noexcept {
+        if (position == 0u || prefix_position != position || needs_block_align) return false;
+        if (mtp_position == position) return suffix_token >= 0 && suffix_token == next_token;
+        return mtp_position == position - 1u && last_position == mtp_position &&
+               last_tokens.size() == 1u && !hidden.empty();
+    }
+
+    std::size_t payload_bytes() const noexcept {
+        std::size_t bytes = hidden.size() + last_tokens.size() * sizeof(int32_t);
+        for (const auto& rank : ring_k) bytes += rank.size();
+        for (const auto& rank : ring_v) bytes += rank.size();
+        return bytes;
+    }
 };
 
 class MtpSnapshotCache {
@@ -442,10 +457,12 @@ class MtpSnapshotCache {
     MtpSnapshotCache& operator=(const MtpSnapshotCache&) = delete;
 
     const MtpDraftSnapshot* lookup(uint64_t key);
-    void store(MtpDraftSnapshot snapshot, uint32_t capacity);
+    void store(MtpDraftSnapshot snapshot, uint32_t capacity,
+               std::size_t byte_limit = 1024ull * 1024ull * 1024ull);
     std::size_t size() const noexcept { return snapshots_.size(); }
 
  private:
+    std::size_t payload_bytes_ = 0u;
     std::list<MtpDraftSnapshot> snapshots_;
     std::unordered_map<uint64_t, std::list<MtpDraftSnapshot>::iterator> by_key_;
 };

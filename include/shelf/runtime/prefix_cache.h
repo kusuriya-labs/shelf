@@ -290,6 +290,13 @@ class PrefixCache {
         SpecRingOut* ring = nullptr,
         uint8_t* source_tier = nullptr);
 
+    Result<bool> try_restore(
+        uint64_t entry_id,
+        PagedSequenceState& dst,
+        hipStream_t stream,
+        SpecRingOut* ring = nullptr,
+        uint8_t* source_tier = nullptr);
+
     PrefixCacheStats stats() const noexcept;
 
     std::size_t reserved_bytes() const noexcept;
@@ -349,7 +356,7 @@ class PrefixCache {
         uint32_t check_slot,
         hipStream_t stream);
 
-    Status restore_from_tier(
+    Result<bool> restore_from_tier(
         uint64_t entry_id,
         PagedSequenceState& dst,
         hipStream_t stream,

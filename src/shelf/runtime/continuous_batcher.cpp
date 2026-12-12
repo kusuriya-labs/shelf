@@ -847,10 +847,10 @@ Result<StepResult> ContinuousBatcher::step() {
                     ring_out_ptr = &ring_out;
                 }
                 const auto restore_start = std::chrono::steady_clock::now();
-                const Status restore_st = prefix_cache_->restore(
+                const auto restore_st = prefix_cache_->try_restore(
                     hit.entry_id, request.sequence, stream_, ring_out_ptr, &request.restore_tier);
                 if (!restore_st.ok()) {
-                    request.error_message = restore_st.message();
+                    request.error_message = restore_st.status().message();
 
                     const Status finish_st =
                         finish_request(request, FinishReason::Error, stream_);
@@ -859,51 +859,53 @@ Result<StepResult> ContinuousBatcher::step() {
                     }
                     continue;
                 }
-                if (ring_out_ptr != nullptr) {
-                    if (request.dflash->context != nullptr &&
-                        request.dflash->context->initialized) {
-                        request.dflash->context->length = ring_out.length;
-                        request.dflash->context->next_position = ring_out.next_position;
+                if (restore_st.value()) {
+                    if (ring_out_ptr != nullptr) {
+                        if (request.dflash->context != nullptr &&
+                            request.dflash->context->initialized) {
+                            request.dflash->context->length = ring_out.length;
+                            request.dflash->context->next_position = ring_out.next_position;
+                        }
                     }
-                }
-                request.restore_ms = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - restore_start).count();
-                request.restored_tokens = hit.state_position;
-                if (tp_batch_hook_ != nullptr) {
-                    auto mirror_st = tp_batch_hook_->on_sequence_restored(request.sequence);
-                    if (!mirror_st.ok()) {
-                        auto cleanup = finish_request(request, FinishReason::Error, stream_);
-                        return cleanup.ok() ? mirror_st : cleanup;
+                    request.restore_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - restore_start).count();
+                    request.restored_tokens = hit.state_position;
+                    if (tp_batch_hook_ != nullptr) {
+                        auto mirror_st = tp_batch_hook_->on_sequence_restored(request.sequence);
+                        if (!mirror_st.ok()) {
+                            auto cleanup = finish_request(request, FinishReason::Error, stream_);
+                            return cleanup.ok() ? mirror_st : cleanup;
+                        }
                     }
-                }
-                const std::span<const int32_t> restored_prefix(
-                    request.input_tokens.data(), request.restored_tokens);
-                const Status seed_st = tp_batch_hook_ != nullptr
-                    ? tp_batch_hook_->on_prefix_restored(request.sequence,
-                                                         restored_prefix)
-                    : (executor_.external_prefix_restore
-                           ? executor_.external_prefix_restore(request.sequence.slot,
-                                                               restored_prefix)
-                           : Status::make_ok());
-                if (!seed_st.ok()) {
-                    request.error_message = seed_st.message();
+                    const std::span<const int32_t> restored_prefix(
+                        request.input_tokens.data(), request.restored_tokens);
+                    const Status seed_st = tp_batch_hook_ != nullptr
+                        ? tp_batch_hook_->on_prefix_restored(request.sequence,
+                                                             restored_prefix)
+                        : (executor_.external_prefix_restore
+                               ? executor_.external_prefix_restore(request.sequence.slot,
+                                                                   restored_prefix)
+                               : Status::make_ok());
+                    if (!seed_st.ok()) {
+                        request.error_message = seed_st.message();
 
-                    const Status finish_st =
-                        finish_request(request, FinishReason::Error, stream_);
-                    if (!finish_st.ok()) {
-                        return finish_st;
+                        const Status finish_st =
+                            finish_request(request, FinishReason::Error, stream_);
+                        if (!finish_st.ok()) {
+                            return finish_st;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                prefix_begin_capture(request);
-                if (executor_.loop_think_state.data<uint32_t>() != nullptr) {
-                    const uint32_t think_init = scan_loop_think_state(
-                        restored_prefix, 0u,
-                        executor_.config.loop_think_start_id,
-                        executor_.config.loop_think_end_id);
-                    const Status think_st = set_loop_think_state(
-                        executor_, request.sequence.slot, think_init, stream_);
-                    if (!think_st.ok()) return think_st;
+                    prefix_begin_capture(request);
+                    if (executor_.loop_think_state.data<uint32_t>() != nullptr) {
+                        const uint32_t think_init = scan_loop_think_state(
+                            restored_prefix, 0u,
+                            executor_.config.loop_think_start_id,
+                            executor_.config.loop_think_end_id);
+                        const Status think_st = set_loop_think_state(
+                            executor_, request.sequence.slot, think_init, stream_);
+                        if (!think_st.ok()) return think_st;
+                    }
                 }
             }
             if (prefix_cache_->strategy() == PrefixCacheStrategy::Slot) {

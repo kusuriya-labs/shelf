@@ -893,15 +893,22 @@ const MtpDraftSnapshot* MtpSnapshotCache::lookup(uint64_t key) {
     return &snapshots_.front();
 }
 
-void MtpSnapshotCache::store(MtpDraftSnapshot snapshot, uint32_t capacity) {
+void MtpSnapshotCache::store(MtpDraftSnapshot snapshot, uint32_t capacity,
+                             std::size_t byte_limit) {
     if (snapshot.key == 0u) return;
+    const auto bytes = snapshot.payload_bytes();
     if (lookup(snapshot.key) != nullptr) {
-        snapshots_.front() = std::move(snapshot);
-    } else if (capacity > 0u) {
+        payload_bytes_ -= snapshots_.front().payload_bytes();
+        by_key_.erase(snapshot.key);
+        snapshots_.pop_front();
+    }
+    if (capacity > 0u && bytes <= byte_limit) {
         snapshots_.push_front(std::move(snapshot));
         by_key_.emplace(snapshots_.front().key, snapshots_.begin());
+        payload_bytes_ += bytes;
     }
-    while (snapshots_.size() > capacity) {
+    while (snapshots_.size() > capacity || payload_bytes_ > byte_limit) {
+        payload_bytes_ -= snapshots_.back().payload_bytes();
         by_key_.erase(snapshots_.back().key);
         snapshots_.pop_back();
     }
@@ -1045,6 +1052,13 @@ private:
     std::size_t size_ = 0;
 };
 
+Status ring_copy_error(hipStream_t stream, const char* operation, hipError_t error) {
+    const auto sync = hipStreamSynchronize(stream);
+    if (sync != hipSuccess)
+        return Status::hip_error("mtp ring drain", hipGetErrorString(sync), __FILE__, __LINE__);
+    return Status::hip_error(operation, hipGetErrorString(error), __FILE__, __LINE__);
+}
+
 Status save_mtp_ring(const MtpDrafter& drafter, std::vector<uint8_t>& k,
                      std::vector<uint8_t>& v, hipStream_t stream) {
     if (drafter.ring_pages == 0u || drafter.sequence == nullptr) {
@@ -1084,14 +1098,12 @@ Status save_mtp_ring(const MtpDrafter& drafter, std::vector<uint8_t>& k,
         const hipError_t kerr = hipMemcpyAsync(kdst, kv.data<void>(), layout.k_bytes,
                                                hipMemcpyDeviceToHost, stream);
         if (kerr != hipSuccess) {
-            return Status::hip_error("mtp prefix ring K", hipGetErrorString(kerr),
-                                     __FILE__, __LINE__);
+            return ring_copy_error(stream, "mtp prefix ring K", kerr);
         }
         const hipError_t verr = hipMemcpyAsync(vdst, vv.data<void>(), layout.v_bytes,
                                                hipMemcpyDeviceToHost, stream);
         if (verr != hipSuccess) {
-            return Status::hip_error("mtp prefix ring V", hipGetErrorString(verr),
-                                     __FILE__, __LINE__);
+            return ring_copy_error(stream, "mtp prefix ring V", verr);
         }
         if (layout.scale_bytes != 0u) {
             const std::size_t scale_off = static_cast<std::size_t>(page) * layout.scale_elems;
@@ -1099,15 +1111,13 @@ Status save_mtp_ring(const MtpDrafter& drafter, std::vector<uint8_t>& k,
                 kdst + layout.k_bytes, pool.k_scale_pool().data<float>() + scale_off,
                 layout.scale_bytes, hipMemcpyDeviceToHost, stream);
             if (kserr != hipSuccess) {
-                return Status::hip_error("mtp prefix ring K scale", hipGetErrorString(kserr),
-                                         __FILE__, __LINE__);
+                return ring_copy_error(stream, "mtp prefix ring K scale", kserr);
             }
             const hipError_t vserr = hipMemcpyAsync(
                 vdst + layout.v_bytes, pool.v_scale_pool().data<float>() + scale_off,
                 layout.scale_bytes, hipMemcpyDeviceToHost, stream);
             if (vserr != hipSuccess) {
-                return Status::hip_error("mtp prefix ring V scale", hipGetErrorString(vserr),
-                                         __FILE__, __LINE__);
+                return ring_copy_error(stream, "mtp prefix ring V scale", vserr);
             }
         }
     }
@@ -1168,14 +1178,12 @@ Status load_mtp_ring(const MtpDrafter& drafter, const std::vector<uint8_t>& k,
         const hipError_t kerr = hipMemcpyAsync(kv.data<void>(), ksrc, layout.k_bytes,
                                                hipMemcpyHostToDevice, stream);
         if (kerr != hipSuccess) {
-            return Status::hip_error("mtp prefix restore K", hipGetErrorString(kerr),
-                                     __FILE__, __LINE__);
+            return ring_copy_error(stream, "mtp prefix restore K", kerr);
         }
         const hipError_t verr = hipMemcpyAsync(vv.data<void>(), vsrc, layout.v_bytes,
                                                hipMemcpyHostToDevice, stream);
         if (verr != hipSuccess) {
-            return Status::hip_error("mtp prefix restore V", hipGetErrorString(verr),
-                                     __FILE__, __LINE__);
+            return ring_copy_error(stream, "mtp prefix restore V", verr);
         }
         if (layout.scale_bytes != 0u) {
             const std::size_t scale_off = static_cast<std::size_t>(page) * layout.scale_elems;
@@ -1183,15 +1191,13 @@ Status load_mtp_ring(const MtpDrafter& drafter, const std::vector<uint8_t>& k,
                 pool.k_scale_pool().data<float>() + scale_off, ksrc + layout.k_bytes,
                 layout.scale_bytes, hipMemcpyHostToDevice, stream);
             if (kserr != hipSuccess) {
-                return Status::hip_error("mtp prefix restore K scale", hipGetErrorString(kserr),
-                                         __FILE__, __LINE__);
+                return ring_copy_error(stream, "mtp prefix restore K scale", kserr);
             }
             const hipError_t vserr = hipMemcpyAsync(
                 pool.v_scale_pool().data<float>() + scale_off, vsrc + layout.v_bytes,
                 layout.scale_bytes, hipMemcpyHostToDevice, stream);
             if (vserr != hipSuccess) {
-                return Status::hip_error("mtp prefix restore V scale", hipGetErrorString(vserr),
-                                         __FILE__, __LINE__);
+                return ring_copy_error(stream, "mtp prefix restore V scale", vserr);
             }
         }
     }
@@ -2754,6 +2760,10 @@ Result<MtpDraftSnapshot> mtp_save_draft_snapshot_at_boundary(
         return Status::make_ok();
     };
     if (drafter.last_position >= boundary) {
+        if (drafter.sequence->position < boundary) {
+            return Status::out_of_range("mtp boundary snapshot: incomplete ring",
+                                        __FILE__, __LINE__);
+        }
         if (wraps && rolling_pages != 0u && drafter.window_tokens != 0u) {
             const uint32_t first_token = boundary + 1u > drafter.window_tokens
                 ? boundary + 1u - drafter.window_tokens

@@ -92,6 +92,35 @@ int main() {
               "overwrite refreshes snapshot");
     }
 
+    {
+        shelf::runtime::mtp::MtpSnapshotCache cache;
+        shelf::runtime::mtp::MtpDraftSnapshot snap;
+        snap.prefix_position = snap.mtp_position = 16u;
+        snap.suffix_token = 77;
+        check(snap.matches(16u, 77) && !snap.matches(16u, 78) && !snap.matches(32u, 77),
+              "a completed draft row depends on the first suffix token");
+        snap.mtp_position = snap.last_position = 15u;
+        check(!snap.matches(16u, 77), "missing hidden row cannot be seeded");
+        snap.last_tokens = {42};
+        snap.hidden.resize(4u);
+        check(snap.matches(16u, 78), "a saved hidden row permits a different suffix");
+        snap.needs_block_align = true;
+        check(!snap.matches(16u, 78), "reject a draft KV gap");
+        snap.key = 1u;
+        cache.store(snap, 256u, 16u);
+        snap.key = 2u;
+        cache.store(snap, 256u, 16u);
+        snap.ring_k = {{1, 2, 3, 4}};
+        cache.store(snap, 256u, 16u);
+        check(cache.size() == 1u && cache.lookup(1u) == nullptr && cache.lookup(2u),
+              "overwrite charges actual ring and hidden bytes");
+        snap.key = 3u;
+        snap.ring_v = {{5, 6, 7, 8, 9}};
+        cache.store(snap, 256u, 16u);
+        check(cache.size() == 1u && cache.lookup(3u) == nullptr,
+              "an oversized snapshot preserves smaller entries");
+    }
+
     using shelf::runtime::mtp::mtp_prefill_chunk_end;
     check(mtp_prefill_chunk_end(0u, 145u, 256u, 144u, 80u) == 80u, "junction before tail");
     check(mtp_prefill_chunk_end(80u, 145u, 256u, 144u, 80u) == 144u, "tail after junction");

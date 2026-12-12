@@ -153,7 +153,7 @@ bool test_roundtrip_dtype(
             break;
         }
     }
-    if (async_ok && hipStreamSynchronize(stream) != hipSuccess) async_ok = false;
+    if (hipStreamSynchronize(stream) != hipSuccess) async_ok = false;
     if (async_ok && std::memcmp(pinned_packed, host_packed.data(), host_packed.size()) != 0) {
         async_ok = false;
     }
@@ -168,7 +168,7 @@ bool test_roundtrip_dtype(
                 break;
             }
         }
-        if (async_ok && hipStreamSynchronize(stream) != hipSuccess) async_ok = false;
+        if (hipStreamSynchronize(stream) != hipSuccess) async_ok = false;
     }
     (void)hipHostFree(pinned_packed);
     if (!async_ok) {
@@ -186,6 +186,12 @@ bool test_roundtrip_dtype(
             unpack.code() != shelf::Status::Code::unsupported) return false;
     }
     if (!codec.shutdown().ok()) return false;
+    if (codec.pack_pages_to_host(pool, src_pages, host_packed.data(),
+                                 host_packed.size(), stream).code() !=
+            shelf::Status::Code::invalid_state ||
+        codec.unpack_pages_from_host(pool, dst_pages, host_packed.data(),
+                                     host_packed.size(), stream).code() !=
+            shelf::Status::Code::invalid_state) return false;
 
     std::vector<uint8_t> got_k(k_page_bytes);
     std::vector<uint8_t> got_v(v_page_bytes);

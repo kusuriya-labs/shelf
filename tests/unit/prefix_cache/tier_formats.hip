@@ -1,6 +1,9 @@
 #include "fixture.h"
 #include "../../support/temp_dir.h"
 
+#include <filesystem>
+#include <fstream>
+
 namespace prefix_cache_test {
 
 void test_tier_formats(Env& env) {
@@ -97,6 +100,37 @@ void test_tier_formats(Env& env) {
         check(config.shared_kv_tier->pinned_buffer_allocations() == allocs_before &&
               allocs_before >= 1u,
               "pinned transfer buffer is reused across restores without reallocation");
+
+        auto drained_again = config.shared_kv_tier->drain_l2_to_l3();
+        check(drained_again.ok() && drained_again.value() > 0u, "drain before CRC fault");
+        const auto corrupt_hit = packed_cache->lookup(packed_ext);
+        for (const auto& file : std::filesystem::recursive_directory_iterator(tier.l3_dir)) {
+            if (!file.is_regular_file() || file.path().extension() != ".dat") continue;
+            std::fstream slab(file.path(), std::ios::binary | std::ios::in | std::ios::out);
+            const auto length = file.file_size();
+            for (std::uintmax_t offset = 0u; offset < length; offset += 4096u) {
+                char value = 0;
+                slab.seekg(static_cast<std::streamoff>(offset));
+                slab.get(value);
+                slab.seekp(static_cast<std::streamoff>(offset));
+                slab.put(static_cast<char>(value ^ 1));
+            }
+            check(slab.good(), "inject CRC fault in temporary L3");
+        }
+        auto cold = make_seq(env, *env.kv_bf16);
+        if (result.check(corrupt_hit.hit() && cold, "allocate CRC fallback destination")) {
+            uint8_t source = 1u;
+            const auto attempt = packed_cache->try_restore(
+                corrupt_hit.entry_id, *cold, env.stream, nullptr, &source);
+            const auto stats = config.shared_kv_tier->stats();
+            check(attempt.ok() && !attempt.value() && source == 0u &&
+                  cold->position == 0u && cold->block_table.empty() &&
+                  stats.ok() && stats.value().crc_failures > 0u &&
+                  stats.value().active_leases == 0u,
+                  "CRC miss leaves an empty sequence and no lease");
+            check(append_tokens(*cold, 8u, env.stream), "cold prefill after CRC miss");
+        }
+        free_seq(cold, env.stream);
     }
     free_seq(seq, env.stream);
 }
