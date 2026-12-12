@@ -7,6 +7,7 @@
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/kernels/kv_types.h>
 #include <shelf/runtime/kv_tier_adapter.h>
+#include <shelf/runtime/dflash2_spec_decoder.h>
 #include <shelf/runtime/prefix_cache.h>
 
 #include <hip/hip_runtime.h>
@@ -209,6 +210,44 @@ void test_tiered_prefix_migration_demotion_branching_rollback(
     }
     PagedSequenceState seq_a = seq_a_res.release();
 
+    auto owned = kv.allocate();
+    if (owned.ok()) {
+        const PageId ids[] = {owned.value(), kv.num_pages()};
+        const uint8_t ownership[] = {1u, 1u};
+        check(!seq_a.append_pages(ids, ownership, stream).ok() && seq_a.block_table.empty() &&
+              kv.sequence_refs(ids[0]) == 1u, "failed append preserves caller ownership");
+        check(kv.release(ids[0]).ok(), "caller releases failed append once");
+    } else {
+        check(false, "allocate owned page");
+    }
+    auto v0 = kv.allocate();
+    auto h0 = kv.allocate_host();
+    auto v1 = kv.allocate();
+    check(v0.ok() && h0.ok() && v1.ok(), "allocate mixed tree pages");
+    if (v0.ok() && h0.ok() && v1.ok()) {
+        const PageId ids[] = {v0.value(), h0.value(), v1.value()};
+        const uint8_t ownership[] = {1u, 1u, 1u};
+        check(seq_a.append_pages(ids, ownership, stream).ok(), "append mixed tree pages");
+        std::vector<uint8_t> expected;
+        check(write_pages_pattern(kv, codec, ids, 197u, expected, stream), "seed tree KV bytes");
+        const auto view = shelf::state::make_paged_kv_rotg4_view(kv);
+        const size_t stride = view.k_bytes_per_page + view.v_bytes_per_page;
+        for (uint32_t page : {0u, 1u}) {
+            const uint32_t rows[] = {0u, 3u};
+            check(shelf::runtime::gather_spec_kv_path(
+                      seq_a, page * kPageTokens + 14u, rows, stream).ok(), "gather across tier boundary");
+            for (uint32_t layer = 0u; layer < kLayers; ++layer) {
+                auto* dst = expected.data() + (page * kLayers + layer) * stride;
+                auto* src = dst + kLayers * stride;
+                const size_t kb = view.k_bytes_per_token, vb = view.v_bytes_per_token;
+                std::memcpy(dst + 15u * kb, src + kb, kb);
+                std::memcpy(dst + view.k_bytes_per_page + 15u * vb, src + view.k_bytes_per_page + vb, vb);
+            }
+            check(!kv.has_pending_host_epoch_updates() &&
+                  verify_pages_pattern(kv, codec, ids, expected, stream), "tree gather bytes and epochs");
+        }
+        check(rollback_sequence_append(seq_a, 0u, stream).ok(), "rollback mixed tree pages");
+    }
     const uint32_t prefix_pages = 8u;
     const uint32_t prefix_tokens = prefix_pages * kPageTokens;
     check(reserve_sequence_append(seq_a, prefix_tokens, stream).ok(), "reserve seq_a prefix");
@@ -412,6 +451,8 @@ void test_host_reclaim_and_multirank_migration(GpuArena& arena, hipStream_t stre
     auto ins2 = store.save(set, toks2, 32u, 2u, stream);
     check(ins2.ok(), "save 2-rank VRAM prefix");
 
+    check(!store.reclaim_pages(0u, 5u, shelf::state::KVReclaimTarget::Host).ok() &&
+          store.lookup(toks2).hit(), "host pressure preserves unrelated VRAM entries");
     auto h0 = p0.allocate_host();
     auto h1 = p1.allocate_host();
     check(h0.ok() && h1.ok(), "allocate target host pages on both ranks");
@@ -443,6 +484,8 @@ void test_host_reclaim_and_multirank_migration(GpuArena& arena, hipStream_t stre
 
     check(p0.release_many(s0.pages_).ok() && p1.release_many(s1.pages_).ok(), "release src");
     check(p0.release_many(dst0.pages_).ok() && p1.release_many(dst1.pages_).ok(), "release dst");
+    check(!store.reclaim_pages(0u, 5u, shelf::state::KVReclaimTarget::Host).ok(),
+          "impossible host reclamation fails");
     check(store.shutdown().ok(), "2-rank store shutdown");
     check(p0.num_used_pages() == 0u && p1.num_used_pages() == 0u,
           "2-rank pools have zero leaked pages after shutdown");

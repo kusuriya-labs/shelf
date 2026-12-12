@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -186,6 +187,52 @@ void test_topology_capacity_tiered_alignment() {
     }
 }
 
+void test_capacity_limits() {
+    const char* name = "SHELF_KV_HOST_ALLOW_OVERCOMMIT";
+    const char* original = std::getenv(name);
+    const bool present = original != nullptr;
+    const std::string saved = present ? original : "";
+    for (const char* value : {"", "0", "false", "01", "2", "yes"}) {
+        setenv(name, value, 1);
+        check(!rt::host_kv_overcommit_allowed(), "only an explicit 1 bypasses the guard");
+    }
+    constexpr std::size_t gib = 1ull << 30;
+    rt::HostKVMemoryBudget host;
+    check(!host.reserve(1u, 0u).ok(), "unknown available RAM fails closed");
+    check(host.reserve(50u * gib, 100u * gib).ok(), "first pipeline stage fits");
+    check(!host.reserve(41u * gib, 50u * gib).ok(), "cumulative PP budget preserves 10 percent");
+    check(host.reserve(40u * gib, 50u * gib).ok(), "exact threshold remains usable");
+    check(!host.reserve(SIZE_MAX, 50u * gib).ok(), "aggregate byte overflow rejected");
+    setenv(name, "1", 1);
+    check(rt::host_kv_overcommit_allowed(), "explicit overcommit enabled");
+    if (present) setenv(name, saved.c_str(), 1);
+    else unsetenv(name);
+    rt::TopologyCapacityMember bad{};
+    bad.physical_pages = (1u << 28) + 1u;
+    check(!rt::topology_capacity(&bad, 1, 16).ok(), "wraparound capacity rejected");
+    rt::MemoryPlanInputs in;
+    in.arena_capacity = gib;
+    in.page_tokens = 16;
+    in.num_attention_layers = 2;
+    in.kv_heads = 1;
+    in.head_dim = 256;
+    in.dtype = kn::KVCacheDType::ROTG4;
+    in.rotg4_format = {4u, 4u, 0u};
+    in.requested_context_tokens = 512;
+    in.kv_vram_tokens = 1;
+    auto tiny = rt::plan_memory_budget(in, rt::MemoryTopology::TensorParallel);
+    check(tiny.ok() && tiny.value().physical_pages == 2u, "one token rounds up to one usable page");
+    in.kv_vram_tokens = UINT32_MAX;
+    check(!rt::plan_memory_budget(in, rt::MemoryTopology::TensorParallel).ok(), "oversized cap rejected");
+    in.dtype = kn::KVCacheDType::BF16;
+    auto bf16 = rt::plan_memory_budget(in, rt::MemoryTopology::TensorParallel);
+    check(bf16.ok() && !bf16.value().host_pages, "BF16 ignores cap");
+    in.kv_vram_tokens = 0;
+    in.dtype = kn::KVCacheDType::ROTG4;
+    auto full = rt::plan_memory_budget(in, rt::MemoryTopology::TensorParallel);
+    check(full.ok() && !full.value().host_pages && !full.value().far_lru.enabled, "zero keeps full VRAM");
+}
+
 void test_bench_cli_and_suite_spec_parsing() {
     auto to_argv = [](const std::vector<std::string>& args) {
         std::vector<char*> out;
@@ -256,6 +303,19 @@ void test_bench_cli_and_suite_spec_parsing() {
         check(opts.kv_vram_tokens == 65536u && opts.kv_vram_sink_tokens == 1024u &&
               opts.kv_l2_cache.mode == st::FarLruMode::FixedMb && opts.kv_l2_cache.max_mb == 64u,
               "suite spec JSON parsed exact tiered values");
+        opts.cases.resize(4);
+        opts.cases[0].kind = shelf::bench::SuiteCaseKind::Pp;
+        opts.cases[1].kind = shelf::bench::SuiteCaseKind::Tg;
+        opts.cases[2].kind = shelf::bench::SuiteCaseKind::Batch;
+        opts.cases[3].kind = shelf::bench::SuiteCaseKind::Quality;
+        check(shelf::bench::finalize_suite_options(opts, err), "finalize tiered suite");
+        const auto propagated = [](const auto& c) {
+            return c.kv_vram_tokens == 65536u && c.kv_vram_sink_tokens == 1024u &&
+                   c.kv_l2_cache.mode == st::FarLruMode::FixedMb && c.kv_l2_cache.max_mb == 64u;
+        };
+        check(propagated(opts.cases[0].pp) && propagated(opts.cases[1].tg) &&
+              propagated(opts.cases[2].batch) && propagated(opts.cases[3].quality),
+              "suite propagates tiered settings to all non-serve cases");
     }
 }
 
@@ -265,6 +325,7 @@ int main() {
     test_rotg4_sink_tiered_memory_plan();
     test_qwen38_flash_next_2gpu_ep2_2mi_plan();
     test_topology_capacity_tiered_alignment();
+    test_capacity_limits();
     test_bench_cli_and_suite_spec_parsing();
     if (g_failed != 0) {
         std::fprintf(stderr, "test_a302_tp_l2_prefix_cpu: %d failures\n", g_failed);

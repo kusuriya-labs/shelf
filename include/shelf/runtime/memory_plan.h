@@ -186,6 +186,12 @@ Status check_inherited_pages(std::size_t budget_bytes, std::uint32_t inherited_p
                              kernel::KVCacheDType dtype,
                              kernel::RotG4KVCacheFormat rotg4_format);
 
+struct HostKVMemoryBudget {
+    std::size_t reserved = 0u;
+    std::size_t initial_available = 0u;
+    Status reserve(std::size_t bytes, std::size_t available);
+};
+
 bool host_kv_overcommit_allowed() noexcept;
 std::size_t read_available_host_memory_bytes() noexcept;
 Status check_host_kv_memory_budget(std::size_t requested_bytes,

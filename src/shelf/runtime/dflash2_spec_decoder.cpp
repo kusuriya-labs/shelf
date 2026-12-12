@@ -1139,12 +1139,18 @@ Status gather_spec_kv_path(PagedSequenceState& sequence, uint32_t position,
     for (uint32_t dst_row = 0; dst_row < rows.size(); ++dst_row) {
         const uint32_t src_row = rows[dst_row];
         if (src_row == dst_row) continue;
+        if (src_row > UINT32_MAX - position || dst_row > UINT32_MAX - position) {
+            return Status::out_of_range("dflash2 tree KV position overflow", __FILE__, __LINE__);
+        }
         const uint32_t src_pos = position + src_row;
         const uint32_t dst_pos = position + dst_row;
         if (src_pos / page_tokens >= pages.size() || dst_pos / page_tokens >= pages.size())
             return Status::out_of_range("dflash2 tree KV page out of range", __FILE__, __LINE__);
         const std::size_t src_page = pages[src_pos / page_tokens];
         const std::size_t dst_page = pages[dst_pos / page_tokens];
+        if (src_page >= pool.num_pages() || dst_page >= pool.num_pages()) {
+            return Status::out_of_range("dflash2 tree KV physical page out of range", __FILE__, __LINE__);
+        }
         const std::size_t src_slot = src_page * page_tokens + src_pos % page_tokens;
         const std::size_t dst_slot = dst_page * page_tokens + dst_pos % page_tokens;
         const std::size_t slots = static_cast<std::size_t>(pool.num_pages()) * page_tokens;

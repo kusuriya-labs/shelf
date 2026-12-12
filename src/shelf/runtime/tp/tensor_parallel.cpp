@@ -35,6 +35,71 @@ namespace {
 
 using ::shelf::weights::add_matrix_bytes;
 
+class RankReservations {
+    struct Entry {
+        TpRankRuntime* rank;
+        PagedSequenceState* seq;
+        std::uint32_t old_blocks;
+    };
+    std::vector<Entry> entries_;
+
+public:
+    Status rollback(Status cause) {
+        Status first = Status::make_ok();
+        for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
+            auto scope = gpu::ScopedDevice::create(it->rank->device_id());
+            const Status st = scope.ok()
+                ? rollback_sequence_append(*it->seq, it->old_blocks, it->rank->stream())
+                : scope.status();
+            if (!st.ok()) {
+                it->seq->mark_poisoned();
+                if (first.ok()) first = st;
+            }
+        }
+        if (!first.ok()) {
+            return Status::invalid_state(("TP reservation rollback failed after " + cause.message() +
+                                         ": " + first.message()).c_str(), __FILE__, __LINE__);
+        }
+        return cause;
+    }
+
+    Status acquire(const std::vector<std::unique_ptr<TpRankRuntime>>& ranks,
+                   const std::vector<ScheduledBatch>& batches) {
+        if (batches.empty() || batches.front().requests.empty()) return Status::make_ok();
+        bool serialize = ranks.front()->kv_pool().is_tiered();
+        if (!serialize) {
+            for (const auto& rank : ranks) {
+                if (rank->kv_pool().num_truly_free_pages() < batches.front().num_tokens) {
+                    serialize = true;
+                    break;
+                }
+            }
+        }
+        if (!serialize) return Status::make_ok();
+        for (std::size_t r = 0; r < ranks.size(); ++r) {
+            auto& rank = *ranks[r];
+            std::optional<gpu::ScopedDevice> scope;
+            for (const auto& req : batches[r].requests) {
+                auto* seq = req.sequence;
+                if (!seq || !req.num_tokens || !seq->kv_pool()) continue;
+                const auto old = static_cast<std::uint32_t>(seq->block_table.size());
+                if (static_cast<std::uint64_t>(seq->position) + req.num_tokens <=
+                    static_cast<std::uint64_t>(old) * seq->kv_pool()->page_tokens()) continue;
+                if (!scope) {
+                    auto created = gpu::ScopedDevice::create(rank.device_id());
+                    if (!created.ok()) return rollback(created.status());
+                    scope.emplace(created.release());
+                }
+                if (entries_.empty()) entries_.reserve(ranks.size() * batches.front().requests.size());
+                entries_.push_back({&rank, seq, old});
+                auto st = reserve_sequence_append(*seq, req.num_tokens, rank.stream());
+                if (!st.ok()) return rollback(st);
+            }
+        }
+        return Status::make_ok();
+    }
+};
+
 std::size_t tp_inbox_bytes(const Executor& executor, uint32_t& argmax_rows) {
     std::size_t max_bytes = 0;
     const std::size_t count =
@@ -590,7 +655,7 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         Status status = Status::make_ok();
     };
     std::vector<RankSlot> slots(devices_.size());
-    std::vector<std::thread> loaders;
+    std::vector<std::jthread> loaders;
     loaders.reserve(devices_.size());
     for (std::size_t r = 0; r < devices_.size(); ++r) {
         TpRankRuntimeConfig rank_config;
@@ -650,6 +715,13 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         rank_config.mtp_batch = config.mtp_batch;
         loaders.emplace_back(
             [&slots, r, rank_config = std::move(rank_config)]() {
+                if (!rank_config.kv_vram_tokens || rank_config.kv_pool_pages ||
+                    rank_config.kv_cache_dtype != kernel::KVCacheDType::ROTG4) {
+                    auto ready = TpRankRuntime::create(rank_config);
+                    if (ready.ok()) slots[r].runtime = ready.release();
+                    else slots[r].status = ready.status();
+                    return;
+                }
                 auto prep_result = TpRankRuntime::prepare(rank_config);
                 if (prep_result.ok()) {
                     slots[r].prepared = prep_result.release();
@@ -658,7 +730,7 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
                 }
             });
     }
-    for (std::thread& loader : loaders) loader.join();
+    for (auto& loader : loaders) loader.join();
     if (model_prefetch.joinable()) model_prefetch.join();
     if (config.release_rank_model != nullptr) config.release_rank_model();
     for (RankSlot& slot : slots) {
@@ -668,10 +740,15 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
     bool any_tiered = false;
     std::size_t total_host_kv_bytes = 0u;
     for (const RankSlot& slot : slots) {
+        if (!slot.prepared) continue;
         const auto& b = slot.prepared->prepared.budget;
         if (b.host_pages > 0u) {
             any_tiered = true;
-            total_host_kv_bytes += static_cast<std::size_t>(b.host_pages) * b.page_bytes;
+            const std::size_t bytes = b.host_pages * b.page_bytes;
+            if (bytes > SIZE_MAX - total_host_kv_bytes) {
+                return Status::overflow("TP Host L2 KV bytes", __FILE__, __LINE__);
+            }
+            total_host_kv_bytes += bytes;
         }
     }
     if (any_tiered) {
@@ -708,14 +785,16 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
                     lru.num_layers, min_far_lru_slots, lru.k_blk_bytes, lru.v_blk_bytes);
             }
         }
-        Status host_ok = check_host_kv_memory_budget(
-            total_host_kv_bytes, read_available_host_memory_bytes());
+        HostKVMemoryBudget standalone;
+        auto& host = config.pipeline_host_budget ? *config.pipeline_host_budget : standalone;
+        Status host_ok = host.reserve(total_host_kv_bytes, read_available_host_memory_bytes());
         if (!host_ok.ok()) return host_ok;
     }
 
-    std::vector<std::thread> finalizers;
-    finalizers.reserve(devices_.size());
+    std::vector<std::jthread> finalizers;
+    if (any_tiered) finalizers.reserve(devices_.size());
     for (std::size_t r = 0; r < devices_.size(); ++r) {
+        if (!slots[r].prepared) continue;
         finalizers.emplace_back([&slots, r]() {
             auto fin = TpRankRuntime::finalize(std::move(slots[r].prepared));
             if (fin.ok()) {
@@ -725,7 +804,7 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
             }
         });
     }
-    for (std::thread& fin : finalizers) fin.join();
+    for (auto& fin : finalizers) fin.join();
     for (RankSlot& slot : slots) {
         if (!slot.status.ok()) return slot.status;
         ranks_.push_back(std::move(slot.runtime));
@@ -1138,45 +1217,9 @@ Result<BatchExecutionOutput> TpCoordinator::on_execute(
             std::span<const ScheduledRequest>(request_storage[r]);
     }
 
-    struct RankReservation {
-        std::size_t rank = 0;
-        PagedSequenceState* seq = nullptr;
-        std::uint32_t old_blocks = 0;
-    };
-    std::vector<RankReservation> pre_reserved;
-    pre_reserved.reserve(rank_count * batch.requests.size());
-    for (std::size_t r = 0; r < rank_count; ++r) {
-        auto scope = shelf::gpu::ScopedDevice::create(ranks_[r]->device_id());
-        if (!scope.ok()) {
-            for (std::size_t k = pre_reserved.size(); k-- > 0;) {
-                auto rb_scope = shelf::gpu::ScopedDevice::create(ranks_[pre_reserved[k].rank]->device_id());
-                (void)rb_scope;
-                (void)rollback_sequence_append(
-                    *pre_reserved[k].seq, pre_reserved[k].old_blocks,
-                    ranks_[pre_reserved[k].rank]->stream());
-            }
-            return scope.status();
-        }
-        for (const ScheduledRequest& req : rank_batches[r].requests) {
-            if (req.sequence == nullptr || req.num_tokens == 0u) continue;
-            const std::uint32_t old_blocks =
-                static_cast<std::uint32_t>(req.sequence->block_table.size());
-            Status res_st = reserve_sequence_append(
-                *req.sequence, req.num_tokens, ranks_[r]->stream());
-            if (!res_st.ok()) {
-                for (std::size_t k = pre_reserved.size(); k-- > 0;) {
-                    auto rb_scope = shelf::gpu::ScopedDevice::create(
-                        ranks_[pre_reserved[k].rank]->device_id());
-                    (void)rb_scope;
-                    (void)rollback_sequence_append(
-                        *pre_reserved[k].seq, pre_reserved[k].old_blocks,
-                        ranks_[pre_reserved[k].rank]->stream());
-                }
-                return res_st;
-            }
-            pre_reserved.push_back(RankReservation{r, req.sequence, old_blocks});
-        }
-    }
+    RankReservations reservations;
+    Status reserved = reservations.acquire(ranks_, rank_batches);
+    if (!reserved.ok()) return reserved;
 
     for (std::size_t r = 0; r < workers_.size(); ++r) {
         Worker* worker = workers_[r].get();
@@ -1205,6 +1248,7 @@ Result<BatchExecutionOutput> TpCoordinator::on_execute(
     }
     if (!first_error.ok()) {
         abort(first_error);
+        first_error = reservations.rollback(first_error);
         for (const auto& request : batch.requests)
             if (request.sequence) request.sequence->mark_poisoned();
         return first_error;
@@ -1270,45 +1314,9 @@ Result<BatchExecutionOutput> TpCoordinator::on_execute_aux(
             std::span<const ScheduledRequest>(request_storage[r]);
     }
 
-    struct RankReservation {
-        std::size_t rank = 0;
-        PagedSequenceState* seq = nullptr;
-        std::uint32_t old_blocks = 0;
-    };
-    std::vector<RankReservation> pre_reserved;
-    pre_reserved.reserve(rank_count * batch.requests.size());
-    for (std::size_t r = 0; r < rank_count; ++r) {
-        auto scope = shelf::gpu::ScopedDevice::create(ranks_[r]->device_id());
-        if (!scope.ok()) {
-            for (std::size_t k = pre_reserved.size(); k-- > 0;) {
-                auto rb_scope = shelf::gpu::ScopedDevice::create(ranks_[pre_reserved[k].rank]->device_id());
-                (void)rb_scope;
-                (void)rollback_sequence_append(
-                    *pre_reserved[k].seq, pre_reserved[k].old_blocks,
-                    ranks_[pre_reserved[k].rank]->stream());
-            }
-            return scope.status();
-        }
-        for (const ScheduledRequest& req : rank_batches[r].requests) {
-            if (req.sequence == nullptr || req.num_tokens == 0u) continue;
-            const std::uint32_t old_blocks =
-                static_cast<std::uint32_t>(req.sequence->block_table.size());
-            Status res_st = reserve_sequence_append(
-                *req.sequence, req.num_tokens, ranks_[r]->stream());
-            if (!res_st.ok()) {
-                for (std::size_t k = pre_reserved.size(); k-- > 0;) {
-                    auto rb_scope = shelf::gpu::ScopedDevice::create(
-                        ranks_[pre_reserved[k].rank]->device_id());
-                    (void)rb_scope;
-                    (void)rollback_sequence_append(
-                        *pre_reserved[k].seq, pre_reserved[k].old_blocks,
-                        ranks_[pre_reserved[k].rank]->stream());
-                }
-                return res_st;
-            }
-            pre_reserved.push_back(RankReservation{r, req.sequence, old_blocks});
-        }
-    }
+    RankReservations reservations;
+    Status reserved = reservations.acquire(ranks_, rank_batches);
+    if (!reserved.ok()) return reserved;
 
     for (std::size_t r = 0; r < workers_.size(); ++r) {
         Worker* worker = workers_[r].get();
@@ -1337,6 +1345,7 @@ Result<BatchExecutionOutput> TpCoordinator::on_execute_aux(
     }
     if (!first_error.ok()) {
         abort(first_error);
+        first_error = reservations.rollback(first_error);
         for (const auto& request : batch.requests)
             if (request.sequence) request.sequence->mark_poisoned();
         return first_error;

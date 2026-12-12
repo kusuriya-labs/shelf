@@ -372,8 +372,8 @@ int run_batch_loaded(const BatchOptions& opts,
     }
     auto gdn_pool = std::make_unique<shelf::state::GdnStatePool>(gdn_pool_result.release());
 
-    auto kv_pool_result = shelf::state::PagedKVPool::create(
-        arena, num_pages, static_cast<uint32_t>(opts.page_tokens),
+    auto kv_pool_result = shelf::bench::create_bench_kv_pool(
+        arena, opts, num_pages, seq_len, 2u,
         num_attn_layers, kv_heads, head_dim, kv_dtype, rotg4_format);
     if (!kv_pool_result.ok()) {
         std::fprintf(stderr, "PagedKVPool::create failed: %s\n",

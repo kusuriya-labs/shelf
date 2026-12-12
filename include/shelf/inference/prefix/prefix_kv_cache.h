@@ -188,7 +188,7 @@ class PrefixKVStore {
     std::vector<uint32_t> compute_child_entry_counts() const;
     Entry* find_victim_entry(uint32_t prospective_parent = kInvalidNode);
     Result<uint64_t> evict_capacity_entry(uint32_t prospective_parent);
-    Entry* find_reclaim_victim();
+    Entry* find_reclaim_victim(std::span<const uint8_t> eligible);
     void prune_chain(uint64_t tip_entry_id);
     void remove_entry(uint64_t id);
     void update_pin();
@@ -209,7 +209,7 @@ class PrefixKVStore {
     void register_entry(SavePlan& plan, std::span<const uint32_t> tokens,
                         uint64_t payload);
 
-    bool evict_one_leaf(const std::vector<uint32_t>& visited);
+    bool evict_one_leaf(std::span<const uint8_t> eligible);
 
     std::vector<PagedKVPool*> pools_;
     std::vector<std::vector<uint32_t>> shard_hot_index_;

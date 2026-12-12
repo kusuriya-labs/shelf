@@ -172,6 +172,9 @@ Result<MemoryBudgetDecision> plan_memory_budget(const MemoryPlanInputs& inputs,
             vram_usable_req + host_pages_req >= UINT32_MAX) {
             return Status::overflow("tiered KV token capacity", __FILE__, __LINE__);
         }
+        if (host_pages_req > SIZE_MAX / decision.page_bytes) {
+            return Status::overflow("Host L2 KV bytes", __FILE__, __LINE__);
+        }
         decision.host_pages = static_cast<std::uint32_t>(host_pages_req);
         decision.vram_sink_tokens =
             inputs.kv_vram_sink_tokens == state::kDefaultVramSinkTokens
@@ -250,12 +253,17 @@ Result<TopologyCapacity> topology_capacity(const TopologyCapacityMember* members
     for (std::size_t i = 0; i < count; ++i) {
         const std::uint32_t usable_pages =
             members[i].physical_pages > 0u ? members[i].physical_pages - 1u : 0u;
-        if (members[i].usable_tokens != usable_pages * page_tokens) {
+        if (members[i].usable_tokens != static_cast<std::uint64_t>(usable_pages) * page_tokens) {
             return Status::invalid_state(
                 "a rank's usable tokens do not match its physical pages", __FILE__,
                 __LINE__);
         }
-        if (members[i].host_pages > 0u) any_tiered = true;
+        if (members[i].host_pages > 0u) {
+            any_tiered = true;
+        } else if (members[i].far_lru_slots_per_layer != 0u ||
+                   (members[i].vram_pages != 0u && members[i].vram_pages != members[i].physical_pages)) {
+            return Status::invalid_state("invalid full-VRAM KV capacity", __FILE__, __LINE__);
+        }
     }
     if (any_tiered) {
         for (std::size_t i = 0; i < count; ++i) {
@@ -296,6 +304,7 @@ Result<TopologyCapacity> topology_capacity(const TopologyCapacityMember* members
             capacity.physical_pages = members[i].physical_pages;
         }
     }
+    if (!any_tiered) capacity.vram_pages = capacity.physical_pages;
     return capacity;
 }
 
@@ -321,7 +330,7 @@ Status check_inherited_pages(std::size_t budget_bytes, std::uint32_t inherited_p
 
 bool host_kv_overcommit_allowed() noexcept {
     const char* env = std::getenv("SHELF_KV_HOST_ALLOW_OVERCOMMIT");
-    return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+    return env != nullptr && std::strcmp(env, "1") == 0;
 }
 
 std::size_t read_available_host_memory_bytes() noexcept {
@@ -329,24 +338,36 @@ std::size_t read_available_host_memory_bytes() noexcept {
     if (!in.is_open()) return 0u;
     std::string line;
     std::size_t mem_available_kib = 0u;
-    std::size_t mem_free_kib = 0u;
+
     while (std::getline(in, line)) {
         if (line.rfind("MemAvailable:", 0) == 0) {
             std::sscanf(line.c_str() + 13, "%zu", &mem_available_kib);
-            break;
-        }
-        if (line.rfind("MemFree:", 0) == 0) {
-            std::sscanf(line.c_str() + 8, "%zu", &mem_free_kib);
+            return mem_available_kib * 1024ull;
         }
     }
-    const std::size_t kib = mem_available_kib != 0u ? mem_available_kib : mem_free_kib;
-    return kib * 1024ull;
+    return 0u;
+}
+
+Status HostKVMemoryBudget::reserve(std::size_t bytes, std::size_t available) {
+    if (bytes == 0u) return Status::make_ok();
+    if (bytes > SIZE_MAX - reserved) {
+        return Status::overflow("total Host L2 KV bytes", __FILE__, __LINE__);
+    }
+    if (reserved == 0u) initial_available = available;
+    auto st = check_host_kv_memory_budget(bytes, available);
+    if (!st.ok()) return st;
+    if (reserved != 0u) {
+        st = check_host_kv_memory_budget(reserved + bytes, initial_available);
+        if (!st.ok()) return st;
+    }
+    reserved += bytes;
+    return Status::make_ok();
 }
 
 Status check_host_kv_memory_budget(std::size_t requested_bytes,
                                    std::size_t available_host_bytes,
                                    bool allow_overcommit) {
-    if (requested_bytes == 0u || available_host_bytes == 0u || allow_overcommit) {
+    if (requested_bytes == 0u || allow_overcommit) {
         return Status::make_ok();
     }
     constexpr std::size_t kMinHostHeadroomBytes = 4ull * 1024ull * 1024ull * 1024ull;

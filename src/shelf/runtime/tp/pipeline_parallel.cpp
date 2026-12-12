@@ -167,6 +167,13 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
     prepare_request.resident_target_weights = stage->local_.arena().used();
     auto prepared = prepare_local_runtime(std::move(prepare_request));
     if (!prepared.ok()) return prepared.status();
+    const auto& budget = prepared.value().budget;
+    if (budget.host_pages != 0u) {
+        HostKVMemoryBudget standalone;
+        auto& host = config.tp.pipeline_host_budget ? *config.tp.pipeline_host_budget : standalone;
+        Status st = host.reserve(budget.host_pages * budget.page_bytes, read_available_host_memory_bytes());
+        if (!st.ok()) return st;
+    }
     // The inherited page check uses the real ceiling, not the safety-margined decision.
     stage->kv_budget_bytes_ = prepared.value().budget.kv_budget_bytes +
         topology_safety_margin(MemoryTopology::PipelineParallel);
@@ -274,6 +281,7 @@ Status PipelineParallelCoordinator::initialize(const PipelineParallelConfig& con
 
     std::uint32_t kv_pages = 0;
     bool stage0_tiered = false;
+    HostKVMemoryBudget host_budget;
     stages_.reserve(config.stages.size());
     for (std::size_t i = 0; i < config.stages.size(); ++i) {
         auto arena = config.memory->arena_for(config.devices[i]);
@@ -290,6 +298,7 @@ Status PipelineParallelCoordinator::initialize(const PipelineParallelConfig& con
         stage_config.arena = arena.value();
         stage_config.stream = stream.value();
         stage_config.tp.memory = config.memory;
+        stage_config.tp.pipeline_host_budget = &host_budget;
         stage_config.device_id = config.devices[i];
         stage_config.max_batch_rows = config.max_batch_rows;
         stage_config.max_scheduled_requests = config.max_scheduled_requests;

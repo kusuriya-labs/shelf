@@ -223,6 +223,7 @@ struct TpCoordinatorConfig {
     KVCacheDType kv_cache_dtype = KVCacheDType::BF16;
     ::shelf::kernel::RotG4KVCacheFormat rotg4_kv_format{};
     gpu::GpuMemoryManager* memory = nullptr;
+    HostKVMemoryBudget* pipeline_host_budget = nullptr;
     std::size_t working_set_reserve_bytes = 0;
     std::uint32_t kv_pool_pages = 0;
     std::uint32_t kv_vram_tokens = state::kv_vram_tokens_override();

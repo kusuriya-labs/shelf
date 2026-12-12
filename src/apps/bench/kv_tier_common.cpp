@@ -261,7 +261,7 @@ std::string kv_tier_usage_text() {
         "  --kv-cache-dtype SPEC   bf16 | fp8 | rotg4[:FORMAT] (default: rotg4:k4v4:s0;\n"
         "                          kv-tier requires :s0 for RotG4)\n"
         "  --kv-vram-tokens N      cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0)\n"
-        "  --kv-vram-sink-tokens N leading sink tokens kept resident in VRAM (default 512)\n"
+        "  --kv-vram-sink-tokens N  leading sink tokens kept resident in VRAM (default 512)\n"
         "  --kv-l2-cache-mb MODE   far VRAM 8-way LRU cache: auto | 0 | N (default auto)\n"
         "  --l1-checkpoints N      L1 prefix cache checkpoints (default: 4)\n"
         "  --l2-mib N              kv-tier L2 host RAM capacity in MiB (default: 2048)\n"

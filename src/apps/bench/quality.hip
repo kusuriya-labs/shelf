@@ -818,9 +818,9 @@ int run_quality_loaded(const QualityOptions& opts,
     }
     auto gdn_pool = std::make_unique<shelf::state::GdnStatePool>(gdn_pool_result.release());
 
-    auto kv_pool_result = shelf::state::PagedKVPool::create(
-        arena, plan.num_pages, static_cast<uint32_t>(opts.page_tokens), num_attn_layers,
-        kv_heads, head_dim, plan.kv_dtype, plan.rotg4_format);
+    auto kv_pool_result = shelf::bench::create_bench_kv_pool(
+        arena, opts, plan.num_pages, plan.required_seq_len, plan.batch_size,
+        num_attn_layers, kv_heads, head_dim, plan.kv_dtype, plan.rotg4_format);
     if (!kv_pool_result.ok()) {
         fprintf(stderr, "PagedKVPool::create failed: %s\n",
                 kv_pool_result.status().message().c_str());

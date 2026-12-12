@@ -353,6 +353,13 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     {"banker_safe", stats.banker_safe},
                     {"overcommit_pages", stats.overcommit_pages},
                 };
+                if (runtime.kv_tier_adapter()) {
+                    const auto tier = runtime.kv_tier_stats();
+                    if (tier.ok()) {
+                        kv_obj["active_leases"] = tier.value().active_leases;
+                        kv_obj["crc_failures"] = tier.value().crc_failures;
+                    }
+                }
                 if (runtime.far_lru_active()) {
                     const auto lru_res = runtime.far_lru_stats();
                     if (lru_res.ok()) {

@@ -2517,18 +2517,25 @@ bool finalize_suite_options(SuiteOptions& opts, std::string& error) {
     bool any_dfly2 = false;
     bool any_qwen_spec = false;
     bool any_non_serve = false;
+    const auto set_kv = [&opts](auto& options) {
+        options.kv_vram_tokens = opts.kv_vram_tokens;
+        options.kv_vram_sink_tokens = opts.kv_vram_sink_tokens;
+        options.kv_l2_cache = opts.kv_l2_cache;
+    };
     for (std::size_t i = 0; i < opts.cases.size(); ++i) {
         auto& c = opts.cases[i];
         const std::string ctx = "case[" + std::to_string(i) + "]";
         switch (c.kind) {
             case SuiteCaseKind::Pp:
                 any_non_serve = true;
+                set_kv(c.pp);
                 c.pp.model_dir = opts.model_dir;
                 c.pp.devices = opts.devices;
                 c.pp.tp = opts.tp;
                 break;
             case SuiteCaseKind::Tg:
                 any_non_serve = true;
+                set_kv(c.tg);
                 c.tg.model_dir = opts.model_dir;
                 c.tg.devices = opts.devices;
                 c.tg.tp = opts.tp;
@@ -2537,12 +2544,14 @@ bool finalize_suite_options(SuiteOptions& opts, std::string& error) {
                 break;
             case SuiteCaseKind::Batch:
                 any_non_serve = true;
+                set_kv(c.batch);
                 c.batch.model_dir = opts.model_dir;
                 c.batch.devices = opts.devices;
                 c.batch.tp = opts.tp;
                 break;
             case SuiteCaseKind::Quality:
                 any_non_serve = true;
+                set_kv(c.quality);
                 c.quality.model_dir = opts.model_dir;
                 c.quality.devices = opts.devices;
                 c.quality.tp = opts.tp;

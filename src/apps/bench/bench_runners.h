@@ -6,6 +6,7 @@
 #include <shelf/kernels/kv_types.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/runtime/decode_backend.h>
+#include <shelf/runtime/memory_plan.h>
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
@@ -44,6 +45,40 @@ inline bool parse_kv_cache_dtype(const std::string& raw,
         return true;
     }
     return false;
+}
+
+template <typename Options>
+Result<state::PagedKVPool> create_bench_kv_pool(
+    gpu::GpuArena& arena, const Options& opts, uint32_t pages, uint32_t seq_len,
+    uint32_t concurrency, uint32_t layers, uint32_t heads, uint32_t head_dim,
+    kernel::KVCacheDType dtype, kernel::RotG4KVCacheFormat format) {
+    const auto pt = static_cast<uint32_t>(opts.page_tokens);
+    if (dtype != kernel::KVCacheDType::ROTG4 || !opts.kv_vram_tokens) {
+        return state::PagedKVPool::create(arena, pages, pt, layers, heads, head_dim, dtype, format);
+    }
+    runtime::MemoryPlanInputs inputs;
+    inputs.arena_capacity = arena.capacity();
+    inputs.arena_used = arena.used();
+    inputs.page_tokens = pt;
+    inputs.num_attention_layers = layers;
+    inputs.kv_heads = heads;
+    inputs.head_dim = head_dim;
+    inputs.dtype = dtype;
+    inputs.rotg4_format = format;
+    inputs.requested_context_tokens = static_cast<uint64_t>(seq_len) + 1u;
+    inputs.max_concurrent_requests = concurrency;
+    inputs.kv_vram_tokens = opts.kv_vram_tokens;
+    inputs.kv_vram_sink_tokens = opts.kv_vram_sink_tokens;
+    inputs.kv_l2_cache = opts.kv_l2_cache;
+    auto budget = runtime::plan_memory_budget(inputs, runtime::MemoryTopology::Single);
+    if (!budget.ok()) return budget.status();
+    const auto& kv = budget.value();
+    auto host_ok = runtime::check_host_kv_memory_budget(
+        kv.host_pages * kv.page_bytes, runtime::read_available_host_memory_bytes());
+    if (!host_ok.ok()) return host_ok;
+    return state::PagedKVPool::create(
+        arena, kv.physical_pages, pt, layers, heads, head_dim, dtype, format,
+        kv.host_pages, kv.far_lru.enabled ? kv.far_lru.slots_per_layer : 0u, kv.vram_sink_tokens);
 }
 
 struct PpOptions {
@@ -226,6 +261,9 @@ struct QualityOptions {
     std::string kv_cache_dtype = "bf16";
     shelf::kernel::KVCacheDType kv_dtype = shelf::kernel::KVCacheDType::BF16;
     shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+    uint32_t kv_vram_tokens = shelf::state::kv_vram_tokens_override();
+    uint32_t kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;
+    shelf::state::FarLruConfig kv_l2_cache = shelf::state::default_kv_l2_cache_config();
     std::string rope_factor = "auto";
     bool dump_prefill = false;
     std::string dump_path;

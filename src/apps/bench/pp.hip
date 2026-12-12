@@ -1095,29 +1095,9 @@ int run_pp_loaded(const PpOptions& opts,
     }
     auto rec_pool = std::make_unique<shelf::state::GdnStatePool>(rec_pool_result.release());
 
-    uint32_t kv_vram_pages = plan.num_pages;
-    uint32_t kv_host_pages = 0u;
-    uint32_t kv_far_lru_slots = 0u;
-    if (plan.kv_dtype == shelf::kernel::KVCacheDType::ROTG4 && opts.kv_vram_tokens > 0u) {
-        const uint32_t pt = static_cast<uint32_t>(opts.page_tokens);
-        kv_vram_pages = (opts.kv_vram_tokens + pt - 1u) / pt + 1u;
-        kv_host_pages = plan.num_pages + 256u;
-        shelf::state::FarLruPlanInputs lru_in{};
-        lru_in.host_num_pages = kv_host_pages;
-        lru_in.num_layers = num_attn_layers;
-        lru_in.active_seqs = 1u;
-        lru_in.kv_heads = kv_heads;
-        lru_in.compress_ratio = 4u;
-        lru_in.rotg4_format = plan.rotg4_format;
-        lru_in.free_vram_bytes = arena.capacity() > arena.used() ? arena.capacity() - arena.used() : 0u;
-        lru_in.config = opts.kv_l2_cache;
-        const auto lru_plan = shelf::state::plan_rotg4_far_lru(lru_in);
-        kv_far_lru_slots = lru_plan.enabled ? lru_plan.slots_per_layer : 0u;
-    }
-    auto kv_pool_result = shelf::state::PagedKVPool::create(
-        arena, kv_vram_pages, static_cast<uint32_t>(opts.page_tokens),
-        num_attn_layers, kv_heads, head_dim, plan.kv_dtype, plan.rotg4_format,
-        kv_host_pages, kv_far_lru_slots, opts.kv_vram_sink_tokens);
+    auto kv_pool_result = shelf::bench::create_bench_kv_pool(
+        arena, opts, plan.num_pages, plan.required_seq_len, 1u,
+        num_attn_layers, kv_heads, head_dim, plan.kv_dtype, plan.rotg4_format);
     if (!kv_pool_result.ok()) {
         fprintf(stderr, "PagedKVPool::create failed: %s\n",
                 kv_pool_result.status().message().c_str());

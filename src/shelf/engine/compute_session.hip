@@ -1444,7 +1444,10 @@ Status ComputeSession::shutdown() {
     if (state.tp_coordinator_ != nullptr) {
         for (int r = 0; r < state.tp_coordinator_->tp_size(); ++r) {
             auto& rank = state.tp_coordinator_->rank(static_cast<std::size_t>(r));
-            if (!rank.local().kv_pool_ready() || !rank.kv_pool().has_far_lru()) continue;
+            if (!rank.local().kv_pool_ready() || !rank.kv_pool().is_tiered()) continue;
+            fprintf(stderr, "kv l2 shutdown [rank=%d]: used_pages=%u cached_pages=%u\n",
+                    r, rank.kv_pool().num_used_pages(), rank.kv_pool().num_cached_pages());
+            if (!rank.kv_pool().has_far_lru()) continue;
             auto scope = shelf::gpu::ScopedDevice::create(rank.device_id());
             if (!scope.ok()) continue;
             const auto lru_res = rank.kv_pool().read_far_lru_stats(rank.stream());

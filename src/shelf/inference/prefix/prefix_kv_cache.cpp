@@ -36,13 +36,18 @@ Result<PrefixKVStore> PrefixKVStore::create(
         if (pool == nullptr) {
             return Status::invalid_argument("rank KV pool is null", __FILE__, __LINE__);
         }
+        if (pool->is_tiered() != kv0.is_tiered() || pool->page_tokens() != page_tokens) {
+            return Status::invalid_argument("incompatible rank KV pool", __FILE__, __LINE__);
+        }
         store.pools_.push_back(pool);
     }
     store.shard_hot_index_.resize(store.pools_.size());
-    store.phys_head_.resize(store.pools_.size());
-    store.logical_next_.resize(store.pools_.size());
-    for (std::size_t r = 0; r < store.pools_.size(); ++r) {
-        store.phys_head_[r].assign(store.pools_[r]->num_pages(), kInvalidPageId);
+    if (kv0.is_tiered()) {
+        store.phys_head_.resize(store.pools_.size());
+        store.logical_next_.resize(store.pools_.size());
+        for (std::size_t r = 0; r < store.pools_.size(); ++r) {
+            store.phys_head_[r].assign(store.pools_[r]->num_pages(), kInvalidPageId);
+        }
     }
     store.nodes_.emplace_back();
     store.entries_.reserve(64);
@@ -136,6 +141,7 @@ void PrefixKVStore::bind_pools() {
         pool->set_reclaimer([this, rank](uint32_t needed, ::shelf::state::KVReclaimTarget target) {
             return reclaim_pages(rank, needed, target).ok();
         }, this);
+        if (!pool->is_tiered()) continue;
         pool->set_page_migrator([this, rank](PageId old_page, PageId new_page) {
             migrate_physical_page(rank, old_page, new_page);
         }, this);
@@ -408,8 +414,19 @@ PrefixKVStore::Entry* PrefixKVStore::find_victim_entry(uint32_t prospective_pare
     return best;
 }
 
-PrefixKVStore::Entry* PrefixKVStore::find_reclaim_victim() {
+PrefixKVStore::Entry* PrefixKVStore::find_reclaim_victim(std::span<const uint8_t> eligible) {
     if (entries_.empty()) return nullptr;
+    if (!eligible.empty()) {
+        Entry* best = nullptr;
+        for (Entry& entry : entries_) {
+            if (!eligible[entry.node]) continue;
+            if (!best || (is_pinned(best->id) && !is_pinned(entry.id)) ||
+                (is_pinned(best->id) == is_pinned(entry.id) && entry.last_used < best->last_used)) {
+                best = &entry;
+            }
+        }
+        return best;
+    }
     if (config_.policy == PrefixCachePolicy::KeepAll) {
         Entry* lru = find_lru_entry(true);
         return lru != nullptr ? lru : find_lru_entry(false);
@@ -938,7 +955,7 @@ std::vector<uint64_t> PrefixKVStore::lru_entry_ids() const {
     return ids;
 }
 
-bool PrefixKVStore::evict_one_leaf(const std::vector<uint32_t>& visited) {
+bool PrefixKVStore::evict_one_leaf(std::span<const uint8_t> eligible) {
     uint32_t best = kInvalidNode;
     uint64_t best_used = 0;
     for (uint32_t node = 1; node < static_cast<uint32_t>(nodes_.size()); ++node) {
@@ -946,7 +963,7 @@ bool PrefixKVStore::evict_one_leaf(const std::vector<uint32_t>& visited) {
         if (n.edge_pages.empty()) continue;
         if (!n.children.empty()) continue;
         if (n.entry_id != 0) continue;
-        if (std::find(visited.begin(), visited.end(), node) != visited.end()) continue;
+        if (!eligible.empty() && !eligible[node]) continue;
         bool reclaimable = true;
         for (PageId page : n.edge_pages) {
             if (page < page_refcount_.size() && page_refcount_[page] != 0) {
@@ -987,11 +1004,37 @@ Status PrefixKVStore::reclaim_pages(uint32_t rank, uint32_t needed,
         }
     };
     if (available_for_target() >= needed) return Status::make_ok();
+    std::vector<uint8_t> eligible;
+    if (target != ::shelf::state::KVReclaimTarget::Any) {
+        const auto& index = rank == 0u ? page_index_ : shard_hot_index_[rank];
+        const bool host = target == ::shelf::state::KVReclaimTarget::Host;
+        eligible.resize(nodes_.size(), 0u);
+        std::vector<uint32_t> pending{0u};
+        while (!pending.empty()) {
+            const auto node = pending.back();
+            pending.pop_back();
+            const auto& n = nodes_[node];
+            if (!eligible[node]) {
+                for (PageId id : n.edge_pages) {
+                    const auto page = index[id];
+                    if (page != kInvalidPageId && (page >= pool->vram_num_pages()) == host &&
+                        pool->sequence_refs(page) == 0u) {
+                        eligible[node] = 1u;
+                        break;
+                    }
+                }
+            }
+            for (auto child : n.children) {
+                eligible[child] = eligible[node];
+                pending.push_back(child);
+            }
+        }
+    }
     const uint32_t limit = static_cast<uint32_t>(entries_.size() + nodes_.size()) + 16u;
     for (uint32_t guard = 0;
          guard < limit && available_for_target() < needed; ++guard) {
-        if (evict_one_leaf({})) continue;
-        Entry* victim = find_reclaim_victim();
+        if (evict_one_leaf(eligible)) continue;
+        Entry* victim = find_reclaim_victim(eligible);
         if (victim == nullptr) break;
         const uint64_t id = victim->id;
         remove_entry(id);

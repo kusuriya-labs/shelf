@@ -283,7 +283,8 @@ DFlash2 の語彙分割ヘッドは各区間から代表 rank を一つ選び、
 - **TP / EP / PP における RotG4 L2 ホスト KV オフロード（`--kv-vram-tokens`）**:
   - `TpCoordinatorConfig` / `TpRankRuntimeConfig` / `PipelineParallelConfig` へ `kv_vram_tokens`・`kv_vram_sink_tokens`・`kv_l2_cache`（環境変数 `SHELF_KV_VRAM_TOKENS` / `SHELF_KV_SINK_TOKENS` / `SHELF_KV_L2_CACHE_MB`）を一貫配線し、`shelf-compute`・`shelf-bench`・`shelf_server.py` から全ランク・全ステージへ適用できる。
   - `TpCoordinator` は全ランクの `prepare` を並列実行した後、全ランクで同一の `vram_pages`・`host_pages`・`min(far_lru_slots_per_layer)` へ揃えてから `finalize` する（`topology_capacity` でも全ランクの階層 KV 容量一致を厳密検証する）。全ランク合計の Pinned Host KV 必要量は `check_host_kv_memory_budget` で `MemAvailable` に対して事前検査する。
-  - 複数ランク同時実行時の `reserve_sequence_append`（VRAM→Host 退避、Prefix Cache の `reclaim_pages` / `page_migrator_` 更新）は `TpCoordinator::on_execute` / `on_execute_aux` でコーディネータスレッド上に直列化し、ランク間のページ再回収・マイグレーション競合を防止する。PP ミラーでは `import_sequence_block_table` が VRAM→Host 退避を後続ステージへ同期する。
+  - PP はステージごとの確保直前の空き RAM と、最初のステージで取得した空き RAM に対する累計の両方を検査する。ステージ間で VRAM、ホスト、各層の Far-LRU の容量が異なる場合は起動を拒否する。
+  - 階層 KV またはページ回収が必要になり得る場合、複数ランク同時実行時の `reserve_sequence_append`（VRAM→Host 退避、Prefix Cache の `reclaim_pages` / `page_migrator_` 更新）は `TpCoordinator::on_execute` / `on_execute_aux` でコーディネータスレッド上に直列化し、ランク間のページ再回収・マイグレーション競合を防止する。予約失敗またはワーカー失敗時には追加ページを逆順に解放し、転送済みの既存ページは移行先に保持する。PP ミラーでは `import_sequence_block_table` が VRAM→Host 退避を後続ステージへ同期する。
 
 ## 6. 比較基準
 

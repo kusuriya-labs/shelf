@@ -347,11 +347,13 @@ byte order は同一ホスト内での比較を前提とする。
 
 Qwen の PLE テーブルを別の場所から読むには `--ple-dir` または `SHELF_PLE_DIR` を指定する。環境変数が空ならモデルディレクトリを使う。指定したディレクトリに適合するテーブルがない場合は、ロード時にエラーを返す。
 
+Qwen の `suite` では `kv_vram_tokens`、`kv_vram_sink_tokens`、`kv_l2_cache_mb` を最上位に指定する。単一 GPU でも `pp`、`tg`、`batch`、`quality`、`serve` が同じ設定を継承する。Hy4-Flash の DFly2 は独自の KV 管理を使い、RotG4 のホスト退避は適用されない。
+
 複数 GPU の Qwen では全ケースで KV 形式、ページ長、RoPE 設定をそろえる。DFlash2 のチェックポイントはスイート内で共通とする。Hy4-Flash では可視 GPU を列挙順に指定し、DFly2 のチェックポイントを全ケースで共有する。
 
 ### JSON マニフェスト形式
 
-トップレベルには共通設定（`model_dir`, `device`/`devices`, `tensor_parallel`/`tp`, `expert_parallel`/`ep`, `backbone_tp`, `arena_gib`, `page_tokens`, `kv_cache_dtype`, `rope_factor`, `prefill_chunk`, `max_seq_len`, `max_num_batched_tokens`, `max_concurrent_requests`, `prefill_decode_interval`, `prefix_cache`, `ple_dir`, `tokens_file`, `tokens_offset`, `decode_backend`, `mtp`, `mtp_dir`, `mtp_drafts`, `mtp_window`, `mtp_sink`, `ngram`, `ngram_drafts`, `ngram_min_match`, `ngram_max_match`, `dflash2_model_dir`, `dflash2_drafts`, `dflash2_adaptive`, `dflash2_max_sessions`, `engram_dir`, `placement`, `dfly_dir`, `dfly_drafts`, `dfly_adaptive`, `spec_verify_budget`, `spec_budget_policy`, `kv_pool_tokens`, `loop_adapter`, `loop_depth`, `loop_gate`, `loop_cd_alpha`）と `cases` 配列を記述する。各ケース要素は `kind`（または `type`: `pp` / `tg` / `batch` / `quality` / `serve` / `spec` / `concurrency`）、任意の `name`、およびケース固有のオプションを持つ。
+トップレベルには共通設定（`model_dir`, `device`/`devices`, `tensor_parallel`/`tp`, `expert_parallel`/`ep`, `backbone_tp`, `arena_gib`, `page_tokens`, `kv_cache_dtype`, `kv_vram_tokens`, `kv_vram_sink_tokens`, `kv_l2_cache_mb`, `rope_factor`, `prefill_chunk`, `max_seq_len`, `max_num_batched_tokens`, `max_concurrent_requests`, `prefill_decode_interval`, `prefix_cache`, `ple_dir`, `tokens_file`, `tokens_offset`, `decode_backend`, `mtp`, `mtp_dir`, `mtp_drafts`, `mtp_window`, `mtp_sink`, `ngram`, `ngram_drafts`, `ngram_min_match`, `ngram_max_match`, `dflash2_model_dir`, `dflash2_drafts`, `dflash2_adaptive`, `dflash2_max_sessions`, `engram_dir`, `placement`, `dfly_dir`, `dfly_drafts`, `dfly_adaptive`, `spec_verify_budget`, `spec_budget_policy`, `kv_pool_tokens`, `loop_adapter`, `loop_depth`, `loop_gate`, `loop_cd_alpha`）と `cases` 配列を記述する。各ケース要素は `kind`（または `type`: `pp` / `tg` / `batch` / `quality` / `serve` / `spec` / `concurrency`）、任意の `name`、およびケース固有のオプションを持つ。
 
 主なエイリアスと設定:
 - `pp`: `prompt_tokens` / `prompt_len`, `runs` / `repeats`, `tokens_file` / `token_file`, `prefill_chunk`, `ple_prefetch`, `warmup`, `kv_cache_dtype`
@@ -404,6 +406,8 @@ Qwen の PLE テーブルを別の場所から読むには `--ple-dir` または
 
 1 回のモデルロードで、単一 GPU 上のプレフィックス再利用を Cold（再計算）・L1 VRAM・L2 Host RAM・L3 NVMe SSD の 4 階層に分離計測し、構造化 JSON（`schema_version: 1`, `benchmark: "kv-tier"`）を出力する。`-DSHELF_ENABLE_KV_TIER=ON -DSHELF_KV_TIER_DIR=<path>` でビルドする必要がある（`SHELF_ENABLE_KV_TIER=OFF` 時は引数確認と `--help` のみ動作し、実行時にエラー終了する）。
 
+`--kv-vram-tokens` は実行中の KV を VRAM に置く上限トークン数を指定する。指定値はページ単位で切り上げる。ホストへの退避は RotG4 で有効になり、既定の `0` では全ページを VRAM に置く。外部ストアの `--l2-mib` や `--l3-mib` とは独立に設定する。
+
 RotG4 を使用する場合は `kv-tier` の契約に従い `:s0`（既定 `rotg4:k4v4:s0`）を指定する。
 
 <!-- cli:bench-kv-tier -->
@@ -418,7 +422,7 @@ RotG4 を使用する場合は `kv-tier` の契約に従い `:s0`（既定 `rotg
 | `--max-new N` | decode tokens per measurement (default: 16) |
 | `--kv-cache-dtype SPEC` | bf16 \| fp8 \| rotg4[:FORMAT] (default: rotg4:k4v4:s0; kv-tier requires :s0 for RotG4) |
 | `--kv-vram-tokens N` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0) |
-| `--kv-vram-sink-tokens N leading sink tokens kept resident in VRAM (default 512)` |  |
+| `--kv-vram-sink-tokens N` | leading sink tokens kept resident in VRAM (default 512) |
 | `--kv-l2-cache-mb MODE` | far VRAM 8-way LRU cache: auto \| 0 \| N (default auto) |
 | `--l1-checkpoints N` | L1 prefix cache checkpoints (default: 4) |
 | `--l2-mib N` | kv-tier L2 host RAM capacity in MiB (default: 2048) |

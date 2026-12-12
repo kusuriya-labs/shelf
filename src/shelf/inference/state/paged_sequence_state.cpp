@@ -82,12 +82,21 @@ Result<PagedSequenceState> create_paged_sequence_state(
 
     if (ring_blocks != 0u) {
         state.ring_blocks_ = ring_blocks;
+        if (kv_pool.is_tiered() && kv_pool.num_vram_free_pages() < ring_blocks) {
+            auto demoted = kv_pool.demote_cached_vram_pages(
+                ring_blocks - kv_pool.num_vram_free_pages(), stream);
+            if (!demoted.ok()) return rollback(demoted.status(), true);
+        }
         for (uint32_t i = 0; i < ring_blocks; ++i) {
             auto page = kv_pool.allocate();
             if (!page.ok()) {
                 return rollback(page.status(), true);
             }
             ring.push_back(page.value());
+        }
+        if (kv_pool.has_pending_host_epoch_updates()) {
+            auto st = kv_pool.sync_host_page_epochs(stream);
+            if (!st.ok()) return rollback(st, true);
         }
         state.block_table.resize(max_blocks_per_seq);
         for (uint32_t i = 0; i < max_blocks_per_seq; ++i) {
@@ -302,7 +311,7 @@ Status reserve_sequence_append(
 
     const uint32_t end_position = seq.position + token_count;
     const uint32_t required_blocks =
-        (end_position + page_tokens - 1) / page_tokens;
+        1u + (end_position - 1u) / page_tokens;
 
     const std::size_t current_blocks = seq.block_table.size();
     if (required_blocks < current_blocks) {
@@ -465,7 +474,10 @@ Status reserve_sequence_append(
     }
     if (seq.kv_pool_->has_pending_host_epoch_updates()) {
         Status est = seq.kv_pool_->sync_host_page_epochs(stream);
-        if (!est.ok()) return est;
+        if (!est.ok()) {
+            auto rb = rollback_sequence_append(seq, static_cast<uint32_t>(old_size), stream);
+            return rb.ok() ? est : rb;
+        }
     }
 
     return Status::make_ok();
@@ -647,7 +659,10 @@ Status import_sequence_block_table(
     }
     if (dst.kv_pool_->has_pending_host_epoch_updates()) {
         Status est = dst.kv_pool_->sync_host_page_epochs(stream);
-        if (!est.ok()) return est;
+        if (!est.ok()) {
+            auto rb = rollback_sequence_append(dst, static_cast<uint32_t>(old_size), stream);
+            return rb.ok() ? est : rb;
+        }
     }
     return Status::make_ok();
 }
@@ -698,41 +713,31 @@ Status PagedSequenceState::append_pages(
                                     __LINE__);
     }
     const std::size_t old_size = block_table.size();
+    const auto undo = [&]() {
+        for (std::size_t j = old_size; j < block_table.size(); ++j) {
+            if (!owned[j - old_size]) (void)kv_pool_->release(block_table[j]);
+        }
+        block_table.resize(old_size);
+    };
     for (std::size_t i = 0; i < pages.size(); ++i) {
         const PageId page = pages[i];
-        if (page == kInvalidPageId || page >= kv_pool_->num_pages()) {
-            for (std::size_t j = old_size; j < block_table.size(); ++j) {
-                (void)kv_pool_->release(block_table[j]);
-            }
-            block_table.resize(old_size);
-            return Status::invalid_argument("append_pages page out of range", __FILE__,
-                                            __LINE__);
+        if (page >= kv_pool_->num_pages()) {
+            undo();
+            return Status::invalid_argument("append_pages page out of range", __FILE__, __LINE__);
         }
-        if (owned[i] == 0u) {
-            const Status attach_st = kv_pool_->attach(page);
-            if (!attach_st.ok()) {
-                for (std::size_t j = old_size; j < block_table.size(); ++j) {
-                    (void)kv_pool_->release(block_table[j]);
-                }
-                block_table.resize(old_size);
-                return attach_st;
-            }
-        } else {
-            const Status clear_st = kv_pool_->clear_sink_device_if_dirty(page, stream);
-            if (!clear_st.ok()) {
-                for (std::size_t j = old_size; j < block_table.size(); ++j) {
-                    (void)kv_pool_->release(block_table[j]);
-                }
-                block_table.resize(old_size);
-                return clear_st;
-            }
+        const Status st = owned[i] ? kv_pool_->clear_sink_device_if_dirty(page, stream)
+                                   : kv_pool_->attach(page);
+        if (!st.ok()) {
+            undo();
+            return st;
         }
         block_table.push_back(page);
     }
-    if (kv_pool_->is_tiered()) {
-        const uint32_t vram_pages = kv_pool_->vram_num_pages();
-        while (evict_cursor_ < block_table.size() && block_table[evict_cursor_] >= vram_pages) {
-            ++evict_cursor_;
+    if (kv_pool_->has_pending_host_epoch_updates()) {
+        Status st = kv_pool_->sync_host_page_epochs(stream);
+        if (!st.ok()) {
+            undo();
+            return st;
         }
     }
     auto device_table = seq_pool_->device_block_table(slot);
@@ -743,16 +748,15 @@ Status PagedSequenceState::append_pages(
         hipMemcpyHostToDevice,
         stream);
     if (err != hipSuccess) {
-        for (std::size_t j = old_size; j < block_table.size(); ++j) {
-            (void)kv_pool_->release(block_table[j]);
-        }
-        block_table.resize(old_size);
+        undo();
         return Status::hip_error("append_pages hipMemcpyAsync", hipGetErrorString(err),
                                  __FILE__, __LINE__);
     }
-    if (kv_pool_->has_pending_host_epoch_updates()) {
-        Status est = kv_pool_->sync_host_page_epochs(stream);
-        if (!est.ok()) return est;
+    if (kv_pool_->is_tiered()) {
+        const uint32_t vram_pages = kv_pool_->vram_num_pages();
+        while (evict_cursor_ < block_table.size() && block_table[evict_cursor_] >= vram_pages) {
+            ++evict_cursor_;
+        }
     }
     return Status::make_ok();
 }
