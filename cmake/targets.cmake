@@ -242,6 +242,8 @@ set(SHELF_FUSED_KERNEL_SOURCES
     src/shelf/kernels/fused/plamo3/megakernel.hip
     src/shelf/kernels/fused/qwen4_35b/megakernel.hip
     src/shelf/kernels/fused/qwen4_35b/verify_megakernel.hip
+    src/shelf/kernels/fused/qwen4_flashnext/megakernel.hip
+    src/shelf/kernels/fused/qwen4_flashnext/verify_megakernel.hip
     src/shelf/kernels/fused/hunyuan_dense/decode.hip
     src/shelf/kernels/fused/moe/router.hip
     src/shelf/kernels/fused/ple_conv.hip
@@ -590,6 +592,7 @@ set(
     src/shelf/models/qwen4/model/executor_footprint.cpp
     src/shelf/models/qwen4/model/megakernel_eligibility.cpp
     src/shelf/models/qwen4/model/megakernel_dispatch.hip
+    src/shelf/models/qwen4/exp/megakernel_dispatch.hip
     src/shelf/models/qwen4/moe/config.cpp
     src/shelf/models/qwen4/moe/moe_lowering.cpp
     src/shelf/models/qwen4/moe/expert_residency.cpp

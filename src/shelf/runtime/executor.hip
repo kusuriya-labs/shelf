@@ -80,7 +80,8 @@ static_assert(kHostExternalCapacity <= runtime::kHostExternalValueCapacity,
 
 TpFineGrainedP2PView custom_decode_peer_view(const Executor& executor) noexcept {
     const auto* tp = executor.config.tp;
-    if (tp == nullptr || tp->tp_size != 2u || executor.tp_barrier == nullptr ||
+    if (tp == nullptr || (tp->tp_size != 2u && tp->tp_size != 4u) ||
+        executor.tp_barrier == nullptr ||
         (executor.ep_barrier != nullptr && executor.ep_barrier != executor.tp_barrier) ||
         (tp->ep_enabled && !tp->axes_overlap)) return {};
     return executor.tp_barrier->fine_grained_p2p_view(static_cast<int>(tp->tp_rank));
@@ -246,6 +247,12 @@ Status build_host_execution_context(
     ctx.tp_fg_peer_inbox = fg.peer_inbox;
     ctx.tp_fg_my_flags = fg.my_flags;
     ctx.tp_fg_peer_flags = fg.peer_flags;
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        ctx.tp_fg4_inbox[r] = fg.fg4_inbox[r];
+        ctx.tp_fg4_flags[r] = fg.fg4_flags[r];
+    }
+    ctx.tp_fg4_seq = fg.fg4_seq;
+    ctx.tp_fg4_aborted = fg.fg4_aborted;
     ctx.weight_count = program.weight_slot_count;
     ctx.parameters = executor.host_parameter_table;
     ctx.parameter_count = program.parameter_slot_count;
@@ -603,7 +610,8 @@ Status launch_program_run(
         if (!layer_output_dump_enabled() &&
             executor.config.custom_decode.tp_whole_program_dispatch != nullptr &&
             (executor.ep_barrier == nullptr || executor.ep_barrier == executor.tp_barrier) &&
-            ctx.tp_size == 2u && ctx.tp_fg_my_inbox != nullptr) {
+            ((ctx.tp_size == 2u && ctx.tp_fg_my_inbox != nullptr) ||
+             (ctx.tp_size == 4u && ctx.tp_fg4_seq != nullptr))) {
             auto result = executor.config.custom_decode.tp_whole_program_dispatch(
                 program, ctx, stream, &tp_tail_begin, executor.tp_barrier);
             if (!result.ok()) {
@@ -2426,9 +2434,12 @@ uint32_t Executor::verify_batch_row_budget() const noexcept {
     const auto& hooks = config.custom_decode;
     if (hooks.verify_batch_row_budget == nullptr || cpu_moe || value_trace != nullptr) return 0u;
     if (!tp_schedules.empty() || (config.tp != nullptr && config.tp->tp_size > 1u)) {
+        const uint32_t tp_size = config.tp != nullptr ? config.tp->tp_size : 1u;
         const auto fg = custom_decode_peer_view(*this);
-        if (hooks.tp_whole_program_dispatch == nullptr || fg.my_inbox == nullptr ||
-            fg.peer_inbox == nullptr || fg.my_flags == nullptr || fg.peer_flags == nullptr) return 0u;
+        const bool fg2_ok = tp_size == 2u &&
+                            fg.my_inbox != nullptr && fg.peer_inbox != nullptr &&
+                            fg.my_flags != nullptr && fg.peer_flags != nullptr;
+        if (hooks.tp_whole_program_dispatch == nullptr || !fg2_ok) return 0u;
     } else if (hooks.whole_program_dispatch == nullptr) {
         return 0u;
     }

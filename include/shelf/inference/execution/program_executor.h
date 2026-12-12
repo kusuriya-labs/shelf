@@ -296,6 +296,10 @@ struct HostExecutionContext {
     void* tp_fg_peer_inbox = nullptr;
     uint32_t* tp_fg_my_flags = nullptr;
     uint32_t* tp_fg_peer_flags = nullptr;
+    void* tp_fg4_inbox[4] = {nullptr, nullptr, nullptr, nullptr};
+    uint32_t* tp_fg4_flags[4] = {nullptr, nullptr, nullptr, nullptr};
+    uint32_t* tp_fg4_seq = nullptr;
+    uint32_t* tp_fg4_aborted = nullptr;
     bool capturing_graph = false;
     bool tp_active = false;
     CustomLayerDispatchFn custom_layer_dispatch = nullptr;

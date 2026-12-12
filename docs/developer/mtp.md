@@ -318,9 +318,10 @@ prompt を `executor.config.max_batch_rows` 単位で chunk prefill する。
 
 ## Partial reject
 
-融合検証では GDN の畳み込み履歴と更新ログを記録する。通常は確定まで再帰状態を保持する（`defer_state_store = 1`）。4 ランクの Flash-Next では、バッチ検証で投機書き戻しを有効にする（`defer_state_store = 2`）。FP32 ベクトル経路では要求ごとの検証幅が 1〜8 行で、先頭の減衰係数が有限かつ 0.85 以上のヘッドに限り、必ず確定する先頭 1 行の状態を先に書き込む。先頭の係数の符号で書き込み済みと示す。`SHELF_GDN_COMMIT_SPEC_WRITE=0` では全ヘッドで前方再生する。
+融合検証では GDN の畳み込み履歴と更新ログを記録する。通常は確定まで再帰状態を保持する（`defer_state_store = 1`）。4 ランクの Flash-Next では、バッチ検証で投機書き戻しを有効にする（`defer_state_store = 2`）。FP32 ベクトル経路と [Flash-Next の永続 Megakernel](qwen4exp.md#実行条件) では、要求ごとの検証幅が 1〜8 行で、先頭の減衰係数が有限かつ 0.85 以上のヘッドに限り、必ず確定する先頭 1 行の状態を先に書き込む。先頭の係数の符号で書き込み済みと示す。`SHELF_GDN_COMMIT_SPEC_WRITE=0` では全ヘッドで前方再生する。
 
 1. partial accept（`accepted < K`）時は `restore_gdn_spec_conv`（バッチ経路ではチャンク全体を 1 起動で処理する `restore_gdn_spec_conv_batch`）で `gdn_history` から受理 prefix の conv を復元し、QSA / PLE history もバッチ融合カーネル `launch_mtp_restore_spec_state_batch`（`mtp_batch_ops.hip`）で最大 64 要求分を 1 起動で復元する。
+   GDN の畳み込み履歴は各行の更新後、QSA の部分キーと個数および PLE の畳み込み履歴は各行の更新前に保存する。先頭行を `b`、受理したドラフト数を `a` とすると、部分棄却時に GDN は `b + a`、QSA と PLE は `b + a + 1` の履歴を使う。PLE は各チャネルの直近 9 要素を保持する。
    同じ起動の復元先スロットは要求ごとに独立し、読み出し元の履歴とは別のプール領域にある。
 2. full accept（`accepted == K`）・partial accept（`accepted < K`）とも、`commit_gdn_compact_log`（バッチ経路ではスロットごとに異なる受理行数を単一カーネルで一括確定する `commit_gdn_compact_log_batch`）を実行して受理 `accepted + 1` row の recurrent state を確定する。バッチ経路はスロット番号、ログの先頭行、確定行数を最大 64 要求分まとめて渡す。先頭を書き込んだヘッドは受理したドラフトだけを順に適用する。受理がなければ追加の状態更新を省く。棄却した行は再帰状態に反映しない。他のヘッドは確定した行だけを先頭から再生する。停止トークンと生成上限を反映してから全ランクに同じ確定行数を渡す。ドラフト受理数が 0 でも先頭の 1 行は確定する。
 3. target sequence の `position` を `position + accepted + 1` にし、必要な page 数まで

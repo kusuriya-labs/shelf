@@ -734,6 +734,48 @@ void test_qwen4_35b_full_lowering_and_mtp() {
         check(!shelf::qwen4::qwen4_35b_megakernel_capable(other_shape, weights),
               "a non-35B geometry is not megakernel capable");
     }
+
+    {
+        shelf::qwen4::Qwen4TextConfig fn_cfg = config;
+        fn_cfg.hidden_size = 2560u;
+        fn_cfg.num_hidden_layers = 48u;
+        fn_cfg.hc_count = 4u;
+        fn_cfg.hc_lowrank = 320u;
+        fn_cfg.ffn.num_experts = 512u;
+        fn_cfg.ffn.num_experts_per_tok = 10u;
+        fn_cfg.ffn.moe_intermediate_size = 640u;
+        fn_cfg.ffn.shared_expert_intermediate_size = 640u;
+        fn_cfg.linear_num_key_heads = 16u;
+        fn_cfg.linear_num_value_heads = 48u;
+        fn_cfg.linear_key_head_dim = 128u;
+        fn_cfg.linear_value_head_dim = 128u;
+        fn_cfg.num_attention_heads = 24u;
+        fn_cfg.num_key_value_heads = 2u;
+        fn_cfg.attention_head_dim = 256u;
+
+        shelf::qwen4::moe::Qwen4MoeRankWeights fn_w{};
+        fn_w.embed_tokens.encoding = shelf::weights::MatrixEncoding::Int8W32;
+        fn_w.lm_head.encoding = shelf::weights::MatrixEncoding::Exl3;
+        fn_w.layers.resize(48u);
+        fn_w.ffn.resize(48u);
+        for (auto& f : fn_w.ffn) {
+            f.experts.global_experts = 512u;
+            f.router.encoding = shelf::weights::MatrixEncoding::Bf16;
+            f.gate_experts.encoding = shelf::weights::MatrixEncoding::Exl3;
+            f.up_experts.encoding = shelf::weights::MatrixEncoding::Exl3;
+            f.down_experts.encoding = shelf::weights::MatrixEncoding::Exl3;
+        }
+        check(shelf::qwen4::qwen4_flashnext_megakernel_capable(fn_cfg, fn_w),
+              "EXL3-INT8 Qwen3.8-Flash-Next weights are flashnext megakernel capable");
+        check(!shelf::qwen4::qwen4_35b_megakernel_capable(fn_cfg, fn_w),
+              "Qwen3.8-Flash-Next is not matched by 35B capability");
+        check(!shelf::qwen4::qwen4_flashnext_megakernel_capable(config, weights),
+              "Qwen4-35B-A3B is not matched by flashnext capability");
+        auto bad_heads = fn_cfg;
+        bad_heads.linear_num_value_heads = 32u;
+        check(!shelf::qwen4::qwen4_flashnext_megakernel_capable(bad_heads, fn_w),
+              "mismatched GDN value heads rejected by flashnext capability");
+    }
 }
 
 }  // namespace

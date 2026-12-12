@@ -462,6 +462,28 @@ expert offload の E2E（TP=2）:
 - **MTP（1 層、`mtp_num_hidden_layers=1`）**:
   - 未指定時の `--mtp-drafts` は自動で `2` を選択する（`shelf-compute`・`shelf-server` ともに明示指定で上書き可能）。`defer_state_store=1u` + `gdn_history` conv 復元、device-side draft proposal 連鎖、単一・複数要求 `Verify Megakernel`（ROTG4 では最大 16 要求・64 行を 1 チャンクで検証）、および深さ単位バッチ draft（最大 16 要求 HIP Graph 対応） / Wavefront batch で動作する（[mtp.md](mtp.md)）。
 
+## 10. Qwen3.8-Flash-Next の永続 Megakernel と EP=4
+
+### 実行条件
+
+`src/shelf/models/qwen4/exp/megakernel_dispatch.hip` は、隠れ幅 2,560、48 層、4 ストリーム、512 エキスパート中 10 個を選ぶ構成で、重み、演算列、状態プール、履歴領域の形状を確認する。TP=4 では全ランクの合意と細粒度 P2P 通信が必要になる。TP=1 にも同じ層構成用の実装がある。EP=4 と Backbone TP=2 の組み合わせは従来の経路を使う。
+
+| 実行内容 | 対象の行数 M | 実装 |
+|---|---:|---|
+| 単一要求のデコード | 1 | `qwen4_flashnext/megakernel.hip` |
+| 複数要求のデコード、投機検証 | 2～16 | `qwen4_flashnext/verify_megakernel.hip` |
+
+M はバッチ内の総トークン行数で、投機検証では要求ごとに先頭の確定行を含む。たとえば K=2 で 4 件を一度に検証すると 12 行、8 件なら 24 行になる。17 行以上は通常の検証経路を使い、条件が整えば HIP Graph を再生する。行数を合わせるためにドラフト数を制限することはない。事前充填、プレフィックス状態の保存、値の追跡、ツリー検証、GDN の厳密計算指定、非対応の KV 形式も通常経路を使う。[環境変数](../user/env_vars.md)で全体または処理別に無効化できる。
+
+### 同期と状態の復元
+
+- 128 ブロック × 256 スレッドを協調起動し、48 層と最終ミキサーを処理する。語彙射影以降は通常の演算列に戻る。作業領域は容量と 256 バイト境界を確認して `decode_attn_partials` を再利用し、不足する場合は専用領域を確保する。キャッシュした記述子や制御領域はグラフが参照するため、実行器の終了まで保持する。
+- TP=4 では通常の OneShot と行別の 32 ビット世代番号と 4 面の受信領域を共有する。各ランクはペイロードを書き込み、システムスコープのフェンスを経て完了を通知する。受信側は同じ世代の通知を取得してからランク順に加算する。単一行の MoE 合成は同一 GPU 内の完了をグリッド同期の 64 ビット世代で識別する。通信の中断や待機上限の超過は実行エラーとして扱う。
+- QSA は同一要求の行を順番に処理して圧縮途中のキーと個数を保存し、行ごとの可視範囲で最大 512 ブロックと末尾の部分ブロックを参照する。ROTG4 のページをまたぐ場合はトークンごとに物理ページを引き直す。TP=4 の ROTG4 では 2 クエリヘッドで KV を共有する。
+- GDN の先行書き込みと、棄却時に復元する PLE・QSA の履歴は [MTP の確定手順](mtp.md#partial-reject) に従う。
+
+### EP=4 での実行
+
 - **EP=4 MoE デコード／プリフィル最適化（`Qwen3.8-Flash-Next`、`hidden=2560`, `intermediate=640`, `512E/128E`, `top_k=10`）**:
   - `moe_decode_plan_512_ep_kernel`（`src/shelf/kernels/fused/moe/router.hip`）が `rows <= 16` の 512 エキスパート EP ルーティング（`router + scan + scatter`）を単一カーネルへ融合する（`M=1` の連続 HIP Graph 再生を含む）。非キャプチャの単一行実行（eager / `--dump-logits` 等）では `moe_b1_persistent_ep4_kernel`（`src/shelf/kernels/fused/moe/persistent_m1.hip`、共有エキスパート有無両対応、`SHELF_MOE_PERSISTENT_EP4` で個別無効化可能）が MoE ブロック全体を 1 起動の持続カーネルへ統合する（HIP Graph キャプチャ中は協調起動ノードの再生遅延を避けるため `moe_decode_plan_512_ep_kernel` 側の非協調経路へ切り替える）。持続カーネルは同一ストリーム上で先行する Attention が使い終えた部分和領域を中間結果に使う。`moe_one_row_router_plan_kernel` も一般の EP スライスに対応する。
   - EP 分割時の `avg_expert_rows` は所有エキスパート数ではなく全体エキスパート数（`logit_experts`）を分母とする `moe_avg_expert_rows()` で算出し、grouped EXL3 の融合グループ数選択が過大になるのを防ぐ。
@@ -471,4 +493,5 @@ expert offload の E2E（TP=2）:
 ```bash
 ./build/tests/test_qwen4_35b_config
 ./build/tests/test_qwen4_35b_megakernel
+./build/tests/test_qwen4_flashnext_megakernel
 ```

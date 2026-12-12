@@ -121,6 +121,11 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_HY4_DFLY_ADAPTIVE_AR_MIN` | `0` | compute / server / runtime | Hy4-flash `--dfly-adaptive` で即座に `K=0`（通常 AR decode）へ退避する最小同時実行数（`0..32`、既定 `0` は同時実行数別の受理率しきい値で自動判定） |
 | `SHELF_HY4_BATCH_DFLY` | 未設定（有効） | compute / server / bench (suite) / runtime | Hy4-flash でドラフト重みを読み込み、複数スロットを確保した場合、値が `0` のときだけバッチ投機を無効にする。単一スロットの DFly2 は通常どおり動作する。server から compute には環境変数として引き継がれる。 |
 | `SHELF_QWEN4_35B_MEGAKERNEL_DEBUG` | 未設定 | runtime | 設定すると Qwen4-35B-A3B megakernel が適用されなかった理由を stderr へ出力する |
+| `SHELF_FLASHNEXT_MEGAKERNEL` | `1` | runtime | `0` で Qwen3.8-Flash-Next の永続 Megakernel をすべて無効化する。TP=4 または TP=1、BF16 または ROTG4 KV が対象。プレフィックス保存時、値の追跡時、GDN の厳密計算時は通常経路を使う |
+| `SHELF_FLASHNEXT_VERIFY_MEGAKERNEL` | `1` | runtime | `0` で投機検証の融合を無効化する。バッチ全体で先頭の確定行を含めて 2～16 行が対象。17 行以上は設定にかかわらず通常の検証経路を使う |
+| `SHELF_FLASHNEXT_BATCH_MEGAKERNEL` | `1` | runtime | `0` で同時 2～16 件の通常デコードの融合を無効化する。単一要求のデコードと投機検証には影響しない |
+| `SHELF_FLASHNEXT_MK_PREFETCH` | `0` | runtime | `1` で TP=4 の通信待ち中に次の演算の重みを 1 回あたり最大 512 KiB まで L3 に先読みする |
+| `SHELF_FLASHNEXT_MEGAKERNEL_DEBUG` | 未設定 | runtime | `1` で適用時の行数や要求数、適用しなかった理由を標準エラー出力に記録する |
 | `SHELF_GDN_RECURRENCE_EXACT` | `0` | runtime | `0`（既定）で lossy、`1` で exact な GDN recurrence 経路を使う |
 | `SHELF_GDN_PREFILL_CHUNKED` | `1` | runtime | `1`（既定）で lossy GDN prefill を並列 `prep` + 逐次 `scan` の chunked 経路で実行する。`0` で従来の v32 経路へ戻す |
 | `SHELF_GDN_PREFILL_CHUNKED_MIN_ROWS` | `2` | runtime | chunked GDN prefill を適用する `max_request_rows` の下限 |

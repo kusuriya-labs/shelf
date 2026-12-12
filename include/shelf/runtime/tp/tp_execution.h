@@ -114,6 +114,10 @@ struct TpFineGrainedP2PView {
     void* peer_inbox = nullptr;
     uint32_t* my_flags = nullptr;
     uint32_t* peer_flags = nullptr;
+    void* fg4_inbox[4] = {nullptr, nullptr, nullptr, nullptr};
+    uint32_t* fg4_flags[4] = {nullptr, nullptr, nullptr, nullptr};
+    uint32_t* fg4_seq = nullptr;
+    uint32_t* fg4_aborted = nullptr;
 };
 
 struct TpSumInvocation {

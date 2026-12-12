@@ -2,6 +2,7 @@
 
 #include <shelf/models/qwen4/model/ple_geometry.h>
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
+#include <shelf/kernels/fused/qwen4_flashnext/megakernel.h>
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
 #include <shelf/models/qwen4/model/megakernel_eligibility.h>
 #include <shelf/models/common/qwen_backbone/ple/input.h>
@@ -119,6 +120,26 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
             std::min<uint32_t>(::shelf::kernel::kQwen4_35bVerifyMaxM - 1u, 7u);
         exec_config.custom_decode.max_decode_graph_requests =
             ::shelf::kernel::kQwen4_35bVerifyMaxM;
+    } else if (qwen4::qwen4_flashnext_megakernel_capable(cfg, model.weights())) {
+        exec_config.custom_decode.dispatch_tag = 3u;
+        exec_config.custom_decode.whole_program_dispatch =
+            &::shelf::qwen4::try_qwen4_flashnext_megakernel_single;
+        exec_config.custom_decode.tp_whole_program_dispatch =
+            &::shelf::qwen4::try_qwen4_flashnext_megakernel_tp;
+        exec_config.custom_decode.whole_program_eligible =
+            &::shelf::qwen4::qwen4_flashnext_megakernel_eligible;
+        exec_config.custom_decode.program_fingerprint =
+            &::shelf::qwen4::qwen4_flashnext_megakernel_program_fingerprint;
+        exec_config.custom_decode.graph_compatible =
+            &::shelf::qwen4::qwen4_flashnext_megakernel_graph_compatible;
+        exec_config.custom_decode.destroy_cache =
+            &::shelf::qwen4::destroy_qwen4_flashnext_megakernel_cache_opaque;
+        exec_config.custom_decode.verify_batch_row_budget = nullptr;
+        exec_config.custom_decode.require_zero_target_taps = false;
+        exec_config.custom_decode.prefer_full_prefill_without_prefix_cache = true;
+        exec_config.custom_decode.verify_draft_cap = 0u;
+        exec_config.custom_decode.max_decode_graph_requests =
+            ::shelf::kernel::kQwen4FlashNextVerifyMaxM;
     }
     const std::string& identity = cfg.declared_text_model_type.empty()
         ? cfg.declared_model_type : cfg.declared_text_model_type;

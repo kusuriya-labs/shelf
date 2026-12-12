@@ -2243,15 +2243,37 @@ Status HipPeerTpTransport::ensure_fg_p2p_buffers() {
 }
 
 TpFineGrainedP2PView HipPeerTpTransport::fine_grained_p2p_view(int rank) const noexcept {
-    if (rank < 0 || rank >= 2 || devices_.size() != 2u || !peer_access_enabled_) return {};
-    if (!peer_link_[0][1] || !peer_link_[1][0]) return {};
-    if (fg_inbox_[0] == nullptr || fg_inbox_[1] == nullptr ||
-        fg_flags_[0] == nullptr || fg_flags_[1] == nullptr) {
-        return {};
+    if (rank < 0 || !peer_access_enabled_) return {};
+    const std::size_t rank_count = devices_.size();
+    if (rank_count == 2u && rank < 2) {
+        if (!peer_link_[0][1] || !peer_link_[1][0]) return {};
+        if (fg_inbox_[0] == nullptr || fg_inbox_[1] == nullptr ||
+            fg_flags_[0] == nullptr || fg_flags_[1] == nullptr) {
+            return {};
+        }
+        const std::size_t me = static_cast<std::size_t>(rank);
+        const std::size_t peer = me ^ 1u;
+        TpFineGrainedP2PView view{};
+        view.my_inbox = fg_inbox_[me];
+        view.peer_inbox = fg_inbox_[peer];
+        view.my_flags = fg_flags_[me];
+        view.peer_flags = fg_flags_[peer];
+        return view;
     }
-    const std::size_t me = static_cast<std::size_t>(rank);
-    const std::size_t peer = me ^ 1u;
-    return TpFineGrainedP2PView{fg_inbox_[me], fg_inbox_[peer], fg_flags_[me], fg_flags_[peer]};
+    if (rank_count == 4u && rank < 4 && fg4_oneshot_ready()) {
+        const std::size_t me = static_cast<std::size_t>(rank);
+        TpFineGrainedP2PView view{};
+        for (std::size_t r = 0u; r < 4u; ++r) {
+            view.fg4_inbox[r] = fg4_inbox_[r];
+            view.fg4_flags[r] = fg4_flags_[r];
+        }
+        view.fg4_seq = fg4_seq_[me];
+        if (me < graph_sync_dev_.size() && graph_sync_dev_[me] != nullptr) {
+            view.fg4_aborted = graph_sync_dev_[me] + kGraphAbortOffset;
+        }
+        return view;
+    }
+    return {};
 }
 
 Status HipPeerTpTransport::ensure_fg4_p2p_buffers() {
