@@ -283,7 +283,8 @@ dense checkpoint を TP=2 で動かす場合:
 
 制約:
 
-- `--mtp-drafts N` はニューラルドラフト数を設定する。サーブ時は同時要求数に応じて減らす。N 個に固定して比較する場合は `SHELF_MTP_ADAPTIVE_K=0` と `--no-ngram` を併用する。生成残数やページ境界では検証幅を切り詰める。
+- `--mtp-drafts N` はニューラルドラフト数を設定する。サーブ時は行予算または同時要求数に応じて減らす。N 個に固定して比較する場合は、行予算を自動のままにして `SHELF_MTP_ADAPTIVE_K=0` と `--no-ngram` を併用する。生成残数やページ境界では検証幅を切り詰める。
+- Flash-Next の 4 ランク以上で短い入力を主に扱い、同時 4 要求まで K=2 を維持したい場合は、`--mtp-drafts 2` とともに `SHELF_MTP_ADAPTIVE_K1_MIN=5` と `SHELF_MTP_ADAPTIVE_AR_MIN=5` を設定する。行予算を明示するとそちらが優先される。[しきい値の既定値](env_vars.md)と[入力長別の実測](../perf/current.md)も参照。
 - `--mtp` と `--no-mtp` は後に指定した方を使う。`--ngram` と `--no-ngram` は排他的である。
 - checkpoint に MTP block（`mtp.*`）が必要。無い checkpoint で `--mtp` を指定すると起動時に失敗する。
 - dense checkpoint は `--tensor-parallel 2` に対応する。qwen4exp は TP / EP に対応し、

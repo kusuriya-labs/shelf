@@ -38,7 +38,7 @@ MTP block 自身の `mtp_exl3_linear_shape` で staging plane を見積もる。
 同じ drafter runtime 予算と共有 GDN history / compact log を計上するため、rank 間で
 予約量の整合が保たれる。
 
-qwen35moe の MTP は単一 GPU 用である。qwen4exp は TP=2 を qualified とし、TP=4 は未計測である。
+qwen35moe の MTP は単一 GPU 用である。qwen4exp の TP / EP 構成ごとの対応範囲は[マルチ GPU 実行](multi-gpu.md)、実測条件は[性能の記録](../perf/current.md)を参照。
 
 qwen4exp の単発生成と serve は、分割した MTP block と target の語彙射影を各 rank で共有する。
 各 drafter executor は target と同じ rank の TP コンテキストで実行計画を作り、coordinator の
@@ -69,9 +69,8 @@ compact log replay を必要としない。
 Wavefront batch にまとめる。Wavefront は forward 数を減らすが、near-tie で
 target-only と分岐する prompt が残るため既定 off である。
 
-qwen4exp の融合 verify は、各要求の K+1 行を下記のチャンク上限までまとめて処理する。1〜2 request の融合 verify は標準 target 経路（B=1
-megakernel が有効な場合は `SHELF_QWEN4_35B_MEGAKERNEL=0`。有効時は浮動小数点
-near-tie 差により分岐しうる）と一致するが、4 request / 20 行では near-tie 分岐が残る。
+qwen4exp の融合 verify は、各要求の K+1 行を下記のチャンク上限までまとめて処理する。
+単一要求でも通常の 1 行ずつの生成とは演算の順序が異なる場合があり、生成 ID の一致は保証しない。
 TP serve の融合 verify は rank ごとに `mtp_batch_rank_state_reserve_bytes` を MTP reserve へ加算する。
 
 Qwen4-35B-A3B の受理数、速度、通常生成との ID 一致範囲は
@@ -101,9 +100,8 @@ Qwen4-35B-A3B の受理数、速度、通常生成との ID 一致範囲は
     （`last_position % 4 == 0`）に揃った時点で `kv_valid_from` を更新して未書込 KV 参照を防ぐ。ring 窓を使わずにドラフト KV に欠落が生じた要求は、終了まで AR を続ける。
   - 行予算を使わない分割ドラフターの非同期実行では、Qwen4Exp のうち Flash-Next の構成（隠れ層の幅 2,560、48 層、512 エキスパートから 10 個を選択）かつ 4 ランク以上の場合、実行可能な要求が 3 件までは設定した K を使い、4 件から AR に切り替える。ほかの Qwen4Exp 構成および 2 ランクの Flash-Next では、K=1 は 9 件、K≥2 は 17 件から AR に切り替える。事前充填後のドラフターの暖機と各ラウンドで同じ判定規則を使う。
   - 正の `--spec-verify-budget` は適応制御の環境変数より優先する。明示予算がない場合の固定 K としきい値の指定方法は[環境変数](../user/env_vars.md)を参照。
-- 融合 verify を使う target は active な request の target verify を 1 forward にまとめる。
-  融合する request の数は round ごとに変わるため、融合 verify では数値が round の row 数に
-  依存しないことが要件になる（下記「verify の行数不変性」）。
+- 融合 verify ではチャンク内の要求を 1 回の forward で検証する。
+  ラウンドごとに要求数と検証幅が変わる（下記「verify の行数と出力の比較」）。
 - `token` event を request ごとに emit し、`done` で `generated_ids` を返す。
 - MTP block は backbone の TP 軸で分割する。TP を使う構成では全 rank が block の
   shard を持ち、EP の axes overlap では EP グループが backbone の TP 軸になるため
@@ -144,23 +142,17 @@ TP mirror を restore する。同じ checkpoint には `MtpDraftSnapshot` も�
 - suffix prefill は `mtp_spec_prefill` の `start_position` から実行し、prefix 部分の
   target forward を繰り返さない。
 
-## verify の行数不変性
+## verify の行数と出力の比較
 
-speculative verify の行数は、その round に active な request 数で変わる。EXL3 の split-K は
-`rows` から分割数を選ぶ（`rows <= 8` で 8、`rows == 1` で grid 依存、それ以外は 4 または 1）
-ため、同じ request でも同居する request 数によって K の縮約順が変わり、argmax が
-入れ替わることがある。qwen4exp では 0.2 logit 差の near-tie が実際に存在し、
-admission のタイミングで生成列が分岐した。
+検証行数は各ラウンドで実行する要求数と各要求のドラフト数で決まる。
+実行器は `splitk_tuning_rows` を 0 に設定し、EXL3 の分割数の選択には実際の行数を使う。
+ページ化された Attention の分割数を選ぶ際は、単一要求の verify で
+`attention_tuning_rows = 1` を使い、複数要求では実際の行数を使う。
 
-`Exl3GemmArgs::splitk_tuning_rows` に verify の行容量
-（`ExecutorConfig::max_scheduled_output_rows` を GDN verify kernel の上限 32 行で頭打ちに
-した値）を渡し、分割数と scratch の見積をその容量で計算する。実行する行数ではなく容量で
-決まるため、同じ request は同居する request 数にも設定した同時実行数にも関係なく同じ
-分割数を使う。mul1 と mul24（EXL3-INT8）の両方がこの値に従う。QSA の sparse attention
-も同じ容量で split 数を決める。decode（`rows == 1`）と prefill は従来どおりである。
-QSA / PLE を持つ qwen4exp も既定で融合 verify を使う。Wavefront は独立した flag で、
-既定 off のままである。Wavefront の batch は最大 4 request に区切り、
-それ以上同時に並べた場合の数値差を避ける。
+縮約順や実行カーネルが変わると、上位候補のスコアが近い位置で選択される ID が変わりうる。
+通常の AR と MTP では事前充填と生成を組み合わせる順序も異なる。適応制御の変更を検証する場合は、
+同じ入力と生成長で、比較元に同じしきい値を明示した場合の生成列も照合する。
+Wavefront は既定で無効であり、有効にすると最大 4 要求ずつ検証する。
 
 ## verify の 1 forward 上限
 
