@@ -11,6 +11,7 @@
 
 - [architecture.md](architecture.md) — layer 構成と依存ルール、Server を含む責務境界
 - [runtime.md](runtime.md) — execution path と state ownership
+- [default_policies.md](default_policies.md) — モデル系統 × GPU 数 × 並列構成ごとの既定ポリシー正本表（`K`・`B`・`k1_min / ar_min`・Graph・Megakernel・見直し候補）
 - [multi-gpu.md](multi-gpu.md) — PP / EP / TP の座標、所有構造、collective、比較条件
 - [debug-ring.md](debug-ring.md) — GPU 側状態を同期なしで観測する診断 ring
 - [qwen35.md](qwen35.md) — Qwen3.5 runtime family の配線（source path / KernelId / execution order / EXL3 prefill・chunked GDN・`loopedqwen v3.1`・`<think>` ゲート付き `LoopCD-Hidden`）
