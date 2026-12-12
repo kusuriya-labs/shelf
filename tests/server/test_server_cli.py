@@ -583,6 +583,13 @@ def main() -> int:
                   value_of(kv_tier_argv, "--kv-tier-l3-mib") == "16384", repr(kv_tier_argv))
     for bad_args, expected_err in (
         (["--kv-tier-dir", ""], "--kv-tier-dir must be a non-empty path"),
+        (["--dp", "9999999999"], "parallel width exceeds the number of distinct --device entries"),
+        (["--device", "65536"], "--device entries must be between 0 and 65535"),
+        (["--kv-tier-l2-mib", "4"], "--kv-tier-l2-mib / --kv-tier-l3-mib require --kv-tier-dir"),
+        (["--kv-tier-dir", "tier", "--kv-tier-l3-mib", str(1 << 43)],
+         "kv-tier capacity exceeds the signed 64-bit byte range"),
+        (["--mtp", "--mtp-dir", "/tmp/mtp", "--dp", "2", "--device", "0,1"],
+         "--mtp-dir requires --mtp on one device"),
         (["--kv-tier-l2-mib", "0"], "--kv-tier-l2-mib must be >= 1"),
         (["--kv-tier-l3-mib", "0"], "--kv-tier-l3-mib must be >= 1"),
         (["--kv-tier-dir", "/tmp/tier", "--prefix-cache", "0"], "--kv-tier-dir requires --prefix-cache 1"),

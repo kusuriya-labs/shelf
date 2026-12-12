@@ -18,7 +18,9 @@ HTTP concerns live in ``shelf_server.py``; wire encoding lives in
 
 from __future__ import annotations
 
+import array
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -197,7 +199,7 @@ class ChatService:
         from .structured_output import GrammarFactory
         self._grammar_factory = GrammarFactory(self._prompt_processor, vocab_size)
         self._prefix_hint_lock = threading.Lock()
-        self._prefix_hint_cache: OrderedDict[tuple, tuple[int, tuple[int, ...], tuple[int, ...]]] = OrderedDict()
+        self._prefix_hint_cache: OrderedDict[bytes, tuple[int, bytes]] = OrderedDict()
 
     @property
     def model_name(self) -> str:
@@ -282,23 +284,23 @@ class ChatService:
             sys_end += 1
         if sys_end == 0 or sys_end >= len(messages):
             return 0
-        key = (
-            tuple((m.get("role"), m.get("content")) for m in messages[:sys_end]),
-            json.dumps(tools, sort_keys=True, ensure_ascii=False) if tools else None,
-            bool(request.enable_thinking),
-            request.reasoning_effort if request.enable_thinking else None,
-            bool(request.preserve_thinking),
-            json.dumps(template_kwargs, sort_keys=True, ensure_ascii=False) if template_kwargs else None,
-        )
+        key = hashlib.sha256(json.dumps(
+            (messages[:sys_end], tools, request.enable_thinking, request.reasoning_effort,
+             request.preserve_thinking, template_kwargs),
+            separators=(",", ":"),
+        ).encode()).digest()
+
+        def fingerprint(length: int) -> bytes:
+            return hashlib.sha256(array.array("I", prompt_ids[:length])).digest()
+
         with self._prefix_hint_lock:
             cached = self._prefix_hint_cache.get(key)
             if cached is not None:
-                length, head, tail = cached
-                if (0 < length < len(prompt_ids)
-                        and tuple(prompt_ids[:len(head)]) == head
-                        and tuple(prompt_ids[length - len(tail):length]) == tail):
-                    self._prefix_hint_cache.move_to_end(key)
-                    return length
+                self._prefix_hint_cache.move_to_end(key)
+        if cached is not None:
+            length, digest = cached
+            if length < len(prompt_ids) and fingerprint(length) == digest:
+                return length
         try:
             prefix = codec.prefix_ids(
                 self._prompt_processor,
@@ -322,10 +324,9 @@ class ChatService:
                 lcp += 1
         if lcp <= 0:
             return 0
-        head = tuple(prompt_ids[:min(16, lcp)])
-        tail = tuple(prompt_ids[max(0, lcp - 16):lcp])
+        digest = fingerprint(lcp)
         with self._prefix_hint_lock:
-            self._prefix_hint_cache[key] = (lcp, head, tail)
+            self._prefix_hint_cache[key] = (lcp, digest)
             self._prefix_hint_cache.move_to_end(key)
             while len(self._prefix_hint_cache) > 64:
                 self._prefix_hint_cache.popitem(last=False)
@@ -501,7 +502,9 @@ class ChatService:
             grammar.after_reasoning = effective_thinking
 
         prefix_save_hint = 0
-        if not getattr(tokenizer, "_shelf_hy4", False) and not translation:
+        caps = getattr(self._compute, "capabilities", None)
+        if (not getattr(tokenizer, "_shelf_hy4", False) and not translation
+                and getattr(caps, "prefix_cache", True)):
             prefix_save_hint = self._compute_prefix_save_hint(
                 messages, tools, request, template_kwargs, prompt_ids
             )

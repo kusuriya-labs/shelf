@@ -342,8 +342,10 @@ bool Checkpoint::resolve_dfly_single_gpu(int tp_size, bool has_draft) {
 Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft, const Owners &layout,
                        int ep_size, int tp_size, int requested_host_experts, bool requested_moe_cpu,
                        const std::vector<int> &requested_devices)
-    : owners(layout), has_draft(!draft.empty()), ep(ep_size), tp(tp_size), ranks(ep_size * tp_size),
+    : owners(layout), has_draft(!draft.empty()), ep(ep_size), tp(tp_size), ranks(0),
       host_experts(requested_host_experts), moe_cpu(requested_moe_cpu) {
+    require(ep >= 1 && ep <= 4 && tp >= 1 && tp <= 4 / ep, "EP / TP の構成が不正です");
+    ranks = ep * tp;
     if (!requested_devices.empty()) {
         require(static_cast<int>(requested_devices.size()) == ranks, "EP × TP と GPU 数が一致しません");
         for (int r = 0; r < ranks; ++r) {
@@ -370,7 +372,6 @@ Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft,
     }
     require(!(moe_cpu || host_experts > 0) || (ep == 1 && tp == 1),
             "CPU MoE / ホスト常駐 expert は EP=1, TP=1 の単一 GPU のみ対応します");
-    require(ep >= 1 && tp >= 1 && ranks <= 4, "EP / TP の構成が不正です");
     require(tp == 1 || tp == 2 || (tp == 4 && ep == 1), "TP は 1、2 または EP 1 × TP 4 に対応します");
     split_lm_head = lm_head_tp_enabled(ranks);
     dfly_single_gpu = resolve_dfly_single_gpu(tp, has_draft);

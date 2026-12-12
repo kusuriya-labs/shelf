@@ -430,9 +430,9 @@ void test_generate_issue59_and_contracts() {
         StdioParsedGenerate out;
         StdioParseError err;
         check(parse_stdio_generate_fields(
-                  parse_json(R"({"op":"generate","request_id":15,"input_ids":[1,2,3],"max_new_tokens":4,"prefix_cache_save_hint":64})"),
+                  parse_json(R"({"op":"generate","request_id":15,"input_ids":[1,2,3],"max_new_tokens":4,"prefix_cache_save_hint":1})"),
                   false, kMaxSeq, kVocab, out, err) &&
-                  out.prefix_cache_save_hint == 64u,
+                  out.prefix_cache_save_hint == 1u,
               "prefix_cache_save_hint accepted on non-mtp path");
     }
 
@@ -440,9 +440,9 @@ void test_generate_issue59_and_contracts() {
         StdioParsedGenerate out;
         StdioParseError err;
         check(parse_stdio_generate_fields(
-                  parse_json(R"({"op":"generate","request_id":16,"input_ids":[1,2,3],"max_new_tokens":4,"prefix_cache_save_hint":128})"),
+                  parse_json(R"({"op":"generate","request_id":16,"input_ids":[1,2,3],"max_new_tokens":4,"prefix_cache_save_hint":2})"),
                   true, kMaxSeq, kVocab, out, err) &&
-                  out.prefix_cache_save_hint == 128u,
+                  out.prefix_cache_save_hint == 2u,
               "prefix_cache_save_hint accepted on mtp path");
     }
 
@@ -464,6 +464,21 @@ void test_generate_issue59_and_contracts() {
                   false, kMaxSeq, kVocab, out, err) &&
                   err.code == "invalid_argument",
               "string prefix_cache_save_hint rejected");
+    }
+    for (const bool mtp : {false, true}) {
+        StdioParsedGenerate out;
+        StdioParseError err;
+        auto req = parse_json(R"({"op":"generate","request_id":19,"input_ids":[1,2,3],"max_new_tokens":4})");
+        for (const auto hint : {3ull, 4ull, 4294967295ull, 4294967296ull}) {
+            req["prefix_cache_save_hint"] = hint;
+            check(!parse_stdio_generate_fields(req, mtp, kMaxSeq, kVocab, out, err) &&
+                      err.code == "invalid_argument", "out-of-range prefix hint rejected");
+        }
+        req["prefix_cache_save_hint"] = 1;
+        req["prefix_cache_checkpoint_position"] = 1;
+        check(!parse_stdio_generate_fields(req, mtp, kMaxSeq, kVocab, out, err) &&
+                  err.message.find("checkpoint_position") != std::string::npos,
+              "save hint never overrides checkpoint validation");
     }
 }
 

@@ -172,11 +172,13 @@ class ReplicaRouter:
                 valid.append(item)
             elif isinstance(item, Exception) and first_err is None:
                 first_err = item
+        if first_err is not None:
+            raise first_err
         if not valid:
-            if first_err is not None:
-                raise first_err
             return None
         page_tokens = valid[0].page_tokens
+        if len(valid) != len(healthy) or any(s.page_tokens != page_tokens for s in valid):
+            raise ComputeProtocolError("incomplete or inconsistent replica KV statistics")
         total_pages = sum(s.total_pages for s in valid)
         used_pages = sum(s.used_pages for s in valid)
         free_pages = sum(s.free_pages for s in valid)
@@ -242,7 +244,7 @@ class ReplicaRouter:
             raise ComputeUnavailableError("no healthy compute replicas available")
         healthy_by_id = {state.replica_id: state for state in healthy}
         min_inflight = min(state.inflight_requests for state in healthy)
-        hashes = self._prefix_hashes(prompt_ids)
+        hashes = self._prefix_hashes(prompt_ids) if self.capabilities.prefix_cache else []
 
         matched_state: Optional[_ReplicaState] = None
         if hashes:
@@ -370,7 +372,7 @@ class ReplicaRouter:
             state.prefix_hits += 1
         try:
             extra_kwargs: dict[str, Any] = {}
-            if prefix_cache_save_hint > 0:
+            if prefix_cache_save_hint != 0:
                 extra_kwargs["prefix_cache_save_hint"] = prefix_cache_save_hint
             stream = state.client.generate_stream(
                 input_ids,
@@ -391,16 +393,20 @@ class ReplicaRouter:
                 reasoning_soft_close_tokens=reasoning_soft_close_tokens,
                 **extra_kwargs,
             )
+            terminal = None
             async with aclosing(stream):
                 async for event in stream:
-                    done = event.get("done")
-                    if (
-                        hashes
-                        and isinstance(done, dict)
-                        and done.get("finish_reason") not in ("cancelled", "error")
-                    ):
-                        self._record_prefix(hashes, state.replica_id)
-                    yield event
+                    if terminal is not None:
+                        raise ComputeProtocolError("event after terminal compute response")
+                    if "done" in event:
+                        terminal = event
+                    else:
+                        yield event
+            if terminal is not None:
+                done = terminal["done"]
+                if hashes and isinstance(done, dict) and done.get("finish_reason") in ("stop", "length"):
+                    self._record_prefix(hashes, state.replica_id)
+                yield terminal
         finally:
             state.inflight_requests -= 1
             state.inflight_prompt_tokens -= prompt_tokens

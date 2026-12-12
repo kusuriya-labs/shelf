@@ -181,6 +181,15 @@ void check_committed_target_options() {
 int main() {
     check_committed_target_options();
     {
+        using shelf::runtime::dflash2_prefill_chunk_end;
+        static_assert(dflash2_prefill_chunk_end(0, 231, 128, 231, 160, 224, 64) == 64);
+        static_assert(dflash2_prefill_chunk_end(64, 231, 128, 231, 160, 224, 64) == 160);
+        static_assert(dflash2_prefill_chunk_end(160, 231, 128, 231, 160, 224, 64) == 224);
+        static_assert(dflash2_prefill_chunk_end(224, 231, 128, 231, 160, 224, 64) == 231);
+        static_assert(dflash2_prefill_chunk_end(64, 231, 32, 224, 64, 0, 160) == 96);
+        static_assert(dflash2_prefill_chunk_end(64, 231, 128, 224, 64, 0, 160) == 160);
+    }
+    {
         shelf::runtime::GdnStatePoolDeviceView gdn{};
         check(shelf::runtime::supports_ngram_history(gdn), "attention のみの検証");
         shelf::state::GdnStateScalar recurrent{};

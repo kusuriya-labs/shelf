@@ -63,6 +63,17 @@ constexpr uint32_t dflash2_prefill_tail_position(uint32_t prompt_count, uint32_t
         ? (prompt_count - 1u) / page_tokens * page_tokens : 0u;
 }
 
+constexpr uint32_t dflash2_prefill_chunk_end(
+    uint32_t begin, uint32_t count, uint32_t limit, uint32_t last_boundary,
+    uint32_t checkpoint, uint32_t second_checkpoint, uint32_t junction) noexcept {
+    if (begin >= count) return count;
+    uint32_t end = limit < count - begin ? begin + limit : count;
+    for (uint32_t pos : {last_boundary, checkpoint, second_checkpoint, junction}) {
+        if (pos > begin && pos < end) end = pos;
+    }
+    return end;
+}
+
 constexpr uint64_t kDFlash2SpecHistoryBytesMax = (9ull * 1024ull * 1024ull * 1024ull) / 4ull;
 constexpr uint32_t kDFlash2NoSessionSlot = 0xFFFFFFFFu;
 
@@ -232,7 +243,8 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
     uint32_t checkpoint_position = 0u,
     uint32_t second_checkpoint_position = 0u,
     const uint32_t* token_bitmask = nullptr,
-    const DFlash2InlineTailCapture* inline_tail_capture = nullptr);
+    const DFlash2InlineTailCapture* inline_tail_capture = nullptr,
+    uint32_t junction_position = 0u);
 
 struct DFlash2TargetSnapshot {
     uint32_t position = 0u;

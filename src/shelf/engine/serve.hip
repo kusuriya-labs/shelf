@@ -1850,10 +1850,16 @@ struct ServeController::Impl {
     shelf::Result<ServeAdmitResult> admit(const ServeRequestSpec& request,
                                            const ServePrefillHooks& hooks,
                                            std::vector<ServeEvent>& events) {
+        ServeAdmitResult outcome;
+        if (request.prefix_cache_save_hint != 0u &&
+            request.prefix_cache_save_hint >= request.input_ids.size()) {
+            outcome.code = "invalid_argument";
+            outcome.message = "prefix_cache_save_hint must be below the input length";
+            return outcome;
+        }
         if (mtp.enabled && !request.grammar) {
             return mtp_admit(request, hooks, events);
         }
-        ServeAdmitResult outcome;
         const int64_t external_request_id = request.request_id;
         if (inflight.count(external_request_id) > 0 ||
             is_recent_terminal(external_request_id)) {

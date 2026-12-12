@@ -166,7 +166,7 @@ def parse_responses_request(body, *, inference_budget_tokens,
                 raise OpenAIProtocolError(f"{key} must be a boolean", param=key)
             if template_kwargs is None:
                 template_kwargs = {}
-            elif key in template_kwargs and template_kwargs[key] != value:
+            elif key in template_kwargs and template_kwargs[key] is not value:
                 raise OpenAIProtocolError(f"{key} conflicts with chat_template_kwargs.{key}", param=key)
             template_kwargs[key] = value
     if template_kwargs is not None:

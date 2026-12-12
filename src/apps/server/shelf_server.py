@@ -1008,6 +1008,8 @@ def parse_args(argv=None):
     replica_width = (opts.pipeline_parallel * opts.expert_parallel *
                      opts.tensor_parallel)
     parallel_width = opts.data_parallel * replica_width
+    if parallel_width > 65536:
+        parser.error("parallel width exceeds the number of distinct --device entries")
     if opts.device is None:
         if opts.data_parallel > 1:
             devices = [str(idx) for idx in range(parallel_width)]
@@ -1036,6 +1038,8 @@ def parse_args(argv=None):
                      f"--tensor-parallel {opts.tensor_parallel}, "
                      f"got {len(devices)}")
     devices = [device.lstrip("0") or "0" for device in devices]
+    if any(len(d) > 5 or int(d) > 65535 for d in devices):
+        parser.error("--device entries must be between 0 and 65535")
     if len(set(devices)) != len(devices):
         parser.error(f"--device entries must be unique: {opts.device}")
     opts.device = ",".join(devices)
@@ -1094,6 +1098,12 @@ def parse_args(argv=None):
         parser.error("--kv-tier-l2-mib must be >= 1")
     if opts.kv_tier_l3_mib is not None and opts.kv_tier_l3_mib < 1:
         parser.error("--kv-tier-l3-mib must be >= 1")
+    for mib in (opts.kv_tier_l2_mib, opts.kv_tier_l3_mib):
+        if mib is not None:
+            if mib >= 1 << 43:
+                parser.error("kv-tier capacity exceeds the signed 64-bit byte range")
+            if opts.kv_tier_dir is None:
+                parser.error("--kv-tier-l2-mib / --kv-tier-l3-mib require --kv-tier-dir")
     if opts.kv_tier_dir is not None:
         if not opts.prefix_cache:
             parser.error("--kv-tier-dir requires --prefix-cache 1")
@@ -1105,7 +1115,7 @@ def parse_args(argv=None):
     if opts.mtp_dir is not None and not opts.mtp_dir.strip():
         parser.error("--mtp-dir must be a non-empty path")
     if opts.mtp_dir is not None and (
-            not opts.mtp or opts.tensor_parallel != 1 or
+            not opts.mtp or opts.data_parallel != 1 or opts.tensor_parallel != 1 or
             opts.expert_parallel != 1 or opts.pipeline_parallel != 1):
         parser.error("--mtp-dir requires --mtp on one device")
     if not 1 <= opts.dflash2_drafts <= 15:

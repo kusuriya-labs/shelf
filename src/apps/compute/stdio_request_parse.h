@@ -482,11 +482,13 @@ inline bool parse_stdio_generate_fields(const nlohmann::json& request,
         }
     }
 
+    out.prefix_cache_save_hint = 0;
     if (request.contains("prefix_cache_save_hint")) {
         uint32_t hint = 0;
-        if (!parse_stdio_uint32(request["prefix_cache_save_hint"], hint)) {
+        if (!parse_stdio_uint32(request["prefix_cache_save_hint"], hint) ||
+            (hint != 0u && hint >= out.input_ids.size())) {
             error = {"invalid_argument",
-                     "prefix_cache_save_hint must be a non-negative integer"};
+                     "prefix_cache_save_hint must be zero or a positive integer below the input length"};
             return false;
         }
         out.prefix_cache_save_hint = hint;

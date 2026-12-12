@@ -373,6 +373,9 @@ Status ContinuousBatcher::set_prefix_cache_save_hint(uint64_t id, uint32_t hint_
     if (it == request_index_.end()) {
         return Status::invalid_argument("request id not found", __FILE__, __LINE__);
     }
+    if (hint_position != 0u && hint_position >= it->second->input_tokens.size()) {
+        return Status::invalid_argument("prefix hint outside input", __FILE__, __LINE__);
+    }
     it->second->prefix_hint_position = hint_position;
     return Status::make_ok();
 }
@@ -2229,7 +2232,10 @@ Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
     const bool keep_tail_boundary = prefix_cache_ != nullptr;
     const uint32_t tail_position = keep_tail_boundary
         ? dflash2_prefill_tail_position(prompt_count, page_tokens) : 0u;
-    const uint32_t first_checkpoint = request.prefix_save_position;
+    const uint32_t first_checkpoint =
+        prefix_cache_ != nullptr && prefix_cache_->strategy() == PrefixCacheStrategy::Radix &&
+                request.prefix_hint_position != 0u
+            ? request.prefix_hint_position : request.prefix_save_position;
     uint32_t second_checkpoint =
         tail_position != first_checkpoint ? tail_position : 0u;
     std::vector<PrefixBoundaryCapturePlan> inline_rank_plans;
@@ -2321,7 +2327,7 @@ Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
         request.restored_tokens, 0u, save_input_boundary,
         first_checkpoint, second_checkpoint,
         request.grammar_delayed ? nullptr : request.token_bitmask,
-        inline_tail_ptr);
+        inline_tail_ptr, request.prefix_junction_position);
     request.prefill_ms += std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - prefill_started)
                               .count();

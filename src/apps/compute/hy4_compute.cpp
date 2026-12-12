@@ -380,7 +380,7 @@ int compute(int argc, char **argv) {
                     const std::size_t comma = value.find(',', pos);
                     const std::string_view part =
                         comma == std::string_view::npos ? value.substr(pos) : value.substr(pos, comma - pos);
-                    if (part.empty())
+                    if (part.empty() || devices.size() >= 4u || part.front() == '-')
                         throw std::runtime_error("device の値が不正です");
                     int dev = -1;
                     auto [p, err] = std::from_chars(part.data(), part.data() + part.size(), dev);

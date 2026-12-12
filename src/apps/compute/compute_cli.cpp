@@ -345,6 +345,8 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
     auto& working_set_reserve_gib = opt.working_set_reserve_gib;
     auto& rope_factor = opt.rope_factor;
     unsigned long top_k = 0;
+    bool tier_capacity_set = false;
+    constexpr uint64_t max_tier_mib = std::numeric_limits<int64_t>::max() >> 20;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--help") == 0 ||
@@ -555,6 +557,10 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             mtp = false;
         } else if (std::strcmp(argv[i], "--mtp-dir") == 0 && i + 1 < argc) {
             opt.mtp_dir = argv[++i];
+            if (opt.mtp_dir.find_first_not_of(" \t\r\n") == std::string::npos) {
+                fprintf(stderr, "bad --mtp-dir (expected non-empty path)\n");
+                return kComputeParseError;
+            }
         } else if (std::strcmp(argv[i], "--mtp-drafts") == 0 && i + 1 < argc) {
             if (!parse_uint(argv[++i], mtp_drafts) || mtp_drafts == 0 ||
                 mtp_drafts > shelf::models::max_mtp_drafts()) {
@@ -656,13 +662,21 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             }
         } else if (std::strcmp(argv[i], "--kv-tier-dir") == 0 && i + 1 < argc) {
             opt.kv_tier_dir = argv[++i];
+            if (opt.kv_tier_dir.find_first_not_of(" \t\r\n") == std::string::npos) {
+                fprintf(stderr, "bad --kv-tier-dir (expected non-empty path)\n");
+                return kComputeParseError;
+            }
         } else if (std::strcmp(argv[i], "--kv-tier-l2-mib") == 0 && i + 1 < argc) {
-            if (!parse_uint(argv[++i], opt.kv_tier_l2_mib) || opt.kv_tier_l2_mib == 0) {
+            tier_capacity_set = true;
+            if (!parse_nonnegative_integer(argv[++i], opt.kv_tier_l2_mib) ||
+                opt.kv_tier_l2_mib == 0 || opt.kv_tier_l2_mib > max_tier_mib) {
                 fprintf(stderr, "bad --kv-tier-l2-mib\n");
                 return kComputeParseError;
             }
         } else if (std::strcmp(argv[i], "--kv-tier-l3-mib") == 0 && i + 1 < argc) {
-            if (!parse_uint(argv[++i], opt.kv_tier_l3_mib) || opt.kv_tier_l3_mib == 0) {
+            tier_capacity_set = true;
+            if (!parse_nonnegative_integer(argv[++i], opt.kv_tier_l3_mib) ||
+                opt.kv_tier_l3_mib == 0 || opt.kv_tier_l3_mib > max_tier_mib) {
                 fprintf(stderr, "bad --kv-tier-l3-mib\n");
                 return kComputeParseError;
             }
@@ -849,6 +863,10 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
         }
     }
 
+    if (tier_capacity_set && opt.kv_tier_dir.empty()) {
+        fprintf(stderr, "--kv-tier-l2-mib / --kv-tier-l3-mib require --kv-tier-dir\n");
+        return kComputeParseError;
+    }
     return kComputeParseOk;
 }
 
@@ -959,7 +977,14 @@ int validate_compute_options(const ComputeOptions& opt) {
             return kComputeParseError;
         }
     }
+    std::error_code path_error;
     if (!opt.kv_tier_dir.empty()) {
+        const auto status = std::filesystem::status(opt.kv_tier_dir, path_error);
+        if (status.type() != std::filesystem::file_type::not_found &&
+            !std::filesystem::is_directory(status)) {
+            fprintf(stderr, "invalid --kv-tier-dir directory\n");
+            return kComputeParseError;
+        }
         if (!prefix_cache_enabled) {
             fprintf(stderr, "--kv-tier-dir requires --prefix-cache 1\n");
             return kComputeParseError;
@@ -972,6 +997,10 @@ int validate_compute_options(const ComputeOptions& opt) {
     }
     if (!opt.mtp_dir.empty() && (!mtp || tp != 1u || expert_parallel != 1u || pipeline_parallel != 1u)) {
         fprintf(stderr, "--mtp-dir requires --mtp on one device\n");
+        return kComputeParseError;
+    }
+    if (!opt.mtp_dir.empty() && !std::filesystem::is_directory(opt.mtp_dir, path_error)) {
+        fprintf(stderr, "mtp directory not found: %s\n", opt.mtp_dir.c_str());
         return kComputeParseError;
     }
     if (opt.loop_depth > 1u && opt.loop_adapter.empty()) {

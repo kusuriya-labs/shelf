@@ -32,23 +32,24 @@ def build_tensors():
     return tensors
 
 
-run_exl3_synthetic_check(
-    build_dir=Path(os.environ['SHELF_BUILD_DIR']),
-    tmp_prefix='hunyuan-exl3-',
-    config=dict(
-        model_type='hunyuan_v1_dense',
-        rms_norm_eps=1e-6,
-        max_position_embeddings=128,
-        num_hidden_layers=1,
-        hidden_size=h,
-        num_attention_heads=q // 128,
-        num_key_value_heads=kv // 128,
-        head_dim=128,
-        intermediate_size=f,
-        vocab_size=110,
-        quantization_config={'quant_method': 'exl3'},
-    ),
-    tensors_fn=build_tensors,
-    bad_mul1_key=prefix + 'self_attn.q_proj.mul1',
-)
-print('HunYuan EXL3 synthetic padded lm_head and marker rejection passed')
+if __name__ == "__main__":
+    run_exl3_synthetic_check(
+        build_dir=Path(os.environ['SHELF_BUILD_DIR']),
+        tmp_prefix='hunyuan-exl3-',
+        config=dict(
+            model_type='hunyuan_v1_dense',
+            rms_norm_eps=1e-6,
+            max_position_embeddings=128,
+            num_hidden_layers=1,
+            hidden_size=h,
+            num_attention_heads=q // 128,
+            num_key_value_heads=kv // 128,
+            head_dim=128,
+            intermediate_size=f,
+            vocab_size=110,
+            quantization_config={'quant_method': 'exl3'},
+        ),
+        tensors_fn=build_tensors,
+        bad_mul1_key=prefix + 'self_attn.q_proj.mul1',
+    )
+    print('HunYuan EXL3 synthetic padded lm_head and marker rejection passed')

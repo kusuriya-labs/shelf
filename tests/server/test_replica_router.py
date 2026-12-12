@@ -294,6 +294,30 @@ async def run_async_tests(checker: Checker) -> None:
     checker.check("kv-stats-preserves-draft-slots",
                   merged_slots_kv is not None and merged_slots_kv.draft_slots == [{"slot": 0, "draft_tokens": 4}],
                   repr(merged_slots_kv))
+    async def timed_out_stats(timeout=5.0):
+        raise asyncio.TimeoutError
+
+    c1.kv_stats = timed_out_stats
+    try:
+        await cancel_router.kv_stats()
+    except asyncio.TimeoutError:
+        checker.check("partial-stats-do-not-replace-total", cancel_router.last_kv_stats is merged_slots_kv)
+    else:
+        checker.check("partial-stats-rejected", False)
+
+    for reason in ("error", "timeout", "none", None, "late_error"):
+        async def failed_terminal(*args, **kwargs):
+            yield {"done": {"finish_reason": "stop" if reason == "late_error" else reason}}
+            if reason == "late_error":
+                raise asyncio.TimeoutError
+
+        c0.generate_stream = c1.generate_stream = failed_terminal
+        before = list(cancel_router._prefix_lru)
+        try:
+            await cancel_router.generate(list(range(12000, 12064)), 2)
+        except asyncio.TimeoutError:
+            checker.check("late-timeout-propagated", reason == "late_error")
+        checker.check(f"no-affinity-{reason}", list(cancel_router._prefix_lru) == before)
     await cancel_router.shutdown()
 
     h0 = FakeReplicaClient(0, max_inflight=8)

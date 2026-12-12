@@ -257,6 +257,8 @@ Qwen3.8-27B-DFlash2、同時 request 1 件では追加 scratch は 16.953 MiB。
 `--mtp` を指定すると、checkpoint の MTP block（`mtp.*`）を drafter として使う。
 `--dflash2-model-dir` とは排他的である。
 
+- qwen35moe の外部 MTP 重みは、単一 GPU・単一レプリカで `--mtp --mtp-dir PATH` と指定する。
+  `PATH` には対応するチェックポイントのディレクトリを指定する。`/v1/meta` の `speculative.mtp_dir` は末尾のディレクトリ名だけを返す。
 - server の MTP は複数 request を同時に保持する。dense など QSA / PLE を持たない
   target は active な request の verify を 4 request / 32 行ずつの chunk にまとめて
   実行する。qwen4exp は MTP draft を深さ単位でまとめ、既定では複数の候補を一度に検証する。
@@ -758,7 +760,7 @@ page を refcount 付きで共有し、GDN state だけを page 単位で保持�
 
 - server は `prefix_cache_checkpoint_position = 0` を送り、先頭に `system` / `developer` メッセージを持つ
   チャット要求では、その末尾境界を `prefix_cache_save_hint` として compute 側へ渡す
-  （共通システムプロンプトを共有する別セッション・並列要求でも初回から Radix Prefix Cache にヒットする）
+  （保存が完了した後の別セッションや並列要求で、共通部分を再利用できる）
 - raw JSONL client が `prefix_cache_checkpoint_position` に `0` を超える値を送った場合は `invalid_argument` で拒否する
 - `capabilities.prefix_cache` は prefix cache の作成成功時 `true`
 - `done` の `restored_tokens` に復元 token 数が入り、`prefill_tokens` は
@@ -775,7 +777,8 @@ page を refcount 付きで共有し、GDN state だけを page 単位で保持�
 `--prefix-cache` / `--prefix-cache-checkpoints` / `--prefix-cache-strategy` /
 `--prefix-cache-policy` / `--prefix-cache-save-interval`（既定 `4096`）および単一 GPU・単一レプリカ時の
 `--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib` は `shelf-compute` へ転送される。
-TP/EP/PP/DP 構成や Hy4-flash、または `--prefix-cache 0` と `--kv-tier-dir` を併用した場合はサイレント無視せず起動時エラーで拒否する。
+`--kv-tier-dir` は TP、EP、PP、DP がすべて 1 で、プレフィックスキャッシュが有効な場合に使える。Hy4-flash は対象外。
+容量だけの指定はできない。容量の範囲、ビルドと RotG4 の条件は [compute の設定](compute.md) を参照。
 `GET /v1/meta` の `prefix_cache_strategy` / `prefix_cache_policy` /
 `prefix_cache_checkpoints` / `prefix_cache_checkpoints_mode` /
 `prefix_cache_checkpoints_display` / `prefix_cache_host_bytes` /

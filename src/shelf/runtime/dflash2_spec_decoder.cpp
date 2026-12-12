@@ -753,7 +753,8 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
     uint32_t checkpoint_position,
     uint32_t second_checkpoint_position,
     const uint32_t* token_bitmask,
-    const DFlash2InlineTailCapture* inline_tail_capture) {
+    const DFlash2InlineTailCapture* inline_tail_capture,
+    uint32_t junction_position) {
     if (!decoder.initialized) {
         return Status::invalid_state("dflash2_spec_prefill: not initialized", __FILE__,
                                      __LINE__);
@@ -855,21 +856,13 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
         decoder.target->external_input_stateless) {
         ple_worker.emplace(&decoder.target->external_input_stateless);
     }
+    const auto chunk_length = [&](uint32_t begin) {
+        return dflash2_prefill_chunk_end(begin, prompt_count, chunk_limit, last_boundary,
+                                         checkpoint_position, second_checkpoint_position,
+                                         junction_position) - begin;
+    };
     while (offset < prompt_count) {
-        uint32_t n = std::min(chunk_limit, prompt_count - offset);
-        if (page_tokens != 0u && offset < last_boundary &&
-            offset + n > last_boundary) {
-            n = last_boundary - offset;
-        }
-        uint32_t next_checkpoint = 0u;
-        if (checkpoint_position > offset) next_checkpoint = checkpoint_position;
-        if (second_checkpoint_position > offset &&
-            (next_checkpoint == 0u || second_checkpoint_position < next_checkpoint)) {
-            next_checkpoint = second_checkpoint_position;
-        }
-        if (next_checkpoint > offset && offset + n > next_checkpoint) {
-            n = next_checkpoint - offset;
-        }
+        const uint32_t n = chunk_length(offset);
         const bool final_chunk = (offset + n == prompt_count);
         if (ple_worker.has_value()) {
             const uint32_t tail = std::min<uint32_t>(decoder.target->external_input_history_tokens, offset);
@@ -887,7 +880,7 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
             }
             const uint32_t next_offset = offset + n;
             if (next_offset < prompt_count) {
-                const uint32_t next_len = std::min(chunk_limit, prompt_count - next_offset);
+                const uint32_t next_len = chunk_length(next_offset);
                 const uint32_t next_tail = std::min<uint32_t>(decoder.target->external_input_history_tokens, next_offset);
                 std::vector<std::int32_t> next_prefix_tail(
                     prompt_tokens + next_offset - next_tail,

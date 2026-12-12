@@ -12,7 +12,7 @@ sys.path.insert(0, str(root / "src/apps/server"))
 sys.path.insert(0, str(root / "src/apps/common"))
 
 from serverlib.chat_service import ChatService
-from serverlib.compute_client import AsyncComputeClient
+from serverlib.compute_client import AsyncComputeClient, ComputeInvalidArgument
 from serverlib.openai_protocol import parse_chat_request
 from serverlib.replica_router import ReplicaRouter
 
@@ -98,6 +98,39 @@ class PrefixSaveHintTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(compute.stream_calls[-1]["prefix_cache_checkpoint_position"], 0)
         self.assertEqual(compute.stream_calls[-1]["prefix_cache_save_hint"], expected_sys_len)
 
+    async def test_combined_instructions_across_turns(self):
+        service = ChatService(ChatTemplateStub(), RecordingCompute(), "shelf", 4096,
+                              supports_reasoning=False)
+        messages = [{"role": "system", "content": "A" * 96},
+                    {"role": "developer", "content": "B" * 64},
+                    {"role": "user", "content": "first"}]
+        def prepare():
+            return service.prepare(parse_chat_request({"model": "shelf", "messages": messages}))
+        first = prepare()
+        self.assertGreater(first.prefix_cache_save_hint, 160)
+        messages.extend([{"role": "assistant", "content": "ok"},
+                         {"role": "user", "content": "next"}])
+        self.assertEqual(prepare().prefix_cache_save_hint, first.prefix_cache_save_hint)
+        messages[1]["content"] += "different"
+        self.assertGreater(prepare().prefix_cache_save_hint, first.prefix_cache_save_hint)
+
+    async def test_ordered_tools_and_full_prefix_are_checked(self):
+        tok = ChatTemplateStub()
+        service = ChatService(tok, RecordingCompute(), "shelf", 4096, supports_reasoning=False)
+        messages = [{"role": "system", "content": "A" * 96}, {"role": "user", "content": "x"}]
+        req = parse_chat_request({"model": "shelf", "messages": messages})
+        ids = tok.apply_chat_template(messages)
+        hint = service._compute_prefix_save_hint(messages, [{"x": 1, "y": 2}], req, None, ids)
+        self.assertGreater(hint, 64)
+        service._compute_prefix_save_hint(messages, [{"y": 2, "x": 1}], req, None, ids)
+        self.assertEqual(len(service._prefix_hint_cache), 2)
+        ids[40] += 1
+        self.assertEqual(service._compute_prefix_save_hint(
+            messages, [{"x": 1, "y": 2}], req, None, ids), 40)
+        for i in range(65):
+            service._compute_prefix_save_hint(messages, [{"x": i}], req, None, ids)
+        self.assertEqual(len(service._prefix_hint_cache), 64)
+
     async def test_user_only_and_hy4_do_not_emit_hint(self):
         tok = ChatTemplateStub()
         compute = RecordingCompute()
@@ -135,9 +168,12 @@ class PrefixSaveHintTests(unittest.IsolatedAsyncioTestCase):
 
         client._send = fake_send
         await client._send_generate(1, [1, 2, 3], 8, 0.0, 1.0, 0.0, 0, 42, prefix_cache_save_hint=0)
-        await client._send_generate(2, [1, 2, 3, 4], 8, 0.0, 1.0, 0.0, 0, 42, prefix_cache_save_hint=128)
+        await client._send_generate(2, [1, 2, 3, 4], 8, 0.0, 1.0, 0.0, 0, 42, prefix_cache_save_hint=3)
         self.assertNotIn("prefix_cache_save_hint", sent_payloads[0])
-        self.assertEqual(sent_payloads[1]["prefix_cache_save_hint"], 128)
+        self.assertEqual(sent_payloads[1]["prefix_cache_save_hint"], 3)
+        for bad in (-1, 4, True, 1.5):
+            with self.assertRaises(ComputeInvalidArgument):
+                await client._send_generate(3, [1, 2, 3, 4], 8, 0.0, 1.0, 0.0, 0, 42, prefix_cache_save_hint=bad)
         self.assertEqual(sent_payloads[1]["prefix_cache_checkpoint_position"], 0)
 
     async def test_replica_router_forwards_save_hint(self):

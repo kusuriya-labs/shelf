@@ -300,9 +300,9 @@ dense checkpoint を TP=2 で動かす場合:
 - partial accept は GDN の compact log replay で復元する。target の再 forward は行わない。
 - prefix cache は MTP 経路でも使う。target の state に加えて MTP drafter の KV ring と
   hidden / position を保存・復元する。`done` の `restored_tokens` が復元した token 数である。
-  checkpoint は prefill chunk の境界に保存し、最初の境界の後は
-  `--prefix-cache-save-interval` の倍数で保存する。短い共通 prefix を拾うには
-  `--prefix-cache-save-interval` を chunk 以下にする。
+  定期保存が有効なら、最初の保存可能なチャンク末端と、前回の保存から
+  `--prefix-cache-save-interval` 以上進んだチャンク末端で保存する。
+  分岐点やサーバーから受けた共通部分の保存ヒントも [保存候補](../developer/prefix_cache.md) になる。
 - `--mtp --serve-stdio` でも、prefill / decode 中は 3 秒ごとに `prefill_tok_s` /
   `decode_tok_s` を出し、done 時に prefill / TTFT / decode の総括を stderr に出す。
   serve の終了時には `MTP_BATCH ... chunks=... max_active=...` を出す。
@@ -410,6 +410,9 @@ checkpoint は入力末尾の直前の page 境界、page 境界に一致する�
 entry が増えたときは LRU で evict するが、再利用された entry 1 個は pin する。
 同一プロンプトの再実行も page 1 個手前の checkpoint から restore する。
 DFlash2 経路でも prefix cache を使う。
+`--kv-tier-dir` は単一ランクで `--prefix-cache 1` と併用する。保存先には既存のディレクトリか新規作成可能なパスを指定する。
+`--kv-tier-l2-mib` と `--kv-tier-l3-mib` は保存先の指定が必要で、各容量は 1 以上 2⁴³ 未満の整数（MiB）とする。
+
 `-DSHELF_ENABLE_KV_TIER=ON` でビルドした場合は、`--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib` を指定することで、ホットキャッシュから退避した KV ページとハイブリッド状態を L2 RAM / L3 NVMe へオフロードし、VRAM 破棄後も冷復元できる。RotG4 と併用する場合は `:s0` を指定する。既定の `:s16` は FP16 保護領域を持つため、kv-tier との併用は起動時にエラーになる。
 
 `SHELF_GDN_PREFIX_STATE_DTYPE` は prefix cache 作成時に読み込み、ホストに保存する GDN 再帰状態の形式を選ぶ。

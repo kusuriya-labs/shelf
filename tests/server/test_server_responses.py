@@ -311,6 +311,12 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
             ({"enable_thinking": "no"}, "enable_thinking"),
             ({"preserve_thinking": 1}, "preserve_thinking"),
             ({"chat_template_kwargs": "bad"}, "chat_template_kwargs"),
+            ({"enable_thinking": True, "chat_template_kwargs": {"enable_thinking": 1}}, "enable_thinking"),
+            ({"preserve_thinking": False, "chat_template_kwargs": {"preserve_thinking": 0}}, "preserve_thinking"),
+            ({"chat_template_kwargs": {"enable_thinking": []}}, "chat_template_kwargs.enable_thinking"),
+            ({"reserve_answer_tokens": 1}, "reserve_answer_tokens"),
+            ({"stop": ["ok", {}]}, "stop"),
+            ({"stop": ["x"] * 5}, "stop"),
             ({"enable_thinking": True, "chat_template_kwargs": {"enable_thinking": False}}, "enable_thinking"),
             ({"preserve_thinking": False, "chat_template_kwargs": {"preserve_thinking": True}}, "preserve_thinking"),
         ):

@@ -486,8 +486,11 @@ class AsyncComputeClient:
             "seed": resolved_seed,
             "prefix_cache_checkpoint_position": int(prefix_cache_checkpoint_position),
         }
-        if prefix_cache_save_hint > 0:
-            payload["prefix_cache_save_hint"] = int(prefix_cache_save_hint)
+        if (type(prefix_cache_save_hint) is not int or prefix_cache_save_hint < 0
+                or (prefix_cache_save_hint and prefix_cache_save_hint >= len(input_ids))):
+            raise ComputeInvalidArgument("prefix_cache_save_hint must be zero or within the input")
+        if prefix_cache_save_hint:
+            payload["prefix_cache_save_hint"] = prefix_cache_save_hint
         if presence_penalty != 0.0:
             payload["presence_penalty"] = float(presence_penalty)
         if ignore_eos:

@@ -38,15 +38,14 @@ def run_compute(extra, model_dir=MODEL, device="0"):
 def check(name, ok, detail=""):
     print(("PASS " if ok else "FAIL ") + name)
     if not ok:
-        print(detail[:500])
-    return ok
+        raise AssertionError(detail[:500])
 
 
 def test_pp_prefix_cache_rejected():
     result = run_compute(["--pipeline-parallel", "2", "--prefix-cache", "1"],
                          device="0,1")
     ok = result.returncode != 0 and "does not support prefix cache" in result.stderr
-    return check("pp + prefix cache is rejected", ok, result.stderr)
+    check("pp + prefix cache is rejected", ok, result.stderr)
 
 
 def test_unknown_quant_method_rejected():
@@ -57,14 +56,27 @@ def test_unknown_quant_method_rejected():
         (temp / "config.json").write_text(json.dumps(config))
         result = run_compute([], model_dir=temp)
     ok = result.returncode != 0 and "unsupported HF quant_method" in result.stderr
-    return check("unknown quant method is rejected", ok, result.stderr)
+    check("unknown quant method is rejected", ok, result.stderr)
+
+
+def test_tier_and_mtp_options():
+    for args, expected in (
+        (["--kv-tier-dir", " "], "bad --kv-tier-dir"),
+        (["--kv-tier-l2-mib", "-1"], "bad --kv-tier-l2-mib"),
+        (["--kv-tier-l3-mib", str(1 << 43)], "bad --kv-tier-l3-mib"),
+        (["--kv-tier-l2-mib", "1024"], "require --kv-tier-dir"),
+        (["--kv-tier-dir", __file__], "invalid --kv-tier-dir"),
+        (["--mtp", "--mtp-dir", __file__], "mtp directory not found"),
+    ):
+        result = run_compute(args)
+        check(expected, result.returncode == 2 and expected in result.stderr, result.stderr)
 
 
 def main():
-    ok = True
-    ok &= test_pp_prefix_cache_rejected()
-    ok &= test_unknown_quant_method_rejected()
-    return 0 if ok else 1
+    test_pp_prefix_cache_rejected()
+    test_unknown_quant_method_rejected()
+    test_tier_and_mtp_options()
+    return 0
 
 
 if __name__ == "__main__":

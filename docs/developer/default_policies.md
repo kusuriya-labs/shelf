@@ -78,6 +78,7 @@ Verify / AllReduce / Megakernel / KV / Prefix Cache の性能改善を行った�
 
 | 項目 | 既定値 | 参照元 | 備考 |
 | :--- | :--- | :--- | :--- |
+| `--prefix-cache-save-interval` | 4,096 トークン（`0` で定期保存を停止） | [保存と保持の条件](prefix_cache.md)・`0bb08b7e`（2026-12-13） | 長文でのホスト使用量、保存時のコピー量、分岐後に再計算するトークン数を併せて見直す |
 | `shelf-bench multi-turn --mtp` | **OFF**（`--mtp` / `--mtp-drafts N` 指定時のみ ON、`N` 省略時はモデルの `default_mtp_drafts`） | `src/apps/bench/kv_tier_common.h`・`src/apps/bench/multi_turn.hip` | 既存 AR ベンチ CLI 互換を維持。MTP ドラフト長（Qwen4-35B-A3B `K=2`）・`auto_verify_budget`（`B=64`）は第 1 節の正本値から変更なし |
 | `ColdPageCodec` バッチ上限（`PrefixCache` 経由） | `256` ページ／回（2 スロット非同期ステージング） | `src/shelf/runtime/prefix_cache.cpp`・`src/shelf/inference/state/cold_page_codec.hip` | `kv-tier` L2/L3 オフロード・復元での GPU パック／アンパックと D2H/H2D を二重バッファ化 |
 | `KvTierAdapter` pinned 転送バッファ | 2 スロット × 最大 `32 MiB`（遅延確保・復元間再利用、`shutdown()` で解放） | `src/shelf/runtime/kv_tier_adapter.cpp` | 復元ごとのページング可能一時バッファ確保と二重 `lookup_prefix` を排除 |
