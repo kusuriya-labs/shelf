@@ -57,10 +57,10 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_TP_FUSE` | `1` | runtime | `0` で HIP peer TP transport の融合を無効にする |
 | `SHELF_TP_FUSE_RMSNORM` | `1` | runtime | `0` で TP / EP combine 後の `HYPER_APPLY` と後続 `RMS_NORM` の単一カーネル融合を無効にする |
 | `SHELF_TP_PEER_WRITE` | `1` | runtime | `0` で 2 GPU 構成における出力プロデューサ（`exl3_mul24_prefill_8a8_rb32_gemmd` / `moe_combine_vec8_kernel`）から相手ランクの受信領域への直接 P2P 書き込みを無効化し、従来のコピー経由へ戻す |
-| `SHELF_TP_ONESHOT` | `1` | runtime | `0` で全方向 P2P 有効な 4 GPU デコード時の最大 16 行の BF16 用ワンショット AllReduce（`moe_combine + shared_gate + AR + hyper_apply [+ rms_norm]` 融合を含む）を無効にし、従来のブロードキャスト＋バリア経路へ戻す |
+| `SHELF_TP_ONESHOT` | `1` | runtime | `0` で全方向 P2P が有効な 2・4 GPU の 64 行以下の BF16 ワンショット AllReduce とその入力融合を無効にする |
 | `SHELF_TP_HIER` | `1` | runtime | `0` で 4 GPU のイベント経路で、全方向 P2P を利用する階層通信を無効にする |
 | `SHELF_TP_HIER_MIN_BYTES` | `262144` | runtime | 4 GPU の階層通信を選ぶ最小入力サイズ。各 rank の行数 × 行ストライド × 2 バイトで判定する |
-| `SHELF_TP_PREFILL_TI8` | `1` | runtime | `0` で prefill（`rows > 64`、全方向 P2P 有効）向けのスイッチ認識 4-GPU 2-Shot `ti8` 圧縮 AllReduce および 2-GPU 同一スイッチ単一カーネル AllReduce（カーネル内スピンバリア統合）を無効にし、従来の多段バリア経路へ戻す |
+| `SHELF_TP_PREFILL_TI8` | `1` | runtime | 65 行以上の事前充填で 4 GPU の 2-Shot AllReduce を使う。`1` はスイッチ間の部分和を非可逆圧縮し、`fp32` は非圧縮で交換する。どちらも加算順序の違いで生成結果が変わり得る。2 GPU では両設定とも非圧縮。`0` で従来の通信経路に戻す。[適用条件](../developer/multi-gpu.md) |
 | `SHELF_TP_SIGNAL_BARRIER` | 未設定 | compute / server / bench / tests | `1` で StreamSignal を強制、`0` で Event に固定する |
 | `SHELF_TP_DEBUG` | 未設定 | runtime | `1` で TP workspace の reserve / 拡張ログを stderr に出す |
 | `SHELF_PCIE_FRAC` | `0.25` | compute / server / bench | ランタイムが使用してよい PCIe 帯域の割合（`--pcie-frac` と同等） |

@@ -19,6 +19,13 @@ Verify / AllReduce / Megakernel / KV / Prefix Cache の性能改善を行った�
 | **Qwen3.8-Flash-Next** (`qwen4`) | **4 GPU** (`TP=4, EP=1`) | `2`（1 層 MTP） | MTP: `0`（`verify_batch_row_budget = nullptr` かつ `tp_size == 4` で無効） | `wide_verify=false`, `multi_rank_async=true` (`FlashNext`, `world=4`):<br>`K = 2, 3`: `17 / 17`<br>その他 `K`: `4 / 4` | DFlash2: `0`（`hw_verify_row_budget == 0`）、`dflash2_max_drafts = 6`、`verify_draft_cap = 0` | **ON（既定 `64` 行まで）**<br>（MK 対象外 `M > 16` やフォールバック時に適用） | **ON**（`SHELF_FLASHNEXT_MEGAKERNEL=1`・`BATCH=1`・`VERIFY=1`）<br>4-rank P2P (`fg4`) 永続 MK、ROTG4/BF16 とも `M <= 16` | `5f697658` (2026-12-13)<br>`4e868905` (2026-12-12) | **TP4 永続 MK の `M <= 16 → 64` 拡張・`auto_verify_budget` 導入**、日次 4 GPU ベンチ（現在 EP4 のみ計測）への TP4 追加 |
 | **Hy4-Flash** (`hy4_flash`) | **4 GPU** (`EP=4` / `TP=4` / `EP=2, TP=2`) | DFly2 既定 `4`（設定可能範囲 `2..5`） | DFly2: `192`（`Hy4GroupedPlan::max_rows`、`c >= 97` で自動 AR） | `default_adaptive_ar_min = 0`（同時数による強制 AR 無効、`SHELF_HY4_DFLY_ADAPTIVE=1` で受理率 EMA による動的 K / AR 切替＋`c > 16` で `K <= 4` クランプ） | DFly2: `B = 192`（`default_dfly2_auto_verify_budget(192)`）、`max_draft_tokens = 5` | TP Segment Graph: N/A<br>専用 HIP Graph: **ON**（`SHELF_HY4_GRAPH=1`・`SHELF_HY4_DRAFT_GRAPH=1`、全 peer P2P かつ `tp in {1,2}` または `tp=4,ep=1`） | なし（専用 HIP Graph + `Hy4GroupedPlan` 融合カーネル、`SHELF_HY4_DFLY_HEAD_SCREEN` は `tp <= 2 \|\| dfly_single_gpu` で既定 ON） | `2e6e1c7b` / `db55ac7a` (2026-12-11)<br>`158af78e` (2026-12-08) | 高同時数（`c=16..32`）での `adaptive_ar_min`・`B=192` 上限（`B=64/96/128` 比較）および `EP4` vs `TP4` トポロジ再評価 |
 
+### 事前充填の通信と MoE
+
+| 設定 | 既定値 | 適用条件 | 最終調整 |
+| --- | --- | --- | --- |
+| `SHELF_TP_PREFILL_TI8` | `1` | 全方向 P2P、BF16、65 行以上。4 ランクは対称な 2 ペア間で ti8 圧縮、2 ランクは非圧縮。[通信条件](multi-gpu.md) | `af4abb96`（2026-12-13） |
+| `SHELF_MOE_DOWN_COMBINE_FUSE` | `1` | [EXL3 grouped の出力領域再利用](quantization.md)と、4 ランクの 2-Shot への MoE 入力融合 | `af4abb96`（2026-12-13） |
+
 ### 補足: その他のモデル系統（Qwen3.5 Dense / Qwen3.5 MoE 等）
 
 - `default_mtp_drafts (K)`: `7`（`include/shelf/models/model_descriptor.h:68`）。Qwen4 系統で `mtp_num_hidden_layers != 1` の場合も `7`。

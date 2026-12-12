@@ -443,8 +443,11 @@ rank-3 の grouped EXL3 は `LINEAR_EXL3_INT8_GROUPED`（`moe_dispatch.hip` →
   `Exl3GroupedChunkMap` および `down` 用の一時 INT8 平面を `exl3_accum` / `exl3_dense` へ配置して融合経路を適用する。
   また `down` の出力幅が 256 の倍数かつ十分な幅（1024 以上）で、エキスパートあたり平均行数が中規模（16〜63 行、またはトークン数 256 以上で 8〜15 行）の場合は、
   融合グループ数 4 と `down` 側の `n_tiles = 2` を組み合わせて CTA 数と重み読出しを半減する。
+  `down` の出力領域が専用の BF16 ワークスペースで、トークン数 × `top_k`（最大 16）の行と、
+  256 バイト境界に配置する変換表の全体が収まる場合に限り、同じ領域を再利用できる。
+  行数の積は符号付き 32 ビットに収める。容量不足やビューの共有がある場合は通常の grouped 出力を使う。
   さらに同一セグメント内に `down` の出力を排他的に消費する `MOE_COMBINE` が存在し、`SHELF_MOE_DOWN_COMBINE_FUSE`（既定 `1`）が有効な場合は、
-  `launch_exl3_grouped_combine_prep` で各トークンの有効スロットをエキスパート昇順に整列した変換表（`row_dst_slot`・`packed_weight`・`tok_count`）を未使用の grouped 出力領域末尾に構築し、
+  `launch_exl3_grouped_combine_prep` で各トークンの有効スロットをエキスパート昇順に安定整列した変換表（`row_dst_slot`・`packed_weight`・`tok_count`）を未使用の grouped 出力領域末尾に構築し、
   `launch_exl3_mul24_grouped_prerot_down_combine` のエピローグがアトミック演算を使わず 64 bit コアレスド書込みのままトークン順の密パック BF16 領域へ直接出力する。
   後続の `MOE_COMBINE`（および `SIGMOID` / `HYPER_APPLY` / `RMS_NORM` 融合経路）は `launch_moe_combine_from_packed` または `packed_bf16` 経由でソート・間接参照なしに連続行を固定順序で合算するため、非融合経路とビット完全一致を保ちつつキャッシュ局所性を高める（追加 VRAM 確保なし）。
   `down` 側の一時 INT8 平面は既存の未使用ワークスペース領域（`down` 活性平面、未使用の SwiGLU / `up` 出力領域、
@@ -498,3 +501,14 @@ QK^T と PV を fp8 WMMA（e4m3）で計算する。契約は次のとおり。
 - Softmax の指数和は量子化せず、そのまま最終正規化に使う。
 - 診断は `shelf-bench quality` の `--score-start-position` で採点位置を固定して行う
   （[testing.md](testing.md)）。
+
+### ti8
+
+4 ランクの [2-Shot AllReduce](multi-gpu.md) でスイッチ間を移動する FP32 部分和を 8 要素ずつ 12 バイトに収める。
+重みや KV キャッシュは変更しない。絶対値の上位 2 個を `m1`、`m2` とする。
+
+- 通常は `m1 / 508` を BF16 に丸めたスケールと、符号付き 10 ビットの値 8 個を使う。
+- `m1 > 6 × m2` では最大要素を符号 1 ビット、指数 8 ビット、仮数 12 ビットに丸め、残り 7 個を符号付き 8 ビットで表す。
+  非有限値があれば先頭の非有限値をこの 21 ビット枠に置き、残りの NaN と正負の無限大には専用の符号を割り当てる。
+- スケールの下限は BF16 の最小正数とし、非正規化数の逆数を求める前に分子・分母を同じ 2 のべき乗で拡大する。
+  全ゼロの入力はゼロに復号する。スイッチ間の圧縮は非可逆であり、生成 ID の一致は保証しない。

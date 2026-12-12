@@ -160,19 +160,27 @@ routed expert partial
   両方を含む 1 個の MoE combine に `ep_combine` を付け、EP group で 1 回だけ reduce
   する。これにより routed 用と shared 用の 2 barrier を 1 barrier に畳む。
 - qwen4exp / qwen4moe で routed expert のエキスパート行列の TP が 1 で共有行列を分割しない `EP>=2` 構成では、共有行列を分割しない層について担当 EP rank（`layer % ep_size`）だけが加算し、共有行列を列分割する構成（`EP=1 / TP>1` や `EP=2 / backbone_tp=2`）では全ランクが部分和を計算して合算する。いずれの `EP>=2` 構成でも MoE combine 後の `TpCombineFusion::HyperApplyRmsNorm` 融合を有効化する。
-- reduction は f32 で累積し、最後に 1 回だけ bf16 へ丸める。
-  peer 経路と host 経路は同じ contract を持つ。
-- `HipPeerTpTransport` は peer write ベースの対称 push reduce。
-  `HostMediatedTpTransport` は reference / fallback。
-  `verify()` が失敗した場合は stderr に出して host 経路へ切り替える。
-  `SHELF_TP_TRANSPORT=auto|p2p|host` で強制できる。
-- 4 rank の全方向 P2P と細粒度同期領域が有効な構成で、`rows > 64` の BF16 入力（特徴幅が 32 の倍数・16 バイト整列・融合ビュー非重複・`SHELF_TP_PREFILL_TI8=1` 既定）には、
-  PCIe スイッチトポロジ認識の単一カーネル 2-Shot `ti8` 圧縮 AllReduce（`tp4_twoshot_ti8_ar_bf16_kernel<kMode, kHasMoe>`）を優先選択する。
-  行を前半・後半に 2 分割し、同一スイッチ内ペアで担当外半分の BF16 縮約を行った後、8 要素単位の適応圧縮（`ti8`、12 バイト／8 要素＝BF16 比 75.0%、通常グループは 8 要素 10-bit 対称量子化、巨大外れ値 `m1 > 6*m2` および非有限値混在時は最大要素 FP21 厳密保持＋残り 7 要素 8-bit 量子化、1 スレッド完結・コアレスド書込み）でクロススイッチ 1 対 1 交換を行う。
-  全 4 ランクで厳密丸め固定順序加算（`sw0 + sw1`）後に同一スイッチ内へ BF16 配信し、`MoE Combine (+ Sigmoid)` 入力融合（`SHELF_MOE_DOWN_COMBINE_FUSE=1` 既定）および `Plain` / `ResidualAdd` / `HyperApply` / `HyperApplyRmsNorm`（行単位の 1 回レジスタキャッシュ）のエピローグまで 1 カーネル内で完結させる。
-  さらに 2 rank の全方向 P2P（`EP4+BB-TP2` のバックボーン TP2 等、`!peer_written && rows > 64`）でも、細粒度同期フラグを用いた単一カーネル無損失同一スイッチ AllReduce（`tp2_intra_ar_bf16_kernel<kMode>`、直接 FP32 固定順序 `rank0 + rank1` 加算＋行単位レジスタキャッシュ融合エピローグ）で外部バリア起動を省く。
-  段階間同期は細粒度デバイスメモリ上のタイル別到着フラグによるカーネル内スピン（システムスコープ acquire/release、世代番号周回対応、タイムアウトおよび中断信号対応、28 KiB／rank）へ統合し、外部の `tp_graph_barrier_kernel` 起動を省く。
-  `SHELF_TP_PREFILL_TI8=0` または適用条件外の形状・トポロジでは、下記の非圧縮 3 段階階層通信または標準経路へ安全にフォールバックする。
+- 加算は FP32 で行い、融合時は残差加算または HyperApply まで和を FP32 で保持する。
+  `HipPeerTpTransport` が P2P を検証できない場合は `HostMediatedTpTransport` を使う。
+  `SHELF_TP_TRANSPORT=auto|p2p|host` で選択できる。
+- 65 行以上の BF16 入力では、全方向の P2P と細粒度の同期領域が利用可能で、入力が 16 バイト境界にあり、
+  出力が他の行の入力と重ならない場合に、次の単一カーネルを使う。
+  - 4 ランクでは、PCIe の経路から同じ深さのスイッチ配下に 2 組のペアを特定でき、特徴幅が 32 の倍数で、
+    行数の半分（切り上げ）に相当する FP32 領域が既存の各受信バッファに収まることが条件となる。
+    行を二分し、ペア内で担当外の行を BF16 で相互に送り、担当行の部分和を計算する。
+    スイッチ間で部分和を交換した後、ランク 0 を含むペアの部分和を左辺にして足し、FP32 の結果をペア内に配信する。
+    各ランクの出力をそろえるため、送信側も受信側と同じ表現を復号する。
+    `SHELF_TP_PREFILL_TI8=1` では[部分和を圧縮](quantization.md#ti8)する。
+    `fp32` では同じ順序で圧縮せずに交換する。いずれもランク順の逐次加算と丸め位置が異なる。
+    `SHELF_MOE_DOWN_COMBINE_FUSE=1` で入力の型と領域が条件を満たすと、MoE の重み付き和と共有ゲートもこのカーネルで計算する。
+  - 2 ランクでは、特徴幅が 8 の倍数で、相手側への直接書き込みが未実施の場合だけ、ランク 0 と 1 の順に非圧縮で加算する。
+    直接書き込み済みの場合は既存の同期経路を使う。
+  - 同期にはランクごとに到着フラグ 24 KiB と完了カウンター 128 バイトを確保する。各段階で全スレッドが
+    システムスコープの release フェンスを通過してからタイルの世代を公開し、受信側は acquire で確認してフラグを 0 に戻す。
+    世代は 0 を飛ばして周回する。交互の受信領域を連続使用する場合を除き、再利用前に直前の完了世代を待つ。
+    タイムアウト時は共有の中断フラグを立てる。中断した通信グループは再利用せず、再開時に作り直す。
+  - `SHELF_TP_PREFILL_TI8=0` または条件外では階層通信や標準経路を使う。連続 HIP Graph の記録ではホストで採番する
+    2-Shot 経路を使わず、グラフ内で世代を進める。
 - 4 rank の全方向 P2P が有効な構成で、BF16 入力が既定で 256 KiB 以上の場合にトポロジ認識の 3 段階階層
   ReduceScatter + AllGather 通信を選択する（`SHELF_TP_HIER` で制御）。行数は 4 以上、行ストライドは 8 要素の倍数、
   入力の先頭は 16 バイト境界とする。連続 HIP Graph は独自のバリアを使用する。
