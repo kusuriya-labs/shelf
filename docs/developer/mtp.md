@@ -19,7 +19,7 @@ rank0 だけで動かす。qwen4exp の単発生成と serve は、TP / EP の�
 
 target の prefill / verify は `TpCoordinator::on_execute` で全 rank に同じ batch を流す。
 speculative verify は rank ごとの `ExecuteBatchOptions` を渡し、各 rank の
-`GdnSpecHistory` と compact log buffer を使う。GDN history restore / compact replay は
+`GdnSpecHistory` と compact log buffer を使う。GDN の復元と確定処理は
 全 rank に対して実行する。受理数は rank0 の logits から決め、その値で全 rank の GDN を
 同じ prefix に戻す。
 
@@ -98,7 +98,7 @@ Qwen4-35B-A3B の受理数、速度、通常生成との ID 一致範囲は
   - `K = 0` のスロットはドラフタ forward を実行せず、同じ Target Verify チャンクに 1 行アンカーとして混載する（全スロットが `K = 0` のラウンドやチャンク超過分は単一のバッチ `DECODE` forward で実行する）。
   - AR 実行後に同時実行数が減って MTP へ復帰する際は、ring 窓マスクの 4-token ブロック境界
     （`last_position % 4 == 0`）に揃った時点で `kv_valid_from` を更新して未書込 KV 参照を防ぐ。ring 窓を使わずにドラフト KV に欠落が生じた要求は、終了まで AR を続ける。
-  - 行予算を使わない分割ドラフターの非同期実行では、Qwen4Exp のうち Flash-Next の構成（隠れ層の幅 2,560、48 層、512 エキスパートから 10 個を選択）かつ 4 ランク以上の場合、実行可能な要求が 3 件までは設定した K を使い、4 件から AR に切り替える。ほかの Qwen4Exp 構成および 2 ランクの Flash-Next では、K=1 は 9 件、K≥2 は 17 件から AR に切り替える。事前充填後のドラフターの暖機と各ラウンドで同じ判定規則を使う。
+  - 行予算を使わない分割ドラフターの非同期実行では、Qwen4Exp のうち Flash-Next の構成（隠れ層の幅 2,560、48 層、512 エキスパートから 10 個を選択）で 4 ランクかつ K=2 または K=3 の場合、実行可能な要求が 16 件までは設定した K を使い、17 件から AR に切り替える。4 ランクの他の K と 5 ランク以上では 4 件から AR に切り替える。ほかの Qwen4Exp 構成および 2 ランクの Flash-Next では、K=1 は 9 件、K≥2 は 17 件から AR に切り替える。事前充填後のドラフターの暖機と各ラウンドで同じ判定規則を使う。
   - 正の `--spec-verify-budget` は適応制御の環境変数より優先する。明示予算がない場合の固定 K としきい値の指定方法は[環境変数](../user/env_vars.md)を参照。
 - 融合 verify ではチャンク内の要求を 1 回の forward で検証する。
   ラウンドごとに要求数と検証幅が変わる（下記「verify の行数と出力の比較」）。
@@ -161,7 +161,8 @@ GDN の標準 verify kernel は **16 要求・64 行** を上限とする。
 Verify Megakernel の経路では、実行器が返す行予算と commit の 64 要求上限を使う。
 共有 MTP drafter のバッチ HIP Graph は最大 16 要求まで対応する。
 GDN の commit カーネルは `(num_v_heads * vgroups, num_requests, num_gdn_states)` の 3 次元グリッドで全要求を並列に確定し、2 ランク・4 ランクのワンショット AllReduce も `rows <= 64` まで単一カーネルで実行する。
-Hyper-Connection の INT8 射影は 16 行まで BF16 活性の積和順序を保つ。W8A8 の Split-K は 32 要素グループごとの整数内積を保存し、K の昇順でスケールを掛けて FP32 積和を行う。必要な作業領域が確保できなければ非分割の WMMA を使う。
+事前充填を含まない複数要求の疎な QSA 検証は、合計 64 行まで各行のスロットと位置を参照して一括実行する。65 行以上では検証要求ごとに処理範囲を分ける。
+Hyper-Connection の融合 INT8 射影は、gfx1201 で重みの読み出し境界を満たす 3〜16 行に WMMA を使う。W8A8 の Split-K は各区間で 32 要素ごとの整数内積にスケールを掛け、FP32 の部分和を 4 または 8 個保存して合計する。作業領域は出力要素数 × 分割数 × 4 バイト。容量不足の場合は非分割の WMMA を使う。加算順序が異なるため、BF16 出力の丸めが変わることがある。
 qwen4exp の既定経路は融合 verify を使う。`SHELF_MTP_FUSED_VERIFY=0` で 1 request /
 1 行ずつの直列 verify に戻せる。融合 verify の chunk はこの上限で分割する。
 
@@ -317,13 +318,11 @@ prompt を `executor.config.max_batch_rows` 単位で chunk prefill する。
 
 ## Partial reject
 
-融合 verify を使う target は `defer_state_store = 1u` を有効にし、verify 中は
-`pool.recurrent_base` を直接書き換えずに GDN spec history（conv）と compact log のみを
-記録する。target GDN の snapshot コピーは行わず、次を順に行う。
+融合検証では GDN の畳み込み履歴と更新ログを記録する。通常は確定まで再帰状態を保持する（`defer_state_store = 1`）。4 ランクの Flash-Next では、バッチ検証で投機書き戻しを有効にする（`defer_state_store = 2`）。FP32 ベクトル経路では要求ごとの検証幅が 1〜8 行で、先頭の減衰係数が有限かつ 0.85 以上のヘッドに限り、必ず確定する先頭 1 行の状態を先に書き込む。先頭の係数の符号で書き込み済みと示す。`SHELF_GDN_COMMIT_SPEC_WRITE=0` では全ヘッドで前方再生する。
 
 1. partial accept（`accepted < K`）時は `restore_gdn_spec_conv`（バッチ経路ではチャンク全体を 1 起動で処理する `restore_gdn_spec_conv_batch`）で `gdn_history` から受理 prefix の conv を復元し、QSA / PLE history もバッチ融合カーネル `launch_mtp_restore_spec_state_batch`（`mtp_batch_ops.hip`）で最大 64 要求分を 1 起動で復元する。
    同じ起動の復元先スロットは要求ごとに独立し、読み出し元の履歴とは別のプール領域にある。
-2. full accept（`accepted == K`）・partial accept（`accepted < K`）とも、`commit_gdn_compact_log`（バッチ経路ではスロットごとに異なる受理行数を単一カーネルで一括確定する `commit_gdn_compact_log_batch`）を実行して受理 `accepted + 1` row の recurrent state を確定する。バッチ経路はスロット番号、ログの先頭行と受理行数を最大 64 要求分、カーネル引数で値渡しする。0 行の要求は状態を更新しない。
+2. full accept（`accepted == K`）・partial accept（`accepted < K`）とも、`commit_gdn_compact_log`（バッチ経路ではスロットごとに異なる受理行数を単一カーネルで一括確定する `commit_gdn_compact_log_batch`）を実行して受理 `accepted + 1` row の recurrent state を確定する。バッチ経路はスロット番号、ログの先頭行、確定行数を最大 64 要求分まとめて渡す。先頭を書き込んだヘッドは受理したドラフトだけを順に適用する。受理がなければ追加の状態更新を省く。棄却した行は再帰状態に反映しない。他のヘッドは確定した行だけを先頭から再生する。停止トークンと生成上限を反映してから全ランクに同じ確定行数を渡す。ドラフト受理数が 0 でも先頭の 1 行は確定する。
 3. target sequence の `position` を `position + accepted + 1` にし、必要な page 数まで
    rollback する。
 
@@ -389,7 +388,7 @@ draft が depth 単位で batch 化されるため、`draft_forwards` は round 
 - prefix cache は MTP 経路でも使う。target state に加えて、drafter の KV ring、
   hidden cache、last token / position を同じ checkpoint に保存し、復元後は suffix の
   prefill だけを実行する。
-- partial accept は GDN spec history（`restore_gdn_spec_conv`）+ compact log replay（`commit_gdn_compact_log`）で復元する。target rerun や snapshot copy は行わない。
+- 部分受理時は[履歴と更新ログを使って状態を確定する](#partial-reject)。target rerun や snapshot copy は行わない。
 - MTP の prefill first pass は 512 行以下へ分割する。target の prefill chunk は
   target-only と同じ値を使う。
 - MTP KV は target KV と独立した pool に保持する。window を指定すると、予約容量は

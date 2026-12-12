@@ -973,8 +973,19 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
                                        : kPagedAttentionPrefillMinRows;
     const bool allow_tiled_prefill =
         !plan.qsa_sparse && tiled_prefill_supported(a.common, a.kv_dtype);
-    bool batch_small_verify = ctx.num_prefill_requests == 0u && !plan.qsa_sparse &&
+    bool batch_small_verify = ctx.num_prefill_requests == 0u &&
                               a.common.rows <= 64u;
+    if (batch_small_verify && plan.qsa_sparse) {
+        uint32_t next = 0u;
+        for (uint32_t i = 0u; i < ctx.staged_request_count; ++i) {
+            const auto& d = ctx.staged_requests[i];
+            if (d.row_begin != next || d.row_count > a.common.rows - next)
+                return Status::invalid_state("paged-attention: invalid QSA row range", __FILE__, __LINE__);
+            next += d.row_count;
+        }
+        if (next != a.common.rows)
+            return Status::invalid_state("paged-attention: incomplete QSA rows", __FILE__, __LINE__);
+    }
     if (batch_small_verify && allow_tiled_prefill) {
         for (uint32_t i = 0u; i < ctx.staged_request_count; ++i) {
             const auto& d = ctx.staged_requests[i];

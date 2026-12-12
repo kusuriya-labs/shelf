@@ -495,9 +495,13 @@ static bool tp_segment_graph_enabled() {
     return env == nullptr || env[0] == '\0' || env[0] != '0';
 }
 
-static bool tp_segment_graph_verify_enabled() {
+static uint32_t tp_segment_graph_verify_max_rows() {
     const char* env = std::getenv("SHELF_TP_HIP_GRAPH_VERIFY");
-    return env != nullptr && env[0] != '\0' && env[0] != '0';
+    if (env != nullptr && env[0] != '\0') {
+        if (env[0] == '0') return 0u;
+        return UINT32_MAX;
+    }
+    return 64u;
 }
 
 
@@ -571,7 +575,7 @@ Status launch_program_run(
             ctx.prefix_capture_count == 0u &&
             (ctx.role == ::shelf::runtime::ExecutionRole::Decode ||
              (ctx.role == ::shelf::runtime::ExecutionRole::Verify &&
-              tp_segment_graph_verify_enabled()));
+              ctx.actual_rows != 0u && ctx.actual_rows <= tp_segment_graph_verify_max_rows()));
         const bool tp_graph_ready =
             tp_segment_graph_enabled() && !executor.graph_failed && tp_graph_role &&
             ctx.value_trace == nullptr &&

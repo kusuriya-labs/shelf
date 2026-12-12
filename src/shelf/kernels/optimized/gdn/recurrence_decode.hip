@@ -406,9 +406,12 @@ __device__ __forceinline__ void gdn_recurrence_decode_vec_verify_body(const GdnR
                 }
             }
         }
+        const bool write_anchor = a.skip_state_store == 2u && step == 0u &&
+            req.row_count <= 8u && d_t >= 0.85f && isfinite(d_t);
         if (write_compact && vg == 0u) {
             if (tid == 0u) {
-                a.compact_a[abase + static_cast<size_t>(row) * a.num_v_heads + v_head] = d_t;
+                a.compact_a[abase + static_cast<size_t>(row) * a.num_v_heads + v_head] =
+                    write_anchor ? -d_t : d_t;
             }
             a.compact_k[kbase + static_cast<size_t>(row) * qkdim +
                         static_cast<size_t>(v_head) * kWk + tid] = kl;
@@ -427,7 +430,7 @@ __device__ __forceinline__ void gdn_recurrence_decode_vec_verify_body(const GdnR
             capture_row && (reinterpret_cast<uintptr_t>(hist_head) & 15u) == 0u &&
             (hv & 3u) == 0u;
 
-        if (step + 1u < req.row_count || a.skip_state_store == 0u || capture_row) {
+        if (step + 1u < req.row_count || a.skip_state_store == 0u || write_anchor || capture_row) {
             #pragma unroll
             for (uint32_t r = 0u; r < kReps; ++r) {
                 const float kr = __shfl(kl, r * kKStride + lane_k);
@@ -435,6 +438,10 @@ __device__ __forceinline__ void gdn_recurrence_decode_vec_verify_body(const GdnR
                 s_reg[r].y = __fmaf_rn(s_reg[r].y, d_t, kr * delta.y);
                 s_reg[r].z = __fmaf_rn(s_reg[r].z, d_t, kr * delta.z);
                 s_reg[r].w = __fmaf_rn(s_reg[r].w, d_t, kr * delta.w);
+                if (write_anchor) {
+                    const uint32_t kk = k_wave_base + r * kKStride + lane_k;
+                    *reinterpret_cast<float4*>(state_head + static_cast<size_t>(kk) * hv) = s_reg[r];
+                }
                 if (capture_row) {
                     const uint32_t kk = k_wave_base + r * kKStride + lane_k;
                     ::shelf::state::GdnStateScalar* hp = hist_head + static_cast<size_t>(kk) * hv;
@@ -524,6 +531,9 @@ __device__ __forceinline__ void gdn_recurrence_decode_vec_commit_body(const GdnR
     const uint64_t dbase = static_cast<uint64_t>(li) * a.compact_delta_layer_stride;
     const uint64_t kbase = static_cast<uint64_t>(li) * a.compact_k_layer_stride;
     const uint64_t abase = static_cast<uint64_t>(li) * a.compact_a_layer_stride;
+    const bool anchor_written = batch.anchor_write && a.compact_row_indices == nullptr &&
+        a.compact_a[abase + static_cast<size_t>(row_begin) * a.num_v_heads + v_head] < 0.0f;
+    if (anchor_written && req_rows == 1u) return;
 
     float4 s_reg[kReps];
     #pragma unroll
@@ -532,7 +542,7 @@ __device__ __forceinline__ void gdn_recurrence_decode_vec_commit_body(const GdnR
         s_reg[r] = *reinterpret_cast<const float4*>(state_head + static_cast<size_t>(kk) * hv);
     }
 
-    for (uint32_t i = 0u; i < req_rows; ++i) {
+    for (uint32_t i = anchor_written ? 1u : 0u; i < req_rows; ++i) {
         const uint32_t row = a.compact_row_indices != nullptr
                                  ? static_cast<uint32_t>(a.compact_row_indices[i])
                                  : (row_begin + i);
@@ -632,6 +642,9 @@ hipError_t launch_gdn_recurrence_f32_decode_vec_verify(
     const uint32_t vgroups = args.head_v / kVTile;
     const uint64_t grid_x = static_cast<uint64_t>(args.num_requests) * args.num_v_heads * vgroups;
     if (grid_x == 0u) return hipErrorInvalidValue;
+    if (args.skip_state_store == 2u &&
+        (!args.compact_delta || !args.compact_k || !args.compact_a ||
+         args.actual_rows > args.commit_row_limit())) return hipErrorInvalidValue;
     const GdnRecurrenceArgs a = args;
     gdn_decode_impl::shelf_gdn_recurrence_decode_vec_verify_v32_t128<<<
         dim3(static_cast<uint32_t>(grid_x)), kThreads, 0, stream>>>(a);

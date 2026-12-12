@@ -825,6 +825,26 @@ int main() {
             }
         }
         check(mixed_plan.ok() && second_region, "mixed decode and prefill bind per-region dense rows");
+        mixed[1].execution_class = rt::ExecutionClass::SPEC_VERIFY;
+        ctx.num_prefill_requests = 0u;
+        ctx.num_verify_requests = 1u;
+        for (uint32_t rows : {3u, 64u, 65u}) {
+            ctx.actual_rows = rows;
+            mixed[1].row_count = rows - 1u;
+            shelf::execution::PhysicalPagedAttentionPlan verify{};
+            const auto status =
+                shelf::execution::resolve_paged_attention_physical(program, 1u, ctx, verify);
+            check(status.ok() && status.value() == shelf::execution::PhysicalResolveStatus::Applicable &&
+                      verify.physical_count != 0u && verify.kernels[0].common.rows == (rows <= 64u ? rows : 1u) &&
+                      verify.kernels[0].qsa_dense_counts == reinterpret_cast<uint64_t>(dense_counts.data()),
+                  "異なる系列長の QSA Verify は 64 行までまとめる");
+        }
+        ctx.actual_rows = 64u;
+        check(!shelf::execution::resolve_paged_attention_physical(program, 1u, ctx, phys_2m).ok(),
+              "QSA Verify の範囲外の行を拒否する");
+        ctx.actual_rows = kRows;
+        ctx.num_prefill_requests = 1u;
+        ctx.num_verify_requests = 0u;
         ctx.staged_requests = &req;
         ctx.staged_request_count = ctx.num_requests = 1u;
         ctx.spec.tree_anc_offsets = positions.data();

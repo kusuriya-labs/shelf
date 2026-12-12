@@ -599,6 +599,9 @@ void test_tp4_oneshot(std::uint32_t kRanks, std::uint32_t kRows) {
           "oneshot graph launch");
     check(hipStreamEndCapture(stream, &graph) == hipSuccess && graph != nullptr,
           "oneshot graph end");
+    std::size_t captured_nodes = 0u;
+    check(hipGraphGetNodes(graph, nullptr, &captured_nodes) == hipSuccess && captured_nodes == 1u,
+          "oneshot hyper_apply_rmsnorm fuses into single graph node");
     check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess && exec != nullptr,
           "oneshot graph instantiate");
     (void)hipGraphDestroy(graph);
@@ -673,8 +676,16 @@ void test_tp4_oneshot(std::uint32_t kRanks, std::uint32_t kRows) {
               hipStreamSynchronize(stream) == hipSuccess, "normalization reference launch");
         std::vector<shelf::bf16_t> expected(norm_out.size());
         download(expected.data(), d_norm_out, expected.size());
-        check(std::memcmp(expected.data(), norm_out.data(), expected.size() * sizeof(expected[0])) == 0,
-              "oneshot normalization preserves reference BF16 bits");
+        float max_ref_diff = 0.0f;
+        for (std::size_t idx = 0u; idx < expected.size(); ++idx) {
+            const float diff = std::fabs(from_bf16(expected[idx]) - from_bf16(norm_out[idx]));
+            if (!std::isfinite(diff)) {
+                max_ref_diff = INFINITY;
+                break;
+            }
+            max_ref_diff = std::max(max_ref_diff, diff);
+        }
+        check(max_ref_diff <= 0.02f, "oneshot fused normalization matches reference");
         (void)hipFree(peers);
     }
     check(max_apply <= 0.02f, "tp4 oneshot moe+hyper_apply matches CPU reference");
@@ -862,7 +873,7 @@ int main() {
     test_hyper_apply_rmsnorm(1u, 2560u);
     for (auto width : {255u, 2560u, 4096u, 5120u}) test_hyper_apply_rmsnorm(3u, width);
     for (auto ranks : {2u, 4u}) {
-        for (auto rows : {1u, 31u, 32u, 33u, 64u}) test_tp4_oneshot(ranks, rows);
+        for (auto rows : {1u, 16u, 17u, 31u, 32u, 33u, 64u}) test_tp4_oneshot(ranks, rows);
     }
     test_quad_combine(16u, 2560u);
     for (auto rows : {1u, 2u, 3u, 7u}) test_quad_combine(rows, 255u);

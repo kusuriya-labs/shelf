@@ -1706,18 +1706,49 @@ int main() {
                                d_out, lowrank, shelf::kernel::Int8W32GemmOutputDType::BF16,
                                rows, lowrank, width, nullptr, d_split, split_bytes) == hipSuccess;
                 if (ok && split_bytes != 0u) {
+                    const std::size_t legacy_group_bytes =
+                        static_cast<std::size_t>(rows) * lowrank * (width / 32u) * sizeof(int32_t);
+                    context.check(split_bytes < legacy_group_bytes,
+                                  "Split-K workspace reduces partial buffer below per-group int32");
                     ok = shelf::kernel::launch_linear_int8_w32_w8a8_prequant(
                              static_cast<const std::uint8_t*>(d_ac), width,
                              static_cast<const float*>(d_as), ng,
                              static_cast<const std::uint8_t*>(d_wc),
                              static_cast<const shelf::fp16_t*>(d_ws), d_ref_out, lowrank,
                              shelf::kernel::Int8W32GemmOutputDType::BF16, rows, lowrank, width,
-                             nullptr) == hipSuccess;
+                             nullptr, d_split, split_bytes - 1u) == hipSuccess;
                     std::vector<std::uint16_t> split(static_cast<std::size_t>(rows) * lowrank);
                     std::vector<std::uint16_t> serial(split.size());
                     ok = ok && hipMemcpy(split.data(), d_out, split.size() * sizeof(split[0]), hipMemcpyDeviceToHost) == hipSuccess;
                     ok = ok && hipMemcpy(serial.data(), d_ref_out, serial.size() * sizeof(serial[0]), hipMemcpyDeviceToHost) == hipSuccess;
-                    context.check(ok && split == serial, "Split-K preserves unsplit BF16 output bits");
+                    std::vector<std::int8_t> codes(static_cast<std::size_t>(rows) * width);
+                    std::vector<float> scales(static_cast<std::size_t>(rows) * ng);
+                    ok = ok && hipMemcpy(codes.data(), d_ac, codes.size(), hipMemcpyDeviceToHost) == hipSuccess;
+                    ok = ok && hipMemcpy(scales.data(), d_as, scales.size() * sizeof(float),
+                                         hipMemcpyDeviceToHost) == hipSuccess;
+                    double max_split_diff = 0.0;
+                    for (std::size_t idx = 0u; ok && idx < split.size(); ++idx) {
+                        const double a = bf16_to_f32(split[idx]);
+                        const double b = bf16_to_f32(serial[idx]);
+                        ok = std::isfinite(a) && std::isfinite(b);
+                        if (a == b) continue;
+                        max_split_diff = std::max(max_split_diff, std::fabs(a - b));
+                        const auto row = idx / lowrank;
+                        const auto col = idx % lowrank;
+                        double ref = 0.0;
+                        for (std::size_t g = 0; g < ng; ++g) {
+                            int dot = 0;
+                            for (std::size_t j = g * 32; j < (g + 1) * 32; ++j)
+                                dot += codes[row * width + j] *
+                                       static_cast<std::int8_t>(w_codes[col * width + j]);
+                            ref += static_cast<double>(dot) * scales[row * ng + g] *
+                                   shelf::fp16_to_f32(w_scales[col * ng + g]);
+                        }
+                        const double limit = std::fabs(ref) / 256.0 + 2e-5;
+                        ok = ok && std::fabs(a - ref) <= limit && std::fabs(b - ref) <= limit;
+                    }
+                    std::fprintf(stderr, "%s Split-K max_abs=%g\n", label, max_split_diff);
+                    context.check(ok, "Split-K と非分割結果が倍精度の参照値の丸め範囲に収まる");
                 }
                 ok = ok && shelf::kernel::launch_linear_int8_w32(
                                static_cast<const shelf::bf16_t*>(d_norm), width,
@@ -1775,6 +1806,7 @@ int main() {
         for (auto rows : {1u, 3u, 5u, 9u, 15u, 17u, 33u, 63u, 65u}) {
             run_rmsnorm_quant_down(rows, 512u, 65u, "rmsnorm quant down partial tiles");
         }
+        run_rmsnorm_quant_down(17u, 544u, 513u, "Split-K 端数タイル");
         run_rmsnorm_quant_down(16u, 2560u, 320u, "rmsnorm_quant_w8a8_down M=16 h=2560 r=320");
         run_rmsnorm_quant_down(32u, 2560u, 320u, "rmsnorm_quant_w8a8_down M=32 h=2560 r=320");
         run_rmsnorm_quant_down(64u, 2560u, 320u, "rmsnorm_quant_w8a8_down M=64 h=2560 r=320");
@@ -1990,11 +2022,11 @@ int main() {
                     args.raw_input = nullptr;
                     args.inject_weight = nullptr;
                     std::fill(h_norm.begin(), h_norm.end(), shelf::bf16_t{});
-                    h_norm[0].data = shelf::f32_to_bf16_rne(1.0f);
-                    h_norm[2].data = h_norm[3].data = shelf::f32_to_bf16_rne(0x1p26f);
+                    h_norm[0].data = shelf::f32_to_bf16_rne(4.0f);
+                    h_norm[1].data = shelf::f32_to_bf16_rne(4.0f);
                     std::fill(d_codes.begin(), d_codes.end(), 0u);
-                    d_codes[0] = d_codes[2] = 1u;
-                    d_codes[3] = 255u;
+                    d_codes[0] = 1u;
+                    d_codes[1] = 255u;
                     const auto unit_scale = shelf::f32_to_fp16(1.0f);
                     shelf::bf16_t first{};
                     ok = ok && hipMemcpy(d_norm, h_norm.data(), h_norm.size() * sizeof(first), hipMemcpyHostToDevice) == hipSuccess;
@@ -2003,7 +2035,7 @@ int main() {
                     ok = ok && shelf::kernel::launch_hyper_read_fused_int8_w32(args, strm) == hipSuccess;
                     ok = ok && hipStreamSynchronize(strm) == hipSuccess;
                     ok = ok && hipMemcpy(&first, d_act, sizeof(first), hipMemcpyDeviceToHost) == hipSuccess;
-                    context.check(ok && first.data == 0u, "hyper read accumulates signed terms in order");
+                    context.check(ok && first.data == 0u, "hyper read decodes signed int8 weights");
                 }
             } else {
                 context.check(false, label);
@@ -2027,8 +2059,10 @@ int main() {
         }
         run_hc_read_fused(15u, 96u, 576u, false, true, false, "hc_read_fused global activation");
         run_hc_read_fused(1u, 2560u, 320u, true, true, true, "hc_read_fused M=1 h=2560 r=320 rms+inj graph");
+        run_hc_read_fused(3u, 2560u, 320u, true, true, true, "hc_read_fused M=3 h=2560 r=320 wmma graph");
         run_hc_read_fused(4u, 2560u, 320u, true, true, false, "hc_read_fused M=4 h=2560 r=320 rms+inj");
         run_hc_read_fused(8u, 2560u, 320u, false, true, false, "hc_read_fused M=8 h=2560 r=320 inj");
+        run_hc_read_fused(12u, 2560u, 320u, true, true, true, "hc_read_fused M=12 h=2560 r=320 wmma graph");
         run_hc_read_fused(16u, 2560u, 320u, true, false, true, "hc_read_fused M=16 h=2560 r=320 mixer graph");
     }
 

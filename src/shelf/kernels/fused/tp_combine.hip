@@ -1393,21 +1393,6 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
     }
 }
 
-__global__ __launch_bounds__(256u) void tp_oneshot_rmsnorm_kernel(Tp4OneShotArgs args) {
-    if (args.aborted != nullptr) {
-        __shared__ uint32_t aborted;
-        if (threadIdx.x == 0u)
-            aborted = __hip_atomic_load(args.aborted, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-        __syncthreads();
-        if (aborted != 0u) return;
-    }
-    detail::rmsnorm_row_body<RmsNormDataType::BF16, RmsNormDataType::BF16,
-                             RmsNormDataType::BF16, RmsNormWeightLayout::PER_FEATURE,
-                             RmsNormWeightMode::ONE_PLUS>(
-        args.out, args.norm_weight, args.norm_out, blockIdx.x, blockIdx.y, args.hidden,
-        args.output_stride, args.norm_output_stride, args.eps);
-}
-
 }
 
 hipError_t launch_tp4_oneshot_ar_bf16(const Tp4OneShotArgs& args, hipStream_t stream) {
@@ -1442,17 +1427,8 @@ hipError_t launch_tp4_oneshot_ar_bf16(const Tp4OneShotArgs& args, hipStream_t st
                     <<<grid, threads, 0, stream>>>(args);
                 return hipGetLastError();
             case Tp4OneShotMode::HyperApplyRmsNorm:
-                if (kRanks == 2u || args.rows > 16u) {
-                    tp4_oneshot_ar_bf16_kernel<Tp4OneShotMode::HyperApply, kHasMoe, kRanks>
-                        <<<grid, threads, 0, stream>>>(args);
-                    const hipError_t err = hipGetLastError();
-                    if (err != hipSuccess) return err;
-                    tp_oneshot_rmsnorm_kernel<<<dim3(args.rows, 4u),
-                        detail::rmsnorm_block_size(args.hidden), 0, stream>>>(args);
-                } else {
-                    tp4_oneshot_ar_bf16_kernel<Tp4OneShotMode::HyperApplyRmsNorm, kHasMoe, kRanks>
-                        <<<grid, threads, 0, stream>>>(args);
-                }
+                tp4_oneshot_ar_bf16_kernel<Tp4OneShotMode::HyperApplyRmsNorm, kHasMoe, kRanks>
+                    <<<grid, threads, 0, stream>>>(args);
                 return hipGetLastError();
         }
         return hipErrorInvalidValue;

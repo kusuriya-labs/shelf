@@ -3988,6 +3988,10 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
     context.max_rows = spec_rows;
     context.max_requests = max_requests;
     context.num_drafts = options.num_drafts;
+    const char* spec_write = std::getenv("SHELF_GDN_COMMIT_SPEC_WRITE");
+    context.gdn_spec_write = input.async_verify == AsyncVerifyProfile::FlashNext &&
+        extra_ranks != nullptr && extra_ranks->size() == 3u &&
+        (spec_write == nullptr || spec_write[0] != '0');
 
     MtpDrafterConfig per_request = options;
     per_request.allocate_spec_buffers = false;
@@ -5761,7 +5765,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
             view.gdn_compact = make_gdn_compact_view(
                 rank.compact_delta, rank.compact_k, rank.compact_a,
                 rank.compact_delta_layer_stride, rank.compact_k_layer_stride,
-                rank.compact_a_layer_stride, 1u);
+                rank.compact_a_layer_stride, context.gdn_spec_write ? 2u : 1u);
             view.qsa_history = rank.spec_state.qsa;
             view.ple_history = rank.spec_state.ple;
             options[r] = make_verify_options(view, true);
@@ -5825,6 +5829,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
         chunk_drafts.assign(cn, 0u);
         kernel::GdnCommitBatch commits{};
         commits.count = static_cast<uint32_t>(cn);
+        commits.anchor_write = context.gdn_spec_write;
         for (std::size_t c = 0u; c < cn; ++c) {
             const std::size_t i = chunk[c];
             const MtpSpecBatchSlot& slot = slots[i];
@@ -6419,7 +6424,9 @@ uint32_t mtp_adaptive_drafts(
     uint32_t default_ar_min = wide_verify ? 25u : 7u;
     if (!wide_verify && multi_rank_async) {
         if (async_verify == AsyncVerifyProfile::FlashNext && world_size >= 4u) {
-            default_ar_min = 4u;
+            const bool fast_verify =
+                world_size == 4u && (configured_drafts == 2u || configured_drafts == 3u);
+            default_ar_min = fast_verify ? 17u : 4u;
         } else if (async_verify != AsyncVerifyProfile::Standard) {
             default_ar_min = configured_drafts >= 2u ? 17u : 9u;
         } else if (world_size >= 4u) {

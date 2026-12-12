@@ -16,12 +16,23 @@ hipError_t launch_linear_int8_w32(
     void* output, uint32_t output_row_stride, Int8W32GemmOutputDType output_dtype,
     uint32_t rows, uint32_t out_features, uint32_t k, hipStream_t stream, bool prefill_w8a8 = false);
 
-inline constexpr std::size_t int8_w32_splitk_workspace_bytes(
+inline constexpr uint32_t int8_w32_splitk_splits(
     uint32_t rows, uint32_t cols, uint32_t k) noexcept {
     if (rows == 0u || rows > 64u || cols == 0u || cols > 1024u || k < 2048u || k % 64u != 0u)
-        return 0u;
-    if (((rows + 15u) / 16u) * ((cols + 31u) / 32u) > 64u) return 0u;
-    return static_cast<std::size_t>(rows) * cols * (k / 32u) * sizeof(int32_t);
+        return 1u;
+    const uint32_t base_blocks = ((rows + 15u) / 16u) * ((cols + 31u) / 32u);
+    if (base_blocks > 64u) return 1u;
+    uint32_t splits = base_blocks <= 16u ? 8u : 4u;
+    const uint32_t k_tiles = k / 64u;
+    while (splits > 1u && k_tiles < splits * 2u) splits >>= 1u;
+    return splits;
+}
+
+inline constexpr std::size_t int8_w32_splitk_workspace_bytes(
+    uint32_t rows, uint32_t cols, uint32_t k) noexcept {
+    const uint32_t splits = int8_w32_splitk_splits(rows, cols, k);
+    if (splits <= 1u) return 0u;
+    return static_cast<std::size_t>(splits) * rows * cols * sizeof(float);
 }
 
 hipError_t launch_linear_int8_w32_w8a8_prequant(

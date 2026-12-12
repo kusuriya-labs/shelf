@@ -1817,8 +1817,11 @@ Status execute_program_tp_ranges(
     }
     const uint64_t tp_gen = barrier != nullptr ? barrier->graph_buffer_generation() : 0u;
     const uint64_t ep_gen = ep_barrier != nullptr ? ep_barrier->graph_buffer_generation() : 0u;
-    if (ctx.tp_segment_graphs != nullptr && begin_dispatch == 0u)
+    if (ctx.tp_segment_graphs != nullptr && begin_dispatch == 0u) {
         tp_graph_note_run(*ctx.tp_segment_graphs, program, ctx, schedule, tp_gen, ep_gen, rank, ep_rank);
+        if (ctx.tp_segment_graphs->run_key.dispatch_signature == UINT32_MAX)
+            ctx.tp_graph_policy = TpGraphPolicy::Disabled;
+    }
 #ifdef SHELF_HIP_GRAPH
     if (begin_dispatch == 0u) {
         bool continuous_ran = false;

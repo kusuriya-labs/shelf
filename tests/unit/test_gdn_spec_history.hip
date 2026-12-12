@@ -787,6 +787,226 @@ int main() {
         }
     }
 
+    {
+        constexpr uint32_t kSpecReqs = 5u;
+        constexpr uint32_t kRowsPerReq = 4u;
+        constexpr uint32_t kSpecTotalRows = kSpecReqs * kRowsPerReq;
+        constexpr uint32_t kSpecLayers = 2u;
+        constexpr uint32_t kSpecVHeads = 4u;
+        constexpr uint32_t kSpecKHeads = 2u;
+        const GdnStatePoolLayout slayout =
+            GdnStatePoolLayout::make(kSpecLayers, conv_dim, 3u, kSpecVHeads, kHeadK, kHeadV);
+        auto spool_ref_res = GdnStatePool::create(arena, kSpecReqs, slayout);
+        auto spool_spec_res = GdnStatePool::create(arena, kSpecReqs, slayout);
+        check(spool_ref_res.ok() && spool_spec_res.ok(), "spec write-through pools create");
+        if (spool_ref_res.ok() && spool_spec_res.ok()) {
+            GdnStatePool spool_ref = spool_ref_res.release();
+            GdnStatePool spool_spec = spool_spec_res.release();
+            for (uint32_t s = 0u; s < kSpecReqs; ++s) {
+                check(spool_ref.initialize(s, stream).ok() && spool_spec.initialize(s, stream).ok(),
+                      "spec write-through pool init");
+            }
+            const GdnStatePoolDeviceView rv = spool_ref.device_view();
+            const GdnStatePoolDeviceView sv = spool_spec.device_view();
+            const std::size_t rec_total = static_cast<std::size_t>(kSpecReqs) * rv.recurrent_slot_stride;
+            std::vector<StateScalar> init_rec(rec_total);
+            uint32_t sseed = 0x283a71u;
+            for (StateScalar& x : init_rec) x = randf(sseed) * 0.25f;
+            check(hipMemcpy(rv.recurrent_base, init_rec.data(), rec_total * sizeof(StateScalar),
+                            hipMemcpyHostToDevice) == hipSuccess &&
+                  hipMemcpy(sv.recurrent_base, init_rec.data(), rec_total * sizeof(StateScalar),
+                            hipMemcpyHostToDevice) == hipSuccess,
+                  "spec write-through init upload");
+
+            const std::size_t q_stride = kSpecKHeads * kHeadK;
+            const std::size_t v_stride = kSpecVHeads * kHeadV;
+            const std::size_t delta_lstride = static_cast<std::size_t>(kSpecTotalRows) * v_stride;
+            const std::size_t k_lstride = static_cast<std::size_t>(kSpecTotalRows) * kSpecVHeads * kHeadK;
+            const std::size_t a_lstride = static_cast<std::size_t>(kSpecTotalRows) * kSpecVHeads;
+            shelf::gpu::Tensor d_q, d_k, d_v, d_a, d_b, d_dt, d_alog, d_out;
+            shelf::gpu::Tensor d_cdelta_ref, d_ck_ref, d_ca_ref;
+            shelf::gpu::Tensor d_cdelta_spec, d_ck_spec, d_ca_spec, d_reqs;
+            check(alloc_f32(arena, {kSpecTotalRows * q_stride}, d_q) &&
+                  alloc_f32(arena, {kSpecTotalRows * q_stride}, d_k) &&
+                  alloc_u8(arena, kSpecTotalRows * v_stride * sizeof(bf16_t), d_v) &&
+                  alloc_u8(arena, kSpecTotalRows * kSpecVHeads * sizeof(bf16_t), d_a) &&
+                  alloc_u8(arena, kSpecTotalRows * kSpecVHeads * sizeof(bf16_t), d_b) &&
+                  alloc_u8(arena, kSpecVHeads * sizeof(bf16_t), d_dt) &&
+                  alloc_u8(arena, kSpecVHeads * sizeof(bf16_t), d_alog) &&
+                  alloc_f32(arena, {kSpecTotalRows * v_stride}, d_out) &&
+                  alloc_f32(arena, {kSpecLayers * delta_lstride}, d_cdelta_ref) &&
+                  alloc_f32(arena, {kSpecLayers * k_lstride}, d_ck_ref) &&
+                  alloc_f32(arena, {kSpecLayers * a_lstride}, d_ca_ref) &&
+                  alloc_f32(arena, {kSpecLayers * delta_lstride}, d_cdelta_spec) &&
+                  alloc_f32(arena, {kSpecLayers * k_lstride}, d_ck_spec) &&
+                  alloc_f32(arena, {kSpecLayers * a_lstride}, d_ca_spec) &&
+                  alloc_u8(arena, kSpecReqs * sizeof(::shelf::runtime::DeviceRequestDescriptor), d_reqs),
+                  "spec write-through tensors alloc");
+
+            std::vector<float> h_q(kSpecTotalRows * q_stride), h_k(kSpecTotalRows * q_stride);
+            std::vector<bf16_t> h_v(kSpecTotalRows * v_stride);
+            std::vector<bf16_t> h_a(kSpecTotalRows * kSpecVHeads), h_b(kSpecTotalRows * kSpecVHeads);
+            std::vector<bf16_t> h_dt(kSpecVHeads), h_alog(kSpecVHeads);
+            for (float& x : h_q) x = randf(sseed) * 0.12f;
+            for (float& x : h_k) x = randf(sseed) * 0.12f;
+            for (bf16_t& x : h_v) x = randb(sseed);
+            for (bf16_t& x : h_b) x = randb(sseed);
+            for (uint32_t vh = 0u; vh < kSpecVHeads; ++vh) {
+                h_dt[vh] = bf16_t{shelf::f32_to_bf16_rne(vh == 1u ? 3.5f : -2.0f)};
+                h_alog[vh] = bf16_t{shelf::f32_to_bf16_rne(vh == 1u ? 0.5f : -1.5f)};
+            }
+            for (uint32_t row = 0u; row < kSpecTotalRows; ++row) {
+                for (uint32_t vh = 0u; vh < kSpecVHeads; ++vh) {
+                    h_a[row * kSpecVHeads + vh] =
+                        bf16_t{shelf::f32_to_bf16_rne(vh == 1u ? 2.0f : -1.0f)};
+                }
+            }
+            h_a[(kSpecTotalRows - kRowsPerReq) * kSpecVHeads] =
+                bf16_t{shelf::f32_to_bf16_rne(128.f)};
+            std::vector<::shelf::runtime::DeviceRequestDescriptor> h_reqs(kSpecReqs);
+            for (uint32_t r = 0u; r < kSpecReqs; ++r) {
+                h_reqs[r].request_handle.slot = r;
+                h_reqs[r].request_handle.generation = 1u;
+                h_reqs[r].row_begin = r * kRowsPerReq;
+                h_reqs[r].row_count = kRowsPerReq;
+            }
+            check(hipMemcpy(d_q.data<float>(), h_q.data(), h_q.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+                  hipMemcpy(d_k.data<float>(), h_k.data(), h_k.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+                  hipMemcpy(d_v.data<uint8_t>(), h_v.data(), h_v.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess &&
+                  hipMemcpy(d_a.data<uint8_t>(), h_a.data(), h_a.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess &&
+                  hipMemcpy(d_b.data<uint8_t>(), h_b.data(), h_b.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess &&
+                  hipMemcpy(d_dt.data<uint8_t>(), h_dt.data(), h_dt.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess &&
+                  hipMemcpy(d_alog.data<uint8_t>(), h_alog.data(), h_alog.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess &&
+                  hipMemcpy(d_reqs.data<uint8_t>(), h_reqs.data(),
+                            h_reqs.size() * sizeof(::shelf::runtime::DeviceRequestDescriptor),
+                            hipMemcpyHostToDevice) == hipSuccess,
+                  "spec write-through inputs upload");
+
+            auto run_verify_layers = [&](const GdnStatePoolDeviceView& pv, float* cd, float* ck,
+                                         float* ca, uint32_t skip_mode) {
+                for (uint32_t li = 0u; li < kSpecLayers; ++li) {
+                    shelf::kernel::GdnRecurrenceArgs args{};
+                    args.q = d_q.data<float>();
+                    args.k = d_k.data<float>();
+                    args.v = reinterpret_cast<const bf16_t*>(d_v.data<uint8_t>());
+                    args.a = reinterpret_cast<const bf16_t*>(d_a.data<uint8_t>());
+                    args.b = reinterpret_cast<const bf16_t*>(d_b.data<uint8_t>());
+                    args.dt_bias = reinterpret_cast<const bf16_t*>(d_dt.data<uint8_t>());
+                    args.a_log = reinterpret_cast<const bf16_t*>(d_alog.data<uint8_t>());
+                    args.recurrent_state = pv.recurrent_base;
+                    args.output = d_out.data<float>();
+                    args.requests = reinterpret_cast<const ::shelf::runtime::DeviceRequestDescriptor*>(
+                        d_reqs.data<uint8_t>());
+                    args.num_requests = kSpecReqs;
+                    args.actual_rows = kSpecTotalRows;
+                    args.max_request_rows = kRowsPerReq;
+                    args.q_row_stride = static_cast<uint32_t>(q_stride);
+                    args.k_row_stride = static_cast<uint32_t>(q_stride);
+                    args.v_row_stride = static_cast<uint32_t>(v_stride);
+                    args.a_row_stride = kSpecVHeads;
+                    args.b_row_stride = kSpecVHeads;
+                    args.output_row_stride = static_cast<uint32_t>(v_stride);
+                    args.state_index = li;
+                    args.max_sequences = kSpecReqs;
+                    args.num_gdn_states = kSpecLayers;
+                    args.key_heads = kSpecKHeads;
+                    args.num_v_heads = kSpecVHeads;
+                    args.head_k = kHeadK;
+                    args.head_v = kHeadV;
+                    args.recurrent_slot_stride = pv.recurrent_slot_stride;
+                    args.recurrent_layer_stride = pv.recurrent_layer_stride;
+                    args.compact_delta = cd;
+                    args.compact_k = ck;
+                    args.compact_a = ca;
+                    args.compact_delta_layer_stride = delta_lstride;
+                    args.compact_k_layer_stride = k_lstride;
+                    args.compact_a_layer_stride = a_lstride;
+                    args.skip_state_store = skip_mode;
+                    if (skip_mode == 2u) {
+                        auto short_log = args;
+                        --short_log.compact_a_layer_stride;
+                        check(shelf::kernel::launch_gdn_recurrence_f32_decode_vec_verify(short_log, stream) ==
+                                  hipErrorInvalidValue, "投機書き戻し用のログ容量不足を拒否する");
+                    }
+                    check(shelf::kernel::launch_gdn_recurrence_f32_decode_vec_verify(args, stream) ==
+                              hipSuccess,
+                          "spec write-through verify launch");
+                }
+            };
+            run_verify_layers(rv, d_cdelta_ref.data<float>(), d_ck_ref.data<float>(),
+                              d_ca_ref.data<float>(), 1u);
+            run_verify_layers(sv, d_cdelta_spec.data<float>(), d_ck_spec.data<float>(),
+                              d_ca_spec.data<float>(), 2u);
+
+            const uint32_t committed_rows[kSpecReqs] = {4u, 3u, 2u, 1u, 1u};
+            std::vector<float> markers(kSpecLayers * a_lstride);
+            check(hipMemcpy(markers.data(), d_ca_spec.data<float>(), markers.size() * sizeof(float),
+                            hipMemcpyDeviceToHost) == hipSuccess && markers[0] < 0.f &&
+                      markers[1] >= 0.f && markers[(kSpecTotalRows - kRowsPerReq) * kSpecVHeads] == 0.f,
+                  "減衰係数に応じてヘッドごとに投機書き戻しを選択する");
+            shelf::kernel::GdnCommitBatch ref_commits{};
+            shelf::kernel::GdnCommitBatch spec_commits{};
+            ref_commits.count = kSpecReqs;
+            spec_commits.count = kSpecReqs;
+            spec_commits.anchor_write = true;
+            for (uint32_t r = 0u; r < kSpecReqs; ++r) {
+                ref_commits.entries[r] = {r, r * kRowsPerReq, committed_rows[r]};
+                spec_commits.entries[r] = {r, r * kRowsPerReq, committed_rows[r]};
+            }
+            ::shelf::runtime::GdnCompactLogDeviceView ref_log{};
+            ref_log.delta = d_cdelta_ref.data<float>();
+            ref_log.k = d_ck_ref.data<float>();
+            ref_log.a = d_ca_ref.data<float>();
+            ref_log.delta_layer_stride = delta_lstride;
+            ref_log.k_layer_stride = k_lstride;
+            ref_log.a_layer_stride = a_lstride;
+            ::shelf::runtime::GdnCompactLogDeviceView spec_log{};
+            spec_log.delta = d_cdelta_spec.data<float>();
+            spec_log.k = d_ck_spec.data<float>();
+            spec_log.a = d_ca_spec.data<float>();
+            spec_log.delta_layer_stride = delta_lstride;
+            spec_log.k_layer_stride = k_lstride;
+            spec_log.a_layer_stride = a_lstride;
+
+            auto invalid = spec_commits;
+            invalid.entries[0].row_count = 0u;
+            check(!::shelf::runtime::commit_gdn_compact_log_batch(
+                      spool_spec, spec_log, invalid, kSpecKHeads, stream, true).ok(),
+                  "先頭行を書き込んだ要求の確定行数 0 を拒否する");
+            check(!::shelf::runtime::commit_gdn_compact_log_batch(
+                      spool_spec, spec_log, spec_commits, kSpecKHeads, stream, false).ok(),
+                  "先頭行の書き込みと非厳密な再生の組み合わせを拒否する");
+            check(::shelf::runtime::commit_gdn_compact_log_batch(
+                      spool_ref, ref_log, ref_commits, kSpecKHeads, stream, true)
+                      .ok(),
+                  "spec write-through reference commit");
+            check(::shelf::runtime::commit_gdn_compact_log_batch(
+                      spool_spec, spec_log, spec_commits, kSpecKHeads, stream, true)
+                      .ok(),
+                  "先頭行の書き込み後に受理分だけ再生する");
+            check(hipStreamSynchronize(stream) == hipSuccess, "spec write-through sync");
+
+            std::vector<StateScalar> got_ref(rec_total), got_spec(rec_total);
+            check(hipMemcpy(got_ref.data(), rv.recurrent_base, rec_total * sizeof(StateScalar),
+                            hipMemcpyDeviceToHost) == hipSuccess &&
+                  hipMemcpy(got_spec.data(), sv.recurrent_base, rec_total * sizeof(StateScalar),
+                            hipMemcpyDeviceToHost) == hipSuccess,
+                  "spec write-through readback");
+            double max_diff = 0.0;
+            for (std::size_t i = 0u; i < rec_total; ++i) {
+                if (!std::isfinite(got_spec[i]) || !std::isfinite(got_ref[i])) {
+                    max_diff = INFINITY;
+                    break;
+                }
+                max_diff = std::max(max_diff, std::fabs(static_cast<double>(got_ref[i]) -
+                                                        static_cast<double>(got_spec[i])));
+            }
+            check(max_diff == 0.0 &&
+                      same_bytes(got_ref.data(), got_spec.data(), rec_total * sizeof(StateScalar)),
+                  "全受理・部分受理・受理なしの全スロットが前方再生とビット一致する");
+        }
+    }
+
     check(shutdown_gdn_spec_history(history).ok(), "history shutdown");
     shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
     check(arena.shutdown().ok(), "arena shutdown");

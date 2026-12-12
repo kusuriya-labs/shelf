@@ -1696,6 +1696,426 @@ __global__ __launch_bounds__(kHcReadFusedThreads, 2) void hyper_read_fused_int8_
     }
 }
 
+#if defined(__gfx1200__) || defined(__gfx1201__)
+__device__ __forceinline__ short8_t hc_unpack_i8x8_to_short8(uint2 wv) {
+    uint32_t wb[4];
+    hc_unpack_i8x8_to_bf16x2(wv, wb);
+    return __builtin_bit_cast(short8_t, make_uint4(wb[0], wb[1], wb[2], wb[3]));
+}
+#endif
+
+__global__ __launch_bounds__(kHcReadFusedThreads, 2) void hyper_read_fused_int8_w32_wmma_kernel(
+    HyperReadFusedArgs args) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr uint32_t kP1APitch = 264u;
+    constexpr uint32_t kP1WPitch = 272u;
+    constexpr uint32_t kP2WPitch = 72u;
+    constexpr uint32_t kP2ActTilePitch = 72u;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t bid = blockIdx.x;
+    const uint32_t grid_blocks = gridDim.x;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t lane16 = lane & 15u;
+    const uint32_t khalf = lane >> 4u;
+    const uint32_t width = 4u * args.hidden;
+    const uint32_t rows = args.rows;
+
+    __shared__ uint32_t ticket;
+    __shared__ float s_wave_sums[8];
+    union alignas(16) HcWmmaSmem {
+        struct {
+            uint16_t sA[16u * kP1APitch];
+            uint8_t sW[16u * kP1WPitch];
+            float sS[16u * 8u];
+        } p1;
+        struct {
+            float red[8u * 16u * 16u];
+            float inj_red[8u * 8u];
+        } p1_red;
+        struct {
+            uint16_t sAct[kHcReadFusedActSmemElems];
+            union {
+                struct {
+                    uint8_t sW[64u * kP2WPitch];
+                    float sS[64u * 2u];
+                } gemm;
+                float red[4u * 16u * 16u];
+            } u;
+        } p2;
+    };
+    static_assert(sizeof(HcWmmaSmem) <= 32u * 1024u);
+    __shared__ HcWmmaSmem smem;
+
+    if (args.raw_input != nullptr) {
+        const uint32_t total_groups = rows * 4u;
+        hc_run_phase(total_groups, &args.work->norm_next, &args.work->norm_done, ticket, [&](uint32_t work) {
+            const uint32_t row = work >> 2u;
+            const uint32_t h = work & 3u;
+            const uint32_t g0 = h * args.hidden;
+            const detail::bf16* in_ptr =
+                reinterpret_cast<const detail::bf16*>(args.raw_input) +
+                static_cast<size_t>(row) * args.raw_stride + g0;
+            detail::bf16* norm_ptr =
+                reinterpret_cast<detail::bf16*>(args.normed) +
+                static_cast<size_t>(row) * args.normed_stride + g0;
+            const detail::bf16* weight_ptr =
+                reinterpret_cast<const detail::bf16*>(args.norm_weight) + g0;
+
+            detail::RmsF32x4 c0{};
+            detail::RmsF32x4 c1{};
+            detail::RmsF32x4 c2{};
+            detail::RmsF32x4 c3{};
+            float sum0 = 0.0f;
+            float sum1 = 0.0f;
+            uint32_t chunk = 0u;
+            for (size_t base = tid * 4u; base < args.hidden;
+                 base += kHcReadFusedThreads * 4u, ++chunk) {
+                const detail::RmsF32x4 x = detail::rms_load_bf16_x4(in_ptr + base);
+                if (chunk == 0u) c0 = x;
+                else if (chunk == 1u) c1 = x;
+                else if (chunk == 2u) c2 = x;
+                else if (chunk == 3u) c3 = x;
+                detail::rms_accumulate_squares(x, sum0, sum1);
+            }
+            const float inv = detail::rms_block_inverse_safe(
+                sum0 + sum1, s_wave_sums, args.hidden, args.eps,
+                [&](size_t base, uint32_t) -> detail::RmsF32x4 {
+                    return detail::rms_load_bf16_x4(in_ptr + base);
+                });
+            chunk = 0u;
+            for (size_t base = tid * 4u; base < args.hidden;
+                 base += kHcReadFusedThreads * 4u, ++chunk) {
+                detail::RmsF32x4 x;
+                if (chunk == 0u) x = c0;
+                else if (chunk == 1u) x = c1;
+                else if (chunk == 2u) x = c2;
+                else if (chunk == 3u) x = c3;
+                else x = detail::rms_load_bf16_x4(in_ptr + base);
+                const detail::RmsF32x4 w = detail::rms_load_bf16_x4(weight_ptr + base);
+                detail::RmsF32x4 outv;
+                outv.x0 = (x.x0 * inv) * (1.0f + w.x0);
+                outv.x1 = (x.x1 * inv) * (1.0f + w.x1);
+                outv.x2 = (x.x2 * inv) * (1.0f + w.x2);
+                outv.x3 = (x.x3 * inv) * (1.0f + w.x3);
+                detail::rms_store_bf16_x4(norm_ptr + base, outv);
+            }
+        });
+    }
+
+    const uint32_t n_tiles = args.lowrank >> 4u;
+    const uint32_t inj_tasks = args.inject_weight != nullptr ? 4u : 0u;
+    const uint32_t p1_tasks = n_tiles + inj_tasks;
+    hc_run_phase(p1_tasks, &args.work->projection_next, &args.work->projection_done, ticket, [&](uint32_t task) {
+        const shelf::bf16_t* normed_base = static_cast<const shelf::bf16_t*>(args.normed);
+        if (task < n_tiles) {
+            const uint32_t n0 = task << 4u;
+            const uint8_t* down_codes = static_cast<const uint8_t*>(args.down_codes);
+            const uint16_t* down_scales_u16 = static_cast<const uint16_t*>(args.down_scales);
+            shelf::bf16_t* down_act_base = static_cast<shelf::bf16_t*>(args.down_act);
+            const uint32_t k_groups = width >> 5u;
+
+            const uint32_t ar = tid >> 5u;
+            const uint32_t ak = (tid & 31u) << 3u;
+            const uint32_t wr = tid >> 4u;
+            const uint32_t wk = (tid & 15u) << 4u;
+            const uint32_t sr = tid >> 3u;
+            const uint32_t sg = tid & 7u;
+
+            uint4 pa0 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 pa1 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 pw = make_uint4(0u, 0u, 0u, 0u);
+            uint16_t ps = 0u;
+
+            auto fetch = [&](uint32_t k0) {
+                const uint32_t ka = k0 + ak;
+                const bool ka_ok = ka < width;
+                pa0 = (ka_ok && ar < rows)
+                          ? *reinterpret_cast<const uint4*>(
+                                normed_base + static_cast<uint64_t>(ar) * args.normed_stride + ka)
+                          : make_uint4(0u, 0u, 0u, 0u);
+                pa1 = (ka_ok && (ar + 8u) < rows)
+                          ? *reinterpret_cast<const uint4*>(
+                                normed_base + static_cast<uint64_t>(ar + 8u) * args.normed_stride + ka)
+                          : make_uint4(0u, 0u, 0u, 0u);
+                const uint32_t kw = k0 + wk;
+                pw = (kw < width)
+                         ? *reinterpret_cast<const uint4*>(
+                               down_codes + static_cast<uint64_t>(n0 + wr) * width + kw)
+                         : make_uint4(0u, 0u, 0u, 0u);
+                if (tid < 128u) {
+                    const uint32_t gg = (k0 >> 5u) + sg;
+                    ps = (gg < k_groups)
+                             ? down_scales_u16[static_cast<uint64_t>(n0 + sr) * k_groups + gg]
+                             : 0u;
+                }
+            };
+
+            float8_t acc = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            fetch(0u);
+            for (uint32_t k0 = 0u; k0 < width; k0 += 256u) {
+                if (k0 > 0u) __syncthreads();
+                *reinterpret_cast<uint4*>(smem.p1.sA + ar * kP1APitch + ak) = pa0;
+                *reinterpret_cast<uint4*>(smem.p1.sA + (ar + 8u) * kP1APitch + ak) = pa1;
+                *reinterpret_cast<uint4*>(smem.p1.sW + wr * kP1WPitch + wk) = pw;
+                if (tid < 128u) {
+                    smem.p1.sS[sr * 8u + sg] = __half2float(__ushort_as_half(ps));
+                }
+                __syncthreads();
+                if (k0 + 256u < width) fetch(k0 + 256u);
+
+                if (k0 + (wave << 5u) < width) {
+                    const uint32_t k_sub0 = (wave << 5u) + (khalf << 3u);
+                    const uint32_t k_sub1 = k_sub0 + 16u;
+                    const short8_t af0 = __builtin_bit_cast(
+                        short8_t, *reinterpret_cast<const uint4*>(smem.p1.sA + lane16 * kP1APitch + k_sub0));
+                    const short8_t af1 = __builtin_bit_cast(
+                        short8_t, *reinterpret_cast<const uint4*>(smem.p1.sA + lane16 * kP1APitch + k_sub1));
+                    const short8_t bf0 = hc_unpack_i8x8_to_short8(
+                        *reinterpret_cast<const uint2*>(smem.p1.sW + lane16 * kP1WPitch + k_sub0));
+                    const short8_t bf1 = hc_unpack_i8x8_to_short8(
+                        *reinterpret_cast<const uint2*>(smem.p1.sW + lane16 * kP1WPitch + k_sub1));
+                    float8_t step = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                    step = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af0, bf0, step);
+                    step = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af1, bf1, step);
+                    const float ws = smem.p1.sS[lane16 * 8u + wave];
+#pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) {
+                        acc[e] = __fmaf_rn(step[e], ws, acc[e]);
+                    }
+                }
+            }
+            __syncthreads();
+            const uint32_t e0 = khalf << 3u;
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                smem.p1_red.red[(wave * 16u + e0 + e) * 16u + lane16] = acc[e];
+            }
+            __syncthreads();
+            const uint32_t r = tid >> 4u;
+            const uint32_t c = tid & 15u;
+            if (r < rows) {
+                float sum = 0.0f;
+#pragma unroll
+                for (uint32_t w = 0u; w < 8u; ++w) {
+                    sum += smem.p1_red.red[(w * 16u + r) * 16u + c];
+                }
+                const float d = bf16_round_f32(sum);
+                const float xs = d * args.silu_scale;
+                const float act = __fdividef(xs, 1.0f + __expf(-xs));
+                down_act_base[static_cast<uint64_t>(r) * args.down_act_stride + n0 + c] = bf16_store(act);
+            }
+            __syncthreads();
+        } else {
+            const uint32_t inj_row = task - n_tiles;
+            const shelf::bf16_t* inj_w =
+                static_cast<const shelf::bf16_t*>(args.inject_weight) +
+                static_cast<uint64_t>(inj_row) * width;
+            shelf::bf16_t* inj_out = static_cast<shelf::bf16_t*>(args.injection);
+            const uint32_t chunks8 = width >> 3u;
+#pragma clang loop unroll(disable)
+            for (uint32_t first = 0u; first < rows; first += 8u) {
+                const uint32_t tile_rows = min(8u, rows - first);
+                float acc[8];
+#pragma unroll
+                for (uint32_t r = 0u; r < 8u; ++r) acc[r] = 0.0f;
+                for (uint32_t c = tid; c < chunks8; c += kHcReadFusedThreads) {
+                    const uint32_t k_off = c << 3u;
+                    const uint4 wv = *reinterpret_cast<const uint4*>(inj_w + k_off);
+                    const uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+                    for (uint32_t r = 0u; r < 8u; ++r) {
+                        if (r < tile_rows) {
+                            const uint4 xv = *reinterpret_cast<const uint4*>(
+                                normed_base + static_cast<uint64_t>(first + r) * args.normed_stride + k_off);
+                            const uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+                            for (uint32_t p = 0u; p < 4u; ++p) {
+                                acc[r] = __fmaf_rn(
+                                    __uint_as_float((ww[p] & 0xFFFFu) << 16u),
+                                    __uint_as_float((xw[p] & 0xFFFFu) << 16u), acc[r]);
+                                acc[r] = __fmaf_rn(
+                                    __uint_as_float(ww[p] & 0xFFFF0000u),
+                                    __uint_as_float(xw[p] & 0xFFFF0000u), acc[r]);
+                            }
+                        }
+                    }
+                }
+#pragma unroll
+                for (uint32_t r = 0u; r < 8u; ++r) {
+                    if (r < tile_rows) {
+                        const float ws = hc_warp_sum(acc[r]);
+                        if (lane == 0u) smem.p1_red.inj_red[wave * 8u + r] = ws;
+                    }
+                }
+                __syncthreads();
+                if (tid < tile_rows) {
+                    float sum = 0.0f;
+#pragma unroll
+                    for (uint32_t w = 0u; w < 8u; ++w) sum += smem.p1_red.inj_red[w * 8u + tid];
+                    const float d = bf16_round_f32(sum);
+                    const float x = d * args.inject_inv_hc;
+                    inj_out[static_cast<uint64_t>(first + tid) * args.injection_stride + inj_row] =
+                        bf16_store(__fdividef(args.inject_scale, 1.0f + __expf(-x)));
+                }
+                __syncthreads();
+            }
+        }
+    });
+
+    {
+        const shelf::bf16_t* down_act_base = static_cast<const shelf::bf16_t*>(args.down_act);
+        const uint8_t* up_codes = static_cast<const uint8_t*>(args.up_codes);
+        const uint16_t* up_scales_u16 = static_cast<const uint16_t*>(args.up_scales);
+        const shelf::bf16_t* normed_base = static_cast<const shelf::bf16_t*>(args.normed);
+        shelf::bf16_t* out_base = static_cast<shelf::bf16_t*>(args.output);
+
+        const uint32_t act_pitch = args.lowrank + 8u;
+        const bool act_in_smem = act_pitch <= kHcReadFusedActSmemElems / 16u;
+        if (act_in_smem) {
+            const uint32_t chunks8_row = args.lowrank >> 3u;
+            const uint32_t total_chunks8 = 16u * chunks8_row;
+            for (uint32_t idx = tid; idx < total_chunks8; idx += kHcReadFusedThreads) {
+                const uint32_t r = idx / chunks8_row;
+                const uint32_t c8 = (idx - r * chunks8_row) << 3u;
+                *reinterpret_cast<uint4*>(smem.p2.sAct + r * act_pitch + c8) =
+                    (r < rows)
+                        ? *reinterpret_cast<const uint4*>(
+                              down_act_base + static_cast<uint64_t>(r) * args.down_act_stride + c8)
+                        : make_uint4(0u, 0u, 0u, 0u);
+            }
+            __syncthreads();
+        }
+
+        const uint32_t ch_tiles = args.hidden >> 4u;
+        const uint32_t up_groups = args.lowrank >> 5u;
+        const uint32_t hc_wave = wave & 3u;
+        const uint32_t kh_wave = wave >> 2u;
+        const uint32_t wr = tid >> 2u;
+        const uint32_t wk = (tid & 3u) << 4u;
+        const uint32_t sr = tid >> 1u;
+        const uint32_t sg = tid & 1u;
+        const uint32_t ar = tid >> 3u;
+        const uint32_t ak = (tid & 7u) << 3u;
+        const uint32_t a_pitch = act_in_smem ? act_pitch : kP2ActTilePitch;
+        const uint32_t w_row = (hc_wave << 4u) + lane16;
+        const uint32_t e0 = khalf << 3u;
+
+        for (uint32_t ch_tile = bid; ch_tile < ch_tiles; ch_tile += grid_blocks) {
+            const uint32_t i0 = ch_tile << 4u;
+            const uint64_t up_row = static_cast<uint64_t>(wr >> 4u) * args.hidden + i0 + (wr & 15u);
+            const uint64_t s_row = static_cast<uint64_t>(sr >> 4u) * args.hidden + i0 + (sr & 15u);
+
+            uint4 pw = make_uint4(0u, 0u, 0u, 0u);
+            uint4 pa = make_uint4(0u, 0u, 0u, 0u);
+            uint16_t ps = 0u;
+
+            auto fetch_p2 = [&](uint32_t k0) {
+                const uint32_t kw = k0 + wk;
+                pw = (kw < args.lowrank)
+                         ? *reinterpret_cast<const uint4*>(up_codes + up_row * args.lowrank + kw)
+                         : make_uint4(0u, 0u, 0u, 0u);
+                if (tid < 128u) {
+                    const uint32_t gg = (k0 >> 5u) + sg;
+                    ps = (gg < up_groups) ? up_scales_u16[s_row * up_groups + gg] : 0u;
+                    if (!act_in_smem) {
+                        const uint32_t ka = k0 + ak;
+                        pa = (ka < args.lowrank && ar < rows)
+                                 ? *reinterpret_cast<const uint4*>(
+                                       down_act_base + static_cast<uint64_t>(ar) * args.down_act_stride + ka)
+                                 : make_uint4(0u, 0u, 0u, 0u);
+                    }
+                }
+            };
+
+            float8_t acc = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            fetch_p2(0u);
+            for (uint32_t k0 = 0u; k0 < args.lowrank; k0 += 64u) {
+                if (k0 > 0u) __syncthreads();
+                uint8_t* wdst = smem.p2.u.gemm.sW + wr * kP2WPitch + wk;
+                *reinterpret_cast<uint2*>(wdst) = make_uint2(pw.x, pw.y);
+                *reinterpret_cast<uint2*>(wdst + 8u) = make_uint2(pw.z, pw.w);
+                if (tid < 128u) {
+                    smem.p2.u.gemm.sS[sr * 2u + sg] = __half2float(__ushort_as_half(ps));
+                    if (!act_in_smem) {
+                        *reinterpret_cast<uint4*>(smem.p2.sAct + ar * kP2ActTilePitch + ak) = pa;
+                    }
+                }
+                __syncthreads();
+                if (k0 + 64u < args.lowrank) fetch_p2(k0 + 64u);
+
+                if (k0 + (kh_wave << 5u) < args.lowrank) {
+                    const uint32_t k_a0 = (act_in_smem ? k0 : 0u) + (kh_wave << 5u) + (khalf << 3u);
+                    const uint32_t k_w0 = (kh_wave << 5u) + (khalf << 3u);
+                    const short8_t af0 = __builtin_bit_cast(
+                        short8_t, *reinterpret_cast<const uint4*>(smem.p2.sAct + lane16 * a_pitch + k_a0));
+                    const short8_t af1 = __builtin_bit_cast(
+                        short8_t, *reinterpret_cast<const uint4*>(smem.p2.sAct + lane16 * a_pitch + k_a0 + 16u));
+                    const short8_t bf0 = hc_unpack_i8x8_to_short8(
+                        *reinterpret_cast<const uint2*>(smem.p2.u.gemm.sW + w_row * kP2WPitch + k_w0));
+                    const short8_t bf1 = hc_unpack_i8x8_to_short8(
+                        *reinterpret_cast<const uint2*>(smem.p2.u.gemm.sW + w_row * kP2WPitch + k_w0 + 16u));
+                    float8_t step = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                    step = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af0, bf0, step);
+                    step = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af1, bf1, step);
+                    const float ws = smem.p2.u.gemm.sS[w_row * 2u + kh_wave];
+#pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) {
+                        acc[e] = __fmaf_rn(step[e], ws, acc[e]);
+                    }
+                }
+            }
+
+            __syncthreads();
+            if (kh_wave == 1u) {
+#pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    smem.p2.u.red[(hc_wave * 16u + e0 + e) * 16u + lane16] = acc[e];
+                }
+            }
+            __syncthreads();
+            if (kh_wave == 0u) {
+#pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    const uint32_t r = e0 + e;
+                    if (r < rows) {
+                        const float sum = acc[e] + smem.p2.u.red[(hc_wave * 16u + r) * 16u + lane16];
+                        const float gv = bf16_round_f32(sum);
+                        const float gate =
+                            (args.sigmoid_gate != 0u) ? __fdividef(1.0f, 1.0f + __expf(-gv)) : gv;
+                        const float nv = bf16_load(
+                            normed_base + static_cast<uint64_t>(r) * args.normed_stride +
+                            static_cast<uint64_t>(hc_wave) * args.hidden + i0 + lane16);
+                        smem.p2.u.red[(hc_wave * 16u + r) * 16u + lane16] = gate * nv;
+                    }
+                }
+            }
+            __syncthreads();
+            const uint32_t out_r = tid >> 4u;
+            const uint32_t out_c = tid & 15u;
+            if (out_r < rows) {
+                const float total =
+                    smem.p2.u.red[(0u * 16u + out_r) * 16u + out_c] +
+                    smem.p2.u.red[(1u * 16u + out_r) * 16u + out_c] +
+                    smem.p2.u.red[(2u * 16u + out_r) * 16u + out_c] +
+                    smem.p2.u.red[(3u * 16u + out_r) * 16u + out_c];
+                out_base[static_cast<uint64_t>(out_r) * args.output_stride + i0 + out_c] =
+                    bf16_store(total * 0.25f);
+            }
+            __syncthreads();
+        }
+    }
+    __syncthreads();
+    if (tid == 0u && __scoped_atomic_fetch_add(&args.work->retired, 1u, __ATOMIC_ACQ_REL,
+                                               __MEMORY_SCOPE_DEVICE) + 1u == grid_blocks) {
+        *args.work = {};
+    }
+#else
+    (void)args;
+#endif
+}
+
 }  // namespace
 
 bool hyper_up_mix_wide_eligible(const HyperUpMixArgs& args) noexcept {
@@ -2016,9 +2436,9 @@ bool hyper_read_fused_eligible(const HyperReadFusedArgs& args) noexcept {
     }
     if (args.rows == 0u || args.rows > 16u || args.hc != 4u) return false;
     if (args.hidden == 0u || (args.hidden & 31u) != 0u) return false;
-    if (args.lowrank == 0u || (args.lowrank & 31u) != 0u) return false;
+    if (args.lowrank == 0u || args.lowrank > UINT32_MAX - 64u || (args.lowrank & 31u) != 0u) return false;
     const uint64_t width = static_cast<uint64_t>(args.hc) * args.hidden;
-    if (width > UINT32_MAX || (width & 127u) != 0u) return false;
+    if (width > UINT32_MAX - 256u || (width & 127u) != 0u) return false;
     if (args.normed_stride < width || (args.normed_stride & 7u) != 0u) return false;
     if (args.down_act_stride < args.lowrank || (args.down_act_stride & 7u) != 0u) return false;
     if (args.output_stride < args.hidden) return false;
@@ -2048,6 +2468,11 @@ hipError_t launch_hyper_read_fused_int8_w32(
     const HyperReadFusedArgs& args, hipStream_t stream) {
     if (!hyper_read_fused_eligible(args)) return hipErrorNotSupported;
     constexpr uint32_t grid = 64u;
+    if (args.rows >= 3u && detail::device_supports_gfx12_wmma() &&
+        (reinterpret_cast<uintptr_t>(args.up_codes) & 15u) == 0u) {
+        hyper_read_fused_int8_w32_wmma_kernel<<<grid, kHcReadFusedThreads, 0, stream>>>(args);
+        return hipGetLastError();
+    }
     if (args.rows == 1u) {
         hyper_read_fused_int8_w32_kernel<1u, true><<<grid, kHcReadFusedThreads, 0, stream>>>(args);
     } else if (args.rows == 2u) {

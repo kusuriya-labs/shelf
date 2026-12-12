@@ -90,10 +90,11 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | 変数名 | 既定値 | 対象範囲 | 用途 |
 | --- | --- | --- | --- |
 | `SHELF_GRAPH_VERIFY` | `1` | runtime | `0` で DFlash2 / MTP の verify HIP graph 実行を無効にする |
+| `SHELF_TP_HIP_GRAPH_VERIFY` | 未設定（`M <= 64` で有効） | runtime | マルチ GPU の `ExecutionRole::Verify` に対する TP HIP Graph を制御する。未設定は `actual_rows <= 64` で有効、`1` で行数上限なし、`0` で無効 |
 | `SHELF_MTP_FUSED_VERIFY` | `1` | compute / server / runtime | `0` で qwen4exp の MTP verify を K+1 行の融合 forward から 1 request 1 行の直列 verify に戻す |
 | `SHELF_MTP_WAVEFRONT` | `0` | compute / server / runtime | `1` で qwen4exp MTP の最大 4 request Wavefront verify batch を有効にする |
-| `SHELF_MTP_ADAPTIVE_K` | `1` | compute / server / runtime | 行予算を使わない場合に同時実行数でドラフト数を調整する。分割ドラフターの非同期実行では、Flash-Next の 4 ランク以上は 4 件から AR、同モデルの 2 ランクと Qwen4-35B-A3B の EXL3 構成は K=1 で 9 件、K≥2 で 17 件から AR。ほかの非同期構成は 4 ランク以上で 5 件、それ以外は K≤2 で 9 件、K≥3 で 17 件から AR。単一 GPU の 64 行 Verify Megakernel では 17 件で最大 1、25 件で AR。それ以外は 3 件で最大 1、7 件で AR。`0` で固定 K に戻す。正の `--spec-verify-budget` はこの設定と下記のしきい値より優先する |
-| `SHELF_MTP_ADAPTIVE_K1_MIN` | `17 / 9 / 5 / 4 / 3` | serve | ドラフト数を最大 1 にする最小同時実行数。非同期実行での既定値は AR 切り替えの既定値と同じ。たとえば 4 ランクの Flash-Next で 4 件まで K=2 を維持するには両方のしきい値を 5 にする |
+| `SHELF_MTP_ADAPTIVE_K` | `1` | compute / server / runtime | 行予算を使わない場合に同時実行数でドラフト数を調整する。分割ドラフターの非同期実行では、Flash-Next の 4 ランクで K=2・3 は 17 件から AR。4 ランクの他の K と 5 ランク以上では 4 件から AR。同モデルの 2 ランクと Qwen4-35B-A3B の EXL3 構成は K=1 で 9 件、K≥2 で 17 件から AR。ほかの非同期構成は 4 ランク以上で 5 件、それ以外は K≤2 で 9 件、K≥3 で 17 件から AR。単一 GPU の 64 行 Verify Megakernel では 17 件で最大 1、25 件で AR。それ以外は 3 件で最大 1、7 件で AR。`0` で固定 K に戻す。正の `--spec-verify-budget` はこの設定と下記のしきい値より優先する |
+| `SHELF_MTP_ADAPTIVE_K1_MIN` | `17 / 9 / 5 / 4 / 3` | serve | ドラフト数を最大 1 にする最小同時実行数。非同期実行での既定値は AR 切り替えの既定値と同じ。たとえば 4 ランクの Flash-Next で K=2 を 8 件までに制限し、9〜16 件で K=1 とするにはこの値だけを 9 にする |
 | `SHELF_MTP_ADAPTIVE_AR_MIN` | `25 / 17 / 9 / 7 / 5 / 4` | serve | ドラフトを停止する最小同時実行数。両方の条件を満たすと AR が優先される。この値だけを変更しても最大 1 にするしきい値は変わらない |
 | `SHELF_MTP_MULTI_RANK_ASYNC` | `1` | compute / server | 分割した MTP ドラフターを各 GPU で非同期に進める。`0` で同期経路を使用する |
 | `SHELF_MTP_DRAFT0_GRAPH` | `1` | serve / runtime | `0` で 5 要求以上の共有 MTP バッチ Depth 0（複数行）における HIP Graph キャプチャ・再生を無効化する |
@@ -126,6 +127,7 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_GDN_V32` | `1` | runtime | `0` で GDN lossy v32 経路を無効にする |
 | `SHELF_GDN_DECODE_VEC` | `1` | runtime | `0` で GDN decode ベクトル経路を無効にする |
 | `SHELF_GDN_VERIFY_FP32` | `1` | runtime | `1`（既定）で非ツリー verify（32行以下）と exact compact commit に `decode_vec` 互換の純粋 FP32 経路を使う（`0` で WMMA 経路へ戻す） |
+| `SHELF_GDN_COMMIT_SPEC_WRITE` | `1` | runtime | 4 ランクの Flash-Next のバッチ MTP で、対象ヘッドで確定が保証された先頭 1 行の再帰状態を検証中に書き込む。受理したドラフトはその後に順に適用する。`0` は確定した行を先頭から再生する |
 | `SHELF_GDN_VERIFY_CHUNKED` | `1` | compute / server / runtime | `0` で DFlash2 verify の chunked GDN を無効にし、serial verify に戻す |
 | `SHELF_GDN_VERIFY_CHUNKED_EXACT` | `0` | runtime | `1` で chunked GDN verify に exact 経路を使う |
 | `SHELF_GDN_TREE_CHUNKED` | `1` | runtime | `0` で DFlash2 tree verify の chunked GDN を無効にする |

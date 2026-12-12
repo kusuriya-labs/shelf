@@ -507,6 +507,7 @@ struct MtpSpecBatchContext {
     bool initialized = false;
     MtpShardedArgmaxSync sharded_argmax_sync{};
     std::unique_ptr<MtpRankWorkerPool, MtpRankWorkerPoolDeleter> rank_workers;
+    bool gdn_spec_write = false;
     MtpBatchScratch scratch;
 };
 

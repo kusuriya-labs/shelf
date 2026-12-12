@@ -49,7 +49,7 @@ int main(int argc, char** argv) {
         };
         const std::string mode = argv[1];
         if (mode == "--fixed") return drafts(16u) == 2u ? 0 : 1;
-        if (mode == "--ar-only") return drafts(4u) == 1u && drafts(8u) == 0u ? 0 : 1;
+        if (mode == "--ar-only") return drafts(4u) == 2u && drafts(8u) == 0u ? 0 : 1;
         if (mode == "--thresholds") {
             return drafts(4u) == 2u && drafts(5u) == 1u && drafts(8u) == 0u ? 0 : 1;
         }
@@ -395,7 +395,7 @@ int main(int argc, char** argv) {
         cfg.ffn.num_experts = 256u;
         const auto qwen4 = shelf::qwen4::mtp_async_verify_profile(cfg);
         check(qwen4 == AsyncVerifyProfile::Extended, "Qwen4-35B geometry");
-        for (uint32_t k : {1u, 2u, 3u}) {
+        for (uint32_t k : {1u, 2u, 3u, 4u}) {
             const uint32_t limit = k == 1u ? 9u : 17u;
             for (uint32_t b : {0u, 1u, 2u, 3u, 4u, 5u, 8u, 9u, 16u, 17u}) {
                 check(mtp_adaptive_drafts(k, b, false, true, 2u, flash) == (b < limit ? k : 0u),
@@ -405,8 +405,9 @@ int main(int argc, char** argv) {
                           "Qwen4 extended thresholds are independent of rank count");
                 }
                 for (uint32_t ranks : {4u, 8u}) {
-                    check(mtp_adaptive_drafts(k, b, false, true, ranks, flash) == (b < 4u ? k : 0u),
-                          "Flash-Next switches to AR at four requests");
+                    const uint32_t cutoff = ranks == 4u && (k == 2u || k == 3u) ? 17u : 4u;
+                    check(mtp_adaptive_drafts(k, b, false, true, ranks, flash) == (b < cutoff ? k : 0u),
+                          "Flash-Next のランク数とドラフト数に応じて AR に切り替える");
                 }
             }
         }

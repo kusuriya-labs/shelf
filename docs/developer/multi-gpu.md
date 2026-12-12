@@ -372,21 +372,21 @@ CPU 側の `arrive()` が担う。
 - capture は staging pool が warm になった後の run から。`ctx.capturing_graph` を立てる。
 - node が 0 の segment は capture せず eager で実行する。
 - 値が変わり得る入力（row 数 / request 数 / device pointer 群）を key にし、
-  一致しない run は eager に落とす。既定は無効で、`SHELF_TP_HIP_GRAPH=1` で有効化する。
-- 対象は `ExecutionRole::Decode` の run。`SHELF_TP_HIP_GRAPH_VERIFY=1` で
-  `ExecutionRole::Verify` も対象になる（既定 off）。prefill は常に eager。
+  一致しない run は eager に落とす。既定で有効であり、`SHELF_TP_HIP_GRAPH=0` で無効化する。
+- 対象は `ExecutionRole::Decode` および既定 `actual_rows <= 64` の `ExecutionRole::Verify`。
+  `SHELF_TP_HIP_GRAPH_VERIFY=0` で Verify の graph 化を無効化でき、`=1` で行数上限を解除する。prefill は常に eager。
 - 実行方針は `TpGraphPolicy` の 3 値。
-  - `Disabled`: 常に eager。非 decode、`SHELF_TP_HIP_GRAPH=0`、graph 失敗時。
+  - `Disabled`: 事前充填、プレフィックスの保存中、実行計画の署名が取得できない場合、`SHELF_TP_HIP_GRAPH=0`、グラフ失敗時は通常実行する。
   - `ReplayOnly`: 登録済み graph のみ replay し、未登録なら eager。DFlash2 の単発 target
     decode (`run_single_target`) が `ExecuteBatchOptions::tp_graph_replay_only` で指定する。
-  - `CaptureAndReplay`: 未登録なら capture。通常の decode。
+  - `CaptureAndReplay`: 未登録なら capture。通常の Decode と対象の Verify。
 - capture は同じ key の run が 2 回続いた後にだけ許可し、1 run あたりの登録数を
-  `SHELF_TP_GRAPH_CAPTURE_BUDGET`（既定 8）に制限する。dispatch 数の多い segment から
+  `SHELF_TP_GRAPH_CAPTURE_BUDGET`（既定 1,024）に制限する。dispatch 数の多い segment から
   登録するので、途中の run でも効き始める。
 - key は role / 行数 / request 数 / slot の device pointer / tree metadata /
   GDN history / QSA history / PLE conv state と、program 内の attention plan 署名
   (`paged_attention_plan_signature` と QSA select の分岐) から作る。context 長そのものは
-  含めない。含めると毎 round 変わり replay できないため。
+  含めず、可視範囲に応じた分割数、密・疎の切り替え、QSA のウィンドウ数を区別する。要求別の開始行・行数・実行区分・出力数、TP と EP のランクおよび通信バッファの世代も照合する。
 - PLE の external input は graph の外で毎 step upload されるので、`external_input_preparer`
   を持っていても section graph は使える。
 - collective（`tp_copy` / `tp_sum_*`）と zero fill は graph の外に残る。graph 内へ

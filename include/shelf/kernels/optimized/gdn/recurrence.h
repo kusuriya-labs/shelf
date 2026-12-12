@@ -20,6 +20,7 @@ struct GdnCommitBatch {
     static constexpr uint32_t capacity = 64;
     uint32_t count = 0;
     GdnCommitEntry entries[capacity]{};
+    bool anchor_write = false;
 };
 
 struct GdnRecurrenceArgs {

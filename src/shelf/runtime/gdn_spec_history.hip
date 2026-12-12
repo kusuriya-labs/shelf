@@ -373,6 +373,8 @@ Status commit_gdn_compact_log_batch(
     hipStream_t stream,
     bool exact_replay) {
     if (batch.count == 0u) return Status::make_ok();
+    if (batch.anchor_write && !exact_replay)
+        return Status::invalid_argument("GDN anchor commit requires exact replay", __FILE__, __LINE__);
     if (log.delta == nullptr || log.k == nullptr || log.a == nullptr) {
         return Status::invalid_argument("commit_gdn_compact_log_batch: log is null", __FILE__,
                                         __LINE__);
@@ -394,6 +396,8 @@ Status commit_gdn_compact_log_batch(
                                         log.a_layer_stride / view.num_v_heads});
     for (uint32_t i = 0; i < batch.count; ++i) {
         const auto& entry = batch.entries[i];
+        if (batch.anchor_write && entry.row_count == 0u)
+            return Status::invalid_argument("GDN anchor commit requires a nonempty prefix", __FILE__, __LINE__);
         if (entry.slot >= view.max_sequences ||
             uint64_t(entry.row_begin) + entry.row_count > capacity) {
             return Status::out_of_range("GDN commit slot or rows out of range", __FILE__, __LINE__);
