@@ -241,7 +241,7 @@ Status GpuMcuFsm::configure(const GpuMcuFsmConfig& config) {
     }
     for (uint32_t i = 0; i < config.node_count; ++i) {
         const McuPlanNode& node = config.plan[i];
-        if ((node.flags & kMcuNodeSyncChain) != 0u &&
+        if ((node.flags & (kMcuNodeSyncChain | kMcuNodeInWgpRouter)) != 0u &&
             node.input_slot >= config.moe_rule_count) {
             return Status::invalid_argument(
                 "sync chain node rule index exceeds moe_rule_count", __FILE__,
@@ -361,10 +361,10 @@ Status GpuMcuFsm::start() {
         std::memcpy(slot, &device_state_, sizeof(device_state_));
         GpuAqlDispatchDesc desc{};
         desc.kernel_object = meta.kernel_object;
-        desc.global_work_items_x = 32u;
+        desc.global_work_items_x = 256u;
         desc.global_work_items_y = 1u;
         desc.global_work_items_z = 1u;
-        desc.workgroup_size_x = 32u;
+        desc.workgroup_size_x = 256u;
         desc.workgroup_size_y = 1u;
         desc.workgroup_size_z = 1u;
         desc.private_segment_size = meta.private_segment_size;
@@ -374,7 +374,7 @@ Status GpuMcuFsm::start() {
         (void)build_aql_hidden_args(slot, sizeof(device_state_),
                                     meta.kernarg_segment_size,
                                     AqlHiddenArgsPolicy::IfFits, desc);
-        build_aql_launch_metadata(slot, meta.kernarg_segment_size, 1u, 1u, 1u, 32u);
+        build_aql_launch_metadata(slot, meta.kernarg_segment_size, 1u, 1u, 1u, 256u);
         const GpuAqlPacketTemplate pkt =
             build_aql_packet_template(desc, kMcuSystemAqlPolicy);
         const Status sub = control_queue_.submit_host(&pkt, 1u);

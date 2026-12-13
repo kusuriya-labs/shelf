@@ -17,6 +17,10 @@ inline constexpr const char* kGpuMcuExl3GateUpSwigluR8Nt1Symbol =
     "shelf_gpu_mcu_exl3_grouped_gate_up_swiglu_r8_nt1";
 inline constexpr const char* kGpuMcuExl3GateUpSwigluR8Nt2Symbol =
     "shelf_gpu_mcu_exl3_grouped_gate_up_swiglu_r8_nt2";
+inline constexpr const char* kGpuMcuExl3GateUpSwigluSplitKR8Symbol =
+    "shelf_gpu_mcu_exl3_grouped_gate_up_swiglu_splitk_r8";
+inline constexpr const char* kGpuMcuExl3GateUpSwigluReduceSymbol =
+    "shelf_gpu_mcu_exl3_grouped_gate_up_swiglu_reduce";
 inline constexpr const char* kGpuMcuExl3DownR8Nt1Symbol =
     "shelf_gpu_mcu_exl3_grouped_down_r8_nt1";
 inline constexpr const char* kGpuMcuExl3DownR8Nt2Symbol =
@@ -39,8 +43,11 @@ struct alignas(16) McuExl3GateUpSwigluArgs {
     ::shelf::kernel::Exl3GemmArgs gate{};
     ::shelf::kernel::Exl3GemmArgs up{};
     void* act_output = nullptr;
+    float* split_partial = nullptr;
     uint32_t act_row_stride = 0;
     uint32_t bf16_intermediate = 0;
+    uint32_t splits = 1;
+    uint32_t row_stride_p = 1;
 };
 
 struct alignas(16) McuMoeCombineVec8Args {

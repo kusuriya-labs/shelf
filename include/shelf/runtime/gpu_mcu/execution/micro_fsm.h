@@ -45,6 +45,9 @@ struct GpuMcuFsmRunContext {
     uint32_t chain_prev_was_chained = 0;
     uint32_t write_base_valid = 0;
     uint32_t region_seq = 0;
+    uint32_t resume_pc = 0;
+    uint32_t resume_active = 0;
+    uint32_t resume_rule_idx = 0;
     uint32_t supervisor = static_cast<uint32_t>(McuSupervisorState::idle);
 };
 

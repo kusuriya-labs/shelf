@@ -86,6 +86,7 @@ shelf_embed_gpu_mcu_worker_hsaco(
     "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/fsm_contract.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/mcu_log.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_kernarg.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_in_wgp_router.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_run_once.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_control.h"
 )

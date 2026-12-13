@@ -2816,8 +2816,7 @@ void gemm_mul24_grouped_kernel_gate_up_swiglu(
 }
 
 template <uint32_t RateX2, bool kPairK>
-__global__ __launch_bounds__(kGateUpThreads)
-void gemm_mul24_grouped_kernel_gate_up_swiglu_splitk(
+__device__ __forceinline__ void gemm_mul24_grouped_gate_up_swiglu_splitk_body(
     Exl3GemmArgs gate,
     Exl3GemmArgs up,
     float* __restrict__ split_partial,
@@ -3118,8 +3117,18 @@ void gemm_mul24_grouped_kernel_gate_up_swiglu_splitk(
     }
 }
 
-__global__ __launch_bounds__(kGateUpReduceThreads)
-void gemm_mul24_grouped_gate_up_swiglu_reduce_kernel(
+template <uint32_t RateX2, bool kPairK>
+__global__ __launch_bounds__(kGateUpThreads)
+void gemm_mul24_grouped_kernel_gate_up_swiglu_splitk(
+    Exl3GemmArgs gate,
+    Exl3GemmArgs up,
+    float* __restrict__ split_partial,
+    uint32_t row_stride_p) {
+    gemm_mul24_grouped_gate_up_swiglu_splitk_body<RateX2, kPairK>(
+        gate, up, split_partial, row_stride_p);
+}
+
+__device__ __forceinline__ void gemm_mul24_grouped_gate_up_swiglu_reduce_body(
     Exl3GemmArgs gate,
     Exl3GemmArgs up,
     const float* __restrict__ split_partial,
@@ -3127,7 +3136,8 @@ void gemm_mul24_grouped_gate_up_swiglu_reduce_kernel(
     uint32_t act_row_stride,
     uint32_t bf16_intermediate,
     uint32_t splits,
-    uint32_t row_stride_p) {
+    uint32_t row_stride_p,
+    uint32_t group_index) {
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t half = warp >> 2u;
@@ -3135,7 +3145,6 @@ void gemm_mul24_grouped_gate_up_swiglu_reduce_kernel(
     const uint32_t lane = tid & 31u;
     const uint32_t n_blocks = gridDim.x;
     const uint32_t n0 = blockIdx.x * kOutBlockBase;
-    const uint32_t group_index = blockIdx.y;
 
     uint32_t r0 = 0u;
     uint32_t active_rows = 0u;
@@ -3193,6 +3202,21 @@ void gemm_mul24_grouped_gate_up_swiglu_reduce_kernel(
         dst_base[static_cast<uint64_t>(r) * act_row_stride + c] =
             shelf::bf16_t{__bfloat16_as_ushort(__float2bfloat16(y))};
     }
+}
+
+__global__ __launch_bounds__(kGateUpReduceThreads)
+void gemm_mul24_grouped_gate_up_swiglu_reduce_kernel(
+    Exl3GemmArgs gate,
+    Exl3GemmArgs up,
+    const float* __restrict__ split_partial,
+    void* __restrict__ act_output,
+    uint32_t act_row_stride,
+    uint32_t bf16_intermediate,
+    uint32_t splits,
+    uint32_t row_stride_p) {
+    gemm_mul24_grouped_gate_up_swiglu_reduce_body(
+        gate, up, split_partial, act_output, act_row_stride, bf16_intermediate,
+        splits, row_stride_p, blockIdx.y);
 }
 
 template <uint32_t kNTiles, uint32_t RateX2>
@@ -3385,6 +3409,26 @@ void shelf_gpu_mcu_exl3_grouped_gate_up_swiglu_r8_nt2(
     gemm_mul24_grouped_gate_up_swiglu_body<2u, 8u, true>(
         args->gate, args->up, args->act_output, args->act_row_stride,
         args->bf16_intermediate);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(kGateUpThreads)
+void shelf_gpu_mcu_exl3_grouped_gate_up_swiglu_splitk_r8(
+    const ::shelf::runtime::gpu_mcu::McuExl3GateUpSwigluArgs* args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    gemm_mul24_grouped_gate_up_swiglu_splitk_body<8u, true>(
+        args->gate, args->up, args->split_partial, args->row_stride_p);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(kGateUpReduceThreads)
+void shelf_gpu_mcu_exl3_grouped_gate_up_swiglu_reduce(
+    const ::shelf::runtime::gpu_mcu::McuExl3GateUpSwigluArgs* args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    gemm_mul24_grouped_gate_up_swiglu_reduce_body(
+        args->gate, args->up, args->split_partial, args->act_output,
+        args->act_row_stride, args->bf16_intermediate, args->splits,
+        args->row_stride_p, blockIdx.z);
     ::shelf::runtime::gpu_mcu::mcu_chain_done();
 }
 

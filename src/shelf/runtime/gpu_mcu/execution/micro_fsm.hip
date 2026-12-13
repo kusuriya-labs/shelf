@@ -2,9 +2,11 @@
 
 #include <shelf/runtime/gpu_mcu/infrastructure/fsm_worker.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
+#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -20,6 +22,7 @@ constexpr uint32_t kMcuStartSpinLimit = 10000000u;
 
 #include "detail/mcu_log.h"
 #include "detail/micro_fsm_kernarg.h"
+#include "detail/micro_fsm_in_wgp_router.h"
 #include "detail/micro_fsm_run_once.h"
 #include "detail/micro_fsm_control.h"
 }
@@ -75,7 +78,8 @@ McuKernelVariantDesc make_probe_variant(uint16_t variant_id,
 #if !defined(SHELF_GPU_MCU_HSACO)
 #include "detail/micro_fsm_host.h"
 #else
-extern "C" __global__ void shelf_gpu_mcu_fsm_kernel(GpuMcuFsmState* state) {
+extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_fsm_kernel(
+    GpuMcuFsmState* state) {
     gpu_mcu_fsm_kernel_body(state);
 }
 #endif

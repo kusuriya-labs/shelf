@@ -88,7 +88,9 @@ struct McuMoeSlotKey {
     const void* gate_codes = nullptr;
     const void* up_codes = nullptr;
     const void* down_codes = nullptr;
+    const void* split_partial = nullptr;
     uint32_t rows = 0;
+    uint32_t splits = 1;
     uint32_t hidden_stride = 0;
     uint32_t act_stride = 0;
     uint32_t down_stride = 0;
@@ -99,7 +101,8 @@ struct McuMoeSlotKey {
         return logits == o.logits && hidden == o.hidden && act == o.act &&
                down_out == o.down_out && hit_count == o.hit_count &&
                gate_codes == o.gate_codes && up_codes == o.up_codes &&
-               down_codes == o.down_codes && rows == o.rows &&
+               down_codes == o.down_codes && split_partial == o.split_partial &&
+               rows == o.rows && splits == o.splits &&
                hidden_stride == o.hidden_stride && act_stride == o.act_stride &&
                down_stride == o.down_stride &&
                bf16_intermediate == o.bf16_intermediate &&
@@ -121,6 +124,7 @@ __global__ void gpu_mcu_moe_bridge_kernel(
     const uint32_t* hit_rows_ptr,
     uint32_t group_capacity,
     uint32_t rows,
+    uint32_t splits,
     uint32_t gateup_grid_x,
     uint32_t down_grid_x) {
     if (blockIdx.x != 0u || threadIdx.x != 0u) return;
@@ -135,14 +139,36 @@ __global__ void gpu_mcu_moe_bridge_kernel(
 
     bindings[0].enabled = 1u;
     bindings[0].variant_override = rows <= 8u ? 0u : 1u;
-    bindings[1].enabled = 1u;
-    bindings[1].workgroup_count_x = gateup_grid_x;
-    bindings[1].workgroup_count_y = 1u;
-    bindings[1].workgroup_count_z = 1u;
-    bindings[2].enabled = 1u;
-    bindings[2].workgroup_count_x = down_grid_x;
-    bindings[2].workgroup_count_y = 1u;
-    bindings[2].workgroup_count_z = 1u;
+
+    if (splits > 1u) {
+        rules[0].target_count = 3u;
+        rules[0].target_pc[0] = 1u;
+        rules[0].target_pc[1] = 2u;
+        rules[0].target_pc[2] = 4u;
+        bindings[1].enabled = 1u;
+        bindings[1].workgroup_count_x = gateup_grid_x;
+        bindings[1].workgroup_count_y = splits;
+        bindings[1].workgroup_count_z = 1u;
+        bindings[2].enabled = 1u;
+        bindings[2].workgroup_count_x = gateup_grid_x;
+        bindings[2].workgroup_count_y = 1u;
+        bindings[2].workgroup_count_z = 1u;
+        bindings[3].enabled = 0u;
+    } else {
+        rules[0].target_count = 2u;
+        rules[0].target_pc[0] = 3u;
+        rules[0].target_pc[1] = 4u;
+        bindings[1].enabled = 0u;
+        bindings[2].enabled = 0u;
+        bindings[3].enabled = 1u;
+        bindings[3].workgroup_count_x = gateup_grid_x;
+        bindings[3].workgroup_count_y = 1u;
+        bindings[3].workgroup_count_z = 1u;
+    }
+    bindings[4].enabled = 1u;
+    bindings[4].workgroup_count_x = down_grid_x;
+    bindings[4].workgroup_count_y = 1u;
+    bindings[4].workgroup_count_z = 1u;
 
     signals[3] = rows;
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
@@ -185,6 +211,8 @@ struct McuMoeDeviceRuntime {
     mcu::GpuMcuAqlCodeObject co_router512;
     mcu::GpuMcuAqlCodeObject co_gateup;
     mcu::GpuMcuAqlCodeObject co_down;
+    mcu::GpuMcuAqlCodeObject co_gateup_splitk;
+    mcu::GpuMcuAqlCodeObject co_gateup_reduce;
     mcu::GpuMcuFsm fsm;
 
     void* vram_kernarg = nullptr;
@@ -238,7 +266,11 @@ struct McuMoeDeviceRuntime {
             queue, img_exl3.data, img_exl3.bytes, mcu::kGpuMcuExl3GateUpSwigluR8Nt1Symbol);
         auto r3 = mcu::GpuMcuAqlCodeObject::load_memory(
             queue, img_exl3.data, img_exl3.bytes, mcu::kGpuMcuExl3DownR8Nt1Symbol);
-        if (!r0.ok() || !r1.ok() || !r2.ok() || !r3.ok()) {
+        auto r4 = mcu::GpuMcuAqlCodeObject::load_memory(
+            queue, img_exl3.data, img_exl3.bytes, mcu::kGpuMcuExl3GateUpSwigluSplitKR8Symbol);
+        auto r5 = mcu::GpuMcuAqlCodeObject::load_memory(
+            queue, img_exl3.data, img_exl3.bytes, mcu::kGpuMcuExl3GateUpSwigluReduceSymbol);
+        if (!r0.ok() || !r1.ok() || !r2.ok() || !r3.ok() || !r4.ok() || !r5.ok()) {
             (void)shutdown();
             return Status::invalid_state("failed to load MoE GPU-MCU HSACO kernels",
                                          __FILE__, __LINE__);
@@ -247,9 +279,11 @@ struct McuMoeDeviceRuntime {
         co_router512 = r1.release();
         co_gateup = r2.release();
         co_down = r3.release();
+        co_gateup_splitk = r4.release();
+        co_gateup_reduce = r5.release();
 
-        constexpr uint32_t kNodeCount = 5u;
-        constexpr uint32_t kVariantCount = 4u;
+        constexpr uint32_t kNodeCount = 7u;
+        constexpr uint32_t kVariantCount = 6u;
         constexpr uint32_t kKernargSlots = 16u;
         constexpr std::size_t kSlotStride = 512u;
 
@@ -288,25 +322,35 @@ struct McuMoeDeviceRuntime {
         h_plan[0].variant_id = 0u;
         h_plan[0].completion_slot = 0u;
         h_plan[0].input_slot = 0u;
-        h_plan[0].flags = mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable | mcu::kMcuNodeSyncChain;
+        h_plan[0].flags = mcu::kMcuNodeInWgpRouter;
         h_plan[0].next = 1u;
 
-        h_plan[1].variant_id = 2u;
+        h_plan[1].variant_id = 4u;
         h_plan[1].completion_slot = 0u;
         h_plan[1].flags = mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable | mcu::kMcuNodeDynamicMoE;
         h_plan[1].next = 2u;
 
-        h_plan[2].variant_id = 3u;
+        h_plan[2].variant_id = 5u;
         h_plan[2].completion_slot = 0u;
-        h_plan[2].flags = mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable |
-                          mcu::kMcuNodeDynamicMoE | mcu::kMcuNodeChainSignal;
+        h_plan[2].flags = mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable | mcu::kMcuNodeDynamicMoE;
         h_plan[2].next = 3u;
 
+        h_plan[3].variant_id = 2u;
         h_plan[3].completion_slot = 0u;
-        h_plan[3].flags = mcu::kMcuNodeWaitChain;
+        h_plan[3].flags = mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable | mcu::kMcuNodeDynamicMoE;
         h_plan[3].next = 4u;
 
-        h_plan[4].flags = mcu::kMcuNodeEnd;
+        h_plan[4].variant_id = 3u;
+        h_plan[4].completion_slot = 0u;
+        h_plan[4].flags = mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable |
+                          mcu::kMcuNodeDynamicMoE | mcu::kMcuNodeChainSignal;
+        h_plan[4].next = 5u;
+
+        h_plan[5].completion_slot = 0u;
+        h_plan[5].flags = mcu::kMcuNodeWaitChain;
+        h_plan[5].next = 6u;
+
+        h_plan[6].flags = mcu::kMcuNodeEnd;
 
         std::array<mcu::McuKernelVariantDesc, kVariantCount> h_vars{
             mcu::make_kernel_variant(0u, co_router256.metadata(), 0u, 256u, 1u,
@@ -317,6 +361,12 @@ struct McuMoeDeviceRuntime {
                                      mcu::kMcuAgentAqlPolicy,
                                      mcu::AqlHiddenArgsPolicy::IfFits, 1u, 1u),
             mcu::make_kernel_variant(3u, co_down.metadata(), 0u, 256u, 16u,
+                                     mcu::kMcuAgentAqlPolicy,
+                                     mcu::AqlHiddenArgsPolicy::IfFits, 1u, 1u),
+            mcu::make_kernel_variant(4u, co_gateup_splitk.metadata(), 0u, 512u, 4u,
+                                     mcu::kMcuAgentAqlPolicy,
+                                     mcu::AqlHiddenArgsPolicy::IfFits, 4u, 1u),
+            mcu::make_kernel_variant(5u, co_gateup_reduce.metadata(), 0u, 256u, 4u,
                                      mcu::kMcuAgentAqlPolicy,
                                      mcu::AqlHiddenArgsPolicy::IfFits, 1u, 1u),
         };
@@ -331,27 +381,43 @@ struct McuMoeDeviceRuntime {
             reinterpret_cast<uint64_t>(ptr_args + 1), sizeof(mcu::McuPtrArg),
             mcu::kMcuKernargSourcePrepared};
         h_srcs[2] = mcu::McuKernargSourceDesc{
+            reinterpret_cast<uint64_t>(ptr_args + 1), sizeof(mcu::McuPtrArg),
+            mcu::kMcuKernargSourcePrepared};
+        h_srcs[3] = mcu::McuKernargSourceDesc{
+            reinterpret_cast<uint64_t>(ptr_args + 1), sizeof(mcu::McuPtrArg),
+            mcu::kMcuKernargSourcePrepared};
+        h_srcs[4] = mcu::McuKernargSourceDesc{
             reinterpret_cast<uint64_t>(ptr_args + 2), sizeof(mcu::McuPtrArg),
             mcu::kMcuKernargSourcePrepared};
 
         std::array<mcu::McuRuntimeNodeBinding, kNodeCount> h_bind{};
         for (uint32_t i = 0; i < kNodeCount; ++i) h_bind[i].enabled = 1u;
         h_bind[0].variant_id = 0u;
-        h_bind[1].variant_id = 2u;
+        h_bind[1].variant_id = 4u;
+        h_bind[1].enabled = 0u;
         h_bind[1].workgroup_count_x = 4u;
-        h_bind[1].workgroup_count_y = 1u;
+        h_bind[1].workgroup_count_y = 4u;
         h_bind[1].workgroup_count_z = 1u;
-        h_bind[2].variant_id = 3u;
-        h_bind[2].workgroup_count_x = 16u;
+        h_bind[2].variant_id = 5u;
+        h_bind[2].enabled = 0u;
+        h_bind[2].workgroup_count_x = 4u;
         h_bind[2].workgroup_count_y = 1u;
         h_bind[2].workgroup_count_z = 1u;
+        h_bind[3].variant_id = 2u;
+        h_bind[3].workgroup_count_x = 4u;
+        h_bind[3].workgroup_count_y = 1u;
+        h_bind[3].workgroup_count_z = 1u;
+        h_bind[4].variant_id = 3u;
+        h_bind[4].workgroup_count_x = 16u;
+        h_bind[4].workgroup_count_y = 1u;
+        h_bind[4].workgroup_count_z = 1u;
 
         mcu::McuMoEDynamicRule h_rule{};
         h_rule.group_capacity = 128u;
         h_rule.dense_row_threshold = 4u;
         h_rule.target_count = 2u;
-        h_rule.target_pc[0] = 1u;
-        h_rule.target_pc[1] = 2u;
+        h_rule.target_pc[0] = 3u;
+        h_rule.target_pc[1] = 4u;
 
         if (hipMemcpyAsync(plan, h_plan.data(), sizeof(h_plan),
                            hipMemcpyHostToDevice, copy_stream) != hipSuccess ||
@@ -492,6 +558,8 @@ struct McuMoeDeviceRuntime {
         free_dev(device_run_ctx);
         free_dev(signals_dev);
         free_dev(epoch_counter_dev);
+        note(co_gateup_reduce.shutdown());
+        note(co_gateup_splitk.shutdown());
         note(co_down.shutdown());
         note(co_gateup.shutdown());
         note(co_router512.shutdown());
@@ -705,9 +773,52 @@ Result<OptimizedLaunchResult> try_launch_moe_mcu_dynamic(
     };
     fill_gate_up(payload.gateup.gate, gw);
     fill_gate_up(payload.gateup.up, uw);
+    const uint32_t gateup_grid_x = gw.rows / krn::kExl3W16A16OutBlock;
+    const uint32_t down_grid_x = dw.rows / krn::kExl3W16A16OutBlock;
+    const uint32_t k_chunks = gw.cols / 128u;
+    const uint32_t row_stride_p =
+        plan.tokens < krn::kExl3W16A16RowTile ? plan.tokens : krn::kExl3W16A16RowTile;
+    uint32_t splits = 1u;
+    float* split_partial = nullptr;
+    if (plan.tokens >= 2u && ctx.exl3_accum != nullptr && ctx.exl3_accum_bytes != 0u &&
+        (reinterpret_cast<uintptr_t>(ctx.exl3_accum) & 15u) == 0u && k_chunks >= 8u) {
+        const uintptr_t p0 = reinterpret_cast<uintptr_t>(ctx.exl3_accum);
+        const uintptr_t p1 = p0 + ctx.exl3_accum_bytes;
+        const uintptr_t i0 = reinterpret_cast<uintptr_t>(v_hidden.ptr);
+        const uintptr_t i1 = i0 + static_cast<uint64_t>(plan.tokens) * v_hidden.row_stride * 2ull;
+        const uintptr_t a0 = reinterpret_cast<uintptr_t>(v_act.ptr);
+        const uintptr_t a1 = a0 + static_cast<uint64_t>(plan.row_capacity) * v_act.row_stride * 2ull;
+        const bool overlaps = (p0 < i1 && i0 < p1) || (p0 < a1 && a0 < p1);
+        if (!overlaps) {
+            const uint64_t base_blocks =
+                static_cast<uint64_t>(gateup_grid_x) * plan.group_capacity;
+            uint32_t target = 1u;
+            if (base_blocks <= 32ull) {
+                target = (k_chunks % 5u == 0u) ? 5u : 4u;
+            } else if (base_blocks <= 64ull) {
+                target = (k_chunks % 4u == 0u) ? 4u : 2u;
+            } else if (base_blocks <= 96ull) {
+                target = 2u;
+            }
+            const uint64_t per_split =
+                base_blocks * 2ull * row_stride_p * krn::kExl3W16A16OutBlock * sizeof(float);
+            while (target > 1u &&
+                   (k_chunks < target * 2u || per_split * target > ctx.exl3_accum_bytes)) {
+                --target;
+            }
+            if (target > 1u) {
+                splits = target;
+                split_partial = static_cast<float*>(ctx.exl3_accum);
+            }
+        }
+    }
+
     payload.gateup.act_output = v_act.ptr;
+    payload.gateup.split_partial = split_partial;
     payload.gateup.act_row_stride = v_act.row_stride;
     payload.gateup.bf16_intermediate = d5.flags != 0u ? 1u : 0u;
+    payload.gateup.splits = splits;
+    payload.gateup.row_stride_p = row_stride_p;
 
     payload.down.trellis = dw.payload.exl3.codes;
     payload.down.suh = dw.payload.exl3.suh;
@@ -741,7 +852,9 @@ Result<OptimizedLaunchResult> try_launch_moe_mcu_dynamic(
     key.gate_codes = gw.payload.exl3.codes;
     key.up_codes = uw.payload.exl3.codes;
     key.down_codes = dw.payload.exl3.codes;
+    key.split_partial = split_partial;
     key.rows = plan.tokens;
+    key.splits = splits;
     key.hidden_stride = v_hidden.row_stride;
     key.act_stride = v_act.row_stride;
     key.down_stride = v_down.row_stride;
@@ -770,8 +883,6 @@ Result<OptimizedLaunchResult> try_launch_moe_mcu_dynamic(
     const uint64_t router_ptr = reinterpret_cast<uint64_t>(&dev_slot->router);
     const uint64_t gateup_ptr = reinterpret_cast<uint64_t>(&dev_slot->gateup);
     const uint64_t down_ptr = reinterpret_cast<uint64_t>(&dev_slot->down);
-    const uint32_t gateup_grid_x = gw.rows / krn::kExl3W16A16OutBlock;
-    const uint32_t down_grid_x = dw.rows / krn::kExl3W16A16OutBlock;
 
     gpu_mcu_moe_bridge_kernel<<<1u, 32u, 0u, stream>>>(
         rt->ptr_args,
@@ -787,6 +898,7 @@ Result<OptimizedLaunchResult> try_launch_moe_mcu_dynamic(
         plan.arrays.hit_rows,
         plan.group_capacity,
         plan.tokens,
+        splits,
         gateup_grid_x,
         down_grid_x);
     const hipError_t err = hipGetLastError();
