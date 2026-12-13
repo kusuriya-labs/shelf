@@ -69,58 +69,66 @@ void run_single(hipStream_t stream) {
 }
 
 void run_multi_verify(hipStream_t stream) {
+    auto result = create_test_arena(0, 6ull << 30);
+    if (!context.check(result.ok(), "multi_verify arena create")) return;
+    auto arena = result.release();
     for (uint32_t bits : {5u, 6u}) {
         for (uint32_t rows : {17u, 33u}) {
-            run_multi_verify_parity_suite(bits == 5u ? "Verify EXL3-5bpw" : "Verify EXL3-6bpw",
+            run_multi_verify_parity_suite(arena, bits == 5u ? "Verify EXL3-5bpw" : "Verify EXL3-6bpw",
                                           8u, rows, shelf::kernel::KVCacheDType::ROTG4,
                                           {4u, 4u, 16u}, stream, {}, false, bits);
         }
     }
     for (uint32_t rows : {17u, 31u, 33u, 63u}) {
-        run_multi_verify_parity_suite("Ragged MultiVerify EXL3-4.0bpw + ROTG4-k4v4",
+        run_multi_verify_parity_suite(arena, "Ragged MultiVerify EXL3-4.0bpw + ROTG4-k4v4",
                                       8u, rows, shelf::kernel::KVCacheDType::ROTG4,
                                       {4u, 4u, 16u}, stream);
     }
-    run_multi_verify_parity_suite("MultiVerify EXL3-4.0bpw + ROTG4-k4v4", 8u, 24u,
+    run_multi_verify_parity_suite(arena, "MultiVerify EXL3-4.0bpw + ROTG4-k4v4", 8u, 24u,
                                   shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
-    run_multi_verify_parity_suite("MultiVerify EXL3-4.0bpw + ROTG4-k4v4", 4u, 32u,
+    run_multi_verify_parity_suite(arena, "MultiVerify EXL3-4.0bpw + ROTG4-k4v4", 4u, 32u,
                                   shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream,
                                   {19u, 23u, 27u, 31u, 35u});
-    run_multi_verify_parity_suite("MultiVerify EXL3-4.0bpw + ROTG4-k4v4", 16u, 48u,
+    run_multi_verify_parity_suite(arena, "MultiVerify EXL3-4.0bpw + ROTG4-k4v4", 16u, 48u,
                                   shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
     for (uint32_t rows : {17u, 48u, 49u, 64u}) {
-        run_multi_verify_parity_suite("MultiVerify hybrid HC + ROTG4-k4v4", 16u, rows,
+        run_multi_verify_parity_suite(arena, "MultiVerify hybrid HC + ROTG4-k4v4", 16u, rows,
                                       shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream, {}, true);
     }
-    run_multi_verify_parity_suite("MultiVerify EXL3-4.0bpw + ROTG4-k4v4", 8u, 64u,
+    run_multi_verify_parity_suite(arena, "MultiVerify EXL3-4.0bpw + ROTG4-k4v4", 8u, 64u,
                                   shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream,
                                   {19u, 23u, 27u, 31u, 35u});
-    run_multi_verify_parity_suite("MultiVerify EXL3-4.0bpw + ROTG4-k4v4", 16u, 64u,
+    run_multi_verify_parity_suite(arena, "MultiVerify EXL3-4.0bpw + ROTG4-k4v4", 16u, 64u,
                                   shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream,
                                   {19u, 23u, 27u, 31u, 35u});
+    check(arena.shutdown().ok(), "multi verify arena shutdown");
 }
 
 void run_batch(hipStream_t stream) {
-    run_batch_decode_parity_suite("BatchDecode EXL3-4.0bpw + BF16-KV", 2u,
+    auto result = create_test_arena(0, 11ull << 30);
+    if (!context.check(result.ok(), "batch arena create")) return;
+    auto arena = result.release();
+    run_batch_decode_parity_suite(arena, "BatchDecode EXL3-4.0bpw + BF16-KV", 2u,
                                   shelf::kernel::KVCacheDType::BF16, {}, stream);
-    run_batch_decode_parity_suite("BatchDecode EXL3-4.0bpw + BF16-KV", 4u,
+    run_batch_decode_parity_suite(arena, "BatchDecode EXL3-4.0bpw + BF16-KV", 4u,
                                   shelf::kernel::KVCacheDType::BF16, {}, stream);
-    run_batch_decode_parity_suite("BatchDecode EXL3-4.0bpw + BF16-KV", 6u,
+    run_batch_decode_parity_suite(arena, "BatchDecode EXL3-4.0bpw + BF16-KV", 6u,
                                   shelf::kernel::KVCacheDType::BF16, {}, stream);
-    run_batch_decode_parity_suite("BatchDecode EXL3-4.0bpw + BF16-KV", 16u,
+    run_batch_decode_parity_suite(arena, "BatchDecode EXL3-4.0bpw + BF16-KV", 16u,
                                   shelf::kernel::KVCacheDType::BF16, {}, stream);
-    run_batch_decode_parity_suite("BatchDecode EXL3-3.5bpw + ROTG4-k4v4", 4u,
+    run_batch_decode_parity_suite(arena, "BatchDecode EXL3-3.5bpw + ROTG4-k4v4", 4u,
                                   shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
-    run_batch_decode_parity_suite("BatchDecode EXL3-3.5bpw + ROTG4-k4v4", 8u,
+    run_batch_decode_parity_suite(arena, "BatchDecode EXL3-3.5bpw + ROTG4-k4v4", 8u,
                                   shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
-    run_batch_decode_parity_suite("BatchDecode EXL3-3.5bpw + ROTG4-k4v4", 16u,
+    run_batch_decode_parity_suite(arena, "BatchDecode EXL3-3.5bpw + ROTG4-k4v4", 16u,
                                   shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
-    run_batch_decode_parity_suite("BatchDecode EXL3-3.5bpw + ROTG4-k4v4", 24u,
+    run_batch_decode_parity_suite(arena, "BatchDecode EXL3-3.5bpw + ROTG4-k4v4", 24u,
                                   shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
-    run_batch_decode_parity_suite("BatchDecode EXL3-3.5bpw + ROTG4-k4v4", 48u,
+    run_batch_decode_parity_suite(arena, "BatchDecode EXL3-3.5bpw + ROTG4-k4v4", 48u,
                                   shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
-    run_batch_decode_parity_suite("BatchDecode EXL3-3.5bpw + ROTG4-k4v4", 64u,
+    run_batch_decode_parity_suite(arena, "BatchDecode EXL3-3.5bpw + ROTG4-k4v4", 64u,
                                   shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
+    check(arena.shutdown().ok(), "batch decode arena shutdown");
     test_batch_qsa_sparse_over_512_blocks_parity("BatchQsaSparse>512 ROTG4-k4v4", 16u, 16u,
                                                  shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
     test_batch_qsa_sparse_over_512_blocks_parity("BatchQsaSparse>512 BF16-KV", 8u, 2u,

@@ -120,12 +120,14 @@ void test_batch_qsa_sparse_over_512_blocks_parity(
     bool test_boundaries = false);
 void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream);
 void run_batch_decode_parity_suite(
+    shelf::gpu::GpuArena& arena,
     const char* tag,
     uint32_t m_rows,
     shelf::kernel::KVCacheDType kv_dtype,
     shelf::kernel::RotG4KVCacheFormat rot_fmt,
     hipStream_t stream);
 void run_multi_verify_parity_suite(
+    shelf::gpu::GpuArena& arena,
     const char* tag,
     uint32_t num_reqs,
     uint32_t m_rows,

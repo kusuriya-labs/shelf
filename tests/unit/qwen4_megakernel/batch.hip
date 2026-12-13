@@ -3,6 +3,7 @@
 namespace qwen4_megakernel_test {
 
 void run_batch_decode_parity_suite(
+    shelf::gpu::GpuArena& arena,
     const char* tag,
     uint32_t m_rows,
     shelf::kernel::KVCacheDType kv_dtype,
@@ -15,11 +16,7 @@ void run_batch_decode_parity_suite(
     const uint32_t kTotalPages = std::max(8u, m_rows) * kPagesPerSeq;
     const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
 
-    const uint64_t arena_mib = m_rows > 16u ? 6144ull : 4096ull;
-    auto arena_res = create_test_arena(0, arena_mib * 1024ull * 1024ull);
-    check(arena_res.ok(), "batch decode arena create");
-    if (!arena_res.ok()) return;
-    shelf::gpu::GpuArena arena = arena_res.release();
+    if (!context.check(arena.rewind(0u, stream).ok(), "batch decode rewind")) return;
 
     q4::Qwen4ExpRankWeights weights;
     std::mt19937 rng(20261206u + m_rows);
@@ -40,15 +37,9 @@ void run_batch_decode_parity_suite(
         setenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL", enable_mega ? "1" : "0", 1);
         setenv("SHELF_QWEN35_PERF_STATS", "1", 1);
 
-        auto run_arena_res = create_test_arena(
-            0, (m_rows > 16u ? 5120ull : 2048ull) * 1024ull * 1024ull);
-        check(run_arena_res.ok(), "batch decode run arena");
-        if (!run_arena_res.ok()) return;
-        shelf::gpu::GpuArena run_arena = run_arena_res.release();
-
-        auto slots = st::SequenceSlotPool::create(run_arena, m_rows, kPagesPerSeq);
-        auto gdn = st::GdnStatePool::create(run_arena, m_rows, gdn_layout);
-        auto kv = st::PagedKVPool::create(run_arena, kTotalPages, kPageTokens, 10u, 2u, 256u, kv_dtype, rot_fmt);
+        auto slots = st::SequenceSlotPool::create(arena, m_rows, kPagesPerSeq);
+        auto gdn = st::GdnStatePool::create(arena, m_rows, gdn_layout);
+        auto kv = st::PagedKVPool::create(arena, kTotalPages, kPageTokens, 10u, 2u, 256u, kv_dtype, rot_fmt);
         check(slots.ok() && gdn.ok() && kv.ok(), "batch decode pools");
 
         std::vector<st::PagedSequenceState> seqs;
@@ -84,7 +75,7 @@ void run_batch_decode_parity_suite(
         ec.external_hidden_width = 2048u;
 
         auto ex_res = q35::create_executor(std::move(input), slots.value(), gdn.value(),
-                                           kv.value(), run_arena, ec);
+                                           kv.value(), arena, ec);
         if (!ex_res.ok()) {
             std::fprintf(stderr, "batch decode create_executor err (mega=%d m=%u): %s\n",
                          int(enable_mega), m_rows, ex_res.status().message().c_str());
@@ -159,8 +150,8 @@ void run_batch_decode_parity_suite(
         }
 
         for (uint32_t m = 0u; m < m_rows; ++m)
-            (void)st::release_paged_sequence_state(seqs[m], stream);
-        (void)q35::executor_shutdown(ex);
+            check(st::release_paged_sequence_state(seqs[m], stream).ok(), "batch decode release sequence");
+        check(q35::executor_shutdown(ex).ok(), "batch decode executor shutdown");
         unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
         unsetenv("SHELF_QWEN4_35B_BATCH_MEGAKERNEL");
         unsetenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL");
@@ -169,7 +160,9 @@ void run_batch_decode_parity_suite(
 
     std::vector<float> ref_logits, mega_logits;
     uint64_t ref_launches = 0u, mega_launches = 0u;
+    const auto weights_end = arena.used();
     run_once(false, ref_logits, ref_launches);
+    if (!context.check(arena.rewind(weights_end, stream).ok(), "batch decode release reference workspace")) return;
     run_once(true, mega_logits, mega_launches);
     std::printf("[%s M=%u] launches std=%llu mega=%llu\n", tag, m_rows,
                 static_cast<unsigned long long>(ref_launches),
@@ -198,6 +191,7 @@ void run_batch_decode_parity_suite(
 }
 
 void run_multi_verify_parity_suite(
+    shelf::gpu::GpuArena& arena,
     const char* tag,
     uint32_t num_reqs,
     uint32_t m_rows,
@@ -213,11 +207,7 @@ void run_multi_verify_parity_suite(
     const uint32_t kTotalPages = std::max(8u, num_reqs) * kPagesPerSeq;
     const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
 
-    const uint64_t arena_mib = m_rows > 16u ? 6144ull : 4096ull;
-    auto arena_res = create_test_arena(0, arena_mib * 1024ull * 1024ull);
-    check(arena_res.ok(), "multi verify arena create");
-    if (!arena_res.ok()) return;
-    shelf::gpu::GpuArena arena = arena_res.release();
+    if (!context.check(arena.rewind(0u, stream).ok(), "multi verify rewind")) return;
 
     q4::Qwen4ExpRankWeights weights;
     std::mt19937 rng(20261206u + m_rows * 17u + num_reqs + (hybrid_hc ? 97u : 0u));
@@ -473,11 +463,12 @@ void run_multi_verify_parity_suite(
         return out;
     };
 
+    std::fprintf(stderr, "[%s R=%u M=%u] reference start\n", tag, num_reqs, m_rows);
     const auto weights_end = arena.used();
     auto ref_res = run_once(false);
     if (!context.check(arena.rewind(weights_end, stream).ok(), "multi verify release reference workspace")) return;
+    std::fprintf(stderr, "[%s R=%u M=%u] megakernel start\n", tag, num_reqs, m_rows);
     auto mega_res = run_once(true);
-    check(arena.shutdown().ok(), "multi verify arena shutdown");
     std::printf("[%s R=%u M=%u] launches std=%llu mega=%llu\n", tag, num_reqs, m_rows,
                 static_cast<unsigned long long>(ref_res.launches),
                 static_cast<unsigned long long>(mega_res.launches));
