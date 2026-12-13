@@ -3,6 +3,8 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
+import subprocess
 from pathlib import Path
 import struct
 import tempfile
@@ -127,9 +129,36 @@ def _value_of(argv: list[str], flag: str) -> str | None:
 
 
 class ServerAutoTpDefaultTest(unittest.TestCase):
+    def setUp(self):
+        self.compute = os.environ.get("SHELF_COMPUTE", str(path.parents[3] / "build/shelf-compute"))
+        env = patch.dict(os.environ, SHELF_COMPUTE=self.compute)
+        env.start()
+        self.addCleanup(env.stop)
+
     def _write_dir(self, root: Path, name: str, cfg: dict, manifest: dict | None = None) -> Path:
         mdir = root / name
         mdir.mkdir(parents=True, exist_ok=True)
+        text = cfg.get("text_config")
+        if text:
+            defaults = dict(hidden_size=2048, num_hidden_layers=4, linear_key_head_dim=128,
+                            linear_value_head_dim=128, linear_conv_kernel_dim=4, vocab_size=248320,
+                            rms_norm_eps=1e-6, max_position_embeddings=262144,
+                            layer_types=["linear_attention"] * 3 + ["full_attention"])
+            if "num_experts" in text:
+                defaults.update(num_experts_per_tok=8)
+            if "ple_layer_ids" in text:
+                defaults.update(hc_lowrank=64, ple_embed_dim=384, ngram_size=4, heads_per_ngram=2,
+                                ngram_vocab_size_base=1024, split_ngram_parts=1, eos_token_id=248044,
+                                indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=64,
+                                indexer_budget=512, indexer_compress_ratio=16)
+            cfg["text_config"] = {**defaults, **text}
+        qc = cfg.get("quantization_config", {})
+        if qc.get("quant_method") == "fp8":
+            qc["weight_block_size"] = [128, 128]
+        if qc.get("quant_method") == "quark":
+            qc["global_quant_config"] = {"weight": {
+                "dtype": "fp4", "qscheme": "per_group", "group_size": 32, "scale_format": "e8m0",
+            }}
         (mdir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         if manifest is not None:
             (mdir / "shelf_quantization.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -180,17 +209,30 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fn_exl3 = self._write_dir(root, "fn_exl3", _flash_next_config(quant_method="exl3"))
+            gate = "model.language_model.layers.0.mlp.experts.0.gate_proj.weight"
+            base = {"format": "shelf-fpx-safetensors", "aliases": {gate: "expert"}}
+            v4 = {
+                "domain": "weight", "logical_shape": [640, 2048],
+                "quant": {"encoding": "exl3_trellis"},
+                "layout": {"layout_id": "exl3_trellis_v1", "physical_shape": [128, 40, 64]},
+                "payloads": [
+                    {"role": role, "tensor": role, "dtype": dtype, "shape": shape, "crc32": "00000000"}
+                    for role, dtype, shape in (("codes", "U8", [128, 40, 64]), ("suh", "FP16", [2048]),
+                                               ("svh", "FP16", [640]), ("marker", "I32", []))
+                ],
+            }
             fn_manifest_v3 = self._write_dir(
                 root,
                 "fn_v3",
                 _flash_next_config(quant_method=None),
-                manifest={"tensors": {"x": {"encoding": "exl3_trellis_mul24_int8"}}},
+                manifest={**base, "format_version": 3,
+                          "tensors": {"expert": {"encoding": "exl3_trellis_mul24_int8"}}},
             )
             fn_manifest_v4 = self._write_dir(
                 root,
                 "fn_v4",
                 _flash_next_config(quant_method=None),
-                manifest={"format_version": 4, "tensors": {"x": {"quant": {"encoding": "exl3_trellis"}}}},
+                manifest={**base, "format_version": 4, "tensors": {"expert": v4}},
             )
             for mdir in (fn_exl3, fn_manifest_v3, fn_manifest_v4):
                 o2 = server.parse_args(["--model-dir", str(mdir), "--device", "0,1"])
@@ -217,53 +259,49 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
             m2 = server.parse_args(["--model-dir", str(fn_mxfp4), "--device", "0,1"])
             self.assertEqual((m2.tensor_parallel, m2.expert_parallel, m2.backbone_tp), (2, 1, 0))
             m4 = server.parse_args(["--model-dir", str(fn_mxfp4), "--device", "0,1,2,3"])
-            self.assertEqual((m4.tensor_parallel, m4.expert_parallel, m4.backbone_tp), (4, 1, 0))
+            self.assertEqual((m4.tensor_parallel, m4.expert_parallel, m4.backbone_tp), (1, 4, 2))
+            bf16 = self._write_dir(root, "fn_bf16", _flash_next_config(quant_method=None))
+            self._expect_parse_error(["--model-dir", str(bf16), "--device", "0,1"], "routed experts")
+            bad = self._write_dir(root, "bad", _flash_next_config(), manifest={"tensors": {}})
+            self._expect_parse_error(["--model-dir", str(bad), "--device", "0,1"], "format_version")
 
     def test_hy4_flash_auto_parallel(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             hy4 = self._write_dir(root, "hy4", {"model_type": "hy_v4_flash"})
 
-            o4 = server.parse_args([
-                "--model-dir", str(hy4), "--placement", "owners.json", "--device", "0,1,2,3",
-            ])
-            self.assertEqual((o4.tensor_parallel, o4.expert_parallel, o4.backbone_tp), (4, 1, 0))
-            self.assertTrue(o4._parallel_auto)
-            o4.compute = "shelf-compute"
-            argv4 = server.build_compute_argv(o4)
-            self.assertEqual(_value_of(argv4, "--tensor-parallel"), "4")
-            self.assertEqual(_value_of(argv4, "--expert-parallel"), "1")
+            def args(devices, groups):
+                owners = root / f"owners-{groups}.json"
+                owners.write_text(json.dumps([[i % groups for i in range(512)]] * 41))
+                return ["--model-dir", str(hy4), "--placement", str(owners), "--device", devices]
 
-            o2 = server.parse_args([
-                "--model-dir", str(hy4), "--placement", "owners.json", "--device", "0,1",
-            ])
-            self.assertEqual((o2.tensor_parallel, o2.expert_parallel, o2.backbone_tp), (2, 1, 0))
-            self.assertTrue(o2._parallel_auto)
+            for devices, groups, tp, ep in (("0,1,2,3", 4, 4, 1), (" 1 , 00 ", 1, 2, 1),
+                                            ("0,1", 2, 1, 2), ("0,1,2", 3, 1, 3)):
+                opts = server.parse_args(args(devices, groups))
+                self.assertEqual((opts.tensor_parallel, opts.expert_parallel, opts.backbone_tp), (tp, ep, 0))
+                self.assertTrue(opts._parallel_auto)
+                opts.compute = self.compute
+                argv = server.build_compute_argv(opts)
+                self.assertEqual(_value_of(argv, "--tensor-parallel"), str(tp) if tp > 1 else None)
+                self.assertEqual(_value_of(argv, "--expert-parallel"), str(ep))
+                result = subprocess.run([*argv, "--resolve-parallel"], capture_output=True, text=True, check=True)
+                self.assertEqual(json.loads(result.stdout), dict(tensor_parallel=tp, expert_parallel=ep, backbone_tp=0))
+                self.assertNotIn("AUTO_PARALLEL", result.stderr)
 
-            o3 = server.parse_args([
-                "--model-dir", str(hy4), "--placement", "owners.json", "--device", "0,1,2",
-            ])
-            self.assertEqual((o3.tensor_parallel, o3.expert_parallel, o3.backbone_tp), (1, 3, 0))
-            self.assertTrue(o3._parallel_auto)
-            o3.compute = "shelf-compute"
-            argv3 = server.build_compute_argv(o3)
-            self.assertIsNone(_value_of(argv3, "--tensor-parallel"))
-            self.assertEqual(_value_of(argv3, "--expert-parallel"), "3")
-
-            self._expect_parse_error(
-                ["--model-dir", str(hy4), "--device", "0,1,2"],
-                "EP=3 には Hy4 の配置表が必要です",
-            )
-            self._expect_parse_error(
-                ["--model-dir", str(hy4), "--placement", "owners.json", "--device", "0,1,2,3,4"],
-                "1〜4 台",
-            )
-
-            no_place = server.parse_args(["--model-dir", str(hy4), "--device", "0,1,2,3"])
-            self.assertEqual((no_place.tensor_parallel, no_place.expert_parallel), (4, 1))
-            with self.assertRaises(SystemExit) as ctx:
-                asyncio.run(server._serve(no_place))
-            self.assertIn("--placement", str(ctx.exception))
+            for devices in ("0,1", "0,1,2", "0,1,2,3"):
+                self._expect_parse_error(["--model-dir", str(hy4), "--device", devices], "--placement")
+            self._expect_parse_error(args("0,1,2,3,4", 4), "1〜4 台")
+            self._expect_parse_error(args("0,1,2", 4), "owner")
+            invalid = args("0,1", 1)
+            Path(invalid[3]).write_text(json.dumps([[2**32] * 512] * 41))
+            self._expect_parse_error(invalid, "rank")
+            invalid = args("0,1", 1)
+            Path(invalid[3]).write_text(json.dumps([[]] * 41))
+            self._expect_parse_error(invalid, "expert")
+            self._expect_parse_error(args("0,1", 1) + ["--max-concurrent-requests", "17"], "1〜16")
+            explicit = server.parse_args(args("0,1,2,3", 2) + ["--tp", "2", "--ep", "2"])
+            self.assertFalse(explicit._parallel_auto)
+            self.assertEqual((explicit.tensor_parallel, explicit.expert_parallel), (2, 2))
 
     def test_qwen35_dense_moe_and_single_gpu_only_models(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -280,7 +318,14 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
 
             moe = self._write_dir(root, "q36_moe", _qwen36_moe_config(quant_method="exl3", moe_inter=512))
             m2 = server.parse_args(["--model-dir", str(moe), "--device", "0,1"])
-            self.assertEqual((m2.tensor_parallel, m2.expert_parallel), (2, 1))
+            self.assertEqual((m2.tensor_parallel, m2.expert_parallel), (1, 2))
+            mx = self._write_dir(root, "q36_mx", _qwen36_moe_config(quant_method="quark"))
+            for n in (2, 4):
+                devices = ",".join(map(str, range(n)))
+                o = server.parse_args(["--model-dir", str(mx), "--device", devices])
+                self.assertEqual((o.tensor_parallel, o.expert_parallel), (2, 1) if n == 2 else (1, 4))
+            bf16 = self._write_dir(root, "q36_bf16", _qwen36_moe_config(quant_method=None))
+            self._expect_parse_error(["--model-dir", str(bf16), "--device", "0,1"], "routed experts")
             moe_unaligned = self._write_dir(root, "q36_moe_640", _qwen36_moe_config(quant_method="exl3", moe_inter=640))
             mu2 = server.parse_args(["--model-dir", str(moe_unaligned), "--device", "0,1"])
             self.assertEqual((mu2.tensor_parallel, mu2.expert_parallel, mu2.backbone_tp), (1, 2, 0))
@@ -301,6 +346,16 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
             q4 = self._write_dir(root, "q4", _qwen4_35b_config(quant_method="exl3"))
             fn = self._write_dir(root, "fn", _flash_next_config(quant_method="exl3"))
 
+            with patch.object(server.subprocess, "run", side_effect=AssertionError("unexpected auto resolution")):
+                for flag, degree in (("--tp", "1"), ("--ep", "1"), ("--pp", "1"), ("--dp", "1"),
+                                     ("--backbone-tp", "0"), ("--backbone-tp", "2")):
+                    self._expect_parse_error(["--model-dir", str(q4), "--device", "0,1", flag, degree],
+                                             "--backbone-tp > 1" if degree == "2" else "--device expects 1")
+                for bad in ("0,00", "0,-1", "0,  ", ",1", "0,", "0,+1", "65536", "-0"):
+                    self._expect_parse_error(["--model-dir", str(q4), "--device", bad], "--device")
+                single = server.parse_args(["--model-dir", str(q4), "--device", " 00 "])
+                self.assertFalse(single._parallel_auto)
+                self.assertEqual(single.device, "0")
             ep2 = server.parse_args(["--model-dir", str(q4), "--device", "0,1", "--expert-parallel", "2"])
             self.assertEqual((ep2.tensor_parallel, ep2.expert_parallel, ep2.backbone_tp), (1, 2, 0))
             self.assertFalse(ep2._parallel_auto)
@@ -340,6 +395,28 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
                 ["--model-dir", str(q4), "--device", "0,1", "--kv-tier-dir", str(root / "tier")],
                 "--kv-tier-dir requires single-rank single-replica execution",
             )
+
+    def test_child_replays_resolved_degrees(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for cfg, devices in ((_qwen4_35b_config(), " 03 , 1 "), (_flash_next_config(), "0,1"),
+                                 (_flash_next_config(quant_method="quark"), "0,1,2,3"),
+                                 (_qwen36_moe_config(), "0,1,2,3")):
+                model = self._write_dir(Path(tmp), "model", cfg)
+                opts = server.parse_args(["--model-dir", str(model), "--device", devices])
+                opts.compute = self.compute
+                argv = server.build_compute_argv(opts)
+                self.assertEqual(argv.count("--device"), 1)
+                self.assertEqual(_value_of(argv, "--device"), opts.device)
+                self.assertNotIn("--resolve-parallel", argv)
+                result = subprocess.run([*argv, "--resolve-parallel"], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), dict(
+                    tensor_parallel=opts.tensor_parallel, expert_parallel=opts.expert_parallel,
+                    backbone_tp=opts.backbone_tp))
+            for output in ("{}", "invalid", '{"tensor_parallel":true,"expert_parallel":2,"backbone_tp":0}'):
+                with patch.object(server.subprocess, "run", return_value=SimpleNamespace(
+                        returncode=0, stdout=output)):
+                    self._expect_parse_error(["--model-dir", str(model), "--device", "0,1"], "invalid shelf-compute")
 
     def test_serve_meta_and_banner_report_auto_parallel(self):
         class FakeCompute:

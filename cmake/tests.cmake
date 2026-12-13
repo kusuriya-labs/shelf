@@ -128,7 +128,8 @@ set_tests_properties(test_server_ja_langmix_guard PROPERTIES LABELS "cpu;require
 add_test(NAME test_server_mtp_default COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_server_mtp_default.py")
 set_tests_properties(test_server_mtp_default PROPERTIES LABELS "cpu;required")
 add_test(NAME test_server_auto_tp_default COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_server_auto_tp_default.py")
-set_tests_properties(test_server_auto_tp_default PROPERTIES LABELS "cpu;required")
+set_tests_properties(test_server_auto_tp_default PROPERTIES LABELS "cpu;required"
+    ENVIRONMENT "SHELF_COMPUTE=$<TARGET_FILE:shelf-compute>")
 shelf_add_test(NAME test_auto_parallel_policy SOURCE unit/test_auto_parallel_policy.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime shelf_models shelf_hy4_flash)
 target_sources(test_auto_parallel_policy PRIVATE "${CMAKE_SOURCE_DIR}/src/apps/compute/compute_cli.cpp")
 target_include_directories(test_auto_parallel_policy PRIVATE "${CMAKE_SOURCE_DIR}/src")

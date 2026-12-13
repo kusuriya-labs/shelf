@@ -28,20 +28,28 @@ TP 0 1 0 1 0 1 0 1
 
 1 レプリカあたりの GPU 数は `PP × EP × TP` である。`--device` には PP → EP → TP の順で GPU を指定する。`shelf-server` でデータ並列（DP）を使う場合は、レプリカごとに同じ順で合計 `DP × PP × EP × TP` 個の異なる GPU を並べる。
 
-## 複数 GPU 最小起動時の推奨 `TP` 自動選択
+## 複数 GPU での自動選択
 
-`shelf-server` および `shelf-compute`（`hy4` サブコマンド含む）で、並列フラグ（`--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` / `--data-parallel` / `--backbone-tp`）を一切指定せずに複数 GPU（例: `--device 0,1` や `--device 0,1,2,3`）を渡すと、モデルと GPU 枚数に応じた推奨並列構成を自動選択する。
+`shelf-server` と `shelf-compute` は、複数の GPU を `--device` で指定し、並列フラグをすべて省略すると、次の構成を選ぶ。表では 1 の並列度を省略した。実際に起動できるかは各 GPU の空き容量や接続にも依存する。
 
-| モデル / 量子化 | 2 GPU（`--device 0,1`） | 4 GPU（`--device 0,1,2,3`） | 3 GPU など非 2 のべき乗 |
-| --- | --- | --- | --- |
-| `Qwen4-35B-A3B` (EXL3-INT8) | `TP=2, EP=1` | `TP=4, EP=1` | エラー（1 / 2 / 4 GPU または明示指定を案内） |
-| `Qwen3.8-Flash-Next` (EXL3-INT8) | `EP=2, TP=1, BB-TP=2`（EXL3 は `TP=2` 非対応のため自動選択） | `TP=4, EP=1`（永続 Megakernel） | エラー |
-| `Qwen3.8-27B` / `Qwen3.6-35B-A3B` | `TP=2, EP=1` | `TP=4, EP=1` | エラー |
-| `Hy4-Flash`（`--placement` 併用） | `TP=2, EP=1` | `TP=4, EP=1` | 3 GPU は `EP=3, TP=1` を自動選択（5 台以上はエラー） |
-| 単一 GPU 専用（`PLaMo 3` / `Hy-MT3`） | エラー（`shelf-server` では `--data-parallel` を案内） | エラー | エラー |
+| モデルと重みの形式 | 2 GPU | 4 GPU |
+| --- | --- | --- |
+| Qwen4-35B-A3B EXL3-INT8 | TP=2 | TP=4 |
+| Qwen4-35B-A3B Block FP8 | TP=2 | EP=4 |
+| Qwen3.8-Flash-Next EXL3-INT8 | EP=2、BB-TP=2 | TP=4 |
+| Qwen3.8-Flash-Next Quark MXFP4 | TP=2 | EP=4、BB-TP=2 |
+| Qwen3.8-27B（EXL3-INT8、Block FP8、MXFP4、BF16） | TP=2 | TP=4 |
+| Qwen3.6-35B-A3B EXL3-INT8 | EP=2 | EP=4 |
+| Qwen3.6-35B-A3B Quark MXFP4 | TP=2 | EP=4 |
+| Hy4-Flash（`--placement` 必須） | 所有者が 0 のみなら TP=2、1 を含む場合は EP=2 | TP=4 |
 
-- 並列フラグを 1 つでも明示指定した場合（例: `--expert-parallel 2`、`--tensor-parallel 1`、`--data-parallel 2`、`--pipeline-parallel 2`）は自動選択を行わず、指定通りの構成・検証ロジックを使用する。`EP` は高並列帯（例: `c=16`）や 3 GPU などの非 2 のべき乗構成向けの明示オプションとして利用できる。
-- 自動選択された構成は `shelf-server` の起動バナー（`Parallel: ... (auto)`）および `GET /v1/meta`（`tensor_parallel` / `expert_parallel` / `backbone_tp` / `parallel_mode: "auto"`）、`shelf-compute` の stderr（`AUTO_PARALLEL: ...`）に表示される。
+- 3 GPU の自動選択は Hy4-Flash の EP=3 に限る。Hy4-Flash の 4 bpw 本体は 32 GiB の GPU 2 枚には収まらない。5 GPU 以上は自動選択できない。[配置表の生成方法](hy4_flash.md)を参照。
+- Flash-Next の MXFP4 は 4 分割した幅 160 が 64 の倍数にならず、EXL3 専用の Mod-4 分割も使えない。BF16 の routed expert は Flash-Next で非対応。Qwen3.6-35B-A3B の EXL3 は routed expert に TP=1 が必要で、BF16 の MoE は単一 GPU 専用である。MXFP4 でも KV ヘッドが 2 個のため、4 枚では EP を使う。
+- PLaMo 3 と Hy-MT3 は単一 GPU で実行する。サーバーで複数レプリカを使う場合は `--data-parallel` を明示する。Inkling-2 は単一 GPU の専用サブコマンドで実行する。
+- `--tensor-parallel`、`--expert-parallel`、`--pipeline-parallel`、`--backbone-tp`、サーバーの `--data-parallel` のいずれかを明示すると、既定値と同じ値でも自動選択を行わない。Hy4 のサブコマンドは TP と EP のみを受け付ける。明示した台数と構成が合わない場合はエラーになる。
+- サーバーは起動バナーと `GET /v1/meta` の `tensor_parallel`、`expert_parallel`、`backbone_tp`、`parallel_mode` に結果を表示する。自動選択時は `parallel_mode` が `auto` になる。`shelf-compute` を直接起動すると、自動選択した構成を標準エラーに `AUTO_PARALLEL:` として出力する。
+
+次は並列構成を明示する例である。
 
 ```bash
 ./build/shelf-server \
@@ -57,13 +65,13 @@ TP 0 1 0 1 0 1 0 1
 
 | モデル | model_type | 構造 | 量子化 | PP | EP | TP |
 | --- | --- | --- | --- | --- | --- | --- |
-| `Qwen3.8-27B-Quark-AWQ-MXFP4` | `qwen3_5` | dense / 64 層 | MXFP4 | 対応 | — | 2 |
-| `Qwen3.8-27B-EXL3-INT8-4bpw` | `qwen3_5` | dense / 64 層 | EXL3 INT8 4bpw | 対応 | — | 2 |
+| `Qwen3.8-27B-Quark-AWQ-MXFP4` | `qwen3_5` | dense / 64 層 | MXFP4 | 対応 | — | 2 / 4 |
+| `Qwen3.8-27B-EXL3-INT8-4bpw` | `qwen3_5` | dense / 64 層 | EXL3 INT8 4bpw | 対応 | — | 2 / 4 |
 | `Qwen3.8-Flash-Next-Quark-MXFP4` | `qwen4_exp` | MoE / 48 層 / 512 expert | MXFP4 | 対応 | 2 / 4 | 2 |
 | `Qwen3.8-Flash-Next-EXL3-INT8-3.05bpw` | `qwen4_exp` | MoE / 48 層 / 512 expert | EXL3 INT8 3.05bpw | 対応 | 2 / 4 | 1 / 4 |
-| `Qwen3.8-Flash-Next-EXL3-INT8-4bpw` | `qwen4_exp` | MoE / 48 層 / 512 expert | EXL3 INT8 4bpw | 未計測 | 4 | 1 / 4 |
+| `Qwen3.8-Flash-Next-EXL3-INT8-4bpw` | `qwen4_exp` | MoE / 48 層 / 512 expert | EXL3 INT8 4bpw | 未計測 | 2 / 4 | 1 / 4 |
 | `Qwen3.8-Flash-Next-DFlash2` | `qwen3` | drafter / 5 層 | — | 未対応 | — | 1 |
-| `Qwen4-35B-A3B-EXL3-INT8-4bpw` | `qwen4_moe` | MoE / 40 層 / 256 expert | EXL3 INT8 4bpw | 未計測 | 2 | 2 |
+| `Qwen4-35B-A3B-EXL3-INT8-4bpw` | `qwen4_moe` | MoE / 40 層 / 256 expert | EXL3 INT8 4bpw | 未計測 | 2 / 4 | 2 / 4 |
 
 - `qwen4_exp` の PP は各ステージが担当する層、QSA state、PLE state を持つ。
   stage 間では HyperConnection の stream 全体（`hc_count * hidden_size`）を
@@ -75,8 +83,7 @@ TP 0 1 0 1 0 1 0 1
   `Qwen3.8-Flash-Next`（`moe_intermediate_size = 640 = 5 × 128`）では、TP=2 で均等に分けると各ランクの幅が 320 になり、この条件を満たさない。2 GPU で `3.05bpw` を使う場合は EP=2 とし、バックボーンだけを 2 分割する。
   また 4 GPU の `TP=4, EP=1`（`--tensor-parallel 4 --expert-parallel 1`）では、EXL3 INT8 の
   128 要素のブロックを各ランクに 1 個ずつ割り当て、残る 1 個を `expert_id % 4` のランクに配置する（Mod-4 分割）。
-- dense model は EP で何も分割せず、EP グループごとに同じ計算を複製する
-  （EP を増やしても高速化しない）。
+- Qwen3.8-27B は dense モデルのため、EP は使用しない。
 - MTP は PP と併用できない。モデルごとの条件は [MTP の設定](server.md#mtp-speculative-decoding)を参照。
 
 ## 制約
@@ -102,7 +109,7 @@ EP=4 と `--backbone-tp 2` の組み合わせでは、より近い組み合わ�
 全方向 P2P が有効な環境では、層間のデバイス側バリアと末尾の `tp_argmax` までを単一の連続
 HIP Graph で再生する（`SHELF_TP_CONTINUOUS_GRAPH=0` で従来の分割グラフ経路へ切り替え可能）。
 
-Hy4-Flash EXL3-INT8 4 bpw は `shelf-compute hy4 generate` に FP8 Engram 表（`--engram-dir`）と TP=4・EP=1
+Hy4-Flash EXL3-INT8 4 bpw を 4 枚で使う場合は `shelf-compute hy4 generate` に FP8 Engram 表（`--engram-dir`）と TP=4・EP=1
 または TP=2・EP=2 に対応する配置表を渡す。DFly2 を使う場合は `--dfly-dir`
 でドラフトモデルを指定する。[配置表の生成と起動例](hy4_flash.md)
 

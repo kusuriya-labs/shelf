@@ -3,7 +3,7 @@
 単一request推論アプリ。greedy / temperature / top-k / top-p / min-p / presence_penalty デコード。BF16 modelと量子化model
 （`shelf_quantization.json` による自動検出）の両方に対応。
 
-通常の単発実行と `--serve-stdio` は、指定を省略すると BF16 KV、MTP 無効、コンテキスト長 512 で動作する。`--kv-cache-dtype auto` は対応する Qwen で `rotg4:k4v4`（`--kv-tier-dir` 併用時は `rotg4:k4v4:s0`）、その他で `bf16` を選ぶ。`--max-seq-len auto` はモデルの上限と 131,072 の小さい方を目標とし、KV 容量が足りない場合に縮小する。単発生成では入力と生成指定の合計が確定した上限を超えるとエラーになる。数値を明示した場合は縮小しない。標準入出力で接続するクライアントは `pong.capabilities.max_seq_len` で確定値を取得できる。並列フラグ（`--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` / `--backbone-tp`）を省略して複数 GPU（例: `--device 0,1`、`--device 0,1,2,3`）を指定した場合は、モデル対応の推奨 `TP`（`Qwen3.8-Flash-Next` EXL3 2 GPU は `EP=2 + BB-TP=2`、`Hy4-flash` 4 GPU は `TP=4, EP=1`）を自動選択し、stderr へ `AUTO_PARALLEL:` を出力する。詳細は [multi-gpu.md](multi-gpu.md) を参照。
+通常の単発実行と `--serve-stdio` は、指定を省略すると BF16 KV、MTP 無効、コンテキスト長 512 で動作する。`--kv-cache-dtype auto` は対応する Qwen で `rotg4:k4v4`（`--kv-tier-dir` 併用時は `rotg4:k4v4:s0`）、その他で `bf16` を選ぶ。`--max-seq-len auto` はモデルの上限と 131,072 の小さい方を目標とし、KV 容量が足りない場合に縮小する。単発生成では入力と生成指定の合計が確定した上限を超えるとエラーになる。数値を明示した場合は縮小しない。標準入出力で接続するクライアントは `pong.capabilities.max_seq_len` で確定値を取得できる。並列フラグ（`--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` / `--backbone-tp`）を省略して複数 GPU（例: `--device 0,1`、`--device 0,1,2,3`）を指定した場合は、モデルと量子化方式に合う並列構成（`Qwen3.8-Flash-Next` EXL3 2 GPU は `EP=2 + BB-TP=2`、`Hy4-flash` 4 GPU は `TP=4, EP=1`）を自動選択し、stderr へ `AUTO_PARALLEL:` を出力する。詳細は [multi-gpu.md](multi-gpu.md) を参照。
 
 PLaMo 3 Translate（**実験的対応**）0.8B / 2B / 8B の BF16 checkpoint は単一 GPU の `shelf-compute` で利用できる。
 2B の EXL3-INT8（mul24）checkpoint も `--model-dir` に指定できる。
@@ -71,9 +71,10 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--prefill-decode-interval N` | prefill が N 回連続したら decode を優先する（既定 1、0 で無効） |
 | `--ple-prefetch 0\|1` | prefetch the next PLE rows during prefill (default 1) |
 | `--ple-prefault 0\|1` | prefault mmap PLE table on load when RAM allows (default 1) |
-| `--device N\|N,M` | GPU device(s); when parallel flags are omitted and multiple GPUs are given, selects recommended TP (or EP+BB-TP when TP is unsupported); otherwise count must match pipeline_parallel * expert_parallel * tensor_parallel (default 0) |
-| `--tensor-parallel N` | tensor parallel degree 1 \| 2 \| 4 (default 1; auto on multi-GPU when omitted) |
-| `--expert-parallel N` | expert parallel degree 1 \| 2 \| 4 (default 1, alias --ep; explicit option for high-concurrency or non-power-of-two setups) |
+| `--device N\|N,M` | distinct GPU indices (default 0); without parallel flags, select TP or EP for supported multi-GPU models |
+| `--resolve-parallel` | print TP, EP and backbone TP as JSON and exit before GPU initialization |
+| `--tensor-parallel N` | tensor parallel degree 1 \| 2 \| 4 (default 1 outside auto mode) |
+| `--expert-parallel N` | expert parallel degree 1 \| 2 \| 4 (default 1 outside auto mode, alias --ep) |
 | `--backbone-tp N` | backbone TP degree within EP stage 0 \| 1 \| 2 (default 0 = auto) |
 | `--pipeline-parallel N` | pipeline-parallel stage count (default 1) |
 | `--kv-cache-dtype TYPE` | auto \| bf16 \| fp8 \| rotg4 \| rotg4:k4v4 \| rotg4:k5v4[:s0\|s16] (default bf16) |
@@ -453,10 +454,17 @@ Qwen3.5 / 3.8 Dense モデルおよび `Qwen3.8-Flash-Next`（`qwen4exp`, 単一
 
 ### tensor parallel
 
+`--resolve-parallel` で TP、EP、バックボーンの TP を JSON で確認できる。GPU の初期化や重みのロードは行わない。GPU の可視範囲、空き容量、接続は起動時に確認する。
+
+```bash
+./build/shelf-compute --resolve-parallel --model-dir "$MODEL" --device 0,1
+./build/shelf-compute hy4 serve --resolve-parallel --device 0,1,2 --placement owners.json
+```
+
 `--tensor-parallel 2` で 2 GPU の tensor parallel 実行。`--device` に rank ごとの GPU を
 カンマ区切りで指定する（例 `--device 0,1`、非連続な `--device 0,2` も可）。
-`--device` の既定は `0` であり、`--tensor-parallel 2` のときは 2 個の指定が必須である
-（例 `--device 0,1`）。個数が `--tensor-parallel` と一致しない場合・重複している場合・
+`--device` の既定は `0` であり、TP だけを `--tensor-parallel 2` としたときは 2 個の指定が必須である
+（例 `--device 0,1`）。個数が `PP × EP × TP` と一致しない場合・重複している場合・
 可視 device を超える場合は明示エラー。model weight は rank ごとに
 順次 load するため load 時間は単 GPU より長い。MoE では backbone に加えて
 routed expert の行列も TP 分割する。EXL3 INT8 は local の N / K が 128 の倍数で

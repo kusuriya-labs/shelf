@@ -74,6 +74,7 @@ struct ComputeOptions {
     bool backbone_tp_explicit = false;
     bool pipeline_parallel_explicit = false;
     bool parallel_auto = false;
+    bool resolve_parallel_only = false;
     std::string kv_cache_dtype = "bf16";
     unsigned long kv_vram_tokens = shelf::state::kv_vram_tokens_override();
     unsigned long kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;

@@ -1,8 +1,19 @@
 # Hy4-flash の実行
 
-Hy4-flash の 4 bpw EXL3-INT8 checkpoint、FP8 Engram、対応する DFly checkpoint を使用する。対象 GPU は gfx1201 の R9700 であり、`--device`（例: `--device 0` や `--device 0,1,2,3`）または `ROCR_VISIBLE_DEVICES` で使用する GPU を指定する。`--device` の番号は `ROCR_VISIBLE_DEVICES` 適用後の可視 GPU を 0 から数え、指定順にランクへ割り当てる。重複や範囲外の番号は指定できない。`shelf-server` の既定は `0` で、複数 GPU では全ランクを明示する。`shelf-compute hy4` は省略時に可視 GPU 全台を使う。`--tensor-parallel` と `--expert-parallel` をともに省略した場合、4 GPU では `TP=4, EP=1`、2 GPU では `TP=2, EP=1`、3 GPU では `EP=3, TP=1` を自動選択する（明示指定時はその構成を優先）。FP8 Engram はホストメモリに置くため、VRAM とは別に約 61 GiB の空きメモリが必要である。
+Hy4-flash の 4 bpw EXL3-INT8 checkpoint、FP8 Engram、対応する DFly checkpoint を使用する。対象 GPU は gfx1201 の R9700 であり、`--device`（例: `--device 0` や `--device 0,1,2,3`）または `ROCR_VISIBLE_DEVICES` で使用する GPU を指定する。`--device` の番号は `ROCR_VISIBLE_DEVICES` 適用後の可視 GPU を 0 から数え、指定順にランクへ割り当てる。重複や範囲外の番号は指定できない。`shelf-server` の既定は `0` で、複数 GPU では全ランクを明示する。`shelf-compute hy4` は省略時に可視 GPU 全台を使う。複数 GPU では `--placement` が必要である。FP8 Engram はホストメモリに置くため、VRAM とは別に約 61 GiB の空きメモリが必要である。
 
-以下は 3 台、2Mi 予約の例である。GPU UUID とパスは環境に合わせて指定する。4 台では `--capacity` の値を 4 個、UUID も 4 個指定する。`--work` を省くと expert の選択頻度は均等と仮定する。
+並列フラグを省略した場合の構成と、`tools/hy4_flash/placement.py` での指定は次のとおり。容量の数値は各 GPU に合わせる。**4 bpw 本体を GPU に常駐させるには固定重みと expert だけで 64 GiB を超えるため、32 GiB の R9700 を 2 枚使っても収まらない。** 2 枚の行は配置表の解釈を示す。
+
+| GPU 枚数 | 自動選択 | 配置表生成時の引数 |
+| --- | --- | --- |
+| 2 | TP=2、EP=1（所有者 0 のみ） | `--tensor-parallel 2` で容量を 1 グループ分指定 |
+| 2 | TP=1、EP=2（所有者 1 を含む） | `--tensor-parallel 1` で容量を 2 グループ分指定 |
+| 3 | TP=1、EP=3 | `--tensor-parallel 1 --capacity 32 32 32` |
+| 4 | TP=4、EP=1（expert は物理ランク別） | `--tensor-parallel 4 --capacity 32 32 32 32` |
+
+4 枚で EP=4 や EP=2 × TP=2 を使う場合は構成を明示し、対応する配置表を渡す。`shelf-compute hy4` で TP だけを明示すると、従来どおり GPU 枚数を TP で割った値を EP とする。`shelf-server` で並列フラグを明示した場合、省略した TP と EP はそれぞれ 1 になる。
+
+以下は 3 台、2Mi 予約の例である。GPU UUID とパスは環境に合わせて指定する。4 台の TP=4 では上表の引数で配置表を生成し、UUID も 4 個指定する。`--work` を省くと expert の選択頻度は均等と仮定する。
 
 ```bash
 python3 tools/hy4_flash/placement.py /path/to/model --draft /path/to/dfly \

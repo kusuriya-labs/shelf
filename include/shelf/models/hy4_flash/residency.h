@@ -173,7 +173,7 @@ struct Residency {
     static Status check_batch_topology(int tp_size, int slots);
     static Status resolve_parallel_topology(int target_devices, bool ep_explicit, int ep_in,
                                             bool tp_explicit, int tp_in, int &out_ep, int &out_tp,
-                                            bool &out_auto);
+                                            bool &out_auto, int highest_owner = 0);
     Status reserve();
     using PeerProbe = bool (*)(void *dst, int dst_rank, const void *src, int src_rank, size_t bytes,
                                hipStream_t stream, bool push);

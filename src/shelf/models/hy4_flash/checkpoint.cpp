@@ -198,14 +198,14 @@ void copy_weight_host(const Weight &weight, size_t byte_offset, size_t count, vo
 Owners read_owners(const Path &file) {
     const auto data = read_json(file);
     Owners owners{};
-    require(data.size() == 41, "配置表の層数が違います");
+    require(data.is_array() && data.size() == 41, "配置表の層数が違います");
     for (size_t i = 0; i < 41; ++i) {
-        require(data[i].size() == 512, "配置表の expert 数が違います");
+        require(data[i].is_array() && data[i].size() == 512, "配置表の expert 数が違います");
         for (size_t e = 0; e < 512; ++e) {
             require(data[i][e].is_number_integer(), "配置表の rank が不正です");
-            int r = data[i][e].get<int>();
-            require(r >= 0 && r < 4, "配置表の rank が範囲外です");
-            owners[i][e] = r;
+            const auto rank = data[i][e].get<std::uint64_t>();
+            require(rank < 4, "配置表の rank が範囲外です");
+            owners[i][e] = static_cast<int>(rank);
         }
     }
     return owners;

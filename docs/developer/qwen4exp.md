@@ -1,8 +1,7 @@
 # Qwen4Exp (Qwen3.8-Flash-Next) contract
 
 Qwen3.8-Flash-Next の `model_type=qwen4_exp` checkpoint を読み、text-only で実行する
-ための現在の contract である。対象は TP=2 / TP=4、BF16 KV、48 層、PLE 有効、
-checkpoint は `models/Qwen3.8-Flash-Next-Quark-MXFP4`（routed / shared expert は
+ための仕様である。48 層、PLE 有効のモデルを扱う。MXFP4 の例は `models/Qwen3.8-Flash-Next-Quark-MXFP4`（routed / shared expert は
 MXFP4、attention / GDN は per-channel FP8、PLE は `ngram-q` または FP8 shard。
 BF16 shard は load-time INT6 量子化の廃止により未対応）。
 
@@ -13,7 +12,7 @@ checkpoint を Qwen4 系と判定する。`model_type` は allowlist gate であ
 `qwen4_exp` / `qwen4_exp_text` / `qwen4_moe` / `qwen4_moe_text` / `qwen4_moe_vision` を受理する。
 `qwen4_moe*` は checkpoint の量子化形式に応じて `probe_model_dir` が振り分け、Block FP8（`128x128`）は `ModelFamily::Qwen4Moe`（`shelf::qwen4::moe` / `models/qwen4/moe`）、EXL3-INT8 / MXFP4 は `ModelFamily::Qwen4Exp`（`shelf::qwen4::exp` / `models/qwen4/exp`）のローダを用いる。共通基盤は `shelf::qwen4`（`models/qwen4/model` / `models/qwen4/weights`）に置く。
 
-`shelf-compute` は `--tensor-parallel 2|4` で起動する。prefix cache は QSA key state と
+`shelf-compute` の自動選択は[量子化方式と GPU 枚数](../user/multi-gpu.md#複数-gpu-での自動選択)に従う。prefix cache は QSA key state と
 PLE conv state を shadow slot に保持し（[prefix_cache.md](prefix_cache.md)）、restore 時に
 PLE の n-gram history を復元 prefix で再 seed する。DFlash2 は
 `--dflash2-model-dir` で有効になる。`--mtp` は checkpoint の MTP block を使う。
@@ -381,9 +380,9 @@ arena の実消費と一致することを検証する。
 expert offload の E2E（TP=2）:
 
 ```bash
---moe-host-experts 96 ./build/shelf-compute \
+./build/shelf-compute --moe-host-experts 96 \
   --model-dir models/Qwen3.8-Flash-Next-Quark-MXFP4 \
-  --input-ids-file <prompt.ids> --max-new-tokens 8 --max-seq-len 128 \
+  --input-ids-file prompt.ids --max-new-tokens 8 --max-seq-len 128 \
   --device 2,3 --tensor-parallel 2 --prefix-cache 0 --kv-cache-dtype bf16 \
   --temperature 0 --arena-gib 30
 ```
@@ -394,13 +393,12 @@ expert offload の E2E（TP=2）:
 
 ```bash
 ./build/shelf-compute --model-dir models/Qwen3.8-Flash-Next-Quark-MXFP4 \
-  --input-ids-file <5 token> --max-new-tokens 8 --max-seq-len 128 \
-  --device 0,1,2,3 --tensor-parallel 4 --prefix-cache 0 --kv-cache-dtype bf16 \
+  --input-ids-file prompt.ids --max-new-tokens 8 --max-seq-len 128 \
+  --device 0,1,2,3 --expert-parallel 4 --backbone-tp 2 --prefix-cache 0 --kv-cache-dtype bf16 \
   --temperature 0
 ```
 
-期待する生成は ` Paris. The capital of Germany is Berlin` で始まる。
-同じ条件の 2 回実行で logits は bitwise 一致する。
+自動選択と明示指定を照合するときは、同じプロンプトで生成 ID と並列構成を比較する。
 
 ## 8. Looped Adapter（`alesha_v3` / `ckpt_final.safetensors`）
 

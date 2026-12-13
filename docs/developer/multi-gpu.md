@@ -7,6 +7,8 @@ PP / EP / TP の current contract である。weight storage 側の partition
 
 ## 1. Topology
 
+複数 GPU で並列フラグを省略したときの[自動選択条件](../user/multi-gpu.md#複数-gpu-での自動選択)は `shelf-compute` が解決する。サーバーは `--resolve-parallel` の出力を使い、実行時の並列度を明示して子プロセスを起動する。
+
 3 軸は `PP > EP > TP` の順に大きい。stage 内の device は次の rank 順で並べる。
 
 ```text
@@ -133,8 +135,9 @@ build_moe_expert_group_plan(config, layer, ep_size, ep_rank, tp_size, tp_rank);
 
 `num_experts` が `ep_size` で割り切れない場合は `unsupported`。router は全 rank が
 同じ logits と同じ top-k を持ち、所有範囲外の選択を `kMoeSlotNotOwned` にする。
-MXFP4 / EXL3 の expert を TP 分割するときは、各 rank の N / K が量子化形式の
-alignment を満たす必要がある。EXL3 INT8 は各ブロックの N と K が 128 の倍数である必要があり、`tp_size == 4` かつ
+qwen35moe の EXL3 は TP=1 が必須である。MXFP4 の TP では、分割後の expert の K は 128 の倍数とし、KV ヘッド数を含む各ヘッド数が TP で割り切れる必要がある。
+
+Qwen4Exp の EXL3 INT8 は各ブロックの N と K が 128 の倍数である必要があり、`tp_size == 4` かつ
 128 要素のブロックが 4 個以上あり、その個数が 4 で割り切れない場合は `expert_id % 4` 回転の Mod-4 128 要素ブロック分割で
 ロード時シャーディングする。それ以外で `moe_intermediate_size / (128 * tp_size)` が整数でない構成は
 load 時に `unsupported` になる。

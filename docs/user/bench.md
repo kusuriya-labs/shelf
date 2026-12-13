@@ -112,9 +112,8 @@ Qwen の RoPE 設定はモデルから自動で読み取り、この合計が Ro
 
 `--tensor-parallel N` は `--device` の N GPU を使用する（N=1 / 2 / 4。例 `--device 0,1`、
 非連続な `--device 0,2` も可。N 個の指定が必須）。`--arena-gib` は rank ごとの容量である。
-Qwen3.8-27B の FP8 は単一 GPU に収まらないため `--tensor-parallel 2` が必須。
-`models/Qwen3.8-Flash-Next-Quark-MXFP4` は rank あたり約 30 GiB の重みを持つため
-`--tensor-parallel 4` を使う。`--mode forward` でも最終 chunk の最終行の logits を計算する
+`shelf-bench` では並列度を明示する。Qwen3.8-27B の FP8 は 2 枚なら `--tensor-parallel 2` を指定する。
+Qwen3.8-Flash-Next の `pp` では、EXL3 は TP=4、Quark MXFP4 はメモリ容量が足りる場合に TP=2 を使う。`--mode forward` でも最終 chunk の最終行の logits を計算する
 （lm_head 以降の dispatch は mode と TP で変わらない）。
 
 `--tokens-file` を指定すると PSKLDTOK corpus の先頭（`--tokens-offset` 以降）を prompt に
@@ -133,8 +132,7 @@ Qwen3.8-27B の FP8 は単一 GPU に収まらないため `--tensor-parallel 2`
 CPU 側の区間時間出力（`SHELF_PP_HOST_TIMING=1`）を含む診断用環境変数は
 [env_vars.md](env_vars.md#8-診断計測デバッグ開発者切り分け用) を参照。
 
-grouped expert checkpoint（Qwen3.6-35B-A3B MoE）も `--tensor-parallel 2` を受理する
-（expert 軸分割で、rank が expert の contiguous 範囲を持つ）。rank local shape は
+Qwen3.6-35B-A3B の MXFP4 は `--tensor-parallel 2` で各 expert の行列を 2 分割する。EXL3 では TP=1 が必要である。rank local shape は
 backbone kernel の allowlist に登録済みで、prefill の throughput は TP=2 が TP=1 の
 1.64〜1.79 倍（bf16 / fp8 KV 双方。値は `docs/perf/current.md`）。MoE の prefill throughput
 （TP=1）は
@@ -609,12 +607,12 @@ greedy argmax sampling。
 ```bash
 ./build/shelf-bench pp --model-dir models/Qwen3.8-27B-FP8 --prompt-tokens 512 --tensor-parallel 2 --device 0,1 --arena-gib 16
 ./build/shelf-bench tg --model-dir models/Qwen3.8-27B-FP8 --mode greedy --compute-logits 1
-./build/shelf-bench pp --model-dir models/Qwen3.8-Flash-Next-Quark-MXFP4 \
+./build/shelf-bench pp --model-dir models/Qwen3.8-Flash-Next-EXL3-INT8-4bpw \
   --tokens-file /tmp/corpus.psktok --prompt-tokens 512 \
   --tensor-parallel 4 --device 0,1,2,3 --arena-gib 31
 ./build/shelf-bench tg --model-dir models/Qwen3.8-Flash-Next-Quark-MXFP4 \
   --tokens-file /tmp/corpus.psktok --context 128 --tokens 64 \
-  --tensor-parallel 4 --device 0,1,2,3 --arena-gib 31
+  --expert-parallel 4 --backbone-tp 2 --device 0,1,2,3 --arena-gib 31
 ./build/shelf-bench gemm --check --rows 1,16,128
 ./build/shelf-bench gemm --dtype fp8 --variant auto --actual-qwen-shapes --model-dir models/Qwen3.8-27B-FP8 --out gemm.csv
 ```

@@ -1,4 +1,5 @@
 #include "compute_cli.h"
+#include "device_list.h"
 #include "arena_budget.h"
 #include "sampling_value.h"
 #include <shelf/kernels/kv_types.h>
@@ -126,23 +127,6 @@ bool parse_u64(const char* s, uint64_t& out) {
     return end != s && *end == '\0';
 }
 
-bool parse_devices(const char* s, std::vector<int>& out) {
-    if (s == nullptr || *s == '\0') return false;
-    out.clear();
-    const char* p = s;
-    while (*p != '\0') {
-        const char* comma = std::strchr(p, ',');
-        const std::string token(p, comma == nullptr ? std::string::size_type(std::strlen(p))
-                                                    : static_cast<std::string::size_type>(comma - p));
-        unsigned long value = 0;
-        if (!parse_uint(token.c_str(), value) || value > 65535ul) return false;
-        out.push_back(static_cast<int>(value));
-        if (comma == nullptr) break;
-        p = comma + 1;
-    }
-    return !out.empty();
-}
-
 }  // namespace
 
 void compute_usage(const char* prog) {
@@ -168,12 +152,11 @@ void compute_usage(const char* prog) {
     printf("  --prefill-decode-interval N  prefill が N 回連続したら decode を優先する（既定 1、0 で無効）\n");
     printf("  --ple-prefetch 0|1      prefetch the next PLE rows during prefill (default 1)\n");
     printf("  --ple-prefault 0|1      prefault mmap PLE table on load when RAM allows (default 1)\n");
-    printf("  --device N|N,M         GPU device(s); when parallel flags are omitted and multiple\n"
-           "                         GPUs are given, selects recommended TP (or EP+BB-TP when\n"
-           "                         TP is unsupported); otherwise count must match\n"
-           "                         pipeline_parallel * expert_parallel * tensor_parallel (default 0)\n");
-    printf("  --tensor-parallel N    tensor parallel degree 1 | 2 | 4 (default 1; auto on multi-GPU when omitted)\n");
-    printf("  --expert-parallel N    expert parallel degree 1 | 2 | 4 (default 1, alias --ep; explicit option for high-concurrency or non-power-of-two setups)\n");
+    printf("  --device N|N,M         distinct GPU indices (default 0); without parallel flags,\n"
+           "                         select TP or EP for supported multi-GPU models\n");
+    printf("  --resolve-parallel     print TP, EP and backbone TP as JSON and exit before GPU initialization\n");
+    printf("  --tensor-parallel N    tensor parallel degree 1 | 2 | 4 (default 1 outside auto mode)\n");
+    printf("  --expert-parallel N    expert parallel degree 1 | 2 | 4 (default 1 outside auto mode, alias --ep)\n");
     printf("  --backbone-tp N        backbone TP degree within EP stage 0 | 1 | 2 (default 0 = auto)\n");
     printf("  --pipeline-parallel N  pipeline-parallel stage count (default 1)\n");
     printf("  --kv-cache-dtype TYPE  auto | bf16 | fp8 | rotg4 | rotg4:k4v4 | rotg4:k5v4[:s0|s16] (default bf16)\n");
@@ -415,6 +398,8 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 fprintf(stderr, "bad --prefill-decode-interval (0..1024)\n");
                 return kComputeParseError;
             }
+        } else if (std::strcmp(argv[i], "--resolve-parallel") == 0) {
+            opt.resolve_parallel_only = true;
         } else if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
             if (!parse_devices(argv[++i], devices)) { fprintf(stderr, "bad --device\n"); return kComputeParseError; }
         } else if (std::strcmp(argv[i], "--tensor-parallel") == 0 && i + 1 < argc) {
@@ -438,8 +423,8 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             }
             opt.backbone_tp_explicit = true;
         } else if (std::strcmp(argv[i], "--pipeline-parallel") == 0 && i + 1 < argc) {
-            if (!parse_uint(argv[++i], pipeline_parallel) || pipeline_parallel < 1) {
-                fprintf(stderr, "bad --pipeline-parallel (expected N >= 1)\n");
+            if (!parse_nonnegative_integer(argv[++i], pipeline_parallel) || pipeline_parallel < 1 || pipeline_parallel > 65536) {
+                fprintf(stderr, "bad --pipeline-parallel (expected 1..65536)\n");
                 return kComputeParseError;
             }
             opt.pipeline_parallel_explicit = true;

@@ -67,7 +67,10 @@ namespace shelf::models {
 
 struct ConfigJsonDocument {
     nlohmann::json root;
-    const nlohmann::json* text = nullptr;
+    const nlohmann::json& text() const {
+        auto it = root.find("text_config");
+        return it != root.end() && it->is_object() ? *it : root;
+    }
 };
 
 namespace {
@@ -88,11 +91,6 @@ Result<ConfigJsonDocument> read_config_json(const std::string& model_dir) {
     if (!doc.root.is_object()) {
         return Status::invalid_argument("config.json must be a JSON object", __FILE__, __LINE__);
     }
-    if (doc.root.contains("text_config") && doc.root["text_config"].is_object()) {
-        doc.text = &doc.root["text_config"];
-    } else {
-        doc.text = &doc.root;
-    }
     return doc;
 }
 
@@ -102,70 +100,56 @@ std::string json_string_or(const nlohmann::json& obj, const char* key) {
     return {};
 }
 
-bool is_exl3_method_name(std::string value) {
-    for (char& ch : value) {
-        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-    }
-    return value == "exl3" || value == "exl3_int8";
-}
+using ParallelEncoding = quantization::manifest::QuantizedEncoding;
 
-bool config_declares_exl3(const ConfigJsonDocument& doc) {
-    const auto check_obj = [](const nlohmann::json* obj) {
-        if (obj == nullptr || !obj->is_object()) return false;
-        auto qc = obj->find("quantization_config");
-        if (qc == obj->end() || !qc->is_object()) return false;
-        return is_exl3_method_name(json_string_or(*qc, "quant_method"));
-    };
-    return check_obj(&doc.root) || check_obj(doc.text);
-}
-
-bool checkpoint_uses_exl3(const std::string& model_dir) {
-    auto doc = read_config_json(model_dir);
-    if (doc.ok() && config_declares_exl3(doc.value())) {
-        return true;
-    }
-    namespace qqm = shelf::quantization::manifest;
-    const std::filesystem::path manifest_path =
-        std::filesystem::path(model_dir) / qqm::kQuantizedMetadataFile;
-    if (!std::filesystem::exists(manifest_path)) {
-        return false;
-    }
-    std::ifstream file(manifest_path);
-    if (!file.is_open()) return false;
-    std::string raw((std::istreambuf_iterator<char>(file)), {});
-    auto parsed = qqm::parse_quantized_manifest(raw);
-    if (!parsed.ok()) return false;
-    for (const auto& [name, meta] : parsed.value().tensors) {
-        (void)name;
-        if (meta.encoding == qqm::QuantizedEncoding::Exl3) {
-            return true;
+Result<ParallelEncoding> parallel_encoding(const std::string& model_dir, bool moe) {
+    namespace qqm = quantization::manifest;
+    namespace qqb = quantization::bundle;
+    const auto path = std::filesystem::path(model_dir) / qqm::kQuantizedMetadataFile;
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec)) {
+        std::ifstream file(path);
+        if (!file) return Status::invalid_argument("cannot read shelf_quantization.json", __FILE__, __LINE__);
+        auto parsed = qqm::parse_quantized_manifest(std::string(std::istreambuf_iterator<char>(file), {}));
+        if (!parsed.ok()) return parsed.status();
+        const auto& manifest = parsed.value();
+        const std::string suffix = moe ? ".mlp.experts.0.gate_proj.weight" : ".mlp.down_proj.weight";
+        std::string name = "model.language_model.layers.0" + suffix;
+        for (int i = 0; i < 8 && manifest.aliases.contains(name); ++i)
+            name = manifest.aliases.at(name);
+        if (auto it = manifest.tensors.find(name); it != manifest.tensors.end())
+            return it->second.encoding;
+        for (const auto& [key, meta] : manifest.tensors) {
+            if (key.find(moe ? ".mlp.experts." : ".mlp.down_proj.") != std::string::npos)
+                return meta.encoding;
         }
+        return Status::unsupported("cannot determine FFN encoding from shelf_quantization.json",
+                                   __FILE__, __LINE__);
     }
-    return false;
+    if (ec) return Status::invalid_argument(ec.message().c_str(), __FILE__, __LINE__);
+    auto has_quant = qqb::has_hf_quantization_config(model_dir);
+    if (!has_quant.ok()) return has_quant.status();
+    if (!has_quant.value()) return ParallelEncoding::Bf16;
+    auto method = qqb::detect_hf_quant_method(model_dir);
+    if (!method.ok()) return method.status();
+    switch (method.value()) {
+        case qqb::HfQuantMethod::Exl3: return ParallelEncoding::Exl3;
+        case qqb::HfQuantMethod::QuarkMxfp4: return ParallelEncoding::Mxfp4;
+        case qqb::HfQuantMethod::Fp8: return ParallelEncoding::Fp8;
+        default: return ParallelEncoding::Bf16;
+    }
 }
 
 bool hybrid_heads_divisible(const shelf::qwen_hybrid::QwenHybridConfig& tc,
                             std::uint32_t degree,
                             bool allow_kv_replication) {
-    if (degree == 0u) return false;
-    const auto topo = shelf::qwen_hybrid::count_layer_topology(tc);
-    if (topo.attention_layers > 0u) {
-        if (tc.num_attention_heads == 0u || (tc.num_attention_heads % degree) != 0u) {
-            return false;
-        }
-        if (tc.num_key_value_heads == 0u) return false;
-        const bool kv_div = (tc.num_key_value_heads % degree) == 0u;
-        const bool kv_rep = allow_kv_replication &&
-            tc.num_key_value_heads < degree && (degree % tc.num_key_value_heads) == 0u;
-        if (!kv_div && !kv_rep) return false;
-    }
-    if (topo.gdn_layers > 0u) {
-        if (tc.linear_num_key_heads == 0u || (tc.linear_num_key_heads % degree) != 0u ||
-            tc.linear_num_value_heads == 0u || (tc.linear_num_value_heads % degree) != 0u) {
-            return false;
-        }
-    }
-    return true;
+    if (degree == 0u || tc.num_attention_heads == 0u || tc.num_key_value_heads == 0u ||
+        tc.linear_num_key_heads == 0u || tc.linear_num_value_heads == 0u)
+        return false;
+    const bool kv_ok = tc.num_key_value_heads % degree == 0u ||
+        (allow_kv_replication && degree % tc.num_key_value_heads == 0u);
+    return kv_ok && tc.num_attention_heads % degree == 0u &&
+           tc.linear_num_key_heads % degree == 0u && tc.linear_num_value_heads % degree == 0u;
 }
 
 Status unsupported_auto_device_count(std::uint32_t device_count) {
@@ -1613,8 +1597,7 @@ Result<AutoParallelConfig> plamo3_resolve_auto_parallel(const std::string&, std:
 }
 
 bool qwen4_matches(const ConfigJsonDocument& doc) {
-    if (doc.text == nullptr) return false;
-    return doc.text->contains("ple_layer_ids") && doc.text->contains("hc_count");
+    return doc.text().contains("ple_layer_ids") && doc.text().contains("hc_count");
 }
 
 Result<ModelProbeResult> qwen4_probe(const std::string& model_dir, const ConfigJsonDocument&) {
@@ -1720,33 +1703,27 @@ Result<AutoParallelConfig> qwen4_resolve_auto_parallel(const std::string& model_
     if (!tc_res.ok()) return tc_res.status();
     const auto& tc = tc_res.value();
     const bool is_moe_fp8 = cls.value().checkpoint == CheckpointContract::Qwen4Moe;
-    const bool is_exl3 = !is_moe_fp8 && checkpoint_uses_exl3(model_dir);
-
-    const bool tp_heads_ok = hybrid_heads_divisible(tc, device_count, !is_moe_fp8);
-    bool tp_ffn_ok = false;
-    if (tc.ffn.num_experts > 0u) {
-        const std::uint32_t inter = static_cast<std::uint32_t>(tc.ffn.moe_intermediate_size);
-        if (is_exl3) {
-            tp_ffn_ok = inter > 0u &&
-                ((inter % (device_count * 128u)) == 0u ||
-                 (!is_moe_fp8 &&
-                  shelf::quantization::exl3::exl3_mod4_needed(inter, device_count)));
-        } else {
-            tp_ffn_ok = inter > 0u && (inter % device_count) == 0u;
-        }
-    } else {
-        const std::uint32_t inter =
-            static_cast<std::uint32_t>(tc.ffn.shared_expert_intermediate_size);
-        tp_ffn_ok = inter == 0u ||
-            (is_exl3 ? (inter % (device_count * 128u)) == 0u : (inter % device_count) == 0u);
+    auto encoding = parallel_encoding(model_dir, true);
+    if (!encoding.ok()) return encoding.status();
+    const bool is_exl3 = encoding.value() == ParallelEncoding::Exl3;
+    const bool is_mxfp4 = encoding.value() == ParallelEncoding::Mxfp4;
+    if (is_moe_fp8 ? encoding.value() != ParallelEncoding::Fp8 : !is_exl3 && !is_mxfp4) {
+        return Status::unsupported("Qwen4 routed experts require EXL3, MXFP4 or supported block FP8",
+                                   __FILE__, __LINE__);
     }
+    if (!hybrid_heads_divisible(tc, 1u, false))
+        return Status::unsupported("Qwen4 requires attention and GDN heads", __FILE__, __LINE__);
+    const bool tp_heads_ok = hybrid_heads_divisible(tc, device_count, !is_moe_fp8);
+    const auto inter = static_cast<std::uint32_t>(tc.ffn.moe_intermediate_size);
+    const bool mod4 = quantization::exl3::exl3_mod4_needed(inter, device_count);
+    const bool tp_ffn_ok = tc.ffn.num_experts > 0u && tc.ffn.num_experts % device_count == 0u &&
+        inter > 0u && (mod4 ? is_exl3 : inter % (device_count * (is_mxfp4 ? 64u : 128u)) == 0u);
     if (tp_heads_ok && tp_ffn_ok) {
         return AutoParallelConfig{device_count, 1u, 0u};
     }
     if (tc.ffn.num_experts > 0u && (tc.ffn.num_experts % device_count) == 0u) {
         AutoParallelConfig out{1u, device_count, 0u};
-        if (!is_moe_fp8 && (device_count % 2u) == 0u &&
-            hybrid_heads_divisible(tc, 2u, false)) {
+        if (!is_moe_fp8 && hybrid_heads_divisible(tc, 2u, false)) {
             out.backbone_tp = 2u;
         }
         return out;
@@ -1758,12 +1735,11 @@ Result<AutoParallelConfig> qwen4_resolve_auto_parallel(const std::string& model_
 }
 
 bool qwen35_moe_matches(const ConfigJsonDocument& doc) {
-    if (doc.text == nullptr) return false;
-    if (doc.text->contains("ple_layer_ids") && doc.text->contains("hc_count")) return false;
+    if (doc.text().contains("ple_layer_ids") && doc.text().contains("hc_count")) return false;
     const std::string mt = json_string_or(doc.root, "model_type");
     if (mt == "hunyuan_v1_dense" || mt == "plamo3" || mt == "inkling2_loop") return false;
-    auto it = doc.text->find("num_experts");
-    return it != doc.text->end() && it->is_number_integer() && it->get<std::int64_t>() > 0;
+    auto it = doc.text().find("num_experts");
+    return it != doc.text().end() && it->is_number_integer() && it->get<std::int64_t>() > 0;
 }
 
 Result<ModelProbeResult> qwen35_moe_probe(const std::string& model_dir, const ConfigJsonDocument&) {
@@ -1825,13 +1801,22 @@ Result<AutoParallelConfig> qwen35_moe_resolve_auto_parallel(const std::string& m
     auto tc_res = shelf::qwen35::moe::read_qwen35_moe_text_config(model_dir);
     if (!tc_res.ok()) return tc_res.status();
     const auto& tc = tc_res.value();
-    const bool is_exl3 = checkpoint_uses_exl3(model_dir);
-    const bool tp_heads_ok = shelf::qwen_hybrid::build_hybrid_partition(tc, device_count, 0u).ok();
+    std::error_code ec;
+    if (std::filesystem::exists(std::filesystem::path(model_dir) /
+                                quantization::manifest::kQuantizedMetadataFile, ec) || ec)
+        return Status::unsupported("qwen35_moe requires an HF model directory", __FILE__, __LINE__);
+    auto encoding = parallel_encoding(model_dir, true);
+    if (!encoding.ok()) return encoding.status();
+    if (encoding.value() != ParallelEncoding::Exl3 && encoding.value() != ParallelEncoding::Mxfp4)
+        return Status::unsupported("qwen35_moe routed experts require EXL3 or MXFP4", __FILE__, __LINE__);
+    if (!hybrid_heads_divisible(tc, 1u, false))
+        return Status::unsupported("qwen35_moe requires attention and GDN heads", __FILE__, __LINE__);
+    const bool tp_heads_ok = hybrid_heads_divisible(tc, device_count, false);
     const std::size_t moe_inter = tc.ffn.moe_intermediate_size;
     const std::size_t shared_inter = tc.ffn.shared_expert_intermediate_size;
-    const std::size_t divisor = is_exl3 ? static_cast<std::size_t>(device_count) * 128u : device_count;
-    const bool tp_ffn_ok = moe_inter > 0u && shared_inter > 0u &&
-        (moe_inter % divisor) == 0u && (shared_inter % divisor) == 0u;
+    const bool tp_ffn_ok = encoding.value() == ParallelEncoding::Mxfp4 &&
+        tc.ffn.num_experts % device_count == 0u && moe_inter > 0u && shared_inter > 0u &&
+        moe_inter % (device_count * 128u) == 0u && shared_inter % (device_count * 64u) == 0u;
     if (tp_heads_ok && tp_ffn_ok) {
         return AutoParallelConfig{device_count, 1u, 0u};
     }
@@ -1845,12 +1830,11 @@ Result<AutoParallelConfig> qwen35_moe_resolve_auto_parallel(const std::string& m
 }
 
 bool qwen35_dense_matches(const ConfigJsonDocument& doc) {
-    if (doc.text == nullptr) return false;
     const std::string mt = json_string_or(doc.root, "model_type");
     if (mt == "hunyuan_v1_dense" || mt == "plamo3" || mt == "inkling2_loop") return false;
-    if (doc.text->contains("ple_layer_ids") && doc.text->contains("hc_count")) return false;
-    auto it = doc.text->find("num_experts");
-    if (it != doc.text->end() && it->is_number_integer() && it->get<std::int64_t>() > 0) {
+    if (doc.text().contains("ple_layer_ids") && doc.text().contains("hc_count")) return false;
+    auto it = doc.text().find("num_experts");
+    if (it != doc.text().end() && it->is_number_integer() && it->get<std::int64_t>() > 0) {
         return false;
     }
     return true;
@@ -1920,10 +1904,14 @@ Result<AutoParallelConfig> qwen35_dense_resolve_auto_parallel(const std::string&
     auto tc_res = shelf::qwen35::read_qwen35_text_config(model_dir);
     if (!tc_res.ok()) return tc_res.status();
     const auto& tc = tc_res.value();
-    const bool is_exl3 = checkpoint_uses_exl3(model_dir);
+    auto encoding = parallel_encoding(model_dir, false);
+    if (!encoding.ok()) return encoding.status();
+    const bool block_aligned = encoding.value() == ParallelEncoding::Exl3 ||
+                               encoding.value() == ParallelEncoding::Fp8;
     const bool tp_heads_ok = shelf::qwen_hybrid::build_hybrid_partition(tc, device_count, 0u).ok();
     const std::size_t inter = tc.ffn.intermediate_size;
-    const std::size_t divisor = is_exl3 ? static_cast<std::size_t>(device_count) * 128u : device_count;
+    const std::size_t divisor = device_count * (block_aligned ? 128u :
+        encoding.value() == ParallelEncoding::Mxfp4 ? 64u : 1u);
     if (tp_heads_ok && inter > 0u && (inter % divisor) == 0u) {
         return AutoParallelConfig{device_count, 1u, 0u};
     }

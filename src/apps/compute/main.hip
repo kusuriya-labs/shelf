@@ -45,6 +45,11 @@ int main(int argc, char** argv) {
     if (resolve_rc != shelf::app::kComputeParseOk) return resolve_rc;
     const int validate_rc = shelf::app::validate_compute_options(opt);
     if (validate_rc != shelf::app::kComputeParseOk) return validate_rc;
+    if (opt.resolve_parallel_only) {
+        std::printf("{\"tensor_parallel\":%lu,\"expert_parallel\":%lu,\"backbone_tp\":%lu}\n",
+                    opt.tp, opt.expert_parallel, opt.backbone_tp);
+        return 0;
+    }
     if (opt.parallel_auto) {
         if (opt.backbone_tp > 0) {
             fprintf(stderr, "AUTO_PARALLEL: devices=%zu tp=%lu ep=%lu backbone_tp=%lu\n",

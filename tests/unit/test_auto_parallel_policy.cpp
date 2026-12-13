@@ -35,12 +35,7 @@ fs::path write_model_dir(const fs::path& root, const std::string& name, const st
 }
 
 std::string qwen4_config_json(const std::string& model_type, const std::string& text_type,
-                              std::size_t experts, std::size_t moe_inter,
-                              const std::string& quant_method) {
-    std::string qblock;
-    if (!quant_method.empty()) {
-        qblock = R"(,"quantization_config":{"quant_method":")" + quant_method + R"("})";
-    }
+                              std::size_t experts, std::size_t moe_inter) {
     return R"({"model_type":")" + model_type + R"(","text_config":{"model_type":")" + text_type +
            R"(","hidden_size":2048,"num_hidden_layers":4,"num_attention_heads":16,)" +
            R"("num_key_value_heads":2,"head_dim":256,"linear_num_key_heads":16,)" +
@@ -57,7 +52,7 @@ std::string qwen4_config_json(const std::string& model_type, const std::string& 
 std::string qwen4_config_with_quant(const std::string& model_type, const std::string& text_type,
                                     std::size_t experts, std::size_t moe_inter,
                                     const std::string& quant_method) {
-    std::string base = qwen4_config_json(model_type, text_type, experts, moe_inter, "");
+    std::string base = qwen4_config_json(model_type, text_type, experts, moe_inter);
     if (!quant_method.empty()) {
         base.pop_back();
         if (quant_method == "fp8") {
@@ -185,11 +180,9 @@ void test_model_layer(const fs::path& root) {
     }
     {
         auto r2 = shelf::models::resolve_auto_parallel_config(fn_bf16.string(), 2u);
-        check(r2.ok() && r2.value().tensor_parallel == 2u && r2.value().expert_parallel == 1u,
-              "fn_bf16 2G -> TP=2");
+        check(!r2.ok(), "fn_bf16 2G rejected by expert loader");
         auto r4 = shelf::models::resolve_auto_parallel_config(fn_bf16.string(), 4u);
-        check(r4.ok() && r4.value().tensor_parallel == 4u && r4.value().expert_parallel == 1u,
-              "fn_bf16 4G -> TP=4");
+        check(!r4.ok(), "fn_bf16 4G rejected by expert loader");
     }
     {
         auto r2 = shelf::models::resolve_auto_parallel_config(q38_dense.string(), 2u);
@@ -203,8 +196,11 @@ void test_model_layer(const fs::path& root) {
     }
     {
         auto r2 = shelf::models::resolve_auto_parallel_config(q36_moe.string(), 2u);
-        check(r2.ok() && r2.value().tensor_parallel == 2u && r2.value().expert_parallel == 1u,
-              "q36_moe 2G -> TP=2");
+        check(r2.ok() && r2.value().tensor_parallel == 1u && r2.value().expert_parallel == 2u,
+              "q36_moe EXL3 2G -> EP=2");
+        auto r4 = shelf::models::resolve_auto_parallel_config(q36_moe.string(), 4u);
+        check(r4.ok() && r4.value().tensor_parallel == 1u && r4.value().expert_parallel == 4u,
+              "q36_moe EXL3 4G -> EP=4");
         auto r640 = shelf::models::resolve_auto_parallel_config(q36_moe_640.string(), 2u);
         check(r640.ok() && r640.value().tensor_parallel == 1u && r640.value().expert_parallel == 2u &&
               r640.value().backbone_tp == 0u, "q36_moe_640 2G -> EP=2");
@@ -242,6 +238,22 @@ void test_compute_cli(const fs::path& root) {
     check(p == 0 && r == 0 && v == 0 && opt.tp == 1 && opt.expert_parallel == 2 &&
           !opt.parallel_auto, "cli explicit --expert-parallel 2 preserved");
 
+    for (const char* flag : {"--ep", "--pipeline-parallel", "--backbone-tp"}) {
+        run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", "0,1", flag,
+                 std::string(flag) == "--backbone-tp" ? "0" : "1"}, opt, p, r, v);
+        check(p == 0 && r == 0 && v != 0 && !opt.parallel_auto, std::string(flag) + " explicit default");
+    }
+    run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", " 02 , 0 "}, opt, p, r, v);
+    check(v == 0 && opt.devices == std::vector<int>{2, 0} && opt.tp == 2, "device order and spaces");
+    for (const char* invalid : {"-0", "-1", "0,", ",1", "0,,1", "0,  ", "0,+1", "65536", "0,00"}) {
+        run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", invalid}, opt, p, r, v);
+        check(v != 0, std::string("invalid devices: ") + invalid);
+    }
+    run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", "0"}, opt, p, r, v);
+    check(v == 0 && !opt.parallel_auto && opt.tp == 1, "single explicit device");
+    run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", "0,1",
+             "--pipeline-parallel", "2"}, opt, p, r, v);
+    check(v == 0 && !opt.parallel_auto && opt.pipeline_parallel == 2, "explicit PP=2");
     run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", "0,0"}, opt, p, r, v);
     check(r == shelf::app::kComputeParseError, "cli duplicate devices rejected");
 
