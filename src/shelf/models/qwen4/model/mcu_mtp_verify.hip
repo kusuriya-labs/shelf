@@ -32,11 +32,11 @@ using ::shelf::runtime::KernelId;
 using ::shelf::runtime::Program;
 using ::shelf::runtime::WeightSlot;
 
-constexpr uint32_t kMtpPlanNodes = 47u;
-constexpr uint32_t kMtpSingleStartPc = 33u;
-constexpr uint32_t kMtpEndPc = 46u;
+constexpr uint32_t kMtpPlanNodes = 48u;
+constexpr uint32_t kMtpSingleStartPc = 34u;
+constexpr uint32_t kMtpEndPc = 47u;
 constexpr uint32_t kMtpVariants = 13u;
-constexpr uint32_t kMtpVerifyGrid = 96u;
+constexpr uint32_t kMtpVerifyGrid = 128u;
 constexpr uint32_t kMtpEmittedRingCap = 512u;
 
 inline std::size_t align_up_256(std::size_t v) noexcept {
@@ -229,7 +229,7 @@ struct McuMtpVerifyRuntime {
 
         if (hipMalloc(&vram_kernarg, kSlotStride * kKernargSlots) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&output_dummy), 16u * sizeof(uint32_t)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&timestamps_dummy), 32u * sizeof(uint64_t)) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&timestamps_dummy), 64u * sizeof(uint64_t)) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&chain_counter), 2u * sizeof(uint64_t)) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&completions), 4u * sizeof(mcu::GpuMcuDeviceCompletion)) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&plan), kMtpPlanNodes * sizeof(mcu::McuPlanNode)) != hipSuccess ||
@@ -272,7 +272,7 @@ struct McuMtpVerifyRuntime {
 
         (void)hipMemsetAsync(vram_kernarg, 0, kSlotStride * kKernargSlots, copy_stream);
         (void)hipMemsetAsync(output_dummy, 0, 16u * sizeof(uint32_t), copy_stream);
-        (void)hipMemsetAsync(timestamps_dummy, 0, 32u * sizeof(uint64_t), copy_stream);
+        (void)hipMemsetAsync(timestamps_dummy, 0, 64u * sizeof(uint64_t), copy_stream);
         (void)hipMemsetAsync(chain_counter, 0, 2u * sizeof(uint64_t), copy_stream);
         (void)hipMemsetAsync(completions, 0, 4u * sizeof(mcu::GpuMcuDeviceCompletion), copy_stream);
         (void)hipMemsetAsync(device_run_ctx, 0, sizeof(mcu::GpuMcuFsmRunContext), copy_stream);
@@ -308,7 +308,6 @@ struct McuMtpVerifyRuntime {
                 sizeof(mcu::McuPtrArg), mcu::kMcuKernargSourcePrepared};
         };
         const uint32_t kChain = mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable;
-        const uint32_t kLane1 = mcu::kMcuNodeChainLane1;
         auto def = [&](uint32_t pc, uint16_t var_id, uint32_t flags, int32_t ptr_idx,
                        uint16_t next_pc = 0xFFFFu) {
             h_plan[pc].variant_id = var_id;
@@ -324,7 +323,7 @@ struct McuMtpVerifyRuntime {
             h_bind[pc].workgroup_count_z = 1u;
         };
 
-        // Autonomous multi-round MTP loop plan: pc = 0..32 -> 46 (End)
+        // Autonomous multi-round MTP loop plan: pc = 0..33 -> 47 (End)
         def(0u, 10u, kChain | mcu::kMcuNodeChainSignal, 6);
         def(1u, 0u, mcu::kMcuNodeWaitChain, -1);
         def(2u, 2u, kChain, 7);
@@ -341,8 +340,8 @@ struct McuMtpVerifyRuntime {
         def(13u, 6u, kChain | mcu::kMcuNodeChainSignal, 10);
         def(14u, 0u, mcu::kMcuNodeWaitChain, -1);
         def(15u, 0u, mcu::kMcuNodeInWgpMtpDraftStep, 11);
-        def(16u, 12u, kChain, 12);
-        def(17u, 0u, mcu::kMcuNodeWaitChain | kLane1, -1);
+        def(16u, 12u, kChain | mcu::kMcuNodeChainSignal, 12);
+        def(17u, 0u, mcu::kMcuNodeWaitChain, -1);
         def(18u, 0u, kChain | mcu::kMcuNodeChainSignal, 0);
         def(19u, 0u, mcu::kMcuNodeWaitChain, -1);
         def(20u, 2u, kChain, 1);
@@ -352,27 +351,28 @@ struct McuMtpVerifyRuntime {
         def(24u, 6u, kChain | mcu::kMcuNodeChainSignal, 1);
         def(25u, 0u, mcu::kMcuNodeWaitChain, -1);
         def(26u, 0u, mcu::kMcuNodeInWgpMtpAccept, 2);
-        def(27u, 7u, kChain | kLane1, 3);
-        def(28u, 8u, kChain | kLane1 | mcu::kMcuNodeChainSignal, 4);
-        def(29u, 0u, mcu::kMcuNodeWaitChain | kLane1, -1);
+        def(27u, 7u, kChain, 3);
+        def(28u, 8u, kChain | mcu::kMcuNodeChainSignal, 4);
+        def(29u, 0u, mcu::kMcuNodeWaitChain, -1);
         def(30u, 0u, mcu::kMcuNodeMtpLoopBranch, 13, 31u);
         def(31u, 9u, kChain | mcu::kMcuNodeChainSignal, 5);
         def(32u, 0u, mcu::kMcuNodeWaitChain, -1, kMtpEndPc);
+        def(33u, 0u, mcu::kMcuNodeEnd, -1);
 
-        // Stage 1 single-round verify plan: pc = 33..46
-        def(33u, 0u, kChain | mcu::kMcuNodeChainSignal, 0);
-        def(34u, 0u, mcu::kMcuNodeWaitChain, -1);
-        def(35u, 2u, kChain, 1);
-        def(36u, 3u, kChain, 1);
-        def(37u, 4u, kChain, 1);
-        def(38u, 5u, kChain, 1);
-        def(39u, 6u, kChain | mcu::kMcuNodeChainSignal, 1);
-        def(40u, 0u, mcu::kMcuNodeWaitChain, -1);
-        def(41u, 0u, mcu::kMcuNodeInWgpMtpAccept, 2);
-        def(42u, 7u, kChain, 3);
-        def(43u, 8u, kChain, 4);
-        def(44u, 9u, kChain | mcu::kMcuNodeChainSignal, 5);
-        def(45u, 0u, mcu::kMcuNodeWaitChain, -1);
+        // Stage 1 single-round verify plan: pc = 34..47
+        def(34u, 0u, kChain | mcu::kMcuNodeChainSignal, 0);
+        def(35u, 0u, mcu::kMcuNodeWaitChain, -1);
+        def(36u, 2u, kChain, 1);
+        def(37u, 3u, kChain, 1);
+        def(38u, 4u, kChain, 1);
+        def(39u, 5u, kChain, 1);
+        def(40u, 6u, kChain | mcu::kMcuNodeChainSignal, 1);
+        def(41u, 0u, mcu::kMcuNodeWaitChain, -1);
+        def(42u, 0u, mcu::kMcuNodeInWgpMtpAccept, 2);
+        def(43u, 7u, kChain, 3);
+        def(44u, 8u, kChain, 4);
+        def(45u, 9u, kChain | mcu::kMcuNodeChainSignal, 5);
+        def(46u, 0u, mcu::kMcuNodeWaitChain, -1);
         h_plan[kMtpEndPc].flags = mcu::kMcuNodeEnd;
         h_bind[kMtpEndPc].enabled = 1u;
 
@@ -643,6 +643,12 @@ bool mcu_mtp_verify_enabled() noexcept {
         return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
     }();
     return enabled;
+}
+
+Status warmup_qwen4_35b_mcu_mtp_verify(int device) {
+    if (!mcu_mtp_verify_enabled()) return Status::make_ok();
+    auto rt_res = acquire_mtp_runtime(device);
+    return rt_res.ok() ? Status::make_ok() : rt_res.status();
 }
 
 Status shutdown_qwen4_35b_mcu_mtp_verify() noexcept {
@@ -992,7 +998,9 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         p.accept_args.stop_tokens[k] = tail->stop_tokens[k];
     }
     p.accept_args.stop_after_token = tail->stop_after_token;
-    p.accept_args.rollback_node_pc = auto_loop ? 27u : 42u;
+    p.accept_args.rollback_node_pc = auto_loop ? 27u : 43u;
+    p.accept_args.commit_node_pc = 0xFFFFFFFFu;
+    p.accept_args.exit_rollback_node_pc = 0xFFFFFFFFu;
     p.accept_args.loop_mode = auto_loop ? 1u : 0u;
 
     const uint32_t rollback_grid_x =
@@ -1041,17 +1049,17 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         h_bind[31].enabled = p.copy_hidden_args.dst != nullptr ? 1u : 0u;
         h_bind[31].variant_id = 9u; h_bind[31].workgroup_count_x = 16u;
     } else {
-        h_bind[33].variant_id = verify_var; h_bind[33].workgroup_count_x = kMtpVerifyGrid;
-        h_bind[35].variant_id = 2u; h_bind[35].workgroup_count_x = rows; h_bind[35].workgroup_count_y = hidden >> 7u;
-        h_bind[36].variant_id = 3u; h_bind[36].workgroup_count_x = vocab >> 7u;
-        h_bind[37].variant_id = 4u; h_bind[37].workgroup_count_x = rows;
-        h_bind[38].enabled = rows > 1u ? 1u : 0u; h_bind[38].variant_id = 5u;
-        h_bind[39].variant_id = 6u; h_bind[39].workgroup_count_x = max_unique;
-        h_bind[42].enabled = 0u; h_bind[42].variant_id = 7u; h_bind[42].workgroup_count_x = rollback_grid_x;
-        h_bind[43].enabled = has_gdn ? 1u : 0u; h_bind[43].variant_id = 8u;
-        h_bind[43].workgroup_count_x = gdn_commit_grid_x; h_bind[43].workgroup_count_z = gdn.num_gdn_states;
-        h_bind[44].enabled = p.copy_hidden_args.dst != nullptr ? 1u : 0u;
-        h_bind[44].variant_id = 9u; h_bind[44].workgroup_count_x = 16u;
+        h_bind[34].variant_id = verify_var; h_bind[34].workgroup_count_x = kMtpVerifyGrid;
+        h_bind[36].variant_id = 2u; h_bind[36].workgroup_count_x = rows; h_bind[36].workgroup_count_y = hidden >> 7u;
+        h_bind[37].variant_id = 3u; h_bind[37].workgroup_count_x = vocab >> 7u;
+        h_bind[38].variant_id = 4u; h_bind[38].workgroup_count_x = rows;
+        h_bind[39].enabled = rows > 1u ? 1u : 0u; h_bind[39].variant_id = 5u;
+        h_bind[40].variant_id = 6u; h_bind[40].workgroup_count_x = max_unique;
+        h_bind[43].enabled = 0u; h_bind[43].variant_id = 7u; h_bind[43].workgroup_count_x = rollback_grid_x;
+        h_bind[44].enabled = has_gdn ? 1u : 0u; h_bind[44].variant_id = 8u;
+        h_bind[44].workgroup_count_x = gdn_commit_grid_x; h_bind[44].workgroup_count_z = gdn.num_gdn_states;
+        h_bind[45].enabled = p.copy_hidden_args.dst != nullptr ? 1u : 0u;
+        h_bind[45].variant_id = 9u; h_bind[45].workgroup_count_x = 16u;
     }
 
     *rt->host_accept_out = mcu::McuMtpAcceptOutput{};

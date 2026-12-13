@@ -234,19 +234,29 @@ __device__ __noinline__ uint32_t mcu_wait_chain_counter(
     uint64_t spins = 0u;
     while (__hip_atomic_load(ctr, __ATOMIC_RELAXED,
                              __HIP_MEMORY_SCOPE_AGENT) < target) {
-        if ((spins & kMcuCompletionStopCheckMask) == 0u) {
+        ++spins;
+        if (spins >= 1024u && (spins & 0xfffu) == 0u) {
             if (__scoped_atomic_load_n(&host_state->stop_requested,
                                        __ATOMIC_ACQUIRE,
                                        __MEMORY_SCOPE_SYSTEM) != 0u) {
                 return 2u;
             }
         }
-        if (++spins >= kMcuCompletionSpinLimit) {
+        if (spins >= kMcuCompletionSpinLimit) {
             mcu_fault(host_state, McuFaultCode::completion_generation_mismatch,
                       pc, 0u, static_cast<uint32_t>(target));
             return 1u;
         }
-        __builtin_amdgcn_s_sleep(1);
+        if (spins < 32u) {
+            __builtin_amdgcn_s_sleep(2);
+        } else if (spins < 128u) {
+            __builtin_amdgcn_s_sleep(16);
+        } else {
+            __builtin_amdgcn_s_sleep(127);
+            __builtin_amdgcn_s_sleep(127);
+            __builtin_amdgcn_s_sleep(127);
+            __builtin_amdgcn_s_sleep(127);
+        }
     }
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     return 0u;

@@ -1,8 +1,5 @@
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 #include "detail/common_device.h"
-#if defined(SHELF_GPU_MCU_HSACO)
-#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
-#endif
 
 namespace shelf::kernel {
 namespace {
@@ -673,8 +670,7 @@ __device__ __forceinline__ void run_gdn_core_verify(
     const uint32_t run_count = args.verify_ctrl->run_count;
     const uint32_t conv_tasks = run_count * conv_ctas;
     const uint32_t z_tasks =
-        (kGrid >= 128u &&
-         args.weights[ld.w_attn1].format != kEncBf16 &&
+        (args.weights[ld.w_attn1].format != kEncBf16 &&
          args.weights[ld.w_attn1].rows == kQwen4_35bGdnValFeat)
             ? 32u
             : 0u;
@@ -1180,11 +1176,10 @@ __device__ __forceinline__ void hc_down_fast_m(
     uint32_t tid) {
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
+    const uint32_t r = cta * 2u + (warp >> 2u);
     const uint32_t sp = warp & 3u;
     const uint32_t c0 = sp * 2048u + lane * 8u;
     ConstGlobalPtr<bf16_t> in_g = as_global(in_base);
-    for (uint32_t rc = cta; rc < 128u; rc += kGrid) {
-    const uint32_t r = rc * 2u + (warp >> 2u);
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     if (lw.format == kEncInt8W32) {
         ConstGlobalPtr<uint8_t> wcodes = as_global(
@@ -1199,32 +1194,6 @@ __device__ __forceinline__ void hc_down_fast_m(
             const uint2 wb = load_nt_u2(wcodes + cb);
             const float sa = f16_bits_to_f32(wscales[ca >> 5u]);
             const float sb = f16_bits_to_f32(wscales[cb >> 5u]);
-#if defined(SHELF_GPU_MCU_HSACO)
-            float wfa[8], wfb[8];
-#pragma unroll
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                wfa[j] = static_cast<float>(static_cast<int8_t>((wa.x >> (j * 8u)) & 0xFFu));
-                wfa[j + 4u] = static_cast<float>(static_cast<int8_t>((wa.y >> (j * 8u)) & 0xFFu));
-                wfb[j] = static_cast<float>(static_cast<int8_t>((wb.x >> (j * 8u)) & 0xFFu));
-                wfb[j + 4u] = static_cast<float>(static_cast<int8_t>((wb.y >> (j * 8u)) & 0xFFu));
-            }
-            auto acc_m = [&](uint32_t m_i, float& dst) {
-                if (m_i < m_count) {
-                    ConstGlobalPtr<bf16_t> in_m = in_g + m_i * kW;
-                    const short8_t xa = *reinterpret_cast<ConstGlobalPtr<short8_t>>(in_m + ca);
-                    const short8_t xb = *reinterpret_cast<ConstGlobalPtr<short8_t>>(in_m + cb);
-                    float ama = 0.0f;
-                    float amb = 0.0f;
-#pragma unroll
-                    for (uint32_t j = 0u; j < 8u; ++j) {
-                        ama = __fmaf_rn(wfa[j], bf16_short(xa[j]), ama);
-                        amb = __fmaf_rn(wfb[j], bf16_short(xb[j]), amb);
-                    }
-                    dst = __fmaf_rn(ama, sa, dst);
-                    dst = __fmaf_rn(amb, sb, dst);
-                }
-            };
-#else
             auto acc_m = [&](uint32_t m_i, float& dst) {
                 if (m_i < m_count) {
                     ConstGlobalPtr<bf16_t> in_m = in_g + m_i * kW;
@@ -1243,7 +1212,6 @@ __device__ __forceinline__ void hc_down_fast_m(
                     dst = __fmaf_rn(amb, sb, dst);
                 }
             };
-#endif
             acc_m(0u, a0);
             acc_m(1u, a1);
             acc_m(2u, a2);
@@ -1287,7 +1255,7 @@ __device__ __forceinline__ void hc_down_fast_m(
                     s.red[tid * 4u + 0u] + s.red[tid * 4u + 1u] +
                     s.red[tid * 4u + 2u] + s.red[tid * 4u + 3u]));
                 const float v = raw * (1.0f / static_cast<float>(kHc));
-                out_base[m_i * 256u + rc * 2u + tid] = to_bf16(v / (1.0f + __expf(-v)));
+                out_base[m_i * 256u + cta * 2u + tid] = to_bf16(v / (1.0f + __expf(-v)));
             }
             lds_barrier();
         }
@@ -1296,7 +1264,6 @@ __device__ __forceinline__ void hc_down_fast_m(
     fin_m(1u, a1);
     fin_m(2u, a2);
     fin_m(3u, a3);
-    }
 }
 
 __device__ __forceinline__ short8_t load_bf16_wmma_frag(
@@ -1732,22 +1699,6 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
 #pragma unroll
             for (uint32_t h = 0u; h < kHc; ++h) {
                 const uint32_t r = h * kH + i;
-#if defined(SHELF_GPU_MCU_HSACO)
-                float wf[8];
-#pragma unroll
-                for (uint32_t j = 0u; j < 4u; ++j) {
-                    wf[j] = static_cast<float>(static_cast<int8_t>((wis[h].x >> (j * 8u)) & 0xFFu));
-                    wf[j + 4u] = static_cast<float>(static_cast<int8_t>((wis[h].y >> (j * 8u)) & 0xFFu));
-                }
-                auto dot_i8 = [&](const short8_t& xv) -> float {
-                    float am = 0.0f;
-#pragma unroll
-                    for (uint32_t j = 0u; j < 8u; ++j) {
-                        am = __fmaf_rn(wf[j], bf16_short(xv[j]), am);
-                    }
-                    return am * sws[h];
-                };
-#else
                 auto dot_i8 = [&](const short8_t& xv) -> float {
                     float am = 0.0f;
 #pragma unroll
@@ -1757,7 +1708,6 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
                     }
                     return am * sws[h];
                 };
-#endif
                 auto fin_up = [&](uint32_t m_i, float am, float& mix_acc) {
                     if (m_i < m_count) {
 #pragma unroll
@@ -1834,7 +1784,8 @@ __device__ __forceinline__ uint32_t vector_live_u32(uint32_t v) {
 }
 
 template <KVCacheDType kKvDType, uint32_t kTpSize, bool kEp2 = false>
-__device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
+__global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(8, 12)))
+void qwen4_35b_verify_megakernel_kernel(
     Qwen4_35bMegakernelArgs in_args) {
     const uint32_t tid = threadIdx.x;
     constexpr bool kIsTp2 = (kTpSize == 2u);
@@ -3026,7 +2977,6 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                     constexpr uint32_t qsa_q_nb = kQsaQHeads * 4u;
                     constexpr uint32_t qsa_kv_nb = kQsaKvHeads * 2u;
                     const bool z_split2 =
-                        (kGrid >= 128u) &&
                         ld.is_gdn &&
                         (args.weights[ld.w_attn1].format != kEncBf16) &&
                         (args.weights[ld.w_attn1].rows == kQwen4_35bGdnValFeat) &&
@@ -3045,11 +2995,11 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                     const bool p1_tail_ok =
                         (args.weights[ld.w_gate_experts].format != kEncBf16) &&
                         (args.weights[ld.w_up_experts].format != kEncBf16);
-                    moe_full = (routed_tasks / kGrid) * kGrid;
-                    const uint32_t rem = routed_tasks - moe_full;
-                    if (p1_tail_ok && rem > 0u && rem <= (kGrid >> 1u)) {
+                    moe_full = routed_tasks & ~127u;
+                    const uint32_t rem = routed_tasks & 127u;
+                    if (p1_tail_ok && rem > 0u && rem <= 64u) {
                         moe_rem = rem;
-                        moe_routed_split = (rem <= (kGrid >> 2u)) ? 4u : 2u;
+                        moe_routed_split = (rem <= 32u) ? 4u : 2u;
                         total_tasks = moe_full + moe_rem * moe_routed_split + shared_tasks;
                     } else {
                         total_tasks = routed_tasks + shared_tasks;
@@ -3059,11 +3009,11 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                     const uint32_t p2_kchunks = args.weights[ld.w_down_experts].cols >> 7u;
                     const bool p2_tail_ok =
                         (args.weights[ld.w_down_experts].format != kEncBf16) && (p2_kchunks >= 2u);
-                    moe_full = (p2_total / kGrid) * kGrid;
-                    const uint32_t rem = p2_total - moe_full;
-                    if (p2_tail_ok && rem > 0u && rem <= (kGrid >> 1u)) {
+                    moe_full = p2_total & ~127u;
+                    const uint32_t rem = p2_total & 127u;
+                    if (p2_tail_ok && rem > 0u && rem <= 64u) {
                         moe_rem = rem;
-                        moe_routed_split = (rem <= (kGrid >> 2u) && p2_kchunks >= 4u) ? 4u : 2u;
+                        moe_routed_split = (rem <= 32u && p2_kchunks >= 4u) ? 4u : 2u;
                         total_tasks = moe_full + moe_rem * moe_routed_split;
                     } else {
                         total_tasks = p2_total;
@@ -3138,7 +3088,6 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                         } else if (ld.is_gdn) {
                             constexpr uint32_t gdn_qkv_nb = 2u * kGdnKeyHeads + kGdnValHeads;
                             const bool z_split2 =
-                                (kGrid >= 128u) &&
                                 (args.weights[ld.w_attn1].format != kEncBf16) &&
                                 (args.weights[ld.w_attn1].rows == kQwen4_35bGdnValFeat) &&
                                 (args.weights[ld.w_attn1].cols == kH);
@@ -3404,28 +3353,6 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                             const uint32_t m_sub = uniform_u32((task_m_count - m0) > 48u ? 48u : (task_m_count - m0));
                             float* sub_partial = do_rotate ? task_partial
                                                            : (task_partial + static_cast<size_t>(m0) * partial_m_stride);
-#if defined(SHELF_GPU_MCU_HSACO)
-                            if (m_sub <= 3u && ((rate_x2 - 8u) <= 4u && (rate_x2 & 1u) == 0u)) {
-                                if (m_sub == 1u) {
-                                    const uint32_t qb0 = s.u.exl3.q_base_lds[m0];
-                                    gemm_exl3_prequant_f32<false>(
-                                        nmajor, tbase, rate_x2, local_nt,
-                                        sc_qc() + static_cast<size_t>(qb0) * 32u, sc_qs() + qb0,
-                                        tw.rows, tw.cols, kc0, kc1, sub_partial, p_tid);
-                                } else if (m_sub == 2u) {
-                                    gemm_exl3_prequant_f32_dot2<false>(
-                                        nmajor, tbase, rate_x2, local_nt,
-                                        sc_qc(), sc_qs(), s.u.exl3.q_base_lds + m0,
-                                        tw.rows, tw.cols, kc0, kc1,
-                                        sub_partial, partial_m_stride, p_tid);
-                                } else {
-                                    gemm_exl3_prequant_f32_dotM<3u, false>(
-                                        nmajor, tbase, rate_x2, local_nt,
-                                        sc_qc(), sc_qs(), s.u.exl3.q_base_lds + m0,
-                                        tw.rows, tw.cols, kc0, kc1,
-                                        sub_partial, partial_m_stride, p_tid);
-                                }
-#else
                             if (m_sub <= 2u && ((rate_x2 - 8u) <= 4u && (rate_x2 & 1u) == 0u)) {
                                 if (m_sub == 1u) {
                                     const uint32_t qb0 = s.u.exl3.q_base_lds[m0];
@@ -3440,7 +3367,6 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                                         tw.rows, tw.cols, kc0, kc1,
                                         sub_partial, partial_m_stride, p_tid);
                                 }
-#endif
                                 if (do_rotate) {
                                     rotate_out_128_bf16_scatter(
                                         s.u.exl3.accum, 128u, svh_nb,
@@ -3596,28 +3522,6 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
         }
     }
 }
-
-template <KVCacheDType kKvDType, uint32_t kTpSize, bool kEp2 = false>
-__global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(8, 12)))
-void qwen4_35b_verify_megakernel_kernel(Qwen4_35bMegakernelArgs in_args) {
-    qwen4_35b_verify_megakernel_body<kKvDType, kTpSize, kEp2>(in_args);
-}
-
-#if defined(SHELF_GPU_MCU_HSACO)
-extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(8, 12)))
-void shelf_gpu_mcu_qwen4_35b_verify_rotg4_g124(const Qwen4_35bMegakernelArgs* in_args) {
-    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
-    qwen4_35b_verify_megakernel_body<KVCacheDType::ROTG4, 1u, false>(*in_args);
-    ::shelf::runtime::gpu_mcu::mcu_chain_done();
-}
-
-extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(8, 12)))
-void shelf_gpu_mcu_qwen4_35b_verify_bf16_g124(const Qwen4_35bMegakernelArgs* in_args) {
-    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
-    qwen4_35b_verify_megakernel_body<KVCacheDType::BF16, 1u, false>(*in_args);
-    ::shelf::runtime::gpu_mcu::mcu_chain_done();
-}
-#endif
 
 }  // namespace
 

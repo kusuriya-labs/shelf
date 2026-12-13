@@ -4,6 +4,7 @@
 #include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
 #endif
 #include "detail/common_device.h"
+#include "detail/mcu_exl3_dotm.h"
 
 #include <hip/hip_fp8.h>
 
@@ -1513,7 +1514,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
 }
 
 #if defined(SHELF_GPU_MCU_HSACO)
-extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(8, 12)))
+extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
 void shelf_gpu_mcu_qwen4_35b_mtp_draft_fp8(const Qwen4_35bMtpDraftArgs* in_args) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
     qwen4_35b_mtp_draft_fp8_body(*in_args);

@@ -267,7 +267,8 @@ struct alignas(16) McuMtpAcceptArgs {
     int32_t stop_after_token = -1;
     uint32_t rollback_node_pc = 0xFFFFFFFFu;
     uint32_t loop_mode = 0u;
-    uint32_t reserved0 = 0u;
+    uint32_t commit_node_pc = 0xFFFFFFFFu;
+    uint32_t exit_rollback_node_pc = 0xFFFFFFFFu;
 };
 
 struct alignas(16) McuExl3B1RotateQuadArgs {

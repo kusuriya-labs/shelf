@@ -2,6 +2,7 @@
 
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
+#include "../model/mcu_mtp_verify.h"
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/models/common/qwen_backbone/ple/input.h>
@@ -108,6 +109,22 @@ Result<runtime::ModelDefinition> build_model_definition(
     if (state_layouts.uses_ple_conv) {
         qwen4::install_ple_input_hook(definition, model.ple_table(),
                                       static_cast<std::uint32_t>(cfg.hidden_size));
+    }
+    if (qwen4::qwen4_35b_megakernel_capable(cfg, model.weights()) &&
+        qwen4::mcu_mtp_verify_enabled() &&
+        (config.tp == nullptr || config.tp->tp_size <= 1u)) {
+        auto prev_post = std::move(definition.post_create);
+        definition.post_create = [prev_post = std::move(prev_post)](::shelf::runtime::Executor& ex) -> Status {
+            if (prev_post) {
+                Status st = prev_post(ex);
+                if (!st.ok()) return st;
+            }
+            int dev = 0;
+            if (hipGetDevice(&dev) == hipSuccess) {
+                return qwen4::warmup_qwen4_35b_mcu_mtp_verify(dev);
+            }
+            return Status::make_ok();
+        };
     }
     return definition;
 }

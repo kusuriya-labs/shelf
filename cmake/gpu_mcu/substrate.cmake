@@ -132,10 +132,11 @@ shelf_embed_gpu_mcu_worker_hsaco(
 
 shelf_embed_gpu_mcu_worker_hsaco(
     qwen4_verify
-    src/shelf/kernels/fused/qwen4_35b/verify_megakernel.hip
+    src/shelf/kernels/fused/qwen4_35b/mcu_verify_megakernel.hip
     shelf_gpu_mcu
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(
@@ -145,6 +146,7 @@ shelf_embed_gpu_mcu_worker_hsaco(
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/mtp_draft_megakernel.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(

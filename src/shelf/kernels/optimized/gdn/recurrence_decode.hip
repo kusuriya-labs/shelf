@@ -525,8 +525,8 @@ __device__ __forceinline__ void gdn_recurrence_decode_vec_verify_body(const GdnR
     }
 }
 
-template <uint32_t kVTile, uint32_t kThreads>
-__device__ __forceinline__ void gdn_recurrence_decode_vec_commit_body(const GdnRecurrenceArgs a, const GdnCommitBatch& batch) {
+template <uint32_t kVTile, uint32_t kThreads, bool kHasBatch = true>
+__device__ __forceinline__ void gdn_recurrence_decode_vec_commit_body(const GdnRecurrenceArgs a, const GdnCommitBatch* batch) {
     constexpr uint32_t kWk = 128u;
     constexpr uint32_t kWarps = kThreads / 32u;
     constexpr uint32_t kV4 = kVTile / 4u;
@@ -570,10 +570,17 @@ __device__ __forceinline__ void gdn_recurrence_decode_vec_commit_body(const GdnR
     const uint64_t vdim = static_cast<uint64_t>(a.num_v_heads) * hv;
     const uint64_t qkdim = static_cast<uint64_t>(a.num_v_heads) * kWk;
 
-    const GdnCommitEntry entry = a.requests == nullptr
-        ? batch.entries[request_index]
-        : GdnCommitEntry{a.requests[request_index].request_handle.slot,
-                         a.requests[request_index].row_begin, a.compact_rows};
+    GdnCommitEntry entry{};
+    if constexpr (kHasBatch) {
+        entry = a.requests == nullptr
+            ? batch->entries[request_index]
+            : GdnCommitEntry{a.requests[request_index].request_handle.slot,
+                             a.requests[request_index].row_begin, a.compact_rows};
+    } else {
+        if (a.requests == nullptr) return;
+        entry = GdnCommitEntry{a.requests[request_index].request_handle.slot,
+                               a.requests[request_index].row_begin, a.compact_rows};
+    }
     const uint32_t slot = entry.slot;
     if (slot >= a.max_sequences) return;
     const uint32_t req_rows = entry.row_count;
@@ -589,7 +596,7 @@ __device__ __forceinline__ void gdn_recurrence_decode_vec_commit_body(const GdnR
     const uint64_t dbase = static_cast<uint64_t>(li) * a.compact_delta_layer_stride;
     const uint64_t kbase = static_cast<uint64_t>(li) * a.compact_k_layer_stride;
     const uint64_t abase = static_cast<uint64_t>(li) * a.compact_a_layer_stride;
-    const bool anchor_written = batch.anchor_write && a.compact_row_indices == nullptr &&
+    const bool anchor_written = kHasBatch && batch->anchor_write && a.compact_row_indices == nullptr &&
         a.compact_a[abase + static_cast<size_t>(row_begin) * a.num_v_heads + v_head] < 0.0f;
     if (anchor_written && req_rows == 1u) return;
 
@@ -643,7 +650,7 @@ void shelf_gdn_recurrence_decode_vec_verify_v32_t128(GdnRecurrenceArgs a) {
 
 extern "C" __global__ __launch_bounds__(128)
 void shelf_gdn_recurrence_decode_vec_commit_v32_t128(GdnRecurrenceArgs a, const GdnCommitBatch batch) {
-    gdn_recurrence_decode_vec_commit_body<32u, 128u>(a, batch);
+    gdn_recurrence_decode_vec_commit_body<32u, 128u, true>(a, &batch);
 }
 
 }
@@ -748,8 +755,7 @@ void shelf_gpu_mcu_gdn_commit_compact_log(const GdnRecurrenceArgs* args) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
     GdnRecurrenceArgs a = *args;
     if (a.compact_row_capacity == 0u) a.compact_row_capacity = a.compact_rows;
-    const GdnCommitBatch empty_batch{};
-    gdn_decode_impl::gdn_recurrence_decode_vec_commit_body<32u, 128u>(a, empty_batch);
+    gdn_decode_impl::gdn_recurrence_decode_vec_commit_body<32u, 128u, false>(a, nullptr);
     ::shelf::runtime::gpu_mcu::mcu_chain_done();
 }
 #endif

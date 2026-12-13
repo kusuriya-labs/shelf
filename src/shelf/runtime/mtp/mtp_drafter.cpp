@@ -4080,15 +4080,14 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     const uint32_t max_chunk_tokens =
         std::min<uint32_t>(remaining_tokens + verify_count,
                            std::min<uint32_t>(256u, drafter.max_seq_len - pos));
-    uint32_t max_draft_pos = 0u;
+    Status dr = state::reserve_sequence_append(*drafter.sequence, prefix_rows + max_chunk_tokens, stream);
+    if (!dr.ok()) return dr;
+    uint32_t max_draft_pos =
+        static_cast<uint32_t>(drafter.sequence->block_table.size()) * draft_page_tokens;
     if (drafter.ring_pages != 0u) {
         const uint32_t linear_cap = drafter.ring_pages * draft_page_tokens;
         if (pos + verify_count > linear_cap) return out;
-        max_draft_pos = linear_cap;
-    } else {
-        Status dr = state::reserve_sequence_append(*drafter.sequence, max_chunk_tokens, stream);
-        if (!dr.ok()) return dr;
-        max_draft_pos = static_cast<uint32_t>(drafter.sequence->block_table.size()) * draft_page_tokens;
+        if (max_draft_pos > linear_cap) max_draft_pos = linear_cap;
     }
     Status tr = state::reserve_sequence_append(target_sequence, max_chunk_tokens, stream);
     if (!tr.ok()) return tr;
@@ -4197,6 +4196,9 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     target_sequence.position = mcu_tail.final_target_pos;
     Status trim_st = spec_trim_kv_to_position(target_sequence, target_page_tokens, stream);
     if (!trim_st.ok()) return trim_st;
+    drafter.sequence->position = mcu_tail.final_last_pos;
+    Status dtrim_st = spec_trim_kv_to_position(*drafter.sequence, draft_page_tokens, stream);
+    if (!dtrim_st.ok()) return dtrim_st;
     drafter.last_position = mcu_tail.final_last_pos;
     drafter.last_tokens.assign(mcu_tail.final_last_tokens,
                                mcu_tail.final_last_tokens + mcu_tail.final_last_len);

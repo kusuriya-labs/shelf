@@ -12,6 +12,8 @@ namespace shelf::qwen4 {
 
 bool mcu_mtp_verify_enabled() noexcept;
 
+Status warmup_qwen4_35b_mcu_mtp_verify(int device);
+
 Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     const ::shelf::runtime::Program& program,
     size_t tail_begin,

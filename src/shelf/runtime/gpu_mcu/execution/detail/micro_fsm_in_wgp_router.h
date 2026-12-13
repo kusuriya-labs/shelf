@@ -601,11 +601,21 @@ __device__ __noinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                 auto* mut_a = const_cast<McuMtpAcceptArgs*>(a);
                 mut_a->remaining_tokens = rem_after;
                 mut_a->cur_target_pos = next_pos;
+                if (mb->runtime_bindings != nullptr &&
+                    a->commit_node_pc < mb->runtime_binding_count) {
+                    mb->runtime_bindings[a->commit_node_pc].enabled =
+                        (a->commit_args != nullptr && a->commit_args->recurrent_state != nullptr) ? 1u : 0u;
+                }
                 if (a->loop_continue_flag != nullptr) {
                     __scoped_atomic_store_n(a->loop_continue_flag, 1u,
                                             __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
                 }
             } else {
+                if (mb->runtime_bindings != nullptr &&
+                    a->exit_rollback_node_pc < mb->runtime_binding_count) {
+                    mb->runtime_bindings[a->exit_rollback_node_pc].enabled =
+                        (accepted < drafts) ? 1u : 0u;
+                }
                 if (a->loop_continue_flag != nullptr) {
                     __scoped_atomic_store_n(a->loop_continue_flag, 0u,
                                             __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
