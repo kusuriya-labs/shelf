@@ -130,6 +130,8 @@ if(SHELF_HY4_ONLY)
     return()
 endif()
 
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/gpu_mcu/substrate.cmake")
+
 # Generic weight loading (model-independent): safetensors / quantized
 # safetensors -> GPU MatrixWeight / Tensor. Depends on format + quantization
 # layers, never on models/.

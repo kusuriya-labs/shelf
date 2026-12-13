@@ -1,0 +1,472 @@
+diff -ruN a/include/phaseshift/runtime/gpu_mcu/execution/fsm_contract.h b/include/phaseshift/runtime/gpu_mcu/execution/fsm_contract.h
+--- a/include/phaseshift/runtime/gpu_mcu/execution/fsm_contract.h	2026-10-17 02:46:42.000000000 +0000
++++ b/include/phaseshift/runtime/gpu_mcu/execution/fsm_contract.h	2026-12-13 07:19:34.799872350 +0000
+@@ -32,6 +32,8 @@
+     kMcuNodeDispatch = 1u << 0,
+     kMcuNodeWait = 1u << 1,
+     kMcuNodeEnd = 1u << 2,
++    kMcuNodeChainCapable = 1u << 3,
++    kMcuNodeForceBarrier = 1u << 4,
+ };
+ 
+ enum : uint32_t {
+@@ -86,6 +88,7 @@
+     kMcuRecordRefill = 1u << 3,
+     kMcuRecordBackpressure = 1u << 4,
+     kMcuRecordWrap = 1u << 5,
++    kMcuRecordChained = 1u << 6,
+ };
+ 
+ struct alignas(16) McuDispatchRecord {
+diff -ruN a/include/phaseshift/runtime/gpu_mcu/execution/micro_fsm.h b/include/phaseshift/runtime/gpu_mcu/execution/micro_fsm.h
+--- a/include/phaseshift/runtime/gpu_mcu/execution/micro_fsm.h	2026-10-17 02:46:42.000000000 +0000
++++ b/include/phaseshift/runtime/gpu_mcu/execution/micro_fsm.h	2026-12-13 07:19:34.810872350 +0000
+@@ -6,6 +6,7 @@
+ #include <phaseshift/runtime/gpu_mcu/execution/fsm_contract.h>
+ #include <phaseshift/runtime/gpu_mcu/infrastructure/aql.h>
+ #include <phaseshift/runtime/gpu_mcu/infrastructure/device_completion.h>
++#include <phaseshift/runtime/gpu_mcu/infrastructure/mcu_chain.h>
+ #include <phaseshift/runtime/gpu_mcu/infrastructure/retained_packet.h>
+ 
+ #include <hip/hip_runtime.h>
+@@ -38,6 +39,8 @@
+     uint64_t doorbell_total = 0;
+     uint64_t max_ahead_total = 0;
+     uint64_t wrap_total = 0;
++    uint64_t chain_issued_blocks = 0;
++    uint32_t chain_prev_was_chained = 0;
+     uint32_t write_base_valid = 0;
+     uint32_t region_seq = 0;
+     uint32_t supervisor = static_cast<uint32_t>(McuSupervisorState::idle);
+@@ -89,7 +92,10 @@
+     uint32_t barrier = 1;
+     uint32_t prepared_enabled = 0;
+     uint32_t idle_sleep = 8;
+-    uint32_t reserved3 = 0;
++    uint32_t chain_enabled = 0;
++    uint64_t* chain_counter = nullptr;
++    uint32_t chain_max_rows = kMcuChainDefaultMaxRows;
++    uint32_t active_rows = 1;
+     McuDispatchTiming* timing = nullptr;
+     uint32_t timing_count = 0;
+     uint32_t queue_ahead_depth = 0;
+@@ -153,6 +159,10 @@
+     uint32_t barrier = 1;
+     uint32_t prepared_enabled = 0;
+     uint32_t idle_sleep = 8;
++    uint32_t chain_enabled = 0;
++    uint64_t* chain_counter = nullptr;
++    uint32_t chain_max_rows = kMcuChainDefaultMaxRows;
++    uint32_t active_rows = 1;
+     uint32_t queue_ahead_depth = 0;
+     uint32_t doorbell_batch = 1;
+     uint32_t doorbell_mode = 0;
+diff -ruN a/include/phaseshift/runtime/gpu_mcu/infrastructure/mcu_chain.h b/include/phaseshift/runtime/gpu_mcu/infrastructure/mcu_chain.h
+--- a/include/phaseshift/runtime/gpu_mcu/infrastructure/mcu_chain.h	1970-01-01 00:00:00.000000000 +0000
++++ b/include/phaseshift/runtime/gpu_mcu/infrastructure/mcu_chain.h	2026-12-13 07:19:34.798872350 +0000
+@@ -0,0 +1,95 @@
++#pragma once
++
++#include <hip/hip_runtime.h>
++
++#include <cstddef>
++#include <cstdint>
++
++namespace ps::runtime::gpu_mcu {
++
++// Fixed byte offset from the start of each kernarg slot where McuChainRec lives.
++// Must be >= aql_kernarg_slot_stride(max_variant_kernarg_size) and 16-byte aligned.
++constexpr uint32_t kMcuChainRecOffset = 384u;
++constexpr uint64_t kMcuChainMagic = 0x5053434841494E31ull;      // "PSCHAIN1"
++constexpr uint64_t kMcuChainCheckSalt = 0x9E3779B97F4A7C15ull;  // golden-ratio mix
++constexpr uint32_t kMcuChainDefaultMaxRows = 32u;
++
++constexpr uint32_t kMcuChainFastPolls = 8u;
++constexpr uint32_t kMcuChainTinyGridBlocks = 16u;
++constexpr uint32_t kMcuChainSmallGridBlocks = 64u;
++
++struct alignas(16) McuChainRec {
++    uint64_t magic = 0;
++    uint64_t target = 0;
++    uint64_t* ctr = nullptr;
++    uint64_t check = 0;
++};
++
++static_assert(sizeof(McuChainRec) == 32);
++static_assert(alignof(McuChainRec) == 16);
++static_assert((kMcuChainRecOffset % 16u) == 0u);
++
++__host__ __device__ inline uint64_t mcu_chain_compute_check(
++    uint64_t magic,
++    uint64_t target,
++    const uint64_t* ctr) noexcept {
++    return magic ^ target ^ reinterpret_cast<uintptr_t>(ctr) ^ kMcuChainCheckSalt;
++}
++
++#if defined(__HIP_DEVICE_COMPILE__)
++
++__device__ __forceinline__ const McuChainRec* mcu_chain_rec_ptr() noexcept {
++    return reinterpret_cast<const McuChainRec*>(
++        static_cast<const char*>(__builtin_amdgcn_kernarg_segment_ptr()) +
++        kMcuChainRecOffset);
++}
++
++__device__ __forceinline__ bool mcu_chain_valid(const McuChainRec* r) noexcept {
++    return r->magic == kMcuChainMagic &&
++           r->ctr != nullptr &&
++           r->check == mcu_chain_compute_check(r->magic, r->target, r->ctr);
++}
++
++// Worker entry barrier for barrier=0 chained dispatches.
++// UsesScalarDataCache=true invalidates gfx1201 scalar L1 (K$) after acquire.
++template <bool UsesScalarDataCache = true>
++__device__ __forceinline__ void mcu_chain_wait() noexcept {
++    const McuChainRec* r = mcu_chain_rec_ptr();
++    if (!mcu_chain_valid(r)) return;
++    if (threadIdx.x == 0u && threadIdx.y == 0u && threadIdx.z == 0u) {
++        const uint32_t nblk = gridDim.x * gridDim.y * gridDim.z;
++        const uint32_t slow_sleep =
++            nblk <= kMcuChainTinyGridBlocks ? 1u
++                                            : (nblk <= kMcuChainSmallGridBlocks ? 4u : 16u);
++        uint32_t polls = 0u;
++        while (__hip_atomic_load(r->ctr, __ATOMIC_RELAXED,
++                                 __HIP_MEMORY_SCOPE_AGENT) < r->target) {
++            __builtin_amdgcn_s_sleep(polls < kMcuChainFastPolls ? 1u : slow_sleep);
++            ++polls;
++        }
++    }
++    __syncthreads();
++    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
++#if defined(__GFX12__)
++    if constexpr (UsesScalarDataCache) {
++        asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
++    }
++#endif
++}
++
++// Worker exit signal. Every workgroup in a kMcuNodeChainCapable dispatch MUST
++// reach mcu_chain_done() exactly once (no early return before this call).
++__device__ __forceinline__ void mcu_chain_done() noexcept {
++    const McuChainRec* r = mcu_chain_rec_ptr();
++    if (!mcu_chain_valid(r)) return;
++    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
++    __syncthreads();
++    if (threadIdx.x == 0u && threadIdx.y == 0u && threadIdx.z == 0u) {
++        __hip_atomic_fetch_add(r->ctr, 1ull, __ATOMIC_RELEASE,
++                               __HIP_MEMORY_SCOPE_AGENT);
++    }
++}
++
++#endif  // __HIP_DEVICE_COMPILE__
++
++}  // namespace ps::runtime::gpu_mcu
+diff -ruN a/src/phaseshift/runtime/gpu_mcu/execution/detail/micro_fsm_host.h b/src/phaseshift/runtime/gpu_mcu/execution/detail/micro_fsm_host.h
+--- a/src/phaseshift/runtime/gpu_mcu/execution/detail/micro_fsm_host.h	2026-10-17 02:46:42.000000000 +0000
++++ b/src/phaseshift/runtime/gpu_mcu/execution/detail/micro_fsm_host.h	2026-12-13 07:19:34.813872350 +0000
+@@ -140,6 +140,25 @@
+                 "kernarg slot stride does not cover a variant segment", __FILE__,
+                 __LINE__);
+         }
++        if (config.chain_enabled != 0u &&
++            aql_kernarg_slot_stride(v.kernarg_size) > kMcuChainRecOffset) {
++            return Status::invalid_state(
++                "variant kernarg+metadata overlaps kMcuChainRecOffset",
++                __FILE__, __LINE__);
++        }
++    }
++    if (config.chain_enabled != 0u) {
++        if (config.chain_counter == nullptr) {
++            return Status::invalid_argument(
++                "chain_enabled requires non-null chain_counter", __FILE__,
++                __LINE__);
++        }
++        if (config.kernarg_slot_stride <
++            static_cast<uint64_t>(kMcuChainRecOffset) + sizeof(McuChainRec)) {
++            return Status::invalid_state(
++                "kernarg slot stride does not cover McuChainRec tail",
++                __FILE__, __LINE__);
++        }
+     }
+     for (uint32_t i = 0; i < config.node_count; ++i) {
+         const McuPlanNode& node = config.plan[i];
+@@ -221,6 +240,11 @@
+     s->barrier = config.barrier;
+     s->prepared_enabled = config.prepared_enabled;
+     s->idle_sleep = config.idle_sleep;
++    s->chain_enabled = config.chain_enabled;
++    s->chain_counter = config.chain_counter;
++    s->chain_max_rows = config.chain_max_rows != 0u ? config.chain_max_rows
++                                                    : kMcuChainDefaultMaxRows;
++    s->active_rows = config.active_rows != 0u ? config.active_rows : 1u;
+     s->timing = config.timing;
+     s->timing_count = config.timing_count;
+     s->queue_ahead_depth = config.queue_ahead_depth;
+diff -ruN a/src/phaseshift/runtime/gpu_mcu/execution/detail/micro_fsm_run_once.h b/src/phaseshift/runtime/gpu_mcu/execution/detail/micro_fsm_run_once.h
+--- a/src/phaseshift/runtime/gpu_mcu/execution/detail/micro_fsm_run_once.h	2026-10-17 02:46:42.000000000 +0000
++++ b/src/phaseshift/runtime/gpu_mcu/execution/detail/micro_fsm_run_once.h	2026-12-13 07:19:34.841872349 +0000
+@@ -1,3 +1,77 @@
++// Kept __noinline__ to preserve spill=0 in the persistent supervisor loop.
++__device__ __noinline__ bool mcu_apply_chain_record(
++    const GpuMcuFsmState* state,
++    GpuMcuFsmRunContext& ctx,
++    const McuPlanNode& node,
++    uint32_t kernarg_slot,
++    uint32_t grid_override_x,
++    uint32_t grid_override_y,
++    uint32_t grid_override_z) {
++    if (state->chain_enabled == 0u || state->chain_counter == nullptr) {
++        ctx.chain_prev_was_chained = 0u;
++        return false;
++    }
++    auto* rec = reinterpret_cast<McuChainRec*>(
++        mcu_kernarg_slot(state, kernarg_slot) + kMcuChainRecOffset);
++    const bool eligible =
++        state->active_rows <= state->chain_max_rows &&
++        (node.flags & kMcuNodeChainCapable) != 0u &&
++        (node.flags & kMcuNodeForceBarrier) == 0u;
++    if (!eligible) {
++        rec->magic = 0ull;
++        ctx.chain_prev_was_chained = 0u;
++        return false;
++    }
++
++    const McuKernelVariantDesc& var = state->variants[node.variant_id];
++    const uint64_t gx =
++        grid_override_x != 0u ? grid_override_x : var.workgroup_count_x;
++    const uint64_t gy =
++        grid_override_y != 0u ? grid_override_y : var.workgroup_count_y;
++    const uint64_t gz =
++        grid_override_z != 0u ? grid_override_z : var.workgroup_count_z;
++    const uint64_t blocks = gx * gy * gz;
++
++    const bool use_barrier_zero = (ctx.chain_prev_was_chained != 0u);
++    const uint64_t target = ctx.chain_issued_blocks;
++
++    rec->magic = kMcuChainMagic;
++    rec->target = target;
++    rec->ctr = state->chain_counter;
++    rec->check = mcu_chain_compute_check(kMcuChainMagic, target,
++                                         state->chain_counter);
++
++    ctx.chain_issued_blocks = target + blocks;
++    ctx.chain_prev_was_chained = 1u;
++    return use_barrier_zero;
++}
++
++__device__ __forceinline__ void mcu_flush_doorbell(
++    GpuMcuFsmState* state,
++    const DeviceAqlQueueView& queue,
++    uint32_t pc,
++    uint64_t last_published_slot,
++    uint32_t& pending_doorbell,
++    uint64_t& run_doorbell,
++    McuDispatchRecord* debug_records,
++    uint32_t debug_record_count,
++    uint64_t dispatch_seq) {
++    if (pending_doorbell == 0u) return;
++    __threadfence_system();
++    ring_aql_doorbell(queue, last_published_slot);
++    mcu_log_event(state, McuLogEvent::DispatchDoorbell, pc, 0u, 0u, 0u,
++                  last_published_slot, pending_doorbell);
++    if (debug_records != nullptr && debug_record_count != 0u &&
++        dispatch_seq != 0u) {
++        McuDispatchRecord& rec =
++            debug_records[(dispatch_seq - 1u) % debug_record_count];
++        rec.doorbell_ts = wall_clock64();
++        rec.flags |= kMcuRecordDoorbell;
++    }
++    ++run_doorbell;
++    pending_doorbell = 0u;
++}
++
+ __device__ __forceinline__ bool mcu_run_once(GpuMcuFsmState* state,
+                                              GpuMcuRetainedPacket* lds) {
+     GpuMcuFsmRunContext& ctx = state->run_ctx;
+@@ -77,6 +151,7 @@
+             ctx.run_consumed += 1u;
+         }
+         ctx.region_seq = 0u;
++        ctx.chain_prev_was_chained = 0u;
+         supervisor = McuSupervisorState::running;
+         __scoped_atomic_store_n(&state->supervisor,
+                                 static_cast<uint32_t>(supervisor),
+@@ -100,6 +175,7 @@
+     uint64_t prepared_queue_slot = 0;
+     uint32_t prepared_generation = 0;
+     uint32_t prepared_timing = 0;
++    bool prepared_barrier_zero = false;
+     GpuMcuStagedPacket prepared_staged{};
+     uint32_t pending_doorbell = 0;
+     uint64_t last_published_slot = 0;
+@@ -217,11 +293,13 @@
+             uint32_t generation = 0;
+             GpuMcuStagedPacket staged{};
+             uint32_t record_flags = 0u;
++            bool node_barrier_zero = false;
+             bool prepared = have_prepared && prepared_pc == pc;
+             if (prepared) {
+                 queue_slot = prepared_queue_slot;
+                 generation = prepared_generation;
+                 staged = prepared_staged;
++                node_barrier_zero = prepared_barrier_zero;
+                 have_prepared = false;
+             } else {
+                 if (run_issues == 0u) {
+@@ -270,6 +348,9 @@
+                         break;
+                     }
+                 }
++                node_barrier_zero = mcu_apply_chain_record(
++                    state, ctx, node, kernarg_slot, grid_override_x,
++                    grid_override_y, grid_override_z);
+                 if (timing != nullptr && timing_index != 0xffffffffu) {
+                     timing[timing_index].kernarg_build_end = wall_clock64();
+                 }
+@@ -309,6 +390,21 @@
+                     }
+                 }
+ 
++                if (pending_doorbell != 0u &&
++                    doorbell_mode == McuDoorbellMode::coalesce) {
++                    const uint64_t eff_limit =
++                        queue_ahead_depth != 0u
++                            ? static_cast<uint64_t>(queue_ahead_depth)
++                            : static_cast<uint64_t>(
++                                  queue.size > 1u ? queue.size - 1u : 1u);
++                    if ((queue_slot - mcu_read_index(queue)) >= eff_limit) {
++                        mcu_flush_doorbell(state, queue, pc,
++                                           last_published_slot,
++                                           pending_doorbell, run_doorbell,
++                                           debug_records, debug_record_count,
++                                           ctx.dispatch_seq);
++                    }
++                }
+                 if (mcu_make_queue_space(queue, queue_slot, queue_ahead_depth,
+                                          &state->stop_requested)) {
+                     record_flags |= kMcuRecordBackpressure;
+@@ -354,7 +450,7 @@
+                     break;
+                 case McuDoorbellMode::coalesce:
+                     ++pending_doorbell;
+-                    if (pending_doorbell >= doorbell_batch) {
++                    if (!issued_any || pending_doorbell >= doorbell_batch) {
+                         ring = true;
+                         pending_doorbell = 0u;
+                     }
+@@ -367,9 +463,14 @@
+                     break;
+             }
+ 
++            const bool commit_barrier =
++                (barrier != 0u) && !node_barrier_zero;
++            if (node_barrier_zero) {
++                record_flags |= kMcuRecordChained;
++            }
+             const uint64_t commit_start = wall_clock64();
+             (void)gpu_mcu_aql_commit_packet(queue, staged, queue_slot + 1u,
+-                                            true, barrier != 0u, ring);
++                                            true, commit_barrier, ring);
+             const uint64_t publish_ts = wall_clock64();
+             if (timing != nullptr && timing_index != 0xffffffffu) {
+                 timing[timing_index].commit_start = commit_start;
+@@ -502,8 +603,27 @@
+                             break;
+                         }
+                     }
++                    prepared_barrier_zero = mcu_apply_chain_record(
++                        state, ctx, next_node, next_kernarg_slot, next_grid_x,
++                        next_grid_y, next_grid_z);
+                     const uint64_t prefetch_kernarg_end = wall_clock64();
+                     const uint64_t next_slot = ctx.write_base + ctx.dispatch_seq;
++                    if (pending_doorbell != 0u &&
++                        doorbell_mode == McuDoorbellMode::coalesce) {
++                        const uint64_t eff_limit =
++                            queue_ahead_depth != 0u
++                                ? static_cast<uint64_t>(queue_ahead_depth)
++                                : static_cast<uint64_t>(
++                                      queue.size > 1u ? queue.size - 1u : 1u);
++                        if ((next_slot - mcu_read_index(queue)) >= eff_limit) {
++                            mcu_flush_doorbell(state, queue, next_pc_dispatch,
++                                               last_published_slot,
++                                               pending_doorbell, run_doorbell,
++                                               debug_records,
++                                               debug_record_count,
++                                               ctx.dispatch_seq);
++                        }
++                    }
+                     (void)mcu_make_queue_space(queue, next_slot,
+                                                queue_ahead_depth,
+                                                &state->stop_requested);
+@@ -567,22 +687,11 @@
+                 faulted = true;
+                 break;
+             }
+-            if (pending_doorbell != 0u &&
+-                doorbell_mode == McuDoorbellMode::coalesce) {
+-                __threadfence_system();
+-                ring_aql_doorbell(queue, last_published_slot);
+-            mcu_log_event(state, McuLogEvent::DispatchDoorbell, pc, 0u, 0u, 0u,
+-                          last_published_slot, 1u);
+-                if (debug_records != nullptr && debug_record_count != 0u &&
+-                    ctx.dispatch_seq != 0u) {
+-                    McuDispatchRecord& rec =
+-                        debug_records[(ctx.dispatch_seq - 1u) %
+-                                      debug_record_count];
+-                    rec.doorbell_ts = wall_clock64();
+-                    rec.flags |= kMcuRecordDoorbell;
+-                }
+-                ++run_doorbell;
+-                pending_doorbell = 0u;
++            if (doorbell_mode == McuDoorbellMode::coalesce) {
++                mcu_flush_doorbell(state, queue, pc, last_published_slot,
++                                   pending_doorbell, run_doorbell,
++                                   debug_records, debug_record_count,
++                                   ctx.dispatch_seq);
+             }
+             uint64_t spins = 0;
+             while (!gpu_mcu_device_completion_matches(
+@@ -620,6 +729,7 @@
+             ++ctx.completions_observed;
+             have_active = false;
+             active_completion = 0xffffffffu;
++            ctx.chain_prev_was_chained = 0u;
+             pc = node.next == kMcuNoNext ? pc + 1u : node.next;
+             continue;
+         }
+@@ -629,6 +739,13 @@
+         break;
+     }
+ 
++    if (doorbell_mode == McuDoorbellMode::coalesce) {
++        mcu_flush_doorbell(state, queue, pc, last_published_slot,
++                           pending_doorbell, run_doorbell,
++                           debug_records, debug_record_count,
++                           ctx.dispatch_seq);
++    }
++
+     if (faulted) {
+         mcu_publish_done(state, ctx.run_consumed,
+                          __scoped_atomic_load_n(&state->fault_code,
+@@ -643,22 +760,6 @@
+     } else {
+         mcu_publish_counter(&state->region_end_ts, wall_clock64());
+         mcu_publish_done(state, ctx.run_consumed, 0u);
+-        if (pending_doorbell != 0u &&
+-            doorbell_mode == McuDoorbellMode::coalesce) {
+-            __threadfence_system();
+-            ring_aql_doorbell(queue, last_published_slot);
+-            mcu_log_event(state, McuLogEvent::DispatchDoorbell, pc, 0u, 0u, 0u,
+-                          last_published_slot, 1u);
+-            if (debug_records != nullptr && debug_record_count != 0u &&
+-                ctx.dispatch_seq != 0u) {
+-                McuDispatchRecord& rec =
+-                    debug_records[(ctx.dispatch_seq - 1u) % debug_record_count];
+-                rec.doorbell_ts = wall_clock64();
+-                rec.flags |= kMcuRecordDoorbell;
+-            }
+-            ++run_doorbell;
+-            pending_doorbell = 0u;
+-        }
+         ++ctx.plans_started;
+         mcu_log_event(state, McuLogEvent::PlanEnd, 0u, 0u, 0u, 0u,
+                       ctx.dispatches_committed, ctx.completions_observed);

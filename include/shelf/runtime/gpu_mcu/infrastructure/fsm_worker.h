@@ -1,0 +1,57 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace shelf::runtime::gpu_mcu {
+
+inline constexpr const char* kGpuMcuFsmWorkerSymbol = "shelf_gpu_mcu_fsm_worker";
+inline constexpr const char* kGpuMcuChainedWorkerSymbol = "shelf_gpu_mcu_chained_worker";
+inline constexpr const char* kGpuMcuScalarWriterSymbol = "shelf_gpu_mcu_scalar_writer";
+inline constexpr const char* kGpuMcuScalarReaderSymbol = "shelf_gpu_mcu_scalar_reader";
+
+struct GpuMcuFsmWorkerArgs {
+    uint64_t output = 0;
+    uint64_t device_completion = 0;
+    uint64_t input = 0;
+    uint64_t timestamps = 0;
+    uint32_t value = 0;
+    uint32_t element_count = 0;
+    uint32_t generation = 0;
+    uint32_t status_detail = 0;
+    uint32_t work = 0;
+    uint32_t flags = 0;
+};
+
+static_assert(sizeof(GpuMcuFsmWorkerArgs) == 56);
+static_assert(offsetof(GpuMcuFsmWorkerArgs, output) == 0);
+static_assert(offsetof(GpuMcuFsmWorkerArgs, device_completion) == 8);
+static_assert(offsetof(GpuMcuFsmWorkerArgs, input) == 16);
+static_assert(offsetof(GpuMcuFsmWorkerArgs, timestamps) == 24);
+static_assert(offsetof(GpuMcuFsmWorkerArgs, value) == 32);
+static_assert(offsetof(GpuMcuFsmWorkerArgs, element_count) == 36);
+static_assert(offsetof(GpuMcuFsmWorkerArgs, generation) == 40);
+static_assert(offsetof(GpuMcuFsmWorkerArgs, status_detail) == 44);
+static_assert(offsetof(GpuMcuFsmWorkerArgs, work) == 48);
+static_assert(offsetof(GpuMcuFsmWorkerArgs, flags) == 52);
+
+struct GpuMcuScalarTestArgs {
+    uint64_t table_ptr = 0;
+    uint64_t output_ptr = 0;
+    uint64_t device_completion = 0;
+    uint32_t iteration_seed = 0;
+    uint32_t word_count = 0;
+    uint32_t generation = 0;
+    uint32_t flags = 0;
+};
+
+static_assert(sizeof(GpuMcuScalarTestArgs) == 40);
+static_assert(offsetof(GpuMcuScalarTestArgs, table_ptr) == 0);
+static_assert(offsetof(GpuMcuScalarTestArgs, output_ptr) == 8);
+static_assert(offsetof(GpuMcuScalarTestArgs, device_completion) == 16);
+static_assert(offsetof(GpuMcuScalarTestArgs, iteration_seed) == 24);
+static_assert(offsetof(GpuMcuScalarTestArgs, word_count) == 28);
+static_assert(offsetof(GpuMcuScalarTestArgs, generation) == 32);
+static_assert(offsetof(GpuMcuScalarTestArgs, flags) == 36);
+
+}
