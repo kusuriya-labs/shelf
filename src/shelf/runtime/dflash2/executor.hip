@@ -1756,19 +1756,15 @@ Status dflash2_forward_layer_cached(
                                  __FILE__, __LINE__);
     }
 
-    if (!attention_reference_enabled()) {
+    err = shelf::kernel::launch_dflash2_attention_ring_bf16(
+        executor.q_rope.data<bf16_t>(), q_features, k_ring, v_ring, context.capacity,
+        context_rows, context_start, kv_features, executor.k_noise_rope.data<bf16_t>(),
+        executor.v_noise.data<bf16_t>(), block_rows, kv_features,
+        executor.attention_context.data<bf16_t>(), q_features, q_heads, kv_heads, head_dim,
+        block_position_start, static_cast<uint32_t>(config.sliding_window), scale, stream,
+        config.is_causal);
+    if (err == hipErrorNotSupported && !attention_reference_enabled()) {
         err = shelf::kernel::launch_dflash2_attention_ring_gqa_bf16(
-            executor.q_rope.data<bf16_t>(), q_features, k_ring, v_ring, context.capacity,
-            context_rows, context_start, kv_features, executor.k_noise_rope.data<bf16_t>(),
-            executor.v_noise.data<bf16_t>(), block_rows, kv_features,
-            executor.attention_context.data<bf16_t>(), q_features, q_heads, kv_heads, head_dim,
-            block_position_start, static_cast<uint32_t>(config.sliding_window), scale, stream,
-            config.is_causal);
-    } else {
-        err = hipErrorNotSupported;
-    }
-    if (err == hipErrorNotSupported) {
-        err = shelf::kernel::launch_dflash2_attention_ring_bf16(
             executor.q_rope.data<bf16_t>(), q_features, k_ring, v_ring, context.capacity,
             context_rows, context_start, kv_features, executor.k_noise_rope.data<bf16_t>(),
             executor.v_noise.data<bf16_t>(), block_rows, kv_features,

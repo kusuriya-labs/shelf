@@ -348,7 +348,8 @@ argument として渡す。
   - `launch_dflash2_attention_ring_bf16`: persistent ring から slot 計算で context を読む
     汎用実装。任意の GQA 比・`is_causal` 両対応で、mask / GQA / softmax は stateless と同一。
   - `launch_dflash2_attention_ring_gqa_bf16` / `launch_dflash2_attention_ring_gqa_requests_bf16` は、1 個の KV head に対応する query head を 4 個ずつ 8 wave（256 スレッド）で処理する。各 wave はキー方向を 8 分割し、`load_bf16x4` と wave32 shuffle による online softmax で 4 query head へ K/V を共有した後、固定サイズ LDS（約 16.25 KiB、コンテキスト長非依存）で 1 回の同期のみにより統合する。GQA 比が 8 の Qwen4-35B-A3B では、1 個の KV head を 2 個のワークグループが担当する。
-- ベクトル化経路は GQA 比が 4 の倍数、`head_dim = 128`、行ストライドが 4 要素の倍数で、起動引数の Q / 出力 / K / V が 8 バイト境界にそろう場合に使う。要求記述子は自然境界に配置し、ring の層オフセットは 4 要素の倍数とする。記述子内の ring が 8 バイト境界からずれている場合は、その K または V を BF16 単位で読む。コンテキスト長に依存する LDS 上限はない。`hipErrorNotSupported` の場合は汎用 ring 実装に切り替える。
+- ベクトル化経路は GQA 比が 4 の倍数、`head_dim = 128`、行ストライドが 4 要素の倍数で、起動引数の Q / 出力 / K / V が 8 バイト境界にそろう場合に使う。要求記述子は自然境界に配置し、ring の層オフセットは 4 要素の倍数とする。記述子内の ring が 8 バイト境界からずれている場合は、その K または V を BF16 単位で読む。コンテキスト長に依存する LDS 上限はない。
+- 単一要求では、候補の丸めと検証幅を安定させるため、各ヘッドの内積と V の加算順を保つ汎用 ring を優先する。`(head_dim + context_rows + block_rows + 128) × 4` バイトが 32 KiB を超える場合は 8 wave の GQA を使う。複数要求では 8 wave の GQA を優先し、非対応の形状では汎用 ring に切り替える。
   `SHELF_DFLASH2_ATTENTION_REFERENCE=1` で参照実装を固定できる。
 - 単発起動とバッチの要求作成では空の context を拒否する。各要求は `context_rows <= ring_capacity`、`context_rows + block_rows <= max_keys` を満たし、8 キー刻みのループ用にキー総数の上限を `UINT32_MAX - 7` とする。
 - 有効な窓には自身の noise 行が含まれる。GQA の統合では重みの和が 0 の wave を除き、すべての重みが 0 なら 0 を返す。窓外の K/V は読まない。窓内のスコアは `-Inf` を重み 0 とし、`NaN` と `+Inf` は出力に `NaN` を伝える。
@@ -500,7 +501,7 @@ target の RotG4 descriptor、page table、Sink-16 テーブルを drafter へ�
 
 - noise 側は stateless と同一。
 - context は ring を直接読む。
-- attention は ring 用 kernel（既定 GQA、フォールバック ring 参照）を使う。
+- attention の実装は[要求数と LDS 使用量](#attention)に応じて選ぶ。
 - attention 以降の `o_proj -> residual -> post norm -> MLP -> residual` は stateless と
   共通の内部 helper を使う。
 

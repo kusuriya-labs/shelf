@@ -469,6 +469,30 @@ static void check_special_cases(shelf::gpu::GpuArena& arena, hipStream_t stream)
     run(0x7f80, 0x3f80, 2, NAN);
     run(0xff80, 0x3f80, 2, 1.0f);
     run(0xff80, 0xff80, 2, 0.0f);
+
+    constexpr uint32_t rows = 8192u;
+    shelf::gpu::Tensor ring;
+    if (!alloc_bf16(arena, {rows, 128u}, ring)) {
+        check(false, "long ring allocation");
+        return;
+    }
+    auto* kv = ring.data<bf16_t>();
+    check(hipMemsetAsync(kv, 0x3f, rows * 128u * sizeof(bf16_t), stream) == hipSuccess,
+          "long ring fill");
+    auto long_ring = [&](auto kernel) {
+        return kernel(p, 512u, kv, kv, rows, rows, rows - 1u, 128u, kv, kv, 1u, 128u,
+                      output.data<bf16_t>(), 512u, 4u, 1u, 128u, 2u * rows - 1u,
+                      rows + 1u, 1.0f, stream, true);
+    };
+    check(long_ring(shelf::kernel::launch_dflash2_attention_ring_bf16) == hipErrorNotSupported,
+          "long ring exceeds scalar LDS");
+    check(long_ring(shelf::kernel::launch_dflash2_attention_ring_gqa_bf16) == hipSuccess,
+          "long ring GQA launch");
+    check(hipStreamSynchronize(stream) == hipSuccess, "long ring sync");
+    check(hipMemcpy(got.data(), output.data<bf16_t>(), got.size() * sizeof(bf16_t),
+                    hipMemcpyDeviceToHost) == hipSuccess, "long ring read");
+    check(std::all_of(got.begin(), got.end(), [](bf16_t v) { return v.data == 0x3f3f; }),
+          "long ring constant V");
 }
 
 int main() {

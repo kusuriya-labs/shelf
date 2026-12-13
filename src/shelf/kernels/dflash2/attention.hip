@@ -163,6 +163,11 @@ __global__ void dflash2_attention_kernel(
     }
 }
 
+__device__ __forceinline__ uint32_t ring_slot(uint32_t start, uint32_t key, uint32_t capacity) {
+    const uint32_t until_wrap = capacity - start;
+    return key < until_wrap ? start + key : key - until_wrap;
+}
+
 __device__ __forceinline__ void attention_ring_body(
     float* smem,
     const RingAttentionView& view,
@@ -188,6 +193,7 @@ __device__ __forceinline__ void attention_ring_body(
     const uint32_t group = q_heads / kv_heads;
     const uint32_t kv_head = head / group;
     const int64_t query_position = static_cast<int64_t>(view.block_position_start) + row;
+    const uint32_t start_slot = view.context_start_position % view.ring_capacity;
 
     for (uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
         sq[d] = bf16_to_f32(q_row[static_cast<std::size_t>(head) * head_dim + d]);
@@ -205,14 +211,14 @@ __device__ __forceinline__ void attention_ring_body(
         if (attention_in_window(key_position, query_position, sliding_window, is_causal)) {
             const bf16* k_row;
             if (is_context) {
-                const uint32_t slot =
-                    static_cast<uint32_t>(key_position % static_cast<int64_t>(view.ring_capacity));
+                const uint32_t slot = ring_slot(start_slot, index, view.ring_capacity);
                 k_row = view.k_ring + static_cast<std::size_t>(slot) * view.ring_row_stride;
             } else {
                 k_row = k_noise + static_cast<std::size_t>(index) * noise_row_stride;
             }
             const bf16* k_base = k_row + static_cast<std::size_t>(kv_head) * head_dim;
             float acc = 0.0f;
+            #pragma unroll 8
             for (uint32_t d = 0; d < head_dim; ++d) {
                 acc += sq[d] * bf16_to_f32(k_base[d]);
             }
@@ -234,6 +240,7 @@ __device__ __forceinline__ void attention_ring_body(
 
     for (uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
         float acc = 0.0f;
+        #pragma unroll 4
         for (uint32_t k = 0; k < keys; ++k) {
             const float weight = scores[k];
             if (weight == 0.0f) continue;
@@ -241,10 +248,7 @@ __device__ __forceinline__ void attention_ring_body(
             const uint32_t index = is_context ? k : (k - view.context_rows);
             const bf16* v_row;
             if (is_context) {
-                const int64_t key_position =
-                    static_cast<int64_t>(view.context_start_position) + index;
-                const uint32_t slot =
-                    static_cast<uint32_t>(key_position % static_cast<int64_t>(view.ring_capacity));
+                const uint32_t slot = ring_slot(start_slot, index, view.ring_capacity);
                 v_row = view.v_ring + static_cast<std::size_t>(slot) * view.ring_row_stride;
             } else {
                 v_row = v_noise + static_cast<std::size_t>(index) * noise_row_stride;
@@ -402,8 +406,7 @@ __device__ __forceinline__ void gqa_attention_body(
         const bf16* k_ptr;
         const bf16* v_ptr;
         if (is_ctx) {
-            const uint32_t until_wrap = view.ring_capacity - start_slot;
-            const uint32_t slot = key < until_wrap ? start_slot + key : key - until_wrap;
+            const uint32_t slot = ring_slot(start_slot, key, view.ring_capacity);
             const std::size_t off =
                 static_cast<std::size_t>(slot) * view.ring_row_stride + kv_head_off;
             k_ptr = view.k_ring + off;
@@ -657,18 +660,20 @@ hipError_t launch_dflash2_attention_ring_bf16(
     if (context_rows > ring_capacity) {
         return hipErrorInvalidValue;
     }
-    if (q_row_stride < q_heads * head_dim || output_row_stride < q_heads * head_dim ||
-        context_row_stride < kv_heads * head_dim || noise_row_stride < kv_heads * head_dim) {
+    const uint64_t q_width = static_cast<uint64_t>(q_heads) * head_dim;
+    const uint64_t kv_width = static_cast<uint64_t>(kv_heads) * head_dim;
+    if (q_row_stride < q_width || output_row_stride < q_width ||
+        context_row_stride < kv_width || noise_row_stride < kv_width) {
         return hipErrorInvalidValue;
     }
     if (head_dim > kAttentionThreads) {
         return hipErrorInvalidValue;
     }
-    const uint32_t keys = context_rows + block_rows;
+    const std::size_t keys = static_cast<std::size_t>(context_rows) + block_rows;
     const std::size_t shared_bytes =
         (static_cast<std::size_t>(head_dim) + keys + kAttentionThreads) * sizeof(float);
     if (shared_bytes > kAttentionSharedBytesLimit) {
-        return hipErrorInvalidValue;
+        return hipErrorNotSupported;
     }
     dim3 grid(q_heads, block_rows);
     dflash2_attention_ring_kernel<<<grid, kAttentionThreads,
