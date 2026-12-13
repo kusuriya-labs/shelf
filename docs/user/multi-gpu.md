@@ -28,6 +28,21 @@ TP 0 1 0 1 0 1 0 1
 
 1 レプリカあたりの GPU 数は `PP × EP × TP` である。`--device` には PP → EP → TP の順で GPU を指定する。`shelf-server` でデータ並列（DP）を使う場合は、レプリカごとに同じ順で合計 `DP × PP × EP × TP` 個の異なる GPU を並べる。
 
+## 複数 GPU 最小起動時の推奨 `TP` 自動選択
+
+`shelf-server` および `shelf-compute`（`hy4` サブコマンド含む）で、並列フラグ（`--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` / `--data-parallel` / `--backbone-tp`）を一切指定せずに複数 GPU（例: `--device 0,1` や `--device 0,1,2,3`）を渡すと、モデルと GPU 枚数に応じた推奨並列構成を自動選択する。
+
+| モデル / 量子化 | 2 GPU（`--device 0,1`） | 4 GPU（`--device 0,1,2,3`） | 3 GPU など非 2 のべき乗 |
+| --- | --- | --- | --- |
+| `Qwen4-35B-A3B` (EXL3-INT8) | `TP=2, EP=1` | `TP=4, EP=1` | エラー（1 / 2 / 4 GPU または明示指定を案内） |
+| `Qwen3.8-Flash-Next` (EXL3-INT8) | `EP=2, TP=1, BB-TP=2`（EXL3 は `TP=2` 非対応のため自動選択） | `TP=4, EP=1`（永続 Megakernel） | エラー |
+| `Qwen3.8-27B` / `Qwen3.6-35B-A3B` | `TP=2, EP=1` | `TP=4, EP=1` | エラー |
+| `Hy4-Flash`（`--placement` 併用） | `TP=2, EP=1` | `TP=4, EP=1` | 3 GPU は `EP=3, TP=1` を自動選択（5 台以上はエラー） |
+| 単一 GPU 専用（`PLaMo 3` / `Hy-MT3`） | エラー（`shelf-server` では `--data-parallel` を案内） | エラー | エラー |
+
+- 並列フラグを 1 つでも明示指定した場合（例: `--expert-parallel 2`、`--tensor-parallel 1`、`--data-parallel 2`、`--pipeline-parallel 2`）は自動選択を行わず、指定通りの構成・検証ロジックを使用する。`EP` は高並列帯（例: `c=16`）や 3 GPU などの非 2 のべき乗構成向けの明示オプションとして利用できる。
+- 自動選択された構成は `shelf-server` の起動バナー（`Parallel: ... (auto)`）および `GET /v1/meta`（`tensor_parallel` / `expert_parallel` / `backbone_tp` / `parallel_mode: "auto"`）、`shelf-compute` の stderr（`AUTO_PARALLEL: ...`）に表示される。
+
 ```bash
 ./build/shelf-server \
     --model-dir models/Qwen3.8-Flash-Next-EXL3-INT8-3.05bpw \

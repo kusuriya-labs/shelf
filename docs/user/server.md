@@ -75,6 +75,7 @@ Ready.
 - **KV キャッシュ（`--kv-cache-dtype auto`）**: RotG4 対応モデル（`Qwen4`・`Qwen3.8-Flash-Next`・`Qwen3.8`・`Qwen3.6`・`Qwen3.5` の `head_dim=256`）は `rotg4:k4v4`（`--kv-tier-dir` 併用時は `rotg4:k4v4:s0`）、`Hy4-flash` は `octave`、非対応モデル（`PLaMo 3`・`Hy-MT3` 等）は `bf16` を自動選択する。
 - **MTP 投機デコード**: チェックポイントに内蔵 MTP 重みが含まれ、競合する投機指定（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独）や非対応構成（`--pipeline-parallel > 1` 等）がない場合に自動有効化する。
 - **コンテキスト長（`--max-seq-len auto`）**: モデルのネイティブ上限と `131072` の小さい方を目標とし（`PLaMo 3` は `2048`）、VRAM 逼迫時は利用可能 KV 容量に収まる範囲へ自動縮小する。
+- **複数 GPU の並列構成自動選択**: `--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` / `--data-parallel` / `--backbone-tp` をいずれも指定せずに複数 GPU（例: `--device 0,1` や `--device 0,1,2,3`）を渡した場合、モデルと GPU 枚数に応じた推奨 `TP`（`Qwen3.8-Flash-Next` EXL3 2 GPU では `EP=2 + BB-TP=2`、`Hy4-flash` 4 GPU では `TP=4, EP=1`、3 GPU では `EP=3, TP=1`）を自動選択し、起動バナー（`Parallel: ... (auto)`）および `/v1/meta`（`parallel_mode: "auto"`、`backbone_tp`）へ反映する。並列フラグを明示指定した場合はそのまま優先される。詳細は [multi-gpu.md](multi-gpu.md) を参照。
 
 `--max-seq-len N` を明示した場合は縮小せず、必要な KV 容量を確保できなければ起動に失敗する。DP では全レプリカの確定値の最小値を公開する。`--kv-vram-tokens` による RotG4 のホスト退避を使う場合、VRAM 上のトークン数はコンテキスト長の上限にならない。重みや作業領域、指定した VRAM 枠、ホストの退避領域を確保できない場合は、`auto` でも起動できない。
 
@@ -116,10 +117,10 @@ Ready.
 | `--answer-reserve-tokens ANSWER_RESERVE_TOKENS` | default answer token reserve kept when a thinking budget is active (default 2048) |
 | `--reasoning-close-mode {soft,hard}` | how to close thinking at reasoning_budget_tokens: soft or hard (default soft) |
 | `--arena-gib N\|auto\|-N` | arena GiB: N - 0.3 (N > 0.3); -N = total VRAM minus (N + 0.3); auto = free VRAM minus 0.8 GiB (default auto) |
-| `--device DEVICE` | comma separated GPU devices, one per rank; count must match data_parallel * pipeline_parallel * expert_parallel * tensor_parallel (default 0; auto-assigned 0..N-1 when --data-parallel > 1) |
+| `--device DEVICE` | comma separated GPU devices, one per rank; when parallel flags are omitted and multiple GPUs are given, automatically selects recommended TP (or EP+BB-TP when TP is unsupported); otherwise count must match data_parallel * pipeline_parallel * expert_parallel * tensor_parallel (default 0; auto-assigned 0..N-1 when --data-parallel > 1) |
 | `--data-parallel N, --dp N` | number of independent compute replicas routed by prefix affinity and load (default 1) |
-| `--tensor-parallel {1,2,4}, --tp {1,2,4}` | tensor parallel size forwarded to compute (default 1) |
-| `--expert-parallel {1,2,3,4}, --ep {1,2,3,4}` | expert parallel size forwarded to compute (default 1) |
+| `--tensor-parallel {1,2,4}, --tp {1,2,4}` | tensor parallel size forwarded to compute (default 1; auto on multi-GPU when omitted) |
+| `--expert-parallel {1,2,3,4}, --ep {1,2,3,4}` | expert parallel size forwarded to compute (default 1; explicit option for high-concurrency or non-power-of-two setups) |
 | `--backbone-tp {0,1,2}` | backbone TP size within EP stage (0 = auto, 1, 2) |
 | `--pipeline-parallel {1,2,4}, --pp {1,2,4}` | pipeline parallel size forwarded to compute (default 1) |
 | `--kv-cache-dtype KV_CACHE_DTYPE` | KV cache dtype: auto \| bf16 \| fp8 \| rotg4[:k4v4\|k5v4][:s0\|s16] (default auto: rotg4:k4v4 on supported models, rotg4:k4v4:s0 with --kv-tier-dir, bf16 otherwise) |

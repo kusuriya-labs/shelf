@@ -22,6 +22,22 @@ bool resolve_mtp_fused_verify() noexcept {
 
 }
 
+Result<AutoParallelConfig> resolve_auto_parallel_config(const std::string& model_dir,
+                                                        std::uint32_t device_count) {
+    if (device_count <= 1u) {
+        return AutoParallelConfig{};
+    }
+    auto desc_res = find_model_descriptor(model_dir);
+    if (!desc_res.ok()) return desc_res.status();
+    const ModelDescriptor* desc = desc_res.value();
+    if (desc->resolve_auto_parallel == nullptr) {
+        return Status::unsupported(
+            "automatic multi-GPU parallel selection is not supported for this model",
+            __FILE__, __LINE__);
+    }
+    return desc->resolve_auto_parallel(model_dir, device_count);
+}
+
 Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& request) {
     auto desc_res = find_model_descriptor(request.model_dir);
     if (!desc_res.ok()) return desc_res.status();

@@ -46,6 +46,17 @@ AMD RDNA4（Radeon AI PRO R9700 / `gfx1201`）向けにゼロから設計した�
 | **Hy4-Flash** · 4× R9700 TP=4, EP=1 (DFly2) | **73.2** (42.9) | **154.5** (38.6) | 292.9 (18.3) | **3,144** | **37.5** |
 | **Hy4-Flash** · 4× R9700 TP=2, EP=2 (DFly2) | 68.7 (39.7) | 151.2 (37.8) | **299.9** (18.7) | 2,581 | 35.1 |
 
+### GPU 枚数 × モデル → 推奨構成（早見表）
+
+複数 GPU では `--device 0,1` や `--device 0,1,2,3` を渡すだけで、モデルと GPU 枚数に応じた推奨 `TP`（EXL3-INT8 の `Qwen3.8-Flash-Next` 2 GPU のように `TP=2` 非対応の構成では `EP=2 + BB-TP=2`）が自動選択されます。`--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` / `--data-parallel` のいずれかを明示指定した場合は、その指定がそのまま優先されます（`EP` は高並列や 3 GPU などの非 2 のべき乗構成向けの明示オプションです）。
+
+| GPU 枚数 | モデル | 最小起動の自動選択 | 明示オプションの使い分け |
+| --- | --- | --- | --- |
+| **1× R9700** | `Qwen4-35B-A3B` / `Qwen3.8-27B` | 単一 GPU（`rotg4:k4v4` + MTP + `max-seq-len auto`） | 厳密 AR・無損失 KV は `--no-mtp --kv-cache-dtype bf16` |
+| **2× R9700** | `Qwen4-35B-A3B` | `--device 0,1` → **`TP=2`** | 高並列・1Mi 長文重視は `--expert-parallel 2`（4× なら `--data-parallel`） |
+| **2× / 4× R9700** | `Qwen3.8-Flash-Next` | 4 GPU: `--device 0,1,2,3` → **`TP=4`**（永続 MK）<br>2 GPU（`3.05bpw`）: `--device 0,1` → **`EP=2 + BB-TP=2`** | 4 GPU 高並列重視は `--expert-parallel 4 --backbone-tp 2` |
+| **4× R9700** | `Hy4-Flash` | `--device 0,1,2,3 --placement …` → **`TP=4, EP=1`** | 高並列（`TP=2×EP=2` / `EP=4`）や 3 GPU（`EP=3`）は `--expert-parallel` 等を指定 |
+
 ### ビルド・起動（Qwen4-35B-A3B）
 
 ビルド
@@ -80,6 +91,7 @@ hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8 --revision ple-ngram4 \
 - **KV キャッシュ（`--kv-cache-dtype auto`）** — RotG4 対応の Qwen（`head_dim=256` の Qwen4、Qwen3.8-Flash-Next、Qwen3.8 など）では `rotg4:k4v4` を選び、`--kv-tier-dir` 指定時は `rotg4:k4v4:s0` を使います。Hy4-flash では `octave`、その他のモデルでは `bf16` を選びます。
 - **内蔵 MTP の自動有効化** — チェックポイントに内蔵 MTP 重みがあり、構成が対応していて競合する投機オプションがない場合に有効になります。
 - **コンテキスト長の自動調整（`--max-seq-len auto`）** — モデルの上限と `131072` の小さい方を目標とし（PLaMo 3 は最大 `2048`）、KV 容量が足りない場合は自動で短縮します。`--max-seq-len N` で長さを明示した場合は短縮せず、容量不足で起動に失敗します。
+- **複数 GPU の推奨 `TP` 自動選択** — 並列フラグを省略して `--device 0,1` や `--device 0,1,2,3` を指定すると、モデル対応の推奨 `TP`（`Qwen3.8-Flash-Next` EXL3 2 GPU では `EP=2 + BB-TP=2`、`Hy4-Flash` 4 GPU では `TP=4, EP=1`）を自動選択します。詳細は [docs/user/multi-gpu.md](docs/user/multi-gpu.md) を参照してください。
 
 Qwen4 で BF16 KV を使い、MTP を無効にして 32Ki に固定する例です。
 ```bash

@@ -69,6 +69,11 @@ struct ComputeOptions {
     unsigned long expert_parallel = 1;
     unsigned long backbone_tp = 0;
     unsigned long pipeline_parallel = 1;
+    bool tp_explicit = false;
+    bool expert_parallel_explicit = false;
+    bool backbone_tp_explicit = false;
+    bool pipeline_parallel_explicit = false;
+    bool parallel_auto = false;
     std::string kv_cache_dtype = "bf16";
     unsigned long kv_vram_tokens = shelf::state::kv_vram_tokens_override();
     unsigned long kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;
@@ -146,6 +151,8 @@ inline bool compute_dflash_enabled(const ComputeOptions& opt) {
 void compute_usage(const char* prog);
 
 int parse_compute_options(int argc, char** argv, ComputeOptions& opt);
+
+int resolve_compute_parallel_options(ComputeOptions& opt);
 
 int validate_compute_options(const ComputeOptions& opt);
 

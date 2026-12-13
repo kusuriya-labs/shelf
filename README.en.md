@@ -46,6 +46,17 @@ Code generation used `pp2048 → tg1024` with a 512-token thinking budget for Qw
 | **Hy4-Flash** · 4× R9700 TP=4, EP=1 (DFly2) | **73.2** (42.9) | **154.5** (38.6) | 292.9 (18.3) | **3,144** | **37.5** |
 | **Hy4-Flash** · 4× R9700 TP=2, EP=2 (DFly2) | 68.7 (39.7) | 151.2 (37.8) | **299.9** (18.7) | 2,581 | 35.1 |
 
+### Quick-Select: GPUs × Model → Recommended Config
+
+On multi-GPU setups, passing `--device 0,1` or `--device 0,1,2,3` without parallel flags automatically selects the recommended `TP` configuration for the model and GPU count (or `EP=2 + BB-TP=2` on 2-GPU EXL3-INT8 `Qwen3.8-Flash-Next`, where `TP=2` is unsupported). Specifying any of `--tensor-parallel`, `--expert-parallel`, `--pipeline-parallel`, or `--data-parallel` preserves the explicit configuration verbatim (`EP` is an explicit option for high concurrency or non-power-of-two GPU counts).
+
+| GPUs | Model | Auto-Selected on Minimal Launch | Explicit Option Guidance |
+| --- | --- | --- | --- |
+| **1× R9700** | `Qwen4-35B-A3B` / `Qwen3.8-27B` | Single GPU (`rotg4:k4v4` + MTP + `max-seq-len auto`) | Use `--no-mtp --kv-cache-dtype bf16` for strict AR / lossless KV |
+| **2× R9700** | `Qwen4-35B-A3B` | `--device 0,1` → **`TP=2`** | Use `--expert-parallel 2` for high concurrency / 1Mi context (or `--data-parallel` on 4×) |
+| **2× / 4× R9700** | `Qwen3.8-Flash-Next` | 4 GPUs: `--device 0,1,2,3` → **`TP=4`** (Persistent MK)<br>2 GPUs (`3.05bpw`): `--device 0,1` → **`EP=2 + BB-TP=2`** | Use `--expert-parallel 4 --backbone-tp 2` for 4-GPU high concurrency |
+| **4× R9700** | `Hy4-Flash` | `--device 0,1,2,3 --placement …` → **`TP=4, EP=1`** | Use `--expert-parallel` for high concurrency (`TP=2×EP=2` / `EP=4`) or 3-GPU (`EP=3`) |
+
 ### Build & Run (Qwen4-35B-A3B)
 
 Build:
@@ -80,6 +91,7 @@ Launching `shelf-server` with just `--model-dir` automatically selects the recom
 - **KV cache (`--kv-cache-dtype auto`)** — For RotG4-compatible Qwen models (including Qwen4, Qwen3.8-Flash-Next, and Qwen3.8 with `head_dim=256`), the server selects `rotg4:k4v4` or `rotg4:k4v4:s0` when `--kv-tier-dir` is set. It selects `octave` for Hy4-flash and `bf16` for other models.
 - **Built-in MTP** — The server enables MTP automatically when the checkpoint includes the weights, the configuration supports it, and no other speculative option conflicts.
 - **Automatic context sizing (`--max-seq-len auto`)** — The server targets the lower of the model limit and `131072` (at most `2048` for PLaMo 3) and shortens the context to fit the available KV capacity. An explicit `--max-seq-len N` stays fixed. Startup fails if the KV cache does not fit.
+- **Automatic multi-GPU `TP` selection** — Passing multiple GPUs such as `--device 0,1` or `--device 0,1,2,3` without parallel flags automatically selects the recommended `TP` configuration (`EP=2 + BB-TP=2` for 2-GPU EXL3 `Qwen3.8-Flash-Next`, `TP=4, EP=1` for 4-GPU `Hy4-Flash`). See [docs/user/multi-gpu.md](docs/user/multi-gpu.md) for details.
 
 To run Qwen4 with BF16 KV, MTP disabled, and a fixed 32Ki context, use the following command.
 ```bash

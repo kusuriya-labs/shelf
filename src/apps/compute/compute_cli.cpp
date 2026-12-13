@@ -168,10 +168,12 @@ void compute_usage(const char* prog) {
     printf("  --prefill-decode-interval N  prefill が N 回連続したら decode を優先する（既定 1、0 で無効）\n");
     printf("  --ple-prefetch 0|1      prefetch the next PLE rows during prefill (default 1)\n");
     printf("  --ple-prefault 0|1      prefault mmap PLE table on load when RAM allows (default 1)\n");
-    printf("  --device N|N,M         GPU device(s); count must match pipeline_parallel *\n"
-           "                         expert_parallel * tensor_parallel (default 0)\n");
-    printf("  --tensor-parallel N    tensor parallel degree 1 | 2 | 4 (default 1)\n");
-    printf("  --expert-parallel N    expert parallel degree 1 | 2 | 4 (default 1, alias --ep)\n");
+    printf("  --device N|N,M         GPU device(s); when parallel flags are omitted and multiple\n"
+           "                         GPUs are given, selects recommended TP (or EP+BB-TP when\n"
+           "                         TP is unsupported); otherwise count must match\n"
+           "                         pipeline_parallel * expert_parallel * tensor_parallel (default 0)\n");
+    printf("  --tensor-parallel N    tensor parallel degree 1 | 2 | 4 (default 1; auto on multi-GPU when omitted)\n");
+    printf("  --expert-parallel N    expert parallel degree 1 | 2 | 4 (default 1, alias --ep; explicit option for high-concurrency or non-power-of-two setups)\n");
     printf("  --backbone-tp N        backbone TP degree within EP stage 0 | 1 | 2 (default 0 = auto)\n");
     printf("  --pipeline-parallel N  pipeline-parallel stage count (default 1)\n");
     printf("  --kv-cache-dtype TYPE  auto | bf16 | fp8 | rotg4 | rotg4:k4v4 | rotg4:k5v4[:s0|s16] (default bf16)\n");
@@ -420,23 +422,27 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 fprintf(stderr, "bad --tensor-parallel (expected 1, 2 or 4)\n");
                 return kComputeParseError;
             }
+            opt.tp_explicit = true;
         } else if ((std::strcmp(argv[i], "--expert-parallel") == 0 || std::strcmp(argv[i], "--ep") == 0) && i + 1 < argc) {
             if (!parse_uint(argv[++i], expert_parallel) ||
                 (expert_parallel != 1 && expert_parallel != 2 && expert_parallel != 4)) {
                 fprintf(stderr, "bad --expert-parallel (expected 1, 2 or 4)\n");
                 return kComputeParseError;
             }
+            opt.expert_parallel_explicit = true;
         } else if (std::strcmp(argv[i], "--backbone-tp") == 0 && i + 1 < argc) {
             if (!parse_uint(argv[++i], backbone_tp) ||
                 (backbone_tp != 0 && backbone_tp != 1 && backbone_tp != 2)) {
                 fprintf(stderr, "bad --backbone-tp (expected 0, 1 or 2)\n");
                 return kComputeParseError;
             }
+            opt.backbone_tp_explicit = true;
         } else if (std::strcmp(argv[i], "--pipeline-parallel") == 0 && i + 1 < argc) {
             if (!parse_uint(argv[++i], pipeline_parallel) || pipeline_parallel < 1) {
                 fprintf(stderr, "bad --pipeline-parallel (expected N >= 1)\n");
                 return kComputeParseError;
             }
+            opt.pipeline_parallel_explicit = true;
         } else if (std::strcmp(argv[i], "--kv-cache-dtype") == 0 && i + 1 < argc) {
             kv_cache_dtype = argv[++i];
             shelf::kernel::RotG4KVCacheFormat rotg4_format{};
@@ -878,6 +884,37 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
         fprintf(stderr, "--kv-tier-l2-mib / --kv-tier-l3-mib require --kv-tier-dir\n");
         return kComputeParseError;
     }
+    return kComputeParseOk;
+}
+
+int resolve_compute_parallel_options(ComputeOptions& opt) {
+    if (opt.devices.size() <= 1u || opt.tp_explicit || opt.expert_parallel_explicit ||
+        opt.pipeline_parallel_explicit || opt.backbone_tp_explicit) {
+        return kComputeParseOk;
+    }
+    if (opt.model_dir.empty()) {
+        fprintf(stderr, "model-dir required\n");
+        return kComputeParseError;
+    }
+    {
+        std::vector<int> unique_devices = opt.devices;
+        std::sort(unique_devices.begin(), unique_devices.end());
+        if (std::adjacent_find(unique_devices.begin(), unique_devices.end()) !=
+            unique_devices.end()) {
+            fprintf(stderr, "--device entries must be unique\n");
+            return kComputeParseError;
+        }
+    }
+    auto auto_res = shelf::models::resolve_auto_parallel_config(
+        opt.model_dir, static_cast<std::uint32_t>(opt.devices.size()));
+    if (!auto_res.ok()) {
+        fprintf(stderr, "%s\n", auto_res.status().message().c_str());
+        return kComputeParseError;
+    }
+    opt.tp = auto_res.value().tensor_parallel;
+    opt.expert_parallel = auto_res.value().expert_parallel;
+    opt.backbone_tp = auto_res.value().backbone_tp;
+    opt.parallel_auto = true;
     return kComputeParseOk;
 }
 

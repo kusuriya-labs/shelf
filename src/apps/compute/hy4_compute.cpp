@@ -304,6 +304,7 @@ int compute(int argc, char **argv) {
         Path input, logits_file;
         int count = 32, chunk = 64, repeats = 1, ep = 0, tp = 1, batch_size = 1, max_concurrent = 1,
             dfly_drafts = 0, prefix_cache = 1, prefill_decode_interval = -1, moe_host_experts = 0;
+        bool ep_explicit = false, tp_explicit = false, parallel_auto = false;
         uint32_t spec_verify_budget = 0;
         runtime::SpecBudgetPolicy spec_budget_policy = runtime::SpecBudgetPolicy::Auto;
         bool dfly_adaptive = false, moe_cpu = false;
@@ -399,10 +400,13 @@ int compute(int argc, char **argv) {
                         throw std::runtime_error("device の値が不正です");
                 }
             } else if (key == "--expert-parallel" || key == "--tensor-parallel") {
-                auto &dest = key == "--tensor-parallel" ? tp : ep;
+                const bool is_tp = key == "--tensor-parallel";
+                auto &dest = is_tp ? tp : ep;
                 auto [p, err] = std::from_chars(value.data(), value.data() + value.size(), dest);
                 if (p != value.data() + value.size() || err != std::errc{} || dest < 1 || dest > 4)
                     throw std::runtime_error("EP / TP の値が不正です");
+                if (is_tp) tp_explicit = true;
+                else ep_explicit = true;
             } else if (key == "--max-new-tokens" || key == "--chunk" || key == "--repeats" || key == "--batch-size" || key == "--max-concurrent-requests") {
                 auto &dest = key == "--chunk" ? chunk : key == "--repeats" ? repeats :
                              key == "--batch-size" ? batch_size : key == "--max-concurrent-requests" ? max_concurrent : count;
@@ -452,9 +456,6 @@ int compute(int argc, char **argv) {
         dfly_drafts = Residency::resolve_draft_tokens(dfly_drafts);
         dfly_adaptive = Residency::resolve_adaptive_draft(dfly_adaptive);
         const int slots = mode == "generate" ? batch_size : max_concurrent;
-        auto topology = Residency::check_batch_topology(tp, slots);
-        if (!topology.ok())
-            throw std::runtime_error(topology.message());
         int visible = 0;
         if (hipGetDeviceCount(&visible) != hipSuccess || visible < 1)
             throw std::runtime_error("R9700 を 1〜4 台指定してください");
@@ -472,10 +473,15 @@ int compute(int argc, char **argv) {
             }
         }
         const int target_devices = static_cast<int>(devices.size());
-        if (!ep)
-            ep = target_devices / tp;
-        if (ep * tp != target_devices)
-            throw std::runtime_error("EP × TP と GPU 数が一致しません");
+        auto resolved_parallel = Residency::resolve_parallel_topology(
+            target_devices, ep_explicit, ep, tp_explicit, tp, ep, tp, parallel_auto);
+        if (!resolved_parallel.ok())
+            throw std::runtime_error(resolved_parallel.message());
+        auto topology = Residency::check_batch_topology(tp, slots);
+        if (!topology.ok())
+            throw std::runtime_error(topology.message());
+        if (parallel_auto)
+            fprintf(stderr, "AUTO_PARALLEL: devices=%d tp=%d ep=%d\n", target_devices, tp, ep);
         if (placement.empty() && (ep != 1 || tp != 1))
             throw std::runtime_error("複数 GPU 構成では配置表が必要です");
         Owners owners{};

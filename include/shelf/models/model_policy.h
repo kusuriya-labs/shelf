@@ -62,6 +62,15 @@ struct ResolvedModelOptions {
     std::vector<std::string> notices;
 };
 
+struct AutoParallelConfig {
+    std::uint32_t tensor_parallel = 1u;
+    std::uint32_t expert_parallel = 1u;
+    std::uint32_t backbone_tp = 0u;
+};
+
+Result<AutoParallelConfig> resolve_auto_parallel_config(const std::string& model_dir,
+                                                        std::uint32_t device_count);
+
 Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& request);
 
 Status validate_model_runtime_options(const ModelRuntimeRequest& request,

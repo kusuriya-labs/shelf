@@ -1,6 +1,6 @@
 # Hy4-flash の実行
 
-Hy4-flash の 4 bpw EXL3-INT8 checkpoint、FP8 Engram、対応する DFly checkpoint を使用する。対象 GPU は gfx1201 の R9700 であり、`--device`（例: `--device 0` や `--device 0,1,2,3`）または `ROCR_VISIBLE_DEVICES` で使用する GPU を指定する。`--device` の番号は `ROCR_VISIBLE_DEVICES` 適用後の可視 GPU を 0 から数え、指定順にランクへ割り当てる。重複や範囲外の番号は指定できない。`shelf-server` の既定は `0` で、複数 GPU では全ランクを明示する。`shelf-compute hy4` は省略時に可視 GPU 全台を使う。FP8 Engram はホストメモリに置くため、VRAM とは別に約 61 GiB の空きメモリが必要である。
+Hy4-flash の 4 bpw EXL3-INT8 checkpoint、FP8 Engram、対応する DFly checkpoint を使用する。対象 GPU は gfx1201 の R9700 であり、`--device`（例: `--device 0` や `--device 0,1,2,3`）または `ROCR_VISIBLE_DEVICES` で使用する GPU を指定する。`--device` の番号は `ROCR_VISIBLE_DEVICES` 適用後の可視 GPU を 0 から数え、指定順にランクへ割り当てる。重複や範囲外の番号は指定できない。`shelf-server` の既定は `0` で、複数 GPU では全ランクを明示する。`shelf-compute hy4` は省略時に可視 GPU 全台を使う。`--tensor-parallel` と `--expert-parallel` をともに省略した場合、4 GPU では `TP=4, EP=1`、2 GPU では `TP=2, EP=1`、3 GPU では `EP=3, TP=1` を自動選択する（明示指定時はその構成を優先）。FP8 Engram はホストメモリに置くため、VRAM とは別に約 61 GiB の空きメモリが必要である。
 
 以下は 3 台、2Mi 予約の例である。GPU UUID とパスは環境に合わせて指定する。4 台では `--capacity` の値を 4 個、UUID も 4 個指定する。`--work` を省くと expert の選択頻度は均等と仮定する。
 

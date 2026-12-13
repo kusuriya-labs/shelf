@@ -41,8 +41,19 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (parse_rc != shelf::app::kComputeParseOk) return parse_rc;
+    const int resolve_rc = shelf::app::resolve_compute_parallel_options(opt);
+    if (resolve_rc != shelf::app::kComputeParseOk) return resolve_rc;
     const int validate_rc = shelf::app::validate_compute_options(opt);
     if (validate_rc != shelf::app::kComputeParseOk) return validate_rc;
+    if (opt.parallel_auto) {
+        if (opt.backbone_tp > 0) {
+            fprintf(stderr, "AUTO_PARALLEL: devices=%zu tp=%lu ep=%lu backbone_tp=%lu\n",
+                    opt.devices.size(), opt.tp, opt.expert_parallel, opt.backbone_tp);
+        } else {
+            fprintf(stderr, "AUTO_PARALLEL: devices=%zu tp=%lu ep=%lu\n",
+                    opt.devices.size(), opt.tp, opt.expert_parallel);
+        }
+    }
     shelf::runtime::PostThinkingSampling post_thinking{};
     std::string post_error;
     if (!shelf::app::resolve_post_thinking_options(opt, 0u, post_thinking, post_error)) {

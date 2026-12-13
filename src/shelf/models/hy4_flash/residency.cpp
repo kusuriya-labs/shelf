@@ -199,6 +199,39 @@ Status Residency::check_batch_topology(int tp_size, int slots) {
         return Status::unsupported("同時リクエスト数は TP=1 で 1〜32、TP>1 で 1〜16 です", __FILE__, __LINE__);
     return Status::make_ok();
 }
+Status Residency::resolve_parallel_topology(int target_devices, bool ep_explicit, int ep_in,
+                                            bool tp_explicit, int tp_in, int &out_ep, int &out_tp,
+                                            bool &out_auto) {
+    if (target_devices < 1 || target_devices > 4)
+        return Status::invalid_argument("R9700 を 1〜4 台指定してください", __FILE__, __LINE__);
+    out_auto = false;
+    if (!ep_explicit && !tp_explicit) {
+        if (target_devices == 4) {
+            out_tp = 4;
+            out_ep = 1;
+            out_auto = true;
+        } else if (target_devices == 2) {
+            out_tp = 2;
+            out_ep = 1;
+            out_auto = true;
+        } else if (target_devices == 3) {
+            out_tp = 1;
+            out_ep = 3;
+            out_auto = true;
+        } else {
+            out_tp = 1;
+            out_ep = 1;
+        }
+        return Status::make_ok();
+    }
+    out_tp = tp_explicit ? tp_in : 1;
+    out_ep = ep_explicit ? ep_in : (out_tp > 0 ? target_devices / out_tp : 0);
+    if (out_ep < 1 || out_tp < 1 || out_ep * out_tp != target_devices)
+        return Status::invalid_argument("EP × TP と GPU 数が一致しません", __FILE__, __LINE__);
+    if (out_tp != 1 && out_tp != 2 && !(out_tp == 4 && out_ep == 1))
+        return Status::unsupported("TP は 1、2 または EP 1 × TP 4 に対応します", __FILE__, __LINE__);
+    return Status::make_ok();
+}
 Status Residency::reserve() {
     auto topology = check_batch_topology(tp_size, max_slots);
     if (!topology.ok())

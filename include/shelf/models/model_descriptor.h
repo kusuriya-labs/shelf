@@ -224,6 +224,9 @@ struct ModelDescriptor {
         runtime::TpCoordinatorConfig& config) = nullptr;
     Result<runtime::PipelineStageModelBuilder> (*select_pipeline_stage_builder)(
         const std::string& model_dir) = nullptr;
+    Result<AutoParallelConfig> (*resolve_auto_parallel)(
+        const std::string& model_dir,
+        std::uint32_t device_count) = nullptr;
 };
 
 const std::vector<const ModelDescriptor*>& registered_model_descriptors();

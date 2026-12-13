@@ -125,6 +125,225 @@ def _load_model_config(model_dir) -> dict:
         return {}
 
 
+def _exl3_mod4_needed(intermediate: int, tp_size: int) -> bool:
+    return (
+        tp_size == 4
+        and intermediate >= 512
+        and intermediate % 128 == 0
+        and (intermediate // 4) % 128 != 0
+    )
+
+
+def _manifest_tensor_encoding(meta: dict) -> str:
+    enc = meta.get("encoding")
+    if isinstance(enc, str) and enc:
+        return enc
+    quant = meta.get("quant")
+    if isinstance(quant, dict):
+        qenc = quant.get("encoding")
+        if isinstance(qenc, str):
+            return qenc
+    return ""
+
+
+def _checkpoint_uses_exl3(model_dir, config: dict) -> bool:
+    for container in (config, config.get("text_config")):
+        if isinstance(container, dict):
+            qc = container.get("quantization_config")
+            if isinstance(qc, dict):
+                method = str(qc.get("quant_method", "")).lower()
+                if method in ("exl3", "exl3_int8"):
+                    return True
+    try:
+        manifest = Path(model_dir) / "shelf_quantization.json"
+        if not manifest.is_file():
+            return False
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    tensors = data.get("tensors") if isinstance(data, dict) else None
+    if not isinstance(tensors, dict):
+        return False
+    for meta in tensors.values():
+        if isinstance(meta, dict) and _manifest_tensor_encoding(meta) in (
+            "exl3_trellis_mul24_int8",
+            "exl3_trellis",
+        ):
+            return True
+    return False
+
+
+def _checkpoint_is_qwen4_fp8(model_dir, config: dict) -> bool:
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else {}
+    mtypes = {config.get("model_type"), text.get("model_type")}
+    if not mtypes.intersection(("qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision")):
+        return False
+    try:
+        manifest = Path(model_dir) / "shelf_quantization.json"
+        if manifest.is_file():
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            tensors = data.get("tensors") if isinstance(data, dict) else None
+            aliases = data.get("aliases") if isinstance(data, dict) else None
+            if isinstance(tensors, dict):
+                cur = "model.language_model.layers.0.mlp.experts.0.gate_proj.weight"
+                if isinstance(aliases, dict):
+                    for _ in range(8):
+                        nxt = aliases.get(cur)
+                        if not isinstance(nxt, str):
+                            break
+                        cur = nxt
+                meta = tensors.get(cur)
+                if isinstance(meta, dict):
+                    return _manifest_tensor_encoding(meta).lower().startswith("fp8")
+                for name, tmeta in tensors.items():
+                    if ".mlp.experts." in name and isinstance(tmeta, dict):
+                        return _manifest_tensor_encoding(tmeta).lower().startswith("fp8")
+                return False
+    except (OSError, ValueError):
+        pass
+    for container in (config, text):
+        if isinstance(container, dict):
+            qc = container.get("quantization_config")
+            if isinstance(qc, dict) and str(qc.get("quant_method", "")).lower() == "fp8":
+                return True
+    return False
+
+
+def _positive_int(obj: dict, key: str) -> int | None:
+    val = obj.get(key)
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return val
+    return None
+
+
+def _heads_divisible(text: dict, degree: int, *, allow_kv_replication: bool) -> bool:
+    if degree <= 0:
+        return False
+    q_heads = _positive_int(text, "num_attention_heads")
+    if q_heads is not None and q_heads % degree != 0:
+        return False
+    kv_heads = _positive_int(text, "num_key_value_heads")
+    if kv_heads is not None:
+        kv_div = kv_heads % degree == 0
+        kv_rep = allow_kv_replication and kv_heads < degree and degree % kv_heads == 0
+        if not kv_div and not kv_rep:
+            return False
+    layer_types = text.get("layer_types")
+    has_gdn = True
+    if isinstance(layer_types, list) and layer_types:
+        has_gdn = any(lt in ("linear_attention", "gdn") for lt in layer_types)
+    if has_gdn:
+        gk = _positive_int(text, "linear_num_key_heads")
+        if gk is not None and gk % degree != 0:
+            return False
+        gv = _positive_int(text, "linear_num_value_heads")
+        if gv is not None and gv % degree != 0:
+            return False
+    return True
+
+
+def resolve_default_parallelism(
+    model_dir,
+    device_count: int,
+    *,
+    is_hy4_hint: bool = False,
+) -> tuple[int, int, int]:
+    if device_count <= 1:
+        return 1, 1, 0
+    config = _load_model_config(model_dir)
+    model_type = config.get("model_type")
+    if is_hy4_hint or model_type == "hy_v4_flash":
+        if device_count == 4:
+            return 4, 1, 0
+        if device_count == 2:
+            return 2, 1, 0
+        if device_count == 3:
+            return 1, 3, 0
+        raise ValueError("Hy4-flash は 1〜4 台の GPU に対応します")
+    if model_type == "inkling2_loop":
+        raise ValueError("inkling2_loop does not support multi-GPU execution; use a single --device")
+    if model_type in ("plamo3", "hunyuan_v1_dense"):
+        raise ValueError(
+            f"{model_type} does not support multi-GPU TP/EP; use a single --device or "
+            f"specify --data-parallel {device_count} explicitly"
+        )
+    if device_count not in (2, 4):
+        raise ValueError(
+            f"automatic multi-GPU selection requires 2 or 4 GPUs (got {device_count}); "
+            "pass 1, 2, or 4 --device entries or specify --tensor-parallel / "
+            "--expert-parallel / --pipeline-parallel / --data-parallel explicitly"
+        )
+    if not config:
+        return device_count, 1, 0
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    is_qwen4 = isinstance(text, dict) and "ple_layer_ids" in text and "hc_count" in text
+    is_exl3 = _checkpoint_uses_exl3(model_dir, config)
+    if is_qwen4:
+        is_moe_fp8 = _checkpoint_is_qwen4_fp8(model_dir, config)
+        use_exl3 = (not is_moe_fp8) and is_exl3
+        tp_heads_ok = _heads_divisible(text, device_count, allow_kv_replication=not is_moe_fp8)
+        num_experts = _positive_int(text, "num_experts") or 0
+        moe_inter = _positive_int(text, "moe_intermediate_size")
+        if num_experts > 0:
+            if moe_inter is None:
+                tp_ffn_ok = True
+            elif use_exl3:
+                tp_ffn_ok = (moe_inter % (device_count * 128) == 0) or (
+                    (not is_moe_fp8) and _exl3_mod4_needed(moe_inter, device_count)
+                )
+            else:
+                tp_ffn_ok = moe_inter % device_count == 0
+        else:
+            shared_inter = _positive_int(text, "shared_expert_intermediate_size")
+            divisor = device_count * 128 if use_exl3 else device_count
+            tp_ffn_ok = shared_inter is None or shared_inter % divisor == 0
+        if tp_heads_ok and tp_ffn_ok:
+            return device_count, 1, 0
+        if num_experts > 0 and num_experts % device_count == 0:
+            bb_tp = (
+                2
+                if (
+                    not is_moe_fp8
+                    and device_count % 2 == 0
+                    and _heads_divisible(text, 2, allow_kv_replication=False)
+                )
+                else 0
+            )
+            return 1, device_count, bb_tp
+        raise ValueError(
+            f"qwen4 geometry is not compatible with automatic TP/EP for {device_count} GPUs; "
+            "specify --tensor-parallel / --expert-parallel / --pipeline-parallel / "
+            "--data-parallel explicitly"
+        )
+    num_experts = _positive_int(text, "num_experts") or 0
+    is_moe = num_experts > 0 or model_type in _QWEN35_MOE_MTP_TYPES
+    tp_heads_ok = _heads_divisible(text, device_count, allow_kv_replication=True)
+    divisor = device_count * 128 if is_exl3 else device_count
+    if is_moe:
+        moe_inter = _positive_int(text, "moe_intermediate_size")
+        shared_inter = _positive_int(text, "shared_expert_intermediate_size")
+        tp_ffn_ok = (moe_inter is None or moe_inter % divisor == 0) and (
+            shared_inter is None or shared_inter % divisor == 0
+        )
+        if tp_heads_ok and tp_ffn_ok:
+            return device_count, 1, 0
+        if num_experts > 0 and num_experts % device_count == 0:
+            return 1, device_count, 0
+        raise ValueError(
+            f"model geometry is not compatible with automatic TP/EP for {device_count} GPUs; "
+            "specify --tensor-parallel / --expert-parallel / --pipeline-parallel / "
+            "--data-parallel explicitly"
+        )
+    inter = _positive_int(text, "intermediate_size")
+    tp_ffn_ok = inter is None or inter % divisor == 0
+    if tp_heads_ok and tp_ffn_ok:
+        return device_count, 1, 0
+    raise ValueError(
+        f"model geometry is not compatible with automatic TP for {device_count} GPUs; "
+        "specify --tensor-parallel / --pipeline-parallel / --data-parallel explicitly"
+    )
+
+
 def _qwen_family(config: dict) -> str | None:
     model_type = config.get("model_type")
     if model_type not in _ROTG4_KV_MODEL_TYPES:
@@ -1096,21 +1315,23 @@ def parse_args(argv=None):
                         help="arena GiB: N - 0.3 (N > 0.3); -N = total VRAM minus "
                              "(N + 0.3); auto = free VRAM minus 0.8 GiB (default auto)")
     parser.add_argument("--device", default=None,
-                        help="comma separated GPU devices, one per rank; "
+                        help="comma separated GPU devices, one per rank; when parallel flags "
+                             "are omitted and multiple GPUs are given, automatically selects "
+                             "recommended TP (or EP+BB-TP when TP is unsupported); otherwise "
                              "count must match data_parallel * pipeline_parallel * "
                              "expert_parallel * tensor_parallel (default 0; "
                              "auto-assigned 0..N-1 when --data-parallel > 1)")
-    parser.add_argument("--data-parallel", "--dp", dest="data_parallel", type=int, default=1,
+    parser.add_argument("--data-parallel", "--dp", dest="data_parallel", type=int, default=None,
                         metavar="N",
                         help="number of independent compute replicas routed by prefix affinity "
                              "and load (default 1)")
-    parser.add_argument("--tensor-parallel", "--tp", type=int, default=1, choices=(1, 2, 4),
-                        help="tensor parallel size forwarded to compute (default 1)")
-    parser.add_argument("--expert-parallel", "--ep", type=int, default=1, choices=(1, 2, 3, 4),
-                        help="expert parallel size forwarded to compute (default 1)")
-    parser.add_argument("--backbone-tp", type=int, default=0, choices=(0, 1, 2),
+    parser.add_argument("--tensor-parallel", "--tp", type=int, default=None, choices=(1, 2, 4),
+                        help="tensor parallel size forwarded to compute (default 1; auto on multi-GPU when omitted)")
+    parser.add_argument("--expert-parallel", "--ep", type=int, default=None, choices=(1, 2, 3, 4),
+                        help="expert parallel size forwarded to compute (default 1; explicit option for high-concurrency or non-power-of-two setups)")
+    parser.add_argument("--backbone-tp", type=int, default=None, choices=(0, 1, 2),
                         help="backbone TP size within EP stage (0 = auto, 1, 2)")
-    parser.add_argument("--pipeline-parallel", "--pp", type=int, default=1, choices=(1, 2, 4),
+    parser.add_argument("--pipeline-parallel", "--pp", type=int, default=None, choices=(1, 2, 4),
                         help="pipeline parallel size forwarded to compute "
                              "(default 1)")
     parser.add_argument("--kv-cache-dtype", default="auto",
@@ -1231,6 +1452,20 @@ def parse_args(argv=None):
     parser.add_argument("--logit-bias-file", default=None,
                         help="トークン単位のカスタムロジットバイアスファイル（テキスト `id:bias` または JSON オブジェクト、-100 以下で禁止）")
     opts = parser.parse_args(argv)
+    tp_explicit = opts.tensor_parallel is not None
+    ep_explicit = opts.expert_parallel is not None
+    pp_explicit = opts.pipeline_parallel is not None
+    dp_explicit = opts.data_parallel is not None
+    bb_explicit = opts.backbone_tp is not None
+    opts.tensor_parallel = 1 if opts.tensor_parallel is None else opts.tensor_parallel
+    opts.expert_parallel = 1 if opts.expert_parallel is None else opts.expert_parallel
+    opts.pipeline_parallel = 1 if opts.pipeline_parallel is None else opts.pipeline_parallel
+    opts.data_parallel = 1 if opts.data_parallel is None else opts.data_parallel
+    opts.backbone_tp = 0 if opts.backbone_tp is None else opts.backbone_tp
+    opts._parallel_explicit = (
+        tp_explicit or ep_explicit or pp_explicit or dp_explicit or bb_explicit
+    )
+    opts._parallel_auto = False
     if opts.prefix_cache_strategy == "off":
         opts.prefix_cache = 0
     is_hy4_hint = bool(opts.placement or opts.engram_dir or opts.dfly_dir)
@@ -1266,6 +1501,25 @@ def parse_args(argv=None):
         devices = [part.strip() for part in opts.device.split(",")]
     if not devices or any(not device.isascii() or not device.isdecimal() for device in devices):
         parser.error(f"bad --device: {opts.device}")
+    if len(devices) > 1 and not opts._parallel_explicit:
+        normalized_devices = [device.lstrip("0") or "0" for device in devices]
+        if any(len(d) > 5 or int(d) > 65535 for d in normalized_devices):
+            parser.error("--device entries must be between 0 and 65535")
+        if len(set(normalized_devices)) != len(normalized_devices):
+            parser.error(f"--device entries must be unique: {opts.device}")
+        try:
+            auto_tp, auto_ep, auto_bb_tp = resolve_default_parallelism(
+                opts.model_dir, len(normalized_devices), is_hy4_hint=is_hy4_hint
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        opts.tensor_parallel = auto_tp
+        opts.expert_parallel = auto_ep
+        opts.backbone_tp = auto_bb_tp
+        opts._parallel_auto = True
+        replica_width = (opts.pipeline_parallel * opts.expert_parallel *
+                         opts.tensor_parallel)
+        parallel_width = opts.data_parallel * replica_width
     if opts.expert_parallel == 3 and not opts.placement:
         parser.error("EP=3 には Hy4 の配置表が必要です")
     if opts.backbone_tp > 1 and (opts.tensor_parallel != 1 or opts.expert_parallel <= 1 or
@@ -1775,7 +2029,9 @@ async def _serve(opts) -> int:
         "total_max_concurrent_requests": opts.max_concurrent_requests * opts.data_parallel,
         "tensor_parallel": opts.tensor_parallel,
         "expert_parallel": opts.expert_parallel,
+        "backbone_tp": opts.backbone_tp,
         "pipeline_parallel": opts.pipeline_parallel,
+        "parallel_mode": "auto" if getattr(opts, "_parallel_auto", False) else "explicit",
         "kv_cache_dtype": opts.kv_cache_dtype,
         "kv_cache_dtype_mode": "auto" if opts._kv_cache_dtype_auto else "explicit",
         "working_set_reserve_gib": opts.working_set_reserve_gib,
@@ -1829,8 +2085,19 @@ async def _serve(opts) -> int:
     _log(_banner("Endpoint:", f"{address}/v1"))
     context_display = f"{opts.max_seq_len} (auto)" if opts._max_seq_len_auto else str(opts.max_seq_len)
     _log(_banner("Context:", context_display))
+    replica_width = opts.pipeline_parallel * opts.expert_parallel * opts.tensor_parallel
+    if replica_width > 1:
+        parallel_parts = []
+        if opts.pipeline_parallel > 1:
+            parallel_parts.append(f"PP={opts.pipeline_parallel}")
+        if opts.expert_parallel > 1 or opts.tensor_parallel > 1:
+            parallel_parts.append(f"TP={opts.tensor_parallel}")
+            parallel_parts.append(f"EP={opts.expert_parallel}")
+        if opts.backbone_tp > 0:
+            parallel_parts.append(f"BB-TP={opts.backbone_tp}")
+        parallel_suffix = " (auto)" if getattr(opts, "_parallel_auto", False) else ""
+        _log(_banner("Parallel:", f"{', '.join(parallel_parts)} (devices: {opts.device}){parallel_suffix}"))
     if opts.data_parallel > 1:
-        replica_width = opts.pipeline_parallel * opts.expert_parallel * opts.tensor_parallel
         groups = partition_replica_devices(opts.device.split(","), opts.data_parallel, replica_width)
         group_desc = ", ".join(f"[{g}]" for g in groups)
         _log(_banner("Data parallel:", f"{opts.data_parallel} replicas (devices: {group_desc})"))

@@ -7,6 +7,7 @@
 #include <shelf/models/common/qwen_backbone/ple/table.h>
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 #include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
+#include <shelf/models/common/qwen_hybrid/tensor_partition.h>
 #include <shelf/models/hunyuan_dense/model/config.h>
 #include <shelf/models/hunyuan_dense/model/executor_definition.h>
 #include <shelf/models/hunyuan_dense/weights/model_weights.h>
@@ -45,6 +46,8 @@
 #include <shelf/models/qwen4/moe/model.h>
 #include <shelf/models/qwen4/moe/tp_rank_model.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
+#include <shelf/quantization/exl3/exl3_mod4.h>
+#include <shelf/quantization/manifest/quantized_manifest.h>
 #include <shelf/runtime/executor_footprint.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 #include <shelf/weights/weight_store.h>
@@ -97,6 +100,80 @@ std::string json_string_or(const nlohmann::json& obj, const char* key) {
     auto it = obj.find(key);
     if (it != obj.end() && it->is_string()) return it->get<std::string>();
     return {};
+}
+
+bool is_exl3_method_name(std::string value) {
+    for (char& ch : value) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return value == "exl3" || value == "exl3_int8";
+}
+
+bool config_declares_exl3(const ConfigJsonDocument& doc) {
+    const auto check_obj = [](const nlohmann::json* obj) {
+        if (obj == nullptr || !obj->is_object()) return false;
+        auto qc = obj->find("quantization_config");
+        if (qc == obj->end() || !qc->is_object()) return false;
+        return is_exl3_method_name(json_string_or(*qc, "quant_method"));
+    };
+    return check_obj(&doc.root) || check_obj(doc.text);
+}
+
+bool checkpoint_uses_exl3(const std::string& model_dir) {
+    auto doc = read_config_json(model_dir);
+    if (doc.ok() && config_declares_exl3(doc.value())) {
+        return true;
+    }
+    namespace qqm = shelf::quantization::manifest;
+    const std::filesystem::path manifest_path =
+        std::filesystem::path(model_dir) / qqm::kQuantizedMetadataFile;
+    if (!std::filesystem::exists(manifest_path)) {
+        return false;
+    }
+    std::ifstream file(manifest_path);
+    if (!file.is_open()) return false;
+    std::string raw((std::istreambuf_iterator<char>(file)), {});
+    auto parsed = qqm::parse_quantized_manifest(raw);
+    if (!parsed.ok()) return false;
+    for (const auto& [name, meta] : parsed.value().tensors) {
+        (void)name;
+        if (meta.encoding == qqm::QuantizedEncoding::Exl3) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool hybrid_heads_divisible(const shelf::qwen_hybrid::QwenHybridConfig& tc,
+                            std::uint32_t degree,
+                            bool allow_kv_replication) {
+    if (degree == 0u) return false;
+    const auto topo = shelf::qwen_hybrid::count_layer_topology(tc);
+    if (topo.attention_layers > 0u) {
+        if (tc.num_attention_heads == 0u || (tc.num_attention_heads % degree) != 0u) {
+            return false;
+        }
+        if (tc.num_key_value_heads == 0u) return false;
+        const bool kv_div = (tc.num_key_value_heads % degree) == 0u;
+        const bool kv_rep = allow_kv_replication &&
+            tc.num_key_value_heads < degree && (degree % tc.num_key_value_heads) == 0u;
+        if (!kv_div && !kv_rep) return false;
+    }
+    if (topo.gdn_layers > 0u) {
+        if (tc.linear_num_key_heads == 0u || (tc.linear_num_key_heads % degree) != 0u ||
+            tc.linear_num_value_heads == 0u || (tc.linear_num_value_heads % degree) != 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Status unsupported_auto_device_count(std::uint32_t device_count) {
+    const std::string msg =
+        "automatic multi-GPU selection requires 2 or 4 GPUs (got " +
+        std::to_string(device_count) +
+        "); pass 1, 2, or 4 --device entries or specify --tensor-parallel / --expert-parallel / --pipeline-parallel explicitly";
+    return Status::invalid_argument(msg.c_str(), __FILE__, __LINE__);
 }
 
 std::uint32_t resolve_moe_host_experts(const ModelLoadConfig& config) noexcept {
@@ -1450,6 +1527,12 @@ Result<runtime::PipelineStageModelBuilder> hunyuan_select_pp(const std::string&)
                                __FILE__, __LINE__);
 }
 
+Result<AutoParallelConfig> hunyuan_resolve_auto_parallel(const std::string&, std::uint32_t) {
+    return Status::unsupported(
+        "hunyuan_v1_dense does not support multi-GPU TP/EP; use a single --device",
+        __FILE__, __LINE__);
+}
+
 bool plamo3_matches(const ConfigJsonDocument& doc) {
     return json_string_or(doc.root, "model_type") == "plamo3";
 }
@@ -1521,6 +1604,12 @@ Status plamo3_select_tp(const std::string&, runtime::TpCoordinatorConfig&) {
 
 Result<runtime::PipelineStageModelBuilder> plamo3_select_pp(const std::string&) {
     return Status::unsupported("plamo3: runtime path is not connected", __FILE__, __LINE__);
+}
+
+Result<AutoParallelConfig> plamo3_resolve_auto_parallel(const std::string&, std::uint32_t) {
+    return Status::unsupported(
+        "plamo3 does not support multi-GPU TP/EP; use a single --device",
+        __FILE__, __LINE__);
 }
 
 bool qwen4_matches(const ConfigJsonDocument& doc) {
@@ -1620,6 +1709,54 @@ Result<runtime::PipelineStageModelBuilder> qwen4_select_pp(const std::string& mo
     return &shelf::qwen4::exp::build_pipeline_stage_model;
 }
 
+Result<AutoParallelConfig> qwen4_resolve_auto_parallel(const std::string& model_dir,
+                                                       std::uint32_t device_count) {
+    if (device_count != 2u && device_count != 4u) {
+        return unsupported_auto_device_count(device_count);
+    }
+    auto cls = classify_model_dir(model_dir);
+    if (!cls.ok()) return cls.status();
+    auto tc_res = shelf::qwen4::read_qwen4_text_config(model_dir);
+    if (!tc_res.ok()) return tc_res.status();
+    const auto& tc = tc_res.value();
+    const bool is_moe_fp8 = cls.value().checkpoint == CheckpointContract::Qwen4Moe;
+    const bool is_exl3 = !is_moe_fp8 && checkpoint_uses_exl3(model_dir);
+
+    const bool tp_heads_ok = hybrid_heads_divisible(tc, device_count, !is_moe_fp8);
+    bool tp_ffn_ok = false;
+    if (tc.ffn.num_experts > 0u) {
+        const std::uint32_t inter = static_cast<std::uint32_t>(tc.ffn.moe_intermediate_size);
+        if (is_exl3) {
+            tp_ffn_ok = inter > 0u &&
+                ((inter % (device_count * 128u)) == 0u ||
+                 (!is_moe_fp8 &&
+                  shelf::quantization::exl3::exl3_mod4_needed(inter, device_count)));
+        } else {
+            tp_ffn_ok = inter > 0u && (inter % device_count) == 0u;
+        }
+    } else {
+        const std::uint32_t inter =
+            static_cast<std::uint32_t>(tc.ffn.shared_expert_intermediate_size);
+        tp_ffn_ok = inter == 0u ||
+            (is_exl3 ? (inter % (device_count * 128u)) == 0u : (inter % device_count) == 0u);
+    }
+    if (tp_heads_ok && tp_ffn_ok) {
+        return AutoParallelConfig{device_count, 1u, 0u};
+    }
+    if (tc.ffn.num_experts > 0u && (tc.ffn.num_experts % device_count) == 0u) {
+        AutoParallelConfig out{1u, device_count, 0u};
+        if (!is_moe_fp8 && (device_count % 2u) == 0u &&
+            hybrid_heads_divisible(tc, 2u, false)) {
+            out.backbone_tp = 2u;
+        }
+        return out;
+    }
+    return Status::unsupported(
+        "qwen4 geometry is not compatible with automatic TP/EP for this device count; "
+        "specify --tensor-parallel / --expert-parallel / --pipeline-parallel explicitly",
+        __FILE__, __LINE__);
+}
+
 bool qwen35_moe_matches(const ConfigJsonDocument& doc) {
     if (doc.text == nullptr) return false;
     if (doc.text->contains("ple_layer_ids") && doc.text->contains("hc_count")) return false;
@@ -1678,6 +1815,33 @@ Status qwen35_moe_select_tp(const std::string&, runtime::TpCoordinatorConfig& co
 
 Result<runtime::PipelineStageModelBuilder> qwen35_moe_select_pp(const std::string&) {
     return &shelf::qwen35::moe::build_pipeline_stage_model;
+}
+
+Result<AutoParallelConfig> qwen35_moe_resolve_auto_parallel(const std::string& model_dir,
+                                                            std::uint32_t device_count) {
+    if (device_count != 2u && device_count != 4u) {
+        return unsupported_auto_device_count(device_count);
+    }
+    auto tc_res = shelf::qwen35::moe::read_qwen35_moe_text_config(model_dir);
+    if (!tc_res.ok()) return tc_res.status();
+    const auto& tc = tc_res.value();
+    const bool is_exl3 = checkpoint_uses_exl3(model_dir);
+    const bool tp_heads_ok = shelf::qwen_hybrid::build_hybrid_partition(tc, device_count, 0u).ok();
+    const std::size_t moe_inter = tc.ffn.moe_intermediate_size;
+    const std::size_t shared_inter = tc.ffn.shared_expert_intermediate_size;
+    const std::size_t divisor = is_exl3 ? static_cast<std::size_t>(device_count) * 128u : device_count;
+    const bool tp_ffn_ok = moe_inter > 0u && shared_inter > 0u &&
+        (moe_inter % divisor) == 0u && (shared_inter % divisor) == 0u;
+    if (tp_heads_ok && tp_ffn_ok) {
+        return AutoParallelConfig{device_count, 1u, 0u};
+    }
+    if (tc.ffn.num_experts > 0u && (tc.ffn.num_experts % device_count) == 0u) {
+        return AutoParallelConfig{1u, device_count, 0u};
+    }
+    return Status::unsupported(
+        "qwen35_moe geometry is not compatible with automatic TP/EP for this device count; "
+        "specify --tensor-parallel / --expert-parallel / --pipeline-parallel explicitly",
+        __FILE__, __LINE__);
 }
 
 bool qwen35_dense_matches(const ConfigJsonDocument& doc) {
@@ -1748,6 +1912,27 @@ Result<runtime::PipelineStageModelBuilder> qwen35_dense_select_pp(const std::str
     return &shelf::qwen35::build_pipeline_stage_model;
 }
 
+Result<AutoParallelConfig> qwen35_dense_resolve_auto_parallel(const std::string& model_dir,
+                                                              std::uint32_t device_count) {
+    if (device_count != 2u && device_count != 4u) {
+        return unsupported_auto_device_count(device_count);
+    }
+    auto tc_res = shelf::qwen35::read_qwen35_text_config(model_dir);
+    if (!tc_res.ok()) return tc_res.status();
+    const auto& tc = tc_res.value();
+    const bool is_exl3 = checkpoint_uses_exl3(model_dir);
+    const bool tp_heads_ok = shelf::qwen_hybrid::build_hybrid_partition(tc, device_count, 0u).ok();
+    const std::size_t inter = tc.ffn.intermediate_size;
+    const std::size_t divisor = is_exl3 ? static_cast<std::size_t>(device_count) * 128u : device_count;
+    if (tp_heads_ok && inter > 0u && (inter % divisor) == 0u) {
+        return AutoParallelConfig{device_count, 1u, 0u};
+    }
+    return Status::unsupported(
+        "qwen35_dense geometry is not compatible with automatic TP for this device count; "
+        "specify --tensor-parallel or --pipeline-parallel explicitly",
+        __FILE__, __LINE__);
+}
+
 const ModelDescriptor kHunyuanDenseDescriptor{
     "hunyuan_v1_dense",
     &hunyuan_matches,
@@ -1756,6 +1941,7 @@ const ModelDescriptor kHunyuanDenseDescriptor{
     &hunyuan_load,
     &hunyuan_select_tp,
     &hunyuan_select_pp,
+    &hunyuan_resolve_auto_parallel,
 };
 
 const ModelDescriptor kPlamo3Descriptor{
@@ -1766,6 +1952,7 @@ const ModelDescriptor kPlamo3Descriptor{
     &plamo3_load,
     &plamo3_select_tp,
     &plamo3_select_pp,
+    &plamo3_resolve_auto_parallel,
 };
 
 const ModelDescriptor kQwen4Descriptor{
@@ -1776,6 +1963,7 @@ const ModelDescriptor kQwen4Descriptor{
     &qwen4_load,
     &qwen4_select_tp,
     &qwen4_select_pp,
+    &qwen4_resolve_auto_parallel,
 };
 
 const ModelDescriptor kQwen35MoeDescriptor{
@@ -1786,6 +1974,7 @@ const ModelDescriptor kQwen35MoeDescriptor{
     &qwen35_moe_load,
     &qwen35_moe_select_tp,
     &qwen35_moe_select_pp,
+    &qwen35_moe_resolve_auto_parallel,
 };
 
 const ModelDescriptor kQwen35DenseDescriptor{
@@ -1796,6 +1985,7 @@ const ModelDescriptor kQwen35DenseDescriptor{
     &qwen35_dense_load,
     &qwen35_dense_select_tp,
     &qwen35_dense_select_pp,
+    &qwen35_dense_resolve_auto_parallel,
 };
 
 }
