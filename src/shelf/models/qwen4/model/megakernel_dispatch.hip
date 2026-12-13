@@ -1265,6 +1265,7 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
 }
 
 uint8_t* verify_workspace(const HostExecutionContext& ctx) noexcept {
+    static_assert(kQwen4_35bVerifyTotalFixedScratchBytes + 255u <= execution::kDecodeAttnPartialBytes);
     const auto base = reinterpret_cast<uintptr_t>(ctx.workspace);
     const auto addr = reinterpret_cast<uintptr_t>(ctx.decode_attn_partials);
     if (ctx.tp_size > 1u || ctx.tp_active || base == 0u || addr < base) return nullptr;

@@ -5304,7 +5304,12 @@ __device__ __forceinline__ void run_qsa_core_batch(
 
     constexpr bool is_tp2_attn = (kTpSize == 2u);
     constexpr uint32_t kv_heads_attn = is_tp2_attn ? 1u : 2u;
-    constexpr uint32_t kFixedSplits = is_tp2_attn ? 128u : kQwen4_35bAttnSplits;
+    constexpr uint32_t kFixedSplits = is_tp2_attn ? kGrid : kQwen4_35bAttnSplits;
+    static_assert(kQwen4_35bVerifyQsaTileM > 0u && kQwen4_35bVerifyQsaTileM * kv_heads_attn <= kGrid);
+    static_assert(kQwen4_35bVerifyQsaTileM * kv_heads_attn * kFixedSplits <= kQwen4_35bVerifyAttnPartialSlots);
+    static_assert(kQwen4_35bVerifyOffAttnPartials +
+                      kQwen4_35bVerifyAttnPartialSlots * 8u * kRotG4PartialFloats * sizeof(float) <=
+                  kQwen4_35bVerifyTotalFixedScratchBytes);
     const uint32_t head_groups = batch_n * kv_heads_attn;
     const uint32_t phys_splits = kGrid / head_groups;
     const uint32_t primary_ctas = head_groups * phys_splits;
