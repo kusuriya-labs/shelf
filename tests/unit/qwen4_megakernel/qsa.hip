@@ -11,7 +11,7 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
     constexpr uint32_t kLongQsaPos = 1048572u;  // Actual row_positions ~1M (pooled start = 1048569)
     const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
 
-    auto arena_res = shelf::gpu::GpuArena::create(0, 2560ull * 1024ull * 1024ull);
+    auto arena_res = create_test_arena(0, 2560ull * 1024ull * 1024ull);
     check(arena_res.ok(), "long-ctx >512 arena");
     if (!arena_res.ok()) return;
     shelf::gpu::GpuArena arena = arena_res.release();
@@ -33,7 +33,7 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
                         std::vector<float>& block_525_1m,
                         std::vector<uint32_t>& mask_1m) {
         setenv("SHELF_QWEN4_35B_MEGAKERNEL", enable_mega ? "1" : "0", 1);
-        auto run_arena_res = shelf::gpu::GpuArena::create(0, 1280ull * 1024ull * 1024ull);
+        auto run_arena_res = create_test_arena(0, 1280ull * 1024ull * 1024ull);
         check(run_arena_res.ok(), "long-ctx >512 run arena");
         if (!run_arena_res.ok()) return;
         shelf::gpu::GpuArena run_arena = run_arena_res.release();
@@ -530,7 +530,7 @@ void test_qsa_compacted_rotg4_long_context_parity(hipStream_t stream, uint32_t k
     const shelf::kernel::RotG4KVCacheFormat rot_fmt{static_cast<uint8_t>(k_bits), 4u, 16u};
     const char* kv_tag = (k_bits == 5u) ? "k5v4" : "k4v4";
 
-    auto arena_res = shelf::gpu::GpuArena::create(0, 2560ull * 1024ull * 1024ull);
+    auto arena_res = create_test_arena(0, 2560ull * 1024ull * 1024ull);
     check(arena_res.ok(), "rotg4 compacted 8K arena");
     if (!arena_res.ok()) return;
     shelf::gpu::GpuArena arena = arena_res.release();
@@ -551,7 +551,7 @@ void test_qsa_compacted_rotg4_long_context_parity(hipStream_t stream, uint32_t k
                       std::vector<uint32_t>& mask_out, uint64_t& decode_launches) {
         setenv("SHELF_QWEN4_35B_MEGAKERNEL", enable_mega ? "1" : "0", 1);
         setenv("SHELF_QWEN35_PERF_STATS", "1", 1);
-        auto run_arena_res = shelf::gpu::GpuArena::create(0, 1280ull * 1024ull * 1024ull);
+        auto run_arena_res = create_test_arena(0, 1280ull * 1024ull * 1024ull);
         check(run_arena_res.ok(), "rotg4 compacted 8K run arena");
         if (!run_arena_res.ok()) return;
         shelf::gpu::GpuArena run_arena = run_arena_res.release();

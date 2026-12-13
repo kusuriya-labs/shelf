@@ -19,7 +19,7 @@ void run_parity_suite(const char* tag,
     auto cfg = make_qwen4_35b_synthetic_config(kVocab);
     cfg.rms_norm_eps = rms_norm_eps;
 
-    auto arena_res = shelf::gpu::GpuArena::create(0, 3072ull * 1024ull * 1024ull);
+    auto arena_res = create_test_arena(0, 3072ull * 1024ull * 1024ull);
     check(arena_res.ok(), "GpuArena::create");
     if (!arena_res.ok()) return;
     shelf::gpu::GpuArena arena = arena_res.release();
@@ -276,7 +276,7 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
     constexpr uint32_t kPages = kMaxSeq / kPageTokens;
     const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
 
-    auto arena_res = shelf::gpu::GpuArena::create(0, 3072ull * 1024ull * 1024ull);
+    auto arena_res = create_test_arena(0, 3072ull * 1024ull * 1024ull);
     check(arena_res.ok(), "wide hidden test arena");
     if (!arena_res.ok()) return;
     shelf::gpu::GpuArena arena = arena_res.release();
@@ -297,7 +297,7 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
         auto run_wide = [&](bool enable_mega, std::vector<uint16_t>& wide_out,
                             std::vector<float>& logits_out) {
             setenv("SHELF_QWEN4_35B_MEGAKERNEL", enable_mega ? "1" : "0", 1);
-            auto run_arena_res = shelf::gpu::GpuArena::create(0, 1024ull * 1024ull * 1024ull);
+            auto run_arena_res = create_test_arena(0, 1024ull * 1024ull * 1024ull);
             check(run_arena_res.ok(), "wide hidden run arena");
             if (!run_arena_res.ok()) return;
             shelf::gpu::GpuArena run_arena = run_arena_res.release();
@@ -397,7 +397,7 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
 
     check_wide_for_weights(901u, weights);
     {
-        auto arena904_res = shelf::gpu::GpuArena::create(0, 2048ull * 1024ull * 1024ull);
+        auto arena904_res = create_test_arena(0, 2048ull * 1024ull * 1024ull);
         check(arena904_res.ok(), "wide hidden 904 arena");
         if (arena904_res.ok()) {
             shelf::gpu::GpuArena arena904 = arena904_res.release();
@@ -416,7 +416,7 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
     auto tap_lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, tap_opts);
     check(tap_lowered.ok(), "tap lower");
     if (tap_lowered.ok()) {
-        auto tap_arena_res = shelf::gpu::GpuArena::create(0, 1024ull * 1024ull * 1024ull);
+        auto tap_arena_res = create_test_arena(0, 1024ull * 1024ull * 1024ull);
         check(tap_arena_res.ok(), "tap run arena");
         if (!tap_arena_res.ok()) return;
         shelf::gpu::GpuArena tap_arena = tap_arena_res.release();
@@ -508,7 +508,7 @@ void test_invalid_token_id_bounds(hipStream_t stream) {
     constexpr uint32_t kPages = kMaxSeq / kPageTokens;
     const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
 
-    auto arena_res = shelf::gpu::GpuArena::create(0, 3072ull * 1024ull * 1024ull);
+    auto arena_res = create_test_arena(0, 3072ull * 1024ull * 1024ull);
     check(arena_res.ok(), "oob token test arena");
     if (!arena_res.ok()) return;
     shelf::gpu::GpuArena arena = arena_res.release();

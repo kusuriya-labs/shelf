@@ -16,7 +16,7 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
         return __bfloat162float(__ushort_as_bfloat16(bits));
     };
 
-    auto shared_arena_res = shelf::gpu::GpuArena::create(0, 1536ull * 1024ull * 1024ull);
+    auto shared_arena_res = create_test_arena(0, 1536ull * 1024ull * 1024ull);
     check(shared_arena_res.ok(), "tp2_ep2_f32ar arena create");
     if (!shared_arena_res.ok()) return;
     shelf::gpu::GpuArena arena = shared_arena_res.release();
@@ -182,7 +182,7 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
                                              std::vector<uint8_t>(sizeof(shelf::kernel::Qwen4_35bCtrl), 0u)).release();
         auto d_vctrl = upload_tensor<uint8_t>(arena, {sizeof(shelf::kernel::Qwen4_35bVerifyCtrl)},
                                               std::vector<uint8_t>(sizeof(shelf::kernel::Qwen4_35bVerifyCtrl), 0u)).release();
-        auto d_scratch = arena.allocate_aligned(shelf::kernel::kQwen4_35bVerifyTotalFixedScratchBytes, 256u);
+        auto d_scratch = allocate_test_buffer(arena, shelf::kernel::kQwen4_35bVerifyTotalFixedScratchBytes, 256u);
         check(d_scratch.ok(), "tp2_ep2_f32ar scratch alloc");
         if (!d_scratch.ok()) return;
         check(hipMemsetAsync(d_scratch.value().data(), 0, shelf::kernel::kQwen4_35bVerifyTotalFixedScratchBytes, stream) == hipSuccess,
@@ -465,7 +465,7 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
             auto d_vctrl = upload_tensor<uint8_t>(
                 arena, {sizeof(shelf::kernel::Qwen4_35bVerifyCtrl)},
                 std::vector<uint8_t>(sizeof(shelf::kernel::Qwen4_35bVerifyCtrl), 0u)).release();
-            auto d_scratch = arena.allocate_aligned(shelf::kernel::kQwen4_35bVerifyTotalFixedScratchBytes, 256u);
+            auto d_scratch = allocate_test_buffer(arena, shelf::kernel::kQwen4_35bVerifyTotalFixedScratchBytes, 256u);
             check(d_scratch.ok(), "tp2_mask_test scratch alloc");
             check(hipMemsetAsync(d_scratch.value().data(), 0, shelf::kernel::kQwen4_35bVerifyTotalFixedScratchBytes, stream) == hipSuccess,
                   "tp2_mask_test scratch zero");
@@ -576,10 +576,11 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
             for (int r = 0; r < 2; ++r) {
                 if (hipSetDevice(r) != hipSuccess ||
                     hipStreamCreateWithFlags(&streams[r], hipStreamNonBlocking) != hipSuccess ||
-                    hipExtMallocWithFlags(&fg_inbox[r], inbox_bytes, hipDeviceMallocFinegrained) != hipSuccess ||
+                    !check_allocation(hipExtMallocWithFlags(&fg_inbox[r], inbox_bytes, hipDeviceMallocFinegrained), inbox_bytes) ||
                     hipMemset(fg_inbox[r], 0, inbox_bytes) != hipSuccess ||
-                    hipExtMallocWithFlags(reinterpret_cast<void**>(&fg_flags[r]), 8u * sizeof(uint32_t),
-                                          hipDeviceMallocFinegrained) != hipSuccess ||
+                    !check_allocation(hipExtMallocWithFlags(reinterpret_cast<void**>(&fg_flags[r]),
+                                                                8u * sizeof(uint32_t), hipDeviceMallocFinegrained),
+                                      8u * sizeof(uint32_t)) ||
                     hipMemset(fg_flags[r], 0, 8u * sizeof(uint32_t)) != hipSuccess) {
                     alloc_ok = false;
                 }
@@ -613,7 +614,7 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
                         check(hipMemset(fg_flags[r], 0, 8u * sizeof(uint32_t)) == hipSuccess, "tp2_live_p2p zero flags");
                         check(hipMemcpy(fg_flags[r] + 4u, &first_seq, sizeof(first_seq),
                                         hipMemcpyHostToDevice) == hipSuccess, "tp2_live_p2p seed wrap");
-                        auto arena_res = shelf::gpu::GpuArena::create(r, 1024ull * 1024ull * 1024ull);
+                        auto arena_res = create_test_arena(r, 1024ull * 1024ull * 1024ull);
                         check(arena_res.ok(), "tp2_live_p2p arena");
                         if (!arena_res.ok()) return;
                         envs[r].arena.emplace(arena_res.release());
@@ -726,7 +727,7 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
                                                                 std::vector<uint8_t>(sizeof(shelf::kernel::Qwen4_35bCtrl), 0u)).release();
                         envs[r].d_vctrl = upload_tensor<uint8_t>(arena, {sizeof(shelf::kernel::Qwen4_35bVerifyCtrl)},
                                                                  std::vector<uint8_t>(sizeof(shelf::kernel::Qwen4_35bVerifyCtrl), 0u)).release();
-                        auto d_sc = arena.allocate_aligned(shelf::kernel::kQwen4_35bVerifyTotalFixedScratchBytes, 256u);
+                        auto d_sc = allocate_test_buffer(arena, shelf::kernel::kQwen4_35bVerifyTotalFixedScratchBytes, 256u);
                         check(d_sc.ok(), "tp2_live_p2p scratch");
                         if (!d_sc.ok()) return;
                         envs[r].d_scratch = d_sc.value().data();
@@ -778,16 +779,53 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
                         a.fg_peer_inbox = fg_inbox[1 - r];
                         a.fg_my_flags = fg_flags[r];
                         a.fg_peer_flags = fg_flags[1 - r];
+                        a.fg_aborted = fg_flags[0] + 7u;
+                        a.error_word = fg_flags[r] + 5u;
+                    }
+
+                    const int32_t invalid = -1;
+                    check(hipMemcpy(envs[1].d_toks.data<void>(), &invalid, sizeof(invalid), hipMemcpyHostToDevice) == hipSuccess,
+                          "tp2_live_p2p invalid token");
+                    auto launch = [&](int r) {
+                        check(hipSetDevice(r) == hipSuccess, "tp2_live_p2p launch setDevice");
+                        const auto err = m_rows == 1u
+                            ? shelf::kernel::launch_qwen4_35b_megakernel(envs[r].args, streams[r])
+                            : shelf::kernel::launch_qwen4_35b_verify_megakernel(envs[r].args, streams[r]);
+                        check(err == hipSuccess, "tp2_live_p2p launch");
+                    };
+                    launch(0);
+                    launch(1);
+                    for (int r = 0; r < 2; ++r) {
+                        check(hipSetDevice(r) == hipSuccess, "tp2_live_p2p abort setDevice");
+                        check(hipStreamSynchronize(streams[r]) == hipSuccess, "tp2_live_p2p abort drain");
+                        uint32_t error = 0u;
+                        check(hipMemcpy(&error, envs[r].args.error_word, sizeof(error), hipMemcpyDeviceToHost) == hipSuccess &&
+                              error == static_cast<uint32_t>(rt::ProgramStatus::INVALID_BINDING),
+                              "tp2_live_p2p abort detected");
+                    }
+                    for (int r = 0; r < 2; ++r) {
+                        check(hipSetDevice(r) == hipSuccess, "tp2_live_p2p reset setDevice");
+                        auto zero = [&](void* ptr, size_t bytes) {
+                            check(hipMemsetAsync(ptr, 0, bytes, streams[r]) == hipSuccess, "tp2_live_p2p reset");
+                        };
+                        auto& e = envs[r];
+                        zero(fg_inbox[r], inbox_bytes);
+                        zero(fg_flags[r], 8u * sizeof(uint32_t));
+                        zero(e.d_toks.data<void>(), m_rows * sizeof(int32_t));
+                        zero(e.d_ctrl.data<void>(), sizeof(shelf::kernel::Qwen4_35bCtrl));
+                        zero(e.d_vctrl.data<void>(), sizeof(shelf::kernel::Qwen4_35bVerifyCtrl));
+                        zero(e.d_conv_state.data<void>(), 3u * kGdnQkvFeat * sizeof(uint16_t));
+                        zero(e.d_rec_state.data<void>(), 16u * 128u * 128u * sizeof(float));
+                        zero(e.d_scratch, shelf::kernel::kQwen4_35bVerifyTotalFixedScratchBytes);
+                        check(hipStreamSynchronize(streams[r]) == hipSuccess, "tp2_live_p2p reset sync");
+                        check(hipMemcpy(fg_flags[r] + 4u, &first_seq, sizeof(first_seq),
+                                        hipMemcpyHostToDevice) == hipSuccess, "tp2_live_p2p reseed wrap");
                     }
 
                     for (uint32_t round = 0u; round < kRounds; ++round) {
                         for (int i = 0; i < 2; ++i) {
                             const int r = i ^ static_cast<int>(round & 1u);
-                            check(hipSetDevice(r) == hipSuccess, "tp2_live_p2p launch setDevice");
-                            const hipError_t le = (m_rows == 1u)
-                                ? shelf::kernel::launch_qwen4_35b_megakernel(envs[r].args, streams[r])
-                                : shelf::kernel::launch_qwen4_35b_verify_megakernel(envs[r].args, streams[r]);
-                            check(le == hipSuccess, "tp2_live_p2p launch");
+                            launch(r);
                         }
                     }
                     for (int r = 0; r < 2; ++r) {
@@ -808,6 +846,7 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
                         std::vector<uint32_t> hf(8u, 0u);
                         check(hipMemcpy(hf.data(), fg_flags[r], 8u * sizeof(uint32_t),
                                         hipMemcpyDeviceToHost) == hipSuccess, "tp2_live_p2p copy flags");
+                        check(hf[5] == 0u && hf[7] == 0u, "tp2_live_p2p resumed without error");
                         check(hf[4] == first_seq + kRounds * 2u, "tp2_live_p2p seq rounds");
                         std::vector<uint8_t> hi(inbox_bytes, 0u);
                         check(hipMemcpy(hi.data(), fg_inbox[r], hi.size(),
@@ -831,9 +870,9 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
             }
             for (int r = 0; r < 2; ++r) {
                 (void)hipSetDevice(r);
-                if (fg_inbox[r] != nullptr) (void)hipFree(fg_inbox[r]);
-                if (fg_flags[r] != nullptr) (void)hipFree(fg_flags[r]);
-                if (streams[r] != nullptr) (void)hipStreamDestroy(streams[r]);
+                if (fg_inbox[r]) check(hipFree(fg_inbox[r]) == hipSuccess, "tp2_live_p2p free inbox");
+                if (fg_flags[r]) check(hipFree(fg_flags[r]) == hipSuccess, "tp2_live_p2p free flags");
+                if (streams[r]) check(hipStreamDestroy(streams[r]) == hipSuccess, "tp2_live_p2p destroy stream");
             }
             (void)hipSetDevice(0);
         }

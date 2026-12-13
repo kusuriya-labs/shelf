@@ -144,7 +144,7 @@ shelf::weights::MatrixWeight make_exl3_matrix_gpu(shelf::gpu::GpuArena& arena,
     // Populate deterministic trellis words fast by filling a small seed chunk and repeating across experts.
     std::vector<uint32_t> pattern(std::min<size_t>(words_per_exp, 65536u));
     for (auto& x : pattern) x = rng();
-    auto codes_view = arena.allocate_aligned(total_words * sizeof(uint32_t), 256u).release();
+    auto codes_view = allocate_test_buffer(arena, total_words * sizeof(uint32_t), 256u).release();
     auto codes_t = shelf::gpu::Tensor::create<uint32_t>(
         codes_view, {experts, cols / 16u, rows / 16u, 4u * rate_x2},
         {(words_per_exp), (rows / 16u) * 4u * rate_x2, 4u * rate_x2, 1u}).release();
@@ -212,7 +212,7 @@ shelf::weights::MatrixWeight make_mixed_exl3_grouped_gpu(shelf::gpu::GpuArena& a
     table[experts].rate_x2 = 0u;
 
     const size_t bytes = static_cast<size_t>(total_words) * sizeof(uint32_t);
-    auto codes_view = arena.allocate_aligned(bytes, 256u).release();
+    auto codes_view = allocate_test_buffer(arena, bytes, 256u).release();
     auto codes_t = shelf::gpu::Tensor::create<uint8_t>(codes_view, {bytes}, {1u}).release();
 
     const size_t words_r8 = tiles_per_exp * 4u * 8u;
@@ -235,7 +235,7 @@ shelf::weights::MatrixWeight make_mixed_exl3_grouped_gpu(shelf::gpu::GpuArena& a
     }
 
     const size_t meta_bytes = table.size() * sizeof(shelf::quantization::exl3::RateBlock);
-    auto meta_view = arena.allocate_aligned(meta_bytes, 256u).release();
+    auto meta_view = allocate_test_buffer(arena, meta_bytes, 256u).release();
     auto meta_t = shelf::gpu::Tensor::create<uint8_t>(meta_view, {meta_bytes}, {1u}).release();
     check(hipMemcpy(meta_t.data<void>(), table.data(), meta_bytes, hipMemcpyHostToDevice) == hipSuccess,
           "upload mixed rate_blocks");

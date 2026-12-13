@@ -10,7 +10,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
     constexpr uint32_t kPages = kMaxSeq / kPageTokens;
     const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
 
-    auto arena_res = shelf::gpu::GpuArena::create(0, 3072ull * 1024ull * 1024ull);
+    auto arena_res = create_test_arena(0, 3072ull * 1024ull * 1024ull);
     check(arena_res.ok(), "contract test arena");
     if (!arena_res.ok()) return;
     shelf::gpu::GpuArena arena = arena_res.release();
@@ -661,8 +661,8 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                 "unsupported Fp8PerChannel embed_tokens rejected");
             void* short_codes = nullptr;
             void* short_scales = nullptr;
-            check(hipMalloc(&short_codes, 1u) == hipSuccess, "alloc short Int8W32 codes");
-            check(hipMalloc(&short_scales, 2u) == hipSuccess, "alloc short Int8W32 scales");
+            check(check_allocation(hipMalloc(&short_codes, 1u), 1u), "alloc short Int8W32 codes");
+            check(check_allocation(hipMalloc(&short_scales, 2u), 2u), "alloc short Int8W32 scales");
             if (short_codes != nullptr) {
                 expect_i8_reject([&](auto& s) { s.payload.block.codes = short_codes; },
                                  "Int8W32 short codes buffer (1B) rejected");
@@ -839,7 +839,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                 auto seq_std1 = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
                 auto seq_std2 = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
                 const size_t ws_bytes = ex.execution_workspace.allocation_bytes();
-                auto ws_b_view = arena.allocate_aligned(ws_bytes, 256u);
+                auto ws_b_view = allocate_test_buffer(arena, ws_bytes, 256u);
                 check(seq_std1.ok() && seq_std2.ok() && ws_b_view.ok() && ws_bytes > 0u,
                       "alloc second workspace for standard-path HIP Graph test");
                 if (seq_std1.ok() && seq_std2.ok() && ws_b_view.ok() && ws_bytes > 0u) {

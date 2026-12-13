@@ -16,7 +16,7 @@ void run_batch_decode_parity_suite(
     const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
 
     const uint64_t arena_mib = m_rows > 16u ? 6144ull : 4096ull;
-    auto arena_res = shelf::gpu::GpuArena::create(0, arena_mib * 1024ull * 1024ull);
+    auto arena_res = create_test_arena(0, arena_mib * 1024ull * 1024ull);
     check(arena_res.ok(), "batch decode arena create");
     if (!arena_res.ok()) return;
     shelf::gpu::GpuArena arena = arena_res.release();
@@ -40,7 +40,7 @@ void run_batch_decode_parity_suite(
         setenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL", enable_mega ? "1" : "0", 1);
         setenv("SHELF_QWEN35_PERF_STATS", "1", 1);
 
-        auto run_arena_res = shelf::gpu::GpuArena::create(
+        auto run_arena_res = create_test_arena(
             0, (m_rows > 16u ? 5120ull : 2048ull) * 1024ull * 1024ull);
         check(run_arena_res.ok(), "batch decode run arena");
         if (!run_arena_res.ok()) return;
@@ -214,7 +214,7 @@ void run_multi_verify_parity_suite(
     const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
 
     const uint64_t arena_mib = m_rows > 16u ? 6144ull : 4096ull;
-    auto arena_res = shelf::gpu::GpuArena::create(0, arena_mib * 1024ull * 1024ull);
+    auto arena_res = create_test_arena(0, arena_mib * 1024ull * 1024ull);
     check(arena_res.ok(), "multi verify arena create");
     if (!arena_res.ok()) return;
     shelf::gpu::GpuArena arena = arena_res.release();
@@ -463,18 +463,21 @@ void run_multi_verify_parity_suite(
             check(has_verify_graph(), "fixed multi verify captures megakernel graph");
         }
 #endif
-        (void)q35::shutdown_gdn_spec_history(gdn_hist);
+        check(q35::shutdown_gdn_spec_history(gdn_hist).ok(), "multi verify history shutdown");
         for (uint32_t r = 0u; r < num_reqs; ++r)
-            (void)st::release_paged_sequence_state(seqs[r], stream);
-        (void)q35::executor_shutdown(ex);
+            check(st::release_paged_sequence_state(seqs[r], stream).ok(), "multi verify release sequence");
+        check(q35::executor_shutdown(ex).ok(), "multi verify executor shutdown");
         unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
         unsetenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL");
         unsetenv("SHELF_QWEN35_PERF_STATS");
         return out;
     };
 
+    const auto weights_end = arena.used();
     auto ref_res = run_once(false);
+    if (!context.check(arena.rewind(weights_end, stream).ok(), "multi verify release reference workspace")) return;
     auto mega_res = run_once(true);
+    check(arena.shutdown().ok(), "multi verify arena shutdown");
     std::printf("[%s R=%u M=%u] launches std=%llu mega=%llu\n", tag, num_reqs, m_rows,
                 static_cast<unsigned long long>(ref_res.launches),
                 static_cast<unsigned long long>(mega_res.launches));

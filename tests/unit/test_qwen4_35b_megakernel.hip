@@ -1,21 +1,13 @@
 #include "qwen4_megakernel/fixture.h"
 
-int main() {
-    using namespace qwen4_megakernel_test;
-    setenv("SHELF_QWEN35_PERF_STATS", "1", 1);
-    std::printf("=== Qwen4-35B-A3B B=1 Decode Megakernel (GPU Parity & Launch Reduction) ===\n");
-    int devices = 0;
-    if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
-        std::printf("SKIP: no HIP device\n");
-        return 77;
-    }
-    check(hipSetDevice(0) == hipSuccess, "hipSetDevice(0)");
-    check(shelf::kernel::qwen4_35b_megakernel_supported(),
-          "qwen4_35b_megakernel_supported on gfx1201");
+#include <cerrno>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
-    hipStream_t stream = nullptr;
-    check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess, "hipStreamCreateWithFlags");
+namespace qwen4_megakernel_test {
 
+void run_single(hipStream_t stream) {
     test_eligibility_contract();
 
     test_contract_fallbacks_result_and_vram_cleanup(stream);
@@ -74,7 +66,9 @@ int main() {
     run_verify_parity_suite("Verify EXL3-4.0bpw + ROTG4-k4v4", 16u,
                             shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
     test_verify_qsa_batch_size_invariance(stream);
+}
 
+void run_multi_verify(hipStream_t stream) {
     for (uint32_t bits : {5u, 6u}) {
         for (uint32_t rows : {17u, 33u}) {
             run_multi_verify_parity_suite(bits == 5u ? "Verify EXL3-5bpw" : "Verify EXL3-6bpw",
@@ -104,8 +98,9 @@ int main() {
     run_multi_verify_parity_suite("MultiVerify EXL3-4.0bpw + ROTG4-k4v4", 16u, 64u,
                                   shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream,
                                   {19u, 23u, 27u, 31u, 35u});
-    test_verify_tp2_ep2_allreduce_f32_precision(stream);
+}
 
+void run_batch(hipStream_t stream) {
     run_batch_decode_parity_suite("BatchDecode EXL3-4.0bpw + BF16-KV", 2u,
                                   shelf::kernel::KVCacheDType::BF16, {}, stream);
     run_batch_decode_parity_suite("BatchDecode EXL3-4.0bpw + BF16-KV", 4u,
@@ -132,6 +127,72 @@ int main() {
                                                  shelf::kernel::KVCacheDType::BF16, {}, stream);
     test_batch_qsa_sparse_over_512_blocks_parity("BatchQsaSparse boundaries BF16-KV", 7u, 2u,
                                                  shelf::kernel::KVCacheDType::BF16, {}, stream, true);
+}
+
+struct Suite {
+    const char* name;
+    void (*run)(hipStream_t);
+};
+
+constexpr Suite suites[] = {
+    {"tp", test_verify_tp2_ep2_allreduce_f32_precision},
+    {"single", run_single},
+    {"multi_verify", run_multi_verify},
+    {"batch", run_batch},
+};
+
+int run_isolated(char* executable, const Suite& suite) {
+    char* args[] = {executable, const_cast<char*>(suite.name), nullptr};
+    pid_t pid;
+    const int error = posix_spawn(&pid, "/proc/self/exe", nullptr, nullptr, args, environ);
+    if (error != 0) {
+        std::fprintf(stderr, "Cannot launch %s: %s\n", suite.name, std::strerror(error));
+        return 1;
+    }
+    int status = 0;
+    pid_t done;
+    do {
+        done = waitpid(pid, &status, 0);
+    } while (done < 0 && errno == EINTR);
+    if (done != pid || !WIFEXITED(status)) {
+        std::fprintf(stderr, "Abnormal termination of %s (status=%d)\n", suite.name, status);
+        return 1;
+    }
+    return WEXITSTATUS(status);
+}
+
+}
+
+int main(int argc, char** argv) {
+    using namespace qwen4_megakernel_test;
+    if (argc == 1) {
+        int result = 0;
+        for (const auto& suite : suites) {
+            const int rc = run_isolated(argv[0], suite);
+            if (rc == 77 && result == 0) return 77;
+            if (rc != 0) result = 1;
+        }
+        return result;
+    }
+    if (argc != 2) return 1;
+    const auto* suite = std::find_if(std::begin(suites), std::end(suites),
+        [&](const Suite& s) { return std::strcmp(s.name, argv[1]) == 0; });
+    if (suite == std::end(suites)) return 1;
+    setenv("SHELF_QWEN35_PERF_STATS", "1", 1);
+    std::printf("=== Qwen4-35B-A3B Megakernel (%s) ===\n", suite->name);
+    int devices = 0;
+    if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
+        std::printf("SKIP: no HIP device\n");
+        return 77;
+    }
+    check(hipSetDevice(0) == hipSuccess, "hipSetDevice(0)");
+    check(shelf::kernel::qwen4_35b_megakernel_supported(),
+          "qwen4_35b_megakernel_supported on gfx1201");
+
+    hipStream_t stream = nullptr;
+    check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess, "hipStreamCreateWithFlags");
+
+    suite->run(stream);
 
     check(hipStreamDestroy(stream) == hipSuccess, "hipStreamDestroy");
     std::printf("%s (failures=%d)\n", context.failed == 0 ? "PASS" : "FAIL", context.failed);

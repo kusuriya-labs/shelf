@@ -50,6 +50,37 @@ inline void check(bool condition, const char* message) {
     context.check(condition, message);
 }
 
+inline void report_allocation_failure(int device, size_t bytes, const char* error) {
+    auto scope = shelf::gpu::ScopedDevice::create(device);
+    size_t free = 0, total = 0;
+    const auto info = scope.ok() ? hipMemGetInfo(&free, &total) : hipErrorInvalidDevice;
+    std::fprintf(stderr, "GPU %d allocation of %zu bytes failed: %s, VRAM free=%zu total=%zu (hipMemGetInfo: %s)\n",
+                 device, bytes, error, free, total, hipGetErrorString(info));
+}
+
+inline auto create_test_arena(int device, size_t bytes) {
+    auto result = shelf::gpu::GpuArena::create(device, bytes);
+    if (!result.ok()) report_allocation_failure(device, bytes, result.status().message().c_str());
+    return result;
+}
+
+inline auto allocate_test_buffer(shelf::gpu::GpuArena& arena, size_t bytes, size_t alignment) {
+    auto result = arena.allocate_aligned(bytes, alignment);
+    if (!result.ok()) {
+        report_allocation_failure(arena.device(), bytes, result.status().message().c_str());
+        std::abort();
+    }
+    return result;
+}
+
+inline bool check_allocation(hipError_t error, size_t bytes) {
+    if (error == hipSuccess) return true;
+    int device = -1;
+    (void)hipGetDevice(&device);
+    report_allocation_failure(device, bytes, hipGetErrorString(error));
+    return false;
+}
+
 namespace q35 = shelf::runtime;
 namespace q4 = shelf::qwen4::exp;
 namespace rt = shelf::runtime;
@@ -68,7 +99,7 @@ shelf::Result<shelf::gpu::Tensor> upload_tensor(shelf::gpu::GpuArena& arena,
     for (size_t i = shape.size(); i > 1u; --i) {
         strides[i - 2u] = strides[i - 1u] * shape[i - 1u];
     }
-    auto view = arena.allocate_aligned(elems * sizeof(T), 256u);
+    auto view = allocate_test_buffer(arena, elems * sizeof(T), 256u);
     if (!view.ok()) return view.status();
     auto t = shelf::gpu::Tensor::create<T>(view.value(), shape, strides);
     if (!t.ok()) return t.status();

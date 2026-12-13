@@ -9,7 +9,7 @@ void test_int8_w32_embed_tokens_megakernel(hipStream_t stream) {
     constexpr uint32_t kPages = kMaxSeq / kPageTokens;
     const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
 
-    auto arena_res = shelf::gpu::GpuArena::create(0, 3072ull * 1024ull * 1024ull);
+    auto arena_res = create_test_arena(0, 3072ull * 1024ull * 1024ull);
     check(arena_res.ok(), "int8_w32 fallback arena");
     if (!arena_res.ok()) return;
     shelf::gpu::GpuArena arena = arena_res.release();
@@ -177,7 +177,7 @@ void test_hybrid_hc_bf16_int8_w32_megakernel(hipStream_t stream) {
     constexpr uint32_t kPages = kMaxSeq / kPageTokens;
     const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
 
-    auto arena_res = shelf::gpu::GpuArena::create(0, 3072ull * 1024ull * 1024ull);
+    auto arena_res = create_test_arena(0, 3072ull * 1024ull * 1024ull);
     check(arena_res.ok(), "hybrid hc arena");
     if (!arena_res.ok()) return;
     shelf::gpu::GpuArena arena = arena_res.release();

@@ -19,7 +19,7 @@ void test_batch_qsa_sparse_over_512_blocks_parity(
     const uint32_t kVerifyRows = verify_seqs * kVerifyLen;
     const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
 
-    auto arena_res = shelf::gpu::GpuArena::create(0, 4096ull * 1024ull * 1024ull);
+    auto arena_res = create_test_arena(0, 4096ull * 1024ull * 1024ull);
     check(arena_res.ok(), "batch qsa sparse arena create");
     if (!arena_res.ok()) return;
     shelf::gpu::GpuArena arena = arena_res.release();
@@ -44,7 +44,7 @@ void test_batch_qsa_sparse_over_512_blocks_parity(
         setenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL", enable_mega ? "1" : "0", 1);
         setenv("SHELF_QWEN35_PERF_STATS", "1", 1);
 
-        auto run_arena_res = shelf::gpu::GpuArena::create(0, 4096ull * 1024ull * 1024ull);
+        auto run_arena_res = create_test_arena(0, 4096ull * 1024ull * 1024ull);
         check(run_arena_res.ok(), "batch qsa sparse run arena");
         if (!run_arena_res.ok()) return;
         shelf::gpu::GpuArena run_arena = run_arena_res.release();
