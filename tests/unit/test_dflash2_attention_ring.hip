@@ -15,6 +15,17 @@
 using shelf::bf16_t;
 using shelf::f32_to_bf16_rne;
 
+static float host_bf16_to_f32(bf16_t x) {
+    const uint32_t bits = static_cast<uint32_t>(x.data) << 16u;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static void check_bf16_close(const std::vector<bf16_t>& got,
+                             const std::vector<bf16_t>& want,
+                             const std::string& label);
+
 static int g_fail = 0;
 
 static void check(bool cond, const std::string& msg) {
@@ -22,6 +33,38 @@ static void check(bool cond, const std::string& msg) {
         ++g_fail;
         std::printf("FAIL %s\n", msg.c_str());
     }
+}
+
+static void check_bf16_close(const std::vector<bf16_t>& got,
+                             const std::vector<bf16_t>& want,
+                             const std::string& label) {
+    check(got.size() == want.size(), label + " size");
+    double diff_sq = 0.0;
+    double ref_sq = 0.0;
+    double got_sq = 0.0;
+    double dot = 0.0;
+    double max_abs = 0.0;
+    std::size_t exact = 0u;
+    for (std::size_t i = 0u; i < got.size(); ++i) {
+        if (got[i].data == want[i].data) ++exact;
+        const float a = host_bf16_to_f32(got[i]);
+        const float b = host_bf16_to_f32(want[i]);
+        check(std::isfinite(a) && std::isfinite(b), label + " finite");
+        const double d = static_cast<double>(a) - static_cast<double>(b);
+        diff_sq += d * d;
+        ref_sq += static_cast<double>(b) * static_cast<double>(b);
+        got_sq += static_cast<double>(a) * static_cast<double>(a);
+        dot += static_cast<double>(a) * static_cast<double>(b);
+        if (std::fabs(d) > max_abs) max_abs = std::fabs(d);
+    }
+    const double rel_l2 = ref_sq > 0.0 ? std::sqrt(diff_sq / ref_sq) : std::sqrt(diff_sq);
+    const double cosine =
+        (ref_sq > 0.0 && got_sq > 0.0) ? (dot / std::sqrt(ref_sq * got_sq)) : 1.0;
+    std::printf("  %-34s exact=%zu/%zu rel_l2=%.3e cosine=%.6f max_abs=%.3e\n",
+                label.c_str(), exact, got.size(), rel_l2, cosine, max_abs);
+    check(rel_l2 <= 2.0e-3, label + " rel_l2 " + std::to_string(rel_l2));
+    check(cosine >= 0.9999, label + " cosine " + std::to_string(cosine));
+    check(max_abs <= 1.6e-2, label + " max_abs " + std::to_string(max_abs));
 }
 
 static bool alloc_bf16(
@@ -235,13 +278,7 @@ static void compare_ring(
         check(hipMemcpy(got_g.data(), dout.data<bf16_t>(), got_g.size() * sizeof(bf16_t),
                         hipMemcpyDeviceToHost) == hipSuccess,
               tag + " gqa ring read");
-        std::size_t gm = 0;
-        for (std::size_t i = 0; i < got_g.size(); ++i) {
-            if (got_g[i].data != want[i].data) ++gm;
-        }
-        std::printf("  %-34s gqa bit-exact=%s (%zu/%zu)\n", tag.c_str(),
-                    gm == 0u ? "yes" : "no", got_g.size() - gm, got_g.size());
-        check(gm == 0, tag + " gqa ring vs contiguous bit exact");
+        check_bf16_close(got_g, want, tag + " gqa");
         if (c.q_heads == 8u * c.kv_heads && c.block_rows >= 2u) {
             shelf::kernel::DFlash2RequestDescriptor host[2]{};
             for (auto& request : host) {
@@ -277,8 +314,7 @@ static void compare_ring(
                 check(hipMemcpy(output.data(), dout.data<bf16_t>(), output.size() * sizeof(bf16_t),
                                 hipMemcpyDeviceToHost) == hipSuccess, tag + " request read");
             }
-            check(std::memcmp(reference.data(), got_g.data(), reference.size() * sizeof(bf16_t)) == 0,
-                  tag + " ragged GQA requests bit exact");
+            check_bf16_close(got_g, reference, tag + " ragged GQA requests");
         }
     }
 }
@@ -511,6 +547,22 @@ int main() {
         c.random = true;
         c.seed = 777u;
         run_compare(arena, stream, c, "gqa total 2056 cap2048");
+    }
+    {
+        RingAttentionCase c;
+        c.q_heads = 16u;
+        c.kv_heads = 2u;
+        c.head_dim = 128u;
+        c.context_rows = 4096u;
+        c.block_rows = 8u;
+        c.context_start = 1024u;
+        c.block_start = 5120u;
+        c.window = 4096u;
+        c.capacity = 4096u;
+        c.random = true;
+        c.is_causal = true;
+        c.seed = 909u;
+        run_compare(arena, stream, c, "gqa total 4104 cap4096");
     }
 
     run_boundary_marker(arena, stream, 4u, 0u, 4u, 4u, 0u, true, false,

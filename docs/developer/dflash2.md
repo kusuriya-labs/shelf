@@ -347,8 +347,8 @@ argument として渡す。
     correctness oracle として残す。
   - `launch_dflash2_attention_ring_bf16`: persistent ring から slot 計算で context を読む
     汎用実装。任意の GQA 比・`is_causal` 両対応で、mask / GQA / softmax は stateless と同一。
-  - `launch_dflash2_attention_ring_gqa_bf16` は、1 個の KV head に対応する query head を 4 個ずつ処理する。各ワークグループは同じ行の K/V タイルを LDS に一度読み込み、4 個の query head で共有する。GQA 比が 8 の Qwen4-35B-A3B では、1 個の KV head を 2 個のワークグループが担当する。
-- ベクトル化経路は GQA 比が 4 の倍数、head_dim が 128、行ストライドが 8 要素の倍数、動的 LDS が 60 KiB 以下の場合に使う。K/V の読み込み元は 16 バイト境界にそろえる。要求記述子を使う場合は ring の層オフセットも 8 要素の倍数とする。`hipErrorNotSupported` の場合は汎用 ring 実装に切り替える。
+  - `launch_dflash2_attention_ring_gqa_bf16` / `launch_dflash2_attention_ring_gqa_requests_bf16` は、1 個の KV head に対応する query head を 4 個ずつ 8 wave（256 スレッド）で処理する。各 wave はキー方向を 8 分割し、`load_bf16x4` と wave32 shuffle による online softmax で 4 query head へ K/V を共有した後、固定サイズ LDS（約 16.25 KiB、コンテキスト長非依存）で 1 回の同期のみにより統合する。GQA 比が 8 の Qwen4-35B-A3B では、1 個の KV head を 2 個のワークグループが担当する。
+- ベクトル化経路は GQA 比が 4 の倍数、head_dim が 128、行ストライドが 4 要素の倍数、Q / 出力 / K / V の各ポインタが 8 バイト境界にそろう場合に使う。要求記述子を使う場合は ring の層オフセットも 4 要素の倍数とする。コンテキスト長に依存する LDS 上限はない。`hipErrorNotSupported` の場合は汎用 ring 実装に切り替える。
   `SHELF_DFLASH2_ATTENTION_REFERENCE=1` で参照実装を固定できる。
 
 ### final normalization / dtype contract

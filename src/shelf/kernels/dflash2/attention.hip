@@ -13,8 +13,9 @@ constexpr uint32_t kAttentionThreads = 128u;
 constexpr uint32_t kAttentionSharedBytesLimit = 32u * 1024u;
 
 constexpr uint32_t kAttentionGqaGroup = 4u;
-constexpr uint32_t kAttentionGqaTile = 32u;
-constexpr uint32_t kAttentionGqaSharedBytesLimit = 60u * 1024u;
+constexpr uint32_t kAttentionGqaWaves = 8u;
+constexpr uint32_t kAttentionGqaThreads = kAttentionGqaWaves * 32u;
+constexpr uint32_t kAttentionGqaHeadDim = 128u;
 
 namespace {
 
@@ -335,51 +336,8 @@ __global__ void dflash2_attention_ring_requests_kernel(
         kv_heads, head_dim, scale, is_causal);
 }
 
-__device__ __forceinline__ const bf16* gqa_row_base(
-    const bf16* ring, const bf16* noise, uint32_t ring_capacity, uint32_t context_rows,
-    uint32_t context_start_position, uint32_t key,
-    uint32_t row_stride, uint32_t head_dim, uint32_t kv_head) {
-    if (key < context_rows) {
-        const int64_t key_position = static_cast<int64_t>(context_start_position) + key;
-        const uint32_t slot =
-            static_cast<uint32_t>(key_position % static_cast<int64_t>(ring_capacity));
-        return ring + static_cast<std::size_t>(slot) * row_stride +
-               static_cast<std::size_t>(kv_head) * head_dim;
-    }
-    const uint32_t index = key - context_rows;
-    return noise + static_cast<std::size_t>(index) * row_stride +
-           static_cast<std::size_t>(kv_head) * head_dim;
-}
-
-__device__ __forceinline__ void gqa_stage_tile(
-    const bf16* ring, const bf16* noise, uint32_t ring_capacity, uint32_t context_rows,
-    uint32_t context_start_position, uint32_t tile_base,
-    uint32_t keys, uint32_t context_row_stride, uint32_t noise_row_stride, uint32_t head_dim,
-    uint32_t kv_head, bf16* tile) {
-    const uint32_t slot = threadIdx.x >> 2;
-    const uint32_t part = threadIdx.x & 3u;
-    const uint32_t key = tile_base + slot;
-    if (key >= keys)
-        return;
-    const bf16* row_src = gqa_row_base(ring, noise, ring_capacity, context_rows,
-                                        context_start_position, key,
-                                        key < context_rows ? context_row_stride
-                                                           : noise_row_stride,
-                                        head_dim, kv_head);
-    const uint32_t quarter = head_dim / 4u;
-    uint4* dst = reinterpret_cast<uint4*>(tile + static_cast<std::size_t>(slot) * head_dim +
-                                            part * quarter);
-    const uint4* g = reinterpret_cast<const uint4*>(row_src + part * quarter);
-    dst[0] = g[0];
-    dst[1] = g[1];
-    dst[2] = g[2];
-    dst[3] = g[3];
-}
-
 __device__ __forceinline__ void gqa_attention_body(
-    char* smem_raw,
     const RingAttentionView& view,
-    uint32_t keys_alloc,
     uint32_t row,
     uint32_t kv_head,
     uint32_t head0,
@@ -389,110 +347,140 @@ __device__ __forceinline__ void gqa_attention_body(
     const bf16* k_noise,
     const bf16* v_noise,
     bf16* out_row,
-    uint32_t head_dim,
     float scale,
     bool is_causal) {
     constexpr uint32_t kGroup = kAttentionGqaGroup;
-    float* sq = reinterpret_cast<float*>(smem_raw);
-    float* scores = sq + kGroup * head_dim;
+    constexpr uint32_t kWaves = kAttentionGqaWaves;
+    constexpr uint32_t kHeadDim = kAttentionGqaHeadDim;
+
+    __shared__ float smem_m[kGroup][kWaves];
+    __shared__ float smem_l[kGroup][kWaves];
+    __shared__ float smem_o[kGroup][kWaves][kHeadDim];
+
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wave = threadIdx.x >> 5;
+    const uint32_t d0 = lane * kVec;
+
+    F4 q[kGroup];
+    F4 o[kGroup];
+    float m[kGroup];
+    float l[kGroup];
+    #pragma unroll
+    for (uint32_t h = 0u; h < kGroup; ++h) {
+        F4 qv = load_bf16x4(q_row + static_cast<std::size_t>(head0 + h) * kHeadDim + d0);
+        qv.v[0] *= scale;
+        qv.v[1] *= scale;
+        qv.v[2] *= scale;
+        qv.v[3] *= scale;
+        q[h] = qv;
+        o[h] = F4{{0.0f, 0.0f, 0.0f, 0.0f}};
+        m[h] = -INFINITY;
+        l[h] = 0.0f;
+    }
+
     const uint32_t keys = view.context_rows + view.block_rows;
-    float* scratch = scores + static_cast<std::size_t>(keys_alloc) * kGroup;
-    bf16* tile = reinterpret_cast<bf16*>(scratch + blockDim.x);
-
     const int64_t query_position = static_cast<int64_t>(view.block_position_start) + row;
+    const uint32_t start_slot = view.context_start_position % view.ring_capacity;
+    const std::size_t kv_head_off = static_cast<std::size_t>(kv_head) * kHeadDim + d0;
 
-    for (uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
-        #pragma unroll
-        for (uint32_t h = 0; h < kGroup; ++h) {
-            sq[h * head_dim + d] = bf16_to_f32(
-                q_row[static_cast<std::size_t>(head0 + h) * head_dim + d]);
+    for (uint32_t key = wave; key < keys; key += kWaves) {
+        const bool is_ctx = key < view.context_rows;
+        const int64_t key_position = is_ctx
+            ? static_cast<int64_t>(view.context_start_position) + key
+            : static_cast<int64_t>(view.block_position_start) +
+                  static_cast<int64_t>(key - view.context_rows);
+        if (!attention_in_window(key_position, query_position, sliding_window, is_causal)) {
+            continue;
         }
+        const bf16* k_ptr;
+        const bf16* v_ptr;
+        if (is_ctx) {
+            uint32_t slot = start_slot + key;
+            if (slot >= view.ring_capacity) {
+                slot -= view.ring_capacity;
+            }
+            const std::size_t off =
+                static_cast<std::size_t>(slot) * view.ring_row_stride + kv_head_off;
+            k_ptr = view.k_ring + off;
+            v_ptr = view.v_ring + off;
+        } else {
+            const uint32_t idx = key - view.context_rows;
+            const std::size_t off =
+                static_cast<std::size_t>(idx) * noise_row_stride + kv_head_off;
+            k_ptr = k_noise + off;
+            v_ptr = v_noise + off;
+        }
+        const F4 kf = load_bf16x4(k_ptr);
+        const F4 vf = load_bf16x4(v_ptr);
+
+        #pragma unroll
+        for (uint32_t h = 0u; h < kGroup; ++h) {
+            float dot = q[h].v[0] * kf.v[0] + q[h].v[1] * kf.v[1] +
+                        q[h].v[2] * kf.v[2] + q[h].v[3] * kf.v[3];
+            dot += __shfl_xor(dot, 16, 32);
+            dot += __shfl_xor(dot, 8, 32);
+            dot += __shfl_xor(dot, 4, 32);
+            dot += __shfl_xor(dot, 2, 32);
+            dot += __shfl_xor(dot, 1, 32);
+            const float prev_m = m[h];
+            const float new_m = fmaxf(prev_m, dot);
+            const float alpha = (prev_m == -INFINITY) ? 0.0f : expf(prev_m - new_m);
+            const float p = expf(dot - new_m);
+            l[h] = l[h] * alpha + p;
+            o[h].v[0] = o[h].v[0] * alpha + p * vf.v[0];
+            o[h].v[1] = o[h].v[1] * alpha + p * vf.v[1];
+            o[h].v[2] = o[h].v[2] * alpha + p * vf.v[2];
+            o[h].v[3] = o[h].v[3] * alpha + p * vf.v[3];
+            m[h] = new_m;
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t h = 0u; h < kGroup; ++h) {
+        if (lane == 0u) {
+            smem_m[h][wave] = m[h];
+            smem_l[h][wave] = l[h];
+        }
+        smem_o[h][wave][d0 + 0u] = o[h].v[0];
+        smem_o[h][wave][d0 + 1u] = o[h].v[1];
+        smem_o[h][wave][d0 + 2u] = o[h].v[2];
+        smem_o[h][wave][d0 + 3u] = o[h].v[3];
     }
     __syncthreads();
 
-    for (uint32_t tile_base = 0; tile_base < keys; tile_base += kAttentionGqaTile) {
-        gqa_stage_tile(view.k_ring, k_noise, view.ring_capacity, view.context_rows,
-                       view.context_start_position, tile_base, keys, view.ring_row_stride,
-                       noise_row_stride, head_dim, kv_head, tile);
-        __syncthreads();
-        const uint32_t slot = threadIdx.x >> 2;
-        const uint32_t h = threadIdx.x & 3u;
-        const uint32_t key = tile_base + slot;
-        if (key < keys) {
-            int64_t key_position;
-            if (key < view.context_rows)
-                key_position = static_cast<int64_t>(view.context_start_position) + key;
-            else
-                key_position = static_cast<int64_t>(view.block_position_start) +
-                               static_cast<int64_t>(key - view.context_rows);
-            float score = -INFINITY;
-            if (attention_in_window(key_position, query_position, sliding_window, is_causal)) {
-                const bf16* k_row = tile + static_cast<std::size_t>(slot) * head_dim;
-                const float* q_head = sq + h * head_dim;
-                float acc = 0.0f;
-                for (uint32_t d = 0; d < head_dim; ++d)
-                    acc += q_head[d] * bf16_to_f32(k_row[d]);
-                score = acc * scale;
-            }
-            scores[static_cast<std::size_t>(key) * kGroup + h] = score;
+    if (wave < kGroup) {
+        const uint32_t h = wave;
+        float global_m = -INFINITY;
+        #pragma unroll
+        for (uint32_t w = 0u; w < kWaves; ++w) {
+            global_m = fmaxf(global_m, smem_m[h][w]);
         }
-        __syncthreads();
-    }
-
-    float max_scores[kGroup];
-    #pragma unroll
-    for (uint32_t h = 0; h < kGroup; ++h) {
-        float local_max = -INFINITY;
-        for (uint32_t k = threadIdx.x; k < keys; k += blockDim.x)
-            local_max = fmaxf(local_max, scores[static_cast<std::size_t>(k) * kGroup + h]);
-        max_scores[h] = block_reduce_max(local_max, scratch);
-    }
-
-    float inv_sums[kGroup];
-    #pragma unroll
-    for (uint32_t h = 0; h < kGroup; ++h) {
-        float local_sum = 0.0f;
-        for (uint32_t k = threadIdx.x; k < keys; k += blockDim.x) {
-            const std::size_t idx = static_cast<std::size_t>(k) * kGroup + h;
-            const float e = expf(scores[idx] - max_scores[h]);
-            scores[idx] = e;
-            local_sum += e;
-        }
-        const float sum_score = block_reduce_sum(local_sum, scratch);
-        inv_sums[h] = sum_score > 0.0f ? 1.0f / sum_score : 0.0f;
-    }
-
-    float acc[kGroup] = {0.0f, 0.0f, 0.0f, 0.0f};
-    const uint32_t d = threadIdx.x;
-    for (uint32_t tile_base = 0; tile_base < keys; tile_base += kAttentionGqaTile) {
-        gqa_stage_tile(view.v_ring, v_noise, view.ring_capacity, view.context_rows,
-                       view.context_start_position, tile_base, keys, view.ring_row_stride,
-                       noise_row_stride, head_dim, kv_head, tile);
-        __syncthreads();
-        const uint32_t tail = keys - tile_base;
-        const uint32_t count = tail < kAttentionGqaTile ? tail : kAttentionGqaTile;
-        for (uint32_t s = 0; s < count; ++s) {
-            const uint32_t key = tile_base + s;
-            const float v = bf16_to_f32(tile[static_cast<std::size_t>(s) * head_dim + d]);
+        float global_l = 0.0f;
+        F4 global_o{{0.0f, 0.0f, 0.0f, 0.0f}};
+        if (global_m > -INFINITY) {
             #pragma unroll
-            for (uint32_t h = 0; h < kGroup; ++h) {
-                const float weight = scores[static_cast<std::size_t>(key) * kGroup + h];
-                if (weight == 0.0f)
-                    continue;
-                acc[h] += weight * v;
+            for (uint32_t w = 0u; w < kWaves; ++w) {
+                const float lw = smem_l[h][w];
+                if (lw > 0.0f) {
+                    const float sw = expf(smem_m[h][w] - global_m);
+                    global_l += lw * sw;
+                    global_o.v[0] += smem_o[h][w][d0 + 0u] * sw;
+                    global_o.v[1] += smem_o[h][w][d0 + 1u] * sw;
+                    global_o.v[2] += smem_o[h][w][d0 + 2u] * sw;
+                    global_o.v[3] += smem_o[h][w][d0 + 3u] * sw;
+                }
             }
         }
-        __syncthreads();
-    }
-
-    #pragma unroll
-    for (uint32_t h = 0; h < kGroup; ++h) {
-        out_row[static_cast<std::size_t>(head0 + h) * head_dim + d] =
-            f32_to_bf16(acc[h] * inv_sums[h]);
+        const float inv_l = global_l > 0.0f ? (1.0f / global_l) : 0.0f;
+        global_o.v[0] *= inv_l;
+        global_o.v[1] *= inv_l;
+        global_o.v[2] *= inv_l;
+        global_o.v[3] *= inv_l;
+        store_bf16x4(out_row + static_cast<std::size_t>(head0 + h) * kHeadDim + d0, global_o);
     }
 }
 
-__global__ void dflash2_attention_ring_gqa_kernel(
+__global__ __launch_bounds__(kAttentionGqaThreads) void dflash2_attention_ring_gqa_kernel(
     const bf16* q,
     uint32_t q_row_stride,
     const bf16* k_ring,
@@ -507,13 +495,11 @@ __global__ void dflash2_attention_ring_gqa_kernel(
     uint32_t noise_row_stride,
     bf16* output,
     uint32_t output_row_stride,
-    uint32_t head_dim,
     uint32_t sub_groups,
     uint32_t block_position_start,
     uint32_t sliding_window,
     float scale,
     bool is_causal) {
-    extern __shared__ __align__(16) char smem_raw[];
     const uint32_t row = blockIdx.y;
     const uint32_t kv_head = blockIdx.x / sub_groups;
     const uint32_t head0 = blockIdx.x * kAttentionGqaGroup;
@@ -527,12 +513,12 @@ __global__ void dflash2_attention_ring_gqa_kernel(
     view.block_position_start = block_position_start;
     view.block_rows = block_rows;
     gqa_attention_body(
-        smem_raw, view, context_rows + block_rows, row, kv_head, head0, noise_row_stride,
-        sliding_window, q + static_cast<std::size_t>(row) * q_row_stride, k_noise, v_noise,
-        output + static_cast<std::size_t>(row) * output_row_stride, head_dim, scale, is_causal);
+        view, row, kv_head, head0, noise_row_stride, sliding_window,
+        q + static_cast<std::size_t>(row) * q_row_stride, k_noise, v_noise,
+        output + static_cast<std::size_t>(row) * output_row_stride, scale, is_causal);
 }
 
-__global__ void dflash2_attention_ring_gqa_requests_kernel(
+__global__ __launch_bounds__(kAttentionGqaThreads) void dflash2_attention_ring_gqa_requests_kernel(
     const bf16* q,
     uint32_t q_row_stride,
     const DFlash2RequestDescriptor* requests,
@@ -543,13 +529,10 @@ __global__ void dflash2_attention_ring_gqa_requests_kernel(
     uint32_t noise_row_stride,
     bf16* output,
     uint32_t output_row_stride,
-    uint32_t head_dim,
     uint32_t sub_groups,
     uint32_t sliding_window,
     float scale,
-    uint32_t keys_alloc,
     bool is_causal) {
-    extern __shared__ __align__(16) char smem_raw[];
     const DFlash2RequestDescriptor& request = requests[blockIdx.z];
     const uint32_t row = blockIdx.y;
     if (row >= request.block_rows) return;
@@ -565,11 +548,11 @@ __global__ void dflash2_attention_ring_gqa_requests_kernel(
     view.block_position_start = request.block_position_start;
     view.block_rows = request.block_rows;
     gqa_attention_body(
-        smem_raw, view, keys_alloc, row, kv_head, head0, noise_row_stride, sliding_window,
+        view, row, kv_head, head0, noise_row_stride, sliding_window,
         q + static_cast<std::size_t>(request.row_begin + row) * q_row_stride,
         k_noise + static_cast<std::size_t>(request.row_begin) * noise_row_stride,
         v_noise + static_cast<std::size_t>(request.row_begin) * noise_row_stride,
-        output + static_cast<std::size_t>(request.row_begin + row) * output_row_stride, head_dim,
+        output + static_cast<std::size_t>(request.row_begin + row) * output_row_stride,
         scale, is_causal);
 }
 
@@ -744,31 +727,23 @@ hipError_t launch_dflash2_attention_ring_gqa_bf16(
         context_row_stride < kv_width || noise_row_stride < kv_width) {
         return hipErrorInvalidValue;
     }
-    if (((reinterpret_cast<uintptr_t>(k_ring) | reinterpret_cast<uintptr_t>(v_ring) |
-          reinterpret_cast<uintptr_t>(k_noise) | reinterpret_cast<uintptr_t>(v_noise)) & 15u) != 0u)
+    if (((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(output) |
+          reinterpret_cast<uintptr_t>(k_ring) | reinterpret_cast<uintptr_t>(v_ring) |
+          reinterpret_cast<uintptr_t>(k_noise) | reinterpret_cast<uintptr_t>(v_noise)) & 7u) != 0u)
         return hipErrorNotSupported;
-    if ((context_row_stride & 7u) != 0u || (noise_row_stride & 7u) != 0u ||
-        (q_row_stride & 7u) != 0u || (output_row_stride & 7u) != 0u) {
-        return hipErrorNotSupported;
-    }
-    const uint64_t keys = static_cast<uint64_t>(context_rows) + block_rows;
-    const std::size_t shared_bytes =
-        (static_cast<std::size_t>(kAttentionGqaGroup) * head_dim +
-         static_cast<std::size_t>(keys) * kAttentionGqaGroup + kAttentionThreads) *
-            sizeof(float) +
-        static_cast<std::size_t>(kAttentionGqaTile) * head_dim * sizeof(bf16_t);
-    if (shared_bytes > kAttentionGqaSharedBytesLimit) {
+    if ((context_row_stride & 3u) != 0u || (noise_row_stride & 3u) != 0u ||
+        (q_row_stride & 3u) != 0u || (output_row_stride & 3u) != 0u) {
         return hipErrorNotSupported;
     }
     dim3 grid(q_heads / kAttentionGqaGroup, block_rows);
-    dflash2_attention_ring_gqa_kernel<<<grid, kAttentionThreads, shared_bytes, stream>>>(
+    dflash2_attention_ring_gqa_kernel<<<grid, kAttentionGqaThreads, 0, stream>>>(
         reinterpret_cast<const bf16*>(q), q_row_stride,
         reinterpret_cast<const bf16*>(k_ring), reinterpret_cast<const bf16*>(v_ring),
         ring_capacity, context_rows, context_start_position, context_row_stride,
         reinterpret_cast<const bf16*>(k_noise), reinterpret_cast<const bf16*>(v_noise),
         block_rows, noise_row_stride,
         reinterpret_cast<bf16*>(output), output_row_stride,
-        head_dim, sub_groups, block_position_start, sliding_window, scale, is_causal);
+        sub_groups, block_position_start, sliding_window, scale, is_causal);
     return hipGetLastError();
 }
 
@@ -868,29 +843,21 @@ hipError_t launch_dflash2_attention_ring_gqa_requests_bf16(
         kv_features < static_cast<uint64_t>(kv_heads) * head_dim) {
         return hipErrorInvalidValue;
     }
-    if ((ring_layer_offset & 7u) != 0u ||
-        ((reinterpret_cast<uintptr_t>(k_noise) | reinterpret_cast<uintptr_t>(v_noise)) & 15u) != 0u)
+    if ((ring_layer_offset & 3u) != 0u ||
+        ((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(output) |
+          reinterpret_cast<uintptr_t>(k_noise) | reinterpret_cast<uintptr_t>(v_noise)) & 7u) != 0u)
         return hipErrorNotSupported;
-    if ((kv_features & 7u) != 0u || (q_row_stride & 7u) != 0u ||
-        (output_row_stride & 7u) != 0u) {
-        return hipErrorNotSupported;
-    }
-    const std::size_t shared_bytes =
-        (static_cast<std::size_t>(kAttentionGqaGroup) * head_dim +
-         static_cast<std::size_t>(max_keys) * kAttentionGqaGroup + kAttentionThreads) *
-            sizeof(float) +
-        static_cast<std::size_t>(kAttentionGqaTile) * head_dim * sizeof(bf16_t);
-    if (shared_bytes > kAttentionGqaSharedBytesLimit) {
+    if ((kv_features & 3u) != 0u || (q_row_stride & 3u) != 0u ||
+        (output_row_stride & 3u) != 0u) {
         return hipErrorNotSupported;
     }
     dim3 grid(q_heads / kAttentionGqaGroup, max_block_rows, request_count);
-    dflash2_attention_ring_gqa_requests_kernel<<<grid, kAttentionThreads, shared_bytes,
-                                                 stream>>>(
+    dflash2_attention_ring_gqa_requests_kernel<<<grid, kAttentionGqaThreads, 0, stream>>>(
         reinterpret_cast<const bf16*>(q), q_row_stride, requests, ring_layer_offset,
         ring_capacity, reinterpret_cast<const bf16*>(k_noise),
         reinterpret_cast<const bf16*>(v_noise), kv_features,
-        reinterpret_cast<bf16*>(output), output_row_stride, head_dim, sub_groups, sliding_window, scale,
-        max_keys, is_causal);
+        reinterpret_cast<bf16*>(output), output_row_stride, sub_groups, sliding_window, scale,
+        is_causal);
     return hipGetLastError();
 }
 
