@@ -129,6 +129,9 @@ struct alignas(16) Qwen4SharedMem {
     uint32_t cta_lds;
     uint32_t tile;
     uint32_t moe_waited;
+    uint32_t tp_seq;
+    uint32_t fused_o_proj_splits;
+    uint32_t fused_o_proj_w;
     int32_t sel_expert[kTopK];
     alignas(16) float red[256];
     union {
@@ -239,6 +242,7 @@ struct alignas(16) Qwen4VerifySharedMem {
     uint32_t cta_lds;
     uint32_t tile;
     uint32_t moe_waited;
+    uint32_t tp_seq;
     uint32_t fused_o_proj_splits;
     uint32_t fused_o_proj_w;
     uint32_t cfg_lin_n;
@@ -365,39 +369,136 @@ __device__ __forceinline__ uint4 bf16x8_add_u4(uint4 a, uint4 b) {
     return out;
 }
 
-__device__ __forceinline__ void tp_allreduce_bf16_1row_to_global(
-    const Qwen4_35bMegakernelArgs& args,
-    uint4 local_u4,
-    bf16_t* dst_global,
-    uint32_t tid) {
-    volatile uint32_t* my_flags = args.fg_my_flags;
-    const uint32_t seq = my_flags[4u] + 1u;
-    const uint32_t slot = seq & 1u;
-    uint4* __restrict__ dst_peer4 =
-        reinterpret_cast<uint4*>(args.fg_peer_inbox) + slot * (kQwen4_35bVerifyMaxM * 256u);
-    const volatile uint32_t* __restrict__ src_peer32 =
-        reinterpret_cast<const volatile uint32_t*>(args.fg_my_inbox) + slot * (kQwen4_35bVerifyMaxM * 1024u);
-    dst_peer4[tid] = local_u4;
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-    __syncthreads();
-    if (tid == 0u) {
-        __hip_atomic_store(&args.fg_peer_flags[slot], seq,
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        while (__hip_atomic_load(&args.fg_my_flags[slot], __ATOMIC_ACQUIRE,
-                                 __HIP_MEMORY_SCOPE_SYSTEM) != seq) {
-            __builtin_amdgcn_s_sleep(1);
-        }
-        my_flags[4u] = seq;
+__device__ __forceinline__ uint64_t tp_ld64_sys(const uint64_t* p) {
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+__device__ __forceinline__ void tp_st64_sys(uint64_t* p, uint64_t v) {
+    __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+__device__ __forceinline__ uint32_t tp_ld32_sys(const uint32_t* p) {
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+__device__ __forceinline__ void tp_st32_sys(uint32_t* p, uint32_t v) {
+    __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+__device__ __forceinline__ void tp_st128_sys(uint4* p, uint4 v) {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+    typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
+    u32x4 vv = {v.x, v.y, v.z, v.w};
+    asm volatile("global_store_b128 %0, %1, off scope:SCOPE_SYS" :: "v"(p), "v"(vv) : "memory");
+#else
+    uint64_t* const q = reinterpret_cast<uint64_t*>(p);
+    tp_st64_sys(q, static_cast<uint64_t>(v.x) | (static_cast<uint64_t>(v.y) << 32u));
+    tp_st64_sys(q + 1, static_cast<uint64_t>(v.z) | (static_cast<uint64_t>(v.w) << 32u));
+#endif
+}
+
+__device__ __forceinline__ uint4 tp_ld128_sys(const uint4* p) {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+    typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
+    u32x4 vv;
+    asm volatile("global_load_b128 %0, %1, off scope:SCOPE_SYS\n\ts_wait_loadcnt 0" : "=v"(vv) : "v"(p) : "memory");
+    return make_uint4(vv[0], vv[1], vv[2], vv[3]);
+#else
+    const uint64_t* const q = reinterpret_cast<const uint64_t*>(p);
+    const uint64_t lo = tp_ld64_sys(q);
+    const uint64_t hi = tp_ld64_sys(q + 1);
+    return make_uint4(
+        static_cast<uint32_t>(lo),
+        static_cast<uint32_t>(lo >> 32u),
+        static_cast<uint32_t>(hi),
+        static_cast<uint32_t>(hi >> 32u));
+#endif
+}
+
+__device__ __forceinline__ void tp_ar_link_wake(const Qwen4_35bMegakernelArgs& args, uint32_t seq) {
+    if (args.fg_peer_flags != nullptr) {
+        tp_st32_sys(&args.fg_peer_flags[6u], seq);
     }
-    __syncthreads();
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
-    const uint32_t base32 = tid * 4u;
-    uint4 peer_u4;
-    peer_u4.x = src_peer32[base32 + 0u];
-    peer_u4.y = src_peer32[base32 + 1u];
-    peer_u4.z = src_peer32[base32 + 2u];
-    peer_u4.w = src_peer32[base32 + 3u];
-    reinterpret_cast<uint4*>(dst_global)[tid] = bf16x8_add_u4(local_u4, peer_u4);
+}
+
+__device__ __forceinline__ uint32_t tp_u4_hash(uint4 v, uint32_t tid) {
+    return (v.x ^ tid) * 0x9e3779b1u +
+           v.y * 0x85ebca77u +
+           v.z * 0xc2b2ae3du +
+           v.w * 0x27d4eb2fu;
+}
+
+__device__ __forceinline__ void tp_wait_stores() {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+    asm volatile("s_wait_storecnt 0" ::: "memory");
+#else
+    __threadfence_system();
+#endif
+}
+
+__device__ __forceinline__ uint32_t tp_zero_lanes(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+    return (a == 0u ? 1u : 0u) | (b == 0u ? 2u : 0u) | (c == 0u ? 4u : 0u) | (d == 0u ? 8u : 0u);
+}
+
+__device__ __forceinline__ void tp_fg_slot_ptrs(
+    const Qwen4_35bMegakernelArgs& args,
+    uint32_t slot,
+    uint4*& peer_w,
+    uint32_t*& peer_m,
+    uint4*& my_w,
+    uint32_t*& my_m) {
+    const size_t slot_off = static_cast<size_t>(slot) * kQwen4_35bFgSlotBytes;
+    uint8_t* const peer_base = static_cast<uint8_t*>(args.fg_peer_inbox) + slot_off;
+    uint8_t* const my_base = static_cast<uint8_t*>(args.fg_my_inbox) + slot_off;
+    peer_w = reinterpret_cast<uint4*>(peer_base);
+    peer_m = reinterpret_cast<uint32_t*>(peer_base + kQwen4_35bFgSlotPayloadBytes);
+    my_w = reinterpret_cast<uint4*>(my_base);
+    my_m = reinterpret_cast<uint32_t*>(my_base + kQwen4_35bFgSlotPayloadBytes);
+}
+
+__device__ __forceinline__ void tp_ll_send(uint4* peer_w, uint32_t* peer_m, uint32_t k, uint4 v) {
+    const uint32_t e0 = ~v.x;
+    const uint32_t e1 = ~v.y;
+    const uint32_t e2 = ~v.z;
+    const uint32_t e3 = ~v.w;
+    const uint32_t z = tp_zero_lanes(e0, e1, e2, e3);
+    tp_st128_sys(peer_w + k, make_uint4(e0, e1, e2, e3));
+    if (z != 0u) {
+        tp_st32_sys(peer_m + k, 0x80000000u | z);
+    }
+}
+
+__device__ __forceinline__ uint4 tp_ll_recv(uint4* my_w, uint32_t* my_m, uint32_t k) {
+    uint4 w = make_uint4(0u, 0u, 0u, 0u);
+    bool used_mask = false;
+    for (;;) {
+        w = tp_ld128_sys(my_w + k);
+        const uint32_t zl = tp_zero_lanes(w.x, w.y, w.z, w.w);
+        if (zl == 0u) break;
+        const uint32_t m = tp_ld32_sys(my_m + k);
+        if ((m & 0x80000000u) != 0u && (zl & ~m) == 0u) {
+            used_mask = true;
+            break;
+        }
+    }
+    tp_st128_sys(my_w + k, make_uint4(0u, 0u, 0u, 0u));
+    if (used_mask) {
+        tp_st32_sys(my_m + k, 0u);
+    }
+    return make_uint4(~w.x, ~w.y, ~w.z, ~w.w);
+}
+
+__device__ __forceinline__ void tp_allreduce_store_f32(float4* out4, uint32_t i, uint4 own, uint4 peer) {
+    auto add_lo = [](uint32_t a, uint32_t b) -> float {
+        return __uint_as_float((a & 0xffffu) << 16u) + __uint_as_float((b & 0xffffu) << 16u);
+    };
+    auto add_hi = [](uint32_t a, uint32_t b) -> float {
+        return __uint_as_float(a & 0xffff0000u) + __uint_as_float(b & 0xffff0000u);
+    };
+    out4[i * 2u + 0u] = make_float4(add_lo(own.x, peer.x), add_hi(own.x, peer.x),
+                                    add_lo(own.y, peer.y), add_hi(own.y, peer.y));
+    out4[i * 2u + 1u] = make_float4(add_lo(own.z, peer.z), add_hi(own.z, peer.z),
+                                    add_lo(own.w, peer.w), add_hi(own.w, peer.w));
 }
 
 template <typename SmemT>
@@ -406,47 +507,30 @@ __device__ __forceinline__ void tp_allreduce_bf16_rows(
     bf16_t* buf,
     uint32_t rows,
     uint64_t& next_epoch,
-    SmemT&,
+    SmemT& s,
     uint32_t cta,
     uint32_t tid) {
     if (args.tp_size <= 1u) return;
-    if (cta == 0u) {
-        volatile uint32_t* my_flags = args.fg_my_flags;
-        const uint32_t seq = my_flags[4u] + 1u;
-        const uint32_t slot = seq & 1u;
-        const uint32_t n_u4 = rows * 256u;
-        const uint4* src4 = reinterpret_cast<const uint4*>(buf);
-        uint4* __restrict__ dst_peer4 =
-            reinterpret_cast<uint4*>(args.fg_peer_inbox) + slot * (kQwen4_35bVerifyMaxM * 256u);
-        const volatile uint32_t* __restrict__ src_peer32 =
-            reinterpret_cast<const volatile uint32_t*>(args.fg_my_inbox) + slot * (kQwen4_35bVerifyMaxM * 1024u);
-        for (uint32_t i = tid; i < n_u4; i += 256u) {
-            dst_peer4[i] = src4[i];
-        }
-        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-        __syncthreads();
-        if (tid == 0u) {
-            __hip_atomic_store(&args.fg_peer_flags[slot], seq,
-                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-            while (__hip_atomic_load(&args.fg_my_flags[slot], __ATOMIC_ACQUIRE,
-                                     __HIP_MEMORY_SCOPE_SYSTEM) != seq) {
-                __builtin_amdgcn_s_sleep(1);
-            }
-            my_flags[4u] = seq;
-        }
-        __syncthreads();
-        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
-        uint4* out4 = reinterpret_cast<uint4*>(buf);
-        for (uint32_t i = tid; i < n_u4; i += 256u) {
-            const uint32_t base32 = i * 4u;
-            uint4 peer_u4;
-            peer_u4.x = src_peer32[base32 + 0u];
-            peer_u4.y = src_peer32[base32 + 1u];
-            peer_u4.z = src_peer32[base32 + 2u];
-            peer_u4.w = src_peer32[base32 + 3u];
-            out4[i] = bf16x8_add_u4(src4[i], peer_u4);
-        }
+    const uint32_t seq = s.tp_seq + 1u;
+    const uint32_t slot = seq & 1u;
+    const uint32_t n_u4 = rows * 256u;
+    const uint32_t words_per_cta = (n_u4 <= kGrid * 32u) ? 32u : 128u;
+    const uint32_t idx = cta * words_per_cta + tid;
+    if (tid < words_per_cta && idx < n_u4) {
+        uint4* peer_w = nullptr;
+        uint32_t* peer_m = nullptr;
+        uint4* my_w = nullptr;
+        uint32_t* my_m = nullptr;
+        tp_fg_slot_ptrs(args, slot, peer_w, peer_m, my_w, my_m);
+        uint4* const buf4 = reinterpret_cast<uint4*>(buf);
+        const uint4 own = buf4[idx];
+        tp_ll_send(peer_w, peer_m, idx, own);
+        const uint4 peer = tp_ll_recv(my_w, my_m, idx);
+        buf4[idx] = bf16x8_add_u4(own, peer);
+        tp_wait_stores();
     }
+    lds_barrier();
+    if (tid == 0u) s.tp_seq = seq;
     grid_barrier(args.ctrl, next_epoch, tid);
 }
 
@@ -457,56 +541,30 @@ __device__ __forceinline__ void tp_allreduce_bf16_rows_f32(
     float* out_f32,
     uint32_t rows,
     uint64_t& next_epoch,
-    SmemT&,
+    SmemT& s,
     uint32_t cta,
     uint32_t tid) {
     if (args.tp_size <= 1u) return;
-    if (cta == 0u) {
-        volatile uint32_t* my_flags = args.fg_my_flags;
-        const uint32_t seq = my_flags[4u] + 1u;
-        const uint32_t slot = seq & 1u;
-        const uint32_t n_u4 = rows * 256u;
-        const uint4* src4 = reinterpret_cast<const uint4*>(buf);
-        uint4* __restrict__ dst_peer4 =
-            reinterpret_cast<uint4*>(args.fg_peer_inbox) + slot * (kQwen4_35bVerifyMaxM * 256u);
-        const volatile uint32_t* __restrict__ src_peer32 =
-            reinterpret_cast<const volatile uint32_t*>(args.fg_my_inbox) + slot * (kQwen4_35bVerifyMaxM * 1024u);
-        for (uint32_t i = tid; i < n_u4; i += 256u) {
-            dst_peer4[i] = src4[i];
-        }
-        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-        __syncthreads();
-        if (tid == 0u) {
-            __hip_atomic_store(&args.fg_peer_flags[slot], seq,
-                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-            while (__hip_atomic_load(&args.fg_my_flags[slot], __ATOMIC_ACQUIRE,
-                                     __HIP_MEMORY_SCOPE_SYSTEM) != seq) {
-                __builtin_amdgcn_s_sleep(1);
-            }
-            my_flags[4u] = seq;
-        }
-        __syncthreads();
-        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
-        float4* out4 = reinterpret_cast<float4*>(out_f32);
-        auto add_lo = [](uint32_t a, uint32_t b) -> float {
-            return __uint_as_float((a & 0xffffu) << 16u) + __uint_as_float((b & 0xffffu) << 16u);
-        };
-        auto add_hi = [](uint32_t a, uint32_t b) -> float {
-            return __uint_as_float(a & 0xffff0000u) + __uint_as_float(b & 0xffff0000u);
-        };
-        for (uint32_t i = tid; i < n_u4; i += 256u) {
-            const uint4 own = src4[i];
-            const uint32_t base32 = i * 4u;
-            const uint32_t px = src_peer32[base32 + 0u];
-            const uint32_t py = src_peer32[base32 + 1u];
-            const uint32_t pz = src_peer32[base32 + 2u];
-            const uint32_t pw = src_peer32[base32 + 3u];
-            out4[i * 2u + 0u] = make_float4(add_lo(own.x, px), add_hi(own.x, px),
-                                            add_lo(own.y, py), add_hi(own.y, py));
-            out4[i * 2u + 1u] = make_float4(add_lo(own.z, pz), add_hi(own.z, pz),
-                                            add_lo(own.w, pw), add_hi(own.w, pw));
-        }
+    const uint32_t seq = s.tp_seq + 1u;
+    const uint32_t slot = seq & 1u;
+    const uint32_t n_u4 = rows * 256u;
+    const uint32_t words_per_cta = (n_u4 <= kGrid * 32u) ? 32u : 128u;
+    const uint32_t idx = cta * words_per_cta + tid;
+    if (tid < words_per_cta && idx < n_u4) {
+        uint4* peer_w = nullptr;
+        uint32_t* peer_m = nullptr;
+        uint4* my_w = nullptr;
+        uint32_t* my_m = nullptr;
+        tp_fg_slot_ptrs(args, slot, peer_w, peer_m, my_w, my_m);
+        const uint4* const src4 = reinterpret_cast<const uint4*>(buf);
+        const uint4 own = src4[idx];
+        tp_ll_send(peer_w, peer_m, idx, own);
+        const uint4 peer = tp_ll_recv(my_w, my_m, idx);
+        tp_allreduce_store_f32(reinterpret_cast<float4*>(out_f32), idx, own, peer);
+        tp_wait_stores();
     }
+    lds_barrier();
+    if (tid == 0u) s.tp_seq = seq;
     grid_barrier(args.ctrl, next_epoch, tid);
 }
 
@@ -1189,6 +1247,185 @@ __device__ __forceinline__ void rotate_out_128_bf16(
     lds_barrier();
 }
 
+template <typename SmemT>
+__device__ __forceinline__ void tp_cta0_o_proj_split_to_lds(
+    const Qwen4_35bMegakernelArgs& args,
+    uint32_t splits,
+    uint32_t w_idx,
+    SmemT& s,
+    uint32_t tid) {
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const float* const yps =
+        reinterpret_cast<const float*>(args.scratch + kQwen4_35bScratchOffYprime);
+    const uint16_t* const svh =
+        static_cast<const uint16_t*>(args.weights[w_idx].payload.exl3.svh);
+    bf16_t* const lds_bf = reinterpret_cast<bf16_t*>(s.u.sel.hist);
+#pragma clang loop unroll(disable)
+    for (uint32_t b = 0u; b < 2u; ++b) {
+        const uint32_t nb = warp * 2u + b;
+        const uint32_t c = nb * 128u + lane * 4u;
+        float4 acc{0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t sp = 0u; sp < splits; ++sp) {
+            const float4 p = *reinterpret_cast<const float4*>(yps + sp * kH + c);
+            acc.x += p.x;
+            acc.y += p.y;
+            acc.z += p.z;
+            acc.w += p.w;
+        }
+        exl3_detail::fwht128(acc.x, acc.y, acc.z, acc.w, lane);
+        lds_bf[c + 0u] = to_bf16((acc.x * kInvSqrt128) * f16_bits_to_f32(svh[c + 0u]));
+        lds_bf[c + 1u] = to_bf16((acc.y * kInvSqrt128) * f16_bits_to_f32(svh[c + 1u]));
+        lds_bf[c + 2u] = to_bf16((acc.z * kInvSqrt128) * f16_bits_to_f32(svh[c + 2u]));
+        lds_bf[c + 3u] = to_bf16((acc.w * kInvSqrt128) * f16_bits_to_f32(svh[c + 3u]));
+    }
+    lds_barrier();
+}
+
+template <typename SmemT>
+__device__ __forceinline__ void tp_cta0_exchange_to_lds(
+    const Qwen4_35bMegakernelArgs& args,
+    uint32_t seq,
+    uint32_t slot_ar,
+    uint4 local_u4,
+    SmemT& s,
+    uint32_t tid) {
+    const size_t slot_off = kQwen4_35bFgDecodeOffBytes +
+                            static_cast<size_t>(slot_ar) * kQwen4_35bFgDecodeSlotBytes;
+    uint4* const peer_w = reinterpret_cast<uint4*>(static_cast<uint8_t*>(args.fg_peer_inbox) + slot_off);
+    const uint4* const my_w = reinterpret_cast<const uint4*>(static_cast<uint8_t*>(args.fg_my_inbox) + slot_off);
+    uint64_t* const peer_f64 = reinterpret_cast<uint64_t*>(args.fg_peer_flags);
+    const uint64_t* const my_f64 = reinterpret_cast<const uint64_t*>(args.fg_my_flags);
+    uint32_t* const red_u32 = reinterpret_cast<uint32_t*>(s.red);
+    tp_st128_sys(peer_w + tid, local_u4);
+    uint32_t h = tp_u4_hash(local_u4, tid);
+#pragma unroll
+    for (uint32_t off = 16u; off > 0u; off >>= 1u) h += __shfl_xor(h, off, 32);
+    const uint32_t wave = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    if (lane == 0u) red_u32[wave] = h;
+    tp_wait_stores();
+    lds_barrier();
+    if (tid == 0u) {
+        uint32_t sum = 0u;
+#pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) sum += red_u32[w];
+        const uint32_t chk = sum + seq * 0x9e3779b1u;
+        tp_st64_sys(peer_f64 + slot_ar,
+                    static_cast<uint64_t>(seq) | (static_cast<uint64_t>(chk) << 32u));
+        uint64_t fv = 0ull;
+        for (;;) {
+            fv = tp_ld64_sys(my_f64 + slot_ar);
+            if (static_cast<uint32_t>(fv) == seq) break;
+        }
+        red_u32[8u] = static_cast<uint32_t>(fv >> 32u);
+    }
+    lds_barrier();
+    const uint32_t want_chk = red_u32[8u];
+    uint4 peer_u4;
+    for (;;) {
+        peer_u4 = tp_ld128_sys(my_w + tid);
+        uint32_t rh = tp_u4_hash(peer_u4, tid);
+#pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u) rh += __shfl_xor(rh, off, 32);
+        if (lane == 0u) red_u32[wave] = rh;
+        lds_barrier();
+        if (tid == 0u) {
+            uint32_t rsum = 0u;
+#pragma unroll
+            for (uint32_t w = 0u; w < 8u; ++w) rsum += red_u32[w];
+            red_u32[9u] = (rsum + seq * 0x9e3779b1u == want_chk) ? 1u : 0u;
+        }
+        lds_barrier();
+        if (red_u32[9u] != 0u) break;
+        lds_barrier();
+    }
+    reinterpret_cast<uint4*>(s.u.sel.hist)[tid] = bf16x8_add_u4(local_u4, peer_u4);
+    lds_barrier();
+}
+
+template <typename SmemT>
+__device__ __forceinline__ void tp_cta0_apply_hc_rmsnorm(
+    const Qwen4_35bMegakernelArgs& args,
+    uint32_t h_cur_off,
+    uint32_t h_nxt_off,
+    uint32_t norm_param_idx,
+    bool write_wide,
+    bool do_rmsnorm,
+    SmemT& s,
+    uint32_t tid) {
+    const uint32_t b0 = tid * 4u;
+    const uint32_t b1 = b0 + kThreads * 4u;
+#pragma clang loop unroll(disable)
+    for (uint32_t h = 0u; h < kHc; ++h) {
+        const bf16_t* const sub_lds = reinterpret_cast<const bf16_t*>(s.u.sel.hist);
+        const bf16_t* const h_cur = reinterpret_cast<const bf16_t*>(args.scratch + h_cur_off) + h * kH;
+        bf16_t* const h_nxt = reinterpret_cast<bf16_t*>(args.scratch + h_nxt_off) + h * kH;
+        const float inj_h = bf16_ptr(reinterpret_cast<const bf16_t*>(args.scratch + kQwen4_35bScratchOffInject) + h);
+        const short4_t sub0 = *reinterpret_cast<const short4_t*>(sub_lds + b0);
+        const short4_t sub1 = *reinterpret_cast<const short4_t*>(sub_lds + b1);
+        const short4_t raw0 = *reinterpret_cast<const short4_t*>(h_cur + b0);
+        const short4_t raw1 = *reinterpret_cast<const short4_t*>(h_cur + b1);
+        short4_t n0, n1;
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const bf16_t a0 = to_bf16(bf16_short(raw0[j]) + bf16_short(sub0[j]) * inj_h);
+            const bf16_t a1 = to_bf16(bf16_short(raw1[j]) + bf16_short(sub1[j]) * inj_h);
+            n0[j] = static_cast<short>(a0.data);
+            n1[j] = static_cast<short>(a1.data);
+        }
+        *reinterpret_cast<short4_t*>(h_nxt + b0) = n0;
+        *reinterpret_cast<short4_t*>(h_nxt + b1) = n1;
+        if (write_wide && args.wide_hidden_out != nullptr) {
+            bf16_t* const wo = args.wide_hidden_out + h * kH;
+            *reinterpret_cast<short4_t*>(wo + b0) = n0;
+            *reinterpret_cast<short4_t*>(wo + b1) = n1;
+        }
+        if (do_rmsnorm) {
+            const uint32_t lane = tid & 31u;
+            const uint32_t wave = tid >> 5u;
+            const float x00 = bf16_short(n0[0]);
+            const float x02 = bf16_short(n0[2]);
+            const float x10 = bf16_short(n1[0]);
+            const float x12 = bf16_short(n1[2]);
+            const float x01 = bf16_short(n0[1]);
+            const float x03 = bf16_short(n0[3]);
+            const float x11 = bf16_short(n1[1]);
+            const float x13 = bf16_short(n1[3]);
+            const float sum0 = x00 * x00 + x02 * x02 + x10 * x10 + x12 * x12;
+            const float sum1 = x01 * x01 + x03 * x03 + x11 * x11 + x13 * x13;
+            float wave_sum = sum0 + sum1;
+#pragma unroll
+            for (uint32_t off = 16u; off > 0u; off >>= 1u) wave_sum += __shfl_down(wave_sum, off, 32);
+            if (lane == 0u) s.red[wave] = wave_sum;
+            lds_barrier();
+            if (wave == 0u) {
+                float bsum = (lane < 8u) ? s.red[lane] : 0.0f;
+#pragma unroll
+                for (uint32_t off = 16u; off > 0u; off >>= 1u) bsum += __shfl_down(bsum, off, 32);
+                if (lane == 0u) s.red[0] = rsqrtf(bsum / static_cast<float>(kH) + args.eps);
+            }
+            lds_barrier();
+            const float inv = s.red[0];
+            const bf16_t* const nw =
+                static_cast<const bf16_t*>(args.params[norm_param_idx].device_ptr) + h * kH;
+            const short4_t wv0 = *reinterpret_cast<const short4_t*>(nw + b0);
+            const short4_t wv1 = *reinterpret_cast<const short4_t*>(nw + b1);
+            short4_t ov0, ov1;
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                ov0[j] = static_cast<short>(to_bf16((bf16_short(n0[j]) * inv) * (1.0f + bf16_short(wv0[j]))).data);
+                ov1[j] = static_cast<short>(to_bf16((bf16_short(n1[j]) * inv) * (1.0f + bf16_short(wv1[j]))).data);
+            }
+            bf16_t* const normed =
+                reinterpret_cast<bf16_t*>(args.scratch + kQwen4_35bScratchOffNormed) + h * kH;
+            *reinterpret_cast<short4_t*>(normed + b0) = ov0;
+            *reinterpret_cast<short4_t*>(normed + b1) = ov1;
+            lds_barrier();
+        }
+    }
+}
+
 template <typename SharedT>
 __device__ __forceinline__ float block_reduce_sum_256(float val, SharedT& s, uint32_t tid) {
     s.red[tid] = val;
@@ -1775,35 +2012,36 @@ __device__ __forceinline__ void run_gdn_core(
             lds_barrier();
             const uint16_t* svh = static_cast<const uint16_t*>(args.weights[ld.w_attn1].payload.exl3.svh);
             rotate_out_128_bf16(s.u.exl3.accum, svh + nb * 128u, z + nb * 128u, tid);
-        } else if (fused_gdn_ab && cta >= 64u && cta < 64u + 2u * gdn_val_heads) {
-            const uint32_t idx_ab = cta - 64u;
-            const bool is_a = (idx_ab >= gdn_val_heads);
-            const uint32_t row = is_a ? (idx_ab - gdn_val_heads) : idx_ab;
-            const auto& abw = args.weights[is_a ? ld.w_attn3 : ld.w_attn2];
-            ConstGlobalPtr<bf16_t> wrow = as_global(
-                static_cast<const bf16_t*>(abw.payload.bf16.data) +
-                static_cast<uint64_t>(row) * kH);
-            ConstGlobalPtr<bf16_t> mx = as_global(
-                reinterpret_cast<const bf16_t*>(sc + kQwen4_35bScratchOffMixed));
-            const uint32_t warp = tid >> 5u;
-            const uint32_t lane = tid & 31u;
-            const uint32_t c = warp * 256u + lane * 8u;
-            const short8_t wv = load_nt_s8(wrow + c);
-            const short8_t xv = *reinterpret_cast<ConstGlobalPtr<short8_t>>(mx + c);
-            float acc = 0.0f;
+        }
+    }
+    if (fused_gdn_ab && cta >= 64u && cta < 64u + 2u * gdn_val_heads) {
+        const uint32_t idx_ab = cta - 64u;
+        const bool is_a = (idx_ab >= gdn_val_heads);
+        const uint32_t row = is_a ? (idx_ab - gdn_val_heads) : idx_ab;
+        const auto& abw = args.weights[is_a ? ld.w_attn3 : ld.w_attn2];
+        ConstGlobalPtr<bf16_t> wrow = as_global(
+            static_cast<const bf16_t*>(abw.payload.bf16.data) +
+            static_cast<uint64_t>(row) * kH);
+        ConstGlobalPtr<bf16_t> mx = as_global(
+            reinterpret_cast<const bf16_t*>(sc + kQwen4_35bScratchOffMixed));
+        const uint32_t warp = tid >> 5u;
+        const uint32_t lane = tid & 31u;
+        const uint32_t c = warp * 256u + lane * 8u;
+        const short8_t wv = load_nt_s8(wrow + c);
+        const short8_t xv = *reinterpret_cast<ConstGlobalPtr<short8_t>>(mx + c);
+        float acc = 0.0f;
 #pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) acc += bf16_short(wv[j]) * bf16_short(xv[j]);
+        for (uint32_t j = 0u; j < 8u; ++j) acc += bf16_short(wv[j]) * bf16_short(xv[j]);
 #pragma unroll
-            for (uint32_t off = 16u; off > 0u; off >>= 1u) acc += __shfl_down(acc, off, 32);
-            if (lane == 0u) s.red[warp] = acc;
-            lds_barrier();
-            if (warp == 0u) {
-                float bsum = (lane < 8u) ? s.red[lane] : 0.0f;
+        for (uint32_t off = 16u; off > 0u; off >>= 1u) acc += __shfl_down(acc, off, 32);
+        if (lane == 0u) s.red[warp] = acc;
+        lds_barrier();
+        if (warp == 0u) {
+            float bsum = (lane < 8u) ? s.red[lane] : 0.0f;
 #pragma unroll
-                for (uint32_t off = 16u; off > 0u; off >>= 1u) bsum += __shfl_down(bsum, off, 32);
-                if (lane == 0u) {
-                    (is_a ? a_buf : b_buf)[row] = to_bf16(bsum);
-                }
+            for (uint32_t off = 16u; off > 0u; off >>= 1u) bsum += __shfl_down(bsum, off, 32);
+            if (lane == 0u) {
+                (is_a ? a_buf : b_buf)[row] = to_bf16(bsum);
             }
         }
     }
@@ -5771,22 +6009,24 @@ __device__ __forceinline__ void run_moe_router_and_shared_p1_fused(
         const uint32_t task_nb = uu & 3u;
         const uint32_t kc0 = sp * 2u;
         const auto& sw = args.weights[is_up ? ld.w_shared_up_proj : ld.w_shared_gate_proj];
-        if (warp < 2u) {
-            const uint32_t kc = kc0 + warp;
-            const uint16_t* suh = static_cast<const uint16_t*>(sw.payload.exl3.suh);
-            quantize_128_chunk_suh(
-                post_norm, nullptr, suh, kc, lane, true,
-                s.u.exl3.shared_q_codes + kc * 32u, s.u.exl3.shared_q_scales + kc);
+        if (task_nb < (sw.rows >> 7u)) {
+            if (warp < 2u) {
+                const uint32_t kc = kc0 + warp;
+                const uint16_t* suh = static_cast<const uint16_t*>(sw.payload.exl3.suh);
+                quantize_128_chunk_suh(
+                    post_norm, nullptr, suh, kc, lane, true,
+                    s.u.exl3.shared_q_codes + kc * 32u, s.u.exl3.shared_q_scales + kc);
+            }
+            lds_barrier();
+            const uint32_t* tbase = nullptr;
+            uint32_t rate_x2 = 0u, local_nt = 0u;
+            resolve_exl3_expert_block(sw, 0u, task_nb, tbase, rate_x2, local_nt);
+            gemm_exl3_prequant_f32(
+                true, tbase, rate_x2, local_nt,
+                s.u.exl3.shared_q_codes, s.u.exl3.shared_q_scales,
+                sw.rows, sw.cols, kc0, kc0 + 2u,
+                shared_yprime + (is_up ? 4096u : 0u) + sp * 512u + task_nb * 128u, tid);
         }
-        lds_barrier();
-        const uint32_t* tbase = nullptr;
-        uint32_t rate_x2 = 0u, local_nt = 0u;
-        resolve_exl3_expert_block(sw, 0u, task_nb, tbase, rate_x2, local_nt);
-        gemm_exl3_prequant_f32(
-            true, tbase, rate_x2, local_nt,
-            s.u.exl3.shared_q_codes, s.u.exl3.shared_q_scales,
-            sw.rows, sw.cols, kc0, kc0 + 2u,
-            shared_yprime + (is_up ? 4096u : 0u) + sp * 512u + task_nb * 128u, tid);
     }
     grid_barrier_reset_queues(ctrl, next_epoch, tid);
 }
@@ -5817,9 +6057,10 @@ __device__ __forceinline__ void run_moe_top8_select_local(
             best = fmaxf(best, __shfl_xor(best, off, 32));
         }
         if (cta == 0u && non_finite != 0u && lane == 0u && args.error_word != nullptr) {
-            atomicCAS(args.error_word,
-                      static_cast<uint32_t>(::shelf::runtime::ProgramStatus::COMPLETE),
-                      static_cast<uint32_t>(::shelf::runtime::ProgramStatus::NUMERIC_ERROR));
+            uint32_t err_ok = static_cast<uint32_t>(::shelf::runtime::ProgramStatus::COMPLETE);
+            uint32_t err_num = static_cast<uint32_t>(::shelf::runtime::ProgramStatus::NUMERIC_ERROR);
+            asm("" : "+v"(err_ok), "+v"(err_num));
+            atomicCAS(args.error_word, err_ok, err_num);
         }
         if (!isfinite(best)) best = 0.0f;
         float sum = 0.0f;
@@ -5923,9 +6164,10 @@ __device__ __forceinline__ void run_moe_top8_select(
             best = fmaxf(best, __shfl_xor(best, off, 32));
         }
         if (non_finite != 0u && lane == 0u && args.error_word != nullptr) {
-            atomicCAS(args.error_word,
-                      static_cast<uint32_t>(::shelf::runtime::ProgramStatus::COMPLETE),
-                      static_cast<uint32_t>(::shelf::runtime::ProgramStatus::NUMERIC_ERROR));
+            uint32_t err_ok = static_cast<uint32_t>(::shelf::runtime::ProgramStatus::COMPLETE);
+            uint32_t err_num = static_cast<uint32_t>(::shelf::runtime::ProgramStatus::NUMERIC_ERROR);
+            asm("" : "+v"(err_ok), "+v"(err_num));
+            atomicCAS(args.error_word, err_ok, err_num);
         }
         if (!isfinite(best)) best = 0.0f;
         float sum = 0.0f;

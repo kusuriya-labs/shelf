@@ -161,6 +161,17 @@ inline constexpr uint32_t kQwen4_35bVerifyTileM = 16u;
 inline constexpr uint32_t kQwen4_35bVerifyQsaTileM = 8u;
 inline constexpr uint32_t kQwen4_35bVerifyMaxM = 64u;
 inline constexpr uint32_t kQwen4_35bVerifyInjectScaleOff = kQwen4_35bVerifyMaxM * 64u;
+inline constexpr uint32_t kQwen4_35bFgSlotWords16 = kQwen4_35bVerifyMaxM * 256u;
+inline constexpr size_t kQwen4_35bFgSlotPayloadBytes =
+    static_cast<size_t>(kQwen4_35bFgSlotWords16) * 16u;
+inline constexpr size_t kQwen4_35bFgSlotMaskBytes =
+    static_cast<size_t>(kQwen4_35bFgSlotWords16) * sizeof(uint32_t);
+inline constexpr size_t kQwen4_35bFgSlotBytes =
+    kQwen4_35bFgSlotPayloadBytes + kQwen4_35bFgSlotMaskBytes;
+inline constexpr size_t kQwen4_35bFgDecodeOffBytes = 2u * kQwen4_35bFgSlotBytes;
+inline constexpr size_t kQwen4_35bFgDecodeSlotBytes = 256u * 16u;
+inline constexpr size_t kQwen4_35bFgInboxBytes =
+    kQwen4_35bFgDecodeOffBytes + 2u * kQwen4_35bFgDecodeSlotBytes;
 
 struct alignas(64) Qwen4_35bVerifyCtrl {
     float qsa_rope_cos[kQwen4_35bVerifyMaxM][32];

@@ -787,7 +787,7 @@ batched step（serve）の verify は live の recurrent state を書き換え�
 省略する）。live slot は base state のままなので、recurrent の snapshot / restore は
 無く、full accept でも `commit_gdn_compact_log` で `K + 1` 行を replay して確定する。
 conv は shift register のため、従来どおり conv snapshot（約 2.8 MiB）から戻す。
-単発の線形検証でも、単一 GPU、鍵ヘッド 16、値ヘッド 32 または 48、ヘッド次元 128 で chunk 検証が有効なら、同じ再帰状態を基点にする。部分受理では受理行の畳み込み履歴を直接復元する。
+単発の線形検証でも、単一 GPU および TP 複数ランク（各ランクのローカル鍵ヘッド `gdn_key_heads` が 16 または 8、値ヘッドが 16・32・48 かつ値ヘッド数が鍵ヘッド数の整数倍、ヘッド次元 128）で chunk 検証が有効なら、`defer_state_store = 1` により同じ再帰状態を基点にし `Verify Megakernel` を直接利用する。部分受理では各ランクのローカル鍵ヘッド数で compact log を再生し、受理行の畳み込み履歴を直接復元する。
 
 ### GDN state history
 

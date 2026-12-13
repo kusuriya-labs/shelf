@@ -1805,6 +1805,9 @@ void qwen4_35b_verify_megakernel_kernel(
         *reinterpret_cast<Qwen4_35bMegakernelArgs*>(s.args_buf) = in_args;
         s.base_epoch = __scoped_atomic_load_n(&in_args.ctrl->flag, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
         s.cta_lds = blockIdx.x;
+        s.tp_seq = (kTpSize > 1u && in_args.fg_my_flags != nullptr)
+            ? tp_ld32_sys(&in_args.fg_my_flags[4u])
+            : 0u;
     }
     lds_barrier();
 
@@ -2079,6 +2082,9 @@ void qwen4_35b_verify_megakernel_kernel(
                     break;
                 }
                 case 9u:
+                    if constexpr (kTpSize == 2u) {
+                        if (cta == 0u && p_tid == 0u) tp_ar_link_wake(args, s.tp_seq);
+                    }
                     if (ld.is_gdn) {
                         run_gdn_core_verify<kTpSize>(args, ld, m_p, s.base_epoch, s, cta, p_tid);
                         w_idx = ld.w_attn4;
@@ -2150,12 +2156,63 @@ void qwen4_35b_verify_megakernel_kernel(
                     gemm_mode = kGemmLinear;
                     break;
                 case 10u: {
-                    float* const ar_f32_10 =
+                    float* ar_f32_10 =
                         reinterpret_cast<float*>(args.scratch + kQwen4_35bVerifyOffYprime);
                     if constexpr (kTpSize > 1u) {
-                        tp_allreduce_bf16_rows_f32(
-                            args, sc_bf16(kQwen4_35bVerifyOffSublayer), ar_f32_10, m_p, s.base_epoch,
-                            s, cta, p_tid);
+                        if (s.fused_o_proj_splits > 1u) {
+                            ar_f32_10 = reinterpret_cast<float*>(
+                                args.scratch + kQwen4_35bVerifyOffQCodes);
+                            const uint32_t seq = s.tp_seq + 1u;
+                            const uint32_t slot_ar = seq & 1u;
+                            const uint32_t nsp = s.fused_o_proj_splits;
+                            const uint16_t* const svh = static_cast<const uint16_t*>(
+                                args.weights[s.fused_o_proj_w].payload.exl3.svh);
+                            const float* const yps_base = reinterpret_cast<const float*>(
+                                args.scratch + kQwen4_35bVerifyOffYprime);
+                            uint4* peer_w = nullptr;
+                            uint32_t* peer_m = nullptr;
+                            uint4* my_w = nullptr;
+                            uint32_t* my_m = nullptr;
+                            tp_fg_slot_ptrs(args, slot_ar, peer_w, peer_m, my_w, my_m);
+                            const uint32_t total_tiles = m_p * 16u;
+                            for (uint32_t tile = cta; tile < total_tiles; tile += kGrid) {
+                                const uint32_t tm = tile >> 4u;
+                                const uint32_t nb = tile & 15u;
+                                if (p_tid < 128u) {
+                                    const float* const yp =
+                                        yps_base + static_cast<size_t>(tm) * 16384u +
+                                        nb * 128u + p_tid;
+                                    float sum = 0.0f;
+                                    for (uint32_t sp = 0u; sp < nsp; ++sp) sum += yp[sp * kH];
+                                    s.u.exl3.accum[p_tid] = sum;
+                                }
+                                lds_barrier();
+                                rotate_out_128_bf16(
+                                    s.u.exl3.accum, svh + nb * 128u,
+                                    reinterpret_cast<bf16_t*>(s.red), p_tid);
+                                if (p_tid < 16u) {
+                                    const uint4 local_u4 =
+                                        reinterpret_cast<const uint4*>(s.red)[p_tid];
+                                    const uint32_t word_idx = tile * 16u + p_tid;
+                                    tp_ll_send(peer_w, peer_m, word_idx, local_u4);
+                                    const uint4 peer_u4 = tp_ll_recv(my_w, my_m, word_idx);
+                                    tp_allreduce_store_f32(
+                                        reinterpret_cast<float4*>(ar_f32_10),
+                                        word_idx, local_u4, peer_u4);
+                                }
+                                lds_barrier();
+                            }
+                            tp_wait_stores();
+                            if (p_tid == 0u) {
+                                s.tp_seq = seq;
+                                s.fused_o_proj_splits = 0u;
+                            }
+                            grid_barrier(args.ctrl, s.base_epoch, p_tid);
+                        } else {
+                            tp_allreduce_bf16_rows_f32(
+                                args, sc_bf16(kQwen4_35bVerifyOffSublayer), ar_f32_10, m_p,
+                                s.base_epoch, s, cta, p_tid);
+                        }
                     }
                     for (uint32_t idx = cta; idx < m_p * kHc; idx += kGrid) {
                         const uint32_t m = idx >> 2u;
@@ -2551,6 +2608,9 @@ void qwen4_35b_verify_megakernel_kernel(
                     break;
                 }
                 case 15u: {
+                    if constexpr (kTpSize == 2u) {
+                        if (cta == 0u && p_tid == 0u) tp_ar_link_wake(args, s.tp_seq);
+                    }
                     const uint32_t warp = p_tid >> 5u;
                     const uint32_t lane = p_tid & 31u;
                     if (args.weights[ld.w_down_experts].format != kEncBf16) {
@@ -2597,15 +2657,19 @@ void qwen4_35b_verify_megakernel_kernel(
                         !next_is_final &&
                         (args.layers[li + 1u].has_ple != 0u && args.ple_external != nullptr);
                     const bool has_shared = (ld.w_shared_gate_proj != runtime::kNoWeight);
-                    bf16_t* const sublayer = sc_bf16(kQwen4_35bVerifyOffSublayer);
                     float* const ar_f32_16 =
                         reinterpret_cast<float*>(args.scratch + kQwen4_35bVerifyOffYprime);
                     if constexpr (kTpSize > 1u) {
-                        for (uint32_t idx = cta; idx < m_p * 8u; idx += kGrid) {
-                            const uint32_t m = idx >> 3u;
-                            const uint32_t f = (idx & 7u) * kThreads + p_tid;
-                            const bf16_t* ro_m = routed_out + m * kTopK * kH;
-                            float acc = 0.0f;
+                        const uint32_t seq = s.tp_seq + 1u;
+                        const uint32_t slot_ar = seq & 1u;
+                        const uint32_t n_u4 = m_p * 256u;
+                        const uint32_t words_per_cta = (n_u4 <= kGrid * 32u) ? 32u : 128u;
+                        const uint32_t word_idx = cta * words_per_cta + p_tid;
+                        if (p_tid < words_per_cta && word_idx < n_u4) {
+                            const uint32_t m = word_idx >> 8u;
+                            const uint32_t f = (word_idx & 255u) * 8u;
+                            const bf16_t* const ro_m = routed_out + m * kTopK * kH;
+                            float acc[8]{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
                             for (uint32_t j = 0u; j < kTopK; ++j) {
                                 if constexpr (kEp2) {
@@ -2616,17 +2680,42 @@ void qwen4_35b_verify_megakernel_kernel(
                                         continue;
                                     }
                                 }
-                                acc = __fmaf_rn(args.verify_ctrl->sel_weight[m][j],
-                                                bf16_ptr(ro_m + j * kH + f), acc);
+                                const float ew = args.verify_ctrl->sel_weight[m][j];
+                                const short8_t rv =
+                                    *reinterpret_cast<const short8_t*>(ro_m + j * kH + f);
+#pragma unroll
+                                for (uint32_t k = 0u; k < 8u; ++k)
+                                    acc[k] = __fmaf_rn(ew, bf16_short(rv[k]), acc[k]);
                             }
                             if (has_shared) {
                                 const float sg = 1.0f / (1.0f + __expf(-args.verify_ctrl->shared_logit[m]));
-                                acc = __fmaf_rn(sg, bf16_ptr(shared_out + m * kH + f), acc);
+                                const short8_t sv =
+                                    *reinterpret_cast<const short8_t*>(shared_out + m * kH + f);
+#pragma unroll
+                                for (uint32_t k = 0u; k < 8u; ++k)
+                                    acc[k] = __fmaf_rn(sg, bf16_short(sv[k]), acc[k]);
                             }
-                            sublayer[m * kH + f] = to_bf16(acc);
+                            auto pack2 = [](float a, float b) -> uint32_t {
+                                return static_cast<uint32_t>(to_bf16(a).data) |
+                                       (static_cast<uint32_t>(to_bf16(b).data) << 16u);
+                            };
+                            const uint4 local_u4 = make_uint4(
+                                pack2(acc[0], acc[1]), pack2(acc[2], acc[3]),
+                                pack2(acc[4], acc[5]), pack2(acc[6], acc[7]));
+                            uint4* peer_w = nullptr;
+                            uint32_t* peer_m = nullptr;
+                            uint4* my_w = nullptr;
+                            uint32_t* my_m = nullptr;
+                            tp_fg_slot_ptrs(args, slot_ar, peer_w, peer_m, my_w, my_m);
+                            tp_ll_send(peer_w, peer_m, word_idx, local_u4);
+                            const uint4 peer_u4 = tp_ll_recv(my_w, my_m, word_idx);
+                            tp_allreduce_store_f32(
+                                reinterpret_cast<float4*>(ar_f32_16), word_idx, local_u4, peer_u4);
+                            tp_wait_stores();
                         }
+                        lds_barrier();
+                        if (p_tid == 0u) s.tp_seq = seq;
                         grid_barrier(args.ctrl, s.base_epoch, p_tid);
-                        tp_allreduce_bf16_rows_f32(args, sublayer, ar_f32_16, m_p, s.base_epoch, s, cta, p_tid);
                     }
                     if (!next_has_ple) {
                         for (uint32_t idx = cta; idx < m_p * kHc; idx += kGrid) {
@@ -3310,15 +3399,13 @@ void qwen4_35b_verify_megakernel_kernel(
                     const uint32_t r_out_stride = s.cfg_lin_out_m_stride;
                     bf16_t* r_lin_out = (r_out_off == kExtFinalOut) ? args.final_hidden_out : sc_bf16(r_out_off);
                     bool did_fuse = false;
-                    if constexpr (kTpSize == 1u) {
-                        if (pc == 9u && r_lin_n == kH) {
-                            did_fuse = true;
-                            if (p_tid == 0u) {
-                                s.fused_o_proj_splits = r_lin_ksplits;
-                                s.fused_o_proj_w = r_w_idx;
-                            }
-                            lds_barrier();
+                    if (pc == 9u && r_lin_n == kH) {
+                        did_fuse = true;
+                        if (p_tid == 0u) {
+                            s.fused_o_proj_splits = r_lin_ksplits;
+                            s.fused_o_proj_w = r_w_idx;
                         }
+                        lds_barrier();
                     }
                     if (!did_fuse) {
                         if (cta < r_lin_nblocks) {
@@ -3420,6 +3507,12 @@ void qwen4_35b_verify_megakernel_kernel(
             if (pc == 0u) pc = 2u;
             else if (pc == 5u) pc = 9u;
             else ++pc;
+        }
+    }
+    if constexpr (kTpSize > 1u) {
+        if (blockIdx.x == 0u && tid == 0u && args.fg_my_flags != nullptr) {
+            tp_st32_sys(&args.fg_my_flags[4u], s.tp_seq);
+            tp_wait_stores();
         }
     }
 }

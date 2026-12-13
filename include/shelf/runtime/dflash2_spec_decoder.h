@@ -96,6 +96,7 @@ struct DFlash2GdnRankState {
     GdnStatePool* pool = nullptr;
     hipStream_t stream = nullptr;
     int device = -1;
+    uint32_t gdn_key_heads = 0u;
     Executor* executor = nullptr;
     ::shelf::state::SpecStatePools spec_pools;
     ::shelf::state::SpecStateHistory spec_state;

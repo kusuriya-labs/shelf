@@ -366,6 +366,14 @@ Result<DFlash2SpecWorkspace> create_spec_workspace_impl(
         g.model_state = bindings[r].model_state;
         g.device = bindings[r].device;
         g.executor = bindings[r].executor;
+        if (g.executor != nullptr && g.executor->config.tp != nullptr &&
+            g.executor->config.tp->local_gdn_key_heads != 0u) {
+            g.gdn_key_heads = g.executor->config.tp->local_gdn_key_heads;
+        } else if (g.executor != nullptr && g.executor->config.gdn_key_heads != 0u) {
+            g.gdn_key_heads = g.executor->config.gdn_key_heads;
+        } else {
+            g.gdn_key_heads = target.config.gdn_key_heads;
+        }
         if (g.executor != nullptr) {
             g.spec_pools.qsa = g.executor->qsa_state_pool.get();
             g.spec_pools.ple = g.executor->ple_conv_state_pool.get();
@@ -1667,11 +1675,20 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
         }
     }
 
-    bool chunk_geometry = decoder.gdn_ranks.size() == 1u && decoder.gdn_key_heads == 16u;
-    if (chunk_geometry) {
-        const auto view = decoder.gdn_ranks.front().pool->device_view();
-        chunk_geometry = view.head_k == 128u && view.head_v == 128u &&
-            (view.num_v_heads == 32u || view.num_v_heads == 48u);
+    bool chunk_geometry = !decoder.gdn_ranks.empty();
+    for (const DFlash2GdnRankState& g : decoder.gdn_ranks) {
+        if (g.pool == nullptr || g.compact_delta == nullptr || g.compact_k == nullptr ||
+            g.compact_a == nullptr || g.commit_request == nullptr) {
+            chunk_geometry = false;
+            break;
+        }
+        const auto view = g.pool->device_view();
+        const uint32_t kh = g.gdn_key_heads != 0u ? g.gdn_key_heads : decoder.gdn_key_heads;
+        if (view.head_k != 128u || view.head_v != 128u || view.num_v_heads == 0u ||
+            kh == 0u || (view.num_v_heads % kh) != 0u) {
+            chunk_geometry = false;
+            break;
+        }
     }
     const bool tree_chunk = chunk_geometry && decoder.config.tree && verify_rows <= 32u &&
         gdn_verify_chunk_enabled() &&
@@ -1987,9 +2004,11 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                         g.compact_delta, g.compact_k, g.compact_a,
                         g.compact_delta_layer_stride, g.compact_k_layer_stride,
                         g.compact_a_layer_stride);
+                    const uint32_t rank_kh =
+                        g.gdn_key_heads != 0u ? g.gdn_key_heads : decoder.gdn_key_heads;
                     st = commit_gdn_compact_log(*g.pool, decoder.sequence->slot, compact,
                         g.commit_request, static_cast<uint32_t>(replay_rows.size()),
-                        decoder.gdn_key_heads, g.stream, g.tree_selected, verify_rows, true);
+                        rank_kh, g.stream, g.tree_selected, verify_rows, true);
                     if (!st.ok()) return st;
                 }
             } else if (restore_needed && !tree_compact) {
@@ -2030,9 +2049,11 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                         g.compact_delta, g.compact_k, g.compact_a,
                         g.compact_delta_layer_stride, g.compact_k_layer_stride,
                         g.compact_a_layer_stride);
+                    const uint32_t rank_kh =
+                        g.gdn_key_heads != 0u ? g.gdn_key_heads : decoder.gdn_key_heads;
                     st = commit_gdn_compact_log(*g.pool, decoder.sequence->slot, compact,
                         g.commit_request, static_cast<uint32_t>(replay_rows.size()),
-                        decoder.gdn_key_heads, g.stream, g.tree_selected, verify_rows, true);
+                        rank_kh, g.stream, g.tree_selected, verify_rows, true);
                     if (!st.ok()) return st;
                 }
             }
@@ -2142,9 +2163,11 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                 GdnCompactLogDeviceView compact = make_gdn_compact_view(
                     g.compact_delta, g.compact_k, g.compact_a, g.compact_delta_layer_stride,
                     g.compact_k_layer_stride, g.compact_a_layer_stride);
+                const uint32_t rank_kh =
+                    g.gdn_key_heads != 0u ? g.gdn_key_heads : decoder.gdn_key_heads;
                 Status st = commit_gdn_compact_log(
                     *g.pool, decoder.sequence->slot, compact, g.commit_request,
-                    commit.replay_rows, decoder.gdn_key_heads, g.stream, nullptr, 0u, true);
+                    commit.replay_rows, rank_kh, g.stream, nullptr, 0u, true);
                 if (!st.ok()) return st;
             }
         }
@@ -3123,8 +3146,10 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                     for (std::size_t j = 0u; j < chunk_len; ++j) {
                         commits.entries[j] = all_commits[off + j];
                     }
+                    const uint32_t rank_kh =
+                        rank.gdn_key_heads != 0u ? rank.gdn_key_heads : leader.gdn_key_heads;
                     Status st = commit_gdn_compact_log_batch(
-                        *rank.pool, compact, commits, leader.gdn_key_heads, rank.stream, true);
+                        *rank.pool, compact, commits, rank_kh, rank.stream, true);
                     if (!st.ok()) return st;
                 }
             }
@@ -3248,9 +3273,11 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                     const uint32_t boundary = end - end % plan.slot.page_tokens;
                     if (plan.position < boundary && boundary < end) {
                         const uint32_t prefix = boundary - plan.position;
+                        const uint32_t rank_kh =
+                            state.gdn_key_heads != 0u ? state.gdn_key_heads : decoder.gdn_key_heads;
                         st = commit_gdn_compact_log(
                             *state.pool, decoder.sequence->slot, compact, state.commit_request,
-                            prefix, decoder.gdn_key_heads, state.stream, replay,
+                            prefix, rank_kh, state.stream, replay,
                             prepared.tree_mode ? prepared.total_rows : 0u, true);
                         if (!st.ok()) return st;
                         const auto history_row = [&](uint32_t index) {
@@ -3274,9 +3301,11 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                         rows -= prefix;
                     }
                 }
+                const uint32_t rank_kh =
+                    state.gdn_key_heads != 0u ? state.gdn_key_heads : decoder.gdn_key_heads;
                 st = commit_gdn_compact_log(
                     *state.pool, decoder.sequence->slot, compact, state.commit_request,
-                    rows, decoder.gdn_key_heads, state.stream, replay,
+                    rows, rank_kh, state.stream, replay,
                     prepared.tree_mode ? prepared.total_rows : 0u, true);
                 if (!st.ok()) return st;
             }

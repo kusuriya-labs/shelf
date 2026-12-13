@@ -85,13 +85,25 @@ __global__ void tp_argmax_finish_pack(const TpArgmaxPair* partials, TpArgmaxPair
 
 __global__ void tp_argmax_reduce_kernel(const TpArgmaxPair* pairs, uint32_t pair_stride,
                                         uint32_t ranks, uint32_t rows, int32_t* out_ids) {
+#if !defined(__gfx1200__) && !defined(__gfx1201__) && !defined(__gfx12__)
     __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#endif
     const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= rows) return;
     float best = -3.4e38f;
     int best_id = INT_MAX;
     for (uint32_t r = 0u; r < ranks; ++r) {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+        const uint64_t raw = __hip_atomic_load(
+            reinterpret_cast<const uint64_t*>(pairs + static_cast<uint64_t>(r) * pair_stride + row),
+            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        static_assert(sizeof(TpArgmaxPair) == sizeof(uint64_t));
+        const TpArgmaxPair pair{
+            __uint_as_float(static_cast<uint32_t>(raw & 0xFFFFFFFFull)),
+            static_cast<int>(static_cast<uint32_t>(raw >> 32u))};
+#else
         const TpArgmaxPair pair = pairs[static_cast<uint64_t>(r) * pair_stride + row];
+#endif
         if (pair.id >= 0 && (pair.value > best || (pair.value == best && pair.id < best_id))) {
             best = pair.value;
             best_id = pair.id;

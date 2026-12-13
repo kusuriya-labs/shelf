@@ -235,7 +235,7 @@ MTP 層は target とは独立した KV pool を持つ。
   physical page を release も truncate もせず `position` だけを戻す。ring を使わない
   ときは必要な page 数を残して余剰 page を release する。
 - sequence の release は block table の alias を dedupe し、ring page を 1 回ずつ返す。
-- `mtp_split` では rank ごとに local KV head 数の MTP pool と sequence を持つ。
+- `mtp_split` では rank ごとに local KV head 数の MTP pool と sequence を持つ（`tp_rank_model.cpp` の `load_mtp_layers` 有効時、`TP > 1` および `EP > 1` のいずれでも既定で有効）。
   leader の `MtpDrafter` は peer の executor と sequence を保持し、既定の非同期マルチランク経路
   （`SHELF_MTP_MULTI_RANK_ASYNC=1`、既定有効。`0` で従来の同期フォールバックへ切替可能）では、
   常駐ワーカーが各 rank のストリームへ最大 4 段を連続投入する。K=2・3 では最終段で各ストリームの完了を待ち、全段の実行状態を検査する。
