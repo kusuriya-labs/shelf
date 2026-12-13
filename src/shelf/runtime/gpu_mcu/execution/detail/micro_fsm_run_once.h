@@ -572,6 +572,36 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             ctx.supervisor = static_cast<uint32_t>(McuSupervisorState::running);
             return kMcuWgpCmdMoeCombineHc4;
         }
+        if ((node.flags & kMcuNodeInWgpMtpAccept) != 0u) {
+            if (runtime_bindings != nullptr && bind_pc < runtime_binding_count &&
+                runtime_bindings[bind_pc].enabled == 0u) {
+                pc = node.next == kMcuNoNext ? pc + 1u : node.next;
+                continue;
+            }
+            if (doorbell_mode == McuDoorbellMode::coalesce) {
+                mcu_flush_doorbell(host_state, log_enabled, queue, pc, last_published_slot,
+                                   pending_doorbell, run_doorbell,
+                                   debug_records, debug_record_count,
+                                   ctx.dispatch_seq);
+            }
+            const McuKernargSourceDesc* src = mcu_kernarg_source(state, pc);
+            if (mb == nullptr || src == nullptr || src->source == 0ull) {
+                mcu_fault(host_state, McuFaultCode::invalid_node, pc,
+                          node.variant_id, 0u);
+                faulted = true;
+                break;
+            }
+            const auto* ptr_arg =
+                reinterpret_cast<const McuPtrArg*>(src->source + src_off);
+            mb->mtp_accept_args =
+                reinterpret_cast<const McuMtpAcceptArgs*>(ptr_arg->ptr);
+            ctx.cached_read = cached_read;
+            ctx.resume_pc = node.next == kMcuNoNext ? pc + 1u : node.next;
+            ctx.resume_rule_idx = 0xFFFFFFFFu;
+            ctx.resume_active = 1u;
+            ctx.supervisor = static_cast<uint32_t>(McuSupervisorState::running);
+            return kMcuWgpCmdMtpAccept;
+        }
         if (runtime_bindings != nullptr && bind_pc < runtime_binding_count) {
             const McuRuntimeNodeBinding binding = runtime_bindings[bind_pc];
             if (binding.enabled == 0u) {
@@ -927,7 +957,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                      cursor < stop_pc && guard < node_count; ++guard) {
                     const McuPlanNode cand = plan[cursor];
                     if ((cand.flags & kMcuNodeEnd) != 0u) break;
-                    if ((cand.flags & (kMcuNodeDynamicMoE | kMcuNodeInWgpRouter | kMcuNodeInWgpCombineHc4 | kMcuNodeWaitChain)) != 0u) break;
+                    if ((cand.flags & (kMcuNodeDynamicMoE | kMcuNodeInWgpRouter | kMcuNodeInWgpCombineHc4 | kMcuNodeInWgpMtpAccept | kMcuNodeWaitChain)) != 0u) break;
                     if ((cand.flags & kMcuNodeWait) != 0u) {
                         crossed_wait = true;
                         cursor = cand.next == kMcuNoNext ? cursor + 1u

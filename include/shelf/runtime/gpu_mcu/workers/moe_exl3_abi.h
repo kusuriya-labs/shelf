@@ -93,6 +93,112 @@ inline constexpr const char* kGpuMcuQsaSparseAttnBf16B1Symbol =
     "shelf_gpu_mcu_qsa_sparse_attn_bf16_b1";
 inline constexpr const char* kGpuMcuQsaSparseAttnFp8B1Symbol =
     "shelf_gpu_mcu_qsa_sparse_attn_fp8_b1";
+inline constexpr const char* kGpuMcuQwen4VerifyRotG4G124Symbol =
+    "shelf_gpu_mcu_qwen4_35b_verify_rotg4_g124";
+inline constexpr const char* kGpuMcuQwen4VerifyBf16G124Symbol =
+    "shelf_gpu_mcu_qwen4_35b_verify_bf16_g124";
+inline constexpr const char* kGpuMcuHeadScreenRotatePrepSymbol =
+    "shelf_gpu_mcu_head_screen_rotate_prep";
+inline constexpr const char* kGpuMcuHeadScreenFwdR4Symbol =
+    "shelf_gpu_mcu_head_screen_fwd_r4";
+inline constexpr const char* kGpuMcuHeadScreenPickSymbol =
+    "shelf_gpu_mcu_head_screen_pick";
+inline constexpr const char* kGpuMcuHeadScreenDedupSymbol =
+    "shelf_gpu_mcu_head_screen_dedup";
+inline constexpr const char* kGpuMcuHeadScreenRefineArgmaxSymbol =
+    "shelf_gpu_mcu_head_screen_refine_argmax";
+inline constexpr const char* kGpuMcuMtpRollbackFusedSymbol =
+    "shelf_gpu_mcu_mtp_rollback_fused";
+inline constexpr const char* kGpuMcuMtpCopyHiddenSymbol =
+    "shelf_gpu_mcu_mtp_copy_hidden";
+inline constexpr const char* kGpuMcuGdnCommitCompactLogSymbol =
+    "shelf_gpu_mcu_gdn_commit_compact_log";
+
+struct alignas(16) McuHeadScreenVerifyArgs {
+    const ::shelf::bf16_t* hidden = nullptr;
+    const uint16_t* suh = nullptr;
+    const void* screen_codes = nullptr;
+    const uint16_t* screen_scales = nullptr;
+    const uint16_t* trellis = nullptr;
+    const uint16_t* svh = nullptr;
+    int8_t* x_codes = nullptr;
+    float* x_scales = nullptr;
+    void* scratch = nullptr;
+    float* refine_max_val = nullptr;
+    int32_t* refine_max_id = nullptr;
+    uint32_t rows = 0u;
+    uint32_t vocab = 0u;
+    uint32_t hidden_size = 0u;
+    uint32_t input_stride = 0u;
+    uint32_t code_stride = 0u;
+    uint32_t scale_stride = 0u;
+    uint32_t hot = 32u;
+    uint32_t max_unique = 128u;
+};
+
+struct alignas(16) McuMtpRollbackArgs {
+    ::shelf::bf16_t* gdn_conv_base = nullptr;
+    const ::shelf::bf16_t* gdn_hist_conv_base = nullptr;
+    uint64_t gdn_conv_slot_stride = 0u;
+    uint64_t gdn_hist_row_stride = 0u;
+    uint16_t* qsa_partial_base = nullptr;
+    const uint16_t* qsa_hist_partial = nullptr;
+    uint32_t* qsa_pool_count_base = nullptr;
+    uint32_t* qsa_partial_count_base = nullptr;
+    const uint32_t* qsa_hist_counts = nullptr;
+    uint64_t qsa_partial_slot_stride = 0u;
+    uint64_t qsa_partial_layer_stride = 0u;
+    uint64_t qsa_hist_partial_state_stride = 0u;
+    uint64_t qsa_count_slot_stride = 0u;
+    uint64_t qsa_count_layer_stride = 0u;
+    uint64_t qsa_hist_count_state_stride = 0u;
+    uint32_t qsa_num_states = 0u;
+    uint32_t qsa_partial_elems = 0u;
+    uint32_t slot = 0u;
+    uint32_t gdn_conv_row = 0u;
+    uint32_t qsa_row = 0u;
+    uint32_t reserved0 = 0u;
+};
+
+struct alignas(16) McuMtpCopyHiddenArgs {
+    const uint8_t* src = nullptr;
+    uint8_t* dst = nullptr;
+    uint32_t row_bytes = 0u;
+    uint32_t rows = 0u;
+    uint32_t reserved0 = 0u;
+    uint32_t reserved1 = 0u;
+};
+
+struct alignas(64) McuMtpAcceptOutput {
+    uint32_t accepted_drafts = 0u;
+    uint32_t committed = 0u;
+    uint32_t emitted_count = 0u;
+    uint32_t finished = 0u;
+    int32_t pending_token = -1;
+    uint32_t reserved0 = 0u;
+    int32_t emitted[16]{};
+    int32_t sampled[16]{};
+};
+
+struct alignas(16) McuMtpAcceptArgs {
+    const int32_t* verify_tokens = nullptr;
+    const float* refine_max_val = nullptr;
+    const int32_t* refine_max_id = nullptr;
+    const uint32_t* unique_count = nullptr;
+    McuMtpAcceptOutput* output = nullptr;
+    McuMtpRollbackArgs* rollback_args = nullptr;
+    ::shelf::kernel::GdnRecurrenceArgs* commit_args = nullptr;
+    McuMtpCopyHiddenArgs* copy_hidden_args = nullptr;
+    uint32_t drafts = 0u;
+    uint32_t max_unique = 128u;
+    uint32_t remaining_tokens = 0u;
+    uint32_t stop_token_count = 0u;
+    int32_t stop_tokens[8]{};
+    int32_t stop_after_token = -1;
+    uint32_t rollback_node_pc = 0xFFFFFFFFu;
+    uint32_t reserved0 = 0u;
+    uint32_t reserved1 = 0u;
+};
 
 struct alignas(16) McuExl3B1RotateQuadArgs {
     const ::shelf::bf16_t* input = nullptr;
@@ -343,5 +449,8 @@ GpuMcuWorkerImage gpu_mcu_gdn_recurrence_image();
 GpuMcuWorkerImage gpu_mcu_qsa_key_cache_image();
 GpuMcuWorkerImage gpu_mcu_qsa_select_image();
 GpuMcuWorkerImage gpu_mcu_qsa_sparse_image();
+GpuMcuWorkerImage gpu_mcu_qwen4_verify_image();
+GpuMcuWorkerImage gpu_mcu_head_screen_image();
+GpuMcuWorkerImage gpu_mcu_mtp_batch_ops_image();
 
 }

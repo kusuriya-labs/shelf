@@ -742,4 +742,16 @@ hipError_t launch_gdn_recurrence_f32_decode_vec_commit(
     return hipGetLastError();
 }
 
+#if defined(SHELF_GPU_MCU_HSACO)
+extern "C" __global__ __launch_bounds__(128)
+void shelf_gpu_mcu_gdn_commit_compact_log(const GdnRecurrenceArgs* args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    GdnRecurrenceArgs a = *args;
+    if (a.compact_row_capacity == 0u) a.compact_row_capacity = a.compact_rows;
+    const GdnCommitBatch empty_batch{};
+    gdn_decode_impl::gdn_recurrence_decode_vec_commit_body<32u, 128u>(a, empty_batch);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+#endif
+
 }

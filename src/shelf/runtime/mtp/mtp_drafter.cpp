@@ -4101,6 +4101,94 @@ Result<MtpIterationOutput> mtp_spec_step(
     std::vector<ExecuteBatchOptions> verify_options =
         build_verify_options(drafter, plan.drafts);
     const uint32_t verify_count = plan.drafts + 1u;
+    static const bool mcu_mtp_enabled = [] {
+        const char* env = std::getenv("SHELF_MCU_MTP");
+        return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+    }();
+    const bool try_mcu_verify =
+        mcu_mtp_enabled && drafter.tp_hook == nullptr && !drafter.serial_verify &&
+        drafter.sampling.temperature == 0.0f &&
+        drafter.sampling.presence_penalty == 0.0f &&
+        plan.drafts >= 1u && plan.drafts <= 3u &&
+        target.head_screen_source != nullptr && !mtp_top2_enabled() &&
+        drafter.hidden_cache.ndim() != 0 &&
+        drafter.hidden_cache.dim(0) >= verify_count &&
+        plan.position == target_sequence.position;
+
+    if (try_mcu_verify) {
+        ::shelf::execution::McuMtpVerifyTail mcu_tail{};
+        mcu_tail.host_verify_tokens = verify_tokens.data();
+        mcu_tail.drafts = plan.drafts;
+        mcu_tail.remaining_tokens = remaining_tokens;
+        mcu_tail.stop_after_token = stop_after_token;
+        mcu_tail.stop_token_count = 0u;
+        for (const int32_t id : target.config.stop_tokens) {
+            if (id >= 0 && mcu_tail.stop_token_count < 8u) {
+                mcu_tail.stop_tokens[mcu_tail.stop_token_count++] = id;
+            }
+        }
+        mcu_tail.slot = target_sequence.slot;
+        mcu_tail.gdn_key_heads =
+            !rank_states.empty() ? rank_states[0].gdn_key_heads : 16u;
+        mcu_tail.hidden_cache_dst = drafter.hidden_cache.data<void>();
+        mcu_tail.hidden_cache_row_bytes =
+            static_cast<uint32_t>(drafter.hidden_width * sizeof(bf16_t));
+        mcu_tail.request_handle = target_sequence.request_handle();
+        verify_options[0].mcu_mtp_tail = &mcu_tail;
+
+        std::vector<ScheduledRequest> requests;
+        ScheduledBatch batch = ::shelf::runtime::detail::make_single_request_batch(
+            target_sequence, requests, verify_tokens.data(), verify_count, plan.position,
+            verify_count, true, true, ::shelf::runtime::ExecutionClass::SPEC_VERIFY,
+            true, &drafter.sampling, drafter.sample_index);
+        batch.sampled_ids_only = true;
+        auto pending = submit_batch(target, batch, stream, verify_options[0]);
+        if (!pending.ok()) return pending.status();
+        auto completed = complete_batch(target, std::move(pending.value()), stream);
+        if (!completed.ok()) return completed.status();
+        drafter.sample_index += static_cast<uint64_t>(verify_count);
+
+        if (mcu_tail.executed) {
+            const auto verify_done = std::chrono::steady_clock::now();
+            MtpIterationOutput output{};
+            output.finished = mcu_tail.finished;
+            output.num_accepted = mcu_tail.accepted_drafts;
+            output.emitted_count = mcu_tail.emitted_count;
+            output.pending_token = mcu_tail.pending_token;
+            for (uint32_t i = 0u; i < output.emitted_count && i < 16u; ++i) {
+                output.emitted[i] = mcu_tail.emitted[i];
+            }
+            const uint32_t page_tokens = target_sequence.kv_pool()->page_tokens();
+            if (mcu_tail.accepted_drafts < plan.drafts) {
+                target_sequence.position = plan.position + mcu_tail.committed;
+                drafter.timing.partial_accepts += 1u;
+                drafter.timing.gdn_restores += 1u;
+            } else {
+                drafter.timing.full_accepts += 1u;
+            }
+            Status rollback = spec_trim_kv_to_position(target_sequence, page_tokens, stream);
+            if (!rollback.ok()) return rollback;
+            drafter.last_tokens.assign(verify_tokens.begin(),
+                                       verify_tokens.begin() + mcu_tail.committed);
+            drafter.last_position = plan.position;
+            drafter.last_hidden_offset = 0u;
+
+            drafter.timing.rounds += 1u;
+            drafter.timing.accepted_drafts += output.num_accepted;
+            drafter.timing.generated_tokens += output.emitted_count;
+            drafter.timing.verify_rows += verify_count;
+            const auto finished_at = std::chrono::steady_clock::now();
+            drafter.timing.draft_ms +=
+                std::chrono::duration<double, std::milli>(draft_done - started).count();
+            drafter.timing.verify_ms +=
+                std::chrono::duration<double, std::milli>(verify_done - draft_done).count();
+            drafter.timing.round_ms +=
+                std::chrono::duration<double, std::milli>(finished_at - started).count();
+            return output;
+        }
+        verify_options[0].mcu_mtp_tail = nullptr;
+    }
+
     std::vector<int32_t> sampled_buf;
     const int32_t* sampled_ptr = nullptr;
     if (drafter.tp_hook == nullptr && target.host_sampled_staging != nullptr &&

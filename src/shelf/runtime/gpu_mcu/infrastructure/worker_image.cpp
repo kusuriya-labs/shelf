@@ -13,6 +13,9 @@
 #include <shelf_gpu_mcu_qsa_key_cache_hsaco.inc>
 #include <shelf_gpu_mcu_qsa_select_hsaco.inc>
 #include <shelf_gpu_mcu_qsa_sparse_hsaco.inc>
+#include <shelf_gpu_mcu_qwen4_verify_hsaco.inc>
+#include <shelf_gpu_mcu_head_screen_hsaco.inc>
+#include <shelf_gpu_mcu_mtp_batch_ops_hsaco.inc>
 
 namespace shelf::runtime::gpu_mcu {
 
@@ -97,6 +100,27 @@ GpuMcuWorkerImage gpu_mcu_qsa_sparse_image() {
     return GpuMcuWorkerImage{
         reinterpret_cast<const unsigned char*>(shelf_gpu_mcu_qsa_sparse_hsaco),
         shelf_gpu_mcu_qsa_sparse_hsaco_len,
+    };
+}
+
+GpuMcuWorkerImage gpu_mcu_qwen4_verify_image() {
+    return GpuMcuWorkerImage{
+        reinterpret_cast<const unsigned char*>(shelf_gpu_mcu_qwen4_verify_hsaco),
+        shelf_gpu_mcu_qwen4_verify_hsaco_len,
+    };
+}
+
+GpuMcuWorkerImage gpu_mcu_head_screen_image() {
+    return GpuMcuWorkerImage{
+        reinterpret_cast<const unsigned char*>(shelf_gpu_mcu_head_screen_hsaco),
+        shelf_gpu_mcu_head_screen_hsaco_len,
+    };
+}
+
+GpuMcuWorkerImage gpu_mcu_mtp_batch_ops_image() {
+    return GpuMcuWorkerImage{
+        reinterpret_cast<const unsigned char*>(shelf_gpu_mcu_mtp_batch_ops_hsaco),
+        shelf_gpu_mcu_mtp_batch_ops_hsaco_len,
     };
 }
 

@@ -381,6 +381,7 @@ Status build_host_execution_context(
     ctx.num_verify_requests = num_verify_requests;
     ctx.num_prefill_requests = num_prefill_requests;
     ctx.layer_override_count = 0;
+    ctx.mcu_mtp_tail = options.mcu_mtp_tail;
     for (std::size_t oi = 0;
          oi < executor.layer_override_value_ids.size() &&
          oi < sizeof(ctx.layer_override_storage) / sizeof(ctx.layer_override_storage[0]);
@@ -1547,7 +1548,8 @@ Result<PendingBatch> submit_co_batch(
     const bool dflash_target =
         executor.config.default_verify_graph_cache &&
         executor.config.target_hidden_tap_count != 0u;
-    const bool use_verify_slot_cache = dflash_target || options.use_verify_graph;
+    const bool use_verify_slot_cache =
+        (options.mcu_mtp_tail == nullptr) && (dflash_target || options.use_verify_graph);
     const bool verify_graph_enabled = verify_graph_env == nullptr
         ? use_verify_slot_cache
         : verify_graph_env[0] != '\0' && verify_graph_env[0] != '0';

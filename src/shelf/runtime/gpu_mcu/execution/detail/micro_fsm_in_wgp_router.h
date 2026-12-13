@@ -2,9 +2,11 @@ struct alignas(64) McuWgpMailbox {
     uint32_t cmd;
     uint32_t out_active_groups;
     uint32_t out_max_rows;
-    uint32_t reserved0;
+    uint32_t runtime_binding_count;
     const McuMoeDecodePlanArgs* router_args;
     const ::shelf::kernel::MoeCombineHyperApplyArgs* combine_args;
+    const McuMtpAcceptArgs* mtp_accept_args;
+    McuRuntimeNodeBinding* runtime_bindings;
 };
 
 __device__ __noinline__ void mcu_in_wgp_moe_decode_plan(McuWgpMailbox* mb) {
@@ -401,4 +403,133 @@ __device__ __noinline__ void mcu_in_wgp_moe_combine_hc4(McuWgpMailbox* mb) {
         }
     }
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+}
+
+__device__ __noinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#if defined(__GFX12__)
+    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
+    const McuMtpAcceptArgs* a = mb->mtp_accept_args;
+    if (a == nullptr || a->output == nullptr || a->verify_tokens == nullptr ||
+        a->refine_max_val == nullptr || a->refine_max_id == nullptr) {
+        return;
+    }
+    const uint32_t drafts = a->drafts;
+    const uint32_t rows = drafts + 1u;
+    const uint32_t ucnt =
+        a->unique_count != nullptr ? (*a->unique_count) : a->max_unique;
+    const uint32_t n = ucnt < a->max_unique ? ucnt : a->max_unique;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+
+    __shared__ int32_t s_sampled[16];
+    if (wave < rows && wave < 16u) {
+        const float* vr = a->refine_max_val + static_cast<size_t>(wave) * a->max_unique;
+        const int32_t* ir = a->refine_max_id + static_cast<size_t>(wave) * a->max_unique;
+        float bv = -INFINITY;
+        int32_t bi = INT32_MAX;
+        for (uint32_t i = lane; i < n; i += 32u) {
+            const float v = vr[i];
+            const int32_t id = ir[i];
+            if (v > bv || (v == bv && id < bi)) {
+                bv = v;
+                bi = id;
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor(bv, o, 32);
+            const int32_t oi = __shfl_xor(bi, o, 32);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0u) {
+            s_sampled[wave] = (bi == INT32_MAX) ? 0 : bi;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        auto is_stop = [&](int32_t tok) -> bool {
+            for (uint32_t k = 0u; k < a->stop_token_count && k < 8u; ++k) {
+                if (a->stop_tokens[k] == tok) return true;
+            }
+            return false;
+        };
+        uint32_t accepted = 0u;
+        while (accepted < drafts &&
+               s_sampled[accepted] == a->verify_tokens[accepted + 1u]) {
+            ++accepted;
+        }
+        if (a->stop_after_token >= 0) {
+            for (uint32_t i = 0u; i <= accepted; ++i) {
+                if (s_sampled[i] == a->stop_after_token) {
+                    accepted = i;
+                    break;
+                }
+            }
+        }
+        uint32_t emitted_count = accepted + 1u;
+        bool stopped = false;
+        if (a->remaining_tokens < emitted_count) {
+            emitted_count = a->remaining_tokens;
+            stopped = true;
+        }
+        for (uint32_t i = 0u; i < emitted_count; ++i) {
+            if (is_stop(s_sampled[i])) {
+                emitted_count = i + 1u;
+                stopped = true;
+                break;
+            }
+        }
+        if (emitted_count == 0u) {
+            accepted = 0u;
+            stopped = true;
+        } else {
+            accepted = emitted_count - 1u;
+        }
+        const uint32_t committed = accepted + 1u;
+        const int32_t pending = s_sampled[accepted];
+        if (is_stop(pending)) stopped = true;
+
+        McuMtpAcceptOutput* out = a->output;
+        out->accepted_drafts = accepted;
+        out->committed = committed;
+        out->emitted_count = emitted_count;
+        out->finished = stopped ? 1u : 0u;
+        out->pending_token = pending;
+        for (uint32_t i = 0u; i < emitted_count && i < 16u; ++i) {
+            out->emitted[i] = s_sampled[i];
+        }
+        for (uint32_t i = 0u; i < rows && i < 16u; ++i) {
+            out->sampled[i] = s_sampled[i];
+        }
+
+        if (a->rollback_args != nullptr) {
+            a->rollback_args->gdn_conv_row = accepted;
+            a->rollback_args->qsa_row = accepted + 1u;
+        }
+        if (a->commit_args != nullptr) {
+            a->commit_args->compact_rows = committed;
+            a->commit_args->actual_rows = committed;
+        }
+        if (a->copy_hidden_args != nullptr) {
+            a->copy_hidden_args->rows = committed;
+        }
+        if (mb->runtime_bindings != nullptr &&
+            a->rollback_node_pc < mb->runtime_binding_count) {
+            mb->runtime_bindings[a->rollback_node_pc].enabled =
+                (accepted < drafts) ? 1u : 0u;
+        }
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+    }
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#if defined(__GFX12__)
+    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
 }

@@ -188,6 +188,29 @@ struct TpSegmentGraphCache {
     bool capture_allowed = false;
 };
 
+struct McuMtpVerifyTail {
+    const int32_t* host_verify_tokens = nullptr;
+    uint32_t drafts = 0u;
+    uint32_t remaining_tokens = 0u;
+    int32_t stop_after_token = -1;
+    uint32_t stop_token_count = 0u;
+    int32_t stop_tokens[8]{};
+    uint32_t slot = 0u;
+    uint32_t gdn_key_heads = 16u;
+    void* hidden_cache_dst = nullptr;
+    uint32_t hidden_cache_row_bytes = 0u;
+    ::shelf::runtime::RequestHandle request_handle{};
+
+    bool executed = false;
+    uint32_t accepted_drafts = 0u;
+    uint32_t committed = 0u;
+    uint32_t emitted_count = 0u;
+    bool finished = false;
+    int32_t pending_token = -1;
+    int32_t emitted[16]{};
+    int32_t sampled[16]{};
+};
+
 struct HostExecutionContext {
     MoeAuxStream* moe_aux = nullptr;
     CpuMoe* cpu_moe = nullptr;
@@ -319,6 +342,7 @@ struct HostExecutionContext {
     const LayerInputOverride* layer_overrides = nullptr;
     uint32_t layer_override_count = 0;
     LayerInputOverride layer_override_storage[8] = {};
+    McuMtpVerifyTail* mcu_mtp_tail = nullptr;
     std::uint8_t layer_override_injected[8] = {};
     uint32_t* loop_think_state = nullptr;
     uint32_t* loop_think_mask = nullptr;

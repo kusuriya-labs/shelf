@@ -1,4 +1,8 @@
 #include <shelf/kernels/fused/mtp_batch_ops.h>
+#if defined(SHELF_GPU_MCU_HSACO)
+#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -294,5 +298,83 @@ Status launch_mtp_sharded_argmax_handoff(
     }
     return Status::make_ok();
 }
+
+#if defined(SHELF_GPU_MCU_HSACO)
+extern "C" __global__ __launch_bounds__(256)
+void shelf_gpu_mcu_mtp_rollback_fused(
+    const ::shelf::runtime::gpu_mcu::McuMtpRollbackArgs* a) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    const uint32_t bx = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    if (bx < 48u) {
+        if (a->gdn_conv_base != nullptr && a->gdn_hist_conv_base != nullptr &&
+            a->gdn_conv_slot_stride != 0u) {
+            const uint64_t n = a->gdn_conv_slot_stride;
+            auto* dst = reinterpret_cast<uint16_t*>(
+                a->gdn_conv_base + static_cast<uint64_t>(a->slot) * a->gdn_conv_slot_stride);
+            const auto* src = reinterpret_cast<const uint16_t*>(
+                a->gdn_hist_conv_base +
+                static_cast<uint64_t>(a->gdn_conv_row) * a->gdn_hist_row_stride);
+            const uint64_t gtid = static_cast<uint64_t>(bx) * 256u + tid;
+            const uint64_t gstride = 48ull * 256ull;
+            if ((n & 7u) == 0u &&
+                ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u) {
+                const uint64_t n8 = n >> 3u;
+                auto* d4 = reinterpret_cast<uint4*>(dst);
+                const auto* s4 = reinterpret_cast<const uint4*>(src);
+                for (uint64_t i = gtid; i < n8; i += gstride) {
+                    d4[i] = s4[i];
+                }
+            } else {
+                for (uint64_t i = gtid; i < n; i += gstride) {
+                    dst[i] = src[i];
+                }
+            }
+        }
+    } else {
+        const uint32_t state_idx = bx - 48u;
+        if (state_idx < a->qsa_num_states &&
+            a->qsa_partial_base != nullptr && a->qsa_hist_partial != nullptr &&
+            a->qsa_pool_count_base != nullptr && a->qsa_partial_count_base != nullptr &&
+            a->qsa_hist_counts != nullptr) {
+            const uint32_t elems = a->qsa_partial_elems;
+            const uint16_t* src_partial =
+                a->qsa_hist_partial +
+                static_cast<uint64_t>(state_idx) * a->qsa_hist_partial_state_stride +
+                static_cast<uint64_t>(a->qsa_row) * elems;
+            uint16_t* dst_partial =
+                a->qsa_partial_base +
+                static_cast<uint64_t>(a->slot) * a->qsa_partial_slot_stride +
+                static_cast<uint64_t>(state_idx) * a->qsa_partial_layer_stride;
+            copy_u16_vec(dst_partial, src_partial, elems, tid, 256u);
+            if (tid == 0u) {
+                const uint32_t* src_counts =
+                    a->qsa_hist_counts +
+                    static_cast<uint64_t>(state_idx) * a->qsa_hist_count_state_stride +
+                    static_cast<uint64_t>(a->qsa_row) * 2u;
+                const uint64_t count_off =
+                    static_cast<uint64_t>(a->slot) * a->qsa_count_slot_stride +
+                    static_cast<uint64_t>(state_idx) * a->qsa_count_layer_stride;
+                a->qsa_pool_count_base[count_off] = src_counts[0];
+                a->qsa_partial_count_base[count_off] = src_counts[1];
+            }
+        }
+    }
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void shelf_gpu_mcu_mtp_copy_hidden(
+    const ::shelf::runtime::gpu_mcu::McuMtpCopyHiddenArgs* a) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    const uint32_t total_bytes = a->rows * a->row_bytes;
+    if (total_bytes != 0u && a->src != nullptr && a->dst != nullptr) {
+        const uint32_t gtid = blockIdx.x * 256u + threadIdx.x;
+        const uint32_t gstride = gridDim.x * 256u;
+        copy_bytes_vec(a->dst, a->src, total_bytes, gtid, gstride);
+    }
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+#endif
 
 }

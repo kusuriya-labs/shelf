@@ -1,4 +1,5 @@
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
+#include "mcu_mtp_verify.h"
 
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
@@ -2047,6 +2048,14 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         args.qsa_history_partial_state_stride = ctx.spec.qsa_spec_history.partial_state_stride;
         args.qsa_history_count_state_stride = ctx.spec.qsa_spec_history.count_state_stride;
         args.qsa_history_rows = ctx.spec.qsa_spec_history.rows;
+    }
+
+    if (is_verify && group == nullptr && out_tail_begin == nullptr &&
+        ctx.mcu_mtp_tail != nullptr) {
+        auto mcu_res = try_launch_qwen4_35b_mcu_mtp_verify(
+            program, p.tail_begin, args, ctx, stream);
+        if (!mcu_res.ok()) return mcu_res.status();
+        if (mcu_res.value()) return true;
     }
 
     if (group != nullptr) {

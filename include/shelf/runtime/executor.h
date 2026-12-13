@@ -790,6 +790,7 @@ struct ExecuteBatchOptions {
     uint8_t staging_slot = 0u;
     bool require_exact_logits = false;
     PrefixBoundaryCapturePlan prefix_capture{};
+    ::shelf::execution::McuMtpVerifyTail* mcu_mtp_tail = nullptr;
 };
 
 struct QsaSpecReplayRequest {
