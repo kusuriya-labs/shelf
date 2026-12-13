@@ -4,30 +4,47 @@
 
 AMD RDNA4（Radeon AI PRO R9700 / `gfx1201`）向けにゼロから設計した、最小依存・実用重視の軽量 LLM 推論エンジンです。
 
-- **RDNA4 ネイティブ × EXL3-INT8**: トレリス復号結果を直接 INT8 格子へ乗せる独自 `EXL3-INT8`（`mul24`）形式と専用 WMMA / メガカーネルにより、単発生成から 16 並列・長文 Prefill まで高いスループットを維持
-- **省 VRAM・1Mi コンテキスト対応**: 回転量子化 KV キャッシュ（`rotg4:k4v4` / `k5v4`）・Radix Prefix Cache・圧縮 PLE/Engram により、R9700 1 枚（32 GiB）で `Qwen4-35B-A3B` の 1Mi コンテキストと多並列サービングを両立
-- **高速な投機デコード統合**: MTP / DFlash2 / DFly2 と Online N-gram ハイブリッド投機を連続バッチング・HIP Graph 上で統合し、コーディングやエージェント用途の実効速度を大幅に向上
-- **1〜4 GPU スケーリング＆完結した構成**: TP / EP / PP によるマルチ GPU 実行、ツール呼び出し・構造化出力対応の OpenAI 互換サーバー（`shelf-server`）、専用量子化器（`tools/quantize/`）まで最小依存の単一リポジトリで提供
+- **RDNA4 向けの推論** — 独自の `EXL3-INT8`（`mul24`）形式でトレリスから INT8 格子へ直接復号します。専用の WMMA カーネルと永続メガカーネルで、単一要求の生成から 16 並列の処理、長文のプリフィルまで対応します。
+- **長文と KV キャッシュ** — PLE テーブルは `Ngram4` / `Ngram5` / `Ngram6` / `Ngram8` で圧縮できます。RotG4 KV（`rotg4:k4v4` / `rotg4:k5v4`）の古いページは、単一 GPU や TP / EP 構成でホスト RAM に退避できます（`--kv-vram-tokens`）。2Mi トークンの利用には、対応するモデルのコンテキスト上限または YaRN の設定と、十分なメモリが必要です。
+- **プレフィックスの再利用** — Radix Prefix Cache に加え、単一 GPU・単一レプリカでは、オプションの `kv-tier` で VRAM、ホスト RAM、NVMe の 3 階層に保存できます（`--prefix-cache 1`、`--kv-tier-dir`）。
+- **投機デコード** — 対応する Qwen では MTP や DFlash2 と Online N-gram を併用できます。単一 GPU の MTP では既定で有効です。DFlash2 では `--ngram` を指定します。Hy4-flash では DFly2 を使います。
+- **マルチ GPU と配信** — TP / EP / PP と、複数レプリカによるデータ並列（`--data-parallel`）に対応します。`shelf-server` は Chat Completions、ステートレスな Responses API（`POST /v1/responses`）、ツール呼び出し、構造化出力を提供します。量子化ツールは `tools/quantize/` にあります。
 
-## ベンチマーク・起動例（Qwen4-35B-A3B / R9700）
+## ベンチマーク・起動例（R9700 / ROCm 10.2）
 
-**再現手順を含む詳細なベンチマークサイトはこちら！**: [日本語](https://jyohukuchan.github.io/r9700-local-llm-bench/) | [English](https://jyohukuchan.github.io/r9700-local-llm-bench-en/)
+**ベンチマークの詳細と再現手順** — [日本語](https://jyohukuchan.github.io/r9700-local-llm-bench/) | [English](https://jyohukuchan.github.io/r9700-local-llm-bench-en/)
 
-### R9700 × 1
+### R9700 × 1 エンジン比較（`Qwen4-35B-A3B`）
+
+[2026-12-11（UTC）のエンジン比較](https://jyohukuchan.github.io/r9700-local-llm-bench/data/engine_compare/r9700-qwen4-35b-a3b.json)では、コード生成に `pp2048 → tg1024`（思考は最大 512 トークン）を使用しました。`shelf 71c3d088b` は EXL3-INT8 4 bpw、BF16 / INT8 混合の HyperConnection、PLE-Ngram4、`rotg4:k4v4`、MTP K=2 の構成です。KLD は公式 BF16 モデルを基準とした平均値で、評価位置数は YASAKANI が 5,351、ほかは 20,841 です。
+
+両表とも速度の単位は tok/s です。`c` は同時要求数で、c=4 と c=16 は合計値の後にユーザーごとの値を括弧内に示します。ユーザーあたり 10 tok/s を下回った時点の実測値も掲載し、測定値のない欄を「—」としています。
 
 | エンジン | Decode c=1 (tok/s) | Decode c=4 合計 (tok/s/user) | Decode c=16 合計 (tok/s/user) | Prefill 16Ki (tok/s) | KLD |
 |---|---:|---:|---:|---:|---:|
-| **shelf** | **185.4** | **399.0** (99.7) | **583.7** (36.5) | **8,709** | 0.0272 |
-| llama.cpp | 88.3 | 171.0 (42.8) | 203.6 (12.7) | 2,663 | 0.0189 |
-| Strata (Balanced) | 100.4 | 38.5 (9.6) | — | 1,833 | 0.0231 |
-| Strata (GSQ-RCO) | 75.8 | 118.5 (29.6) | — | 2,210 | 0.0395 |
+| **shelf** | **188.1** | **392.0** (98.0) | **574.7** (35.9) | **8,552** | 0.0269 |
+| Radiance | 247.8 | 519.3 (129.8) | 754.0 (47.1) | 9,353 | 0.0208 |
+| YASAKANI | 204.0 | — | — | 8,033 | 0.0459 |
+| hipfire | 164.3 | 146.5 (36.6) | — | 3,294 | 0.0371 |
+| llama.cpp | 100.4 | 162.2 (40.5) | 144.3 (9.0) | 2,846 | 0.0187 |
+| Strata (Balanced) | 99.3 | 38.2 (9.6) | — | 1,835 | 0.0231 |
+| Strata (GSQ-RCO) | 78.1 | 114.9 (28.7) | — | 2,168 | 0.0395 |
 
-### R9700 × 2（`shelf`）
+### `shelf` 1× / 2× / 4× R9700 スケーリング実測
 
-| 構成 | Decode c=1 (tok/s) | Decode c=4 合計 (tok/s/user) | Decode c=16 合計 (tok/s/user) | Prefill 16Ki (tok/s) |
-|---|---:|---:|---:|---:|
-| **EP=2 (MTP K=2)** | **209.2** | 490.6 (122.7) | **760.3** (47.5) | **10,202** |
-| **TP=2 (MTP K=2)** | 208.2 | **502.4** (125.6) | 753.4 (47.1) | 9,743 |
+[2026-12-13 の実測値](https://jyohukuchan.github.io/r9700-local-llm-bench/data/snapshots/2026-12-13_87def929.json)は `shelf 87def929`、R9700 32 GiB、EXL3-INT8 4 bpw の構成です。Qwen は `rotg4:k4v4`、Hy4-flash は全表を RAM に読み込んだ FP8 Engram と DSA/SWA BF16 KV を使用しました。
+
+コード生成は `pp2048 → tg1024` で、思考は Qwen が最大 512 トークン、Hy4-flash が上限なしです。c=1 は 2 回の平均、c=4 と c=16 は各 1 回の投機デコードです。16Ki と 128Ki はいずれも思考と投機を無効にした単一要求（AR、`tg128`）で測定しました。
+
+| モデル / 構成 | 投機 c=1（括弧内は AR） | Decode c=4 合計 (tok/s/user) | Decode c=16 合計 (tok/s/user) | Prefill 16Ki (tok/s) | 128Ki AR Decode (tok/s) |
+|---|---:|---:|---:|---:|---:|
+| **Qwen4-35B-A3B** · 1× R9700 (MTP K=2) | **184.1** (130.5) | 362.5 (90.6) | 542.3 (33.9) | 7,847 | 127.2 |
+| **Qwen4-35B-A3B** · 2× R9700 EP=2 (MTP K=2) | **198.5** (143.2) | 473.1 (118.3) | **762.5** (47.7) | **9,688** | 138.6 |
+| **Qwen4-35B-A3B** · 2× R9700 TP=2 (MTP K=2) | 197.9 (145.8) | **480.4** (120.1) | 738.2 (46.1) | 9,091 | **141.2** |
+| **Qwen3.8-Flash-Next** · 4× R9700 TP=4 永続 MK (MTP K=2) | **160.7** (110.3) | **327.1** (81.8) | 483.1 (30.2) | 4,001 | **107.3** |
+| **Qwen3.8-Flash-Next** · 4× R9700 EP=4 + BB-TP=2 (MTP K=2) | 124.9 (77.1) | 310.2 (77.5) | **496.8** (31.1) | **4,653** | 70.4 |
+| **Hy4-Flash** · 4× R9700 TP=4, EP=1 (DFly2) | **73.2** (42.9) | **154.5** (38.6) | 292.9 (18.3) | **3,144** | **37.5** |
+| **Hy4-Flash** · 4× R9700 TP=2, EP=2 (DFly2) | 68.7 (39.7) | 151.2 (37.8) | **299.9** (18.7) | 2,581 | 35.1 |
 
 ### ビルド・起動（Qwen4-35B-A3B）
 
@@ -51,16 +68,28 @@ hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8 --revision ple-ngram4 \
     --local-dir "$MODEL_DIR"
 ```
 
-起動（R9700 × 1・最小起動で `rotg4:k4v4` + `MTP` + `auto` 最大 128K コンテキストを自動選択）
+起動（R9700 × 1・最小起動で推奨既定値を自動適用）
 ```bash
 ./build/shelf-server \
     --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
     --port 8123
 ```
 
-従来の BF16 KV・投機なし・32K の構成に戻すには `--no-mtp --kv-cache-dtype bf16 --max-seq-len 32768` を指定する。コンテキスト長を明示すると、VRAM が不足しても自動縮小しない。
+`shelf-server` は `--model-dir` のみの最小起動で、以下の推奨構成を自動適用します（詳細は [docs/user/server.md](docs/user/server.md#起動)）：
 
-次の例では、1 GPU と 2 GPU（EP=2）で 1Mi トークンを指定する。
+- **KV キャッシュ（`--kv-cache-dtype auto`）** — RotG4 対応の Qwen（`head_dim=256` の Qwen4、Qwen3.8-Flash-Next、Qwen3.8 など）では `rotg4:k4v4` を選び、`--kv-tier-dir` 指定時は `rotg4:k4v4:s0` を使います。Hy4-flash では `octave`、その他のモデルでは `bf16` を選びます。
+- **内蔵 MTP の自動有効化** — チェックポイントに内蔵 MTP 重みがあり、構成が対応していて競合する投機オプションがない場合に有効になります。
+- **コンテキスト長の自動調整（`--max-seq-len auto`）** — モデルの上限と `131072` の小さい方を目標とし（PLaMo 3 は最大 `2048`）、KV 容量が足りない場合は自動で短縮します。`--max-seq-len N` で長さを明示した場合は短縮せず、容量不足で起動に失敗します。
+
+Qwen4 で BF16 KV を使い、MTP を無効にして 32Ki に固定する例です。
+```bash
+./build/shelf-server \
+    --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
+    --kv-cache-dtype bf16 --no-mtp --max-seq-len 32768 \
+    --port 8123
+```
+
+R9700 × 1 / 2（EP=2）での 1Mi コンテキスト起動例（L2 Host KV オフロード `--kv-vram-tokens` やマルチレプリカ Data Parallel `--data-parallel` の詳細は [docs/user/server.md](docs/user/server.md) / [docs/user/multi-gpu.md](docs/user/multi-gpu.md) を参照）:
 ```bash
 # R9700 × 1・1Mi コンテキスト
 ./build/shelf-server \
@@ -76,21 +105,21 @@ hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8 --revision ple-ngram4 \
     --port 8123
 ```
 
-> **Qwen4 の推奨サンプリング・思考制御**: `shelf-server` は Qwen4 系統で `presence_penalty=1.0` を既定適用し（思考有効時は `</think>` 後の回答フェーズで自動的に `post_thinking.presence_penalty=0.0` へ切り替え）、思考中のトークンの反復を抑えます（`--default-presence-penalty` でサーバー既定を変更可能、リクエスト単位の `presence_penalty: 0.0` 指定で無効化可能）。思考長を制限したい場合は、精度劣化を招く短いハード上限（`4096` 未満）ではなく、`presence_penalty` と `soft_close`（`reasoning_budget_tokens >= 4096`、既定 `reasoning_close_mode="soft"`）の組み合わせを推奨します。詳細は [docs/user/server.md](docs/user/server.md) を参照してください。
+> **Qwen4 の推奨サンプリング・思考制御** — `shelf-server` は Qwen4 系統で `presence_penalty=1.0` を既定適用し（思考有効時は `</think>` 後の回答フェーズで自動的に `post_thinking.presence_penalty=0.0` へ切り替え）、思考中のトークンの反復を抑えます（`--default-presence-penalty` でサーバー既定を変更可能、リクエスト単位の `presence_penalty: 0.0` 指定で無効化可能）。思考長を制限したい場合は、精度劣化を招く短いハード上限（`4096` 未満）ではなく、`presence_penalty` と `soft_close`（`reasoning_budget_tokens >= 4096`、既定 `reasoning_close_mode="soft"`）の組み合わせを推奨します。詳細は [docs/user/server.md](docs/user/server.md) を参照してください。
 
 ## ドキュメント
 
-対応機能・設計仕様・性能値の正本は [docs/](docs/README.md) に置いている。開発方針やコーディング規約は [AGENTS.md](AGENTS.md) を参照。
+以下の文書は主に日本語で記載しています。対応機能・設計仕様・性能値の正本は [docs/](docs/README.md) にまとめています。開発方針やコーディング規約は [AGENTS.md](AGENTS.md) を参照してください。
 
 ### 利用者ガイド（[docs/user/](docs/user/README.md)）
 
-- [build.md](docs/user/build.md) — 要件・ビルド手順・CMake オプション・ROCm トラブルシュート
-- [quantize.md](docs/user/quantize.md) — EXL3-INT8（mul24）・Ngram4 / Ngram5 の変換・検証・品質確認
-- [compute.md](docs/user/compute.md) — `shelf-compute`（単発推論・`--serve-stdio`・DFlash2 / MTP / Prefix Cache）
-- [server.md](docs/user/server.md) — `shelf-server` の Chat Completions・Responses API（`/v1/responses`）、複数レプリカ（`--data-parallel`）、KV のホスト退避（`--kv-vram-tokens`）と階層キャッシュ（`--kv-tier-dir`）
-- [hy4_flash.md](docs/user/hy4_flash.md) — Hy4-flash の配置と DFly2 の設定
-- [multi-gpu.md](docs/user/multi-gpu.md) — PP / EP / TP によるマルチ GPU 実行とモデル別対応
-- [bench.md](docs/user/bench.md) — `shelf-bench`（`pp` / `tg` / `quality` / microbench）
+- [build.md](docs/user/build.md) — 要件・ビルド手順・CMake オプション（`-DSHELF_ENABLE_KV_TIER=ON` と `-DSHELF_KV_TIER_DIR=<path>` など）・ROCm トラブルシュート
+- [quantize.md](docs/user/quantize.md) — EXL3-INT8（mul24）・`Ngram4` / `Ngram5` / `Ngram6` / `Ngram8`（PLE、オフライン変換用の Engram）の変換・検証・品質確認
+- [compute.md](docs/user/compute.md) — `shelf-compute`（単発推論・`--serve-stdio`・MTP / DFlash2 / Online N-gram 投機・Prefix Cache・L2 Host KV オフロード `--kv-vram-tokens`・3 階層 `kv-tier` `--kv-tier-dir`）
+- [server.md](docs/user/server.md) — `shelf-server` の Chat Completions・OpenAI Responses API（`/v1/responses`）、最小起動既定値、マルチレプリカ Data Parallel（`--data-parallel` / `ReplicaRouter`）、L2 Host KV オフロード（`--kv-vram-tokens`）と 3 階層 KV Prefix Cache（`--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib`）
+- [hy4_flash.md](docs/user/hy4_flash.md) — Hy4-flash の配置・TP=4 / TP=2×EP=2・Engram・DFly2 投機・CPU 併用 MoE（`--moe-cpu`）
+- [multi-gpu.md](docs/user/multi-gpu.md) — PP / EP / TP / DP（`--data-parallel` / `ReplicaRouter`）によるマルチ GPU 実行とモデル別対応（Qwen3.8-Flash-Next 2-GPU `3.05bpw` `EP=2+BB-TP=2`・4-GPU `TP=4` 永続 Megakernel 含む）
+- [bench.md](docs/user/bench.md) — `shelf-bench`（`pp` / `tg` / `batch` / `suite` / `kv-tier` / `multi-turn` / `quality` / microbench）
 - [env_vars.md](docs/user/env_vars.md) — `SHELF_*` 環境変数リファレンス（正本）
 - [recipes/](docs/user/recipes/) — レシピ一覧
 
@@ -108,17 +137,17 @@ hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8 --revision ple-ngram4 \
 - **Hugging Face**: [https://huggingface.co/kusuriya-labs](https://huggingface.co/kusuriya-labs)
   - [Qwen4-35B-A3B-EXL3-INT8](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8): `--revision 4bpw`, `ple-ngram4`（既定） / `ple-ngram6` / `ple-ngram8`
   - [Qwen3.8-Flash-Next-EXL3-INT8](https://huggingface.co/kusuriya-labs/Qwen3.8-Flash-Next-EXL3-INT8): `--revision 4bpw`, `3.05bpw`, `ple-ngram4`
-  - [Hy4-flash-EXL3-INT8](https://huggingface.co/kusuriya-labs/Hy4-flash-EXL3-INT8): `--revision 4bpw`, `3.5bpw`, `engram-ngram4`（`--engram-dir` 用）, `dfly-4bpw`（`--dfly-dir` 用）
+  - [Hy4-flash-EXL3-INT8](https://huggingface.co/kusuriya-labs/Hy4-flash-EXL3-INT8): `--revision 4bpw`, `3.5bpw`, `engram-ngram4`（オフライン評価用。推論時の `--engram-dir` には別途 FP8 表が必要）, `dfly-4bpw`（`--dfly-dir` 用）
   - [Qwen3.8-27B-EXL3-INT8](https://huggingface.co/kusuriya-labs/Qwen3.8-27B-EXL3-INT8): `--revision 4bpw`, `3.05bpw`, `dflash2-4bpw`, `dflash2-fp8`
 
 | モデル系統 | 主な対応モデル | 主な対応機能 |
 |---|---|---|
-| **Qwen4** | `Qwen4-35B-A3B` | EXL3-INT8・PLE-Ngram4 / 6 / 8・MTP / DFlash2 / Online N-gram・1× / 2× GPU (EP / TP) |
-| **Qwen3.8-Flash-Next** | `Qwen3.8-Flash-Next` | EXL3-INT8 / MXFP4・PLE-Ngram4・MTP・4× GPU (EP / TP / PP) |
-| **Hy4-Flash** | `Hy4-flash` | EXL3-INT8・Engram-Ngram4・DFly2・4× GPU (TP=4 / TP=2×EP=2) |
-| **Qwen3.8 / 3.6 / 3.5** | `Qwen3.8-27B`, `Qwen3.6-35B-A3B` 等 | EXL3-INT8 / MXFP4・DFlash2 / MTP・PP / TP |
+| **Qwen4** | `Qwen4-35B-A3B` | EXL3-INT8・PLE-`Ngram4` / `Ngram6` / `Ngram8`・MTP / DFlash2 / Online N-gram・L2 Host KV（`--kv-vram-tokens`）・`kv-tier`・1 GPU / 2 GPU（EP / TP）/ 4 GPU（DP） |
+| **Qwen3.8-Flash-Next** | `Qwen3.8-Flash-Next` | EXL3-INT8（4bpw / 3.05bpw） / MXFP4・PLE-`Ngram4`・MTP・2× GPU（`3.05bpw` `EP=2+BB-TP=2`）・4× GPU（`TP=4` 永続 Megakernel / `EP=4+BB-TP=2` / PP）・単一 GPU での CPU 併用 MoE（`--moe-cpu`） |
+| **Hy4-Flash** | `Hy4-flash` | EXL3-INT8・FP8 Engram・DFly2（`--dfly-dir`、候補数の自動調整は `--dfly-adaptive`）・4× GPU（`TP=4` / `TP=2×EP=2`）・単一 GPU での CPU 併用 MoE（`--moe-cpu`） |
+| **Qwen3.8 / 3.6 / 3.5** | `Qwen3.8-27B`, `Qwen3.6-35B-A3B` 等 | EXL3-INT8 / MXFP4・DFlash2 / MTP / Online N-gram・L2 Host KV・`kv-tier`・PP / TP |
 | **Inkling-2** | `Inkling-2-Mini` | EXL3-INT8 |
-| **翻訳モデル** | `Hy-MT3` (`7B` / `1.8B`), `PLaMo-3-Translate` (`2B` / `8B`) | EXL3-INT8 |
+| **翻訳モデル** | `Hy-MT3` (`7B` / `1.8B`), `PLaMo-3-Translate` (`0.8B` / `2B` / `8B`) | BF16・EXL3-INT8（PLaMo は `2B` で検証） |
 
 ## Contributors
 

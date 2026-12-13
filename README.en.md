@@ -1,33 +1,50 @@
 # Shelf
 
-[日本語](README.md) | **English**
+[Japanese](README.md) | **English**
 
-A lightweight, minimal-dependency, practicality-first LLM inference engine designed from scratch for AMD RDNA4 GPUs (Radeon AI PRO R9700 / `gfx1201`).
+Shelf is a lightweight LLM inference engine built from scratch for AMD RDNA4 GPUs (Radeon AI PRO R9700 / `gfx1201`) with minimal dependencies.
 
-- **RDNA4-Native × EXL3-INT8**: Custom `EXL3-INT8` (`mul24`) trellis quantization that decodes directly onto an INT8 grid, paired with dedicated WMMA and fused megakernels for high throughput from single-stream decode to 16-way concurrency and long-context prefill
-- **VRAM-Efficient 1Mi Context**: Rotated quantized KV cache (`rotg4:k4v4` / `k5v4`), Radix Prefix Cache, and compressed PLE/Engram tables fit `Qwen4-35B-A3B` with a 1Mi context window and multi-request serving on a single 32 GiB R9700
-- **Integrated Speculative Decoding**: MTP, DFlash2, DFly2, and Online N-gram hybrid speculation integrated with continuous batching and HIP Graphs for high effective speeds on coding and agentic workloads
-- **1–4 GPU Scaling in One Repository**: Multi-GPU execution (TP / EP / PP), an OpenAI-compatible server (`shelf-server`) with tool calling and structured outputs, and the built-in quantizer (`tools/quantize/`) with minimal dependencies
+- **Inference on RDNA4** — Shelf's `EXL3-INT8` (`mul24`) format decodes trellis weights directly onto an INT8 grid. Dedicated WMMA kernels and persistent megakernels handle single requests, 16 concurrent streams, and long-context prefill.
+- **Long contexts and KV caching** — Shelf supports `Ngram4`, `Ngram5`, `Ngram6`, and `Ngram8` compression for PLE tables. On a single GPU or with TP / EP, `--kv-vram-tokens` offloads older RotG4 KV pages (`rotg4:k4v4` / `rotg4:k5v4`) to host RAM. A 2Mi-token context requires sufficient memory and a model context limit or YaRN setting that supports that length.
+- **Prefix reuse** — In addition to the radix prefix cache, the optional `kv-tier` backend supports 3 storage tiers (VRAM, host RAM, and NVMe) on a single GPU with one replica (`--prefix-cache 1`, `--kv-tier-dir`).
+- **Speculative decoding** — Supported Qwen models can combine online N-gram speculation with MTP or DFlash2. It is enabled by default for single-GPU MTP. Use `--ngram` with DFlash2. Hy4-flash uses DFly2.
+- **Multi-GPU inference and serving** — Shelf supports TP / EP / PP and data parallelism across replicas (`--data-parallel`). The `shelf-server` API supports Chat Completions, stateless Responses (`POST /v1/responses`), tool calling, and structured outputs. Quantization tools are in `tools/quantize/`.
 
-## Benchmarks & Launch Examples (Qwen4-35B-A3B / R9700)
+## Benchmarks & Launch Examples (R9700 / ROCm 10.2)
 
-**Full benchmark site with reproduction steps**: [English](https://jyohukuchan.github.io/r9700-local-llm-bench-en/) | [日本語](https://jyohukuchan.github.io/r9700-local-llm-bench/)
+**Benchmark details and reproduction steps** — [English](https://jyohukuchan.github.io/r9700-local-llm-bench-en/) | [Japanese](https://jyohukuchan.github.io/r9700-local-llm-bench/)
 
-### 1× R9700
+### 1× R9700 Engine Comparison (`Qwen4-35B-A3B`)
+
+The [2026-12-11 UTC engine comparison](https://jyohukuchan.github.io/r9700-local-llm-bench-en/data/engine_compare/r9700-qwen4-35b-a3b.json) used `pp2048 → tg1024` for code generation with up to 512 thinking tokens. The `shelf 71c3d088b` configuration used EXL3-INT8 4 bpw, mixed BF16 / INT8 HyperConnection weights, PLE-Ngram4, `rotg4:k4v4`, and MTP K=2. KLD is the mean divergence from the official BF16 model across 5,351 positions for YASAKANI and 20,841 for each other engine.
+
+Both tables report throughput in tok/s. The value of `c` is the number of concurrent requests. For c=4 and c=16, the per-user rate follows the total in parentheses. The tables retain measured rates below 10 tok/s per user. A dash (—) means no measurement was available.
 
 | Engine | Decode c=1 (tok/s) | Decode c=4 total (tok/s/user) | Decode c=16 total (tok/s/user) | Prefill 16Ki (tok/s) | KLD |
 |---|---:|---:|---:|---:|---:|
-| **shelf** | **185.4** | **399.0** (99.7) | **583.7** (36.5) | **8,709** | 0.0272 |
-| llama.cpp | 88.3 | 171.0 (42.8) | 203.6 (12.7) | 2,663 | 0.0189 |
-| Strata (Balanced) | 100.4 | 38.5 (9.6) | — | 1,833 | 0.0231 |
-| Strata (GSQ-RCO) | 75.8 | 118.5 (29.6) | — | 2,210 | 0.0395 |
+| **shelf** | **188.1** | **392.0** (98.0) | **574.7** (35.9) | **8,552** | 0.0269 |
+| Radiance | 247.8 | 519.3 (129.8) | 754.0 (47.1) | 9,353 | 0.0208 |
+| YASAKANI | 204.0 | — | — | 8,033 | 0.0459 |
+| hipfire | 164.3 | 146.5 (36.6) | — | 3,294 | 0.0371 |
+| llama.cpp | 100.4 | 162.2 (40.5) | 144.3 (9.0) | 2,846 | 0.0187 |
+| Strata (Balanced) | 99.3 | 38.2 (9.6) | — | 1,835 | 0.0231 |
+| Strata (GSQ-RCO) | 78.1 | 114.9 (28.7) | — | 2,168 | 0.0395 |
 
-### 2× R9700 (`shelf`)
+### `shelf` 1× / 2× / 4× R9700 Scaling Measurements
 
-| Config | Decode c=1 (tok/s) | Decode c=4 total (tok/s/user) | Decode c=16 total (tok/s/user) | Prefill 16Ki (tok/s) |
-|---|---:|---:|---:|---:|
-| **EP=2 (MTP K=2)** | **209.2** | 490.6 (122.7) | **760.3** (47.5) | **10,202** |
-| **TP=2 (MTP K=2)** | 208.2 | **502.4** (125.6) | 753.4 (47.1) | 9,743 |
+The [2026-12-13 measurements](https://jyohukuchan.github.io/r9700-local-llm-bench-en/data/snapshots/2026-12-13_87def929.json) used `shelf 87def929`, 32 GiB R9700 cards, and EXL3-INT8 4 bpw. Qwen used `rotg4:k4v4`. Hy4-flash used FP8 Engram tables fully resident in host RAM and DSA/SWA BF16 KV.
+
+Code generation used `pp2048 → tg1024` with a 512-token thinking budget for Qwen and no thinking cap for Hy4-flash. The c=1 results average 2 runs. The c=4 and c=16 results each come from 1 run with speculation enabled. Both the 16Ki and 128Ki measurements used a single request with thinking and speculation disabled (AR, `tg128`).
+
+| Model / Config | Speculative c=1 (AR in parentheses) | Decode c=4 total (tok/s/user) | Decode c=16 total (tok/s/user) | Prefill 16Ki (tok/s) | 128Ki AR Decode (tok/s) |
+|---|---:|---:|---:|---:|---:|
+| **Qwen4-35B-A3B** · 1× R9700 (MTP K=2) | **184.1** (130.5) | 362.5 (90.6) | 542.3 (33.9) | 7,847 | 127.2 |
+| **Qwen4-35B-A3B** · 2× R9700 EP=2 (MTP K=2) | **198.5** (143.2) | 473.1 (118.3) | **762.5** (47.7) | **9,688** | 138.6 |
+| **Qwen4-35B-A3B** · 2× R9700 TP=2 (MTP K=2) | 197.9 (145.8) | **480.4** (120.1) | 738.2 (46.1) | 9,091 | **141.2** |
+| **Qwen3.8-Flash-Next** · 4× R9700 TP=4 Persistent MK (MTP K=2) | **160.7** (110.3) | **327.1** (81.8) | 483.1 (30.2) | 4,001 | **107.3** |
+| **Qwen3.8-Flash-Next** · 4× R9700 EP=4 + BB-TP=2 (MTP K=2) | 124.9 (77.1) | 310.2 (77.5) | **496.8** (31.1) | **4,653** | 70.4 |
+| **Hy4-Flash** · 4× R9700 TP=4, EP=1 (DFly2) | **73.2** (42.9) | **154.5** (38.6) | 292.9 (18.3) | **3,144** | **37.5** |
+| **Hy4-Flash** · 4× R9700 TP=2, EP=2 (DFly2) | 68.7 (39.7) | 151.2 (37.8) | **299.9** (18.7) | 2,581 | 35.1 |
 
 ### Build & Run (Qwen4-35B-A3B)
 
@@ -51,16 +68,28 @@ hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8 --revision ple-ngram4 \
     --local-dir "$MODEL_DIR"
 ```
 
-Run (1× R9700 — minimal launch automatically selects `rotg4:k4v4` + `MTP` + `auto` context up to 128K):
+Run (1× R9700 — minimal launch automatically applies the recommended defaults):
 ```bash
 ./build/shelf-server \
     --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
     --port 8123
 ```
 
-Use `--no-mtp --kv-cache-dtype bf16 --max-seq-len 32768` to restore the previous 32K context with BF16 KV and autoregressive decoding. An explicit context length stays fixed. Startup fails if the KV cache does not fit.
+Launching `shelf-server` with just `--model-dir` automatically selects the recommended serving configuration (see [docs/user/server.md](docs/user/server.md#%E8%B5%B7%E5%8B%95)):
 
-These examples request a 1Mi context on one GPU or two GPUs with EP=2.
+- **KV cache (`--kv-cache-dtype auto`)** — For RotG4-compatible Qwen models (including Qwen4, Qwen3.8-Flash-Next, and Qwen3.8 with `head_dim=256`), the server selects `rotg4:k4v4` or `rotg4:k4v4:s0` when `--kv-tier-dir` is set. It selects `octave` for Hy4-flash and `bf16` for other models.
+- **Built-in MTP** — The server enables MTP automatically when the checkpoint includes the weights, the configuration supports it, and no other speculative option conflicts.
+- **Automatic context sizing (`--max-seq-len auto`)** — The server targets the lower of the model limit and `131072` (at most `2048` for PLaMo 3) and shortens the context to fit the available KV capacity. An explicit `--max-seq-len N` stays fixed. Startup fails if the KV cache does not fit.
+
+To run Qwen4 with BF16 KV, MTP disabled, and a fixed 32Ki context, use the following command.
+```bash
+./build/shelf-server \
+    --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
+    --kv-cache-dtype bf16 --no-mtp --max-seq-len 32768 \
+    --port 8123
+```
+
+Examples requesting a 1Mi context on 1× or 2× R9700 (EP=2). See [docs/user/server.md](docs/user/server.md) and [docs/user/multi-gpu.md](docs/user/multi-gpu.md) for L2 Host KV offload (`--kv-vram-tokens`) and multi-replica Data Parallel (`--data-parallel`):
 ```bash
 # 1× R9700, 1Mi context
 ./build/shelf-server \
@@ -80,19 +109,19 @@ These examples request a 1Mi context on one GPU or two GPUs with EP=2.
 
 ## Documentation
 
-> Note: The linked documents under `docs/` and `AGENTS.md` are currently written in Japanese.
+> The linked documentation is primarily in Japanese.
 
 The canonical references for supported features, design specifications, and performance numbers live in [docs/](docs/README.md). See [AGENTS.md](AGENTS.md) for development philosophy and coding conventions.
 
 ### User Guides ([docs/user/](docs/user/README.md))
 
-- [build.md](docs/user/build.md) — Requirements, build steps, CMake options, and ROCm troubleshooting
-- [quantize.md](docs/user/quantize.md) — EXL3-INT8 (`mul24`) and Ngram4 / Ngram5 conversion, verification, and quality checks
-- [compute.md](docs/user/compute.md) — `shelf-compute` (single-shot inference, `--serve-stdio`, DFlash2 / MTP / Prefix Cache)
-- [server.md](docs/user/server.md) — Chat Completions and Responses API (`/v1/responses`), replicas (`--data-parallel`), host KV offload (`--kv-vram-tokens`), and tiered caching (`--kv-tier-dir`)
-- [hy4_flash.md](docs/user/hy4_flash.md) — Hy4-flash placement and DFly2 settings
-- [multi-gpu.md](docs/user/multi-gpu.md) — Multi-GPU execution via PP / EP / TP and per-model support
-- [bench.md](docs/user/bench.md) — `shelf-bench` (`pp` / `tg` / `quality` / microbench)
+- [build.md](docs/user/build.md) — Requirements, build steps, CMake options (including `-DSHELF_ENABLE_KV_TIER=ON` and `-DSHELF_KV_TIER_DIR=<path>`), and ROCm troubleshooting
+- [quantize.md](docs/user/quantize.md) — EXL3-INT8 (`mul24`) and `Ngram4` / `Ngram5` / `Ngram6` / `Ngram8` (PLE and offline Engram) conversion, verification, and quality checks
+- [compute.md](docs/user/compute.md) — `shelf-compute` (single-shot inference, `--serve-stdio`, MTP / DFlash2 / Online N-gram speculation, Prefix Cache, L2 Host KV offload `--kv-vram-tokens`, and 3-tier `kv-tier` `--kv-tier-dir`)
+- [server.md](docs/user/server.md) — `shelf-server` Chat Completions and OpenAI Responses API (`/v1/responses`), minimal-launch defaults, multi-replica Data Parallel (`--data-parallel` / `ReplicaRouter`), L2 Host KV offload (`--kv-vram-tokens`), and 3-tier KV Prefix Cache (`--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib`)
+- [hy4_flash.md](docs/user/hy4_flash.md) — Hy4-flash placement, TP=4 / TP=2×EP=2, Engram, DFly2 speculation, and CPU-hybrid MoE (`--moe-cpu`)
+- [multi-gpu.md](docs/user/multi-gpu.md) — Multi-GPU execution via PP / EP / TP / DP (`--data-parallel` / `ReplicaRouter`) and per-model support (including Qwen3.8-Flash-Next 2-GPU `3.05bpw` `EP=2+BB-TP=2` and 4-GPU `TP=4` persistent megakernel)
+- [bench.md](docs/user/bench.md) — `shelf-bench` (`pp` / `tg` / `batch` / `suite` / `kv-tier` / `multi-turn` / `quality` / microbench)
 - [env_vars.md](docs/user/env_vars.md) — `SHELF_*` environment variable reference (canonical)
 - [recipes/](docs/user/recipes/) — Recipe index
 
@@ -110,17 +139,17 @@ Pre-quantized checkpoints (EXL3-INT8, PLE/Engram Ngram, and DFlash2 / DFly2 draf
 - **Hugging Face**: [https://huggingface.co/kusuriya-labs](https://huggingface.co/kusuriya-labs)
   - [Qwen4-35B-A3B-EXL3-INT8](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8): `--revision 4bpw`, `ple-ngram4` (default) / `ple-ngram6` / `ple-ngram8`
   - [Qwen3.8-Flash-Next-EXL3-INT8](https://huggingface.co/kusuriya-labs/Qwen3.8-Flash-Next-EXL3-INT8): `--revision 4bpw`, `3.05bpw`, `ple-ngram4`
-  - [Hy4-flash-EXL3-INT8](https://huggingface.co/kusuriya-labs/Hy4-flash-EXL3-INT8): `--revision 4bpw`, `3.5bpw`, `engram-ngram4` (for `--engram-dir`), `dfly-4bpw` (for `--dfly-dir`)
+  - [Hy4-flash-EXL3-INT8](https://huggingface.co/kusuriya-labs/Hy4-flash-EXL3-INT8): `--revision 4bpw`, `3.5bpw`, `engram-ngram4` (offline evaluation only, inference requires separate FP8 tables for `--engram-dir`), `dfly-4bpw` (for `--dfly-dir`)
   - [Qwen3.8-27B-EXL3-INT8](https://huggingface.co/kusuriya-labs/Qwen3.8-27B-EXL3-INT8): `--revision 4bpw`, `3.05bpw`, `dflash2-4bpw`, `dflash2-fp8`
 
 | Model Family | Notable Models | Key Features |
 |---|---|---|
-| **Qwen4** | `Qwen4-35B-A3B` | EXL3-INT8, PLE-Ngram4 / 6 / 8, MTP / DFlash2 / Online N-gram, 1× / 2× GPU (EP / TP) |
-| **Qwen3.8-Flash-Next** | `Qwen3.8-Flash-Next` | EXL3-INT8 / MXFP4, PLE-Ngram4, MTP, 4× GPU (EP / TP / PP) |
-| **Hy4-Flash** | `Hy4-flash` | EXL3-INT8, Engram-Ngram4, DFly2, 4× GPU (TP=4 / TP=2×EP=2) |
-| **Qwen3.8 / 3.6 / 3.5** | `Qwen3.8-27B`, `Qwen3.6-35B-A3B`, etc. | EXL3-INT8 / MXFP4, DFlash2 / MTP, PP / TP |
+| **Qwen4** | `Qwen4-35B-A3B` | EXL3-INT8, PLE-`Ngram4` / `Ngram6` / `Ngram8`, MTP / DFlash2 / Online N-gram, L2 Host KV (`--kv-vram-tokens`), `kv-tier`, 1 GPU / 2 GPUs (EP / TP) / 4 GPUs (DP) |
+| **Qwen3.8-Flash-Next** | `Qwen3.8-Flash-Next` | EXL3-INT8 (4bpw / 3.05bpw) / MXFP4, PLE-`Ngram4`, MTP, 2× GPU (`3.05bpw` `EP=2+BB-TP=2`), 4× GPU (`TP=4` Persistent Megakernel / `EP=4+BB-TP=2` / PP), single-GPU MoE with CPU offload (`--moe-cpu`) |
+| **Hy4-Flash** | `Hy4-flash` | EXL3-INT8, FP8 Engram, DFly2 (`--dfly-dir`, optional adaptive draft count with `--dfly-adaptive`), 4× GPU (`TP=4` / `TP=2×EP=2`), single-GPU MoE with CPU offload (`--moe-cpu`) |
+| **Qwen3.8 / 3.6 / 3.5** | `Qwen3.8-27B`, `Qwen3.6-35B-A3B`, etc. | EXL3-INT8 / MXFP4, DFlash2 / MTP / Online N-gram, L2 Host KV, `kv-tier`, PP / TP |
 | **Inkling-2** | `Inkling-2-Mini` | EXL3-INT8 |
-| **Translation** | `Hy-MT3` (`7B` / `1.8B`), `PLaMo-3-Translate` (`2B` / `8B`) | EXL3-INT8 |
+| **Translation** | `Hy-MT3` (`7B` / `1.8B`), `PLaMo-3-Translate` (`0.8B` / `2B` / `8B`) | BF16 and EXL3-INT8 (verified on `2B` for PLaMo) |
 
 ## Contributors
 
