@@ -223,6 +223,7 @@ public:
     GpuMcuFsm& operator=(GpuMcuFsm&& other) noexcept;
 
     static Result<GpuMcuFsm> create(int device, hipStream_t control_stream);
+    static Result<GpuMcuFsm> create_aql(int device, AqlCuMaskView control_cu_mask);
     static Result<std::size_t> kernel_local_bytes();
 
     bool valid() const noexcept { return host_state_ != nullptr; }
@@ -270,6 +271,10 @@ private:
     GpuMcuFsmState* host_state_ = nullptr;
     GpuMcuFsmState* device_state_ = nullptr;
     hipStream_t control_stream_ = nullptr;
+    GpuMcuAqlQueue control_queue_;
+    GpuMcuAqlCodeObject control_code_;
+    GpuMcuKernargRegion control_kernarg_{};
+    bool use_aql_launch_ = false;
     uint32_t lds_bytes_ = 0;
     uint64_t requested_runs_ = 0;
     bool launched_ = false;

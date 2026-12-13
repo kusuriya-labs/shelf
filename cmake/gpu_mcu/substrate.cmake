@@ -78,6 +78,18 @@ shelf_embed_gpu_mcu_worker_hsaco(
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/moe/combine.h"
 )
 
+shelf_embed_gpu_mcu_worker_hsaco(
+    micro_fsm
+    src/shelf/runtime/gpu_mcu/execution/micro_fsm.hip
+    shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/micro_fsm.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/fsm_contract.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/mcu_log.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_kernarg.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_run_once.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_control.h"
+)
+
 target_compile_features(shelf_gpu_mcu PRIVATE cxx_std_20)
 target_include_directories(shelf_gpu_mcu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_gpu_mcu PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gen")

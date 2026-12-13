@@ -2,6 +2,7 @@
 #include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
 
 #include <shelf_gpu_mcu_exl3_grouped_hsaco.inc>
+#include <shelf_gpu_mcu_micro_fsm_hsaco.inc>
 #include <shelf_gpu_mcu_moe_combine_hsaco.inc>
 #include <shelf_gpu_mcu_moe_router_hsaco.inc>
 #include <shelf_gpu_mcu_probe_worker_hsaco.inc>
@@ -12,6 +13,13 @@ GpuMcuWorkerImage gpu_mcu_worker_image() {
     return GpuMcuWorkerImage{
         reinterpret_cast<const unsigned char*>(shelf_gpu_mcu_probe_worker_hsaco),
         shelf_gpu_mcu_probe_worker_hsaco_len,
+    };
+}
+
+GpuMcuWorkerImage gpu_mcu_fsm_kernel_image() {
+    return GpuMcuWorkerImage{
+        reinterpret_cast<const unsigned char*>(shelf_gpu_mcu_micro_fsm_hsaco),
+        shelf_gpu_mcu_micro_fsm_hsaco_len,
     };
 }
 

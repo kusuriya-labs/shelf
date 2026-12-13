@@ -35,7 +35,7 @@ __device__ __forceinline__ void mcu_control_loop(GpuMcuFsmState* state,
                             __MEMORY_SCOPE_SYSTEM);
 }
 
-__global__ void gpu_mcu_fsm_kernel(GpuMcuFsmState* state) {
+__device__ __forceinline__ void gpu_mcu_fsm_kernel_body(GpuMcuFsmState* state) {
     extern __shared__ unsigned char shared_bytes[];
     auto* lds = reinterpret_cast<GpuMcuRetainedPacket*>(shared_bytes);
 
@@ -58,6 +58,10 @@ __global__ void gpu_mcu_fsm_kernel(GpuMcuFsmState* state) {
     if (threadIdx.x == 0u) {
         mcu_control_loop(state, lds);
     }
+}
+
+__global__ void gpu_mcu_fsm_kernel(GpuMcuFsmState* state) {
+    gpu_mcu_fsm_kernel_body(state);
 }
 
 uint32_t load_u32(const uint32_t* ptr) {

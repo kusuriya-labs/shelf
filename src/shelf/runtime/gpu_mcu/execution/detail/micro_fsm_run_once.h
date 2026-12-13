@@ -13,11 +13,14 @@ __device__ __noinline__ bool mcu_apply_chain_record(
     }
     auto* rec = reinterpret_cast<McuChainRec*>(
         mcu_kernarg_slot(state, kernarg_slot) + kMcuChainRecOffset);
+    const bool sync_needs_counter =
+        (node_flags & kMcuNodeSyncChain) != 0u &&
+        (node_flags & kMcuNodeChainCapable) != 0u;
     const bool eligible =
         state->active_rows <= state->chain_max_rows &&
         (node_flags & kMcuNodeChainCapable) != 0u &&
         (node_flags & kMcuNodeForceBarrier) == 0u;
-    if (!eligible) {
+    if (!eligible && !sync_needs_counter) {
         rec->magic = 0ull;
         ctx->chain_prev_was_chained = 0u;
         return false;
@@ -32,7 +35,7 @@ __device__ __noinline__ bool mcu_apply_chain_record(
         grid_override_z != 0u ? grid_override_z : var.workgroup_count_z;
     const uint64_t blocks = gx * gy * gz;
 
-    const bool use_barrier_zero = (ctx->chain_prev_was_chained != 0u);
+    const bool use_barrier_zero = eligible && (ctx->chain_prev_was_chained != 0u);
     const uint64_t target = ctx->chain_issued_blocks;
 
     rec->magic = kMcuChainMagic;
@@ -42,7 +45,7 @@ __device__ __noinline__ bool mcu_apply_chain_record(
                                          state->chain_counter);
 
     ctx->chain_issued_blocks = target + blocks;
-    ctx->chain_prev_was_chained = 1u;
+    ctx->chain_prev_was_chained = eligible ? 1u : 0u;
     return use_barrier_zero;
 }
 
@@ -50,12 +53,13 @@ __device__ __noinline__ uint32_t mcu_resolve_moe_dynamic_rule(
     GpuMcuFsmState* state,
     GpuMcuFsmRunContext* ctx,
     uint32_t pc,
+    uint32_t node_flags,
     uint16_t rule_idx,
     uint16_t completion_slot,
     uint32_t generation) {
     const uint64_t wait_start = wall_clock64();
     if (state->chain_enabled != 0u && state->chain_counter != nullptr &&
-        ctx->chain_prev_was_chained != 0u) {
+        (node_flags & kMcuNodeChainCapable) != 0u) {
         const uint64_t target = ctx->chain_issued_blocks;
         uint64_t spins = 0u;
         while (__hip_atomic_load(state->chain_counter, __ATOMIC_RELAXED,
@@ -260,6 +264,10 @@ __device__ __forceinline__ bool mcu_run_once(GpuMcuFsmState* state,
         }
         ctx.region_seq = 0u;
         ctx.chain_prev_was_chained = 0u;
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#if defined(__GFX12__)
+        asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
         supervisor = McuSupervisorState::running;
         __scoped_atomic_store_n(&state->supervisor,
                                 static_cast<uint32_t>(supervisor),
@@ -641,8 +649,8 @@ __device__ __forceinline__ bool mcu_run_once(GpuMcuFsmState* state,
                                        ctx.dispatch_seq);
                 }
                 const uint32_t resolve_rc = mcu_resolve_moe_dynamic_rule(
-                    state, &ctx, pc, node.input_slot, node.completion_slot,
-                    generation);
+                    state, &ctx, pc, node.flags, node.input_slot,
+                    node.completion_slot, generation);
                 if (resolve_rc != 0u) {
                     if (resolve_rc == 2u) {
                         supervisor = McuSupervisorState::stopping;

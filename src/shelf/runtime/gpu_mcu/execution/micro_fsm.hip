@@ -1,6 +1,7 @@
 #include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
 
 #include <shelf/runtime/gpu_mcu/infrastructure/fsm_worker.h>
+#include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
 
 #include <atomic>
 #include <chrono>
@@ -71,5 +72,11 @@ McuKernelVariantDesc make_probe_variant(uint16_t variant_id,
                                hidden_policy);
 }
 
+#if !defined(SHELF_GPU_MCU_HSACO)
 #include "detail/micro_fsm_host.h"
+#else
+extern "C" __global__ void shelf_gpu_mcu_fsm_kernel(GpuMcuFsmState* state) {
+    gpu_mcu_fsm_kernel_body(state);
+}
+#endif
 }

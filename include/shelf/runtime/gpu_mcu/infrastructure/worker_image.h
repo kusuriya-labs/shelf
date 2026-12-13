@@ -6,6 +6,7 @@
 namespace shelf::runtime::gpu_mcu {
 
 inline constexpr const char* kGpuMcuProbeWorkerSymbol = "shelf_gpu_mcu_probe_worker";
+inline constexpr const char* kGpuMcuFsmKernelSymbol = "shelf_gpu_mcu_fsm_kernel";
 
 struct GpuMcuWorkerArgs {
     uint64_t output = 0;
@@ -32,5 +33,6 @@ struct GpuMcuWorkerImage {
 };
 
 GpuMcuWorkerImage gpu_mcu_worker_image();
+GpuMcuWorkerImage gpu_mcu_fsm_kernel_image();
 
 }

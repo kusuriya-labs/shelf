@@ -14,6 +14,10 @@ void GpuMcuFsm::move_from(GpuMcuFsm& other) noexcept {
     host_state_ = other.host_state_;
     device_state_ = other.device_state_;
     control_stream_ = other.control_stream_;
+    control_queue_ = std::move(other.control_queue_);
+    control_code_ = std::move(other.control_code_);
+    control_kernarg_ = other.control_kernarg_;
+    use_aql_launch_ = other.use_aql_launch_;
     lds_bytes_ = other.lds_bytes_;
     requested_runs_ = other.requested_runs_;
     launched_ = other.launched_;
@@ -22,6 +26,8 @@ void GpuMcuFsm::move_from(GpuMcuFsm& other) noexcept {
     other.host_state_ = nullptr;
     other.device_state_ = nullptr;
     other.control_stream_ = nullptr;
+    other.control_kernarg_ = GpuMcuKernargRegion{};
+    other.use_aql_launch_ = false;
     other.lds_bytes_ = 0;
     other.requested_runs_ = 0;
     other.launched_ = false;
@@ -67,6 +73,56 @@ Result<GpuMcuFsm> GpuMcuFsm::create(int device, hipStream_t control_stream) {
     out.host_state_ = host_state;
     out.device_state_ = static_cast<GpuMcuFsmState*>(dev);
     out.control_stream_ = control_stream;
+    out.use_aql_launch_ = false;
+    return out;
+}
+
+Result<GpuMcuFsm> GpuMcuFsm::create_aql(int device, AqlCuMaskView control_cu_mask) {
+    if (device < 0) {
+        return Status::invalid_argument("device must be >= 0", __FILE__, __LINE__);
+    }
+    auto q_res = GpuMcuAqlQueue::create_with_mask(
+        device, AqlQueueOwner::Host, 64u, control_cu_mask);
+    if (!q_res.ok()) return q_res.status();
+    auto q = q_res.release();
+
+    const GpuMcuWorkerImage img = gpu_mcu_fsm_kernel_image();
+    auto c_res = GpuMcuAqlCodeObject::load_memory(
+        q, img.data, img.bytes, kGpuMcuFsmKernelSymbol);
+    if (!c_res.ok()) return c_res.status();
+    auto code = c_res.release();
+
+    const std::size_t ka_bytes = std::max<std::size_t>(
+        aql_kernarg_slot_stride(code.metadata().kernarg_segment_size), 64u);
+    auto ka_res = q.allocate_kernarg(ka_bytes, 1u);
+    if (!ka_res.ok()) return ka_res.status();
+    const GpuMcuKernargRegion ka = ka_res.release();
+
+    void* host = nullptr;
+    if (hipHostMalloc(&host, sizeof(GpuMcuFsmState),
+                      hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess) {
+        return Status::hip_error("hipHostMalloc(fsm state)", "allocation failed",
+                                 __FILE__, __LINE__);
+    }
+    void* dev = nullptr;
+    if (hipHostGetDevicePointer(&dev, host, 0) != hipSuccess) {
+        (void)hipFreeHost(host);
+        return Status::hip_error("hipHostGetDevicePointer(fsm state)",
+                                 "mapping failed", __FILE__, __LINE__);
+    }
+    auto* host_state = static_cast<GpuMcuFsmState*>(host);
+    *host_state = GpuMcuFsmState{};
+
+    GpuMcuFsm out;
+    out.device_ = device;
+    out.host_allocation_ = host;
+    out.host_state_ = host_state;
+    out.device_state_ = static_cast<GpuMcuFsmState*>(dev);
+    out.control_stream_ = nullptr;
+    out.control_queue_ = std::move(q);
+    out.control_code_ = std::move(code);
+    out.control_kernarg_ = ka;
+    out.use_aql_launch_ = true;
     return out;
 }
 
@@ -295,10 +351,37 @@ Status GpuMcuFsm::start() {
     if (launched_) {
         return Status::invalid_state("fsm already started", __FILE__, __LINE__);
     }
-    (void)hipGetLastError();
-    gpu_mcu_fsm_kernel<<<1, 32, lds_bytes_, control_stream_>>>(device_state_);
-    if (hipGetLastError() != hipSuccess) {
-        return Status::hip_error("fsm launch", "launch failed", __FILE__, __LINE__);
+    if (use_aql_launch_) {
+        const GpuAqlKernelMetadata& meta = control_code_.metadata();
+        unsigned char* slot = control_kernarg_.slot(0);
+        std::memset(slot, 0, control_kernarg_.slot_stride);
+        std::memcpy(slot, &device_state_, sizeof(device_state_));
+        GpuAqlDispatchDesc desc{};
+        desc.kernel_object = meta.kernel_object;
+        desc.global_work_items_x = 32u;
+        desc.global_work_items_y = 1u;
+        desc.global_work_items_z = 1u;
+        desc.workgroup_size_x = 32u;
+        desc.workgroup_size_y = 1u;
+        desc.workgroup_size_z = 1u;
+        desc.private_segment_size = meta.private_segment_size;
+        desc.group_segment_size = meta.static_group_segment_size + lds_bytes_;
+        desc.kernarg_address = slot;
+        desc.completion_signal = 0ull;
+        (void)build_aql_hidden_args(slot, sizeof(device_state_),
+                                    meta.kernarg_segment_size,
+                                    AqlHiddenArgsPolicy::IfFits, desc);
+        build_aql_launch_metadata(slot, meta.kernarg_segment_size, 1u, 1u, 1u, 32u);
+        const GpuAqlPacketTemplate pkt =
+            build_aql_packet_template(desc, kMcuSystemAqlPolicy);
+        const Status sub = control_queue_.submit_host(&pkt, 1u);
+        if (!sub.ok()) return sub;
+    } else {
+        (void)hipGetLastError();
+        gpu_mcu_fsm_kernel<<<1, 32, lds_bytes_, control_stream_>>>(device_state_);
+        if (hipGetLastError() != hipSuccess) {
+            return Status::hip_error("fsm launch", "launch failed", __FILE__, __LINE__);
+        }
     }
     launched_ = true;
     const auto deadline =
@@ -502,7 +585,15 @@ Status GpuMcuFsm::shutdown() noexcept {
                 "device loop is alive",
                 __FILE__, __LINE__);
         }
-        if (hipStreamSynchronize(control_stream_) != hipSuccess) {
+        if (use_aql_launch_) {
+            const auto drain_deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+            while (control_queue_.host_consumed_index() <
+                   control_queue_.host_queued_index()) {
+                if (std::chrono::steady_clock::now() >= drain_deadline) break;
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+        } else if (hipStreamSynchronize(control_stream_) != hipSuccess) {
             note(Status::hip_error("hipStreamSynchronize(fsm)", "sync failed",
                                    __FILE__, __LINE__));
         }
@@ -515,6 +606,12 @@ Status GpuMcuFsm::shutdown() noexcept {
     if (host != nullptr && hipFreeHost(host) != hipSuccess) {
         note(Status::hip_error("hipFreeHost(fsm state)", "free failed", __FILE__,
                                __LINE__));
+    }
+    if (use_aql_launch_) {
+        note(control_code_.shutdown());
+        note(control_queue_.shutdown());
+        control_kernarg_ = GpuMcuKernargRegion{};
+        use_aql_launch_ = false;
     }
     return first;
 }
