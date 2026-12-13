@@ -23,6 +23,17 @@ constexpr uint32_t kMcuMaxKernargSlots = kMcuMaxNodes;
 constexpr uint32_t kMcuMaxTiming = 4096;
 constexpr uint32_t kMcuMaxDebugRecords = 4096;
 
+struct alignas(16) McuLayerScheduleEntry {
+    uint32_t entry_pc = 0;
+    uint32_t stop_pc = 0;
+    uint32_t ptr_args_byte_offset = 0;
+    uint32_t bindings_offset = 0;
+    uint32_t rule_idx = 0xFFFFFFFFu;
+    uint32_t reserved0 = 0;
+    uint32_t reserved1 = 0;
+    uint32_t reserved2 = 0;
+};
+
 struct GpuMcuFsmRunContext {
     uint64_t iterations = 0;
     uint64_t heartbeat = 0;
@@ -50,7 +61,13 @@ struct GpuMcuFsmRunContext {
     uint32_t resume_pc = 0;
     uint32_t resume_active = 0;
     uint32_t resume_rule_idx = 0;
+    uint32_t active_entry_pc = 0;
     uint32_t active_stop_pc = 0;
+    uint32_t active_layer_idx = 0;
+    uint32_t active_layer_count = 0;
+    uint32_t active_ptr_args_offset = 0;
+    uint32_t active_bindings_offset = 0;
+    uint32_t active_rule_idx = 0xFFFFFFFFu;
     uint32_t supervisor = static_cast<uint32_t>(McuSupervisorState::idle);
 };
 
@@ -132,6 +149,9 @@ struct alignas(64) GpuMcuFsmState {
     uint32_t* external_result_code = nullptr;
     uint32_t* external_active_rows = nullptr;
     const uint32_t* external_pc_range = nullptr;
+    const McuLayerScheduleEntry* layer_schedule = nullptr;
+    uint32_t layer_schedule_count = 0;
+    const uint32_t* external_layer_count = nullptr;
     GpuMcuFsmRunContext* device_run_ctx = nullptr;
 
     uint64_t batch_input = 0;
@@ -190,6 +210,9 @@ struct GpuMcuFsmConfig {
     uint32_t* result_code = nullptr;
     uint32_t* external_active_rows = nullptr;
     const uint32_t* external_pc_range = nullptr;
+    const McuLayerScheduleEntry* layer_schedule = nullptr;
+    uint32_t layer_schedule_count = 0;
+    const uint32_t* external_layer_count = nullptr;
     GpuMcuFsmRunContext* device_run_ctx = nullptr;
     uint32_t external_signal_agent_scope = 0;
     uint64_t log_base = 0;

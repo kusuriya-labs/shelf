@@ -3556,7 +3556,7 @@ void shelf_gpu_mcu_exl3_b1_gdn_norm_gate_rotate(
     ::shelf::runtime::gpu_mcu::mcu_chain_done();
 }
 
-template <bool kSplitK, uint32_t kWarps = 8u>
+template <bool kSplitK, uint32_t kWarps = 8u, uint32_t kRateX2 = 8u>
 __device__ __forceinline__ void exl3_b1_r8_nmajor_core(
     const uint32_t* __restrict__ trellis,
     const uint16_t* __restrict__ svh,
@@ -3582,24 +3582,44 @@ __device__ __forceinline__ void exl3_b1_r8_nmajor_core(
     const uint32_t kc_begin = (k_chunks * split_idx) / splits;
     const uint32_t kc_end = (k_chunks * (split_idx + 1u)) / splits;
 
-    const uint32_t* tile_base = trellis + static_cast<uint64_t>(n_tile) * k_tiles * 32u;
+    constexpr uint32_t kWords = (kRateX2 == 12u) ? 48u : 32u;
+    const uint32_t* tile_base = trellis + static_cast<uint64_t>(n_tile) * k_tiles * kWords;
     float acc = 0.f;
     for (uint32_t kc = kc_begin; kc < kc_end; ++kc) {
         int32_t acci = 0;
-        const uint32_t* tile_kc = tile_base + static_cast<uint64_t>(kc) * 256u;
+        const uint32_t* tile_kc = tile_base + static_cast<uint64_t>(kc) * (8u * kWords);
         const int8_t* x_kc = codes + kc * 128u + lane_high * 8u;
+        if constexpr (kRateX2 == 12u) {
 #pragma unroll
-        for (uint32_t kh = 0u; kh < 4u; ++kh) {
-            const uint32_t tw0 = tile_kc[(kh * 2u + 0u) * 32u + lane];
-            const uint32_t tw1 = tile_kc[(kh * 2u + 1u) * 32u + lane];
-            const int32x2_t w0 = decode_packed_from_words<8u>(TrellisWords{0u, tw0, 0u}, lane, 0u, 8u);
-            const int32x2_t x0 = *reinterpret_cast<const int32x2_t*>(x_kc + (kh * 2u + 0u) * 16u);
-            acci = exl3_sdot4(w0[0], x0[0], acci);
-            acci = exl3_sdot4(w0[1], x0[1], acci);
-            const int32x2_t w1 = decode_packed_from_words<8u>(TrellisWords{0u, tw1, 0u}, lane, 0u, 8u);
-            const int32x2_t x1 = *reinterpret_cast<const int32x2_t*>(x_kc + (kh * 2u + 1u) * 16u);
-            acci = exl3_sdot4(w1[0], x1[0], acci);
-            acci = exl3_sdot4(w1[1], x1[1], acci);
+            for (uint32_t kq = 0u; kq < 4u; ++kq) {
+                uint32_t w[3];
+                exl3_detail::mul24::fast_load2_rate12(
+                    tile_kc + static_cast<uint64_t>(kq * 2u) * 48u + lane, 48u, lane_high, true, w);
+                const int32x2_t w0 =
+                    exl3_detail::mul24::fast_decode_tile_rate12<false, true>(w[0], w[1], lane);
+                const int32x2_t x0 = *reinterpret_cast<const int32x2_t*>(x_kc + (kq * 2u + 0u) * 16u);
+                acci = exl3_sdot4(w0[0], x0[0], acci);
+                acci = exl3_sdot4(w0[1], x0[1], acci);
+                const int32x2_t w1 =
+                    exl3_detail::mul24::fast_decode_tile_rate12<true, true>(w[1], w[2], lane);
+                const int32x2_t x1 = *reinterpret_cast<const int32x2_t*>(x_kc + (kq * 2u + 1u) * 16u);
+                acci = exl3_sdot4(w1[0], x1[0], acci);
+                acci = exl3_sdot4(w1[1], x1[1], acci);
+            }
+        } else {
+#pragma unroll
+            for (uint32_t kh = 0u; kh < 4u; ++kh) {
+                const uint32_t tw0 = tile_kc[(kh * 2u + 0u) * 32u + lane];
+                const uint32_t tw1 = tile_kc[(kh * 2u + 1u) * 32u + lane];
+                const int32x2_t w0 = decode_packed_from_words<8u>(TrellisWords{0u, tw0, 0u}, lane, 0u, 8u);
+                const int32x2_t x0 = *reinterpret_cast<const int32x2_t*>(x_kc + (kh * 2u + 0u) * 16u);
+                acci = exl3_sdot4(w0[0], x0[0], acci);
+                acci = exl3_sdot4(w0[1], x0[1], acci);
+                const int32x2_t w1 = decode_packed_from_words<8u>(TrellisWords{0u, tw1, 0u}, lane, 0u, 8u);
+                const int32x2_t x1 = *reinterpret_cast<const int32x2_t*>(x_kc + (kh * 2u + 1u) * 16u);
+                acci = exl3_sdot4(w1[0], x1[0], acci);
+                acci = exl3_sdot4(w1[1], x1[1], acci);
+            }
         }
         const int32_t d = acci + __shfl_xor(acci, 16, 32);
         acc += static_cast<float>(d) * scales[kc];
@@ -3668,9 +3688,15 @@ extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(
 void shelf_gpu_mcu_exl3_b1_r8_nmajor_splitk(
     const ::shelf::runtime::gpu_mcu::McuExl3B1LinearArgs* a) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
-    exl3_b1_r8_nmajor_core<true, 4u>(
-        a->trellis, a->svh, a->codes, a->scales, a->yprime, a->output,
-        a->n, a->k, blockIdx.x);
+    if (a->rate_x2 == 12u) {
+        exl3_b1_r8_nmajor_core<true, 4u, 12u>(
+            a->trellis, a->svh, a->codes, a->scales, a->yprime, a->output,
+            a->n, a->k, blockIdx.x);
+    } else {
+        exl3_b1_r8_nmajor_core<true, 4u, 8u>(
+            a->trellis, a->svh, a->codes, a->scales, a->yprime, a->output,
+            a->n, a->k, blockIdx.x);
+    }
     ::shelf::runtime::gpu_mcu::mcu_chain_done();
 }
 
@@ -3814,6 +3840,126 @@ void shelf_gpu_mcu_exl3_b1_r8_reduce_bf16(
         const uint32_t b3 = __bfloat16_as_ushort(__float2bfloat16(y3));
         *reinterpret_cast<uint32x2_t*>(a->output + col) =
             uint32x2_t{b0 | (b1 << 16u), b2 | (b3 << 16u)};
+    }
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void shelf_gpu_mcu_exl3_b1_rotate_quad(
+    const ::shelf::runtime::gpu_mcu::McuExl3B1RotateQuadArgs* a) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    const uint32_t which = blockIdx.x;
+    if (which < 4u && a->suh[which] != nullptr) {
+        const uint32_t warp = threadIdx.x >> 5u;
+        const uint32_t lane = threadIdx.x & 31u;
+        const uint16_t* suh = a->suh[which];
+        uint8_t* codes = reinterpret_cast<uint8_t*>(a->codes[which]);
+        float* scales = a->scales[which];
+        const uint32_t chunks = a->k >> 7u;
+        for (uint32_t c = warp; c < chunks; c += 8u) {
+            const uint32_t off = c * 128u + lane * 4u;
+            const uint32x2_t xp = *reinterpret_cast<const uint32x2_t*>(a->input + off);
+            const uint32x2_t sp = *reinterpret_cast<const uint32x2_t*>(suh + off);
+            const float v0 = __uint_as_float((xp[0] & 0xFFFFu) << 16u) *
+                             __half2float(__ushort_as_half(static_cast<uint16_t>(sp[0] & 0xFFFFu)));
+            const float v1 = __uint_as_float(xp[0] & 0xFFFF0000u) *
+                             __half2float(__ushort_as_half(static_cast<uint16_t>(sp[0] >> 16u)));
+            const float v2 = __uint_as_float((xp[1] & 0xFFFFu) << 16u) *
+                             __half2float(__ushort_as_half(static_cast<uint16_t>(sp[1] & 0xFFFFu)));
+            const float v3 = __uint_as_float(xp[1] & 0xFFFF0000u) *
+                             __half2float(__ushort_as_half(static_cast<uint16_t>(sp[1] >> 16u)));
+            exl3_rotate_quantize_128(v0, v1, v2, v3, lane, codes + off, scales + c);
+        }
+    }
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 12)))
+void shelf_gpu_mcu_exl3_b1_r8_nmajor_quad_s1(
+    const ::shelf::runtime::gpu_mcu::McuExl3B1LinearQuadArgs* a) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    const uint32_t bx = blockIdx.x;
+    uint32_t w = 3u;
+    uint32_t base = a->block_end[2];
+    if (bx < a->block_end[0]) {
+        w = 0u;
+        base = 0u;
+    } else if (bx < a->block_end[1]) {
+        w = 1u;
+        base = a->block_end[0];
+    } else if (bx < a->block_end[2]) {
+        w = 2u;
+        base = a->block_end[1];
+    }
+    if (bx < a->block_end[3] && a->trellis[w] != nullptr) {
+        if (a->rate_x2[w] == 12u) {
+            exl3_b1_r8_nmajor_core<false, 8u, 12u>(
+                a->trellis[w], a->svh[w], a->codes[w], a->scales[w], nullptr,
+                a->output[w], a->n[w], a->k, bx - base);
+        } else {
+            exl3_b1_r8_nmajor_core<false, 8u, 8u>(
+                a->trellis[w], a->svh[w], a->codes[w], a->scales[w], nullptr,
+                a->output[w], a->n[w], a->k, bx - base);
+        }
+    }
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void shelf_gpu_mcu_qsa_reduce_gate_rotate_b1(
+    const ::shelf::runtime::gpu_mcu::McuQsaReduceGateRotateArgs* a) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    constexpr uint32_t kQPerKv = 8u;
+    constexpr uint32_t kD = 256u;
+    constexpr uint32_t kPartialStride = kQPerKv * (2u + kD);
+    const uint32_t q_head = blockIdx.x;
+    const uint32_t d = threadIdx.x;
+    __shared__ float smem[kD];
+    if (q_head < a->q_heads) {
+        const uint32_t kv_head = q_head / kQPerKv;
+        const uint32_t local = q_head % kQPerKv;
+        const uint32_t splits = a->splits;
+        const float* base =
+            a->partials + static_cast<size_t>(kv_head) * splits * kPartialStride;
+        float m = -INFINITY;
+        for (uint32_t s = 0u; s < splits; ++s) {
+            m = fmaxf(m, base[static_cast<size_t>(s) * kPartialStride + local]);
+        }
+        float l = 0.0f;
+        float value = 0.0f;
+        if (m != -INFINITY) {
+            for (uint32_t s = 0u; s < splits; ++s) {
+                const size_t offset = static_cast<size_t>(s) * kPartialStride;
+                const float w = __expf(base[offset + local] - m);
+                l += w * base[offset + kQPerKv + local];
+                value += w * base[offset + 2u * kQPerKv + local * kD + d];
+            }
+        }
+        const float attn_val = l > 0.0f ? (value / l) : 0.0f;
+        const float g = bf16_value(a->gate + q_head * kD + d);
+        const float sig = __bfloat162float(__float2bfloat16(1.0f / (1.0f + __expf(-g))));
+        smem[d] = __bfloat162float(__float2bfloat16(attn_val * sig));
+    }
+    __syncthreads();
+    const uint32_t warp = d >> 5u;
+    const uint32_t lane = d & 31u;
+    if (q_head < a->q_heads && warp < 2u) {
+        const uint32_t c = q_head * 2u + warp;
+        const uint32_t off = c * 128u + lane * 4u;
+        const uint32_t soff = warp * 128u + lane * 4u;
+        const uint32x2_t sp = *reinterpret_cast<const uint32x2_t*>(a->suh + off);
+        const float v0 = smem[soff + 0u] *
+                         __half2float(__ushort_as_half(static_cast<uint16_t>(sp[0] & 0xFFFFu)));
+        const float v1 = smem[soff + 1u] *
+                         __half2float(__ushort_as_half(static_cast<uint16_t>(sp[0] >> 16u)));
+        const float v2 = smem[soff + 2u] *
+                         __half2float(__ushort_as_half(static_cast<uint16_t>(sp[1] & 0xFFFFu)));
+        const float v3 = smem[soff + 3u] *
+                         __half2float(__ushort_as_half(static_cast<uint16_t>(sp[1] >> 16u)));
+        exl3_rotate_quantize_128(
+            v0, v1, v2, v3, lane,
+            reinterpret_cast<uint8_t*>(a->codes) + off,
+            a->scales + c);
     }
     ::shelf::runtime::gpu_mcu::mcu_chain_done();
 }

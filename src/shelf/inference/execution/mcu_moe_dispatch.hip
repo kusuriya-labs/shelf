@@ -4,10 +4,12 @@
 #include <shelf/inference/execution/moe_dispatch.h>
 #include <shelf/inference/execution/physical_launch.h>
 #include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/state/state_spec.h>
 #include <shelf/kernels/fused/exl3/grouped.h>
 #include <shelf/kernels/fused/hyper_connection.h>
 #include <shelf/kernels/fused/moe/combine.h>
 #include <shelf/kernels/fused/moe/router.h>
+#include <shelf/kernels/optimized/attention/qsa_sparse.h>
 #include <shelf/kernels/optimized/gdn/conv1d.h>
 #include <shelf/kernels/optimized/gdn/recurrence.h>
 #include <shelf/kernels/optimized/linear/config.h>
@@ -46,13 +48,17 @@ using ::shelf::runtime::WeightSlot;
 
 constexpr OptimizedLaunchResult kNone{OptimizedLaunchKind::NotApplicable, 0u};
 constexpr uint32_t kMcuMoeMaxSlots = 512u;
-constexpr uint32_t kMcuGdnMaxChainSlots = 64u;
-constexpr uint32_t kMcuMaxChainLayers = 3u;
+constexpr uint32_t kMcuGdnMaxChainSlots = 16u;
+constexpr uint32_t kMcuMaxChainLayers = 40u;
 constexpr uint32_t kMcuMoeBaseNodes = 13u;
 constexpr uint32_t kMcuGdnLayerNodes = 21u;
-constexpr uint32_t kMcuGdnLayerPtrs = 18u;
+constexpr uint32_t kMcuGdnTemplatePc = kMcuMoeBaseNodes;
+constexpr uint32_t kMcuQsaTemplatePc = kMcuMoeBaseNodes + kMcuGdnLayerNodes;
+constexpr uint32_t kMcuGdnLayerPtrs = 20u;
 constexpr uint32_t kMcuTotalPlanNodes =
-    kMcuMoeBaseNodes + kMcuMaxChainLayers * kMcuGdnLayerNodes + 1u;
+    kMcuMoeBaseNodes + 2u * kMcuGdnLayerNodes + 1u;
+constexpr uint32_t kMcuTotalBindings =
+    kMcuMoeBaseNodes + kMcuMaxChainLayers * kMcuGdnLayerNodes;
 constexpr uint32_t kMcuTotalPtrArgs = 8u + kMcuMaxChainLayers * kMcuGdnLayerPtrs;
 constexpr uint32_t kMcuMoeBridgeSpinLimit = 4000000000u;
 
@@ -139,6 +145,12 @@ struct alignas(64) McuGdnMoeLayerPayload {
     krn::GdnConv1dSiluQkFusedArgs conv1d{};
     krn::GdnRecurrenceArgs recurrence{};
     mcu::McuGdnNormGateRotateArgs norm_gate_rot{};
+    mcu::McuExl3B1RotateQuadArgs qsa_rot_quad{};
+    mcu::McuExl3B1LinearQuadArgs qsa_qkv_idx{};
+    mcu::McuQsaPrepQkvKvAppendArgs qsa_prep_qkv{};
+    mcu::McuQsaSelectB1Args qsa_select{};
+    mcu::McuQsaSparseAttnB1Args qsa_attn{};
+    mcu::McuQsaReduceGateRotateArgs qsa_reduce_rot{};
     mcu::McuExl3B1LinearArgs out_proj{};
     krn::HyperApplyRmsNormArgs attn_apply{};
     krn::HyperReadFusedArgs mlp_hc{};
@@ -152,6 +164,9 @@ struct alignas(64) McuGdnMoeLayerPayload {
     const uint32_t* hit_count_ptr = nullptr;
     const uint32_t* hit_rows_ptr = nullptr;
     uint32_t group_capacity = 128u;
+    uint32_t is_qsa = 0u;
+    uint32_t qsa_attn_variant = 30u;
+    uint32_t qsa_attn_splits = 16u;
     uint32_t qkv_z_grid_x = 96u;
     uint32_t ba_grid_x = 8u;
     uint32_t conv_grid_x = 8u;
@@ -183,8 +198,13 @@ struct McuGdnMoeChainKey {
     const void* requests = nullptr;
     const void* conv_state = nullptr;
     const void* rec_state = nullptr;
+    const void* qsa_pooled_base = nullptr;
+    const void* kv_k_pool = nullptr;
+    const void* block_tables = nullptr;
+    const void* row_positions = nullptr;
     const void* qkv_codes[kMcuMaxChainLayers]{};
     const void* gate_codes[kMcuMaxChainLayers]{};
+    uint32_t qsa_splits_first = 0u;
     uint32_t starts_with_rmsnorm = 0u;
 
     bool operator==(const McuGdnMoeChainKey& o) const noexcept {
@@ -195,6 +215,11 @@ struct McuGdnMoeChainKey {
             last_norm_out != o.last_norm_out ||
             requests != o.requests || conv_state != o.conv_state ||
             rec_state != o.rec_state ||
+            qsa_pooled_base != o.qsa_pooled_base ||
+            kv_k_pool != o.kv_k_pool ||
+            block_tables != o.block_tables ||
+            row_positions != o.row_positions ||
+            qsa_splits_first != o.qsa_splits_first ||
             starts_with_rmsnorm != o.starts_with_rmsnorm) {
             return false;
         }
@@ -265,10 +290,12 @@ __device__ __forceinline__ void bridge_ring_and_wait(
     uint32_t* error_word,
     uint32_t rows,
     uint32_t entry_pc,
-    uint32_t stop_pc) {
+    uint32_t stop_pc,
+    uint32_t layer_count = 0u) {
     signals[3] = rows;
     signals[4] = entry_pc;
     signals[5] = stop_pc;
+    signals[6] = layer_count;
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
 
     const uint32_t epoch = atomicAdd(epoch_counter, 1u) + 1u;
@@ -429,6 +456,8 @@ __global__ void gpu_mcu_gdn_moe_bridge_kernel(
     mcu::McuPtrArg* ptr_args,
     mcu::McuMoEDynamicRule* rules,
     mcu::McuRuntimeNodeBinding* bindings,
+    mcu::McuLayerScheduleEntry* layer_schedule,
+    uint64_t* last_chain_ptr,
     uint32_t* epoch_counter,
     uint32_t* signals,
     uint32_t* error_word,
@@ -436,22 +465,43 @@ __global__ void gpu_mcu_gdn_moe_bridge_kernel(
     if (blockIdx.x != 0u) return;
     const uint32_t tid = threadIdx.x;
     const uint32_t n_layers = chain->layer_count;
+    const uint64_t cur_chain = reinterpret_cast<uint64_t>(chain);
+    const bool same_chain = (*last_chain_ptr == cur_chain);
 
-    if (tid < kMcuMoeBaseNodes) {
-        bindings[tid].enabled = 0u;
-    }
-    if (tid < kMcuMaxChainLayers) {
+    if (tid < n_layers) {
         const uint32_t l = tid;
-        const uint32_t pc0 = kMcuMoeBaseNodes + l * kMcuGdnLayerNodes;
-        if (l < n_layers) {
+        const uint32_t b0 = kMcuMoeBaseNodes + l * kMcuGdnLayerNodes;
+        if (same_chain) {
+            bindings[b0 + 15u].enabled = 1u;
+            bindings[b0 + 17u].enabled = 1u;
+        } else {
             const McuGdnMoeLayerPayload& lp = chain->layers[l];
             const uint32_t p0 = 8u + l * kMcuGdnLayerPtrs;
+
+            mcu::McuLayerScheduleEntry& sched = layer_schedule[l];
+            sched.entry_pc = lp.is_qsa != 0u ? kMcuQsaTemplatePc : kMcuGdnTemplatePc;
+            sched.stop_pc = sched.entry_pc + kMcuGdnLayerNodes;
+            sched.ptr_args_byte_offset =
+                l * kMcuGdnLayerPtrs * static_cast<uint32_t>(sizeof(mcu::McuPtrArg));
+            sched.bindings_offset = b0;
+            sched.rule_idx = 1u + l;
+
             ptr_args[p0 + 0u].ptr = reinterpret_cast<uint64_t>(&lp.attn_hc);
-            ptr_args[p0 + 1u].ptr = reinterpret_cast<uint64_t>(&lp.in_qkv_z);
-            ptr_args[p0 + 3u].ptr = reinterpret_cast<uint64_t>(&lp.in_ba);
-            ptr_args[p0 + 4u].ptr = reinterpret_cast<uint64_t>(&lp.conv1d);
-            ptr_args[p0 + 5u].ptr = reinterpret_cast<uint64_t>(&lp.recurrence);
-            ptr_args[p0 + 6u].ptr = reinterpret_cast<uint64_t>(&lp.norm_gate_rot);
+            if (lp.is_qsa != 0u) {
+                ptr_args[p0 + 1u].ptr = reinterpret_cast<uint64_t>(&lp.qsa_rot_quad);
+                ptr_args[p0 + 2u].ptr = reinterpret_cast<uint64_t>(&lp.qsa_qkv_idx);
+                ptr_args[p0 + 3u].ptr = reinterpret_cast<uint64_t>(&lp.qsa_prep_qkv);
+                ptr_args[p0 + 4u].ptr = reinterpret_cast<uint64_t>(&lp.qsa_select);
+                ptr_args[p0 + 5u].ptr = reinterpret_cast<uint64_t>(&lp.qsa_attn);
+                ptr_args[p0 + 6u].ptr = reinterpret_cast<uint64_t>(&lp.qsa_reduce_rot);
+            } else {
+                ptr_args[p0 + 1u].ptr = reinterpret_cast<uint64_t>(&lp.in_qkv_z);
+                ptr_args[p0 + 3u].ptr = reinterpret_cast<uint64_t>(&lp.in_ba);
+                ptr_args[p0 + 4u].ptr = reinterpret_cast<uint64_t>(&lp.conv1d);
+                ptr_args[p0 + 5u].ptr = reinterpret_cast<uint64_t>(&lp.recurrence);
+                ptr_args[p0 + 6u].ptr = reinterpret_cast<uint64_t>(&lp.norm_gate_rot);
+                ptr_args[p0 + 17u].ptr = reinterpret_cast<uint64_t>(&lp.rot_pair);
+            }
             ptr_args[p0 + 7u].ptr = reinterpret_cast<uint64_t>(&lp.out_proj);
             ptr_args[p0 + 8u].ptr = reinterpret_cast<uint64_t>(&lp.attn_apply);
             ptr_args[p0 + 9u].ptr = reinterpret_cast<uint64_t>(&lp.mlp_hc);
@@ -462,7 +512,6 @@ __global__ void gpu_mcu_gdn_moe_bridge_kernel(
             ptr_args[p0 + 14u].ptr = reinterpret_cast<uint64_t>(&lp.shared_down);
             ptr_args[p0 + 15u].ptr = reinterpret_cast<uint64_t>(&lp.routed_down);
             ptr_args[p0 + 16u].ptr = reinterpret_cast<uint64_t>(&lp.combine);
-            ptr_args[p0 + 17u].ptr = reinterpret_cast<uint64_t>(&lp.rot_pair);
 
             mcu::McuMoEDynamicRule& rule = rules[1u + l];
             rule.hit_count_ptr = lp.hit_count_ptr;
@@ -470,44 +519,55 @@ __global__ void gpu_mcu_gdn_moe_bridge_kernel(
             rule.group_capacity = lp.group_capacity;
             rule.dense_row_threshold = 4u;
             rule.target_count = 2u;
-            rule.target_pc[0] = pc0 + 15u;
-            rule.target_pc[1] = pc0 + 17u;
+            rule.target_pc[0] = b0 + 15u;
+            rule.target_pc[1] = b0 + 17u;
 
-            for (uint32_t j = 0u; j < kMcuGdnLayerNodes; ++j) {
-                bindings[pc0 + j].enabled = 1u;
+            auto set_b = [&](uint32_t off, uint16_t var_id, uint32_t gx, uint32_t gy = 1u) {
+                mcu::McuRuntimeNodeBinding& b = bindings[b0 + off];
+                b.enabled = 1u;
+                b.variant_id = var_id;
+                b.variant_override = 0xFFFFFFFFu;
+                b.workgroup_count_x = gx;
+                b.workgroup_count_y = gy;
+                b.workgroup_count_z = 1u;
+            };
+            set_b(0u, 14u, 62u);
+            if (lp.is_qsa != 0u) {
+                set_b(1u, 26u, 4u);
+                set_b(2u, 27u, 77u);
+                set_b(3u, 28u, 23u);
+                set_b(4u, 29u, 1u);
+                set_b(5u, static_cast<uint16_t>(lp.qsa_attn_variant), lp.qsa_attn_splits, 2u);
+                set_b(6u, 33u, 16u);
+            } else {
+                set_b(1u, 19u, 2u);
+                set_b(2u, 21u, lp.qkv_z_grid_x);
+                set_b(3u, 12u, lp.ba_grid_x);
+                set_b(4u, 16u, lp.conv_grid_x);
+                set_b(5u, 17u, lp.rec_grid_x);
+                set_b(6u, 20u, lp.norm_mul_grid_x);
             }
-            bindings[pc0 + 0u].workgroup_count_x = 62u;
-            bindings[pc0 + 1u].workgroup_count_x = 2u;
-            bindings[pc0 + 2u].workgroup_count_x = lp.qkv_z_grid_x;
-            bindings[pc0 + 3u].workgroup_count_x = lp.ba_grid_x;
-            bindings[pc0 + 4u].workgroup_count_x = lp.conv_grid_x;
-            bindings[pc0 + 5u].workgroup_count_x = lp.rec_grid_x;
-            bindings[pc0 + 6u].workgroup_count_x = lp.norm_mul_grid_x;
-            bindings[pc0 + 7u].workgroup_count_x = lp.out_proj_grid_x;
-            bindings[pc0 + 7u].workgroup_count_y = lp.out_proj_splits;
-            bindings[pc0 + 8u].workgroup_count_x = lp.out_proj_reduce_grid_x;
-            bindings[pc0 + 9u].workgroup_count_x = 4u;
-            bindings[pc0 + 10u].workgroup_count_x = 62u;
-            bindings[pc0 + 11u].workgroup_count_x = lp.pair_grid_x;
-            bindings[pc0 + 13u].workgroup_count_x = lp.shared_gu_grid_x;
-            bindings[pc0 + 15u].workgroup_count_x = lp.gateup_grid_x;
-            bindings[pc0 + 15u].workgroup_count_y = 1u;
-            bindings[pc0 + 15u].workgroup_count_z = 1u;
-            bindings[pc0 + 16u].workgroup_count_x = lp.shared_down_grid_x;
-            bindings[pc0 + 17u].workgroup_count_x = lp.down_grid_x;
-            bindings[pc0 + 17u].workgroup_count_y = 1u;
-            bindings[pc0 + 17u].workgroup_count_z = 1u;
-        } else {
-            for (uint32_t j = 0u; j < kMcuGdnLayerNodes; ++j) {
-                bindings[pc0 + j].enabled = 0u;
-            }
+            set_b(7u, 22u, lp.out_proj_grid_x, lp.out_proj_splits);
+            set_b(8u, 23u, lp.out_proj_reduce_grid_x);
+            set_b(9u, 15u, 4u);
+            set_b(10u, 14u, 62u);
+            set_b(11u, 12u, lp.pair_grid_x);
+            set_b(12u, 0u, 1u);
+            set_b(13u, 8u, lp.shared_gu_grid_x);
+            set_b(14u, 0u, 1u);
+            set_b(15u, 2u, lp.gateup_grid_x);
+            set_b(16u, 25u, lp.shared_down_grid_x);
+            set_b(17u, 24u, lp.down_grid_x);
+            set_b(18u, 0u, 1u);
+            set_b(19u, 0u, 1u);
+            set_b(20u, 0u, 1u);
         }
     }
     __syncthreads();
     if (tid == 0u) {
+        if (!same_chain) *last_chain_ptr = cur_chain;
         bridge_ring_and_wait(epoch_counter, signals, error_word, 1u,
-                             kMcuMoeBaseNodes,
-                             kMcuMoeBaseNodes + n_layers * kMcuGdnLayerNodes);
+                             0u, 0u, n_layers);
     }
 }
 
@@ -542,6 +602,14 @@ struct McuMoeDeviceRuntime {
     mcu::GpuMcuAqlCodeObject co_b1_r8_reduce;
     mcu::GpuMcuAqlCodeObject co_b1_routed_down;
     mcu::GpuMcuAqlCodeObject co_b1_shared_down;
+    mcu::GpuMcuAqlCodeObject co_b1_rot_quad;
+    mcu::GpuMcuAqlCodeObject co_b1_r8_quad_s1;
+    mcu::GpuMcuAqlCodeObject co_qsa_prep_qkv;
+    mcu::GpuMcuAqlCodeObject co_qsa_select;
+    mcu::GpuMcuAqlCodeObject co_qsa_attn_rotg4;
+    mcu::GpuMcuAqlCodeObject co_qsa_attn_bf16;
+    mcu::GpuMcuAqlCodeObject co_qsa_attn_fp8;
+    mcu::GpuMcuAqlCodeObject co_qsa_reduce_gate_rot;
     mcu::GpuMcuFsm fsm;
 
     void* vram_kernarg = nullptr;
@@ -554,6 +622,7 @@ struct McuMoeDeviceRuntime {
     mcu::GpuMcuRetainedPacket* retained = nullptr;
     mcu::McuKernargSourceDesc* sources = nullptr;
     mcu::McuRuntimeNodeBinding* bindings = nullptr;
+    mcu::McuLayerScheduleEntry* layer_schedule = nullptr;
     mcu::McuMoEDynamicRule* rules = nullptr;
     mcu::McuPtrArg* ptr_args = nullptr;
     McuMoeSlotPayload* slot_pool = nullptr;
@@ -568,10 +637,37 @@ struct McuMoeDeviceRuntime {
     float* b1_scales0 = nullptr;
     int8_t* b1_codes1 = nullptr;
     float* b1_scales1 = nullptr;
+    int8_t* b1_codes2 = nullptr;
+    float* b1_scales2 = nullptr;
+    int8_t* b1_codes3 = nullptr;
+    float* b1_scales3 = nullptr;
     float* b1_yprime = nullptr;
+    int32_t* qsa_dense_blocks = nullptr;
+    uint32_t* qsa_dense_counts = nullptr;
+    float* qsa_partials = nullptr;
+    ::shelf::bf16_t* qsa_scratch_bf16 = nullptr;
 
     uint32_t* signals_dev = nullptr;
     uint32_t* epoch_counter_dev = nullptr;
+    uint64_t* last_chain_dev = nullptr;
+
+    struct FastChainCacheEntry {
+        const Program* program = nullptr;
+        size_t dispatch_index = 0u;
+        size_t dispatch_end = 0u;
+        bool starts_with_rmsnorm = false;
+        const void* workspace = nullptr;
+        const void* weights = nullptr;
+        const void* row_sequence_slots = nullptr;
+        const void* row_positions = nullptr;
+        const void* requests = nullptr;
+        const void* error_word = nullptr;
+        uint32_t qsa_splits = 0u;
+        uint32_t out_proj_splits = 0u;
+        uint32_t consumed = 0u;
+        McuGdnMoeChainPayload* dev_chain = nullptr;
+    };
+    std::vector<FastChainCacheEntry> fast_chain_cache;
 
     std::vector<McuMoeSlotKey> slot_keys;
     uint32_t next_slot = 0u;
@@ -604,6 +700,9 @@ struct McuMoeDeviceRuntime {
         const mcu::GpuMcuWorkerImage img_hc = mcu::gpu_mcu_hyper_connection_image();
         const mcu::GpuMcuWorkerImage img_conv = mcu::gpu_mcu_gdn_conv1d_image();
         const mcu::GpuMcuWorkerImage img_rec = mcu::gpu_mcu_gdn_recurrence_image();
+        const mcu::GpuMcuWorkerImage img_qsa_kc = mcu::gpu_mcu_qsa_key_cache_image();
+        const mcu::GpuMcuWorkerImage img_qsa_sel = mcu::gpu_mcu_qsa_select_image();
+        const mcu::GpuMcuWorkerImage img_qsa_sp = mcu::gpu_mcu_qsa_sparse_image();
 
         auto r0 = mcu::GpuMcuAqlCodeObject::load_memory(
             queue, img_router.data, img_router.bytes, mcu::kGpuMcuMoeDecodePlan256Symbol);
@@ -657,13 +756,30 @@ struct McuMoeDeviceRuntime {
             queue, img_exl3.data, img_exl3.bytes, mcu::kGpuMcuExl3B1RoutedDownR8Symbol);
         auto r25 = mcu::GpuMcuAqlCodeObject::load_memory(
             queue, img_exl3.data, img_exl3.bytes, mcu::kGpuMcuExl3B1SharedDownR8Symbol);
+        auto r26 = mcu::GpuMcuAqlCodeObject::load_memory(
+            queue, img_exl3.data, img_exl3.bytes, mcu::kGpuMcuExl3B1RotateQuadSymbol);
+        auto r27 = mcu::GpuMcuAqlCodeObject::load_memory(
+            queue, img_exl3.data, img_exl3.bytes, mcu::kGpuMcuExl3B1R8NMajorQuadS1Symbol);
+        auto r28 = mcu::GpuMcuAqlCodeObject::load_memory(
+            queue, img_qsa_kc.data, img_qsa_kc.bytes, mcu::kGpuMcuQsaPrepQkvKvAppendB1Symbol);
+        auto r29 = mcu::GpuMcuAqlCodeObject::load_memory(
+            queue, img_qsa_sel.data, img_qsa_sel.bytes, mcu::kGpuMcuQsaSelectB1Symbol);
+        auto r30 = mcu::GpuMcuAqlCodeObject::load_memory(
+            queue, img_qsa_sp.data, img_qsa_sp.bytes, mcu::kGpuMcuQsaSparseAttnRotG4B1Symbol);
+        auto r31 = mcu::GpuMcuAqlCodeObject::load_memory(
+            queue, img_qsa_sp.data, img_qsa_sp.bytes, mcu::kGpuMcuQsaSparseAttnBf16B1Symbol);
+        auto r32 = mcu::GpuMcuAqlCodeObject::load_memory(
+            queue, img_qsa_sp.data, img_qsa_sp.bytes, mcu::kGpuMcuQsaSparseAttnFp8B1Symbol);
+        auto r33 = mcu::GpuMcuAqlCodeObject::load_memory(
+            queue, img_exl3.data, img_exl3.bytes, mcu::kGpuMcuQsaReduceGateRotateB1Symbol);
         if (!r0.ok() || !r1.ok() || !r2.ok() || !r3.ok() || !r4.ok() || !r5.ok() ||
             !r6.ok() || !r8.ok() || !r9.ok() || !r10.ok() || !r11.ok() || !r12.ok() ||
             !r13.ok() || !r14.ok() || !r15.ok() || !r16.ok() || !r17.ok() || !r18.ok() ||
             !r19.ok() || !r20.ok() || !r21.ok() || !r22.ok() || !r23.ok() ||
-            !r24.ok() || !r25.ok()) {
+            !r24.ok() || !r25.ok() || !r26.ok() || !r27.ok() || !r28.ok() ||
+            !r29.ok() || !r30.ok() || !r31.ok() || !r32.ok() || !r33.ok()) {
             (void)shutdown();
-            return Status::invalid_state("failed to load MoE/GDN GPU-MCU HSACO kernels",
+            return Status::invalid_state("failed to load MoE/GDN/QSA GPU-MCU HSACO kernels",
                                          __FILE__, __LINE__);
         }
         co_router256 = r0.release();
@@ -691,10 +807,18 @@ struct McuMoeDeviceRuntime {
         co_b1_r8_reduce = r23.release();
         co_b1_routed_down = r24.release();
         co_b1_shared_down = r25.release();
+        co_b1_rot_quad = r26.release();
+        co_b1_r8_quad_s1 = r27.release();
+        co_qsa_prep_qkv = r28.release();
+        co_qsa_select = r29.release();
+        co_qsa_attn_rotg4 = r30.release();
+        co_qsa_attn_bf16 = r31.release();
+        co_qsa_attn_fp8 = r32.release();
+        co_qsa_reduce_gate_rot = r33.release();
 
         constexpr uint32_t kNodeCount = kMcuTotalPlanNodes;
-        constexpr uint32_t kVariantCount = 26u;
-        constexpr uint32_t kKernargSlots = 128u;
+        constexpr uint32_t kVariantCount = 34u;
+        constexpr uint32_t kKernargSlots = 64u;
         constexpr uint32_t kRuleCount = 1u + kMcuMaxChainLayers;
         constexpr std::size_t kSlotStride = 512u;
 
@@ -707,7 +831,8 @@ struct McuMoeDeviceRuntime {
             hipMalloc(reinterpret_cast<void**>(&variants), kVariantCount * sizeof(mcu::McuKernelVariantDesc)) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&retained), kVariantCount * sizeof(mcu::GpuMcuRetainedPacket)) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&sources), kNodeCount * sizeof(mcu::McuKernargSourceDesc)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&bindings), kNodeCount * sizeof(mcu::McuRuntimeNodeBinding)) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&bindings), kMcuTotalBindings * sizeof(mcu::McuRuntimeNodeBinding)) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&layer_schedule), kMcuMaxChainLayers * sizeof(mcu::McuLayerScheduleEntry)) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&rules), kRuleCount * sizeof(mcu::McuMoEDynamicRule)) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&ptr_args), kMcuTotalPtrArgs * sizeof(mcu::McuPtrArg)) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&slot_pool), kMcuMoeMaxSlots * sizeof(McuMoeSlotPayload)) != hipSuccess ||
@@ -723,9 +848,18 @@ struct McuMoeDeviceRuntime {
             hipMalloc(reinterpret_cast<void**>(&b1_scales0), 64u * sizeof(float)) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&b1_codes1), 8192u) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&b1_scales1), 64u * sizeof(float)) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&b1_codes2), 8192u) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&b1_scales2), 64u * sizeof(float)) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&b1_codes3), 8192u) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&b1_scales3), 64u * sizeof(float)) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&b1_yprime), 4u * 8192u * sizeof(float)) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&qsa_dense_blocks), 512u * sizeof(int32_t)) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&qsa_dense_counts), 4u * sizeof(uint32_t)) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&qsa_partials), 2u * 32u * 2064u * sizeof(float)) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&qsa_scratch_bf16), 32768u * sizeof(::shelf::bf16_t)) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&signals_dev), 8u * sizeof(uint32_t)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&epoch_counter_dev), sizeof(uint32_t)) != hipSuccess) {
+            hipMalloc(reinterpret_cast<void**>(&epoch_counter_dev), sizeof(uint32_t)) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&last_chain_dev), sizeof(uint64_t)) != hipSuccess) {
             (void)shutdown();
             return Status::hip_error("hipMalloc(mcu moe runtime)", "allocation failed",
                                      __FILE__, __LINE__);
@@ -740,7 +874,11 @@ struct McuMoeDeviceRuntime {
         (void)hipMemsetAsync(hc_work_dev, 0, sizeof(krn::HyperReadWorkState), copy_stream);
         (void)hipMemsetAsync(signals_dev, 0, 8u * sizeof(uint32_t), copy_stream);
         (void)hipMemsetAsync(epoch_counter_dev, 0, sizeof(uint32_t), copy_stream);
+        (void)hipMemsetAsync(last_chain_dev, 0, sizeof(uint64_t), copy_stream);
         (void)hipMemsetAsync(ptr_args, 0, kMcuTotalPtrArgs * sizeof(mcu::McuPtrArg), copy_stream);
+        (void)hipMemsetAsync(layer_schedule, 0,
+                             kMcuMaxChainLayers * sizeof(mcu::McuLayerScheduleEntry), copy_stream);
+        (void)hipMemsetAsync(qsa_dense_counts, 0, 4u * sizeof(uint32_t), copy_stream);
 
         std::array<uint32_t, 20u> h_shared_plan{};
         h_shared_plan[0] = 0u;
@@ -751,7 +889,7 @@ struct McuMoeDeviceRuntime {
 
         std::array<mcu::McuPlanNode, kNodeCount> h_plan{};
         std::array<mcu::McuKernargSourceDesc, kNodeCount> h_srcs{};
-        std::array<mcu::McuRuntimeNodeBinding, kNodeCount> h_bind{};
+        std::vector<mcu::McuRuntimeNodeBinding> h_bind(kMcuTotalBindings);
 
         auto set_src = [&](uint32_t pc, uint32_t ptr_idx) {
             h_srcs[pc] = mcu::McuKernargSourceDesc{
@@ -834,52 +972,70 @@ struct McuMoeDeviceRuntime {
         h_bind[8].variant_id = 3u;
         h_bind[10].variant_id = 10u;
 
-        for (uint32_t l = 0u; l < kMcuMaxChainLayers; ++l) {
-            const uint32_t pc0 = kMcuMoeBaseNodes + l * kMcuGdnLayerNodes;
-            const uint32_t p0 = 8u + l * kMcuGdnLayerPtrs;
-            auto def_node = [&](uint32_t off, uint16_t var_id, uint32_t flags,
-                                int32_t ptr_off, uint32_t gx = 1u) {
-                const uint32_t pc = pc0 + off;
+        {
+            const uint32_t p0 = 8u;
+            const uint32_t kChain = mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable;
+            const uint32_t kChainL1 = kChain | mcu::kMcuNodeChainLane1;
+            auto def_node = [&](uint32_t base_pc, uint32_t off, uint16_t var_id, uint32_t flags,
+                                int32_t ptr_off) {
+                const uint32_t pc = base_pc + off;
                 h_plan[pc].variant_id = var_id;
                 h_plan[pc].completion_slot = 0u;
                 h_plan[pc].flags = flags;
                 h_plan[pc].next = static_cast<uint16_t>(pc + 1u);
                 if (ptr_off >= 0) set_src(pc, p0 + static_cast<uint32_t>(ptr_off));
-                h_bind[pc].enabled = 0u;
-                h_bind[pc].variant_id = var_id;
-                h_bind[pc].workgroup_count_x = gx;
-                h_bind[pc].workgroup_count_y = 1u;
-                h_bind[pc].workgroup_count_z = 1u;
             };
-            const uint32_t kChain = mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable;
-            const uint32_t kChainL1 = kChain | mcu::kMcuNodeChainLane1;
 
-            def_node(0u, 14u, kChain, 0, 62u);
-            def_node(1u, 19u, kChain, 17, 2u);
-            def_node(2u, 21u, kChain, 1, 96u);
-            def_node(3u, 12u, kChain, 3, 8u);
-            def_node(4u, 16u, kChain, 4, 8u);
-            def_node(5u, 17u, kChain, 5, 128u);
-            def_node(6u, 20u, kChain, 6, 4u);
-            def_node(7u, 22u, kChain, 7, 32u);
-            def_node(8u, 23u, kChain, 7, 16u);
-            def_node(9u, 15u, kChain, 8, 4u);
-            def_node(10u, 14u, kChain, 9, 62u);
-            def_node(11u, 12u, kChain | mcu::kMcuNodeChainSignal, 10, 33u);
-            def_node(12u, 0u, mcu::kMcuNodeWaitChain, -1);
-            def_node(13u, 8u, kChainL1, 11, 4u);
-            def_node(14u, 0u, mcu::kMcuNodeInWgpRouter, 12);
-            h_plan[pc0 + 14u].input_slot = static_cast<uint16_t>(1u + l);
-            def_node(15u, 2u, kChain | mcu::kMcuNodeDynamicMoE, 13, 4u);
-            def_node(16u, 25u, kChainL1 | mcu::kMcuNodeChainSignal, 14, 16u);
-            def_node(17u, 24u, kChain | mcu::kMcuNodeDynamicMoE | mcu::kMcuNodeChainSignal, 15, 16u);
-            def_node(18u, 0u, mcu::kMcuNodeWaitChain | mcu::kMcuNodeChainLane1, -1);
-            def_node(19u, 0u, mcu::kMcuNodeWaitChain, -1);
-            def_node(20u, 0u, mcu::kMcuNodeInWgpCombineHc4, 16);
+            const uint32_t g = kMcuGdnTemplatePc;
+            def_node(g, 0u, 14u, kChain, 0);
+            def_node(g, 1u, 19u, kChain, 17);
+            def_node(g, 2u, 21u, kChain, 1);
+            def_node(g, 3u, 12u, kChain, 3);
+            def_node(g, 4u, 16u, kChain, 4);
+            def_node(g, 5u, 17u, kChain, 5);
+            def_node(g, 6u, 20u, kChain, 6);
+            def_node(g, 7u, 22u, kChain, 7);
+            def_node(g, 8u, 23u, kChain, 7);
+            def_node(g, 9u, 15u, kChain, 8);
+            def_node(g, 10u, 14u, kChain, 9);
+            def_node(g, 11u, 12u, kChain | mcu::kMcuNodeChainSignal, 10);
+            def_node(g, 12u, 0u, mcu::kMcuNodeWaitChain, -1);
+            def_node(g, 13u, 8u, kChainL1, 11);
+            def_node(g, 14u, 0u, mcu::kMcuNodeInWgpRouter, 12);
+            h_plan[g + 14u].input_slot = 0u;
+            def_node(g, 15u, 2u, kChain | mcu::kMcuNodeDynamicMoE, 13);
+            def_node(g, 16u, 25u, kChainL1 | mcu::kMcuNodeChainSignal, 14);
+            def_node(g, 17u, 24u, kChain | mcu::kMcuNodeDynamicMoE | mcu::kMcuNodeChainSignal, 15);
+            def_node(g, 18u, 0u, mcu::kMcuNodeWaitChain | mcu::kMcuNodeChainLane1, -1);
+            def_node(g, 19u, 0u, mcu::kMcuNodeWaitChain, -1);
+            def_node(g, 20u, 0u, mcu::kMcuNodeInWgpCombineHc4, 16);
+
+            const uint32_t q = kMcuQsaTemplatePc;
+            def_node(q, 0u, 14u, kChain, 0);
+            def_node(q, 1u, 26u, kChain, 1);
+            def_node(q, 2u, 27u, kChain, 2);
+            def_node(q, 3u, 28u, kChain, 3);
+            def_node(q, 4u, 29u, kChain, 4);
+            def_node(q, 5u, 30u, kChain, 5);
+            def_node(q, 6u, 33u, kChain, 6);
+            def_node(q, 7u, 22u, kChain, 7);
+            def_node(q, 8u, 23u, kChain, 7);
+            def_node(q, 9u, 15u, kChain, 8);
+            def_node(q, 10u, 14u, kChain, 9);
+            def_node(q, 11u, 12u, kChain | mcu::kMcuNodeChainSignal, 10);
+            def_node(q, 12u, 0u, mcu::kMcuNodeWaitChain, -1);
+            def_node(q, 13u, 8u, kChainL1, 11);
+            def_node(q, 14u, 0u, mcu::kMcuNodeInWgpRouter, 12);
+            h_plan[q + 14u].input_slot = 0u;
+            def_node(q, 15u, 2u, kChain | mcu::kMcuNodeDynamicMoE, 13);
+            def_node(q, 16u, 25u, kChainL1 | mcu::kMcuNodeChainSignal, 14);
+            def_node(q, 17u, 24u, kChain | mcu::kMcuNodeDynamicMoE | mcu::kMcuNodeChainSignal, 15);
+            def_node(q, 18u, 0u, mcu::kMcuNodeWaitChain | mcu::kMcuNodeChainLane1, -1);
+            def_node(q, 19u, 0u, mcu::kMcuNodeWaitChain, -1);
+            def_node(q, 20u, 0u, mcu::kMcuNodeInWgpCombineHc4, 16);
         }
 
         h_plan[kNodeCount - 1u].flags = mcu::kMcuNodeEnd;
-        h_bind[kNodeCount - 1u].enabled = 1u;
 
         const mcu::AqlMemoryPolicy worker_policy =
             env_u32_or("SHELF_MCU_FAST_AQL_POLICY", 0u) != 0u
@@ -925,6 +1081,17 @@ struct McuMoeDeviceRuntime {
                                      mcu::AqlHiddenArgsPolicy::IfFits, 1u, 1u),
             mcu::make_kernel_variant(25u, co_b1_shared_down.metadata(), 0u, 256u, 16u, worker_policy,
                                      mcu::AqlHiddenArgsPolicy::IfFits, 1u, 1u),
+            mcu::make_kernel_variant(26u, co_b1_rot_quad.metadata(), 0u, 256u, 4u, worker_policy),
+            mcu::make_kernel_variant(27u, co_b1_r8_quad_s1.metadata(), 0u, 256u, 77u, worker_policy),
+            mcu::make_kernel_variant(28u, co_qsa_prep_qkv.metadata(), 0u, 128u, 23u, worker_policy),
+            mcu::make_kernel_variant(29u, co_qsa_select.metadata(), 0u, 128u, 1u, worker_policy),
+            mcu::make_kernel_variant(30u, co_qsa_attn_rotg4.metadata(), 0u, 128u, 16u, worker_policy,
+                                     mcu::AqlHiddenArgsPolicy::IfFits, 2u, 1u),
+            mcu::make_kernel_variant(31u, co_qsa_attn_bf16.metadata(), 0u, 128u, 16u, worker_policy,
+                                     mcu::AqlHiddenArgsPolicy::IfFits, 2u, 1u),
+            mcu::make_kernel_variant(32u, co_qsa_attn_fp8.metadata(), 0u, 128u, 16u, worker_policy,
+                                     mcu::AqlHiddenArgsPolicy::IfFits, 2u, 1u),
+            mcu::make_kernel_variant(33u, co_qsa_reduce_gate_rot.metadata(), 0u, 256u, 16u, worker_policy),
         };
         std::array<mcu::GpuMcuRetainedPacket, kVariantCount> h_ret{};
         for (uint32_t i = 0; i < kVariantCount; ++i) h_ret[i] = h_vars[i].packet;
@@ -936,12 +1103,12 @@ struct McuMoeDeviceRuntime {
         h_rules[0].target_pc[0] = 6u;
         h_rules[0].target_pc[1] = 8u;
         for (uint32_t l = 0u; l < kMcuMaxChainLayers; ++l) {
-            const uint32_t pc0 = kMcuMoeBaseNodes + l * kMcuGdnLayerNodes;
+            const uint32_t b0 = kMcuMoeBaseNodes + l * kMcuGdnLayerNodes;
             h_rules[1u + l].group_capacity = 128u;
             h_rules[1u + l].dense_row_threshold = 4u;
             h_rules[1u + l].target_count = 2u;
-            h_rules[1u + l].target_pc[0] = pc0 + 15u;
-            h_rules[1u + l].target_pc[1] = pc0 + 17u;
+            h_rules[1u + l].target_pc[0] = b0 + 15u;
+            h_rules[1u + l].target_pc[1] = b0 + 17u;
         }
 
         if (hipMemcpyAsync(plan, h_plan.data(), sizeof(h_plan),
@@ -952,7 +1119,8 @@ struct McuMoeDeviceRuntime {
                            hipMemcpyHostToDevice, copy_stream) != hipSuccess ||
             hipMemcpyAsync(sources, h_srcs.data(), sizeof(h_srcs),
                            hipMemcpyHostToDevice, copy_stream) != hipSuccess ||
-            hipMemcpyAsync(bindings, h_bind.data(), sizeof(h_bind),
+            hipMemcpyAsync(bindings, h_bind.data(),
+                           h_bind.size() * sizeof(mcu::McuRuntimeNodeBinding),
                            hipMemcpyHostToDevice, copy_stream) != hipSuccess ||
             hipMemcpyAsync(rules, h_rules.data(), sizeof(h_rules),
                            hipMemcpyHostToDevice, copy_stream) != hipSuccess ||
@@ -976,7 +1144,9 @@ struct McuMoeDeviceRuntime {
         cfg.variants = variants;
         cfg.variant_count = kVariantCount;
         cfg.runtime_node_bindings = bindings;
-        cfg.runtime_node_binding_count = kNodeCount;
+        cfg.runtime_node_binding_count = kMcuTotalBindings;
+        cfg.layer_schedule = layer_schedule;
+        cfg.layer_schedule_count = kMcuMaxChainLayers;
         cfg.kernarg_sources = sources;
         cfg.kernarg_source_count = kNodeCount;
         cfg.moe_rules = rules;
@@ -1010,6 +1180,7 @@ struct McuMoeDeviceRuntime {
         cfg.result_code = signals_dev + 2;
         cfg.external_active_rows = signals_dev + 3;
         cfg.external_pc_range = signals_dev + 4;
+        cfg.external_layer_count = signals_dev + 6;
         cfg.device_run_ctx = device_run_ctx;
         cfg.external_signal_agent_scope = 1u;
 
@@ -1112,6 +1283,7 @@ struct McuMoeDeviceRuntime {
         free_dev(retained);
         free_dev(sources);
         free_dev(bindings);
+        free_dev(layer_schedule);
         free_dev(rules);
         free_dev(ptr_args);
         free_dev(slot_pool);
@@ -1126,9 +1298,27 @@ struct McuMoeDeviceRuntime {
         free_dev(b1_scales0);
         free_dev(b1_codes1);
         free_dev(b1_scales1);
+        free_dev(b1_codes2);
+        free_dev(b1_scales2);
+        free_dev(b1_codes3);
+        free_dev(b1_scales3);
         free_dev(b1_yprime);
+        free_dev(qsa_dense_blocks);
+        free_dev(qsa_dense_counts);
+        free_dev(qsa_partials);
+        free_dev(qsa_scratch_bf16);
         free_dev(signals_dev);
         free_dev(epoch_counter_dev);
+        free_dev(last_chain_dev);
+        fast_chain_cache.clear();
+        note(co_qsa_reduce_gate_rot.shutdown());
+        note(co_qsa_attn_fp8.shutdown());
+        note(co_qsa_attn_bf16.shutdown());
+        note(co_qsa_attn_rotg4.shutdown());
+        note(co_qsa_select.shutdown());
+        note(co_qsa_prep_qkv.shutdown());
+        note(co_b1_r8_quad_s1.shutdown());
+        note(co_b1_rot_quad.shutdown());
         note(co_b1_shared_down.shutdown());
         note(co_b1_routed_down.shutdown());
         note(co_b1_r8_reduce.shutdown());
@@ -1182,6 +1372,23 @@ bool exl3_4bpw_grouped_weight_ok(const WeightSlot& w) noexcept {
            w.payload.exl3.ka == 4u && w.payload.exl3.half_rate == 0u &&
            w.payload.exl3.exl3_mod4_packed == 0u &&
            w.output_col_total == 0u &&
+           (w.rows % krn::kExl3W16A16OutBlock) == 0u &&
+           (w.cols % 128u) == 0u;
+}
+
+bool exl3_4_or_6bpw_dense_weight_ok(const WeightSlot& w) noexcept {
+    return w.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+           ::shelf::quantization::resolve_compute_policy(w.format, w.compute) ==
+               ::shelf::quantization::ComputePolicy::Int8AccumI32 &&
+           w.payload.exl3.codes != nullptr && w.payload.exl3.suh != nullptr &&
+           w.payload.exl3.svh != nullptr &&
+           w.experts == 1u && w.exl3_rate_blocks() == nullptr &&
+           !w.has_exl3_linear_dense2b() &&
+           (w.payload.exl3.ka == 4u || w.payload.exl3.ka == 6u) &&
+           w.payload.exl3.half_rate == 0u &&
+           w.payload.exl3.exl3_mod4_packed == 0u &&
+           w.output_col_total == 0u && w.output_col_offset == 0u &&
+           w.k_padded == w.cols &&
            (w.rows % krn::kExl3W16A16OutBlock) == 0u &&
            (w.cols % 128u) == 0u;
 }
@@ -1459,172 +1666,58 @@ bool match_hc_read_r1(
     return true;
 }
 
-bool match_one_gdn_moe_layer_r1(
+uint32_t choose_qsa_splits(const HostExecutionContext& ctx) noexcept {
+    static const uint32_t env_sp = env_u32_or("SHELF_MCU_QSA_SPLITS", 0u);
+    if (env_sp >= 1u && env_sp <= 32u) return env_sp;
+    const uint32_t vis = ctx.spec.max_visible_tokens;
+    const uint32_t vis_blocks = (vis + 3u) / 4u;
+    if (vis != 0u && vis_blocks <= 64u) return 4u;
+    if (vis != 0u && vis_blocks <= 256u) return 8u;
+    return 16u;
+}
+
+uint32_t choose_out_proj_splits() noexcept {
+    static const uint32_t sp = [] {
+        const uint32_t v = env_u32_or("SHELF_MCU_OUT_PROJ_SPLITS", 4u);
+        return (v == 2u || v == 4u) ? v : 4u;
+    }();
+    return sp;
+}
+
+const ::shelf::runtime::StateBinding* find_state_binding_local(
     const Program& program,
-    size_t pos,
+    uint32_t descriptor_slot) noexcept {
+    if (descriptor_slot == 0u) return nullptr;
+    for (const auto& state : program.states) {
+        if (state.slot + 1u == descriptor_slot) return &state;
+    }
+    return nullptr;
+}
+
+bool match_attn_apply_and_moe_r1(
+    const Program& program,
+    size_t ha_pos,
     size_t end,
     const HostExecutionContext& ctx,
     McuMoeDeviceRuntime* rt,
-    bool starts_with_rmsnorm,
+    uint32_t attn_out_slot,
+    uint32_t attn_inj_slot,
+    const HostResolvedValue& v_aout,
     McuGdnMoeLayerPayload& out,
     bool& out_ended_with_rmsnorm,
     size_t& out_next_pos) {
-    out = McuGdnMoeLayerPayload{};
-    out_ended_with_rmsnorm = false;
-
-    uint32_t attn_mixed_slot = 0u;
-    uint32_t attn_inj_slot = 0u;
-    size_t cur = pos;
-    if (!match_hc_read_r1(program, pos, end, ctx, starts_with_rmsnorm,
-                          rt->hc_work_dev, out.attn_hc, attn_mixed_slot,
-                          attn_inj_slot, cur)) {
-        return false;
-    }
-
-    if (cur + 14u + 2u + 6u + 2u + 14u > end) return false;
-    const auto& g0 = program.dispatches[cur + 0u];
-    const auto& g1 = program.dispatches[cur + 1u];
-    const auto& g2 = program.dispatches[cur + 2u];
-    const auto& g3 = program.dispatches[cur + 3u];
-    const auto& g4 = program.dispatches[cur + 4u];
-    const auto& g5 = program.dispatches[cur + 5u];
-    const auto& g6 = program.dispatches[cur + 6u];
-    const auto& g7 = program.dispatches[cur + 7u];
-    const auto& g8 = program.dispatches[cur + 8u];
-    const auto& g9 = program.dispatches[cur + 9u];
-    const auto& g10 = program.dispatches[cur + 10u];
-    const auto& g11 = program.dispatches[cur + 11u];
-    const auto& g12 = program.dispatches[cur + 12u];
-    const auto& g13 = program.dispatches[cur + 13u];
-
-    if (g0.kernel_id != KernelId::LINEAR_EXL3_INT8 || g0.input_count != 1u ||
-        g0.output_count != 1u || g0.input_slots[0] != attn_mixed_slot ||
-        g1.kernel_id != KernelId::LINEAR_EXL3_INT8 || g1.input_count != 1u ||
-        g1.output_count != 1u || g1.input_slots[0] != attn_mixed_slot ||
-        g2.kernel_id != KernelId::LINEAR_BF16 || g2.input_count != 1u ||
-        g2.output_count != 1u || g2.input_slots[0] != attn_mixed_slot ||
-        g3.kernel_id != KernelId::LINEAR_BF16 || g3.input_count != 1u ||
-        g3.output_count != 1u || g3.input_slots[0] != attn_mixed_slot ||
-        g4.kernel_id != KernelId::STATEFUL_CAUSAL_CONV1D || g4.input_count != 1u ||
-        g4.output_count != 1u || g4.input_slots[0] != g0.output_slots[0] ||
-        g5.kernel_id != KernelId::SILU || g5.input_count != 1u ||
-        g5.output_count != 1u || g5.input_slots[0] != g4.output_slots[0] ||
-        g6.kernel_id != KernelId::L2_NORMALIZE || g6.input_count != 1u ||
-        g6.output_count != 1u || g6.group_size != 128u ||
-        g7.kernel_id != KernelId::L2_NORMALIZE || g7.input_count != 1u ||
-        g7.output_count != 1u || g7.group_size != 128u ||
-        g8.kernel_id != KernelId::SCALE || g8.input_count != 1u ||
-        g8.output_count != 1u || g8.input_slots[0] != g6.output_slots[0] ||
-        g9.kernel_id != KernelId::GDN_RECURRENCE || g9.input_count != 5u ||
-        g9.output_count != 1u ||
-        g9.input_slots[0] != g8.output_slots[0] ||
-        g9.input_slots[1] != g7.output_slots[0] ||
-        g9.input_slots[3] != g3.output_slots[0] ||
-        g9.input_slots[4] != g2.output_slots[0] ||
-        g10.kernel_id != KernelId::RMS_NORM || g10.input_count != 1u ||
-        g10.output_count != 1u || g10.input_slots[0] != g9.output_slots[0] ||
-        g10.group_size != 128u ||
-        g10.flags != static_cast<uint32_t>(::shelf::runtime::RmsNormWeightMode::DIRECT) ||
-        g11.kernel_id != KernelId::SIGMOID || g11.input_count != 1u ||
-        g11.output_count != 1u || g11.input_slots[0] != g1.output_slots[0] ||
-        g12.kernel_id != KernelId::MUL || g12.input_count != 2u ||
-        g12.output_count != 1u ||
-        g12.input_slots[0] != g10.output_slots[0] ||
-        g12.input_slots[1] != g11.output_slots[0] ||
-        g13.kernel_id != KernelId::LINEAR_EXL3_INT8 || g13.input_count != 1u ||
-        g13.output_count != 1u || g13.input_slots[0] != g12.output_slots[0]) {
-        return false;
-    }
-
-    if (g0.weight_index >= ctx.weight_count || g1.weight_index >= ctx.weight_count ||
-        g13.weight_index >= ctx.weight_count) {
-        return false;
-    }
-    const WeightSlot& w_qkv = ctx.weights[g0.weight_index];
-    const WeightSlot& w_z = ctx.weights[g1.weight_index];
-    const WeightSlot& w_out = ctx.weights[g13.weight_index];
-    if (!exl3_4bpw_dense_weight_ok(w_qkv) || !exl3_4bpw_dense_weight_ok(w_z) ||
-        !exl3_4bpw_dense_weight_ok(w_out) ||
-        w_qkv.rows != 8192u || w_qkv.cols != 2048u ||
-        w_z.rows != 4096u || w_z.cols != 2048u ||
-        w_out.rows != 2048u || w_out.cols != 4096u) {
-        return false;
-    }
-
-    PhysicalBf16Launch l_b{};
-    PhysicalBf16Launch l_a{};
-    auto rb = resolve_bf16_physical(program, g2, ctx, l_b);
-    auto ra = resolve_bf16_physical(program, g3, ctx, l_a);
-    if (!rb.ok() || rb.value() != PhysicalResolveStatus::Applicable ||
-        !ra.ok() || ra.value() != PhysicalResolveStatus::Applicable ||
-        l_b.variant != PhysicalBf16Variant::ExactRows ||
-        l_a.variant != PhysicalBf16Variant::ExactRows ||
-        l_b.rows != 1u || l_a.rows != 1u || l_b.k != 2048u || l_a.k != 2048u ||
-        l_b.input != l_a.input || l_b.input_row_stride != l_a.input_row_stride) {
-        return false;
-    }
-
-    PhysicalGdnConv1dLaunch conv{};
-    auto rconv = resolve_gdn_conv1d_physical(program, g4, ctx, conv);
-    if (!rconv.ok() || rconv.value() != PhysicalResolveStatus::Applicable ||
-        conv.args.actual_rows != 1u || conv.args.num_requests != 1u ||
-        conv.args.row_parent != nullptr || conv.args.conv_history_store != nullptr ||
-        conv.args.conv_history != 3u || conv.args.conv_dim != 8192u) {
-        return false;
-    }
-
-    PhysicalGdnRecurrenceLaunch rec{};
-    auto rrec = resolve_gdn_recurrence_physical(program, g9, ctx, rec);
-    if (!rrec.ok() || rrec.value() != PhysicalResolveStatus::Applicable ||
-        rec.split_regions || rec.variant != PhysicalGdnRecurrenceVariant::Wmma ||
-        rec.kernel.actual_rows != 1u || rec.kernel.num_requests != 1u ||
-        rec.kernel.head_k != 128u || rec.kernel.head_v != 128u ||
-        rec.kernel.key_heads != 16u || rec.kernel.num_v_heads != 32u ||
-        rec.kernel.row_parent != nullptr || rec.kernel.recurrent_history != nullptr ||
-        (reinterpret_cast<uintptr_t>(rec.kernel.recurrent_state) & 15u) != 0u ||
-        (rec.kernel.recurrent_slot_stride & 3u) != 0u ||
-        (rec.kernel.recurrent_layer_stride & 3u) != 0u) {
-        return false;
-    }
-
+    if (ha_pos + 2u + 5u + 16u > end) return false;
     auto get_val = [&](uint32_t slot, HostResolvedValue& v) -> bool {
         auto r = resolve_host_value(program, ValueId{slot}, ctx);
         if (!r.ok()) return false;
         v = r.value();
         return v.ptr != nullptr;
     };
-    HostResolvedValue v_amix{}, v_qkv{}, v_z{}, v_silu{}, v_q{}, v_k{}, v_rec{}, v_gated{}, v_aout{};
-    if (!get_val(attn_mixed_slot, v_amix) || !get_val(g0.output_slots[0], v_qkv) ||
-        !get_val(g1.output_slots[0], v_z) || !get_val(g5.output_slots[0], v_silu) ||
-        !get_val(g8.output_slots[0], v_q) || !get_val(g7.output_slots[0], v_k) ||
-        !get_val(g9.output_slots[0], v_rec) || !get_val(g12.output_slots[0], v_gated) ||
-        !get_val(g13.output_slots[0], v_aout)) {
-        return false;
-    }
-    if (!value_is_view_of_local(program, g6.input_slots[0], g5.output_slots[0], 0u, 2048u) ||
-        !value_is_view_of_local(program, g7.input_slots[0], g5.output_slots[0], 2048u, 2048u) ||
-        !value_is_view_of_local(program, g9.input_slots[2], g5.output_slots[0], 4096u, 4096u)) {
-        return false;
-    }
-    if (v_qkv.dtype != ValueDType::BF16 || v_z.dtype != ValueDType::BF16 ||
-        v_silu.dtype != ValueDType::BF16 || v_q.dtype != ValueDType::F32 ||
-        v_k.dtype != ValueDType::F32 || v_rec.dtype != ValueDType::F32 ||
-        v_gated.dtype != ValueDType::BF16 || v_aout.dtype != ValueDType::BF16) {
-        return false;
-    }
 
-    PhysicalRmsNormLaunch g10_norm{};
-    auto rg10 = resolve_rmsnorm_physical(program, g10, ctx, g10_norm);
-    if (!rg10.ok() || rg10.value() != PhysicalResolveStatus::Applicable ||
-        g10_norm.weight == 0u || g10_norm.weight_dtype != krn::RmsNormDataType::BF16) {
-        return false;
-    }
-
-    const size_t ha_pos = cur + 14u;
     const auto& d_ha = program.dispatches[ha_pos + 0u];
     const auto& d_hnorm = program.dispatches[ha_pos + 1u];
     if (d_ha.kernel_id != KernelId::HYPER_APPLY || d_ha.input_count != 3u ||
-        d_ha.output_count != 1u || d_ha.input_slots[1] != g13.output_slots[0] ||
+        d_ha.output_count != 1u || d_ha.input_slots[1] != attn_out_slot ||
         d_ha.input_slots[2] != attn_inj_slot || d_ha.group_size != 4u || d_ha.flags != 2048u ||
         d_hnorm.kernel_id != KernelId::RMS_NORM || d_hnorm.input_count != 1u ||
         d_hnorm.output_count != 1u || d_hnorm.input_slots[0] != d_ha.output_slots[0] ||
@@ -1814,100 +1907,6 @@ bool match_one_gdn_moe_layer_r1(
         a.nmajor = true;
     };
 
-    out.rot_pair.input = static_cast<const ::shelf::bf16_t*>(v_amix.ptr);
-    out.rot_pair.suh0 = static_cast<const uint16_t*>(w_qkv.payload.exl3.suh);
-    out.rot_pair.codes0 = rt->b1_codes0;
-    out.rot_pair.scales0 = rt->b1_scales0;
-    out.rot_pair.suh1 = static_cast<const uint16_t*>(w_z.payload.exl3.suh);
-    out.rot_pair.codes1 = rt->b1_codes1;
-    out.rot_pair.scales1 = rt->b1_scales1;
-    out.rot_pair.k = 2048u;
-
-    out.in_qkv_z.trellis0 = static_cast<const uint32_t*>(w_qkv.payload.exl3.codes);
-    out.in_qkv_z.svh0 = static_cast<const uint16_t*>(w_qkv.payload.exl3.svh);
-    out.in_qkv_z.codes0 = rt->b1_codes0;
-    out.in_qkv_z.scales0 = rt->b1_scales0;
-    out.in_qkv_z.output0 = static_cast<::shelf::bf16_t*>(v_qkv.ptr);
-    out.in_qkv_z.n0 = 8192u;
-    out.in_qkv_z.blocks0 = 64u;
-    out.in_qkv_z.trellis1 = static_cast<const uint32_t*>(w_z.payload.exl3.codes);
-    out.in_qkv_z.svh1 = static_cast<const uint16_t*>(w_z.payload.exl3.svh);
-    out.in_qkv_z.codes1 = rt->b1_codes1;
-    out.in_qkv_z.scales1 = rt->b1_scales1;
-    out.in_qkv_z.output1 = static_cast<::shelf::bf16_t*>(v_z.ptr);
-    out.in_qkv_z.n1 = 4096u;
-    out.in_qkv_z.k = 2048u;
-    out.qkv_z_grid_x = 96u;
-
-    const uint32_t b_blks = krn::bf16_exact_rows_grid_x(l_b.out_features);
-    const uint32_t a_blks = krn::bf16_exact_rows_grid_x(l_a.out_features);
-    out.in_ba.weight0 = reinterpret_cast<const ::shelf::bf16_t*>(l_b.weight);
-    out.in_ba.output0 = reinterpret_cast<void*>(l_b.output);
-    out.in_ba.output_dtype0 = static_cast<uint32_t>(l_b.output_dtype);
-    out.in_ba.n0 = l_b.out_features;
-    out.in_ba.output_row_stride0 = l_b.output_row_stride;
-    out.in_ba.blocks0 = b_blks;
-    out.in_ba.weight1 = reinterpret_cast<const ::shelf::bf16_t*>(l_a.weight);
-    out.in_ba.output1 = reinterpret_cast<void*>(l_a.output);
-    out.in_ba.output_dtype1 = static_cast<uint32_t>(l_a.output_dtype);
-    out.in_ba.n1 = l_a.out_features;
-    out.in_ba.output_row_stride1 = l_a.output_row_stride;
-    out.in_ba.rows = 1u;
-    out.in_ba.input = reinterpret_cast<const ::shelf::bf16_t*>(l_b.input);
-    out.in_ba.k = l_b.k;
-    out.in_ba.input_row_stride = l_b.input_row_stride;
-    out.ba_grid_x = b_blks + a_blks;
-
-    out.conv1d.input = conv.args.input;
-    out.conv1d.conv_weight = conv.args.conv_weight;
-    out.conv1d.conv_state = conv.args.conv_state;
-    out.conv1d.q_out = static_cast<float*>(v_q.ptr);
-    out.conv1d.k_out = static_cast<float*>(v_k.ptr);
-    out.conv1d.v_out = static_cast<::shelf::bf16_t*>(v_silu.ptr) + 4096u;
-    out.conv1d.requests = conv.args.requests;
-    out.conv1d.num_requests = 1u;
-    out.conv1d.actual_rows = 1u;
-    out.conv1d.max_request_rows = 1u;
-    out.conv1d.input_row_stride = conv.args.input_row_stride;
-    out.conv1d.q_out_stride = v_q.row_stride;
-    out.conv1d.k_out_stride = v_k.row_stride;
-    out.conv1d.v_out_stride = v_silu.row_stride;
-    out.conv1d.conv_dim = 8192u;
-    out.conv1d.qk_dim = 2048u;
-    out.conv1d.group_size = 128u;
-    out.conv1d.conv_history = 3u;
-    out.conv1d.state_index = conv.args.state_index;
-    out.conv1d.max_sequences = conv.args.max_sequences;
-    out.conv1d.conv_slot_stride = conv.args.conv_slot_stride;
-    out.conv1d.conv_layer_stride = conv.args.conv_layer_stride;
-    out.conv1d.conv_history_stride = conv.args.conv_history_stride;
-    out.conv1d.q_eps = g6.scalar_a;
-    out.conv1d.k_eps = g7.scalar_a;
-    out.conv1d.q_scale = g8.scalar_a;
-
-    out.recurrence = rec.kernel;
-    out.recurrence.execution_class_filter = 0u;
-
-    out.norm_gate_rot.rec_out = static_cast<const float*>(v_rec.ptr);
-    out.norm_gate_rot.norm_weight = reinterpret_cast<const ::shelf::bf16_t*>(g10_norm.weight);
-    out.norm_gate_rot.z = static_cast<const ::shelf::bf16_t*>(v_z.ptr);
-    out.norm_gate_rot.suh = static_cast<const uint16_t*>(w_out.payload.exl3.suh);
-    out.norm_gate_rot.codes = rt->b1_codes0;
-    out.norm_gate_rot.scales = rt->b1_scales0;
-    out.norm_gate_rot.num_heads = 32u;
-    out.norm_gate_rot.eps = g10_norm.eps;
-
-    out.out_proj.trellis = static_cast<const uint32_t*>(w_out.payload.exl3.codes);
-    out.out_proj.svh = static_cast<const uint16_t*>(w_out.payload.exl3.svh);
-    out.out_proj.codes = rt->b1_codes0;
-    out.out_proj.scales = rt->b1_scales0;
-    out.out_proj.yprime = rt->b1_yprime;
-    out.out_proj.output = static_cast<::shelf::bf16_t*>(v_aout.ptr);
-    out.out_proj.n = 2048u;
-    out.out_proj.k = 4096u;
-    out.out_proj.splits = 4u;
-    out.out_proj_splits = 4u;
-
     out.attn_apply.raw = v_ha_raw.ptr;
     out.attn_apply.y = v_aout.ptr;
     out.attn_apply.injection = v_ha_inj.ptr;
@@ -2047,12 +2046,9 @@ bool match_one_gdn_moe_layer_r1(
     out.hit_count_ptr = plan.arrays.hit_count;
     out.hit_rows_ptr = plan.arrays.hit_rows;
     out.group_capacity = plan.group_capacity;
-    out.qkv_z_grid_x = 96u;
-    out.conv_grid_x = 8u;
-    out.rec_grid_x = 128u;
-    out.norm_mul_grid_x = 4u;
     out.out_proj_grid_x = 32u;
     out.out_proj_reduce_grid_x = 16u;
+    out.out_proj_splits = choose_out_proj_splits();
     out.shared_gu_grid_x = 4u;
     out.shared_down_grid_x = 16u;
     out.gateup_grid_x = 4u;
@@ -2061,6 +2057,768 @@ bool match_one_gdn_moe_layer_r1(
     out_ended_with_rmsnorm = with_rmsnorm;
     out_next_pos = moe_pos + (with_rmsnorm ? 17u : 16u);
     return true;
+}
+
+bool match_one_qsa_moe_layer_r1(
+    const Program& program,
+    size_t pos,
+    size_t end,
+    const HostExecutionContext& ctx,
+    McuMoeDeviceRuntime* rt,
+    bool starts_with_rmsnorm,
+    McuGdnMoeLayerPayload& out,
+    bool& out_ended_with_rmsnorm,
+    size_t& out_next_pos) {
+    if (ctx.spec.qsa_spec_history.partial != nullptr ||
+        ctx.spec.qsa_spec_history.key_journal != nullptr ||
+        ctx.spec.qsa_replay.rows != 0u ||
+        ctx.prefix_capture_count != 0u ||
+        ctx.spec.tree_anc_offsets != nullptr ||
+        ctx.spec.tree_anc_positions != nullptr ||
+        ctx.spec.tree_committed_end != 0u ||
+        ctx.row_sequence_slots == nullptr || ctx.row_positions == nullptr) {
+        return false;
+    }
+    const auto* requests =
+        ctx.device_requests != nullptr ? ctx.device_requests : ctx.staged_requests;
+    if (requests == nullptr || ctx.staged_request_count != 1u) return false;
+    if (ctx.staged_requests != nullptr && ctx.staged_requests[0].row_count != 1u) return false;
+
+    out = McuGdnMoeLayerPayload{};
+    out.is_qsa = 1u;
+    out_ended_with_rmsnorm = false;
+
+    uint32_t attn_mixed_slot = 0u;
+    uint32_t attn_inj_slot = 0u;
+    size_t cur = pos;
+    if (!match_hc_read_r1(program, pos, end, ctx, starts_with_rmsnorm,
+                          rt->hc_work_dev, out.attn_hc, attn_mixed_slot,
+                          attn_inj_slot, cur)) {
+        return false;
+    }
+
+    if (cur + 18u + 2u + 5u + 16u > end) return false;
+    const auto& q0 = program.dispatches[cur + 0u];
+    const auto& q1 = program.dispatches[cur + 1u];
+    const auto& q2 = program.dispatches[cur + 2u];
+    const auto& q3 = program.dispatches[cur + 3u];
+    const auto& q4 = program.dispatches[cur + 4u];
+    const auto& q5 = program.dispatches[cur + 5u];
+    const auto& q6 = program.dispatches[cur + 6u];
+    const auto& q7 = program.dispatches[cur + 7u];
+    const auto& q8 = program.dispatches[cur + 8u];
+    const auto& q9 = program.dispatches[cur + 9u];
+    const auto& q10 = program.dispatches[cur + 10u];
+    const auto& q11 = program.dispatches[cur + 11u];
+    const auto& q12 = program.dispatches[cur + 12u];
+    const auto& q13 = program.dispatches[cur + 13u];
+    const auto& q14 = program.dispatches[cur + 14u];
+    const auto& q15 = program.dispatches[cur + 15u];
+    const auto& q16 = program.dispatches[cur + 16u];
+    const auto& q17 = program.dispatches[cur + 17u];
+
+    if (q0.kernel_id != KernelId::LINEAR_EXL3_INT8 || q0.input_count != 1u ||
+        q0.output_count != 1u || q0.input_slots[0] != attn_mixed_slot ||
+        q1.kernel_id != KernelId::RMS_NORM || q1.input_count != 1u || q1.output_count != 1u ||
+        !value_is_view_of_local(program, q1.input_slots[0], q0.output_slots[0], 0u, 512u) ||
+        q1.group_size != 128u ||
+        q1.flags != static_cast<uint32_t>(::shelf::runtime::RmsNormWeightMode::ONE_PLUS) ||
+        q2.kernel_id != KernelId::QSA_ROPE || q2.input_count != 1u || q2.output_count != 1u ||
+        q2.input_slots[0] != q1.output_slots[0] || q2.group_size != 4u || q2.flags != 128u ||
+        q3.kernel_id != KernelId::QSA_KEY_CACHE || q3.input_count != 1u || q3.output_count != 0u ||
+        !value_is_view_of_local(program, q3.input_slots[0], q0.output_slots[0], 512u, 128u) ||
+        q3.group_size != 4u || q3.rotary_dim != q2.rotary_dim ||
+        q3.scalar_a != q2.scalar_a || q3.scalar_b != q2.scalar_b ||
+        q4.kernel_id != KernelId::QSA_SELECT || q4.input_count != 1u || q4.output_count != 1u ||
+        q4.input_slots[0] != q2.output_slots[0] || q4.group_size != 4u ||
+        q4.rotary_dim != 128u || q4.flags != q3.flags ||
+        q5.kernel_id != KernelId::LINEAR_EXL3_INT8 || q5.input_count != 1u ||
+        q5.output_count != 1u || q5.input_slots[0] != attn_mixed_slot ||
+        q6.kernel_id != KernelId::LINEAR_EXL3_INT8 || q6.input_count != 1u ||
+        q6.output_count != 1u || q6.input_slots[0] != attn_mixed_slot ||
+        q7.kernel_id != KernelId::LINEAR_EXL3_INT8 || q7.input_count != 1u ||
+        q7.output_count != 1u || q7.input_slots[0] != attn_mixed_slot ||
+        q8.kernel_id != KernelId::SPLIT || q8.input_count != 1u || q8.output_count != 2u ||
+        q8.input_slots[0] != q5.output_slots[0] || q8.group_size != 256u ||
+        q8.flags != static_cast<uint32_t>(::shelf::runtime::SplitLayout::INTERLEAVED_HEADS) ||
+        q9.kernel_id != KernelId::RMS_NORM || q9.input_count != 1u || q9.output_count != 1u ||
+        q9.input_slots[0] != q8.output_slots[0] || q9.group_size != 256u ||
+        q9.flags != static_cast<uint32_t>(::shelf::runtime::RmsNormWeightMode::ONE_PLUS) ||
+        q10.kernel_id != KernelId::ROPE || q10.input_count != 1u || q10.output_count != 1u ||
+        q10.input_slots[0] != q9.output_slots[0] || q10.flags != 0u ||
+        q10.group_size != 256u || q10.rotary_dim != 64u ||
+        q11.kernel_id != KernelId::RMS_NORM || q11.input_count != 1u || q11.output_count != 1u ||
+        q11.input_slots[0] != q6.output_slots[0] || q11.group_size != 256u ||
+        q11.flags != static_cast<uint32_t>(::shelf::runtime::RmsNormWeightMode::ONE_PLUS) ||
+        q12.kernel_id != KernelId::ROPE || q12.input_count != 1u || q12.output_count != 1u ||
+        q12.input_slots[0] != q11.output_slots[0] || q12.flags != 0u ||
+        q12.group_size != 256u || q12.rotary_dim != 64u ||
+        q12.scalar_a != q10.scalar_a || q12.scalar_b != q10.scalar_b ||
+        q12.rope_table_index != q10.rope_table_index ||
+        q13.kernel_id != KernelId::KV_APPEND || q13.input_count != 2u || q13.output_count != 0u ||
+        q13.input_slots[0] != q12.output_slots[0] || q13.input_slots[1] != q7.output_slots[0] ||
+        q13.group_size != 256u ||
+        q14.kernel_id != KernelId::PAGED_ATTENTION || q14.input_count != 2u ||
+        q14.output_count != 1u || q14.input_slots[0] != q10.output_slots[0] ||
+        q14.input_slots[1] != q4.output_slots[0] || q14.group_size != 256u ||
+        q15.kernel_id != KernelId::SIGMOID || q15.input_count != 1u || q15.output_count != 1u ||
+        q15.input_slots[0] != q8.output_slots[1] ||
+        q16.kernel_id != KernelId::MUL || q16.input_count != 2u || q16.output_count != 1u ||
+        q16.input_slots[0] != q14.output_slots[0] || q16.input_slots[1] != q15.output_slots[0] ||
+        q17.kernel_id != KernelId::LINEAR_EXL3_INT8 || q17.input_count != 1u ||
+        q17.output_count != 1u || q17.input_slots[0] != q16.output_slots[0]) {
+        return false;
+    }
+
+    if (q0.weight_index >= ctx.weight_count || q5.weight_index >= ctx.weight_count ||
+        q6.weight_index >= ctx.weight_count || q7.weight_index >= ctx.weight_count ||
+        q17.weight_index >= ctx.weight_count) {
+        return false;
+    }
+    const WeightSlot& w_idx = ctx.weights[q0.weight_index];
+    const WeightSlot& w_q = ctx.weights[q5.weight_index];
+    const WeightSlot& w_k = ctx.weights[q6.weight_index];
+    const WeightSlot& w_v = ctx.weights[q7.weight_index];
+    const WeightSlot& w_o = ctx.weights[q17.weight_index];
+    if (!exl3_4_or_6bpw_dense_weight_ok(w_idx) || !exl3_4_or_6bpw_dense_weight_ok(w_q) ||
+        !exl3_4_or_6bpw_dense_weight_ok(w_k) || !exl3_4_or_6bpw_dense_weight_ok(w_v) ||
+        !exl3_4_or_6bpw_dense_weight_ok(w_o) ||
+        w_idx.rows != 640u || w_idx.cols != 2048u ||
+        w_q.rows != 8192u || w_q.cols != 2048u ||
+        w_k.rows != 512u || w_k.cols != 2048u ||
+        w_v.rows != 512u || w_v.cols != 2048u ||
+        w_o.rows != 2048u || w_o.cols != 4096u) {
+        return false;
+    }
+
+    const auto* qsa_sb = find_state_binding_local(program, q3.descriptor_slot);
+    if (qsa_sb == nullptr ||
+        qsa_sb->kind != ::shelf::runtime::PrimitiveStateKind::QSA_KEY_STATE ||
+        q4.descriptor_slot != q3.descriptor_slot) {
+        return false;
+    }
+    const auto* qsa_table_view =
+        ctx.state_views.device_view_as<::shelf::state::QsaKeyStatePoolDeviceView>(
+            ::shelf::state::kStateIdQsaKey);
+    const ::shelf::state::QsaKeyStatePoolDeviceView& qsa_view =
+        qsa_table_view != nullptr ? *qsa_table_view : ctx.model_state.qsa;
+    if (qsa_view.pooled_base == nullptr || qsa_view.partial_base == nullptr ||
+        qsa_view.pool_count_base == nullptr || qsa_view.partial_count_base == nullptr ||
+        qsa_view.max_sequences == 0u || qsa_view.max_blocks == 0u ||
+        qsa_view.head_dim != 128u || qsa_view.compress_ratio != 4u ||
+        qsa_sb->state_index >= qsa_view.num_qsa_states ||
+        q3.flags != qsa_view.max_blocks ||
+        (::shelf::state::qsa_index_has_scale(qsa_view.index_dtype) &&
+         qsa_view.pooled_scales_base == nullptr)) {
+        return false;
+    }
+    if (q3.parameter_index0 >= ctx.host_parameter_count || ctx.host_parameters == nullptr) {
+        return false;
+    }
+    const auto& idx_k_norm = ctx.host_parameters[q3.parameter_index0];
+    if (idx_k_norm.device_ptr == nullptr || idx_k_norm.dtype != ValueDType::BF16 ||
+        idx_k_norm.elements < 128u) {
+        return false;
+    }
+
+    PhysicalRmsNormLaunch idx_q_norm{}, q_norm{}, k_norm{};
+    auto riqn = resolve_rmsnorm_physical(program, q1, ctx, idx_q_norm);
+    auto rqn = resolve_rmsnorm_physical(program, q9, ctx, q_norm);
+    auto rkn = resolve_rmsnorm_physical(program, q11, ctx, k_norm);
+    if (!riqn.ok() || riqn.value() != PhysicalResolveStatus::Applicable ||
+        !rqn.ok() || rqn.value() != PhysicalResolveStatus::Applicable ||
+        !rkn.ok() || rkn.value() != PhysicalResolveStatus::Applicable ||
+        idx_q_norm.weight == 0u || q_norm.weight == 0u || k_norm.weight == 0u ||
+        q_norm.eps != k_norm.eps) {
+        return false;
+    }
+
+    PhysicalKvAppendLaunch kv{};
+    auto rkv = resolve_kv_append_physical(program, cur + 13u, ctx, kv);
+    if (!rkv.ok() || rkv.value() != PhysicalResolveStatus::Applicable ||
+        kv.common.rows != 1u || kv.common.kv_heads != 2u || kv.common.head_dim != 256u ||
+        (kv.variant != PhysicalKvAppendVariant::RotG4 &&
+         kv.variant != PhysicalKvAppendVariant::Bf16 &&
+         kv.variant != PhysicalKvAppendVariant::Fp8E4M3)) {
+        return false;
+    }
+    if (kv.variant == PhysicalKvAppendVariant::RotG4 && kv.host_num_pages != 0u) {
+        return false;
+    }
+
+    auto get_val = [&](uint32_t slot, HostResolvedValue& v) -> bool {
+        auto r = resolve_host_value(program, ValueId{slot}, ctx);
+        if (!r.ok()) return false;
+        v = r.value();
+        return v.ptr != nullptr;
+    };
+    HostResolvedValue v_amix{}, v_idx_qk{}, v_idx_q_rope{}, v_idx_k{};
+    HostResolvedValue v_mask{}, v_q_raw{}, v_k_raw{}, v_v_raw{};
+    HostResolvedValue v_q_out{}, v_gate{}, v_aout{};
+    if (!get_val(attn_mixed_slot, v_amix) || !get_val(q0.output_slots[0], v_idx_qk) ||
+        !get_val(q2.output_slots[0], v_idx_q_rope) || !get_val(q3.input_slots[0], v_idx_k) ||
+        !get_val(q4.output_slots[0], v_mask) || !get_val(q5.output_slots[0], v_q_raw) ||
+        !get_val(q6.output_slots[0], v_k_raw) || !get_val(q7.output_slots[0], v_v_raw) ||
+        !get_val(q10.output_slots[0], v_q_out) || !get_val(q8.output_slots[1], v_gate) ||
+        !get_val(q17.output_slots[0], v_aout)) {
+        return false;
+    }
+    if (v_mask.dtype != ValueDType::U8 || (v_mask.row_stride & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(v_mask.ptr) & 3u) != 0u) {
+        return false;
+    }
+
+    const double* rope_table = nullptr;
+    if (ctx.rope_inv_freq != nullptr) {
+        if (q10.rope_table_index >= ctx.rope_table_count ||
+            ctx.rope_table_stride < (q10.rotary_dim >> 1u)) {
+            return false;
+        }
+        rope_table = ctx.rope_inv_freq +
+                     static_cast<size_t>(q10.rope_table_index) * ctx.rope_table_stride;
+    }
+
+    out.qsa_rot_quad.input = static_cast<const ::shelf::bf16_t*>(v_amix.ptr);
+    out.qsa_rot_quad.suh[0] = static_cast<const uint16_t*>(w_q.payload.exl3.suh);
+    out.qsa_rot_quad.suh[1] = static_cast<const uint16_t*>(w_idx.payload.exl3.suh);
+    out.qsa_rot_quad.suh[2] = static_cast<const uint16_t*>(w_k.payload.exl3.suh);
+    out.qsa_rot_quad.suh[3] = static_cast<const uint16_t*>(w_v.payload.exl3.suh);
+    out.qsa_rot_quad.codes[0] = rt->b1_codes0;
+    out.qsa_rot_quad.codes[1] = rt->b1_codes1;
+    out.qsa_rot_quad.codes[2] = rt->b1_codes2;
+    out.qsa_rot_quad.codes[3] = rt->b1_codes3;
+    out.qsa_rot_quad.scales[0] = rt->b1_scales0;
+    out.qsa_rot_quad.scales[1] = rt->b1_scales1;
+    out.qsa_rot_quad.scales[2] = rt->b1_scales2;
+    out.qsa_rot_quad.scales[3] = rt->b1_scales3;
+    out.qsa_rot_quad.k = 2048u;
+
+    out.qsa_qkv_idx.trellis[0] = static_cast<const uint32_t*>(w_q.payload.exl3.codes);
+    out.qsa_qkv_idx.trellis[1] = static_cast<const uint32_t*>(w_idx.payload.exl3.codes);
+    out.qsa_qkv_idx.trellis[2] = static_cast<const uint32_t*>(w_k.payload.exl3.codes);
+    out.qsa_qkv_idx.trellis[3] = static_cast<const uint32_t*>(w_v.payload.exl3.codes);
+    out.qsa_qkv_idx.svh[0] = static_cast<const uint16_t*>(w_q.payload.exl3.svh);
+    out.qsa_qkv_idx.svh[1] = static_cast<const uint16_t*>(w_idx.payload.exl3.svh);
+    out.qsa_qkv_idx.svh[2] = static_cast<const uint16_t*>(w_k.payload.exl3.svh);
+    out.qsa_qkv_idx.svh[3] = static_cast<const uint16_t*>(w_v.payload.exl3.svh);
+    out.qsa_qkv_idx.codes[0] = rt->b1_codes0;
+    out.qsa_qkv_idx.codes[1] = rt->b1_codes1;
+    out.qsa_qkv_idx.codes[2] = rt->b1_codes2;
+    out.qsa_qkv_idx.codes[3] = rt->b1_codes3;
+    out.qsa_qkv_idx.scales[0] = rt->b1_scales0;
+    out.qsa_qkv_idx.scales[1] = rt->b1_scales1;
+    out.qsa_qkv_idx.scales[2] = rt->b1_scales2;
+    out.qsa_qkv_idx.scales[3] = rt->b1_scales3;
+    ::shelf::bf16_t* const s_q_raw = rt->qsa_scratch_bf16 + 0u;
+    ::shelf::bf16_t* const s_idx_qk = rt->qsa_scratch_bf16 + 8192u;
+    ::shelf::bf16_t* const s_idx_k = s_idx_qk + 512u;
+    ::shelf::bf16_t* const s_k_raw = rt->qsa_scratch_bf16 + 8960u;
+    ::shelf::bf16_t* const s_v_raw = rt->qsa_scratch_bf16 + 9472u;
+    ::shelf::bf16_t* const s_q_out = rt->qsa_scratch_bf16 + 10240u;
+    ::shelf::bf16_t* const s_gate = rt->qsa_scratch_bf16 + 14336u;
+    ::shelf::bf16_t* const s_idx_q_rope = rt->qsa_scratch_bf16 + 18432u;
+
+    out.qsa_qkv_idx.output[0] = s_q_raw;
+    out.qsa_qkv_idx.output[1] = s_idx_qk;
+    out.qsa_qkv_idx.output[2] = s_k_raw;
+    out.qsa_qkv_idx.output[3] = s_v_raw;
+    out.qsa_qkv_idx.n[0] = 8192u;
+    out.qsa_qkv_idx.n[1] = 640u;
+    out.qsa_qkv_idx.n[2] = 512u;
+    out.qsa_qkv_idx.n[3] = 512u;
+    out.qsa_qkv_idx.block_end[0] = 64u;
+    out.qsa_qkv_idx.block_end[1] = 69u;
+    out.qsa_qkv_idx.block_end[2] = 73u;
+    out.qsa_qkv_idx.block_end[3] = 77u;
+    out.qsa_qkv_idx.rate_x2[0] = 2u * w_q.payload.exl3.ka + w_q.payload.exl3.half_rate;
+    out.qsa_qkv_idx.rate_x2[1] = 2u * w_idx.payload.exl3.ka + w_idx.payload.exl3.half_rate;
+    out.qsa_qkv_idx.rate_x2[2] = 2u * w_k.payload.exl3.ka + w_k.payload.exl3.half_rate;
+    out.qsa_qkv_idx.rate_x2[3] = 2u * w_v.payload.exl3.ka + w_v.payload.exl3.half_rate;
+    out.qsa_qkv_idx.k = 2048u;
+
+    auto& kc = out.qsa_prep_qkv.key_cache;
+    kc.raw_keys = s_idx_k;
+    kc.norm_weight = static_cast<const ::shelf::bf16_t*>(idx_k_norm.device_ptr);
+    kc.positions = ctx.row_positions;
+    kc.requests = requests;
+    kc.pooled_base = qsa_view.pooled_base;
+    kc.pooled_scales_base = qsa_view.pooled_scales_base;
+    kc.coarse_base = qsa_view.coarse_base;
+    kc.partial_base = qsa_view.partial_base;
+    kc.pool_count_base = qsa_view.pool_count_base;
+    kc.partial_count_base = qsa_view.partial_count_base;
+    kc.num_requests = 1u;
+    kc.actual_rows = 1u;
+    kc.max_sequences = qsa_view.max_sequences;
+    kc.state_index = qsa_sb->state_index;
+    kc.max_blocks = qsa_view.max_blocks;
+    kc.max_coarse_blocks = qsa_view.max_coarse_blocks;
+    kc.head_dim = qsa_view.head_dim;
+    kc.compress_ratio = q3.group_size;
+    kc.rotary_dim = q3.rotary_dim;
+    kc.raw_row_stride = 128u;
+    kc.pooled_slot_stride = qsa_view.pooled_slot_stride;
+    kc.pooled_layer_stride = qsa_view.pooled_layer_stride;
+    kc.pooled_scale_slot_stride = qsa_view.scale_slot_stride();
+    kc.pooled_scale_layer_stride = qsa_view.scale_layer_stride();
+    kc.coarse_slot_stride = qsa_view.coarse_slot_stride;
+    kc.coarse_layer_stride = qsa_view.coarse_layer_stride;
+    kc.partial_slot_stride = qsa_view.partial_slot_stride;
+    kc.partial_layer_stride = qsa_view.partial_layer_stride;
+    kc.count_slot_stride = qsa_view.count_slot_stride;
+    kc.count_layer_stride = qsa_view.count_layer_stride;
+    kc.index_dtype = static_cast<uint32_t>(qsa_view.index_dtype);
+    kc.theta = q3.scalar_a;
+    kc.position_scale = q3.scalar_b;
+    kc.inv_freq = ctx.rope_inv_freq;
+
+    out.qsa_prep_qkv.prep.query = s_idx_qk;
+    out.qsa_prep_qkv.prep.query_norm = reinterpret_cast<const ::shelf::bf16_t*>(idx_q_norm.weight);
+    out.qsa_prep_qkv.prep.output = s_idx_q_rope;
+    out.qsa_prep_qkv.prep.query_stride = 640u;
+    out.qsa_prep_qkv.prep.output_stride = 512u;
+    out.qsa_prep_qkv.prep.query_eps = idx_q_norm.eps;
+
+    out.qsa_prep_qkv.q_raw = s_q_raw;
+    out.qsa_prep_qkv.k_raw = s_k_raw;
+    out.qsa_prep_qkv.v_raw = s_v_raw;
+    out.qsa_prep_qkv.q_norm_weight = reinterpret_cast<const ::shelf::bf16_t*>(q_norm.weight);
+    out.qsa_prep_qkv.k_norm_weight = reinterpret_cast<const ::shelf::bf16_t*>(k_norm.weight);
+    out.qsa_prep_qkv.q_out = s_q_out;
+    out.qsa_prep_qkv.gate_out = s_gate;
+    out.qsa_prep_qkv.rope_inv_freq = rope_table;
+    out.qsa_prep_qkv.rope_theta = q10.scalar_b;
+    out.qsa_prep_qkv.rope_attention_factor = q10.scalar_a;
+    out.qsa_prep_qkv.qk_eps = q_norm.eps;
+    out.qsa_prep_qkv.rope_rotary_dim = q10.rotary_dim;
+
+    const krn::KVCacheDType kv_dt =
+        kv.variant == PhysicalKvAppendVariant::RotG4
+            ? krn::KVCacheDType::ROTG4
+            : (kv.variant == PhysicalKvAppendVariant::Fp8E4M3 ? krn::KVCacheDType::FP8_E4M3
+                                                             : krn::KVCacheDType::BF16);
+    out.qsa_prep_qkv.kv_dtype = static_cast<uint32_t>(kv_dt);
+    out.qsa_prep_qkv.kv_layer = kv.common.layer;
+    out.qsa_prep_qkv.num_pages = kv.common.num_pages;
+    out.qsa_prep_qkv.page_tokens = kv.common.page_tokens;
+    out.qsa_prep_qkv.kv_heads = kv.common.kv_heads;
+    out.qsa_prep_qkv.block_table_stride = kv.common.block_table_stride;
+    out.qsa_prep_qkv.max_sequences = kv.common.max_sequences;
+    out.qsa_prep_qkv.sink_slots = kv.sink_slots;
+    out.qsa_prep_qkv.sink_slot_tokens = kv.sink_slot_tokens;
+    out.qsa_prep_qkv.vram_num_pages = kv.vram_num_pages;
+    out.qsa_prep_qkv.host_num_pages = kv.host_num_pages;
+    out.qsa_prep_qkv.row_sequence_slots = kv.common.row_sequence_slots;
+    out.qsa_prep_qkv.row_positions = kv.common.row_positions;
+    out.qsa_prep_qkv.block_tables = kv.common.block_tables;
+    out.qsa_prep_qkv.k_pool = reinterpret_cast<void*>(kv.k_pool);
+    out.qsa_prep_qkv.v_pool = reinterpret_cast<void*>(kv.v_pool);
+    out.qsa_prep_qkv.k_scales = reinterpret_cast<float*>(kv.k_scale_pool);
+    out.qsa_prep_qkv.v_scales = reinterpret_cast<float*>(kv.v_scale_pool);
+    out.qsa_prep_qkv.k_sink_pool = reinterpret_cast<uint16_t*>(kv.k_extra_pool);
+    out.qsa_prep_qkv.v_sink_pool = reinterpret_cast<uint16_t*>(kv.v_extra_pool);
+    out.qsa_prep_qkv.page_sink_ids = reinterpret_cast<const uint32_t*>(kv.page_sink_ids);
+    out.qsa_prep_qkv.k_host_pool = reinterpret_cast<uint8_t*>(kv.k_host_pool);
+    out.qsa_prep_qkv.v_host_pool = reinterpret_cast<uint8_t*>(kv.v_host_pool);
+    out.qsa_prep_qkv.rotg4_format = kv.rotg4_format;
+
+    auto& sel = out.qsa_select.select;
+    sel.q = s_idx_q_rope;
+    sel.pooled_base = qsa_view.pooled_base;
+    sel.pooled_scales_base = qsa_view.pooled_scales_base;
+    sel.selected = rt->qsa_dense_blocks;
+    sel.block_mask = static_cast<uint8_t*>(v_mask.ptr);
+    sel.row_sequence_slots = ctx.row_sequence_slots;
+    sel.positions = ctx.row_positions;
+    sel.rows = 1u;
+    sel.blocks = q4.flags;
+    sel.n_heads = q4.group_size;
+    sel.head_dim = q4.rotary_dim;
+    sel.compress_ratio = static_cast<uint32_t>(q4.scalar_b);
+    sel.state_index = qsa_sb->state_index;
+    sel.max_sequences = qsa_view.max_sequences;
+    sel.top_k = q4.compute_spec;
+    sel.q_row_stride = 512u;
+    sel.selected_row_stride = 512u;
+    sel.mask_row_bytes = v_mask.row_stride;
+    sel.pooled_slot_stride = qsa_view.pooled_slot_stride;
+    sel.pooled_layer_stride = qsa_view.pooled_layer_stride;
+    sel.pooled_scale_slot_stride = qsa_view.scale_slot_stride();
+    sel.pooled_scale_layer_stride = qsa_view.scale_layer_stride();
+    sel.index_dtype = static_cast<uint32_t>(qsa_view.index_dtype);
+    sel.scale = q4.scalar_a;
+    sel.dense_counts = rt->qsa_dense_counts;
+    const uint64_t mask_cap_blocks = static_cast<uint64_t>(v_mask.feature_count) * 8u;
+    out.qsa_select.mask_covers_all_blocks = mask_cap_blocks >= q4.flags ? 1u : 0u;
+
+    out.qsa_attn_splits = choose_qsa_splits(ctx);
+    auto& att = out.qsa_attn;
+    att.common.q = s_q_out;
+    att.common.output = nullptr;
+    att.common.output_dtype = krn::PagedAttentionOutputDType::F32;
+    att.common.q_row_stride = 4096u;
+    att.common.output_row_stride = 4096u;
+    att.common.row_sequence_slots = kv.common.row_sequence_slots;
+    att.common.row_positions = kv.common.row_positions;
+    att.common.block_tables = kv.common.block_tables;
+    att.common.block_table_stride = kv.common.block_table_stride;
+    att.common.max_sequences = kv.common.max_sequences;
+    att.common.rows = 1u;
+    att.common.layer = kv.common.layer;
+    att.common.page_tokens = kv.common.page_tokens;
+    att.common.num_pages = kv.common.num_pages;
+    att.common.q_heads = 16u;
+    att.common.kv_heads = 2u;
+    att.common.head_dim = 256u;
+    att.common.elems_per_token = kv.common.elems_per_token;
+    att.common.elems_per_page = kv.common.elems_per_page;
+    att.common.elems_per_layer = kv.common.elems_per_layer;
+    att.common.scale = q14.scalar_a;
+    att.common.block_mask =
+        out.qsa_select.mask_covers_all_blocks != 0u ? static_cast<const uint8_t*>(v_mask.ptr)
+                                                    : nullptr;
+    att.common.mask_stride =
+        out.qsa_select.mask_covers_all_blocks != 0u ? v_mask.row_stride : 0u;
+    att.common.mask_blocks =
+        out.qsa_select.mask_covers_all_blocks != 0u ? q4.flags : 0u;
+    att.k_pool = reinterpret_cast<const uint8_t*>(kv.k_pool);
+    att.v_pool = reinterpret_cast<const uint8_t*>(kv.v_pool);
+    att.k_scales = reinterpret_cast<const float*>(kv.k_scale_pool);
+    att.v_scales = reinterpret_cast<const float*>(kv.v_scale_pool);
+    att.k_sink_pool = reinterpret_cast<const uint16_t*>(kv.k_extra_pool);
+    att.v_sink_pool = reinterpret_cast<const uint16_t*>(kv.v_extra_pool);
+    att.page_sink_ids = reinterpret_cast<const uint32_t*>(kv.page_sink_ids);
+    att.partials = rt->qsa_partials;
+    att.dense_blocks = rt->qsa_dense_blocks;
+    att.dense_counts = rt->qsa_dense_counts;
+    att.k_host_pool = reinterpret_cast<const uint8_t*>(kv.k_host_pool);
+    att.v_host_pool = reinterpret_cast<const uint8_t*>(kv.v_host_pool);
+    att.sink_slots = kv.sink_slots;
+    att.sink_slot_tokens = kv.sink_slot_tokens;
+    att.splits = out.qsa_attn_splits;
+    att.dense_row_stride = 512u;
+    att.vram_num_pages = kv.vram_num_pages;
+    att.host_num_pages = kv.host_num_pages;
+    att.rotg4_format = kv.rotg4_format;
+
+    if (kv.variant == PhysicalKvAppendVariant::RotG4) {
+        out.qsa_attn_variant = 30u;
+        const uint32_t pages =
+            att.vram_num_pages != 0u ? att.vram_num_pages : att.common.num_pages;
+        const size_t stride =
+            static_cast<size_t>(att.common.layer) * att.common.page_tokens * att.common.kv_heads;
+        const size_t sink_offset = static_cast<size_t>(att.common.layer) * att.sink_slots *
+                                   att.sink_slot_tokens * att.common.kv_heads *
+                                   att.common.head_dim;
+        if (att.k_pool != nullptr) {
+            att.k_pool += stride * pages * krn::rotg4_k_slot_bytes(att.rotg4_format);
+        }
+        if (att.v_pool != nullptr) {
+            att.v_pool += stride * pages * krn::rotg4_v_slot_bytes(att.rotg4_format);
+        }
+        if (att.k_host_pool != nullptr) {
+            att.k_host_pool +=
+                stride * att.host_num_pages * krn::rotg4_k_slot_bytes(att.rotg4_format);
+        }
+        if (att.v_host_pool != nullptr) {
+            att.v_host_pool +=
+                stride * att.host_num_pages * krn::rotg4_v_slot_bytes(att.rotg4_format);
+        }
+        if (att.k_sink_pool != nullptr) att.k_sink_pool += sink_offset;
+        if (att.v_sink_pool != nullptr) att.v_sink_pool += sink_offset;
+        att.common.layer = 0u;
+    } else if (kv.variant == PhysicalKvAppendVariant::Bf16) {
+        out.qsa_attn_variant = 31u;
+    } else {
+        out.qsa_attn_variant = 32u;
+    }
+
+    out.qsa_reduce_rot.partials = rt->qsa_partials;
+    out.qsa_reduce_rot.gate = s_gate;
+    out.qsa_reduce_rot.suh = static_cast<const uint16_t*>(w_o.payload.exl3.suh);
+    out.qsa_reduce_rot.codes = rt->b1_codes0;
+    out.qsa_reduce_rot.scales = rt->b1_scales0;
+    out.qsa_reduce_rot.q_heads = 16u;
+    out.qsa_reduce_rot.kv_heads = 2u;
+    out.qsa_reduce_rot.splits = out.qsa_attn_splits;
+
+    out.out_proj.trellis = static_cast<const uint32_t*>(w_o.payload.exl3.codes);
+    out.out_proj.svh = static_cast<const uint16_t*>(w_o.payload.exl3.svh);
+    out.out_proj.codes = rt->b1_codes0;
+    out.out_proj.scales = rt->b1_scales0;
+    out.out_proj.yprime = rt->b1_yprime;
+    out.out_proj.output = static_cast<::shelf::bf16_t*>(v_aout.ptr);
+    out.out_proj.n = 2048u;
+    out.out_proj.k = 4096u;
+    out.out_proj.splits = choose_out_proj_splits();
+    out.out_proj.rate_x2 = 2u * w_o.payload.exl3.ka + w_o.payload.exl3.half_rate;
+
+    return match_attn_apply_and_moe_r1(program, cur + 18u, end, ctx, rt,
+                                       q17.output_slots[0], attn_inj_slot, v_aout,
+                                       out, out_ended_with_rmsnorm, out_next_pos);
+}
+
+bool match_one_gdn_moe_layer_r1(
+    const Program& program,
+    size_t pos,
+    size_t end,
+    const HostExecutionContext& ctx,
+    McuMoeDeviceRuntime* rt,
+    bool starts_with_rmsnorm,
+    McuGdnMoeLayerPayload& out,
+    bool& out_ended_with_rmsnorm,
+    size_t& out_next_pos) {
+    out = McuGdnMoeLayerPayload{};
+    out_ended_with_rmsnorm = false;
+
+    uint32_t attn_mixed_slot = 0u;
+    uint32_t attn_inj_slot = 0u;
+    size_t cur = pos;
+    if (!match_hc_read_r1(program, pos, end, ctx, starts_with_rmsnorm,
+                          rt->hc_work_dev, out.attn_hc, attn_mixed_slot,
+                          attn_inj_slot, cur)) {
+        return false;
+    }
+
+    if (cur + 14u + 2u + 6u + 2u + 14u > end) return false;
+    const auto& g0 = program.dispatches[cur + 0u];
+    const auto& g1 = program.dispatches[cur + 1u];
+    const auto& g2 = program.dispatches[cur + 2u];
+    const auto& g3 = program.dispatches[cur + 3u];
+    const auto& g4 = program.dispatches[cur + 4u];
+    const auto& g5 = program.dispatches[cur + 5u];
+    const auto& g6 = program.dispatches[cur + 6u];
+    const auto& g7 = program.dispatches[cur + 7u];
+    const auto& g8 = program.dispatches[cur + 8u];
+    const auto& g9 = program.dispatches[cur + 9u];
+    const auto& g10 = program.dispatches[cur + 10u];
+    const auto& g11 = program.dispatches[cur + 11u];
+    const auto& g12 = program.dispatches[cur + 12u];
+    const auto& g13 = program.dispatches[cur + 13u];
+
+    if (g0.kernel_id != KernelId::LINEAR_EXL3_INT8 || g0.input_count != 1u ||
+        g0.output_count != 1u || g0.input_slots[0] != attn_mixed_slot ||
+        g1.kernel_id != KernelId::LINEAR_EXL3_INT8 || g1.input_count != 1u ||
+        g1.output_count != 1u || g1.input_slots[0] != attn_mixed_slot ||
+        g2.kernel_id != KernelId::LINEAR_BF16 || g2.input_count != 1u ||
+        g2.output_count != 1u || g2.input_slots[0] != attn_mixed_slot ||
+        g3.kernel_id != KernelId::LINEAR_BF16 || g3.input_count != 1u ||
+        g3.output_count != 1u || g3.input_slots[0] != attn_mixed_slot ||
+        g4.kernel_id != KernelId::STATEFUL_CAUSAL_CONV1D || g4.input_count != 1u ||
+        g4.output_count != 1u || g4.input_slots[0] != g0.output_slots[0] ||
+        g5.kernel_id != KernelId::SILU || g5.input_count != 1u ||
+        g5.output_count != 1u || g5.input_slots[0] != g4.output_slots[0] ||
+        g6.kernel_id != KernelId::L2_NORMALIZE || g6.input_count != 1u ||
+        g6.output_count != 1u || g6.group_size != 128u ||
+        g7.kernel_id != KernelId::L2_NORMALIZE || g7.input_count != 1u ||
+        g7.output_count != 1u || g7.group_size != 128u ||
+        g8.kernel_id != KernelId::SCALE || g8.input_count != 1u ||
+        g8.output_count != 1u || g8.input_slots[0] != g6.output_slots[0] ||
+        g9.kernel_id != KernelId::GDN_RECURRENCE || g9.input_count != 5u ||
+        g9.output_count != 1u ||
+        g9.input_slots[0] != g8.output_slots[0] ||
+        g9.input_slots[1] != g7.output_slots[0] ||
+        g9.input_slots[3] != g3.output_slots[0] ||
+        g9.input_slots[4] != g2.output_slots[0] ||
+        g10.kernel_id != KernelId::RMS_NORM || g10.input_count != 1u ||
+        g10.output_count != 1u || g10.input_slots[0] != g9.output_slots[0] ||
+        g10.group_size != 128u ||
+        g10.flags != static_cast<uint32_t>(::shelf::runtime::RmsNormWeightMode::DIRECT) ||
+        g11.kernel_id != KernelId::SIGMOID || g11.input_count != 1u ||
+        g11.output_count != 1u || g11.input_slots[0] != g1.output_slots[0] ||
+        g12.kernel_id != KernelId::MUL || g12.input_count != 2u ||
+        g12.output_count != 1u ||
+        g12.input_slots[0] != g10.output_slots[0] ||
+        g12.input_slots[1] != g11.output_slots[0] ||
+        g13.kernel_id != KernelId::LINEAR_EXL3_INT8 || g13.input_count != 1u ||
+        g13.output_count != 1u || g13.input_slots[0] != g12.output_slots[0]) {
+        return false;
+    }
+
+    if (g0.weight_index >= ctx.weight_count || g1.weight_index >= ctx.weight_count ||
+        g13.weight_index >= ctx.weight_count) {
+        return false;
+    }
+    const WeightSlot& w_qkv = ctx.weights[g0.weight_index];
+    const WeightSlot& w_z = ctx.weights[g1.weight_index];
+    const WeightSlot& w_out = ctx.weights[g13.weight_index];
+    if (!exl3_4bpw_dense_weight_ok(w_qkv) || !exl3_4bpw_dense_weight_ok(w_z) ||
+        !exl3_4bpw_dense_weight_ok(w_out) ||
+        w_qkv.rows != 8192u || w_qkv.cols != 2048u ||
+        w_z.rows != 4096u || w_z.cols != 2048u ||
+        w_out.rows != 2048u || w_out.cols != 4096u) {
+        return false;
+    }
+
+    PhysicalBf16Launch l_b{};
+    PhysicalBf16Launch l_a{};
+    auto rb = resolve_bf16_physical(program, g2, ctx, l_b);
+    auto ra = resolve_bf16_physical(program, g3, ctx, l_a);
+    if (!rb.ok() || rb.value() != PhysicalResolveStatus::Applicable ||
+        !ra.ok() || ra.value() != PhysicalResolveStatus::Applicable ||
+        l_b.variant != PhysicalBf16Variant::ExactRows ||
+        l_a.variant != PhysicalBf16Variant::ExactRows ||
+        l_b.rows != 1u || l_a.rows != 1u || l_b.k != 2048u || l_a.k != 2048u ||
+        l_b.input != l_a.input || l_b.input_row_stride != l_a.input_row_stride) {
+        return false;
+    }
+
+    PhysicalGdnConv1dLaunch conv{};
+    auto rconv = resolve_gdn_conv1d_physical(program, g4, ctx, conv);
+    if (!rconv.ok() || rconv.value() != PhysicalResolveStatus::Applicable ||
+        conv.args.actual_rows != 1u || conv.args.num_requests != 1u ||
+        conv.args.row_parent != nullptr || conv.args.conv_history_store != nullptr ||
+        conv.args.conv_history != 3u || conv.args.conv_dim != 8192u) {
+        return false;
+    }
+
+    PhysicalGdnRecurrenceLaunch rec{};
+    auto rrec = resolve_gdn_recurrence_physical(program, g9, ctx, rec);
+    if (!rrec.ok() || rrec.value() != PhysicalResolveStatus::Applicable ||
+        rec.split_regions || rec.variant != PhysicalGdnRecurrenceVariant::Wmma ||
+        rec.kernel.actual_rows != 1u || rec.kernel.num_requests != 1u ||
+        rec.kernel.head_k != 128u || rec.kernel.head_v != 128u ||
+        rec.kernel.key_heads != 16u || rec.kernel.num_v_heads != 32u ||
+        rec.kernel.row_parent != nullptr || rec.kernel.recurrent_history != nullptr ||
+        (reinterpret_cast<uintptr_t>(rec.kernel.recurrent_state) & 15u) != 0u ||
+        (rec.kernel.recurrent_slot_stride & 3u) != 0u ||
+        (rec.kernel.recurrent_layer_stride & 3u) != 0u) {
+        return false;
+    }
+
+    auto get_val = [&](uint32_t slot, HostResolvedValue& v) -> bool {
+        auto r = resolve_host_value(program, ValueId{slot}, ctx);
+        if (!r.ok()) return false;
+        v = r.value();
+        return v.ptr != nullptr;
+    };
+    HostResolvedValue v_amix{}, v_qkv{}, v_z{}, v_silu{}, v_q{}, v_k{}, v_rec{}, v_gated{}, v_aout{};
+    if (!get_val(attn_mixed_slot, v_amix) || !get_val(g0.output_slots[0], v_qkv) ||
+        !get_val(g1.output_slots[0], v_z) || !get_val(g5.output_slots[0], v_silu) ||
+        !get_val(g8.output_slots[0], v_q) || !get_val(g7.output_slots[0], v_k) ||
+        !get_val(g9.output_slots[0], v_rec) || !get_val(g12.output_slots[0], v_gated) ||
+        !get_val(g13.output_slots[0], v_aout)) {
+        return false;
+    }
+    if (!value_is_view_of_local(program, g6.input_slots[0], g5.output_slots[0], 0u, 2048u) ||
+        !value_is_view_of_local(program, g7.input_slots[0], g5.output_slots[0], 2048u, 2048u) ||
+        !value_is_view_of_local(program, g9.input_slots[2], g5.output_slots[0], 4096u, 4096u)) {
+        return false;
+    }
+    if (v_qkv.dtype != ValueDType::BF16 || v_z.dtype != ValueDType::BF16 ||
+        v_silu.dtype != ValueDType::BF16 || v_q.dtype != ValueDType::F32 ||
+        v_k.dtype != ValueDType::F32 || v_rec.dtype != ValueDType::F32 ||
+        v_gated.dtype != ValueDType::BF16 || v_aout.dtype != ValueDType::BF16) {
+        return false;
+    }
+
+    PhysicalRmsNormLaunch g10_norm{};
+    auto rg10 = resolve_rmsnorm_physical(program, g10, ctx, g10_norm);
+    if (!rg10.ok() || rg10.value() != PhysicalResolveStatus::Applicable ||
+        g10_norm.weight == 0u || g10_norm.weight_dtype != krn::RmsNormDataType::BF16) {
+        return false;
+    }
+
+    out.rot_pair.input = static_cast<const ::shelf::bf16_t*>(v_amix.ptr);
+    out.rot_pair.suh0 = static_cast<const uint16_t*>(w_qkv.payload.exl3.suh);
+    out.rot_pair.codes0 = rt->b1_codes0;
+    out.rot_pair.scales0 = rt->b1_scales0;
+    out.rot_pair.suh1 = static_cast<const uint16_t*>(w_z.payload.exl3.suh);
+    out.rot_pair.codes1 = rt->b1_codes1;
+    out.rot_pair.scales1 = rt->b1_scales1;
+    out.rot_pair.k = 2048u;
+
+    out.in_qkv_z.trellis0 = static_cast<const uint32_t*>(w_qkv.payload.exl3.codes);
+    out.in_qkv_z.svh0 = static_cast<const uint16_t*>(w_qkv.payload.exl3.svh);
+    out.in_qkv_z.codes0 = rt->b1_codes0;
+    out.in_qkv_z.scales0 = rt->b1_scales0;
+    out.in_qkv_z.output0 = static_cast<::shelf::bf16_t*>(v_qkv.ptr);
+    out.in_qkv_z.n0 = 8192u;
+    out.in_qkv_z.blocks0 = 64u;
+    out.in_qkv_z.trellis1 = static_cast<const uint32_t*>(w_z.payload.exl3.codes);
+    out.in_qkv_z.svh1 = static_cast<const uint16_t*>(w_z.payload.exl3.svh);
+    out.in_qkv_z.codes1 = rt->b1_codes1;
+    out.in_qkv_z.scales1 = rt->b1_scales1;
+    out.in_qkv_z.output1 = static_cast<::shelf::bf16_t*>(v_z.ptr);
+    out.in_qkv_z.n1 = 4096u;
+    out.in_qkv_z.k = 2048u;
+    out.qkv_z_grid_x = 96u;
+
+    const uint32_t b_blks = krn::bf16_exact_rows_grid_x(l_b.out_features);
+    const uint32_t a_blks = krn::bf16_exact_rows_grid_x(l_a.out_features);
+    out.in_ba.weight0 = reinterpret_cast<const ::shelf::bf16_t*>(l_b.weight);
+    out.in_ba.output0 = reinterpret_cast<void*>(l_b.output);
+    out.in_ba.output_dtype0 = static_cast<uint32_t>(l_b.output_dtype);
+    out.in_ba.n0 = l_b.out_features;
+    out.in_ba.output_row_stride0 = l_b.output_row_stride;
+    out.in_ba.blocks0 = b_blks;
+    out.in_ba.weight1 = reinterpret_cast<const ::shelf::bf16_t*>(l_a.weight);
+    out.in_ba.output1 = reinterpret_cast<void*>(l_a.output);
+    out.in_ba.output_dtype1 = static_cast<uint32_t>(l_a.output_dtype);
+    out.in_ba.n1 = l_a.out_features;
+    out.in_ba.output_row_stride1 = l_a.output_row_stride;
+    out.in_ba.rows = 1u;
+    out.in_ba.input = reinterpret_cast<const ::shelf::bf16_t*>(l_b.input);
+    out.in_ba.k = l_b.k;
+    out.in_ba.input_row_stride = l_b.input_row_stride;
+    out.ba_grid_x = b_blks + a_blks;
+
+    out.conv1d.input = conv.args.input;
+    out.conv1d.conv_weight = conv.args.conv_weight;
+    out.conv1d.conv_state = conv.args.conv_state;
+    out.conv1d.q_out = static_cast<float*>(v_q.ptr);
+    out.conv1d.k_out = static_cast<float*>(v_k.ptr);
+    out.conv1d.v_out = static_cast<::shelf::bf16_t*>(v_silu.ptr) + 4096u;
+    out.conv1d.requests = conv.args.requests;
+    out.conv1d.num_requests = 1u;
+    out.conv1d.actual_rows = 1u;
+    out.conv1d.max_request_rows = 1u;
+    out.conv1d.input_row_stride = conv.args.input_row_stride;
+    out.conv1d.q_out_stride = v_q.row_stride;
+    out.conv1d.k_out_stride = v_k.row_stride;
+    out.conv1d.v_out_stride = v_silu.row_stride;
+    out.conv1d.conv_dim = 8192u;
+    out.conv1d.qk_dim = 2048u;
+    out.conv1d.group_size = 128u;
+    out.conv1d.conv_history = 3u;
+    out.conv1d.state_index = conv.args.state_index;
+    out.conv1d.max_sequences = conv.args.max_sequences;
+    out.conv1d.conv_slot_stride = conv.args.conv_slot_stride;
+    out.conv1d.conv_layer_stride = conv.args.conv_layer_stride;
+    out.conv1d.conv_history_stride = conv.args.conv_history_stride;
+    out.conv1d.q_eps = g6.scalar_a;
+    out.conv1d.k_eps = g7.scalar_a;
+    out.conv1d.q_scale = g8.scalar_a;
+
+    out.recurrence = rec.kernel;
+    out.recurrence.execution_class_filter = 0u;
+
+    out.norm_gate_rot.rec_out = static_cast<const float*>(v_rec.ptr);
+    out.norm_gate_rot.norm_weight = reinterpret_cast<const ::shelf::bf16_t*>(g10_norm.weight);
+    out.norm_gate_rot.z = static_cast<const ::shelf::bf16_t*>(v_z.ptr);
+    out.norm_gate_rot.suh = static_cast<const uint16_t*>(w_out.payload.exl3.suh);
+    out.norm_gate_rot.codes = rt->b1_codes0;
+    out.norm_gate_rot.scales = rt->b1_scales0;
+    out.norm_gate_rot.num_heads = 32u;
+    out.norm_gate_rot.eps = g10_norm.eps;
+
+    out.out_proj.trellis = static_cast<const uint32_t*>(w_out.payload.exl3.codes);
+    out.out_proj.svh = static_cast<const uint16_t*>(w_out.payload.exl3.svh);
+    out.out_proj.codes = rt->b1_codes0;
+    out.out_proj.scales = rt->b1_scales0;
+    out.out_proj.yprime = rt->b1_yprime;
+    out.out_proj.output = static_cast<::shelf::bf16_t*>(v_aout.ptr);
+    out.out_proj.n = 2048u;
+    out.out_proj.k = 4096u;
+    out.out_proj.splits = choose_out_proj_splits();
+    out.out_proj.rate_x2 = 8u;
+    out.conv_grid_x = 8u;
+    out.rec_grid_x = 128u;
+    out.norm_mul_grid_x = 4u;
+
+    return match_attn_apply_and_moe_r1(program, cur + 14u, end, ctx, rt,
+                                       g13.output_slots[0], attn_inj_slot, v_aout,
+                                       out, out_ended_with_rmsnorm, out_next_pos);
 }
 
 }
@@ -2120,7 +2878,62 @@ Result<OptimizedLaunchResult> try_launch_gdn_moe_chain_mcu(
     if (!rt_res.ok()) return rt_res.status();
     McuMoeDeviceRuntime* rt = rt_res.value();
 
-    McuGdnMoeChainPayload payload{};
+    const uint32_t cur_qsa_splits = choose_qsa_splits(ctx);
+    const uint32_t cur_out_splits = choose_out_proj_splits();
+    const void* cur_requests =
+        ctx.device_requests != nullptr ? static_cast<const void*>(ctx.device_requests)
+                                       : static_cast<const void*>(ctx.staged_requests);
+    if (ctx.spec.qsa_spec_history.partial == nullptr &&
+        ctx.spec.qsa_spec_history.key_journal == nullptr &&
+        ctx.spec.qsa_replay.rows == 0u &&
+        ctx.prefix_capture_count == 0u &&
+        ctx.spec.tree_anc_offsets == nullptr &&
+        ctx.spec.tree_anc_positions == nullptr &&
+        ctx.spec.tree_committed_end == 0u) {
+        McuGdnMoeChainPayload* cached_chain = nullptr;
+        uint32_t cached_consumed = 0u;
+        {
+            std::lock_guard<std::mutex> lock(g_mcu_moe_mutex);
+            for (const auto& e : rt->fast_chain_cache) {
+                if (e.program == &program && e.dispatch_index == dispatch_index &&
+                    e.dispatch_end == dispatch_end &&
+                    e.starts_with_rmsnorm == starts_with_rmsnorm &&
+                    e.workspace == ctx.workspace && e.weights == ctx.weights &&
+                    e.row_sequence_slots == ctx.row_sequence_slots &&
+                    e.row_positions == ctx.row_positions &&
+                    e.requests == cur_requests && e.error_word == ctx.error_word &&
+                    e.qsa_splits == cur_qsa_splits && e.out_proj_splits == cur_out_splits) {
+                    cached_chain = e.dev_chain;
+                    cached_consumed = e.consumed;
+                    break;
+                }
+            }
+        }
+        if (cached_chain != nullptr && cached_consumed != 0u) {
+            gpu_mcu_gdn_moe_bridge_kernel<<<1u, 64u, 0u, stream>>>(
+                rt->ptr_args,
+                rt->rules,
+                rt->bindings,
+                rt->layer_schedule,
+                rt->last_chain_dev,
+                rt->epoch_counter_dev,
+                rt->signals_dev,
+                ctx.error_word,
+                cached_chain);
+            const hipError_t err = hipGetLastError();
+            if (err != hipSuccess) {
+                return Status::hip_error("gpu_mcu_gdn_moe_bridge_kernel launch",
+                                         hipGetErrorString(err), __FILE__, __LINE__);
+            }
+            record_physical_launch(1u);
+            for (uint32_t i = 0u; i < cached_consumed; ++i) record_optimized_op();
+            return OptimizedLaunchResult{OptimizedLaunchKind::Launched, cached_consumed};
+        }
+    }
+
+    static const bool qsa_disabled = env_flag_disabled("SHELF_MCU_DISABLE_QSA_CHAIN");
+    auto payload_ptr = std::make_unique<McuGdnMoeChainPayload>();
+    McuGdnMoeChainPayload& payload = *payload_ptr;
     McuGdnMoeChainKey key{};
     key.starts_with_rmsnorm = starts_with_rmsnorm ? 1u : 0u;
 
@@ -2129,13 +2942,30 @@ Result<OptimizedLaunchResult> try_launch_gdn_moe_chain_mcu(
     for (uint32_t l = 0u; l < kMcuMaxChainLayers; ++l) {
         bool ended_norm = false;
         size_t next_pos = cur;
-        if (!match_one_gdn_moe_layer_r1(program, cur, dispatch_end, ctx, rt,
-                                        cur_rmsnorm, payload.layers[l],
-                                        ended_norm, next_pos)) {
-            break;
+        bool matched = match_one_gdn_moe_layer_r1(program, cur, dispatch_end, ctx, rt,
+                                                  cur_rmsnorm, payload.layers[l],
+                                                  ended_norm, next_pos);
+        if (!matched && !qsa_disabled) {
+            matched = match_one_qsa_moe_layer_r1(program, cur, dispatch_end, ctx, rt,
+                                                 cur_rmsnorm, payload.layers[l],
+                                                 ended_norm, next_pos);
         }
-        key.qkv_codes[l] = payload.layers[l].in_qkv_z.trellis0;
-        key.gate_codes[l] = payload.layers[l].routed_gateup.gate.trellis;
+        if (!matched) break;
+        const McuGdnMoeLayerPayload& lp = payload.layers[l];
+        key.qkv_codes[l] = lp.is_qsa != 0u ? lp.qsa_qkv_idx.trellis[0] : lp.in_qkv_z.trellis0;
+        key.gate_codes[l] = lp.routed_gateup.gate.trellis;
+        if (lp.is_qsa != 0u && key.qsa_pooled_base == nullptr) {
+            key.qsa_pooled_base = lp.qsa_prep_qkv.key_cache.pooled_base;
+            key.kv_k_pool = lp.qsa_prep_qkv.k_pool;
+            key.block_tables = lp.qsa_prep_qkv.block_tables;
+            key.row_positions = lp.qsa_prep_qkv.row_positions;
+            key.qsa_splits_first = lp.qsa_attn_splits;
+        }
+        if (lp.is_qsa == 0u && key.conv_state == nullptr) {
+            key.requests = lp.conv1d.requests;
+            key.conv_state = lp.conv1d.conv_state;
+            key.rec_state = lp.recurrence.recurrent_state;
+        }
         payload.layer_count = l + 1u;
         cur = next_pos;
         if (!ended_norm) break;
@@ -2151,10 +2981,8 @@ Result<OptimizedLaunchResult> try_launch_gdn_moe_chain_mcu(
         starts_with_rmsnorm ? first_lp.attn_hc.raw_input : first_lp.attn_hc.normed;
     key.last_apply_out = last_lp.combine.apply_output;
     key.last_norm_out = last_lp.combine.norm_output;
-    key.requests = first_lp.conv1d.requests;
-    key.conv_state = first_lp.conv1d.conv_state;
-    key.rec_state = first_lp.recurrence.recurrent_state;
 
+    const uint32_t consumed = static_cast<uint32_t>(cur - dispatch_index);
     McuGdnMoeChainPayload* dev_chain = nullptr;
     {
         CaptureRelaxedGuard capture_guard(ctx.capturing_graph);
@@ -2162,12 +2990,22 @@ Result<OptimizedLaunchResult> try_launch_gdn_moe_chain_mcu(
         auto slot_res = rt->acquire_chain_slot(key, payload);
         if (!slot_res.ok()) return slot_res.status();
         dev_chain = slot_res.value();
+        if (rt->fast_chain_cache.size() >= kMcuGdnMaxChainSlots) {
+            rt->fast_chain_cache.clear();
+        }
+        rt->fast_chain_cache.push_back(McuMoeDeviceRuntime::FastChainCacheEntry{
+            &program, dispatch_index, dispatch_end, starts_with_rmsnorm,
+            ctx.workspace, ctx.weights, ctx.row_sequence_slots, ctx.row_positions,
+            cur_requests, ctx.error_word, cur_qsa_splits, cur_out_splits,
+            consumed, dev_chain});
     }
 
-    gpu_mcu_gdn_moe_bridge_kernel<<<1u, 128u, 0u, stream>>>(
+    gpu_mcu_gdn_moe_bridge_kernel<<<1u, 64u, 0u, stream>>>(
         rt->ptr_args,
         rt->rules,
         rt->bindings,
+        rt->layer_schedule,
+        rt->last_chain_dev,
         rt->epoch_counter_dev,
         rt->signals_dev,
         ctx.error_word,
@@ -2178,7 +3016,6 @@ Result<OptimizedLaunchResult> try_launch_gdn_moe_chain_mcu(
                                  hipGetErrorString(err), __FILE__, __LINE__);
     }
 
-    const uint32_t consumed = static_cast<uint32_t>(cur - dispatch_index);
     record_physical_launch(1u);
     for (uint32_t i = 0u; i < consumed; ++i) record_optimized_op();
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched, consumed};

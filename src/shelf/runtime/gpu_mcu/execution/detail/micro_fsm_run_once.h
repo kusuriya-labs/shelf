@@ -396,11 +396,34 @@ __device__ __forceinline__ uint32_t mcu_run_once(
         ctx.region_seq = 0u;
         ctx.chain_prev_was_chained = 0u;
         ctx.chain_prev_was_chained_aux = 0u;
+        ctx.active_layer_idx = 0u;
+        ctx.active_layer_count = 0u;
+        ctx.active_entry_pc = 0u;
+        ctx.active_ptr_args_offset = 0u;
+        ctx.active_bindings_offset = 0u;
+        ctx.active_rule_idx = 0xFFFFFFFFu;
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 #if defined(__GFX12__)
         asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
 #endif
-        if (state->external_pc_range != nullptr) {
+        const uint32_t req_layers =
+            (state->external_layer_count != nullptr &&
+             state->layer_schedule != nullptr &&
+             state->layer_schedule_count != 0u)
+                ? *state->external_layer_count
+                : 0u;
+        if (req_layers != 0u) {
+            ctx.active_layer_count = req_layers < state->layer_schedule_count
+                                         ? req_layers
+                                         : state->layer_schedule_count;
+            const McuLayerScheduleEntry e = state->layer_schedule[0];
+            pc = e.entry_pc < node_count ? e.entry_pc : 0u;
+            stop_pc = (e.stop_pc > pc && e.stop_pc <= node_count) ? e.stop_pc : node_count;
+            ctx.active_entry_pc = pc;
+            ctx.active_ptr_args_offset = e.ptr_args_byte_offset;
+            ctx.active_bindings_offset = e.bindings_offset;
+            ctx.active_rule_idx = e.rule_idx;
+        } else if (state->external_pc_range != nullptr) {
             const uint32_t epc = state->external_pc_range[0];
             const uint32_t spc = state->external_pc_range[1];
             if (epc < node_count) pc = epc;
@@ -452,6 +475,24 @@ __device__ __forceinline__ uint32_t mcu_run_once(
 
     while (supervisor == McuSupervisorState::running) {
         if (pc >= stop_pc) {
+            if (ctx.active_layer_count != 0u &&
+                ctx.active_layer_idx + 1u < ctx.active_layer_count) {
+                ++ctx.active_layer_idx;
+                const McuLayerScheduleEntry e =
+                    state->layer_schedule[ctx.active_layer_idx];
+                pc = e.entry_pc < node_count ? e.entry_pc : 0u;
+                stop_pc = (e.stop_pc > pc && e.stop_pc <= node_count)
+                              ? e.stop_pc
+                              : node_count;
+                ctx.active_entry_pc = pc;
+                ctx.active_stop_pc = stop_pc;
+                ctx.active_ptr_args_offset = e.ptr_args_byte_offset;
+                ctx.active_bindings_offset = e.bindings_offset;
+                ctx.active_rule_idx = e.rule_idx;
+                ctx.region_seq = 0u;
+                have_prepared = false;
+                continue;
+            }
             break;
         }
         if (pc >= node_count) {
@@ -459,13 +500,18 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             faulted = true;
             break;
         }
+        const uint32_t bind_pc =
+            ctx.active_layer_count != 0u
+                ? (ctx.active_bindings_offset + (pc - ctx.active_entry_pc))
+                : pc;
+        const uint64_t src_off = static_cast<uint64_t>(ctx.active_ptr_args_offset);
         McuPlanNode node = plan[pc];
         if ((node.flags & kMcuNodeEnd) != 0u) {
             break;
         }
         if ((node.flags & kMcuNodeInWgpRouter) != 0u) {
-            if (runtime_bindings != nullptr && pc < runtime_binding_count &&
-                runtime_bindings[pc].enabled == 0u) {
+            if (runtime_bindings != nullptr && bind_pc < runtime_binding_count &&
+                runtime_bindings[bind_pc].enabled == 0u) {
                 pc = node.next == kMcuNoNext ? pc + 1u : node.next;
                 continue;
             }
@@ -483,19 +529,21 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                 break;
             }
             const auto* ptr_arg =
-                reinterpret_cast<const McuPtrArg*>(src->source);
+                reinterpret_cast<const McuPtrArg*>(src->source + src_off);
             mb->router_args =
                 reinterpret_cast<const McuMoeDecodePlanArgs*>(ptr_arg->ptr);
             ctx.cached_read = cached_read;
             ctx.resume_pc = node.next == kMcuNoNext ? pc + 1u : node.next;
-            ctx.resume_rule_idx = node.input_slot;
+            ctx.resume_rule_idx =
+                ctx.active_rule_idx != 0xFFFFFFFFu ? ctx.active_rule_idx
+                                                   : node.input_slot;
             ctx.resume_active = 1u;
             ctx.supervisor = static_cast<uint32_t>(McuSupervisorState::running);
             return kMcuWgpCmdMoeDecodePlan;
         }
         if ((node.flags & kMcuNodeInWgpCombineHc4) != 0u) {
-            if (runtime_bindings != nullptr && pc < runtime_binding_count &&
-                runtime_bindings[pc].enabled == 0u) {
+            if (runtime_bindings != nullptr && bind_pc < runtime_binding_count &&
+                runtime_bindings[bind_pc].enabled == 0u) {
                 pc = node.next == kMcuNoNext ? pc + 1u : node.next;
                 continue;
             }
@@ -513,7 +561,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                 break;
             }
             const auto* ptr_arg =
-                reinterpret_cast<const McuPtrArg*>(src->source);
+                reinterpret_cast<const McuPtrArg*>(src->source + src_off);
             mb->combine_args =
                 reinterpret_cast<const ::shelf::kernel::MoeCombineHyperApplyArgs*>(
                     ptr_arg->ptr);
@@ -524,8 +572,8 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             ctx.supervisor = static_cast<uint32_t>(McuSupervisorState::running);
             return kMcuWgpCmdMoeCombineHc4;
         }
-        if (runtime_bindings != nullptr && pc < runtime_binding_count) {
-            const McuRuntimeNodeBinding binding = runtime_bindings[pc];
+        if (runtime_bindings != nullptr && bind_pc < runtime_binding_count) {
+            const McuRuntimeNodeBinding binding = runtime_bindings[bind_pc];
             if (binding.enabled == 0u) {
                 uint32_t skip = node.next == kMcuNoNext ? pc + 1u : node.next;
                 if (skip < node_count &&
@@ -634,8 +682,8 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                 uint32_t grid_override_y = 0u;
                 uint32_t grid_override_z = 0u;
                 if (runtime_bindings != nullptr &&
-                    pc < runtime_binding_count) {
-                    const McuRuntimeNodeBinding binding = runtime_bindings[pc];
+                    bind_pc < runtime_binding_count) {
+                    const McuRuntimeNodeBinding binding = runtime_bindings[bind_pc];
                     grid_override_x = binding.workgroup_count_x;
                     grid_override_y = binding.workgroup_count_y;
                     grid_override_z = binding.workgroup_count_z;
@@ -650,7 +698,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                 }
                 ++ctx.region_seq;
                 if (!mcu_build_kernarg(state, node, pc, kernarg_slot,
-                                       generation)) {
+                                       generation, src_off)) {
                     mcu_fault(host_state, McuFaultCode::kernarg_build_failed, pc,
                               node.variant_id, 0u);
                     faulted = true;
@@ -852,8 +900,12 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                                        debug_records, debug_record_count,
                                        ctx.dispatch_seq);
                 }
+                const uint16_t eff_rule =
+                    ctx.active_rule_idx != 0xFFFFFFFFu
+                        ? static_cast<uint16_t>(ctx.active_rule_idx)
+                        : node.input_slot;
                 const uint32_t resolve_rc = mcu_resolve_moe_dynamic_rule(
-                    host_state, state, &ctx, pc, node.flags, node.input_slot,
+                    host_state, state, &ctx, pc, node.flags, eff_rule,
                     node.completion_slot, generation);
                 if (resolve_rc != 0u) {
                     if (resolve_rc == 2u) {
@@ -883,9 +935,14 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                         continue;
                     }
                     if ((cand.flags & kMcuNodeDispatch) != 0u) {
+                        const uint32_t cand_bind =
+                            ctx.active_layer_count != 0u
+                                ? (ctx.active_bindings_offset +
+                                   (cursor - ctx.active_entry_pc))
+                                : cursor;
                         if (runtime_bindings != nullptr &&
-                            cursor < runtime_binding_count &&
-                            runtime_bindings[cursor].enabled == 0u) {
+                            cand_bind < runtime_binding_count &&
+                            runtime_bindings[cand_bind].enabled == 0u) {
                             cursor = cand.next == kMcuNoNext ? cursor + 1u
                                                              : cand.next;
                             continue;
@@ -898,11 +955,16 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             }
             if (prefetch_pc != kMcuNoNext) {
                 const uint32_t next_pc_dispatch = prefetch_pc;
+                const uint32_t next_bind_pc =
+                    ctx.active_layer_count != 0u
+                        ? (ctx.active_bindings_offset +
+                           (next_pc_dispatch - ctx.active_entry_pc))
+                        : next_pc_dispatch;
                 McuPlanNode next_node = plan[next_pc_dispatch];
                 if (runtime_bindings != nullptr &&
-                    next_pc_dispatch < runtime_binding_count) {
+                    next_bind_pc < runtime_binding_count) {
                     const McuRuntimeNodeBinding binding =
-                        runtime_bindings[next_pc_dispatch];
+                        runtime_bindings[next_bind_pc];
                     next_node.variant_id = binding.variant_id;
                     next_node.invocation_index = binding.invocation_index;
                     if (binding.variant_override != 0xFFFFFFFFu) {
@@ -921,9 +983,9 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                     uint32_t next_grid_y = 0u;
                     uint32_t next_grid_z = 0u;
                     if (runtime_bindings != nullptr &&
-                        next_pc_dispatch < runtime_binding_count) {
+                        next_bind_pc < runtime_binding_count) {
                         const McuRuntimeNodeBinding binding =
-                            runtime_bindings[next_pc_dispatch];
+                            runtime_bindings[next_bind_pc];
                         next_grid_x = binding.workgroup_count_x;
                         next_grid_y = binding.workgroup_count_y;
                         next_grid_z = binding.workgroup_count_z;
@@ -942,7 +1004,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                     if (!mcu_build_kernarg(state, next_node,
                                            next_pc_dispatch,
                                            next_kernarg_slot,
-                                           next_generation)) {
+                                           next_generation, src_off)) {
                         mcu_fault(host_state, McuFaultCode::kernarg_build_failed,
                                   next_pc_dispatch, next_node.variant_id,
                                   active_generation);

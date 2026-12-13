@@ -108,9 +108,33 @@ shelf_embed_gpu_mcu_worker_hsaco(
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(
+    qsa_key_cache
+    src/shelf/kernels/fused/qsa_key_cache.hip
+    shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qsa_key_cache.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/optimized/qsa.h"
+)
+
+shelf_embed_gpu_mcu_worker_hsaco(
+    qsa_select
+    src/shelf/kernels/optimized/qsa.hip
+    shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/optimized/qsa.h"
+)
+
+shelf_embed_gpu_mcu_worker_hsaco(
+    qsa_sparse
+    src/shelf/kernels/optimized/attention/qsa_sparse.hip
+    shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/optimized/attention/qsa_sparse.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/optimized/attention/paged_attention.h"
+)
+
+shelf_embed_gpu_mcu_worker_hsaco(
     micro_fsm
     src/shelf/runtime/gpu_mcu/execution/micro_fsm.hip
     shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/infrastructure/aql.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/micro_fsm.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/fsm_contract.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/mcu_log.h"

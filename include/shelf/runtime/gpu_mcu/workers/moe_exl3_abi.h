@@ -4,9 +4,13 @@
 #include <shelf/kernels/fused/hyper_connection.h>
 #include <shelf/kernels/fused/moe/combine.h>
 #include <shelf/kernels/fused/moe/plan_arrays.h>
+#include <shelf/kernels/fused/qsa_key_cache.h>
+#include <shelf/kernels/kv_types.h>
+#include <shelf/kernels/optimized/attention/paged_attention.h>
 #include <shelf/kernels/optimized/gdn/conv1d.h>
 #include <shelf/kernels/optimized/gdn/recurrence.h>
 #include <shelf/kernels/optimized/linear/exl3_family/types.h>
+#include <shelf/kernels/optimized/qsa.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
 
 #include <cstdint>
@@ -73,6 +77,127 @@ inline constexpr const char* kGpuMcuExl3B1RoutedDownR8Symbol =
     "shelf_gpu_mcu_exl3_b1_routed_down_r8";
 inline constexpr const char* kGpuMcuExl3B1SharedDownR8Symbol =
     "shelf_gpu_mcu_exl3_b1_shared_down_r8";
+inline constexpr const char* kGpuMcuExl3B1RotateQuadSymbol =
+    "shelf_gpu_mcu_exl3_b1_rotate_quad";
+inline constexpr const char* kGpuMcuExl3B1R8NMajorQuadS1Symbol =
+    "shelf_gpu_mcu_exl3_b1_r8_nmajor_quad_s1";
+inline constexpr const char* kGpuMcuQsaReduceGateRotateB1Symbol =
+    "shelf_gpu_mcu_qsa_reduce_gate_rotate_b1";
+inline constexpr const char* kGpuMcuQsaPrepQkvKvAppendB1Symbol =
+    "shelf_gpu_mcu_qsa_prep_qkv_kv_append_b1";
+inline constexpr const char* kGpuMcuQsaSelectB1Symbol =
+    "shelf_gpu_mcu_qsa_select_b1";
+inline constexpr const char* kGpuMcuQsaSparseAttnRotG4B1Symbol =
+    "shelf_gpu_mcu_qsa_sparse_attn_rotg4_b1";
+inline constexpr const char* kGpuMcuQsaSparseAttnBf16B1Symbol =
+    "shelf_gpu_mcu_qsa_sparse_attn_bf16_b1";
+inline constexpr const char* kGpuMcuQsaSparseAttnFp8B1Symbol =
+    "shelf_gpu_mcu_qsa_sparse_attn_fp8_b1";
+
+struct alignas(16) McuExl3B1RotateQuadArgs {
+    const ::shelf::bf16_t* input = nullptr;
+    const uint16_t* suh[4]{};
+    int8_t* codes[4]{};
+    float* scales[4]{};
+    uint32_t k = 0u;
+    uint32_t reserved0 = 0u;
+};
+
+struct alignas(16) McuExl3B1LinearQuadArgs {
+    const uint32_t* trellis[4]{};
+    const uint16_t* svh[4]{};
+    const int8_t* codes[4]{};
+    const float* scales[4]{};
+    ::shelf::bf16_t* output[4]{};
+    uint32_t n[4]{};
+    uint32_t block_end[4]{};
+    uint32_t rate_x2[4]{};
+    uint32_t k = 0u;
+    uint32_t reserved0 = 0u;
+};
+
+struct alignas(16) McuQsaReduceGateRotateArgs {
+    const float* partials = nullptr;
+    const ::shelf::bf16_t* gate = nullptr;
+    const uint16_t* suh = nullptr;
+    int8_t* codes = nullptr;
+    float* scales = nullptr;
+    uint32_t q_heads = 16u;
+    uint32_t kv_heads = 2u;
+    uint32_t splits = 1u;
+    uint32_t reserved0 = 0u;
+};
+
+struct alignas(16) McuQsaPrepQkvKvAppendArgs {
+    ::shelf::kernel::QsaKeyCacheBatchArgs key_cache{};
+    ::shelf::kernel::QsaDecodePrep prep{};
+    const ::shelf::bf16_t* q_raw = nullptr;
+    const ::shelf::bf16_t* k_raw = nullptr;
+    const ::shelf::bf16_t* v_raw = nullptr;
+    const ::shelf::bf16_t* q_norm_weight = nullptr;
+    const ::shelf::bf16_t* k_norm_weight = nullptr;
+    ::shelf::bf16_t* q_out = nullptr;
+    ::shelf::bf16_t* gate_out = nullptr;
+    const double* rope_inv_freq = nullptr;
+    float rope_theta = 10000000.0f;
+    float rope_attention_factor = 1.0f;
+    float qk_eps = 1e-6f;
+    uint32_t rope_rotary_dim = 64u;
+    uint32_t kv_dtype = 0u;
+    uint32_t kv_layer = 0u;
+    uint32_t num_pages = 0u;
+    uint32_t page_tokens = 16u;
+    uint32_t kv_heads = 2u;
+    uint32_t block_table_stride = 0u;
+    uint32_t max_sequences = 0u;
+    uint32_t sink_slots = 0u;
+    uint32_t sink_slot_tokens = 0u;
+    uint32_t vram_num_pages = 0u;
+    uint32_t host_num_pages = 0u;
+    uint32_t reserved0 = 0u;
+    const uint32_t* row_sequence_slots = nullptr;
+    const uint32_t* row_positions = nullptr;
+    const uint32_t* block_tables = nullptr;
+    void* k_pool = nullptr;
+    void* v_pool = nullptr;
+    float* k_scales = nullptr;
+    float* v_scales = nullptr;
+    uint16_t* k_sink_pool = nullptr;
+    uint16_t* v_sink_pool = nullptr;
+    const uint32_t* page_sink_ids = nullptr;
+    uint8_t* k_host_pool = nullptr;
+    uint8_t* v_host_pool = nullptr;
+    ::shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+};
+
+struct alignas(16) McuQsaSelectB1Args {
+    ::shelf::kernel::QsaSelectBatchArgs select{};
+    uint32_t mask_covers_all_blocks = 1u;
+    uint32_t reserved0 = 0u;
+};
+
+struct alignas(16) McuQsaSparseAttnB1Args {
+    ::shelf::kernel::PagedAttentionCommonArgs common{};
+    const uint8_t* k_pool = nullptr;
+    const uint8_t* v_pool = nullptr;
+    const float* k_scales = nullptr;
+    const float* v_scales = nullptr;
+    const uint16_t* k_sink_pool = nullptr;
+    const uint16_t* v_sink_pool = nullptr;
+    const uint32_t* page_sink_ids = nullptr;
+    float* partials = nullptr;
+    const int32_t* dense_blocks = nullptr;
+    const uint32_t* dense_counts = nullptr;
+    const uint8_t* k_host_pool = nullptr;
+    const uint8_t* v_host_pool = nullptr;
+    uint32_t sink_slots = 0u;
+    uint32_t sink_slot_tokens = 0u;
+    uint32_t splits = 1u;
+    uint32_t dense_row_stride = 0u;
+    uint32_t vram_num_pages = 0u;
+    uint32_t host_num_pages = 0u;
+    ::shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+};
 
 struct alignas(16) McuExl3B1LinearPairArgs {
     const uint32_t* trellis0 = nullptr;
@@ -124,7 +249,7 @@ struct alignas(16) McuExl3B1LinearArgs {
     uint32_t n = 0u;
     uint32_t k = 0u;
     uint32_t splits = 1u;
-    uint32_t reserved0 = 0u;
+    uint32_t rate_x2 = 8u;
 };
 
 struct alignas(16) McuGdnNormSigmoidMulArgs {
@@ -215,5 +340,8 @@ GpuMcuWorkerImage gpu_mcu_bf16_linear_pair_image();
 GpuMcuWorkerImage gpu_mcu_hyper_connection_image();
 GpuMcuWorkerImage gpu_mcu_gdn_conv1d_image();
 GpuMcuWorkerImage gpu_mcu_gdn_recurrence_image();
+GpuMcuWorkerImage gpu_mcu_qsa_key_cache_image();
+GpuMcuWorkerImage gpu_mcu_qsa_select_image();
+GpuMcuWorkerImage gpu_mcu_qsa_sparse_image();
 
 }

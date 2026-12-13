@@ -40,8 +40,8 @@ __device__ __forceinline__ uint32_t mcu_supervisor_step(
 
 __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
     GpuMcuFsmState* host_state) {
-    constexpr uint32_t kLdsMaxPlanNodes = 96u;
-    constexpr uint32_t kLdsMaxVariants = 32u;
+    constexpr uint32_t kLdsMaxPlanNodes = 64u;
+    constexpr uint32_t kLdsMaxVariants = 36u;
     extern __shared__ unsigned char shared_bytes[];
     auto* lds = reinterpret_cast<GpuMcuRetainedPacket*>(shared_bytes);
     __shared__ alignas(64) unsigned char lds_cfg_bytes[sizeof(GpuMcuFsmState)];

@@ -224,7 +224,8 @@ __device__ __forceinline__ bool mcu_write_prepared_kernarg(
     const GpuMcuFsmState* state,
     const McuPlanNode& node,
     const McuKernargSourceDesc* source,
-    uint32_t slot) {
+    uint32_t slot,
+    uint64_t source_byte_offset = 0ull) {
     if (source == nullptr) return false;
     if ((source->flags & kMcuKernargSourcePrepared) == 0u) return false;
     if (source->source == 0ull) return false;
@@ -233,8 +234,10 @@ __device__ __forceinline__ bool mcu_write_prepared_kernarg(
     const McuKernelVariantDesc& variant = state->variants[node.variant_id];
     if (explicit_bytes > variant.kernarg_size) return false;
     auto* args = mcu_kernarg_slot(state, slot);
-    mcu_copy_explicit_args(args, reinterpret_cast<const void*>(source->source),
-                           static_cast<uint32_t>(explicit_bytes));
+    mcu_copy_explicit_args(
+        args,
+        reinterpret_cast<const void*>(source->source + source_byte_offset),
+        static_cast<uint32_t>(explicit_bytes));
     GpuAqlDispatchDesc desc{};
     mcu_variant_dispatch_geometry(variant, desc);
     if (!mcu_apply_hidden_args(variant, args, explicit_bytes, desc)) {
@@ -251,11 +254,13 @@ __device__ __noinline__ bool mcu_build_kernarg(const GpuMcuFsmState* state,
                                                McuPlanNode node,
                                                uint32_t node_index,
                                                uint32_t slot,
-                                               uint32_t generation) {
+                                               uint32_t generation,
+                                               uint64_t source_byte_offset = 0ull) {
     const McuKernargSourceDesc* source = mcu_kernarg_source(state, node_index);
     if (source == nullptr) return false;
     if ((source->flags & kMcuKernargSourcePrepared) != 0u) {
-        return mcu_write_prepared_kernarg(state, node, source, slot);
+        return mcu_write_prepared_kernarg(state, node, source, slot,
+                                          source_byte_offset);
     }
     if ((source->flags & kMcuKernargSourceSupervisorProbe) != 0u) {
         return mcu_write_probe_kernarg(state, node, node_index, slot,
