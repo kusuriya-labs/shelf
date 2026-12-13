@@ -1366,6 +1366,24 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
             hc_inject_finish_warp_m(q_scales, inject_out, cta, tid);
         }
         if (is_i8) {
+            const uint32_t sub = lane >> 4u;
+            const uint32_t sl = lane & 15u;
+            const uint32_t g = sl >> 1u;
+            ConstGlobalPtr<uint8_t> wc16_base = as_global(
+                static_cast<const uint8_t*>(up_w.payload.block.codes) + sl * 16u);
+            ConstGlobalPtr<uint16_t> ws16_base = as_global(
+                static_cast<const uint16_t*>(up_w.payload.block.scales) + g);
+            const uint32_t i0 = global_warp * 2u + sub;
+            const uint4 wi0 = mcu_load_nt_u4(wc16_base + static_cast<uint64_t>(0u * kH + i0) * 256u);
+            const uint4 wi1 = mcu_load_nt_u4(wc16_base + static_cast<uint64_t>(1u * kH + i0) * 256u);
+            const float sw0 = f16_bits_to_f32(ws16_base[static_cast<uint64_t>(0u * kH + i0) * 8u]);
+            const float sw1 = f16_bits_to_f32(ws16_base[static_cast<uint64_t>(1u * kH + i0) * 8u]);
+            const uint32_t nm_m = sl >> 2u;
+            const uint32_t nm_h = sl & 3u;
+            const float nm_pre = (nm_m < m_count)
+                ? bf16_ptr(normed + nm_m * kW + nm_h * kH + i0)
+                : 0.0f;
+
             uint8_t* hcl_q = reinterpret_cast<uint8_t*>(s.u.exl3.accum);
             float* hcl_sc = reinterpret_cast<float*>(hcl_q + 768u);
             for (uint32_t m_i = 0u; m_i < m_count; ++m_i) {
@@ -1379,65 +1397,71 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
                 if (lane == 0u) hcl_sc[m_i * 8u + warp] = sc;
             }
             lds_barrier();
-            const uint2 xv0 = *reinterpret_cast<const uint2*>(hcl_q + 0u * 256u + lane * 8u);
-            const uint2 xv1 = (m_count > 1u) ? *reinterpret_cast<const uint2*>(hcl_q + 1u * 256u + lane * 8u) : xv0;
-            const uint2 xv2 = (m_count > 2u) ? *reinterpret_cast<const uint2*>(hcl_q + 2u * 256u + lane * 8u) : xv0;
-            const uint32_t g = lane >> 2u;
+            const uint4 xv0 = *reinterpret_cast<const uint4*>(hcl_q + 0u * 256u + sl * 16u);
+            const uint4 xv1 = (m_count > 1u) ? *reinterpret_cast<const uint4*>(hcl_q + 1u * 256u + sl * 16u) : xv0;
+            const uint4 xv2 = (m_count > 2u) ? *reinterpret_cast<const uint4*>(hcl_q + 2u * 256u + sl * 16u) : xv0;
             const float xs0 = hcl_sc[0u * 8u + g];
             const float xs1 = (m_count > 1u) ? hcl_sc[1u * 8u + g] : 0.0f;
             const float xs2 = (m_count > 2u) ? hcl_sc[2u * 8u + g] : 0.0f;
-            for (uint32_t i = global_warp; i < kH; i += kGrid * 8u) {
-                const uint2 wi0 = load_nt_u2(wcodes_base + static_cast<uint64_t>(0u * kH + i) * 256u);
-                const uint2 wi1 = load_nt_u2(wcodes_base + static_cast<uint64_t>(1u * kH + i) * 256u);
-                const uint2 wi2 = load_nt_u2(wcodes_base + static_cast<uint64_t>(2u * kH + i) * 256u);
-                const uint2 wi3 = load_nt_u2(wcodes_base + static_cast<uint64_t>(3u * kH + i) * 256u);
-                const float sw0 = f16_bits_to_f32(wscales_base[static_cast<uint64_t>(0u * kH + i) * 8u]);
-                const float sw1 = f16_bits_to_f32(wscales_base[static_cast<uint64_t>(1u * kH + i) * 8u]);
-                const float sw2 = f16_bits_to_f32(wscales_base[static_cast<uint64_t>(2u * kH + i) * 8u]);
-                const float sw3 = f16_bits_to_f32(wscales_base[static_cast<uint64_t>(3u * kH + i) * 8u]);
-                const uint2 wis[4] = {wi0, wi1, wi2, wi3};
-                const float sws[4] = {sw0, sw1, sw2, sw3};
-                float mix0 = 0.0f, mix1 = 0.0f, mix2 = 0.0f;
+
+            const uint4 wi2 = mcu_load_nt_u4(wc16_base + static_cast<uint64_t>(2u * kH + i0) * 256u);
+            const uint4 wi3 = mcu_load_nt_u4(wc16_base + static_cast<uint64_t>(3u * kH + i0) * 256u);
+            const float sw2 = f16_bits_to_f32(ws16_base[static_cast<uint64_t>(2u * kH + i0) * 8u]);
+            const float sw3 = f16_bits_to_f32(ws16_base[static_cast<uint64_t>(3u * kH + i0) * 8u]);
+
+            float mix0 = 0.0f, mix1 = 0.0f, mix2 = 0.0f;
+            auto do_h = [&](const uint4& wi, float sw, uint32_t h) {
+                int32_t d0 = signed_dot4(static_cast<int32_t>(wi.x), static_cast<int32_t>(xv0.x), 0);
+                d0 = signed_dot4(static_cast<int32_t>(wi.y), static_cast<int32_t>(xv0.y), d0);
+                d0 = signed_dot4(static_cast<int32_t>(wi.z), static_cast<int32_t>(xv0.z), d0);
+                d0 = signed_dot4(static_cast<int32_t>(wi.w), static_cast<int32_t>(xv0.w), d0);
+                float a0 = static_cast<float>(d0) * (sw * xs0);
+                float a1 = 0.0f;
+                float a2 = 0.0f;
+                if (m_count > 1u) {
+                    int32_t d1 = signed_dot4(static_cast<int32_t>(wi.x), static_cast<int32_t>(xv1.x), 0);
+                    d1 = signed_dot4(static_cast<int32_t>(wi.y), static_cast<int32_t>(xv1.y), d1);
+                    d1 = signed_dot4(static_cast<int32_t>(wi.z), static_cast<int32_t>(xv1.z), d1);
+                    d1 = signed_dot4(static_cast<int32_t>(wi.w), static_cast<int32_t>(xv1.w), d1);
+                    a1 = static_cast<float>(d1) * (sw * xs1);
+                }
+                if (m_count > 2u) {
+                    int32_t d2 = signed_dot4(static_cast<int32_t>(wi.x), static_cast<int32_t>(xv2.x), 0);
+                    d2 = signed_dot4(static_cast<int32_t>(wi.y), static_cast<int32_t>(xv2.y), d2);
+                    d2 = signed_dot4(static_cast<int32_t>(wi.z), static_cast<int32_t>(xv2.z), d2);
+                    d2 = signed_dot4(static_cast<int32_t>(wi.w), static_cast<int32_t>(xv2.w), d2);
+                    a2 = static_cast<float>(d2) * (sw * xs2);
+                }
 #pragma unroll
-                for (uint32_t h = 0u; h < kHc; ++h) {
-                    const uint32_t r = h * kH + i;
-                    int32_t d0 = signed_dot4(static_cast<int32_t>(wis[h].x), static_cast<int32_t>(xv0.x), 0);
-                    d0 = signed_dot4(static_cast<int32_t>(wis[h].y), static_cast<int32_t>(xv0.y), d0);
-                    float a0 = static_cast<float>(d0) * (sws[h] * xs0);
-                    float a1 = 0.0f;
-                    float a2 = 0.0f;
+                for (uint32_t off = 8u; off > 0u; off >>= 1u) {
+                    a0 += __shfl_down(a0, off, 16);
+                    if (m_count > 1u) a1 += __shfl_down(a1, off, 16);
+                    if (m_count > 2u) a2 += __shfl_down(a2, off, 16);
+                }
+                const float n0 = __shfl(nm_pre, static_cast<int>(0u * 4u + h), 16);
+                const float n1 = (m_count > 1u) ? __shfl(nm_pre, static_cast<int>(1u * 4u + h), 16) : 0.0f;
+                const float n2 = (m_count > 2u) ? __shfl(nm_pre, static_cast<int>(2u * 4u + h), 16) : 0.0f;
+                if (sl == 0u) {
+                    const bf16_t u0 = to_bf16(a0);
+                    mix0 += (1.0f / (1.0f + __expf(-bf16_ptr(&u0)))) * n0;
                     if (m_count > 1u) {
-                        int32_t d1 = signed_dot4(static_cast<int32_t>(wis[h].x), static_cast<int32_t>(xv1.x), 0);
-                        d1 = signed_dot4(static_cast<int32_t>(wis[h].y), static_cast<int32_t>(xv1.y), d1);
-                        a1 = static_cast<float>(d1) * (sws[h] * xs1);
+                        const bf16_t u1 = to_bf16(a1);
+                        mix1 += (1.0f / (1.0f + __expf(-bf16_ptr(&u1)))) * n1;
                     }
                     if (m_count > 2u) {
-                        int32_t d2 = signed_dot4(static_cast<int32_t>(wis[h].x), static_cast<int32_t>(xv2.x), 0);
-                        d2 = signed_dot4(static_cast<int32_t>(wis[h].y), static_cast<int32_t>(xv2.y), d2);
-                        a2 = static_cast<float>(d2) * (sws[h] * xs2);
-                    }
-#pragma unroll
-                    for (uint32_t off = 16u; off > 0u; off >>= 1u) {
-                        a0 += __shfl_down(a0, off, 32);
-                        if (m_count > 1u) a1 += __shfl_down(a1, off, 32);
-                        if (m_count > 2u) a2 += __shfl_down(a2, off, 32);
-                    }
-                    if (lane == 0u) {
-                        auto apply_mix = [&](uint32_t m_i, float am, float& mix_acc) {
-                            const bf16_t up_bf = to_bf16(am);
-                            const float g_val = 1.0f / (1.0f + __expf(-bf16_ptr(&up_bf)));
-                            mix_acc += g_val * bf16_ptr(normed + m_i * kW + r);
-                        };
-                        apply_mix(0u, a0, mix0);
-                        if (m_count > 1u) apply_mix(1u, a1, mix1);
-                        if (m_count > 2u) apply_mix(2u, a2, mix2);
+                        const bf16_t u2 = to_bf16(a2);
+                        mix2 += (1.0f / (1.0f + __expf(-bf16_ptr(&u2)))) * n2;
                     }
                 }
-                if (lane == 0u) {
-                    mixed_out[0u * kH + i] = to_bf16(mix0 * (1.0f / static_cast<float>(kHc)));
-                    if (m_count > 1u) mixed_out[1u * kH + i] = to_bf16(mix1 * (1.0f / static_cast<float>(kHc)));
-                    if (m_count > 2u) mixed_out[2u * kH + i] = to_bf16(mix2 * (1.0f / static_cast<float>(kHc)));
-                }
+            };
+            do_h(wi0, sw0, 0u);
+            do_h(wi1, sw1, 1u);
+            do_h(wi2, sw2, 2u);
+            do_h(wi3, sw3, 3u);
+            if (sl == 0u) {
+                mixed_out[0u * kH + i0] = to_bf16(mix0 * (1.0f / static_cast<float>(kHc)));
+                if (m_count > 1u) mixed_out[1u * kH + i0] = to_bf16(mix1 * (1.0f / static_cast<float>(kHc)));
+                if (m_count > 2u) mixed_out[2u * kH + i0] = to_bf16(mix2 * (1.0f / static_cast<float>(kHc)));
             }
             return;
         }
@@ -1573,13 +1597,15 @@ void mcu_verify_exl3_gemm_m3(
             nmajor, tbase, rate_x2, local_nt,
             qc, qs, s.u.exl3.q_base_lds + m0,
             rows, cols, kc0, kc1,
-            sub_partial, partial_m_stride, p_tid);
+            sub_partial, partial_m_stride, p_tid,
+            reinterpret_cast<uint32_t*>(s.u.exl3.accum));
     } else {
         gemm_exl3_prequant_f32_dotM<3u, false>(
             nmajor, tbase, rate_x2, local_nt,
             qc, qs, s.u.exl3.q_base_lds + m0,
             rows, cols, kc0, kc1,
-            sub_partial, partial_m_stride, p_tid);
+            sub_partial, partial_m_stride, p_tid,
+            reinterpret_cast<uint32_t*>(s.u.exl3.accum));
     }
     if (do_rotate) {
         rotate_out_128_bf16_scatter(
@@ -1862,8 +1888,8 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                         const uint32_t warp = p_tid >> 5u;
                         const uint32_t lane = p_tid & 31u;
                         constexpr uint32_t gdn_vh = kGdnValHeads;
-                        if (cta >= 4u && cta < 4u + 2u * gdn_vh) {
-                            const uint32_t idx_ab = cta - 4u;
+                        if (cta >= 16u && cta < 16u + 2u * gdn_vh) {
+                            const uint32_t idx_ab = cta - 16u;
                             const bool is_a = (idx_ab >= gdn_vh);
                             const uint32_t row = is_a ? (idx_ab - gdn_vh) : idx_ab;
                             const auto& abw = args.weights[is_a ? ld.w_attn3 : ld.w_attn2];
@@ -1875,36 +1901,32 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                             const uint4 wv = *reinterpret_cast<ConstGlobalPtr<uint4>>(wrow + c);
                             for (uint32_t m_off = 0u; m_off < m_p; m_off += 8u) {
                                 const uint32_t m_sub = (m_p - m_off) > 8u ? 8u : (m_p - m_off);
-                                float acc[8]{};
                                 for (uint32_t m = 0u; m < m_sub; ++m) {
                                     const uint4 xv =
                                         *reinterpret_cast<ConstGlobalPtr<uint4>>(mx + (m_off + m) * kH + c);
                                     float am = mcu_fdot2_bf16(wv.x, xv.x, 0.0f);
                                     am = mcu_fdot2_bf16(wv.y, xv.y, am);
                                     am = mcu_fdot2_bf16(wv.z, xv.z, am);
-                                    acc[m] = mcu_fdot2_bf16(wv.w, xv.w, am);
-                                }
-                                for (uint32_t m = 0u; m < m_sub; ++m) {
-                                    float am = acc[m];
+                                    am = mcu_fdot2_bf16(wv.w, xv.w, am);
 #pragma unroll
                                     for (uint32_t off = 16u; off > 0u; off >>= 1u) am += __shfl_down(am, off, 32);
-                                    if (lane == 0u) s.red[warp] = am;
-                                    lds_barrier();
-                                    if (warp == 0u) {
-                                        float bsum = (lane < 8u) ? s.red[lane] : 0.0f;
-#pragma unroll
-                                        for (uint32_t off = 16u; off > 0u; off >>= 1u) bsum += __shfl_down(bsum, off, 32);
-                                        if (lane == 0u) {
-                                            bf16_t* ab_dst = reinterpret_cast<bf16_t*>(
-                                                args.scratch + kQwen4_35bVerifyOffUnion +
-                                                (m_off + m) * kQwen4_35bVerifyGdnTokStride +
-                                                kQwen4_35bVerifyGdnOffAB) +
-                                                (is_a ? gdn_vh : 0u);
-                                            ab_dst[row] = to_bf16(bsum);
-                                        }
-                                    }
-                                    lds_barrier();
+                                    if (lane == 0u) s.red[m * 8u + warp] = am;
                                 }
+                                lds_barrier();
+                                if (warp < m_sub) {
+                                    float bsum = (lane < 8u) ? s.red[warp * 8u + lane] : 0.0f;
+#pragma unroll
+                                    for (uint32_t off = 4u; off > 0u; off >>= 1u) bsum += __shfl_down(bsum, off, 32);
+                                    if (lane == 0u) {
+                                        bf16_t* ab_dst = reinterpret_cast<bf16_t*>(
+                                            args.scratch + kQwen4_35bVerifyOffUnion +
+                                            (m_off + warp) * kQwen4_35bVerifyGdnTokStride +
+                                            kQwen4_35bVerifyGdnOffAB) +
+                                            (is_a ? gdn_vh : 0u);
+                                        ab_dst[row] = to_bf16(bsum);
+                                    }
+                                }
+                                if (m_off + 8u < m_p) lds_barrier();
                             }
                         }
                         pq_count = 32u * m_p;
@@ -2226,10 +2248,10 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                                 args.verify_ctrl->sel_expert[m],
                                 args.verify_ctrl->sel_weight[m], lane);
                         }
-                        uint32_t tid = p_tid;
-                        asm volatile("" : "+v"(tid));
+                        uint32_t tid_r = p_tid;
+                        asm volatile("" : "+v"(tid_r));
                         group_verify_routes<kEp2>(*args.verify_ctrl, s.u.routes, m_p,
-                                                  args.expert_begin, args.local_experts, tid);
+                                                  args.expert_begin, args.local_experts, tid_r);
                         if (p_tid == 0u && m_p <= 4u) {
                             const uint32_t uc = args.verify_ctrl->unique_count;
                             uint32_t wp = 0u;
@@ -2257,60 +2279,110 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                                 }
                             }
                         }
-                    } else if (cta >= 1u && ld.w_shared_gate_proj != runtime::kNoWeight) {
-                        const bf16_t* post_norm_s = sc_bf16(kQwen4_35bVerifyOffMixed);
-                        const uint32_t total_routed_pq_s = m_p * kTopK * 2u * 16u;
-                        for (uint32_t lc = cta - 1u; lc < m_p * 4u; lc += (kGrid - 1u)) {
-                            const uint32_t m = lc >> 2u;
-                            const uint32_t half_blk = (lc & 3u);
-                            const bool is_up = (half_blk >= 2u);
-                            const uint32_t kc = (half_blk & 1u) * 8u + warp;
-                            const auto& sw = args.weights[is_up ? ld.w_shared_up_proj : ld.w_shared_gate_proj];
-                            if (sw.format != kEncBf16) {
-                                const uint32_t qslot = total_routed_pq_s + (is_up ? m_p * 16u : 0u) + m * 16u + kc;
-                                const uint16_t* suh = static_cast<const uint16_t*>(sw.payload.exl3.suh);
-                                quantize_128_chunk_suh(
-                                    post_norm_s + m * kH, nullptr, suh, kc, lane, true,
-                                    sc_qc() + qslot * 32u, sc_qs() + qslot);
-                            }
+                        if (p_tid == 0u) {
+                            __scoped_atomic_store_n(&args.ctrl->queue_p1, kGrid, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                            __scoped_atomic_store_n(&args.ctrl->queue_p2, kGrid, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                         }
-                    }
-                    grid_barrier(args.ctrl, s.base_epoch, p_tid);
-
-                    const bf16_t* post_norm = sc_bf16(kQwen4_35bVerifyOffMixed);
-                    const uint32_t total_routed_pq = m_p * kTopK * 2u * 16u;
-                    for (uint32_t gw = cta * 8u + warp; gw < total_routed_pq; gw += kGrid * 8u) {
-                        const uint32_t pair_slot = gw >> 5u;
-                        const uint32_t rem = gw & 31u;
-                        const bool is_up = (rem >= 16u);
-                        const uint32_t kc = rem & 15u;
-                        const uint32_t m = pair_slot >> 3u;
-                        const uint32_t k_i = pair_slot & 7u;
-                        const uint32_t qw = is_up ? ld.w_up_experts : ld.w_gate_experts;
-                        const auto& pw = args.weights[qw];
-                        if (pw.format != kEncBf16) {
-                            const uint32_t raw_eid =
-                                static_cast<uint32_t>(args.verify_ctrl->sel_expert[m][k_i]);
-                            if constexpr (kEp2) {
-                                if (raw_eid < args.expert_begin ||
-                                    raw_eid >= args.expert_begin + args.local_experts) {
-                                    continue;
+                    } else if (m_p <= 16u) {
+                        int32_t* sel_lds = reinterpret_cast<int32_t*>(s.red);
+                        float* w_lds_tmp = s.red + 128u;
+                        for (uint32_t m = warp; m < m_p; m += 8u) {
+                            top8_select_one_warp(
+                                args, args.verify_ctrl->router_logits[m],
+                                sel_lds + m * 8u, w_lds_tmp + m * 8u, lane);
+                        }
+                        lds_barrier();
+                        const bf16_t* post_norm = sc_bf16(kQwen4_35bVerifyOffMixed);
+                        const uint32_t total_routed_pq = m_p * kTopK * 2u * 16u;
+                        const uint32_t total_shared_pq =
+                            (ld.w_shared_gate_proj != runtime::kNoWeight) ? (m_p * 32u) : 0u;
+                        const uint32_t total_all_pq = total_routed_pq + total_shared_pq;
+                        for (uint32_t gw = (cta - 1u) * 8u + warp; gw < total_all_pq; gw += (kGrid - 1u) * 8u) {
+                            if (gw < total_routed_pq) {
+                                const uint32_t pair_slot = gw >> 5u;
+                                const uint32_t rem = gw & 31u;
+                                const bool is_up = (rem >= 16u);
+                                const uint32_t kc = rem & 15u;
+                                const uint32_t m = pair_slot >> 3u;
+                                const uint32_t qw = is_up ? ld.w_up_experts : ld.w_gate_experts;
+                                const auto& pw = args.weights[qw];
+                                if (pw.format != kEncBf16) {
+                                    const uint32_t raw_eid = static_cast<uint32_t>(sel_lds[pair_slot]);
+                                    if constexpr (kEp2) {
+                                        if (raw_eid < args.expert_begin ||
+                                            raw_eid >= args.expert_begin + args.local_experts) {
+                                            continue;
+                                        }
+                                    }
+                                    const uint32_t exp_id = kEp2 ? (raw_eid - args.expert_begin) : raw_eid;
+                                    const uint16_t* suh = reinterpret_cast<const uint16_t*>(
+                                        static_cast<const uint8_t*>(pw.payload.exl3.suh) +
+                                        static_cast<uint64_t>(exp_id) * pw.payload.exl3.suh_batch_stride_bytes);
+                                    quantize_128_chunk_suh(
+                                        post_norm + m * kH, nullptr, suh, kc, lane, false,
+                                        sc_qc() + gw * 32u, sc_qs() + gw);
+                                }
+                            } else {
+                                const uint32_t rel = gw - total_routed_pq;
+                                const bool is_up = (rel >= m_p * 16u);
+                                const uint32_t rel2 = is_up ? (rel - m_p * 16u) : rel;
+                                const uint32_t m = rel2 >> 4u;
+                                const uint32_t kc = rel2 & 15u;
+                                const auto& sw = args.weights[is_up ? ld.w_shared_up_proj : ld.w_shared_gate_proj];
+                                if (sw.format != kEncBf16) {
+                                    const uint16_t* suh = static_cast<const uint16_t*>(sw.payload.exl3.suh);
+                                    quantize_128_chunk_suh(
+                                        post_norm + m * kH, nullptr, suh, kc, lane, true,
+                                        sc_qc() + gw * 32u, sc_qs() + gw);
                                 }
                             }
-                            const uint32_t exp_id = kEp2 ? (raw_eid - args.expert_begin) : raw_eid;
-                            const uint16_t* suh = reinterpret_cast<const uint16_t*>(
-                                static_cast<const uint8_t*>(pw.payload.exl3.suh) +
-                                static_cast<uint64_t>(exp_id) * pw.payload.exl3.suh_batch_stride_bytes);
-                            quantize_128_chunk_suh(
-                                post_norm + m * kH, nullptr, suh, kc, lane, false,
-                                sc_qc() + gw * 32u, sc_qs() + gw);
                         }
                     }
-                    if (cta == 0u && p_tid == 0u) {
-                        __scoped_atomic_store_n(&args.ctrl->queue_p1, kGrid, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-                        __scoped_atomic_store_n(&args.ctrl->queue_p2, kGrid, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-                    }
                     grid_barrier(args.ctrl, s.base_epoch, p_tid);
+                    if (m_p > 16u) {
+                        const bf16_t* post_norm = sc_bf16(kQwen4_35bVerifyOffMixed);
+                        const uint32_t total_routed_pq = m_p * kTopK * 2u * 16u;
+                        const uint32_t total_shared_pq =
+                            (ld.w_shared_gate_proj != runtime::kNoWeight) ? (m_p * 32u) : 0u;
+                        const uint32_t total_all_pq = total_routed_pq + total_shared_pq;
+                        for (uint32_t gw = cta * 8u + warp; gw < total_all_pq; gw += kGrid * 8u) {
+                            if (gw < total_routed_pq) {
+                                const uint32_t pair_slot = gw >> 5u;
+                                const uint32_t rem = gw & 31u;
+                                const bool is_up = (rem >= 16u);
+                                const uint32_t kc = rem & 15u;
+                                const uint32_t m = pair_slot >> 3u;
+                                const uint32_t k_i = pair_slot & 7u;
+                                const uint32_t qw = is_up ? ld.w_up_experts : ld.w_gate_experts;
+                                const auto& pw = args.weights[qw];
+                                if (pw.format != kEncBf16) {
+                                    const uint32_t raw_eid =
+                                        static_cast<uint32_t>(args.verify_ctrl->sel_expert[m][k_i]);
+                                    const uint32_t exp_id = kEp2 ? (raw_eid - args.expert_begin) : raw_eid;
+                                    const uint16_t* suh = reinterpret_cast<const uint16_t*>(
+                                        static_cast<const uint8_t*>(pw.payload.exl3.suh) +
+                                        static_cast<uint64_t>(exp_id) * pw.payload.exl3.suh_batch_stride_bytes);
+                                    quantize_128_chunk_suh(
+                                        post_norm + m * kH, nullptr, suh, kc, lane, false,
+                                        sc_qc() + gw * 32u, sc_qs() + gw);
+                                }
+                            } else {
+                                const uint32_t rel = gw - total_routed_pq;
+                                const bool is_up = (rel >= m_p * 16u);
+                                const uint32_t rel2 = is_up ? (rel - m_p * 16u) : rel;
+                                const uint32_t m = rel2 >> 4u;
+                                const uint32_t kc = rel2 & 15u;
+                                const auto& sw = args.weights[is_up ? ld.w_shared_up_proj : ld.w_shared_gate_proj];
+                                if (sw.format != kEncBf16) {
+                                    const uint16_t* suh = static_cast<const uint16_t*>(sw.payload.exl3.suh);
+                                    quantize_128_chunk_suh(
+                                        post_norm + m * kH, nullptr, suh, kc, lane, true,
+                                        sc_qc() + gw * 32u, sc_qs() + gw);
+                                }
+                            }
+                        }
+                        grid_barrier(args.ctrl, s.base_epoch, p_tid);
+                    }
                     gemm_mode = kGemmMoeP1;
                     break;
                 }

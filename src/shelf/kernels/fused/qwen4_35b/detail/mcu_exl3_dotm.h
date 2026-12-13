@@ -36,7 +36,8 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_dotM(
     uint32_t kc1,
     float* partial_out_m,
     uint32_t partial_m_stride,
-    uint32_t tid) {
+    uint32_t tid,
+    uint32_t* qc_lds = nullptr) {
     const bool nm_u = uniform_bool(nmajor);
     const uint32_t rate_u = uniform_u32(rate_x2);
     const uint32_t kc0_u = uniform_u32(kc0);
@@ -151,7 +152,61 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_dotM(
                         }
                     }
                 };
+                const uint32_t nkc = kc1_u - kc0_u;
+                const bool use_qc_lds = uniform_bool(qc_lds != nullptr && nkc <= 16u);
                 load4(cur);
+                if (use_qc_lds) {
+                    float* qs_lds = reinterpret_cast<float*>(qc_lds + 1536u);
+                    const uint32_t total_chunks = nkc * kM;
+                    for (uint32_t ci = warp; ci < total_chunks; ci += 8u) {
+                        const uint32_t dkc = ci / kM;
+                        const uint32_t m = ci - dkc * kM;
+                        const uint32_t q_idx = qb[m] + kc0_u + dkc;
+                        qc_lds[ci * 32u + lane] = qc_g[static_cast<size_t>(q_idx) * 32u + lane];
+                        if (lane == 0u) qs_lds[ci] = qs_g[q_idx];
+                    }
+                    lds_barrier();
+                    for (uint32_t dkc = 0u; dkc < nkc; ++dkc) {
+                        const uint32_t* qc_base = qc_lds + dkc * (kM * 32u);
+                        int32_t acci[kM];
+#pragma unroll
+                        for (uint32_t m = 0u; m < kM; ++m) acci[m] = 0;
+                        auto step_lds = [&](uint32_t w1, uint32_t sl0) {
+                            const uint32_t w0 = __shfl(w1, prev_lane);
+                            const int32x2_t a = mcu_decode_exl3_tile_a_rate8_with_w0(w1, w0, bias_c);
+#pragma unroll
+                            for (uint32_t m = 0u; m < kM; ++m) {
+                                const uint2 bp = *reinterpret_cast<const uint2*>(qc_base + m * 32u + sl0);
+                                acci[m] = signed_dot4(a[0], static_cast<int32_t>(bp.x), acci[m]);
+                                acci[m] = signed_dot4(a[1], static_cast<int32_t>(bp.y), acci[m]);
+                            }
+                        };
+#pragma clang loop unroll(disable)
+                        for (uint32_t kh = 0u; kh < 2u; ++kh) {
+                            const uint32_t kh_lane = kh * 16u + lane_high * 2u;
+                            step_lds(cur[0], kh_lane);
+                            __builtin_amdgcn_sched_barrier(0);
+                            if (kh == 0u || dkc + 1u < nkc) {
+                                load4(nxt);
+                            }
+                            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+                            for (uint32_t ks = 1u; ks < 4u; ++ks) {
+                                step_lds(cur[ks], kh_lane + ks * 4u);
+                            }
+                            if (kh == 0u || dkc + 1u < nkc) {
+#pragma unroll
+                                for (uint32_t s_i = 0u; s_i < 4u; ++s_i) cur[s_i] = nxt[s_i];
+                            }
+                        }
+#pragma unroll
+                        for (uint32_t m = 0u; m < kM; ++m) {
+                            acci[m] += __shfl_xor(acci[m], 16u);
+                            acc[m] += static_cast<float>(acci[m]) * qs_lds[dkc * kM + m];
+                        }
+                    }
+                    lds_barrier();
+                } else {
                 for (uint32_t kc = kc0_u; kc < kc1_u; ++kc) {
                     uint32_t qw[kM];
                     int32_t acci[kM];
@@ -183,6 +238,7 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_dotM(
                         acci[m] += __shfl_xor(acci[m], 16u);
                         acc[m] += static_cast<float>(acci[m]) * qs_g[qb[m] + kc];
                     }
+                }
                 }
             }
         } else {

@@ -1518,11 +1518,11 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
 }
 
 #if defined(SHELF_GPU_MCU_HSACO)
-extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(10, 12)))
+extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
 void shelf_gpu_mcu_qwen4_35b_mtp_draft_fp8(const Qwen4_35bMtpDraftArgs* in_args) {
-    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
     qwen4_35b_mtp_draft_fp8_body(*in_args);
-    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+    ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
 }
 #endif
 
