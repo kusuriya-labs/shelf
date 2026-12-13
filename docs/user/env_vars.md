@@ -81,7 +81,7 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_EXL3_GROUPED_FUSE` | 自動（inline `2`、prefill `2/4/6/8`） | runtime | grouped EXL3（MoE）の融合グループ数（1 グループ 16 行）。事前回転では `1 / 2 / 4 / 6 / 8`、n-tile が 2 のときは最大 4。inline 経路は最大 2 |
 | `SHELF_EXL3_GROUPED_NTILES` | `0`（自動） | runtime | grouped EXL3（MoE）の n-tile 数を `1` または `2` に固定する。出力幅は `128 × n-tile 数` の倍数が必要 |
 | `SHELF_MOE_SHARED_OVERLAP` | `0` | runtime | `1` を設定すると MoE prefill 融合経路で補助ストリームによる共有エキスパート並列実行を有効化する（既定は主ストリーム直列実行。`SHELF_DISABLE_MOE_SHARED_OVERLAP` が優先して無効化する） |
-| `SHELF_MOE_DOWN_COMBINE_FUSE` | `1` | runtime | `0` で MoE prefill における `down_proj` エピローグの決定論的トークン順パック結合および 4-GPU 2-Shot `ti8` AllReduce への `moe_combine` 融合を無効化する |
+| `SHELF_MOE_DOWN_COMBINE_FUSE` | `1` | runtime | `0` で MoE prefill における `down_proj` エピローグの決定論的トークン順パック結合および 2 GPU の `PairIntra` と 4 GPU の 2-Shot `ti8` AllReduce への `moe_combine` 融合を無効化する |
 | `SHELF_DISABLE_MOE_SHARED_OVERLAP` | 未設定 | runtime | `0` 以外の空でない値を設定すると `SHELF_MOE_SHARED_OVERLAP` の指定より優先して共有エキスパート並列実行を無効化する（後方互換） |
 | `SHELF_MOE_PERSISTENT` | `1` | runtime | `0` で MoE の単一行 decode 用 Persistent-M1 経路（Qwen3.5 MoE および Qwen3.8-Flash-Next EP=4）を無効にする |
 | `SHELF_MOE_PERSISTENT_EP4` | `SHELF_MOE_PERSISTENT` に追従 | runtime | `0` で Qwen3.8-Flash-Next EP=4（`hidden=2560`・`intermediate=640`・`experts=512/128`）向けの非キャプチャ単一行 Persistent-M1 経路を無効にする |
@@ -124,9 +124,9 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_HY4_DFLY_ADAPTIVE_AR_MIN` | `0` | compute / server / runtime | Hy4-flash `--dfly-adaptive` で即座に `K=0`（通常 AR decode）へ退避する最小同時実行数（`0..32`、既定 `0` は同時実行数別の受理率しきい値で自動判定） |
 | `SHELF_HY4_BATCH_DFLY` | 未設定（有効） | compute / server / bench (suite) / runtime | Hy4-flash でドラフト重みを読み込み、複数スロットを確保した場合、値が `0` のときだけバッチ投機を無効にする。単一スロットの DFly2 は通常どおり動作する。server から compute には環境変数として引き継がれる。 |
 | `SHELF_QWEN4_35B_MEGAKERNEL_DEBUG` | 未設定 | runtime | 設定すると Qwen4-35B-A3B megakernel が適用されなかった理由を stderr へ出力する |
-| `SHELF_FLASHNEXT_MEGAKERNEL` | `1` | runtime | `0` で Qwen3.8-Flash-Next の永続 Megakernel をすべて無効化する。TP=4 または TP=1、BF16 または ROTG4 KV が対象。プレフィックス保存時、値の追跡時、GDN の厳密計算時は通常経路を使う |
-| `SHELF_FLASHNEXT_VERIFY_MEGAKERNEL` | `1` | runtime | `0` で投機検証の融合を無効化する。バッチ全体で先頭の確定行を含めて 2～16 行が対象。17 行以上は設定にかかわらず通常の検証経路を使う |
-| `SHELF_FLASHNEXT_BATCH_MEGAKERNEL` | `1` | runtime | `0` で同時 2～16 件の通常デコードの融合を無効化する。単一要求のデコードと投機検証には影響しない |
+| `SHELF_FLASHNEXT_MEGAKERNEL` | `1` | runtime | `0` で Qwen3.8-Flash-Next の永続 Megakernel をすべて無効化する。TP=1・2・4 の BF16 または ROTG4 KV が対象。プレフィックス保存時、値の追跡時、GDN の厳密計算時は通常経路を使う |
+| `SHELF_FLASHNEXT_VERIFY_MEGAKERNEL` | `1` | runtime | `0` で投機検証の融合を無効化する。バッチ全体で先頭の確定行を含めて TP=2 では 2～6 行、TP=1・4 では 2～16 行が対象。上限を超える場合は通常の検証経路を使う |
+| `SHELF_FLASHNEXT_BATCH_MEGAKERNEL` | `1` | runtime | `0` で通常デコードの融合を無効化する。対象は TP=2 では同時 2～3 件、TP=1・4 では同時 2～16 件。単一要求のデコードと投機検証には影響しない |
 | `SHELF_FLASHNEXT_MK_PREFETCH` | `0` | runtime | `1` で TP=4 の通信待ち中に次の演算の重みを 1 回あたり最大 512 KiB まで L3 に先読みする |
 | `SHELF_FLASHNEXT_MEGAKERNEL_DEBUG` | 未設定 | runtime | `1` で適用時の行数や要求数、適用しなかった理由を標準エラー出力に記録する |
 | `SHELF_GDN_RECURRENCE_EXACT` | `0` | runtime | `0`（既定）で lossy、`1` で exact な GDN recurrence 経路を使う |

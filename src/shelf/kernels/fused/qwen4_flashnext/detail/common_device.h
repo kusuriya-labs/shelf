@@ -29,6 +29,7 @@ using f16x8_t = _Float16 __attribute__((ext_vector_type(8)));
 using f32x4_t = float __attribute__((ext_vector_type(4)));
 using f32x8_t = float __attribute__((ext_vector_type(8)));
 using u32x2_t = uint32_t __attribute__((ext_vector_type(2)));
+using u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
 using short2_t = short __attribute__((ext_vector_type(2)));
 using short4_t = short __attribute__((ext_vector_type(4)));
 using short8_t = short __attribute__((ext_vector_type(8)));
@@ -68,6 +69,11 @@ __device__ __forceinline__ uint32_t load_nt_u32(ConstGlobalPtr<uint32_t> p) {
 __device__ __forceinline__ uint2 load_nt_u2(ConstGlobalPtr<uint8_t> p) {
     const u32x2_t v = __builtin_nontemporal_load(reinterpret_cast<ConstGlobalPtr<u32x2_t>>(p));
     return make_uint2(v[0], v[1]);
+}
+
+__device__ __forceinline__ uint4 load_nt_u4(const uint4* p) {
+    const u32x4_t v = __builtin_nontemporal_load(reinterpret_cast<const u32x4_t*>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
 }
 
 __device__ __forceinline__ short8_t load_nt_s8(ConstGlobalPtr<bf16_t> p) {
@@ -373,9 +379,13 @@ __device__ __forceinline__ uint4 pack_u4_bf16x8(const float yv[8]) {
 inline bool valid_flashnext_launch(const Qwen4FlashNextMegakernelArgs& args) {
     if (args.kv_dtype != KVCacheDType::BF16 && args.kv_dtype != KVCacheDType::ROTG4) return false;
     if (args.tp_size == 1u) return args.tp_rank == 0u;
-    if (args.tp_size != 4u || args.tp_rank >= 4u || !args.fg4_seq || !args.fg4_aborted) return false;
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        if (!args.fg4_inbox[r] || !args.fg4_flags[r]) return false;
+    if ((args.tp_size != 2u && args.tp_size != 4u) || args.tp_rank >= args.tp_size ||
+        !args.fg4_seq || !args.fg4_aborted) {
+        return false;
+    }
+    for (uint32_t r = 0u; r < args.tp_size; ++r) {
+        if (!args.fg4_inbox[r] || !args.fg4_flags[r] ||
+            (reinterpret_cast<uintptr_t>(args.fg4_inbox[r]) & 15u) != 0u) return false;
     }
     return true;
 }
@@ -394,7 +404,7 @@ __device__ __forceinline__ bool tp4_wait_aborted(
     return true;
 }
 
-template <typename SmemT>
+template <uint32_t kTpSize = 4u, typename SmemT>
 __device__ __forceinline__ bool tp4_allreduce_bf16_rows(
     const Qwen4FlashNextMegakernelArgs& args,
     bf16_t* buf,
@@ -406,10 +416,10 @@ __device__ __forceinline__ bool tp4_allreduce_bf16_rows(
     SmemT& s,
     uint32_t cta,
     uint32_t tid) {
-    if (args.tp_size <= 1u) return true;
+    if constexpr (kTpSize <= 1u) return true;
     static_assert(kH % 8u == 0u && kH / 8u <= 512u && kQwen4FlashNextVerifyMaxM <= 64u);
     constexpr uint32_t kRowU4 = kH / 8u;
-    constexpr uint64_t kSlotStrideU4 = 4ull * 64ull * 512ull;
+    constexpr uint64_t kSlotStrideU4 = static_cast<uint64_t>(kTpSize) * 64ull * 512ull;
     constexpr uint64_t kRankStrideU4 = 64ull * 512ull;
     constexpr uint64_t kRowStrideU4 = 512ull;
 
@@ -431,30 +441,31 @@ __device__ __forceinline__ bool tp4_allreduce_bf16_rows(
         uint4 local0 = src_row[tid];
         uint4 local1 = (tid + kThreads < kRowU4) ? src_row[tid + kThreads]
                                                  : make_uint4(0u, 0u, 0u, 0u);
-#pragma clang loop unroll(disable)
-        for (uint32_t rk = 0u; rk < 4u; ++rk) {
-            if (rk == self_rank) continue;
-            uint4* dst_peer = reinterpret_cast<uint4*>(args.fg4_inbox[rk]) + dst_base_u4;
+        if constexpr (kTpSize == 2u) {
+            const uint32_t peer = self_rank ^ 1u;
+            uint4* dst_peer = reinterpret_cast<uint4*>(args.fg4_inbox[peer]) + dst_base_u4;
             dst_peer[tid] = local0;
             if (tid + kThreads < kRowU4) dst_peer[tid + kThreads] = local1;
+        } else {
+#pragma clang loop unroll(disable)
+            for (uint32_t rk = 0u; rk < kTpSize; ++rk) {
+                if (rk == self_rank) continue;
+                uint4* dst_peer = reinterpret_cast<uint4*>(args.fg4_inbox[rk]) + dst_base_u4;
+                dst_peer[tid] = local0;
+                if (tid + kThreads < kRowU4) dst_peer[tid + kThreads] = local1;
+            }
         }
         __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
         __syncthreads();
         if (tid == 0u) {
-            const uint64_t row_slot_base = (static_cast<uint64_t>(row) * 4u + slot) * 4u;
+            const uint64_t row_slot_base = (static_cast<uint64_t>(row) * 4u + slot) * kTpSize;
             const uint64_t send_flag_idx = (row_slot_base + self_rank) * 16u;
-#pragma clang loop unroll(disable)
-            for (uint32_t rk = 0u; rk < 4u; ++rk) {
-                if (rk == self_rank) continue;
-                __hip_atomic_store(args.fg4_flags[rk] + send_flag_idx, seq,
+            if constexpr (kTpSize == 2u) {
+                const uint32_t peer = self_rank ^ 1u;
+                __hip_atomic_store(args.fg4_flags[peer] + send_flag_idx, seq,
                                    __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-            }
-            uint32_t spin = 0u;
-            uint32_t* my_flags = args.fg4_flags[self_rank];
-#pragma clang loop unroll(disable)
-            for (uint32_t rk = 0u; rk < 4u; ++rk) {
-                if (rk == self_rank) continue;
-                uint32_t* fptr = my_flags + (row_slot_base + rk) * 16u;
+                uint32_t spin = 0u;
+                uint32_t* fptr = args.fg4_flags[self_rank] + (row_slot_base + peer) * 16u;
                 while (__hip_atomic_load(fptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != seq) {
                     if ((++spin & 63u) == 0u && tp4_wait_aborted(args, spin)) {
                         s.aborted = 1u;
@@ -464,7 +475,30 @@ __device__ __forceinline__ bool tp4_allreduce_bf16_rows(
                     }
                     __builtin_amdgcn_s_sleep(1);
                 }
-                if (s.aborted != 0u) break;
+            } else {
+#pragma clang loop unroll(disable)
+                for (uint32_t rk = 0u; rk < kTpSize; ++rk) {
+                    if (rk == self_rank) continue;
+                    __hip_atomic_store(args.fg4_flags[rk] + send_flag_idx, seq,
+                                       __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                }
+                uint32_t spin = 0u;
+                uint32_t* my_flags = args.fg4_flags[self_rank];
+#pragma clang loop unroll(disable)
+                for (uint32_t rk = 0u; rk < kTpSize; ++rk) {
+                    if (rk == self_rank) continue;
+                    uint32_t* fptr = my_flags + (row_slot_base + rk) * 16u;
+                    while (__hip_atomic_load(fptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != seq) {
+                        if ((++spin & 63u) == 0u && tp4_wait_aborted(args, spin)) {
+                            s.aborted = 1u;
+                            __scoped_atomic_store_n(&args.ctrl->aborted, 1u,
+                                                    __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                            break;
+                        }
+                        __builtin_amdgcn_s_sleep(1);
+                    }
+                    if (s.aborted != 0u) break;
+                }
             }
             if (s.aborted == 0u) {
                 args.fg4_seq[row] = seq;
@@ -473,26 +507,26 @@ __device__ __forceinline__ bool tp4_allreduce_bf16_rows(
         __syncthreads();
         if (s.aborted == 0u) {
             __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
-            const volatile uint32_t* my_inbox32 =
-                reinterpret_cast<const volatile uint32_t*>(args.fg4_inbox[self_rank]);
+            const uint4* my_inbox4 = reinterpret_cast<const uint4*>(args.fg4_inbox[self_rank]);
             const uint64_t base_slot_u4 = static_cast<uint64_t>(slot) * kSlotStrideU4 +
                                           static_cast<uint64_t>(row) * kRowStrideU4;
             auto reduce_u4 = [&](uint32_t idx, uint4 loc) {
                 float yv[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-#pragma clang loop unroll(disable)
-                for (uint32_t rk = 0u; rk < 4u; ++rk) {
-                    uint4 pv;
-                    if (rk == self_rank) {
-                        pv = loc;
-                    } else {
-                        const uint64_t off32 =
-                            (base_slot_u4 + static_cast<uint64_t>(rk) * kRankStrideU4 + idx) * 4u;
-                        pv.x = my_inbox32[off32 + 0u];
-                        pv.y = my_inbox32[off32 + 1u];
-                        pv.z = my_inbox32[off32 + 2u];
-                        pv.w = my_inbox32[off32 + 3u];
-                    }
+                if constexpr (kTpSize == 2u) {
+                    const uint32_t peer = self_rank ^ 1u;
+                    const uint4 pv = load_nt_u4(
+                        my_inbox4 + base_slot_u4 + static_cast<uint64_t>(peer) * kRankStrideU4 + idx);
+                    add_u4_bf16x8(loc, yv);
                     add_u4_bf16x8(pv, yv);
+                } else {
+#pragma clang loop unroll(disable)
+                    for (uint32_t rk = 0u; rk < kTpSize; ++rk) {
+                        const uint4 pv = (rk == self_rank)
+                            ? loc
+                            : load_nt_u4(my_inbox4 + base_slot_u4 +
+                                         static_cast<uint64_t>(rk) * kRankStrideU4 + idx);
+                        add_u4_bf16x8(pv, yv);
+                    }
                 }
                 if (out_f32_opt != nullptr) {
                     float4* dst4 = reinterpret_cast<float4*>(
@@ -531,7 +565,7 @@ __device__ __forceinline__ void rmsnorm_2560_from_regs(
     bf16_t* normed, uint32_t b0, uint32_t b1, uint32_t b2,
     float eps, SharedT& s, uint32_t tid);
 
-template <bool kDoMoeCombine>
+template <bool kDoMoeCombine, uint32_t kTpSize = 4u>
 __device__ __forceinline__ bool tp4_allreduce_m1_hyper_apply_rmsnorm(
     const Qwen4FlashNextMegakernelArgs& args,
     bf16_t* sublayer,
@@ -551,7 +585,7 @@ __device__ __forceinline__ bool tp4_allreduce_m1_hyper_apply_rmsnorm(
     uint32_t tid) {
     static_assert(kH % 8u == 0u && kH / 8u <= 512u && kQwen4FlashNextVerifyMaxM <= 64u);
     constexpr uint32_t kRowU4 = kH / 8u;
-    constexpr uint64_t kSlotStrideU4 = 4ull * 64ull * 512ull;
+    constexpr uint64_t kSlotStrideU4 = static_cast<uint64_t>(kTpSize) * 64ull * 512ull;
     constexpr uint64_t kRankStrideU4 = 64ull * 512ull;
 
     uint32_t seq_saved = 0u;
@@ -565,7 +599,7 @@ __device__ __forceinline__ bool tp4_allreduce_m1_hyper_apply_rmsnorm(
         const uint32_t seq = s.tile;
         seq_saved = seq;
         const uint32_t slot = seq & 3u;
-        const uint64_t row_slot_base = static_cast<uint64_t>(slot) * 4u;
+        const uint64_t row_slot_base = static_cast<uint64_t>(slot) * kTpSize;
 
         if (cta == 0u) {
             uint4 local0, local1;
@@ -607,22 +641,35 @@ __device__ __forceinline__ bool tp4_allreduce_m1_hyper_apply_rmsnorm(
             }
             const uint64_t dst_base_u4 = static_cast<uint64_t>(slot) * kSlotStrideU4 +
                                          static_cast<uint64_t>(self_rank) * kRankStrideU4;
-#pragma clang loop unroll(disable)
-            for (uint32_t rk = 0u; rk < 4u; ++rk) {
-                if (rk == self_rank) continue;
-                uint4* dst_peer = reinterpret_cast<uint4*>(args.fg4_inbox[rk]) + dst_base_u4;
+            if constexpr (kTpSize == 2u) {
+                const uint32_t peer = self_rank ^ 1u;
+                uint4* dst_peer = reinterpret_cast<uint4*>(args.fg4_inbox[peer]) + dst_base_u4;
                 dst_peer[tid] = local0;
                 if (tid + kThreads < kRowU4) dst_peer[tid + kThreads] = local1;
+            } else {
+#pragma clang loop unroll(disable)
+                for (uint32_t rk = 0u; rk < kTpSize; ++rk) {
+                    if (rk == self_rank) continue;
+                    uint4* dst_peer = reinterpret_cast<uint4*>(args.fg4_inbox[rk]) + dst_base_u4;
+                    dst_peer[tid] = local0;
+                    if (tid + kThreads < kRowU4) dst_peer[tid + kThreads] = local1;
+                }
             }
             __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
             __syncthreads();
             if (tid == 0u) {
                 const uint64_t send_flag_idx = (row_slot_base + self_rank) * 16u;
-#pragma clang loop unroll(disable)
-                for (uint32_t rk = 0u; rk < 4u; ++rk) {
-                    if (rk == self_rank) continue;
-                    __hip_atomic_store(args.fg4_flags[rk] + send_flag_idx, seq,
+                if constexpr (kTpSize == 2u) {
+                    const uint32_t peer = self_rank ^ 1u;
+                    __hip_atomic_store(args.fg4_flags[peer] + send_flag_idx, seq,
                                        __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                } else {
+#pragma clang loop unroll(disable)
+                    for (uint32_t rk = 0u; rk < kTpSize; ++rk) {
+                        if (rk == self_rank) continue;
+                        __hip_atomic_store(args.fg4_flags[rk] + send_flag_idx, seq,
+                                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                    }
                 }
                 if constexpr (kDoMoeCombine) {
                     __scoped_atomic_store_n(&args.ctrl->local_ready, next_epoch + 1ull,
@@ -635,7 +682,7 @@ __device__ __forceinline__ bool tp4_allreduce_m1_hyper_apply_rmsnorm(
             uint32_t spin = 0u;
             uint32_t* my_flags = args.fg4_flags[self_rank];
 #pragma clang loop unroll(disable)
-            for (uint32_t rk = 0u; rk < 4u; ++rk) {
+            for (uint32_t rk = 0u; rk < kTpSize; ++rk) {
                 if (rk == self_rank && (!kDoMoeCombine || cta == 0u)) continue;
                 uint32_t* fptr = my_flags + (row_slot_base + rk) * 16u;
                 while (rk == self_rank
@@ -657,8 +704,7 @@ __device__ __forceinline__ bool tp4_allreduce_m1_hyper_apply_rmsnorm(
 
         if (s.aborted == 0u) {
             __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
-            const volatile uint32_t* my_inbox32 =
-                reinterpret_cast<const volatile uint32_t*>(args.fg4_inbox[self_rank]);
+            const uint8_t* my_inbox8 = reinterpret_cast<const uint8_t*>(args.fg4_inbox[self_rank]);
             const uint32_t* sub32 = reinterpret_cast<const uint32_t*>(sublayer);
             const uint64_t base_slot_u32 = static_cast<uint64_t>(slot) * kSlotStrideU4 * 4ull;
             constexpr uint64_t kRankStrideU32 = kRankStrideU4 * 4ull;
@@ -672,7 +718,7 @@ __device__ __forceinline__ bool tp4_allreduce_m1_hyper_apply_rmsnorm(
             float sub1_f[4] = {0.f, 0.f, 0.f, 0.f};
             float sub2_f[2] = {0.f, 0.f};
 #pragma clang loop unroll(disable)
-            for (uint32_t rk = 0u; rk < 4u; ++rk) {
+            for (uint32_t rk = 0u; rk < kTpSize; ++rk) {
                 uint32_t w00, w01, w10, w11, w20;
                 if (rk == self_rank) {
                     w00 = sub32[tid * 2u + 0u];
@@ -682,11 +728,13 @@ __device__ __forceinline__ bool tp4_allreduce_m1_hyper_apply_rmsnorm(
                     w20 = sub32[1024u + tid];
                 } else {
                     const uint64_t rbase = base_slot_u32 + static_cast<uint64_t>(rk) * kRankStrideU32;
-                    w00 = my_inbox32[rbase + tid * 2u + 0u];
-                    w01 = my_inbox32[rbase + tid * 2u + 1u];
-                    w10 = my_inbox32[rbase + 512u + tid * 2u + 0u];
-                    w11 = my_inbox32[rbase + 512u + tid * 2u + 1u];
-                    w20 = my_inbox32[rbase + 1024u + tid];
+                    const uint2 v0 = load_nt_u2(as_global(my_inbox8 + (rbase + tid * 2u) * 4ull));
+                    const uint2 v1 = load_nt_u2(as_global(my_inbox8 + (rbase + 512u + tid * 2u) * 4ull));
+                    w00 = v0.x;
+                    w01 = v0.y;
+                    w10 = v1.x;
+                    w11 = v1.y;
+                    w20 = load_nt_u32(as_global(reinterpret_cast<const uint32_t*>(my_inbox8) + rbase + 1024u + tid));
                 }
                 sub0_f[0] += __uint_as_float((w00 & 0xFFFFu) << 16u);
                 sub0_f[1] += __uint_as_float(w00 & 0xFFFF0000u);
@@ -1843,23 +1891,26 @@ __device__ __forceinline__ void run_gdn_core(
     float* rec = reinterpret_cast<float*>(sc + kQwen4FlashNextOffGdnRec);
     bf16_t* gated = reinterpret_cast<bf16_t*>(sc + kQwen4FlashNextOffGdnGated);
 
-    if constexpr (kTpSize == 4u) {
+    if constexpr (kTpSize == 4u || kTpSize == 2u) {
         if (gdn_tp4_split4) {
+            constexpr uint32_t qkv_nb = (kTpSize == 4u) ? 20u : 40u;
+            constexpr uint32_t z_nb = (kTpSize == 4u) ? 12u : 24u;
+            constexpr uint32_t splits = (kTpSize == 4u) ? 4u : 2u;
             const float* yprime_split =
                 reinterpret_cast<const float*>(sc + kQwen4FlashNextScratchOffYprime);
-            if (cta < 32u) {
-                const bool is_z = (cta >= 20u);
-                const uint32_t nb = is_z ? (cta - 20u) : cta;
+            if (cta < qkv_nb + z_nb) {
+                const bool is_z = (cta >= qkv_nb);
+                const uint32_t nb = is_z ? (cta - qkv_nb) : cta;
                 if (tid < 128u) {
                     float sum = 0.0f;
                     if (!is_z) {
 #pragma unroll
-                        for (uint32_t sp = 0u; sp < 4u; ++sp)
-                            sum += yprime_split[(sp * 20u + nb) * 128u + tid];
+                        for (uint32_t sp = 0u; sp < splits; ++sp)
+                            sum += yprime_split[(sp * qkv_nb + nb) * 128u + tid];
                     } else {
 #pragma unroll
-                        for (uint32_t sp = 0u; sp < 4u; ++sp)
-                            sum += yprime_split[(80u + sp * 12u + nb) * 128u + tid];
+                        for (uint32_t sp = 0u; sp < splits; ++sp)
+                            sum += yprime_split[(80u + sp * z_nb + nb) * 128u + tid];
                     }
                     s.u.exl3.accum[tid] = sum;
                 }

@@ -32,7 +32,7 @@ PP stage 内の EP / TP 展開は実装済みで、TP reduce の後に EP reduce
 
 | 領域 | checkpoint の形式 | rank の持ち方 |
 | --- | --- | --- |
-| routed expert | EXL3 INT8 / MXFP4 | expert ID を EP rank に分割し、各 expert の matrix を TP rank に分割した rank-3 `MatrixWeight`（EXL3 で `moe_intermediate_size / 128` が `tp_size=4` で割り切れない場合は 128 要素ブロックを `expert_id % 4` 回転の Mod-4 分割で配置） |
+| routed expert | EXL3 INT8 / MXFP4 | expert ID を EP rank に分割し、各 expert の matrix を TP rank に分割した rank-3 `MatrixWeight`（EXL3 の不均等分割は Mod-2 / Mod-4） |
 | shared expert | EXL3 / MXFP4 | EP=4 / TP=1 では層ごとの担当ランクが計算。EP=1 / TP>1 で各ランクに 128 要素以上をブロック単位で配分できる場合は行列を分割 |
 | attention / GDN | EXL3 / MXFP4 / FP8 | TP rank の local head / feature 幅に分割 |
 | PLE table（FP8 shard checkpoint） | FP8 E4M3 per-tensor + BF16 `[1]` | CPU RAM に 1 個を共有 |
@@ -45,11 +45,8 @@ PP stage 内の EP / TP 展開は実装済みで、TP reduce の後に EP reduce
   repack する。E8M0 scale は row-major、row reference は行ごとの最大 E8M0 byte。
 - Qwen4Exp は TP=1 / 2 / 4 を受け付ける。routed expert の matrix 分割は
   量子化形式の alignment 条件を満たす必要がある。EXL3 INT8 は各ブロックの N と K が
-  128 の倍数である必要があり、均等分割できない場合でも `tp_size == 4` かつ
-  `moe_intermediate_size >= 512`、`moe_intermediate_size % 128 == 0`（例: `intermediate = 640 = 5 × 128`）のときは
-  `expert_id % 4` 回転の Mod-4 128 要素ブロック分割（各エキスパートを `2+1+1+1` ブロックに分配し、
-  全エキスパート平均で全ランク均一容量とする）でロード時シャーディングする。
-  `tp_size == 2` では均等 128 倍数分割が必要で、`intermediate = 640` は `unsupported` になる。
+  128 の倍数である必要がある。幅 640 では、TP=2 は 3+2、TP=4 は 2+1+1+1 のブロックに分け、
+  先頭を担当するランクをエキスパートごとに交代する。[分割条件](multi-gpu.md)を参照。
   TP=1・EP=1・PP=1 では全層を単一 GPU に配置する。
 - lm_head は load 時に BF16 から INT8 W32 へオンライン量子化する
   （`--lm-head-int8 0` / `SHELF_LM_HEAD_INT8=0` で無効化）。量子化すると
@@ -464,19 +461,19 @@ expert offload の E2E（TP=2）:
 
 ### 実行条件
 
-`src/shelf/models/qwen4/exp/megakernel_dispatch.hip` は、隠れ幅 2,560、48 層、4 ストリーム、512 エキスパート中 10 個を選ぶ構成で、重み、演算列、状態プール、履歴領域の形状を確認する。TP=4 では全ランクの合意と細粒度 P2P 通信が必要になる。TP=1 にも同じ層構成用の実装がある。EP=4 と Backbone TP=2 の組み合わせは従来の経路を使う。
+`src/shelf/models/qwen4/exp/megakernel_dispatch.hip` は、隠れ幅 2,560、48 層、4 ストリーム、512 エキスパート中 10 個を選ぶ構成で、重み、演算列、状態プール、履歴領域の形状を確認する。TP=2・4 では全ランクの合意と細粒度 P2P 通信が必要になる。TP=1 にも同じ層構成用の実装がある。EP=4 と Backbone TP=2 の組み合わせは従来の経路を使う。
 
 | 実行内容 | 対象の行数 M | 実装 |
 |---|---:|---|
 | 単一要求のデコード | 1 | `qwen4_flashnext/megakernel.hip` |
-| 複数要求のデコード、投機検証 | 2～16 | `qwen4_flashnext/verify_megakernel.hip` |
+| 複数要求のデコード、投機検証 | TP=2 はデコード 2～3、検証 2～6。TP=1・4 は 2～16 | `qwen4_flashnext/verify_megakernel.hip` |
 
-M はバッチ内の総トークン行数で、投機検証では要求ごとに先頭の確定行を含む。たとえば K=2 で 4 件を一度に検証すると 12 行、8 件なら 24 行になる。17 行以上は通常の検証経路を使い、条件が整えば HIP Graph を再生する。行数を合わせるためにドラフト数を制限することはない。事前充填、プレフィックス状態の保存、値の追跡、ツリー検証、GDN の厳密計算指定、非対応の KV 形式も通常経路を使う。[環境変数](../user/env_vars.md)で全体または処理別に無効化できる。
+M はバッチ内の総トークン行数で、投機検証では要求ごとに先頭の確定行を含む。たとえば K=2 で 4 件を一度に検証すると 12 行、8 件なら 24 行になる。各構成の上限を超える場合は通常の検証経路を使い、条件が整えば HIP Graph を再生する。行数を合わせるためにドラフト数を制限することはない。事前充填、プレフィックス状態の保存、値の追跡、ツリー検証、GDN の厳密計算指定、非対応の KV 形式も通常経路を使う。[環境変数](../user/env_vars.md)で全体または処理別に無効化できる。
 
 ### 同期と状態の復元
 
 - 128 ブロック × 256 スレッドを協調起動し、48 層と最終ミキサーを処理する。語彙射影以降は通常の演算列に戻る。作業領域は容量と 256 バイト境界を確認して `decode_attn_partials` を再利用し、不足する場合は専用領域を確保する。キャッシュした記述子や制御領域はグラフが参照するため、実行器の終了まで保持する。
-- TP=4 では通常の OneShot と行別の 32 ビット世代番号と 4 面の受信領域を共有する。各ランクはペイロードを書き込み、システムスコープのフェンスを経て完了を通知する。受信側は同じ世代の通知を取得してからランク順に加算する。単一行の MoE 合成は同一 GPU 内の完了をグリッド同期の 64 ビット世代で識別する。通信の中断や待機上限の超過は実行エラーとして扱う。
+- TP=2・4 では通常の OneShot と行別の 32 ビット世代番号と 4 面の受信領域を共有する。各ランクはペイロードを書き込み、システムスコープのフェンスを経て完了を通知する。受信側は同じ世代の通知を取得してからランク順に加算する。単一行の MoE 合成は同一 GPU 内の完了をグリッド同期の 64 ビット世代で識別する。通信の中断や待機上限の超過は実行エラーとして扱う。
 - QSA は同一要求の行を順番に処理して圧縮途中のキーと個数を保存し、行ごとの可視範囲で最大 512 ブロックと末尾の部分ブロックを参照する。ROTG4 のページをまたぐ場合はトークンごとに物理ページを引き直す。TP=4 の ROTG4 では 2 クエリヘッドで KV を共有する。
 - GDN の先行書き込みと、棄却時に復元する PLE・QSA の履歴は [MTP の確定手順](mtp.md#partial-reject) に従う。
 

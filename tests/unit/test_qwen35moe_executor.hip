@@ -538,7 +538,7 @@ int main() {
     // report it instead of producing values.
     {
         Fixture bad;
-        if (!write_fixture(bad, root / "moe_unregistered", false, true, kInter, 384u)) {
+        if (!write_fixture(bad, root / "moe_unregistered", false, true, kInter, 768u)) {
             std::printf("FAIL: unregistered fixture write\n");
             ++failed;
         } else {

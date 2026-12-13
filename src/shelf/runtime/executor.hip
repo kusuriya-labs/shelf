@@ -610,7 +610,8 @@ Status launch_program_run(
         if (!layer_output_dump_enabled() &&
             executor.config.custom_decode.tp_whole_program_dispatch != nullptr &&
             (executor.ep_barrier == nullptr || executor.ep_barrier == executor.tp_barrier) &&
-            ((ctx.tp_size == 2u && ctx.tp_fg_my_inbox != nullptr) ||
+            ((ctx.tp_size == 2u &&
+              (ctx.tp_fg_my_inbox != nullptr || ctx.tp_fg4_seq != nullptr)) ||
              (ctx.tp_size == 4u && ctx.tp_fg4_seq != nullptr))) {
             auto result = executor.config.custom_decode.tp_whole_program_dispatch(
                 program, ctx, stream, &tp_tail_begin, executor.tp_barrier);
@@ -2486,8 +2487,11 @@ uint32_t Executor::verify_batch_row_budget() const noexcept {
         const uint32_t tp_size = config.tp != nullptr ? config.tp->tp_size : 1u;
         const auto fg = custom_decode_peer_view(*this);
         const bool fg2_ok = tp_size == 2u &&
-                            fg.my_inbox != nullptr && fg.peer_inbox != nullptr &&
-                            fg.my_flags != nullptr && fg.peer_flags != nullptr;
+                            ((fg.my_inbox != nullptr && fg.peer_inbox != nullptr &&
+                              fg.my_flags != nullptr && fg.peer_flags != nullptr) ||
+                             (fg.fg4_inbox[0] != nullptr && fg.fg4_inbox[1] != nullptr &&
+                              fg.fg4_flags[0] != nullptr && fg.fg4_flags[1] != nullptr &&
+                              fg.fg4_seq != nullptr && fg.fg4_aborted != nullptr));
         if (hooks.tp_whole_program_dispatch == nullptr || !fg2_ok) return 0u;
     } else if (hooks.whole_program_dispatch == nullptr) {
         return 0u;

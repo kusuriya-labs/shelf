@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstdint>
+#include <initializer_list>
 
 using ::shelf::execution::ElementwiseImplementation;
 using ::shelf::execution::ElementwiseProfile;
@@ -35,6 +36,13 @@ static void expect(ElementwiseImplementation got, ElementwiseImplementation want
 int main() {
     const ElementwiseImplementation C = ElementwiseImplementation::Correctness;
     const ElementwiseImplementation O = ElementwiseImplementation::Optimized;
+    for (auto width : {160u, 320u, 384u}) {
+        for (auto rows : {0u, 1u, 2048u, 131072u, 131073u}) {
+            expect(select_elementwise_implementation(
+                       mk(ElementwiseProfile::SwigluBf16, rows, width, 0)),
+                   rows > 0u && rows <= 131072u ? O : C, "FlashNext SwiGLU group bounds");
+        }
+    }
     expect(select_elementwise_implementation(
                mk(ElementwiseProfile::ResidualBf16, 4, 123456789u, 0)),
            C, "residual unknown features");

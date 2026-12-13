@@ -461,7 +461,9 @@ void test_eligibility_and_fallbacks() {
     ctx.num_requests = 1u;
     ctx.num_decode_requests = 1u;
     ctx.tp_size = 2u;
-    check(!shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "TP2 rejected");
+    check(!shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "TP2 without fg4 rejected");
+    ctx.tp_size = 3u;
+    check(!shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "TP3 rejected");
     ctx.tp_size = 4u;
     check(!shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "TP4 without fg4 rejected");
     uint32_t dummy = 0u;
@@ -472,6 +474,18 @@ void test_eligibility_and_fallbacks() {
     ctx.tp_fg4_seq = &dummy;
     check(!shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "TP4 requires abort signal");
     ctx.tp_fg4_aborted = &dummy;
+    ctx.tp_size = 2u;
+    ctx.tp_rank = 2u;
+    check(!shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "TP2 invalid rank");
+    ctx.tp_rank = 1u;
+    for (uint32_t rows : {1u, 2u, 3u, 4u, 6u, 7u, 16u, 17u}) {
+        ctx.actual_rows = ctx.num_requests = ctx.num_decode_requests = rows;
+        check(shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx) == (rows <= 3u),
+              "TP2 Decode row boundary");
+    }
+    ctx.actual_rows = ctx.num_requests = ctx.num_decode_requests = 1u;
+    check(shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "TP2 with fg4 eligible");
+    ctx.tp_size = 4u;
     ctx.tp_rank = 4u;
     check(!shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "TP4 invalid rank");
     ctx.tp_rank = 3u;
@@ -501,6 +515,28 @@ void test_eligibility_and_fallbacks() {
     ctx.spec.qsa_spec_history.partial = &bdummy;
     ctx.spec.qsa_spec_history.counts = &dummy;
     ctx.spec.qsa_spec_history.rows = 16u;
+    ctx.tp_size = 2u;
+    ctx.tp_rank = 0u;
+    ctx.num_requests = ctx.num_verify_requests = 1u;
+    ctx.tp_fg4_inbox[2] = ctx.tp_fg4_inbox[3] = nullptr;
+    ctx.tp_fg4_flags[2] = ctx.tp_fg4_flags[3] = nullptr;
+    for (uint32_t rows = 1u; rows <= 7u; ++rows) {
+        ctx.actual_rows = rows;
+        check(shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx) == (rows >= 2u && rows <= 6u),
+              "TP2 Verify row boundary");
+    }
+    ctx.actual_rows = 6u;
+    ctx.num_requests = ctx.num_verify_requests = 2u;
+    check(shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "TP2 Verify two requests K=2");
+    ctx.spec.gdn_spec_history.capture_rows = 4u;
+    check(!shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "TP2 insufficient GDN history");
+    ctx.spec.gdn_spec_history.capture_rows = 15u;
+    ctx.tp_fg4_inbox[2] = ctx.tp_fg4_inbox[3] = &dummy;
+    ctx.tp_fg4_flags[2] = ctx.tp_fg4_flags[3] = &dummy;
+    ctx.tp_size = 4u;
+    ctx.tp_rank = 3u;
+    ctx.actual_rows = 16u;
+    ctx.num_requests = ctx.num_verify_requests = 4u;
     check(shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "TP4 M=16 Verify defer=2 eligible");
     ctx.spec.ple_conv_history.rows = 15u;
     check(!shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "short PLE history");
@@ -1013,20 +1049,20 @@ void test_e2e_parity_suite(hipStream_t stream) {
     unsetenv("SHELF_FLASHNEXT_MEGAKERNEL");
 }
 
-void test_tp4_fg4_allreduce_and_prefetch(hipStream_t stream) {
-    std::printf("--- test_tp4_fg4_allreduce_and_prefetch (M=1/4/16 simulated 4-rank P2P) ---\n");
+void test_fg4_allreduce_and_prefetch(hipStream_t stream, uint32_t ranks) {
+    std::printf("--- simulated %u-rank fg4 P2P ---\n", ranks);
     constexpr uint32_t kH = 2560u;
     constexpr uint32_t kW = 10240u;
     constexpr uint32_t kLow = 320u;
     constexpr uint32_t kHc = 4u;
-    constexpr uint32_t kGdnQkv = 2560u;
-    constexpr uint32_t kGdnVal = 1536u;
-    constexpr uint32_t kGdnVHeads = 12u;
+    const uint32_t kGdnQkv = 10240u / ranks;
+    const uint32_t kGdnVal = 6144u / ranks;
+    const uint32_t kGdnVHeads = 48u / ranks;
     constexpr uint32_t kExperts = 512u;
-    constexpr uint32_t kMoeInter = 160u;
+    const uint32_t kMoeInter = 640u / ranks;
 
-    auto arena_res = shelf::gpu::GpuArena::create(0, 3072ull * 1024ull * 1024ull);
-    check(arena_res.ok(), "tp4 sim arena");
+    auto arena_res = shelf::gpu::GpuArena::create(0, 4096ull * 1024ull * 1024ull);
+    check(arena_res.ok(), "fg4 sim arena");
     if (!arena_res.ok()) return;
     shelf::gpu::GpuArena arena = arena_res.release();
 
@@ -1076,9 +1112,9 @@ void test_tp4_fg4_allreduce_and_prefetch(hipStream_t stream) {
     const uint32_t p_gdn_norm = add_bf16_p(128u, 1.0f);
     const uint32_t w_router = add_bf16_w(kExperts, kH, 1u, 0.001f);
     const uint32_t w_sh_gate = add_bf16_w(1u, kH, 1u, 0.0f);
-    const uint32_t w_sh_gp = add_bf16_w(160u, kH, 1u, 0.002f);
-    const uint32_t w_sh_up = add_bf16_w(160u, kH, 1u, 0.002f);
-    const uint32_t w_sh_dn = add_bf16_w(kH, 160u, 1u, 0.002f);
+    const uint32_t w_sh_gp = add_bf16_w(kMoeInter, kH, 1u, 0.002f);
+    const uint32_t w_sh_up = add_bf16_w(kMoeInter, kH, 1u, 0.002f);
+    const uint32_t w_sh_dn = add_bf16_w(kH, kMoeInter, 1u, 0.002f);
     const uint32_t w_exp_g = add_bf16_w(kMoeInter, kH, kExperts, 0.002f);
     const uint32_t w_exp_u = add_bf16_w(kMoeInter, kH, kExperts, 0.002f);
     const uint32_t w_exp_d = add_bf16_w(kH, kMoeInter, kExperts, 0.002f);
@@ -1114,10 +1150,10 @@ void test_tp4_fg4_allreduce_and_prefetch(hipStream_t stream) {
 
     auto qsa = ld;
     qsa.is_gdn = 0u;
-    qsa.w_attn0 = add_bf16_w(3072u, kH, 1u, 0.001f);
+    qsa.w_attn0 = add_bf16_w(12288u / ranks, kH, 1u, 0.001f);
     qsa.w_attn1 = add_bf16_w(256u, kH, 1u, 0.001f);
     qsa.w_attn2 = add_bf16_w(256u, kH, 1u, 0.002f);
-    qsa.w_attn3 = add_bf16_w(kH, 1536u, 1u, 0.001f);
+    qsa.w_attn3 = add_bf16_w(kH, 6144u / ranks, 1u, 0.001f);
     qsa.w_attn4 = add_bf16_w(640u, kH, 1u, 0.001f);
     qsa.p_attn0 = qsa.p_attn1 = add_bf16_p(256u, 0.0f);
     qsa.p_attn2 = qsa.p_attn3 = add_bf16_p(128u, 0.0f);
@@ -1138,28 +1174,34 @@ void test_tp4_fg4_allreduce_and_prefetch(hipStream_t stream) {
         std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(params.data()),
                              reinterpret_cast<const uint8_t*>(params.data()) + params.size() * sizeof(rt::StaticParameterSlot))).release();
 
-    for (const auto& [m_rows, test_bf16] : {std::pair{1u, false}, std::pair{4u, false},
-                                    std::pair{16u, false}, std::pair{1u, true}}) {
+    std::vector<std::pair<uint32_t, bool>> cases{{1u, false}, {1u, true}};
+    if (ranks == 2u) {
+        for (uint32_t rows = 2u; rows <= 6u; ++rows) cases.emplace_back(rows, false);
+    } else {
+        cases.emplace_back(4u, false);
+        cases.emplace_back(16u, false);
+    }
+    for (const auto& [m_rows, test_bf16] : cases) {
         constexpr uint32_t initial = UINT32_MAX - 1u;
-        auto run_tp4 = [&](uint32_t prefetch_on, std::vector<uint16_t>& final_out,
+        auto run_sim = [&](uint32_t prefetch_on, std::vector<uint16_t>& final_out,
                            std::vector<uint32_t>& seq_after) {
             constexpr uint32_t kSelfRank = 1u;
-            const size_t inbox_bytes = 4ull * 4ull * 64ull * 512ull * sizeof(uint4);
-            const size_t flags_elems = 64ull * 4ull * 4ull * 16ull;
+            const size_t inbox_bytes = 4ull * ranks * 64ull * 512ull * sizeof(uint4);
+            const size_t flags_elems = 64ull * 4ull * ranks * 16ull;
 
             std::vector<shelf::gpu::Tensor> inboxes;
             std::vector<shelf::gpu::Tensor> flags;
-            for (uint32_t r = 0u; r < 4u; ++r) {
+            for (uint32_t r = 0u; r < ranks; ++r) {
                 std::vector<uint16_t> h_in(inbox_bytes / sizeof(uint16_t), 0u);
                 if (r == kSelfRank) {
 
                     for (uint32_t slot : {3u, 0u}) {
                         const uint16_t pv = shelf::f32_to_bf16_rne(slot == 3u ? 0.125f : -0.0625f);
-                        for (uint32_t pr = 0u; pr < 4u; ++pr) {
+                        for (uint32_t pr = 0u; pr < ranks; ++pr) {
                             if (pr == kSelfRank) continue;
                             for (uint32_t row = 0u; row < m_rows; ++row) {
                                 const size_t u4_off =
-                                    static_cast<size_t>(slot) * (4u * 64u * 512u) +
+                                    static_cast<size_t>(slot) * (ranks * 64u * 512u) +
                                     static_cast<size_t>(pr) * (64u * 512u) +
                                     static_cast<size_t>(row) * 512u;
                                 for (uint32_t c = 0u; c < kH; ++c) {
@@ -1176,10 +1218,10 @@ void test_tp4_fg4_allreduce_and_prefetch(hipStream_t stream) {
                     for (uint32_t row = 0u; row < m_rows; ++row) {
                         for (uint32_t seq : {UINT32_MAX, 0u}) {
                             const uint32_t slot = seq & 3u;
-                            for (uint32_t pr = 0u; pr < 4u; ++pr) {
+                            for (uint32_t pr = 0u; pr < ranks; ++pr) {
                                 if (pr == kSelfRank) continue;
                                 const size_t fidx =
-                                    ((static_cast<size_t>(row) * 4u + slot) * 4u + pr) * 16u;
+                                    ((static_cast<size_t>(row) * 4u + slot) * ranks + pr) * 16u;
                                 h_fl[fidx] = seq;
                             }
                         }
@@ -1204,7 +1246,7 @@ void test_tp4_fg4_allreduce_and_prefetch(hipStream_t stream) {
                 ? shelf::kernel::kQwen4FlashNextTotalFixedScratchBytes
                 : shelf::kernel::kQwen4FlashNextVerifyTotalFixedScratchBytes;
             auto d_scratch = arena.allocate_aligned(sc_bytes, 256u).release();
-            check(hipMemsetAsync(d_scratch.data(), 0, sc_bytes, stream) == hipSuccess, "tp4 sim zero scratch");
+            check(hipMemsetAsync(d_scratch.data(), 0, sc_bytes, stream) == hipSuccess, "fg4 sim zero scratch");
             auto d_conv = upload_tensor<uint16_t>(
                 arena, {static_cast<size_t>(m_rows) * 3u * kGdnQkv},
                 std::vector<uint16_t>(static_cast<size_t>(m_rows) * 3u * kGdnQkv, 0u)).release();
@@ -1227,14 +1269,14 @@ void test_tp4_fg4_allreduce_and_prefetch(hipStream_t stream) {
             args.positions = d_pos.data<uint32_t>();
             args.slots = d_slots.data<uint32_t>();
             args.kv_dtype = shelf::kernel::KVCacheDType::ROTG4;
-            args.tp_size = 4u;
+            args.tp_size = ranks;
             args.tp_rank = kSelfRank;
             args.gdn_val_heads = kGdnVHeads;
-            args.gdn_key_heads = 4u;
-            args.qsa_num_heads = 6u;
+            args.gdn_key_heads = 16u / ranks;
+            args.qsa_num_heads = 24u / ranks;
             args.qsa_kv_heads = 1u;
             args.moe_inter = kMoeInter;
-            for (uint32_t r = 0u; r < 4u; ++r) {
+            for (uint32_t r = 0u; r < ranks; ++r) {
                 args.fg4_inbox[r] = inboxes[r].data<void>();
                 args.fg4_flags[r] = flags[r].data<uint32_t>();
             }
@@ -1268,35 +1310,39 @@ void test_tp4_fg4_allreduce_and_prefetch(hipStream_t stream) {
                 args.qsa_top_k = 1u;
             }
             auto bad = args;
-            bad.tp_rank = 4u;
+            bad.tp_rank = ranks;
             check(shelf::kernel::launch_qwen4_flashnext_megakernel(bad, stream) == hipErrorInvalidValue,
                   "invalid rank rejected at launch");
             bad = args;
-            bad.fg4_flags[3] = nullptr;
+            bad.fg4_inbox[0] = static_cast<uint8_t*>(args.fg4_inbox[0]) + 2u;
+            check(shelf::kernel::launch_qwen4_flashnext_megakernel(bad, stream) == hipErrorInvalidValue,
+                  "misaligned inbox rejected at launch");
+            bad = args;
+            bad.fg4_flags[0] = nullptr;
             check(shelf::kernel::launch_qwen4_flashnext_verify_megakernel(bad, stream) == hipErrorInvalidValue,
                   "missing peer flag rejected at launch");
             const hipError_t err = m_rows == 1u
                 ? shelf::kernel::launch_qwen4_flashnext_megakernel(args, stream)
                 : shelf::kernel::launch_qwen4_flashnext_verify_megakernel(args, stream);
-            check(err == hipSuccess, "tp4 sim launch");
-            check(hipStreamSynchronize(stream) == hipSuccess, "tp4 sim sync");
+            check(err == hipSuccess, "fg4 sim launch");
+            check(hipStreamSynchronize(stream) == hipSuccess, "fg4 sim sync");
 
             if (test_bf16) {
                 std::vector<uint16_t> host(1024u);
                 check(hipMemcpy(host.data(), kv.data(), host.size() * sizeof(uint16_t),
                                 hipMemcpyDeviceToHost) == hipSuccess, "read TP4 BF16 KV");
                 for (uint32_t i = 0u; i < host.size(); ++i) {
-                    check((host[i] == guard) == (i % 512u >= 256u), "TP4 BF16 KV single head bounds");
+                    check((host[i] == guard) == (i % 512u >= 256u), "fg4 BF16 KV single head bounds");
                 }
             }
             final_out.resize(static_cast<size_t>(m_rows) * kH);
             check(hipMemcpy(final_out.data(), d_final.data(),
                             final_out.size() * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess,
-                  "tp4 sim copy out");
+                  "fg4 sim copy out");
             seq_after.resize(m_rows);
             check(hipMemcpy(seq_after.data(), d_seq.data(),
                             m_rows * sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess,
-                  "tp4 sim copy seq");
+                  "fg4 sim copy seq");
             if (prefetch_on == 0u) {
                 check(hipMemsetAsync(args.fg4_aborted, 1, sizeof(uint32_t), stream) == hipSuccess,
                       "set abort");
@@ -1308,14 +1354,14 @@ void test_tp4_fg4_allreduce_and_prefetch(hipStream_t stream) {
                 uint32_t word = 0u;
                 check(abort_err == hipSuccess && hipStreamSynchronize(stream) == hipSuccess &&
                       hipMemcpy(&word, args.error_word, sizeof(word), hipMemcpyDeviceToHost) == hipSuccess &&
-                      word == static_cast<uint32_t>(rt::ProgramStatus::DISPATCH_FAILED), "TP4 wait abort");
+                      word == static_cast<uint32_t>(rt::ProgramStatus::DISPATCH_FAILED), "fg4 wait abort");
             }
         };
 
         std::vector<uint16_t> out_pf0, out_pf1;
         std::vector<uint32_t> seq_pf0, seq_pf1;
-        run_tp4(0u, out_pf0, seq_pf0);
-        run_tp4(1u, out_pf1, seq_pf1);
+        run_sim(0u, out_pf0, seq_pf0);
+        run_sim(1u, out_pf1, seq_pf1);
 
         bool seq_ok = true;
         for (uint32_t r = 0u; r < m_rows; ++r) {
@@ -1323,18 +1369,18 @@ void test_tp4_fg4_allreduce_and_prefetch(hipStream_t stream) {
         }
         bool bit_exact = (out_pf0 == out_pf1);
         bool non_zero = std::any_of(out_pf1.begin(), out_pf1.end(), [](uint16_t x) { return x != 0u; });
-        std::printf("  TP4 sim M=%u bf16_kv=%d: seq_wrap=%d prefetch_bit_exact=%d non_zero=%d\n",
-                    m_rows, int(test_bf16), int(seq_ok), int(bit_exact), int(non_zero));
-        check(seq_ok, "TP4 fg4_seq advanced by 2 per layer");
-        check(bit_exact, "TP4 L3 prefetch bit-exact vs prefetch=0");
-        check(non_zero, "TP4 output non-zero");
+        std::printf("  TP%u sim M=%u bf16_kv=%d: seq_wrap=%d prefetch_bit_exact=%d non_zero=%d\n",
+                    ranks, m_rows, int(test_bf16), int(seq_ok), int(bit_exact), int(non_zero));
+        check(seq_ok, "fg4 fg4_seq advanced by 2 per layer");
+        check(bit_exact, "fg4 L3 prefetch bit-exact vs prefetch=0");
+        check(non_zero, "fg4 output non-zero");
     }
 }
 
 }
 
 int main() {
-    std::printf("=== Qwen3.8-Flash-Next TP4/TP1 Persistent Megakernel Unit Tests ===\n");
+    std::printf("=== Qwen3.8-Flash-Next TP4/TP2/TP1 Persistent Megakernel Unit Tests ===\n");
     int devices = 0;
     if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
         std::printf("SKIP: no HIP device\n");
@@ -1352,7 +1398,7 @@ int main() {
 
     test_eligibility_and_fallbacks();
     test_e2e_parity_suite(stream);
-    test_tp4_fg4_allreduce_and_prefetch(stream);
+    for (uint32_t ranks : {2u, 4u}) test_fg4_allreduce_and_prefetch(stream, ranks);
 
     check(hipStreamDestroy(stream) == hipSuccess, "hipStreamDestroy");
     std::printf("%s (failures=%d)\n", g_ctx.failed == 0 ? "PASS" : "FAIL", g_ctx.failed);

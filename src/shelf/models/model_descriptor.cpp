@@ -1715,9 +1715,10 @@ Result<AutoParallelConfig> qwen4_resolve_auto_parallel(const std::string& model_
         return Status::unsupported("Qwen4 requires attention and GDN heads", __FILE__, __LINE__);
     const bool tp_heads_ok = hybrid_heads_divisible(tc, device_count, !is_moe_fp8);
     const auto inter = static_cast<std::uint32_t>(tc.ffn.moe_intermediate_size);
-    const bool mod4 = quantization::exl3::exl3_mod4_needed(inter, device_count);
+    const bool auto_mod4 = is_exl3 && device_count == 4u &&
+        quantization::exl3::exl3_mod4_needed(inter, device_count);
     const bool tp_ffn_ok = tc.ffn.num_experts > 0u && tc.ffn.num_experts % device_count == 0u &&
-        inter > 0u && (mod4 ? is_exl3 : inter % (device_count * (is_mxfp4 ? 64u : 128u)) == 0u);
+        inter > 0u && (auto_mod4 || inter % (device_count * (is_mxfp4 ? 64u : 128u)) == 0u);
     if (tp_heads_ok && tp_ffn_ok) {
         return AutoParallelConfig{device_count, 1u, 0u};
     }

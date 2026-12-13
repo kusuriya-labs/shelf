@@ -48,15 +48,22 @@ def run(compute: Path, model_dir: str, ids_path: Path, device: str, extra: list[
 
 
 def generated_ids(stdout: str) -> list[int] | None:
-    match = re.search(r"^GENERATED_IDS=([0-9,]*)$", stdout, re.MULTILINE)
-    if match is None:
+    matches = re.findall(r"^GENERATED_IDS=(.*)$", stdout, re.MULTILINE)
+    if len(matches) != 1 or not re.fullmatch(r"[0-9]+(?:,[0-9]+)*", matches[0]):
         return None
-    return [int(v) for v in match.group(1).split(",") if v]
+    ids = [int(v) for v in matches[0].split(",")]
+    return ids if len(ids) == metric(stdout, "GENERATED_TOKENS") else None
 
 
 def metric(stdout: str, key: str) -> int:
     match = re.search(rf"^{key}=([0-9]+)$", stdout, re.MULTILINE)
     return int(match.group(1)) if match is not None else 0
+
+
+def test_generated_ids_format() -> None:
+    assert generated_ids("GENERATED_IDS=7,0\nGENERATED_TOKENS=2\n") == [7, 0]
+    for value in ("", ",", "1,", ",1", "1,,2", "1 2", "1", "1,2\nGENERATED_IDS=1,2"):
+        assert generated_ids(f"GENERATED_IDS={value}\nGENERATED_TOKENS=2\n") is None
 
 
 def main() -> int:
@@ -113,7 +120,7 @@ def main() -> int:
         target_ids = generated_ids(target.stdout)
         mtp_ids = generated_ids(mtp.stdout)
         if target_ids is None or mtp_ids is None:
-            print("GENERATED_IDS was not reported", file=sys.stderr)
+            print("invalid GENERATED_IDS or GENERATED_TOKENS", file=sys.stderr)
             return 1
         if target_ids != mtp_ids:
             print(f"FAIL: target={target_ids}", file=sys.stderr)

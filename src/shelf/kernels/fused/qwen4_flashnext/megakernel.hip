@@ -108,18 +108,25 @@ void qwen4_flashnext_decode_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
     }
     grid_barrier(args.ctrl, s.base_epoch, tid);
 
-    size_t h_cur_off = kQwen4FlashNextScratchOffHyperA;
-    size_t h_nxt_off = kQwen4FlashNextScratchOffHyperB;
+    uint32_t h_phase = 0u;
+    auto h_cur_off = [&]() -> size_t {
+        return (h_phase == 0u) ? kQwen4FlashNextScratchOffHyperA : kQwen4FlashNextScratchOffHyperB;
+    };
+    auto h_nxt_off = [&]() -> size_t {
+        return (h_phase == 0u) ? kQwen4FlashNextScratchOffHyperB : kQwen4FlashNextScratchOffHyperA;
+    };
     bool skip_next_hc_rmsnorm = false;
     constexpr size_t kExtPleIn = 0xFFFFFFFEu;
     constexpr size_t kExtFinalOut = 0xFFFFFFFDu;
 
     for (uint32_t li = 0u; li <= args.layer_count; ++li) {
         const bool is_final_mixer = (li == args.layer_count);
-        if (tid < sizeof(Qwen4FlashNextLayerDesc) / 4u) {
+        uint32_t layer_tid = tid;
+        if constexpr (kKvDType == KVCacheDType::ROTG4) asm volatile("" : "+v"(layer_tid));
+        if (layer_tid < sizeof(Qwen4FlashNextLayerDesc) / 4u) {
             const uint32_t* src_ld = reinterpret_cast<const uint32_t*>(
                 args.layers + (is_final_mixer ? 0u : li));
-            reinterpret_cast<uint32_t*>(s.ld_buf)[tid] = src_ld[tid];
+            reinterpret_cast<uint32_t*>(s.ld_buf)[layer_tid] = src_ld[layer_tid];
         }
         if (tid == 0u) s.cta_lds = blockIdx.x;
         lds_barrier();
@@ -155,16 +162,16 @@ void qwen4_flashnext_decode_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                     gemm_mode = kGemmLinearPack;
                     break;
                 case 2u:
-                    run_ple_tail(args, ld, sc_bf16(h_cur_off), sc_bf16(h_nxt_off),
+                    run_ple_tail(args, ld, sc_bf16(h_cur_off()), sc_bf16(h_nxt_off()),
                                  args.ctrl, s.base_epoch, s, cta, tid, slot);
-                    { size_t t = h_cur_off; h_cur_off = h_nxt_off; h_nxt_off = t; }
+                    h_phase ^= 1u;
                     skip_next_hc_rmsnorm = false;
                     pc = 3u;
                     continue;
                 case 3u:
                     if (!skip_next_hc_rmsnorm) {
                         rmsnorm_groups_bf16_all_ctas(
-                            sc_bf16(h_cur_off),
+                            sc_bf16(h_cur_off()),
                             static_cast<const bf16_t*>(args.params[ld.p_attn_hc_norm].device_ptr),
                             sc_bf16(kQwen4FlashNextScratchOffNormed),
                             kHc, kH, args.eps, args.ctrl, s.base_epoch, s, cta, tid);
@@ -238,23 +245,23 @@ void qwen4_flashnext_decode_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                         }
                         pq_count = 40u;
                         gdn_tp4_split4 =
-                            (kTpSize == 4u) &&
+                            (kTpSize == 4u || kTpSize == 2u) &&
                             args.weights[ld.w_attn0].format != kEncBf16 &&
                             args.weights[ld.w_attn1].format != kEncBf16 &&
-                            args.weights[ld.w_attn0].rows == 2560u &&
-                            args.weights[ld.w_attn1].rows == 1536u &&
+                            args.weights[ld.w_attn0].rows == (kTpSize == 4u ? 2560u : 5120u) &&
+                            args.weights[ld.w_attn1].rows == (kTpSize == 4u ? 1536u : 3072u) &&
                             args.weights[ld.w_attn0].cols == kH &&
                             args.weights[ld.w_attn1].cols == kH;
                         gemm_mode = kGemmLinearPack;
                     } else {
                         pq_count = 80u;
                         qsa_tp4_split =
-                            (kTpSize == 4u) &&
+                            (kTpSize == 4u || kTpSize == 2u) &&
                             args.weights[ld.w_attn0].format != kEncBf16 &&
                             args.weights[ld.w_attn1].format != kEncBf16 &&
                             args.weights[ld.w_attn2].format != kEncBf16 &&
                             args.weights[ld.w_attn4].format != kEncBf16 &&
-                            args.weights[ld.w_attn0].rows == 3072u &&
+                            args.weights[ld.w_attn0].rows == (kTpSize == 4u ? 3072u : 6144u) &&
                             args.weights[ld.w_attn1].rows == 256u &&
                             args.weights[ld.w_attn2].rows == 256u &&
                             args.weights[ld.w_attn4].rows == 640u &&
@@ -283,10 +290,10 @@ void qwen4_flashnext_decode_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                     break;
                 case 10u: {
                     bf16_t* sublayer = sc_bf16(kQwen4FlashNextScratchOffSublayer);
-                    if constexpr (kTpSize == 4u) {
-                        if (!tp4_allreduce_m1_hyper_apply_rmsnorm<false>(
+                    if constexpr (kTpSize > 1u) {
+                        if (!tp4_allreduce_m1_hyper_apply_rmsnorm<false, kTpSize>(
                                 args, sublayer, nullptr, nullptr, false,
-                                sc_bf16(h_cur_off), sc_bf16(h_nxt_off), nullptr,
+                                sc_bf16(h_cur_off()), sc_bf16(h_nxt_off()), nullptr,
                                 sc_bf16(kQwen4FlashNextScratchOffInject),
                                 static_cast<const bf16_t*>(args.params[ld.p_mlp_hc_norm].device_ptr),
                                 sc_bf16(kQwen4FlashNextScratchOffNormed),
@@ -297,8 +304,8 @@ void qwen4_flashnext_decode_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
 
                         if (cta < kHc) {
                             const uint32_t h = cta;
-                            const bf16_t* raw = sc_bf16(h_cur_off) + h * kH;
-                            bf16_t* nxt = sc_bf16(h_nxt_off) + h * kH;
+                            const bf16_t* raw = sc_bf16(h_cur_off()) + h * kH;
+                            bf16_t* nxt = sc_bf16(h_nxt_off()) + h * kH;
                             const bf16_t* inj = sc_bf16(kQwen4FlashNextScratchOffInject);
                             const bf16_t* nw =
                                 static_cast<const bf16_t*>(args.params[ld.p_mlp_hc_norm].device_ptr) + h * kH;
@@ -344,7 +351,7 @@ void qwen4_flashnext_decode_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                         }
                         grid_barrier(args.ctrl, s.base_epoch, tid);
                     }
-                    { size_t t = h_cur_off; h_cur_off = h_nxt_off; h_nxt_off = t; }
+                    h_phase ^= 1u;
                     skip_mlp_rmsnorm = true;
                     pc = 11u;
                     continue;
@@ -353,12 +360,12 @@ void qwen4_flashnext_decode_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                     if (is_final_mixer && args.wide_hidden_out != nullptr &&
                         !skip_next_hc_rmsnorm && cta < 40u) {
                         args.wide_hidden_out[cta * kThreads + tid] =
-                            sc_bf16(h_cur_off)[cta * kThreads + tid];
+                            sc_bf16(h_cur_off())[cta * kThreads + tid];
                     }
                     const uint32_t pn = is_final_mixer ? args.p_mixer_norm : ld.p_mlp_hc_norm;
                     if (!skip_mlp_rmsnorm && !skip_next_hc_rmsnorm) {
                         rmsnorm_groups_bf16_all_ctas(
-                            sc_bf16(h_cur_off),
+                            sc_bf16(h_cur_off()),
                             static_cast<const bf16_t*>(args.params[pn].device_ptr),
                             sc_bf16(kQwen4FlashNextScratchOffNormed),
                             kHc, kH, args.eps, args.ctrl, s.base_epoch, s, cta, tid);
@@ -570,8 +577,8 @@ void qwen4_flashnext_decode_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                     bf16_t* routed_out = sc_bf16(kQwen4FlashNextOffMoeRoutedOut);
                     bf16_t* shared_out = sc_bf16(kQwen4FlashNextOffMoeSharedOut);
                     bf16_t* sublayer = sc_bf16(kQwen4FlashNextScratchOffSublayer);
-                    bf16_t* h_cur = sc_bf16(h_cur_off);
-                    bf16_t* h_nxt = sc_bf16(h_nxt_off);
+                    bf16_t* h_cur = sc_bf16(h_cur_off());
+                    bf16_t* h_nxt = sc_bf16(h_nxt_off());
                     const bf16_t* inj = sc_bf16(kQwen4FlashNextScratchOffInject);
                     const bool next_is_final = (li + 1u == args.layer_count);
                     const bool next_has_ple =
@@ -579,7 +586,7 @@ void qwen4_flashnext_decode_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                         (args.layers[li + 1u].has_ple != 0u && args.ple_external != nullptr);
                     const bool has_shared = (ld.w_shared_gate_proj != runtime::kNoWeight);
 
-                    if constexpr (kTpSize == 4u) {
+                    if constexpr (kTpSize > 1u) {
                         if (!next_has_ple) {
                             const uint32_t next_pn = next_is_final
                                 ? args.p_mixer_norm
@@ -587,7 +594,7 @@ void qwen4_flashnext_decode_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                             const uint32_t next_w_dn = next_is_final
                                 ? args.w_mixer_down
                                 : args.layers[li + 1u].w_attn_hc_down;
-                            if (!tp4_allreduce_m1_hyper_apply_rmsnorm<true>(
+                            if (!tp4_allreduce_m1_hyper_apply_rmsnorm<true, kTpSize>(
                                     args, sublayer, routed_out, shared_out, has_shared,
                                     h_cur, h_nxt, next_is_final ? args.wide_hidden_out : nullptr,
                                     inj, static_cast<const bf16_t*>(args.params[next_pn].device_ptr),
@@ -607,7 +614,7 @@ void qwen4_flashnext_decode_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                                 }
                                 grid_barrier(args.ctrl, s.base_epoch, tid);
                             }
-                            { size_t t = h_cur_off; h_cur_off = h_nxt_off; h_nxt_off = t; }
+                            h_phase ^= 1u;
                             pc = 99u;
                             break;
                         }
@@ -629,7 +636,10 @@ void qwen4_flashnext_decode_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                     }
                     grid_barrier(args.ctrl, s.base_epoch, tid);
 
-                    if constexpr (kTpSize == 4u) {
+                    float* const ar_f32 = kTpSize == 2u
+                        ? reinterpret_cast<float*>(args.scratch + kQwen4FlashNextScratchOffYprime)
+                        : nullptr;
+                    if constexpr (kTpSize > 1u) {
                         const uint32_t next_w_dn = next_is_final
                             ? args.w_mixer_down
                             : (next_has_ple ? args.layers[li + 1u].w_ple_key
@@ -638,8 +648,8 @@ void qwen4_flashnext_decode_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                             ? args.w_mixer_up
                             : (next_has_ple ? args.layers[li + 1u].w_ple_val
                                             : args.layers[li + 1u].w_attn_hc_up);
-                        if (!tp4_allreduce_bf16_rows(
-                                args, sublayer, nullptr, 1u,
+                        if (!tp4_allreduce_bf16_rows<kTpSize>(
+                                args, sublayer, ar_f32, 1u,
                                 next_w_dn, next_w_up,
                                 s.base_epoch, s, cta, tid)) {
                             return;
@@ -705,7 +715,7 @@ void qwen4_flashnext_decode_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                         }
                     } else if (cta < 10u) {
                         const uint32_t f = cta * kThreads + tid;
-                        const float sub_f = bf16_ptr(sublayer + f);
+                        const float sub_f = kTpSize == 2u ? ar_f32[f] : bf16_ptr(sublayer + f);
 #pragma unroll
                         for (uint32_t h = 0u; h < kHc; ++h) {
                             const uint32_t idx = h * kH + f;
@@ -725,7 +735,7 @@ void qwen4_flashnext_decode_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                         }
                         grid_barrier(args.ctrl, s.base_epoch, tid);
                     }
-                    { size_t t = h_cur_off; h_cur_off = h_nxt_off; h_nxt_off = t; }
+                    h_phase ^= 1u;
                     pc = 99u;
                     break;
                 }
@@ -747,7 +757,7 @@ void qwen4_flashnext_decode_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                 has_shared_cur &&
                 args.weights[ld.w_shared_gate_proj].format != kEncBf16 &&
                 args.weights[ld.w_shared_up_proj].format != kEncBf16 &&
-                (shared_rows_cur == 128u || shared_rows_cur == 256u) &&
+                (shared_rows_cur == 128u || shared_rows_cur == 256u || shared_rows_cur == 384u) &&
                 args.weights[ld.w_shared_gate_proj].cols == kH &&
                 args.weights[ld.w_shared_up_proj].rows == shared_rows_cur &&
                 args.weights[ld.w_shared_up_proj].cols == kH;
@@ -800,18 +810,18 @@ void qwen4_flashnext_decode_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                                                sc_qc() + gw * 32u, sc_qs() + gw);
                     }
                 }
-                if (need_shared_red && cta >= 64u && cta < 68u) {
-                    const uint32_t u = cta - 64u;
-                    const bool is_up = (u >= 2u);
-                    const uint32_t nb = u & 1u;
+                if (need_shared_red) {
                     const uint32_t shared_nb = shared_rows_cur >> 7u;
-                    if (nb < shared_nb) {
+                    if (cta >= 64u && cta < 64u + 2u * shared_nb) {
+                        const uint32_t u = cta - 64u;
+                        const bool is_up = (u >= shared_nb);
+                        const uint32_t nb = is_up ? (u - shared_nb) : u;
                         if (tid < 128u) {
                             float sum = 0.0f;
-                            const uint32_t base = (is_up ? 20u : 0u);
+                            const uint32_t base = is_up ? (10u * shared_nb) : 0u;
 #pragma unroll
                             for (uint32_t sp = 0u; sp < 10u; ++sp) {
-                                sum += yprime_split[(base + sp * 2u + nb) * 128u + tid];
+                                sum += yprime_split[(base + sp * shared_nb + nb) * 128u + tid];
                             }
                             s.u.exl3.accum[tid] = sum;
                         }
@@ -1204,22 +1214,24 @@ void qwen4_flashnext_decode_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                             }
                         } else if (ld.is_gdn) {
                             if (gdn_tp4_split4) {
-
+                                constexpr uint32_t qkv_nb = (kTpSize == 4u) ? 20u : 40u;
+                                constexpr uint32_t z_nb = (kTpSize == 4u) ? 12u : 24u;
+                                constexpr uint32_t kc_step = (kTpSize == 4u) ? 5u : 10u;
                                 if (cta < 80u) {
-                                    const uint32_t sp = cta / 20u;
+                                    const uint32_t sp = cta / qkv_nb;
                                     task_w = ld.w_attn0;
-                                    task_nb = cta - sp * 20u;
+                                    task_nb = cta - sp * qkv_nb;
                                     q_chunk_base = 0u;
-                                    kc0 = sp * 5u;
-                                    kc1 = kc0 + 5u;
+                                    kc0 = sp * kc_step;
+                                    kc1 = kc0 + kc_step;
                                 } else {
                                     const uint32_t u = cta - 80u;
-                                    const uint32_t sp = u / 12u;
+                                    const uint32_t sp = u / z_nb;
                                     task_w = ld.w_attn1;
-                                    task_nb = u - sp * 12u;
+                                    task_nb = u - sp * z_nb;
                                     q_chunk_base = 20u;
-                                    kc0 = sp * 5u;
-                                    kc1 = kc0 + 5u;
+                                    kc0 = sp * kc_step;
+                                    kc1 = kc0 + kc_step;
                                 }
                                 task_partial = yprime_split + cta * 128u;
                                 do_rotate = false;
@@ -1245,15 +1257,16 @@ void qwen4_flashnext_decode_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                             }
                         } else {
                             if (qsa_tp4_split) {
-
+                                constexpr uint32_t q_nb = (kTpSize == 4u) ? 24u : 48u;
+                                constexpr uint32_t q_kc = (kTpSize == 4u) ? 5u : 10u;
                                 if (cta >= 114u) { active = false; }
                                 else if (cta < 96u) {
-                                    const uint32_t sp = cta / 24u;
+                                    const uint32_t sp = cta / q_nb;
                                     task_w = ld.w_attn0;
-                                    task_nb = cta - sp * 24u;
+                                    task_nb = cta - sp * q_nb;
                                     q_chunk_base = 0u;
-                                    kc0 = sp * 5u;
-                                    kc1 = kc0 + 5u;
+                                    kc0 = sp * q_kc;
+                                    kc1 = kc0 + q_kc;
                                 } else {
                                     const uint32_t u = cta - 96u;
                                     const uint32_t sp = (u >= 9u) ? 1u : 0u;
@@ -1337,26 +1350,23 @@ void qwen4_flashnext_decode_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                         } else if (!has_shared_cur) {
                             active = false;
                         } else if (shared_split10_cur) {
-
-                            if (cta > 40u) { active = false; }
+                            const uint32_t sh_nb = shared_rows_cur >> 7u;
+                            const uint32_t half_sh = 10u * sh_nb;
+                            if (cta > 2u * half_sh) { active = false; }
                             else {
                                 const uint32_t u = cta - 1u;
-                                const bool is_up = (u >= 20u);
-                                const uint32_t uu = is_up ? (u - 20u) : u;
-                                const uint32_t sp = uu >> 1u;
-                                task_nb = uu & 1u;
+                                const bool is_up = (u >= half_sh);
+                                const uint32_t uu = is_up ? (u - half_sh) : u;
+                                const uint32_t sp = uu / sh_nb;
+                                task_nb = uu - sp * sh_nb;
                                 task_w = is_up ? ld.w_shared_up_proj : ld.w_shared_gate_proj;
-                                if (task_nb >= (shared_rows_cur >> 7u)) {
-                                    active = false;
-                                } else {
-                                    task_in = sc_bf16(kQwen4FlashNextScratchOffMixed);
-                                    q_chunk_base = is_up ? 20u : 0u;
-                                    kc0 = sp * 2u;
-                                    kc1 = kc0 + 2u;
-                                    task_partial = yprime_split +
-                                        ((is_up ? 20u : 0u) + sp * 2u + task_nb) * 128u;
-                                    do_rotate = false;
-                                }
+                                task_in = sc_bf16(kQwen4FlashNextScratchOffMixed);
+                                q_chunk_base = is_up ? 20u : 0u;
+                                kc0 = sp * 2u;
+                                kc1 = kc0 + 2u;
+                                task_partial = yprime_split +
+                                    ((is_up ? half_sh : 0u) + sp * sh_nb + task_nb) * 128u;
+                                do_rotate = false;
                             }
                         } else {
                             const uint32_t sh_nb = (shared_rows_cur + 127u) >> 7u;
@@ -1534,6 +1544,7 @@ bool qwen4_flashnext_megakernel_supported() {
     if (prev != 0) return prev > 0;
     hipDeviceProp_t prop{};
     int blocks_bf16_tp1 = 0, blocks_rotg4_tp1 = 0;
+    int blocks_bf16_tp2 = 0, blocks_rotg4_tp2 = 0;
     int blocks_bf16_tp4 = 0, blocks_rotg4_tp4 = 0;
     const bool ok =
         hipGetDeviceProperties(&prop, dev) == hipSuccess &&
@@ -1545,15 +1556,24 @@ bool qwen4_flashnext_megakernel_supported() {
             &blocks_rotg4_tp1,
             qwen4_flashnext_decode_megakernel_kernel<KVCacheDType::ROTG4, 1u>, kThreads, 0) == hipSuccess &&
         hipOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks_bf16_tp2,
+            qwen4_flashnext_decode_megakernel_kernel<KVCacheDType::BF16, 2u>, kThreads, 0) == hipSuccess &&
+        hipOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks_rotg4_tp2,
+            qwen4_flashnext_decode_megakernel_kernel<KVCacheDType::ROTG4, 2u>, kThreads, 0) == hipSuccess &&
+        hipOccupancyMaxActiveBlocksPerMultiprocessor(
             &blocks_bf16_tp4,
             qwen4_flashnext_decode_megakernel_kernel<KVCacheDType::BF16, 4u>, kThreads, 0) == hipSuccess &&
         hipOccupancyMaxActiveBlocksPerMultiprocessor(
             &blocks_rotg4_tp4,
             qwen4_flashnext_decode_megakernel_kernel<KVCacheDType::ROTG4, 4u>, kThreads, 0) == hipSuccess &&
         blocks_bf16_tp1 > 0 && blocks_rotg4_tp1 > 0 &&
+        blocks_bf16_tp2 > 0 && blocks_rotg4_tp2 > 0 &&
         blocks_bf16_tp4 > 0 && blocks_rotg4_tp4 > 0 && prop.multiProcessorCount > 0 &&
         static_cast<uint64_t>(blocks_bf16_tp1) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
         static_cast<uint64_t>(blocks_rotg4_tp1) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
+        static_cast<uint64_t>(blocks_bf16_tp2) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
+        static_cast<uint64_t>(blocks_rotg4_tp2) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
         static_cast<uint64_t>(blocks_bf16_tp4) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
         static_cast<uint64_t>(blocks_rotg4_tp4) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid;
     cached[dev].store(ok ? 1 : -1, std::memory_order_release);
@@ -1578,6 +1598,16 @@ hipError_t launch_qwen4_flashnext_megakernel(const Qwen4FlashNextMegakernelArgs&
         }
         return hipLaunchCooperativeKernel(
             qwen4_flashnext_decode_megakernel_kernel<KVCacheDType::BF16, 4u>,
+            dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u), kernel_args, 0, stream);
+    }
+    if (args.tp_size == 2u) {
+        if (args.kv_dtype == KVCacheDType::ROTG4) {
+            return hipLaunchCooperativeKernel(
+                qwen4_flashnext_decode_megakernel_kernel<KVCacheDType::ROTG4, 2u>,
+                dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u), kernel_args, 0, stream);
+        }
+        return hipLaunchCooperativeKernel(
+            qwen4_flashnext_decode_megakernel_kernel<KVCacheDType::BF16, 2u>,
             dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u), kernel_args, 0, stream);
     }
     if (args.kv_dtype == KVCacheDType::ROTG4) {

@@ -421,8 +421,14 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4exp_tp_rank_mo
     context.expert_begin = config.ep_rank * context.local_num_experts;
     context.local_shared_expert_intermediate_size =
         static_cast<std::uint32_t>(cfg.ffn.shared_expert_intermediate_size);
-    const bool mod4_experts = shelf::quantization::exl3::exl3_mod4_needed(
-        static_cast<std::uint32_t>(cfg.ffn.moe_intermediate_size), config.tp_size);
+    const std::size_t first_layer = config.pipeline_stage.enabled
+        ? static_cast<std::size_t>(config.pipeline_stage.layer_lo())
+        : 0u;
+    const bool mod4_experts =
+        first_layer < model.value().weights().ffn.size() &&
+        model.value().weights().ffn[first_layer].gate_experts.exl3_mod4_packed != 0u &&
+        shelf::quantization::exl3::exl3_mod4_needed(
+            static_cast<std::uint32_t>(cfg.ffn.moe_intermediate_size), config.tp_size);
     if (!mod4_experts && (cfg.ffn.moe_intermediate_size % config.tp_size) != 0u) {
         return Status::unsupported(
             "Qwen4Exp routed expert intermediate size must divide by tp_size", __FILE__,
@@ -430,7 +436,7 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4exp_tp_rank_mo
     }
     context.local_moe_intermediate_size = mod4_experts
         ? shelf::quantization::exl3::exl3_mod4_max_local_width(
-              static_cast<std::uint32_t>(cfg.ffn.moe_intermediate_size))
+              static_cast<std::uint32_t>(cfg.ffn.moe_intermediate_size), config.tp_size)
         : static_cast<std::uint32_t>(cfg.ffn.moe_intermediate_size / config.tp_size);
 
     return std::unique_ptr<::shelf::runtime::TpRankModel>(

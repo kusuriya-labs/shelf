@@ -785,9 +785,8 @@ __device__ __forceinline__ void run_gdn_core_verify(
     uint32_t cta,
     uint32_t tid) {
     uint8_t* gdn_base = args.scratch + kQwen4FlashNextVerifyOffUnion;
-    constexpr bool is_tp4 = (kTpSize == 4u);
-    constexpr uint32_t gdn_val_heads = is_tp4 ? 12u : kQwen4FlashNextGdnValHeads;
-    constexpr uint32_t gdn_key_feat = (is_tp4 ? 4u : kQwen4FlashNextGdnKeyHeads) * 128u;
+    constexpr uint32_t gdn_val_heads = kQwen4FlashNextGdnValHeads / kTpSize;
+    constexpr uint32_t gdn_key_feat = (kQwen4FlashNextGdnKeyHeads / kTpSize) * 128u;
     constexpr uint32_t qk_ctas = (2u * gdn_key_feat) >> 8u;
     constexpr uint32_t k_cta_start = qk_ctas >> 1u;
     constexpr uint32_t conv_ctas = (2u * gdn_key_feat + gdn_val_heads * 128u) >> 8u;
@@ -1105,7 +1104,7 @@ __device__ __forceinline__ void run_gdn_core_verify(
 }
 
 template <KVCacheDType kKvDType, uint32_t kTpSize = 4u>
-__global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu((kKvDType == KVCacheDType::ROTG4 && kTpSize == 4u) ? 8 : 9, 12)))
+__global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu((kKvDType == KVCacheDType::ROTG4 && kTpSize >= 2u) ? 8 : 9, 12)))
 void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_args) {
     const uint32_t tid = threadIdx.x;
 
@@ -1231,8 +1230,13 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
     }
     grid_barrier(args.ctrl, s.base_epoch, tid);
 
-    size_t h_cur_off = kQwen4FlashNextVerifyOffHyperA;
-    size_t h_nxt_off = kQwen4FlashNextVerifyOffHyperB;
+    uint32_t h_phase = 0u;
+    auto h_cur_off = [&]() -> size_t {
+        return (h_phase == 0u) ? kQwen4FlashNextVerifyOffHyperA : kQwen4FlashNextVerifyOffHyperB;
+    };
+    auto h_nxt_off = [&]() -> size_t {
+        return (h_phase == 0u) ? kQwen4FlashNextVerifyOffHyperB : kQwen4FlashNextVerifyOffHyperA;
+    };
     bool skip_next_hc_rmsnorm = false;
     constexpr size_t kExtPleIn = 0xFFFFFFFEu;
 
@@ -1274,16 +1278,16 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                     gemm_mode = kGemmLinearPack;
                     break;
                 case 2u:
-                    run_ple_tail_verify(args, ld, sc_bf16(h_cur_off), sc_bf16(h_nxt_off),
+                    run_ple_tail_verify(args, ld, sc_bf16(h_cur_off()), sc_bf16(h_nxt_off()),
                                         m_p, s.base_epoch, s, cta, p_tid);
-                    { size_t t = h_cur_off; h_cur_off = h_nxt_off; h_nxt_off = t; }
+                    h_phase ^= 1u;
                     skip_next_hc_rmsnorm = false;
                     pc = 3u;
                     continue;
                 case 3u:
                     if (!skip_next_hc_rmsnorm) {
                         rmsnorm_strided_groups_m(
-                            sc_bf16(h_cur_off), kW,
+                            sc_bf16(h_cur_off()), kW,
                             static_cast<const bf16_t*>(args.params[ld.p_attn_hc_norm].device_ptr),
                             sc_bf16(kQwen4FlashNextVerifyOffNormed), kW,
                             m_p, kHc, kH, args.eps, args.ctrl, s.base_epoch, s, cta, p_tid);
@@ -1366,22 +1370,22 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                         }
                         pq_count = 40u * m_p;
                         gdn_tp4_split4 =
-                            (kTpSize == 4u) &&
+                            (kTpSize == 4u || kTpSize == 2u) &&
                             args.weights[ld.w_attn0].format != kEncBf16 &&
                             args.weights[ld.w_attn1].format != kEncBf16 &&
-                            args.weights[ld.w_attn0].rows == 2560u &&
-                            args.weights[ld.w_attn1].rows == 1536u &&
+                            args.weights[ld.w_attn0].rows == (kTpSize == 4u ? 2560u : 5120u) &&
+                            args.weights[ld.w_attn1].rows == (kTpSize == 4u ? 1536u : 3072u) &&
                             args.weights[ld.w_attn0].cols == kH &&
                             args.weights[ld.w_attn1].cols == kH;
                     } else {
                         pq_count = 80u * m_p;
                         qsa_tp4_split =
-                            (kTpSize == 4u) &&
+                            (kTpSize == 4u || kTpSize == 2u) &&
                             args.weights[ld.w_attn0].format != kEncBf16 &&
                             args.weights[ld.w_attn1].format != kEncBf16 &&
                             args.weights[ld.w_attn2].format != kEncBf16 &&
                             args.weights[ld.w_attn4].format != kEncBf16 &&
-                            args.weights[ld.w_attn0].rows == 3072u &&
+                            args.weights[ld.w_attn0].rows == (kTpSize == 4u ? 3072u : 6144u) &&
                             args.weights[ld.w_attn1].rows == 256u &&
                             args.weights[ld.w_attn2].rows == 256u &&
                             args.weights[ld.w_attn4].rows == 640u &&
@@ -1423,8 +1427,8 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                 case 10u: {
                     bf16_t* sublayer = sc_bf16(kQwen4FlashNextVerifyOffSublayer);
                     float* ar_f32 = reinterpret_cast<float*>(args.scratch + kQwen4FlashNextVerifyOffYprime);
-                    if constexpr (kTpSize == 4u) {
-                        if (!tp4_allreduce_bf16_rows(
+                    if constexpr (kTpSize > 1u) {
+                        if (!tp4_allreduce_bf16_rows<kTpSize>(
                                 args, sublayer, ar_f32, m_p,
                                 ld.w_mlp_hc_down, ld.w_mlp_hc_up,
                                 s.base_epoch, s, cta, p_tid)) {
@@ -1435,8 +1439,8 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                     if (cta < m_p * kHc) {
                         const uint32_t m = cta >> 2u;
                         const uint32_t h = cta & 3u;
-                        const bf16_t* raw = sc_bf16(h_cur_off) + m * kW + h * kH;
-                        bf16_t* nxt = sc_bf16(h_nxt_off) + m * kW + h * kH;
+                        const bf16_t* raw = sc_bf16(h_cur_off()) + m * kW + h * kH;
+                        bf16_t* nxt = sc_bf16(h_nxt_off()) + m * kW + h * kH;
                         const bf16_t* nw =
                             static_cast<const bf16_t*>(args.params[ld.p_mlp_hc_norm].device_ptr) + h * kH;
                         bf16_t* normed = sc_bf16(kQwen4FlashNextVerifyOffNormed) + m * kW + h * kH;
@@ -1451,7 +1455,7 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                         const short4_t wv1 = *reinterpret_cast<const short4_t*>(nw + b1);
                         const short2_t wv2 = *reinterpret_cast<const short2_t*>(nw + b2);
                         float sub0_f[4], sub1_f[4], sub2_f[2];
-                        if constexpr (kTpSize == 4u) {
+                        if constexpr (kTpSize > 1u) {
                             const float4 sf0 = *reinterpret_cast<const float4*>(ar_f32 + m * kH + b0);
                             const float4 sf1 = *reinterpret_cast<const float4*>(ar_f32 + m * kH + b1);
                             const float2 sf2 = *reinterpret_cast<const float2*>(ar_f32 + m * kH + b2);
@@ -1497,7 +1501,7 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                                                normed, b0, b1, b2, args.eps, s, p_tid);
                     }
                     grid_barrier(args.ctrl, s.base_epoch, p_tid);
-                    { size_t t = h_cur_off; h_cur_off = h_nxt_off; h_nxt_off = t; }
+                    h_phase ^= 1u;
                     skip_mlp_rmsnorm = true;
                     pc = 11u;
                     continue;
@@ -1507,13 +1511,13 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                         for (uint32_t idx = cta; idx < m_p * 40u; idx += kGrid) {
                             const uint32_t m = idx / 40u;
                             const uint32_t c = (idx - m * 40u) * kThreads + p_tid;
-                            args.wide_hidden_out[m * kW + c] = sc_bf16(h_cur_off)[m * kW + c];
+                            args.wide_hidden_out[m * kW + c] = sc_bf16(h_cur_off())[m * kW + c];
                         }
                     }
                     const uint32_t pn = is_final_mixer ? args.p_mixer_norm : ld.p_mlp_hc_norm;
                     if (!skip_mlp_rmsnorm && !skip_next_hc_rmsnorm) {
                         rmsnorm_strided_groups_m(
-                            sc_bf16(h_cur_off), kW,
+                            sc_bf16(h_cur_off()), kW,
                             static_cast<const bf16_t*>(args.params[pn].device_ptr),
                             sc_bf16(kQwen4FlashNextVerifyOffNormed), kW,
                             m_p, kHc, kH, args.eps, args.ctrl, s.base_epoch, s, cta, p_tid);
@@ -1660,22 +1664,23 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                         }
                     }
 
-                    if (shared_split10 && cta < 4u) {
-                        const bool is_up = (cta >= 2u);
-                        const uint32_t nb = cta & 1u;
+                    if (shared_split10) {
                         const uint32_t sh_rows = args.weights[ld.w_shared_gate_proj].rows;
-                        if (nb < (sh_rows >> 7u)) {
+                        const uint32_t sh_nb = sh_rows >> 7u;
+                        if (cta < 2u * sh_nb) {
+                            const bool is_up = (cta >= sh_nb);
+                            const uint32_t nb = is_up ? (cta - sh_nb) : cta;
                             const float* yprime_split = reinterpret_cast<const float*>(
                                 args.scratch + kQwen4FlashNextVerifyOffYprime);
-                            const uint32_t base_sp = is_up ? 20u : 0u;
-                            constexpr uint32_t stride_m = 40u * 128u;
+                            const uint32_t base_sp = is_up ? (10u * sh_nb) : 0u;
+                            const uint32_t stride_m = 20u * sh_nb * 128u;
                             for (uint32_t w = warp; w < m_p; w += 8u) {
                                 float* acc = s.u.exl3.accum + w * 128u;
                                 for (uint32_t i = lane; i < 128u; i += 32u) {
                                     float sum = 0.0f;
 #pragma unroll
                                     for (uint32_t sp = 0u; sp < 10u; ++sp) {
-                                        sum += yprime_split[w * stride_m + (base_sp + sp * 2u + nb) * 128u + i];
+                                        sum += yprime_split[w * stride_m + (base_sp + sp * sh_nb + nb) * 128u + i];
                                     }
                                     acc[i] = sum;
                                 }
@@ -1753,8 +1758,8 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                     bf16_t* routed_out = sc_bf16(kQwen4FlashNextVerifyOffMoeRoutedOut);
                     bf16_t* shared_out = sc_bf16(kQwen4FlashNextVerifyOffMoeSharedOut);
                     bf16_t* sublayer = sc_bf16(kQwen4FlashNextVerifyOffSublayer);
-                    bf16_t* h_cur = sc_bf16(h_cur_off);
-                    bf16_t* h_nxt = sc_bf16(h_nxt_off);
+                    bf16_t* h_cur = sc_bf16(h_cur_off());
+                    bf16_t* h_nxt = sc_bf16(h_nxt_off());
                     const bf16_t* inj = sc_bf16(kQwen4FlashNextVerifyOffInject);
                     const bool next_is_final = (li + 1u == args.layer_count);
                     const bool next_has_ple =
@@ -1781,7 +1786,7 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                     }
                     grid_barrier(args.ctrl, s.base_epoch, p_tid);
 
-                    if constexpr (kTpSize == 4u) {
+                    if constexpr (kTpSize > 1u) {
                         const uint32_t next_w_dn = next_is_final
                             ? args.w_mixer_down
                             : (next_has_ple ? args.layers[li + 1u].w_ple_key
@@ -1790,7 +1795,7 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                             ? args.w_mixer_up
                             : (next_has_ple ? args.layers[li + 1u].w_ple_val
                                             : args.layers[li + 1u].w_attn_hc_up);
-                        if (!tp4_allreduce_bf16_rows(
+                        if (!tp4_allreduce_bf16_rows<kTpSize>(
                                 args, sublayer, ar_f32, m_p,
                                 next_w_dn, next_w_up,
                                 s.base_epoch, s, cta, p_tid)) {
@@ -1806,7 +1811,7 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                             const uint32_t b1 = b0 + kThreads * 4u;
                             const uint32_t b2 = 2048u + p_tid * 2u;
                             float sub0_f[4], sub1_f[4], sub2_f[2];
-                            if constexpr (kTpSize == 4u) {
+                            if constexpr (kTpSize > 1u) {
                                 const float4 sf0 = *reinterpret_cast<const float4*>(ar_f32 + m * kH + b0);
                                 const float4 sf1 = *reinterpret_cast<const float4*>(ar_f32 + m * kH + b1);
                                 const float2 sf2 = *reinterpret_cast<const float2*>(ar_f32 + m * kH + b2);
@@ -1873,7 +1878,7 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                         for (uint32_t idx = cta; idx < m_p * 10u; idx += kGrid) {
                             const uint32_t m = idx / 10u;
                             const uint32_t f = (idx - m * 10u) * kThreads + p_tid;
-                            const float sub_f = (kTpSize == 4u)
+                            const float sub_f = (kTpSize > 1u)
                                 ? ar_f32[m * kH + f]
                                 : bf16_ptr(sublayer + m * kH + f);
 #pragma unroll
@@ -1899,7 +1904,7 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                         }
                         grid_barrier(args.ctrl, s.base_epoch, p_tid);
                     }
-                    { size_t t = h_cur_off; h_cur_off = h_nxt_off; h_nxt_off = t; }
+                    h_phase ^= 1u;
                     pc = 99u;
                     break;
                 }
@@ -1991,7 +1996,7 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                     has_sh &&
                     args.weights[ld.w_shared_gate_proj].format != kEncBf16 &&
                     args.weights[ld.w_shared_up_proj].format != kEncBf16 &&
-                    (sh_rows == 128u || sh_rows == 256u) &&
+                    (sh_rows == 128u || sh_rows == 256u || sh_rows == 384u) &&
                     args.weights[ld.w_shared_gate_proj].cols == kH &&
                     args.weights[ld.w_shared_up_proj].rows == sh_rows &&
                     args.weights[ld.w_shared_up_proj].cols == kH;
@@ -1999,30 +2004,30 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                     group_verify_routes(*args.verify_ctrl, s.u.routes,
                                         args.weights[ld.w_gate_experts], m_p, p_tid);
                 } else if (has_sh && shared_split10) {
-                    if (cta <= 40u) {
+                    const uint32_t sh_nb = sh_rows >> 7u;
+                    const uint32_t half_sh = 10u * sh_nb;
+                    if (cta <= 2u * half_sh) {
                         const uint32_t u = cta - 1u;
-                        const bool is_up = (u >= 20u);
-                        const uint32_t uu = is_up ? (u - 20u) : u;
-                        const uint32_t sp = uu >> 1u;
-                        const uint32_t task_nb = uu & 1u;
-                        if (task_nb < (sh_rows >> 7u)) {
-                            const auto& sw = args.weights[is_up ? ld.w_shared_up_proj : ld.w_shared_gate_proj];
-                            if (p_tid < m_p) {
-                                s.u.exl3.q_base_lds[p_tid] = p_tid * 40u + (is_up ? 20u : 0u);
-                                s.u.exl3.out_off_lds[p_tid] = p_tid * sh_rows;
-                            }
-                            lds_barrier();
-                            const uint32_t* tbase = nullptr;
-                            uint32_t rate_x2 = 0u, local_nt = 0u, rows_eff = 0u, cols_eff = 0u;
-                            resolve_exl3_expert_block(sw, 0u, task_nb, tbase, rate_x2, local_nt,
-                                                      rows_eff, cols_eff);
-                            float* part_out = yprime_split +
-                                ((is_up ? 20u : 0u) + sp * 2u + task_nb) * 128u;
-                            gemm_exl3_prequant_f32_mt1(
-                                true, tbase, rate_x2, local_nt, m_p, args.scratch,
-                                rows_eff, cols_eff, sp * 2u, sp * 2u + 2u, false,
-                                nullptr, nullptr, task_nb, part_out, 40u * 128u, s, p_tid);
+                        const bool is_up = (u >= half_sh);
+                        const uint32_t uu = is_up ? (u - half_sh) : u;
+                        const uint32_t sp = uu / sh_nb;
+                        const uint32_t task_nb = uu - sp * sh_nb;
+                        const auto& sw = args.weights[is_up ? ld.w_shared_up_proj : ld.w_shared_gate_proj];
+                        if (p_tid < m_p) {
+                            s.u.exl3.q_base_lds[p_tid] = p_tid * 40u + (is_up ? 20u : 0u);
+                            s.u.exl3.out_off_lds[p_tid] = p_tid * sh_rows;
                         }
+                        lds_barrier();
+                        const uint32_t* tbase = nullptr;
+                        uint32_t rate_x2 = 0u, local_nt = 0u, rows_eff = 0u, cols_eff = 0u;
+                        resolve_exl3_expert_block(sw, 0u, task_nb, tbase, rate_x2, local_nt,
+                                                  rows_eff, cols_eff);
+                        float* part_out = yprime_split +
+                            ((is_up ? half_sh : 0u) + sp * sh_nb + task_nb) * 128u;
+                        gemm_exl3_prequant_f32_mt1(
+                            true, tbase, rate_x2, local_nt, m_p, args.scratch,
+                            rows_eff, cols_eff, sp * 2u, sp * 2u + 2u, false,
+                            nullptr, nullptr, task_nb, part_out, 20u * sh_nb * 128u, s, p_tid);
                     }
                 } else if (has_sh) {
                     const uint32_t sh_nb = (sh_rows + 127u) >> 7u;
@@ -2095,7 +2100,7 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                     lin_nblocks = args.weights[w_idx].rows >> 7u;
                     lin_kchunks = args.weights[w_idx].cols >> 7u;
                     if (args.weights[w_idx].format != kEncBf16 &&
-                        lin_nblocks == 20u && lin_kchunks == 12u) {
+                        lin_nblocks == 20u && (lin_kchunks == 12u || lin_kchunks == 24u)) {
                         lin_ksplits = 6u;
                     }
                     total_tasks = lin_nblocks * lin_ksplits;
@@ -2165,21 +2170,24 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                             kc0 = 0u;
                             kc1 = args.weights[task_w].cols >> 7u;
                         } else if (pack_gdn_s4) {
+                            constexpr uint32_t qkv_nb = (kTpSize == 4u) ? 20u : 40u;
+                            constexpr uint32_t z_nb = (kTpSize == 4u) ? 12u : 24u;
+                            constexpr uint32_t kc_step = (kTpSize == 4u) ? 5u : 10u;
                             if (t_idx < 80u) {
-                                const uint32_t sp = t_idx / 20u;
+                                const uint32_t sp = t_idx / qkv_nb;
                                 task_w = ld.w_attn0;
-                                task_nb = t_idx - sp * 20u;
+                                task_nb = t_idx - sp * qkv_nb;
                                 q_off_in_row = 0u;
-                                kc0 = sp * 5u;
-                                kc1 = kc0 + 5u;
+                                kc0 = sp * kc_step;
+                                kc1 = kc0 + kc_step;
                             } else {
                                 const uint32_t u = t_idx - 80u;
-                                const uint32_t sp = u / 12u;
+                                const uint32_t sp = u / z_nb;
                                 task_w = ld.w_attn1;
-                                task_nb = u - sp * 12u;
+                                task_nb = u - sp * z_nb;
                                 q_off_in_row = 20u;
-                                kc0 = sp * 5u;
-                                kc1 = kc0 + 5u;
+                                kc0 = sp * kc_step;
+                                kc1 = kc0 + kc_step;
                             }
                             q_row_stride = 40u;
                             out_row_stride = static_cast<uint32_t>(kQwen4FlashNextVerifyGdnTokStride / 2u);
@@ -2187,13 +2195,15 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                             part_out = yprime_split + t_idx * 128u;
                             part_stride = 128u * 128u;
                         } else if (pack_qsa_sp) {
+                            constexpr uint32_t q_nb = (kTpSize == 4u) ? 24u : 48u;
+                            constexpr uint32_t q_kc = (kTpSize == 4u) ? 5u : 10u;
                             if (t_idx < 96u) {
-                                const uint32_t sp = t_idx / 24u;
+                                const uint32_t sp = t_idx / q_nb;
                                 task_w = ld.w_attn0;
-                                task_nb = t_idx - sp * 24u;
+                                task_nb = t_idx - sp * q_nb;
                                 q_off_in_row = 0u;
-                                kc0 = sp * 5u;
-                                kc1 = kc0 + 5u;
+                                kc0 = sp * q_kc;
+                                kc1 = kc0 + q_kc;
                             } else {
                                 const uint32_t u = t_idx - 96u;
                                 const uint32_t sp = (u >= 9u) ? 1u : 0u;
@@ -2478,9 +2488,12 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                     }
                     grid_barrier(args.ctrl, s.base_epoch, p_tid);
                 } else if (pack_gdn_s4) {
-                    if (cta < 32u) {
-                        const bool is_z = (cta >= 20u);
-                        const uint32_t nb = is_z ? (cta - 20u) : cta;
+                    constexpr uint32_t qkv_nb = (kTpSize == 4u) ? 20u : 40u;
+                    constexpr uint32_t z_nb = (kTpSize == 4u) ? 12u : 24u;
+                    constexpr uint32_t splits = (kTpSize == 4u) ? 4u : 2u;
+                    if (cta < qkv_nb + z_nb) {
+                        const bool is_z = (cta >= qkv_nb);
+                        const uint32_t nb = is_z ? (cta - qkv_nb) : cta;
                         const uint32_t warp = p_tid >> 5u;
                         const uint32_t lane = p_tid & 31u;
                         constexpr uint32_t stride_m = 128u * 128u;
@@ -2490,12 +2503,12 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                                 float sum = 0.0f;
                                 if (!is_z) {
 #pragma unroll
-                                    for (uint32_t sp = 0u; sp < 4u; ++sp)
-                                        sum += yprime_split[w * stride_m + (sp * 20u + nb) * 128u + i];
+                                    for (uint32_t sp = 0u; sp < splits; ++sp)
+                                        sum += yprime_split[w * stride_m + (sp * qkv_nb + nb) * 128u + i];
                                 } else {
 #pragma unroll
-                                    for (uint32_t sp = 0u; sp < 4u; ++sp)
-                                        sum += yprime_split[w * stride_m + (80u + sp * 12u + nb) * 128u + i];
+                                    for (uint32_t sp = 0u; sp < splits; ++sp)
+                                        sum += yprime_split[w * stride_m + (80u + sp * z_nb + nb) * 128u + i];
                                 }
                                 acc[i] = sum;
                             }
@@ -2514,7 +2527,9 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                     }
                     grid_barrier(args.ctrl, s.base_epoch, p_tid);
                 } else if (pack_qsa_sp) {
-                    if (cta < 33u) {
+                    constexpr uint32_t q_nb = (kTpSize == 4u) ? 24u : 48u;
+                    constexpr uint32_t q_sp = (kTpSize == 4u) ? 4u : 2u;
+                    if (cta < q_nb + 9u) {
                         const uint32_t warp = p_tid >> 5u;
                         const uint32_t lane = p_tid & 31u;
                         constexpr uint32_t stride_m = 128u * 128u;
@@ -2522,12 +2537,12 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                             float* acc = s.u.exl3.accum + w * 128u;
                             for (uint32_t i = lane; i < 128u; i += 32u) {
                                 float sum = 0.0f;
-                                if (cta < 24u) {
+                                if (cta < q_nb) {
 #pragma unroll
-                                    for (uint32_t sp = 0u; sp < 4u; ++sp)
-                                        sum += yprime_split[w * stride_m + (sp * 24u + cta) * 128u + i];
+                                    for (uint32_t sp = 0u; sp < q_sp; ++sp)
+                                        sum += yprime_split[w * stride_m + (sp * q_nb + cta) * 128u + i];
                                 } else {
-                                    const uint32_t kb = cta - 24u;
+                                    const uint32_t kb = cta - q_nb;
                                     sum = yprime_split[w * stride_m + (96u + kb) * 128u + i] +
                                           yprime_split[w * stride_m + (96u + 9u + kb) * 128u + i];
                                 }
@@ -2540,17 +2555,17 @@ void qwen4_flashnext_verify_megakernel_kernel(Qwen4FlashNextMegakernelArgs in_ar
                         uint32_t w_i = ld.w_attn0;
                         uint32_t nb = cta;
                         bf16_t* dst = sc_bf16(kQwen4FlashNextVerifyOffUnion + kQwen4FlashNextVerifyQsaTokOffQproj);
-                        if (cta >= 24u && cta < 26u) {
+                        if (cta >= q_nb && cta < q_nb + 2u) {
                             w_i = ld.w_attn1;
-                            nb = cta - 24u;
+                            nb = cta - q_nb;
                             dst = sc_bf16(kQwen4FlashNextVerifyOffUnion + kQwen4FlashNextVerifyQsaTokOffKRaw);
-                        } else if (cta >= 26u && cta < 28u) {
+                        } else if (cta >= q_nb + 2u && cta < q_nb + 4u) {
                             w_i = ld.w_attn2;
-                            nb = cta - 26u;
+                            nb = cta - (q_nb + 2u);
                             dst = sc_bf16(kQwen4FlashNextVerifyOffUnion + kQwen4FlashNextVerifyQsaTokOffVRaw);
-                        } else if (cta >= 28u) {
+                        } else if (cta >= q_nb + 4u) {
                             w_i = ld.w_attn4;
-                            nb = cta - 28u;
+                            nb = cta - (q_nb + 4u);
                             dst = sc_bf16(kQwen4FlashNextVerifyOffUnion + kQwen4FlashNextVerifyQsaTokOffIdxQk);
                         }
                         const uint16_t* svh =
@@ -2620,6 +2635,7 @@ bool qwen4_flashnext_verify_megakernel_supported() {
     if (prev != 0) return prev > 0;
     hipDeviceProp_t prop{};
     int blocks_bf16_tp1 = 0, blocks_rotg4_tp1 = 0;
+    int blocks_bf16_tp2 = 0, blocks_rotg4_tp2 = 0;
     int blocks_bf16_tp4 = 0, blocks_rotg4_tp4 = 0;
     const bool ok =
         hipGetDeviceProperties(&prop, dev) == hipSuccess &&
@@ -2631,15 +2647,24 @@ bool qwen4_flashnext_verify_megakernel_supported() {
             &blocks_rotg4_tp1,
             qwen4_flashnext_verify_megakernel_kernel<KVCacheDType::ROTG4, 1u>, kThreads, 0) == hipSuccess &&
         hipOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks_bf16_tp2,
+            qwen4_flashnext_verify_megakernel_kernel<KVCacheDType::BF16, 2u>, kThreads, 0) == hipSuccess &&
+        hipOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks_rotg4_tp2,
+            qwen4_flashnext_verify_megakernel_kernel<KVCacheDType::ROTG4, 2u>, kThreads, 0) == hipSuccess &&
+        hipOccupancyMaxActiveBlocksPerMultiprocessor(
             &blocks_bf16_tp4,
             qwen4_flashnext_verify_megakernel_kernel<KVCacheDType::BF16, 4u>, kThreads, 0) == hipSuccess &&
         hipOccupancyMaxActiveBlocksPerMultiprocessor(
             &blocks_rotg4_tp4,
             qwen4_flashnext_verify_megakernel_kernel<KVCacheDType::ROTG4, 4u>, kThreads, 0) == hipSuccess &&
         blocks_bf16_tp1 > 0 && blocks_rotg4_tp1 > 0 &&
+        blocks_bf16_tp2 > 0 && blocks_rotg4_tp2 > 0 &&
         blocks_bf16_tp4 > 0 && blocks_rotg4_tp4 > 0 && prop.multiProcessorCount > 0 &&
         static_cast<uint64_t>(blocks_bf16_tp1) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
         static_cast<uint64_t>(blocks_rotg4_tp1) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
+        static_cast<uint64_t>(blocks_bf16_tp2) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
+        static_cast<uint64_t>(blocks_rotg4_tp2) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
         static_cast<uint64_t>(blocks_bf16_tp4) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
         static_cast<uint64_t>(blocks_rotg4_tp4) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid;
     cached[dev].store(ok ? 1 : -1, std::memory_order_release);
@@ -2665,6 +2690,16 @@ hipError_t launch_qwen4_flashnext_verify_megakernel(const Qwen4FlashNextMegakern
         }
         return hipLaunchCooperativeKernel(
             qwen4_flashnext_verify_megakernel_kernel<KVCacheDType::BF16, 4u>,
+            dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u), kernel_args, 0, stream);
+    }
+    if (args.tp_size == 2u) {
+        if (args.kv_dtype == KVCacheDType::ROTG4) {
+            return hipLaunchCooperativeKernel(
+                qwen4_flashnext_verify_megakernel_kernel<KVCacheDType::ROTG4, 2u>,
+                dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u), kernel_args, 0, stream);
+        }
+        return hipLaunchCooperativeKernel(
+            qwen4_flashnext_verify_megakernel_kernel<KVCacheDType::BF16, 2u>,
             dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u), kernel_args, 0, stream);
     }
     if (args.kv_dtype == KVCacheDType::ROTG4) {

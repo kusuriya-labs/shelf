@@ -156,6 +156,7 @@ void compute_usage(const char* prog) {
            "                         select TP or EP for supported multi-GPU models\n");
     printf("  --resolve-parallel     print TP, EP and backbone TP as JSON and exit before GPU initialization\n");
     printf("  --tensor-parallel N    tensor parallel degree 1 | 2 | 4 (default 1 outside auto mode)\n");
+    printf("                          Flash-Next EXL3 TP=2/4: automatic 128-element expert sharding (EP=1)\n");
     printf("  --expert-parallel N    expert parallel degree 1 | 2 | 4 (default 1 outside auto mode, alias --ep)\n");
     printf("  --backbone-tp N        backbone TP degree within EP stage 0 | 1 | 2 (default 0 = auto)\n");
     printf("  --pipeline-parallel N  pipeline-parallel stage count (default 1)\n");

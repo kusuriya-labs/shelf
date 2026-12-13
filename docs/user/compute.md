@@ -73,7 +73,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--ple-prefault 0\|1` | prefault mmap PLE table on load when RAM allows (default 1) |
 | `--device N\|N,M` | distinct GPU indices (default 0); without parallel flags, select TP or EP for supported multi-GPU models |
 | `--resolve-parallel` | print TP, EP and backbone TP as JSON and exit before GPU initialization |
-| `--tensor-parallel N` | tensor parallel degree 1 \| 2 \| 4 (default 1 outside auto mode) |
+| `--tensor-parallel N` | tensor parallel degree 1 \| 2 \| 4 (default 1 outside auto mode) Flash-Next EXL3 TP=2/4: automatic 128-element expert sharding (EP=1) |
 | `--expert-parallel N` | expert parallel degree 1 \| 2 \| 4 (default 1 outside auto mode, alias --ep) |
 | `--backbone-tp N` | backbone TP degree within EP stage 0 \| 1 \| 2 (default 0 = auto) |
 | `--pipeline-parallel N` | pipeline-parallel stage count (default 1) |

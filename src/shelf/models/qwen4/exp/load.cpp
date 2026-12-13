@@ -176,17 +176,13 @@ Result<MatrixWeight> load_expert_matrix(const qqb::QuantizedModelReader& reader,
             "Qwen4Exp expert TP requires split dimension divisible by tp_size",
             __FILE__, __LINE__);
     }
-    const std::uint32_t local_split = use_mod4
-        ? shelf::quantization::exl3::exl3_mod4_max_local_width(split)
-        : (tp_size > 1u ? (split / tp_size) : split);
-    const std::uint32_t local_n = (tp_size > 1u && !split_k) ? local_split : n;
-    const std::uint32_t local_k = (tp_size > 1u && split_k) ? local_split : k;
+    const std::uint32_t even_split = tp_size > 1u ? (split / tp_size) : split;
 
     host_plane = MatrixWeight{};
     host_plane.experts = 0u;
-    host_plane.rows = local_n;
-    host_plane.cols = local_k;
-    host_plane.k_padded = local_k;
+    host_plane.rows = (tp_size > 1u && !split_k) ? even_split : n;
+    host_plane.cols = (tp_size > 1u && split_k) ? even_split : k;
+    host_plane.k_padded = host_plane.cols;
 
     const char* cpu_mode = std::getenv("SHELF_MOE_CPU");
     const bool cpu_enabled = shelf::core::process_runtime_tuning().moe_cpu ||
@@ -227,10 +223,28 @@ Result<MatrixWeight> load_expert_matrix(const qqb::QuantizedModelReader& reader,
         return Status::unsupported(
             "Qwen4Exp routed expert must be EXL3 or MXFP4", __FILE__, __LINE__);
     }
+    const bool used_mod = use_mod4 && w.encoding == shelf::weights::MatrixEncoding::Exl3;
+    using namespace shelf::quantization::exl3;
+    const std::uint32_t expected_layout = used_mod
+        ? exl3_mod4_pack_for_width(split_k ? kExl3Mod4AxisRowK : kExl3Mod4AxisColN,
+                                   tp_rank, split, tp_size)
+        : 0u;
+    if (w.exl3_mod4_packed != expected_layout) {
+        return Status::invalid_argument("Qwen4Exp expert TP layout differs from requested shard",
+                                        __FILE__, __LINE__);
+    }
+    const std::uint32_t local_split = used_mod
+        ? shelf::quantization::exl3::exl3_mod4_max_local_width(split, tp_size)
+        : even_split;
+    const std::uint32_t local_n = (tp_size > 1u && !split_k) ? local_split : n;
+    const std::uint32_t local_k = (tp_size > 1u && split_k) ? local_split : k;
     if (w.rows != local_n || w.cols != local_k) {
         return Status::invalid_argument(
             "Qwen4Exp expert logical shape differs from config", __FILE__, __LINE__);
     }
+    host_plane.rows = local_n;
+    host_plane.cols = local_k;
+    host_plane.k_padded = local_k;
     if (host_experts > 0u) {
         if (loaded.value().cpu_plane.has_value()) {
             host_plane = std::move(*loaded.value().cpu_plane);
@@ -663,7 +677,7 @@ Status expect_experts(const MatrixWeight& w, const MatrixWeight& host,
         if ((axis != kExl3Mod4AxisColN && axis != kExl3Mod4AxisRowK) || mixed ||
             host.experts != 0u) {
             return Status::invalid_argument(
-                (std::string("Qwen4Exp Mod-4 expert plane configuration invalid: ") + what).c_str(),
+                (std::string("Qwen4Exp Mod-2/4 expert plane configuration invalid: ") + what).c_str(),
                 __FILE__, __LINE__);
         }
         const std::uint32_t total_blocks =
@@ -680,7 +694,7 @@ Status expect_experts(const MatrixWeight& w, const MatrixWeight& host,
             w.exl3_suh_batch_stride_bytes != want_suh_stride ||
             w.exl3_svh_batch_stride_bytes != want_svh_stride) {
             return Status::invalid_argument(
-                (std::string("Qwen4Exp Mod-4 expert plane stride mismatch: ") + what).c_str(),
+                (std::string("Qwen4Exp Mod-2/4 expert plane stride mismatch: ") + what).c_str(),
                 __FILE__, __LINE__);
         }
         const std::size_t want_suh_d0 = split_k ? total_blocks : w.experts;
@@ -696,7 +710,7 @@ Status expect_experts(const MatrixWeight& w, const MatrixWeight& host,
             w.exl3_marker.ndim() != 2u || w.exl3_marker.dim(0) != w.experts ||
             w.exl3_marker.dim(1) != 4u) {
             return Status::invalid_argument(
-                (std::string("Qwen4Exp Mod-4 expert plane tensor shape mismatch: ") + what).c_str(),
+                (std::string("Qwen4Exp Mod-2/4 expert plane tensor shape mismatch: ") + what).c_str(),
                 __FILE__, __LINE__);
         }
         return Status::make_ok();
@@ -780,6 +794,8 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
     const std::uint32_t intermediate =
         static_cast<std::uint32_t>(config.ffn.moe_intermediate_size);
     const bool mod4_experts =
+        !weights.ffn.empty() &&
+        weights.ffn[0].gate_experts.exl3_mod4_packed != 0u &&
         shelf::quantization::exl3::exl3_mod4_needed(intermediate, expert_tp_size);
     if (!mod4_experts && (intermediate % expert_tp_size) != 0u) {
         return Status::unsupported(
@@ -787,7 +803,7 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
             __FILE__, __LINE__);
     }
     const std::uint32_t local_intermediate = mod4_experts
-        ? shelf::quantization::exl3::exl3_mod4_max_local_width(intermediate)
+        ? shelf::quantization::exl3::exl3_mod4_max_local_width(intermediate, expert_tp_size)
         : (intermediate / expert_tp_size);
     const std::uint32_t shared_intermediate =
         static_cast<std::uint32_t>(config.ffn.shared_expert_intermediate_size);

@@ -1106,13 +1106,13 @@ bool run_prefill_fused_up_swiglu_case(const char* name, uint32_t experts, uint32
     return ok;
 }
 
-bool run_mod4_parity_case(uint32_t seed) {
+bool run_mod4_parity_case(uint32_t seed, uint32_t tp_size = 4u) {
     std::mt19937 rng(seed);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     constexpr uint32_t kExperts = 8u;
     constexpr uint32_t kHidden = 2560u;
     constexpr uint32_t kInter = 640u;
-    constexpr uint32_t kMaxLocal = 256u;
+    const uint32_t kMaxLocal = exl3::exl3_mod4_max_local_width(kInter, tp_size);
     constexpr uint32_t kBits = 4u;
     constexpr uint64_t kWordsPerTile = 16u * kBits;
     const std::vector<Group> groups = {{0, 1}, {1, 2}, {2, 1}, {3, 3}, {4, 1}, {5, 2}, {6, 1}, {7, 2}};
@@ -1233,9 +1233,9 @@ bool run_mod4_parity_case(uint32_t seed) {
     std::vector<float> sum_prerot(plane_rows * kHidden, 0.0f);
     std::vector<float> sum_splitk(plane_rows * kHidden, 0.0f);
     std::vector<float> sum_fused_nt2(plane_rows * kHidden, 0.0f);
-    for (uint32_t rank = 0u; rank < 4u; ++rank) {
-        const uint32_t p_col = exl3::exl3_mod4_pack_for_width(exl3::kExl3Mod4AxisColN, rank, kInter);
-        const uint32_t p_row = exl3::exl3_mod4_pack_for_width(exl3::kExl3Mod4AxisRowK, rank, kInter);
+    for (uint32_t rank = 0u; rank < tp_size; ++rank) {
+        const uint32_t p_col = exl3::exl3_mod4_pack_for_width(exl3::kExl3Mod4AxisColN, rank, kInter, tp_size);
+        const uint32_t p_row = exl3::exl3_mod4_pack_for_width(exl3::kExl3Mod4AxisRowK, rank, kInter, tp_size);
         const uint32_t total_blocks = exl3::exl3_mod4_total_blocks(kExperts, p_col);
         const uint64_t gu_blk_words = gu_kt * 8u * kWordsPerTile;
         const uint64_t dn_blk_words = 8u * dn_nt * kWordsPerTile;
@@ -1367,7 +1367,7 @@ bool run_mod4_parity_case(uint32_t seed) {
         for (size_t i = 0u; i < part.size(); ++i) sum_fused_nt2[i] += part[i];
     }
 
-    float max_ref = 1.0f;
+    float max_ref = 0.0f;
     float max_err_inline = 0.0f;
     float max_err_prerot = 0.0f;
     float max_err_splitk = 0.0f;
@@ -1387,11 +1387,11 @@ bool run_mod4_parity_case(uint32_t seed) {
             max_err_fused_nt2 = std::fmax(max_err_fused_nt2, std::fabs(sum_fused_nt2[row * kHidden + c] - ref));
         }
     }
-    const float tol = 1e-3f * max_ref;
-    const bool ok = max_err_inline <= tol && max_err_prerot <= tol &&
+    const float tol = 2e-6f * max_ref;
+    const bool ok = max_ref > 0.0f && max_err_inline <= tol && max_err_prerot <= tol &&
                     max_err_splitk <= tol && max_err_fused_nt2 <= tol;
-    std::printf("mod4-parity: max_ref=%g err_inline=%g err_prerot=%g err_splitk=%g err_fused_nt2=%g tol=%g %s\n",
-                max_ref, max_err_inline, max_err_prerot, max_err_splitk, max_err_fused_nt2, tol, ok ? "ok" : "FAIL");
+    std::printf("mod%u-parity: max_ref=%g err_inline=%g err_prerot=%g err_splitk=%g err_fused_nt2=%g tol=%g %s\n",
+                tp_size, max_ref, max_err_inline, max_err_prerot, max_err_splitk, max_err_fused_nt2, tol, ok ? "ok" : "FAIL");
     return ok;
 }
 
@@ -1468,7 +1468,8 @@ int main() {
     many_groups.back().rows = 1u;
     if (!run_prefill_fused_up_swiglu_case("multiple-map-strips", 1, 128, 128, 4,
                                          many_groups, seed++, 6u)) ++failed;
-    if (!run_mod4_parity_case(seed++)) ++failed;
+    if (!run_mod4_parity_case(seed++, 4u)) ++failed;
+    if (!run_mod4_parity_case(seed++, 2u)) ++failed;
     if (failed != 0) {
         std::printf("FAILED: %d case(s)\n", failed);
         return 1;

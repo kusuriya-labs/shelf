@@ -54,6 +54,7 @@ inline constexpr uint32_t kQwen4FlashNextPleEmbedDim = 2560u;
 inline constexpr uint32_t kQwen4FlashNextPleConvHist = 9u;
 
 inline constexpr uint32_t kQwen4FlashNextAttnSplitsTp4 = 128u;
+inline constexpr uint32_t kQwen4FlashNextAttnSplitsTp2 = 64u;
 inline constexpr uint32_t kQwen4FlashNextAttnSplitsTp1 = 32u;
 inline constexpr uint32_t kQwen4FlashNextMaxTaps = 8u;
 inline constexpr uint8_t kQwen4FlashNextNoTap = 0xFFu;

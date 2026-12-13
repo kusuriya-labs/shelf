@@ -113,6 +113,13 @@ bool tp4_oneshot_target_eligible(const TpSumTarget& t) noexcept {
     return t.rows != 0u && t.rows <= 64u && t.feature_count <= 4096u && tp4_target_layout(t);
 }
 
+bool tp2_pair_moe_target_eligible(const TpSumTarget& t, std::size_t capacity) noexcept {
+    return t.moe_combine.active &&
+           (t.moe_combine.include_experts || t.moe_combine.shared_output != nullptr) &&
+           tp4_twoshot_target_eligible(t, capacity) &&
+           tp_moe_inputs_disjoint(t, t.ptr, t.row_stride);
+}
+
 bool tp4_twoshot_target_eligible(const TpSumTarget& t, std::size_t capacity) noexcept {
     if (t.rows <= 64u || t.rows > UINT32_MAX || !t.ptr ||
         (reinterpret_cast<uintptr_t>(t.ptr) & 15u) || (t.feature_count & 31u) ||

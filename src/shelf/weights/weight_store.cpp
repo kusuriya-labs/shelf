@@ -1691,21 +1691,22 @@ public:
             host_experts > 0u &&
             (req.host_policy.primary == ResidencyKind::CpuHostOnly || cpu_nmajor);
 
-        if (req.tp_shard.exl3_mod4) {
+        if (req.tp_shard.exl3_mod4 &&
+            primary_views[0].encoding == QuantizedEncoding::Exl3) {
             using namespace quantization::exl3;
-            if (req.tp_shard.world_size != kExl3Mod4Ranks ||
-                req.tp_shard.rank >= kExl3Mod4Ranks ||
+            const std::uint32_t mod_ranks = req.tp_shard.world_size;
+            if ((mod_ranks != kExl3Mod2Ranks && mod_ranks != kExl3Mod4Ranks) ||
+                req.tp_shard.rank >= mod_ranks ||
                 (req.tp_shard.axis != PartitionAxis::ColParallel &&
                  req.tp_shard.axis != PartitionAxis::RowParallel) ||
                 host_experts != 0u || cpu_nmajor) {
                 return Status::unsupported(
-                    "EXL3 Mod-4 expert split requires 4-rank VRAM-only Col/Row TP",
+                    "EXL3 Mod-N expert split requires 2- or 4-rank VRAM-only Col/Row TP",
                     __FILE__, __LINE__);
             }
             const bool split_k = req.tp_shard.axis == PartitionAxis::RowParallel;
             const auto& v0 = primary_views[0];
-            if (v0.encoding != QuantizedEncoding::Exl3 || !v0.row_blocks.empty() ||
-                v0.logical_shape.size() != 2u) {
+            if (!v0.row_blocks.empty() || v0.logical_shape.size() != 2u) {
                 return Status::invalid_argument(
                     ("invalid EXL3 expert tensor: " + v0.name).c_str(), __FILE__, __LINE__);
             }
@@ -1713,16 +1714,16 @@ public:
             const std::uint32_t global_cols = static_cast<std::uint32_t>(v0.logical_shape[1]);
             const std::uint32_t split_dim = split_k ? global_cols : global_rows;
             const std::uint32_t fixed_dim = split_k ? global_rows : global_cols;
-            if (split_dim < kExl3Mod4BlockElements * kExl3Mod4Ranks ||
+            if (split_dim < kExl3Mod4BlockElements * mod_ranks ||
                 (split_dim % kExl3Mod4BlockElements) != 0u ||
                 fixed_dim == 0u || (fixed_dim % kExl3Mod4BlockElements) != 0u) {
                 return Status::invalid_argument(
-                    "EXL3 Mod-4 expert shape must be 128-aligned", __FILE__, __LINE__);
+                    "EXL3 Mod-N expert shape must be 128-aligned", __FILE__, __LINE__);
             }
             const std::uint32_t mod4_packed = exl3_mod4_pack_for_width(
                 split_k ? kExl3Mod4AxisRowK : kExl3Mod4AxisColN,
-                req.tp_shard.rank, split_dim);
-            const std::uint32_t max_local = exl3_mod4_max_local_width(split_dim);
+                req.tp_shard.rank, split_dim, mod_ranks);
+            const std::uint32_t max_local = exl3_mod4_max_local_width(split_dim, mod_ranks);
             const std::uint32_t local_rows = split_k ? global_rows : max_local;
             const std::uint32_t local_cols = split_k ? max_local : global_cols;
             const std::uint32_t total_blocks = exl3_mod4_total_blocks(vram_experts, mod4_packed);
@@ -1742,7 +1743,7 @@ public:
                     static_cast<std::uint32_t>(gv.logical_shape[1]) != global_cols ||
                     static_cast<std::uint32_t>(gv.k_padded) != global_cols) {
                     return Status::invalid_argument(
-                        ("EXL3 Mod-4 expert geometry mismatch: " + gv.name).c_str(),
+                        ("EXL3 Mod-N expert geometry mismatch: " + gv.name).c_str(),
                         __FILE__, __LINE__);
                 }
                 const std::uint32_t e_blocks = exl3_mod4_expert_blocks(e, mod4_packed);
@@ -1752,7 +1753,7 @@ public:
                 TensorPartitionDesc desc;
                 desc.axis = split_k ? 1 : 0;
                 desc.index = req.tp_shard.rank;
-                desc.count = kExl3Mod4Ranks;
+                desc.count = mod_ranks;
                 desc.global_shape = {static_cast<int64_t>(global_rows),
                                      static_cast<int64_t>(global_cols)};
                 desc.ranges = {TensorPartitionRange{g_off, g_ext}};
@@ -1774,7 +1775,7 @@ public:
                         (kExl3Mod4BlockElements / 16u) * 16ull * rate_x2;
                 } else if (cur_rate != rate_x2) {
                     return Status::unsupported(
-                        "EXL3 Mod-4 expert split requires uniform expert bit rate",
+                        "EXL3 Mod-2/4 expert split requires uniform expert bit rate",
                         __FILE__, __LINE__);
                 }
                 std::uint32_t multiplier = 0u;
@@ -1790,7 +1791,7 @@ public:
                 }
                 if (v.codes.size != static_cast<std::size_t>(e_blocks) * unit_trellis_bytes) {
                     return Status::invalid_argument(
-                        ("invalid EXL3 Mod-4 trellis size: " + v.name).c_str(),
+                        ("invalid EXL3 Mod-2/4 trellis size: " + v.name).c_str(),
                         __FILE__, __LINE__);
                 }
             }
@@ -1843,7 +1844,7 @@ public:
             if (w.codes.ndim() == 0u || w.exl3_suh.ndim() == 0u ||
                 w.exl3_svh.ndim() == 0u || w.exl3_marker.ndim() == 0u) {
                 return Status::insufficient_memory(
-                    "EXL3 Mod-4 expert VRAM plane allocation failed", __FILE__, __LINE__);
+                    "EXL3 Mod-2/4 expert VRAM plane allocation failed", __FILE__, __LINE__);
             }
             apply_default_compute_spec(w);
 

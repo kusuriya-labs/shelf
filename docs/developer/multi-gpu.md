@@ -111,7 +111,7 @@ ContinuousBatcher (global, 1 個)
 - dense MLP: gate/up は axis 0、down は axis 1
 - full attention: q/k/v は axis 0、o は axis 1。GQA は q head と KV head の両方を割る。`num_key_value_heads < tp_size` かつ `tp_size % num_key_value_heads == 0` の構成（qwen4exp TP=4 等）では各 KV head を複数ランクへ複製する
 - GDN: in_proj / conv は axis 0、out_proj は axis 1。recurrent state は rank-local
-- routed expert: gate/up は N 軸（axis 0）、down は K 軸（axis 1）。EXL3 TP=4 で `moe_intermediate_size / 128` が 4 で割り切れない場合は `expert_id % 4` 回転の Mod-4 128 要素ブロック分割を使う
+- routed expert: gate/up は N 軸（axis 0）、down は K 軸（axis 1）。EXL3 TP=2・4 の不均等分割には 128 要素単位の Mod-2 / Mod-4 を使う
 - qwen35moe の shared expert: gate/up は axis 0、down は axis 1
 - qwen4exp / qwen4moe の shared expert: `EP=1 / TP>1` および `axes_overlap`（`TP=1 / EP>1 / backbone_tp == ep_size`）で 128 要素ブロックを各ランクに配分できる場合は行列を分割し、全ランクが部分和を計算して合算する。エキスパート行列の TP が 1 で共有行列を分割しない `EP>=2` 構成（`EP=4 / backbone_tp=2` 等）では層番号の剰余（`layer % ep_size`）で所有ランクを輪番割り当てし、非所有ランクは当該層の共有エキスパート重みをロードしない
 - lm_head: dense は vocab-parallel。qwen35moe は replicated。qwen4exp は
@@ -137,10 +137,10 @@ build_moe_expert_group_plan(config, layer, ep_size, ep_rank, tp_size, tp_rank);
 同じ logits と同じ top-k を持ち、所有範囲外の選択を `kMoeSlotNotOwned` にする。
 qwen35moe の EXL3 は TP=1 が必須である。MXFP4 の TP では、分割後の expert の K は 128 の倍数とし、KV ヘッド数を含む各ヘッド数が TP で割り切れる必要がある。
 
-Qwen4Exp の EXL3 INT8 は各ブロックの N と K が 128 の倍数である必要があり、`tp_size == 4` かつ
-128 要素のブロックが 4 個以上あり、その個数が 4 で割り切れない場合は `expert_id % 4` 回転の Mod-4 128 要素ブロック分割で
-ロード時シャーディングする。それ以外で `moe_intermediate_size / (128 * tp_size)` が整数でない構成は
-load 時に `unsupported` になる。
+Qwen4Exp の EXL3 INT8 は N と K が 128 の倍数で、分割軸にランク数以上の 128 要素ブロックを必要とする。
+TP=2・4 でブロック数がランク数で割り切れない場合、VRAM 上の重みをロード時に分割する。
+`expert_id % tp_size` のランクから順に余りを 1 ブロックずつ配り、作業幅は最大の分割幅に合わせる。
+分割情報のビット 6 が 1 なら Mod-2、0 なら従来の Mod-4 を表す。
 
 ## 4. Collectives
 
@@ -177,7 +177,9 @@ routed expert partial
     `fp32` では同じ順序で圧縮せずに交換する。いずれもランク順の逐次加算と丸め位置が異なる。
     `SHELF_MOE_DOWN_COMBINE_FUSE=1` で入力の型と領域が条件を満たすと、MoE の重み付き和と共有ゲートもこのカーネルで計算する。
   - 2 ランクでは、特徴幅が 8 の倍数で、相手側への直接書き込みが未実施の場合だけ、ランク 0 と 1 の順に非圧縮で加算する。
-    直接書き込み済みの場合は既存の同期経路を使う。
+    直接書き込み済みの場合は既存の同期経路を使う。条件を満たす MoE の重み付き和と共有ゲートは `PairIntra` に融合できる。
+    HyperApply 後の RMSNorm は通常の 2 ランク経路と同じ 4 要素単位で二乗和を求める。
+    隠れ幅が 4,096 を超える場合は HyperApply の出力を同期後に読み直して正規化する。
   - 同期にはランクごとに到着フラグ 24 KiB と完了カウンター 128 バイトを確保する。各段階で全スレッドが
     システムスコープの release フェンスを通過してからタイルの世代を公開し、受信側は acquire で確認してフラグを 0 に戻す。
     世代は 0 を飛ばして周回する。交互の受信領域を連続使用する場合を除き、再利用前に直前の完了世代を待つ。
@@ -349,9 +351,7 @@ plane の row reference が一致しない。MXFP4 の drift は FP8 と同じ�
 - EP は routed expert を持つ model だけに意味がある。dense は EP で分割せず、
   EP グループごとに同じ計算を複製する（高速化しない）。
 - Qwen4Exp の EXL3 TP=4 は KV ヘッド複製と Mod-4 128 要素ブロック分割（`moe_intermediate_size % 128 == 0`）により、`intermediate = 640` / `num_key_value_heads = 2` の checkpoint をそのままロード時シャーディングで実行できる。
-- EXL3 INT8 の routed expert の TP=2 分割は local の N と K が 128 の倍数である必要があり、
-  `moe_intermediate_size / (128 * tp_size)` が整数でない TP=2 は load 時に
-  `unsupported` になる。
+- Qwen4Exp の EXL3 TP=2 は幅 640 を Mod-2 で分割する。Flash-Next でこの構成を使うには `--tensor-parallel 2 --expert-parallel 1` を指定する。
 - qwen35moe の MXFP4 routed expert も local の K が native group alignment（128）を
   満たす必要がある。
 - `--tensor-parallel 1|2|4` は CLI で受け付ける。実際に起動できるかは model の

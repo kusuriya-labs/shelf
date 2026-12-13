@@ -163,13 +163,17 @@ bool weight_supported_grouped_flashnext(const WeightSlot& w, uint32_t expected_e
     if (!weight_encoding_supported(w, expected_rows, expected_cols)) return false;
     if (w.format == quantization::WeightFormat::Exl3Mul24) {
         const uint32_t packed = w.payload.exl3.exl3_mod4_packed;
-        if (tp_size == 4u) {
+        if (tp_size == 2u || tp_size == 4u) {
             if (packed == 0u) return false;
             const uint32_t axis = quantization::exl3::exl3_mod4_axis(packed);
             const uint32_t rank = quantization::exl3::exl3_mod4_rank(packed);
+            const uint32_t ranks = quantization::exl3::exl3_mod4_ranks(packed);
             const uint32_t base = quantization::exl3::exl3_mod4_base_blocks(packed);
             const uint32_t rem = quantization::exl3::exl3_mod4_rem_blocks(packed);
-            if (rank != tp_rank || base != 1u || rem != 1u) return false;
+            const uint32_t expected_base = (tp_size == 2u) ? 2u : 1u;
+            if (ranks != tp_size || rank != tp_rank || base != expected_base || rem != 1u) {
+                return false;
+            }
             if (is_down && axis != quantization::exl3::kExl3Mod4AxisRowK) return false;
             if (!is_down && axis != quantization::exl3::kExl3Mod4AxisColN) return false;
         } else if (packed != 0u) {
@@ -447,7 +451,7 @@ bool parse_qwen4_flashnext_program(const Program& program, const HostExecutionCo
         return false;
     };
 
-    if (ctx.tp_size != 1u && ctx.tp_size != 4u) {
+    if (ctx.tp_size != 1u && ctx.tp_size != 2u && ctx.tp_size != 4u) {
         return fail("unsupported tp_size for flashnext megakernel", total);
     }
     if ((program.external_input_count != 1u && program.external_input_count != 2u) ||
@@ -492,14 +496,14 @@ bool parse_qwen4_flashnext_program(const Program& program, const HostExecutionCo
     uint32_t next_qsa = 0u;
     uint32_t next_ple = 0u;
     out.has_ple = (program.external_input_count == 2u);
-    const uint32_t tp_size = ctx.tp_size == 4u ? 4u : 1u;
-    const uint32_t gdn_key_feat = (tp_size == 4u) ? 512u : 2048u;
-    const uint32_t gdn_val_feat = (tp_size == 4u) ? 1536u : 6144u;
-    const uint32_t gdn_val_heads = (tp_size == 4u) ? 12u : 48u;
+    const uint32_t tp_size = ctx.tp_size;
+    const uint32_t gdn_key_feat = kQwen4FlashNextGdnKeyFeat / tp_size;
+    const uint32_t gdn_val_feat = kQwen4FlashNextGdnValFeat / tp_size;
+    const uint32_t gdn_val_heads = kQwen4FlashNextGdnValHeads / tp_size;
     const uint32_t gdn_qkv_feat = 2u * gdn_key_feat + gdn_val_feat;
-    const uint32_t qsa_q_feat = (tp_size == 4u) ? 3072u : 12288u;
-    const uint32_t qsa_kv_feat = (tp_size == 4u) ? 256u : 512u;
-    const uint32_t qsa_o_cols = (tp_size == 4u) ? 1536u : 6144u;
+    const uint32_t qsa_q_feat = (2u * kQwen4FlashNextQFeat) / tp_size;
+    const uint32_t qsa_kv_feat = (tp_size == 1u) ? 512u : 256u;
+    const uint32_t qsa_o_cols = kQwen4FlashNextQFeat / tp_size;
 
     uint32_t moe_inter = 0u;
     const auto resolve_moe_shape = [&](const DispatchBinding& router, uint32_t gate_weight_idx) {
@@ -512,10 +516,11 @@ bool parse_qwen4_flashnext_program(const Program& program, const HostExecutionCo
         if (gate_weight_idx >= ctx.weight_count) return false;
         const auto& gw = ctx.weights[gate_weight_idx];
         const uint32_t expected_inter =
-            tp_size == 4u
+            tp_size > 1u
                 ? (gw.format == quantization::WeightFormat::Exl3Mul24
-                       ? quantization::exl3::exl3_mod4_max_local_width(kQwen4FlashNextMoeInter)
-                       : (kQwen4FlashNextMoeInter / 4u))
+                       ? quantization::exl3::exl3_mod4_max_local_width(
+                             kQwen4FlashNextMoeInter, tp_size)
+                       : (kQwen4FlashNextMoeInter / tp_size))
                 : kQwen4FlashNextMoeInter;
         if (moe_inter != 0u && moe_inter != expected_inter) return false;
         moe_inter = expected_inter;
@@ -1055,6 +1060,8 @@ bool parse_qwen4_flashnext_program(const Program& program, const HostExecutionCo
                 (m9.weight_index < ctx.weight_count) ? ctx.weights[m9.weight_index].rows : 0u;
             const bool shared_inter_ok =
                 (tp_size == 1u && shared_inter == kQwen4FlashNextSharedInter) ||
+                (tp_size == 2u &&
+                 (shared_inter == 256u || shared_inter == 384u || shared_inter == 320u)) ||
                 (tp_size == 4u &&
                  (shared_inter == 128u || shared_inter == 256u || shared_inter == 160u));
             if (!is_dense_linear_kernel(m9.kernel_id) || !is_dense_linear_kernel(m10.kernel_id) ||
@@ -1826,12 +1833,13 @@ bool qwen4_flashnext_megakernel_eligible(const HostExecutionContext& ctx) {
     const bool kv_ok =
         ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::BF16) || is_rotg4;
     const bool fg4_ok =
-        ctx.tp_size == 4u && ctx.tp_rank < 4u && !ctx.tp_active && ctx.tp_fg4_aborted != nullptr &&
-        ctx.tp_fg4_seq != nullptr &&
+        (ctx.tp_size == 2u || ctx.tp_size == 4u) && ctx.tp_rank < ctx.tp_size &&
+        !ctx.tp_active && ctx.tp_fg4_aborted != nullptr && ctx.tp_fg4_seq != nullptr &&
         ctx.tp_fg4_inbox[0] != nullptr && ctx.tp_fg4_inbox[1] != nullptr &&
-        ctx.tp_fg4_inbox[2] != nullptr && ctx.tp_fg4_inbox[3] != nullptr &&
         ctx.tp_fg4_flags[0] != nullptr && ctx.tp_fg4_flags[1] != nullptr &&
-        ctx.tp_fg4_flags[2] != nullptr && ctx.tp_fg4_flags[3] != nullptr;
+        (ctx.tp_size == 2u ||
+         (ctx.tp_fg4_inbox[2] != nullptr && ctx.tp_fg4_inbox[3] != nullptr &&
+          ctx.tp_fg4_flags[2] != nullptr && ctx.tp_fg4_flags[3] != nullptr));
     const bool tp_ok = (ctx.tp_size == 1u && ctx.tp_rank == 0u && !ctx.tp_active) || fg4_ok;
     const bool common_ok =
         qwen4_flashnext_megakernel_enabled() &&
@@ -1875,6 +1883,7 @@ bool qwen4_flashnext_megakernel_eligible(const HostExecutionContext& ctx) {
             ctx.spec.qsa_spec_history.rows != 0u ||
             ctx.spec.ple_conv_history.store != nullptr ||
             ctx.spec.ple_conv_history.rows != 0u;
+        const uint32_t max_batch_rows = (ctx.tp_size == 2u) ? 3u : kQwen4FlashNextVerifyMaxM;
         return !has_spec_history &&
                ctx.actual_rows >= 1u &&
                ctx.num_decode_requests == ctx.actual_rows &&
@@ -1883,14 +1892,15 @@ bool qwen4_flashnext_megakernel_eligible(const HostExecutionContext& ctx) {
                ctx.attention_tuning_rows == 0u &&
                (ctx.actual_rows == 1u
                     ? qwen4_flashnext_megakernel_supported()
-                    : (ctx.actual_rows <= kQwen4FlashNextVerifyMaxM &&
+                    : (ctx.actual_rows <= max_batch_rows &&
                        env_default_on("SHELF_FLASHNEXT_BATCH_MEGAKERNEL") &&
                        qwen4_flashnext_verify_megakernel_supported()));
     }
     if (ctx.role == ExecutionRole::Verify) {
+        const uint32_t max_verify_rows = (ctx.tp_size == 2u) ? 6u : kQwen4FlashNextVerifyMaxM;
         return env_default_on("SHELF_FLASHNEXT_VERIFY_MEGAKERNEL") &&
                ctx.actual_rows >= 2u &&
-               ctx.actual_rows <= kQwen4FlashNextVerifyMaxM &&
+               ctx.actual_rows <= max_verify_rows &&
                ctx.num_decode_requests == 0u &&
                ctx.num_verify_requests >= 1u &&
                ctx.num_verify_requests <= ctx.actual_rows &&
@@ -2060,12 +2070,12 @@ Result<bool> try_qwen4_flashnext_megakernel(const Program& program, HostExecutio
     args.slots = ctx.row_sequence_slots;
     args.table = ctx.model_state.block_table;
 
-    args.tp_size = (ctx.tp_size == 4u) ? 4u : 1u;
+    args.tp_size = ctx.tp_size;
     args.tp_rank = ctx.tp_rank;
-    const uint32_t expected_kv_heads = (args.tp_size == 4u) ? 1u : kQwen4FlashNextKvHeads;
-    args.gdn_val_heads = (args.tp_size == 4u) ? 12u : kQwen4FlashNextGdnValHeads;
-    args.gdn_key_heads = (args.tp_size == 4u) ? 4u : kQwen4FlashNextGdnKeyHeads;
-    args.qsa_num_heads = (args.tp_size == 4u) ? 6u : kQwen4FlashNextQHeads;
+    const uint32_t expected_kv_heads = (args.tp_size == 1u) ? kQwen4FlashNextKvHeads : 1u;
+    args.gdn_val_heads = kQwen4FlashNextGdnValHeads / args.tp_size;
+    args.gdn_key_heads = kQwen4FlashNextGdnKeyHeads / args.tp_size;
+    args.qsa_num_heads = kQwen4FlashNextQHeads / args.tp_size;
     args.qsa_kv_heads = expected_kv_heads;
     args.moe_inter = p.moe_inter;
     for (uint32_t r = 0u; r < 4u; ++r) {

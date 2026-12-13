@@ -68,8 +68,8 @@ TP 0 1 0 1 0 1 0 1
 | `Qwen3.8-27B-Quark-AWQ-MXFP4` | `qwen3_5` | dense / 64 層 | MXFP4 | 対応 | — | 2 / 4 |
 | `Qwen3.8-27B-EXL3-INT8-4bpw` | `qwen3_5` | dense / 64 層 | EXL3 INT8 4bpw | 対応 | — | 2 / 4 |
 | `Qwen3.8-Flash-Next-Quark-MXFP4` | `qwen4_exp` | MoE / 48 層 / 512 expert | MXFP4 | 対応 | 2 / 4 | 2 |
-| `Qwen3.8-Flash-Next-EXL3-INT8-3.05bpw` | `qwen4_exp` | MoE / 48 層 / 512 expert | EXL3 INT8 3.05bpw | 対応 | 2 / 4 | 1 / 4 |
-| `Qwen3.8-Flash-Next-EXL3-INT8-4bpw` | `qwen4_exp` | MoE / 48 層 / 512 expert | EXL3 INT8 4bpw | 未計測 | 2 / 4 | 1 / 4 |
+| `Qwen3.8-Flash-Next-EXL3-INT8-3.05bpw` | `qwen4_exp` | MoE / 48 層 / 512 expert | EXL3 INT8 3.05bpw | 対応 | 2 / 4 | 1 / 2 / 4 |
+| `Qwen3.8-Flash-Next-EXL3-INT8-4bpw` | `qwen4_exp` | MoE / 48 層 / 512 expert | EXL3 INT8 4bpw | 未計測 | 2 / 4 | 1 / 2 / 4 |
 | `Qwen3.8-Flash-Next-DFlash2` | `qwen3` | drafter / 5 層 | — | 未対応 | — | 1 |
 | `Qwen4-35B-A3B-EXL3-INT8-4bpw` | `qwen4_moe` | MoE / 40 層 / 256 expert | EXL3 INT8 4bpw | 未計測 | 2 / 4 | 2 / 4 |
 
@@ -80,9 +80,7 @@ TP 0 1 0 1 0 1 0 1
   および各 routed expert の行列は TP で分割する。EP=1 では全 expert を複製して
   TP で行列を分ける。表の各列は独立した対応状況であり、すべての組み合わせが使えるわけではない。
 - EXL3 INT8 の routed expert は N と K が 128 の倍数でなければならない。
-  `Qwen3.8-Flash-Next`（`moe_intermediate_size = 640 = 5 × 128`）では、TP=2 で均等に分けると各ランクの幅が 320 になり、この条件を満たさない。2 GPU で `3.05bpw` を使う場合は EP=2 とし、バックボーンだけを 2 分割する。
-  また 4 GPU の `TP=4, EP=1`（`--tensor-parallel 4 --expert-parallel 1`）では、EXL3 INT8 の
-  128 要素のブロックを各ランクに 1 個ずつ割り当て、残る 1 個を `expert_id % 4` のランクに配置する（Mod-4 分割）。
+  `Qwen3.8-Flash-Next`（`moe_intermediate_size = 640 = 5 × 128`）では、2 GPU の `TP=2, EP=1`（`--tensor-parallel 2 --expert-parallel 1`）において 5 個の 128 要素ブロックをエキスパート番号の偶奇に応じて `3 ブロック / 2 ブロック` 交互に配置し（Mod-2 分割、全 512 エキスパートで両ランク各 1,280 ブロック均等、再量子化不要）、4 GPU の `TP=4, EP=1`（`--tensor-parallel 4 --expert-parallel 1`）では各ランクに 1 個ずつ割り当てた上で残る 1 個を `expert_id % 4` のランクに配置する（Mod-4 分割）。2 GPU の `EP=2 + Backbone-TP=2`（`--expert-parallel 2 --tensor-parallel 1 --backbone-tp 2`）も引き続き利用できる。
 - Qwen3.8-27B は dense モデルのため、EP は使用しない。
 - MTP は PP と併用できない。モデルごとの条件は [MTP の設定](server.md#mtp-speculative-decoding)を参照。
 
@@ -96,14 +94,15 @@ TP 0 1 0 1 0 1 0 1
 
 ## R9700 2 枚または 4 枚で Flash モデルを実行する
 
-Qwen3.8-Flash-Next EXL3-INT8 4 bpw は、PLE テーブルを含むモデルディレクトリを指定し、
-**4 GPU TP=4 永続 Megakernel**（`--device 0,1,2,3 --tensor-parallel 4 --expert-parallel 1`）または
-**4 GPU EP=4 + Backbone-TP=2**（`--device 0,1,2,3 --tensor-parallel 1 --expert-parallel 4 --backbone-tp 2`）で起動する。
-TP=4 では BF16 または RotG4 KV を使用し、実行条件を満たすと、単一要求のデコード、バッチデコード（2〜16 行）、投機検証（2〜16 行）に永続メガカーネルを使う。`SHELF_FLASHNEXT_MEGAKERNEL=0` で無効にできる。
+Qwen3.8-Flash-Next EXL3-INT8（3.05 bpw / 4 bpw）は、PLE テーブルを含むモデルディレクトリを指定し、
+**4 GPU TP=4 永続 Megakernel**（`--device 0,1,2,3 --tensor-parallel 4 --expert-parallel 1`）、
+**4 GPU EP=4 + Backbone-TP=2**（`--device 0,1,2,3 --tensor-parallel 1 --expert-parallel 4 --backbone-tp 2`）、
+または 2 GPU 構成の **2 GPU TP=2 永続 Megakernel（EXL3 Mod-2）**（`--device 0,1 --tensor-parallel 2 --expert-parallel 1`）もしくは
+**2 GPU EP=2 + Backbone-TP=2**（`--device 0,1 --expert-parallel 2 --tensor-parallel 1 --backbone-tp 2`）で起動する。
+TP=2 および TP=4 では BF16 または RotG4 KV（L2 Host KV オフロード併用を含む）を使用し、実行条件を満たすと永続メガカーネルを使う（TP=4 はデコード 1〜16 行、投機検証 2〜16 行、TP=2 は単一・小バッチデコード 1〜3 行および投機検証 2〜6 行で永続メガカーネル、上限を超える場合は通常の TP 実行に切り替え、条件を満たせば TP Segment Graph を使用）。`SHELF_FLASHNEXT_MEGAKERNEL=0` で無効にできる。
 EP=4 構成では各 GPU が 128 個の routed expert と 1/4 の語彙分割 `lm_head` を受け持ち、
 同一 PCIe スイッチに接続したペア（`0,1` と `2,3`）で backbone を 2 分割するハイブリッド構成に
 `--backbone-tp 2` を指定する（`--backbone-tp 0` は自動、`1` は backbone 複製）。
-2 GPU 構成では `3.05bpw` を `--device 0,1 --expert-parallel 2 --tensor-parallel 1 --backbone-tp 2`（または `--backbone-tp 0`）で実行できる。
 KV 形式は `--kv-cache-dtype bf16`、`fp8` または `rotg4:k4v4` で指定できる（`shelf-server` 最小起動時は既定で `rotg4:k4v4`）。
 EP=4 と `--backbone-tp 2` の組み合わせでは、より近い組み合わせがあるのに遠い PCIe 分岐をまたぐペアを指定すると起動時にエラーになる。
 全方向 P2P が有効な環境では、層間のデバイス側バリアと末尾の `tp_argmax` までを単一の連続

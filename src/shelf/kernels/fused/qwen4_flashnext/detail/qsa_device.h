@@ -1803,10 +1803,11 @@ __device__ __forceinline__ void run_qsa_core_impl(
         raw_sel_cnt < (kQwen4FlashNextIdxTopK + 1u) ? raw_sel_cnt : (kQwen4FlashNextIdxTopK + 1u);
     const uint32_t q_groups = qsa_q_heads / 6u;
     const uint32_t attn_splits = (q_groups == 1u)
-        ? kQwen4FlashNextAttnSplitsTp4 : kQwen4FlashNextAttnSplitsTp1;
+        ? kQwen4FlashNextAttnSplitsTp4
+        : ((q_groups == 2u) ? kQwen4FlashNextAttnSplitsTp2 : kQwen4FlashNextAttnSplitsTp1);
     const uint32_t qg = cta / attn_splits;
     const uint32_t split = cta % attn_splits;
-    const uint32_t kv_head = (q_groups == 1u) ? 0u : (qg >> 1u);
+    const uint32_t kv_head = (qsa_kv_heads <= 1u) ? 0u : (qg >> 1u);
     const float attn_scale = 1.0f / sqrtf(256.0f);
     const uint32_t sb_begin = (split * sel_cnt) / attn_splits;
     const uint32_t sb_end = ((split + 1u) * sel_cnt) / attn_splits;
@@ -2094,19 +2095,21 @@ __device__ __forceinline__ void run_qsa_core(
     uint32_t pos,
     bool qsa_tp4_split) {
     uint8_t* sc = args.scratch;
-    if constexpr (kTpSize == 4u) {
+    if constexpr (kTpSize == 4u || kTpSize == 2u) {
         if (qsa_tp4_split) {
-            if (cta < 33u) {
+            constexpr uint32_t q_nb = (kTpSize == 4u) ? 24u : 48u;
+            constexpr uint32_t q_sp = (kTpSize == 4u) ? 4u : 2u;
+            if (cta < q_nb + 9u) {
                 const float* yprime_split =
                     reinterpret_cast<const float*>(sc + kQwen4FlashNextScratchOffYprime);
                 if (tid < 128u) {
                     float sum = 0.0f;
-                    if (cta < 24u) {
+                    if (cta < q_nb) {
 #pragma unroll
-                        for (uint32_t sp = 0u; sp < 4u; ++sp)
-                            sum += yprime_split[(sp * 24u + cta) * 128u + tid];
+                        for (uint32_t sp = 0u; sp < q_sp; ++sp)
+                            sum += yprime_split[(sp * q_nb + cta) * 128u + tid];
                     } else {
-                        const uint32_t kb = cta - 24u;
+                        const uint32_t kb = cta - q_nb;
                         sum = yprime_split[(96u + kb) * 128u + tid] +
                               yprime_split[(96u + 9u + kb) * 128u + tid];
                     }
@@ -2116,17 +2119,17 @@ __device__ __forceinline__ void run_qsa_core(
                 uint32_t w_i = ld.w_attn0;
                 uint32_t nb = cta;
                 bf16_t* dst = reinterpret_cast<bf16_t*>(sc + kQwen4FlashNextOffQsaQproj);
-                if (cta >= 24u && cta < 26u) {
+                if (cta >= q_nb && cta < q_nb + 2u) {
                     w_i = ld.w_attn1;
-                    nb = cta - 24u;
+                    nb = cta - q_nb;
                     dst = reinterpret_cast<bf16_t*>(sc + kQwen4FlashNextOffQsaKRaw);
-                } else if (cta >= 26u && cta < 28u) {
+                } else if (cta >= q_nb + 2u && cta < q_nb + 4u) {
                     w_i = ld.w_attn2;
-                    nb = cta - 26u;
+                    nb = cta - (q_nb + 2u);
                     dst = reinterpret_cast<bf16_t*>(sc + kQwen4FlashNextOffQsaVRaw);
-                } else if (cta >= 28u) {
+                } else if (cta >= q_nb + 4u) {
                     w_i = ld.w_attn4;
-                    nb = cta - 28u;
+                    nb = cta - (q_nb + 4u);
                     dst = reinterpret_cast<bf16_t*>(sc + kQwen4FlashNextOffQsaIdxQk);
                 }
                 const uint16_t* svh =
@@ -2831,9 +2834,8 @@ __device__ __forceinline__ void run_qsa_core_batch(
     float* const qs_base = reinterpret_cast<float*>(args.scratch + kQwen4FlashNextVerifyOffQScales);
 
     {
-        constexpr bool is_tp4 = (kTpSize == 4u);
-        constexpr uint32_t q_heads = is_tp4 ? 6u : 24u;
-        constexpr uint32_t kv_heads = is_tp4 ? 1u : 2u;
+        constexpr uint32_t q_heads = kQwen4FlashNextQHeads / kTpSize;
+        constexpr uint32_t kv_heads = (kTpSize == 1u) ? 2u : 1u;
         constexpr uint32_t qk_subs = q_heads + kv_heads;
         constexpr uint32_t p1_subs = qk_subs + 4u + (kKvDType == KVCacheDType::BF16 ? 1u : 0u);
         const uint32_t run_count = args.verify_ctrl->run_count;
@@ -3091,12 +3093,12 @@ __device__ __forceinline__ void run_qsa_core_batch(
         : reinterpret_cast<uint32_t*>(args.qsa_scores);
     const bool overlap_ts = (ts_wave0_n > 0u);
     const bool overlap_os = (!overlap_ts && os_wave0_n > 0u);
-    const uint32_t kv_ctas = batch_n * (kTpSize == 4u ? 1u : 2u);
+    constexpr uint32_t kv_heads_wr = (kTpSize == 1u) ? 2u : 1u;
+    const uint32_t kv_ctas = batch_n * kv_heads_wr;
 
     if (cta < kv_ctas) {
-        constexpr bool is_tp4 = (kTpSize == 4u);
-        const uint32_t b = is_tp4 ? cta : (cta >> 1u);
-        const uint32_t kv_head = is_tp4 ? 0u : (cta & 1u);
+        const uint32_t b = (kv_heads_wr == 1u) ? cta : (cta >> 1u);
+        const uint32_t kv_head = (kv_heads_wr == 1u) ? 0u : (cta & 1u);
         const uint32_t m = unpack_qsa_active_m(active_lo, active_hi, b);
         const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
         const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
@@ -3431,8 +3433,7 @@ __device__ __forceinline__ void run_qsa_core_batch(
         }
     }
 
-    constexpr bool is_tp4_attn = (kTpSize == 4u);
-    constexpr uint32_t q_groups_attn = is_tp4_attn ? 1u : 4u;
+    constexpr uint32_t q_groups_attn = (kQwen4FlashNextQHeads / kTpSize) / 6u;
     const uint32_t head_groups = batch_n * q_groups_attn;
     const uint32_t splits = kGrid / head_groups;
     const uint32_t primary_ctas = head_groups * splits;
@@ -3648,9 +3649,9 @@ __device__ __forceinline__ void run_qsa_core_batch(
             }
         }
     } else if (cta < primary_ctas && warp < 6u) {
-        const uint32_t b = is_tp4_attn ? q_sp : (q_sp >> 2u);
-        const uint32_t qg = is_tp4_attn ? 0u : (q_sp & 3u);
-        const uint32_t kv_head = is_tp4_attn ? 0u : (qg >> 1u);
+        const uint32_t b = (kTpSize == 4u) ? q_sp : (kTpSize == 2u ? (q_sp >> 1u) : (q_sp >> 2u));
+        const uint32_t qg = (kTpSize == 4u) ? 0u : (kTpSize == 2u ? (q_sp & 1u) : (q_sp & 3u));
+        const uint32_t kv_head = (kTpSize > 1u) ? 0u : (qg >> 1u);
         const uint32_t m = unpack_qsa_active_m(active_lo, active_hi, b);
         const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
         const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
@@ -3868,16 +3869,15 @@ __device__ __forceinline__ void run_qsa_core_batch(
     grid_barrier(args.ctrl, next_epoch, tid);
 
     {
-        constexpr bool is_tp4 = (kTpSize == 4u);
-        constexpr uint32_t q_heads = is_tp4 ? 6u : 24u;
-        constexpr uint32_t q_chunks = is_tp4 ? 12u : 48u;
+        constexpr uint32_t q_heads = kQwen4FlashNextQHeads / kTpSize;
+        constexpr uint32_t q_chunks = q_heads * 2u;
         const auto& w_out = args.weights[ld.w_attn3];
         const uint32_t warp = tid >> 5u;
         const uint32_t lane = tid & 31u;
         for (uint32_t rt = cta; rt < batch_n * q_heads; rt += kGrid) {
             const uint32_t b = rt / q_heads;
             const uint32_t reduce_qh = rt - b * q_heads;
-            const uint32_t qg = is_tp4 ? 0u : (reduce_qh / 6u);
+            const uint32_t qg = (q_groups_attn == 1u) ? 0u : (reduce_qh / 6u);
             const uint32_t warp_qh = reduce_qh - qg * 6u;
             const uint32_t m = unpack_qsa_active_m(active_lo, active_hi, b);
             const uint32_t first_cta = (b * q_groups_attn + qg) * splits;

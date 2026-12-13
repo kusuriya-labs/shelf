@@ -395,6 +395,24 @@ void test_tp4_moe_workspace_alias() {
     m.expert_row_stride = 32;
     m.expert_output = workspace.data();
     check(!shelf::runtime::tp4_twoshot_target_eligible(target, SIZE_MAX), "expert aliases output");
+    alignas(16) std::array<uint16_t, 65 * 32> local{}, residual{}, output{}, experts{};
+    std::array<float, 65> selected{};
+    std::array<int32_t, 65> row_map{};
+    target.rows = 65u;
+    target.ptr = local.data();
+    target.fusion = rt::TpCombineFusion::ResidualAdd;
+    target.residual = residual.data();
+    target.fusion_output = output.data();
+    target.residual_row_stride = target.output_row_stride = 32u;
+    m.sel_weight = selected.data();
+    m.slot_row_of = row_map.data();
+    m.expert_output = experts.data();
+    check(rt::tp2_pair_moe_target_eligible(target, SIZE_MAX), "TP2 separate local workspace");
+    m.expert_output = local.data();
+    check(!rt::tp2_pair_moe_target_eligible(target, SIZE_MAX), "TP2 expert aliases local workspace");
+    m.expert_output = experts.data();
+    m.sel_weight = reinterpret_cast<const float*>(local.data());
+    check(!rt::tp2_pair_moe_target_eligible(target, SIZE_MAX), "TP2 weights alias local workspace");
 }
 
 void test_tp4_kv_replication_mod4_and_schedule() {
@@ -814,6 +832,141 @@ void test_shared_expert_sharding_and_ep2_fusion() {
     }
 }
 
+void test_tp2_exl3_mod2_and_schedule() {
+    namespace exl3 = shelf::quantization::exl3;
+    check(exl3::exl3_mod4_needed(640u, 2u), "640 intermediate requires Mod-2 under TP2");
+    check(!exl3::exl3_mod4_needed(512u, 2u), "512 intermediate is even under TP2");
+    check(exl3::exl3_mod4_max_local_width(640u, 2u) == 384u, "640 Mod-2 max local width is 384");
+
+    std::array<std::uint32_t, 2> packed_col{};
+    std::array<std::uint32_t, 2> packed_row{};
+    for (std::uint32_t r = 0u; r < 2u; ++r) {
+        packed_col[r] = exl3::exl3_mod4_pack_for_width(exl3::kExl3Mod4AxisColN, r, 640u, 2u);
+        packed_row[r] = exl3::exl3_mod4_pack_for_width(exl3::kExl3Mod4AxisRowK, r, 640u, 2u);
+        check(exl3::exl3_mod4_ranks(packed_col[r]) == 2u, "Mod-2 packed header stores 2 ranks");
+        check(exl3::exl3_mod4_ranks(packed_row[r]) == 2u, "Mod-2 row packed header stores 2 ranks");
+        check(exl3::exl3_mod4_total_blocks(512u, packed_col[r]) == 1280u,
+              "512 experts with 5 blocks each pack into 1280 blocks per rank under TP2");
+        check(exl3::exl3_mod4_total_blocks(512u, packed_row[r]) == 1280u,
+              "512 experts row-axis pack into 1280 blocks per rank under TP2");
+    }
+    bool coverage_ok = true;
+    bool offset_ok = true;
+    for (std::uint32_t e = 0u; e < 512u; ++e) {
+        std::uint32_t mask = 0u;
+        for (std::uint32_t r = 0u; r < 2u; ++r) {
+            const std::uint32_t cnt = exl3::exl3_mod4_expert_blocks(e, packed_col[r]);
+            const std::uint32_t off = exl3::exl3_mod4_global_block_offset(e, packed_col[r]);
+            const bool owner = (e & 1u) == r;
+            if (cnt != (owner ? 3u : 2u) || off != (owner ? 0u : 3u) ||
+                exl3::exl3_mod4_expert_blocks(e, packed_row[r]) != cnt ||
+                exl3::exl3_mod4_global_block_offset(e, packed_row[r]) != off ||
+                exl3::exl3_mod4_block_offset(e, packed_row[r]) !=
+                    (e / 2u) * 5u + (e & 1u) * (r == 0u ? 3u : 2u)) coverage_ok = false;
+            for (std::uint32_t b = 0u; b < cnt; ++b) {
+                const std::uint32_t bit = 1u << (off + b);
+                if ((mask & bit) != 0u) coverage_ok = false;
+                mask |= bit;
+            }
+            if (e + 1u < 512u) {
+                const std::uint32_t cur_p = exl3::exl3_mod4_block_offset(e, packed_col[r]);
+                const std::uint32_t nxt_p = exl3::exl3_mod4_block_offset(e + 1u, packed_col[r]);
+                if (cur_p + cnt != nxt_p) offset_ok = false;
+            }
+        }
+        if (mask != 0x1Fu) coverage_ok = false;
+    }
+    check(coverage_ok, "Mod-2 global blocks partition 0..4 disjointly for all 512 experts");
+    check(offset_ok, "Mod-2 packed block offsets are strictly contiguous across experts");
+
+    auto small = make_flashnext_like_config();
+    small.num_attention_heads = 4u;
+    small.num_key_value_heads = 2u;
+    small.linear_num_key_heads = 4u;
+    small.linear_num_value_heads = 4u;
+    small.ffn.num_experts = 8u;
+    small.ffn.moe_intermediate_size = 640u;
+    small.ffn.shared_expert_intermediate_size = 640u;
+
+    for (std::uint32_t rank = 0u; rank < 2u; ++rank) {
+        auto w = make_rank_weights(small, 2u, 1u, 0u, 2u, rank);
+        const std::uint32_t max_w = exl3::exl3_mod4_max_local_width(640u, 2u);
+        const std::uint32_t h = static_cast<std::uint32_t>(small.hidden_size);
+        for (std::size_t li = 0u; li < small.num_hidden_layers; ++li) {
+            std::uint64_t sh_off = 0u;
+            std::uint64_t sh_ext = 0u;
+            shelf::qwen4::qwen4_shared_expert_slice(640u, 2u, rank, li, sh_off, sh_ext);
+            const std::uint32_t sh_w = static_cast<std::uint32_t>(sh_ext);
+            shelf::weights::TensorPartitionDesc sp{};
+            sp.axis = 0;
+            sp.index = rank;
+            sp.count = 2u;
+            sp.global_shape = {640, static_cast<std::int64_t>(h)};
+            sp.ranges = {{sh_off, sh_ext}};
+            w.ffn[li].shared_gate_proj = mat(sh_w, h);
+            w.ffn[li].shared_gate_proj.partition = sp;
+            w.ffn[li].shared_up_proj = mat(sh_w, h);
+            w.ffn[li].shared_up_proj.partition = sp;
+            w.ffn[li].shared_down_proj = mat(h, sh_w);
+            w.ffn[li].gate_experts = ex_mat(max_w, h, 8u);
+            w.ffn[li].gate_experts.exl3_mod4_packed =
+                exl3::exl3_mod4_pack_for_width(exl3::kExl3Mod4AxisColN, rank, 640u, 2u);
+            w.ffn[li].up_experts = ex_mat(max_w, h, 8u);
+            w.ffn[li].up_experts.exl3_mod4_packed =
+                exl3::exl3_mod4_pack_for_width(exl3::kExl3Mod4AxisColN, rank, 640u, 2u);
+            w.ffn[li].down_experts = ex_mat(h, max_w, 8u);
+            w.ffn[li].down_experts.exl3_mod4_packed =
+                exl3::exl3_mod4_pack_for_width(exl3::kExl3Mod4AxisRowK, rank, 640u, 2u);
+            w.ffn[li].gate_experts_host = host_empty(max_w, h);
+            w.ffn[li].up_experts_host = host_empty(max_w, h);
+            w.ffn[li].down_experts_host = host_empty(h, max_w);
+        }
+        shelf::qwen4::Qwen4LowerOptions opts;
+        opts.max_context_tokens = 64u;
+        opts.tp_size = 2u;
+        opts.tp_rank = rank;
+        opts.ep_size = 1u;
+        opts.ep_rank = 0u;
+        opts.ep_enabled = false;
+        opts.expert_tp_size = 2u;
+        opts.expert_tp_rank = rank;
+        opts.lm_head_tp_size = 2u;
+        opts.lm_head_tp_rank = rank;
+        auto lowered = shelf::qwen4::lower_qwen4_to_primitives(small, w, opts);
+        check(lowered.ok(), "TP2 EXL3 Mod-2 lowering succeeds");
+        if (!lowered.ok()) continue;
+        const auto& g = lowered.value().graph;
+        check(rt::validate_primitive_graph(g).ok(), "TP2 EXL3 Mod-2 graph validates");
+        rt::WeightTableView wview{lowered.value().weights.data(), lowered.value().weights.size()};
+        rt::ProgramBuildOptions bopts{};
+        bopts.max_output_rows = 4u;
+        auto prog = rt::build_program(g, wview, rt::RowBucket::R16, rt::ExecutionClass::DECODE, bopts);
+        check(prog.ok(), "TP2 EXL3 Mod-2 decode program compiles");
+        if (!prog.ok()) continue;
+        auto sched = rt::build_tp_execution_schedule(g, prog.value(), 2u, 1u, false);
+        check(sched.ok(), "TP2 EXL3 Mod-2 TP schedule builds");
+        const auto mx = [](uint32_t rows, uint32_t cols) {
+            auto v = mat(rows, cols);
+            v.encoding = shelf::weights::MatrixEncoding::Mxfp4;
+            v.quant_spec = shelf::quantization::QuantSpecId::MXFP4_E8M0_G32_V1;
+            v.compute_spec = shelf::quantization::ComputeSpecId::MXFP4_W4A8_F32_BF16;
+            v.experts = 8u;
+            return v;
+        };
+        for (auto& ffn : w.ffn) {
+            ffn.gate_experts = mx(320u, h);
+            ffn.up_experts = mx(320u, h);
+            ffn.down_experts = mx(h, 320u);
+            ffn.gate_experts_host = host_empty(320u, h);
+            ffn.up_experts_host = host_empty(320u, h);
+            ffn.down_experts_host = host_empty(h, 320u);
+        }
+        auto even = shelf::qwen4::lower_qwen4_to_primitives(small, w, opts);
+        check(even.ok() && rt::validate_primitive_graph(even.value().graph).ok(),
+              "TP2 MXFP4 retains even 320-wide expert split");
+    }
+}
+
 }
 
 int main() {
@@ -825,6 +978,7 @@ int main() {
     test_graph_key_distinguishes_flags_and_generations();
     test_tp4_moe_workspace_alias();
     test_tp4_kv_replication_mod4_and_schedule();
+    test_tp2_exl3_mod2_and_schedule();
     std::printf("%s (%d passed, %d failed)\n", g_failed == 0 ? "PASS" : "FAIL",
                 g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

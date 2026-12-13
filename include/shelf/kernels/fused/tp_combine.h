@@ -298,6 +298,20 @@ struct Tp2IntraArArgs {
     void* out = nullptr;
     const void* norm_weight = nullptr;
     void* norm_out = nullptr;
+    bool has_moe_combine = false;
+    bool moe_include_experts = false;
+    bool moe_gate_sigmoid = false;
+    bool moe_gate_bf16 = false;
+    uint32_t moe_expert_rows = 0u;
+    uint32_t moe_top_k = 0u;
+    uint32_t moe_expert_row_stride = 0u;
+    uint32_t moe_shared_row_stride = 0u;
+    uint32_t moe_shared_gate_row_stride = 0u;
+    const void* moe_expert_output = nullptr;
+    const float* moe_sel_weight = nullptr;
+    const int32_t* moe_slot_row_of = nullptr;
+    const void* moe_shared_output = nullptr;
+    const void* moe_shared_gate_weight = nullptr;
 };
 
 hipError_t launch_tp4_twoshot_ti8_ar_bf16(const Tp4TwoShotTi8Args& args, hipStream_t stream);

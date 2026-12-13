@@ -1347,6 +1347,9 @@ static Result<bool> try_bind_tp_moe_combine(
 
     if (use_oneshot) {
         if (!::shelf::runtime::tp4_oneshot_target_eligible(fused)) return false;
+    } else if (ctx.tp_size == 2u) {
+        if (!::shelf::runtime::tp2_pair_moe_target_eligible(
+                fused, active_barrier->graph_inbox_capacity())) return false;
     } else if (!::shelf::runtime::tp4_twoshot_target_eligible(
                    fused, active_barrier->graph_inbox_capacity())) {
         return false;

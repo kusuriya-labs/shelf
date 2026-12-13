@@ -197,7 +197,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
             __FILE__, __LINE__);
     }
     const std::uint32_t local_intermediate = mod4_experts
-        ? shelf::quantization::exl3::exl3_mod4_max_local_width(intermediate)
+        ? shelf::quantization::exl3::exl3_mod4_max_local_width(intermediate, expert_tp_size)
         : (intermediate / expert_tp_size);
     auto divide_heads = [&](std::size_t heads, const char* what) -> Result<std::uint32_t> {
         if (heads == 0u || (heads % tp_size) != 0u) {
@@ -937,7 +937,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
             __FILE__, __LINE__);
     }
     const std::uint32_t local_intermediate = mod4_experts
-        ? shelf::quantization::exl3::exl3_mod4_max_local_width(intermediate)
+        ? shelf::quantization::exl3::exl3_mod4_max_local_width(intermediate, expert_tp_size)
         : (intermediate / expert_tp_size);
     if (local_experts == 0u ||
         expert_begin + local_experts > global_experts) {

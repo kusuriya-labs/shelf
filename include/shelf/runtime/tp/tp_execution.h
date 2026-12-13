@@ -108,6 +108,7 @@ bool tp_bf16_views_disjoint(const void* a, uint64_t a_rows, uint64_t a_stride,
                             const void* b, uint64_t b_rows, uint64_t b_stride) noexcept;
 bool tp_norm_outputs_disjoint(const TpSumTarget& target) noexcept;
 bool tp4_oneshot_target_eligible(const TpSumTarget& target) noexcept;
+bool tp2_pair_moe_target_eligible(const TpSumTarget& target, std::size_t capacity) noexcept;
 bool tp4_twoshot_target_eligible(const TpSumTarget& target, std::size_t capacity) noexcept;
 
 struct TpFineGrainedP2PView {
