@@ -272,22 +272,26 @@ __global__ void dflash2_candidate_selector_requests_kernel(
     const DFlash2RequestDescriptor* requests,
     float* output_scores,
     uint32_t first_draft_row,
+    uint32_t compact_draft_rows,
     uint32_t rank,
     uint32_t top_k,
     uint32_t vocab_size,
     uint32_t* error_word) {
     __shared__ float partial[kSelectorThreads];
     const DFlash2RequestDescriptor& request = requests[blockIdx.x];
+    const uint32_t row_base = compact_draft_rows != 0u
+        ? (request.row_begin - blockIdx.x)
+        : (request.row_begin + first_draft_row);
     candidate_selector_body(
-        hidden_proj + static_cast<std::size_t>(request.row_begin + first_draft_row) * rank,
-        topk_ids + static_cast<std::size_t>(request.row_begin + first_draft_row) * top_k,
-        topk_logits + static_cast<std::size_t>(request.row_begin + first_draft_row) * top_k,
+        hidden_proj + static_cast<std::size_t>(row_base) * rank,
+        topk_ids + static_cast<std::size_t>(row_base) * top_k,
+        topk_logits + static_cast<std::size_t>(row_base) * top_k,
         predecessor_codebook, predecessor_codes, predecessor_scales,
         successor_codebook, successor_codes, successor_scales,
         request.anchor_token, nullptr,
         request.output_drafts,
         output_scores != nullptr
-            ? output_scores + static_cast<std::size_t>(request.row_begin + first_draft_row) * top_k
+            ? output_scores + static_cast<std::size_t>(row_base) * top_k
             : nullptr,
         request.num_drafts, rank, top_k, vocab_size, error_word, partial);
 }
@@ -375,8 +379,8 @@ hipError_t launch_dflash2_candidate_selector(
             args.predecessor_codes, args.predecessor_scales,
             reinterpret_cast<const bf16*>(args.successor_codebook),
             args.successor_codes, args.successor_scales, args.requests,
-            args.output_scores, args.first_draft_row, args.rank, args.top_k,
-            args.vocab_size, args.error_word);
+            args.output_scores, args.first_draft_row, args.compact_draft_rows ? 1u : 0u,
+            args.rank, args.top_k, args.vocab_size, args.error_word);
         return hipGetLastError();
     }
     if (args.output_tokens == nullptr) {

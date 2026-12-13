@@ -98,10 +98,12 @@ bool parse_spec_budget_policy(std::string_view raw, SpecBudgetPolicy& out) noexc
 
 bool spec_auto_ar_fallback_triggered(
     uint32_t active_sessions,
-    uint32_t effective_budget) noexcept {
+    uint32_t effective_budget,
+    SpecEngineKind engine) noexcept {
     if (active_sessions == 0u || effective_budget == 0u) return false;
+    const uint64_t min_rows = engine == SpecEngineKind::DFlash2 ? 3ull : 2ull;
     return static_cast<uint64_t>(effective_budget) <
-           2ull * static_cast<uint64_t>(active_sessions);
+           min_rows * static_cast<uint64_t>(active_sessions);
 }
 
 uint32_t default_mtp_auto_verify_budget(
@@ -110,8 +112,10 @@ uint32_t default_mtp_auto_verify_budget(
     uint32_t ep_size,
     uint32_t pp_size,
     bool serial_verify) noexcept {
-    if (serial_verify || pp_size != 1u || tp_size != 1u) return 0u;
-    if (ep_size != 1u && ep_size != 2u) return 0u;
+    if (serial_verify || pp_size != 1u) return 0u;
+    const bool valid_tp = tp_size == 1u || tp_size == 2u || tp_size == 4u;
+    const bool valid_ep = ep_size == 1u || ep_size == 2u || ep_size == 4u;
+    if (!valid_tp || !valid_ep || tp_size * ep_size > 4u) return 0u;
     return model_verify_row_budget >= 64u ? model_verify_row_budget : 0u;
 }
 
@@ -119,7 +123,7 @@ uint32_t default_dflash2_auto_verify_budget(
     uint32_t hw_verify_row_budget,
     uint32_t max_batch_rows) noexcept {
     if (hw_verify_row_budget == 0u || max_batch_rows == 0u) return 0u;
-    return std::min({hw_verify_row_budget, max_batch_rows, 32u});
+    return std::min({hw_verify_row_budget, max_batch_rows, 16u});
 }
 
 uint32_t default_dfly2_auto_verify_budget(uint32_t hw_cap) noexcept {
@@ -211,7 +215,7 @@ SpecBudgetPlan allocate_spec_draft_budget(
     plan.effective_budget = budget;
     if (budget <= active_count || eligible_count == 0u ||
         (config.auto_ar_fallback &&
-         spec_auto_ar_fallback_triggered(active_count, budget))) {
+         spec_auto_ar_fallback_triggered(active_count, budget, config.engine))) {
         plan.resolved_policy = resolve_spec_budget_policy(
             config.policy, config.engine, eligible_count, 0u, max_min_useful);
         plan.total_rows = active_count;

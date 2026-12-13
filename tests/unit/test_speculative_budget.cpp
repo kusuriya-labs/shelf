@@ -79,30 +79,47 @@ static void test_engine_auto_defaults_and_ar_guard() {
           "1x Qwen4 MTP auto budget is 64");
     check(rt::default_mtp_auto_verify_budget(64u, 1u, 2u, 1u, false) == 64u,
           "2x Qwen4 EP=2 MTP auto budget is 64");
-    check(rt::default_mtp_auto_verify_budget(64u, 2u, 1u, 1u, false) == 0u,
-          "2x TP=2 MTP keeps adaptive fallback by default");
-    check(rt::default_mtp_auto_verify_budget(64u, 1u, 4u, 1u, false) == 0u,
-          "4x EP=4 MTP keeps adaptive fallback by default");
+    check(rt::default_mtp_auto_verify_budget(64u, 2u, 1u, 1u, false) == 64u,
+          "2x Qwen4 TP=2 MTP auto budget is 64");
+    check(rt::default_mtp_auto_verify_budget(64u, 1u, 4u, 1u, false) == 64u,
+          "4x Flash-Next EP=4 MTP auto budget is 64");
+    check(rt::default_mtp_auto_verify_budget(64u, 4u, 1u, 1u, false) == 64u,
+          "4x Flash-Next TP=4 MTP auto budget is 64");
+    check(rt::default_mtp_auto_verify_budget(64u, 2u, 2u, 1u, false) == 64u,
+          "4x TP=2 EP=2 MTP auto budget is 64");
+    check(rt::default_mtp_auto_verify_budget(64u, 4u, 2u, 1u, false) == 0u,
+          "world>4 MTP auto budget is 0");
     check(rt::default_mtp_auto_verify_budget(0u, 1u, 4u, 1u, false) == 0u,
-          "4x non-megakernel MTP auto budget is 0");
+          "4x non-budget model MTP auto budget is 0");
     check(rt::default_mtp_auto_verify_budget(64u, 1u, 1u, 2u, false) == 0u,
           "PP>1 MTP auto budget is 0");
     check(rt::default_mtp_auto_verify_budget(64u, 1u, 1u, 1u, true) == 0u,
           "serial verify MTP auto budget is 0");
-    check(rt::default_dflash2_auto_verify_budget(64u, 2048u) == 32u,
-          "1x Qwen4 DFlash2 auto budget caps at 32");
-    check(rt::default_dflash2_auto_verify_budget(64u, 24u) == 24u,
+    check(rt::default_dflash2_auto_verify_budget(64u, 2048u) == 16u,
+          "Qwen4 DFlash2 auto budget caps at 16 (1-tile WMMA regime)");
+    check(rt::default_dflash2_auto_verify_budget(64u, 12u) == 12u,
           "DFlash2 auto budget respects max_batch_rows");
     check(rt::default_dflash2_auto_verify_budget(0u, 2048u) == 0u,
           "non-megakernel DFlash2 auto budget is 0");
     check(rt::default_dfly2_auto_verify_budget(192u) == 192u,
           "4x Hy4 DFly2 default budget stays unlimited at hw_cap");
 
-    check(!rt::spec_auto_ar_fallback_triggered(32u, 64u), "MTP B=64 c=32 stays speculative");
-    check(rt::spec_auto_ar_fallback_triggered(33u, 64u), "MTP B=64 c=33 falls back to AR");
-    check(rt::spec_auto_ar_fallback_triggered(48u, 64u), "MTP B=64 c=48 falls back to AR");
-    check(!rt::spec_auto_ar_fallback_triggered(16u, 32u), "DFlash2 B=32 c=16 stays speculative");
-    check(rt::spec_auto_ar_fallback_triggered(17u, 32u), "DFlash2 B=32 c=17 falls back to AR");
+    check(!rt::spec_auto_ar_fallback_triggered(32u, 64u, rt::SpecEngineKind::Mtp),
+          "MTP B=64 c=32 stays speculative");
+    check(rt::spec_auto_ar_fallback_triggered(33u, 64u, rt::SpecEngineKind::Mtp),
+          "MTP B=64 c=33 falls back to AR");
+    check(rt::spec_auto_ar_fallback_triggered(48u, 64u, rt::SpecEngineKind::Mtp),
+          "MTP B=64 c=48 falls back to AR");
+    check(!rt::spec_auto_ar_fallback_triggered(4u, 16u, rt::SpecEngineKind::DFlash2),
+          "DFlash2 B=16 c=4 stays speculative (K=3)");
+    check(!rt::spec_auto_ar_fallback_triggered(5u, 16u, rt::SpecEngineKind::DFlash2),
+          "DFlash2 B=16 c=5 stays speculative (K=2)");
+    check(rt::spec_auto_ar_fallback_triggered(6u, 16u, rt::SpecEngineKind::DFlash2),
+          "DFlash2 B=16 c=6 falls back to AR");
+    check(rt::spec_auto_ar_fallback_triggered(8u, 16u, rt::SpecEngineKind::DFlash2),
+          "DFlash2 B=16 c=8 falls back to AR");
+    check(rt::spec_auto_ar_fallback_triggered(16u, 16u, rt::SpecEngineKind::DFlash2),
+          "DFlash2 B=16 c=16 falls back to AR");
 
     std::vector<rt::SpecBudgetSession> sessions(48u);
     for (uint32_t i = 0u; i < 48u; ++i) {

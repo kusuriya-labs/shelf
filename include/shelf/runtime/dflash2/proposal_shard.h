@@ -4,6 +4,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/core/memory/tensor.h>
 #include <shelf/core/status.h>
+#include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/weights/matrix_weight.h>
 #include <hip/hip_runtime.h>
 
@@ -31,24 +32,30 @@ struct ProposalShardBuffers {
     gpu::Tensor exl3_codes;
     gpu::Tensor exl3_scales;
     gpu::Tensor exl3_accum;
+    gpu::Tensor head_screen_codes;
+    gpu::Tensor head_screen_scales;
+    shelf::kernel::HeadScreenMode head_screen_mode = shelf::kernel::HeadScreenMode::Off;
+    uint32_t head_screen_hot = 0u;
 };
 
-// The buffers are sized from the head that will use them: EXL3 mul24 needs an
-// activation workspace and a pre-rotation accumulation plane on top of the logits.
+bool proposal_shard_coarse_head_eligible(
+    const shelf::weights::MatrixWeight& head) noexcept;
+
 Result<ProposalShardBuffers> create_proposal_shard_buffers(
     gpu::GpuArena& arena,
     const shelf::weights::MatrixWeight& head,
     uint32_t max_rows,
     uint32_t local_vocab,
-    uint32_t top_k);
+    uint32_t top_k,
+    bool enable_coarse_head = false,
+    hipStream_t init_stream = nullptr);
 
-// Arena bytes one rank's shard buffers take, without allocating them. The TP
-// proposal reserves this before the KV pool claims the arena remainder.
 std::size_t proposal_shard_bytes(
     const shelf::weights::MatrixWeight& head,
     uint32_t max_rows,
     uint32_t local_vocab,
-    uint32_t top_k) noexcept;
+    uint32_t top_k,
+    bool enable_coarse_head = false) noexcept;
 
 // Arena bytes a peer rank's hidden staging buffer takes.
 std::size_t proposal_peer_bytes(
@@ -70,7 +77,9 @@ Status proposal_shard_compute(
     uint32_t hidden_stride,
     uint32_t rows,
     uint32_t vocab_offset,
-    hipStream_t stream);
+    hipStream_t stream,
+    bool compute_normalizers = true,
+    bool allow_head_screen = false);
 
 // Merges per-rank candidate lists. Rank q's list for row r starts at
 // q * rank_stride + r * k.

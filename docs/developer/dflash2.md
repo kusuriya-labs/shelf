@@ -181,10 +181,12 @@ external tap と internal layer output の bit 一致を確認する。tap の�
 3. `launch_dflash2_rmsnorm_direct_bf16`: `hidden_norm.weight` で
    `target_feature [rows, 5120]`。
 
-TP=1、sliding window が 256 以上、block size が 8 または 16 の場合、単発 CLI と stdio serving は
+`tp >= 1`、sliding window が 256 以上、block size が 8 または 16 の場合、単発 CLI と stdio serving は
 prefill の feature projection と context append を最大 256 行ずつ実行する。それ以外の構成と `SHELF_DFLASH2_PREFILL_ROWS=8` では従来の容量を使う。block size が 16 の場合は `16` でも同じ容量を選べる。
 バッチ用 executor が複数 request 分を持つ場合、従来の容量は block size より大きい。
 単発 CLI は server と同様に、入力の最後の token を含むページの手前で target prefill を区切る。
+Prefix Cache 未使用かつプロンプト長が `sliding_window` を超える場合、末尾 `sliding_window` トークンより手前のリング上書き区間は feature projection と context append を省略し位置のみ進める。
+バッチ verify / commit では `dflash2_append_target_taps_multi` により複数スロットの target tap 投影・KV リング追記を一括実行する。また chain モードの語彙分割 proposal（TP >= 2）では、`normalizer` 集計を省略し、各シャードで EXL3 coarse head screen（`SHELF_DFLASH2_COARSE_HEAD` 既定 ON）および 32 分割階層 Top-K（`top_k == 16`）を実行する。全スロットが `num_drafts == 0` となるラウンドは `pure_decode_mode`（`ExecutionClass::DECODE`、`sampled_ids_only = true`）で通常デコードと同じ経路を実行し、自動 AR フォールバック中はリング追記を省略して並列度低下時に 1 ステップで自動リシード復帰する。
 FC の 8 行経路は `ExactRowsDot2`、256 行経路は `WmmaWide` を選ぶため、K/V は
 bit 一致せず 2 ULP を超える差も生じる。原因と測定条件は
 [行数による K/V 差の調査](../research/20261109/dflash2_prefill_rows_kv_diff.md)を参照。

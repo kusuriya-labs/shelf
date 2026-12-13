@@ -86,7 +86,7 @@ bool dflash2_prefill_rows(const ::shelf::runtime::DFlash2Config& config, uint32_
         (config.block_size != 16u || std::strcmp(value, "16") != 0) &&
         std::strcmp(value, "256") != 0) return false;
     const bool enabled = value == nullptr || std::strcmp(value, "256") == 0;
-    rows = enabled && tp == 1u && (config.block_size == 8u || config.block_size == 16u) &&
+    rows = enabled && tp >= 1u && (config.block_size == 8u || config.block_size == 16u) &&
                    config.sliding_window >= 256u ? 256u : 0u;
     return true;
 }

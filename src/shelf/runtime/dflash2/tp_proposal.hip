@@ -162,7 +162,7 @@ Result<DFlash2TpProposal> DFlash2TpProposal::create(const DFlash2TpProposalConfi
         if (!scope.ok()) return scope.status();
         auto buffers = create_proposal_shard_buffers(
             rank.arena(), *out.config_.heads[r], config.max_rows, config.local_vocab,
-            config.top_k);
+            config.top_k, config.enable_coarse_head, rank.stream());
         if (!buffers.ok()) return buffers.status();
         out.shards_[r] = buffers.release();
         if (r == 0u) {
@@ -279,8 +279,7 @@ Status DFlash2TpProposal::distribute(
     if (!initialized_) {
         return Status::invalid_state("tp proposal is not initialized", __FILE__, __LINE__);
     }
-    if (hidden == nullptr || topk_ids == nullptr || topk_logits == nullptr ||
-        normalizers == nullptr) {
+    if (hidden == nullptr || topk_ids == nullptr || topk_logits == nullptr) {
         return Status::invalid_argument("tp proposal buffers are null", __FILE__, __LINE__);
     }
     if (rows == 0u) return Status::make_ok();
@@ -289,6 +288,8 @@ Status DFlash2TpProposal::distribute(
                                         __LINE__);
     }
 
+    const bool want_normalizers = normalizers != nullptr;
+    const bool allow_head_screen = config_.enable_coarse_head && !want_normalizers;
     const std::size_t rank_count = devices_.size();
     const std::size_t hidden_bytes =
         static_cast<std::size_t>(rows) * hidden_stride * sizeof(bf16_t);
@@ -308,30 +309,6 @@ Status DFlash2TpProposal::distribute(
                                          __FILE__, __LINE__);
             }
         }
-        Status st = proposal_shard_compute(*config_.heads[0], shards_[0], hidden,
-                                           hidden_stride, rows, config_.vocab_offsets[0],
-                                           stream);
-        if (!st.ok()) return st;
-        hipError_t err = hipMemcpyAsync(ranked_ids_.data<int32_t>(),
-                                        shards_[0].topk_ids.data<int32_t>(),
-                                        candidate_bytes, hipMemcpyDeviceToDevice, stream);
-        if (err != hipSuccess) {
-            return Status::hip_error("tp proposal leader id copy", hipGetErrorString(err),
-                                     __FILE__, __LINE__);
-        }
-        err = hipMemcpyAsync(ranked_logits_.data<float>(),
-                             shards_[0].topk_logits.data<float>(), candidate_bytes,
-                             hipMemcpyDeviceToDevice, stream);
-        if (err != hipSuccess) {
-            return Status::hip_error("tp proposal leader logit copy", hipGetErrorString(err),
-                                     __FILE__, __LINE__);
-        }
-        err = hipMemcpyAsync(ranked_stats_.data<float>(), shards_[0].stats.data<float>(),
-                             stat_bytes, hipMemcpyDeviceToDevice, stream);
-        if (err != hipSuccess) {
-            return Status::hip_error("tp proposal leader stat copy", hipGetErrorString(err),
-                                     __FILE__, __LINE__);
-        }
     }
 
     for (std::size_t r = 1; r < rank_count; ++r) {
@@ -345,7 +322,8 @@ Status DFlash2TpProposal::distribute(
         }
         Status st = proposal_shard_compute(*config_.heads[r], shards_[r],
                                            peer_hidden_[r].data<bf16_t>(), hidden_stride,
-                                           rows, config_.vocab_offsets[r], peer_stream);
+                                           rows, config_.vocab_offsets[r], peer_stream,
+                                           want_normalizers, allow_head_screen);
         if (!st.ok()) return st;
         st = launch_copy(ranked_ids_.data<int32_t>() + r * ranked_stride_,
                     shards_[r].topk_ids.data<int32_t>(), candidate_bytes, peer_stream);
@@ -353,9 +331,11 @@ Status DFlash2TpProposal::distribute(
         st = launch_copy(ranked_logits_.data<float>() + r * ranked_stride_,
                     shards_[r].topk_logits.data<float>(), candidate_bytes, peer_stream);
         if (!st.ok()) return st;
-        st = launch_copy(ranked_stats_.data<float>() + r * stats_stride_,
-                    shards_[r].stats.data<float>(), stat_bytes, peer_stream);
-        if (!st.ok()) return st;
+        if (want_normalizers) {
+            st = launch_copy(ranked_stats_.data<float>() + r * stats_stride_,
+                        shards_[r].stats.data<float>(), stat_bytes, peer_stream);
+            if (!st.ok()) return st;
+        }
         err = hipEventRecord(peer_done_[r], peer_stream);
         if (err != hipSuccess) {
             return Status::hip_error("tp proposal peer event", hipGetErrorString(err),
@@ -365,18 +345,45 @@ Status DFlash2TpProposal::distribute(
 
     auto scope = gpu::ScopedDevice::create(devices_[0]);
     if (!scope.ok()) return scope.status();
-    for (std::size_t r = 1; r < rank_count; ++r) {
-        const hipError_t err = hipStreamWaitEvent(stream, peer_done_[r], 0);
+    Status st = proposal_shard_compute(*config_.heads[0], shards_[0], hidden,
+                                       hidden_stride, rows, config_.vocab_offsets[0],
+                                       stream, want_normalizers, allow_head_screen);
+    if (!st.ok()) return st;
+    hipError_t err = hipMemcpyAsync(ranked_ids_.data<int32_t>(),
+                                    shards_[0].topk_ids.data<int32_t>(),
+                                    candidate_bytes, hipMemcpyDeviceToDevice, stream);
+    if (err != hipSuccess) {
+        return Status::hip_error("tp proposal leader id copy", hipGetErrorString(err),
+                                 __FILE__, __LINE__);
+    }
+    err = hipMemcpyAsync(ranked_logits_.data<float>(),
+                         shards_[0].topk_logits.data<float>(), candidate_bytes,
+                         hipMemcpyDeviceToDevice, stream);
+    if (err != hipSuccess) {
+        return Status::hip_error("tp proposal leader logit copy", hipGetErrorString(err),
+                                 __FILE__, __LINE__);
+    }
+    if (want_normalizers) {
+        err = hipMemcpyAsync(ranked_stats_.data<float>(), shards_[0].stats.data<float>(),
+                             stat_bytes, hipMemcpyDeviceToDevice, stream);
         if (err != hipSuccess) {
-            return Status::hip_error("tp proposal peer wait", hipGetErrorString(err),
+            return Status::hip_error("tp proposal leader stat copy", hipGetErrorString(err),
                                      __FILE__, __LINE__);
         }
     }
-    Status st = proposal_merge_candidates(
+    for (std::size_t r = 1; r < rank_count; ++r) {
+        const hipError_t werr = hipStreamWaitEvent(stream, peer_done_[r], 0);
+        if (werr != hipSuccess) {
+            return Status::hip_error("tp proposal peer wait", hipGetErrorString(werr),
+                                     __FILE__, __LINE__);
+        }
+    }
+    st = proposal_merge_candidates(
         ranked_ids_.data<int32_t>(), ranked_logits_.data<float>(),
         static_cast<uint32_t>(rank_count), ranked_stride_, rows, config_.top_k,
         topk_ids, topk_logits, stream);
     if (!st.ok()) return st;
+    if (!want_normalizers) return Status::make_ok();
     return proposal_combine_denominators(
         ranked_stats_.data<float>(), static_cast<uint32_t>(rank_count), stats_stride_,
         rows, normalizers, stream);

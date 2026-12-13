@@ -111,7 +111,9 @@ inline uint32_t select_dflash2_adaptive(std::span<RuntimeRequest*> active,
     }
     std::vector<uint32_t> allocated(admitted_reqs.size(), 0u);
     if (!admitted_reqs.empty() &&
-        !(auto_ar_fallback && spec_auto_ar_fallback_triggered(batch_size, verify_row_budget))) {
+        !(auto_ar_fallback &&
+          spec_auto_ar_fallback_triggered(batch_size, verify_row_budget,
+                                          SpecEngineKind::DFlash2))) {
         SpecBudgetConfig bcfg{};
         bcfg.verify_row_budget = verify_row_budget;
         bcfg.reserved_rows = ordinary + overflow_ordinary;

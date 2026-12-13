@@ -418,7 +418,11 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
             proposal_config.local_vocab = static_cast<uint32_t>(head_shards[0]->rows);
             proposal_config.top_k = static_cast<uint32_t>(dflash_config.selector_top_k);
             proposal_config.hidden_stride = static_cast<uint32_t>(dflash_config.hidden_size);
+            const char* df_coarse_tp = std::getenv("SHELF_DFLASH2_COARSE_HEAD");
             proposal_config.max_rows = static_cast<uint32_t>(dflash_config.block_size);
+            proposal_config.enable_coarse_head =
+                !impl.config_.require_exact_logits &&
+                (df_coarse_tp == nullptr || std::strcmp(df_coarse_tp, "0") != 0);
             auto proposal_result =
                 runtime::dflash2::DFlash2TpProposal::create(proposal_config);
             if (!proposal_result.ok()) return proposal_result.status();
@@ -482,6 +486,10 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     draft_config.max_rows = static_cast<uint32_t>(dflash_config.block_size);
     draft_config.max_context_rows = static_cast<uint32_t>(dflash_config.sliding_window);
     draft_config.proposal_distributor = tp_proposal.get();
+    draft_config.need_proposal_normalizers =
+        impl.config_.dflash2_tree_extra != 0u ||
+        impl.config_.dflash2_tree_budget != 0u ||
+        impl.config_.dflash2_tree_budget_auto;
     draft_config.vocab_offset = head_vocab_offset;
     draft_config.local_vocab = head_local_vocab;
     draft_config.target_embed_shards = embed_config_shards;

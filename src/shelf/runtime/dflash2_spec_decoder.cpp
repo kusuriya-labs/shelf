@@ -11,6 +11,9 @@
 #include <shelf/runtime/dflash2/dflash2_tree_budget.h>
 #include <shelf/kernels/dflash2/candidate_selector.h>
 #include <shelf/kernels/dflash2/feature_concat.h>
+#include <shelf/kernels/fused/mtp_batch_ops.h>
+#include <shelf/kernels/fused/ple_conv.h>
+#include <shelf/kernels/optimized/gdn/recurrence.h>
 
 #include <algorithm>
 #include <array>
@@ -85,6 +88,7 @@ ScheduledBatch make_prefill_batch(
     batch.num_verify_requests = 0u;
     batch.num_prefill_requests = num_tokens == 1u ? 0u : 1u;
     batch.speculative_verify = false;
+    batch.sampled_ids_only = true;
     return batch;
 }
 
@@ -976,10 +980,35 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
                 true);
             if (!appended.ok()) return appended;
         } else {
-            Status appended = dflash2::dflash2_append_target_taps(
-                *decoder.draft, *decoder.context, taps.data(), tap_count, n, offset,
-                decoder.stream, true);
-            if (!appended.ok()) return appended;
+            const uint32_t sw = static_cast<uint32_t>(decoder.draft->config->sliding_window);
+            const bool can_trim_ring = page_tokens == 0u && !on_chunk_complete &&
+                inline_tail_capture == nullptr && checkpoint_position == 0u &&
+                second_checkpoint_position == 0u && junction_position == 0u &&
+                sw != 0u && prompt_count > sw && (prompt_count - sw) >= prefix_tokens;
+            const uint32_t keep_start = can_trim_ring ? (prompt_count - sw) : 0u;
+            if (can_trim_ring && offset + n <= keep_start) {
+                Status rst = dflash2::dflash2_context_reset(*decoder.context, offset + n);
+                if (!rst.ok()) return rst;
+            } else if (can_trim_ring && offset < keep_start) {
+                Status rst = dflash2::dflash2_context_reset(*decoder.context, keep_start);
+                if (!rst.ok()) return rst;
+                const uint32_t skip = keep_start - offset;
+                const std::size_t hidden =
+                    static_cast<std::size_t>(decoder.draft->config->hidden_size);
+                std::array<const bf16_t*, shelf::kernel::kDFlash2MaxTargetTaps> tail_taps{};
+                for (uint32_t t = 0; t < tap_count; ++t) {
+                    tail_taps[t] = taps[t] + static_cast<std::size_t>(skip) * hidden;
+                }
+                Status appended = dflash2::dflash2_append_target_taps(
+                    *decoder.draft, *decoder.context, tail_taps.data(), tap_count,
+                    n - skip, keep_start, decoder.stream, true);
+                if (!appended.ok()) return appended;
+            } else {
+                Status appended = dflash2::dflash2_append_target_taps(
+                    *decoder.draft, *decoder.context, taps.data(), tap_count, n, offset,
+                    decoder.stream, true);
+                if (!appended.ok()) return appended;
+            }
         }
         if (timing_on) {
             float target_ms = 0.0f, append_ms = 0.0f;
@@ -1098,6 +1127,7 @@ ScheduledBatch make_verify_batch(
     batch.num_prefill_requests =
         (!speculative_verify && num_tokens != 1u) ? 1u : 0u;
     batch.speculative_verify = speculative_verify;
+    batch.sampled_ids_only = true;
     return batch;
 }
 
@@ -2404,7 +2434,16 @@ Result<DFlash2SpecBatchPrepared> dflash2_spec_prepare_batch(
     prepared.total_rows = preview.verify_rows == 0u ? 0u : (row_offset + preview.verify_rows);
     prepared.tree_budget = preview.tree_budget;
     prepared.tree_mode = preview.tree_mode;
-    prepared.bridge = preview.bridge;
+    bool any_drafts = false;
+    for (const DFlash2SpecBatchPreparedSlot& plan : prepared.plans) {
+        if (plan.batched && plan.drafts != 0u) {
+            any_drafts = true;
+            break;
+        }
+    }
+    prepared.pure_decode_mode =
+        row_offset == 0u && prepared.verify_rows > 0u && !prepared.tree_mode && !any_drafts;
+    prepared.bridge = prepared.pure_decode_mode ? false : preview.bridge;
 
     if (row_offset != 0u && prepared.tree_mode) {
         return Status::unsupported(
@@ -2559,16 +2598,27 @@ Result<DFlash2SpecBatchPrepared> dflash2_spec_prepare_batch(
         env_flag_enabled("SHELF_DFLASH2_TREE_TRACE_SHAPE", false) ||
         env_flag_enabled("SHELF_DFLASH2_TREE_TRACE_CHAIN", false);
     if (!prepared.bridge && need_host_drafts) {
+        bool copied_any = false;
         for (std::size_t i = 0; i < prepared.plans.size(); ++i) {
             DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
             if (!plan.batched || !plan.drafts || plan.slot.precomputed_drafts != nullptr) continue;
-            const hipError_t err = hipMemcpy(
+            const hipError_t err = hipMemcpyAsync(
                 plan.draft_tokens.data(), context.verify_token_ids_device + plan.row_begin + 1u,
                 static_cast<std::size_t>(plan.drafts) * sizeof(int32_t),
-                hipMemcpyDeviceToHost);
+                hipMemcpyDeviceToHost, plan.decoder->stream);
             if (err != hipSuccess) {
                 return Status::hip_error("batch draft copy", hipGetErrorString(err), __FILE__,
                                          __LINE__);
+            }
+            copied_any = true;
+        }
+        if (copied_any) {
+            const hipStream_t sync_stream =
+                propose_stream != nullptr ? propose_stream : prepared.leader->stream;
+            const hipError_t serr = hipStreamSynchronize(sync_stream);
+            if (serr != hipSuccess) {
+                return Status::hip_error("batch draft copy sync", hipGetErrorString(serr),
+                                         __FILE__, __LINE__);
             }
         }
     }
@@ -2610,17 +2660,19 @@ Result<DFlash2SpecBatchPrepared> dflash2_spec_prepare_batch(
     mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
                      prepared.explicit_sync_ms, prepared.sync_errors, prepared.selection_ms);
 
-    for (std::size_t i = 0; i < prepared.plans.size(); ++i) {
-        DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
-        if (!plan.batched) continue;
-        DFlash2SpecDecoder& decoder = *plan.decoder;
-        for (DFlash2GdnRankState& state : decoder.gdn_ranks) {
-            auto scope = shelf::gpu::ScopedDevice::create(state.device);
-            if (!scope.ok()) return scope.status();
-            const Status st = spec_gdn_snapshot_conv(
-                *state.pool, decoder.sequence->slot, state.conv_snapshot,
-                state.conv_bytes, state.stream);
-            if (!st.ok()) return st;
+    if (prepared.tree_mode) {
+        for (std::size_t i = 0; i < prepared.plans.size(); ++i) {
+            DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
+            if (!plan.batched) continue;
+            DFlash2SpecDecoder& decoder = *plan.decoder;
+            for (DFlash2GdnRankState& state : decoder.gdn_ranks) {
+                auto scope = shelf::gpu::ScopedDevice::create(state.device);
+                if (!scope.ok()) return scope.status();
+                const Status st = spec_gdn_snapshot_conv(
+                    *state.pool, decoder.sequence->slot, state.conv_snapshot,
+                    state.conv_bytes, state.stream);
+                if (!st.ok()) return st;
+            }
         }
     }
 
@@ -2644,7 +2696,9 @@ Result<DFlash2SpecBatchPrepared> dflash2_spec_prepare_batch(
         ScheduledRequest req;
         req.sequence = decoder.sequence;
         req.handle = decoder.sequence->request_handle();
-        req.execution_class = ::shelf::runtime::ExecutionClass::SPEC_VERIFY;
+        req.execution_class = prepared.pure_decode_mode
+            ? ::shelf::runtime::ExecutionClass::DECODE
+            : ::shelf::runtime::ExecutionClass::SPEC_VERIFY;
         req.token_begin = plan.row_begin;
         req.num_tokens = plan.total_rows;
         req.prefix_tokens = plan.position;
@@ -2660,7 +2714,9 @@ Result<DFlash2SpecBatchPrepared> dflash2_spec_prepare_batch(
         prepared.requests.push_back(req);
     }
 
-    prepared.options = build_batch_gdn_options(context, prepared.total_rows, prepared.tree_mode);
+    prepared.options = prepared.pure_decode_mode
+        ? std::vector<ExecuteBatchOptions>(context.history.size())
+        : build_batch_gdn_options(context, prepared.total_rows, prepared.tree_mode);
     if (prepared.tree_mode) {
         uint32_t ancestor_cursor = 0u;
         for (const DFlash2SpecBatchPreparedSlot& plan : prepared.plans) {
@@ -2777,6 +2833,16 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                            Clock::now() - prepared.round_t0).count();
     }
 
+    std::vector<uint32_t> slot_accepted(prepared.plans.size(), 0u);
+    std::vector<uint8_t> slot_phase_boundary(prepared.plans.size(), 0u);
+    std::vector<DFlash2TreeWalk> slot_walks(prepared.tree_mode ? prepared.plans.size() : 0u);
+    bool has_mid_boundary = false;
+    bool shared_tap_source = !prepared.tree_mode;
+    dflash2::DFlash2Executor* shared_draft = nullptr;
+    Executor* shared_target = nullptr;
+    hipStream_t shared_tap_stream = nullptr;
+    uint32_t batched_slot_count = 0u;
+
     for (std::size_t i = 0; i < prepared.plans.size(); ++i) {
         DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
         DFlash2SpecDecoder& decoder = *plan.decoder;
@@ -2788,6 +2854,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
             continue;
         }
         if (!plan.batched) continue;
+        ++batched_slot_count;
 
         if (!prepared.tree_mode && env_flag_enabled("SHELF_DFLASH2_TREE_TRACE_CHAIN", false)) {
             std::fprintf(stderr, "DFCAND pos=%u sample_index=%llu ids=", plan.position,
@@ -2797,7 +2864,8 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
             std::fprintf(stderr, "\n");
         }
         SpecVerifyResult verify;
-        DFlash2TreeWalk walk;
+        DFlash2TreeWalk local_walk;
+        DFlash2TreeWalk& walk = prepared.tree_mode ? slot_walks[i] : local_walk;
         const int32_t* slot_sampled = batch_sampled + plan.row_begin;
         if (prepared.tree_mode) {
             if (!walk_dflash2_tree(plan.tree.tokens, plan.tree.parent,
@@ -2839,6 +2907,8 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
         }
         result_out.finished = spec_bound_result(verify, plan.remaining, decoder.config.eos_tokens);
         const uint32_t accepted = verify.num_accepted_drafts;
+        slot_accepted[i] = accepted;
+        slot_phase_boundary[i] = phase_boundary ? 1u : 0u;
         result_out.num_drafts = plan.drafts;
         result_out.num_dflash_drafts = plan.drafts;
         result_out.num_accepted = accepted;
@@ -2861,187 +2931,431 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
         } else {
             result_out.pending_token = -1;
         }
-
-        const uint32_t page_tokens = decoder.sequence->kv_pool()->page_tokens();
-        if (page_tokens == 0u) {
+        if (decoder.sequence->kv_pool()->page_tokens() == 0u) {
             return Status::invalid_state("batch step page_tokens is zero", __FILE__, __LINE__);
         }
+        if (plan.slot.page_tokens != 0u && plan.slot.capture_boundary) {
+            const uint32_t end = plan.position + accepted + 1u;
+            const uint32_t boundary = end - end % plan.slot.page_tokens;
+            if (plan.position < boundary && boundary < end) {
+                has_mid_boundary = true;
+            }
+        }
+        if (shared_tap_source) {
+            if (shared_draft == nullptr) {
+                shared_draft = decoder.draft;
+                shared_target = decoder.target;
+                shared_tap_stream = decoder.stream;
+            } else if (decoder.draft != shared_draft || decoder.target != shared_target ||
+                       decoder.stream != shared_tap_stream) {
+                shared_tap_source = false;
+            }
+        }
+    }
 
-        mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
-                         prepared.explicit_sync_ms, prepared.sync_errors, accept_ms);
-        for (std::size_t r = 0; r < decoder.gdn_ranks.size(); ++r) {
-            DFlash2GdnRankState& state = decoder.gdn_ranks[r];
-            auto scope = shelf::gpu::ScopedDevice::create(state.device);
+    mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
+                     prepared.explicit_sync_ms, prepared.sync_errors, accept_ms);
+
+    const bool use_batched_chain_commit =
+        !prepared.tree_mode && !prepared.pure_decode_mode && !has_mid_boundary &&
+        batched_slot_count > 0u && prepared.leader != nullptr;
+
+    if (use_batched_chain_commit) {
+        DFlash2SpecDecoder& leader = *prepared.leader;
+        const std::size_t rank_count = leader.gdn_ranks.size();
+        for (std::size_t r = 0u; r < rank_count; ++r) {
+            DFlash2GdnRankState& rank = leader.gdn_ranks[r];
+            auto scope = shelf::gpu::ScopedDevice::create(rank.device);
             if (!scope.ok()) return scope.status();
-            Status st = Status::make_ok();
-            if (prepared.tree_mode || accepted != plan.drafts) {
-                st = spec_gdn_restore_conv(
-                    *state.pool, decoder.sequence->slot, state.conv_snapshot,
-                    state.conv_bytes, state.stream);
-                if (!st.ok()) return st;
-                st = restore_gdn_spec_conv(
-                    *state.pool, decoder.sequence->slot, context.history[r],
-                    plan.row_begin + (prepared.tree_mode ? walk.rows[accepted] : accepted), state.stream);
+
+            std::vector<GdnConvRestoreEntry> conv_entries;
+            std::vector<std::pair<state::SequenceSlotId, uint32_t>> spec_entries;
+            std::vector<kernel::GdnCommitEntry> all_commits;
+            conv_entries.reserve(batched_slot_count);
+            spec_entries.reserve(batched_slot_count);
+            all_commits.reserve(batched_slot_count);
+
+            for (std::size_t i = 0u; i < prepared.plans.size(); ++i) {
+                const DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
+                if (plan.stopped || !plan.batched) continue;
+                const uint32_t accepted = slot_accepted[i];
+                const state::SequenceSlotId seq_slot = plan.decoder->sequence->slot;
+                if (accepted != plan.drafts) {
+                    if (rank.pool != nullptr && rank.pool->num_gdn_states() > 0u) {
+                        conv_entries.push_back(GdnConvRestoreEntry{
+                            seq_slot,
+                            plan.row_begin + accepted,
+                        });
+                    }
+                    const bool phase_ple =
+                        slot_phase_boundary[i] != 0u && context.spec_state[r].ple.store != nullptr;
+                    if (rank.executor != nullptr &&
+                        (context.spec_state[r].qsa.partial != nullptr || phase_ple) &&
+                        (phase_ple || plan.row_begin + accepted + 1u <= context.spec_state[r].qsa.rows)) {
+                        spec_entries.emplace_back(seq_slot, plan.row_begin + accepted + 1u);
+                    }
+                }
+                all_commits.push_back(kernel::GdnCommitEntry{
+                    seq_slot,
+                    plan.row_begin,
+                    accepted + 1u,
+                });
+            }
+
+            if (!conv_entries.empty()) {
+                Status st = restore_gdn_spec_conv_batch(
+                    *rank.pool, context.history[r], conv_entries.data(),
+                    static_cast<uint32_t>(conv_entries.size()), rank.stream);
                 if (!st.ok()) return st;
             }
-            const bool phase_ple = phase_boundary && context.spec_state[r].ple.store != nullptr;
-            if (state.executor != nullptr && (context.spec_state[r].qsa.partial != nullptr || phase_ple)) {
-                if (prepared.tree_mode) {
-                    if (accepted + 1u > context.spec_state[r].qsa.rows ||
-                        context.replay_rows[r] == nullptr) {
-                        return Status::invalid_state(
-                            "batch tree replay exceeds the QSA history", __FILE__, __LINE__);
-                    }
-                    st = ::shelf::state::restore_spec_state(
-                        state.spec_pools, decoder.sequence->slot, context.spec_state[r],
-                        plan.row_begin, state.stream);
-                    if (!st.ok()) return st;
-                    std::vector<int32_t> replay_rows;
-                    std::vector<uint32_t> replay_positions;
-                    replay_rows.reserve(accepted + 1u);
-                    replay_positions.reserve(accepted + 1u);
-                    for (uint32_t j = 0u; j <= accepted; ++j) {
-                        const uint32_t source = plan.row_begin + walk.rows[j];
-                        const uint32_t position_row = walk.rows[j];
-                        if (position_row >= plan.tree.rope_positions.size()) {
-                            return Status::invalid_state(
-                                "batch tree replay position missing", __FILE__, __LINE__);
+            if (!spec_entries.empty()) {
+                ::shelf::kernel::MtpRestoreSpecStateBatchArgs base{};
+                const bool has_qsa =
+                    rank.spec_pools.qsa != nullptr &&
+                    context.spec_state[r].qsa.partial != nullptr &&
+                    context.spec_state[r].qsa.counts != nullptr &&
+                    context.spec_state[r].qsa.partial_state_stride != 0u &&
+                    context.spec_state[r].qsa.count_state_stride != 0u;
+                if (has_qsa) {
+                    const auto view = rank.spec_pools.qsa->device_view();
+                    base.qsa_partial_base = reinterpret_cast<uint16_t*>(view.partial_base);
+                    base.qsa_hist_partial = reinterpret_cast<const uint16_t*>(context.spec_state[r].qsa.partial);
+                    base.qsa_pool_count_base = view.pool_count_base;
+                    base.qsa_partial_count_base = view.partial_count_base;
+                    base.qsa_hist_counts = context.spec_state[r].qsa.counts;
+                    base.qsa_num_states = view.num_qsa_states;
+                    base.qsa_partial_elems = view.compress_ratio * view.head_dim;
+                    base.qsa_partial_slot_stride = view.partial_slot_stride;
+                    base.qsa_partial_layer_stride = view.partial_layer_stride;
+                    base.qsa_hist_partial_state_stride = context.spec_state[r].qsa.partial_state_stride;
+                    base.qsa_count_slot_stride = view.count_slot_stride;
+                    base.qsa_count_layer_stride = view.count_layer_stride;
+                    base.qsa_hist_count_state_stride = context.spec_state[r].qsa.count_state_stride;
+                }
+                const bool has_ple =
+                    rank.spec_pools.ple != nullptr &&
+                    context.spec_state[r].ple.store != nullptr &&
+                    context.spec_state[r].ple.state_stride != 0u;
+                if (has_ple) {
+                    const auto view = rank.spec_pools.ple->device_view();
+                    base.ple_base = reinterpret_cast<uint16_t*>(view.base);
+                    base.ple_hist_store = reinterpret_cast<const uint16_t*>(context.spec_state[r].ple.store);
+                    base.ple_num_states = rank.spec_pools.ple->num_ple_states();
+                    base.ple_history_elems =
+                        static_cast<uint32_t>(view.history_stride * ::shelf::kernel::kPleConvHistory);
+                    base.ple_slot_stride = view.slot_stride;
+                    base.ple_layer_stride = view.layer_stride;
+                    base.ple_hist_state_stride = context.spec_state[r].ple.state_stride;
+                }
+                if (base.qsa_num_states != 0u || base.ple_num_states != 0u) {
+                    for (std::size_t off = 0u; off < spec_entries.size();
+                         off += ::shelf::kernel::kMtpBatchOpMaxEntries) {
+                        ::shelf::kernel::MtpRestoreSpecStateBatchArgs args = base;
+                        const std::size_t chunk_len = std::min<std::size_t>(
+                            ::shelf::kernel::kMtpBatchOpMaxEntries, spec_entries.size() - off);
+                        args.count = static_cast<uint32_t>(chunk_len);
+                        for (std::size_t j = 0u; j < chunk_len; ++j) {
+                            args.slots[j] = spec_entries[off + j].first;
+                            args.rows[j] = spec_entries[off + j].second;
                         }
-                        replay_rows.push_back(static_cast<int32_t>(source));
-                        replay_positions.push_back(plan.tree.rope_positions[position_row]);
+                        Status st = ::shelf::kernel::launch_mtp_restore_spec_state_batch(
+                            args, rank.stream);
+                        if (!st.ok()) return st;
                     }
-                    const hipError_t rows_err = hipMemcpyAsync(
-                        context.replay_rows[r], replay_rows.data(),
-                        replay_rows.size() * sizeof(int32_t), hipMemcpyHostToDevice,
-                        state.stream);
-                    const hipError_t pos_err = hipMemcpyAsync(
-                        context.replay_positions[r], replay_positions.data(),
-                        replay_positions.size() * sizeof(uint32_t), hipMemcpyHostToDevice,
-                        state.stream);
-                    if (rows_err != hipSuccess || pos_err != hipSuccess) {
-                        return Status::hip_error("batch tree replay rows upload",
-                                                 hipGetErrorString(hipGetLastError()),
-                                                 __FILE__, __LINE__);
+                }
+            }
+            if (rank.pool != nullptr && rank.pool->num_gdn_states() > 0u) {
+                GdnCompactLogDeviceView compact = make_gdn_compact_view(
+                    context.compact[r].delta, context.compact[r].k, context.compact[r].a,
+                    context.compact[r].delta_layer_stride, context.compact[r].k_layer_stride,
+                    context.compact[r].a_layer_stride);
+                for (std::size_t off = 0u; off < all_commits.size();
+                     off += kernel::GdnCommitBatch::capacity) {
+                    kernel::GdnCommitBatch commits{};
+                    commits.anchor_write = false;
+                    const std::size_t chunk_len = std::min<std::size_t>(
+                        kernel::GdnCommitBatch::capacity, all_commits.size() - off);
+                    commits.count = static_cast<uint32_t>(chunk_len);
+                    for (std::size_t j = 0u; j < chunk_len; ++j) {
+                        commits.entries[j] = all_commits[off + j];
                     }
-                    QsaSpecReplayRequest request{
-                        &context.spec_state[r].qsa, context.replay_rows[r],
-                        context.replay_positions[r], accepted + 1u,
-                        decoder.sequence->slot};
-                    st = replay_qsa_spec_state(*state.executor, request, state.stream);
-                    if (!st.ok()) return st;
-                } else if (accepted != plan.drafts &&
-                           (phase_ple || plan.row_begin + accepted + 1u <= context.spec_state[r].qsa.rows)) {
-                    st = ::shelf::state::restore_spec_state(
-                        state.spec_pools, decoder.sequence->slot, context.spec_state[r],
-                        plan.row_begin + accepted + 1u, state.stream);
+                    Status st = commit_gdn_compact_log_batch(
+                        *rank.pool, compact, commits, leader.gdn_key_heads, rank.stream, true);
                     if (!st.ok()) return st;
                 }
             }
-            GdnCompactLogDeviceView compact = make_gdn_compact_view(
-                context.compact[r].delta, context.compact[r].k, context.compact[r].a,
-                context.compact[r].delta_layer_stride, context.compact[r].k_layer_stride,
-                context.compact[r].a_layer_stride);
-            const auto advance_log = [&](uint32_t rows) {
-                const auto& layout = state.pool->layout();
-                const std::size_t heads = static_cast<std::size_t>(rows) * layout.num_v_heads;
-                compact.delta += heads * layout.head_v;
-                compact.k += heads * layout.head_k;
-                compact.a += heads;
-            };
-            const int32_t* replay = nullptr;
+        }
+        for (std::size_t i = 0u; i < prepared.plans.size(); ++i) {
+            const DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
+            if (plan.stopped || !plan.batched) continue;
+            DFlash2SpecDecoder& decoder = *plan.decoder;
+            if (decoder.target->loop_think_state.data<uint32_t>() != nullptr) {
+                const uint32_t winning_row = plan.row_begin + slot_accepted[i];
+                Status st_think = commit_loop_think_row(
+                    *decoder.target, decoder.sequence->slot, winning_row, decoder.stream);
+                if (!st_think.ok()) return st_think;
+            }
+        }
+    } else if (!prepared.pure_decode_mode) {
+        for (std::size_t i = 0u; i < prepared.plans.size(); ++i) {
+            const DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
+            if (plan.stopped || !plan.batched) continue;
+            DFlash2SpecDecoder& decoder = *plan.decoder;
+            const uint32_t accepted = slot_accepted[i];
+            const bool phase_boundary = slot_phase_boundary[i] != 0u;
+            DFlash2TreeWalk dummy_walk;
+            const DFlash2TreeWalk& walk = prepared.tree_mode ? slot_walks[i] : dummy_walk;
+            for (std::size_t r = 0; r < decoder.gdn_ranks.size(); ++r) {
+                DFlash2GdnRankState& state = decoder.gdn_ranks[r];
+                auto scope = shelf::gpu::ScopedDevice::create(state.device);
+                if (!scope.ok()) return scope.status();
+                Status st = Status::make_ok();
+                if (prepared.tree_mode || accepted != plan.drafts) {
+                    if (prepared.tree_mode) {
+                        st = spec_gdn_restore_conv(
+                            *state.pool, decoder.sequence->slot, state.conv_snapshot,
+                            state.conv_bytes, state.stream);
+                        if (!st.ok()) return st;
+                    }
+                    st = restore_gdn_spec_conv(
+                        *state.pool, decoder.sequence->slot, context.history[r],
+                        plan.row_begin + (prepared.tree_mode ? walk.rows[accepted] : accepted), state.stream);
+                    if (!st.ok()) return st;
+                }
+                const bool phase_ple = phase_boundary && context.spec_state[r].ple.store != nullptr;
+                if (state.executor != nullptr && (context.spec_state[r].qsa.partial != nullptr || phase_ple)) {
+                    if (prepared.tree_mode) {
+                        if (accepted + 1u > context.spec_state[r].qsa.rows ||
+                            context.replay_rows[r] == nullptr) {
+                            return Status::invalid_state(
+                                "batch tree replay exceeds the QSA history", __FILE__, __LINE__);
+                        }
+                        st = ::shelf::state::restore_spec_state(
+                            state.spec_pools, decoder.sequence->slot, context.spec_state[r],
+                            plan.row_begin, state.stream);
+                        if (!st.ok()) return st;
+                        std::vector<int32_t> replay_rows;
+                        std::vector<uint32_t> replay_positions;
+                        replay_rows.reserve(accepted + 1u);
+                        replay_positions.reserve(accepted + 1u);
+                        for (uint32_t j = 0u; j <= accepted; ++j) {
+                            const uint32_t source = plan.row_begin + walk.rows[j];
+                            const uint32_t position_row = walk.rows[j];
+                            if (position_row >= plan.tree.rope_positions.size()) {
+                                return Status::invalid_state(
+                                    "batch tree replay position missing", __FILE__, __LINE__);
+                            }
+                            replay_rows.push_back(static_cast<int32_t>(source));
+                            replay_positions.push_back(plan.tree.rope_positions[position_row]);
+                        }
+                        const hipError_t rows_err = hipMemcpyAsync(
+                            context.replay_rows[r], replay_rows.data(),
+                            replay_rows.size() * sizeof(int32_t), hipMemcpyHostToDevice,
+                            state.stream);
+                        const hipError_t pos_err = hipMemcpyAsync(
+                            context.replay_positions[r], replay_positions.data(),
+                            replay_positions.size() * sizeof(uint32_t), hipMemcpyHostToDevice,
+                            state.stream);
+                        if (rows_err != hipSuccess || pos_err != hipSuccess) {
+                            return Status::hip_error("batch tree replay rows upload",
+                                                     hipGetErrorString(hipGetLastError()),
+                                                     __FILE__, __LINE__);
+                        }
+                        QsaSpecReplayRequest request{
+                            &context.spec_state[r].qsa, context.replay_rows[r],
+                            context.replay_positions[r], accepted + 1u,
+                            decoder.sequence->slot};
+                        st = replay_qsa_spec_state(*state.executor, request, state.stream);
+                        if (!st.ok()) return st;
+                    } else if (accepted != plan.drafts &&
+                               (phase_ple || plan.row_begin + accepted + 1u <= context.spec_state[r].qsa.rows)) {
+                        st = ::shelf::state::restore_spec_state(
+                            state.spec_pools, decoder.sequence->slot, context.spec_state[r],
+                            plan.row_begin + accepted + 1u, state.stream);
+                        if (!st.ok()) return st;
+                    }
+                }
+                GdnCompactLogDeviceView compact = make_gdn_compact_view(
+                    context.compact[r].delta, context.compact[r].k, context.compact[r].a,
+                    context.compact[r].delta_layer_stride, context.compact[r].k_layer_stride,
+                    context.compact[r].a_layer_stride);
+                const auto advance_log = [&](uint32_t rows) {
+                    const auto& layout = state.pool->layout();
+                    const std::size_t heads = static_cast<std::size_t>(rows) * layout.num_v_heads;
+                    compact.delta += heads * layout.head_v;
+                    compact.k += heads * layout.head_k;
+                    compact.a += heads;
+                };
+                const int32_t* replay = nullptr;
+                if (prepared.tree_mode) {
+                    for (uint32_t j = 0u; j <= accepted; ++j)
+                        context.tree_replay_host[j] = static_cast<int32_t>(plan.row_begin + walk.rows[j]);
+                    replay = context.tree[r].replay_rows;
+                    const hipError_t err = hipMemcpy(context.tree[r].replay_rows,
+                        context.tree_replay_host.data(), (accepted + 1u) * sizeof(int32_t), hipMemcpyHostToDevice);
+                    if (err != hipSuccess)
+                        return Status::hip_error("batch tree replay rows upload", hipGetErrorString(err), __FILE__, __LINE__);
+                } else {
+                    advance_log(plan.row_begin);
+                }
+                uint32_t rows = accepted + 1u;
+                if (plan.slot.page_tokens != 0u && plan.slot.capture_boundary) {
+                    const uint32_t end = plan.position + rows;
+                    const uint32_t boundary = end - end % plan.slot.page_tokens;
+                    if (plan.position < boundary && boundary < end) {
+                        const uint32_t prefix = boundary - plan.position;
+                        st = commit_gdn_compact_log(
+                            *state.pool, decoder.sequence->slot, compact, state.commit_request,
+                            prefix, decoder.gdn_key_heads, state.stream, replay,
+                            prepared.tree_mode ? prepared.total_rows : 0u, true);
+                        if (!st.ok()) return st;
+                        const auto history_row = [&](uint32_t index) {
+                            return plan.row_begin + (prepared.tree_mode ? walk.rows[index] : index);
+                        };
+                        st = restore_gdn_spec_conv(*state.pool, decoder.sequence->slot,
+                            context.history[r], history_row(prefix - 1u), state.stream);
+                        if (!st.ok()) return st;
+                        const uint32_t verify_end = decoder.sequence->position;
+                        decoder.sequence->position = boundary;
+                        plan.slot.capture_boundary();
+                        decoder.sequence->position = verify_end;
+                        st = restore_gdn_spec_conv(*state.pool, decoder.sequence->slot,
+                            context.history[r], history_row(accepted), state.stream);
+                        if (!st.ok()) return st;
+                        if (replay != nullptr) {
+                            replay += prefix;
+                        } else {
+                            advance_log(prefix);
+                        }
+                        rows -= prefix;
+                    }
+                }
+                st = commit_gdn_compact_log(
+                    *state.pool, decoder.sequence->slot, compact, state.commit_request,
+                    rows, decoder.gdn_key_heads, state.stream, replay,
+                    prepared.tree_mode ? prepared.total_rows : 0u, true);
+                if (!st.ok()) return st;
+            }
+            if (decoder.target->loop_think_state.data<uint32_t>() != nullptr) {
+                const uint32_t winning_row =
+                    spec_loop_think_row(walk, accepted, prepared.tree_mode, plan.row_begin);
+                Status st_think = commit_loop_think_row(
+                    *decoder.target, decoder.sequence->slot, winning_row, decoder.stream);
+                if (!st_think.ok()) return st_think;
+            }
+        }
+    }
+
+    mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
+                     prepared.explicit_sync_ms, prepared.sync_errors, replay_ms);
+
+    if (!prepared.tree_mode && shared_tap_source && shared_draft != nullptr &&
+        shared_target != nullptr && batched_slot_count > 1u) {
+        std::vector<dflash2::DFlash2MultiTapAppendSlot> tap_slots;
+        tap_slots.reserve(batched_slot_count);
+        for (std::size_t i = 0u; i < prepared.plans.size(); ++i) {
+            const DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
+            if (plan.stopped || !plan.batched) continue;
+            DFlash2SpecDecoder& decoder = *plan.decoder;
+            const uint32_t accepted = slot_accepted[i];
+            if (accepted != plan.drafts) {
+                decoder.sequence->position = plan.position + accepted + 1u;
+            }
+            if (prepared.pure_decode_mode && plan.slot.skip_context_append) {
+                continue;
+            }
+            if (decoder.context->next_position != plan.position) {
+                Status rst = dflash2::dflash2_context_reset(*decoder.context, plan.position);
+                if (!rst.ok()) return rst;
+            }
+            tap_slots.push_back(dflash2::DFlash2MultiTapAppendSlot{
+                decoder.context,
+                plan.row_begin,
+                accepted + 1u,
+                plan.position,
+            });
+        }
+        Status st = Status::make_ok();
+        if (!tap_slots.empty()) {
+            const auto base_taps = batch_target_taps(*prepared.leader, 0u);
+            st = dflash2::dflash2_append_target_taps_multi(
+                *shared_draft, base_taps.data(), shared_target->config.target_hidden_tap_count,
+                tap_slots.data(), static_cast<uint32_t>(tap_slots.size()), shared_tap_stream);
+            if (!st.ok()) return st;
+        }
+        for (std::size_t i = 0u; i < prepared.plans.size(); ++i) {
+            const DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
+            if (plan.stopped || !plan.batched) continue;
+            DFlash2SpecDecoder& decoder = *plan.decoder;
+            const uint32_t page_tokens = decoder.sequence->kv_pool()->page_tokens();
+            st = spec_trim_kv_to_position(*decoder.sequence, page_tokens, decoder.stream);
+            if (!st.ok()) return st;
+        }
+    } else {
+        for (std::size_t i = 0u; i < prepared.plans.size(); ++i) {
+            const DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
+            if (plan.stopped || !plan.batched) continue;
+            DFlash2SpecDecoder& decoder = *plan.decoder;
+            const uint32_t accepted = slot_accepted[i];
+            const uint32_t page_tokens = decoder.sequence->kv_pool()->page_tokens();
             if (prepared.tree_mode) {
-                for (uint32_t j = 0u; j <= accepted; ++j)
-                    context.tree_replay_host[j] = static_cast<int32_t>(plan.row_begin + walk.rows[j]);
-                replay = context.tree[r].replay_rows;
-                const hipError_t err = hipMemcpy(context.tree[r].replay_rows,
-                    context.tree_replay_host.data(), (accepted + 1u) * sizeof(int32_t), hipMemcpyHostToDevice);
-                if (err != hipSuccess)
-                    return Status::hip_error("batch tree replay rows upload", hipGetErrorString(err), __FILE__, __LINE__);
-            } else {
-                advance_log(plan.row_begin);
-            }
-            uint32_t rows = accepted + 1u;
-            if (plan.slot.page_tokens != 0u && plan.slot.capture_boundary) {
-                const uint32_t end = plan.position + rows;
-                const uint32_t boundary = end - end % plan.slot.page_tokens;
-                if (plan.position < boundary && boundary < end) {
-                    const uint32_t prefix = boundary - plan.position;
-                    st = commit_gdn_compact_log(
-                        *state.pool, decoder.sequence->slot, compact, state.commit_request,
-                        prefix, decoder.gdn_key_heads, state.stream, replay,
-                        prepared.tree_mode ? prepared.total_rows : 0u, true);
-                    if (!st.ok()) return st;
-                    const auto history_row = [&](uint32_t index) {
-                        return plan.row_begin + (prepared.tree_mode ? walk.rows[index] : index);
-                    };
-                    st = restore_gdn_spec_conv(*state.pool, decoder.sequence->slot,
-                        context.history[r], history_row(prefix - 1u), state.stream);
-                    if (!st.ok()) return st;
-                    const uint32_t verify_end = decoder.sequence->position;
-                    decoder.sequence->position = boundary;
-                    plan.slot.capture_boundary();
-                    decoder.sequence->position = verify_end;
-                    st = restore_gdn_spec_conv(*state.pool, decoder.sequence->slot,
-                        context.history[r], history_row(accepted), state.stream);
-                    if (!st.ok()) return st;
-                    if (replay != nullptr) {
-                        replay += prefix;
-                    } else {
-                        advance_log(prefix);
+                const DFlash2TreeWalk& walk = slot_walks[i];
+                Status st = gather_tree_path(decoder, plan.position,
+                    std::span<const uint32_t>(walk.rows.data(), accepted + 1u), plan.row_begin);
+                if (!st.ok()) return st;
+                decoder.sequence->position = plan.position + accepted + 1u;
+                const auto taps = batch_target_taps(decoder, plan.row_begin);
+                st = dflash2::dflash2_append_target_taps(*decoder.draft, *decoder.context, taps.data(),
+                    decoder.target->config.target_hidden_tap_count, accepted + 1u, plan.position, decoder.stream);
+                if (!st.ok()) return st;
+                st = spec_trim_kv_to_position(*decoder.sequence, page_tokens, decoder.stream);
+                if (!st.ok()) return st;
+            } else if (accepted == plan.drafts) {
+                Status st = Status::make_ok();
+                if (!(prepared.pure_decode_mode && plan.slot.skip_context_append)) {
+                    if (decoder.context->next_position != plan.position) {
+                        st = dflash2::dflash2_context_reset(*decoder.context, plan.position);
+                        if (!st.ok()) return st;
                     }
-                    rows -= prefix;
+                    const auto taps = batch_target_taps(decoder, plan.row_begin);
+                    st = dflash2::dflash2_append_target_taps(
+                        *decoder.draft, *decoder.context, taps.data(),
+                        decoder.target->config.target_hidden_tap_count, plan.total_rows, plan.position,
+                        decoder.stream);
+                    if (!st.ok()) return st;
                 }
+                st = spec_trim_kv_to_position(*decoder.sequence, page_tokens, decoder.stream);
+                if (!st.ok()) return st;
+            } else {
+                decoder.sequence->position = plan.position + accepted + 1u;
+                Status st = Status::make_ok();
+                if (!(prepared.pure_decode_mode && plan.slot.skip_context_append)) {
+                    if (decoder.context->next_position != plan.position) {
+                        st = dflash2::dflash2_context_reset(*decoder.context, plan.position);
+                        if (!st.ok()) return st;
+                    }
+                    const auto taps = batch_target_taps(decoder, plan.row_begin);
+                    st = dflash2::dflash2_append_target_taps(
+                        *decoder.draft, *decoder.context, taps.data(),
+                        decoder.target->config.target_hidden_tap_count, accepted + 1u, plan.position,
+                        decoder.stream);
+                    if (!st.ok()) return st;
+                }
+                st = spec_trim_kv_to_position(*decoder.sequence, page_tokens, decoder.stream);
+                if (!st.ok()) return st;
             }
-            st = commit_gdn_compact_log(
-                *state.pool, decoder.sequence->slot, compact, state.commit_request,
-                rows, decoder.gdn_key_heads, state.stream, replay,
-                prepared.tree_mode ? prepared.total_rows : 0u, true);
-            if (!st.ok()) return st;
         }
-        if (decoder.target->loop_think_state.data<uint32_t>() != nullptr) {
-            const uint32_t winning_row =
-                spec_loop_think_row(walk, accepted, prepared.tree_mode, plan.row_begin);
-            Status st_think = commit_loop_think_row(
-                *decoder.target, decoder.sequence->slot, winning_row, decoder.stream);
-            if (!st_think.ok()) return st_think;
-        }
+    }
 
-        mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
-                         prepared.explicit_sync_ms, prepared.sync_errors, replay_ms);
-        if (prepared.tree_mode) {
-            Status st = gather_tree_path(decoder, plan.position,
-                std::span<const uint32_t>(walk.rows.data(), accepted + 1u), plan.row_begin);
-            if (!st.ok()) return st;
-            decoder.sequence->position = plan.position + accepted + 1u;
-            const auto taps = batch_target_taps(decoder, plan.row_begin);
-            st = dflash2::dflash2_append_target_taps(*decoder.draft, *decoder.context, taps.data(),
-                decoder.target->config.target_hidden_tap_count, accepted + 1u, plan.position, decoder.stream);
-            if (!st.ok()) return st;
-            st = spec_trim_kv_to_position(*decoder.sequence, page_tokens, decoder.stream);
-            if (!st.ok()) return st;
-        } else if (accepted == plan.drafts) {
-            const auto taps = batch_target_taps(decoder, plan.row_begin);
-            Status st = dflash2::dflash2_append_target_taps(
-                *decoder.draft, *decoder.context, taps.data(),
-                decoder.target->config.target_hidden_tap_count, plan.total_rows, plan.position,
-                decoder.stream);
-            if (!st.ok()) return st;
-            st = spec_trim_kv_to_position(*decoder.sequence, page_tokens, decoder.stream);
-            if (!st.ok()) return st;
-        } else {
-            decoder.sequence->position = plan.position + accepted + 1u;
-            const auto taps = batch_target_taps(decoder, plan.row_begin);
-            Status st = dflash2::dflash2_append_target_taps(
-                *decoder.draft, *decoder.context, taps.data(),
-                decoder.target->config.target_hidden_tap_count, accepted + 1u, plan.position,
-                decoder.stream);
-            if (!st.ok()) return st;
-            st = spec_trim_kv_to_position(*decoder.sequence, page_tokens, decoder.stream);
-            if (!st.ok()) return st;
-        }
+    mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
+                     prepared.explicit_sync_ms, prepared.sync_errors, gather_append_ms);
 
-        mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
-                         prepared.explicit_sync_ms, prepared.sync_errors, gather_append_ms);
+    for (std::size_t i = 0u; i < prepared.plans.size(); ++i) {
+        const DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
+        if (plan.stopped || !plan.batched) continue;
+        DFlash2SpecDecoder& decoder = *plan.decoder;
+        DFlash2SpecIterationOutput& result_out = out.slots[i];
+        const uint32_t accepted = slot_accepted[i];
         decoder.sample_index = plan.sample_index + plan.total_rows;
 
         if (decoder.timing != nullptr) {
@@ -3134,10 +3448,11 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
         batch.requests = prepared.requests;
         batch.num_tokens = prepared.total_rows;
         batch.num_requests = static_cast<uint32_t>(prepared.requests.size());
-        batch.num_decode_requests = 0u;
-        batch.num_verify_requests = static_cast<uint32_t>(prepared.requests.size());
+        batch.num_decode_requests = prepared.pure_decode_mode ? batch.num_requests : 0u;
+        batch.num_verify_requests = prepared.pure_decode_mode ? 0u : batch.num_requests;
         batch.num_prefill_requests = 0u;
-        batch.speculative_verify = true;
+        batch.speculative_verify = !prepared.pure_decode_mode;
+        batch.sampled_ids_only = true;
 
         if (prepared.batch_timing) {
             const hipError_t start_err =
@@ -3149,8 +3464,12 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
             prepared.verify_events_recorded = true;
         }
         auto executed = leader.tp_hook != nullptr
-            ? leader.tp_hook->on_execute(batch, prepared.options.data())
-            : execute_batch(*leader.target, batch, leader.stream, prepared.options[0]);
+            ? (prepared.pure_decode_mode
+                   ? leader.tp_hook->on_execute(batch)
+                   : leader.tp_hook->on_execute(batch, prepared.options.data()))
+            : (prepared.pure_decode_mode
+                   ? execute_batch(*leader.target, batch, leader.stream)
+                   : execute_batch(*leader.target, batch, leader.stream, prepared.options[0]));
         if (!executed.ok()) return executed.status();
         if (prepared.batch_timing) {
             const hipError_t stop_err =

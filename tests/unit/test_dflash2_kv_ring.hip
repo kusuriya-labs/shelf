@@ -243,6 +243,49 @@ int main() {
     run_suite(arena, stream, 2048u, 8u);
     check_prefix_window(arena, stream);
 
+    {
+        const uint32_t capacity = 8u;
+        const uint32_t kv_features = 8u;
+        const uint32_t total_rows = 7u;
+        shelf::gpu::Tensor k_src, v_src, k_ring0, v_ring0, k_ring1, v_ring1;
+        check(alloc_bf16(arena, {total_rows, kv_features}, k_src), "batch k_src");
+        check(alloc_bf16(arena, {total_rows, kv_features}, v_src), "batch v_src");
+        check(alloc_bf16(arena, {capacity, kv_features}, k_ring0), "batch k_ring0");
+        check(alloc_bf16(arena, {capacity, kv_features}, v_ring0), "batch v_ring0");
+        check(alloc_bf16(arena, {capacity, kv_features}, k_ring1), "batch k_ring1");
+        check(alloc_bf16(arena, {capacity, kv_features}, v_ring1), "batch v_ring1");
+        const auto hk = make_src(total_rows, 10u, kv_features, true);
+        const auto hv = make_src(total_rows, 10u, kv_features, false);
+        check(hipMemcpy(k_src.data<bf16_t>(), hk.data(), hk.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess, "batch hk");
+        check(hipMemcpy(v_src.data<bf16_t>(), hv.data(), hv.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess, "batch hv");
+        const std::vector<shelf::kernel::DFlash2KvRingAppendEntry> entries = {
+            {k_ring0.data<bf16_t>(), v_ring0.data<bf16_t>(), 0u, 3u, 6u},
+            {k_ring1.data<bf16_t>(), v_ring1.data<bf16_t>(), 3u, 4u, 2u},
+        };
+        check(shelf::kernel::launch_dflash2_kv_ring_append_batch_bf16(
+                  k_src.data<bf16_t>(), v_src.data<bf16_t>(), entries.data(),
+                  static_cast<uint32_t>(entries.size()), 4u, kv_features, capacity, 0u, stream) == hipSuccess,
+              "launch_dflash2_kv_ring_append_batch_bf16");
+        check(hipStreamSynchronize(stream) == hipSuccess, "batch ring sync");
+        std::vector<bf16_t> out_k0(capacity * kv_features), out_v1(capacity * kv_features);
+        check(hipMemcpy(out_k0.data(), k_ring0.data<bf16_t>(), out_k0.size() * sizeof(bf16_t), hipMemcpyDeviceToHost) == hipSuccess, "batch d2h k0");
+        check(hipMemcpy(out_v1.data(), v_ring1.data<bf16_t>(), out_v1.size() * sizeof(bf16_t), hipMemcpyDeviceToHost) == hipSuccess, "batch d2h v1");
+        bool ok = true;
+        for (uint32_t r = 0u; r < 3u; ++r) {
+            const uint32_t slot = (6u + r) % capacity;
+            for (uint32_t f = 0u; f < kv_features; ++f) {
+                if (out_k0[slot * kv_features + f].data != hk[r * kv_features + f].data) ok = false;
+            }
+        }
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            const uint32_t slot = (2u + r) % capacity;
+            for (uint32_t f = 0u; f < kv_features; ++f) {
+                if (out_v1[slot * kv_features + f].data != hv[(3u + r) * kv_features + f].data) ok = false;
+            }
+        }
+        check(ok, "kv_ring_append_batch_bf16 exact match");
+    }
+
     shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
     const shelf::Status shutdown = arena.shutdown();
     check(shutdown.ok(), "arena shutdown: " + shutdown.message());

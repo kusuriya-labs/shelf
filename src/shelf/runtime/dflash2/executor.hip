@@ -348,6 +348,7 @@ Result<DFlash2Executor> create_dflash2_executor(
     }
     ex.proposal_distributor = exec_config.proposal_distributor;
     ex.proposal_sharded = exec_config.proposal_distributor != nullptr;
+    ex.need_proposal_normalizers = exec_config.need_proposal_normalizers;
 
     const std::size_t rows = ex.max_rows;
     const std::size_t ctx_rows = ex.max_context_rows;
@@ -1576,7 +1577,8 @@ Status dflash2_select_draft_tokens(
             draft_hidden, static_cast<uint32_t>(hidden), draft,
             executor.proposal_topk_ids.data<int32_t>(),
             executor.proposal_topk_logits.data<float>(),
-            executor.proposal_vocab_stats.data<float>(), stream);
+            executor.need_proposal_normalizers ? executor.proposal_vocab_stats.data<float>() : nullptr,
+            stream);
         if (!st.ok()) return st;
         return dflash2_run_candidate_selector(
             executor, executor.selector_hidden_proj.data<bf16_t>(),
@@ -2094,9 +2096,28 @@ Status dflash2_select_draft_tokens_batch(
     hipStream_t stream) {
     const DFlash2Config& config = *executor.config;
     const bool single = stage.request_count == 1u;
-    const uint32_t total_rows = stage.total_rows - static_cast<uint32_t>(single);
+    const bool compact_drafts = !single && !executor.need_proposal_normalizers &&
+        stage.total_rows > stage.request_count && stage.max_block_rows > 1u;
+    const uint32_t total_rows = compact_drafts
+        ? (stage.total_rows - stage.request_count)
+        : (stage.total_rows - static_cast<uint32_t>(single));
     const uint32_t hidden = static_cast<uint32_t>(config.hidden_size);
-    if (single) final_hidden += hidden;
+    const bf16_t* select_hidden = final_hidden;
+    if (single) {
+        select_hidden = final_hidden + hidden;
+    } else if (compact_drafts) {
+        bf16_t* scratch = final_hidden != executor.backbone_hidden_a.data<bf16_t>()
+            ? executor.backbone_hidden_a.data<bf16_t>()
+            : executor.backbone_hidden_b.data<bf16_t>();
+        const hipError_t cerr = shelf::kernel::launch_dflash2_compact_draft_hidden_bf16(
+            final_hidden, scratch, requests, stage.request_count,
+            stage.max_block_rows - 1u, hidden, stream);
+        if (cerr != hipSuccess) {
+            return Status::hip_error("dflash2 compact draft hidden launch",
+                                     hipGetErrorString(cerr), __FILE__, __LINE__);
+        }
+        select_hidden = scratch;
+    }
     const uint32_t rank = static_cast<uint32_t>(config.selector_rank);
     const uint32_t vocab = static_cast<uint32_t>(config.vocab_size);
     const uint32_t local_vocab = executor.local_vocab;
@@ -2109,14 +2130,14 @@ Status dflash2_select_draft_tokens_batch(
     }
 
     const auto gemm = select_bf16_gemm(projection, total_rows, hidden,
-                                       projection.bf16.data<void>(), final_hidden);
+                                       projection.bf16.data<void>(), select_hidden);
     if (!gemm) {
         return Status::unsupported(
             "dflash2 selector hidden projection has no exact bf16 gemm geometry", __FILE__,
             __LINE__);
     }
     hipError_t err = shelf::kernel::launch_gemm_bf16(
-        *gemm, projection.bf16.data<bf16_t>(), final_hidden,
+        *gemm, projection.bf16.data<bf16_t>(), select_hidden,
         executor.selector_hidden_proj.data<bf16_t>(), shelf::kernel::Bf16GemmOutputDType::BF16,
         total_rows, projection.rows, projection.cols, hidden, rank, stream);
     if (err != hipSuccess) {
@@ -2128,12 +2149,13 @@ Status dflash2_select_draft_tokens_batch(
     const bool distributed = executor.proposal_distributor != nullptr;
     if (distributed) {
         st = executor.proposal_distributor->distribute(
-            final_hidden, hidden, total_rows, executor.proposal_topk_ids.data<int32_t>(),
+            select_hidden, hidden, total_rows, executor.proposal_topk_ids.data<int32_t>(),
             executor.proposal_topk_logits.data<float>(),
-            executor.proposal_vocab_stats.data<float>(), stream);
+            executor.need_proposal_normalizers ? executor.proposal_vocab_stats.data<float>() : nullptr,
+            stream);
         if (!st.ok()) return st;
     } else {
-        st = lm_head_logits(executor, *executor.target_lm_head, final_hidden, total_rows,
+        st = lm_head_logits(executor, *executor.target_lm_head, select_hidden, total_rows,
                             executor.proposal_logits.data<float>(), local_vocab, stream, true);
         if (!st.ok()) return st;
     }
@@ -2151,7 +2173,8 @@ Status dflash2_select_draft_tokens_batch(
     args.rank = rank;
     args.top_k = top_k;
     args.vocab_size = vocab;
-    args.first_draft_row = single ? 0u : 1u;
+    args.first_draft_row = (single || compact_drafts) ? 0u : 1u;
+    args.compact_draft_rows = compact_drafts;
     args.requests = requests;
     args.request_count = stage.request_count;
     err = shelf::kernel::launch_dflash2_candidate_selector(args, stream);
@@ -2531,6 +2554,201 @@ Status dflash2_append_target_taps_batch(
         DFlash2ContextState& context = *requests[i].context;
         context.length = std::min(static_cast<uint32_t>(config.sliding_window), context.length + 1u);
         ++context.next_position;
+    }
+    return Status::make_ok();
+}
+
+Status dflash2_append_target_taps_multi(
+    DFlash2Executor& executor,
+    const bf16_t* const* target_taps_base,
+    uint32_t tap_count,
+    const DFlash2MultiTapAppendSlot* slots,
+    uint32_t slot_count,
+    hipStream_t stream) {
+    if (slot_count == 0u) return Status::make_ok();
+    if (!executor.initialized || executor.config == nullptr || executor.weights == nullptr ||
+        target_taps_base == nullptr || slots == nullptr) {
+        return Status::invalid_argument("dflash2 multi tap append is not initialized", __FILE__, __LINE__);
+    }
+    const DFlash2Config& config = *executor.config;
+    if (tap_count != config.num_target_layer_ids) {
+        return Status::invalid_argument("dflash2 multi tap count mismatch", __FILE__, __LINE__);
+    }
+    for (uint32_t t = 0u; t < tap_count; ++t) {
+        if (target_taps_base[t] == nullptr) {
+            return Status::invalid_argument("dflash2 multi tap pointer is null", __FILE__, __LINE__);
+        }
+    }
+    const uint32_t hidden = static_cast<uint32_t>(config.hidden_size);
+    const uint32_t kv_features = static_cast<uint32_t>(config.attention_kv_rows());
+    const uint32_t head_dim = static_cast<uint32_t>(config.head_dim);
+    const uint32_t capacity = static_cast<uint32_t>(config.ring_capacity());
+    const uint32_t concat_stride = static_cast<uint32_t>(executor.target_concat.dim(1));
+    const uint32_t max_chunk_rows = std::min<uint32_t>(
+        executor.max_rows, static_cast<uint32_t>(executor.target_feature.dim(0)));
+
+    std::size_t idx = 0u;
+    while (idx < slot_count) {
+        if (slots[idx].rows == 0u) {
+            ++idx;
+            continue;
+        }
+        if (slots[idx].rows > max_chunk_rows) {
+            const DFlash2MultiTapAppendSlot& s = slots[idx];
+            if (s.context == nullptr) {
+                return Status::invalid_argument("dflash2 multi tap context is null", __FILE__, __LINE__);
+            }
+            std::array<const bf16_t*, shelf::kernel::kDFlash2MaxTargetTaps> ptrs{};
+            for (uint32_t t = 0u; t < tap_count; ++t) {
+                ptrs[t] = target_taps_base[t] + static_cast<std::size_t>(s.src_row_begin) * hidden;
+            }
+            Status st = dflash2_append_target_taps(
+                executor, *s.context, ptrs.data(), tap_count, s.rows, s.position_start, stream);
+            if (!st.ok()) return st;
+            ++idx;
+            continue;
+        }
+
+        std::vector<uint32_t> src_rows;
+        std::vector<shelf::kernel::DFlash2RequestDescriptor> descs;
+        std::vector<shelf::kernel::DFlash2KvRingAppendEntry> ring_entries;
+        std::vector<std::size_t> chunk_indices;
+        uint32_t total_rows = 0u;
+        uint32_t max_slot_rows = 0u;
+        while (idx < slot_count) {
+            const DFlash2MultiTapAppendSlot& s = slots[idx];
+            if (s.rows == 0u) {
+                ++idx;
+                continue;
+            }
+            if (total_rows + s.rows > max_chunk_rows || descs.size() >= executor.max_rows) {
+                break;
+            }
+            if (s.context == nullptr || !s.context->initialized ||
+                s.context->next_position != s.position_start ||
+                s.context->num_layers != config.num_hidden_layers ||
+                s.context->capacity != capacity ||
+                s.context->kv_features != kv_features) {
+                return Status::invalid_argument("dflash2 multi tap context mismatch", __FILE__, __LINE__);
+            }
+            if (s.rows > capacity) {
+                break;
+            }
+            shelf::kernel::DFlash2RequestDescriptor desc{};
+            desc.row_begin = total_rows;
+            desc.block_rows = s.rows;
+            desc.block_position_start = s.position_start;
+            descs.push_back(desc);
+
+            shelf::kernel::DFlash2KvRingAppendEntry entry{};
+            entry.k_ring = s.context->k_ring.data<bf16_t>();
+            entry.v_ring = s.context->v_ring.data<bf16_t>();
+            entry.row_begin = total_rows;
+            entry.rows = s.rows;
+            entry.position_start = s.position_start;
+            ring_entries.push_back(entry);
+
+            for (uint32_t r = 0u; r < s.rows; ++r) {
+                src_rows.push_back(s.src_row_begin + r);
+            }
+            chunk_indices.push_back(idx);
+            total_rows += s.rows;
+            if (s.rows > max_slot_rows) max_slot_rows = s.rows;
+            ++idx;
+        }
+        if (total_rows == 0u) continue;
+
+        if (descs.size() == 1u) {
+            const DFlash2MultiTapAppendSlot& s = slots[chunk_indices[0]];
+            std::array<const bf16_t*, shelf::kernel::kDFlash2MaxTargetTaps> ptrs{};
+            for (uint32_t t = 0u; t < tap_count; ++t) {
+                ptrs[t] = target_taps_base[t] + static_cast<std::size_t>(s.src_row_begin) * hidden;
+            }
+            Status st = dflash2_append_target_taps(
+                executor, *s.context, ptrs.data(), tap_count, s.rows, s.position_start, stream);
+            if (!st.ok()) return st;
+            continue;
+        }
+
+        const uint32_t chunk_slots = static_cast<uint32_t>(descs.size());
+        void* descriptor_device = executor.batch_descriptors.data<uint8_t>();
+        hipError_t err = hipMemcpyAsync(
+            descriptor_device, descs.data(),
+            static_cast<std::size_t>(chunk_slots) * sizeof(shelf::kernel::DFlash2RequestDescriptor),
+            hipMemcpyHostToDevice, stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("dflash2 multi tap descriptor upload",
+                                     hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        const auto* descriptor_ptr =
+            static_cast<const shelf::kernel::DFlash2RequestDescriptor*>(descriptor_device);
+
+        err = shelf::kernel::launch_dflash2_feature_concat_gather(
+            target_taps_base, tap_count, hidden, src_rows.data(), total_rows,
+            executor.target_concat.data<bf16_t>(), concat_stride, stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("dflash2 multi tap feature concat",
+                                     hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        Status st = executor_linear(
+            executor, executor.weights->fc,
+            executor.target_concat.data<bf16_t>(), concat_stride,
+            executor.target_fc.data<bf16_t>(),
+            static_cast<uint32_t>(executor.target_fc.dim(1)),
+            total_rows, "fc", stream);
+        if (!st.ok()) return st;
+        err = shelf::kernel::launch_dflash2_rmsnorm_direct_bf16(
+            executor.target_fc.data<bf16_t>(),
+            executor.weights->hidden_norm_weight.data<bf16_t>(),
+            executor.target_feature.data<bf16_t>(), total_rows, hidden, hidden,
+            config.rms_norm_eps, stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("dflash2 multi tap feature norm",
+                                     hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        for (uint32_t layer_index = 0u; layer_index < config.num_hidden_layers; ++layer_index) {
+            const DFlash2LayerWeights& layer = executor.weights->layers[layer_index];
+            st = executor_linear(
+                executor, layer.attn_k_proj, executor.target_feature.data<bf16_t>(), hidden,
+                executor.k_ctx_raw.data<bf16_t>(), kv_features, total_rows,
+                "k_ctx_proj", stream, false);
+            if (!st.ok()) return st;
+            st = executor_linear(
+                executor, layer.attn_v_proj, executor.target_feature.data<bf16_t>(), hidden,
+                executor.v_ctx.data<bf16_t>(), kv_features, total_rows,
+                "v_ctx_proj", stream, false);
+            if (!st.ok()) return st;
+            st = layer_rmsnorm_direct(
+                executor.k_ctx_raw.data<bf16_t>(), layer.attn_k_norm_weight,
+                executor.k_ctx_norm.data<bf16_t>(), total_rows, kv_features,
+                head_dim, config.rms_norm_eps, "k_ctx_norm", stream);
+            if (!st.ok()) return st;
+            err = shelf::kernel::launch_dflash2_rope_positions_bf16(
+                executor.k_ctx_norm.data<bf16_t>(), kv_features,
+                executor.k_ctx_rope.data<bf16_t>(), kv_features,
+                descriptor_ptr, chunk_slots, max_slot_rows,
+                kv_features, head_dim, config.rope_theta, stream);
+            if (err != hipSuccess) {
+                return Status::hip_error("dflash2 multi tap context rope",
+                                         hipGetErrorString(err), __FILE__, __LINE__);
+            }
+            const std::size_t layer_offset =
+                static_cast<std::size_t>(layer_index) * capacity * kv_features;
+            err = shelf::kernel::launch_dflash2_kv_ring_append_batch_bf16(
+                executor.k_ctx_rope.data<bf16_t>(), executor.v_ctx.data<bf16_t>(),
+                ring_entries.data(), chunk_slots, max_slot_rows,
+                kv_features, capacity, layer_offset, stream);
+            if (err != hipSuccess) {
+                return Status::hip_error("dflash2 multi tap context append",
+                                         hipGetErrorString(err), __FILE__, __LINE__);
+            }
+        }
+        const uint32_t window = static_cast<uint32_t>(config.sliding_window);
+        for (std::size_t ci : chunk_indices) {
+            DFlash2ContextState& context = *slots[ci].context;
+            context.length = std::min(window, context.length + slots[ci].rows);
+            context.next_position += slots[ci].rows;
+        }
     }
     return Status::make_ok();
 }

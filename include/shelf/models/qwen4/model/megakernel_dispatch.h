@@ -55,6 +55,7 @@ bool qwen4_flashnext_megakernel_graph_compatible(
     uint64_t program_fingerprint);
 
 bool qwen4_flashnext_megakernel_eligible(const execution::HostExecutionContext& ctx);
+uint32_t qwen4_flashnext_verify_batch_row_budget(uint32_t kv_dtype) noexcept;
 Result<bool> try_qwen4_flashnext_megakernel(const runtime::Program& program,
                                             execution::HostExecutionContext& ctx,
                                             hipStream_t stream,

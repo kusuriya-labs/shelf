@@ -382,6 +382,7 @@ struct DFlash2SpecBatchSlot {
     int32_t stop_after_token = -1;
     bool disable_tree = false;
     bool batch_anchor_only = false;
+    bool skip_context_append = false;
     uint32_t max_verify_rows = UINT32_MAX;
     int32_t phase_boundary = -1;
 };
@@ -436,6 +437,7 @@ struct DFlash2SpecBatchPrepared {
     uint32_t total_rows = 0u;
     uint32_t tree_budget = 0u;
     bool tree_mode = false;
+    bool pure_decode_mode = false;
     bool bridge = false;
     bool batch_timing = false;
     bool verify_events_recorded = false;

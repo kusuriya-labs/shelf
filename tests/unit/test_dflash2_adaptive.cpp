@@ -313,8 +313,8 @@ static int verify_budget_tests() {
         check(total_rows <= kBudget, "total verify rows stay within 64-row megakernel budget");
     }
 
-    constexpr uint32_t kAutoBudget = 32u;
-    for (uint32_t c : {1u, 4u, 8u, 16u, 17u}) {
+    constexpr uint32_t kAutoBudget = 16u;
+    for (uint32_t c : {1u, 2u, 4u, 5u, 6u, 8u, 16u}) {
         std::vector<rt::RuntimeRequest> reqs(c);
         std::vector<rt::RuntimeRequest*> active;
         active.reserve(c);
@@ -335,15 +335,16 @@ static int verify_budget_tests() {
         for (const auto& req : reqs) {
             total_rows += req.dflash->adaptive_rows;
             if (req.dflash->adaptive_rows > 1u) ++speculating;
-            if (c == 8u) {
-                check(req.dflash->adaptive_rows == 4u, "auto B=32 c=8 balances K=3 (4 rows)");
-            } else if (c == 16u) {
-                check(req.dflash->adaptive_rows == 2u, "auto B=32 c=16 balances K=1 (2 rows)");
+            if (c == 4u) {
+                check(req.dflash->adaptive_rows == 4u, "auto B=16 c=4 balances K=3 (4 rows)");
+            } else if (c == 5u) {
+                check(req.dflash->adaptive_rows == 3u || req.dflash->adaptive_rows == 4u,
+                      "auto B=16 c=5 balances K=2..3");
             }
         }
-        if (c == 17u) {
-            check(speculating == 0u && total_rows == 17u,
-                  "auto B=32 c=17 falls back cleanly to AR");
+        if (c == 6u) {
+            check(speculating == 0u && total_rows == 6u,
+                  "auto B=16 c=6 falls back cleanly to AR");
             reqs.back().dflash.reset();
             reqs.back().pending_decode_token = 42;
             rt::select_dflash2_adaptive(active, binding, config, round, kAutoBudget, true);
@@ -353,10 +354,13 @@ static int verify_budget_tests() {
             active.pop_back();
             rt::select_dflash2_adaptive(active, binding, config, round, kAutoBudget, true);
             check(std::all_of(active.begin(), active.end(), [](const auto* r) {
-                      return r->dflash->adaptive_rows == 2u;
-                  }), "the same sessions resume drafting when concurrency returns to 16");
+                      return r->dflash->adaptive_rows >= 3u;
+                  }), "the same sessions resume drafting when concurrency returns to 5");
+        } else if (c >= 8u) {
+            check(speculating == 0u && total_rows == c,
+                  "auto B=16 c>=8 stays in clean AR fallback");
         }
-        check(total_rows <= kAutoBudget, "auto B=32 stays within 32-row budget");
+        check(total_rows <= std::max(kAutoBudget, c), "auto B=16 stays within 16-row budget");
     }
     return g_failures;
 }

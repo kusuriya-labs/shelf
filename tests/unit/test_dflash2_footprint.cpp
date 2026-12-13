@@ -106,10 +106,12 @@ int main() {
           "8 restores legacy feature rows");
     check(dflash2_prefill_rows(config, 1u, "256", rows) && rows == 256u,
           "256 explicitly enables feature rows");
-    check(dflash2_prefill_rows(config, 2u, nullptr, rows) && rows == 0u,
-          "tensor parallel defaults to the legacy capacity");
-    check(dflash2_prefill_rows(config, 2u, "256", rows) && rows == 0u,
-          "tensor parallel falls back");
+    check(dflash2_prefill_rows(config, 2u, nullptr, rows) && rows == 256u,
+          "tensor parallel defaults to 256 feature rows");
+    check(dflash2_prefill_rows(config, 2u, "256", rows) && rows == 256u,
+          "tensor parallel explicitly enables 256 feature rows");
+    check(dflash2_prefill_rows(config, 2u, "8", rows) && rows == 0u,
+          "tensor parallel honors legacy 8-row override");
     DFlash2Config unsupported = config;
     unsupported.sliding_window = 255u;
     check(dflash2_prefill_rows(unsupported, 1u, nullptr, rows) && rows == 0u,

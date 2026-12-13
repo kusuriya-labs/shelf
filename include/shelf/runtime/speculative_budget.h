@@ -91,7 +91,8 @@ bool parse_spec_budget_policy(std::string_view raw, SpecBudgetPolicy& out) noexc
 
 bool spec_auto_ar_fallback_triggered(
     uint32_t active_sessions,
-    uint32_t effective_budget) noexcept;
+    uint32_t effective_budget,
+    SpecEngineKind engine = SpecEngineKind::Mtp) noexcept;
 
 uint32_t default_mtp_auto_verify_budget(
     uint32_t model_verify_row_budget,

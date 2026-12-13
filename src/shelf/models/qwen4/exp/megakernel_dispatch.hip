@@ -2235,6 +2235,10 @@ Result<bool> try_qwen4_flashnext_megakernel(const Program& program, HostExecutio
     return true;
 }
 
+uint32_t qwen4_flashnext_verify_batch_row_budget(uint32_t kv_dtype) noexcept {
+    return kv_dtype == static_cast<uint32_t>(KVCacheDType::ROTG4) ? 64u : 0u;
+}
+
 Result<bool> try_qwen4_flashnext_megakernel_single(const Program& program,
                                                    HostExecutionContext& ctx,
                                                    hipStream_t stream) {

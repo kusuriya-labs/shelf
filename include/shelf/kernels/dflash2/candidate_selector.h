@@ -51,6 +51,7 @@ struct DFlash2CandidateSelectorArgs {
     const DFlash2RequestDescriptor* requests = nullptr;
     uint32_t request_count = 0;
     uint32_t first_draft_row = 1u;
+    bool compact_draft_rows = false;
     const int8_t* predecessor_codes = nullptr;
     const fp16_t* predecessor_scales = nullptr;
     const int8_t* successor_codes = nullptr;

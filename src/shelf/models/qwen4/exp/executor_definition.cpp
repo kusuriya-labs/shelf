@@ -134,7 +134,8 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
             &::shelf::qwen4::qwen4_flashnext_megakernel_graph_compatible;
         exec_config.custom_decode.destroy_cache =
             &::shelf::qwen4::destroy_qwen4_flashnext_megakernel_cache_opaque;
-        exec_config.custom_decode.verify_batch_row_budget = nullptr;
+        exec_config.custom_decode.verify_batch_row_budget =
+            &::shelf::qwen4::qwen4_flashnext_verify_batch_row_budget;
         exec_config.custom_decode.require_zero_target_taps = false;
         exec_config.custom_decode.prefer_full_prefill_without_prefix_cache = true;
         exec_config.custom_decode.verify_draft_cap = 0u;

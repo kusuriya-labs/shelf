@@ -991,17 +991,26 @@ Result<StepResult> ContinuousBatcher::step() {
         kv_state = build_kv_banker_state();
     }
 
+    const uint64_t prefill_chunk_budget = std::max<uint64_t>(1u, config_.max_num_batched_tokens);
+    const uint64_t remaining_prefill_intervals =
+        config_.prefill_decode_interval > prefill_chunks_since_decode_
+            ? static_cast<uint64_t>(config_.prefill_decode_interval - prefill_chunks_since_decode_)
+            : 0u;
+    const uint64_t prefill_token_budget = remaining_prefill_intervals * prefill_chunk_budget;
     std::size_t process = 0;
     for (auto& request : requests_) {
-        if (!dflash2_available() || decode_due || (dflash_prefilled_requests != 0u && config_.prefill_decode_interval != 0u &&
-            static_cast<uint64_t>(prefill_chunks_since_decode_) + dflash_prefilled_requests >=
-                config_.prefill_decode_interval)) break;
+        if (!dflash2_available() || decode_due ||
+            (dflash_prefilled_requests != 0u && config_.prefill_decode_interval != 0u &&
+             dflash_prefilled_tokens >= prefill_token_budget)) break;
         if (request.state != RequestState::Active) continue;
         const auto index = process++;
         if (!request.dflash || request.dflash->ready || request.finish_reason != FinishReason::None) continue;
         const uint32_t prompt = static_cast<uint32_t>(request.input_tokens.size());
+        const uint32_t uncached = prompt - request.restored_tokens;
+        if (dflash_prefilled_requests != 0u && config_.prefill_decode_interval != 0u &&
+            dflash_prefilled_tokens + uncached > prefill_token_budget) break;
         const uint32_t additional = additional_kv_pages(request.sequence.position,
-            static_cast<uint32_t>(request.sequence.block_table.size()), prompt - request.restored_tokens,
+            static_cast<uint32_t>(request.sequence.block_table.size()), uncached,
             config_.page_tokens);
         if (banker_mode && !can_grant_pages(kv_state, index, additional)) continue;
         auto st = open_dflash2_session(request);
@@ -1011,17 +1020,21 @@ Result<StepResult> ContinuousBatcher::step() {
             if (!cleanup.ok()) return cleanup;
             --process;
         } else {
-            dflash_prefilled_tokens += prompt - request.restored_tokens;
+            dflash_prefilled_tokens += uncached;
             ++dflash_prefilled_requests;
         }
         kv_state = build_kv_banker_state();
     }
 
     if (dflash_prefilled_requests > 0u) {
-        if (config_.prefill_decode_interval != 0u)
+        if (config_.prefill_decode_interval != 0u) {
+            const uint64_t chunks = std::max<uint64_t>(
+                1u, (static_cast<uint64_t>(dflash_prefilled_tokens) + prefill_chunk_budget - 1u) /
+                        prefill_chunk_budget);
             prefill_chunks_since_decode_ = static_cast<uint32_t>(std::min<uint64_t>(
-                config_.prefill_decode_interval, static_cast<uint64_t>(prefill_chunks_since_decode_) +
-                dflash_prefilled_requests));
+                config_.prefill_decode_interval,
+                static_cast<uint64_t>(prefill_chunks_since_decode_) + chunks));
+        }
         return StepResult{true, dflash_prefilled_tokens, dflash_prefilled_requests};
     }
 
@@ -1238,6 +1251,12 @@ Result<StepResult> ContinuousBatcher::step() {
                     continue;
                 }
                 DFlash2SpecDecoder& decoder = *request->dflash->decoder;
+                if (decoder.context != nullptr &&
+                    decoder.context->next_position != scheduled.prefix_tokens) {
+                    const Status rst = dflash2::dflash2_context_reset(
+                        *decoder.context, scheduled.prefix_tokens);
+                    if (!rst.ok()) return fail(rst);
+                }
                 dflash2::DFlash2TargetTapAppendRequest tap_request;
                 tap_request.context = decoder.context;
                 tap_request.position = scheduled.prefix_tokens;
@@ -1510,7 +1529,7 @@ Result<StepResult> ContinuousBatcher::step() {
                     static_cast<uint32_t>(mixed_requests.size());
                 mixed_batch.num_tokens = prepared.total_rows;
                 mixed_batch.speculative_verify = true;
-                mixed_batch.sampled_ids_only = false;
+                mixed_batch.sampled_ids_only = config_.sampled_ids_only;
                 auto fail_mixed_batch = [&](const Status& err, bool poison_decode) -> Status {
                     Status finish_err = Status::make_ok();
                     if (poison_decode) {
@@ -2324,7 +2343,9 @@ Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
     }
     auto prefill_result = dflash2_spec_prefill(
         *session.decoder, request.input_tokens.data(), prompt_count,
-        request.restored_tokens, 0u, save_input_boundary,
+        request.restored_tokens, 0u,
+        prefix_cache_ != nullptr ? std::function<void(uint32_t)>(save_input_boundary)
+                                 : std::function<void(uint32_t)>{},
         first_checkpoint, second_checkpoint,
         request.grammar_delayed ? nullptr : request.token_bitmask,
         inline_tail_ptr, request.prefix_junction_position);
@@ -2462,7 +2483,9 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
             bcfg.policy = dflash_.budget_policy;
             bcfg.engine = SpecEngineKind::DFlash2;
             bcfg.auto_ar_fallback = auto_ar_fallback;
-            if (!(auto_ar_fallback && spec_auto_ar_fallback_triggered(active_count, verify_row_budget))) {
+            if (!(auto_ar_fallback &&
+                  spec_auto_ar_fallback_triggered(active_count, verify_row_budget,
+                                                  SpecEngineKind::DFlash2))) {
                 (void)allocate_spec_draft_budget(budget_sessions, bcfg, allocated);
             }
             for (std::size_t idx = 0u; idx < req_ids.size(); ++idx) {
@@ -2560,6 +2583,17 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
         slot.remaining_tokens = remaining;
         slot.page_tokens =
             request->prefix_capture != 0u ? config_.page_tokens : 0u;
+        const uint32_t ar_check_count =
+            dflash_.adaptive && state.adaptive_batch_size != 0u ? state.adaptive_batch_size : active_count;
+        const bool dflash_auto_ar = auto_ar_fallback &&
+            spec_auto_ar_fallback_triggered(ar_check_count, verify_row_budget,
+                                            SpecEngineKind::DFlash2);
+        slot.skip_context_append = dflash_auto_ar && slot.num_drafts == 0u &&
+            slot.page_tokens == 0u && !request->structured_dflash;
+        if (!slot.skip_context_append && slot.decoder->context != nullptr &&
+            slot.decoder->context->next_position != slot.decoder->sequence->position) {
+            slot.num_drafts = 0u;
+        }
         if (slot.page_tokens != 0u && dflash2_can_capture_boundary(*slot.decoder))
             slot.capture_boundary = [this, request] { prefix_capture_after_step(*request); };
         slot.thinking_allowance = allowance;

@@ -335,9 +335,13 @@ Result<std::unique_ptr<TpRankRuntime::PreparedRank>> TpRankRuntime::prepare(
                 config.max_scheduled_requests, spec_config.tree_budget);
             const uint32_t proposal_rows = std::max<uint32_t>(
                 static_cast<uint32_t>(block_size), batch_rows);
+            const char* df_coarse = std::getenv("SHELF_DFLASH2_COARSE_HEAD");
+            const bool coarse_head_enabled =
+                df_coarse == nullptr || std::strcmp(df_coarse, "0") != 0;
             tp_proposal_bytes = dflash2::proposal_shard_bytes(
                 *rank_head, proposal_rows, static_cast<uint32_t>(rank_head->rows),
-                static_cast<uint32_t>(config.drafter_config->selector_top_k));
+                static_cast<uint32_t>(config.drafter_config->selector_top_k),
+                coarse_head_enabled);
             if (!is_rank0) {
                 tp_proposal_bytes += dflash2::proposal_peer_bytes(
                     proposal_rows, static_cast<uint32_t>(config.drafter_config->hidden_size));

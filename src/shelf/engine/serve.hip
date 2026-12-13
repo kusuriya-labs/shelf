@@ -2173,8 +2173,12 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
                 proposal_config.top_k = static_cast<uint32_t>(config.dflash_config.selector_top_k);
                 proposal_config.hidden_stride =
                     static_cast<uint32_t>(config.dflash_config.hidden_size);
+                const char* df_coarse_tp = std::getenv("SHELF_DFLASH2_COARSE_HEAD");
                 proposal_config.max_rows = std::max<uint32_t>(
                     static_cast<uint32_t>(config.dflash_config.block_size), batch_max_rows);
+                proposal_config.enable_coarse_head =
+                    !self.state.config_.require_exact_logits &&
+                    (df_coarse_tp == nullptr || std::strcmp(df_coarse_tp, "0") != 0);
                 auto proposal_result =
                     runtime::dflash2::DFlash2TpProposal::create(proposal_config);
                 if (!proposal_result.ok()) return proposal_result.status();
@@ -2245,6 +2249,9 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
             static_cast<uint32_t>(config.dflash_config.sliding_window);
         draft_config.max_prefill_feature_rows = self.state.config_.dflash2_prefill_rows;
         draft_config.proposal_distributor = self.dflash_tp_proposal.get();
+        draft_config.need_proposal_normalizers =
+            self.state.config_.dflash2_tree_budget != 0u ||
+            self.state.config_.dflash2_tree_budget_auto;
         draft_config.vocab_offset = head_vocab_offset;
         draft_config.local_vocab = head_local_vocab;
         draft_config.target_embed_shards = embed_config_shards;
@@ -2423,10 +2430,13 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
             : self.state.config_.spec_budget_policy;
         const auto budget_hook =
             self.state.executor().config.custom_decode.verify_batch_row_budget;
+        const bool budget_hook_eligible =
+            budget_hook != nullptr && !self.state.executor().cpu_moe &&
+            self.state.executor().value_trace == nullptr;
         const uint32_t model_verify_budget =
             self.mtp.wide_verify
                 ? executor_verify_budget
-                : (budget_hook != nullptr
+                : (budget_hook_eligible
                        ? budget_hook(self.state.executor().host_model_state.kv_dtype)
                        : 0u);
         self.mtp.auto_verify_budget = runtime::default_mtp_auto_verify_budget(

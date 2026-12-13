@@ -26,6 +26,7 @@ struct DFlash2TpProposalConfig {
     uint32_t top_k = 0;
     uint32_t hidden_stride = 0;
     uint32_t max_rows = 0;
+    bool enable_coarse_head = false;
 };
 
 Result<std::vector<std::size_t>> proposal_shard_ranks(

@@ -64,6 +64,7 @@ struct DFlash2ExecutorConfig {
     const void* shared_head_screen_source = nullptr;
     shelf::kernel::HeadScreenMode shared_head_screen_mode = shelf::kernel::HeadScreenMode::Off;
     uint32_t shared_head_screen_hot = 0;
+    bool need_proposal_normalizers = true;
     hipStream_t init_stream = nullptr;
 };
 
@@ -81,6 +82,7 @@ struct DFlash2Executor {
     uint32_t vocab_offset = 0;
     uint32_t local_vocab = 0;
     bool proposal_sharded = false;
+    bool need_proposal_normalizers = true;
     DFlash2ProposalDistributor* proposal_distributor = nullptr;
 
     gpu::Tensor target_concat;
@@ -324,6 +326,21 @@ Status dflash2_append_target_taps_batch(
     DFlash2Executor& executor,
     const DFlash2TargetTapAppendRequest* requests,
     uint32_t request_count,
+    hipStream_t stream);
+
+struct DFlash2MultiTapAppendSlot {
+    DFlash2ContextState* context = nullptr;
+    uint32_t src_row_begin = 0u;
+    uint32_t rows = 0u;
+    uint32_t position_start = 0u;
+};
+
+Status dflash2_append_target_taps_multi(
+    DFlash2Executor& executor,
+    const bf16_t* const* target_taps_base,
+    uint32_t tap_count,
+    const DFlash2MultiTapAppendSlot* slots,
+    uint32_t slot_count,
     hipStream_t stream);
 
 Status dflash2_append_target_taps(

@@ -470,6 +470,55 @@ int main() {
         }
     }
 
+    {
+        const uint32_t opt_rows = 4u;
+        const uint32_t opt_vocab = 256u;
+        const uint32_t opt_k = 16u;
+        const uint32_t opt_hidden = 128u;
+        shelf::weights::MatrixWeight opt_head;
+        check(make_exl3_head(arena, opt_vocab, opt_hidden, 6u, true, 0u, opt_vocab, opt_head),
+              "opt topk head");
+        shelf::gpu::Tensor opt_hidden_t;
+        check(alloc<shelf::bf16_t>(arena, {opt_rows, opt_hidden}, opt_hidden_t), "opt hidden");
+        std::vector<shelf::bf16_t> h_hid(opt_rows * opt_hidden);
+        for (std::size_t i = 0; i < h_hid.size(); ++i) {
+            h_hid[i] = shelf::bf16_t{shelf::f32_to_bf16_rne(static_cast<float>((i % 19u) - 9.0f) * 0.05f)};
+        }
+        check(hipMemcpy(opt_hidden_t.data<shelf::bf16_t>(), h_hid.data(),
+                        h_hid.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess,
+              "opt hidden h2d");
+        auto ref_res = shelf::runtime::dflash2::create_proposal_shard_buffers(
+            arena, opt_head, opt_rows, opt_vocab, opt_k, false, stream);
+        auto opt_res = shelf::runtime::dflash2::create_proposal_shard_buffers(
+            arena, opt_head, opt_rows, opt_vocab, opt_k, true, stream);
+        check(ref_res.ok() && opt_res.ok(), "opt shard buffers");
+        if (ref_res.ok() && opt_res.ok()) {
+            ProposalShardBuffers ref_buf = ref_res.release();
+            ProposalShardBuffers opt_buf = opt_res.release();
+            check(shelf::runtime::dflash2::proposal_shard_compute(
+                      opt_head, ref_buf, opt_hidden_t.data<shelf::bf16_t>(), opt_hidden,
+                      opt_rows, 1000u, stream, true, false).ok(),
+                  "opt ref compute");
+            check(shelf::runtime::dflash2::proposal_shard_compute(
+                      opt_head, opt_buf, opt_hidden_t.data<shelf::bf16_t>(), opt_hidden,
+                      opt_rows, 1000u, stream, false, true).ok(),
+                  "opt chain compute without normalizers");
+            check(hipStreamSynchronize(stream) == hipSuccess, "opt sync");
+            std::vector<int32_t> ref_ids(opt_rows * opt_k), opt_ids(opt_rows * opt_k);
+            check(hipMemcpy(ref_ids.data(), ref_buf.topk_ids.data<int32_t>(),
+                            ref_ids.size() * sizeof(int32_t), hipMemcpyDeviceToHost) == hipSuccess,
+                  "ref ids d2h");
+            check(hipMemcpy(opt_ids.data(), opt_buf.topk_ids.data<int32_t>(),
+                            opt_ids.size() * sizeof(int32_t), hipMemcpyDeviceToHost) == hipSuccess,
+                  "opt ids d2h");
+            bool top1_ok = true;
+            for (uint32_t r = 0u; r < opt_rows; ++r) {
+                if (ref_ids[r * opt_k] != opt_ids[r * opt_k]) top1_ok = false;
+            }
+            check(top1_ok, "chain proposal shard top-1 matches reference");
+        }
+    }
+
     (void)hipStreamSynchronize(stream);
     (void)hipStreamDestroy(stream);
     (void)arena.shutdown();

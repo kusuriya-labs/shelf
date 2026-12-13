@@ -166,6 +166,114 @@ int main() {
     run_case(arena, stream, 8u, 4u, 20u);
     run_case(arena, stream, 8u, 2048u, 16387u, 8u);
 
+    {
+        const uint32_t total_src_rows = 12u;
+        const uint32_t tap_features = 16u;
+        const uint32_t tap_count = 5u;
+        const std::vector<uint32_t> src_rows = {0u, 3u, 4u, 7u, 11u};
+        const uint32_t out_rows = static_cast<uint32_t>(src_rows.size());
+        const uint32_t out_stride = tap_count * tap_features;
+        std::vector<shelf::gpu::Tensor> tap_tensors(tap_count);
+        std::vector<std::vector<bf16_t>> host_taps(tap_count);
+        std::vector<const bf16_t*> tap_ptrs(tap_count, nullptr);
+        for (uint32_t t = 0u; t < tap_count; ++t) {
+            check(alloc_bf16(arena, {total_src_rows, tap_features}, tap_tensors[t]), "gather tap alloc");
+            host_taps[t].resize(total_src_rows * tap_features);
+            for (uint32_t r = 0u; r < total_src_rows; ++r) {
+                for (uint32_t f = 0u; f < tap_features; ++f) {
+                    host_taps[t][r * tap_features + f] = bf16_t{f32_to_bf16_rne(
+                        static_cast<float>(t * 100u + r * 7u + f) * 0.125f)};
+                }
+            }
+            check(hipMemcpy(tap_tensors[t].data<bf16_t>(), host_taps[t].data(),
+                            host_taps[t].size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess,
+                  "gather tap upload");
+            tap_ptrs[t] = tap_tensors[t].data<bf16_t>();
+        }
+        shelf::gpu::Tensor out_tensor;
+        check(alloc_bf16(arena, {out_rows, out_stride}, out_tensor), "gather out alloc");
+        check(shelf::kernel::launch_dflash2_feature_concat_gather(
+                  tap_ptrs.data(), tap_count, tap_features, src_rows.data(), out_rows,
+                  out_tensor.data<bf16_t>(), out_stride, stream) == hipSuccess,
+              "launch_dflash2_feature_concat_gather");
+        check(hipStreamSynchronize(stream) == hipSuccess, "gather sync");
+        std::vector<bf16_t> got(out_rows * out_stride);
+        check(hipMemcpy(got.data(), out_tensor.data<bf16_t>(),
+                        got.size() * sizeof(bf16_t), hipMemcpyDeviceToHost) == hipSuccess,
+              "gather d2h");
+        bool ok = true;
+        for (uint32_t i = 0u; i < out_rows; ++i) {
+            const uint32_t sr = src_rows[i];
+            for (uint32_t t = 0u; t < tap_count; ++t) {
+                for (uint32_t f = 0u; f < tap_features; ++f) {
+                    const bf16_t want = host_taps[t][sr * tap_features + f];
+                    if (got[i * out_stride + t * tap_features + f].data != want.data) ok = false;
+                }
+            }
+        }
+        check(ok, "feature_concat_gather exact match");
+    }
+
+    {
+        const uint32_t hidden = 32u;
+        const uint32_t total_rows = 10u;
+        std::vector<shelf::kernel::DFlash2RequestDescriptor> descs(3u);
+        descs[0] = {};
+        descs[0].row_begin = 0u;
+        descs[0].block_rows = 4u;
+        descs[0].num_drafts = 3u;
+        descs[1] = {};
+        descs[1].row_begin = 4u;
+        descs[1].block_rows = 2u;
+        descs[1].num_drafts = 1u;
+        descs[2] = {};
+        descs[2].row_begin = 6u;
+        descs[2].block_rows = 4u;
+        descs[2].num_drafts = 3u;
+        const uint32_t compact_rows = total_rows - static_cast<uint32_t>(descs.size());
+        shelf::gpu::Tensor in_t, out_t;
+        check(alloc_bf16(arena, {total_rows, hidden}, in_t), "compact in alloc");
+        check(alloc_bf16(arena, {compact_rows, hidden}, out_t), "compact out alloc");
+        auto desc_view = arena.allocate_aligned(
+            descs.size() * sizeof(shelf::kernel::DFlash2RequestDescriptor), 128);
+        check(desc_view.ok(), "compact desc alloc");
+        auto desc_backing = desc_view.release();
+        auto* d_descs = static_cast<shelf::kernel::DFlash2RequestDescriptor*>(desc_backing.data());
+        check(hipMemcpy(d_descs, descs.data(),
+                        descs.size() * sizeof(shelf::kernel::DFlash2RequestDescriptor),
+                        hipMemcpyHostToDevice) == hipSuccess, "compact desc h2d");
+        std::vector<bf16_t> h_in(total_rows * hidden);
+        for (uint32_t r = 0u; r < total_rows; ++r) {
+            for (uint32_t h = 0u; h < hidden; ++h) {
+                h_in[r * hidden + h] = bf16_t{f32_to_bf16_rne(static_cast<float>(r * 31u + h) * 0.25f)};
+            }
+        }
+        check(hipMemcpy(in_t.data<bf16_t>(), h_in.data(),
+                        h_in.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess,
+              "compact in h2d");
+        check(shelf::kernel::launch_dflash2_compact_draft_hidden_bf16(
+                  in_t.data<bf16_t>(), out_t.data<bf16_t>(), d_descs,
+                  static_cast<uint32_t>(descs.size()), 3u, hidden, stream) == hipSuccess,
+              "launch_dflash2_compact_draft_hidden_bf16");
+        check(hipStreamSynchronize(stream) == hipSuccess, "compact sync");
+        std::vector<bf16_t> h_out(compact_rows * hidden);
+        check(hipMemcpy(h_out.data(), out_t.data<bf16_t>(),
+                        h_out.size() * sizeof(bf16_t), hipMemcpyDeviceToHost) == hipSuccess,
+              "compact d2h");
+        bool ok = true;
+        for (uint32_t i = 0u; i < descs.size(); ++i) {
+            const uint32_t dst_base = descs[i].row_begin - i;
+            for (uint32_t d = 0u; d < descs[i].block_rows - 1u; ++d) {
+                const uint32_t src_row = descs[i].row_begin + 1u + d;
+                const uint32_t dst_row = dst_base + d;
+                for (uint32_t h = 0u; h < hidden; ++h) {
+                    if (h_out[dst_row * hidden + h].data != h_in[src_row * hidden + h].data) ok = false;
+                }
+            }
+        }
+        check(ok, "compact_draft_hidden_bf16 exact match");
+    }
+
     shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
     const shelf::Status shutdown = arena.shutdown();
     check(shutdown.ok(), "arena shutdown: " + shutdown.message());
