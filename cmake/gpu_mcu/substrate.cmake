@@ -87,6 +87,27 @@ shelf_embed_gpu_mcu_worker_hsaco(
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(
+    hyper_connection
+    src/shelf/kernels/fused/hyper_connection.hip
+    shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/hyper_connection.h"
+)
+
+shelf_embed_gpu_mcu_worker_hsaco(
+    gdn_conv1d
+    src/shelf/kernels/optimized/gdn/conv1d.hip
+    shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/optimized/gdn/conv1d.h"
+)
+
+shelf_embed_gpu_mcu_worker_hsaco(
+    gdn_recurrence
+    src/shelf/kernels/optimized/gdn/recurrence_decode.hip
+    shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/optimized/gdn/recurrence.h"
+)
+
+shelf_embed_gpu_mcu_worker_hsaco(
     micro_fsm
     src/shelf/runtime/gpu_mcu/execution/micro_fsm.hip
     shelf_gpu_mcu

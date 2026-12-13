@@ -3,6 +3,9 @@
 
 #include <shelf_gpu_mcu_bf16_linear_pair_hsaco.inc>
 #include <shelf_gpu_mcu_exl3_grouped_hsaco.inc>
+#include <shelf_gpu_mcu_gdn_conv1d_hsaco.inc>
+#include <shelf_gpu_mcu_gdn_recurrence_hsaco.inc>
+#include <shelf_gpu_mcu_hyper_connection_hsaco.inc>
 #include <shelf_gpu_mcu_micro_fsm_hsaco.inc>
 #include <shelf_gpu_mcu_moe_combine_hsaco.inc>
 #include <shelf_gpu_mcu_moe_router_hsaco.inc>
@@ -49,6 +52,27 @@ GpuMcuWorkerImage gpu_mcu_bf16_linear_pair_image() {
     return GpuMcuWorkerImage{
         reinterpret_cast<const unsigned char*>(shelf_gpu_mcu_bf16_linear_pair_hsaco),
         shelf_gpu_mcu_bf16_linear_pair_hsaco_len,
+    };
+}
+
+GpuMcuWorkerImage gpu_mcu_hyper_connection_image() {
+    return GpuMcuWorkerImage{
+        reinterpret_cast<const unsigned char*>(shelf_gpu_mcu_hyper_connection_hsaco),
+        shelf_gpu_mcu_hyper_connection_hsaco_len,
+    };
+}
+
+GpuMcuWorkerImage gpu_mcu_gdn_conv1d_image() {
+    return GpuMcuWorkerImage{
+        reinterpret_cast<const unsigned char*>(shelf_gpu_mcu_gdn_conv1d_hsaco),
+        shelf_gpu_mcu_gdn_conv1d_hsaco_len,
+    };
+}
+
+GpuMcuWorkerImage gpu_mcu_gdn_recurrence_image() {
+    return GpuMcuWorkerImage{
+        reinterpret_cast<const unsigned char*>(shelf_gpu_mcu_gdn_recurrence_hsaco),
+        shelf_gpu_mcu_gdn_recurrence_hsaco_len,
     };
 }
 

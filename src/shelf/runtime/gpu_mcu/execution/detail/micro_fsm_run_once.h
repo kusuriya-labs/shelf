@@ -339,10 +339,12 @@ __device__ __forceinline__ uint32_t mcu_run_once(
 
     bool faulted = false;
     uint32_t pc = 0;
+    uint32_t stop_pc = node_count;
 
     if (ctx.resume_active != 0u) {
         ctx.resume_active = 0u;
         pc = ctx.resume_pc;
+        stop_pc = ctx.active_stop_pc != 0u ? ctx.active_stop_pc : node_count;
         supervisor = McuSupervisorState::running;
         if (ctx.resume_rule_idx != 0xFFFFFFFFu && mb != nullptr &&
             mcu_apply_moe_dynamic_bindings(host_state, state, pc,
@@ -398,6 +400,13 @@ __device__ __forceinline__ uint32_t mcu_run_once(
 #if defined(__GFX12__)
         asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
 #endif
+        if (state->external_pc_range != nullptr) {
+            const uint32_t epc = state->external_pc_range[0];
+            const uint32_t spc = state->external_pc_range[1];
+            if (epc < node_count) pc = epc;
+            if (spc > epc && spc <= node_count) stop_pc = spc;
+        }
+        ctx.active_stop_pc = stop_pc;
         supervisor = McuSupervisorState::running;
         if (publish_host_telemetry) {
             __scoped_atomic_store_n(&host_state->supervisor,
@@ -442,6 +451,9 @@ __device__ __forceinline__ uint32_t mcu_run_once(
     uint64_t run_wrap = 0;
 
     while (supervisor == McuSupervisorState::running) {
+        if (pc >= stop_pc) {
+            break;
+        }
         if (pc >= node_count) {
             mcu_fault(host_state, McuFaultCode::invalid_node, pc, 0u, 0u);
             faulted = true;
@@ -452,6 +464,11 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             break;
         }
         if ((node.flags & kMcuNodeInWgpRouter) != 0u) {
+            if (runtime_bindings != nullptr && pc < runtime_binding_count &&
+                runtime_bindings[pc].enabled == 0u) {
+                pc = node.next == kMcuNoNext ? pc + 1u : node.next;
+                continue;
+            }
             if (doorbell_mode == McuDoorbellMode::coalesce) {
                 mcu_flush_doorbell(host_state, log_enabled, queue, pc, last_published_slot,
                                    pending_doorbell, run_doorbell,
@@ -855,7 +872,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             bool crossed_wait = false;
             if (prepared_enabled != 0u && (node.flags & kMcuNodeSyncChain) == 0u) {
                 for (uint32_t cursor = next_pc, guard = 0u;
-                     cursor < node_count && guard < node_count; ++guard) {
+                     cursor < stop_pc && guard < node_count; ++guard) {
                     const McuPlanNode cand = plan[cursor];
                     if ((cand.flags & kMcuNodeEnd) != 0u) break;
                     if ((cand.flags & (kMcuNodeDynamicMoE | kMcuNodeInWgpRouter | kMcuNodeInWgpCombineHc4 | kMcuNodeWaitChain)) != 0u) break;

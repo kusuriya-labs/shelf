@@ -1,5 +1,9 @@
 #include <shelf/kernels/optimized/gdn/conv1d.h>
 #include <shelf/kernels/optimized/gdn/detail/gdn_prepare_device.h>
+#if defined(SHELF_GPU_MCU_HSACO)
+#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#endif
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 
@@ -210,8 +214,7 @@ __device__ __forceinline__ uint2 conv_pack_bf16x4(const float (&src)[4]) {
 
 }
 
-extern "C" __global__ __launch_bounds__(256)
-void shelf_gdn_conv1d_silu_qk_fused(
+__device__ __forceinline__ void gdn_conv1d_silu_qk_fused_body(
     const bf16* __restrict__ input,
     const bf16* __restrict__ conv_weight,
     bf16* __restrict__ conv_state,
@@ -332,6 +335,56 @@ void shelf_gdn_conv1d_silu_qk_fused(
         *reinterpret_cast<uint2*>(state_row + static_cast<size_t>(2u) * conv_history_stride + ch) = conv_pack_bf16x4(s2);
     }
 }
+
+extern "C" __global__ __launch_bounds__(256)
+void shelf_gdn_conv1d_silu_qk_fused(
+    const bf16* __restrict__ input,
+    const bf16* __restrict__ conv_weight,
+    bf16* __restrict__ conv_state,
+    float* __restrict__ q_out,
+    float* __restrict__ k_out,
+    bf16* __restrict__ v_out,
+    const ::shelf::runtime::DeviceRequestDescriptor* __restrict__ requests,
+    uint32_t actual_rows,
+    uint32_t input_row_stride,
+    uint32_t q_out_stride,
+    uint32_t k_out_stride,
+    uint32_t v_out_stride,
+    uint32_t conv_dim,
+    uint32_t qk_dim,
+    uint32_t state_index,
+    uint32_t max_sequences,
+    uint64_t conv_slot_stride,
+    uint64_t conv_layer_stride,
+    uint64_t conv_history_stride,
+    uint32_t row_tile,
+    float q_eps,
+    float k_eps,
+    float q_scale) {
+    gdn_conv1d_silu_qk_fused_body(
+        input, conv_weight, conv_state, q_out, k_out, v_out, requests,
+        actual_rows, input_row_stride, q_out_stride, k_out_stride, v_out_stride,
+        conv_dim, qk_dim, state_index, max_sequences, conv_slot_stride,
+        conv_layer_stride, conv_history_stride, row_tile, q_eps, k_eps, q_scale);
+}
+
+#if defined(SHELF_GPU_MCU_HSACO)
+extern "C" __global__ __launch_bounds__(256)
+void shelf_gpu_mcu_gdn_conv1d_silu_qk_fused(const GdnConv1dSiluQkFusedArgs* a) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    gdn_conv1d_silu_qk_fused_body(
+        reinterpret_cast<const bf16*>(a->input),
+        reinterpret_cast<const bf16*>(a->conv_weight),
+        reinterpret_cast<bf16*>(a->conv_state),
+        a->q_out, a->k_out, reinterpret_cast<bf16*>(a->v_out),
+        a->requests, a->actual_rows, a->input_row_stride,
+        a->q_out_stride, a->k_out_stride, a->v_out_stride,
+        a->conv_dim, a->qk_dim, a->state_index, a->max_sequences,
+        a->conv_slot_stride, a->conv_layer_stride, a->conv_history_stride,
+        a->actual_rows, a->q_eps, a->k_eps, a->q_scale);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+#endif
 
 hipError_t launch_gdn_conv1d_silu_qk_fused(
     const GdnConv1dSiluQkFusedArgs& args,

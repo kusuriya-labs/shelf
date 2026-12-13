@@ -1,5 +1,9 @@
 #include <shelf/kernels/optimized/gdn/recurrence.h>
 #include <shelf/kernels/optimized/detail/lds_barrier_device.h>
+#if defined(SHELF_GPU_MCU_HSACO)
+#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#endif
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 
@@ -217,6 +221,60 @@ extern "C" __global__ __launch_bounds__(128)
 void shelf_gdn_recurrence_decode_vec_v32_t128(GdnRecurrenceArgs a) {
     gdn_recurrence_decode_vec_body<32u, 128u>(a);
 }
+
+#if defined(SHELF_GPU_MCU_HSACO)
+extern "C" __global__ __launch_bounds__(128)
+void shelf_gpu_mcu_gdn_recurrence_decode_vec_v32_t128(const GdnRecurrenceArgs* a) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    gdn_recurrence_decode_vec_body<32u, 128u>(*a);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void shelf_gpu_mcu_gdn_norm_sigmoid_mul(
+    const ::shelf::runtime::gpu_mcu::McuGdnNormSigmoidMulArgs* a) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    const uint32_t wave = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wg = blockIdx.x * 8u + wave;
+    const uint32_t total = a->rows * a->num_heads;
+    if (wg < total) {
+        const uint32_t m = wg / a->num_heads;
+        const uint32_t g = wg - m * a->num_heads;
+        const uint32_t col = g * 128u + lane * 4u;
+        const float4 xv = *reinterpret_cast<const float4*>(
+            a->rec_out + static_cast<size_t>(m) * a->rec_row_stride + col);
+        float sum = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+#pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+            sum += __shfl_xor(sum, off);
+        }
+        const float inv = rsqrtf(sum * (1.0f / 128.0f) + a->eps);
+        const uint2 wt = *reinterpret_cast<const uint2*>(a->norm_weight + lane * 4u);
+        const uint2 gt = *reinterpret_cast<const uint2*>(
+            a->z + static_cast<size_t>(m) * a->z_row_stride + col);
+        auto b2f = [](uint32_t b) -> float { return __uint_as_float((b & 0xFFFFu) << 16u); };
+        auto f2b = [](float v) -> uint32_t {
+            return static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16(v)));
+        };
+        auto fn = [&](float xval, uint32_t wb, uint32_t gb) -> uint32_t {
+            const float rounded = b2f(f2b(xval * inv));
+            const float norm = rounded * b2f(wb);
+            const float z = b2f(gb);
+            const float gval = 1.0f / (1.0f + __expf(-z));
+            return f2b(norm * gval);
+        };
+        const uint32_t o0 = fn(xv.x, wt.x & 0xFFFFu, gt.x & 0xFFFFu);
+        const uint32_t o1 = fn(xv.y, wt.x >> 16u, gt.x >> 16u);
+        const uint32_t o2 = fn(xv.z, wt.y & 0xFFFFu, gt.y & 0xFFFFu);
+        const uint32_t o3 = fn(xv.w, wt.y >> 16u, gt.y >> 16u);
+        *reinterpret_cast<uint2*>(
+            a->output + static_cast<size_t>(m) * a->out_row_stride + col) =
+            make_uint2(o0 | (o1 << 16u), o2 | (o3 << 16u));
+    }
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+#endif
 
 template <uint32_t kVTile, uint32_t kThreads>
 __device__ __forceinline__ void gdn_recurrence_decode_vec_verify_body(const GdnRecurrenceArgs a) {

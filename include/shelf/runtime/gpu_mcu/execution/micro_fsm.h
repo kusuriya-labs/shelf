@@ -50,6 +50,7 @@ struct GpuMcuFsmRunContext {
     uint32_t resume_pc = 0;
     uint32_t resume_active = 0;
     uint32_t resume_rule_idx = 0;
+    uint32_t active_stop_pc = 0;
     uint32_t supervisor = static_cast<uint32_t>(McuSupervisorState::idle);
 };
 
@@ -130,6 +131,7 @@ struct alignas(64) GpuMcuFsmState {
     uint32_t* external_done_signal = nullptr;
     uint32_t* external_result_code = nullptr;
     uint32_t* external_active_rows = nullptr;
+    const uint32_t* external_pc_range = nullptr;
     GpuMcuFsmRunContext* device_run_ctx = nullptr;
 
     uint64_t batch_input = 0;
@@ -187,6 +189,7 @@ struct GpuMcuFsmConfig {
     uint32_t* done_signal = nullptr;
     uint32_t* result_code = nullptr;
     uint32_t* external_active_rows = nullptr;
+    const uint32_t* external_pc_range = nullptr;
     GpuMcuFsmRunContext* device_run_ctx = nullptr;
     uint32_t external_signal_agent_scope = 0;
     uint64_t log_base = 0;

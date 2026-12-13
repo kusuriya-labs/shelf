@@ -40,13 +40,21 @@ __device__ __forceinline__ uint32_t mcu_supervisor_step(
 
 __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
     GpuMcuFsmState* host_state) {
+    constexpr uint32_t kLdsMaxPlanNodes = 96u;
+    constexpr uint32_t kLdsMaxVariants = 32u;
     extern __shared__ unsigned char shared_bytes[];
     auto* lds = reinterpret_cast<GpuMcuRetainedPacket*>(shared_bytes);
     __shared__ alignas(64) unsigned char lds_cfg_bytes[sizeof(GpuMcuFsmState)];
     __shared__ alignas(64) unsigned char lds_ctx_bytes[sizeof(GpuMcuFsmRunContext)];
+    __shared__ alignas(16) unsigned char lds_plan_bytes[kLdsMaxPlanNodes * sizeof(McuPlanNode)];
+    __shared__ alignas(16) unsigned char lds_src_bytes[kLdsMaxPlanNodes * sizeof(McuKernargSourceDesc)];
+    __shared__ alignas(16) unsigned char lds_var_bytes[kLdsMaxVariants * sizeof(McuKernelVariantDesc)];
     __shared__ McuWgpMailbox wgp_mb;
     auto* cfg = reinterpret_cast<GpuMcuFsmState*>(lds_cfg_bytes);
     auto* lds_ctx = reinterpret_cast<GpuMcuFsmRunContext*>(lds_ctx_bytes);
+    auto* lds_plan = reinterpret_cast<McuPlanNode*>(lds_plan_bytes);
+    auto* lds_srcs = reinterpret_cast<McuKernargSourceDesc*>(lds_src_bytes);
+    auto* lds_vars = reinterpret_cast<McuKernelVariantDesc*>(lds_var_bytes);
 
     if (threadIdx.x == 0u) {
         *cfg = *host_state;
@@ -59,6 +67,22 @@ __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
     }
     __syncthreads();
 
+    if (cfg->plan != nullptr && cfg->node_count <= kLdsMaxPlanNodes) {
+        for (uint32_t i = threadIdx.x; i < cfg->node_count; i += blockDim.x) {
+            lds_plan[i] = cfg->plan[i];
+        }
+    }
+    if (cfg->kernarg_sources != nullptr &&
+        cfg->kernarg_source_count <= kLdsMaxPlanNodes) {
+        for (uint32_t i = threadIdx.x; i < cfg->kernarg_source_count; i += blockDim.x) {
+            lds_srcs[i] = cfg->kernarg_sources[i];
+        }
+    }
+    if (cfg->variants != nullptr && cfg->variant_count <= kLdsMaxVariants) {
+        for (uint32_t i = threadIdx.x; i < cfg->variant_count; i += blockDim.x) {
+            lds_vars[i] = cfg->variants[i];
+        }
+    }
     if (cfg->template_source != 0u && cfg->retained_count != 0u) {
         const uint32_t lanes = blockDim.x;
         if (cfg->copy_lanes <= 1u) {
@@ -75,6 +99,16 @@ __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
     }
     __syncthreads();
     if (threadIdx.x == 0u) {
+        if (cfg->plan != nullptr && cfg->node_count <= kLdsMaxPlanNodes) {
+            cfg->plan = lds_plan;
+        }
+        if (cfg->kernarg_sources != nullptr &&
+            cfg->kernarg_source_count <= kLdsMaxPlanNodes) {
+            cfg->kernarg_sources = lds_srcs;
+        }
+        if (cfg->variants != nullptr && cfg->variant_count <= kLdsMaxVariants) {
+            cfg->variants = lds_vars;
+        }
         __scoped_atomic_store_n(&host_state->started, 1u, __ATOMIC_RELEASE,
                                 __MEMORY_SCOPE_SYSTEM);
     }

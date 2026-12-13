@@ -3446,6 +3446,10 @@ Result<OptimizedLaunchResult> try_launch_optimized(
             return try_launch_linear_bf16(program, b, ctx, stream);
         }
         case KernelId::LINEAR_INT8_W32: {
+            auto mcu_gdn = try_launch_gdn_moe_chain_mcu(
+                program, dispatch_index, dispatch_end, ctx, stream, false);
+            if (!mcu_gdn.ok() || mcu_gdn.value().kind == OptimizedLaunchKind::Launched)
+                return mcu_gdn;
             auto hc_read = try_launch_hyper_read_fused(
                 program, dispatch_index, dispatch_end, ctx, stream, false);
             if (!hc_read.ok() || hc_read.value().kind == OptimizedLaunchKind::Launched)
@@ -3467,6 +3471,10 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                 auto fused = ctx.custom_layer_dispatch(program, dispatch_index, dispatch_end, ctx, stream);
                 if (!fused.ok() || fused.value().kind == OptimizedLaunchKind::Launched) return fused;
             }
+            auto mcu_gdn = try_launch_gdn_moe_chain_mcu(
+                program, dispatch_index, dispatch_end, ctx, stream, true);
+            if (!mcu_gdn.ok() || mcu_gdn.value().kind == OptimizedLaunchKind::Launched)
+                return mcu_gdn;
             auto hc_read = try_launch_hyper_read_fused(
                 program, dispatch_index, dispatch_end, ctx, stream, true);
             if (!hc_read.ok() || hc_read.value().kind == OptimizedLaunchKind::Launched)
