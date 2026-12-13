@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <list>
 #include <span>
 #include <vector>
 
@@ -27,6 +28,21 @@ inline bool dflash2_can_capture_boundary(const DFlash2SpecDecoder& decoder) {
     if (decoder.tp_hook || decoder.gdn_ranks.size() != 1u) return false;
     const auto& pools = decoder.gdn_ranks.front().spec_pools;
     return !pools.qsa && !pools.ple;
+}
+
+inline bool dflash2_prefill_auto_ar(const std::list<RuntimeRequest>& requests,
+                                    uint32_t verify_row_budget) {
+    if (verify_row_budget == 0u) return false;
+    uint32_t count = 1u;
+    for (const auto& r : requests) {
+        if (r.state != RequestState::Active || r.finish_reason != FinishReason::None ||
+            r.generated_tokens >= r.max_new_tokens || r.waiting_for_token_bitmask ||
+            r.structured_dflash || !r.dflash || !r.dflash->ready) continue;
+        ++count;
+        if (spec_auto_ar_fallback_triggered(count, verify_row_budget, SpecEngineKind::DFlash2))
+            return true;
+    }
+    return false;
 }
 
 inline uint32_t select_dflash2_adaptive(std::span<RuntimeRequest*> active,

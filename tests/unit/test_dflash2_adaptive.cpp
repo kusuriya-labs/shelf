@@ -133,6 +133,24 @@ static void mixed_tree_preview() {
 }
 
 static int batch_tests() {
+    std::list<rt::RuntimeRequest> ready(5);
+    for (auto& request : ready) {
+        request.state = rt::RequestState::Active;
+        request.max_new_tokens = 32u;
+        request.dflash = std::make_unique<rt::DFlash2RequestSession>();
+        request.dflash->ready = true;
+    }
+    check(rt::dflash2_prefill_auto_ar(ready, 16u), "6 件目の事前充填で自動 AR に移行");
+    check(!rt::dflash2_prefill_auto_ar(ready, 0u), "自動予算なし");
+    auto& fifth = ready.back();
+    fifth.waiting_for_token_bitmask = true;
+    check(!rt::dflash2_prefill_auto_ar(ready, 16u), "マスク待ちを除外");
+    fifth.waiting_for_token_bitmask = false;
+    fifth.dflash->ready = false;
+    check(!rt::dflash2_prefill_auto_ar(ready, 16u), "事前充填中の要求を除外");
+    fifth.dflash->ready = true;
+    fifth.generated_tokens = fifth.max_new_tokens;
+    check(!rt::dflash2_prefill_auto_ar(ready, 16u), "生成完了した要求を除外");
     rt::DFlash2BatcherStats stats;
     rt::DFlash2BatcherBinding binding;
     binding.num_drafts = 15u;

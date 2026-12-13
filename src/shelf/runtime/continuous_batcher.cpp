@@ -2342,6 +2342,18 @@ Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
             }
         }
     }
+    bool defer_context = false;
+    if (prefix_cache_ == nullptr && !request.structured_dflash && request.restored_tokens == 0u &&
+        request.token_bitmask == nullptr && request.prefix_junction_position == 0u &&
+        first_checkpoint == 0u && session.context->length == 0u && session.context->next_position == 0u &&
+        dflash_.adaptive && dflash_.verify_row_budget_override == 0u &&
+        dflash_.budget_policy == SpecBudgetPolicy::Auto && !dflash_.batch->tree_budget_auto &&
+        dflash_.batch->tree_budget == 0u) {
+        const uint32_t max_rows = std::min({dflash_.batch->max_rows,
+            executor_.config.max_scheduled_output_rows, config_.max_num_batched_tokens});
+        defer_context = dflash2_prefill_auto_ar(requests_, default_dflash2_auto_verify_budget(
+            executor_.verify_batch_row_budget(), max_rows));
+    }
     auto prefill_result = dflash2_spec_prefill(
         *session.decoder, request.input_tokens.data(), prompt_count,
         request.restored_tokens, 0u,
@@ -2349,7 +2361,7 @@ Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
                                  : std::function<void(uint32_t)>{},
         first_checkpoint, second_checkpoint,
         request.grammar_delayed ? nullptr : request.token_bitmask,
-        inline_tail_ptr, request.prefix_junction_position);
+        inline_tail_ptr, request.prefix_junction_position, defer_context);
     request.prefill_ms += std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - prefill_started)
                               .count();

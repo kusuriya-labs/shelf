@@ -617,10 +617,9 @@ token を host へ戻して次の position を決めたりしない。`draft_row
   prefix checkpoint 保存位置（[prefix_cache.md](prefix_cache.md)）である。
 - intermediate chunk: `compute_logits=false`, `sample=false`。
 - final chunk: `compute_logits=true`, `sample=true`, `num_output_rows=1`。
-- 各 chunk 実行直後に target tap を ring へ append する。
+- 通常は各 chunk 実行直後に target tap を ring へ append する。適応チェーンの自動予算で、生成可能な要求に新しい要求を加えると自動 AR になる場合は、Prefix Cache と構造化出力を使わない新規要求に限り ring の作成を遅らせる。ターゲットの事前充填と最初のトークンの選択は通常どおり行う。
 - final chunk の sampled token を pending token（anchor）として返す。
-- prefill 後: `sequence.position == prompt_count`、`context.next_position == prompt_count`、
-  `context.length == min(prompt_count, capacity)`。
+- prefill 後は `sequence.position == prompt_count`。通常は `context.next_position == prompt_count`、`context.length == min(prompt_count, sliding_window)`。作成を遅らせた ring は位置と長さを 0 のまま保ち、投機再開時に現在のアンカーから初期化する。
 - anchor の absolute position は `prompt_count` であり、まだ ring へ commit しない。
 
 ### step

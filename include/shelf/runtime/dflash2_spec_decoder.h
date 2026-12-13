@@ -244,7 +244,8 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
     uint32_t second_checkpoint_position = 0u,
     const uint32_t* token_bitmask = nullptr,
     const DFlash2InlineTailCapture* inline_tail_capture = nullptr,
-    uint32_t junction_position = 0u);
+    uint32_t junction_position = 0u,
+    bool defer_context = false);
 
 struct DFlash2TargetSnapshot {
     uint32_t position = 0u;

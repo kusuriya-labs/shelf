@@ -761,7 +761,8 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
     uint32_t second_checkpoint_position,
     const uint32_t* token_bitmask,
     const DFlash2InlineTailCapture* inline_tail_capture,
-    uint32_t junction_position) {
+    uint32_t junction_position,
+    bool defer_context) {
     if (!decoder.initialized) {
         return Status::invalid_state("dflash2_spec_prefill: not initialized", __FILE__,
                                      __LINE__);
@@ -774,6 +775,15 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
         return Status::invalid_argument(
             "dflash2_spec_prefill: prefix must leave a suffix to prefill", __FILE__,
             __LINE__);
+    }
+    if (defer_context && (prefix_tokens != 0u || page_tokens != 0u || on_chunk_complete ||
+                          inline_tail_capture != nullptr || checkpoint_position != 0u ||
+                          second_checkpoint_position != 0u || junction_position != 0u ||
+                          token_bitmask != nullptr || decoder.context == nullptr ||
+                          decoder.context->length != 0u ||
+                          decoder.context->next_position != 0u)) {
+        return Status::invalid_argument("cannot defer a restored or captured draft context",
+                                        __FILE__, __LINE__);
     }
     const uint32_t chunk_limit = decoder.target->config.max_batch_rows;
     if (chunk_limit == 0u) {
@@ -983,7 +993,7 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
                 n - prefix_rows, inline_tail_capture->tail_position, decoder.stream,
                 true);
             if (!appended.ok()) return appended;
-        } else {
+        } else if (!defer_context) {
             const uint32_t sw = static_cast<uint32_t>(decoder.draft->config->sliding_window);
             const bool can_trim_ring = page_tokens == 0u && !on_chunk_complete &&
                 inline_tail_capture == nullptr && checkpoint_position == 0u &&

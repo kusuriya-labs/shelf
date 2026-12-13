@@ -170,6 +170,9 @@ void check_committed_target_options() {
     const std::array<rt::PrefixBoundaryCapturePlan, 2> plans{};
     const rt::DFlash2InlineTailCapture capture{3u, 2u, plans, {}};
     const int32_t prompt[] = {1, 2, 3, 4};
+    auto deferred = rt::dflash2_spec_prefill(
+        decoder, prompt, 4u, 0u, 0u, {}, 0u, 0u, nullptr, &capture, 0u, true);
+    check(!deferred.ok() && hook.prefills == 0u, "境界保存時のリング作成の延期を拒否する");
     auto prefill = rt::dflash2_spec_prefill(decoder, prompt, 4u, 0u, 0u, {}, 0u, 0u, nullptr, &capture);
     auto step = rt::dflash2_spec_step(decoder, 4, 1u);
     check(!prefill.ok() && !step.ok() && hook.prefills == 1u && hook.decodes == 1u,
