@@ -6,6 +6,7 @@ struct alignas(64) McuWgpMailbox {
     const McuMoeDecodePlanArgs* router_args;
     const ::shelf::kernel::MoeCombineHyperApplyArgs* combine_args;
     const McuMtpAcceptArgs* mtp_accept_args;
+    const McuMtpDraftStepArgs* mtp_draft_step_args;
     McuRuntimeNodeBinding* runtime_bindings;
 };
 
@@ -425,6 +426,7 @@ __device__ __noinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
     const uint32_t lane = tid & 31u;
 
     __shared__ int32_t s_sampled[16];
+    __shared__ int32_t s_tmp_hist[12];
     if (wave < rows && wave < 16u) {
         const float* vr = a->refine_max_val + static_cast<size_t>(wave) * a->max_unique;
         const int32_t* ir = a->refine_max_id + static_cast<size_t>(wave) * a->max_unique;
@@ -525,7 +527,148 @@ __device__ __noinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
             mb->runtime_bindings[a->rollback_node_pc].enabled =
                 (accepted < drafts) ? 1u : 0u;
         }
+
+        if (a->loop_mode != 0u) {
+            out->loop_rounds += 1u;
+            out->loop_verify_rows += rows;
+            if (accepted == drafts) out->loop_full_accepts += 1u;
+            else out->loop_partial_accepts += 1u;
+            out->loop_accepted_drafts += accepted;
+            if (a->emitted_ring != nullptr) {
+                const uint32_t base_emit = out->loop_total_emitted;
+                for (uint32_t i = 0u; i < emitted_count; ++i) {
+                    if (base_emit + i < a->emitted_ring_capacity) {
+                        a->emitted_ring[base_emit + i] = s_sampled[i];
+                    }
+                }
+            }
+            out->loop_total_emitted += emitted_count;
+            const uint32_t rem_after = a->remaining_tokens > emitted_count
+                ? (a->remaining_tokens - emitted_count) : 0u;
+            const uint32_t prev_pos = a->cur_target_pos;
+            const uint32_t next_pos = prev_pos + committed;
+            out->final_target_pos = next_pos;
+            out->final_last_pos = prev_pos;
+            out->final_last_len = committed;
+            for (uint32_t i = 0u; i < committed && i < 4u; ++i) {
+                out->final_last_tokens[i] = a->verify_tokens[i];
+            }
+
+            const bool can_continue =
+                !stopped &&
+                rem_after >= drafts + 1u &&
+                out->loop_rounds < a->max_rounds &&
+                out->loop_total_emitted + drafts + 1u <= a->emitted_ring_capacity &&
+                next_pos + drafts + 1u <= a->max_target_pos &&
+                next_pos + drafts <= a->max_draft_pos &&
+                a->draft0_args != nullptr &&
+                a->draft0_tokens_dev != nullptr &&
+                a->draft0_positions_dev != nullptr &&
+                a->verify_positions_dev != nullptr;
+            if (can_continue) {
+                for (uint32_t i = 0u; i + 1u < committed; ++i) {
+                    a->draft0_tokens_dev[i] = a->verify_tokens[i + 1u];
+                }
+                a->draft0_tokens_dev[committed - 1u] = pending;
+                for (uint32_t i = 0u; i < committed; ++i) {
+                    a->draft0_positions_dev[i] = prev_pos + i;
+                }
+                a->draft0_args->rows = committed;
+                if (a->verify_wide_hidden != nullptr) {
+                    a->draft0_args->hidden_in = a->verify_wide_hidden;
+                }
+                if (a->ple_gather_args != nullptr) {
+                    McuPleGatherArgs* pg = a->ple_gather_args;
+                    const uint32_t keep_max = pg->ngram_size > 1u ? (pg->ngram_size - 1u) : 0u;
+                    uint32_t hlen = 0u;
+                    for (uint32_t i = 0u; i < pg->prefix_tail_len && hlen < 8u; ++i) {
+                        s_tmp_hist[hlen++] = pg->prefix_tail[i];
+                    }
+                    for (uint32_t i = 0u; i < committed && hlen < 12u; ++i) {
+                        s_tmp_hist[hlen++] = a->verify_tokens[i];
+                    }
+                    const uint32_t new_len = hlen > keep_max ? keep_max : hlen;
+                    const uint32_t off = hlen - new_len;
+                    for (uint32_t i = 0u; i < new_len; ++i) {
+                        pg->prefix_tail[i] = s_tmp_hist[off + i];
+                    }
+                    pg->prefix_tail_len = new_len;
+                }
+                a->verify_tokens[0] = pending;
+                for (uint32_t i = 0u; i <= drafts; ++i) {
+                    a->verify_positions_dev[i] = next_pos + i;
+                }
+                auto* mut_a = const_cast<McuMtpAcceptArgs*>(a);
+                mut_a->remaining_tokens = rem_after;
+                mut_a->cur_target_pos = next_pos;
+                if (a->loop_continue_flag != nullptr) {
+                    __scoped_atomic_store_n(a->loop_continue_flag, 1u,
+                                            __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                }
+            } else {
+                if (a->loop_continue_flag != nullptr) {
+                    __scoped_atomic_store_n(a->loop_continue_flag, 0u,
+                                            __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                }
+            }
+        }
         __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+    }
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#if defined(__GFX12__)
+    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
+}
+
+__device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#if defined(__GFX12__)
+    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
+    const McuMtpDraftStepArgs* a = mb->mtp_draft_step_args;
+    if (a == nullptr || a->refine_max_val == nullptr || a->refine_max_id == nullptr ||
+        a->verify_tokens_dev == nullptr) {
+        return;
+    }
+    const uint32_t tid = threadIdx.x;
+    if (tid < 32u) {
+        const uint32_t ucnt = a->unique_count != nullptr ? (*a->unique_count) : a->max_unique;
+        const uint32_t n = ucnt < a->max_unique ? ucnt : a->max_unique;
+        float bv = -INFINITY;
+        int32_t bi = INT32_MAX;
+        for (uint32_t i = tid; i < n; i += 32u) {
+            const float v = a->refine_max_val[i];
+            const int32_t id = a->refine_max_id[i];
+            if (v > bv || (v == bv && id < bi)) {
+                bv = v;
+                bi = id;
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor(bv, o, 32);
+            const int32_t oi = __shfl_xor(bi, o, 32);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (tid == 0u) {
+            const int32_t tok = (bi == INT32_MAX) ? 0 : bi;
+            a->verify_tokens_dev[a->step_idx + 1u] = tok;
+            if (a->next_draft_args != nullptr && a->next_draft_tokens_dev != nullptr &&
+                a->next_draft_positions_dev != nullptr && a->verify_positions_dev != nullptr &&
+                a->cur_draft_args != nullptr) {
+                a->next_draft_tokens_dev[0] = tok;
+                a->next_draft_positions_dev[0] = a->verify_positions_dev[0] + a->step_idx;
+                const uint32_t prev_rows = a->cur_draft_args->rows;
+                a->next_draft_args->hidden_in =
+                    a->cur_draft_args->wide_hidden_out +
+                    static_cast<size_t>(prev_rows > 0u ? (prev_rows - 1u) : 0u) * 8192u;
+                a->next_draft_args->rows = 1u;
+            }
+        }
     }
     __syncthreads();
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");

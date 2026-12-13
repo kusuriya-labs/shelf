@@ -247,6 +247,26 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
     while (!finished && result.generated_ids.size() < max_new_tokens) {
         const uint32_t remaining =
             static_cast<uint32_t>(max_new_tokens - result.generated_ids.size());
+        if (!impl.config_.ngram.enabled && !langmix_enabled && post_state.stop_after_token() < 0) {
+            auto auto_res = shelf::runtime::mtp::mtp_spec_step_autonomous(
+                *drafter, executor, sequence, pending, remaining, -1);
+            if (!auto_res.ok()) {
+                cleanup();
+                return auto_res.status();
+            }
+            auto auto_out = auto_res.release();
+            if (auto_out.executed) {
+                for (int32_t tok : auto_out.emitted) {
+                    result.generated_ids.push_back(tok);
+                    post_state.ingest_token(tok);
+                    ++decode_tokens;
+                }
+                drafter->sampling = post_state.resolve(base_sampling);
+                pending = auto_out.pending_token;
+                finished = auto_out.finished;
+                continue;
+            }
+        }
         const auto hits_before = ngram.stats().hits;
         drafter->presence_tokens = result.generated_ids.data();
         drafter->presence_token_count = static_cast<uint32_t>(result.generated_ids.size());

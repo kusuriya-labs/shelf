@@ -2523,6 +2523,8 @@ Executor::Executor(Executor&& other) noexcept
       external_input_device_slice_preparer(std::move(other.external_input_device_slice_preparer)),
       external_input_device_row_id_launcher(std::move(other.external_input_device_row_id_launcher)),
       external_input_append_history(std::move(other.external_input_append_history)),
+      external_input_mcu_ple_provider(std::move(other.external_input_mcu_ple_provider)),
+      external_input_mcu_ple_advance(std::move(other.external_input_mcu_ple_advance)),
       external_input_row_id_stride(other.external_input_row_id_stride),
       external_input_device_slice_bytes(other.external_input_device_slice_bytes),
       external_input_history_tokens(other.external_input_history_tokens),
@@ -2729,6 +2731,8 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         external_input_device_slice_preparer = std::move(other.external_input_device_slice_preparer);
         external_input_device_row_id_launcher = std::move(other.external_input_device_row_id_launcher);
         external_input_append_history = std::move(other.external_input_append_history);
+        external_input_mcu_ple_provider = std::move(other.external_input_mcu_ple_provider);
+        external_input_mcu_ple_advance = std::move(other.external_input_mcu_ple_advance);
         external_input_row_id_stride = other.external_input_row_id_stride;
         external_input_device_slice_bytes = other.external_input_device_slice_bytes;
         external_input_history_tokens = other.external_input_history_tokens;
@@ -2907,6 +2911,8 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         other.external_input_device_slice_preparer = nullptr;
         other.external_input_device_row_id_launcher = nullptr;
         other.external_input_append_history = nullptr;
+        other.external_input_mcu_ple_provider = nullptr;
+        other.external_input_mcu_ple_advance = nullptr;
         other.external_input_row_id_stride = 0u;
         other.external_input_device_slice_bytes = 0u;
         other.batch_context_storage = ::shelf::runtime::DeviceBatchContextStorage{};
@@ -3209,6 +3215,8 @@ Status executor_shutdown(Executor& ex) noexcept {
     ex.external_input_device_slice_preparer = nullptr;
     ex.external_input_device_row_id_launcher = nullptr;
     ex.external_input_append_history = nullptr;
+    ex.external_input_mcu_ple_provider = nullptr;
+    ex.external_input_mcu_ple_advance = nullptr;
     ex.external_input_row_id_stride = 0u;
     ex.external_input_device_slice_bytes = 0u;
     ex.host_model_state = ::shelf::kernel::ModelDispatchStateView{};

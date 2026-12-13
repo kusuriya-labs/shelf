@@ -42,6 +42,8 @@ enum : uint32_t {
     kMcuNodeChainLane1 = 1u << 10,
     kMcuNodeInWgpCombineHc4 = 1u << 11,
     kMcuNodeInWgpMtpAccept = 1u << 12,
+    kMcuNodeInWgpMtpDraftStep = 1u << 13,
+    kMcuNodeMtpLoopBranch = 1u << 14,
 };
 
 enum : uint32_t {
@@ -50,6 +52,7 @@ enum : uint32_t {
     kMcuWgpCmdMoeDecodePlan = 2u,
     kMcuWgpCmdMoeCombineHc4 = 3u,
     kMcuWgpCmdMtpAccept = 4u,
+    kMcuWgpCmdMtpDraftStep = 5u,
 };
 
 enum : uint32_t {

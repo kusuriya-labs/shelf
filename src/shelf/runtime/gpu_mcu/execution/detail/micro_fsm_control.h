@@ -23,7 +23,7 @@ __device__ __forceinline__ uint32_t mcu_supervisor_step(
         }
         const uint32_t rc = mcu_run_once(host_state, cfg, lds_ctx, lds, mb);
         if (rc == kMcuWgpCmdMoeDecodePlan || rc == kMcuWgpCmdMoeCombineHc4 ||
-            rc == kMcuWgpCmdMtpAccept) {
+            rc == kMcuWgpCmdMtpAccept || rc == kMcuWgpCmdMtpDraftStep) {
             return rc;
         }
         if (rc != 0u) continue;
@@ -66,6 +66,7 @@ __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
         wgp_mb.router_args = nullptr;
         wgp_mb.combine_args = nullptr;
         wgp_mb.mtp_accept_args = nullptr;
+        wgp_mb.mtp_draft_step_args = nullptr;
         wgp_mb.runtime_bindings = cfg->runtime_node_bindings;
         wgp_mb.runtime_binding_count = cfg->runtime_node_binding_count;
     }
@@ -134,6 +135,8 @@ __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
             mcu_in_wgp_moe_combine_hc4(&wgp_mb);
         } else if (cmd == kMcuWgpCmdMtpAccept) {
             mcu_in_wgp_mtp_accept(&wgp_mb);
+        } else if (cmd == kMcuWgpCmdMtpDraftStep) {
+            mcu_in_wgp_mtp_draft_step(&wgp_mb);
         }
         __syncthreads();
     }

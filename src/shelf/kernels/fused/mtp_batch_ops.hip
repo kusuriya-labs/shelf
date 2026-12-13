@@ -331,10 +331,9 @@ void shelf_gpu_mcu_mtp_rollback_fused(
                 }
             }
         }
-    } else {
+    } else if (bx < 48u + a->qsa_num_states) {
         const uint32_t state_idx = bx - 48u;
-        if (state_idx < a->qsa_num_states &&
-            a->qsa_partial_base != nullptr && a->qsa_hist_partial != nullptr &&
+        if (a->qsa_partial_base != nullptr && a->qsa_hist_partial != nullptr &&
             a->qsa_pool_count_base != nullptr && a->qsa_partial_count_base != nullptr &&
             a->qsa_hist_counts != nullptr) {
             const uint32_t elems = a->qsa_partial_elems;
@@ -358,6 +357,22 @@ void shelf_gpu_mcu_mtp_rollback_fused(
                 a->qsa_pool_count_base[count_off] = src_counts[0];
                 a->qsa_partial_count_base[count_off] = src_counts[1];
             }
+        }
+    } else {
+        const uint32_t ple_idx = bx - (48u + a->qsa_num_states);
+        if (ple_idx < a->ple_num_states &&
+            a->ple_base != nullptr && a->ple_hist_store != nullptr &&
+            a->ple_history_elems != 0u) {
+            const uint32_t elems = a->ple_history_elems;
+            const uint16_t* src =
+                a->ple_hist_store +
+                static_cast<uint64_t>(ple_idx) * a->ple_hist_state_stride +
+                static_cast<uint64_t>(a->qsa_row) * elems;
+            uint16_t* dst =
+                a->ple_base +
+                static_cast<uint64_t>(a->slot) * a->ple_slot_stride +
+                static_cast<uint64_t>(ple_idx) * a->ple_layer_stride;
+            copy_u16_vec(dst, src, elems, tid, 256u);
         }
     }
     ::shelf::runtime::gpu_mcu::mcu_chain_done();

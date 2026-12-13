@@ -1713,6 +1713,24 @@ void shelf_gpu_mcu_head_screen_rotate_prep(
 }
 
 extern "C" __global__ __launch_bounds__(128)
+void shelf_gpu_mcu_head_screen_fwd_r1(
+    const ::shelf::runtime::gpu_mcu::McuHeadScreenVerifyArgs* a) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    const ScratchOffsets off = compute_scratch_offsets(a->rows, a->vocab, a->hidden_size, a->hot);
+    auto* sb = static_cast<uint8_t*>(a->scratch);
+    head_screen_fwd_body<1, 2>(
+        static_cast<const uint4*>(a->screen_codes),
+        a->screen_scales,
+        reinterpret_cast<const _Float16*>(sb + off.xh),
+        reinterpret_cast<const float*>(sb + off.gscale),
+        reinterpret_cast<const float*>(sb + off.gbias),
+        nullptr,
+        reinterpret_cast<float*>(sb + off.bmax),
+        1u, a->vocab, a->hidden_size, 0u, true);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(128)
 void shelf_gpu_mcu_head_screen_fwd_r4(
     const ::shelf::runtime::gpu_mcu::McuHeadScreenVerifyArgs* a) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();

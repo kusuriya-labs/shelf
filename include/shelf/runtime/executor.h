@@ -368,6 +368,14 @@ using ExternalInputAppendHistoryHandler =
     std::function<Status(::shelf::state::SequenceSlotId slot, std::uint32_t position,
                          std::span<const std::int32_t> tokens)>;
 
+using ExternalInputMcuPleProvider =
+    std::function<bool(std::uint32_t slot, std::uint32_t position,
+                       ::shelf::execution::McuPleGatherDesc& out)>;
+
+using ExternalInputMcuPleAdvance =
+    std::function<void(std::uint32_t slot, std::uint32_t base_position,
+                       std::span<const std::int32_t> tokens)>;
+
 struct GraphCacheSlot {
     hipGraphExec_t exec = nullptr;
     uint32_t token_count = 0;
@@ -515,6 +523,8 @@ struct Executor {
     ExternalInputDeviceSlicePreparer external_input_device_slice_preparer;
     ExternalInputDeviceRowIdLauncher external_input_device_row_id_launcher;
     ExternalInputAppendHistoryHandler external_input_append_history;
+    ExternalInputMcuPleProvider external_input_mcu_ple_provider;
+    ExternalInputMcuPleAdvance external_input_mcu_ple_advance;
     uint32_t external_input_row_id_stride = 0u;
     uint32_t external_input_device_slice_bytes = 0u;
     uint32_t external_input_history_tokens = 2u;

@@ -1199,6 +1199,7 @@ __device__ __forceinline__ void hc_down_fast_m(
             const uint2 wb = load_nt_u2(wcodes + cb);
             const float sa = f16_bits_to_f32(wscales[ca >> 5u]);
             const float sb = f16_bits_to_f32(wscales[cb >> 5u]);
+#if defined(SHELF_GPU_MCU_HSACO)
             float wfa[8], wfb[8];
 #pragma unroll
             for (uint32_t j = 0u; j < 4u; ++j) {
@@ -1223,6 +1224,26 @@ __device__ __forceinline__ void hc_down_fast_m(
                     dst = __fmaf_rn(amb, sb, dst);
                 }
             };
+#else
+            auto acc_m = [&](uint32_t m_i, float& dst) {
+                if (m_i < m_count) {
+                    ConstGlobalPtr<bf16_t> in_m = in_g + m_i * kW;
+                    const short8_t xa = *reinterpret_cast<ConstGlobalPtr<short8_t>>(in_m + ca);
+                    const short8_t xb = *reinterpret_cast<ConstGlobalPtr<short8_t>>(in_m + cb);
+                    float ama = 0.0f;
+                    float amb = 0.0f;
+#pragma unroll
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        ama += static_cast<float>(static_cast<int8_t>((wa.x >> (j * 8u)) & 0xFFu)) * bf16_short(xa[j]);
+                        ama += static_cast<float>(static_cast<int8_t>((wa.y >> (j * 8u)) & 0xFFu)) * bf16_short(xa[j + 4u]);
+                        amb += static_cast<float>(static_cast<int8_t>((wb.x >> (j * 8u)) & 0xFFu)) * bf16_short(xb[j]);
+                        amb += static_cast<float>(static_cast<int8_t>((wb.y >> (j * 8u)) & 0xFFu)) * bf16_short(xb[j + 4u]);
+                    }
+                    dst = __fmaf_rn(ama, sa, dst);
+                    dst = __fmaf_rn(amb, sb, dst);
+                }
+            };
+#endif
             acc_m(0u, a0);
             acc_m(1u, a1);
             acc_m(2u, a2);
@@ -1711,6 +1732,7 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
 #pragma unroll
             for (uint32_t h = 0u; h < kHc; ++h) {
                 const uint32_t r = h * kH + i;
+#if defined(SHELF_GPU_MCU_HSACO)
                 float wf[8];
 #pragma unroll
                 for (uint32_t j = 0u; j < 4u; ++j) {
@@ -1725,6 +1747,17 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
                     }
                     return am * sws[h];
                 };
+#else
+                auto dot_i8 = [&](const short8_t& xv) -> float {
+                    float am = 0.0f;
+#pragma unroll
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        am += static_cast<float>(static_cast<int8_t>((wis[h].x >> (j * 8u)) & 0xFFu)) * bf16_short(xv[j]);
+                        am += static_cast<float>(static_cast<int8_t>((wis[h].y >> (j * 8u)) & 0xFFu)) * bf16_short(xv[j + 4u]);
+                    }
+                    return am * sws[h];
+                };
+#endif
                 auto fin_up = [&](uint32_t m_i, float am, float& mix_acc) {
                     if (m_i < m_count) {
 #pragma unroll
@@ -3393,27 +3426,15 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                                         sub_partial, partial_m_stride, p_tid);
                                 }
 #else
-                            if (m_sub <= 4u && ((rate_x2 - 8u) <= 4u && (rate_x2 & 1u) == 0u)) {
+                            if (m_sub <= 2u && ((rate_x2 - 8u) <= 4u && (rate_x2 & 1u) == 0u)) {
                                 if (m_sub == 1u) {
                                     const uint32_t qb0 = s.u.exl3.q_base_lds[m0];
                                     gemm_exl3_prequant_f32<false>(
                                         nmajor, tbase, rate_x2, local_nt,
                                         sc_qc() + static_cast<size_t>(qb0) * 32u, sc_qs() + qb0,
                                         tw.rows, tw.cols, kc0, kc1, sub_partial, p_tid);
-                                } else if (m_sub == 2u) {
-                                    gemm_exl3_prequant_f32_dot2<false>(
-                                        nmajor, tbase, rate_x2, local_nt,
-                                        sc_qc(), sc_qs(), s.u.exl3.q_base_lds + m0,
-                                        tw.rows, tw.cols, kc0, kc1,
-                                        sub_partial, partial_m_stride, p_tid);
-                                } else if (m_sub == 3u) {
-                                    gemm_exl3_prequant_f32_dotM<3u, false>(
-                                        nmajor, tbase, rate_x2, local_nt,
-                                        sc_qc(), sc_qs(), s.u.exl3.q_base_lds + m0,
-                                        tw.rows, tw.cols, kc0, kc1,
-                                        sub_partial, partial_m_stride, p_tid);
                                 } else {
-                                    gemm_exl3_prequant_f32_dotM<4u, false>(
+                                    gemm_exl3_prequant_f32_dot2<false>(
                                         nmajor, tbase, rate_x2, local_nt,
                                         sc_qc(), sc_qs(), s.u.exl3.q_base_lds + m0,
                                         tw.rows, tw.cols, kc0, kc1,

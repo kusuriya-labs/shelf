@@ -4,7 +4,9 @@
 #include <shelf/kernels/fused/hyper_connection.h>
 #include <shelf/kernels/fused/moe/combine.h>
 #include <shelf/kernels/fused/moe/plan_arrays.h>
+#include <shelf/kernels/fused/ple_gather.h>
 #include <shelf/kernels/fused/qsa_key_cache.h>
+#include <shelf/kernels/fused/qwen4_35b/mtp_draft_megakernel.h>
 #include <shelf/kernels/kv_types.h>
 #include <shelf/kernels/optimized/attention/paged_attention.h>
 #include <shelf/kernels/optimized/gdn/conv1d.h>
@@ -97,8 +99,12 @@ inline constexpr const char* kGpuMcuQwen4VerifyRotG4G124Symbol =
     "shelf_gpu_mcu_qwen4_35b_verify_rotg4_g124";
 inline constexpr const char* kGpuMcuQwen4VerifyBf16G124Symbol =
     "shelf_gpu_mcu_qwen4_35b_verify_bf16_g124";
+inline constexpr const char* kGpuMcuQwen4MtpDraftFp8Symbol =
+    "shelf_gpu_mcu_qwen4_35b_mtp_draft_fp8";
 inline constexpr const char* kGpuMcuHeadScreenRotatePrepSymbol =
     "shelf_gpu_mcu_head_screen_rotate_prep";
+inline constexpr const char* kGpuMcuHeadScreenFwdR1Symbol =
+    "shelf_gpu_mcu_head_screen_fwd_r1";
 inline constexpr const char* kGpuMcuHeadScreenFwdR4Symbol =
     "shelf_gpu_mcu_head_screen_fwd_r4";
 inline constexpr const char* kGpuMcuHeadScreenPickSymbol =
@@ -113,6 +119,8 @@ inline constexpr const char* kGpuMcuMtpCopyHiddenSymbol =
     "shelf_gpu_mcu_mtp_copy_hidden";
 inline constexpr const char* kGpuMcuGdnCommitCompactLogSymbol =
     "shelf_gpu_mcu_gdn_commit_compact_log";
+inline constexpr const char* kGpuMcuPleGatherNgram4Symbol =
+    "shelf_gpu_mcu_ple_gather_ngram4";
 
 struct alignas(16) McuHeadScreenVerifyArgs {
     const ::shelf::bf16_t* hidden = nullptr;
@@ -154,10 +162,34 @@ struct alignas(16) McuMtpRollbackArgs {
     uint64_t qsa_hist_count_state_stride = 0u;
     uint32_t qsa_num_states = 0u;
     uint32_t qsa_partial_elems = 0u;
+    uint16_t* ple_base = nullptr;
+    const uint16_t* ple_hist_store = nullptr;
+    uint64_t ple_slot_stride = 0u;
+    uint64_t ple_layer_stride = 0u;
+    uint64_t ple_hist_state_stride = 0u;
+    uint32_t ple_num_states = 0u;
+    uint32_t ple_history_elems = 0u;
     uint32_t slot = 0u;
     uint32_t gdn_conv_row = 0u;
     uint32_t qsa_row = 0u;
     uint32_t reserved0 = 0u;
+};
+
+struct alignas(16) McuPleGatherArgs {
+    const ::shelf::kernel::PleGatherNgramHead* ngram_heads = nullptr;
+    const int32_t* verify_tokens = nullptr;
+    ::shelf::bf16_t* output = nullptr;
+    uint32_t num_tokens = 0u;
+    uint32_t head_count = 0u;
+    uint32_t row_width = 0u;
+    uint32_t output_row_stride = 0u;
+    uint32_t ngram_size = 4u;
+    uint32_t heads_per_ngram = 0u;
+    int32_t eos_token_id = -1;
+    uint32_t prefix_tail_len = 0u;
+    int32_t prefix_tail[8]{};
+    int64_t layer_multipliers[8]{};
+    int64_t head_vocab_sizes[64]{};
 };
 
 struct alignas(16) McuMtpCopyHiddenArgs {
@@ -175,13 +207,38 @@ struct alignas(64) McuMtpAcceptOutput {
     uint32_t emitted_count = 0u;
     uint32_t finished = 0u;
     int32_t pending_token = -1;
-    uint32_t reserved0 = 0u;
+    uint32_t loop_rounds = 0u;
+    uint32_t loop_full_accepts = 0u;
+    uint32_t loop_partial_accepts = 0u;
+    uint32_t loop_accepted_drafts = 0u;
+    uint32_t loop_total_emitted = 0u;
+    uint32_t loop_verify_rows = 0u;
+    uint32_t final_target_pos = 0u;
+    uint32_t final_last_pos = 0u;
+    uint32_t final_last_len = 0u;
+    int32_t final_last_tokens[4]{};
     int32_t emitted[16]{};
     int32_t sampled[16]{};
 };
 
+struct alignas(16) McuMtpDraftStepArgs {
+    const float* refine_max_val = nullptr;
+    const int32_t* refine_max_id = nullptr;
+    const uint32_t* unique_count = nullptr;
+    int32_t* verify_tokens_dev = nullptr;
+    ::shelf::kernel::Qwen4_35bMtpDraftArgs* cur_draft_args = nullptr;
+    ::shelf::kernel::Qwen4_35bMtpDraftArgs* next_draft_args = nullptr;
+    int32_t* next_draft_tokens_dev = nullptr;
+    uint32_t* next_draft_positions_dev = nullptr;
+    const uint32_t* verify_positions_dev = nullptr;
+    uint32_t step_idx = 0u;
+    uint32_t max_unique = 64u;
+    uint32_t reserved0 = 0u;
+    uint32_t reserved1 = 0u;
+};
+
 struct alignas(16) McuMtpAcceptArgs {
-    const int32_t* verify_tokens = nullptr;
+    int32_t* verify_tokens = nullptr;
     const float* refine_max_val = nullptr;
     const int32_t* refine_max_id = nullptr;
     const uint32_t* unique_count = nullptr;
@@ -189,6 +246,19 @@ struct alignas(16) McuMtpAcceptArgs {
     McuMtpRollbackArgs* rollback_args = nullptr;
     ::shelf::kernel::GdnRecurrenceArgs* commit_args = nullptr;
     McuMtpCopyHiddenArgs* copy_hidden_args = nullptr;
+    McuPleGatherArgs* ple_gather_args = nullptr;
+    ::shelf::kernel::Qwen4_35bMtpDraftArgs* draft0_args = nullptr;
+    int32_t* draft0_tokens_dev = nullptr;
+    uint32_t* draft0_positions_dev = nullptr;
+    uint32_t* verify_positions_dev = nullptr;
+    int32_t* emitted_ring = nullptr;
+    uint32_t* loop_continue_flag = nullptr;
+    const ::shelf::bf16_t* verify_wide_hidden = nullptr;
+    uint32_t emitted_ring_capacity = 0u;
+    uint32_t cur_target_pos = 0u;
+    uint32_t max_target_pos = 0u;
+    uint32_t max_draft_pos = 0u;
+    uint32_t max_rounds = 1u;
     uint32_t drafts = 0u;
     uint32_t max_unique = 128u;
     uint32_t remaining_tokens = 0u;
@@ -196,8 +266,8 @@ struct alignas(16) McuMtpAcceptArgs {
     int32_t stop_tokens[8]{};
     int32_t stop_after_token = -1;
     uint32_t rollback_node_pc = 0xFFFFFFFFu;
+    uint32_t loop_mode = 0u;
     uint32_t reserved0 = 0u;
-    uint32_t reserved1 = 0u;
 };
 
 struct alignas(16) McuExl3B1RotateQuadArgs {
@@ -450,7 +520,9 @@ GpuMcuWorkerImage gpu_mcu_qsa_key_cache_image();
 GpuMcuWorkerImage gpu_mcu_qsa_select_image();
 GpuMcuWorkerImage gpu_mcu_qsa_sparse_image();
 GpuMcuWorkerImage gpu_mcu_qwen4_verify_image();
+GpuMcuWorkerImage gpu_mcu_qwen4_mtp_draft_image();
 GpuMcuWorkerImage gpu_mcu_head_screen_image();
 GpuMcuWorkerImage gpu_mcu_mtp_batch_ops_image();
+GpuMcuWorkerImage gpu_mcu_ple_gather_image();
 
 }

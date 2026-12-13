@@ -89,7 +89,7 @@ __device__ __forceinline__ void lds_barrier() {
 }
 
 #if defined(SHELF_GPU_MCU_HSACO)
-constexpr uint32_t kGrid = 124u;
+constexpr uint32_t kGrid = 96u;
 #else
 constexpr uint32_t kGrid = kQwen4_35bGrid;
 #endif

@@ -345,6 +345,21 @@ uint32_t mtp_prefill_chunk_end(uint32_t begin, uint32_t prompt_count, uint32_t c
                                uint32_t tail_position, uint32_t junction_position,
                                uint32_t hint_position = 0u) noexcept;
 
+struct MtpAutonomousOutput {
+    bool executed = false;
+    bool finished = false;
+    int32_t pending_token = -1;
+    std::vector<int32_t> emitted;
+};
+
+Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
+    MtpDrafter& drafter,
+    Executor& target,
+    state::PagedSequenceState& target_sequence,
+    int32_t pending_token,
+    uint32_t remaining_tokens,
+    int32_t stop_after_token = -1);
+
 Result<MtpIterationOutput> mtp_spec_step(
     MtpDrafter& drafter,
     Executor& target,

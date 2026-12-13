@@ -188,6 +188,19 @@ struct TpSegmentGraphCache {
     bool capture_allowed = false;
 };
 
+struct McuPleGatherDesc {
+    const void* ngram_heads = nullptr;
+    uint32_t head_count = 0u;
+    uint32_t row_width = 0u;
+    uint32_t ngram_size = 4u;
+    uint32_t heads_per_ngram = 0u;
+    int32_t eos_token_id = -1;
+    uint32_t prefix_tail_len = 0u;
+    int32_t prefix_tail[8]{};
+    int64_t layer_multipliers[8]{};
+    int64_t head_vocab_sizes[64]{};
+};
+
 struct McuMtpVerifyTail {
     const int32_t* host_verify_tokens = nullptr;
     uint32_t drafts = 0u;
@@ -201,6 +214,41 @@ struct McuMtpVerifyTail {
     uint32_t hidden_cache_row_bytes = 0u;
     ::shelf::runtime::RequestHandle request_handle{};
 
+    bool autonomous_loop = false;
+    const ::shelf::runtime::WeightSlot* draft_weights_host = nullptr;
+    uint32_t draft_weight_count = 0u;
+    const ::shelf::runtime::StaticParameterSlot* draft_params_host = nullptr;
+    uint32_t draft_param_count = 0u;
+    const double* draft_rope_inv_freq = nullptr;
+    uint32_t draft_rope_has_inv_freq = 0u;
+    float draft_rope_theta = 10000000.0f;
+    float draft_rope_attention_factor = 1.0f;
+    float draft_eps = 1e-6f;
+    uint8_t* draft_fp8_k_pool = nullptr;
+    uint8_t* draft_fp8_v_pool = nullptr;
+    float* draft_fp8_k_scale_pool = nullptr;
+    float* draft_fp8_v_scale_pool = nullptr;
+    const uint32_t* draft_block_table_dev = nullptr;
+    uint32_t draft_block_table_stride = 0u;
+    uint32_t draft_num_pages = 0u;
+    uint32_t draft_page_tokens = 0u;
+    uint32_t draft_sink_tokens = 0u;
+    uint32_t draft_window_tokens = 0u;
+    uint32_t draft_kv_valid_from = 0u;
+    uint32_t draft_sink_valid = 1u;
+    uint32_t draft0_rows = 0u;
+    int32_t draft0_tokens[4]{};
+    uint32_t draft0_positions[4]{};
+    int32_t initial_pending_token = -1;
+    uint32_t cur_target_pos = 0u;
+    uint32_t max_target_pos = 0u;
+    uint32_t max_draft_pos = 0u;
+    uint32_t max_loop_rounds = 1u;
+    bool has_ple_gather = false;
+    McuPleGatherDesc ple_gather{};
+    int32_t* host_emitted_ring = nullptr;
+    uint32_t host_emitted_capacity = 0u;
+
     bool executed = false;
     uint32_t accepted_drafts = 0u;
     uint32_t committed = 0u;
@@ -209,6 +257,16 @@ struct McuMtpVerifyTail {
     int32_t pending_token = -1;
     int32_t emitted[16]{};
     int32_t sampled[16]{};
+    uint32_t loop_rounds = 0u;
+    uint32_t loop_full_accepts = 0u;
+    uint32_t loop_partial_accepts = 0u;
+    uint32_t loop_accepted_drafts = 0u;
+    uint32_t loop_total_emitted = 0u;
+    uint32_t loop_verify_rows = 0u;
+    uint32_t final_target_pos = 0u;
+    uint32_t final_last_pos = 0u;
+    uint32_t final_last_len = 0u;
+    int32_t final_last_tokens[4]{};
 };
 
 struct HostExecutionContext {
