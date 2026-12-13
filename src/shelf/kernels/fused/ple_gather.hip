@@ -496,8 +496,12 @@ hipError_t launch_ple_fill_row_ids_device(
     if (!slices_device || !token_ids_device || !out_row_ids_device ||
         params.ngram_size < 2u || params.ngram_size > kPleDeviceMaxNgram ||
         params.heads_per_ngram == 0u || params.head_count == 0u ||
-        params.head_count > kPleDeviceMaxHeads) {
+        params.head_count > kPleDeviceMaxHeads ||
+        static_cast<uint64_t>(params.ngram_size - 1u) * params.heads_per_ngram != params.head_count) {
         return hipErrorInvalidValue;
+    }
+    for (uint32_t h = 0u; h < params.head_count; ++h) {
+        if (params.head_vocab_sizes[h] <= 0) return hipErrorInvalidValue;
     }
     ple_fill_row_ids_device_kernel<<<request_count, 64, 0, stream>>>(
         params, slices_device, token_ids_device, out_row_ids_device);

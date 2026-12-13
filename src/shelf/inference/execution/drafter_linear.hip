@@ -89,6 +89,12 @@ Status quantized_linear_fp8_qkv(const weights::MatrixWeight* w0, bf16_t* out0, u
                                 uint32_t rows, LinearWorkspace& workspace, hipStream_t stream) {
     if (rows == 0u) return Status::make_ok();
     const uint32_t k_padded = w1.k_padded;
+    const auto valid = [&](const weights::MatrixWeight& w, uint32_t stride) {
+        return w.codes.ndim() && w.scales.ndim() && w.cols == w1.cols &&
+               w.cols > 0u && w.cols <= k_padded && w.rows != 0u && stride >= w.rows;
+    };
+    if (!valid(w1, out1_stride) || !valid(w2, out2_stride) || (w0 && !valid(*w0, out0_stride)))
+        return Status::invalid_argument("drafter fp8 qkv: invalid dimensions", __FILE__, __LINE__);
     if (!out1 || !out2 || w2.k_padded != k_padded || (k_padded % 128u) != 0u ||
         w1.encoding != weights::MatrixEncoding::Fp8Finegrained ||
         w2.encoding != weights::MatrixEncoding::Fp8Finegrained ||
@@ -102,6 +108,10 @@ Status quantized_linear_fp8_qkv(const weights::MatrixWeight* w0, bf16_t* out0, u
             return Status::invalid_argument("drafter fp8 qkv: invalid w0 layout", __FILE__, __LINE__);
     }
     const auto layout = runtime::Int8ActivationWorkspaceLayout::make(k_padded, rows);
+    if (!workspace.codes.ndim() || !workspace.scales.ndim() ||
+        workspace.codes.dim(0) < layout.codes_bytes() ||
+        workspace.scales.dim(0) * sizeof(float) < layout.scales_bytes())
+        return Status::insufficient_memory("drafter fp8 qkv: activation workspace", __FILE__, __LINE__);
     const hipError_t err = kernel::launch_gemm_fp8_finegrained_w8a8_qkv_bf16(
         w0 ? w0->codes.data<uint8_t>() : nullptr,
         w0 ? w0->scales.data<float>() : nullptr,
@@ -127,6 +137,8 @@ Status quantized_linear_fp8_gate_up_swiglu(const weights::MatrixWeight& gate,
                                            hipStream_t stream) {
     if (rows == 0u) return Status::make_ok();
     if (!input || !output || gate.rows != up.rows || gate.cols != up.cols ||
+        gate.rows == 0u || gate.cols == 0u || output_stride < gate.rows ||
+        !gate.codes.ndim() || !up.codes.ndim() || !gate.scales.ndim() || !up.scales.ndim() ||
         gate.k_padded != up.k_padded || (gate.k_padded % 128u) != 0u ||
         gate.encoding != weights::MatrixEncoding::Fp8Finegrained ||
         up.encoding != weights::MatrixEncoding::Fp8Finegrained ||

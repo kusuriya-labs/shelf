@@ -235,6 +235,49 @@ static void run_half_split_check(shelf::gpu::GpuArena& arena, hipStream_t stream
     }
 }
 
+static void check_fused_ring(shelf::gpu::GpuArena& arena, hipStream_t stream) {
+    constexpr uint32_t dim = 70u, rows = 5u, capacity = 3u, start = 65537u;
+    shelf::gpu::Tensor input, weight, keys, values, reference;
+    if (!alloc_bf16(arena, {rows, dim}, input) || !alloc_bf16(arena, {dim}, weight) ||
+        !alloc_bf16(arena, {capacity, dim}, keys) || !alloc_bf16(arena, {capacity, dim}, values) ||
+        !alloc_bf16(arena, {rows, dim}, reference)) {
+        check(false, "fused ring allocation");
+        return;
+    }
+    std::vector<bf16_t> host(rows * dim), unit(dim, bf16_t{f32_to_bf16_rne(1.0f)});
+    for (uint32_t i = 0; i < rows * dim; ++i)
+        host[i] = bf16_t{f32_to_bf16_rne(static_cast<float>(i / dim + 1u))};
+    check(hipMemcpy(input.data<void>(), host.data(), host.size() * sizeof(bf16_t),
+                    hipMemcpyHostToDevice) == hipSuccess, "ring input");
+    check(hipMemcpy(weight.data<void>(), unit.data(), dim * sizeof(bf16_t),
+                    hipMemcpyHostToDevice) == hipSuccess, "ring weight");
+    check(shelf::kernel::launch_dflash2_k_norm_rope_ring_append_bf16(
+        input.data<bf16_t>(), input.data<bf16_t>(), weight.data<bf16_t>(),
+        keys.data<bf16_t>(), values.data<bf16_t>(), rows, 1u, dim, capacity, start,
+        1e-6f, 10000000.0f, nullptr, stream) == hipSuccess, "ring fused launch");
+    check(hipStreamSynchronize(stream) == hipSuccess, "ring sync");
+    std::vector<bf16_t> got(capacity * dim), val(capacity * dim), expected(rows * dim);
+    check(hipMemcpy(got.data(), keys.data<void>(), got.size() * sizeof(bf16_t),
+                    hipMemcpyDeviceToHost) == hipSuccess, "ring keys");
+    check(hipMemcpy(val.data(), values.data<void>(), val.size() * sizeof(bf16_t),
+                    hipMemcpyDeviceToHost) == hipSuccess, "ring values");
+    std::vector<bf16_t> ones(rows * dim, unit[0]);
+    check(hipMemcpy(input.data<void>(), ones.data(), ones.size() * sizeof(bf16_t),
+                    hipMemcpyHostToDevice) == hipSuccess, "norm reference");
+    check(shelf::kernel::launch_dflash2_rope_bf16(input.data<bf16_t>(), dim, reference.data<bf16_t>(),
+        dim, rows, dim, dim, start, 10000000.0f, stream) == hipSuccess, "reference launch");
+    check(hipStreamSynchronize(stream) == hipSuccess, "reference sync");
+    check(hipMemcpy(expected.data(), reference.data<void>(), expected.size() * sizeof(bf16_t),
+                    hipMemcpyDeviceToHost) == hipSuccess, "reference read");
+    for (uint32_t r = rows - capacity; r < rows; ++r) {
+        const uint32_t slot = (start + r) % capacity;
+        check(std::memcmp(got.data() + slot * dim, expected.data() + r * dim,
+                          dim * sizeof(bf16_t)) == 0, "partial wave normalized keys");
+        check(std::memcmp(val.data() + slot * dim, host.data() + r * dim,
+                          dim * sizeof(bf16_t)) == 0, "last rows survive ring wrap");
+    }
+}
+
 int main() {
     auto arena_result = shelf::gpu::GpuArena::create(0, 512ull * 1024ull * 1024ull);
     if (!arena_result.ok()) {
@@ -261,6 +304,7 @@ int main() {
     run_case(arena, stream, 1u, 1u, 128u, 262144u, theta, 111u);
     run_case(arena, stream, 1u, 1u, 128u, 524288u, theta, 122u);
     run_half_split_check(arena, stream);
+    check_fused_ring(arena, stream);
 
     shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
     const shelf::Status shutdown = arena.shutdown();

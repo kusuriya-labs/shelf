@@ -59,6 +59,17 @@ __global__ void dflash2_rope_positions_kernel(
 }
 
 __device__ __forceinline__ float dflash2_pair_block_reduce_sum(float val, uint32_t num_pairs) {
+    if ((num_pairs & 31u) != 0u) {
+        __shared__ float scratch[256];
+        scratch[threadIdx.x] = val;
+        __syncthreads();
+        for (uint32_t n = num_pairs; n > 1u; n = (n + 1u) / 2u) {
+            if (threadIdx.x < n / 2u)
+                scratch[threadIdx.x] += scratch[threadIdx.x + (n + 1u) / 2u];
+            __syncthreads();
+        }
+        return scratch[0];
+    }
     __shared__ float warp_sums[8];
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t warp = threadIdx.x >> 5u;
@@ -391,6 +402,15 @@ hipError_t launch_dflash2_k_norm_rope_ring_append_bf16(
         kv_heads == 0u || capacity == 0u)
         return hipErrorNotSupported;
     if (rows == 0u) return hipSuccess;
+    if (rows - 1u > UINT32_MAX - position_start) return hipErrorInvalidValue;
+    if (rows > capacity) {
+        const uint32_t skip = rows - capacity;
+        const std::size_t offset = static_cast<std::size_t>(skip) * kv_heads * head_dim;
+        k_in += offset;
+        v_in += offset;
+        position_start += skip;
+        rows = capacity;
+    }
     dim3 grid(kv_heads, rows);
     dflash2_k_norm_rope_ring_append_kernel<<<grid, head_dim >> 1u, 0, stream>>>(
         reinterpret_cast<const bf16*>(k_in), reinterpret_cast<const bf16*>(v_in),
@@ -427,7 +447,10 @@ hipError_t launch_dflash2_k_norm_rope_ring_append_batch_bf16(
         uint32_t chunk_max_rows = 0u;
         for (uint32_t i = 0u; i < count; ++i) {
             const DFlash2KvRingAppendEntry& e = entries[offset + i];
-            if (e.rows != 0u && (!e.k_ring || !e.v_ring)) return hipErrorInvalidValue;
+            if (e.rows > max_rows_per_entry ||
+                (e.rows != 0u && (!e.k_ring || !e.v_ring ||
+                    e.rows - 1u > UINT32_MAX - e.position_start ||
+                    e.rows - 1u > UINT32_MAX - e.row_begin))) return hipErrorInvalidValue;
             chunk.k_ring[i] = reinterpret_cast<bf16*>(e.k_ring);
             chunk.v_ring[i] = reinterpret_cast<bf16*>(e.v_ring);
             const uint32_t skip = e.rows > capacity ? e.rows - capacity : 0u;

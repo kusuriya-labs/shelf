@@ -1418,6 +1418,19 @@ hipError_t launch_gemm_fp8_finegrained_w8a8_qkv_bf16(
     if ((k_padded & 127u) != 0u || (n0 & 15u) != 0u || (n1 & 15u) != 0u || (n2 & 15u) != 0u) {
         return hipErrorNotSupported;
     }
+    const uint32_t scale_bytes = (k_padded >> 7u) * sizeof(float);
+    const auto valid = [scale_bytes](uint32_t n, const uint8_t* codes, const float* scales,
+                                     uint32_t stride, const bf16_t* out, uint32_t out_stride) {
+        return n == 0u || (codes && scales && out && out_stride >= n &&
+                          stride >= scale_bytes && (stride & 3u) == 0u);
+    };
+    if (!activation_codes || !activation_scales ||
+        activation_code_stride_bytes < k_padded || (activation_code_stride_bytes & 15u) ||
+        activation_scale_stride_bytes < scale_bytes || (activation_scale_stride_bytes & 3u) ||
+        !valid(n0, w0_codes, w0_scales, w0_scale_stride_bytes, out0, out0_row_stride) ||
+        !valid(n1, w1_codes, w1_scales, w1_scale_stride_bytes, out1, out1_row_stride) ||
+        !valid(n2, w2_codes, w2_scales, w2_scale_stride_bytes, out2, out2_row_stride))
+        return hipErrorInvalidValue;
     const uint32_t t0 = n0 >> 4u;
     const uint32_t t1 = n1 >> 4u;
     const uint32_t t2 = n2 >> 4u;
@@ -1487,6 +1500,14 @@ hipError_t launch_gemm_fp8_finegrained_w8a8_gate_up_swiglu_bf16(
     hipStream_t stream) {
     if (rows == 0u || out_features == 0u || k_padded == 0u) return hipSuccess;
     if ((k_padded & 127u) != 0u || (out_features & 15u) != 0u) return hipErrorNotSupported;
+    const uint32_t scale_bytes = (k_padded >> 7u) * sizeof(float);
+    if (!activation_codes || !activation_scales || !gate_codes || !up_codes ||
+        !gate_scales || !up_scales || !output || output_row_stride < out_features ||
+        activation_code_stride_bytes < k_padded || (activation_code_stride_bytes & 15u) ||
+        activation_scale_stride_bytes < scale_bytes || gate_scale_stride_bytes < scale_bytes ||
+        up_scale_stride_bytes < scale_bytes ||
+        ((activation_scale_stride_bytes | gate_scale_stride_bytes | up_scale_stride_bytes) & 3u))
+        return hipErrorInvalidValue;
     const uint32_t tiles = out_features >> 4u;
     const uint32_t row_blocks = (rows + kTileRow - 1u) / kTileRow;
     const uint32_t base_waves = tiles * row_blocks;

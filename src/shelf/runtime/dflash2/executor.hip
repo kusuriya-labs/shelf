@@ -508,12 +508,6 @@ Result<DFlash2Executor> create_dflash2_executor(
     st = allocate_contiguous_tensor<uint8_t>(
         arena, {rows * sizeof(shelf::kernel::DFlash2RequestDescriptor)}, ex.batch_descriptors);
     if (!st.ok()) return st;
-    const std::size_t desc_bytes = rows * sizeof(shelf::kernel::DFlash2RequestDescriptor);
-    void* desc_host = nullptr;
-    if (hipHostMalloc(&desc_host, desc_bytes, hipHostMallocDefault) == hipSuccess && desc_host != nullptr) {
-        ex.batch_descriptors_host.reset(desc_host);
-        ex.batch_descriptors_host_bytes = desc_bytes;
-    }
     const uint32_t rope_half = static_cast<uint32_t>(config.head_dim) / 2u;
     if (rope_half != 0u) {
         st = allocate_contiguous_tensor<double>(arena, {rope_half}, ex.rope_inv_freq);
@@ -616,10 +610,6 @@ void DFlash2GraphDeleter::operator()(hipGraphExec_t graph) const noexcept {
     gpu::discard_cleanup_result(hipGraphExecDestroy(graph));
 }
 
-void DFlash2HostPinnedDeleter::operator()(void* ptr) const noexcept {
-    if (ptr != nullptr) gpu::discard_cleanup_result(hipHostFree(ptr));
-}
-
 Status dflash2_executor_shutdown(DFlash2Executor& executor) noexcept {
     hipError_t graph_error = hipSuccess;
     for (auto& g : executor.proposal_graphs) {
@@ -636,8 +626,6 @@ Status dflash2_executor_shutdown(DFlash2Executor& executor) noexcept {
         }
     }
     executor.batch_proposal_graphs.clear();
-    executor.batch_descriptors_host.reset();
-    executor.batch_descriptors_host_bytes = 0u;
     executor.proposal_graph_enabled = false;
     executor.target_concat = gpu::Tensor{};
     executor.target_fc = gpu::Tensor{};
@@ -1351,8 +1339,7 @@ Status lm_head_gemm(
     uint32_t rows,
     float* logits,
     uint32_t logits_row_stride,
-    hipStream_t stream, bool proposal = false, bool* fused_topk_done = nullptr) {
-    if (fused_topk_done != nullptr) *fused_topk_done = false;
+    hipStream_t stream, bool proposal = false) {
     if (weight.encoding == shelf::weights::MatrixEncoding::Int8W32) {
         const hipError_t err = shelf::kernel::launch_lm_head_int8_w32(
             hidden, weight.cols, weight.codes.data<uint8_t>(),
@@ -1377,10 +1364,6 @@ Status lm_head_gemm(
             if (err == hipSuccess && proposal && !executor.need_proposal_normalizers &&
                 use_head_screen(executor, rows, weight.rows, weight.cols)) {
                 const uint32_t hot = std::min(executor.head_screen_hot, weight.rows / 128u);
-                const uint32_t top_k = executor.config->selector_top_k;
-                const bool do_fused_topk = fused_topk_done != nullptr &&
-                    !topk_reference_enabled() && hot != 0u &&
-                    top_k > 0u && top_k <= shelf::kernel::kDflash2TopKMaxK;
                 shelf::kernel::HeadScreenArgs args{
                     executor.head_screen_codes_ptr,
                     executor.head_screen_scales_ptr,
@@ -1398,15 +1381,10 @@ Status lm_head_gemm(
                     logits_row_stride,
                     hot,
                     executor.head_screen_mode,
-                    false,
-                    do_fused_topk ? executor.proposal_topk_ids.data<int32_t>() : nullptr,
-                    do_fused_topk ? executor.proposal_topk_logits.data<float>() : nullptr,
-                    do_fused_topk ? top_k : 0u,
-                    static_cast<int32_t>(executor.vocab_offset)};
+                    false};
                 err = shelf::kernel::launch_head_screen_exl3_mul24(args, stream);
                 if (err != hipSuccess)
                     return Status::hip_error("drafter head screen", hipGetErrorString(err), __FILE__, __LINE__);
-                if (do_fused_topk) *fused_topk_done = true;
                 return Status::make_ok();
             }
             if (err == hipSuccess) {
@@ -1517,15 +1495,14 @@ Status lm_head_logits(
     uint32_t rows,
     float* logits,
     uint32_t logits_row_stride,
-    hipStream_t stream, bool proposal = false, bool* fused_topk_done = nullptr) {
+    hipStream_t stream, bool proposal = false) {
     Status st = lm_head_validate(executor, weight, rows);
     if (!st.ok())
         return st;
     st = lm_head_quantize(executor, weight, hidden, rows, stream);
     if (!st.ok())
         return st;
-    return lm_head_gemm(executor, weight, hidden, rows, logits, logits_row_stride, stream,
-                        proposal, fused_topk_done);
+    return lm_head_gemm(executor, weight, hidden, rows, logits, logits_row_stride, stream, proposal);
 }
 
 }  // namespace
@@ -1670,16 +1647,12 @@ Status dflash2_select_draft_tokens(
             executor.proposal_topk_logits.data<float>(), draft, anchor_token,
             output_draft_tokens, stream);
     }
-    bool fused_topk_done = false;
     st = lm_head_logits(executor, draft_head, draft_hidden, draft,
-                        executor.proposal_logits.data<float>(), vocab, stream, true,
-                        &fused_topk_done);
+                        executor.proposal_logits.data<float>(), vocab, stream, true);
     if (!st.ok()) return st;
 
-    if (!fused_topk_done) {
-        st = draft_topk(executor, draft, stream);
-        if (!st.ok()) return st;
-    }
+    st = draft_topk(executor, draft, stream);
+    if (!st.ok()) return st;
     return dflash2_run_candidate_selector(
         executor, executor.selector_hidden_proj.data<bf16_t>(),
         executor.proposal_topk_ids.data<int32_t>(),
@@ -2240,7 +2213,6 @@ Status dflash2_select_draft_tokens_batch(
 
     Status st = Status::make_ok();
     const bool distributed = executor.proposal_distributor != nullptr;
-    bool fused_topk_done = false;
     if (distributed) {
         st = executor.proposal_distributor->distribute(
             select_hidden, hidden, total_rows, executor.proposal_topk_ids.data<int32_t>(),
@@ -2250,12 +2222,11 @@ Status dflash2_select_draft_tokens_batch(
         if (!st.ok()) return st;
     } else {
         st = lm_head_logits(executor, *executor.target_lm_head, select_hidden, total_rows,
-                            executor.proposal_logits.data<float>(), local_vocab, stream, true,
-                            &fused_topk_done);
+                            executor.proposal_logits.data<float>(), local_vocab, stream, true);
         if (!st.ok()) return st;
     }
 
-    if (!distributed && !fused_topk_done) {
+    if (!distributed) {
         st = draft_topk(executor, total_rows, stream);
         if (!st.ok()) return st;
     }
@@ -2315,6 +2286,15 @@ Status enqueue_proposal(
                                              executor.backbone_output.data<bf16_t>(), stream);
 }
 
+struct ProposalDescriptors {
+    shelf::kernel::DFlash2RequestDescriptor entries[32];
+};
+
+__global__ void upload_proposal_descriptors(
+    shelf::kernel::DFlash2RequestDescriptor* dst, ProposalDescriptors src, uint32_t count) {
+    if (threadIdx.x < count) dst[threadIdx.x] = src.entries[threadIdx.x];
+}
+
 #ifdef SHELF_HIP_GRAPH
 __global__ void set_proposal_request(shelf::kernel::DFlash2RequestDescriptor* dst,
                                     shelf::kernel::DFlash2RequestDescriptor request) {
@@ -2364,8 +2344,11 @@ Status propose_graph(DFlash2Executor& executor, const DFlash2ContextState& conte
     }
     if (slot_graph) {
         err = hipGraphLaunch(slot_graph.get(), stream);
-        if (err == hipSuccess) return Status::make_ok();
+        if (err != hipSuccess)
+            return Status::hip_error("hipGraphLaunch drafter", hipGetErrorString(err), __FILE__, __LINE__);
+        return Status::make_ok();
     }
+    (void)hipGetLastError();
     executor.proposal_graph_enabled = false;
     return Status::make_ok();
 }
@@ -2394,7 +2377,10 @@ Status propose_batch_graph(
         DFlash2BatchStage cap_stage = stage;
         cap_stage.max_keys = static_cast<uint32_t>(executor.config->sliding_window) + stage.max_block_rows;
         hipError_t err = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
-        if (err != hipSuccess) return Status::make_ok();
+        if (err != hipSuccess) {
+            (void)hipGetLastError();
+            return Status::make_ok();
+        }
         Status st = enqueue_proposal(executor, descriptor_ptr, cap_stage, stream, true);
         hipGraph_t graph = nullptr;
         err = hipStreamEndCapture(stream, &graph);
@@ -2410,7 +2396,10 @@ Status propose_batch_graph(
             if (cleanup != hipSuccess)
                 return Status::hip_error("hipGraphDestroy drafter batch", hipGetErrorString(cleanup), __FILE__, __LINE__);
         }
-        if (!exec_ptr) return Status::make_ok();
+        if (!exec_ptr) {
+            (void)hipGetLastError();
+            return Status::make_ok();
+        }
         executor.batch_proposal_graphs.push_back(DFlash2BatchGraphEntry{
             stage.request_count, stage.total_rows, stage.max_block_rows, std::move(exec_ptr)});
         found = &executor.batch_proposal_graphs.back().graph;
@@ -2487,8 +2476,6 @@ Status dflash2_propose_batch(
     if (executor.config == nullptr || executor.weights == nullptr) {
         return Status::invalid_state("dflash2 executor has no weights", __FILE__, __LINE__);
     }
-    // The batched backbone is correct; only the batched lm_head/topk selection is not
-    // (it leaves the top-k at its identity default), so the selection runs per request.
     static const bool batch_propose_enabled = [] {
         const char* e = std::getenv("SHELF_DFLASH2_PROPOSE_BATCH");
         return e == nullptr || e[0] == '\0' || e[0] != '0';
@@ -2579,23 +2566,19 @@ Status dflash2_propose_batch(
                                         __LINE__);
     }
 
-    void* descriptor_device = executor.batch_descriptors.data<uint8_t>();
-    const std::size_t copy_bytes =
-        static_cast<std::size_t>(request_count) * sizeof(shelf::kernel::DFlash2RequestDescriptor);
-    const void* desc_src = descriptors.data();
-    if (executor.batch_descriptors_host != nullptr &&
-        executor.batch_descriptors_host_bytes >= copy_bytes) {
-        std::memcpy(executor.batch_descriptors_host.get(), descriptors.data(), copy_bytes);
-        desc_src = executor.batch_descriptors_host.get();
+    auto* descriptor_ptr = reinterpret_cast<shelf::kernel::DFlash2RequestDescriptor*>(
+        executor.batch_descriptors.data<uint8_t>());
+    for (uint32_t offset = 0u; offset < request_count; offset += 32u) {
+        ProposalDescriptors chunk{};
+        const uint32_t count = std::min(request_count - offset, 32u);
+        std::copy_n(descriptors.data() + offset, count, chunk.entries);
+        upload_proposal_descriptors<<<1, 32, 0, stream>>>(descriptor_ptr + offset, chunk, count);
+        const hipError_t err = hipGetLastError();
+        if (err != hipSuccess) {
+            return Status::hip_error("dflash2 batch descriptor upload", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
     }
-    const hipError_t copy_err = hipMemcpyAsync(
-        descriptor_device, desc_src, copy_bytes, hipMemcpyHostToDevice, stream);
-    if (copy_err != hipSuccess) {
-        return Status::hip_error("dflash2 batch descriptor upload", hipGetErrorString(copy_err),
-                                 __FILE__, __LINE__);
-    }
-    const shelf::kernel::DFlash2RequestDescriptor* descriptor_ptr =
-        static_cast<const shelf::kernel::DFlash2RequestDescriptor*>(descriptor_device);
 
     static const bool select_batch_enabled = [] {
         const char* e = std::getenv("SHELF_DFLASH2_SELECT_BATCH");

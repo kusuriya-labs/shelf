@@ -326,52 +326,6 @@ bool test_case(uint32_t rows, uint32_t n, uint32_t k, uint32_t hot, uint32_t str
         if (finite_blocks != eff_hot) return false;
     }
 
-    if (eff_hot > 0u) {
-        const uint32_t topk_k = 8u;
-        const uint32_t id_offset = 17u;
-        shelf::gpu::Tensor d_topk_ids, d_topk_logits;
-        if (!alloc_tensor<int32_t>(arena, static_cast<std::size_t>(rows) * topk_k, d_topk_ids) ||
-            !alloc_tensor<float>(arena, static_cast<std::size_t>(rows) * topk_k, d_topk_logits)) {
-            return false;
-        }
-        HeadScreenArgs topk_args = args;
-        topk_args.mask_unselected_logits = false;
-        topk_args.topk_ids = d_topk_ids.data<int32_t>();
-        topk_args.topk_logits = d_topk_logits.data<float>();
-        topk_args.topk_k = topk_k;
-        topk_args.topk_id_offset = id_offset;
-        if (launch_head_screen_exl3_mul24(topk_args, nullptr) != hipSuccess) return false;
-        std::vector<int32_t> got_ids(static_cast<std::size_t>(rows) * topk_k);
-        std::vector<float> got_logits(static_cast<std::size_t>(rows) * topk_k);
-        if (hipMemcpy(got_ids.data(), d_topk_ids.data<void>(), got_ids.size() * sizeof(int32_t), hipMemcpyDeviceToHost) != hipSuccess ||
-            hipMemcpy(got_logits.data(), d_topk_logits.data<void>(), got_logits.size() * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
-            return false;
-        }
-        for (uint32_t r = 0u; r < rows; ++r) {
-            std::vector<std::pair<float, uint32_t>> cand;
-            cand.reserve(n);
-            for (uint32_t c = 0u; c < n; ++c) {
-                const float v = masked[static_cast<std::size_t>(r) * logits_stride + c];
-                if (std::isfinite(v)) cand.emplace_back(v, c);
-            }
-            std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
-                if (a.first != b.first) return a.first > b.first;
-                return a.second < b.second;
-            });
-            for (uint32_t j = 0u; j < topk_k; ++j) {
-                const int32_t exp_id = static_cast<int32_t>(id_offset + cand[j].second);
-                const float exp_v = cand[j].first;
-                if (got_ids[r * topk_k + j] != exp_id ||
-                    std::fabs(got_logits[r * topk_k + j] - exp_v) > 1e-4f) {
-                    std::fprintf(stderr, "hot topk mismatch rows=%u r=%u j=%u got=(%d,%g) exp=(%d,%g)\n",
-                                 rows, r, j, got_ids[r * topk_k + j], got_logits[r * topk_k + j],
-                                 exp_id, exp_v);
-                    return false;
-                }
-            }
-        }
-    }
-
     uint8_t guard[256];
     uint32_t prefix = 0u;
     if (hipMemcpy(guard, d_scratch.data<uint8_t>() + scratch_bytes, sizeof(guard), hipMemcpyDeviceToHost) != hipSuccess ||

@@ -50,7 +50,7 @@ __global__ void grouped_dynamic_conv_kernel(
         const float t0 = round_to_bf16_f32(bf16_to_f32(base_phase[f]) * v0f);
         const float o0 = round_to_bf16_f32(t0 + bf16_to_f32(dyn[0]) * v0f);
         float acc = o0;
-        const bool has_prev = row_has_prev != nullptr ? (row_has_prev[row] != 0u) : (row >= 1u);
+        const bool has_prev = row != 0u && (!row_has_prev || row_has_prev[row] != 0u);
         if (has_prev) {
             const bf16 v1 = input[static_cast<std::size_t>(row - 1u) * hidden + f];
             const float v1f = bf16_to_f32(v1);
@@ -88,7 +88,7 @@ __global__ void conv_finish_residual_rmsnorm_kernel(
     const bf16* base_phase = base_kernel + static_cast<std::size_t>(phase) * 2u * hidden;
     const bf16* dyn_row = dynamic + static_cast<std::size_t>(row) * row_stride +
                           static_cast<std::size_t>(phase) * phase_stride;
-    const bool has_prev = row_has_prev != nullptr ? (row_has_prev[row] != 0u) : (row >= 1u);
+    const bool has_prev = row != 0u && (!row_has_prev || row_has_prev[row] != 0u);
     const std::size_t row_off = static_cast<std::size_t>(row) * hidden;
     const std::size_t prev_off = has_prev ? (static_cast<std::size_t>(row - 1u) * hidden) : 0u;
     const bool do_norm = (norm_weight != nullptr && norm_out != nullptr);
@@ -203,7 +203,8 @@ hipError_t launch_dflash2_conv_finish_residual_rmsnorm_bf16(
     float eps,
     const uint32_t* row_has_prev,
     hipStream_t stream) {
-    if (!input || !dynamic || !base_kernel || !residual_in || !residual_out) {
+    if (!input || !dynamic || !base_kernel || !residual_in || !residual_out ||
+        (norm_weight == nullptr) != (norm_out == nullptr)) {
         return hipErrorInvalidValue;
     }
     if (hidden_size == 0u || group_size == 0u || hidden_size % group_size != 0u) {

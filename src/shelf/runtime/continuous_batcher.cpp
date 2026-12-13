@@ -1719,7 +1719,7 @@ Result<StepResult> ContinuousBatcher::step() {
                             std::span<const int32_t>(
                                 decode_plan.token_ids.data() + scheduled.token_begin,
                                 scheduled.num_tokens));
-                        if (!hist_st.ok()) return hist_st;
+                        if (!hist_st.ok()) return fail_mixed_batch(hist_st, true);
                     }
                 }
                 const Status decode_commit_st = commit_plan_outputs(

@@ -68,10 +68,6 @@ struct DFlash2GraphDeleter {
     void operator()(hipGraphExec_t graph) const noexcept;
 };
 
-struct DFlash2HostPinnedDeleter {
-    void operator()(void* ptr) const noexcept;
-};
-
 using DFlash2GraphPtr = std::unique_ptr<std::remove_pointer_t<hipGraphExec_t>, DFlash2GraphDeleter>;
 
 struct DFlash2BatchGraphEntry {
@@ -84,8 +80,6 @@ struct DFlash2BatchGraphEntry {
 struct DFlash2Executor {
     std::vector<DFlash2GraphPtr> proposal_graphs;
     std::vector<DFlash2BatchGraphEntry> batch_proposal_graphs;
-    std::unique_ptr<void, DFlash2HostPinnedDeleter> batch_descriptors_host;
-    std::size_t batch_descriptors_host_bytes = 0u;
     bool proposal_graph_enabled = false;
     const DFlash2Config* config = nullptr;
     const DFlash2Weights* weights = nullptr;

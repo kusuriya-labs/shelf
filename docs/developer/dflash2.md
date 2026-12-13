@@ -9,7 +9,7 @@ verify し、一致した prefix だけを commit する。
 - target: `models/Qwen3.8-27B-*`（Qwen3.8-27B、64 層）
 - target: `models/Qwen3.8-Flash-Next-Quark-MXFP4`（Qwen4Exp、48 層、hidden 2560）。
   [qwen4exp.md](qwen4exp.md) の DFlash2 target tap を参照
-- target: Qwen4-35B-A3B（`qwen4_moe`、40 層、hidden 2048、4-stream HyperConnection）。`--dflash2-drafts 7`（`M=8` Verify Megakernel 直結）および BF16 / FP8 / EXL3-INT8 drafter（`Int8W32` codebook 含む）に対応。target tap は 4-stream 平均（`MEAN_STREAMS`）を書き出す
+- target: Qwen4-35B-A3B（`qwen4_moe`、40 層、hidden 2048、4-stream HyperConnection）。BF16 / FP8 / EXL3-INT8 drafter（`Int8W32` codebook を含む）に対応する。EXL3 / BF16 の target では `--dflash2-drafts 7` を指定しても実効値は最大 6 になる。FP8 MoE の target にはこの制限がない。[既定ポリシー](default_policies.md)を参照。target tap は 4 ストリームの平均（`MEAN_STREAMS`）を書き出す。
 - drafter: `models/Qwen3.8-27B-DFlash2`（BF16、指定は `--dflash2-model-dir`）
 - `--dflash2-model-dir` を指定したときだけ DFlash2 経路に入る。未指定時は既存の
   `ContinuousBatcher` 経路を変更しない。
@@ -381,8 +381,8 @@ DFlash2 executor は FP8 fine-grained / BF16 / EXL3-INT8 の各ドラフター�
 
 - FP8 fine-grained ドラフター線形層では、1 回の入力量子化から QKV 融合 GEMM（`launch_gemm_fp8_finegrained_w8a8_qkv_bf16`）および Gate+Up+SwiGLU 融合 GEMM（`launch_gemm_fp8_finegrained_w8a8_gate_up_swiglu_bf16`）を使用する。
 - 事前計算した `double` 型 `rope_inv_freq` を用い、QK-Norm+RoPE 融合（`launch_dflash2_qk_norm_rope_*`）、K-Norm+RoPE+Ring-Append 融合（`launch_dflash2_k_norm_rope_ring_append_*`）、GroupedDynamicCausalConv Finish+Residual+RMSNorm 融合（`launch_dflash2_conv_finish_residual_rmsnorm_bf16`）を使用する。
-- `head_screen` の粗スクリーニングでは、全語彙 coarse logits を書き出さず直接ブロック Top-K へ集約する `head_screen_hot_topk_kernel` を使用する。
-- 単一要求ではドラフト長 `K`（`1..draft_rows`）ごとの `proposal_graphs`、複数要求バッチでは形状キーごとの `batch_proposal_graphs`（最大 32 スロット、pinned `batch_descriptors_host`）で提案経路を HIP Graph キャプチャ・再生する。
+- `head_screen` は選択ブロックのロジットを再計算し、未選択ブロックの概算値も含む全語彙から Top-K を選ぶ。
+- 単一要求ではドラフト長 `K`（`1..draft_rows`）ごとの `proposal_graphs`、複数要求バッチでは形状キーごとの `batch_proposal_graphs`（最大 32 スロット）で提案経路を HIP Graph に記録して再生する。要求記述子は起動引数として値渡しし、同じストリーム上で再生前に更新する。
 
 ### drafter linear kernel（bf16）
 
@@ -928,7 +928,7 @@ device token から直接構築するか否か（`use_device_token_external_inpu
 Host staging への `std::memcpy` を行わず、capture 内で device verify token buffer →
 executor input buffer の D2D をそのまま capture する。Qwen4 系の PLE モデルでも、
 `ple_fill_row_ids_device_kernel` による GPU 側ローハッシュ計算と GPU ギャザーにより、
-Host への提案 D2H なしで `SHELF_DFLASH2_DEVICE_TOKEN_BRIDGE=1` が有効に動作する。
+Verify 前の提案トークンのホスト転送を省略できる。履歴にはアンカーと受理したドラフトだけを追加する。GPU でのハッシュ計算やステージング領域の確保ができない場合、または TP フックを使用する場合は、ホスト経由の経路を使う。
 
 単一要求の 8・10・16 行の verify は、行数と greedy / sampled の組み合わせごとに
 Graph を初回の実行時に作成する。capture 中の 3-bit EXL3 射影は、入力を共有する連続した射影を最大 16 行までまとめて計算する。radix top-k を使う場合は実際の `top_k` も再利用条件に含める。
@@ -1211,7 +1211,7 @@ target tap は層の完了出力を stream 方向に平均した `[rows, hidden=
 - `--serve-stdio` と `--kv-cache-dtype fp8|rotg4[:FORMAT]` は serve mode と併用できる。
 - target 層数 > 最大 tap、`conv_kernel_size == 2` を要求する。
 - attention の可視長は `sliding_window` である。radix 用 ring の追加容量は [prefix cache の DFlash2 経路](prefix_cache.md#dflash2-経路) に従う。
-- attention GQA kernel は `(q_heads / kv_heads) % 4 == 0`、`head_dim == 128` を要求し、それ以外は
+- attention GQA kernel は `(q_heads / kv_heads) % 2 == 0`、`head_dim == 128` を要求し、それ以外は
   ring 参照実装へフォールバックする（不成立自体はエラーではない）。
 - `--dflash2-drafts` は `block_size - 1` 以下。`block_size <= max_batch_rows` を
   満たす必要がある。

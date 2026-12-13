@@ -294,6 +294,7 @@ Result<DFlash2SpecDecoder> create_dflash2_spec_decoder(
     if (target.external_input_preparer &&
         (!target.external_input_device_slice_preparer ||
          !target.external_input_device_row_id_launcher ||
+         !target.external_input_append_history ||
          target.external_input_device_slices_device == nullptr)) {
         decoder.device_token_bridge = false;
     }

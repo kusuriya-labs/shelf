@@ -410,6 +410,73 @@ void verify_oob_row_ids_zero(const shelf::qwen_backbone::PleTable& table,
     (void)hipHostFree(row_ids_host);
 }
 
+void verify_device_history(const std::shared_ptr<const shelf::qwen_backbone::PleTable>& table,
+                           hipStream_t stream) {
+    using namespace shelf;
+    constexpr uint32_t count = 8u;
+    const uint32_t heads = table->head_count();
+    auto rt = qwen_backbone::PleInputRuntime::create(table, heads * table->row_width());
+    std::vector<int32_t> history(65539u, 17);
+    history[65536] = 42;
+    history[65537] = 19;
+    history[65538] = 27;
+    check(rt->seed(1u, history).ok(), "seed long prefix");
+    const std::vector<int32_t> tokens{0, 42, 42, -1, INT_MIN, INT_MAX, 3, 7};
+    state::PagedSequenceState seq[2]{};
+    scheduling::ScheduledRequest req[2]{};
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        seq[i].slot = i;
+        req[i].sequence = &seq[i];
+        req[i].token_begin = i * 4u;
+        req[i].num_tokens = 4u;
+    }
+    kernel::PleDeviceReqSlice slices[2]{};
+    kernel::PleDeviceReqSlice* ds = nullptr;
+    int32_t* dt = nullptr;
+    uint64_t* dr = nullptr;
+    std::vector<uint64_t> got(count * heads);
+    const bool allocated = hipMalloc(&ds, sizeof(slices)) == hipSuccess &&
+        hipMalloc(&dt, count * sizeof(int32_t)) == hipSuccess &&
+        hipMalloc(&dr, got.size() * sizeof(uint64_t)) == hipSuccess;
+    check(allocated, "device hash allocations");
+    if (allocated) {
+        check(hipMemcpy(dt, tokens.data(), count * sizeof(int32_t), hipMemcpyHostToDevice)
+                  == hipSuccess, "device hash tokens");
+        scheduling::ScheduledBatch batch{};
+        batch.token_ids = dt;
+        batch.token_ids_location = scheduling::TokenIdsLocation::Device;
+        batch.requests = {req, 2u};
+        batch.num_requests = 2u;
+        batch.num_tokens = count;
+        std::vector<int32_t> first;
+        for (const uint32_t pos : {65539u, 65537u, 65541u, 0u}) {
+            history.resize(pos);
+            seq[0].position = static_cast<uint32_t>(first.size());
+            seq[1].position = pos;
+            check(rt->prepare_device_slices(batch, slices, 2u).ok(), "prepare device slices");
+            check(hipMemcpy(ds, slices, sizeof(slices), hipMemcpyHostToDevice) == hipSuccess,
+                  "copy device slices");
+            check(table->launch_gpu_fill_row_ids(ds, 2u, dt, dr, stream).ok(), "hash mixed slots");
+            check(hipStreamSynchronize(stream) == hipSuccess, "sync mixed slots");
+            check(hipMemcpy(got.data(), dr, got.size() * sizeof(uint64_t),
+                            hipMemcpyDeviceToHost) == hipSuccess, "read mixed slots");
+            for (uint32_t i = 0u; i < 2u; ++i) {
+                auto& prefix = i == 0u ? first : history;
+                const auto input = std::span<const int32_t>(tokens).subspan(i * 4u, 4u);
+                std::vector<uint64_t> expected(4u * heads);
+                check(table->fill_row_ids_into(prefix, input, expected).ok() &&
+                      std::equal(expected.begin(), expected.end(), got.begin() + i * 4u * heads),
+                      "device hash BOS EOS rollback long prefix");
+                check(rt->append_history(i, seq[i].position, input).ok(), "append accepted tokens");
+                prefix.insert(prefix.end(), input.begin(), input.end());
+            }
+        }
+    }
+    if (dr) (void)hipFree(dr);
+    if (dt) (void)hipFree(dt);
+    if (ds) (void)hipFree(ds);
+}
+
 void verify_hip_graph_replay(const std::shared_ptr<const shelf::qwen_backbone::PleTable>& table,
                              hipStream_t stream) {
     const std::uint32_t hc = table->head_count();
@@ -554,6 +621,7 @@ int main() {
             verify_table_gpu_vs_cpu(*table, {5, 6}, batch_2048, stream, "ngram 2048");
             verify_oob_row_ids_zero(*table, stream, "ngram oob row ids");
             if (dim == 128u && (profile == "ngram4" || profile == "ngram6" || profile == "ngram8")) {
+                verify_device_history(table, stream);
                 verify_hip_graph_replay(table, stream);
             }
         }
@@ -576,7 +644,9 @@ int main() {
         auto loaded = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
         check(loaded.ok(), "load fp8 fixture");
         if (loaded.ok()) {
-            const auto& table = loaded.value();
+            auto shared = std::make_shared<const shelf::qwen_backbone::PleTable>(loaded.release());
+            verify_device_history(shared, stream);
+            const auto& table = *shared;
             const std::vector<std::int32_t> tokens = {-1, 0, 42, 1, 2, 3, INT_MAX, 50, 51, 52};
             verify_table_gpu_vs_cpu(table, {9, 10}, tokens, stream, "fp8 gpu vs cpu");
             verify_oob_row_ids_zero(table, stream, "fp8 oob row ids");
