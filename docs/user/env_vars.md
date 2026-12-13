@@ -235,6 +235,7 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_DISABLE_QSA_DENSE_NO_MASK` | 未設定 | runtime | 設定すると QSA の全 block が選択予算内でも dense attention の block mask を外さない（A/B 用） |
 | `SHELF_DISABLE_QSA_UNION_PREFILL` | 未設定 | runtime | `0` 以外の値を設定すると `gfx1201` QSA Prefill の 8 行 Union WMMA 経路を無効化し、行単位 WMMA 経路へ切り替える（A/B 比較用） |
 | `SHELF_DISABLE_BF16_PAIR` | 未設定 | runtime | 設定すると同一入力の BF16 GEMM 2 本を 1 launch にまとめる pair 融合を無効化する（A/B 用） |
+| `SHELF_DISABLE_HC_PREFILL_INJECT` | 未設定 | runtime | Qwen4 の単一 GPU Prefill で `hc_inject` を独立した BF16 行列積に戻す。加算順による出力差を調べる場合に設定する。射影をまたぐ後続演算の融合も止まる |
 | `SHELF_DISABLE_HYPER_APPLY_RMSNORM` | 未設定 | runtime | Qwen4Exp で `HYPER_APPLY` に続く `RMS_NORM` の融合を無効にする。直前の `MOE_COMBINE` と `HYPER_APPLY` は引き続き融合できる。`SHELF_OP_DUMP`、`SHELF_OP_SYNC`、`SHELF_LINEAR_INPUT_DUMP` のいずれかを設定した場合も両演算を個別に実行する |
 | `SHELF_BF16_DISPATCH_DEBUG` | 未設定 | runtime | 設定すると BF16 linear の物理選択（out, k, rows, variant）を stderr へ出力する |
 | `SHELF_KV_CALIB_DUMP`（`_MAX_ROWS`） | 未設定 | runtime | KV キャリブレーション用データをダンプする |

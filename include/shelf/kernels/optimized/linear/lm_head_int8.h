@@ -43,6 +43,14 @@ hipError_t launch_linear_int8_w32_w8a8_prequant(
     uint32_t rows, uint32_t out_features, uint32_t k, hipStream_t stream,
     int32_t* split_k_scratch = nullptr, std::size_t split_k_scratch_bytes = 0u);
 
+hipError_t launch_linear_int8_w32_w8a8_prequant_silu_quant(
+    const uint8_t* act_codes, uint32_t act_codes_row_stride,
+    const float* act_scales, uint32_t act_scales_row_stride,
+    const uint8_t* weight_codes, const fp16_t* weight_scales,
+    uint8_t* dst_codes, uint32_t dst_codes_row_stride,
+    float* dst_scales, uint32_t dst_scales_row_stride,
+    float silu_scale_in, uint32_t rows, uint32_t out_features, uint32_t k, hipStream_t stream);
+
 hipError_t launch_quantize_bf16_to_int8_g32(
     const bf16_t* src, uint32_t src_row_stride,
     uint8_t* dst_codes, uint32_t dst_codes_row_stride,

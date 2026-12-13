@@ -431,8 +431,8 @@ EXL3-INT8（mul24）4 bit の 256 行以上 prefill と GDN 層の prefill で�
   - 既定有効（`SHELF_DISABLE_EXL3_PRODUCER` で無効化可能）。以下の前処理を回転・INT8 量子化（および先頭ブロックでの `ctl` ゼロ初期化）と 1 起動に統合する:
     - `exl3_mul24_norm_rotate_multi_kernel`: Residual Add + `bf16_pf_oneplus` RMSNorm + 最大 3 平面（QKV・GDN `in_proj_qkv`/`in_proj_z`・MLP `gate`/`up`）の回転量子化。GDN の `input_layernorm` のように下流に BF16 消費者（`in_proj_b` / `in_proj_a`）がある場合は、オプショナル出力 `norm_out` へ正規化後 BF16 も同時に書き出す。
     - `exl3_mul24_swiglu_rotate_f4_kernel`: SwiGLU + 回転量子化（`down_proj` 直前）。
-    - `exl3_mul24_gdn_norm_gate_rotate_f4_kernel`: GDN norm/gate（SiLU ゲートおよび Sigmoid ゲート双方に対応）+ 回転量子化（`out_proj` 直前）。128 要素ごとの二乗和は標準 RMSNorm と同じ順序で加算し、正規化値を BF16 に丸めてから重みを掛ける。`SHELF_DISABLE_GDN_RQ` で無効化可能。
-    - `exl3_mul24_attn_sigmoid_mul_rotate_f4_kernel`: Full Attention `sigmoid * mul` + 回転量子化（`o_proj` 直前）。
+    - `exl3_mul24_gdn_norm_gate_rotate_f4_kernel`: GDN norm/gate（SiLU ゲートおよび Sigmoid ゲート双方に対応）+ 回転量子化（`out_proj` 直前）。128 要素ごとの二乗和は標準 RMSNorm と同じ順序で加算し、正規化値を BF16 に丸めてから重みを掛ける。`SHELF_DISABLE_GDN_RQ` で無効化可能。単一 GPU の `super64` dense prefill 経路では `row_prepare.hip` の `launch_exl3_mul24_gdn_norm_gate_rotate_quantize_rowscale` により、スロット初期化後に正規化から行スケール算出までを 1 起動に統合する。
+    - `exl3_mul24_attn_sigmoid_mul_rotate_f4_kernel`: Full Attention `sigmoid * mul` + 回転量子化（`o_proj` 直前）。単一 GPU の `super64` dense prefill 経路では `row_prepare.hip` の `launch_exl3_mul24_attn_sigmoid_mul_rotate_quantize_rowscale` により、スロット初期化後に `sigmoid`・`mul`・回転量子化・行スケール算出を 1 起動に統合する。
 - **GDN Conv1D + SiLU + Q/K L2 正規化 + Q スケール融合（Prefill）**
   - 実装: `src/shelf/kernels/optimized/gdn/conv1d.hip`（`shelf_gdn_conv1d_silu_qk_fused`）、`src/shelf/inference/execution/gdn_conv_dispatch.hip`（`try_launch_gdn_conv1d_silu_qk_fused`）。
   - 非 verify / 非 tree の複数行バッチ（`actual_rows >= 2`、128 ch ヘッド・history 3・整列条件充足時）において、`STATEFUL_CAUSAL_CONV1D → SILU → L2_NORMALIZE(q) → L2_NORMALIZE(k) → SCALE(q)` の 5 dispatch を単一カーネル（1 wave32 = 1 ヘッド、`uint2`/`uint4` ベクトルロード・ストア）へ融合し、conv 出力・SiLU 出力の中間 HBM 往復を省略する。SiLU 出力は BF16 に丸めてから Q/K を正規化する。系列の先頭タイルが旧履歴の読み出しと次回用の 3 行の保存を担当し、後続タイルは入力行から履歴を取る。`SHELF_DISABLE_GDN_CONV_FUSE` で無効化可能。

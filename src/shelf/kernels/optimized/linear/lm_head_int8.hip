@@ -750,13 +750,15 @@ __global__ __launch_bounds__((kTileM / 16u) * 4u * 32u, 2) void linear_int8_w32_
 }
 
 template <uint32_t kTileM, uint32_t kTileN, uint32_t kTileK, uint32_t kWarpsM, uint32_t kWarpsN,
-          bool kOutBf16>
+          bool kOutBf16, bool kSiluQuantOut = false>
 __global__ __launch_bounds__(kWarpsM * kWarpsN * 32u, 2) void linear_int8_w32_w8a8_pq_k128_kernel(
     const uint8_t* __restrict__ act_codes, uint32_t act_codes_row_stride,
     const float* __restrict__ act_scales, uint32_t act_scales_row_stride,
     const uint8_t* __restrict__ weight_codes, const fp16_t* __restrict__ weight_scales,
     void* __restrict__ output, uint32_t output_row_stride,
-    uint32_t rows, uint32_t out_features, uint32_t k) {
+    uint32_t rows, uint32_t out_features, uint32_t k,
+    float* __restrict__ out_scales = nullptr, uint32_t out_scales_row_stride = 0u,
+    float silu_scale_in = 1.0f) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     constexpr uint32_t kThreads = kWarpsM * kWarpsN * 32u;
     constexpr uint32_t kWM = kTileM / (kWarpsM * 16u);
@@ -894,6 +896,7 @@ __global__ __launch_bounds__(kWarpsM * kWarpsN * 32u, 2) void linear_int8_w32_w8
             const uint32_t gk = g * 32u;
             i32x2_t af0[kWM];
             i32x2_t af1[kWM];
+            float as[kWM][8];
             #pragma unroll
             for (uint32_t mt = 0u; mt < kWM; ++mt) {
                 const uint32_t m_row = (wm_id * kWM + mt) * 16u + lane16;
@@ -903,6 +906,9 @@ __global__ __launch_bounds__(kWarpsM * kWarpsN * 32u, 2) void linear_int8_w32_w8
                     *reinterpret_cast<const uint2*>(sA + m_row * kPitch + gk + 16u + khalf * 8u);
                 af0[mt] = i32x2_t{static_cast<int32_t>(av0.x), static_cast<int32_t>(av0.y)};
                 af1[mt] = i32x2_t{static_cast<int32_t>(av1.x), static_cast<int32_t>(av1.y)};
+                const uint32_t m_base = (wm_id * kWM + mt) * 16u + khalf * 8u;
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) as[mt][j] = sAS[(m_base + j) * kGroups + g];
             }
             #pragma unroll
             for (uint32_t nt = 0u; nt < kWN; ++nt) {
@@ -921,11 +927,10 @@ __global__ __launch_bounds__(kWarpsM * kWarpsN * 32u, 2) void linear_int8_w32_w8
                         true, af0[mt], true, bf0, step, false);
                     step = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
                         true, af1[mt], true, bf1, step, false);
-                    const uint32_t m_base = (wm_id * kWM + mt) * 16u + khalf * 8u;
                     #pragma unroll
                     for (uint32_t j = 0u; j < 8u; ++j) {
                         acc[mt][nt][j] = __builtin_fmaf(
-                            static_cast<float>(step[j]), ws * sAS[(m_base + j) * kGroups + g],
+                            static_cast<float>(step[j]), ws * as[mt][j],
                             acc[mt][nt][j]);
                     }
                 }
@@ -933,20 +938,61 @@ __global__ __launch_bounds__(kWarpsM * kWarpsN * 32u, 2) void linear_int8_w32_w8
         }
     }
 
-    #pragma unroll
-    for (uint32_t mt = 0u; mt < kWM; ++mt) {
-        const uint32_t row_base = m0 + (wm_id * kWM + mt) * 16u + khalf * 8u;
-        #pragma unroll
-        for (uint32_t nt = 0u; nt < kWN; ++nt) {
-            const uint32_t col = n0 + (wn_id * kWN + nt) * 16u + lane16;
-            if (col >= out_features) continue;
+    if constexpr (kSiluQuantOut) {
+        static_assert(kWN == 2u);
+        uint8_t* dst_codes = static_cast<uint8_t*>(output);
+        const uint32_t col0 = n0 + wn_id * 32u + lane16;
+        const uint32_t grp = (n0 + wn_id * 32u) >> 5u;
+        if (col0 + 16u < out_features) {
             #pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                const uint32_t row = row_base + j;
-                if (row < rows) {
-                    store_int8_w32_out<kOutBf16>(
-                        output, static_cast<std::size_t>(row) * output_row_stride + col,
-                        acc[mt][nt][j]);
+            for (uint32_t mt = 0u; mt < kWM; ++mt) {
+                const uint32_t row_base = m0 + (wm_id * kWM + mt) * 16u + khalf * 8u;
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const uint32_t row = row_base + j;
+                    if (row >= rows) continue;
+                    const float x0 = __bfloat162float(__float2bfloat16(acc[mt][0][j]));
+                    const float xs0 = x0 * silu_scale_in;
+                    const float v0 =
+                        __bfloat162float(__float2bfloat16(__fdividef(xs0, 1.0f + __expf(-xs0))));
+                    const float x1 = __bfloat162float(__float2bfloat16(acc[mt][1][j]));
+                    const float xs1 = x1 * silu_scale_in;
+                    const float v1 =
+                        __bfloat162float(__float2bfloat16(__fdividef(xs1, 1.0f + __expf(-xs1))));
+                    float amax = fmaxf(fabsf(v0), fabsf(v1));
+                    amax = fmaxf(amax, __shfl_xor(amax, 1u, 16u));
+                    amax = fmaxf(amax, __shfl_xor(amax, 2u, 16u));
+                    amax = fmaxf(amax, __shfl_xor(amax, 4u, 16u));
+                    amax = fmaxf(amax, __shfl_xor(amax, 8u, 16u));
+                    const bool nz = (amax > 0.0f && isfinite(amax));
+                    const float scale = nz ? (amax * (1.0f / kInt8Max)) : 1.0f;
+                    const float inv = nz ? __fdividef(kInt8Max, amax) : 0.0f;
+                    const std::size_t row_off = static_cast<std::size_t>(row) * output_row_stride;
+                    dst_codes[row_off + col0] = static_cast<uint8_t>(int8_code(v0 * inv));
+                    dst_codes[row_off + col0 + 16u] = static_cast<uint8_t>(int8_code(v1 * inv));
+                    if (lane16 == 0u) {
+                        out_scales[static_cast<std::size_t>(row) * out_scales_row_stride + grp] =
+                            scale;
+                    }
+                }
+            }
+        }
+    } else {
+        #pragma unroll
+        for (uint32_t mt = 0u; mt < kWM; ++mt) {
+            const uint32_t row_base = m0 + (wm_id * kWM + mt) * 16u + khalf * 8u;
+            #pragma unroll
+            for (uint32_t nt = 0u; nt < kWN; ++nt) {
+                const uint32_t col = n0 + (wn_id * kWN + nt) * 16u + lane16;
+                if (col >= out_features) continue;
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const uint32_t row = row_base + j;
+                    if (row < rows) {
+                        store_int8_w32_out<kOutBf16>(
+                            output, static_cast<std::size_t>(row) * output_row_stride + col,
+                            acc[mt][nt][j]);
+                    }
                 }
             }
         }
@@ -963,6 +1009,9 @@ __global__ __launch_bounds__(kWarpsM * kWarpsN * 32u, 2) void linear_int8_w32_w8
     (void)rows;
     (void)out_features;
     (void)k;
+    (void)out_scales;
+    (void)out_scales_row_stride;
+    (void)silu_scale_in;
 #endif
 }
 
@@ -1286,6 +1335,42 @@ inline hipError_t dispatch_linear_int8_w32_w8a8(
 }
 
 }  // namespace
+
+hipError_t launch_linear_int8_w32_w8a8_prequant_silu_quant(
+    const uint8_t* act_codes, uint32_t act_codes_row_stride,
+    const float* act_scales, uint32_t act_scales_row_stride,
+    const uint8_t* weight_codes, const fp16_t* weight_scales,
+    uint8_t* dst_codes, uint32_t dst_codes_row_stride,
+    float* dst_scales, uint32_t dst_scales_row_stride,
+    float silu_scale_in, uint32_t rows, uint32_t out_features, uint32_t k, hipStream_t stream) {
+    if (act_codes == nullptr || act_scales == nullptr || weight_codes == nullptr ||
+        weight_scales == nullptr || dst_codes == nullptr || dst_scales == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    if (rows == 0u || out_features == 0u || k == 0u || (k % kBlock) != 0u ||
+        (out_features % kBlock) != 0u) {
+        return hipErrorInvalidValue;
+    }
+    if ((reinterpret_cast<uintptr_t>(weight_codes) & 15u) != 0u ||
+        act_codes_row_stride < k || act_scales_row_stride < (k >> 5u) ||
+        dst_codes_row_stride < out_features || dst_scales_row_stride < (out_features >> 5u)) {
+        return hipErrorInvalidValue;
+    }
+    if (!detail::device_supports_gfx12_wmma() || rows <= 512u ||
+        (reinterpret_cast<uintptr_t>(act_codes) & 15u) != 0u || (act_codes_row_stride & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(dst_codes) & 7u) != 0u || (dst_codes_row_stride & 7u) != 0u) {
+        return hipErrorNotSupported;
+    }
+    constexpr uint32_t kTileM = 32u;
+    constexpr uint32_t kTileN = 128u;
+    const dim3 grid(1u + (out_features - 1u) / kTileN, 1u + (rows - 1u) / kTileM);
+    linear_int8_w32_w8a8_pq_k128_kernel<kTileM, kTileN, 128u, 2u, 4u, true, true>
+        <<<grid, 256u, 0, stream>>>(
+            act_codes, act_codes_row_stride, act_scales, act_scales_row_stride,
+            weight_codes, weight_scales, dst_codes, dst_codes_row_stride,
+            rows, out_features, k, dst_scales, dst_scales_row_stride, silu_scale_in);
+    return hipGetLastError();
+}
 
 hipError_t launch_quantize_bf16_to_int8_g32(
     const bf16_t* src, uint32_t src_row_stride,

@@ -1160,6 +1160,8 @@ __device__ __forceinline__ void gdn_prefill_scan_impl(const GdnRecurrenceArgs& a
             }
         }
 
+        if (local0 + kC < local_end) load(pf, local0 + kC);
+
         const float egv = s.eg;
         #pragma unroll
         for (uint32_t t = 0u; t < 4u; ++t)
@@ -1212,7 +1214,6 @@ __device__ __forceinline__ void gdn_prefill_scan_impl(const GdnRecurrenceArgs& a
                 }
             }
         }
-        if (local0 + kC < local_end) load(pf, local0 + kC);
         detail::lds_barrier();
     }
 

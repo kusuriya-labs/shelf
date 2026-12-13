@@ -3,6 +3,8 @@
 #include <shelf/inference/execution/hyper_connection_dispatch.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/inference/execution/program_executor.h>
+#include <shelf/kernels/fused/hyper_connection.h>
+#include <shelf/kernels/optimized/rmsnorm.h>
 #include <shelf/kernels/optimized/detail/device_arch.h>
 #include <shelf/kernels/optimized/linear/lm_head_int8.h>
 #include <shelf/runtime/graph/primitive_graph.h>
@@ -592,6 +594,44 @@ void run_prefill_quant_down_fusion_test() {
         if (gdg[i].data != wd[i].data) ++gdiff;
     }
     check(gdiff == 0u, "pf fused hip graph replay bit-exact");
+
+    for (uint32_t hidden : {516u, 1024u, 1056u, 2047u, 2048u}) {
+        using namespace shelf::kernel;
+        const uint32_t width = kHc * hidden;
+        HyperApplyRmsNormArgs fused{};
+        fused.raw = d_raw;
+        fused.y = d_y;
+        fused.injection = d_inj;
+        fused.weight = d_w;
+        fused.apply_output = d_apply;
+        fused.norm_output = d_norm;
+        fused.rows = kRows;
+        fused.hc = kHc;
+        fused.hidden = hidden;
+        fused.raw_stride = kWidth;
+        fused.y_stride = kHidden;
+        fused.injection_stride = kHc;
+        fused.apply_output_stride = width;
+        fused.norm_output_stride = width;
+        const HyperApplyArgs apply_args{
+            d_raw, d_y, d_inj, d_apply_ref, kRows, kHc, hidden, kWidth, kHidden, kHc, width};
+        check(launch_hyper_apply_rmsnorm(fused, stream) == hipSuccess, "hc4 tail launch");
+        check(launch_hyper_apply(apply_args, stream) == hipSuccess, "hc4 tail reference apply");
+        check(launch_rmsnorm(d_apply_ref, RmsNormDataType::BF16, d_w, RmsNormDataType::BF16,
+                  RmsNormWeightLayout::PER_FEATURE, RmsNormWeightMode::ONE_PLUS,
+                  d_norm_ref, RmsNormDataType::BF16, kRows, width, hidden, width, width,
+                  fused.eps, stream) == hipSuccess, "hc4 tail reference norm");
+        check(hipStreamSynchronize(stream) == hipSuccess, "hc4 tail sync");
+        const size_t bytes = static_cast<size_t>(kRows) * width * sizeof(shelf::bf16_t);
+        check(hipMemcpy(ga.data(), d_apply, bytes, hipMemcpyDeviceToHost) == hipSuccess, "tail apply");
+        check(hipMemcpy(wa.data(), d_apply_ref, bytes, hipMemcpyDeviceToHost) == hipSuccess, "tail ref apply");
+        check(hipMemcpy(gn.data(), d_norm, bytes, hipMemcpyDeviceToHost) == hipSuccess, "tail norm");
+        check(hipMemcpy(wn.data(), d_norm_ref, bytes, hipMemcpyDeviceToHost) == hipSuccess, "tail ref norm");
+        const bool equal = std::memcmp(ga.data(), wa.data(), bytes) == 0 &&
+                           std::memcmp(gn.data(), wn.data(), bytes) == 0;
+        std::printf("hc4 rows=%u hidden=%u bit-exact=%d\n", kRows, hidden, equal);
+        check(equal, "hc4 tail apply and norm bit-exact");
+    }
     (void)hipGraphExecDestroy(exec);
     (void)hipGraphDestroy(graph);
 
@@ -615,6 +655,358 @@ void run_prefill_quant_down_fusion_test() {
     (void)hipFree(d_err);
 }
 
+void run_prefill_full_hc_chain_fusion_test() {
+    if (!shelf::kernel::detail::device_supports_gfx12_wmma()) return;
+    constexpr uint32_t kHc = 4u;
+    constexpr uint32_t kHidden = 2048u;
+    constexpr uint32_t kWidth = kHc * kHidden;
+    constexpr uint32_t kDown = 256u;
+    constexpr uint32_t kRows = 513u;
+    constexpr uint32_t kBucketRows = 1024u;
+
+    auto f2b = [](float v) { return shelf::bf16_t{shelf::f32_to_bf16_rne(v)}; };
+    auto b2f = [](shelf::bf16_t v) {
+        const uint32_t u = static_cast<uint32_t>(v.data) << 16u;
+        float f = 0.0f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    };
+    std::vector<shelf::bf16_t> h_raw(static_cast<std::size_t>(kBucketRows) * kWidth);
+    std::vector<shelf::bf16_t> h_y(static_cast<std::size_t>(kBucketRows) * kHidden);
+    std::vector<shelf::bf16_t> h_inj(static_cast<std::size_t>(kBucketRows) * kHc);
+    std::vector<shelf::bf16_t> h_w(kWidth);
+    std::vector<shelf::bf16_t> h_dw(static_cast<std::size_t>(kDown) * kWidth);
+    std::vector<shelf::bf16_t> h_iw(static_cast<std::size_t>(kHc) * kWidth);
+    std::vector<shelf::bf16_t> h_uw(static_cast<std::size_t>(kWidth) * kDown);
+    for (std::size_t i = 0; i < h_raw.size(); ++i) h_raw[i] = f2b(0.02f * static_cast<float>(static_cast<int>(i % 29u) - 14));
+    for (std::size_t i = 0; i < h_y.size(); ++i) h_y[i] = f2b(0.03f * static_cast<float>(static_cast<int>((i * 7u) % 23u) - 11));
+    for (std::size_t i = 0; i < h_inj.size(); ++i) h_inj[i] = f2b(0.3f + 0.05f * static_cast<float>(i % 7u));
+    for (std::size_t i = 0; i < h_w.size(); ++i) h_w[i] = f2b(0.04f * static_cast<float>(static_cast<int>(i % 13u) - 6));
+    for (std::size_t i = 0; i < h_dw.size(); ++i) h_dw[i] = f2b(0.02f * static_cast<float>(static_cast<int>((i * 5u) % 19u) - 9));
+    for (std::size_t i = 0; i < h_iw.size(); ++i) h_iw[i] = f2b(0.015f * static_cast<float>(static_cast<int>((i * 3u) % 17u) - 8));
+    for (std::size_t i = 0; i < h_uw.size(); ++i) h_uw[i] = f2b(0.02f * static_cast<float>(static_cast<int>((i * 11u) % 21u) - 10));
+
+    auto* d_raw = dalloc<shelf::bf16_t>(h_raw.size());
+    auto* d_y = dalloc<shelf::bf16_t>(h_y.size());
+    auto* d_inj = dalloc<shelf::bf16_t>(h_inj.size());
+    auto* d_w = dalloc<shelf::bf16_t>(h_w.size());
+    auto* d_dw_bf16 = dalloc<shelf::bf16_t>(h_dw.size());
+    auto* d_dw_codes = dalloc<uint8_t>(h_dw.size());
+    auto* d_dw_scales = dalloc<shelf::fp16_t>(h_dw.size() / 32u);
+    auto* d_iw = dalloc<shelf::bf16_t>(h_iw.size());
+    auto* d_uw_bf16 = dalloc<shelf::bf16_t>(h_uw.size());
+    auto* d_uw_codes = dalloc<uint8_t>(h_uw.size());
+    auto* d_uw_scales = dalloc<shelf::fp16_t>(h_uw.size() / 32u);
+    auto* d_apply = dalloc<shelf::bf16_t>(static_cast<std::size_t>(kBucketRows) * kWidth);
+    auto* d_inj_out = dalloc<shelf::bf16_t>(static_cast<std::size_t>(kBucketRows) * kHc);
+    auto* d_mix_out = dalloc<shelf::bf16_t>(static_cast<std::size_t>(kBucketRows) * kHidden);
+    auto* d_apply_ref = dalloc<shelf::bf16_t>(static_cast<std::size_t>(kBucketRows) * kWidth);
+    auto* d_inj_ref = dalloc<shelf::bf16_t>(static_cast<std::size_t>(kBucketRows) * kHc);
+    auto* d_mix_ref = dalloc<shelf::bf16_t>(static_cast<std::size_t>(kBucketRows) * kHidden);
+    const std::size_t scratch_bytes = 16ull * 1024ull * 1024ull;
+    auto* d_scratch = dalloc<uint8_t>(scratch_bytes);
+    auto* d_err = dalloc<uint32_t>(1u);
+    check(hipMemset(d_err, 0, sizeof(uint32_t)) == hipSuccess, "full hc clear err");
+
+    check(hipMemcpy(d_raw, h_raw.data(), h_raw.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess, "full hc h2d raw");
+    check(hipMemcpy(d_y, h_y.data(), h_y.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess, "full hc h2d y");
+    check(hipMemcpy(d_inj, h_inj.data(), h_inj.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess, "full hc h2d inj");
+    check(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess, "full hc h2d w");
+    check(hipMemcpy(d_dw_bf16, h_dw.data(), h_dw.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess, "full hc h2d dw");
+    check(hipMemcpy(d_iw, h_iw.data(), h_iw.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess, "full hc h2d iw");
+    check(hipMemcpy(d_uw_bf16, h_uw.data(), h_uw.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess, "full hc h2d uw");
+    check(shelf::kernel::launch_quantize_bf16_to_int8_w32(
+              d_dw_bf16, kWidth, d_dw_codes, d_dw_scales, kDown, kWidth, nullptr) == hipSuccess,
+          "full hc quantize dw");
+    check(shelf::kernel::launch_quantize_bf16_to_int8_w32(
+              d_uw_bf16, kDown, d_uw_codes, d_uw_scales, kWidth, kDown, nullptr) == hipSuccess,
+          "full hc quantize uw");
+    check(hipDeviceSynchronize() == hipSuccess, "full hc quant sync");
+
+    rt::WeightSlot wslots[3]{};
+    wslots[0].format = shelf::quantization::WeightFormat::Int8W32;
+    wslots[0].rows = kDown;
+    wslots[0].cols = kWidth;
+    wslots[0].k_padded = kWidth;
+    wslots[0].prefill_w8a8 = true;
+    wslots[0].payload.block.codes = d_dw_codes;
+    wslots[0].payload.block.scales = d_dw_scales;
+    wslots[0].payload.block.codes_row_stride_bytes = kWidth;
+    wslots[0].payload.block.scale_row_stride_bytes = (kWidth / 32u) * 2u;
+    wslots[1].format = shelf::quantization::WeightFormat::Bf16;
+    wslots[1].rows = kHc;
+    wslots[1].cols = kWidth;
+    wslots[1].k_padded = kWidth;
+    wslots[1].payload.bf16.data = d_iw;
+    wslots[2].format = shelf::quantization::WeightFormat::Int8W32;
+    wslots[2].rows = kWidth;
+    wslots[2].cols = kDown;
+    wslots[2].k_padded = kDown;
+    wslots[2].prefill_w8a8 = true;
+    wslots[2].payload.block.codes = d_uw_codes;
+    wslots[2].payload.block.scales = d_uw_scales;
+    wslots[2].payload.block.codes_row_stride_bytes = kDown;
+    wslots[2].payload.block.scale_row_stride_bytes = (kDown / 32u) * 2u;
+
+    rt::PrimitiveGraph g;
+    g.grouped_row_shape = rt::GroupedRowShape{0u, 0u};
+    const rt::ValueId raw = g.alloc_value(kWidth);
+    const rt::ValueId y_in = g.alloc_value(kHidden);
+    const rt::ValueId inj = g.alloc_value(kHc);
+    g.external_inputs = {raw, y_in, inj};
+
+    const rt::ValueId applied = g.alloc_value(kWidth);
+    {
+        rt::HyperApplyNode n;
+        n.shape = rt::RowwiseShapeKey{kWidth};
+        n.hc = kHc;
+        n.hidden = kHidden;
+        auto& node = g.add_node(rt::PrimitiveNode{n});
+        node.inputs = {raw, y_in, inj};
+        node.outputs = {applied};
+    }
+    const rt::ValueId normed = g.alloc_value(kWidth);
+    {
+        rt::RmsNormNode n;
+        n.shape = rt::RowwiseShapeKey{kWidth};
+        n.eps = 1e-6f;
+        n.group_size = kHidden;
+        n.parameter_index = 0u;
+        n.weight_mode = rt::RmsNormWeightMode::ONE_PLUS;
+        auto& node = g.add_node(rt::PrimitiveNode{n});
+        node.inputs = {applied};
+        node.outputs = {normed};
+    }
+    const rt::ValueId down = g.alloc_value(kDown);
+    {
+        rt::LinearNode n;
+        n.shape = rt::MatrixwiseShapeKey{kDown, kWidth};
+        n.weight_index = 0u;
+        n.out_dtype = rt::ValueDType::BF16;
+        auto& node = g.add_node(rt::PrimitiveNode{n});
+        node.inputs = {normed};
+        node.outputs = {down};
+    }
+    const rt::ValueId raw_inj = g.alloc_value(kHc);
+    {
+        rt::LinearNode n;
+        n.shape = rt::MatrixwiseShapeKey{kHc, kWidth};
+        n.weight_index = 1u;
+        n.out_dtype = rt::ValueDType::BF16;
+        auto& node = g.add_node(rt::PrimitiveNode{n});
+        node.inputs = {normed};
+        node.outputs = {raw_inj};
+    }
+    const rt::ValueId down_act = g.alloc_value(kDown);
+    {
+        rt::SiLUNode n;
+        n.shape = rt::RowwiseShapeKey{kDown};
+        n.scale = 0.25f;
+        auto& node = g.add_node(rt::PrimitiveNode{n});
+        node.inputs = {down};
+        node.outputs = {down_act};
+    }
+    const rt::ValueId gate = g.alloc_value(kWidth);
+    {
+        rt::LinearNode n;
+        n.shape = rt::MatrixwiseShapeKey{kWidth, kDown};
+        n.weight_index = 2u;
+        n.out_dtype = rt::ValueDType::BF16;
+        auto& node = g.add_node(rt::PrimitiveNode{n});
+        node.inputs = {down_act};
+        node.outputs = {gate};
+    }
+    const rt::ValueId mixed = g.alloc_value(kHidden);
+    {
+        rt::HyperMixNode n;
+        n.shape = rt::RowwiseShapeKey{kHidden};
+        n.hc = kHc;
+        n.hidden = kHidden;
+        n.sigmoid_gate = true;
+        auto& node = g.add_node(rt::PrimitiveNode{n});
+        node.inputs = {gate, normed};
+        node.outputs = {mixed};
+    }
+    g.external_outputs = {applied, raw_inj, mixed};
+
+    const rt::WeightTableView view{wslots, 3u};
+    auto built = rt::build_program(g, view, rt::RowBucket::R1024,
+                                   rt::ExecutionClass::PREFILL,
+                                   rt::ProgramBuildOptions{});
+    check(built.ok(), "full hc build_program");
+    if (!built.ok()) return;
+    const rt::Program program = built.release();
+    auto* d_ws = dalloc<uint8_t>(program.workspace.total_bytes > 0u ? program.workspace.total_bytes : 256u);
+
+    rt::StaticParameterSlot param_slot{};
+    param_slot.device_ptr = d_w;
+    param_slot.elements = kWidth;
+    param_slot.dtype = rt::ValueDType::BF16;
+    rt::StaticParameterSlot* d_params = nullptr;
+    check(hipMalloc(&d_params, sizeof(param_slot)) == hipSuccess, "full hc malloc params");
+    check(hipMemcpy(d_params, &param_slot, sizeof(param_slot), hipMemcpyHostToDevice) == hipSuccess, "full hc h2d params");
+
+    hipStream_t stream = nullptr;
+    check(hipStreamCreate(&stream) == hipSuccess, "full hc stream create");
+
+    const void* inputs[3] = {d_raw, d_y, d_inj};
+    void* outputs_fused[3] = {d_apply, d_inj_out, d_mix_out};
+    ex::HostExecutionContext ctx{};
+    ctx.weights = wslots;
+    ctx.weight_count = 3u;
+    ctx.host_parameters = &param_slot;
+    ctx.parameters = d_params;
+    ctx.host_parameter_count = 1u;
+    ctx.parameter_count = 1u;
+    ctx.workspace = d_ws;
+    ctx.workspace_bytes = program.workspace.total_bytes;
+    ctx.exl3_accum = d_scratch;
+    ctx.exl3_accum_bytes = scratch_bytes;
+    ctx.error_word = d_err;
+    ctx.actual_rows = kRows;
+    ctx.bucket_m = kBucketRows;
+    ctx.external_inputs = inputs;
+    ctx.external_input_count = 3u;
+    ctx.external_outputs = outputs_fused;
+    ctx.external_output_count = 3u;
+
+    ex::perf_stats_reset();
+    {
+        auto st = ex::execute_program(program, ctx, stream);
+        if (!st.ok()) std::printf("  full hc fused status: %s\n", st.message().c_str());
+        check(st.ok(), "full hc fused exec");
+    }
+    check(hipStreamSynchronize(stream) == hipSuccess, "full hc fused sync");
+    const uint64_t fused_launches = ex::perf_stats_instance().physical_kernel_launches;
+    if (fused_launches != 3u) std::printf("  full hc fused launches=%llu\n", static_cast<unsigned long long>(fused_launches));
+    check(fused_launches == 3u, "full 7-op hc chain uses 3 launches");
+
+    auto ref_ctx = ctx;
+    void* outputs_ref[3] = {d_apply_ref, d_inj_ref, d_mix_ref};
+    ref_ctx.external_outputs = outputs_ref;
+    ref_ctx.exl3_accum = nullptr;
+    ref_ctx.exl3_accum_bytes = 0u;
+    {
+        auto st = ex::execute_program(program, ref_ctx, stream);
+        if (!st.ok()) std::printf("  full hc fallback status: %s\n", st.message().c_str());
+        check(st.ok(), "full hc fallback exec");
+    }
+    check(hipStreamSynchronize(stream) == hipSuccess, "full hc fallback sync");
+
+    std::vector<shelf::bf16_t> ga(static_cast<std::size_t>(kRows) * kWidth), wa(ga.size());
+    std::vector<shelf::bf16_t> gi(static_cast<std::size_t>(kRows) * kHc), wi(gi.size());
+    std::vector<shelf::bf16_t> gm(static_cast<std::size_t>(kRows) * kHidden), wm(gm.size());
+    check(hipMemcpy(ga.data(), d_apply, ga.size() * 2u, hipMemcpyDeviceToHost) == hipSuccess, "full hc d2h ga");
+    check(hipMemcpy(wa.data(), d_apply_ref, wa.size() * 2u, hipMemcpyDeviceToHost) == hipSuccess, "full hc d2h wa");
+    check(hipMemcpy(gi.data(), d_inj_out, gi.size() * 2u, hipMemcpyDeviceToHost) == hipSuccess, "full hc d2h gi");
+    check(hipMemcpy(wi.data(), d_inj_ref, wi.size() * 2u, hipMemcpyDeviceToHost) == hipSuccess, "full hc d2h wi");
+    check(hipMemcpy(gm.data(), d_mix_out, gm.size() * 2u, hipMemcpyDeviceToHost) == hipSuccess, "full hc d2h gm");
+    check(hipMemcpy(wm.data(), d_mix_ref, wm.size() * 2u, hipMemcpyDeviceToHost) == hipSuccess, "full hc d2h wm");
+
+    std::size_t diff_a = 0u;
+    for (std::size_t i = 0; i < ga.size(); ++i) if (ga[i].data != wa[i].data) ++diff_a;
+    float max_inj = 0.0f;
+    for (std::size_t i = 0; i < gi.size(); ++i) {
+        const float delta = std::fabs(b2f(gi[i]) - b2f(wi[i]));
+        if (!std::isfinite(delta)) { ++failures; break; }
+        max_inj = std::max(max_inj, delta);
+    }
+    float max_mix = 0.0f;
+    for (std::size_t i = 0; i < gm.size(); ++i) {
+        const float delta = std::fabs(b2f(gm[i]) - b2f(wm[i]));
+        if (!std::isfinite(delta)) { ++failures; break; }
+        max_mix = std::max(max_mix, delta);
+    }
+    std::printf("full hc rows=%u apply_diff=%zu max_inj=%g max_mix=%g\n",
+                kRows, diff_a, max_inj, max_mix);
+    check(diff_a == 0u && max_inj < 2e-2f && max_mix < 2e-2f, "full hc chain fused matches unfused");
+
+    {
+        using namespace shelf::kernel;
+        constexpr uint32_t n = 160u;
+        constexpr uint32_t k = 96u;
+        constexpr uint32_t groups = n / 32u;
+        const size_t elems = static_cast<size_t>(kRows) * n;
+        auto* input_codes = dalloc<uint8_t>(kRows * k);
+        auto* input_scales = dalloc<float>(kRows * (k / 32u));
+        auto* tmp = dalloc<shelf::bf16_t>(elems);
+        auto* codes = dalloc<uint8_t>(elems);
+        auto* scales = dalloc<float>(kRows * groups);
+        auto* ref_codes = dalloc<uint8_t>(elems);
+        auto* ref_scales = dalloc<float>(kRows * groups);
+        check(launch_quantize_bf16_to_int8_g32(d_raw, kWidth, input_codes, k, input_scales,
+                  k / 32u, kRows, k, stream) == hipSuccess, "epilogue inputs");
+        check(launch_linear_int8_w32_w8a8_prequant(input_codes, k, input_scales, k / 32u,
+                  d_dw_codes, d_dw_scales, tmp, n, Int8W32GemmOutputDType::BF16,
+                  kRows, n, k, stream) == hipSuccess, "epilogue reference WMMA");
+        check(launch_silu_scale_quant_int8_g32(tmp, n, ref_codes, n, ref_scales, groups,
+                  0.25f, kRows, n, stream) == hipSuccess, "epilogue reference SiLU");
+        auto fused = [&](const uint8_t* w, uint32_t cols) {
+            return launch_linear_int8_w32_w8a8_prequant_silu_quant(
+                input_codes, k, input_scales, k / 32u, w, d_dw_scales, codes, n, scales,
+                groups, 0.25f, kRows, cols, k, stream);
+        };
+        check(fused(d_dw_codes + 1u, n) == hipErrorInvalidValue, "misaligned weight");
+        check(fused(d_dw_codes, n - 1u) == hipErrorInvalidValue, "incomplete G32");
+        check(fused(d_dw_codes, n) == hipSuccess, "epilogue tails");
+        check(hipStreamSynchronize(stream) == hipSuccess, "epilogue sync");
+        auto same = [](const auto* a, const auto* b, size_t count) {
+            std::vector<uint8_t> x(count * sizeof(*a)), y(x.size());
+            return hipMemcpy(x.data(), a, x.size(), hipMemcpyDeviceToHost) == hipSuccess &&
+                   hipMemcpy(y.data(), b, y.size(), hipMemcpyDeviceToHost) == hipSuccess && x == y;
+        };
+        check(same(codes, ref_codes, elems) && same(scales, ref_scales, kRows * groups),
+              "epilogue M/N/K tails codes and scales bit-exact");
+        (void)hipFree(input_codes);
+        (void)hipFree(input_scales);
+        (void)hipFree(tmp);
+        (void)hipFree(codes);
+        (void)hipFree(scales);
+        (void)hipFree(ref_codes);
+        (void)hipFree(ref_scales);
+    }
+
+    hipGraph_t graph = nullptr;
+    hipGraphExec_t exec = nullptr;
+    check(hipMemset(d_mix_out, 0, gm.size() * 2u) == hipSuccess, "full hc clear graph mix");
+    check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal) == hipSuccess, "full hc graph begin");
+    check(ex::execute_program(program, ctx, stream).ok(), "full hc graph capture");
+    check(hipStreamEndCapture(stream, &graph) == hipSuccess, "full hc graph end");
+    check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess, "full hc graph instantiate");
+    check(hipGraphLaunch(exec, stream) == hipSuccess, "full hc graph launch");
+    check(hipStreamSynchronize(stream) == hipSuccess, "full hc graph sync");
+    std::vector<shelf::bf16_t> gmg(gm.size());
+    check(hipMemcpy(gmg.data(), d_mix_out, gmg.size() * 2u, hipMemcpyDeviceToHost) == hipSuccess, "full hc d2h graph mix");
+    std::size_t gdiff = 0u;
+    for (std::size_t i = 0; i < gm.size(); ++i) if (gmg[i].data != gm[i].data) ++gdiff;
+    check(gdiff == 0u, "full hc graph replay bit-exact");
+    (void)hipGraphExecDestroy(exec);
+    (void)hipGraphDestroy(graph);
+
+    (void)hipStreamDestroy(stream);
+    (void)hipFree(d_params);
+    (void)hipFree(d_ws);
+    (void)hipFree(d_scratch);
+    (void)hipFree(d_raw);
+    (void)hipFree(d_y);
+    (void)hipFree(d_inj);
+    (void)hipFree(d_w);
+    (void)hipFree(d_dw_bf16);
+    (void)hipFree(d_dw_codes);
+    (void)hipFree(d_dw_scales);
+    (void)hipFree(d_iw);
+    (void)hipFree(d_uw_bf16);
+    (void)hipFree(d_uw_codes);
+    (void)hipFree(d_uw_scales);
+    (void)hipFree(d_apply);
+    (void)hipFree(d_inj_out);
+    (void)hipFree(d_mix_out);
+    (void)hipFree(d_apply_ref);
+    (void)hipFree(d_inj_ref);
+    (void)hipFree(d_mix_ref);
+    (void)hipFree(d_err);
+}
+
 }  // namespace
 
 int main() {
@@ -626,6 +1018,7 @@ int main() {
     run_program_and_compare(true, 4u, "alias-safe fallback r4");
     run_workspace_chain_test();
     run_prefill_quant_down_fusion_test();
+    run_prefill_full_hc_chain_fusion_test();
     std::printf("%s (failures=%d)\n", failures == 0 ? "PASS" : "FAIL", failures);
     return failures == 0 ? 0 : 1;
 }

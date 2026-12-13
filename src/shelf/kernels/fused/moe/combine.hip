@@ -1,4 +1,5 @@
 #include <shelf/kernels/fused/moe/combine.h>
+#include <shelf/kernels/optimized/detail/lds_barrier_device.h>
 #include <shelf/kernels/fused/moe/router.h>
 #include <shelf/kernels/optimized/detail/rmsnorm_device.h>
 
@@ -558,7 +559,21 @@ __global__ void __launch_bounds__(kCombineThreads) moe_combine_from_packed_scala
         shelf::bf16_t{__bfloat16_as_ushort(__float2bfloat16(acc))};
 }
 
-template <bool kWithRmsNorm>
+__device__ __forceinline__ int8_t combine_i8_code(float v) {
+    const float rounded = rintf(v);
+    const float clamped = fminf(fmaxf(rounded, -127.0f), 127.0f);
+    return static_cast<int8_t>(static_cast<int32_t>(clamped));
+}
+
+__device__ __forceinline__ uint32_t combine_pack_i8x4(
+    float v0, float v1, float v2, float v3, float inv) {
+    return static_cast<uint32_t>(static_cast<uint8_t>(combine_i8_code(v0 * inv))) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(combine_i8_code(v1 * inv))) << 8u) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(combine_i8_code(v2 * inv))) << 16u) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(combine_i8_code(v3 * inv))) << 24u);
+}
+
+template <bool kWithRmsNorm, bool kQuantInt8G32, bool kWithInject>
 __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_hc4_single_kernel(
     MoeCombineHyperApplyArgs args) {
     constexpr uint32_t kHc = 4u;
@@ -640,7 +655,7 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_h
             const float wsum = detail::rms_wave_reduce_sum(sum0[h] + sum1[h]);
             if (lane == 0u) wave_sums[h][wave] = wsum;
         }
-        __syncthreads();
+        detail::lds_barrier();
         if (wave == 0u) {
             #pragma unroll
             for (uint32_t h = 0u; h < kHc; ++h) {
@@ -652,7 +667,7 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_h
                 }
             }
         }
-        __syncthreads();
+        detail::lds_barrier();
 
         const uint32_t any_rescale = s_rescale[0] | s_rescale[1] | s_rescale[2] | s_rescale[3];
         if (__builtin_expect(any_rescale != 0u, 0)) {
@@ -672,13 +687,23 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_h
                             rsqrtf(stotal / static_cast<float>(args.hidden) + seps) / max_abs;
                     }
                 }
-                __syncthreads();
+                detail::lds_barrier();
             }
         }
 
+        float inj_acc[kHc] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (active) {
             shelf::bf16_t* norm_row =
                 args.norm_output + static_cast<size_t>(t) * args.norm_output_stride;
+            uint8_t* qcode_row = nullptr;
+            float* qscale_row = nullptr;
+            if constexpr (kQuantInt8G32) {
+                qcode_row = static_cast<uint8_t*>(args.quant_codes) +
+                            static_cast<size_t>(t) * args.quant_codes_stride;
+                qscale_row = args.quant_scales +
+                             static_cast<size_t>(t) * args.quant_scales_stride;
+            }
+            const size_t width = static_cast<size_t>(kHc) * args.hidden;
             uint4 wv[kHc];
             #pragma unroll
             for (uint32_t h = 0u; h < kHc; ++h) {
@@ -688,8 +713,64 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_h
             #pragma unroll
             for (uint32_t h = 0u; h < kHc; ++h) {
                 const uint4 nv = norm_bf16x8(av[h], wv[h], s_inv[h]);
-                *reinterpret_cast<uint4*>(
-                    norm_row + static_cast<size_t>(h) * args.hidden + f) = nv;
+                const size_t col = static_cast<size_t>(h) * args.hidden + f;
+                *reinterpret_cast<uint4*>(norm_row + col) = nv;
+                if constexpr (kQuantInt8G32 || kWithInject) {
+                    float q[8];
+                    unpack_bf16x8(nv, q);
+                    if constexpr (kQuantInt8G32) {
+                        float amax = fmaxf(
+                            fmaxf(fmaxf(fabsf(q[0]), fabsf(q[1])), fmaxf(fabsf(q[2]), fabsf(q[3]))),
+                            fmaxf(fmaxf(fabsf(q[4]), fabsf(q[5])), fmaxf(fabsf(q[6]), fabsf(q[7]))));
+                        amax = fmaxf(amax, __shfl_xor(amax, 1u, 4u));
+                        amax = fmaxf(amax, __shfl_xor(amax, 2u, 4u));
+                        const bool nz = (amax > 0.0f && isfinite(amax));
+                        const float scale = nz ? (amax * (1.0f / 127.0f)) : 1.0f;
+                        const float inv_s = nz ? __fdividef(127.0f, amax) : 0.0f;
+                        const uint32_t c0 = combine_pack_i8x4(q[0], q[1], q[2], q[3], inv_s);
+                        const uint32_t c1 = combine_pack_i8x4(q[4], q[5], q[6], q[7], inv_s);
+                        *reinterpret_cast<uint2*>(qcode_row + col) = make_uint2(c0, c1);
+                        if ((tid & 3u) == 0u) qscale_row[col >> 5u] = scale;
+                    }
+                    if constexpr (kWithInject) {
+                        #pragma unroll
+                        for (uint32_t r = 0u; r < kHc; ++r) {
+                            const uint4 iw = *reinterpret_cast<const uint4*>(
+                                args.inject_weight + static_cast<size_t>(r) * width + col);
+                            const uint32_t iww[4] = {iw.x, iw.y, iw.z, iw.w};
+                            #pragma unroll
+                            for (uint32_t p = 0u; p < 4u; ++p) {
+                                inj_acc[r] = __fmaf_rn(
+                                    __uint_as_float((iww[p] & 0xFFFFu) << 16u), q[2u * p + 0u],
+                                    inj_acc[r]);
+                                inj_acc[r] = __fmaf_rn(
+                                    __uint_as_float(iww[p] & 0xFFFF0000u), q[2u * p + 1u],
+                                    inj_acc[r]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if constexpr (kWithInject) {
+            #pragma unroll
+            for (uint32_t r = 0u; r < kHc; ++r) {
+                const float wsum = detail::rms_wave_reduce_sum(inj_acc[r]);
+                if (lane == 0u) wave_sums[r][wave] = wsum;
+            }
+            detail::lds_barrier();
+            if (wave == 0u) {
+                shelf::bf16_t* inj_out =
+                    args.inject_output + static_cast<size_t>(t) * args.inject_output_stride;
+                #pragma unroll
+                for (uint32_t r = 0u; r < kHc; ++r) {
+                    float total = lane < 8u ? wave_sums[r][lane] : 0.0f;
+                    total = detail::rms_wave_reduce_sum(total);
+                    if (lane == 0u) {
+                        inj_out[r] = shelf::bf16_t{
+                            static_cast<uint16_t>(__bfloat16_as_ushort(__float2bfloat16(total)))};
+                    }
+                }
             }
         }
     }
@@ -1021,6 +1102,26 @@ bool moe_combine_hyper_apply_eligible(const MoeCombineHyperApplyArgs& args) noex
          (reinterpret_cast<uintptr_t>(args.norm_output) & 15u) != 0u)) {
         return false;
     }
+    const bool want_quant = (args.quant_codes != nullptr || args.quant_scales != nullptr);
+    const bool want_inject = (args.inject_weight != nullptr || args.inject_output != nullptr);
+    if (want_quant) {
+        if (!args.with_rmsnorm || args.hc != 4u || args.hidden > kCombineVec8Threads * 8u ||
+            (args.hidden & 31u) != 0u || args.quant_codes == nullptr ||
+            args.quant_scales == nullptr || args.quant_codes_stride < width ||
+            args.quant_scales_stride < (width >> 5u) ||
+            (reinterpret_cast<uintptr_t>(args.quant_codes) & 7u) != 0u ||
+            (args.quant_codes_stride & 7u) != 0u) {
+            return false;
+        }
+    }
+    if (want_inject) {
+        if (!args.with_rmsnorm || args.hc != 4u || args.hidden > kCombineVec8Threads * 8u ||
+            args.inject_weight == nullptr || args.inject_output == nullptr ||
+            args.inject_output_stride < args.hc ||
+            (reinterpret_cast<uintptr_t>(args.inject_weight) & 15u) != 0u) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1028,12 +1129,25 @@ hipError_t launch_moe_combine_hyper_apply(
     const MoeCombineHyperApplyArgs& args,
     hipStream_t stream) {
     if (!moe_combine_hyper_apply_eligible(args)) return hipErrorNotSupported;
+    const bool want_quant = args.quant_codes != nullptr;
+    const bool want_inject = args.inject_weight != nullptr;
     if (args.hc == 4u && args.hidden <= kCombineVec8Threads * 8u) {
         if (args.with_rmsnorm) {
-            moe_combine_hyper_apply_hc4_single_kernel<true>
-                <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
+            if (want_quant && want_inject) {
+                moe_combine_hyper_apply_hc4_single_kernel<true, true, true>
+                    <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
+            } else if (want_quant) {
+                moe_combine_hyper_apply_hc4_single_kernel<true, true, false>
+                    <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
+            } else if (want_inject) {
+                moe_combine_hyper_apply_hc4_single_kernel<true, false, true>
+                    <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
+            } else {
+                moe_combine_hyper_apply_hc4_single_kernel<true, false, false>
+                    <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
+            }
         } else {
-            moe_combine_hyper_apply_hc4_single_kernel<false>
+            moe_combine_hyper_apply_hc4_single_kernel<false, false, false>
                 <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
         }
     } else {

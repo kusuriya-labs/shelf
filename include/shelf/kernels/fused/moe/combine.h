@@ -92,6 +92,13 @@ struct MoeCombineHyperApplyArgs {
     bool gate_sigmoid = false;
     bool gate_bf16 = false;
     bool with_rmsnorm = false;
+    void* quant_codes = nullptr;
+    float* quant_scales = nullptr;
+    uint32_t quant_codes_stride = 0u;
+    uint32_t quant_scales_stride = 0u;
+    const shelf::bf16_t* inject_weight = nullptr;
+    shelf::bf16_t* inject_output = nullptr;
+    uint32_t inject_output_stride = 0u;
 };
 
 hipError_t launch_moe_combine_from_packed(

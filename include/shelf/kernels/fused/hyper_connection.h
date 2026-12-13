@@ -94,6 +94,9 @@ struct HyperApplyRmsNormArgs {
     float* quant_scales = nullptr;
     uint32_t quant_codes_stride = 0;
     uint32_t quant_scales_stride = 0;
+    const void* inject_weight = nullptr;
+    void* inject_output = nullptr;
+    uint32_t inject_output_stride = 0;
 };
 
 struct RmsNormQuantInt8G32Args {

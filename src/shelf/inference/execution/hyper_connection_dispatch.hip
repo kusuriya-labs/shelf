@@ -438,11 +438,205 @@ Result<OptimizedLaunchResult> try_launch_hyper_apply_rmsnorm(
                         args.quant_scales = reinterpret_cast<float*>(scratch + codes_bytes);
                         args.quant_codes_stride = width;
                         args.quant_scales_stride = width >> 5u;
+
+                        static const bool inject_enabled =
+                            std::getenv("SHELF_DISABLE_HC_PREFILL_INJECT") == nullptr;
+                        const bool prefill = !ctx.tp_active && !ctx.tp_peer_armed &&
+                            (program.execution_class == ::shelf::runtime::ExecutionClass::PREFILL ||
+                             ctx.num_prefill_requests != 0u);
+                        bool fused_inject = false;
+                        if (inject_enabled && prefill && dispatch_index + 3u < dispatch_end &&
+                            hc == 4u && hidden > 512u && hidden <= 2048u &&
+                            (hidden & 31u) == 0u &&
+                            (raw.row_stride & 7u) == 0u && (y.row_stride & 7u) == 0u &&
+                            (apply_out.row_stride & 7u) == 0u &&
+                            (norm.output_row_stride & 7u) == 0u &&
+                            (reinterpret_cast<uintptr_t>(raw.ptr) & 15u) == 0u &&
+                            (reinterpret_cast<uintptr_t>(y.ptr) & 15u) == 0u &&
+                            (norm.weight & 15u) == 0u &&
+                            (reinterpret_cast<uintptr_t>(apply_out.ptr) & 15u) == 0u &&
+                            (norm.output & 15u) == 0u) {
+                            const auto& b3 = program.dispatches[dispatch_index + 3u];
+                            if (b3.kernel_id == ::shelf::runtime::KernelId::LINEAR_BF16 &&
+                                b3.input_count == 1u && b3.output_count == 1u &&
+                                b3.input_slots[0] == b1.output_slots[0] &&
+                                b3.weight_index < ctx.weight_count &&
+                                (!ctx.tp_peer_armed || ctx.tp_peer_value != b3.output_slots[0])) {
+                                const auto& e_inj = ctx.weights[b3.weight_index];
+                                if (e_inj.format == ::shelf::quantization::WeightFormat::Bf16 &&
+                                    e_inj.payload.bf16.data != nullptr &&
+                                    e_inj.rows == hc && e_inj.cols == width &&
+                                    e_inj.output_col_offset == 0u && e_inj.output_col_total == 0u &&
+                                    (reinterpret_cast<uintptr_t>(e_inj.payload.bf16.data) & 15u) == 0u) {
+                                    auto inj_out_res = resolve_host_value(
+                                        program, ValueId{b3.output_slots[0]}, ctx);
+                                    if (!inj_out_res.ok()) return inj_out_res.status();
+                                    const HostResolvedValue& inj_out = inj_out_res.value();
+                                    if (inj_out.ptr != nullptr &&
+                                        inj_out.dtype == ValueDType::BF16 &&
+                                        inj_out.row_domain == apply_out.row_domain &&
+                                        inj_out.feature_count == hc &&
+                                        inj_out.row_stride >= hc) {
+                                        const uint64_t inj_out_bytes =
+                                            (static_cast<uint64_t>(rows - 1u) * inj_out.row_stride + hc) * 2ull;
+                                        if (byte_spans_disjoint(inj_out.ptr, inj_out_bytes, raw.ptr, raw_bytes) &&
+                                            byte_spans_disjoint(inj_out.ptr, inj_out_bytes, y.ptr, y_bytes) &&
+                                            byte_spans_disjoint(inj_out.ptr, inj_out_bytes, injection.ptr, inj_bytes) &&
+                                            byte_spans_disjoint(inj_out.ptr, inj_out_bytes, apply_out.ptr, apply_bytes) &&
+                                            byte_spans_disjoint(inj_out.ptr, inj_out_bytes, norm_ptr, norm_bytes) &&
+                                            byte_spans_disjoint(inj_out.ptr, inj_out_bytes, down_out.ptr, down_bytes) &&
+                                            byte_spans_disjoint(inj_out.ptr, inj_out_bytes, scratch, scratch_cap)) {
+                                            args.inject_weight = e_inj.payload.bf16.data;
+                                            args.inject_output = inj_out.ptr;
+                                            args.inject_output_stride = inj_out.row_stride;
+                                            fused_inject = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        const uint32_t base_consumed = fused_inject ? 4u : 3u;
+                        bool fused_up_mix = false;
+                        ::shelf::kernel::HyperUpMixArgs up_args{};
+                        uint8_t* silu_codes_ptr = nullptr;
+                        float* silu_scales_ptr = nullptr;
+                        float silu_scale_in = 1.0f;
+                        static const bool up_mix_enabled =
+                            std::getenv("SHELF_DISABLE_HYPER_UP_MIX") == nullptr &&
+                            std::getenv("SHELF_OP_DUMP") == nullptr &&
+                            std::getenv("SHELF_OP_SYNC") == nullptr &&
+                            std::getenv("SHELF_LINEAR_INPUT_DUMP") == nullptr;
+                        static const bool up_mix_wide_enabled = [] {
+                            const char* env = std::getenv("SHELF_DISABLE_HYPER_UP_MIX_WIDE");
+                            return env == nullptr || env[0] == '\0' || env[0] == '0';
+                        }();
+                        if (prefill && up_mix_enabled && up_mix_wide_enabled &&
+                            dispatch_index + base_consumed + 2u < dispatch_end &&
+                            rows > 512u && hc == 4u &&
+                            e.output_col_offset == 0u && e.output_col_total == 0u &&
+                            (e.rows % 32u) == 0u && down_out.feature_count == e.rows &&
+                            (reinterpret_cast<uintptr_t>(down_out.ptr) & 15u) == 0u) {
+                            const size_t idx_silu = dispatch_index + base_consumed;
+                            const auto& d_silu = program.dispatches[idx_silu];
+                            const auto& d_up = program.dispatches[idx_silu + 1u];
+                            const auto& d_mix = program.dispatches[idx_silu + 2u];
+                            const bool chain_ok =
+                                d_silu.kernel_id == ::shelf::runtime::KernelId::SILU &&
+                                d_silu.input_count == 1u && d_silu.output_count == 1u &&
+                                d_silu.flags == 0u && d_silu.scalar_b == 0.0f &&
+                                d_silu.input_slots[0] == b2.output_slots[0] &&
+                                d_up.kernel_id == ::shelf::runtime::KernelId::LINEAR_INT8_W32 &&
+                                d_up.input_count == 1u && d_up.output_count == 1u &&
+                                d_up.input_slots[0] == d_silu.output_slots[0] &&
+                                d_up.weight_index < ctx.weight_count &&
+                                d_mix.kernel_id == ::shelf::runtime::KernelId::HYPER_MIX &&
+                                d_mix.input_count == 2u && d_mix.output_count == 1u &&
+                                d_mix.input_slots[0] == d_up.output_slots[0] &&
+                                d_mix.input_slots[1] == b1.output_slots[0] &&
+                                d_mix.group_size == hc && d_mix.flags == hidden &&
+                                (!ctx.tp_peer_armed ||
+                                 (ctx.tp_peer_value != b2.output_slots[0] &&
+                                  ctx.tp_peer_value != d_silu.output_slots[0] &&
+                                  ctx.tp_peer_value != d_up.output_slots[0])) &&
+                                program.has_exclusive_workspace_input(idx_silu, 0u) &&
+                                program.has_exclusive_workspace_input(idx_silu + 1u, 0u) &&
+                                program.has_exclusive_workspace_input(idx_silu + 2u, 0u);
+                            if (chain_ok) {
+                                const auto& e_up = ctx.weights[d_up.weight_index];
+                                if (e_up.prefill_w8a8 &&
+                                    e_up.format == ::shelf::quantization::WeightFormat::Int8W32 &&
+                                    e_up.payload.block.codes != nullptr &&
+                                    e_up.payload.block.scales != nullptr &&
+                                    e_up.rows == width && e_up.cols == e.rows &&
+                                    e_up.k_padded == e_up.cols &&
+                                    e_up.output_col_offset == 0u && e_up.output_col_total == 0u) {
+                                    auto mix_out_res = resolve_host_value(
+                                        program, ValueId{d_mix.output_slots[0]}, ctx);
+                                    if (!mix_out_res.ok()) return mix_out_res.status();
+                                    const HostResolvedValue& mix_out = mix_out_res.value();
+                                    const uint64_t silu_codes_bytes =
+                                        (static_cast<uint64_t>(rows) * e.rows + 255ull) & ~255ull;
+                                    const uint64_t silu_scales_bytes =
+                                        static_cast<uint64_t>(rows) * (e.rows >> 5u) * sizeof(float);
+                                    if (mix_out.ptr != nullptr &&
+                                        mix_out.dtype == ValueDType::BF16 &&
+                                        mix_out.row_domain == apply_out.row_domain &&
+                                        mix_out.feature_count == hidden &&
+                                        mix_out.row_stride >= hidden &&
+                                        down_bytes >= silu_codes_bytes + silu_scales_bytes) {
+                                        const uint64_t mix_out_bytes =
+                                            (static_cast<uint64_t>(rows - 1u) * mix_out.row_stride +
+                                             hidden) *
+                                            2ull;
+                                        if (byte_spans_disjoint(mix_out.ptr, mix_out_bytes,
+                                                                norm_ptr, norm_bytes) &&
+                                            byte_spans_disjoint(mix_out.ptr, mix_out_bytes,
+                                                                down_out.ptr, down_bytes) &&
+                                            byte_spans_disjoint(mix_out.ptr, mix_out_bytes,
+                                                                scratch, scratch_cap)) {
+                                            silu_codes_ptr = static_cast<uint8_t*>(down_out.ptr);
+                                            silu_scales_ptr = reinterpret_cast<float*>(
+                                                silu_codes_ptr + silu_codes_bytes);
+                                            silu_scale_in = d_silu.scalar_a;
+                                            up_args.up_weight = e_up.payload.block.codes;
+                                            up_args.input = silu_codes_ptr;
+                                            up_args.normed = norm_ptr;
+                                            up_args.output = mix_out.ptr;
+                                            up_args.rows = rows;
+                                            up_args.hc = hc;
+                                            up_args.hidden = hidden;
+                                            up_args.k = e_up.cols;
+                                            up_args.input_stride = e_up.cols;
+                                            up_args.normed_stride = norm.output_row_stride;
+                                            up_args.output_stride = mix_out.row_stride;
+                                            up_args.sigmoid_gate =
+                                                d_mix.compute_spec != 0u ? 1u : 0u;
+                                            up_args.up_scales = e_up.payload.block.scales;
+                                            up_args.up_is_int8_w32 = 1u;
+                                            up_args.act_scales = silu_scales_ptr;
+                                            up_args.act_scales_stride = e_up.cols >> 5u;
+                                            up_args.act_is_int8_g32 = 1u;
+                                            if (::shelf::kernel::hyper_up_mix_wide_eligible(
+                                                    up_args)) {
+                                                fused_up_mix = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         const hipError_t herr =
                             ::shelf::kernel::launch_hyper_apply_rmsnorm(args, stream);
                         if (herr != hipSuccess) {
                             return Status::hip_error("hyper apply+rmsnorm+quant launch",
                                                      hipGetErrorString(herr), __FILE__, __LINE__);
+                        }
+                        if (fused_up_mix) {
+                            const hipError_t derr =
+                                ::shelf::kernel::launch_linear_int8_w32_w8a8_prequant_silu_quant(
+                                    scratch, width, args.quant_scales, width >> 5u,
+                                    static_cast<const uint8_t*>(e.payload.block.codes),
+                                    static_cast<const ::shelf::fp16_t*>(e.payload.block.scales),
+                                    silu_codes_ptr, e.rows, silu_scales_ptr, e.rows >> 5u,
+                                    silu_scale_in, rows, e.rows, e.cols, stream);
+                            if (derr != hipSuccess) {
+                                return Status::hip_error(
+                                    "int8 w32 w8a8 prequant silu quant launch",
+                                    hipGetErrorString(derr), __FILE__, __LINE__);
+                            }
+                            const hipError_t uerr =
+                                ::shelf::kernel::launch_hyper_up_mix(up_args, stream);
+                            if (uerr != hipSuccess) {
+                                return Status::hip_error("hyper up+mix w8a8 pq launch",
+                                                         hipGetErrorString(uerr), __FILE__,
+                                                         __LINE__);
+                            }
+                            record_physical_launch(3u);
+                            record_optimized_op();
+                            return OptimizedLaunchResult{
+                                OptimizedLaunchKind::Launched, base_consumed + 3u};
                         }
                         void* down_ptr =
                             static_cast<uint8_t*>(down_out.ptr) +
@@ -469,7 +663,8 @@ Result<OptimizedLaunchResult> try_launch_hyper_apply_rmsnorm(
                         }
                         record_physical_launch(2u);
                         record_optimized_op();
-                        return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 3u};
+                        return OptimizedLaunchResult{
+                            OptimizedLaunchKind::Launched, base_consumed};
                     }
                 }
             }

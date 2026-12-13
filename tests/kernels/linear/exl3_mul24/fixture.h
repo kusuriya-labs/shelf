@@ -49,6 +49,7 @@ bool mid_row_splits_constant(uint32_t bits, uint32_t n, uint32_t k);
 bool head_row_parity();
 bool rowprepare_deterministic(uint32_t rows, uint32_t k, uint32_t flag_stride);
 bool test_fused_rotate_quantize_rowscale(uint32_t rows, uint32_t k, uint32_t seed);
+bool test_fused_attn_gdn_rotate_quantize_rowscale(uint32_t rows, uint32_t k, uint32_t seed);
 bool make_trellis(uint32_t k, uint32_t n, uint32_t rate_x2, bool mixed, std::mt19937& rng,
                   std::vector<uint16_t>& resident, std::vector<int8_t>& q,
                   std::vector<shelf::quantization::exl3::RateBlock>& table);

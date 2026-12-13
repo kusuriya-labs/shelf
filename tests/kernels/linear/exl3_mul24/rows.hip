@@ -1,5 +1,7 @@
 #include "fixture.h"
 
+#include <shelf/kernels/optimized/elementwise.h>
+
 namespace exl3_mul24_test {
 
 bool super64_tail_parity() {
@@ -428,6 +430,105 @@ bool three_bit_mt2_bf16_parity(uint32_t n, uint32_t k, uint32_t seed) {
     }
     std::printf("PASS 3bit mt2 bf16 parity n=%u k=%u splits=%u\n", n, k, splits);
     return true;
+}
+
+bool test_fused_attn_gdn_rotate_quantize_rowscale(uint32_t rows, uint32_t k, uint32_t seed) {
+    const uint32_t groups = k / 128u;
+    const uint32_t code_stride = k;
+    const uint32_t scale_stride_bytes = ((groups * 4u) + 15u) & ~15u;
+    const uint32_t scale_stride_floats = scale_stride_bytes / 4u;
+    const uint32_t cap = static_cast<uint32_t>(shelf::kernel::exl3_mul24_flag_cap(rows));
+    constexpr uint32_t kHeadDim = 128u;
+    constexpr float kEps = 1e-6f;
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint16_t> gate(static_cast<size_t>(rows) * k), suh(k), gdn_w(kHeadDim);
+    std::vector<float> attn_f32(static_cast<size_t>(rows) * k);
+    for (size_t i = 0; i < attn_f32.size(); ++i) {
+        attn_f32[i] = nd(rng);
+        gate[i] = shelf::f32_to_bf16_rne(nd(rng));
+    }
+    for (uint32_t c = 0; c < kHeadDim; ++c) gdn_w[c] = shelf::f32_to_bf16_rne(0.8f + 0.2f * nd(rng));
+    for (auto& s : suh) {
+        const _Float16 h = static_cast<_Float16>((rng() & 1u) ? 1.0f : -1.0f);
+        std::memcpy(&s, &h, sizeof(s));
+    }
+
+    using namespace shelf::kernel;
+    for (uint32_t m = 1u; m < rows; m += 3u) {
+        for (uint32_t c = kHeadDim; c < 2u * kHeadDim; ++c)
+            gate[static_cast<size_t>(m) * k + c] = shelf::f32_to_bf16_rne(32.0f);
+    }
+    std::fill_n(attn_f32.begin(), k, 0.0f);
+    Dev<float> norm(attn_f32.size()), activation(attn_f32.size());
+    Dev<shelf::bf16_t> product(attn_f32.size());
+    Dev<float> d_in(attn_f32.size());
+    Dev<uint16_t> d_gate(gate.size()), d_suh(k), d_gdn_w(kHeadDim);
+    HIP_OK(hipMemcpy(d_in.p, attn_f32.data(), attn_f32.size() * 4u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_gate.p, gate.data(), gate.size() * 2u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_suh.p, suh.data(), k * 2u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_gdn_w.p, gdn_w.data(), kHeadDim * 2u, hipMemcpyHostToDevice));
+    const auto* gates = reinterpret_cast<const shelf::bf16_t*>(d_gate.p);
+    const auto* weights = reinterpret_cast<const shelf::bf16_t*>(d_gdn_w.p);
+    HIP_OK(launch_rmsnorm(d_in.p, RmsNormDataType::F32, weights, RmsNormDataType::BF16,
+                          RmsNormWeightLayout::PER_GROUP, RmsNormWeightMode::DIRECT,
+                          norm.p, RmsNormDataType::F32, rows, k, kHeadDim, k, k, kEps, nullptr));
+    auto check_pair = [&](const char* label, bool is_gdn, bool sigmoid) -> bool {
+        Dev<int8_t> c_ref(static_cast<size_t>(rows) * code_stride), c_fus(static_cast<size_t>(rows) * code_stride);
+        Dev<float> s_ref(static_cast<size_t>(rows) * scale_stride_floats), s_fus(static_cast<size_t>(rows) * scale_stride_floats);
+        Dev<float> rs_ref(rows), rs_fus(rows);
+        Dev<int32_t> sl_ref(rows), sl_fus(rows);
+        Dev<uint32_t> cnt_ref(1), cnt_fus(1);
+        Dev<int8_t> cf_ref(static_cast<size_t>(cap) * code_stride), cf_fus(static_cast<size_t>(cap) * code_stride);
+        Dev<float> sf_ref(static_cast<size_t>(cap) * scale_stride_floats), sf_fus(static_cast<size_t>(cap) * scale_stride_floats);
+
+        HIP_OK((sigmoid ? launch_sigmoid_bf16_f32 : launch_silu_bf16_f32)(
+            gates, k, activation.p, k, rows, k, nullptr));
+        HIP_OK(launch_mul_f32_f32_bf16(is_gdn ? norm.p : d_in.p, k, activation.p, k,
+                                      product.p, k, rows, k, nullptr));
+        HIP_OK(launch_exl3_mul24_rotate_quantize_rowscale(
+            product.p, k, d_suh.p, c_ref.p, s_ref.p, rs_ref.p, sl_ref.p, cnt_ref.p,
+            cf_ref.p, sf_ref.p, rows, cap, k, code_stride, scale_stride_bytes, 0.5f, nullptr));
+        auto launch = [&](uint32_t xs, uint32_t gs, uint32_t cs, uint32_t ss) {
+            if (is_gdn)
+                return launch_exl3_mul24_gdn_norm_gate_rotate_quantize_rowscale(
+                    d_in.p, xs, weights, gates, gs, d_suh.p, c_fus.p, s_fus.p, rs_fus.p,
+                    sl_fus.p, cnt_fus.p, cf_fus.p, sf_fus.p, kEps, sigmoid, rows, cap, k,
+                    cs, ss, 0.5f, nullptr);
+            return launch_exl3_mul24_attn_sigmoid_mul_rotate_quantize_rowscale(
+                d_in.p, xs, gates, gs, d_suh.p, c_fus.p, s_fus.p, rs_fus.p, sl_fus.p,
+                cnt_fus.p, cf_fus.p, sf_fus.p, rows, cap, k, cs, ss, 0.5f, nullptr);
+        };
+        if (launch(k - 4u, k, k, scale_stride_bytes) != hipErrorInvalidValue ||
+            launch(k, k - 4u, k, scale_stride_bytes) != hipErrorInvalidValue ||
+            launch(k, k, k - 16u, scale_stride_bytes) != hipErrorInvalidValue ||
+            launch(k, k, k, (groups - 1u) * 4u) != hipErrorInvalidValue) return false;
+        HIP_OK(launch(k, k, code_stride, scale_stride_bytes));
+        HIP_OK(hipDeviceSynchronize());
+
+        auto equal = [](const auto* ref, const auto* got, size_t n) -> bool {
+            std::vector<uint8_t> a(n * sizeof(*ref)), b(a.size());
+            HIP_OK(hipMemcpy(a.data(), ref, a.size(), hipMemcpyDeviceToHost));
+            HIP_OK(hipMemcpy(b.data(), got, b.size(), hipMemcpyDeviceToHost));
+            return a == b;
+        };
+        uint32_t count = 0u;
+        HIP_OK(hipMemcpy(&count, cnt_ref.p, sizeof(count), hipMemcpyDeviceToHost));
+        bool ok = count <= cap && equal(cnt_ref.p, cnt_fus.p, 1u) &&
+                  equal(c_ref.p, c_fus.p, static_cast<size_t>(rows) * k) &&
+                  equal(rs_ref.p, rs_fus.p, rows) && equal(sl_ref.p, sl_fus.p, rows) &&
+                  equal(cf_ref.p, cf_fus.p, static_cast<size_t>(count) * k);
+        for (uint32_t m = 0u; ok && m < rows; ++m) {
+            const size_t off = static_cast<size_t>(m) * scale_stride_floats;
+            ok = equal(s_ref.p + off, s_fus.p + off, groups);
+            if (ok && m < count) ok = equal(sf_ref.p + off, sf_fus.p + off, groups);
+        }
+        std::printf("fused_%s rows=%u k=%u flagged=%u bit-exact: %s\n",
+                    label, rows, k, count, ok ? "PASS" : "FAIL");
+        return ok;
+    };
+    return check_pair("attn_sigmoid_mul", false, true) &&
+           check_pair("gdn_silu", true, false) && check_pair("gdn_sigmoid", true, true);
 }
 
 }

@@ -686,6 +686,33 @@ bool exl3_prefill_rb32_weight_ok(const ::shelf::runtime::WeightSlot& w) {
            (w.rows % 128u) == 0u && (w.cols % 128u) == 0u;
 }
 
+bool exl3_row_fuse_enabled() {
+    static const bool row_fuse = [] {
+        if (std::getenv("SHELF_DISABLE_EXL3_ROW_FUSE") != nullptr) return false;
+        const char* v = std::getenv("SHELF_EXL3_ROW_FUSE");
+        return v == nullptr || (v[0] != '\0' && v[0] != '0');
+    }();
+    return row_fuse;
+}
+
+bool exl3_prefill_dense_producer_ok(
+    const ::shelf::runtime::WeightSlot& w, uint32_t rows, const HostExecutionContext& ctx,
+    const ::shelf::kernel::exl3_detail::mul24::WorkspaceLayout& layout) {
+    return !ctx.tp_active && !ctx.tp_peer_armed && exl3_row_fuse_enabled() &&
+           w.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+           w.payload.exl3.codes != nullptr &&
+           w.payload.exl3.suh != nullptr && w.payload.exl3.svh != nullptr &&
+           !w.exl3_rate_blocks() && !w.payload.exl3.half_rate &&
+           !w.has_exl3_linear_dense2b() &&
+           w.experts == 1u && w.output_col_total == 0u && w.output_col_offset == 0u &&
+           w.rows != 0u && w.cols != 0u && w.k_padded == w.cols &&
+           (w.rows % 256u) == 0u && (w.cols % 128u) == 0u && w.cols <= 32768u &&
+           rows >= 32u && ctx.exl3_dense != nullptr && ctx.exl3_rowsum != nullptr &&
+           layout.fits && layout.chunk_rows == rows &&
+           (layout.code_stride % 16u) == 0u && (layout.scale_stride_bytes % 4u) == 0u &&
+           exl3_mul24_use_dense(true, rows, exl3_dense_min_rows_setting(), ctx.exl3_rowsum_bytes);
+}
+
 bool exl3_grouped_projection_bits_match(uint32_t first_bits, uint32_t other_bits, uint32_t rows) {
     if (first_bits != 3u && other_bits != 3u) return first_bits == other_bits;
     return rows <= 16u && first_bits >= 3u && first_bits <= 4u && other_bits >= 3u && other_bits <= 4u;
@@ -841,8 +868,17 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
             (!attn_producer || !attn_producer->b1_hybrid) &&
             (!gdn_producer || !gdn_producer->b1_hybrid);
         const bool super64_fused = super64 && out_bf16 && !plamo_prefill;
+        const bool row_fuse = exl3_row_fuse_enabled();
+        const bool prod_dense_ok =
+            !ctx.tp_active && !ctx.tp_peer_armed && row_fuse && n_rows >= 32u && k <= 32768u &&
+            (code_stride % 16u) == 0u && (scale_stride_bytes % 4u) == 0u &&
+            ((attn_producer != nullptr && !attn_producer->b1_hybrid &&
+              (attn_producer->input_stride % 4u) == 0u && (attn_producer->gate_stride % 4u) == 0u) ||
+             (gdn_producer != nullptr && !gdn_producer->b1_hybrid &&
+              (gdn_producer->input_stride % 4u) == 0u && (gdn_producer->gate_stride % 4u) == 0u));
         const bool use_dense =
-            !e.exl3_rate_blocks() && !e.payload.exl3.half_rate && !producer && !gdn_producer && !attn_producer && !final_producer &&
+            !e.exl3_rate_blocks() && !e.payload.exl3.half_rate && !producer && !final_producer &&
+            ((!gdn_producer && !attn_producer) || prod_dense_ok) &&
             super64 && exl3_mul24_use_dense(dense_ok, n_rows, dense_min_rows, ctx.exl3_rowsum_bytes);
         const ::shelf::bf16_t* x = reinterpret_cast<const ::shelf::bf16_t*>(in.ptr) + static_cast<size_t>(r0) * in.row_stride;
         void* out_ptr = static_cast<uint8_t*>(dst.ptr) +
@@ -936,19 +972,30 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
             float* scales_f = reinterpret_cast<float*>(xr + layout.flagged_scales_offset);
             float* yprime2 = reinterpret_cast<float*>(static_cast<uint8_t*>(ctx.exl3_accum) + layout.flagged_yprime_offset);
             const uint32_t cap = static_cast<uint32_t>(::shelf::kernel::exl3_mul24_flag_cap(n_rows));
-            static const bool row_fuse = [] {
-                if (std::getenv("SHELF_DISABLE_EXL3_ROW_FUSE") != nullptr) return false;
-                const char* v = std::getenv("SHELF_EXL3_ROW_FUSE");
-                return v == nullptr || (v[0] != '\0' && v[0] != '0');
-            }();
             const bool row_rq_fuse = row_fuse && n_rows >= 32u && k <= 32768u &&
-                (in.row_stride % 4u) == 0u && (code_stride % 16u) == 0u &&
-                (scale_stride_bytes % 4u) == 0u;
+                (code_stride % 16u) == 0u && (scale_stride_bytes % 4u) == 0u &&
+                (attn_producer != nullptr || gdn_producer != nullptr ||
+                 ((in.row_stride % 4u) == 0u && (reinterpret_cast<uintptr_t>(x) & 7u) == 0u));
             if (row_rq_fuse) {
                 const uint32_t timing = semantic_timing_enabled() ? semantic_timing_start(stream) : 0xffffffffu;
-                herr = ::shelf::kernel::launch_exl3_mul24_rotate_quantize_rowscale(
-                    x, in.row_stride, suh, codes, scales, rowscale, slots, count, codes_f, scales_f,
-                    n_rows, cap, k, code_stride, scale_stride_bytes, flag_share, stream);
+                if (attn_producer != nullptr) {
+                    herr = ::shelf::kernel::launch_exl3_mul24_attn_sigmoid_mul_rotate_quantize_rowscale(
+                        attn_producer->input, attn_producer->input_stride, attn_producer->gate,
+                        attn_producer->gate_stride, suh, codes, scales, rowscale, slots, count,
+                        codes_f, scales_f, n_rows, cap, k, code_stride, scale_stride_bytes,
+                        flag_share, stream);
+                } else if (gdn_producer != nullptr) {
+                    herr = ::shelf::kernel::launch_exl3_mul24_gdn_norm_gate_rotate_quantize_rowscale(
+                        gdn_producer->input, gdn_producer->input_stride, gdn_producer->weight,
+                        gdn_producer->gate, gdn_producer->gate_stride, suh, codes, scales,
+                        rowscale, slots, count, codes_f, scales_f, gdn_producer->eps,
+                        gdn_producer->sigmoid_gate, n_rows, cap, k, code_stride,
+                        scale_stride_bytes, flag_share, stream);
+                } else {
+                    herr = ::shelf::kernel::launch_exl3_mul24_rotate_quantize_rowscale(
+                        x, in.row_stride, suh, codes, scales, rowscale, slots, count, codes_f, scales_f,
+                        n_rows, cap, k, code_stride, scale_stride_bytes, flag_share, stream);
+                }
                 if (semantic_timing_enabled())
                     semantic_timing_finish(stream, timing, 0xffff0000u,
                                            static_cast<uint32_t>(SemPath::Optimized), 0);
@@ -3117,7 +3164,6 @@ Result<OptimizedLaunchResult> try_launch_exl3_gdn_prefill_producer(
     HostExecutionContext& ctx, hipStream_t stream) {
     const OptimizedLaunchResult miss{OptimizedLaunchKind::NotApplicable};
     if (!exl3_prefill_producer_enabled() ||
-        exl3_mul24_prefill_mode() != Exl3PrefillMode::Rb32 ||
         std::getenv("SHELF_DISABLE_GDN_RQ") != nullptr ||
         ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
         i == 0u || i + 3u >= end ||
@@ -3144,7 +3190,8 @@ Result<OptimizedLaunchResult> try_launch_exl3_gdn_prefill_producer(
         !mxfp4_value_is_exclusive(program, c.output_slots[0], i + 4u, program.dispatches.size()))
         return miss;
     const auto& w = ctx.weights[d.weight_index];
-    if (!exl3_prefill_rb32_weight_ok(w)) return miss;
+    const bool rb32_w_ok =
+        exl3_mul24_prefill_mode() == Exl3PrefillMode::Rb32 && exl3_prefill_rb32_weight_ok(w);
     PhysicalRmsNormLaunch norm{};
     auto resolved = resolve_rmsnorm_physical(program, a, ctx, norm);
     if (!resolved.ok()) return resolved.status();
@@ -3153,8 +3200,13 @@ Result<OptimizedLaunchResult> try_launch_exl3_gdn_prefill_producer(
         norm.variant != PhysicalRmsNormVariant::F32PgDirect ||
         norm.weight_dtype != ::shelf::kernel::RmsNormDataType::BF16 ||
         norm.group_size != 128u || norm.rows < dense_min_rows ||
-        norm.features != w.cols || !norm.weight || (norm.input_row_stride % 4u) != 0u)
+        norm.features != w.cols || !norm.weight || (norm.input_row_stride % 4u) != 0u ||
+        (norm.input & 15u) != 0u || (norm.weight & 7u) != 0u)
         return miss;
+    const auto layout = ::shelf::kernel::exl3_detail::mul24::make_workspace_layout(
+        norm.rows, w.rows, w.cols, ctx.exl3_xrot_bytes, ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
+    if (layout.chunk_rows != norm.rows) return miss;
+    if (!rb32_w_ok && !exl3_prefill_dense_producer_ok(w, norm.rows, ctx, layout)) return miss;
     for (const auto* op : {&a, &b, &c}) {
         const auto* value = program.find_value(::shelf::runtime::ValueId{op->output_slots[0]});
         if (!value || (value->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
@@ -3172,11 +3224,9 @@ Result<OptimizedLaunchResult> try_launch_exl3_gdn_prefill_producer(
         silu.profile != expected_gate_profile ||
         product.profile != ElementwiseProfile::MulF32F32ToBf16 ||
         silu.rows != norm.rows || product.rows != norm.rows ||
-        silu.features != w.cols || product.features != w.cols || (silu.in0_stride % 4u) != 0u)
+        silu.features != w.cols || product.features != w.cols || (silu.in0_stride % 4u) != 0u ||
+        (silu.in0 & 7u) != 0u)
         return miss;
-    const auto layout = ::shelf::kernel::exl3_detail::mul24::make_workspace_layout(
-        norm.rows, w.rows, w.cols, ctx.exl3_xrot_bytes, ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
-    if (layout.chunk_rows != norm.rows) return miss;
     ::shelf::kernel::Exl3GdnProducer gdn_producer{
         reinterpret_cast<const float*>(norm.input),
         reinterpret_cast<const ::shelf::bf16_t*>(silu.in0),
@@ -3627,7 +3677,6 @@ Result<OptimizedLaunchResult> try_launch_optimized(
             if (!combine.ok() || combine.value().kind == OptimizedLaunchKind::Launched)
                 return combine;
             if (exl3_prefill_producer_enabled() &&
-                exl3_mul24_prefill_mode() == Exl3PrefillMode::Rb32 &&
                 std::getenv("SHELF_DISABLE_ATTN_RQ") == nullptr &&
                 ctx.value_trace == nullptr && ctx.layer_override_count == 0u &&
                 dispatch_index + 2u < dispatch_end &&
@@ -3654,14 +3703,20 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                     const uint32_t dense_min_rows = exl3_dense_min_rows_setting();
                     const auto layout = ::shelf::kernel::exl3_detail::mul24::make_workspace_layout(
                         product.rows, w.rows, w.cols, ctx.exl3_xrot_bytes, ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
+                    const bool rb32_w_ok =
+                        exl3_mul24_prefill_mode() == Exl3PrefillMode::Rb32 &&
+                        exl3_prefill_rb32_weight_ok(w);
+                    const bool dense_w_ok =
+                        !rb32_w_ok && exl3_prefill_dense_producer_ok(w, product.rows, ctx, layout);
                     if (rs.value() == PhysicalResolveStatus::Applicable &&
                         rm.value() == PhysicalResolveStatus::Applicable &&
                         sigmoid.profile == ElementwiseProfile::SigmoidBf16ToF32 &&
                         product.profile == ElementwiseProfile::MulF32F32ToBf16 &&
                         product.rows >= dense_min_rows && sigmoid.rows == product.rows &&
-                        exl3_prefill_rb32_weight_ok(w) &&
+                        (rb32_w_ok || dense_w_ok) &&
                         sigmoid.features == w.cols && product.features == w.cols &&
                         (product.in0_stride % 4u) == 0u && (sigmoid.in0_stride % 4u) == 0u &&
+                        (product.in0 & 15u) == 0u && (sigmoid.in0 & 7u) == 0u &&
                         sb && mb &&
                         (sb->storage == ::shelf::runtime::ValueStorage::WORKSPACE ||
                          sb->storage == ::shelf::runtime::ValueStorage::WORKSPACE_VIEW) &&

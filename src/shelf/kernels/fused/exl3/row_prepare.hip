@@ -1,4 +1,5 @@
 #include <shelf/kernels/fused/exl3/row_prepare.h>
+#include <shelf/kernels/optimized/detail/rmsnorm_device.h>
 #include <shelf/kernels/optimized/linear/exl3_family/fwht.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/decode.h>
 
@@ -28,7 +29,7 @@ __device__ __forceinline__ uint32_t next_row(uint32_t* count) {
     __shared__ uint32_t row;
     if (threadIdx.x == 0u)
         row = __hip_atomic_fetch_add(count, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    __syncthreads();
+    lds_barrier();
     return row;
 }
 
@@ -55,7 +56,7 @@ __device__ __forceinline__ int32_t ordered_slot(
 #pragma unroll
         for (uint32_t off = 16u; off > 0u; off >>= 1u) below += __shfl_xor(below, off, 32);
         if ((t & 31u) == 0u) s_cnt[t >> 5u] = below;
-        __syncthreads();
+        lds_barrier();
         if (t == 0u) {
             uint32_t rank = 0u;
             for (uint32_t i = 0u; i < 8u; ++i) rank += s_cnt[i];
@@ -70,7 +71,7 @@ __device__ __forceinline__ int32_t ordered_slot(
     } else if (t == 0u) {
         s_slot = -1;
     }
-    __syncthreads();
+    lds_barrier();
     return s_slot;
 }
 
@@ -152,9 +153,32 @@ __global__ void __launch_bounds__(256) exl3_mul24_rowprepare_ordered_kernel(
     }
 }
 
+bool row_prepare_layout_ok(
+    uint32_t k, uint32_t input_stride, const int8_t* codes, const int8_t* codes_f,
+    uint32_t code_stride, uint32_t scale_stride) {
+    return k != 0u && k <= 32768u && k % kBlock == 0u &&
+           input_stride >= k && input_stride % 4u == 0u &&
+           code_stride >= k && code_stride % 16u == 0u &&
+           scale_stride % 4u == 0u && scale_stride / 4u >= k / kBlock &&
+           (reinterpret_cast<uintptr_t>(codes) & 15u) == 0u &&
+           (reinterpret_cast<uintptr_t>(codes_f) & 15u) == 0u;
+}
+
+enum class RowPrepareMode : uint32_t {
+    Bf16 = 0u,
+    AttnSigmoidMul = 1u,
+    GdnSilu = 2u,
+    GdnSigmoid = 3u,
+};
+
+template <RowPrepareMode kMode>
 __global__ void __launch_bounds__(256) exl3_mul24_rotate_quantize_rowprepare_kernel(
-    const ::shelf::bf16_t* __restrict__ input,
+    const void* __restrict__ input,
     const uint32_t input_row_stride,
+    const ::shelf::bf16_t* __restrict__ weight,
+    const ::shelf::bf16_t* __restrict__ gate,
+    const uint32_t gate_row_stride,
+    const float eps,
     const uint16_t* __restrict__ suh,
     int8_t* __restrict__ codes,
     float* __restrict__ scales,
@@ -183,16 +207,56 @@ __global__ void __launch_bounds__(256) exl3_mul24_rotate_quantize_rowprepare_ker
 
     for (uint32_t g = wave; g < groups; g += 8u) {
         const uint32_t col = g * kBlock + lane * 4u;
-        const uint2 raw = *reinterpret_cast<const uint2*>(
-            input + static_cast<size_t>(m) * input_row_stride + col);
-        float v0 = bf16_bits_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFu)) *
-                   f16_bits_to_f32(suh[col + 0u]);
-        float v1 = bf16_bits_to_f32(static_cast<uint16_t>(raw.x >> 16u)) *
-                   f16_bits_to_f32(suh[col + 1u]);
-        float v2 = bf16_bits_to_f32(static_cast<uint16_t>(raw.y & 0xFFFFu)) *
-                   f16_bits_to_f32(suh[col + 2u]);
-        float v3 = bf16_bits_to_f32(static_cast<uint16_t>(raw.y >> 16u)) *
-                   f16_bits_to_f32(suh[col + 3u]);
+        float x0, x1, x2, x3;
+        if constexpr (kMode == RowPrepareMode::Bf16) {
+            const uint2 raw = *reinterpret_cast<const uint2*>(
+                static_cast<const ::shelf::bf16_t*>(input) +
+                static_cast<size_t>(m) * input_row_stride + col);
+            x0 = bf16_bits_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFu));
+            x1 = bf16_bits_to_f32(static_cast<uint16_t>(raw.x >> 16u));
+            x2 = bf16_bits_to_f32(static_cast<uint16_t>(raw.y & 0xFFFFu));
+            x3 = bf16_bits_to_f32(static_cast<uint16_t>(raw.y >> 16u));
+        } else if constexpr (kMode == RowPrepareMode::AttnSigmoidMul) {
+            const float4 av = *reinterpret_cast<const float4*>(
+                static_cast<const float*>(input) +
+                static_cast<size_t>(m) * input_row_stride + col);
+            const uint2 gv = *reinterpret_cast<const uint2*>(
+                gate + static_cast<size_t>(m) * gate_row_stride + col);
+            auto attn_fn = [&](float aval, uint16_t gb) -> float {
+                const float gf = bf16_bits_to_f32(gb);
+                const float sig = 1.0f / (1.0f + __expf(-gf));
+                return __bfloat162float(__float2bfloat16(aval * sig));
+            };
+            x0 = attn_fn(av.x, static_cast<uint16_t>(gv.x & 0xFFFFu));
+            x1 = attn_fn(av.y, static_cast<uint16_t>(gv.x >> 16u));
+            x2 = attn_fn(av.z, static_cast<uint16_t>(gv.y & 0xFFFFu));
+            x3 = attn_fn(av.w, static_cast<uint16_t>(gv.y >> 16u));
+        } else {
+            const float4 xv = *reinterpret_cast<const float4*>(
+                static_cast<const float*>(input) +
+                static_cast<size_t>(m) * input_row_stride + col);
+            const float inv = detail::rms_wave_inverse_128({xv.x, xv.y, xv.z, xv.w}, eps);
+            const uint2 wt = *reinterpret_cast<const uint2*>(weight + lane * 4u);
+            const uint2 gt = *reinterpret_cast<const uint2*>(
+                gate + static_cast<size_t>(m) * gate_row_stride + col);
+            auto gdn_fn = [&](float xval, uint16_t wb, uint16_t gb) -> float {
+                const float rounded = __bfloat162float(__float2bfloat16(xval * inv));
+                const float norm = rounded * bf16_bits_to_f32(wb);
+                const float z = bf16_bits_to_f32(gb);
+                const float gval = (kMode == RowPrepareMode::GdnSigmoid)
+                    ? (1.0f / (1.0f + __expf(-z)))
+                    : (z / (1.0f + expf(-z)));
+                return __bfloat162float(__float2bfloat16(norm * gval));
+            };
+            x0 = gdn_fn(xv.x, static_cast<uint16_t>(wt.x & 0xFFFFu), static_cast<uint16_t>(gt.x & 0xFFFFu));
+            x1 = gdn_fn(xv.y, static_cast<uint16_t>(wt.x >> 16u), static_cast<uint16_t>(gt.x >> 16u));
+            x2 = gdn_fn(xv.z, static_cast<uint16_t>(wt.y & 0xFFFFu), static_cast<uint16_t>(gt.y & 0xFFFFu));
+            x3 = gdn_fn(xv.w, static_cast<uint16_t>(wt.y >> 16u), static_cast<uint16_t>(gt.y >> 16u));
+        }
+        float v0 = x0 * f16_bits_to_f32(suh[col + 0u]);
+        float v1 = x1 * f16_bits_to_f32(suh[col + 1u]);
+        float v2 = x2 * f16_bits_to_f32(suh[col + 2u]);
+        float v3 = x3 * f16_bits_to_f32(suh[col + 3u]);
         exl3_detail::fwht128(v0, v1, v2, v3, lane);
         v0 *= kInvSqrt128;
         v1 *= kInvSqrt128;
@@ -329,17 +393,87 @@ hipError_t launch_exl3_mul24_rotate_quantize_rowscale(
         rowscale == nullptr || slots == nullptr || count == nullptr || codes_f == nullptr ||
         scales_f == nullptr || cap == 0u)
         return hipErrorInvalidValue;
-    if (k == 0u || (k % kBlock) != 0u || k > 32768u || (input_row_stride % 4u) != 0u ||
-        (code_row_stride_bytes % 16u) != 0u || (scale_row_stride_bytes % 4u) != 0u)
+    if (!row_prepare_layout_ok(k, input_row_stride, codes, codes_f,
+                               code_row_stride_bytes, scale_row_stride_bytes) ||
+        (reinterpret_cast<uintptr_t>(input) & 7u) != 0u)
         return hipErrorInvalidValue;
-    exl3_mul24_reset_slots<<<(rows + 255u) / 256u, 256, 0, stream>>>(slots, count, rows);
+    exl3_mul24_reset_slots<<<1u + (rows - 1u) / 256u, 256, 0, stream>>>(slots, count, rows);
     const hipError_t memset_err = hipGetLastError();
     if (memset_err != hipSuccess) return memset_err;
     const uint32_t groups = k / kBlock;
     const size_t smem_bytes = static_cast<size_t>(k) + static_cast<size_t>(groups) * sizeof(float);
-    exl3_mul24_rotate_quantize_rowprepare_kernel<<<rows, 256, smem_bytes, stream>>>(
-        input, input_row_stride, suh, codes, scales, rowscale, slots, count, codes_f, scales_f,
-        code_row_stride_bytes, scale_row_stride_bytes / 4u, groups, k, cap, share);
+    exl3_mul24_rotate_quantize_rowprepare_kernel<RowPrepareMode::Bf16><<<rows, 256, smem_bytes, stream>>>(
+        input, input_row_stride, nullptr, nullptr, 0u, 0.0f, suh, codes, scales, rowscale, slots,
+        count, codes_f, scales_f, code_row_stride_bytes, scale_row_stride_bytes / 4u, groups, k,
+        cap, share);
+    return hipGetLastError();
+}
+
+hipError_t launch_exl3_mul24_attn_sigmoid_mul_rotate_quantize_rowscale(
+    const float* attn_out, uint32_t attn_row_stride,
+    const ::shelf::bf16_t* gate, uint32_t gate_row_stride, const uint16_t* suh,
+    int8_t* codes, float* scales, float* rowscale, int32_t* slots, uint32_t* count,
+    int8_t* codes_f, float* scales_f, uint32_t rows, uint32_t cap, uint32_t k,
+    uint32_t code_row_stride_bytes, uint32_t scale_row_stride_bytes, float share,
+    hipStream_t stream) {
+    if (rows == 0u) return hipSuccess;
+    if (attn_out == nullptr || gate == nullptr || suh == nullptr || codes == nullptr ||
+        scales == nullptr || rowscale == nullptr || slots == nullptr || count == nullptr ||
+        codes_f == nullptr || scales_f == nullptr || cap == 0u)
+        return hipErrorInvalidValue;
+    if (!row_prepare_layout_ok(k, attn_row_stride, codes, codes_f,
+                               code_row_stride_bytes, scale_row_stride_bytes) ||
+        (reinterpret_cast<uintptr_t>(attn_out) & 15u) != 0u ||
+        gate_row_stride < k || gate_row_stride % 4u != 0u ||
+        (reinterpret_cast<uintptr_t>(gate) & 7u) != 0u)
+        return hipErrorInvalidValue;
+    exl3_mul24_reset_slots<<<1u + (rows - 1u) / 256u, 256, 0, stream>>>(slots, count, rows);
+    const hipError_t memset_err = hipGetLastError();
+    if (memset_err != hipSuccess) return memset_err;
+    const uint32_t groups = k / kBlock;
+    const size_t smem_bytes = static_cast<size_t>(k) + static_cast<size_t>(groups) * sizeof(float);
+    exl3_mul24_rotate_quantize_rowprepare_kernel<RowPrepareMode::AttnSigmoidMul><<<rows, 256, smem_bytes, stream>>>(
+        attn_out, attn_row_stride, nullptr, gate, gate_row_stride, 0.0f, suh, codes, scales,
+        rowscale, slots, count, codes_f, scales_f, code_row_stride_bytes,
+        scale_row_stride_bytes / 4u, groups, k, cap, share);
+    return hipGetLastError();
+}
+
+hipError_t launch_exl3_mul24_gdn_norm_gate_rotate_quantize_rowscale(
+    const float* input, uint32_t input_row_stride,
+    const ::shelf::bf16_t* weight, const ::shelf::bf16_t* gate, uint32_t gate_row_stride,
+    const uint16_t* suh, int8_t* codes, float* scales, float* rowscale, int32_t* slots,
+    uint32_t* count, int8_t* codes_f, float* scales_f, float eps, bool sigmoid_gate,
+    uint32_t rows, uint32_t cap, uint32_t k, uint32_t code_row_stride_bytes,
+    uint32_t scale_row_stride_bytes, float share, hipStream_t stream) {
+    if (rows == 0u) return hipSuccess;
+    if (input == nullptr || weight == nullptr || gate == nullptr || suh == nullptr ||
+        codes == nullptr || scales == nullptr || rowscale == nullptr || slots == nullptr ||
+        count == nullptr || codes_f == nullptr || scales_f == nullptr || cap == 0u)
+        return hipErrorInvalidValue;
+    if (!row_prepare_layout_ok(k, input_row_stride, codes, codes_f,
+                               code_row_stride_bytes, scale_row_stride_bytes) ||
+        (reinterpret_cast<uintptr_t>(input) & 15u) != 0u ||
+        gate_row_stride < k || gate_row_stride % 4u != 0u ||
+        (reinterpret_cast<uintptr_t>(gate) & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(weight) & 7u) != 0u)
+        return hipErrorInvalidValue;
+    exl3_mul24_reset_slots<<<1u + (rows - 1u) / 256u, 256, 0, stream>>>(slots, count, rows);
+    const hipError_t memset_err = hipGetLastError();
+    if (memset_err != hipSuccess) return memset_err;
+    const uint32_t groups = k / kBlock;
+    const size_t smem_bytes = static_cast<size_t>(k) + static_cast<size_t>(groups) * sizeof(float);
+    if (sigmoid_gate) {
+        exl3_mul24_rotate_quantize_rowprepare_kernel<RowPrepareMode::GdnSigmoid><<<rows, 256, smem_bytes, stream>>>(
+            input, input_row_stride, weight, gate, gate_row_stride, eps, suh, codes, scales,
+            rowscale, slots, count, codes_f, scales_f, code_row_stride_bytes,
+            scale_row_stride_bytes / 4u, groups, k, cap, share);
+    } else {
+        exl3_mul24_rotate_quantize_rowprepare_kernel<RowPrepareMode::GdnSilu><<<rows, 256, smem_bytes, stream>>>(
+            input, input_row_stride, weight, gate, gate_row_stride, eps, suh, codes, scales,
+            rowscale, slots, count, codes_f, scales_f, code_row_stride_bytes,
+            scale_row_stride_bytes / 4u, groups, k, cap, share);
+    }
     return hipGetLastError();
 }
 

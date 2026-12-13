@@ -393,9 +393,9 @@ __global__ void __launch_bounds__(kThreads) exl3_mul24_prefill_super64_gemmd_ker
                     v = __hip_atomic_fetch_add(c, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
                 s_v = v < 16u ? v : 16u;
             }
-            __syncthreads();
+            ::shelf::kernel::detail::lds_barrier();
             const uint32_t st = __builtin_amdgcn_readfirstlane(s_v);
-            __syncthreads();
+            ::shelf::kernel::detail::lds_barrier();
             if (st >= 16u) break;
             wdec_strip_g(trellis, wshuf, (n0 / 16u) + st, k, wave, lane);
             __threadfence();
@@ -574,9 +574,9 @@ exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
                     v = __hip_atomic_fetch_add(c, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
                 s_v = v < 8u ? v : 8u;
             }
-            __syncthreads();
+            ::shelf::kernel::detail::lds_barrier();
             const uint32_t st = __builtin_amdgcn_readfirstlane(s_v);
-            __syncthreads();
+            ::shelf::kernel::detail::lds_barrier();
             if (st >= 8u) break;
             wdec_strip_g<RateX2>(trellis, W, (n0 / 16u) + st, K, wave, lane, rate_blocks);
             __threadfence();

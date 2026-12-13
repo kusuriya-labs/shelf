@@ -598,6 +598,94 @@ void run_fused_hc_case(hipStream_t stream, uint32_t rows, uint32_t hc, uint32_t 
             max_norm_diff = std::max(max_norm_diff, std::fabs(static_cast<double>(gv) - wv));
         }
         check(!has_nan && max_norm_diff <= 2.0e-2, label + ": norm_output matches reference");
+        if (hc == 4u && hidden <= 2048u && (hidden & 31u) == 0u) {
+            const std::size_t q_elems = static_cast<std::size_t>(rows) * width;
+            const std::size_t s_elems = static_cast<std::size_t>(rows) * (width >> 5u);
+            const std::size_t injw_elems = static_cast<std::size_t>(hc) * width;
+            const std::size_t injo_elems = static_cast<std::size_t>(rows) * hc;
+            std::vector<shelf::bf16_t> h_injw(injw_elems);
+            for (std::size_t i = 0; i < injw_elems; ++i) {
+                h_injw[i] = shelf::bf16_t{
+                    shelf::f32_to_bf16_rne(0.05f * std::sin(static_cast<float>(i) * 0.017f + 0.3f))};
+            }
+            std::uint8_t* d_qc = nullptr;
+            float* d_qs = nullptr;
+            shelf::bf16_t* d_injw = alloc<shelf::bf16_t>(injw_elems);
+            h2d(d_injw, h_injw);
+            shelf::bf16_t* d_injo = alloc<shelf::bf16_t>(injo_elems);
+            shelf::bf16_t* d_apply_q = alloc<shelf::bf16_t>(h_raw.size());
+            shelf::bf16_t* d_norm_q = alloc<shelf::bf16_t>(h_raw.size());
+            check(hipMalloc(&d_qc, q_elems) == hipSuccess, label + ": alloc qc");
+            check(hipMalloc(&d_qs, s_elems * sizeof(float)) == hipSuccess, label + ": alloc qs");
+            auto fq = fa;
+            fq.raw = d_raw_ref;
+            fq.apply_output = d_apply_q;
+            fq.norm_output = d_norm_q;
+            fq.quant_codes = d_qc;
+            fq.quant_scales = d_qs;
+            fq.quant_codes_stride = width;
+            fq.quant_scales_stride = width >> 5u;
+            fq.inject_weight = d_injw;
+            fq.inject_output = d_injo;
+            fq.inject_output_stride = hc;
+            if (!inplace_raw) {
+                check(moe::moe_combine_hyper_apply_eligible(fq), label + ": quant+inject eligible");
+                check(moe::launch_moe_combine_hyper_apply(fq, stream) == hipSuccess,
+                      label + ": quant+inject launch");
+                check(hipStreamSynchronize(stream) == hipSuccess, label + ": quant+inject sync");
+                std::vector<std::uint8_t> got_qc(q_elems);
+                std::vector<float> got_qs(s_elems);
+                check(hipMemcpy(got_qc.data(), d_qc, q_elems, hipMemcpyDeviceToHost) == hipSuccess,
+                      label + ": copy qc");
+                check(hipMemcpy(got_qs.data(), d_qs, s_elems * sizeof(float),
+                                hipMemcpyDeviceToHost) == hipSuccess,
+                      label + ": copy qs");
+                const auto got_injo = d2h(d_injo, injo_elems);
+                std::size_t q_bad = 0u;
+                double max_s_err = 0.0;
+                double max_inj_err = 0.0;
+                for (std::uint32_t r = 0u; r < rows; ++r) {
+                    for (std::uint32_t g = 0u; g < (width >> 5u); ++g) {
+                        float amax = 0.0f;
+                        for (std::uint32_t j = 0u; j < 32u; ++j) {
+                            amax = std::max(amax, std::fabs(bf16_to_f32(
+                                got_norm[static_cast<std::size_t>(r) * width + g * 32u + j])));
+                        }
+                        const float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+                        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                        max_s_err = std::max(
+                            max_s_err,
+                            std::fabs(static_cast<double>(got_qs[static_cast<std::size_t>(r) * (width >> 5u) + g]) - sc));
+                        for (std::uint32_t j = 0u; j < 32u; ++j) {
+                            const float v = bf16_to_f32(
+                                got_norm[static_cast<std::size_t>(r) * width + g * 32u + j]);
+                            const float qf = std::min(std::max(std::nearbyint(v * inv), -127.0f), 127.0f);
+                            const auto want_c = static_cast<std::uint8_t>(static_cast<std::int8_t>(qf));
+                            if (got_qc[static_cast<std::size_t>(r) * width + g * 32u + j] != want_c) ++q_bad;
+                        }
+                    }
+                    for (std::uint32_t h = 0u; h < hc; ++h) {
+                        double acc = 0.0;
+                        for (std::uint32_t c = 0u; c < width; ++c) {
+                            acc += static_cast<double>(bf16_to_f32(got_norm[static_cast<std::size_t>(r) * width + c])) *
+                                   static_cast<double>(bf16_to_f32(h_injw[static_cast<std::size_t>(h) * width + c]));
+                        }
+                        const float want_i = bf16_to_f32(
+                            shelf::bf16_t{shelf::f32_to_bf16_rne(static_cast<float>(acc))});
+                        const float got_i = bf16_to_f32(got_injo[static_cast<std::size_t>(r) * hc + h]);
+                        max_inj_err = std::max(max_inj_err, std::fabs(static_cast<double>(got_i) - want_i));
+                    }
+                }
+                check(q_bad == 0u && max_s_err <= 1.0e-5, label + ": quant_int8_g32 exact");
+                check(max_inj_err <= 5.0e-2, label + ": inject_output matches cpu");
+            }
+            shelf::gpu::discard_cleanup_result(hipFree(d_qc));
+            shelf::gpu::discard_cleanup_result(hipFree(d_qs));
+            shelf::gpu::discard_cleanup_result(hipFree(d_injw));
+            shelf::gpu::discard_cleanup_result(hipFree(d_injo));
+            shelf::gpu::discard_cleanup_result(hipFree(d_apply_q));
+            shelf::gpu::discard_cleanup_result(hipFree(d_norm_q));
+        }
     }
 
     shelf::gpu::discard_cleanup_result(hipFree(d_exp));

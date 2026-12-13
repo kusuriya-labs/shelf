@@ -1,4 +1,5 @@
 #include <shelf/kernels/fused/hyper_connection.h>
+#include <shelf/kernels/optimized/detail/lds_barrier_device.h>
 
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/optimized/detail/device_arch.h>
@@ -1266,6 +1267,258 @@ __global__ __launch_bounds__(kBlockThreads) void hyper_apply_rmsnorm_kernel(
     }
 }
 
+template <bool kQuantInt8G32, bool kWithInject>
+__global__ __launch_bounds__(256) void hyper_apply_rmsnorm_hc4_single_kernel(
+    HyperApplyRmsNormArgs args) {
+    constexpr uint32_t kHc = 4u;
+    const uint32_t row = blockIdx.x;
+    if (row >= args.rows) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t b0 = tid * 4u;
+    const uint32_t b1 = b0 + 1024u;
+    const bool active0 = b0 < args.hidden;
+    const bool active1 = b1 < args.hidden;
+    const size_t width = static_cast<size_t>(kHc) * args.hidden;
+
+    __shared__ float wave_sums[kHc][8];
+    __shared__ float s_inv[kHc];
+    __shared__ uint32_t s_rescale[kHc];
+
+    const shelf::bf16_t* raw_row =
+        static_cast<const shelf::bf16_t*>(args.raw) + static_cast<size_t>(row) * args.raw_stride;
+    const shelf::bf16_t* y_row =
+        static_cast<const shelf::bf16_t*>(args.y) + static_cast<size_t>(row) * args.y_stride;
+    const shelf::bf16_t* inj_row =
+        static_cast<const shelf::bf16_t*>(args.injection) +
+        static_cast<size_t>(row) * args.injection_stride;
+    shelf::bf16_t* apply_row =
+        static_cast<shelf::bf16_t*>(args.apply_output) +
+        static_cast<size_t>(row) * args.apply_output_stride;
+
+    float inj[kHc];
+    #pragma unroll
+    for (uint32_t h = 0u; h < kHc; ++h) inj[h] = bf16_load(inj_row + h);
+
+    float y0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float y1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (active0) {
+        const uint2 yp = *reinterpret_cast<const uint2*>(y_row + b0);
+        y0[0] = hc_bits_load(yp.x & 0xFFFFu);
+        y0[1] = hc_bits_load(yp.x >> 16u);
+        y0[2] = hc_bits_load(yp.y & 0xFFFFu);
+        y0[3] = hc_bits_load(yp.y >> 16u);
+    }
+    if (active1) {
+        const uint2 yp = *reinterpret_cast<const uint2*>(y_row + b1);
+        y1[0] = hc_bits_load(yp.x & 0xFFFFu);
+        y1[1] = hc_bits_load(yp.x >> 16u);
+        y1[2] = hc_bits_load(yp.y & 0xFFFFu);
+        y1[3] = hc_bits_load(yp.y >> 16u);
+    }
+
+    uint2 av0[kHc];
+    uint2 av1[kHc];
+    float sum0[kHc] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float sum1[kHc] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (uint32_t h = 0u; h < kHc; ++h) {
+        const size_t h_off = static_cast<size_t>(h) * args.hidden;
+        if (active0) {
+            const uint2 rv = *reinterpret_cast<const uint2*>(raw_row + h_off + b0);
+            const uint32_t c0 = hc_bits_store(hc_bits_load(rv.x & 0xFFFFu) + inj[h] * y0[0]);
+            const uint32_t c1 = hc_bits_store(hc_bits_load(rv.x >> 16u) + inj[h] * y0[1]);
+            const uint32_t c2 = hc_bits_store(hc_bits_load(rv.y & 0xFFFFu) + inj[h] * y0[2]);
+            const uint32_t c3 = hc_bits_store(hc_bits_load(rv.y >> 16u) + inj[h] * y0[3]);
+            av0[h] = make_uint2(c0 | (c1 << 16u), c2 | (c3 << 16u));
+            *reinterpret_cast<uint2*>(apply_row + h_off + b0) = av0[h];
+            const float f0 = hc_bits_load(c0);
+            const float f1 = hc_bits_load(c1);
+            const float f2 = hc_bits_load(c2);
+            const float f3 = hc_bits_load(c3);
+            sum0[h] = __fmaf_rn(f0, f0, sum0[h]);
+            sum1[h] = __fmaf_rn(f1, f1, sum1[h]);
+            sum0[h] = __fmaf_rn(f2, f2, sum0[h]);
+            sum1[h] = __fmaf_rn(f3, f3, sum1[h]);
+        }
+        if (active1) {
+            const uint2 rv = *reinterpret_cast<const uint2*>(raw_row + h_off + b1);
+            const uint32_t c0 = hc_bits_store(hc_bits_load(rv.x & 0xFFFFu) + inj[h] * y1[0]);
+            const uint32_t c1 = hc_bits_store(hc_bits_load(rv.x >> 16u) + inj[h] * y1[1]);
+            const uint32_t c2 = hc_bits_store(hc_bits_load(rv.y & 0xFFFFu) + inj[h] * y1[2]);
+            const uint32_t c3 = hc_bits_store(hc_bits_load(rv.y >> 16u) + inj[h] * y1[3]);
+            av1[h] = make_uint2(c0 | (c1 << 16u), c2 | (c3 << 16u));
+            *reinterpret_cast<uint2*>(apply_row + h_off + b1) = av1[h];
+            const float f0 = hc_bits_load(c0);
+            const float f1 = hc_bits_load(c1);
+            const float f2 = hc_bits_load(c2);
+            const float f3 = hc_bits_load(c3);
+            sum0[h] = __fmaf_rn(f0, f0, sum0[h]);
+            sum1[h] = __fmaf_rn(f1, f1, sum1[h]);
+            sum0[h] = __fmaf_rn(f2, f2, sum0[h]);
+            sum1[h] = __fmaf_rn(f3, f3, sum1[h]);
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t h = 0u; h < kHc; ++h) {
+        const float wsum = detail::rms_wave_reduce_sum(sum0[h] + sum1[h]);
+        if (lane == 0u) wave_sums[h][wave] = wsum;
+    }
+    detail::lds_barrier();
+    if (wave == 0u) {
+        #pragma unroll
+        for (uint32_t h = 0u; h < kHc; ++h) {
+            float total = lane < 8u ? wave_sums[h][lane] : 0.0f;
+            total = detail::rms_wave_reduce_sum(total);
+            if (lane == 0u) {
+                s_rescale[h] = detail::rms_needs_scaling(total, args.hidden, args.eps) ? 1u : 0u;
+                s_inv[h] = rsqrtf(total / static_cast<float>(args.hidden) + args.eps);
+            }
+        }
+    }
+    detail::lds_barrier();
+
+    const uint32_t any_rescale = s_rescale[0] | s_rescale[1] | s_rescale[2] | s_rescale[3];
+    if (__builtin_expect(any_rescale != 0u, 0)) {
+        for (uint32_t h = 0u; h < kHc; ++h) {
+            if (s_rescale[h] == 0u) continue;
+            float lmax = 0.0f;
+            if (active0) {
+                lmax = fmaxf(lmax, fabsf(hc_bits_load(av0[h].x & 0xFFFFu)));
+                lmax = fmaxf(lmax, fabsf(hc_bits_load(av0[h].x >> 16u)));
+                lmax = fmaxf(lmax, fabsf(hc_bits_load(av0[h].y & 0xFFFFu)));
+                lmax = fmaxf(lmax, fabsf(hc_bits_load(av0[h].y >> 16u)));
+            }
+            if (active1) {
+                lmax = fmaxf(lmax, fabsf(hc_bits_load(av1[h].x & 0xFFFFu)));
+                lmax = fmaxf(lmax, fabsf(hc_bits_load(av1[h].x >> 16u)));
+                lmax = fmaxf(lmax, fabsf(hc_bits_load(av1[h].y & 0xFFFFu)));
+                lmax = fmaxf(lmax, fabsf(hc_bits_load(av1[h].y >> 16u)));
+            }
+            const float max_abs =
+                detail::rms_scale(detail::rms_block_reduce_max(lmax, wave_sums[0]), args.eps);
+            if (isfinite(max_abs) && max_abs > 0.0f) {
+                float ss0 = 0.0f;
+                float ss1 = 0.0f;
+                if (active0) {
+                    const float x0 = hc_bits_load(av0[h].x & 0xFFFFu) / max_abs;
+                    const float x1 = hc_bits_load(av0[h].x >> 16u) / max_abs;
+                    const float x2 = hc_bits_load(av0[h].y & 0xFFFFu) / max_abs;
+                    const float x3 = hc_bits_load(av0[h].y >> 16u) / max_abs;
+                    ss0 = __fmaf_rn(x0, x0, ss0);
+                    ss1 = __fmaf_rn(x1, x1, ss1);
+                    ss0 = __fmaf_rn(x2, x2, ss0);
+                    ss1 = __fmaf_rn(x3, x3, ss1);
+                }
+                if (active1) {
+                    const float x0 = hc_bits_load(av1[h].x & 0xFFFFu) / max_abs;
+                    const float x1 = hc_bits_load(av1[h].x >> 16u) / max_abs;
+                    const float x2 = hc_bits_load(av1[h].y & 0xFFFFu) / max_abs;
+                    const float x3 = hc_bits_load(av1[h].y >> 16u) / max_abs;
+                    ss0 = __fmaf_rn(x0, x0, ss0);
+                    ss1 = __fmaf_rn(x1, x1, ss1);
+                    ss0 = __fmaf_rn(x2, x2, ss0);
+                    ss1 = __fmaf_rn(x3, x3, ss1);
+                }
+                const float stotal = detail::rms_block_reduce_sum(ss0 + ss1, wave_sums[0]);
+                if (tid == 0u) {
+                    const float seps = (args.eps / max_abs) / max_abs;
+                    s_inv[h] = rsqrtf(stotal / static_cast<float>(args.hidden) + seps) / max_abs;
+                }
+            }
+            detail::lds_barrier();
+        }
+    }
+
+    float inj_acc[kHc] = {0.0f, 0.0f, 0.0f, 0.0f};
+    shelf::bf16_t* norm_row =
+        static_cast<shelf::bf16_t*>(args.norm_output) +
+        static_cast<size_t>(row) * args.norm_output_stride;
+    const shelf::bf16_t* weight_base = static_cast<const shelf::bf16_t*>(args.weight);
+    uint8_t* qcode_row = nullptr;
+    float* qscale_row = nullptr;
+    if constexpr (kQuantInt8G32) {
+        qcode_row = static_cast<uint8_t*>(args.quant_codes) +
+                    static_cast<size_t>(row) * args.quant_codes_stride;
+        qscale_row = args.quant_scales + static_cast<size_t>(row) * args.quant_scales_stride;
+    }
+    const shelf::bf16_t* inj_weight_base =
+        static_cast<const shelf::bf16_t*>(args.inject_weight);
+
+    auto emit_chunk = [&](uint32_t h, uint2 av, uint32_t base) __attribute__((always_inline)) {
+        const size_t col = static_cast<size_t>(h) * args.hidden + base;
+        const uint2 wv = *reinterpret_cast<const uint2*>(weight_base + col);
+        const float inv = s_inv[h];
+        const uint32_t n0 = hc_bits_store(
+            (hc_bits_load(av.x & 0xFFFFu) * inv) * (1.0f + hc_bits_load(wv.x & 0xFFFFu)));
+        const uint32_t n1 = hc_bits_store(
+            (hc_bits_load(av.x >> 16u) * inv) * (1.0f + hc_bits_load(wv.x >> 16u)));
+        const uint32_t n2 = hc_bits_store(
+            (hc_bits_load(av.y & 0xFFFFu) * inv) * (1.0f + hc_bits_load(wv.y & 0xFFFFu)));
+        const uint32_t n3 = hc_bits_store(
+            (hc_bits_load(av.y >> 16u) * inv) * (1.0f + hc_bits_load(wv.y >> 16u)));
+        *reinterpret_cast<uint2*>(norm_row + col) =
+            make_uint2(n0 | (n1 << 16u), n2 | (n3 << 16u));
+        if constexpr (kQuantInt8G32 || kWithInject) {
+            const float q0 = hc_bits_load(n0);
+            const float q1 = hc_bits_load(n1);
+            const float q2 = hc_bits_load(n2);
+            const float q3 = hc_bits_load(n3);
+            if constexpr (kQuantInt8G32) {
+                float amax = fmaxf(fmaxf(fabsf(q0), fabsf(q1)), fmaxf(fabsf(q2), fabsf(q3)));
+                amax = fmaxf(amax, __shfl_xor(amax, 1u, 8u));
+                amax = fmaxf(amax, __shfl_xor(amax, 2u, 8u));
+                amax = fmaxf(amax, __shfl_xor(amax, 4u, 8u));
+                const bool nz = (amax > 0.0f && isfinite(amax));
+                const float scale = nz ? (amax * (1.0f / 127.0f)) : 1.0f;
+                const float inv_s = nz ? __fdividef(127.0f, amax) : 0.0f;
+                *reinterpret_cast<uint32_t*>(qcode_row + col) =
+                    hc_pack_i8x4(q0, q1, q2, q3, inv_s);
+                if ((tid & 7u) == 0u) qscale_row[col >> 5u] = scale;
+            }
+            if constexpr (kWithInject) {
+                #pragma unroll
+                for (uint32_t r = 0u; r < kHc; ++r) {
+                    const uint2 iw = *reinterpret_cast<const uint2*>(
+                        inj_weight_base + static_cast<size_t>(r) * width + col);
+                    inj_acc[r] = __fmaf_rn(__uint_as_float((iw.x & 0xFFFFu) << 16u), q0, inj_acc[r]);
+                    inj_acc[r] = __fmaf_rn(__uint_as_float(iw.x & 0xFFFF0000u), q1, inj_acc[r]);
+                    inj_acc[r] = __fmaf_rn(__uint_as_float((iw.y & 0xFFFFu) << 16u), q2, inj_acc[r]);
+                    inj_acc[r] = __fmaf_rn(__uint_as_float(iw.y & 0xFFFF0000u), q3, inj_acc[r]);
+                }
+            }
+        }
+    };
+
+    #pragma unroll
+    for (uint32_t h = 0u; h < kHc; ++h) {
+        if (active0) emit_chunk(h, av0[h], b0);
+        if (active1) emit_chunk(h, av1[h], b1);
+    }
+
+    if constexpr (kWithInject) {
+        #pragma unroll
+        for (uint32_t r = 0u; r < kHc; ++r) {
+            const float wsum = detail::rms_wave_reduce_sum(inj_acc[r]);
+            if (lane == 0u) wave_sums[r][wave] = wsum;
+        }
+        detail::lds_barrier();
+        if (wave == 0u) {
+            shelf::bf16_t* inj_out =
+                static_cast<shelf::bf16_t*>(args.inject_output) +
+                static_cast<size_t>(row) * args.inject_output_stride;
+            #pragma unroll
+            for (uint32_t r = 0u; r < kHc; ++r) {
+                float total = lane < 8u ? wave_sums[r][lane] : 0.0f;
+                total = detail::rms_wave_reduce_sum(total);
+                if (lane == 0u) inj_out[r] = bf16_store(total);
+            }
+        }
+    }
+}
+
 template <uint32_t kBlockThreads>
 __global__ __launch_bounds__(kBlockThreads) void rmsnorm_oneplus_quant_int8_g32_kernel(
     RmsNormQuantInt8G32Args args) {
@@ -2353,6 +2606,7 @@ hipError_t launch_hyper_apply_rmsnorm(const HyperApplyRmsNormArgs& args, hipStre
         return hipErrorInvalidValue;
     }
     const bool want_quant = (args.quant_codes != nullptr || args.quant_scales != nullptr);
+    const bool want_inject = (args.inject_weight != nullptr || args.inject_output != nullptr);
     if (want_quant) {
         if (args.quant_codes == nullptr || args.quant_scales == nullptr) {
             return hipErrorInvalidValue;
@@ -2366,6 +2620,38 @@ hipError_t launch_hyper_apply_rmsnorm(const HyperApplyRmsNormArgs& args, hipStre
             return hipErrorInvalidValue;
         }
     }
+    if (want_inject) {
+        if (args.inject_weight == nullptr || args.inject_output == nullptr ||
+            args.inject_output_stride < args.hc) {
+            return hipErrorInvalidValue;
+        }
+    }
+    const bool hc4_single_ok =
+        args.hc == 4u && args.hidden > 512u && args.hidden <= 2048u && (args.hidden & 3u) == 0u &&
+        (args.raw_stride & 3u) == 0u && (args.y_stride & 3u) == 0u &&
+        (args.apply_output_stride & 3u) == 0u && (args.norm_output_stride & 3u) == 0u &&
+        (reinterpret_cast<uintptr_t>(args.raw) & 7u) == 0u &&
+        (reinterpret_cast<uintptr_t>(args.y) & 7u) == 0u &&
+        (reinterpret_cast<uintptr_t>(args.weight) & 7u) == 0u &&
+        (reinterpret_cast<uintptr_t>(args.apply_output) & 7u) == 0u &&
+        (reinterpret_cast<uintptr_t>(args.norm_output) & 7u) == 0u &&
+        (!want_quant ||
+         ((args.hidden & 31u) == 0u && (reinterpret_cast<uintptr_t>(args.quant_codes) & 3u) == 0u &&
+          (args.quant_codes_stride & 3u) == 0u)) &&
+        (!want_inject || (reinterpret_cast<uintptr_t>(args.inject_weight) & 7u) == 0u);
+    if (hc4_single_ok && (want_inject || args.rows > 16u)) {
+        if (want_quant && want_inject) {
+            hyper_apply_rmsnorm_hc4_single_kernel<true, true><<<args.rows, 256u, 0, stream>>>(args);
+        } else if (want_quant) {
+            hyper_apply_rmsnorm_hc4_single_kernel<true, false><<<args.rows, 256u, 0, stream>>>(args);
+        } else if (want_inject) {
+            hyper_apply_rmsnorm_hc4_single_kernel<false, true><<<args.rows, 256u, 0, stream>>>(args);
+        } else {
+            hyper_apply_rmsnorm_hc4_single_kernel<false, false><<<args.rows, 256u, 0, stream>>>(args);
+        }
+        return hipGetLastError();
+    }
+    if (want_inject) return hipErrorNotSupported;
     const uint64_t grid64 = static_cast<uint64_t>(args.rows) * args.hc;
     if (grid64 > UINT32_MAX) return hipErrorInvalidValue;
     const uint32_t grid = static_cast<uint32_t>(grid64);
