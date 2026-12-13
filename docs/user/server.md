@@ -918,6 +918,8 @@ suite の詳細は [../developer/testing.md](../developer/testing.md) を参照�
 
 ## 構造化出力
 
+DFlash2 でトークンごとの許可マスクを使う構造化出力は単一 GPU で利用する。TP 実行ではマスク付き要求が拒否される。
+
 Chat Completions は `response_format` の `json_object` と `json_schema` を受理する。
 Responses は `text.format` の `text`、`json_object`、`json_schema` を受理し、
 `json_object` と `json_schema` を同じ制約経路で処理する。

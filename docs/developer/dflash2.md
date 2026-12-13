@@ -1282,7 +1282,9 @@ step の先頭で何も draft せず `finished=true`（出力 0 個）を返す�
 
 ### 構造化出力との併用
 
-DFlash2 有効時の構造化出力付き request は通常 decode へ退避せず、draft と verify の
+トークンの許可マスクは単一 GPU 専用である。`TpCoordinator::on_execute` はマスク付き要求を実行前に `unsupported` で拒否する。木検証は PLE 状態を持つターゲットでは利用できない。
+
+単一 GPU の DFlash2 有効時は、構造化出力付き要求で draft と verify の
 間で server と行別 bitmask を 1 往復交換する 2 phase round で動作する（MTP は引き続き
 通常 decode へフォールバックする）。
 

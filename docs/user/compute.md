@@ -327,7 +327,7 @@ dense checkpoint を TP=2 で動かす場合:
 
 DFlash2 のニューラル提案数は block size 8 で最大 7 個、block size 16 で最大 15 個。ターゲット側にも上限があり、`qwen4_exp` の実行経路を使うチェックポイント（Qwen4-35B-A3B の EXL3-INT8 形式を含む）では 6 個となる。起動時の `drafts capped` と `DFLASH2_DRAFTS` で実効値を確認できる。単一 GPU の線形検証ではコピーで補った候補を含めて最大 16 行を使える。
 PLE 状態を持つ Qwen4-35B-A3B のターゲットではチェーン検証を使用する。DFlash2 の木検証を指定すると起動時にエラーになる。
-単発 CLI と 1 セッションの stdio では、`--dflash2-prefill-rows 16` で drafter の prefill 幅を 16 行にできる。
+block size が 16 のモデルでは、単発 CLI と 1 セッションの stdio で `--dflash2-prefill-rows 16` を指定すると、事前充填用に追加の 256 行枠を確保せずに済む。
 
 `--dflash2-adaptive` を指定すると、単発 CLI と stdio は TP=2 でも要求ごとに draft 数 `K` を調整する。
 初期値は `min(5, --dflash2-drafts の解決値)`。受理率が高い状態が続くと設定した draft 数まで、
