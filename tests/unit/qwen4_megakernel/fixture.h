@@ -111,6 +111,7 @@ void run_verify_parity_suite(const char* tag,
                              bool hybrid_hc = false,
                              uint32_t prefill_len = 4u,
                              const std::vector<uint32_t>& tap_layers = {});
+void test_verify_qsa_batch_size_invariance(hipStream_t stream);
 void test_int8_w32_embed_tokens_megakernel(hipStream_t stream);
 void apply_hybrid_hc_bf16_int8_w32_weights(
     shelf::gpu::GpuArena& arena,

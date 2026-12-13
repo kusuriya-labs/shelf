@@ -2091,9 +2091,9 @@ void qwen4_35b_verify_megakernel_kernel(
                             (args.far_lru.num_sets != 0u) &&
                             (args.k_rotg4_host_pool != nullptr);
                         if (run_count == m_p || !has_far_lru) {
-                            for (uint32_t m0 = 0u; m0 < m_p; m0 += kQwen4_35bVerifyTileM) {
-                                const uint32_t batch_n = (m_p - m0) > kQwen4_35bVerifyTileM
-                                    ? kQwen4_35bVerifyTileM : (m_p - m0);
+                            for (uint32_t m0 = 0u; m0 < m_p; m0 += kQwen4_35bVerifyQsaTileM) {
+                                const uint32_t batch_n = (m_p - m0) > kQwen4_35bVerifyQsaTileM
+                                    ? kQwen4_35bVerifyQsaTileM : (m_p - m0);
                                 uint64_t active_lo = 0ull;
                                 uint64_t active_hi = 0ull;
                                 for (uint32_t b = 0u; b < batch_n; ++b) {
@@ -2124,7 +2124,7 @@ void qwen4_35b_verify_megakernel_kernel(
                                         if (batch_n < 8u) active_lo |= mv << (batch_n * 8u);
                                         else active_hi |= mv << ((batch_n - 8u) * 8u);
                                         ++batch_n;
-                                        if (batch_n == kQwen4_35bVerifyTileM) {
+                                        if (batch_n == kQwen4_35bVerifyQsaTileM) {
                                             run_qsa_core_batch<kKvDType, kTpSize>(
                                                 args, ld, s, s.base_epoch, scalar_live_u32(cta),
                                                 vector_live_u32(p_tid), batch_n, active_lo, active_hi);

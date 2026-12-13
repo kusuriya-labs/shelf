@@ -158,6 +158,7 @@ static_assert(kQwen4_35bScratchOffYprime + kQwen4_35bGrid * 128u * sizeof(float)
               kQwen4_35bScratchOffQCodes);
 
 inline constexpr uint32_t kQwen4_35bVerifyTileM = 16u;
+inline constexpr uint32_t kQwen4_35bVerifyQsaTileM = 8u;
 inline constexpr uint32_t kQwen4_35bVerifyMaxM = 64u;
 inline constexpr uint32_t kQwen4_35bVerifyInjectScaleOff = kQwen4_35bVerifyMaxM * 64u;
 
@@ -262,10 +263,15 @@ inline constexpr size_t kQwen4_35bVerifyOffMoeRoutedOut =
 
 inline constexpr size_t kQwen4_35bVerifyOffAttnPartials =
     kQwen4_35bVerifyOffUnion + static_cast<size_t>(kQwen4_35bVerifyMaxM) * kQwen4_35bVerifyPleTokStride;
+inline constexpr size_t kQwen4_35bVerifyAttnPartialSlots =
+    static_cast<size_t>(kQwen4_35bVerifyQsaTileM) * kQwen4_35bGrid;
 inline constexpr size_t kQwen4_35bVerifyTotalFixedScratchBytes =
     kQwen4_35bVerifyOffAttnPartials +
-    static_cast<size_t>(kQwen4_35bGrid) * 8u * 258u * sizeof(float);
+    kQwen4_35bVerifyAttnPartialSlots * 8u * 258u * sizeof(float);
 
+static_assert(kQwen4_35bVerifyQsaTileM <= kQwen4_35bVerifyTileM);
+static_assert(kQwen4_35bVerifyAttnPartialSlots >=
+              static_cast<size_t>(kQwen4_35bVerifyQsaTileM) * 2u * kQwen4_35bAttnSplits);
 static_assert(kQwen4_35bVerifyOffUnion % 256u == 0u);
 static_assert(kQwen4_35bVerifyOffAttnPartials % 256u == 0u);
 static_assert(kQwen4_35bVerifyOffUnion - kQwen4_35bVerifyOffQScales >=

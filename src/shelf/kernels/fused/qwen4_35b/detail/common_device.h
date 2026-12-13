@@ -5304,14 +5304,16 @@ __device__ __forceinline__ void run_qsa_core_batch(
 
     constexpr bool is_tp2_attn = (kTpSize == 2u);
     constexpr uint32_t kv_heads_attn = is_tp2_attn ? 1u : 2u;
+    constexpr uint32_t kFixedSplits = is_tp2_attn ? 128u : kQwen4_35bAttnSplits;
     const uint32_t head_groups = batch_n * kv_heads_attn;
-    const uint32_t splits = kGrid / head_groups;
-    const uint32_t primary_ctas = head_groups * splits;
+    const uint32_t phys_splits = kGrid / head_groups;
+    const uint32_t primary_ctas = head_groups * phys_splits;
     const bool helper = cta >= primary_ctas;
-    const uint32_t q_sp = helper ? cta - primary_ctas : cta / splits;
-    const uint32_t split = helper ? splits - 1u : cta - q_sp * splits;
-    const uint32_t partial_cta = q_sp * splits + split;
-    const bool shared_split = q_sp < kGrid - primary_ctas && split + 1u == splits;
+    const uint32_t q_sp = helper ? cta - primary_ctas : cta / phys_splits;
+    const uint32_t split = helper ? phys_splits - 1u : cta - q_sp * phys_splits;
+    const bool shared_split = q_sp < kGrid - primary_ctas && split + 1u == phys_splits;
+    const uint32_t vs_begin = (split * kFixedSplits) / phys_splits;
+    const uint32_t vs_end = ((split + 1u) * kFixedSplits) / phys_splits;
     const float attn_scale = 1.0f / sqrtf(256.0f);
     if (!shared_split || tid < 128u) {
         const uint32_t b = is_tp2_attn ? q_sp : (q_sp >> 1u);
@@ -5331,8 +5333,6 @@ __device__ __forceinline__ void run_qsa_core_batch(
         }
         if (sel_cnt > kQwen4_35bIdxTopK + 1u) sel_cnt = kQwen4_35bIdxTopK + 1u;
         const uint32_t visible_tok = pos + 1u;
-        const uint32_t sb_begin = (split * sel_cnt) / splits;
-        const uint32_t sb_end = ((split + 1u) * sel_cnt) / splits;
 
         const uint32_t warp = (tid >> 5u) + (helper ? 4u : 0u);
         const uint32_t lane = tid & 31u;
@@ -5344,17 +5344,27 @@ __device__ __forceinline__ void run_qsa_core_batch(
 #pragma unroll
             for (uint32_t d = 0u; d < 8u; ++d) q_reg[d] = bf16_ptr(q_ptr + d) * attn_scale;
 
-            float o_reg[8]{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-            float m_run = -1e30f;
-            float l_run = 0.0f;
+            const bool slot_valid = (slot < args.table.max_sequences);
+            const uint32_t pt = args.kv_bf16.page_tokens;
+            const bool pt_pow2 = (pt > 0u) && ((pt & (pt - 1u)) == 0u);
+            const uint32_t pt_shift = pt_pow2 ? (__ffs(pt) - 1u) : 0u;
+            const uint32_t pt_mask = pt - 1u;
+            const uint32_t* bt = slot_valid
+                ? (args.table.block_tables + static_cast<size_t>(slot) * args.table.block_table_stride)
+                : nullptr;
 
-            if (slot < args.table.max_sequences) {
-                const uint32_t pt = args.kv_bf16.page_tokens;
-                const bool pt_pow2 = (pt > 0u) && ((pt & (pt - 1u)) == 0u);
-                const uint32_t pt_shift = pt_pow2 ? (__ffs(pt) - 1u) : 0u;
-                const uint32_t pt_mask = pt - 1u;
-                const uint32_t* bt = args.table.block_tables +
-                    static_cast<size_t>(slot) * args.table.block_table_stride;
+            for (uint32_t vs = vs_begin; vs < vs_end; ++vs) {
+                const uint32_t sb_begin = (vs * sel_cnt) / kFixedSplits;
+                const uint32_t sb_end = ((vs + 1u) * sel_cnt) / kFixedSplits;
+                float* dst = attn_partials +
+                    (static_cast<size_t>(q_sp * kFixedSplits + vs) * 8u + warp) * kRotG4PartialFloats;
+                if (!slot_valid || sb_begin >= sb_end) {
+                    if (lane == 0u) { dst[0] = -1e30f; dst[1] = 0.0f; }
+                    continue;
+                }
+                float o_reg[8]{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                float m_run = -1e30f;
+                float l_run = 0.0f;
                 for (uint32_t sb = sb_begin; sb < sb_end; ++sb) {
                     const uint32_t blk = all_vis
                         ? ((sb < visible_blocks) ? sb : complete)
@@ -5395,16 +5405,16 @@ __device__ __forceinline__ void run_qsa_core_batch(
                         for (uint32_t d = 0u; d < 8u; ++d) o_reg[d] = o_reg[d] * alpha + p * bf16_short(vp[d]);
                     }
                 }
-            }
-
-            float* dst = attn_partials +
-                (static_cast<size_t>(partial_cta) * 8u + warp) * kRotG4PartialFloats;
-            if (lane == 0u) { dst[0] = m_run; dst[1] = l_run; }
+                if (lane == 0u) { dst[0] = m_run; dst[1] = l_run; }
+                if (l_run > 0.0f) {
 #pragma unroll
-            for (uint32_t d = 0u; d < 8u; ++d) dst[2u + lane * 8u + d] = o_reg[d];
+                    for (uint32_t d = 0u; d < 8u; ++d) dst[2u + lane * 8u + d] = o_reg[d];
+                }
+            }
         } else {
+            const bool slot_valid = (slot < args.table.max_sequences);
             float q_reg[8];
-            if (slot < args.table.max_sequences) {
+            if (slot_valid) {
                 const bf16_t* qp = q_rot + static_cast<size_t>(qh) * 256u + lane * 8u;
 #pragma unroll
                 for (uint32_t j = 0u; j < 8u; ++j)
@@ -5414,34 +5424,42 @@ __device__ __forceinline__ void run_qsa_core_batch(
                 for (uint32_t j = 0u; j < 8u; ++j) q_reg[j] *= attn_scale;
             }
 
-            float o_acc[8]{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-            float m_run = -1e30f;
-            float l_run = 0.0f;
+            const uint32_t pt = args.rotg4_page_tokens;
+            const bool pt_pow2 = (pt > 0u) && ((pt & (pt - 1u)) == 0u);
+            const uint32_t pt_shift = pt_pow2 ? (__ffs(pt) - 1u) : 0u;
+            const uint32_t pt_mask = pt - 1u;
+            const uint32_t* bt = slot_valid
+                ? (args.table.block_tables + static_cast<size_t>(slot) * args.table.block_table_stride)
+                : nullptr;
+            const uint32_t g = lane >> 2u;
+            const float g4_lut = rot::kG4F32[lane & 15u];
+            const uint32_t k_slot_bytes = (args.rotg4_format.k_bits == 5u) ? 168u : 136u;
+            const uint64_t sink_elems_tok = static_cast<uint64_t>(args.rotg4_kv_heads) * 256u;
+            const uint64_t sink_elems_slot =
+                static_cast<uint64_t>(args.rotg4_sink_slot_tokens) * sink_elems_tok;
+            const bool has_sink_pools =
+                (args.rotg4_format.sink_tokens > 0u) &&
+                (args.rotg4_page_sink_ids != nullptr) && (args.rotg4_sink_slots > 0u) &&
+                (args.k_rotg4_sink_pool != nullptr) && (args.v_rotg4_sink_pool != nullptr);
+            const bool has_far_lru =
+                (args.far_lru.num_sets != 0u) && (args.k_rotg4_host_pool != nullptr);
+            const uint64_t lru_layer_base = has_far_lru
+                ? static_cast<uint64_t>(ld.state_index) * args.far_lru.slots_per_layer
+                : 0ull;
+            const uint32_t lru_row_base = b * (kQwen4_35bIdxTopK + 1u);
 
-            if (slot < args.table.max_sequences) {
-                const uint32_t pt = args.rotg4_page_tokens;
-                const bool pt_pow2 = (pt > 0u) && ((pt & (pt - 1u)) == 0u);
-                const uint32_t pt_shift = pt_pow2 ? (__ffs(pt) - 1u) : 0u;
-                const uint32_t pt_mask = pt - 1u;
-                const uint32_t* bt = args.table.block_tables +
-                    static_cast<size_t>(slot) * args.table.block_table_stride;
-                const uint32_t g = lane >> 2u;
-                const float g4_lut = rot::kG4F32[lane & 15u];
-                const uint32_t k_slot_bytes = (args.rotg4_format.k_bits == 5u) ? 168u : 136u;
-                const uint64_t sink_elems_tok = static_cast<uint64_t>(args.rotg4_kv_heads) * 256u;
-                const uint64_t sink_elems_slot =
-                    static_cast<uint64_t>(args.rotg4_sink_slot_tokens) * sink_elems_tok;
-                const bool has_sink_pools =
-                    (args.rotg4_format.sink_tokens > 0u) &&
-                    (args.rotg4_page_sink_ids != nullptr) && (args.rotg4_sink_slots > 0u) &&
-                    (args.k_rotg4_sink_pool != nullptr) && (args.v_rotg4_sink_pool != nullptr);
-                const bool has_far_lru =
-                    (args.far_lru.num_sets != 0u) && (args.k_rotg4_host_pool != nullptr);
-                const uint64_t lru_layer_base = has_far_lru
-                    ? static_cast<uint64_t>(ld.state_index) * args.far_lru.slots_per_layer
-                    : 0ull;
-                const uint32_t lru_row_base = b * (kQwen4_35bIdxTopK + 1u);
-
+            for (uint32_t vs = vs_begin; vs < vs_end; ++vs) {
+                const uint32_t sb_begin = (vs * sel_cnt) / kFixedSplits;
+                const uint32_t sb_end = ((vs + 1u) * sel_cnt) / kFixedSplits;
+                float* dst = attn_partials +
+                    (static_cast<size_t>(q_sp * kFixedSplits + vs) * 8u + warp) * kRotG4PartialFloats;
+                if (!slot_valid || sb_begin >= sb_end) {
+                    if (lane == 0u) { dst[0] = -1e30f; dst[1] = 0.0f; }
+                    continue;
+                }
+                float o_acc[8]{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                float m_run = -1e30f;
+                float l_run = 0.0f;
                 for (uint32_t sb = sb_begin; sb < sb_end; ++sb) {
                     const uint32_t blk = all_vis
                         ? ((sb < visible_blocks) ? sb : complete)
@@ -5514,22 +5532,21 @@ __device__ __forceinline__ void run_qsa_core_batch(
                             const bool use_sink = block_may_sink && (sid < args.rotg4_sink_slots);
                             const uint8_t* const ks =
                                 (is_host ? args.k_rotg4_host_pool : args.k_rotg4_pool) + gvec * k_slot_bytes;
-                            const uint8_t* const vs =
+                            const uint8_t* const vs_ptr =
                                 (is_host ? args.v_rotg4_host_pool : args.v_rotg4_pool) + gvec * 136u;
                             rotg4_attn_step(
                                 args, ld.state_index, kv_head, lane, g, k_slot_bytes,
                                 sink_elems_tok, sink_elems_slot, tok_in_pg, sid, use_sink,
-                                ks, vs, g4_lut, q_reg, m_run, l_run, o_acc);
+                                ks, vs_ptr, g4_lut, q_reg, m_run, l_run, o_acc);
                         }
                     }
                 }
-            }
-
-            float* dst = attn_partials +
-                (static_cast<size_t>(partial_cta) * 8u + warp) * kRotG4PartialFloats;
-            if (lane == 0u) { dst[0] = m_run; dst[1] = l_run; }
+                if (lane == 0u) { dst[0] = m_run; dst[1] = l_run; }
+                if (l_run > 0.0f) {
 #pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) dst[2u + lane * 8u + j] = o_acc[j];
+                    for (uint32_t j = 0u; j < 8u; ++j) dst[2u + lane * 8u + j] = o_acc[j];
+                }
+            }
         }
     }
     grid_barrier(args.ctrl, next_epoch, tid);
@@ -5547,9 +5564,9 @@ __device__ __forceinline__ void run_qsa_core_batch(
             const uint32_t kv_head = reduce_qh >> 3u;
             const uint32_t warp_qh = reduce_qh & 7u;
             const uint32_t m = unpack_qsa_active_m(active_lo, active_hi, b);
-            const uint32_t first_cta = (b * kv_heads_attn + kv_head) * splits;
+            const uint32_t first_part = (b * kv_heads_attn + kv_head) * kFixedSplits;
             float gm = -1e30f, gl = 0.0f, go = 0.0f;
-            for (uint32_t part = first_cta; part < first_cta + splits; ++part) {
+            for (uint32_t part = first_part; part < first_part + kFixedSplits; ++part) {
                 const float* p = attn_partials +
                     (static_cast<size_t>(part) * 8u + warp_qh) * kRotG4PartialFloats;
                 const float ms = p[0], ls = p[1];

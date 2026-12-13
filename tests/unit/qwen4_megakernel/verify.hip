@@ -405,4 +405,253 @@ void run_verify_parity_suite(const char* tag,
     }
 }
 
+void test_verify_qsa_batch_size_invariance(hipStream_t stream) {
+    constexpr uint32_t kVocab = 4096u;
+    constexpr uint32_t kMaxSeq = 128u;
+    constexpr uint32_t kPageTokens = 16u;
+    constexpr uint32_t kPages = 32u;
+    constexpr uint32_t kPrefillLen = 65u;
+    const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
+
+    auto arena_res = shelf::gpu::GpuArena::create(0, 3072ull * 1024ull * 1024ull);
+    check(arena_res.ok(), "batch_inv GpuArena::create");
+    if (!arena_res.ok()) return;
+    shelf::gpu::GpuArena arena = arena_res.release();
+
+    q4::Qwen4ExpRankWeights weights;
+    std::mt19937 rng(424242u);
+    build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
+
+    const std::vector<uint32_t> tap_layers = {19u, 23u, 27u, 31u, 35u};
+    shelf::qwen4::Qwen4LowerOptions lopts;
+    lopts.max_context_tokens = kMaxSeq;
+    lopts.hidden_taps = tap_layers;
+    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
+    check(lowered.ok(), "batch_inv lower_qwen4_to_primitives");
+    if (!lowered.ok()) return;
+
+    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const std::vector<int32_t> common_tokens = {210, 223, 236, 249, 262, 275, 288, 301, 314};
+
+    setenv("SHELF_QWEN4_35B_MEGAKERNEL", "1", 1);
+    setenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL", "1", 1);
+    auto slots = st::SequenceSlotPool::create(arena, 4u, kPages);
+    auto gdn = st::GdnStatePool::create(arena, 4u, gdn_layout);
+    auto kv = st::PagedKVPool::create(arena, kPages, kPageTokens, 10u, 2u, 256u,
+                                      shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u});
+    check(slots.ok() && gdn.ok() && kv.ok(), "batch_inv state pools");
+    if (!slots.ok() || !gdn.ok() || !kv.ok()) return;
+
+    q35::ExecutorModelInput input;
+    input.model.geometry.hidden_size = cfg.hidden_size;
+    input.model.geometry.vocab_size = cfg.vocab_size;
+    input.model.geometry.num_layers = static_cast<uint32_t>(cfg.num_hidden_layers);
+    input.model.embed_tokens = &weights.embed_tokens;
+    input.lowered = lowered.value();
+    input.uses_qsa_state = true;
+    input.qsa_layers = 10u;
+    input.qsa_head_dim = 128u;
+    input.qsa_max_blocks = (kMaxSeq + 3u) / 4u;
+    input.qsa_compress_ratio = 4u;
+    input.uses_ple_conv_state = true;
+    input.ple_conv_layers = 1u;
+    input.ple_conv_channels = 4u * 2048u;
+
+    q35::ExecutorConfig ec;
+    apply_qwen4_config(ec, cfg, weights);
+    ec.max_batch_rows = 32u;
+    ec.max_scheduled_requests = 4u;
+    ec.max_scheduled_output_rows = 32u;
+    ec.max_context_tokens = kMaxSeq;
+    ec.external_hidden_input = true;
+    ec.external_hidden_width = 2048u;
+    ec.target_hidden_tap_count = static_cast<uint32_t>(tap_layers.size());
+    for (size_t t = 0u; t < tap_layers.size(); ++t) ec.target_hidden_taps[t] = tap_layers[t];
+
+    auto ex_res = q35::create_executor(std::move(input), slots.value(), gdn.value(), kv.value(), arena, ec);
+    check(ex_res.ok(), "batch_inv create_executor");
+    if (!ex_res.ok()) return;
+    q35::Executor ex = ex_res.release();
+    ex.external_input_preparer = [&](const rt::ScheduledBatch& b, std::vector<shelf::bf16_t>& ext) {
+        ext.resize(static_cast<size_t>(b.num_tokens) * 2048u);
+        for (uint32_t r = 0u; r < b.num_tokens; ++r) {
+            const int32_t tok = b.token_ids[r];
+            for (uint32_t c = 0u; c < 2048u; ++c) {
+                const float v = 0.01f * std::sin(0.013f * float((tok * 17 + c) % 251));
+                ext[static_cast<size_t>(r) * 2048u + c] = shelf::bf16_t{shelf::f32_to_bf16_rne(v)};
+            }
+        }
+        return shelf::Status::make_ok();
+    };
+
+    auto run_single_m = [&](uint32_t m_rows, std::vector<float>& logits_out) {
+        auto seq = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
+        check(seq.ok(), "batch_inv single seq");
+        if (!seq.ok()) return;
+        std::vector<rt::ScheduledRequest> reqs;
+        for (uint32_t off = 0u; off < kPrefillLen; off += 16u) {
+            const uint32_t chunk = std::min(16u, kPrefillLen - off);
+            std::vector<int32_t> chunk_toks;
+            for (uint32_t i = 0u; i < chunk; ++i) chunk_toks.push_back(static_cast<int32_t>(11u + (off + i) * 19u));
+            check(q35::execute_batch(ex, make_batch(seq.value(), reqs, chunk_toks), stream).ok(), "batch_inv prefill");
+        }
+        check(hipStreamSynchronize(stream) == hipSuccess, "batch_inv prefill sync");
+
+        std::vector<int32_t> vtoks(common_tokens.begin(), common_tokens.begin() + m_rows);
+        rt::ScheduledRequest vreq{};
+        vreq.sequence = &seq.value();
+        vreq.handle = seq.value().request_handle();
+        vreq.execution_class = rt::ExecutionClass::SPEC_VERIFY;
+        vreq.token_begin = 0u;
+        vreq.num_tokens = m_rows;
+        vreq.prefix_tokens = seq.value().position;
+        vreq.compute_logits = true;
+        vreq.sample = true;
+        vreq.sampling.temperature = 0.0f;
+        vreq.num_output_rows = m_rows;
+        reqs.assign(1u, vreq);
+
+        rt::ScheduledBatch vbatch{};
+        vbatch.token_ids = vtoks.data();
+        vbatch.token_ids_location = rt::TokenIdsLocation::Host;
+        vbatch.requests = reqs;
+        vbatch.num_tokens = m_rows;
+        vbatch.num_requests = 1u;
+        vbatch.num_verify_requests = 1u;
+        vbatch.speculative_verify = true;
+
+        auto vr = q35::execute_batch(ex, vbatch, stream);
+        check(vr.ok(), "batch_inv verify");
+        check(hipStreamSynchronize(stream) == hipSuccess, "batch_inv verify sync");
+        if (vr.ok()) {
+            logits_out.resize(static_cast<size_t>(m_rows) * kVocab);
+            check(hipMemcpy(logits_out.data(), vr.value().logits.data(),
+                            logits_out.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+                  "batch_inv copy logits");
+        }
+        (void)st::release_paged_sequence_state(seq.value(), stream);
+    };
+
+    auto run_mixed_with_req_b = [&](uint32_t req_b_rows, std::vector<float>& req_a_logits) {
+        auto seq_a = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
+        auto seq_b = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
+        check(seq_a.ok() && seq_b.ok(), "batch_inv mixed seqs");
+        if (!seq_a.ok() || !seq_b.ok()) return;
+
+        std::vector<rt::ScheduledRequest> reqs;
+        for (uint32_t off = 0u; off < kPrefillLen; off += 16u) {
+            const uint32_t chunk = std::min(16u, kPrefillLen - off);
+            std::vector<int32_t> chunk_toks;
+            for (uint32_t i = 0u; i < chunk; ++i) chunk_toks.push_back(static_cast<int32_t>(11u + (off + i) * 19u));
+            check(q35::execute_batch(ex, make_batch(seq_a.value(), reqs, chunk_toks), stream).ok(), "batch_inv prefill A");
+        }
+        std::vector<int32_t> b_prefill;
+        for (uint32_t i = 0u; i < 20u; ++i) b_prefill.push_back(static_cast<int32_t>(500u + i * 7u));
+        check(q35::execute_batch(ex, make_batch(seq_b.value(), reqs, b_prefill), stream).ok(), "batch_inv prefill B");
+        check(hipStreamSynchronize(stream) == hipSuccess, "batch_inv mixed prefill sync");
+
+        constexpr uint32_t kReqARows = 7u;
+        std::vector<int32_t> vtoks(common_tokens.begin(), common_tokens.begin() + kReqARows);
+        for (uint32_t i = 0u; i < req_b_rows; ++i) vtoks.push_back(static_cast<int32_t>(800u + i * 11u));
+
+        rt::ScheduledRequest ra{};
+        ra.sequence = &seq_a.value();
+        ra.handle = seq_a.value().request_handle();
+        ra.execution_class = rt::ExecutionClass::SPEC_VERIFY;
+        ra.token_begin = 0u;
+        ra.num_tokens = kReqARows;
+        ra.prefix_tokens = seq_a.value().position;
+        ra.compute_logits = true;
+        ra.sample = true;
+        ra.sampling.temperature = 0.0f;
+        ra.num_output_rows = kReqARows;
+
+        rt::ScheduledRequest rb{};
+        rb.sequence = &seq_b.value();
+        rb.handle = seq_b.value().request_handle();
+        rb.execution_class = rt::ExecutionClass::SPEC_VERIFY;
+        rb.token_begin = kReqARows;
+        rb.num_tokens = req_b_rows;
+        rb.prefix_tokens = seq_b.value().position;
+        rb.compute_logits = true;
+        rb.sample = true;
+        rb.sampling.temperature = 0.0f;
+        rb.num_output_rows = req_b_rows;
+
+        reqs = {ra, rb};
+        rt::ScheduledBatch vbatch{};
+        vbatch.token_ids = vtoks.data();
+        vbatch.token_ids_location = rt::TokenIdsLocation::Host;
+        vbatch.requests = reqs;
+        vbatch.num_tokens = kReqARows + req_b_rows;
+        vbatch.num_requests = 2u;
+        vbatch.num_verify_requests = 2u;
+        vbatch.speculative_verify = true;
+
+        auto vr = q35::execute_batch(ex, vbatch, stream);
+        check(vr.ok(), "batch_inv mixed verify");
+        check(hipStreamSynchronize(stream) == hipSuccess, "batch_inv mixed sync");
+        if (vr.ok()) {
+            req_a_logits.resize(static_cast<size_t>(kReqARows) * kVocab);
+            check(hipMemcpy(req_a_logits.data(), vr.value().logits.data(),
+                            req_a_logits.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+                  "batch_inv mixed copy logits");
+        }
+        (void)st::release_paged_sequence_state(seq_a.value(), stream);
+        (void)st::release_paged_sequence_state(seq_b.value(), stream);
+    };
+
+    std::vector<float> logits_m2, logits_m3, logits_m7, logits_m9;
+    run_single_m(2u, logits_m2);
+    run_single_m(3u, logits_m3);
+    run_single_m(7u, logits_m7);
+    run_single_m(9u, logits_m9);
+
+    auto check_prefix_match = [&](const char* label, const std::vector<float>& ref_l,
+                                  const std::vector<float>& cur_l, uint32_t cmp_rows,
+                                  bool require_bit_exact) {
+        check(ref_l.size() >= static_cast<size_t>(cmp_rows) * kVocab &&
+              cur_l.size() >= static_cast<size_t>(cmp_rows) * kVocab, label);
+        if (ref_l.size() < static_cast<size_t>(cmp_rows) * kVocab ||
+            cur_l.size() < static_cast<size_t>(cmp_rows) * kVocab) return;
+        for (uint32_t r = 0u; r < cmp_rows; ++r) {
+            double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+            uint32_t t1a = 0u, t1b = 0u;
+            float best_a = -1e30f, best_b = -1e30f;
+            for (uint32_t v = 0u; v < kVocab; ++v) {
+                const float a = ref_l[static_cast<size_t>(r) * kVocab + v];
+                const float b = cur_l[static_cast<size_t>(r) * kVocab + v];
+                if (a > best_a) { best_a = a; t1a = v; }
+                if (b > best_b) { best_b = b; t1b = v; }
+                max_abs = std::max(max_abs, std::abs(double(a) - double(b)));
+                dot += double(a) * double(b);
+                na += double(a) * double(a);
+                nb += double(b) * double(b);
+            }
+            const double cos_sim = (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 1.0;
+            std::printf("[VerifyBatchInv %s row=%u] cos=%.7f max_abs=%.6f top1=(%u,%u)\n",
+                        label, r, cos_sim, max_abs, t1a, t1b);
+            if (require_bit_exact) {
+                check(t1a == t1b && max_abs == 0.0, label);
+            } else {
+                check(t1a == t1b && cos_sim >= 0.99995 && max_abs <= 0.005, label);
+            }
+        }
+    };
+    check_prefix_match("M2_vs_M3", logits_m2, logits_m3, 2u, false);
+    check_prefix_match("M2_vs_M7", logits_m2, logits_m7, 2u, false);
+    check_prefix_match("M3_vs_M7", logits_m3, logits_m7, 3u, false);
+    check_prefix_match("M7_vs_M9", logits_m7, logits_m9, 7u, true);
+
+    std::vector<float> mixed_15, mixed_20;
+    run_mixed_with_req_b(8u, mixed_15);   // 7 + 8 = 15 rows (tiles: 8 + 7)
+    run_mixed_with_req_b(13u, mixed_20);  // 7 + 13 = 20 rows (tiles: 8 + 8 + 4)
+    check_prefix_match("M7_vs_Mixed15", logits_m7, mixed_15, 7u, true);
+    check_prefix_match("Mixed15_vs_Mixed20", mixed_15, mixed_20, 7u, true);
+
+    (void)q35::executor_shutdown(ex);
+    unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
+    unsetenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL");
+}
+
 }

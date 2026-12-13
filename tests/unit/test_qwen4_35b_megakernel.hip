@@ -73,6 +73,7 @@ int main() {
     }
     run_verify_parity_suite("Verify EXL3-4.0bpw + ROTG4-k4v4", 16u,
                             shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
+    test_verify_qsa_batch_size_invariance(stream);
 
     for (uint32_t bits : {5u, 6u}) {
         for (uint32_t rows : {17u, 33u}) {
