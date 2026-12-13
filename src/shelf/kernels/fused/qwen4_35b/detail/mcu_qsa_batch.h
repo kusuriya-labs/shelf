@@ -310,13 +310,15 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                     args.kv_bf16.k_pool[tok_off + tid] = k_rot[kv_head * 256u + tid];
                 }
             } else if constexpr (kKvDType == KVCacheDType::FP8_E4M3) {
-                const uint32_t page_tokens = args.rotg4_page_tokens;
-                const uint32_t pg_idx = pos / page_tokens;
-                const uint32_t tok_in_pg = pos % page_tokens;
+                const uint32_t page_tokens = uniform_u32(args.rotg4_page_tokens);
+                const uint32_t pos_u = uniform_u32(pos);
+                const uint32_t slot_u = uniform_u32(slot);
+                const uint32_t pg_idx = pos_u / page_tokens;
+                const uint32_t tok_in_pg = pos_u % page_tokens;
                 const uint32_t phys = pg_idx < args.table.block_table_stride
-                    ? args.table.block_tables[static_cast<size_t>(slot) * args.table.block_table_stride + pg_idx]
+                    ? uniform_u32(args.table.block_tables[static_cast<size_t>(slot_u) * args.table.block_table_stride + pg_idx])
                     : args.rotg4_num_pages;
-                if (phys < args.rotg4_num_pages) {
+                if (uniform_bool(phys < args.rotg4_num_pages)) {
                     const float kf = bf16_ptr(k_rot + kv_head * 256u + tid);
                     const float vf = bf16_ptr(v_raw + kv_head * 256u + tid);
                     const uint32_t warp = tid >> 5u;
@@ -361,13 +363,15 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                     }
                 }
             } else {
-                const uint32_t page_tokens = args.rotg4_page_tokens;
-                const uint32_t logical = pos / page_tokens;
-                const uint32_t tok_in_pg = pos % page_tokens;
+                const uint32_t page_tokens = uniform_u32(args.rotg4_page_tokens);
+                const uint32_t pos_u = uniform_u32(pos);
+                const uint32_t slot_u = uniform_u32(slot);
+                const uint32_t logical = pos_u / page_tokens;
+                const uint32_t tok_in_pg = pos_u % page_tokens;
                 const uint32_t phys = (logical < args.table.block_table_stride)
-                    ? args.table.block_tables[static_cast<size_t>(slot) * args.table.block_table_stride + logical]
+                    ? uniform_u32(args.table.block_tables[static_cast<size_t>(slot_u) * args.table.block_table_stride + logical])
                     : args.rotg4_num_pages;
-                if (phys < args.rotg4_num_pages) {
+                if (uniform_bool(phys < args.rotg4_num_pages)) {
                     const uint32_t warp = tid >> 5u;
                     const uint32_t lane = tid & 31u;
                     bool is_host = false;

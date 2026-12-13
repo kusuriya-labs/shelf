@@ -87,6 +87,45 @@ __device__ __forceinline__ void mcu_chain_done() noexcept {
     }
 }
 
+template <bool UsesScalarDataCache = false>
+__device__ __forceinline__ void mcu_chain_wait_1d() noexcept {
+    const McuChainRec* r = mcu_chain_rec_ptr();
+    if (!mcu_chain_valid(r)) return;
+    if (threadIdx.x == 0u) {
+        const uint32_t nblk = gridDim.x;
+        uint32_t polls = 0u;
+        while (__hip_atomic_load(r->ctr, __ATOMIC_RELAXED,
+                                 __HIP_MEMORY_SCOPE_AGENT) < r->target) {
+            if (polls < kMcuChainFastPolls || nblk <= kMcuChainTinyGridBlocks) {
+                __builtin_amdgcn_s_sleep(1);
+            } else if (nblk <= kMcuChainSmallGridBlocks) {
+                __builtin_amdgcn_s_sleep(4);
+            } else {
+                __builtin_amdgcn_s_sleep(16);
+            }
+            ++polls;
+        }
+    }
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#if defined(__GFX12__)
+    if constexpr (UsesScalarDataCache) {
+        asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+    }
+#endif
+}
+
+__device__ __forceinline__ void mcu_chain_done_1d() noexcept {
+    const McuChainRec* r = mcu_chain_rec_ptr();
+    if (!mcu_chain_valid(r)) return;
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        __hip_atomic_fetch_add(r->ctr, 1ull, __ATOMIC_RELEASE,
+                               __HIP_MEMORY_SCOPE_AGENT);
+    }
+}
+
 #endif
 
 }
