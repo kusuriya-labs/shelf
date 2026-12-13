@@ -228,6 +228,8 @@ top-1 一致率 / top-5 overlap を出力する。性能ではなく品質の測
 与え、最初の sequence の logits を dump・比較する。batch 用 kernel の数値確認に使える。
 N が 2 以上の場合は単一 GPU のみ対応する。
 
+複数 GPU の `quality` は単独実行と `suite` のどちらでも全語彙の正確な logits を要求し、rank 0 の系列初期化と実行に同じストリームを使う。
+
 `--model-dir` は dense / grouped expert（MoE）/ Qwen4Exp のいずれでもよく、
 `--tensor-parallel 1 / 2 / 4` が使える。Qwen3.8-Flash-Next を 4 GPU で比較する場合は `--expert-parallel 4 --device 0,1,2,3` を指定し、
 `--backbone-tp 1` で backbone を複製、`--backbone-tp 2` でペア内分割する。

@@ -539,15 +539,6 @@ int run_quality_with_runtime(const QualityOptions& opts,
         release_sequences();
         return 1;
     }
-    if (tp_coord != nullptr) {
-        hip_err = hipStreamSynchronize(tp_coord->rank(0).stream());
-        if (hip_err != hipSuccess) {
-            fprintf(stderr, "tp prefill sync failed: %s\n", hipGetErrorString(hip_err));
-            release_sequences();
-            return 1;
-        }
-    }
-
     shelf::bench::quality::DumpReader reader;
     shelf::bench::quality::Metrics metrics;
     if (!opts.dump_path.empty() && !opts.dump_prefill) {
@@ -655,15 +646,6 @@ int run_quality_with_runtime(const QualityOptions& opts,
                     hipGetErrorString(hip_err));
             release_sequences();
             return 1;
-        }
-        if (tp_coord != nullptr) {
-            hip_err = hipStreamSynchronize(tp_coord->rank(0).stream());
-            if (hip_err != hipSuccess) {
-                fprintf(stderr, "tp logits sync failed at %u: %s\n", feed_index,
-                        hipGetErrorString(hip_err));
-                release_sequences();
-                return 1;
-            }
         }
         hip_err = hipMemcpy(host_logits.data(), logits.data<float>(), vocab * sizeof(float),
                             hipMemcpyDeviceToHost);
@@ -923,13 +905,6 @@ int run_quality(int argc, char** argv) {
         return 1;
     }
 
-    hipStream_t stream = nullptr;
-    hip_err = hipStreamCreate(&stream);
-    if (hip_err != hipSuccess) {
-        fprintf(stderr, "hipStreamCreate failed: %s\n", hipGetErrorString(hip_err));
-        return 1;
-    }
-
     std::size_t arena_bytes = 0;
     if (opts.arena_auto) {
         std::size_t free_bytes = 0;
@@ -937,14 +912,12 @@ int run_quality(int argc, char** argv) {
         hip_err = hipMemGetInfo(&free_bytes, &total_bytes);
         if (hip_err != hipSuccess) {
             fprintf(stderr, "hipMemGetInfo failed: %s\n", hipGetErrorString(hip_err));
-            (void)hipStreamDestroy(stream);
             return 1;
         }
         const std::size_t margin = 820ull * 1024ull * 1024ull;
         arena_bytes = free_bytes > margin ? free_bytes - margin : free_bytes / 2u;
         if (arena_bytes == 0) {
             fprintf(stderr, "no VRAM available for the arena\n");
-            (void)hipStreamDestroy(stream);
             return 1;
         }
         fprintf(stderr, "quality arena auto: free=%zu capacity=%zu\n", free_bytes, arena_bytes);
@@ -953,6 +926,12 @@ int run_quality(int argc, char** argv) {
     }
 
     if (world_size == 1) {
+        hipStream_t stream = nullptr;
+        hip_err = hipStreamCreate(&stream);
+        if (hip_err != hipSuccess) {
+            fprintf(stderr, "hipStreamCreate failed: %s\n", hipGetErrorString(hip_err));
+            return 1;
+        }
         auto arena_result = shelf::gpu::GpuArena::create(opts.devices[0], arena_bytes);
         if (!arena_result.ok()) {
             fprintf(stderr, "GpuArena::create failed: %s\n",
@@ -1001,10 +980,7 @@ int run_quality(int argc, char** argv) {
 
     PreparedQualityPlan plan;
     const int prep_rc = prepare_quality_plan(opts, plan);
-    if (prep_rc != 0) {
-        (void)hipStreamDestroy(stream);
-        return prep_rc;
-    }
+    if (prep_rc != 0) return prep_rc;
 
     ::shelf::runtime::TpCoordinatorConfig tp_cfg;
     tp_cfg.model_dir = opts.model_dir;
@@ -1019,12 +995,12 @@ int run_quality(int argc, char** argv) {
     tp_cfg.page_tokens = static_cast<uint32_t>(opts.page_tokens);
     tp_cfg.kv_cache_dtype = plan.kv_dtype;
     tp_cfg.rotg4_kv_format = plan.rotg4_format;
+    tp_cfg.require_exact_logits = true;
     if (plan.rope_profile.has_value()) tp_cfg.rope_profile = *plan.rope_profile;
     auto memory_result = shelf::gpu::GpuMemoryManager::create(opts.devices, arena_bytes);
     if (!memory_result.ok()) {
         fprintf(stderr, "GpuMemoryManager::create failed: %s\n",
                 memory_result.status().message().c_str());
-        (void)hipStreamDestroy(stream);
         return 1;
     }
     auto tp_memory = std::make_unique<shelf::gpu::GpuMemoryManager>(memory_result.release());
@@ -1033,14 +1009,12 @@ int run_quality(int argc, char** argv) {
     shelf::Status sel = shelf::models::select_tp_rank_model(tp_cfg);
     if (!sel.ok()) {
         fprintf(stderr, "tensor parallel rank model: %s\n", sel.message().c_str());
-        (void)hipStreamDestroy(stream);
         return 1;
     }
     auto coord_result = ::shelf::runtime::TpCoordinator::create(tp_cfg);
     if (!coord_result.ok()) {
         fprintf(stderr, "TpCoordinator::create failed: %s\n",
                 coord_result.status().message().c_str());
-        (void)hipStreamDestroy(stream);
         return 1;
     }
     auto tp_coord = coord_result.release();
@@ -1055,9 +1029,8 @@ int run_quality(int argc, char** argv) {
         tp_coord->rank(0).kv_pool(),
         tp_coord->rank(0).executor(),
         tp_coord->rank(0).arena(),
-        tp_coord.get(), stream, stdout, nullptr);
+        tp_coord.get(), tp_coord->rank(0).stream(), stdout, nullptr);
 
     tp_coord.reset();
-    (void)hipStreamDestroy(stream);
     return rc;
 }
