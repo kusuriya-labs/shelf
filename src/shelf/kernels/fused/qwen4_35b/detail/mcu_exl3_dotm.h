@@ -4,9 +4,8 @@
 
 namespace shelf::kernel {
 
-__device__ __forceinline__ int32x2_t mcu_decode_exl3_tile_a_rate8(
-    uint32_t w1, uint32_t lane, uint32_t bias_c) {
-    const uint32_t w0 = __shfl(w1, (lane + 31u) & 31u);
+__device__ __forceinline__ int32x2_t mcu_decode_exl3_tile_a_rate8_with_w0(
+    uint32_t w1, uint32_t w0, uint32_t bias_c) {
     int32x2_t a;
     a[1] = pack4_exl3_b3_signed(
         __builtin_amdgcn_ubfe(w1, 12u, 16u),
@@ -69,75 +68,121 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_dotM(
         if (rate_u == 8u) {
             uint32_t bias_c = 0x80C0u;
             asm("" : "+v"(bias_c));
-            uint32_t cur[4]{};
-            uint32_t nxt[4]{};
+            const uint32_t prev_lane = (lane + 31u) & 31u;
             ConstGlobalPtr<uint32_t> wp_fast = wp + lane;
-            auto load4 = [&](uint32_t dst[4]) {
-                if (nm_u) {
+            auto step_tile = [&](uint32_t w1, const uint32_t (&qw)[kM],
+                                 int32_t (&acci)[kM], uint32_t sl0) {
+                const uint32_t w0 = __shfl(w1, prev_lane);
+                uint32_t b0[kM], b1[kM];
 #pragma unroll
-                    for (uint32_t s_i = 0u; s_i < 4u; ++s_i) {
-                        dst[s_i] = load_nt_u32(wp_fast + s_i * 32u);
-                    }
-                    wp_fast += 128u;
-                } else {
+                for (uint32_t m = 0u; m < kM; ++m) {
+                    b0[m] = __shfl(qw[m], sl0);
+                    b1[m] = __shfl(qw[m], sl0 + 1u);
+                }
+                const int32x2_t a = mcu_decode_exl3_tile_a_rate8_with_w0(w1, w0, bias_c);
 #pragma unroll
-                    for (uint32_t s_i = 0u; s_i < 4u; ++s_i) {
-                        dst[s_i] = load_nt_u32(wp_fast);
-                        wp_fast += kt_stride;
-                    }
+                for (uint32_t m = 0u; m < kM; ++m) {
+                    acci[m] = signed_dot4(a[0], static_cast<int32_t>(b0[m]), acci[m]);
+                    acci[m] = signed_dot4(a[1], static_cast<int32_t>(b1[m]), acci[m]);
                 }
             };
-            load4(cur);
-            for (uint32_t kc = kc0_u; kc < kc1_u; ++kc) {
-                uint32_t qw[kM];
-                int32_t acci[kM];
+            if constexpr (kM == 1u) {
+                uint32_t cur[8]{};
+                uint32_t nxt[8]{};
+                auto load8 = [&](uint32_t dst[8]) {
+                    if (nm_u) {
 #pragma unroll
-                for (uint32_t m = 0u; m < kM; ++m) {
-                    qw[m] = qc_g[static_cast<size_t>(qb[m] + kc) * 32u + lane];
-                    acci[m] = 0;
+                        for (uint32_t s_i = 0u; s_i < 8u; ++s_i) {
+                            dst[s_i] = load_nt_u32(wp_fast + s_i * 32u);
+                        }
+                        wp_fast += 256u;
+                    } else {
+#pragma unroll
+                        for (uint32_t s_i = 0u; s_i < 8u; ++s_i) {
+                            dst[s_i] = load_nt_u32(wp_fast);
+                            wp_fast += kt_stride;
+                        }
+                    }
+                };
+                load8(cur);
+                for (uint32_t kc = kc0_u; kc < kc1_u; ++kc) {
+                    uint32_t qw[kM];
+                    int32_t acci[kM];
+#pragma unroll
+                    for (uint32_t m = 0u; m < kM; ++m) {
+                        qw[m] = qc_g[static_cast<size_t>(qb[m] + kc) * 32u + lane];
+                        acci[m] = 0;
+                    }
+                    step_tile(cur[0], qw, acci, lane_high * 2u);
+                    __builtin_amdgcn_sched_barrier(0);
+                    if (kc + 1u < kc1_u) {
+                        load8(nxt);
+                    }
+                    __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+                    for (uint32_t ks = 1u; ks < 8u; ++ks) {
+                        step_tile(cur[ks], qw, acci, ks * 4u + lane_high * 2u);
+                    }
+                    if (kc + 1u < kc1_u) {
+#pragma unroll
+                        for (uint32_t s_i = 0u; s_i < 8u; ++s_i) cur[s_i] = nxt[s_i];
+                    }
+#pragma unroll
+                    for (uint32_t m = 0u; m < kM; ++m) {
+                        acci[m] += __shfl_xor(acci[m], 16u);
+                        acc[m] += static_cast<float>(acci[m]) * qs_g[qb[m] + kc];
+                    }
                 }
+            } else {
+                uint32_t cur[4]{};
+                uint32_t nxt[4]{};
+                auto load4 = [&](uint32_t dst[4]) {
+                    if (nm_u) {
+#pragma unroll
+                        for (uint32_t s_i = 0u; s_i < 4u; ++s_i) {
+                            dst[s_i] = load_nt_u32(wp_fast + s_i * 32u);
+                        }
+                        wp_fast += 128u;
+                    } else {
+#pragma unroll
+                        for (uint32_t s_i = 0u; s_i < 4u; ++s_i) {
+                            dst[s_i] = load_nt_u32(wp_fast);
+                            wp_fast += kt_stride;
+                        }
+                    }
+                };
+                load4(cur);
+                for (uint32_t kc = kc0_u; kc < kc1_u; ++kc) {
+                    uint32_t qw[kM];
+                    int32_t acci[kM];
+#pragma unroll
+                    for (uint32_t m = 0u; m < kM; ++m) {
+                        qw[m] = qc_g[static_cast<size_t>(qb[m] + kc) * 32u + lane];
+                        acci[m] = 0;
+                    }
 #pragma clang loop unroll(disable)
-                for (uint32_t kh = 0u; kh < 2u; ++kh) {
-                    const uint32_t kh_lane = kh * 16u + lane_high * 2u;
-                    {
-                        const int32x2_t a = mcu_decode_exl3_tile_a_rate8(cur[0], lane, bias_c);
-                        const uint32_t sl0 = kh_lane;
-                        const uint32_t sl1 = sl0 + 1u;
+                    for (uint32_t kh = 0u; kh < 2u; ++kh) {
+                        const uint32_t kh_lane = kh * 16u + lane_high * 2u;
+                        step_tile(cur[0], qw, acci, kh_lane);
+                        __builtin_amdgcn_sched_barrier(0);
+                        if (kh == 0u || kc + 1u < kc1_u) {
+                            load4(nxt);
+                        }
+                        __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-                        for (uint32_t m = 0u; m < kM; ++m) {
-                            const uint32_t b0 = __shfl(qw[m], sl0);
-                            const uint32_t b1 = __shfl(qw[m], sl1);
-                            acci[m] = signed_dot4(a[0], static_cast<int32_t>(b0), acci[m]);
-                            acci[m] = signed_dot4(a[1], static_cast<int32_t>(b1), acci[m]);
+                        for (uint32_t ks = 1u; ks < 4u; ++ks) {
+                            step_tile(cur[ks], qw, acci, kh_lane + ks * 4u);
+                        }
+                        if (kh == 0u || kc + 1u < kc1_u) {
+#pragma unroll
+                            for (uint32_t s_i = 0u; s_i < 4u; ++s_i) cur[s_i] = nxt[s_i];
                         }
                     }
-                    __builtin_amdgcn_sched_barrier(0);
-                    if (kh == 0u || kc + 1u < kc1_u) {
-                        load4(nxt);
+#pragma unroll
+                    for (uint32_t m = 0u; m < kM; ++m) {
+                        acci[m] += __shfl_xor(acci[m], 16u);
+                        acc[m] += static_cast<float>(acci[m]) * qs_g[qb[m] + kc];
                     }
-                    __builtin_amdgcn_sched_barrier(0);
-#pragma unroll
-                    for (uint32_t ks = 1u; ks < 4u; ++ks) {
-                        const int32x2_t a = mcu_decode_exl3_tile_a_rate8(cur[ks], lane, bias_c);
-                        const uint32_t sl0 = kh_lane + ks * 4u;
-                        const uint32_t sl1 = sl0 + 1u;
-#pragma unroll
-                        for (uint32_t m = 0u; m < kM; ++m) {
-                            const uint32_t b0 = __shfl(qw[m], sl0);
-                            const uint32_t b1 = __shfl(qw[m], sl1);
-                            acci[m] = signed_dot4(a[0], static_cast<int32_t>(b0), acci[m]);
-                            acci[m] = signed_dot4(a[1], static_cast<int32_t>(b1), acci[m]);
-                        }
-                    }
-                    if (kh == 0u || kc + 1u < kc1_u) {
-#pragma unroll
-                        for (uint32_t s_i = 0u; s_i < 4u; ++s_i) cur[s_i] = nxt[s_i];
-                    }
-                }
-#pragma unroll
-                for (uint32_t m = 0u; m < kM; ++m) {
-                    acci[m] += __shfl_xor(acci[m], 16u);
-                    acc[m] += static_cast<float>(acci[m]) * qs_g[qb[m] + kc];
                 }
             }
         } else {

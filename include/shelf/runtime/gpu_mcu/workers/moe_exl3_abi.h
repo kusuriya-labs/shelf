@@ -231,6 +231,9 @@ struct alignas(16) McuMtpDraftStepArgs {
     int32_t* next_draft_tokens_dev = nullptr;
     uint32_t* next_draft_positions_dev = nullptr;
     const uint32_t* verify_positions_dev = nullptr;
+    const McuPleGatherArgs* ple_gather_args = nullptr;
+    const McuMtpRollbackArgs* rollback_args = nullptr;
+    uint32_t* rollback_pending_ptr = nullptr;
     uint32_t step_idx = 0u;
     uint32_t max_unique = 64u;
     uint32_t reserved0 = 0u;
@@ -269,6 +272,15 @@ struct alignas(16) McuMtpAcceptArgs {
     uint32_t loop_mode = 0u;
     uint32_t commit_node_pc = 0xFFFFFFFFu;
     uint32_t exit_rollback_node_pc = 0xFFFFFFFFu;
+    uint32_t* verify_gdn_defer_ptr = nullptr;
+    float* gdn_pp_delta_base = nullptr;
+    float* gdn_pp_k_base = nullptr;
+    float* gdn_pp_a_base = nullptr;
+    uint32_t gdn_pp_bank = 0u;
+    uint32_t gdn_pp_vdim = 0u;
+    uint32_t gdn_pp_vheads = 0u;
+    uint32_t gdn_pp_enabled = 0u;
+    uint32_t* rollback_pending_ptr = nullptr;
 };
 
 struct alignas(16) McuExl3B1RotateQuadArgs {

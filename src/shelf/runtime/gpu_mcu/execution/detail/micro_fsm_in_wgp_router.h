@@ -601,16 +601,40 @@ __device__ __noinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                 auto* mut_a = const_cast<McuMtpAcceptArgs*>(a);
                 mut_a->remaining_tokens = rem_after;
                 mut_a->cur_target_pos = next_pos;
-                if (mb->runtime_bindings != nullptr &&
-                    a->commit_node_pc < mb->runtime_binding_count) {
+                if (a->gdn_pp_enabled != 0u && a->verify_gdn_defer_ptr != nullptr) {
+                    const uint32_t next_bank = a->gdn_pp_bank ^ 1u;
+                    mut_a->gdn_pp_bank = next_bank;
+                    __scoped_atomic_store_n(
+                        a->verify_gdn_defer_ptr,
+                        1u | (next_bank << 4u) | (committed << 8u),
+                        __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                } else if (mb->runtime_bindings != nullptr &&
+                           a->commit_node_pc < mb->runtime_binding_count) {
                     mb->runtime_bindings[a->commit_node_pc].enabled =
                         (a->commit_args != nullptr && a->commit_args->recurrent_state != nullptr) ? 1u : 0u;
+                }
+                if (a->rollback_pending_ptr != nullptr) {
+                    __scoped_atomic_store_n(
+                        a->rollback_pending_ptr,
+                        (accepted < drafts) ? 1u : 0u,
+                        __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
                 }
                 if (a->loop_continue_flag != nullptr) {
                     __scoped_atomic_store_n(a->loop_continue_flag, 1u,
                                             __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
                 }
             } else {
+                if (a->gdn_pp_enabled != 0u && a->commit_args != nullptr &&
+                    a->gdn_pp_delta_base != nullptr && a->gdn_pp_k_base != nullptr &&
+                    a->gdn_pp_a_base != nullptr) {
+                    const uint64_t row_off = static_cast<uint64_t>(a->gdn_pp_bank) * 4ull;
+                    a->commit_args->compact_delta =
+                        a->gdn_pp_delta_base + row_off * a->gdn_pp_vdim;
+                    a->commit_args->compact_k =
+                        a->gdn_pp_k_base + row_off * a->gdn_pp_vdim;
+                    a->commit_args->compact_a =
+                        a->gdn_pp_a_base + row_off * a->gdn_pp_vheads;
+                }
                 if (mb->runtime_bindings != nullptr &&
                     a->exit_rollback_node_pc < mb->runtime_binding_count) {
                     mb->runtime_bindings[a->exit_rollback_node_pc].enabled =
@@ -631,17 +655,227 @@ __device__ __noinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
 #endif
 }
 
+__device__ __forceinline__ uint16_t mcu_f32_to_bf16_rne(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7F800000u) == 0x7F800000u) {
+        if ((u & 0x007FFFFFu) != 0u) return 0x7FC0u;
+        return static_cast<uint16_t>(u >> 16);
+    }
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+__device__ __forceinline__ uint4 mcu_unpack_8_nibbles_bf16(
+    uint32_t pack, float s, const float* __restrict__ codebook) {
+    const uint16_t b0 = mcu_f32_to_bf16_rne(s * codebook[(pack >> 0u) & 15u]);
+    const uint16_t b1 = mcu_f32_to_bf16_rne(s * codebook[(pack >> 4u) & 15u]);
+    const uint16_t b2 = mcu_f32_to_bf16_rne(s * codebook[(pack >> 8u) & 15u]);
+    const uint16_t b3 = mcu_f32_to_bf16_rne(s * codebook[(pack >> 12u) & 15u]);
+    const uint16_t b4 = mcu_f32_to_bf16_rne(s * codebook[(pack >> 16u) & 15u]);
+    const uint16_t b5 = mcu_f32_to_bf16_rne(s * codebook[(pack >> 20u) & 15u]);
+    const uint16_t b6 = mcu_f32_to_bf16_rne(s * codebook[(pack >> 24u) & 15u]);
+    const uint16_t b7 = mcu_f32_to_bf16_rne(s * codebook[(pack >> 28u) & 15u]);
+    return make_uint4(
+        static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16u),
+        static_cast<uint32_t>(b2) | (static_cast<uint32_t>(b3) << 16u),
+        static_cast<uint32_t>(b4) | (static_cast<uint32_t>(b5) << 16u),
+        static_cast<uint32_t>(b6) | (static_cast<uint32_t>(b7) << 16u));
+}
+
+__device__ __forceinline__ void mcu_in_wgp_ple_gather_row(
+    const McuPleGatherArgs* a, uint32_t tok, uint32_t tid) {
+    if (a == nullptr || a->ngram_heads == nullptr || a->verify_tokens == nullptr ||
+        a->output == nullptr || a->head_count == 0u || tok >= a->num_tokens) {
+        return;
+    }
+    const uint32_t sub = tid & 3u;
+    const uint32_t h_lane = tid >> 2u;
+    const uint32_t tail = a->prefix_tail_len < (a->ngram_size - 1u)
+        ? a->prefix_tail_len : (a->ngram_size - 1u);
+    const uint32_t pos = tail + tok;
+    auto hist_at = [&](uint32_t idx) -> int32_t {
+        return idx < tail ? a->prefix_tail[a->prefix_tail_len - tail + idx]
+                          : a->verify_tokens[idx - tail];
+    };
+    const uint32_t chunks16 = a->row_width >> 5u;
+    for (uint32_t h = h_lane; h < a->head_count; h += 64u) {
+        const uint32_t ngram = 2u + (h / a->heads_per_ngram);
+        uint64_t mixed = 0u;
+        for (uint32_t shift = 0u; shift < ngram; ++shift) {
+            int32_t tval = a->eos_token_id;
+            if (pos >= shift) {
+                bool in_seg = true;
+                for (uint32_t i = pos - shift; i < pos; ++i) {
+                    if (hist_at(i) == a->eos_token_id) {
+                        in_seg = false;
+                        break;
+                    }
+                }
+                if (in_seg) tval = hist_at(pos - shift);
+            }
+            const uint64_t weighted =
+                static_cast<uint64_t>(static_cast<int64_t>(tval)) *
+                static_cast<uint64_t>(a->layer_multipliers[shift]);
+            if (shift == 0u) mixed = weighted;
+            else mixed ^= weighted;
+        }
+        const int64_t sz = a->head_vocab_sizes[h];
+        int64_t rem = sz > 0 ? (static_cast<int64_t>(mixed) % sz) : 0;
+        if (rem < 0) rem += sz;
+        const uint64_t r = static_cast<uint64_t>(rem);
+        const ::shelf::kernel::PleGatherNgramHead& hd = a->ngram_heads[h];
+        uint16_t* dst_base = reinterpret_cast<uint16_t*>(
+            a->output + static_cast<uint64_t>(tok) * a->output_row_stride +
+            static_cast<uint64_t>(h) * a->row_width);
+        const bool has_interleaved = hd.interleaved_stride != 0u;
+        if (r >= hd.rows || hd.codes == nullptr || (!has_interleaved && hd.scales == nullptr)) {
+            const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+            for (uint32_t c = sub; c < chunks16; c += 4u) {
+                uint4* d4 = reinterpret_cast<uint4*>(dst_base + c * 32u);
+                d4[0] = zero; d4[1] = zero; d4[2] = zero; d4[3] = zero;
+            }
+        } else {
+            const uint8_t* row_codes =
+                hd.codes + r * (has_interleaved ? hd.interleaved_stride : hd.row_bytes);
+            const uint8_t* row_scale =
+                has_interleaved ? (row_codes + hd.row_bytes) : (hd.scales + r * 2u);
+            uint16_t scale_bits = 0u;
+            if (sub == 0u) __builtin_memcpy(&scale_bits, row_scale, sizeof(scale_bits));
+            uint4 chunk0 = make_uint4(0u, 0u, 0u, 0u);
+            if (sub < chunks16) __builtin_memcpy(&chunk0, row_codes + sub * 16u, sizeof(chunk0));
+            const int base_lane = static_cast<int>(tid & 28u);
+            scale_bits = static_cast<uint16_t>(__shfl(static_cast<int>(scale_bits), base_lane, 32));
+            const float s = __half2float(__ushort_as_half(scale_bits));
+            if (s == 0.0f) {
+                const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+                for (uint32_t c = sub; c < chunks16; c += 4u) {
+                    uint4* d4 = reinterpret_cast<uint4*>(dst_base + c * 32u);
+                    d4[0] = zero; d4[1] = zero; d4[2] = zero; d4[3] = zero;
+                }
+            } else {
+                if (sub < chunks16) {
+                    uint4* d4 = reinterpret_cast<uint4*>(dst_base + sub * 32u);
+                    d4[0] = mcu_unpack_8_nibbles_bf16(chunk0.x, s, hd.codebook);
+                    d4[1] = mcu_unpack_8_nibbles_bf16(chunk0.y, s, hd.codebook);
+                    d4[2] = mcu_unpack_8_nibbles_bf16(chunk0.z, s, hd.codebook);
+                    d4[3] = mcu_unpack_8_nibbles_bf16(chunk0.w, s, hd.codebook);
+                }
+                for (uint32_t c = sub + 4u; c < chunks16; c += 4u) {
+                    uint4 chunk;
+                    __builtin_memcpy(&chunk, row_codes + c * 16u, sizeof(chunk));
+                    uint4* d4 = reinterpret_cast<uint4*>(dst_base + c * 32u);
+                    d4[0] = mcu_unpack_8_nibbles_bf16(chunk.x, s, hd.codebook);
+                    d4[1] = mcu_unpack_8_nibbles_bf16(chunk.y, s, hd.codebook);
+                    d4[2] = mcu_unpack_8_nibbles_bf16(chunk.z, s, hd.codebook);
+                    d4[3] = mcu_unpack_8_nibbles_bf16(chunk.w, s, hd.codebook);
+                }
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void mcu_in_wgp_copy_u16(
+    uint16_t* dst, const uint16_t* src, uint64_t n, uint32_t tid) {
+    if ((n & 7u) == 0u && ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u) {
+        const uint64_t n8 = n >> 3u;
+        auto* d4 = reinterpret_cast<uint4*>(dst);
+        const auto* s4 = reinterpret_cast<const uint4*>(src);
+        for (uint64_t i = tid; i < n8; i += 256u) d4[i] = s4[i];
+    } else {
+        for (uint64_t i = tid; i < n; i += 256u) dst[i] = src[i];
+    }
+}
+
+__device__ __forceinline__ void mcu_in_wgp_mtp_rollback(
+    const McuMtpRollbackArgs* a, uint32_t tid) {
+    if (a == nullptr) return;
+    if (a->gdn_conv_base != nullptr && a->gdn_hist_conv_base != nullptr &&
+        a->gdn_conv_slot_stride != 0u) {
+        auto* dst = reinterpret_cast<uint16_t*>(
+            a->gdn_conv_base + static_cast<uint64_t>(a->slot) * a->gdn_conv_slot_stride);
+        const auto* src = reinterpret_cast<const uint16_t*>(
+            a->gdn_hist_conv_base +
+            static_cast<uint64_t>(a->gdn_conv_row) * a->gdn_hist_row_stride);
+        mcu_in_wgp_copy_u16(dst, src, a->gdn_conv_slot_stride, tid);
+    }
+    if (a->qsa_partial_base != nullptr && a->qsa_hist_partial != nullptr &&
+        a->qsa_pool_count_base != nullptr && a->qsa_partial_count_base != nullptr &&
+        a->qsa_hist_counts != nullptr) {
+        const uint32_t elems = a->qsa_partial_elems;
+        for (uint32_t st = 0u; st < a->qsa_num_states; ++st) {
+            const uint16_t* src_partial =
+                a->qsa_hist_partial +
+                static_cast<uint64_t>(st) * a->qsa_hist_partial_state_stride +
+                static_cast<uint64_t>(a->qsa_row) * elems;
+            uint16_t* dst_partial =
+                a->qsa_partial_base +
+                static_cast<uint64_t>(a->slot) * a->qsa_partial_slot_stride +
+                static_cast<uint64_t>(st) * a->qsa_partial_layer_stride;
+            mcu_in_wgp_copy_u16(dst_partial, src_partial, elems, tid);
+            if (tid == 0u) {
+                const uint32_t* src_counts =
+                    a->qsa_hist_counts +
+                    static_cast<uint64_t>(st) * a->qsa_hist_count_state_stride +
+                    static_cast<uint64_t>(a->qsa_row) * 2u;
+                const uint64_t count_off =
+                    static_cast<uint64_t>(a->slot) * a->qsa_count_slot_stride +
+                    static_cast<uint64_t>(st) * a->qsa_count_layer_stride;
+                a->qsa_pool_count_base[count_off] = src_counts[0];
+                a->qsa_partial_count_base[count_off] = src_counts[1];
+            }
+        }
+    }
+    if (a->ple_base != nullptr && a->ple_hist_store != nullptr && a->ple_history_elems != 0u) {
+        const uint32_t elems = a->ple_history_elems;
+        for (uint32_t p = 0u; p < a->ple_num_states; ++p) {
+            const uint16_t* src =
+                a->ple_hist_store +
+                static_cast<uint64_t>(p) * a->ple_hist_state_stride +
+                static_cast<uint64_t>(a->qsa_row) * elems;
+            uint16_t* dst =
+                a->ple_base +
+                static_cast<uint64_t>(a->slot) * a->ple_slot_stride +
+                static_cast<uint64_t>(p) * a->ple_layer_stride;
+            mcu_in_wgp_copy_u16(dst, src, elems, tid);
+        }
+    }
+}
+
 __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 #if defined(__GFX12__)
     asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
 #endif
     const McuMtpDraftStepArgs* a = mb->mtp_draft_step_args;
-    if (a == nullptr || a->refine_max_val == nullptr || a->refine_max_id == nullptr ||
+    if (a == nullptr) return;
+    const uint32_t tid = threadIdx.x;
+    if (a->step_idx == 2u) {
+        if (a->rollback_pending_ptr != nullptr && *a->rollback_pending_ptr != 0u) {
+            mcu_in_wgp_mtp_rollback(a->rollback_args, tid);
+            __syncthreads();
+            if (tid == 0u) *a->rollback_pending_ptr = 0u;
+        }
+        mcu_in_wgp_ple_gather_row(a->ple_gather_args, 0u, tid);
+        __syncthreads();
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#if defined(__GFX12__)
+        asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
+        return;
+    }
+    if (a->step_idx == 3u) {
+        mcu_in_wgp_ple_gather_row(a->ple_gather_args, 1u, tid);
+        __syncthreads();
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#if defined(__GFX12__)
+        asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
+        return;
+    }
+    if (a->refine_max_val == nullptr || a->refine_max_id == nullptr ||
         a->verify_tokens_dev == nullptr) {
         return;
     }
-    const uint32_t tid = threadIdx.x;
     if (tid < 32u) {
         const uint32_t ucnt = a->unique_count != nullptr ? (*a->unique_count) : a->max_unique;
         const uint32_t n = ucnt < a->max_unique ? ucnt : a->max_unique;
@@ -681,6 +915,10 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
         }
     }
     __syncthreads();
+    if (a->step_idx == 1u && a->ple_gather_args != nullptr) {
+        mcu_in_wgp_ple_gather_row(a->ple_gather_args, 2u, tid);
+        __syncthreads();
+    }
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
 #if defined(__GFX12__)
     asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");

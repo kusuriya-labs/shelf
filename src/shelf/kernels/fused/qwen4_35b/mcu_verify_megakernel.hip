@@ -418,7 +418,8 @@ __device__ __forceinline__ void run_gdn_conv_verify(
     const uint32_t run_count = args.verify_ctrl->run_count;
     const uint32_t conv_tasks = run_count * conv_ctas;
     const uint32_t z_tasks =
-        (args.weights[ld.w_attn1].format != kEncBf16 &&
+        (kGrid >= 128u &&
+         args.weights[ld.w_attn1].format != kEncBf16 &&
          args.weights[ld.w_attn1].rows == kQwen4_35bGdnValFeat)
             ? 32u
             : 0u;
@@ -575,6 +576,50 @@ __device__ __forceinline__ void run_gdn_rec_verify(
             s_reg[r] = load_nt_f4(reinterpret_cast<ConstGlobalPtr<float4>>(
                 state_head_g + static_cast<size_t>(kk) * 128u));
         }
+        const uint32_t defer_raw = uniform_u32(args.gdn_defer_state_store);
+        const uint32_t defer_mode = defer_raw & 1u;
+        const uint32_t cur_bank = (defer_raw >> 4u) & 1u;
+        const uint32_t prev_committed = (defer_raw >> 8u) & 0xFu;
+        const uint32_t cur_row_base = cur_bank * 4u;
+        if (prev_committed > 0u &&
+            args.gdn_compact_delta != nullptr &&
+            args.gdn_compact_k != nullptr &&
+            args.gdn_compact_a != nullptr) {
+            const uint32_t prev_row_base = (1u - cur_bank) * 4u;
+            const uint64_t d_layer_off =
+                static_cast<uint64_t>(ld.state_index) * args.gdn_compact_delta_layer_stride;
+            const uint64_t k_layer_off =
+                static_cast<uint64_t>(ld.state_index) * args.gdn_compact_k_layer_stride;
+            const uint64_t a_layer_off =
+                static_cast<uint64_t>(ld.state_index) * args.gdn_compact_a_layer_stride;
+            for (uint32_t pm = 0u; pm < prev_committed; ++pm) {
+                const uint64_t row_idx = static_cast<uint64_t>(prev_row_base + pm);
+                const float4 pdelta = *reinterpret_cast<const float4*>(
+                    args.gdn_compact_delta + d_layer_off +
+                    row_idx * (gdn_val_heads * 128u) +
+                    static_cast<uint64_t>(v_head) * 128u + v0 + lane_v4 * 4u);
+                const float pa = args.gdn_compact_a[
+                    a_layer_off + row_idx * gdn_val_heads + v_head];
+                const float* pk_row = args.gdn_compact_k + k_layer_off +
+                    row_idx * (gdn_val_heads * 128u) +
+                    static_cast<uint64_t>(v_head) * 128u;
+#pragma unroll
+                for (uint32_t r = 0u; r < kReps; ++r) {
+                    const uint32_t kk = k_wave_base + r * kKStride + lane_k;
+                    const float pkr = pk_row[kk];
+                    s_reg[r].x = __fmaf_rn(s_reg[r].x, pa, pkr * pdelta.x);
+                    s_reg[r].y = __fmaf_rn(s_reg[r].y, pa, pkr * pdelta.y);
+                    s_reg[r].z = __fmaf_rn(s_reg[r].z, pa, pkr * pdelta.z);
+                    s_reg[r].w = __fmaf_rn(s_reg[r].w, pa, pkr * pdelta.w);
+                }
+            }
+#pragma unroll
+            for (uint32_t r = 0u; r < kReps; ++r) {
+                const uint32_t kk = k_wave_base + r * kKStride + lane_k;
+                store_nt_f4(reinterpret_cast<GlobalPtr<float4>>(
+                    state_head_g + static_cast<size_t>(kk) * 128u), s_reg[r]);
+            }
+        }
 
         const float dt_b = bf16_ptr(static_cast<const bf16_t*>(args.params[ld.p_attn1].device_ptr) + v_head);
         const float neg_exp_a = -__expf(
@@ -675,7 +720,7 @@ __device__ __forceinline__ void run_gdn_rec_verify(
                 if (args.gdn_compact_delta != nullptr) {
                     const uint64_t off =
                         static_cast<uint64_t>(ld.state_index) * args.gdn_compact_delta_layer_stride +
-                        static_cast<uint64_t>(m) * (gdn_val_heads * 128u) +
+                        static_cast<uint64_t>(cur_row_base + m) * (gdn_val_heads * 128u) +
                         static_cast<uint64_t>(v_head) * 128u + v0 + lane_v4 * 4u;
                     *reinterpret_cast<float4*>(args.gdn_compact_delta + off) = delta;
                 }
@@ -684,13 +729,13 @@ __device__ __forceinline__ void run_gdn_rec_verify(
                 if (tid == 0u && args.gdn_compact_a != nullptr) {
                     const uint64_t aoff =
                         static_cast<uint64_t>(ld.state_index) * args.gdn_compact_a_layer_stride +
-                        static_cast<uint64_t>(m) * gdn_val_heads + v_head;
+                        static_cast<uint64_t>(cur_row_base + m) * gdn_val_heads + v_head;
                     args.gdn_compact_a[aoff] = d_t;
                 }
                 if (tid < 128u && args.gdn_compact_k != nullptr) {
                     const uint64_t koff =
                         static_cast<uint64_t>(ld.state_index) * args.gdn_compact_k_layer_stride +
-                        static_cast<uint64_t>(m) * (gdn_val_heads * 128u) +
+                        static_cast<uint64_t>(cur_row_base + m) * (gdn_val_heads * 128u) +
                         static_cast<uint64_t>(v_head) * 128u + tid;
                     args.gdn_compact_k[koff] = k_row[tid];
                 }
@@ -705,7 +750,7 @@ __device__ __forceinline__ void run_gdn_rec_verify(
             }
             lds_barrier();
         }
-        if (args.gdn_defer_state_store == 0u) {
+        if (defer_mode == 0u) {
 #pragma unroll
             for (uint32_t r = 0u; r < kReps; ++r) {
                 const uint32_t kk = k_wave_base + r * kKStride + lane_k;
@@ -1933,9 +1978,11 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                         const uint32_t nb = (cta - 1u) & 3u;
                         const uint32_t w_sg = is_up ? ld.w_shared_up_proj : ld.w_shared_gate_proj;
                         if (nb < (args.weights[w_sg].rows >> 7u) && args.weights[w_sg].format != kEncBf16) {
+                            constexpr uint32_t sp_n = (kGrid >= 128u) ? 16u : 8u;
+                            constexpr uint32_t sp_m_stride = sp_n * 512u;
                             const float* yp = reinterpret_cast<const float*>(
                                 args.scratch + kQwen4_35bVerifyOffYprime) +
-                                (is_up ? (m_p * 8192u) : 0u) + nb * 128u;
+                                (is_up ? (m_p * sp_m_stride) : 0u) + nb * 128u;
                             const uint16_t* svh = static_cast<const uint16_t*>(args.weights[w_sg].payload.exl3.svh);
                             bf16_t* dst_sg = sc_bf16(
                                 is_up ? kQwen4_35bVerifyOffMoeSharedUp : kQwen4_35bVerifyOffMoeSharedGate);
@@ -1946,8 +1993,8 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                                     float* acc = s.u.exl3.accum + w * 128u;
                                     for (uint32_t i = lane; i < 128u; i += 32u) {
                                         float sum = 0.0f;
-                                        const float* myp = yp + (m0 + w) * 8192u + i;
-                                        for (uint32_t sp = 0u; sp < 16u; ++sp) sum += myp[sp * 512u];
+                                        const float* myp = yp + (m0 + w) * sp_m_stride + i;
+                                        for (uint32_t sp = 0u; sp < sp_n; ++sp) sum += myp[sp * 512u];
                                         acc[i] = sum;
                                     }
                                 }
@@ -2332,6 +2379,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                     constexpr uint32_t qsa_q_nb = kQsaQHeads * 4u;
                     constexpr uint32_t qsa_kv_nb = kQsaKvHeads * 2u;
                     const bool z_split2 =
+                        (kGrid >= 128u) &&
                         ld.is_gdn &&
                         (args.weights[ld.w_attn1].format != kEncBf16) &&
                         (args.weights[ld.w_attn1].rows == kQwen4_35bGdnValFeat) &&
@@ -2341,7 +2389,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                         : (ld.is_gdn ? (z_split2 ? 128u : (gdn_qkv_nb + gdn_z_nb))
                                      : (qsa_q_nb + 2u * qsa_kv_nb + 5u));
                 } else if (is_moe_shared_p1) {
-                    total_tasks = 128u;
+                    total_tasks = (kGrid >= 128u) ? 128u : 64u;
                 } else if (is_moe_p1) {
                     constexpr uint32_t moe_nb = kMoeInter >> 7u;
                     const uint32_t routed_tasks = args.verify_ctrl->unique_count * (2u * moe_nb);
@@ -2351,11 +2399,11 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                         (args.weights[ld.w_gate_experts].format != kEncBf16) &&
                         (args.weights[ld.w_up_experts].format != kEncBf16);
                     const uint32_t total_base = shared_tasks + routed_tasks;
-                    const uint32_t rem = total_base & 127u;
-                    if (p1_tail_ok && rem > 0u && rem <= 64u && rem <= routed_tasks) {
+                    const uint32_t rem = total_base % kGrid;
+                    if (p1_tail_ok && rem > 0u && rem <= (kGrid >> 1u) && rem <= routed_tasks) {
                         moe_full = routed_tasks - rem;
                         moe_rem = rem;
-                        moe_routed_split = (rem <= 32u) ? 4u : 2u;
+                        moe_routed_split = (rem <= (kGrid >> 2u)) ? 4u : 2u;
                         total_tasks = shared_tasks + moe_full + moe_rem * moe_routed_split;
                     } else {
                         moe_full = routed_tasks;
@@ -2366,11 +2414,11 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                     const uint32_t p2_kchunks = args.weights[ld.w_down_experts].cols >> 7u;
                     const bool p2_tail_ok =
                         (args.weights[ld.w_down_experts].format != kEncBf16) && (p2_kchunks >= 2u);
-                    moe_full = p2_total & ~127u;
-                    const uint32_t rem = p2_total & 127u;
-                    if (p2_tail_ok && rem > 0u && rem <= 64u) {
+                    const uint32_t rem = p2_total % kGrid;
+                    moe_full = p2_total - rem;
+                    if (p2_tail_ok && rem > 0u && rem <= (kGrid >> 1u)) {
                         moe_rem = rem;
-                        moe_routed_split = (rem <= 32u && p2_kchunks >= 4u) ? 4u : 2u;
+                        moe_routed_split = (rem <= (kGrid >> 2u) && p2_kchunks >= 4u) ? 4u : 2u;
                         total_tasks = moe_full + moe_rem * moe_routed_split;
                     } else {
                         total_tasks = p2_total;
@@ -2445,6 +2493,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                         } else if (ld.is_gdn) {
                             constexpr uint32_t gdn_qkv_nb = 2u * kGdnKeyHeads + kGdnValHeads;
                             const bool z_split2 =
+                                (kGrid >= 128u) &&
                                 (args.weights[ld.w_attn1].format != kEncBf16) &&
                                 (args.weights[ld.w_attn1].rows == kQwen4_35bGdnValFeat) &&
                                 (args.weights[ld.w_attn1].cols == kH);
@@ -2516,8 +2565,13 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                             s.u.exl3.out_off_lds[p_tid] = p_tid * out_m_stride;
                         }
                     } else if (is_moe_shared_p1) {
-                        const uint32_t slot_id = task >> 6u;
-                        const uint32_t u = task & 63u;
+                        constexpr uint32_t sp_n = (kGrid >= 128u) ? 16u : 8u;
+                        constexpr uint32_t sp_shift = (kGrid >= 128u) ? 6u : 5u;
+                        constexpr uint32_t sp_mask = (1u << sp_shift) - 1u;
+                        constexpr uint32_t kc_step = 16u / sp_n;
+                        constexpr uint32_t sp_m_stride = sp_n * 512u;
+                        const uint32_t slot_id = task >> sp_shift;
+                        const uint32_t u = task & sp_mask;
                         const bool is_up = (slot_id != 0u);
                         const uint32_t sp = u >> 2u;
                         task_w = is_up ? ld.w_shared_up_proj : ld.w_shared_gate_proj;
@@ -2528,11 +2582,11 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                         task_in = sc_bf16(kQwen4_35bVerifyOffMixed);
                         task_out = sc_bf16(
                             is_up ? kQwen4_35bVerifyOffMoeSharedUp : kQwen4_35bVerifyOffMoeSharedGate);
-                        kc0 = sp;
-                        kc1 = sp + 1u;
+                        kc0 = sp * kc_step;
+                        kc1 = kc0 + kc_step;
                         task_partial = yprime_split +
-                            (is_up ? (m_p * 8192u) : 0u) + sp * 512u + task_nb * 128u;
-                        partial_m_stride = 8192u;
+                            (is_up ? (m_p * sp_m_stride) : 0u) + sp * 512u + task_nb * 128u;
+                        partial_m_stride = sp_m_stride;
                         do_rotate = false;
                         if (args.weights[task_w].format == kEncBf16 && sp != 0u) {
                             active = false;
