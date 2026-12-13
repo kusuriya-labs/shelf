@@ -89,7 +89,8 @@ The canonical references for supported features, design specifications, and perf
 - [build.md](docs/user/build.md) — Requirements, build steps, CMake options, and ROCm troubleshooting
 - [quantize.md](docs/user/quantize.md) — EXL3-INT8 (`mul24`) and Ngram4 / Ngram5 conversion, verification, and quality checks
 - [compute.md](docs/user/compute.md) — `shelf-compute` (single-shot inference, `--serve-stdio`, DFlash2 / MTP / Prefix Cache)
-- [server.md](docs/user/server.md) — `shelf-server` (OpenAI-compatible API, agent integration, structured outputs)
+- [server.md](docs/user/server.md) — Chat Completions and Responses API (`/v1/responses`), replicas (`--data-parallel`), host KV offload (`--kv-vram-tokens`), and tiered caching (`--kv-tier-dir`)
+- [hy4_flash.md](docs/user/hy4_flash.md) — Hy4-flash placement and DFly2 settings
 - [multi-gpu.md](docs/user/multi-gpu.md) — Multi-GPU execution via PP / EP / TP and per-model support
 - [bench.md](docs/user/bench.md) — `shelf-bench` (`pp` / `tg` / `quality` / microbench)
 - [env_vars.md](docs/user/env_vars.md) — `SHELF_*` environment variable reference (canonical)

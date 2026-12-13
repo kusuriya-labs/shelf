@@ -38,6 +38,7 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
     out.max_seq_len = request.max_seq_len;
     out.plamo_max_seq_len = caps.max_context_limit;
     out.supports_rotg4_kv = caps.supports_rotg4_kv;
+    out.fixed_auto_context = caps.fixed_auto_context;
     out.private_target_weights =
         caps.spec.dflash2_supports_private_weights ? request.private_target_weights : false;
     out.private_target_lm_head =

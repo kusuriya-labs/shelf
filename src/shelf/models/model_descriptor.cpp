@@ -336,6 +336,7 @@ ModelCapabilities make_plamo3_capabilities() {
     caps.supports_looped_adapter = false;
     caps.supports_rotg4_kv = false;
     caps.max_context_limit = 2048u;
+    caps.fixed_auto_context = true;
     caps.allow_rope_override = false;
     caps.embed_tensor_name = "model.embed_tokens.weight";
     caps.lm_head_tensor_name = "lm_head.weight";

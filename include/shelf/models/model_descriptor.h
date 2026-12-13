@@ -79,6 +79,7 @@ struct ModelCapabilities {
     bool supports_looped_adapter = false;
     bool supports_rotg4_kv = true;
     std::uint32_t max_context_limit = 0u;
+    bool fixed_auto_context = false;
     bool allow_rope_override = true;
     std::string embed_tensor_name;
     std::string lm_head_tensor_name;

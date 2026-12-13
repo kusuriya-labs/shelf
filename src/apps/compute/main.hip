@@ -122,8 +122,7 @@ int main(int argc, char** argv) {
     config.ngram.max_match = static_cast<uint32_t>(opt.ngram_max_match);
     config.ngram.stats = opt.ngram_stats != 0;
     config.max_seq_len = static_cast<uint32_t>(opt.max_seq_len);
-    config.max_seq_len_auto = opt.max_seq_len_auto &&
-        resolved.model_class != shelf::models::ModelClass::Plamo3;
+    config.max_seq_len_auto = opt.max_seq_len_auto && !resolved.fixed_auto_context;
     config.max_concurrent_requests = static_cast<uint32_t>(opt.max_concurrent_requests);
     config.prefill_decode_interval = static_cast<uint32_t>(opt.prefill_decode_interval);
     if (opt.arena_gib_auto) {

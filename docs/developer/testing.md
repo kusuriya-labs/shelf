@@ -10,6 +10,8 @@ required の集合は `cmake/tests.cmake` の `required` label と
 `shelf-required-tests` target が正本である。件数は build 構成
 （benchmark build の有無）で変わるため、ここに固定しない。
 
+`test_local_runtime_lifecycle` は CPU でメモリ計画と未初期化時の終了処理を検査する。実際の GPU アリーナで KV プールの確保に失敗した後の状態と終了処理は、`gpu1` の必須テスト `test_local_runtime_kv_failure` が検査する。
+
 一覧の取得:
 
 ```bash

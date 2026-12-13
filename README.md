@@ -87,7 +87,8 @@ hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8 --revision ple-ngram4 \
 - [build.md](docs/user/build.md) — 要件・ビルド手順・CMake オプション・ROCm トラブルシュート
 - [quantize.md](docs/user/quantize.md) — EXL3-INT8（mul24）・Ngram4 / Ngram5 の変換・検証・品質確認
 - [compute.md](docs/user/compute.md) — `shelf-compute`（単発推論・`--serve-stdio`・DFlash2 / MTP / Prefix Cache）
-- [server.md](docs/user/server.md) — `shelf-server`（OpenAI 互換 API・エージェント接続・構造化出力）
+- [server.md](docs/user/server.md) — `shelf-server` の Chat Completions・Responses API（`/v1/responses`）、複数レプリカ（`--data-parallel`）、KV のホスト退避（`--kv-vram-tokens`）と階層キャッシュ（`--kv-tier-dir`）
+- [hy4_flash.md](docs/user/hy4_flash.md) — Hy4-flash の配置と DFly2 の設定
 - [multi-gpu.md](docs/user/multi-gpu.md) — PP / EP / TP によるマルチ GPU 実行とモデル別対応
 - [bench.md](docs/user/bench.md) — `shelf-bench`（`pp` / `tg` / `quality` / microbench）
 - [env_vars.md](docs/user/env_vars.md) — `SHELF_*` 環境変数リファレンス（正本）

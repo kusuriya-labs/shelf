@@ -454,6 +454,7 @@ shelf_add_test(NAME test_program_workspace_lifetime SOURCE unit/test_program_wor
 shelf_add_test(NAME test_program_pass SOURCE unit/test_program_pass.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
 shelf_add_test(NAME test_memory_plan SOURCE unit/test_memory_plan.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime shelf_inference_state)
 shelf_add_test(NAME test_local_runtime_lifecycle SOURCE unit/test_local_runtime_lifecycle.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime)
+shelf_add_test(NAME test_local_runtime_kv_failure SOURCE unit/test_local_runtime_kv_failure.cpp LABELS "gpu1;required" TIMEOUT 30 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35_runtime)
 shelf_add_test(NAME test_model_definition_contract SOURCE unit/test_model_definition_contract.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime)
 shelf_add_test(NAME test_grouped_row_shape SOURCE unit/test_grouped_row_shape.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
 shelf_add_test(NAME test_program_moe_plan SOURCE unit/test_program_moe_plan.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)

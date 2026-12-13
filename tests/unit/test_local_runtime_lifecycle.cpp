@@ -225,26 +225,6 @@ int main() {
         check(!unbound.kv_pool_ready(), "failure: no KV pool after rejection");
         check(!unbound.executor_ready(), "failure: no executor after rejection");
 
-        // A KV pool that cannot be allocated leaves the runtime without one.
-        auto arena_result = shelf::gpu::GpuArena::create(0, 64ull * 1024ull * 1024ull);
-        if (arena_result.ok()) {
-            auto arena = arena_result.release();
-            hipStream_t stream = nullptr;
-            check(hipStreamCreate(&stream) == hipSuccess, "failure: stream creates");
-            rt::LocalRuntime local;
-            local.bind(0, stream, arena);
-            check(!local.create_kv_pool(1u << 30u, 16u, 1u, 1u, 16u,
-                                        shelf::kernel::KVCacheDType::BF16, {})
-                       .ok(),
-                  "failure: an oversized KV pool is rejected");
-            check(!local.kv_pool_ready(), "failure: no KV pool after an allocation failure");
-            check(!local.executor_ready(),
-                  "failure: no executor without a KV pool");
-            check(local.shutdown().ok(), "failure: shutdown after a failed allocation");
-            check(local.shutdown().ok(), "failure: shutdown stays idempotent");
-            check(hipStreamDestroy(stream) == hipSuccess, "failure: stream destroys");
-        }
-
         // A runtime that never bound still shuts down cleanly after a rejected prepare.
         rt::LocalRuntime untouched;
         auto tiny = compile_and_prepare(1024u);
