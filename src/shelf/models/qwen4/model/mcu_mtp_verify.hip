@@ -35,7 +35,7 @@ using ::shelf::runtime::WeightSlot;
 constexpr uint32_t kMtpPlanNodes = 48u;
 constexpr uint32_t kMtpSingleStartPc = 34u;
 constexpr uint32_t kMtpEndPc = 47u;
-constexpr uint32_t kMtpVariants = 13u;
+constexpr uint32_t kMtpVariants = 14u;
 constexpr uint32_t kMtpVerifyGrid = 128u;
 constexpr uint32_t kMtpEmittedRingCap = 512u;
 
@@ -104,6 +104,7 @@ struct McuMtpVerifyRuntime {
     mcu::GpuMcuAqlQueue queue;
     mcu::GpuMcuAqlCodeObject co_verify_rotg4;
     mcu::GpuMcuAqlCodeObject co_verify_bf16;
+    mcu::GpuMcuAqlCodeObject co_verify_fp8;
     mcu::GpuMcuAqlCodeObject co_hs_rot_prep;
     mcu::GpuMcuAqlCodeObject co_hs_fwd_r4;
     mcu::GpuMcuAqlCodeObject co_hs_pick;
@@ -206,9 +207,11 @@ struct McuMtpVerifyRuntime {
             queue, img_hs.data, img_hs.bytes, mcu::kGpuMcuHeadScreenFwdR1Symbol);
         auto r12 = mcu::GpuMcuAqlCodeObject::load_memory(
             queue, img_ple.data, img_ple.bytes, mcu::kGpuMcuPleGatherNgram4Symbol);
+        auto r13 = mcu::GpuMcuAqlCodeObject::load_memory(
+            queue, img_v.data, img_v.bytes, mcu::kGpuMcuQwen4VerifyFp8G124Symbol);
         if (!r0.ok() || !r1.ok() || !r2.ok() || !r3.ok() || !r4.ok() ||
             !r5.ok() || !r6.ok() || !r7.ok() || !r8.ok() || !r9.ok() ||
-            !r10.ok() || !r11.ok() || !r12.ok()) {
+            !r10.ok() || !r11.ok() || !r12.ok() || !r13.ok()) {
             (void)shutdown();
             return Status::invalid_state("failed to load MTP GPU-MCU HSACO kernels",
                                          __FILE__, __LINE__);
@@ -226,6 +229,7 @@ struct McuMtpVerifyRuntime {
         co_mtp_draft = r10.release();
         co_hs_fwd_r1 = r11.release();
         co_ple_gather = r12.release();
+        co_verify_fp8 = r13.release();
 
         constexpr uint32_t kKernargSlots = 64u;
         constexpr std::size_t kSlotStride = 512u;
@@ -408,6 +412,7 @@ struct McuMtpVerifyRuntime {
             mcu::make_kernel_variant(10u, co_mtp_draft.metadata(), 0u, 256u, kMtpVerifyGrid, wp),
             mcu::make_kernel_variant(11u, co_hs_fwd_r1.metadata(), 0u, 128u, 1940u, wp),
             mcu::make_kernel_variant(12u, co_ple_gather.metadata(), 0u, 256u, 2u, wp),
+            mcu::make_kernel_variant(13u, co_verify_fp8.metadata(), 0u, 256u, kMtpVerifyGrid, wp),
         };
         std::array<mcu::GpuMcuRetainedPacket, kMtpVariants> h_ret{};
         for (uint32_t i = 0u; i < kMtpVariants; ++i) h_ret[i] = h_vars[i].packet;
@@ -547,6 +552,7 @@ struct McuMtpVerifyRuntime {
             host_emitted_ring = nullptr;
             dev_emitted_ring = nullptr;
         }
+        note(co_verify_fp8.shutdown());
         note(co_ple_gather.shutdown());
         note(co_hs_fwd_r1.shutdown());
         note(co_mtp_draft.shutdown());
@@ -698,7 +704,8 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         ctx.head_screen_source == nullptr ||
         ctx.head_screen_mode != krn::HeadScreenMode::Bit3 ||
         (base_verify_args.kv_dtype != krn::KVCacheDType::ROTG4 &&
-         base_verify_args.kv_dtype != krn::KVCacheDType::BF16)) {
+         base_verify_args.kv_dtype != krn::KVCacheDType::BF16 &&
+         base_verify_args.kv_dtype != krn::KVCacheDType::FP8_E4M3)) {
         return false;
     }
 
@@ -1068,7 +1075,8 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     const uint32_t rollback_grid_x =
         48u + p.rollback_args.qsa_num_states + p.rollback_args.ple_num_states;
     const uint16_t verify_var =
-        base_verify_args.kv_dtype == krn::KVCacheDType::ROTG4 ? 0u : 1u;
+        base_verify_args.kv_dtype == krn::KVCacheDType::ROTG4 ? 0u
+        : (base_verify_args.kv_dtype == krn::KVCacheDType::FP8_E4M3 ? 13u : 1u);
 
     std::array<mcu::McuRuntimeNodeBinding, kMtpPlanNodes> h_bind{};
     for (uint32_t i = 0u; i < kMtpPlanNodes; ++i) {

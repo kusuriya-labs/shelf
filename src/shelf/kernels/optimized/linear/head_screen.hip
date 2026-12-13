@@ -1704,6 +1704,88 @@ __device__ __forceinline__ void mcu_head_screen_fwd_body(
     }
 }
 
+template <int PF>
+__device__ __forceinline__ void mcu_head_screen_fwd_r1_bit1_body(
+    const uint4* __restrict__ codes,
+    const uint16_t* __restrict__ scales,
+    const _Float16* __restrict__ xh,
+    const float* __restrict__ gscale,
+    const float* __restrict__ gbias,
+    float* __restrict__ bmax,
+    uint32_t vocab,
+    uint32_t hidden) {
+    __shared__ float wmax[4];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t groups = hidden >> 7u;
+    const uint32_t nb = vocab >> 7u;
+    const uint32_t j = blockIdx.x * 128u + tid;
+
+    float out = 0.0f;
+    const uint4* col = codes + j;
+    uint4 ring[PF];
+    uint16_t ring_s[PF];
+#pragma unroll
+    for (int p = 0; p < PF; ++p) {
+        const uint32_t g = static_cast<uint32_t>(p) < groups ? static_cast<uint32_t>(p) : (groups - 1u);
+        ring[p] = nt_load_u4(col + static_cast<size_t>(3u * g + 2u) * vocab);
+        ring_s[p] = scales[static_cast<size_t>(g) * vocab + j];
+    }
+
+    constexpr float kBiasScale = 1026.0f / 1027.5f;
+    for (uint32_t g0 = 0u; g0 < groups; g0 += static_cast<uint32_t>(PF)) {
+#pragma unroll
+        for (int pp = 0; pp < PF; ++pp) {
+            const uint32_t g = g0 + static_cast<uint32_t>(pp);
+            const uint4 cur2 = ring[pp];
+            const float sw = f16_bits_to_f32(ring_s[pp]);
+            const uint32_t gn = g + static_cast<uint32_t>(PF);
+            if (gn < groups) {
+                ring[pp] = nt_load_u4(col + static_cast<size_t>(3u * gn + 2u) * vocab);
+                ring_s[pp] = scales[static_cast<size_t>(gn) * vocab + j];
+            }
+            float acc = 0.0f;
+#pragma clang loop unroll(disable)
+            for (int h = 0; h < 2; ++h) {
+#pragma clang loop unroll(disable)
+                for (int q = 0; q < 4; ++q) {
+                    const uint32_t k0 = g * 128u + static_cast<uint32_t>(h * 64 + q * 16);
+                    const uint32_t hw = u4_lane(cur2, h * 2 + (q >> 1));
+                    const uint32_t hs = (q & 1) ? ((hw >> 6u) & 0x03fc03fcu) : ((hw & 0x00ff00ffu) << 2u);
+#if SHELF_HEAD_SCREEN_GFX12
+                    const cu32p xr = (cu32p)(xh + k0);
+#else
+                    const uint32_t* xr = reinterpret_cast<const uint32_t*>(xh + k0);
+#endif
+#pragma unroll
+                    for (int p = 0; p < 8; ++p) {
+                        const uint32_t hb = 0x64006400u | ((hs >> static_cast<uint32_t>(p)) & 0x00040004u);
+                        acc = fdot2_pair(hb, xr[p], acc);
+                    }
+                }
+            }
+#if SHELF_HEAD_SCREEN_GFX12
+            const float gs = ((cf32p)gscale)[g];
+            const float gb = ((cf32p)gbias)[g];
+#else
+            const float gs = gscale[g];
+            const float gb = gbias[g];
+#endif
+            out += (sw * gs) * (acc - gb * kBiasScale);
+        }
+    }
+
+    float m = (out == out) ? out : -INFINITY;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
+    if (lane == 0u) wmax[wave] = m;
+    lds_sync();
+    if (bmax != nullptr && tid == 0u) {
+        bmax[blockIdx.x] = fmaxf(fmaxf(wmax[0], wmax[1]), fmaxf(wmax[2], wmax[3]));
+    }
+}
+
 extern "C" __global__ __launch_bounds__(128)
 void shelf_gpu_mcu_head_screen_rotate_prep(
     const ::shelf::runtime::gpu_mcu::McuHeadScreenVerifyArgs* a) {
@@ -1795,14 +1877,14 @@ void shelf_gpu_mcu_head_screen_fwd_r1(
     const uint32_t hot = a->hot;
     const ScratchOffsets off = compute_scratch_offsets(rows, vocab, hidden, hot);
     auto* sb = static_cast<uint8_t*>(a->scratch);
-    mcu_head_screen_fwd_body<1, 1>(
+    mcu_head_screen_fwd_r1_bit1_body<1>(
         static_cast<const uint4*>(a->screen_codes),
         a->screen_scales,
         reinterpret_cast<const _Float16*>(sb + off.xh),
         reinterpret_cast<const float*>(sb + off.gscale),
         reinterpret_cast<const float*>(sb + off.gbias),
         reinterpret_cast<float*>(sb + off.bmax),
-        rows, vocab, hidden);
+        vocab, hidden);
     ::shelf::runtime::gpu_mcu::mcu_chain_done();
 }
 

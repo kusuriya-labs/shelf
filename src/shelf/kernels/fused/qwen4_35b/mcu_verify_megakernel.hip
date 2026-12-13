@@ -1,5 +1,7 @@
 #if defined(SHELF_GPU_MCU_HSACO)
+#include <shelf/quantization/codec/e4m3_detail.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
+#include <hip/hip_fp8.h>
 #include "detail/common_device.h"
 #include "detail/mcu_exl3_dotm.h"
 #include "detail/mcu_qsa_batch.h"
@@ -1103,26 +1105,31 @@ __device__ __forceinline__ void hc_down_fast_m(
             acc_m(3u, a3);
         }
     }
-    auto fin_m = [&](uint32_t m_i, float am) {
-        if (m_i < m_count) {
 #pragma unroll
-            for (uint32_t off = 16u; off > 0u; off >>= 1u) am += __shfl_down(am, off, 32);
-            if (lane == 0u) s.red[warp] = am;
-            lds_barrier();
-            if (tid < 2u) {
-                const float raw = __bfloat162float(__float2bfloat16(
-                    s.red[tid * 4u + 0u] + s.red[tid * 4u + 1u] +
-                    s.red[tid * 4u + 2u] + s.red[tid * 4u + 3u]));
-                const float v = raw * (1.0f / static_cast<float>(kHc));
-                out_base[m_i * 256u + rc * 2u + tid] = to_bf16(v / (1.0f + __expf(-v)));
-            }
-            lds_barrier();
-        }
-    };
-    fin_m(0u, a0);
-    fin_m(1u, a1);
-    fin_m(2u, a2);
-    fin_m(3u, a3);
+    for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+        a0 += __shfl_down(a0, off, 32);
+        if (m_count > 1u) a1 += __shfl_down(a1, off, 32);
+        if (m_count > 2u) a2 += __shfl_down(a2, off, 32);
+        if (m_count > 3u) a3 += __shfl_down(a3, off, 32);
+    }
+    if (lane == 0u) {
+        s.red[0u * 8u + warp] = a0;
+        if (m_count > 1u) s.red[1u * 8u + warp] = a1;
+        if (m_count > 2u) s.red[2u * 8u + warp] = a2;
+        if (m_count > 3u) s.red[3u * 8u + warp] = a3;
+    }
+    lds_barrier();
+    if (tid < m_count * 2u) {
+        const uint32_t m_i = tid >> 1u;
+        const uint32_t sub = tid & 1u;
+        const uint32_t base = m_i * 8u + sub * 4u;
+        const float raw = __bfloat162float(__float2bfloat16(
+            s.red[base + 0u] + s.red[base + 1u] +
+            s.red[base + 2u] + s.red[base + 3u]));
+        const float v = raw * (1.0f / static_cast<float>(kHc));
+        out_base[m_i * 256u + rc * 2u + sub] = to_bf16(v / (1.0f + __expf(-v)));
+    }
+    if (rc + kGrid < 128u) lds_barrier();
     }
 }
 
@@ -1149,7 +1156,7 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
         static_cast<const uint8_t*>(up_w.payload.block.codes) + lane * 8u) : nullptr;
     ConstGlobalPtr<uint16_t> wscales_base = is_i8 ? as_global(
         static_cast<const uint16_t*>(up_w.payload.block.scales) + (lane >> 2u)) : nullptr;
-    if (is_i8 && m_count <= 3u) {
+    if (m_count <= 3u) {
         for (uint32_t m_i = 0u; m_i < m_count; ++m_i) {
             hcl_lds[m_i * 256u + tid] = static_cast<short>(hc_low[m_i * 256u + tid].data);
         }
@@ -1159,48 +1166,85 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
         const uint4 xv2 = (m_count > 2u) ? *reinterpret_cast<const uint4*>(hcl_lds + 2u * 256u + lane * 8u) : xv0;
         for (uint32_t i = global_warp; i < kH; i += kGrid * 8u) {
             float mix0 = 0.0f, mix1 = 0.0f, mix2 = 0.0f;
-            const uint2 wi0 = load_nt_u2(wcodes_base + static_cast<uint64_t>(0u * kH + i) * 256u);
-            const uint2 wi1 = load_nt_u2(wcodes_base + static_cast<uint64_t>(1u * kH + i) * 256u);
-            const uint2 wi2 = load_nt_u2(wcodes_base + static_cast<uint64_t>(2u * kH + i) * 256u);
-            const uint2 wi3 = load_nt_u2(wcodes_base + static_cast<uint64_t>(3u * kH + i) * 256u);
-            const float sw0 = f16_bits_to_f32(wscales_base[static_cast<uint64_t>(0u * kH + i) * 8u]);
-            const float sw1 = f16_bits_to_f32(wscales_base[static_cast<uint64_t>(1u * kH + i) * 8u]);
-            const float sw2 = f16_bits_to_f32(wscales_base[static_cast<uint64_t>(2u * kH + i) * 8u]);
-            const float sw3 = f16_bits_to_f32(wscales_base[static_cast<uint64_t>(3u * kH + i) * 8u]);
-            const uint2 wis[4] = {wi0, wi1, wi2, wi3};
-            const float sws[4] = {sw0, sw1, sw2, sw3};
+            if (is_i8) {
+                const uint2 wi0 = load_nt_u2(wcodes_base + static_cast<uint64_t>(0u * kH + i) * 256u);
+                const uint2 wi1 = load_nt_u2(wcodes_base + static_cast<uint64_t>(1u * kH + i) * 256u);
+                const uint2 wi2 = load_nt_u2(wcodes_base + static_cast<uint64_t>(2u * kH + i) * 256u);
+                const uint2 wi3 = load_nt_u2(wcodes_base + static_cast<uint64_t>(3u * kH + i) * 256u);
+                const float sw0 = f16_bits_to_f32(wscales_base[static_cast<uint64_t>(0u * kH + i) * 8u]);
+                const float sw1 = f16_bits_to_f32(wscales_base[static_cast<uint64_t>(1u * kH + i) * 8u]);
+                const float sw2 = f16_bits_to_f32(wscales_base[static_cast<uint64_t>(2u * kH + i) * 8u]);
+                const float sw3 = f16_bits_to_f32(wscales_base[static_cast<uint64_t>(3u * kH + i) * 8u]);
+                const uint2 wis[4] = {wi0, wi1, wi2, wi3};
+                const float sws[4] = {sw0, sw1, sw2, sw3};
 #pragma unroll
-            for (uint32_t h = 0u; h < kHc; ++h) {
-                const uint32_t r = h * kH + i;
-                const uint32_t wp0 = i8x2_to_bf16x2(wis[h].x, 0u);
-                const uint32_t wp1 = i8x2_to_bf16x2(wis[h].x, 16u);
-                const uint32_t wp2 = i8x2_to_bf16x2(wis[h].y, 0u);
-                const uint32_t wp3 = i8x2_to_bf16x2(wis[h].y, 16u);
-                auto dot_i8 = [&](const uint4& xv) -> float {
-                    float am = mcu_fdot2_bf16(wp0, xv.x, 0.0f);
-                    am = mcu_fdot2_bf16(wp1, xv.y, am);
-                    am = mcu_fdot2_bf16(wp2, xv.z, am);
-                    am = mcu_fdot2_bf16(wp3, xv.w, am);
-                    return am * sws[h];
-                };
-                float a0 = dot_i8(xv0);
-                float a1 = (m_count > 1u) ? dot_i8(xv1) : 0.0f;
-                float a2 = (m_count > 2u) ? dot_i8(xv2) : 0.0f;
-#pragma unroll
-                for (uint32_t off = 16u; off > 0u; off >>= 1u) {
-                    a0 += __shfl_down(a0, off, 32);
-                    if (m_count > 1u) a1 += __shfl_down(a1, off, 32);
-                    if (m_count > 2u) a2 += __shfl_down(a2, off, 32);
-                }
-                if (lane == 0u) {
-                    auto apply_mix = [&](uint32_t m_i, float am, float& mix_acc) {
-                        const bf16_t up_bf = to_bf16(am);
-                        const float g = 1.0f / (1.0f + __expf(-bf16_ptr(&up_bf)));
-                        mix_acc += g * bf16_ptr(normed + m_i * kW + r);
+                for (uint32_t h = 0u; h < kHc; ++h) {
+                    const uint32_t r = h * kH + i;
+                    const uint32_t wp0 = i8x2_to_bf16x2(wis[h].x, 0u);
+                    const uint32_t wp1 = i8x2_to_bf16x2(wis[h].x, 16u);
+                    const uint32_t wp2 = i8x2_to_bf16x2(wis[h].y, 0u);
+                    const uint32_t wp3 = i8x2_to_bf16x2(wis[h].y, 16u);
+                    auto dot_i8 = [&](const uint4& xv) -> float {
+                        float am = mcu_fdot2_bf16(wp0, xv.x, 0.0f);
+                        am = mcu_fdot2_bf16(wp1, xv.y, am);
+                        am = mcu_fdot2_bf16(wp2, xv.z, am);
+                        am = mcu_fdot2_bf16(wp3, xv.w, am);
+                        return am * sws[h];
                     };
-                    apply_mix(0u, a0, mix0);
-                    if (m_count > 1u) apply_mix(1u, a1, mix1);
-                    if (m_count > 2u) apply_mix(2u, a2, mix2);
+                    float a0 = dot_i8(xv0);
+                    float a1 = (m_count > 1u) ? dot_i8(xv1) : 0.0f;
+                    float a2 = (m_count > 2u) ? dot_i8(xv2) : 0.0f;
+#pragma unroll
+                    for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+                        a0 += __shfl_down(a0, off, 32);
+                        if (m_count > 1u) a1 += __shfl_down(a1, off, 32);
+                        if (m_count > 2u) a2 += __shfl_down(a2, off, 32);
+                    }
+                    if (lane == 0u) {
+                        auto apply_mix = [&](uint32_t m_i, float am, float& mix_acc) {
+                            const bf16_t up_bf = to_bf16(am);
+                            const float g = 1.0f / (1.0f + __expf(-bf16_ptr(&up_bf)));
+                            mix_acc += g * bf16_ptr(normed + m_i * kW + r);
+                        };
+                        apply_mix(0u, a0, mix0);
+                        if (m_count > 1u) apply_mix(1u, a1, mix1);
+                        if (m_count > 2u) apply_mix(2u, a2, mix2);
+                    }
+                }
+            } else {
+                const uint4 wv0 = __builtin_bit_cast(uint4, load_nt_s8(wbf_base + static_cast<uint64_t>(0u * kH + i) * 256u));
+                const uint4 wv1 = __builtin_bit_cast(uint4, load_nt_s8(wbf_base + static_cast<uint64_t>(1u * kH + i) * 256u));
+                const uint4 wv2 = __builtin_bit_cast(uint4, load_nt_s8(wbf_base + static_cast<uint64_t>(2u * kH + i) * 256u));
+                const uint4 wv3 = __builtin_bit_cast(uint4, load_nt_s8(wbf_base + static_cast<uint64_t>(3u * kH + i) * 256u));
+                const uint4 wvs[4] = {wv0, wv1, wv2, wv3};
+#pragma unroll
+                for (uint32_t h = 0u; h < kHc; ++h) {
+                    const uint32_t r = h * kH + i;
+                    auto dot_bf = [&](const uint4& xv) -> float {
+                        float am = mcu_fdot2_bf16(wvs[h].x, xv.x, 0.0f);
+                        am = mcu_fdot2_bf16(wvs[h].y, xv.y, am);
+                        am = mcu_fdot2_bf16(wvs[h].z, xv.z, am);
+                        return mcu_fdot2_bf16(wvs[h].w, xv.w, am);
+                    };
+                    float a0 = dot_bf(xv0);
+                    float a1 = (m_count > 1u) ? dot_bf(xv1) : 0.0f;
+                    float a2 = (m_count > 2u) ? dot_bf(xv2) : 0.0f;
+#pragma unroll
+                    for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+                        a0 += __shfl_down(a0, off, 32);
+                        if (m_count > 1u) a1 += __shfl_down(a1, off, 32);
+                        if (m_count > 2u) a2 += __shfl_down(a2, off, 32);
+                    }
+                    if (lane == 0u) {
+                        auto apply_mix = [&](uint32_t m_i, float am, float& mix_acc) {
+                            const bf16_t up_bf = to_bf16(am);
+                            const float g = 1.0f / (1.0f + __expf(-bf16_ptr(&up_bf)));
+                            mix_acc += g * bf16_ptr(normed + m_i * kW + r);
+                        };
+                        apply_mix(0u, a0, mix0);
+                        if (m_count > 1u) apply_mix(1u, a1, mix1);
+                        if (m_count > 2u) apply_mix(2u, a2, mix2);
+                    }
                 }
             }
             if (lane == 0u) {
@@ -1488,7 +1532,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
 
     for (uint32_t li = 0u; li <= args.layer_count; ++li) {
         const bool is_final_mixer = (li == args.layer_count);
-        const uint32_t layer_tid = kKvDType == KVCacheDType::ROTG4 && kTpSize == 1u ? vector_live_u32(tid) : tid;
+        const uint32_t layer_tid = vector_live_u32(tid);
         if (layer_tid < sizeof(Qwen4_35bLayerDesc) / 4u) {
             const uint32_t* src_ld = reinterpret_cast<const uint32_t*>(
                 args.layers + (is_final_mixer ? 0u : li));
@@ -2901,6 +2945,13 @@ extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_pe
 void shelf_gpu_mcu_qwen4_35b_verify_bf16_g124(const Qwen4_35bMegakernelArgs* in_args) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
     qwen4_35b_verify_megakernel_body<KVCacheDType::BF16, 1u, false>(in_args);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(10, 12)))
+void shelf_gpu_mcu_qwen4_35b_verify_fp8_g124(const Qwen4_35bMegakernelArgs* in_args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    qwen4_35b_verify_megakernel_body<KVCacheDType::FP8_E4M3, 1u, false>(in_args);
     ::shelf::runtime::gpu_mcu::mcu_chain_done();
 }
 

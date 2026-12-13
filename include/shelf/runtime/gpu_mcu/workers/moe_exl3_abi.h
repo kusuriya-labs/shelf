@@ -99,6 +99,8 @@ inline constexpr const char* kGpuMcuQwen4VerifyRotG4G124Symbol =
     "shelf_gpu_mcu_qwen4_35b_verify_rotg4_g124";
 inline constexpr const char* kGpuMcuQwen4VerifyBf16G124Symbol =
     "shelf_gpu_mcu_qwen4_35b_verify_bf16_g124";
+inline constexpr const char* kGpuMcuQwen4VerifyFp8G124Symbol =
+    "shelf_gpu_mcu_qwen4_35b_verify_fp8_g124";
 inline constexpr const char* kGpuMcuQwen4MtpDraftFp8Symbol =
     "shelf_gpu_mcu_qwen4_35b_mtp_draft_fp8";
 inline constexpr const char* kGpuMcuHeadScreenRotatePrepSymbol =
