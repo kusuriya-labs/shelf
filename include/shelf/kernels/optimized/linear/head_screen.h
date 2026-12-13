@@ -53,6 +53,10 @@ struct HeadScreenArgs {
     uint32_t hot;
     HeadScreenMode mode;
     bool mask_unselected_logits = false;
+    int32_t* topk_ids = nullptr;
+    float* topk_logits = nullptr;
+    uint32_t topk_k = 0u;
+    int32_t topk_id_offset = 0;
 };
 
 hipError_t launch_head_screen_exl3_mul24(const HeadScreenArgs& args, hipStream_t stream);

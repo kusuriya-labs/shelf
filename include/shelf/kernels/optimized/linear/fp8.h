@@ -107,4 +107,49 @@ hipError_t launch_gemm_fp8_finegrained_w8a8_grouped(
     uint32_t group_capacity,
     hipStream_t stream);
 
+hipError_t launch_gemm_fp8_finegrained_w8a8_qkv_bf16(
+    const uint8_t* w0_codes,
+    const float* w0_scales,
+    uint32_t n0,
+    uint32_t w0_scale_stride_bytes,
+    bf16_t* out0,
+    uint32_t out0_row_stride,
+    const uint8_t* w1_codes,
+    const float* w1_scales,
+    uint32_t n1,
+    uint32_t w1_scale_stride_bytes,
+    bf16_t* out1,
+    uint32_t out1_row_stride,
+    const uint8_t* w2_codes,
+    const float* w2_scales,
+    uint32_t n2,
+    uint32_t w2_scale_stride_bytes,
+    bf16_t* out2,
+    uint32_t out2_row_stride,
+    const int8_t* activation_codes,
+    const float* activation_scales,
+    uint32_t rows,
+    uint32_t k_padded,
+    uint32_t activation_code_stride_bytes,
+    uint32_t activation_scale_stride_bytes,
+    hipStream_t stream);
+
+hipError_t launch_gemm_fp8_finegrained_w8a8_gate_up_swiglu_bf16(
+    const uint8_t* gate_codes,
+    const float* gate_scales,
+    uint32_t gate_scale_stride_bytes,
+    const uint8_t* up_codes,
+    const float* up_scales,
+    uint32_t up_scale_stride_bytes,
+    const int8_t* activation_codes,
+    const float* activation_scales,
+    bf16_t* output,
+    uint32_t rows,
+    uint32_t out_features,
+    uint32_t k_padded,
+    uint32_t activation_code_stride_bytes,
+    uint32_t activation_scale_stride_bytes,
+    uint32_t output_row_stride,
+    hipStream_t stream);
+
 }  // namespace shelf::kernel

@@ -355,6 +355,19 @@ using ExternalInputDeviceLauncher =
     std::function<Status(const std::uint64_t* row_ids_device, bf16_t* output_device,
                          std::uint32_t rows, hipStream_t stream)>;
 
+using ExternalInputDeviceSlicePreparer =
+    std::function<Status(const ScheduledBatch&, void* slices_host,
+                         std::size_t capacity)>;
+
+using ExternalInputDeviceRowIdLauncher =
+    std::function<Status(const void* slices_device, std::uint32_t request_count,
+                         const std::int32_t* token_ids_device,
+                         std::uint64_t* row_ids_device, hipStream_t stream)>;
+
+using ExternalInputAppendHistoryHandler =
+    std::function<Status(::shelf::state::SequenceSlotId slot, std::uint32_t position,
+                         std::span<const std::int32_t> tokens)>;
+
 struct GraphCacheSlot {
     hipGraphExec_t exec = nullptr;
     uint32_t token_count = 0;
@@ -384,6 +397,7 @@ struct GraphCacheSlot {
     uint8_t sampled_ids_only = 0;
     bool has_external_input = false;
     bool use_device_external_input = false;
+    bool use_device_token_external_input = false;
     bool block_mask_all_ones = false;
     uint32_t capture_rows = 0;
     const void* gdn_conv_history = nullptr;
@@ -418,6 +432,8 @@ struct GraphCacheSlot {
     uint64_t external_input_staging_bytes = 0;
     const void* external_input_row_ids_device_ptr = nullptr;
     uint64_t external_input_row_ids_staging_bytes = 0;
+    const void* external_input_device_slices_device_ptr = nullptr;
+    uint64_t external_input_device_slices_staging_bytes = 0;
     const void* graph_token_bitmask_staging_ptr = nullptr;
     uint64_t graph_token_bitmask_staging_bytes = 0;
     const void* presence_rows_ptr = nullptr;
@@ -496,7 +512,11 @@ struct Executor {
     ExternalInputStatelessFn external_input_stateless;
     ExternalInputDevicePreparer external_input_device_preparer;
     ExternalInputDeviceLauncher external_input_device_launcher;
+    ExternalInputDeviceSlicePreparer external_input_device_slice_preparer;
+    ExternalInputDeviceRowIdLauncher external_input_device_row_id_launcher;
+    ExternalInputAppendHistoryHandler external_input_append_history;
     uint32_t external_input_row_id_stride = 0u;
+    uint32_t external_input_device_slice_bytes = 0u;
     uint32_t external_input_history_tokens = 2u;
     // Runs after a batch has completed and before the next one is submitted. The Qwen4Exp
     // expert cache uses it to update residency from the routing the batch produced.
@@ -563,6 +583,9 @@ struct Executor {
     void* external_input_row_ids_staging = nullptr;
     void* external_input_row_ids_device = nullptr;
     size_t external_input_row_ids_staging_bytes = 0;
+    void* external_input_device_slices_staging = nullptr;
+    void* external_input_device_slices_device = nullptr;
+    size_t external_input_device_slices_staging_bytes = 0;
     // Optional per-row block mask for the drafter-wide attention (MTP sliding window).
     gpu::Tensor input_mask;
 

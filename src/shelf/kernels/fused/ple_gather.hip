@@ -431,4 +431,77 @@ hipError_t launch_ple_gather(const PleGatherArgs& args, hipStream_t stream) {
     return hipErrorInvalidValue;
 }
 
+namespace {
+
+__global__ void __launch_bounds__(64) ple_fill_row_ids_device_kernel(
+    PleDeviceHashParams params,
+    const PleDeviceReqSlice* __restrict__ slices,
+    const int32_t* __restrict__ token_ids,
+    uint64_t* __restrict__ out_row_ids) {
+    const uint32_t req_idx = blockIdx.x;
+    const PleDeviceReqSlice& slice = slices[req_idx];
+    const uint32_t head_count = params.head_count;
+    const uint32_t total_out = slice.num_tokens * head_count;
+    const uint32_t tail = slice.tail_count;
+
+    auto hist_at = [&](uint32_t idx) -> int32_t {
+        return idx < tail ? slice.tail[idx] : token_ids[slice.token_begin + (idx - tail)];
+    };
+
+    for (uint32_t flat = threadIdx.x; flat < total_out; flat += 64u) {
+        const uint32_t local_pos = flat / head_count;
+        const uint32_t head = flat - local_pos * head_count;
+        const uint32_t ngram = 2u + (head / params.heads_per_ngram);
+        const uint32_t position = tail + local_pos;
+        uint64_t mixed = 0u;
+        for (uint32_t shift = 0u; shift < ngram; ++shift) {
+            int32_t token = params.eos_token_id;
+            if (position >= shift) {
+                bool in_segment = true;
+                for (uint32_t i = position - shift; i < position; ++i) {
+                    if (hist_at(i) == params.eos_token_id) {
+                        in_segment = false;
+                        break;
+                    }
+                }
+                if (in_segment) token = hist_at(position - shift);
+            }
+            const uint64_t weighted =
+                static_cast<uint64_t>(static_cast<int64_t>(token)) *
+                static_cast<uint64_t>(params.layer_multipliers[shift]);
+            if (shift == 0u) mixed = weighted;
+            else mixed ^= weighted;
+        }
+        const int64_t size = params.head_vocab_sizes[head];
+        int64_t remainder = static_cast<int64_t>(mixed) % size;
+        if (remainder < 0) remainder += size;
+        const uint64_t row_id = params.local_for_ngram != 0u
+            ? static_cast<uint64_t>(remainder)
+            : (static_cast<uint64_t>(params.head_offsets[head]) +
+               static_cast<uint64_t>(remainder));
+        out_row_ids[static_cast<size_t>(slice.row_offset + local_pos) * head_count + head] = row_id;
+    }
+}
+
+}
+
+hipError_t launch_ple_fill_row_ids_device(
+    const PleDeviceHashParams& params,
+    const PleDeviceReqSlice* slices_device,
+    uint32_t request_count,
+    const int32_t* token_ids_device,
+    uint64_t* out_row_ids_device,
+    hipStream_t stream) {
+    if (request_count == 0u) return hipSuccess;
+    if (!slices_device || !token_ids_device || !out_row_ids_device ||
+        params.ngram_size < 2u || params.ngram_size > kPleDeviceMaxNgram ||
+        params.heads_per_ngram == 0u || params.head_count == 0u ||
+        params.head_count > kPleDeviceMaxHeads) {
+        return hipErrorInvalidValue;
+    }
+    ple_fill_row_ids_device_kernel<<<request_count, 64, 0, stream>>>(
+        params, slices_device, token_ids_device, out_row_ids_device);
+    return hipGetLastError();
+}
+
 }

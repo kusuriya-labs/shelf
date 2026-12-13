@@ -29,6 +29,14 @@ class PleInputRuntime {
                            std::uint64_t* out_row_ids,
                            std::size_t capacity);
 
+    Status prepare_device_slices(const ::shelf::scheduling::ScheduledBatch& batch,
+                                 void* out_slices,
+                                 std::size_t capacity);
+
+    Status append_history(std::uint32_t slot,
+                          std::uint32_t position,
+                          std::span<const std::int32_t> tokens);
+
     void reset_sequence(std::uint32_t slot);
     Status seed(std::uint32_t slot, std::span<const std::int32_t> tokens);
 

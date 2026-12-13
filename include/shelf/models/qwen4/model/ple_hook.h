@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shelf/core/status.h>
+#include <shelf/kernels/fused/ple_gather.h>
 #include <shelf/models/common/qwen_backbone/ple/input.h>
 #include <shelf/models/common/qwen_backbone/ple/table.h>
 #include <shelf/runtime/executor.h>
@@ -57,6 +58,28 @@ inline void install_ple_input_hook(
                         return ple_table->launch_gpu_gather_with_view(
                             gather_view, row_ids_device, output_device, rows, stream);
                     };
+                if (ple_table->device_row_id_hash_supported()) {
+                    ex.external_input_device_slice_bytes =
+                        static_cast<std::uint32_t>(sizeof(::shelf::kernel::PleDeviceReqSlice));
+                    ex.external_input_device_slice_preparer =
+                        [runtime](const ::shelf::scheduling::ScheduledBatch& batch,
+                                  void* slices_host, std::size_t capacity) {
+                            return runtime->prepare_device_slices(batch, slices_host, capacity);
+                        };
+                    ex.external_input_device_row_id_launcher =
+                        [ple_table](const void* slices_device, std::uint32_t request_count,
+                                    const std::int32_t* token_ids_device,
+                                    std::uint64_t* row_ids_device, hipStream_t stream) {
+                            return ple_table->launch_gpu_fill_row_ids(
+                                slices_device, request_count, token_ids_device,
+                                row_ids_device, stream);
+                        };
+                    ex.external_input_append_history =
+                        [runtime](::shelf::state::SequenceSlotId slot, std::uint32_t position,
+                                  std::span<const std::int32_t> tokens) {
+                            return runtime->append_history(slot, position, tokens);
+                        };
+                }
             }
         }
         ex.external_input_stateless = [ple_table](std::span<const std::int32_t> prefix_tail,

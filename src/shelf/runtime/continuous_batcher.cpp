@@ -1708,6 +1708,20 @@ Result<StepResult> ContinuousBatcher::step() {
                 }
                 const auto bt_sync_end = bt_wall ? std::chrono::steady_clock::now()
                                                  : std::chrono::steady_clock::time_point{};
+                if (prepared.bridge && executor_.external_input_append_history) {
+                    for (const auto& scheduled : decode_plan.scheduled_requests) {
+                        if (scheduled.sequence == nullptr || scheduled.num_tokens == 0u) continue;
+                        const uint32_t pre_pos = scheduled.sequence->position >= scheduled.num_tokens
+                            ? (scheduled.sequence->position - scheduled.num_tokens)
+                            : 0u;
+                        Status hist_st = executor_.external_input_append_history(
+                            scheduled.sequence->slot, pre_pos,
+                            std::span<const int32_t>(
+                                decode_plan.token_ids.data() + scheduled.token_begin,
+                                scheduled.num_tokens));
+                        if (!hist_st.ok()) return hist_st;
+                    }
+                }
                 const Status decode_commit_st = commit_plan_outputs(
                     decode_plan, batch_sampled, decode_rows);
                 auto commit_res = dflash2_spec_commit_batch(

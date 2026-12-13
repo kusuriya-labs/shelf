@@ -68,8 +68,24 @@ struct DFlash2GraphDeleter {
     void operator()(hipGraphExec_t graph) const noexcept;
 };
 
+struct DFlash2HostPinnedDeleter {
+    void operator()(void* ptr) const noexcept;
+};
+
+using DFlash2GraphPtr = std::unique_ptr<std::remove_pointer_t<hipGraphExec_t>, DFlash2GraphDeleter>;
+
+struct DFlash2BatchGraphEntry {
+    uint32_t request_count = 0u;
+    uint32_t total_rows = 0u;
+    uint32_t max_block_rows = 0u;
+    DFlash2GraphPtr graph;
+};
+
 struct DFlash2Executor {
-    std::unique_ptr<std::remove_pointer_t<hipGraphExec_t>, DFlash2GraphDeleter> proposal_graph;
+    std::vector<DFlash2GraphPtr> proposal_graphs;
+    std::vector<DFlash2BatchGraphEntry> batch_proposal_graphs;
+    std::unique_ptr<void, DFlash2HostPinnedDeleter> batch_descriptors_host;
+    std::size_t batch_descriptors_host_bytes = 0u;
     bool proposal_graph_enabled = false;
     const DFlash2Config* config = nullptr;
     const DFlash2Weights* weights = nullptr;
@@ -147,6 +163,7 @@ struct DFlash2Executor {
 
     gpu::Tensor conv_row_has_prev;
     gpu::Tensor batch_descriptors;
+    gpu::Tensor rope_inv_freq;
 
     bool initialized = false;
 };

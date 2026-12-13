@@ -1471,6 +1471,53 @@ Status PleTable::launch_gpu_gather(const std::uint64_t* row_ids_device,
                                        stream);
 }
 
+bool PleTable::device_row_id_hash_supported() const noexcept {
+    if (ngram_size_ < 2u || ngram_size_ > shelf::kernel::kPleDeviceMaxNgram ||
+        heads_per_ngram_ == 0u || head_offsets_.empty() ||
+        head_offsets_.size() > shelf::kernel::kPleDeviceMaxHeads ||
+        head_offsets_.size() != (ngram_size_ - 1u) * heads_per_ngram_ ||
+        head_vocab_sizes_.size() != head_offsets_.size() ||
+        layer_multipliers_.size() < ngram_size_) {
+        return false;
+    }
+    for (std::int64_t sz : head_vocab_sizes_) {
+        if (sz <= 0) return false;
+    }
+    return true;
+}
+
+Status PleTable::launch_gpu_fill_row_ids(const void* slices_device,
+                                         std::uint32_t request_count,
+                                         const std::int32_t* token_ids_device,
+                                         std::uint64_t* out_row_ids_device,
+                                         hipStream_t stream) const {
+    if (!device_row_id_hash_supported()) {
+        return Status::unsupported("PLE device row id hash is not supported", __FILE__, __LINE__);
+    }
+    shelf::kernel::PleDeviceHashParams params{};
+    params.ngram_size = ngram_size_;
+    params.heads_per_ngram = heads_per_ngram_;
+    params.head_count = static_cast<std::uint32_t>(head_offsets_.size());
+    params.eos_token_id = eos_token_id_;
+    params.local_for_ngram = (format_ == TableFormat::Ngram) ? 1u : 0u;
+    for (std::uint32_t i = 0u; i < ngram_size_; ++i) {
+        params.layer_multipliers[i] = layer_multipliers_[i];
+    }
+    for (std::size_t i = 0u; i < head_offsets_.size(); ++i) {
+        params.head_vocab_sizes[i] = head_vocab_sizes_[i];
+        params.head_offsets[i] = head_offsets_[i];
+    }
+    const hipError_t err = shelf::kernel::launch_ple_fill_row_ids_device(
+        params,
+        static_cast<const shelf::kernel::PleDeviceReqSlice*>(slices_device),
+        request_count, token_ids_device, out_row_ids_device, stream);
+    if (err != hipSuccess) {
+        return Status::hip_error("launch_ple_fill_row_ids_device", hipGetErrorString(err),
+                                 __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
 Result<std::vector<float>> PleTable::gather(const std::vector<std::int32_t>& history,
                                             std::size_t out_len) const {
     auto rows = ngram_rows(history, out_len);

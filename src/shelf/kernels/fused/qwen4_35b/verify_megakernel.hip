@@ -2086,7 +2086,11 @@ void qwen4_35b_verify_megakernel_kernel(
                         lin_in_m_stride = kQwen4_35bVerifyGdnTokStride / 2u;
                     } else {
                         const uint32_t run_count = args.verify_ctrl->run_count;
-                        if (run_count == m_p) {
+                        const bool has_far_lru =
+                            (kKvDType != KVCacheDType::BF16) &&
+                            (args.far_lru.num_sets != 0u) &&
+                            (args.k_rotg4_host_pool != nullptr);
+                        if (run_count == m_p || !has_far_lru) {
                             for (uint32_t m0 = 0u; m0 < m_p; m0 += kQwen4_35bVerifyTileM) {
                                 const uint32_t batch_n = (m_p - m0) > kQwen4_35bVerifyTileM
                                     ? kQwen4_35bVerifyTileM : (m_p - m0);
@@ -2097,9 +2101,11 @@ void qwen4_35b_verify_megakernel_kernel(
                                     if (b < 8u) active_lo |= mv << (b * 8u);
                                     else active_hi |= mv << ((b - 8u) * 8u);
                                 }
+                                const uint32_t qsa_mode = (run_count == m_p)
+                                    ? 0u : (m0 == 0u ? 1u : 2u);
                                 run_qsa_core_batch<kKvDType, kTpSize>(
                                     args, ld, s, s.base_epoch, scalar_live_u32(cta), vector_live_u32(p_tid),
-                                    batch_n, active_lo, active_hi);
+                                    batch_n, active_lo, active_hi, qsa_mode);
                             }
                         } else {
                             uint32_t max_len = 0u;
@@ -2466,7 +2472,7 @@ void qwen4_35b_verify_megakernel_kernel(
                         if (nb < (args.weights[w_sg].rows >> 7u) && args.weights[w_sg].format != kEncBf16) {
                             const float* yp = reinterpret_cast<const float*>(
                                 args.scratch + kQwen4_35bVerifyOffYprime) +
-                                (is_up ? (m_p * 4096u) : 0u) + nb * 128u;
+                                (is_up ? (m_p * 8192u) : 0u) + nb * 128u;
                             const uint16_t* svh = static_cast<const uint16_t*>(args.weights[w_sg].payload.exl3.svh);
                             bf16_t* dst_sg = sc_bf16(
                                 is_up ? kQwen4_35bVerifyOffMoeSharedUp : kQwen4_35bVerifyOffMoeSharedGate);
@@ -2477,8 +2483,8 @@ void qwen4_35b_verify_megakernel_kernel(
                                     float* acc = s.u.exl3.accum + w * 128u;
                                     for (uint32_t i = lane; i < 128u; i += 32u) {
                                         float sum = 0.0f;
-                                        const float* myp = yp + (m0 + w) * 4096u + i;
-                                        for (uint32_t sp = 0u; sp < 8u; ++sp) sum += myp[sp * 512u];
+                                        const float* myp = yp + (m0 + w) * 8192u + i;
+                                        for (uint32_t sp = 0u; sp < 16u; ++sp) sum += myp[sp * 512u];
                                         acc[i] = sum;
                                     }
                                 }
@@ -2885,7 +2891,7 @@ void qwen4_35b_verify_megakernel_kernel(
                         : (ld.is_gdn ? (z_split2 ? 128u : (gdn_qkv_nb + gdn_z_nb))
                                      : (qsa_q_nb + 2u * qsa_kv_nb + 5u));
                 } else if (is_moe_shared_p1) {
-                    total_tasks = 64u;
+                    total_tasks = 128u;
                 } else if (is_moe_p1) {
                     constexpr uint32_t moe_nb = kMoeInter >> 7u;
                     const uint32_t routed_tasks = args.verify_ctrl->unique_count * (2u * moe_nb);
@@ -2894,14 +2900,28 @@ void qwen4_35b_verify_megakernel_kernel(
                     const bool p1_tail_ok =
                         (args.weights[ld.w_gate_experts].format != kEncBf16) &&
                         (args.weights[ld.w_up_experts].format != kEncBf16);
-                    moe_full = routed_tasks & ~127u;
-                    const uint32_t rem = routed_tasks & 127u;
-                    if (p1_tail_ok && rem > 0u && rem <= 64u) {
-                        moe_rem = rem;
-                        moe_routed_split = (rem <= 32u) ? 4u : 2u;
-                        total_tasks = moe_full + moe_rem * moe_routed_split + shared_tasks;
+                    const uint32_t base_tasks = shared_tasks + routed_tasks;
+                    const uint32_t full_base = base_tasks & ~127u;
+                    if (full_base >= shared_tasks) {
+                        const uint32_t rem = base_tasks & 127u;
+                        moe_full = full_base - shared_tasks;
+                        if (p1_tail_ok && rem > 0u && rem <= 64u) {
+                            moe_rem = rem;
+                            moe_routed_split = (rem <= 32u) ? 4u : 2u;
+                            total_tasks = full_base + moe_rem * moe_routed_split;
+                        } else {
+                            total_tasks = base_tasks;
+                        }
                     } else {
-                        total_tasks = routed_tasks + shared_tasks;
+                        moe_full = routed_tasks & ~127u;
+                        const uint32_t rem = routed_tasks & 127u;
+                        if (p1_tail_ok && rem > 0u && rem <= 64u) {
+                            moe_rem = rem;
+                            moe_routed_split = (rem <= 32u) ? 4u : 2u;
+                            total_tasks = moe_full + moe_rem * moe_routed_split + shared_tasks;
+                        } else {
+                            total_tasks = routed_tasks + shared_tasks;
+                        }
                     }
                 } else if (is_moe_p2) {
                     const uint32_t p2_total = args.verify_ctrl->unique_count * 16u;
@@ -3058,8 +3078,8 @@ void qwen4_35b_verify_megakernel_kernel(
                             s.u.exl3.out_off_lds[p_tid] = p_tid * out_m_stride;
                         }
                     } else if (is_moe_shared_p1) {
-                        const uint32_t slot_id = task >> 5u;
-                        const uint32_t u = task & 31u;
+                        const uint32_t slot_id = task >> 6u;
+                        const uint32_t u = task & 63u;
                         const bool is_up = (slot_id != 0u);
                         const uint32_t sp = u >> 2u;
                         task_w = is_up ? ld.w_shared_up_proj : ld.w_shared_gate_proj;
@@ -3070,11 +3090,11 @@ void qwen4_35b_verify_megakernel_kernel(
                         task_in = sc_bf16(kQwen4_35bVerifyOffMixed);
                         task_out = sc_bf16(
                             is_up ? kQwen4_35bVerifyOffMoeSharedUp : kQwen4_35bVerifyOffMoeSharedGate);
-                        kc0 = sp * 2u;
-                        kc1 = kc0 + 2u;
+                        kc0 = sp;
+                        kc1 = sp + 1u;
                         task_partial = yprime_split +
-                            (is_up ? (m_p * 4096u) : 0u) + sp * 512u + task_nb * 128u;
-                        partial_m_stride = 4096u;
+                            (is_up ? (m_p * 8192u) : 0u) + sp * 512u + task_nb * 128u;
+                        partial_m_stride = 8192u;
                         do_rotate = false;
                         if (args.weights[task_w].format == kEncBf16 && sp != 0u) {
                             active = false;
@@ -3090,14 +3110,22 @@ void qwen4_35b_verify_megakernel_kernel(
                         const uint32_t c_full = s.cfg_moe_full;
                         const uint32_t c_rem = s.cfg_moe_rem;
                         const uint32_t c_rs = s.cfg_moe_routed_split;
+                        const uint32_t shared_tasks =
+                            (ld.w_shared_down_proj != runtime::kNoWeight) ? 16u : 0u;
+                        const uint32_t routed_tasks = args.verify_ctrl->unique_count * tasks_per_u;
+                        const bool shared_first = ((shared_tasks + routed_tasks) & ~127u) >= shared_tasks;
                         const uint32_t routed_end = (c_rs > 1u)
                             ? (c_full + c_rem * c_rs)
-                            : (args.verify_ctrl->unique_count * tasks_per_u);
+                            : routed_tasks;
                         const uint32_t total_routed_pq = m_p * kTopK * 2u * 16u;
-                        if (task < routed_end) {
-                            const bool is_tail = (c_rs > 1u) && (task >= c_full);
-                            const uint32_t rel = is_tail ? (task - c_full) : 0u;
-                            const uint32_t orig_task = is_tail ? (c_full + rel / c_rs) : task;
+                        const bool is_shared_task = shared_first
+                            ? (task < shared_tasks)
+                            : (task >= routed_end);
+                        if (!is_shared_task) {
+                            const uint32_t rtask = shared_first ? (task - shared_tasks) : task;
+                            const bool is_tail = (c_rs > 1u) && (rtask >= c_full);
+                            const uint32_t rel = is_tail ? (rtask - c_full) : 0u;
+                            const uint32_t orig_task = is_tail ? (c_full + rel / c_rs) : rtask;
                             const uint32_t u = orig_task >> kP1TaskShift;
                             const uint32_t sub = orig_task & (tasks_per_u - 1u);
                             const bool is_up = (sub >= moe_nb);
@@ -3129,7 +3157,7 @@ void qwen4_35b_verify_megakernel_kernel(
                                 s.u.exl3.out_off_lds[p_tid] = ps * kMoeInter;
                             }
                         } else {
-                            task_nb = task - routed_end;
+                            task_nb = shared_first ? task : (task - routed_end);
                             task_w = ld.w_shared_down_proj;
                             task_in = sc_bf16(kQwen4_35bVerifyOffMoeSharedGate);
                             task_up = sc_bf16(kQwen4_35bVerifyOffMoeSharedUp);

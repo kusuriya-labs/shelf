@@ -305,7 +305,7 @@ ModelCapabilities make_qwen4_capabilities(const shelf::qwen4::Qwen4TextConfig& t
         ? runtime::TpCombineBackend::Event
         : runtime::TpCombineBackend::StreamSignal;
     caps.spec.supports_dflash2 = true;
-    caps.spec.dflash2_requires_host_token_ids = true;
+    caps.spec.dflash2_requires_host_token_ids = false;
     caps.spec.dflash2_supports_private_weights = false;
     caps.spec.dflash2_max_drafts = is_qwen4_moe_fp8 ? 0u : 6u;
     caps.spec.supports_embedded_drafter = true;

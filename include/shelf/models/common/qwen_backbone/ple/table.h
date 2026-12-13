@@ -78,6 +78,12 @@ public:
                                        bf16_t* output_device,
                                        std::uint32_t num_tokens,
                                        hipStream_t stream) const;
+    [[nodiscard]] bool device_row_id_hash_supported() const noexcept;
+    Status launch_gpu_fill_row_ids(const void* slices_device,
+                                   std::uint32_t request_count,
+                                   const std::int32_t* token_ids_device,
+                                   std::uint64_t* out_row_ids_device,
+                                   hipStream_t stream) const;
     [[nodiscard]] std::uint32_t history_tokens() const noexcept { return ngram_size_ - 1u; }
     [[nodiscard]] std::uint32_t head_count() const noexcept {
         return static_cast<std::uint32_t>(head_offsets_.size());

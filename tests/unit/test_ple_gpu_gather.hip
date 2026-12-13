@@ -752,6 +752,62 @@ int main() {
                         check(std::memcmp(got.data(), cpu_res.value().data(),
                                           elems * sizeof(shelf::bf16_t)) == 0,
                               "rank ple gather bit-exact");
+                        if (d == 0 && table.device_row_id_hash_supported()) {
+                            void* d_slices_host = nullptr;
+                            void* d_slices_dev = nullptr;
+                            std::int32_t* d_toks = nullptr;
+                            std::uint64_t* d_hashed_ids = nullptr;
+                            check(hipHostMalloc(&d_slices_host, sizeof(shelf::kernel::PleDeviceReqSlice),
+                                                hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess,
+                                  "dev hash slice malloc");
+                            check(hipHostGetDevicePointer(&d_slices_dev, d_slices_host, 0) == hipSuccess,
+                                  "dev hash slice ptr");
+                            check(hipMalloc(&d_toks, n * sizeof(std::int32_t)) == hipSuccess,
+                                  "dev hash toks malloc");
+                            check(hipMalloc(&d_hashed_ids, n * hc * sizeof(std::uint64_t)) == hipSuccess,
+                                  "dev hash ids malloc");
+                            if (d_slices_host && d_slices_dev && d_toks && d_hashed_ids) {
+                                auto* sl = static_cast<shelf::kernel::PleDeviceReqSlice*>(d_slices_host);
+                                *sl = shelf::kernel::PleDeviceReqSlice{};
+                                sl->token_begin = 0u;
+                                sl->num_tokens = static_cast<std::uint32_t>(n);
+                                sl->row_offset = 0u;
+                                sl->tail_count = static_cast<std::uint32_t>(prefix.size());
+                                for (std::size_t t = 0u; t < prefix.size(); ++t) sl->tail[t] = prefix[t];
+                                check(hipMemcpy(d_toks, tokens.data(), n * sizeof(std::int32_t),
+                                                hipMemcpyHostToDevice) == hipSuccess,
+                                      "dev hash toks upload");
+                                check(table.launch_gpu_fill_row_ids(d_slices_dev, 1u, d_toks,
+                                                                    d_hashed_ids, rstream).ok(),
+                                      "launch_gpu_fill_row_ids");
+                                check(hipMemsetAsync(d_out, 0, elems * sizeof(shelf::bf16_t), rstream) == hipSuccess,
+                                      "dev hash clear out");
+                                check(table.launch_gpu_gather_with_view(
+                                          view.value(), d_hashed_ids, d_out,
+                                          static_cast<std::uint32_t>(n), rstream).ok(),
+                                      "dev hash gather");
+                                check(hipStreamSynchronize(rstream) == hipSuccess, "dev hash sync");
+                                std::vector<std::uint64_t> got_ids(n * hc);
+                                check(hipMemcpy(got_ids.data(), d_hashed_ids,
+                                                n * hc * sizeof(std::uint64_t),
+                                                hipMemcpyDeviceToHost) == hipSuccess,
+                                      "dev hash ids d2h");
+                                check(std::memcmp(got_ids.data(), r_host,
+                                                  n * hc * sizeof(std::uint64_t)) == 0,
+                                      "dev hash row_ids bit-exact");
+                                std::vector<shelf::bf16_t> got_dev_hash(elems);
+                                check(hipMemcpy(got_dev_hash.data(), d_out,
+                                                elems * sizeof(shelf::bf16_t),
+                                                hipMemcpyDeviceToHost) == hipSuccess,
+                                      "dev hash gather d2h");
+                                check(std::memcmp(got_dev_hash.data(), cpu_res.value().data(),
+                                                  elems * sizeof(shelf::bf16_t)) == 0,
+                                      "dev hash ple gather bit-exact");
+                            }
+                            if (d_hashed_ids) (void)hipFree(d_hashed_ids);
+                            if (d_toks) (void)hipFree(d_toks);
+                            if (d_slices_host) (void)hipHostFree(d_slices_host);
+                        }
                         if (ge != nullptr) (void)hipGraphExecDestroy(ge);
                         if (g != nullptr) (void)hipGraphDestroy(g);
                     }

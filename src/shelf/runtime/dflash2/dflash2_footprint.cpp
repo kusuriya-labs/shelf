@@ -224,7 +224,8 @@ std::size_t dflash2_draft_scratch_bytes(const ::shelf::runtime::DFlash2Config& c
     }
 
     total += tensor_bytes(rows * sizeof(uint32_t)) + tensor_bytes(rows * sizeof(int32_t)) +
-             tensor_bytes(rows * sizeof(::shelf::kernel::DFlash2RequestDescriptor));
+             tensor_bytes(rows * sizeof(::shelf::kernel::DFlash2RequestDescriptor)) +
+             tensor_bytes((config.head_dim / 2u) * sizeof(double));
     return align_up(total);
 }
 

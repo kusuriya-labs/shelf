@@ -672,47 +672,85 @@ gemm_fp8_finegrained_w8a8_splitk_kernel(
     const uint32_t as_row_floats = activation_scale_stride >> 2u;
     const uint32_t scale_col_shift = w_scale_shift - 1u;
 
-    for (uint32_t ag = ag_start; ag < ag_stop; ++ag) {
-        for (uint32_t s = lane; s < 2u * MB * 8u; s += 32u) {
-            const uint32_t kg = s / (MB * 8u);
-            const uint32_t t = (s >> 3u) % MB;
-            const uint32_t j = s & 7u;
-            const uint32_t rr = row_start + t * kTileRow + 8u * kg + j;
-            as_smem[warp][s] = (rr < rows)
-                ? activation_scales[static_cast<size_t>(rr) * as_row_floats + ag]
-                : 0.0f;
-        }
-        __syncwarp();
-        const uint32_t blk0 = ag * 2u;
-        #pragma unroll
-        for (uint32_t bj = 0; bj < 2u; ++bj) {
-            const uint32_t blk = blk0 + bj;
-            const uint8_t* wp = wrow + static_cast<size_t>(blk) * kFragBlockBytes;
-            int32x4_t wl = {0, 0, 0, 0};
-            int32x4_t wh = {0, 0, 0, 0};
-            float ws = 0.0f;
-            if (out_valid) {
-                FP8_LOAD4(wp, wl, wh);
-                ws = wsrow[(blk >> scale_col_shift)];
-            }
+    if (MB == 1 && scale_col_shift == 1u) {
+        const uint32_t r_base = row_start + 8u * k_group;
+        const bool k_group_live = r_base < rows;
+        const bool row_lane_valid = (row_start + m_lane) < rows;
+        for (uint32_t ag = ag_start; ag < ag_stop; ++ag) {
+            const uint32_t blk0 = ag * 2u;
+            const float ws = out_valid ? wsrow[ag] : 0.0f;
+            float8_t c = float8_t FP8_ZERO8;
             #pragma unroll
-            for (int t = 0; t < MB; ++t) {
+            for (uint32_t bj = 0; bj < 2u; ++bj) {
+                const uint32_t blk = blk0 + bj;
+                const uint8_t* wp = wrow + static_cast<size_t>(blk) * kFragBlockBytes;
+                int32x4_t wl = {0, 0, 0, 0};
+                int32x4_t wh = {0, 0, 0, 0};
+                if (out_valid) {
+                    FP8_LOAD4(wp, wl, wh);
+                }
                 int32x4_t al = {0, 0, 0, 0};
                 int32x4_t ah = {0, 0, 0, 0};
-                const uint8_t* ap = arow[t] + static_cast<size_t>(blk) * kFragBlockBytes;
-                if ((row_start + static_cast<uint32_t>(t) * kTileRow + m_lane) < rows) {
+                if (row_lane_valid) {
+                    const uint8_t* ap = arow[0] + static_cast<size_t>(blk) * kFragBlockBytes;
                     FP8_LOAD4(ap, al, ah);
                 }
-                float8_t c = float8_t FP8_ZERO8;
                 FP8_WMM4(c, al, ah, wl, wh);
-                const uint32_t as_slot = (k_group * MB + static_cast<uint32_t>(t)) * 8u;
+            }
+            if (k_group_live) {
                 #pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    acc[t][j] = __builtin_fmaf(
-                        c[j], ws * as_smem[warp][as_slot + static_cast<uint32_t>(j)], acc[t][j]);
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t rr = r_base + static_cast<uint32_t>(j);
+                    if (rr < rows) {
+                        const float as_v = activation_scales[static_cast<size_t>(rr) * as_row_floats + ag];
+                        acc[0][j] = __builtin_fmaf(c[j], ws * as_v, acc[0][j]);
+                    }
+                }
             }
         }
-        __syncwarp();
+    } else {
+        for (uint32_t ag = ag_start; ag < ag_stop; ++ag) {
+            for (uint32_t s = lane; s < 2u * MB * 8u; s += 32u) {
+                const uint32_t kg = s / (MB * 8u);
+                const uint32_t t = (s >> 3u) % MB;
+                const uint32_t j = s & 7u;
+                const uint32_t rr = row_start + t * kTileRow + 8u * kg + j;
+                as_smem[warp][s] = (rr < rows)
+                    ? activation_scales[static_cast<size_t>(rr) * as_row_floats + ag]
+                    : 0.0f;
+            }
+            __syncwarp();
+            const uint32_t blk0 = ag * 2u;
+            #pragma unroll
+            for (uint32_t bj = 0; bj < 2u; ++bj) {
+                const uint32_t blk = blk0 + bj;
+                const uint8_t* wp = wrow + static_cast<size_t>(blk) * kFragBlockBytes;
+                int32x4_t wl = {0, 0, 0, 0};
+                int32x4_t wh = {0, 0, 0, 0};
+                float ws = 0.0f;
+                if (out_valid) {
+                    FP8_LOAD4(wp, wl, wh);
+                    ws = wsrow[(blk >> scale_col_shift)];
+                }
+                #pragma unroll
+                for (int t = 0; t < MB; ++t) {
+                    int32x4_t al = {0, 0, 0, 0};
+                    int32x4_t ah = {0, 0, 0, 0};
+                    const uint8_t* ap = arow[t] + static_cast<size_t>(blk) * kFragBlockBytes;
+                    if ((row_start + static_cast<uint32_t>(t) * kTileRow + m_lane) < rows) {
+                        FP8_LOAD4(ap, al, ah);
+                    }
+                    float8_t c = float8_t FP8_ZERO8;
+                    FP8_WMM4(c, al, ah, wl, wh);
+                    const uint32_t as_slot = (k_group * MB + static_cast<uint32_t>(t)) * 8u;
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        acc[t][j] = __builtin_fmaf(
+                            c[j], ws * as_smem[warp][as_slot + static_cast<uint32_t>(j)], acc[t][j]);
+                }
+            }
+            __syncwarp();
+        }
     }
 
     #pragma unroll
@@ -754,6 +792,288 @@ gemm_fp8_finegrained_w8a8_splitk_kernel(
             } else {
                 static_cast<float*>(output)[out_idx] = v;
             }
+        }
+    }
+}
+
+template <int kSplit>
+__global__ void __launch_bounds__(kThreadsPerBlock * kSplit)
+gemm_fp8_finegrained_w8a8_qkv_bf16_kernel(
+    const uint8_t* __restrict__ w0_codes,
+    const float* __restrict__ w0_scales,
+    uint32_t t0,
+    uint32_t w0_scale_stride,
+    ::shelf::bf16_t* __restrict__ out0,
+    uint32_t out0_stride,
+    const uint8_t* __restrict__ w1_codes,
+    const float* __restrict__ w1_scales,
+    uint32_t t1,
+    uint32_t w1_scale_stride,
+    ::shelf::bf16_t* __restrict__ out1,
+    uint32_t out1_stride,
+    const uint8_t* __restrict__ w2_codes,
+    const float* __restrict__ w2_scales,
+    uint32_t t2,
+    uint32_t w2_scale_stride,
+    ::shelf::bf16_t* __restrict__ out2,
+    uint32_t out2_stride,
+    const uint8_t* __restrict__ activation_codes,
+    const float* __restrict__ activation_scales,
+    uint32_t rows,
+    uint32_t k_padded,
+    uint32_t activation_code_stride,
+    uint32_t activation_scale_stride) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t m_lane = lane & 15u;
+    const uint32_t k_group = lane >> 4u;
+    const uint32_t bx = blockIdx.x;
+    const uint32_t row_start = blockIdx.y * kTileRow;
+    if (row_start >= rows) return;
+
+    const uint8_t* w_codes;
+    const float* w_scales;
+    uint32_t w_scale_stride;
+    ::shelf::bf16_t* out_ptr;
+    uint32_t out_stride;
+    uint32_t local_tile;
+    if (bx < t0) {
+        w_codes = w0_codes;
+        w_scales = w0_scales;
+        w_scale_stride = w0_scale_stride;
+        out_ptr = out0;
+        out_stride = out0_stride;
+        local_tile = bx;
+    } else if (bx < t0 + t1) {
+        w_codes = w1_codes;
+        w_scales = w1_scales;
+        w_scale_stride = w1_scale_stride;
+        out_ptr = out1;
+        out_stride = out1_stride;
+        local_tile = bx - t0;
+    } else if (bx < t0 + t1 + t2) {
+        w_codes = w2_codes;
+        w_scales = w2_scales;
+        w_scale_stride = w2_scale_stride;
+        out_ptr = out2;
+        out_stride = out2_stride;
+        local_tile = bx - t0 - t1;
+    } else {
+        return;
+    }
+
+    const uint32_t out_start = local_tile * kTileOut;
+    const uint32_t o_self = out_start + m_lane;
+    const uint8_t* wrow = w_codes +
+        static_cast<size_t>(local_tile) * (static_cast<size_t>(k_padded) * 16u) +
+        lane * kFragLaneBytes;
+    const float* wsrow = w_scales +
+        static_cast<size_t>(o_self >> 7) * (w_scale_stride >> 2u);
+    const uint8_t* arow = activation_codes +
+        static_cast<size_t>(row_start >> 4) * (static_cast<size_t>(activation_code_stride) * 16u) +
+        lane * kFragLaneBytes;
+
+    float8_t acc = float8_t FP8_ZERO8;
+    const uint32_t groups = k_padded >> 7;
+    const uint32_t ag_start = (groups * warp) / static_cast<uint32_t>(kSplit);
+    const uint32_t ag_stop = (groups * (warp + 1u)) / static_cast<uint32_t>(kSplit);
+    const uint32_t as_row_floats = activation_scale_stride >> 2u;
+    const uint32_t r_base = row_start + 8u * k_group;
+    const bool k_group_live = r_base < rows;
+    const bool row_lane_valid = (row_start + m_lane) < rows;
+
+    for (uint32_t ag = ag_start; ag < ag_stop; ++ag) {
+        const uint32_t blk0 = ag * 2u;
+        const float ws = wsrow[ag];
+        float8_t c = float8_t FP8_ZERO8;
+        #pragma unroll
+        for (uint32_t bj = 0; bj < 2u; ++bj) {
+            const uint32_t blk = blk0 + bj;
+            int32x4_t wl, wh;
+            FP8_LOAD4(wrow + static_cast<size_t>(blk) * kFragBlockBytes, wl, wh);
+            int32x4_t al = {0, 0, 0, 0};
+            int32x4_t ah = {0, 0, 0, 0};
+            if (row_lane_valid) {
+                FP8_LOAD4(arow + static_cast<size_t>(blk) * kFragBlockBytes, al, ah);
+            }
+            FP8_WMM4(c, al, ah, wl, wh);
+        }
+        if (k_group_live) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t rr = r_base + static_cast<uint32_t>(j);
+                if (rr < rows) {
+                    const float as_v = activation_scales[static_cast<size_t>(rr) * as_row_floats + ag];
+                    acc[j] = __builtin_fmaf(c[j], ws * as_v, acc[j]);
+                }
+            }
+        }
+    }
+
+    if constexpr (kSplit == 1) {
+        if (!k_group_live) return;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t r = r_base + static_cast<uint32_t>(j);
+            if (r < rows) {
+                out_ptr[static_cast<size_t>(r) * out_stride + o_self] =
+                    ::shelf::bf16_t{__bfloat16_as_ushort(__float2bfloat16(acc[j]))};
+            }
+        }
+    } else {
+        __shared__ float red[kSplit][8][32];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) red[warp][j][lane] = acc[j];
+        detail::lds_barrier();
+        if (warp != 0u || !k_group_live) return;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t r = r_base + static_cast<uint32_t>(j);
+            if (r >= rows) continue;
+            float s = red[0][j][lane];
+            #pragma unroll
+            for (int w = 1; w < kSplit; ++w) s += red[w][j][lane];
+            out_ptr[static_cast<size_t>(r) * out_stride + o_self] =
+                ::shelf::bf16_t{__bfloat16_as_ushort(__float2bfloat16(s))};
+        }
+    }
+}
+
+__device__ __forceinline__ float fp8_round_to_bf16_f32(float x) {
+    uint32_t u = __float_as_uint(x);
+    if ((u & 0x7F800000u) == 0x7F800000u) {
+        u = ((u & 0x007FFFFFu) != 0u) ? 0x7FC00000u : (u & 0xFF800000u);
+        return __uint_as_float(u);
+    }
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return __uint_as_float(u & 0xFFFF0000u);
+}
+
+__device__ __forceinline__ float fp8_swiglu_rounded_f32(float gate, float up) {
+    const float g = fp8_round_to_bf16_f32(gate);
+    const float u = fp8_round_to_bf16_f32(up);
+    const float sigmoid = 1.0f / (1.0f + expf(-g));
+    const float silu = fp8_round_to_bf16_f32(g * sigmoid);
+    return fp8_round_to_bf16_f32(silu * u);
+}
+
+template <int kSplit>
+__global__ void __launch_bounds__(kThreadsPerBlock * kSplit)
+gemm_fp8_finegrained_w8a8_gate_up_swiglu_bf16_kernel(
+    const uint8_t* __restrict__ gate_codes,
+    const float* __restrict__ gate_scales,
+    uint32_t gate_scale_stride,
+    const uint8_t* __restrict__ up_codes,
+    const float* __restrict__ up_scales,
+    uint32_t up_scale_stride,
+    const uint8_t* __restrict__ activation_codes,
+    const float* __restrict__ activation_scales,
+    ::shelf::bf16_t* __restrict__ output,
+    uint32_t rows,
+    uint32_t out_features,
+    uint32_t k_padded,
+    uint32_t activation_code_stride,
+    uint32_t activation_scale_stride,
+    uint32_t output_row_stride) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t m_lane = lane & 15u;
+    const uint32_t k_group = lane >> 4u;
+    const uint32_t out_start = blockIdx.x * kTileOut;
+    const uint32_t row_start = blockIdx.y * kTileRow;
+    if (out_start >= out_features || row_start >= rows) return;
+
+    const uint32_t o_self = out_start + m_lane;
+    const size_t w_off =
+        static_cast<size_t>(blockIdx.x) * (static_cast<size_t>(k_padded) * 16u) +
+        lane * kFragLaneBytes;
+    const uint8_t* gwrow = gate_codes + w_off;
+    const uint8_t* uwrow = up_codes + w_off;
+    const float* gwsrow = gate_scales + static_cast<size_t>(o_self >> 7) * (gate_scale_stride >> 2u);
+    const float* uwsrow = up_scales + static_cast<size_t>(o_self >> 7) * (up_scale_stride >> 2u);
+    const uint8_t* arow = activation_codes +
+        static_cast<size_t>(row_start >> 4) * (static_cast<size_t>(activation_code_stride) * 16u) +
+        lane * kFragLaneBytes;
+
+    float8_t acc_g = float8_t FP8_ZERO8;
+    float8_t acc_u = float8_t FP8_ZERO8;
+    const uint32_t groups = k_padded >> 7;
+    const uint32_t ag_start = (groups * warp) / static_cast<uint32_t>(kSplit);
+    const uint32_t ag_stop = (groups * (warp + 1u)) / static_cast<uint32_t>(kSplit);
+    const uint32_t as_row_floats = activation_scale_stride >> 2u;
+    const uint32_t r_base = row_start + 8u * k_group;
+    const bool k_group_live = r_base < rows;
+    const bool row_lane_valid = (row_start + m_lane) < rows;
+
+    for (uint32_t ag = ag_start; ag < ag_stop; ++ag) {
+        const uint32_t blk0 = ag * 2u;
+        const float gws = gwsrow[ag];
+        const float uws = uwsrow[ag];
+        float8_t cg = float8_t FP8_ZERO8;
+        float8_t cu = float8_t FP8_ZERO8;
+        #pragma unroll
+        for (uint32_t bj = 0; bj < 2u; ++bj) {
+            const uint32_t blk = blk0 + bj;
+            int32x4_t al = {0, 0, 0, 0};
+            int32x4_t ah = {0, 0, 0, 0};
+            if (row_lane_valid) {
+                FP8_LOAD4(arow + static_cast<size_t>(blk) * kFragBlockBytes, al, ah);
+            }
+            int32x4_t wl, wh;
+            FP8_LOAD4(gwrow + static_cast<size_t>(blk) * kFragBlockBytes, wl, wh);
+            FP8_WMM4(cg, al, ah, wl, wh);
+            FP8_LOAD4(uwrow + static_cast<size_t>(blk) * kFragBlockBytes, wl, wh);
+            FP8_WMM4(cu, al, ah, wl, wh);
+        }
+        if (k_group_live) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t rr = r_base + static_cast<uint32_t>(j);
+                if (rr < rows) {
+                    const float as_v = activation_scales[static_cast<size_t>(rr) * as_row_floats + ag];
+                    acc_g[j] = __builtin_fmaf(cg[j], gws * as_v, acc_g[j]);
+                    acc_u[j] = __builtin_fmaf(cu[j], uws * as_v, acc_u[j]);
+                }
+            }
+        }
+    }
+
+    if constexpr (kSplit == 1) {
+        if (!k_group_live) return;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t r = r_base + static_cast<uint32_t>(j);
+            if (r < rows) {
+                const float v = fp8_swiglu_rounded_f32(acc_g[j], acc_u[j]);
+                output[static_cast<size_t>(r) * output_row_stride + o_self] =
+                    ::shelf::bf16_t{__bfloat16_as_ushort(__float2bfloat16(v))};
+            }
+        }
+    } else {
+        __shared__ float red[2][kSplit][8][32];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            red[0][warp][j][lane] = acc_g[j];
+            red[1][warp][j][lane] = acc_u[j];
+        }
+        detail::lds_barrier();
+        if (warp != 0u || !k_group_live) return;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t r = r_base + static_cast<uint32_t>(j);
+            if (r >= rows) continue;
+            float sg = red[0][0][j][lane];
+            float su = red[1][0][j][lane];
+            #pragma unroll
+            for (int w = 1; w < kSplit; ++w) {
+                sg += red[0][w][j][lane];
+                su += red[1][w][j][lane];
+            }
+            const float v = fp8_swiglu_rounded_f32(sg, su);
+            output[static_cast<size_t>(r) * output_row_stride + o_self] =
+                ::shelf::bf16_t{__bfloat16_as_ushort(__float2bfloat16(v))};
         }
     }
 }
@@ -1065,6 +1385,143 @@ hipError_t launch_gemm_fp8_finegrained_w8a8_grouped(
         codes_batch_stride_bytes, scales_batch_stride_bytes, weight_scale_stride_bytes,
         activation_code_stride_bytes, activation_scale_stride_bytes, output_row_stride,
         group_expert, group_rows, group_row_base, group_count);
+    return hipGetLastError();
+}
+
+hipError_t launch_gemm_fp8_finegrained_w8a8_qkv_bf16(
+    const uint8_t* w0_codes,
+    const float* w0_scales,
+    uint32_t n0,
+    uint32_t w0_scale_stride_bytes,
+    bf16_t* out0,
+    uint32_t out0_row_stride,
+    const uint8_t* w1_codes,
+    const float* w1_scales,
+    uint32_t n1,
+    uint32_t w1_scale_stride_bytes,
+    bf16_t* out1,
+    uint32_t out1_row_stride,
+    const uint8_t* w2_codes,
+    const float* w2_scales,
+    uint32_t n2,
+    uint32_t w2_scale_stride_bytes,
+    bf16_t* out2,
+    uint32_t out2_row_stride,
+    const int8_t* activation_codes,
+    const float* activation_scales,
+    uint32_t rows,
+    uint32_t k_padded,
+    uint32_t activation_code_stride_bytes,
+    uint32_t activation_scale_stride_bytes,
+    hipStream_t stream) {
+    if (rows == 0u || k_padded == 0u) return hipSuccess;
+    if ((k_padded & 127u) != 0u || (n0 & 15u) != 0u || (n1 & 15u) != 0u || (n2 & 15u) != 0u) {
+        return hipErrorNotSupported;
+    }
+    const uint32_t t0 = n0 >> 4u;
+    const uint32_t t1 = n1 >> 4u;
+    const uint32_t t2 = n2 >> 4u;
+    const uint32_t total_tiles = t0 + t1 + t2;
+    if (total_tiles == 0u) return hipSuccess;
+    const uint32_t row_blocks = (rows + kTileRow - 1u) / kTileRow;
+    const uint32_t base_waves = total_tiles * row_blocks;
+    const uint32_t groups = k_padded >> 7u;
+    uint32_t split = 1u;
+    if (base_waves < kFp8FinegrainedGemmWaveSlots) {
+        uint32_t target = (kFp8FinegrainedGemmWaveSlots + base_waves - 1u) / base_waves;
+        uint32_t max_sp = groups >= 8u ? 8u : (groups >= 4u ? 4u : (groups >= 2u ? 2u : 1u));
+        if (target >= 8u && max_sp >= 8u) split = 8u;
+        else if (target >= 4u && max_sp >= 4u) split = 4u;
+        else if (target >= 2u && max_sp >= 2u) split = 2u;
+    }
+    const dim3 grid(total_tiles, row_blocks, 1);
+    const auto* acodes = reinterpret_cast<const uint8_t*>(activation_codes);
+    if (split == 8u) {
+        gemm_fp8_finegrained_w8a8_qkv_bf16_kernel<8><<<grid, kThreadsPerBlock * 8u, 0, stream>>>(
+            w0_codes, w0_scales, t0, w0_scale_stride_bytes, out0, out0_row_stride,
+            w1_codes, w1_scales, t1, w1_scale_stride_bytes, out1, out1_row_stride,
+            w2_codes, w2_scales, t2, w2_scale_stride_bytes, out2, out2_row_stride,
+            acodes, activation_scales, rows, k_padded,
+            activation_code_stride_bytes, activation_scale_stride_bytes);
+    } else if (split == 4u) {
+        gemm_fp8_finegrained_w8a8_qkv_bf16_kernel<4><<<grid, kThreadsPerBlock * 4u, 0, stream>>>(
+            w0_codes, w0_scales, t0, w0_scale_stride_bytes, out0, out0_row_stride,
+            w1_codes, w1_scales, t1, w1_scale_stride_bytes, out1, out1_row_stride,
+            w2_codes, w2_scales, t2, w2_scale_stride_bytes, out2, out2_row_stride,
+            acodes, activation_scales, rows, k_padded,
+            activation_code_stride_bytes, activation_scale_stride_bytes);
+    } else if (split == 2u) {
+        gemm_fp8_finegrained_w8a8_qkv_bf16_kernel<2><<<grid, kThreadsPerBlock * 2u, 0, stream>>>(
+            w0_codes, w0_scales, t0, w0_scale_stride_bytes, out0, out0_row_stride,
+            w1_codes, w1_scales, t1, w1_scale_stride_bytes, out1, out1_row_stride,
+            w2_codes, w2_scales, t2, w2_scale_stride_bytes, out2, out2_row_stride,
+            acodes, activation_scales, rows, k_padded,
+            activation_code_stride_bytes, activation_scale_stride_bytes);
+    } else {
+        gemm_fp8_finegrained_w8a8_qkv_bf16_kernel<1><<<grid, kThreadsPerBlock, 0, stream>>>(
+            w0_codes, w0_scales, t0, w0_scale_stride_bytes, out0, out0_row_stride,
+            w1_codes, w1_scales, t1, w1_scale_stride_bytes, out1, out1_row_stride,
+            w2_codes, w2_scales, t2, w2_scale_stride_bytes, out2, out2_row_stride,
+            acodes, activation_scales, rows, k_padded,
+            activation_code_stride_bytes, activation_scale_stride_bytes);
+    }
+    return hipGetLastError();
+}
+
+hipError_t launch_gemm_fp8_finegrained_w8a8_gate_up_swiglu_bf16(
+    const uint8_t* gate_codes,
+    const float* gate_scales,
+    uint32_t gate_scale_stride_bytes,
+    const uint8_t* up_codes,
+    const float* up_scales,
+    uint32_t up_scale_stride_bytes,
+    const int8_t* activation_codes,
+    const float* activation_scales,
+    bf16_t* output,
+    uint32_t rows,
+    uint32_t out_features,
+    uint32_t k_padded,
+    uint32_t activation_code_stride_bytes,
+    uint32_t activation_scale_stride_bytes,
+    uint32_t output_row_stride,
+    hipStream_t stream) {
+    if (rows == 0u || out_features == 0u || k_padded == 0u) return hipSuccess;
+    if ((k_padded & 127u) != 0u || (out_features & 15u) != 0u) return hipErrorNotSupported;
+    const uint32_t tiles = out_features >> 4u;
+    const uint32_t row_blocks = (rows + kTileRow - 1u) / kTileRow;
+    const uint32_t base_waves = tiles * row_blocks;
+    const uint32_t groups = k_padded >> 7u;
+    uint32_t split = 1u;
+    if (base_waves < kFp8FinegrainedGemmWaveSlots) {
+        uint32_t target = (kFp8FinegrainedGemmWaveSlots + base_waves - 1u) / base_waves;
+        uint32_t max_sp = groups >= 4u ? 4u : (groups >= 2u ? 2u : 1u);
+        if (target >= 4u && max_sp >= 4u) split = 4u;
+        else if (target >= 2u && max_sp >= 2u) split = 2u;
+    }
+    const dim3 grid(tiles, row_blocks, 1);
+    const auto* acodes = reinterpret_cast<const uint8_t*>(activation_codes);
+    if (split == 4u) {
+        gemm_fp8_finegrained_w8a8_gate_up_swiglu_bf16_kernel<4><<<grid, kThreadsPerBlock * 4u, 0, stream>>>(
+            gate_codes, gate_scales, gate_scale_stride_bytes,
+            up_codes, up_scales, up_scale_stride_bytes,
+            acodes, activation_scales, output, rows, out_features, k_padded,
+            activation_code_stride_bytes, activation_scale_stride_bytes,
+            output_row_stride);
+    } else if (split == 2u) {
+        gemm_fp8_finegrained_w8a8_gate_up_swiglu_bf16_kernel<2><<<grid, kThreadsPerBlock * 2u, 0, stream>>>(
+            gate_codes, gate_scales, gate_scale_stride_bytes,
+            up_codes, up_scales, up_scale_stride_bytes,
+            acodes, activation_scales, output, rows, out_features, k_padded,
+            activation_code_stride_bytes, activation_scale_stride_bytes,
+            output_row_stride);
+    } else {
+        gemm_fp8_finegrained_w8a8_gate_up_swiglu_bf16_kernel<1><<<grid, kThreadsPerBlock, 0, stream>>>(
+            gate_codes, gate_scales, gate_scale_stride_bytes,
+            up_codes, up_scales, up_scale_stride_bytes,
+            acodes, activation_scales, output, rows, out_features, k_padded,
+            activation_code_stride_bytes, activation_scale_stride_bytes,
+            output_row_stride);
+    }
     return hipGetLastError();
 }
 

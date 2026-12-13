@@ -63,4 +63,90 @@ Status quantized_linear(const weights::MatrixWeight& w, const bf16_t* input,
     return Status::make_ok();
 }
 
+Status quantized_linear_fp8_quantize(const bf16_t* input, uint32_t input_stride,
+                                     uint32_t cols, uint32_t k_padded, uint32_t rows,
+                                     LinearWorkspace& workspace, hipStream_t stream) {
+    if (rows == 0u) return Status::make_ok();
+    if (!input || input_stride < cols || k_padded < cols || (k_padded % 128u) != 0u)
+        return Status::invalid_argument("drafter fp8 quantize: invalid arguments", __FILE__, __LINE__);
+    const auto layout = runtime::Int8ActivationWorkspaceLayout::make(k_padded, rows);
+    if (!workspace.codes.ndim() || !workspace.scales.ndim() ||
+        workspace.codes.dim(0) < layout.codes_bytes() ||
+        workspace.scales.dim(0) * sizeof(float) < layout.scales_bytes())
+        return Status::insufficient_memory("drafter fp8 quantize: activation workspace", __FILE__, __LINE__);
+    const hipError_t err = kernel::launch_activation_quantize_fp8_finegrained(
+        input, reinterpret_cast<uint8_t*>(workspace.codes.data<int8_t>()),
+        workspace.scales.data<float>(), rows, cols, k_padded, input_stride,
+        layout.code_row_stride_bytes, layout.scale_row_stride_bytes, stream);
+    if (err != hipSuccess)
+        return Status::hip_error("drafter fp8 quantize launch", hipGetErrorString(err), __FILE__, __LINE__);
+    return Status::make_ok();
+}
+
+Status quantized_linear_fp8_qkv(const weights::MatrixWeight* w0, bf16_t* out0, uint32_t out0_stride,
+                                const weights::MatrixWeight& w1, bf16_t* out1, uint32_t out1_stride,
+                                const weights::MatrixWeight& w2, bf16_t* out2, uint32_t out2_stride,
+                                uint32_t rows, LinearWorkspace& workspace, hipStream_t stream) {
+    if (rows == 0u) return Status::make_ok();
+    const uint32_t k_padded = w1.k_padded;
+    if (!out1 || !out2 || w2.k_padded != k_padded || (k_padded % 128u) != 0u ||
+        w1.encoding != weights::MatrixEncoding::Fp8Finegrained ||
+        w2.encoding != weights::MatrixEncoding::Fp8Finegrained ||
+        !w1.preshuffled || !w2.preshuffled || w1.weight_scale_group != 128u ||
+        w2.weight_scale_group != 128u)
+        return Status::invalid_argument("drafter fp8 qkv: invalid layout", __FILE__, __LINE__);
+    if (w0 != nullptr) {
+        if (!out0 || w0->k_padded != k_padded ||
+            w0->encoding != weights::MatrixEncoding::Fp8Finegrained ||
+            !w0->preshuffled || w0->weight_scale_group != 128u)
+            return Status::invalid_argument("drafter fp8 qkv: invalid w0 layout", __FILE__, __LINE__);
+    }
+    const auto layout = runtime::Int8ActivationWorkspaceLayout::make(k_padded, rows);
+    const hipError_t err = kernel::launch_gemm_fp8_finegrained_w8a8_qkv_bf16(
+        w0 ? w0->codes.data<uint8_t>() : nullptr,
+        w0 ? w0->scales.data<float>() : nullptr,
+        w0 ? w0->rows : 0u,
+        w0 ? w0->storage_scale_stride_bytes : 0u,
+        out0, out0_stride,
+        w1.codes.data<uint8_t>(), w1.scales.data<float>(), w1.rows,
+        w1.storage_scale_stride_bytes, out1, out1_stride,
+        w2.codes.data<uint8_t>(), w2.scales.data<float>(), w2.rows,
+        w2.storage_scale_stride_bytes, out2, out2_stride,
+        workspace.codes.data<int8_t>(), workspace.scales.data<float>(),
+        rows, k_padded, layout.code_row_stride_bytes, layout.scale_row_stride_bytes, stream);
+    if (err != hipSuccess)
+        return Status::hip_error("drafter fp8 qkv launch", hipGetErrorString(err), __FILE__, __LINE__);
+    return Status::make_ok();
+}
+
+Status quantized_linear_fp8_gate_up_swiglu(const weights::MatrixWeight& gate,
+                                           const weights::MatrixWeight& up,
+                                           const bf16_t* input, uint32_t input_stride,
+                                           bf16_t* output, uint32_t output_stride,
+                                           uint32_t rows, LinearWorkspace& workspace,
+                                           hipStream_t stream) {
+    if (rows == 0u) return Status::make_ok();
+    if (!input || !output || gate.rows != up.rows || gate.cols != up.cols ||
+        gate.k_padded != up.k_padded || (gate.k_padded % 128u) != 0u ||
+        gate.encoding != weights::MatrixEncoding::Fp8Finegrained ||
+        up.encoding != weights::MatrixEncoding::Fp8Finegrained ||
+        !gate.preshuffled || !up.preshuffled || gate.weight_scale_group != 128u ||
+        up.weight_scale_group != 128u)
+        return Status::invalid_argument("drafter fp8 gate_up_swiglu: invalid layout", __FILE__, __LINE__);
+    Status st = quantized_linear_fp8_quantize(input, input_stride, gate.cols, gate.k_padded,
+                                              rows, workspace, stream);
+    if (!st.ok()) return st;
+    const auto layout = runtime::Int8ActivationWorkspaceLayout::make(gate.k_padded, rows);
+    const hipError_t err = kernel::launch_gemm_fp8_finegrained_w8a8_gate_up_swiglu_bf16(
+        gate.codes.data<uint8_t>(), gate.scales.data<float>(), gate.storage_scale_stride_bytes,
+        up.codes.data<uint8_t>(), up.scales.data<float>(), up.storage_scale_stride_bytes,
+        workspace.codes.data<int8_t>(), workspace.scales.data<float>(),
+        output, rows, gate.rows, gate.k_padded,
+        layout.code_row_stride_bytes, layout.scale_row_stride_bytes,
+        output_stride, stream);
+    if (err != hipSuccess)
+        return Status::hip_error("drafter fp8 gate_up_swiglu launch", hipGetErrorString(err), __FILE__, __LINE__);
+    return Status::make_ok();
+}
+
 }

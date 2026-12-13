@@ -432,7 +432,9 @@ __global__ void __launch_bounds__(128) head_screen_fwd_kernel(
     for (int r = 0; r < MR; ++r) {
         if (static_cast<uint32_t>(r) < rows) {
             const float v = out[r];
-            logits[static_cast<size_t>(r) * logits_stride + j] = mask_output ? -INFINITY : v;
+            if (logits != nullptr) {
+                logits[static_cast<size_t>(r) * logits_stride + j] = mask_output ? -INFINITY : v;
+            }
             float m = (v == v) ? v : -INFINITY;
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
@@ -640,7 +642,7 @@ __global__ void __launch_bounds__(256) head_screen_fwd_wmma_kernel(
         for (int i = 0; i < 8; ++i) {
             const uint32_t r = static_cast<uint32_t>(mt) * 16u + half * 8u + static_cast<uint32_t>(i);
             const float v = out[mt][i];
-            if (r < rows) {
+            if (r < rows && logits != nullptr) {
                 logits[static_cast<size_t>(r) * logits_stride + j] = mask_output ? -INFINITY : v;
             }
             if (bmax != nullptr) {
@@ -1289,6 +1291,136 @@ __global__ void __launch_bounds__(256) head_screen_refine_kernel(
     }
 }
 
+struct HotTopKBest {
+    float val;
+    int32_t id;
+    int32_t slot;
+};
+
+__device__ __forceinline__ bool hot_topk_better(float la, int32_t ia, float lb, int32_t ib) {
+    if (la > lb) return true;
+    if (la < lb) return false;
+    return ia < ib;
+}
+
+__device__ __forceinline__ HotTopKBest hot_topk_pick(HotTopKBest a, HotTopKBest b) {
+    return hot_topk_better(b.val, b.id, a.val, a.id) ? b : a;
+}
+
+__global__ void __launch_bounds__(256) head_screen_hot_topk_kernel(
+    const float* __restrict__ logits,
+    const int32_t* __restrict__ hot_blocks,
+    uint32_t hot,
+    uint32_t nb,
+    uint32_t logits_stride,
+    uint32_t k,
+    int32_t id_offset,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_logits) {
+    constexpr uint32_t kMaxK = 16u;
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+
+    const float* row_logits = logits + static_cast<size_t>(row) * logits_stride;
+    const int32_t* row_blocks = hot_blocks + static_cast<size_t>(row) * hot;
+
+    float lv[kMaxK];
+    int32_t li[kMaxK];
+#pragma unroll
+    for (uint32_t i = 0u; i < kMaxK; ++i) {
+        lv[i] = -INFINITY;
+        li[i] = 0x7FFFFFFF;
+    }
+
+    const uint32_t total = hot * 128u;
+    for (uint32_t idx = tid; idx < total; idx += 256u) {
+        const uint32_t b_i = idx >> 7u;
+        const uint32_t tok_in_blk = idx & 127u;
+        const int32_t blk = row_blocks[b_i];
+        if (blk < 0 || static_cast<uint32_t>(blk) >= nb) continue;
+        const int32_t tok = blk * 128 + static_cast<int32_t>(tok_in_blk);
+        const float val = row_logits[tok];
+        if (val == -INFINITY || !(val == val)) continue;
+        if (!hot_topk_better(val, tok, lv[kMaxK - 1u], li[kMaxK - 1u])) continue;
+        uint32_t pos = kMaxK - 1u;
+        while (pos > 0u && hot_topk_better(val, tok, lv[pos - 1u], li[pos - 1u])) {
+            lv[pos] = lv[pos - 1u];
+            li[pos] = li[pos - 1u];
+            --pos;
+        }
+        lv[pos] = val;
+        li[pos] = tok;
+    }
+
+    __shared__ float sv[8];
+    __shared__ int32_t si[8];
+    __shared__ int32_t ss[8];
+
+    for (uint32_t o = 0u; o < k; ++o) {
+        HotTopKBest b{-INFINITY, 0x7FFFFFFF, -1};
+#pragma unroll
+        for (uint32_t i = 0u; i < kMaxK; ++i) {
+            if (hot_topk_better(lv[i], li[i], b.val, b.id)) {
+                b.val = lv[i];
+                b.id = li[i];
+                b.slot = static_cast<int32_t>(tid * kMaxK + i);
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            HotTopKBest other;
+            other.val = __shfl_down(b.val, off, 32);
+            other.id = __shfl_down(b.id, off, 32);
+            other.slot = __shfl_down(b.slot, off, 32);
+            b = hot_topk_pick(b, other);
+        }
+        if (lane == 0u) {
+            sv[wave] = b.val;
+            si[wave] = b.id;
+            ss[wave] = b.slot;
+        }
+        lds_sync();
+        if (wave == 0u) {
+            HotTopKBest r{-INFINITY, 0x7FFFFFFF, -1};
+            if (lane < 8u) {
+                r.val = sv[lane];
+                r.id = si[lane];
+                r.slot = ss[lane];
+            }
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                HotTopKBest other;
+                other.val = __shfl_down(r.val, off, 32);
+                other.id = __shfl_down(r.id, off, 32);
+                other.slot = __shfl_down(r.slot, off, 32);
+                r = hot_topk_pick(r, other);
+            }
+            if (lane == 0u) {
+                sv[0] = r.val;
+                si[0] = r.id;
+                ss[0] = r.slot;
+            }
+        }
+        lds_sync();
+        const int32_t best_slot = ss[0];
+        if (tid == 0u) {
+            const bool found = best_slot >= 0;
+            out_ids[static_cast<size_t>(row) * k + o] = found ? (si[0] + id_offset) : 0;
+            out_logits[static_cast<size_t>(row) * k + o] = found ? sv[0] : -INFINITY;
+        }
+        if (best_slot >= 0) {
+            const uint32_t owner = static_cast<uint32_t>(best_slot) / kMaxK;
+            const uint32_t slot_i = static_cast<uint32_t>(best_slot) % kMaxK;
+            if (owner == tid) {
+                lv[slot_i] = -INFINITY;
+                li[slot_i] = 0x7FFFFFFF;
+            }
+        }
+    }
+}
+
 hipError_t launch_screen_fwd_wmma(
     const uint4* codes,
     const uint16_t* scales,
@@ -1376,7 +1508,11 @@ hipError_t launch_head_screen_chunk(const HeadScreenArgs& a, hipStream_t stream)
     auto* row_masks = reinterpret_cast<uint64_t*>(base + o.row_masks);
     auto* unique_count = reinterpret_cast<uint32_t*>(base + o.unique_count);
 
+    const bool fused_topk =
+        a.topk_ids != nullptr && a.topk_logits != nullptr && a.topk_k > 0u && a.topk_k <= 16u &&
+        hot != 0u;
     const bool mask_output = a.mask_unselected_logits && hot != 0u;
+    float* fwd_logits = fused_topk ? nullptr : a.logits;
     hipError_t err = hipSuccess;
     if (a.rows <= 4u) {
         head_screen_prep_kernel<<<dim3(a.rows, groups), 128, 0, stream>>>(
@@ -1387,7 +1523,7 @@ hipError_t launch_head_screen_chunk(const HeadScreenArgs& a, hipStream_t stream)
 
         err = launch_screen_fwd(
             static_cast<const uint4*>(a.screen_codes), a.screen_scales, xh, gscale, gbias,
-            a.logits, hot != 0u ? bmax : nullptr,
+            fwd_logits, hot != 0u ? bmax : nullptr,
             a.rows, a.vocab, a.hidden, a.logits_stride, mask_output, stream);
     } else {
         head_screen_prep_wmma_kernel<<<dim3(a.rows, groups), 32, 0, stream>>>(
@@ -1398,7 +1534,7 @@ hipError_t launch_head_screen_chunk(const HeadScreenArgs& a, hipStream_t stream)
         err = launch_screen_fwd_wmma(
             static_cast<const uint4*>(a.screen_codes), a.screen_scales,
             a.activations, a.act_scales, gbias,
-            a.logits, hot != 0u ? bmax : nullptr,
+            fwd_logits, hot != 0u ? bmax : nullptr,
             a.rows, a.vocab, a.hidden, a.code_stride, a.scale_stride, a.logits_stride,
             mask_output, stream);
     }
@@ -1423,6 +1559,12 @@ hipError_t launch_head_screen_chunk(const HeadScreenArgs& a, hipStream_t stream)
         a.activations, a.act_scales, reinterpret_cast<const uint32_t*>(a.trellis), a.svh,
         unique_blocks, row_masks, unique_count, a.logits,
         a.rows, a.hidden, a.code_stride, a.scale_stride, a.logits_stride);
+    err = hipGetLastError();
+    if (err != hipSuccess || !fused_topk) return err;
+
+    head_screen_hot_topk_kernel<<<a.rows, 256, 0, stream>>>(
+        a.logits, single_row ? unique_blocks : list, hot, nb, a.logits_stride,
+        a.topk_k, a.topk_id_offset, a.topk_ids, a.topk_logits);
     return hipGetLastError();
 }
 

@@ -291,6 +291,12 @@ Result<DFlash2SpecDecoder> create_dflash2_spec_decoder(
     decoder.hidden_size = static_cast<uint32_t>(dcfg.hidden_size);
     decoder.device_token_bridge =
         !config.host_token_ids && env_flag_enabled("SHELF_DFLASH2_DEVICE_TOKEN_BRIDGE", true);
+    if (target.external_input_preparer &&
+        (!target.external_input_device_slice_preparer ||
+         !target.external_input_device_row_id_launcher ||
+         target.external_input_device_slices_device == nullptr)) {
+        decoder.device_token_bridge = false;
+    }
     decoder.host_proposal_visibility =
         env_flag_enabled("SHELF_DFLASH2_HOST_PROPOSAL_D2H", false);
     if (tp_hook != nullptr) decoder.device_token_bridge = false;
@@ -1925,6 +1931,15 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
     const bool phase_boundary = spec_truncate_after_token(result, stop_after_token);
     out.finished = spec_bound_result(result, remaining_tokens, decoder.config.eos_tokens);
     const uint32_t accepted = result.num_accepted_drafts;
+    if (bridge && decoder.target->external_input_append_history) {
+        std::array<int32_t, kMaxBlockSize> committed{};
+        committed[0] = pending_token;
+        for (uint32_t j = 0u; j < accepted; ++j) committed[1u + j] = drafts[j];
+        Status hist_st = decoder.target->external_input_append_history(
+            decoder.sequence->slot, position,
+            std::span<const int32_t>(committed.data(), static_cast<std::size_t>(accepted) + 1u));
+        if (!hist_st.ok()) return hist_st;
+    }
     out.num_accepted = accepted;
     out.emitted_count = std::min(static_cast<uint32_t>(result.emitted_tokens.size()),
                                  remaining_tokens);
@@ -2922,6 +2937,15 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
         }
         result_out.finished = spec_bound_result(verify, plan.remaining, decoder.config.eos_tokens);
         const uint32_t accepted = verify.num_accepted_drafts;
+        if (prepared.bridge && decoder.target->external_input_append_history) {
+            std::array<int32_t, kMaxBlockSize> committed{};
+            committed[0] = plan.anchor;
+            for (uint32_t j = 0u; j < accepted; ++j) committed[1u + j] = plan.draft_tokens[j];
+            Status hist_st = decoder.target->external_input_append_history(
+                decoder.sequence->slot, plan.position,
+                std::span<const int32_t>(committed.data(), static_cast<std::size_t>(accepted) + 1u));
+            if (!hist_st.ok()) return hist_st;
+        }
         slot_accepted[i] = accepted;
         slot_phase_boundary[i] = phase_boundary ? 1u : 0u;
         result_out.num_drafts = plan.drafts;

@@ -1,4 +1,5 @@
 #include <shelf/models/common/qwen_backbone/ple/input.h>
+#include <shelf/kernels/fused/ple_gather.h>
 
 #include <algorithm>
 #include <utility>
@@ -133,6 +134,79 @@ Status PleInputRuntime::prepare_row_ids(
     if (row_offset != batch.num_tokens) {
         return Status::invalid_state("PLE input row count mismatch", __FILE__, __LINE__);
     }
+    return Status::make_ok();
+}
+
+Status PleInputRuntime::prepare_device_slices(
+    const ::shelf::scheduling::ScheduledBatch& batch,
+    void* out_slices,
+    std::size_t capacity) {
+    if (table_ == nullptr || batch.num_requests > batch.requests.size() ||
+        batch.token_ids == nullptr || batch.num_requests == 0u ||
+        out_slices == nullptr) {
+        return Status::invalid_argument("PLE device slice batch is empty", __FILE__, __LINE__);
+    }
+    if (batch.token_ids_location != ::shelf::scheduling::TokenIdsLocation::Device) {
+        return Status::unsupported("PLE device slice expects device token ids", __FILE__, __LINE__);
+    }
+    if (capacity < batch.num_requests) {
+        return Status::invalid_argument("PLE device slice buffer is too small", __FILE__, __LINE__);
+    }
+    const std::uint32_t hist_len = table_->history_tokens();
+    if (hist_len >= ::shelf::kernel::kPleDeviceMaxNgram) {
+        return Status::unsupported("PLE history length exceeds device limit", __FILE__, __LINE__);
+    }
+    auto* slices = static_cast<::shelf::kernel::PleDeviceReqSlice*>(out_slices);
+    std::uint32_t row_offset = 0u;
+    for (std::uint32_t i = 0u; i < batch.num_requests; ++i) {
+        const auto& request = batch.requests[i];
+        if (request.sequence == nullptr) {
+            return Status::invalid_argument("PLE request has no sequence", __FILE__, __LINE__);
+        }
+        const std::uint32_t slot = request.sequence->slot;
+        const std::uint32_t position = request.sequence->position;
+        auto& history = history_[slot];
+        if (position == 0u && !history.empty()) history.clear();
+        if (history.size() > position) history.resize(position);
+        if (history.size() < position) {
+            return Status::invalid_state(
+                "PLE token history does not cover the request prefix", __FILE__, __LINE__);
+        }
+        if (request.token_begin > batch.num_tokens ||
+            request.num_tokens > batch.num_tokens - request.token_begin ||
+            request.num_tokens > batch.num_tokens - row_offset) {
+            return Status::invalid_argument("PLE token range exceeds the batch", __FILE__, __LINE__);
+        }
+        const std::uint32_t tail = static_cast<std::uint32_t>(
+            std::min<std::size_t>(history.size(), hist_len));
+        ::shelf::kernel::PleDeviceReqSlice slice{};
+        slice.token_begin = request.token_begin;
+        slice.num_tokens = request.num_tokens;
+        slice.row_offset = row_offset;
+        slice.tail_count = tail;
+        for (std::uint32_t t = 0u; t < tail; ++t) {
+            slice.tail[t] = history[history.size() - tail + t];
+        }
+        slices[i] = slice;
+        row_offset += request.num_tokens;
+    }
+    if (row_offset != batch.num_tokens) {
+        return Status::invalid_state("PLE input row count mismatch", __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
+Status PleInputRuntime::append_history(std::uint32_t slot,
+                                       std::uint32_t position,
+                                       std::span<const std::int32_t> tokens) {
+    auto& history = history_[slot];
+    if (position == 0u && !history.empty()) history.clear();
+    if (history.size() > position) history.resize(position);
+    if (history.size() < position) {
+        return Status::invalid_state(
+            "PLE token history does not cover append position", __FILE__, __LINE__);
+    }
+    history.insert(history.end(), tokens.begin(), tokens.end());
     return Status::make_ok();
 }
 

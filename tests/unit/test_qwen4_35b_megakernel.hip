@@ -61,6 +61,9 @@ int main() {
     run_verify_parity_suite("Verify EXL3-4.0bpw + taps[19,23,27,31,35] + BF16-KV", 8u,
                             shelf::kernel::KVCacheDType::BF16, {}, stream, false, 4u,
                             {19u, 23u, 27u, 31u, 35u});
+    run_verify_parity_suite("Verify EXL3-4.0bpw + taps[19,23,27,31,35] + ROTG4-k4v4", 7u,
+                            shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream, false, 13u,
+                            {19u, 23u, 27u, 31u, 35u});
     run_verify_parity_suite("Verify EXL3-4.0bpw + taps[19,23,27,31,35] + ROTG4-k4v4", 8u,
                             shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream, false, 4u,
                             {19u, 23u, 27u, 31u, 35u});

@@ -508,6 +508,30 @@ Result<DFlash2Executor> create_dflash2_executor(
     st = allocate_contiguous_tensor<uint8_t>(
         arena, {rows * sizeof(shelf::kernel::DFlash2RequestDescriptor)}, ex.batch_descriptors);
     if (!st.ok()) return st;
+    const std::size_t desc_bytes = rows * sizeof(shelf::kernel::DFlash2RequestDescriptor);
+    void* desc_host = nullptr;
+    if (hipHostMalloc(&desc_host, desc_bytes, hipHostMallocDefault) == hipSuccess && desc_host != nullptr) {
+        ex.batch_descriptors_host.reset(desc_host);
+        ex.batch_descriptors_host_bytes = desc_bytes;
+    }
+    const uint32_t rope_half = static_cast<uint32_t>(config.head_dim) / 2u;
+    if (rope_half != 0u) {
+        st = allocate_contiguous_tensor<double>(arena, {rope_half}, ex.rope_inv_freq);
+        if (!st.ok()) return st;
+        std::vector<double> inv_freq_host(rope_half);
+        for (uint32_t pair = 0u; pair < rope_half; ++pair) {
+            const double exponent =
+                -2.0 * static_cast<double>(pair) / static_cast<double>(config.head_dim);
+            inv_freq_host[pair] = std::pow(static_cast<double>(config.rope_theta), exponent);
+        }
+        const hipError_t copy_err = hipMemcpy(
+            ex.rope_inv_freq.data<double>(), inv_freq_host.data(),
+            static_cast<std::size_t>(rope_half) * sizeof(double), hipMemcpyHostToDevice);
+        if (copy_err != hipSuccess) {
+            return Status::hip_error("dflash2 rope inv_freq upload",
+                                     hipGetErrorString(copy_err), __FILE__, __LINE__);
+        }
+    }
 
     ex.target_embed_tokens = exec_config.target_embed_tokens;
     ex.target_embed_shards = exec_config.target_embed_shards;
@@ -582,6 +606,7 @@ Result<DFlash2Executor> create_dflash2_executor(
 #ifdef SHELF_HIP_GRAPH
     const char* graph = std::getenv("SHELF_DFLASH2_DRAFT_GRAPH");
     ex.proposal_graph_enabled = graph == nullptr || (graph[0] != '\0' && graph[0] != '0');
+    ex.proposal_graphs.resize(static_cast<std::size_t>(ex.draft_rows) + 1u);
 #endif
     ex.initialized = true;
     return ex;
@@ -591,9 +616,28 @@ void DFlash2GraphDeleter::operator()(hipGraphExec_t graph) const noexcept {
     gpu::discard_cleanup_result(hipGraphExecDestroy(graph));
 }
 
+void DFlash2HostPinnedDeleter::operator()(void* ptr) const noexcept {
+    if (ptr != nullptr) gpu::discard_cleanup_result(hipHostFree(ptr));
+}
+
 Status dflash2_executor_shutdown(DFlash2Executor& executor) noexcept {
-    const hipError_t graph_error = executor.proposal_graph
-        ? hipGraphExecDestroy(executor.proposal_graph.release()) : hipSuccess;
+    hipError_t graph_error = hipSuccess;
+    for (auto& g : executor.proposal_graphs) {
+        if (g) {
+            const hipError_t e = hipGraphExecDestroy(g.release());
+            if (graph_error == hipSuccess && e != hipSuccess) graph_error = e;
+        }
+    }
+    executor.proposal_graphs.clear();
+    for (auto& entry : executor.batch_proposal_graphs) {
+        if (entry.graph) {
+            const hipError_t e = hipGraphExecDestroy(entry.graph.release());
+            if (graph_error == hipSuccess && e != hipSuccess) graph_error = e;
+        }
+    }
+    executor.batch_proposal_graphs.clear();
+    executor.batch_descriptors_host.reset();
+    executor.batch_descriptors_host_bytes = 0u;
     executor.proposal_graph_enabled = false;
     executor.target_concat = gpu::Tensor{};
     executor.target_fc = gpu::Tensor{};
@@ -657,6 +701,7 @@ Status dflash2_executor_shutdown(DFlash2Executor& executor) noexcept {
     executor.head_screen_hot = 0;
     executor.conv_row_has_prev = gpu::Tensor{};
     executor.batch_descriptors = gpu::Tensor{};
+    executor.rope_inv_freq = gpu::Tensor{};
     executor.max_rows = 0;
     executor.max_context_rows = 0;
     executor.weights = nullptr;
@@ -768,6 +813,13 @@ Status layer_rmsnorm_direct(
     return Status::make_ok();
 }
 
+bool is_fp8_fast_weight(const shelf::weights::MatrixWeight& w) noexcept {
+    return w.encoding == shelf::weights::MatrixEncoding::Fp8Finegrained &&
+           w.preshuffled && w.weight_scale_group == 128u &&
+           w.k_padded >= w.cols && (w.k_padded % 128u) == 0u &&
+           (w.rows % 16u) == 0u && w.codes.ndim() != 0u && w.scales.ndim() != 0u;
+}
+
 Status layer_attention_tail(
     DFlash2Executor& executor,
     const DFlash2LayerWeights& layer,
@@ -775,11 +827,14 @@ Status layer_attention_tail(
     uint32_t block_rows,
     const uint32_t* row_has_prev,
     bf16_t* output,
-    hipStream_t stream) {
+    hipStream_t stream,
+    const bf16_t* next_norm_weight = nullptr,
+    bf16_t* next_norm_out = nullptr) {
     const DFlash2Config& config = *executor.config;
     const uint32_t hidden = static_cast<uint32_t>(config.hidden_size);
     const uint32_t q_features = static_cast<uint32_t>(config.attention_q_rows());
     const uint32_t intermediate = static_cast<uint32_t>(config.intermediate_size);
+    const uint32_t conv_group = static_cast<uint32_t>(config.conv_group_size);
     const float eps = config.rms_norm_eps;
 
     Status st = executor_linear(executor, layer.attn_o_proj,
@@ -788,26 +843,17 @@ Status layer_attention_tail(
                                "o_proj", stream);
     if (!st.ok()) return st;
 
-    st = grouped_conv_finish_rows(executor, executor.attention_o.data<bf16_t>(), layer,
-                                  true, block_rows,
-                                  executor.attention_finished.data<bf16_t>(), row_has_prev,
-                                  stream);
-    if (!st.ok()) return st;
-
-    hipError_t err = hipSuccess;
-    err = shelf::kernel::launch_residual_add_bf16(
-        hidden_in, hidden, executor.attention_finished.data<bf16_t>(), hidden,
-        executor.attention_residual.data<bf16_t>(), hidden, block_rows, hidden, stream);
+    hipError_t err = shelf::kernel::launch_dflash2_conv_finish_residual_rmsnorm_bf16(
+        executor.attention_o.data<bf16_t>(), executor.conv_dynamic.data<bf16_t>(),
+        layer.attention_conv_base_kernel.data<bf16_t>(), hidden_in,
+        executor.attention_residual.data<bf16_t>(),
+        layer.post_attention_layernorm_weight.data<bf16_t>(),
+        executor.post_attention_norm.data<bf16_t>(),
+        block_rows, hidden, conv_group, eps, row_has_prev, stream);
     if (err != hipSuccess) {
-        return Status::hip_error("dflash2 attention residual launch",
+        return Status::hip_error("dflash2 attention conv residual norm launch",
                                  hipGetErrorString(err), __FILE__, __LINE__);
     }
-
-    st = layer_rmsnorm_direct(
-        executor.attention_residual.data<bf16_t>(), layer.post_attention_layernorm_weight,
-        executor.post_attention_norm.data<bf16_t>(), block_rows, hidden, hidden, eps,
-        "post attention norm", stream);
-    if (!st.ok()) return st;
 
     st = grouped_conv_prepare_rows(executor, executor.post_attention_norm.data<bf16_t>(),
                                    layer, false, block_rows,
@@ -815,7 +861,16 @@ Status layer_attention_tail(
     if (!st.ok()) return st;
 
     const bf16_t* mlp_prepared = executor.mlp_prepared.data<bf16_t>();
-
+    if (is_fp8_fast_weight(layer.mlp_gate_proj) && is_fp8_fast_weight(layer.mlp_up_proj) &&
+        layer.mlp_gate_proj.rows == layer.mlp_up_proj.rows &&
+        layer.mlp_gate_proj.cols == layer.mlp_up_proj.cols &&
+        layer.mlp_gate_proj.k_padded == layer.mlp_up_proj.k_padded) {
+        st = shelf::execution::quantized_linear_fp8_gate_up_swiglu(
+            layer.mlp_gate_proj, layer.mlp_up_proj, mlp_prepared, hidden,
+            executor.mlp_swiglu.data<bf16_t>(), intermediate, block_rows,
+            executor.linear_workspace, stream);
+        if (!st.ok()) return st;
+    } else {
         st = executor_linear(executor, layer.mlp_gate_proj, mlp_prepared, hidden,
                              executor.mlp_gate.data<bf16_t>(), intermediate, block_rows,
                              "mlp_gate", stream);
@@ -824,33 +879,30 @@ Status layer_attention_tail(
                              executor.mlp_up.data<bf16_t>(), intermediate, block_rows, "mlp_up",
                              stream);
         if (!st.ok()) return st;
-    
-
-    err = shelf::kernel::launch_dflash2_swiglu_bf16(
-        executor.mlp_gate.data<bf16_t>(), intermediate, executor.mlp_up.data<bf16_t>(),
-        intermediate, executor.mlp_swiglu.data<bf16_t>(), intermediate, block_rows,
-        intermediate, stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("dflash2 mlp swiglu launch", hipGetErrorString(err),
-                                 __FILE__, __LINE__);
+        err = shelf::kernel::launch_dflash2_swiglu_bf16(
+            executor.mlp_gate.data<bf16_t>(), intermediate, executor.mlp_up.data<bf16_t>(),
+            intermediate, executor.mlp_swiglu.data<bf16_t>(), intermediate, block_rows,
+            intermediate, stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("dflash2 mlp swiglu launch", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
     }
+
     st = executor_linear(executor, layer.mlp_down_proj, executor.mlp_swiglu.data<bf16_t>(),
                         intermediate, executor.mlp_down.data<bf16_t>(), hidden, block_rows,
                         "mlp_down", stream);
     if (!st.ok()) return st;
 
-    st = grouped_conv_finish_rows(executor, executor.mlp_down.data<bf16_t>(), layer, false,
-                                  block_rows, executor.mlp_finished.data<bf16_t>(),
-                                  row_has_prev, stream);
-    if (!st.ok()) return st;
-
-    err = shelf::kernel::launch_residual_add_bf16(
-        executor.attention_residual.data<bf16_t>(), hidden,
-        executor.mlp_finished.data<bf16_t>(), hidden, output, hidden, block_rows, hidden,
-        stream);
+    err = shelf::kernel::launch_dflash2_conv_finish_residual_rmsnorm_bf16(
+        executor.mlp_down.data<bf16_t>(), executor.conv_dynamic.data<bf16_t>(),
+        layer.mlp_conv_base_kernel.data<bf16_t>(),
+        executor.attention_residual.data<bf16_t>(), output,
+        next_norm_weight, next_norm_out,
+        block_rows, hidden, conv_group, eps, row_has_prev, stream);
     if (err != hipSuccess) {
-        return Status::hip_error("dflash2 mlp residual launch", hipGetErrorString(err),
-                                 __FILE__, __LINE__);
+        return Status::hip_error("dflash2 mlp conv residual launch",
+                                 hipGetErrorString(err), __FILE__, __LINE__);
     }
     return Status::make_ok();
 }
@@ -912,10 +964,42 @@ Status dflash2_context_append(
     bf16_t* v_ring = state.v_ring.data<bf16_t>();
 
 
+    bool all_kv_fp8 = state.num_layers != 0u;
+    uint32_t kv_k_padded = 0u;
+    for (uint32_t li = 0; li < state.num_layers; ++li) {
+        const DFlash2LayerWeights& layer = executor.weights->layers[li];
+        if (!is_fp8_fast_weight(layer.attn_k_proj) || !is_fp8_fast_weight(layer.attn_v_proj) ||
+            layer.attn_k_proj.k_padded != layer.attn_v_proj.k_padded) {
+            all_kv_fp8 = false;
+            break;
+        }
+        if (li == 0u) kv_k_padded = layer.attn_k_proj.k_padded;
+        else if (layer.attn_k_proj.k_padded != kv_k_padded) {
+            all_kv_fp8 = false;
+            break;
+        }
+    }
+    if (all_kv_fp8) {
+        Status qst = shelf::execution::quantized_linear_fp8_quantize(
+            feature, hidden, hidden, kv_k_padded, effective_rows, executor.linear_workspace, stream);
+        if (!qst.ok()) return qst;
+    }
+
+    const uint32_t kv_heads = static_cast<uint32_t>(config.num_key_value_heads);
+    const double* inv_freq = executor.rope_inv_freq.ndim() != 0u
+        ? executor.rope_inv_freq.data<double>() : nullptr;
+
     for (uint32_t li = 0; li < state.num_layers; ++li) {
         const DFlash2LayerWeights& layer = executor.weights->layers[li];
         Status st = Status::make_ok();
-    
+        if (all_kv_fp8) {
+            st = shelf::execution::quantized_linear_fp8_qkv(
+                nullptr, nullptr, 0u,
+                layer.attn_k_proj, executor.k_ctx_raw.data<bf16_t>(), kv_features,
+                layer.attn_v_proj, executor.v_ctx.data<bf16_t>(), kv_features,
+                effective_rows, executor.linear_workspace, stream);
+            if (!st.ok()) return st;
+        } else {
             st = executor_linear(executor, layer.attn_k_proj, feature, hidden,
                                  executor.k_ctx_raw.data<bf16_t>(), kv_features,
                                  effective_rows, "k_ctx_proj", stream, false);
@@ -924,28 +1008,17 @@ Status dflash2_context_append(
                                  executor.v_ctx.data<bf16_t>(), kv_features, effective_rows,
                                  "v_ctx_proj", stream, false);
             if (!st.ok()) return st;
-        
-        st = layer_rmsnorm_direct(
-            executor.k_ctx_raw.data<bf16_t>(), layer.attn_k_norm_weight,
-            executor.k_ctx_norm.data<bf16_t>(), effective_rows, kv_features, head_dim,
-            config.rms_norm_eps, "k_ctx_norm", stream);
-        if (!st.ok()) return st;
-        const hipError_t err = shelf::kernel::launch_dflash2_rope_bf16(
-            executor.k_ctx_norm.data<bf16_t>(), kv_features,
-            executor.k_ctx_rope.data<bf16_t>(), kv_features, effective_rows, kv_features,
-            head_dim, effective_position, config.rope_theta, stream);
-        if (err != hipSuccess) {
-            return Status::hip_error("dflash2 k_ctx rope launch", hipGetErrorString(err),
-                                     __FILE__, __LINE__);
         }
-        const hipError_t append_err = shelf::kernel::launch_dflash2_kv_ring_append_bf16(
-            executor.k_ctx_rope.data<bf16_t>(), executor.v_ctx.data<bf16_t>(),
+        const hipError_t fused_err = shelf::kernel::launch_dflash2_k_norm_rope_ring_append_bf16(
+            executor.k_ctx_raw.data<bf16_t>(), executor.v_ctx.data<bf16_t>(),
+            layer.attn_k_norm_weight.data<bf16_t>(),
             k_ring + static_cast<std::size_t>(li) * layer_stride,
-            v_ring + static_cast<std::size_t>(li) * layer_stride, effective_rows, kv_features,
-            capacity, effective_position, stream);
-        if (append_err != hipSuccess) {
-            return Status::hip_error("dflash2 kv ring append launch",
-                                     hipGetErrorString(append_err), __FILE__, __LINE__);
+            v_ring + static_cast<std::size_t>(li) * layer_stride,
+            effective_rows, kv_heads, head_dim, capacity, effective_position,
+            config.rms_norm_eps, config.rope_theta, inv_freq, stream);
+        if (fused_err != hipSuccess) {
+            return Status::hip_error("dflash2 k_ctx norm rope ring append launch",
+                                     hipGetErrorString(fused_err), __FILE__, __LINE__);
         }
     }
 
@@ -1278,7 +1351,8 @@ Status lm_head_gemm(
     uint32_t rows,
     float* logits,
     uint32_t logits_row_stride,
-    hipStream_t stream, bool proposal = false) {
+    hipStream_t stream, bool proposal = false, bool* fused_topk_done = nullptr) {
+    if (fused_topk_done != nullptr) *fused_topk_done = false;
     if (weight.encoding == shelf::weights::MatrixEncoding::Int8W32) {
         const hipError_t err = shelf::kernel::launch_lm_head_int8_w32(
             hidden, weight.cols, weight.codes.data<uint8_t>(),
@@ -1303,6 +1377,10 @@ Status lm_head_gemm(
             if (err == hipSuccess && proposal && !executor.need_proposal_normalizers &&
                 use_head_screen(executor, rows, weight.rows, weight.cols)) {
                 const uint32_t hot = std::min(executor.head_screen_hot, weight.rows / 128u);
+                const uint32_t top_k = executor.config->selector_top_k;
+                const bool do_fused_topk = fused_topk_done != nullptr &&
+                    !topk_reference_enabled() && hot != 0u &&
+                    top_k > 0u && top_k <= shelf::kernel::kDflash2TopKMaxK;
                 shelf::kernel::HeadScreenArgs args{
                     executor.head_screen_codes_ptr,
                     executor.head_screen_scales_ptr,
@@ -1320,10 +1398,15 @@ Status lm_head_gemm(
                     logits_row_stride,
                     hot,
                     executor.head_screen_mode,
-                    false};
+                    false,
+                    do_fused_topk ? executor.proposal_topk_ids.data<int32_t>() : nullptr,
+                    do_fused_topk ? executor.proposal_topk_logits.data<float>() : nullptr,
+                    do_fused_topk ? top_k : 0u,
+                    static_cast<int32_t>(executor.vocab_offset)};
                 err = shelf::kernel::launch_head_screen_exl3_mul24(args, stream);
                 if (err != hipSuccess)
                     return Status::hip_error("drafter head screen", hipGetErrorString(err), __FILE__, __LINE__);
+                if (do_fused_topk) *fused_topk_done = true;
                 return Status::make_ok();
             }
             if (err == hipSuccess) {
@@ -1434,14 +1517,15 @@ Status lm_head_logits(
     uint32_t rows,
     float* logits,
     uint32_t logits_row_stride,
-    hipStream_t stream, bool proposal = false) {
+    hipStream_t stream, bool proposal = false, bool* fused_topk_done = nullptr) {
     Status st = lm_head_validate(executor, weight, rows);
     if (!st.ok())
         return st;
     st = lm_head_quantize(executor, weight, hidden, rows, stream);
     if (!st.ok())
         return st;
-    return lm_head_gemm(executor, weight, hidden, rows, logits, logits_row_stride, stream, proposal);
+    return lm_head_gemm(executor, weight, hidden, rows, logits, logits_row_stride, stream,
+                        proposal, fused_topk_done);
 }
 
 }  // namespace
@@ -1586,12 +1670,16 @@ Status dflash2_select_draft_tokens(
             executor.proposal_topk_logits.data<float>(), draft, anchor_token,
             output_draft_tokens, stream);
     }
+    bool fused_topk_done = false;
     st = lm_head_logits(executor, draft_head, draft_hidden, draft,
-                        executor.proposal_logits.data<float>(), vocab, stream, true);
+                        executor.proposal_logits.data<float>(), vocab, stream, true,
+                        &fused_topk_done);
     if (!st.ok()) return st;
 
-    st = draft_topk(executor, draft, stream);
-    if (!st.ok()) return st;
+    if (!fused_topk_done) {
+        st = draft_topk(executor, draft, stream);
+        if (!st.ok()) return st;
+    }
     return dflash2_run_candidate_selector(
         executor, executor.selector_hidden_proj.data<bf16_t>(),
         executor.proposal_topk_ids.data<int32_t>(),
@@ -1713,7 +1801,21 @@ Status dflash2_forward_layer_cached(
     if (!st.ok()) return st;
 
     const bf16_t* attention_prepared = executor.attention_prepared.data<bf16_t>();
-
+    if (is_fp8_fast_weight(layer.attn_q_proj) && is_fp8_fast_weight(layer.attn_k_proj) &&
+        is_fp8_fast_weight(layer.attn_v_proj) &&
+        layer.attn_q_proj.k_padded == layer.attn_k_proj.k_padded &&
+        layer.attn_q_proj.k_padded == layer.attn_v_proj.k_padded) {
+        st = shelf::execution::quantized_linear_fp8_quantize(
+            attention_prepared, hidden, hidden, layer.attn_q_proj.k_padded, block_rows,
+            executor.linear_workspace, stream);
+        if (!st.ok()) return st;
+        st = shelf::execution::quantized_linear_fp8_qkv(
+            &layer.attn_q_proj, executor.q_raw.data<bf16_t>(), q_features,
+            layer.attn_k_proj, executor.k_noise_raw.data<bf16_t>(), kv_features,
+            layer.attn_v_proj, executor.v_noise.data<bf16_t>(), kv_features,
+            block_rows, executor.linear_workspace, stream);
+        if (!st.ok()) return st;
+    } else {
         st = executor_linear(executor, layer.attn_q_proj, attention_prepared, hidden,
                              executor.q_raw.data<bf16_t>(), q_features, block_rows, "q_proj",
                              stream);
@@ -1726,45 +1828,35 @@ Status dflash2_forward_layer_cached(
                              executor.v_noise.data<bf16_t>(), kv_features, block_rows,
                              "v_noise_proj", stream);
         if (!st.ok()) return st;
+    }
     
 
-    hipError_t err = hipSuccess;
-    st = layer_rmsnorm_direct(executor.q_raw.data<bf16_t>(), layer.attn_q_norm_weight,
-                              executor.q_norm.data<bf16_t>(), block_rows, q_features,
-                              head_dim, eps, "q_norm", stream);
-    if (!st.ok()) return st;
-    st = layer_rmsnorm_direct(executor.k_noise_raw.data<bf16_t>(),
-                              layer.attn_k_norm_weight,
-                              executor.k_noise_norm.data<bf16_t>(), block_rows,
-                              kv_features, head_dim, eps, "k_noise_norm", stream);
-    if (!st.ok()) return st;
-
-    err = shelf::kernel::launch_dflash2_rope_bf16(
-        executor.q_norm.data<bf16_t>(), q_features, executor.q_rope.data<bf16_t>(),
-        q_features, block_rows, q_features, head_dim, block_position_start,
-        config.rope_theta, stream);
+    const double* inv_freq = executor.rope_inv_freq.ndim() != 0u
+        ? executor.rope_inv_freq.data<double>() : nullptr;
+    hipError_t err = shelf::kernel::launch_dflash2_qk_norm_rope_bf16(
+        executor.q_raw.data<bf16_t>(), layer.attn_q_norm_weight.data<bf16_t>(),
+        executor.q_rope.data<bf16_t>(), q_heads,
+        executor.k_noise_raw.data<bf16_t>(), layer.attn_k_norm_weight.data<bf16_t>(),
+        executor.k_noise_rope.data<bf16_t>(), kv_heads,
+        block_rows, head_dim, block_position_start, eps, config.rope_theta, inv_freq, stream);
     if (err != hipSuccess) {
-        return Status::hip_error("dflash2 q rope launch", hipGetErrorString(err), __FILE__,
+        return Status::hip_error("dflash2 qk norm rope launch", hipGetErrorString(err), __FILE__,
                                  __LINE__);
     }
-    err = shelf::kernel::launch_dflash2_rope_bf16(
-        executor.k_noise_norm.data<bf16_t>(), kv_features,
-        executor.k_noise_rope.data<bf16_t>(), kv_features, block_rows, kv_features,
-        head_dim, block_position_start, config.rope_theta, stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("dflash2 k_noise rope launch", hipGetErrorString(err),
-                                 __FILE__, __LINE__);
-    }
 
-    err = shelf::kernel::launch_dflash2_attention_ring_bf16(
-        executor.q_rope.data<bf16_t>(), q_features, k_ring, v_ring, context.capacity,
-        context_rows, context_start, kv_features, executor.k_noise_rope.data<bf16_t>(),
-        executor.v_noise.data<bf16_t>(), block_rows, kv_features,
-        executor.attention_context.data<bf16_t>(), q_features, q_heads, kv_heads, head_dim,
-        block_position_start, static_cast<uint32_t>(config.sliding_window), scale, stream,
-        config.is_causal);
-    if (err == hipErrorNotSupported && !attention_reference_enabled()) {
+    if (!attention_reference_enabled()) {
         err = shelf::kernel::launch_dflash2_attention_ring_gqa_bf16(
+            executor.q_rope.data<bf16_t>(), q_features, k_ring, v_ring, context.capacity,
+            context_rows, context_start, kv_features, executor.k_noise_rope.data<bf16_t>(),
+            executor.v_noise.data<bf16_t>(), block_rows, kv_features,
+            executor.attention_context.data<bf16_t>(), q_features, q_heads, kv_heads, head_dim,
+            block_position_start, static_cast<uint32_t>(config.sliding_window), scale, stream,
+            config.is_causal);
+    } else {
+        err = hipErrorNotSupported;
+    }
+    if (err == hipErrorNotSupported) {
+        err = shelf::kernel::launch_dflash2_attention_ring_bf16(
             executor.q_rope.data<bf16_t>(), q_features, k_ring, v_ring, context.capacity,
             context_rows, context_start, kv_features, executor.k_noise_rope.data<bf16_t>(),
             executor.v_noise.data<bf16_t>(), block_rows, kv_features,
@@ -1951,7 +2043,10 @@ Status dflash2_forward_layer_cached_batch(
     uint32_t layer_index,
     const bf16_t* hidden_in,
     bf16_t* output,
-    hipStream_t stream) {
+    hipStream_t stream,
+    bool input_already_normed = false,
+    const bf16_t* next_norm_weight = nullptr,
+    bf16_t* next_norm_out = nullptr) {
     const DFlash2Config& config = *executor.config;
     const DFlash2LayerWeights& layer = executor.weights->layers[layer_index];
     const uint32_t hidden = static_cast<uint32_t>(config.hidden_size);
@@ -1968,10 +2063,13 @@ Status dflash2_forward_layer_cached_batch(
     const uint64_t ring_layer_offset =
         static_cast<uint64_t>(layer_index) * capacity * kv_features;
 
-    Status st = layer_rmsnorm_direct(
-        hidden_in, layer.input_layernorm_weight, executor.layer_input_norm.data<bf16_t>(),
-        total_rows, hidden, hidden, eps, "input norm", stream);
-    if (!st.ok()) return st;
+    Status st = Status::make_ok();
+    if (!input_already_normed) {
+        st = layer_rmsnorm_direct(
+            hidden_in, layer.input_layernorm_weight, executor.layer_input_norm.data<bf16_t>(),
+            total_rows, hidden, hidden, eps, "input norm", stream);
+        if (!st.ok()) return st;
+    }
 
     st = grouped_conv_prepare_rows(executor, executor.layer_input_norm.data<bf16_t>(), layer,
                                    true, total_rows,
@@ -1980,43 +2078,46 @@ Status dflash2_forward_layer_cached_batch(
     if (!st.ok()) return st;
 
     const bf16_t* attention_prepared = executor.attention_prepared.data<bf16_t>();
-    st = executor_linear(executor, layer.attn_q_proj, attention_prepared, hidden,
-                         executor.q_raw.data<bf16_t>(), q_features, total_rows, "q_proj",
-                         stream);
-    if (!st.ok()) return st;
-    st = executor_linear(executor, layer.attn_k_proj, attention_prepared, hidden,
-                         executor.k_noise_raw.data<bf16_t>(), kv_features, total_rows,
-                         "k_noise_proj", stream);
-    if (!st.ok()) return st;
-    st = executor_linear(executor, layer.attn_v_proj, attention_prepared, hidden,
-                         executor.v_noise.data<bf16_t>(), kv_features, total_rows,
-                         "v_noise_proj", stream);
-    if (!st.ok()) return st;
-
-    st = layer_rmsnorm_direct(executor.q_raw.data<bf16_t>(), layer.attn_q_norm_weight,
-                              executor.q_norm.data<bf16_t>(), total_rows, q_features,
-                              head_dim, eps, "q_norm", stream);
-    if (!st.ok()) return st;
-    st = layer_rmsnorm_direct(executor.k_noise_raw.data<bf16_t>(),
-                              layer.attn_k_norm_weight,
-                              executor.k_noise_norm.data<bf16_t>(), total_rows, kv_features,
-                              head_dim, eps, "k_noise_norm", stream);
-    if (!st.ok()) return st;
-
-    hipError_t err = shelf::kernel::launch_dflash2_rope_positions_bf16(
-        executor.q_norm.data<bf16_t>(), q_features, executor.q_rope.data<bf16_t>(), q_features,
-        requests, stage.request_count, stage.max_block_rows, q_features, head_dim,
-        config.rope_theta, stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("dflash2 q rope launch", hipGetErrorString(err), __FILE__,
-                                 __LINE__);
+    if (is_fp8_fast_weight(layer.attn_q_proj) && is_fp8_fast_weight(layer.attn_k_proj) &&
+        is_fp8_fast_weight(layer.attn_v_proj) &&
+        layer.attn_q_proj.k_padded == layer.attn_k_proj.k_padded &&
+        layer.attn_q_proj.k_padded == layer.attn_v_proj.k_padded) {
+        st = shelf::execution::quantized_linear_fp8_quantize(
+            attention_prepared, hidden, hidden, layer.attn_q_proj.k_padded, total_rows,
+            executor.linear_workspace, stream);
+        if (!st.ok()) return st;
+        st = shelf::execution::quantized_linear_fp8_qkv(
+            &layer.attn_q_proj, executor.q_raw.data<bf16_t>(), q_features,
+            layer.attn_k_proj, executor.k_noise_raw.data<bf16_t>(), kv_features,
+            layer.attn_v_proj, executor.v_noise.data<bf16_t>(), kv_features,
+            total_rows, executor.linear_workspace, stream);
+        if (!st.ok()) return st;
+    } else {
+        st = executor_linear(executor, layer.attn_q_proj, attention_prepared, hidden,
+                             executor.q_raw.data<bf16_t>(), q_features, total_rows, "q_proj",
+                             stream);
+        if (!st.ok()) return st;
+        st = executor_linear(executor, layer.attn_k_proj, attention_prepared, hidden,
+                             executor.k_noise_raw.data<bf16_t>(), kv_features, total_rows,
+                             "k_noise_proj", stream);
+        if (!st.ok()) return st;
+        st = executor_linear(executor, layer.attn_v_proj, attention_prepared, hidden,
+                             executor.v_noise.data<bf16_t>(), kv_features, total_rows,
+                             "v_noise_proj", stream);
+        if (!st.ok()) return st;
     }
-    err = shelf::kernel::launch_dflash2_rope_positions_bf16(
-        executor.k_noise_norm.data<bf16_t>(), kv_features,
-        executor.k_noise_rope.data<bf16_t>(), kv_features, requests, stage.request_count,
-        stage.max_block_rows, kv_features, head_dim, config.rope_theta, stream);
+
+    const double* inv_freq = executor.rope_inv_freq.ndim() != 0u
+        ? executor.rope_inv_freq.data<double>() : nullptr;
+    hipError_t err = shelf::kernel::launch_dflash2_qk_norm_rope_positions_bf16(
+        executor.q_raw.data<bf16_t>(), layer.attn_q_norm_weight.data<bf16_t>(),
+        executor.q_rope.data<bf16_t>(), q_heads,
+        executor.k_noise_raw.data<bf16_t>(), layer.attn_k_norm_weight.data<bf16_t>(),
+        executor.k_noise_rope.data<bf16_t>(), kv_heads,
+        requests, stage.request_count, stage.max_block_rows, head_dim,
+        eps, config.rope_theta, inv_freq, stream);
     if (err != hipSuccess) {
-        return Status::hip_error("dflash2 k_noise rope launch", hipGetErrorString(err),
+        return Status::hip_error("dflash2 batch qk norm rope launch", hipGetErrorString(err),
                                  __FILE__, __LINE__);
     }
 
@@ -2046,7 +2147,7 @@ Status dflash2_forward_layer_cached_batch(
     }
 
     return layer_attention_tail(executor, layer, hidden_in, total_rows, row_has_prev, output,
-                               stream);
+                               stream, next_norm_weight, next_norm_out);
 }
 
 Status dflash2_forward_backbone_cached_batch(
@@ -2067,19 +2168,15 @@ Status dflash2_forward_backbone_cached_batch(
     const bf16_t* src = noise_embedding;
     for (uint32_t li = 0; li < layers; ++li) {
         bf16_t* dst = (li % 2u == 0u) ? hidden_a : hidden_b;
-        const Status st = dflash2_forward_layer_cached_batch(executor, requests, stage, li, src,
-                                                             dst, stream);
+        const bool last = (li + 1u == layers);
+        const bf16_t* next_nw = last
+            ? executor.weights->final_norm_weight.data<bf16_t>()
+            : executor.weights->layers[li + 1u].input_layernorm_weight.data<bf16_t>();
+        bf16_t* next_no = last ? output : executor.layer_input_norm.data<bf16_t>();
+        const Status st = dflash2_forward_layer_cached_batch(
+            executor, requests, stage, li, src, dst, stream, li > 0u, next_nw, next_no);
         if (!st.ok()) return st;
         src = dst;
-    }
-
-    const uint32_t hidden = static_cast<uint32_t>(executor.config->hidden_size);
-    const hipError_t err = shelf::kernel::launch_dflash2_rmsnorm_direct_bf16(
-        src, executor.weights->final_norm_weight.data<bf16_t>(), output, stage.total_rows,
-        hidden, hidden, executor.config->rms_norm_eps, stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("dflash2 batch final norm launch", hipGetErrorString(err),
-                                 __FILE__, __LINE__);
     }
     return Status::make_ok();
 }
@@ -2143,6 +2240,7 @@ Status dflash2_select_draft_tokens_batch(
 
     Status st = Status::make_ok();
     const bool distributed = executor.proposal_distributor != nullptr;
+    bool fused_topk_done = false;
     if (distributed) {
         st = executor.proposal_distributor->distribute(
             select_hidden, hidden, total_rows, executor.proposal_topk_ids.data<int32_t>(),
@@ -2152,11 +2250,12 @@ Status dflash2_select_draft_tokens_batch(
         if (!st.ok()) return st;
     } else {
         st = lm_head_logits(executor, *executor.target_lm_head, select_hidden, total_rows,
-                            executor.proposal_logits.data<float>(), local_vocab, stream, true);
+                            executor.proposal_logits.data<float>(), local_vocab, stream, true,
+                            &fused_topk_done);
         if (!st.ok()) return st;
     }
 
-    if (!distributed) {
+    if (!distributed && !fused_topk_done) {
         st = draft_topk(executor, total_rows, stream);
         if (!st.ok()) return st;
     }
@@ -2229,6 +2328,9 @@ Status propose_graph(DFlash2Executor& executor, const DFlash2ContextState& conte
     if (!st.ok()) return st;
     if (anchor < 0 || static_cast<uint32_t>(anchor) >= executor.config->vocab_size)
         return Status::invalid_argument("drafter anchor out of range", __FILE__, __LINE__);
+    if (drafts >= executor.proposal_graphs.size()) {
+        executor.proposal_graphs.resize(static_cast<std::size_t>(drafts) + 1u);
+    }
     auto* descriptor = reinterpret_cast<shelf::kernel::DFlash2RequestDescriptor*>(
         executor.batch_descriptors.data<uint8_t>());
     shelf::kernel::DFlash2RequestDescriptor request{
@@ -2239,7 +2341,8 @@ Status propose_graph(DFlash2Executor& executor, const DFlash2ContextState& conte
     hipError_t err = hipGetLastError();
     if (err != hipSuccess)
         return Status::hip_error("drafter descriptor upload", hipGetErrorString(err), __FILE__, __LINE__);
-    if (!executor.proposal_graph) {
+    DFlash2GraphPtr& slot_graph = executor.proposal_graphs[drafts];
+    if (!slot_graph) {
         err = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
         if (err == hipSuccess) {
             const uint32_t window = static_cast<uint32_t>(executor.config->sliding_window);
@@ -2250,7 +2353,7 @@ Status propose_graph(DFlash2Executor& executor, const DFlash2ContextState& conte
             if (err == hipSuccess && st.ok() && graph != nullptr) {
                 hipGraphExec_t executable = nullptr;
                 err = hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0);
-                if (err == hipSuccess) executor.proposal_graph.reset(executable);
+                if (err == hipSuccess) slot_graph.reset(executable);
             }
             if (graph != nullptr) {
                 const hipError_t cleanup = hipGraphDestroy(graph);
@@ -2259,11 +2362,67 @@ Status propose_graph(DFlash2Executor& executor, const DFlash2ContextState& conte
             }
         }
     }
-    if (executor.proposal_graph) {
-        err = hipGraphLaunch(executor.proposal_graph.get(), stream);
+    if (slot_graph) {
+        err = hipGraphLaunch(slot_graph.get(), stream);
         if (err == hipSuccess) return Status::make_ok();
     }
     executor.proposal_graph_enabled = false;
+    return Status::make_ok();
+}
+
+Status propose_batch_graph(
+    DFlash2Executor& executor,
+    const shelf::kernel::DFlash2RequestDescriptor* descriptor_ptr,
+    const DFlash2BatchStage& stage,
+    hipStream_t stream,
+    bool& launched) {
+    launched = false;
+    DFlash2GraphPtr* found = nullptr;
+    for (auto& entry : executor.batch_proposal_graphs) {
+        if (entry.request_count == stage.request_count &&
+            entry.total_rows == stage.total_rows &&
+            entry.max_block_rows == stage.max_block_rows) {
+            found = &entry.graph;
+            break;
+        }
+    }
+    if (found == nullptr) {
+        constexpr std::size_t kMaxBatchGraphs = 32u;
+        if (executor.batch_proposal_graphs.size() >= kMaxBatchGraphs) {
+            return Status::make_ok();
+        }
+        DFlash2BatchStage cap_stage = stage;
+        cap_stage.max_keys = static_cast<uint32_t>(executor.config->sliding_window) + stage.max_block_rows;
+        hipError_t err = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
+        if (err != hipSuccess) return Status::make_ok();
+        Status st = enqueue_proposal(executor, descriptor_ptr, cap_stage, stream, true);
+        hipGraph_t graph = nullptr;
+        err = hipStreamEndCapture(stream, &graph);
+        DFlash2GraphPtr exec_ptr;
+        if (err == hipSuccess && st.ok() && graph != nullptr) {
+            hipGraphExec_t executable = nullptr;
+            if (hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0) == hipSuccess) {
+                exec_ptr.reset(executable);
+            }
+        }
+        if (graph != nullptr) {
+            const hipError_t cleanup = hipGraphDestroy(graph);
+            if (cleanup != hipSuccess)
+                return Status::hip_error("hipGraphDestroy drafter batch", hipGetErrorString(cleanup), __FILE__, __LINE__);
+        }
+        if (!exec_ptr) return Status::make_ok();
+        executor.batch_proposal_graphs.push_back(DFlash2BatchGraphEntry{
+            stage.request_count, stage.total_rows, stage.max_block_rows, std::move(exec_ptr)});
+        found = &executor.batch_proposal_graphs.back().graph;
+    }
+    if (found != nullptr && *found) {
+        const hipError_t err = hipGraphLaunch(found->get(), stream);
+        if (err == hipSuccess) {
+            launched = true;
+            return Status::make_ok();
+        }
+        return Status::hip_error("hipGraphLaunch drafter batch", hipGetErrorString(err), __FILE__, __LINE__);
+    }
     return Status::make_ok();
 }
 #endif
@@ -2293,7 +2452,7 @@ Status dflash2_propose_cached(
     }
     const uint32_t block_rows = num_drafts + 1u;
 #ifdef SHELF_HIP_GRAPH
-    if (executor.proposal_graph_enabled && num_drafts == executor.draft_rows &&
+    if (executor.proposal_graph_enabled &&
         executor.proposal_distributor == nullptr && executor.target_embed_tokens != nullptr &&
         stream != nullptr) {
         const Status captured = propose_graph(executor, context, anchor_token, num_drafts,
@@ -2421,10 +2580,16 @@ Status dflash2_propose_batch(
     }
 
     void* descriptor_device = executor.batch_descriptors.data<uint8_t>();
+    const std::size_t copy_bytes =
+        static_cast<std::size_t>(request_count) * sizeof(shelf::kernel::DFlash2RequestDescriptor);
+    const void* desc_src = descriptors.data();
+    if (executor.batch_descriptors_host != nullptr &&
+        executor.batch_descriptors_host_bytes >= copy_bytes) {
+        std::memcpy(executor.batch_descriptors_host.get(), descriptors.data(), copy_bytes);
+        desc_src = executor.batch_descriptors_host.get();
+    }
     const hipError_t copy_err = hipMemcpyAsync(
-        descriptor_device, descriptors.data(),
-        static_cast<std::size_t>(request_count) * sizeof(shelf::kernel::DFlash2RequestDescriptor),
-        hipMemcpyHostToDevice, stream);
+        descriptor_device, desc_src, copy_bytes, hipMemcpyHostToDevice, stream);
     if (copy_err != hipSuccess) {
         return Status::hip_error("dflash2 batch descriptor upload", hipGetErrorString(copy_err),
                                  __FILE__, __LINE__);
@@ -2437,6 +2602,15 @@ Status dflash2_propose_batch(
         return e == nullptr || e[0] == '\0' || e[0] != '0';
     }();
     const bool batch_select = select_batch_enabled || executor.need_proposal_normalizers;
+#ifdef SHELF_HIP_GRAPH
+    if (executor.proposal_graph_enabled && batch_select &&
+        executor.proposal_distributor == nullptr && executor.target_embed_tokens != nullptr &&
+        stream != nullptr) {
+        bool launched = false;
+        Status graph_st = propose_batch_graph(executor, descriptor_ptr, stage, stream, launched);
+        if (!graph_st.ok() || launched) return graph_st;
+    }
+#endif
     Status batch_st = enqueue_proposal(executor, descriptor_ptr, stage, stream, batch_select);
     if (batch_st.ok() && !batch_select) {
         const uint32_t hidden = static_cast<uint32_t>(config.hidden_size);
@@ -2674,19 +2848,7 @@ Status dflash2_append_target_taps_multi(
         }
 
         const uint32_t chunk_slots = static_cast<uint32_t>(descs.size());
-        void* descriptor_device = executor.batch_descriptors.data<uint8_t>();
-        hipError_t err = hipMemcpyAsync(
-            descriptor_device, descs.data(),
-            static_cast<std::size_t>(chunk_slots) * sizeof(shelf::kernel::DFlash2RequestDescriptor),
-            hipMemcpyHostToDevice, stream);
-        if (err != hipSuccess) {
-            return Status::hip_error("dflash2 multi tap descriptor upload",
-                                     hipGetErrorString(err), __FILE__, __LINE__);
-        }
-        const auto* descriptor_ptr =
-            static_cast<const shelf::kernel::DFlash2RequestDescriptor*>(descriptor_device);
-
-        err = shelf::kernel::launch_dflash2_feature_concat_gather(
+        hipError_t err = shelf::kernel::launch_dflash2_feature_concat_gather(
             target_taps_base, tap_count, hidden, src_rows.data(), total_rows,
             executor.target_concat.data<bf16_t>(), concat_stride, stream);
         if (err != hipSuccess) {
@@ -2709,40 +2871,61 @@ Status dflash2_append_target_taps_multi(
             return Status::hip_error("dflash2 multi tap feature norm",
                                      hipGetErrorString(err), __FILE__, __LINE__);
         }
+        bool all_kv_fp8 = config.num_hidden_layers != 0u;
+        uint32_t kv_k_padded = 0u;
         for (uint32_t layer_index = 0u; layer_index < config.num_hidden_layers; ++layer_index) {
             const DFlash2LayerWeights& layer = executor.weights->layers[layer_index];
-            st = executor_linear(
-                executor, layer.attn_k_proj, executor.target_feature.data<bf16_t>(), hidden,
-                executor.k_ctx_raw.data<bf16_t>(), kv_features, total_rows,
-                "k_ctx_proj", stream, false);
+            if (!is_fp8_fast_weight(layer.attn_k_proj) || !is_fp8_fast_weight(layer.attn_v_proj) ||
+                layer.attn_k_proj.k_padded != layer.attn_v_proj.k_padded) {
+                all_kv_fp8 = false;
+                break;
+            }
+            if (layer_index == 0u) kv_k_padded = layer.attn_k_proj.k_padded;
+            else if (layer.attn_k_proj.k_padded != kv_k_padded) {
+                all_kv_fp8 = false;
+                break;
+            }
+        }
+        if (all_kv_fp8) {
+            st = shelf::execution::quantized_linear_fp8_quantize(
+                executor.target_feature.data<bf16_t>(), hidden, hidden, kv_k_padded, total_rows,
+                executor.linear_workspace, stream);
             if (!st.ok()) return st;
-            st = executor_linear(
-                executor, layer.attn_v_proj, executor.target_feature.data<bf16_t>(), hidden,
-                executor.v_ctx.data<bf16_t>(), kv_features, total_rows,
-                "v_ctx_proj", stream, false);
-            if (!st.ok()) return st;
-            st = layer_rmsnorm_direct(
-                executor.k_ctx_raw.data<bf16_t>(), layer.attn_k_norm_weight,
-                executor.k_ctx_norm.data<bf16_t>(), total_rows, kv_features,
-                head_dim, config.rms_norm_eps, "k_ctx_norm", stream);
-            if (!st.ok()) return st;
-            err = shelf::kernel::launch_dflash2_rope_positions_bf16(
-                executor.k_ctx_norm.data<bf16_t>(), kv_features,
-                executor.k_ctx_rope.data<bf16_t>(), kv_features,
-                descriptor_ptr, chunk_slots, max_slot_rows,
-                kv_features, head_dim, config.rope_theta, stream);
-            if (err != hipSuccess) {
-                return Status::hip_error("dflash2 multi tap context rope",
-                                         hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        const uint32_t kv_heads = static_cast<uint32_t>(config.num_key_value_heads);
+        const double* inv_freq = executor.rope_inv_freq.ndim() != 0u
+            ? executor.rope_inv_freq.data<double>() : nullptr;
+        for (uint32_t layer_index = 0u; layer_index < config.num_hidden_layers; ++layer_index) {
+            const DFlash2LayerWeights& layer = executor.weights->layers[layer_index];
+            if (all_kv_fp8) {
+                st = shelf::execution::quantized_linear_fp8_qkv(
+                    nullptr, nullptr, 0u,
+                    layer.attn_k_proj, executor.k_ctx_raw.data<bf16_t>(), kv_features,
+                    layer.attn_v_proj, executor.v_ctx.data<bf16_t>(), kv_features,
+                    total_rows, executor.linear_workspace, stream);
+                if (!st.ok()) return st;
+            } else {
+                st = executor_linear(
+                    executor, layer.attn_k_proj, executor.target_feature.data<bf16_t>(), hidden,
+                    executor.k_ctx_raw.data<bf16_t>(), kv_features, total_rows,
+                    "k_ctx_proj", stream, false);
+                if (!st.ok()) return st;
+                st = executor_linear(
+                    executor, layer.attn_v_proj, executor.target_feature.data<bf16_t>(), hidden,
+                    executor.v_ctx.data<bf16_t>(), kv_features, total_rows,
+                    "v_ctx_proj", stream, false);
+                if (!st.ok()) return st;
             }
             const std::size_t layer_offset =
                 static_cast<std::size_t>(layer_index) * capacity * kv_features;
-            err = shelf::kernel::launch_dflash2_kv_ring_append_batch_bf16(
-                executor.k_ctx_rope.data<bf16_t>(), executor.v_ctx.data<bf16_t>(),
+            err = shelf::kernel::launch_dflash2_k_norm_rope_ring_append_batch_bf16(
+                executor.k_ctx_raw.data<bf16_t>(), executor.v_ctx.data<bf16_t>(),
+                layer.attn_k_norm_weight.data<bf16_t>(),
                 ring_entries.data(), chunk_slots, max_slot_rows,
-                kv_features, capacity, layer_offset, stream);
+                kv_heads, head_dim, capacity, layer_offset,
+                config.rms_norm_eps, config.rope_theta, inv_freq, stream);
             if (err != hipSuccess) {
-                return Status::hip_error("dflash2 multi tap context append",
+                return Status::hip_error("dflash2 multi tap context norm rope append",
                                          hipGetErrorString(err), __FILE__, __LINE__);
             }
         }

@@ -57,4 +57,35 @@ struct PleGatherArgs {
 
 hipError_t launch_ple_gather(const PleGatherArgs& args, hipStream_t stream);
 
+inline constexpr uint32_t kPleDeviceMaxNgram = 8u;
+inline constexpr uint32_t kPleDeviceMaxHeads = 32u;
+
+struct PleDeviceHashParams {
+    uint32_t ngram_size = 0u;
+    uint32_t heads_per_ngram = 0u;
+    uint32_t head_count = 0u;
+    int32_t eos_token_id = 0;
+    uint32_t local_for_ngram = 0u;
+    uint32_t pad = 0u;
+    int64_t layer_multipliers[kPleDeviceMaxNgram]{};
+    int64_t head_vocab_sizes[kPleDeviceMaxHeads]{};
+    int64_t head_offsets[kPleDeviceMaxHeads]{};
+};
+
+struct PleDeviceReqSlice {
+    uint32_t token_begin = 0u;
+    uint32_t num_tokens = 0u;
+    uint32_t row_offset = 0u;
+    uint32_t tail_count = 0u;
+    int32_t tail[kPleDeviceMaxNgram]{};
+};
+
+hipError_t launch_ple_fill_row_ids_device(
+    const PleDeviceHashParams& params,
+    const PleDeviceReqSlice* slices_device,
+    uint32_t request_count,
+    const int32_t* token_ids_device,
+    uint64_t* out_row_ids_device,
+    hipStream_t stream);
+
 }
