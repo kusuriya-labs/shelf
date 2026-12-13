@@ -99,6 +99,8 @@ class ReplicaRouter:
                            for s in self._states]
             host_bytes = [getattr(s.client.capabilities, "prefix_cache_host_bytes", None)
                           for s in self._states]
+            max_seq_lens = [getattr(s.client.capabilities, "max_seq_len", None)
+                            for s in self._states]
             self.capabilities = ComputeCapabilities(
                 prefix_cache=all(
                     bool(getattr(state.client.capabilities, "prefix_cache", False))
@@ -108,6 +110,7 @@ class ReplicaRouter:
                 prefix_cache_checkpoints_auto=getattr(first_caps, "prefix_cache_checkpoints_auto", None),
                 prefix_cache_policy=getattr(first_caps, "prefix_cache_policy", None),
                 prefix_cache_host_bytes=sum(host_bytes) if None not in host_bytes else None,
+                max_seq_len=min(max_seq_lens) if max_seq_lens and None not in max_seq_lens else None,
             )
         except BaseException:
             await self.shutdown(timeout=5.0)

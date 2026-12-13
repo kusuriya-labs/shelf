@@ -155,6 +155,7 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
     budget_inputs.explicit_pages = config.kv_pool_pages;
     budget_inputs.requested_context_tokens =
         static_cast<std::uint64_t>(config.max_seq_len) + 1u;
+    budget_inputs.allow_auto_shrink_context = config.allow_auto_shrink_context;
     budget_inputs.kv_vram_tokens = config.kv_vram_tokens;
     budget_inputs.kv_vram_sink_tokens = config.kv_vram_sink_tokens;
     budget_inputs.max_concurrent_requests = config.max_scheduled_requests;
@@ -304,6 +305,7 @@ Status PipelineParallelCoordinator::initialize(const PipelineParallelConfig& con
         stage_config.max_scheduled_requests = config.max_scheduled_requests;
         stage_config.max_scheduled_output_rows = config.max_scheduled_output_rows;
         stage_config.max_seq_len = config.max_seq_len;
+        stage_config.allow_auto_shrink_context = config.allow_auto_shrink_context;
         stage_config.page_tokens = config.page_tokens;
         stage_config.kv_cache_dtype = config.kv_cache_dtype;
         stage_config.rotg4_kv_format = config.rotg4_kv_format;
@@ -313,6 +315,7 @@ Status PipelineParallelCoordinator::initialize(const PipelineParallelConfig& con
         stage_config.kv_l2_cache = config.kv_l2_cache;
         stage_config.kv_pool_pages = (i == 0 || stage0_tiered) ? 0u : kv_pages;
         if (!stage_config.tp.devices.empty()) {
+            stage_config.tp.allow_auto_shrink_context = config.allow_auto_shrink_context;
             stage_config.tp.kv_vram_tokens = config.kv_vram_tokens;
             stage_config.tp.kv_vram_sink_tokens = config.kv_vram_sink_tokens;
             stage_config.tp.kv_l2_cache = config.kv_l2_cache;

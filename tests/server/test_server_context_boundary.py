@@ -165,17 +165,17 @@ def main() -> int:
         path.unlink(missing_ok=True)
     try:
         processor = load_processor()
-        # Boundary uses the production default profile.
-        with ServerHarness(use_defaults=True, startup_timeout=360.0,
-                           arena_override=resolve_arena_gib(),
+        with ServerHarness(max_seq_len=MAX_SEQ_LEN, max_concurrent_requests=4,
+                           kv_cache_dtype="bf16", mtp=False,
+                           arena_gib=resolve_arena_gib(),
+                           startup_timeout=360.0,
                            env={"SHELF_COMPUTE_LOG": str(boundary_log)}) as h1:
             boundary_cases(checker, processor, f"{h1.base_url}/chat/completions")
 
-        # Concurrency uses a fresh default server: the near-limit request above
-        # would otherwise prime the prefix cache and collapse the four prompts
-        # to a generation-prompt tail, hiding the scheduler batching.
-        with ServerHarness(use_defaults=True, startup_timeout=360.0,
-                           arena_override=resolve_arena_gib(),
+        with ServerHarness(max_seq_len=MAX_SEQ_LEN, max_concurrent_requests=4,
+                           kv_cache_dtype="bf16", mtp=False,
+                           arena_gib=resolve_arena_gib(),
+                           startup_timeout=360.0,
                            env={"SHELF_BATCH_TRACE": "1",
                                 "SHELF_COMPUTE_LOG": str(concurrency_log)}) as h2:
             concurrency_batch(checker, processor, h2)

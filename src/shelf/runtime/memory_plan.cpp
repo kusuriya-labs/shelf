@@ -76,6 +76,26 @@ Result<std::size_t> arena_free_bytes(std::size_t capacity, std::size_t used) noe
     return capacity - used;
 }
 
+std::uint32_t resolve_auto_max_seq_len(
+    std::uint32_t target_cap,
+    std::uint32_t usable_kv_tokens,
+    std::uint32_t page_tokens) noexcept {
+    if (target_cap == 0u || usable_kv_tokens <= 1u || page_tokens == 0u) {
+        return 0u;
+    }
+    const std::uint32_t fit_limit = usable_kv_tokens - 1u;
+    if (target_cap <= fit_limit) {
+        return target_cap;
+    }
+    if (fit_limit >= 1024u) {
+        return (fit_limit / 1024u) * 1024u;
+    }
+    if (fit_limit >= page_tokens) {
+        return (fit_limit / page_tokens) * page_tokens;
+    }
+    return fit_limit;
+}
+
 Result<MemoryBudgetDecision> plan_memory_budget(const MemoryPlanInputs& inputs,
                                                 MemoryTopology topology) {
     auto free_result = arena_free_bytes(inputs.arena_capacity, inputs.arena_used);
@@ -213,7 +233,8 @@ Result<MemoryBudgetDecision> plan_memory_budget(const MemoryPlanInputs& inputs,
         decision.usable_tokens = decision.usable_pages * inputs.page_tokens;
         return decision;
     }
-    if (static_cast<std::uint64_t>(fit_usable) < required_pages) {
+    if (!inputs.allow_auto_shrink_context &&
+        static_cast<std::uint64_t>(fit_usable) < required_pages) {
         return Status::insufficient_memory(
             "the arena budget fits " +
                 std::to_string(static_cast<std::uint64_t>(fit_usable) * inputs.page_tokens) +

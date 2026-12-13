@@ -51,26 +51,26 @@ hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8 --revision ple-ngram4 \
     --local-dir "$MODEL_DIR"
 ```
 
-Run (1× R9700, 1Mi context):
+Run (1× R9700 — minimal launch automatically selects `rotg4:k4v4` + `MTP` + `auto` context up to 128K):
 ```bash
 ./build/shelf-server \
     --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
-    --prefix-cache-strategy radix \
-    --max-seq-len 1048576 \
-    --kv-cache-dtype rotg4:k4v4 \
-    --mtp --mtp-drafts 2 \
     --port 8123
 ```
 
-Run (2× R9700, EP=2, 1Mi context):
+Explicit 1Mi context or 2× GPU (EP=2) launch (use `--no-mtp --kv-cache-dtype bf16` for lossless AR):
 ```bash
+# 1× R9700, 1Mi context
+./build/shelf-server \
+    --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
+    --max-seq-len 1048576 \
+    --port 8123
+
+# 2× R9700, EP=2, 1Mi context
 ./build/shelf-server \
     --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
     --device 0,1 --expert-parallel 2 \
-    --prefix-cache-strategy radix \
     --max-seq-len 1048576 \
-    --kv-cache-dtype rotg4:k4v4 \
-    --mtp --mtp-drafts 2 \
     --port 8123
 ```
 

@@ -1,13 +1,25 @@
+import asyncio
+import contextlib
 import importlib.util
+import io
 import json
 from pathlib import Path
+import struct
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 path = Path(__file__).resolve().parents[2] / "src/apps/server/shelf_server.py"
 spec = importlib.util.spec_from_file_location("shelf_server", path)
 server = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(server)
+
+
+def _write_safetensors_header(file_path: Path, keys: list[str]) -> None:
+    header = {k: {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2]} for k in keys}
+    raw = json.dumps(header).encode("utf-8")
+    file_path.write_bytes(struct.pack("<Q", len(raw)) + raw + b"\x00\x00")
 
 
 class ServerMtpDefaultTest(unittest.TestCase):
@@ -16,6 +28,12 @@ class ServerMtpDefaultTest(unittest.TestCase):
         model_dir.mkdir(parents=True, exist_ok=True)
         (model_dir / "config.json").write_text(json.dumps(data), encoding="utf-8")
         return model_dir
+
+    def _write_index(self, model_dir: Path, keys: list[str]) -> None:
+        wm = {k: "model-00001.safetensors" for k in keys}
+        (model_dir / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": wm}), encoding="utf-8"
+        )
 
     def test_qwen4_one_layer_types_default_to_2(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -87,6 +105,234 @@ class ServerMtpDefaultTest(unittest.TestCase):
                 {"model_type": "qwen4_exp", "text_config": {"mtp_num_hidden_layers": 1}},
             )
             self.assertEqual(server._resolve_server_mtp_drafts(str(m1), 5), 5)
+
+    def test_minimal_launch_recommended_defaults_and_opt_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            q4 = self._write_cfg(
+                root, "qwen4",
+                {
+                    "model_type": "qwen4_moe",
+                    "text_config": {
+                        "model_type": "qwen4_moe_text",
+                        "head_dim": 256,
+                        "max_position_embeddings": 1048576,
+                        "mtp_num_hidden_layers": 1,
+                    },
+                },
+            )
+            self._write_index(q4, ["mtp.fc_hidden.mul1", "mtp.fc_embedding.mul1"])
+
+            opts = server.parse_args(["--model-dir", str(q4)])
+            opts.compute = "shelf-compute"
+            argv = server.build_compute_argv(opts)
+            self.assertEqual(argv[argv.index("--kv-cache-dtype") + 1], "rotg4:k4v4")
+            self.assertEqual(argv[argv.index("--max-seq-len") + 1], "auto")
+            self.assertIn("--mtp", argv)
+            self.assertEqual(argv[argv.index("--mtp-drafts") + 1], "2")
+            self.assertEqual(
+                server.speculative_meta(opts),
+                {"method": "mtp", "drafts": 2, "ngram": True},
+            )
+
+            opt_out = server.parse_args([
+                "--model-dir", str(q4),
+                "--no-mtp", "--kv-cache-dtype", "bf16", "--max-seq-len", "32768",
+            ])
+            opt_out.compute = "shelf-compute"
+            out_argv = server.build_compute_argv(opt_out)
+            self.assertEqual(out_argv[out_argv.index("--kv-cache-dtype") + 1], "bf16")
+            self.assertEqual(out_argv[out_argv.index("--max-seq-len") + 1], "32768")
+            self.assertNotIn("--mtp", out_argv)
+            self.assertIsNone(server.speculative_meta(opt_out))
+
+            tier_opts = server.parse_args(["--model-dir", str(q4), "--kv-tier-dir", str(root / "tier")])
+            tier_opts.compute = "shelf-compute"
+            tier_argv = server.build_compute_argv(tier_opts)
+            self.assertEqual(tier_argv[tier_argv.index("--kv-cache-dtype") + 1], "rotg4:k4v4:s0")
+
+            df_opts = server.parse_args(["--model-dir", str(q4), "--dflash2-model-dir", str(root / "df")])
+            df_opts.compute = "shelf-compute"
+            df_argv = server.build_compute_argv(df_opts)
+            self.assertNotIn("--mtp", df_argv)
+            self.assertEqual(server.speculative_meta(df_opts), {"method": "dflash2", "drafts": 7})
+
+            ng_opts = server.parse_args(["--model-dir", str(q4), "--ngram"])
+            ng_opts.compute = "shelf-compute"
+            ng_argv = server.build_compute_argv(ng_opts)
+            self.assertNotIn("--mtp", ng_argv)
+            self.assertEqual(server.speculative_meta(ng_opts), {"method": "ngram", "drafts": 15})
+
+            pp_opts = server.parse_args([
+                "--model-dir", str(q4), "--pp", "2", "--device", "0,1", "--prefix-cache", "0",
+            ])
+            pp_opts.compute = "shelf-compute"
+            self.assertNotIn("--mtp", server.build_compute_argv(pp_opts))
+
+    def test_auto_mtp_checks_actual_weights_and_topology(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            q35_no_weights = self._write_cfg(
+                root, "q35_moe_no_mtp_weights",
+                {
+                    "model_type": "qwen3_5_moe",
+                    "text_config": {
+                        "model_type": "qwen3_5_moe_text",
+                        "head_dim": 256,
+                        "mtp_num_hidden_layers": 1,
+                    },
+                },
+            )
+            self._write_index(q35_no_weights, ["model.language_model.embed_tokens.weight"])
+            opts = server.parse_args(["--model-dir", str(q35_no_weights)])
+            opts.compute = "shelf-compute"
+            argv = server.build_compute_argv(opts)
+            self.assertEqual(argv[argv.index("--kv-cache-dtype") + 1], "rotg4:k4v4")
+            self.assertNotIn("--mtp", argv)
+
+            q35_single_shard = self._write_cfg(
+                root, "q35_dense_single",
+                {
+                    "model_type": "qwen3_5",
+                    "text_config": {
+                        "model_type": "qwen3_5_text",
+                        "head_dim": 256,
+                        "mtp_num_hidden_layers": 1,
+                    },
+                },
+            )
+            _write_safetensors_header(q35_single_shard / "model.safetensors", ["mtp.fc.weight"])
+            opts_single = server.parse_args(["--model-dir", str(q35_single_shard)])
+            opts_single.compute = "shelf-compute"
+            argv_single = server.build_compute_argv(opts_single)
+            self.assertIn("--mtp", argv_single)
+            self.assertEqual(argv_single[argv_single.index("--mtp-drafts") + 1], "4")
+
+            q35_moe_tp2 = self._write_cfg(
+                root, "q35_moe_with_mtp",
+                {
+                    "model_type": "qwen3_5_moe",
+                    "text_config": {
+                        "model_type": "qwen3_5_moe_text",
+                        "head_dim": 256,
+                        "mtp_num_hidden_layers": 1,
+                    },
+                },
+            )
+            self._write_index(q35_moe_tp2, ["mtp.fc.weight"])
+            opts_tp2 = server.parse_args([
+                "--model-dir", str(q35_moe_tp2), "--tp", "2", "--device", "0,1",
+            ])
+            opts_tp2.compute = "shelf-compute"
+            self.assertNotIn("--mtp", server.build_compute_argv(opts_tp2))
+
+            small_hd = self._write_cfg(
+                root, "q35_hd128",
+                {"model_type": "qwen3_5", "text_config": {"head_dim": 128}},
+            )
+            opts_hd = server.parse_args(["--model-dir", str(small_hd)])
+            opts_hd.compute = "shelf-compute"
+            self.assertEqual(
+                server.build_compute_argv(opts_hd)[server.build_compute_argv(opts_hd).index("--kv-cache-dtype") + 1],
+                "bf16",
+            )
+
+    def test_serve_resolves_auto_meta_banner_and_vram_shrunk_context(self):
+        captured = {}
+
+        class FakeCompute:
+            def __init__(self, *args, **kwargs):
+                self.capabilities = SimpleNamespace(prefix_cache=True, max_seq_len=65536)
+
+            async def start(self):
+                pass
+
+            def is_alive(self):
+                return True
+
+            async def shutdown(self, *args, **kwargs):
+                pass
+
+        class FakeService:
+            inference_budget_ceiling = 32768
+            supported_reasoning_efforts = ("low", "medium", "high")
+
+            def __init__(self, **kwargs):
+                captured["service_max_seq_len"] = kwargs["max_seq_len"]
+
+        class Ready(Exception):
+            pass
+
+        class FakeRunner:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def setup(self):
+                pass
+
+        class FakeSite:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def start(self):
+                raise Ready()
+
+        def fake_create_app(service, compute, server_meta=None):
+            captured["server_meta"] = dict(server_meta or {})
+            return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            q4 = self._write_cfg(
+                root, "qwen4",
+                {
+                    "model_type": "qwen4_moe",
+                    "text_config": {
+                        "model_type": "qwen4_moe_text",
+                        "head_dim": 256,
+                        "max_position_embeddings": 1048576,
+                        "mtp_num_hidden_layers": 1,
+                        "vocab_size": 248320,
+                    },
+                },
+            )
+            self._write_index(q4, ["mtp.fc_hidden.mul1"])
+            opts = server.parse_args(["--model-dir", str(q4)])
+            opts.compute = "unused"
+            fake_proc = SimpleNamespace(model_max_length=0)
+            log = io.StringIO()
+            with (
+                patch.object(server.codec, "load_processor", return_value=fake_proc),
+                patch.object(
+                    server.codec,
+                    "reasoning_capability",
+                    return_value={"thinking": True, "effort": True, "close_token": 10, "default_effort": "xhigh"},
+                ),
+                patch.object(server.codec, "reasoning_soft_close_ids", return_value=(10,)),
+                patch.object(server.codec, "accepted_reasoning_efforts", return_value=("low", "medium", "xhigh")),
+                patch.multiple(
+                    server,
+                    AsyncComputeClient=FakeCompute,
+                    ChatService=FakeService,
+                    create_app=fake_create_app,
+                ),
+                patch.multiple(server.web, AppRunner=FakeRunner, TCPSite=FakeSite),
+            ):
+                with contextlib.redirect_stderr(log):
+                    try:
+                        asyncio.run(server._serve(opts))
+                    except Ready:
+                        pass
+            self.assertEqual(opts.max_seq_len, 65536)
+            self.assertEqual(captured["service_max_seq_len"], 65536)
+            self.assertEqual(fake_proc.model_max_length, 65536)
+            meta = captured["server_meta"]
+            self.assertEqual(meta["max_seq_len"], 65536)
+            self.assertEqual(meta["max_seq_len_mode"], "auto")
+            self.assertEqual(meta["kv_cache_dtype"], "rotg4:k4v4")
+            self.assertEqual(meta["kv_cache_dtype_mode"], "auto")
+            self.assertEqual(meta["speculative"], {"method": "mtp", "drafts": 2, "ngram": True})
+            self.assertEqual(meta["speculative_mode"], "auto")
 
 
 if __name__ == "__main__":

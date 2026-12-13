@@ -90,6 +90,7 @@ struct Residency {
     size_t kv_page_stride = 0;
     bool batch_draft;
     bool adaptive_draft = false;
+    bool auto_shrink_tokens = false;
     int adaptive_ar_min = default_adaptive_ar_min;
     uint32_t spec_verify_budget = 0u;
     runtime::SpecBudgetPolicy spec_budget_policy = runtime::SpecBudgetPolicy::Auto;
@@ -153,7 +154,7 @@ struct Residency {
     void release_pages(std::vector<int32_t> &pages);
     int32_t alloc_single_page();
     explicit Residency(Checkpoint &model, size_t tokens, int slots = 1, size_t kv_pool_tokens = 0,
-                       int draft_tokens = 0, bool adaptive = false);
+                       int draft_tokens = 0, bool adaptive = false, bool auto_shrink_tokens = false);
     static int parse_draft_tokens(std::string_view value);
     static int resolve_draft_tokens(int requested = 0);
     static bool resolve_adaptive_draft(bool requested = false);

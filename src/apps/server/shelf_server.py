@@ -15,7 +15,9 @@ import asyncio
 import json
 import math
 import os
+import re
 import signal
+import struct
 import sys
 import time
 import traceback
@@ -100,7 +102,224 @@ _QWEN4_MTP_AUTO2_TYPES = (
 
 _QWEN4_MODEL_TYPES = ("qwen4", "qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision")
 
+_QWEN4_EMBEDDED_MTP_TYPES = (
+    "qwen4",
+    "qwen4_moe",
+    "qwen4_moe_text",
+    "qwen4_moe_vision",
+    "qwen4_exp",
+    "qwen4_exp_text",
+)
+
+_QWEN35_DENSE_MTP_TYPES = ("qwen3_5", "qwen3_5_text", "qwen3_5_qsa")
+
+_QWEN35_MOE_MTP_TYPES = ("qwen3_5_moe", "qwen3_5_moe_text")
+
+_ROTG4_KV_MODEL_TYPES = (
+    *_QWEN4_EMBEDDED_MTP_TYPES,
+    *_QWEN35_DENSE_MTP_TYPES,
+    *_QWEN35_MOE_MTP_TYPES,
+)
+
+DEFAULT_AUTO_MAX_SEQ_LEN_CAP = 131072
+
 QWEN4_DEFAULT_PRESENCE_PENALTY = 1.0
+
+
+def _load_model_config(model_dir) -> dict:
+    try:
+        data = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _config_model_types(config: dict) -> set[str]:
+    if not isinstance(config, dict):
+        return set()
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else {}
+    out: set[str] = set()
+    for val in (config.get("model_type"), text.get("model_type")):
+        if isinstance(val, str) and val:
+            out.add(val)
+    return out
+
+
+def _model_supports_rotg4_kv(config: dict) -> bool:
+    mtypes = _config_model_types(config)
+    if not mtypes.intersection(_ROTG4_KV_MODEL_TYPES):
+        return False
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else {}
+    head_dim = text.get("head_dim", config.get("head_dim"))
+    if head_dim is not None and head_dim != 256:
+        return False
+    return True
+
+
+def resolve_default_kv_cache_dtype(
+    config: dict,
+    requested: str,
+    *,
+    is_hy4: bool = False,
+    kv_tier_enabled: bool = False,
+) -> tuple[str, bool]:
+    if is_hy4:
+        return "octave", requested == "auto"
+    if requested != "auto":
+        return requested, False
+    if _model_supports_rotg4_kv(config):
+        return ("rotg4:k4v4:s0" if kv_tier_enabled else "rotg4:k4v4"), True
+    return "bf16", True
+
+
+def _checkpoint_has_tensor_prefix(model_dir, prefixes: tuple[str, ...]) -> bool:
+    root = Path(model_dir)
+    if not root.is_dir():
+        return False
+    idx_path = root / "model.safetensors.index.json"
+    if idx_path.is_file():
+        try:
+            idx = json.loads(idx_path.read_text(encoding="utf-8"))
+            wm = idx.get("weight_map") if isinstance(idx, dict) else None
+            if isinstance(wm, dict):
+                return any(
+                    isinstance(k, str) and any(k.startswith(p) for p in prefixes)
+                    for k in wm
+                )
+        except (OSError, ValueError):
+            pass
+    sq_path = root / "shelf_quantization.json"
+    if sq_path.is_file():
+        try:
+            sq = json.loads(sq_path.read_text(encoding="utf-8"))
+            tensors = sq.get("tensors") if isinstance(sq, dict) else None
+            if isinstance(tensors, dict):
+                if any(
+                    isinstance(k, str) and any(k.startswith(p) for p in prefixes)
+                    for k in tensors
+                ):
+                    return True
+            elif isinstance(tensors, list):
+                for item in tensors:
+                    name = item.get("name") if isinstance(item, dict) else None
+                    if isinstance(name, str) and any(name.startswith(p) for p in prefixes):
+                        return True
+        except (OSError, ValueError):
+            pass
+    try:
+        candidates = sorted(
+            p for p in root.glob("*.safetensors")
+            if p.is_file() and not p.name.startswith("table_") and p.name != "mtp.safetensors"
+        )
+    except OSError:
+        return False
+    for st_path in candidates:
+        try:
+            with st_path.open("rb") as handle:
+                raw_len = handle.read(8)
+                if len(raw_len) != 8:
+                    continue
+                header_len = struct.unpack("<Q", raw_len)[0]
+                if header_len == 0 or header_len > 64 * 1024 * 1024:
+                    continue
+                header = json.loads(handle.read(header_len).decode("utf-8"))
+                if isinstance(header, dict) and any(
+                    isinstance(k, str) and any(k.startswith(p) for p in prefixes)
+                    for k in header
+                ):
+                    return True
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+    return False
+
+
+def checkpoint_has_embedded_mtp(model_dir, config: dict) -> bool:
+    mtypes = _config_model_types(config)
+    if mtypes.intersection(_QWEN4_EMBEDDED_MTP_TYPES):
+        return _checkpoint_has_tensor_prefix(model_dir, ("mtp.fc_hidden.",))
+    if mtypes.intersection(_QWEN35_DENSE_MTP_TYPES) or mtypes.intersection(_QWEN35_MOE_MTP_TYPES):
+        return _checkpoint_has_tensor_prefix(model_dir, ("mtp.fc.",))
+    return False
+
+
+def resolve_default_mtp(opts, config: dict, *, is_hy4: bool = False) -> tuple[bool, bool]:
+    raw_mtp = getattr(opts, "mtp", None)
+    if raw_mtp is True:
+        return True, False
+    if raw_mtp is False:
+        return False, False
+    if (is_hy4 or getattr(opts, "placement", None) or
+            getattr(opts, "engram_dir", None) or getattr(opts, "dfly_dir", None)):
+        return False, True
+    if getattr(opts, "dflash2_model_dir", None) or getattr(opts, "ngram", False):
+        return False, True
+    if getattr(opts, "pipeline_parallel", 1) != 1:
+        return False, True
+    if getattr(opts, "loop_adapter", None) and getattr(opts, "loop_depth", None) != 1:
+        return False, True
+    mtypes = _config_model_types(config)
+    tp = int(getattr(opts, "tensor_parallel", 1))
+    ep = int(getattr(opts, "expert_parallel", 1))
+    if mtypes.intersection(_QWEN4_EMBEDDED_MTP_TYPES):
+        eligible = True
+    elif mtypes.intersection(_QWEN35_DENSE_MTP_TYPES):
+        eligible = tp <= 2 and ep == 1
+    elif mtypes.intersection(_QWEN35_MOE_MTP_TYPES):
+        eligible = tp == 1
+    else:
+        eligible = False
+    if not eligible:
+        return False, True
+    return checkpoint_has_embedded_mtp(opts.model_dir, config), True
+
+
+def _model_native_max_seq_len(config: dict, rope_factor: str = "auto") -> int | None:
+    if not isinstance(config, dict):
+        return None
+    if config.get("model_type") == "plamo3":
+        return 2048
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    mpe = text.get("max_position_embeddings", config.get("max_position_embeddings"))
+    rp = text.get("rope_parameters")
+    if not isinstance(rp, dict):
+        rp = config.get("rope_parameters") if isinstance(config.get("rope_parameters"), dict) else {}
+    orig = rp.get("original_max_position_embeddings")
+    base = orig if isinstance(orig, (int, float)) and not isinstance(orig, bool) and orig > 0 else mpe
+    if not isinstance(base, (int, float)) or isinstance(base, bool) or base <= 0:
+        return None
+    factor = 1.0
+    if rope_factor in ("2", "4"):
+        factor = float(rope_factor)
+    elif rope_factor == "auto" and rp.get("rope_type") == "yarn":
+        raw_factor = rp.get("factor")
+        if isinstance(raw_factor, (int, float)) and not isinstance(raw_factor, bool) and raw_factor > 1.0:
+            factor = float(raw_factor)
+    return min(6291456, int(base * factor))
+
+
+def resolve_default_max_seq_len_target(
+    config: dict,
+    requested,
+    *,
+    is_plamo: bool = False,
+    rope_factor: str = "auto",
+) -> tuple[int, bool]:
+    if requested != "auto" and requested is not None:
+        return int(requested), False
+    if is_plamo:
+        return 2048, True
+    native = _model_native_max_seq_len(config, rope_factor=rope_factor)
+    if native is not None and native > 0:
+        return min(native, DEFAULT_AUTO_MAX_SEQ_LEN_CAP), True
+    return DEFAULT_AUTO_MAX_SEQ_LEN_CAP, True
+
+
+def _sync_processor_max_seq_len(processor, max_seq_len: int) -> None:
+    target = getattr(processor, "tokenizer", processor)
+    try:
+        target.model_max_length = int(max_seq_len)
+    except (AttributeError, TypeError):
+        pass
 
 
 def _is_qwen4_config(config: dict) -> bool:
@@ -218,12 +437,13 @@ def _build_compute_client(opts, *, is_hy4: bool):
 def build_compute_argv(opts) -> list[str]:
     if (getattr(opts, "placement", None) or getattr(opts, "is_hy4", False) or
             getattr(opts, "engram_dir", None) or getattr(opts, "dfly_dir", None)):
+        max_seq_arg = "auto" if opts.max_seq_len in (None, "auto") else str(opts.max_seq_len)
         argv = [opts.compute, "hy4", "serve", "--model-dir", opts.model_dir,
                 "--engram-dir", opts.engram_dir or opts.model_dir,
                 "--device", str(opts.device)]
         if getattr(opts, "placement", None):
             argv += ["--placement", opts.placement]
-        argv += ["--max-seq-len", str(opts.max_seq_len), "--chunk", str(opts.prefill_chunk),
+        argv += ["--max-seq-len", max_seq_arg, "--chunk", str(opts.prefill_chunk),
                  "--max-concurrent-requests", str(opts.max_concurrent_requests)]
         if getattr(opts, "moe_cpu", False):
             argv.append("--moe-cpu")
@@ -248,15 +468,28 @@ def build_compute_argv(opts) -> list[str]:
         if getattr(opts, "prefill_decode_interval", None) is not None:
             argv += ["--prefill-decode-interval", str(opts.prefill_decode_interval)]
         return argv
+    config = _load_model_config(opts.model_dir) if (opts.kv_cache_dtype == "auto" or opts.mtp is None or opts.max_seq_len in (None, "auto")) else {}
+    resolved_kv_dtype, _ = resolve_default_kv_cache_dtype(
+        config,
+        opts.kv_cache_dtype,
+        is_hy4=False,
+        kv_tier_enabled=bool(getattr(opts, "kv_tier_dir", None)),
+    )
+    resolved_mtp, _ = resolve_default_mtp(opts, config, is_hy4=False)
+    is_plamo = config.get("model_type") == "plamo3"
+    if opts.max_seq_len in (None, "auto"):
+        max_seq_arg = "2048" if is_plamo else "auto"
+    else:
+        max_seq_arg = str(opts.max_seq_len)
     argv = [
         opts.compute,
         "--model-dir", opts.model_dir,
         "--serve-stdio",
-        "--max-seq-len", str(opts.max_seq_len),
+        "--max-seq-len", max_seq_arg,
         "--arena-gib", str(opts.arena_gib),
         "--page-tokens", str(opts.page_tokens),
         "--device", str(opts.device),
-        "--kv-cache-dtype", opts.kv_cache_dtype,
+        "--kv-cache-dtype", resolved_kv_dtype,
         "--kv-l2-cache-mb", str(opts.kv_l2_cache_mb),
         "--max-concurrent-requests", str(opts.max_concurrent_requests),
         "--mtp-window", str(opts.mtp_window),
@@ -298,7 +531,7 @@ def build_compute_argv(opts) -> list[str]:
             argv += ["--dflash2-prefill-rows", str(opts.dflash2_prefill_rows)]
         if opts.dflash2_radix_topn is not None:
             argv += ["--dflash2-radix-topn", str(opts.dflash2_radix_topn)]
-    if opts.mtp:
+    if resolved_mtp:
         argv += ["--mtp", "--mtp-drafts", str(_resolve_server_mtp_drafts(opts.model_dir, opts.mtp_drafts))]
         if getattr(opts, "mtp_dir", None):
             argv += ["--mtp-dir", opts.mtp_dir]
@@ -306,7 +539,7 @@ def build_compute_argv(opts) -> list[str]:
         argv += ["--spec-verify-budget", str(opts.spec_verify_budget)]
     if getattr(opts, "spec_budget_policy", "auto") != "auto":
         argv += ["--spec-budget-policy", opts.spec_budget_policy]
-    single_gpu_mtp = (opts.mtp and opts.tensor_parallel == 1 and
+    single_gpu_mtp = (resolved_mtp and opts.tensor_parallel == 1 and
                       opts.expert_parallel == 1 and opts.pipeline_parallel == 1)
     if opts.no_ngram:
         argv.append("--no-ngram")
@@ -758,14 +991,25 @@ def arena_gib_value(text: str):
 
 
 def kv_cache_dtype_value(text: str):
-    if text in ("bf16", "fp8", "rotg4"):
+    if text in ("auto", "bf16", "fp8", "rotg4"):
         return text
-    import re
     if re.fullmatch(r"rotg4:(?:k[45]v4(?::s(?:0|16))?|s(?:0|16))", text):
         return text
     raise argparse.ArgumentTypeError(
-        "expected bf16, fp8, rotg4, or a valid rotg4[:k4v4|k5v4][:s0|s16] format"
+        "expected auto, bf16, fp8, rotg4, or a valid rotg4[:k4v4|k5v4][:s0|s16] format"
     )
+
+
+def max_seq_len_value(text: str):
+    if text == "auto":
+        return "auto"
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected auto or an integer >= 1") from exc
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return value
 
 
 def tree_budget_value(text: str):
@@ -807,8 +1051,9 @@ def parse_args(argv=None):
                         help="listen port (default 8000)")
     parser.add_argument("--compute", default=None, help="shelf-compute path")
 
-    parser.add_argument("--max-seq-len", type=int, default=None,
-                        help="max sequence length (default 32768; PLaMo 3: 2048)")
+    parser.add_argument("--max-seq-len", type=max_seq_len_value, default="auto",
+                        metavar="N|auto",
+                        help="max sequence length: auto | N (default auto: sizes up to 131072 within model limit and available VRAM; PLaMo 3: 2048)")
     parser.add_argument("--max-num-batched-tokens", type=int, default=8192,
                         help="1ステップのトークン数の上限。executor の行数もこの値から決まる（既定 8192）")
     parser.add_argument("--prefill-chunk", type=int, default=None,
@@ -867,9 +1112,9 @@ def parse_args(argv=None):
     parser.add_argument("--pipeline-parallel", "--pp", type=int, default=1, choices=(1, 2, 4),
                         help="pipeline parallel size forwarded to compute "
                              "(default 1)")
-    parser.add_argument("--kv-cache-dtype", default="bf16",
+    parser.add_argument("--kv-cache-dtype", default="auto",
                         type=kv_cache_dtype_value,
-                        help="KV cache dtype (default bf16)")
+                        help="KV cache dtype: auto | bf16 | fp8 | rotg4[:k4v4|k5v4][:s0|s16] (default auto: rotg4:k4v4 on supported models, rotg4:k4v4:s0 with --kv-tier-dir, bf16 otherwise)")
     parser.add_argument("--kv-vram-tokens", type=int, default=None,
                         help="cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0)")
     parser.add_argument("--kv-vram-sink-tokens", type=int, default=None,
@@ -925,10 +1170,11 @@ def parse_args(argv=None):
                         help="drafter prefill rows（default は model 側）")
     parser.add_argument("--dflash2-radix-topn", type=int, default=None,
                         help="互換用の引数。現在は実行経路に影響しない")
-    parser.add_argument("--mtp", action="store_true",
+    parser.add_argument("--mtp", action="store_const", const=True, default=None, dest="mtp",
                         help="checkpoint の MTP block を drafter として使う"
-                             "（複数 request を同時に処理する）")
-    parser.add_argument("--no-mtp", action="store_false", dest="mtp", help="MTP を無効にする")
+                             "（既定: 内蔵 MTP 重みがあり競合設定がない場合は自動有効）")
+    parser.add_argument("--no-mtp", action="store_const", const=False, dest="mtp",
+                        help="MTP 投機デコードを明示的に無効にする（AR 単独実行・開発比較用）")
     parser.add_argument("--mtp-dir", default=None,
                         help="load the qwen35moe MTP tensors from this checkpoint (requires --mtp on one device)")
     parser.add_argument("--mtp-drafts", type=int, default=None,
@@ -1047,7 +1293,7 @@ def parse_args(argv=None):
     if opts.pipeline_parallel > 1 and opts.prefix_cache:
         parser.error("--pipeline-parallel does not support prefix cache")
 
-    if opts.max_seq_len is not None and opts.max_seq_len < 1:
+    if opts.max_seq_len != "auto" and opts.max_seq_len is not None and opts.max_seq_len < 1:
         parser.error("--max-seq-len must be >= 1")
     if not 16 <= opts.max_num_batched_tokens <= 8192:
         parser.error("--max-num-batched-tokens must be between 16 and 8192")
@@ -1115,7 +1361,7 @@ def parse_args(argv=None):
     if opts.mtp_dir is not None and not opts.mtp_dir.strip():
         parser.error("--mtp-dir must be a non-empty path")
     if opts.mtp_dir is not None and (
-            not opts.mtp or opts.data_parallel != 1 or opts.tensor_parallel != 1 or
+            opts.mtp is not True or opts.data_parallel != 1 or opts.tensor_parallel != 1 or
             opts.expert_parallel != 1 or opts.pipeline_parallel != 1):
         parser.error("--mtp-dir requires --mtp on one device")
     if not 1 <= opts.dflash2_drafts <= 15:
@@ -1129,7 +1375,7 @@ def parse_args(argv=None):
         parser.error("--mtp-drafts must be >= 1")
     if opts.spec_verify_budget < 0 or opts.spec_verify_budget > 8192:
         parser.error("--spec-verify-budget must be between 0 and 8192")
-    if opts.mtp and opts.dflash2_model_dir:
+    if opts.mtp is True and opts.dflash2_model_dir:
         parser.error("--mtp and --dflash2-model-dir are mutually exclusive")
     if not 1 <= opts.ngram_drafts <= 64:
         parser.error("--ngram-drafts must be between 1 and 64")
@@ -1147,7 +1393,7 @@ def parse_args(argv=None):
     if opts.loop_cd_alpha is not None and (
             not math.isfinite(opts.loop_cd_alpha) or opts.loop_cd_alpha > 2):
         parser.error("--loop-cd-alpha must be finite and <= 2 (negative selects auto)")
-    if opts.loop_adapter and (opts.placement or (opts.mtp and opts.loop_depth != 1)):
+    if opts.loop_adapter and (opts.placement or (opts.mtp is True and opts.loop_depth != 1)):
         parser.error("--loop-adapter requires single-GPU Qwen3.5 or Qwen3.8-Flash-Next; MTP is unsupported at T > 1")
     if opts.loop_depth is not None and not 1 <= opts.loop_depth <= 32:
         parser.error("--loop-depth must be between 1 and 32")
@@ -1229,7 +1475,12 @@ def speculative_meta(opts) -> dict | None:
         return {"method": "dfly2", "drafts": opts.dfly_drafts, "adaptive": bool(opts.dfly_adaptive)}
     if opts.dflash2_model_dir:
         return {"method": "dflash2", "drafts": opts.dflash2_drafts}
-    if opts.mtp:
+    resolved_mtp = opts.mtp
+    if resolved_mtp is None:
+        config = _load_model_config(opts.model_dir)
+        resolved_mtp, _ = resolve_default_mtp(
+            opts, config, is_hy4=bool(getattr(opts, "is_hy4", False) or config.get("model_type") == "hy_v4_flash"))
+    if resolved_mtp:
         single_gpu = (opts.tensor_parallel == 1 and
                       opts.expert_parallel == 1 and opts.pipeline_parallel == 1)
         ngram_on = bool(not getattr(opts, "no_ngram", False) and (
@@ -1274,7 +1525,7 @@ async def _serve(opts) -> int:
     elif opts.placement or opts.dfly_dir or opts.engram_dir:
         raise SystemExit("Hy4-flash 以外では --placement / --dfly-dir / --engram-dir を指定できません")
     if is_hy4:
-        if (opts.ngram or opts.mtp or opts.mtp_dir or opts.dflash2_model_dir or
+        if (opts.ngram or opts.mtp is True or opts.mtp_dir or opts.dflash2_model_dir or
                 opts.pipeline_parallel != 1 or opts.ja_langmix_guard or opts.logit_bias_file):
             raise SystemExit("Hy4-flash は --dfly-dir に対応します（--ja-langmix-guard / --logit-bias-file は非対応）")
         if opts.kv_tier_dir is not None or opts.kv_tier_l2_mib is not None or opts.kv_tier_l3_mib is not None:
@@ -1286,7 +1537,9 @@ async def _serve(opts) -> int:
         if opts.max_concurrent_requests > 32:
             raise SystemExit("Hy4-flash の同時リクエスト数は 32 以下にしてください")
         opts.max_num_batched_tokens = opts.prefill_chunk
-        opts.kv_cache_dtype = "octave"
+        opts.kv_cache_dtype, opts._kv_cache_dtype_auto = resolve_default_kv_cache_dtype(
+            config, opts.kv_cache_dtype, is_hy4=True)
+        opts.mtp, opts._mtp_auto = False, (opts.mtp is None)
         if not opts.prefix_cache or opts.prefix_cache_strategy == "off":
             opts.prefix_cache = 0
             opts.prefix_cache_strategy = "off"
@@ -1296,14 +1549,22 @@ async def _serve(opts) -> int:
             opts.prefix_cache_strategy = "slot"
             opts.prefix_cache_checkpoints = opts.max_concurrent_requests
             opts.prefix_cache_save_interval = 0
+    else:
+        opts.kv_cache_dtype, opts._kv_cache_dtype_auto = resolve_default_kv_cache_dtype(
+            config, opts.kv_cache_dtype, is_hy4=False,
+            kv_tier_enabled=bool(opts.kv_tier_dir))
+        opts.mtp, opts._mtp_auto = resolve_default_mtp(opts, config, is_hy4=False)
 
-    if opts.max_seq_len is None:
-        opts.max_seq_len = 2048 if is_plamo else 32768
-    if is_plamo and opts.max_seq_len > 2048:
-        _log("PLaMo 3 requires --max-seq-len <= 2048")
-        return 2
+    initial_max_seq_len, opts._max_seq_len_auto = resolve_default_max_seq_len_target(
+        config, opts.max_seq_len, is_plamo=is_plamo, rope_factor=opts.rope_factor)
+    if is_plamo:
+        if opts._max_seq_len_auto:
+            opts.max_seq_len = 2048
+        elif opts.max_seq_len > 2048:
+            _log("PLaMo 3 requires --max-seq-len <= 2048")
+            return 2
     processor = await asyncio.to_thread(
-        codec.load_processor, opts.model_dir, max_seq_len=opts.max_seq_len)
+        codec.load_processor, opts.model_dir, max_seq_len=initial_max_seq_len)
     if is_hy4:
         processor._shelf_hy4 = True
         close_ids = processor.encode("</think:opensource>", add_special_tokens=False)
@@ -1337,7 +1598,7 @@ async def _serve(opts) -> int:
         soft_close_tokens = await asyncio.to_thread(codec.reasoning_soft_close_ids, processor)
 
     prompt_processor = await asyncio.to_thread(
-        codec.load_processor, opts.model_dir, max_seq_len=opts.max_seq_len)
+        codec.load_processor, opts.model_dir, max_seq_len=initial_max_seq_len)
     if is_hy4:
         prompt_processor._shelf_hy4 = True
     for attr in ("_shelf_reasoning_capability", "_shelf_reasoning_close_ids", "_shelf_reasoning_soft_close_ids"):
@@ -1347,6 +1608,17 @@ async def _serve(opts) -> int:
 
     compute = _build_compute_client(opts, is_hy4=is_hy4)
     await compute.start()
+
+    raw_cap_max_seq = getattr(compute.capabilities, "max_seq_len", None)
+    cap_max_seq = (
+        raw_cap_max_seq
+        if isinstance(raw_cap_max_seq, int) and not isinstance(raw_cap_max_seq, bool) and raw_cap_max_seq > 0
+        else None
+    )
+    if opts._max_seq_len_auto:
+        opts.max_seq_len = cap_max_seq if cap_max_seq is not None else initial_max_seq_len
+        _sync_processor_max_seq_len(processor, opts.max_seq_len)
+        _sync_processor_max_seq_len(prompt_processor, opts.max_seq_len)
 
     quant = config.get("quantization_config") or {}
     warm_plamo_exl3 = (is_plamo and config.get("hidden_size") == 2560
@@ -1482,6 +1754,7 @@ async def _serve(opts) -> int:
     server_meta = {
         "model": opts.model,
         "max_seq_len": opts.max_seq_len,
+        "max_seq_len_mode": "auto" if opts._max_seq_len_auto else "explicit",
         "max_concurrent_requests": opts.max_concurrent_requests,
         "max_num_batched_tokens": opts.max_num_batched_tokens,
         "inference_budget": {
@@ -1506,6 +1779,7 @@ async def _serve(opts) -> int:
         "expert_parallel": opts.expert_parallel,
         "pipeline_parallel": opts.pipeline_parallel,
         "kv_cache_dtype": opts.kv_cache_dtype,
+        "kv_cache_dtype_mode": "auto" if opts._kv_cache_dtype_auto else "explicit",
         "working_set_reserve_gib": opts.working_set_reserve_gib,
         "prefix_cache_strategy": opts.prefix_cache_strategy,
         "prefix_cache_policy": resolved_prefix_policy,
@@ -1515,6 +1789,11 @@ async def _serve(opts) -> int:
         "prefix_cache_host_bytes": resolved_prefix_host_bytes,
         "prefix_cache_save_interval": opts.prefix_cache_save_interval,
         "speculative": speculative,
+        "speculative_mode": (
+            "explicit"
+            if (opts.dflash2_model_dir or opts.dfly_dir or opts.ngram or not opts._mtp_auto)
+            else "auto"
+        ),
         "reasoning": {
             "enabled": bool(reasoning_capability["thinking"]),
             "default_enable_thinking": bool(reasoning_capability["thinking"]),
@@ -1550,7 +1829,8 @@ async def _serve(opts) -> int:
     _log("")
     _log(_banner("Model:", f"{opts.model} ({Path(opts.model_dir).name})"))
     _log(_banner("Endpoint:", f"{address}/v1"))
-    _log(_banner("Context:", str(opts.max_seq_len)))
+    context_display = f"{opts.max_seq_len} (auto)" if opts._max_seq_len_auto else str(opts.max_seq_len)
+    _log(_banner("Context:", context_display))
     if opts.data_parallel > 1:
         replica_width = opts.pipeline_parallel * opts.expert_parallel * opts.tensor_parallel
         groups = partition_replica_devices(opts.device.split(","), opts.data_parallel, replica_width)
@@ -1562,7 +1842,10 @@ async def _serve(opts) -> int:
     else:
         _log(_banner("Concurrency:", str(opts.max_concurrent_requests)))
     _log(_banner("Token budget:", str(opts.max_num_batched_tokens)))
-    _log(_banner("KV dtype:", opts.kv_cache_dtype))
+    kv_dtype_display = (
+        f"{opts.kv_cache_dtype} (auto)" if opts._kv_cache_dtype_auto else opts.kv_cache_dtype
+    )
+    _log(_banner("KV dtype:", kv_dtype_display))
     _log(_banner("Prefix cache:",
                  f"{'enabled' if compute.capabilities.prefix_cache else 'disabled'} "
                  f"(strategy={opts.prefix_cache_strategy}, "
@@ -1578,8 +1861,12 @@ async def _serve(opts) -> int:
     elif opts.mtp:
         mtp_drafts = (speculative["drafts"] if speculative
                       else _resolve_server_mtp_drafts(opts.model_dir, opts.mtp_drafts))
-        ngram_suffix = ", ngram=on" if (speculative and speculative.get("ngram")) else ""
-        _log(_banner("Speculative:", f"MTP ({mtp_drafts} drafts{ngram_suffix})"))
+        parts = [f"{mtp_drafts} drafts"]
+        if speculative and speculative.get("ngram"):
+            parts.append("ngram=on")
+        if opts._mtp_auto:
+            parts.append("auto")
+        _log(_banner("Speculative:", f"MTP ({', '.join(parts)})"))
         if getattr(opts, "mtp_dir", None):
             _log(_banner("MTP drafter:", Path(opts.mtp_dir).name))
     elif speculative and speculative.get("method") == "dfly2":
@@ -1588,6 +1875,9 @@ async def _serve(opts) -> int:
         _log(_banner("Draft model:", Path(opts.dfly_dir).name))
     elif speculative and speculative.get("method") == "ngram":
         _log(_banner("Speculative:", f"N-gram ({speculative['drafts']} drafts)"))
+    else:
+        spec_off = "off (--no-mtp)" if (not opts._mtp_auto and opts.mtp is False) else "off"
+        _log(_banner("Speculative:", spec_off))
     if getattr(opts, "kv_tier_dir", None):
         l2_desc = opts.kv_tier_l2_mib if opts.kv_tier_l2_mib is not None else 1024
         l3_desc = opts.kv_tier_l3_mib if opts.kv_tier_l3_mib is not None else 8192

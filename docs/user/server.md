@@ -51,10 +51,12 @@ Shelf Server
 
 Model:              shelf (Qwen3.8-27B-FP8)
 Endpoint:           http://127.0.0.1:8000/v1
-Context:            32768
+Context:            131072 (auto)
 Concurrency:        4
-KV dtype:           bf16
-Prefix cache:       enabled (capabilities.prefix_cache=true)
+Token budget:       8192
+KV dtype:           rotg4:k4v4 (auto)
+Prefix cache:       enabled (strategy=radix, policy=geometric, checkpoints=auto -> 16, host_ram=1.20 GiB, save_interval=4096, capabilities.prefix_cache=true)
+Speculative:        MTP (4 drafts, ngram=on, auto)
 Inference budget:   32768 tokens (thinking unlimited, default answer reserve 2048, close=soft)
   prompt > 262144:  65536 tokens (thinking unlimited)
 Presence penalty:   0 (default)
@@ -66,6 +68,20 @@ Supported:          Chat Completions, Responses, SSE, tools, reasoning, sampling
 Structured output:  json_object, json_schema, strict tools (requires xgrammar)
 
 Ready.
+```
+
+最小引数起動（`--model-dir` のみ）では、実ユーザー向けの推奨構成を自動適用する。
+
+- **KV キャッシュ（`--kv-cache-dtype auto`）**: RotG4 対応モデル（`Qwen4`・`Qwen3.8-Flash-Next`・`Qwen3.8`・`Qwen3.6`・`Qwen3.5` の `head_dim=256`）は `rotg4:k4v4`（`--kv-tier-dir` 併用時は `rotg4:k4v4:s0`）、`Hy4-flash` は `octave`、非対応モデル（`PLaMo 3`・`Hy-MT3` 等）は `bf16` を自動選択する。
+- **MTP 投機デコード**: チェックポイントに内蔵 MTP 重みが含まれ、競合する投機指定（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独）や非対応構成（`--pipeline-parallel > 1` 等）がない場合に自動有効化する。
+- **コンテキスト長（`--max-seq-len auto`）**: モデルのネイティブ上限と `131072` の小さい方を目標とし（`PLaMo 3` は `2048`）、VRAM 逼迫時は利用可能 KV 容量に収まる範囲へ自動縮小する。
+
+無損失 KV や AR 単独実行で検証・比較したい場合は、明示フラグで従来の構成に切り替えられる。
+
+```bash
+./build/shelf-server \
+    --model-dir /path/to/Qwen4-35B-A3B-EXL3-INT8-4bpw \
+    --no-mtp --kv-cache-dtype bf16 --max-seq-len 32768
 ```
 
 ## options
@@ -84,7 +100,7 @@ Ready.
 | `--host HOST` | listen address (default 127.0.0.1) |
 | `--port PORT` | listen port (default 8000) |
 | `--compute COMPUTE` | shelf-compute path |
-| `--max-seq-len MAX_SEQ_LEN` | max sequence length (default 32768; PLaMo 3: 2048) |
+| `--max-seq-len N\|auto` | max sequence length: auto \| N (default auto: sizes up to 131072 within model limit and available VRAM; PLaMo 3: 2048) |
 | `--max-num-batched-tokens MAX_NUM_BATCHED_TOKENS` | 1ステップのトークン数の上限。executor の行数もこの値から決まる（既定 8192） |
 | `--prefill-chunk PREFILL_CHUNK` | 1 ステップの prefill token 数と executor の行数上限（既定は 8192、Hy4 は 1024） |
 | `--kv-pool-tokens KV_POOL_TOKENS` | Hy4 共有 KV ページプールの総 token 容量（未指定時は VRAM から自動算出） |
@@ -104,7 +120,7 @@ Ready.
 | `--expert-parallel {1,2,3,4}, --ep {1,2,3,4}` | expert parallel size forwarded to compute (default 1) |
 | `--backbone-tp {0,1,2}` | backbone TP size within EP stage (0 = auto, 1, 2) |
 | `--pipeline-parallel {1,2,4}, --pp {1,2,4}` | pipeline parallel size forwarded to compute (default 1) |
-| `--kv-cache-dtype KV_CACHE_DTYPE` | KV cache dtype (default bf16) |
+| `--kv-cache-dtype KV_CACHE_DTYPE` | KV cache dtype: auto \| bf16 \| fp8 \| rotg4[:k4v4\|k5v4][:s0\|s16] (default auto: rotg4:k4v4 on supported models, rotg4:k4v4:s0 with --kv-tier-dir, bf16 otherwise) |
 | `--kv-vram-tokens KV_VRAM_TOKENS` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0) |
 | `--kv-vram-sink-tokens KV_VRAM_SINK_TOKENS` | leading sink tokens kept resident in VRAM when L2 offload is active |
 | `--kv-l2-cache-mb KV_L2_CACHE_MB` | persistent far VRAM 8-way LRU cache for L2 Host KV: auto \| 0 \| N (default auto) |
@@ -128,8 +144,8 @@ Ready.
 | `--dflash2-max-sessions DFLASH2_MAX_SESSIONS` | requests that may speculate at once; the rest decode without speculation (0 = min(--max-concurrent-requests, 8)) |
 | `--dflash2-prefill-rows DFLASH2_PREFILL_ROWS` | drafter prefill rows（default は model 側） |
 | `--dflash2-radix-topn DFLASH2_RADIX_TOPN` | 互換用の引数。現在は実行経路に影響しない |
-| `--mtp` | checkpoint の MTP block を drafter として使う（複数 request を同時に処理する） |
-| `--no-mtp` | MTP を無効にする |
+| `--mtp` | checkpoint の MTP block を drafter として使う（既定: 内蔵 MTP 重みがあり競合設定がない場合は自動有効） |
+| `--no-mtp` | MTP 投機デコードを明示的に無効にする（AR 単独実行・開発比較用） |
 | `--mtp-dir MTP_DIR` | load the qwen35moe MTP tensors from this checkpoint (requires --mtp on one device) |
 | `--mtp-drafts MTP_DRAFTS` | MTP の draft tokens per round（default 自動: 1 層 Qwen4 は 2、その他は 4） |
 | `--spec-verify-budget SPEC_VERIFY_BUDGET` | 投機デコード（MTP / DFlash2 / DFly2）のステップ総 Verify 行予算 sum(1 + K_i) <= N（既定 0 = 自動） |
@@ -254,8 +270,7 @@ Qwen3.8-27B-DFlash2、同時 request 1 件では追加 scratch は 16.953 MiB。
 
 ## MTP speculative decoding
 
-`--mtp` を指定すると、checkpoint の MTP block（`mtp.*`）を drafter として使う。
-`--dflash2-model-dir` とは排他的である。
+内蔵 MTP block（`mtp.*`）を持つ対応モデルでは、競合する投機オプション（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独）や非対応構成（`--pipeline-parallel > 1` 等）がなければ起動時に自動有効化される。明示的に有効化する場合は `--mtp`、AR 単独実行へ戻す場合は `--no-mtp` を指定する。`--mtp` と `--dflash2-model-dir` は排他的である。
 
 - qwen35moe の外部 MTP 重みは、単一 GPU・単一レプリカで `--mtp --mtp-dir PATH` と指定する。
   `PATH` には対応するチェックポイントのディレクトリを指定する。`/v1/meta` の `speculative.mtp_dir` は末尾のディレクトリ名だけを返す。
@@ -395,7 +410,8 @@ curl http://127.0.0.1:8000/v1/meta
 ```json
 {
   "model": "shelf",
-  "max_seq_len": 32768,
+  "max_seq_len": 131072,
+  "max_seq_len_mode": "auto",
   "max_concurrent_requests": 4,
   "inference_budget": {
     "tokens": 32768,
@@ -413,9 +429,11 @@ curl http://127.0.0.1:8000/v1/meta
   "arena_gib": "auto",
   "device": "0",
   "tensor_parallel": 1,
-  "kv_cache_dtype": "bf16",
-  "working_set_reserve_gib": 4,
-  "speculative": null,
+  "kv_cache_dtype": "rotg4:k4v4",
+  "kv_cache_dtype_mode": "auto",
+  "working_set_reserve_gib": 0,
+  "speculative": {"method": "mtp", "drafts": 2, "ngram": true},
+  "speculative_mode": "auto",
   "prefix_cache": true,
   "inflight": 0,
   "queued": 0,
@@ -438,15 +456,15 @@ curl http://127.0.0.1:8000/v1/meta
 | フィールド | 意味 |
 | --- | --- |
 | `model` | `--model` で報告する model 名 |
-| `max_seq_len` | `--max-seq-len`。コンテキスト上限の正本 |
+| `max_seq_len` / `max_seq_len_mode` | 解決済みのコンテキスト上限（`--max-seq-len`）と解決モード（`"auto"` または `"explicit"`） |
 | `max_concurrent_requests` | `--max-concurrent-requests`。最大 in-flight 数 |
 | `inference_budget` | 推論予算。`tokens`（`--inference-budget-tokens`）、`large_context_tokens`、`large_context_inference_budget_tokens`、`reasoning_budget_tokens` / `answer_reserve_tokens` / `thinking_budget_tokens` / `reasoning_close_mode` |
 | `sampling` | サーバー既定の `default_presence_penalty`（Qwen4 は `1.0`、その他は `0.0`）および思考終了後の `default_post_thinking_presence_penalty` |
 | `arena_gib` | `--arena-gib`（`"auto"` または数値 GiB） |
 | `device` / `tensor_parallel` / `expert_parallel` / `pipeline_parallel` | `--device` / `--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` |
-| `kv_cache_dtype` | KV cache の dtype |
+| `kv_cache_dtype` / `kv_cache_dtype_mode` | 解決済みの KV cache dtype と解決モード（`"auto"` または `"explicit"`） |
 | `working_set_reserve_gib` | `--working-set-reserve-gib` |
-| `speculative` | 有効時の drafter（`{"method": "mtp", "drafts": 2, "ngram": true}`・`{"method": "dflash2", "drafts": 7}`・`{"method": "dfly2", "drafts": 4, "adaptive": false}`・`{"method": "ngram", "drafts": 15}` 等）。無効時は `null` |
+| `speculative` / `speculative_mode` | 有効時の drafter（`{"method": "mtp", "drafts": 2, "ngram": true}`・`{"method": "dflash2", "drafts": 7}`・`{"method": "dfly2", "drafts": 4, "adaptive": false}`・`{"method": "ngram", "drafts": 15}` 等、無効時は `null`）と解決モード（`"auto"` または `"explicit"`） |
 | `reasoning` | reasoning の既定（`enabled` / `default_reasoning_effort` / `default_reasoning_budget_tokens` / `default_answer_reserve_tokens` / `default_reasoning_close_mode` / `soft_close_tokens`）と、API が受理する別名を含む `reasoning_efforts` |
 | `prefix_cache` | compute の `capabilities.prefix_cache` |
 | `inflight` | 現在 generate 中の request 数 |

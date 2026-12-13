@@ -116,7 +116,9 @@ void serve(Residency &gpu, int chunk, bool prefix_cache) {
         const auto op = request.at("op").get<std::string>();
         if (op == "ping")
             reply({{"event", "pong"}, {"protocol_version", 1},
-                   {"capabilities", {{"prefix_cache", prefix_cache}, {"paged_kv", gpu.kv_pages_total > 0}}}});
+                   {"capabilities", {{"prefix_cache", prefix_cache},
+                                     {"paged_kv", gpu.kv_pages_total > 0},
+                                     {"max_seq_len", gpu.tokens}}}});
         else if (op == "stats")
             reply_stats(gpu, active >= 0, 0, total_draft_rounds, prefix_stats, last_request.draft_tokens,
                         total_k_switches, last_request.acc_ema);
@@ -226,7 +228,8 @@ void serve_batch(Residency &gpu, int chunk, bool prefix_cache, int prefill_decod
                 reply({{"event", "pong"}, {"protocol_version", 1},
                        {"capabilities", {{"prefix_cache", prefix_cache},
                                          {"paged_kv", gpu.kv_pages_total > 0},
-                                         {"prefill_decode_interval", session.prefill_decode_interval()}}}});
+                                         {"prefill_decode_interval", session.prefill_decode_interval()},
+                                         {"max_seq_len", gpu.tokens}}}});
             else if (op == "stats")
                 reply_stats(gpu, session.active(), session.queued(), session.draft_rounds(),
                             session.prefix_stats(), session.draft_tokens(), session.k_switches(), session.acceptance_ema(), &session);
@@ -296,6 +299,7 @@ int compute(int argc, char **argv) {
         std::string_view mode = implicit ? "generate" : argv[1];
         Path model, engram, draft, placement;
         size_t tokens = mode == "reserve" ? 2097152 : 4096;
+        bool tokens_auto = false;
         size_t kv_pool_tokens = 0;
         Path input, logits_file;
         int count = 32, chunk = 64, repeats = 1, ep = 0, tp = 1, batch_size = 1, max_concurrent = 1,
@@ -426,10 +430,16 @@ int compute(int argc, char **argv) {
             } else if (key == "--placement")
                 placement = value;
             else if (key == "--max-seq-len") {
-                auto end = value.data() + value.size();
-                auto [p, err] = std::from_chars(value.data(), end, tokens);
-                if (p != end || err != std::errc{} || !tokens || tokens > 2097152)
-                    throw std::runtime_error("予約長が不正です");
+                if (value == "auto") {
+                    tokens = 131072;
+                    tokens_auto = true;
+                } else {
+                    auto end = value.data() + value.size();
+                    auto [p, err] = std::from_chars(value.data(), end, tokens);
+                    if (p != end || err != std::errc{} || !tokens || tokens > 2097152)
+                        throw std::runtime_error("予約長が不正です");
+                    tokens_auto = false;
+                }
             } else
                 throw std::runtime_error("未知の引数です: " + std::string(key));
         }
@@ -522,7 +532,7 @@ int compute(int argc, char **argv) {
             throw std::invalid_argument("バッチ指定は generate 専用です");
         for (;;) {
             Residency gpu(checkpoint, tokens, mode == "generate" ? batch_size : max_concurrent, kv_pool_tokens,
-                          dfly_drafts, dfly_adaptive);
+                          dfly_drafts, dfly_adaptive, tokens_auto);
             gpu.spec_verify_budget = spec_verify_budget;
             gpu.spec_budget_policy = spec_budget_policy;
             try {

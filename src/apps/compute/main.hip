@@ -13,6 +13,7 @@
 #include <shelf/runtime/dflash2/dflash2_footprint.h>
 #include <shelf/runtime/dflash2_config.h>
 #include <shelf/runtime/dflash2_spec_decoder.h>
+#include <shelf/runtime/memory_plan.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -58,7 +59,7 @@ int main(int argc, char** argv) {
     shelf::models::ModelRuntimeRequest requested;
     requested.model_dir = opt.model_dir;
     requested.rope_factor = opt.rope_factor;
-    requested.max_seq_len = static_cast<uint32_t>(opt.max_seq_len);
+    requested.max_seq_len = opt.max_seq_len_auto ? 0u : static_cast<uint32_t>(opt.max_seq_len);
     requested.tensor_parallel = static_cast<uint32_t>(opt.tp);
     requested.expert_parallel = static_cast<uint32_t>(opt.expert_parallel);
     requested.pipeline_parallel = static_cast<uint32_t>(opt.pipeline_parallel);
@@ -79,7 +80,23 @@ int main(int argc, char** argv) {
         fprintf(stderr, "%s\n", resolved_result.status().message().c_str());
         return 1;
     }
-    const shelf::models::ResolvedModelOptions resolved = resolved_result.release();
+    shelf::models::ResolvedModelOptions resolved = resolved_result.release();
+    if (opt.kv_cache_dtype == "auto") {
+        if (resolved.supports_rotg4_kv) {
+            opt.kv_cache_dtype = opt.kv_tier_dir.empty() ? "rotg4:k4v4" : "rotg4:k4v4:s0";
+        } else {
+            opt.kv_cache_dtype = "bf16";
+        }
+    }
+    if (opt.max_seq_len_auto) {
+        uint32_t target_max_seq = shelf::runtime::kDefaultAutoMaxSeqLenCap;
+        if (resolved.native_max_seq_len != 0u) {
+            target_max_seq = std::min(target_max_seq, resolved.native_max_seq_len);
+        }
+        opt.max_seq_len = target_max_seq;
+        requested.max_seq_len = target_max_seq;
+        resolved.max_seq_len = target_max_seq;
+    }
 
     shelf::engine::ComputeConfig config;
     config.model_dir = opt.model_dir;
@@ -105,6 +122,7 @@ int main(int argc, char** argv) {
     config.ngram.max_match = static_cast<uint32_t>(opt.ngram_max_match);
     config.ngram.stats = opt.ngram_stats != 0;
     config.max_seq_len = static_cast<uint32_t>(opt.max_seq_len);
+    config.max_seq_len_auto = opt.max_seq_len_auto;
     config.max_concurrent_requests = static_cast<uint32_t>(opt.max_concurrent_requests);
     config.prefill_decode_interval = static_cast<uint32_t>(opt.prefill_decode_interval);
     if (opt.arena_gib_auto) {
@@ -302,6 +320,20 @@ int main(int argc, char** argv) {
             }
         } else {
             prompt_ids = {248041, 77091};
+        }
+        if (opt.max_seq_len_auto) {
+            const uint64_t needed = static_cast<uint64_t>(prompt_ids.size()) + opt.max_new_tokens;
+            if (resolved.native_max_seq_len != 0u && needed > resolved.native_max_seq_len) {
+                fprintf(stderr, "prompt + generation exceeds model context limit %u\n",
+                        static_cast<unsigned>(resolved.native_max_seq_len));
+                return 2;
+            }
+            if (needed > opt.max_seq_len) {
+                opt.max_seq_len = static_cast<unsigned long>(needed);
+                config.max_seq_len = static_cast<uint32_t>(needed);
+                config.requested.max_seq_len = static_cast<uint32_t>(needed);
+                config.resolved.max_seq_len = static_cast<uint32_t>(needed);
+            }
         }
         if (static_cast<uint64_t>(prompt_ids.size()) + opt.max_new_tokens > opt.max_seq_len) {
             fprintf(stderr, "prompt + generation exceeds max_seq_len %lu\n", opt.max_seq_len);

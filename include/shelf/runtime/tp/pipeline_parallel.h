@@ -38,6 +38,7 @@ struct PipelineStageRuntimeConfig {
     std::uint32_t max_scheduled_requests = 0;
     std::uint32_t max_scheduled_output_rows = 0;
     std::uint32_t max_seq_len = 16;
+    bool allow_auto_shrink_context = false;
     std::uint32_t page_tokens = 16;
     std::uint32_t pipeline_hidden_width = 0;
     KVCacheDType kv_cache_dtype = KVCacheDType::BF16;
@@ -120,6 +121,7 @@ struct PipelineParallelConfig {
     std::uint32_t max_scheduled_requests = 0;
     std::uint32_t max_scheduled_output_rows = 0;
     std::uint32_t max_seq_len = 16;
+    bool allow_auto_shrink_context = false;
     std::uint32_t page_tokens = 16;
     std::uint32_t pipeline_hidden_width = 0;
     KVCacheDType kv_cache_dtype = KVCacheDType::BF16;

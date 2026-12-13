@@ -50,6 +50,8 @@ struct ResolvedModelOptions {
     bool has_rope_profile = false;
     runtime::EffectiveRopeProfile rope_profile{};
     std::uint32_t max_seq_len = 512;
+    std::uint32_t native_max_seq_len = 0;
+    bool supports_rotg4_kv = false;
     bool dflash2_host_token_ids = false;
     bool supports_looped_adapter = false;
     bool private_target_weights = false;

@@ -511,6 +511,7 @@ class ServerHarness:
                  max_concurrent_requests: int = 1,
                  use_defaults: bool = False,
                  kv_cache_dtype: str = "bf16",
+                 mtp: bool | None = False,
                  dflash2_model_dir: str | None = None,
                  dflash2_drafts: int = 7,
                  dflash2_tree_budget: int | str | None = 0,
@@ -527,6 +528,7 @@ class ServerHarness:
         self.max_concurrent_requests = max_concurrent_requests
         self.use_defaults = use_defaults
         self.kv_cache_dtype = kv_cache_dtype
+        self.mtp = mtp
         self.dflash2_model_dir = dflash2_model_dir
         self.dflash2_drafts = dflash2_drafts
         self.dflash2_tree_budget = dflash2_tree_budget
@@ -555,6 +557,11 @@ class ServerHarness:
                 "--max-concurrent-requests", str(self.max_concurrent_requests),
                 "--kv-cache-dtype", self.kv_cache_dtype,
             ]
+            if self.dflash2_model_dir is None:
+                if self.mtp is False:
+                    argv.append("--no-mtp")
+                elif self.mtp is True:
+                    argv.append("--mtp")
             reserve = _test_working_set_reserve_gib(self.working_set_reserve_gib)
             if reserve is not None:
                 argv += ["--working-set-reserve-gib", str(reserve)]

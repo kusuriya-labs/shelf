@@ -143,9 +143,11 @@ size_t Residency::dfly_head_overhead_bytes(int rank) const {
         bytes += align(full_svh_bytes);
     return bytes;
 }
-Residency::Residency(Checkpoint &model, size_t tokens, int slots, size_t kv_pool_tokens, int drafts, bool adaptive)
+Residency::Residency(Checkpoint &model, size_t tokens, int slots, size_t kv_pool_tokens, int drafts, bool adaptive,
+                     bool auto_shrink_tokens)
     : model(model), tokens(tokens), max_slots(slots), draft_tokens(resolve_draft_tokens(drafts)),
       kv_pool_tokens(kv_pool_tokens), batch_draft(false), adaptive_draft(resolve_adaptive_draft(adaptive)),
+      auto_shrink_tokens(auto_shrink_tokens),
       adaptive_ar_min(resolve_adaptive_ar_min()),
       dfly_head_screen(resolve_dfly_head_screen(model.has_draft, model.tp, model.dfly_single_gpu) &&
                        (model.tp == 1 || model.dfly_single_gpu || model.split_lm_head)),
@@ -317,7 +319,14 @@ Status Residency::reserve() {
             kv_pages_total = std::min(max_useful, fit_with_graph);
         else if (fit_no_graph >= min_required)
             kv_pages_total = std::min(max_useful, fit_no_graph);
-        else
+        else if (auto_shrink_tokens && (fit_with_graph >= 1 || fit_no_graph >= 1)) {
+            const size_t fit_pages = fit_with_graph >= 1 ? fit_with_graph : fit_no_graph;
+            const size_t raw_tokens = fit_pages * kv_page_tokens;
+            const size_t shrunk = raw_tokens >= 1024 ? (raw_tokens / 1024) * 1024 : raw_tokens;
+            tokens = std::min(tokens, std::max<size_t>(kv_page_tokens, shrunk));
+            kv_pages_total = fit_pages;
+            fprintf(stderr, "AUTO_MAX_SEQ_LEN (hy4): shrunk to %zu (kv_pages=%zu)\n", tokens, kv_pages_total);
+        } else
             return Status::unsupported("要求された配置と予約長は GPU の空き容量に収まりません", __FILE__, __LINE__);
     }
     for (int r = 0; r < ranks; ++r) {

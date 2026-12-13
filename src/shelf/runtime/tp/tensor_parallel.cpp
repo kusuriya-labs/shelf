@@ -427,6 +427,7 @@ Result<std::unique_ptr<TpRankRuntime::PreparedRank>> TpRankRuntime::prepare(
     budget_inputs.explicit_pages = config.kv_pool_pages;
     budget_inputs.requested_context_tokens =
         static_cast<std::uint64_t>(config.max_seq_len) + 1u;
+    budget_inputs.allow_auto_shrink_context = config.allow_auto_shrink_context;
     budget_inputs.kv_vram_tokens = config.kv_vram_tokens;
     budget_inputs.kv_vram_sink_tokens = config.kv_vram_sink_tokens;
     budget_inputs.max_concurrent_requests = config.max_scheduled_requests;
@@ -682,6 +683,7 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         rank_config.max_scheduled_requests = config.max_scheduled_requests;
         rank_config.max_scheduled_output_rows = config.max_scheduled_output_rows;
         rank_config.max_seq_len = config.max_seq_len;
+        rank_config.allow_auto_shrink_context = config.allow_auto_shrink_context;
         rank_config.page_tokens = config.page_tokens;
         rank_config.pipeline_hidden_width = config.pipeline_hidden_width;
         rank_config.kv_cache_dtype = config.kv_cache_dtype;

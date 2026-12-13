@@ -561,6 +561,31 @@ int main() {
               "TP=2 x EP=2 reserves double-buffered inbox for 2 peer groups");
     }
 
+    {
+        check(rt::resolve_auto_max_seq_len(131072u, 1500000u, 16u) == 131072u,
+              "auto max_seq_len keeps full 128K when VRAM has headroom");
+        check(rt::resolve_auto_max_seq_len(131072u, 131088u, 16u) == 131072u,
+              "auto max_seq_len keeps 128K at exact page boundary");
+        check(rt::resolve_auto_max_seq_len(131072u, 131072u, 16u) == 130048u,
+              "auto max_seq_len shrinks below exact usable tokens for +1 sentinel");
+        check(rt::resolve_auto_max_seq_len(131072u, 48000u, 16u) == 47104u,
+              "auto max_seq_len aligns down to 1024 when VRAM is tight");
+        check(rt::resolve_auto_max_seq_len(131072u, 500u, 16u) == 496u,
+              "auto max_seq_len aligns down to page_tokens below 1024");
+        check(rt::resolve_auto_max_seq_len(131072u, 1u, 16u) == 0u,
+              "auto max_seq_len returns 0 when unusable");
+
+        auto tight = base_inputs();
+        tight.requested_context_tokens = 1000ull;
+        auto strict_fail = rt::plan_memory_budget(tight, rt::MemoryTopology::Single);
+        check(!strict_fail.ok(), "strict plan rejects context larger than VRAM");
+        tight.allow_auto_shrink_context = true;
+        auto auto_ok = rt::plan_memory_budget(tight, rt::MemoryTopology::Single);
+        check(auto_ok.ok() && auto_ok.value().usable_tokens > 0u &&
+                  auto_ok.value().usable_tokens < tight.requested_context_tokens,
+              "auto shrink plan succeeds and reports actual usable tokens");
+    }
+
     std::printf("test_memory_plan: %s\n", g_failed == 0 ? "PASS" : "FAIL");
     return g_failed == 0 ? 0 : 1;
 }

@@ -1,6 +1,7 @@
 #include <shelf/models/model_policy.h>
 
 #include <shelf/core/runtime_tuning.h>
+#include <shelf/models/common/qwen_backbone/rope/profile.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/model_descriptor.h>
 #include <shelf/models/tp_rank_model.h>
@@ -36,6 +37,7 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
     out.display_family = caps.display_name;
     out.max_seq_len = request.max_seq_len;
     out.plamo_max_seq_len = caps.max_context_limit;
+    out.supports_rotg4_kv = caps.supports_rotg4_kv;
     out.private_target_weights =
         caps.spec.dflash2_supports_private_weights ? request.private_target_weights : false;
     out.private_target_lm_head =
@@ -51,7 +53,14 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
         if (rope.value().has_value()) {
             out.rope_profile = *rope.value();
             out.has_rope_profile = true;
+            out.native_max_seq_len =
+                shelf::qwen_backbone::rope_max_seq_len_cap(out.rope_profile);
         }
+    }
+    if (caps.max_context_limit != 0u) {
+        out.native_max_seq_len = out.native_max_seq_len != 0u
+            ? std::min(out.native_max_seq_len, caps.max_context_limit)
+            : caps.max_context_limit;
     }
 
     if (request.dflash2 && caps.spec.dflash2_max_drafts != 0u &&

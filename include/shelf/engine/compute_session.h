@@ -92,6 +92,7 @@ struct ComputeConfig {
         return ngram.num_drafts == 0u || ngram.num_drafts > 15u ? 15u : ngram.num_drafts;
     }
     uint32_t max_seq_len = 512;
+    bool max_seq_len_auto = false;
     uint32_t max_num_batched_tokens = 0;
     uint32_t max_concurrent_requests = 4;
     uint32_t prefill_decode_interval = 1;

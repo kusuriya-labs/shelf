@@ -324,6 +324,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                         {"prefix_cache_policy",
                          shelf::runtime::prefix_cache_policy_name(runtime.prefix_cache_policy())},
                         {"prefix_cache_host_bytes", runtime.prefix_cache_host_bytes()},
+                        {"max_seq_len", runtime.config().max_seq_len},
                     }},
                 });
                 continue;

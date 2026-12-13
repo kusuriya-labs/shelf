@@ -220,6 +220,25 @@ void test_compute_cli_parse() {
                                  opts);
         check(rc == kComputeParseError, "cli reject invalid kv_l2_cache_mb");
     }
+
+    {
+        ComputeOptions opts{};
+        const int rc = parse_vec({"shelf-compute", "--model-dir", "m",
+                                  "--max-seq-len", "auto",
+                                  "--kv-cache-dtype", "auto"},
+                                 opts);
+        check(rc == kComputeParseOk && opts.max_seq_len_auto && opts.max_seq_len == 0ul &&
+                  opts.kv_cache_dtype == "auto",
+              "cli accepts --max-seq-len auto and --kv-cache-dtype auto");
+    }
+
+    {
+        ComputeOptions opts{};
+        const int rc = parse_vec({"shelf-compute", "--model-dir", "m",
+                                  "--max-seq-len", "0"},
+                                 opts);
+        check(rc == kComputeParseError, "cli rejects --max-seq-len 0");
+    }
 }
 
 }

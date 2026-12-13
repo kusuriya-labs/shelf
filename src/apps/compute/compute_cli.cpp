@@ -154,7 +154,7 @@ void compute_usage(const char* prog) {
     printf("                         shelf_quantization.json) (required)\n");
     printf("  --input-ids-file PATH  whitespace separated or PSKLDTOK binary prompt token ids\n");
     printf("  --max-new-tokens N     max tokens to generate (default 32)\n");
-    printf("  --max-seq-len N        max sequence length (default 512)\n");
+    printf("  --max-seq-len N|auto   max sequence length or auto (default 512; auto sizes up to 131072 within model/VRAM limits)\n");
     printf("  --arena-gib N|auto|-N  arena GiB: N - 0.3 (N > 0.3); -N = total VRAM\n"
            "                         minus (N + 0.3); auto = free VRAM minus 0.8 GiB\n");
     printf("                         (default auto)\n");
@@ -174,7 +174,7 @@ void compute_usage(const char* prog) {
     printf("  --expert-parallel N    expert parallel degree 1 | 2 | 4 (default 1, alias --ep)\n");
     printf("  --backbone-tp N        backbone TP degree within EP stage 0 | 1 | 2 (default 0 = auto)\n");
     printf("  --pipeline-parallel N  pipeline-parallel stage count (default 1)\n");
-    printf("  --kv-cache-dtype TYPE  bf16 | fp8 | rotg4 | rotg4:k4v4 | rotg4:k5v4[:s0|s16] (default bf16)\n");
+    printf("  --kv-cache-dtype TYPE  auto | bf16 | fp8 | rotg4 | rotg4:k4v4 | rotg4:k5v4[:s0|s16] (default bf16)\n");
     printf("  --rope-factor MODE     auto | 1 | 2 | 4; static YaRN rope factor\n");
     printf("                         (default auto = model config: native unless the\n");
     printf("                         checkpoint requests yarn)\n");
@@ -360,7 +360,16 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
         } else if (std::strcmp(argv[i], "--max-new-tokens") == 0 && i + 1 < argc) {
             if (!parse_uint(argv[++i], max_new_tokens)) { fprintf(stderr, "bad --max-new-tokens\n"); return kComputeParseError; }
         } else if (std::strcmp(argv[i], "--max-seq-len") == 0 && i + 1 < argc) {
-            if (!parse_uint(argv[++i], max_seq_len)) { fprintf(stderr, "bad --max-seq-len\n"); return kComputeParseError; }
+            const char* value = argv[++i];
+            if (std::strcmp(value, "auto") == 0) {
+                opt.max_seq_len_auto = true;
+                max_seq_len = 0;
+            } else if (!parse_uint(value, max_seq_len) || max_seq_len == 0) {
+                fprintf(stderr, "bad --max-seq-len\n");
+                return kComputeParseError;
+            } else {
+                opt.max_seq_len_auto = false;
+            }
         } else if (std::strcmp(argv[i], "--arena-gib") == 0 && i + 1 < argc) {
             const char* value = argv[++i];
             if (std::strcmp(value, "auto") == 0) {
@@ -429,7 +438,7 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
         } else if (std::strcmp(argv[i], "--kv-cache-dtype") == 0 && i + 1 < argc) {
             kv_cache_dtype = argv[++i];
             shelf::kernel::RotG4KVCacheFormat rotg4_format{};
-            if (kv_cache_dtype != "bf16" && kv_cache_dtype != "fp8" &&
+            if (kv_cache_dtype != "auto" && kv_cache_dtype != "bf16" && kv_cache_dtype != "fp8" &&
                 !shelf::kernel::parse_rotg4_kv_cache_format(kv_cache_dtype, rotg4_format)) {
                 fprintf(stderr, "bad --kv-cache-dtype: %s\n", kv_cache_dtype.c_str());
                 return kComputeParseError;

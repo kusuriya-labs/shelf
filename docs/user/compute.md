@@ -60,7 +60,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--model-dir PATH` | BF16 or quantized model directory (auto-detected via shelf_quantization.json) (required) |
 | `--input-ids-file PATH` | whitespace separated or PSKLDTOK binary prompt token ids |
 | `--max-new-tokens N` | max tokens to generate (default 32) |
-| `--max-seq-len N` | max sequence length (default 512) |
+| `--max-seq-len N\|auto` | max sequence length or auto (default 512; auto sizes up to 131072 within model/VRAM limits) |
 | `--arena-gib N\|auto\|-N` | arena GiB: N - 0.3 (N > 0.3); -N = total VRAM minus (N + 0.3); auto = free VRAM minus 0.8 GiB (default auto) |
 | `--page-tokens N` | paged KV page size in tokens (default 16) |
 | `--max-concurrent-requests N` | max in-flight requests (default 4) |
@@ -74,7 +74,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--expert-parallel N` | expert parallel degree 1 \| 2 \| 4 (default 1, alias --ep) |
 | `--backbone-tp N` | backbone TP degree within EP stage 0 \| 1 \| 2 (default 0 = auto) |
 | `--pipeline-parallel N` | pipeline-parallel stage count (default 1) |
-| `--kv-cache-dtype TYPE` | bf16 \| fp8 \| rotg4 \| rotg4:k4v4 \| rotg4:k5v4[:s0\|s16] (default bf16) |
+| `--kv-cache-dtype TYPE` | auto \| bf16 \| fp8 \| rotg4 \| rotg4:k4v4 \| rotg4:k5v4[:s0\|s16] (default bf16) |
 | `--rope-factor MODE` | auto \| 1 \| 2 \| 4; static YaRN rope factor (default auto = model config: native unless the checkpoint requests yarn) |
 | `--decode-backend TYPE` | hip (default) |
 | `--verify-weights 0\|1` | verify quantized payload CRC32 on load (default 0) |

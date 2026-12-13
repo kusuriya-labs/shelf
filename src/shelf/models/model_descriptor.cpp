@@ -1534,6 +1534,7 @@ Result<ModelProbeResult> qwen4_probe(const std::string& model_dir, const ConfigJ
     const bool is_moe_fp8 = cls.value().checkpoint == CheckpointContract::Qwen4Moe;
     ModelProbeResult res;
     res.capabilities = make_qwen4_capabilities(tc.value(), is_moe_fp8);
+    res.capabilities.supports_rotg4_kv = tc.value().attention_head_dim == 256u;
     res.model_class = is_moe_fp8 ? ModelClass::Qwen4Moe : ModelClass::Qwen4Exp;
     res.geometry.hidden_size = tc.value().hidden_size;
     res.geometry.vocab_size = tc.value().vocab_size;
@@ -1631,6 +1632,7 @@ Result<ModelProbeResult> qwen35_moe_probe(const std::string& model_dir, const Co
     if (!tc.ok()) return tc.status();
     ModelProbeResult res;
     res.capabilities = make_qwen35_moe_capabilities(tc.value().tie_word_embeddings);
+    res.capabilities.supports_rotg4_kv = tc.value().attention_head_dim == 256u;
     res.model_class = ModelClass::Moe;
     res.geometry.hidden_size = tc.value().hidden_size;
     res.geometry.vocab_size = tc.value().vocab_size;
@@ -1694,6 +1696,7 @@ Result<ModelProbeResult> qwen35_dense_probe(const std::string& model_dir,
     if (!tc.ok()) return tc.status();
     ModelProbeResult res;
     res.capabilities = make_qwen35_dense_capabilities(tc.value().tie_word_embeddings);
+    res.capabilities.supports_rotg4_kv = tc.value().attention_head_dim == 256u;
     res.model_class = ModelClass::Dense;
     res.geometry.hidden_size = tc.value().hidden_size;
     res.geometry.vocab_size = tc.value().vocab_size;

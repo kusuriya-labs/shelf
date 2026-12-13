@@ -101,7 +101,9 @@ def main():
                 pass
             else:
                 raise AssertionError('server failed to reach listener setup')
-            assert opts.max_seq_len == 32768, opts.max_seq_len
+            assert opts.max_seq_len == 131072, opts.max_seq_len
+            assert opts.kv_cache_dtype == 'bf16', opts.kv_cache_dtype
+            assert opts.mtp is False, opts.mtp
     finally:
         server.codec.load_processor = orig_load
         server.codec.reasoning_capability = orig_probe

@@ -87,6 +87,7 @@ class ComputeCapabilities:
     prefix_cache_checkpoints_auto: Optional[bool] = None
     prefix_cache_policy: Optional[str] = None
     prefix_cache_host_bytes: Optional[int] = None
+    max_seq_len: Optional[int] = None
 
     @classmethod
     def from_pong(cls, pong: dict) -> "ComputeCapabilities":
@@ -95,6 +96,9 @@ class ComputeCapabilities:
             caps = {}
         checkpoints = _non_negative_int(caps.get("prefix_cache_checkpoints"))
         host_bytes = _non_negative_int(caps.get("prefix_cache_host_bytes"))
+        max_seq_len = _non_negative_int(caps.get("max_seq_len"))
+        if max_seq_len == 0:
+            max_seq_len = None
         raw_auto = caps.get("prefix_cache_checkpoints_auto")
         checkpoints_auto = raw_auto if isinstance(raw_auto, bool) else None
         raw_policy = caps.get("prefix_cache_policy")
@@ -105,6 +109,7 @@ class ComputeCapabilities:
             prefix_cache_checkpoints_auto=checkpoints_auto,
             prefix_cache_policy=policy,
             prefix_cache_host_bytes=host_bytes,
+            max_seq_len=max_seq_len,
         )
 
 

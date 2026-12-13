@@ -91,3 +91,15 @@ Verify / AllReduce / Megakernel / KV / Prefix Cache の性能改善を行った�
 | MTP Prefix Cache 併用時 `MtpSnapshotCache` 上限 | 最大 256 件かつ保存データ合計 1 GiB | `src/shelf/engine/serve.hip`・`src/shelf/runtime/mtp/mtp_drafter.cpp` | KV リング、隠れ状態、トークン列の合計で判定する。件数か容量が上限を超えると、最後の参照が古いものから削除する |
 | RotG4 L2 ホスト KV 併用時の Prefix Cache 定期保存 | 通常の `prefix_cache_->save_interval()` に従う | `src/shelf/runtime/continuous_batcher.cpp`・`src/shelf/inference/prefix/prefix_kv_cache.cpp` | ホストへの退避時にキャッシュ索引を更新する。階層 KV の有無で保存間隔を変えない |
 | RotG4 L2 ホスト KV メモリ余裕ガード | `MemAvailable` に対し `max(4 GiB, 10%)` を確保（`SHELF_KV_HOST_ALLOW_OVERCOMMIT=1` で解除可） | `src/shelf/runtime/memory_plan.cpp`・`src/shelf/runtime/tp/tensor_parallel.cpp` | TP/EP 全ランクの合計と PP ステージの累計を検査する。空き容量が不明な場合も確保を拒否する |
+
+---
+
+## 5. `shelf-server` 最小起動既定値（実ユーザー推奨構成）と開発者オプトアウト
+
+`shelf-server` は最小引数起動（`--model-dir` のみ）で実ユーザー向けの推奨構成を自動選択する。無損失 KV や AR 単独実行が必要な開発・検証・ベンチ比較では、明示フラグで確実に切り替えられる。低レベル CLI の `shelf-compute` はパリティ・単発デバッグ互換のため既定を無損失 AR（`bf16` / MTP OFF / `max_seq_len=512`）のまま維持し、`--kv-cache-dtype auto` と `--max-seq-len auto` をオプトインで受理する。
+
+| 項目 | `shelf-server` 既定値 | `shelf-compute` 既定値 | 解決ルールと開発者オプトアウト | 参照元 |
+| :--- | :--- | :--- | :--- | :--- |
+| `--kv-cache-dtype` | **`auto`** | `bf16`（`auto` 指定可） | `auto` は RotG4 対応かつ `head_dim=256` のモデル（`Qwen4` / `Qwen3.8-Flash-Next` / `Qwen3.8` / `Qwen3.6` / `Qwen3.5`）で `rotg4:k4v4`（`--kv-tier-dir` 併用時は `rotg4:k4v4:s0`）、`Hy4-Flash` で `octave`、非対応モデル（`PLaMo-3` / `Hy-MT3` 等）で `bf16` を選択。オプトアウト: `--kv-cache-dtype bf16` / `fp8` / `rotg4:s0` を明示 | `src/apps/server/shelf_server.py`・`src/apps/compute/main.hip`・`src/shelf/models/model_descriptor.cpp` |
+| `--mtp` / `--no-mtp` | **自動有効**（`None`） | OFF（`--mtp` で有効） | 未指定時はチェックポイント内に内蔵 MTP 重み（`mtp.fc_hidden.*` / `mtp.fc.*`）が存在し、競合投機（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独）および非対応構成（`PP>1` / `loop-depth!=1` / `qwen35moe TP>1`）でない場合に自動有効化（モデル既定ドラフト数を使用）。オプトアウト: `--no-mtp` | `src/apps/server/shelf_server.py` |
+| `--max-seq-len` | **`auto`** | `512`（`auto` 指定可） | `auto` は `min(モデルネイティブ上限, 131072)` を目標とし（`PLaMo-3` は `2048`）、VRAM 逼迫時は利用可能 KV 容量に収まる範囲へ自動縮小（1024 トークン単位切り下げ）。明示 `--max-seq-len N` は常に最優先。解決値は `pong` の `capabilities.max_seq_len` を経由して `/v1/meta`・`/v1/models`・起動バナーへ反映 | `src/shelf/runtime/memory_plan.cpp`・`src/shelf/engine/compute_session.hip`・`src/apps/compute/hy4_compute.cpp`・`src/apps/server/shelf_server.py` |

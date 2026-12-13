@@ -61,6 +61,7 @@ struct MemoryPlanInputs {
 
     std::uint32_t explicit_pages = 0;
     std::uint64_t requested_context_tokens = 0;
+    bool allow_auto_shrink_context = false;
     std::uint32_t kv_vram_tokens = state::kv_vram_tokens_override();
     std::uint32_t kv_vram_sink_tokens = state::kDefaultVramSinkTokens;
     std::uint32_t max_concurrent_requests = 1;
@@ -128,6 +129,13 @@ struct MemoryBudgetDecision {
 // Bytes still free in the arena at the snapshot. Fails on an inconsistent snapshot where the
 // used count exceeds the capacity.
 Result<std::size_t> arena_free_bytes(std::size_t capacity, std::size_t used) noexcept;
+
+inline constexpr std::uint32_t kDefaultAutoMaxSeqLenCap = 131072u;
+
+std::uint32_t resolve_auto_max_seq_len(
+    std::uint32_t target_cap,
+    std::uint32_t usable_kv_tokens,
+    std::uint32_t page_tokens) noexcept;
 
 // Pure budget decision shared by Single, TP and PP. It uses PagedKVPool for the physical page
 // size and the page count, and applies only the policy differences listed on MemoryTopology.
