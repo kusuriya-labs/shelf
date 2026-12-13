@@ -12,23 +12,15 @@ inline constexpr uint32_t kMtpBatchOpMaxEntries = 64u;
 inline constexpr uint32_t kMtpMaxShardedRanks = 8u;
 inline constexpr uint32_t kMtpShardedArgmaxSlots = 2u;
 inline constexpr uint32_t kMtpShardedArgmaxMaxRows = 64u;
-inline constexpr uint32_t kMtpShardedEpochStride = 16u;
+static_assert(kMtpShardedArgmaxSlots == 2u);
 
 inline constexpr std::size_t mtp_sharded_argmax_pairs_bytes() noexcept {
     return static_cast<std::size_t>(kMtpShardedArgmaxSlots) *
-           kMtpMaxShardedRanks * kMtpShardedArgmaxMaxRows * sizeof(uint64_t);
-}
-
-inline constexpr std::size_t mtp_sharded_argmax_epochs_offset() noexcept {
-    return mtp_sharded_argmax_pairs_bytes();
-}
-
-inline constexpr std::size_t mtp_sharded_argmax_epochs_bytes() noexcept {
-    return kMtpMaxShardedRanks * kMtpShardedEpochStride * sizeof(uint32_t);
+           kMtpMaxShardedRanks * kMtpShardedArgmaxMaxRows * 2u * sizeof(uint64_t);
 }
 
 inline constexpr std::size_t mtp_sharded_argmax_aborted_offset() noexcept {
-    return mtp_sharded_argmax_epochs_offset() + mtp_sharded_argmax_epochs_bytes();
+    return mtp_sharded_argmax_pairs_bytes();
 }
 
 inline constexpr std::size_t mtp_sharded_argmax_buffer_bytes() noexcept {
@@ -85,7 +77,6 @@ struct MtpShardedArgmaxHandoffArgs {
     uint32_t num_ranks = 0u;
     uint32_t slot = 0u;
     uint64_t* shared_pairs = nullptr;
-    uint32_t* shared_epochs = nullptr;
     const uint32_t* aborted = nullptr;
     int32_t* step_tokens_out = nullptr;
     int32_t* proposals_out = nullptr;

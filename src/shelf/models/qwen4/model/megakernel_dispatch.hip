@@ -1715,7 +1715,8 @@ bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
         (ctx.tp_size <= 1u && !ctx.tp_active) ||
         (ctx.tp_size == 2u && !ctx.tp_active &&
          ctx.tp_fg_my_inbox != nullptr && ctx.tp_fg_peer_inbox != nullptr &&
-         ctx.tp_fg_my_flags != nullptr && ctx.tp_fg_peer_flags != nullptr);
+         ctx.tp_fg_my_flags != nullptr && ctx.tp_fg_peer_flags != nullptr &&
+         ctx.tp_fg4_aborted != nullptr);
     const bool common_ok =
         qwen4_35b_megakernel_enabled() &&
         ctx.num_requests >= 1u &&
@@ -1953,6 +1954,7 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     args.fg_peer_inbox = ctx.tp_fg_peer_inbox;
     args.fg_my_flags = ctx.tp_fg_my_flags;
     args.fg_peer_flags = ctx.tp_fg_peer_flags;
+    args.fg_aborted = ctx.tp_fg4_aborted;
 
     args.kv_dtype = static_cast<KVCacheDType>(ctx.model_state.kv_dtype);
     args.kv_bf16 = ctx.model_state.kv_bf16;

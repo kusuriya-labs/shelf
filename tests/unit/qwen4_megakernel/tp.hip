@@ -212,32 +212,10 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
             }
         };
         std::vector<uint32_t> h_my_flags(8u, 0u);
-        auto write_decode_slot = [&](size_t slot_idx, uint32_t seq_val, uint16_t raw_bf16) {
-            uint8_t* const sbase = h_my_inbox.data() + shelf::kernel::kQwen4_35bFgDecodeOffBytes +
-                                   slot_idx * shelf::kernel::kQwen4_35bFgDecodeSlotBytes;
-            uint16_t* const p16 = reinterpret_cast<uint16_t*>(sbase);
-            for (size_t i = 0u; i < kH; ++i) p16[i] = raw_bf16;
-            const uint32_t packed = static_cast<uint32_t>(raw_bf16) |
-                                    (static_cast<uint32_t>(raw_bf16) << 16u);
-            uint32_t hsum = 0u;
-            for (uint32_t tid_i = 0u; tid_i < 256u; ++tid_i) {
-                hsum += (packed ^ tid_i) * 0x9e3779b1u +
-                        packed * 0x85ebca77u +
-                        packed * 0xc2b2ae3du +
-                        packed * 0x27d4eb2fu;
-            }
-            h_my_flags[slot_idx * 2u + 0u] = seq_val;
-            h_my_flags[slot_idx * 2u + 1u] = hsum + seq_val * 0x9e3779b1u;
-        };
         const uint16_t peer_attn_bf = shelf::f32_to_bf16_rne(peer_attn_val);
         const uint16_t peer_moe_bf = shelf::f32_to_bf16_rne(peer_moe_val);
-        if (m_rows == 1u) {
-            write_decode_slot(1u, 1u, peer_attn_bf);
-            write_decode_slot(0u, 2u, peer_moe_bf);
-        } else {
-            write_ll_slot(1u, static_cast<size_t>(m_rows) * kH, peer_attn_bf);
-            write_ll_slot(0u, static_cast<size_t>(m_rows) * kH, peer_moe_bf);
-        }
+        write_ll_slot(1u, static_cast<size_t>(m_rows) * kH, peer_attn_bf);
+        write_ll_slot(0u, static_cast<size_t>(m_rows) * kH, peer_moe_bf);
         auto d_my_inbox = upload_tensor<uint8_t>(arena, {inbox_bytes}, h_my_inbox).release();
         auto d_peer_inbox = upload_tensor<uint8_t>(arena, {inbox_bytes}, std::vector<uint8_t>(inbox_bytes, 0u)).release();
         auto d_my_flags = upload_tensor<uint32_t>(arena, {8u}, h_my_flags).release();
@@ -305,20 +283,13 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
                         hipMemcpyDeviceToHost) == hipSuccess, "tp2_ep2_f32ar copy flags_after");
         check(h_flags_after[4] == 2u, "tp2_ep2_f32ar seq persisted");
         size_t uncleared_bytes = 0u;
-        for (size_t bi = 0u; bi < shelf::kernel::kQwen4_35bFgDecodeOffBytes; ++bi) {
+        for (size_t bi = 0u; bi < inbox_bytes; ++bi) {
             if (h_my_after[bi] != 0u) ++uncleared_bytes;
         }
         check(uncleared_bytes == 0u, "tp2_ep2_f32ar inbox cleared");
 
-        const uint16_t* const peer_slot1 = (m_rows == 1u)
-            ? reinterpret_cast<const uint16_t*>(
-                  h_peer_out.data() + shelf::kernel::kQwen4_35bFgDecodeOffBytes +
-                  shelf::kernel::kQwen4_35bFgDecodeSlotBytes)
-            : reinterpret_cast<const uint16_t*>(h_peer_out.data() + slot_bytes);
-        const uint16_t* const peer_slot0 = (m_rows == 1u)
-            ? reinterpret_cast<const uint16_t*>(
-                  h_peer_out.data() + shelf::kernel::kQwen4_35bFgDecodeOffBytes)
-            : reinterpret_cast<const uint16_t*>(h_peer_out.data());
+        const auto* peer_slot1 = reinterpret_cast<const uint16_t*>(h_peer_out.data() + slot_bytes);
+        const auto* peer_slot0 = reinterpret_cast<const uint16_t*>(h_peer_out.data());
         const uint16_t embed_bf = shelf::f32_to_bf16_rne(embed_val);
         const float embed_f = bf16_to_f32(embed_bf);
         const float p_attn_f = bf16_to_f32(peer_attn_bf);
@@ -328,12 +299,8 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
         double max_bf16_round_gap = 0.0;
         for (uint32_t m = 0u; m < m_rows; ++m) {
             for (uint32_t c = 0u; c < kH; ++c) {
-                const uint16_t own_attn_bits = (m_rows == 1u)
-                    ? peer_slot1[c]
-                    : static_cast<uint16_t>(~peer_slot1[static_cast<size_t>(m) * kH + c]);
-                const uint16_t own_moe_bits = (m_rows == 1u)
-                    ? peer_slot0[c]
-                    : static_cast<uint16_t>(~peer_slot0[static_cast<size_t>(m) * kH + c]);
+                const uint16_t own_attn_bits = static_cast<uint16_t>(~peer_slot1[static_cast<size_t>(m) * kH + c]);
+                const uint16_t own_moe_bits = static_cast<uint16_t>(~peer_slot0[static_cast<size_t>(m) * kH + c]);
                 const float own_attn = bf16_to_f32(own_attn_bits);
                 const float own_moe = bf16_to_f32(own_moe_bits);
                 uint16_t ref_bf = 0u;
@@ -369,6 +336,20 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
         check(f32_exact_mismatches == 0u, label);
         if (m_rows > 1u) {
             check(max_bf16_round_gap > 0.05, "tp2_ep2_f32ar adversarial cancellation gap");
+        }
+        if (!is_ep2 && m_rows <= 4u) {
+            auto control = upload_tensor<uint32_t>(arena, {2u}, {1u, 0u}).release();
+            args.fg_aborted = control.data<uint32_t>();
+            args.error_word = args.fg_aborted + 1;
+            const hipError_t aborted_launch = (m_rows == 1u)
+                ? shelf::kernel::launch_qwen4_35b_megakernel(args, stream)
+                : shelf::kernel::launch_qwen4_35b_verify_megakernel(args, stream);
+            check(aborted_launch == hipSuccess && hipStreamSynchronize(stream) == hipSuccess,
+                  "tp2 missing peer abort drains grid");
+            uint32_t error = 0u;
+            check(hipMemcpy(&error, args.error_word, sizeof(error), hipMemcpyDeviceToHost) == hipSuccess &&
+                  error == static_cast<uint32_t>(rt::ProgramStatus::INVALID_BINDING),
+                  "tp2 missing peer reports error");
         }
     };
 
@@ -585,7 +566,8 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
             (void)hipGetLastError();
             (void)hipSetDevice(0);
 
-            constexpr uint32_t kRounds = 6u;
+            constexpr uint32_t kRounds = 128u;
+            constexpr uint32_t first_seq = UINT32_MAX - 7u;
             const size_t inbox_bytes = shelf::kernel::kQwen4_35bFgInboxBytes;
             void* fg_inbox[2]{nullptr, nullptr};
             uint32_t* fg_flags[2]{nullptr, nullptr};
@@ -629,6 +611,8 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
                         check(hipSetDevice(r) == hipSuccess, "tp2_live_p2p setDevice");
                         check(hipMemset(fg_inbox[r], 0, inbox_bytes) == hipSuccess, "tp2_live_p2p zero inbox");
                         check(hipMemset(fg_flags[r], 0, 8u * sizeof(uint32_t)) == hipSuccess, "tp2_live_p2p zero flags");
+                        check(hipMemcpy(fg_flags[r] + 4u, &first_seq, sizeof(first_seq),
+                                        hipMemcpyHostToDevice) == hipSuccess, "tp2_live_p2p seed wrap");
                         auto arena_res = shelf::gpu::GpuArena::create(r, 1024ull * 1024ull * 1024ull);
                         check(arena_res.ok(), "tp2_live_p2p arena");
                         if (!arena_res.ok()) return;
@@ -797,17 +781,18 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
                     }
 
                     for (uint32_t round = 0u; round < kRounds; ++round) {
-                        for (int r = 0; r < 2; ++r) {
+                        for (int i = 0; i < 2; ++i) {
+                            const int r = i ^ static_cast<int>(round & 1u);
                             check(hipSetDevice(r) == hipSuccess, "tp2_live_p2p launch setDevice");
                             const hipError_t le = (m_rows == 1u)
                                 ? shelf::kernel::launch_qwen4_35b_megakernel(envs[r].args, streams[r])
                                 : shelf::kernel::launch_qwen4_35b_verify_megakernel(envs[r].args, streams[r]);
                             check(le == hipSuccess, "tp2_live_p2p launch");
                         }
-                        for (int r = 0; r < 2; ++r) {
-                            check(hipSetDevice(r) == hipSuccess, "tp2_live_p2p sync setDevice");
-                            check(hipStreamSynchronize(streams[r]) == hipSuccess, "tp2_live_p2p sync");
-                        }
+                    }
+                    for (int r = 0; r < 2; ++r) {
+                        check(hipSetDevice(r) == hipSuccess, "tp2_live_p2p sync setDevice");
+                        check(hipStreamSynchronize(streams[r]) == hipSuccess, "tp2_live_p2p sync");
                     }
 
                     std::vector<uint16_t> wide0(static_cast<size_t>(m_rows) * kW);
@@ -823,8 +808,8 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
                         std::vector<uint32_t> hf(8u, 0u);
                         check(hipMemcpy(hf.data(), fg_flags[r], 8u * sizeof(uint32_t),
                                         hipMemcpyDeviceToHost) == hipSuccess, "tp2_live_p2p copy flags");
-                        check(hf[4] == kRounds * 2u, "tp2_live_p2p seq rounds");
-                        std::vector<uint8_t> hi(shelf::kernel::kQwen4_35bFgDecodeOffBytes, 0u);
+                        check(hf[4] == first_seq + kRounds * 2u, "tp2_live_p2p seq rounds");
+                        std::vector<uint8_t> hi(inbox_bytes, 0u);
                         check(hipMemcpy(hi.data(), fg_inbox[r], hi.size(),
                                         hipMemcpyDeviceToHost) == hipSuccess, "tp2_live_p2p copy inbox");
                         for (uint8_t b : hi) {

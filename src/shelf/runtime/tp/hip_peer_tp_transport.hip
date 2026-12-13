@@ -7,6 +7,7 @@
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/fused/tp_combine.h>
+#include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 
 #include "tp_transport_internal.h"
 
@@ -2321,10 +2322,7 @@ Status HipPeerTpTransport::ensure_fg_p2p_buffers() {
         fg_flags_[0] != nullptr && fg_flags_[1] != nullptr) {
         return Status::make_ok();
     }
-    constexpr std::size_t kFgSlotWords16 = 64ull * 256ull;
-    constexpr std::size_t kFgInboxBytes =
-        2ull * (kFgSlotWords16 * 16ull + kFgSlotWords16 * sizeof(std::uint32_t)) +
-        2ull * (256ull * 16ull);
+    constexpr std::size_t kFgInboxBytes = kernel::kQwen4_35bFgInboxBytes;
     constexpr std::size_t kFgFlagsBytes = 64ull * sizeof(std::uint32_t);
     for (std::size_t r = 0u; r < 2u; ++r) {
         auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
@@ -2373,6 +2371,9 @@ TpFineGrainedP2PView HipPeerTpTransport::fine_grained_p2p_view(int rank) const n
             view.peer_inbox = fg_inbox_[peer];
             view.my_flags = fg_flags_[me];
             view.peer_flags = fg_flags_[peer];
+            if (me < graph_sync_dev_.size() && graph_sync_dev_[me] != nullptr) {
+                view.fg4_aborted = graph_sync_dev_[me] + kGraphAbortOffset;
+            }
             any = true;
         }
         if (fg4_oneshot_ready()) {
@@ -3212,7 +3213,7 @@ Status HipPeerTpTransport::verify() {
     const char* continuous = std::getenv("SHELF_TP_CONTINUOUS_GRAPH");
     need_sync = need_sync || continuous == nullptr || continuous[0] != '0';
 #endif
-    if (need_sync) {
+    if (need_sync || (fg_flags_[0] && fg_flags_[1])) {
         st = ensure_graph_sync_buffers();
         if (!st.ok()) return st;
     }

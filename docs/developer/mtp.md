@@ -48,10 +48,10 @@ barrier に接続する。実行計画には attention 出力と expert 出力�
 `SHELF_MTP_COARSE_HEAD` 既定有効かつ厳密 logits 不要時に、各 rank がローカル語彙シャードに対して
 3-bit の粗い語彙表をアリーナに構築する。62,080 語・隠れ次元 2,560 ではコードとスケールが合計 62,080,000 バイト、アリーナの追加予約はこれに 1,024 バイトを加えた量となる。
 精査ブロック数は全体の設定値を分割数で割って切り上げ、ローカルブロック数を上限とする。既定の 32 ブロックを 4 分割すると各 rank 8 ブロックとなり、全体で 4,096 語を 6-bit で再評価する。語彙全体の FP32 logits を集約する必要はない。各 rank のローカル argmax 候補と厳密 6-bit ロジットは、
-システムスコープ・アトミックを用いた 64-bit パック `(float_bits, global_id)` 比較カーネル
+システムスコープの 64 ビットアトミック操作で値と ID をそれぞれ世代番号と組にする比較カーネル
 `launch_mtp_sharded_argmax_handoff`（`mtp_batch_ops.hip`、同率時は最小 ID 優先。64 行まで対応）で GPU 完結のまま集約し、
 次段トークン入力と rank 0 のホストマップ済みピン留め提案バッファへ直接書き込む。
-各段は連番の世代を全 rank に渡す。候補を交互の 2 領域に書いてからシステムスコープの release で世代を公開し、他 rank の世代を acquire で確認する。先行 rank が同じ領域を再利用するには、全 rank が次の世代へ到達している必要がある。
+各段は連番の世代を全 rank に渡す。交互に使う 2 領域の各行で、値と ID の両方の世代が一致するまで待つ。世代は `(slot >> 1) + 1` とし、連番が周回しても初期値のゼロは使わない。使わない行も毎回更新し、全 64 行で相手の到着を確認する。先行 rank が同じ領域を再利用するには、全 rank が次の世代へ到達している必要がある。
 また、target の verify / decode / prefill でも top-2 統計不要時は `sampled_ids_only` を有効にして
 `tp_argmax_reduce` で GPU 上に留める。
 
@@ -235,7 +235,7 @@ MTP 層は target とは独立した KV pool を持つ。
   physical page を release も truncate もせず `position` だけを戻す。ring を使わない
   ときは必要な page 数を残して余剰 page を release する。
 - sequence の release は block table の alias を dedupe し、ring page を 1 回ずつ返す。
-- `mtp_split` では rank ごとに local KV head 数の MTP pool と sequence を持つ（`tp_rank_model.cpp` の `load_mtp_layers` 有効時、`TP > 1` および `EP > 1` のいずれでも既定で有効）。
+- `mtp_split` では rank ごとに local KV head 数の MTP pool と sequence を持つ（`tp_rank_model.cpp` の `load_mtp_layers` 有効時、Qwen4-35B の `TP=2, EP=1` で各ヘッド数が 2 で割り切れる場合と、`TP=1` で EP が有効な場合に既定で有効）。
   leader の `MtpDrafter` は peer の executor と sequence を保持し、既定の非同期マルチランク経路
   （`SHELF_MTP_MULTI_RANK_ASYNC=1`、既定有効。`0` で従来の同期フォールバックへ切替可能）では、
   常駐ワーカーが各 rank のストリームへ最大 4 段を連続投入する。K=2・3 では最終段で各ストリームの完了を待ち、全段の実行状態を検査する。

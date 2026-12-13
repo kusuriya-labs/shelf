@@ -421,13 +421,6 @@ __device__ __forceinline__ void tp_ar_link_wake(const Qwen4_35bMegakernelArgs& a
     }
 }
 
-__device__ __forceinline__ uint32_t tp_u4_hash(uint4 v, uint32_t tid) {
-    return (v.x ^ tid) * 0x9e3779b1u +
-           v.y * 0x85ebca77u +
-           v.z * 0xc2b2ae3du +
-           v.w * 0x27d4eb2fu;
-}
-
 __device__ __forceinline__ void tp_wait_stores() {
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
     asm volatile("s_wait_storecnt 0" ::: "memory");
@@ -462,23 +455,38 @@ __device__ __forceinline__ void tp_ll_send(uint4* peer_w, uint32_t* peer_m, uint
     const uint32_t e2 = ~v.z;
     const uint32_t e3 = ~v.w;
     const uint32_t z = tp_zero_lanes(e0, e1, e2, e3);
-    tp_st128_sys(peer_w + k, make_uint4(e0, e1, e2, e3));
-    if (z != 0u) {
+    if (z == 0u) {
+        tp_st128_sys(peer_w + k, make_uint4(e0, e1, e2, e3));
+    } else {
+        auto* dst = reinterpret_cast<uint32_t*>(peer_w + k);
+        if (e0) tp_st32_sys(dst, e0);
+        if (e1) tp_st32_sys(dst + 1, e1);
+        if (e2) tp_st32_sys(dst + 2, e2);
+        if (e3) tp_st32_sys(dst + 3, e3);
         tp_st32_sys(peer_m + k, 0x80000000u | z);
     }
 }
 
-__device__ __forceinline__ uint4 tp_ll_recv(uint4* my_w, uint32_t* my_m, uint32_t k) {
+__device__ __forceinline__ uint4 tp_ll_recv(
+    const Qwen4_35bMegakernelArgs& args, uint4* my_w, uint32_t* my_m, uint32_t k) {
     uint4 w = make_uint4(0u, 0u, 0u, 0u);
     bool used_mask = false;
-    for (;;) {
+    for (uint32_t spins = 1u;; ++spins) {
         w = tp_ld128_sys(my_w + k);
         const uint32_t zl = tp_zero_lanes(w.x, w.y, w.z, w.w);
         if (zl == 0u) break;
         const uint32_t m = tp_ld32_sys(my_m + k);
-        if ((m & 0x80000000u) != 0u && (zl & ~m) == 0u) {
+        if (m == (0x80000000u | zl)) {
             used_mask = true;
             break;
+        }
+        if ((spins & 255u) == 0u && args.fg_aborted && tp_ld32_sys(args.fg_aborted)) {
+            if (args.error_word) {
+                atomicCAS(args.error_word,
+                          static_cast<uint32_t>(::shelf::runtime::ProgramStatus::COMPLETE),
+                          static_cast<uint32_t>(::shelf::runtime::ProgramStatus::INVALID_BINDING));
+            }
+            return make_uint4(0u, 0u, 0u, 0u);
         }
     }
     tp_st128_sys(my_w + k, make_uint4(0u, 0u, 0u, 0u));
@@ -525,7 +533,7 @@ __device__ __forceinline__ void tp_allreduce_bf16_rows(
         uint4* const buf4 = reinterpret_cast<uint4*>(buf);
         const uint4 own = buf4[idx];
         tp_ll_send(peer_w, peer_m, idx, own);
-        const uint4 peer = tp_ll_recv(my_w, my_m, idx);
+        const uint4 peer = tp_ll_recv(args, my_w, my_m, idx);
         buf4[idx] = bf16x8_add_u4(own, peer);
         tp_wait_stores();
     }
@@ -559,7 +567,7 @@ __device__ __forceinline__ void tp_allreduce_bf16_rows_f32(
         const uint4* const src4 = reinterpret_cast<const uint4*>(buf);
         const uint4 own = src4[idx];
         tp_ll_send(peer_w, peer_m, idx, own);
-        const uint4 peer = tp_ll_recv(my_w, my_m, idx);
+        const uint4 peer = tp_ll_recv(args, my_w, my_m, idx);
         tp_allreduce_store_f32(reinterpret_cast<float4*>(out_f32), idx, own, peer);
         tp_wait_stores();
     }
@@ -1285,61 +1293,16 @@ __device__ __forceinline__ void tp_cta0_o_proj_split_to_lds(
 template <typename SmemT>
 __device__ __forceinline__ void tp_cta0_exchange_to_lds(
     const Qwen4_35bMegakernelArgs& args,
-    uint32_t seq,
     uint32_t slot_ar,
     uint4 local_u4,
     SmemT& s,
     uint32_t tid) {
-    const size_t slot_off = kQwen4_35bFgDecodeOffBytes +
-                            static_cast<size_t>(slot_ar) * kQwen4_35bFgDecodeSlotBytes;
-    uint4* const peer_w = reinterpret_cast<uint4*>(static_cast<uint8_t*>(args.fg_peer_inbox) + slot_off);
-    const uint4* const my_w = reinterpret_cast<const uint4*>(static_cast<uint8_t*>(args.fg_my_inbox) + slot_off);
-    uint64_t* const peer_f64 = reinterpret_cast<uint64_t*>(args.fg_peer_flags);
-    const uint64_t* const my_f64 = reinterpret_cast<const uint64_t*>(args.fg_my_flags);
-    uint32_t* const red_u32 = reinterpret_cast<uint32_t*>(s.red);
-    tp_st128_sys(peer_w + tid, local_u4);
-    uint32_t h = tp_u4_hash(local_u4, tid);
-#pragma unroll
-    for (uint32_t off = 16u; off > 0u; off >>= 1u) h += __shfl_xor(h, off, 32);
-    const uint32_t wave = tid >> 5u;
-    const uint32_t lane = tid & 31u;
-    if (lane == 0u) red_u32[wave] = h;
+    uint4 *peer_w, *my_w;
+    uint32_t *peer_m, *my_m;
+    tp_fg_slot_ptrs(args, slot_ar, peer_w, peer_m, my_w, my_m);
+    tp_ll_send(peer_w, peer_m, tid, local_u4);
+    const uint4 peer_u4 = tp_ll_recv(args, my_w, my_m, tid);
     tp_wait_stores();
-    lds_barrier();
-    if (tid == 0u) {
-        uint32_t sum = 0u;
-#pragma unroll
-        for (uint32_t w = 0u; w < 8u; ++w) sum += red_u32[w];
-        const uint32_t chk = sum + seq * 0x9e3779b1u;
-        tp_st64_sys(peer_f64 + slot_ar,
-                    static_cast<uint64_t>(seq) | (static_cast<uint64_t>(chk) << 32u));
-        uint64_t fv = 0ull;
-        for (;;) {
-            fv = tp_ld64_sys(my_f64 + slot_ar);
-            if (static_cast<uint32_t>(fv) == seq) break;
-        }
-        red_u32[8u] = static_cast<uint32_t>(fv >> 32u);
-    }
-    lds_barrier();
-    const uint32_t want_chk = red_u32[8u];
-    uint4 peer_u4;
-    for (;;) {
-        peer_u4 = tp_ld128_sys(my_w + tid);
-        uint32_t rh = tp_u4_hash(peer_u4, tid);
-#pragma unroll
-        for (uint32_t off = 16u; off > 0u; off >>= 1u) rh += __shfl_xor(rh, off, 32);
-        if (lane == 0u) red_u32[wave] = rh;
-        lds_barrier();
-        if (tid == 0u) {
-            uint32_t rsum = 0u;
-#pragma unroll
-            for (uint32_t w = 0u; w < 8u; ++w) rsum += red_u32[w];
-            red_u32[9u] = (rsum + seq * 0x9e3779b1u == want_chk) ? 1u : 0u;
-        }
-        lds_barrier();
-        if (red_u32[9u] != 0u) break;
-        lds_barrier();
-    }
     reinterpret_cast<uint4*>(s.u.sel.hist)[tid] = bf16x8_add_u4(local_u4, peer_u4);
     lds_barrier();
 }

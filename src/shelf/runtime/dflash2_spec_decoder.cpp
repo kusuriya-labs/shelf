@@ -1675,7 +1675,8 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
         }
     }
 
-    bool chunk_geometry = !decoder.gdn_ranks.empty();
+    const bool tp2_chain = decoder.gdn_ranks.size() == 2u && !decoder.config.tree;
+    bool chunk_geometry = decoder.gdn_ranks.size() == 1u || tp2_chain;
     for (const DFlash2GdnRankState& g : decoder.gdn_ranks) {
         if (g.pool == nullptr || g.compact_delta == nullptr || g.compact_k == nullptr ||
             g.compact_a == nullptr || g.commit_request == nullptr) {
@@ -1684,8 +1685,12 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
         }
         const auto view = g.pool->device_view();
         const uint32_t kh = g.gdn_key_heads != 0u ? g.gdn_key_heads : decoder.gdn_key_heads;
-        if (view.head_k != 128u || view.head_v != 128u || view.num_v_heads == 0u ||
-            kh == 0u || (view.num_v_heads % kh) != 0u) {
+        const bool supported = tp2_chain
+            ? (g.executor && g.executor->config.tp &&
+               g.executor->config.tp->local_gdn_key_heads == 8u && kh == 8u &&
+               view.num_v_heads == 16u)
+            : (kh == 16u && (view.num_v_heads == 32u || view.num_v_heads == 48u));
+        if (view.head_k != 128u || view.head_v != 128u || !supported) {
             chunk_geometry = false;
             break;
         }

@@ -168,10 +168,7 @@ inline constexpr size_t kQwen4_35bFgSlotMaskBytes =
     static_cast<size_t>(kQwen4_35bFgSlotWords16) * sizeof(uint32_t);
 inline constexpr size_t kQwen4_35bFgSlotBytes =
     kQwen4_35bFgSlotPayloadBytes + kQwen4_35bFgSlotMaskBytes;
-inline constexpr size_t kQwen4_35bFgDecodeOffBytes = 2u * kQwen4_35bFgSlotBytes;
-inline constexpr size_t kQwen4_35bFgDecodeSlotBytes = 256u * 16u;
-inline constexpr size_t kQwen4_35bFgInboxBytes =
-    kQwen4_35bFgDecodeOffBytes + 2u * kQwen4_35bFgDecodeSlotBytes;
+inline constexpr size_t kQwen4_35bFgInboxBytes = 2u * kQwen4_35bFgSlotBytes;
 
 struct alignas(64) Qwen4_35bVerifyCtrl {
     float qsa_rope_cos[kQwen4_35bVerifyMaxM][32];
@@ -460,6 +457,7 @@ struct Qwen4_35bMegakernelArgs {
     void* fg_peer_inbox = nullptr;
     uint32_t* fg_my_flags = nullptr;
     uint32_t* fg_peer_flags = nullptr;
+    uint32_t* fg_aborted = nullptr;
 };
 
 bool qwen4_35b_megakernel_supported();

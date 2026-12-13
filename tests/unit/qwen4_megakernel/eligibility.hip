@@ -228,6 +228,9 @@ void test_eligibility_contract() {
         tpctx.tp_fg_peer_inbox = dummy_inbox;
         tpctx.tp_fg_my_flags = dummy_flags;
         tpctx.tp_fg_peer_flags = dummy_flags;
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(tpctx),
+              "tp_size=2 without abort word rejected");
+        tpctx.tp_fg4_aborted = dummy_flags;
         check(shelf::qwen4::qwen4_35b_megakernel_eligible(tpctx),
               "tp_size=2 with fg p2p buffers accepted for B=1");
 

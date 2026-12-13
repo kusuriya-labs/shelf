@@ -1843,6 +1843,12 @@ void qwen4_35b_verify_megakernel_kernel(
             }
         }
         if (!all_valid) {
+            if constexpr (kTpSize > 1u) {
+                if (blockIdx.x == 0u && tid == 0u && args.fg_aborted) {
+                    tp_st32_sys(args.fg_aborted, 1u);
+                    tp_wait_stores();
+                }
+            }
             if (blockIdx.x == 0u && tid == 0u && args.error_word != nullptr) {
                 atomicCAS(args.error_word,
                           static_cast<uint32_t>(::shelf::runtime::ProgramStatus::COMPLETE),
@@ -2195,7 +2201,7 @@ void qwen4_35b_verify_megakernel_kernel(
                                         reinterpret_cast<const uint4*>(s.red)[p_tid];
                                     const uint32_t word_idx = tile * 16u + p_tid;
                                     tp_ll_send(peer_w, peer_m, word_idx, local_u4);
-                                    const uint4 peer_u4 = tp_ll_recv(my_w, my_m, word_idx);
+                                    const uint4 peer_u4 = tp_ll_recv(args, my_w, my_m, word_idx);
                                     tp_allreduce_store_f32(
                                         reinterpret_cast<float4*>(ar_f32_10),
                                         word_idx, local_u4, peer_u4);
@@ -2708,7 +2714,7 @@ void qwen4_35b_verify_megakernel_kernel(
                             uint32_t* my_m = nullptr;
                             tp_fg_slot_ptrs(args, slot_ar, peer_w, peer_m, my_w, my_m);
                             tp_ll_send(peer_w, peer_m, word_idx, local_u4);
-                            const uint4 peer_u4 = tp_ll_recv(my_w, my_m, word_idx);
+                            const uint4 peer_u4 = tp_ll_recv(args, my_w, my_m, word_idx);
                             tp_allreduce_store_f32(
                                 reinterpret_cast<float4*>(ar_f32_16), word_idx, local_u4, peer_u4);
                             tp_wait_stores();

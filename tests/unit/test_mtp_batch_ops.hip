@@ -313,7 +313,7 @@ void test_sharded_argmax_handoff(uint32_t ranks) {
     RankData* data = nullptr;
     constexpr unsigned flags = hipHostMallocMapped | hipHostMallocCoherent | hipHostMallocPortable;
     if (hipHostMalloc(&shared, mtp_sharded_argmax_buffer_bytes(), flags) != hipSuccess) {
-        check(false, "allocate shared argmax epochs");
+        check(false, "allocate tagged argmax pairs");
         return;
     }
     if (hipHostMalloc(&data, ranks * sizeof(RankData), flags) != hipSuccess) {
@@ -322,8 +322,6 @@ void test_sharded_argmax_handoff(uint32_t ranks) {
         return;
     }
     std::memset(shared, 0, mtp_sharded_argmax_buffer_bytes());
-    auto* epochs = reinterpret_cast<uint32_t*>(
-        static_cast<uint8_t*>(shared) + mtp_sharded_argmax_epochs_offset());
     auto* aborted = reinterpret_cast<uint32_t*>(
         static_cast<uint8_t*>(shared) + mtp_sharded_argmax_aborted_offset());
     hipStream_t streams[4]{};
@@ -332,7 +330,6 @@ void test_sharded_argmax_handoff(uint32_t ranks) {
     uint32_t offsets[4]{};
     bool ready = true;
     for (uint32_t r = 0u; r < ranks; ++r) {
-        epochs[r * kMtpShardedEpochStride] = first_slot;
         void* device_shared = nullptr;
         void* device_data = nullptr;
         ready = hipSetDevice(r) == hipSuccess &&
@@ -350,7 +347,6 @@ void test_sharded_argmax_handoff(uint32_t ranks) {
         offsets[r] = r * (r + 3u) / 2u;
         arg.local_offset = offsets[r];
         arg.shared_pairs = reinterpret_cast<uint64_t*>(base);
-        arg.shared_epochs = reinterpret_cast<uint32_t*>(base + mtp_sharded_argmax_epochs_offset());
         arg.aborted = reinterpret_cast<uint32_t*>(base + mtp_sharded_argmax_aborted_offset());
         for (uint32_t n = 0u; n < rounds; ++n) {
             for (uint32_t row = 0u; row <= n; ++row) {
@@ -408,9 +404,11 @@ void test_sharded_argmax_handoff(uint32_t ranks) {
         if (ranks > 1u) {
             arg.rank = 0u;
             ++arg.slot;
+            data[0].output[rounds - 1u][0] = -1;
             __atomic_store_n(aborted, 1u, __ATOMIC_RELEASE);
             check(launch_mtp_sharded_argmax_handoff(arg, streams[0]).ok() &&
                   hipStreamSynchronize(streams[0]) == hipSuccess, "abort missing peer");
+            check(data[0].output[rounds - 1u][0] == -1, "aborted peer cannot publish a token");
         }
     }
     for (uint32_t r = 0u; r < ranks; ++r) {

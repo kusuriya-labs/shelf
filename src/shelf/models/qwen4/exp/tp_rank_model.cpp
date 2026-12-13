@@ -346,7 +346,8 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4exp_tp_rank_mo
     load_options.load_mtp = config.load_mtp_layers;
     load_options.mtp_split =
         config.mtp_split ||
-        ((config.tp_size > 1u || (config.ep_enabled && config.tp_size == 1u)) &&
+        (((config.tp_size == 2u && !config.ep_enabled && cfg.hidden_size == 2048u &&
+           heads_divide(2u)) || (config.ep_enabled && config.tp_size == 1u)) &&
          config.load_mtp_layers);
     load_options.ep_size = config.ep_size;
     load_options.ep_rank = config.ep_rank;

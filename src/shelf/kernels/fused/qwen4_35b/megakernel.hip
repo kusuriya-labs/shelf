@@ -48,6 +48,12 @@ void qwen4_35b_decode_megakernel_kernel(
         const bool tok_valid =
             has_table && tok >= 0 && static_cast<uint32_t>(tok) < ew.rows;
         if (!tok_valid) {
+            if constexpr (kTpSize > 1u) {
+                if (blockIdx.x == 0u && tid == 0u && args.fg_aborted) {
+                    tp_st32_sys(args.fg_aborted, 1u);
+                    tp_wait_stores();
+                }
+            }
             if (blockIdx.x == 0u && tid == 0u && args.error_word != nullptr) {
                 atomicCAS(args.error_word,
                           static_cast<uint32_t>(::shelf::runtime::ProgramStatus::COMPLETE),
@@ -304,7 +310,7 @@ void qwen4_35b_decode_megakernel_kernel(
                             } else {
                                 local_u4 = reinterpret_cast<const uint4*>(sublayer)[tid];
                             }
-                            tp_cta0_exchange_to_lds(args, seq, slot_ar, local_u4, s, tid);
+                            tp_cta0_exchange_to_lds(args, slot_ar, local_u4, s, tid);
                             tp_cta0_apply_hc_rmsnorm(
                                 args, h_cur_off, h_nxt_off, ld.p_mlp_hc_norm,
                                 false, true, s, tid);
@@ -789,7 +795,7 @@ void qwen4_35b_decode_megakernel_kernel(
                             const uint4 local_u4 = make_uint4(
                                 pack2(acc[0], acc[1]), pack2(acc[2], acc[3]),
                                 pack2(acc[4], acc[5]), pack2(acc[6], acc[7]));
-                            tp_cta0_exchange_to_lds(args, seq, slot_ar, local_u4, s, tid);
+                            tp_cta0_exchange_to_lds(args, slot_ar, local_u4, s, tid);
                             const uint32_t next_pn = next_is_final
                                 ? args.p_mixer_norm
                                 : args.layers[li + 1u].p_attn_hc_norm;

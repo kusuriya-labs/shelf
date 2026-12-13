@@ -400,6 +400,7 @@ struct MultiRankDraftGuard {
             if (!scope.ok() || hipStreamSynchronize(streams[r]) != hipSuccess) drained = false;
             executors[r]->active_submission_id = 0u;
         }
+        if (!drained && sync != nullptr) sync->num_ranks = 0u;
         if (drained && sync != nullptr && sync->host_buffer != nullptr) {
             std::memset(sync->host_buffer, 0, ::shelf::kernel::mtp_sharded_argmax_buffer_bytes());
             sync->next_slot = 0u;
@@ -3550,8 +3551,6 @@ Status run_multi_rank_async_draft_pipeline(const MultiRankAsyncDraftPlan& plan) 
                 sa.num_ranks = plan.num_ranks;
                 sa.slot = argmax_slot;
                 sa.shared_pairs = reinterpret_cast<uint64_t*>(sync_base);
-                sa.shared_epochs = reinterpret_cast<uint32_t*>(
-                    sync_base + ::shelf::kernel::mtp_sharded_argmax_epochs_offset());
                 sa.aborted = reinterpret_cast<const uint32_t*>(
                     sync_base + ::shelf::kernel::mtp_sharded_argmax_aborted_offset());
                 sa.step_tokens_out = !is_last ? rv.step_tokens_dev : nullptr;

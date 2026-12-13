@@ -126,11 +126,15 @@ __global__ void shelf_mtp_depth_handoff_kernel(MtpDepthHandoffArgs args) {
 __launch_bounds__(64)
 __global__ void shelf_mtp_sharded_argmax_handoff_kernel(
     MtpShardedArgmaxHandoffArgs args) {
-    __shared__ uint32_t aborted_seen;
     const uint32_t tid = threadIdx.x;
     const uint32_t slot = args.slot % kMtpShardedArgmaxSlots;
-    const uint32_t slot_pair_base =
-        slot * kMtpMaxShardedRanks * kMtpShardedArgmaxMaxRows;
+    const uint64_t generation = static_cast<uint64_t>((args.slot >> 1u) + 1u) << 32u;
+    auto pair_at = [&](uint32_t rank) {
+        return args.shared_pairs +
+            ((slot * kMtpMaxShardedRanks + rank) * kMtpShardedArgmaxMaxRows + tid) * 2u;
+    };
+    uint32_t bits = 0u;
+    uint32_t id_bits = 0u;
     if (tid < args.count) {
         const int32_t local_id = args.local_sampled[tid];
         const uint32_t uid =
@@ -139,98 +143,28 @@ __global__ void shelf_mtp_sharded_argmax_handoff_kernel(
                 : 0u;
         const float val =
             args.local_logits[static_cast<uint64_t>(tid) * args.logits_row_stride + uid];
-        const int32_t global_id = static_cast<int32_t>(args.local_offset + uid);
-        const uint64_t packed =
-            static_cast<uint64_t>(__float_as_uint(val)) |
-            (static_cast<uint64_t>(static_cast<uint32_t>(global_id)) << 32u);
-#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
-        __hip_atomic_store(
-            args.shared_pairs + slot_pair_base + args.rank * kMtpShardedArgmaxMaxRows + tid,
-            packed, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        asm volatile("s_wait_storecnt 0" ::: "memory");
-#else
-        __hip_atomic_store(
-            args.shared_pairs + slot_pair_base + args.rank * kMtpShardedArgmaxMaxRows + tid,
-            packed, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-#endif
+        bits = __float_as_uint(val);
+        id_bits = args.local_offset + uid;
     }
-    __syncthreads();
-    if (tid == 0u) {
-        aborted_seen = 0u;
-        if (args.num_ranks > 1u) {
-#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
-            asm volatile("s_wait_storecnt 0" ::: "memory");
-            uint32_t* slot_epochs = args.shared_epochs;
-            const uint32_t self_idx = args.rank * kMtpShardedEpochStride;
-            const uint32_t epoch = args.slot + 1u;
-            __hip_atomic_store(slot_epochs + self_idx, epoch, __ATOMIC_RELAXED,
-                               __HIP_MEMORY_SCOPE_SYSTEM);
-            asm volatile("s_wait_storecnt 0" ::: "memory");
-            uint32_t rem = ((1u << args.num_ranks) - 1u) & ~(1u << args.rank);
-            while (rem != 0u) {
-                const uint32_t p = static_cast<uint32_t>(__ffs(static_cast<int>(rem)) - 1);
-                const uint32_t seen = __hip_atomic_load(
-                    slot_epochs + p * kMtpShardedEpochStride, __ATOMIC_RELAXED,
-                    __HIP_MEMORY_SCOPE_SYSTEM);
-                if (seen - epoch < 0x80000000u) {
-                    rem &= ~(1u << p);
-                } else {
-                    if (args.aborted != nullptr &&
-                        __hip_atomic_load(args.aborted, __ATOMIC_RELAXED,
-                                          __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
-                        aborted_seen = 1u;
-                        break;
-                    }
-                    __builtin_amdgcn_s_sleep(2);
-                }
-            }
-#else
-            __threadfence_system();
-            uint32_t* slot_epochs =
-                args.shared_epochs;
-            const uint32_t self_idx = args.rank * kMtpShardedEpochStride;
-            const uint32_t epoch = args.slot + 1u;
-            __hip_atomic_store(slot_epochs + self_idx, epoch, __ATOMIC_RELEASE,
-                               __HIP_MEMORY_SCOPE_SYSTEM);
-            uint32_t rem = ((1u << args.num_ranks) - 1u) & ~(1u << args.rank);
-            while (rem != 0u) {
-                const uint32_t p = static_cast<uint32_t>(__ffs(static_cast<int>(rem)) - 1);
-                const uint32_t seen = __hip_atomic_load(
-                    slot_epochs + p * kMtpShardedEpochStride, __ATOMIC_ACQUIRE,
-                    __HIP_MEMORY_SCOPE_SYSTEM);
-                if (seen - epoch < 0x80000000u) {
-                    rem &= ~(1u << p);
-                } else {
-                    if (args.aborted != nullptr &&
-                        __hip_atomic_load(args.aborted, __ATOMIC_ACQUIRE,
-                                          __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
-                        aborted_seen = 1u;
-                        break;
-                    }
-                    __builtin_amdgcn_s_sleep(2);
-                }
-            }
-            __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-#endif
+    auto* self = pair_at(args.rank);
+    __hip_atomic_store(self, generation | bits, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(self + 1, generation | id_bits, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    float best_val = 0.0f;
+    int32_t best_id = 0;
+    for (uint32_t r = 0u; r < args.num_ranks; ++r) {
+        auto* pair = pair_at(r);
+        uint64_t value, token;
+        for (;;) {
+            value = __hip_atomic_load(pair, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            token = __hip_atomic_load(pair + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            if (((value ^ generation) | (token ^ generation)) >> 32u == 0u) break;
+            if (args.aborted && __hip_atomic_load(
+                    args.aborted, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)) return;
+            __builtin_amdgcn_s_sleep(2);
         }
-    }
-    __syncthreads();
-    if (aborted_seen != 0u) return;
-    if (tid < args.count) {
-        float best_val = 0.0f;
-        int32_t best_id = 0;
-        for (uint32_t r = 0u; r < args.num_ranks; ++r) {
-#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
-            const uint64_t p = __hip_atomic_load(
-                args.shared_pairs + slot_pair_base + r * kMtpShardedArgmaxMaxRows + tid,
-                __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-#else
-            const uint64_t p = __hip_atomic_load(
-                args.shared_pairs + slot_pair_base + r * kMtpShardedArgmaxMaxRows + tid,
-                __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-#endif
-            const float v = __uint_as_float(static_cast<uint32_t>(p & 0xFFFFFFFFull));
-            const int32_t id = static_cast<int32_t>(static_cast<uint32_t>(p >> 32u));
+        if (tid < args.count) {
+            const float v = __uint_as_float(static_cast<uint32_t>(value));
+            const int32_t id = static_cast<int32_t>(static_cast<uint32_t>(token));
             if (r == 0u) {
                 best_val = v;
                 best_id = id;
@@ -244,6 +178,8 @@ __global__ void shelf_mtp_sharded_argmax_handoff_kernel(
                 }
             }
         }
+    }
+    if (tid < args.count) {
         if (args.step_tokens_out != nullptr) args.step_tokens_out[tid] = best_id;
         if (args.proposals_out != nullptr) args.proposals_out[tid] = best_id;
     }
@@ -338,8 +274,7 @@ Status launch_mtp_sharded_argmax_handoff(
         args.local_vocab == 0u ||
         static_cast<uint64_t>(args.local_offset) + args.local_vocab > uint64_t{INT32_MAX} + 1u ||
         args.logits_row_stride < args.local_vocab ||
-        args.shared_pairs == nullptr ||
-        (args.num_ranks > 1u && args.shared_epochs == nullptr)) {
+        args.shared_pairs == nullptr) {
         return Status::invalid_argument(
             "launch_mtp_sharded_argmax_handoff: missing arguments",
             __FILE__, __LINE__);
@@ -347,7 +282,7 @@ Status launch_mtp_sharded_argmax_handoff(
     hipLaunchKernelGGL(
         shelf_mtp_sharded_argmax_handoff_kernel,
         dim3(1u),
-        dim3(args.count <= 32u ? 32u : 64u),
+        dim3(kMtpShardedArgmaxMaxRows),
         0u,
         stream,
         args);
