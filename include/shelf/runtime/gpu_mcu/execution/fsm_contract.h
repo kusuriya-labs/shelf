@@ -36,6 +36,8 @@ enum : uint32_t {
     kMcuNodeForceBarrier = 1u << 4,
     kMcuNodeDynamicMoE = 1u << 5,
     kMcuNodeSyncChain = 1u << 6,
+    kMcuNodeWaitChain = 1u << 7,
+    kMcuNodeChainSignal = 1u << 8,
 };
 
 enum : uint32_t {

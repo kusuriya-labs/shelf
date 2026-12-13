@@ -25,6 +25,16 @@ __device__ __forceinline__ void mcu_publish_done(GpuMcuFsmState* state,
                                                 uint64_t epoch,
                                                 uint32_t code) {
     if (state->external_done_signal == nullptr) return;
+    if (state->external_signal_agent_scope != 0u) {
+        if (state->external_result_code != nullptr) {
+            __scoped_atomic_store_n(state->external_result_code, code,
+                                    __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+        }
+        __scoped_atomic_store_n(
+            state->external_done_signal, static_cast<uint32_t>(epoch),
+            __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+        return;
+    }
     if (state->external_result_code != nullptr) {
         __scoped_atomic_store_n(state->external_result_code, code,
                                 __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);

@@ -41,6 +41,7 @@ struct GpuMcuFsmRunContext {
     uint64_t wrap_total = 0;
     uint64_t chain_issued_blocks = 0;
     uint64_t sync_wait_ticks_total = 0;
+    uint64_t cached_read = 0;
     uint32_t chain_prev_was_chained = 0;
     uint32_t write_base_valid = 0;
     uint32_t region_seq = 0;
@@ -119,9 +120,12 @@ struct alignas(64) GpuMcuFsmState {
     uint64_t max_ahead = 0;
     uint64_t wrap_count = 0;
     uint32_t external_epoch_seen = 0;
+    uint32_t external_signal_agent_scope = 0;
     uint32_t* external_start_signal = nullptr;
     uint32_t* external_done_signal = nullptr;
     uint32_t* external_result_code = nullptr;
+    uint32_t* external_active_rows = nullptr;
+    GpuMcuFsmRunContext* device_run_ctx = nullptr;
 
     uint64_t batch_input = 0;
 
@@ -177,6 +181,9 @@ struct GpuMcuFsmConfig {
     uint32_t* start_signal = nullptr;
     uint32_t* done_signal = nullptr;
     uint32_t* result_code = nullptr;
+    uint32_t* external_active_rows = nullptr;
+    GpuMcuFsmRunContext* device_run_ctx = nullptr;
+    uint32_t external_signal_agent_scope = 0;
     uint64_t log_base = 0;
 };
 

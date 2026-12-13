@@ -307,6 +307,9 @@ Status GpuMcuFsm::configure(const GpuMcuFsmConfig& config) {
     s->external_start_signal = config.start_signal;
     s->external_done_signal = config.done_signal;
     s->external_result_code = config.result_code;
+    s->external_active_rows = config.external_active_rows;
+    s->device_run_ctx = config.device_run_ctx;
+    s->external_signal_agent_scope = config.external_signal_agent_scope;
     s->log_base = config.log_base;
     s->log_head = 0u;
     s->log_enabled = config.log_base != 0ull ? 1u : 0u;

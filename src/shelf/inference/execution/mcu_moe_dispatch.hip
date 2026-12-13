@@ -111,11 +111,8 @@ __global__ void gpu_mcu_moe_bridge_kernel(
     mcu::McuPtrArg* ptr_args,
     mcu::McuMoEDynamicRule* rules,
     mcu::McuRuntimeNodeBinding* bindings,
-    mcu::GpuMcuFsmState* fsm_state,
     uint32_t* epoch_counter,
-    uint32_t* start_signal,
-    const uint32_t* done_signal,
-    const uint32_t* result_code,
+    uint32_t* signals,
     uint32_t* error_word,
     uint64_t router_arg_ptr,
     uint64_t gateup_arg_ptr,
@@ -147,17 +144,16 @@ __global__ void gpu_mcu_moe_bridge_kernel(
     bindings[2].workgroup_count_y = 1u;
     bindings[2].workgroup_count_z = 1u;
 
-    __scoped_atomic_store_n(&fsm_state->active_rows, rows, __ATOMIC_RELEASE,
-                            __MEMORY_SCOPE_SYSTEM);
-    __threadfence_system();
+    signals[3] = rows;
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
 
     const uint32_t epoch = atomicAdd(epoch_counter, 1u) + 1u;
-    __scoped_atomic_store_n(start_signal, epoch, __ATOMIC_RELEASE,
-                            __MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_store_n(signals + 0, epoch, __ATOMIC_RELEASE,
+                            __MEMORY_SCOPE_DEVICE);
 
     uint64_t spins = 0u;
-    while (__scoped_atomic_load_n(done_signal, __ATOMIC_ACQUIRE,
-                                  __MEMORY_SCOPE_SYSTEM) < epoch) {
+    while (__scoped_atomic_load_n(signals + 1, __ATOMIC_ACQUIRE,
+                                  __MEMORY_SCOPE_DEVICE) < epoch) {
         __builtin_amdgcn_s_sleep(1);
         if (++spins >= kMcuMoeBridgeSpinLimit) {
             if (error_word != nullptr) {
@@ -168,9 +164,9 @@ __global__ void gpu_mcu_moe_bridge_kernel(
             return;
         }
     }
-    if (result_code != nullptr &&
-        __scoped_atomic_load_n(result_code, __ATOMIC_ACQUIRE,
-                               __MEMORY_SCOPE_SYSTEM) != 0u) {
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    if (__scoped_atomic_load_n(signals + 2, __ATOMIC_ACQUIRE,
+                               __MEMORY_SCOPE_DEVICE) != 0u) {
         if (error_word != nullptr) {
             atomicCAS(error_word,
                       static_cast<uint32_t>(::shelf::runtime::ProgramStatus::COMPLETE),
@@ -189,7 +185,6 @@ struct McuMoeDeviceRuntime {
     mcu::GpuMcuAqlCodeObject co_router512;
     mcu::GpuMcuAqlCodeObject co_gateup;
     mcu::GpuMcuAqlCodeObject co_down;
-    mcu::GpuMcuAqlCodeObject co_marker;
     mcu::GpuMcuFsm fsm;
 
     void* vram_kernarg = nullptr;
@@ -205,8 +200,8 @@ struct McuMoeDeviceRuntime {
     mcu::McuMoEDynamicRule* rules = nullptr;
     mcu::McuPtrArg* ptr_args = nullptr;
     McuMoeSlotPayload* slot_pool = nullptr;
+    mcu::GpuMcuFsmRunContext* device_run_ctx = nullptr;
 
-    void* signals_host = nullptr;
     uint32_t* signals_dev = nullptr;
     uint32_t* epoch_counter_dev = nullptr;
 
@@ -234,7 +229,6 @@ struct McuMoeDeviceRuntime {
 
         const mcu::GpuMcuWorkerImage img_router = mcu::gpu_mcu_moe_router_image();
         const mcu::GpuMcuWorkerImage img_exl3 = mcu::gpu_mcu_exl3_grouped_image();
-        const mcu::GpuMcuWorkerImage img_probe = mcu::gpu_mcu_worker_image();
 
         auto r0 = mcu::GpuMcuAqlCodeObject::load_memory(
             queue, img_router.data, img_router.bytes, mcu::kGpuMcuMoeDecodePlan256Symbol);
@@ -244,9 +238,7 @@ struct McuMoeDeviceRuntime {
             queue, img_exl3.data, img_exl3.bytes, mcu::kGpuMcuExl3GateUpSwigluR8Nt1Symbol);
         auto r3 = mcu::GpuMcuAqlCodeObject::load_memory(
             queue, img_exl3.data, img_exl3.bytes, mcu::kGpuMcuExl3DownR8Nt1Symbol);
-        auto r4 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_probe.data, img_probe.bytes, mcu::kGpuMcuChainedWorkerSymbol);
-        if (!r0.ok() || !r1.ok() || !r2.ok() || !r3.ok() || !r4.ok()) {
+        if (!r0.ok() || !r1.ok() || !r2.ok() || !r3.ok()) {
             (void)shutdown();
             return Status::invalid_state("failed to load MoE GPU-MCU HSACO kernels",
                                          __FILE__, __LINE__);
@@ -255,10 +247,9 @@ struct McuMoeDeviceRuntime {
         co_router512 = r1.release();
         co_gateup = r2.release();
         co_down = r3.release();
-        co_marker = r4.release();
 
-        constexpr uint32_t kNodeCount = 6u;
-        constexpr uint32_t kVariantCount = 5u;
+        constexpr uint32_t kNodeCount = 5u;
+        constexpr uint32_t kVariantCount = 4u;
         constexpr uint32_t kKernargSlots = 16u;
         constexpr std::size_t kSlotStride = 512u;
 
@@ -275,32 +266,21 @@ struct McuMoeDeviceRuntime {
             hipMalloc(reinterpret_cast<void**>(&rules), sizeof(mcu::McuMoEDynamicRule)) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&ptr_args), 4u * sizeof(mcu::McuPtrArg)) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&slot_pool), kMcuMoeMaxSlots * sizeof(McuMoeSlotPayload)) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&device_run_ctx), sizeof(mcu::GpuMcuFsmRunContext)) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&signals_dev), 4u * sizeof(uint32_t)) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&epoch_counter_dev), sizeof(uint32_t)) != hipSuccess) {
             (void)shutdown();
             return Status::hip_error("hipMalloc(mcu moe runtime)", "allocation failed",
                                      __FILE__, __LINE__);
         }
 
-        if (hipHostMalloc(&signals_host, 4u * sizeof(uint32_t),
-                          hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess) {
-            (void)shutdown();
-            return Status::hip_error("hipHostMalloc(mcu moe signals)", "allocation failed",
-                                     __FILE__, __LINE__);
-        }
-        void* sig_dev_void = nullptr;
-        if (hipHostGetDevicePointer(&sig_dev_void, signals_host, 0) != hipSuccess) {
-            (void)shutdown();
-            return Status::hip_error("hipHostGetDevicePointer(mcu moe signals)",
-                                     "mapping failed", __FILE__, __LINE__);
-        }
-        signals_dev = static_cast<uint32_t*>(sig_dev_void);
-        std::memset(signals_host, 0, 4u * sizeof(uint32_t));
-
         (void)hipMemsetAsync(vram_kernarg, 0, kSlotStride * kKernargSlots, copy_stream);
         (void)hipMemsetAsync(output_dummy, 0, 16u * sizeof(uint32_t), copy_stream);
         (void)hipMemsetAsync(timestamps_dummy, 0, 32u * sizeof(uint64_t), copy_stream);
         (void)hipMemsetAsync(chain_counter, 0, sizeof(uint64_t), copy_stream);
         (void)hipMemsetAsync(completions, 0, 4u * sizeof(mcu::GpuMcuDeviceCompletion), copy_stream);
+        (void)hipMemsetAsync(device_run_ctx, 0, sizeof(mcu::GpuMcuFsmRunContext), copy_stream);
+        (void)hipMemsetAsync(signals_dev, 0, 4u * sizeof(uint32_t), copy_stream);
         (void)hipMemsetAsync(epoch_counter_dev, 0, sizeof(uint32_t), copy_stream);
         (void)hipMemsetAsync(ptr_args, 0, 4u * sizeof(mcu::McuPtrArg), copy_stream);
 
@@ -318,22 +298,15 @@ struct McuMoeDeviceRuntime {
 
         h_plan[2].variant_id = 3u;
         h_plan[2].completion_slot = 0u;
-        h_plan[2].flags = mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable | mcu::kMcuNodeDynamicMoE;
+        h_plan[2].flags = mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable |
+                          mcu::kMcuNodeDynamicMoE | mcu::kMcuNodeChainSignal;
         h_plan[2].next = 3u;
 
-        h_plan[3].variant_id = 4u;
         h_plan[3].completion_slot = 0u;
-        h_plan[3].value = 1u;
-        h_plan[3].element_count = 1u;
-        h_plan[3].input_slot = mcu::kMcuNoInput;
-        h_plan[3].flags = mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable;
+        h_plan[3].flags = mcu::kMcuNodeWaitChain;
         h_plan[3].next = 4u;
 
-        h_plan[4].completion_slot = 0u;
-        h_plan[4].flags = mcu::kMcuNodeWait;
-        h_plan[4].next = 5u;
-
-        h_plan[5].flags = mcu::kMcuNodeEnd;
+        h_plan[4].flags = mcu::kMcuNodeEnd;
 
         std::array<mcu::McuKernelVariantDesc, kVariantCount> h_vars{
             mcu::make_kernel_variant(0u, co_router256.metadata(), 0u, 256u, 1u,
@@ -346,7 +319,6 @@ struct McuMoeDeviceRuntime {
             mcu::make_kernel_variant(3u, co_down.metadata(), 0u, 256u, 16u,
                                      mcu::kMcuAgentAqlPolicy,
                                      mcu::AqlHiddenArgsPolicy::IfFits, 1u, 1u),
-            mcu::make_probe_variant(4u, co_marker.metadata(), 64u, 1u),
         };
         std::array<mcu::GpuMcuRetainedPacket, kVariantCount> h_ret{};
         for (uint32_t i = 0; i < kVariantCount; ++i) h_ret[i] = h_vars[i].packet;
@@ -361,9 +333,6 @@ struct McuMoeDeviceRuntime {
         h_srcs[2] = mcu::McuKernargSourceDesc{
             reinterpret_cast<uint64_t>(ptr_args + 2), sizeof(mcu::McuPtrArg),
             mcu::kMcuKernargSourcePrepared};
-        h_srcs[3] = mcu::McuKernargSourceDesc{
-            0ull, static_cast<uint32_t>(sizeof(mcu::GpuMcuFsmWorkerArgs)),
-            mcu::kMcuKernargSourceSupervisorProbe};
 
         std::array<mcu::McuRuntimeNodeBinding, kNodeCount> h_bind{};
         for (uint32_t i = 0; i < kNodeCount; ++i) h_bind[i].enabled = 1u;
@@ -376,7 +345,6 @@ struct McuMoeDeviceRuntime {
         h_bind[2].workgroup_count_x = 16u;
         h_bind[2].workgroup_count_y = 1u;
         h_bind[2].workgroup_count_z = 1u;
-        h_bind[3].variant_id = 4u;
 
         mcu::McuMoEDynamicRule h_rule{};
         h_rule.group_capacity = 128u;
@@ -433,7 +401,7 @@ struct McuMoeDeviceRuntime {
         cfg.lds_budget_bytes = 4096u;
         cfg.barrier = 1u;
         cfg.prepared_enabled = 1u;
-        cfg.idle_sleep = 8u;
+        cfg.idle_sleep = 1u;
         cfg.chain_enabled = 1u;
         cfg.chain_counter = chain_counter;
         cfg.chain_max_rows = env_u32_or("SHELF_MCU_CHAIN_MAX_ROWS", mcu::kMcuChainDefaultMaxRows);
@@ -444,6 +412,9 @@ struct McuMoeDeviceRuntime {
         cfg.start_signal = signals_dev + 0;
         cfg.done_signal = signals_dev + 1;
         cfg.result_code = signals_dev + 2;
+        cfg.external_active_rows = signals_dev + 3;
+        cfg.device_run_ctx = device_run_ctx;
+        cfg.external_signal_agent_scope = 1u;
 
         if (const Status st = fsm.configure(cfg); !st.ok()) {
             (void)shutdown();
@@ -518,13 +489,9 @@ struct McuMoeDeviceRuntime {
         free_dev(rules);
         free_dev(ptr_args);
         free_dev(slot_pool);
+        free_dev(device_run_ctx);
+        free_dev(signals_dev);
         free_dev(epoch_counter_dev);
-        if (signals_host != nullptr) {
-            (void)hipFreeHost(signals_host);
-            signals_host = nullptr;
-            signals_dev = nullptr;
-        }
-        note(co_marker.shutdown());
         note(co_down.shutdown());
         note(co_gateup.shutdown());
         note(co_router512.shutdown());
@@ -810,11 +777,8 @@ Result<OptimizedLaunchResult> try_launch_moe_mcu_dynamic(
         rt->ptr_args,
         rt->rules,
         rt->bindings,
-        rt->fsm.device_state(),
         rt->epoch_counter_dev,
-        rt->signals_dev + 0,
-        rt->signals_dev + 1,
-        rt->signals_dev + 2,
+        rt->signals_dev,
         ctx.error_word,
         router_ptr,
         gateup_ptr,

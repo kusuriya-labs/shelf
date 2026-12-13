@@ -1,35 +1,41 @@
 __device__ __forceinline__ void mcu_control_loop(GpuMcuFsmState* state,
                                                  GpuMcuRetainedPacket* lds) {
-    state->run_ctx = GpuMcuFsmRunContext{};
+    GpuMcuFsmRunContext& ctx =
+        state->device_run_ctx != nullptr ? *state->device_run_ctx : state->run_ctx;
+    ctx = GpuMcuFsmRunContext{};
+    const bool fast_agent = state->external_signal_agent_scope != 0u;
+    const uint32_t idle_sleep = state->idle_sleep;
     __scoped_atomic_store_n(&state->started, 1u, __ATOMIC_RELEASE,
                             __MEMORY_SCOPE_SYSTEM);
     for (;;) {
-        if (__scoped_atomic_load_n(&state->stop_requested, __ATOMIC_ACQUIRE,
-                                   __MEMORY_SCOPE_SYSTEM) != 0u) {
-            break;
+        if (!fast_agent || (ctx.iterations & 0xffu) == 0u) {
+            if (__scoped_atomic_load_n(&state->stop_requested, __ATOMIC_ACQUIRE,
+                                       __MEMORY_SCOPE_SYSTEM) != 0u) {
+                break;
+            }
         }
-        ++state->run_ctx.iterations;
-        if ((state->run_ctx.iterations & 0x3ffu) == 0u) {
-            ++state->run_ctx.heartbeat;
-            mcu_publish_counter(&state->heartbeat, state->run_ctx.heartbeat);
-            mcu_publish_counter(&state->iterations, state->run_ctx.iterations);
+        ++ctx.iterations;
+        if (!fast_agent && (ctx.iterations & 0x3ffu) == 0u) {
+            ++ctx.heartbeat;
+            mcu_publish_counter(&state->heartbeat, ctx.heartbeat);
+            mcu_publish_counter(&state->iterations, ctx.iterations);
         }
         if (mcu_run_once(state, lds)) continue;
-        const uint32_t idle_sleep = state->idle_sleep;
         if (idle_sleep >= 64u) {
             __builtin_amdgcn_s_sleep(64);
         } else if (idle_sleep >= 32u) {
             __builtin_amdgcn_s_sleep(32);
+        } else if (idle_sleep <= 1u) {
+            __builtin_amdgcn_s_sleep(1);
         } else {
             __builtin_amdgcn_s_sleep(8);
         }
     }
-    mcu_publish_counter(&state->dispatches_committed,
-                        state->run_ctx.dispatches_committed);
-    mcu_publish_counter(&state->completions_observed,
-                        state->run_ctx.completions_observed);
-    mcu_publish_counter(&state->plans_started, state->run_ctx.plans_started);
-    __scoped_atomic_store_n(&state->supervisor, state->run_ctx.supervisor,
+    mcu_publish_counter(&state->dispatches_committed, ctx.dispatches_committed);
+    mcu_publish_counter(&state->completions_observed, ctx.completions_observed);
+    mcu_publish_counter(&state->sync_wait_ticks, ctx.sync_wait_ticks_total);
+    mcu_publish_counter(&state->plans_started, ctx.plans_started);
+    __scoped_atomic_store_n(&state->supervisor, ctx.supervisor,
                             __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     __scoped_atomic_store_n(&state->started, 0u, __ATOMIC_RELEASE,
                             __MEMORY_SCOPE_SYSTEM);
