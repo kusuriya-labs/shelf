@@ -242,7 +242,10 @@ Result<MemoryBudgetDecision> plan_memory_budget(const MemoryPlanInputs& inputs,
             __FILE__, __LINE__);
     }
 
-    if (inputs.explicit_pages != 0u) {
+    if (inputs.allow_auto_shrink_context && inputs.explicit_pages != 0u) {
+        decision.explicit_pages = true;
+        decision.physical_pages = std::min(inputs.explicit_pages, pages_fit);
+    } else if (inputs.explicit_pages != 0u) {
         // Only the tensor-parallel launch path validated a requested page count against the
         // budget. Single and pipeline-parallel kept the caller's count as-is, so a count the
         // budget cannot hold is left to the pool allocation to reject.
@@ -257,6 +260,9 @@ Result<MemoryBudgetDecision> plan_memory_budget(const MemoryPlanInputs& inputs,
     }
     decision.usable_pages =
         decision.physical_pages > 0u ? decision.physical_pages - 1u : 0u;
+    if (decision.usable_pages > UINT32_MAX / inputs.page_tokens) {
+        return Status::overflow("KV token capacity", __FILE__, __LINE__);
+    }
     decision.usable_tokens = decision.usable_pages * inputs.page_tokens;
     return decision;
 }

@@ -110,7 +110,7 @@ class ReplicaRouter:
                 prefix_cache_checkpoints_auto=getattr(first_caps, "prefix_cache_checkpoints_auto", None),
                 prefix_cache_policy=getattr(first_caps, "prefix_cache_policy", None),
                 prefix_cache_host_bytes=sum(host_bytes) if None not in host_bytes else None,
-                max_seq_len=min(max_seq_lens) if max_seq_lens and None not in max_seq_lens else None,
+                max_seq_len=min((n for n in max_seq_lens if n is not None), default=None),
             )
         except BaseException:
             await self.shutdown(timeout=5.0)

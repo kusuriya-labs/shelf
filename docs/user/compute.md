@@ -3,6 +3,8 @@
 単一request推論アプリ。greedy / temperature / top-k / top-p / min-p / presence_penalty デコード。BF16 modelと量子化model
 （`shelf_quantization.json` による自動検出）の両方に対応。
 
+通常の単発実行と `--serve-stdio` は、指定を省略すると BF16 KV、MTP 無効、コンテキスト長 512 で動作する。`--kv-cache-dtype auto` は対応する Qwen で `rotg4:k4v4`（`--kv-tier-dir` 併用時は `rotg4:k4v4:s0`）、その他で `bf16` を選ぶ。`--max-seq-len auto` はモデルの上限と 131,072 の小さい方を目標とし、KV 容量が足りない場合に縮小する。単発生成では入力と生成指定の合計が確定した上限を超えるとエラーになる。数値を明示した場合は縮小しない。標準入出力で接続するクライアントは `pong.capabilities.max_seq_len` で確定値を取得できる。
+
 PLaMo 3 Translate（**実験的対応**）0.8B / 2B / 8B の BF16 checkpoint は単一 GPU の `shelf-compute` で利用できる。
 2B の EXL3-INT8（mul24）checkpoint も `--model-dir` に指定できる。
 embedding と norm は非量子化、lm_head は BF16 または mul24 を受け付ける。
@@ -231,7 +233,7 @@ chunk 1024 / 2048 / 4096 で 3662 / 3807 / 3631 tok/s）、上限を上げる理
 
 | `--max-num-batched-tokens` | rank の executor 実測 | 結果 |
 | --- | --- | --- |
-| 8192（`--max-seq-len` に跟随していた旧動作） | 1.84 GiB | KV 上限 207,695 tokens で起動失敗 |
+| 8192（`--max-seq-len` に連動していた旧動作） | 1.84 GiB | KV 上限 207,695 tokens で起動失敗 |
 | 2048（既定） | 0.61 GiB | `SHELF_SERVE_READY` |
 
 

@@ -364,7 +364,8 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             if (std::strcmp(value, "auto") == 0) {
                 opt.max_seq_len_auto = true;
                 max_seq_len = 0;
-            } else if (!parse_uint(value, max_seq_len) || max_seq_len == 0) {
+            } else if (!parse_nonnegative_integer(value, max_seq_len) || max_seq_len == 0 ||
+                       max_seq_len >= UINT32_MAX - 1u) {
                 fprintf(stderr, "bad --max-seq-len\n");
                 return kComputeParseError;
             } else {
@@ -387,7 +388,8 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 arena_gib = gib;
             }
         } else if (std::strcmp(argv[i], "--page-tokens") == 0 && i + 1 < argc) {
-            if (!parse_uint(argv[++i], page_tokens) || page_tokens == 0) { fprintf(stderr, "bad --page-tokens\n"); return kComputeParseError; }
+            if (!parse_nonnegative_integer(argv[++i], page_tokens) || page_tokens == 0 ||
+                page_tokens > UINT32_MAX) { fprintf(stderr, "bad --page-tokens\n"); return kComputeParseError; }
         } else if (std::strcmp(argv[i], "--max-concurrent-requests") == 0 && i + 1 < argc) {
             if (!parse_uint(argv[++i], max_concurrent_requests) || max_concurrent_requests == 0) {
                 fprintf(stderr, "bad --max-concurrent-requests\n"); return kComputeParseError;

@@ -132,10 +132,13 @@ class DummyTokenizer:
 async def run_async_tests(checker: Checker) -> None:
     r0 = FakeReplicaClient(0, max_inflight=4)
     r1 = FakeReplicaClient(1, max_inflight=4)
+    r0.capabilities = ComputeCapabilities(prefix_cache=True, max_seq_len=131072)
+    r1.capabilities = ComputeCapabilities(prefix_cache=True, max_seq_len=69632)
     router = ReplicaRouter([r0, r1], devices=["0,1", "2,3"], prefix_block_tokens=16)
     await router.start()
     checker.check("router-started", router.is_alive() and r0.started and r1.started)
     checker.check("router-prefix-cap", router.capabilities.prefix_cache is True)
+    checker.check("router-context-minimum", router.capabilities.max_seq_len == 69632)
 
     shared_prefix = list(range(1, 65))
     done1 = await router.generate(shared_prefix + [901, 902], max_new_tokens=4)

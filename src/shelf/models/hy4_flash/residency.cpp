@@ -249,6 +249,8 @@ Status Residency::reserve() {
                 throw std::runtime_error("配置表の group が EP 数を超えています");
             ++used[r];
         }
+    if (kv_pool_tokens > std::numeric_limits<size_t>::max() - (kv_page_tokens - 1))
+        return Status::overflow("Hy4 KV pool tokens", __FILE__, __LINE__);
     kv_page_stride = pages_for_tokens(tokens);
     constexpr size_t dsa_layers = 12;
     const size_t per_page_bytes = dsa_layers * (align(kv_page_tokens * 294) + align(kv_page_groups * 256));
@@ -284,6 +286,8 @@ Status Residency::reserve() {
         }
     }
     const size_t required_pages = kv_pool_tokens ? pages_for_tokens(kv_pool_tokens) : kv_page_stride;
+    if (required_pages > size_t(INT64_MAX) / per_page_bytes)
+        return Status::overflow("Hy4 KV pool bytes", __FILE__, __LINE__);
     if (dfly_head_screen && !model.dfly_single_gpu) {
         for (int r = 0; r < ranks; ++r) {
             const size_t kv_bytes = (tp_size > 1 || r == 0) ? required_pages * per_page_bytes : 0;
@@ -303,9 +307,10 @@ Status Residency::reserve() {
             min_attention_budget = std::min(min_attention_budget, budget);
     }
     if (kv_pool_tokens > 0) {
-        kv_pages_total = std::max<size_t>(1, pages_for_tokens(kv_pool_tokens));
-        if (min_attention_budget < int64_t(kv_pages_total * per_page_bytes))
+        kv_pages_total = pages_for_tokens(kv_pool_tokens);
+        if (kv_pages_total > size_t(min_attention_budget) / per_page_bytes)
             return Status::unsupported("要求された配置と予約長は GPU の空き容量に収まりません", __FILE__, __LINE__);
+        if (auto_shrink_tokens) tokens = std::min(tokens, kv_pages_total * kv_page_tokens);
     } else {
         const size_t max_useful = size_t(max_slots) * kv_page_stride;
         const size_t fit_with_graph =

@@ -58,7 +58,9 @@ hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8 --revision ple-ngram4 \
     --port 8123
 ```
 
-1Mi コンテキストや 2 GPU（EP=2）など明示指定したい場合（無損失 AR 実行へ戻す場合は `--no-mtp --kv-cache-dtype bf16` を指定）:
+従来の BF16 KV・投機なし・32K の構成に戻すには `--no-mtp --kv-cache-dtype bf16 --max-seq-len 32768` を指定する。コンテキスト長を明示すると、VRAM が不足しても自動縮小しない。
+
+次の例では、1 GPU と 2 GPU（EP=2）で 1Mi トークンを指定する。
 ```bash
 # R9700 × 1・1Mi コンテキスト
 ./build/shelf-server \

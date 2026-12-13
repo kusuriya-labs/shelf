@@ -283,8 +283,11 @@ Status PipelineParallelCoordinator::initialize(const PipelineParallelConfig& con
     std::uint32_t kv_pages = 0;
     bool stage0_tiered = false;
     HostKVMemoryBudget host_budget;
-    stages_.reserve(config.stages.size());
-    for (std::size_t i = 0; i < config.stages.size(); ++i) {
+    const bool fit_stages = config.allow_auto_shrink_context &&
+        (config.kv_cache_dtype != kernel::KVCacheDType::ROTG4 || config.kv_vram_tokens == 0u);
+    stages_.resize(config.stages.size());
+    for (std::size_t step = 0; step < config.stages.size(); ++step) {
+        const std::size_t i = fit_stages ? config.stages.size() - 1u - step : step;
         auto arena = config.memory->arena_for(config.devices[i]);
         if (!arena.ok()) return arena.status();
         auto stream = config.memory->stream_for(config.devices[i]);
@@ -313,13 +316,14 @@ Status PipelineParallelCoordinator::initialize(const PipelineParallelConfig& con
         stage_config.kv_vram_tokens = config.kv_vram_tokens;
         stage_config.kv_vram_sink_tokens = config.kv_vram_sink_tokens;
         stage_config.kv_l2_cache = config.kv_l2_cache;
-        stage_config.kv_pool_pages = (i == 0 || stage0_tiered) ? 0u : kv_pages;
+        stage_config.kv_pool_pages = stage0_tiered ? 0u : kv_pages;
         if (!stage_config.tp.devices.empty()) {
             stage_config.tp.allow_auto_shrink_context = config.allow_auto_shrink_context;
             stage_config.tp.kv_vram_tokens = config.kv_vram_tokens;
             stage_config.tp.kv_vram_sink_tokens = config.kv_vram_sink_tokens;
             stage_config.tp.kv_l2_cache = config.kv_l2_cache;
-            if (i != 0 && !stage0_tiered && stage_config.tp.kv_pool_pages == 0u) {
+            if (!stage0_tiered && (stage_config.tp.kv_pool_pages == 0u ||
+                (fit_stages && kv_pages && kv_pages < stage_config.tp.kv_pool_pages))) {
                 stage_config.tp.kv_pool_pages = kv_pages;
             }
         }
@@ -328,20 +332,24 @@ Status PipelineParallelCoordinator::initialize(const PipelineParallelConfig& con
         stage_config.build_stage_model = config.build_stage_model;
         auto stage_result = PipelineStageRuntime::create(stage_config);
         if (!stage_result.ok()) return stage_result.status();
-        stages_.push_back(stage_result.release());
+        stages_[i] = stage_result.release();
+        if (fit_stages) {
+            kv_pages = stages_[i]->kv_pool_pages();
+            continue;
+        }
         if (i == 0) {
-            kv_pages = stages_.back()->kv_pool_pages();
-            stage0_tiered = stages_.back()->kv_pool().is_tiered();
+            kv_pages = stages_[i]->kv_pool_pages();
+            stage0_tiered = stages_[i]->kv_pool().is_tiered();
         } else {
-            if (stages_.back()->kv_pool_pages() < kv_pages)
+            if (stages_[i]->kv_pool_pages() < kv_pages)
                 return Status::insufficient_memory("pipeline stage KV pool is too small", __FILE__, __LINE__);
             const std::uint32_t vram_check_pages =
-                stage0_tiered ? stages_.back()->kv_pool().vram_num_pages() : kv_pages;
+                stage0_tiered ? stages_[i]->kv_pool().vram_num_pages() : kv_pages;
             Status fits = check_inherited_pages(
-                stages_.back()->kv_budget_bytes(), vram_check_pages, config.page_tokens,
-                stages_.back()->kv_geometry().num_attention_layers,
-                stages_.back()->kv_geometry().kv_heads,
-                stages_.back()->kv_geometry().head_dim, config.kv_cache_dtype,
+                stages_[i]->kv_budget_bytes(), vram_check_pages, config.page_tokens,
+                stages_[i]->kv_geometry().num_attention_layers,
+                stages_[i]->kv_geometry().kv_heads,
+                stages_[i]->kv_geometry().head_dim, config.kv_cache_dtype,
                 config.rotg4_kv_format);
             if (!fits.ok()) return fits;
         }

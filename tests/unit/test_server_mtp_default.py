@@ -16,6 +16,15 @@ server = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(server)
 
 
+_MTP_COMMON = ["mtp.pre_fc_norm_embedding.weight", "mtp.pre_fc_norm_hidden.weight",
+               *(f"mtp.layers.0.self_attn.{p}_proj.weight" for p in ("q", "k", "v", "o"))]
+_Q4_MTP = ["mtp.fc_hidden.trellis", "mtp.fc_embedding.trellis", *_MTP_COMMON]
+_Q35_MTP = ["mtp.fc.weight", "mtp.norm.weight", *_MTP_COMMON,
+             *(f"mtp.layers.0.{name}.weight" for name in (
+                 "input_layernorm", "post_attention_layernorm", "mlp.gate_proj", "mlp.up_proj",
+                 "mlp.down_proj", "self_attn.q_norm", "self_attn.k_norm"))]
+
+
 def _write_safetensors_header(file_path: Path, keys: list[str]) -> None:
     header = {k: {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2]} for k in keys}
     raw = json.dumps(header).encode("utf-8")
@@ -31,6 +40,7 @@ class ServerMtpDefaultTest(unittest.TestCase):
 
     def _write_index(self, model_dir: Path, keys: list[str]) -> None:
         wm = {k: "model-00001.safetensors" for k in keys}
+        _write_safetensors_header(model_dir / "model-00001.safetensors", keys)
         (model_dir / "model.safetensors.index.json").write_text(
             json.dumps({"weight_map": wm}), encoding="utf-8"
         )
@@ -116,12 +126,13 @@ class ServerMtpDefaultTest(unittest.TestCase):
                     "text_config": {
                         "model_type": "qwen4_moe_text",
                         "head_dim": 256,
+                        "ple_layer_ids": [1], "hc_count": 2,
                         "max_position_embeddings": 1048576,
                         "mtp_num_hidden_layers": 1,
                     },
                 },
             )
-            self._write_index(q4, ["mtp.fc_hidden.mul1", "mtp.fc_embedding.mul1"])
+            self._write_index(q4, _Q4_MTP)
 
             opts = server.parse_args(["--model-dir", str(q4)])
             opts.compute = "shelf-compute"
@@ -201,7 +212,7 @@ class ServerMtpDefaultTest(unittest.TestCase):
                     },
                 },
             )
-            _write_safetensors_header(q35_single_shard / "model.safetensors", ["mtp.fc.weight"])
+            _write_safetensors_header(q35_single_shard / "model.safetensors", _Q35_MTP)
             opts_single = server.parse_args(["--model-dir", str(q35_single_shard)])
             opts_single.compute = "shelf-compute"
             argv_single = server.build_compute_argv(opts_single)
@@ -219,7 +230,7 @@ class ServerMtpDefaultTest(unittest.TestCase):
                     },
                 },
             )
-            self._write_index(q35_moe_tp2, ["mtp.fc.weight"])
+            self._write_index(q35_moe_tp2, _Q35_MTP)
             opts_tp2 = server.parse_args([
                 "--model-dir", str(q35_moe_tp2), "--tp", "2", "--device", "0,1",
             ])
@@ -236,6 +247,64 @@ class ServerMtpDefaultTest(unittest.TestCase):
                 server.build_compute_argv(opts_hd)[server.build_compute_argv(opts_hd).index("--kv-cache-dtype") + 1],
                 "bf16",
             )
+
+    def test_mtp_shards_manifest_and_stale_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {"model_type": "qwen3_5_qsa", "text_config": {
+                "ple_layer_ids": [1], "hc_count": 2, "head_dim": 256, "mtp_num_hidden_layers": 1}}
+            root = self._write_cfg(Path(tmp), "model", cfg)
+            index = root / "model.safetensors.index.json"
+            weights = {k: f"model-{i % 2}.safetensors" for i, k in enumerate(_Q4_MTP)}
+            index.write_text(json.dumps({"weight_map": weights}))
+            for i in range(2):
+                _write_safetensors_header(root / f"model-{i}.safetensors", _Q4_MTP[i::2])
+            self.assertTrue(server.checkpoint_has_embedded_mtp(root, cfg))
+            self.assertEqual(server._resolve_server_mtp_drafts(root, None), 2)
+            _write_safetensors_header(root / "model-0.safetensors", ["mtp.fc_hidden.mul1"])
+            self.assertFalse(server.checkpoint_has_embedded_mtp(root, cfg))
+            index.unlink()
+            _write_safetensors_header(root / "adapter.safetensors", _Q4_MTP)
+            self.assertFalse(server.checkpoint_has_embedded_mtp(root, cfg))
+            logical = {k: {"payloads": [{"tensor": f"data{i}"}]} for i, k in enumerate(_Q4_MTP)}
+            (root / "shelf_quantization.json").write_text(json.dumps({"tensors": logical}))
+            _write_safetensors_header(root / "model.safetensors", [f"data{i}" for i in range(len(logical))])
+            self.assertTrue(server.checkpoint_has_embedded_mtp(root, cfg))
+            _write_safetensors_header(root / "model.safetensors", ["data0"])
+            self.assertFalse(server.checkpoint_has_embedded_mtp(root, cfg))
+
+    def test_model_guards_and_limits(self):
+        for cfg in ({"model_type": "qwen3_5"}, {"model_type": "other", "text_config": {
+                "model_type": "qwen4_moe", "head_dim": 256}}):
+            self.assertEqual(server.resolve_default_kv_cache_dtype(cfg, "auto"), ("bf16", True))
+        self.assertEqual(server.resolve_default_kv_cache_dtype({}, "auto", is_hy4=True), ("octave", True))
+        self.assertEqual(server.resolve_default_max_seq_len_target(
+            {"model_type": "plamo3", "window_size": 1024}, "auto", is_plamo=True), (1024, True))
+        yarn = {"text_config": {"max_position_embeddings": 16384, "rope_parameters": {
+            "rope_type": "yarn", "original_max_position_embeddings": 8192, "factor": 2}}}
+        self.assertEqual(server.resolve_default_max_seq_len_target(yarn, "auto"), (16384, True))
+        self.assertEqual(server.resolve_default_max_seq_len_target(yarn, 123), (123, False))
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {"model_type": "qwen3_5", "text_config": {"head_dim": 256}}
+            root = self._write_cfg(Path(tmp), "model", cfg)
+            self._write_index(root, _Q35_MTP)
+            for depth, on in ((None, False), (1, True), (2, False)):
+                opts = SimpleNamespace(model_dir=root, loop_adapter="adapter", loop_depth=depth)
+                self.assertEqual(server.resolve_default_mtp(opts, cfg), (on, True))
+            for family in ("qwen3_5_moe", "qwen3_5"):
+                for flag in ("--tp", "--ep"):
+                    opts = server.parse_args(["--model-dir", str(root), flag, "2", "--device", "0,1"])
+                    self.assertEqual(server.resolve_default_mtp(opts, {"model_type": family}), (False, True))
+            _write_safetensors_header(root / "model-00001.safetensors", _Q35_MTP[:-1])
+            self.assertFalse(server.checkpoint_has_embedded_mtp(root, cfg))
+            self._write_index(root, _Q35_MTP)
+            for attr in ("dump_logits", "dfly_dir", "mtp_dir"):
+                opts = SimpleNamespace(model_dir=root, **{attr: "path"})
+                self.assertEqual(server.resolve_default_mtp(opts, cfg), (False, True))
+            (root / "config.json").write_text(json.dumps({"model_type": "qwen3_5_moe"}))
+            opts = server.parse_args(["--model-dir", str(root), "--mtp", "--mtp-dir", tmp])
+            self.assertIn("--mtp-dir", server.build_compute_argv(opts))
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                server.parse_args(["--model-dir", str(root), "--no-mtp", "--mtp-dir", tmp])
 
     def test_serve_resolves_auto_meta_banner_and_vram_shrunk_context(self):
         captured = {}
@@ -290,13 +359,14 @@ class ServerMtpDefaultTest(unittest.TestCase):
                     "text_config": {
                         "model_type": "qwen4_moe_text",
                         "head_dim": 256,
+                        "ple_layer_ids": [1], "hc_count": 2,
                         "max_position_embeddings": 1048576,
                         "mtp_num_hidden_layers": 1,
                         "vocab_size": 248320,
                     },
                 },
             )
-            self._write_index(q4, ["mtp.fc_hidden.mul1"])
+            self._write_index(q4, _Q4_MTP)
             opts = server.parse_args(["--model-dir", str(q4)])
             opts.compute = "unused"
             fake_proc = SimpleNamespace(model_max_length=0)

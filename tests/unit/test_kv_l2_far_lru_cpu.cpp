@@ -198,6 +198,8 @@ void test_compute_cli_parse() {
                                   "--kv-l2-cache-mb", "64"},
                                  opts);
         check(rc == kComputeParseOk, "cli valid options");
+        check(!opts.mtp && opts.kv_cache_dtype == "bf16" && !opts.max_seq_len_auto &&
+              opts.max_seq_len == 512ul, "compute defaults remain BF16 AR with 512 tokens");
         check(opts.kv_vram_tokens == 262144ul, "cli kv_vram_tokens");
         check(opts.kv_vram_sink_tokens == 1024ul, "cli kv_vram_sink_tokens");
         check(opts.kv_l2_cache.mode == FarLruMode::FixedMb && opts.kv_l2_cache.max_mb == 64u,
@@ -232,12 +234,12 @@ void test_compute_cli_parse() {
               "cli accepts --max-seq-len auto and --kv-cache-dtype auto");
     }
 
-    {
-        ComputeOptions opts{};
-        const int rc = parse_vec({"shelf-compute", "--model-dir", "m",
-                                  "--max-seq-len", "0"},
-                                 opts);
-        check(rc == kComputeParseError, "cli rejects --max-seq-len 0");
+    for (const char* flag : {"--max-seq-len", "--page-tokens"}) {
+        for (const char* value : {"0", "-1", "4294967296", "18446744073709551616"}) {
+            ComputeOptions opts{};
+            const int rc = parse_vec({"shelf-compute", "--model-dir", "m", flag, value}, opts);
+            check(rc == kComputeParseError, "cli rejects invalid context and page sizes");
+        }
     }
 }
 

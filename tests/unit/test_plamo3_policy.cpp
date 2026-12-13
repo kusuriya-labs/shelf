@@ -44,6 +44,8 @@ bool length_limits(const fs::path& dir, unsigned window, unsigned positions, uns
     auto resolved = shelf::models::resolve_model_options(request);
     if (!resolved.ok() || !shelf::models::validate_model_runtime_options(request, resolved.value()).ok())
         return false;
+    if (resolved.value().native_max_seq_len != limit || resolved.value().supports_rotg4_kv)
+        return false;
     ++request.max_seq_len;
     return !shelf::models::resolve_model_options(request).ok() &&
            !shelf::models::validate_model_runtime_options(request, resolved.value()).ok();

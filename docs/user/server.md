@@ -11,10 +11,10 @@ OpenAI互換のchat servingアプリ。model directoryを指定して起動す�
 
 Qwen3.8-Flash-Next EXL3-INT8 の単一 GPU 配信では `--moe-cpu` を指定できる。コールドエキスパートの個数と実行用 VRAM の設定は [shelf-compute](compute.md#qwen38-flash-next--hy4-flash-の-cpu-併用) を参照。
 
-起動すると次のエンドポイントが利用できる。
+上の例では次のエンドポイントが利用できる。
 
 ```text
-http://127.0.0.1:8000/v1
+http://127.0.0.1:8123/v1
 ```
 
 対応範囲は次のとおり。
@@ -76,7 +76,9 @@ Ready.
 - **MTP 投機デコード**: チェックポイントに内蔵 MTP 重みが含まれ、競合する投機指定（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独）や非対応構成（`--pipeline-parallel > 1` 等）がない場合に自動有効化する。
 - **コンテキスト長（`--max-seq-len auto`）**: モデルのネイティブ上限と `131072` の小さい方を目標とし（`PLaMo 3` は `2048`）、VRAM 逼迫時は利用可能 KV 容量に収まる範囲へ自動縮小する。
 
-無損失 KV や AR 単独実行で検証・比較したい場合は、明示フラグで従来の構成に切り替えられる。
+`--max-seq-len N` を明示した場合は縮小せず、必要な KV 容量を確保できなければ起動に失敗する。DP では全レプリカの確定値の最小値を公開する。`--kv-vram-tokens` による RotG4 のホスト退避を使う場合、VRAM 上のトークン数はコンテキスト長の上限にならない。重みや作業領域、指定した VRAM 枠、ホストの退避領域を確保できない場合は、`auto` でも起動できない。
+
+次の指定で従来の BF16 KV、投機なし、32,768 トークンの構成に戻せる。
 
 ```bash
 ./build/shelf-server \
@@ -270,7 +272,7 @@ Qwen3.8-27B-DFlash2、同時 request 1 件では追加 scratch は 16.953 MiB。
 
 ## MTP speculative decoding
 
-内蔵 MTP block（`mtp.*`）を持つ対応モデルでは、競合する投機オプション（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独）や非対応構成（`--pipeline-parallel > 1` 等）がなければ起動時に自動有効化される。明示的に有効化する場合は `--mtp`、AR 単独実行へ戻す場合は `--no-mtp` を指定する。`--mtp` と `--dflash2-model-dir` は排他的である。
+内蔵 MTP block（`mtp.*`）を持つ対応モデルでは、競合する投機オプション（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独）や非対応構成（`--pipeline-parallel > 1` 等）がなければ起動時に自動有効化される。Qwen3.5 系の Dense・MoE はレプリカごとに単一 GPU の場合に限り自動有効化する。`--loop-adapter` を使う場合は `--loop-depth 1` が必要となる。明示的に有効化する場合は `--mtp`、MTP だけを無効にする場合は `--no-mtp` を指定する。`--mtp` と `--dflash2-model-dir` は排他的である。
 
 - qwen35moe の外部 MTP 重みは、単一 GPU・単一レプリカで `--mtp --mtp-dir PATH` と指定する。
   `PATH` には対応するチェックポイントのディレクトリを指定する。`/v1/meta` の `speculative.mtp_dir` は末尾のディレクトリ名だけを返す。
@@ -287,7 +289,7 @@ Qwen3.8-27B-DFlash2、同時 request 1 件では追加 scratch は 16.953 MiB。
 - tool calling / sampling / cancel は MTP 経路でも利用できる。cancel は prefill 中なら
   次の chunk 境界、生成中なら次の spec round で反映される。
 - 思考予算（`reasoning_budget_tokens`）に達すると、次の生成位置に指定の `reasoning_close_token` を置く。
-- `--mtp-drafts` は 4 前後が目安。大きすぎると verify の固定費が増える。
+- `--mtp-drafts` のサーバー既定値は MTP が 1 層の Qwen4 で 2、それ以外で 4。
 - qwen4exp の安全経路は target-only と生成列が一致する。融合 verify を使う family では、
   near-tie が多い checkpoint で target-only と一致しないことがある。詳細は
   [../developer/mtp.md](../developer/mtp.md) を参照する。
@@ -432,18 +434,18 @@ curl http://127.0.0.1:8000/v1/meta
   "kv_cache_dtype": "rotg4:k4v4",
   "kv_cache_dtype_mode": "auto",
   "working_set_reserve_gib": 0,
-  "speculative": {"method": "mtp", "drafts": 2, "ngram": true},
+  "speculative": {"method": "mtp", "drafts": 4, "ngram": true},
   "speculative_mode": "auto",
   "prefix_cache": true,
   "inflight": 0,
   "queued": 0,
   "kv_cache": {
     "page_tokens": 16,
-    "total_pages": 2049,
+    "total_pages": 8193,
     "used_pages": 0,
-    "free_pages": 2049,
-    "capacity_tokens": 32784,
-    "free_tokens": 32784,
+    "free_pages": 8193,
+    "capacity_tokens": 131088,
+    "free_tokens": 131088,
     "active_requests": 0,
     "queued_requests": 0,
     "banker_safe": true,

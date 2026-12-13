@@ -575,6 +575,10 @@ int main() {
         check(rt::resolve_auto_max_seq_len(131072u, 1u, 16u) == 0u,
               "auto max_seq_len returns 0 when unusable");
 
+        check(rt::resolve_auto_max_seq_len(131072u, 0u, 16u) == 0u &&
+              rt::resolve_auto_max_seq_len(131072u, 4096u, 0u) == 0u &&
+              rt::resolve_auto_max_seq_len(0u, 4096u, 16u) == 0u,
+              "empty context and invalid page geometry never divide by zero");
         auto tight = base_inputs();
         tight.requested_context_tokens = 1000ull;
         auto strict_fail = rt::plan_memory_budget(tight, rt::MemoryTopology::Single);
@@ -584,6 +588,18 @@ int main() {
         check(auto_ok.ok() && auto_ok.value().usable_tokens > 0u &&
                   auto_ok.value().usable_tokens < tight.requested_context_tokens,
               "auto shrink plan succeeds and reports actual usable tokens");
+        tight.use_topology_safety_margin = false;
+        for (auto topology : {rt::MemoryTopology::PipelineParallel, rt::MemoryTopology::TensorParallel}) {
+            tight.explicit_pages = 100000u;
+            auto budget = rt::plan_memory_budget(tight, topology);
+            check(budget.ok() && auto_ok.ok() &&
+                  budget.value().physical_pages == auto_ok.value().physical_pages,
+                  "auto respects a smaller local budget than the downstream stage");
+            tight.explicit_pages = 3u;
+            budget = rt::plan_memory_budget(tight, topology);
+            check(budget.ok() && budget.value().usable_tokens == 8u,
+                  "auto cannot exceed the downstream stage page limit");
+        }
     }
 
     std::printf("test_memory_plan: %s\n", g_failed == 0 ? "PASS" : "FAIL");

@@ -725,8 +725,9 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         rank_config.mtp_batch = config.mtp_batch;
         loaders.emplace_back(
             [&slots, r, rank_config = std::move(rank_config)]() {
-                if (!rank_config.kv_vram_tokens || rank_config.kv_pool_pages ||
-                    rank_config.kv_cache_dtype != kernel::KVCacheDType::ROTG4) {
+                const bool tiered = rank_config.kv_vram_tokens && !rank_config.kv_pool_pages &&
+                                    rank_config.kv_cache_dtype == kernel::KVCacheDType::ROTG4;
+                if (!tiered && !rank_config.allow_auto_shrink_context) {
                     auto ready = TpRankRuntime::create(rank_config);
                     if (ready.ok()) slots[r].runtime = ready.release();
                     else slots[r].status = ready.status();
@@ -801,8 +802,24 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         if (!host_ok.ok()) return host_ok;
     }
 
+    if (config.allow_auto_shrink_context && !any_tiered) {
+        std::uint32_t common_pages = UINT32_MAX;
+        for (const RankSlot& slot : slots) {
+            common_pages = std::min(common_pages, slot.prepared->prepared.budget.physical_pages);
+        }
+        if (common_pages <= 1u) {
+            return Status::insufficient_memory("no usable KV pages across ranks", __FILE__, __LINE__);
+        }
+        for (RankSlot& slot : slots) {
+            auto& local = slot.prepared->prepared;
+            local.budget.physical_pages = common_pages;
+            local.budget.usable_pages = common_pages - 1u;
+            local.budget.usable_tokens = local.budget.usable_pages * config.page_tokens;
+            local.report.kv_tokens = local.budget.usable_tokens;
+        }
+    }
     std::vector<std::jthread> finalizers;
-    if (any_tiered) finalizers.reserve(devices_.size());
+    if (any_tiered || config.allow_auto_shrink_context) finalizers.reserve(devices_.size());
     for (std::size_t r = 0; r < devices_.size(); ++r) {
         if (!slots[r].prepared) continue;
         finalizers.emplace_back([&slots, r]() {

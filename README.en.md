@@ -58,7 +58,9 @@ Run (1× R9700 — minimal launch automatically selects `rotg4:k4v4` + `MTP` + `
     --port 8123
 ```
 
-Explicit 1Mi context or 2× GPU (EP=2) launch (use `--no-mtp --kv-cache-dtype bf16` for lossless AR):
+Use `--no-mtp --kv-cache-dtype bf16 --max-seq-len 32768` to restore the previous 32K context with BF16 KV and autoregressive decoding. An explicit context length stays fixed. Startup fails if the KV cache does not fit.
+
+These examples request a 1Mi context on one GPU or two GPUs with EP=2.
 ```bash
 # 1× R9700, 1Mi context
 ./build/shelf-server \

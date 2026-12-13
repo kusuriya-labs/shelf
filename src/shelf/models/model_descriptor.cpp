@@ -44,6 +44,7 @@
 #include <shelf/models/qwen4/moe/expert_residency.h>
 #include <shelf/models/qwen4/moe/model.h>
 #include <shelf/models/qwen4/moe/tp_rank_model.h>
+#include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/runtime/executor_footprint.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 #include <shelf/weights/weight_store.h>
@@ -1694,6 +1695,12 @@ Result<ModelProbeResult> qwen35_dense_probe(const std::string& model_dir,
                                             const ConfigJsonDocument&) {
     auto tc = shelf::qwen35::read_qwen35_text_config(model_dir);
     if (!tc.ok()) return tc.status();
+    auto has_quant = quantization::bundle::has_hf_quantization_config(model_dir);
+    if (!has_quant.ok()) return has_quant.status();
+    if (has_quant.value()) {
+        auto method = quantization::bundle::detect_hf_quant_method(model_dir);
+        if (!method.ok()) return method.status();
+    }
     ModelProbeResult res;
     res.capabilities = make_qwen35_dense_capabilities(tc.value().tie_word_embeddings);
     res.capabilities.supports_rotg4_kv = tc.value().attention_head_dim == 256u;

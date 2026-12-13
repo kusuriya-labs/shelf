@@ -122,7 +122,8 @@ int main(int argc, char** argv) {
     config.ngram.max_match = static_cast<uint32_t>(opt.ngram_max_match);
     config.ngram.stats = opt.ngram_stats != 0;
     config.max_seq_len = static_cast<uint32_t>(opt.max_seq_len);
-    config.max_seq_len_auto = opt.max_seq_len_auto;
+    config.max_seq_len_auto = opt.max_seq_len_auto &&
+        resolved.model_class != shelf::models::ModelClass::Plamo3;
     config.max_concurrent_requests = static_cast<uint32_t>(opt.max_concurrent_requests);
     config.prefill_decode_interval = static_cast<uint32_t>(opt.prefill_decode_interval);
     if (opt.arena_gib_auto) {
@@ -321,21 +322,8 @@ int main(int argc, char** argv) {
         } else {
             prompt_ids = {248041, 77091};
         }
-        if (opt.max_seq_len_auto) {
-            const uint64_t needed = static_cast<uint64_t>(prompt_ids.size()) + opt.max_new_tokens;
-            if (resolved.native_max_seq_len != 0u && needed > resolved.native_max_seq_len) {
-                fprintf(stderr, "prompt + generation exceeds model context limit %u\n",
-                        static_cast<unsigned>(resolved.native_max_seq_len));
-                return 2;
-            }
-            if (needed > opt.max_seq_len) {
-                opt.max_seq_len = static_cast<unsigned long>(needed);
-                config.max_seq_len = static_cast<uint32_t>(needed);
-                config.requested.max_seq_len = static_cast<uint32_t>(needed);
-                config.resolved.max_seq_len = static_cast<uint32_t>(needed);
-            }
-        }
-        if (static_cast<uint64_t>(prompt_ids.size()) + opt.max_new_tokens > opt.max_seq_len) {
+        if (prompt_ids.size() > opt.max_seq_len ||
+            opt.max_new_tokens > opt.max_seq_len - prompt_ids.size()) {
             fprintf(stderr, "prompt + generation exceeds max_seq_len %lu\n", opt.max_seq_len);
             return 2;
         }
@@ -425,6 +413,13 @@ int main(int argc, char** argv) {
 
     if (opt.serve_stdio) {
         return shelf::app::run_serve_stdio(*runtime, dflash_serve);
+    }
+    if (opt.max_seq_len_auto &&
+        prompt_ids.size() + opt.max_new_tokens > runtime->config().max_seq_len) {
+        fprintf(stderr, "prompt + generation exceeds fitted max_seq_len %u\n",
+                runtime->config().max_seq_len);
+        (void)runtime->shutdown();
+        return shelf::app::kComputeParseError;
     }
     if (post_thinking.enabled) {
         const auto status = shelf::runtime::validate_post_thinking_sampling(

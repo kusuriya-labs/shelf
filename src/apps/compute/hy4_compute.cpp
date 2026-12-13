@@ -287,7 +287,7 @@ int compute(int argc, char **argv) {
             puts(
                 "shelf-compute [hy4] [inspect|reserve|generate|serve] --model-dir PATH --engram-dir PATH [--placement "
                 "PATH] [--dfly-dir PATH] [--dfly-drafts N] [--dfly-adaptive] [--moe-cpu] [--moe-host-experts N] "
-                "[--device N|N,M] [--max-seq-len N] [--kv-pool-tokens N] [--input-ids-file PATH] "
+                "[--device N|N,M] [--max-seq-len N|auto] [--kv-pool-tokens N] [--input-ids-file PATH] "
                 "[--max-new-tokens N] [--chunk N] [--prefill-decode-interval N] [--temperature T] [--seed N] "
                 "[--dump-logits PATH] [--repeats N] [--expert-parallel N] [--tensor-parallel N] "
                 "[--max-concurrent-requests N] [--batch-size N] [--batch-input-files PATH1,PATH2,...] "
@@ -539,6 +539,11 @@ int compute(int argc, char **argv) {
                 auto status = gpu.reserve();
                 if (!status.ok())
                     throw std::runtime_error(status.message());
+                tokens = gpu.tokens;
+                for (size_t i = 0; i < prompts.size(); ++i) {
+                    if (prompts[i].size() + counts[i] > tokens)
+                        throw std::invalid_argument("入力と生成の合計が確定した予約長を超えています");
+                }
                 if (mode == "serve") {
                     gpu.upload();
                     auto populate = std::getenv("SHELF_HY4_ENGRAM_POPULATE");

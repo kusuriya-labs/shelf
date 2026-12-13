@@ -101,5 +101,10 @@ Verify / AllReduce / Megakernel / KV / Prefix Cache の性能改善を行った�
 | 項目 | `shelf-server` 既定値 | `shelf-compute` 既定値 | 解決ルールと開発者オプトアウト | 参照元 |
 | :--- | :--- | :--- | :--- | :--- |
 | `--kv-cache-dtype` | **`auto`** | `bf16`（`auto` 指定可） | `auto` は RotG4 対応かつ `head_dim=256` のモデル（`Qwen4` / `Qwen3.8-Flash-Next` / `Qwen3.8` / `Qwen3.6` / `Qwen3.5`）で `rotg4:k4v4`（`--kv-tier-dir` 併用時は `rotg4:k4v4:s0`）、`Hy4-Flash` で `octave`、非対応モデル（`PLaMo-3` / `Hy-MT3` 等）で `bf16` を選択。オプトアウト: `--kv-cache-dtype bf16` / `fp8` / `rotg4:s0` を明示 | `src/apps/server/shelf_server.py`・`src/apps/compute/main.hip`・`src/shelf/models/model_descriptor.cpp` |
-| `--mtp` / `--no-mtp` | **自動有効**（`None`） | OFF（`--mtp` で有効） | 未指定時はチェックポイント内に内蔵 MTP 重み（`mtp.fc_hidden.*` / `mtp.fc.*`）が存在し、競合投機（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独）および非対応構成（`PP>1` / `loop-depth!=1` / `qwen35moe TP>1`）でない場合に自動有効化（モデル既定ドラフト数を使用）。オプトアウト: `--no-mtp` | `src/apps/server/shelf_server.py` |
-| `--max-seq-len` | **`auto`** | `512`（`auto` 指定可） | `auto` は `min(モデルネイティブ上限, 131072)` を目標とし（`PLaMo-3` は `2048`）、VRAM 逼迫時は利用可能 KV 容量に収まる範囲へ自動縮小（1024 トークン単位切り下げ）。明示 `--max-seq-len N` は常に最優先。解決値は `pong` の `capabilities.max_seq_len` を経由して `/v1/meta`・`/v1/models`・起動バナーへ反映 | `src/shelf/runtime/memory_plan.cpp`・`src/shelf/engine/compute_session.hip`・`src/apps/compute/hy4_compute.cpp`・`src/apps/server/shelf_server.py` |
+| `--mtp` / `--no-mtp` | **自動有効**（`None`） | OFF（`--mtp` で有効） | 未指定時はチェックポイント内に内蔵 MTP 重み（`mtp.fc_hidden.*` / `mtp.fc.*`）が存在し、競合投機（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独）および非対応構成（`PP>1` / `loop-depth!=1` / `qwen35` の Dense・MoE で TP または EP が 2 以上）でない場合に自動有効化（サーバー既定の提案数は MTP が 1 層の Qwen4 で 2、それ以外で 4）。`--no-mtp` で無効化 | `src/apps/server/shelf_server.py` |
+| `--max-seq-len` | **`auto`** | `512`（`auto` 指定可） | `auto` は `min(モデルネイティブ上限, 131072)` を目標とし（`PLaMo-3` は `2048`）、VRAM 逼迫時は利用可能 KV 容量に収まる範囲へ自動縮小（原則 1024 トークン単位。これ未満はページ単位または残りの範囲内）。明示 `--max-seq-len N` は常に最優先。解決値は `pong` の `capabilities.max_seq_len` を経由して `/v1/meta`・`/v1/models`・起動バナーへ反映 | `src/shelf/runtime/memory_plan.cpp`・`src/shelf/engine/compute_session.hip`・`src/apps/compute/hy4_compute.cpp`・`src/apps/server/shelf_server.py` |
+
+
+最小起動の基準は `453f2ea4`（2026-12-13）。モデルの重み構成や並列ローダーの対応範囲が変わった場合は自動選択の条件を見直す。MTP の判定は索引に記載されたシャード、または単一の `model.safetensors` のヘッダーを参照し、量子化マニフェストがある場合は論理名と物理テンソルを照合する。
+
+通常の KV プールでは予約ページと末尾 1 トークンの余裕を確保する。自動設定の TP・EP は各ランクが確保できるページ数の最小値にそろえる。PP は先頭段から後段へページ番号を複製するため、後段から順に容量を決め、先頭段の割り当てを全段で利用可能な範囲に収める。DP はレプリカごとの確定値の最小値を公開する。RotG4 のホスト退避時は VRAM 枠とホスト容量を別々に検査する。PLaMo 3 ではモデルの窓幅と位置上限を考慮し、最大 2048 の固定枠を確保する。

@@ -102,21 +102,12 @@ _QWEN4_MTP_AUTO2_TYPES = (
 
 _QWEN4_MODEL_TYPES = ("qwen4", "qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision")
 
-_QWEN4_EMBEDDED_MTP_TYPES = (
-    "qwen4",
-    "qwen4_moe",
-    "qwen4_moe_text",
-    "qwen4_moe_vision",
-    "qwen4_exp",
-    "qwen4_exp_text",
-)
-
 _QWEN35_DENSE_MTP_TYPES = ("qwen3_5", "qwen3_5_text", "qwen3_5_qsa")
 
 _QWEN35_MOE_MTP_TYPES = ("qwen3_5_moe", "qwen3_5_moe_text")
 
 _ROTG4_KV_MODEL_TYPES = (
-    *_QWEN4_EMBEDDED_MTP_TYPES,
+    *_QWEN4_MTP_AUTO2_TYPES,
     *_QWEN35_DENSE_MTP_TYPES,
     *_QWEN35_MOE_MTP_TYPES,
 )
@@ -134,26 +125,25 @@ def _load_model_config(model_dir) -> dict:
         return {}
 
 
-def _config_model_types(config: dict) -> set[str]:
-    if not isinstance(config, dict):
-        return set()
-    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else {}
-    out: set[str] = set()
-    for val in (config.get("model_type"), text.get("model_type")):
-        if isinstance(val, str) and val:
-            out.add(val)
-    return out
+def _qwen_family(config: dict) -> str | None:
+    model_type = config.get("model_type")
+    if model_type not in _ROTG4_KV_MODEL_TYPES:
+        return None
+    text = config.get("text_config") or {}
+    if not isinstance(text, dict):
+        return None
+    if "ple_layer_ids" in text and "hc_count" in text:
+        return "qwen4"
+    experts = text.get("num_experts")
+    if isinstance(experts, int):
+        return "moe" if experts > 0 else "dense"
+    return "moe" if model_type in _QWEN35_MOE_MTP_TYPES else "dense"
 
 
 def _model_supports_rotg4_kv(config: dict) -> bool:
-    mtypes = _config_model_types(config)
-    if not mtypes.intersection(_ROTG4_KV_MODEL_TYPES):
-        return False
-    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else {}
-    head_dim = text.get("head_dim", config.get("head_dim"))
-    if head_dim is not None and head_dim != 256:
-        return False
-    return True
+    text = config.get("text_config", config)
+    return (_qwen_family(config) is not None and isinstance(text, dict)
+            and text.get("head_dim") == 256)
 
 
 def resolve_default_kv_cache_dtype(
@@ -163,7 +153,7 @@ def resolve_default_kv_cache_dtype(
     is_hy4: bool = False,
     kv_tier_enabled: bool = False,
 ) -> tuple[str, bool]:
-    if is_hy4:
+    if is_hy4 or config.get("model_type") == "hy_v4_flash":
         return "octave", requested == "auto"
     if requested != "auto":
         return requested, False
@@ -172,74 +162,85 @@ def resolve_default_kv_cache_dtype(
     return "bf16", True
 
 
-def _checkpoint_has_tensor_prefix(model_dir, prefixes: tuple[str, ...]) -> bool:
-    root = Path(model_dir)
-    if not root.is_dir():
-        return False
-    idx_path = root / "model.safetensors.index.json"
-    if idx_path.is_file():
-        try:
-            idx = json.loads(idx_path.read_text(encoding="utf-8"))
-            wm = idx.get("weight_map") if isinstance(idx, dict) else None
-            if isinstance(wm, dict):
-                return any(
-                    isinstance(k, str) and any(k.startswith(p) for p in prefixes)
-                    for k in wm
-                )
-        except (OSError, ValueError):
-            pass
-    sq_path = root / "shelf_quantization.json"
-    if sq_path.is_file():
-        try:
-            sq = json.loads(sq_path.read_text(encoding="utf-8"))
-            tensors = sq.get("tensors") if isinstance(sq, dict) else None
-            if isinstance(tensors, dict):
-                if any(
-                    isinstance(k, str) and any(k.startswith(p) for p in prefixes)
-                    for k in tensors
-                ):
-                    return True
-            elif isinstance(tensors, list):
-                for item in tensors:
-                    name = item.get("name") if isinstance(item, dict) else None
-                    if isinstance(name, str) and any(name.startswith(p) for p in prefixes):
-                        return True
-        except (OSError, ValueError):
-            pass
-    try:
-        candidates = sorted(
-            p for p in root.glob("*.safetensors")
-            if p.is_file() and not p.name.startswith("table_") and p.name != "mtp.safetensors"
-        )
-    except OSError:
-        return False
-    for st_path in candidates:
-        try:
-            with st_path.open("rb") as handle:
-                raw_len = handle.read(8)
-                if len(raw_len) != 8:
-                    continue
-                header_len = struct.unpack("<Q", raw_len)[0]
-                if header_len == 0 or header_len > 64 * 1024 * 1024:
-                    continue
-                header = json.loads(handle.read(header_len).decode("utf-8"))
-                if isinstance(header, dict) and any(
-                    isinstance(k, str) and any(k.startswith(p) for p in prefixes)
-                    for k in header
-                ):
-                    return True
-        except (OSError, ValueError, UnicodeDecodeError):
-            continue
-    return False
+def _safetensors_names(path: Path) -> set[str]:
+    with path.open("rb") as handle:
+        raw_len = handle.read(8)
+        if len(raw_len) != 8:
+            return set()
+        header_len = struct.unpack("<Q", raw_len)[0]
+        if not 0 < header_len <= 64 * 1024 * 1024:
+            return set()
+        header = json.loads(handle.read(header_len))
+    if not isinstance(header, dict):
+        return set()
+    return {k for k, v in header.items() if isinstance(v, dict) and k != "__metadata__"}
+
+
+def _checkpoint_mtp_names(root: Path) -> set[str]:
+    manifest = root / "shelf_quantization.json"
+    payloads: dict[str, set[str]] = {}
+    if manifest.is_file():
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        tensors = data.get("tensors") if isinstance(data, dict) else None
+        if not isinstance(tensors, dict):
+            return set()
+        for name, description in tensors.items():
+            if not name.startswith("mtp.") or not isinstance(description, dict):
+                continue
+            refs = description.get("payloads", list(description.values()))
+            if not isinstance(refs, list):
+                return set()
+            payloads[name] = {ref["tensor"] for ref in refs
+                              if isinstance(ref, dict) and isinstance(ref.get("tensor"), str)}
+            if not payloads[name]:
+                return set()
+        if not payloads:
+            return set()
+    index = root / "model.safetensors.index.json"
+    if index.is_file():
+        data = json.loads(index.read_text(encoding="utf-8"))
+        weights = data.get("weight_map") if isinstance(data, dict) else None
+        if not isinstance(weights, dict):
+            return set()
+        wanted = (set().union(*payloads.values()) if payloads else
+                  {key for key in weights if key.startswith("mtp.")})
+        shards: dict[str, set[str]] = {}
+        for name in wanted:
+            shard = weights.get(name)
+            if not isinstance(shard, str) or Path(shard).is_absolute() or ".." in Path(shard).parts:
+                return set()
+            shards.setdefault(shard, set()).add(name)
+        for shard, keys in shards.items():
+            if not keys.issubset(_safetensors_names(root / shard)):
+                return set()
+        names = wanted
+    else:
+        names = _safetensors_names(root / "model.safetensors")
+    if payloads:
+        return {name for name, refs in payloads.items() if refs.issubset(names)}
+    return {name for name in names if name.startswith("mtp.")}
 
 
 def checkpoint_has_embedded_mtp(model_dir, config: dict) -> bool:
-    mtypes = _config_model_types(config)
-    if mtypes.intersection(_QWEN4_EMBEDDED_MTP_TYPES):
-        return _checkpoint_has_tensor_prefix(model_dir, ("mtp.fc_hidden.",))
-    if mtypes.intersection(_QWEN35_DENSE_MTP_TYPES) or mtypes.intersection(_QWEN35_MOE_MTP_TYPES):
-        return _checkpoint_has_tensor_prefix(model_dir, ("mtp.fc.",))
-    return False
+    family = _qwen_family(config)
+    if family is None:
+        return False
+    try:
+        names = _checkpoint_mtp_names(Path(model_dir))
+    except (OSError, ValueError, RecursionError):
+        return False
+    projections = ("fc_hidden", "fc_embedding") if family == "qwen4" else ("fc",)
+    if family == "dense":
+        if any(k.startswith("mtp.layers.") and not k.startswith("mtp.layers.0.") for k in names):
+            return False
+        projections += ("norm", "layers.0.input_layernorm", "layers.0.post_attention_layernorm",
+                        "layers.0.mlp.gate_proj", "layers.0.mlp.up_proj", "layers.0.mlp.down_proj",
+                        "layers.0.self_attn.q_norm", "layers.0.self_attn.k_norm")
+    projections += tuple(f"layers.0.self_attn.{p}_proj" for p in ("q", "k", "v", "o"))
+    return (all(any(f"mtp.{key}.{suffix}" in names for suffix in ("weight", "trellis", "int8_w32"))
+                for key in projections)
+            and "mtp.pre_fc_norm_hidden.weight" in names
+            and "mtp.pre_fc_norm_embedding.weight" in names)
 
 
 def resolve_default_mtp(opts, config: dict, *, is_hy4: bool = False) -> tuple[bool, bool]:
@@ -251,23 +252,17 @@ def resolve_default_mtp(opts, config: dict, *, is_hy4: bool = False) -> tuple[bo
     if (is_hy4 or getattr(opts, "placement", None) or
             getattr(opts, "engram_dir", None) or getattr(opts, "dfly_dir", None)):
         return False, True
-    if getattr(opts, "dflash2_model_dir", None) or getattr(opts, "ngram", False):
+    if (getattr(opts, "dflash2_model_dir", None) or getattr(opts, "ngram", False)
+            or getattr(opts, "mtp_dir", None) or getattr(opts, "dump_logits", None)):
         return False, True
     if getattr(opts, "pipeline_parallel", 1) != 1:
         return False, True
     if getattr(opts, "loop_adapter", None) and getattr(opts, "loop_depth", None) != 1:
         return False, True
-    mtypes = _config_model_types(config)
+    family = _qwen_family(config)
     tp = int(getattr(opts, "tensor_parallel", 1))
     ep = int(getattr(opts, "expert_parallel", 1))
-    if mtypes.intersection(_QWEN4_EMBEDDED_MTP_TYPES):
-        eligible = True
-    elif mtypes.intersection(_QWEN35_DENSE_MTP_TYPES):
-        eligible = tp <= 2 and ep == 1
-    elif mtypes.intersection(_QWEN35_MOE_MTP_TYPES):
-        eligible = tp == 1
-    else:
-        eligible = False
+    eligible = family == "qwen4" or (family in ("dense", "moe") and tp == ep == 1)
     if not eligible:
         return False, True
     return checkpoint_has_embedded_mtp(opts.model_dir, config), True
@@ -277,7 +272,8 @@ def _model_native_max_seq_len(config: dict, rope_factor: str = "auto") -> int | 
     if not isinstance(config, dict):
         return None
     if config.get("model_type") == "plamo3":
-        return 2048
+        return min([2048] + [v for v in (config.get("window_size"), config.get("max_position_embeddings"))
+                             if type(v) is int and v > 0])
     text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
     mpe = text.get("max_position_embeddings", config.get("max_position_embeddings"))
     rp = text.get("rope_parameters")
@@ -292,9 +288,11 @@ def _model_native_max_seq_len(config: dict, rope_factor: str = "auto") -> int | 
         factor = float(rope_factor)
     elif rope_factor == "auto" and rp.get("rope_type") == "yarn":
         raw_factor = rp.get("factor")
-        if isinstance(raw_factor, (int, float)) and not isinstance(raw_factor, bool) and raw_factor > 1.0:
+        if isinstance(raw_factor, (int, float)) and not isinstance(raw_factor, bool) and 1.0 < raw_factor <= 2**32:
             factor = float(raw_factor)
-    return min(6291456, int(base * factor))
+    if base > 2**32 - 1 or not math.isfinite(base) or not math.isfinite(factor):
+        return None
+    return int(min(6291456, base * factor))
 
 
 def resolve_default_max_seq_len_target(
@@ -307,7 +305,7 @@ def resolve_default_max_seq_len_target(
     if requested != "auto" and requested is not None:
         return int(requested), False
     if is_plamo:
-        return 2048, True
+        return min(_model_native_max_seq_len(config) or 2048, 2048), True
     native = _model_native_max_seq_len(config, rope_factor=rope_factor)
     if native is not None and native > 0:
         return min(native, DEFAULT_AUTO_MAX_SEQ_LEN_CAP), True
@@ -315,11 +313,12 @@ def resolve_default_max_seq_len_target(
 
 
 def _sync_processor_max_seq_len(processor, max_seq_len: int) -> None:
-    target = getattr(processor, "tokenizer", processor)
-    try:
-        target.model_max_length = int(max_seq_len)
-    except (AttributeError, TypeError):
-        pass
+    for target in (processor, getattr(processor, "tokenizer", None)):
+        if target is not None:
+            try:
+                target.model_max_length = int(max_seq_len)
+            except (AttributeError, TypeError):
+                pass
 
 
 def _is_qwen4_config(config: dict) -> bool:
@@ -351,7 +350,7 @@ def _resolve_server_mtp_drafts(model_dir, mtp_drafts):
         cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
         text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
         mtypes = {cfg.get("model_type"), text.get("model_type")}
-        if mtypes.intersection(_QWEN4_MTP_AUTO2_TYPES):
+        if _qwen_family(cfg) == "qwen4" or mtypes.intersection(_QWEN4_MTP_AUTO2_TYPES):
             layers = text.get("mtp_num_hidden_layers")
             if layers is None and isinstance(text.get("mtp"), dict):
                 layers = text["mtp"].get("num_hidden_layers")
@@ -468,7 +467,9 @@ def build_compute_argv(opts) -> list[str]:
         if getattr(opts, "prefill_decode_interval", None) is not None:
             argv += ["--prefill-decode-interval", str(opts.prefill_decode_interval)]
         return argv
-    config = _load_model_config(opts.model_dir) if (opts.kv_cache_dtype == "auto" or opts.mtp is None or opts.max_seq_len in (None, "auto")) else {}
+    config = (_load_model_config(opts.model_dir)
+              if opts.kv_cache_dtype == "auto" or opts.mtp is None or opts.max_seq_len in (None, "auto")
+              else {})
     resolved_kv_dtype, _ = resolve_default_kv_cache_dtype(
         config,
         opts.kv_cache_dtype,
@@ -478,7 +479,7 @@ def build_compute_argv(opts) -> list[str]:
     resolved_mtp, _ = resolve_default_mtp(opts, config, is_hy4=False)
     is_plamo = config.get("model_type") == "plamo3"
     if opts.max_seq_len in (None, "auto"):
-        max_seq_arg = "2048" if is_plamo else "auto"
+        max_seq_arg = str(_model_native_max_seq_len(config)) if is_plamo else "auto"
     else:
         max_seq_arg = str(opts.max_seq_len)
     argv = [
@@ -1007,8 +1008,8 @@ def max_seq_len_value(text: str):
         value = int(text)
     except ValueError as exc:
         raise argparse.ArgumentTypeError("expected auto or an integer >= 1") from exc
-    if value < 1:
-        raise argparse.ArgumentTypeError("must be >= 1")
+    if not 1 <= value < 2**32 - 2:
+        raise argparse.ArgumentTypeError("expected a positive context length within the supported range")
     return value
 
 
@@ -1324,7 +1325,7 @@ def parse_args(argv=None):
             opts.large_context_inference_budget_tokens < opts.inference_budget_tokens):
         parser.error("--large-context-inference-budget-tokens must be >= "
                      "--inference-budget-tokens")
-    if opts.page_tokens < 1:
+    if not 1 <= opts.page_tokens < 2**32:
         parser.error("--page-tokens must be >= 1")
     if opts.dflash2_adaptive and not opts.dflash2_model_dir:
         parser.error("--dflash2-adaptive requires --dflash2-model-dir")
@@ -1499,10 +1500,7 @@ def speculative_meta(opts) -> dict | None:
 
 
 async def _serve(opts) -> int:
-    try:
-        config = json.loads((Path(opts.model_dir) / "config.json").read_text())
-    except (OSError, ValueError):
-        config = {}
+    config = _load_model_config(opts.model_dir)
     model_type = config.get("model_type")
     is_plamo = model_type == "plamo3"
     is_hunyuan_dense = model_type == "hunyuan_v1_dense"
@@ -1559,7 +1557,7 @@ async def _serve(opts) -> int:
         config, opts.max_seq_len, is_plamo=is_plamo, rope_factor=opts.rope_factor)
     if is_plamo:
         if opts._max_seq_len_auto:
-            opts.max_seq_len = 2048
+            opts.max_seq_len = initial_max_seq_len
         elif opts.max_seq_len > 2048:
             _log("PLaMo 3 requires --max-seq-len <= 2048")
             return 2

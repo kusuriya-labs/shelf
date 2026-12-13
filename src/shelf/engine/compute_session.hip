@@ -49,7 +49,30 @@ namespace {
 constexpr std::size_t kAutoWorkspaceMinimumBytes = 128ull * 1024ull * 1024ull;
 
 uint32_t ceil_div(uint32_t a, uint32_t b) {
-    return (a + b - 1) / b;
+    return a / b + (a % b != 0u);
+}
+
+bool can_shrink_context(const ComputeConfig& config) {
+    return config.max_seq_len_auto &&
+           (config.kv_cache_dtype != kernel::KVCacheDType::ROTG4 || config.kv_vram_tokens == 0u);
+}
+
+Status fit_auto_context(ComputeConfig& config, uint32_t usable_tokens) {
+    if (!can_shrink_context(config)) return Status::make_ok();
+    const uint32_t fitted = runtime::resolve_auto_max_seq_len(
+        config.max_seq_len, usable_tokens, config.page_tokens);
+    if (fitted == 0u) {
+        return Status::insufficient_memory(
+            "arena budget cannot hold a valid sequence for --max-seq-len auto",
+            __FILE__, __LINE__);
+    }
+    if (fitted < config.max_seq_len) {
+        fprintf(stderr, "AUTO_MAX_SEQ_LEN: %u -> %u (usable_kv_tokens=%u)\n",
+                config.max_seq_len, fitted, usable_tokens);
+        config.max_seq_len = fitted;
+        config.resolved.max_seq_len = fitted;
+    }
+    return Status::make_ok();
 }
 
 using MemoryPlan = runtime::MemoryPlanReport;
@@ -176,6 +199,9 @@ Status ComputeSession::initialize(const ComputeConfig& config,
          (effective_loop_depth > 1u && config.mtp))) {
         return Status::unsupported("looped adapter requires single-GPU dense Qwen or Qwen3.8-Flash-Next without MTP",
                                    __FILE__, __LINE__);
+    }
+    if (state.config_.page_tokens == 0u || state.config_.max_seq_len >= UINT32_MAX - 1u) {
+        return Status::invalid_argument("invalid KV page or context size", __FILE__, __LINE__);
     }
     if (state.config_.max_seq_len == 0) {
         return Status::invalid_argument("max_seq_len must be positive", __FILE__, __LINE__);
@@ -513,7 +539,7 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
         state.config_.kv_cache_dtype == kernel::KVCacheDType::ROTG4
             ? state.config_.kv_vram_tokens
             : 0u;
-    const bool auto_shrink_context = state.config_.max_seq_len_auto && vram_tokens_cap == 0u;
+    const bool auto_shrink_context = can_shrink_context(state.config_);
     const uint32_t required_pages = vram_tokens_cap > 0u
         ? (ceil_div(vram_tokens_cap, state.config_.page_tokens) + 1u)
         : (auto_shrink_context ? 2u : (ceil_div(max_seq + 1u, state.config_.page_tokens) + 1u));
@@ -625,25 +651,10 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
         return prepared.status();
     }
     const runtime::MemoryBudgetDecision& budget = prepared.value().budget;
-    if (auto_shrink_context) {
-        const uint32_t fitted = runtime::resolve_auto_max_seq_len(
-            max_seq, budget.usable_tokens, state.config_.page_tokens);
-        if (fitted == 0u) {
-            return Status::insufficient_memory(
-                "arena budget cannot hold a valid sequence for --max-seq-len auto",
-                __FILE__, __LINE__);
-        }
-        if (fitted < max_seq) {
-            fprintf(stderr, "AUTO_MAX_SEQ_LEN: %u -> %u (usable_kv_tokens=%u)\n",
-                    static_cast<unsigned>(max_seq),
-                    static_cast<unsigned>(fitted),
-                    static_cast<unsigned>(budget.usable_tokens));
-            fflush(stderr);
-            max_seq = fitted;
-            state.config_.max_seq_len = fitted;
-            prefix_config.auto_max_seq_len = fitted;
-        }
-    }
+    Status fit = fit_auto_context(state.config_, budget.usable_tokens);
+    if (!fit.ok()) return fit;
+    max_seq = state.config_.max_seq_len;
+    prefix_config.auto_max_seq_len = max_seq;
     if (budget.host_pages > 0u) {
         const std::size_t host_kv_bytes =
             static_cast<std::size_t>(budget.host_pages) * budget.page_bytes;
@@ -859,8 +870,7 @@ Status ComputeSession::initialize_pipeline_parallel() {
     pp_config.max_scheduled_requests = state.config_.max_concurrent_requests;
     pp_config.max_scheduled_output_rows = state.config_.max_scheduled_output_rows;
     pp_config.max_seq_len = state.config_.max_seq_len;
-    pp_config.allow_auto_shrink_context =
-        state.config_.max_seq_len_auto && state.config_.kv_vram_tokens == 0u;
+    pp_config.allow_auto_shrink_context = can_shrink_context(state.config_);
     pp_config.page_tokens = state.config_.page_tokens;
     pp_config.pipeline_hidden_width = models::pipeline_hidden_width(
         state.config_.model_dir, state.config_.resolved.model_class);
@@ -982,24 +992,8 @@ Status ComputeSession::initialize_pipeline_parallel() {
                   static_cast<unsigned>(state.config_.pipeline_parallel));
     print_host_memory(host_embeddings, 0u, 0u, 0u, pp_host_kv, host_scope, "stage");
 
-    if (state.config_.max_seq_len_auto && state.config_.kv_vram_tokens == 0u) {
-        const std::uint32_t pp_usable = state.pp_coordinator_->usable_tokens();
-        const uint32_t fitted = runtime::resolve_auto_max_seq_len(
-            state.config_.max_seq_len, pp_usable, state.config_.page_tokens);
-        if (fitted == 0u) {
-            return Status::insufficient_memory(
-                "pipeline arena budget cannot hold a valid sequence for --max-seq-len auto",
-                __FILE__, __LINE__);
-        }
-        if (fitted < state.config_.max_seq_len) {
-            fprintf(stderr, "AUTO_MAX_SEQ_LEN (pipeline): %u -> %u (usable_kv_tokens=%u)\n",
-                    static_cast<unsigned>(state.config_.max_seq_len),
-                    static_cast<unsigned>(fitted),
-                    static_cast<unsigned>(pp_usable));
-            fflush(stderr);
-            state.config_.max_seq_len = fitted;
-        }
-    }
+    Status fit = fit_auto_context(state.config_, state.pp_coordinator_->usable_tokens());
+    if (!fit.ok()) return fit;
 
     runtime::ContinuousBatcherConfig batcher_config;
     batcher_config.max_num_batched_tokens = state.exec_max_tokens_;
@@ -1030,8 +1024,7 @@ Status ComputeSession::initialize_tensor_parallel() {
     tp_config.max_scheduled_requests = state.config_.max_concurrent_requests;
     tp_config.max_scheduled_output_rows = state.config_.max_scheduled_output_rows;
     tp_config.max_seq_len = state.config_.max_seq_len;
-    tp_config.allow_auto_shrink_context =
-        state.config_.max_seq_len_auto && state.config_.kv_vram_tokens == 0u;
+    tp_config.allow_auto_shrink_context = can_shrink_context(state.config_);
     tp_config.page_tokens = state.config_.page_tokens;
     tp_config.kv_cache_dtype = state.config_.kv_cache_dtype;
     tp_config.rotg4_kv_format = state.config_.rotg4_kv_format;
@@ -1175,23 +1168,8 @@ Status ComputeSession::initialize_tensor_parallel() {
     const std::uint32_t tp_usable_tokens = state.tp_coordinator_->usable_kv_tokens();
     fprintf(stderr, "MEMORY_PLAN tp capacity: usable %u tokens on every rank\n",
             tp_usable_tokens);
-    if (state.config_.max_seq_len_auto && state.config_.kv_vram_tokens == 0u) {
-        const uint32_t fitted = runtime::resolve_auto_max_seq_len(
-            state.config_.max_seq_len, tp_usable_tokens, state.config_.page_tokens);
-        if (fitted == 0u) {
-            return Status::insufficient_memory(
-                "tp arena budget cannot hold a valid sequence for --max-seq-len auto",
-                __FILE__, __LINE__);
-        }
-        if (fitted < state.config_.max_seq_len) {
-            fprintf(stderr, "AUTO_MAX_SEQ_LEN (tp): %u -> %u (usable_kv_tokens=%u)\n",
-                    static_cast<unsigned>(state.config_.max_seq_len),
-                    static_cast<unsigned>(fitted),
-                    static_cast<unsigned>(tp_usable_tokens));
-            fflush(stderr);
-            state.config_.max_seq_len = fitted;
-        }
-    }
+    Status fit = fit_auto_context(state.config_, tp_usable_tokens);
+    if (!fit.ok()) return fit;
 
     if (state.config_.defer_parallel_requests) {
         for (int r = 0; r < state.tp_coordinator_->tp_size(); ++r) {
@@ -1229,25 +1207,6 @@ Status ComputeSession::initialize_tensor_parallel() {
 
 Status ComputeSession::initialize_parallel_requests() {
     Impl& state = *impl_;
-    if (state.config_.max_seq_len_auto && state.config_.kv_vram_tokens == 0u) {
-        const std::uint32_t pp_usable = state.pp_coordinator_->usable_tokens();
-        const uint32_t fitted = runtime::resolve_auto_max_seq_len(
-            state.config_.max_seq_len, pp_usable, state.config_.page_tokens);
-        if (fitted == 0u) {
-            return Status::insufficient_memory(
-                "pipeline arena budget cannot hold a valid sequence for --max-seq-len auto",
-                __FILE__, __LINE__);
-        }
-        if (fitted < state.config_.max_seq_len) {
-            fprintf(stderr, "AUTO_MAX_SEQ_LEN (pipeline): %u -> %u (usable_kv_tokens=%u)\n",
-                    static_cast<unsigned>(state.config_.max_seq_len),
-                    static_cast<unsigned>(fitted),
-                    static_cast<unsigned>(pp_usable));
-            fflush(stderr);
-            state.config_.max_seq_len = fitted;
-        }
-    }
-
     runtime::ContinuousBatcherConfig batcher_config;
     batcher_config.max_num_batched_tokens = state.exec_max_tokens_;
     batcher_config.max_scheduled_requests = state.config_.max_concurrent_requests;
