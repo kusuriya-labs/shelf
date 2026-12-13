@@ -88,7 +88,6 @@ ScheduledBatch make_prefill_batch(
     batch.num_verify_requests = 0u;
     batch.num_prefill_requests = num_tokens == 1u ? 0u : 1u;
     batch.speculative_verify = false;
-    batch.sampled_ids_only = true;
     return batch;
 }
 
@@ -100,6 +99,10 @@ Status select_budget_tree(DFlash2SpecDecoder& decoder, int32_t pending_token,
                           std::span<const int32_t> drafts,
                           shelf::kernel::DFlash2TreeProbabilities* device_probabilities,
                           DFlash2Tree& tree) {
+    if (!decoder.draft->need_proposal_normalizers) {
+        return Status::invalid_state("tree proposal requires full vocabulary statistics",
+                                     __FILE__, __LINE__);
+    }
     DFlash2SpecTiming* tm = decoder.timing;
     const uint32_t top_k = static_cast<uint32_t>(decoder.draft->config->selector_top_k);
     const uint32_t vocab = decoder.draft->local_vocab;
@@ -899,6 +902,7 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
         ScheduledBatch batch = make_prefill_batch(
             *decoder.sequence, requests, prompt_tokens + offset, n, offset, final_chunk,
             final_chunk ? &decoder.sampling : nullptr, decoder.sample_index);
+        batch.sampled_ids_only = decoder.config.sampled_ids_only;
         if (final_chunk) requests[0].token_bitmask = token_bitmask;
         std::vector<ExecuteBatchOptions> poptions(decoder.gdn_ranks.size());
         const bool capture_inline_tail =
@@ -1127,7 +1131,6 @@ ScheduledBatch make_verify_batch(
     batch.num_prefill_requests =
         (!speculative_verify && num_tokens != 1u) ? 1u : 0u;
     batch.speculative_verify = speculative_verify;
-    batch.sampled_ids_only = true;
     return batch;
 }
 
@@ -1290,6 +1293,7 @@ Status run_single_target(
     ScheduledBatch batch = make_verify_batch(
         *decoder.sequence, requests, &single, 1u, position, 1u, false,
         TokenIdsLocation::Host, &decoder.sampling, decoder.sample_index);
+    batch.sampled_ids_only = decoder.config.sampled_ids_only;
     requests[0].token_bitmask = token_bitmask;
     requests[0].presence_tokens = decoder.presence_tokens;
     requests[0].presence_token_count = decoder.presence_token_count;
@@ -1702,6 +1706,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                 verify_rows, true, TokenIdsLocation::Host, &decoder.sampling,
                 round_sample_index);
         }
+        batch.sampled_ids_only = decoder.config.sampled_ids_only;
         requests[0].presence_tokens = decoder.presence_tokens;
         requests[0].presence_token_count = decoder.presence_token_count;
         std::vector<ExecuteBatchOptions> options = build_gdn_options(
@@ -2987,12 +2992,16 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                             plan.row_begin + accepted,
                         });
                     }
-                    const bool phase_ple =
-                        slot_phase_boundary[i] != 0u && context.spec_state[r].ple.store != nullptr;
+                    const auto& history = context.spec_state[r];
+                    const uint32_t restore_row = plan.row_begin + accepted + 1u;
                     if (rank.executor != nullptr &&
-                        (context.spec_state[r].qsa.partial != nullptr || phase_ple) &&
-                        (phase_ple || plan.row_begin + accepted + 1u <= context.spec_state[r].qsa.rows)) {
-                        spec_entries.emplace_back(seq_slot, plan.row_begin + accepted + 1u);
+                        (history.qsa.partial != nullptr || history.ple.store != nullptr)) {
+                        if ((history.qsa.partial && restore_row >= history.qsa.rows) ||
+                            (history.ple.store && restore_row >= history.ple.rows)) {
+                            return Status::invalid_state("batch restore exceeds state history",
+                                                         __FILE__, __LINE__);
+                        }
+                        spec_entries.emplace_back(seq_slot, restore_row);
                     }
                 }
                 all_commits.push_back(kernel::GdnCommitEntry{
@@ -3452,7 +3461,10 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
         batch.num_verify_requests = prepared.pure_decode_mode ? 0u : batch.num_requests;
         batch.num_prefill_requests = 0u;
         batch.speculative_verify = !prepared.pure_decode_mode;
-        batch.sampled_ids_only = true;
+        batch.sampled_ids_only = std::all_of(
+            prepared.plans.begin(), prepared.plans.end(), [](const auto& plan) {
+                return !plan.batched || plan.decoder->config.sampled_ids_only;
+            });
 
         if (prepared.batch_timing) {
             const hipError_t start_err =

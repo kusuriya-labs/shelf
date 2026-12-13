@@ -17,6 +17,7 @@ struct DFlash2SpecDecoderConfig {
     bool serial_verify = false;
     ::shelf::scheduling::StopTokens eos_tokens;
     uint32_t copy_drafts = 0u;
+    bool sampled_ids_only = false;
 
     uint32_t verify_drafts() const noexcept {
         return !tree && copy_drafts > num_drafts ? copy_drafts : num_drafts;

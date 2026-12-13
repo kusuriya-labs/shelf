@@ -199,7 +199,7 @@ __global__ void dflash2_topk_merge_hier_kernel(
             out_logits[static_cast<std::size_t>(row) * k + o] =
                 found ? b.value : -INFINITY;
         }
-        if (b.index >= 0) {
+        if (b.index >= 0 && static_cast<uint32_t>(b.index) % THREADS == tid) {
             row_logits[b.index] = -INFINITY;
         }
     }

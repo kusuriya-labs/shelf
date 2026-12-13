@@ -186,7 +186,11 @@ prefill の feature projection と context append を最大 256 行ずつ実行�
 バッチ用 executor が複数 request 分を持つ場合、従来の容量は block size より大きい。
 単発 CLI は server と同様に、入力の最後の token を含むページの手前で target prefill を区切る。
 Prefix Cache 未使用かつプロンプト長が `sliding_window` を超える場合、末尾 `sliding_window` トークンより手前のリング上書き区間は feature projection と context append を省略し位置のみ進める。
-バッチ verify / commit では `dflash2_append_target_taps_multi` により複数スロットの target tap 投影・KV リング追記を一括実行する。また chain モードの語彙分割 proposal（TP >= 2）では、`normalizer` 集計を省略し、各シャードで EXL3 coarse head screen（`SHELF_DFLASH2_COARSE_HEAD` 既定 ON）および 32 分割階層 Top-K（`top_k == 16`）を実行する。全スロットが `num_drafts == 0` となるラウンドは `pure_decode_mode`（`ExecutionClass::DECODE`、`sampled_ids_only = true`）で通常デコードと同じ経路を実行し、自動 AR フォールバック中はリング追記を省略して並列度低下時に 1 ステップで自動リシード復帰する。
+チェーン検証では、確定したアンカーと受理した候補だけを `dflash2_append_target_taps_multi` でまとめて投影する。作業領域の行数を超える場合は分割する。リングの物理容量には Prefix Cache 用の余白を含め、参照する長さは `sliding_window` までに制限する。
+
+通常デコードの混在がなく、全スロットがアンカーだけのチェーンは `ExecutionClass::DECODE` で実行し、投機用の状態復元を行わない。自動 AR 中は境界保存も構造化出力も不要なスロットに限りリングの更新を省く。再開時に位置がずれていれば、最初の 1 ステップは現在位置でリングを初期化してアンカーを追記し、次のラウンドから候補を生成する。
+
+`sampled_ids_only` は呼び出し側が ID だけを要求した場合に使う。TP の分散 argmax は、出力行がすべて greedy でマスクやペナルティなどの制約がない場合に限る。確率的サンプリングや構造化出力ではターゲットが logits を使ってトークンを選ぶ。チェーンの受理判定はターゲットの選択結果と候補 ID を照合するため、ドラフターの正規化定数を使わない。木の候補確率には全語彙の正規化定数が必要になる。
 FC の 8 行経路は `ExactRowsDot2`、256 行経路は `WmmaWide` を選ぶため、K/V は
 bit 一致せず 2 ULP を超える差も生じる。原因と測定条件は
 [行数による K/V 差の調査](../research/20261109/dflash2_prefill_rows_kv_diff.md)を参照。
@@ -935,8 +939,7 @@ temperature、top-p、min-p、seed、sample index は毎回更新する request 
 選択した行を最大 16 行ずつまとめて元の重みを読み、該当する logit を上書きする。selector は精査した値と
 残りの語彙の近似値を使う。
 
-作業領域には既存の `exl3_lm_head_accum` を使う。テーブルや作業領域が不足する場合、TP、
-ほかの重み形式、65 行以上の提案では元の射影を使う。
+語彙分割時は各ランクのローカル語彙に対応するテーブルと投影用の領域をメモリ計画に含める。チェーンでは各シャードの上位候補だけを統合する。`top_k == 16` は 32 分割の階層的な選択を使い、それ以外は参照実装を使う。同点では小さいグローバル ID を優先する。テーブルや作業領域が不足する場合、対象外の重み形式や行数、木検証、厳密な logits を要求した場合は元の射影を使う。
 `SHELF_DFLASH2_COARSE_HEAD=0` でドラフト側をフル 6-bit に戻せる。
 [共通テーブルの設定](../user/env_vars.md) を参照。
 
@@ -1027,7 +1030,7 @@ silent fallback は行わない。
 ### serve mode（`--serve-stdio`）
 
 `--dflash2-model-dir` は `--serve-stdio` と併用できる。server backend 経由で
-DFlash2 speculative decoding を有効化する唯一的な経路である。
+DFlash2 の投機デコードを有効にする唯一の経路である。
 
 - DFlash2 有効時の serve は通常 decode（`--dflash2-model-dir` 未指定時）と同じ
   `ContinuousBatcher` 経路を通る。request 状態は `RuntimeRequest` が所有し、
@@ -1322,7 +1325,7 @@ chain と tree は設定した最大幅で作業領域を確保し、ラウン�
 
 - 受理率による切替には同じ幅で 8 回以上の観測を必要とする。切替後の最初の観測値を新しい EMA の初期値とし、以降は係数 0.25 で平滑化する。
 - 同じラウンドで decode 可能な要求が 12 件以上なら高並列として扱う。昇格のしきい値は `K=2` で 0.45、それ以外では通常 0.50、高並列時は 0.65。降格は平滑化した受理数 `K × EMA` が `(K − 1) × 0.30`（高並列時は `(K − 1) × 0.45`）を下回ったときに行う。幅を広げても受理数が同じ場合、直ちに元の幅に戻ることを避ける。
-- `--spec-verify-budget B`（既定 `0` = 自動）および `--spec-budget-policy auto|concentrate|balanced`（既定 `auto`）により、共通アロケータ（`include/shelf/runtime/speculative_budget.h`）で `Σ(1 + K_i) <= B` を制御する。`B = 0` で Qwen4-35B-A3B の ROTG4 チェーン検証が Verify Megakernel を利用できる場合は自動予算 `B = 32`（`max_batch_rows` 上限付き）を使う。`auto` は `floor((B - c) / c) >= 1` のあいだ `balanced` で均等配分し（`B = 32` では `c <= 4` で最大 `K = 7`、`c = 8` で `K = 3`、`c = 16` で `K = 1`）、`B = 0` かつ `policy = auto` の自動運用時に `c > B / 2`（`B = 32` では `c >= 17`）へ達した場合は安全に AR へフォールバックする。明示的に `--spec-verify-budget B` または `--spec-budget-policy concentrate` を指定した場合は自動 AR フォールバックを適用せず、余剰行が不足する高並列域では `concentrate` により受理率の高いセッションへ行予算を集中させる（`K = 0` に割り当てられたセッションはドラフタ forward を省き、1 行アンカーとして同一 Verify バッチへ参加して target tap を継続追記する）。構造化出力とツリーはそれぞれの検証計画に従う。
+- `--spec-verify-budget 0` と `--spec-budget-policy auto` が既定である。チェーン検証の自動予算は [既定ポリシー](default_policies.md) に従う。実効予算が 16 行なら 4 要求で 1 件あたり 3 候補を検証できる。`3 × 同時要求数 > 実効予算` となる 6 要求以上では AR を使う。正の明示予算または `balanced` / `concentrate` の指定時には、このしきい値で一律に AR へ移行しない。構造化出力と木検証はそれぞれの検証計画に従う。
 - チェーンで一部の候補を棄却した場合は、最初の棄却行の直前に保存した QSA の部分キー・件数と PLE の履歴を復元する。ツリーでは採用した行のキーを `key_journal` から順に再生する。適応バッチで複数要求が Verify Megakernel を使えるときは HIP Graph の再キャプチャを省く。
 - 高並列時の上限は次の検証の前に適用し、この変更も切替回数に含める。終了時の EMA は最後の観測値までの値で、観測がまだなければ `samples=0 acc_ema=0` になる。幅と同時投機数は [compute の操作方法](../user/compute.md) と [環境変数一覧](../user/env_vars.md) を参照。
 

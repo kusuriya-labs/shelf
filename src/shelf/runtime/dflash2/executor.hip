@@ -1300,7 +1300,7 @@ Status lm_head_gemm(
             hipError_t err = shelf::kernel::launch_exl3_mul24_rotate_quantize(
                 hidden, weight.cols, weight.exl3_suh.data<uint16_t>(), codes, scales, rows,
                 weight.cols, layout.code_row_stride_bytes, layout.scale_row_stride_bytes, stream);
-            if (err == hipSuccess && proposal &&
+            if (err == hipSuccess && proposal && !executor.need_proposal_normalizers &&
                 use_head_screen(executor, rows, weight.rows, weight.cols)) {
                 const uint32_t hot = std::min(executor.head_screen_hot, weight.rows / 128u);
                 shelf::kernel::HeadScreenArgs args{
@@ -2440,7 +2440,7 @@ Status dflash2_propose_batch(
         const char* e = std::getenv("SHELF_DFLASH2_SELECT_BATCH");
         return e == nullptr || e[0] == '\0' || e[0] != '0';
     }();
-    const bool batch_select = select_batch_enabled;
+    const bool batch_select = select_batch_enabled || executor.need_proposal_normalizers;
     Status batch_st = enqueue_proposal(executor, descriptor_ptr, stage, stream, batch_select);
     if (batch_st.ok() && !batch_select) {
         const uint32_t hidden = static_cast<uint32_t>(config.hidden_size);
@@ -2571,7 +2571,8 @@ Status dflash2_append_target_taps_multi(
         return Status::invalid_argument("dflash2 multi tap append is not initialized", __FILE__, __LINE__);
     }
     const DFlash2Config& config = *executor.config;
-    if (tap_count != config.num_target_layer_ids) {
+    if (tap_count == 0u || tap_count > shelf::kernel::kDFlash2MaxTargetTaps ||
+        tap_count != config.num_target_layer_ids) {
         return Status::invalid_argument("dflash2 multi tap count mismatch", __FILE__, __LINE__);
     }
     for (uint32_t t = 0u; t < tap_count; ++t) {
@@ -2584,8 +2585,12 @@ Status dflash2_append_target_taps_multi(
     const uint32_t head_dim = static_cast<uint32_t>(config.head_dim);
     const uint32_t capacity = static_cast<uint32_t>(config.ring_capacity());
     const uint32_t concat_stride = static_cast<uint32_t>(executor.target_concat.dim(1));
-    const uint32_t max_chunk_rows = std::min<uint32_t>(
-        executor.max_rows, static_cast<uint32_t>(executor.target_feature.dim(0)));
+    const uint32_t max_chunk_rows = std::min({
+        executor.max_rows, executor.max_context_rows, capacity,
+        static_cast<uint32_t>(executor.target_feature.dim(0))});
+    if (max_chunk_rows == 0u) {
+        return Status::invalid_argument("invalid multi tap capacity", __FILE__, __LINE__);
+    }
 
     std::size_t idx = 0u;
     while (idx < slot_count) {
@@ -2621,7 +2626,7 @@ Status dflash2_append_target_taps_multi(
                 ++idx;
                 continue;
             }
-            if (total_rows + s.rows > max_chunk_rows || descs.size() >= executor.max_rows) {
+            if (s.rows > max_chunk_rows - total_rows) {
                 break;
             }
             if (s.context == nullptr || !s.context->initialized ||
@@ -2631,8 +2636,10 @@ Status dflash2_append_target_taps_multi(
                 s.context->kv_features != kv_features) {
                 return Status::invalid_argument("dflash2 multi tap context mismatch", __FILE__, __LINE__);
             }
-            if (s.rows > capacity) {
-                break;
+            for (const auto prev : chunk_indices) {
+                if (slots[prev].context == s.context) {
+                    return Status::invalid_argument("duplicate multi tap context", __FILE__, __LINE__);
+                }
             }
             shelf::kernel::DFlash2RequestDescriptor desc{};
             desc.row_begin = total_rows;
@@ -2789,8 +2796,11 @@ Status dflash2_append_target_taps(
     std::array<const bf16_t*, shelf::kernel::kDFlash2MaxTargetTaps> ptrs{};
     uint32_t offset = 0u;
     while (offset < rows) {
-        const uint32_t limit = prefill ? static_cast<uint32_t>(executor.target_feature.dim(0))
-                                       : executor.max_rows;
+        const uint32_t limit = std::min(executor.max_context_rows,
+            prefill ? static_cast<uint32_t>(executor.target_feature.dim(0)) : executor.max_rows);
+        if (limit == 0u) {
+            return Status::invalid_argument("invalid tap capacity", __FILE__, __LINE__);
+        }
         const uint32_t n = std::min(limit, rows - offset);
         for (uint32_t t = 0; t < tap_count; ++t) {
             if (target_taps[t] == nullptr) {

@@ -2199,6 +2199,7 @@ Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
     decoder_config.eos_tokens =
         request.ignore_eos ? shelf::scheduling::StopTokens{} : config_.eos_token_ids;
     decoder_config.host_token_ids = dflash_.host_token_ids;
+    decoder_config.sampled_ids_only = config_.sampled_ids_only;
     DFlash2SpecWorkspace* workspace = nullptr;
     if (dflash_.sessions != nullptr) {
         workspace = &dflash_.sessions->slot(session.pool_index).workspace;

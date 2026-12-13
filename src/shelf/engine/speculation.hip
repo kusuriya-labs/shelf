@@ -487,9 +487,7 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     draft_config.max_context_rows = static_cast<uint32_t>(dflash_config.sliding_window);
     draft_config.proposal_distributor = tp_proposal.get();
     draft_config.need_proposal_normalizers =
-        impl.config_.dflash2_tree_extra != 0u ||
-        impl.config_.dflash2_tree_budget != 0u ||
-        impl.config_.dflash2_tree_budget_auto;
+        dflash2_tree || dflash2_tree_extra != 0u || dflash2_tree_budget != 0u;
     draft_config.vocab_offset = head_vocab_offset;
     draft_config.local_vocab = head_local_vocab;
     draft_config.target_embed_shards = embed_config_shards;
@@ -543,6 +541,7 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     decoder_config.num_drafts = static_cast<uint32_t>(dflash2_drafts);
     decoder_config.copy_drafts = impl.config_.hybrid_copy_drafts();
     decoder_config.tree = dflash2_tree;
+    decoder_config.sampled_ids_only = impl.config_.sampled_ids_only && !impl.config_.require_exact_logits;
     decoder_config.tree_extra = static_cast<uint32_t>(dflash2_tree_extra);
     decoder_config.tree_budget = static_cast<uint32_t>(dflash2_tree_budget);
     decoder_config.eos_tokens = text_config.stop_tokens;

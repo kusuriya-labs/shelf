@@ -296,6 +296,20 @@ int main() {
     check(logit_mismatch == 0, "merged logits match the full head (" +
                                    std::to_string(logit_mismatch) + ")");
 
+    for (const uint32_t count : {1u, 7u, 15u}) {
+        check(shelf::runtime::dflash2::proposal_merge_candidates(
+                  candidate_ids.data<int32_t>(), candidate_logits.data<float>(), 2u,
+                  rank_stride, 1u, count, merged_ids.data<int32_t>(),
+                  merged_logits.data<float>(), stream).ok(), "short top-k merge");
+        check(hipStreamSynchronize(stream) == hipSuccess, "short merge sync");
+        std::vector<int32_t> ids(count);
+        check(hipMemcpy(ids.data(), merged_ids.data<int32_t>(), count * sizeof(int32_t),
+                        hipMemcpyDeviceToHost) == hipSuccess, "short merge copy");
+        for (uint32_t j = 0u; j < count; ++j) {
+            check(ids[j] == reference.ids[j], "short top-k merge matches global prefix");
+        }
+    }
+
     std::vector<float> host_stats(static_cast<std::size_t>(rows) * 2u * 2u);
     for (uint32_t r = 0; r < rows; ++r) {
         for (uint32_t k2 = 0; k2 < 2u; ++k2) {
@@ -489,12 +503,17 @@ int main() {
               "opt hidden h2d");
         auto ref_res = shelf::runtime::dflash2::create_proposal_shard_buffers(
             arena, opt_head, opt_rows, opt_vocab, opt_k, false, stream);
+        const auto before = arena.used();
         auto opt_res = shelf::runtime::dflash2::create_proposal_shard_buffers(
             arena, opt_head, opt_rows, opt_vocab, opt_k, true, stream);
         check(ref_res.ok() && opt_res.ok(), "opt shard buffers");
         if (ref_res.ok() && opt_res.ok()) {
             ProposalShardBuffers ref_buf = ref_res.release();
             ProposalShardBuffers opt_buf = opt_res.release();
+            check(arena.used() - before <= shelf::runtime::dflash2::proposal_shard_bytes(
+                      opt_head, opt_rows, opt_vocab, opt_k, true) + 127u,
+                  "coarse table fits shard reserve");
+            check(opt_buf.head_screen_codes.ndim() != 0u, "coarse table allocated");
             check(shelf::runtime::dflash2::proposal_shard_compute(
                       opt_head, ref_buf, opt_hidden_t.data<shelf::bf16_t>(), opt_hidden,
                       opt_rows, 1000u, stream, true, false).ok(),
@@ -516,6 +535,33 @@ int main() {
                 if (ref_ids[r * opt_k] != opt_ids[r * opt_k]) top1_ok = false;
             }
             check(top1_ok, "chain proposal shard top-1 matches reference");
+            check(shelf::runtime::dflash2::proposal_shard_compute(
+                      opt_head, opt_buf, opt_hidden_t.data<shelf::bf16_t>(), opt_hidden,
+                      opt_rows, 1000u, stream, true, true).ok(),
+                  "tree with coarse table");
+            check(hipStreamSynchronize(stream) == hipSuccess, "tree sync");
+            const auto exact = read(ref_buf, opt_rows, opt_k);
+            const auto tree = read(opt_buf, opt_rows, opt_k);
+            check(tree.ids == exact.ids && tree.logits == exact.logits && tree.stats == exact.stats,
+                  "tree uses exact head and normalizers");
+            auto small = shelf::runtime::dflash2::create_proposal_shard_buffers(
+                arena, opt_head, opt_rows, opt_vocab, 7u, false, stream);
+            check(small.ok(), "k=7 shard buffers");
+            if (small.ok()) {
+                auto buf = small.release();
+                check(shelf::runtime::dflash2::proposal_shard_compute(
+                          opt_head, buf, opt_hidden_t.data<shelf::bf16_t>(), opt_hidden,
+                          opt_rows, 1000u, stream, false, false).ok(),
+                      "k=7 reference path");
+                check(hipStreamSynchronize(stream) == hipSuccess, "k=7 sync");
+                const auto partial = read(buf, opt_rows, 7u);
+                for (uint32_t r = 0u; r < opt_rows; ++r) {
+                    for (uint32_t j = 0u; j < 7u; ++j) {
+                        check(partial.ids[r * 7u + j] == exact.ids[r * opt_k + j],
+                              "k=7 shard prefix");
+                    }
+                }
+            }
         }
     }
 

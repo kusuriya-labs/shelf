@@ -284,6 +284,20 @@ int main() {
             }
         }
         check(ok, "kv_ring_append_batch_bf16 exact match");
+        const shelf::kernel::DFlash2KvRingAppendEntry overflow{
+            k_ring0.data<bf16_t>(), v_ring0.data<bf16_t>(), 0u, total_rows, 5u};
+        check(shelf::kernel::launch_dflash2_kv_ring_append_batch_bf16(
+                  k_src.data<bf16_t>(), v_src.data<bf16_t>(), &overflow,
+                  1u, total_rows, kv_features, 3u, 0u, stream) == hipSuccess &&
+              hipStreamSynchronize(stream) == hipSuccess, "oversized ring append");
+        check(hipMemcpy(out_k0.data(), k_ring0.data(), out_k0.size() * sizeof(bf16_t),
+                        hipMemcpyDeviceToHost) == hipSuccess, "overflow read");
+        for (uint32_t r = total_rows - 3u; r < total_rows; ++r) {
+            for (uint32_t f = 0u; f < kv_features; ++f) {
+                check(out_k0[((5u + r) % 3u) * kv_features + f].data ==
+                      hk[r * kv_features + f].data, "overflow retains last rows");
+            }
+        }
     }
 
     shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));

@@ -24,10 +24,6 @@ namespace shelf::runtime::dflash2 {
 
 struct DFlash2ContextState;
 
-// Computes the proposal distribution across vocabulary shards. The drafter calls
-// it with the row-major final hidden state; it must leave the global top-k in
-// `topk_ids` / `topk_logits` and the row normalizer (max, full-vocabulary
-// denominator) in `normalizers`. `rows * 2` floats are written.
 class DFlash2ProposalDistributor {
 public:
     virtual ~DFlash2ProposalDistributor() = default;

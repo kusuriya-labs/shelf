@@ -245,6 +245,7 @@ Result<std::unique_ptr<TpRankRuntime::PreparedRank>> TpRankRuntime::prepare(
     exec_config.rope_profile = config.rope_profile;
     exec_config.stage = config.pipeline_stage;
     exec_config.tp = &rank->context();
+    exec_config.disable_head_screen = config.require_exact_logits || logit_bias_enabled();
     exec_config.exl3_linear_shape = exl3_linear_shape;
 
     auto definition_res = rank->rank_model()->build_model_definition(exec_config);
@@ -317,7 +318,7 @@ Result<std::unique_ptr<TpRankRuntime::PreparedRank>> TpRankRuntime::prepare(
             config.drafter_weights_bytes, lm_head_k,
             config.drafter_sessions == 0u ? config.max_scheduled_requests
                                           : config.drafter_sessions,
-            0u, exl3_mul24_head, exec_plan);
+            config.drafter_prefill_rows, exl3_mul24_head, exec_plan);
         const auto* rank_head = rank->rank_model() != nullptr
             ? rank->rank_model()->lm_head()
             : nullptr;
@@ -337,7 +338,8 @@ Result<std::unique_ptr<TpRankRuntime::PreparedRank>> TpRankRuntime::prepare(
                 static_cast<uint32_t>(block_size), batch_rows);
             const char* df_coarse = std::getenv("SHELF_DFLASH2_COARSE_HEAD");
             const bool coarse_head_enabled =
-                df_coarse == nullptr || std::strcmp(df_coarse, "0") != 0;
+                !config.require_exact_logits &&
+                (df_coarse == nullptr || std::strcmp(df_coarse, "0") != 0);
             tp_proposal_bytes = dflash2::proposal_shard_bytes(
                 *rank_head, proposal_rows, static_cast<uint32_t>(rank_head->rows),
                 static_cast<uint32_t>(config.drafter_config->selector_top_k),
@@ -697,6 +699,8 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         rank_config.drafter_weights_bytes = config.drafter_weights_bytes;
         rank_config.drafter_drafts = config.drafter_drafts;
         rank_config.drafter_sessions = config.drafter_sessions;
+        rank_config.drafter_prefill_rows = config.drafter_prefill_rows;
+        rank_config.require_exact_logits = config.require_exact_logits;
         rank_config.drafter_lm_head_k = config.drafter_lm_head_k;
         rank_config.prefix_cache = config.prefix_cache;
         rank_config.prefix_checkpoints = config.prefix_checkpoints;

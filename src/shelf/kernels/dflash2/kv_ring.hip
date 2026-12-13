@@ -99,6 +99,13 @@ hipError_t launch_dflash2_kv_ring_append_bf16(
     if (kv_features == 0u || capacity == 0u) {
         return hipErrorInvalidValue;
     }
+    if (rows > capacity) {
+        const uint32_t skip = rows - capacity;
+        k_src += static_cast<std::size_t>(skip) * kv_features;
+        v_src += static_cast<std::size_t>(skip) * kv_features;
+        position_start += skip;
+        rows = capacity;
+    }
     const std::size_t total = static_cast<std::size_t>(rows) * kv_features;
     const uint32_t blocks =
         static_cast<uint32_t>((total + kKvRingThreads - 1u) / kKvRingThreads);
@@ -142,10 +149,12 @@ hipError_t launch_dflash2_kv_ring_append_batch_bf16(
             }
             chunk.k_ring[i] = reinterpret_cast<bf16*>(e.k_ring);
             chunk.v_ring[i] = reinterpret_cast<bf16*>(e.v_ring);
-            chunk.row_begin[i] = e.row_begin;
-            chunk.rows[i] = e.rows;
-            chunk.position_start[i] = e.position_start;
-            if (e.rows > chunk_max_rows) chunk_max_rows = e.rows;
+            if (e.rows > max_rows_per_entry) return hipErrorInvalidValue;
+            const uint32_t skip = e.rows > capacity ? e.rows - capacity : 0u;
+            chunk.row_begin[i] = e.row_begin + skip;
+            chunk.rows[i] = e.rows - skip;
+            chunk.position_start[i] = e.position_start + skip;
+            if (chunk.rows[i] > chunk_max_rows) chunk_max_rows = chunk.rows[i];
         }
         if (chunk_max_rows == 0u) continue;
         dim3 grid(blocks_x, chunk_max_rows, count);

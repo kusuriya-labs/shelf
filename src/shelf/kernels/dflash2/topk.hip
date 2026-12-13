@@ -125,7 +125,7 @@ __global__ void dflash2_merge_ranked_topk_kernel(
 
     float best_logits[kTopK];
     int32_t best_ids[kTopK];
-    for (uint32_t i = 0u; i < k; ++i) {
+    for (uint32_t i = 0u; i < kTopK; ++i) {
         best_logits[i] = -INFINITY;
         best_ids[i] = 0x7FFFFFFF;
     }

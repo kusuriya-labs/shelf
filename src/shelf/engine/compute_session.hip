@@ -669,7 +669,7 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     batcher_config.max_scheduled_requests = exec_config.max_scheduled_requests;
     batcher_config.max_seq_len = max_seq;
     batcher_config.page_tokens = state.config_.page_tokens;
-    batcher_config.sampled_ids_only = state.config_.sampled_ids_only;
+    batcher_config.sampled_ids_only = state.config_.sampled_ids_only && !state.config_.require_exact_logits;
     batcher_config.prefill_decode_interval = state.config_.prefill_decode_interval;
     batcher_config.eos_token_ids = text_config.stop_tokens;
     batcher_config.ngram = state.config_.ngram;
@@ -963,7 +963,7 @@ Status ComputeSession::initialize_pipeline_parallel() {
     batcher_config.max_scheduled_requests = state.config_.max_concurrent_requests;
     batcher_config.max_seq_len = state.config_.max_seq_len;
     batcher_config.page_tokens = state.config_.page_tokens;
-    batcher_config.sampled_ids_only = state.config_.sampled_ids_only;
+    batcher_config.sampled_ids_only = state.config_.sampled_ids_only && !state.config_.require_exact_logits;
     batcher_config.prefill_decode_interval = state.config_.prefill_decode_interval;
     batcher_config.eos_token_ids = stage0.stop_tokens();
     batcher_config.ngram = state.config_.ngram;
@@ -1002,6 +1002,7 @@ Status ComputeSession::initialize_tensor_parallel() {
     tp_config.prefix_policy = state.config_.prefix_cache_policy;
     tp_config.prefix_slot_count = state.config_.prefix_cache_slot_count;
     tp_config.prefix_save_interval = state.config_.prefix_cache_save_interval;
+    tp_config.require_exact_logits = state.config_.require_exact_logits;
     if (state.config_.draft_config_ready) {
         tp_config.drafter_config = &state.config_.draft_config;
         const bool quantized_drafter =
@@ -1022,6 +1023,7 @@ Status ComputeSession::initialize_tensor_parallel() {
         tp_config.drafter_drafts =
             state.config_.dflash2_drafts == 0u ? 7u : state.config_.dflash2_drafts;
         tp_config.drafter_sessions = state.config_.dflash2_sessions();
+        tp_config.drafter_prefill_rows = state.config_.dflash2_prefill_rows;
     }
     const bool stage_parallel = state.config_.tp > 1u || state.config_.expert_parallel > 1u;
     if (stage_parallel && state.config_.private_target_weights) {
@@ -1170,7 +1172,7 @@ Status ComputeSession::initialize_parallel_requests() {
     batcher_config.max_scheduled_requests = state.config_.max_concurrent_requests;
     batcher_config.max_seq_len = state.config_.max_seq_len;
     batcher_config.page_tokens = state.config_.page_tokens;
-    batcher_config.sampled_ids_only = state.config_.sampled_ids_only;
+    batcher_config.sampled_ids_only = state.config_.sampled_ids_only && !state.config_.require_exact_logits;
     batcher_config.prefill_decode_interval = state.config_.prefill_decode_interval;
     batcher_config.eos_token_ids = state.tp_coordinator_->rank(0).stop_tokens();
     batcher_config.ngram = state.config_.ngram;

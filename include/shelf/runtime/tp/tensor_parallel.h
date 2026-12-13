@@ -111,6 +111,8 @@ struct TpRankRuntimeConfig {
     std::size_t drafter_weights_bytes = 0;
     std::uint32_t drafter_drafts = 0;
     std::uint32_t drafter_sessions = 0;
+    std::uint32_t drafter_prefill_rows = 0;
+    bool require_exact_logits = false;
     std::size_t drafter_lm_head_k = 0;
     bool prefix_cache = false;
     std::uint32_t prefix_checkpoints = 0;
@@ -233,6 +235,8 @@ struct TpCoordinatorConfig {
     std::size_t drafter_weights_bytes = 0;
     std::uint32_t drafter_drafts = 0;
     std::uint32_t drafter_sessions = 0;
+    std::uint32_t drafter_prefill_rows = 0;
+    bool require_exact_logits = false;
     std::size_t drafter_lm_head_k = 0;
     bool prefix_cache = false;
     std::uint32_t prefix_checkpoints = 0;

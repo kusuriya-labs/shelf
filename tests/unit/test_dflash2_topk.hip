@@ -138,6 +138,21 @@ static void run_case(
           name + " read logits");
 
     const Reference ref = reference_topk(host_logits, rows, vocab, k);
+    const auto optimized = shelf::kernel::launch_dflash2_topk_f32_optimized(
+        logits.data<float>(), rows, vocab, vocab, k, out_ids.data<int32_t>(),
+        out_logits.data<float>(), scratch_ids.data<int32_t>(), scratch_logits.data<float>(),
+        id_offset, shelf::kernel::dflash2_topk_default_plan(), stream);
+    check(optimized == hipSuccess && hipStreamSynchronize(stream) == hipSuccess,
+          name + " optimized launch");
+    std::vector<int32_t> optimized_ids(got_ids.size());
+    std::vector<float> optimized_logits(got_logits.size());
+    check(hipMemcpy(optimized_ids.data(), out_ids.data<int32_t>(),
+                    optimized_ids.size() * sizeof(int32_t), hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(optimized_logits.data(), out_logits.data<float>(),
+                    optimized_logits.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+          name + " optimized copy");
+    check(optimized_ids == got_ids && optimized_logits == got_logits,
+          name + " optimized and reference results differ");
     std::size_t id_mismatch = 0;
     std::size_t logit_mismatch = 0;
     for (std::size_t i = 0; i < ref.ids.size(); ++i) {
@@ -240,10 +255,11 @@ int main() {
                 logits[static_cast<std::size_t>(r) * vocab + v] =
                     (v % 37u == 0u) ? 2.0f
                                     : static_cast<float>((v * 31u + r) % 11u) * 0.0f +
-                                          static_cast<float>((v % 13u) - 6) * 1.0f;
+                                          static_cast<float>(v % 13u) - 6.0f;
             }
         }
-        run_case(arena, stream, "ties_mixed", logits, rows, vocab, k);
+        run_case(arena, stream, "ties_mixed", logits, rows, vocab, k, 124160);
+        run_case(arena, stream, "ties_k7", logits, rows, vocab, 7u, 124160);
     }
 
     shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));

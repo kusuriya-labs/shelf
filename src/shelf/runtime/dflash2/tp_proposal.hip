@@ -32,6 +32,13 @@ __global__ void proposal_copy_kernel(
     std::uint8_t* __restrict__ dst,
     const std::uint8_t* __restrict__ src,
     std::uint64_t bytes) {
+    if ((reinterpret_cast<std::uintptr_t>(dst) | reinterpret_cast<std::uintptr_t>(src)) & 15u) {
+        for (std::uint64_t j = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             j < bytes; j += static_cast<std::uint64_t>(blockDim.x) * gridDim.x) {
+            dst[j] = src[j];
+        }
+        return;
+    }
     const std::uint64_t stride =
         static_cast<std::uint64_t>(blockDim.x) * gridDim.x * 16u;
     std::uint64_t i =

@@ -96,7 +96,7 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_TP_HIP_GRAPH_VERIFY` | 未設定（`M <= 64` で有効） | runtime | マルチ GPU の `ExecutionRole::Verify` に対する TP HIP Graph を制御する。未設定は `actual_rows <= 64` で有効、`1` で行数上限なし、`0` で無効 |
 | `SHELF_MTP_FUSED_VERIFY` | `1` | compute / server / runtime | `0` で qwen4exp の MTP verify を K+1 行の融合 forward から 1 request 1 行の直列 verify に戻す |
 | `SHELF_MTP_WAVEFRONT` | `0` | compute / server / runtime | `1` で qwen4exp MTP の最大 4 request Wavefront verify batch を有効にする |
-| `SHELF_MTP_ADAPTIVE_K` | `1` | compute / server / runtime | 行予算を使わない場合に同時実行数でドラフト数を調整する。分割ドラフターの非同期実行では、Flash-Next の 4 ランクで K=2・3 は 17 件から AR。4 ランクの他の K と 5 ランク以上では 4 件から AR。同モデルの 2 ランクと Qwen4-35B-A3B の EXL3 構成は K=1 で 9 件、K≥2 で 17 件から AR。ほかの非同期構成は 4 ランク以上で 5 件、それ以外は K≤2 で 9 件、K≥3 で 17 件から AR。単一 GPU の 64 行 Verify Megakernel では 17 件で最大 1、25 件で AR。それ以外は 3 件で最大 1、7 件で AR。`0` で固定 K に戻す。正の `--spec-verify-budget` はこの設定と下記のしきい値より優先する |
+| `SHELF_MTP_ADAPTIVE_K` | `1` | compute / server / runtime | `0` または下記のしきい値の明示指定で MTP の自動行予算を無効にする。行予算を使わない場合に同時実行数でドラフト数を調整する。分割ドラフターの非同期実行では、Flash-Next の 4 ランクで K=2・3 は 17 件から AR。4 ランクの他の K と 5 ランク以上では 4 件から AR。同モデルの 2 ランクと Qwen4-35B-A3B の EXL3 構成は K=1 で 9 件、K≥2 で 17 件から AR。ほかの非同期構成は 4 ランク以上で 5 件、それ以外は K≤2 で 9 件、K≥3 で 17 件から AR。単一 GPU の 64 行 Verify Megakernel では 17 件で最大 1、25 件で AR。それ以外は 3 件で最大 1、7 件で AR。`0` で固定 K に戻す。正の `--spec-verify-budget` はこの設定と下記のしきい値より優先する |
 | `SHELF_MTP_ADAPTIVE_K1_MIN` | `17 / 9 / 5 / 4 / 3` | serve | ドラフト数を最大 1 にする最小同時実行数。非同期実行での既定値は AR 切り替えの既定値と同じ。たとえば 4 ランクの Flash-Next で K=2 を 8 件までに制限し、9〜16 件で K=1 とするにはこの値だけを 9 にする |
 | `SHELF_MTP_ADAPTIVE_AR_MIN` | `25 / 17 / 9 / 7 / 5 / 4` | serve | ドラフトを停止する最小同時実行数。両方の条件を満たすと AR が優先される。この値だけを変更しても最大 1 にするしきい値は変わらない |
 | `SHELF_MTP_MULTI_RANK_ASYNC` | `1` | compute / server | 分割した MTP ドラフターを各 GPU で非同期に進める。`0` で同期経路を使用する |
@@ -153,8 +153,8 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 
 | 変数名 | 既定値 | 対象範囲 | 用途 |
 | --- | --- | --- | --- |
-| `SHELF_DFLASH2_PREFILL_ROWS` | モデル依存 | compute / server | DFlash2 prefill context 構築行数（`tp >= 1` 対象、`--dflash2-prefill-rows` と同等。`8` で従来の容量を使う。block size 16 では `16` も同じ容量を選ぶ） |
-| `SHELF_DFLASH2_COARSE_HEAD` | `1` | runtime | `0` で DFlash2（TP 分割シャード含む）の EXL3 coarse head screen を無効化し全語彙ヘッドを使う |
+| `SHELF_DFLASH2_PREFILL_ROWS` | モデル依存 | compute / server | TP 数にかかわらず block size が 8 または 16 かつ sliding window が 256 以上なら事前充填に 256 行を使う（`--dflash2-prefill-rows` と同等。`8` で従来の容量を使う。block size 16 では `16` も同じ容量を選ぶ） |
+| `SHELF_DFLASH2_COARSE_HEAD` | `1` | runtime | `0` で DFlash2 の EXL3 候補の絞り込みを TP 分割時も無効にする。木検証と厳密な logits が必要な場合は常に元の射影を使う |
 | `SHELF_DFLASH2_POLICY_MAX_SESSIONS` | `32` | runtime | `--dflash2-adaptive` で同時に投機する session 数の上限（超過分は通常 decode） |
 | `SHELF_DFLASH2_SERVE_STATS` | `0` | compute (`--serve-stdio`) | `1` で終了時に `DFLASH2_STAGE` / `DFLASH2_POSITION` 等の内訳を stderr へ出力する |
 | `SHELF_DFLASH2_DEVICE_TOKEN_BRIDGE` | `1` | runtime | `0` で legacy host token bridge に戻す |

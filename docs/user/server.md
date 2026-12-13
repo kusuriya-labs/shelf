@@ -221,7 +221,7 @@ request 1 個あたりの生成予算（推論予算）は `--inference-budget-t
   Queued になり、Active の完了後に admission される。
 - tool calling / sampling / cancel は DFlash2 経路でも利用できる。
 - `--dflash2-adaptive` は要求ごとに DFlash2 の受理率から検証幅を決める。
-  同時に decode する要求が 11 件までなら `--dflash2-drafts` の解決値まで増やせる。
+  検証の行予算の範囲で、同時に decode する要求が 11 件までなら `--dflash2-drafts` の解決値まで増やせる。
   12 件以上のラウンドでは最大 4 に制限する。適応制御対象の要求が終了すると stderr に
   `DFLASH2_ADAPTIVE_SESSION` が出る。`request_id` で stdio の `done` と対応付けられる。
   各フィールドの意味は [compute の DFlash2 設定](compute.md) を参照。
@@ -230,9 +230,9 @@ request 1 個あたりの生成予算（推論予算）は `--inference-budget-t
   生成列が一致しない場合がある。verify 経路切替・`--dflash2-adaptive` の上限上書き・
   `SHELF_DFLASH2_PREFILL_ROWS` などの環境変数は [env_vars.md](env_vars.md#5-dflash2-投機デコード) を参照。
 
-TP=1 で drafter の block size が 8 または 16、sliding window が 256 以上の場合、prefill の
+TP 数にかかわらず、drafter の block size が 8 または 16、sliding window が 256 以上の場合、prefill の
 context 構築は既定で最大 256 行ずつ処理する（`--dflash2-prefill-rows 8` または
-`SHELF_DFLASH2_PREFILL_ROWS=8` で従来の処理に戻せる。block size 16 では `--dflash2-prefill-rows 16` も同じ意味を持つ）。TP>1 または上記の drafter 条件を
+`SHELF_DFLASH2_PREFILL_ROWS=8` で従来の処理に戻せる。block size 16 では `--dflash2-prefill-rows 16` も同じ意味を持つ）。上記の drafter 条件を
 満たさない場合は従来の処理に戻る。
 
 Qwen3.8-27B-DFlash2、同時 request 1 件では追加 scratch は 16.953 MiB。KV の自動予算は

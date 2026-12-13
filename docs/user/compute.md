@@ -333,7 +333,7 @@ PLE 状態を持つ Qwen4-35B-A3B のターゲットではチェーン検証を�
 初期値は `min(5, --dflash2-drafts の解決値)`。受理率が高い状態が続くと設定した draft 数まで、
 低い状態が続くと `2` まで一段ずつ変わる。設定値が `1` の場合はその値を使う。
 同時に decode する要求が 12 件以上のラウンドでは、上限は `min(4, 設定値)` になる。
-`Qwen4-35B-A3B` の ROTG4 チェーン検証で Verify Megakernel が利用できる場合は、通常の候補数を合計 64 行の予算に合わせる。8 要求では最大 7 個、16 要求では最大 3 個、33 要求以上では候補数が 0 になる。
+Qwen4-35B-A3B の ROTG4 チェーン検証で Verify Megakernel を利用できる場合、stdio の自動予算は最大 16 行となる。実効予算が 16 行なら、4 要求で 1 件あたり 3 候補を検証でき、6 要求以上で通常デコードに移る。正の `--spec-verify-budget` または `--spec-budget-policy balanced|concentrate` を指定すると、この自動切り替えは行わない。
 11 件以下に戻ると、受理率と予算に応じて再び設定値まで増やせる。
 単発 CLI の `DFLASH2_ADAPTIVE_SESSION` には有効な観測回数（`samples`）、受理率の指数移動平均
 （`acc_ema`）、切替回数（`switches`）、終了時点の制御器の幅（`final_k`）が出る。
@@ -365,7 +365,7 @@ stdio serving の DFlash2 verify は単一 request でも既定で lossy chunk �
 
 stdio serving の prefill 行数、環境変数、追加メモリは
 [server の DFlash2 設定](server.md#dflash2-speculative-decoding)を参照。
-単発推論にはこの設定を適用しない。
+この事前充填の設定は単発推論にも適用する。
 
 ### 日本語他言語混入抑止ガード（`--ja-langmix-guard`）
 
