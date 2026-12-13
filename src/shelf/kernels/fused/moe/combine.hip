@@ -618,7 +618,7 @@ __device__ __forceinline__ uint32_t combine_pack_i8x4(
 }
 
 template <bool kWithRmsNorm, bool kQuantInt8G32, bool kWithInject>
-__global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_hc4_single_kernel(
+__device__ __forceinline__ void moe_combine_hyper_apply_hc4_single_body(
     MoeCombineHyperApplyArgs args) {
     constexpr uint32_t kHc = 4u;
     const uint32_t t = blockIdx.x;
@@ -819,6 +819,30 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_h
         }
     }
 }
+
+template <bool kWithRmsNorm, bool kQuantInt8G32, bool kWithInject>
+__global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_hc4_single_kernel(
+    MoeCombineHyperApplyArgs args) {
+    moe_combine_hyper_apply_hc4_single_body<kWithRmsNorm, kQuantInt8G32, kWithInject>(args);
+}
+
+#if defined(SHELF_GPU_MCU_HSACO)
+extern "C" __global__ __launch_bounds__(kCombineVec8Threads)
+void shelf_gpu_mcu_moe_combine_hyper_apply_hc4(
+    const MoeCombineHyperApplyArgs* args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    moe_combine_hyper_apply_hc4_single_body<false, false, false>(*args);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(kCombineVec8Threads)
+void shelf_gpu_mcu_moe_combine_hyper_apply_hc4_rmsnorm(
+    const MoeCombineHyperApplyArgs* args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    moe_combine_hyper_apply_hc4_single_body<true, false, false>(*args);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+#endif
 
 template <bool kWithRmsNorm>
 __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_general_kernel(

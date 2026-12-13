@@ -40,9 +40,11 @@ struct GpuMcuFsmRunContext {
     uint64_t max_ahead_total = 0;
     uint64_t wrap_total = 0;
     uint64_t chain_issued_blocks = 0;
+    uint64_t chain_issued_blocks_aux = 0;
     uint64_t sync_wait_ticks_total = 0;
     uint64_t cached_read = 0;
     uint32_t chain_prev_was_chained = 0;
+    uint32_t chain_prev_was_chained_aux = 0;
     uint32_t write_base_valid = 0;
     uint32_t region_seq = 0;
     uint32_t resume_pc = 0;

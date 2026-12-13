@@ -21,6 +21,13 @@ Result<OptimizedLaunchResult> try_launch_moe_mcu_dynamic(
     HostExecutionContext& ctx,
     hipStream_t stream);
 
+Result<OptimizedLaunchResult> try_launch_moe_subblock_mcu(
+    const ::shelf::runtime::Program& program,
+    size_t dispatch_index,
+    size_t dispatch_end,
+    HostExecutionContext& ctx,
+    hipStream_t stream);
+
 Status shutdown_mcu_moe_runtime() noexcept;
 
 }

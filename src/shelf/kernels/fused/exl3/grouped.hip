@@ -2294,7 +2294,7 @@ namespace {
 constexpr uint32_t kGateUpThreads = 512u;
 constexpr uint32_t kGateUpReduceThreads = 256u;
 
-template <uint32_t kNTiles, uint32_t RateX2, bool kPairK>
+template <uint32_t kNTiles, uint32_t RateX2, bool kPairK, bool kNMajor = false>
 __device__ __forceinline__ void gemm_mul24_grouped_gate_up_swiglu_body(
     Exl3GemmArgs gate,
     Exl3GemmArgs up,
@@ -2343,6 +2343,7 @@ __device__ __forceinline__ void gemm_mul24_grouped_gate_up_swiglu_body(
     const uint32_t n_tiles_total = args.out_features / 16u;
     const uint32_t* trellis = static_cast<const uint32_t*>(args.trellis);
     const uint32_t k_chunks = args.k / 128u;
+    const uint32_t k_tiles = args.k / 16u;
     const uint32_t n_tile = blockIdx.x * kNTilesPerBlock + w * kNTiles;
 
     constexpr uint32_t kWords = 4u * RateX2;
@@ -2462,8 +2463,9 @@ __device__ __forceinline__ void gemm_mul24_grouped_gate_up_swiglu_body(
                         const uint32_t ks = kh * 4u + j;
 #pragma unroll
                         for (uint32_t t = 0u; t < kNTiles; ++t) {
-                            const uint32_t* tile =
-                                trellis + (static_cast<uint64_t>(first_kc * 8u + ks) * n_tiles_total + n_tile + t) * 32u;
+                            const uint32_t* tile = trellis +
+                                (kNMajor ? static_cast<uint64_t>(n_tile + t) * k_tiles + first_kc * 8u + ks
+                                         : static_cast<uint64_t>(first_kc * 8u + ks) * n_tiles_total + n_tile + t) * 32u;
                             tw_buf[t][j] = tile[lane];
                         }
                     }
@@ -2652,8 +2654,9 @@ __device__ __forceinline__ void gemm_mul24_grouped_gate_up_swiglu_body(
                     const uint32_t ks = kh * 4u + j;
 #pragma unroll
                     for (uint32_t t = 0u; t < kNTiles; ++t) {
-                        const uint32_t* tile =
-                            trellis + (static_cast<uint64_t>(first_kc * 8u + ks) * n_tiles_total + n_tile + t) * 32u;
+                        const uint32_t* tile = trellis +
+                            (kNMajor ? static_cast<uint64_t>(n_tile + t) * k_tiles + first_kc * 8u + ks
+                                     : static_cast<uint64_t>(first_kc * 8u + ks) * n_tiles_total + n_tile + t) * 32u;
                         tw_buf[t][j] = tile[lane];
                     }
                 }
@@ -2815,7 +2818,7 @@ void gemm_mul24_grouped_kernel_gate_up_swiglu(
         gate, up, act_output, act_row_stride, bf16_intermediate);
 }
 
-template <uint32_t RateX2, bool kPairK>
+template <uint32_t RateX2, bool kPairK, bool kNMajor = false>
 __device__ __forceinline__ void gemm_mul24_grouped_gate_up_swiglu_splitk_body(
     Exl3GemmArgs gate,
     Exl3GemmArgs up,
@@ -2859,6 +2862,7 @@ __device__ __forceinline__ void gemm_mul24_grouped_gate_up_swiglu_splitk_body(
     const uint32_t n_tiles_total = args.out_features / 16u;
     const uint32_t* trellis = static_cast<const uint32_t*>(args.trellis);
     const uint32_t k_chunks = args.k / 128u;
+    const uint32_t k_tiles = args.k / 16u;
     const uint32_t kc_begin = (k_chunks * split_idx) / splits;
     const uint32_t kc_end = (k_chunks * (split_idx + 1u)) / splits;
     const uint32_t n_tile = blockIdx.x * kNTilesPerBlock + w;
@@ -2955,8 +2959,9 @@ __device__ __forceinline__ void gemm_mul24_grouped_gate_up_swiglu_splitk_body(
 #pragma unroll
                     for (uint32_t j = 0u; j < 4u; ++j) {
                         const uint32_t ks = kh * 4u + j;
-                        const uint32_t* tile =
-                            trellis + (static_cast<uint64_t>(first_kc * 8u + ks) * n_tiles_total + n_tile) * 32u;
+                        const uint32_t* tile = trellis +
+                            (kNMajor ? static_cast<uint64_t>(n_tile) * k_tiles + first_kc * 8u + ks
+                                     : static_cast<uint64_t>(first_kc * 8u + ks) * n_tiles_total + n_tile) * 32u;
                         tw_buf[j] = tile[lane];
                     }
 #pragma unroll
@@ -3048,8 +3053,9 @@ __device__ __forceinline__ void gemm_mul24_grouped_gate_up_swiglu_splitk_body(
 #pragma unroll
                 for (uint32_t j = 0u; j < 4u; ++j) {
                     const uint32_t ks = kh * 4u + j;
-                    const uint32_t* tile =
-                        trellis + (static_cast<uint64_t>(first_kc * 8u + ks) * n_tiles_total + n_tile) * 32u;
+                    const uint32_t* tile = trellis +
+                        (kNMajor ? static_cast<uint64_t>(n_tile) * k_tiles + first_kc * 8u + ks
+                                 : static_cast<uint64_t>(first_kc * 8u + ks) * n_tiles_total + n_tile) * 32u;
                     tw_buf[j] = tile[lane];
                 }
 #pragma unroll
@@ -3396,7 +3402,17 @@ extern "C" __global__ __launch_bounds__(kGateUpThreads)
 void shelf_gpu_mcu_exl3_grouped_gate_up_swiglu_r8_nt1(
     const ::shelf::runtime::gpu_mcu::McuExl3GateUpSwigluArgs* args) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
-    gemm_mul24_grouped_gate_up_swiglu_body<1u, 8u, true>(
+    gemm_mul24_grouped_gate_up_swiglu_body<1u, 8u, true, false>(
+        args->gate, args->up, args->act_output, args->act_row_stride,
+        args->bf16_intermediate);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(kGateUpThreads)
+void shelf_gpu_mcu_exl3_grouped_gate_up_swiglu_r8_nt1_nmajor(
+    const ::shelf::runtime::gpu_mcu::McuExl3GateUpSwigluArgs* args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    gemm_mul24_grouped_gate_up_swiglu_body<1u, 8u, true, true>(
         args->gate, args->up, args->act_output, args->act_row_stride,
         args->bf16_intermediate);
     ::shelf::runtime::gpu_mcu::mcu_chain_done();
@@ -3416,7 +3432,16 @@ extern "C" __global__ __launch_bounds__(kGateUpThreads)
 void shelf_gpu_mcu_exl3_grouped_gate_up_swiglu_splitk_r8(
     const ::shelf::runtime::gpu_mcu::McuExl3GateUpSwigluArgs* args) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
-    gemm_mul24_grouped_gate_up_swiglu_splitk_body<8u, true>(
+    gemm_mul24_grouped_gate_up_swiglu_splitk_body<8u, true, false>(
+        args->gate, args->up, args->split_partial, args->row_stride_p);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(kGateUpThreads)
+void shelf_gpu_mcu_exl3_grouped_gate_up_swiglu_splitk_r8_nmajor(
+    const ::shelf::runtime::gpu_mcu::McuExl3GateUpSwigluArgs* args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    gemm_mul24_grouped_gate_up_swiglu_splitk_body<8u, true, true>(
         args->gate, args->up, args->split_partial, args->row_stride_p);
     ::shelf::runtime::gpu_mcu::mcu_chain_done();
 }
@@ -3436,6 +3461,13 @@ extern "C" __global__ __launch_bounds__(kThreads)
 void shelf_gpu_mcu_exl3_grouped_down_r8_nt1(const Exl3GemmArgs* args) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
     gemm_mul24_grouped_body<1u, 1u, 8u, false, false>(*args);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(kThreads)
+void shelf_gpu_mcu_exl3_grouped_down_r8_nt1_nmajor(const Exl3GemmArgs* args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    gemm_mul24_grouped_body<1u, 1u, 8u, false, true>(*args);
     ::shelf::runtime::gpu_mcu::mcu_chain_done();
 }
 

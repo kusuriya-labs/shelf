@@ -106,6 +106,7 @@ struct DeviceAqlQueueView {
     void* queue_ptr = nullptr;
     void* ring_base = nullptr;
     uint64_t doorbell_handle = 0;
+    uint64_t hw_doorbell_addr = 0;
     uint32_t size = 0;
     volatile uint64_t* write_index = nullptr;
     volatile uint64_t* read_index = nullptr;
@@ -328,6 +329,13 @@ struct AmdSignalDoorbell {
 __device__ __forceinline__ void ring_aql_doorbell(
     const DeviceAqlQueueView& queue,
     uint64_t last_valid_packet) {
+    if (queue.hw_doorbell_addr != 0ull) {
+        __atomic_store_n(
+            reinterpret_cast<volatile unsigned int*>(queue.hw_doorbell_addr),
+            static_cast<unsigned int>(last_valid_packet),
+            __ATOMIC_RELEASE);
+        return;
+    }
     auto* sig = reinterpret_cast<AmdSignalDoorbell*>(queue.doorbell_handle);
     if (sig->kind == -1) {
         __atomic_store_n(
@@ -501,7 +509,6 @@ __device__ __forceinline__ uint32_t gpu_mcu_aql_commit_packet(
     bool publish_write_index,
     bool barrier,
     bool signal_doorbell) {
-    __threadfence_system();
     uint32_t dw0 = staged.publish_dw0;
     if (!barrier) {
         dw0 &= ~(1u << kAqlDw0BarrierBit);
@@ -509,7 +516,7 @@ __device__ __forceinline__ uint32_t gpu_mcu_aql_commit_packet(
     aql_publish_dw0(staged.packet, dw0);
     if (publish_write_index) {
         __scoped_atomic_store_n(queue.write_index, new_write_index,
-                                __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+                                __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
     }
     if (signal_doorbell) {
         ring_aql_doorbell(queue, new_write_index - 1u);

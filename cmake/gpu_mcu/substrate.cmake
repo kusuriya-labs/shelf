@@ -79,6 +79,14 @@ shelf_embed_gpu_mcu_worker_hsaco(
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(
+    bf16_linear_pair
+    src/shelf/kernels/fused/bf16_linear_pair.hip
+    shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/bf16_linear_pair.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/bf16_exact_rows_device.h"
+)
+
+shelf_embed_gpu_mcu_worker_hsaco(
     micro_fsm
     src/shelf/runtime/gpu_mcu/execution/micro_fsm.hip
     shelf_gpu_mcu

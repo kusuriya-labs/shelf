@@ -580,6 +580,15 @@ Result<GpuMcuAqlQueue> GpuMcuAqlQueue::create_impl(
     impl->view.queue_ptr = impl->queue;
     impl->view.ring_base = impl->queue->base_address;
     impl->view.doorbell_handle = impl->queue->doorbell_signal.handle;
+    impl->view.hw_doorbell_addr = 0ull;
+    if (impl->view.doorbell_handle != 0ull) {
+        const auto* sig =
+            reinterpret_cast<const AmdSignalDoorbell*>(impl->view.doorbell_handle);
+        if (sig->kind == -1) {
+            impl->view.hw_doorbell_addr =
+                reinterpret_cast<uint64_t>(sig->hardware_doorbell_ptr);
+        }
+    }
     impl->view.size = impl->queue->size;
     impl->view.write_index = reinterpret_cast<volatile uint64_t*>(
         reinterpret_cast<char*>(impl->queue) + kAmdQueueWriteIndexOffset);

@@ -39,12 +39,15 @@ enum : uint32_t {
     kMcuNodeWaitChain = 1u << 7,
     kMcuNodeChainSignal = 1u << 8,
     kMcuNodeInWgpRouter = 1u << 9,
+    kMcuNodeChainLane1 = 1u << 10,
+    kMcuNodeInWgpCombineHc4 = 1u << 11,
 };
 
 enum : uint32_t {
     kMcuWgpCmdContinue = 0u,
     kMcuWgpCmdExit = 1u,
     kMcuWgpCmdMoeDecodePlan = 2u,
+    kMcuWgpCmdMoeCombineHc4 = 3u,
 };
 
 enum : uint32_t {

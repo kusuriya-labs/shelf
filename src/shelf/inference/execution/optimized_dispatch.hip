@@ -3366,6 +3366,10 @@ Result<OptimizedLaunchResult> try_launch_optimized(
         case KernelId::LINEAR_MXFP4_W4A8:
             return try_launch_linear_mxfp4(program, b, ctx, stream);
         case KernelId::MOE_ROUTER: {
+            auto mcu_sub = try_launch_moe_subblock_mcu(program, dispatch_index, dispatch_end,
+                                                       ctx, stream);
+            if (!mcu_sub.ok() || mcu_sub.value().kind == OptimizedLaunchKind::Launched)
+                return mcu_sub;
             auto mcu_dyn = try_launch_moe_mcu_dynamic(program, dispatch_index, dispatch_end,
                                                       ctx, stream);
             if (!mcu_dyn.ok() || mcu_dyn.value().kind == OptimizedLaunchKind::Launched)

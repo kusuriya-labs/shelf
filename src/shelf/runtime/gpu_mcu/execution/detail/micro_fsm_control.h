@@ -1,14 +1,16 @@
 __device__ __forceinline__ uint32_t mcu_supervisor_step(
-    GpuMcuFsmState* state,
+    GpuMcuFsmState* host_state,
+    GpuMcuFsmState* cfg,
+    GpuMcuFsmRunContext* lds_ctx,
     GpuMcuRetainedPacket* lds,
     McuWgpMailbox* mb) {
-    GpuMcuFsmRunContext& ctx =
-        state->device_run_ctx != nullptr ? *state->device_run_ctx : state->run_ctx;
-    const bool fast_agent = state->external_signal_agent_scope != 0u;
-    const uint32_t idle_sleep = state->idle_sleep;
+    GpuMcuFsmRunContext& ctx = *lds_ctx;
+    const bool fast_agent = cfg->external_signal_agent_scope != 0u;
+    const uint32_t idle_sleep = cfg->idle_sleep;
     for (;;) {
         if (!fast_agent || (ctx.iterations & 0xffu) == 0u) {
-            if (__scoped_atomic_load_n(&state->stop_requested, __ATOMIC_ACQUIRE,
+            if (__scoped_atomic_load_n(&host_state->stop_requested,
+                                       __ATOMIC_ACQUIRE,
                                        __MEMORY_SCOPE_SYSTEM) != 0u) {
                 return kMcuWgpCmdExit;
             }
@@ -16,12 +18,12 @@ __device__ __forceinline__ uint32_t mcu_supervisor_step(
         ++ctx.iterations;
         if (!fast_agent && (ctx.iterations & 0x3ffu) == 0u) {
             ++ctx.heartbeat;
-            mcu_publish_counter(&state->heartbeat, ctx.heartbeat);
-            mcu_publish_counter(&state->iterations, ctx.iterations);
+            mcu_publish_counter(&host_state->heartbeat, ctx.heartbeat);
+            mcu_publish_counter(&host_state->iterations, ctx.iterations);
         }
-        const uint32_t rc = mcu_run_once(state, lds, mb);
-        if (rc == kMcuWgpCmdMoeDecodePlan) {
-            return kMcuWgpCmdMoeDecodePlan;
+        const uint32_t rc = mcu_run_once(host_state, cfg, lds_ctx, lds, mb);
+        if (rc == kMcuWgpCmdMoeDecodePlan || rc == kMcuWgpCmdMoeCombineHc4) {
+            return rc;
         }
         if (rc != 0u) continue;
         if (idle_sleep >= 64u) {
@@ -36,41 +38,52 @@ __device__ __forceinline__ uint32_t mcu_supervisor_step(
     }
 }
 
-__device__ __forceinline__ void gpu_mcu_fsm_kernel_body(GpuMcuFsmState* state) {
+__device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
+    GpuMcuFsmState* host_state) {
     extern __shared__ unsigned char shared_bytes[];
     auto* lds = reinterpret_cast<GpuMcuRetainedPacket*>(shared_bytes);
+    __shared__ alignas(64) unsigned char lds_cfg_bytes[sizeof(GpuMcuFsmState)];
+    __shared__ alignas(64) unsigned char lds_ctx_bytes[sizeof(GpuMcuFsmRunContext)];
     __shared__ McuWgpMailbox wgp_mb;
+    auto* cfg = reinterpret_cast<GpuMcuFsmState*>(lds_cfg_bytes);
+    auto* lds_ctx = reinterpret_cast<GpuMcuFsmRunContext*>(lds_ctx_bytes);
 
-    if (state->template_source != 0u && state->retained_count != 0u) {
-        const uint32_t lanes = blockDim.x;
-        if (state->copy_lanes <= 1u) {
-            if (threadIdx.x == 0u) {
-                for (uint32_t i = 0; i < state->retained_count; ++i) {
-                    lds[i] = state->retained_vram[i];
-                }
-            }
-        } else {
-            for (uint32_t i = threadIdx.x; i < state->retained_count; i += lanes) {
-                lds[i] = state->retained_vram[i];
-            }
-        }
-    }
     if (threadIdx.x == 0u) {
-        GpuMcuFsmRunContext& ctx =
-            state->device_run_ctx != nullptr ? *state->device_run_ctx : state->run_ctx;
-        ctx = GpuMcuFsmRunContext{};
+        *cfg = *host_state;
+        *lds_ctx = GpuMcuFsmRunContext{};
         wgp_mb.cmd = kMcuWgpCmdContinue;
         wgp_mb.out_active_groups = 0u;
         wgp_mb.out_max_rows = 0u;
         wgp_mb.router_args = nullptr;
-        __scoped_atomic_store_n(&state->started, 1u, __ATOMIC_RELEASE,
+        wgp_mb.combine_args = nullptr;
+    }
+    __syncthreads();
+
+    if (cfg->template_source != 0u && cfg->retained_count != 0u) {
+        const uint32_t lanes = blockDim.x;
+        if (cfg->copy_lanes <= 1u) {
+            if (threadIdx.x == 0u) {
+                for (uint32_t i = 0; i < cfg->retained_count; ++i) {
+                    lds[i] = cfg->retained_vram[i];
+                }
+            }
+        } else {
+            for (uint32_t i = threadIdx.x; i < cfg->retained_count; i += lanes) {
+                lds[i] = cfg->retained_vram[i];
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        __scoped_atomic_store_n(&host_state->started, 1u, __ATOMIC_RELEASE,
                                 __MEMORY_SCOPE_SYSTEM);
     }
     __syncthreads();
 
     for (;;) {
         if (threadIdx.x == 0u) {
-            wgp_mb.cmd = mcu_supervisor_step(state, lds, &wgp_mb);
+            wgp_mb.cmd =
+                mcu_supervisor_step(host_state, cfg, lds_ctx, lds, &wgp_mb);
         }
         __syncthreads();
         const uint32_t cmd = wgp_mb.cmd;
@@ -79,25 +92,29 @@ __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(GpuMcuFsmState* state) {
         }
         if (cmd == kMcuWgpCmdMoeDecodePlan) {
             mcu_in_wgp_moe_decode_plan(&wgp_mb);
+        } else if (cmd == kMcuWgpCmdMoeCombineHc4) {
+            mcu_in_wgp_moe_combine_hc4(&wgp_mb);
         }
         __syncthreads();
     }
 
     if (threadIdx.x == 0u) {
-        GpuMcuFsmRunContext& ctx =
-            state->device_run_ctx != nullptr ? *state->device_run_ctx : state->run_ctx;
-        mcu_publish_counter(&state->dispatches_committed, ctx.dispatches_committed);
-        mcu_publish_counter(&state->completions_observed, ctx.completions_observed);
-        mcu_publish_counter(&state->sync_wait_ticks, ctx.sync_wait_ticks_total);
-        mcu_publish_counter(&state->plans_started, ctx.plans_started);
-        __scoped_atomic_store_n(&state->supervisor, ctx.supervisor,
+        mcu_publish_counter(&host_state->dispatches_committed,
+                            lds_ctx->dispatches_committed);
+        mcu_publish_counter(&host_state->completions_observed,
+                            lds_ctx->completions_observed);
+        mcu_publish_counter(&host_state->sync_wait_ticks,
+                            lds_ctx->sync_wait_ticks_total);
+        mcu_publish_counter(&host_state->plans_started, lds_ctx->plans_started);
+        __scoped_atomic_store_n(&host_state->supervisor, lds_ctx->supervisor,
                                 __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-        __scoped_atomic_store_n(&state->started, 0u, __ATOMIC_RELEASE,
+        __scoped_atomic_store_n(&host_state->started, 0u, __ATOMIC_RELEASE,
                                 __MEMORY_SCOPE_SYSTEM);
     }
 }
 
-__global__ void gpu_mcu_fsm_kernel(GpuMcuFsmState* state) {
+__global__ __launch_bounds__(256, 1) void gpu_mcu_fsm_kernel(
+    GpuMcuFsmState* state) {
     gpu_mcu_fsm_kernel_body(state);
 }
 

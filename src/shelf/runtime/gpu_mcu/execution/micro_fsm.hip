@@ -4,8 +4,11 @@
 #include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
 #include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
 
+#include <hip/hip_bf16.h>
+
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>

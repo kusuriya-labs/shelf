@@ -38,22 +38,33 @@ __device__ __noinline__ bool mcu_apply_chain_record(
         grid_override_z != 0u ? grid_override_z : var.workgroup_count_z;
     const uint64_t blocks = gx * gy * gz;
 
-    const bool use_barrier_zero = eligible && (ctx->chain_prev_was_chained != 0u);
-    const uint64_t target = ctx->chain_issued_blocks;
+    const bool lane1 = (node_flags & kMcuNodeChainLane1) != 0u;
+    uint64_t* const ctr =
+        lane1 ? (state->chain_counter + 1) : state->chain_counter;
+    uint64_t& issued =
+        lane1 ? ctx->chain_issued_blocks_aux : ctx->chain_issued_blocks;
+    uint32_t& prev =
+        lane1 ? ctx->chain_prev_was_chained_aux : ctx->chain_prev_was_chained;
+
+    const bool use_barrier_zero =
+        eligible &&
+        (ctx->chain_prev_was_chained != 0u ||
+         ctx->chain_prev_was_chained_aux != 0u || lane1);
+    const uint64_t target = issued;
 
     rec->magic = kMcuChainMagic;
     rec->target = target;
-    rec->ctr = state->chain_counter;
-    rec->check = mcu_chain_compute_check(kMcuChainMagic, target,
-                                         state->chain_counter);
+    rec->ctr = ctr;
+    rec->check = mcu_chain_compute_check(kMcuChainMagic, target, ctr);
 
-    ctx->chain_issued_blocks = target + blocks;
-    ctx->chain_prev_was_chained = eligible ? 1u : 0u;
+    issued = target + blocks;
+    prev = eligible ? 1u : 0u;
     return use_barrier_zero;
 }
 
 __device__ __noinline__ uint32_t mcu_resolve_moe_dynamic_rule(
-    GpuMcuFsmState* state,
+    GpuMcuFsmState* host_state,
+    const GpuMcuFsmState* state,
     GpuMcuFsmRunContext* ctx,
     uint32_t pc,
     uint32_t node_flags,
@@ -68,14 +79,14 @@ __device__ __noinline__ uint32_t mcu_resolve_moe_dynamic_rule(
         while (__hip_atomic_load(state->chain_counter, __ATOMIC_RELAXED,
                                  __HIP_MEMORY_SCOPE_AGENT) < target) {
             if ((spins & kMcuCompletionStopCheckMask) == 0u) {
-                if (__scoped_atomic_load_n(&state->stop_requested,
+                if (__scoped_atomic_load_n(&host_state->stop_requested,
                                            __ATOMIC_ACQUIRE,
                                            __MEMORY_SCOPE_SYSTEM) != 0u) {
                     return 2u;
                 }
             }
             if (++spins >= kMcuCompletionSpinLimit) {
-                mcu_fault(state, McuFaultCode::completion_generation_mismatch,
+                mcu_fault(host_state, McuFaultCode::completion_generation_mismatch,
                           pc, rule_idx, generation);
                 return 1u;
             }
@@ -84,21 +95,21 @@ __device__ __noinline__ uint32_t mcu_resolve_moe_dynamic_rule(
     } else {
         GpuMcuDeviceCompletion* completions = state->completions;
         if (completions == nullptr || completion_slot >= state->completion_count) {
-            mcu_fault(state, McuFaultCode::invalid_node, pc, rule_idx, generation);
+            mcu_fault(host_state, McuFaultCode::invalid_node, pc, rule_idx, generation);
             return 1u;
         }
         uint64_t spins = 0u;
         while (!gpu_mcu_device_completion_matches(completions + completion_slot,
                                                   generation)) {
             if ((spins & kMcuCompletionStopCheckMask) == 0u) {
-                if (__scoped_atomic_load_n(&state->stop_requested,
+                if (__scoped_atomic_load_n(&host_state->stop_requested,
                                            __ATOMIC_ACQUIRE,
                                            __MEMORY_SCOPE_SYSTEM) != 0u) {
                     return 2u;
                 }
             }
             if (++spins >= kMcuCompletionSpinLimit) {
-                mcu_fault(state, McuFaultCode::completion_generation_mismatch,
+                mcu_fault(host_state, McuFaultCode::completion_generation_mismatch,
                           pc, rule_idx, generation);
                 return 1u;
             }
@@ -114,22 +125,22 @@ __device__ __noinline__ uint32_t mcu_resolve_moe_dynamic_rule(
 
     if (state->moe_rules == nullptr || rule_idx >= state->moe_rule_count ||
         state->runtime_node_bindings == nullptr) {
-        mcu_fault(state, McuFaultCode::invalid_node, pc, rule_idx, generation);
+        mcu_fault(host_state, McuFaultCode::invalid_node, pc, rule_idx, generation);
         return 1u;
     }
     const McuMoEDynamicRule& rule = state->moe_rules[rule_idx];
     if (rule.hit_count_ptr == nullptr) {
-        mcu_fault(state, McuFaultCode::invalid_node, pc, rule_idx, generation);
+        mcu_fault(host_state, McuFaultCode::invalid_node, pc, rule_idx, generation);
         return 1u;
     }
 
     uint32_t active_groups = *rule.hit_count_ptr;
     if (active_groups > rule.group_capacity) {
 #if !defined(NDEBUG)
-        mcu_fault(state, McuFaultCode::invalid_node, pc, rule_idx, active_groups);
+        mcu_fault(host_state, McuFaultCode::invalid_node, pc, rule_idx, active_groups);
         return 1u;
 #else
-        mcu_log_fault(state, McuFaultCode::invalid_node, pc, rule_idx, active_groups);
+        mcu_log_fault(host_state, McuFaultCode::invalid_node, pc, rule_idx, active_groups);
         active_groups = rule.group_capacity;
 #endif
     }
@@ -164,23 +175,24 @@ __device__ __noinline__ uint32_t mcu_resolve_moe_dynamic_rule(
 }
 
 __device__ __noinline__ uint32_t mcu_apply_moe_dynamic_bindings(
-    GpuMcuFsmState* state,
+    GpuMcuFsmState* host_state,
+    const GpuMcuFsmState* state,
     uint32_t pc,
     uint32_t rule_idx,
     uint32_t active_groups,
     uint32_t max_rows) {
     if (state->moe_rules == nullptr || rule_idx >= state->moe_rule_count ||
         state->runtime_node_bindings == nullptr) {
-        mcu_fault(state, McuFaultCode::invalid_node, pc, rule_idx, active_groups);
+        mcu_fault(host_state, McuFaultCode::invalid_node, pc, rule_idx, active_groups);
         return 1u;
     }
     const McuMoEDynamicRule& rule = state->moe_rules[rule_idx];
     if (active_groups > rule.group_capacity) {
 #if !defined(NDEBUG)
-        mcu_fault(state, McuFaultCode::invalid_node, pc, rule_idx, active_groups);
+        mcu_fault(host_state, McuFaultCode::invalid_node, pc, rule_idx, active_groups);
         return 1u;
 #else
-        mcu_log_fault(state, McuFaultCode::invalid_node, pc, rule_idx, active_groups);
+        mcu_log_fault(host_state, McuFaultCode::invalid_node, pc, rule_idx, active_groups);
         active_groups = rule.group_capacity;
 #endif
     }
@@ -206,25 +218,31 @@ __device__ __noinline__ uint32_t mcu_apply_moe_dynamic_bindings(
 }
 
 __device__ __noinline__ uint32_t mcu_wait_chain_counter(
-    GpuMcuFsmState* state,
+    GpuMcuFsmState* host_state,
+    const GpuMcuFsmState* state,
     const GpuMcuFsmRunContext* ctx,
-    uint32_t pc) {
+    uint32_t pc,
+    uint32_t node_flags) {
     if (state->chain_enabled == 0u || state->chain_counter == nullptr) {
         return 0u;
     }
-    const uint64_t target = ctx->chain_issued_blocks;
+    const bool lane1 = (node_flags & kMcuNodeChainLane1) != 0u;
+    uint64_t* const ctr =
+        lane1 ? (state->chain_counter + 1) : state->chain_counter;
+    const uint64_t target =
+        lane1 ? ctx->chain_issued_blocks_aux : ctx->chain_issued_blocks;
     uint64_t spins = 0u;
-    while (__hip_atomic_load(state->chain_counter, __ATOMIC_RELAXED,
+    while (__hip_atomic_load(ctr, __ATOMIC_RELAXED,
                              __HIP_MEMORY_SCOPE_AGENT) < target) {
         if ((spins & kMcuCompletionStopCheckMask) == 0u) {
-            if (__scoped_atomic_load_n(&state->stop_requested,
+            if (__scoped_atomic_load_n(&host_state->stop_requested,
                                        __ATOMIC_ACQUIRE,
                                        __MEMORY_SCOPE_SYSTEM) != 0u) {
                 return 2u;
             }
         }
         if (++spins >= kMcuCompletionSpinLimit) {
-            mcu_fault(state, McuFaultCode::completion_generation_mismatch,
+            mcu_fault(host_state, McuFaultCode::completion_generation_mismatch,
                       pc, 0u, static_cast<uint32_t>(target));
             return 1u;
         }
@@ -235,7 +253,8 @@ __device__ __noinline__ uint32_t mcu_wait_chain_counter(
 }
 
 __device__ __forceinline__ void mcu_flush_doorbell(
-    GpuMcuFsmState* state,
+    GpuMcuFsmState* host_state,
+    bool log_enabled,
     const DeviceAqlQueueView& queue,
     uint32_t pc,
     uint64_t last_published_slot,
@@ -245,10 +264,11 @@ __device__ __forceinline__ void mcu_flush_doorbell(
     uint32_t debug_record_count,
     uint64_t dispatch_seq) {
     if (pending_doorbell == 0u) return;
-    __threadfence_system();
     ring_aql_doorbell(queue, last_published_slot);
-    mcu_log_event(state, McuLogEvent::DispatchDoorbell, pc, 0u, 0u, 0u,
-                  last_published_slot, pending_doorbell);
+    if (log_enabled) {
+        if (log_enabled) mcu_log_event(host_state, McuLogEvent::DispatchDoorbell, pc, 0u, 0u, 0u,
+                      last_published_slot, pending_doorbell);
+    }
     if (debug_records != nullptr && debug_record_count != 0u &&
         dispatch_seq != 0u) {
         McuDispatchRecord& rec =
@@ -260,12 +280,15 @@ __device__ __forceinline__ void mcu_flush_doorbell(
     pending_doorbell = 0u;
 }
 
-__device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
-                                                 GpuMcuRetainedPacket* lds,
-                                                 McuWgpMailbox* mb) {
-    GpuMcuFsmRunContext& ctx =
-        state->device_run_ctx != nullptr ? *state->device_run_ctx : state->run_ctx;
+__device__ __forceinline__ uint32_t mcu_run_once(
+    GpuMcuFsmState* host_state,
+    GpuMcuFsmState* state,
+    GpuMcuFsmRunContext* lds_ctx,
+    GpuMcuRetainedPacket* lds,
+    McuWgpMailbox* mb) {
+    GpuMcuFsmRunContext& ctx = *lds_ctx;
     const bool fast_agent = state->external_signal_agent_scope != 0u;
+    const bool log_enabled = state->log_enabled != 0u;
     const bool publish_host_telemetry =
         !fast_agent || state->debug_records != nullptr || state->timing != nullptr;
     const DeviceAqlQueueView queue = state->queue;
@@ -303,12 +326,12 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
         supervisor = McuSupervisorState::idle;
     }
     if (publish_host_telemetry) {
-        __scoped_atomic_store_n(&state->supervisor,
+        __scoped_atomic_store_n(&host_state->supervisor,
                                 static_cast<uint32_t>(supervisor), __ATOMIC_RELEASE,
                                 __MEMORY_SCOPE_SYSTEM);
     }
     if (!fast_agent &&
-        __scoped_atomic_load_n(&state->stop_requested, __ATOMIC_ACQUIRE,
+        __scoped_atomic_load_n(&host_state->stop_requested, __ATOMIC_ACQUIRE,
                                __MEMORY_SCOPE_SYSTEM) != 0u) {
         ctx.supervisor = static_cast<uint32_t>(McuSupervisorState::stopping);
         return 1u;
@@ -321,8 +344,9 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
         ctx.resume_active = 0u;
         pc = ctx.resume_pc;
         supervisor = McuSupervisorState::running;
-        if (mb != nullptr &&
-            mcu_apply_moe_dynamic_bindings(state, pc, ctx.resume_rule_idx,
+        if (ctx.resume_rule_idx != 0xFFFFFFFFu && mb != nullptr &&
+            mcu_apply_moe_dynamic_bindings(host_state, state, pc,
+                                           ctx.resume_rule_idx,
                                            mb->out_active_groups,
                                            mb->out_max_rows) != 0u) {
             faulted = true;
@@ -338,20 +362,24 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                 request = static_cast<uint64_t>(__scoped_atomic_load_n(
                     start_signal, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM));
                 __scoped_atomic_store_n(
-                    &state->external_epoch_seen,
+                    &host_state->external_epoch_seen,
                     static_cast<uint32_t>(request), __ATOMIC_RELEASE,
                     __MEMORY_SCOPE_SYSTEM);
             }
         } else {
-            request = __scoped_atomic_load_n(&state->run_request,
+            request = __scoped_atomic_load_n(&host_state->run_request,
                                              __ATOMIC_ACQUIRE,
                                              __MEMORY_SCOPE_SYSTEM);
         }
         if (request <= ctx.run_consumed) {
             return 0u;
         }
+        if (!fast_agent) {
+            state->active_rows = host_state->active_rows;
+            state->batch_input = host_state->batch_input;
+        }
         if (plan == nullptr || node_count == 0u || node_count > kMcuMaxNodes) {
-            mcu_fault(state, McuFaultCode::invalid_plan, 0u, 0u, 0u);
+            mcu_fault(host_state, McuFaultCode::invalid_plan, 0u, 0u, 0u);
             mcu_publish_done(state, request,
                              static_cast<uint32_t>(McuFaultCode::invalid_plan));
             supervisor = McuSupervisorState::fault;
@@ -365,17 +393,18 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
         }
         ctx.region_seq = 0u;
         ctx.chain_prev_was_chained = 0u;
+        ctx.chain_prev_was_chained_aux = 0u;
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 #if defined(__GFX12__)
         asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
 #endif
         supervisor = McuSupervisorState::running;
         if (publish_host_telemetry) {
-            __scoped_atomic_store_n(&state->supervisor,
+            __scoped_atomic_store_n(&host_state->supervisor,
                                     static_cast<uint32_t>(supervisor),
                                     __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
         }
-        mcu_log_event(state, McuLogEvent::PlanBegin, 0u, 0u, 0u, state->plan_id,
+        if (log_enabled) mcu_log_event(host_state, McuLogEvent::PlanBegin, 0u, 0u, 0u, state->plan_id,
                       state->node_count, 0u);
     }
 
@@ -414,7 +443,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
 
     while (supervisor == McuSupervisorState::running) {
         if (pc >= node_count) {
-            mcu_fault(state, McuFaultCode::invalid_node, pc, 0u, 0u);
+            mcu_fault(host_state, McuFaultCode::invalid_node, pc, 0u, 0u);
             faulted = true;
             break;
         }
@@ -424,14 +453,14 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
         }
         if ((node.flags & kMcuNodeInWgpRouter) != 0u) {
             if (doorbell_mode == McuDoorbellMode::coalesce) {
-                mcu_flush_doorbell(state, queue, pc, last_published_slot,
+                mcu_flush_doorbell(host_state, log_enabled, queue, pc, last_published_slot,
                                    pending_doorbell, run_doorbell,
                                    debug_records, debug_record_count,
                                    ctx.dispatch_seq);
             }
             const McuKernargSourceDesc* src = mcu_kernarg_source(state, pc);
             if (mb == nullptr || src == nullptr || src->source == 0ull) {
-                mcu_fault(state, McuFaultCode::invalid_node, pc,
+                mcu_fault(host_state, McuFaultCode::invalid_node, pc,
                           node.variant_id, 0u);
                 faulted = true;
                 break;
@@ -446,6 +475,37 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
             ctx.resume_active = 1u;
             ctx.supervisor = static_cast<uint32_t>(McuSupervisorState::running);
             return kMcuWgpCmdMoeDecodePlan;
+        }
+        if ((node.flags & kMcuNodeInWgpCombineHc4) != 0u) {
+            if (runtime_bindings != nullptr && pc < runtime_binding_count &&
+                runtime_bindings[pc].enabled == 0u) {
+                pc = node.next == kMcuNoNext ? pc + 1u : node.next;
+                continue;
+            }
+            if (doorbell_mode == McuDoorbellMode::coalesce) {
+                mcu_flush_doorbell(host_state, log_enabled, queue, pc, last_published_slot,
+                                   pending_doorbell, run_doorbell,
+                                   debug_records, debug_record_count,
+                                   ctx.dispatch_seq);
+            }
+            const McuKernargSourceDesc* src = mcu_kernarg_source(state, pc);
+            if (mb == nullptr || src == nullptr || src->source == 0ull) {
+                mcu_fault(host_state, McuFaultCode::invalid_node, pc,
+                          node.variant_id, 0u);
+                faulted = true;
+                break;
+            }
+            const auto* ptr_arg =
+                reinterpret_cast<const McuPtrArg*>(src->source);
+            mb->combine_args =
+                reinterpret_cast<const ::shelf::kernel::MoeCombineHyperApplyArgs*>(
+                    ptr_arg->ptr);
+            ctx.cached_read = cached_read;
+            ctx.resume_pc = node.next == kMcuNoNext ? pc + 1u : node.next;
+            ctx.resume_rule_idx = 0xFFFFFFFFu;
+            ctx.resume_active = 1u;
+            ctx.supervisor = static_cast<uint32_t>(McuSupervisorState::running);
+            return kMcuWgpCmdMoeCombineHc4;
         }
         if (runtime_bindings != nullptr && pc < runtime_binding_count) {
             const McuRuntimeNodeBinding binding = runtime_bindings[pc];
@@ -469,31 +529,31 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
 
         if ((node.flags & kMcuNodeDispatch) != 0u) {
             if (node.variant_id >= variant_count) {
-                mcu_fault(state, McuFaultCode::invalid_variant, pc,
+                mcu_fault(host_state, McuFaultCode::invalid_variant, pc,
                           node.variant_id, 0u);
                 faulted = true;
                 break;
             }
             if (node.completion_slot >= completion_count) {
-                mcu_fault(state, McuFaultCode::invalid_node, pc,
+                mcu_fault(host_state, McuFaultCode::invalid_node, pc,
                           node.variant_id, 0u);
                 faulted = true;
                 break;
             }
             if (kernarg_slot_count == 0u) {
-                mcu_fault(state, McuFaultCode::kernarg_slot_unavailable, pc,
+                mcu_fault(host_state, McuFaultCode::kernarg_slot_unavailable, pc,
                           node.variant_id, 0u);
                 faulted = true;
                 break;
             }
             if (node.variant_id >= retained_count) {
-                mcu_fault(state, McuFaultCode::invalid_variant, pc,
+                mcu_fault(host_state, McuFaultCode::invalid_variant, pc,
                           node.variant_id, 0u);
                 faulted = true;
                 break;
             }
             if (!mcu_kernarg_source_supported(state, pc)) {
-                mcu_fault(state, McuFaultCode::invalid_node, pc,
+                mcu_fault(host_state, McuFaultCode::invalid_node, pc,
                           node.variant_id, 0u);
                 faulted = true;
                 break;
@@ -517,7 +577,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                          observed == static_cast<uint32_t>(
                                          GpuMcuDeviceCompletionState::complete));
                     if (started) break;
-                    if (__scoped_atomic_load_n(&state->stop_requested,
+                    if (__scoped_atomic_load_n(&host_state->stop_requested,
                                                __ATOMIC_ACQUIRE,
                                                __MEMORY_SCOPE_SYSTEM) != 0u) {
                         break;
@@ -549,7 +609,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                 have_prepared = false;
             } else {
                 if (run_issues == 0u && publish_host_telemetry) {
-                    mcu_publish_counter(&state->region_start_ts,
+                    mcu_publish_counter(&host_state->region_start_ts,
                                         wall_clock64());
                 }
                 generation = static_cast<uint32_t>(ctx.dispatch_seq + 1u);
@@ -566,7 +626,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                 uint32_t kernarg_slot = 0u;
                 if (!mcu_reserve_kernarg_slot(state, ctx.region_seq,
                                               &kernarg_slot)) {
-                    mcu_fault(state, McuFaultCode::kernarg_region_exhausted,
+                    mcu_fault(host_state, McuFaultCode::kernarg_region_exhausted,
                               pc, node.variant_id, active_generation);
                     faulted = true;
                     break;
@@ -574,12 +634,12 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                 ++ctx.region_seq;
                 if (!mcu_build_kernarg(state, node, pc, kernarg_slot,
                                        generation)) {
-                    mcu_fault(state, McuFaultCode::kernarg_build_failed, pc,
+                    mcu_fault(host_state, McuFaultCode::kernarg_build_failed, pc,
                               node.variant_id, 0u);
                     faulted = true;
                     break;
                 }
-                mcu_log_event(state, McuLogEvent::DispatchPrepare, pc,
+                if (log_enabled) mcu_log_event(host_state, McuLogEvent::DispatchPrepare, pc,
                               node.variant_id, node.completion_slot, generation,
                               kernarg_slot, 0u);
                 if (grid_override_x != 0u || grid_override_y != 0u ||
@@ -588,7 +648,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                                                kernarg_slot, grid_override_x,
                                                grid_override_y,
                                                grid_override_z)) {
-                        mcu_fault(state, McuFaultCode::kernarg_build_failed, pc,
+                        mcu_fault(host_state, McuFaultCode::kernarg_build_failed, pc,
                                   node.variant_id, 0u);
                         faulted = true;
                         break;
@@ -614,9 +674,9 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                         ++run_queue_empty;
                         if (run_issues != 0u) {
                             __scoped_atomic_store_n(
-                                &state->mid_region_queue_empty_count,
+                                &host_state->mid_region_queue_empty_count,
                                 __scoped_atomic_load_n(
-                                    &state->mid_region_queue_empty_count,
+                                    &host_state->mid_region_queue_empty_count,
                                     __ATOMIC_ACQUIRE,
                                     __MEMORY_SCOPE_SYSTEM) +
                                     1u,
@@ -648,7 +708,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                         if ((queue_slot - cached_read) >= eff_limit &&
                             (static_cast<uint64_t>(pending_doorbell) >= eff_limit ||
                              cached_read >= (queue_slot - pending_doorbell))) {
-                            mcu_flush_doorbell(state, queue, pc,
+                            mcu_flush_doorbell(host_state, log_enabled, queue, pc,
                                                last_published_slot,
                                                pending_doorbell, run_doorbell,
                                                debug_records, debug_record_count,
@@ -657,7 +717,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                     }
                 }
                 if (mcu_make_queue_space(queue, queue_slot, queue_ahead_depth,
-                                         cached_read, &state->stop_requested)) {
+                                         cached_read, &host_state->stop_requested)) {
                     record_flags |= kMcuRecordBackpressure;
                     ++run_queue_full;
                 }
@@ -674,8 +734,8 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                     kernarg_base +
                         static_cast<uint64_t>(kernarg_slot) * kernarg_stride,
                     grid_override_x, grid_override_y, grid_override_z);
-                mcu_log_event(
-                    state, McuLogEvent::DispatchPublish, pc, node.variant_id,
+                if (log_enabled) mcu_log_event(
+                    host_state, McuLogEvent::DispatchPublish, pc, node.variant_id,
                     node.completion_slot, generation, queue_slot,
                     kernarg_base +
                         static_cast<uint64_t>(kernarg_slot) * kernarg_stride);
@@ -738,7 +798,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
             }
             if (ring) {
                 ++run_doorbell;
-                mcu_log_event(state, McuLogEvent::DispatchDoorbell, pc,
+                if (log_enabled) mcu_log_event(host_state, McuLogEvent::DispatchDoorbell, pc,
                               node.variant_id, node.completion_slot, generation,
                               queue_slot, 0u);
             }
@@ -770,13 +830,13 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
 
             if ((node.flags & kMcuNodeSyncChain) != 0u) {
                 if (doorbell_mode == McuDoorbellMode::coalesce) {
-                    mcu_flush_doorbell(state, queue, pc, last_published_slot,
+                    mcu_flush_doorbell(host_state, log_enabled, queue, pc, last_published_slot,
                                        pending_doorbell, run_doorbell,
                                        debug_records, debug_record_count,
                                        ctx.dispatch_seq);
                 }
                 const uint32_t resolve_rc = mcu_resolve_moe_dynamic_rule(
-                    state, &ctx, pc, node.flags, node.input_slot,
+                    host_state, state, &ctx, pc, node.flags, node.input_slot,
                     node.completion_slot, generation);
                 if (resolve_rc != 0u) {
                     if (resolve_rc == 2u) {
@@ -798,7 +858,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                      cursor < node_count && guard < node_count; ++guard) {
                     const McuPlanNode cand = plan[cursor];
                     if ((cand.flags & kMcuNodeEnd) != 0u) break;
-                    if ((cand.flags & kMcuNodeDynamicMoE) != 0u) break;
+                    if ((cand.flags & (kMcuNodeDynamicMoE | kMcuNodeInWgpRouter | kMcuNodeInWgpCombineHc4 | kMcuNodeWaitChain)) != 0u) break;
                     if ((cand.flags & kMcuNodeWait) != 0u) {
                         crossed_wait = true;
                         cursor = cand.next == kMcuNoNext ? cursor + 1u
@@ -854,7 +914,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                     uint32_t next_kernarg_slot = 0u;
                     if (!mcu_reserve_kernarg_slot(state, ctx.region_seq,
                                                   &next_kernarg_slot)) {
-                        mcu_fault(state,
+                        mcu_fault(host_state,
                                   McuFaultCode::kernarg_region_exhausted,
                                   next_pc_dispatch,
                                   next_node.variant_id, active_generation);
@@ -866,13 +926,13 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                                            next_pc_dispatch,
                                            next_kernarg_slot,
                                            next_generation)) {
-                        mcu_fault(state, McuFaultCode::kernarg_build_failed,
+                        mcu_fault(host_state, McuFaultCode::kernarg_build_failed,
                                   next_pc_dispatch, next_node.variant_id,
                                   active_generation);
                         faulted = true;
                         break;
                     }
-                    mcu_log_event(state, McuLogEvent::DispatchPrepare,
+                    if (log_enabled) mcu_log_event(host_state, McuLogEvent::DispatchPrepare,
                                   next_pc_dispatch, next_node.variant_id,
                                   next_node.completion_slot, next_generation,
                                   next_kernarg_slot, 0u);
@@ -883,7 +943,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                                                    next_kernarg_slot,
                                                    next_grid_x, next_grid_y,
                                                    next_grid_z)) {
-                            mcu_fault(state,
+                            mcu_fault(host_state,
                                       McuFaultCode::kernarg_build_failed,
                                       next_pc_dispatch, next_node.variant_id,
                                       active_generation);
@@ -912,7 +972,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                             if ((next_slot - cached_read) >= eff_limit &&
                                 (static_cast<uint64_t>(pending_doorbell) >= eff_limit ||
                                  cached_read >= (next_slot - pending_doorbell))) {
-                                mcu_flush_doorbell(state, queue, next_pc_dispatch,
+                                mcu_flush_doorbell(host_state, log_enabled, queue, next_pc_dispatch,
                                                    last_published_slot,
                                                    pending_doorbell, run_doorbell,
                                                    debug_records,
@@ -923,7 +983,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                     }
                     (void)mcu_make_queue_space(queue, next_slot,
                                                queue_ahead_depth, cached_read,
-                                               &state->stop_requested);
+                                               &host_state->stop_requested);
                     const GpuMcuRetainedPacket& next_templ =
                         template_source != 0u ? lds[next_node.variant_id]
                                               : vram[next_node.variant_id];
@@ -949,8 +1009,8 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                         timing[prepared_timing].packet_stage_end =
                             wall_clock64();
                     }
-                    mcu_log_event(
-                        state, McuLogEvent::DispatchPublish, next_pc_dispatch,
+                    if (log_enabled) mcu_log_event(
+                        host_state, McuLogEvent::DispatchPublish, next_pc_dispatch,
                         next_node.variant_id, next_node.completion_slot,
                         next_generation, next_slot,
                         kernarg_base +
@@ -965,12 +1025,13 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
 
         if ((node.flags & kMcuNodeWaitChain) != 0u) {
             if (doorbell_mode == McuDoorbellMode::coalesce) {
-                mcu_flush_doorbell(state, queue, pc, last_published_slot,
+                mcu_flush_doorbell(host_state, log_enabled, queue, pc, last_published_slot,
                                    pending_doorbell, run_doorbell,
                                    debug_records, debug_record_count,
                                    ctx.dispatch_seq);
             }
-            const uint32_t wait_rc = mcu_wait_chain_counter(state, &ctx, pc);
+            const uint32_t wait_rc =
+                mcu_wait_chain_counter(host_state, state, &ctx, pc, node.flags);
             if (wait_rc != 0u) {
                 if (wait_rc == 2u) {
                     supervisor = McuSupervisorState::stopping;
@@ -980,9 +1041,6 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                 break;
             }
             ++ctx.completions_observed;
-            if (!have_prepared) {
-                ctx.chain_prev_was_chained = 0u;
-            }
             pc = node.next == kMcuNoNext ? pc + 1u : node.next;
             continue;
         }
@@ -994,22 +1052,22 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                           &completions[active_completion].generation,
                           __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE))
                     : 0ull;
-            mcu_log_event(state, McuLogEvent::WaitBegin, pc, node.variant_id,
+            if (log_enabled) mcu_log_event(host_state, McuLogEvent::WaitBegin, pc, node.variant_id,
                           node.completion_slot, active_generation,
                           have_active ? 1ull : 0ull, observed_generation);
             if (!have_active || node.completion_slot != active_completion) {
-                mcu_log_event(state, McuLogEvent::CompletionSlotMismatch, pc,
+                if (log_enabled) mcu_log_event(host_state, McuLogEvent::CompletionSlotMismatch, pc,
                               node.variant_id, node.completion_slot,
                               active_generation, have_active ? 1ull : 0ull,
                               active_completion);
-                mcu_fault(state,
+                mcu_fault(host_state,
                           McuFaultCode::completion_wait_state_mismatch, pc,
                           node.variant_id, active_generation);
                 faulted = true;
                 break;
             }
             if (doorbell_mode == McuDoorbellMode::coalesce) {
-                mcu_flush_doorbell(state, queue, pc, last_published_slot,
+                mcu_flush_doorbell(host_state, log_enabled, queue, pc, last_published_slot,
                                    pending_doorbell, run_doorbell,
                                    debug_records, debug_record_count,
                                    ctx.dispatch_seq);
@@ -1018,7 +1076,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
             while (!gpu_mcu_device_completion_matches(
                 completions + active_completion, active_generation)) {
                 if ((spins & kMcuCompletionStopCheckMask) == 0u) {
-                    if (__scoped_atomic_load_n(&state->stop_requested,
+                    if (__scoped_atomic_load_n(&host_state->stop_requested,
                                                __ATOMIC_ACQUIRE,
                                                __MEMORY_SCOPE_SYSTEM) != 0u) {
                         supervisor = McuSupervisorState::stopping;
@@ -1026,11 +1084,11 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                     }
                 }
                 if (++spins >= kMcuCompletionSpinLimit) {
-                    mcu_log_event(state, McuLogEvent::WaitSpinTimeout, pc,
+                    if (log_enabled) mcu_log_event(host_state, McuLogEvent::WaitSpinTimeout, pc,
                                   node.variant_id, active_completion,
                                   active_generation, spins,
                                   static_cast<uint64_t>(active_completion));
-                    mcu_fault(state,
+                    mcu_fault(host_state,
                               McuFaultCode::completion_generation_mismatch,
                               pc, node.variant_id, active_generation);
                     faulted = true;
@@ -1041,7 +1099,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
             if (faulted || supervisor == McuSupervisorState::stopping) {
                 break;
             }
-            mcu_log_event(state, McuLogEvent::WaitComplete, pc,
+            if (log_enabled) mcu_log_event(host_state, McuLogEvent::WaitComplete, pc,
                           node.variant_id, active_completion, active_generation,
                           spins, ctx.completions_observed);
             if (timing != nullptr && active_timing != 0xffffffffu) {
@@ -1057,7 +1115,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
             continue;
         }
 
-        mcu_fault(state, McuFaultCode::invalid_node, pc, node.variant_id, 0u);
+        mcu_fault(host_state, McuFaultCode::invalid_node, pc, node.variant_id, 0u);
         faulted = true;
         break;
     }
@@ -1065,7 +1123,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
     ctx.cached_read = cached_read;
 
     if (doorbell_mode == McuDoorbellMode::coalesce) {
-        mcu_flush_doorbell(state, queue, pc, last_published_slot,
+        mcu_flush_doorbell(host_state, log_enabled, queue, pc, last_published_slot,
                            pending_doorbell, run_doorbell,
                            debug_records, debug_record_count,
                            ctx.dispatch_seq);
@@ -1073,7 +1131,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
 
     if (faulted) {
         mcu_publish_done(state, ctx.run_consumed,
-                         __scoped_atomic_load_n(&state->fault_code,
+                         __scoped_atomic_load_n(&host_state->fault_code,
                                                 __ATOMIC_ACQUIRE,
                                                 __MEMORY_SCOPE_SYSTEM));
         supervisor = McuSupervisorState::fault;
@@ -1084,18 +1142,18 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
         return 1u;
     } else {
         if (publish_host_telemetry) {
-            mcu_publish_counter(&state->region_end_ts, wall_clock64());
+            mcu_publish_counter(&host_state->region_end_ts, wall_clock64());
         }
         mcu_publish_done(state, ctx.run_consumed, 0u);
         ++ctx.plans_started;
-        mcu_log_event(state, McuLogEvent::PlanEnd, 0u, 0u, 0u, 0u,
+        if (log_enabled) mcu_log_event(host_state, McuLogEvent::PlanEnd, 0u, 0u, 0u, 0u,
                       ctx.dispatches_committed, ctx.completions_observed);
         if (publish_host_telemetry) {
-            mcu_publish_counter(&state->dispatches_committed,
+            mcu_publish_counter(&host_state->dispatches_committed,
                                 ctx.dispatches_committed);
-            mcu_publish_counter(&state->completions_observed,
+            mcu_publish_counter(&host_state->completions_observed,
                                 ctx.completions_observed);
-            mcu_publish_counter(&state->sync_wait_ticks,
+            mcu_publish_counter(&host_state->sync_wait_ticks,
                                 ctx.sync_wait_ticks_total);
         }
         if (debug_records != nullptr && debug_record_count != 0u) {
@@ -1108,24 +1166,24 @@ __device__ __forceinline__ uint32_t mcu_run_once(GpuMcuFsmState* state,
                 ctx.max_ahead_total = run_max_ahead;
             }
             ctx.wrap_total += run_wrap;
-            mcu_publish_counter(&state->append_ahead_count,
+            mcu_publish_counter(&host_state->append_ahead_count,
                                 ctx.append_ahead_total);
-            mcu_publish_counter(&state->queue_empty_count,
+            mcu_publish_counter(&host_state->queue_empty_count,
                                 ctx.queue_empty_total);
-            mcu_publish_counter(&state->backpressure_wait_count,
+            mcu_publish_counter(&host_state->backpressure_wait_count,
                                 ctx.queue_full_total);
-            mcu_publish_counter(&state->refill_count, ctx.refill_total);
-            mcu_publish_counter(&state->doorbell_count, ctx.doorbell_total);
-            mcu_publish_counter(&state->max_ahead, ctx.max_ahead_total);
-            mcu_publish_counter(&state->wrap_count, ctx.wrap_total);
+            mcu_publish_counter(&host_state->refill_count, ctx.refill_total);
+            mcu_publish_counter(&host_state->doorbell_count, ctx.doorbell_total);
+            mcu_publish_counter(&host_state->max_ahead, ctx.max_ahead_total);
+            mcu_publish_counter(&host_state->wrap_count, ctx.wrap_total);
         }
         if (publish_host_telemetry) {
-            mcu_publish_counter(&state->plans_started, ctx.plans_started);
+            mcu_publish_counter(&host_state->plans_started, ctx.plans_started);
         }
         supervisor = McuSupervisorState::idle;
         ctx.supervisor = static_cast<uint32_t>(supervisor);
         if (publish_host_telemetry) {
-            __scoped_atomic_store_n(&state->supervisor,
+            __scoped_atomic_store_n(&host_state->supervisor,
                                     static_cast<uint32_t>(supervisor),
                                     __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
         }

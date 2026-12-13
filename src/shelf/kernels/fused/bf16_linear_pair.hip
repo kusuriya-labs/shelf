@@ -1,6 +1,10 @@
 #include <shelf/kernels/fused/bf16_linear_pair.h>
 #include <shelf/kernels/fused/detail/bf16_exact_rows_device.h>
 #include <shelf/kernels/optimized/linear/config.h>
+#if defined(SHELF_GPU_MCU_HSACO)
+#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#endif
 
 #include <hip/hip_runtime.h>
 
@@ -97,5 +101,58 @@ hipError_t launch_gemm_bf16_exact_rows_pair(
 }
 
 #undef PS_LAUNCH_EXACT_ROWS_PAIR
+
+#if defined(SHELF_GPU_MCU_HSACO)
+template <uint32_t kRows>
+__device__ __forceinline__ void mcu_bf16_pair_body(
+    const ::shelf::runtime::gpu_mcu::McuBf16LinearPairArgs* args) {
+    const uint32_t block = blockIdx.x;
+    if (block < args->blocks0) {
+        gemm_bf16_exact_rows_body<kRows>(
+            args->weight0, args->input, args->output0, args->output_dtype0,
+            args->n0, args->k, args->input_row_stride,
+            args->output_row_stride0, block);
+    } else {
+        gemm_bf16_exact_rows_body<kRows>(
+            args->weight1, args->input, args->output1, args->output_dtype1,
+            args->n1, args->k, args->input_row_stride,
+            args->output_row_stride1, block - args->blocks0);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(detail::kExactRowsThreads)
+void shelf_gpu_mcu_bf16_exact_rows_pair_r1(
+    const ::shelf::runtime::gpu_mcu::McuBf16LinearPairArgs* args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    mcu_bf16_pair_body<1u>(args);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(detail::kExactRowsThreads)
+void shelf_gpu_mcu_bf16_exact_rows_pair_dyn(
+    const ::shelf::runtime::gpu_mcu::McuBf16LinearPairArgs* args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    switch (args->rows) {
+        case 1u: mcu_bf16_pair_body<1u>(args); break;
+        case 2u: mcu_bf16_pair_body<2u>(args); break;
+        case 3u: mcu_bf16_pair_body<3u>(args); break;
+        case 4u: mcu_bf16_pair_body<4u>(args); break;
+        case 5u: mcu_bf16_pair_body<5u>(args); break;
+        case 6u: mcu_bf16_pair_body<6u>(args); break;
+        case 7u: mcu_bf16_pair_body<7u>(args); break;
+        case 8u: mcu_bf16_pair_body<8u>(args); break;
+        case 9u: mcu_bf16_pair_body<9u>(args); break;
+        case 10u: mcu_bf16_pair_body<10u>(args); break;
+        case 11u: mcu_bf16_pair_body<11u>(args); break;
+        case 12u: mcu_bf16_pair_body<12u>(args); break;
+        case 13u: mcu_bf16_pair_body<13u>(args); break;
+        case 14u: mcu_bf16_pair_body<14u>(args); break;
+        case 15u: mcu_bf16_pair_body<15u>(args); break;
+        case 16u: mcu_bf16_pair_body<16u>(args); break;
+        default: break;
+    }
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+#endif
 
 }  // namespace shelf::kernel

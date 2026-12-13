@@ -4,9 +4,11 @@ struct alignas(64) McuWgpMailbox {
     uint32_t out_max_rows;
     uint32_t reserved0;
     const McuMoeDecodePlanArgs* router_args;
+    const ::shelf::kernel::MoeCombineHyperApplyArgs* combine_args;
 };
 
 __device__ __noinline__ void mcu_in_wgp_moe_decode_plan(McuWgpMailbox* mb) {
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     const McuMoeDecodePlanArgs* args = mb->router_args;
     if (args == nullptr) return;
     const float* logits = args->logits;
@@ -169,6 +171,234 @@ __device__ __noinline__ void mcu_in_wgp_moe_decode_plan(McuWgpMailbox* mb) {
         const unsigned r = first_group[e] * 16u + __popc(masks[e] & ((1u << t) - 1u));
         p.row_token[r] = static_cast<int32_t>(t);
         p.slot_row_of[tid] = static_cast<int32_t>(r);
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+}
+
+__device__ __noinline__ void mcu_in_wgp_moe_combine_hc4(McuWgpMailbox* mb) {
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    const ::shelf::kernel::MoeCombineHyperApplyArgs* argp = mb->combine_args;
+    if (argp == nullptr) return;
+    const ::shelf::kernel::MoeCombineHyperApplyArgs args = *argp;
+    if (args.rows == 0u || args.hc != 4u) return;
+
+    auto bf16_bits_f32 = [](uint32_t bits) -> float {
+        return __uint_as_float(bits << 16u);
+    };
+    auto bf16_f32 = [](::shelf::bf16_t v) -> float {
+        return __uint_as_float(static_cast<uint32_t>(v.data) << 16u);
+    };
+    auto f32_bf16_bits = [](float v) -> uint32_t {
+        return static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16(v)));
+    };
+    auto fma_bf16x8 = [&](uint4 packed, float w, float (&acc)[8]) {
+        const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            acc[2u * p + 0u] = __fmaf_rn(w, bf16_bits_f32(words[p] & 0xFFFFu), acc[2u * p + 0u]);
+            acc[2u * p + 1u] = __fmaf_rn(w, bf16_bits_f32(words[p] >> 16u), acc[2u * p + 1u]);
+        }
+    };
+    auto pack_bf16x8 = [&](const float (&v)[8]) -> uint4 {
+        uint32_t words[4];
+#pragma unroll
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            words[p] = f32_bf16_bits(v[2u * p + 0u]) | (f32_bf16_bits(v[2u * p + 1u]) << 16u);
+        }
+        return make_uint4(words[0], words[1], words[2], words[3]);
+    };
+    auto unpack_bf16x8 = [&](uint4 packed, float (&v)[8]) {
+        const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            v[2u * p + 0u] = bf16_bits_f32(words[p] & 0xFFFFu);
+            v[2u * p + 1u] = bf16_bits_f32(words[p] >> 16u);
+        }
+    };
+    auto apply_bf16x8 = [&](uint4 rv, const float (&yv)[8], float inj) -> uint4 {
+        const uint32_t rw[4] = {rv.x, rv.y, rv.z, rv.w};
+        uint32_t ow[4];
+#pragma unroll
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            const float a0 = bf16_bits_f32(rw[p] & 0xFFFFu);
+            const float a1 = bf16_bits_f32(rw[p] >> 16u);
+            ow[p] = f32_bf16_bits(__fmaf_rn(inj, yv[2u * p + 0u], a0)) |
+                    (f32_bf16_bits(__fmaf_rn(inj, yv[2u * p + 1u], a1)) << 16u);
+        }
+        return make_uint4(ow[0], ow[1], ow[2], ow[3]);
+    };
+    auto norm_bf16x8 = [&](uint4 av, uint4 wv, float inv) -> uint4 {
+        const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
+        const uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
+        uint32_t ow[4];
+#pragma unroll
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            const float x0 = bf16_bits_f32(aw[p] & 0xFFFFu);
+            const float x1 = bf16_bits_f32(aw[p] >> 16u);
+            const float w0 = bf16_bits_f32(ww[p] & 0xFFFFu);
+            const float w1 = bf16_bits_f32(ww[p] >> 16u);
+            ow[p] = f32_bf16_bits((x0 * inv) * (1.0f + w0)) |
+                    (f32_bf16_bits((x1 * inv) * (1.0f + w1)) << 16u);
+        }
+        return make_uint4(ow[0], ow[1], ow[2], ow[3]);
+    };
+
+    constexpr uint32_t kHc = 4u;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t f = tid * 8u;
+    const bool active = f < args.hidden;
+
+    __shared__ int32_t s_row[16];
+    __shared__ float s_weight[16];
+    __shared__ float wave_sums[kHc][8];
+    __shared__ float s_inv[kHc];
+
+    for (uint32_t t = 0u; t < args.rows; ++t) {
+        if (tid < 32u) {
+            int32_t r = INT32_MAX;
+            float w = 0.0f;
+            if (tid < args.top_k) {
+                const size_t at = static_cast<size_t>(t) * args.top_k + tid;
+                r = args.slot_row_of[at];
+                w = args.sel_weight[at];
+            }
+            uint32_t order = tid;
+            auto cas = [&](uint32_t xor_mask, bool ascending) {
+                const int32_t orow = __shfl_xor_sync(0xffffffffULL, r, xor_mask);
+                const float ow = __shfl_xor_sync(0xffffffffULL, w, xor_mask);
+                const uint32_t other_order = __shfl_xor_sync(0xffffffffULL, order, xor_mask);
+                const bool partner_hi = (tid & xor_mask) != 0u;
+                const bool less = r < orow || (r == orow && order < other_order);
+                const bool take_larger = ascending == partner_hi;
+                if (take_larger ? less : !less) {
+                    order = other_order;
+                    r = orow;
+                    w = ow;
+                }
+            };
+            cas(1u, (tid & 2u) == 0u);
+            cas(2u, (tid & 4u) == 0u);
+            cas(1u, (tid & 4u) == 0u);
+            cas(4u, true);
+            cas(2u, true);
+            cas(1u, true);
+            if (tid < args.top_k) {
+                s_row[tid] = r;
+                s_weight[tid] = w;
+            }
+        }
+        __syncthreads();
+
+        float gate = 0.0f;
+        if (args.shared_output != nullptr) {
+            if (args.gate_bf16) {
+                const auto* gb = static_cast<const ::shelf::bf16_t*>(args.shared_gate_weight);
+                gate = bf16_f32(gb[static_cast<size_t>(t) * args.shared_gate_row_stride]);
+            } else {
+                const auto* gf = static_cast<const float*>(args.shared_gate_weight);
+                gate = gf[static_cast<size_t>(t) * args.shared_gate_row_stride];
+            }
+            if (args.gate_sigmoid) gate = 1.0f / (1.0f + __expf(-gate));
+        }
+
+        float yv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (active) {
+            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            if (args.include_experts) {
+                for (uint32_t j = 0u; j < args.top_k; ++j) {
+                    const int32_t r = s_row[j];
+                    if (r < 0) continue;
+                    const uint4 v = *reinterpret_cast<const uint4*>(
+                        args.expert_output + static_cast<size_t>(r) * args.expert_row_stride + f);
+                    fma_bf16x8(v, s_weight[j], acc);
+                }
+            }
+            if (args.shared_output != nullptr) {
+                const uint4 sv = *reinterpret_cast<const uint4*>(
+                    args.shared_output + static_cast<size_t>(t) * args.shared_row_stride + f);
+                fma_bf16x8(sv, gate, acc);
+            }
+            unpack_bf16x8(pack_bf16x8(acc), yv);
+        }
+
+        const ::shelf::bf16_t* raw_row = args.raw + static_cast<size_t>(t) * args.raw_stride;
+        const ::shelf::bf16_t* inj_row = args.injection + static_cast<size_t>(t) * args.injection_stride;
+        ::shelf::bf16_t* apply_row =
+            args.apply_output + static_cast<size_t>(t) * args.apply_output_stride;
+
+        float inj[kHc];
+#pragma unroll
+        for (uint32_t h = 0u; h < kHc; ++h) {
+            inj[h] = bf16_f32(inj_row[h]);
+        }
+
+        uint4 av[kHc];
+        float sum0[kHc] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float sum1[kHc] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (active) {
+#pragma unroll
+            for (uint32_t h = 0u; h < kHc; ++h) {
+                const uint4 rv = *reinterpret_cast<const uint4*>(
+                    raw_row + static_cast<size_t>(h) * args.hidden + f);
+                av[h] = apply_bf16x8(rv, yv, inj[h]);
+                *reinterpret_cast<uint4*>(
+                    apply_row + static_cast<size_t>(h) * args.hidden + f) = av[h];
+                if (args.with_rmsnorm) {
+                    const uint32_t words[4] = {av[h].x, av[h].y, av[h].z, av[h].w};
+#pragma unroll
+                    for (uint32_t p = 0u; p < 4u; ++p) {
+                        const float v0 = bf16_bits_f32(words[p] & 0xFFFFu);
+                        const float v1 = bf16_bits_f32(words[p] >> 16u);
+                        sum0[h] = __fmaf_rn(v0, v0, sum0[h]);
+                        sum1[h] = __fmaf_rn(v1, v1, sum1[h]);
+                    }
+                }
+            }
+        }
+
+        if (args.with_rmsnorm) {
+            auto wave_sum = [](float v) -> float {
+#pragma unroll
+                for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+                    v += __shfl_xor(v, off);
+                }
+                return v;
+            };
+#pragma unroll
+            for (uint32_t h = 0u; h < kHc; ++h) {
+                const float wsum = wave_sum(sum0[h] + sum1[h]);
+                if (lane == 0u) wave_sums[h][wave] = wsum;
+            }
+            __syncthreads();
+            if (wave == 0u) {
+#pragma unroll
+                for (uint32_t h = 0u; h < kHc; ++h) {
+                    float total = lane < 8u ? wave_sums[h][lane] : 0.0f;
+                    total = wave_sum(total);
+                    if (lane == 0u) {
+                        s_inv[h] = rsqrtf(total / static_cast<float>(args.hidden) + args.eps);
+                    }
+                }
+            }
+            __syncthreads();
+            if (active) {
+                ::shelf::bf16_t* norm_row =
+                    args.norm_output + static_cast<size_t>(t) * args.norm_output_stride;
+#pragma unroll
+                for (uint32_t h = 0u; h < kHc; ++h) {
+                    const uint4 wv = *reinterpret_cast<const uint4*>(
+                        args.norm_weight + static_cast<size_t>(h) * args.hidden + f);
+                    const uint4 nv = norm_bf16x8(av[h], wv, s_inv[h]);
+                    *reinterpret_cast<uint4*>(
+                        norm_row + static_cast<size_t>(h) * args.hidden + f) = nv;
+                }
+            }
+        }
+        if (t + 1u < args.rows) {
+            __syncthreads();
+        }
     }
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
 }
