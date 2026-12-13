@@ -4,6 +4,24 @@
 
 namespace shelf::kernel {
 
+__device__ __forceinline__ int32x2_t mcu_decode_exl3_tile_a_rate8(
+    uint32_t w1, uint32_t lane, uint32_t bias_c) {
+    const uint32_t w0 = __shfl(w1, (lane + 31u) & 31u);
+    int32x2_t a;
+    a[1] = pack4_exl3_b3_signed(
+        __builtin_amdgcn_ubfe(w1, 12u, 16u),
+        __builtin_amdgcn_ubfe(w1, 8u, 16u),
+        __builtin_amdgcn_ubfe(w1, 4u, 16u),
+        w1 & 0xFFFFu, bias_c);
+    const uint32_t u_hi = __builtin_amdgcn_alignbit(w0, w1, 20u);
+    a[0] = pack4_exl3_b3_signed(
+        __builtin_amdgcn_ubfe(u_hi, 8u, 16u),
+        __builtin_amdgcn_ubfe(u_hi, 4u, 16u),
+        u_hi & 0xFFFFu,
+        w1 >> 16u, bias_c);
+    return a;
+}
+
 template <uint32_t kM, bool kIncludeFallback = false>
 __device__ __forceinline__ void gemm_exl3_prequant_f32_dotM(
     bool nmajor,
@@ -49,6 +67,8 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_dotM(
     if (kc0_u < kc1_u) {
         ConstGlobalPtr<uint32_t> wp = as_global(trellis_base) + base_tile * kWords;
         if (rate_u == 8u) {
+            uint32_t bias_c = 0x80C0u;
+            asm("" : "+v"(bias_c));
             uint32_t cur[4]{};
             uint32_t nxt[4]{};
             ConstGlobalPtr<uint32_t> wp_fast = wp + lane;
@@ -78,13 +98,27 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_dotM(
                 }
 #pragma clang loop unroll(disable)
                 for (uint32_t kh = 0u; kh < 2u; ++kh) {
+                    const uint32_t kh_lane = kh * 16u + lane_high * 2u;
+                    {
+                        const int32x2_t a = mcu_decode_exl3_tile_a_rate8(cur[0], lane, bias_c);
+                        const uint32_t sl0 = kh_lane;
+                        const uint32_t sl1 = sl0 + 1u;
+#pragma unroll
+                        for (uint32_t m = 0u; m < kM; ++m) {
+                            const uint32_t b0 = __shfl(qw[m], sl0);
+                            const uint32_t b1 = __shfl(qw[m], sl1);
+                            acci[m] = signed_dot4(a[0], static_cast<int32_t>(b0), acci[m]);
+                            acci[m] = signed_dot4(a[1], static_cast<int32_t>(b1), acci[m]);
+                        }
+                    }
+                    __builtin_amdgcn_sched_barrier(0);
                     if (kh == 0u || kc + 1u < kc1_u) {
                         load4(nxt);
                     }
-                    const uint32_t kh_lane = kh * 16u + lane_high * 2u;
+                    __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-                    for (uint32_t ks = 0u; ks < 4u; ++ks) {
-                        const int32x2_t a = decode_exl3_tile_a_rate8(cur[ks], lane);
+                    for (uint32_t ks = 1u; ks < 4u; ++ks) {
+                        const int32x2_t a = mcu_decode_exl3_tile_a_rate8(cur[ks], lane, bias_c);
                         const uint32_t sl0 = kh_lane + ks * 4u;
                         const uint32_t sl1 = sl0 + 1u;
 #pragma unroll

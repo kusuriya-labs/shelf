@@ -449,8 +449,8 @@ struct McuMtpVerifyRuntime {
         cfg.chain_max_rows = 32u;
         cfg.active_rows = 1u;
         cfg.queue_ahead_depth = 32u;
-        cfg.doorbell_mode = static_cast<uint32_t>(mcu::McuDoorbellMode::per_packet);
-        cfg.doorbell_batch = 1u;
+        cfg.doorbell_mode = static_cast<uint32_t>(mcu::McuDoorbellMode::coalesce);
+        cfg.doorbell_batch = 8u;
         cfg.start_signal = signals_dev + 0;
         cfg.done_signal = signals_dev + 1;
         cfg.result_code = signals_dev + 2;
@@ -726,6 +726,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     const uint32_t hidden = lm_w->cols;
     const uint32_t hot = std::min(ctx.head_screen_hot, vocab / 128u);
     if (hot == 0u) return false;
+    const uint32_t draft_hot = hot;
     const uint32_t max_unique = std::min(rows * hot, vocab / 128u);
     if (max_unique > 256u) return false;
     const std::size_t need_scratch = krn::head_screen_scratch_bytes(rows, vocab, hidden, hot);
@@ -817,13 +818,13 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             ha.input_stride = hidden;
             ha.code_stride = hidden;
             ha.scale_stride = hidden >> 7u;
-            ha.hot = hot;
-            ha.max_unique = hot;
+            ha.hot = draft_hot;
+            ha.max_unique = draft_hot;
         };
         fill_draft_head(p.draft0_head_args, rt->dev_draft0_final_out);
         fill_draft_head(p.draft1_head_args, rt->dev_draft1_final_out);
 
-        const std::size_t uc_off1 = head_screen_unique_count_offset(1u, vocab, hidden, hot);
+        const std::size_t uc_off1 = head_screen_unique_count_offset(1u, vocab, hidden, draft_hot);
         const auto* uc1_ptr =
             reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(rt->hs_scratch) + uc_off1);
 
@@ -837,7 +838,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         p.draft0_step_args.next_draft_positions_dev = rt->dev_payload->draft1_positions_dev;
         p.draft0_step_args.verify_positions_dev = rt->dev_payload->verify_positions_dev;
         p.draft0_step_args.step_idx = 0u;
-        p.draft0_step_args.max_unique = hot;
+        p.draft0_step_args.max_unique = draft_hot;
 
         p.draft1_step_args.refine_max_val = rt->refine_max_val;
         p.draft1_step_args.refine_max_id = rt->refine_max_id;
@@ -847,7 +848,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         p.draft1_step_args.next_draft_args = nullptr;
         p.draft1_step_args.verify_positions_dev = rt->dev_payload->verify_positions_dev;
         p.draft1_step_args.step_idx = 1u;
-        p.draft1_step_args.max_unique = hot;
+        p.draft1_step_args.max_unique = draft_hot;
 
         if (tail->has_ple_gather && base_verify_args.ple_external != nullptr) {
             const auto& pd = tail->ple_gather;
@@ -1022,13 +1023,13 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         h_bind[2].variant_id = 2u;  h_bind[2].workgroup_count_x = 1u; h_bind[2].workgroup_count_y = hidden >> 7u;
         h_bind[3].variant_id = 11u; h_bind[3].workgroup_count_x = vocab >> 7u;
         h_bind[4].variant_id = 4u;  h_bind[4].workgroup_count_x = 1u;
-        h_bind[5].variant_id = 6u;  h_bind[5].workgroup_count_x = hot;
+        h_bind[5].variant_id = 6u;  h_bind[5].workgroup_count_x = draft_hot;
 
         h_bind[8].variant_id = 10u; h_bind[8].workgroup_count_x = kMtpVerifyGrid;
         h_bind[10].variant_id = 2u; h_bind[10].workgroup_count_x = 1u; h_bind[10].workgroup_count_y = hidden >> 7u;
         h_bind[11].variant_id = 11u; h_bind[11].workgroup_count_x = vocab >> 7u;
         h_bind[12].variant_id = 4u; h_bind[12].workgroup_count_x = 1u;
-        h_bind[13].variant_id = 6u; h_bind[13].workgroup_count_x = hot;
+        h_bind[13].variant_id = 6u; h_bind[13].workgroup_count_x = draft_hot;
 
         const bool run_ple = tail->has_ple_gather && base_verify_args.ple_external != nullptr;
         const uint32_t ple_pairs = rows * p.ple_gather_args.head_count;

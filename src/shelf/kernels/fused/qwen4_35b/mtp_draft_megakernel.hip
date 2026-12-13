@@ -401,7 +401,7 @@ __device__ __forceinline__ void mtp_rotate_scatter(
     lds_barrier();
 }
 
-__device__ __noinline__ void mtp_exec_exl3_task(
+__device__ __forceinline__ void mtp_exec_exl3_task(
     const runtime::WeightSlot& tw,
     uint32_t task_exp,
     uint32_t task_nb,
@@ -487,10 +487,14 @@ __device__ __noinline__ void mtp_exec_exl3_task(
             qc, qs, s.u.exl3.q_base_lds,
             tw.rows, tw.cols, kc0, kc1, dst_p, p_stride, tid);
     } else {
-        gemm_exl3_prequant_f32_dotM<4u, false>(
+        gemm_exl3_prequant_f32_dot2<false>(
             nmajor, tbase, rate_x2, local_nt,
             qc, qs, s.u.exl3.q_base_lds,
             tw.rows, tw.cols, kc0, kc1, dst_p, p_stride, tid);
+        gemm_exl3_prequant_f32_dot2<false>(
+            nmajor, tbase, rate_x2, local_nt,
+            qc, qs, s.u.exl3.q_base_lds + 2u,
+            tw.rows, tw.cols, kc0, kc1, dst_p + static_cast<size_t>(2u) * p_stride, p_stride, tid);
     }
     if (do_rotate) {
         mtp_rotate_scatter(s.u.exl3.accum, 128u, svh_nb, task_out, task_nb << 7u, m_count, s, tid);
@@ -1514,7 +1518,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
 }
 
 #if defined(SHELF_GPU_MCU_HSACO)
-extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
+extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(10, 12)))
 void shelf_gpu_mcu_qwen4_35b_mtp_draft_fp8(const Qwen4_35bMtpDraftArgs* in_args) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
     qwen4_35b_mtp_draft_fp8_body(*in_args);

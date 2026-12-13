@@ -556,9 +556,9 @@ __device__ __noinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
 
             const bool can_continue =
                 !stopped &&
-                rem_after >= drafts + 1u &&
+                rem_after > 0u &&
                 out->loop_rounds < a->max_rounds &&
-                out->loop_total_emitted + drafts + 1u <= a->emitted_ring_capacity &&
+                out->loop_total_emitted < a->emitted_ring_capacity &&
                 next_pos + drafts + 1u <= a->max_target_pos &&
                 next_pos + drafts <= a->max_draft_pos &&
                 a->draft0_args != nullptr &&

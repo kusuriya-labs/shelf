@@ -1631,6 +1631,79 @@ hipError_t launch_head_screen_exl3_mul24(const HeadScreenArgs& a, hipStream_t st
 }
 
 #if defined(SHELF_GPU_MCU_HSACO)
+template <int MR, int PF>
+__device__ __forceinline__ void mcu_head_screen_fwd_body(
+    const uint4* __restrict__ codes,
+    const uint16_t* __restrict__ scales,
+    const _Float16* __restrict__ xh,
+    const float* __restrict__ gscale,
+    const float* __restrict__ gbias,
+    float* __restrict__ bmax,
+    uint32_t rows,
+    uint32_t vocab,
+    uint32_t hidden) {
+    __shared__ float wmax[MR][4];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t groups = hidden >> 7u;
+    const uint32_t nb = vocab >> 7u;
+    const uint32_t j = blockIdx.x * 128u + tid;
+
+    float out[MR];
+#pragma unroll
+    for (int r = 0; r < MR; ++r) out[r] = 0.0f;
+
+    const uint4* col = codes + j;
+    uint4 ring[PF][3];
+    uint16_t ring_s[PF];
+#pragma unroll
+    for (int p = 0; p < PF; ++p) {
+        const uint32_t g = static_cast<uint32_t>(p) < groups ? static_cast<uint32_t>(p) : (groups - 1u);
+#pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            ring[p][s] = nt_load_u4(col + static_cast<size_t>(3 * g + static_cast<uint32_t>(s)) * vocab);
+        }
+        ring_s[p] = scales[static_cast<size_t>(g) * vocab + j];
+    }
+
+    for (uint32_t g0 = 0u; g0 < groups; g0 += static_cast<uint32_t>(PF)) {
+#pragma unroll
+        for (int pp = 0; pp < PF; ++pp) {
+            const uint32_t g = g0 + static_cast<uint32_t>(pp);
+            uint4 cur[3];
+#pragma unroll
+            for (int s = 0; s < 3; ++s) cur[s] = ring[pp][s];
+            const float sw = f16_bits_to_f32(ring_s[pp]);
+            const uint32_t gn = g + static_cast<uint32_t>(PF);
+            if (gn < groups) {
+#pragma unroll
+                for (int s = 0; s < 3; ++s) {
+                    ring[pp][s] = nt_load_u4(col + static_cast<size_t>(3 * gn + static_cast<uint32_t>(s)) * vocab);
+                }
+                ring_s[pp] = scales[static_cast<size_t>(gn) * vocab + j];
+            }
+            screen_accum_group<MR>(cur, xh, gscale, gbias, sw, g, groups, rows, hidden, out);
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < MR; ++r) {
+        if (static_cast<uint32_t>(r) < rows) {
+            const float v = out[r];
+            float m = (v == v) ? v : -INFINITY;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
+            if (lane == 0u) wmax[r][wave] = m;
+        }
+    }
+    lds_sync();
+    if (bmax != nullptr && tid < rows) {
+        const float m = fmaxf(fmaxf(wmax[tid][0], wmax[tid][1]), fmaxf(wmax[tid][2], wmax[tid][3]));
+        bmax[static_cast<size_t>(tid) * nb + blockIdx.x] = m;
+    }
+}
+
 extern "C" __global__ __launch_bounds__(128)
 void shelf_gpu_mcu_head_screen_rotate_prep(
     const ::shelf::runtime::gpu_mcu::McuHeadScreenVerifyArgs* a) {
@@ -1712,36 +1785,24 @@ void shelf_gpu_mcu_head_screen_rotate_prep(
     ::shelf::runtime::gpu_mcu::mcu_chain_done();
 }
 
-__device__ __noinline__ void head_screen_fwd_r1_body(
-    const uint4* __restrict__ codes,
-    const uint16_t* __restrict__ scales,
-    const _Float16* __restrict__ xh,
-    const float* __restrict__ gscale,
-    const float* __restrict__ gbias,
-    float* __restrict__ bmax,
-    uint32_t vocab,
-    uint32_t hidden) {
-    head_screen_fwd_body<1, 2>(
-        codes, scales, xh, gscale, gbias, nullptr, bmax, 1u, vocab, hidden, 0u, true);
-}
-
-extern "C" __global__ __launch_bounds__(128, 6)
+extern "C" __global__ __launch_bounds__(128)
 void shelf_gpu_mcu_head_screen_fwd_r1(
     const ::shelf::runtime::gpu_mcu::McuHeadScreenVerifyArgs* a) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    const uint32_t rows = a->rows;
     const uint32_t vocab = a->vocab;
     const uint32_t hidden = a->hidden_size;
     const uint32_t hot = a->hot;
-    const ScratchOffsets off = compute_scratch_offsets(1u, vocab, hidden, hot);
+    const ScratchOffsets off = compute_scratch_offsets(rows, vocab, hidden, hot);
     auto* sb = static_cast<uint8_t*>(a->scratch);
-    head_screen_fwd_r1_body(
+    mcu_head_screen_fwd_body<1, 1>(
         static_cast<const uint4*>(a->screen_codes),
         a->screen_scales,
         reinterpret_cast<const _Float16*>(sb + off.xh),
         reinterpret_cast<const float*>(sb + off.gscale),
         reinterpret_cast<const float*>(sb + off.gbias),
         reinterpret_cast<float*>(sb + off.bmax),
-        vocab, hidden);
+        rows, vocab, hidden);
     ::shelf::runtime::gpu_mcu::mcu_chain_done();
 }
 
@@ -1749,17 +1810,20 @@ extern "C" __global__ __launch_bounds__(128)
 void shelf_gpu_mcu_head_screen_fwd_r4(
     const ::shelf::runtime::gpu_mcu::McuHeadScreenVerifyArgs* a) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
-    const ScratchOffsets off = compute_scratch_offsets(a->rows, a->vocab, a->hidden_size, a->hot);
+    const uint32_t rows = a->rows;
+    const uint32_t vocab = a->vocab;
+    const uint32_t hidden = a->hidden_size;
+    const uint32_t hot = a->hot;
+    const ScratchOffsets off = compute_scratch_offsets(rows, vocab, hidden, hot);
     auto* sb = static_cast<uint8_t*>(a->scratch);
-    head_screen_fwd_body<4, 1>(
+    mcu_head_screen_fwd_body<4, 2>(
         static_cast<const uint4*>(a->screen_codes),
         a->screen_scales,
         reinterpret_cast<const _Float16*>(sb + off.xh),
         reinterpret_cast<const float*>(sb + off.gscale),
         reinterpret_cast<const float*>(sb + off.gbias),
-        nullptr,
         reinterpret_cast<float*>(sb + off.bmax),
-        a->rows, a->vocab, a->hidden_size, 0u, true);
+        rows, vocab, hidden);
     ::shelf::runtime::gpu_mcu::mcu_chain_done();
 }
 
