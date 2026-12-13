@@ -8,6 +8,7 @@
 #include <shelf/models/qwen4/model/logical_names.h>
 #include <cpuid.h>
 #include <shelf/models/qwen4/exp/weights.h>
+#include <shelf/models/qwen4/clef/clef_head_config.h>
 #include <shelf/core/runtime_tuning.h>
 
 #include <shelf/models/common/qwen_hybrid/tensor_partition.h>
@@ -423,7 +424,9 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
     rank_options.load_mtp = options.load_mtp;
     rank_options.mtp_only = options.mtp_only;
     rank_options.mtp_split = options.mtp_split;
-    rank_options.quantize_lm_head_int8_w32 = options.quantize_lm_head_int8_w32;
+    rank_options.quantize_lm_head_int8_w32 =
+        options.quantize_lm_head_int8_w32 &&
+        !(options.tp_size == 1u && ::shelf::qwen4::clef::has_clef_head_files(model_dir));
     rank_options.tp_rank = options.tp_rank;
     rank_options.ep_size = ep_size;
     rank_options.ep_rank = ep_rank;

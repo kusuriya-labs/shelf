@@ -61,6 +61,8 @@ add_custom_command(
         "${SHELF_SERVERLIB_DIR}/structured_output.py"
         "${SHELF_SERVERLIB_DIR}/responses_protocol.py"
         "${SHELF_SERVERLIB_DIR}/responses_service.py"
+        "${SHELF_SERVERLIB_DIR}/systemone_protocol.py"
+        "${SHELF_SERVERLIB_DIR}/systemone_service.py"
         "${SHELF_CHAT_DIR}/__init__.py"
         "${SHELF_CHAT_DIR}/codec.py"
         "${SHELF_CHAT_DIR}/reasoning.py"

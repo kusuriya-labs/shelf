@@ -40,7 +40,7 @@ python tools/quantize/shelf_quantize.py convert \
   --work /path/to/work --bpw 4.0 --threads 8
 ```
 
-既定の calibration データと seed 0 を使用する。必要に応じて `--calibration`、`--cal-rows`、`--cal-cols`、`--seed` を指定できる。指定した `--bpw` は主な重みの目標であり、すべての tensor が同じ bit 幅になるわけではない。`--embed-quant int8_w32`（既定）では `embed_tokens` を事前量子化 INT8 W32（`.int8_w32` + `.int8_w32_scales`、約 1.0625 B/elem）として保存し、`--embed-quant bf16` を指定すると従来の BF16 形式で保存する。変換後に形式検査（`validate_exl3.py`）が実行され、成功すると出力先に `quantize_report.json` が作られる。後から形式だけを検査するには次を実行する。
+既定の calibration データと seed 0 を使用する。必要に応じて `--calibration`、`--cal-rows`、`--cal-cols`、`--seed` を指定できる。指定した `--bpw` は主な重みの目標であり、すべての tensor が同じ bit 幅になるわけではない。`--embed-quant int8_w32`（既定）では `embed_tokens` を事前量子化 INT8 W32（`.int8_w32` + `.int8_w32_scales`、約 1.0625 B/elem）として保存し、`--embed-quant bf16` を指定すると従来の BF16 形式で保存する。`--head-bits`（`1..8` または `16`、省略時は `convert.py` の既定値）で `lm_head.weight` のビット幅を指定でき、`--head-bits 16` を指定すると `lm_head.weight` を BF16 のまま保持する。`--hc-no-mixer` を指定すると、Qwen4 の HyperConnection 量子化時にも最終の `hyper_connection_mixer` を BF16 維持とする。入力ディレクトリに Clef-2 等の `joint_head.safetensors` / `joint_head_config.json` / `joint_schema_model.py` が存在する場合は、出力ディレクトリへ自動でパッケージ化し、`quantize_report.json` に `head_bits`、`hc_include_mixer`、`decision_head_files` を記録する。変換後に形式検査（`validate_exl3.py`）が実行され、成功すると出力先に `quantize_report.json` が作られる。後から形式だけを検査するには次を実行する。
 
 ```bash
 python tools/quantize/shelf_quantize.py validate /path/to/output
@@ -101,6 +101,23 @@ Qwen4（`qwen4_moe` / `qwen4_moe_text` / `qwen4_exp`）の既存チェックポ�
 python tools/quantize/shelf_quantize.py quantize-qwen4-hc --model /path/to/qwen4 --out-dir /path/to/out
 python tools/quantize/shelf_quantize.py quantize-qwen4-hc --model /path/to/qwen4 --in-place --hc-quant-min-layer 20
 ```
+
+### Clef-2（`JointSchemaHead` 搭載モデル）の量子化
+
+`Cloudflare/clef-2` などの `JointSchemaHead` 搭載 Qwen4-MoE モデルは、決定ヘッドが `lm_head.weight` の語彙行埋め込み（`lexical_options`）と最終 `hyper_connection_mixer` 出力（`token_hidden`）を参照するため、`--head-bits 16` と `--hc-no-mixer` を指定して量子化する。
+
+```bash
+python tools/quantize/shelf_quantize.py convert \
+  --model /path/to/clef-2 \
+  --output /path/to/clef-2-exl3-4bpw \
+  --work /path/to/work \
+  --bpw 4.0 --head-bits 16 --hc-no-mixer --embed-quant int8_w32
+```
+
+- `--head-bits 16`: `lm_head.weight` を BF16 のまま保持する（`JointSchemaHead` が直接語彙埋め込みを参照するため必須）。ヘッドの重みと設定の片方だけが存在する場合や、搭載モデルでこの指定がない場合は変換前に停止する。変換器が FP16 を出力した場合、原典の同形状の BF16 重みを復元する。アダプター統合で出力層の値が変わった場合は、統合済みの値を BF16 に変換する。
+- `--hc-no-mixer` は主幹の最終 `hyper_connection_mixer` を INT8 化の対象から外し、変換器が FP16 で保存した射影と正規化の重みを原典の BF16 から復元する。MTP 側のミキサーは変更しない。
+- 自動パッケージ化: 入力ディレクトリに `joint_head.safetensors` / `joint_head_config.json` / `joint_schema_model.py` が存在する場合、出力ディレクトリへ自動で同梱される（`joint_head.safetensors` は同一ファイルシステム上でハードリンク、跨ぐ場合はコピー）。
+- `validate_exl3.py`: `joint_head.safetensors` と `joint_head_config.json` のペア存在、122 本の BF16 テンソル名・形状・有限性、`hidden_size` 一致、および BF16 の `lm_head.weight` の存在・語彙行数・列数・有限性を検査する。
 
 主な線形層を交互幅で量子化するには `--bpw 2.5`、`--bpw 3.5`、`--bpw 4.5` のいずれかを指定する。例えば 3.5 bpw のタイルには 3 ビットと 4 ビットのシンボルが各 128 個入る。出力ヘッドや量子化対象外の重みを含む配布ファイル全体の平均は異なる。
 

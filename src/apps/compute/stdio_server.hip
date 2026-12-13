@@ -314,18 +314,26 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
             }
             const std::string& op = *operation;
             if (op == "ping") {
+                nlohmann::json capabilities = {
+                    {"prefix_cache", runtime.prefix_cache_active()},
+                    {"prefix_cache_checkpoints", runtime.prefix_cache_checkpoints()},
+                    {"prefix_cache_checkpoints_auto", runtime.prefix_cache_checkpoints_auto()},
+                    {"prefix_cache_policy",
+                     shelf::runtime::prefix_cache_policy_name(runtime.prefix_cache_policy())},
+                    {"prefix_cache_host_bytes", runtime.prefix_cache_host_bytes()},
+                    {"max_seq_len", runtime.config().max_seq_len},
+                    {"systemone", runtime.systemone_active()},
+                };
+                if (runtime.systemone_active()) {
+                    capabilities["clef_max_prompt_tokens"] = runtime.clef_max_prompt_tokens();
+                    capabilities["clef_max_questions"] = shelf::runtime::kClefMaxQuestions;
+                    capabilities["clef_max_options"] = shelf::runtime::kClefMaxOptions;
+                    capabilities["clef_max_lex_tokens"] = shelf::runtime::kClefMaxLexTokens;
+                }
                 emit_json(nlohmann::json{
                     {"event", "pong"},
                     {"protocol_version", 1},
-                    {"capabilities", {
-                        {"prefix_cache", runtime.prefix_cache_active()},
-                        {"prefix_cache_checkpoints", runtime.prefix_cache_checkpoints()},
-                        {"prefix_cache_checkpoints_auto", runtime.prefix_cache_checkpoints_auto()},
-                        {"prefix_cache_policy",
-                         shelf::runtime::prefix_cache_policy_name(runtime.prefix_cache_policy())},
-                        {"prefix_cache_host_bytes", runtime.prefix_cache_host_bytes()},
-                        {"max_seq_len", runtime.config().max_seq_len},
-                    }},
+                    {"capabilities", std::move(capabilities)},
                 });
                 continue;
             }
@@ -508,6 +516,60 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
             }
             if (op == "generate") {
                 (void)parse_generate(*serve, runtime, input, request);
+                continue;
+            }
+            if (op == "clef_decide") {
+                int64_t external_request_id = 0;
+                if (!parse_stdio_request_id(request, external_request_id)) {
+                    emit_error(nullptr, "missing or invalid request_id");
+                    continue;
+                }
+                const nlohmann::json request_id = external_request_id;
+                if (!runtime.systemone_active()) {
+                    emit_error_with_code(request_id, "unsupported",
+                                         "systemone is not enabled for this model");
+                    continue;
+                }
+                if (serve->has_request(external_request_id)) {
+                    emit_error_with_code(request_id, "invalid_argument", "duplicate request_id");
+                    continue;
+                }
+                if (serve->has_inflight() || serve->has_mtp_active()) {
+                    emit_error_with_code(request_id, "busy", "generation in progress");
+                    continue;
+                }
+                shelf::runtime::ClefDecideRequest clef_req{};
+                clef_req.request_id = external_request_id;
+                StdioParseError parse_error;
+                if (!parse_stdio_clef_decide(request, runtime.clef_max_prompt_tokens(),
+                                             runtime.model_info().vocab_size, clef_req,
+                                             parse_error)) {
+                    emit_error_with_code(request_id, parse_error.code, parse_error.message);
+                    continue;
+                }
+                auto res = runtime.clef_decide(clef_req);
+                if (!res.ok()) {
+                    const std::string code =
+                        res.status().code() == shelf::Status::Code::out_of_range
+                            ? "context_length_exceeded"
+                        : res.status().code() == shelf::Status::Code::invalid_argument
+                            ? "invalid_argument"
+                        : res.status().code() == shelf::Status::Code::unsupported
+                            ? "unsupported"
+                            : "internal";
+                    emit_error_with_code(request_id, code, res.status().message());
+                    continue;
+                }
+                const auto& out = res.value();
+                emit_json(nlohmann::json{
+                    {"event", "clef_done"},
+                    {"request_id", external_request_id},
+                    {"logits", out.logits},
+                    {"prompt_tokens", out.prompt_tokens},
+                    {"restored_tokens", out.restored_tokens},
+                    {"prefill_tokens", out.prefill_tokens},
+                    {"head_ms", out.head_ms},
+                });
                 continue;
             }
             emit_error(request.contains("request_id") ? request["request_id"]

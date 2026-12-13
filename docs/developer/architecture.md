@@ -476,22 +476,31 @@ aiohttp で OpenAI Chat Completions の subset を提供し、
 `shelf-compute --serve-stdio` へ直接 JSONL stdio で接続する。
 
 ```text
-OpenAI client
+OpenAI / SystemOne client
       │ HTTP / SSE
       ▼
 shelf-server
       ├── aiohttp
-      ├── openai_protocol.py   (request validation / wire encoding)
-      ├── chat_service.py      (HF messages -> chat template -> compute -> response parser)
-      └── compute_client.py    (asyncio native JSONL client)
+      ├── openai_protocol.py      (OpenAI request validation / wire encoding)
+      ├── chat_service.py         (HF messages -> chat template -> compute -> response parser)
+      ├── systemone_protocol.py   (SystemOne request validation / encode_record / answer codec)
+      ├── systemone_service.py    (/v1/systemone -> tokenize -> clef_decide -> response)
+      └── compute_client.py       (asyncio native JSONL client)
       │ persistent JSONL stdio
       ▼
-shelf-compute --serve-stdio   (token IDs in / token IDs out)
+shelf-compute --serve-stdio   (token IDs / clef spans in -> token IDs / question logits out)
 ```
+
+`JointSchemaHead`（Clef-2 系）の層境界も他のモデル群と同一である。
+family 非依存の要求・応答型は `include/shelf/runtime/clef_types.h`、モデル層ファサードは `include/shelf/models/clef_head.h`（`shelf_models`）に置き、Qwen4 向けの重みロード・CPU 参照・HIP カーネル・`ClefHiddenCache` 実装は `include/shelf/models/qwen4/clef/` および `src/shelf/models/qwen4/clef/`（`shelf_qwen4`）へ閉じ込める。`engine` および `apps/compute` は `models/qwen4/clef/` を直接 include しない。
+
+判定では各チャンクの `token_hidden` を正規化する。`compute_logits=false` でもスケジューラーの契約上 `num_output_rows=1` とし、ページの追加予約と確定は `execute_batch` に任せる。Radix のチェックポイントと同じ長さのトークン列を保存し、対応する全ページの隠れ状態がそろった場合だけ復元する。通常生成中は同じ実行領域を使う判定を受け付けない。
+
+実重みを使うテストでは、信頼できる Clef-2 原典のディレクトリを CPU 用の `SHELF_CLEF2_MODEL_DIR` と GPU 用の `SHELF_TEST_CLEF_MODEL_DIR` に指定する。CPU テストは原典の Python コードを実行する。pytest から単独で実行する場合は `SHELF_TEST_CLEF_CPU_BIN` にビルド済みの `test_clef_head_cpu` を指定する。
 
 境界:
 
-- `shelf-compute` は token ID の in/out のみ。HTTP・OpenAI schema・messages・
+- `shelf-compute` は生成時に token ID を入出力し、判定時には token ID と区間を受け取って各選択肢のロジットを返す。HTTP・OpenAI schema・messages・
   roles・tools・JSON Schema・tool parser・chat template・tokenizer を持たない。
 - server 側（`src/apps/server/**`）だけが OpenAI schema・tokenizer・chat template・
   tool parser に依存する。

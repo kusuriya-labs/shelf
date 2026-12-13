@@ -72,6 +72,10 @@ class ComputeInvalidArgument(ComputeError):
     """Raised when compute rejects the request before generation."""
 
 
+class ComputeUnsupportedError(ComputeError):
+    """Raised when compute reports an unsupported operation for the loaded model."""
+
+
 class ComputeProtocolError(ComputeError):
     """Raised when the compute process violates the JSONL protocol."""
 
@@ -88,6 +92,11 @@ class ComputeCapabilities:
     prefix_cache_policy: Optional[str] = None
     prefix_cache_host_bytes: Optional[int] = None
     max_seq_len: Optional[int] = None
+    systemone: bool = False
+    clef_max_prompt_tokens: Optional[int] = None
+    clef_max_questions: Optional[int] = None
+    clef_max_options: Optional[int] = None
+    clef_max_lex_tokens: Optional[int] = None
 
     @classmethod
     def from_pong(cls, pong: dict) -> "ComputeCapabilities":
@@ -103,6 +112,10 @@ class ComputeCapabilities:
         checkpoints_auto = raw_auto if isinstance(raw_auto, bool) else None
         raw_policy = caps.get("prefix_cache_policy")
         policy = raw_policy if isinstance(raw_policy, str) and raw_policy else None
+        clef_prompt = _non_negative_int(caps.get("clef_max_prompt_tokens"))
+        clef_questions = _non_negative_int(caps.get("clef_max_questions"))
+        clef_options = _non_negative_int(caps.get("clef_max_options"))
+        clef_lex = _non_negative_int(caps.get("clef_max_lex_tokens"))
         return cls(
             prefix_cache=bool(caps.get("prefix_cache", False)),
             prefix_cache_checkpoints=checkpoints,
@@ -110,6 +123,11 @@ class ComputeCapabilities:
             prefix_cache_policy=policy,
             prefix_cache_host_bytes=host_bytes,
             max_seq_len=max_seq_len,
+            systemone=caps.get("systemone") is True,
+            clef_max_prompt_tokens=clef_prompt or None,
+            clef_max_questions=clef_questions or None,
+            clef_max_options=clef_options or None,
+            clef_max_lex_tokens=clef_lex or None,
         )
 
 
@@ -379,7 +397,8 @@ class AsyncComputeClient:
     def _error_from_event(event: dict) -> ComputeError:
         raw = str(event.get("message", "compute error"))
         message = re.sub(r"^.+?:[0-9]+: (?:invalid argument: )?", "", raw, count=1)
-        if event.get("code") == "invalid_argument":
+        code = event.get("code")
+        if code in ("invalid_argument", "context_length_exceeded"):
             return ComputeInvalidArgument(message)
         return ComputeError(message)
 
@@ -541,7 +560,7 @@ class AsyncComputeClient:
                 return
             if isinstance(event, Exception):
                 return
-            if event.get("event") in ("done", "error"):
+            if event.get("event") in ("done", "clef_done", "error"):
                 return
 
     async def generate(
@@ -685,6 +704,50 @@ class AsyncComputeClient:
                 if sent and not completed:
                     await self.cancel(request_id)
                     await self._drain_terminal(mailbox)
+            finally:
+                await self._end_request(request_id)
+
+    async def clef_decide(
+        self,
+        input_ids: list[int],
+        questions: list[dict],
+        *,
+        prefix_cache_save_hint: int = 0,
+    ) -> dict:
+        if (type(prefix_cache_save_hint) is not int or prefix_cache_save_hint < 0
+                or (prefix_cache_save_hint and prefix_cache_save_hint >= len(input_ids))):
+            raise ComputeInvalidArgument("prefix_cache_save_hint must be zero or within the input")
+        request_id, mailbox = await self._begin_request()
+        completed = sent = False
+        try:
+            payload: dict = {
+                "op": "clef_decide",
+                "request_id": request_id,
+                "input_ids": list(input_ids),
+                "questions": questions,
+            }
+            if prefix_cache_save_hint:
+                payload["prefix_cache_save_hint"] = prefix_cache_save_hint
+            await self._send(payload)
+            sent = True
+            event = await mailbox.get()
+            if isinstance(event, Exception):
+                raise event
+            kind = event.get("event")
+            completed = kind in ("error", "clef_done")
+            if kind == "error":
+                if event.get("code") == "unsupported":
+                    raise ComputeUnsupportedError("systemone is not enabled for this model")
+                if event.get("code") == "busy":
+                    raise ComputeUnavailableError("generation in progress")
+                raise self._error_from_event(event)
+            if kind != "clef_done":
+                raise ComputeProtocolError(f"unexpected event for clef_decide: {kind}")
+            return event
+        finally:
+            try:
+                if sent and not completed:
+                    await self._drain_terminal(mailbox, timeout=5.0)
             finally:
                 await self._end_request(request_id)
 

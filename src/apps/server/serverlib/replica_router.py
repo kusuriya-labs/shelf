@@ -14,6 +14,7 @@ from .compute_client import (
     ComputeCancelled,
     ComputeKVStats,
     ComputeProtocolError,
+    ComputeUnsupportedError,
     ComputeUnavailableError,
 )
 
@@ -101,6 +102,14 @@ class ReplicaRouter:
                           for s in self._states]
             max_seq_lens = [getattr(s.client.capabilities, "max_seq_len", None)
                             for s in self._states]
+            clef_prompts = [getattr(s.client.capabilities, "clef_max_prompt_tokens", None)
+                            for s in self._states]
+            clef_qs = [getattr(s.client.capabilities, "clef_max_questions", None)
+                       for s in self._states]
+            clef_os = [getattr(s.client.capabilities, "clef_max_options", None)
+                       for s in self._states]
+            clef_lexs = [getattr(s.client.capabilities, "clef_max_lex_tokens", None)
+                         for s in self._states]
             self.capabilities = ComputeCapabilities(
                 prefix_cache=all(
                     bool(getattr(state.client.capabilities, "prefix_cache", False))
@@ -111,6 +120,14 @@ class ReplicaRouter:
                 prefix_cache_policy=getattr(first_caps, "prefix_cache_policy", None),
                 prefix_cache_host_bytes=sum(host_bytes) if None not in host_bytes else None,
                 max_seq_len=min((n for n in max_seq_lens if n is not None), default=None),
+                systemone=all(
+                    bool(getattr(state.client.capabilities, "systemone", False))
+                    for state in self._states
+                ),
+                clef_max_prompt_tokens=min((n for n in clef_prompts if n is not None), default=None),
+                clef_max_questions=min((n for n in clef_qs if n is not None), default=None),
+                clef_max_options=min((n for n in clef_os if n is not None), default=None),
+                clef_max_lex_tokens=min((n for n in clef_lexs if n is not None), default=None),
             )
         except BaseException:
             await self.shutdown(timeout=5.0)
@@ -410,6 +427,35 @@ class ReplicaRouter:
                 if hashes and isinstance(done, dict) and done.get("finish_reason") in ("stop", "length"):
                     self._record_prefix(hashes, state.replica_id)
                 yield terminal
+        finally:
+            state.inflight_requests -= 1
+            state.inflight_prompt_tokens -= prompt_tokens
+
+    async def clef_decide(
+        self,
+        input_ids: list[int],
+        questions: list[dict],
+        *,
+        prefix_cache_save_hint: int = 0,
+    ) -> dict:
+        if not self.capabilities.systemone:
+            raise ComputeUnsupportedError("not all replicas support systemone")
+        state, hashes, prefix_hit = self._select_replica(input_ids)
+        prompt_tokens = len(input_ids)
+        state.inflight_requests += 1
+        state.inflight_prompt_tokens += prompt_tokens
+        state.total_routed += 1
+        if prefix_hit:
+            state.prefix_hits += 1
+        try:
+            result = await state.client.clef_decide(
+                input_ids,
+                questions,
+                prefix_cache_save_hint=prefix_cache_save_hint,
+            )
+            if hashes:
+                self._record_prefix(hashes, state.replica_id)
+            return result
         finally:
             state.inflight_requests -= 1
             state.inflight_prompt_tokens -= prompt_tokens

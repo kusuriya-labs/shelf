@@ -3,6 +3,7 @@
 #include "sampling_value.h"
 
 #include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/runtime/clef_types.h>
 
 #include <nlohmann/json.hpp>
 
@@ -545,6 +546,129 @@ inline bool parse_stdio_draft_masks_header(const nlohmann::json& request,
     }
     const std::size_t prefix = static_cast<std::size_t>(valid_prefix);
     return prefix <= draft_count && request["bitmasks"].size() == prefix + 1u;
+}
+
+inline bool parse_stdio_clef_span(const nlohmann::json& value,
+                                  shelf::runtime::ClefSpan& out) {
+    if (!value.is_array() || value.size() != 2u) return false;
+    return parse_stdio_uint32(value[0], out.begin) && parse_stdio_uint32(value[1], out.end);
+}
+
+inline bool parse_stdio_clef_decide(const nlohmann::json& request,
+                                    uint32_t max_prompt_tokens,
+                                    std::size_t vocab_size,
+                                    shelf::runtime::ClefDecideRequest& out,
+                                    StdioParseError& error) {
+    for (const auto& entry : request.items()) {
+        const std::string& key = entry.key();
+        if (key != "op" && key != "request_id" && key != "input_ids" &&
+            key != "questions" && key != "prefix_cache_save_hint") {
+            error = {"invalid_argument", "unknown clef_decide field: " + key};
+            return false;
+        }
+    }
+    if (!request.contains("input_ids") || !request["input_ids"].is_array() ||
+        request["input_ids"].empty()) {
+        error = {"invalid_argument", "input_ids must be a non-empty array"};
+        return false;
+    }
+    const auto& raw_ids = request["input_ids"];
+    const uint32_t limit = max_prompt_tokens == 0u || max_prompt_tokens > shelf::runtime::kClefMaxPromptTokens
+        ? shelf::runtime::kClefMaxPromptTokens
+        : max_prompt_tokens;
+    if (raw_ids.size() > static_cast<std::size_t>(limit)) {
+        error = {"context_length_exceeded", "input_ids exceeds clef max prompt tokens"};
+        return false;
+    }
+    out.input_ids.clear();
+    out.input_ids.reserve(raw_ids.size());
+    for (const auto& item : raw_ids) {
+        int32_t token_id = 0;
+        if (!parse_stdio_int32(item, token_id)) {
+            error = {"invalid_argument", "input_ids must contain integers"};
+            return false;
+        }
+        if (token_id < 0 ||
+            (vocab_size > 0u && static_cast<std::size_t>(token_id) >= vocab_size)) {
+            error = {"invalid_argument", "input_ids token_id out of range"};
+            return false;
+        }
+        out.input_ids.push_back(token_id);
+    }
+
+    out.prefix_cache_save_hint = 0u;
+    if (request.contains("prefix_cache_save_hint")) {
+        uint32_t hint = 0u;
+        if (!parse_stdio_uint32(request["prefix_cache_save_hint"], hint) ||
+            (hint != 0u && hint >= out.input_ids.size())) {
+            error = {"invalid_argument",
+                     "prefix_cache_save_hint must be zero or below input length"};
+            return false;
+        }
+        out.prefix_cache_save_hint = hint;
+    }
+
+    if (!request.contains("questions") || !request["questions"].is_array() ||
+        request["questions"].empty()) {
+        error = {"invalid_argument", "questions must be a non-empty array"};
+        return false;
+    }
+    const auto& raw_questions = request["questions"];
+    if (raw_questions.size() > shelf::runtime::kClefMaxQuestions) {
+        error = {"invalid_argument", "questions count exceeds maximum"};
+        return false;
+    }
+    out.questions.clear();
+    out.questions.reserve(raw_questions.size());
+    uint64_t total_options = 0u;
+    uint64_t total_lex_tokens = 0u;
+    const uint32_t seq_len = static_cast<uint32_t>(out.input_ids.size());
+    for (const auto& qobj : raw_questions) {
+        if (!qobj.is_object()) {
+            error = {"invalid_argument", "each question must be an object"};
+            return false;
+        }
+        shelf::runtime::ClefQuestionSpec qs{};
+        if (!qobj.contains("type_id") || !parse_stdio_uint32(qobj["type_id"], qs.type_id) ||
+            qs.type_id >= shelf::runtime::kClefTypeCount) {
+            error = {"invalid_argument", "question type_id must be 0, 1, or 2"};
+            return false;
+        }
+        if (!qobj.contains("question_span") ||
+            !parse_stdio_clef_span(qobj["question_span"], qs.question_span) ||
+            qs.question_span.begin >= qs.question_span.end ||
+            qs.question_span.end > seq_len) {
+            error = {"invalid_argument", "invalid question_span"};
+            return false;
+        }
+        if (!qobj.contains("option_spans") || !qobj["option_spans"].is_array() ||
+            qobj["option_spans"].empty()) {
+            error = {"invalid_argument", "option_spans must be a non-empty array"};
+            return false;
+        }
+        if (qobj["option_spans"].size() > shelf::runtime::kClefMaxOptions - total_options) {
+            error = {"invalid_argument", "total options exceeds maximum"};
+            return false;
+        }
+        qs.option_spans.reserve(qobj["option_spans"].size());
+        for (const auto& ospan_json : qobj["option_spans"]) {
+            shelf::runtime::ClefSpan ospan{};
+            if (!parse_stdio_clef_span(ospan_json, ospan) ||
+                ospan.begin >= ospan.end || ospan.end > seq_len) {
+                error = {"invalid_argument", "invalid option_span"};
+                return false;
+            }
+            ++total_options;
+            total_lex_tokens += static_cast<uint64_t>(ospan.end - ospan.begin);
+            if (total_lex_tokens > shelf::runtime::kClefMaxLexTokens) {
+                error = {"invalid_argument", "total option lexical tokens exceeds maximum"};
+                return false;
+            }
+            qs.option_spans.push_back(ospan);
+        }
+        out.questions.push_back(std::move(qs));
+    }
+    return true;
 }
 
 }

@@ -569,15 +569,20 @@ event:
 `restored_tokens` は prefix cache から復元された token 数（復元なしなら `0`）、
 `prefill_tokens` は `input - restored_tokens`、`cache_checkpoint_tokens` は常に `0` である。
 
-ping / shutdown:
+ping / shutdown / clef_decide:
 
 ```json
-{"op":"ping"}      -> {"event":"pong","protocol_version":1,"capabilities":{"prefix_cache":true}}
+{"op":"ping"}      -> {"event":"pong","protocol_version":1,"capabilities":{"prefix_cache":true,"systemone":true,"clef_max_questions":64,"clef_max_options":512,"clef_max_lex_tokens":8192,"clef_max_prompt_tokens":32768}}
+{"op":"clef_decide","request_id":2,"input_ids":[1,2,3],"prefix_cache_save_hint":0,"questions":[{"type_id":1,"question_span":[0,1],"option_spans":[[1,2],[2,3]]}]}
+                   -> {"event":"clef_done","request_id":2,"logits":[[0.12,-0.34]],"head_ms":4.5,"prompt_tokens":3,"prefill_tokens":3,"restored_tokens":0}
 {"op":"shutdown"}  -> {"event":"shutdown"}
 ```
 
 `capabilities.prefix_cache` は prefix cache の作成が成功したとき `true`、
 無効化または作成失敗時は `false` である。
+`capabilities.systemone` は `joint_head.safetensors` と `joint_head_config.json` をロードできたときのみ `true` となり、`clef_max_questions` / `clef_max_options` / `clef_max_lex_tokens` / `clef_max_prompt_tokens` を併せて返す。
+`type_id` は `noul` が 0、`choice` が 1、`score` が 2。各区間は `input_ids` 内の空でない半開区間 `[begin, end)` で指定する。生成中の要求と ID が重複すると `invalid_argument`、別 ID で通常生成中に判定を要求すると `busy` を返す。
+`op: "clef_decide"` は `lm_head` GEMM・サンプリングを行わず最終 `hyper_connection_mixer` 出力（`token_hidden`）から `JointSchemaHead` の質問別ロジットを返す（`systemone=false` の場合は `code: "unsupported"` エラーを返す）。
 `capabilities` は map であり、将来の capability はここへ追加する。未知の key は client が
 無視してよい。
 

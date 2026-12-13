@@ -563,9 +563,21 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
         ? drafter_total_bytes - state.config_.draft_bytes
         : 0u;
 
+    auto clef_plan_res = models::ClefHeadSession::plan_reserve(
+        state.config_.model_dir, text_config.hidden_size, max_seq,
+        state.config_.prefix_cache, state.config_.page_tokens);
+    if (!clef_plan_res.ok()) return clef_plan_res.status();
+    const models::ClefHeadReservePlan clef_plan = clef_plan_res.value();
+    if (clef_plan.enabled && loaded_model.lm_head().encoding != weights::MatrixEncoding::Bf16) {
+        return Status::unsupported(
+            "Clef-2 joint_head requires BF16 lm_head.weight (--head-bits 16, --lm-head-int8 0)",
+            __FILE__, __LINE__);
+    }
+    const std::size_t clef_reserve_bytes = clef_plan.reserve_bytes;
+
     if (auto_arena) {
         const std::size_t arena_free_now = state.arena_->capacity() - state.arena_->used();
-        const std::size_t fixed_bytes = kv_required_bytes + drafter_total_bytes;
+        const std::size_t fixed_bytes = kv_required_bytes + drafter_total_bytes + clef_reserve_bytes;
         const std::size_t available_for_runtime =
             arena_free_now > fixed_bytes ? arena_free_now - fixed_bytes : 0u;
         if (state.config_.working_set_reserve_bytes > available_for_runtime) {
@@ -627,6 +639,7 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     prepare_request.budget.prefix_bytes = prefix_bytes.total() + prefix_capture_bytes;
     prepare_request.budget.prefix_capture_bytes = prefix_capture_bytes;
     prepare_request.budget.draft_runtime_bytes = drafter_total_bytes;
+    prepare_request.budget.optional_reserve_bytes += clef_reserve_bytes;
     if (state.config_.draft_config_ready &&
         prepare_request.budget.safety_margin_bytes == 0u) {
         prepare_request.budget.safety_margin_bytes = 16ull * 1024ull * 1024ull;
@@ -724,6 +737,16 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
             return prefix_result.status();
         state.prefix_cache_.emplace(prefix_result.release());
         state.batcher_->set_prefix_cache(&state.prefix_cache_.value());
+    }
+
+    if (clef_plan.enabled) {
+        const std::uint32_t eff_max_prompt =
+            std::min<std::uint32_t>(max_seq, runtime::kClefMaxPromptTokens);
+        auto clef_res = models::ClefHeadSession::create(
+            state.config_.model_dir, text_config.hidden_size, eff_max_prompt,
+            clef_plan.cache_pages, state.config_.page_tokens, *state.arena_, state.stream());
+        if (!clef_res.ok()) return clef_res.status();
+        state.clef_head_ = clef_res.release();
     }
 
     MemoryPlan final_plan = make_plan(
@@ -1536,6 +1559,7 @@ Status ComputeSession::shutdown() {
     }
     Status local_st = state.local_.shutdown();
     if (!local_st.ok() && first_error.ok()) first_error = local_st;
+    state.clef_head_.reset();
     state.model_.reset();
     state.borrowed_model_ = nullptr;
     state.langmix_.reset();
@@ -1689,6 +1713,174 @@ Result<state::FarLruStats> ComputeSession::far_lru_stats() const {
 
 std::size_t ComputeSession::queued_request_count() const noexcept {
     return impl_->batcher_ == nullptr ? 0 : impl_->batcher_->queued_count();
+}
+
+bool ComputeSession::systemone_active() const noexcept {
+    return impl_->clef_head_ != nullptr;
+}
+
+uint32_t ComputeSession::clef_max_prompt_tokens() const noexcept {
+    return impl_->clef_head_ != nullptr ? impl_->clef_head_->max_prompt_tokens() : 0u;
+}
+
+Result<runtime::ClefDecideResult> ComputeSession::clef_decide(
+    const runtime::ClefDecideRequest& request) {
+    Impl& state = *impl_;
+    if (state.shutdown_) {
+        return Status::invalid_state("ComputeSession is shut down", __FILE__, __LINE__);
+    }
+    if (state.clef_head_ == nullptr) {
+        return Status::unsupported("systemone joint_head is not available on this model",
+                                   __FILE__, __LINE__);
+    }
+    const std::size_t vocab = model_info().vocab_size;
+    Status st = state.clef_head_->validate_request(request, vocab);
+    if (!st.ok()) return st;
+
+    const auto& lm_head = state.model().lm_head();
+    if (lm_head.encoding != weights::MatrixEncoding::Bf16) {
+        return Status::unsupported("Clef-2 requires BF16 lm_head.weight", __FILE__, __LINE__);
+    }
+    const auto* lm_head_ptr =
+        static_cast<const bf16_t*>(weights::matrix_payload(lm_head));
+    if (lm_head_ptr == nullptr || lm_head.rows < vocab ||
+        lm_head.cols != state.clef_head_->hidden_size()) {
+        return Status::invalid_state("invalid Clef lm_head payload or dimensions", __FILE__, __LINE__);
+    }
+
+    auto& executor = state.executor();
+    const std::uint32_t seq_len = static_cast<std::uint32_t>(request.input_ids.size());
+    const std::uint32_t page_tokens = state.config_.page_tokens;
+
+    auto seq_res = state::create_paged_sequence_state(
+        state.slot_pool(), executor.state_pools, state.kv_pool(),
+        state.config_.max_seq_len, state.stream());
+    if (!seq_res.ok()) return seq_res.status();
+    state::PagedSequenceState seq = seq_res.release();
+    struct SeqGuard {
+        state::PagedSequenceState& seq;
+        hipStream_t stream;
+        bool active = true;
+        ~SeqGuard() { if (active) (void)state::release_paged_sequence_state(seq, stream); }
+    } seq_guard{seq, state.stream()};
+
+    std::vector<std::uint32_t> u32_tokens;
+    std::vector<std::uint32_t> cached_slots;
+    std::uint32_t restored_tokens = 0u;
+    std::uint32_t save_checkpoint_pos = 0u;
+
+    const bool use_prefix =
+        state.prefix_cache_.has_value() && state.clef_head_->hidden_cache_enabled() &&
+        page_tokens != 0u;
+    if (use_prefix) {
+        u32_tokens.resize(seq_len);
+        for (std::uint32_t i = 0u; i < seq_len; ++i) {
+            u32_tokens[i] = static_cast<std::uint32_t>(request.input_ids[i]);
+        }
+        const runtime::PrefixHit hit = state.prefix_cache_->lookup(u32_tokens);
+        if (hit.hit() && hit.state_position > 0u && hit.state_position < seq_len &&
+            (hit.state_position % page_tokens) == 0u) {
+            const std::uint32_t hit_pages = hit.state_position / page_tokens;
+            if (state.clef_head_->lookup_cached_prefix(
+                    request.input_ids, page_tokens, hit_pages, cached_slots)) {
+                auto restored = state.prefix_cache_->try_restore(
+                    hit.entry_id, seq, state.stream());
+                if (!restored.ok()) return restored.status();
+                if (restored.value()) {
+                    restored_tokens = hit.state_position;
+                    if (executor.external_prefix_restore) {
+                        st = executor.external_prefix_restore(
+                            seq.slot,
+                            std::span<const std::int32_t>(request.input_ids.data(), restored_tokens));
+                        if (!st.ok()) return st;
+                    }
+                }
+            }
+        }
+        if (request.prefix_cache_save_hint != 0u &&
+            state.prefix_cache_->strategy() == runtime::PrefixCacheStrategy::Radix) {
+            const std::uint32_t aligned =
+                (request.prefix_cache_save_hint / page_tokens) * page_tokens;
+            if (aligned >= state.prefix_cache_->min_prefix_tokens() &&
+                aligned > restored_tokens && aligned < seq_len) {
+                save_checkpoint_pos = aligned;
+            }
+        }
+    }
+
+    if (restored_tokens > 0u) {
+        st = state.clef_head_->gather_cached_pages(cached_slots, state.stream());
+        if (!st.ok()) return st;
+    }
+
+    std::uint32_t pos = restored_tokens;
+    const std::uint32_t chunk_cap = std::max<std::uint32_t>(1u, state.exec_max_tokens_);
+    while (pos < seq_len) {
+        std::uint32_t chunk_end = std::min<std::uint32_t>(seq_len, pos + chunk_cap);
+        if (save_checkpoint_pos > pos && save_checkpoint_pos < chunk_end) {
+            chunk_end = save_checkpoint_pos;
+        }
+        const std::uint32_t chunk_len = chunk_end - pos;
+
+        scheduling::ScheduledRequest req_item{};
+        req_item.sequence = &seq;
+        req_item.handle = seq.request_handle();
+        req_item.execution_class = runtime::ExecutionClass::PREFILL;
+        req_item.token_begin = 0u;
+        req_item.num_tokens = chunk_len;
+        req_item.prefix_tokens = pos;
+        req_item.compute_logits = false;
+        req_item.sample = false;
+        req_item.num_output_rows = 1u;
+
+        scheduling::ScheduledBatch batch{};
+        batch.token_ids = request.input_ids.data() + pos;
+        batch.token_ids_location = scheduling::TokenIdsLocation::Host;
+        batch.requests = std::span<const scheduling::ScheduledRequest>(&req_item, 1u);
+        batch.num_tokens = chunk_len;
+        batch.num_requests = 1u;
+        batch.num_prefill_requests = 1u;
+
+        auto exec_out = runtime::execute_batch(executor, batch, state.stream());
+        if (!exec_out.ok()) return exec_out.status();
+
+        st = state.clef_head_->normalize_hidden_chunk(
+            exec_out.value().token_hidden.data<bf16_t>(), pos, chunk_len, state.stream());
+        if (!st.ok()) return st;
+
+        if (use_prefix && save_checkpoint_pos != 0u && chunk_end == save_checkpoint_pos) {
+            const std::uint32_t first_new_page = restored_tokens / page_tokens;
+            const std::uint32_t save_pages = save_checkpoint_pos / page_tokens;
+            if (save_pages > first_new_page) {
+                st = state.clef_head_->store_cached_pages(
+                    request.input_ids, page_tokens, first_new_page,
+                    save_pages - first_new_page, state.stream());
+                if (!st.ok()) return st;
+            }
+            const std::vector<std::uint32_t> save_tokens(
+                u32_tokens.begin(), u32_tokens.begin() + save_checkpoint_pos);
+            st = state.prefix_cache_->save_input_boundary(
+                seq, save_tokens, save_checkpoint_pos, state.stream());
+            if (!st.ok()) return st;
+        }
+        pos = chunk_end;
+    }
+
+    double head_ms = 0.0;
+    auto logits_res = state.clef_head_->forward_normalized(
+        seq_len, request, lm_head_ptr, vocab, state.stream(), &head_ms);
+    if (!logits_res.ok()) return logits_res.status();
+
+    st = state::release_paged_sequence_state(seq, state.stream());
+    seq_guard.active = false;
+    if (!st.ok()) return st;
+    runtime::ClefDecideResult result;
+    result.logits = logits_res.release();
+    result.prompt_tokens = seq_len;
+    result.restored_tokens = restored_tokens;
+    result.prefill_tokens = seq_len - restored_tokens;
+    result.head_ms = head_ms;
+    return result;
 }
 
 models::ModelInfo ComputeSession::model_info() const {

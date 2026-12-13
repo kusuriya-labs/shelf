@@ -579,6 +579,84 @@ class ValidateTest(unittest.TestCase):
         self.items[f'{bad_shape}.int8_w32_scales'] = ('F16', [64, width // 32], struct.pack(f'<{64 * (width // 32)}e', *([1.0] * (64 * (width // 32)))))
         self.rejected()
 
+    def _write_joint_head(self, jcfg, *, drop_key=None, bad_value_key=None):
+        import math
+        (self.root / 'joint_head_config.json').write_text(json.dumps(jcfg))
+        _, expected = validator._expected_joint_head_specs(jcfg)
+        header, data = {}, bytearray()
+        for name, shape in sorted(expected.items()):
+            if name == drop_key:
+                continue
+            count = math.prod(shape) if shape else 1
+            if name == bad_value_key:
+                raw_bytes = struct.pack('<H', 0x7fc1) + bytes((count - 1) * 2)
+            else:
+                raw_bytes = bytes(count * 2)
+            header[name] = {
+                'dtype': 'BF16',
+                'shape': shape,
+                'data_offsets': [len(data), len(data) + len(raw_bytes)],
+            }
+            data.extend(raw_bytes)
+        raw = json.dumps(header).encode()
+        (self.root / 'joint_head.safetensors').write_bytes(struct.pack('<Q', len(raw)) + raw + data)
+
+    def test_joint_head_validation_and_rejections(self):
+        (self.root / 'config.json').write_text(json.dumps({
+            'model_type': 'qwen4_moe',
+            'text_config': {'hidden_size': 32, 'vocab_size': 16},
+            'quantization_config': {'quant_method': 'exl3'},
+        }))
+        self.items['model.language_model.lm_head.weight'] = ('BF16', [16, 32], bytes(16 * 32 * 2))
+        jcfg = {
+            'dropout': 0.1,
+            'feedforward': 64,
+            'heads': 2,
+            'hidden_size': 32,
+            'layers': 4,
+            'routing_layers': 2,
+            'width': 16,
+        }
+        self._write_joint_head(jcfg)
+        self.write()
+        self.assertEqual(validator.validate(self.root), 1)
+
+        (self.root / 'joint_head_config.json').unlink()
+        with self.assertRaisesRegex(ValueError, '両方必要'):
+            validator.validate(self.root)
+
+        self._write_joint_head({**jcfg, 'hidden_size': 64})
+        with self.assertRaisesRegex(ValueError, 'hidden_size'):
+            validator.validate(self.root)
+
+        self._write_joint_head(jcfg, drop_key='residual_gate')
+        with self.assertRaisesRegex(ValueError, 'テンソル集合'):
+            validator.validate(self.root)
+
+        self._write_joint_head(jcfg, bad_value_key='prior_logit_scale')
+        with self.assertRaisesRegex(ValueError, '非有限値'):
+            validator.validate(self.root)
+
+        self._write_joint_head(jcfg)
+        self.items.pop('model.language_model.lm_head.weight')
+        self.write()
+        with self.assertRaisesRegex(ValueError, 'lm_head.weight'):
+            validator.validate(self.root)
+        self.items['lm_head.weight'] = ('BF16', [15, 32], bytes(15 * 32 * 2))
+        self.write()
+        with self.assertRaisesRegex(ValueError, '語彙行列'):
+            validator.validate(self.root)
+        self.items.pop('lm_head.weight')
+        with self.assertRaisesRegex(ValueError, '次元'):
+            validator._expected_joint_head_specs({**jcfg, 'layers': 2 ** 32})
+        self.items['model.language_model.lm_head.trellis'] = ('I16', [8, 8, 16], bytes(2048))
+        self.items['model.language_model.lm_head.suh'] = ('F16', [128], bytes(256))
+        self.items['model.language_model.lm_head.svh'] = ('F16', [128], bytes(256))
+        self.items['model.language_model.lm_head.mul1'] = ('I32', [], struct.pack('<I', validator.MUL24))
+        self.write()
+        with self.assertRaisesRegex(ValueError, 'BF16 保持'):
+            validator.validate(self.root)
+
 
 if __name__ == '__main__':
     unittest.main()

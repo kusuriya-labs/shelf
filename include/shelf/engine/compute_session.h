@@ -5,6 +5,7 @@
 #include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/models/model_info.h>
 #include <shelf/models/model_policy.h>
+#include <shelf/runtime/clef_types.h>
 #include <shelf/runtime/dflash2_config.h>
 #include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/loop_gate.h>
@@ -278,6 +279,10 @@ class ComputeSession {
     Result<state::FarLruStats> far_lru_stats() const;
     bool far_lru_active() const noexcept;
     std::size_t queued_request_count() const noexcept;
+    bool systemone_active() const noexcept;
+    uint32_t clef_max_prompt_tokens() const noexcept;
+    Result<runtime::ClefDecideResult> clef_decide(
+        const runtime::ClefDecideRequest& request);
 
     models::ModelInfo model_info() const;
     PoolUsage pool_usage() const;

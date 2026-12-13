@@ -6,6 +6,7 @@
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/models/loaded_model.h>
+#include <shelf/models/clef_head.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/models/tp_group.h>
 #include <shelf/runtime/continuous_batcher.h>
@@ -51,6 +52,7 @@ struct ComputeSession::Impl {
     std::unique_ptr<runtime::ContinuousBatcher> batcher_;
     std::optional<runtime::PrefixCache> prefix_cache_;
     std::string prefix_cache_error_;
+    std::unique_ptr<models::ClefHeadSession> clef_head_;
 
     runtime::LocalRuntime& local_runtime() {
         if (pp_coordinator_ != nullptr) {

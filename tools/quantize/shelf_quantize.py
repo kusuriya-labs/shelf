@@ -63,6 +63,85 @@ def normalize_gdn_weights(output):
         config_path.write_text(json.dumps(config, indent=4) + '\n')
 
 
+def _find_source_bf16_tensor(model_dir: Path, tensor_name: str):
+    from safetensors import safe_open
+
+    if not model_dir.is_dir():
+        return None
+    index_path = model_dir / 'model.safetensors.index.json'
+    candidate_paths = []
+    if index_path.is_file():
+        idx = json.loads(index_path.read_text(encoding='utf-8'))
+        shard = (idx.get('weight_map') or {}).get(tensor_name)
+        if shard is not None:
+            if not isinstance(shard, str) or Path(shard).is_absolute() or '..' in Path(shard).parts:
+                raise ValueError(f'不正な lm_head shard パス: {shard}')
+            candidate_paths.append(model_dir / shard)
+    single = model_dir / 'model.safetensors'
+    if single.is_file():
+        candidate_paths.append(single)
+    for path in candidate_paths:
+        if not path.resolve().is_relative_to(model_dir.resolve()) or not path.is_file():
+            raise ValueError(f'lm_head shard が存在しないか入力ディレクトリ外です: {path}')
+        with safe_open(path, framework='pt', device='cpu') as src:
+            if tensor_name in src.keys() and src.get_slice(tensor_name).get_dtype() == 'BF16':
+                return src.get_tensor(tensor_name)
+    return None
+
+
+def restore_bf16_lm_head(model_dir: Path, output_dir: Path, *, merged_adapter=False,
+                         restore_head=True, restore_mixer=False) -> list[str]:
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import load_file, save_file
+
+    restored = []
+    for path in sorted(output_dir.glob('*.safetensors')):
+        if path.name == 'joint_head.safetensors':
+            continue
+        with safe_open(path, framework='pt', device='cpu') as source:
+            names = [
+                name for name in source.keys()
+                if ((restore_head and (name == 'lm_head.weight' or name.endswith('.lm_head.weight')))
+                    or (restore_mixer and name.startswith(('model.language_model.hyper_connection_mixer.',
+                                                            'model.hyper_connection_mixer.'))
+                        and name.endswith('.weight')))
+                and source.get_slice(name).get_dtype() != 'BF16'
+            ]
+            metadata = source.metadata()
+        if not names:
+            continue
+        tensors = load_file(path, device='cpu')
+        for name in names:
+            orig = _find_source_bf16_tensor(model_dir, name)
+            if orig is not None and orig.shape != tensors[name].shape:
+                raise ValueError(f'原典と変換後の重みの形状が異なります: {name}')
+            if orig is None and (model_dir / 'joint_head.safetensors').is_file():
+                raise ValueError(f'原典の BF16 重みを復元できません: {name}')
+            if merged_adapter and orig is not None and not torch.equal(orig.to(tensors[name].dtype), tensors[name]):
+                orig = None
+            tensors[name] = orig if orig is not None else tensors[name].to(torch.bfloat16)
+        with tempfile.TemporaryDirectory(prefix='.shelf-', dir=output_dir) as temp:
+            target = Path(temp) / path.name
+            save_file(tensors, str(target), metadata=metadata)
+            os.replace(target, path)
+        restored.extend(names)
+
+    config_path = output_dir / 'quantization_config.json'
+    if restored and config_path.exists():
+        restored_set = set(restored)
+        config = json.loads(config_path.read_text(encoding='utf-8'))
+        for module in config.get('tensor_storage', {}).values():
+            for name, tensor in module.get('stored_tensors', {}).items():
+                if name in restored_set:
+                    tensor['dtype'] = 'torch.bfloat16'
+                    shape = tensor.get('shape')
+                    if isinstance(shape, list) and all(isinstance(x, int) for x in shape):
+                        tensor['n_bytes'] = math.prod(shape) * 2
+        config_path.write_text(json.dumps(config, indent=4) + '\n', encoding='utf-8')
+    return restored
+
+
 def _effective_backend(cli_backend):
     if cli_backend is not None:
         return cli_backend
@@ -128,6 +207,35 @@ def _should_auto_quantize_qwen4_hc(model_dir: Path) -> bool:
 
 
 PROJECTION_BPW_NAMES = ('gate', 'up', 'down', 'attn_kvo', 'attn_q', 'attn', 'shared_expert')
+VALID_HEAD_BITS = (1, 2, 3, 4, 5, 6, 7, 8, 16)
+DECISION_HEAD_FILES = ('joint_head.safetensors', 'joint_head_config.json', 'joint_schema_model.py')
+
+
+def package_decision_head_files(model_dir: Path, output_dir: Path) -> list[str]:
+    packaged = []
+    if not model_dir.is_dir():
+        return packaged
+    if not (model_dir / 'joint_head.safetensors').is_file():
+        return packaged
+    for name in DECISION_HEAD_FILES:
+        src = model_dir / name
+        if not src.is_file():
+            continue
+        dst = output_dir / name
+        if dst.exists() or dst.is_symlink():
+            if dst.is_file() and src.resolve() == dst.resolve():
+                packaged.append(name)
+                continue
+            dst.unlink()
+        if name.endswith('.safetensors'):
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copy2(src, dst)
+        else:
+            shutil.copy2(src, dst)
+        packaged.append(name)
+    return packaged
 
 
 def convert(args):
@@ -135,7 +243,16 @@ def convert(args):
     raw_reuse = getattr(args, 'reuse_exl3', None)
     reuse_exl3 = raw_reuse if isinstance(raw_reuse, (str, os.PathLike)) else None
     no_min_attn_shared_5bit = getattr(args, 'no_min_attn_shared_5bit', False) is True
+    head_bits = getattr(args, 'head_bits', None)
+    hc_no_mixer = getattr(args, 'hc_no_mixer', False) is True
+    if head_bits is not None and (type(head_bits) is not int or head_bits not in VALID_HEAD_BITS):
+        raise ValueError(f'--head-bits は 1〜8 または 16 を指定してください: {head_bits}')
     _validate_conversion_dirs(args.model, args.work, args.output, reuse_dir=reuse_exl3)
+    has_head = (args.model / 'joint_head.safetensors').is_file()
+    if has_head != (args.model / 'joint_head_config.json').is_file():
+        raise ValueError('joint_head.safetensors と joint_head_config.json は両方必要です')
+    if has_head and head_bits != 16:
+        raise ValueError('joint_head 搭載モデルには --head-bits 16 が必要です')
     if reuse_exl3 is not None:
         if not Path(reuse_exl3).is_dir():
             raise ValueError(f'--reuse-exl3 ディレクトリが存在しません: {reuse_exl3}')
@@ -155,6 +272,8 @@ def convert(args):
            '--devices', ','.join(map(str, devices))]
     if ratios is not None:
         cmd.extend(['--device-ratios', ','.join(map(str, ratios))])
+    if head_bits is not None:
+        cmd.extend(['-hb', str(head_bits)])
     projections = {}
     for rule in args.projection_bpw:
         name, value = rule.split("=", 1)
@@ -195,6 +314,9 @@ def convert(args):
         cmd.append('--no-checkpoint')
     run(*cmd, env=env)
     normalize_gdn_weights(args.output)
+    if head_bits == 16 or hc_no_mixer:
+        restore_bf16_lm_head(args.model, args.output, merged_adapter=bool(args.adapter),
+                             restore_head=head_bits == 16, restore_mixer=hc_no_mixer)
     if args.embed_quant == 'int8_w32':
         quantize_embed_dir(args.output, in_place=True)
     hc_quant = getattr(args, 'hc_quant', 'auto')
@@ -204,14 +326,14 @@ def convert(args):
         or (hc_quant == 'auto' and _should_auto_quantize_qwen4_hc(args.output))
     )
     if should_quantize_hc and has_qwen4_hc_tensors(args.output):
-        quantize_qwen4_hc_dir(
-            args.output,
-            in_place=True,
-            hc_quant_min_layer=hc_quant_min_layer,
-        )
+        hc_kwargs = {'in_place': True, 'hc_quant_min_layer': hc_quant_min_layer}
+        if hc_no_mixer:
+            hc_kwargs['include_mixer'] = False
+        quantize_qwen4_hc_dir(args.output, **hc_kwargs)
         effective_hc_quant = 'int8_w32'
     else:
         effective_hc_quant = 'bf16'
+    decision_head_files = package_decision_head_files(args.model, args.output)
     if args.ngram != 'none':
         with tempfile.TemporaryDirectory(prefix='shelf-ngram-', dir=args.work) as temp:
             target = Path(temp) / 'bundle'
@@ -229,6 +351,9 @@ def convert(args):
               'hc_quant': effective_hc_quant,
               'hc_quant_arg': hc_quant,
               'hc_quant_min_layer': hc_quant_min_layer,
+              'hc_include_mixer': not hc_no_mixer,
+              'head_bits': head_bits,
+              'decision_head_files': decision_head_files,
               'sigma_reg': sigma_reg, 'projection_bpw': projections, 'rowblk_mixed': args.rowblk_mixed,
               'min_attn_shared_5bit': not no_min_attn_shared_5bit,
               'reuse_exl3': str(Path(reuse_exl3).resolve()) if reuse_exl3 is not None else None,
@@ -306,12 +431,16 @@ def main():
     c.add_argument('--devices', default='0', help='使用する GPU 番号の一覧または auto（既定は 0）')
     c.add_argument('--device-ratios', help='GPU ごとの相対的な処理速度をカンマ区切りで指定')
     c.add_argument('--bpw', type=float, required=True)
+    c.add_argument('--head-bits', type=int, default=None,
+                   help='出力層 (lm_head) のビット幅 (1〜8 または 16 で BF16 保持、既定: convert.py の 6)')
     c.add_argument('--embed-quant', choices=('int8_w32', 'bf16'), default='int8_w32',
                    help='embed_tokens の保存形式 (既定: int8_w32)')
     c.add_argument('--hc-quant', choices=('auto', 'int8_w32', 'bf16'), default='auto',
                    help='Qwen4 HyperConnection (input_mix_weight_{down,up}) の保存形式 (既定: auto = Qwen4-35B-A3B 構成のみ int8_w32)')
     c.add_argument('--hc-quant-min-layer', type=int, default=20,
                    help='int8_w32 化する Qwen4 HyperConnection の最小層番号 (既定: 20)')
+    c.add_argument('--hc-no-mixer', action='store_true',
+                   help='Qwen4 の最終 hyper_connection_mixer を int8_w32 化せず BF16 維持する')
     c.add_argument('--projection-bpw', metavar='射影=bpw', action='append', default=[],
                    help='gate、up、down、shared_expert、主幹 self_attn の attn / attn_q / attn_kvo のレートを個別に指定。繰り返し指定できます')
     c.add_argument('--no-min-attn-shared-5bit', action='store_true',

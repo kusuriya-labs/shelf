@@ -8,6 +8,7 @@
 #include <shelf/models/qwen4/model/logical_names.h>
 #include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/qwen4/moe/weights.h>
+#include <shelf/models/qwen4/clef/clef_head_config.h>
 
 #include <shelf/models/common/qwen_hybrid/tensor_partition.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
@@ -284,7 +285,9 @@ Result<RankWeights> load_rank(const std::string& model_dir, gpu::GpuArena& arena
     rank_options.load_mtp = options.load_mtp;
     rank_options.mtp_only = options.mtp_only;
     rank_options.mtp_split = options.mtp_split;
-    rank_options.quantize_lm_head_int8_w32 = options.quantize_lm_head_int8_w32;
+    rank_options.quantize_lm_head_int8_w32 =
+        options.quantize_lm_head_int8_w32 &&
+        !(options.tp_size == 1u && ::shelf::qwen4::clef::has_clef_head_files(model_dir));
     rank_options.tp_rank = options.tp_rank;
     rank_options.ep_size = ep_size;
     rank_options.ep_rank = options.ep_rank;

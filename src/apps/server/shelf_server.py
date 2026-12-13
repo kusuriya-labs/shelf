@@ -52,6 +52,8 @@ from shelf_chat import codec  # noqa: E402
 from serverlib import openai_protocol, responses_protocol  # noqa: E402
 from serverlib.chat_service import ChatService, StreamDone  # noqa: E402
 from serverlib.responses_service import stream_response  # noqa: E402
+from serverlib.systemone_protocol import SystemOneProtocolError  # noqa: E402
+from serverlib.systemone_service import SystemOneService  # noqa: E402
 from serverlib.compute_client import (
     AsyncComputeClient,
     ComputeError,
@@ -633,6 +635,49 @@ def build_compute_argv(opts) -> list[str]:
     return argv
 
 
+def _systemone_json(raw: bytes):
+    def unique(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError("duplicate JSON key")
+            out[key] = value
+        return out
+
+    body = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return body
+
+
+async def handle_systemone(request: web.Request) -> web.Response:
+    service: SystemOneService = request.app["systemone_service"]
+    try:
+        body = await _read_json(request, parse=_systemone_json, limit=1024 * 1024)
+        req = service.parse_request(body)
+        compute = request.app.get("compute")
+        if isinstance(compute, ReplicaRouter) and not compute.is_alive():
+            raise ComputeUnavailableError("no healthy compute replicas available")
+        result = await service.decide(req)
+        return web.json_response(result)
+    except (OpenAIProtocolError, SystemOneProtocolError) as exc:
+        return _error_response(exc)
+    except ComputeUnavailableError as exc:
+        return web.json_response(
+            openai_protocol.error_body(str(exc), code="service_unavailable"),
+            status=503)
+    except ComputeError as exc:
+        _log(f"systemone compute failure: {exc}")
+        return web.json_response(
+            openai_protocol.error_body("systemone compute failure", code="compute_error"),
+            status=500)
+    except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+        raise
+    except Exception:
+        _log(traceback.format_exc())
+        return web.json_response(
+            openai_protocol.error_body("internal error", code="internal_error"), status=500)
+
+
 async def handle_models(request: web.Request) -> web.Response:
     service: ChatService = request.app["chat_service"]
 
@@ -821,15 +866,24 @@ def _parse_json(raw: bytes):
     return json.loads(raw.decode("utf-8"))
 
 
-async def _read_json(request: web.Request):
+async def _read_json(request: web.Request, *, parse=None, limit=None):
+    if parse is None:
+        parse = _parse_json
     try:
-        raw = await request.read()
+        if limit is None:
+            raw = await request.read()
+        else:
+            raw = bytearray()
+            async for chunk in request.content.iter_chunked(65536):
+                if len(raw) + len(chunk) > limit:
+                    raise OpenAIProtocolError("systemone request exceeds 1 MiB", status=400)
+                raw.extend(chunk)
     except web.HTTPRequestEntityTooLarge as exc:
         raise OpenAIProtocolError("request body exceeds 16 MiB", status=413) from exc
     try:
         if len(raw) >= _JSON_OFFLOAD_BYTES:
-            return await asyncio.to_thread(_parse_json, raw)
-        return _parse_json(raw)
+            return await asyncio.to_thread(parse, raw)
+        return parse(raw)
     except (ValueError, RecursionError) as exc:
         raise OpenAIProtocolError(
             f"request body is not valid UTF-8 JSON: {exc}") from exc
@@ -932,6 +986,7 @@ async def handle_meta(request: web.Request) -> web.Response:
 
     meta = dict(request.app["server_meta"])
     meta["prefix_cache"] = compute.capabilities.prefix_cache
+    meta["systemone"] = bool(getattr(compute.capabilities, "systemone", False))
     meta["inflight"] = compute.inflight
     meta["queued"] = compute.queued
     if isinstance(compute, ReplicaRouter):
@@ -981,12 +1036,22 @@ async def handle_readiness(request: web.Request) -> web.Response:
 
 
 def create_app(service: ChatService, compute,
-               server_meta: dict | None = None) -> web.Application:
+               server_meta: dict | None = None,
+               systemone_service: SystemOneService | None = None) -> web.Application:
     app = web.Application(
         client_max_size=16 * 1024 * 1024
     )
 
+    if systemone_service is None:
+        systemone_service = SystemOneService(
+            processor=getattr(service, "prompt_processor", getattr(service, "_prompt_processor", getattr(service, "_processor", None))),
+            compute=compute,
+            model_name=service.model_name,
+            max_seq_len=service.max_seq_len,
+        )
+
     app["chat_service"] = service
+    app["systemone_service"] = systemone_service
     app["compute"] = compute
     app["server_meta"] = dict(server_meta or {})
 
@@ -997,6 +1062,7 @@ def create_app(service: ChatService, compute,
     app.router.add_post("/v1/chat/completions", handle_chat_completions)
     app.router.add_get("/v1/responses", handle_not_found)
     app.router.add_post("/v1/responses", handle_responses)
+    app.router.add_post("/v1/systemone", handle_systemone)
     app.router.add_route("*", "/{tail:.*}", handle_not_found)
 
     app.cleanup_ctx.append(compute_cleanup)

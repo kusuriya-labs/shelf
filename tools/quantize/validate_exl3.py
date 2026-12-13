@@ -242,6 +242,134 @@ _TORCH_TO_ST_DTYPE = {
 }
 
 
+def _expected_joint_head_specs(jcfg):
+    required = ('hidden_size', 'width', 'heads', 'feedforward', 'layers', 'routing_layers')
+    vals = {}
+    for key in required:
+        val = jcfg.get(key)
+        if type(val) is not int or val <= 0:
+            raise ValueError(f'joint_head_config.json の {key} が不正です')
+        vals[key] = val
+    e = vals['hidden_size']
+    w = vals['width']
+    h = vals['heads']
+    f = vals['feedforward']
+    d = vals['layers']
+    r = vals['routing_layers']
+    if (e > 65536 or w > 16384 or f > 65536 or d > 256 or r > 256
+            or e % 16 or w % 16 or f % 16 or w // h > 128):
+        raise ValueError('joint_head_config.json の次元またはアライメントが非対応です')
+    if w % h != 0:
+        raise ValueError('joint_head_config.json の width が heads で割り切れません')
+    expected = {
+        'hidden_norm.weight': [e],
+        'hidden_norm.bias': [e],
+        'memory_projection.weight': [w, e],
+        'question_projection.weight': [w, e],
+        'option_question_projection.weight': [w, e],
+        'global_projection.weight': [w, e],
+        'option_context_projection.weight': [w, e],
+        'option_lexical_projection.weight': [w, e],
+        'type_embedding.weight': [3, w],
+        'option_summary_norm.weight': [w],
+        'option_summary_norm.bias': [w],
+        'field_norm.weight': [w],
+        'field_norm.bias': [w],
+        'option_norm.weight': [w],
+        'option_norm.bias': [w],
+        'residual_scorer.0.weight': [w, 4 * w],
+        'residual_scorer.0.bias': [w],
+        'residual_scorer.3.weight': [1, w],
+        'residual_scorer.3.bias': [1],
+        'prior_logit_scale': [],
+        'joint_logit_scale': [],
+        'residual_gate': [],
+    }
+    for i in range(r):
+        p = f'evidence_layers.{i}'
+        expected[f'{p}.query_norm.weight'] = [w]
+        expected[f'{p}.query_norm.bias'] = [w]
+        expected[f'{p}.memory_norm.weight'] = [w]
+        expected[f'{p}.memory_norm.bias'] = [w]
+        expected[f'{p}.attention.in_proj_weight'] = [3 * w, w]
+        expected[f'{p}.attention.in_proj_bias'] = [3 * w]
+        expected[f'{p}.attention.out_proj.weight'] = [w, w]
+        expected[f'{p}.attention.out_proj.bias'] = [w]
+        expected[f'{p}.feedforward_norm.weight'] = [w]
+        expected[f'{p}.feedforward_norm.bias'] = [w]
+        expected[f'{p}.feedforward.0.weight'] = [f, w]
+        expected[f'{p}.feedforward.0.bias'] = [f]
+        expected[f'{p}.feedforward.3.weight'] = [w, f]
+        expected[f'{p}.feedforward.3.bias'] = [w]
+    for i in range(d):
+        p = f'layers.{i}'
+        expected[f'{p}.norm1.weight'] = [w]
+        expected[f'{p}.norm1.bias'] = [w]
+        expected[f'{p}.self_attn.in_proj_weight'] = [3 * w, w]
+        expected[f'{p}.self_attn.in_proj_bias'] = [3 * w]
+        expected[f'{p}.self_attn.out_proj.weight'] = [w, w]
+        expected[f'{p}.self_attn.out_proj.bias'] = [w]
+        expected[f'{p}.norm2.weight'] = [w]
+        expected[f'{p}.norm2.bias'] = [w]
+        expected[f'{p}.multihead_attn.in_proj_weight'] = [3 * w, w]
+        expected[f'{p}.multihead_attn.in_proj_bias'] = [3 * w]
+        expected[f'{p}.multihead_attn.out_proj.weight'] = [w, w]
+        expected[f'{p}.multihead_attn.out_proj.bias'] = [w]
+        expected[f'{p}.norm3.weight'] = [w]
+        expected[f'{p}.norm3.bias'] = [w]
+        expected[f'{p}.linear1.weight'] = [f, w]
+        expected[f'{p}.linear1.bias'] = [f]
+        expected[f'{p}.linear2.weight'] = [w, f]
+        expected[f'{p}.linear2.bias'] = [w]
+    return vals, expected
+
+
+def _validate_joint_head(root, tensors, prefixes, int8_prefixes, hidden_size, vocab_size):
+    weights_path = root / 'joint_head.safetensors'
+    config_path = root / 'joint_head_config.json'
+    has_weights = weights_path.exists() or weights_path.is_symlink()
+    has_config = config_path.exists() or config_path.is_symlink()
+    if not has_weights and not has_config:
+        return
+    if has_weights != has_config:
+        raise ValueError('joint_head.safetensors と joint_head_config.json は両方必要です')
+    jcfg = read_json(safe_path(root, 'joint_head_config.json'))
+    if not isinstance(jcfg, dict):
+        raise ValueError('joint_head_config.json が object ではありません')
+    vals, expected = _expected_joint_head_specs(jcfg)
+    if hidden_size is not None and vals['hidden_size'] != hidden_size:
+        raise ValueError(
+            f'joint_head_config.json の hidden_size が config.json と一致しません '
+            f'({vals["hidden_size"]} != {hidden_size})'
+        )
+    j_tensors = shard_tensors(safe_path(root, 'joint_head.safetensors'))
+    if set(j_tensors.keys()) != set(expected.keys()):
+        missing = sorted(set(expected.keys()) - set(j_tensors.keys()))
+        extra = sorted(set(j_tensors.keys()) - set(expected.keys()))
+        raise ValueError(f'joint_head.safetensors のテンソル集合が不一致です (missing={missing[:3]}, extra={extra[:3]})')
+    for name, exp_shape in sorted(expected.items()):
+        dtype, shape, _, _ = j_tensors[name]
+        if dtype != 'BF16' or shape != exp_shape:
+            raise ValueError(f'joint_head テンソルの dtype または shape が不正です: {name} ({dtype}, {shape})')
+        check_finite(name, j_tensors[name])
+    for prefix in sorted(prefixes):
+        if _is_lm_head_prefix(prefix):
+            raise ValueError(f'joint_head 搭載モデルの lm_head は BF16 保持 (--head-bits 16) が必要です: {prefix}')
+    for prefix in sorted(int8_prefixes):
+        if _is_lm_head_prefix(prefix):
+            raise ValueError(f'joint_head 搭載モデルの lm_head は int8_w32 ではなく BF16 保持が必要です: {prefix}')
+    heads = [name for name in tensors if name.endswith('.weight')
+             and _is_lm_head_prefix(name[:-len('.weight')])]
+    if not heads:
+        raise ValueError('joint_head 搭載モデルに lm_head.weight がありません')
+    for name in heads:
+        dtype, shape, _, _ = tensors[name]
+        if (dtype != 'BF16' or len(shape) != 2 or shape[1] != vals['hidden_size']
+                or shape[0] < (vocab_size or 1)):
+            raise ValueError(f'joint_head の lm_head.weight は BF16 の語彙行列が必要です: {name} ({dtype}, {shape})')
+        check_finite(name, tensors[name])
+
+
 def validate(root, *, require_exl3=True):
     root = Path(root).resolve(strict=True)
     config = read_json(safe_path(root, 'config.json'))
@@ -510,6 +638,7 @@ def validate(root, *, require_exl3=True):
             f.seek(pos)
             if struct.unpack('<I', f.read(4))[0] != MUL24:
                 raise ValueError(f'mul1 multiplier が不正です: {prefix}')
+    _validate_joint_head(root, tensors, prefixes, int8_prefixes, hidden_size, vocab_size)
     if (root / 'ngram_manifest.json').exists():
         subprocess.run([sys.executable, str(Path(__file__).with_name('ngram_quantize.py')), 'verify', str(root)], check=True)
     return len(prefixes) if require_exl3 else len(prefixes) + len(int8_prefixes)

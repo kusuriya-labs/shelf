@@ -25,8 +25,9 @@ http://127.0.0.1:8123/v1
 * `GET /v1/meta`
 * `POST /v1/chat/completions`（非stream / stream）
 * `POST /v1/responses`（非stream / stream）
+* `POST /v1/systemone`（`joint_head.safetensors` 搭載モデルのみ）
 
-両 POST エンドポイントは UTF-8 の JSON を受け付ける。リクエスト本文の上限は 16 MiB で、超過時は HTTP 413、不正な UTF-8 または JSON には HTTP 400 を返す。
+各 POST エンドポイントは UTF-8 の JSON を受け付ける。リクエスト本文の上限は 16 MiB で、超過時は HTTP 413、不正な UTF-8 または JSON には HTTP 400 を返す。
 
 embeddings、vision、audio、認証、TLS、複数modelは対象外。
 
@@ -1003,3 +1004,57 @@ curl http://127.0.0.1:8123/v1/chat/completions \
 PLaMo の利用には [PLaMo Community License](https://plamo.preferredai.jp/info/plamo-community-license-en)
 が適用される。商用利用には事前登録と年間売上高の条件があり、再配布や
 出力の利用にも条件があるため、使用前に原文を確認する。
+
+## SystemOne (`/v1/systemone`)
+
+`POST /v1/systemone` はテキストの状態と複数の質問を一度に評価する。単一 GPU の Clef-2 で `joint_head.safetensors` と `joint_head_config.json` を読み込むと `GET /v1/meta` の `systemone` が `true` になる。データ並列ではすべてのレプリカで対応している場合に利用できる。通常のモデルでは判定用の重みやキャッシュを確保せず、正しい形式の判定要求に HTTP 501（`systemone_not_supported`）を返す。
+
+### リクエスト例
+
+```json
+{
+  "model": "shelf",
+  "state": {"goal": "ビルドエラーの解消", "step": 3},
+  "questions": {
+    "next_action": {
+      "type": "choice",
+      "instructions": "次に何をするか",
+      "criteria": {"stop": "作業終了", "continue": "作業継続"}
+    },
+    "stuck": {"type": "noul", "instructions": "作業が止まっているか"},
+    "progress": {"type": "score", "instructions": "進捗を評価", "criteria": ["未着手", "作業中", "完了"]}
+  }
+}
+```
+
+### 応答例
+
+```json
+{
+  "model": "shelf",
+  "answers": {
+    "next_action": {
+      "type": "choice",
+      "choice": "continue",
+      "confidence": 0.7214,
+      "probabilities": {"stop": 0.2786, "continue": 0.7214}
+    },
+    "stuck": {"type": "noul", "noul": 0.1432},
+    "progress": {
+      "type": "score",
+      "score": 1.09,
+      "confidence": 0.71,
+      "legend": {"0": "未着手", "1": "作業中", "2": "完了"},
+      "probabilities": {"0": 0.10, "1": 0.71, "2": 0.19}
+    }
+  },
+  "usage": {"input_tokens": 250, "output_tokens": 0}
+}
+```
+
+- `model` はサーバーの公開名に合わせる。`state` が文字列ならそのまま使い、それ以外の JSON 値はキー順に整形する。`questions` は空白のみのキーを含まない 1〜64 件のオブジェクトで、`instructions` が未指定か空文字列なら質問 ID を使う。
+- `choice` は空でない `criteria` オブジェクトをキーの昇順で評価し、応答では入力順に確率を並べる。`noul` は真である確率を返す。`criteria` の `true` と `false` で判定基準を指定できる。`score` は空でない `criteria` 配列の添字（0 始まり）の期待値を返す。
+- 確率とスコアは小数第 4 位に丸める。`return_logits: true` では各回答に小数第 6 位までの `logits` も含める。テキストを生成しないため `output_tokens` は 0 になる。
+- 本文の上限は 1 MiB。選択肢は全質問で合計 512 件、選択肢の説明と ID を符号化した区間は合計 8,192 トークンまで。プロンプト長はサーバーのコンテキスト長と 32,768 の小さい方を上限とする。`max_state_tokens` で状態の先頭から使う長さを指定できる。`truncate_state: true` ではスキーマを残して状態の末尾をさらに切り詰める。
+- 形式違反、JSON キーの重複、長さ超過は HTTP 400、モデル名の不一致は 404、画像・動画の指定は 501 になる。選択されたレプリカが通常生成中の場合や利用できるレプリカがない場合は 503 を返すため、生成完了後に再試行する。
+- Radix 方式の Prefix Cache と `ClefHiddenCache` の双方に共通の状態がある場合、保存したページ境界から評価を再開する。

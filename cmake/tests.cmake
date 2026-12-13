@@ -148,6 +148,14 @@ add_test(NAME test_strict_tool_stream_unit COMMAND python3 "${_SHELF_TESTS_ROOT}
 set_tests_properties(test_strict_tool_stream_unit PROPERTIES LABELS "cpu;required")
 add_test(NAME test_qwen4_reasoning_codec COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_qwen4_reasoning_codec.py")
 set_tests_properties(test_qwen4_reasoning_codec PROPERTIES LABELS "cpu;required")
+shelf_add_test(NAME test_clef_head_cpu SOURCE unit/test_clef_head_cpu.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_qwen4 shelf_inference_scheduling)
+target_include_directories(test_clef_head_cpu PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_include_directories(test_clef_head_cpu SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
+shelf_add_test(NAME test_clef_head_gpu SOURCE unit/test_clef_head_gpu.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_qwen4)
+target_compile_options(test_clef_head_gpu PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+add_test(NAME test_systemone_protocol COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_systemone_protocol.py")
+set_tests_properties(test_systemone_protocol PROPERTIES LABELS "cpu;required" TIMEOUT 120
+    ENVIRONMENT "SHELF_TEST_CLEF_CPU_BIN=$<TARGET_FILE:test_clef_head_cpu>")
 
 shelf_add_test(NAME test_safetensors_writer SOURCE unit/test_safetensors_writer.cpp LABELS "cpu;required" LIBRARIES shelf_io)
 add_executable(test_inkling2_checkpoint "${_SHELF_TESTS_ROOT}/unit/test_inkling2_checkpoint.cpp")
@@ -363,6 +371,8 @@ if(SHELF_HIP_GRAPH)
     target_compile_definitions(test_qwen4_35b_megakernel PRIVATE SHELF_HIP_GRAPH)
 endif()
 shelf_add_test(NAME test_qwen4_flashnext_megakernel SOURCE unit/test_qwen4_flashnext_megakernel.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 12 LIBRARIES shelf_qwen4 shelf_qwen35 shelf_inference_execution shelf_kernels_fused shelf_kernels_optimized shelf_gpu)
+set_tests_properties(test_qwen4_35b_megakernel test_qwen4_flashnext_megakernel
+    PROPERTIES RESOURCE_LOCK qwen4_megakernel)
 if(SHELF_HIP_GRAPH)
     target_compile_definitions(test_qwen4_flashnext_megakernel PRIVATE SHELF_HIP_GRAPH)
 endif()

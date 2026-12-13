@@ -140,7 +140,7 @@ int main() {
                 with self.assertRaises(RuntimeError):
                     mod.verify_extension(requested)
                 args = mock.Mock(backend=requested, model=Path('m'), output=Path('o'), work=Path('w'),
-                                 bpw=4.0, projection_bpw=[], heat_alloc=False, expert_heat=None,
+                                 bpw=4.0, head_bits=None, projection_bpw=[], heat_alloc=False, expert_heat=None,
                                  rowblk_mixed=False, threads=1, seed=0, ngram='none',
                                  ngram_model_family='auto', calibration=None, cal_rows=None, cal_cols=None)
                 with self.assertRaises(RuntimeError):

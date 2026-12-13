@@ -606,6 +606,12 @@ set(
     src/shelf/models/qwen4/moe/executor_definition.cpp
     src/shelf/models/qwen4/moe/load.cpp
     src/shelf/models/qwen4/moe/tp_rank_model.cpp
+    src/shelf/models/qwen4/clef/clef_head_config.cpp
+    src/shelf/models/qwen4/clef/clef_head_weights.cpp
+    src/shelf/models/qwen4/clef/clef_head_cpu.cpp
+    src/shelf/models/qwen4/clef/clef_head_kernels.hip
+    src/shelf/models/qwen4/clef/clef_hidden_cache.hip
+    src/shelf/models/qwen4/clef/clef_head_executor.hip
 )
 
 add_library(shelf_qwen4 STATIC ${SHELF_QWEN4_SOURCES})
@@ -650,7 +656,8 @@ add_library(shelf_models STATIC
     src/shelf/models/model_policy.cpp
     src/shelf/models/private_target_weights.cpp
     src/shelf/models/pipeline_stage_model.cpp
-    src/shelf/models/tp_rank_model.cpp)
+    src/shelf/models/tp_rank_model.cpp
+    src/shelf/models/clef_head.cpp)
 target_compile_features(shelf_models PRIVATE cxx_std_20)
 target_include_directories(shelf_models PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_models PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

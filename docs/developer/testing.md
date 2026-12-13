@@ -255,6 +255,8 @@ GPU を論理 VRAM で予約してから実行する。予約できないまま�
 
 ### Qwen4-35B のメガカーネル試験
 
+`test_qwen4_35b_megakernel` と `test_qwen4_flashnext_megakernel` は、同じ GPU でグリッド全体の同期が競合するのを避けるため、CTest の `RESOURCE_LOCK qwen4_megakernel` を共有する。並列実行時もこの 2 件は同時に起動しない。
+
 `test_qwen4_35b_megakernel` は TP、単一リクエスト、複数リクエストの検証、
 バッチ処理を別プロセスで順に実行する。各プロセスの終了時に HIP の資源を解放し、
 大容量のアリーナを次の試験に持ち越さない。MultiVerify は 6 GiB、BatchDecode は
