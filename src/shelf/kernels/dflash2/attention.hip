@@ -16,6 +16,7 @@ constexpr uint32_t kAttentionGqaGroup = 4u;
 constexpr uint32_t kAttentionGqaWaves = 8u;
 constexpr uint32_t kAttentionGqaThreads = kAttentionGqaWaves * 32u;
 constexpr uint32_t kAttentionGqaHeadDim = 128u;
+static_assert(kAttentionGqaHeadDim == 32u * kVec);
 
 namespace {
 
@@ -336,6 +337,12 @@ __global__ void dflash2_attention_ring_requests_kernel(
         kv_heads, head_dim, scale, is_causal);
 }
 
+__device__ __forceinline__ F4 load_ring_kv(const bf16* ptr) {
+    if (aligned8(ptr)) return load_bf16x4(ptr);
+    return F4{{bf16_to_f32(ptr[0]), bf16_to_f32(ptr[1]),
+               bf16_to_f32(ptr[2]), bf16_to_f32(ptr[3])}};
+}
+
 __device__ __forceinline__ void gqa_attention_body(
     const RingAttentionView& view,
     uint32_t row,
@@ -395,10 +402,8 @@ __device__ __forceinline__ void gqa_attention_body(
         const bf16* k_ptr;
         const bf16* v_ptr;
         if (is_ctx) {
-            uint32_t slot = start_slot + key;
-            if (slot >= view.ring_capacity) {
-                slot -= view.ring_capacity;
-            }
+            const uint32_t until_wrap = view.ring_capacity - start_slot;
+            const uint32_t slot = key < until_wrap ? start_slot + key : key - until_wrap;
             const std::size_t off =
                 static_cast<std::size_t>(slot) * view.ring_row_stride + kv_head_off;
             k_ptr = view.k_ring + off;
@@ -410,8 +415,8 @@ __device__ __forceinline__ void gqa_attention_body(
             k_ptr = k_noise + off;
             v_ptr = v_noise + off;
         }
-        const F4 kf = load_bf16x4(k_ptr);
-        const F4 vf = load_bf16x4(v_ptr);
+        const F4 kf = load_ring_kv(k_ptr);
+        const F4 vf = load_ring_kv(v_ptr);
 
         #pragma unroll
         for (uint32_t h = 0u; h < kGroup; ++h) {
@@ -425,7 +430,7 @@ __device__ __forceinline__ void gqa_attention_body(
             const float prev_m = m[h];
             const float new_m = fmaxf(prev_m, dot);
             const float alpha = (prev_m == -INFINITY) ? 0.0f : expf(prev_m - new_m);
-            const float p = expf(dot - new_m);
+            const float p = dot == -INFINITY ? 0.0f : expf(dot - new_m);
             l[h] = l[h] * alpha + p;
             o[h].v[0] = o[h].v[0] * alpha + p * vf.v[0];
             o[h].v[1] = o[h].v[1] * alpha + p * vf.v[1];
@@ -457,18 +462,16 @@ __device__ __forceinline__ void gqa_attention_body(
         }
         float global_l = 0.0f;
         F4 global_o{{0.0f, 0.0f, 0.0f, 0.0f}};
-        if (global_m > -INFINITY) {
-            #pragma unroll
-            for (uint32_t w = 0u; w < kWaves; ++w) {
-                const float lw = smem_l[h][w];
-                if (lw > 0.0f) {
-                    const float sw = expf(smem_m[h][w] - global_m);
-                    global_l += lw * sw;
-                    global_o.v[0] += smem_o[h][w][d0 + 0u] * sw;
-                    global_o.v[1] += smem_o[h][w][d0 + 1u] * sw;
-                    global_o.v[2] += smem_o[h][w][d0 + 2u] * sw;
-                    global_o.v[3] += smem_o[h][w][d0 + 3u] * sw;
-                }
+        #pragma unroll
+        for (uint32_t w = 0u; w < kWaves; ++w) {
+            const float lw = smem_l[h][w];
+            if (lw != 0.0f) {
+                const float sw = expf(smem_m[h][w] - global_m);
+                global_l += lw * sw;
+                global_o.v[0] += smem_o[h][w][d0 + 0u] * sw;
+                global_o.v[1] += smem_o[h][w][d0 + 1u] * sw;
+                global_o.v[2] += smem_o[h][w][d0 + 2u] * sw;
+                global_o.v[3] += smem_o[h][w][d0 + 3u] * sw;
             }
         }
         const float inv_l = global_l > 0.0f ? (1.0f / global_l) : 0.0f;
@@ -713,11 +716,12 @@ hipError_t launch_dflash2_attention_ring_gqa_bf16(
     if (block_rows == 0u || context_rows == 0u || sliding_window == 0u || ring_capacity == 0u) {
         return hipErrorInvalidValue;
     }
-    if (context_rows > ring_capacity) {
+    if (context_rows > ring_capacity ||
+        static_cast<uint64_t>(context_rows) + block_rows > UINT32_MAX - (kAttentionGqaWaves - 1u)) {
         return hipErrorInvalidValue;
     }
     const uint32_t group = q_heads / kv_heads;
-    if ((group % kAttentionGqaGroup) != 0u || head_dim != kAttentionThreads) {
+    if ((group % kAttentionGqaGroup) != 0u || head_dim != kAttentionGqaHeadDim) {
         return hipErrorNotSupported;
     }
     const uint32_t sub_groups = group / kAttentionGqaGroup;
@@ -830,11 +834,12 @@ hipError_t launch_dflash2_attention_ring_gqa_requests_bf16(
         return hipErrorInvalidValue;
     }
     if (request_count == 0u || max_block_rows == 0u || max_keys == 0u || ring_capacity == 0u ||
-        sliding_window == 0u) {
+        max_keys > UINT32_MAX - (kAttentionGqaWaves - 1u) || sliding_window == 0u ||
+        reinterpret_cast<uintptr_t>(requests) % alignof(DFlash2RequestDescriptor) != 0u) {
         return hipErrorInvalidValue;
     }
     const uint32_t group = q_heads / kv_heads;
-    if ((group % kAttentionGqaGroup) != 0u || head_dim != kAttentionThreads) {
+    if ((group % kAttentionGqaGroup) != 0u || head_dim != kAttentionGqaHeadDim) {
         return hipErrorNotSupported;
     }
     const uint32_t sub_groups = group / kAttentionGqaGroup;

@@ -5,6 +5,7 @@
 #include <shelf/kernels/dflash2/attention.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -21,10 +22,6 @@ static float host_bf16_to_f32(bf16_t x) {
     std::memcpy(&f, &bits, sizeof(f));
     return f;
 }
-
-static void check_bf16_close(const std::vector<bf16_t>& got,
-                             const std::vector<bf16_t>& want,
-                             const std::string& label);
 
 static int g_fail = 0;
 
@@ -146,6 +143,61 @@ static void build_case(RingAttentionCase& c) {
     for (bf16_t& v : c.v_noise) v = random_bf16(s);
 }
 
+static void check_fp32(const RingAttentionCase& c, const std::vector<bf16_t>& got,
+                       const std::string& tag) {
+    const uint32_t keys = c.context_rows + c.block_rows;
+    const uint32_t group = c.q_heads / c.kv_heads;
+    std::vector<float> scores(keys), result(c.head_dim);
+    double err_sq = 0.0, ref_sq = 0.0;
+    float worst = 0.0f;
+    for (uint32_t row = 0; row < c.block_rows; ++row) {
+        for (uint32_t h = 0; h < c.q_heads; ++h) {
+            const auto base = (row * c.q_heads + h) * c.head_dim;
+            auto kv = [&](uint32_t i, bool value) {
+                const bool ctx = i < c.context_rows;
+                const auto& data = ctx ? (value ? c.v_ctx : c.k_ctx)
+                                       : (value ? c.v_noise : c.k_noise);
+                const uint32_t r = ctx ? i : i - c.context_rows;
+                return data.data() + (r * c.kv_heads + h / group) * c.head_dim;
+            };
+            float maximum = -INFINITY;
+            for (uint32_t i = 0; i < keys; ++i) {
+                const int64_t pos = i < c.context_rows ? int64_t(c.context_start) + i
+                    : int64_t(c.block_start) + i - c.context_rows;
+                const int64_t delta = pos - (int64_t(c.block_start) + row);
+                scores[i] = -INFINITY;
+                if (std::abs(delta) >= c.window || (c.is_causal && delta > 0)) continue;
+                float dot = 0.0f;
+                const auto* k = kv(i, false);
+                for (uint32_t d = 0; d < c.head_dim; ++d)
+                    dot += host_bf16_to_f32(c.q[base + d]) * host_bf16_to_f32(k[d]);
+                scores[i] = dot * c.scale;
+                maximum = std::fmax(maximum, scores[i]);
+            }
+            std::fill(result.begin(), result.end(), 0.0f);
+            float sum = 0.0f;
+            for (uint32_t i = 0; i < keys; ++i) {
+                if (scores[i] == -INFINITY) continue;
+                const float weight = std::exp(scores[i] - maximum);
+                const auto* v = kv(i, true);
+                sum += weight;
+                for (uint32_t d = 0; d < c.head_dim; ++d)
+                    result[d] += weight * host_bf16_to_f32(v[d]);
+            }
+            for (uint32_t d = 0; d < c.head_dim; ++d) {
+                const float ref = result[d] / sum;
+                const float diff = host_bf16_to_f32(got[base + d]) - ref;
+                err_sq += double(diff) * diff;
+                ref_sq += double(ref) * ref;
+                worst = std::fmax(worst, std::fabs(diff) - std::fabs(ref) / 256.0f);
+            }
+        }
+    }
+    const double rel = ref_sq == 0.0 ? std::sqrt(err_sq) : std::sqrt(err_sq / ref_sq);
+    std::printf("  %s FP32 rel_l2=%.3e excess=%.3e\n", tag.c_str(), rel, worst);
+    check(rel <= 0.004 && worst <= 2.0e-5f, tag + " FP32");
+}
+
 static bool run_case(
     shelf::gpu::GpuArena& arena,
     hipStream_t stream,
@@ -223,7 +275,7 @@ static void compare_ring(
     shelf::gpu::Tensor dvn;
     shelf::gpu::Tensor dout;
     check(alloc_bf16(arena, {c.block_rows, q_features}, dq), tag + " q alloc");
-    check(alloc_bf16(arena, {c.capacity, kv_features}, dkr), tag + " kr alloc");
+    check(alloc_bf16(arena, {c.capacity + 1u, kv_features}, dkr), tag + " kr alloc");
     check(alloc_bf16(arena, {c.capacity, kv_features}, dvr), tag + " vr alloc");
     check(alloc_bf16(arena, {c.block_rows, kv_features}, dkn), tag + " kn alloc");
     check(alloc_bf16(arena, {c.block_rows, kv_features}, dvn), tag + " vn alloc");
@@ -279,10 +331,16 @@ static void compare_ring(
                         hipMemcpyDeviceToHost) == hipSuccess,
               tag + " gqa ring read");
         check_bf16_close(got_g, want, tag + " gqa");
-        if (c.q_heads == 8u * c.kv_heads && c.block_rows >= 2u) {
+        check_fp32(c, got_g, tag);
+        if (c.block_rows >= 2u) {
+            const uint32_t shift = c.block_rows % 2u;
+            if (shift != 0u)
+                check(hipMemcpy(dkr.data<bf16_t>() + shift, k_ring.data(),
+                                k_ring.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess,
+                      tag + " unaligned ring upload");
             shelf::kernel::DFlash2RequestDescriptor host[2]{};
             for (auto& request : host) {
-                request.ring_k = dkr.data<bf16_t>();
+                request.ring_k = dkr.data<bf16_t>() + shift;
                 request.ring_v = dvr.data<bf16_t>();
                 request.context_rows = c.context_rows;
                 request.context_start_position = c.context_start;
@@ -307,7 +365,7 @@ static void compare_ring(
                 check(launch(dq.data<bf16_t>(), q_features, descriptors, 2u, host[1].block_rows,
                              c.context_rows + host[1].block_rows, c.capacity, 0u, dkn.data<bf16_t>(),
                              dvn.data<bf16_t>(), kv_features, dout.data<bf16_t>(), q_features,
-                             c.q_heads, c.kv_heads, c.head_dim, c.window, c.scale, stream, true) ==
+                             c.q_heads, c.kv_heads, c.head_dim, c.window, c.scale, stream, c.is_causal) ==
                           hipSuccess, tag + " request launch");
                 check(hipStreamSynchronize(stream) == hipSuccess, tag + " request sync");
                 auto& output = grouped ? got_g : reference;
@@ -367,6 +425,50 @@ static void run_boundary_marker(
     check(any_nonzero == expect_visible,
           tag + (expect_visible ? " must be visible" : " must be masked"));
     compare_ring(arena, stream, c, want, tag);
+}
+
+static void check_special_cases(shelf::gpu::GpuArena& arena, hipStream_t stream) {
+    shelf::gpu::Tensor input, output;
+    if (!alloc_bf16(arena, {1024u}, input) || !alloc_bf16(arena, {512u}, output)) {
+        check(false, "special case allocation");
+        return;
+    }
+    auto* p = input.data<bf16_t>();
+    auto launch = [&](uint32_t ctx, uint32_t cap, uint32_t window, uint32_t heads = 4u,
+                      uint32_t kv = 1u, uint32_t dim = 128u, uint32_t offset = 0u) {
+        return shelf::kernel::launch_dflash2_attention_ring_gqa_bf16(
+            p + offset, 512u, p + 512, p + 640, cap, ctx, 0u, 128u, p + 768, p + 896,
+            1u, 128u, output.data<bf16_t>(), 512u, heads, kv, dim, 1u, window, 1.0f, stream);
+    };
+    check(launch(0, 1, 1) == hipErrorInvalidValue, "empty context");
+    check(launch(2, 1, 1) == hipErrorInvalidValue, "over capacity");
+    check(launch(UINT32_MAX, UINT32_MAX, 1) == hipErrorInvalidValue, "key overflow");
+    check(launch(1, 1, 0) == hipErrorInvalidValue, "empty window");
+    check(launch(1, 1, 1, 4, 0) == hipErrorInvalidValue, "zero kv heads");
+    check(launch(1, 1, 1, 5, 2) == hipErrorInvalidValue, "fractional GQA");
+    check(launch(1, 1, 1, 3) == hipErrorNotSupported, "GQA tail");
+    check(launch(1, 1, 1, 4, 1, 127) == hipErrorNotSupported, "head tail");
+    check(launch(1, 1, 1, 4, 1, 128, 1) == hipErrorNotSupported, "unaligned Q");
+    std::vector<bf16_t> data(1024, bf16_t{0x3f80}), got(512);
+    auto run = [&](uint16_t ctx, uint16_t noise, uint32_t window, float expected) {
+        data[512].data = ctx;
+        data[768].data = noise;
+        check(hipMemcpy(p, data.data(), data.size() * sizeof(bf16_t), hipMemcpyHostToDevice) ==
+              hipSuccess, "special case upload");
+        check(launch(1, 1, window) == hipSuccess, "special case launch");
+        check(hipStreamSynchronize(stream) == hipSuccess, "special case sync");
+        check(hipMemcpy(got.data(), output.data<bf16_t>(), got.size() * sizeof(bf16_t),
+                        hipMemcpyDeviceToHost) == hipSuccess, "special case read");
+        check(std::all_of(got.begin(), got.end(), [&](bf16_t v) {
+            const float value = host_bf16_to_f32(v);
+            return std::isnan(expected) ? std::isnan(value) : value == expected;
+        }), "special score " + std::to_string(ctx) + "/" + std::to_string(noise));
+    };
+    run(0x7fc0, 0x3f80, 1, 1.0f);
+    run(0x7fc0, 0x3f80, 2, NAN);
+    run(0x7f80, 0x3f80, 2, NAN);
+    run(0xff80, 0x3f80, 2, 1.0f);
+    run(0xff80, 0xff80, 2, 0.0f);
 }
 
 int main() {
@@ -563,6 +665,27 @@ int main() {
         c.is_causal = true;
         c.seed = 909u;
         run_compare(arena, stream, c, "gqa total 4104 cap4096");
+    }
+
+    check_special_cases(arena, stream);
+    constexpr uint32_t lengths[] = {1, 7, 15, 16, 31, 32, 2047, 2048, 2049, 4096,
+                                    1, 7, 15, 16, 31, 32};
+    for (uint32_t rows = 1; rows <= 16; ++rows) {
+        RingAttentionCase c;
+        c.q_heads = 4u;
+        c.kv_heads = 1u;
+        c.head_dim = 128u;
+        c.context_rows = lengths[rows - 1u];
+        c.block_rows = rows;
+        c.capacity = c.context_rows + rows % 2u;
+        c.context_start = 3u * c.capacity - 1u;
+        c.block_start = c.context_start + c.context_rows;
+        c.window = rows > 10u ? 1u : 4096u;
+        c.is_causal = rows % 2u == 0u;
+        c.random = true;
+        c.seed = rows;
+        run_compare(arena, stream, c, "GQA ctx" + std::to_string(c.context_rows) +
+                    " rows" + std::to_string(rows));
     }
 
     run_boundary_marker(arena, stream, 4u, 0u, 4u, 4u, 0u, true, false,
