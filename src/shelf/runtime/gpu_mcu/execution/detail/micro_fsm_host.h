@@ -118,6 +118,18 @@ Status GpuMcuFsm::configure(const GpuMcuFsmConfig& config) {
         return Status::invalid_argument("null kernarg source table", __FILE__,
                                         __LINE__);
     }
+    if (config.moe_rule_count != 0u) {
+        if (config.moe_rules == nullptr) {
+            return Status::invalid_argument("null moe dynamic rule table", __FILE__,
+                                            __LINE__);
+        }
+        if (config.runtime_node_bindings == nullptr ||
+            config.runtime_node_binding_count == 0u) {
+            return Status::invalid_argument(
+                "moe dynamic rules require runtime_node_bindings", __FILE__,
+                __LINE__);
+        }
+    }
     for (uint32_t i = 0; i < config.kernarg_source_count; ++i) {
         const McuKernargSourceDesc& source = config.kernarg_sources[i];
         if ((source.flags & ~(kMcuKernargSourcePrepared |
@@ -173,6 +185,12 @@ Status GpuMcuFsm::configure(const GpuMcuFsmConfig& config) {
     }
     for (uint32_t i = 0; i < config.node_count; ++i) {
         const McuPlanNode& node = config.plan[i];
+        if ((node.flags & kMcuNodeSyncChain) != 0u &&
+            node.input_slot >= config.moe_rule_count) {
+            return Status::invalid_argument(
+                "sync chain node rule index exceeds moe_rule_count", __FILE__,
+                __LINE__);
+        }
         if (node.variant_id >= config.variant_count) continue;
         const McuKernelVariantDesc& v = config.variants[node.variant_id];
         if (static_cast<AqlHiddenArgsPolicy>(v.hidden_args_policy) !=
@@ -228,6 +246,8 @@ Status GpuMcuFsm::configure(const GpuMcuFsmConfig& config) {
     s->attention_path_count = config.attention_path_count;
     s->kernarg_sources = config.kernarg_sources;
     s->kernarg_source_count = config.kernarg_source_count;
+    s->moe_rules = config.moe_rules;
+    s->moe_rule_count = config.moe_rule_count;
     s->external_start_signal = config.start_signal;
     s->external_done_signal = config.done_signal;
     s->external_result_code = config.result_code;
@@ -432,6 +452,11 @@ uint64_t GpuMcuFsm::region_start_ts() const noexcept {
 uint64_t GpuMcuFsm::region_end_ts() const noexcept {
     if (host_state_ == nullptr) return 0;
     return load_u64(&host_state_->region_end_ts);
+}
+
+uint64_t GpuMcuFsm::sync_wait_ticks() const noexcept {
+    if (host_state_ == nullptr) return 0;
+    return load_u64(&host_state_->sync_wait_ticks);
 }
 
 Status GpuMcuFsm::request_stop() {

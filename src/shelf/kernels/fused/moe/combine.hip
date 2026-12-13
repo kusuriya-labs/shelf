@@ -2,6 +2,10 @@
 #include <shelf/kernels/optimized/detail/lds_barrier_device.h>
 #include <shelf/kernels/fused/moe/router.h>
 #include <shelf/kernels/optimized/detail/rmsnorm_device.h>
+#if defined(SHELF_GPU_MCU_HSACO)
+#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#endif
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
@@ -440,7 +444,7 @@ __global__ void __launch_bounds__(kCombineThreads) moe_combine_vec4_kernel(
 }
 
 template <bool PeerOut = false>
-__global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_vec8_kernel(
+__device__ __forceinline__ void moe_combine_vec8_body(
     shelf::bf16_t* __restrict__ output,
     const shelf::bf16_t* __restrict__ expert_output,
     const float* __restrict__ sel_weight,
@@ -483,6 +487,46 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_vec8_kernel(
         __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
+
+template <bool PeerOut = false>
+__global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_vec8_kernel(
+    shelf::bf16_t* __restrict__ output,
+    const shelf::bf16_t* __restrict__ expert_output,
+    const float* __restrict__ sel_weight,
+    const int32_t* __restrict__ slot_row_of,
+    const shelf::bf16_t* __restrict__ shared_output,
+    const float* __restrict__ shared_gate_weight,
+    uint32_t rows,
+    uint32_t top_k,
+    uint32_t features,
+    uint32_t expert_row_stride,
+    uint32_t shared_row_stride,
+    uint32_t shared_gate_row_stride,
+    bool include_experts,
+    bool gate_sigmoid,
+    bool gate_bf16,
+    shelf::bf16_t* __restrict__ peer_output) {
+    moe_combine_vec8_body<PeerOut>(
+        output, expert_output, sel_weight, slot_row_of, shared_output,
+        shared_gate_weight, rows, top_k, features, expert_row_stride,
+        shared_row_stride, shared_gate_row_stride, include_experts,
+        gate_sigmoid, gate_bf16, peer_output);
+}
+
+#if defined(SHELF_GPU_MCU_HSACO)
+extern "C" __global__ __launch_bounds__(kCombineVec8Threads)
+void shelf_gpu_mcu_moe_combine_vec8(
+    const ::shelf::runtime::gpu_mcu::McuMoeCombineVec8Args* args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    moe_combine_vec8_body<false>(
+        args->output, args->expert_output, args->sel_weight, args->slot_row_of,
+        args->shared_output, args->shared_gate_weight, args->rows, args->top_k,
+        args->features, args->expert_row_stride, args->shared_row_stride,
+        args->shared_gate_row_stride, args->include_experts != 0u,
+        args->gate_sigmoid != 0u, args->gate_bf16 != 0u, nullptr);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+#endif
 
 template <bool PeerOut = false>
 __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_from_packed_vec8_kernel(

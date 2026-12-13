@@ -169,6 +169,59 @@ extern "C" __global__ void shelf_gpu_mcu_scalar_reader(
     shelf::runtime::gpu_mcu::mcu_chain_done();
 }
 
+extern "C" __global__ void shelf_gpu_mcu_moe_synth_router(
+    shelf::runtime::gpu_mcu::GpuMcuMoeSynthRouterArgs args) {
+    shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+
+    auto* hit_count = reinterpret_cast<uint32_t*>(args.hit_count_ptr);
+    auto* hit_rows = reinterpret_cast<uint32_t*>(args.hit_rows_ptr);
+    auto* obs = reinterpret_cast<uint32_t*>(args.obs_ptr);
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid == 0u) {
+        hit_count[0] = args.desired_hit_count;
+        if (obs != nullptr) {
+            obs[0] = 0u;
+            obs[1] = 0u;
+            obs[2] = 0u;
+            obs[3] = 0u;
+        }
+    }
+    if (hit_rows != nullptr) {
+        const uint32_t stride = gridDim.x * blockDim.x;
+        for (uint32_t g = tid; g < args.desired_hit_count; g += stride) {
+            hit_rows[g] = (g == args.desired_hit_count - 1u) ? args.desired_max_rows : 1u;
+        }
+    }
+
+    shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+__device__ __forceinline__ void moe_synth_expert_body(
+    shelf::runtime::gpu_mcu::GpuMcuMoeSynthExpertArgs args,
+    uint32_t variant_tag) {
+    shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+
+    if (threadIdx.x == 0u && blockIdx.x == 0u && blockIdx.y == 0u) {
+        auto* obs = reinterpret_cast<uint32_t*>(args.obs_ptr);
+        atomicAdd(&obs[0], 1u);
+        atomicMax(&obs[1], gridDim.z);
+        obs[2] = variant_tag;
+        atomicAdd(&obs[3], blockIdx.z + 1u);
+    }
+
+    shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ void shelf_gpu_mcu_moe_synth_expert_sparse(
+    shelf::runtime::gpu_mcu::GpuMcuMoeSynthExpertArgs args) {
+    moe_synth_expert_body(args, 1u);
+}
+
+extern "C" __global__ void shelf_gpu_mcu_moe_synth_expert_dense(
+    shelf::runtime::gpu_mcu::GpuMcuMoeSynthExpertArgs args) {
+    moe_synth_expert_body(args, 2u);
+}
+
 extern "C" __global__ void shelf_gpu_mcu_probe_worker(
     shelf::runtime::gpu_mcu::GpuMcuWorkerArgs args) {
     using shelf::runtime::gpu_mcu::GpuMcuCompletion;

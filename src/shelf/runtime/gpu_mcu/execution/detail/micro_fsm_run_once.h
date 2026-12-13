@@ -46,6 +46,116 @@ __device__ __noinline__ bool mcu_apply_chain_record(
     return use_barrier_zero;
 }
 
+__device__ __noinline__ uint32_t mcu_resolve_moe_dynamic_rule(
+    GpuMcuFsmState* state,
+    GpuMcuFsmRunContext* ctx,
+    uint32_t pc,
+    uint16_t rule_idx,
+    uint16_t completion_slot,
+    uint32_t generation) {
+    const uint64_t wait_start = wall_clock64();
+    if (state->chain_enabled != 0u && state->chain_counter != nullptr &&
+        ctx->chain_prev_was_chained != 0u) {
+        const uint64_t target = ctx->chain_issued_blocks;
+        uint64_t spins = 0u;
+        while (__hip_atomic_load(state->chain_counter, __ATOMIC_RELAXED,
+                                 __HIP_MEMORY_SCOPE_AGENT) < target) {
+            if ((spins & kMcuCompletionStopCheckMask) == 0u) {
+                if (__scoped_atomic_load_n(&state->stop_requested,
+                                           __ATOMIC_ACQUIRE,
+                                           __MEMORY_SCOPE_SYSTEM) != 0u) {
+                    return 2u;
+                }
+            }
+            if (++spins >= kMcuCompletionSpinLimit) {
+                mcu_fault(state, McuFaultCode::completion_generation_mismatch,
+                          pc, rule_idx, generation);
+                return 1u;
+            }
+            __builtin_amdgcn_s_sleep(1);
+        }
+    } else {
+        GpuMcuDeviceCompletion* completions = state->completions;
+        if (completions == nullptr || completion_slot >= state->completion_count) {
+            mcu_fault(state, McuFaultCode::invalid_node, pc, rule_idx, generation);
+            return 1u;
+        }
+        uint64_t spins = 0u;
+        while (!gpu_mcu_device_completion_matches(completions + completion_slot,
+                                                  generation)) {
+            if ((spins & kMcuCompletionStopCheckMask) == 0u) {
+                if (__scoped_atomic_load_n(&state->stop_requested,
+                                           __ATOMIC_ACQUIRE,
+                                           __MEMORY_SCOPE_SYSTEM) != 0u) {
+                    return 2u;
+                }
+            }
+            if (++spins >= kMcuCompletionSpinLimit) {
+                mcu_fault(state, McuFaultCode::completion_generation_mismatch,
+                          pc, rule_idx, generation);
+                return 1u;
+            }
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    ctx->sync_wait_ticks_total += (wall_clock64() - wait_start);
+
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#if defined(__GFX12__)
+    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
+
+    if (state->moe_rules == nullptr || rule_idx >= state->moe_rule_count ||
+        state->runtime_node_bindings == nullptr) {
+        mcu_fault(state, McuFaultCode::invalid_node, pc, rule_idx, generation);
+        return 1u;
+    }
+    const McuMoEDynamicRule& rule = state->moe_rules[rule_idx];
+    if (rule.hit_count_ptr == nullptr) {
+        mcu_fault(state, McuFaultCode::invalid_node, pc, rule_idx, generation);
+        return 1u;
+    }
+
+    uint32_t active_groups = *rule.hit_count_ptr;
+    if (active_groups > rule.group_capacity) {
+#if !defined(NDEBUG)
+        mcu_fault(state, McuFaultCode::invalid_node, pc, rule_idx, active_groups);
+        return 1u;
+#else
+        mcu_log_fault(state, McuFaultCode::invalid_node, pc, rule_idx, active_groups);
+        active_groups = rule.group_capacity;
+#endif
+    }
+
+    uint32_t max_rows = 0u;
+    if (active_groups != 0u && rule.hit_rows_ptr != nullptr) {
+        for (uint32_t g = 0u; g < active_groups; ++g) {
+            const uint32_t r = rule.hit_rows_ptr[g];
+            if (r > max_rows) max_rows = r;
+        }
+    }
+    const bool use_dense = (max_rows >= rule.dense_row_threshold);
+
+    const uint32_t target_count = rule.target_count <= 4u ? rule.target_count : 4u;
+    for (uint32_t i = 0u; i < target_count; ++i) {
+        const uint32_t tpc = rule.target_pc[i];
+        if (tpc >= state->runtime_node_binding_count) continue;
+        McuRuntimeNodeBinding& b = state->runtime_node_bindings[tpc];
+        if (active_groups == 0u) {
+            b.enabled = 0u;
+        } else {
+            b.enabled = 1u;
+            b.workgroup_count_z = active_groups;
+            const uint16_t chosen =
+                use_dense ? rule.dense_variant[i] : rule.sparse_variant[i];
+            if (chosen != 0xFFFFu) {
+                b.variant_override = static_cast<uint32_t>(chosen);
+            }
+        }
+    }
+    return 0u;
+}
+
 __device__ __forceinline__ void mcu_flush_doorbell(
     GpuMcuFsmState* state,
     const DeviceAqlQueueView& queue,
@@ -177,7 +287,10 @@ __device__ __forceinline__ bool mcu_run_once(GpuMcuFsmState* state,
     GpuMcuStagedPacket prepared_staged{};
     uint32_t pending_doorbell = 0;
     uint64_t last_published_slot = 0;
+    uint64_t cached_read =
+        queue.read_index != nullptr ? mcu_read_index(queue) : 0ull;
     bool issued_any = false;
+    bool ring_immediate = false;
     uint32_t run_issues = 0;
     uint32_t prev_completion = 0xffffffffu;
     uint32_t prev_generation = 0u;
@@ -395,19 +508,21 @@ __device__ __forceinline__ bool mcu_run_once(GpuMcuFsmState* state,
                             ? static_cast<uint64_t>(queue_ahead_depth)
                             : static_cast<uint64_t>(
                                   queue.size > 1u ? queue.size - 1u : 1u);
-                    const uint64_t read_now = mcu_read_index(queue);
-                    if ((queue_slot - read_now) >= eff_limit &&
-                        (static_cast<uint64_t>(pending_doorbell) >= eff_limit ||
-                         read_now >= (queue_slot - pending_doorbell))) {
-                        mcu_flush_doorbell(state, queue, pc,
-                                           last_published_slot,
-                                           pending_doorbell, run_doorbell,
-                                           debug_records, debug_record_count,
-                                           ctx.dispatch_seq);
+                    if ((queue_slot - cached_read) >= eff_limit) {
+                        cached_read = mcu_read_index(queue);
+                        if ((queue_slot - cached_read) >= eff_limit &&
+                            (static_cast<uint64_t>(pending_doorbell) >= eff_limit ||
+                             cached_read >= (queue_slot - pending_doorbell))) {
+                            mcu_flush_doorbell(state, queue, pc,
+                                               last_published_slot,
+                                               pending_doorbell, run_doorbell,
+                                               debug_records, debug_record_count,
+                                               ctx.dispatch_seq);
+                        }
                     }
                 }
                 if (mcu_make_queue_space(queue, queue_slot, queue_ahead_depth,
-                                         &state->stop_requested)) {
+                                         cached_read, &state->stop_requested)) {
                     record_flags |= kMcuRecordBackpressure;
                     ++run_queue_full;
                 }
@@ -451,9 +566,11 @@ __device__ __forceinline__ bool mcu_run_once(GpuMcuFsmState* state,
                     break;
                 case McuDoorbellMode::coalesce:
                     ++pending_doorbell;
-                    if (!issued_any || pending_doorbell >= doorbell_batch) {
+                    if (!issued_any || ring_immediate ||
+                        pending_doorbell >= doorbell_batch) {
                         ring = true;
                         pending_doorbell = 0u;
+                        ring_immediate = false;
                     }
                     break;
                 case McuDoorbellMode::first_only:
@@ -468,6 +585,12 @@ __device__ __forceinline__ bool mcu_run_once(GpuMcuFsmState* state,
                 (barrier != 0u) && !node_barrier_zero;
             if (node_barrier_zero) {
                 record_flags |= kMcuRecordChained;
+            }
+            if ((node.flags & kMcuNodeDynamicMoE) != 0u) {
+                record_flags |= kMcuRecordDynamicMoE;
+            }
+            if ((node.flags & kMcuNodeSyncChain) != 0u) {
+                record_flags |= kMcuRecordSyncChain;
             }
             const uint64_t commit_start = wall_clock64();
             (void)gpu_mcu_aql_commit_packet(queue, staged, queue_slot + 1u,
@@ -510,15 +633,37 @@ __device__ __forceinline__ bool mcu_run_once(GpuMcuFsmState* state,
             ++ctx.dispatches_committed;
             ++ctx.dispatch_seq;
 
+            if ((node.flags & kMcuNodeSyncChain) != 0u) {
+                if (doorbell_mode == McuDoorbellMode::coalesce) {
+                    mcu_flush_doorbell(state, queue, pc, last_published_slot,
+                                       pending_doorbell, run_doorbell,
+                                       debug_records, debug_record_count,
+                                       ctx.dispatch_seq);
+                }
+                const uint32_t resolve_rc = mcu_resolve_moe_dynamic_rule(
+                    state, &ctx, pc, node.input_slot, node.completion_slot,
+                    generation);
+                if (resolve_rc != 0u) {
+                    if (resolve_rc == 2u) {
+                        supervisor = McuSupervisorState::stopping;
+                    } else {
+                        faulted = true;
+                    }
+                    break;
+                }
+                ring_immediate = true;
+            }
+
             const uint32_t next_pc =
                 node.next == kMcuNoNext ? pc + 1u : node.next;
             uint32_t prefetch_pc = kMcuNoNext;
             bool crossed_wait = false;
-            if (prepared_enabled != 0u) {
+            if (prepared_enabled != 0u && (node.flags & kMcuNodeSyncChain) == 0u) {
                 for (uint32_t cursor = next_pc, guard = 0u;
                      cursor < node_count && guard < node_count; ++guard) {
                     const McuPlanNode cand = plan[cursor];
                     if ((cand.flags & kMcuNodeEnd) != 0u) break;
+                    if ((cand.flags & kMcuNodeDynamicMoE) != 0u) break;
                     if ((cand.flags & kMcuNodeWait) != 0u) {
                         crossed_wait = true;
                         cursor = cand.next == kMcuNoNext ? cursor + 1u
@@ -627,20 +772,22 @@ __device__ __forceinline__ bool mcu_run_once(GpuMcuFsmState* state,
                                 ? static_cast<uint64_t>(queue_ahead_depth)
                                 : static_cast<uint64_t>(
                                       queue.size > 1u ? queue.size - 1u : 1u);
-                        const uint64_t read_now = mcu_read_index(queue);
-                        if ((next_slot - read_now) >= eff_limit &&
-                            (static_cast<uint64_t>(pending_doorbell) >= eff_limit ||
-                             read_now >= (next_slot - pending_doorbell))) {
-                            mcu_flush_doorbell(state, queue, next_pc_dispatch,
-                                               last_published_slot,
-                                               pending_doorbell, run_doorbell,
-                                               debug_records,
-                                               debug_record_count,
-                                               ctx.dispatch_seq);
+                        if ((next_slot - cached_read) >= eff_limit) {
+                            cached_read = mcu_read_index(queue);
+                            if ((next_slot - cached_read) >= eff_limit &&
+                                (static_cast<uint64_t>(pending_doorbell) >= eff_limit ||
+                                 cached_read >= (next_slot - pending_doorbell))) {
+                                mcu_flush_doorbell(state, queue, next_pc_dispatch,
+                                                   last_published_slot,
+                                                   pending_doorbell, run_doorbell,
+                                                   debug_records,
+                                                   debug_record_count,
+                                                   ctx.dispatch_seq);
+                            }
                         }
                     }
                     (void)mcu_make_queue_space(queue, next_slot,
-                                               queue_ahead_depth,
+                                               queue_ahead_depth, cached_read,
                                                &state->stop_requested);
                     const GpuMcuRetainedPacket& next_templ =
                         template_source != 0u ? lds[next_node.variant_id]
@@ -784,6 +931,8 @@ __device__ __forceinline__ bool mcu_run_once(GpuMcuFsmState* state,
                             ctx.dispatches_committed);
         mcu_publish_counter(&state->completions_observed,
                             ctx.completions_observed);
+        mcu_publish_counter(&state->sync_wait_ticks,
+                            ctx.sync_wait_ticks_total);
         if (debug_records != nullptr && debug_record_count != 0u) {
             ctx.append_ahead_total += run_append_ahead;
             ctx.queue_empty_total += run_queue_empty;

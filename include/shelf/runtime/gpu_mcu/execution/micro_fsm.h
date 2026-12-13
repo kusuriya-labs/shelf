@@ -40,6 +40,7 @@ struct GpuMcuFsmRunContext {
     uint64_t max_ahead_total = 0;
     uint64_t wrap_total = 0;
     uint64_t chain_issued_blocks = 0;
+    uint64_t sync_wait_ticks_total = 0;
     uint32_t chain_prev_was_chained = 0;
     uint32_t write_base_valid = 0;
     uint32_t region_seq = 0;
@@ -74,7 +75,8 @@ struct alignas(64) GpuMcuFsmState {
     uint32_t attention_path_count = 0;
     const McuKernargSourceDesc* kernarg_sources = nullptr;
     uint32_t kernarg_source_count = 0;
-    uint32_t reserved0 = 0;
+    uint32_t moe_rule_count = 0;
+    const McuMoEDynamicRule* moe_rules = nullptr;
     uint64_t kernarg_base = 0;
     uint64_t kernarg_slot_stride = 0;
     uint32_t kernarg_slot_count = 0;
@@ -107,6 +109,7 @@ struct alignas(64) GpuMcuFsmState {
     uint32_t reserved5 = 0;
     uint64_t region_start_ts = 0;
     uint64_t region_end_ts = 0;
+    uint64_t sync_wait_ticks = 0;
     uint64_t append_ahead_count = 0;
     uint64_t queue_empty_count = 0;
     uint64_t mid_region_queue_empty_count = 0;
@@ -142,6 +145,8 @@ struct GpuMcuFsmConfig {
     uint32_t attention_path_count = 0;
     const McuKernargSourceDesc* kernarg_sources = nullptr;
     uint32_t kernarg_source_count = 0;
+    const McuMoEDynamicRule* moe_rules = nullptr;
+    uint32_t moe_rule_count = 0;
     const GpuMcuRetainedPacket* retained = nullptr;
     uint32_t retained_count = 0;
     uint64_t kernarg_base = 0;
@@ -248,6 +253,7 @@ public:
     uint32_t external_epoch_seen() const noexcept;
     uint64_t region_start_ts() const noexcept;
     uint64_t region_end_ts() const noexcept;
+    uint64_t sync_wait_ticks() const noexcept;
 
     Status request_stop();
     Status wait_stopped(uint32_t timeout_ms);

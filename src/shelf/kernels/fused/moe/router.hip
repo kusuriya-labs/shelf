@@ -1,6 +1,10 @@
 #include <shelf/kernels/optimized/linear/config.h>
 #include <shelf/kernels/fused/moe/router.h>
 #include <shelf/runtime/program/device_program.h>
+#if defined(SHELF_GPU_MCU_HSACO)
+#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#endif
 
 #include <hip/hip_runtime.h>
 
@@ -1031,7 +1035,7 @@ __global__ void __launch_bounds__(Threads) moe_decode_plan_512_ep_kernel(
 }
 
 template<unsigned Threads>
-__global__ void __launch_bounds__(Threads) moe_decode_plan_kernel(
+__device__ __forceinline__ void moe_decode_plan_body(
     const float* logits, uint32_t stride, MoePlanArrays p, uint32_t rows,
     uint32_t capacity, uint32_t* error_word, uint32_t* route_freq) {
     const unsigned tid = threadIdx.x, lane = tid % 32u, token = tid / 32u;
@@ -1144,7 +1148,32 @@ __global__ void __launch_bounds__(Threads) moe_decode_plan_kernel(
     }
 }
 
+template<unsigned Threads>
+__global__ void __launch_bounds__(Threads) moe_decode_plan_kernel(
+    const float* logits, uint32_t stride, MoePlanArrays p, uint32_t rows,
+    uint32_t capacity, uint32_t* error_word, uint32_t* route_freq) {
+    moe_decode_plan_body<Threads>(logits, stride, p, rows, capacity, error_word, route_freq);
+}
+
 }  // namespace
+
+#if defined(SHELF_GPU_MCU_HSACO)
+extern "C" __global__ __launch_bounds__(256) void shelf_gpu_mcu_moe_decode_plan_256(
+    const ::shelf::runtime::gpu_mcu::McuMoeDecodePlanArgs* args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    moe_decode_plan_body<256>(args->logits, args->stride, args->plan, args->rows,
+                              args->capacity, args->error_word, args->route_freq);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(512) void shelf_gpu_mcu_moe_decode_plan_512(
+    const ::shelf::runtime::gpu_mcu::McuMoeDecodePlanArgs* args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    moe_decode_plan_body<512>(args->logits, args->stride, args->plan, args->rows,
+                              args->capacity, args->error_word, args->route_freq);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+#endif
 
 hipError_t launch_moe_decode_plan(const float* logits, uint32_t stride, MoePlanArrays p,
                                   uint32_t rows, uint32_t* error_word, uint32_t* route_freq,

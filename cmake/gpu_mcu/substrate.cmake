@@ -1,39 +1,41 @@
 find_package(hsa-runtime64 1.0 REQUIRED)
 
-set(_SHELF_GPU_MCU_PROBE_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gpu_mcu_probe_worker.elf.hsaco")
-set(_SHELF_GPU_MCU_PROBE_INC
-    "${CMAKE_CURRENT_BINARY_DIR}/gen/shelf_gpu_mcu_probe_worker_hsaco.inc")
-
-add_custom_command(
-    OUTPUT "${_SHELF_GPU_MCU_PROBE_HSACO}"
-    COMMAND "${CMAKE_HIP_COMPILER}"
-        -x hip
-        --cuda-device-only
-        --no-gpu-bundle-output
-        -O3
-        -DNDEBUG
-        -std=c++20
-        --offload-arch=${CMAKE_HIP_ARCHITECTURES}
-        --rocm-path=${SHELF_ROCM_ROOT}
-        -I${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/infrastructure/worker_probe.hip
-        -o "${_SHELF_GPU_MCU_PROBE_HSACO}"
-    DEPENDS
-        "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/infrastructure/worker_probe.hip"
-        "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/infrastructure/worker_image.h"
-        "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/infrastructure/completion.h"
-        "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/infrastructure/device_completion.h"
-        "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/infrastructure/fsm_worker.h"
-        "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h"
-    VERBATIM)
-
-add_custom_command(
-    OUTPUT "${_SHELF_GPU_MCU_PROBE_INC}"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/gen"
-    COMMAND sh -c
-        "xxd -i -n shelf_gpu_mcu_probe_worker_hsaco '${_SHELF_GPU_MCU_PROBE_HSACO}' > '${_SHELF_GPU_MCU_PROBE_INC}'"
-    DEPENDS "${_SHELF_GPU_MCU_PROBE_HSACO}"
-    VERBATIM)
+function(shelf_embed_gpu_mcu_worker_hsaco name source owner)
+    set(_hsaco "${CMAKE_CURRENT_BINARY_DIR}/gpu_mcu_${name}.elf.hsaco")
+    set(_inc "${CMAKE_CURRENT_BINARY_DIR}/gen/shelf_gpu_mcu_${name}_hsaco.inc")
+    add_custom_command(
+        OUTPUT "${_hsaco}"
+        COMMAND "${CMAKE_HIP_COMPILER}"
+            -x hip
+            --cuda-device-only
+            --no-gpu-bundle-output
+            -O3
+            -DNDEBUG
+            -DSHELF_GPU_MCU_HSACO=1
+            -std=c++20
+            --offload-arch=${CMAKE_HIP_ARCHITECTURES}
+            --rocm-path=${SHELF_ROCM_ROOT}
+            -I${CMAKE_SOURCE_DIR}/include
+            -I${CMAKE_SOURCE_DIR}/src
+            "${CMAKE_SOURCE_DIR}/${source}"
+            -o "${_hsaco}"
+        DEPENDS
+            "${CMAKE_SOURCE_DIR}/${source}"
+            "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h"
+            "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h"
+            ${ARGN}
+        VERBATIM)
+    add_custom_command(
+        OUTPUT "${_inc}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/gen"
+        COMMAND sh -c
+            "xxd -i -n shelf_gpu_mcu_${name}_hsaco '${_hsaco}' > '${_inc}'"
+        DEPENDS "${_hsaco}"
+        VERBATIM)
+    set_source_files_properties("${_inc}"
+        PROPERTIES GENERATED TRUE HEADER_FILE_ONLY TRUE)
+    target_sources(${owner} PRIVATE "${_inc}")
+endfunction()
 
 add_library(shelf_gpu_mcu STATIC
     src/shelf/runtime/gpu_mcu/infrastructure/aql.hip
@@ -42,9 +44,40 @@ add_library(shelf_gpu_mcu STATIC
     src/shelf/runtime/gpu_mcu/infrastructure/wall_clock.cpp
     src/shelf/runtime/gpu_mcu/infrastructure/worker_image.cpp
 )
-set_source_files_properties("${_SHELF_GPU_MCU_PROBE_INC}"
-    PROPERTIES GENERATED TRUE HEADER_FILE_ONLY TRUE)
-target_sources(shelf_gpu_mcu PRIVATE "${_SHELF_GPU_MCU_PROBE_INC}")
+
+shelf_embed_gpu_mcu_worker_hsaco(
+    probe_worker
+    src/shelf/runtime/gpu_mcu/infrastructure/worker_probe.hip
+    shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/infrastructure/worker_image.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/infrastructure/completion.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/infrastructure/device_completion.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/infrastructure/fsm_worker.h"
+)
+
+shelf_embed_gpu_mcu_worker_hsaco(
+    moe_router
+    src/shelf/kernels/fused/moe/router.hip
+    shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/moe/router.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/moe/plan_arrays.h"
+)
+
+shelf_embed_gpu_mcu_worker_hsaco(
+    exl3_grouped
+    src/shelf/kernels/fused/exl3/grouped.hip
+    shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/exl3/grouped.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/optimized/linear/exl3_family/group_plan.h"
+)
+
+shelf_embed_gpu_mcu_worker_hsaco(
+    moe_combine
+    src/shelf/kernels/fused/moe/combine.hip
+    shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/moe/combine.h"
+)
+
 target_compile_features(shelf_gpu_mcu PRIVATE cxx_std_20)
 target_include_directories(shelf_gpu_mcu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_gpu_mcu PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gen")

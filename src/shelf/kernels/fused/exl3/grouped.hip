@@ -9,6 +9,10 @@
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <shelf/quantization/exl3/exl3_mod4.h>
 #include <shelf/core/memory/types.h>
+#if defined(SHELF_GPU_MCU_HSACO)
+#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#endif
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -3362,5 +3366,41 @@ hipError_t launch_exl3_mul24_grouped_gate_up_swiglu(
             return launch_gate_up_swiglu_one<1u, 6u>(gate, up, act_output, act_row_stride, bf16_intermediate, grid, pair_k, stream);
     }
 }
+
+#if defined(SHELF_GPU_MCU_HSACO)
+extern "C" __global__ __launch_bounds__(kGateUpThreads)
+void shelf_gpu_mcu_exl3_grouped_gate_up_swiglu_r8_nt1(
+    const ::shelf::runtime::gpu_mcu::McuExl3GateUpSwigluArgs* args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    gemm_mul24_grouped_gate_up_swiglu_body<1u, 8u, true>(
+        args->gate, args->up, args->act_output, args->act_row_stride,
+        args->bf16_intermediate);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(kGateUpThreads)
+void shelf_gpu_mcu_exl3_grouped_gate_up_swiglu_r8_nt2(
+    const ::shelf::runtime::gpu_mcu::McuExl3GateUpSwigluArgs* args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    gemm_mul24_grouped_gate_up_swiglu_body<2u, 8u, true>(
+        args->gate, args->up, args->act_output, args->act_row_stride,
+        args->bf16_intermediate);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(kThreads)
+void shelf_gpu_mcu_exl3_grouped_down_r8_nt1(const Exl3GemmArgs* args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    gemm_mul24_grouped_body<1u, 1u, 8u, false, false>(*args);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(kThreads)
+void shelf_gpu_mcu_exl3_grouped_down_r8_nt2(const Exl3GemmArgs* args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    gemm_mul24_grouped_body<1u, 2u, 8u, false, false>(*args);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+#endif
 
 }  // namespace shelf::kernel

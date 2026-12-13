@@ -82,7 +82,13 @@ __device__ __forceinline__ GpuMcuStagedPacket gpu_mcu_aql_stage_retained_packet(
                            workgroup_count_y, workgroup_count_z);
     GpuMcuStagedPacket staged{};
     staged.packet = pkt;
-    staged.publish_dw0 = templ.publish_dw0;
+    uint32_t dw0 = templ.publish_dw0;
+    if (workgroup_count_z > 1u) {
+        dw0 = (dw0 & ~(3u << kAqlDw0DimensionsBit)) | (3u << kAqlDw0DimensionsBit);
+    } else if (workgroup_count_y > 1u && ((dw0 >> kAqlDw0DimensionsBit) & 3u) < 2u) {
+        dw0 = (dw0 & ~(3u << kAqlDw0DimensionsBit)) | (2u << kAqlDw0DimensionsBit);
+    }
+    staged.publish_dw0 = dw0;
     return staged;
 }
 

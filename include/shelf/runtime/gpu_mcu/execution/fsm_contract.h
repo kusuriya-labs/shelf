@@ -34,6 +34,8 @@ enum : uint32_t {
     kMcuNodeEnd = 1u << 2,
     kMcuNodeChainCapable = 1u << 3,
     kMcuNodeForceBarrier = 1u << 4,
+    kMcuNodeDynamicMoE = 1u << 5,
+    kMcuNodeSyncChain = 1u << 6,
 };
 
 enum : uint32_t {
@@ -89,6 +91,8 @@ enum : uint32_t {
     kMcuRecordBackpressure = 1u << 4,
     kMcuRecordWrap = 1u << 5,
     kMcuRecordChained = 1u << 6,
+    kMcuRecordDynamicMoE = 1u << 7,
+    kMcuRecordSyncChain = 1u << 8,
 };
 
 struct alignas(16) McuDispatchRecord {
@@ -153,5 +157,19 @@ struct alignas(64) McuDispatchTiming {
 };
 
 static_assert(sizeof(McuDispatchTiming) == 64);
+
+struct alignas(16) McuMoEDynamicRule {
+    const uint32_t* hit_count_ptr = nullptr;
+    const uint32_t* hit_rows_ptr = nullptr;
+    uint32_t group_capacity = 0;
+    uint32_t dense_row_threshold = 4;
+    uint32_t target_count = 0;
+    uint32_t target_pc[4] = {0, 0, 0, 0};
+    uint16_t sparse_variant[4] = {0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu};
+    uint16_t dense_variant[4] = {0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu};
+};
+
+static_assert(sizeof(McuMoEDynamicRule) == 64);
+static_assert(alignof(McuMoEDynamicRule) == 16);
 
 }

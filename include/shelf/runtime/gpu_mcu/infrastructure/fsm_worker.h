@@ -9,6 +9,9 @@ inline constexpr const char* kGpuMcuFsmWorkerSymbol = "shelf_gpu_mcu_fsm_worker"
 inline constexpr const char* kGpuMcuChainedWorkerSymbol = "shelf_gpu_mcu_chained_worker";
 inline constexpr const char* kGpuMcuScalarWriterSymbol = "shelf_gpu_mcu_scalar_writer";
 inline constexpr const char* kGpuMcuScalarReaderSymbol = "shelf_gpu_mcu_scalar_reader";
+inline constexpr const char* kGpuMcuMoeSynthRouterSymbol = "shelf_gpu_mcu_moe_synth_router";
+inline constexpr const char* kGpuMcuMoeSynthExpertSparseSymbol = "shelf_gpu_mcu_moe_synth_expert_sparse";
+inline constexpr const char* kGpuMcuMoeSynthExpertDenseSymbol = "shelf_gpu_mcu_moe_synth_expert_dense";
 
 struct GpuMcuFsmWorkerArgs {
     uint64_t output = 0;
@@ -53,5 +56,24 @@ static_assert(offsetof(GpuMcuScalarTestArgs, iteration_seed) == 24);
 static_assert(offsetof(GpuMcuScalarTestArgs, word_count) == 28);
 static_assert(offsetof(GpuMcuScalarTestArgs, generation) == 32);
 static_assert(offsetof(GpuMcuScalarTestArgs, flags) == 36);
+
+struct GpuMcuMoeSynthRouterArgs {
+    uint64_t hit_count_ptr = 0;
+    uint64_t hit_rows_ptr = 0;
+    uint64_t obs_ptr = 0;
+    uint32_t desired_hit_count = 0;
+    uint32_t desired_max_rows = 0;
+};
+
+static_assert(sizeof(GpuMcuMoeSynthRouterArgs) == 32);
+
+struct GpuMcuMoeSynthExpertArgs {
+    uint64_t obs_ptr = 0;
+    uint64_t device_completion = 0;
+    uint32_t generation = 0;
+    uint32_t slot_index = 0;
+};
+
+static_assert(sizeof(GpuMcuMoeSynthExpertArgs) == 24);
 
 }

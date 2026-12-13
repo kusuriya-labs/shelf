@@ -44,6 +44,7 @@ __device__ __forceinline__ bool mcu_make_queue_space(
     const DeviceAqlQueueView& queue,
     uint64_t write_cursor,
     uint32_t limit,
+    uint64_t& cached_read,
     const volatile uint32_t* stop_requested) {
     if (queue.read_index == nullptr || queue.size == 0u) return false;
     uint64_t effective = limit == 0u
@@ -52,10 +53,13 @@ __device__ __forceinline__ bool mcu_make_queue_space(
                              : static_cast<uint64_t>(limit);
     if (effective == 0u) effective = 1u;
     if (effective > queue.size) effective = queue.size;
+    if ((write_cursor - cached_read) < effective) return false;
+    cached_read = mcu_read_index(queue);
     bool waited = false;
-    while ((write_cursor - mcu_read_index(queue)) >= effective) {
+    while ((write_cursor - cached_read) >= effective) {
         waited = true;
         __builtin_amdgcn_s_sleep(8);
+        cached_read = mcu_read_index(queue);
         if (stop_requested != nullptr &&
             __scoped_atomic_load_n(const_cast<uint32_t*>(stop_requested),
                                    __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM) != 0u) {
@@ -158,7 +162,9 @@ __device__ __forceinline__ bool mcu_write_probe_kernarg(
     out.device_completion = reinterpret_cast<uint64_t>(
         state->completions + node.completion_slot);
     out.input = state->batch_input;
-    if (out.input == 0ull && node.input_slot != kMcuNoInput) {
+    if (out.input == 0ull &&
+        (node.flags & kMcuNodeSyncChain) == 0u &&
+        node.input_slot != kMcuNoInput) {
         out.input = state->output_base +
                     static_cast<uint64_t>(node.input_slot) * sizeof(uint32_t);
     }
@@ -190,7 +196,6 @@ __device__ __forceinline__ bool mcu_write_probe_kernarg(
                               variant.workgroup_count_x,
                               variant.workgroup_count_y,
                               variant.workgroup_count_z, variant.workgroup_x);
-    __threadfence_system();
     return true;
 }
 
@@ -229,7 +234,6 @@ __device__ __forceinline__ bool mcu_write_prepared_kernarg(
                               variant.workgroup_count_x,
                               variant.workgroup_count_y,
                               variant.workgroup_count_z, variant.workgroup_x);
-    __threadfence_system();
     return true;
 }
 
@@ -284,6 +288,5 @@ __device__ __noinline__ bool mcu_override_geometry(
     }
     build_aql_launch_metadata(args, variant.kernarg_size, count_x, count_y,
                               count_z, variant.workgroup_x);
-    __threadfence_system();
     return true;
 }
