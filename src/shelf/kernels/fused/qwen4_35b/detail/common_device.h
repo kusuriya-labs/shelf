@@ -111,6 +111,14 @@ static_assert(kQwen4_35bScratchOffUnion - kQwen4_35bScratchOffQScales >= 1024u *
               "q_scales scratch capacity exceeded");
 
 constexpr uint32_t kRotG4PartialFloats = 258u;
+constexpr size_t kQsaPartialFloats = static_cast<size_t>(kQwen4_35bGrid) * 8u * kRotG4PartialFloats;
+constexpr size_t kQsaQueryBytes = static_cast<size_t>(kQwen4_35bGrid) * 8u * 256u * sizeof(_Float16);
+constexpr size_t kQsaMetaOffset = kQwen4_35bVerifyOffAttnPartials +
+    kQsaPartialFloats * sizeof(float) + kQsaQueryBytes;
+constexpr size_t kQsaTopkBytes = (16u * 2048u + 2u * kGrid + 32u) * sizeof(uint32_t);
+static_assert(kGrid <= kQwen4_35bGrid && kQwen4_35bVerifyMaxM <= 64u);
+static_assert(kQsaTopkBytes <= kQsaPartialFloats * sizeof(float));
+static_assert(kQsaMetaOffset + 704u + 5u * sizeof(uint32_t) <= kQwen4_35bVerifyTotalFixedScratchBytes);
 constexpr quantization::WeightFormat kEncBf16 = quantization::WeightFormat::Bf16;
 constexpr quantization::WeightFormat kEncInt8W32 = quantization::WeightFormat::Int8W32;
 
@@ -2747,7 +2755,7 @@ __device__ __forceinline__ void rotg4_wmma_attn_cta(
         if constexpr (kLowVgpr) {
             _Float16* const q_l1 =
                 reinterpret_cast<_Float16*>(
-                    attn_partials + static_cast<size_t>(kQwen4_35bGrid) * 8u * kRotG4PartialFloats) +
+                    attn_partials + kQsaPartialFloats) +
                 static_cast<size_t>(cta) * 8u * 256u;
             __builtin_memcpy(q_l1 + wave * 256u + lane * 8u, qh_out, 16u);
         } else {
@@ -2760,9 +2768,10 @@ __device__ __forceinline__ void rotg4_wmma_attn_cta(
         }
     }
     if constexpr (kLowVgpr) {
-        __threadfence_block();
+        __syncthreads();
+    } else {
+        lds_barrier();
     }
-    lds_barrier();
 
     f16x8_t q_frag[2];
     if constexpr (!kLowVgpr) {
@@ -2967,7 +2976,7 @@ __device__ __forceinline__ void rotg4_wmma_attn_cta(
         if constexpr (kLowVgpr) {
             const _Float16* const q_l1 =
                 reinterpret_cast<const _Float16*>(
-                    attn_partials + static_cast<size_t>(kQwen4_35bGrid) * 8u * kRotG4PartialFloats) +
+                    attn_partials + kQsaPartialFloats) +
                 static_cast<size_t>(cta) * 8u * 256u;
 #pragma clang loop unroll(disable)
             for (uint32_t ks = 0u; ks < 2u; ++ks) {
@@ -3023,7 +3032,9 @@ __device__ __forceinline__ void rotg4_wmma_attn_cta(
                     s.u.attn.kv.scores_w[2][e][lo] + s.u.attn.kv.scores_w[3][e][lo] +
                     s.u.attn.kv.scores_w[4][e][lo] + s.u.attn.kv.scores_w[5][e][lo] +
                     s.u.attn.kv.scores_w[6][e][lo] + s.u.attn.kv.scores_w[7][e][lo];
-                const float sc = tok_ok ? (sc_raw * kscale) : -1e30f;
+                const float scaled = sc_raw * kscale;
+                const bool valid = tok_ok && isfinite(scaled) && scaled > -1e29f;
+                const float sc = valid ? scaled : -1e30f;
 
                 float m_tile = sc;
                 m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 1, 32));
@@ -3036,7 +3047,7 @@ __device__ __forceinline__ void rotg4_wmma_attn_cta(
                 const float alpha = (m_prev > -1e29f)
                     ? ((m_tile > -1e29f) ? __builtin_amdgcn_exp2f(m_prev - m_new) : 1.0f)
                     : 0.0f;
-                const float p = tok_ok ? __builtin_amdgcn_exp2f(sc - m_new) : 0.0f;
+                const float p = valid ? __builtin_amdgcn_exp2f(sc - m_new) : 0.0f;
 
                 float l_tile = p;
                 l_tile += __shfl_xor(l_tile, 1, 32);

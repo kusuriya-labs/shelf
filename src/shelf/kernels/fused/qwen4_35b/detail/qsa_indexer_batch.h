@@ -703,7 +703,7 @@ __device__ __forceinline__ void qsa_batch_prepare_and_index(
     }
     if (cta == kGrid - 1u && tid == 0u) {
         uint8_t* const meta_bytes =
-            args.scratch + kQwen4_35bVerifyOffAttnPartials + 262144u;
+            args.scratch + kQsaMetaOffset;
         uint8_t* const os_rows = meta_bytes;
         uint8_t* const ts_rows = meta_bytes + 64u;
         uint8_t* const grp_cnt_lds = meta_bytes + 128u;
@@ -769,11 +769,14 @@ __device__ __forceinline__ void qsa_batch_prepare_and_index(
     grid_barrier(args.ctrl, next_epoch, tid);
 
     const uint8_t* const meta_bytes =
-        args.scratch + kQwen4_35bVerifyOffAttnPartials + 262144u;
+        args.scratch + kQsaMetaOffset;
     const uint32_t* const meta_u32 = reinterpret_cast<const uint32_t*>(meta_bytes + 704u);
     const uint32_t os_cnt = meta_u32[0];
     constexpr size_t kYprimeFloats = static_cast<size_t>(kQwen4_35bVerifyMaxM) * 16384u;
 
+    static_assert(16u * (((kQwen4_35bIdxTopK + 1u) * 16u + 31u) & ~31u) <= kYprimeFloats);
+    static_assert(kQwen4_35bVerifyOffYprime + kYprimeFloats * sizeof(float) <=
+                  kQwen4_35bVerifyOffQCodes);
     if (os_cnt > 0u) {
         bf16_t* const shared_idx_q = reinterpret_cast<bf16_t*>(args.scratch + kQwen4_35bVerifyQsaSharedOffIdxQ);
         uint32_t* const yprime_u32 = reinterpret_cast<uint32_t*>(args.scratch + kQwen4_35bVerifyOffYprime);

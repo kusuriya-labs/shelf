@@ -14,6 +14,9 @@ function(shelf_embed_gpu_mcu_worker_hsaco name source owner)
     elseif(name STREQUAL "qwen4_batch_decode_m16")
         list(APPEND _extra_defs -DSHELF_QWEN4_35B_ACTIVE_GRID=124u)
     endif()
+    if("${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h" IN_LIST ARGN)
+        list(APPEND ARGN "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/qsa_indexer_batch.h")
+    endif()
     add_custom_command(
         OUTPUT "${_hsaco}"
         COMMAND ${CMAKE_HIP_COMPILER_LAUNCHER} "${CMAKE_HIP_COMPILER}"

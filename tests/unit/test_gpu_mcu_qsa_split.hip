@@ -21,7 +21,7 @@ __global__ __launch_bounds__(256) void select_blocks(uint32_t* out, uint32_t vis
     const uint32_t tid = threadIdx.x;
     for (uint32_t i = tid; i < visible; i += blockDim.x) out[kCap + 2u + i] = i;
     __syncthreads();
-    qsa_cta_local_topk(out + kCap + 2u, visible, visible, limit, kQwen4_35bIdxTopK,
+    qsa_cta_local_topk_fast<true>(out + kCap + 2u, visible, visible, limit, kQwen4_35bIdxTopK,
                        out + 1u, out, s, tid);
 }
 
@@ -44,18 +44,18 @@ void check_residency(shelf_test::TestContext& ctx, mcu::GpuMcuWorkerImage image,
 }
 
 bool check_splits(uint32_t batch, uint32_t grid) {
-    std::vector<unsigned> hits(batch * 2u * kQwen4_35bAttnSplits * 8u);
+    const uint32_t groups = batch * 2u;
+    std::vector<uint32_t> next(groups);
     for (uint32_t cta = 0; cta < grid; ++cta) {
-        const auto r = mcu_qsa_split(batch, cta, grid);
-        if (r.group >= batch * 2u || r.begin >= r.end || r.end > kQwen4_35bAttnSplits ||
-            r.warp_base + r.warps > 8u) return false;
-        for (uint32_t vs = r.begin; vs < r.end; ++vs) {
-            for (uint32_t w = r.warp_base; w < r.warp_base + r.warps; ++w) {
-                ++hits[(r.group * kQwen4_35bAttnSplits + vs) * 8u + w];
-            }
-        }
+        const auto r = qsa_phys_split(groups, cta, grid);
+        if (r.group >= groups || r.split != next[r.group]++ ||
+            r.splits != grid / groups + (r.group < grid % groups) || r.split >= r.splits)
+            return false;
     }
-    return std::all_of(hits.begin(), hits.end(), [](unsigned n) { return n == 1u; });
+    for (uint32_t g = 0; g < groups; ++g) {
+        if (next[g] != grid / groups + (g < grid % groups)) return false;
+    }
+    return true;
 }
 
 }
@@ -63,18 +63,20 @@ bool check_splits(uint32_t batch, uint32_t grid) {
 int main() {
     static_assert(kGrid == kQwen4_35bGrid && kQwen4_35bAttnSplits == 64u && kCap == 513u);
     shelf_test::TestContext ctx;
-    for (uint32_t batch = 1u; batch <= 4u; ++batch)
+    for (uint32_t batch = 1u; batch <= kQwen4_35bVerifyQsaTileM; ++batch)
         for (uint32_t grid : {124u, kGrid})
             ctx.check(check_splits(batch, grid), "each attention partial has one writer");
-    for (uint32_t n = 0; n <= kCap; ++n) {
-        uint32_t next = 0;
-        for (uint32_t vs = 0; vs < kQwen4_35bAttnSplits; ++vs) {
-            const uint32_t begin = vs * n / kQwen4_35bAttnSplits;
-            const uint32_t end = (vs + 1u) * n / kQwen4_35bAttnSplits;
-            if (begin != next || end < begin || end > n) return 1;
-            next = end;
+    for (uint32_t splits = 1; splits <= kGrid; ++splits) {
+        for (uint32_t n = 0; n <= kCap; ++n) {
+            uint32_t next = 0;
+            for (uint32_t vs = 0; vs < splits; ++vs) {
+                const uint32_t begin = vs * n / splits;
+                const uint32_t end = (vs + 1u) * n / splits;
+                if (begin != next || end < begin || end > n) return 1;
+                next = end;
+            }
+            if (next != n) return 1;
         }
-        ctx.check(next == n, "all selected blocks covered");
     }
     for (uint32_t start : {0u, 2048u, 8192u, 1048572u}) {
         for (uint32_t tail = 0u; tail <= 5u; ++tail)

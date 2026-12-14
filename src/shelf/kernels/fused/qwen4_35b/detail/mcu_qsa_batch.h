@@ -4,26 +4,6 @@
 
 namespace shelf::kernel {
 
-struct McuQsaSplit {
-    uint32_t group;
-    uint32_t begin;
-    uint32_t end;
-    uint32_t warp_base;
-    uint32_t warps;
-};
-
-__host__ __device__ constexpr McuQsaSplit mcu_qsa_split(uint32_t batch_n, uint32_t cta, uint32_t grid = kGrid) {
-    const uint32_t groups = batch_n * 2u;
-    const uint32_t splits = grid / groups;
-    const uint32_t primary = groups * splits;
-    const bool helper = cta >= primary;
-    const uint32_t group = helper ? cta - primary : cta / splits;
-    const uint32_t split = helper ? splits - 1u : cta - group * splits;
-    const bool shared = group < grid - primary && split + 1u == splits;
-    return {group, split * kQwen4_35bAttnSplits / splits,
-            (split + 1u) * kQwen4_35bAttnSplits / splits, helper ? 4u : 0u, shared ? 4u : 8u};
-}
-
 __host__ __device__ constexpr uint32_t mcu_qsa_cells(uint32_t visible, uint32_t start, uint32_t ratio) {
     if (start >= visible) return 0u;
     return visible - start < ratio ? visible - start : ratio;

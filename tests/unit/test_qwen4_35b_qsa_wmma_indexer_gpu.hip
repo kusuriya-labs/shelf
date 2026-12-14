@@ -287,7 +287,7 @@ __global__ __launch_bounds__(256) void kernel_reduce_rotg4(
 void test_phys_split_bijection(shelf_test::TestContext& ctx) {
     for (uint32_t grid : {124u, 128u}) {
         for (uint32_t kv : {1u, 2u}) {
-            for (uint32_t batch = 1u; batch <= 8u; ++batch) {
+            for (uint32_t batch = 1u; batch <= grid / kv; ++batch) {
                 const uint32_t groups = batch * kv;
                 const uint32_t base = grid / groups;
                 const uint32_t rem = grid - groups * base;
@@ -302,7 +302,7 @@ void test_phys_split_bijection(shelf_test::TestContext& ctx) {
                     ctx.check(ps.group < groups && ps.splits == g_splits && ps.split < g_splits,
                               "phys_split bounds");
                     ctx.check(first + ps.split == cta, "phys_split cta bijection");
-                    ++seen[first + ps.split];
+                    if (first + ps.split < grid) ++seen[first + ps.split];
                 }
                 ctx.check(std::all_of(seen.begin(), seen.end(), [](uint32_t x) { return x == 1u; }),
                           "phys_split exact coverage");
@@ -312,7 +312,7 @@ void test_phys_split_bijection(shelf_test::TestContext& ctx) {
 }
 
 void test_topk_exact_parity(shelf_test::TestContext& ctx) {
-    constexpr uint32_t kMaxVis = 4096u;
+    constexpr uint32_t kMaxVis = 32768u;
     constexpr uint32_t kCap = kQwen4_35bIdxTopK + 1u;
     uint32_t* d_scores = nullptr;
     uint32_t* d_ref = nullptr;
@@ -327,7 +327,7 @@ void test_topk_exact_parity(shelf_test::TestContext& ctx) {
 
     std::mt19937 rng(4242u);
     std::uniform_real_distribution<float> dist(0.0f, 100.0f);
-    for (uint32_t vis : {513u, 514u, 1024u, 2048u, 4096u}) {
+    for (uint32_t vis : {513u, 514u, 1024u, 2048u, 2049u, 4096u, kMaxVis}) {
         for (int pattern = 0; pattern < 4; ++pattern) {
             std::vector<uint32_t> h_scores(vis);
             for (uint32_t i = 0u; i < vis; ++i) {
@@ -341,26 +341,38 @@ void test_topk_exact_parity(shelf_test::TestContext& ctx) {
                 h_scores[i] = v > 0.0f ? bits : 0u;
             }
             ctx.check(hipMemcpy(d_scores, h_scores.data(), vis * sizeof(uint32_t), hipMemcpyHostToDevice) == hipSuccess, "h2d scores");
-            for (uint32_t extra : {0u, 1u}) {
-                kernel_topk_ref<<<1, 256>>>(d_scores, vis, vis, vis + extra, kQwen4_35bIdxTopK, d_ref, d_ref_cnt);
-                if (vis <= 2048u) {
-                    kernel_topk_fast<true><<<1, 256>>>(d_scores, vis, vis, vis + extra, kQwen4_35bIdxTopK, d_fast, d_fast_cnt);
-                } else {
-                    kernel_topk_fast<false><<<1, 256>>>(d_scores, vis, vis, vis + extra, kQwen4_35bIdxTopK, d_fast, d_fast_cnt);
+            std::vector<uint32_t> order(vis);
+            for (uint32_t i = 0u; i < vis; ++i) order[i] = i;
+            std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+                return h_scores[a] > h_scores[b];
+            });
+            for (uint32_t top_k : {0u, 1u, kQwen4_35bIdxTopK}) {
+                std::vector<uint32_t> expected(order.begin(), order.begin() + top_k);
+                std::sort(expected.begin(), expected.end());
+                for (uint32_t extra : {0u, 1u}) {
+                    kernel_topk_ref<<<1, 256>>>(d_scores, vis, vis, vis + extra, top_k, d_ref, d_ref_cnt);
+                    if (vis <= 2048u) {
+                        kernel_topk_fast<true><<<1, 256>>>(d_scores, vis, vis, vis + extra, top_k, d_fast, d_fast_cnt);
+                    } else {
+                        kernel_topk_fast<false><<<1, 256>>>(d_scores, vis, vis, vis + extra, top_k, d_fast, d_fast_cnt);
+                    }
+                    ctx.check(hipDeviceSynchronize() == hipSuccess, "sync topk");
+                    uint32_t ref_cnt = 0u, fast_cnt = 0u;
+                    std::vector<uint32_t> h_ref(kCap, 0u), h_fast(kCap, 0u);
+                    ctx.check(hipMemcpy(&ref_cnt, d_ref_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess, "d2h ref_cnt");
+                    ctx.check(hipMemcpy(&fast_cnt, d_fast_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess, "d2h fast_cnt");
+                    ctx.check(hipMemcpy(h_ref.data(), d_ref, kCap * sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess, "d2h ref");
+                    ctx.check(hipMemcpy(h_fast.data(), d_fast, kCap * sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess, "d2h fast");
+                    ctx.check(ref_cnt == fast_cnt, "topk count exact match");
+                    bool all_eq = (ref_cnt == fast_cnt);
+                    for (uint32_t j = 0u; j < std::min(ref_cnt, kCap); ++j) {
+                        if (h_ref[j] != h_fast[j]) { all_eq = false; break; }
+                    }
+                    ctx.check(all_eq, "topk block list 100% bit-exact match");
+                    ctx.check(fast_cnt == top_k + extra &&
+                              std::equal(expected.begin(), expected.end(), h_fast.begin()) &&
+                              (!extra || h_fast[top_k] == vis), "stable descending score and ascending block ID");
                 }
-                ctx.check(hipDeviceSynchronize() == hipSuccess, "sync topk");
-                uint32_t ref_cnt = 0u, fast_cnt = 0u;
-                std::vector<uint32_t> h_ref(kCap, 0u), h_fast(kCap, 0u);
-                ctx.check(hipMemcpy(&ref_cnt, d_ref_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess, "d2h ref_cnt");
-                ctx.check(hipMemcpy(&fast_cnt, d_fast_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess, "d2h fast_cnt");
-                ctx.check(hipMemcpy(h_ref.data(), d_ref, kCap * sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess, "d2h ref");
-                ctx.check(hipMemcpy(h_fast.data(), d_fast, kCap * sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess, "d2h fast");
-                ctx.check(ref_cnt == fast_cnt, "topk count exact match");
-                bool all_eq = (ref_cnt == fast_cnt);
-                for (uint32_t j = 0u; j < std::min(ref_cnt, kCap); ++j) {
-                    if (h_ref[j] != h_fast[j]) { all_eq = false; break; }
-                }
-                ctx.check(all_eq, "topk block list 100% bit-exact match");
             }
         }
     }
@@ -498,7 +510,7 @@ void test_score_runs_exact_parity(shelf_test::TestContext& ctx) {
 
 void test_rotg4_wmma_parity(shelf_test::TestContext& ctx) {
     constexpr uint32_t kPageTokens = 16u;
-    constexpr uint32_t kMaxTokens = 2048u;
+    constexpr uint32_t kMaxTokens = 32768u;
     constexpr uint32_t kNumPages = kMaxTokens / kPageTokens;
     std::mt19937 rng(12345u);
     std::normal_distribution<float> nd(0.0f, 0.8f);
@@ -586,8 +598,8 @@ void test_rotg4_wmma_parity(shelf_test::TestContext& ctx) {
         kernel_quant_rotg4_kv<<<kMaxTokens, 256>>>(args, d_k_raw, d_v_raw, kMaxTokens);
         ctx.check(hipDeviceSynchronize() == hipSuccess, "quant rotg4 kv");
 
-        for (uint32_t vis_tok : {128u, 1920u, 2048u}) {
-            const uint32_t sel_cnt = (vis_tok + 3u) / 4u;
+        for (uint32_t vis_tok : {0u, 1u, 15u, 16u, 17u, 128u, 1920u, 2048u, 4096u, kMaxTokens}) {
+            const uint32_t sel_cnt = std::min(vis_tok / 4u + 1u, args.qsa_max_blocks);
             const uint32_t splits = (vis_tok == 128u) ? 16u : 8u;
             kernel_rotg4_scalar_splits<<<splits, 256>>>(args, ld, d_q, d_part_s, vis_tok, sel_cnt, splits);
             kernel_reduce_rotg4<<<8, 256>>>(d_part_s, splits, d_out_s);
@@ -615,9 +627,24 @@ void test_rotg4_wmma_parity(shelf_test::TestContext& ctx) {
                 const double cos_sim = dot / (std::sqrt(nw * ns) + 1e-18);
                 std::printf("[rotg4_wmma] low_vgpr=%d kbits=%u vis=%u splits=%u cos_sim=%.7f max_abs_err=%.6f\n",
                             low_vgpr, kbits, vis_tok, splits, cos_sim, max_err);
-                ctx.check(cos_sim >= 0.9999 && max_err < 1e-2, "rotg4 wmma parity vs scalar");
+                ctx.check(vis_tok == 0u ? nw == 0.0 && ns == 0.0 : cos_sim >= 0.9999 && max_err < 1e-2,
+                          "rotg4 wmma parity vs scalar");
             }
         }
+        for (uint16_t raw : {0x7fc0u, 0x7f80u, 0xff80u}) {
+            std::vector<bf16_t> invalid(h_q.size(), bf16_t{raw});
+            ctx.check(hipMemcpy(d_q, invalid.data(), invalid.size() * sizeof(bf16_t),
+                                hipMemcpyHostToDevice) == hipSuccess, "non-finite query");
+            kernel_rotg4_wmma_splits<true><<<1, 256>>>(args, ld, d_q, d_part_w, 17u, 5u, 1u);
+            kernel_reduce_rotg4<<<8, 256>>>(d_part_w, 1u, d_out_w);
+            std::vector<float> out(h_q.size());
+            ctx.check(hipMemcpy(out.data(), d_out_w, out.size() * sizeof(float),
+                                hipMemcpyDeviceToHost) == hipSuccess, "non-finite score reduction");
+            ctx.check(std::all_of(out.begin(), out.end(), [](float v) { return v == 0.0f; }),
+                      "no finite scores produce zero attention");
+        }
+        ctx.check(hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(bf16_t),
+                            hipMemcpyHostToDevice) == hipSuccess, "restore query");
         (void)hipFree(d_kpool);
         (void)hipFree(d_vpool);
     }
