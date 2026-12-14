@@ -1,122 +1,63 @@
-# GPU-MCU 形式検証（Lean 4 Stage A）
+# GPU-MCU の形式検証（Lean 4 Stage A）
 
-`formal/gpu_mcu/` は、GPU-MCU ランタイムにおけるデッドロック・周回判定破綻・協調起動競合・kernarg ABI 衝突を **CPU-only・Mathlib 非依存** で機械検証するための Lean 4 証明ライブラリおよび Verified Plan/ABI Checker（`shelf-mcu-cert`）である。
+`formal/gpu_mcu/` では、AQL リング、完了番号の周回、協調起動の容量、連鎖カウンタと引数領域の契約を検証する。使用するのは `lean-toolchain` に固定した Lean 4 v4.36.0 と同梱ライブラリで、Mathlib や GPU は不要。実行ファイル `shelf-mcu-cert` は、入力した線形プランがこのモデルの条件を満たすかを判定する。
 
----
+## 実行手順
 
-## 1. 構成と設計方針
-
-- **ツールチェーン**: `leanprover/lean4:v4.36.0`（`formal/gpu_mcu/lean-toolchain` に固定）
-- **依存関係**: **Mathlib 不使用**（コア Lean 4 の `Init` / `Std` / `Lean.Data.Json` のみ）。クリーンビルドは CPU 単体で数秒〜十数秒で完了する。
-- **衛生・公理規約**:
-  - `sorry` = 0、`admit` = 0、`native_decide` = 0、カスタム `axiom` = 0。
-  - 全公開定理の依存公理は Lean 4 標準 3 公理 `{propext, Classical.choice, Quot.sound}` のみ（`Lean.ofReduceBool` や `_native.*` も禁止）。
-  - `ShelfMcu/AxiomAudit.lean` が `lake build` 内で `Lean.collectAxioms` を自動実行し、違反があればビルド自体を失敗させる。さらに `tools/check_lean_hygiene.py --axioms` が `ShelfMcu/` 配下の全公開定理を自動抽出して `#print axioms` で独立検査する。
-
-### ディレクトリ構成
-
-| パス | 役割 |
-|---|---|
-| `formal/gpu_mcu/lean-toolchain` | Lean バージョン固定（`leanprover/lean4:v4.36.0`） |
-| `formal/gpu_mcu/lakefile.toml` | ライブラリ `ShelfMcu` とネイティブ CLI `shelf-mcu-cert` の定義 |
-| `formal/gpu_mcu/ShelfMcu/Constants.lean` | `include/shelf/runtime/gpu_mcu/` と 1 対 1 対応する ABI・上限定数 |
-| `formal/gpu_mcu/ShelfMcu/AqlRingSafety.lean` | AQL リング状態機械のデッドロック不在・停止後書込み禁止・終了前 Doorbell 0 保証 |
-| `formal/gpu_mcu/ShelfMcu/WraparoundArith.lean` | 32-bit 外部完了番号周回および 64-bit `chain_counter` 半周比較の厳密証明 |
-| `formal/gpu_mcu/ShelfMcu/CuPartitionCoop.lean` | RDNA4 WGP 分割・協調起動上限・R9700 `124 < 128` 競合検出・64-CU WGP ペアマスク |
-| `formal/gpu_mcu/ShelfMcu/PlanAndAbiChecker.lean` | 実行可能検証器 `checkPlan` と健全性定理 `checkPlan_sound` |
-| `formal/gpu_mcu/ShelfMcu/AxiomAudit.lean` | `lake build` 統合型 `collectAxioms` 監査ゲート |
-| `formal/gpu_mcu/Main.lean` | ネイティブ実行ファイル `shelf-mcu-cert` の CLI エントリポイント |
-| `formal/gpu_mcu/fixtures/` | 正例プラン（Qwen4-35B MTP 相当）および A-376 バグ再現負例 JSON |
-| `tools/check_lean_hygiene.py` | 静的禁止構文検査＋全公開定理 `#print axioms` 監査スクリプト |
-| `tests/unit/test_gpu_mcu_lean_verify.py` | 定数ドリフト照合・衛生検査・`shelf-mcu-cert` 統合テスト（CPU-only） |
-
----
-
-## 2. 使い方（CPU-only）
-
-### 2.1 Lean 証明ビルドとネイティブ検証器生成
+以下はすべてリポジトリのルートから実行する。`lake` と `lean` は PATH に追加しておく。
 
 ```bash
-cd formal/gpu_mcu
-lake build
-```
-
-`lake build` は全定理の型検査、`ShelfMcu.AxiomAudit` による全 40 定理の公理監査、およびネイティブ実行ファイル `.lake/build/bin/shelf-mcu-cert` の生成を一括実行する。
-
-### 2.2 衛生・公理監査ゲート
-
-```bash
-# 静的検査のみ（lean/lake 未導入環境でも実行可能）
-python3 tools/check_lean_hygiene.py
-
-# 全公開定理のカーネル公理監査（lake が必要）
+(cd formal/gpu_mcu && lake clean && lake build)
 python3 tools/check_lean_hygiene.py --axioms --verbose
-```
-
-### 2.3 `shelf-mcu-cert` によるプラン JSON 検証
-
-```bash
-# 単一プラン JSON を検証（標準入力の場合は `-`）
-./formal/gpu_mcu/.lake/build/bin/shelf-mcu-cert verify formal/gpu_mcu/fixtures/qwen4_35b_mtp_k2_valid.json
-
-# 複数プランを一括検証
-./formal/gpu_mcu/.lake/build/bin/shelf-mcu-cert verify-batch formal/gpu_mcu/fixtures/qwen4_35b_mtp_*.json
-
-# Lean 側の ABI 定数を JSON 出力
-./formal/gpu_mcu/.lake/build/bin/shelf-mcu-cert constants
-```
-
-終了コード:
-- `0`: プラン検証合格（`checkPlan_sound` により `PlanSafe` が保証される）
-- `1`: 契約違反による拒否（`REJECTED ...` を標準エラー出力）
-- `2`: JSON パースエラーまたは引数不正
-
-### 2.4 テスト実行と CMake / CTest 統合
-
-```bash
-# 静的チェック＋C++↔Lean 定数ドリフト照合のみ（lean/lake 不要）
-python3 tests/unit/test_gpu_mcu_lean_verify.py --static-only
-
-# フル検証（lake build + 公理監査 + フィクスチャ全件）
-python3 tests/unit/test_gpu_mcu_lean_verify.py --require-lake
-# または pytest
+cert=formal/gpu_mcu/.lake/build/bin/shelf-mcu-cert
+"$cert" constants
+"$cert" verify formal/gpu_mcu/fixtures/qwen4_35b_mtp_k2_valid.json
+"$cert" verify-batch formal/gpu_mcu/fixtures/qwen4_35b_mtp_*.json
+"$cert" verify - < formal/gpu_mcu/fixtures/qwen4_35b_mtp_k3_valid.json
 pytest tests/unit/test_gpu_mcu_lean_verify.py
 ```
 
-`cmake/tests.cmake` での登録方針:
-- `test_gpu_mcu_lean_static`（`LABELS "cpu;required"`）: 常に登録。`lean`/`lake` 未導入環境でも Python のみで静的衛生と C++↔Lean 定数一致を検証する。
-- `test_gpu_mcu_lean_verify`（`LABELS "cpu;formal"`）: `find_program(SHELF_LAKE_EXECUTABLE lake ...)` で `lake` が検出された環境でのみオプショナル登録。`lean`/`lake` が無いビルド環境を一切破壊しない。
+`verify` は受理時に標準出力へ `VERIFIED` を出し、終了コード 0 を返す。契約違反は標準エラーへ `REJECTED` を出して 1、引数、読み込み、JSON 構文、スキーマのエラーは 2 を返す。`verify-batch` は指定順に各入力を検査し、最大の終了コードを返す。
 
----
+## 入力するプラン
 
-## 3. 主要定理一覧と A-376 バグクラスとの対応
+[正例](../../formal/gpu_mcu/fixtures/qwen4_35b_mtp_k2_valid.json)は手作りの検証用データである。ファイルと標準入力に共通で、上限は 16 MiB、文字コードは UTF-8。オブジェクトのキーは重複不可で、未知のフィールドも拒否する。整数は符号、小数部、指数のない 20 桁以内の十進表記に限る。
 
-全 40 件の公開定理が `ShelfMcu.AxiomAudit` および `tools/check_lean_hygiene.py --axioms` で常時検証される。
+| 必須フィールド | 条件 |
+|---|---|
+| `ring_cap`, `queue_ahead_depth` | `1 ≤ queue_ahead_depth ≤ ring_cap < 2^32`。JSON には解決済みの深さを指定する。 |
+| `total_wgps`, `mcu_wgps`, `max_coop_per_wgp` | `0 < mcu_wgps < total_wgps`。WGP 当たりの常駐上限は正。総 CU 数、常駐上限、ワーカー容量は各 32 ビットに収める。 |
+| `kernarg_slot_stride` | 正の 16 バイト倍数。最大スロット数を掛けたバイト数が 64 ビットに収まること。連鎖使用時は 416 バイト以上。 |
+| `nodes` | 実行順の配列で 1～16384 件。`end` は末尾の 1 件だけ。 |
 
-| モジュール | 対象バグクラス（A-376） | 主要定理 |
-|---|---|---|
-| `Constants` | C++ ヘッダ定数との不整合 | `mcuChainRecOffset_aligned`, `mcuChainSlotMinStride_eq`, `aqlKernargSlotStride_le_chainRecOffset_implies_input_lt` |
-| `AqlRingSafety` | `queue_ahead_depth > ring_cap` デッドロック（High #6）、停止後パケット書込み、未通知 Doorbell 残存 | `ringStep_preserves_wellFormed`, `ring_no_deadlock_if_depth_le_cap`, `ring_global_progress`, `ring_depth_gt_cap_counterexample`, `ring_unflushed_doorbell_deadlock_counterexample`, `no_normal_write_after_stop`, `no_ahead_write_after_stop`, `stopped_forbids_all_writes_reachable`, `done_requires_zero_pending_doorbell` |
-| `WraparoundArith` | 32-bit 外部完了番号の `<` 周回破綻（Med #7）、64-bit 連鎖カウンタ周回判定 | `epoch32_lt_fails_at_wraparound`, `epoch32_eq_wrap_safe`, `epoch32_ne_for_nonzero_delta`, `mcuChainPending_eq_not_reached`, `chain64_pending_before_target`, `chain64_reached_at_or_after_target`, `chain64_wrap_boundary_concrete`, `mcuChainPendingBV_iff_ge_half` |
-| `CuPartitionCoop` | 1 WGP 隔離下の 128 ブロック協調起動デッドロック（High #1） | `checkCoopLaunch_iff_safe`, `coop_launch_unsafe_of_gt_cap`, `partition_cu_conservation`, `r9700_worker_cap_eq_124`, `r9700_coop_128_violates_safety`, `r9700_coop_124_is_safe`, `r9700_masks_valid` |
-| `PlanAndAbiChecker` | プラン全体・`kernarg [0, 384)` vs `McuChainRec [384, 416)` 衝突・`barrier=0` 連鎖保存・ノード数 `> 16384` | `checkPlan_sound`, `checkPlan_chain_wraparound_sound`, `checkPlan_kernarg_intervals_disjoint`, `checkPlan_rejects_a376_queue_ahead_overflow`, `checkPlan_rejects_a376_kernarg_392_collision`, `checkPlan_rejects_a376_r9700_coop_128`, `checkPlan_rejects_a376_barrier0_without_chain` |
+各ノードには `kind`、真偽値の `barrier`、`chain_capable`、`coop_launch`、自然数の `grid_blocks`、`kernarg_bytes` が必要。任意の文字列 `name` は表示用で、識別子として使わない。同じディスパッチを繰り返してもよい。
 
----
+- `dispatch` と同期処理を伴う `sync_chain` はディスパッチとして扱う。ブロック数は 1～4294967295。協調起動時はワーカー容量以下とする。
+- `wait`、`wait_chain`、`in_wgp`、`end` はブロック数と引数サイズを 0、`barrier` を真、ほかのフラグを偽とする。`wait` は有効なディスパッチを消費し、`in_wgp` でも通常の待機対象を解除する。`wait_chain` には先行する連鎖加算が必要。
+- 単一レーンかつ通常のバリア設定を想定する。`chain_capable` は行数や強制バリアなどを解決した後に実際にカウンタへ加算するディスパッチを示す。`barrier=false` は自ノードが連鎖対象で、先行する連鎖状態が有効な場合だけ許す。先頭、通常の `wait` 直後、非連鎖ディスパッチ直後では許さない。
+- `kernarg_bytes` はメタデータ追加前の引数セグメント長。上限は 384 バイトで、16 バイトに切り上げてさらに 16 バイト加えた領域がスロットに収まること。プラン中に連鎖があれば、非連鎖を含む全ディスパッチでこの領域を 384 バイト以内に収め、`McuChainRec` の区間 `[384, 416)` を空ける。
 
-## 4. TCB（Trusted Computing Base：信頼境界）
+## 証明の範囲
 
-### 機械証明で保証する範囲（Verified）
-- `AqlRingSafety` 状態機械における `queue_ahead_depth <= ring_cap` ＋事前 Doorbell フラッシュ下のデッドロック不在、停止遷移後の通常・先読み双方のパケット書込み禁止、`done` 発行前の未通知 Doorbell ゼロ保証。
-- `WraparoundArith` における 32-bit 等値比較および 64-bit `(done - target) < 2^63`（`mcu_chain_pending`）の周回跨ぎ正当性。
-- `CuPartitionCoop` における協調起動ブロック上限および R9700 (`32 - 1 = 31 WGP × 4 = 124 < 128`) の反例検出。
-- `PlanAndAbiChecker.checkPlan_sound` による、受理プランの 5 大不変条件（キュー深さ、ノード数 `≤ 16384`、`kernarg` vs `McuChainRec` 非衝突、協調起動容量、`barrier=0` 連鎖カウンタ保存＋64-bit 周回安全域）の健全性。
+| モジュール | 公開定理数 | 主な保証 |
+|---|---:|---|
+| `Constants` | 5 | 引数領域の境界とレコードの整列。 |
+| `AqlRingSafety` | 14 | `ringStep_preserves_wellFormed`、`ring_global_progress`、停止観測後の書き込み禁止、終了後の未通知 Doorbell ゼロの保存。 |
+| `WraparoundArith` | 8 | 32 ビットの非零差が 1 周未満なら不一致を検出できる。64 ビットの `mcu_chain_pending` は符号なし差の最上位ビットで、差が半周ちょうどなら未達と判定する。 |
+| `CuPartitionCoop` | 7 | CU 数の保存、R9700 の既定マスクの排他性、申告した常駐上限に対する容量判定。32 WGP のうち 1 WGP を隔離し各 4 ブロックなら上限は 124。 |
+| `PlanAndAbiChecker` | 9 | `checkPlan_sound` は受理から `PlanSafe` を導く。`checkPlan_prefix_counter` は任意の先頭部分について、64 ビットの逐次発行値と基準値に連鎖ブロック総数を足した値の一致を示す。`checkPlan_accepts_chain` は連鎖を含む受理例。 |
 
-### 信頼境界（TCB — 最小化対象）
-1. **Lean 4 カーネル (`v4.36.0`) および標準 3 公理** `{propext, Classical.choice, Quot.sound}`。
-2. **Lean 4 コンパイラおよび `Main.lean` の JSON パーサ**（`Lean.Data.Json` から `PlanSpec` への変換部。`checkPlan` の健全性自体はカーネル証明済み）。
-3. **C++ ランタイム実装と形式モデルの対応（Refinement Gap）**:
-   - 定数（`kMcuChainRecOffset=384`, `sizeof(McuChainRec)=32`, `kMcuMaxNodes=16384` 等）は `tests/unit/test_gpu_mcu_lean_verify.py` が C++ 実ヘッダと Lean 定義／`shelf-mcu-cert constants` 出力を自動照合することでドリフトを防止する。
+リングモデルは `micro_fsm_run_once.h` の通知判定と `micro_fsm_kernarg.h` の空き待ち判定を分ける。実装で深さ 0 は `max(1, ring_cap - 1)` を意味する。空き待ち側はさらに容量で上限を切る。ホスト側の検査を外して深さ 128、容量 64 とすると、未通知 64 件で満杯でも通知されない反例が成立する。進行性は通知をまとめるモードで読み取り位置を更新した時点から次の操作が可能という性質である。読み書き位置は自然数で表し、停止はプロデューサが停止を観測した時点とする。
 
-### 明示的な範囲外（Non-Goals）
-- AMDGPU LLVM コンパイラのコード生成正当性および GPU シリコンの弱メモリモデル（`__ATOMIC_RELEASE`/`ACQUIRE`, `s_dcache_inv` のハードウェア動作）。これらは GPU 実機テスト（`test_gpu_mcu_scalar_cache.hip` 等）で担保する。
-- 浮動小数点・量子化計算の数値パリティおよび KLD 品質評価。
+## 監査と信頼境界
+
+`lake build` では `ShelfMcu/AxiomAudit.lean` が読み込んだ証明モジュールの宣言を列挙し、非公開定理や自動生成された補題も含めて `Lean.collectAxioms` を実行する。許可公理は `propext`、`Classical.choice`、`Quot.sound` のみ。`--axioms` は再ビルド後、`Main` を含む全モジュールで監査を再実行し、ソース上の公開定理 43 件を `#print axioms` で個別に照合する。
+
+Lean のカーネルと許可公理が証明の信頼基盤である。CLI の判定にはコンパイラ、ランタイム、JSON から `PlanSpec` への変換も関わる。入力した機器構成や実効フラグが実機と一致すること、各ブロックがちょうど 1 回完了を通知することは仮定する。C++ 全体との同値性、分岐や複数レーン、完了スロットの識別、実アドレスや HSACO、GPU のメモリ順序、スケジューリングや実行完了時間は検証範囲外である。
+
+通常のテスト構成では `test_gpu_mcu_lean_static`（CPU・必須）が Python で禁止構文と C++ ヘッダの 8 定数を照合する。`lake` と `lean` の両方が CMake 構成時に見つかる場合に限り、`test_gpu_mcu_lean_verify`（CPU・必須・formal）を追加する。単独実行には次のコマンドを使う。
+
+```bash
+python3 tests/unit/test_gpu_mcu_lean_verify.py --static-only
+python3 tests/unit/test_gpu_mcu_lean_verify.py --require-lake
+```

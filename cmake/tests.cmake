@@ -471,12 +471,13 @@ shelf_add_test(NAME test_gpu_mcu_chain_contract SOURCE unit/test_gpu_mcu_chain_c
 add_test(NAME test_gpu_mcu_lean_static
     COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_gpu_mcu_lean_verify.py" --static-only)
 set_tests_properties(test_gpu_mcu_lean_static PROPERTIES LABELS "cpu;required" TIMEOUT 30)
-find_program(SHELF_LAKE_EXECUTABLE lake HINTS "$ENV{HOME}/.elan/bin")
-if(SHELF_LAKE_EXECUTABLE)
+find_program(SHELF_LAKE_EXECUTABLE lake NO_CACHE)
+find_program(SHELF_LEAN_EXECUTABLE lean NO_CACHE)
+if(SHELF_LAKE_EXECUTABLE AND SHELF_LEAN_EXECUTABLE AND EXISTS "${SHELF_LAKE_EXECUTABLE}" AND EXISTS "${SHELF_LEAN_EXECUTABLE}")
     add_test(NAME test_gpu_mcu_lean_verify
         COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_gpu_mcu_lean_verify.py" --require-lake)
     set_tests_properties(test_gpu_mcu_lean_verify PROPERTIES
-        LABELS "cpu;formal"
+        LABELS "cpu;required;formal"
         TIMEOUT 120
         ENVIRONMENT "SHELF_LAKE_EXECUTABLE=${SHELF_LAKE_EXECUTABLE}")
 endif()

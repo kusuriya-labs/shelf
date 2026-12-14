@@ -2,22 +2,6 @@ import ShelfMcu.Constants
 import ShelfMcu.CuPartitionCoop
 import ShelfMcu.WraparoundArith
 
-/-!
-# ShelfMcu.PlanAndAbiChecker
-
-GPU-MCU プランおよび ABI 契約の実行可能検証器 (`checkPlan : PlanSpec → Except CheckError Unit`) と、
-その **健全性定理（Soundness Theorem）** `checkPlan_sound` を機械証明する。
-
-チェッカーが `.ok ()` で受理した任意のプランは、以下 5 つの不変条件を数学的に必ず満たす：
-1. キュー先読み深さ安全 (`1 ≤ queue_ahead_depth ≤ ring_cap`)
-2. ノード数上限 (`1 ≤ nodes.length ≤ kMcuMaxNodes = 16384`) および終端ノード存在
-3. `kernarg [0, kernarg_bytes)` と `McuChainRec [384, 416)` の完全非衝突
-   （`chain_capable` ノードは AQL 16B メタデータ込みで `[0, 384)` 収容かつスロット長 `≥ 416`）
-4. 協調起動（`coop_launch = true`）の WGP 容量内 (`grid_blocks ≤ (total_wgps - mcu_wgps) * max_coop_per_wgp`)
-5. `barrier = 0` 連鎖カウンタ保存（非バリアディスパッチは必ず `chain_capable`・`grid_blocks > 0`、
-   かつ総加算ブロック数 `< 2^63` で 64-bit 周回比較安全）
--/
-
 namespace ShelfMcu.PlanAndAbiChecker
 
 open ShelfMcu.Constants
@@ -63,6 +47,9 @@ inductive CheckError where
   | emptyNodes
   | tooManyNodes (count maxNodes : Nat)
   | missingEndNode
+  | invalidOrder
+  | invalidBounds
+  | invalidNodeShape (index : Nat)
   | invalidPartition (mcuWgps totalWgps maxCoopPerWgp : Nat)
   | slotStrideTooSmallForChainRec (stride minStride : Nat)
   | nodeZeroGridBlocks (index : Nat)
@@ -84,10 +71,13 @@ def CheckError.toMessage : CheckError → String
       "nodes must not be empty"
   | .tooManyNodes n m =>
       s!"node count ({n}) exceeds kMcuMaxNodes ({m})"
+  | .invalidOrder => "require a single final end, a preceding chain for barrier=false and a matching dispatch for waits"
+  | .invalidBounds => "invalid integer range, slot alignment or slot address overflow"
+  | .invalidNodeShape i => s!"node[{i}]: invalid grid range or non-dispatch payload"
   | .missingEndNode =>
       "plan must contain at least one end node"
   | .invalidPartition m t c =>
-      s!"invalid WGP partition: require mcu_wgps ({m}) < total_wgps ({t}) and max_coop_per_wgp ({c}) > 0"
+      s!"invalid WGP partition: require 0 < mcu_wgps ({m}) < total_wgps ({t}) and max_coop_per_wgp ({c}) > 0"
   | .slotStrideTooSmallForChainRec s m =>
       s!"kernarg_slot_stride ({s}) is smaller than kMcuChainRecOffset + sizeof(McuChainRec) ({m})"
   | .nodeZeroGridBlocks i =>
@@ -95,7 +85,7 @@ def CheckError.toMessage : CheckError → String
   | .nodeKernargExceedsChainOffset i b lim =>
       s!"node[{i}]: kernarg_bytes ({b}) exceeds kMcuChainRecOffset ({lim}), colliding with McuChainRec [384, 416)"
   | .nodeKernargMetaOverlapsChainRec i b s lim =>
-      s!"node[{i}]: chained node kernarg_bytes ({b}) + AQL metadata stride ({s}) overlaps kMcuChainRecOffset ({lim})"
+      s!"node[{i}]: chain-enabled plan: kernarg_bytes ({b}) + AQL metadata stride ({s}) overlaps kMcuChainRecOffset ({lim})"
   | .nodeKernargExceedsSlotStride i s slot =>
       s!"node[{i}]: aql_kernarg_slot_stride ({s}) exceeds kernarg_slot_stride ({slot})"
   | .nodeCoopExceedsWorkerCap i req cap =>
@@ -103,7 +93,7 @@ def CheckError.toMessage : CheckError → String
   | .nodeBarrierZeroWithoutChain i =>
       s!"node[{i}]: barrier=false dispatch requires chain_capable=true for chain counter conservation"
   | .nodeChainOnNonDispatch i =>
-      s!"node[{i}]: chain_capable=true is only valid on dispatch nodes"
+      s!"node[{i}]: chain_capable=true is only valid on dispatch or sync_chain nodes"
   | .chainBudgetExceedsHalfModulus tot lim =>
       s!"total chained grid_blocks ({tot}) must be < 2^63 ({lim}) for 64-bit wraparound safety"
 
@@ -126,31 +116,99 @@ def hasChainNode (nodes : List PlanNode) : Bool :=
 def hasEndNodeBool (nodes : List PlanNode) : Bool :=
   nodes.any (fun n => n.kind == .endNode)
 
-/-- 単一ノードに対する安全性述語。 -/
+def PlanNode.isDispatch (n : PlanNode) : Bool :=
+  n.kind == .dispatch || n.kind == .syncChain
+
+def PlanNode.nextChain (n : PlanNode) (prev : Bool) : Bool :=
+  if n.isDispatch then n.chainCapable else if n.kind == .wait then false else prev
+
+def PlanNode.nextActive (n : PlanNode) (active : Bool) : Bool :=
+  if n.isDispatch then true else if n.kind == .wait || n.kind == .inWgp then false else active
+
+def PlanNode.blocks (n : PlanNode) : Nat :=
+  if n.isDispatch && n.chainCapable then n.gridBlocks else 0
+
+def issuedAfter (base : UInt64) : List PlanNode → UInt64
+  | [] => base
+  | n :: ns => issuedAfter (base + UInt64.ofNat n.blocks) ns
+
+inductive OrderSafe : Bool → Bool → Nat → List PlanNode → Prop where
+  | finish {prev active issued n} (h : n.kind = NodeKind.endNode) : OrderSafe prev active issued [n]
+  | step {prev active issued n ns}
+      (hLive : n.kind ≠ NodeKind.endNode)
+      (hPrev : n.barrier = false → prev = true)
+      (hActive : n.kind = NodeKind.wait → active = true)
+      (hWait : n.kind = NodeKind.waitChain → 0 < issued)
+      (hRest : OrderSafe (n.nextChain prev) (n.nextActive active) (issued + n.blocks) ns) :
+      OrderSafe prev active issued (n :: ns)
+
+def checkOrder (prev active : Bool) (issued : Nat) : List PlanNode → Bool
+  | [] => false
+  | n :: ns =>
+    if n.kind == .endNode then ns.isEmpty
+    else if (!n.barrier && !prev) || (n.kind == .wait && !active) || (n.kind == .waitChain && issued == 0) then false
+    else checkOrder (n.nextChain prev) (n.nextActive active) (issued + n.blocks) ns
+
+private theorem checkOrder_sound (prev active : Bool) (issued : Nat) (ns : List PlanNode)
+    (h : checkOrder prev active issued ns = true) : OrderSafe prev active issued ns := by
+  induction ns generalizing prev active issued with
+  | nil => contradiction
+  | cons n ns ih =>
+    rw [checkOrder] at h
+    split at h
+    · rename_i he
+      cases ns
+      · exact .finish (eq_of_beq he)
+      · contradiction
+    · rename_i he
+      split at h
+      · contradiction
+      rename_i hv
+      refine .step (by simpa using he) (fun hb => ?_) (fun ha => ?_) (fun hw => ?_) (ih _ _ _ h)
+      · cases hp : prev
+        · exact False.elim (hv (by simp [hb, hp]))
+        · rfl
+      · cases hp : active
+        · exact False.elim (hv (by simp [ha, hp]))
+        · rfl
+      · cases issued
+        · exact False.elim (hv (by simp [hw]))
+        · omega
+
+def PlanSpec.bounds (s : PlanSpec) : Prop :=
+  s.ringCap < 2^32 ∧ s.totalWgps * kGpuMcuCusPerWgp < 2^32 ∧
+  s.maxCoopPerWgp < 2^32 ∧ s.partition.workerCoopCap < 2^32 ∧
+  0 < s.kernargSlotStride ∧ s.kernargSlotStride % kMcuChainRecAlign = 0 ∧
+  s.kernargSlotStride * kMcuMaxNodes < 2^64
+
+instance (s : PlanSpec) : Decidable s.bounds := by unfold PlanSpec.bounds; infer_instance
+
+def PlanNode.shape (n : PlanNode) : Prop :=
+  n.gridBlocks < 2^32 ∧ (n.isDispatch = false →
+    n.barrier = true ∧ n.coopLaunch = false ∧ n.gridBlocks = 0 ∧ n.kernargBytes = 0)
+
+instance (n : PlanNode) : Decidable n.shape := by unfold PlanNode.shape; infer_instance
+
 structure NodeSafe (spec : PlanSpec) (n : PlanNode) : Prop where
-  /-- ディスパッチノードは正のグリッドブロック数を持つ。 -/
-  dispatchGridPos : n.kind = .dispatch → 0 < n.gridBlocks
-  /-- 明示 kernarg 領域 `[0, kernargBytes)` が `McuChainRec [384, 416)` と非衝突。 -/
+  shape : n.shape
+  dispatchGridPos : n.isDispatch = true → 0 < n.gridBlocks
   kernargDisjointFromChainRec : n.kernargBytes ≤ kMcuChainRecOffset
-  /-- `chain_capable` ノードは AQL 16B メタデータ込みで `[0, 384)` に収まり `McuChainRec` と非衝突。 -/
   chainedMetaDisjointFromChainRec :
-    n.chainCapable = true → aqlKernargSlotStride n.kernargBytes ≤ kMcuChainRecOffset
-  /-- 任意ディスパッチノードの AQL kernarg+メタデータが `kernargSlotStride` に収まる。 -/
+    hasChainNode spec.nodes = true → aqlKernargSlotStride n.kernargBytes ≤ kMcuChainRecOffset
   kernargFitsSlot :
-    n.kind = .dispatch → aqlKernargSlotStride n.kernargBytes ≤ spec.kernargSlotStride
-  /-- 協調起動ノードはワーカー WGP の同時常駐容量内に収まる。 -/
+    n.isDispatch = true → aqlKernargSlotStride n.kernargBytes ≤ spec.kernargSlotStride
   coopWithinWorkerCap :
     n.coopLaunch = true → CoopLaunchSafe spec.partition n.gridBlocks
-  /-- `barrier = 0`（`barrier = false`）のディスパッチは必ず `chain_capable = true` かつ正ブロック数。 -/
   barrierZeroChainConservation :
-    n.kind = .dispatch → n.barrier = false → n.chainCapable = true ∧ 0 < n.gridBlocks
-  /-- `chain_capable` ノードは必ずディスパッチノードかつ正のブロック数を持つ（カウンタ保存）。 -/
+    n.barrier = false → n.chainCapable = true ∧ 0 < n.gridBlocks ∧ n.blocks = n.gridBlocks
   chainCapableValid :
-    n.chainCapable = true → n.kind = .dispatch ∧ 0 < n.gridBlocks
+    n.chainCapable = true → n.isDispatch = true ∧ 0 < n.gridBlocks
 
 /-- プラン全体の安全性述語（`checkPlan_sound` の結論）。 -/
 structure PlanSafe (spec : PlanSpec) : Prop where
-  /-- リング容量が正。 -/
+  bounds : spec.bounds
+  order : OrderSafe false false 0 spec.nodes
+  counter : ∀ base, issuedAfter base spec.nodes = base + UInt64.ofNat (chainExpectedBlocks spec.nodes)
   ringCapPos : 0 < spec.ringCap
   /-- キュー先読み深さ安全 (`1 ≤ queueAheadDepth ≤ ringCap`)。 -/
   queueAheadSafe : 1 ≤ spec.queueAheadDepth ∧ spec.queueAheadDepth ≤ spec.ringCap
@@ -171,21 +229,22 @@ structure PlanSafe (spec : PlanSpec) : Prop where
 /-! ## 実行可能チェッカー `checkPlan` -/
 
 /-- 単一ノードの決定可能チェック。 -/
-def checkNode (spec : PlanSpec) (idx : Nat) (n : PlanNode) : Except CheckError Unit :=
-  if n.kernargBytes > kMcuChainRecOffset then
+def checkNode (spec : PlanSpec) (chain : Bool) (idx : Nat) (n : PlanNode) : Except CheckError Unit :=
+  if ¬ n.shape then .error (.invalidNodeShape idx)
+  else if n.kernargBytes > kMcuChainRecOffset then
     .error (.nodeKernargExceedsChainOffset idx n.kernargBytes kMcuChainRecOffset)
-  else if n.chainCapable && n.kind != .dispatch then
+  else if n.chainCapable && !n.isDispatch then
     .error (.nodeChainOnNonDispatch idx)
   else if n.chainCapable && n.gridBlocks == 0 then
     .error (.nodeZeroGridBlocks idx)
-  else if n.chainCapable && aqlKernargSlotStride n.kernargBytes > kMcuChainRecOffset then
+  else if chain && aqlKernargSlotStride n.kernargBytes > kMcuChainRecOffset then
     .error (.nodeKernargMetaOverlapsChainRec idx n.kernargBytes
               (aqlKernargSlotStride n.kernargBytes) kMcuChainRecOffset)
-  else if n.kind == .dispatch && n.gridBlocks == 0 then
+  else if n.isDispatch && n.gridBlocks == 0 then
     .error (.nodeZeroGridBlocks idx)
-  else if n.kind == .dispatch && aqlKernargSlotStride n.kernargBytes > spec.kernargSlotStride then
+  else if n.isDispatch && aqlKernargSlotStride n.kernargBytes > spec.kernargSlotStride then
     .error (.nodeKernargExceedsSlotStride idx (aqlKernargSlotStride n.kernargBytes) spec.kernargSlotStride)
-  else if n.kind == .dispatch && !n.barrier && !n.chainCapable then
+  else if !n.barrier && !n.chainCapable then
     .error (.nodeBarrierZeroWithoutChain idx)
   else if n.coopLaunch && n.gridBlocks == 0 then
     .error (.nodeZeroGridBlocks idx)
@@ -195,12 +254,12 @@ def checkNode (spec : PlanSpec) (idx : Nat) (n : PlanNode) : Except CheckError U
     .ok ()
 
 /-- ノード列全体を再帰的に検査する。 -/
-def checkNodes (spec : PlanSpec) : Nat → List PlanNode → Except CheckError Unit
+def checkNodes (spec : PlanSpec) (chain : Bool) : Nat → List PlanNode → Except CheckError Unit
   | _, [] => .ok ()
   | idx, n :: rest =>
-      match checkNode spec idx n with
+      match checkNode spec chain idx n with
       | .error e => .error e
-      | .ok () => checkNodes spec (idx + 1) rest
+      | .ok () => checkNodes spec chain (idx + 1) rest
 
 /-- GPU-MCU プランの Verified Plan/ABI Checker 本体。 -/
 def checkPlan (spec : PlanSpec) : Except CheckError Unit :=
@@ -214,20 +273,24 @@ def checkPlan (spec : PlanSpec) : Except CheckError Unit :=
     .error (.tooManyNodes spec.nodes.length kMcuMaxNodes)
   else if !hasEndNodeBool spec.nodes then
     .error .missingEndNode
-  else if !(spec.mcuWgps < spec.totalWgps && 0 < spec.maxCoopPerWgp) then
+  else if !(0 < spec.mcuWgps && spec.mcuWgps < spec.totalWgps && 0 < spec.maxCoopPerWgp) then
     .error (.invalidPartition spec.mcuWgps spec.totalWgps spec.maxCoopPerWgp)
   else if hasChainNode spec.nodes && spec.kernargSlotStride < kMcuChainSlotMinStride then
     .error (.slotStrideTooSmallForChainRec spec.kernargSlotStride kMcuChainSlotMinStride)
   else if chainExpectedBlocks spec.nodes >= kChainHalfModulus then
     .error (.chainBudgetExceedsHalfModulus (chainExpectedBlocks spec.nodes) kChainHalfModulus)
   else
-    checkNodes spec 0 spec.nodes
+    if ¬ spec.bounds then .error .invalidBounds
+    else
+      match checkNodes spec (hasChainNode spec.nodes) 0 spec.nodes with
+      | .error e => .error e
+      | .ok () => if checkOrder false false 0 spec.nodes then .ok () else .error .invalidOrder
 
 /-! ## 健全性定理（Soundness Proof） -/
 
-private theorem checkNode_sound (spec : PlanSpec) (idx : Nat) (n : PlanNode)
+private theorem checkNode_sound (spec : PlanSpec) (chain : Bool) (hcEq : chain = hasChainNode spec.nodes) (idx : Nat) (n : PlanNode)
     (hPart : spec.partition.Valid)
-    (hOk : checkNode spec idx n = .ok ()) :
+    (hOk : checkNode spec chain idx n = .ok ()) :
     NodeSafe spec n := by
   unfold checkNode at hOk
   split at hOk; · contradiction
@@ -239,20 +302,22 @@ private theorem checkNode_sound (spec : PlanSpec) (idx : Nat) (n : PlanNode)
   split at hOk; · contradiction
   split at hOk; · contradiction
   split at hOk; · contradiction
-  rename_i h1 h2 h3 h4 h5 h6 h7 h8 h9
+  split at hOk; · contradiction
+  rename_i hsane h1 h2 h3 h4 h5 h6 h7 h8 h9
   refine
-    { dispatchGridPos := fun hk => ?_
+    { shape := Classical.byContradiction hsane
+      dispatchGridPos := fun hk => ?_
       kernargDisjointFromChainRec := by omega
       chainedMetaDisjointFromChainRec := fun hc => ?_
       kernargFitsSlot := fun hk => ?_
       coopWithinWorkerCap := fun hcp => ?_
-      barrierZeroChainConservation := fun hk hb => ?_
+      barrierZeroChainConservation := fun hb => ?_
       chainCapableValid := fun hc => ?_ }
   · by_cases hg : n.gridBlocks = 0
     · exfalso; apply h5; simp [hk, hg]
     · omega
   · by_cases hm : aqlKernargSlotStride n.kernargBytes > kMcuChainRecOffset
-    · exfalso; apply h4; simp [hc, hm]
+    · exfalso; apply h4; simp [hcEq, hc, hm]
     · omega
   · by_cases hs : aqlKernargSlotStride n.kernargBytes > spec.kernargSlotStride
     · exfalso; apply h6; simp [hk, hs]
@@ -264,25 +329,29 @@ private theorem checkNode_sound (spec : PlanSpec) (idx : Nat) (n : PlanNode)
     · by_cases hc : n.gridBlocks > spec.partition.workerCoopCap
       · exfalso; apply h9; simp [hcp, hc]
       · omega
-  · constructor
-    · cases hc : n.chainCapable
-      · exfalso; apply h7; simp [hk, hb, hc]
+  · have hc : n.chainCapable = true := by
+      cases hp : n.chainCapable
+      · exfalso; apply h7; simp [hb, hp]
       · rfl
-    · by_cases hg : n.gridBlocks = 0
-      · exfalso; apply h5; simp [hk, hg]
-      · omega
-  · constructor
-    · cases hk : n.kind
+    have hd : n.isDispatch = true := by
+      cases hp : n.isDispatch
+      · exfalso; apply h2; simp [hc, hp]
       · rfl
-      all_goals
-        exfalso; apply h2; simp [hc, hk]
+    refine ⟨hc, ?_, by simp [PlanNode.blocks, hd, hc]⟩
+    by_cases hg : n.gridBlocks = 0
+    · exfalso; apply h3; simp [hc, hg]
+    · omega
+  · constructor
+    · cases hk : n.isDispatch
+      · exfalso; apply h2; simp [hc, hk]
+      · rfl
     · by_cases hg : n.gridBlocks = 0
       · exfalso; apply h3; simp [hc, hg]
       · omega
 
-private theorem checkNodes_sound (spec : PlanSpec) (idx : Nat) (nodes : List PlanNode)
+private theorem checkNodes_sound (spec : PlanSpec) (chain : Bool) (hcEq : chain = hasChainNode spec.nodes) (idx : Nat) (nodes : List PlanNode)
     (hPart : spec.partition.Valid)
-    (hOk : checkNodes spec idx nodes = .ok ()) :
+    (hOk : checkNodes spec chain idx nodes = .ok ()) :
     ∀ n ∈ nodes, NodeSafe spec n := by
   induction nodes generalizing idx with
   | nil =>
@@ -290,14 +359,28 @@ private theorem checkNodes_sound (spec : PlanSpec) (idx : Nat) (nodes : List Pla
     cases hMem
   | cons hd tl ih =>
     unfold checkNodes at hOk
-    cases hHd : checkNode spec idx hd with
+    cases hHd : checkNode spec chain idx hd with
     | error e => rw [hHd] at hOk; contradiction
     | ok u =>
       rw [hHd] at hOk
       intro n hMem
       cases hMem with
-      | head => exact checkNode_sound spec idx hd hPart hHd
+      | head => exact checkNode_sound spec chain hcEq idx hd hPart hHd
       | tail _ hIn => exact ih (idx + 1) hOk n hIn
+
+private theorem issuedAfter_eq (spec : PlanSpec) (nodes : List PlanNode)
+    (h : ∀ n ∈ nodes, NodeSafe spec n) (base : UInt64) :
+    issuedAfter base nodes = base + UInt64.ofNat (chainExpectedBlocks nodes) := by
+  induction nodes generalizing base with
+  | nil => simp [issuedAfter, chainExpectedBlocks]
+  | cons n ns ih =>
+    have hn := h n (.head _)
+    have hb : n.blocks = (if n.chainCapable then n.gridBlocks else 0) := by
+      cases hc : n.chainCapable
+      · simp [PlanNode.blocks, hc]
+      · simp [PlanNode.blocks, hc, (hn.chainCapableValid hc).1]
+    rw [issuedAfter, ih (fun m hm => h m (.tail _ hm)), hb, chainExpectedBlocks,
+        UInt64.ofNat_add, UInt64.add_assoc]
 
 /-- 定理 4.1（メイン健全性定理 / Soundness Theorem）:
 Verified Plan/ABI Checker `checkPlan` が `.ok ()` を返した任意のプラン仕様 `spec` は、
@@ -344,16 +427,29 @@ theorem checkPlan_sound (spec : PlanSpec) (hOk : checkPlan spec = .ok ()) :
     · exfalso; apply h7; simp [hAny, hs]
     · omega
   have hBudget : chainExpectedBlocks spec.nodes < kChainHalfModulus := by omega
-  have hAll := checkNodes_sound spec 0 spec.nodes hPart hOk
-  exact
-    { ringCapPos := hRingPos
-      queueAheadSafe := hDepth
-      nodeCountSafe := ⟨hNonEmpty, hMaxNodes⟩
-      hasEnd := hEnd
-      partitionValid := hPart
-      chainSlotStrideSafe := hStride
-      chainBudgetSafe := hBudget
-      allNodesSafe := hAll }
+  split at hOk; · contradiction
+  rename_i hb
+  cases hcheck : checkNodes spec (hasChainNode spec.nodes) 0 spec.nodes with
+  | error e => rw [hcheck] at hOk; contradiction
+  | ok u =>
+    rw [hcheck] at hOk
+    have hAll := checkNodes_sound spec _ rfl 0 spec.nodes hPart hcheck
+    have ho : checkOrder false false 0 spec.nodes = true := by
+      cases he : checkOrder false false 0 spec.nodes
+      · simp [he] at hOk
+      · rfl
+    exact
+      { bounds := Classical.byContradiction hb
+        order := checkOrder_sound _ _ _ _ ho
+        counter := issuedAfter_eq spec _ hAll
+        ringCapPos := hRingPos
+        queueAheadSafe := hDepth
+        nodeCountSafe := ⟨hNonEmpty, hMaxNodes⟩
+        hasEnd := hEnd
+        partitionValid := hPart
+        chainSlotStrideSafe := hStride
+        chainBudgetSafe := hBudget
+        allNodesSafe := hAll }
 
 /-! ## 個別安全性の系（Corollaries）と A-376 反例拒否定理 -/
 
@@ -372,10 +468,10 @@ theorem checkPlan_chain_wraparound_sound (spec : PlanSpec) (hOk : checkPlan spec
   have hBud : chainExpectedBlocks spec.nodes < 2 ^ 63 := hSafe.chainBudgetSafe
   constructor
   · intro step hLt
-    exact (chain64_pending_before_target base step (chainExpectedBlocks spec.nodes) hLt hBud).1
+    exact (chain64_pending_before_target base step (chainExpectedBlocks spec.nodes) hLt (by omega)).1
   · exact (chain64_reached_at_or_after_target base
       (chainExpectedBlocks spec.nodes) (chainExpectedBlocks spec.nodes)
-      (Nat.le_refl _) (by omega) (by omega)).2
+      (Nat.le_refl _) (by omega)).2
 
 /-- 定理 4.3（連鎖ノードの kernarg `[0, kernargBytes)` と `McuChainRec [384, 416)` の区間非衝突） -/
 theorem checkPlan_kernarg_intervals_disjoint (spec : PlanSpec) (hOk : checkPlan spec = .ok ())
@@ -439,5 +535,29 @@ theorem checkPlan_rejects_a376_barrier0_without_chain :
           , { kind := .endNode, barrier := true, chainCapable := false,
               gridBlocks := 0, kernargBytes := 0, coopLaunch := false } ] } = .error e :=
   ⟨.nodeBarrierZeroWithoutChain 0, rfl⟩
+
+theorem checkPlan_prefix_counter (spec : PlanSpec) (hOk : checkPlan spec = .ok ())
+    (before after : List PlanNode) (hSplit : spec.nodes = before ++ after) (base : UInt64) :
+    issuedAfter base before = base + UInt64.ofNat (chainExpectedBlocks before) ∧
+    chainExpectedBlocks before ≤ chainExpectedBlocks spec.nodes := by
+  constructor
+  · apply issuedAfter_eq spec
+    intro n hn
+    apply (checkPlan_sound spec hOk).allNodesSafe
+    rw [hSplit]
+    exact List.mem_append_left _ hn
+  · rw [hSplit]
+    clear hSplit
+    induction before with
+    | nil => exact Nat.zero_le _
+    | cons hd tl ih => exact Nat.add_le_add_left ih _
+
+theorem checkPlan_accepts_chain :
+    checkPlan {
+      ringCap := 64, queueAheadDepth := 64, totalWgps := 32,
+      mcuWgps := 1, maxCoopPerWgp := 4, nodes :=
+        [⟨.dispatch, true, true, 124, 368, true, ""⟩,
+         ⟨.dispatch, false, true, 1, 0, false, ""⟩,
+         ⟨.endNode, true, false, 0, 0, false, ""⟩] } = .ok () := by rfl
 
 end ShelfMcu.PlanAndAbiChecker

@@ -23,9 +23,11 @@ structure RingState where
   donePublished : Bool
   deriving DecidableEq, Repr
 
-/-- `micro_fsm_run_once.h` と同一の有効先読み上限。`queueAheadDepth = 0` の場合は `ringCap` を用いる。 -/
+def flushLimit (ringCap queueAheadDepth : Nat) : Nat :=
+  if queueAheadDepth = 0 then max 1 (ringCap - 1) else queueAheadDepth
+
 def effectiveLimit (ringCap queueAheadDepth : Nat) : Nat :=
-  if queueAheadDepth = 0 then ringCap else queueAheadDepth
+  min ringCap (flushLimit ringCap queueAheadDepth)
 
 /-- 最後に Doorbell 通知が完了しているインデックス（コンシューマが可視な上限）。 -/
 def RingState.doorbellIdx (s : RingState) : Nat :=
@@ -59,16 +61,21 @@ structure RingState.WellFormed (s : RingState) : Prop where
 def RingState.flushDoorbell (s : RingState) : RingState :=
   { s with pendingDoorbell := 0 }
 
-/-- `micro_fsm_run_once.h:870-874, 1158-1162` に対応する空き待ち前 Doorbell フラッシュ規約。
-未通知パケットがあり、先読み上限以上たまっているか、コンシューマが未通知境界へ追いついた場合は
-空き待ち前に必ず `flushDoorbell` を実行する。 -/
+def RingState.needsFlush (s : RingState) : Bool :=
+  let limit := flushLimit s.ringCap s.queueAheadDepth
+  decide (s.pendingDoorbell > 0 ∧ s.inFlight ≥ limit ∧
+      (s.pendingDoorbell ≥ limit ∨ s.readIdx ≥ s.doorbellIdx))
+
 def RingState.preWaitFlush (s : RingState) : RingState :=
-  if s.pendingDoorbell > 0 ∧
-      (s.pendingDoorbell ≥ effectiveLimit s.ringCap s.queueAheadDepth ∨
-       s.readIdx ≥ s.doorbellIdx) then
+  if s.needsFlush then
     s.flushDoorbell
   else
     s
+
+theorem queue_space_implies_physical_space (s : RingState)
+    (hSpace : s.hasQueueSpace) : s.hasPhysicalSpace := by
+  unfold RingState.hasQueueSpace effectiveLimit at hSpace
+  exact Nat.lt_of_lt_of_le hSpace (Nat.min_le_left _ _)
 
 /-- GPU-MCU AQL リングの小ステップアクション。 -/
 inductive RingAction where
@@ -91,15 +98,13 @@ inductive RingStep : RingState → RingAction → RingState → Prop where
   | publishNormal {s : RingState}
       (hNotStopped : s.stopped = false)
       (hNotDone : s.donePublished = false)
-      (hSpace : s.hasQueueSpace)
-      (hPhys : s.hasPhysicalSpace) :
+      (hSpace : s.hasQueueSpace) :
       RingStep s .publishNormal
         { s with writeIdx := s.writeIdx + 1, pendingDoorbell := s.pendingDoorbell + 1 }
   | publishAhead {s : RingState}
       (hNotStopped : s.stopped = false)
       (hNotDone : s.donePublished = false)
-      (hSpace : s.hasQueueSpace)
-      (hPhys : s.hasPhysicalSpace) :
+      (hSpace : s.hasQueueSpace) :
       RingStep s .publishAhead
         { s with writeIdx := s.writeIdx + 1, pendingDoorbell := s.pendingDoorbell + 1 }
   | flushDoorbell {s : RingState} :
@@ -141,7 +146,8 @@ theorem init_wellFormed (cap depth : Nat) (hCap : 0 < cap) :
 theorem ringStep_preserves_wellFormed {s s' : RingState} {a : RingAction}
     (hwf : s.WellFormed) (hstep : RingStep s a s') : s'.WellFormed := by
   cases hstep with
-  | publishNormal hNotStopped hNotDone hSpace hPhys =>
+  | publishNormal hNotStopped hNotDone hSpace =>
+    have hPhys := queue_space_implies_physical_space _ hSpace
     unfold RingState.hasPhysicalSpace RingState.inFlight at hPhys
     refine ⟨hwf.capPos, ?_, ?_, ?_, ?_⟩
     · dsimp only; have := hwf.readLeWrite; omega
@@ -149,7 +155,8 @@ theorem ringStep_preserves_wellFormed {s s' : RingState} {a : RingAction}
     · dsimp only [RingState.inFlight]; have := hwf.pendingBounded; have := hwf.readLeWrite
       unfold RingState.inFlight at *; omega
     · dsimp only; intro hDone; simp [hNotDone] at hDone
-  | publishAhead hNotStopped hNotDone hSpace hPhys =>
+  | publishAhead hNotStopped hNotDone hSpace =>
+    have hPhys := queue_space_implies_physical_space _ hSpace
     unfold RingState.hasPhysicalSpace RingState.inFlight at hPhys
     refine ⟨hwf.capPos, ?_, ?_, ?_, ?_⟩
     · dsimp only; have := hwf.readLeWrite; omega
@@ -180,112 +187,60 @@ theorem ringReach_preserves_wellFormed {s s' : RingState}
   | refl _ => exact hwf
   | step hStep _ ih => exact ih (ringStep_preserves_wellFormed hwf hStep)
 
-/-- 定理 1.1（進行性 / デッドロック不在）:
-`1 ≤ queueAheadDepth ≤ ringCap` かつ事前通知フラッシュ規約 (`preWaitFlush`) の下では、
-プロデューサが空き待ち (`¬ hasQueueSpace`) に入るとき、
-必ずコンシューマが進行可能 (`consumerCanProgress`) でありデッドロックしない（かつ空きがあれば物理容量内）。 -/
 theorem ring_no_deadlock_if_depth_le_cap (s : RingState)
-    (hwf : s.WellFormed)
-    (hDepthPos : 1 ≤ s.queueAheadDepth)
-    (hDepthLeCap : s.queueAheadDepth ≤ s.ringCap)
+    (hwf : s.WellFormed) (hDepth : s.queueAheadDepth ≤ s.ringCap)
     (hWait : ¬ s.hasQueueSpace) :
-    s.preWaitFlush.consumerCanProgress ∧ s.queueAheadDepth ≤ s.ringCap := by
-  refine ⟨?_, hDepthLeCap⟩
-  unfold RingState.preWaitFlush RingState.consumerCanProgress RingState.doorbellIdx RingState.flushDoorbell
-  unfold RingState.hasQueueSpace RingState.inFlight effectiveLimit at hWait
-  have hDepthNe : s.queueAheadDepth ≠ 0 := by omega
-  simp only [hDepthNe, ↓reduceIte] at hWait ⊢
-  have hInFlightGe : s.queueAheadDepth ≤ s.writeIdx - s.readIdx := by omega
-  have hReadLe := hwf.readLeWrite
-  have hPending := hwf.pendingBounded
-  unfold RingState.inFlight at hPending
+    s.preWaitFlush.consumerCanProgress := by
+  have hCap := hwf.capPos
+  have hLimit : 0 < flushLimit s.ringCap s.queueAheadDepth ∧
+      flushLimit s.ringCap s.queueAheadDepth ≤ s.ringCap := by
+    unfold flushLimit
+    split <;> omega
+  unfold RingState.hasQueueSpace effectiveLimit RingState.inFlight at hWait
+  unfold RingState.preWaitFlush RingState.consumerCanProgress RingState.doorbellIdx
   split
-  · -- preWaitFlush executed: pendingDoorbell becomes 0
-    simp only [Nat.sub_zero]
+  · simp only [RingState.flushDoorbell, Nat.sub_zero]
     omega
-  · -- preWaitFlush not needed: either pendingDoorbell = 0 or readIdx < writeIdx - pendingDoorbell
-    rename_i hNotFlush
-    by_cases hp : s.pendingDoorbell = 0
-    · simp only [hp, Nat.sub_zero]; omega
-    · have hpPos : s.pendingDoorbell > 0 := by omega
-      by_cases hlt : s.readIdx < s.writeIdx - s.pendingDoorbell
-      · exact hlt
-      · exfalso
-        exact hNotFlush ⟨hpPos, Or.inr (by omega)⟩
+  · rename_i hn
+    apply Classical.byContradiction
+    intro h
+    apply hn
+    unfold RingState.needsFlush
+    apply decide_eq_true
+    unfold RingState.inFlight RingState.doorbellIdx
+    omega
 
-/-- 定理 1.1b（空き容量があれば物理リング上書きも起きない）:
-`1 ≤ queueAheadDepth ≤ ringCap` なら `hasQueueSpace` は常に `hasPhysicalSpace` を含意する。 -/
-theorem queue_space_implies_physical_space (s : RingState)
-    (hDepthPos : 1 ≤ s.queueAheadDepth)
-    (hDepthLeCap : s.queueAheadDepth ≤ s.ringCap)
-    (hSpace : s.hasQueueSpace) :
-    s.hasPhysicalSpace := by
-  unfold RingState.hasQueueSpace effectiveLimit at hSpace
-  unfold RingState.hasPhysicalSpace
-  have hDepthNe : s.queueAheadDepth ≠ 0 := by omega
-  simp only [hDepthNe, ↓reduceIte] at hSpace
-  omega
-
-/-- 定理 1.1c（進行性ステップの存在）:
-`1 ≤ queueAheadDepth ≤ ringCap` かつ未停止・未完了の健全状態では、
-「直ちに投入可能」または「事前フラッシュ後にコンシューマが 1 パケット消費可能」のいずれかが必ず成立する。 -/
 theorem ring_global_progress (s : RingState)
-    (hwf : s.WellFormed)
-    (hDepthPos : 1 ≤ s.queueAheadDepth)
-    (hDepthLeCap : s.queueAheadDepth ≤ s.ringCap)
-    (hNotStopped : s.stopped = false)
-    (hNotDone : s.donePublished = false) :
-    (∃ s', RingStep s .publishNormal s') ∨
-    (∃ s', RingStep s.preWaitFlush .consumerConsume s') := by
+    (hwf : s.WellFormed) (hDepth : s.queueAheadDepth ≤ s.ringCap)
+    (hNotStopped : s.stopped = false) (hNotDone : s.donePublished = false) :
+    (∃ s', RingStep s .publishNormal s' ∧ RingStep s .publishAhead s') ∨
+    (RingReach s s.preWaitFlush ∧ ∃ s', RingStep s.preWaitFlush .consumerConsume s') := by
   by_cases hSpace : s.hasQueueSpace
-  · left
-    have hPhys := queue_space_implies_physical_space s hDepthPos hDepthLeCap hSpace
-    exact ⟨_, RingStep.publishNormal hNotStopped hNotDone hSpace hPhys⟩
-  · right
-    have hProg := (ring_no_deadlock_if_depth_le_cap s hwf hDepthPos hDepthLeCap hSpace).1
-    exact ⟨_, RingStep.consumerConsume hProg⟩
+  · exact .inl ⟨_, .publishNormal hNotStopped hNotDone hSpace, .publishAhead hNotStopped hNotDone hSpace⟩
+  · refine .inr ⟨?_, _, .consumerConsume (ring_no_deadlock_if_depth_le_cap s hwf hDepth hSpace)⟩
+    unfold RingState.preWaitFlush
+    split
+    · exact .step .flushDoorbell (.refl _)
+    · exact .refl _
 
-/-- 定理 1.2（A-376 High #6 の反例再現）:
-`queue_ahead_depth > ring_cap`（例: `ringCap = 64, queueAheadDepth = 128`）を許すと、
-物理リングが満杯（`writeIdx - readIdx = 64 = ringCap`）であるにもかかわらず `hasQueueSpace` が真と誤判定され、
-未消費スロット上書きまたはハードウェア空き待ちとの食い違いが発生する。 -/
 theorem ring_depth_gt_cap_counterexample :
-    ∃ s : RingState,
-      s.WellFormed ∧
-      s.ringCap < s.queueAheadDepth ∧
-      s.hasQueueSpace ∧
-      ¬ s.hasPhysicalSpace := by
-  refine ⟨{ ringCap := 64
-            writeIdx := 64
-            readIdx := 0
-            pendingDoorbell := 0
-            queueAheadDepth := 128
-            stopped := false
-            donePublished := false }, ?_, ?_, ?_, ?_⟩
-  · exact ⟨by decide, by decide, by simp [RingState.inFlight], by simp [RingState.inFlight], by simp⟩
-  · decide
-  · simp [RingState.hasQueueSpace, RingState.inFlight, effectiveLimit]
-  · simp [RingState.hasPhysicalSpace, RingState.inFlight]
+    ∃ s : RingState, s.WellFormed ∧ s.ringCap < s.queueAheadDepth ∧
+      ¬ s.hasQueueSpace ∧ ¬ s.preWaitFlush.consumerCanProgress := by
+  refine ⟨⟨64, 64, 0, 64, 128, false, false⟩, ?_, by decide, ?_, ?_⟩
+  · constructor <;> decide
+  · unfold RingState.hasQueueSpace
+    decide
+  · unfold RingState.consumerCanProgress
+    decide
 
-/-- 定理 1.2b（事前 Doorbell フラッシュ省略時のデッドロック反例）:
-`pendingDoorbell = ringCap = 64` のまま空き待ちへ入ると、プロデューサは待ち続け
-コンシューマも `readIdx = doorbellIdx = 0` で進行不能となり完全にデッドロックする。 -/
 theorem ring_unflushed_doorbell_deadlock_counterexample :
-    ∃ s : RingState,
-      s.WellFormed ∧
-      s.queueAheadDepth = s.ringCap ∧
-      ¬ s.hasQueueSpace ∧
-      ¬ s.consumerCanProgress := by
-  refine ⟨{ ringCap := 64
-            writeIdx := 64
-            readIdx := 0
-            pendingDoorbell := 64
-            queueAheadDepth := 64
-            stopped := false
-            donePublished := false }, ?_, rfl, ?_, ?_⟩
-  · exact ⟨by decide, by decide, by simp [RingState.inFlight], by simp [RingState.inFlight], by simp⟩
-  · simp [RingState.hasQueueSpace, RingState.inFlight, effectiveLimit]
-  · simp [RingState.consumerCanProgress, RingState.doorbellIdx]
+    ∃ s : RingState, s.WellFormed ∧ s.queueAheadDepth = s.ringCap ∧
+      ¬ s.hasQueueSpace ∧ ¬ s.consumerCanProgress ∧ s.preWaitFlush.consumerCanProgress := by
+  refine ⟨⟨64, 64, 0, 64, 64, false, false⟩, ?_, rfl, ?_, ?_, ?_⟩
+  · constructor <;> decide
+  · unfold RingState.hasQueueSpace
+    decide
+  all_goals unfold RingState.consumerCanProgress; decide
 
 /-- 定理 1.3a（停止遷移後の通常投入禁止）:
 `stopped = true` の状態から通常パケット書込み (`publishNormal`) は絶対に発火しない。 -/
@@ -293,7 +248,7 @@ theorem no_normal_write_after_stop {s s' : RingState}
     (hStopped : s.stopped = true) : ¬ RingStep s .publishNormal s' := by
   intro h
   cases h with
-  | publishNormal hNotStopped _ _ _ =>
+  | publishNormal hNotStopped _ _ =>
     rw [hStopped] at hNotStopped
     cases hNotStopped
 
@@ -303,7 +258,7 @@ theorem no_ahead_write_after_stop {s s' : RingState}
     (hStopped : s.stopped = true) : ¬ RingStep s .publishAhead s' := by
   intro h
   cases h with
-  | publishAhead hNotStopped _ _ _ =>
+  | publishAhead hNotStopped _ _ =>
     rw [hStopped] at hNotStopped
     cases hNotStopped
 
@@ -315,9 +270,9 @@ theorem stopped_forbids_all_writes_reachable {s s' : RingState}
   | refl _ => exact ⟨hStopped, rfl⟩
   | step hStep _ ih =>
     cases hStep with
-    | publishNormal hNotStopped _ _ _ =>
+    | publishNormal hNotStopped _ _ =>
       rw [hStopped] at hNotStopped; cases hNotStopped
-    | publishAhead hNotStopped _ _ _ =>
+    | publishAhead hNotStopped _ _ =>
       rw [hStopped] at hNotStopped; cases hNotStopped
     | flushDoorbell =>
       exact ih hStopped
@@ -337,10 +292,20 @@ theorem done_requires_zero_pending_doorbell {s s' : RingState}
   | publishDone hNoPending =>
     exact ⟨hNoPending, hNoPending, rfl⟩
 
-/-- 定理 1.4b（`donePublished = true` 以降の任意到達状態でも未通知 Doorbell は 0）。 -/
-theorem done_state_has_zero_pending_doorbell {s : RingState}
-    (hwf : s.WellFormed) (hDone : s.donePublished = true) :
-    s.pendingDoorbell = 0 :=
-  hwf.doneZeroPending hDone
+theorem done_state_has_zero_pending_doorbell {s t : RingState}
+    (hwf : s.WellFormed) (hDone : s.donePublished = true) (hr : RingReach s t) :
+    t.donePublished = true ∧ t.pendingDoorbell = 0 ∧ t.writeIdx = s.writeIdx := by
+  induction hr with
+  | refl _ => exact ⟨hDone, hwf.doneZeroPending hDone, rfl⟩
+  | step hStep _ ih =>
+    have hw := ringStep_preserves_wellFormed hwf hStep
+    cases hStep with
+    | publishNormal _ h _ | publishAhead _ h _ => simp [hDone] at h
+    | publishDone _ => exact ih hw rfl
+    | _ => exact ih hw hDone
+
+theorem flush_then_publish_done (s : RingState) :
+    RingReach s { s.flushDoorbell with donePublished := true } :=
+  .step .flushDoorbell (.step (.publishDone rfl) (.refl _))
 
 end ShelfMcu.AqlRingSafety

@@ -9,7 +9,7 @@
     {
       "name": "max_legal_chained_kernarg_368",
       "kind": "dispatch",
-      "barrier": false,
+      "barrier": true,
       "chain_capable": true,
       "grid_blocks": 62,
       "kernarg_bytes": 368,
@@ -25,8 +25,8 @@
       "coop_launch": true
     },
     {
-      "name": "sync_chain_barrier",
-      "kind": "sync_chain",
+      "name": "wait_chain_barrier",
+      "kind": "wait_chain",
       "barrier": true,
       "chain_capable": false,
       "grid_blocks": 0,

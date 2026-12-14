@@ -139,15 +139,13 @@ theorem mcuChainPending_eq_not_reached (completed target : UInt64) :
     simp [hltFalse, hEq1]
 
 /-- 定理 2.4（64-bit `chain_counter` の周回跨ぎ到達判定の正当性 — 未到達側）:
-基準 `base : UInt64` から総加算数 `total < 2^63` を設定した目標 `target = base + total` に対し、
+目標 `target = base + total` までの残りが半周未満のとき、
 進捗 `step < total` の間は `UINT64_MAX → 0` の周回を跨いでも必ず `mcuChainPendingU64 (base + step) target = true`
 （すなわち未到達: `mcuChainReachedU64 = false`）となる。 -/
 theorem chain64_pending_before_target (base : UInt64) (step total : Nat)
-    (hStepLt : step < total) (hTotalLt : total < 2 ^ 63) :
+    (hStepLt : step < total) (hGap : total - step < 2 ^ 63) :
     mcuChainPendingU64 (base + UInt64.ofNat step) (base + UInt64.ofNat total) = true ∧
     mcuChainReachedU64 (base + UInt64.ofNat step) (base + UInt64.ofNat total) = false := by
-  have hStepU64 : step < 2 ^ 64 := by omega
-  have hTotalU64 : total < 2 ^ 64 := by omega
   have hDiff : ((base + UInt64.ofNat step) - (base + UInt64.ofNat total)).toNat =
       2 ^ 64 - (total - step) := by
     rw [u64_sub_toNat, UInt64.toNat_add, UInt64.toNat_add,
@@ -170,11 +168,9 @@ theorem chain64_pending_before_target (base : UInt64) (step total : Nat)
 `UINT64_MAX → 0` の周回を跨いでも必ず `mcuChainReachedU64 done target = true`
 かつ `mcuChainPendingU64 done target = false`（到達済み）と正しく判定される。 -/
 theorem chain64_reached_at_or_after_target (base : UInt64) (step total : Nat)
-    (hGe : total ≤ step) (hExcessLt : step - total < 2 ^ 63)
-    (hStepLt : step < 2 ^ 64) :
+    (hGe : total ≤ step) (hExcessLt : step - total < 2 ^ 63) :
     mcuChainReachedU64 (base + UInt64.ofNat step) (base + UInt64.ofNat total) = true ∧
     mcuChainPendingU64 (base + UInt64.ofNat step) (base + UInt64.ofNat total) = false := by
-  have hTotalU64 : total < 2 ^ 64 := by omega
   have hDiff : ((base + UInt64.ofNat step) - (base + UInt64.ofNat total)).toNat =
       step - total := by
     rw [u64_sub_toNat, UInt64.toNat_add, UInt64.toNat_add,
@@ -196,7 +192,10 @@ theorem chain64_wrap_boundary_concrete :
     mcuChainPendingU64 0xFFFFFFFFFFFFFFFF 0 = true ∧
     mcuChainPendingU64 0 0xFFFFFFFFFFFFFFFF = false ∧
     mcuChainPendingU64 42 42 = false ∧
-    mcuChainReachedU64 0 0xFFFFFFFFFFFFFFFF = true := by
+    mcuChainReachedU64 0 0xFFFFFFFFFFFFFFFF = true ∧
+    mcuChainPendingU64 0x7FFFFFFFFFFFFFFF 0 = false ∧
+    mcuChainPendingU64 0x8000000000000000 0 = true ∧
+    mcuChainPendingU64 0 0x8000000000000000 = true := by
   decide
 
 /-- 定理 2.7（`BitVec 64` における `mcuChainPendingBV` と `UInt64` 実装の一致）。 -/

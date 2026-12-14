@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -51,12 +52,18 @@ def find_lake() -> str | None:
     return None
 
 
+def _cpp_source(path: Path) -> str:
+    text = path.read_text(encoding="utf-8").replace("\\\n", "")
+    return re.sub(r'R"([^\s()\\]{0,16})\(.*?\)\1"|"(?:\\.|[^"\\])*"|\x27(?:\\.|[^\x27\\])*\x27|//[^\n]*|/\*.*?\*/',
+                  " ", text, flags=re.S)
+
+
 def _extract_int(path: Path, pattern: str) -> int:
-    text = path.read_text(encoding="utf-8")
-    m = re.search(pattern, text)
-    if not m:
-        raise AssertionError(f"Pattern {pattern!r} not found in {path}")
-    return int(m.group(1), 0)
+    text = _cpp_source(path)
+    matches = re.findall(r"^\s*(?:inline\s+)?" + pattern + r"\s*$", text, re.M)
+    if len(matches) != 1:
+        raise AssertionError(f"Expected one {pattern!r} in {path}, found {len(matches)}")
+    return int(matches[0], 0)
 
 
 def parse_cpp_mcu_constants() -> dict[str, int]:
@@ -96,9 +103,12 @@ def parse_cpp_mcu_constants() -> dict[str, int]:
 
 def parse_lean_constants() -> dict[str, int]:
     """Extract constant definitions from `formal/gpu_mcu/ShelfMcu/Constants.lean`."""
-    text = CONSTANTS_LEAN.read_text(encoding="utf-8")
+    strip = runpy.run_path(str(HYGIENE_SCRIPT))["strip_lean_comments"]
+    text = strip(CONSTANTS_LEAN.read_text(encoding="utf-8"))
     out: dict[str, int] = {}
     for m in re.finditer(r"^\s*def\s+([A-Za-z0-9_]+)\s*:\s*Nat\s*:=\s*(0x[0-9a-fA-F]+|\d+)\s*$", text, re.M):
+        if m.group(1) in out:
+            raise AssertionError(f"Duplicate Lean constant: {m.group(1)}")
         out[m.group(1)] = int(m.group(2), 0)
     return out
 
@@ -106,7 +116,23 @@ def parse_lean_constants() -> dict[str, int]:
 class TestGpuMcuLeanStatic(unittest.TestCase):
     """Static checks that run on any CPU host even without `lean`/`lake`."""
 
+    def test_header_extraction_requires_unique_definition(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            header = Path(tmp) / "sample.h"
+            literal = "constexpr uint32_t kValue = 9u;"
+            noise = f'// {literal}\n/*\n{literal}\n*/\nR"tag(\n{literal}\n)tag"\n'
+            pattern = r"constexpr\s+uint32_t\s+kValue\s*=\s*(\d+)u?;"
+            header.write_text(noise + "constexpr uint32_t kValue = 4u;\n")
+            self.assertEqual(_extract_int(header, pattern), 4)
+            for text in (noise, literal + "\n" + literal):
+                header.write_text(text)
+                with self.assertRaises(AssertionError):
+                    _extract_int(header, pattern)
+
     def test_cpp_and_lean_constants_match(self) -> None:
+        header = REPO_ROOT / "include/shelf/runtime/gpu_mcu/execution/micro_fsm.h"
+        self.assertEqual(re.findall(r"^\s*constexpr\s+uint32_t\s+kMcuMaxKernargSlots\s*=\s*(\w+);\s*$",
+                                    _cpp_source(header), re.M), ["kMcuMaxNodes"])
         cpp_consts = parse_cpp_mcu_constants()
         lean_consts = parse_lean_constants()
         for name, cpp_val in cpp_consts.items():
@@ -131,6 +157,14 @@ class TestGpuMcuLeanStatic(unittest.TestCase):
             "sorry": "theorem bad : True := by sorry\n",
             "admit": "theorem bad : True := by admit\n",
             "native_decide": "theorem bad : 1 = 1 := by native_decide\n",
+            "bv_decide": "theorem bad : True := by bv_decide\n",
+            "sorryAx": "theorem bad : False := sorryAx False true\n",
+            "native": "#check Foo._native.decide.ax_1\n",
+            "reduce": "#check Lean.ofReduceBool\n",
+            "trust": "#check Lean.trustCompiler\n",
+            "joined": "private/- inner -/axiom bad : False\n",
+            "quoted_char": """def c := '"'\ntheorem bad : True := by sorry\n""",
+            "interpolation": 'def x := s!"{(by sorry : Nat)}"\n',
             "custom_axiom": "axiom bogus_ax : False\n",
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -236,6 +270,104 @@ class TestGpuMcuLeanCert(unittest.TestCase):
             self.assertIn("REJECTED", res.stderr)
             self.assertIn(expected_err, res.stderr)
 
+    def test_invalid_json_and_schema(self) -> None:
+        raw = (FIXTURES_DIR / "qwen4_35b_mtp_k3_valid.json").read_text()
+        plan = json.loads(raw)
+        inputs = [
+            raw + "{}", raw[:-2], "null", "[]", "[" * 10000, raw + "\0",
+            raw.replace('"ring_cap"', '"ring_cap": 1, "ring_cap"'),
+            raw.replace('"kind"', '"k\\u0069nd": "wait", "kind"', 1),
+            raw.replace('"name":', '"extra": 0, "name":', 1),
+            json.dumps({**plan, "variant_count": 1}),
+            json.dumps({**plan, "nodes": [None]}),
+            raw.replace('"barrier": true', '"barrier": 1', 1),
+            raw.replace('"dispatch"', '"unsupported"'),
+            raw.replace('"grid_blocks": 0', '"grid_blocks": -0'),
+        ]
+        inputs += [raw.replace('"ring_cap": 64', f'"ring_cap": {v}') for v in
+                   ["-1", "064", "64e0", "64.0", "1e999999999", "9" * 10000, '"64"', "true", "null"]]
+        inputs += [json.dumps({k: v for k, v in plan.items() if k != key}) for key in plan]
+        first = plan["nodes"][0]
+        inputs += [json.dumps({**plan, "nodes": [
+            {k: v for k, v in first.items() if k != key}, *plan["nodes"][1:]]})
+            for key in first if key != "name"]
+        for idx, data in enumerate(inputs):
+            with self.subTest(case=idx):
+                res = self._run_cert(["verify", "-"], data)
+                self.assertEqual(res.returncode, 2, res)
+                self.assertNotIn("VERIFIED", res.stdout)
+        invalid = raw.encode().replace(b"max_legal", b"\xff")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.json"
+            path.write_bytes(invalid)
+            for arg in ("-", str(path)):
+                res = subprocess.run([str(CERT_BIN), "verify", arg], input=invalid, capture_output=True)
+                self.assertEqual(res.returncode, 2, res)
+                self.assertIn(b"invalid UTF-8", res.stderr)
+            bad = str(FIXTURES_DIR / "bad_coop_blocks_128.json")
+            for args in ((bad, str(path)), (str(path), bad)):
+                self.assertEqual(self._run_cert(["verify-batch", *args]).returncode, 2)
+
+    def test_bounds_order_and_chain_conservation(self) -> None:
+        plan = json.loads((FIXTURES_DIR / "qwen4_35b_mtp_k3_valid.json").read_text())
+        first, second, wait, end = plan["nodes"]
+        follow = {**second, "barrier": False}
+        plain = {**first, "chain_capable": False}
+        invalid = [
+            {"nodes": []}, {"nodes": [end, end]}, {"nodes": [end, first]},
+            {"nodes": [{**wait, "kind": "wait"}, end]},
+            {"nodes": [first, {**wait, "kind": "wait"}, {**wait, "kind": "wait"}, end]},
+            {"nodes": [wait, end]}, {"nodes": [follow, end]},
+            {"nodes": [first, plain, follow, end]},
+            {"nodes": [first, {**wait, "kind": "wait"}, follow, end]},
+            {"nodes": [first, {**plain, "kernarg_bytes": 369}, end]},
+            {"nodes": [first, {**wait, "kind": "sync_chain"}, end]},
+            {"nodes": [{**first, "grid_blocks": 0}, end]},
+            {"nodes": [{**first, "grid_blocks": 2**32}, end]},
+            {"nodes": [{**first, "grid_blocks": 2**63}, end]},
+            {"nodes": [{**first, "kernarg_bytes": 369}, end]},
+            {"nodes": [{**second, "grid_blocks": 125}, end]},
+            {"nodes": [{**end, "chain_capable": True}]},
+            {"nodes": [{**end, "barrier": False}]},
+            {"nodes": [{**end, "coop_launch": True, "grid_blocks": 1}]},
+            {"nodes": [{**end, "kernarg_bytes": 1}]},
+            {"ring_cap": 0}, {"ring_cap": 2**32}, {"queue_ahead_depth": 0},
+            {"queue_ahead_depth": 65}, {"mcu_wgps": 0}, {"mcu_wgps": 32},
+            {"total_wgps": 2**31}, {"max_coop_per_wgp": 0},
+            {"max_coop_per_wgp": 2**32 - 1}, {"kernarg_slot_stride": 417},
+            {"kernarg_slot_stride": 2**50}, {"kernarg_slot_stride": 0},
+        ]
+        for idx, fields in enumerate(invalid):
+            with self.subTest(case=idx):
+                res = self._run_cert(["verify", "-"], json.dumps({**plan, **fields}))
+                self.assertEqual(res.returncode, 1, res)
+                self.assertNotIn("VERIFIED", res.stdout)
+        for nodes, blocks in [
+            ([first, follow, wait, end], 186),
+            ([first, {**wait, "kind": "wait"}, end], 62),
+            ([{**first, "kind": "sync_chain"}, follow, end], 186),
+            ([{**plain, "kernarg_bytes": 384}, end], 0),
+            ([{**first, "grid_blocks": 2**32 - 1}, end], 2**32 - 1),
+        ]:
+            res = self._run_cert(["verify", "-"], json.dumps({**plan, "nodes": nodes}))
+            self.assertEqual(res.returncode, 0, res)
+            self.assertIn(f"chain_blocks={blocks}\n", res.stdout)
+
+    def test_module_audit_rejects_unlisted_theorem(self) -> None:
+        for decl, expected in [
+            ("theorem probe₁ : False := by sorry", "forbidden axiom sorryAx in Outside.probe₁"),
+            ("def incomplete : Nat := by sorry", "forbidden axiom sorryAx in Outside.incomplete"),
+            ("axiom rogue : False", "custom axiom: Outside.rogue"),
+            ("theorem probe₂ : 1 = 1 := by native_decide", "forbidden axiom"),
+        ]:
+            with self.subTest(declaration=decl):
+                src = f"import ShelfMcu.AxiomAudit\nnamespace Outside\n{decl}\nend Outside\n"
+                res = subprocess.run([self.lake_exe, "env", "lean", "--stdin"],
+                                     input=src + "run_cmd ShelfMcu.AxiomAudit.auditAll\n",
+                                     cwd=FORMAL_DIR, text=True, capture_output=True)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(expected, res.stdout + res.stderr)
+
     def test_node_count_limit_boundary_16384_vs_16385(self) -> None:
         base_node = {
             "kind": "dispatch",
@@ -263,7 +395,7 @@ class TestGpuMcuLeanCert(unittest.TestCase):
         }
 
         # Exact upper bound: 16384 nodes -> VERIFIED
-        plan_ok = {**base_plan, "nodes": [base_node] * 16383 + [end_node]}
+        plan_ok = {**base_plan, "nodes": [{**base_node, "barrier": True}] + [base_node] * 16382 + [end_node]}
         res_ok = self._run_cert(["verify", "-"], stdin_data=json.dumps(plan_ok))
         self.assertEqual(res_ok.returncode, 0, f"16384 nodes should pass:\n{res_ok.stderr}")
 
@@ -356,6 +488,7 @@ class TestGpuMcuLeanCert(unittest.TestCase):
 
 def _cli_main() -> int:
     global STATIC_ONLY, REQUIRE_LAKE
+    require_flag = "--require-lake" in sys.argv[1:]
     remaining = [sys.argv[0]]
     for arg in sys.argv[1:]:
         if arg == "--static-only":
@@ -366,7 +499,9 @@ def _cli_main() -> int:
             remaining.append(arg)
     sys.argv = remaining
     # Re-apply skip condition when invoked via CLI flags.
-    if STATIC_ONLY:
+    if require_flag or (REQUIRE_LAKE and not STATIC_ONLY):
+        TestGpuMcuLeanCert.__unittest_skip__ = False
+    elif STATIC_ONLY:
         TestGpuMcuLeanCert.__unittest_skip__ = True
         TestGpuMcuLeanCert.__unittest_skip_why__ = "Skipped because --static-only was requested"
     runner = unittest.main(exit=False, verbosity=2)

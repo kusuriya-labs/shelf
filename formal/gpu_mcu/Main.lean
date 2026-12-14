@@ -32,10 +32,32 @@ private def getNatField (j : Json) (key : String) : Except String Nat := do
   let v ← j.getObjVal? key
   v.getNat?
 
-private def getNatFieldOpt (j : Json) (key : String) (default : Nat) : Except String Nat :=
-  match j.getObjVal? key with
-  | .error _ => .ok default
-  | .ok v    => v.getNat?
+private def checkKeys (j : Json) (allowed : List String) : Except String Unit := do
+  for (key, _) in ← j.getObj? do
+    unless allowed.contains key do throw s!"unknown field: {key.quote}"
+
+private def checkTokens (raw : String) : Except String Unit := do
+  let mut quoted := false
+  let mut escaped := false
+  let mut digits : Nat := 0
+  let mut depth : Nat := 0
+  for c in raw do
+    if quoted then
+      if escaped then escaped := false
+      else if c == '\\' then escaped := true
+      else if c == '"' then quoted := false
+    else if c.isDigit then
+      digits := digits + 1
+      if digits > 20 then throw "integer exceeds 20 digits"
+    else
+      if c == '-' || c == '.' || (digits > 0 && (c == 'e' || c == 'E')) then
+        throw "expected unsigned decimal integer"
+      digits := 0
+      if c == '"' then quoted := true
+      else if c == '{' || c == '[' then
+        depth := depth + 1
+        if depth > 3 then throw "unexpected nested value"
+      else if c == '}' || c == ']' then depth := depth - 1
 
 private def getBoolField (j : Json) (key : String) : Except String Bool := do
   let v ← j.getObjVal? key
@@ -51,6 +73,8 @@ private def getStrFieldOpt (j : Json) (key : String) (default : String) : Except
   | .ok v    => v.getStr?
 
 private def parseNode (idx : Nat) (j : Json) : Except String PlanNode := do
+  checkKeys j ["kind", "barrier", "chain_capable", "grid_blocks", "kernarg_bytes", "coop_launch", "name"]
+    |>.mapError (fun e => s!"nodes[{idx}]: {e}")
   let kindStr ← getStrField j "kind"
     |>.mapError (fun e => s!"nodes[{idx}].kind: {e}")
   let kind ← parseNodeKind kindStr
@@ -78,13 +102,16 @@ private def parseNode (idx : Nat) (j : Json) : Except String PlanNode := do
   }
 
 private def parsePlanJson (raw : String) : Except String PlanSpec := do
+  checkTokens raw
   let j ← Json.parse raw
+  checkKeys j ["ring_cap", "queue_ahead_depth", "total_wgps", "mcu_wgps", "max_coop_per_wgp",
+    "kernarg_slot_stride", "nodes"]
   let ringCap ← getNatField j "ring_cap"
   let queueAheadDepth ← getNatField j "queue_ahead_depth"
   let totalWgps ← getNatField j "total_wgps"
   let mcuWgps ← getNatField j "mcu_wgps"
   let maxCoopPerWgp ← getNatField j "max_coop_per_wgp"
-  let kernargSlotStride ← getNatFieldOpt j "kernarg_slot_stride" kMcuChainSlotMinStride
+  let kernargSlotStride ← getNatField j "kernarg_slot_stride"
   let nodesVal ← j.getObjVal? "nodes"
   let nodesArr ← nodesVal.getArr?
   let mut parsed : Array PlanNode := Array.mkEmpty nodesArr.size
@@ -101,12 +128,20 @@ private def parsePlanJson (raw : String) : Except String PlanSpec := do
     nodes := parsed.toList
   }
 
+private def readPlan (stream : IO.FS.Stream) : IO String := do
+  let mut bytes := ByteArray.empty
+  repeat
+    let chunk ← stream.read 65536
+    if chunk.isEmpty then break
+    if bytes.size + chunk.size > 16 * 1024 * 1024 then
+      throw (IO.userError "input exceeds 16 MiB")
+    bytes := bytes ++ chunk
+  let some raw := String.fromUTF8? bytes | throw (IO.userError "invalid UTF-8")
+  return raw
+
 private def readInput (path : String) : IO String := do
-  if path == "-" then
-    let stdin ← IO.getStdin
-    stdin.readToEnd
-  else
-    IO.FS.readFile path
+  if path == "-" then readPlan (← IO.getStdin)
+  else IO.FS.withFile path .read fun h => readPlan (.ofHandle h)
 
 private def verifyOne (path : String) : IO UInt32 := do
   let raw ← try
@@ -166,8 +201,7 @@ def main (args : List String) : IO UInt32 := do
     let mut exitCode : UInt32 := 0
     for p in paths do
       let rc ← verifyOne p
-      if rc != 0 then
-        exitCode := rc
+      exitCode := max exitCode rc
     return exitCode
   | ["constants"] =>
     printConstants

@@ -27,16 +27,14 @@ from pathlib import Path
 
 STD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 
-_AXIOM_DECL_RE = re.compile(
-    r"^\s*(?:(?:@\[[^\]]+\]|private|protected|unsafe|noncomputable|local|scoped)\s+)*axiom\b"
+_FORBIDDEN_TOKEN_RE = re.compile(
+    r"\b(?:sorry|sorryAx|admit|native_decide|bv_decide|axioms?|_native|ofReduceBool|ofReduceNat|trustCompiler)\b"
 )
-_FORBIDDEN_TOKEN_RE = re.compile(r"\b(sorry|admit|native_decide)\b")
 _PUBLIC_THEOREM_RE = re.compile(
-    r"^\s*(?:(?:@\[[^\]]+\]|protected|noncomputable)\s+)*(?:theorem|lemma)\s+([A-Za-z0-9_.']+)"
+    r"^\s*(?:(?:@\[[^\]]+\]|public|protected|noncomputable)\s+)*(?:theorem|lemma)\s+([\w.']+)"
 )
-_PRIVATE_THEOREM_RE = re.compile(
-    r"^\s*(?:@\[[^\]]+\]\s+)*private\s+(?:(?:protected|noncomputable)\s+)*(?:theorem|lemma)\b"
-)
+_CHAR_RE = re.compile(r"""'(?:[^'\\\n]|\\(?:x[\da-fA-F]{2}|u[\da-fA-F]{4}|.))'""")
+_RAW_RE = re.compile(r'r(#+)?"')
 
 
 def strip_lean_comments(txt: str) -> str:
@@ -48,6 +46,8 @@ def strip_lean_comments(txt: str) -> str:
     block_depth = 0
     in_line_comment = False
     in_string = False
+    interpolated = False
+    braces: list[int] = []
     while i < n:
         ch = txt[i]
         nxt = txt[i + 1] if i + 1 < n else ""
@@ -71,6 +71,14 @@ def strip_lean_comments(txt: str) -> str:
             if ch == "\\" and i + 1 < n:
                 out.append("  ")
                 i += 2
+            elif interpolated and ch == "{":
+                if nxt == "{":
+                    i += 2
+                else:
+                    out.append(" ")
+                    braces.append(1)
+                    in_string = False
+                    i += 1
             elif ch == '"':
                 in_string = False
                 out.append('"')
@@ -79,19 +87,42 @@ def strip_lean_comments(txt: str) -> str:
                 out.append("\n" if ch == "\n" else " ")
                 i += 1
         else:
-            if ch == '"':
+            char = _CHAR_RE.match(txt, i) if ch == "'" else None
+            raw = _RAW_RE.match(txt, i) if ch == "r" else None
+            if braces and ch in "{}":
+                braces[-1] += 1 if ch == "{" else -1
+                if braces[-1] == 0:
+                    braces.pop()
+                    interpolated = in_string = True
+                out.append(" ")
+                i += 1
+            elif char:
+                out.append(" ")
+                i = char.end()
+            elif raw:
+                end = '"' + (raw.group(1) or "")
+                pos = txt.find(end, raw.end())
+                if pos < 0:
+                    raise ValueError("unterminated raw string")
+                out.append(" " + "\n" * txt.count("\n", i, pos))
+                i = pos + len(end)
+            elif ch == '"':
                 in_string = True
+                interpolated = i > 0 and txt[i - 1] == "!"
                 out.append('"')
                 i += 1
             elif ch == "-" and nxt == "-":
                 in_line_comment = True
                 i += 2
             elif ch == "/" and nxt == "-":
+                out.append(" ")
                 block_depth = 1
                 i += 2
             else:
                 out.append(ch)
                 i += 1
+    if in_string or block_depth or braces:
+        raise ValueError("unterminated string or comment")
     return "".join(out)
 
 
@@ -107,34 +138,34 @@ def discover_lean_files(project_dir: Path) -> list[Path]:
 def check_files(project_dir: Path, paths: list[Path]) -> tuple[list[str], list[str]]:
     bad: list[str] = []
     decls: list[str] = []
-    lib_dir = project_dir / "ShelfMcu"
 
     for p in paths:
         if not p.is_file():
+            bad.append(f"missing file: {p}")
             continue
         txt = p.read_text(encoding="utf-8")
-        stripped = strip_lean_comments(txt)
+        try:
+            stripped = strip_lean_comments(txt)
+        except ValueError as exc:
+            bad.append(f"{p}: {exc}")
+            continue
         for idx, ln in enumerate(stripped.splitlines(), 1):
-            if _FORBIDDEN_TOKEN_RE.search(ln) or _AXIOM_DECL_RE.match(ln):
+            if _FORBIDDEN_TOKEN_RE.search(ln):
                 bad.append(f"{p}:{idx}: {ln.strip()}")
 
-        try:
-            rel_to_lib = p.resolve().relative_to(lib_dir.resolve())
-        except ValueError:
-            rel_to_lib = None
-
-        if rel_to_lib is not None:
+        if p.resolve().is_relative_to(project_dir.resolve()):
             scopes: list[tuple[str, str]] = []
-            for ln in stripped.splitlines():
-                m_ns = re.match(r"^\s*namespace\s+([A-Za-z0-9_.]+)", ln)
+            joined = re.sub(r"\b(theorem|lemma)\s+", r"\1 ", stripped)
+            for ln in joined.splitlines():
+                m_ns = re.match(r"^\s*namespace\s+([\w.']+)", ln)
                 if m_ns:
                     scopes.append(("ns", m_ns.group(1)))
                     continue
-                m_sec = re.match(r"^\s*(section|mutual)(?:\s+([A-Za-z0-9_.]+))?\b", ln)
+                m_sec = re.match(r"^\s*(section|mutual)(?:\s+([\w.']+))?\b", ln)
                 if m_sec:
                     scopes.append((m_sec.group(1), m_sec.group(2) or ""))
                     continue
-                m_end = re.match(r"^\s*end(?:\s+([A-Za-z0-9_.]+))?\b", ln)
+                m_end = re.match(r"^\s*end(?:\s+([\w.']+))?\b", ln)
                 if m_end and scopes:
                     end_nm = m_end.group(1) or ""
                     if not end_nm:
@@ -144,8 +175,6 @@ def check_files(project_dir: Path, paths: list[Path]) -> tuple[list[str], list[s
                             if scopes[si][1] == end_nm or scopes[si][1].endswith("." + end_nm):
                                 del scopes[si]
                                 break
-                    continue
-                if _PRIVATE_THEOREM_RE.match(ln):
                     continue
                 m_th = _PUBLIC_THEOREM_RE.match(ln)
                 if m_th:
@@ -157,7 +186,7 @@ def check_files(project_dir: Path, paths: list[Path]) -> tuple[list[str], list[s
 
 
 def find_lake_executable() -> str | None:
-    lake = shutil.which("lake")
+    lake = shutil.which(os.environ.get("SHELF_LAKE_EXECUTABLE", "lake"))
     if lake:
         return lake
     elan_lake = Path.home() / ".elan" / "bin" / "lake"
@@ -167,12 +196,18 @@ def find_lake_executable() -> str | None:
 
 
 def verify_axioms(project_dir: Path, decls: list[str], lake_exe: str) -> tuple[bool, list[str], dict[str, list[str]]]:
-    lean_src = "import ShelfMcu\n" + "\n".join(f"#print axioms {d}" for d in decls) + "\n"
+    modules = [".".join(p.relative_to(project_dir).with_suffix("").parts)
+               for p in discover_lean_files(project_dir)]
+    if any(not re.fullmatch(r"(?:Main|ShelfMcu(?:\.\w+)*)", m) for m in modules):
+        return False, ["unexpected Lean module outside ShelfMcu or Main"], {}
+    lean_src = "".join(f"import {m}\n" for m in modules)
+    lean_src += "run_cmd ShelfMcu.AxiomAudit.auditAll\n"
+    lean_src += "".join(f"#print axioms {d}\n" for d in decls)
     env = os.environ.copy()
-    elan_bin = str(Path.home() / ".elan" / "bin")
-    if elan_bin not in env.get("PATH", ""):
-        env["PATH"] = f"{elan_bin}:{env.get('PATH', '')}"
-
+    env["PATH"] = f"{Path(lake_exe).parent}:{env.get('PATH', '')}"
+    build = subprocess.run([lake_exe, "build"], cwd=project_dir, env=env, text=True, capture_output=True)
+    if build.returncode:
+        return False, [(build.stdout + build.stderr)[-2000:]], {}
     res = subprocess.run(
         [lake_exe, "env", "lean", "--stdin"],
         cwd=str(project_dir),
@@ -189,7 +224,7 @@ def verify_axioms(project_dir: Path, decls: list[str], lake_exe: str) -> tuple[b
 
     checked = 0
     for m in re.finditer(
-        r"'([^']+)'\s+(?:depends on axioms:\s*\[([^\]]*)\]|does not depend on any axioms)",
+        r"'([^\n]+?)'\s+(?:depends on axioms:\s*\[([^\]]*)\]|does not depend on any axioms)",
         res.stdout,
         flags=re.S,
     ):
@@ -207,7 +242,9 @@ def verify_axioms(project_dir: Path, decls: list[str], lake_exe: str) -> tuple[b
         if "error:" in s or "unknown constant" in s.lower():
             errors.append(s)
 
-    if checked != len(decls):
+    if "ShelfMcu axiom audit:" not in res.stdout:
+        errors.append("missing module audit result")
+    if set(axiom_map) != set(decls) or checked != len(decls) or len(set(decls)) != len(decls):
         errors.append(f"expected {len(decls)} axiom reports, got {checked}")
     return len(errors) == 0, errors, axiom_map
 
@@ -241,6 +278,8 @@ def main() -> int:
         print(f"FAIL: Lean project directory not found: {project_dir}", file=sys.stderr)
         return 1
 
+    if args.axioms and args.files:
+        parser.error("--axioms always checks the complete project")
     paths = [Path(f).resolve() for f in args.files] if args.files else discover_lean_files(project_dir)
     if not paths:
         print(f"FAIL: no .lean files found under {project_dir}", file=sys.stderr)

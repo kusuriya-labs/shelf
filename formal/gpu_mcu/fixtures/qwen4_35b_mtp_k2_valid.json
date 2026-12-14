@@ -9,7 +9,7 @@
     {
       "name": "mtp_draft0_megakernel",
       "kind": "dispatch",
-      "barrier": false,
+      "barrier": true,
       "chain_capable": true,
       "grid_blocks": 62,
       "kernarg_bytes": 240,

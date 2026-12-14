@@ -4,7 +4,7 @@ import ShelfMcu.Constants
 # ShelfMcu.CuPartitionCoop
 
 RDNA4 (`gfx1201`) の CU/WGP パーティショニングと協調起動（cooperative launch）の
-デッドロック不在条件を形式化し、A-376 High #1（R9700 の 1 WGP 隔離時に
+同時常駐に必要な容量条件を形式化し、A-376 High #1（R9700 の 1 WGP 隔離時に
 128 ブロック協調起動 Verify メガカーネルが 124 ブロック上限を超過してハングする問題）
 を CPU-only CI 時点で機械検出可能にする。
 
@@ -42,20 +42,20 @@ def PartitionConfig.workerCoopCap (cfg : PartitionConfig) : Nat :=
 
 /-- パーティション構成自体の妥当性（ワーカー側にも最低 1 WGP 残り、協調常駐数も正）。 -/
 def PartitionConfig.Valid (cfg : PartitionConfig) : Prop :=
-  cfg.mcuWgps < cfg.totalWgps ∧ 0 < cfg.maxCoopBlocksPerWgp
+  0 < cfg.mcuWgps ∧ cfg.mcuWgps < cfg.totalWgps ∧ 0 < cfg.maxCoopBlocksPerWgp
 
-/-- 協調起動（全 `reqBlocks` ブロックの同時常駐とグローバルバリア同期を要求）のデッドロック不在条件。 -/
+/-- 協調起動（全 `reqBlocks` ブロックの同時常駐とグローバルバリア同期を要求）の同時常駐に必要な容量条件。 -/
 def CoopLaunchSafe (cfg : PartitionConfig) (reqBlocks : Nat) : Prop :=
   cfg.Valid ∧ 0 < reqBlocks ∧ reqBlocks ≤ cfg.workerCoopCap
 
 /-- 決定可能な協調起動安全判定。 -/
 def checkCoopLaunch (cfg : PartitionConfig) (reqBlocks : Nat) : Bool :=
-  decide (cfg.mcuWgps < cfg.totalWgps) &&
+  decide (0 < cfg.mcuWgps) && decide (cfg.mcuWgps < cfg.totalWgps) &&
   decide (0 < cfg.maxCoopBlocksPerWgp) &&
   decide (0 < reqBlocks) &&
   decide (reqBlocks ≤ cfg.workerCoopCap)
 
-/-- 定理 3.1（協調起動デッドロック不在の必要十分条件）:
+/-- 定理 3.1（協調起動の容量条件と判定の同値性）:
 `checkCoopLaunch` の受理と `CoopLaunchSafe`（すなわち `reqBlocks ≤ (totalWgps - mcuWgps) * maxCoopBlocksPerWgp`）は完全に同値。 -/
 theorem checkCoopLaunch_iff_safe (cfg : PartitionConfig) (reqBlocks : Nat) :
     checkCoopLaunch cfg reqBlocks = true ↔ CoopLaunchSafe cfg reqBlocks := by
