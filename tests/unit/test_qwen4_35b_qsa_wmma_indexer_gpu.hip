@@ -662,6 +662,307 @@ void test_rotg4_wmma_parity(shelf_test::TestContext& ctx) {
     (void)hipFree(d_out_s);
 }
 
+__global__ __launch_bounds__(256) void kernel_quant_rotg4_kv_multi(
+    Qwen4_35bMegakernelArgs args, uint32_t state_index, uint32_t slot, uint32_t kv_head,
+    const bf16_t* k_in, const bf16_t* v_in, uint32_t n_tok) {
+    const uint32_t t = blockIdx.x;
+    if (t >= n_tok) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    if (warp >= 2u) return;
+    const bool is_k = (warp == 0u);
+    const uint32_t pt = args.rotg4_page_tokens;
+    const uint32_t pg = t / pt;
+    const uint32_t tok_in_pg = t % pt;
+    const uint32_t* bt = args.table.block_tables + static_cast<size_t>(slot) * args.table.block_table_stride;
+    const uint32_t phys = bt[pg];
+    float x[8];
+    const bf16_t* src = (is_k ? k_in : v_in) + static_cast<size_t>(t) * 256u + lane * 8u;
+    const uint32_t salt = is_k ? rot::kSaltKQ : rot::kSaltVO;
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        x[j] = bf16_ptr(src + j) * rot::sign_of(lane * 8u + j, salt);
+    }
+    rot::wht32_warp(x, lane);
+    uint32_t sid = 0xFFFFFFFFu;
+    if (args.rotg4_format.sink_tokens > 0u && t < args.rotg4_format.sink_tokens &&
+        args.rotg4_page_sink_ids != nullptr && tok_in_pg < args.rotg4_sink_slot_tokens) {
+        sid = args.rotg4_page_sink_ids[phys];
+    }
+    if (sid < args.rotg4_sink_slots) {
+        const uint64_t sink_elems_tok = static_cast<uint64_t>(args.rotg4_kv_heads) * 256u;
+        const uint64_t sink_elems_slot = static_cast<uint64_t>(args.rotg4_sink_slot_tokens) * sink_elems_tok;
+        const uint64_t soff =
+            static_cast<uint64_t>(state_index) * args.rotg4_sink_slots * sink_elems_slot +
+            static_cast<uint64_t>(sid) * sink_elems_slot +
+            static_cast<uint64_t>(tok_in_pg) * sink_elems_tok +
+            static_cast<uint64_t>(kv_head) * 256u + lane * 8u;
+        uint16_t* dst = (is_k ? args.k_rotg4_sink_pool_mut : args.v_rotg4_sink_pool_mut) + soff;
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) dst[j] = __half_as_ushort(__float2half(x[j]));
+        return;
+    }
+    const uint32_t bits = is_k ? args.rotg4_format.k_bits : 4u;
+    const uint32_t slot_bytes = (bits == 5u) ? 168u : 136u;
+    bool is_host = false;
+    const uint64_t gvec = rotg4_tiered_gvec(args, state_index, phys, pt, tok_in_pg, kv_head, is_host);
+    uint8_t* slot_ptr = (is_k ? args.k_rotg4_pool_mut : args.v_rotg4_pool_mut) + gvec * slot_bytes;
+    const uint32_t g = lane >> 2u;
+    float sq = 0.0f, amax = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        sq += x[j] * x[j];
+        amax = fmaxf(amax, fabsf(x[j]));
+    }
+    const float rms_g = sqrtf(rot::sub4_sum(sq) * (1.0f / 32.0f) + 1e-12f);
+    const float amax_g = rot::sub4_max(amax);
+    uint32_t p4 = 0u, final_rg = 0u, final_mode = 0u;
+    uint16_t final_h16 = 0u;
+    const bool use_mr = ((t & 1u) != 0u);
+    if (use_mr) {
+        const float s1 = amax_g / rot::kMidRiseMaxF32;
+        const float sv1 = rot::groups_max(s1);
+        const __half hv1 = __float2half(fminf(sv1, 65504.0f));
+        const float sv1q = __half2float(hv1);
+        const uint32_t rg1 = sv1q > 0.0f ? static_cast<uint32_t>(min(63, max(0, static_cast<int>(lrintf(63.0f * (s1 / sv1q)))))) : 0u;
+        final_mode = 1u; final_rg = rg1;
+        final_h16 = static_cast<uint16_t>(__half_as_ushort(hv1) & 0x7FFFu);
+        const float invf = 1.0f / fmaxf((sv1q * (static_cast<float>(rg1) * rot::kInv63)) * rot::kInv55, 1e-12f);
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) p4 |= (rot::nearest_m4(x[j] * invf) & 0xFu) << (j * 4u);
+    } else {
+        const float s0 = rms_g;
+        const float sv0 = rot::groups_max(s0);
+        const __half hv0 = __float2half(fminf(sv0, 65504.0f));
+        const float sv0q = __half2float(hv0);
+        const uint32_t rg0 = sv0q > 0.0f ? static_cast<uint32_t>(min(63, max(0, static_cast<int>(lrintf(63.0f * (s0 / sv0q)))))) : 0u;
+        final_mode = 0u; final_rg = rg0;
+        final_h16 = static_cast<uint16_t>(__half_as_ushort(hv0) & 0x7FFFu);
+        const float invf = 1.0f / fmaxf(sv0q * (static_cast<float>(rg0) * rot::kInv63), 1e-12f);
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) p4 |= (rot::nearest_g4(x[j] * invf) & 0xFu) << (j * 4u);
+    }
+    reinterpret_cast<uint32_t*>(slot_ptr)[lane] = p4;
+    const uint64_t rc = ((lane & 3u) == 0u)
+        ? (static_cast<uint64_t>(final_rg & 0x3Full) << (g * 6u)) : 0ull;
+    uint32_t rlo = static_cast<uint32_t>(rc), rhi = static_cast<uint32_t>(rc >> 32u);
+    rlo |= __shfl_xor(rlo, 4, 32); rlo |= __shfl_xor(rlo, 8, 32); rlo |= __shfl_xor(rlo, 16, 32);
+    rhi |= __shfl_xor(rhi, 4, 32); rhi |= __shfl_xor(rhi, 8, 32); rhi |= __shfl_xor(rhi, 16, 32);
+    if (lane == 0u) {
+        const uint64_t hdr = static_cast<uint64_t>(final_h16) |
+            (static_cast<uint64_t>(final_mode & 1u) << 15u) |
+            ((static_cast<uint64_t>(rlo) | (static_cast<uint64_t>(rhi) << 32u)) << 16u);
+        rot::store_rotg4_hdr(slot_ptr, slot_bytes, hdr);
+    }
+}
+
+template <bool kLowVgpr>
+__global__ __launch_bounds__(256) void kernel_rotg4_wmma_sparse_multi(
+    Qwen4_35bMegakernelArgs args, Qwen4_35bLayerDesc ld, const bf16_t* q_rot,
+    float* partials, uint32_t m, uint32_t kv_head, uint32_t slot,
+    uint32_t visible_tok, uint32_t sel_cnt, uint32_t splits) {
+    __shared__ Qwen4VerifySharedMem s;
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) s.tile = 0u;
+    lds_barrier();
+    const uint32_t cta = blockIdx.x;
+    const uint32_t sb_begin = (cta * sel_cnt) / splits;
+    const uint32_t sb_end = ((cta + 1u) * sel_cnt) / splits;
+    const uint32_t complete = visible_tok / args.qsa_compress_ratio;
+    const uint32_t vis_blks = complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks;
+    rotg4_wmma_attn_cta<kLowVgpr>(
+        args, ld, q_rot, partials, cta, 0u, m, kv_head, slot, visible_tok, complete, vis_blks,
+        false, sb_begin, sb_end, true, 1.0f / sqrtf(256.0f), s, tid);
+}
+
+__global__ __launch_bounds__(256) void kernel_rotg4_scalar_sparse_multi(
+    Qwen4_35bMegakernelArgs args, Qwen4_35bLayerDesc ld, const bf16_t* q_rot,
+    float* partials, uint32_t m, uint32_t kv_head, uint32_t slot,
+    uint32_t visible_tok, uint32_t sel_cnt, uint32_t splits) {
+    __shared__ Qwen4VerifySharedMem s;
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) s.tile = 0u;
+    lds_barrier();
+    const uint32_t cta = blockIdx.x;
+    const uint32_t sb_begin = (cta * sel_cnt) / splits;
+    const uint32_t sb_end = ((cta + 1u) * sel_cnt) / splits;
+    const uint32_t complete = visible_tok / args.qsa_compress_ratio;
+    const uint32_t vis_blks = complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks;
+    rotg4_scalar_attn_cta(
+        args, ld, q_rot, partials, cta, 0u, m, kv_head, slot, visible_tok, complete, vis_blks,
+        false, sb_begin, sb_end, true, 1.0f / sqrtf(256.0f), s, tid);
+}
+
+void test_rotg4_wmma_sparse_multihead_spiky(shelf_test::TestContext& ctx) {
+    constexpr uint32_t kPageTokens = 16u;
+    constexpr uint32_t kSeqs = 2u;
+    constexpr uint32_t kLayers = 2u;
+    constexpr uint32_t kKvHeads = 2u;
+    constexpr uint32_t kVisibleTok = 4097u;
+    constexpr uint32_t kMaxTokens = 4112u;
+    constexpr uint32_t kPagesPerSeq = kMaxTokens / kPageTokens;
+    constexpr uint32_t kNumPages = kSeqs * kPagesPerSeq;
+    constexpr uint32_t kSlot = 1u;
+    constexpr uint32_t kStateIndex = 1u;
+    constexpr uint32_t kRowM = 3u;
+    constexpr uint32_t kSelCnt = kQwen4_35bIdxTopK + 1u;
+
+    std::mt19937 rng(20261215u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    auto to_b16 = [](float v) {
+        const __hip_bfloat16 b = __float2bfloat16(v);
+        uint16_t raw = 0u;
+        std::memcpy(&raw, &b, sizeof(raw));
+        return bf16_t{raw};
+    };
+
+    std::vector<bf16_t> h_q(16u * 256u);
+    std::vector<bf16_t> h_k(kMaxTokens * 256u);
+    std::vector<bf16_t> h_v(kMaxTokens * 256u);
+    for (auto& x : h_q) x = to_b16(nd(rng));
+    for (uint32_t t = 0u; t < kMaxTokens; ++t) {
+        const float v_scale = (t % 7u == 0u) ? 4.5f : ((t % 11u == 0u) ? 0.08f : 1.0f);
+        for (uint32_t d = 0u; d < 256u; ++d) {
+            h_k[t * 256u + d] = to_b16(nd(rng));
+            h_v[t * 256u + d] = to_b16(nd(rng) * v_scale);
+        }
+    }
+    // Inject sharp attention peaks on sink token 0, sparse mid token 3005, and partial tail token 4096
+    for (uint32_t d = 0u; d < 256u; ++d) {
+        const float q0 = __bfloat162float(*reinterpret_cast<const __hip_bfloat16*>(&h_q[8u * 256u + d]));
+        h_k[0u * 256u + d] = to_b16(q0 * 1.4f);
+        h_k[3005u * 256u + d] = to_b16(q0 * 1.6f);
+        h_k[4096u * 256u + d] = to_b16(q0 * 1.5f);
+    }
+
+    std::vector<uint32_t> h_bt(kSeqs * kPagesPerSeq);
+    std::vector<uint32_t> h_sink_ids(kNumPages, 0xFFFFFFFFu);
+    for (uint32_t s = 0u; s < kSeqs; ++s) {
+        for (uint32_t p = 0u; p < kPagesPerSeq; ++p) {
+            h_bt[s * kPagesPerSeq + p] = s * kPagesPerSeq + ((p * 13u + 5u) % kPagesPerSeq);
+        }
+    }
+    h_sink_ids[h_bt[kSlot * kPagesPerSeq + 0u]] = 1u;
+
+    Qwen4_35bVerifyCtrl h_vctrl{};
+    uint32_t idx = 0u;
+    h_vctrl.qsa_batch_sel_blocks[kRowM][idx++] = 0u;
+    for (uint32_t b = 1u; idx < kQwen4_35bIdxTopK; ++b) {
+        const uint32_t blk = (b * 2u) % 1024u;
+        if (blk == 0u) continue;
+        h_vctrl.qsa_batch_sel_blocks[kRowM][idx++] = blk;
+    }
+    h_vctrl.qsa_batch_sel_blocks[kRowM][751u % kQwen4_35bIdxTopK] = 3005u / 4u;
+    h_vctrl.qsa_batch_sel_blocks[kRowM][kQwen4_35bIdxTopK] = kVisibleTok / 4u;
+    h_vctrl.qsa_batch_sel_cnt[kRowM] = kSelCnt;
+
+    bf16_t *d_q = nullptr, *d_k_raw = nullptr, *d_v_raw = nullptr;
+    uint32_t *d_bt = nullptr, *d_sink_ids = nullptr;
+    uint16_t *d_ksink = nullptr, *d_vsink = nullptr;
+    uint8_t *d_kpool = nullptr, *d_vpool = nullptr;
+    float *d_part_w0 = nullptr, *d_part_w1 = nullptr, *d_part_s = nullptr;
+    float *d_out_w0 = nullptr, *d_out_w1 = nullptr, *d_out_s = nullptr;
+    Qwen4_35bVerifyCtrl* d_vctrl = nullptr;
+
+    const size_t pool_vecs = static_cast<size_t>(kLayers) * kNumPages * kPageTokens * kKvHeads;
+    const size_t sink_elems = static_cast<size_t>(kLayers) * 2u * 16u * kKvHeads * 256u;
+    ctx.check(hipMalloc(&d_q, h_q.size() * sizeof(bf16_t)) == hipSuccess, "sparse malloc q");
+    ctx.check(hipMalloc(&d_k_raw, h_k.size() * sizeof(bf16_t)) == hipSuccess, "sparse malloc kr");
+    ctx.check(hipMalloc(&d_v_raw, h_v.size() * sizeof(bf16_t)) == hipSuccess, "sparse malloc vr");
+    ctx.check(hipMalloc(&d_bt, h_bt.size() * sizeof(uint32_t)) == hipSuccess, "sparse malloc bt");
+    ctx.check(hipMalloc(&d_sink_ids, h_sink_ids.size() * sizeof(uint32_t)) == hipSuccess, "sparse malloc sids");
+    ctx.check(hipMalloc(&d_ksink, sink_elems * sizeof(uint16_t)) == hipSuccess, "sparse malloc ksink");
+    ctx.check(hipMalloc(&d_vsink, sink_elems * sizeof(uint16_t)) == hipSuccess, "sparse malloc vsink");
+    ctx.check(hipMalloc(&d_kpool, pool_vecs * 136u) == hipSuccess, "sparse malloc kp");
+    ctx.check(hipMalloc(&d_vpool, pool_vecs * 136u) == hipSuccess, "sparse malloc vp");
+    ctx.check(hipMalloc(&d_vctrl, sizeof(Qwen4_35bVerifyCtrl)) == hipSuccess, "sparse malloc vctrl");
+    ctx.check(hipMalloc(&d_part_w0, kQwen4_35bVerifyAttnPartialSlots * 8u * kRotG4PartialFloats * sizeof(float)) == hipSuccess, "sparse malloc pw0");
+    ctx.check(hipMalloc(&d_part_w1, kQwen4_35bVerifyAttnPartialSlots * 8u * kRotG4PartialFloats * sizeof(float)) == hipSuccess, "sparse malloc pw1");
+    ctx.check(hipMalloc(&d_part_s, 64u * 8u * kRotG4PartialFloats * sizeof(float)) == hipSuccess, "sparse malloc ps");
+    ctx.check(hipMalloc(&d_out_w0, 8u * 256u * sizeof(float)) == hipSuccess, "sparse malloc ow0");
+    ctx.check(hipMalloc(&d_out_w1, 8u * 256u * sizeof(float)) == hipSuccess, "sparse malloc ow1");
+    ctx.check(hipMalloc(&d_out_s, 8u * 256u * sizeof(float)) == hipSuccess, "sparse malloc os");
+
+    ctx.check(hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess, "sparse h2d q");
+    ctx.check(hipMemcpy(d_k_raw, h_k.data(), h_k.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess, "sparse h2d k");
+    ctx.check(hipMemcpy(d_v_raw, h_v.data(), h_v.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess, "sparse h2d v");
+    ctx.check(hipMemcpy(d_bt, h_bt.data(), h_bt.size() * sizeof(uint32_t), hipMemcpyHostToDevice) == hipSuccess, "sparse h2d bt");
+    ctx.check(hipMemcpy(d_sink_ids, h_sink_ids.data(), h_sink_ids.size() * sizeof(uint32_t), hipMemcpyHostToDevice) == hipSuccess, "sparse h2d sids");
+    ctx.check(hipMemcpy(d_vctrl, &h_vctrl, sizeof(Qwen4_35bVerifyCtrl), hipMemcpyHostToDevice) == hipSuccess, "sparse h2d vctrl");
+
+    Qwen4_35bMegakernelArgs args{};
+    args.verify_ctrl = d_vctrl;
+    args.table.block_tables = d_bt;
+    args.table.block_table_stride = kPagesPerSeq;
+    args.table.max_sequences = kSeqs;
+    args.k_rotg4_pool = d_kpool;
+    args.v_rotg4_pool = d_vpool;
+    args.k_rotg4_pool_mut = d_kpool;
+    args.v_rotg4_pool_mut = d_vpool;
+    args.k_rotg4_sink_pool = d_ksink;
+    args.v_rotg4_sink_pool = d_vsink;
+    args.k_rotg4_sink_pool_mut = d_ksink;
+    args.v_rotg4_sink_pool_mut = d_vsink;
+    args.rotg4_page_sink_ids = d_sink_ids;
+    args.rotg4_sink_slots = 2u;
+    args.rotg4_sink_slot_tokens = 16u;
+    args.rotg4_num_pages = kNumPages;
+    args.rotg4_vram_num_pages = kNumPages;
+    args.rotg4_page_tokens = kPageTokens;
+    args.rotg4_kv_heads = kKvHeads;
+    args.rotg4_format.k_bits = 4u;
+    args.rotg4_format.sink_tokens = 16u;
+    args.qsa_compress_ratio = 4u;
+    args.qsa_max_blocks = kMaxTokens / 4u;
+    args.qsa_top_k = kQwen4_35bIdxTopK;
+    Qwen4_35bLayerDesc ld{};
+    ld.state_index = kStateIndex;
+
+    for (uint32_t kvh : {0u, 1u}) {
+        kernel_quant_rotg4_kv_multi<<<kMaxTokens, 256>>>(args, kStateIndex, kSlot, kvh, d_k_raw, d_v_raw, kMaxTokens);
+        ctx.check(hipDeviceSynchronize() == hipSuccess, "sparse quant sync");
+        kernel_rotg4_scalar_sparse_multi<<<64, 256>>>(args, ld, d_q, d_part_s, kRowM, kvh, kSlot, kVisibleTok, kSelCnt, 64u);
+        kernel_reduce_rotg4<<<8, 256>>>(d_part_s, 64u, d_out_s);
+        kernel_rotg4_wmma_sparse_multi<false><<<16, 256>>>(args, ld, d_q, d_part_w0, kRowM, kvh, kSlot, kVisibleTok, kSelCnt, 16u);
+        kernel_reduce_rotg4<<<8, 256>>>(d_part_w0, 16u, d_out_w0);
+        kernel_rotg4_wmma_sparse_multi<true><<<16, 256>>>(args, ld, d_q, d_part_w1, kRowM, kvh, kSlot, kVisibleTok, kSelCnt, 16u);
+        kernel_reduce_rotg4<<<8, 256>>>(d_part_w1, 16u, d_out_w1);
+        ctx.check(hipDeviceSynchronize() == hipSuccess, "sparse attn sync");
+
+        std::vector<float> h_s(8u * 256u), h_w0(8u * 256u), h_w1(8u * 256u);
+        ctx.check(hipMemcpy(h_s.data(), d_out_s, h_s.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "sparse d2h s");
+        ctx.check(hipMemcpy(h_w0.data(), d_out_w0, h_w0.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "sparse d2h w0");
+        ctx.check(hipMemcpy(h_w1.data(), d_out_w1, h_w1.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "sparse d2h w1");
+
+        double dot0 = 0.0, nw0 = 0.0, ns = 0.0, diff0 = 0.0, max_err0 = 0.0, max_w01 = 0.0;
+        for (size_t i = 0u; i < h_s.size(); ++i) {
+            const double ds = h_s[i], dw0 = h_w0[i], dw1 = h_w1[i];
+            dot0 += dw0 * ds;
+            nw0 += dw0 * dw0;
+            ns += ds * ds;
+            diff0 += (dw0 - ds) * (dw0 - ds);
+            max_err0 = std::max(max_err0, std::fabs(dw0 - ds));
+            max_w01 = std::max(max_w01, std::fabs(dw0 - dw1));
+        }
+        const double cos_sim = dot0 / (std::sqrt(nw0 * ns) + 1e-18);
+        const double rel_l2 = std::sqrt(diff0 / (ns + 1e-18));
+        std::printf("[rotg4_wmma_sparse_multi] kv_head=%u state=%u slot=%u m=%u vis=%u cos=%.7f rel_l2=%.6f max_err=%.6f low_vgpr_diff=%.7f\n",
+                    kvh, kStateIndex, kSlot, kRowM, kVisibleTok, cos_sim, rel_l2, max_err0, max_w01);
+        ctx.check(cos_sim >= 0.9999 && rel_l2 < 1.5e-3 && max_err0 < 2.0e-2,
+                  "sparse multihead spiky rotg4 wmma parity vs scalar64");
+        ctx.check(max_w01 < 1e-5, "sparse multihead low_vgpr matches normal wmma");
+    }
+
+    (void)hipFree(d_q); (void)hipFree(d_k_raw); (void)hipFree(d_v_raw);
+    (void)hipFree(d_bt); (void)hipFree(d_sink_ids);
+    (void)hipFree(d_ksink); (void)hipFree(d_vsink);
+    (void)hipFree(d_kpool); (void)hipFree(d_vpool);
+    (void)hipFree(d_vctrl);
+    (void)hipFree(d_part_w0); (void)hipFree(d_part_w1); (void)hipFree(d_part_s);
+    (void)hipFree(d_out_w0); (void)hipFree(d_out_w1); (void)hipFree(d_out_s);
+}
+
 }
 
 int main() {
@@ -673,5 +974,6 @@ int main() {
     test_topk_exact_parity(ctx);
     test_score_runs_exact_parity(ctx);
     test_rotg4_wmma_parity(ctx);
+    test_rotg4_wmma_sparse_multihead_spiky(ctx);
     return ctx.finish("test_qwen4_35b_qsa_wmma_indexer_gpu");
 }
