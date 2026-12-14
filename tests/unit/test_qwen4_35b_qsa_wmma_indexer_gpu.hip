@@ -828,9 +828,8 @@ void test_rotg4_wmma_sparse_multihead_spiky(shelf_test::TestContext& ctx) {
             h_v[t * 256u + d] = to_b16(nd(rng) * v_scale);
         }
     }
-    // Inject sharp attention peaks on sink token 0, sparse mid token 3005, and partial tail token 4096
     for (uint32_t d = 0u; d < 256u; ++d) {
-        const float q0 = __bfloat162float(*reinterpret_cast<const __hip_bfloat16*>(&h_q[8u * 256u + d]));
+        const float q0 = shelf_test::bf16_to_f32(h_q[8u * 256u + d].data);
         h_k[0u * 256u + d] = to_b16(q0 * 1.4f);
         h_k[3005u * 256u + d] = to_b16(q0 * 1.6f);
         h_k[4096u * 256u + d] = to_b16(q0 * 1.5f);
@@ -920,6 +919,11 @@ void test_rotg4_wmma_sparse_multihead_spiky(shelf_test::TestContext& ctx) {
     ld.state_index = kStateIndex;
 
     for (uint32_t kvh : {0u, 1u}) {
+        if (kvh == 1u) {
+            for (auto& v : h_v) v.data ^= 0x8000u;
+            ctx.check(hipMemcpy(d_v_raw, h_v.data(), h_v.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess,
+                      "sparse h2d second head v");
+        }
         kernel_quant_rotg4_kv_multi<<<kMaxTokens, 256>>>(args, kStateIndex, kSlot, kvh, d_k_raw, d_v_raw, kMaxTokens);
         ctx.check(hipDeviceSynchronize() == hipSuccess, "sparse quant sync");
         kernel_rotg4_scalar_sparse_multi<<<64, 256>>>(args, ld, d_q, d_part_s, kRowM, kvh, kSlot, kVisibleTok, kSelCnt, 64u);
@@ -935,32 +939,31 @@ void test_rotg4_wmma_sparse_multihead_spiky(shelf_test::TestContext& ctx) {
         ctx.check(hipMemcpy(h_w0.data(), d_out_w0, h_w0.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "sparse d2h w0");
         ctx.check(hipMemcpy(h_w1.data(), d_out_w1, h_w1.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "sparse d2h w1");
 
-        double dot0 = 0.0, nw0 = 0.0, ns = 0.0, diff0 = 0.0, max_err0 = 0.0, max_w01 = 0.0;
+        double dot0 = 0.0, nw0 = 0.0, ns = 0.0, diff0 = 0.0, max_err0 = 0.0;
         for (size_t i = 0u; i < h_s.size(); ++i) {
-            const double ds = h_s[i], dw0 = h_w0[i], dw1 = h_w1[i];
+            const double ds = h_s[i], dw0 = h_w0[i];
             dot0 += dw0 * ds;
             nw0 += dw0 * dw0;
             ns += ds * ds;
             diff0 += (dw0 - ds) * (dw0 - ds);
             max_err0 = std::max(max_err0, std::fabs(dw0 - ds));
-            max_w01 = std::max(max_w01, std::fabs(dw0 - dw1));
         }
+        const auto low_diff = shelf_test::compare_f32(h_w1.data(), h_w0.data(), h_w0.size());
         const double cos_sim = dot0 / (std::sqrt(nw0 * ns) + 1e-18);
         const double rel_l2 = std::sqrt(diff0 / (ns + 1e-18));
         std::printf("[rotg4_wmma_sparse_multi] kv_head=%u state=%u slot=%u m=%u vis=%u cos=%.7f rel_l2=%.6f max_err=%.6f low_vgpr_diff=%.7f\n",
-                    kvh, kStateIndex, kSlot, kRowM, kVisibleTok, cos_sim, rel_l2, max_err0, max_w01);
+                    kvh, kStateIndex, kSlot, kRowM, kVisibleTok, cos_sim, rel_l2, max_err0, low_diff.max_abs);
         ctx.check(cos_sim >= 0.9999 && rel_l2 < 1.5e-3 && max_err0 < 2.0e-2,
                   "sparse multihead spiky rotg4 wmma parity vs scalar64");
-        ctx.check(max_w01 < 1e-5, "sparse multihead low_vgpr matches normal wmma");
+        ctx.check(low_diff.non_finite == 0 && low_diff.max_abs < 1e-5, "sparse multihead low_vgpr matches normal wmma");
     }
 
-    (void)hipFree(d_q); (void)hipFree(d_k_raw); (void)hipFree(d_v_raw);
-    (void)hipFree(d_bt); (void)hipFree(d_sink_ids);
-    (void)hipFree(d_ksink); (void)hipFree(d_vsink);
-    (void)hipFree(d_kpool); (void)hipFree(d_vpool);
-    (void)hipFree(d_vctrl);
-    (void)hipFree(d_part_w0); (void)hipFree(d_part_w1); (void)hipFree(d_part_s);
-    (void)hipFree(d_out_w0); (void)hipFree(d_out_w1); (void)hipFree(d_out_s);
+    void* allocations[] = {d_q, d_k_raw, d_v_raw, d_bt, d_sink_ids, d_ksink, d_vsink,
+                           d_kpool, d_vpool, d_vctrl, d_part_w0, d_part_w1, d_part_s,
+                           d_out_w0, d_out_w1, d_out_s};
+    for (void* allocation : allocations) {
+        ctx.check(hipFree(allocation) == hipSuccess, "sparse free");
+    }
 }
 
 }
