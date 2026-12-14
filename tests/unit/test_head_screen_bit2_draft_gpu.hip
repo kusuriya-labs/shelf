@@ -32,9 +32,14 @@ bool alloc_tensor(shelf::gpu::GpuArena& arena, std::size_t count, shelf::gpu::Te
 }
 
 bool check_parse_and_env() {
-    if (parse_head_screen_mode("bit2", HeadScreenMode::Off) != HeadScreenMode::Bit2) return false;
-    if (parse_head_screen_mode("2bit", HeadScreenMode::Off) != HeadScreenMode::Bit2) return false;
-    if (parse_head_screen_mode("2", HeadScreenMode::Off) != HeadScreenMode::Bit2) return false;
+    for (const char* mode : {"bit2", "2bit", "2", "junk", "BIT2"}) {
+        setenv("SHELF_HEAD_SCREEN", mode, 1);
+        if (default_head_screen_mode() != HeadScreenMode::Bit3) return false;
+        setenv("SHELF_MTP_DRAFT_HEAD_SCREEN_MODE", mode, 1);
+        if (default_draft_head_screen_mode() !=
+            (std::strcmp(mode, "bit2") == 0 ? HeadScreenMode::Bit2 : HeadScreenMode::Bit3)) return false;
+    }
+    unsetenv("SHELF_HEAD_SCREEN");
     if (parse_head_screen_mode("bit3", HeadScreenMode::Off) != HeadScreenMode::Bit3) return false;
     if (parse_head_screen_mode("off", HeadScreenMode::Bit2) != HeadScreenMode::Off) return false;
 
@@ -143,7 +148,7 @@ bool test_bit2_case(uint32_t rows, uint32_t n, uint32_t k, uint32_t hot, uint32_
         d_ascales.data<float>(),
         d_out.data<float>(),
         d_scratch.data<void>(),
-        rows, n, k, k, scale_stride / 4u, n, 0u, HeadScreenMode::Bit2, false, false};
+        rows, n, k, k, scale_stride / 4u, n, 0u, HeadScreenMode::Bit2, false, true};
 
     if (launch_head_screen_exl3_mul24(args, nullptr) != hipSuccess) return false;
     std::vector<float> ref(static_cast<std::size_t>(rows) * n);
@@ -227,7 +232,7 @@ bool test_bit2_case(uint32_t rows, uint32_t n, uint32_t k, uint32_t hot, uint32_
     return arena.shutdown().ok();
 }
 
-bool test_draft_isolation_and_auto_routing() {
+bool test_draft_isolation() {
     constexpr uint32_t rows = 8u;
     constexpr uint32_t n = 4096u;
     constexpr uint32_t k = 256u;
@@ -296,7 +301,6 @@ bool test_draft_isolation_and_auto_routing() {
 
     unsetenv("SHELF_MTP_DRAFT_HEAD_SCREEN_MODE");
     unsetenv("SHELF_MTP_DRAFT_HEAD_SCREEN_HOT");
-    release_head_screen_draft_cache();
 
     if (build_head_screen_exl3_mul24(
             d_trellis.data<uint16_t>(), d_svh.data<uint16_t>(),
@@ -321,6 +325,8 @@ bool test_draft_isolation_and_auto_routing() {
     ref_b2_args.logits = d_ref_b2.data<float>();
     ref_b2_args.hot = draft_hot;
     ref_b2_args.mode = HeadScreenMode::Bit2;
+    if (launch_head_screen_exl3_mul24(ref_b2_args, nullptr) != hipErrorInvalidValue) return false;
+    ref_b2_args.is_draft = true;
 
     if (launch_head_screen_exl3_mul24(ref_b3_args, nullptr) != hipSuccess ||
         launch_head_screen_exl3_mul24(ref_b2_args, nullptr) != hipSuccess) {
@@ -349,7 +355,7 @@ bool test_draft_isolation_and_auto_routing() {
 
     HeadScreenArgs target_args = ref_b3_args;
     target_args.logits = d_target_logits.data<float>();
-    HeadScreenArgs draft_args = ref_b3_args;
+    HeadScreenArgs draft_args = ref_b2_args;
     draft_args.logits = d_draft_logits.data<float>();
 
     if (launch_head_screen_exl3_mul24(target_args, nullptr) != hipSuccess ||
@@ -379,20 +385,16 @@ bool test_draft_isolation_and_auto_routing() {
         return false;
     }
 
-    {
-        ScopedHeadScreenDraftOverride guard(true);
-        if (hipMemset(d_target_logits.data<void>(), 0, h_target.size() * sizeof(float)) != hipSuccess ||
-            launch_head_screen_exl3_mul24(target_args, nullptr) != hipSuccess ||
-            hipMemcpy(h_target.data(), d_target_logits.data<void>(), h_target.size() * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess ||
-            !std::equal(h_target.begin(), h_target.end(), h_ref_b2.begin())) {
-            std::fprintf(stderr, "scoped draft override did not route to Bit2\n");
-            return false;
-        }
+    target_args.logits = draft_args.logits;
+    if (launch_head_screen_exl3_mul24(target_args, nullptr) != hipSuccess ||
+        hipMemcpy(h_target.data(), target_args.logits, h_target.size() * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess ||
+        h_target != h_ref_b3) {
+        std::fprintf(stderr, "target changed when reusing draft output buffer\n");
+        return false;
     }
 
     unsetenv("SHELF_MTP_DRAFT_HEAD_SCREEN_MODE");
     unsetenv("SHELF_MTP_DRAFT_HEAD_SCREEN_HOT");
-    release_head_screen_draft_cache();
     return arena.shutdown().ok();
 }
 
@@ -415,8 +417,8 @@ int main() {
         std::fprintf(stderr, "FAIL: test_bit2_case\n");
         return 1;
     }
-    if (!test_draft_isolation_and_auto_routing()) {
-        std::fprintf(stderr, "FAIL: test_draft_isolation_and_auto_routing\n");
+    if (!test_draft_isolation()) {
+        std::fprintf(stderr, "FAIL: test_draft_isolation\n");
         return 1;
     }
     std::fprintf(stderr, "PASS: test_head_screen_bit2_draft_gpu\n");

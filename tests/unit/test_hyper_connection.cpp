@@ -766,11 +766,13 @@ int main() {
                 args.normed_stride = norm_stride;
                 args.output_stride = out_stride;
                 args.sigmoid_gate = sigmoid_gate;
+                args.allow_small_wmma = true;
                 auto misaligned = args;
                 misaligned.input = static_cast<shelf::bf16_t*>(d_in) + 1u;
                 context.check(!shelf::kernel::hyper_up_mix_wide_eligible(misaligned),
                       "wide fusion rejects misaligned input");
-                ok = ok && shelf::kernel::hyper_up_mix_wide_eligible(args);
+                if (rows > 16u && hidden % 16u == 0u && k % 16u == 0u)
+                    ok = ok && shelf::kernel::hyper_up_mix_wide_eligible(args);
                 ok = ok && shelf::kernel::launch_hyper_up_mix(args, nullptr) == hipSuccess;
                 ok = ok && hipDeviceSynchronize() == hipSuccess;
                 std::vector<shelf::bf16_t> got(out_elems);
@@ -795,6 +797,13 @@ int main() {
             (void)hipFree(d_out);
         };
 
+        const auto saved_rng = rng;
+        for (std::uint32_t rows = 1u; rows <= 48u; ++rows) {
+            run_up_mix_bf16_wide(rows, 64u, 96u, 8u, 1u, "BF16 small/tail");
+        }
+        run_up_mix_bf16_wide(3u, 63u, 47u, 1u, 0u, "BF16 unaligned fallback");
+        run_up_mix_bf16_wide(24u, 64u, 544u, 8u, 0u, "BF16 global activation");
+        rng = saved_rng;
         run_up_mix_bf16_wide(17u, 128u, 256u, 0u, 1u, "hyper_up_mix_wide M=17 h=128 k=256");
         run_up_mix_bf16_wide(64u, 256u, 256u, 8u, 1u, "hyper_up_mix_wide M=64 h=256 k=256 strided");
         run_up_mix_bf16_wide(65u, 128u, 320u, 0u, 1u, "hyper_up_mix_wide M=65 h=128 k=320");
@@ -1922,7 +1931,7 @@ int main() {
             shelf::kernel::HyperReadWorkState* work = nullptr;
             hipStream_t strm = nullptr;
             const std::uint32_t cu_mask[] = {3u, 0u};
-            const bool limited = hidden == 96u && rows == 7u;
+            const bool limited = rows == 7u;
             bool ok = (limited ? hipExtStreamCreateWithCUMask(&strm, 2u, cu_mask)
                                : hipStreamCreate(&strm)) == hipSuccess;
             ok = ok && hipMalloc(&d_raw, h_raw.size() * sizeof(shelf::bf16_t)) == hipSuccess;
@@ -1976,7 +1985,18 @@ int main() {
                 args.inject_inv_hc = 0.25f;
                 args.sigmoid_gate = 1u;
 
+                args.allow_split_k = true;
                 ok = ok && shelf::kernel::hyper_read_fused_eligible(args);
+                auto invalid = args;
+                invalid.output = static_cast<shelf::bf16_t*>(d_norm) + 2;
+                ok = ok && !shelf::kernel::hyper_read_fused_eligible(invalid);
+                invalid = args;
+                invalid.rows = 0u;
+                ok = ok && !shelf::kernel::hyper_read_fused_eligible(invalid);
+                for (uint32_t n = 17u; n <= 48u; ++n) {
+                    invalid.rows = n;
+                    ok = ok && !shelf::kernel::hyper_read_fused_eligible(invalid);
+                }
                 if (ok && use_graph) {
                     hipGraph_t graph = nullptr;
                     hipGraphExec_t exec = nullptr;
@@ -2004,6 +2024,10 @@ int main() {
                 if (with_inject) {
                     ok = ok && hipMemcpy(got_inj.data(), d_inj, got_inj.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess;
                 }
+                shelf::kernel::HyperReadWorkState counters{};
+                ok = ok && hipMemcpy(&counters, work, sizeof(counters), hipMemcpyDeviceToHost) == hipSuccess;
+                ok = ok && !counters.norm_next && !counters.norm_done && !counters.projection_next &&
+                     !counters.projection_done && !counters.retired && !counters.reduce_next && !counters.reduce_done;
                 double max_out = 0.0;
                 for (std::size_t idx = 0u; ok && idx < got_out.size(); ++idx) {
                     ok = std::isfinite(bf16_to_f32(got_out[idx].data));
@@ -2056,6 +2080,9 @@ int main() {
         };
         for (std::uint32_t rows = 1u; rows <= 16u; ++rows) {
             run_hc_read_fused(rows, 96u, 64u, true, true, true, "hc_read_fused partial row tiles");
+        }
+        for (std::uint32_t rows = 3u; rows <= 8u; ++rows) {
+            run_hc_read_fused(rows, 256u, 64u, true, true, true, "HC split-k boundary");
         }
         run_hc_read_fused(15u, 96u, 576u, false, true, false, "hc_read_fused global activation");
         run_hc_read_fused(1u, 2560u, 320u, true, true, true, "hc_read_fused M=1 h=2560 r=320 rms+inj graph");

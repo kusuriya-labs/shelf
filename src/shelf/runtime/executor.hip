@@ -363,6 +363,7 @@ Status build_host_execution_context(
         ctx.head_screen_mode = executor.head_screen_mode;
         ctx.head_screen_hot = executor.head_screen_hot;
     }
+    ctx.mtp_draft = executor.config.mtp_draft;
     ctx.error_word = status_ptr;
     ctx.bucket_m = static_cast<uint32_t>(program.row_bucket);
     ctx.staging = executor.dispatch_staging;
@@ -3782,9 +3783,11 @@ Result<ExecutorPlan> plan_executor(
                     static_cast<std::size_t>(rope_half) * rope_table_count * sizeof(double),
                     128u);
 
-    const auto mode = ::shelf::kernel::default_head_screen_mode();
+    const auto mode = config.mtp_draft
+        ? ::shelf::kernel::default_draft_head_screen_mode()
+        : ::shelf::kernel::default_head_screen_mode();
     if (!config.disable_head_screen && config.tp == nullptr && !stage_enabled &&
-        mode == ::shelf::kernel::HeadScreenMode::Bit3 && lowered_graph.external_outputs.size() >= 2u) {
+        mode != ::shelf::kernel::HeadScreenMode::Off && lowered_graph.external_outputs.size() >= 2u) {
         for (const auto& node : lowered_graph.nodes) {
             if (node.outputs.size() != 1u || node.outputs.front() != lowered_graph.external_outputs[1]) continue;
             const auto* linear = std::get_if<LinearNode>(&node.node);

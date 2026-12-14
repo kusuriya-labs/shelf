@@ -25,15 +25,6 @@ HeadScreenMode default_head_screen_mode() noexcept;
 uint32_t default_head_screen_hot() noexcept;
 HeadScreenMode default_draft_head_screen_mode() noexcept;
 uint32_t default_draft_head_screen_hot() noexcept;
-void release_head_screen_draft_cache() noexcept;
-
-struct ScopedHeadScreenDraftOverride {
-    explicit ScopedHeadScreenDraftOverride(bool active = true) noexcept;
-    ~ScopedHeadScreenDraftOverride() noexcept;
-    ScopedHeadScreenDraftOverride(const ScopedHeadScreenDraftOverride&) = delete;
-    ScopedHeadScreenDraftOverride& operator=(const ScopedHeadScreenDraftOverride&) = delete;
-    bool prev = false;
-};
 
 std::size_t head_screen_codes_bytes(uint32_t vocab, uint32_t hidden, HeadScreenMode mode) noexcept;
 std::size_t head_screen_scales_bytes(uint32_t vocab, uint32_t hidden) noexcept;

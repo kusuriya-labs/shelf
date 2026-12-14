@@ -285,6 +285,7 @@ struct ExecutorConfig {
     bool default_verify_graph_cache = false;
     bool allow_chunked_recurrent_tree_verify = false;
     bool disable_head_screen = false;
+    bool mtp_draft = false;
     shelf::scheduling::StopTokens stop_tokens;
 };
 

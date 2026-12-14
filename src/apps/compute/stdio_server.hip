@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -31,9 +32,9 @@ using shelf::engine::ServeEvent;
 
 void emit_json(const nlohmann::json& value) {
     const std::string line = value.dump();
-    std::fwrite(line.data(), 1, line.size(), stdout);
-    std::fputc('\n', stdout);
-    std::fflush(stdout);
+    if (std::fwrite(line.data(), 1, line.size(), stdout) != line.size() ||
+        std::fputc('\n', stdout) == EOF || std::fflush(stdout) != 0)
+        std::perror("serve stdout");
 }
 
 void emit_error(const nlohmann::json& request_id, const std::string& message) {
@@ -112,22 +113,32 @@ void append_serve_event_json(std::string& out, const ServeEvent& event) {
 void emit_events(const std::vector<ServeEvent>& events, bool batch_frames) {
     if (events.empty()) return;
     std::string out;
-    out.reserve(events.size() * 72u + 8u);
-    if (batch_frames && events.size() > 1u) {
-        out.push_back('[');
-        for (std::size_t i = 0u; i < events.size(); ++i) {
-            if (i != 0u) out.push_back(',');
-            append_serve_event_json(out, events[i]);
+    out.reserve(std::min<std::size_t>(events.size(), 4096u) * 72u + 8u);
+    for (std::size_t i = 0u; i < events.size();) {
+        auto end = i;
+        if (batch_frames) {
+            while (end < events.size() && end - i < 4096u && events[end].kind == ServeEvent::Kind::Token)
+                ++end;
         }
-        out.append("]\n");
-    } else {
-        for (const auto& event : events) {
-            append_serve_event_json(out, event);
-            out.push_back('\n');
+        if (end - i > 1u) {
+            out.push_back('[');
+            for (; i < end; ++i) {
+                append_serve_event_json(out, events[i]);
+                out.push_back(i + 1u == end ? ']' : ',');
+            }
+        } else {
+            append_serve_event_json(out, events[i++]);
+        }
+        out.push_back('\n');
+        if (out.size() >= 1024u * 1024u || i == events.size()) {
+            if (std::fwrite(out.data(), 1, out.size(), stdout) != out.size()) {
+                std::perror("serve stdout");
+                return;
+            }
+            out.clear();
         }
     }
-    std::fwrite(out.data(), 1, out.size(), stdout);
-    std::fflush(stdout);
+    if (std::fflush(stdout) != 0) std::perror("serve stdout");
 }
 
 bool decode_mask(const std::string& encoded, std::vector<uint8_t>& bytes) {
@@ -314,19 +325,15 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
     fprintf(stderr, "SHELF_SERVE_READY\n");
     fflush(stderr);
     JsonlInput input{STDIN_FILENO};
-    bool batch_frames = [] {
-        const char* value = std::getenv("SHELF_STDIO_BATCH_FRAME");
-        if (value == nullptr || value[0] == '\0') return false;
-        return std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0 &&
-               std::strcmp(value, "no") != 0;
-    }();
+    const auto prior_sigpipe = std::signal(SIGPIPE, SIG_IGN);
+    bool batch_frames = false;
     bool exit_requested = false;
-    while (!exit_requested) {
+    while (!exit_requested && !std::ferror(stdout)) {
         const bool mtp_idle = !serve->mtp_enabled() || !serve->has_mtp_active();
         const bool all_waiting = serve->all_waiting_for_mask();
         jsonl_poll_and_read(input, all_waiting && mtp_idle);
         std::string line;
-        while (jsonl_take_line(input, line)) {
+        while (!std::ferror(stdout) && jsonl_take_line(input, line)) {
             if (line.empty()) continue;
             nlohmann::json request;
             try {
@@ -612,7 +619,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                                                       : nlohmann::json(),
                        "unknown op");
         }
-        if (exit_requested || input.error ||
+        if (exit_requested || input.error || std::ferror(stdout) ||
             (input.eof && serve->all_waiting_for_mask() && !serve->has_mtp_active())) break;
         if ((serve->mtp_enabled() && serve->has_mtp_active()) || serve->has_inflight()) {
             std::vector<ServeEvent> events;
@@ -627,16 +634,20 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
     if (serve->busy()) {
         std::vector<ServeEvent> events;
         serve->cancel_all_inflight(events);
-        emit_events(events, batch_frames);
+        if (!std::ferror(stdout)) emit_events(events, batch_frames);
     }
+    if (prior_sigpipe != SIG_ERR) std::signal(SIGPIPE, prior_sigpipe);
     serve->write_final_stats();
     serve.reset();
+    const auto usage = runtime.pool_usage();
+    std::fprintf(stderr, "SERVE_POOL_USAGE kv=%u seq=%u gdn=%u\n",
+                 usage.kv_used_pages, usage.sequence_used_slots, usage.gdn_used_slots);
     auto shutdown_st = runtime.shutdown();
     if (!shutdown_st.ok()) {
         fprintf(stderr, "runtime shutdown failed: %s\n", shutdown_st.message().c_str());
         return 1;
     }
-    return input.error ? 1 : 0;
+    return input.error || std::ferror(stdout) ? 1 : 0;
 }
 
 }  // namespace shelf::app

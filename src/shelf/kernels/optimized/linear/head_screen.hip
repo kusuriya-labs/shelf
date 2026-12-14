@@ -13,11 +13,6 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#if !defined(SHELF_GPU_MCU_HSACO)
-#include <mutex>
-#include <vector>
-#endif
-
 namespace shelf::kernel {
 namespace {
 
@@ -2162,173 +2157,6 @@ hipError_t launch_head_screen_chunk(const HeadScreenArgs& a, hipStream_t stream)
     return hipGetLastError();
 }
 
-#if !defined(SHELF_GPU_MCU_HSACO)
-thread_local bool tls_draft_override = false;
-
-struct DraftBit2Entry {
-    int device = -1;
-    const void* source_codes = nullptr;
-    const uint16_t* source_scales = nullptr;
-    const uint16_t* trellis = nullptr;
-    uint32_t vocab = 0u;
-    uint32_t hidden = 0u;
-    void* bit2_codes = nullptr;
-    uint16_t* bit2_scales = nullptr;
-    std::size_t bit2_codes_bytes = 0u;
-    std::size_t bit2_scales_bytes = 0u;
-    const float* primary_logits = nullptr;
-};
-
-struct DraftBit2Cache {
-    std::mutex mu;
-    std::vector<DraftBit2Entry> entries;
-
-    void free_entry(DraftBit2Entry& e) noexcept {
-        if (e.bit2_codes != nullptr || e.bit2_scales != nullptr) {
-            int cur_dev = -1;
-            const bool have_cur = hipGetDevice(&cur_dev) == hipSuccess;
-            if (e.device >= 0 && (!have_cur || cur_dev != e.device)) {
-                (void)hipSetDevice(e.device);
-            }
-            if (e.bit2_codes != nullptr) {
-                (void)hipFree(e.bit2_codes);
-                e.bit2_codes = nullptr;
-            }
-            if (e.bit2_scales != nullptr) {
-                (void)hipFree(e.bit2_scales);
-                e.bit2_scales = nullptr;
-            }
-            e.bit2_codes_bytes = 0u;
-            e.bit2_scales_bytes = 0u;
-            if (have_cur && cur_dev >= 0 && cur_dev != e.device) {
-                (void)hipSetDevice(cur_dev);
-            }
-        }
-    }
-
-    void release_all() noexcept {
-        std::lock_guard<std::mutex> lock(mu);
-        for (auto& e : entries) {
-            free_entry(e);
-        }
-        entries.clear();
-    }
-
-    ~DraftBit2Cache() noexcept {
-        release_all();
-    }
-};
-
-DraftBit2Cache& draft_bit2_cache() noexcept {
-    static DraftBit2Cache cache;
-    return cache;
-}
-
-void prepare_companion_bit2(
-    const uint16_t* trellis,
-    const uint16_t* svh,
-    const void* source_codes,
-    const uint16_t* source_scales,
-    uint32_t vocab,
-    uint32_t hidden,
-    hipStream_t stream) {
-    if (default_draft_head_screen_mode() != HeadScreenMode::Bit2) return;
-    int dev = -1;
-    if (hipGetDevice(&dev) != hipSuccess) return;
-    const std::size_t need_codes = head_screen_codes_bytes(vocab, hidden, HeadScreenMode::Bit2);
-    const std::size_t need_scales = head_screen_scales_bytes(vocab, hidden);
-    if (need_codes == 0u || need_scales == 0u) return;
-
-    auto& cache = draft_bit2_cache();
-    void* dst_codes = nullptr;
-    uint16_t* dst_scales = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(cache.mu);
-        DraftBit2Entry* slot = nullptr;
-        for (auto& e : cache.entries) {
-            if (e.device == dev && e.source_codes == source_codes) {
-                slot = &e;
-                break;
-            }
-        }
-        if (slot == nullptr) {
-            cache.entries.push_back(DraftBit2Entry{});
-            slot = &cache.entries.back();
-            slot->device = dev;
-            slot->source_codes = source_codes;
-        }
-        slot->source_scales = source_scales;
-        slot->trellis = trellis;
-        slot->vocab = vocab;
-        slot->hidden = hidden;
-        slot->primary_logits = nullptr;
-        if (slot->bit2_codes == nullptr || slot->bit2_codes_bytes != need_codes ||
-            slot->bit2_scales == nullptr || slot->bit2_scales_bytes != need_scales) {
-            cache.free_entry(*slot);
-            void* cptr = nullptr;
-            void* sptr = nullptr;
-            if (hipMalloc(&cptr, need_codes) != hipSuccess) {
-                return;
-            }
-            if (hipMalloc(&sptr, need_scales) != hipSuccess) {
-                (void)hipFree(cptr);
-                return;
-            }
-            slot->bit2_codes = cptr;
-            slot->bit2_scales = static_cast<uint16_t*>(sptr);
-            slot->bit2_codes_bytes = need_codes;
-            slot->bit2_scales_bytes = need_scales;
-        }
-        dst_codes = slot->bit2_codes;
-        dst_scales = slot->bit2_scales;
-    }
-
-    const dim3 grid(vocab >> 7u, hidden >> 7u);
-    build_head_screen_bit2_kernel<<<grid, 128, 0, stream>>>(
-        reinterpret_cast<const uint32_t*>(trellis), svh,
-        static_cast<uint4*>(dst_codes), dst_scales, vocab, hidden);
-    (void)hipGetLastError();
-}
-
-bool resolve_companion_bit2_launch(const HeadScreenArgs& a, HeadScreenArgs& out) noexcept {
-    if (a.mode != HeadScreenMode::Bit3) return false;
-    if (default_draft_head_screen_mode() != HeadScreenMode::Bit2) return false;
-    int dev = -1;
-    if (hipGetDevice(&dev) != hipSuccess) return false;
-
-    auto& cache = draft_bit2_cache();
-    std::lock_guard<std::mutex> lock(cache.mu);
-    for (auto& e : cache.entries) {
-        if (e.device != dev || e.source_codes != a.screen_codes) continue;
-        if (e.bit2_codes == nullptr || e.bit2_scales == nullptr) return false;
-        if (e.vocab != a.vocab || e.hidden != a.hidden || e.trellis != a.trellis) return false;
-        bool use_draft = a.is_draft || tls_draft_override;
-        if (!use_draft) {
-            if (e.primary_logits == nullptr) {
-                e.primary_logits = a.logits;
-                return false;
-            }
-            if (e.primary_logits == a.logits) {
-                return false;
-            }
-            use_draft = true;
-        }
-        if (!use_draft) return false;
-        out = a;
-        out.screen_codes = e.bit2_codes;
-        out.screen_scales = e.bit2_scales;
-        out.mode = HeadScreenMode::Bit2;
-        if (out.hot != 0u) {
-            const uint32_t nb = a.vocab >> 7u;
-            const uint32_t dhot = std::min(default_draft_head_screen_hot(), nb);
-            if (dhot < out.hot) out.hot = dhot;
-        }
-        return true;
-    }
-    return false;
-}
-#endif
-
 }
 
 HeadScreenMode parse_head_screen_mode(const char* value, HeadScreenMode fallback) noexcept {
@@ -2337,10 +2165,6 @@ HeadScreenMode parse_head_screen_mode(const char* value, HeadScreenMode fallback
         std::strcmp(value, "false") == 0 || std::strcmp(value, "no") == 0 ||
         std::strcmp(value, "none") == 0) {
         return HeadScreenMode::Off;
-    }
-    if (std::strcmp(value, "2") == 0 || std::strcmp(value, "bit2") == 0 ||
-        std::strcmp(value, "2bit") == 0) {
-        return HeadScreenMode::Bit2;
     }
     if (std::strcmp(value, "1") == 0 || std::strcmp(value, "on") == 0 ||
         std::strcmp(value, "true") == 0 || std::strcmp(value, "3") == 0 ||
@@ -2367,7 +2191,8 @@ uint32_t default_head_screen_hot() noexcept {
 
 HeadScreenMode default_draft_head_screen_mode() noexcept {
     const char* value = std::getenv("SHELF_MTP_DRAFT_HEAD_SCREEN_MODE");
-    return parse_head_screen_mode(value, HeadScreenMode::Bit3);
+    return value != nullptr && std::strcmp(value, "bit2") == 0
+        ? HeadScreenMode::Bit2 : HeadScreenMode::Bit3;
 }
 
 uint32_t default_draft_head_screen_hot() noexcept {
@@ -2380,21 +2205,6 @@ uint32_t default_draft_head_screen_hot() noexcept {
     if (parsed > kHeadScreenDraftMaxHot) return kHeadScreenDraftMaxHot;
     return static_cast<uint32_t>(parsed);
 }
-
-#if !defined(SHELF_GPU_MCU_HSACO)
-void release_head_screen_draft_cache() noexcept {
-    draft_bit2_cache().release_all();
-}
-
-ScopedHeadScreenDraftOverride::ScopedHeadScreenDraftOverride(bool active) noexcept
-    : prev(tls_draft_override) {
-    tls_draft_override = active;
-}
-
-ScopedHeadScreenDraftOverride::~ScopedHeadScreenDraftOverride() noexcept {
-    tls_draft_override = prev;
-}
-#endif
 
 std::size_t head_screen_codes_bytes(uint32_t vocab, uint32_t hidden, HeadScreenMode mode) noexcept {
     if ((mode != HeadScreenMode::Bit3 && mode != HeadScreenMode::Bit2) ||
@@ -2457,17 +2267,12 @@ hipError_t build_head_screen_exl3_mul24(
     build_head_screen_kernel<<<grid, 128, 0, stream>>>(
         reinterpret_cast<const uint32_t*>(trellis), svh,
         static_cast<uint4*>(codes), scales, vocab, hidden);
-    const hipError_t err = hipGetLastError();
-#if !defined(SHELF_GPU_MCU_HSACO)
-    if (err == hipSuccess) {
-        prepare_companion_bit2(trellis, svh, codes, scales, vocab, hidden, stream);
-    }
-#endif
-    return err;
+    return hipGetLastError();
 }
 
 hipError_t launch_head_screen_exl3_mul24(const HeadScreenArgs& a, hipStream_t stream) {
-    if (a.screen_codes == nullptr || a.screen_scales == nullptr ||
+    if ((a.mode == HeadScreenMode::Bit2 && !a.is_draft) ||
+        a.screen_codes == nullptr || a.screen_scales == nullptr ||
         (a.hot != 0u && (a.trellis == nullptr || a.svh == nullptr)) ||
         a.activations == nullptr || a.act_scales == nullptr ||
         a.logits == nullptr || a.scratch == nullptr ||
@@ -2482,12 +2287,6 @@ hipError_t launch_head_screen_exl3_mul24(const HeadScreenArgs& a, hipStream_t st
         (a.vocab >> 7u) > kHeadScreenMaxBlocks) {
         return hipErrorInvalidValue;
     }
-#if !defined(SHELF_GPU_MCU_HSACO)
-    HeadScreenArgs resolved{};
-    if (resolve_companion_bit2_launch(a, resolved)) {
-        return launch_head_screen_chunk(resolved, stream);
-    }
-#endif
     return launch_head_screen_chunk(a, stream);
 }
 

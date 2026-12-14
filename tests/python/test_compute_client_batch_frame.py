@@ -8,6 +8,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -61,6 +62,12 @@ for raw in sys.stdin:
             sys.stdout.write(json.dumps({"event": "batch", "events": "not-a-list"}) + "\n")
             sys.stdout.flush()
             continue
+        if mode == "grammar":
+            assert req["grammar"] and req["bitmask"] == "start"
+            flush_events([{"event": "draft", "request_id": rid, "round_id": 0, "draft_tokens": [1, 2]},
+                          {"event": "token", "request_id": rid, "token_id": 1, "need_mask": False},
+                          {"event": "token", "request_id": rid, "token_id": 2}])
+            continue
         if mode == "mixed_error":
             events = []
             if rid % 2 == 0:
@@ -108,6 +115,14 @@ for raw in sys.stdin:
             "finish_reason": "stop",
         })
         flush_events(events)
+    elif op == "draft_masks":
+        assert req["valid_prefix"] == 2 and req["bitmasks"] == ["a", "b"]
+        assert req["round_id"] == 0
+        mask_ready = True
+    elif op == "mask":
+        assert mask_ready and req["bitmask"] == "next"
+        flush_events([{"event": "done", "request_id": req["request_id"],
+                       "generated_ids": [1, 2], "finish_reason": "stop"}])
     elif op == "cancel":
         rid = req["request_id"]
         active.pop(rid, None)
@@ -139,7 +154,9 @@ class ByteSplitTokenizer:
             7: b"\x9e",
             8: b"\xf0\x9f",
             9: b"\x9a\x80",
-            10: b" STOP_HERE tail",
+            10: b" ST",
+            11: b"OP_",
+            12: b"HERE tail",
             99: b"</think>",
         }
         self.all_special_ids = []
@@ -355,7 +372,7 @@ class TestComputeClientBatchFrame(unittest.TestCase):
                     self.assertIsNotNone(done_ev)
                     self.assertEqual(done_ev.completion_tokens, len(seq))
 
-                    stop_seq = [1, 2, 3, 4, 10]
+                    stop_seq = [1, 2, 3, 4, 10, 11, 12, 1, 1]
                     stop_req = openai_protocol.ChatRequest(
                         model="test-model",
                         messages=[{"role": "user", "content": "hi"}],
@@ -384,10 +401,50 @@ class TestComputeClientBatchFrame(unittest.TestCase):
                     self.assertEqual("".join(stop_parts), "Hello 日 ")
                     self.assertIsNotNone(stop_done)
                     self.assertEqual(stop_done.finish_reason, "stop")
+                    self.assertEqual(stop_done.completion_tokens, 7)
+                    self.assertEqual(client.inflight, 0)
                 finally:
                     await client.shutdown()
 
-        asyncio.run(run())
+        with patch.object(chat_service.codec, "_stream_token_bytes", lambda tok: tok._table.__getitem__):
+            asyncio.run(run())
+
+    def test_grammar_draft_masks_and_json_tokens(self):
+        class Grammar:
+            after_reasoning = False
+
+            def __init__(self):
+                self.accepted = []
+
+            def accept(self, token):
+                self.accepted.append(token)
+                return True
+
+            def next_mask(self):
+                return "next" if self.accepted else "start"
+
+            def draft_masks(self, tokens):
+                self.draft = tokens
+                return len(tokens), ["a", "b"]
+
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                script = Path(tmp) / "fake.py"
+                script.write_text(FAKE_BATCH_COMPUTE, encoding="utf-8")
+                client = compute_client.AsyncComputeClient([sys.executable, "-I", str(script), "grammar"])
+                await client.start()
+                try:
+                    grammar = Grammar()
+                    events = [ev async for ev in client.generate_stream_batched([7], 2, grammar=grammar)]
+                    self.assertEqual(grammar.accepted, [1, 2])
+                    self.assertEqual(grammar.draft, [1, 2])
+                    self.assertEqual(events[:2], [{"token_ids": (1,)}, {"token_ids": (2,)}])
+                    self.assertEqual(events[-1]["done"]["generated_ids"], [1, 2])
+                    self.assertEqual(client.inflight, 0)
+                finally:
+                    await client.shutdown()
+
+        asyncio.run(asyncio.wait_for(run(), 10))
 
 
 if __name__ == "__main__":

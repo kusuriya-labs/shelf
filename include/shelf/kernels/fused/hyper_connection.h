@@ -72,6 +72,7 @@ struct HyperUpMixArgs {
     const float* act_scales = nullptr;
     uint32_t act_scales_stride = 0;
     uint32_t act_is_int8_g32 = 0;
+    bool allow_small_wmma = false;
 };
 
 struct HyperApplyRmsNormArgs {
@@ -121,6 +122,8 @@ struct HyperReadWorkState {
     uint32_t projection_next;
     uint32_t projection_done;
     uint32_t retired;
+    uint32_t reduce_next;
+    uint32_t reduce_done;
 };
 
 struct HyperReadFusedArgs {
@@ -150,6 +153,7 @@ struct HyperReadFusedArgs {
     float inject_scale = 2.0f;
     float inject_inv_hc = 0.25f;
     uint32_t sigmoid_gate = 1;
+    bool allow_split_k = false;
 };
 
 bool hyper_up_mix_wide_eligible(const HyperUpMixArgs& args) noexcept;

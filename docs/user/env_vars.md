@@ -121,6 +121,8 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_HEAD_SCREEN` | `3bit` | compute / server / runtime | 単一 GPU・非分割の EXL3-INT8 6-bit `lm_head` に対して、起動時に 3-bit テーブルを構築する。1〜64 行の語彙射影で上位ブロックを選び、元の 6-bit 重みで精査する。65 行以上はフル 6-bit を使う。未設定または `1` / `on` / `true` / `3bit` で有効。`0` / `off` / `false` でフル 6-bit 経路へ戻す（`shelf-bench quality` / `pp`・`--dump-logits` 等では自動でフル 6-bit へ切替） |
 | `SHELF_HEAD_SCREEN_HOT` | `32` | compute / server / runtime | `SHELF_HEAD_SCREEN` 有効時に 元の重みで精査するブロック数（`0..128`）。1 ブロックは 128 語で、既定値は 4,096 語に相当する。`0` は 3-bit 近似のみを使う |
 | `SHELF_MTP_COARSE_HEAD` | `1` | compute / server / runtime | `0` で MTP ドラフト側の語彙空間 screen 経路のみを無効化する（`SHELF_HEAD_SCREEN=off` の場合は常に無効） |
+| `SHELF_MTP_DRAFT_HEAD_SCREEN_MODE` | `bit3` | compute / server / bench | `bit2` を明示すると、非分割の MTP ドラフト専用に 2-bit の語彙表を構築する。その他の値は `bit3`。Target には適用しない。`SHELF_HEAD_SCREEN=off`、`SHELF_MTP_COARSE_HEAD=0`、厳密な logits が必要な場合は無効 |
+| `SHELF_MTP_DRAFT_HEAD_SCREEN_HOT` | `16` | compute / server / bench | `bit2` 時の精査ブロック数の上限。十進整数を 8〜64 に制限し、不正な入力は 16 とする。既存のドラフト精査数と語彙ブロック数を超えない |
 | `SHELF_MTP_COARSE_HEAD_KEEP` | 未設定 | compute / server / runtime | 設定時は MTP ドラフト側の 6-bit 精査ブロック数を `SHELF_HEAD_SCREEN_HOT` より優先して上書きする |
 | `SHELF_MTP_KV_DTYPE` | 未設定 | compute / server / runtime | MTP ドラフター専用 KV キャッシュ形式を `bf16` / `fp8` / `rotg4` で上書きする（未設定・空文字・未対応値では target が `rotg4` のとき既定で `fp8`、それ以外は target と同一） |
 | `SHELF_MOE_SERIAL_VERIFY` | `0` | compute | `1` で qwen35moe と Qwen4-35B-A3B の単発 greedy 生成時に、MTP とツリーを使わない DFlash2 の候補を 1 行ずつ検証する。既定では候補をまとめて検証する |

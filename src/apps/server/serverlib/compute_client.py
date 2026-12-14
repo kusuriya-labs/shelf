@@ -1,7 +1,7 @@
 """Async JSONL client for ``shelf-compute --serve-stdio``.
 
 One compute process is started per server instance and held for its lifetime.
-The protocol is one JSON object per line. A single stdout reader task routes
+Each line holds an event or a negotiated array of events. One reader routes
 events to per-request mailboxes by ``request_id``; events without a request ID
 (pong / shutdown) go to a control queue. Exactly one stdout consumer and one
 stdin writer exist per process.
@@ -325,14 +325,10 @@ class AsyncComputeClient:
                 for event in events:
                     self._dispatch_event(event)
 
-                if len(events) > 1:
+                burst += len(events)
+                if burst >= _READER_BURST_YIELD:
                     burst = 0
                     await asyncio.sleep(0)
-                else:
-                    burst += 1
-                    if burst >= _READER_BURST_YIELD:
-                        burst = 0
-                        await asyncio.sleep(0)
         except asyncio.CancelledError:
             raise
         except ComputeError as exc:
@@ -630,6 +626,9 @@ class AsyncComputeClient:
                     return done
         raise ComputeProtocolError("compute stream ended without a terminal event")
 
+    def generate_stream_batched(self, *args, **kwargs) -> AsyncIterator[dict]:
+        return self.generate_stream(*args, **kwargs, _batched=True)
+
     async def generate_stream(
         self,
         input_ids: list[int],
@@ -649,115 +648,10 @@ class AsyncComputeClient:
         presence_penalty: float = 0.0,
         reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
         prefix_cache_save_hint: int = 0,
+        *,
+        _batched: bool = False,
     ) -> AsyncIterator[dict]:
-        """Yield ``{"token_id": N}`` events, then one ``{"done": event}``.
-
-        Each stream owns its request mailbox. If the consumer abandons the
-        stream, only this request is cancelled and its terminal event is drained
-        before the in-flight slot is released. Other requests are unaffected.
-        """
-        if grammar is not None and ignore_eos:
-            raise ComputeInvalidArgument("ignore_eos is incompatible with structured output")
-        request_id, mailbox = await self._begin_request()
-
-        sent = False
-        completed = False
-        grammar_waiting_for_reasoning = grammar is not None and grammar.after_reasoning
-        last_draft_round = -1
-
-        try:
-            await self._send_generate(
-                request_id, input_ids, max_new_tokens, temperature,
-                top_p, min_p, top_k, seed, prefix_cache_checkpoint_position,
-                reasoning_budget_tokens, reasoning_close_token, grammar,
-                ignore_eos=ignore_eos, post_thinking=post_thinking,
-                reasoning_open_token=reasoning_open_token,
-                presence_penalty=presence_penalty,
-                reasoning_soft_close_tokens=reasoning_soft_close_tokens,
-                prefix_cache_save_hint=prefix_cache_save_hint)
-
-            sent = True
-
-            while True:
-                event = await mailbox.get()
-
-                if isinstance(event, Exception):
-                    raise event
-
-                kind = event.get("event")
-
-                if kind == "token":
-                    token = int(event["token_id"])
-                    if grammar_waiting_for_reasoning:
-                        if token == reasoning_close_token:
-                            grammar_waiting_for_reasoning = False
-                            if event.get("need_mask", True):
-                                await self._send({"op": "mask", "request_id": request_id,
-                                                  "bitmask": grammar.next_mask()})
-                    elif grammar is not None and grammar.accept(token):
-                        if event.get("need_mask", True):
-                            await self._send({"op": "mask", "request_id": request_id,
-                                              "bitmask": grammar.next_mask()})
-                    yield {
-                        "token_id": token
-                    }
-
-                elif kind == "draft":
-                    round_id = event.get("round_id")
-                    tokens = event.get("draft_tokens")
-                    if (grammar is None or grammar_waiting_for_reasoning or
-                        isinstance(round_id, bool) or not isinstance(round_id, int) or round_id < 0 or
-                        not isinstance(tokens, list) or
-                        any(isinstance(token, bool) or not isinstance(token, int) for token in tokens)):
-                        raise ComputeProtocolError("invalid draft event")
-                    if round_id <= last_draft_round:
-                        continue
-                    last_draft_round = round_id
-                    valid_prefix, rows = grammar.draft_masks(tokens)
-                    await self._send({"op": "draft_masks", "request_id": request_id,
-                                      "round_id": round_id, "valid_prefix": valid_prefix,
-                                      "bitmasks": rows})
-
-                elif kind == "error":
-                    completed = True
-                    raise self._error_from_event(event)
-
-                elif kind == "done":
-                    completed = True
-                    yield {
-                        "done": event
-                    }
-                    return
-
-        finally:
-            try:
-                if sent and not completed:
-                    await self.cancel(request_id)
-                    await self._drain_terminal(mailbox)
-            finally:
-                await self._end_request(request_id)
-
-    async def generate_stream_batched(
-        self,
-        input_ids: list[int],
-        max_new_tokens: int,
-        temperature: float = 0.0,
-        top_p: float = 1.0,
-        min_p: float = 0.0,
-        top_k: int = 0,
-        seed: Optional[int] = None,
-        prefix_cache_checkpoint_position: int = 0,
-        reasoning_budget_tokens: int = 0,
-        reasoning_close_token: int = -1,
-        grammar=None,
-        ignore_eos: bool = False,
-        post_thinking: Optional[dict] = None,
-        reasoning_open_token: int = -1,
-        presence_penalty: float = 0.0,
-        reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
-        prefix_cache_save_hint: int = 0,
-    ) -> AsyncIterator[dict]:
-        """Yield coalesced ``{"token_ids": (N, ...)}`` bursts, then one ``{"done": event}``."""
+        """各リクエストのトークンと終端を順に返し、中断時はそのリクエストだけを解放する。"""
         if grammar is not None and ignore_eos:
             raise ComputeInvalidArgument("ignore_eos is incompatible with structured output")
         request_id, mailbox = await self._begin_request()
@@ -795,9 +689,9 @@ class AsyncComputeClient:
 
                 if kind == "token":
                     token = int(event["token_id"])
-                    if grammar is None:
+                    if _batched and grammar is None:
                         batch = [token]
-                        while not mailbox.empty():
+                        while len(batch) < 64 and not mailbox.empty():
                             nxt = mailbox.get_nowait()
                             if isinstance(nxt, dict) and nxt.get("event") == "token":
                                 batch.append(int(nxt["token_id"]))
@@ -812,11 +706,11 @@ class AsyncComputeClient:
                                 if event.get("need_mask", True):
                                     await self._send({"op": "mask", "request_id": request_id,
                                                       "bitmask": grammar.next_mask()})
-                        elif grammar.accept(token):
+                        elif grammar is not None and grammar.accept(token):
                             if event.get("need_mask", True):
                                 await self._send({"op": "mask", "request_id": request_id,
                                                   "bitmask": grammar.next_mask()})
-                        yield {"token_ids": (token,)}
+                        yield {"token_ids": (token,)} if _batched else {"token_id": token}
 
                 elif kind == "draft":
                     round_id = event.get("round_id")
@@ -845,12 +739,10 @@ class AsyncComputeClient:
 
         finally:
             try:
-                if sent and not completed:
-                    if isinstance(pending, dict) and pending.get("event") in ("done", "error"):
-                        pass
-                    else:
-                        await self.cancel(request_id)
-                        await self._drain_terminal(mailbox)
+                terminal = isinstance(pending, dict) and pending.get("event") in ("done", "error")
+                if sent and not completed and not terminal:
+                    await self.cancel(request_id)
+                    await self._drain_terminal(mailbox)
             finally:
                 await self._end_request(request_id)
 

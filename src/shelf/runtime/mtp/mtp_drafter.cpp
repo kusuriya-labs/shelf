@@ -2121,9 +2121,16 @@ Result<Executor> create_draft_executor(
     executor_config.gdn_key_heads = geometry.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(geometry.linear_num_key_heads) : 16u;
     executor_config.backend = ::shelf::runtime::DecodeBackend::Hip;
-    const bool build_unsplit_coarse =
-        tp == nullptr && tp_hook != nullptr && target != nullptr &&
-        target->head_screen_source == nullptr && coarse_head;
+    executor_config.mtp_draft = true;
+    const bool shareable_head = target != nullptr && target->head_screen_source != nullptr &&
+        coarse_head && tp_hook == nullptr && input.coarse_lm_head != nullptr &&
+        !input.coarse_lm_head->partition && input.coarse_lm_head->codes.ndim() != 0u &&
+        input.coarse_lm_head->codes.data() == target->head_screen_source;
+    const bool own_bit2 = shareable_head &&
+        kernel::default_draft_head_screen_mode() == kernel::HeadScreenMode::Bit2;
+    const bool build_unsplit_coarse = own_bit2 ||
+        (tp == nullptr && tp_hook != nullptr && target != nullptr &&
+         target->head_screen_source == nullptr && coarse_head);
     executor_config.disable_head_screen = !build_unsplit_coarse;
     auto executor = create_executor(std::move(definition), slot_pool,
                                     gdn_pool, kv_pool, arena);
@@ -2188,12 +2195,12 @@ Result<Executor> create_draft_executor(
             if (sharded_head_out != nullptr) *sharded_head_out = sharded;
         }
     } else if (build_unsplit_coarse && executor.value().head_screen_source != nullptr) {
-        executor.value().head_screen_hot = std::min(
-            mtp_head_screen_hot(), static_cast<uint32_t>(geometry.vocab_size / 128u));
-    } else if (target != nullptr && target->head_screen_source != nullptr && coarse_head &&
-               tp_hook == nullptr && input.coarse_lm_head != nullptr &&
-               !input.coarse_lm_head->partition && input.coarse_lm_head->codes.ndim() != 0u &&
-               input.coarse_lm_head->codes.data() == target->head_screen_source) {
+        auto& draft = executor.value();
+        const auto hot = draft.head_screen_mode == kernel::HeadScreenMode::Bit2
+            ? std::min(mtp_head_screen_hot(), kernel::default_draft_head_screen_hot())
+            : mtp_head_screen_hot();
+        draft.head_screen_hot = std::min(hot, static_cast<uint32_t>(geometry.vocab_size / 128u));
+    } else if (shareable_head) {
         auto& draft = executor.value();
         draft.head_screen_codes = target->head_screen_codes;
         draft.head_screen_scales = target->head_screen_scales;

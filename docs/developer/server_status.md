@@ -28,6 +28,14 @@ shelf-compute --serve-stdio   (token IDs in / token IDs out)
 起動順は model processor load → compute subprocess 起動 → `ping` → capability 取得 →
 HTTP listen である。server が ready になるまで port を accept しない。
 
+`ping` で `batch_frames: true` を要求すると、対応する compute は `pong` の
+`capabilities.batch_frames` で対応を通知する。連続するトークンのイベントは最大 4,096 件ずつ
+JSON 配列 1 行で返せる。単一イベントと終端は従来のオブジェクト形式を使う。
+要求がなければ各行は単一の JSON オブジェクトとなる。`false` で配列を停止できる。
+サーバーはリクエストごとに受信済みのトークンを最大 64 件までまとめ、次の到着を待たずに
+デコードする。停止文字列または文法制約がある場合は 1 トークンずつ処理する。
+compute 終了時の `SERVE_POOL_USAGE` は配信制御の解放後に残った KV ページ数とシーケンス、GDN の使用スロット数を示す。
+
 Qwen4 と、padding・truncation などのバックエンド設定を変更せずに使える Qwen2Tokenizer / TokenizersBackend は、プロンプトの準備を上限付きで並行実行する。PLaMo 3 と独自 tokenizer は直列で処理する。構造化出力では、文法コンパイラの初期化とコンパイルをロックで保護する。
 
 長い入力を JSON に変換する際はトークン列を分割し、チャンク間でイベントループに制御を戻す。compute の標準入力には、書き込みロックの下でリクエストごとに改行を含む 1 行を渡す。

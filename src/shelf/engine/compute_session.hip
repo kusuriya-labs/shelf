@@ -812,9 +812,16 @@ std::size_t ComputeSession::drafter_reserve_bytes(
             mtp_request.rope_profile = *state.config_.rope_profile;
         }
         if (state.model_ == nullptr && state.borrowed_model_ == nullptr) return 0u;
-        return models::mtp_drafter_reserve_bytes(
+        auto bytes = models::mtp_drafter_reserve_bytes(
             state.model(), mtp_request, state.config_.mtp_serve,
             mtp_batch_requests(mtp_request.num_drafts));
+        if (bytes != 0u && target_plan.head_screen_mode == kernel::HeadScreenMode::Bit3 &&
+            runtime::mtp::mtp_coarse_head_enabled() &&
+            kernel::default_draft_head_screen_mode() == kernel::HeadScreenMode::Bit2) {
+            const auto& head = target_plan.host_weight_slots[target_plan.head_screen_weight_slot];
+            bytes += kernel::head_screen_table_bytes(head.rows, head.cols, kernel::HeadScreenMode::Bit2) + 512u;
+        }
+        return bytes;
     }
     if (!state.config_.draft_config_ready) {
         if (state.config_.ngram.enabled &&

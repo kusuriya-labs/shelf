@@ -337,6 +337,7 @@ struct HostExecutionContext {
     const void* head_screen_source = nullptr;
     ::shelf::kernel::HeadScreenMode head_screen_mode = ::shelf::kernel::HeadScreenMode::Off;
     uint32_t head_screen_hot = 0;
+    bool mtp_draft = false;
     void* moe_persistent_ctrl = nullptr;
     uint64_t moe_persistent_ctrl_bytes = 0;
     float* qsa_scores = nullptr;

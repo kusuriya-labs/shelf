@@ -804,7 +804,8 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
                 dst.row_stride,
                 screen_hot,
                 ctx.head_screen_mode,
-                false};
+                false,
+                ctx.mtp_draft};
             herr = ::shelf::kernel::launch_head_screen_exl3_mul24(screen_args, stream);
         }
         if (herr != hipSuccess)
@@ -1558,6 +1559,7 @@ Result<OptimizedLaunchResult> try_launch_linear_hyper_up_mix(
     }
 
     ::shelf::kernel::HyperUpMixArgs args{};
+    args.allow_small_wmma = ctx.mtp_draft && ctx.head_screen_mode == ::shelf::kernel::HeadScreenMode::Bit2;
     args.up_weight = up_weight;
     args.input = input_ptr;
     args.normed = normed.value().ptr;
