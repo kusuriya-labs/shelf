@@ -244,9 +244,11 @@ struct alignas(64) McuMtpVerifyPayload {
     mcu::McuMtpDraftStepArgs bg2_step_args{};
     mcu::McuPleGatherArgs ple_gather_args{};
     mcu::McuShadowNgramState shadow_ngram{};
+    mcu::McuTop2TreeState top2_tree{};
 
     int32_t verify_tokens_dev[8]{};
     uint32_t verify_positions_dev[8]{};
+    uint32_t verify_rope_positions_dev[8]{};
     int32_t draft0_tokens_dev[8]{};
     uint32_t draft0_positions_dev[8]{};
     int32_t draft1_tokens_dev[8]{};
@@ -1210,6 +1212,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         p.verify_tokens_dev[0] = tail->initial_pending_token;
         for (uint32_t i = 0u; i <= tail->drafts; ++i) {
             p.verify_positions_dev[i] = tail->cur_target_pos + i;
+            p.verify_rope_positions_dev[i] = tail->cur_target_pos + i;
         }
         for (uint32_t i = 0u; i < tail->draft0_rows && i < 4u; ++i) {
             p.draft0_tokens_dev[i] = tail->draft0_tokens[i];
@@ -1217,7 +1220,8 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         }
         p.verify_args.token_ids = rt->dev_payload->verify_tokens_dev;
         p.verify_args.positions = rt->dev_payload->verify_positions_dev;
-        p.verify_args.rope_positions = rt->dev_payload->verify_positions_dev;
+        p.verify_args.rope_positions = rt->dev_payload->verify_rope_positions_dev;
+        p.verify_args.tree_branch_leaf = 0u;
 
         for (uint32_t i = 0u; i < tail->draft_weight_count && i < 32u; ++i) {
             p.draft_weights_dev[i] = tail->draft_weights_host[i];
@@ -1397,6 +1401,51 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             p.shadow_ngram.hits_full_skip = 0u;
         }
 
+        static const bool top2_probe_enabled = [] {
+            const char* env = std::getenv("SHELF_MCU_TOP2_PROBE");
+            return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+        }();
+        static const bool top2_tree_enabled = [] {
+            const char* env = std::getenv("SHELF_MCU_MTP_TOP2_TREE");
+            return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+        }();
+        static const float top2_margin_th = [] {
+            const char* env = std::getenv("SHELF_MCU_TOP2_TH");
+            return (env != nullptr && env[0] != '\0') ? std::strtof(env, nullptr) : 1.0f;
+        }();
+        static const float top2_margin_th_d1 = [] {
+            const char* env = std::getenv("SHELF_MCU_TOP2_TH1");
+            return (env != nullptr && env[0] != '\0') ? std::strtof(env, nullptr) : 2.0f;
+        }();
+        const bool kv_copy_ok =
+            (base_verify_args.kv_dtype == krn::KVCacheDType::FP8_E4M3 &&
+             base_verify_args.k_rotg4_pool_mut != nullptr &&
+             base_verify_args.v_rotg4_pool_mut != nullptr &&
+             base_verify_args.rotg4_page_tokens > 0u) ||
+            (base_verify_args.kv_dtype == krn::KVCacheDType::BF16 &&
+             base_verify_args.kv_bf16.k_pool != nullptr &&
+             base_verify_args.kv_bf16.v_pool != nullptr &&
+             base_verify_args.kv_bf16.page_tokens > 0u) ||
+            (base_verify_args.kv_dtype == krn::KVCacheDType::ROTG4 &&
+             base_verify_args.k_rotg4_pool_mut != nullptr &&
+             base_verify_args.v_rotg4_pool_mut != nullptr &&
+             base_verify_args.k_rotg4_host_pool == nullptr &&
+             base_verify_args.rotg4_page_tokens > 0u);
+        if (top2_probe_enabled || top2_tree_enabled) {
+            p.top2_tree.enabled = 1u;
+            p.top2_tree.tree_enabled = top2_tree_enabled ? 1u : 0u;
+            p.top2_tree.margin_thresh = top2_margin_th;
+            p.top2_tree.margin_thresh_d1 = top2_margin_th_d1;
+            p.top2_tree.sink_tokens =
+                (base_verify_args.kv_dtype == krn::KVCacheDType::ROTG4)
+                    ? base_verify_args.rotg4_format.sink_tokens
+                    : 0u;
+            p.top2_tree.kv_copy_eligible = kv_copy_ok ? 1u : 0u;
+            p.top2_tree.d0_top2_tok = -1;
+            p.top2_tree.d1_top2_tok = -1;
+            p.top2_tree.tree_active = 0u;
+        }
+
         const std::size_t uc_off1 = head_screen_unique_count_offset(1u, vocab, hidden, draft_hot);
         const auto* uc1_ptr =
             reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(rt->hs_scratch) + uc_off1);
@@ -1414,6 +1463,8 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             sa.unique_count = uc1_ptr;
             sa.verify_tokens_dev = rt->dev_payload->verify_tokens_dev;
             sa.verify_positions_dev = rt->dev_payload->verify_positions_dev;
+            sa.verify_rope_positions_dev = rt->dev_payload->verify_rope_positions_dev;
+            sa.verify_tree_branch_leaf_ptr = &rt->dev_payload->verify_args.tree_branch_leaf;
             sa.ple_gather_args = run_ple_auto ? &rt->dev_payload->ple_gather_args : nullptr;
             sa.verify_rows_ptr = &rt->dev_payload->verify_args.rows;
             sa.head_rows_ptr = &rt->dev_payload->head_args.rows;
@@ -1439,6 +1490,8 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         p.draft0_step_args.branch_flag_ptr = &rt->dev_payload->branch_d0_flag;
         p.draft0_step_args.shadow_ngram =
             p.shadow_ngram.enabled != 0u ? &rt->dev_payload->shadow_ngram : nullptr;
+        p.draft0_step_args.top2_tree =
+            p.top2_tree.enabled != 0u ? &rt->dev_payload->top2_tree : nullptr;
         p.draft0_step_args.step_idx = 0u;
         p.draft0_step_args.margin_thresh = dyn_k_th1;
 
@@ -1450,12 +1503,16 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         p.draft1_step_args.branch_flag_ptr = &rt->dev_payload->branch_d1_flag;
         p.draft1_step_args.shadow_ngram =
             p.shadow_ngram.enabled != 0u ? &rt->dev_payload->shadow_ngram : nullptr;
+        p.draft1_step_args.top2_tree =
+            p.top2_tree.enabled != 0u ? &rt->dev_payload->top2_tree : nullptr;
         p.draft1_step_args.step_idx = 1u;
         p.draft1_step_args.margin_thresh = dyn_k_th3;
 
         fill_step_common(p.draft2_step_args);
         p.draft2_step_args.cur_draft_args = &rt->dev_payload->draft2_args;
         p.draft2_step_args.next_draft_args = nullptr;
+        p.draft2_step_args.top2_tree =
+            p.top2_tree.enabled != 0u ? &rt->dev_payload->top2_tree : nullptr;
         p.draft2_step_args.step_idx = 5u;
 
         fill_step_common(p.bg0_step_args);
@@ -1464,6 +1521,8 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         p.bg0_step_args.branch_flag_ptr = &rt->dev_payload->branch_bg0_flag;
         p.bg0_step_args.shadow_ngram =
             p.shadow_ngram.enabled != 0u ? &rt->dev_payload->shadow_ngram : nullptr;
+        p.bg0_step_args.top2_tree =
+            p.top2_tree.enabled != 0u ? &rt->dev_payload->top2_tree : nullptr;
         p.bg0_step_args.step_idx = 2u;
 
         p.bg1_step_args.ple_gather_args = run_ple_auto ? &rt->dev_payload->ple_gather_args : nullptr;
@@ -1550,6 +1609,39 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     p.rollback_args.ple_history_elems =
         static_cast<uint32_t>(base_verify_args.ple_conv_history_stride * krn::kQwen4_35bPleConvHist);
     p.rollback_args.slot = tail->slot;
+    p.rollback_args.kv_copy_pending = 0u;
+    p.rollback_args.kv_copy_num_layers = qsa.num_qsa_states;
+    p.rollback_args.kv_block_table = base_verify_args.table.block_tables;
+    p.rollback_args.kv_block_table_stride = base_verify_args.table.block_table_stride;
+    if (base_verify_args.kv_dtype == krn::KVCacheDType::FP8_E4M3) {
+        p.rollback_args.kv_copy_dtype = 1u;
+        p.rollback_args.kv_copy_kv_heads = base_verify_args.rotg4_kv_heads;
+        p.rollback_args.kv_copy_page_tokens = base_verify_args.rotg4_page_tokens;
+        p.rollback_args.kv_copy_num_pages = base_verify_args.rotg4_num_pages;
+        p.rollback_args.kv_k_pool = base_verify_args.k_rotg4_pool_mut;
+        p.rollback_args.kv_v_pool = base_verify_args.v_rotg4_pool_mut;
+        p.rollback_args.kv_k_scales = reinterpret_cast<float*>(base_verify_args.k_rotg4_host_pool_mut);
+        p.rollback_args.kv_v_scales = reinterpret_cast<float*>(base_verify_args.v_rotg4_host_pool_mut);
+    } else if (base_verify_args.kv_dtype == krn::KVCacheDType::BF16) {
+        p.rollback_args.kv_copy_dtype = 0u;
+        p.rollback_args.kv_copy_kv_heads = base_verify_args.qsa_kv_heads;
+        p.rollback_args.kv_copy_page_tokens = base_verify_args.kv_bf16.page_tokens;
+        p.rollback_args.kv_copy_num_pages = base_verify_args.kv_bf16.num_pages;
+        p.rollback_args.kv_k_pool = reinterpret_cast<uint8_t*>(base_verify_args.kv_bf16.k_pool);
+        p.rollback_args.kv_v_pool = reinterpret_cast<uint8_t*>(base_verify_args.kv_bf16.v_pool);
+        p.rollback_args.kv_bf16_elems_per_layer = base_verify_args.kv_bf16.elems_per_layer;
+        p.rollback_args.kv_bf16_elems_per_page = base_verify_args.kv_bf16.elems_per_page;
+        p.rollback_args.kv_bf16_elems_per_token = base_verify_args.kv_bf16.elems_per_token;
+    } else if (base_verify_args.kv_dtype == krn::KVCacheDType::ROTG4) {
+        p.rollback_args.kv_copy_dtype = 2u;
+        p.rollback_args.kv_copy_kv_heads = base_verify_args.rotg4_kv_heads;
+        p.rollback_args.kv_copy_page_tokens = base_verify_args.rotg4_page_tokens;
+        p.rollback_args.kv_copy_num_pages = base_verify_args.rotg4_vram_num_pages != 0u
+            ? base_verify_args.rotg4_vram_num_pages : base_verify_args.rotg4_num_pages;
+        p.rollback_args.kv_copy_k_bytes = (base_verify_args.rotg4_format.k_bits == 5u) ? 168u : 136u;
+        p.rollback_args.kv_k_pool = base_verify_args.k_rotg4_pool_mut;
+        p.rollback_args.kv_v_pool = base_verify_args.v_rotg4_pool_mut;
+    }
 
     p.commit_req.request_handle = tail->request_handle;
     p.commit_req.row_begin = 0u;
@@ -1628,11 +1720,14 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     p.accept_args.draft0_tokens_dev = auto_loop ? rt->dev_payload->draft0_tokens_dev : nullptr;
     p.accept_args.draft0_positions_dev = auto_loop ? rt->dev_payload->draft0_positions_dev : nullptr;
     p.accept_args.verify_positions_dev = auto_loop ? rt->dev_payload->verify_positions_dev : nullptr;
+    p.accept_args.verify_rope_positions_dev = auto_loop ? rt->dev_payload->verify_rope_positions_dev : nullptr;
     p.accept_args.emitted_ring = auto_loop ? rt->dev_emitted_ring : nullptr;
     p.accept_args.loop_continue_flag = auto_loop ? &rt->dev_payload->loop_continue_flag : nullptr;
     p.accept_args.verify_wide_hidden = base_verify_args.wide_hidden_out;
     p.accept_args.shadow_ngram =
         (auto_loop && p.shadow_ngram.enabled != 0u) ? &rt->dev_payload->shadow_ngram : nullptr;
+    p.accept_args.top2_tree =
+        (auto_loop && p.top2_tree.enabled != 0u) ? &rt->dev_payload->top2_tree : nullptr;
     p.accept_args.emitted_ring_capacity = std::min(kMtpEmittedRingCap, tail->host_emitted_capacity);
     p.accept_args.cur_target_pos = tail->cur_target_pos;
     p.accept_args.max_target_pos = tail->max_target_pos;
@@ -2065,6 +2160,19 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
                          out.loop_rounds, out.loop_total_emitted,
                          out.loop_ngram_full_skip_hits,
                          out.loop_ngram_replace_hits, out.loop_ngram_extend_hits);
+        }
+        if (p.top2_tree.enabled != 0u &&
+            (std::getenv("SHELF_MCU_TOP2_PROBE") != nullptr ||
+             std::getenv("SHELF_MCU_TOP2_STATS") != nullptr)) {
+            std::fprintf(stderr,
+                         "MCU_TOP2_TREE(th=%.2f/%.2f): d0_trig=%u(rescue=%u) d1_trig=%u(rescue=%u) | probe d0=%u(%u/%u) low=%u(%u/%u) d1=%u(%u/%u) low=%u(%u/%u)\n",
+                         p.top2_tree.margin_thresh, p.top2_tree.margin_thresh_d1,
+                         out.top2_tree_d0_triggers, out.top2_tree_d0_rescues,
+                         out.top2_tree_d1_triggers, out.top2_tree_d1_rescues,
+                         out.top2_d0_total, out.top2_d0_top1, out.top2_d0_top2,
+                         out.top2_d0_low_total, out.top2_d0_low_top1, out.top2_d0_low_top2,
+                         out.top2_d1_total, out.top2_d1_top1, out.top2_d1_top2,
+                         out.top2_d1_low_total, out.top2_d1_low_top1, out.top2_d1_low_top2);
         }
         tail->final_target_pos = out.final_target_pos;
         tail->final_last_pos = out.final_last_pos;

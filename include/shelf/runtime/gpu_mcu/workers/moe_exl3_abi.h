@@ -177,7 +177,25 @@ struct alignas(16) McuMtpRollbackArgs {
     uint32_t slot = 0u;
     uint32_t gdn_conv_row = 0u;
     uint32_t qsa_row = 0u;
-    uint32_t reserved0 = 0u;
+    uint32_t kv_copy_pending = 0u;
+    uint32_t kv_copy_dtype = 0u;
+    uint32_t kv_copy_num_layers = 0u;
+    uint32_t kv_copy_kv_heads = 0u;
+    uint32_t kv_copy_page_tokens = 0u;
+    uint32_t kv_copy_num_pages = 0u;
+    uint32_t kv_copy_k_bytes = 0u;
+    uint32_t kv_copy_src_pos = 0u;
+    uint32_t kv_copy_dst_pos = 0u;
+    const uint32_t* kv_block_table = nullptr;
+    uint32_t kv_block_table_stride = 0u;
+    uint32_t kv_copy_pad = 0u;
+    uint8_t* kv_k_pool = nullptr;
+    uint8_t* kv_v_pool = nullptr;
+    float* kv_k_scales = nullptr;
+    float* kv_v_scales = nullptr;
+    uint64_t kv_bf16_elems_per_layer = 0u;
+    uint64_t kv_bf16_elems_per_page = 0u;
+    uint64_t kv_bf16_elems_per_token = 0u;
 };
 
 struct alignas(16) McuPleGatherArgs {
@@ -236,6 +254,36 @@ struct alignas(16) McuShadowNgramState {
     uint32_t hits_full_skip = 0u;
 };
 
+struct alignas(16) McuTop2TreeState {
+    uint32_t enabled = 0u;
+    uint32_t tree_enabled = 0u;
+    float margin_thresh = 1.0f;
+    float margin_thresh_d1 = 2.0f;
+    uint32_t sink_tokens = 0u;
+    uint32_t kv_copy_eligible = 0u;
+    int32_t d0_top2_tok = -1;
+    int32_t d1_top2_tok = -1;
+    float d0_margin = 0.0f;
+    float d1_margin = 0.0f;
+    uint32_t tree_active = 0u;
+    uint32_t tree_d0_triggers = 0u;
+    uint32_t tree_d1_triggers = 0u;
+    uint32_t tree_d0_rescues = 0u;
+    uint32_t tree_d1_rescues = 0u;
+    uint32_t probe_d0_total = 0u;
+    uint32_t probe_d0_top1 = 0u;
+    uint32_t probe_d0_top2 = 0u;
+    uint32_t probe_d0_low_total = 0u;
+    uint32_t probe_d0_low_top1 = 0u;
+    uint32_t probe_d0_low_top2 = 0u;
+    uint32_t probe_d1_total = 0u;
+    uint32_t probe_d1_top1 = 0u;
+    uint32_t probe_d1_top2 = 0u;
+    uint32_t probe_d1_low_total = 0u;
+    uint32_t probe_d1_low_top1 = 0u;
+    uint32_t probe_d1_low_top2 = 0u;
+};
+
 struct alignas(64) McuMtpAcceptOutput {
     uint32_t accepted_drafts = 0u;
     uint32_t committed = 0u;
@@ -251,6 +299,22 @@ struct alignas(64) McuMtpAcceptOutput {
     uint32_t loop_ngram_replace_hits = 0u;
     uint32_t loop_ngram_extend_hits = 0u;
     uint32_t loop_ngram_full_skip_hits = 0u;
+    uint32_t top2_d0_total = 0u;
+    uint32_t top2_d0_top1 = 0u;
+    uint32_t top2_d0_top2 = 0u;
+    uint32_t top2_d0_low_total = 0u;
+    uint32_t top2_d0_low_top1 = 0u;
+    uint32_t top2_d0_low_top2 = 0u;
+    uint32_t top2_d1_total = 0u;
+    uint32_t top2_d1_top1 = 0u;
+    uint32_t top2_d1_top2 = 0u;
+    uint32_t top2_d1_low_total = 0u;
+    uint32_t top2_d1_low_top1 = 0u;
+    uint32_t top2_d1_low_top2 = 0u;
+    uint32_t top2_tree_d0_triggers = 0u;
+    uint32_t top2_tree_d1_triggers = 0u;
+    uint32_t top2_tree_d0_rescues = 0u;
+    uint32_t top2_tree_d1_rescues = 0u;
     uint32_t final_target_pos = 0u;
     uint32_t final_last_pos = 0u;
     uint32_t final_last_len = 0u;
@@ -275,14 +339,17 @@ struct alignas(16) McuMtpDraftStepArgs {
     int32_t* next_draft_tokens_dev = nullptr;
     uint32_t* next_draft_positions_dev = nullptr;
     const uint32_t* verify_positions_dev = nullptr;
+    uint32_t* verify_rope_positions_dev = nullptr;
+    uint32_t* verify_tree_branch_leaf_ptr = nullptr;
     const McuPleGatherArgs* ple_gather_args = nullptr;
-    const McuMtpRollbackArgs* rollback_args = nullptr;
+    McuMtpRollbackArgs* rollback_args = nullptr;
     uint32_t* rollback_pending_ptr = nullptr;
     uint32_t* branch_flag_ptr = nullptr;
     uint32_t* verify_rows_ptr = nullptr;
     uint32_t* head_rows_ptr = nullptr;
     McuMtpAcceptArgs* accept_args = nullptr;
     McuShadowNgramState* shadow_ngram = nullptr;
+    McuTop2TreeState* top2_tree = nullptr;
     const uint32_t* verify_uc_ptrs[4]{};
     uint32_t step_idx = 0u;
     uint32_t max_unique = 64u;
@@ -311,10 +378,12 @@ struct alignas(16) McuMtpAcceptArgs {
     int32_t* draft0_tokens_dev = nullptr;
     uint32_t* draft0_positions_dev = nullptr;
     uint32_t* verify_positions_dev = nullptr;
+    uint32_t* verify_rope_positions_dev = nullptr;
     int32_t* emitted_ring = nullptr;
     uint32_t* loop_continue_flag = nullptr;
     const ::shelf::bf16_t* verify_wide_hidden = nullptr;
     McuShadowNgramState* shadow_ngram = nullptr;
+    McuTop2TreeState* top2_tree = nullptr;
     uint32_t emitted_ring_capacity = 0u;
     uint32_t cur_target_pos = 0u;
     uint32_t max_target_pos = 0u;

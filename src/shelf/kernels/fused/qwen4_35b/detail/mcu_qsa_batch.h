@@ -27,7 +27,7 @@ __device__ __forceinline__ void mcu_qsa_unpack_fp8_4(uint32_t w, float& f0, floa
 #endif
 }
 
-template <KVCacheDType kKvDType, bool kSingleDecode = false>
+template <KVCacheDType kKvDType, bool kSingleDecode = false, bool kTreeLeaf = false>
 __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
     const Qwen4_35bMegakernelArgs& args,
     const Qwen4_35bLayerDesc& ld,
@@ -115,7 +115,10 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                             const float frequency = args.rope_has_inv_freq && args.rope_inv_freq != nullptr
                                 ? static_cast<float>(args.rope_inv_freq[j])
                                 : powf(args.rope_theta, -2.0f * static_cast<float>(j) / 64.0f);
-                            const float angle = static_cast<float>(pos) * frequency;
+                            const uint32_t idx_pos =
+                                (kTreeLeaf && args.rope_positions != nullptr)
+                                    ? args.rope_positions[m] : pos;
+                            const float angle = static_cast<float>(idx_pos) * frequency;
                             const float c = cosf(angle);
                             const float fsn = sinf(angle);
                             y = tid < 32u ? (normed * c - s.red[tid + 32u] * fsn)
@@ -164,6 +167,12 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                     const bf16_t* k_in =
                         reinterpret_cast<const bf16_t*>(qsa_u + ms * kQwen4_35bVerifyQsaTokStride +
                                                         kQwen4_35bVerifyQsaTokOffIdxQk) + 512u;
+                    if constexpr (kTreeLeaf) {
+                        if (args.tree_branch_leaf != 0u && step_count >= 3u &&
+                            bi + 1u == step_count && part_cnt > 0u) {
+                            --part_cnt;
+                        }
+                    }
                     if (tid < 128u) partial[static_cast<uint64_t>(part_cnt) * 128u + tid] = k_in[tid];
                     ++part_cnt;
                     __syncthreads();
@@ -707,6 +716,12 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
         const uint32_t sb_end = uniform_u32(((split + 1u) * sel_cnt) / my_splits);
 
         if constexpr (kKvDType == KVCacheDType::BF16) {
+            const uint32_t skip_k_idx = kTreeLeaf
+                ? uniform_u32(
+                      (args.tree_branch_leaf != 0u && args.rows >= 3u && m + 1u == args.rows)
+                          ? (pos - 1u)
+                          : 0xFFFFFFFFu)
+                : 0xFFFFFFFFu;
             const uint32_t warp = tid >> 5u;
             const uint32_t lane = tid & 31u;
             const uint32_t qh = kv_head * 8u + warp;
@@ -737,6 +752,7 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                     if (cells == 0u) continue;
                     for (uint32_t c = 0u; c < cells; ++c) {
                         const uint32_t k_idx = tok0 + c;
+                        if (k_idx == skip_k_idx) continue;
                         const uint32_t pg_idx = pt_pow2 ? (k_idx >> pt_shift) : (k_idx / pt);
                         const uint32_t tok_in_pg = pt_pow2 ? (k_idx & pt_mask) : (k_idx % pt);
                         const uint32_t phys = pg_idx < args.table.block_table_stride
@@ -772,6 +788,12 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                 }
             }
         } else if constexpr (kKvDType == KVCacheDType::FP8_E4M3) {
+            const uint32_t skip_k_idx = kTreeLeaf
+                ? uniform_u32(
+                      (args.tree_branch_leaf != 0u && args.rows >= 3u && m + 1u == args.rows)
+                          ? (pos - 1u)
+                          : 0xFFFFFFFFu)
+                : 0xFFFFFFFFu;
             const uint32_t warp = tid >> 5u;
             const uint32_t lane = tid & 31u;
             const uint32_t qh = kv_head * 8u + warp;
@@ -808,6 +830,7 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                     if (cells == 0u) continue;
                     for (uint32_t c = 0u; c < cells; ++c) {
                         const uint32_t k_idx = tok0 + c;
+                        if (k_idx == skip_k_idx) continue;
                         const uint32_t pg_idx = pt_pow2 ? (k_idx >> pt_shift) : (k_idx / pt);
                         const uint32_t tok_in_pg = pt_pow2 ? (k_idx & pt_mask) : (k_idx % pt);
                         const uint32_t phys = pg_idx < args.table.block_table_stride
@@ -852,14 +875,14 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
             }
         } else if constexpr (scalar_single) {
             for (uint32_t sp = split; sp < kQwen4_35bAttnSplits; sp += my_splits) {
-                rotg4_scalar_attn_cta(
+                rotg4_scalar_attn_cta<kTreeLeaf>(
                     args, ld, q_rot, attn_partials, kv_head * kQwen4_35bAttnSplits + sp, b, m, kv_head, slot,
                     visible_tok, complete, visible_blocks, all_vis,
                     sp * sel_cnt / kQwen4_35bAttnSplits, (sp + 1u) * sel_cnt / kQwen4_35bAttnSplits,
                     slot_valid, attn_scale, s, tid);
             }
         } else {
-            rotg4_wmma_attn_cta<true>(
+            rotg4_wmma_attn_cta<true, kTreeLeaf>(
                 args, ld, q_rot, attn_partials, cta, b, m, kv_head, slot,
                 visible_tok, complete, visible_blocks, all_vis,
                 sb_begin, sb_end, slot_valid, attn_scale, s, tid);
