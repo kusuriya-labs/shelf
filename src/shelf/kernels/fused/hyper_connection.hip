@@ -4,6 +4,10 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/optimized/detail/device_arch.h>
 #include <shelf/kernels/optimized/detail/rmsnorm_device.h>
+#if defined(SHELF_GPU_MCU_HSACO)
+#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#endif
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -1067,7 +1071,7 @@ __device__ __forceinline__ detail::RmsF32x4 load_bf16_x4_scalar(const detail::bf
 }
 
 template <uint32_t kBlockThreads, bool kQuantInt8G32>
-__global__ __launch_bounds__(kBlockThreads) void hyper_apply_rmsnorm_kernel(
+__device__ __forceinline__ void hyper_apply_rmsnorm_body(
     HyperApplyRmsNormArgs args) {
     const uint32_t work = blockIdx.x;
     const uint32_t row = work / args.hc;
@@ -1265,6 +1269,12 @@ __global__ __launch_bounds__(kBlockThreads) void hyper_apply_rmsnorm_kernel(
             }
         }
     }
+}
+
+template <uint32_t kBlockThreads, bool kQuantInt8G32>
+__global__ __launch_bounds__(kBlockThreads) void hyper_apply_rmsnorm_kernel(
+    HyperApplyRmsNormArgs args) {
+    hyper_apply_rmsnorm_body<kBlockThreads, kQuantInt8G32>(args);
 }
 
 template <bool kQuantInt8G32, bool kWithInject>
@@ -1648,7 +1658,7 @@ constexpr uint32_t kHcReadFusedThreads = 256u;
 constexpr uint32_t kHcReadFusedActSmemElems = 8192u;
 
 template <uint32_t kRows, bool kExact>
-__global__ __launch_bounds__(kHcReadFusedThreads, 2) void hyper_read_fused_int8_w32_kernel(
+__device__ __forceinline__ void hyper_read_fused_int8_w32_body(
     HyperReadFusedArgs args) {
     const uint32_t tid = threadIdx.x;
     const uint32_t bid = blockIdx.x;
@@ -1948,6 +1958,28 @@ __global__ __launch_bounds__(kHcReadFusedThreads, 2) void hyper_read_fused_int8_
         *args.work = {};
     }
 }
+
+template <uint32_t kRows, bool kExact>
+__global__ __launch_bounds__(kHcReadFusedThreads, 2) void hyper_read_fused_int8_w32_kernel(
+    HyperReadFusedArgs args) {
+    hyper_read_fused_int8_w32_body<kRows, kExact>(args);
+}
+
+#if defined(SHELF_GPU_MCU_HSACO)
+extern "C" __global__ __launch_bounds__(kHcReadFusedThreads, 2)
+void shelf_gpu_mcu_hyper_read_fused_int8_w32_r1(const HyperReadFusedArgs* args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    hyper_read_fused_int8_w32_body<1u, true>(*args);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(256u)
+void shelf_gpu_mcu_hyper_apply_rmsnorm_256(const HyperApplyRmsNormArgs* args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    hyper_apply_rmsnorm_body<256u, false>(*args);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+#endif
 
 #if defined(__gfx1200__) || defined(__gfx1201__)
 __device__ __forceinline__ short8_t hc_unpack_i8x8_to_short8(uint2 wv) {

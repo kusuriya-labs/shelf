@@ -3,6 +3,10 @@
 #include <shelf/kernels/optimized/detail/device_arch.h>
 #include <shelf/kernels/fused/detail/rotg4_common.h>
 #include <shelf/quantization/codec/e4m3_detail.h>
+#if defined(SHELF_GPU_MCU_HSACO)
+#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#endif
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -209,7 +213,7 @@ struct RotG4TierView {
 }
 
 template <KVCacheDType DType, bool kSplit, uint32_t QPerKv, bool kDense>
-__global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
+__device__ __forceinline__ void qsa_sparse_attention_body(
     PagedAttentionCommonArgs a, const uint8_t* __restrict__ k_pool,
     const uint8_t* __restrict__ v_pool, const float* __restrict__ k_scales,
     const float* __restrict__ v_scales, const uint16_t* __restrict__ k_sink_pool,
@@ -217,7 +221,8 @@ __global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
     uint32_t sink_slots, uint32_t sink_slot_tokens, RotG4KVCacheFormat rotg4_format,
     float* __restrict__ partials, uint32_t splits,
     const int32_t* __restrict__ dense_blocks, const uint32_t* __restrict__ dense_counts,
-    uint32_t dense_row_stride, RotG4TierView tier = {}) {
+    uint32_t dense_row_stride, RotG4TierView tier,
+    uint32_t lane, uint32_t warp, uint32_t split, uint32_t h_kv, uint32_t row) {
     if constexpr (DType == KVCacheDType::ROTG4) {
         a.layer = 0u;
         if constexpr (kSplit && !kDense) {
@@ -229,11 +234,6 @@ __global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
                   "Unsupported QSA Sparse KV dtype");
     static constexpr uint32_t kHeadsPerWarp = kHeadsPerWarpFor<QPerKv>;
     static constexpr uint32_t kScorerLanes = kScorerLanesFor<QPerKv>;
-    const uint32_t lane = threadIdx.x;
-    const uint32_t warp = threadIdx.y;
-    const uint32_t split = kSplit ? blockIdx.x : 0u;
-    const uint32_t h_kv = blockIdx.y;
-    const uint32_t row = blockIdx.z;
     const uint32_t h0 = h_kv * QPerKv + warp * kHeadsPerWarp;
 
     __shared__ float red[kWarps<QPerKv>][32][kScorerLanes + 1u];
@@ -603,6 +603,23 @@ __global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
             base[QPerKv + local] = lh[h];
         }
     }
+}
+
+template <KVCacheDType DType, bool kSplit, uint32_t QPerKv, bool kDense>
+__global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
+    PagedAttentionCommonArgs a, const uint8_t* __restrict__ k_pool,
+    const uint8_t* __restrict__ v_pool, const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales, const uint16_t* __restrict__ k_sink_pool,
+    const uint16_t* __restrict__ v_sink_pool, const uint32_t* __restrict__ page_sink_ids,
+    uint32_t sink_slots, uint32_t sink_slot_tokens, RotG4KVCacheFormat rotg4_format,
+    float* __restrict__ partials, uint32_t splits,
+    const int32_t* __restrict__ dense_blocks, const uint32_t* __restrict__ dense_counts,
+    uint32_t dense_row_stride, RotG4TierView tier = {}) {
+    qsa_sparse_attention_body<DType, kSplit, QPerKv, kDense>(
+        a, k_pool, v_pool, k_scales, v_scales, k_sink_pool, v_sink_pool,
+        page_sink_ids, sink_slots, sink_slot_tokens, rotg4_format, partials, splits,
+        dense_blocks, dense_counts, dense_row_stride, tier,
+        threadIdx.x, threadIdx.y, kSplit ? blockIdx.x : 0u, blockIdx.y, blockIdx.z);
 }
 
 #if defined(__gfx1201__) || defined(__gfx1200__)
@@ -4029,5 +4046,55 @@ hipError_t launch_qsa_sparse_reduce(const PagedAttentionCommonArgs& common,
             common, partials, splits);
     return hipGetLastError();
 }
+
+#if defined(SHELF_GPU_MCU_HSACO)
+template <KVCacheDType DType>
+__device__ __forceinline__ void mcu_qsa_sparse_attn_b1_dispatch(
+    const ::shelf::runtime::gpu_mcu::McuQsaSparseAttnB1Args* w) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t split = blockIdx.x;
+    const uint32_t h_kv = blockIdx.y;
+    const RotG4TierView tier{
+        w->k_host_pool, w->v_host_pool, w->vram_num_pages, w->host_num_pages};
+    const bool use_dense =
+        w->dense_blocks != nullptr && w->dense_counts != nullptr && w->dense_counts[0] != 0u;
+    if (use_dense) {
+        qsa_sparse_attention_body<DType, true, kQsaSparseQPerKvOct, true>(
+            w->common, w->k_pool, w->v_pool, w->k_scales, w->v_scales,
+            w->k_sink_pool, w->v_sink_pool, w->page_sink_ids, w->sink_slots,
+            w->sink_slot_tokens, w->rotg4_format, w->partials, w->splits,
+            w->dense_blocks, w->dense_counts, w->dense_row_stride, tier,
+            lane, warp, split, h_kv, 0u);
+    } else {
+        qsa_sparse_attention_body<DType, true, kQsaSparseQPerKvOct, false>(
+            w->common, w->k_pool, w->v_pool, w->k_scales, w->v_scales,
+            w->k_sink_pool, w->v_sink_pool, w->page_sink_ids, w->sink_slots,
+            w->sink_slot_tokens, w->rotg4_format, w->partials, w->splits,
+            nullptr, nullptr, 0u, tier,
+            lane, warp, split, h_kv, 0u);
+    }
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void shelf_gpu_mcu_qsa_sparse_attn_rotg4_b1(
+    const ::shelf::runtime::gpu_mcu::McuQsaSparseAttnB1Args* w) {
+    mcu_qsa_sparse_attn_b1_dispatch<KVCacheDType::ROTG4>(w);
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void shelf_gpu_mcu_qsa_sparse_attn_bf16_b1(
+    const ::shelf::runtime::gpu_mcu::McuQsaSparseAttnB1Args* w) {
+    mcu_qsa_sparse_attn_b1_dispatch<KVCacheDType::BF16>(w);
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void shelf_gpu_mcu_qsa_sparse_attn_fp8_b1(
+    const ::shelf::runtime::gpu_mcu::McuQsaSparseAttnB1Args* w) {
+    mcu_qsa_sparse_attn_b1_dispatch<KVCacheDType::FP8_E4M3>(w);
+}
+#endif
 
 }  // namespace shelf::kernel

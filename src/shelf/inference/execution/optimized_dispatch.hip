@@ -48,6 +48,7 @@
 #include <shelf/inference/execution/gdn_conv_dispatch.h>
 #include <shelf/inference/execution/rope_dispatch.h>
 #include <shelf/inference/execution/moe_dispatch.h>
+#include <shelf/inference/execution/mcu_moe_dispatch.h>
 #include <shelf/kernels/optimized/output_gather.h>
 #include <shelf/runtime/program/int8_activation_workspace.h>
 #include <shelf/inference/execution/selectors/elementwise_selector.h>
@@ -3365,6 +3366,14 @@ Result<OptimizedLaunchResult> try_launch_optimized(
         case KernelId::LINEAR_MXFP4_W4A8:
             return try_launch_linear_mxfp4(program, b, ctx, stream);
         case KernelId::MOE_ROUTER: {
+            auto mcu_sub = try_launch_moe_subblock_mcu(program, dispatch_index, dispatch_end,
+                                                       ctx, stream);
+            if (!mcu_sub.ok() || mcu_sub.value().kind == OptimizedLaunchKind::Launched)
+                return mcu_sub;
+            auto mcu_dyn = try_launch_moe_mcu_dynamic(program, dispatch_index, dispatch_end,
+                                                      ctx, stream);
+            if (!mcu_dyn.ok() || mcu_dyn.value().kind == OptimizedLaunchKind::Launched)
+                return mcu_dyn;
             auto fused = try_launch_moe_router_plan_fused(program, dispatch_index, dispatch_end,
                                                           ctx, stream);
             if (!fused.ok() || fused.value().kind == OptimizedLaunchKind::Launched) return fused;
@@ -3437,6 +3446,10 @@ Result<OptimizedLaunchResult> try_launch_optimized(
             return try_launch_linear_bf16(program, b, ctx, stream);
         }
         case KernelId::LINEAR_INT8_W32: {
+            auto mcu_gdn = try_launch_gdn_moe_chain_mcu(
+                program, dispatch_index, dispatch_end, ctx, stream, false);
+            if (!mcu_gdn.ok() || mcu_gdn.value().kind == OptimizedLaunchKind::Launched)
+                return mcu_gdn;
             auto hc_read = try_launch_hyper_read_fused(
                 program, dispatch_index, dispatch_end, ctx, stream, false);
             if (!hc_read.ok() || hc_read.value().kind == OptimizedLaunchKind::Launched)
@@ -3458,6 +3471,10 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                 auto fused = ctx.custom_layer_dispatch(program, dispatch_index, dispatch_end, ctx, stream);
                 if (!fused.ok() || fused.value().kind == OptimizedLaunchKind::Launched) return fused;
             }
+            auto mcu_gdn = try_launch_gdn_moe_chain_mcu(
+                program, dispatch_index, dispatch_end, ctx, stream, true);
+            if (!mcu_gdn.ok() || mcu_gdn.value().kind == OptimizedLaunchKind::Launched)
+                return mcu_gdn;
             auto hc_read = try_launch_hyper_read_fused(
                 program, dispatch_index, dispatch_end, ctx, stream, true);
             if (!hc_read.ok() || hc_read.value().kind == OptimizedLaunchKind::Launched)

@@ -1,5 +1,9 @@
 #include <shelf/kernels/optimized/qsa.h>
 #include <shelf/kernels/fused/detail/qsa_common.h>
+#if defined(SHELF_GPU_MCU_HSACO)
+#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#endif
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
@@ -2224,5 +2228,195 @@ hipError_t launch_qsa_rope(const QsaRopeArgs& args, hipStream_t stream) {
     qsa_rope_kernel<<<args.rows, kQsaHeadDim, 0, stream>>>(args);
     return hipGetLastError();
 }
+
+#if defined(SHELF_GPU_MCU_HSACO)
+extern "C" __global__ __launch_bounds__(kQsaThreads)
+void shelf_gpu_mcu_qsa_select_b1(
+    const ::shelf::runtime::gpu_mcu::McuQsaSelectB1Args* wrapper) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    const QsaSelectBatchArgs args = wrapper->select;
+    const uint32_t t = threadIdx.x;
+    const uint32_t pos = args.positions[0];
+    const uint32_t vis_blocks = (pos + 1u + args.compress_ratio - 1u) / args.compress_ratio;
+    if (args.top_k != 0u && vis_blocks <= args.top_k) {
+        if (args.block_mask != nullptr) {
+            uint32_t* mask_words_ptr = reinterpret_cast<uint32_t*>(args.block_mask);
+            const uint32_t vis_words = (vis_blocks + 31u) / 32u;
+            const uint32_t cap_words = args.mask_row_bytes / 4u;
+            const uint32_t nwords = vis_words < cap_words ? vis_words : cap_words;
+            for (uint32_t i = t; i < nwords; i += kQsaThreads) {
+                mask_words_ptr[i] = 0xFFFFFFFFu;
+            }
+        }
+        if (args.dense_counts != nullptr && t == 0u) {
+            args.dense_counts[0] = 0u;
+        }
+        ::shelf::runtime::gpu_mcu::mcu_chain_done();
+        return;
+    }
+
+    constexpr uint32_t kWarps = kQsaThreads / 32u;
+    constexpr uint32_t kBlocksPerWarp = kQsaSelectChunk / kWarps;
+    constexpr uint32_t kDimsPerLane = kQsaHeadDim / 32u;
+    constexpr uint32_t kMaxHalf = 256u;
+    constexpr uint32_t kMaxCount = kMaxHalf * 2u;
+
+    __shared__ bf16_t q_stage[kQsaSelectMaxHeads][kQsaHeadDim];
+    __shared__ float block_score[kQsaSelectChunk];
+    __shared__ uint32_t candidate_count;
+    __shared__ float scores[kMaxCount];
+    __shared__ int32_t indices[kMaxCount];
+
+    const uint32_t heads = args.n_heads;
+    const bf16_t* q_row = args.q;
+    for (uint32_t i = t; i < heads * kQsaHeadDim; i += kQsaThreads) {
+        q_stage[i / kQsaHeadDim][i % kQsaHeadDim] = q_row[i];
+    }
+
+    uint32_t* mask_words_ptr = nullptr;
+    const uint32_t mask_words = min((args.blocks + 31u) / 32u, args.mask_row_bytes / 4u);
+    if (args.block_mask != nullptr) {
+        mask_words_ptr = reinterpret_cast<uint32_t*>(args.block_mask);
+        for (uint32_t i = t; i < mask_words; i += kQsaThreads) mask_words_ptr[i] = 0u;
+    }
+    int32_t* out = args.selected;
+    const uint32_t slot = args.row_sequence_slots[0];
+    const uint32_t complete = (pos + 1u) / args.compress_ratio;
+    const uint32_t visible = complete < args.blocks ? complete : args.blocks;
+    const uint32_t top_k = args.top_k < kMaxHalf ? args.top_k : kMaxHalf;
+    uint32_t half = kQsaSelectChunk;
+    while (half < top_k) half <<= 1u;
+    const uint32_t count = half * 2u;
+    __syncthreads();
+
+    if (slot < args.max_sequences) {
+        const std::uint64_t pooled_elem_off =
+            static_cast<uint64_t>(slot) * args.pooled_slot_stride +
+            static_cast<uint64_t>(args.state_index) * args.pooled_layer_stride;
+        const bf16_t* pooled_bf16 = args.index_dtype == kQsaIndexBf16
+                                        ? args.pooled_base + pooled_elem_off : nullptr;
+        const uint8_t* pooled_u8 =
+            reinterpret_cast<const uint8_t*>(args.pooled_base) + pooled_elem_off;
+        const uint16_t* pooled_scales =
+            args.pooled_scales_base != nullptr
+                ? (args.pooled_scales_base +
+                   static_cast<uint64_t>(slot) * args.pooled_scale_slot_stride +
+                   static_cast<uint64_t>(args.state_index) * args.pooled_scale_layer_stride)
+                : nullptr;
+
+        const uint32_t warp = t >> 5u;
+        const uint32_t lane = t & 31u;
+        const uint32_t lane_dim = lane * kDimsPerLane;
+        for (uint32_t i = t; i < count; i += kQsaThreads) {
+            scores[i] = -INFINITY;
+            indices[i] = -1;
+        }
+        if (t == 0u) candidate_count = 0u;
+        __syncthreads();
+
+        for (uint32_t base = 0u; base < visible; base += kQsaSelectChunk) {
+            const uint32_t n =
+                visible - base < kQsaSelectChunk ? visible - base : kQsaSelectChunk;
+            for (uint32_t slot_in_warp = 0u; slot_in_warp < kBlocksPerWarp; ++slot_in_warp) {
+                const uint32_t b = warp * kBlocksPerWarp + slot_in_warp;
+                if (b >= n) continue;
+                const uint32_t blk = base + b;
+                const uint16_t raw_scale =
+                    (args.index_dtype == kQsaIndexInt8Scaled && lane == 0u)
+                        ? pooled_scales[blk] : 0u;
+                float k0, k1, k2, k3;
+                if (args.index_dtype == kQsaIndexBf16) {
+                    const bf16_t* k_row =
+                        pooled_bf16 + static_cast<uint64_t>(blk) * kQsaHeadDim + lane_dim;
+                    k0 = bf16_value(k_row + 0u);
+                    k1 = bf16_value(k_row + 1u);
+                    k2 = bf16_value(k_row + 2u);
+                    k3 = bf16_value(k_row + 3u);
+                } else {
+                    const uint32_t packed = *reinterpret_cast<const uint32_t*>(
+                        pooled_u8 + static_cast<uint64_t>(blk) * kQsaHeadDim + lane_dim);
+                    qsa_decode_int8_x4(packed, k0, k1, k2, k3);
+                }
+                float total = 0.0f;
+                for (uint32_t head = 0u; head < heads; ++head) {
+                    const bf16_t* qp = &q_stage[head][lane_dim];
+                    float dot = bf16_value(qp + 0u) * k0 + bf16_value(qp + 1u) * k1 +
+                                bf16_value(qp + 2u) * k2 + bf16_value(qp + 3u) * k3;
+                    dot += __shfl_xor(dot, 16u);
+                    dot += __shfl_xor(dot, 8u);
+                    dot += __shfl_xor(dot, 4u);
+                    dot += __shfl_xor(dot, 2u);
+                    dot += __shfl_xor(dot, 1u);
+                    total += fmaxf(dot, 0.0f);
+                }
+                if (lane == 0u) {
+                    float s = args.scale;
+                    if (args.index_dtype == kQsaIndexInt8Scaled) {
+                        s *= __half2float(__ushort_as_half(raw_scale));
+                    }
+                    block_score[b] = total * s;
+                }
+            }
+            __syncthreads();
+            if (t < n) {
+                scores[half + candidate_count + t] = block_score[t];
+                indices[half + candidate_count + t] = static_cast<int32_t>(base + t);
+            }
+            __syncthreads();
+            if (t == 0u) candidate_count += n;
+            __syncthreads();
+            if (candidate_count == half) {
+                qsa_sort_candidates_ascending(scores, indices, half, half);
+                qsa_merge_descending(scores, indices, count);
+                if (t == 0u) candidate_count = 0u;
+                for (uint32_t i = t; i < half; i += kQsaThreads) {
+                    scores[half + i] = -INFINITY;
+                    indices[half + i] = -1;
+                }
+                __syncthreads();
+            }
+        }
+        if (candidate_count != 0u) {
+            qsa_sort_candidates_ascending(scores, indices, half, half);
+            qsa_merge_descending(scores, indices, count);
+        }
+        const uint32_t selected = visible < top_k ? visible : top_k;
+        if (out != nullptr) {
+            if (t == 0u) {
+                for (uint32_t i = 1u; i < selected; ++i) {
+                    const int32_t value = indices[i];
+                    uint32_t j = i;
+                    while (j > 0u && indices[j - 1u] > value) {
+                        indices[j] = indices[j - 1u];
+                        --j;
+                    }
+                    indices[j] = value;
+                }
+            }
+            __syncthreads();
+            const uint32_t output_count = args.dense_counts != nullptr ? selected : args.top_k;
+            for (uint32_t i = t; i < output_count; i += kQsaThreads)
+                out[i] = i < selected ? indices[i] : -1;
+        }
+        if (args.dense_counts != nullptr && t == 0u) {
+            const bool tail = complete < args.blocks &&
+                              (pos + 1u) % args.compress_ratio != 0u;
+            if (tail) out[selected] = static_cast<int32_t>(complete);
+            args.dense_counts[0] = selected + static_cast<uint32_t>(tail);
+        }
+        if (mask_words_ptr != nullptr) {
+            for (uint32_t i = t; i < selected; i += kQsaThreads) {
+                const uint32_t block = static_cast<uint32_t>(indices[i]);
+                if (block / 32u < mask_words)
+                    atomicOr(&mask_words_ptr[block / 32u], 1u << (block % 32u));
+            }
+            if (t == 0u && complete < args.blocks && complete / 32u < mask_words) {
+                atomicOr(&mask_words_ptr[complete / 32u], 1u << (complete % 32u));
+            }
+        }
+    }
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+#endif
 
 }  // namespace shelf::kernel

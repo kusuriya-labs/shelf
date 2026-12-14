@@ -1,4 +1,8 @@
 #include <shelf/kernels/fused/ple_gather.h>
+#if defined(SHELF_GPU_MCU_HSACO)
+#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#endif
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -507,5 +511,100 @@ hipError_t launch_ple_fill_row_ids_device(
         params, slices_device, token_ids_device, out_row_ids_device);
     return hipGetLastError();
 }
+
+#if defined(SHELF_GPU_MCU_HSACO)
+extern "C" __global__ __launch_bounds__(kBlockThreads)
+void shelf_gpu_mcu_ple_gather_ngram4(const ::shelf::runtime::gpu_mcu::McuPleGatherArgs* a) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    const uint32_t total_pairs = a->num_tokens * a->head_count;
+    const uint32_t pair_idx = blockIdx.x * (kBlockThreads >> 2u) + (threadIdx.x >> 2u);
+    const uint32_t sub = threadIdx.x & 3u;
+    if (pair_idx < total_pairs && a->ngram_heads != nullptr && a->verify_tokens != nullptr &&
+        a->output != nullptr && a->heads_per_ngram > 0u) {
+        const uint32_t tok = pair_idx / a->head_count;
+        const uint32_t h = pair_idx - tok * a->head_count;
+        const uint32_t ngram = 2u + h / a->heads_per_ngram;
+        const uint32_t tail = a->prefix_tail_len < (a->ngram_size - 1u)
+            ? a->prefix_tail_len : (a->ngram_size - 1u);
+        const uint32_t pos = tail + tok;
+        auto hist_at = [&](uint32_t idx) -> int32_t {
+            return idx < tail ? a->prefix_tail[a->prefix_tail_len - tail + idx]
+                              : a->verify_tokens[idx - tail];
+        };
+        uint64_t mixed = 0u;
+        for (uint32_t shift = 0u; shift < ngram; ++shift) {
+            int32_t tval = a->eos_token_id;
+            if (pos >= shift) {
+                bool in_seg = true;
+                for (uint32_t i = pos - shift; i < pos; ++i) {
+                    if (hist_at(i) == a->eos_token_id) {
+                        in_seg = false;
+                        break;
+                    }
+                }
+                if (in_seg) tval = hist_at(pos - shift);
+            }
+            const uint64_t weighted =
+                static_cast<uint64_t>(static_cast<int64_t>(tval)) *
+                static_cast<uint64_t>(a->layer_multipliers[shift]);
+            if (shift == 0u) mixed = weighted;
+            else mixed ^= weighted;
+        }
+        const int64_t sz = a->head_vocab_sizes[h];
+        int64_t rem = sz > 0 ? (static_cast<int64_t>(mixed) % sz) : 0;
+        if (rem < 0) rem += sz;
+        const uint64_t r = static_cast<uint64_t>(rem);
+        const PleGatherNgramHead& hd = a->ngram_heads[h];
+        const uint32_t chunks16 = a->row_width >> 5u;
+        uint16_t* dst_base = reinterpret_cast<uint16_t*>(
+            a->output + static_cast<uint64_t>(tok) * a->output_row_stride +
+            static_cast<uint64_t>(h) * a->row_width);
+        const bool has_interleaved = hd.interleaved_stride != 0u;
+        if (r >= hd.rows || hd.codes == nullptr || (!has_interleaved && hd.scales == nullptr)) {
+            const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+            for (uint32_t c = sub; c < chunks16; c += 4u) {
+                uint4* d4 = reinterpret_cast<uint4*>(dst_base + c * 32u);
+                d4[0] = zero; d4[1] = zero; d4[2] = zero; d4[3] = zero;
+            }
+        } else {
+            const uint8_t* row_codes =
+                hd.codes + r * (has_interleaved ? hd.interleaved_stride : hd.row_bytes);
+            const uint8_t* row_scale =
+                has_interleaved ? (row_codes + hd.row_bytes) : (hd.scales + r * 2u);
+            uint16_t scale_bits = 0u;
+            if (sub == 0u) scale_bits = load_u16_unaligned(row_scale);
+            uint4 chunk0 = make_uint4(0u, 0u, 0u, 0u);
+            if (sub < chunks16) chunk0 = load_u32x4_unaligned(row_codes + sub * 16u);
+            const int base_lane = static_cast<int>(threadIdx.x & 28u);
+            scale_bits = static_cast<uint16_t>(__shfl(static_cast<int>(scale_bits), base_lane, 32));
+            const float s = f16_bits_to_f32_dev(scale_bits);
+            if (s == 0.0f) {
+                const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+                for (uint32_t c = sub; c < chunks16; c += 4u) {
+                    uint4* d4 = reinterpret_cast<uint4*>(dst_base + c * 32u);
+                    d4[0] = zero; d4[1] = zero; d4[2] = zero; d4[3] = zero;
+                }
+            } else {
+                if (sub < chunks16) {
+                    uint4* d4 = reinterpret_cast<uint4*>(dst_base + sub * 32u);
+                    d4[0] = unpack_8_nibbles_bf16(chunk0.x, s, hd.codebook);
+                    d4[1] = unpack_8_nibbles_bf16(chunk0.y, s, hd.codebook);
+                    d4[2] = unpack_8_nibbles_bf16(chunk0.z, s, hd.codebook);
+                    d4[3] = unpack_8_nibbles_bf16(chunk0.w, s, hd.codebook);
+                }
+                for (uint32_t c = sub + 4u; c < chunks16; c += 4u) {
+                    const uint4 chunk = load_u32x4_unaligned(row_codes + c * 16u);
+                    uint4* d4 = reinterpret_cast<uint4*>(dst_base + c * 32u);
+                    d4[0] = unpack_8_nibbles_bf16(chunk.x, s, hd.codebook);
+                    d4[1] = unpack_8_nibbles_bf16(chunk.y, s, hd.codebook);
+                    d4[2] = unpack_8_nibbles_bf16(chunk.z, s, hd.codebook);
+                    d4[3] = unpack_8_nibbles_bf16(chunk.w, s, hd.codebook);
+                }
+            }
+        }
+    }
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+#endif
 
 }

@@ -39,6 +39,11 @@ class PleInputRuntime {
 
     void reset_sequence(std::uint32_t slot);
     Status seed(std::uint32_t slot, std::span<const std::int32_t> tokens);
+    bool copy_history_tail(std::uint32_t slot, std::uint32_t position,
+                           std::int32_t* out, std::uint32_t max_len,
+                           std::uint32_t& out_len) const noexcept;
+    void advance_history(std::uint32_t slot, std::uint32_t base_position,
+                         std::span<const std::int32_t> tokens);
 
  private:
     PleInputRuntime(std::shared_ptr<const PleTable> table, std::uint32_t hidden)

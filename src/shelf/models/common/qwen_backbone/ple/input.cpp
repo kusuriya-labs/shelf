@@ -28,6 +28,36 @@ Status PleInputRuntime::seed(std::uint32_t slot,
     return Status::make_ok();
 }
 
+bool PleInputRuntime::copy_history_tail(std::uint32_t slot, std::uint32_t position,
+                                        std::int32_t* out, std::uint32_t max_len,
+                                        std::uint32_t& out_len) const noexcept {
+    out_len = 0u;
+    if (table_ == nullptr || out == nullptr) return false;
+    auto it = history_.find(slot);
+    if (it == history_.end()) {
+        return position == 0u;
+    }
+    const auto& history = it->second;
+    if (history.size() < position) return false;
+    const std::uint32_t want = std::min<std::uint32_t>(
+        std::min<std::uint32_t>(position, table_->history_tokens()), max_len);
+    for (std::uint32_t i = 0u; i < want; ++i) {
+        out[i] = history[position - want + i];
+    }
+    out_len = want;
+    return true;
+}
+
+void PleInputRuntime::advance_history(std::uint32_t slot, std::uint32_t base_position,
+                                      std::span<const std::int32_t> tokens) {
+    auto& history = history_[slot];
+    if (base_position == 0u && !history.empty()) history.clear();
+    if (history.size() > base_position) history.resize(base_position);
+    if (history.size() == base_position) {
+        history.insert(history.end(), tokens.begin(), tokens.end());
+    }
+}
+
 Status PleInputRuntime::prepare(const ::shelf::scheduling::ScheduledBatch& batch,
                                 std::vector<bf16_t>& out) {
     if (table_ == nullptr || batch.num_requests > batch.requests.size() ||

@@ -1,4 +1,5 @@
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
+#include "mcu_mtp_verify.h"
 
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
@@ -1708,8 +1709,11 @@ uint32_t qwen4_35b_verify_batch_row_budget(uint32_t kv_dtype) noexcept {
 bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
     const bool is_rotg4 =
         ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::ROTG4);
+    const bool is_mcu_fp8 =
+        mcu_mtp_verify_enabled() && ctx.mcu_mtp_tail != nullptr &&
+        ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::FP8_E4M3);
     const bool kv_ok =
-        ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::BF16) || is_rotg4;
+        ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::BF16) || is_rotg4 || is_mcu_fp8;
     const uint32_t max_multi_rows = is_rotg4 ? kQwen4_35bVerifyMaxM : 16u;
     const bool tp_ok =
         (ctx.tp_size <= 1u && !ctx.tp_active) ||
@@ -1846,7 +1850,9 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     if (visible_bound == 0u) {
         const auto& state = ctx.model_state;
         const uint32_t page_tokens = state.kv_dtype == static_cast<uint32_t>(KVCacheDType::ROTG4)
-            ? state.kv_rotg4.page_tokens : state.kv_bf16.page_tokens;
+            ? state.kv_rotg4.page_tokens
+            : (state.kv_dtype == static_cast<uint32_t>(KVCacheDType::FP8_E4M3)
+                   ? state.kv_fp8.page_tokens : state.kv_bf16.page_tokens);
         visible_bound = static_cast<uint64_t>(state.block_table.block_table_stride) * page_tokens;
     }
     if (visible_bound == 0u || visible_bound > ctx.model_state.qsa.token_capacity()) {
@@ -1986,6 +1992,20 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         args.rotg4_kv_heads = rg.kv_heads;
         args.rotg4_format = rg.format;
         args.far_lru = rg.far_lru;
+    } else if (args.kv_dtype == KVCacheDType::FP8_E4M3) {
+        const auto& fp8 = ctx.model_state.kv_fp8;
+        if (!mcu_mtp_verify_enabled() || ctx.mcu_mtp_tail == nullptr ||
+            !fp8.k_pool || !fp8.v_pool || !fp8.k_scale_pool || !fp8.v_scale_pool ||
+            fp8.kv_heads != expected_kv_heads || fp8.head_dim != 256u) {
+            return miss("incompatible fp8 kv geometry");
+        }
+        args.k_rotg4_pool_mut = reinterpret_cast<uint8_t*>(fp8.k_pool);
+        args.v_rotg4_pool_mut = reinterpret_cast<uint8_t*>(fp8.v_pool);
+        args.k_rotg4_host_pool_mut = reinterpret_cast<uint8_t*>(fp8.k_scale_pool);
+        args.v_rotg4_host_pool_mut = reinterpret_cast<uint8_t*>(fp8.v_scale_pool);
+        args.rotg4_num_pages = fp8.num_pages;
+        args.rotg4_page_tokens = fp8.page_tokens;
+        args.rotg4_kv_heads = fp8.kv_heads;
     } else {
         if (!args.kv_bf16.k_pool || !args.kv_bf16.v_pool ||
             args.kv_bf16.kv_heads != expected_kv_heads || args.kv_bf16.head_dim != 256u) {
@@ -2048,6 +2068,15 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         args.qsa_history_count_state_stride = ctx.spec.qsa_spec_history.count_state_stride;
         args.qsa_history_rows = ctx.spec.qsa_spec_history.rows;
     }
+
+    if (is_verify && group == nullptr && out_tail_begin == nullptr &&
+        ctx.mcu_mtp_tail != nullptr) {
+        auto mcu_res = try_launch_qwen4_35b_mcu_mtp_verify(
+            program, p.tail_begin, args, ctx, stream);
+        if (!mcu_res.ok()) return mcu_res.status();
+        if (mcu_res.value()) return true;
+    }
+    if (args.kv_dtype == KVCacheDType::FP8_E4M3) return false;
 
     if (group != nullptr) {
         auto ready = group->agree_on_megakernel(true);

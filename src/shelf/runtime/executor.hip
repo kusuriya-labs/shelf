@@ -381,6 +381,7 @@ Status build_host_execution_context(
     ctx.num_verify_requests = num_verify_requests;
     ctx.num_prefill_requests = num_prefill_requests;
     ctx.layer_override_count = 0;
+    ctx.mcu_mtp_tail = options.mcu_mtp_tail;
     for (std::size_t oi = 0;
          oi < executor.layer_override_value_ids.size() &&
          oi < sizeof(ctx.layer_override_storage) / sizeof(ctx.layer_override_storage[0]);
@@ -1547,7 +1548,8 @@ Result<PendingBatch> submit_co_batch(
     const bool dflash_target =
         executor.config.default_verify_graph_cache &&
         executor.config.target_hidden_tap_count != 0u;
-    const bool use_verify_slot_cache = dflash_target || options.use_verify_graph;
+    const bool use_verify_slot_cache =
+        (options.mcu_mtp_tail == nullptr) && (dflash_target || options.use_verify_graph);
     const bool verify_graph_enabled = verify_graph_env == nullptr
         ? use_verify_slot_cache
         : verify_graph_env[0] != '\0' && verify_graph_env[0] != '0';
@@ -2521,6 +2523,8 @@ Executor::Executor(Executor&& other) noexcept
       external_input_device_slice_preparer(std::move(other.external_input_device_slice_preparer)),
       external_input_device_row_id_launcher(std::move(other.external_input_device_row_id_launcher)),
       external_input_append_history(std::move(other.external_input_append_history)),
+      external_input_mcu_ple_provider(std::move(other.external_input_mcu_ple_provider)),
+      external_input_mcu_ple_advance(std::move(other.external_input_mcu_ple_advance)),
       external_input_row_id_stride(other.external_input_row_id_stride),
       external_input_device_slice_bytes(other.external_input_device_slice_bytes),
       external_input_history_tokens(other.external_input_history_tokens),
@@ -2727,6 +2731,8 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         external_input_device_slice_preparer = std::move(other.external_input_device_slice_preparer);
         external_input_device_row_id_launcher = std::move(other.external_input_device_row_id_launcher);
         external_input_append_history = std::move(other.external_input_append_history);
+        external_input_mcu_ple_provider = std::move(other.external_input_mcu_ple_provider);
+        external_input_mcu_ple_advance = std::move(other.external_input_mcu_ple_advance);
         external_input_row_id_stride = other.external_input_row_id_stride;
         external_input_device_slice_bytes = other.external_input_device_slice_bytes;
         external_input_history_tokens = other.external_input_history_tokens;
@@ -2905,6 +2911,8 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         other.external_input_device_slice_preparer = nullptr;
         other.external_input_device_row_id_launcher = nullptr;
         other.external_input_append_history = nullptr;
+        other.external_input_mcu_ple_provider = nullptr;
+        other.external_input_mcu_ple_advance = nullptr;
         other.external_input_row_id_stride = 0u;
         other.external_input_device_slice_bytes = 0u;
         other.batch_context_storage = ::shelf::runtime::DeviceBatchContextStorage{};
@@ -3207,6 +3215,8 @@ Status executor_shutdown(Executor& ex) noexcept {
     ex.external_input_device_slice_preparer = nullptr;
     ex.external_input_device_row_id_launcher = nullptr;
     ex.external_input_append_history = nullptr;
+    ex.external_input_mcu_ple_provider = nullptr;
+    ex.external_input_mcu_ple_advance = nullptr;
     ex.external_input_row_id_stride = 0u;
     ex.external_input_device_slice_bytes = 0u;
     ex.host_model_state = ::shelf::kernel::ModelDispatchStateView{};

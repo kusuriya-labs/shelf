@@ -2,6 +2,12 @@
 #include <shelf/kernels/fused/detail/qsa_common.h>
 #include <shelf/kernels/optimized/qsa.h>
 #include <shelf/kernels/optimized/detail/rmsnorm_device.h>
+#if defined(SHELF_GPU_MCU_HSACO)
+#include <shelf/kernels/fused/detail/rotg4_encode.h>
+#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#include <hip/hip_fp8.h>
+#endif
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
@@ -752,5 +758,300 @@ hipError_t launch_qsa_key_cache_blocks(const QsaKeyCacheBatchArgs& args,
     qsa_key_cache_counts_kernel<<<args.num_requests, 1, 0, stream>>>(args);
     return hipGetLastError();
 }
+
+#if defined(SHELF_GPU_MCU_HSACO)
+extern "C" __global__ __launch_bounds__(128)
+void shelf_gpu_mcu_qsa_prep_qkv_kv_append_b1(
+    const ::shelf::runtime::gpu_mcu::McuQsaPrepQkvKvAppendArgs* a) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    const uint32_t bx = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    if (bx == 0u) {
+        qsa_update_keys(a->key_cache);
+        ::shelf::runtime::gpu_mcu::mcu_chain_done();
+        return;
+    }
+    if (bx <= 4u) {
+        const uint32_t head = bx - 1u;
+        const auto request = a->key_cache.requests[0];
+        const uint32_t row = request.row_begin;
+        if (request.row_count == 1u && row < a->key_cache.actual_rows) {
+            const bf16_t* x =
+                a->prep.query + static_cast<std::size_t>(row) * a->prep.query_stride +
+                head * kQsaHeadDim;
+            __shared__ float normed[kQsaHeadDim];
+            if (tid < 32u) {
+                const uint32_t base = tid * 4u;
+                const float x0 = bf16_value(x + base);
+                const float x1 = bf16_value(x + base + 1u);
+                const float x2 = bf16_value(x + base + 2u);
+                const float x3 = bf16_value(x + base + 3u);
+                float sum0 = __fmaf_rn(x2, x2, x0 * x0);
+                float sum1 = __fmaf_rn(x3, x3, x1 * x1);
+                const float total =
+                    __shfl(detail::rms_wave_reduce_sum(sum0 + sum1), 0, 32);
+                float inv = rsqrtf(total / static_cast<float>(kQsaHeadDim) + a->prep.query_eps);
+                if (__builtin_expect(
+                        detail::rms_needs_scaling(total, kQsaHeadDim, a->prep.query_eps), 0)) {
+                    float m = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
+                    const float max_abs = detail::rms_scale(
+                        __shfl(detail::rms_wave_reduce_max(m), 0, 32), a->prep.query_eps);
+                    if (isfinite(max_abs) && max_abs > 0.0f) {
+                        const float s0 = x0 / max_abs;
+                        const float s1 = x1 / max_abs;
+                        const float s2 = x2 / max_abs;
+                        const float s3 = x3 / max_abs;
+                        float ss = __fmaf_rn(s2, s2, s0 * s0) + __fmaf_rn(s3, s3, s1 * s1);
+                        const float stotal = __shfl(detail::rms_wave_reduce_sum(ss), 0, 32);
+                        const float seps = (a->prep.query_eps / max_abs) / max_abs;
+                        inv = rsqrtf(stotal / static_cast<float>(kQsaHeadDim) + seps) / max_abs;
+                    }
+                }
+                const float vals[4] = {x0, x1, x2, x3};
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    const bf16_t rounded = bf16_from(
+                        (vals[j] * inv) * (1.0f + bf16_value(a->prep.query_norm + base + j)));
+                    normed[base + j] = bf16_value(&rounded);
+                }
+            }
+            __syncthreads();
+            bf16_t* dst =
+                a->prep.output + static_cast<std::size_t>(row) * a->prep.output_stride +
+                head * kQsaHeadDim;
+            qsa_rope_store(dst, normed, tid, a->key_cache.rotary_dim,
+                           static_cast<float>(a->key_cache.positions[row]),
+                           a->key_cache.position_scale, a->key_cache.inv_freq,
+                           a->key_cache.theta);
+        }
+        ::shelf::runtime::gpu_mcu::mcu_chain_done();
+        return;
+    }
+
+    __shared__ float scratch[128];
+    __shared__ float normed256[256];
+    __shared__ float s_cos[64];
+    __shared__ float s_sin[64];
+    const uint32_t rotary = a->rope_rotary_dim;
+    const uint32_t half = rotary >> 1u;
+    const uint32_t pos = a->row_positions[0];
+    if (tid < half) {
+        const double freq = a->rope_inv_freq != nullptr
+            ? a->rope_inv_freq[tid]
+            : 1.0 / pow(static_cast<double>(a->rope_theta),
+                        static_cast<double>(tid) / static_cast<double>(half));
+        const double angle = static_cast<double>(pos) * freq;
+        double sn = 0.0;
+        double cs = 0.0;
+        sincos(angle, &sn, &cs);
+        s_cos[tid] = static_cast<float>(cs) * a->rope_attention_factor;
+        s_sin[tid] = static_cast<float>(sn) * a->rope_attention_factor;
+    }
+
+    if (bx >= 5u && bx < 21u) {
+        const uint32_t h = bx - 5u;
+        const bf16_t* q_src = a->q_raw + h * 512u;
+        const bf16_t* g_src = q_src + 256u;
+        bf16_t* g_dst = a->gate_out + h * 256u;
+        bf16_t* q_dst = a->q_out + h * 256u;
+        g_dst[tid] = g_src[tid];
+        g_dst[tid + 128u] = g_src[tid + 128u];
+        const float x0 = bf16_value(q_src + tid);
+        const float x1 = bf16_value(q_src + tid + 128u);
+        const float sq = block_sum(scratch, x0 * x0 + x1 * x1);
+        __syncthreads();
+        const float inv = rsqrtf(sq * (1.0f / 256.0f) + a->qk_eps);
+        const bf16_t b0 = bf16_from((x0 * inv) * (1.0f + bf16_value(a->q_norm_weight + tid)));
+        const bf16_t b1 = bf16_from((x1 * inv) * (1.0f + bf16_value(a->q_norm_weight + tid + 128u)));
+        normed256[tid] = bf16_value(&b0);
+        normed256[tid + 128u] = bf16_value(&b1);
+        __syncthreads();
+        if (tid < half) {
+            q_dst[tid] = bf16_from(normed256[tid] * s_cos[tid] -
+                                   normed256[tid + half] * s_sin[tid]);
+        } else if (tid < rotary) {
+            const uint32_t i = tid - half;
+            q_dst[tid] = bf16_from(normed256[tid] * s_cos[i] +
+                                   normed256[i] * s_sin[i]);
+        } else {
+            q_dst[tid] = b0;
+        }
+        q_dst[tid + 128u] = b1;
+        ::shelf::runtime::gpu_mcu::mcu_chain_done();
+        return;
+    }
+
+    if (bx >= 21u && bx < 21u + a->kv_heads) {
+        const uint32_t kh = bx - 21u;
+        const bf16_t* k_src = a->k_raw + kh * 256u;
+        const bf16_t* v_src = a->v_raw + kh * 256u;
+        const float x0 = bf16_value(k_src + tid);
+        const float x1 = bf16_value(k_src + tid + 128u);
+        const float sq = block_sum(scratch, x0 * x0 + x1 * x1);
+        __syncthreads();
+        const float inv = rsqrtf(sq * (1.0f / 256.0f) + a->qk_eps);
+        const bf16_t b0 = bf16_from((x0 * inv) * (1.0f + bf16_value(a->k_norm_weight + tid)));
+        const bf16_t b1 = bf16_from((x1 * inv) * (1.0f + bf16_value(a->k_norm_weight + tid + 128u)));
+        normed256[tid] = bf16_value(&b0);
+        normed256[tid + 128u] = bf16_value(&b1);
+        __syncthreads();
+        __shared__ bf16_t k_bf[256];
+        if (tid < half) {
+            k_bf[tid] = bf16_from(normed256[tid] * s_cos[tid] -
+                                  normed256[tid + half] * s_sin[tid]);
+        } else if (tid < rotary) {
+            const uint32_t i = tid - half;
+            k_bf[tid] = bf16_from(normed256[tid] * s_cos[i] +
+                                  normed256[i] * s_sin[i]);
+        } else {
+            k_bf[tid] = b0;
+        }
+        k_bf[tid + 128u] = b1;
+        __syncthreads();
+
+        const uint32_t slot = a->row_sequence_slots[0];
+        if (slot < a->max_sequences) {
+            const uint32_t page_idx = pos / a->page_tokens;
+            if (page_idx < a->block_table_stride) {
+                const uint32_t page = a->block_tables[
+                    static_cast<uint64_t>(slot) * a->block_table_stride + page_idx];
+                if (page < a->num_pages) {
+                    const uint32_t tok_in_page = pos % a->page_tokens;
+                    const auto dtype = static_cast<KVCacheDType>(a->kv_dtype);
+                    if (dtype == KVCacheDType::ROTG4) {
+                        const uint32_t warp = tid >> 5u;
+                        const uint32_t lane = tid & 31u;
+                        if (warp < 2u) {
+                            const bool is_v = (warp == 1u);
+                            const uint32_t vram_pages =
+                                a->vram_num_pages != 0u ? a->vram_num_pages : a->num_pages;
+                            const bool is_host = (page >= vram_pages);
+                            const uint32_t local_page = is_host ? (page - vram_pages) : page;
+                            const uint32_t stride_pages = is_host ? a->host_num_pages : vram_pages;
+                            if (!is_host || (a->k_host_pool != nullptr && a->v_host_pool != nullptr &&
+                                             local_page < a->host_num_pages)) {
+                                const uint32_t salt =
+                                    is_v ? detail::rotg4::kSaltVO : detail::rotg4::kSaltKQ;
+                                const bf16_t* vec_src = (is_v ? v_src : k_bf) + lane * 8u;
+                                float xv[8];
+#pragma unroll
+                                for (uint32_t j = 0u; j < 8u; ++j) {
+                                    const float raw =
+                                        __bfloat162float(__ushort_as_bfloat16(vec_src[j].data));
+                                    const float val = (vec_src[j].data & 0x7F80u) == 0x7F80u
+                                                          ? 0.0f
+                                                          : fminf(65504.0f, fmaxf(-65504.0f, raw));
+                                    xv[j] = val * detail::rotg4::sign_of(lane * 8u + j, salt);
+                                }
+                                detail::rotg4::wht32_warp(xv, lane);
+#pragma unroll
+                                for (uint32_t j = 0u; j < 8u; ++j) {
+                                    xv[j] = fminf(65504.0f, fmaxf(-65504.0f, xv[j]));
+                                }
+                                if (pos < a->rotg4_format.sink_tokens &&
+                                    a->page_sink_ids != nullptr && a->sink_slots > 0u &&
+                                    tok_in_page < a->sink_slot_tokens) {
+                                    const uint32_t sid = a->page_sink_ids[page];
+                                    if (sid < a->sink_slots) {
+                                        uint16_t* sink_base =
+                                            is_v ? a->v_sink_pool : a->k_sink_pool;
+                                        if (sink_base != nullptr) {
+                                            const uint64_t sink_elems_tok =
+                                                static_cast<uint64_t>(a->kv_heads) * 256u;
+                                            const uint64_t sink_elems_slot =
+                                                static_cast<uint64_t>(a->sink_slot_tokens) *
+                                                sink_elems_tok;
+                                            const uint64_t sink_elems_layer =
+                                                static_cast<uint64_t>(a->sink_slots) *
+                                                sink_elems_slot;
+                                            uint16_t* dst = sink_base +
+                                                static_cast<uint64_t>(a->kv_layer) *
+                                                    sink_elems_layer +
+                                                static_cast<uint64_t>(sid) * sink_elems_slot +
+                                                static_cast<uint64_t>(tok_in_page) *
+                                                    sink_elems_tok +
+                                                static_cast<uint64_t>(kh) * 256u + lane * 8u;
+                                            uint16_t hbuf[8];
+#pragma unroll
+                                            for (uint32_t j = 0u; j < 8u; ++j) {
+                                                hbuf[j] = __half_as_ushort(__float2half(xv[j]));
+                                            }
+                                            __builtin_memcpy(dst, hbuf, sizeof(hbuf));
+                                        }
+                                    }
+                                }
+                                const uint64_t vec_idx =
+                                    ((static_cast<uint64_t>(local_page) * a->page_tokens +
+                                      tok_in_page) *
+                                     a->kv_heads) +
+                                    kh;
+                                const uint64_t vecs_per_layer =
+                                    static_cast<uint64_t>(stride_pages) * a->page_tokens *
+                                    a->kv_heads;
+                                const uint64_t global_vec =
+                                    static_cast<uint64_t>(a->kv_layer) * vecs_per_layer + vec_idx;
+                                uint8_t* dst_k =
+                                    is_host ? a->k_host_pool : static_cast<uint8_t*>(a->k_pool);
+                                uint8_t* dst_v =
+                                    is_host ? a->v_host_pool : static_cast<uint8_t*>(a->v_pool);
+                                if (is_v) {
+                                    detail::rotg4::encode_rotg4_warp<4u>(
+                                        xv, lane, dst_v + global_vec * 136ull);
+                                } else if (a->rotg4_format.k_bits == 5u) {
+                                    detail::rotg4::encode_rotg4_warp<5u>(
+                                        xv, lane, dst_k + global_vec * 168ull);
+                                } else {
+                                    detail::rotg4::encode_rotg4_warp<4u>(
+                                        xv, lane, dst_k + global_vec * 136ull);
+                                }
+                            }
+                        }
+                    } else if (dtype == KVCacheDType::BF16) {
+                        const uint64_t vec_idx =
+                            ((static_cast<uint64_t>(a->kv_layer) * a->num_pages + page) *
+                                 a->page_tokens +
+                             tok_in_page) *
+                                a->kv_heads +
+                            kh;
+                        bf16_t* k_dst = static_cast<bf16_t*>(a->k_pool) + vec_idx * 256ull;
+                        bf16_t* v_dst = static_cast<bf16_t*>(a->v_pool) + vec_idx * 256ull;
+                        k_dst[tid] = k_bf[tid];
+                        k_dst[tid + 128u] = k_bf[tid + 128u];
+                        v_dst[tid] = v_src[tid];
+                        v_dst[tid + 128u] = v_src[tid + 128u];
+                    } else if (dtype == KVCacheDType::FP8_E4M3) {
+                        const float kv0 = bf16_value(k_bf + tid);
+                        const float kv1 = bf16_value(k_bf + tid + 128u);
+                        const float vv0 = bf16_value(v_src + tid);
+                        const float vv1 = bf16_value(v_src + tid + 128u);
+                        const float km = block_max(scratch, fmaxf(fabsf(kv0), fabsf(kv1)));
+                        __syncthreads();
+                        const float vm = block_max(scratch, fmaxf(fabsf(vv0), fabsf(vv1)));
+                        __syncthreads();
+                        const float k_sc = km == 0.0f ? 1.0f : (km / 448.0f);
+                        const float v_sc = vm == 0.0f ? 1.0f : (vm / 448.0f);
+                        const uint64_t vec_idx =
+                            ((static_cast<uint64_t>(a->kv_layer) * a->num_pages + page) *
+                                 a->page_tokens +
+                             tok_in_page) *
+                                a->kv_heads +
+                            kh;
+                        if (tid == 0u) {
+                            a->k_scales[vec_idx] = k_sc;
+                            a->v_scales[vec_idx] = v_sc;
+                        }
+                        auto* k_dst = static_cast<uint8_t*>(a->k_pool) + vec_idx * 256ull;
+                        auto* v_dst = static_cast<uint8_t*>(a->v_pool) + vec_idx * 256ull;
+                        k_dst[tid] = __hip_cvt_float_to_fp8(kv0 / k_sc, __HIP_SATFINITE, __HIP_E4M3);
+                        k_dst[tid + 128u] = __hip_cvt_float_to_fp8(kv1 / k_sc, __HIP_SATFINITE, __HIP_E4M3);
+                        v_dst[tid] = __hip_cvt_float_to_fp8(vv0 / v_sc, __HIP_SATFINITE, __HIP_E4M3);
+                        v_dst[tid + 128u] = __hip_cvt_float_to_fp8(vv1 / v_sc, __HIP_SATFINITE, __HIP_E4M3);
+                    }
+                }
+            }
+        }
+    }
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+#endif
 
 }  // namespace shelf::kernel

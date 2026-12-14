@@ -5,6 +5,7 @@
 #include <shelf/kernels/fused/exl3/grouped.h>
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
 #include <shelf/inference/execution/moe_dispatch.h>
+#include <shelf/inference/execution/mcu_moe_dispatch.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/inference/execution/physical_launch.h>
@@ -2449,7 +2450,8 @@ struct SharedOverlapPlan {
 }
 
 Status shutdown_moe_aux_streams(MoeAuxStream& aux) {
-    if (aux.stream == nullptr) return Status::make_ok();
+    Status mcu_st = shutdown_mcu_moe_runtime();
+    if (aux.stream == nullptr) return mcu_st;
     auto scope = ::shelf::gpu::ScopedDevice::create(aux.device);
     if (!scope.ok()) return scope.status();
     hipError_t first = hipStreamSynchronize(aux.stream);
@@ -2460,8 +2462,11 @@ Status shutdown_moe_aux_streams(MoeAuxStream& aux) {
     if (aux.ev_start != nullptr) check(hipEventDestroy(aux.ev_start));
     check(hipStreamDestroy(aux.stream));
     aux = {};
-    return first == hipSuccess ? Status::make_ok() :
-        Status::hip_error("moe auxiliary stream shutdown", hipGetErrorString(first), __FILE__, __LINE__);
+    if (first != hipSuccess) {
+        return Status::hip_error("moe auxiliary stream shutdown", hipGetErrorString(first),
+                                 __FILE__, __LINE__);
+    }
+    return mcu_st;
 }
 
 Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(

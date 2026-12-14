@@ -85,6 +85,13 @@ public:
                                    std::uint64_t* out_row_ids_device,
                                    hipStream_t stream) const;
     [[nodiscard]] std::uint32_t history_tokens() const noexcept { return ngram_size_ - 1u; }
+    [[nodiscard]] std::uint32_t ngram_size() const noexcept { return ngram_size_; }
+    [[nodiscard]] std::uint32_t heads_per_ngram() const noexcept { return heads_per_ngram_; }
+    [[nodiscard]] std::int32_t eos_token_id() const noexcept { return eos_token_id_; }
+    [[nodiscard]] bool is_ngram4_vec16() const noexcept {
+        return format_ == TableFormat::Ngram && ngram_ != nullptr &&
+               ngram_->all_heads_4bit && (row_width_ & 31u) == 0u;
+    }
     [[nodiscard]] std::uint32_t head_count() const noexcept {
         return static_cast<std::uint32_t>(head_offsets_.size());
     }

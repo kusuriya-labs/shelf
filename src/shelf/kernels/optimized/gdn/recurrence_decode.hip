@@ -1,5 +1,9 @@
 #include <shelf/kernels/optimized/gdn/recurrence.h>
 #include <shelf/kernels/optimized/detail/lds_barrier_device.h>
+#if defined(SHELF_GPU_MCU_HSACO)
+#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#endif
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 
@@ -217,6 +221,60 @@ extern "C" __global__ __launch_bounds__(128)
 void shelf_gdn_recurrence_decode_vec_v32_t128(GdnRecurrenceArgs a) {
     gdn_recurrence_decode_vec_body<32u, 128u>(a);
 }
+
+#if defined(SHELF_GPU_MCU_HSACO)
+extern "C" __global__ __launch_bounds__(128)
+void shelf_gpu_mcu_gdn_recurrence_decode_vec_v32_t128(const GdnRecurrenceArgs* a) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    gdn_recurrence_decode_vec_body<32u, 128u>(*a);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void shelf_gpu_mcu_gdn_norm_sigmoid_mul(
+    const ::shelf::runtime::gpu_mcu::McuGdnNormSigmoidMulArgs* a) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    const uint32_t wave = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wg = blockIdx.x * 8u + wave;
+    const uint32_t total = a->rows * a->num_heads;
+    if (wg < total) {
+        const uint32_t m = wg / a->num_heads;
+        const uint32_t g = wg - m * a->num_heads;
+        const uint32_t col = g * 128u + lane * 4u;
+        const float4 xv = *reinterpret_cast<const float4*>(
+            a->rec_out + static_cast<size_t>(m) * a->rec_row_stride + col);
+        float sum = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+#pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+            sum += __shfl_xor(sum, off);
+        }
+        const float inv = rsqrtf(sum * (1.0f / 128.0f) + a->eps);
+        const uint2 wt = *reinterpret_cast<const uint2*>(a->norm_weight + lane * 4u);
+        const uint2 gt = *reinterpret_cast<const uint2*>(
+            a->z + static_cast<size_t>(m) * a->z_row_stride + col);
+        auto b2f = [](uint32_t b) -> float { return __uint_as_float((b & 0xFFFFu) << 16u); };
+        auto f2b = [](float v) -> uint32_t {
+            return static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16(v)));
+        };
+        auto fn = [&](float xval, uint32_t wb, uint32_t gb) -> uint32_t {
+            const float rounded = b2f(f2b(xval * inv));
+            const float norm = rounded * b2f(wb);
+            const float z = b2f(gb);
+            const float gval = 1.0f / (1.0f + __expf(-z));
+            return f2b(norm * gval);
+        };
+        const uint32_t o0 = fn(xv.x, wt.x & 0xFFFFu, gt.x & 0xFFFFu);
+        const uint32_t o1 = fn(xv.y, wt.x >> 16u, gt.x >> 16u);
+        const uint32_t o2 = fn(xv.z, wt.y & 0xFFFFu, gt.y & 0xFFFFu);
+        const uint32_t o3 = fn(xv.w, wt.y >> 16u, gt.y >> 16u);
+        *reinterpret_cast<uint2*>(
+            a->output + static_cast<size_t>(m) * a->out_row_stride + col) =
+            make_uint2(o0 | (o1 << 16u), o2 | (o3 << 16u));
+    }
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+#endif
 
 template <uint32_t kVTile, uint32_t kThreads>
 __device__ __forceinline__ void gdn_recurrence_decode_vec_verify_body(const GdnRecurrenceArgs a) {
@@ -467,8 +525,8 @@ __device__ __forceinline__ void gdn_recurrence_decode_vec_verify_body(const GdnR
     }
 }
 
-template <uint32_t kVTile, uint32_t kThreads>
-__device__ __forceinline__ void gdn_recurrence_decode_vec_commit_body(const GdnRecurrenceArgs a, const GdnCommitBatch& batch) {
+template <uint32_t kVTile, uint32_t kThreads, bool kHasBatch = true>
+__device__ __forceinline__ void gdn_recurrence_decode_vec_commit_body(const GdnRecurrenceArgs a, const GdnCommitBatch* batch) {
     constexpr uint32_t kWk = 128u;
     constexpr uint32_t kWarps = kThreads / 32u;
     constexpr uint32_t kV4 = kVTile / 4u;
@@ -512,10 +570,17 @@ __device__ __forceinline__ void gdn_recurrence_decode_vec_commit_body(const GdnR
     const uint64_t vdim = static_cast<uint64_t>(a.num_v_heads) * hv;
     const uint64_t qkdim = static_cast<uint64_t>(a.num_v_heads) * kWk;
 
-    const GdnCommitEntry entry = a.requests == nullptr
-        ? batch.entries[request_index]
-        : GdnCommitEntry{a.requests[request_index].request_handle.slot,
-                         a.requests[request_index].row_begin, a.compact_rows};
+    GdnCommitEntry entry{};
+    if constexpr (kHasBatch) {
+        entry = a.requests == nullptr
+            ? batch->entries[request_index]
+            : GdnCommitEntry{a.requests[request_index].request_handle.slot,
+                             a.requests[request_index].row_begin, a.compact_rows};
+    } else {
+        if (a.requests == nullptr) return;
+        entry = GdnCommitEntry{a.requests[request_index].request_handle.slot,
+                               a.requests[request_index].row_begin, a.compact_rows};
+    }
     const uint32_t slot = entry.slot;
     if (slot >= a.max_sequences) return;
     const uint32_t req_rows = entry.row_count;
@@ -531,7 +596,7 @@ __device__ __forceinline__ void gdn_recurrence_decode_vec_commit_body(const GdnR
     const uint64_t dbase = static_cast<uint64_t>(li) * a.compact_delta_layer_stride;
     const uint64_t kbase = static_cast<uint64_t>(li) * a.compact_k_layer_stride;
     const uint64_t abase = static_cast<uint64_t>(li) * a.compact_a_layer_stride;
-    const bool anchor_written = batch.anchor_write && a.compact_row_indices == nullptr &&
+    const bool anchor_written = kHasBatch && batch->anchor_write && a.compact_row_indices == nullptr &&
         a.compact_a[abase + static_cast<size_t>(row_begin) * a.num_v_heads + v_head] < 0.0f;
     if (anchor_written && req_rows == 1u) return;
 
@@ -585,7 +650,7 @@ void shelf_gdn_recurrence_decode_vec_verify_v32_t128(GdnRecurrenceArgs a) {
 
 extern "C" __global__ __launch_bounds__(128)
 void shelf_gdn_recurrence_decode_vec_commit_v32_t128(GdnRecurrenceArgs a, const GdnCommitBatch batch) {
-    gdn_recurrence_decode_vec_commit_body<32u, 128u>(a, batch);
+    gdn_recurrence_decode_vec_commit_body<32u, 128u, true>(a, &batch);
 }
 
 }
@@ -683,5 +748,16 @@ hipError_t launch_gdn_recurrence_f32_decode_vec_commit(
         kThreads, 0, stream>>>(a, batch);
     return hipGetLastError();
 }
+
+#if defined(SHELF_GPU_MCU_HSACO)
+extern "C" __global__ __launch_bounds__(128)
+void shelf_gpu_mcu_gdn_commit_compact_log(const GdnRecurrenceArgs* args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
+    GdnRecurrenceArgs a = *args;
+    if (a.compact_row_capacity == 0u) a.compact_row_capacity = a.compact_rows;
+    gdn_decode_impl::gdn_recurrence_decode_vec_commit_body<32u, 128u, false>(a, nullptr);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done();
+}
+#endif
 
 }

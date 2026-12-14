@@ -4017,6 +4017,220 @@ static void extend_mtp_draft_from(const OnlineNgramHybridPrep& prep, OnlineNgram
                                              plan.drafts, drafter.sampling.temperature != 0.0f);
 }
 
+Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
+    MtpDrafter& drafter,
+    Executor& target,
+    state::PagedSequenceState& target_sequence,
+    int32_t pending_token,
+    uint32_t remaining_tokens,
+    int32_t stop_after_token) {
+    MtpAutonomousOutput out{};
+    static const bool auto_enabled = [] {
+        const char* env = std::getenv("SHELF_MCU_MTP");
+        return env != nullptr && std::strcmp(env, "2") == 0;
+    }();
+    if (!auto_enabled || !drafter.initialized || drafter.tp_hook != nullptr ||
+        drafter.serial_verify || !drafter.peers.empty() ||
+        (drafter.num_drafts != 2u && drafter.num_drafts != 3u) || remaining_tokens < 3u ||
+        drafter.sampling.temperature != 0.0f ||
+        drafter.sampling.presence_penalty != 0.0f ||
+        target.head_screen_source == nullptr || mtp_top2_enabled() ||
+        drafter.hidden_cache.ndim() == 0 || drafter.hidden_cache.dim(0) < drafter.num_drafts + 1u ||
+        drafter.sequence == nullptr || !drafter.wide_hidden) {
+        return out;
+    }
+    if (shelf::scheduling::is_stop_token(target.config.stop_tokens, pending_token)) {
+        out.executed = true;
+        out.finished = true;
+        out.pending_token = pending_token;
+        return out;
+    }
+    const uint32_t pos = target_sequence.position;
+    if (pos != drafter.last_position + drafter.last_tokens.size()) {
+        return out;
+    }
+    const uint32_t prefix_rows = pos - drafter.last_position;
+    if (prefix_rows == 0u || prefix_rows > 4u || prefix_rows > drafter.last_tokens.size()) {
+        return out;
+    }
+    Executor& draft_exec = draft_executor(drafter);
+    state::PagedKVPool& draft_kv = draft_kv_pool(drafter);
+    if (draft_kv.dtype() != ::shelf::kernel::KVCacheDType::FP8_E4M3 ||
+        draft_exec.sequence_pool == nullptr ||
+        draft_exec.host_weight_slots.empty() ||
+        draft_exec.host_parameter_slots.empty()) {
+        return out;
+    }
+    const uint32_t drafts = drafter.num_drafts;
+    const uint32_t verify_count = drafts + 1u;
+    const uint32_t target_page_tokens = target_sequence.kv_pool()->page_tokens();
+    const uint32_t draft_page_tokens = draft_kv.page_tokens();
+    if (target_page_tokens == 0u || draft_page_tokens == 0u ||
+        pos + verify_count > drafter.max_seq_len) {
+        return out;
+    }
+
+    const hipStream_t stream = drafter.target_stream;
+    const auto started = std::chrono::steady_clock::now();
+
+    const uint32_t required_rewind = spec_pages_for_tokens(drafter.last_position, draft_page_tokens);
+    Status rewind = rewind_sequences(drafter, drafter.last_position, required_rewind, stream);
+    if (!rewind.ok()) return rewind;
+
+    const uint32_t max_chunk_tokens =
+        std::min<uint32_t>(remaining_tokens + verify_count,
+                           std::min<uint32_t>(256u, drafter.max_seq_len - pos));
+    Status dr = state::reserve_sequence_append(*drafter.sequence, prefix_rows + max_chunk_tokens, stream);
+    if (!dr.ok()) return dr;
+    uint32_t max_draft_pos =
+        static_cast<uint32_t>(drafter.sequence->block_table.size()) * draft_page_tokens;
+    if (drafter.ring_pages != 0u) {
+        const uint32_t linear_cap = drafter.ring_pages * draft_page_tokens;
+        if (pos + verify_count > linear_cap) return out;
+        if (max_draft_pos > linear_cap) max_draft_pos = linear_cap;
+    }
+    Status tr = state::reserve_sequence_append(target_sequence, max_chunk_tokens, stream);
+    if (!tr.ok()) return tr;
+    const uint32_t max_target_pos = std::min<uint32_t>(
+        drafter.max_seq_len,
+        static_cast<uint32_t>(target_sequence.block_table.size()) * target_page_tokens);
+    if (pos + verify_count > max_target_pos || pos + drafts > max_draft_pos) {
+        return out;
+    }
+
+    ::shelf::execution::McuMtpVerifyTail mcu_tail{};
+    mcu_tail.autonomous_loop = true;
+    mcu_tail.drafts = drafts;
+    mcu_tail.remaining_tokens = remaining_tokens;
+    mcu_tail.stop_after_token = stop_after_token;
+    mcu_tail.stop_token_count = 0u;
+    for (const int32_t id : target.config.stop_tokens) {
+        if (id >= 0 && mcu_tail.stop_token_count < 8u) {
+            mcu_tail.stop_tokens[mcu_tail.stop_token_count++] = id;
+        }
+    }
+    mcu_tail.slot = target_sequence.slot;
+    std::vector<MtpGdnRankState> rank_states = all_rank_states(drafter);
+    mcu_tail.gdn_key_heads = !rank_states.empty() ? rank_states[0].gdn_key_heads : 16u;
+    mcu_tail.hidden_cache_dst = drafter.hidden_cache.data<void>();
+    mcu_tail.hidden_cache_row_bytes =
+        static_cast<uint32_t>(drafter.hidden_width * sizeof(bf16_t));
+    mcu_tail.request_handle = target_sequence.request_handle();
+
+    mcu_tail.draft_weights_host = draft_exec.host_weight_slots.data();
+    mcu_tail.draft_weight_count = static_cast<uint32_t>(draft_exec.host_weight_slots.size());
+    mcu_tail.draft_params_host = draft_exec.host_parameter_slots.data();
+    mcu_tail.draft_param_count = static_cast<uint32_t>(draft_exec.host_parameter_slots.size());
+
+    const auto fp8 = state::make_paged_kv_fp8_view(draft_kv);
+    const auto dtab = draft_exec.sequence_pool->device_view();
+    mcu_tail.draft_fp8_k_pool = reinterpret_cast<uint8_t*>(fp8.k_pool);
+    mcu_tail.draft_fp8_v_pool = reinterpret_cast<uint8_t*>(fp8.v_pool);
+    mcu_tail.draft_fp8_k_scale_pool = fp8.k_scale_pool;
+    mcu_tail.draft_fp8_v_scale_pool = fp8.v_scale_pool;
+    mcu_tail.draft_block_table_dev =
+        dtab.block_tables + static_cast<size_t>(drafter.sequence->slot) * dtab.block_table_stride;
+    mcu_tail.draft_block_table_stride = dtab.block_table_stride;
+    mcu_tail.draft_num_pages = fp8.num_pages;
+    mcu_tail.draft_page_tokens = fp8.page_tokens;
+    mcu_tail.draft_sink_tokens = drafter.sink_tokens;
+    mcu_tail.draft_window_tokens = drafter.window_tokens;
+    mcu_tail.draft_kv_valid_from = drafter.kv_valid_from;
+    mcu_tail.draft_sink_valid = drafter.sink_valid ? 1u : 0u;
+
+    mcu_tail.draft0_rows = prefix_rows;
+    for (uint32_t i = 0u; i + 1u < prefix_rows; ++i) {
+        mcu_tail.draft0_tokens[i] = drafter.last_tokens[i + 1u];
+    }
+    mcu_tail.draft0_tokens[prefix_rows - 1u] = pending_token;
+    for (uint32_t i = 0u; i < prefix_rows; ++i) {
+        mcu_tail.draft0_positions[i] = drafter.last_position + i;
+    }
+    mcu_tail.initial_pending_token = pending_token;
+    mcu_tail.cur_target_pos = pos;
+    mcu_tail.max_target_pos = max_target_pos;
+    mcu_tail.max_draft_pos = max_draft_pos;
+    mcu_tail.max_loop_rounds = std::min<uint32_t>(remaining_tokens, 256u);
+
+    if (target.external_input_preparer) {
+        if (!target.external_input_mcu_ple_provider ||
+            !target.external_input_mcu_ple_provider(target_sequence.slot, pos, mcu_tail.ple_gather)) {
+            return out;
+        }
+        mcu_tail.has_ple_gather = true;
+    }
+
+    out.emitted.resize(std::min<uint32_t>(remaining_tokens, 512u), -1);
+    mcu_tail.host_emitted_ring = out.emitted.data();
+    mcu_tail.host_emitted_capacity = static_cast<uint32_t>(out.emitted.size());
+
+    std::vector<int32_t> dummy_tokens(verify_count, pending_token);
+    mcu_tail.host_verify_tokens = dummy_tokens.data();
+    std::vector<ExecuteBatchOptions> verify_options = build_verify_options(drafter, drafts);
+    verify_options[0].mcu_mtp_tail = &mcu_tail;
+
+    std::vector<ScheduledRequest> requests;
+    ScheduledBatch batch = ::shelf::runtime::detail::make_single_request_batch(
+        target_sequence, requests, dummy_tokens.data(), verify_count, pos,
+        verify_count, true, true, ::shelf::runtime::ExecutionClass::SPEC_VERIFY,
+        true, &drafter.sampling, drafter.sample_index);
+    batch.sampled_ids_only = true;
+    auto pending = submit_batch(target, batch, stream, verify_options[0]);
+    if (!pending.ok()) return pending.status();
+    auto completed = complete_batch(target, std::move(pending.value()), stream);
+    if (!completed.ok()) return completed.status();
+
+    if (!mcu_tail.executed) {
+        target_sequence.position = pos;
+        Status trim_st = spec_trim_kv_to_position(target_sequence, target_page_tokens, stream);
+        if (!trim_st.ok()) return trim_st;
+        out.emitted.clear();
+        return out;
+    }
+
+    out.executed = true;
+    out.finished = mcu_tail.finished;
+    out.pending_token = mcu_tail.pending_token;
+    out.emitted.resize(mcu_tail.loop_total_emitted);
+
+    target_sequence.position = mcu_tail.final_target_pos;
+    Status trim_st = spec_trim_kv_to_position(target_sequence, target_page_tokens, stream);
+    if (!trim_st.ok()) return trim_st;
+    drafter.sequence->position = mcu_tail.final_last_pos;
+    Status dtrim_st = spec_trim_kv_to_position(*drafter.sequence, draft_page_tokens, stream);
+    if (!dtrim_st.ok()) return dtrim_st;
+    drafter.last_position = mcu_tail.final_last_pos;
+    drafter.last_tokens.assign(mcu_tail.final_last_tokens,
+                               mcu_tail.final_last_tokens + mcu_tail.final_last_len);
+    drafter.last_hidden_offset = 0u;
+    drafter.sample_index += static_cast<uint64_t>(mcu_tail.loop_verify_rows);
+
+    if (target.external_input_mcu_ple_advance && mcu_tail.final_target_pos > pos) {
+        const uint32_t committed_total = mcu_tail.final_target_pos - pos;
+        std::vector<int32_t> target_inputs;
+        target_inputs.reserve(committed_total);
+        target_inputs.push_back(pending_token);
+        for (uint32_t i = 0u; i + 1u < committed_total && i < out.emitted.size(); ++i) {
+            target_inputs.push_back(out.emitted[i]);
+        }
+        target.external_input_mcu_ple_advance(target_sequence.slot, pos, target_inputs);
+    }
+
+    const auto finished_at = std::chrono::steady_clock::now();
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(finished_at - started).count();
+    drafter.timing.rounds += mcu_tail.loop_rounds;
+    drafter.timing.full_accepts += mcu_tail.loop_full_accepts;
+    drafter.timing.partial_accepts += mcu_tail.loop_partial_accepts;
+    drafter.timing.gdn_restores += mcu_tail.loop_partial_accepts;
+    drafter.timing.accepted_drafts += mcu_tail.loop_accepted_drafts;
+    drafter.timing.generated_tokens += mcu_tail.loop_total_emitted;
+    drafter.timing.verify_rows += mcu_tail.loop_verify_rows;
+    drafter.timing.verify_ms += elapsed_ms;
+    drafter.timing.round_ms += elapsed_ms;
+    return out;
+}
+
 Result<MtpIterationOutput> mtp_spec_step(
     MtpDrafter& drafter,
     Executor& target,
@@ -4101,6 +4315,94 @@ Result<MtpIterationOutput> mtp_spec_step(
     std::vector<ExecuteBatchOptions> verify_options =
         build_verify_options(drafter, plan.drafts);
     const uint32_t verify_count = plan.drafts + 1u;
+    static const bool mcu_mtp_enabled = [] {
+        const char* env = std::getenv("SHELF_MCU_MTP");
+        return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+    }();
+    const bool try_mcu_verify =
+        mcu_mtp_enabled && drafter.tp_hook == nullptr && !drafter.serial_verify &&
+        drafter.sampling.temperature == 0.0f &&
+        drafter.sampling.presence_penalty == 0.0f &&
+        plan.drafts >= 1u && plan.drafts <= 3u &&
+        target.head_screen_source != nullptr && !mtp_top2_enabled() &&
+        drafter.hidden_cache.ndim() != 0 &&
+        drafter.hidden_cache.dim(0) >= verify_count &&
+        plan.position == target_sequence.position;
+
+    if (try_mcu_verify) {
+        ::shelf::execution::McuMtpVerifyTail mcu_tail{};
+        mcu_tail.host_verify_tokens = verify_tokens.data();
+        mcu_tail.drafts = plan.drafts;
+        mcu_tail.remaining_tokens = remaining_tokens;
+        mcu_tail.stop_after_token = stop_after_token;
+        mcu_tail.stop_token_count = 0u;
+        for (const int32_t id : target.config.stop_tokens) {
+            if (id >= 0 && mcu_tail.stop_token_count < 8u) {
+                mcu_tail.stop_tokens[mcu_tail.stop_token_count++] = id;
+            }
+        }
+        mcu_tail.slot = target_sequence.slot;
+        mcu_tail.gdn_key_heads =
+            !rank_states.empty() ? rank_states[0].gdn_key_heads : 16u;
+        mcu_tail.hidden_cache_dst = drafter.hidden_cache.data<void>();
+        mcu_tail.hidden_cache_row_bytes =
+            static_cast<uint32_t>(drafter.hidden_width * sizeof(bf16_t));
+        mcu_tail.request_handle = target_sequence.request_handle();
+        verify_options[0].mcu_mtp_tail = &mcu_tail;
+
+        std::vector<ScheduledRequest> requests;
+        ScheduledBatch batch = ::shelf::runtime::detail::make_single_request_batch(
+            target_sequence, requests, verify_tokens.data(), verify_count, plan.position,
+            verify_count, true, true, ::shelf::runtime::ExecutionClass::SPEC_VERIFY,
+            true, &drafter.sampling, drafter.sample_index);
+        batch.sampled_ids_only = true;
+        auto pending = submit_batch(target, batch, stream, verify_options[0]);
+        if (!pending.ok()) return pending.status();
+        auto completed = complete_batch(target, std::move(pending.value()), stream);
+        if (!completed.ok()) return completed.status();
+        drafter.sample_index += static_cast<uint64_t>(verify_count);
+
+        if (mcu_tail.executed) {
+            const auto verify_done = std::chrono::steady_clock::now();
+            MtpIterationOutput output{};
+            output.finished = mcu_tail.finished;
+            output.num_accepted = mcu_tail.accepted_drafts;
+            output.emitted_count = mcu_tail.emitted_count;
+            output.pending_token = mcu_tail.pending_token;
+            for (uint32_t i = 0u; i < output.emitted_count && i < 16u; ++i) {
+                output.emitted[i] = mcu_tail.emitted[i];
+            }
+            const uint32_t page_tokens = target_sequence.kv_pool()->page_tokens();
+            if (mcu_tail.accepted_drafts < plan.drafts) {
+                target_sequence.position = plan.position + mcu_tail.committed;
+                drafter.timing.partial_accepts += 1u;
+                drafter.timing.gdn_restores += 1u;
+            } else {
+                drafter.timing.full_accepts += 1u;
+            }
+            Status rollback = spec_trim_kv_to_position(target_sequence, page_tokens, stream);
+            if (!rollback.ok()) return rollback;
+            drafter.last_tokens.assign(verify_tokens.begin(),
+                                       verify_tokens.begin() + mcu_tail.committed);
+            drafter.last_position = plan.position;
+            drafter.last_hidden_offset = 0u;
+
+            drafter.timing.rounds += 1u;
+            drafter.timing.accepted_drafts += output.num_accepted;
+            drafter.timing.generated_tokens += output.emitted_count;
+            drafter.timing.verify_rows += verify_count;
+            const auto finished_at = std::chrono::steady_clock::now();
+            drafter.timing.draft_ms +=
+                std::chrono::duration<double, std::milli>(draft_done - started).count();
+            drafter.timing.verify_ms +=
+                std::chrono::duration<double, std::milli>(verify_done - draft_done).count();
+            drafter.timing.round_ms +=
+                std::chrono::duration<double, std::milli>(finished_at - started).count();
+            return output;
+        }
+        verify_options[0].mcu_mtp_tail = nullptr;
+    }
+
     std::vector<int32_t> sampled_buf;
     const int32_t* sampled_ptr = nullptr;
     if (drafter.tp_hook == nullptr && target.host_sampled_staging != nullptr &&
