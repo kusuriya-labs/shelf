@@ -1421,8 +1421,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
         const bool has_table = is_int8_w32
             ? (ew.payload.block.codes != nullptr && ew.payload.block.scales != nullptr)
             : (ew.format == kEncBf16 && ew.payload.bf16.data != nullptr);
-        bool all_valid = has_table && m_count >= 1u &&
-                         m_count <= ::shelf::runtime::gpu_mcu::kMultiReqPrimaryMaxConcurrency;
+        bool all_valid = has_table && m_count >= 1u && m_count <= 4u;
         if (all_valid) {
             for (uint32_t m = 0u; m < m_count; ++m) {
                 const int32_t tok = args.token_ids[m];
@@ -2894,9 +2893,9 @@ void shelf_gpu_mcu_qwen4_35b_batch_decode_finalize(
     }
 
     __shared__ int32_t s_sampled[::shelf::runtime::gpu_mcu::kMultiReqPrimaryMaxConcurrency];
-    if (wave < rows && wave < ::shelf::runtime::gpu_mcu::kMultiReqPrimaryMaxConcurrency) {
-        const float* vr = a->refine_max_val + static_cast<size_t>(wave) * a->max_unique;
-        const int32_t* ir = a->refine_max_id + static_cast<size_t>(wave) * a->max_unique;
+    for (uint32_t r = wave; r < rows && r < ::shelf::runtime::gpu_mcu::kMultiReqPrimaryMaxConcurrency; r += 8u) {
+        const float* vr = a->refine_max_val + static_cast<size_t>(r) * a->max_unique;
+        const int32_t* ir = a->refine_max_id + static_cast<size_t>(r) * a->max_unique;
         float bv = -INFINITY;
         int32_t bi = INT32_MAX;
         for (uint32_t i = lane; i < n; i += 32u) {
@@ -2917,7 +2916,7 @@ void shelf_gpu_mcu_qwen4_35b_batch_decode_finalize(
             }
         }
         if (lane == 0u) {
-            s_sampled[wave] = (bi == INT32_MAX) ? 0 : bi;
+            s_sampled[r] = (bi == INT32_MAX) ? 0 : bi;
         }
     }
     __syncthreads();

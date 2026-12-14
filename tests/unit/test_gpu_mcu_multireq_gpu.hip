@@ -59,6 +59,7 @@ void test_hsaco_residency() {
     }
     for (const char* aux_sym : {mcu::kGpuMcuQwen4BatchDecodeFinalizeSymbol,
                                 mcu::kGpuMcuQwen4BatchLmHeadInt8W32Symbol,
+                                mcu::kGpuMcuQwen4BatchLmHeadInt8W32WmmaSymbol,
                                 mcu::kGpuMcuQwen4BatchPleGatherSymbol,
                                 mcu::kGpuMcuQwen4BatchLoopStepSymbol}) {
         hipFunction_t fn_aux = nullptr;
@@ -71,6 +72,51 @@ void test_hsaco_residency() {
         }
     }
     q4m::check(hipModuleUnload(mod) == hipSuccess, "unload batch decode HSACO");
+
+    const auto img_m16 = mcu::gpu_mcu_qwen4_batch_decode_m16_image();
+    q4m::check(img_m16.data != nullptr && img_m16.bytes > 0u, "batch decode m16 HSACO embedded");
+    hipModule_t mod_m16 = nullptr;
+    if (q4m::context.check(hipModuleLoadData(&mod_m16, img_m16.data) == hipSuccess, "load batch decode m16 HSACO")) {
+        for (const char* sym : {mcu::kGpuMcuQwen4BatchDecodeM16RotG4G124Symbol,
+                                mcu::kGpuMcuQwen4BatchDecodeM16Bf16G124Symbol,
+                                mcu::kGpuMcuQwen4BatchDecodeM16Fp8G124Symbol}) {
+            hipFunction_t fn = nullptr;
+            if (!q4m::context.check(hipModuleGetFunction(&fn, mod_m16, sym) == hipSuccess,
+                                    "resolve m16 g124 megakernel symbol")) {
+                continue;
+            }
+            int blocks = 0;
+            const hipError_t rc = hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, 256, 0);
+            std::printf("[residency] %s blocks_per_wgp=%d grid=%u\n", sym, blocks, mcu::kMultiReqR9700MaxCoopGrid);
+            q4m::check(rc == hipSuccess && blocks > 0 &&
+                           mcu::kMultiReqR9700WorkerWgps * static_cast<uint32_t>(blocks) >=
+                               mcu::kMultiReqR9700MaxCoopGrid,
+                       "batch decode m16 g124 megakernel fits 31-WGP cooperative grid (124)");
+        }
+        q4m::check(hipModuleUnload(mod_m16) == hipSuccess, "unload batch decode m16 HSACO");
+    }
+
+    const auto img_m16_g128 = mcu::gpu_mcu_qwen4_batch_decode_m16_g128_image();
+    q4m::check(img_m16_g128.data != nullptr && img_m16_g128.bytes > 0u, "batch decode m16 g128 HSACO embedded");
+    hipModule_t mod_m16_g128 = nullptr;
+    if (q4m::context.check(hipModuleLoadData(&mod_m16_g128, img_m16_g128.data) == hipSuccess,
+                           "load batch decode m16 g128 HSACO")) {
+        for (const char* sym : {mcu::kGpuMcuQwen4BatchDecodeM16RotG4G128Symbol,
+                                mcu::kGpuMcuQwen4BatchDecodeM16Bf16G128Symbol,
+                                mcu::kGpuMcuQwen4BatchDecodeM16Fp8G128Symbol}) {
+            hipFunction_t fn = nullptr;
+            if (!q4m::context.check(hipModuleGetFunction(&fn, mod_m16_g128, sym) == hipSuccess,
+                                    "resolve m16 g128 megakernel symbol")) {
+                continue;
+            }
+            int blocks = 0;
+            const hipError_t rc = hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, 256, 0);
+            std::printf("[residency] %s blocks_per_wgp=%d grid=128\n", sym, blocks);
+            q4m::check(rc == hipSuccess && blocks >= 5,
+                       "batch decode m16 g128 megakernel achieves >=5 blocks/WGP for shared WGP");
+        }
+        q4m::check(hipModuleUnload(mod_m16_g128) == hipSuccess, "unload batch decode m16 g128 HSACO");
+    }
 }
 
 void test_finalize_kernel_eos_and_ring_isolation() {
@@ -107,7 +153,7 @@ void test_finalize_kernel_eos_and_ring_isolation() {
 
     constexpr uint32_t kMaxUnique = 16u;
     constexpr uint32_t kRingCap = 32u;
-    constexpr uint32_t kRingSlots = 4u;
+    constexpr uint32_t kRingSlots = 16u;
     constexpr int32_t kGuard = -999999;
 
     void* vram_kernarg = nullptr;
@@ -148,10 +194,10 @@ void test_finalize_kernel_eos_and_ring_isolation() {
         hipMalloc(&d_ctx, sizeof(mcu::GpuMcuFsmRunContext)) == hipSuccess &&
         hipHostMalloc(&sig_host, 8u * sizeof(uint32_t), hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess &&
         hipHostGetDevicePointer(reinterpret_cast<void**>(&sig_dev), sig_host, 0u) == hipSuccess &&
-        hipMalloc(&d_val, 4u * kMaxUnique * sizeof(float)) == hipSuccess &&
-        hipMalloc(&d_id, 4u * kMaxUnique * sizeof(int32_t)) == hipSuccess &&
+        hipMalloc(&d_val, kRingSlots * kMaxUnique * sizeof(float)) == hipSuccess &&
+        hipMalloc(&d_id, kRingSlots * kMaxUnique * sizeof(int32_t)) == hipSuccess &&
         hipMalloc(&d_uc, sizeof(uint32_t)) == hipSuccess &&
-        hipMalloc(&d_sampled, 4u * sizeof(int32_t)) == hipSuccess &&
+        hipMalloc(&d_sampled, kRingSlots * sizeof(int32_t)) == hipSuccess &&
         hipMalloc(&d_ring, kRingSlots * kRingCap * sizeof(int32_t)) == hipSuccess &&
         hipMalloc(&d_args, sizeof(mcu::McuMultiReqFinalizeArgs)) == hipSuccess &&
         hipHostMalloc(&h_step_out, sizeof(mcu::McuMultiReqStepOutput),
@@ -170,16 +216,18 @@ void test_finalize_kernel_eos_and_ring_isolation() {
         std::vector<int32_t> ring_init(kRingSlots * kRingCap, kGuard);
         (void)hipMemcpy(d_ring, ring_init.data(), ring_init.size() * sizeof(int32_t), hipMemcpyHostToDevice);
 
-        std::array<float, 4u * kMaxUnique> h_val{};
-        std::array<int32_t, 4u * kMaxUnique> h_id{};
+        std::array<float, kRingSlots * kMaxUnique> h_val{};
+        std::array<int32_t, kRingSlots * kMaxUnique> h_id{};
         h_val.fill(-100.0f);
         h_id.fill(99999);
-        const int32_t expected_toks[4] = {42, 151645, 777, 888};
-        for (uint32_t r = 0u; r < 4u; ++r) {
-            h_val[r * kMaxUnique + (r + 3u)] = 9.5f;
-            h_id[r * kMaxUnique + (r + 3u)] = expected_toks[r];
-            h_val[r * kMaxUnique + (r + 4u)] = 9.5f;
-            h_id[r * kMaxUnique + (r + 4u)] = expected_toks[r] + 1;
+        std::array<int32_t, kRingSlots> expected_toks{};
+        for (uint32_t r = 0u; r < kRingSlots; ++r) {
+            expected_toks[r] = (r == 1u || r == 11u) ? 151645 : static_cast<int32_t>(42u + r * 37u);
+            const uint32_t c0 = (r % 8u) + 2u;
+            h_val[r * kMaxUnique + c0] = 9.5f;
+            h_id[r * kMaxUnique + c0] = expected_toks[r];
+            h_val[r * kMaxUnique + c0 + 1u] = 9.5f;
+            h_id[r * kMaxUnique + c0 + 1u] = expected_toks[r] + 1;
         }
         const uint32_t uc = 12u;
         (void)hipMemcpy(d_val, h_val.data(), sizeof(h_val), hipMemcpyHostToDevice);
@@ -194,17 +242,17 @@ void test_finalize_kernel_eos_and_ring_isolation() {
         fa.output_ring_base = d_ring;
         fa.step_out = d_step_out;
         fa.max_unique = kMaxUnique;
-        fa.active_rows = 4u;
-        fa.active_mask = 0xFu;
+        fa.active_rows = kRingSlots;
+        fa.active_mask = 0xFFFFu;
         fa.output_ring_cap = kRingCap;
         fa.output_ring_slots = kRingSlots;
         fa.stop_token_count = 1u;
         fa.stop_tokens[0] = 151645;
-        for (uint32_t r = 0u; r < 4u; ++r) {
+        for (uint32_t r = 0u; r < kRingSlots; ++r) {
             fa.row_slot_index[r] = r;
             fa.row_ring_slot[r] = r;
-            fa.row_ring_pos[r] = r * 2u + 1u;
-            fa.row_remaining_tokens[r] = (r == 3u) ? 1u : 10u;
+            fa.row_ring_pos[r] = (r * 2u + 1u) % kRingCap;
+            fa.row_remaining_tokens[r] = (r == 3u || r == 15u) ? 1u : 10u;
             fa.row_ignore_eos[r] = 0u;
         }
         (void)hipMemcpy(d_args, &fa, sizeof(fa), hipMemcpyHostToDevice);
@@ -280,7 +328,7 @@ void test_finalize_kernel_eos_and_ring_isolation() {
         cfg.external_signal_agent_scope = 0u;
 
         if (q4m::context.check(fsm.configure(cfg).ok() && fsm.start().ok(), "finalize test FSM start")) {
-            sig_host[3] = 4u;
+            sig_host[3] = kRingSlots;
             sig_host[4] = 0u;
             sig_host[5] = 4u;
             sig_host[6] = 0u;
@@ -295,31 +343,35 @@ void test_finalize_kernel_eos_and_ring_isolation() {
             }
             q4m::check(done && sig_host[2] == 0u, "finalize kernel FSM completed cleanly");
             if (done && sig_host[2] == 0u) {
-                std::array<int32_t, 4u> sampled_h{};
+                std::array<int32_t, kRingSlots> sampled_h{};
                 std::vector<int32_t> ring_h(kRingSlots * kRingCap, 0);
                 (void)hipMemcpy(sampled_h.data(), d_sampled, sizeof(sampled_h), hipMemcpyDeviceToHost);
                 (void)hipMemcpy(ring_h.data(), d_ring, ring_h.size() * sizeof(int32_t), hipMemcpyDeviceToHost);
-                q4m::check(h_step_out->completed_rows == 4u && h_step_out->status_code == 0u, "step_out status ok");
-                q4m::check(h_step_out->eos_mask == 0x2u, "slot 1 EOS detected in eos_mask");
-                q4m::check(h_step_out->max_tok_mask == 0x8u, "slot 3 max_new_tokens detected in max_tok_mask");
-                q4m::check(h_step_out->active_mask_after == 0x5u, "surviving slots 0 and 2 remain active (0b0101)");
-                for (uint32_t r = 0u; r < 4u; ++r) {
+                const uint32_t expect_eos = (1u << 1u) | (1u << 11u);
+                const uint32_t expect_max = (1u << 3u) | (1u << 15u);
+                const uint32_t expect_after = 0xFFFFu & ~(expect_eos | expect_max);
+                q4m::check(h_step_out->completed_rows == kRingSlots && h_step_out->status_code == 0u,
+                           "step_out status ok");
+                q4m::check(h_step_out->eos_mask == expect_eos, "slots 1 and 11 EOS detected in eos_mask");
+                q4m::check(h_step_out->max_tok_mask == expect_max, "slots 3 and 15 max_new_tokens detected");
+                q4m::check(h_step_out->active_mask_after == expect_after, "c16 surviving slots preserved");
+                for (uint32_t r = 0u; r < kRingSlots; ++r) {
                     q4m::check(sampled_h[r] == expected_toks[r] && h_step_out->sampled[r] == expected_toks[r],
-                               "argmax tie-break matches expected token");
+                               "argmax tie-break matches expected token across all 16 rows");
                 }
                 uint32_t guard_corrupt = 0u;
                 for (uint32_t s = 0u; s < kRingSlots; ++s) {
+                    const uint32_t target_pos = (s * 2u + 1u) % kRingCap;
                     for (uint32_t p = 0u; p < kRingCap; ++p) {
                         const int32_t v = ring_h[s * kRingCap + p];
-                        const bool is_target = (p == s * 2u + 1u);
-                        if (is_target) {
+                        if (p == target_pos) {
                             if (v != expected_toks[s]) ++guard_corrupt;
                         } else if (v != kGuard) {
                             ++guard_corrupt;
                         }
                     }
                 }
-                q4m::check(guard_corrupt == 0u, "zero cross-slot output ring contamination");
+                q4m::check(guard_corrupt == 0u, "zero cross-slot output ring contamination across 16 slots");
             }
         }
     }
@@ -409,9 +461,9 @@ void run_multireq_parity_and_eos_lifecycle(
 
         rt::ExecutorConfig ec;
         q4m::apply_qwen4_config(ec, cfg, weights);
-        ec.max_batch_rows = 32u;
-        ec.max_scheduled_requests = 8u;
-        ec.max_scheduled_output_rows = 8u;
+        ec.max_batch_rows = 64u;
+        ec.max_scheduled_requests = kMaxSlots;
+        ec.max_scheduled_output_rows = kMaxSlots;
         ec.max_context_tokens = kMaxSeq;
         ec.external_hidden_input = true;
         ec.external_hidden_width = 2048u;
@@ -533,14 +585,17 @@ void run_multireq_parity_and_eos_lifecycle(
     q4m::check(mismatches == 0u, "100% exact token parity across c=4 staggered EOS + slot reuse");
 }
 
-void test_c5_fallback_and_default_off(shelf::gpu::GpuArena& arena, hipStream_t stream) {
+void test_c17_fallback_and_default_off(shelf::gpu::GpuArena& arena, hipStream_t stream) {
     setenv("SHELF_MCU_BATCH_DECODE", "1", 1);
     q4m::run_batch_decode_parity_suite(
-        arena, "Fallback c=5 > 4 with SHELF_MCU_BATCH_DECODE=1", 5u,
+        arena, "Fallback c=17 > 16 with SHELF_MCU_BATCH_DECODE=1", 17u,
         shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
     setenv("SHELF_MCU_BATCH_DECODE", "0", 1);
     q4m::run_batch_decode_parity_suite(
         arena, "Default OFF SHELF_MCU_BATCH_DECODE=0 c=4 invariance", 4u,
+        shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
+    q4m::run_batch_decode_parity_suite(
+        arena, "Default OFF SHELF_MCU_BATCH_DECODE=0 c=16 invariance", 16u,
         shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
 }
 
@@ -1016,14 +1071,373 @@ void test_batch_int8_w32_lm_head_and_autonomous_loop(hipStream_t stream) {
     (void)part.shutdown();
 }
 
+void test_batch_int8_w32_wmma_lm_head_c16(hipStream_t stream) {
+    auto part_res = mcu::GpuMcuCuPartition::create(0, mcu::kMultiReqR9700McuWgps, true);
+    if (!q4m::context.check(part_res.ok(), "wmma int8 lm_head test CU partition")) return;
+    auto part = part_res.release();
+
+    auto q_res = mcu::GpuMcuAqlQueue::create_with_mask(
+        0, mcu::AqlQueueOwner::GpuMcu, mcu::kAqlDefaultQueueSize, part.hsa_worker_cu_mask_view());
+    if (!q4m::context.check(q_res.ok(), "wmma int8 lm_head test AQL queue")) {
+        (void)part.shutdown();
+        return;
+    }
+    auto queue = q_res.release();
+
+    const auto img = mcu::gpu_mcu_qwen4_batch_decode_image();
+    auto co_lm_r = mcu::GpuMcuAqlCodeObject::load_memory(
+        queue, img.data, img.bytes, mcu::kGpuMcuQwen4BatchLmHeadInt8W32WmmaSymbol);
+    auto co_ls_r = mcu::GpuMcuAqlCodeObject::load_memory(
+        queue, img.data, img.bytes, mcu::kGpuMcuQwen4BatchLoopStepSymbol);
+    if (!q4m::context.check(co_lm_r.ok() && co_ls_r.ok(), "wmma int8 lm_head load code objects")) {
+        (void)queue.shutdown();
+        (void)part.shutdown();
+        return;
+    }
+    auto co_lm = co_lm_r.release();
+    auto co_ls = co_ls_r.release();
+
+    auto fsm_res = mcu::GpuMcuFsm::create_aql(0, part.hsa_control_cu_mask_view());
+    if (!q4m::context.check(fsm_res.ok(), "wmma int8 lm_head FSM create")) {
+        (void)co_ls.shutdown();
+        (void)co_lm.shutdown();
+        (void)queue.shutdown();
+        (void)part.shutdown();
+        return;
+    }
+    auto fsm = fsm_res.release();
+
+    constexpr uint32_t kVocab = 8195u;
+    constexpr uint32_t kHidden = 2048u;
+    constexpr uint32_t kMaxRows = 16u;
+    constexpr uint32_t kBlocks = (kVocab + 127u) / 128u;
+    constexpr uint32_t kRingCap = 32u;
+    constexpr uint32_t kRingSlots = 16u;
+    constexpr int32_t kGuard = -666666;
+
+    struct Payload {
+        mcu::McuMultiReqInt8LmHeadArgs lm{};
+        mcu::McuMultiReqLoopStepArgs ls{};
+        int32_t tokens[kMaxRows]{};
+        uint32_t positions[kMaxRows]{};
+        uint32_t rope_positions[kMaxRows]{};
+        uint32_t active_blocks = 0u;
+        uint32_t cont_flag = 0u;
+    };
+
+    void* vram_kernarg = nullptr;
+    uint32_t* out_dummy = nullptr;
+    uint64_t* ts_dummy = nullptr;
+    uint64_t* chain_ctr = nullptr;
+    mcu::GpuMcuDeviceCompletion* comp = nullptr;
+    mcu::McuPlanNode* d_plan = nullptr;
+    mcu::McuKernelVariantDesc* d_var = nullptr;
+    mcu::GpuMcuRetainedPacket* d_ret = nullptr;
+    mcu::McuKernargSourceDesc* d_src = nullptr;
+    mcu::McuRuntimeNodeBinding* d_bind = nullptr;
+    mcu::McuPtrArg* d_ptrs = nullptr;
+    mcu::GpuMcuFsmRunContext* d_ctx = nullptr;
+    uint32_t* sig_host = nullptr;
+    uint32_t* sig_dev = nullptr;
+    Payload* d_pay = nullptr;
+    shelf::bf16_t* d_hidden = nullptr;
+    uint8_t* d_codes = nullptr;
+    shelf::fp16_t* d_scales = nullptr;
+    float* d_logits = nullptr;
+    float* d_bval = nullptr;
+    int32_t* d_bid = nullptr;
+    int32_t* d_sampled = nullptr;
+    int32_t* d_ring = nullptr;
+    mcu::McuMultiReqStepOutput* h_step_out = nullptr;
+    mcu::McuMultiReqStepOutput* d_step_out = nullptr;
+    mcu::McuMultiReqLoopState* h_loop = nullptr;
+    mcu::McuMultiReqLoopState* d_loop = nullptr;
+
+    bool ok =
+        hipMalloc(&vram_kernarg, 8u * 512u) == hipSuccess &&
+        hipMalloc(&out_dummy, 16u * sizeof(uint32_t)) == hipSuccess &&
+        hipMalloc(&ts_dummy, 16u * sizeof(uint64_t)) == hipSuccess &&
+        hipMalloc(&chain_ctr, 2u * sizeof(uint64_t)) == hipSuccess &&
+        hipMalloc(&comp, 2u * sizeof(mcu::GpuMcuDeviceCompletion)) == hipSuccess &&
+        hipMalloc(&d_plan, 8u * sizeof(mcu::McuPlanNode)) == hipSuccess &&
+        hipMalloc(&d_var, 2u * sizeof(mcu::McuKernelVariantDesc)) == hipSuccess &&
+        hipMalloc(&d_ret, 2u * sizeof(mcu::GpuMcuRetainedPacket)) == hipSuccess &&
+        hipMalloc(&d_src, 8u * sizeof(mcu::McuKernargSourceDesc)) == hipSuccess &&
+        hipMalloc(&d_bind, 8u * sizeof(mcu::McuRuntimeNodeBinding)) == hipSuccess &&
+        hipMalloc(&d_ptrs, 3u * sizeof(mcu::McuPtrArg)) == hipSuccess &&
+        hipMalloc(&d_ctx, sizeof(mcu::GpuMcuFsmRunContext)) == hipSuccess &&
+        hipHostMalloc(&sig_host, 8u * sizeof(uint32_t), hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess &&
+        hipHostGetDevicePointer(reinterpret_cast<void**>(&sig_dev), sig_host, 0u) == hipSuccess &&
+        hipMalloc(&d_pay, sizeof(Payload)) == hipSuccess &&
+        hipMalloc(&d_hidden, kMaxRows * kHidden * sizeof(shelf::bf16_t)) == hipSuccess &&
+        hipMalloc(&d_codes, static_cast<size_t>(kVocab) * kHidden) == hipSuccess &&
+        hipMalloc(&d_scales, static_cast<size_t>(kVocab) * (kHidden / 32u) * sizeof(shelf::fp16_t)) == hipSuccess &&
+        hipMalloc(&d_logits, kMaxRows * static_cast<size_t>(kVocab) * sizeof(float)) == hipSuccess &&
+        hipMalloc(&d_bval, kMaxRows * kBlocks * sizeof(float)) == hipSuccess &&
+        hipMalloc(&d_bid, kMaxRows * kBlocks * sizeof(int32_t)) == hipSuccess &&
+        hipMalloc(&d_sampled, kMaxRows * sizeof(int32_t)) == hipSuccess &&
+        hipMalloc(&d_ring, kRingSlots * kRingCap * sizeof(int32_t)) == hipSuccess &&
+        hipHostMalloc(&h_step_out, sizeof(mcu::McuMultiReqStepOutput),
+                      hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess &&
+        hipHostGetDevicePointer(reinterpret_cast<void**>(&d_step_out), h_step_out, 0u) == hipSuccess &&
+        hipHostMalloc(&h_loop, sizeof(mcu::McuMultiReqLoopState),
+                      hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess &&
+        hipHostGetDevicePointer(reinterpret_cast<void**>(&d_loop), h_loop, 0u) == hipSuccess;
+    q4m::check(ok, "wmma int8 lm_head test allocations");
+
+    if (ok) {
+        std::memset(sig_host, 0, 8u * sizeof(uint32_t));
+        (void)hipMemset(vram_kernarg, 0, 8u * 512u);
+        (void)hipMemset(chain_ctr, 0, 2u * sizeof(uint64_t));
+        (void)hipMemset(comp, 0, 2u * sizeof(mcu::GpuMcuDeviceCompletion));
+        (void)hipMemset(d_ctx, 0, sizeof(mcu::GpuMcuFsmRunContext));
+
+        std::mt19937 rng(202612151u);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        std::vector<shelf::bf16_t> h_hidden(kMaxRows * kHidden);
+        for (auto& x : h_hidden) x = shelf::bf16_t{shelf::f32_to_bf16_rne(dist(rng))};
+        std::vector<uint8_t> h_codes(static_cast<size_t>(kVocab) * kHidden);
+        std::uniform_int_distribution<int> idist(-127, 127);
+        for (auto& c : h_codes) c = static_cast<uint8_t>(static_cast<int8_t>(idist(rng)));
+        std::vector<shelf::fp16_t> h_scales(static_cast<size_t>(kVocab) * (kHidden / 32u));
+        for (auto& sc : h_scales) {
+            const float s = 0.005f + 0.01f * std::fabs(dist(rng));
+            __half h = __float2half(s);
+            std::memcpy(&sc, &h, sizeof(sc));
+        }
+        (void)hipMemcpy(d_hidden, h_hidden.data(), h_hidden.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_codes, h_codes.data(), h_codes.size(), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_scales, h_scales.data(), h_scales.size() * sizeof(shelf::fp16_t), hipMemcpyHostToDevice);
+
+        std::array<mcu::McuPtrArg, 3u> h_ptrs{};
+        h_ptrs[0].ptr = reinterpret_cast<uint64_t>(&d_pay->lm);
+        h_ptrs[1].ptr = reinterpret_cast<uint64_t>(&d_pay->ls);
+        h_ptrs[2].ptr = reinterpret_cast<uint64_t>(&d_pay->cont_flag);
+
+        std::array<mcu::McuPlanNode, 8u> h_plan{};
+        std::array<mcu::McuKernargSourceDesc, 8u> h_src{};
+        std::array<mcu::McuRuntimeNodeBinding, 8u> h_bind{};
+        h_plan[0].variant_id = 0u;
+        h_plan[0].next = 1u;
+        h_plan[0].flags = mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable;
+        h_src[0] = mcu::McuKernargSourceDesc{
+            reinterpret_cast<uint64_t>(d_ptrs + 0), sizeof(mcu::McuPtrArg), mcu::kMcuKernargSourcePrepared};
+        h_plan[1].variant_id = 1u;
+        h_plan[1].next = 2u;
+        h_plan[1].flags = mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable |
+                          mcu::kMcuNodeChainSignal;
+        h_src[1] = mcu::McuKernargSourceDesc{
+            reinterpret_cast<uint64_t>(d_ptrs + 1), sizeof(mcu::McuPtrArg), mcu::kMcuKernargSourcePrepared};
+        h_plan[2].flags = mcu::kMcuNodeWaitChain;
+        h_plan[2].next = 3u;
+        h_plan[3].variant_id = 0u;
+        h_plan[3].flags = mcu::kMcuNodeMtpLoopBranch;
+        h_plan[3].next = 4u;
+        h_src[3] = mcu::McuKernargSourceDesc{
+            reinterpret_cast<uint64_t>(d_ptrs + 2), sizeof(mcu::McuPtrArg), mcu::kMcuKernargSourcePrepared};
+        for (uint32_t i = 4u; i < 8u; ++i) h_plan[i].flags = mcu::kMcuNodeEnd;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            h_bind[i].enabled = 1u;
+            h_bind[i].variant_override = 0xFFFFFFFFu;
+            h_bind[i].workgroup_count_x = (i == 0u) ? kBlocks : 1u;
+            h_bind[i].workgroup_count_y = 1u;
+            h_bind[i].workgroup_count_z = 1u;
+            h_bind[i].variant_id = (i == 1u) ? 1u : 0u;
+        }
+        std::array<mcu::McuKernelVariantDesc, 2u> h_vars{
+            mcu::make_kernel_variant(0u, co_lm.metadata(), 0u, 256u, kBlocks, mcu::kMcuAgentAqlPolicy),
+            mcu::make_kernel_variant(1u, co_ls.metadata(), 0u, 256u, 1u, mcu::kMcuAgentAqlPolicy),
+        };
+        std::array<mcu::GpuMcuRetainedPacket, 2u> h_ret{h_vars[0].packet, h_vars[1].packet};
+        (void)hipMemcpy(d_ptrs, h_ptrs.data(), sizeof(h_ptrs), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_plan, h_plan.data(), sizeof(h_plan), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_var, h_vars.data(), sizeof(h_vars), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_ret, h_ret.data(), sizeof(h_ret), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_src, h_src.data(), sizeof(h_src), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_bind, h_bind.data(), sizeof(h_bind), hipMemcpyHostToDevice);
+
+        mcu::GpuMcuFsmConfig cfg{};
+        cfg.queue = queue.device_queue_view();
+        cfg.plan = d_plan;
+        cfg.node_count = 8u;
+        cfg.plan_id = 0x574d3136u;
+        cfg.variants = d_var;
+        cfg.variant_count = 2u;
+        cfg.runtime_node_bindings = d_bind;
+        cfg.runtime_node_binding_count = 8u;
+        cfg.kernarg_sources = d_src;
+        cfg.kernarg_source_count = 8u;
+        cfg.retained = d_ret;
+        cfg.retained_count = 2u;
+        cfg.kernarg_base = reinterpret_cast<uint64_t>(vram_kernarg);
+        cfg.kernarg_slot_stride = 512u;
+        cfg.kernarg_slot_count = 8u;
+        cfg.completions = comp;
+        cfg.completion_count = 2u;
+        cfg.output_base = reinterpret_cast<uint64_t>(out_dummy);
+        cfg.timestamps_base = reinterpret_cast<uint64_t>(ts_dummy);
+        cfg.template_source = 1u;
+        cfg.lds_budget_bytes = mcu::kGpuMcuQwen4FsmDynamicLdsBytes;
+        cfg.barrier = 1u;
+        cfg.prepared_enabled = 1u;
+        cfg.idle_sleep = 1u;
+        cfg.chain_enabled = 1u;
+        cfg.chain_counter = chain_ctr;
+        cfg.chain_max_rows = 32u;
+        cfg.active_rows = kMaxRows;
+        cfg.queue_ahead_depth = 16u;
+        cfg.doorbell_mode = static_cast<uint32_t>(mcu::McuDoorbellMode::coalesce);
+        cfg.doorbell_batch = 4u;
+        cfg.start_signal = sig_dev + 0;
+        cfg.done_signal = sig_dev + 1;
+        cfg.result_code = sig_dev + 2;
+        cfg.external_active_rows = sig_dev + 3;
+        cfg.external_pc_range = sig_dev + 4;
+        cfg.device_run_ctx = d_ctx;
+        cfg.external_signal_agent_scope = 0u;
+
+        if (q4m::context.check(fsm.configure(cfg).ok() && fsm.start().ok(), "wmma int8 lm_head FSM start")) {
+            uint32_t epoch = 0u;
+            auto run_fsm = [&](const Payload& pay, uint32_t rows) -> bool {
+                *h_step_out = mcu::McuMultiReqStepOutput{};
+                *h_loop = mcu::McuMultiReqLoopState{};
+                h_loop->status_code = 0xFFFFFFFFu;
+                (void)hipMemcpy(d_pay, &pay, sizeof(pay), hipMemcpyHostToDevice);
+                ++epoch;
+                sig_host[3] = rows;
+                sig_host[4] = 0u;
+                sig_host[5] = 8u;
+                sig_host[6] = 0u;
+                std::atomic_ref<uint32_t>(sig_host[0]).store(epoch, std::memory_order_release);
+                const auto t0 = std::chrono::steady_clock::now();
+                while (std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5)) {
+                    if (std::atomic_ref<uint32_t>(sig_host[1]).load(std::memory_order_acquire) == epoch) {
+                        return sig_host[2] == 0u;
+                    }
+                }
+                return false;
+            };
+
+            std::array<int32_t, kMaxRows> ref_argmax{};
+            q4m::check(shelf::kernel::launch_lm_head_int8_w32(
+                           d_hidden, kHidden, d_codes, d_scales, d_logits, kVocab,
+                           kMaxRows, kVocab, kHidden, stream) == hipSuccess &&
+                           hipStreamSynchronize(stream) == hipSuccess,
+                       "reference launch_lm_head_int8_w32 m=16");
+            std::vector<float> h_logits(kMaxRows * static_cast<size_t>(kVocab));
+            (void)hipMemcpy(h_logits.data(), d_logits, h_logits.size() * sizeof(float), hipMemcpyDeviceToHost);
+            for (uint32_t r = 0u; r < kMaxRows; ++r) {
+                float bv = -INFINITY;
+                int32_t bi = INT32_MAX;
+                for (uint32_t v = 0u; v < kVocab; ++v) {
+                    const float x = h_logits[static_cast<size_t>(r) * kVocab + v];
+                    if (x > bv || (x == bv && static_cast<int32_t>(v) < bi)) {
+                        bv = x;
+                        bi = static_cast<int32_t>(v);
+                    }
+                }
+                ref_argmax[r] = bi;
+            }
+
+            for (uint32_t rows : {5u, 8u, 16u}) {
+                std::vector<int32_t> ring_init(kRingSlots * kRingCap, kGuard);
+                (void)hipMemcpy(d_ring, ring_init.data(), ring_init.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+                Payload pay{};
+                pay.lm.hidden = reinterpret_cast<const uint16_t*>(d_hidden);
+                pay.lm.codes = d_codes;
+                pay.lm.scales = reinterpret_cast<const uint16_t*>(d_scales);
+                pay.lm.block_max_val = d_bval;
+                pay.lm.block_max_id = d_bid;
+                pay.lm.active_blocks_out = &d_pay->active_blocks;
+                pay.lm.rows = rows;
+                pay.lm.vocab = kVocab;
+                pay.lm.hidden_size = kHidden;
+                pay.lm.hidden_row_stride = kHidden;
+                pay.lm.num_blocks = kBlocks;
+
+                pay.ls.refine_max_val = d_bval;
+                pay.ls.refine_max_id = d_bid;
+                pay.ls.unique_count = &d_pay->active_blocks;
+                pay.ls.sampled_tokens_out = d_sampled;
+                pay.ls.output_ring_base = d_ring;
+                pay.ls.step_out = d_step_out;
+                pay.ls.loop_state = d_loop;
+                pay.ls.decode_tokens_dev = d_pay->tokens;
+                pay.ls.decode_positions_dev = d_pay->positions;
+                pay.ls.decode_rope_positions_dev = d_pay->rope_positions;
+                pay.ls.loop_continue_flag = &d_pay->cont_flag;
+                pay.ls.max_unique = kBlocks;
+                pay.ls.active_rows = rows;
+                pay.ls.active_mask = (rows == 16u) ? 0xFFFFu : ((1u << rows) - 1u);
+                pay.ls.output_ring_cap = kRingCap;
+                pay.ls.output_ring_slots = kRingSlots;
+                pay.ls.max_steps = 8u;
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    pay.tokens[r] = 10 + static_cast<int32_t>(r);
+                    pay.positions[r] = 100u + r * 3u;
+                    pay.rope_positions[r] = 100u + r * 3u;
+                    pay.ls.row_slot_index[r] = r;
+                    pay.ls.row_ring_slot[r] = r;
+                    pay.ls.row_ring_pos[r] = 2u;
+                    pay.ls.row_remaining_tokens[r] = 16u;
+                    pay.ls.row_ignore_eos[r] = 1u;
+                    pay.ls.row_kv_steps_left[r] = 16u;
+                }
+                q4m::check(run_fsm(pay, rows), "wmma int8 lm_head 8-step burst FSM run");
+                q4m::check(h_loop->steps_executed == 8u && h_loop->status_code == 0u,
+                           "wmma int8 lm_head 8-step burst status ok");
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    q4m::check(h_loop->step_tokens[0][r] == ref_argmax[r] &&
+                                   h_loop->step_tokens[7][r] == ref_argmax[r],
+                               "wmma int8 lm_head argmax bit-exact vs standard lm_head_int8_w32");
+                }
+                if (rows == 16u) {
+                    pay.ls.stop_token_count = 1u;
+                    pay.ls.stop_tokens[0] = ref_argmax[13];
+                    pay.ls.row_ignore_eos[13] = 0u;
+                    q4m::check(run_fsm(pay, 16u) && h_loop->steps_executed == 1u &&
+                                   h_loop->stop_reason == static_cast<uint32_t>(mcu::McuMultiReqStopReason::Eos) &&
+                                   h_loop->eos_mask == (1u << 13u) &&
+                                   h_loop->active_mask_after == (0xFFFFu ^ (1u << 13u)),
+                               "c16 mid-loop EOS on row 13 exits immediately and preserves 15 survivors");
+
+                    pay.ls.stop_token_count = 0u;
+                    pay.ls.row_ignore_eos[13] = 1u;
+                    pay.ls.row_kv_steps_left[10] = 3u;
+                    q4m::check(run_fsm(pay, 16u) && h_loop->steps_executed == 3u &&
+                                   h_loop->stop_reason == static_cast<uint32_t>(mcu::McuMultiReqStopReason::KvLimit) &&
+                                   h_loop->status_code == 0u,
+                               "c16 KV limit on row 10 exits at exact step");
+                }
+            }
+        }
+    }
+
+    (void)fsm.shutdown();
+    auto fd = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
+    fd(vram_kernarg); fd(out_dummy); fd(ts_dummy); fd(chain_ctr); fd(comp);
+    fd(d_plan); fd(d_var); fd(d_ret); fd(d_src); fd(d_bind); fd(d_ptrs); fd(d_ctx);
+    fd(d_pay); fd(d_hidden); fd(d_codes); fd(d_scales); fd(d_logits);
+    fd(d_bval); fd(d_bid); fd(d_sampled); fd(d_ring);
+    if (sig_host) (void)hipHostFree(sig_host);
+    if (h_step_out) (void)hipHostFree(h_step_out);
+    if (h_loop) (void)hipHostFree(h_loop);
+    (void)co_ls.shutdown();
+    (void)co_lm.shutdown();
+    (void)queue.shutdown();
+    (void)part.shutdown();
+}
+
 void run_multireq_autonomous_int8_burst_lifecycle(
     shelf::gpu::GpuArena& arena,
-    hipStream_t stream) {
+    hipStream_t stream,
+    uint32_t concurrency = 4u,
+    bool shared_wgp = false) {
     constexpr uint32_t kVocab = 4096u;
     constexpr uint32_t kMaxSeq = 128u;
     constexpr uint32_t kPageTokens = 16u;
     constexpr uint32_t kPagesPerSeq = kMaxSeq / kPageTokens;
-    constexpr uint32_t kMaxSlots = 8u;
+    constexpr uint32_t kMaxSlots = 16u;
     constexpr uint32_t kTotalPages = kMaxSlots * kPagesPerSeq;
     const auto cfg = q4m::make_qwen4_35b_synthetic_config(kVocab);
 
@@ -1178,6 +1592,7 @@ void run_multireq_autonomous_int8_burst_lifecycle(
         if (route == Route::Default) unsetenv("SHELF_MCU_BATCH_DECODE");
         else setenv("SHELF_MCU_BATCH_DECODE", register_mega ? "1" : "0", 1);
         setenv("SHELF_MCU_BATCH_BURST", route == Route::McuSingle ? "1" : "8", 1);
+        setenv("SHELF_MCU_SHARED_WGP", shared_wgp ? "1" : "0", 1);
 
         const size_t mark = arena.used();
         auto slots_r = st::SequenceSlotPool::create(arena, kMaxSlots, kPagesPerSeq);
@@ -1210,9 +1625,9 @@ void run_multireq_autonomous_int8_burst_lifecycle(
 
         rt::ExecutorConfig ec;
         q4m::apply_qwen4_config(ec, cfg, weights);
-        ec.max_batch_rows = 32u;
-        ec.max_scheduled_requests = 8u;
-        ec.max_scheduled_output_rows = 8u;
+        ec.max_batch_rows = 64u;
+        ec.max_scheduled_requests = kMaxSlots;
+        ec.max_scheduled_output_rows = kMaxSlots;
         ec.max_context_tokens = kMaxSeq;
         ec.external_hidden_input = true;
         ec.external_hidden_width = 2048u;
@@ -1275,8 +1690,8 @@ void run_multireq_autonomous_int8_burst_lifecycle(
         };
 
         rt::ContinuousBatcherConfig bcfg{};
-        bcfg.max_num_batched_tokens = 32u;
-        bcfg.max_scheduled_requests = 4u;
+        bcfg.max_num_batched_tokens = 64u;
+        bcfg.max_scheduled_requests = concurrency;
         bcfg.max_seq_len = kMaxSeq;
         bcfg.page_tokens = kPageTokens;
         bcfg.sampled_ids_only = true;
@@ -1286,17 +1701,16 @@ void run_multireq_autonomous_int8_burst_lifecycle(
 
         rt::ContinuousBatcher batcher(ex, slots, gdn, kv, bcfg, stream);
 
-        const uint32_t prompt_lens[4] = {12u, 14u, 15u, 17u};
-        const uint32_t max_new[4] = {20u, 20u, 20u, 14u};
         std::vector<uint64_t> ids;
-        for (uint32_t r = 0u; r < 4u; ++r) {
-            const uint32_t prompt_len = cancel ? 8u : prompt_lens[r];
+        for (uint32_t r = 0u; r < concurrency; ++r) {
+            const uint32_t prompt_len = cancel ? 4u : (10u + (r % 7u));
+            const uint32_t req_max_new = (r + 1u == concurrency) ? 14u : 20u;
             std::vector<int32_t> p(prompt_len);
             for (uint32_t i = 0u; i < prompt_len; ++i) {
                 p[i] = static_cast<int32_t>(40u + r * 53u + i * 7u);
             }
-            auto sub = batcher.submit(std::move(p), max_new[r]);
-            if (!q4m::context.check(sub.ok(), "burst submit c4")) {
+            auto sub = batcher.submit(std::move(p), req_max_new);
+            if (!q4m::context.check(sub.ok(), "burst submit")) {
                 (void)rt::executor_shutdown(ex);
                 (void)arena.rewind(mark, stream);
                 return out;
@@ -1359,25 +1773,27 @@ void run_multireq_autonomous_int8_burst_lifecycle(
     const auto ref = run_burst_scenario(Route::HipMega, mid_eos_tok);
     const auto single = run_burst_scenario(Route::McuSingle, mid_eos_tok);
     const auto mcu_out = run_burst_scenario(Route::McuBurst, mid_eos_tok);
-    q4m::check(legacy.ok && off.ok && legacy.generated.size() == 5u && legacy.generated == off.generated,
+    const size_t expected_reqs = static_cast<size_t>(concurrency) + 1u;
+    q4m::check(legacy.ok && off.ok && legacy.generated.size() == expected_reqs && legacy.generated == off.generated,
                "INT8-W32 default and explicit off parity");
-    q4m::check(single.ok && single.generated.size() == 5u && single.generated == ref.generated &&
+    q4m::check(single.ok && single.generated.size() == expected_reqs && single.generated == ref.generated &&
                single.generated == mcu_out.generated, "HIP megakernel, single-step MCU and burst parity");
     for (size_t i = 0; i < legacy.generated.size() && i < ref.generated.size(); ++i) {
         if (legacy.generated[i] == ref.generated[i]) continue;
         const auto& a = legacy.generated[i];
         const auto& b = ref.generated[i];
         const auto diff = std::mismatch(a.begin(), a.end(), b.begin(), b.end());
-        std::printf("[INT8-W32 primitive vs HIP megakernel] request=%zu first_diff=%zu\n",
-                    i, static_cast<size_t>(diff.first - a.begin()));
+        std::printf("[INT8-W32 primitive vs HIP megakernel] c=%u shared=%d request=%zu first_diff=%zu\n",
+                    concurrency, int(shared_wgp), i, static_cast<size_t>(diff.first - a.begin()));
     }
     const auto cancel_ref = run_burst_scenario(Route::HipMega, -1, true);
     const auto cancel_mcu = run_burst_scenario(Route::McuBurst, -1, true);
-    q4m::check(cancel_mcu.ok && cancel_ref.ok && cancel_mcu.generated.size() == 5u &&
+    q4m::check(cancel_mcu.ok && cancel_ref.ok && cancel_mcu.generated.size() == expected_reqs &&
                cancel_mcu.generated[0].size() == 9u && cancel_mcu.generated == cancel_ref.generated &&
                !cancel_mcu.leaked_kv_pages && !cancel_mcu.leaked_seq_slots && !cancel_mcu.leaked_gdn_slots,
                "cancel and reuse retain survivor tokens and release resources");
     setenv("SHELF_MCU_BATCH_DECODE", "0", 1);
+    setenv("SHELF_MCU_SHARED_WGP", "0", 1);
     unsetenv("SHELF_MCU_BATCH_BURST");
 
     q4m::check(ref.ok && mcu_out.ok, "autonomous INT8-W32 burst scenario ok");
@@ -1391,8 +1807,8 @@ void run_multireq_autonomous_int8_burst_lifecycle(
     for (size_t i = 0u; i < ref.generated.size() && i < mcu_out.generated.size(); ++i) {
         if (ref.generated[i] != mcu_out.generated[i]) ++mismatches;
     }
-    std::printf("[Autonomous INT8-W32 Burst + mid-EOS + KV boundary] host_steps ref=%u mcu=%u mcu_decode_steps=%llu mismatches=%u leaks=(%u,%u,%u)\n",
-                ref.step_calls, mcu_out.step_calls,
+    std::printf("[Autonomous INT8-W32 Burst c=%u shared=%d + mid-EOS + KV boundary] host_steps ref=%u mcu=%u mcu_decode_steps=%llu mismatches=%u leaks=(%u,%u,%u)\n",
+                concurrency, int(shared_wgp), ref.step_calls, mcu_out.step_calls,
                 static_cast<unsigned long long>(mcu_out.mcu_steps),
                 mismatches, mcu_out.leaked_kv_pages, mcu_out.leaked_seq_slots, mcu_out.leaked_gdn_slots);
     q4m::check(mismatches == 0u, "100% exact token parity across autonomous burst + mid-loop EOS + KV boundary + slot reuse");
@@ -1414,11 +1830,15 @@ int main() {
     if (!q4m::context.check(hipStreamCreate(&stream) == hipSuccess, "hipStreamCreate")) return 1;
 
     test_batch_int8_w32_lm_head_and_autonomous_loop(stream);
+    test_batch_int8_w32_wmma_lm_head_c16(stream);
 
     auto arena_res = q4m::create_test_arena(0, 11ull << 30);
     if (q4m::context.check(arena_res.ok(), "multireq arena create")) {
         auto arena = arena_res.release();
-        run_multireq_autonomous_int8_burst_lifecycle(arena, stream);
+        run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 4u, false);
+        run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 8u, true);
+        run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 16u, false);
+        run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 16u, true);
         run_multireq_parity_and_eos_lifecycle(
             arena, "GPU-MCU MultiReq c=4+reuse ROTG4-k4v4 (4bpw)", 4u,
             shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
@@ -1443,7 +1863,7 @@ int main() {
         run_multireq_parity_and_eos_lifecycle(
             arena, "ROTG4 mixed-rate fallback", 4u,
             shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream, false, true);
-        test_c5_fallback_and_default_off(arena, stream);
+        test_c17_fallback_and_default_off(arena, stream);
         q4m::check(arena.shutdown().ok(), "multireq arena shutdown");
     }
 

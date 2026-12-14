@@ -11,6 +11,8 @@ function(shelf_embed_gpu_mcu_worker_hsaco name source owner)
     set(_extra_defs)
     if(name STREQUAL "qwen4_batch_decode_g128")
         list(APPEND _extra_defs -DSHELF_QWEN4_35B_BATCH_DECODE_G128=1)
+    elseif(name STREQUAL "qwen4_batch_decode_m16")
+        list(APPEND _extra_defs -DSHELF_QWEN4_35B_ACTIVE_GRID=124u)
     endif()
     add_custom_command(
         OUTPUT "${_hsaco}"
@@ -173,6 +175,30 @@ shelf_embed_gpu_mcu_worker_hsaco(
     src/shelf/kernels/fused/qwen4_35b/mcu_verify_megakernel.hip
     shelf_gpu_mcu
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
+)
+
+shelf_embed_gpu_mcu_worker_hsaco(
+    qwen4_batch_decode_m16
+    src/shelf/kernels/fused/qwen4_35b/mcu_batch_decode_m16_megakernel.hip
+    shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
+)
+
+shelf_embed_gpu_mcu_worker_hsaco(
+    qwen4_batch_decode_m16_g128
+    src/shelf/kernels/fused/qwen4_35b/mcu_batch_decode_m16_megakernel.hip
+    shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"

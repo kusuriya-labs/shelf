@@ -5,7 +5,7 @@ import ShelfMcu.CuPartitionCoop
 /-!
 # ShelfMcu.MultiReqSlotSafety
 
-Qwen4 複数リクエスト同時バッチ Decode（`B ∈ [1, 16]`、主対象 `c=2..4`）における
+Qwen4 複数リクエスト同時バッチ Decode（`B ∈ [1, 16]`、主対象 `c=1..16`）における
 スロット／KV `block_table`／GDN 状態スロット／出力リング位置の分離契約、
 EOS 解放・圧縮・再利用遷移の保存性、およびバッチ総行数・Cooperative Grid 上限契約を
 Lean 4（Mathlib 非依存）で機械証明する。
@@ -1035,5 +1035,34 @@ theorem multireq_r9700_c4_accept_and_rejects :
         workerWgpsUsed := 31, workerCusUsed := 62, workerGridBlocks := 124,
         coopLaunch := true } = .error e) :=
   ⟨rfl, ⟨.slotAliasingConflict 0 1, rfl⟩⟩
+
+set_option maxRecDepth 4096 in
+/-- 定理 6.5（R9700 `c=16` 同時バッチ受理証明） -/
+theorem multireq_r9700_c16_accept :
+    checkMultiReqPlan
+      { table :=
+          { capacity := 16, outputRingCap := 256, maxGdnSlots := 16, maxKvPages := 1024,
+            maxOutputSlots := 16, activeMask := 65535,
+            slots :=
+              [ ⟨true, 100,  0,  10, [ 10],  0, 0, 1⟩
+              , ⟨true, 101,  1,  20, [ 20],  1, 0, 1⟩
+              , ⟨true, 102,  2,  30, [ 30],  2, 0, 1⟩
+              , ⟨true, 103,  3,  40, [ 40],  3, 0, 1⟩
+              , ⟨true, 104,  4,  50, [ 50],  4, 0, 1⟩
+              , ⟨true, 105,  5,  60, [ 60],  5, 0, 1⟩
+              , ⟨true, 106,  6,  70, [ 70],  6, 0, 1⟩
+              , ⟨true, 107,  7,  80, [ 80],  7, 0, 1⟩
+              , ⟨true, 108,  8,  90, [ 90],  8, 0, 1⟩
+              , ⟨true, 109,  9, 100, [100],  9, 0, 1⟩
+              , ⟨true, 110, 10, 110, [110], 10, 0, 1⟩
+              , ⟨true, 111, 11, 120, [120], 11, 0, 1⟩
+              , ⟨true, 112, 12, 130, [130], 12, 0, 1⟩
+              , ⟨true, 113, 13, 140, [140], 13, 0, 1⟩
+              , ⟨true, 114, 14, 150, [150], 14, 0, 1⟩
+              , ⟨true, 115, 15, 160, [160], 15, 0, 1⟩ ] }
+        maxBatchRows := 64, totalWgps := 32, mcuWgps := 1, maxCoopPerWgp := 4,
+        workerWgpsUsed := 31, workerCusUsed := 62, workerGridBlocks := 124,
+        coopLaunch := true } = .ok () :=
+  rfl
 
 end ShelfMcu.MultiReqSlotSafety

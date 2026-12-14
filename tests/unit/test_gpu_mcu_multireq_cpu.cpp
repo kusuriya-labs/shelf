@@ -12,15 +12,15 @@ namespace {
 
 namespace mcu = shelf::runtime::gpu_mcu;
 
-mcu::McuMultiReqPlanSpec make_valid_c4_plan() {
+mcu::McuMultiReqPlanSpec make_valid_plan(uint32_t cap) {
     mcu::McuMultiReqPlanSpec spec{};
-    spec.table.capacity = 4u;
+    spec.table.capacity = cap;
     spec.table.output_ring_cap = mcu::kMultiReqDefaultOutputRingCap;
     spec.table.max_gdn_slots = mcu::kMultiReqMaxSlots;
     spec.table.max_kv_pages = 1024u;
     spec.table.max_output_slots = mcu::kMultiReqMaxSlots;
-    spec.table.slots.resize(4u);
-    for (uint32_t i = 0u; i < 4u; ++i) {
+    spec.table.slots.resize(cap);
+    for (uint32_t i = 0u; i < cap; ++i) {
         auto& s = spec.table.slots[i];
         s.active = true;
         s.seq_id = 100ull + i;
@@ -41,6 +41,10 @@ mcu::McuMultiReqPlanSpec make_valid_c4_plan() {
     spec.worker_grid_blocks = mcu::kMultiReqR9700MaxCoopGrid;
     spec.coop_launch = true;
     return spec;
+}
+
+mcu::McuMultiReqPlanSpec make_valid_c4_plan() {
+    return make_valid_plan(4u);
 }
 
 bool write_text(const std::string& path, const std::string& content) {
@@ -74,9 +78,10 @@ int main(int argc, char** argv) {
 
     ctx.check(sizeof(mcu::McuMultiReqSlotDesc) == 64u, "McuMultiReqSlotDesc is 64B");
     ctx.check(alignof(mcu::McuMultiReqSlotDesc) == 16u, "McuMultiReqSlotDesc is 16B aligned");
-    ctx.check(sizeof(mcu::McuMultiReqStepOutput) == 64u, "McuMultiReqStepOutput is 64B");
+    ctx.check(sizeof(mcu::McuMultiReqStepOutput) == 192u, "McuMultiReqStepOutput is 192B");
     ctx.check(alignof(mcu::McuMultiReqStepOutput) == 64u, "McuMultiReqStepOutput is 64B aligned");
-    ctx.check(sizeof(mcu::McuMultiReqFinalizeArgs) <= 256u, "McuMultiReqFinalizeArgs fits <=256B");
+    ctx.check(sizeof(mcu::McuMultiReqFinalizeArgs) <= 512u, "McuMultiReqFinalizeArgs fits <=512B");
+    ctx.check(mcu::kMultiReqPrimaryMaxConcurrency == 16u, "kMultiReqPrimaryMaxConcurrency == 16");
     ctx.check(sizeof(mcu::McuMultiReqInt8LmHeadArgs) <= 128u, "McuMultiReqInt8LmHeadArgs fits <=128B");
     ctx.check(alignof(mcu::McuMultiReqInt8LmHeadArgs) == 16u, "McuMultiReqInt8LmHeadArgs is 16B aligned");
     ctx.check(alignof(mcu::McuMultiReqPleGatherArgs) == 16u, "McuMultiReqPleGatherArgs is 16B aligned");
@@ -224,6 +229,39 @@ int main(int argc, char** argv) {
     ctx.check(dyn.table.slots[0] == saved_s0 && dyn.table.slots[1] == saved_s2, "existing survivors untouched on reuse");
     ctx.check(mcu::validate_multireq_plan(dyn) == mcu::MultiReqCheckError::Ok, "plan valid after slot reuse");
     const auto after_reuse_c3 = dyn;
+
+    for (uint32_t cap : {8u, 16u}) {
+        auto plan_hi = make_valid_plan(cap);
+        const uint32_t expected_mask = (cap == 16u) ? 0xFFFFu : ((1u << cap) - 1u);
+        ctx.check(plan_hi.table.active_mask == expected_mask, "high-c active_mask exact");
+        ctx.check(plan_hi.table.active_count() == cap && plan_hi.table.total_active_rows() == cap,
+                  "high-c active counts exact");
+        ctx.check(mcu::validate_multireq_plan(plan_hi) == mcu::MultiReqCheckError::Ok, "high-c valid plan passes");
+        const auto saved_last = plan_hi.table.slots[cap - 1u];
+        ctx.check(plan_hi.table.release_eos(cap - 2u) == mcu::MultiReqSlotOpError::Ok, "high-c release EOS");
+        ctx.check(plan_hi.table.release_eos(cap - 2u) == mcu::MultiReqSlotOpError::DoubleFreeOrInactive,
+                  "high-c reject double-free");
+        ctx.check(plan_hi.table.slots[cap - 1u] == saved_last, "high-c survivor preserved");
+        ctx.check(mcu::validate_multireq_plan(plan_hi) == mcu::MultiReqCheckError::Ok, "high-c valid after EOS");
+        plan_hi.table.compact_slots();
+        ctx.check(plan_hi.table.active_count() == cap - 1u && plan_hi.table.slots[cap - 2u] == saved_last &&
+                      !plan_hi.table.slots[cap - 1u].active,
+                  "high-c compaction preserves tail survivor");
+        mcu::McuMultiReqHostSlot hi_reuse{};
+        hi_reuse.active = true;
+        hi_reuse.seq_id = 900u + cap;
+        hi_reuse.gdn_state_slot = cap - 2u;
+        hi_reuse.kv_write_page = 500u + cap;
+        hi_reuse.kv_pages = {500u + cap, 501u + cap};
+        hi_reuse.output_ring_slot = cap - 2u;
+        hi_reuse.output_ring_pos = 0u;
+        hi_reuse.active_rows = 1u;
+        ctx.check(plan_hi.table.insert_request(cap - 1u, hi_reuse) == mcu::MultiReqSlotOpError::Ok,
+                  "high-c reuse free tail slot");
+        ctx.check(plan_hi.table.active_count() == cap &&
+                      mcu::validate_multireq_plan(plan_hi) == mcu::MultiReqCheckError::Ok,
+                  "high-c valid after reuse");
+    }
 
     const std::string j4 = mcu::format_multireq_plan_json(c4);
     ctx.check(j4.find("\"worker_cus_used\": 62") != std::string::npos, "json has worker_cus_used=62");

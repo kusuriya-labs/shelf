@@ -16,7 +16,7 @@ namespace shelf::runtime::gpu_mcu {
 
 inline constexpr uint32_t kMultiReqMaxSlots = 16u;
 inline constexpr uint32_t kMultiReqMaxBatchRows = 64u;
-inline constexpr uint32_t kMultiReqPrimaryMaxConcurrency = 4u;
+inline constexpr uint32_t kMultiReqPrimaryMaxConcurrency = 16u;
 inline constexpr uint32_t kMultiReqR9700TotalWgps = 32u;
 inline constexpr uint32_t kMultiReqR9700McuWgps = 1u;
 inline constexpr uint32_t kMultiReqR9700WorkerWgps = 31u;
@@ -43,10 +43,28 @@ inline constexpr const char* kGpuMcuQwen4BatchDecodeBf16G128Symbol =
     "shelf_gpu_mcu_qwen4_35b_batch_decode_bf16_g128";
 inline constexpr const char* kGpuMcuQwen4BatchDecodeFp8G128Symbol =
     "shelf_gpu_mcu_qwen4_35b_batch_decode_fp8_g128";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeM16RotG4G124Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_rotg4_g124";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeM16Bf16G124Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_bf16_g124";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeM16Fp8G124Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_fp8_g124";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeM16RotG4G128Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_rotg4_g128";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeM16Bf16G128Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_bf16_g128";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeM16Fp8G128Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_fp8_g128";
 inline constexpr const char* kGpuMcuQwen4BatchDecodeFinalizeSymbol =
     "shelf_gpu_mcu_qwen4_35b_batch_decode_finalize";
 inline constexpr const char* kGpuMcuQwen4BatchLmHeadInt8W32Symbol =
     "shelf_gpu_mcu_qwen4_35b_batch_lm_head_int8_w32";
+inline constexpr const char* kGpuMcuQwen4BatchLmHeadInt8W32WmmaSymbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_lm_head_int8_w32_wmma";
+inline constexpr const char* kGpuMcuQwen4BatchHeadScreenRotatePrepWmmaSymbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_head_screen_rotate_prep_wmma";
+inline constexpr const char* kGpuMcuQwen4BatchHeadScreenFwdWmmaSymbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_head_screen_fwd_wmma";
 inline constexpr const char* kGpuMcuQwen4BatchPleGatherSymbol =
     "shelf_gpu_mcu_qwen4_35b_batch_ple_gather";
 inline constexpr const char* kGpuMcuQwen4BatchLoopStepSymbol =
@@ -54,6 +72,8 @@ inline constexpr const char* kGpuMcuQwen4BatchLoopStepSymbol =
 
 GpuMcuWorkerImage gpu_mcu_qwen4_batch_decode_image();
 GpuMcuWorkerImage gpu_mcu_qwen4_batch_decode_g128_image();
+GpuMcuWorkerImage gpu_mcu_qwen4_batch_decode_m16_image();
+GpuMcuWorkerImage gpu_mcu_qwen4_batch_decode_m16_g128_image();
 
 #if defined(__HIPCC__)
 #define SHELF_GPU_MCU_HD __host__ __device__
@@ -101,7 +121,7 @@ struct alignas(64) McuMultiReqStepOutput {
     uint32_t reserved1 = 0u;
 };
 
-static_assert(sizeof(McuMultiReqStepOutput) == 64);
+static_assert(sizeof(McuMultiReqStepOutput) == 192);
 static_assert(alignof(McuMultiReqStepOutput) == 64);
 
 struct alignas(16) McuMultiReqFinalizeArgs {
@@ -130,7 +150,7 @@ struct alignas(16) McuMultiReqFinalizeArgs {
 };
 
 static_assert(alignof(McuMultiReqFinalizeArgs) == 16);
-static_assert(sizeof(McuMultiReqFinalizeArgs) <= 256);
+static_assert(sizeof(McuMultiReqFinalizeArgs) <= 512);
 
 struct alignas(16) McuMultiReqInt8LmHeadArgs {
     const uint16_t* hidden = nullptr;
