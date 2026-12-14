@@ -4031,11 +4031,11 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     }();
     if (!auto_enabled || !drafter.initialized || drafter.tp_hook != nullptr ||
         drafter.serial_verify || !drafter.peers.empty() ||
-        drafter.num_drafts != 2u || remaining_tokens < 3u ||
+        (drafter.num_drafts != 2u && drafter.num_drafts != 3u) || remaining_tokens < 3u ||
         drafter.sampling.temperature != 0.0f ||
         drafter.sampling.presence_penalty != 0.0f ||
         target.head_screen_source == nullptr || mtp_top2_enabled() ||
-        drafter.hidden_cache.ndim() == 0 || drafter.hidden_cache.dim(0) < 3u ||
+        drafter.hidden_cache.ndim() == 0 || drafter.hidden_cache.dim(0) < drafter.num_drafts + 1u ||
         drafter.sequence == nullptr || !drafter.wide_hidden) {
         return out;
     }

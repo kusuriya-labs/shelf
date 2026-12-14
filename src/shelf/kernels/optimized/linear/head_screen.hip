@@ -1136,7 +1136,7 @@ __global__ void __launch_bounds__(256) head_screen_dedup_kernel(
     head_screen_dedup_body(list, unique_blocks, row_masks, unique_count, rows, nb, hot);
 }
 
-template <bool kArgmaxOnly>
+template <bool kArgmaxOnly, bool kEmitSecond = false>
 __device__ __forceinline__ void head_screen_refine_body(
     const int8_t* __restrict__ codes,
     const float* __restrict__ act_scales,
@@ -1336,22 +1336,48 @@ __device__ __forceinline__ void head_screen_refine_body(
             v3 = (v3 * kInvSqrt128) * f16_bits_to_f32(svh[out_col + 3u]);
             if constexpr (kArgmaxOnly) {
                 float bv = v0;
+                float bv2 = -INFINITY;
                 int32_t bi = static_cast<int32_t>(out_col + 0u);
-                if (v1 > bv) { bv = v1; bi = static_cast<int32_t>(out_col + 1u); }
-                if (v2 > bv) { bv = v2; bi = static_cast<int32_t>(out_col + 2u); }
-                if (v3 > bv) { bv = v3; bi = static_cast<int32_t>(out_col + 3u); }
+                auto upd = [&](float val, int32_t id) {
+                    if (val > bv) {
+                        bv2 = bv;
+                        bv = val;
+                        bi = id;
+                    } else if constexpr (kEmitSecond) {
+                        if (val > bv2) bv2 = val;
+                    }
+                };
+                upd(v1, static_cast<int32_t>(out_col + 1u));
+                upd(v2, static_cast<int32_t>(out_col + 2u));
+                upd(v3, static_cast<int32_t>(out_col + 3u));
 #pragma unroll
                 for (int o = 16; o > 0; o >>= 1) {
                     const float ov = __shfl_xor(bv, o, 32);
                     const int32_t oi = __shfl_xor(bi, o, 32);
-                    if (ov > bv || (ov == bv && oi < bi)) {
-                        bv = ov;
-                        bi = oi;
+                    if constexpr (kEmitSecond) {
+                        const float ov2 = __shfl_xor(bv2, o, 32);
+                        if (ov > bv || (ov == bv && oi < bi)) {
+                            bv2 = fmaxf(bv, ov2);
+                            bv = ov;
+                            bi = oi;
+                        } else if (ov > bv2) {
+                            bv2 = ov;
+                        }
+                    } else {
+                        if (ov > bv || (ov == bv && oi < bi)) {
+                            bv = ov;
+                            bi = oi;
+                        }
                     }
                 }
                 if (lane == 0u && blockIdx.x < max_unique) {
                     refine_max_val[static_cast<size_t>(r) * max_unique + blockIdx.x] = bv;
                     refine_max_id[static_cast<size_t>(r) * max_unique + blockIdx.x] = bi;
+                    if constexpr (kEmitSecond) {
+                        if (rows == 1u && r == 0u) {
+                            refine_max_val[static_cast<size_t>(max_unique) + blockIdx.x] = bv2;
+                        }
+                    }
                 }
             } else {
                 float* dst = logits + static_cast<size_t>(r) * logits_stride + out_col;
@@ -1950,7 +1976,7 @@ void shelf_gpu_mcu_head_screen_refine_argmax(
     ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
     const ScratchOffsets off = compute_scratch_offsets(a->rows, a->vocab, a->hidden_size, a->hot);
     auto* sb = static_cast<uint8_t*>(a->scratch);
-    head_screen_refine_body<true>(
+    head_screen_refine_body<true, true>(
         a->x_codes, a->x_scales,
         reinterpret_cast<const uint32_t*>(a->trellis),
         a->svh,

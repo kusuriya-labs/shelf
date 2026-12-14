@@ -554,13 +554,14 @@ __device__ __noinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                 out->final_last_tokens[i] = a->verify_tokens[i];
             }
 
+            const uint32_t max_drafts = a->max_drafts != 0u ? a->max_drafts : drafts;
             const bool can_continue =
                 !stopped &&
                 rem_after > 0u &&
                 out->loop_rounds < a->max_rounds &&
                 out->loop_total_emitted < a->emitted_ring_capacity &&
-                next_pos + drafts + 1u <= a->max_target_pos &&
-                next_pos + drafts <= a->max_draft_pos &&
+                next_pos + max_drafts + 1u <= a->max_target_pos &&
+                next_pos + max_drafts <= a->max_draft_pos &&
                 a->draft0_args != nullptr &&
                 a->draft0_tokens_dev != nullptr &&
                 a->draft0_positions_dev != nullptr &&
@@ -595,7 +596,7 @@ __device__ __noinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                     pg->prefix_tail_len = new_len;
                 }
                 a->verify_tokens[0] = pending;
-                for (uint32_t i = 0u; i <= drafts; ++i) {
+                for (uint32_t i = 0u; i <= max_drafts; ++i) {
                     a->verify_positions_dev[i] = next_pos + i;
                 }
                 auto* mut_a = const_cast<McuMtpAcceptArgs*>(a);
@@ -863,8 +864,8 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
 #endif
         return;
     }
-    if (a->step_idx == 3u) {
-        mcu_in_wgp_ple_gather_row(a->ple_gather_args, 1u, tid);
+    if (a->step_idx == 3u || a->step_idx == 4u) {
+        mcu_in_wgp_ple_gather_row(a->ple_gather_args, a->step_idx - 2u, tid);
         __syncthreads();
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
 #if defined(__GFX12__)
@@ -876,47 +877,109 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
         a->verify_tokens_dev == nullptr) {
         return;
     }
+    __shared__ uint32_t s_go_verify;
     if (tid < 32u) {
         const uint32_t ucnt = a->unique_count != nullptr ? (*a->unique_count) : a->max_unique;
         const uint32_t n = ucnt < a->max_unique ? ucnt : a->max_unique;
         float bv = -INFINITY;
+        float bv2 = -INFINITY;
         int32_t bi = INT32_MAX;
         for (uint32_t i = tid; i < n; i += 32u) {
             const float v = a->refine_max_val[i];
+            const float v2 = a->refine_max_val[static_cast<size_t>(a->max_unique) + i];
             const int32_t id = a->refine_max_id[i];
             if (v > bv || (v == bv && id < bi)) {
+                bv2 = fmaxf(bv, v2);
                 bv = v;
                 bi = id;
+            } else if (v > bv2) {
+                bv2 = v;
             }
         }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
             const float ov = __shfl_xor(bv, o, 32);
+            const float ov2 = __shfl_xor(bv2, o, 32);
             const int32_t oi = __shfl_xor(bi, o, 32);
             if (ov > bv || (ov == bv && oi < bi)) {
+                bv2 = fmaxf(bv, ov2);
                 bv = ov;
                 bi = oi;
+            } else if (ov > bv2) {
+                bv2 = ov;
             }
         }
         if (tid == 0u) {
             const int32_t tok = (bi == INT32_MAX) ? 0 : bi;
-            a->verify_tokens_dev[a->step_idx + 1u] = tok;
-            if (a->next_draft_args != nullptr && a->next_draft_tokens_dev != nullptr &&
-                a->next_draft_positions_dev != nullptr && a->verify_positions_dev != nullptr &&
-                a->cur_draft_args != nullptr) {
-                a->next_draft_tokens_dev[0] = tok;
-                a->next_draft_positions_dev[0] = a->verify_positions_dev[0] + a->step_idx;
-                const uint32_t prev_rows = a->cur_draft_args->rows;
-                a->next_draft_args->hidden_in =
-                    a->cur_draft_args->wide_hidden_out +
-                    static_cast<size_t>(prev_rows > 0u ? (prev_rows - 1u) : 0u) * 8192u;
-                a->next_draft_args->rows = 1u;
+            const uint32_t cur_drafts = (a->step_idx == 5u) ? 3u : (a->step_idx + 1u);
+            a->verify_tokens_dev[cur_drafts] = tok;
+            const float margin = bv - bv2;
+            uint32_t go_verify = 0u;
+            if (a->step_idx == 5u) {
+                go_verify = 1u;
+            } else if (a->step_idx == 0u) {
+                if (a->max_drafts <= 1u ||
+                    (a->dyn_k_enabled != 0u && a->margin_thresh > 0.0f && margin < a->margin_thresh)) {
+                    go_verify = 1u;
+                }
+            } else if (a->step_idx == 1u) {
+                if (a->max_drafts < 3u ||
+                    (a->dyn_k_enabled != 0u && margin < a->margin_thresh)) {
+                    go_verify = 1u;
+                }
+            }
+            s_go_verify = go_verify;
+            if (go_verify != 0u) {
+                const uint32_t cur_rows = cur_drafts + 1u;
+                if (a->verify_rows_ptr != nullptr) *a->verify_rows_ptr = cur_rows;
+                if (a->head_rows_ptr != nullptr) *a->head_rows_ptr = cur_rows;
+                if (a->accept_args != nullptr) {
+                    a->accept_args->drafts = cur_drafts;
+                    if (cur_rows >= 1u && cur_rows <= 4u &&
+                        a->verify_uc_ptrs[cur_rows - 1u] != nullptr) {
+                        a->accept_args->unique_count = a->verify_uc_ptrs[cur_rows - 1u];
+                    }
+                }
+                if (mb->runtime_bindings != nullptr) {
+                    if (a->verify_rot_pc < mb->runtime_binding_count) {
+                        mb->runtime_bindings[a->verify_rot_pc].workgroup_count_x = cur_rows;
+                    }
+                    if (a->verify_pick_pc < mb->runtime_binding_count) {
+                        mb->runtime_bindings[a->verify_pick_pc].workgroup_count_x = cur_rows;
+                    }
+                    if (a->verify_refine_pc < mb->runtime_binding_count) {
+                        uint32_t rx = cur_rows * a->verify_hot;
+                        if (rx > a->verify_max_unique) rx = a->verify_max_unique;
+                        mb->runtime_bindings[a->verify_refine_pc].workgroup_count_x = rx;
+                    }
+                }
+                if (a->branch_flag_ptr != nullptr) {
+                    __scoped_atomic_store_n(a->branch_flag_ptr, 1u,
+                                            __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                }
+            } else {
+                if (a->next_draft_args != nullptr && a->next_draft_tokens_dev != nullptr &&
+                    a->next_draft_positions_dev != nullptr && a->verify_positions_dev != nullptr &&
+                    a->cur_draft_args != nullptr) {
+                    a->next_draft_tokens_dev[0] = tok;
+                    a->next_draft_positions_dev[0] = a->verify_positions_dev[0] + a->step_idx;
+                    const uint32_t prev_rows = a->cur_draft_args->rows;
+                    a->next_draft_args->hidden_in =
+                        a->cur_draft_args->wide_hidden_out +
+                        static_cast<size_t>(prev_rows > 0u ? (prev_rows - 1u) : 0u) * 8192u;
+                    a->next_draft_args->rows = 1u;
+                }
+                if (a->branch_flag_ptr != nullptr) {
+                    __scoped_atomic_store_n(a->branch_flag_ptr, 0u,
+                                            __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                }
             }
         }
     }
     __syncthreads();
-    if (a->step_idx == 1u && a->ple_gather_args != nullptr) {
-        mcu_in_wgp_ple_gather_row(a->ple_gather_args, 2u, tid);
+    if (s_go_verify != 0u && a->ple_gather_args != nullptr) {
+        const uint32_t ple_row = (a->step_idx == 5u) ? 3u : (a->step_idx + 1u);
+        mcu_in_wgp_ple_gather_row(a->ple_gather_args, ple_row, tid);
         __syncthreads();
     }
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");

@@ -153,17 +153,19 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_dotM(
                     }
                 };
                 const uint32_t nkc = kc1_u - kc0_u;
-                const bool use_qc_lds = uniform_bool(qc_lds != nullptr && nkc <= 16u);
+                const bool use_qc_lds = uniform_bool(qc_lds != nullptr && nkc <= 16u && kM <= 4u);
                 load4(cur);
                 if (use_qc_lds) {
-                    float* qs_lds = reinterpret_cast<float*>(qc_lds + 1536u);
+                    float* qs_lds = (kM <= 3u) ? reinterpret_cast<float*>(qc_lds + 1536u) : nullptr;
                     const uint32_t total_chunks = nkc * kM;
                     for (uint32_t ci = warp; ci < total_chunks; ci += 8u) {
                         const uint32_t dkc = ci / kM;
                         const uint32_t m = ci - dkc * kM;
                         const uint32_t q_idx = qb[m] + kc0_u + dkc;
                         qc_lds[ci * 32u + lane] = qc_g[static_cast<size_t>(q_idx) * 32u + lane];
-                        if (lane == 0u) qs_lds[ci] = qs_g[q_idx];
+                        if constexpr (kM <= 3u) {
+                            if (lane == 0u) qs_lds[ci] = qs_g[q_idx];
+                        }
                     }
                     lds_barrier();
                     for (uint32_t dkc = 0u; dkc < nkc; ++dkc) {
@@ -202,11 +204,14 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_dotM(
 #pragma unroll
                         for (uint32_t m = 0u; m < kM; ++m) {
                             acci[m] += __shfl_xor(acci[m], 16u);
-                            acc[m] += static_cast<float>(acci[m]) * qs_lds[dkc * kM + m];
+                            const float sc_m = (kM <= 3u)
+                                ? qs_lds[dkc * kM + m]
+                                : qs_g[qb[m] + kc0_u + dkc];
+                            acc[m] += static_cast<float>(acci[m]) * sc_m;
                         }
                     }
                     lds_barrier();
-                } else {
+                } else if constexpr (kM <= 3u) {
                 for (uint32_t kc = kc0_u; kc < kc1_u; ++kc) {
                     uint32_t qw[kM];
                     int32_t acci[kM];

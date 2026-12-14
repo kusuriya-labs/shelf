@@ -223,6 +223,8 @@ struct alignas(64) McuMtpAcceptOutput {
     int32_t sampled[16]{};
 };
 
+struct alignas(16) McuMtpAcceptArgs;
+
 struct alignas(16) McuMtpDraftStepArgs {
     const float* refine_max_val = nullptr;
     const int32_t* refine_max_id = nullptr;
@@ -236,10 +238,21 @@ struct alignas(16) McuMtpDraftStepArgs {
     const McuPleGatherArgs* ple_gather_args = nullptr;
     const McuMtpRollbackArgs* rollback_args = nullptr;
     uint32_t* rollback_pending_ptr = nullptr;
+    uint32_t* branch_flag_ptr = nullptr;
+    uint32_t* verify_rows_ptr = nullptr;
+    uint32_t* head_rows_ptr = nullptr;
+    McuMtpAcceptArgs* accept_args = nullptr;
+    const uint32_t* verify_uc_ptrs[4]{};
     uint32_t step_idx = 0u;
     uint32_t max_unique = 64u;
-    uint32_t reserved0 = 0u;
-    uint32_t reserved1 = 0u;
+    uint32_t verify_rot_pc = 0xFFFFFFFFu;
+    uint32_t verify_pick_pc = 0xFFFFFFFFu;
+    uint32_t verify_refine_pc = 0xFFFFFFFFu;
+    uint32_t verify_hot = 32u;
+    uint32_t verify_max_unique = 128u;
+    uint32_t max_drafts = 2u;
+    uint32_t dyn_k_enabled = 0u;
+    float margin_thresh = 0.0f;
 };
 
 struct alignas(16) McuMtpAcceptArgs {
@@ -283,6 +296,8 @@ struct alignas(16) McuMtpAcceptArgs {
     uint32_t gdn_pp_vheads = 0u;
     uint32_t gdn_pp_enabled = 0u;
     uint32_t* rollback_pending_ptr = nullptr;
+    uint32_t max_drafts = 0u;
+    uint32_t reserved_pad = 0u;
 };
 
 struct alignas(16) McuExl3B1RotateQuadArgs {

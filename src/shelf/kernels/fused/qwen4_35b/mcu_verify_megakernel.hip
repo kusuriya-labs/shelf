@@ -226,7 +226,7 @@ __device__ __forceinline__ void rmsnorm_strided_groups_m(
             }
             *reinterpret_cast<short4_t*>(oi + b0) = ov0;
             *reinterpret_cast<short4_t*>(oi + b1) = ov1;
-            if (out_i8 != nullptr && m < 3u) {
+            if (out_i8 != nullptr && m < 4u) {
                 const uint32_t base = m * kW + g * kH;
                 mcu_store_normed_i8_4(y0, out_i8 + base, out_sc + (base >> 5u), b0, lane);
                 mcu_store_normed_i8_4(y1, out_i8 + base, out_sc + (base >> 5u), b1, lane);
@@ -247,7 +247,7 @@ __device__ __forceinline__ void hc_inject_partials_m(
     uint32_t tid) {
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
-    if (m_count <= 3u) {
+    if (m_count <= 4u) {
         if (cta < 64u) {
             const uint32_t row = cta >> 4u;
             const uint32_t kblk = cta & 15u;
@@ -257,16 +257,19 @@ __device__ __forceinline__ void hc_inject_partials_m(
             float a0 = mcu_fdot2_bf16(w2, *reinterpret_cast<const uint32_t*>(normed_m + c), 0.0f);
             float a1 = (m_count > 1u) ? mcu_fdot2_bf16(w2, *reinterpret_cast<const uint32_t*>(normed_m + kW + c), 0.0f) : 0.0f;
             float a2 = (m_count > 2u) ? mcu_fdot2_bf16(w2, *reinterpret_cast<const uint32_t*>(normed_m + 2u * kW + c), 0.0f) : 0.0f;
+            float a3 = (m_count > 3u) ? mcu_fdot2_bf16(w2, *reinterpret_cast<const uint32_t*>(normed_m + 3u * kW + c), 0.0f) : 0.0f;
 #pragma unroll
             for (uint32_t off = 16u; off > 0u; off >>= 1u) {
                 a0 += __shfl_down(a0, off, 32);
                 if (m_count > 1u) a1 += __shfl_down(a1, off, 32);
                 if (m_count > 2u) a2 += __shfl_down(a2, off, 32);
+                if (m_count > 3u) a3 += __shfl_down(a3, off, 32);
             }
             if (lane == 0u) {
                 s.red[warp] = a0;
                 if (m_count > 1u) s.red[8u + warp] = a1;
                 if (m_count > 2u) s.red[16u + warp] = a2;
+                if (m_count > 3u) s.red[24u + warp] = a3;
             }
             lds_barrier();
             if (warp < m_count) {
@@ -1162,7 +1165,7 @@ __device__ __forceinline__ void hc_down_fast_m(
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
     const uint32_t sp = warp & 3u;
-    if (uniform_bool(lw.format == kEncInt8W32 && m_count <= 3u)) {
+    if (uniform_bool(lw.format == kEncInt8W32 && m_count <= 4u)) {
         const uint32_t c0 = sp * 2048u + lane * 16u;
         ConstGlobalPtr<uint8_t> xi8_g = as_global(in_i8);
         ConstGlobalPtr<float> xsc_g = as_global(in_sc);
@@ -1172,7 +1175,7 @@ __device__ __forceinline__ void hc_down_fast_m(
                 static_cast<const uint8_t*>(lw.payload.block.codes) + static_cast<uint64_t>(r) * kW);
             ConstGlobalPtr<uint16_t> wscales = as_global(
                 static_cast<const uint16_t*>(lw.payload.block.scales) + static_cast<uint64_t>(r) * 256u);
-            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             uint4 w_cur = mcu_load_nt_u4(wcodes + c0);
             float s_cur = f16_bits_to_f32(wscales[c0 >> 5u]);
 #pragma unroll
@@ -1210,6 +1213,14 @@ __device__ __forceinline__ void hc_down_fast_m(
                     d2 = signed_dot4(static_cast<int32_t>(w_cur.w), static_cast<int32_t>(x2.w), d2);
                     a2 = __fmaf_rn(static_cast<float>(d2), s_cur * xsc_g[512u + g], a2);
                 }
+                if (m_count > 3u) {
+                    const uint4 x3 = *reinterpret_cast<ConstGlobalPtr<uint4>>(xi8_g + 3u * kW + c);
+                    int32_t d3 = signed_dot4(static_cast<int32_t>(w_cur.x), static_cast<int32_t>(x3.x), 0);
+                    d3 = signed_dot4(static_cast<int32_t>(w_cur.y), static_cast<int32_t>(x3.y), d3);
+                    d3 = signed_dot4(static_cast<int32_t>(w_cur.z), static_cast<int32_t>(x3.z), d3);
+                    d3 = signed_dot4(static_cast<int32_t>(w_cur.w), static_cast<int32_t>(x3.w), d3);
+                    a3 = __fmaf_rn(static_cast<float>(d3), s_cur * xsc_g[768u + g], a3);
+                }
                 w_cur = w_nxt;
                 s_cur = s_nxt;
             }
@@ -1218,11 +1229,13 @@ __device__ __forceinline__ void hc_down_fast_m(
                 a0 += __shfl_down(a0, off, 32);
                 if (m_count > 1u) a1 += __shfl_down(a1, off, 32);
                 if (m_count > 2u) a2 += __shfl_down(a2, off, 32);
+                if (m_count > 3u) a3 += __shfl_down(a3, off, 32);
             }
             if (lane == 0u) {
                 s.red[0u * 8u + warp] = a0;
                 if (m_count > 1u) s.red[1u * 8u + warp] = a1;
                 if (m_count > 2u) s.red[2u * 8u + warp] = a2;
+                if (m_count > 3u) s.red[3u * 8u + warp] = a3;
             }
             lds_barrier();
             if (tid < m_count * 2u) {
@@ -1361,11 +1374,11 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
         static_cast<const uint8_t*>(up_w.payload.block.codes) + lane * 8u) : nullptr;
     ConstGlobalPtr<uint16_t> wscales_base = is_i8 ? as_global(
         static_cast<const uint16_t*>(up_w.payload.block.scales) + (lane >> 2u)) : nullptr;
-    if (m_count <= 3u) {
+    if (is_i8 && m_count <= 4u) {
         if (with_inject && cta < m_count) {
             hc_inject_finish_warp_m(q_scales, inject_out, cta, tid);
         }
-        if (is_i8) {
+        {
             const uint32_t sub = lane >> 4u;
             const uint32_t sl = lane & 15u;
             const uint32_t g = sl >> 1u;
@@ -1385,7 +1398,7 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
                 : 0.0f;
 
             uint8_t* hcl_q = reinterpret_cast<uint8_t*>(s.u.exl3.accum);
-            float* hcl_sc = reinterpret_cast<float*>(hcl_q + 768u);
+            float* hcl_sc = reinterpret_cast<float*>(hcl_q + 1024u);
             for (uint32_t m_i = 0u; m_i < m_count; ++m_i) {
                 const float x = bf16_ptr(hc_low + m_i * 256u + tid);
                 float pk = fabsf(x);
@@ -1409,7 +1422,7 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
             const float sw2 = f16_bits_to_f32(ws16_base[static_cast<uint64_t>(2u * kH + i0) * 8u]);
             const float sw3 = f16_bits_to_f32(ws16_base[static_cast<uint64_t>(3u * kH + i0) * 8u]);
 
-            float mix0 = 0.0f, mix1 = 0.0f, mix2 = 0.0f;
+            float mix0 = 0.0f, mix1 = 0.0f, mix2 = 0.0f, mix3 = 0.0f;
             auto do_h = [&](const uint4& wi, float sw, uint32_t h) {
                 int32_t d0 = signed_dot4(static_cast<int32_t>(wi.x), static_cast<int32_t>(xv0.x), 0);
                 d0 = signed_dot4(static_cast<int32_t>(wi.y), static_cast<int32_t>(xv0.y), d0);
@@ -1418,6 +1431,7 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
                 float a0 = static_cast<float>(d0) * (sw * xs0);
                 float a1 = 0.0f;
                 float a2 = 0.0f;
+                float a3 = 0.0f;
                 if (m_count > 1u) {
                     int32_t d1 = signed_dot4(static_cast<int32_t>(wi.x), static_cast<int32_t>(xv1.x), 0);
                     d1 = signed_dot4(static_cast<int32_t>(wi.y), static_cast<int32_t>(xv1.y), d1);
@@ -1432,15 +1446,25 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
                     d2 = signed_dot4(static_cast<int32_t>(wi.w), static_cast<int32_t>(xv2.w), d2);
                     a2 = static_cast<float>(d2) * (sw * xs2);
                 }
+                if (m_count > 3u) {
+                    const uint4 xv3 = *reinterpret_cast<const uint4*>(hcl_q + 3u * 256u + sl * 16u);
+                    int32_t d3 = signed_dot4(static_cast<int32_t>(wi.x), static_cast<int32_t>(xv3.x), 0);
+                    d3 = signed_dot4(static_cast<int32_t>(wi.y), static_cast<int32_t>(xv3.y), d3);
+                    d3 = signed_dot4(static_cast<int32_t>(wi.z), static_cast<int32_t>(xv3.z), d3);
+                    d3 = signed_dot4(static_cast<int32_t>(wi.w), static_cast<int32_t>(xv3.w), d3);
+                    a3 = static_cast<float>(d3) * (sw * hcl_sc[3u * 8u + g]);
+                }
 #pragma unroll
                 for (uint32_t off = 8u; off > 0u; off >>= 1u) {
                     a0 += __shfl_down(a0, off, 16);
                     if (m_count > 1u) a1 += __shfl_down(a1, off, 16);
                     if (m_count > 2u) a2 += __shfl_down(a2, off, 16);
+                    if (m_count > 3u) a3 += __shfl_down(a3, off, 16);
                 }
                 const float n0 = __shfl(nm_pre, static_cast<int>(0u * 4u + h), 16);
                 const float n1 = (m_count > 1u) ? __shfl(nm_pre, static_cast<int>(1u * 4u + h), 16) : 0.0f;
                 const float n2 = (m_count > 2u) ? __shfl(nm_pre, static_cast<int>(2u * 4u + h), 16) : 0.0f;
+                const float n3 = (m_count > 3u) ? __shfl(nm_pre, static_cast<int>(3u * 4u + h), 16) : 0.0f;
                 if (sl == 0u) {
                     const bf16_t u0 = to_bf16(a0);
                     mix0 += (1.0f / (1.0f + __expf(-bf16_ptr(&u0)))) * n0;
@@ -1452,6 +1476,10 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
                         const bf16_t u2 = to_bf16(a2);
                         mix2 += (1.0f / (1.0f + __expf(-bf16_ptr(&u2)))) * n2;
                     }
+                    if (m_count > 3u) {
+                        const bf16_t u3 = to_bf16(a3);
+                        mix3 += (1.0f / (1.0f + __expf(-bf16_ptr(&u3)))) * n3;
+                    }
                 }
             };
             do_h(wi0, sw0, 0u);
@@ -1462,8 +1490,13 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
                 mixed_out[0u * kH + i0] = to_bf16(mix0 * (1.0f / static_cast<float>(kHc)));
                 if (m_count > 1u) mixed_out[1u * kH + i0] = to_bf16(mix1 * (1.0f / static_cast<float>(kHc)));
                 if (m_count > 2u) mixed_out[2u * kH + i0] = to_bf16(mix2 * (1.0f / static_cast<float>(kHc)));
+                if (m_count > 3u) mixed_out[3u * kH + i0] = to_bf16(mix3 * (1.0f / static_cast<float>(kHc)));
             }
             return;
+        }
+    } else if (m_count <= 3u) {
+        if (with_inject && cta < m_count) {
+            hc_inject_finish_warp_m(q_scales, inject_out, cta, tid);
         }
         for (uint32_t m_i = 0u; m_i < m_count; ++m_i) {
             hcl_lds[m_i * 256u + tid] = static_cast<short>(hc_low[m_i * 256u + tid].data);
@@ -1599,8 +1632,15 @@ void mcu_verify_exl3_gemm_m3(
             rows, cols, kc0, kc1,
             sub_partial, partial_m_stride, p_tid,
             reinterpret_cast<uint32_t*>(s.u.exl3.accum));
-    } else {
+    } else if (m_sub == 3u) {
         gemm_exl3_prequant_f32_dotM<3u, false>(
+            nmajor, tbase, rate_x2, local_nt,
+            qc, qs, s.u.exl3.q_base_lds + m0,
+            rows, cols, kc0, kc1,
+            sub_partial, partial_m_stride, p_tid,
+            reinterpret_cast<uint32_t*>(s.u.exl3.accum));
+    } else {
+        gemm_exl3_prequant_f32_dotM<4u, false>(
             nmajor, tbase, rate_x2, local_nt,
             qc, qs, s.u.exl3.q_base_lds + m0,
             rows, cols, kc0, kc1,
@@ -1814,7 +1854,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
 
         for (;;) {
             const uint32_t cta = scalar_live_u32(s.cta_lds);
-            const uint32_t m_p = scalar_live_u32(m_count);
+            const uint32_t m_p = scalar_live_u32(args.rows);
             const uint32_t p_tid = vector_live_u32(tid);
             GemmMode gemm_mode = kGemmNone;
             uint32_t w_idx = runtime::kNoWeight;
@@ -2048,7 +2088,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                                     xv0, xv1, wv0, wv1, normed,
                                     reinterpret_cast<uint8_t*>(sc_qc()) + ni_base,
                                     sc_qs() + (ni_base >> 5u),
-                                    m < 3u, c0, c1, args.eps, s, p_tid);
+                                    m < 4u, c0, c1, args.eps, s, p_tid);
                                 lds_barrier();
                                 continue;
                             }
@@ -2092,7 +2132,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                             xv0, xv1, wv0, wv1, normed,
                             reinterpret_cast<uint8_t*>(sc_qc()) + ni_base,
                             sc_qs() + (ni_base >> 5u),
-                            m < 3u, b0, b1, args.eps, s, p_tid);
+                            m < 4u, b0, b1, args.eps, s, p_tid);
                         lds_barrier();
                     }
                     if constexpr (kTpSize == 1u) {
@@ -2562,7 +2602,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                                 xv0, xv1, wv0, wv1, normed,
                                 reinterpret_cast<uint8_t*>(sc_qc()) + ni_base,
                                 sc_qs() + (ni_base >> 5u),
-                                m < 3u, b0, b1, args.eps, s, p_tid);
+                                m < 4u, b0, b1, args.eps, s, p_tid);
                             lds_barrier();
                         }
                         skip_next_hc_rmsnorm = true;
@@ -3057,8 +3097,8 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                                   static_cast<uint64_t>(task_exp) * tw.payload.exl3.svh_batch_stride_bytes)
                             : nullptr;
                         const uint16_t* svh_nb = do_rotate ? (svh + task_nb * 128u) : nullptr;
-                        for (uint32_t m0 = 0u; m0 < task_m_count; m0 += 48u) {
-                            const uint32_t m_sub = uniform_u32((task_m_count - m0) > 48u ? 48u : (task_m_count - m0));
+                        for (uint32_t m0 = 0u; m0 < task_m_count; m0 += 4u) {
+                            const uint32_t m_sub = uniform_u32((task_m_count - m0) > 4u ? 4u : (task_m_count - m0));
                             float* sub_partial = do_rotate ? task_partial
                                                            : (task_partial + static_cast<size_t>(m0) * partial_m_stride);
                             mcu_verify_exl3_gemm_m3(

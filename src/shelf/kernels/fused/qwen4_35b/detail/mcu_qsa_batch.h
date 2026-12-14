@@ -296,16 +296,18 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
             const bf16_t* const v_raw = reinterpret_cast<const bf16_t*>(tok_u + kQwen4_35bVerifyQsaTokOffVRaw);
             const bf16_t* const k_rot = shared_k_rot + m * 512u;
             if constexpr (kKvDType == KVCacheDType::BF16) {
-                const uint32_t page_tokens = args.kv_bf16.page_tokens;
-                const uint32_t pg_idx = pos / page_tokens;
+                const uint32_t page_tokens = uniform_u32(args.kv_bf16.page_tokens);
+                const uint32_t pos_u = uniform_u32(pos);
+                const uint32_t slot_u = uniform_u32(slot);
+                const uint32_t pg_idx = pos_u / page_tokens;
                 const uint32_t phys = pg_idx < args.table.block_table_stride
-                    ? args.table.block_tables[static_cast<size_t>(slot) * args.table.block_table_stride + pg_idx]
+                    ? uniform_u32(args.table.block_tables[static_cast<size_t>(slot_u) * args.table.block_table_stride + pg_idx])
                     : args.kv_bf16.num_pages;
-                if (phys < args.kv_bf16.num_pages) {
+                if (uniform_bool(phys < args.kv_bf16.num_pages)) {
                     const size_t tok_off =
                         static_cast<size_t>(ld.state_index) * args.kv_bf16.elems_per_layer +
                         static_cast<size_t>(phys) * args.kv_bf16.elems_per_page +
-                        static_cast<size_t>(pos % page_tokens) * args.kv_bf16.elems_per_token +
+                        static_cast<size_t>(pos_u % page_tokens) * args.kv_bf16.elems_per_token +
                         kv_head * 256u;
                     args.kv_bf16.k_pool[tok_off + tid] = k_rot[kv_head * 256u + tid];
                 }
@@ -677,11 +679,11 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
     const bool shared_split = q_sp < kGrid - primary_ctas && split + 1u == splits;
     const float attn_scale = 1.0f / sqrtf(256.0f);
     if (!shared_split || tid < 128u) {
-        const uint32_t b = q_sp >> 1u;
-        const uint32_t kv_head = q_sp & 1u;
-        const uint32_t m = unpack_qsa_active_m(active_lo, 0ull, b);
-        const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
-        const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
+        const uint32_t b = uniform_u32(q_sp >> 1u);
+        const uint32_t kv_head = uniform_u32(q_sp & 1u);
+        const uint32_t m = uniform_u32(unpack_qsa_active_m(active_lo, 0ull, b));
+        const uint32_t slot = uniform_u32(args.slots != nullptr ? args.slots[m] : 0u);
+        const uint32_t pos = uniform_u32(args.positions != nullptr ? args.positions[m] : m);
         const bf16_t* const q_rot = shared_q_rot + m * 4096u;
         const uint32_t complete = (pos + 1u) / args.qsa_compress_ratio;
         const uint32_t visible_blocks = complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks;
