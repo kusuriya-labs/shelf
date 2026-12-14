@@ -36,7 +36,7 @@ constexpr uint32_t kMtpSingleStartPc = 46u;
 constexpr uint32_t kMtpEndPc = 59u;
 constexpr uint32_t kMtpVariants = 14u;
 constexpr uint32_t kMtpPtrSlots = 22u;
-constexpr uint32_t kMtpVerifyGrid = 128u;
+constexpr uint32_t kMtpVerifyGrid = krn::kQwen4_35bGrid;
 constexpr uint32_t kMtpEmittedRingCap = 512u;
 
 inline std::size_t align_up_256(std::size_t v) noexcept {

@@ -4,6 +4,31 @@
 
 namespace shelf::kernel {
 
+struct McuQsaSplit {
+    uint32_t group;
+    uint32_t begin;
+    uint32_t end;
+    uint32_t warp_base;
+    uint32_t warps;
+};
+
+__host__ __device__ constexpr McuQsaSplit mcu_qsa_split(uint32_t batch_n, uint32_t cta, uint32_t grid = kGrid) {
+    const uint32_t groups = batch_n * 2u;
+    const uint32_t splits = grid / groups;
+    const uint32_t primary = groups * splits;
+    const bool helper = cta >= primary;
+    const uint32_t group = helper ? cta - primary : cta / splits;
+    const uint32_t split = helper ? splits - 1u : cta - group * splits;
+    const bool shared = group < grid - primary && split + 1u == splits;
+    return {group, split * kQwen4_35bAttnSplits / splits,
+            (split + 1u) * kQwen4_35bAttnSplits / splits, helper ? 4u : 0u, shared ? 4u : 8u};
+}
+
+__host__ __device__ constexpr uint32_t mcu_qsa_cells(uint32_t visible, uint32_t start, uint32_t ratio) {
+    if (start >= visible) return 0u;
+    return visible - start < ratio ? visible - start : ratio;
+}
+
 __device__ __forceinline__ uint8_t mcu_qsa_cvt_fp8_e4m3(float v) {
     const float clamped = fminf(fmaxf(v, -448.0f), 448.0f);
     return static_cast<uint8_t>(__hip_cvt_float_to_fp8(clamped, __HIP_SATFINITE, __HIP_E4M3));
@@ -669,25 +694,23 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
         }
     }
 
-    const uint32_t head_groups = batch_n * 2u;
-    const uint32_t splits = kGrid / head_groups;
-    const uint32_t primary_ctas = head_groups * splits;
-    const bool helper = cta >= primary_ctas;
-    const uint32_t q_sp = helper ? cta - primary_ctas : cta / splits;
-    const uint32_t split = helper ? splits - 1u : cta - q_sp * splits;
-    const uint32_t partial_cta = q_sp * splits + split;
-    const bool shared_split = q_sp < kGrid - primary_ctas && split + 1u == splits;
+    constexpr uint32_t kFixedSplits = kQwen4_35bAttnSplits;
+    static_assert(kQwen4_35bVerifyQsaTileM * 2u * kFixedSplits <= kQwen4_35bVerifyAttnPartialSlots);
+    const auto range = mcu_qsa_split(uniform_u32(batch_n), uniform_u32(cta));
+    const uint32_t q_sp = uniform_u32(range.group);
+    const uint32_t vs_begin = uniform_u32(range.begin);
+    const uint32_t vs_end = uniform_u32(range.end);
     const float attn_scale = 1.0f / sqrtf(256.0f);
-    if (!shared_split || tid < 128u) {
+    if ((tid >> 5u) < uniform_u32(range.warps)) {
         const uint32_t b = uniform_u32(q_sp >> 1u);
         const uint32_t kv_head = uniform_u32(q_sp & 1u);
         const uint32_t m = uniform_u32(unpack_qsa_active_m(active_lo, 0ull, b));
         const uint32_t slot = uniform_u32(args.slots != nullptr ? args.slots[m] : 0u);
         const uint32_t pos = uniform_u32(args.positions != nullptr ? args.positions[m] : m);
         const bf16_t* const q_rot = shared_q_rot + m * 4096u;
-        const uint32_t complete = (pos + 1u) / args.qsa_compress_ratio;
-        const uint32_t visible_blocks = complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks;
-        const bool all_vis = (visible_blocks <= args.qsa_top_k);
+        const uint32_t complete = uniform_u32((pos + 1u) / args.qsa_compress_ratio);
+        const uint32_t visible_blocks = uniform_u32(complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks);
+        const bool all_vis = uniform_bool(visible_blocks <= args.qsa_top_k);
         uint32_t sel_cnt = 0u;
         if (all_vis) {
             sel_cnt = visible_blocks + ((complete < args.qsa_max_blocks) ? 1u : 0u);
@@ -695,22 +718,33 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
             sel_cnt = args.verify_ctrl->qsa_batch_sel_cnt[m];
         }
         if (sel_cnt > kQwen4_35bIdxTopK + 1u) sel_cnt = kQwen4_35bIdxTopK + 1u;
-        const uint32_t visible_tok = pos + 1u;
-        const uint32_t sb_begin = (split * sel_cnt) / splits;
-        const uint32_t sb_end = ((split + 1u) * sel_cnt) / splits;
-        const uint32_t warp = (tid >> 5u) + (helper ? 4u : 0u);
+        sel_cnt = uniform_u32(sel_cnt);
+        const uint32_t visible_tok = uniform_u32(pos + 1u);
+        const bool slot_valid = uniform_bool(slot < args.table.max_sequences);
+        const uint32_t warp = (tid >> 5u) + uniform_u32(range.warp_base);
         const uint32_t lane = tid & 31u;
         const uint32_t qh = kv_head * 8u + warp;
 
         if constexpr (kKvDType == KVCacheDType::BF16) {
-            float q_reg[8];
-            const bf16_t* q_ptr = q_rot + qh * 256u + lane * 8u;
+#pragma clang loop unroll(disable)
+            for (uint32_t vs = vs_begin; vs < vs_end; ++vs) {
+                const uint32_t sb_begin = (vs * sel_cnt) / kFixedSplits;
+                const uint32_t sb_end = ((vs + 1u) * sel_cnt) / kFixedSplits;
+                if (!slot_valid || sb_begin >= sb_end) {
+                    if (lane == 0u) {
+                        float* dst = attn_partials +
+                            (static_cast<size_t>(q_sp * kFixedSplits + vs) * 8u + warp) * kRotG4PartialFloats;
+                        dst[0] = -1e30f; dst[1] = 0.0f;
+                    }
+                    continue;
+                }
+                float q_reg[8];
+                const bf16_t* q_ptr = q_rot + qh * 256u + lane * 8u;
 #pragma unroll
-            for (uint32_t d = 0u; d < 8u; ++d) q_reg[d] = bf16_ptr(q_ptr + d) * attn_scale;
-            float o_reg[8]{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-            float m_run = -1e30f;
-            float l_run = 0.0f;
-            if (slot < args.table.max_sequences) {
+                for (uint32_t d = 0u; d < 8u; ++d) q_reg[d] = bf16_ptr(q_ptr + d) * attn_scale;
+                float o_reg[8]{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                float m_run = -1e30f;
+                float l_run = 0.0f;
                 const uint32_t pt = args.kv_bf16.page_tokens;
                 const bool pt_pow2 = (pt > 0u) && ((pt & (pt - 1u)) == 0u);
                 const uint32_t pt_shift = pt_pow2 ? (__ffs(pt) - 1u) : 0u;
@@ -722,9 +756,8 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                         ? ((sb < visible_blocks) ? sb : complete)
                         : args.verify_ctrl->qsa_batch_sel_blocks[m][sb];
                     const uint32_t tok0 = blk * args.qsa_compress_ratio;
-                    if (tok0 >= visible_tok) continue;
-                    const uint32_t cells = (visible_tok - tok0 < args.qsa_compress_ratio)
-                        ? (visible_tok - tok0) : args.qsa_compress_ratio;
+                    const uint32_t cells = mcu_qsa_cells(visible_tok, tok0, args.qsa_compress_ratio);
+                    if (cells == 0u) continue;
                     for (uint32_t c = 0u; c < cells; ++c) {
                         const uint32_t k_idx = tok0 + c;
                         const uint32_t pg_idx = pt_pow2 ? (k_idx >> pt_shift) : (k_idx / pt);
@@ -755,21 +788,34 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                         for (uint32_t d = 0u; d < 8u; ++d) o_reg[d] = o_reg[d] * alpha + p * bf16_short(vp[d]);
                     }
                 }
+                float* dst = attn_partials +
+                    (static_cast<size_t>(q_sp * kFixedSplits + vs) * 8u + warp) * kRotG4PartialFloats;
+                if (lane == 0u) { dst[0] = m_run; dst[1] = l_run; }
+                if (l_run > 0.0f) {
+#pragma unroll
+                    for (uint32_t d = 0u; d < 8u; ++d) dst[2u + lane * 8u + d] = o_reg[d];
+                }
             }
-            float* dst = attn_partials +
-                (static_cast<size_t>(partial_cta) * 8u + warp) * kRotG4PartialFloats;
-            if (lane == 0u) { dst[0] = m_run; dst[1] = l_run; }
-#pragma unroll
-            for (uint32_t d = 0u; d < 8u; ++d) dst[2u + lane * 8u + d] = o_reg[d];
         } else if constexpr (kKvDType == KVCacheDType::FP8_E4M3) {
-            float q_reg[8];
-            const bf16_t* q_ptr = q_rot + static_cast<size_t>(qh) * 256u + lane * 8u;
+#pragma clang loop unroll(disable)
+            for (uint32_t vs = vs_begin; vs < vs_end; ++vs) {
+                const uint32_t sb_begin = (vs * sel_cnt) / kFixedSplits;
+                const uint32_t sb_end = ((vs + 1u) * sel_cnt) / kFixedSplits;
+                if (!slot_valid || sb_begin >= sb_end) {
+                    if (lane == 0u) {
+                        float* dst = attn_partials +
+                            (static_cast<size_t>(q_sp * kFixedSplits + vs) * 8u + warp) * kRotG4PartialFloats;
+                        dst[0] = -1e30f; dst[1] = 0.0f;
+                    }
+                    continue;
+                }
+                float q_reg[8];
+                const bf16_t* q_ptr = q_rot + static_cast<size_t>(qh) * 256u + lane * 8u;
 #pragma unroll
-            for (uint32_t d = 0u; d < 8u; ++d) q_reg[d] = bf16_ptr(q_ptr + d) * attn_scale;
-            float o_reg[8]{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-            float m_run = -1e30f;
-            float l_run = 0.0f;
-            if (slot < args.table.max_sequences) {
+                for (uint32_t d = 0u; d < 8u; ++d) q_reg[d] = bf16_ptr(q_ptr + d) * attn_scale;
+                float o_reg[8]{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                float m_run = -1e30f;
+                float l_run = 0.0f;
                 const uint32_t pt = args.rotg4_page_tokens;
                 const bool pt_pow2 = (pt > 0u) && ((pt & (pt - 1u)) == 0u);
                 const uint32_t pt_shift = pt_pow2 ? (__ffs(pt) - 1u) : 0u;
@@ -787,9 +833,8 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                         ? ((sb < visible_blocks) ? sb : complete)
                         : args.verify_ctrl->qsa_batch_sel_blocks[m][sb];
                     const uint32_t tok0 = blk * args.qsa_compress_ratio;
-                    if (tok0 >= visible_tok) continue;
-                    const uint32_t cells = (visible_tok - tok0 < args.qsa_compress_ratio)
-                        ? (visible_tok - tok0) : args.qsa_compress_ratio;
+                    const uint32_t cells = mcu_qsa_cells(visible_tok, tok0, args.qsa_compress_ratio);
+                    if (cells == 0u) continue;
                     for (uint32_t c = 0u; c < cells; ++c) {
                         const uint32_t k_idx = tok0 + c;
                         const uint32_t pg_idx = pt_pow2 ? (k_idx >> pt_shift) : (k_idx / pt);
@@ -828,58 +873,72 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                         o_reg[7] = __fmaf_rn(o_reg[7], alpha, pv * vf7);
                     }
                 }
-            }
-            float* dst = attn_partials +
-                (static_cast<size_t>(partial_cta) * 8u + warp) * kRotG4PartialFloats;
-            if (lane == 0u) { dst[0] = m_run; dst[1] = l_run; }
+                float* dst = attn_partials +
+                    (static_cast<size_t>(q_sp * kFixedSplits + vs) * 8u + warp) * kRotG4PartialFloats;
+                if (lane == 0u) { dst[0] = m_run; dst[1] = l_run; }
+                if (l_run > 0.0f) {
 #pragma unroll
-            for (uint32_t d = 0u; d < 8u; ++d) dst[2u + lane * 8u + d] = o_reg[d];
+                    for (uint32_t d = 0u; d < 8u; ++d) dst[2u + lane * 8u + d] = o_reg[d];
+                }
+            }
         } else {
-            float q_reg[8];
-            if (slot < args.table.max_sequences) {
+            float* const q_lds = s.u.exl3.accum + static_cast<size_t>(tid >> 5u) * 256u + lane * 8u;
+            if (slot_valid) {
+                float q_tmp[8];
                 const bf16_t* qp = q_rot + static_cast<size_t>(qh) * 256u + lane * 8u;
 #pragma unroll
                 for (uint32_t j = 0u; j < 8u; ++j)
-                    q_reg[j] = bf16_ptr(qp + j) * rot::sign_of((lane + s.tile) * 8u + j, rot::kSaltKQ);
-                rot::wht32_warp(q_reg, lane);
+                    q_tmp[j] = bf16_ptr(qp + j) * rot::sign_of((lane + s.tile) * 8u + j, rot::kSaltKQ);
+                rot::wht32_warp(q_tmp, lane);
 #pragma unroll
-                for (uint32_t j = 0u; j < 8u; ++j) q_reg[j] *= attn_scale;
+                for (uint32_t j = 0u; j < 8u; ++j) q_lds[j] = q_tmp[j] * attn_scale;
             }
-            float o_acc[8]{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-            float m_run = -1e30f;
-            float l_run = 0.0f;
-            if (slot < args.table.max_sequences) {
+#pragma clang loop unroll(disable)
+            for (uint32_t vs = vs_begin; vs < vs_end; ++vs) {
+                const uint32_t sb_begin = (vs * sel_cnt) / kFixedSplits;
+                const uint32_t sb_end = ((vs + 1u) * sel_cnt) / kFixedSplits;
+                if (!slot_valid || sb_begin >= sb_end) {
+                    if (lane == 0u) {
+                        float* dst = attn_partials +
+                            (static_cast<size_t>(q_sp * kFixedSplits + vs) * 8u + warp) * kRotG4PartialFloats;
+                        dst[0] = -1e30f; dst[1] = 0.0f;
+                    }
+                    continue;
+                }
+                float q_reg[8];
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) q_reg[j] = q_lds[j];
+                float o_acc[8]{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                float m_run = -1e30f;
+                float l_run = 0.0f;
                 const uint32_t pt = args.rotg4_page_tokens;
                 const bool pt_pow2 = (pt > 0u) && ((pt & (pt - 1u)) == 0u);
                 const uint32_t pt_shift = pt_pow2 ? (__ffs(pt) - 1u) : 0u;
                 const uint32_t pt_mask = pt - 1u;
-                const uint32_t* bt = args.table.block_tables +
-                    static_cast<size_t>(slot) * args.table.block_table_stride;
                 const uint32_t g = lane >> 2u;
                 const float g4_lut = rot::kG4F32[lane & 15u];
                 const uint32_t k_slot_bytes = (args.rotg4_format.k_bits == 5u) ? 168u : 136u;
-                const uint64_t sink_elems_tok = static_cast<uint64_t>(args.rotg4_kv_heads) * 256u;
-                const uint64_t sink_elems_slot =
-                    static_cast<uint64_t>(args.rotg4_sink_slot_tokens) * sink_elems_tok;
                 const bool has_sink_pools =
                     (args.rotg4_format.sink_tokens > 0u) &&
                     (args.rotg4_page_sink_ids != nullptr) && (args.rotg4_sink_slots > 0u) &&
                     (args.k_rotg4_sink_pool != nullptr) && (args.v_rotg4_sink_pool != nullptr);
                 const bool has_far_lru =
                     (args.far_lru.num_sets != 0u) && (args.k_rotg4_host_pool != nullptr);
-                const uint64_t lru_layer_base = has_far_lru
-                    ? static_cast<uint64_t>(ld.state_index) * args.far_lru.slots_per_layer : 0ull;
-                const uint32_t lru_row_base = b * (kQwen4_35bIdxTopK + 1u);
-
                 for (uint32_t sb = sb_begin; sb < sb_end; ++sb) {
+                    const uint32_t* bt = args.table.block_tables +
+                        static_cast<size_t>(slot) * args.table.block_table_stride;
+                    const uint64_t sink_elems_tok = has_sink_pools
+                        ? static_cast<uint64_t>(args.rotg4_kv_heads) * 256u : 0ull;
+                    const uint64_t sink_elems_slot = has_sink_pools
+                        ? static_cast<uint64_t>(args.rotg4_sink_slot_tokens) * sink_elems_tok : 0ull;
                     const uint32_t blk = all_vis
                         ? ((sb < visible_blocks) ? sb : complete)
                         : args.verify_ctrl->qsa_batch_sel_blocks[m][sb];
                     const uint32_t tok0 = blk * args.qsa_compress_ratio;
-                    if (tok0 >= visible_tok) continue;
-                    const uint32_t cells = (visible_tok - tok0 < args.qsa_compress_ratio)
-                        ? (visible_tok - tok0) : args.qsa_compress_ratio;
-                    const int32_t lru_slot = has_far_lru ? args.far_lru.slot_map[lru_row_base + sb] : -1;
+                    const uint32_t cells = mcu_qsa_cells(visible_tok, tok0, args.qsa_compress_ratio);
+                    if (cells == 0u) continue;
+                    const int32_t lru_slot = has_far_lru
+                        ? args.far_lru.slot_map[b * (kQwen4_35bIdxTopK + 1u) + sb] : -1;
                     const bool block_may_sink = has_sink_pools && (tok0 < args.rotg4_format.sink_tokens);
                     if (lru_slot >= 0 || (pt_pow2 && ((tok0 & pt_mask) + cells <= pt))) {
                         const uint8_t* k_base = nullptr;
@@ -888,7 +947,9 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                         uint32_t page_sid = 0xFFFFFFFFu;
                         bool check_sink = false;
                         if (lru_slot >= 0) {
-                            const uint64_t cslot = lru_layer_base + static_cast<uint32_t>(lru_slot);
+                            const uint64_t cslot =
+                                static_cast<uint64_t>(ld.state_index) * args.far_lru.slots_per_layer +
+                                static_cast<uint32_t>(lru_slot);
                             k_base = args.far_lru.k_cache + cslot * args.far_lru.k_blk_bytes +
                                      static_cast<uint64_t>(kv_head) * k_slot_bytes;
                             v_base = args.far_lru.v_cache + cslot * args.far_lru.v_blk_bytes +
@@ -952,12 +1013,14 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                         }
                     }
                 }
-            }
-            float* dst = attn_partials +
-                (static_cast<size_t>(partial_cta) * 8u + warp) * kRotG4PartialFloats;
-            if (lane == 0u) { dst[0] = m_run; dst[1] = l_run; }
+                float* dst = attn_partials +
+                    (static_cast<size_t>(q_sp * kFixedSplits + vs) * 8u + warp) * kRotG4PartialFloats;
+                if (lane == 0u) { dst[0] = m_run; dst[1] = l_run; }
+                if (l_run > 0.0f) {
 #pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) dst[2u + lane * 8u + j] = o_acc[j];
+                    for (uint32_t j = 0u; j < 8u; ++j) dst[2u + lane * 8u + j] = o_acc[j];
+                }
+            }
         }
     }
     grid_barrier(args.ctrl, next_epoch, tid);
@@ -974,9 +1037,9 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
             const uint32_t kv_head = reduce_qh >> 3u;
             const uint32_t warp_qh = reduce_qh & 7u;
             const uint32_t m = unpack_qsa_active_m(active_lo, 0ull, b);
-            const uint32_t first_cta = (b * 2u + kv_head) * splits;
+            const uint32_t first_part = (b * 2u + kv_head) * kFixedSplits;
             float gm = -1e30f, gl = 0.0f, go = 0.0f;
-            for (uint32_t part = first_cta; part < first_cta + splits; ++part) {
+            for (uint32_t part = first_part; part < first_part + kFixedSplits; ++part) {
                 const float* p = attn_partials +
                     (static_cast<size_t>(part) * 8u + warp_qh) * kRotG4PartialFloats;
                 const float ms = p[0], ls = p[1];
