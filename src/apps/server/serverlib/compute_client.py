@@ -97,6 +97,7 @@ class ComputeCapabilities:
     clef_max_questions: Optional[int] = None
     clef_max_options: Optional[int] = None
     clef_max_lex_tokens: Optional[int] = None
+    batch_frames: bool = False
 
     @classmethod
     def from_pong(cls, pong: dict) -> "ComputeCapabilities":
@@ -128,6 +129,7 @@ class ComputeCapabilities:
             clef_max_questions=clef_questions or None,
             clef_max_options=clef_options or None,
             clef_max_lex_tokens=clef_lex or None,
+            batch_frames=caps.get("batch_frames") is True,
         )
 
 
@@ -264,6 +266,40 @@ class AsyncComputeClient:
     def is_alive(self) -> bool:
         return self._reader_error is None and self._proc is not None and self._proc.returncode is None
 
+    @staticmethod
+    def _unpack_frame(decoded) -> list[dict]:
+        if isinstance(decoded, dict):
+            if decoded.get("event") == "batch":
+                items = decoded.get("events")
+                if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+                    raise ComputeProtocolError("invalid compute batch envelope")
+                return items
+            return [decoded]
+        if isinstance(decoded, list):
+            if any(not isinstance(item, dict) for item in decoded):
+                raise ComputeProtocolError("invalid compute batch array frame")
+            return decoded
+        raise ComputeProtocolError("compute stdout frame must be a JSON object or array")
+
+    def _dispatch_event(self, event: dict) -> None:
+        request_id = event.get("request_id")
+        if self._token_trace_path and request_id is not None:
+            if event.get("event") == "token":
+                self._token_trace.setdefault(int(request_id), []).append(time.monotonic_ns())
+            elif event.get("event") in ("done", "error"):
+                record = {"request_id": request_id,
+                          "timestamps_ns": self._token_trace.pop(int(request_id), []),
+                          "event": event.get("event")}
+                with open(self._token_trace_path, "a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(record) + "\n")
+
+        if request_id is None:
+            self._control.put_nowait(event)
+        else:
+            mailbox = self._mailboxes.get(int(request_id))
+            if mailbox is not None:
+                mailbox.put_nowait(event)
+
     async def _read_stdout(self) -> None:
         assert self._proc is not None
         assert self._proc.stdout is not None
@@ -279,36 +315,30 @@ class AsyncComputeClient:
                     return
 
                 try:
-                    event = json.loads(line)
+                    decoded = json.loads(line)
                 except json.JSONDecodeError as exc:
                     await self._broadcast_error(
                         ComputeProtocolError(f"invalid compute JSON: {exc}"))
                     return
 
-                request_id = event.get("request_id")
-                if self._token_trace_path and request_id is not None:
-                    if event.get("event") == "token":
-                        self._token_trace.setdefault(int(request_id), []).append(time.monotonic_ns())
-                    elif event.get("event") in ("done", "error"):
-                        record = {"request_id": request_id,
-                                  "timestamps_ns": self._token_trace.pop(int(request_id), []),
-                                  "event": event.get("event")}
-                        with open(self._token_trace_path, "a", encoding="utf-8") as handle:
-                            handle.write(json.dumps(record) + "\n")
+                events = self._unpack_frame(decoded)
+                for event in events:
+                    self._dispatch_event(event)
 
-                if request_id is None:
-                    self._control.put_nowait(event)
-                else:
-                    mailbox = self._mailboxes.get(int(request_id))
-                    if mailbox is not None:
-                        mailbox.put_nowait(event)
-
-                burst += 1
-                if burst >= _READER_BURST_YIELD:
+                if len(events) > 1:
                     burst = 0
                     await asyncio.sleep(0)
+                else:
+                    burst += 1
+                    if burst >= _READER_BURST_YIELD:
+                        burst = 0
+                        await asyncio.sleep(0)
         except asyncio.CancelledError:
             raise
+        except ComputeError as exc:
+            await self._broadcast_error(exc)
+            self._log.write(f"{self._log_prefix}stdout reader failed: {exc}\n")
+            self._log.flush()
         except Exception as exc:  # noqa: BLE001 - reader death must reach pending requests
             error = ComputeProtocolError(f"compute stdout reader failed: {exc}")
             await self._broadcast_error(error)
@@ -404,7 +434,7 @@ class AsyncComputeClient:
 
     async def ping(self, timeout: float = 300.0) -> dict:
         async with self._control_lock:
-            await self._send({"op": "ping"})
+            await self._send({"op": "ping", "batch_frames": True})
             while True:
                 try:
                     event = await asyncio.wait_for(self._control.get(), timeout=timeout)
@@ -704,6 +734,123 @@ class AsyncComputeClient:
                 if sent and not completed:
                     await self.cancel(request_id)
                     await self._drain_terminal(mailbox)
+            finally:
+                await self._end_request(request_id)
+
+    async def generate_stream_batched(
+        self,
+        input_ids: list[int],
+        max_new_tokens: int,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        min_p: float = 0.0,
+        top_k: int = 0,
+        seed: Optional[int] = None,
+        prefix_cache_checkpoint_position: int = 0,
+        reasoning_budget_tokens: int = 0,
+        reasoning_close_token: int = -1,
+        grammar=None,
+        ignore_eos: bool = False,
+        post_thinking: Optional[dict] = None,
+        reasoning_open_token: int = -1,
+        presence_penalty: float = 0.0,
+        reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
+        prefix_cache_save_hint: int = 0,
+    ) -> AsyncIterator[dict]:
+        """Yield coalesced ``{"token_ids": (N, ...)}`` bursts, then one ``{"done": event}``."""
+        if grammar is not None and ignore_eos:
+            raise ComputeInvalidArgument("ignore_eos is incompatible with structured output")
+        request_id, mailbox = await self._begin_request()
+
+        sent = False
+        completed = False
+        grammar_waiting_for_reasoning = grammar is not None and grammar.after_reasoning
+        last_draft_round = -1
+        pending = None
+
+        try:
+            await self._send_generate(
+                request_id, input_ids, max_new_tokens, temperature,
+                top_p, min_p, top_k, seed, prefix_cache_checkpoint_position,
+                reasoning_budget_tokens, reasoning_close_token, grammar,
+                ignore_eos=ignore_eos, post_thinking=post_thinking,
+                reasoning_open_token=reasoning_open_token,
+                presence_penalty=presence_penalty,
+                reasoning_soft_close_tokens=reasoning_soft_close_tokens,
+                prefix_cache_save_hint=prefix_cache_save_hint)
+
+            sent = True
+
+            while True:
+                if pending is not None:
+                    event = pending
+                    pending = None
+                else:
+                    event = await mailbox.get()
+
+                if isinstance(event, Exception):
+                    raise event
+
+                kind = event.get("event")
+
+                if kind == "token":
+                    token = int(event["token_id"])
+                    if grammar is None:
+                        batch = [token]
+                        while not mailbox.empty():
+                            nxt = mailbox.get_nowait()
+                            if isinstance(nxt, dict) and nxt.get("event") == "token":
+                                batch.append(int(nxt["token_id"]))
+                            else:
+                                pending = nxt
+                                break
+                        yield {"token_ids": tuple(batch)}
+                    else:
+                        if grammar_waiting_for_reasoning:
+                            if token == reasoning_close_token:
+                                grammar_waiting_for_reasoning = False
+                                if event.get("need_mask", True):
+                                    await self._send({"op": "mask", "request_id": request_id,
+                                                      "bitmask": grammar.next_mask()})
+                        elif grammar.accept(token):
+                            if event.get("need_mask", True):
+                                await self._send({"op": "mask", "request_id": request_id,
+                                                  "bitmask": grammar.next_mask()})
+                        yield {"token_ids": (token,)}
+
+                elif kind == "draft":
+                    round_id = event.get("round_id")
+                    tokens = event.get("draft_tokens")
+                    if (grammar is None or grammar_waiting_for_reasoning or
+                        isinstance(round_id, bool) or not isinstance(round_id, int) or round_id < 0 or
+                        not isinstance(tokens, list) or
+                        any(isinstance(token, bool) or not isinstance(token, int) for token in tokens)):
+                        raise ComputeProtocolError("invalid draft event")
+                    if round_id <= last_draft_round:
+                        continue
+                    last_draft_round = round_id
+                    valid_prefix, rows = grammar.draft_masks(tokens)
+                    await self._send({"op": "draft_masks", "request_id": request_id,
+                                      "round_id": round_id, "valid_prefix": valid_prefix,
+                                      "bitmasks": rows})
+
+                elif kind == "error":
+                    completed = True
+                    raise self._error_from_event(event)
+
+                elif kind == "done":
+                    completed = True
+                    yield {"done": event}
+                    return
+
+        finally:
+            try:
+                if sent and not completed:
+                    if isinstance(pending, dict) and pending.get("event") in ("done", "error"):
+                        pass
+                    else:
+                        await self.cancel(request_id)
+                        await self._drain_terminal(mailbox)
             finally:
                 await self._end_request(request_id)
 

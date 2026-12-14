@@ -1236,3 +1236,5 @@ add_executable(test_hy4_prefix_cache EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/tests/
 target_link_libraries(test_hy4_prefix_cache PRIVATE shelf_hy4_model)
 shelf_set_rocm_rpath(test_hy4_prefix_cache)
 set_property(TARGET test_hy4_prefix_cache APPEND PROPERTY BUILD_RPATH "${SHELF_LIBCXX_LLVM_ROOT}/lib")
+
+shelf_add_test(NAME test_head_screen_bit2_draft_gpu SOURCE unit/test_head_screen_bit2_draft_gpu.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_kernels_fused shelf_quant_reference shelf_core)

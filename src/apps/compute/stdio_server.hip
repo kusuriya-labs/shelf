@@ -54,54 +54,80 @@ void emit_error_with_code(const nlohmann::json& request_id, const std::string& c
     emit_json(event);
 }
 
-void emit_token(int64_t request_id, int32_t token_id, bool need_mask = true) {
-    nlohmann::json event = {
-        {"event", "token"}, {"request_id", request_id}, {"token_id", token_id}};
-    if (!need_mask) event["need_mask"] = false;
-    emit_json(event);
-}
-
-void emit_events(const std::vector<ServeEvent>& events) {
-    for (const auto& event : events) {
-        switch (event.kind) {
-            case ServeEvent::Kind::Token:
-                emit_token(event.request_id, event.token_id, event.need_mask);
-                break;
-            case ServeEvent::Kind::Error:
-                emit_error_with_code(nlohmann::json(event.request_id), event.code,
-                                     event.message);
-                break;
-            case ServeEvent::Kind::Draft:
-                emit_json({{"event", "draft"},
-                           {"request_id", event.request_id},
-                           {"round_id", event.round_id},
-                           {"draft_tokens", event.draft_tokens}});
-                break;
-            case ServeEvent::Kind::Done: {
-                nlohmann::json done;
-                done["event"] = "done";
-                done["request_id"] = event.request_id;
-                done["generated_ids"] = event.generated_ids;
-                done["finish_reason"] = event.finish_reason;
-                done["prompt_tokens"] = event.prompt_tokens;
-                done["restored_tokens"] = event.restored_tokens;
-                done["prefill_tokens"] = event.prefill_tokens;
-                done["cache_checkpoint_tokens"] = event.cache_checkpoint_tokens;
-                const auto& stats = event.dflash_stats;
-                if (stats.final_k != 0) {
-                    done["speculative_stats"] = {
-                        {"final_k", stats.final_k}, {"k_switches", stats.k_switches},
-                        {"adaptive_samples", stats.adaptive_samples}, {"draft_rounds", stats.draft_rounds},
-                        {"proposed_drafts", stats.proposed_drafts}, {"accepted_drafts", stats.accepted_drafts},
-                        {"verify_rows", stats.verify_rows}};
-                    if (stats.adaptive_samples != 0) done["speculative_stats"]["acc_ema"] = stats.acc_ema;
-                }
-                if (!event.error_message.empty()) done["error_message"] = event.error_message;
-                emit_json(done);
-                break;
+void append_serve_event_json(std::string& out, const ServeEvent& event) {
+    switch (event.kind) {
+        case ServeEvent::Kind::Token:
+            out.append("{\"event\":\"token\",\"request_id\":");
+            out.append(std::to_string(event.request_id));
+            out.append(",\"token_id\":");
+            out.append(std::to_string(event.token_id));
+            if (!event.need_mask) out.append(",\"need_mask\":false");
+            out.push_back('}');
+            return;
+        case ServeEvent::Kind::Error: {
+            nlohmann::json err;
+            err["event"] = "error";
+            err["request_id"] = event.request_id;
+            if (!event.code.empty()) err["code"] = event.code;
+            err["message"] = event.message;
+            out.append(err.dump());
+            return;
+        }
+        case ServeEvent::Kind::Draft: {
+            nlohmann::json draft = {
+                {"event", "draft"},
+                {"request_id", event.request_id},
+                {"round_id", event.round_id},
+                {"draft_tokens", event.draft_tokens},
+            };
+            out.append(draft.dump());
+            return;
+        }
+        case ServeEvent::Kind::Done: {
+            nlohmann::json done;
+            done["event"] = "done";
+            done["request_id"] = event.request_id;
+            done["generated_ids"] = event.generated_ids;
+            done["finish_reason"] = event.finish_reason;
+            done["prompt_tokens"] = event.prompt_tokens;
+            done["restored_tokens"] = event.restored_tokens;
+            done["prefill_tokens"] = event.prefill_tokens;
+            done["cache_checkpoint_tokens"] = event.cache_checkpoint_tokens;
+            const auto& stats = event.dflash_stats;
+            if (stats.final_k != 0) {
+                done["speculative_stats"] = {
+                    {"final_k", stats.final_k}, {"k_switches", stats.k_switches},
+                    {"adaptive_samples", stats.adaptive_samples}, {"draft_rounds", stats.draft_rounds},
+                    {"proposed_drafts", stats.proposed_drafts}, {"accepted_drafts", stats.accepted_drafts},
+                    {"verify_rows", stats.verify_rows}};
+                if (stats.adaptive_samples != 0) done["speculative_stats"]["acc_ema"] = stats.acc_ema;
             }
+            if (!event.error_message.empty()) done["error_message"] = event.error_message;
+            out.append(done.dump());
+            return;
         }
     }
+}
+
+void emit_events(const std::vector<ServeEvent>& events, bool batch_frames) {
+    if (events.empty()) return;
+    std::string out;
+    out.reserve(events.size() * 72u + 8u);
+    if (batch_frames && events.size() > 1u) {
+        out.push_back('[');
+        for (std::size_t i = 0u; i < events.size(); ++i) {
+            if (i != 0u) out.push_back(',');
+            append_serve_event_json(out, events[i]);
+        }
+        out.append("]\n");
+    } else {
+        for (const auto& event : events) {
+            append_serve_event_json(out, event);
+            out.push_back('\n');
+        }
+    }
+    std::fwrite(out.data(), 1, out.size(), stdout);
+    std::fflush(stdout);
 }
 
 bool decode_mask(const std::string& encoded, std::vector<uint8_t>& bytes) {
@@ -182,7 +208,7 @@ bool mtp_prefill_should_stop(void* opaque) {
 
 bool parse_generate(shelf::engine::ServeController& serve,
                     shelf::engine::ComputeSession& runtime, JsonlInput& input,
-                    const nlohmann::json& request) {
+                    const nlohmann::json& request, bool batch_frames) {
     int64_t external_request_id = 0;
     if (!parse_stdio_request_id(request, external_request_id)) {
         emit_error(nullptr, "missing or invalid request_id");
@@ -257,7 +283,7 @@ bool parse_generate(shelf::engine::ServeController& serve,
         emit_error_with_code(request_id, admitted.value().code, admitted.value().message);
         return false;
     }
-    emit_events(events);
+    emit_events(events, batch_frames);
     return true;
 }
 
@@ -288,6 +314,12 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
     fprintf(stderr, "SHELF_SERVE_READY\n");
     fflush(stderr);
     JsonlInput input{STDIN_FILENO};
+    bool batch_frames = [] {
+        const char* value = std::getenv("SHELF_STDIO_BATCH_FRAME");
+        if (value == nullptr || value[0] == '\0') return false;
+        return std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0 &&
+               std::strcmp(value, "no") != 0;
+    }();
     bool exit_requested = false;
     while (!exit_requested) {
         const bool mtp_idle = !serve->mtp_enabled() || !serve->has_mtp_active();
@@ -314,6 +346,9 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
             }
             const std::string& op = *operation;
             if (op == "ping") {
+                if (request.contains("batch_frames") && request["batch_frames"].is_boolean()) {
+                    batch_frames = request["batch_frames"].get<bool>();
+                }
                 nlohmann::json capabilities = {
                     {"prefix_cache", runtime.prefix_cache_active()},
                     {"prefix_cache_checkpoints", runtime.prefix_cache_checkpoints()},
@@ -323,6 +358,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     {"prefix_cache_host_bytes", runtime.prefix_cache_host_bytes()},
                     {"max_seq_len", runtime.config().max_seq_len},
                     {"systemone", runtime.systemone_active()},
+                    {"batch_frames", true},
                 };
                 if (runtime.systemone_active()) {
                     capabilities["clef_max_prompt_tokens"] = runtime.clef_max_prompt_tokens();
@@ -392,7 +428,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
             if (op == "shutdown") {
                 std::vector<ServeEvent> events;
                 serve->request_shutdown(events);
-                emit_events(events);
+                emit_events(events, batch_frames);
                 emit_json(nlohmann::json{{"event", "shutdown"}});
                 exit_requested = true;
                 break;
@@ -406,7 +442,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                 const nlohmann::json request_id = id;
                 std::vector<ServeEvent> events;
                 if (serve->cancel(id, events)) {
-                    emit_events(events);
+                    emit_events(events, batch_frames);
                     continue;
                 }
                 if (serve->is_recent_terminal(id)) continue;
@@ -427,7 +463,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                                          "invalid draft round id");
                     std::vector<ServeEvent> events;
                     serve->abandon_inflight(id, events);
-                    emit_events(events);
+                    emit_events(events, batch_frames);
                     continue;
                 }
                 bool pending = false;
@@ -463,7 +499,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                                          "invalid draft masks");
                     std::vector<ServeEvent> events;
                     serve->abandon_inflight(id, events);
-                    emit_events(events);
+                    emit_events(events, batch_frames);
                     continue;
                 }
                 const shelf::Status applied = serve->apply_draft_masks(
@@ -473,7 +509,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                                          "invalid draft masks");
                     std::vector<ServeEvent> events;
                     serve->abandon_inflight(id, events);
-                    emit_events(events);
+                    emit_events(events, batch_frames);
                 }
                 continue;
             }
@@ -489,7 +525,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                                          "unexpected or invalid bitmask");
                     std::vector<ServeEvent> events;
                     serve->abandon_inflight(id, events);
-                    emit_events(events);
+                    emit_events(events, batch_frames);
                     continue;
                 }
                 const std::size_t expected =
@@ -501,7 +537,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                                          "unexpected or invalid bitmask");
                     std::vector<ServeEvent> events;
                     serve->abandon_inflight(id, events);
-                    emit_events(events);
+                    emit_events(events, batch_frames);
                     continue;
                 }
                 const shelf::Status applied = serve->apply_token_mask(id, words);
@@ -510,12 +546,12 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                                          "unexpected or invalid bitmask");
                     std::vector<ServeEvent> events;
                     serve->abandon_inflight(id, events);
-                    emit_events(events);
+                    emit_events(events, batch_frames);
                 }
                 continue;
             }
             if (op == "generate") {
-                (void)parse_generate(*serve, runtime, input, request);
+                (void)parse_generate(*serve, runtime, input, request, batch_frames);
                 continue;
             }
             if (op == "clef_decide") {
@@ -581,7 +617,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
         if ((serve->mtp_enabled() && serve->has_mtp_active()) || serve->has_inflight()) {
             std::vector<ServeEvent> events;
             serve->step(events);
-            emit_events(events);
+            emit_events(events, batch_frames);
         } else if (input.eof) {
             break;
         }
@@ -591,7 +627,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
     if (serve->busy()) {
         std::vector<ServeEvent> events;
         serve->cancel_all_inflight(events);
-        emit_events(events);
+        emit_events(events, batch_frames);
     }
     serve->write_final_stats();
     serve.reset();

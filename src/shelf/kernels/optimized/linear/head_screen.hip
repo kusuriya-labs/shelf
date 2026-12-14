@@ -13,6 +13,10 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#if !defined(SHELF_GPU_MCU_HSACO)
+#include <mutex>
+#include <vector>
+#endif
 
 namespace shelf::kernel {
 namespace {
@@ -232,6 +236,131 @@ __global__ void __launch_bounds__(128) build_head_screen_kernel(
         make_uint4(hi_word[0], hi_word[1], hi_word[2], hi_word[3]);
 }
 
+__global__ void __launch_bounds__(128) build_head_screen_bit2_kernel(
+    const uint32_t* __restrict__ trellis,
+    const uint16_t* __restrict__ svh,
+    uint4* __restrict__ codes,
+    uint16_t* __restrict__ scales,
+    uint32_t vocab,
+    uint32_t hidden) {
+    __shared__ int16_t w_rot[128][128];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t b = blockIdx.x;
+    const uint32_t g = blockIdx.y;
+    const uint32_t k_tiles = hidden >> 4u;
+
+    const uint32_t base_bit = (lane * 48u + 6u + 1536u - 16u) % 1536u;
+    const uint32_t off = base_bit & 31u;
+    const uint32_t i0 = base_bit >> 5u;
+    const uint32_t i1 = (i0 + 1u) % 48u;
+    const uint32_t i2 = (i0 + 2u) % 48u;
+    const uint32_t col_in_tile = lane & 15u;
+    const uint32_t k_half = (lane >> 4u) << 3u;
+
+    for (uint32_t ks = 0u; ks < 8u; ++ks) {
+        const uint32_t kt = g * 8u + ks;
+#pragma unroll
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            const uint32_t nt_local = wave + p * 4u;
+            const uint32_t nt = b * 8u + nt_local;
+            const uint32_t* tile = trellis + (static_cast<size_t>(nt) * k_tiles + kt) * 48u;
+            const uint32_t w0 = tile[i0];
+            const uint32_t w1 = tile[i1];
+            const uint32_t w2 = tile[i2];
+            const uint32_t n_local = nt_local * 16u + col_in_tile;
+            const uint32_t k_base = ks * 16u + k_half;
+#pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                const uint32_t pos = off + i * 6u;
+                const uint32_t e = pos + 16u;
+                const uint32_t wl = (e - 1u) >> 5u;
+                const uint32_t r = 32u - (e - 32u * wl);
+                const uint32_t lo = wl == 0u ? w0 : (wl == 1u ? w1 : w2);
+                const uint32_t hi = wl == 0u ? 0u : (wl == 1u ? w0 : w1);
+                const uint32_t state = __builtin_amdgcn_alignbit(hi, lo, r) & 0xFFFFu;
+                const int q = static_cast<int>(decode_exl3_q_u8(state)) - 128;
+                w_rot[k_base + i][n_local] = static_cast<int16_t>(q);
+            }
+        }
+    }
+    lds_sync();
+
+    for (uint32_t kl = wave; kl < 128u; kl += 4u) {
+        const uint32_t n4 = lane * 4u;
+        float v0 = static_cast<float>(w_rot[kl][n4 + 0u]);
+        float v1 = static_cast<float>(w_rot[kl][n4 + 1u]);
+        float v2 = static_cast<float>(w_rot[kl][n4 + 2u]);
+        float v3 = static_cast<float>(w_rot[kl][n4 + 3u]);
+        exl3_detail::fwht128(v0, v1, v2, v3, lane);
+        w_rot[kl][n4 + 0u] = static_cast<int16_t>(static_cast<int>(v0));
+        w_rot[kl][n4 + 1u] = static_cast<int16_t>(static_cast<int>(v1));
+        w_rot[kl][n4 + 2u] = static_cast<int16_t>(static_cast<int>(v2));
+        w_rot[kl][n4 + 3u] = static_cast<int16_t>(static_cast<int>(v3));
+    }
+    lds_sync();
+
+    const uint32_t j = b * 128u + tid;
+    const float col_factor = f16_bits_to_f32(svh[j]) *
+        (kInvSqrt128 * ::shelf::quantization::exl3::kExl3Int8GridStep);
+    if (col_factor == 0.0f || !isfinite(col_factor)) {
+        scales[static_cast<size_t>(g) * vocab + j] = 0u;
+        const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+        codes[static_cast<size_t>(2u * g + 0u) * vocab + j] = zero;
+        codes[static_cast<size_t>(2u * g + 1u) * vocab + j] = zero;
+        return;
+    }
+
+    const float sign = col_factor < 0.0f ? -1.0f : 1.0f;
+    const float mag = fabsf(col_factor);
+    float ss = 0.0f;
+    for (uint32_t i = 0u; i < 128u; ++i) {
+        const float v = static_cast<float>(w_rot[i][tid]);
+        ss += v * v;
+    }
+
+    constexpr float kInitScale = 0.9957f;
+    constexpr float kHalfLevel = 1.5f;
+    constexpr float kMaxLevel = 3.0f;
+
+    float s = kInitScale * sqrtf(ss * (1.0f / 128.0f));
+    for (int it = 0; it < 4 && s > 0.0f; ++it) {
+        const float inv = 1.0f / s;
+        float num = 0.0f;
+        float den = 0.0f;
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            const float v = sign * static_cast<float>(w_rot[i][tid]);
+            const float l = fminf(fmaxf(rintf(v * inv + kHalfLevel), 0.0f), kMaxLevel) - kHalfLevel;
+            num += v * l;
+            den += l * l;
+        }
+        if (!(num > 0.0f) || !(den > 0.0f)) break;
+        s = num / den;
+    }
+
+    const __half sh = __float2half_rn(fminf(s * mag, 65504.0f));
+    const float sq = __half2float(sh);
+    scales[static_cast<size_t>(g) * vocab + j] = __half_as_ushort(sh);
+    const float inv = sq > 0.0f ? (mag / sq) : 0.0f;
+
+#pragma unroll
+    for (uint32_t h = 0u; h < 2u; ++h) {
+        uint32_t word[4] = {0u, 0u, 0u, 0u};
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            const float v = sign * static_cast<float>(w_rot[h * 64u + i][tid]);
+            const uint32_t c = static_cast<uint32_t>(fminf(fmaxf(rintf(v * inv + 1.5f), 0.0f), 3.0f));
+            const uint32_t q = i >> 4u;
+            const uint32_t r = i & 15u;
+            const uint32_t p = r >> 1u;
+            const uint32_t odd = r & 1u;
+            word[q] |= (c & 3u) << (2u * p + 16u * odd);
+        }
+        codes[static_cast<size_t>(2u * g + h) * vocab + j] =
+            make_uint4(word[0], word[1], word[2], word[3]);
+    }
+}
+
 __global__ void __launch_bounds__(128) head_screen_prep_kernel(
     const int8_t* __restrict__ activations,
     const float* __restrict__ act_scales,
@@ -285,6 +414,62 @@ __global__ void __launch_bounds__(32) head_screen_prep_wmma_kernel(
     for (int o = 16; o > 0; o >>= 1) s += __shfl_xor(s, o, 32);
     if (lane == 0u) {
         gbias[static_cast<size_t>(r) * groups + g] = 3.5f * static_cast<float>(s);
+    }
+}
+
+__global__ void __launch_bounds__(128) head_screen_prep_bit2_kernel(
+    const int8_t* __restrict__ activations,
+    const float* __restrict__ act_scales,
+    _Float16* __restrict__ xh,
+    float* __restrict__ gscale,
+    float* __restrict__ gbias,
+    uint32_t hidden,
+    uint32_t code_stride,
+    uint32_t scale_stride) {
+    __shared__ float wsum[4];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t r = blockIdx.x;
+    const uint32_t g = blockIdx.y;
+    const uint32_t groups = hidden >> 7u;
+    const uint32_t col = g * 128u + tid;
+
+    const float v = static_cast<float>(activations[static_cast<size_t>(r) * code_stride + col]) * (1.0f / 128.0f);
+    xh[static_cast<size_t>(r) * hidden + col] = static_cast<_Float16>(v);
+
+    float s = v;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor(s, o, 32);
+    if (lane == 0u) wsum[wave] = s;
+    lds_sync();
+    if (tid == 0u) {
+        const float sum = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        gscale[static_cast<size_t>(r) * groups + g] =
+            128.0f * act_scales[static_cast<size_t>(r) * scale_stride + g];
+        gbias[static_cast<size_t>(r) * groups + g] = 1025.5f * sum;
+    }
+}
+
+__global__ void __launch_bounds__(32) head_screen_prep_wmma_bit2_kernel(
+    const int8_t* __restrict__ activations,
+    float* __restrict__ gbias,
+    uint32_t hidden,
+    uint32_t code_stride) {
+    const uint32_t lane = threadIdx.x;
+    const uint32_t r = blockIdx.x;
+    const uint32_t g = blockIdx.y;
+    const uint32_t groups = hidden >> 7u;
+    uint32_t word;
+    __builtin_memcpy(&word, activations + static_cast<size_t>(r) * code_stride + g * 128u + lane * 4u, sizeof(word));
+    int32_t s = static_cast<int32_t>(static_cast<int8_t>(word & 0xffu)) +
+                static_cast<int32_t>(static_cast<int8_t>((word >> 8u) & 0xffu)) +
+                static_cast<int32_t>(static_cast<int8_t>((word >> 16u) & 0xffu)) +
+                static_cast<int32_t>(static_cast<int8_t>((word >> 24u) & 0xffu));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor(s, o, 32);
+    if (lane == 0u) {
+        gbias[static_cast<size_t>(r) * groups + g] = 1.5f * static_cast<float>(s);
     }
 }
 
@@ -469,6 +654,332 @@ __global__ void __launch_bounds__(128) head_screen_fwd_kernel(
     head_screen_fwd_body<MR, PF>(
         codes, scales, xh, gscale, gbias, logits, bmax,
         rows, vocab, hidden, logits_stride, mask_output);
+}
+
+template <int MR>
+__device__ __forceinline__ void screen_accum_group_bit2(
+    const uint4 (&cur)[2],
+    const _Float16* __restrict__ xh,
+    const float* __restrict__ gscale,
+    const float* __restrict__ gbias,
+    float sw,
+    uint32_t g,
+    uint32_t groups,
+    uint32_t rows,
+    uint32_t hidden,
+    float (&out)[MR]) {
+    float acc[MR];
+#pragma unroll
+    for (int r = 0; r < MR; ++r) acc[r] = 0.0f;
+    for (int h = 0; h < 2; ++h) {
+        const uint4 ch = h == 0 ? cur[0] : cur[1];
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t k0 = g * 128u + static_cast<uint32_t>(h * 64 + q * 16);
+            const uint32_t wq = u4_lane(ch, q);
+            uint32_t hb[8];
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                hb[p] = ((wq >> (2u * static_cast<uint32_t>(p))) & 0x00030003u) | 0x64006400u;
+            }
+#pragma unroll
+            for (int r = 0; r < MR; ++r) {
+                if (static_cast<uint32_t>(r) < rows) {
+#if SHELF_HEAD_SCREEN_GFX12
+                    const cu32p xr = (cu32p)(xh + static_cast<size_t>(r) * hidden + k0);
+#else
+                    const uint32_t* xr = reinterpret_cast<const uint32_t*>(xh + static_cast<size_t>(r) * hidden + k0);
+#endif
+#pragma unroll
+                    for (int p = 0; p < 8; ++p) {
+                        acc[r] = fdot2_pair(hb[p], xr[p], acc[r]);
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < MR; ++r) {
+        if (static_cast<uint32_t>(r) < rows) {
+            const size_t idx = static_cast<size_t>(r) * groups + g;
+#if SHELF_HEAD_SCREEN_GFX12
+            const float gs = (MR < 8) ? ((cf32p)gscale)[idx] : gscale[idx];
+            const float gb = (MR < 8) ? ((cf32p)gbias)[idx] : gbias[idx];
+#else
+            const float gs = gscale[idx];
+            const float gb = gbias[idx];
+#endif
+            out[r] += (sw * gs) * (acc[r] - gb);
+        }
+    }
+}
+
+template <int MR, int PF>
+__global__ void __launch_bounds__(128) head_screen_fwd_bit2_kernel(
+    const uint4* __restrict__ codes,
+    const uint16_t* __restrict__ scales,
+    const _Float16* __restrict__ xh,
+    const float* __restrict__ gscale,
+    const float* __restrict__ gbias,
+    float* __restrict__ logits,
+    float* __restrict__ bmax,
+    uint32_t rows,
+    uint32_t vocab,
+    uint32_t hidden,
+    uint32_t logits_stride,
+    bool mask_output) {
+    __shared__ float wmax[MR][4];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t groups = hidden >> 7u;
+    const uint32_t nb = vocab >> 7u;
+    const uint32_t j = blockIdx.x * 128u + tid;
+
+    float out[MR];
+#pragma unroll
+    for (int r = 0; r < MR; ++r) out[r] = 0.0f;
+
+    const uint4* col = codes + j;
+    uint4 ring[PF][2];
+#pragma unroll
+    for (int p = 0; p < PF; ++p) {
+        const uint32_t g = static_cast<uint32_t>(p) < groups ? static_cast<uint32_t>(p) : (groups - 1u);
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            ring[p][s] = nt_load_u4(col + static_cast<size_t>(2u * g + static_cast<uint32_t>(s)) * vocab);
+        }
+    }
+
+    for (uint32_t g0 = 0u; g0 < groups; g0 += static_cast<uint32_t>(PF)) {
+#pragma unroll
+        for (int pp = 0; pp < PF; ++pp) {
+            const uint32_t g = g0 + static_cast<uint32_t>(pp);
+            uint4 cur[2];
+#pragma unroll
+            for (int s = 0; s < 2; ++s) cur[s] = ring[pp][s];
+            const uint32_t gn = (g + static_cast<uint32_t>(PF) < groups) ? (g + static_cast<uint32_t>(PF)) : (groups - 1u);
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                ring[pp][s] = nt_load_u4(col + static_cast<size_t>(2u * gn + static_cast<uint32_t>(s)) * vocab);
+            }
+            const float sw = f16_bits_to_f32(scales[static_cast<size_t>(g) * vocab + j]);
+            screen_accum_group_bit2<MR>(cur, xh, gscale, gbias, sw, g, groups, rows, hidden, out);
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < MR; ++r) {
+        if (static_cast<uint32_t>(r) < rows) {
+            const float v = out[r];
+            if (logits != nullptr) {
+                logits[static_cast<size_t>(r) * logits_stride + j] = mask_output ? -INFINITY : v;
+            }
+            float m = (v == v) ? v : -INFINITY;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
+            if (lane == 0u) wmax[r][wave] = m;
+        }
+    }
+    lds_sync();
+    if (bmax != nullptr && tid < rows) {
+        const float m = fmaxf(fmaxf(wmax[tid][0], wmax[tid][1]), fmaxf(wmax[tid][2], wmax[tid][3]));
+        bmax[static_cast<size_t>(tid) * nb + blockIdx.x] = m;
+    }
+}
+
+template <int MT>
+__global__ void __launch_bounds__(256) head_screen_fwd_bit2_wmma_kernel(
+    const uint4* __restrict__ codes,
+    const uint16_t* __restrict__ scales,
+    const int8_t* __restrict__ activations,
+    const float* __restrict__ act_scales,
+    const float* __restrict__ gbias,
+    float* __restrict__ logits,
+    float* __restrict__ bmax,
+    uint32_t rows,
+    uint32_t vocab,
+    uint32_t hidden,
+    uint32_t code_stride,
+    uint32_t scale_stride,
+    uint32_t logits_stride,
+    bool mask_output) {
+    constexpr uint32_t kRowsTile = static_cast<uint32_t>(MT) * 16u;
+    constexpr uint32_t kSmStride = 136u;
+    __shared__ __align__(16) int8_t smem_a[kRowsTile * kSmStride];
+    __shared__ float smem_gs[kRowsTile];
+    __shared__ float smem_gb[kRowsTile];
+    __shared__ float wmax[kRowsTile][8];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t col = lane & 15u;
+    const uint32_t half = lane >> 4u;
+    const uint32_t groups = hidden >> 7u;
+    const uint32_t nb = vocab >> 7u;
+    const uint32_t j = blockIdx.x * 128u + wave * 16u + col;
+
+    float out[MT][8];
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) out[mt][i] = 0.0f;
+    }
+
+    const uint4* col_base = codes + j;
+    uint4 cw = nt_load_u4(col_base + static_cast<size_t>(half) * vocab);
+
+    for (uint32_t g = 0u; g < groups; ++g) {
+        constexpr uint32_t kChunks = kRowsTile * 16u;
+#pragma unroll
+        for (uint32_t idx = tid; idx < kChunks; idx += 256u) {
+            const uint32_t r = idx >> 4u;
+            const uint32_t c8 = idx & 15u;
+            uint64_t val = 0u;
+            if (r < rows) {
+                __builtin_memcpy(&val, activations + static_cast<size_t>(r) * code_stride + g * 128u + c8 * 8u, sizeof(val));
+            }
+            *reinterpret_cast<uint64_t*>(smem_a + r * kSmStride + c8 * 8u) = val;
+        }
+        if (tid < kRowsTile) {
+            smem_gs[tid] = (tid < rows) ? act_scales[static_cast<size_t>(tid) * scale_stride + g] : 0.0f;
+            smem_gb[tid] = (tid < rows) ? gbias[static_cast<size_t>(tid) * groups + g] : 0.0f;
+        }
+        lds_sync();
+
+        uint4 nxt_cw = cw;
+        if (g + 1u < groups) {
+            const uint32_t gn = g + 1u;
+            nxt_cw = nt_load_u4(col_base + static_cast<size_t>(2u * gn + half) * vocab);
+        }
+        const float sw = f16_bits_to_f32(scales[static_cast<size_t>(g) * vocab + j]);
+
+#if SHELF_HEAD_SCREEN_GFX12
+        int32x8_t acc[MT];
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) acc[mt] = int32x8_t{};
+
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t wq = u4_lane(cw, q);
+            const uint32_t p0 = wq & 0x00030003u;
+            const uint32_t p1 = (wq >> 2u) & 0x00030003u;
+            const uint32_t p2 = (wq >> 4u) & 0x00030003u;
+            const uint32_t p3 = (wq >> 6u) & 0x00030003u;
+            const uint32_t p4 = (wq >> 8u) & 0x00030003u;
+            const uint32_t p5 = (wq >> 10u) & 0x00030003u;
+            const uint32_t p6 = (wq >> 12u) & 0x00030003u;
+            const uint32_t p7 = (wq >> 14u) & 0x00030003u;
+
+            const uint32_t lo0 = __builtin_amdgcn_perm(p1, p0, 0x06040200u);
+            const uint32_t lo1 = __builtin_amdgcn_perm(p3, p2, 0x06040200u);
+            const uint32_t hi0 = __builtin_amdgcn_perm(p5, p4, 0x06040200u);
+            const uint32_t hi1 = __builtin_amdgcn_perm(p7, p6, 0x06040200u);
+
+            const uint32_t send0 = (half == 0u) ? hi0 : lo0;
+            const uint32_t send1 = (half == 0u) ? hi1 : lo1;
+            const uint32_t recv0 = __shfl_xor(send0, 16, 32);
+            const uint32_t recv1 = __shfl_xor(send1, 16, 32);
+
+            const int32x2_t bA{
+                static_cast<int32_t>((half == 0u) ? lo0 : recv0),
+                static_cast<int32_t>((half == 0u) ? lo1 : recv1)};
+            const int32x2_t bB{
+                static_cast<int32_t>((half == 0u) ? recv0 : hi0),
+                static_cast<int32_t>((half == 0u) ? recv1 : hi1)};
+
+            const uint32_t kA = static_cast<uint32_t>(q) * 16u + half * 8u;
+            const uint32_t kB = 64u + kA;
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                const uint32_t row_off = (static_cast<uint32_t>(mt) * 16u + col) * kSmStride;
+                const int32x2_t aA = *reinterpret_cast<const int32x2_t*>(smem_a + row_off + kA);
+                acc[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, aA, true, bA, acc[mt], false);
+            }
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                const uint32_t row_off = (static_cast<uint32_t>(mt) * 16u + col) * kSmStride;
+                const int32x2_t aB = *reinterpret_cast<const int32x2_t*>(smem_a + row_off + kB);
+                acc[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, aB, true, bB, acc[mt], false);
+            }
+        }
+
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t r = static_cast<uint32_t>(mt) * 16u + half * 8u + static_cast<uint32_t>(i);
+                if (r < rows) {
+                    out[mt][i] += (sw * smem_gs[r]) * (static_cast<float>(acc[mt][i]) - smem_gb[r]);
+                }
+            }
+        }
+#else
+        int32_t acc[MT][8]{};
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t wq = u4_lane(cw, q);
+            uint32_t c_val[16];
+            for (int p = 0; p < 8; ++p) {
+                const uint32_t pair = (wq >> (2u * static_cast<uint32_t>(p))) & 0x00030003u;
+                c_val[2 * p] = pair & 3u;
+                c_val[2 * p + 1] = (pair >> 16u) & 3u;
+            }
+            const uint32_t k_off = half * 64u + static_cast<uint32_t>(q) * 16u;
+            for (int mt = 0; mt < MT; ++mt) {
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t r0 = static_cast<uint32_t>(mt) * 16u + static_cast<uint32_t>(i);
+                    const uint32_t r1 = r0 + 8u;
+                    int32_t d0 = 0;
+                    int32_t d1 = 0;
+                    for (int t = 0; t < 16; ++t) {
+                        const int32_t w = static_cast<int32_t>(c_val[t]);
+                        if (r0 < rows) d0 += static_cast<int32_t>(smem_a[r0 * kSmStride + k_off + static_cast<uint32_t>(t)]) * w;
+                        if (r1 < rows) d1 += static_cast<int32_t>(smem_a[r1 * kSmStride + k_off + static_cast<uint32_t>(t)]) * w;
+                    }
+                    const int32_t d0_other = __shfl_xor(d0, 16, 32);
+                    const int32_t d1_other = __shfl_xor(d1, 16, 32);
+                    acc[mt][i] += (half == 0u) ? (d0 + d0_other) : (d1 + d1_other);
+                }
+            }
+        }
+        for (int mt = 0; mt < MT; ++mt) {
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t r = static_cast<uint32_t>(mt) * 16u + half * 8u + static_cast<uint32_t>(i);
+                if (r < rows) {
+                    out[mt][i] += (sw * smem_gs[r]) * (static_cast<float>(acc[mt][i]) - smem_gb[r]);
+                }
+            }
+        }
+#endif
+        cw = nxt_cw;
+        if (g + 1u < groups) lds_sync();
+    }
+
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t r = static_cast<uint32_t>(mt) * 16u + half * 8u + static_cast<uint32_t>(i);
+            const float v = out[mt][i];
+            if (r < rows) {
+                logits[static_cast<size_t>(r) * logits_stride + j] = mask_output ? -INFINITY : v;
+            }
+            if (bmax != nullptr) {
+                float m = (r < rows && v == v) ? v : -INFINITY;
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
+                if (col == 0u && r < rows) wmax[r][wave] = m;
+            }
+        }
+    }
+    if (bmax != nullptr) {
+        lds_sync();
+        if (tid < rows) {
+            const float m0 = fmaxf(fmaxf(wmax[tid][0], wmax[tid][1]), fmaxf(wmax[tid][2], wmax[tid][3]));
+            const float m1 = fmaxf(fmaxf(wmax[tid][4], wmax[tid][5]), fmaxf(wmax[tid][6], wmax[tid][7]));
+            bmax[static_cast<size_t>(tid) * nb + blockIdx.x] = fmaxf(m0, m1);
+        }
+    }
 }
 
 template <int MT>
@@ -1486,6 +1997,78 @@ hipError_t launch_screen_fwd(
     return hipGetLastError();
 }
 
+hipError_t launch_screen_fwd_bit2_wmma(
+    const uint4* codes,
+    const uint16_t* scales,
+    const int8_t* activations,
+    const float* act_scales,
+    const float* gbias,
+    float* logits,
+    float* bmax,
+    uint32_t rows,
+    uint32_t vocab,
+    uint32_t hidden,
+    uint32_t code_stride,
+    uint32_t scale_stride,
+    uint32_t logits_stride,
+    bool mask_output,
+    hipStream_t stream) {
+    const uint32_t nb = vocab >> 7u;
+    if (rows <= 16u) {
+        head_screen_fwd_bit2_wmma_kernel<1><<<nb, 256, 0, stream>>>(
+            codes, scales, activations, act_scales, gbias, logits, bmax,
+            rows, vocab, hidden, code_stride, scale_stride, logits_stride, mask_output);
+    } else if (rows <= 32u) {
+        head_screen_fwd_bit2_wmma_kernel<2><<<nb, 256, 0, stream>>>(
+            codes, scales, activations, act_scales, gbias, logits, bmax,
+            rows, vocab, hidden, code_stride, scale_stride, logits_stride, mask_output);
+    } else if (rows <= 48u) {
+        head_screen_fwd_bit2_wmma_kernel<3><<<nb, 256, 0, stream>>>(
+            codes, scales, activations, act_scales, gbias, logits, bmax,
+            rows, vocab, hidden, code_stride, scale_stride, logits_stride, mask_output);
+    } else {
+        head_screen_fwd_bit2_wmma_kernel<4><<<nb, 256, 0, stream>>>(
+            codes, scales, activations, act_scales, gbias, logits, bmax,
+            rows, vocab, hidden, code_stride, scale_stride, logits_stride, mask_output);
+    }
+    return hipGetLastError();
+}
+
+hipError_t launch_screen_fwd_bit2(
+    const uint4* codes,
+    const uint16_t* scales,
+    const _Float16* xh,
+    const float* gscale,
+    const float* gbias,
+    float* logits,
+    float* bmax,
+    uint32_t rows,
+    uint32_t vocab,
+    uint32_t hidden,
+    uint32_t logits_stride,
+    bool mask_output,
+    hipStream_t stream) {
+    const uint32_t nb = vocab >> 7u;
+    const uint32_t groups = hidden >> 7u;
+    const bool even_groups = (groups & 1u) == 0u;
+    if (rows == 1u) {
+        if (even_groups) {
+            head_screen_fwd_bit2_kernel<1, 2><<<nb, 128, 0, stream>>>(
+                codes, scales, xh, gscale, gbias, logits, bmax,
+                rows, vocab, hidden, logits_stride, mask_output);
+        } else {
+            head_screen_fwd_bit2_kernel<1, 1><<<nb, 128, 0, stream>>>(
+                codes, scales, xh, gscale, gbias, logits, bmax,
+                rows, vocab, hidden, logits_stride, mask_output);
+        }
+    } else {
+        head_screen_fwd_bit2_kernel<4, 1><<<nb, 128, 0, stream>>>(
+            codes, scales, xh, gscale, gbias, logits, bmax,
+            rows, vocab, hidden, logits_stride, mask_output);
+    }
+    return hipGetLastError();
+}
+
 hipError_t launch_head_screen_chunk(const HeadScreenArgs& a, hipStream_t stream) {
     const uint32_t groups = a.hidden >> 7u;
     const uint32_t nb = a.vocab >> 7u;
@@ -1502,30 +2085,58 @@ hipError_t launch_head_screen_chunk(const HeadScreenArgs& a, hipStream_t stream)
     auto* unique_count = reinterpret_cast<uint32_t*>(base + o.unique_count);
 
     const bool mask_output = a.mask_unselected_logits && hot != 0u;
+    const bool is_bit2 = a.mode == HeadScreenMode::Bit2;
     hipError_t err = hipSuccess;
     if (a.rows <= 4u) {
-        head_screen_prep_kernel<<<dim3(a.rows, groups), 128, 0, stream>>>(
-            a.activations, a.act_scales, xh, gscale, gbias,
-            a.hidden, a.code_stride, a.scale_stride);
+        if (is_bit2) {
+            head_screen_prep_bit2_kernel<<<dim3(a.rows, groups), 128, 0, stream>>>(
+                a.activations, a.act_scales, xh, gscale, gbias,
+                a.hidden, a.code_stride, a.scale_stride);
+        } else {
+            head_screen_prep_kernel<<<dim3(a.rows, groups), 128, 0, stream>>>(
+                a.activations, a.act_scales, xh, gscale, gbias,
+                a.hidden, a.code_stride, a.scale_stride);
+        }
         err = hipGetLastError();
         if (err != hipSuccess) return err;
 
-        err = launch_screen_fwd(
-            static_cast<const uint4*>(a.screen_codes), a.screen_scales, xh, gscale, gbias,
-            a.logits, hot != 0u ? bmax : nullptr,
-            a.rows, a.vocab, a.hidden, a.logits_stride, mask_output, stream);
+        if (is_bit2) {
+            err = launch_screen_fwd_bit2(
+                static_cast<const uint4*>(a.screen_codes), a.screen_scales, xh, gscale, gbias,
+                a.logits, hot != 0u ? bmax : nullptr,
+                a.rows, a.vocab, a.hidden, a.logits_stride, mask_output, stream);
+        } else {
+            err = launch_screen_fwd(
+                static_cast<const uint4*>(a.screen_codes), a.screen_scales, xh, gscale, gbias,
+                a.logits, hot != 0u ? bmax : nullptr,
+                a.rows, a.vocab, a.hidden, a.logits_stride, mask_output, stream);
+        }
     } else {
-        head_screen_prep_wmma_kernel<<<dim3(a.rows, groups), 32, 0, stream>>>(
-            a.activations, gbias, a.hidden, a.code_stride);
+        if (is_bit2) {
+            head_screen_prep_wmma_bit2_kernel<<<dim3(a.rows, groups), 32, 0, stream>>>(
+                a.activations, gbias, a.hidden, a.code_stride);
+        } else {
+            head_screen_prep_wmma_kernel<<<dim3(a.rows, groups), 32, 0, stream>>>(
+                a.activations, gbias, a.hidden, a.code_stride);
+        }
         err = hipGetLastError();
         if (err != hipSuccess) return err;
 
-        err = launch_screen_fwd_wmma(
-            static_cast<const uint4*>(a.screen_codes), a.screen_scales,
-            a.activations, a.act_scales, gbias,
-            a.logits, hot != 0u ? bmax : nullptr,
-            a.rows, a.vocab, a.hidden, a.code_stride, a.scale_stride, a.logits_stride,
-            mask_output, stream);
+        if (is_bit2) {
+            err = launch_screen_fwd_bit2_wmma(
+                static_cast<const uint4*>(a.screen_codes), a.screen_scales,
+                a.activations, a.act_scales, gbias,
+                a.logits, hot != 0u ? bmax : nullptr,
+                a.rows, a.vocab, a.hidden, a.code_stride, a.scale_stride, a.logits_stride,
+                mask_output, stream);
+        } else {
+            err = launch_screen_fwd_wmma(
+                static_cast<const uint4*>(a.screen_codes), a.screen_scales,
+                a.activations, a.act_scales, gbias,
+                a.logits, hot != 0u ? bmax : nullptr,
+                a.rows, a.vocab, a.hidden, a.code_stride, a.scale_stride, a.logits_stride,
+                mask_output, stream);
+        }
     }
     if (err != hipSuccess || hot == 0u) return err;
 
@@ -1551,6 +2162,173 @@ hipError_t launch_head_screen_chunk(const HeadScreenArgs& a, hipStream_t stream)
     return hipGetLastError();
 }
 
+#if !defined(SHELF_GPU_MCU_HSACO)
+thread_local bool tls_draft_override = false;
+
+struct DraftBit2Entry {
+    int device = -1;
+    const void* source_codes = nullptr;
+    const uint16_t* source_scales = nullptr;
+    const uint16_t* trellis = nullptr;
+    uint32_t vocab = 0u;
+    uint32_t hidden = 0u;
+    void* bit2_codes = nullptr;
+    uint16_t* bit2_scales = nullptr;
+    std::size_t bit2_codes_bytes = 0u;
+    std::size_t bit2_scales_bytes = 0u;
+    const float* primary_logits = nullptr;
+};
+
+struct DraftBit2Cache {
+    std::mutex mu;
+    std::vector<DraftBit2Entry> entries;
+
+    void free_entry(DraftBit2Entry& e) noexcept {
+        if (e.bit2_codes != nullptr || e.bit2_scales != nullptr) {
+            int cur_dev = -1;
+            const bool have_cur = hipGetDevice(&cur_dev) == hipSuccess;
+            if (e.device >= 0 && (!have_cur || cur_dev != e.device)) {
+                (void)hipSetDevice(e.device);
+            }
+            if (e.bit2_codes != nullptr) {
+                (void)hipFree(e.bit2_codes);
+                e.bit2_codes = nullptr;
+            }
+            if (e.bit2_scales != nullptr) {
+                (void)hipFree(e.bit2_scales);
+                e.bit2_scales = nullptr;
+            }
+            e.bit2_codes_bytes = 0u;
+            e.bit2_scales_bytes = 0u;
+            if (have_cur && cur_dev >= 0 && cur_dev != e.device) {
+                (void)hipSetDevice(cur_dev);
+            }
+        }
+    }
+
+    void release_all() noexcept {
+        std::lock_guard<std::mutex> lock(mu);
+        for (auto& e : entries) {
+            free_entry(e);
+        }
+        entries.clear();
+    }
+
+    ~DraftBit2Cache() noexcept {
+        release_all();
+    }
+};
+
+DraftBit2Cache& draft_bit2_cache() noexcept {
+    static DraftBit2Cache cache;
+    return cache;
+}
+
+void prepare_companion_bit2(
+    const uint16_t* trellis,
+    const uint16_t* svh,
+    const void* source_codes,
+    const uint16_t* source_scales,
+    uint32_t vocab,
+    uint32_t hidden,
+    hipStream_t stream) {
+    if (default_draft_head_screen_mode() != HeadScreenMode::Bit2) return;
+    int dev = -1;
+    if (hipGetDevice(&dev) != hipSuccess) return;
+    const std::size_t need_codes = head_screen_codes_bytes(vocab, hidden, HeadScreenMode::Bit2);
+    const std::size_t need_scales = head_screen_scales_bytes(vocab, hidden);
+    if (need_codes == 0u || need_scales == 0u) return;
+
+    auto& cache = draft_bit2_cache();
+    void* dst_codes = nullptr;
+    uint16_t* dst_scales = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(cache.mu);
+        DraftBit2Entry* slot = nullptr;
+        for (auto& e : cache.entries) {
+            if (e.device == dev && e.source_codes == source_codes) {
+                slot = &e;
+                break;
+            }
+        }
+        if (slot == nullptr) {
+            cache.entries.push_back(DraftBit2Entry{});
+            slot = &cache.entries.back();
+            slot->device = dev;
+            slot->source_codes = source_codes;
+        }
+        slot->source_scales = source_scales;
+        slot->trellis = trellis;
+        slot->vocab = vocab;
+        slot->hidden = hidden;
+        slot->primary_logits = nullptr;
+        if (slot->bit2_codes == nullptr || slot->bit2_codes_bytes != need_codes ||
+            slot->bit2_scales == nullptr || slot->bit2_scales_bytes != need_scales) {
+            cache.free_entry(*slot);
+            void* cptr = nullptr;
+            void* sptr = nullptr;
+            if (hipMalloc(&cptr, need_codes) != hipSuccess) {
+                return;
+            }
+            if (hipMalloc(&sptr, need_scales) != hipSuccess) {
+                (void)hipFree(cptr);
+                return;
+            }
+            slot->bit2_codes = cptr;
+            slot->bit2_scales = static_cast<uint16_t*>(sptr);
+            slot->bit2_codes_bytes = need_codes;
+            slot->bit2_scales_bytes = need_scales;
+        }
+        dst_codes = slot->bit2_codes;
+        dst_scales = slot->bit2_scales;
+    }
+
+    const dim3 grid(vocab >> 7u, hidden >> 7u);
+    build_head_screen_bit2_kernel<<<grid, 128, 0, stream>>>(
+        reinterpret_cast<const uint32_t*>(trellis), svh,
+        static_cast<uint4*>(dst_codes), dst_scales, vocab, hidden);
+    (void)hipGetLastError();
+}
+
+bool resolve_companion_bit2_launch(const HeadScreenArgs& a, HeadScreenArgs& out) noexcept {
+    if (a.mode != HeadScreenMode::Bit3) return false;
+    if (default_draft_head_screen_mode() != HeadScreenMode::Bit2) return false;
+    int dev = -1;
+    if (hipGetDevice(&dev) != hipSuccess) return false;
+
+    auto& cache = draft_bit2_cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    for (auto& e : cache.entries) {
+        if (e.device != dev || e.source_codes != a.screen_codes) continue;
+        if (e.bit2_codes == nullptr || e.bit2_scales == nullptr) return false;
+        if (e.vocab != a.vocab || e.hidden != a.hidden || e.trellis != a.trellis) return false;
+        bool use_draft = a.is_draft || tls_draft_override;
+        if (!use_draft) {
+            if (e.primary_logits == nullptr) {
+                e.primary_logits = a.logits;
+                return false;
+            }
+            if (e.primary_logits == a.logits) {
+                return false;
+            }
+            use_draft = true;
+        }
+        if (!use_draft) return false;
+        out = a;
+        out.screen_codes = e.bit2_codes;
+        out.screen_scales = e.bit2_scales;
+        out.mode = HeadScreenMode::Bit2;
+        if (out.hot != 0u) {
+            const uint32_t nb = a.vocab >> 7u;
+            const uint32_t dhot = std::min(default_draft_head_screen_hot(), nb);
+            if (dhot < out.hot) out.hot = dhot;
+        }
+        return true;
+    }
+    return false;
+}
+#endif
+
 }
 
 HeadScreenMode parse_head_screen_mode(const char* value, HeadScreenMode fallback) noexcept {
@@ -1560,8 +2338,13 @@ HeadScreenMode parse_head_screen_mode(const char* value, HeadScreenMode fallback
         std::strcmp(value, "none") == 0) {
         return HeadScreenMode::Off;
     }
+    if (std::strcmp(value, "2") == 0 || std::strcmp(value, "bit2") == 0 ||
+        std::strcmp(value, "2bit") == 0) {
+        return HeadScreenMode::Bit2;
+    }
     if (std::strcmp(value, "1") == 0 || std::strcmp(value, "on") == 0 ||
-        std::strcmp(value, "true") == 0 || std::strcmp(value, "3bit") == 0) {
+        std::strcmp(value, "true") == 0 || std::strcmp(value, "3") == 0 ||
+        std::strcmp(value, "bit3") == 0 || std::strcmp(value, "3bit") == 0) {
         return HeadScreenMode::Bit3;
     }
     return fallback;
@@ -1582,14 +2365,47 @@ uint32_t default_head_screen_hot() noexcept {
     return static_cast<uint32_t>(parsed);
 }
 
+HeadScreenMode default_draft_head_screen_mode() noexcept {
+    const char* value = std::getenv("SHELF_MTP_DRAFT_HEAD_SCREEN_MODE");
+    return parse_head_screen_mode(value, HeadScreenMode::Bit3);
+}
+
+uint32_t default_draft_head_screen_hot() noexcept {
+    const char* value = std::getenv("SHELF_MTP_DRAFT_HEAD_SCREEN_HOT");
+    if (value == nullptr || value[0] == '\0') return kHeadScreenDraftDefaultHot;
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(value, &end, 10);
+    if (*value < '0' || *value > '9' || *end != '\0') return kHeadScreenDraftDefaultHot;
+    if (parsed < kHeadScreenDraftMinHot) return kHeadScreenDraftMinHot;
+    if (parsed > kHeadScreenDraftMaxHot) return kHeadScreenDraftMaxHot;
+    return static_cast<uint32_t>(parsed);
+}
+
+#if !defined(SHELF_GPU_MCU_HSACO)
+void release_head_screen_draft_cache() noexcept {
+    draft_bit2_cache().release_all();
+}
+
+ScopedHeadScreenDraftOverride::ScopedHeadScreenDraftOverride(bool active) noexcept
+    : prev(tls_draft_override) {
+    tls_draft_override = active;
+}
+
+ScopedHeadScreenDraftOverride::~ScopedHeadScreenDraftOverride() noexcept {
+    tls_draft_override = prev;
+}
+#endif
+
 std::size_t head_screen_codes_bytes(uint32_t vocab, uint32_t hidden, HeadScreenMode mode) noexcept {
-    if (mode != HeadScreenMode::Bit3 || vocab == 0u || hidden == 0u ||
+    if ((mode != HeadScreenMode::Bit3 && mode != HeadScreenMode::Bit2) ||
+        vocab == 0u || hidden == 0u ||
         (vocab % 128u) != 0u || (hidden % 128u) != 0u ||
         (vocab / 128u) > kHeadScreenMaxBlocks) {
         return 0u;
     }
     const std::size_t groups = static_cast<std::size_t>(hidden >> 7u);
-    return groups * 3u * static_cast<std::size_t>(vocab) * sizeof(uint4);
+    const std::size_t planes = mode == HeadScreenMode::Bit2 ? 2u : 3u;
+    return groups * planes * static_cast<std::size_t>(vocab) * sizeof(uint4);
 }
 
 std::size_t head_screen_scales_bytes(uint32_t vocab, uint32_t hidden) noexcept {
@@ -1626,15 +2442,28 @@ hipError_t build_head_screen_exl3_mul24(
     HeadScreenMode mode,
     hipStream_t stream) {
     if (trellis == nullptr || svh == nullptr || codes == nullptr || scales == nullptr ||
-        mode != HeadScreenMode::Bit3 || vocab == 0u || (vocab % 128u) != 0u ||
+        (mode != HeadScreenMode::Bit3 && mode != HeadScreenMode::Bit2) ||
+        vocab == 0u || (vocab % 128u) != 0u ||
         hidden == 0u || (hidden % 128u) != 0u || (vocab / 128u) > kHeadScreenMaxBlocks) {
         return hipErrorInvalidValue;
     }
     const dim3 grid(vocab >> 7u, hidden >> 7u);
+    if (mode == HeadScreenMode::Bit2) {
+        build_head_screen_bit2_kernel<<<grid, 128, 0, stream>>>(
+            reinterpret_cast<const uint32_t*>(trellis), svh,
+            static_cast<uint4*>(codes), scales, vocab, hidden);
+        return hipGetLastError();
+    }
     build_head_screen_kernel<<<grid, 128, 0, stream>>>(
         reinterpret_cast<const uint32_t*>(trellis), svh,
         static_cast<uint4*>(codes), scales, vocab, hidden);
-    return hipGetLastError();
+    const hipError_t err = hipGetLastError();
+#if !defined(SHELF_GPU_MCU_HSACO)
+    if (err == hipSuccess) {
+        prepare_companion_bit2(trellis, svh, codes, scales, vocab, hidden, stream);
+    }
+#endif
+    return err;
 }
 
 hipError_t launch_head_screen_exl3_mul24(const HeadScreenArgs& a, hipStream_t stream) {
@@ -1642,7 +2471,7 @@ hipError_t launch_head_screen_exl3_mul24(const HeadScreenArgs& a, hipStream_t st
         (a.hot != 0u && (a.trellis == nullptr || a.svh == nullptr)) ||
         a.activations == nullptr || a.act_scales == nullptr ||
         a.logits == nullptr || a.scratch == nullptr ||
-        a.mode != HeadScreenMode::Bit3 ||
+        (a.mode != HeadScreenMode::Bit3 && a.mode != HeadScreenMode::Bit2) ||
         a.rows == 0u || a.rows > kHeadScreenMaxRows ||
         a.vocab == 0u || (a.vocab % 128u) != 0u ||
         a.hidden == 0u || (a.hidden % 128u) != 0u ||
@@ -1653,6 +2482,12 @@ hipError_t launch_head_screen_exl3_mul24(const HeadScreenArgs& a, hipStream_t st
         (a.vocab >> 7u) > kHeadScreenMaxBlocks) {
         return hipErrorInvalidValue;
     }
+#if !defined(SHELF_GPU_MCU_HSACO)
+    HeadScreenArgs resolved{};
+    if (resolve_companion_bit2_launch(a, resolved)) {
+        return launch_head_screen_chunk(resolved, stream);
+    }
+#endif
     return launch_head_screen_chunk(a, stream);
 }
 

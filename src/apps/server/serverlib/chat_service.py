@@ -684,7 +684,7 @@ class ChatService:
         finally:
             await inner.aclose()
 
-    def _stream_open(self, prepared: PreparedChat, request: ChatRequest):
+    def _stream_open(self, prepared: PreparedChat, request: ChatRequest, *, batched: bool = False):
         kwargs: dict[str, Any] = {"grammar": prepared.grammar} if prepared.grammar is not None else {}
         if request.presence_penalty != 0.0:
             kwargs["presence_penalty"] = request.presence_penalty
@@ -695,7 +695,12 @@ class ChatService:
             kwargs["reasoning_soft_close_tokens"] = prepared.reasoning_soft_close_tokens
         if prepared.prefix_cache_save_hint > 0:
             kwargs["prefix_cache_save_hint"] = prepared.prefix_cache_save_hint
-        return self._compute.generate_stream(
+        opener = (
+            self._compute.generate_stream_batched
+            if batched and hasattr(self._compute, "generate_stream_batched")
+            else self._compute.generate_stream
+        )
+        return opener(
             prepared.prompt_ids,
             prepared.max_new_tokens,
             temperature=request.temperature,
@@ -716,10 +721,25 @@ class ChatService:
             self._processor, thinking=prepared.enable_thinking)
         generated: list[int] = []
 
-        stream = self._stream_open(prepared, request)
+        stream = self._stream_open(prepared, request, batched=True)
         try:
             async for event in stream:
-                if "token_id" in event:
+                if "token_ids" in event:
+                    batch = tuple(int(t) for t in event["token_ids"])
+                    if request.stop:
+                        for token_id in batch:
+                            generated.append(token_id)
+                            tracker["tokens"] = len(generated)
+                            for delta in regions.feed((token_id,)):
+                                tracker["reasoning_tokens"] = regions.reasoning_tokens
+                                yield _region_event(delta)
+                    elif batch:
+                        generated.extend(batch)
+                        tracker["tokens"] = len(generated)
+                        for delta in regions.feed(batch):
+                            tracker["reasoning_tokens"] = regions.reasoning_tokens
+                            yield _region_event(delta)
+                elif "token_id" in event:
                     token_id = int(event["token_id"])
                     generated.append(token_id)
                     tracker["tokens"] = len(generated)
@@ -757,10 +777,13 @@ class ChatService:
         # parser strips parameter whitespace and emits untyped values.
         from .structured_output import parse_qwen_strict_arguments
         generated, done = [], None
-        stream = self._stream_open(prepared, request)
+        stream = self._stream_open(prepared, request, batched=True)
         try:
             async for event in stream:
-                if "token_id" in event:
+                if "token_ids" in event:
+                    generated.extend(int(t) for t in event["token_ids"])
+                    tracker["tokens"] = len(generated)
+                elif "token_id" in event:
                     generated.append(int(event["token_id"]))
                     tracker["tokens"] = len(generated)
                 elif "done" in event:
@@ -821,10 +844,13 @@ class ChatService:
                                    request: ChatRequest, tracker: dict) -> AsyncIterator[Any]:
         generated = []
         done = None
-        stream = self._stream_open(prepared, request)
+        stream = self._stream_open(prepared, request, batched=True)
         try:
             async for event in stream:
-                if "token_id" in event:
+                if "token_ids" in event:
+                    generated.extend(int(t) for t in event["token_ids"])
+                    tracker["tokens"] = len(generated)
+                elif "token_id" in event:
                     generated.append(int(event["token_id"]))
                     tracker["tokens"] = len(generated)
                 elif "done" in event:
@@ -877,10 +903,27 @@ class ChatService:
         generated: list[int] = []
         done: dict | None = None
 
-        stream = self._stream_open(prepared, request)
+        stream = self._stream_open(prepared, request, batched=True)
         try:
             async for event in stream:
-                if "token_id" in event:
+                if "token_ids" in event:
+                    batch = tuple(int(t) for t in event["token_ids"])
+                    if request.stop:
+                        for token_id in batch:
+                            generated.append(token_id)
+                            tracker["tokens"] = len(generated)
+                            for delta in regions.feed((token_id,)):
+                                tracker["reasoning_tokens"] = regions.reasoning_tokens
+                                for item in self._consume_region(delta, parser, state):
+                                    yield item
+                    elif batch:
+                        generated.extend(batch)
+                        tracker["tokens"] = len(generated)
+                        for delta in regions.feed(batch):
+                            tracker["reasoning_tokens"] = regions.reasoning_tokens
+                            for item in self._consume_region(delta, parser, state):
+                                yield item
+                elif "token_id" in event:
                     token_id = int(event["token_id"])
                     generated.append(token_id)
                     tracker["tokens"] = len(generated)
