@@ -6,6 +6,18 @@
 
 測定原則は [methodology.md](methodology.md) を正本とする。
 
+## Qwen4-35B-A3B の単一 GPU での GPU-MCU バッチデコード
+
+Radeon AI PRO R9700 1 枚、ROCm 10.2、Release の `b0bdc13c` で、[GPU-MCU バッチデコード](../developer/gpu_mcu_formal_verification.md#qwen4-35b-a3b-のバッチデコード)を比較した。モデルは EXL3-INT8 4 bpw、KV は RotG4 k4v4、プレフィックスキャッシュは無効。各リクエストに異なる 128 トークンを入力し、貪欲生成で EOS を無視して 128 トークンを出力した。
+
+| 同時数 | 標準 HIP Graph 合計 tok/s | GPU-MCU 合計 tok/s | 変化率 | 1 件当たり ms/token（標準 / MCU） | 最大 VRAM GiB（標準 / MCU） |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 138.48 | 117.38 | −15.24% | 7.22 / 8.52 | 31.46 / 31.45 |
+| 2 | 229.68 | 205.99 | −10.31% | 8.71 / 9.71 | 31.47 / 31.47 |
+| 4 | 329.38 | 305.47 | −7.26% | 12.14 / 13.09 | 31.48 / 31.47 |
+
+`shelf-bench suite` の `serve`、`mode=ar`、`concurrencies=[1,2,4]` で `SHELF_MCU_BATCH_DECODE=0`、`1` の順に各 1 回モデルをロードした。各設定で同時数 1 を 1 回ウォームアップし、各同時数を 3 回実行した。表は 1 件当たり生成速度が中央値の試行。全同時数でその試行の全リクエストの出力 ID の SHA-256 が一致した。終了後の KV ページ、シーケンス、GDN の使用数はすべて 0。いずれの同時数でも標準経路の方が速いため、既定は無効とする。
+
 ## Qwen4-35B-A3B の単一 GPU での Prefill 融合
 
 Radeon AI PRO R9700 1 枚、ROCm 10.2、Release で、基準版 `99476660` と変更後 `1a41f173` を交互に 2 巡測定した。Qwen4-35B-A3B は EXL3-INT8 4 bpw HC hybrid、PLE は Ngram4、DFlash2 は FP8、KV は `rotg4:k4v4`。各起動でモデルを 1 回読み込み、16 Ki を 12 回実行してから各条件で 1 回予熱し、5 回測定した。表は各巡の中央値を 2 巡で平均した値。
