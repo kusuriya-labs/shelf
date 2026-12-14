@@ -15,6 +15,8 @@ void apply_qwen4_config(shelf::runtime::ExecutorConfig& ec,
     ec.gdn_key_heads = static_cast<std::uint32_t>(cfg.linear_num_key_heads);
     if (shelf::qwen4::qwen4_35b_megakernel_capable(cfg, weights)) {
         ec.custom_decode.dispatch_tag = 2u;
+        ec.custom_decode.resident_eligible = &shelf::qwen4::mcu_batch_decode_eligible;
+        ec.custom_decode.release_resident = &shelf::qwen4::release_qwen4_35b_mcu_batch;
         ec.custom_decode.whole_program_dispatch = &shelf::qwen4::try_qwen4_35b_megakernel_single;
         ec.custom_decode.tp_whole_program_dispatch = &shelf::qwen4::try_qwen4_35b_megakernel_tp;
         ec.custom_decode.whole_program_eligible = &shelf::qwen4::qwen4_35b_megakernel_eligible;

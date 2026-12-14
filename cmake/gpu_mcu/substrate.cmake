@@ -150,6 +150,18 @@ shelf_embed_gpu_mcu_worker_hsaco(
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(
+    qwen4_batch_decode
+    src/shelf/kernels/fused/qwen4_35b/mcu_batch_decode_megakernel.hip
+    shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
+)
+
+shelf_embed_gpu_mcu_worker_hsaco(
     qwen4_mtp_draft
     src/shelf/kernels/fused/qwen4_35b/mtp_draft_megakernel.hip
     shelf_gpu_mcu

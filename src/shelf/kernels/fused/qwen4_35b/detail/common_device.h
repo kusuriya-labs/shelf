@@ -89,7 +89,11 @@ __device__ __forceinline__ void lds_barrier() {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
 
-constexpr uint32_t kGrid = kQwen4_35bGrid;        // 128
+#if defined(SHELF_QWEN4_35B_ACTIVE_GRID)
+constexpr uint32_t kGrid = SHELF_QWEN4_35B_ACTIVE_GRID;
+#else
+constexpr uint32_t kGrid = kQwen4_35bGrid;
+#endif
 constexpr uint32_t kThreads = kQwen4_35bThreads;  // 256
 constexpr uint32_t kH = kQwen4_35bHidden;         // 2048
 constexpr uint32_t kHc = kQwen4_35bHc;            // 4

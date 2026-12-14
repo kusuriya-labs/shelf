@@ -265,6 +265,8 @@ struct ExecutorConfig {
         ::shelf::execution::CustomProgramGraphCompatibleFn graph_compatible = nullptr;
         ::shelf::execution::CustomLayerDispatchFn layer_dispatch = nullptr;
         ::shelf::execution::CustomDecodeCacheDestroyFn destroy_cache = nullptr;
+        ::shelf::execution::CustomProgramEligibleFn resident_eligible = nullptr;
+        ::shelf::execution::CustomDecodeCacheDestroyFn release_resident = nullptr;
         ::shelf::execution::CustomVerifyBatchRowBudgetFn verify_batch_row_budget = nullptr;
         bool restrict_graph_to_single_decode = false;
         bool require_zero_target_taps = false;
@@ -588,6 +590,10 @@ struct Executor {
     ::shelf::runtime::DeviceBatchContext* host_ctx_graph_staging = nullptr;
     bool graph_failed = false;
     void* custom_decode_cache = nullptr;
+    Status release_resident_decode() noexcept {
+        const auto release = config.custom_decode.release_resident;
+        return custom_decode_cache && release ? release(custom_decode_cache) : Status::make_ok();
+    }
     void* mcu_mtp_runtime = nullptr;
 
     gpu::Tensor input_ids;

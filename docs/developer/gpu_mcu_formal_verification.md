@@ -68,6 +68,16 @@ Stage A と同じ文字コード、サイズ上限、十進表記、キーの重
 - 有効な各スロットの `kv_pages` は重複のない配列で、全要素は `max_kv_pages` 未満とし、`kv_write_page` を含める。スロット間のページ共有は許さない。
 - `0 < mcu_wgps < total_wgps ≤ 32`、`1 ≤ max_coop_per_wgp ≤ 4`。使用する `worker_wgps_used` は正で残りの WGP 数以下、`worker_cus_used` はその 2 倍。`worker_grid_blocks` は正で、`coop_launch=true` なら `worker_wgps_used × max_coop_per_wgp` 以下とする。出力の `coop_blocks` の分母は区画全体の容量を示す。
 
+#### Qwen4-35B-A3B のバッチデコード
+
+`SHELF_MCU_BATCH_DECODE=1` のとき、単一 GPU の 1～4 リクエストを各 1 行ずつ処理する。Prefill、Verify、TP、GPU-MCU の MTP・動的 MoE との併用は対象外とする。制御用の 1 WGP は連続するデコード中に限って再利用する。対象外のバッチではグラフを選ぶ前に制御処理を停止し、通常の協調カーネルへの切り替え時にも停止を確認する。キャンセル、エラー、各リクエストの終了、Executor の終了でも解放する。ワーカーは 31 WGP で 124 ブロックを常駐させる。標準の 128 ブロックの実行と HIP Graph の再生に制御用 WGP を持ち越さない。
+
+ホストは予約済みのページ表と世代付きハンドルを検査する。GDN、QSA、PLE と出力リングは同じ物理スロットを使い、リングの書き込み位置は世代が変わると初期化する。スロット番号が 16 以上、リング形式の KV、共有ページを含む場合は標準経路に戻る。EOS・長さ上限・キャンセルによる実際の解放はスケジューラーが担当する。Lean の検証対象は入力計画であり、デバイス上のメモリアクセスやスケジューラーの実装は実機試験で検査する。
+
+Attention、GDN の主要射影と MoE の積和には固定 4・5・6 bpw の EXL3 を要求する。半ビット、ブロックごとの混合レート、未対応の形式は制御カーネルの起動前に除外する。埋め込み、ルーター、GDN の補助射影、ハイパーコネクション、PLE は各演算が対応する BF16 や INT8-W32 も使える。出力は通常の HIP 経路で処理し、サンプル ID だけが必要な貪欲生成で 6 bpw の出力層と Bit3 HeadScreen の条件がそろう場合に限り、最終処理も GPU-MCU に連結する。
+
+`test_gpu_mcu_multireq_cpu --dump-plans <ディレクトリ>` は、初期状態、EOS 解放、圧縮、再利用の各計画を出力する。出力先を事前に作成し、各 JSON を `shelf-mcu-cert check-multireq` に渡す。
+
 ### WGP 内サンプリング（`check-sampling`）
 
 [正例](../../formal/gpu_mcu/fixtures/inwgp_sampling_valid.json)では、4 状態と 3 トークンクラスの DFA を検査する。

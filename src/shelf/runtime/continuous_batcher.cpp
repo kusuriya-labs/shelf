@@ -414,6 +414,8 @@ Status ContinuousBatcher::finish_request(
         completed_ngram_stats_ += request.ngram.stats();
         request.ngram_stats_committed = true;
     }
+    const auto released = executor_.release_resident_decode();
+    if (!released.ok()) return released;
     const bool retry = request.state == RequestState::Releasing;
     request.state = RequestState::Releasing;
     request.finish_reason = reason;

@@ -1,4 +1,5 @@
 #include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
+#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
 #include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
 
 #include <shelf_gpu_mcu_bf16_linear_pair_hsaco.inc>
@@ -14,6 +15,7 @@
 #include <shelf_gpu_mcu_qsa_select_hsaco.inc>
 #include <shelf_gpu_mcu_qsa_sparse_hsaco.inc>
 #include <shelf_gpu_mcu_qwen4_verify_hsaco.inc>
+#include <shelf_gpu_mcu_qwen4_batch_decode_hsaco.inc>
 #include <shelf_gpu_mcu_qwen4_mtp_draft_hsaco.inc>
 #include <shelf_gpu_mcu_head_screen_hsaco.inc>
 #include <shelf_gpu_mcu_mtp_batch_ops_hsaco.inc>
@@ -109,6 +111,13 @@ GpuMcuWorkerImage gpu_mcu_qwen4_verify_image() {
     return GpuMcuWorkerImage{
         reinterpret_cast<const unsigned char*>(shelf_gpu_mcu_qwen4_verify_hsaco),
         shelf_gpu_mcu_qwen4_verify_hsaco_len,
+    };
+}
+
+GpuMcuWorkerImage gpu_mcu_qwen4_batch_decode_image() {
+    return GpuMcuWorkerImage{
+        reinterpret_cast<const unsigned char*>(shelf_gpu_mcu_qwen4_batch_decode_hsaco),
+        shelf_gpu_mcu_qwen4_batch_decode_hsaco_len,
     };
 }
 

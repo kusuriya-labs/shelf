@@ -595,6 +595,7 @@ set(
     src/shelf/models/qwen4/model/executor_footprint.cpp
     src/shelf/models/qwen4/model/megakernel_eligibility.cpp
     src/shelf/models/qwen4/model/megakernel_dispatch.hip
+    src/shelf/models/qwen4/model/mcu_batch_decode.hip
     src/shelf/models/qwen4/model/mcu_mtp_verify.hip
     src/shelf/models/qwen4/model/mcu_tp_p2p.hip
     src/shelf/models/qwen4/exp/megakernel_dispatch.hip

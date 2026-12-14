@@ -1,4 +1,5 @@
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
+#include "mcu_batch_decode.h"
 #include "mcu_mtp_verify.h"
 #include "mcu_tp_p2p.h"
 
@@ -268,6 +269,34 @@ struct ParsedQwen4_35bProgram {
     size_t tail_begin = 0;
 };
 
+static bool batch_weights_supported(const ParsedQwen4_35bProgram& p,
+                                    const HostExecutionContext& ctx) noexcept {
+    using Format = quantization::WeightFormat;
+    auto projection = [&](uint32_t idx, bool allow_bf16 = false, bool allow_i8 = false) {
+        if (idx >= ctx.weight_count) return false;
+        const auto& w = ctx.weights[idx];
+        if (w.format == Format::Bf16) return allow_bf16;
+        if (w.format == Format::Int8W32) return allow_i8;
+        if (w.format != Format::Exl3Mul24) return false;
+        const auto& ex = w.payload.exl3;
+        return ex.half_rate == 0u && ex.rate_blocks == nullptr &&
+               (ex.ka == 4u || ex.ka == 5u || ex.ka == 6u);
+    };
+    if (!projection(p.w_mixer_down, true, true) || !projection(p.w_mixer_up, true, true)) return false;
+    for (uint32_t i = 0; i < p.layer_count; ++i) {
+        const auto& l = p.layers[i];
+        if (!projection(l.w_attn_hc_down, true, true) || !projection(l.w_attn_hc_up, true, true) ||
+            !projection(l.w_mlp_hc_down, true, true) || !projection(l.w_mlp_hc_up, true, true) ||
+            !projection(l.w_attn0) || !projection(l.w_attn1) || !projection(l.w_attn4) ||
+            (!l.is_gdn && (!projection(l.w_attn2) || !projection(l.w_attn3))) ||
+            (l.has_ple && (!projection(l.w_ple_key, true) || !projection(l.w_ple_val, true))) ||
+            !projection(l.w_gate_experts) || !projection(l.w_up_experts) || !projection(l.w_down_experts) ||
+            l.w_shared_gate == kNoWeight || !projection(l.w_shared_gate_proj) ||
+            !projection(l.w_shared_up_proj) || !projection(l.w_shared_down_proj)) return false;
+    }
+    return true;
+}
+
 struct Qwen4_35bMegakernelCache {
     struct Entry {
         int device_id = -1;
@@ -313,6 +342,8 @@ struct Qwen4_35bMegakernelCache {
     std::mutex mu;
     std::vector<std::unique_ptr<Entry>> entries;
     Entry* last_entry = nullptr;
+    void* mcu_batch_runtime = nullptr;
+    uint64_t mcu_batch_steps = 0u;
 };
 
 namespace {
@@ -1604,9 +1635,16 @@ Status ensure_qwen4_35b_verify_allocs(
 
 }  // namespace
 
+Status release_qwen4_35b_mcu_batch(void* opaque) noexcept {
+    auto* cache = static_cast<Qwen4_35bMegakernelCache*>(opaque);
+    return cache ? shutdown_qwen4_35b_mcu_batch_decode(cache->mcu_batch_runtime)
+                 : Status::make_ok();
+}
+
 Status destroy_qwen4_35b_megakernel_cache(Qwen4_35bMegakernelCache* cache) noexcept {
     if (cache == nullptr) return Status::make_ok();
-    Status st = Status::make_ok();
+    Status st = release_qwen4_35b_mcu_batch(cache);
+    if (cache->mcu_batch_runtime) return st;
     for (auto& e : cache->entries) {
         if (e != nullptr) {
             const Status est = e->release_allocs();
@@ -1617,6 +1655,10 @@ Status destroy_qwen4_35b_megakernel_cache(Qwen4_35bMegakernelCache* cache) noexc
     cache->last_entry = nullptr;
     delete cache;
     return st;
+}
+
+uint64_t qwen4_35b_mcu_batch_steps(const Qwen4_35bMegakernelCache* cache) noexcept {
+    return cache ? cache->mcu_batch_steps : 0u;
 }
 
 Status destroy_qwen4_35b_megakernel_cache_opaque(void* cache) noexcept {
@@ -1633,6 +1675,9 @@ bool qwen4_35b_megakernel_graph_compatible(
     const Program& program,
     const HostExecutionContext& ctx,
     uint64_t program_fingerprint) {
+    if (mcu_batch_decode_eligible(ctx)) {
+        return false;
+    }
     if (!qwen4_35b_megakernel_eligible(ctx)) {
         return false;
     }
@@ -1721,8 +1766,10 @@ bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
     const bool is_rotg4 =
         ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::ROTG4);
     const bool is_mcu_fp8 =
-        mcu_mtp_verify_enabled() && ctx.mcu_mtp_tail != nullptr &&
-        ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::FP8_E4M3);
+        (mcu_mtp_verify_enabled() && ctx.mcu_mtp_tail != nullptr &&
+         ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::FP8_E4M3)) ||
+        (mcu_batch_decode_eligible(ctx) &&
+         ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::FP8_E4M3));
     const bool kv_ok =
         ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::BF16) || is_rotg4 || is_mcu_fp8;
     const uint32_t max_multi_rows = is_rotg4 ? kQwen4_35bVerifyMaxM : 16u;
@@ -1814,7 +1861,17 @@ bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
 Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionContext& ctx,
                                       hipStream_t stream, size_t* out_tail_begin,
                                       runtime::TpBarrierHook* group) {
-    const auto miss = [group](const char* reason, size_t offset = 0u) -> Result<bool> {
+    auto release_batch = [&]() -> Status {
+        auto* cache = ctx.custom_decode_cache
+            ? static_cast<Qwen4_35bMegakernelCache*>(*ctx.custom_decode_cache) : nullptr;
+        if (!cache || !cache->mcu_batch_runtime) return Status::make_ok();
+        if (ctx.capturing_graph) {
+            return Status::invalid_state("resident MCU during graph capture", __FILE__, __LINE__);
+        }
+        return release_qwen4_35b_mcu_batch(cache);
+    };
+    const auto miss = [group, &release_batch](const char* reason, size_t offset = 0u) -> Result<bool> {
+        if (const auto st = release_batch(); !st.ok()) return st;
         if (env_flag_set("SHELF_QWEN4_35B_MEGAKERNEL_DEBUG")) {
             std::fprintf(stderr, "Qwen4-35B decode megakernel: %s (%zu)\n", reason, offset);
         }
@@ -1913,9 +1970,12 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     }
 
     const bool is_verify = (ctx.role == ExecutionRole::Verify);
+    const bool mcu_batch_try = !is_verify && group == nullptr && out_tail_begin == nullptr &&
+                               mcu_batch_decode_eligible(ctx) && batch_weights_supported(p, ctx);
     const bool use_multi = is_verify || (ctx.actual_rows >= 2u);
+    const bool need_verify_ws = use_multi || mcu_batch_try;
     uint8_t* scratch = entry->dev_scratch;
-    if (use_multi) {
+    if (need_verify_ws) {
         scratch = verify_workspace(ctx);
         Status v_st = ensure_qwen4_35b_verify_allocs(
             static_cast<Qwen4_35bMegakernelCache*>(*ctx.custom_decode_cache), *entry,
@@ -2005,7 +2065,9 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         args.far_lru = rg.far_lru;
     } else if (args.kv_dtype == KVCacheDType::FP8_E4M3) {
         const auto& fp8 = ctx.model_state.kv_fp8;
-        if (!mcu_mtp_verify_enabled() || ctx.mcu_mtp_tail == nullptr ||
+        const bool fp8_mcu_ok =
+            (mcu_mtp_verify_enabled() && ctx.mcu_mtp_tail != nullptr) || mcu_batch_try;
+        if (!fp8_mcu_ok ||
             !fp8.k_pool || !fp8.v_pool || !fp8.k_scale_pool || !fp8.v_scale_pool ||
             fp8.kv_heads != expected_kv_heads || fp8.head_dim != 256u) {
             return miss("incompatible fp8 kv geometry");
@@ -2055,7 +2117,7 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     args.ctrl = entry->dev_ctrl;
     args.scratch = scratch;
     args.error_word = ctx.error_word;
-    if (use_multi) {
+    if (need_verify_ws) {
         args.rows = ctx.actual_rows;
         args.verify_ctrl = entry->dev_verify_ctrl;
     }
@@ -2080,9 +2142,46 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         args.qsa_history_rows = ctx.spec.qsa_spec_history.rows;
     }
 
+    if (!mcu_batch_try) {
+        if (const auto st = release_batch(); !st.ok()) return st;
+    }
     if (ctx.mcu_mtp_tail != nullptr) {
         if (!is_verify || group != nullptr || out_tail_begin != nullptr) return false;
         return try_launch_qwen4_35b_mcu_mtp_verify(program, p.tail_begin, args, ctx, stream);
+    }
+    if (mcu_batch_try) {
+        auto* cache = static_cast<Qwen4_35bMegakernelCache*>(*ctx.custom_decode_cache);
+        bool tail_executed = false;
+        auto mcu_res = try_launch_qwen4_35b_mcu_batch_decode(
+            program, p.tail_begin, args, ctx, stream, cache->mcu_batch_runtime, tail_executed);
+        if (!mcu_res.ok() || !mcu_res.value()) {
+            if (const auto st = release_batch(); !st.ok()) return st;
+            if (!mcu_res.ok()) return mcu_res.status();
+        }
+        if (mcu_res.value()) {
+            ++cache->mcu_batch_steps;
+            if (env_flag_set("SHELF_QWEN4_35B_MEGAKERNEL_DEBUG")) {
+                std::fprintf(stderr, "Qwen4-35B MCU batch rows=%u tail=%s\n", ctx.actual_rows,
+                             tail_executed ? "MCU" : "HIP");
+            }
+            if (perf_stats_enabled()) {
+                for (size_t i = 0u; i < p.tail_begin; ++i) {
+                    record_logical_dispatch(program.dispatches[i].kernel_id);
+                    record_optimized_dispatch(program.dispatches[i].kernel_id);
+                    record_optimized_op();
+                }
+            }
+            if (!tail_executed) {
+                Status tail_st = execute_program_range(
+                    program, ctx, stream, p.tail_begin, program.dispatches.size());
+                if (!tail_st.ok()) return tail_st;
+            }
+            return true;
+        }
+        if (!use_multi) {
+            args.scratch = entry->dev_scratch;
+            args.verify_ctrl = nullptr;
+        }
     }
     if (args.kv_dtype == KVCacheDType::FP8_E4M3) return false;
 

@@ -19,6 +19,8 @@
 #include <functional>
 #include <vector>
 
+namespace shelf::scheduling { struct ScheduledRequest; }
+
 namespace shelf::execution {
 class CpuMoe;
 
@@ -384,6 +386,7 @@ struct HostExecutionContext {
     const ::shelf::runtime::ProgramStagingMeta* program_meta = nullptr;
     ValueTraceSink* value_trace = nullptr;
     ::shelf::runtime::ExecutionRole role = ::shelf::runtime::ExecutionRole::Decode;
+    const ::shelf::scheduling::ScheduledRequest* scheduled_requests = nullptr;
     const ::shelf::runtime::DeviceRequestDescriptor* staged_requests = nullptr;
     uint32_t staged_request_count = 0;
     uint32_t staged_verify_request_count = 0;

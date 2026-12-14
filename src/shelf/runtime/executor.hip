@@ -1390,6 +1390,16 @@ Result<PendingBatch> submit_co_batch(
         ctx.hc_work = reinterpret_cast<::shelf::kernel::HyperReadWorkState*>(status_ptr + 1);
         ctx.hc_stream = stream;
     }
+    const auto& hooks = executor.config.custom_decode;
+    ctx.scheduled_requests = hooks.release_resident ? batch.requests.data() : nullptr;
+    const bool resident_decode = hooks.resident_eligible && hooks.resident_eligible(ctx) &&
+                                 executor.tp_schedules.empty() && !executor.mcu_mtp_runtime &&
+                                 !batch.speculative_verify && capture_count == 0u;
+    if (!resident_decode) {
+        ctx.scheduled_requests = nullptr;
+        const Status released = executor.release_resident_decode();
+        if (!released.ok()) return on_error(released);
+    }
     ctx.sampled_ids_only = batch.sampled_ids_only;
     ctx.has_presence_penalty = prep.has_presence_penalty;
     ctx.presence_rows = device_presence_rows;
@@ -1838,6 +1848,7 @@ Result<PendingBatch> submit_co_batch(
     const bool eager_adaptive_verify = options.adaptive_dflash2_verify && R > 1u &&
         exec_role == ExecutionRole::Verify && graph_custom_active;
     const bool graph_eligible =
+        !resident_decode &&
         !eager_adaptive_verify && !executor.graph_failed &&
         capture_count == 0u &&
         (qsa_graph_enabled || !program_needs_qsa_workspace(*program)) &&
@@ -3003,7 +3014,11 @@ Status executor_clear_graphs(Executor& ex) noexcept {
 }
 
 Status executor_shutdown(Executor& ex) noexcept {
-    Status first_error = ex.cpu_moe ? ex.cpu_moe->shutdown() : Status::make_ok();
+    Status first_error = ex.release_resident_decode();
+    if (ex.cpu_moe) {
+        const Status stopped = ex.cpu_moe->shutdown();
+        if (first_error.ok()) first_error = stopped;
+    }
     ex.cpu_moe.reset();
     if (ex.mcu_mtp_runtime != nullptr && ex.config.destroy_mcu_mtp != nullptr) {
         const Status st = ex.config.destroy_mcu_mtp(std::exchange(ex.mcu_mtp_runtime, nullptr));
@@ -4596,6 +4611,8 @@ Result<BatchExecutionOutput> complete_batch(
             __FILE__, __LINE__);
     }
     auto poison_pending = [&]() noexcept {
+        const auto released = executor.release_resident_decode();
+        if (!released.ok()) std::fprintf(stderr, "resident decode shutdown failed: %s\n", released.message().c_str());
         for (uint32_t i = 0; i < pending.commit_count; ++i) {
             poison_if_current(pending.commits[i].sequence, pending.commits[i].handle);
         }
@@ -4728,6 +4745,8 @@ Status release_pending_batch_async(
                                    __FILE__, __LINE__);
     }
     auto poison_pending = [&]() noexcept {
+        const auto released = executor.release_resident_decode();
+        if (!released.ok()) std::fprintf(stderr, "resident decode shutdown failed: %s\n", released.message().c_str());
         for (uint32_t i = 0; i < pending.commit_count; ++i) {
             poison_if_current(pending.commits[i].sequence, pending.commits[i].handle);
         }
@@ -4794,10 +4813,17 @@ Result<PendingBatch> submit_batch(
     const ExecuteBatchOptions& options) {
     if (executor.kv_pool != nullptr && executor.kv_pool->has_pending_host_epoch_updates()) {
         Status st = executor.kv_pool->sync_host_page_epochs(stream);
-        if (!st.ok()) return st;
+        if (!st.ok()) {
+            const auto released = executor.release_resident_decode();
+            return released.ok() ? st : released;
+        }
     }
-    return submit_co_batch(
-        executor, batch, stream, options);
+    auto result = submit_co_batch(executor, batch, stream, options);
+    if (!result.ok() && executor.active_submission_id == 0u) {
+        const Status released = executor.release_resident_decode();
+        if (!released.ok()) return released;
+    }
+    return result;
 }
 
 Result<BatchExecutionOutput> execute_batch(

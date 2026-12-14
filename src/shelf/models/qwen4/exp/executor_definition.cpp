@@ -101,6 +101,8 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
     exec_config.stop_tokens = cfg.stop_tokens;
     if (qwen4::qwen4_35b_megakernel_capable(cfg, model.weights())) {
         exec_config.custom_decode.dispatch_tag = 2u;
+        exec_config.custom_decode.resident_eligible = &qwen4::mcu_batch_decode_eligible;
+        exec_config.custom_decode.release_resident = &qwen4::release_qwen4_35b_mcu_batch;
         exec_config.custom_decode.whole_program_dispatch =
             &::shelf::qwen4::try_qwen4_35b_megakernel_single;
         exec_config.custom_decode.tp_whole_program_dispatch =

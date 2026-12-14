@@ -95,6 +95,7 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | --- | --- | --- | --- |
 | `SHELF_GRAPH_VERIFY` | `1` | runtime | `0` で DFlash2 / MTP の verify HIP graph 実行を無効にする |
 | `SHELF_TP_HIP_GRAPH_VERIFY` | 未設定（`M <= 64` で有効） | runtime | マルチ GPU の `ExecutionRole::Verify` に対する TP HIP Graph を制御する。未設定は `actual_rows <= 64` で有効、`1` で行数上限なし、`0` で無効 |
+| `SHELF_MCU_BATCH_DECODE` | `0` | runtime | `1` で Qwen4-35B-A3B の単一 GPU、純粋なデコード 1～4 リクエストに GPU-MCU を使う。RotG4・BF16・FP8 KV に対応。標準の HIP Graph より遅くなる場合がある。[適用条件](../developer/gpu_mcu_formal_verification.md#qwen4-35b-a3b-のバッチデコード) |
 | `SHELF_MCU_MTP` | `0` | compute 単発 | Qwen4-35B-A3B の実験用。単一 GPU の貪欲生成で `1` は検証、`2` は条件を満たす場合にドラフトと検証の反復も GPU で制御する。[使用条件](compute.md#gpu-mcu-による-mtp-の実験) |
 | `SHELF_MCU_DRY_MULTIPLIER` | `0` | compute 単発 | GPU-MCU MTP で反復に課すペナルティの倍率。正の有限値で有効 |
 | `SHELF_MCU_DRY_BASE` | `1.75` | compute 単発 | DRY の底。1 以上の有限値 |

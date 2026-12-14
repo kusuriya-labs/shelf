@@ -5,6 +5,9 @@
 namespace shelf::qwen4 {
 
 struct Qwen4_35bMegakernelCache;
+bool mcu_batch_decode_eligible(const execution::HostExecutionContext& ctx) noexcept;
+Status release_qwen4_35b_mcu_batch(void* cache) noexcept;
+uint64_t qwen4_35b_mcu_batch_steps(const Qwen4_35bMegakernelCache* cache) noexcept;
 
 Status destroy_qwen4_35b_megakernel_cache(Qwen4_35bMegakernelCache* cache) noexcept;
 Status destroy_qwen4_35b_megakernel_cache_opaque(void* cache) noexcept;
