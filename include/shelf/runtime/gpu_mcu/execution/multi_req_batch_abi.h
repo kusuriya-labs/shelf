@@ -25,6 +25,11 @@ inline constexpr uint32_t kMultiReqR9700MaxCoopPerWgp = 4u;
 inline constexpr uint32_t kMultiReqR9700MaxCoopGrid = 124u;
 inline constexpr uint32_t kMultiReqMaxStopTokens = 8u;
 inline constexpr uint32_t kMultiReqDefaultOutputRingCap = 256u;
+inline constexpr uint32_t kMultiReqMaxBurstSteps = 32u;
+inline constexpr uint32_t kMultiReqDefaultBurstSteps = 16u;
+inline constexpr uint32_t kMultiReqInt8LmHeadBlocks = 216u;
+inline constexpr uint32_t kMultiReqMaxPleHeads = 64u;
+inline constexpr uint32_t kMultiReqMaxPleTail = 8u;
 
 inline constexpr const char* kGpuMcuQwen4BatchDecodeRotG4G124Symbol =
     "shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4_g124";
@@ -40,6 +45,12 @@ inline constexpr const char* kGpuMcuQwen4BatchDecodeFp8G128Symbol =
     "shelf_gpu_mcu_qwen4_35b_batch_decode_fp8_g128";
 inline constexpr const char* kGpuMcuQwen4BatchDecodeFinalizeSymbol =
     "shelf_gpu_mcu_qwen4_35b_batch_decode_finalize";
+inline constexpr const char* kGpuMcuQwen4BatchLmHeadInt8W32Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_lm_head_int8_w32";
+inline constexpr const char* kGpuMcuQwen4BatchPleGatherSymbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_ple_gather";
+inline constexpr const char* kGpuMcuQwen4BatchLoopStepSymbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_loop_step";
 
 GpuMcuWorkerImage gpu_mcu_qwen4_batch_decode_image();
 GpuMcuWorkerImage gpu_mcu_qwen4_batch_decode_g128_image();
@@ -121,7 +132,127 @@ struct alignas(16) McuMultiReqFinalizeArgs {
 static_assert(alignof(McuMultiReqFinalizeArgs) == 16);
 static_assert(sizeof(McuMultiReqFinalizeArgs) <= 256);
 
+struct alignas(16) McuMultiReqInt8LmHeadArgs {
+    const uint16_t* hidden = nullptr;
+    const uint8_t* codes = nullptr;
+    const uint16_t* scales = nullptr;
+    float* block_max_val = nullptr;
+    int32_t* block_max_id = nullptr;
+    uint32_t* active_blocks_out = nullptr;
+    uint32_t rows = 0u;
+    uint32_t vocab = 0u;
+    uint32_t hidden_size = 0u;
+    uint32_t hidden_row_stride = 0u;
+    uint32_t num_blocks = 0u;
+    uint32_t reserved0 = 0u;
+};
+
+static_assert(alignof(McuMultiReqInt8LmHeadArgs) == 16);
+static_assert(sizeof(McuMultiReqInt8LmHeadArgs) <= 128);
+
+struct alignas(16) McuMultiReqPleGatherArgs {
+    const void* ngram_heads = nullptr;
+    const int32_t* current_tokens = nullptr;
+    uint16_t* output = nullptr;
+    uint32_t rows = 0u;
+    uint32_t head_count = 0u;
+    uint32_t row_width = 0u;
+    uint32_t output_row_stride = 0u;
+    uint32_t ngram_size = 0u;
+    uint32_t heads_per_ngram = 0u;
+    int32_t eos_token_id = 0;
+    uint32_t all_heads_4bit = 1u;
+    uint32_t prefix_tail_len[kMultiReqPrimaryMaxConcurrency]{};
+    int32_t prefix_tail[kMultiReqPrimaryMaxConcurrency][kMultiReqMaxPleTail]{};
+    int64_t layer_multipliers[kMultiReqMaxPleTail]{};
+    int64_t head_vocab_sizes[kMultiReqMaxPleHeads]{};
+};
+
+static_assert(alignof(McuMultiReqPleGatherArgs) == 16);
+
+enum class McuMultiReqStopReason : uint32_t {
+    MaxSteps = 0u,
+    Eos = 1u,
+    MaxTokens = 2u,
+    KvLimit = 3u,
+    DeviceError = 4u,
+    InvalidArgs = 5u,
+};
+
+struct alignas(64) McuMultiReqLoopState {
+    int32_t step_tokens[kMultiReqMaxBurstSteps][kMultiReqPrimaryMaxConcurrency]{};
+    uint32_t steps_executed = 0u;
+    uint32_t max_steps = 0u;
+    uint32_t stop_reason = 0u;
+    uint32_t eos_mask = 0u;
+    uint32_t max_tok_mask = 0u;
+    uint32_t active_mask_after = 0u;
+    uint32_t status_code = 0u;
+    uint32_t reserved0 = 0u;
+};
+
+static_assert(alignof(McuMultiReqLoopState) == 64);
+
+struct alignas(16) McuMultiReqLoopStepArgs {
+    const float* refine_max_val = nullptr;
+    const int32_t* refine_max_id = nullptr;
+    const uint32_t* unique_count = nullptr;
+    const uint16_t* final_hidden_src = nullptr;
+    uint16_t* output_hidden_dst = nullptr;
+    int32_t* sampled_tokens_out = nullptr;
+    int32_t* output_ring_base = nullptr;
+    McuMultiReqStepOutput* step_out = nullptr;
+    McuMultiReqLoopState* loop_state = nullptr;
+    int32_t* decode_tokens_dev = nullptr;
+    uint32_t* decode_positions_dev = nullptr;
+    uint32_t* decode_rope_positions_dev = nullptr;
+    McuMultiReqPleGatherArgs* ple_args = nullptr;
+    uint32_t* loop_continue_flag = nullptr;
+    const uint32_t* error_word = nullptr;
+    uint32_t max_unique = 0u;
+    uint32_t active_rows = 0u;
+    uint32_t active_mask = 0u;
+    uint32_t output_ring_cap = 0u;
+    uint32_t output_ring_slots = 0u;
+    uint32_t hidden_size = 0u;
+    uint32_t stop_token_count = 0u;
+    uint32_t max_steps = 1u;
+    uint32_t cur_step = 0u;
+    uint32_t reserved0 = 0u;
+    int32_t stop_tokens[kMultiReqMaxStopTokens]{};
+    uint32_t row_slot_index[kMultiReqPrimaryMaxConcurrency]{};
+    uint32_t row_ring_slot[kMultiReqPrimaryMaxConcurrency]{};
+    uint32_t row_ring_pos[kMultiReqPrimaryMaxConcurrency]{};
+    uint32_t row_remaining_tokens[kMultiReqPrimaryMaxConcurrency]{};
+    uint32_t row_ignore_eos[kMultiReqPrimaryMaxConcurrency]{};
+    uint32_t row_kv_steps_left[kMultiReqPrimaryMaxConcurrency]{};
+};
+
+static_assert(alignof(McuMultiReqLoopStepArgs) == 16);
+
 #if !defined(SHELF_GPU_MCU_HSACO)
+
+struct McuMultiReqBurstContext {
+    uint32_t max_burst_steps = 1u;
+    uint32_t stop_token_count = 0u;
+    int32_t stop_tokens[kMultiReqMaxStopTokens]{};
+    int32_t initial_tokens[kMultiReqPrimaryMaxConcurrency]{};
+    uint32_t initial_positions[kMultiReqPrimaryMaxConcurrency]{};
+    uint32_t initial_rope_positions[kMultiReqPrimaryMaxConcurrency]{};
+    uint32_t row_remaining_tokens[kMultiReqPrimaryMaxConcurrency]{};
+    uint32_t row_ignore_eos[kMultiReqPrimaryMaxConcurrency]{};
+    uint32_t row_kv_steps_left[kMultiReqPrimaryMaxConcurrency]{};
+    bool has_mcu_ple = false;
+    McuMultiReqPleGatherArgs ple_gather{};
+
+    bool executed = false;
+    uint32_t steps_executed = 0u;
+    uint32_t stop_reason = 0u;
+    uint32_t eos_mask = 0u;
+    uint32_t max_tok_mask = 0u;
+    uint32_t active_mask_after = 0u;
+    int32_t step_tokens[kMultiReqMaxBurstSteps][kMultiReqPrimaryMaxConcurrency]{};
+};
 
 enum class MultiReqCheckError : uint32_t {
     Ok = 0u,

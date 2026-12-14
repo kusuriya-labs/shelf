@@ -1,4 +1,7 @@
 #include <shelf/runtime/continuous_batcher.h>
+#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_options.h>
+#include <shelf/runtime/logit_bias.h>
+#include <shelf/runtime/tp/tp_argmax.h>
 #include <shelf/inference/execution/selectors/gdn_conv_selector.h>
 #include <shelf/inference/execution/selectors/gdn_recurrence_selector.h>
 #include <shelf/runtime/dflash2/dflash2_adaptive_batch.h>
@@ -2047,11 +2050,233 @@ Result<StepResult> ContinuousBatcher::step() {
     const auto exec_started = std::chrono::steady_clock::now();
     const bool bt_decode = plan.batch.num_tokens == plan.batch.num_requests;
     plan.batch.sampled_ids_only = config_.sampled_ids_only;
+
+    ::shelf::runtime::gpu_mcu::McuMultiReqBurstContext mcu_burst{};
+    bool mcu_burst_armed = false;
+    std::array<uint32_t, ::shelf::runtime::gpu_mcu::kMultiReqPrimaryMaxConcurrency> mcu_burst_base_pos{};
+    std::array<uint32_t, ::shelf::runtime::gpu_mcu::kMultiReqPrimaryMaxConcurrency> mcu_burst_old_blocks{};
+    uint32_t mcu_burst_reserved = 0u;
+    auto rollback_mcu_burst_reservations = [&]() {
+        Status first = Status::make_ok();
+        for (uint32_t i = 0u; i < mcu_burst_reserved; ++i) {
+            RuntimeRequest* r = resolve(plan.scheduled_requests[i]);
+            if (r != nullptr && r->sequence.is_allocated()) {
+                const auto st = rollback_sequence_append(r->sequence, mcu_burst_old_blocks[i], stream_);
+                if (!st.ok() && first.ok()) first = st;
+            }
+        }
+        mcu_burst_reserved = 0u;
+        return first;
+    };
+    if (gpu_mcu::mcu_batch_decode_enabled() && executor_.config.custom_decode.resident_eligible) {
+        const uint32_t min_rows = gpu_mcu::mcu_batch_decode_min_rows();
+        const uint32_t burst_cap = gpu_mcu::mcu_batch_decode_burst_cap();
+        const uint32_t nreq = plan.batch.num_requests;
+        const bool pure_decode_burst_candidate =
+            burst_cap >= 2u && !kv_pool_.is_tiered() &&
+            config_.sampled_ids_only &&
+            !executor_.config.stage.enabled &&
+            executor_.tp_schedules.empty() &&
+            tp_batch_hook_ == nullptr &&
+            !dflash2_available() &&
+            !config_.ngram.enabled &&
+            prefix_cache_ == nullptr &&
+            !::shelf::runtime::logit_bias_enabled() &&
+            !ja_langmix_guard_enabled() &&
+            verify_options.empty() &&
+            queued_count() == 0u &&
+            nreq >= min_rows &&
+            nreq <= ::shelf::runtime::gpu_mcu::kMultiReqPrimaryMaxConcurrency &&
+            plan.batch.num_tokens == nreq &&
+            plan.batch.num_decode_requests == nreq &&
+            plan.batch.num_prefill_requests == 0u &&
+            plan.batch.num_verify_requests == 0u &&
+            config_.page_tokens != 0u;
+        if (pure_decode_burst_candidate) {
+            bool all_ok = true;
+            uint32_t safe_steps = burst_cap;
+            uint32_t stop_cnt = 0u;
+            bool need_eos_check = false;
+            for (const int32_t id : config_.eos_token_ids) {
+                if (id >= 0) {
+                    if (stop_cnt < ::shelf::runtime::gpu_mcu::kMultiReqMaxStopTokens) {
+                        mcu_burst.stop_tokens[stop_cnt++] = id;
+                    } else {
+                        stop_cnt = ::shelf::runtime::gpu_mcu::kMultiReqMaxStopTokens + 1u;
+                        break;
+                    }
+                }
+            }
+            const bool need_ple = static_cast<bool>(executor_.external_input_preparer);
+            if (need_ple && (!executor_.external_input_mcu_ple_provider ||
+                             !executor_.external_input_mcu_ple_advance)) {
+                all_ok = false;
+            }
+            for (uint32_t r = 0u; all_ok && r < nreq; ++r) {
+                const auto& sched = plan.scheduled_requests[r];
+                RuntimeRequest* req = resolve(sched);
+                if (req == nullptr || req->state != RequestState::Active ||
+                    !req->sequence.is_usable() || req->sequence.is_ring() ||
+                    !sched.compute_logits || !sched.sample ||
+                    sched.token_bitmask != nullptr || req->token_bitmask != nullptr ||
+                    thinking_budget_enabled(*req) || req->post_thinking.config.enabled ||
+                    req->generated_tokens >= req->max_new_tokens ||
+                    req->sequence.position >= req->sequence.max_seq_len) {
+                    all_ok = false;
+                    break;
+                }
+                const SamplingConfig sc = active_sampling(*req);
+                if (sc.presence_penalty != 0.0f) {
+                    all_ok = false;
+                    break;
+                }
+                ::shelf::runtime::TpGreedyProbe probe;
+                probe.temperature = sc.temperature;
+                probe.top_p = sc.top_p;
+                probe.min_p = sc.min_p;
+                probe.presence_penalty = 0.0f;
+                probe.top_k = sc.top_k;
+                probe.has_token_bitmask = false;
+                if (!::shelf::runtime::tp_greedy_argmax_eligible(probe)) {
+                    all_ok = false;
+                    break;
+                }
+                if (!req->ignore_eos) need_eos_check = true;
+                const uint32_t rem_tok = req->max_new_tokens - req->generated_tokens;
+                const uint32_t rem_seq = req->sequence.max_seq_len - req->sequence.position;
+                safe_steps = std::min(safe_steps, std::min(rem_tok, rem_seq));
+                mcu_burst_base_pos[r] = req->sequence.position;
+                mcu_burst.initial_tokens[r] = plan.token_ids[sched.token_begin];
+                mcu_burst.initial_positions[r] = req->sequence.position;
+                mcu_burst.initial_rope_positions[r] = req->sequence.position;
+                mcu_burst.row_remaining_tokens[r] = rem_tok;
+                mcu_burst.row_ignore_eos[r] = req->ignore_eos ? 1u : 0u;
+                if (need_ple) {
+                    ::shelf::execution::McuPleGatherDesc pd{};
+                    if (!executor_.external_input_mcu_ple_provider(
+                            req->sequence.slot, req->sequence.position, pd)) {
+                        all_ok = false;
+                        break;
+                    }
+                    if (pd.ngram_size < 2u || pd.ngram_size > gpu_mcu::kMultiReqMaxPleTail ||
+                        pd.prefix_tail_len >= pd.ngram_size || !pd.ngram_heads ||
+                        !pd.head_count || pd.head_count > gpu_mcu::kMultiReqMaxPleHeads ||
+                        uint64_t{pd.heads_per_ngram} * (pd.ngram_size - 1u) != pd.head_count ||
+                        uint64_t{pd.head_count} * pd.row_width != executor_.input_hidden.dim(1) ||
+                        (r && pd.ngram_heads != mcu_burst.ple_gather.ngram_heads)) {
+                        all_ok = false;
+                        break;
+                    }
+                    if (r == 0u) {
+                        mcu_burst.ple_gather.ngram_heads = pd.ngram_heads;
+                        mcu_burst.ple_gather.head_count = pd.head_count;
+                        mcu_burst.ple_gather.row_width = pd.row_width;
+                        mcu_burst.ple_gather.output_row_stride = pd.head_count * pd.row_width;
+                        mcu_burst.ple_gather.ngram_size = pd.ngram_size;
+                        mcu_burst.ple_gather.heads_per_ngram = pd.heads_per_ngram;
+                        mcu_burst.ple_gather.eos_token_id = pd.eos_token_id;
+                        mcu_burst.ple_gather.all_heads_4bit = 1u;
+                        for (uint32_t i = 0u; i < ::shelf::runtime::gpu_mcu::kMultiReqMaxPleTail; ++i) {
+                            mcu_burst.ple_gather.layer_multipliers[i] = pd.layer_multipliers[i];
+                        }
+                        for (uint32_t i = 0u; i < ::shelf::runtime::gpu_mcu::kMultiReqMaxPleHeads; ++i) {
+                            mcu_burst.ple_gather.head_vocab_sizes[i] = pd.head_vocab_sizes[i];
+                        }
+                    }
+                    mcu_burst.ple_gather.prefix_tail_len[r] = pd.prefix_tail_len;
+                    for (uint32_t i = 0u; i < ::shelf::runtime::gpu_mcu::kMultiReqMaxPleTail; ++i) {
+                        mcu_burst.ple_gather.prefix_tail[r][i] = pd.prefix_tail[i];
+                    }
+                }
+            }
+            if (need_eos_check && stop_cnt > ::shelf::runtime::gpu_mcu::kMultiReqMaxStopTokens) {
+                all_ok = false;
+            }
+            if (all_ok && safe_steps >= 2u) {
+                const uint32_t avail_pages = kv_pool_.num_free_pages();
+                while (safe_steps >= 2u) {
+                    uint64_t need_pages = 0u;
+                    for (uint32_t r = 0u; r < nreq; ++r) {
+                        RuntimeRequest* req = resolve(plan.scheduled_requests[r]);
+                        need_pages += additional_kv_pages(
+                            req->sequence.position,
+                            static_cast<uint32_t>(req->sequence.block_table.size()),
+                            safe_steps, config_.page_tokens);
+                    }
+                    if (need_pages <= avail_pages) {
+                        if (!banker_mode) break;
+                        auto projected = build_kv_banker_state();
+                        bool banker_ok = true;
+                        for (uint32_t r = 0u; r < nreq && banker_ok; ++r) {
+                            RuntimeRequest* req = resolve(plan.scheduled_requests[r]);
+                            const uint32_t add = additional_kv_pages(
+                                req->sequence.position,
+                                static_cast<uint32_t>(req->sequence.block_table.size()),
+                                safe_steps, config_.page_tokens);
+                            if (add == 0u) continue;
+                            std::size_t proc_idx = 0u;
+                            bool found = false;
+                            for (const auto* ar : active) {
+                                if (ar->state != RequestState::Active) continue;
+                                if (ar->id == req->id) {
+                                    found = true;
+                                    break;
+                                }
+                                ++proc_idx;
+                            }
+                            if (!found || !can_grant_pages(projected, proc_idx, add)) {
+                                banker_ok = false;
+                                break;
+                            }
+                            projected.available_pages -= add;
+                            projected.processes[proc_idx].allocated_pages += add;
+                        }
+                        if (banker_ok) break;
+                    }
+                    --safe_steps;
+                }
+            }
+            if (all_ok && safe_steps >= 2u) {
+                bool reserved_ok = true;
+                for (uint32_t r = 0u; r < nreq; ++r) {
+                    RuntimeRequest* req = resolve(plan.scheduled_requests[r]);
+                    mcu_burst_old_blocks[r] = static_cast<uint32_t>(req->sequence.block_table.size());
+                    Status rst = reserve_sequence_append(req->sequence, safe_steps, stream_);
+                    if (!rst.ok()) {
+                        reserved_ok = false;
+                        break;
+                    }
+                    ++mcu_burst_reserved;
+                    const uint64_t cap_toks =
+                        static_cast<uint64_t>(req->sequence.block_table.size()) * config_.page_tokens;
+                    mcu_burst.row_kv_steps_left[r] =
+                        cap_toks > req->sequence.position
+                            ? static_cast<uint32_t>(cap_toks - req->sequence.position)
+                            : 0u;
+                }
+                if (reserved_ok) {
+                    mcu_burst.max_burst_steps = safe_steps;
+                    mcu_burst.stop_token_count = need_eos_check ? stop_cnt : 0u;
+                    mcu_burst.has_mcu_ple = need_ple;
+                    mcu_burst_armed = true;
+                } else {
+                    const auto st = rollback_mcu_burst_reservations();
+                    if (!st.ok()) return quarantine_outputs(plan, 0, st);
+                }
+            }
+        }
+    }
+
     auto exec_result = [&]() -> Result<BatchExecutionOutput> {
         schedule_next_ple_prefetch();
         if (tp_batch_hook_ != nullptr) {
             return verify_options.empty() ? tp_batch_hook_->on_execute(plan.batch)
                                           : tp_batch_hook_->on_execute(plan.batch, verify_options.data());
+        }
+        if (mcu_burst_armed) {
+            ExecuteBatchOptions burst_opt{};
+            burst_opt.mcu_batch_burst = &mcu_burst;
+            return execute_batch(executor_, plan.batch, stream_, burst_opt);
         }
         if (verify_options.empty()) return execute_batch(executor_, plan.batch, stream_);
         return execute_batch(executor_, plan.batch, stream_, verify_options.front());
@@ -2094,8 +2319,8 @@ Result<StepResult> ContinuousBatcher::step() {
         }
     }
     if (!exec_result.ok()) {
+        Status first_error = mcu_burst_armed ? rollback_mcu_burst_reservations() : Status::make_ok();
         rollback_pending_captures();
-        Status first_error = Status::make_ok();
         for (auto& scheduled : plan.scheduled_requests) {
             if (!scheduled.sequence->is_poisoned()) {
                 continue;
@@ -2115,6 +2340,60 @@ Result<StepResult> ContinuousBatcher::step() {
     }
 
     BatchExecutionOutput output = exec_result.release();
+
+    if (mcu_burst_armed) {
+        const uint32_t done = mcu_burst.executed ? mcu_burst.steps_executed : 1u;
+        for (uint32_t r = 0u; r < plan.batch.num_requests; ++r) {
+            RuntimeRequest* req = resolve(plan.scheduled_requests[r]);
+            if (!req || done == 0u || done > mcu_burst.max_burst_steps ||
+                req->sequence.position != mcu_burst_base_pos[r] + done) {
+                return quarantine_outputs(plan, 0, Status::invalid_state(
+                    "invalid MCU burst commit position", __FILE__, __LINE__));
+            }
+            if (mcu_burst.executed) {
+                for (uint32_t s = 0u; s < done; ++s) {
+                    const int32_t tok = mcu_burst.step_tokens[s][r];
+                    if (tok < 0 || (s + 1u < done && !req->ignore_eos &&
+                                    shelf::scheduling::is_stop_token(config_.eos_token_ids, tok))) {
+                        return quarantine_outputs(plan, 0, Status::invalid_state(
+                            "invalid MCU burst token sequence", __FILE__, __LINE__));
+                    }
+                }
+            }
+            const auto st = spec_trim_kv_to_position(req->sequence, config_.page_tokens, stream_);
+            if (!st.ok()) return quarantine_outputs(plan, 0, st);
+        }
+    }
+    if (mcu_burst_armed && mcu_burst.executed) {
+        const uint32_t steps_done = mcu_burst.steps_executed;
+        const uint32_t nreq = plan.batch.num_requests;
+        Status first_error = Status::make_ok();
+        std::array<int32_t, ::shelf::runtime::gpu_mcu::kMultiReqMaxBurstSteps> fed_tokens{};
+        for (uint32_t r = 0u; r < nreq; ++r) {
+            RuntimeRequest* req = resolve(plan.scheduled_requests[r]);
+            if (mcu_burst.has_mcu_ple && executor_.external_input_mcu_ple_advance) {
+                fed_tokens[0] = mcu_burst.initial_tokens[r];
+                for (uint32_t s = 1u; s < steps_done; ++s) {
+                    fed_tokens[s] = mcu_burst.step_tokens[s - 1u][r];
+                }
+                executor_.external_input_mcu_ple_advance(
+                    req->sequence.slot, mcu_burst_base_pos[r],
+                    std::span<const int32_t>(fed_tokens.data(), steps_done));
+            }
+            for (uint32_t s = 0u; s < steps_done; ++s) {
+                const int32_t tok = mcu_burst.step_tokens[s][r];
+                const CommitAction action = commit_sampled_token(*req, tok, config_.eos_token_ids);
+                if (action == CommitAction::Finished) {
+                    const Status fst = finish_request(*req, req->finish_reason, stream_);
+                    if (!fst.ok() && first_error.ok()) first_error = fst;
+                    break;
+                }
+            }
+        }
+        if (!first_error.ok()) return first_error;
+        record_adaptive_actual();
+        return StepResult{true, steps_done * nreq + dflash_tokens, nreq + dflash_requests};
+    }
 
     auto* host_sampled = static_cast<int32_t*>(executor_.host_sampled_staging);
     if (output.num_outputs > executor_.host_sampled_staging_bytes / sizeof(int32_t)) {

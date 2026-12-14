@@ -10,8 +10,6 @@
 
 namespace shelf::qwen4 {
 
-bool mcu_batch_decode_enabled() noexcept;
-
 Status warmup_qwen4_35b_mcu_batch_decode(int device, void*& runtime);
 
 Result<bool> try_launch_qwen4_35b_mcu_batch_decode(

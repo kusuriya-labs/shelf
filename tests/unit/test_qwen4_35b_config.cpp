@@ -28,6 +28,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -709,8 +710,20 @@ void test_qwen4_35b_full_lowering_and_mtp() {
     {
         auto i8_lm_head_weights = weights;
         i8_lm_head_weights.lm_head.encoding = shelf::weights::MatrixEncoding::Int8W32;
+        const char* key = "SHELF_MCU_BATCH_DECODE";
+        const char* prior = std::getenv(key);
+        const std::string saved = prior ? prior : "";
+        unsetenv(key);
         check(!shelf::qwen4::qwen4_35b_megakernel_capable(config, i8_lm_head_weights),
-              "Int8W32 lm_head is not megakernel capable");
+              "Int8W32 lm_head default path");
+        setenv(key, "0", 1);
+        check(!shelf::qwen4::qwen4_35b_megakernel_capable(config, i8_lm_head_weights),
+              "Int8W32 lm_head explicit off");
+        setenv(key, "1", 1);
+        check(shelf::qwen4::qwen4_35b_megakernel_capable(config, i8_lm_head_weights),
+              "Int8W32 lm_head opt-in");
+        if (prior) setenv(key, saved.c_str(), 1);
+        else unsetenv(key);
     }
     {
         auto fp8_weights = weights;

@@ -8,7 +8,7 @@
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
-#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
+#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_options.h>
 #include <shelf/runtime/logit_bias.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
@@ -23,12 +23,12 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <unordered_set>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <unordered_set>
 
 namespace shelf::qwen4 {
 namespace {
@@ -42,15 +42,22 @@ using ::shelf::runtime::KernelId;
 using ::shelf::runtime::Program;
 using ::shelf::runtime::WeightSlot;
 
-constexpr uint32_t kBatchPlanNodes = 16u;
-constexpr uint32_t kBatchFullStartPc = 0u;
-constexpr uint32_t kBatchBackboneStartPc = 8u;
-constexpr uint32_t kBatchEndPc = 12u;
-constexpr uint32_t kBatchVariants = 9u;
-constexpr uint32_t kBatchPtrSlots = 3u;
+constexpr uint32_t kBatchPlanNodes = 24u;
+constexpr uint32_t kBatchHsStartPc = 1u;
+constexpr uint32_t kBatchInt8StartPc = 11u;
+constexpr uint32_t kBatchBackboneStartPc = 16u;
+constexpr uint32_t kBatchEndPc = 19u;
+constexpr uint32_t kBatchVariants = 12u;
+constexpr uint32_t kBatchPtrSlots = 7u;
 constexpr uint32_t kBatchGrid = mcu::kMultiReqR9700MaxCoopGrid;
 constexpr uint32_t kBatchKernargSlots = 16u;
 constexpr std::size_t kBatchSlotStride = 512u;
+
+enum class BatchTailMode : uint8_t {
+    HipBackboneOnly = 0u,
+    HeadScreenExl3 = 1u,
+    Int8W32 = 2u,
+};
 
 inline std::size_t align_up_256(std::size_t v) noexcept {
     return (v + 255u) & ~std::size_t{255u};
@@ -78,8 +85,9 @@ inline std::size_t head_screen_unique_count_offset(
 }
 
 bool batch_pages_disjoint(const HostExecutionContext& ctx,
-                          const krn::Qwen4_35bMegakernelArgs& args) {
-    if (!ctx.scheduled_requests) return false;
+                          const krn::Qwen4_35bMegakernelArgs& args,
+                          uint32_t max_steps) {
+    if (!ctx.scheduled_requests || max_steps == 0u) return false;
     const bool bf16 = args.kv_dtype == krn::KVCacheDType::BF16;
     const uint32_t page_tokens = bf16 ? args.kv_bf16.page_tokens : args.rotg4_page_tokens;
     const uint32_t page_count = bf16 ? args.kv_bf16.num_pages : args.rotg4_num_pages;
@@ -91,8 +99,11 @@ bool batch_pages_disjoint(const HostExecutionContext& ctx,
         if (!seq || !seq->is_usable() || seq->is_ring() ||
             !::shelf::runtime::request_handle_equal(seq->request_handle(), req.request_handle) ||
             req.prefix_length != seq->position ||
-            req.prefix_length / page_tokens >= seq->block_table.size() ||
-            seq->block_table.size() > args.table.block_table_stride) return false;
+            (static_cast<uint64_t>(req.prefix_length) + max_steps - 1ull) / page_tokens >=
+                seq->block_table.size() ||
+            seq->block_table.size() > args.table.block_table_stride) {
+            return false;
+        }
         for (const auto page : seq->block_table) {
             if (page >= page_count || !pages.insert(page).second) return false;
         }
@@ -100,7 +111,7 @@ bool batch_pages_disjoint(const HostExecutionContext& ctx,
     return true;
 }
 
-bool batch_greedy_head_eligible(const HostExecutionContext& ctx) noexcept {
+bool batch_greedy_sampling_eligible(const HostExecutionContext& ctx) noexcept {
     if (!ctx.sampled_ids_only || ctx.value_trace ||
         ::shelf::runtime::logit_bias_enabled() ||
         ctx.has_presence_penalty ||
@@ -111,11 +122,7 @@ bool batch_greedy_head_eligible(const HostExecutionContext& ctx) noexcept {
         ctx.staged_request_count != ctx.actual_rows ||
         ctx.external_output_count < 3u ||
         ctx.external_outputs == nullptr ||
-        ctx.external_outputs[2] == nullptr ||
-        ctx.head_screen_codes == nullptr ||
-        ctx.head_screen_scales == nullptr ||
-        ctx.head_screen_source == nullptr ||
-        ctx.head_screen_mode != krn::HeadScreenMode::Bit3) {
+        ctx.external_outputs[2] == nullptr) {
         return false;
     }
     for (uint32_t i = 0u; i < ctx.staged_request_count; ++i) {
@@ -139,6 +146,15 @@ struct alignas(64) McuBatchDecodePayload {
     krn::Qwen4_35bMegakernelArgs decode_args{};
     mcu::McuHeadScreenVerifyArgs head_args{};
     mcu::McuMultiReqFinalizeArgs finalize_args{};
+    mcu::McuMultiReqInt8LmHeadArgs int8_lm_args{};
+    mcu::McuMultiReqPleGatherArgs ple_args{};
+    mcu::McuMultiReqLoopStepArgs loop_step_args{};
+    int32_t decode_tokens_dev[mcu::kMultiReqPrimaryMaxConcurrency]{};
+    uint32_t decode_positions_dev[mcu::kMultiReqPrimaryMaxConcurrency]{};
+    uint32_t decode_rope_positions_dev[mcu::kMultiReqPrimaryMaxConcurrency]{};
+    uint32_t decode_slots_dev[mcu::kMultiReqPrimaryMaxConcurrency]{};
+    uint32_t int8_active_blocks_dev = 0u;
+    uint32_t loop_continue_flag = 0u;
 };
 
 struct McuBatchDecodeRuntime {
@@ -157,6 +173,9 @@ struct McuBatchDecodeRuntime {
     mcu::GpuMcuAqlCodeObject co_hs_pick;
     mcu::GpuMcuAqlCodeObject co_hs_dedup;
     mcu::GpuMcuAqlCodeObject co_hs_refine_argmax;
+    mcu::GpuMcuAqlCodeObject co_lm_head_int8;
+    mcu::GpuMcuAqlCodeObject co_ple_gather;
+    mcu::GpuMcuAqlCodeObject co_loop_step;
     mcu::GpuMcuFsm fsm;
 
     void* vram_kernarg = nullptr;
@@ -185,14 +204,21 @@ struct McuBatchDecodeRuntime {
     int32_t* dev_output_ring = nullptr;
     mcu::McuMultiReqStepOutput* host_step_out = nullptr;
     mcu::McuMultiReqStepOutput* dev_step_out = nullptr;
+    mcu::McuMultiReqLoopState* host_loop_state = nullptr;
+    mcu::McuMultiReqLoopState* dev_loop_state = nullptr;
 
+    uint32_t int8_grid_limit = 0u;
+    uint32_t refine_chain_limit = 0u;
     uint32_t last_bind_rows = 0u;
     uint16_t last_bind_var = 0xFFFFu;
     uint32_t last_bind_vocab = 0u;
     uint32_t last_bind_hidden = 0u;
     uint32_t last_bind_max_unique = 0u;
     uint32_t active_batch_grid = kBatchGrid;
-    bool last_bind_full = false;
+    uint32_t last_bind_int8_blocks = 0u;
+    uint32_t last_bind_ple_blocks = 0u;
+    bool last_bind_ple_enabled = false;
+    BatchTailMode last_bind_mode = BatchTailMode::HipBackboneOnly;
     bool bindings_uploaded = false;
 
     std::array<uint64_t, mcu::kMultiReqMaxSlots> ring_seq_key{};
@@ -265,6 +291,37 @@ struct McuBatchDecodeRuntime {
                 return Status::invalid_state("MCU decode grid exceeds worker capacity", __FILE__, __LINE__);
             }
         }
+        auto occupancy = [](hipModule_t mod, const char* symbol, int threads) -> uint32_t {
+            hipFunction_t fn = nullptr;
+            int blocks = 0;
+            if (hipModuleGetFunction(&fn, mod, symbol) != hipSuccess ||
+                hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, threads, 0) != hipSuccess ||
+                blocks < 1) return 0u;
+            return static_cast<uint32_t>(blocks);
+        };
+        hipModule_t tail = nullptr;
+        if (hipModuleLoadData(&tail, img_bd_g124.data) != hipSuccess) {
+            (void)shutdown();
+            return Status::invalid_state("cannot inspect MCU batch tail", __FILE__, __LINE__);
+        }
+        const auto lm = occupancy(tail, mcu::kGpuMcuQwen4BatchLmHeadInt8W32Symbol, 256);
+        const auto loop = occupancy(tail, mcu::kGpuMcuQwen4BatchLoopStepSymbol, 256);
+        if (hipModuleUnload(tail) != hipSuccess || !lm || !loop ||
+            hipModuleLoadData(&tail, img_hs.data) != hipSuccess) {
+            (void)shutdown();
+            return Status::invalid_state("invalid MCU batch tail capacity", __FILE__, __LINE__);
+        }
+        const auto pick = occupancy(tail, mcu::kGpuMcuHeadScreenPickSymbol, 512);
+        const auto dedup = occupancy(tail, mcu::kGpuMcuHeadScreenDedupSymbol, 256);
+        const auto refine = occupancy(tail, mcu::kGpuMcuHeadScreenRefineArgmaxSymbol, 256);
+        if (hipModuleUnload(tail) != hipSuccess || !pick || !dedup || !refine) {
+            (void)shutdown();
+            return Status::invalid_state("invalid MCU HeadScreen capacity", __FILE__, __LINE__);
+        }
+        // 制御用 WGP を除き、待機する後続ブロックの分を残す。
+        constexpr uint32_t workers = mcu::kMultiReqR9700WorkerWgps;
+        int8_grid_limit = std::min(mcu::kMultiReqInt8LmHeadBlocks, workers * std::min(lm, loop) - 1u);
+        refine_chain_limit = (workers - mcu::kMultiReqPrimaryMaxConcurrency - 2u) * refine;
         auto r0 = mcu::GpuMcuAqlCodeObject::load_memory(
             queue, img_bd.data, img_bd.bytes, sym_rotg4);
         auto r1 = mcu::GpuMcuAqlCodeObject::load_memory(
@@ -283,8 +340,15 @@ struct McuBatchDecodeRuntime {
             queue, img_hs.data, img_hs.bytes, mcu::kGpuMcuHeadScreenDedupSymbol);
         auto r8 = mcu::GpuMcuAqlCodeObject::load_memory(
             queue, img_hs.data, img_hs.bytes, mcu::kGpuMcuHeadScreenRefineArgmaxSymbol);
+        auto r9 = mcu::GpuMcuAqlCodeObject::load_memory(
+            queue, img_bd_g124.data, img_bd_g124.bytes, mcu::kGpuMcuQwen4BatchLmHeadInt8W32Symbol);
+        auto r10 = mcu::GpuMcuAqlCodeObject::load_memory(
+            queue, img_bd_g124.data, img_bd_g124.bytes, mcu::kGpuMcuQwen4BatchPleGatherSymbol);
+        auto r11 = mcu::GpuMcuAqlCodeObject::load_memory(
+            queue, img_bd_g124.data, img_bd_g124.bytes, mcu::kGpuMcuQwen4BatchLoopStepSymbol);
         if (!r0.ok() || !r1.ok() || !r2.ok() || !r3.ok() || !r4.ok() ||
-            !r5.ok() || !r6.ok() || !r7.ok() || !r8.ok()) {
+            !r5.ok() || !r6.ok() || !r7.ok() || !r8.ok() || !r9.ok() ||
+            !r10.ok() || !r11.ok()) {
             (void)shutdown();
             return Status::invalid_state("failed to load GPU-MCU batch decode HSACO kernels",
                                          __FILE__, __LINE__);
@@ -298,6 +362,9 @@ struct McuBatchDecodeRuntime {
         co_hs_pick = r6.release();
         co_hs_dedup = r7.release();
         co_hs_refine_argmax = r8.release();
+        co_lm_head_int8 = r9.release();
+        co_ple_gather = r10.release();
+        co_loop_step = r11.release();
 
         hs_scratch_bytes = krn::head_screen_scratch_bytes(
             mcu::kMultiReqPrimaryMaxConcurrency, 262144u, 4096u, 64u);
@@ -334,7 +401,11 @@ struct McuBatchDecodeRuntime {
             hipHostMalloc(reinterpret_cast<void**>(&host_step_out), sizeof(mcu::McuMultiReqStepOutput),
                           hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess ||
             hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_step_out),
-                                    host_step_out, 0u) != hipSuccess) {
+                                    host_step_out, 0u) != hipSuccess ||
+            hipHostMalloc(reinterpret_cast<void**>(&host_loop_state), sizeof(mcu::McuMultiReqLoopState),
+                          hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess ||
+            hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_loop_state),
+                                    host_loop_state, 0u) != hipSuccess) {
             (void)shutdown();
             return Status::hip_error("hipMalloc(mcu batch decode runtime)", "allocation failed",
                                      __FILE__, __LINE__);
@@ -354,11 +425,16 @@ struct McuBatchDecodeRuntime {
         }
         std::memset(signals_host, 0, 8u * sizeof(uint32_t));
         *host_step_out = mcu::McuMultiReqStepOutput{};
+        *host_loop_state = mcu::McuMultiReqLoopState{};
 
         std::array<mcu::McuPtrArg, kBatchPtrSlots> h_ptrs{};
         h_ptrs[0].ptr = reinterpret_cast<uint64_t>(&dev_payload->decode_args);
         h_ptrs[1].ptr = reinterpret_cast<uint64_t>(&dev_payload->head_args);
         h_ptrs[2].ptr = reinterpret_cast<uint64_t>(&dev_payload->finalize_args);
+        h_ptrs[3].ptr = reinterpret_cast<uint64_t>(&dev_payload->int8_lm_args);
+        h_ptrs[4].ptr = reinterpret_cast<uint64_t>(&dev_payload->ple_args);
+        h_ptrs[5].ptr = reinterpret_cast<uint64_t>(&dev_payload->loop_step_args);
+        h_ptrs[6].ptr = reinterpret_cast<uint64_t>(&dev_payload->loop_continue_flag);
 
         std::array<mcu::McuPlanNode, kBatchPlanNodes> h_plan{};
         std::array<mcu::McuKernargSourceDesc, kBatchPlanNodes> h_srcs{};
@@ -370,6 +446,11 @@ struct McuBatchDecodeRuntime {
                 sizeof(mcu::McuPtrArg), mcu::kMcuKernargSourcePrepared};
         };
         const uint32_t kHwBar = mcu::kMcuNodeDispatch;
+        const uint32_t kChain =
+            mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable;
+        const uint32_t kChainSig =
+            mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable |
+            mcu::kMcuNodeChainSignal;
         const uint32_t kHwBarSig =
             mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable |
             mcu::kMcuNodeForceBarrier | mcu::kMcuNodeChainSignal;
@@ -388,22 +469,29 @@ struct McuBatchDecodeRuntime {
             h_bind[pc].workgroup_count_z = 1u;
         };
 
-        def(0u, 0u, kHwBar, 0);
-        def(1u, 4u, kHwBar, 1);
-        def(2u, 5u, kHwBar, 1);
-        def(3u, 6u, kHwBar, 1);
-        def(4u, 7u, kHwBar, 1);
-        def(5u, 8u, kHwBar, 1);
-        def(6u, 3u, kHwBarSig, 2);
-        def(7u, 0u, mcu::kMcuNodeWaitChain, -1, kBatchEndPc);
+        def(0u, 10u, kHwBar, 4);
+        def(1u, 0u, kHwBar, 0);
+        def(2u, 4u, kHwBar, 1);
+        def(3u, 5u, kHwBar, 1);
+        def(4u, 6u, kChain, 1);
+        def(5u, 7u, kChain, 1);
+        def(6u, 8u, kChain, 1, 18u);
+        def(18u, 8u, kHwBar, 1, 7u);
+        def(7u, 11u, kChainSig, 5);
+        def(8u, 0u, mcu::kMcuNodeWaitChain, -1);
+        def(9u, static_cast<uint16_t>(kBatchHsStartPc), mcu::kMcuNodeMtpLoopBranch, 6, kBatchEndPc);
 
-        def(8u, 0u, kHwBarSig, 0);
-        def(9u, 0u, mcu::kMcuNodeWaitChain, -1, kBatchEndPc);
-        def(10u, 0u, mcu::kMcuNodeEnd, -1);
-        def(11u, 0u, mcu::kMcuNodeEnd, -1);
-        h_plan[kBatchEndPc].flags = mcu::kMcuNodeEnd;
-        h_bind[kBatchEndPc].enabled = 1u;
-        for (uint32_t pc = kBatchEndPc + 1u; pc < kBatchPlanNodes; ++pc) {
+        def(10u, 10u, kHwBar, 4);
+        def(11u, 0u, kHwBar, 0);
+        def(12u, 9u, kChain, 3);
+        def(13u, 11u, kChainSig, 5);
+        def(14u, 0u, mcu::kMcuNodeWaitChain, -1);
+        def(15u, static_cast<uint16_t>(kBatchInt8StartPc), mcu::kMcuNodeMtpLoopBranch, 6, kBatchEndPc);
+
+        def(16u, 0u, kHwBarSig, 0);
+        def(17u, 0u, mcu::kMcuNodeWaitChain, -1, kBatchEndPc);
+
+        for (uint32_t pc = kBatchEndPc; pc < kBatchPlanNodes; ++pc) {
             h_plan[pc].flags = mcu::kMcuNodeEnd;
             h_bind[pc].enabled = 1u;
         }
@@ -419,7 +507,10 @@ struct McuBatchDecodeRuntime {
             mcu::make_kernel_variant(5u, co_hs_fwd_r4.metadata(), 0u, 128u, 1940u, wp),
             mcu::make_kernel_variant(6u, co_hs_pick.metadata(), 0u, 512u, 4u, wp),
             mcu::make_kernel_variant(7u, co_hs_dedup.metadata(), 0u, 256u, 1u, wp),
-            mcu::make_kernel_variant(8u, co_hs_refine_argmax.metadata(), 0u, 256u, 96u, wp),
+            mcu::make_kernel_variant(8u, co_hs_refine_argmax.metadata(), 0u, 256u, 256u, wp),
+            mcu::make_kernel_variant(9u, co_lm_head_int8.metadata(), 0u, 256u, mcu::kMultiReqInt8LmHeadBlocks, wp),
+            mcu::make_kernel_variant(10u, co_ple_gather.metadata(), 0u, 256u, 2u, wp),
+            mcu::make_kernel_variant(11u, co_loop_step.metadata(), 0u, 256u, 1u, wp),
         };
         std::array<mcu::GpuMcuRetainedPacket, kBatchVariants> h_ret{};
         for (uint32_t i = 0u; i < kBatchVariants; ++i) h_ret[i] = h_vars[i].packet;
@@ -558,6 +649,17 @@ struct McuBatchDecodeRuntime {
             host_step_out = nullptr;
             dev_step_out = nullptr;
         }
+        if (host_loop_state != nullptr) {
+            if (hipHostFree(host_loop_state) != hipSuccess) {
+                note(Status::hip_error("hipHostFree(mcu batch loop_state)", "free failed",
+                                       __FILE__, __LINE__));
+            }
+            host_loop_state = nullptr;
+            dev_loop_state = nullptr;
+        }
+        note(co_loop_step.shutdown());
+        note(co_ple_gather.shutdown());
+        note(co_lm_head_int8.shutdown());
         note(co_hs_refine_argmax.shutdown());
         note(co_hs_dedup.shutdown());
         note(co_hs_pick.shutdown());
@@ -580,19 +682,14 @@ struct McuBatchDecodeRuntime {
 
 }
 
-bool mcu_batch_decode_enabled() noexcept {
-    const char* env = std::getenv("SHELF_MCU_BATCH_DECODE");
-    return env != nullptr && std::strcmp(env, "1") == 0;
-}
-
 bool mcu_batch_decode_eligible(const HostExecutionContext& ctx) noexcept {
-    if (!mcu_batch_decode_enabled() || !ctx.scheduled_requests || ctx.capturing_graph ||
+    if (!mcu::mcu_batch_decode_enabled() || !ctx.scheduled_requests || ctx.capturing_graph ||
         ctx.tp_active || ctx.tp_size > 1u ||
         mcu_mtp_verify_enabled() || ::shelf::execution::mcu_moe_dynamic_enabled() ||
         (ctx.moe_aux && ctx.moe_aux->mcu_runtime) ||
         ctx.mcu_mtp_tail != nullptr ||
         ctx.role != ExecutionRole::Decode ||
-        ctx.actual_rows < 1u ||
+        ctx.actual_rows < mcu::mcu_batch_decode_min_rows() ||
         ctx.actual_rows > mcu::kMultiReqPrimaryMaxConcurrency ||
         ctx.num_requests != ctx.actual_rows ||
         ctx.num_decode_requests != ctx.actual_rows ||
@@ -607,7 +704,7 @@ bool mcu_batch_decode_eligible(const HostExecutionContext& ctx) noexcept {
 }
 
 Status warmup_qwen4_35b_mcu_batch_decode(int device, void*& runtime) {
-    if (!mcu_batch_decode_enabled()) return Status::make_ok();
+    if (!mcu::mcu_batch_decode_enabled()) return Status::make_ok();
     if (runtime != nullptr) {
         auto* existing = static_cast<McuBatchDecodeRuntime*>(runtime);
         if (existing->initialized && existing->device == device) return Status::make_ok();
@@ -676,7 +773,26 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
         active_mask |= (1u << sl);
     }
 
-    if (!batch_pages_disjoint(ctx, base_args)) return false;
+    auto* burst = ctx.mcu_batch_burst;
+    uint32_t requested_steps = 1u;
+    if (burst != nullptr && burst->max_burst_steps > 1u &&
+        burst->max_burst_steps <= mcu::kMultiReqMaxBurstSteps) {
+        requested_steps = burst->max_burst_steps;
+    }
+
+    if (requested_steps > 1u) {
+        for (uint32_t r = 0; r < rows; ++r) {
+            if (burst->initial_positions[r] != ctx.staged_requests[r].prefix_length ||
+                burst->row_kv_steps_left[r] < requested_steps ||
+                burst->row_remaining_tokens[r] < requested_steps ||
+                burst->stop_token_count > mcu::kMultiReqMaxStopTokens) return false;
+        }
+    }
+    if (!batch_pages_disjoint(ctx, base_args, requested_steps)) {
+        requested_steps = 1u;
+        if (!batch_pages_disjoint(ctx, base_args, 1u)) return false;
+    }
+
     int device = 0;
     if (hipGetDevice(&device) != hipSuccess) return false;
     if (runtime == nullptr) {
@@ -693,32 +809,102 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
     uint32_t hidden = krn::kQwen4_35bHidden;
     uint32_t hot = 0u;
     uint32_t max_unique = 0u;
-    bool full_mcu_tail = batch_greedy_head_eligible(ctx);
-    if (full_mcu_tail) {
-        for (size_t i = tail_begin; i < program.dispatches.size(); ++i) {
-            const auto& d = program.dispatches[i];
-            if (d.kernel_id == KernelId::LINEAR_EXL3_INT8 &&
-                d.weight_index < ctx.weight_count &&
-                ctx.weights[d.weight_index].format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
-                ctx.weights[d.weight_index].payload.exl3.codes == ctx.head_screen_source) {
-                lm_w = &ctx.weights[d.weight_index];
-                break;
+    uint32_t int8_blocks = 0u;
+    BatchTailMode tail_mode = BatchTailMode::HipBackboneOnly;
+
+    if (batch_greedy_sampling_eligible(ctx)) {
+        if (ctx.head_screen_codes != nullptr && ctx.head_screen_scales != nullptr &&
+            ctx.head_screen_source != nullptr &&
+            ctx.head_screen_mode == krn::HeadScreenMode::Bit3) {
+            for (size_t i = tail_begin; i < program.dispatches.size(); ++i) {
+                const auto& d = program.dispatches[i];
+                if (d.kernel_id == KernelId::LINEAR_EXL3_INT8 &&
+                    d.weight_index < ctx.weight_count &&
+                    ctx.weights[d.weight_index].format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+                    ctx.weights[d.weight_index].payload.exl3.codes == ctx.head_screen_source) {
+                    lm_w = &ctx.weights[d.weight_index];
+                    break;
+                }
+            }
+            if (lm_w != nullptr && lm_w->payload.exl3.ka == 6u && lm_w->payload.exl3.half_rate == 0u &&
+                !lm_w->payload.exl3.rate_blocks && !lm_w->vocab_sharded && !lm_w->vocab_offset &&
+                lm_w->rows != 0u && (lm_w->rows % 128u) == 0u &&
+                lm_w->cols == krn::kQwen4_35bHidden &&
+                lm_w->payload.exl3.suh != nullptr && lm_w->payload.exl3.svh != nullptr) {
+                vocab = lm_w->rows;
+                hidden = lm_w->cols;
+                hot = std::min(ctx.head_screen_hot, vocab / 128u);
+                max_unique = std::min(rows * hot, vocab / 128u);
+                const std::size_t need_scratch = krn::head_screen_scratch_bytes(rows, vocab, hidden, hot);
+                if (hot != 0u && max_unique != 0u && max_unique <= 256u &&
+                    need_scratch != 0u && need_scratch <= rt->hs_scratch_bytes) {
+                    tail_mode = BatchTailMode::HeadScreenExl3;
+                }
             }
         }
-        if (lm_w == nullptr || lm_w->payload.exl3.ka != 6u || lm_w->payload.exl3.half_rate != 0u ||
-            lm_w->rows == 0u || (lm_w->rows % 128u) != 0u ||
-            lm_w->cols != krn::kQwen4_35bHidden ||
-            lm_w->payload.exl3.suh == nullptr || lm_w->payload.exl3.svh == nullptr) {
-            full_mcu_tail = false;
-        } else {
-            vocab = lm_w->rows;
-            hidden = lm_w->cols;
-            hot = std::min(ctx.head_screen_hot, vocab / 128u);
-            max_unique = std::min(rows * hot, vocab / 128u);
-            const std::size_t need_scratch = krn::head_screen_scratch_bytes(rows, vocab, hidden, hot);
-            if (hot == 0u || max_unique == 0u || max_unique > 256u ||
-                need_scratch == 0u || need_scratch > rt->hs_scratch_bytes) {
-                full_mcu_tail = false;
+        if (tail_mode == BatchTailMode::HipBackboneOnly) {
+            for (size_t i = tail_begin; i < program.dispatches.size(); ++i) {
+                const auto& d = program.dispatches[i];
+                if (d.kernel_id == KernelId::LINEAR_INT8_W32 &&
+                    d.weight_index < ctx.weight_count &&
+                    ctx.weights[d.weight_index].format == ::shelf::quantization::WeightFormat::Int8W32) {
+                    const auto& w = ctx.weights[d.weight_index];
+                    const std::size_t exp_code_stride = w.cols;
+                    const std::size_t exp_scale_stride = (static_cast<std::size_t>(w.cols) >> 5u) * 2u;
+                    if (w.rows != 0u && w.rows <= INT32_MAX && w.cols == krn::kQwen4_35bHidden && (w.cols % 128u) == 0u &&
+                        w.k_padded == w.cols && w.experts == 1u && !w.vocab_sharded &&
+                        w.vocab_offset == 0u && !w.output_col_offset && !w.output_col_total &&
+                        !w.payload.block.preshuffled &&
+                        (!w.payload.block.weight_scale_group || w.payload.block.weight_scale_group == 32u) &&
+                        w.payload.block.codes != nullptr && w.payload.block.scales != nullptr &&
+                        (w.payload.block.codes_row_stride_bytes == 0u ||
+                         w.payload.block.codes_row_stride_bytes == exp_code_stride) &&
+                        (w.payload.block.scale_row_stride_bytes == 0u ||
+                         w.payload.block.scale_row_stride_bytes == exp_scale_stride)) {
+                        lm_w = &w;
+                        vocab = w.rows;
+                        hidden = w.cols;
+                        const uint32_t vocab_blocks = (vocab + 7u) >> 3u;
+                        int8_blocks = std::min(rt->int8_grid_limit,
+                                               std::max(1u, vocab_blocks));
+                        max_unique = int8_blocks;
+                        tail_mode = BatchTailMode::Int8W32;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    const bool full_mcu_tail = (tail_mode != BatchTailMode::HipBackboneOnly);
+    bool use_autonomous_loop = false;
+    bool use_ple_gather = false;
+    uint32_t ple_blocks = 1u;
+    uint32_t eff_steps = 1u;
+
+    if (full_mcu_tail && burst != nullptr && requested_steps > 1u) {
+        const bool need_ple = (base_args.ple_external != nullptr);
+        bool ple_ok = !need_ple;
+        if (need_ple && burst->has_mcu_ple) {
+            const auto& pg = burst->ple_gather;
+            ple_ok = (pg.ngram_heads != nullptr &&
+                      pg.head_count > 0u && pg.head_count <= mcu::kMultiReqMaxPleHeads &&
+                      pg.row_width > 0u && (pg.row_width & 31u) == 0u &&
+                      pg.output_row_stride >= pg.head_count * pg.row_width &&
+                      pg.ngram_size >= 2u && pg.ngram_size <= mcu::kMultiReqMaxPleTail &&
+                      uint64_t{pg.heads_per_ngram} * (pg.ngram_size - 1u) == pg.head_count &&
+                      pg.all_heads_4bit != 0u);
+            for (uint32_t r = 0u; ple_ok && r < rows; ++r) {
+                ple_ok = pg.prefix_tail_len[r] < pg.ngram_size;
+            }
+        }
+        if (ple_ok) {
+            use_autonomous_loop = true;
+            use_ple_gather = need_ple;
+            eff_steps = requested_steps;
+            if (use_ple_gather) {
+                const uint32_t total_pairs = rows * burst->ple_gather.head_count;
+                ple_blocks = std::max(1u, (total_pairs + 63u) >> 6u);
             }
         }
     }
@@ -727,48 +913,110 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
     p.decode_args = base_args;
     p.decode_args.ctrl = rt->dev_ctrl_g124;
     p.decode_args.rows = rows;
+    p.loop_continue_flag = 0u;
+    p.int8_active_blocks_dev = int8_blocks;
+
+    if (use_autonomous_loop) {
+        for (uint32_t r = 0u; r < rows; ++r) {
+            p.decode_tokens_dev[r] = burst->initial_tokens[r];
+            p.decode_positions_dev[r] = burst->initial_positions[r];
+            p.decode_rope_positions_dev[r] = burst->initial_rope_positions[r];
+            p.decode_slots_dev[r] = row_slots[r];
+        }
+        p.decode_args.token_ids = rt->dev_payload->decode_tokens_dev;
+        p.decode_args.positions = rt->dev_payload->decode_positions_dev;
+        p.decode_args.rope_positions = rt->dev_payload->decode_rope_positions_dev;
+        p.decode_args.slots = rt->dev_payload->decode_slots_dev;
+        if (use_ple_gather) {
+            p.ple_args = burst->ple_gather;
+            p.ple_args.rows = rows;
+            p.ple_args.current_tokens = rt->dev_payload->decode_tokens_dev;
+            p.ple_args.output = reinterpret_cast<uint16_t*>(
+                const_cast<::shelf::bf16_t*>(base_args.ple_external));
+        }
+    }
 
     if (full_mcu_tail) {
-        p.head_args.hidden = base_args.final_hidden_out;
-        p.head_args.suh = static_cast<const uint16_t*>(lm_w->payload.exl3.suh);
-        p.head_args.screen_codes = ctx.head_screen_codes;
-        p.head_args.screen_scales = ctx.head_screen_scales;
-        p.head_args.trellis = static_cast<const uint16_t*>(lm_w->payload.exl3.codes);
-        p.head_args.svh = static_cast<const uint16_t*>(lm_w->payload.exl3.svh);
-        p.head_args.x_codes = rt->hs_x_codes;
-        p.head_args.x_scales = rt->hs_x_scales;
-        p.head_args.scratch = rt->hs_scratch;
-        p.head_args.refine_max_val = rt->refine_max_val;
-        p.head_args.refine_max_id = rt->refine_max_id;
-        p.head_args.rows = rows;
-        p.head_args.vocab = vocab;
-        p.head_args.hidden_size = hidden;
-        p.head_args.input_stride = hidden;
-        p.head_args.code_stride = hidden;
-        p.head_args.scale_stride = hidden >> 7u;
-        p.head_args.hot = hot;
-        p.head_args.max_unique = max_unique;
+        if (tail_mode == BatchTailMode::HeadScreenExl3) {
+            p.head_args.hidden = base_args.final_hidden_out;
+            p.head_args.suh = static_cast<const uint16_t*>(lm_w->payload.exl3.suh);
+            p.head_args.screen_codes = ctx.head_screen_codes;
+            p.head_args.screen_scales = ctx.head_screen_scales;
+            p.head_args.trellis = static_cast<const uint16_t*>(lm_w->payload.exl3.codes);
+            p.head_args.svh = static_cast<const uint16_t*>(lm_w->payload.exl3.svh);
+            p.head_args.x_codes = rt->hs_x_codes;
+            p.head_args.x_scales = rt->hs_x_scales;
+            p.head_args.scratch = rt->hs_scratch;
+            p.head_args.refine_max_val = rt->refine_max_val;
+            p.head_args.refine_max_id = rt->refine_max_id;
+            p.head_args.rows = rows;
+            p.head_args.vocab = vocab;
+            p.head_args.hidden_size = hidden;
+            p.head_args.input_stride = hidden;
+            p.head_args.code_stride = hidden;
+            p.head_args.scale_stride = hidden >> 7u;
+            p.head_args.hot = hot;
+            p.head_args.max_unique = max_unique;
 
-        const std::size_t uc_off = head_screen_unique_count_offset(rows, vocab, hidden, hot);
-        p.finalize_args.refine_max_val = rt->refine_max_val;
-        p.finalize_args.refine_max_id = rt->refine_max_id;
-        p.finalize_args.unique_count =
-            reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(rt->hs_scratch) + uc_off);
-        p.finalize_args.final_hidden_src = reinterpret_cast<const uint16_t*>(base_args.final_hidden_out);
-        p.finalize_args.output_hidden_dst =
+            const std::size_t uc_off = head_screen_unique_count_offset(rows, vocab, hidden, hot);
+            p.loop_step_args.unique_count = reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(rt->hs_scratch) + uc_off);
+        } else {
+            p.int8_lm_args.hidden = reinterpret_cast<const uint16_t*>(base_args.final_hidden_out);
+            p.int8_lm_args.codes = static_cast<const uint8_t*>(lm_w->payload.block.codes);
+            p.int8_lm_args.scales = static_cast<const uint16_t*>(lm_w->payload.block.scales);
+            p.int8_lm_args.block_max_val = rt->refine_max_val;
+            p.int8_lm_args.block_max_id = rt->refine_max_id;
+            p.int8_lm_args.active_blocks_out = &rt->dev_payload->int8_active_blocks_dev;
+            p.int8_lm_args.rows = rows;
+            p.int8_lm_args.vocab = vocab;
+            p.int8_lm_args.hidden_size = hidden;
+            p.int8_lm_args.hidden_row_stride = hidden;
+            p.int8_lm_args.num_blocks = int8_blocks;
+
+            p.loop_step_args.unique_count = &rt->dev_payload->int8_active_blocks_dev;
+        }
+
+        p.loop_step_args.refine_max_val = rt->refine_max_val;
+        p.loop_step_args.refine_max_id = rt->refine_max_id;
+        p.loop_step_args.final_hidden_src = reinterpret_cast<const uint16_t*>(base_args.final_hidden_out);
+        p.loop_step_args.output_hidden_dst =
             (ctx.external_output_count > 0u && ctx.external_outputs != nullptr)
                 ? reinterpret_cast<uint16_t*>(ctx.external_outputs[0])
                 : nullptr;
-        p.finalize_args.sampled_tokens_out = static_cast<int32_t*>(ctx.external_outputs[2]);
-        p.finalize_args.output_ring_base = rt->dev_output_ring;
-        p.finalize_args.step_out = rt->dev_step_out;
-        p.finalize_args.max_unique = max_unique;
-        p.finalize_args.active_rows = rows;
-        p.finalize_args.active_mask = active_mask;
-        p.finalize_args.output_ring_cap = mcu::kMultiReqDefaultOutputRingCap;
-        p.finalize_args.hidden_size = hidden;
-        p.finalize_args.stop_token_count = 0u;
-        p.finalize_args.output_ring_slots = mcu::kMultiReqMaxSlots;
+        p.loop_step_args.sampled_tokens_out = static_cast<int32_t*>(ctx.external_outputs[2]);
+        p.loop_step_args.output_ring_base = rt->dev_output_ring;
+        p.loop_step_args.step_out = rt->dev_step_out;
+        p.loop_step_args.loop_state = rt->dev_loop_state;
+        p.loop_step_args.decode_tokens_dev =
+            use_autonomous_loop ? rt->dev_payload->decode_tokens_dev : nullptr;
+        p.loop_step_args.decode_positions_dev =
+            use_autonomous_loop ? rt->dev_payload->decode_positions_dev : nullptr;
+        p.loop_step_args.decode_rope_positions_dev =
+            use_autonomous_loop ? rt->dev_payload->decode_rope_positions_dev : nullptr;
+        p.loop_step_args.ple_args =
+            (use_autonomous_loop && use_ple_gather) ? &rt->dev_payload->ple_args : nullptr;
+        p.loop_step_args.loop_continue_flag = &rt->dev_payload->loop_continue_flag;
+        p.loop_step_args.error_word = base_args.error_word;
+        p.loop_step_args.max_unique = max_unique;
+        p.loop_step_args.active_rows = rows;
+        p.loop_step_args.active_mask = active_mask;
+        p.loop_step_args.output_ring_cap = mcu::kMultiReqDefaultOutputRingCap;
+        p.loop_step_args.output_ring_slots = mcu::kMultiReqMaxSlots;
+        p.loop_step_args.hidden_size = hidden;
+        p.loop_step_args.max_steps = eff_steps;
+        p.loop_step_args.cur_step = 0u;
+
+        if (use_autonomous_loop) {
+            const uint32_t stc = std::min(burst->stop_token_count, mcu::kMultiReqMaxStopTokens);
+            p.loop_step_args.stop_token_count = stc;
+            for (uint32_t k = 0u; k < stc; ++k) {
+                p.loop_step_args.stop_tokens[k] = burst->stop_tokens[k];
+            }
+        } else {
+            p.loop_step_args.stop_token_count = 0u;
+        }
+
         for (uint32_t r = 0u; r < rows; ++r) {
             const uint32_t ring_slot = row_slots[r];
             if (rt->ring_seq_key[ring_slot] != row_seq_ids[r]) {
@@ -776,12 +1024,18 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
                 rt->ring_cursor[ring_slot] = 0u;
             }
             const uint32_t ring_pos = rt->ring_cursor[ring_slot] % mcu::kMultiReqDefaultOutputRingCap;
-            rt->ring_cursor[ring_slot] = (ring_pos + 1u) % mcu::kMultiReqDefaultOutputRingCap;
-            p.finalize_args.row_slot_index[r] = ring_slot;
-            p.finalize_args.row_ring_slot[r] = ring_slot;
-            p.finalize_args.row_ring_pos[r] = ring_pos;
-            p.finalize_args.row_remaining_tokens[r] = 2u;
-            p.finalize_args.row_ignore_eos[r] = 1u;
+            p.loop_step_args.row_slot_index[r] = ring_slot;
+            p.loop_step_args.row_ring_slot[r] = ring_slot;
+            p.loop_step_args.row_ring_pos[r] = ring_pos;
+            if (use_autonomous_loop) {
+                p.loop_step_args.row_remaining_tokens[r] = burst->row_remaining_tokens[r];
+                p.loop_step_args.row_ignore_eos[r] = burst->row_ignore_eos[r];
+                p.loop_step_args.row_kv_steps_left[r] = burst->row_kv_steps_left[r];
+            } else {
+                p.loop_step_args.row_remaining_tokens[r] = 2u;
+                p.loop_step_args.row_ignore_eos[r] = 1u;
+                p.loop_step_args.row_kv_steps_left[r] = 2u;
+            }
         }
     }
 
@@ -793,10 +1047,14 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
         !rt->bindings_uploaded ||
         rt->last_bind_rows != rows ||
         rt->last_bind_var != decode_var ||
-        rt->last_bind_full != full_mcu_tail ||
-        (full_mcu_tail && (rt->last_bind_vocab != vocab ||
-                           rt->last_bind_hidden != hidden ||
-                           rt->last_bind_max_unique != max_unique));
+        rt->last_bind_mode != tail_mode ||
+        rt->last_bind_ple_enabled != use_ple_gather ||
+        (use_ple_gather && rt->last_bind_ple_blocks != ple_blocks) ||
+        (tail_mode == BatchTailMode::HeadScreenExl3 &&
+         (rt->last_bind_vocab != vocab ||
+          rt->last_bind_hidden != hidden ||
+          rt->last_bind_max_unique != max_unique)) ||
+        (tail_mode == BatchTailMode::Int8W32 && rt->last_bind_int8_blocks != int8_blocks);
 
     std::array<mcu::McuRuntimeNodeBinding, kBatchPlanNodes> h_bind{};
     if (need_bind_upload) {
@@ -807,25 +1065,43 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
             h_bind[i].workgroup_count_y = 1u;
             h_bind[i].workgroup_count_z = 1u;
         }
-        if (full_mcu_tail) {
-            h_bind[0].variant_id = decode_var;
-            h_bind[0].workgroup_count_x = rt->active_batch_grid;
-            h_bind[1].variant_id = 4u;
-            h_bind[1].workgroup_count_x = rows;
-            h_bind[1].workgroup_count_y = hidden >> 7u;
-            h_bind[2].variant_id = 5u;
-            h_bind[2].workgroup_count_x = vocab >> 7u;
-            h_bind[3].variant_id = 6u;
-            h_bind[3].workgroup_count_x = rows;
-            h_bind[4].enabled = rows > 1u ? 1u : 0u;
-            h_bind[4].variant_id = 7u;
-            h_bind[5].variant_id = 8u;
-            h_bind[5].workgroup_count_x = max_unique;
-            h_bind[6].variant_id = 3u;
-            h_bind[6].workgroup_count_x = 1u;
+        if (tail_mode == BatchTailMode::HeadScreenExl3) {
+            h_bind[0].enabled = use_ple_gather ? 1u : 0u;
+            h_bind[0].variant_id = 10u;
+            h_bind[0].workgroup_count_x = ple_blocks;
+            h_bind[1].variant_id = decode_var;
+            h_bind[1].workgroup_count_x = rt->active_batch_grid;
+            h_bind[2].variant_id = 4u;
+            h_bind[2].workgroup_count_x = rows;
+            h_bind[2].workgroup_count_y = hidden >> 7u;
+            h_bind[3].variant_id = 5u;
+            h_bind[3].workgroup_count_x = vocab >> 7u;
+            h_bind[4].variant_id = 6u;
+            h_bind[4].workgroup_count_x = rows;
+            h_bind[5].enabled = rows > 1u ? 1u : 0u;
+            h_bind[5].variant_id = 7u;
+            // 同時常駐できない場合は refine の前後に AQL バリアを置く。
+            const bool chain = max_unique <= rt->refine_chain_limit;
+            h_bind[6].variant_id = 8u;
+            h_bind[6].workgroup_count_x = max_unique;
+            h_bind[18] = h_bind[6];
+            h_bind[6].enabled = chain;
+            h_bind[18].enabled = !chain;
+            h_bind[7].variant_id = 11u;
+            h_bind[7].workgroup_count_x = 1u;
+        } else if (tail_mode == BatchTailMode::Int8W32) {
+            h_bind[10].enabled = use_ple_gather ? 1u : 0u;
+            h_bind[10].variant_id = 10u;
+            h_bind[10].workgroup_count_x = ple_blocks;
+            h_bind[11].variant_id = decode_var;
+            h_bind[11].workgroup_count_x = rt->active_batch_grid;
+            h_bind[12].variant_id = 9u;
+            h_bind[12].workgroup_count_x = int8_blocks;
+            h_bind[13].variant_id = 11u;
+            h_bind[13].workgroup_count_x = 1u;
         } else {
-            h_bind[8].variant_id = decode_var;
-            h_bind[8].workgroup_count_x = rt->active_batch_grid;
+            h_bind[16].variant_id = decode_var;
+            h_bind[16].workgroup_count_x = rt->active_batch_grid;
         }
         if (hipMemcpyAsync(rt->bindings, h_bind.data(), sizeof(h_bind),
                            hipMemcpyHostToDevice, stream) != hipSuccess) {
@@ -837,13 +1113,18 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
         rt->last_bind_vocab = vocab;
         rt->last_bind_hidden = hidden;
         rt->last_bind_max_unique = max_unique;
-        rt->last_bind_full = full_mcu_tail;
+        rt->last_bind_int8_blocks = int8_blocks;
+        rt->last_bind_ple_blocks = ple_blocks;
+        rt->last_bind_ple_enabled = use_ple_gather;
+        rt->last_bind_mode = tail_mode;
         rt->bindings_uploaded = true;
     }
 
     if (full_mcu_tail) {
         rt->host_step_out->completed_rows = 0u;
         rt->host_step_out->status_code = 0xFFFFFFFFu;
+        rt->host_loop_state->steps_executed = 0u;
+        rt->host_loop_state->status_code = 0xFFFFFFFFu;
     }
     if (hipMemcpyAsync(rt->dev_payload, &p, sizeof(p), hipMemcpyHostToDevice, stream) != hipSuccess ||
         hipStreamSynchronize(stream) != hipSuccess) {
@@ -851,15 +1132,22 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
                                  __FILE__, __LINE__);
     }
 
+    uint32_t start_pc = kBatchBackboneStartPc;
+    if (tail_mode == BatchTailMode::HeadScreenExl3) {
+        start_pc = kBatchHsStartPc;
+    } else if (tail_mode == BatchTailMode::Int8W32) {
+        start_pc = kBatchInt8StartPc;
+    }
+
     if (++rt->host_epoch == 0u) ++rt->host_epoch;
     const uint32_t epoch = rt->host_epoch;
     rt->signals_host[3] = rows;
-    rt->signals_host[4] = full_mcu_tail ? kBatchFullStartPc : kBatchBackboneStartPc;
+    rt->signals_host[4] = start_pc;
     rt->signals_host[5] = kBatchPlanNodes;
     rt->signals_host[6] = 0u;
     std::atomic_ref<uint32_t>(rt->signals_host[0]).store(epoch, std::memory_order_release);
 
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
     while (std::atomic_ref<uint32_t>(rt->signals_host[1]).load(std::memory_order_acquire) != epoch) {
         if (std::chrono::steady_clock::now() >= deadline) {
             rt->initialized = false;
@@ -876,12 +1164,37 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
         return Status::invalid_state("mcu batch decode fsm returned error", __FILE__, __LINE__);
     }
 
-    if (full_mcu_tail &&
-        (rt->host_step_out->completed_rows != rows || rt->host_step_out->status_code != 0u)) {
-        return Status::invalid_state("invalid mcu batch decode finalize output", __FILE__, __LINE__);
+    uint32_t steps_done = 1u;
+    if (full_mcu_tail) {
+        if (rt->host_step_out->completed_rows != rows ||
+            rt->host_step_out->status_code != 0u ||
+            rt->host_loop_state->status_code != 0u ||
+            rt->host_loop_state->steps_executed == 0u ||
+            rt->host_loop_state->steps_executed > eff_steps) {
+            return Status::invalid_state("invalid mcu batch decode finalize output", __FILE__, __LINE__);
+        }
+        steps_done = rt->host_loop_state->steps_executed;
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const uint32_t ring_slot = row_slots[r];
+            rt->ring_cursor[ring_slot] =
+                (rt->ring_cursor[ring_slot] + steps_done) % mcu::kMultiReqDefaultOutputRingCap;
+        }
+        if (use_autonomous_loop && burst != nullptr) {
+            burst->executed = true;
+            burst->steps_executed = steps_done;
+            burst->stop_reason = rt->host_loop_state->stop_reason;
+            burst->eos_mask = rt->host_loop_state->eos_mask;
+            burst->max_tok_mask = rt->host_loop_state->max_tok_mask;
+            burst->active_mask_after = rt->host_loop_state->active_mask_after;
+            for (uint32_t s = 0u; s < steps_done; ++s) {
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    burst->step_tokens[s][r] = rt->host_loop_state->step_tokens[s][r];
+                }
+            }
+        }
     }
 
-    ::shelf::execution::record_physical_launch(1u);
+    ::shelf::execution::record_physical_launch(steps_done);
     tail_executed = full_mcu_tail;
     return true;
 }

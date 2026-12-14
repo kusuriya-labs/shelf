@@ -20,6 +20,7 @@
 #include <vector>
 
 namespace shelf::scheduling { struct ScheduledRequest; }
+namespace shelf::runtime::gpu_mcu { struct McuMultiReqBurstContext; }
 
 namespace shelf::execution {
 class CpuMoe;
@@ -422,6 +423,7 @@ struct HostExecutionContext {
     uint32_t layer_override_count = 0;
     LayerInputOverride layer_override_storage[8] = {};
     McuMtpVerifyTail* mcu_mtp_tail = nullptr;
+    ::shelf::runtime::gpu_mcu::McuMultiReqBurstContext* mcu_batch_burst = nullptr;
     std::uint8_t layer_override_injected[8] = {};
     uint32_t* loop_think_state = nullptr;
     uint32_t* loop_think_mask = nullptr;

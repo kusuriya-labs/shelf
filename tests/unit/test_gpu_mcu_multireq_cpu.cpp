@@ -1,6 +1,6 @@
 #include "support/test_harness.h"
 
-#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
+#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_options.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -54,12 +54,36 @@ bool write_text(const std::string& path, const std::string& content) {
 
 int main(int argc, char** argv) {
     shelf_test::TestContext ctx;
+    unsetenv("SHELF_MCU_BATCH_DECODE");
+    unsetenv("SHELF_MCU_BATCH_DECODE_MIN_ROWS");
+    unsetenv("SHELF_MCU_BATCH_BURST");
+    ctx.check(!mcu::mcu_batch_decode_enabled() && mcu::mcu_batch_decode_min_rows() == 2u &&
+              mcu::mcu_batch_decode_burst_cap() == 16u, "default batch options");
+    setenv("SHELF_MCU_BATCH_DECODE", "1", 1);
+    setenv("SHELF_MCU_BATCH_DECODE_MIN_ROWS", "1", 1);
+    ctx.check(mcu::mcu_batch_decode_enabled() && mcu::mcu_batch_decode_min_rows() == 1u,
+              "explicit single request");
+    for (uint32_t n = 1u; n <= 32u; ++n) {
+        setenv("SHELF_MCU_BATCH_BURST", std::to_string(n).c_str(), 1);
+        ctx.check(mcu::mcu_batch_decode_burst_cap() == n, "valid burst length");
+    }
+    for (const auto* invalid : {"", "0", "-1", "33", "2oops", "99999999999999999999"}) {
+        setenv("SHELF_MCU_BATCH_BURST", invalid, 1);
+        ctx.check(mcu::mcu_batch_decode_burst_cap() == 16u, "invalid burst length");
+    }
 
     ctx.check(sizeof(mcu::McuMultiReqSlotDesc) == 64u, "McuMultiReqSlotDesc is 64B");
     ctx.check(alignof(mcu::McuMultiReqSlotDesc) == 16u, "McuMultiReqSlotDesc is 16B aligned");
     ctx.check(sizeof(mcu::McuMultiReqStepOutput) == 64u, "McuMultiReqStepOutput is 64B");
     ctx.check(alignof(mcu::McuMultiReqStepOutput) == 64u, "McuMultiReqStepOutput is 64B aligned");
     ctx.check(sizeof(mcu::McuMultiReqFinalizeArgs) <= 256u, "McuMultiReqFinalizeArgs fits <=256B");
+    ctx.check(sizeof(mcu::McuMultiReqInt8LmHeadArgs) <= 128u, "McuMultiReqInt8LmHeadArgs fits <=128B");
+    ctx.check(alignof(mcu::McuMultiReqInt8LmHeadArgs) == 16u, "McuMultiReqInt8LmHeadArgs is 16B aligned");
+    ctx.check(alignof(mcu::McuMultiReqPleGatherArgs) == 16u, "McuMultiReqPleGatherArgs is 16B aligned");
+    ctx.check(alignof(mcu::McuMultiReqLoopState) == 64u, "McuMultiReqLoopState is 64B aligned");
+    ctx.check(alignof(mcu::McuMultiReqLoopStepArgs) == 16u, "McuMultiReqLoopStepArgs is 16B aligned");
+    ctx.check(mcu::kMultiReqMaxBurstSteps == 32u, "kMultiReqMaxBurstSteps == 32");
+    ctx.check(mcu::kMultiReqInt8LmHeadBlocks == 216u, "kMultiReqInt8LmHeadBlocks == 216");
     ctx.check(mcu::kMultiReqMaxSlots == 16u, "kMultiReqMaxSlots == 16");
     ctx.check(mcu::kMultiReqMaxBatchRows == 64u, "kMultiReqMaxBatchRows == 64");
     ctx.check(mcu::kMultiReqR9700TotalWgps == 32u, "R9700 total WGPs == 32");

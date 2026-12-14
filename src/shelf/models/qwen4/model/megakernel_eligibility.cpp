@@ -1,5 +1,6 @@
 #include <shelf/models/qwen4/model/megakernel_eligibility.h>
 
+#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_options.h>
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 #include <shelf/kernels/fused/qwen4_flashnext/megakernel.h>
 
@@ -15,6 +16,12 @@ bool exl3_or_bf16(const shelf::weights::MatrixWeight& w) noexcept {
 bool embed_bf16_or_int8w32(const shelf::weights::MatrixWeight& w) noexcept {
     return w.encoding == shelf::weights::MatrixEncoding::Bf16 ||
            w.encoding == shelf::weights::MatrixEncoding::Int8W32;
+}
+
+bool lm_head_supported(const shelf::weights::MatrixWeight& w) noexcept {
+    return exl3_or_bf16(w) ||
+           (w.encoding == shelf::weights::MatrixEncoding::Int8W32 &&
+            shelf::runtime::gpu_mcu::mcu_batch_decode_enabled());
 }
 
 }  // namespace
@@ -35,7 +42,7 @@ bool qwen4_35b_megakernel_capable(const Qwen4TextConfig& config,
         weights.ffn.size() != kQwen4_35bLayers) {
         return false;
     }
-    if (!embed_bf16_or_int8w32(weights.embed_tokens) || !exl3_or_bf16(weights.lm_head)) {
+    if (!embed_bf16_or_int8w32(weights.embed_tokens) || !lm_head_supported(weights.lm_head)) {
         return false;
     }
     for (std::size_t layer = 0; layer < weights.ffn.size(); ++layer) {

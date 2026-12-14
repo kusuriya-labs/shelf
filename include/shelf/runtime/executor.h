@@ -813,6 +813,7 @@ struct ExecuteBatchOptions {
     bool require_exact_logits = false;
     PrefixBoundaryCapturePlan prefix_capture{};
     ::shelf::execution::McuMtpVerifyTail* mcu_mtp_tail = nullptr;
+    ::shelf::runtime::gpu_mcu::McuMultiReqBurstContext* mcu_batch_burst = nullptr;
 };
 
 struct QsaSpecReplayRequest {

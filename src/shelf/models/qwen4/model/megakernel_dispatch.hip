@@ -1,5 +1,6 @@
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
 #include "mcu_batch_decode.h"
+#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
 #include "mcu_mtp_verify.h"
 #include "mcu_tp_p2p.h"
 
@@ -2159,10 +2160,15 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
             if (!mcu_res.ok()) return mcu_res.status();
         }
         if (mcu_res.value()) {
-            ++cache->mcu_batch_steps;
+            const uint32_t burst_steps =
+                (ctx.mcu_batch_burst != nullptr && ctx.mcu_batch_burst->executed &&
+                 ctx.mcu_batch_burst->steps_executed > 0u)
+                    ? ctx.mcu_batch_burst->steps_executed
+                    : 1u;
+            cache->mcu_batch_steps += burst_steps;
             if (env_flag_set("SHELF_QWEN4_35B_MEGAKERNEL_DEBUG")) {
-                std::fprintf(stderr, "Qwen4-35B MCU batch rows=%u tail=%s\n", ctx.actual_rows,
-                             tail_executed ? "MCU" : "HIP");
+                std::fprintf(stderr, "Qwen4-35B MCU batch rows=%u tail=%s steps=%u\n", ctx.actual_rows,
+                             tail_executed ? "MCU" : "HIP", burst_steps);
             }
             if (perf_stats_enabled()) {
                 for (size_t i = 0u; i < p.tail_begin; ++i) {

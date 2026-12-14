@@ -2,6 +2,7 @@
 #include <shelf/inference/execution/moe_dispatch.h>
 #include <utility>
 #include <shelf/runtime/executor.h>
+#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
 #include <shelf/kernels/fused/looped_qwen.h>
 #include <shelf/kernels/fused/moe/persistent_m1.h>
 #include <shelf/runtime/stream_bridge.h>
@@ -382,6 +383,7 @@ Status build_host_execution_context(
     ctx.num_prefill_requests = num_prefill_requests;
     ctx.layer_override_count = 0;
     ctx.mcu_mtp_tail = options.mcu_mtp_tail;
+    ctx.mcu_batch_burst = options.mcu_batch_burst;
     for (std::size_t oi = 0;
          oi < executor.layer_override_value_ids.size() &&
          oi < sizeof(ctx.layer_override_storage) / sizeof(ctx.layer_override_storage[0]);
@@ -2488,6 +2490,11 @@ Result<PendingBatch> submit_co_batch(
 
     if (options.mcu_mtp_tail != nullptr && !options.mcu_mtp_tail->executed) {
         pending.commit_count = 0u;
+    } else if (options.mcu_batch_burst != nullptr && options.mcu_batch_burst->executed &&
+               options.mcu_batch_burst->steps_executed > 1u) {
+        for (uint32_t i = 0u; i < pending.commit_count; ++i) {
+            pending_commits[i].committed_tokens = options.mcu_batch_burst->steps_executed;
+        }
     }
     pending.done = done;
     return pending;
