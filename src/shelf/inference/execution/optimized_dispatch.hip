@@ -1559,7 +1559,6 @@ Result<OptimizedLaunchResult> try_launch_linear_hyper_up_mix(
     }
 
     ::shelf::kernel::HyperUpMixArgs args{};
-    args.allow_small_wmma = ctx.mtp_draft && ctx.head_screen_mode == ::shelf::kernel::HeadScreenMode::Bit2;
     args.up_weight = up_weight;
     args.input = input_ptr;
     args.normed = normed.value().ptr;
@@ -1578,7 +1577,8 @@ Result<OptimizedLaunchResult> try_launch_linear_hyper_up_mix(
         (!wide_enabled || !::shelf::kernel::hyper_up_mix_wide_eligible(args))) {
         return miss;
     }
-    const hipError_t herr = ::shelf::kernel::launch_hyper_up_mix(args, stream);
+    const bool allow_small_wmma = ctx.mtp_draft && ctx.head_screen_mode == ::shelf::kernel::HeadScreenMode::Bit2;
+    const hipError_t herr = ::shelf::kernel::launch_hyper_up_mix(args, stream, allow_small_wmma);
     if (herr == hipErrorNotSupported) return miss;
     if (herr != hipSuccess)
         return Status::hip_error("hyper up+mix launch", hipGetErrorString(herr), __FILE__,

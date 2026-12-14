@@ -1042,7 +1042,6 @@ Result<OptimizedLaunchResult> try_launch_hyper_read_fused(
 
     ::shelf::kernel::HyperReadFusedArgs args{};
     args.work = ctx.hc_work;
-    args.allow_split_k = ctx.mtp_draft && ctx.head_screen_mode == ::shelf::kernel::HeadScreenMode::Bit2;
     args.normed = normed.ptr;
     args.down_codes = e_down.payload.block.codes;
     args.down_scales = e_down.payload.block.scales;
@@ -1126,7 +1125,8 @@ Result<OptimizedLaunchResult> try_launch_hyper_read_fused(
     }
 
     if (!::shelf::kernel::hyper_read_fused_eligible(args)) return miss;
-    const hipError_t herr = ::shelf::kernel::launch_hyper_read_fused_int8_w32(args, stream);
+    const bool allow_split_k = ctx.mtp_draft && ctx.head_screen_mode == ::shelf::kernel::HeadScreenMode::Bit2;
+    const hipError_t herr = ::shelf::kernel::launch_hyper_read_fused_int8_w32(args, stream, allow_split_k);
     if (herr == hipErrorNotSupported) return miss;
     if (herr != hipSuccess) {
         return Status::hip_error("hyper read fused launch", hipGetErrorString(herr), __FILE__,

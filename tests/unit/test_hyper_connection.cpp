@@ -766,14 +766,13 @@ int main() {
                 args.normed_stride = norm_stride;
                 args.output_stride = out_stride;
                 args.sigmoid_gate = sigmoid_gate;
-                args.allow_small_wmma = true;
                 auto misaligned = args;
                 misaligned.input = static_cast<shelf::bf16_t*>(d_in) + 1u;
                 context.check(!shelf::kernel::hyper_up_mix_wide_eligible(misaligned),
                       "wide fusion rejects misaligned input");
                 if (rows > 16u && hidden % 16u == 0u && k % 16u == 0u)
                     ok = ok && shelf::kernel::hyper_up_mix_wide_eligible(args);
-                ok = ok && shelf::kernel::launch_hyper_up_mix(args, nullptr) == hipSuccess;
+                ok = ok && shelf::kernel::launch_hyper_up_mix(args, nullptr, true) == hipSuccess;
                 ok = ok && hipDeviceSynchronize() == hipSuccess;
                 std::vector<shelf::bf16_t> got(out_elems);
                 ok = ok && hipMemcpy(got.data(), d_out, out_elems * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess;
@@ -1985,7 +1984,6 @@ int main() {
                 args.inject_inv_hc = 0.25f;
                 args.sigmoid_gate = 1u;
 
-                args.allow_split_k = true;
                 ok = ok && shelf::kernel::hyper_read_fused_eligible(args);
                 auto invalid = args;
                 invalid.output = static_cast<shelf::bf16_t*>(d_norm) + 2;
@@ -2001,7 +1999,7 @@ int main() {
                     hipGraph_t graph = nullptr;
                     hipGraphExec_t exec = nullptr;
                     ok = hipStreamBeginCapture(strm, hipStreamCaptureModeGlobal) == hipSuccess;
-                    ok = ok && shelf::kernel::launch_hyper_read_fused_int8_w32(args, strm) == hipSuccess;
+                    ok = ok && shelf::kernel::launch_hyper_read_fused_int8_w32(args, strm, true) == hipSuccess;
                     ok = ok && hipStreamEndCapture(strm, &graph) == hipSuccess;
                     std::size_t nodes = 0;
                     ok = ok && hipGraphGetNodes(graph, nullptr, &nodes) == hipSuccess && nodes == 1u;
@@ -2014,7 +2012,7 @@ int main() {
                     if (exec != nullptr) (void)hipGraphExecDestroy(exec);
                     if (graph != nullptr) (void)hipGraphDestroy(graph);
                 } else if (ok) {
-                    ok = shelf::kernel::launch_hyper_read_fused_int8_w32(args, strm) == hipSuccess;
+                    ok = shelf::kernel::launch_hyper_read_fused_int8_w32(args, strm, true) == hipSuccess;
                     ok = ok && hipStreamSynchronize(strm) == hipSuccess;
                 }
 

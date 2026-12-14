@@ -72,7 +72,6 @@ struct HyperUpMixArgs {
     const float* act_scales = nullptr;
     uint32_t act_scales_stride = 0;
     uint32_t act_is_int8_g32 = 0;
-    bool allow_small_wmma = false;
 };
 
 struct HyperApplyRmsNormArgs {
@@ -153,12 +152,11 @@ struct HyperReadFusedArgs {
     float inject_scale = 2.0f;
     float inject_inv_hc = 0.25f;
     uint32_t sigmoid_gate = 1;
-    bool allow_split_k = false;
 };
 
 bool hyper_up_mix_wide_eligible(const HyperUpMixArgs& args) noexcept;
 bool hyper_read_fused_eligible(const HyperReadFusedArgs& args) noexcept;
-hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream);
+hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream, bool allow_small_wmma = false);
 hipError_t launch_hyper_mix(const HyperMixArgs& args, hipStream_t stream);
 hipError_t launch_hyper_inject(const HyperInjectArgs& args, hipStream_t stream);
 hipError_t launch_hyper_apply(const HyperApplyArgs& args, hipStream_t stream);
@@ -166,6 +164,6 @@ hipError_t launch_hyper_apply_rmsnorm(const HyperApplyRmsNormArgs& args, hipStre
 hipError_t launch_rmsnorm_oneplus_quant_int8_g32(
     const RmsNormQuantInt8G32Args& args, hipStream_t stream);
 hipError_t launch_hyper_read_fused_int8_w32(
-    const HyperReadFusedArgs& args, hipStream_t stream);
+    const HyperReadFusedArgs& args, hipStream_t stream, bool allow_split_k = false);
 
 }  // namespace shelf::kernel

@@ -13,6 +13,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 
@@ -169,7 +170,7 @@ __global__ __launch_bounds__(kUpMixThreads) void hyper_up_mix_kernel(HyperUpMixA
     out[i] = bf16_store(total / static_cast<float>(args.hc));
 }
 
-template <uint32_t kRowsTile, bool kInt8W32, uint32_t kChannels = kUpMixMaxHc>
+template <uint32_t kRowsTile, bool kInt8W32>
 __global__ __launch_bounds__(kUpMixThreads) void hyper_up_mix_rows_kernel(
     HyperUpMixArgs args) {
     const uint32_t warp = threadIdx.x >> 5u;
@@ -178,15 +179,15 @@ __global__ __launch_bounds__(kUpMixThreads) void hyper_up_mix_rows_kernel(
     const uint32_t row0 = blockIdx.y * kRowsTile;
     if (i >= args.hidden || row0 >= args.rows) return;
     const uint32_t rows = min(kRowsTile, args.rows - row0);
-    float gate_sum[kRowsTile][kChannels];
+    float gate_sum[kRowsTile][kUpMixMaxHc];
     #pragma unroll
     for (uint32_t r = 0u; r < kRowsTile; ++r)
         #pragma unroll
-        for (uint32_t h = 0u; h < kChannels; ++h) gate_sum[r][h] = 0.0f;
+        for (uint32_t h = 0u; h < kUpMixMaxHc; ++h) gate_sum[r][h] = 0.0f;
     for (uint32_t kk = lane; kk < args.k; kk += 32u) {
-        float w[kChannels];
+        float w[kUpMixMaxHc];
         #pragma unroll
-        for (uint32_t h = 0u; h < kChannels; ++h)
+        for (uint32_t h = 0u; h < kUpMixMaxHc; ++h)
             w[h] = h < args.hc ? load_up_mix_weight<kInt8W32>(args, h * args.hidden + i, kk, lane) : 0.0f;
         #pragma unroll
         for (uint32_t r = 0u; r < kRowsTile; ++r) {
@@ -195,7 +196,7 @@ __global__ __launch_bounds__(kUpMixThreads) void hyper_up_mix_rows_kernel(
                 static_cast<std::uint64_t>(row0 + r) * args.input_stride;
             const float x = bf16_load(input + kk);
             #pragma unroll
-            for (uint32_t h = 0u; h < kChannels; ++h)
+            for (uint32_t h = 0u; h < kUpMixMaxHc; ++h)
                 if (h < args.hc) gate_sum[r][h] += w[h] * x;
         }
     }
@@ -203,7 +204,7 @@ __global__ __launch_bounds__(kUpMixThreads) void hyper_up_mix_rows_kernel(
     for (uint32_t r = 0u; r < kRowsTile; ++r) {
         if (r >= rows) break;
         #pragma unroll
-        for (uint32_t h = 0u; h < kChannels; ++h) {
+        for (uint32_t h = 0u; h < kUpMixMaxHc; ++h) {
             if (h >= args.hc) break;
             #pragma unroll
             for (uint32_t off = 16u; off > 0u; off >>= 1u)
@@ -219,7 +220,7 @@ __global__ __launch_bounds__(kUpMixThreads) void hyper_up_mix_rows_kernel(
                                       static_cast<std::uint64_t>(row) * args.normed_stride;
         float total = 0.0f;
         #pragma unroll
-        for (uint32_t h = 0u; h < kChannels; ++h) {
+        for (uint32_t h = 0u; h < kUpMixMaxHc; ++h) {
             if (h >= args.hc) break;
             const float g = bf16_round_f32(gate_sum[r][h]);
             const float gate = (args.sigmoid_gate != 0u) ? (1.0f / (1.0f + __expf(-g))) : g;
@@ -1955,7 +1956,7 @@ __device__ __forceinline__ void hyper_read_fused_int8_w32_body(
     __syncthreads();
     if (tid == 0u && __scoped_atomic_fetch_add(&args.work->retired, 1u, __ATOMIC_ACQ_REL,
                                                __MEMORY_SCOPE_DEVICE) + 1u == grid_blocks) {
-        *args.work = {};
+        __builtin_memset(args.work, 0, offsetof(HyperReadWorkState, reduce_next));
     }
 }
 
@@ -2567,7 +2568,8 @@ __global__ __launch_bounds__(kHcReadFusedThreads, 2) void hyper_read_fused_int8_
     __syncthreads();
     if (tid == 0u && __scoped_atomic_fetch_add(&args.work->retired, 1u, __ATOMIC_ACQ_REL,
                                                __MEMORY_SCOPE_DEVICE) + 1u == grid_blocks) {
-        *args.work = {};
+        if constexpr (SplitK) *args.work = {};
+        else __builtin_memset(args.work, 0, offsetof(HyperReadWorkState, reduce_next));
     }
 #else
     (void)args;
@@ -2613,7 +2615,7 @@ bool hyper_up_mix_wide_eligible(const HyperUpMixArgs& args) noexcept {
     return detail::device_supports_gfx12_wmma();
 }
 
-hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream) {
+hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream, bool allow_small_wmma) {
     if (args.up_weight == nullptr || args.input == nullptr || args.normed == nullptr ||
         args.output == nullptr) {
         return hipErrorInvalidValue;
@@ -2638,7 +2640,7 @@ hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream) {
         const char* e = std::getenv("SHELF_DISABLE_HYPER_UP_MIX_WIDE");
         return e == nullptr || e[0] == '\0' || e[0] == '0';
     }();
-    if (args.allow_small_wmma && wide_enabled && !is_int8_w32 && args.hc == 4u &&
+    if (allow_small_wmma && wide_enabled && !is_int8_w32 && args.hc == 4u &&
         args.rows >= 3u && args.rows <= 32u &&
         (args.hidden & 15u) == 0u && (args.k & 31u) == 0u &&
         (args.input_stride & 7u) == 0u && (args.normed_stride & 7u) == 0u &&
@@ -2732,12 +2734,6 @@ hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream) {
         const char* e = std::getenv("SHELF_HYPER_UP_MIX_ROWS");
         return e == nullptr || e[0] == '\0' || e[0] != '0';
     }();
-    if (rows_tile_enabled && !is_int8_w32 && args.hc == 4u && args.rows >= 3u && args.rows <= 16u) {
-        constexpr uint32_t tile = 4u;
-        const dim3 grid((args.hidden + kUpMixWarps - 1u) / kUpMixWarps, (args.rows + tile - 1u) / tile);
-        hyper_up_mix_rows_kernel<tile, false, 4u><<<grid, kUpMixThreads, 0, stream>>>(args);
-        return hipGetLastError();
-    }
     if (rows_tile_enabled && args.rows <= 8u) {
         constexpr uint32_t kRowsTile = 8u;
         const dim3 grid((args.hidden + kUpMixWarps - 1u) / kUpMixWarps,
@@ -2986,12 +2982,12 @@ bool hyper_read_fused_eligible(const HyperReadFusedArgs& args) noexcept {
 }
 
 hipError_t launch_hyper_read_fused_int8_w32(
-    const HyperReadFusedArgs& args, hipStream_t stream) {
+    const HyperReadFusedArgs& args, hipStream_t stream, bool allow_split_k) {
     if (!hyper_read_fused_eligible(args)) return hipErrorNotSupported;
     constexpr uint32_t grid = 64u;
     if (args.rows >= 3u && detail::device_supports_gfx12_wmma() &&
         (reinterpret_cast<uintptr_t>(args.up_codes) & 15u) == 0u) {
-        const bool splitk2_ok = args.allow_split_k && args.rows <= 8u &&
+        const bool splitk2_ok = allow_split_k && args.rows <= 8u &&
             (args.hidden & 127u) == 0u && args.lowrank <= args.hidden / 4u &&
             args.lowrank <= 480u && (args.output_stride & 1u) == 0u &&
             (reinterpret_cast<uintptr_t>(args.output) & 3u) == 0u;
