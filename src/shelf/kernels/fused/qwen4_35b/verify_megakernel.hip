@@ -1,6 +1,9 @@
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 #include "detail/common_device.h"
 
+#include <cstdlib>
+#include <cstring>
+
 namespace shelf::kernel {
 namespace {
 
@@ -1783,7 +1786,7 @@ __device__ __forceinline__ uint32_t vector_live_u32(uint32_t v) {
     return v;
 }
 
-template <KVCacheDType kKvDType, uint32_t kTpSize, bool kEp2 = false>
+template <KVCacheDType kKvDType, uint32_t kTpSize, bool kEp2 = false, bool kQsaWmma = true>
 __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(8, 12)))
 void qwen4_35b_verify_megakernel_kernel(
     Qwen4_35bMegakernelArgs in_args) {
@@ -1942,13 +1945,13 @@ void qwen4_35b_verify_megakernel_kernel(
 
     for (uint32_t li = 0u; li <= args.layer_count; ++li) {
         const bool is_final_mixer = (li == args.layer_count);
-        const uint32_t layer_tid = kKvDType == KVCacheDType::ROTG4 && kTpSize == 1u ? vector_live_u32(tid) : tid;
+        const uint32_t layer_tid = vector_live_u32(tid);
         if (layer_tid < sizeof(Qwen4_35bLayerDesc) / 4u) {
             const uint32_t* src_ld = reinterpret_cast<const uint32_t*>(
                 args.layers + (is_final_mixer ? 0u : li));
             reinterpret_cast<uint32_t*>(s.ld_buf)[layer_tid] = src_ld[layer_tid];
         }
-        if (tid == 0u) {
+        if (layer_tid == 0u) {
             s.cta_lds = blockIdx.x;
             s.fused_o_proj_splits = 0u;
             s.fused_o_proj_w = runtime::kNoWeight;
@@ -2103,6 +2106,8 @@ void qwen4_35b_verify_megakernel_kernel(
                             (args.far_lru.num_sets != 0u) &&
                             (args.k_rotg4_host_pool != nullptr);
                         if (run_count == m_p || !has_far_lru) {
+                            qsa_batch_prepare_and_index<kKvDType, kTpSize>(
+                                args, ld, m_p, s, s.base_epoch, scalar_live_u32(cta), vector_live_u32(p_tid));
                             for (uint32_t m0 = 0u; m0 < m_p; m0 += kQwen4_35bVerifyQsaTileM) {
                                 const uint32_t batch_n = (m_p - m0) > kQwen4_35bVerifyQsaTileM
                                     ? kQwen4_35bVerifyQsaTileM : (m_p - m0);
@@ -2113,43 +2118,37 @@ void qwen4_35b_verify_megakernel_kernel(
                                     if (b < 8u) active_lo |= mv << (b * 8u);
                                     else active_hi |= mv << ((b - 8u) * 8u);
                                 }
-                                const uint32_t qsa_mode = (run_count == m_p)
-                                    ? 0u : (m0 == 0u ? 1u : 2u);
-                                run_qsa_core_batch<kKvDType, kTpSize>(
+                                run_qsa_core_batch<kKvDType, kTpSize, kQsaWmma, true>(
                                     args, ld, s, s.base_epoch, scalar_live_u32(cta), vector_live_u32(p_tid),
-                                    batch_n, active_lo, active_hi, qsa_mode);
+                                    batch_n, active_lo, active_hi, 3u);
                             }
-                        } else {
+                        } else if constexpr (kKvDType != KVCacheDType::BF16) {
                             uint32_t max_len = 0u;
                             for (uint32_t r_idx = 0u; r_idx < run_count; ++r_idx) {
                                 if (args.verify_ctrl->run_len[r_idx] > max_len)
                                     max_len = args.verify_ctrl->run_len[r_idx];
                             }
                             for (uint32_t k_i = 0u; k_i < max_len; ++k_i) {
-                                uint64_t active_lo = 0ull;
-                                uint64_t active_hi = 0ull;
-                                uint32_t batch_n = 0u;
-                                for (uint32_t r_idx = 0u; r_idx < run_count; ++r_idx) {
-                                    if (k_i < args.verify_ctrl->run_len[r_idx]) {
-                                        const uint64_t mv =
-                                            static_cast<uint64_t>(args.verify_ctrl->run_begin[r_idx] + k_i);
-                                        if (batch_n < 8u) active_lo |= mv << (batch_n * 8u);
-                                        else active_hi |= mv << ((batch_n - 8u) * 8u);
-                                        ++batch_n;
-                                        if (batch_n == kQwen4_35bVerifyQsaTileM) {
-                                            run_qsa_core_batch<kKvDType, kTpSize>(
-                                                args, ld, s, s.base_epoch, scalar_live_u32(cta),
-                                                vector_live_u32(p_tid), batch_n, active_lo, active_hi);
-                                            active_lo = 0ull;
-                                            active_hi = 0ull;
-                                            batch_n = 0u;
+                                uint32_t r_cursor = 0u;
+                                while (r_cursor < run_count) {
+                                    uint64_t active_lo = 0ull;
+                                    uint64_t active_hi = 0ull;
+                                    uint32_t batch_n = 0u;
+                                    while (r_cursor < run_count && batch_n < kQwen4_35bVerifyQsaTileM) {
+                                        if (k_i < args.verify_ctrl->run_len[r_cursor]) {
+                                            const uint64_t mv =
+                                                static_cast<uint64_t>(args.verify_ctrl->run_begin[r_cursor] + k_i);
+                                            if (batch_n < 8u) active_lo |= mv << (batch_n * 8u);
+                                            else active_hi |= mv << ((batch_n - 8u) * 8u);
+                                            ++batch_n;
                                         }
+                                        ++r_cursor;
                                     }
-                                }
-                                if (batch_n > 0u) {
-                                    run_qsa_core_batch<kKvDType, kTpSize>(
-                                        args, ld, s, s.base_epoch, scalar_live_u32(cta),
-                                        vector_live_u32(p_tid), batch_n, active_lo, active_hi);
+                                    if (batch_n > 0u) {
+                                        run_qsa_core_batch<kKvDType, kTpSize, kQsaWmma>(
+                                            args, ld, s, s.base_epoch, scalar_live_u32(cta),
+                                            vector_live_u32(p_tid), batch_n, active_lo, active_hi);
+                                    }
                                 }
                             }
                         }
@@ -3523,6 +3522,11 @@ void qwen4_35b_verify_megakernel_kernel(
     }
 }
 
+bool qsa_wmma_env_enabled() {
+    const char* env = std::getenv("SHELF_QWEN4_35B_QSA_WMMA");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
 }  // namespace
 
 bool qwen4_35b_verify_megakernel_supported() {
@@ -3532,28 +3536,33 @@ bool qwen4_35b_verify_megakernel_supported() {
     const int prev = cached[dev].load(std::memory_order_acquire);
     if (prev != 0) return prev > 0;
     hipDeviceProp_t prop{};
-    int blocks_bf16 = 0, blocks_rotg4 = 0, blocks_bf16_tp2 = 0, blocks_rotg4_tp2 = 0;
+    int blocks_bf16 = 0, blocks_rotg4 = 0, blocks_rotg4_scalar = 0;
+    int blocks_bf16_tp2 = 0, blocks_rotg4_tp2 = 0;
     int blocks_bf16_ep2 = 0, blocks_rotg4_ep2 = 0;
     const bool ok =
         hipGetDeviceProperties(&prop, dev) == hipSuccess &&
         prop.cooperativeLaunch &&
         hipOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocks_bf16, qwen4_35b_verify_megakernel_kernel<KVCacheDType::BF16, 1u, false>, kThreads, 0) == hipSuccess &&
+            &blocks_bf16, qwen4_35b_verify_megakernel_kernel<KVCacheDType::BF16, 1u, false, true>, kThreads, 0) == hipSuccess &&
         hipOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocks_rotg4, qwen4_35b_verify_megakernel_kernel<KVCacheDType::ROTG4, 1u, false>, kThreads, 0) == hipSuccess &&
+            &blocks_rotg4, qwen4_35b_verify_megakernel_kernel<KVCacheDType::ROTG4, 1u, false, true>, kThreads, 0) == hipSuccess &&
         hipOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocks_bf16_tp2, qwen4_35b_verify_megakernel_kernel<KVCacheDType::BF16, 2u, false>, kThreads, 0) == hipSuccess &&
+            &blocks_rotg4_scalar, qwen4_35b_verify_megakernel_kernel<KVCacheDType::ROTG4, 1u, false, false>, kThreads, 0) == hipSuccess &&
         hipOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocks_rotg4_tp2, qwen4_35b_verify_megakernel_kernel<KVCacheDType::ROTG4, 2u, false>, kThreads, 0) == hipSuccess &&
+            &blocks_bf16_tp2, qwen4_35b_verify_megakernel_kernel<KVCacheDType::BF16, 2u, false, true>, kThreads, 0) == hipSuccess &&
         hipOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocks_bf16_ep2, qwen4_35b_verify_megakernel_kernel<KVCacheDType::BF16, 2u, true>, kThreads, 0) == hipSuccess &&
+            &blocks_rotg4_tp2, qwen4_35b_verify_megakernel_kernel<KVCacheDType::ROTG4, 2u, false, true>, kThreads, 0) == hipSuccess &&
         hipOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocks_rotg4_ep2, qwen4_35b_verify_megakernel_kernel<KVCacheDType::ROTG4, 2u, true>, kThreads, 0) == hipSuccess &&
-        blocks_bf16 > 0 && blocks_rotg4 > 0 && blocks_bf16_tp2 > 0 && blocks_rotg4_tp2 > 0 &&
+            &blocks_bf16_ep2, qwen4_35b_verify_megakernel_kernel<KVCacheDType::BF16, 2u, true, true>, kThreads, 0) == hipSuccess &&
+        hipOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks_rotg4_ep2, qwen4_35b_verify_megakernel_kernel<KVCacheDType::ROTG4, 2u, true, true>, kThreads, 0) == hipSuccess &&
+        blocks_bf16 > 0 && blocks_rotg4 > 0 && blocks_rotg4_scalar > 0 &&
+        blocks_bf16_tp2 > 0 && blocks_rotg4_tp2 > 0 &&
         blocks_bf16_ep2 > 0 && blocks_rotg4_ep2 > 0 &&
         prop.multiProcessorCount > 0 &&
         static_cast<uint64_t>(blocks_bf16) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
         static_cast<uint64_t>(blocks_rotg4) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
+        static_cast<uint64_t>(blocks_rotg4_scalar) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
         static_cast<uint64_t>(blocks_bf16_tp2) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
         static_cast<uint64_t>(blocks_rotg4_tp2) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
         static_cast<uint64_t>(blocks_bf16_ep2) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
@@ -3573,29 +3582,34 @@ hipError_t launch_qwen4_35b_verify_megakernel(const Qwen4_35bMegakernelArgs& arg
     if (args.tp_size == 2u) {
         if (args.local_experts < kQwen4_35bExperts) {
             if (args.kv_dtype == KVCacheDType::ROTG4) {
-                return hipLaunchCooperativeKernel(qwen4_35b_verify_megakernel_kernel<KVCacheDType::ROTG4, 2u, true>,
+                return hipLaunchCooperativeKernel(qwen4_35b_verify_megakernel_kernel<KVCacheDType::ROTG4, 2u, true, true>,
                                                   dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u),
                                                   kernel_args, 0, stream);
             }
-            return hipLaunchCooperativeKernel(qwen4_35b_verify_megakernel_kernel<KVCacheDType::BF16, 2u, true>,
+            return hipLaunchCooperativeKernel(qwen4_35b_verify_megakernel_kernel<KVCacheDType::BF16, 2u, true, true>,
                                               dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u),
                                               kernel_args, 0, stream);
         }
         if (args.kv_dtype == KVCacheDType::ROTG4) {
-            return hipLaunchCooperativeKernel(qwen4_35b_verify_megakernel_kernel<KVCacheDType::ROTG4, 2u, false>,
+            return hipLaunchCooperativeKernel(qwen4_35b_verify_megakernel_kernel<KVCacheDType::ROTG4, 2u, false, true>,
                                               dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u),
                                               kernel_args, 0, stream);
         }
-        return hipLaunchCooperativeKernel(qwen4_35b_verify_megakernel_kernel<KVCacheDType::BF16, 2u, false>,
+        return hipLaunchCooperativeKernel(qwen4_35b_verify_megakernel_kernel<KVCacheDType::BF16, 2u, false, true>,
                                           dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u),
                                           kernel_args, 0, stream);
     }
     if (args.kv_dtype == KVCacheDType::ROTG4) {
-        return hipLaunchCooperativeKernel(qwen4_35b_verify_megakernel_kernel<KVCacheDType::ROTG4, 1u, false>,
+        if (!qsa_wmma_env_enabled()) {
+            return hipLaunchCooperativeKernel(qwen4_35b_verify_megakernel_kernel<KVCacheDType::ROTG4, 1u, false, false>,
+                                              dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u),
+                                              kernel_args, 0, stream);
+        }
+        return hipLaunchCooperativeKernel(qwen4_35b_verify_megakernel_kernel<KVCacheDType::ROTG4, 1u, false, true>,
                                           dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u),
                                           kernel_args, 0, stream);
     }
-    return hipLaunchCooperativeKernel(qwen4_35b_verify_megakernel_kernel<KVCacheDType::BF16, 1u, false>,
+    return hipLaunchCooperativeKernel(qwen4_35b_verify_megakernel_kernel<KVCacheDType::BF16, 1u, false, true>,
                                       dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u),
                                       kernel_args, 0, stream);
 }
