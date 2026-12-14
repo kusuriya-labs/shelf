@@ -58,6 +58,7 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_TP_FUSE` | `1` | runtime | `0` で HIP peer TP transport の融合を無効にする |
 | `SHELF_TP_FUSE_RMSNORM` | `1` | runtime | `0` で TP / EP combine 後の `HYPER_APPLY` と後続 `RMS_NORM` の単一カーネル融合を無効にする |
 | `SHELF_TP_PEER_WRITE` | `1` | runtime | `0` で 2 GPU 構成における出力プロデューサ（`exl3_mul24_prefill_8a8_rb32_gemmd` / `moe_combine_vec8_kernel`）から相手ランクの受信領域への直接 P2P 書き込みを無効化し、従来のコピー経由へ戻す |
+| `SHELF_MCU_TP_P2P` | `0` | runtime | `1` で TP=2 の BF16 ワンショット AllReduce（1〜4 行、幅 2,048 以下）に GPU-MCU の融合カーネルを使う。Qwen4-35B では条件を満たす行数でメガカーネルを外すため、デコードが遅くなる場合がある。[適用条件](../developer/multi-gpu.md) |
 | `SHELF_TP_ONESHOT` | `1` | runtime | `0` で全方向 P2P が有効な 2・4 GPU の 64 行以下の BF16 ワンショット AllReduce とその入力融合を無効にする |
 | `SHELF_TP_HIER` | `1` | runtime | `0` で 4 GPU のイベント経路で、全方向 P2P を利用する階層通信を無効にする |
 | `SHELF_TP_HIER_MIN_BYTES` | `262144` | runtime | 4 GPU の階層通信を選ぶ最小入力サイズ。各 rank の行数 × 行ストライド × 2 バイトで判定する |

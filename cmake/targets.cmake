@@ -313,7 +313,7 @@ add_library(shelf_runtime STATIC
 target_compile_features(shelf_runtime PRIVATE cxx_std_20)
 target_include_directories(shelf_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_runtime SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_runtime PUBLIC shelf_core shelf_gpu shelf_kernels_fused shelf_spec_budget)
+target_link_libraries(shelf_runtime PUBLIC shelf_core shelf_gpu shelf_gpu_mcu shelf_kernels_fused shelf_spec_budget)
 target_compile_options(shelf_runtime PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_runtime)
 
@@ -596,6 +596,7 @@ set(
     src/shelf/models/qwen4/model/megakernel_eligibility.cpp
     src/shelf/models/qwen4/model/megakernel_dispatch.hip
     src/shelf/models/qwen4/model/mcu_mtp_verify.hip
+    src/shelf/models/qwen4/model/mcu_tp_p2p.hip
     src/shelf/models/qwen4/exp/megakernel_dispatch.hip
     src/shelf/models/qwen4/moe/config.cpp
     src/shelf/models/qwen4/moe/moe_lowering.cpp

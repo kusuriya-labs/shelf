@@ -1,5 +1,6 @@
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
 #include "mcu_mtp_verify.h"
+#include "mcu_tp_p2p.h"
 
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/mcu_moe_dispatch.h>
@@ -1708,6 +1709,11 @@ uint32_t qwen4_35b_verify_batch_row_budget(uint32_t kv_dtype) noexcept {
 }
 
 bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
+    if (ctx.tp_size == 2u && ctx.actual_rows >= 1u &&
+        ctx.actual_rows <= runtime::gpu_mcu::kMcuP2pMaxRows &&
+        ctx.tp_fg4_seq != nullptr && ctx.tp_fg4_aborted != nullptr && mcu_tp_p2p_enabled()) {
+        return false;
+    }
     if (ctx.actual_rows > 1u && ctx.tp_size <= 1u && ctx.mcu_mtp_tail == nullptr &&
         (mcu_moe_dynamic_enabled() || mcu_mtp_verify_enabled())) {
         return false;

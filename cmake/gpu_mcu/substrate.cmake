@@ -47,6 +47,8 @@ add_library(shelf_gpu_mcu STATIC
     src/shelf/runtime/gpu_mcu/infrastructure/aql.hip
     src/shelf/runtime/gpu_mcu/infrastructure/cu_partition.hip
     src/shelf/runtime/gpu_mcu/execution/micro_fsm.hip
+    src/shelf/runtime/gpu_mcu/p2p/p2p_ring_setup.hip
+    src/shelf/runtime/gpu_mcu/p2p/p2p_allreduce_mcu.hip
     src/shelf/runtime/gpu_mcu/infrastructure/wall_clock.cpp
     src/shelf/runtime/gpu_mcu/infrastructure/worker_image.cpp
 )
@@ -190,6 +192,15 @@ shelf_embed_gpu_mcu_worker_hsaco(
     "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_in_wgp_router.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_run_once.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_control.h"
+)
+
+shelf_embed_gpu_mcu_worker_hsaco(
+    p2p_allreduce_mcu
+    src/shelf/runtime/gpu_mcu/p2p/p2p_allreduce_mcu.hip
+    shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/p2p/p2p_barrier_abi.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/p2p/p2p_allreduce_mcu.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/tp/p2p_protocol_contract.h"
 )
 
 get_property(_mcu_images GLOBAL PROPERTY SHELF_MCU_IMAGES)

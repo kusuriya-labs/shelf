@@ -1,6 +1,7 @@
 #include <shelf/runtime/tp/tp_transports.h>
 #include <shelf/runtime/tp/p2p_protocol_contract.h>
 #include <shelf/runtime/tp/tp_argmax.h>
+#include <shelf/runtime/gpu_mcu/p2p/p2p_allreduce_mcu.h>
 #include <shelf/runtime/stream_bridge.h>
 
 #include <shelf/core/gpu/cleanup.h>
@@ -2962,6 +2963,59 @@ Status HipPeerTpTransport::launch_fg4_oneshot(std::size_t rank, const TpSumTarge
     args.moe_slot_row_of = target.moe_combine.slot_row_of;
     args.moe_shared_output = target.moe_combine.shared_output;
     args.moe_shared_gate_weight = target.moe_combine.shared_gate_weight;
+    if (rank_count == 2u && target.dtype == ValueDType::BF16 && args.aborted != nullptr &&
+        ::shelf::runtime::gpu_mcu::mcu_p2p_tp2_opt_in_enabled() &&
+        args.rows >= 1u && args.rows <= ::shelf::runtime::gpu_mcu::kMcuP2pMaxRows &&
+        args.hidden >= 8u && args.hidden <= ::shelf::runtime::gpu_mcu::kMcuP2pHidden &&
+        (args.hidden & 7u) == 0u &&
+        (!args.has_moe_combine || args.moe_top_k <= 16u) &&
+        (target.fusion == TpCombineFusion::None ||
+         target.fusion == TpCombineFusion::ResidualAdd ||
+         args.hc == 4u)) {
+        ::shelf::runtime::gpu_mcu::McuP2pTp2FusedArgs mcu_args{};
+        mcu_args.self_rank = args.self_rank;
+        mcu_args.mode = static_cast<uint32_t>(args.mode);
+        mcu_args.has_moe_combine = args.has_moe_combine ? 1u : 0u;
+        mcu_args.moe_include_experts = args.moe_include_experts ? 1u : 0u;
+        mcu_args.moe_gate_sigmoid = args.moe_gate_sigmoid ? 1u : 0u;
+        mcu_args.moe_gate_bf16 = args.moe_gate_bf16 ? 1u : 0u;
+        mcu_args.rows = args.rows;
+        mcu_args.hidden = args.hidden;
+        mcu_args.hc = args.hc;
+        mcu_args.own_stride = args.own_stride;
+        mcu_args.raw_stride = args.raw_stride;
+        mcu_args.injection_stride = args.injection_stride;
+        mcu_args.output_stride = args.output_stride;
+        mcu_args.norm_output_stride = args.norm_output_stride;
+        mcu_args.inbox_slot_stride_u4 = args.inbox_slot_stride_u4;
+        mcu_args.inbox_rank_stride_u4 = args.inbox_rank_stride_u4;
+        mcu_args.inbox_row_stride_u4 = args.inbox_row_stride_u4;
+        mcu_args.moe_top_k = args.moe_top_k;
+        mcu_args.moe_expert_row_stride = args.moe_expert_row_stride;
+        mcu_args.moe_shared_row_stride = args.moe_shared_row_stride;
+        mcu_args.moe_shared_gate_row_stride = args.moe_shared_gate_row_stride;
+        mcu_args.timeout_poll_limit = ::shelf::runtime::gpu_mcu::kMcuP2pDefaultTimeoutPolls;
+        mcu_args.eps = args.eps;
+        mcu_args.my_inbox = args.my_inbox;
+        mcu_args.peer_inbox = args.peer_inbox[0];
+        mcu_args.my_flags = args.my_flags;
+        mcu_args.peer_flags = args.peer_flags[0];
+        mcu_args.my_seq = args.my_seq;
+        mcu_args.aborted = graph_sync_dev_[rank] + kGraphAbortOffset;
+        mcu_args.own = args.own;
+        mcu_args.plain_out = args.plain_out;
+        mcu_args.raw = args.raw;
+        mcu_args.injection = args.injection;
+        mcu_args.out = args.out;
+        mcu_args.norm_weight = args.norm_weight;
+        mcu_args.norm_out = args.norm_out;
+        mcu_args.moe_expert_output = args.moe_expert_output;
+        mcu_args.moe_sel_weight = args.moe_sel_weight;
+        mcu_args.moe_slot_row_of = args.moe_slot_row_of;
+        mcu_args.moe_shared_output = args.moe_shared_output;
+        mcu_args.moe_shared_gate_weight = args.moe_shared_gate_weight;
+        return ::shelf::runtime::gpu_mcu::launch_mcu_p2p_tp2_fused_bf16(mcu_args, stream);
+    }
     const hipError_t err = ::shelf::kernel::launch_tp4_oneshot_ar_bf16(args, stream);
     if (err != hipSuccess) {
         return Status::hip_error("tp4 oneshot allreduce launch", hipGetErrorString(err),
