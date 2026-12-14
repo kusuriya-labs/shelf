@@ -751,7 +751,15 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     const uint32_t hidden = lm_w->cols;
     const uint32_t hot = std::min(ctx.head_screen_hot, vocab / 128u);
     if (hot == 0u) return false;
-    const uint32_t draft_hot = hot;
+    static const uint32_t draft_hot_cap = [] {
+        const char* env = std::getenv("SHELF_MCU_DRAFT_HOT");
+        if (env != nullptr && env[0] != '\0') {
+            const unsigned long v = std::strtoul(env, nullptr, 10);
+            if (v >= 4u && v <= 64u) return static_cast<uint32_t>(v);
+        }
+        return 16u;
+    }();
+    const uint32_t draft_hot = std::min(hot, draft_hot_cap);
     const uint32_t max_unique = std::min(rows * hot, vocab / 128u);
     if (max_unique > 256u) return false;
     const std::size_t need_scratch = krn::head_screen_scratch_bytes(rows, vocab, hidden, hot);
