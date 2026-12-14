@@ -562,7 +562,7 @@ void shelf_gpu_mcu_qwen4_35b_batch_decode_loop_step(
     bool valid = a != nullptr && rows > 0u && rows <= mcu::kMultiReqPrimaryMaxConcurrency &&
                  a->stop_token_count <= mcu::kMultiReqMaxStopTokens &&
                  a->refine_max_val != nullptr && a->refine_max_id != nullptr &&
-                 a->max_unique > 0u && max_steps > 0u &&
+                 a->max_unique > 0u && a->max_unique <= mcu::kMultiReqMaxUnique && max_steps > 0u &&
                  max_steps <= mcu::kMultiReqMaxBurstSteps && step < max_steps;
     for (uint32_t r = 0u; valid && r < rows; ++r) {
         const uint32_t slot = a->row_slot_index[r];
@@ -815,7 +815,7 @@ extern "C" __global__ __launch_bounds__(32)
 void shelf_gpu_mcu_qwen4_35b_batch_head_screen_rotate_prep_wmma(
     const ::shelf::runtime::gpu_mcu::McuHeadScreenVerifyArgs* a) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
-    if (a != nullptr) {
+    if (a != nullptr && a->rows > 4u && a->rows <= ::shelf::runtime::gpu_mcu::kMultiReqPrimaryMaxConcurrency) {
         const uint32_t r = blockIdx.x;
         const uint32_t g = blockIdx.y;
         const uint32_t lane = threadIdx.x & 31u;
@@ -878,7 +878,8 @@ extern "C" __global__ __launch_bounds__(256)
 void shelf_gpu_mcu_qwen4_35b_batch_head_screen_fwd_wmma(
     const ::shelf::runtime::gpu_mcu::McuHeadScreenVerifyArgs* a) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
-    if (a != nullptr && a->rows >= 1u && a->rows <= 16u && a->vocab > 0u && a->hidden_size > 0u) {
+    if (a != nullptr && a->rows > 4u && a->rows <= ::shelf::runtime::gpu_mcu::kMultiReqPrimaryMaxConcurrency &&
+        blockIdx.x < (a->vocab >> 7u) && a->hidden_size > 0u) {
         constexpr uint32_t kRowsTile = 16u;
         constexpr uint32_t kSmStride = 136u;
         __shared__ __align__(16) int8_t smem_a[kRowsTile * kSmStride];

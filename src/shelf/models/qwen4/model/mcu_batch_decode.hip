@@ -48,7 +48,7 @@ constexpr uint32_t kBatchInt8StartPc = 11u;
 constexpr uint32_t kBatchBackboneStartPc = 16u;
 constexpr uint32_t kBatchEndPc = 19u;
 constexpr uint32_t kBatchVariants = 18u;
-constexpr uint32_t kBatchMaxUnique = 1024u;
+constexpr uint32_t kBatchMaxUnique = mcu::kMultiReqMaxUnique;
 constexpr uint32_t kBatchPtrSlots = 7u;
 constexpr uint32_t kBatchGrid = mcu::kMultiReqR9700MaxCoopGrid;
 constexpr uint32_t kBatchKernargSlots = 16u;
@@ -562,11 +562,12 @@ struct McuBatchDecodeRuntime {
             mcu::make_kernel_variant(4u, co_hs_rot_prep.metadata(), 0u, 128u, 4u, wp,
                                      mcu::AqlHiddenArgsPolicy::IfFits, 16u, 1u),
             mcu::make_kernel_variant(5u, co_hs_fwd_r4.metadata(), 0u, 128u, 1940u, wp),
-            mcu::make_kernel_variant(6u, co_hs_pick.metadata(), 0u, 512u, 4u, wp),
+            mcu::make_kernel_variant(6u, co_hs_pick.metadata(), 0u, 512u, mcu::kMultiReqPrimaryMaxConcurrency, wp),
             mcu::make_kernel_variant(7u, co_hs_dedup.metadata(), 0u, 256u, 1u, wp),
-            mcu::make_kernel_variant(8u, co_hs_refine_argmax.metadata(), 0u, 256u, 256u, wp),
+            mcu::make_kernel_variant(8u, co_hs_refine_argmax.metadata(), 0u, 256u, kBatchMaxUnique, wp),
             mcu::make_kernel_variant(9u, co_lm_head_int8.metadata(), 0u, 256u, mcu::kMultiReqInt8LmHeadBlocks, wp),
-            mcu::make_kernel_variant(10u, co_ple_gather.metadata(), 0u, 256u, 2u, wp),
+            mcu::make_kernel_variant(10u, co_ple_gather.metadata(), 0u, 256u,
+                                     (mcu::kMultiReqPrimaryMaxConcurrency * mcu::kMultiReqMaxPleHeads + 63u) / 64u, wp),
             mcu::make_kernel_variant(11u, co_loop_step.metadata(), 0u, 256u, 1u, wp),
             mcu::make_kernel_variant(12u, co_decode_m16_rotg4.metadata(), 0u, 256u, active_batch_grid, wp),
             mcu::make_kernel_variant(13u, co_decode_m16_bf16.metadata(), 0u, 256u, active_batch_grid, wp),

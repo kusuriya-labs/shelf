@@ -2857,7 +2857,8 @@ void shelf_gpu_mcu_qwen4_35b_batch_decode_finalize(
     uint32_t used_rings = 0u;
     bool valid = rows > 0u && rows <= mcu::kMultiReqPrimaryMaxConcurrency &&
                  a->stop_token_count <= mcu::kMultiReqMaxStopTokens &&
-                 a->refine_max_val && a->refine_max_id && a->max_unique > 0u;
+                 a->refine_max_val && a->refine_max_id &&
+                 a->max_unique > 0u && a->max_unique <= mcu::kMultiReqMaxUnique;
     for (uint32_t r = 0; valid && r < rows; ++r) {
         const uint32_t slot = a->row_slot_index[r];
         valid = slot < mcu::kMultiReqMaxSlots && !(used_slots & (1u << slot));

@@ -28,6 +28,7 @@ inline constexpr uint32_t kMultiReqDefaultOutputRingCap = 256u;
 inline constexpr uint32_t kMultiReqMaxBurstSteps = 32u;
 inline constexpr uint32_t kMultiReqDefaultBurstSteps = 16u;
 inline constexpr uint32_t kMultiReqInt8LmHeadBlocks = 216u;
+inline constexpr uint32_t kMultiReqMaxUnique = 1024u;
 inline constexpr uint32_t kMultiReqMaxPleHeads = 64u;
 inline constexpr uint32_t kMultiReqMaxPleTail = 8u;
 

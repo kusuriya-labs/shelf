@@ -151,7 +151,7 @@ void test_finalize_kernel_eos_and_ring_isolation() {
     }
     auto fsm = fsm_res.release();
 
-    constexpr uint32_t kMaxUnique = 16u;
+    constexpr uint32_t kMaxUnique = mcu::kMultiReqMaxUnique;
     constexpr uint32_t kRingCap = 32u;
     constexpr uint32_t kRingSlots = 16u;
     constexpr int32_t kGuard = -999999;
@@ -223,13 +223,13 @@ void test_finalize_kernel_eos_and_ring_isolation() {
         std::array<int32_t, kRingSlots> expected_toks{};
         for (uint32_t r = 0u; r < kRingSlots; ++r) {
             expected_toks[r] = (r == 1u || r == 11u) ? 151645 : static_cast<int32_t>(42u + r * 37u);
-            const uint32_t c0 = (r % 8u) + 2u;
+            const uint32_t c0 = kMaxUnique - 2u - (r % 8u);
             h_val[r * kMaxUnique + c0] = 9.5f;
             h_id[r * kMaxUnique + c0] = expected_toks[r];
             h_val[r * kMaxUnique + c0 + 1u] = 9.5f;
             h_id[r * kMaxUnique + c0 + 1u] = expected_toks[r] + 1;
         }
-        const uint32_t uc = 12u;
+        const uint32_t uc = kMaxUnique;
         (void)hipMemcpy(d_val, h_val.data(), sizeof(h_val), hipMemcpyHostToDevice);
         (void)hipMemcpy(d_id, h_id.data(), sizeof(h_id), hipMemcpyHostToDevice);
         (void)hipMemcpy(d_uc, &uc, sizeof(uc), hipMemcpyHostToDevice);
@@ -1339,7 +1339,7 @@ void test_batch_int8_w32_wmma_lm_head_c16(hipStream_t stream) {
                 ref_argmax[r] = bi;
             }
 
-            for (uint32_t rows : {5u, 8u, 16u}) {
+            for (uint32_t rows = 5u; rows <= kMaxRows; ++rows) {
                 std::vector<int32_t> ring_init(kRingSlots * kRingCap, kGuard);
                 (void)hipMemcpy(d_ring, ring_init.data(), ring_init.size() * sizeof(int32_t), hipMemcpyHostToDevice);
                 Payload pay{};
@@ -1390,6 +1390,23 @@ void test_batch_int8_w32_wmma_lm_head_c16(hipStream_t stream) {
                     q4m::check(h_loop->step_tokens[0][r] == ref_argmax[r] &&
                                    h_loop->step_tokens[7][r] == ref_argmax[r],
                                "wmma int8 lm_head argmax bit-exact vs standard lm_head_int8_w32");
+                }
+                if (rows == 15u) {
+                    pay.ls.row_slot_index[3] = 15u;
+                    pay.ls.row_ring_slot[3] = 15u;
+                    pay.ls.active_mask = 0xFFFFu ^ (1u << 3u);
+                    pay.ls.stop_token_count = 1u;
+                    pay.ls.stop_tokens[0] = ref_argmax[3];
+                    pay.ls.row_ignore_eos[3] = 0u;
+                    q4m::check(run_fsm(pay, rows) && h_loop->steps_executed == 1u &&
+                                   h_loop->eos_mask == (1u << 15u) &&
+                                   h_loop->active_mask_after == (pay.ls.active_mask ^ (1u << 15u)),
+                               "sparse slot mask maps row 3 EOS to slot 15");
+                    pay.ls.max_unique = mcu::kMultiReqMaxUnique + 1u;
+                    q4m::check(run_fsm(pay, rows) && h_loop->steps_executed == 0u &&
+                                   h_loop->status_code == 1u &&
+                                   h_loop->stop_reason == static_cast<uint32_t>(mcu::McuMultiReqStopReason::InvalidArgs),
+                               "oversized refine stride rejected before reading candidates");
                 }
                 if (rows == 16u) {
                     pay.ls.stop_token_count = 1u;

@@ -10,6 +10,7 @@
 namespace shelf::kernel {
 namespace {
 
+static_assert(::shelf::runtime::gpu_mcu::kMultiReqPrimaryMaxConcurrency == 16u);
 static_assert(kGrid == ::shelf::runtime::gpu_mcu::kMultiReqR9700MaxCoopGrid ||
               kGrid == kQwen4_35bGrid);
 
@@ -1473,7 +1474,8 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
         const bool has_table = is_int8_w32
             ? (ew.payload.block.codes != nullptr && ew.payload.block.scales != nullptr)
             : (ew.format == kEncBf16 && ew.payload.bf16.data != nullptr);
-        bool all_valid = has_table && m_count >= 1u && m_count <= ::shelf::runtime::gpu_mcu::kMultiReqPrimaryMaxConcurrency;
+        const bool valid_rows = m_count > 4u && m_count <= ::shelf::runtime::gpu_mcu::kMultiReqPrimaryMaxConcurrency;
+        bool all_valid = has_table && valid_rows;
         if (all_valid) {
             for (uint32_t m = 0u; m < m_count; ++m) {
                 const int32_t tok = args.token_ids[m];
@@ -1491,6 +1493,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
                     static_cast<uint32_t>(::shelf::runtime::ProgramStatus::INVALID_BINDING),
                     false, __ATOMIC_RELAXED, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
             }
+            if (!valid_rows) return;
             if (args.final_hidden_out != nullptr) {
                 const uint32_t total = 8u * m_count;
                 for (uint32_t b = blockIdx.x; b < total; b += kGrid) {
