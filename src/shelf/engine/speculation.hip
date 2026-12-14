@@ -281,9 +281,24 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
             static_cast<uint32_t>(max_new_tokens - result.generated_ids.size());
         drafter->presence_tokens = result.generated_ids.data();
         drafter->presence_token_count = static_cast<uint32_t>(result.generated_ids.size());
-        if (!impl.config_.ngram.enabled && !langmix_enabled && post_state.stop_after_token() < 0) {
+        static const bool mcu_ngram_optin = [] {
+            const char* env = std::getenv("SHELF_MCU_MTP_NGRAM");
+            return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+        }();
+        if ((!impl.config_.ngram.enabled || mcu_ngram_optin) && !langmix_enabled &&
+            post_state.stop_after_token() < 0) {
+            std::vector<int32_t> hist_buf;
+            std::span<const int32_t> hist_span(prompt_ids);
+            if (result.generated_ids.size() > 1u) {
+                hist_buf.reserve(prompt_ids.size() + result.generated_ids.size() - 1u);
+                hist_buf.insert(hist_buf.end(), prompt_ids.begin(), prompt_ids.end());
+                hist_buf.insert(hist_buf.end(), result.generated_ids.begin(),
+                                result.generated_ids.end() - 1);
+                hist_span = hist_buf;
+            }
             auto auto_res = shelf::runtime::mtp::mtp_spec_step_autonomous(
-                *drafter, executor, sequence, pending, remaining, -1);
+                *drafter, executor, sequence, pending, remaining, -1,
+                hist_span, impl.config_.ngram.enabled);
             if (!auto_res.ok()) {
                 cleanup();
                 return auto_res.status();
@@ -292,6 +307,9 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
             if (auto_out.executed) {
                 for (int32_t tok : auto_out.emitted) {
                     result.generated_ids.push_back(tok);
+                    if (impl.config_.ngram.enabled) {
+                        ngram.ingest_timed(tok);
+                    }
                     post_state.ingest_token(tok);
                     ++decode_tokens;
                 }

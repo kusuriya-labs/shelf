@@ -206,6 +206,36 @@ struct alignas(16) McuMtpCopyHiddenArgs {
     uint32_t reserved1 = 0u;
 };
 
+static constexpr uint32_t kMcuShadowNgramRingCap = 16384u;
+static constexpr uint32_t kMcuShadowNgramRingMask = kMcuShadowNgramRingCap - 1u;
+static constexpr uint32_t kMcuShadowNgramBuckets = 16384u;
+static constexpr uint32_t kMcuShadowNgramBucketMask = kMcuShadowNgramBuckets - 1u;
+static constexpr uint32_t kMcuShadowNgramWays = 4u;
+
+struct alignas(16) McuShadowNgramState {
+    int32_t* ring = nullptr;
+    uint32_t* buckets4 = nullptr;
+    uint32_t* buckets3 = nullptr;
+    uint32_t total_tokens = 0u;
+    uint32_t pending_count = 0u;
+    int32_t pending_tokens[4]{};
+    uint32_t enabled = 0u;
+    uint32_t min_match_replace = 6u;
+    uint32_t min_match_extend = 5u;
+    uint32_t min_match_full_skip = 8u;
+    uint32_t copy_mode = 0u;
+    uint32_t copy_streak = 0u;
+    uint32_t fail_streak = 0u;
+    uint32_t last_used_ngram = 0u;
+    uint32_t bg_cand_valid = 0u;
+    uint32_t bg_cand_mlen = 0u;
+    uint32_t bg_pred_len = 0u;
+    int32_t bg_pred[4]{};
+    uint32_t hits_replace = 0u;
+    uint32_t hits_extend = 0u;
+    uint32_t hits_full_skip = 0u;
+};
+
 struct alignas(64) McuMtpAcceptOutput {
     uint32_t accepted_drafts = 0u;
     uint32_t committed = 0u;
@@ -218,6 +248,9 @@ struct alignas(64) McuMtpAcceptOutput {
     uint32_t loop_accepted_drafts = 0u;
     uint32_t loop_total_emitted = 0u;
     uint32_t loop_verify_rows = 0u;
+    uint32_t loop_ngram_replace_hits = 0u;
+    uint32_t loop_ngram_extend_hits = 0u;
+    uint32_t loop_ngram_full_skip_hits = 0u;
     uint32_t final_target_pos = 0u;
     uint32_t final_last_pos = 0u;
     uint32_t final_last_len = 0u;
@@ -249,6 +282,7 @@ struct alignas(16) McuMtpDraftStepArgs {
     uint32_t* verify_rows_ptr = nullptr;
     uint32_t* head_rows_ptr = nullptr;
     McuMtpAcceptArgs* accept_args = nullptr;
+    McuShadowNgramState* shadow_ngram = nullptr;
     const uint32_t* verify_uc_ptrs[4]{};
     uint32_t step_idx = 0u;
     uint32_t max_unique = 64u;
@@ -280,6 +314,7 @@ struct alignas(16) McuMtpAcceptArgs {
     int32_t* emitted_ring = nullptr;
     uint32_t* loop_continue_flag = nullptr;
     const ::shelf::bf16_t* verify_wide_hidden = nullptr;
+    McuShadowNgramState* shadow_ngram = nullptr;
     uint32_t emitted_ring_capacity = 0u;
     uint32_t cur_target_pos = 0u;
     uint32_t max_target_pos = 0u;

@@ -363,7 +363,9 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     state::PagedSequenceState& target_sequence,
     int32_t pending_token,
     uint32_t remaining_tokens,
-    int32_t stop_after_token = -1);
+    int32_t stop_after_token = -1,
+    std::span<const int32_t> history_prefix = {},
+    bool ngram_requested = false);
 
 Result<MtpIterationOutput> mtp_spec_step(
     MtpDrafter& drafter,
