@@ -631,6 +631,7 @@ def validate(root, *, require_exl3=True):
         for suffix, dim in (('.suh', kt * 16), ('.svh', nt * 16)):
             if tensors[prefix + suffix][:2] != ('F16', [dim]):
                 raise ValueError(f'{suffix} の dtype または shape が不正です: {prefix}')
+            check_finite(prefix + suffix, tensors[prefix + suffix])
         dtype, shape, path, pos = tensors[prefix + '.mul1']
         if dtype != 'I32' or shape:
             raise ValueError(f'mul1 の dtype または shape が不正です: {prefix}')

@@ -127,21 +127,32 @@ inline bool parse_stdio_sampling(const nlohmann::json& request,
             error = {"invalid_argument", "temperature must be a number"};
             return false;
         }
-        sampling.temperature = request["temperature"].get<float>();
+        if (!narrow_sampling_value(request["temperature"].get<double>(),
+                                   max_sampling_temperature,
+                                   sampling.temperature)) {
+            error = {"invalid_argument", "temperature is out of range"};
+            return false;
+        }
     }
     if (request.contains("top_p")) {
         if (!request["top_p"].is_number()) {
             error = {"invalid_argument", "top_p must be a number"};
             return false;
         }
-        sampling.top_p = request["top_p"].get<float>();
+        if (!narrow_sampling_value(request["top_p"].get<double>(), 1.0, sampling.top_p)) {
+            error = {"invalid_argument", "top_p is out of range"};
+            return false;
+        }
     }
     if (request.contains("min_p")) {
         if (!request["min_p"].is_number()) {
             error = {"invalid_argument", "min_p must be a number"};
             return false;
         }
-        sampling.min_p = request["min_p"].get<float>();
+        if (!narrow_sampling_value(request["min_p"].get<double>(), 1.0, sampling.min_p)) {
+            error = {"invalid_argument", "min_p is out of range"};
+            return false;
+        }
     }
     if (!read_presence_penalty(request, sampling.presence_penalty)) {
         error = {"invalid_argument", "presence_penalty must be in [-2, 2]"};

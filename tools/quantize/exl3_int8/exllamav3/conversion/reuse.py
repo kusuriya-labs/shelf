@@ -168,6 +168,10 @@ def check_reusable_linear(
         or svh_meta["shape"] != [linear.out_features]
     ):
         return False, "scale_shape_mismatch"
+    suh_tensor = reuse_stc.get_tensor(f"{key}.suh", "cpu", no_defer=True)
+    svh_tensor = reuse_stc.get_tensor(f"{key}.svh", "cpu", no_defer=True)
+    if not torch.isfinite(suh_tensor).all() or not torch.isfinite(svh_tensor).all():
+        return False, "non_finite_scale"
     src_bias = _has_source_bias(linear, src_stc)
     has_reuse_bias = reuse_stc.has_tensor(f"{key}.bias")
     if src_bias != has_reuse_bias:
@@ -189,7 +193,7 @@ def check_reusable_linear(
         if linear.weight_scale != 1.0:
             original = (original.float() * linear.weight_scale).to(original.dtype)
         reused = reuse_stc.get_tensor(f"{key}.bias", "cpu", allow_bf16=True, no_defer=True)
-        if not torch.equal(original, reused):
+        if not torch.isfinite(reused).all() or not torch.equal(original, reused):
             return False, "bias_mismatch"
     has_rates = reuse_stc.has_tensor(f"{key}.rowblk_rates")
     has_offs = reuse_stc.has_tensor(f"{key}.rowblk_word_offs")
