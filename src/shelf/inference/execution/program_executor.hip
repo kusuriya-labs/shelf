@@ -16,6 +16,7 @@
 #include <shelf/runtime/tp/tp_argmax.h>
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <chrono>
@@ -2111,14 +2112,53 @@ Status validate_program_plan_scratch(
     return Status::make_ok();
 }
 
-// The router accumulates per-token-tile counts into the plan scratch, so a program run must
-// start from zeros. One memset per run covers every layer: each layer's scan consumes the
-// counts and leaves them at zero, so no per-layer launch is needed.
+namespace {
+
+std::atomic<int> g_workspace_poison_7f_mode{-1};
+
+bool resolve_workspace_poison_7f() noexcept {
+    int mode = g_workspace_poison_7f_mode.load(std::memory_order_relaxed);
+    if (__builtin_expect(mode >= 0, 1)) {
+        return mode != 0;
+    }
+    const char* env = std::getenv("SHELF_POISON_WORKSPACE_7F");
+    const int parsed = env != nullptr && env[0] == '1' && env[1] == '\0';
+    int expected = -1;
+    (void)g_workspace_poison_7f_mode.compare_exchange_strong(
+        expected, parsed, std::memory_order_relaxed);
+    return g_workspace_poison_7f_mode.load(std::memory_order_relaxed) != 0;
+}
+
+}
+
+void set_workspace_poison_7f_for_testing(bool enabled) noexcept {
+    g_workspace_poison_7f_mode.store(enabled ? 1 : 0, std::memory_order_relaxed);
+}
+
+bool workspace_poison_7f_enabled() noexcept {
+    return resolve_workspace_poison_7f();
+}
+
 Status prepare_program_run(const ::shelf::runtime::Program& program,
-                           HostExecutionContext& ctx, hipStream_t stream) {
+                           HostExecutionContext& ctx, hipStream_t stream,
+                           bool poison_workspace) {
+    if (program.plan_scratch_slot != ::shelf::runtime::kNoWorkspace) {
+        const Status valid = validate_program_plan_scratch(program, ctx);
+        if (!valid.ok()) return valid;
+    }
+    if (__builtin_expect(poison_workspace, 0)) {
+        if (program.workspace.total_bytes > ctx.workspace_bytes ||
+            (ctx.workspace_bytes != 0u && ctx.workspace == nullptr))
+            return Status::invalid_state("workspace poison: invalid binding", __FILE__, __LINE__);
+        if (ctx.workspace_bytes != 0u) {
+            const hipError_t poison_err =
+                hipMemsetAsync(ctx.workspace, 0x7F, ctx.workspace_bytes, stream);
+            if (poison_err != hipSuccess)
+                return Status::hip_error("workspace poison 0x7f",
+                                         hipGetErrorString(poison_err), __FILE__, __LINE__);
+        }
+    }
     if (program.plan_scratch_slot == ::shelf::runtime::kNoWorkspace) return Status::make_ok();
-    const Status valid = validate_program_plan_scratch(program, ctx);
-    if (!valid.ok()) return valid;
     const auto& range = program.workspace.ranges[program.plan_scratch_slot];
     const hipError_t err = hipMemsetAsync(ctx.workspace + range.offset, 0, range.bytes, stream);
     if (err != hipSuccess)

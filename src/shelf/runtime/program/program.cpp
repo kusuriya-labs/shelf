@@ -19,6 +19,10 @@ namespace {
 
 Status validate_workspace_layout(const WorkspaceLayout& layout) {
     for (const auto& range : layout.ranges) {
+        if (range.first_command > range.last_command) {
+            return Status::invalid_argument(
+                "workspace range lifetime is inverted", __FILE__, __LINE__);
+        }
         if (range.offset > std::numeric_limits<std::size_t>::max() - range.bytes) {
             return Status::overflow("workspace range overflows", __FILE__, __LINE__);
         }
@@ -447,7 +451,9 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
                                     prev2.output_slots[0] == prev.input_slots[0])
                                     first_command = cmd_idx - 2u;
                             }
-                        } else if (prev.kernel_id == KernelId::SWIGLU &&
+                        } else if ((prev.kernel_id == KernelId::SWIGLU ||
+                                    (prev.kernel_id == KernelId::SILU &&
+                                     contract.activation_kernel == KernelId::ACTIVATION_QUANTIZE_FP8_FINEGRAINED)) &&
                                    prev.output_count == 1u &&
                                    prev.output_slots[0] == node.inputs[0].id) {
                             first_command = cmd_idx - 1u;
@@ -1753,6 +1759,9 @@ Status validate_views(Ctx& c) {
         if (spec == nullptr) return fail("view value lacks spec");
         if (spec->features != view.feature_count)
             return fail("view feature count mismatch with spec");
+        if (view.feature_offset > base->feature_count ||
+            view.feature_count > base->feature_count - view.feature_offset)
+            return fail("workspace view exceeds base row");
         const uint32_t elem = value_dtype_bytes(base->dtype);
         ValueBinding alias{};
         alias.logical_value = view.value;
@@ -1823,18 +1832,89 @@ Status Program::validate() const {
     if (!dispatch_source_node.empty() &&
         dispatch_source_node.size() != dispatches.size())
         return fail("dispatch source metadata size mismatch");
-    for (const auto& b : dispatches) {
+    auto ws = workspace.validate();
+    if (!ws.ok()) return ws;
+
+    std::vector<std::size_t> first_owner(workspace.ranges.size(), values.size());
+    std::vector<std::size_t> next_owner(values.size(), values.size());
+    std::unordered_map<uint32_t, std::size_t> value_index_by_id;
+    value_index_by_id.reserve(values.size() * 2u + 8u);
+    for (std::size_t vi = 0; vi < values.size(); ++vi) {
+        const auto& vb = values[vi];
+        if (!value_index_by_id.emplace(vb.logical_value.id, vi).second) {
+            return fail("duplicate logical value binding");
+        }
+        if (vb.storage == ValueStorage::WORKSPACE || vb.storage == ValueStorage::WORKSPACE_VIEW) {
+            if (vb.slot >= workspace.ranges.size()) {
+                return fail("workspace value slot out of range");
+            }
+            if (vb.offset > std::numeric_limits<uint64_t>::max() - vb.bytes) {
+                return Status::overflow("workspace value range overflows", __FILE__, __LINE__);
+            }
+            if (vb.storage == ValueStorage::WORKSPACE) {
+                next_owner[vi] = first_owner[vb.slot];
+                first_owner[vb.slot] = vi;
+            }
+            const uint64_t vb_end = vb.offset + vb.bytes;
+            if (vb_end > workspace.total_bytes) {
+                return Status::insufficient_memory("workspace value exceeds workspace", __FILE__, __LINE__);
+            }
+            const auto& r = workspace.ranges[vb.slot];
+            const uint64_t r_end = static_cast<uint64_t>(r.offset) + static_cast<uint64_t>(r.bytes);
+            if (vb.offset < r.offset || vb_end > r_end) {
+                return fail("workspace value exceeds backing range");
+            }
+        }
+    }
+
+    struct ObservedSpan {
+        uint32_t first = 0u;
+        uint32_t last = 0u;
+        bool used = false;
+    };
+    std::vector<ObservedSpan> value_spans(values.size());
+    auto note_cmd = [&](std::size_t vi, uint32_t cmd) {
+        auto& sp = value_spans[vi];
+        if (!sp.used) {
+            sp.first = cmd;
+            sp.last = cmd;
+            sp.used = true;
+        } else {
+            sp.first = std::min(sp.first, cmd);
+            sp.last = std::max(sp.last, cmd);
+        }
+    };
+
+    for (std::size_t ci = 0; ci < dispatches.size(); ++ci) {
+        const auto& b = dispatches[ci];
+        const uint32_t cmd = static_cast<uint32_t>(ci);
         if (static_cast<uint32_t>(b.kernel_id) >= kernel_id_count())
             return fail("binding kernel id invalid");
         if (b.input_count > kMaxIoSlots || b.output_count > kMaxIoSlots)
             return fail("binding io counts exceed capacity");
         for (uint32_t s = 0; s < b.input_count; ++s) {
-            if (find_value(ValueId{b.input_slots[s]}) == nullptr)
+            const auto it = value_index_by_id.find(b.input_slots[s]);
+            if (it == value_index_by_id.end())
                 return fail("dispatch input value unbound");
+            const auto& vb = values[it->second];
+            if (vb.storage == ValueStorage::WORKSPACE || vb.storage == ValueStorage::WORKSPACE_VIEW) {
+                const auto& r = workspace.ranges[vb.slot];
+                if (cmd < r.first_command || cmd > r.last_command)
+                    return fail("dispatch input value lifetime does not cover command");
+                note_cmd(it->second, cmd);
+            }
         }
         for (uint32_t s = 0; s < b.output_count; ++s) {
-            if (find_value(ValueId{b.output_slots[s]}) == nullptr)
+            const auto it = value_index_by_id.find(b.output_slots[s]);
+            if (it == value_index_by_id.end())
                 return fail("dispatch output value unbound");
+            const auto& vb = values[it->second];
+            if (vb.storage == ValueStorage::WORKSPACE || vb.storage == ValueStorage::WORKSPACE_VIEW) {
+                const auto& r = workspace.ranges[vb.slot];
+                if (cmd < r.first_command || cmd > r.last_command)
+                    return fail("dispatch output value lifetime does not cover command");
+                note_cmd(it->second, cmd);
+            }
         }
         if (b.weight_index != kNoWeight && b.weight_index >= weight_slot_count)
             return fail("binding weight index exceeds table");
@@ -1844,27 +1924,118 @@ Status Program::validate() const {
                 found_state |= sb.slot + 1 == b.descriptor_slot;
             if (!found_state) return fail("descriptor slot unknown");
         }
-        if (b.workspace_slot != kNoWorkspace &&
-            b.workspace_slot >= workspace.ranges.size())
-            return fail("binding workspace slot out of range");
+        if (b.workspace_slot != kNoWorkspace) {
+            if (b.workspace_slot >= workspace.ranges.size())
+                return fail("binding workspace slot out of range");
+            if (b.workspace_slot == plan_scratch_slot || first_owner[b.workspace_slot] != values.size())
+                return fail("activation workspace aliases plan scratch or value storage");
+            const auto& r = workspace.ranges[b.workspace_slot];
+            if (cmd < r.first_command || cmd > r.last_command)
+                return fail("binding workspace slot lifetime does not cover command");
+        }
         if (b.scratch_slot != kNoWorkspace) {
             if (b.scratch_slot >= workspace.ranges.size())
                 return fail("binding plan scratch slot out of range");
+            const auto& r = workspace.ranges[b.scratch_slot];
+            if (cmd < r.first_command || cmd > r.last_command)
+                return fail("binding plan scratch lifetime does not cover command");
             if (b.scratch_tokens == 0u || b.scratch_experts == 0u || b.scratch_top_k == 0u)
                 return fail("binding plan scratch geometry missing");
-            if (!MoePlanScratch::make(b.scratch_tokens, b.scratch_experts, b.scratch_top_k)
-                     .valid())
-                return fail("binding plan scratch geometry invalid");
+            const auto scratch = MoePlanScratch::make(
+                b.scratch_tokens, b.scratch_experts, b.scratch_top_k);
+            if (!scratch.valid() || scratch.bytes() > r.bytes)
+                return fail("binding plan scratch geometry invalid or exceeds range");
             if (plan_scratch_slot == kNoWorkspace || plan_scratch_slot != b.scratch_slot)
                 return fail("binding plan scratch is not the program plan range");
         }
+        if (b.prematched_fusion == DispatchFusionKind::NONE) {
+            if (b.prematched_fusion_span != 0u) return fail("fusion span without fusion");
+        } else {
+            using F = DispatchFusionKind;
+            const auto kind = b.prematched_fusion;
+            KernelId producer;
+            switch (kind) {
+                case F::RESIDUAL_RMS_NORM_FP8_QUANT:
+                case F::RESIDUAL_RMS_NORM_MXFP4_QUANT: producer = KernelId::RESIDUAL_ADD; break;
+                case F::RMS_NORM_FP8_QUANT:
+                case F::RMS_NORM_MXFP4_QUANT: producer = KernelId::RMS_NORM; break;
+                case F::SWIGLU_FP8_QUANT:
+                case F::SWIGLU_MXFP4_QUANT: producer = KernelId::SWIGLU; break;
+                case F::SILU_FP8_QUANT: producer = KernelId::SILU; break;
+                default: return fail("unknown fusion kind");
+            }
+            const bool residual = producer == KernelId::RESIDUAL_ADD;
+            const bool mx = kind == F::SWIGLU_MXFP4_QUANT || kind == F::RMS_NORM_MXFP4_QUANT ||
+                            kind == F::RESIDUAL_RMS_NORM_MXFP4_QUANT;
+            const std::size_t quant_offset = residual ? 2u : 1u;
+            if (b.kernel_id != producer ||
+                b.input_count != (residual || producer == KernelId::SWIGLU ? 2u : 1u) ||
+                b.prematched_fusion_span != quant_offset + 1u ||
+                b.prematched_fusion_span >= dispatches.size() - ci)
+                return fail("prematched fusion producer or span invalid");
+            const auto& prev = dispatches[ci + quant_offset - 1u];
+            const auto& quant_b = dispatches[ci + quant_offset];
+            const auto& linear = dispatches[ci + quant_offset + 1u];
+            if ((residual && (prev.kernel_id != KernelId::RMS_NORM || prev.input_count != 1u ||
+                              b.output_count != 1u || prev.input_slots[0] != b.output_slots[0])) ||
+                prev.output_count != 1u || quant_b.input_count != 1u ||
+                prev.output_slots[0] != quant_b.input_slots[0] ||
+                quant_b.kernel_id != (mx ? KernelId::ACTIVATION_QUANTIZE_MXFP4_ROWREF
+                                         : KernelId::ACTIVATION_QUANTIZE_FP8_FINEGRAINED) ||
+                linear.kernel_id != (mx ? KernelId::LINEAR_MXFP4_W4A8 : KernelId::LINEAR_FP8_FINEGRAINED) ||
+                linear.input_count != 0u || linear.output_count != 1u ||
+                linear.workspace_slot != quant_b.workspace_slot ||
+                quant_b.workspace_slot >= workspace.ranges.size())
+                return fail("prematched fusion chain invalid");
+            const auto& qr = workspace.ranges[quant_b.workspace_slot];
+            const uint32_t span_end = cmd + static_cast<uint32_t>(b.prematched_fusion_span);
+            if (qr.first_command > cmd || qr.last_command < span_end) {
+                return fail("prematched fusion activation workspace lifetime does not cover fused span");
+            }
+        }
     }
+
+    for (std::size_t vi = 0; vi < values.size(); ++vi) {
+        const auto& view = values[vi];
+        if (view.storage != ValueStorage::WORKSPACE_VIEW) continue;
+        bool found = false;
+        for (auto bi = first_owner[view.slot]; bi != values.size(); bi = next_owner[bi]) {
+            const auto& base = values[bi];
+            if (view.offset < base.offset || view.offset + view.bytes > base.offset + base.bytes)
+                continue;
+            const uint64_t elem = value_dtype_bytes(base.dtype);
+            const uint64_t width = static_cast<uint64_t>(base.feature_count) * elem;
+            const uint64_t start = view.offset - base.offset;
+            if (view.dtype != base.dtype || view.row_domain != base.row_domain ||
+                view.row_stride != base.row_stride || start > width ||
+                static_cast<uint64_t>(view.feature_count) * elem > width - start ||
+                view.bytes > width - start)
+                return fail("workspace view exceeds base row or has incompatible layout");
+            if (found) return fail("ambiguous workspace view owner");
+            found = true;
+            if (value_spans[vi].used) {
+                note_cmd(bi, value_spans[vi].first);
+                note_cmd(bi, value_spans[vi].last);
+            }
+        }
+        if (!found) return fail("workspace view lacks backing value");
+    }
+    for (std::size_t ai = 0; ai < values.size(); ++ai) {
+        const auto& a = values[ai];
+        const auto& sa = value_spans[ai];
+        if (!sa.used || a.bytes == 0u) continue;
+        for (auto bi = next_owner[ai]; bi != values.size(); bi = next_owner[bi]) {
+            const auto& b = values[bi];
+            const auto& sb = value_spans[bi];
+            if (sb.used && b.bytes != 0u && a.offset < b.offset + b.bytes &&
+                b.offset < a.offset + a.bytes && sa.first <= sb.last && sb.first <= sa.last)
+                return fail("workspace values overlap with overlapping observed lifetime");
+        }
+    }
+
     if (plan_scratch_slot != kNoWorkspace && plan_scratch_slot >= workspace.ranges.size())
         return fail("program plan scratch slot out of range");
     if (plan_scratch_slot != kNoWorkspace) {
-        // The router adds into the plan counters and a program run zeroes them once, at its
-        // start. An allocation that dies before the first router would leave its own bytes in
-        // the counters, so nothing may share the plan range in a valid program.
         const auto& plan_range = workspace.ranges[plan_scratch_slot];
         const uint64_t plan_end = plan_range.offset + plan_range.bytes;
         for (std::size_t i = 0; i < workspace.ranges.size(); ++i) {
@@ -1874,13 +2045,12 @@ Status Program::validate() const {
                 return fail("plan scratch range shared with another workspace range");
         }
         for (const auto& vb : values) {
-            if (vb.storage != ValueStorage::WORKSPACE) continue;
+            if (vb.storage != ValueStorage::WORKSPACE &&
+                vb.storage != ValueStorage::WORKSPACE_VIEW) continue;
             if (plan_range.offset < vb.offset + vb.bytes && vb.offset < plan_end)
                 return fail("plan scratch range shared with a workspace value");
         }
     }
-    auto ws = workspace.validate();
-    if (!ws.ok()) return ws;
     return Status::make_ok();
 }
 

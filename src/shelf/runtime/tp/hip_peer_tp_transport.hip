@@ -1,4 +1,5 @@
 #include <shelf/runtime/tp/tp_transports.h>
+#include <shelf/runtime/tp/p2p_protocol_contract.h>
 #include <shelf/runtime/tp/tp_argmax.h>
 #include <shelf/runtime/stream_bridge.h>
 
@@ -57,7 +58,7 @@ __global__ __launch_bounds__(32) void tp_graph_barrier_kernel(
         const uint32_t p = static_cast<uint32_t>(__ffs(static_cast<int>(rem)) - 1);
         const uint32_t seen = __hip_atomic_load(sync_slot + p, __ATOMIC_ACQUIRE,
                                                 __HIP_MEMORY_SCOPE_SYSTEM);
-        if (seen - epoch < 0x80000000u) {
+        if (p2p_generation_reached(seen, epoch)) {
             rem &= ~(1u << p);
         } else {
             if (__hip_atomic_load(aborted, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)) return;
@@ -76,7 +77,7 @@ __global__ __launch_bounds__(32) void tp_hier_wait_done_kernel(
         const uint32_t p = static_cast<uint32_t>(__ffs(static_cast<int>(rem)) - 1);
         const uint32_t seen = __hip_atomic_load(done_slot + p, __ATOMIC_ACQUIRE,
                                                 __HIP_MEMORY_SCOPE_SYSTEM);
-        if (seen - expected_epoch < 0x80000000u) {
+        if (p2p_generation_reached(seen, expected_epoch)) {
             rem &= ~(1u << p);
         } else {
             if (__hip_atomic_load(aborted, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)) return;

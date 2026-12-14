@@ -523,12 +523,12 @@ Status launch_program_run(
     const ::shelf::runtime::Program& program,
     runtime::HostExecutionContext& ctx,
     hipStream_t stream,
-    uint32_t dispatch_count, bool& model_started) {
+    uint32_t dispatch_count, bool& model_started, bool poison_workspace) {
     if (ctx.error_word == nullptr) {
         return Status::invalid_state("error word not bound", __FILE__, __LINE__);
     }
     const Status prepared =
-        ::shelf::execution::prepare_program_run(program, ctx, stream);
+        ::shelf::execution::prepare_program_run(program, ctx, stream, poison_workspace);
     if (!prepared.ok()) return prepared;
     const hipError_t word_err =
         hipMemsetAsync(ctx.error_word, 0, sizeof(uint32_t), stream);
@@ -1535,6 +1535,7 @@ Result<PendingBatch> submit_co_batch(
             }
         }
     }
+    const bool poison_workspace = ::shelf::execution::workspace_poison_7f_enabled();
 #ifdef SHELF_HIP_GRAPH
     // Graph 用 staging は capture / replay を実際に行う時だけ通す。
     const int graph_slot_idx = graph_slot_index(bucket);
@@ -1821,7 +1822,7 @@ Result<PendingBatch> submit_co_batch(
             request_shape_sig *= 1099511628211ull;
         };
         mix_u64(R);
-        mix_u64(num_verify);
+        mix_u64(num_verify | (static_cast<uint64_t>(poison_workspace) << 32u));
         for (uint32_t i = 0; i < R; ++i) {
             mix_u64(staging[i].row_count);
             mix_u64(static_cast<uint64_t>(staging[i].execution_class));
@@ -2107,7 +2108,8 @@ Result<PendingBatch> submit_co_batch(
             }
         }
 
-        stq = launch_program_run(executor, *program, ctx, stream, dispatch_count, gpu_started);
+        stq = launch_program_run(executor, *program, ctx, stream, dispatch_count, gpu_started,
+                                 poison_workspace);
         if (!stq.ok()) return stq;
         auto* host_status = static_cast<uint32_t*>(executor.host_status_staging);
         if (host_status == nullptr) {

@@ -1,4 +1,5 @@
 #include <shelf/kernels/fused/mtp_batch_ops.h>
+#include <shelf/runtime/tp/p2p_protocol_contract.h>
 #if defined(SHELF_GPU_MCU_HSACO)
 #include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
 #include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
@@ -131,8 +132,8 @@ __launch_bounds__(64)
 __global__ void shelf_mtp_sharded_argmax_handoff_kernel(
     MtpShardedArgmaxHandoffArgs args) {
     const uint32_t tid = threadIdx.x;
-    const uint32_t slot = args.slot % kMtpShardedArgmaxSlots;
-    const uint64_t generation = static_cast<uint64_t>((args.slot >> 1u) + 1u) << 32u;
+    const uint32_t slot = ::shelf::runtime::mtp_sharded_argmax_slot(args.slot);
+    const uint64_t generation = ::shelf::runtime::mtp_sharded_argmax_generation_hi(args.slot);
     auto pair_at = [&](uint32_t rank) {
         return args.shared_pairs +
             ((slot * kMtpMaxShardedRanks + rank) * kMtpShardedArgmaxMaxRows + tid) * 2u;
@@ -161,7 +162,7 @@ __global__ void shelf_mtp_sharded_argmax_handoff_kernel(
         for (;;) {
             value = __hip_atomic_load(pair, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
             token = __hip_atomic_load(pair + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-            if (((value ^ generation) | (token ^ generation)) >> 32u == 0u) break;
+            if (::shelf::runtime::mtp_sharded_argmax_pair_ready(value, token, generation)) break;
             if (args.aborted && __hip_atomic_load(
                     args.aborted, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)) return;
             __builtin_amdgcn_s_sleep(2);

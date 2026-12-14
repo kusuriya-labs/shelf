@@ -95,6 +95,35 @@ uint64_t compute_kv_tier_state_tag(
 
 enum class KvTierStateFormat : uint32_t { Fp32 = 1u, GdnInt8 = 2u };
 
+inline constexpr uint32_t kKvTierStateBlobMagic = 0x534B5654u;
+
+struct KvTierStateBlobHeader {
+    uint32_t magic = kKvTierStateBlobMagic;
+    uint32_t version = static_cast<uint32_t>(KvTierStateFormat::Fp32);
+    uint32_t ring_length = 0u;
+    uint32_t ring_next_position = 0u;
+    uint64_t payload_bytes = 0u;
+};
+
+static_assert(sizeof(KvTierStateBlobHeader) == 24);
+
+uint32_t kv_tier_payload_crc32(const void* data, std::size_t bytes) noexcept;
+Status verify_kv_tier_payload_crc32(
+    const void* data, std::size_t bytes, uint32_t expected_crc32);
+Status encode_kv_tier_state_blob(
+    std::span<const std::byte> state_bytes,
+    uint32_t ring_length,
+    uint32_t ring_next_position,
+    KvTierStateFormat format,
+    std::span<uint8_t> out_blob,
+    std::size_t& out_written);
+Status decode_kv_tier_state_blob(
+    std::span<const uint8_t> blob,
+    KvTierStateFormat expected_format,
+    std::span<std::byte> out_state_bytes,
+    uint32_t& out_ring_length,
+    uint32_t& out_ring_next_position);
+
 class KvTierAdapter {
  public:
     static bool is_compiled_in() noexcept;

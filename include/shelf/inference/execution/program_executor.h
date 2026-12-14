@@ -446,10 +446,14 @@ Status validate_program_plan_scratch(
     const ::shelf::runtime::Program& program,
     const HostExecutionContext& ctx);
 
+void set_workspace_poison_7f_for_testing(bool enabled) noexcept;
+bool workspace_poison_7f_enabled() noexcept;
+
 Status prepare_program_run(
     const ::shelf::runtime::Program& program,
     HostExecutionContext& ctx,
-    hipStream_t stream);
+    hipStream_t stream,
+    bool poison_workspace = workspace_poison_7f_enabled());
 
 Status refresh_staging_pool_bucket(
     const ::shelf::runtime::Program& program,

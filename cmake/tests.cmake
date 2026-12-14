@@ -417,6 +417,26 @@ target_compile_definitions(test_qwen35moe_executor PRIVATE SHELF_TEST_HIP_GRAPH=
 shelf_add_test(NAME test_qwen35moe_exl3 SOURCE unit/test_qwen35moe_exl3.hip LABELS "gpu1;required" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_models shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_inference_state shelf_inference_execution shelf_inference_scheduling shelf_kernels_optimized shelf_qwen35_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
 shelf_add_test(NAME test_qwen35moe_rows_parity SOURCE unit/test_qwen35moe_rows_parity.hip LABELS "gpu1;required" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_models shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_inference_state shelf_inference_execution shelf_inference_scheduling shelf_kernels_correctness shelf_kernels_optimized shelf_qwen35_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
 shelf_add_test(NAME test_qwen35moe_spec_verify_rollback SOURCE unit/test_qwen35moe_spec_verify_rollback.hip LABELS "gpu1;required" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_models shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_inference_state shelf_inference_execution shelf_inference_scheduling shelf_kernels_correctness shelf_kernels_optimized shelf_qwen35_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
+shelf_add_test(NAME test_pillar_b_workspace_lifetime_cpu SOURCE unit/test_pillar_b_workspace_lifetime_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
+shelf_add_test(NAME test_pillar_b_p2p_protocol_cpu SOURCE unit/test_pillar_b_p2p_protocol_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
+shelf_add_test(NAME test_pillar_a_state_rollback_gpu SOURCE unit/test_pillar_a_state_rollback_gpu.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_models shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_inference_state shelf_inference_execution shelf_inference_scheduling shelf_kernels_correctness shelf_kernels_fused shelf_kernels_optimized shelf_qwen35_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
+if(SHELF_HIP_GRAPH)
+    target_compile_definitions(test_pillar_a_state_rollback_gpu PRIVATE SHELF_HIP_GRAPH)
+endif()
+add_executable(test_pillar_b_poison_p2p_gpu "${_SHELF_TESTS_ROOT}/unit/test_pillar_b_poison_p2p_gpu.hip")
+add_dependencies(shelf-required-tests test_pillar_b_poison_p2p_gpu)
+shelf_set_rocm_rpath(test_pillar_b_poison_p2p_gpu)
+shelf_set_hip_archs(test_pillar_b_poison_p2p_gpu)
+target_compile_features(test_pillar_b_poison_p2p_gpu PRIVATE cxx_std_20)
+target_include_directories(test_pillar_b_poison_p2p_gpu PRIVATE "${_SHELF_TESTS_ROOT}" "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(test_pillar_b_poison_p2p_gpu PRIVATE shelf_models shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_inference_state shelf_inference_execution shelf_inference_scheduling shelf_kernels_correctness shelf_kernels_fused shelf_kernels_optimized shelf_qwen35_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
+add_dependencies(test_pillar_b_poison_p2p_gpu shelf-gpu-test-runner)
+add_test(NAME test_pillar_b_workspace_poison_gpu COMMAND shelf-gpu-test-runner
+    --gpu-count 1 --cost-gb 2 --timeout 120
+    --state-dir "${CMAKE_BINARY_DIR}/gpu-test-state"
+    -- $<TARGET_FILE:test_pillar_b_poison_p2p_gpu> --poison-only)
+set_tests_properties(test_pillar_b_workspace_poison_gpu PROPERTIES
+    LABELS "gpu1;required" TIMEOUT 1080 SKIP_RETURN_CODE 77)
 shelf_add_test(NAME test_moe_layer_e2e SOURCE unit/test_moe_layer_e2e.hip LABELS "gpu1;required" TIMEOUT 900 GPU_COUNT 1 GPU_COST_GB 2 DEFS SHELF_MOE_FIXTURE_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures/qwen35moe" LIBRARIES shelf_kernels_optimized shelf_qwen35 shelf_quant_bundle shelf_io shelf_gpu)
 shelf_add_test(NAME test_dflash2_weight_contract SOURCE unit/test_dflash2_weight_contract.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_weights shelf_qwen35)
 shelf_add_test(NAME test_dflash2_feature_concat SOURCE unit/test_dflash2_feature_concat.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35_kernels_optimized)
@@ -979,6 +999,12 @@ if(SHELF_BUILD_OPTIONAL_TESTS)
     endforeach()
 
     shelf_add_test(NAME test_tp_transport SOURCE unit/test_tp_transport.cpp LABELS "gpu2;optional" TIMEOUT 120 GPU_COUNT 2 GPU_COST_GB 1 LIBRARIES shelf_runtime)
+    add_test(NAME test_pillar_b_poison_p2p_gpu COMMAND shelf-gpu-test-runner
+        --gpu-count 2 --cost-gb 2 --timeout 120
+        --state-dir "${CMAKE_BINARY_DIR}/gpu-test-state"
+        -- $<TARGET_FILE:test_pillar_b_poison_p2p_gpu>)
+    set_tests_properties(test_pillar_b_poison_p2p_gpu PROPERTIES
+        LABELS "gpu2;optional" TIMEOUT 1080 SKIP_RETURN_CODE 77)
     target_link_options(test_tp_transport PRIVATE "LINKER:--wrap=hipEventRecord"
         "LINKER:--wrap=hipStreamWaitEvent" "LINKER:--wrap=hipHostMalloc"
         "LINKER:--wrap=hipHostGetDevicePointer")

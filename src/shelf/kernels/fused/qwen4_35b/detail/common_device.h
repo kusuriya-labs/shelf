@@ -1,4 +1,5 @@
 #pragma once
+#include <shelf/runtime/tp/p2p_protocol_contract.h>
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 #include <shelf/kernels/fused/detail/qsa_common.h>
 #include <shelf/kernels/fused/detail/rotg4_common.h>
@@ -430,7 +431,7 @@ __device__ __forceinline__ void tp_wait_stores() {
 }
 
 __device__ __forceinline__ uint32_t tp_zero_lanes(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-    return (a == 0u ? 1u : 0u) | (b == 0u ? 2u : 0u) | (c == 0u ? 4u : 0u) | (d == 0u ? 8u : 0u);
+    return ::shelf::runtime::p2p_zero_lane_mask(a, b, c, d);
 }
 
 __device__ __forceinline__ void tp_fg_slot_ptrs(
@@ -450,10 +451,10 @@ __device__ __forceinline__ void tp_fg_slot_ptrs(
 }
 
 __device__ __forceinline__ void tp_ll_send(uint4* peer_w, uint32_t* peer_m, uint32_t k, uint4 v) {
-    const uint32_t e0 = ~v.x;
-    const uint32_t e1 = ~v.y;
-    const uint32_t e2 = ~v.z;
-    const uint32_t e3 = ~v.w;
+    const uint32_t e0 = ::shelf::runtime::p2p_ll_encode_word(v.x);
+    const uint32_t e1 = ::shelf::runtime::p2p_ll_encode_word(v.y);
+    const uint32_t e2 = ::shelf::runtime::p2p_ll_encode_word(v.z);
+    const uint32_t e3 = ::shelf::runtime::p2p_ll_encode_word(v.w);
     const uint32_t z = tp_zero_lanes(e0, e1, e2, e3);
     if (z == 0u) {
         tp_st128_sys(peer_w + k, make_uint4(e0, e1, e2, e3));
@@ -463,7 +464,7 @@ __device__ __forceinline__ void tp_ll_send(uint4* peer_w, uint32_t* peer_m, uint
         if (e1) tp_st32_sys(dst + 1, e1);
         if (e2) tp_st32_sys(dst + 2, e2);
         if (e3) tp_st32_sys(dst + 3, e3);
-        tp_st32_sys(peer_m + k, 0x80000000u | z);
+        tp_st32_sys(peer_m + k, ::shelf::runtime::p2p_ll_mask_word(z));
     }
 }
 
@@ -476,8 +477,7 @@ __device__ __forceinline__ uint4 tp_ll_recv(
         const uint32_t zl = tp_zero_lanes(w.x, w.y, w.z, w.w);
         if (zl == 0u) break;
         const uint32_t m = tp_ld32_sys(my_m + k);
-        if (m == (0x80000000u | zl)) {
-            used_mask = true;
+        if (::shelf::runtime::p2p_ll_is_complete(w.x, w.y, w.z, w.w, m, used_mask)) {
             break;
         }
         if ((spins & 255u) == 0u && args.fg_aborted && tp_ld32_sys(args.fg_aborted)) {
@@ -493,7 +493,10 @@ __device__ __forceinline__ uint4 tp_ll_recv(
     if (used_mask) {
         tp_st32_sys(my_m + k, 0u);
     }
-    return make_uint4(~w.x, ~w.y, ~w.z, ~w.w);
+    return make_uint4(::shelf::runtime::p2p_ll_decode_word(w.x),
+                      ::shelf::runtime::p2p_ll_decode_word(w.y),
+                      ::shelf::runtime::p2p_ll_decode_word(w.z),
+                      ::shelf::runtime::p2p_ll_decode_word(w.w));
 }
 
 __device__ __forceinline__ void tp_allreduce_store_f32(float4* out4, uint32_t i, uint4 own, uint4 peer) {

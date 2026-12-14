@@ -8,6 +8,8 @@
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <algorithm>
+#include <array>
+#include <limits>
 #include <bit>
 #include <cstdlib>
 #include <filesystem>
@@ -22,18 +24,6 @@
 namespace shelf {
 namespace runtime {
 namespace {
-
-constexpr uint32_t kStateBlobMagic = 0x534B5654u;
-
-struct KvTierStateHeader {
-    uint32_t magic = kStateBlobMagic;
-    uint32_t version = static_cast<uint32_t>(KvTierStateFormat::Fp32);
-    uint32_t ring_length = 0u;
-    uint32_t ring_next_position = 0u;
-    uint64_t payload_bytes = 0u;
-};
-
-static_assert(sizeof(KvTierStateHeader) == 24);
 
 uint64_t fnv1a_mix(uint64_t hash, uint64_t value) noexcept {
     constexpr uint64_t kPrime = 1099511628211ull;
@@ -568,24 +558,21 @@ Status KvTierAdapter::put_state_with_key_locked(
     if (rc != KV_TIER_OK) {
         return status_from_rc(rc, "kv_tier_compute_state_key failed", __LINE__);
     }
-    const std::size_t total_len = sizeof(KvTierStateHeader) + state_bytes.size();
+    if (state_bytes.size() > std::numeric_limits<std::size_t>::max() - sizeof(KvTierStateBlobHeader))
+        return Status::overflow("kv-tier state blob size overflow", __FILE__, __LINE__);
+    const std::size_t total_len = sizeof(KvTierStateBlobHeader) + state_bytes.size();
     const Status st = ensure_state_staging_locked(total_len);
     if (!st.ok()) return st;
 
-    KvTierStateHeader hdr{};
-    hdr.magic = kStateBlobMagic;
-    hdr.version = static_cast<uint32_t>(format);
-    hdr.ring_length = ring_length;
-    hdr.ring_next_position = ring_next_position;
-    hdr.payload_bytes = static_cast<uint64_t>(state_bytes.size());
-    std::memcpy(state_staging_, &hdr, sizeof(hdr));
-    if (!state_bytes.empty()) {
-        std::memcpy(state_staging_ + sizeof(hdr), state_bytes.data(), state_bytes.size());
-    }
+    std::size_t written = 0u;
+    const Status enc = encode_kv_tier_state_blob(
+        state_bytes, ring_length, ring_next_position, format,
+        std::span<uint8_t>(state_staging_, total_len), written);
+    if (!enc.ok()) return enc;
 
     SingleLeaseGuard guard;
     rc = kv_tier_put_state(
-        handle_, c_scope, state_key, state_staging_, total_len,
+        handle_, c_scope, state_key, state_staging_, written,
         -1, false, &guard.lease);
     if (rc != KV_TIER_OK) {
         return status_from_rc(rc, "kv_tier_put_state failed", __LINE__);
@@ -624,7 +611,9 @@ Status KvTierAdapter::get_state_with_key_locked(
     if (rc != KV_TIER_OK) {
         return status_from_rc(rc, "kv_tier_compute_state_key failed", __LINE__);
     }
-    const std::size_t cap = sizeof(KvTierStateHeader) + out_state_bytes.size();
+    if (out_state_bytes.size() > std::numeric_limits<std::size_t>::max() - sizeof(KvTierStateBlobHeader))
+        return Status::overflow("kv-tier state blob size overflow", __FILE__, __LINE__);
+    const std::size_t cap = sizeof(KvTierStateBlobHeader) + out_state_bytes.size();
     const Status st = ensure_state_staging_locked(cap);
     if (!st.ok()) return st;
 
@@ -637,22 +626,13 @@ Status KvTierAdapter::get_state_with_key_locked(
     if (rc != KV_TIER_OK) {
         return status_from_rc(rc, "kv_tier_get_state failed", __LINE__);
     }
-    if (got_len < sizeof(KvTierStateHeader)) {
-        return Status::invalid_state("corrupt kv-tier state header", __FILE__, __LINE__);
-    }
-    KvTierStateHeader hdr{};
-    std::memcpy(&hdr, state_staging_, sizeof(hdr));
-    if (hdr.magic != kStateBlobMagic || hdr.version != static_cast<uint32_t>(format) ||
-        hdr.payload_bytes != out_state_bytes.size() ||
-        got_len != sizeof(hdr) + hdr.payload_bytes) {
-        return Status::invalid_state("kv-tier state payload mismatch", __FILE__, __LINE__);
-    }
-    if (!out_state_bytes.empty()) {
-        std::memcpy(out_state_bytes.data(), state_staging_ + sizeof(hdr), out_state_bytes.size());
-    }
+    if (got_len > cap)
+        return Status::invalid_state("kv-tier state exceeds staging buffer", __FILE__, __LINE__);
+    const Status dec = decode_kv_tier_state_blob(
+        std::span<const uint8_t>(state_staging_, got_len), format,
+        out_state_bytes, out_ring_length, out_ring_next_position);
+    if (!dec.ok()) return dec;
     if (deepest_tier) *deepest_tier = std::max(*deepest_tier, got_tier);
-    out_ring_length = hdr.ring_length;
-    out_ring_next_position = hdr.ring_next_position;
     return Status::make_ok();
 #endif
 }
@@ -1385,6 +1365,99 @@ Result<KvTierStats> KvTierAdapter::stats() const {
     out.active_leases = raw.active_leases;
     return out;
 #endif
+}
+
+uint32_t kv_tier_payload_crc32(const void* data, std::size_t bytes) noexcept {
+    static const auto table = []() noexcept {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            uint32_t c = i;
+            for (int b = 0; b < 8; ++b) {
+                c = (c & 1u) != 0u ? (0xEDB88320u ^ (c >> 1u)) : (c >> 1u);
+            }
+            t[i] = c;
+        }
+        return t;
+    }();
+    uint32_t crc = 0xFFFFFFFFu;
+    if (data != nullptr) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (std::size_t i = 0u; i < bytes; ++i) {
+            crc = table[(crc ^ p[i]) & 0xFFu] ^ (crc >> 8u);
+        }
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+Status verify_kv_tier_payload_crc32(
+    const void* data, std::size_t bytes, uint32_t expected_crc32) {
+    if (bytes != 0u && data == nullptr) {
+        return Status::invalid_argument("kv-tier crc32 payload pointer is null", __FILE__, __LINE__);
+    }
+    const uint32_t actual = kv_tier_payload_crc32(data, bytes);
+    if (actual != expected_crc32) {
+        return Status::out_of_range("kv-tier crc32 mismatch", __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
+Status encode_kv_tier_state_blob(
+    std::span<const std::byte> state_bytes,
+    uint32_t ring_length,
+    uint32_t ring_next_position,
+    KvTierStateFormat format,
+    std::span<uint8_t> out_blob,
+    std::size_t& out_written) {
+    out_written = 0u;
+    if (format != KvTierStateFormat::Fp32 && format != KvTierStateFormat::GdnInt8) {
+        return Status::invalid_argument("invalid kv-tier state format", __FILE__, __LINE__);
+    }
+    if (state_bytes.size() > std::numeric_limits<std::size_t>::max() - sizeof(KvTierStateBlobHeader)) {
+        return Status::overflow("kv-tier state blob size overflow", __FILE__, __LINE__);
+    }
+    const std::size_t total = sizeof(KvTierStateBlobHeader) + state_bytes.size();
+    if (out_blob.size() < total) {
+        return Status::insufficient_memory("kv-tier state blob buffer too small", __FILE__, __LINE__);
+    }
+    KvTierStateBlobHeader hdr{};
+    hdr.magic = kKvTierStateBlobMagic;
+    hdr.version = static_cast<uint32_t>(format);
+    hdr.ring_length = ring_length;
+    hdr.ring_next_position = ring_next_position;
+    hdr.payload_bytes = static_cast<uint64_t>(state_bytes.size());
+    std::memcpy(out_blob.data(), &hdr, sizeof(hdr));
+    if (!state_bytes.empty()) {
+        std::memcpy(out_blob.data() + sizeof(hdr), state_bytes.data(), state_bytes.size());
+    }
+    out_written = total;
+    return Status::make_ok();
+}
+
+Status decode_kv_tier_state_blob(
+    std::span<const uint8_t> blob,
+    KvTierStateFormat expected_format,
+    std::span<std::byte> out_state_bytes,
+    uint32_t& out_ring_length,
+    uint32_t& out_ring_next_position) {
+    if (expected_format != KvTierStateFormat::Fp32 && expected_format != KvTierStateFormat::GdnInt8)
+        return Status::invalid_argument("invalid kv-tier state format", __FILE__, __LINE__);
+    if (blob.size() < sizeof(KvTierStateBlobHeader)) {
+        return Status::invalid_state("corrupt kv-tier state header", __FILE__, __LINE__);
+    }
+    KvTierStateBlobHeader hdr{};
+    std::memcpy(&hdr, blob.data(), sizeof(hdr));
+    if (hdr.magic != kKvTierStateBlobMagic ||
+        hdr.version != static_cast<uint32_t>(expected_format) ||
+        hdr.payload_bytes != out_state_bytes.size() ||
+        blob.size() - sizeof(hdr) != hdr.payload_bytes) {
+        return Status::invalid_state("kv-tier state payload mismatch", __FILE__, __LINE__);
+    }
+    if (!out_state_bytes.empty()) {
+        std::memcpy(out_state_bytes.data(), blob.data() + sizeof(hdr), out_state_bytes.size());
+    }
+    out_ring_length = hdr.ring_length;
+    out_ring_next_position = hdr.ring_next_position;
+    return Status::make_ok();
 }
 
 }

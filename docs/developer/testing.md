@@ -50,6 +50,14 @@ CTest の Skipped として扱って、plain `ctest` が誤った FAIL を出さ
 Skipped は開発者ローカル向けの表示にすぎず、required acceptance は JUnit の
 `<skipped>` を failure として数えるため通らない。
 
+### 実行状態とワークスペースの回帰試験
+
+- `test_pillar_b_workspace_lifetime_cpu` は同じ命令で終了・開始する領域を同時に生存すると扱い、ビューの参照元、融合列、MoE の計画領域を検査する。融合候補の量子化領域は先頭の演算から線形演算まで確保する。
+- `test_pillar_b_p2p_protocol_cpu` は反転符号とゼロの位置を示すマスクの全到着順、世代番号の周回、MTP の値と ID の世代一致を検査する。
+- `test_pillar_a_state_rollback_gpu` は合成モデルの投機実行を逐次実行と照合し、QSA の状態を別途検査する。HIP Graph 有効時には複数要求の再生を確認する。L3 のヘッダーと CRC の検査は外部ストレージを必要としない。既存の保存形式とのバイト単位の互換性は `test_kv_tier_adapter` でも検査する。
+- `test_pillar_b_workspace_poison_gpu` は通常実行と、実行前にワークスペースを `0x7F` で埋めた場合の出力を比較する。調査時にはプロセス起動前に `SHELF_POISON_WORKSPACE_7F=1` を指定する。既定は無効で、最初の参照時に設定を読み込む。MoE の計画領域は書き込み後にゼロで初期化する。HIP Graph は設定ごとに区別する。テスト用の切り替えは実行の合間に行う。
+- `SHELF_BUILD_OPTIONAL_TESTS=ON` で登録する `test_pillar_b_poison_p2p_gpu` は、P2P 対応の GPU 2 台で上記の比較に加え、AllReduce、バリア、Qwen4 の送受信関数によるデータ交換、中断と再構築を検査する。
+
 ## test tree の区分
 
 - `tests/support` — テスト共通ヘルパー（`shelf-gpu-test-runner`、RAII 一時ディレクトリ `temp_dir.h`、CPU テストハーネス・数値比較 `test_harness.h`、config/TP fixture）。`tests/unit` / `tests/kernels` の各テストは固定 `/tmp` パスや Release で消える `assert()` を使わず、これらの共通ヘルパーを用いる。

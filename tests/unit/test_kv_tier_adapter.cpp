@@ -2,6 +2,7 @@
 #include <shelf/runtime/prefix_cache.h>
 #include "support/temp_dir.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -49,6 +50,29 @@ void fill_pattern(uint8_t* dst, std::size_t len, uint64_t seed) {
 }
 
 int main() {
+    namespace rt = shelf::runtime;
+    check(rt::kv_tier_payload_crc32("123456789", 9u) == 0xcbf43926u &&
+          rt::kv_tier_payload_crc32(nullptr, 0) == 0u &&
+          !rt::verify_kv_tier_payload_crc32(nullptr, 1u, 0u).ok(), "CRC-32/ISO-HDLC check values");
+    for (auto format : {rt::KvTierStateFormat::Fp32, rt::KvTierStateFormat::GdnInt8}) {
+        std::array<uint8_t, 26> legacy{
+            0x54, 0x56, 0x4b, 0x53, static_cast<uint8_t>(format == rt::KvTierStateFormat::Fp32 ? 1 : 2), 0, 0, 0,
+            3, 0, 0, 0, 4, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0xab, 0xcd};
+        std::array<std::byte, 2> payload{std::byte{0xab}, std::byte{0xcd}}, decoded{};
+        std::array<uint8_t, 26> encoded{};
+        std::size_t written = 0;
+        uint32_t len = 0, next = 0;
+        check(rt::encode_kv_tier_state_blob(payload, 3, 4, format, encoded, written).ok() &&
+              written == legacy.size() && encoded == legacy, "legacy L3 state bytes");
+        check(rt::decode_kv_tier_state_blob(legacy, format, decoded, len, next).ok() &&
+              decoded == payload && len == 3 && next == 4, "read legacy L3 state");
+        legacy[4] = 3;
+        decoded = {};
+        len = next = 0;
+        check(!rt::decode_kv_tier_state_blob(legacy, static_cast<rt::KvTierStateFormat>(3),
+                                             decoded, len, next).ok() &&
+              decoded[0] == std::byte{} && !len && !next, "unknown version leaves outputs unchanged");
+    }
     namespace fs = std::filesystem;
     shelf_test::ScopedTempDir temp_dir("shelf_tier_identity_");
     check(temp_dir.ok(), "tier_identity_temp_dir");
