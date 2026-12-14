@@ -32,6 +32,8 @@ inline constexpr uint32_t kMultiReqMaxUnique = 1024u;
 inline constexpr uint32_t kMultiReqMaxPleHeads = 64u;
 inline constexpr uint32_t kMultiReqMaxPleTail = 8u;
 
+inline constexpr const char* kGpuMcuQwen4BatchDecodeSingleRotG4G124Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_single_rotg4_g124";
 inline constexpr const char* kGpuMcuQwen4BatchDecodeRotG4G124Symbol =
     "shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4_g124";
 inline constexpr const char* kGpuMcuQwen4BatchDecodeBf16G124Symbol =

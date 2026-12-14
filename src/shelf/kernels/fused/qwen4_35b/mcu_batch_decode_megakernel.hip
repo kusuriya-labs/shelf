@@ -1371,7 +1371,7 @@ __device__ __forceinline__ uint32_t vector_live_u32(uint32_t v) {
     return v;
 }
 
-template <KVCacheDType kKvDType>
+template <KVCacheDType kKvDType, bool kSingleDecode>
 __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
     const Qwen4_35bMegakernelArgs* in_args) {
     const uint32_t tid = threadIdx.x;
@@ -1421,7 +1421,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
         const bool has_table = is_int8_w32
             ? (ew.payload.block.codes != nullptr && ew.payload.block.scales != nullptr)
             : (ew.format == kEncBf16 && ew.payload.bf16.data != nullptr);
-        bool all_valid = has_table && m_count >= 1u && m_count <= 4u;
+        bool all_valid = has_table && m_count >= 1u && m_count <= (kSingleDecode ? 1u : 4u);
         if (all_valid) {
             for (uint32_t m = 0u; m < m_count; ++m) {
                 const int32_t tok = args.token_ids[m];
@@ -1544,7 +1544,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
 
         for (;;) {
             const uint32_t cta = scalar_live_u32(s.cta_lds);
-            const uint32_t m_p = scalar_live_u32(args.rows);
+            const uint32_t m_p = kSingleDecode ? 1u : scalar_live_u32(args.rows);
             const uint32_t p_tid = vector_live_u32(tid);
             GemmMode gemm_mode = kGemmNone;
             uint32_t w_idx = runtime::kNoWeight;
@@ -1684,7 +1684,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
                         for (uint32_t m_q = 0u; m_q < q_iters; ++m_q) {
                             const uint32_t bn = distinct_slots ? m_p : 1u;
                             const uint64_t alo = distinct_slots ? 0x0003020100ull : static_cast<uint64_t>(m_q);
-                            mcu_run_qsa_core_batch_impl<kKvDType>(
+                            mcu_run_qsa_core_batch_impl<kKvDType, kSingleDecode>(
                                 args, ld, s, s.base_epoch, scalar_live_u32(cta),
                                 vector_live_u32(p_tid), bn, alo, !has_slots);
                         }
@@ -2813,7 +2813,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
     }
 }
 
-template <KVCacheDType DType>
+template <KVCacheDType DType, bool kSingleDecode = false>
 __device__ __forceinline__ void mcu_batch_decode_dispatch(const Qwen4_35bMegakernelArgs* in_args) {
     __shared__ uint64_t* counter;
     if (threadIdx.x == 0u) {
@@ -2821,12 +2821,17 @@ __device__ __forceinline__ void mcu_batch_decode_dispatch(const Qwen4_35bMegaker
         counter = ::shelf::runtime::gpu_mcu::mcu_chain_valid(record) ? record->ctr : nullptr;
     }
     ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
-    qwen4_35b_batch_decode_megakernel_body<DType>(in_args);
+    qwen4_35b_batch_decode_megakernel_body<DType, kSingleDecode>(in_args);
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (vector_live_u32(threadIdx.x) == 0u && counter != nullptr) {
         __hip_atomic_fetch_add(counter, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     }
+}
+
+extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(10, 12)))
+void shelf_gpu_mcu_qwen4_35b_batch_decode_single_rotg4_g124(const Qwen4_35bMegakernelArgs* in_args) {
+    mcu_batch_decode_dispatch<KVCacheDType::ROTG4, true>(in_args);
 }
 
 extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(10, 12)))

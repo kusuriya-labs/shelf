@@ -255,7 +255,7 @@ struct McuBatchDecodeRuntime {
         const mcu::GpuMcuWorkerImage img_hs = mcu::gpu_mcu_head_screen_image();
 
         constexpr std::array single_symbols{
-            mcu::kGpuMcuQwen4BatchDecodeRotG4G124Symbol,
+            mcu::kGpuMcuQwen4BatchDecodeSingleRotG4G124Symbol,
             mcu::kGpuMcuQwen4BatchDecodeBf16G124Symbol,
             mcu::kGpuMcuQwen4BatchDecodeFp8G124Symbol};
         const bool allow_single = mcu::mcu_batch_decode_min_rows() == 1u;
@@ -279,7 +279,7 @@ struct McuBatchDecodeRuntime {
                     krn::kQwen4_35bGrid, &fsm_res.value());
         }
         active_batch_grid = use_shared_wgp ? krn::kQwen4_35bGrid : kBatchGrid;
-        single_row_grid = use_shared_wgp && allow_single;
+        single_row_grid = allow_single;
         const uint32_t variant_count = single_row_grid ? kBatchVariants : kSingleRowBase;
         const size_t ctrl_bytes = sizeof(krn::Qwen4_35bCtrl) * (single_row_grid ? 2u : 1u);
 
@@ -330,6 +330,7 @@ struct McuBatchDecodeRuntime {
             const bool fits =
                 partition.worker_wgp_count() == mcu::kMultiReqR9700WorkerWgps &&
                 check_img(img_bd, {sym_rotg4, sym_bf16, sym_fp8}) &&
+                (!allow_single || check_img(img_bd_g124, {single_symbols[0]})) &&
                 check_img(img_bd_m16, {sym_m16_rotg4, sym_m16_bf16, sym_m16_fp8});
             if (!fits) {
                 (void)shutdown();

@@ -46,12 +46,17 @@ void check_residency(shelf_test::TestContext& ctx, mcu::GpuMcuWorkerImage image,
 bool check_splits(uint32_t batch, uint32_t grid) {
     const uint32_t groups = batch * 2u;
     std::vector<uint32_t> next(groups);
+    std::vector<unsigned> fixed(groups * kQwen4_35bAttnSplits);
     for (uint32_t cta = 0; cta < grid; ++cta) {
         const auto r = qsa_phys_split(groups, cta, grid);
         if (r.group >= groups || r.split != next[r.group]++ ||
             r.splits != grid / groups + (r.group < grid % groups) || r.split >= r.splits)
             return false;
+        for (uint32_t sp = r.split; sp < kQwen4_35bAttnSplits; sp += r.splits) {
+            ++fixed[r.group * kQwen4_35bAttnSplits + sp];
+        }
     }
+    if (!std::all_of(fixed.begin(), fixed.end(), [](unsigned n) { return n == 1u; })) return false;
     for (uint32_t g = 0; g < groups; ++g) {
         if (next[g] != grid / groups + (g < grid % groups)) return false;
     }

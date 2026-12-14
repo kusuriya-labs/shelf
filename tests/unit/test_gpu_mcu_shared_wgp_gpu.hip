@@ -197,6 +197,8 @@ void test_embedded_megakernels_audit(shelf_test::TestContext& ctx) {
                   128u, true);
     inspect_image("qwen4_mtp_draft", mcu::gpu_mcu_qwen4_mtp_draft_image(),
                   {mcu::kGpuMcuQwen4MtpDraftFp8Symbol}, 128u, true);
+    inspect_image("qwen4_batch_decode_single_g124", mcu::gpu_mcu_qwen4_batch_decode_image(),
+                  {mcu::kGpuMcuQwen4BatchDecodeSingleRotG4G124Symbol}, 124u, true);
     inspect_image("qwen4_batch_decode_g124", mcu::gpu_mcu_qwen4_batch_decode_image(),
                   {mcu::kGpuMcuQwen4BatchDecodeRotG4G124Symbol,
                    mcu::kGpuMcuQwen4BatchDecodeBf16G124Symbol,

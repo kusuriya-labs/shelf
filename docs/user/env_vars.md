@@ -131,7 +131,7 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_PLAMO3_MEGAKERNEL_DEBUG` | 未設定 | runtime | 設定すると PLaMo 3 persistent decode が適用されなかった理由を stderr へ出力する |
 | `SHELF_QWEN4_35B_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B（`qwen4_moe` / `qwen4_moe_text` / `qwen4_moe_vision`）の融合 megakernel 経路全体を無効化する（EXL3-INT8 + BF16 / ROTG4 KV 対応） |
 | `SHELF_QWEN4_35B_VERIFY_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B の `Verify` megakernel（`BF16` KV は `2 <= M <= 8`、`ROTG4` KV は `2 <= M <= 64`、TP=1 / TP=2 / EP=2 対応）を無効化する |
-| `SHELF_QWEN4_35B_QSA_WMMA` | `1` | runtime | `0` で単一 GPU の Qwen4-35B-A3B Verify / BatchDecode Megakernel の RotG4 Attention をスカラー演算に切り替える。GPU-MCU と TP・EP には適用しない。 |
+| `SHELF_QWEN4_35B_QSA_WMMA` | `1` | runtime | `0` で単一 GPU の Qwen4-35B-A3B Verify / BatchDecode Megakernel の RotG4 Attention を 64 分割のスカラー演算に切り替える。GPU-MCU と TP・EP には適用しない。 |
 | `SHELF_QWEN4_35B_BATCH_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B のマルチリクエスト `BatchDecode` megakernel（`BF16` KV は `2 <= M <= 16`、`ROTG4` KV は `2 <= M <= 64`、TP=1 / TP=2 / EP=2 対応）を無効化する |
 | `SHELF_HY4_CONT_GRAPH` | `1` | runtime | `0` で Hy4-flash マルチ GPU（`tp_size > 1`）の連続 HIP Graph 用デバイス同期領域確保を無効化する |
 | `SHELF_HY4_EAGER_GPU_BARRIER` | `1` | runtime | `0` で Hy4-flash マルチ GPU（`tp_size > 1`、全方向 push P2P）の eager 集団通信用 GPU 同期バリアを無効化し、従来の event 同期経路へ戻す |

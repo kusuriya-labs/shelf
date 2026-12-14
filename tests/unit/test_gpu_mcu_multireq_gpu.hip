@@ -39,7 +39,8 @@ void test_hsaco_residency() {
     if (!q4m::context.check(hipModuleLoadData(&mod, img.data) == hipSuccess, "load batch decode HSACO")) {
         return;
     }
-    const char* mega_syms[3] = {
+    const char* mega_syms[] = {
+        mcu::kGpuMcuQwen4BatchDecodeSingleRotG4G124Symbol,
         mcu::kGpuMcuQwen4BatchDecodeRotG4G124Symbol,
         mcu::kGpuMcuQwen4BatchDecodeBf16G124Symbol,
         mcu::kGpuMcuQwen4BatchDecodeFp8G124Symbol,
@@ -1853,6 +1854,7 @@ int main() {
     if (q4m::context.check(arena_res.ok(), "multireq arena create")) {
         auto arena = arena_res.release();
         setenv("SHELF_MCU_BATCH_DECODE_MIN_ROWS", "1", 1);
+        run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 1u, false);
         run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 1u, true);
         unsetenv("SHELF_MCU_BATCH_DECODE_MIN_ROWS");
         run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 4u, false);

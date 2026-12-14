@@ -27,7 +27,7 @@ __device__ __forceinline__ void mcu_qsa_unpack_fp8_4(uint32_t w, float& f0, floa
 #endif
 }
 
-template <KVCacheDType kKvDType>
+template <KVCacheDType kKvDType, bool kSingleDecode = false>
 __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
     const Qwen4_35bMegakernelArgs& args,
     const Qwen4_35bLayerDesc& ld,
@@ -676,6 +676,8 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
 
     static_assert(kGrid <= kQwen4_35bVerifyAttnPartialSlots);
     const uint32_t head_groups = uniform_u32(batch_n * 2u);
+    constexpr bool scalar_single = kSingleDecode && kKvDType == KVCacheDType::ROTG4;
+    static_assert(2u * kQwen4_35bAttnSplits <= kQwen4_35bGrid);
     const QsaPhysSplit ps = qsa_phys_split(head_groups, uniform_u32(cta), kGrid);
     const uint32_t q_sp = uniform_u32(ps.group);
     const uint32_t split = uniform_u32(ps.split);
@@ -848,6 +850,14 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                     for (uint32_t d = 0u; d < 8u; ++d) dst[2u + lane * 8u + d] = o_reg[d];
                 }
             }
+        } else if constexpr (scalar_single) {
+            for (uint32_t sp = split; sp < kQwen4_35bAttnSplits; sp += my_splits) {
+                rotg4_scalar_attn_cta(
+                    args, ld, q_rot, attn_partials, kv_head * kQwen4_35bAttnSplits + sp, b, m, kv_head, slot,
+                    visible_tok, complete, visible_blocks, all_vis,
+                    sp * sel_cnt / kQwen4_35bAttnSplits, (sp + 1u) * sel_cnt / kQwen4_35bAttnSplits,
+                    slot_valid, attn_scale, s, tid);
+            }
         } else {
             rotg4_wmma_attn_cta<true>(
                 args, ld, q_rot, attn_partials, cta, b, m, kv_head, slot,
@@ -860,8 +870,9 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
     {
         constexpr uint32_t q_heads = 16u;
         constexpr uint32_t q_chunks = 32u;
-        const uint32_t phys_splits = uniform_u32(kGrid / head_groups);
-        const uint32_t phys_rem = uniform_u32(kGrid - head_groups * phys_splits);
+        const uint32_t partitions = scalar_single ? 2u * kQwen4_35bAttnSplits : kGrid;
+        const uint32_t phys_splits = uniform_u32(partitions / head_groups);
+        const uint32_t phys_rem = uniform_u32(partitions - head_groups * phys_splits);
         const uint32_t phys_big_ctas = uniform_u32(phys_rem * (phys_splits + 1u));
         const auto& w_out = args.weights[ld.w_attn3];
         const uint32_t warp = tid >> 5u;
