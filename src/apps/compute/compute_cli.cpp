@@ -40,7 +40,7 @@ bool parse_nonnegative_integer(const char* s, Integer& out) {
     return result.ec == std::errc{} && result.ptr == end;
 }
 
-bool parse_post_thinking_value(const char* s, double upper_bound, float& out) {
+bool parse_sampling_value(const char* s, double upper_bound, float& out) {
     char* end = nullptr;
     errno = 0;
     const double value = std::strtod(s, &end);
@@ -471,11 +471,11 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 return kComputeParseError;
             }
         } else if (std::strcmp(argv[i], "--temperature") == 0 && i + 1 < argc) {
-            if (!parse_float(argv[++i], sampling.temperature)) { fprintf(stderr, "bad --temperature\n"); return kComputeParseError; }
+            if (!parse_sampling_value(argv[++i], max_sampling_temperature, sampling.temperature)) { fprintf(stderr, "bad --temperature\n"); return kComputeParseError; }
         } else if (std::strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) {
-            if (!parse_float(argv[++i], sampling.top_p)) { fprintf(stderr, "bad --top-p\n"); return kComputeParseError; }
+            if (!parse_sampling_value(argv[++i], 1.0, sampling.top_p)) { fprintf(stderr, "bad --top-p\n"); return kComputeParseError; }
         } else if (std::strcmp(argv[i], "--min-p") == 0 && i + 1 < argc) {
-            if (!parse_float(argv[++i], sampling.min_p)) { fprintf(stderr, "bad --min-p\n"); return kComputeParseError; }
+            if (!parse_sampling_value(argv[++i], 1.0, sampling.min_p)) { fprintf(stderr, "bad --min-p\n"); return kComputeParseError; }
         } else if (std::strcmp(argv[i], "--presence-penalty") == 0 && i + 1 < argc) {
             if (!parse_presence_penalty_arg(argv[++i], sampling.presence_penalty)) { fprintf(stderr, "bad --presence-penalty\n"); return kComputeParseError; }
         } else if (std::strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) {
@@ -485,15 +485,15 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             if (!parse_u64(argv[++i], sampling.seed)) { fprintf(stderr, "bad --seed\n"); return kComputeParseError; }
         } else if (std::strcmp(argv[i], "--post-thinking-temperature") == 0 && i + 1 < argc) {
             float value = 0.0f;
-            if (!parse_post_thinking_value(argv[++i], max_sampling_temperature, value)) { fprintf(stderr, "bad --post-thinking-temperature\n"); return kComputeParseError; }
+            if (!parse_sampling_value(argv[++i], max_sampling_temperature, value)) { fprintf(stderr, "bad --post-thinking-temperature\n"); return kComputeParseError; }
             opt.post_thinking.temperature = value;
         } else if (std::strcmp(argv[i], "--post-thinking-top-p") == 0 && i + 1 < argc) {
             float value = 0.0f;
-            if (!parse_post_thinking_value(argv[++i], 1.0, value)) { fprintf(stderr, "bad --post-thinking-top-p\n"); return kComputeParseError; }
+            if (!parse_sampling_value(argv[++i], 1.0, value)) { fprintf(stderr, "bad --post-thinking-top-p\n"); return kComputeParseError; }
             opt.post_thinking.top_p = value;
         } else if (std::strcmp(argv[i], "--post-thinking-min-p") == 0 && i + 1 < argc) {
             float value = 0.0f;
-            if (!parse_post_thinking_value(argv[++i], 1.0, value)) { fprintf(stderr, "bad --post-thinking-min-p\n"); return kComputeParseError; }
+            if (!parse_sampling_value(argv[++i], 1.0, value)) { fprintf(stderr, "bad --post-thinking-min-p\n"); return kComputeParseError; }
             opt.post_thinking.min_p = value;
         } else if (std::strcmp(argv[i], "--post-thinking-presence-penalty") == 0 && i + 1 < argc) {
             float value = 0.0f;

@@ -606,7 +606,7 @@ single-shot modeの出力契約（`GENERATED_IDS` 等）は変更されない。
 
 ## sampling
 
-`--temperature 0`（既定）は従来どおり greedy で、結果は現行と完全に同一。
+`--temperature 0`（既定）は greedy で生成する。CLI と stdio では、`temperature`、`top_p`、`min_p` の範囲外の値や、単精度に変換すると 0 になる正の値を拒否する。各項目の範囲は [SamplingConfig](../developer/sampling.md#samplingconfig) を参照。
 sampling は GPU 上で完結し、host は logits を読まない。logits の D2H も
 vocab の host sort も行わない。
 

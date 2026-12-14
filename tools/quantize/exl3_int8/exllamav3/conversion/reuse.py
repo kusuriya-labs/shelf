@@ -193,7 +193,8 @@ def check_reusable_linear(
         if linear.weight_scale != 1.0:
             original = (original.float() * linear.weight_scale).to(original.dtype)
         reused = reuse_stc.get_tensor(f"{key}.bias", "cpu", allow_bf16=True, no_defer=True)
-        if not torch.isfinite(reused).all() or not torch.equal(original, reused):
+        if (not torch.isfinite(reused).all() or not torch.equal(original, reused)
+                or not torch.equal(original.signbit(), reused.signbit())):
             return False, "bias_mismatch"
     has_rates = reuse_stc.has_tensor(f"{key}.rowblk_rates")
     has_offs = reuse_stc.has_tensor(f"{key}.rowblk_word_offs")

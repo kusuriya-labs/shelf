@@ -591,6 +591,7 @@ class ToolCallParserContractTests(unittest.IsolatedAsyncioTestCase):
                 s_reasoning, s_content, s_calls = [], [], []
                 done = None
                 async for ev in service.stream(stream_req):
+                    self.assertIsNone(done, "stream emitted an event after StreamDone")
                     if isinstance(ev, ReasoningDelta):
                         s_reasoning.append(ev.text)
                     elif isinstance(ev, ContentDelta):
@@ -657,8 +658,9 @@ class ToolCallParserContractTests(unittest.IsolatedAsyncioTestCase):
 
         s_events = [ev async for ev in service_len.stream(req)]
         self.assertFalse(any(isinstance(ev, ToolCallDelta) for ev in s_events))
-        done = next(ev for ev in s_events if isinstance(ev, StreamDone))
-        self.assertEqual(done.finish_reason, "length")
+        self.assertEqual(sum(isinstance(ev, StreamDone) for ev in s_events), 1)
+        self.assertIsInstance(s_events[-1], StreamDone)
+        self.assertEqual(s_events[-1].finish_reason, "length")
 
 
 class ProtocolSamplingBoundaryTests(unittest.TestCase):
@@ -669,17 +671,23 @@ class ProtocolSamplingBoundaryTests(unittest.TestCase):
         r1 = parse_chat_request({**base, "presence_penalty": 2.0, "stop": ["a", "b", "c", "d"]})
         self.assertEqual(r1.presence_penalty, 2.0)
         self.assertEqual(r1.stop, ("a", "b", "c", "d"))
+        for penalty in (-0.25, 0.0):
+            request = parse_chat_request({**base, "temperature": 2.0 ** -149, "top_p": 1.0,
+                                          "min_p": 0.0, "presence_penalty": penalty})
+            self.assertEqual((request.temperature, request.top_p, request.min_p, request.presence_penalty),
+                             (2.0 ** -149, 1.0, 0.0, penalty))
         rtiny = parse_chat_request({**base, "presence_penalty": 2.0 ** -151})
         self.assertEqual(rtiny.presence_penalty, 0.0)
 
         for bad in (
+            {"temperature": 3.4028235e38},
             {"temperature": -0.01},
             {"temperature": 2.0 ** -150},
             {"top_p": 0.0},
-            {"top_p": 1.0001},
+            {"top_p": 1.00000001},
             {"top_p": 2.0 ** -150},
             {"min_p": -0.01},
-            {"min_p": 1.0001},
+            {"min_p": 1.00000001},
             {"min_p": 2.0 ** -150},
             {"presence_penalty": -2.01},
             {"presence_penalty": 2.01},

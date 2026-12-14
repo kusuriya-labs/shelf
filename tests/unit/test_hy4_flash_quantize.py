@@ -844,6 +844,39 @@ class Hy4PartialReuseE2ETests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 hy4_quantize.inspect_reuse_dir(bad_mul1_dir)
 
+    def test_reuse_rejects_nonfinite_scales_and_matching_infinite_bias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, reuse = Path(tmp) / "src", Path(tmp) / "reuse"
+            cfg = _tiny_hy4_config()
+            source = _create_tiny_bf16_checkpoint(src, cfg)
+            _create_tiny_reuse_checkpoint(src, source, reuse, cfg)
+            specs = hy4_quantize.hy4_all_linear_specs(cfg)
+            index = hy4_quantize.read_json(src / "model.safetensors.index.json")["weight_map"]
+            keys = [k for k in specs if ".mlp.experts." in k][:3]
+            bias_key = "model.layers.1.engram_layer.value_proj"
+            plan = {key: 4 for key in [*keys, bias_key]}
+
+            def reuse_plan():
+                archive = hy4_quantize.inspect_reuse_dir(reuse)
+                return hy4_quantize.plan_hy4_reuse(specs, plan, archive, index, src)
+
+            self.assertEqual(reuse_plan().reusable, set(plan))
+            weights = hy4_quantize.read_json(reuse / "model.safetensors.index.json")["weight_map"]
+            for folder, mapping, name, value in (
+                (reuse, weights, keys[0] + ".suh", float("nan")),
+                (reuse, weights, keys[1] + ".svh", float("-inf")),
+                (reuse, weights, bias_key + ".bias", float("inf")),
+                (src, index, bias_key + ".bias", float("inf")),
+            ):
+                path = folder / mapping[name]
+                tensors = load_file(str(path))
+                tensors[name] = tensors[name].clone()
+                tensors[name][-1] = value
+                save_file(tensors, str(path))
+            result = reuse_plan()
+            self.assertEqual(result.reusable, {keys[2]})
+            self.assertEqual(result.requant, {keys[0], keys[1], bias_key})
+
     def test_reuse_header_validation_and_atomic_failure(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as tmp:

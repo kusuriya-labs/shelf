@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import errno
 import hashlib
 import importlib
@@ -8,7 +8,6 @@ import json
 import math
 import os
 from pathlib import Path
-import struct
 import sys
 import tempfile
 import types
@@ -16,7 +15,6 @@ import unittest
 from unittest import mock
 
 import torch
-from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -142,8 +140,10 @@ def _make_joint_head_files(directory: Path, hidden_size: int, validate_exl3) -> 
 class PillarCQuantizerContractsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls._previous_modules = set(sys.modules)
         cls._restores, cls._old_path = _install_stubs()
         cls._old_backend = os.environ.get("EXL3_BACKEND")
+        cls.addClassCleanup(cls._restore_environment)
         os.environ["EXL3_BACKEND"] = "auto"
         import embed_int8_w32
         import shelf_quantize
@@ -165,11 +165,14 @@ class PillarCQuantizerContractsTest(unittest.TestCase):
         cls.LinearEXL3 = LinearEXL3
 
     @classmethod
-    def tearDownClass(cls):
+    def _restore_environment(cls):
         if cls._old_backend is None:
             os.environ.pop("EXL3_BACKEND", None)
         else:
             os.environ["EXL3_BACKEND"] = cls._old_backend
+        for name in sys.modules.keys() - cls._previous_modules:
+            if name == "exllamav3" or name.startswith("exllamav3."):
+                sys.modules.pop(name, None)
         _restore_stubs(cls._restores, cls._old_path)
 
     def _build_synthetic_source_model(self, src_dir: Path, *, with_joint_head: bool = True, dim: int = 128, vocab: int = 16):
@@ -231,7 +234,7 @@ class PillarCQuantizerContractsTest(unittest.TestCase):
             before_count = len(before_sha)
 
             with mock.patch.object(self.eq, "save_file", side_effect=OSError(errno.ENOSPC, "disk full")):
-                with self.assertRaises(OSError):
+                with self.assertRaisesRegex(OSError, "disk full"):
                     self.eq.quantize_embed_dir(src, in_place=True)
             self.assertEqual(_snapshot_dir_sha256(src), before_sha)
             self.assertEqual(len(_snapshot_dir_sha256(src)), before_count)
@@ -244,7 +247,7 @@ class PillarCQuantizerContractsTest(unittest.TestCase):
                 return real_replace(a, b)
 
             with mock.patch.object(self.eq.os, "replace", side_effect=fail_on_index_replace):
-                with self.assertRaises(OSError):
+                with self.assertRaisesRegex(OSError, "injected EIO on index replace"):
                     self.eq.quantize_qwen4_hc_dir(src, in_place=True, hc_quant_min_layer=1, include_mixer=False)
             self.assertEqual(_snapshot_dir_sha256(src), before_sha)
             self.assertEqual(len(_snapshot_dir_sha256(src)), before_count)
@@ -260,7 +263,7 @@ class PillarCQuantizerContractsTest(unittest.TestCase):
 
             out_fail = root / "out_dir_fail"
             with mock.patch.object(self.eq, "save_file", side_effect=OSError(errno.EIO, "write failed")):
-                with self.assertRaises(OSError):
+                with self.assertRaisesRegex(OSError, "write failed"):
                     self.eq.quantize_embed_dir(src, out_dir=out_fail)
             self.assertEqual(_snapshot_dir_sha256(src), before_sha)
             self.assertEqual(len(_snapshot_dir_sha256(src)), before_count)
@@ -305,6 +308,36 @@ class PillarCQuantizerContractsTest(unittest.TestCase):
                     self.cli.main()
             self.assertEqual(_snapshot_dir_sha256(src), before_sha)
             self.assertEqual(len(_snapshot_dir_sha256(src)), before_count)
+
+    def test_bias_finiteness_and_signed_zero(self):
+        key = "model.layers.0.self_attn.q_proj"
+        for dtype in (torch.float16, torch.bfloat16):
+            for original, stored, valid in (
+                (0.0, 0.0, True), (-0.5, -0.5, True), (0.0, -0.0, False),
+                (math.inf, math.inf, False), (-math.inf, -math.inf, False), (math.nan, math.nan, False),
+            ):
+                with self.subTest(dtype=dtype, stored=stored), tempfile.TemporaryDirectory() as tmp:
+                    src, reuse = Path(tmp) / "src", Path(tmp) / "reuse"
+                    src.mkdir()
+                    reuse.mkdir()
+                    (reuse / "config.json").write_text('{"quantization_config":{"quant_method":"exl3"}}')
+                    bias = torch.zeros(128, dtype=dtype)
+                    bias[-1] = original
+                    save_file({key + ".bias": bias}, str(src / "model.safetensors"))
+                    tensors = _make_exl3_tensors(key, 128, 128, 4, 5)
+                    tensors[key + ".bias"] = bias.clone()
+                    tensors[key + ".bias"][-1] = stored
+                    save_file(tensors, str(reuse / "model.safetensors"))
+                    with closing(self.SafetensorsCollection(str(src), load_method="python")) as source, \
+                         closing(self.SafetensorsCollection(str(reuse), load_method="python")) as candidate:
+                        linear = self.Linear(types.SimpleNamespace(stc=source), key, 128, 128, qmap="block.attn")
+                        result = self.reuse.check_reusable_linear(linear, 4, candidate, source)
+                        self.assertEqual(result, (valid, "reuse" if valid else "bias_mismatch"))
+                    if math.isfinite(stored):
+                        self.assertEqual(self.val.validate(reuse), 1)
+                    else:
+                        with self.assertRaisesRegex(ValueError, r"非有限.*\.bias"):
+                            self.val.validate(reuse)
 
     def test_reuse_exl3_and_validate_reject_1bit_and_dtype_tampering(self):
         dim = 128
@@ -415,7 +448,9 @@ class PillarCQuantizerContractsTest(unittest.TestCase):
             self.assertFalse(ok_bf16_target)
             self.assertEqual(reason_bf16_target, "unquantized_target")
 
-            for scale_suffix, bad_val in ((".suh", float("nan")), (".suh", float("inf")), (".svh", float("-inf"))):
+            for scale_suffix, bad_val in (
+                (suffix, value) for suffix in (".suh", ".svh") for value in (math.nan, math.inf, -math.inf)
+            ):
                 with self.subTest(scale_suffix=scale_suffix, bad_val=bad_val):
                     tampered = dict(base_tensors)
                     arr = tampered[l_q.key + scale_suffix].clone()
@@ -446,6 +481,17 @@ class PillarCQuantizerContractsTest(unittest.TestCase):
             )
             self.assertFalse(ok_bias)
             self.assertEqual(reason_bias, "bias_mismatch")
+
+            for suffix in (".suh", ".svh"):
+                with self.subTest(short_scale=suffix):
+                    short = dict(base_tensors)
+                    short[l_q.key + suffix] = short[l_q.key + suffix][:-1]
+                    save_file(short, str(reuse_dir / "model.safetensors"))
+                    with closing(self.SafetensorsCollection(str(reuse_dir), load_method="python")) as candidate:
+                        self.assertEqual(self.reuse.check_reusable_linear(l_q, 5, candidate, src_stc),
+                                         (False, "scale_shape_mismatch"))
+                    with self.assertRaisesRegex(ValueError, "shape"):
+                        self.val.validate(reuse_dir)
 
             tampered_dtype = dict(base_tensors)
             tampered_dtype[l_q.key + ".suh"] = tampered_dtype[l_q.key + ".suh"].to(torch.bfloat16)
@@ -832,7 +878,7 @@ class PillarCQuantizerContractsTest(unittest.TestCase):
             out_abort.mkdir()
             cfg_abort, model_abort = build_runtime_graph()
             with mock.patch("exllamav3.conversion.compile.save_file", side_effect=OSError(errno.ENOSPC, "enospc mid-compile")):
-                with self.assertRaises(OSError):
+                with self.assertRaisesRegex(OSError, "enospc mid-compile"):
                     run_cpu_convert(
                         [
                             "-i", str(src), "-o", str(out_abort), "-w", str(work_abort),
@@ -866,6 +912,7 @@ class PillarCQuantizerContractsTest(unittest.TestCase):
             self.assertEqual(_snapshot_dir_sha256(src), src_sha_before)
             self.assertEqual(_snapshot_dir_sha256(out_a), out_a_sha_before_reuse)
 
+            self.assertEqual(len(quant_calls), 2)
             self.assertEqual(
                 set(quant_calls),
                 {

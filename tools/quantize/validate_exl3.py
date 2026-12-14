@@ -592,7 +592,8 @@ def validate(root, *, require_exl3=True):
                 for key_name, expected_val in expected_entries.items():
                     if stored.get(key_name) != expected_val:
                         raise ValueError(f'quantization_config.json の tensor_storage が実テンソルと一致しません: {key_name}')
-    if config.get('model_type') == 'inkling2_loop':
+    check_all = config.get('model_type') == 'inkling2_loop'
+    if check_all:
         for name, spec in tensors.items():
             check_finite(name, spec)
     for prefix in sorted(prefixes):
@@ -631,7 +632,10 @@ def validate(root, *, require_exl3=True):
         for suffix, dim in (('.suh', kt * 16), ('.svh', nt * 16)):
             if tensors[prefix + suffix][:2] != ('F16', [dim]):
                 raise ValueError(f'{suffix} の dtype または shape が不正です: {prefix}')
-            check_finite(prefix + suffix, tensors[prefix + suffix])
+            if not check_all:
+                check_finite(prefix + suffix, tensors[prefix + suffix])
+        if not check_all and prefix + '.bias' in tensors:
+            check_finite(prefix + '.bias', tensors[prefix + '.bias'])
         dtype, shape, path, pos = tensors[prefix + '.mul1']
         if dtype != 'I32' or shape:
             raise ValueError(f'mul1 の dtype または shape が不正です: {prefix}')

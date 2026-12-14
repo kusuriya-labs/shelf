@@ -698,10 +698,23 @@ def plan_hy4_reuse(
             with safe_open(bf16_dir / bf16_index[bias_key], framework="pt", device="cpu") as f:
                 src_b = f.get_tensor(bias_key)
             reuse_b = reuse.load_tensor(bias_key, "cpu")
-            if src_b.dtype != reuse_b.dtype or not torch.equal(src_b, reuse_b):
+            if (src_b.dtype != reuse_b.dtype or not torch.isfinite(reuse_b).all()
+                    or not torch.equal(src_b.view(torch.int16), reuse_b.view(torch.int16))):
                 requant.add(key)
                 continue
         reusable.add(key)
+
+    scales_by_shard = {}
+    for key in sorted(reusable):
+        for suffix in (".suh", ".svh"):
+            name = key + suffix
+            scales_by_shard.setdefault(reuse.weight_map[name], []).append((key, name))
+    for shard, entries in scales_by_shard.items():
+        with safe_open(reuse.directory / shard, framework="pt", device="cpu") as f:
+            for key, name in entries:
+                if not torch.isfinite(f.get_tensor(name)).all():
+                    reusable.discard(key)
+                    requant.add(key)
 
     reused_experts = sum(1 for k in reusable if ".mlp.experts." in k)
     requant_experts = sum(1 for k in requant if ".mlp.experts." in k)

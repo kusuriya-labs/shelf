@@ -150,6 +150,7 @@ add_test(NAME test_qwen4_reasoning_codec COMMAND python3 "${_SHELF_TESTS_ROOT}/u
 set_tests_properties(test_qwen4_reasoning_codec PROPERTIES LABELS "cpu;required")
 add_test(NAME test_pillar_d_stream_parser_contracts COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_pillar_d_stream_parser_contracts.py")
 set_tests_properties(test_pillar_d_stream_parser_contracts PROPERTIES LABELS "cpu;required" TIMEOUT 30)
+set_source_files_properties(unit/test_pillar_d_sampling_guard_contracts.cpp PROPERTIES LANGUAGE HIP)
 shelf_add_test(NAME test_pillar_d_sampling_guard_contracts SOURCE unit/test_pillar_d_sampling_guard_contracts.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models shelf_qwen_hybrid shelf_runtime shelf_inference_scheduling)
 target_include_directories(test_pillar_d_sampling_guard_contracts PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_include_directories(test_pillar_d_sampling_guard_contracts SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")

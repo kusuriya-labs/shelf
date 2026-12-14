@@ -34,6 +34,8 @@ validation:
 - `top_k` は任意（`0` が無効。語彙数以上を指定しても `0` と同じ）
 - `seed` は 64bit 整数。`shelf-compute` 単体の `SamplingConfig` / CLI 既定値は `0` だが、`shelf-server`（`/v1/chat/completions`・`/v1/responses`）では省略または `null` 時にリクエストごとに暗号学的乱数（`1`〜`2^63 - 1`）を発行し、`seed=0` を含む明示指定時はその正確な値をそのまま渡す
 
+CLI、stdio、HTTP は `temperature`、`top_p`、`min_p` の範囲を単精度への変換前に検査する。単精度の最大値を超える温度と、単精度で 0 に丸められる正の値（`2^-150` 以下）も拒否する。`presence_penalty` は負の値を含む範囲内で 0 への丸めを許す。
+
 `temperature == 0` のとき `top_p` / `min_p` / `top_k` は結果に影響しない。`presence_penalty` は greedy（`temperature == 0`）と stochastic（`temperature > 0`）の両方でサンプリング前にロジットへ適用する。
 
 ## mode 決定

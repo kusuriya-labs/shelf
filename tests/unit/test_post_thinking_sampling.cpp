@@ -443,6 +443,15 @@ void test_compute_cli_parsing_and_resolution() {
         return shelf::app::validate_compute_options(opt);
     };
 
+    for (const char* temp : {"0", "1e-45", "3.4028234663852886e38"}) {
+        shelf::app::ComputeOptions opt;
+        int rc = run_parse({"shelf-compute", "--model-dir", model_dir, "--temperature", temp,
+                            "--top-p", "1", "--min-p", "0", "--presence-penalty", "-0.5"}, opt);
+        check(rc == shelf::app::kComputeParseOk && opt.sampling.top_p == 1.0f &&
+                  opt.sampling.min_p == 0.0f && opt.sampling.presence_penalty == -0.5f &&
+                  (opt.sampling.temperature == 0.0f) == (temp[0] == '0'),
+              "CLI accepts representable sampling boundaries");
+    }
     {
         shelf::app::ComputeOptions opt;
         int rc = run_parse({"shelf-compute", "--model-dir", model_dir, "--temperature", "1.0",
@@ -511,6 +520,9 @@ void test_compute_cli_parsing_and_resolution() {
     }
 
     for (const auto& [flag, value] : std::vector<std::pair<std::string, std::string>>{
+             {"--temperature", "1e-50"}, {"--temperature", "-1e-70"},
+             {"--temperature", "3.4028235e38"}, {"--top-p", "1.00000001"},
+             {"--min-p", "1.00000001"}, {"--min-p", "-1e-70"}, {"--min-p", "1e-50"},
              {"--post-thinking-temperature", "inf"}, {"--post-thinking-top-p", "nan"},
              {"--post-thinking-min-p", "1.00000001"}, {"--post-thinking-top-k", " -0"},
              {"--post-thinking-temperature", "-1e-70"},

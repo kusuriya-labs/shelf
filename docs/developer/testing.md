@@ -2,7 +2,11 @@
 
 ## required acceptance
 
-自己完結: repository + ROCm + 1 GPUのみ。外部ファイル不要。
+必須テストにはリポジトリ、ROCm、GPU 1 台と Python 3 のテスト環境を使用する。外部モデルは不要。
+`cpu;required` の量子化契約テストには NumPy、PyTorch（CPU 版で可）、safetensors が必要。
+`test_pillar_c_quantizer_contracts` は GPU の量子化演算と順伝播を代替し、実際のシャードの保存、検証、再利用判定と障害時の入力保護を検査する。
+`test_pillar_d_sampling_guard_contracts` は HIP ヘッダーにある乱数生成関数のホスト版を呼ぶ。
+`test_pillar_d_stream_parser_contracts` は合成トークンをサーバーの増分パーサーと生成処理に渡す。
 canonical source は `tests/run_required_acceptance.py` である。runner は
 `shelf-required-tests` target を build し、`required` label の CTest を実行する。
 

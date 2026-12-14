@@ -3,6 +3,7 @@
 
 #include <shelf/inference/scheduling/sampling_params.h>
 #include <shelf/inference/scheduling/stop_tokens.h>
+#include <shelf/kernels/optimized/sampling_common.h>
 #include <shelf/models/common/qwen_hybrid/config.h>
 #include <shelf/models/hunyuan_dense/model/config.h>
 #include <shelf/runtime/ja_langmix_guard.h>
@@ -72,17 +73,25 @@ void test_sampling_and_stdio_narrowing_contracts() {
     for (const char* raw : {
              R"({"temperature":0.0,"top_p":1.0,"min_p":0.0,"presence_penalty":-2.0})",
              R"({"temperature":0.8,"top_p":1.0,"min_p":1.0,"presence_penalty":2.0})",
+             R"({"temperature":1e-45,"top_p":1e-45,"min_p":1e-45,"presence_penalty":-0.25})",
+             R"({"temperature":3.4028234663852886e38,"top_p":1,"min_p":0,"presence_penalty":0})",
              R"({"temperature":1e-30,"top_p":1e-30,"min_p":1e-30,"presence_penalty":0.0})",
          }) {
         SamplingConfig s;
         StdioParseError err;
-        check(parse_stdio_sampling(json::parse(raw), s, err), raw);
+        const auto request = json::parse(raw);
+        check(parse_stdio_sampling(request, s, err) &&
+                  s.temperature == request.at("temperature").get<float>() &&
+                  s.top_p == request.at("top_p").get<float>() &&
+                  s.min_p == request.at("min_p").get<float>() &&
+                  s.presence_penalty == request.at("presence_penalty").get<float>(), raw);
     }
 
     for (const char* raw : {
              R"({"temperature":-1e-70})",
              R"({"temperature":1e-50})",
              R"({"temperature":1e300})",
+             R"({"temperature":3.4028235e38})",
              R"({"top_p":0.0})",
              R"({"top_p":1e-50})",
              R"({"top_p":1.00000001})",
@@ -98,11 +107,25 @@ void test_sampling_and_stdio_narrowing_contracts() {
               raw);
     }
 
-    for (uint32_t bits : {0u, 1u, 0x7fffffffu, 0xffffff7fu, 0xffffff80u, 0xfffffffeu, 0xffffffffu}) {
-        const float raw_u = (static_cast<float>(bits) + 0.5f) * 0x1p-32f;
-        const float u = std::fmin(raw_u, 0x1.fffffep-1f);
-        const float g = -std::log(-std::log(u));
-        check(u > 0.0f && u < 1.0f && std::isfinite(g), "gumbel uniform upper-edge finite");
+    constexpr struct {
+        uint64_t seed;
+        uint32_t bits;
+        float uniform;
+    } cases[] = {
+        {0x48691eea7619a8d2ull, 0u, 0x1p-33f},
+        {0xb7b0bb9afb36f078ull, 1u, 0x1.8p-32f},
+        {0xa516c7e7b792f3ccull, 0x7fffffffu, 0.5f},
+        {0x0b3d9ed65fb4feecull, 0xffffff7fu, 0x1.fffffep-1f},
+        {0x5554a21eda7fb8d4ull, 0xffffff80u, 0x1.fffffep-1f},
+        {0xa75fc98e45da15aaull, 0xfffffffeu, 0x1.fffffep-1f},
+        {0xc1601a834fe5cd45ull, 0xffffffffu, 0x1.fffffep-1f},
+    };
+    for (const auto& test : cases) {
+        const auto bits = shelf::kernel::sampling_rng_bits(test.seed, 0, 0, 0);
+        check(static_cast<uint32_t>(bits) == test.bits, "RNG boundary vector");
+        const float u = shelf::kernel::sampling_uniform(test.seed, 0, 0, 0);
+        check(u == test.uniform, "uniform in open interval at rounding boundary");
+        check(std::isfinite(shelf::kernel::sampling_gumbel(u)), "finite Gumbel at RNG boundary");
     }
 }
 
