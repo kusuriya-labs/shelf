@@ -47,7 +47,8 @@ constexpr uint32_t kBatchHsStartPc = 1u;
 constexpr uint32_t kBatchInt8StartPc = 11u;
 constexpr uint32_t kBatchBackboneStartPc = 16u;
 constexpr uint32_t kBatchEndPc = 19u;
-constexpr uint32_t kBatchVariants = 18u;
+constexpr uint16_t kSingleRowBase = 18u;
+constexpr uint32_t kBatchVariants = kSingleRowBase + 3u;
 constexpr uint32_t kBatchMaxUnique = mcu::kMultiReqMaxUnique;
 constexpr uint32_t kBatchPtrSlots = 7u;
 constexpr uint32_t kBatchGrid = mcu::kMultiReqR9700MaxCoopGrid;
@@ -171,6 +172,7 @@ struct McuBatchDecodeRuntime {
     mcu::GpuMcuAqlCodeObject co_decode_m16_rotg4;
     mcu::GpuMcuAqlCodeObject co_decode_m16_bf16;
     mcu::GpuMcuAqlCodeObject co_decode_m16_fp8;
+    std::array<mcu::GpuMcuAqlCodeObject, 3> co_single_row;
     mcu::GpuMcuAqlCodeObject co_finalize;
     mcu::GpuMcuAqlCodeObject co_hs_rot_prep;
     mcu::GpuMcuAqlCodeObject co_hs_fwd_r4;
@@ -201,7 +203,7 @@ struct McuBatchDecodeRuntime {
     uint32_t* signals_dev = nullptr;
 
     McuBatchDecodePayload* dev_payload = nullptr;
-    krn::Qwen4_35bCtrl* dev_ctrl_g124 = nullptr;
+    krn::Qwen4_35bCtrl* dev_decode_ctrl = nullptr;
     int8_t* hs_x_codes = nullptr;
     float* hs_x_scales = nullptr;
     void* hs_scratch = nullptr;
@@ -225,6 +227,7 @@ struct McuBatchDecodeRuntime {
     uint32_t last_bind_hidden = 0u;
     uint32_t last_bind_max_unique = 0u;
     uint32_t active_batch_grid = kBatchGrid;
+    bool single_row_grid = false;
     uint32_t last_bind_int8_blocks = 0u;
     uint32_t last_bind_ple_blocks = 0u;
     bool last_bind_ple_enabled = false;
@@ -251,11 +254,19 @@ struct McuBatchDecodeRuntime {
         const mcu::GpuMcuWorkerImage img_bd_m16_g128 = mcu::gpu_mcu_qwen4_batch_decode_m16_g128_image();
         const mcu::GpuMcuWorkerImage img_hs = mcu::gpu_mcu_head_screen_image();
 
+        constexpr std::array single_symbols{
+            mcu::kGpuMcuQwen4BatchDecodeRotG4G124Symbol,
+            mcu::kGpuMcuQwen4BatchDecodeBf16G124Symbol,
+            mcu::kGpuMcuQwen4BatchDecodeFp8G124Symbol};
+        const bool allow_single = mcu::mcu_batch_decode_min_rows() == 1u;
         bool use_shared_wgp = false;
         if (mcu::gpu_mcu_shared_wgp_env_enabled()) {
             auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuQwen4FsmDynamicLdsBytes);
             use_shared_wgp =
                 fsm_res.ok() &&
+                (!allow_single || mcu::gpu_mcu_coop_image_fits(
+                    dev, img_bd_g124, {single_symbols[0], single_symbols[1], single_symbols[2]},
+                    kBatchGrid, &fsm_res.value())) &&
                 mcu::gpu_mcu_coop_image_fits(
                     dev, img_bd_g128, {mcu::kGpuMcuQwen4BatchDecodeRotG4G128Symbol,
                                        mcu::kGpuMcuQwen4BatchDecodeBf16G128Symbol,
@@ -268,6 +279,9 @@ struct McuBatchDecodeRuntime {
                     krn::kQwen4_35bGrid, &fsm_res.value());
         }
         active_batch_grid = use_shared_wgp ? krn::kQwen4_35bGrid : kBatchGrid;
+        single_row_grid = use_shared_wgp && allow_single;
+        const uint32_t variant_count = single_row_grid ? kBatchVariants : kSingleRowBase;
+        const size_t ctrl_bytes = sizeof(krn::Qwen4_35bCtrl) * (single_row_grid ? 2u : 1u);
 
         auto part = mcu::GpuMcuCuPartition::create(
             dev, mcu::kMultiReqR9700McuWgps, use_shared_wgp);
@@ -444,7 +458,7 @@ struct McuBatchDecodeRuntime {
             hipHostGetDevicePointer(reinterpret_cast<void**>(&signals_dev),
                                     signals_host, 0u) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&dev_payload), sizeof(McuBatchDecodePayload)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&dev_ctrl_g124), sizeof(krn::Qwen4_35bCtrl)) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&dev_decode_ctrl), ctrl_bytes) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&hs_x_codes),
                       mcu::kMultiReqPrimaryMaxConcurrency * 4096u) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&hs_x_scales),
@@ -474,7 +488,7 @@ struct McuBatchDecodeRuntime {
             hipMemsetAsync(chain_counter, 0, 2u * sizeof(uint64_t), copy_stream) != hipSuccess ||
             hipMemsetAsync(completions, 0, 4u * sizeof(mcu::GpuMcuDeviceCompletion), copy_stream) != hipSuccess ||
             hipMemsetAsync(device_run_ctx, 0, sizeof(mcu::GpuMcuFsmRunContext), copy_stream) != hipSuccess ||
-            hipMemsetAsync(dev_ctrl_g124, 0, sizeof(krn::Qwen4_35bCtrl), copy_stream) != hipSuccess ||
+            hipMemsetAsync(dev_decode_ctrl, 0, ctrl_bytes, copy_stream) != hipSuccess ||
             hipMemsetAsync(dev_output_ring, 0, output_ring_bytes, copy_stream) != hipSuccess) {
             (void)shutdown();
             return Status::hip_error("hipMemsetAsync(mcu batch decode)", "initialization failed",
@@ -578,6 +592,19 @@ struct McuBatchDecodeRuntime {
                                      mcu::AqlHiddenArgsPolicy::IfFits, 16u, 1u),
             mcu::make_kernel_variant(17u, co_hs_fwd_wmma.metadata(), 0u, 256u, 1940u, wp),
         };
+        if (single_row_grid) {
+            for (uint16_t i = 0; i < single_symbols.size(); ++i) {
+                auto code = mcu::GpuMcuAqlCodeObject::load_memory(
+                    queue, img_bd_g124.data, img_bd_g124.bytes, single_symbols[i]);
+                if (!code.ok()) {
+                    (void)shutdown();
+                    return code.status();
+                }
+                co_single_row[i] = code.release();
+                const uint16_t id = kSingleRowBase + i;
+                h_vars[id] = mcu::make_kernel_variant(id, co_single_row[i].metadata(), 0u, 256u, kBatchGrid, wp);
+            }
+        }
         std::array<mcu::GpuMcuRetainedPacket, kBatchVariants> h_ret{};
         for (uint32_t i = 0u; i < kBatchVariants; ++i) h_ret[i] = h_vars[i].packet;
 
@@ -609,13 +636,13 @@ struct McuBatchDecodeRuntime {
         cfg.node_count = kBatchPlanNodes;
         cfg.plan_id = 0x4d524234u;
         cfg.variants = variants;
-        cfg.variant_count = kBatchVariants;
+        cfg.variant_count = variant_count;
         cfg.runtime_node_bindings = bindings;
         cfg.runtime_node_binding_count = kBatchPlanNodes;
         cfg.kernarg_sources = sources;
         cfg.kernarg_source_count = kBatchPlanNodes;
         cfg.retained = retained;
-        cfg.retained_count = kBatchVariants;
+        cfg.retained_count = variant_count;
         cfg.kernarg_base = reinterpret_cast<uint64_t>(vram_kernarg);
         cfg.kernarg_slot_stride = kBatchSlotStride;
         cfg.kernarg_slot_count = kBatchKernargSlots;
@@ -692,7 +719,7 @@ struct McuBatchDecodeRuntime {
         free_dev(ptr_args);
         free_dev(device_run_ctx);
         free_dev(dev_payload);
-        free_dev(dev_ctrl_g124);
+        free_dev(dev_decode_ctrl);
         free_dev(hs_x_codes);
         free_dev(hs_x_scales);
         free_dev(hs_scratch);
@@ -723,6 +750,7 @@ struct McuBatchDecodeRuntime {
             host_loop_state = nullptr;
             dev_loop_state = nullptr;
         }
+        for (auto& code : co_single_row) note(code.shutdown());
         note(co_hs_fwd_wmma.shutdown());
         note(co_hs_rot_prep_wmma.shutdown());
         note(co_lm_head_int8_wmma.shutdown());
@@ -876,6 +904,9 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
         return Status::invalid_state("invalid mcu batch runtime", __FILE__, __LINE__);
     }
 
+    if (rows == 1u && rt->active_batch_grid != kBatchGrid && !rt->single_row_grid) return false;
+    const bool single_grid = rows == 1u && rt->single_row_grid;
+    const uint32_t decode_grid = single_grid ? kBatchGrid : rt->active_batch_grid;
     const WeightSlot* lm_w = nullptr;
     uint32_t vocab = 0u;
     uint32_t hidden = krn::kQwen4_35bHidden;
@@ -986,7 +1017,7 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
 
     McuBatchDecodePayload p{};
     p.decode_args = base_args;
-    p.decode_args.ctrl = rt->dev_ctrl_g124;
+    p.decode_args.ctrl = rt->dev_decode_ctrl + (single_grid ? 1u : 0u);
     p.decode_args.rows = rows;
     p.loop_continue_flag = 0u;
     p.int8_active_blocks_dev = int8_blocks;
@@ -1117,7 +1148,8 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
     const uint16_t kv_off =
         base_args.kv_dtype == krn::KVCacheDType::ROTG4 ? 0u
         : (base_args.kv_dtype == krn::KVCacheDType::FP8_E4M3 ? 2u : 1u);
-    const uint16_t decode_var = (rows <= 4u) ? kv_off : static_cast<uint16_t>(12u + kv_off);
+    const uint16_t decode_base = single_grid ? kSingleRowBase : (rows <= 4u ? 0u : 12u);
+    const uint16_t decode_var = decode_base + kv_off;
     const uint16_t lm_var = use_int8_wmma ? 15u : 9u;
 
     const bool need_bind_upload =
@@ -1148,7 +1180,7 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
             h_bind[0].variant_id = 10u;
             h_bind[0].workgroup_count_x = ple_blocks;
             h_bind[1].variant_id = decode_var;
-            h_bind[1].workgroup_count_x = rt->active_batch_grid;
+            h_bind[1].workgroup_count_x = decode_grid;
             h_bind[2].variant_id = (rows <= 4u) ? 4u : 16u;
             h_bind[2].workgroup_count_x = rows;
             h_bind[2].workgroup_count_y = hidden >> 7u;
@@ -1177,14 +1209,14 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
             h_bind[10].variant_id = 10u;
             h_bind[10].workgroup_count_x = ple_blocks;
             h_bind[11].variant_id = decode_var;
-            h_bind[11].workgroup_count_x = rt->active_batch_grid;
+            h_bind[11].workgroup_count_x = decode_grid;
             h_bind[12].variant_id = lm_var;
             h_bind[12].workgroup_count_x = int8_blocks;
             h_bind[13].variant_id = 11u;
             h_bind[13].workgroup_count_x = 1u;
         } else {
             h_bind[16].variant_id = decode_var;
-            h_bind[16].workgroup_count_x = rt->active_batch_grid;
+            h_bind[16].workgroup_count_x = decode_grid;
         }
         if (hipMemcpyAsync(rt->bindings, h_bind.data(), sizeof(h_bind),
                            hipMemcpyHostToDevice, stream) != hipSuccess) {

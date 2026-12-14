@@ -1852,6 +1852,9 @@ int main() {
     auto arena_res = q4m::create_test_arena(0, 11ull << 30);
     if (q4m::context.check(arena_res.ok(), "multireq arena create")) {
         auto arena = arena_res.release();
+        setenv("SHELF_MCU_BATCH_DECODE_MIN_ROWS", "1", 1);
+        run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 1u, true);
+        unsetenv("SHELF_MCU_BATCH_DECODE_MIN_ROWS");
         run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 4u, false);
         run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 8u, true);
         run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 16u, false);
