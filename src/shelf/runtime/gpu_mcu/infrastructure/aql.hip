@@ -276,6 +276,10 @@ struct GpuMcuAqlQueue::Internal {
         auto note = [&](Status s) {
             if (!s.ok() && first_error.ok()) first_error = s;
         };
+        if (queue) {
+            note(hsa_status_error(hsa_queue_destroy(queue), "hsa_queue_destroy"));
+            queue = nullptr;
+        }
         for (auto& alloc : kernarg_allocations) {
             if (alloc.first) {
                 note(hsa_status_error(hsa_memory_free(alloc.first), "hsa_memory_free"));
@@ -283,10 +287,6 @@ struct GpuMcuAqlQueue::Internal {
             }
         }
         kernarg_allocations.clear();
-        if (queue) {
-            note(hsa_status_error(hsa_queue_destroy(queue), "hsa_queue_destroy"));
-            queue = nullptr;
-        }
         created = false;
         return first_error;
     }

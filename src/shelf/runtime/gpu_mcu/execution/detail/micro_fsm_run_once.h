@@ -76,8 +76,8 @@ __device__ __noinline__ uint32_t mcu_resolve_moe_dynamic_rule(
         (node_flags & kMcuNodeChainCapable) != 0u) {
         const uint64_t target = ctx->chain_issued_blocks;
         uint64_t spins = 0u;
-        while (__hip_atomic_load(state->chain_counter, __ATOMIC_RELAXED,
-                                 __HIP_MEMORY_SCOPE_AGENT) < target) {
+        while (mcu_chain_pending(__hip_atomic_load(state->chain_counter, __ATOMIC_RELAXED,
+                                 __HIP_MEMORY_SCOPE_AGENT), target)) {
             if ((spins & kMcuCompletionStopCheckMask) == 0u) {
                 if (__scoped_atomic_load_n(&host_state->stop_requested,
                                            __ATOMIC_ACQUIRE,
@@ -232,8 +232,8 @@ __device__ __noinline__ uint32_t mcu_wait_chain_counter(
     const uint64_t target =
         lane1 ? ctx->chain_issued_blocks_aux : ctx->chain_issued_blocks;
     uint64_t spins = 0u;
-    while (__hip_atomic_load(ctr, __ATOMIC_RELAXED,
-                             __HIP_MEMORY_SCOPE_AGENT) < target) {
+    while (mcu_chain_pending(__hip_atomic_load(ctr, __ATOMIC_RELAXED,
+                             __HIP_MEMORY_SCOPE_AGENT), target)) {
         ++spins;
         if (spins >= 1024u && (spins & 0xfffu) == 0u) {
             if (__scoped_atomic_load_n(&host_state->stop_requested,
@@ -290,6 +290,10 @@ __device__ __forceinline__ void mcu_flush_doorbell(
     pending_doorbell = 0u;
 }
 
+__device__ __forceinline__ bool mcu_control_predicate(bool value) {
+    return __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(value)) != 0u;
+}
+
 __device__ __forceinline__ uint32_t mcu_run_once(
     GpuMcuFsmState* host_state,
     GpuMcuFsmState* state,
@@ -332,10 +336,10 @@ __device__ __forceinline__ uint32_t mcu_run_once(
 
     McuSupervisorState supervisor =
         static_cast<McuSupervisorState>(ctx.supervisor);
-    if (supervisor == McuSupervisorState::boot) {
+    if (mcu_control_predicate(supervisor == McuSupervisorState::boot)) {
         supervisor = McuSupervisorState::idle;
     }
-    if (publish_host_telemetry) {
+    if (mcu_control_predicate(publish_host_telemetry)) {
         __scoped_atomic_store_n(&host_state->supervisor,
                                 static_cast<uint32_t>(supervisor), __ATOMIC_RELEASE,
                                 __MEMORY_SCOPE_SYSTEM);
@@ -351,7 +355,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
     uint32_t pc = 0;
     uint32_t stop_pc = node_count;
 
-    if (ctx.resume_active != 0u) {
+    if (mcu_control_predicate(ctx.resume_active != 0u)) {
         ctx.resume_active = 0u;
         pc = ctx.resume_pc;
         stop_pc = ctx.active_stop_pc != 0u ? ctx.active_stop_pc : node_count;
@@ -364,10 +368,10 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             faulted = true;
             supervisor = McuSupervisorState::fault;
         }
-    } else if (supervisor == McuSupervisorState::idle) {
+    } else if (mcu_control_predicate(supervisor == McuSupervisorState::idle)) {
         uint64_t request = 0;
-        if (start_signal != nullptr) {
-            if (fast_agent) {
+        if (mcu_control_predicate(start_signal != nullptr)) {
+            if (mcu_control_predicate(fast_agent)) {
                 request = static_cast<uint64_t>(__scoped_atomic_load_n(
                     start_signal, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE));
             } else {
@@ -383,14 +387,14 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                                              __ATOMIC_ACQUIRE,
                                              __MEMORY_SCOPE_SYSTEM);
         }
-        if (request <= ctx.run_consumed) {
+        if (mcu_control_predicate(start_signal != nullptr ? request == ctx.run_consumed : request <= ctx.run_consumed)) {
             return 0u;
         }
-        if (!fast_agent) {
+        if (mcu_control_predicate(!fast_agent)) {
             state->active_rows = host_state->active_rows;
             state->batch_input = host_state->batch_input;
         }
-        if (plan == nullptr || node_count == 0u || node_count > kMcuMaxNodes) {
+        if (mcu_control_predicate(plan == nullptr || node_count == 0u || node_count > kMcuMaxNodes)) {
             mcu_fault(host_state, McuFaultCode::invalid_plan, 0u, 0u, 0u);
             mcu_publish_done(state, request,
                              static_cast<uint32_t>(McuFaultCode::invalid_plan));
@@ -398,7 +402,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             ctx.supervisor = static_cast<uint32_t>(supervisor);
             return 0u;
         }
-        if (start_signal != nullptr) {
+        if (mcu_control_predicate(start_signal != nullptr)) {
             ctx.run_consumed = request;
         } else {
             ctx.run_consumed += 1u;
@@ -422,7 +426,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
              state->layer_schedule_count != 0u)
                 ? *state->external_layer_count
                 : 0u;
-        if (req_layers != 0u) {
+        if (mcu_control_predicate(req_layers != 0u)) {
             ctx.active_layer_count = req_layers < state->layer_schedule_count
                                          ? req_layers
                                          : state->layer_schedule_count;
@@ -433,24 +437,24 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             ctx.active_ptr_args_offset = e.ptr_args_byte_offset;
             ctx.active_bindings_offset = e.bindings_offset;
             ctx.active_rule_idx = e.rule_idx;
-        } else if (state->external_pc_range != nullptr) {
+        } else if (mcu_control_predicate(state->external_pc_range != nullptr)) {
             const uint32_t epc = state->external_pc_range[0];
             const uint32_t spc = state->external_pc_range[1];
-            if (epc < node_count) pc = epc;
-            if (spc > epc && spc <= node_count) stop_pc = spc;
+            if (mcu_control_predicate(epc < node_count)) pc = epc;
+            if (mcu_control_predicate(spc > epc && spc <= node_count)) stop_pc = spc;
         }
         ctx.active_stop_pc = stop_pc;
         supervisor = McuSupervisorState::running;
-        if (publish_host_telemetry) {
+        if (mcu_control_predicate(publish_host_telemetry)) {
             __scoped_atomic_store_n(&host_state->supervisor,
                                     static_cast<uint32_t>(supervisor),
                                     __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
         }
-        if (log_enabled) mcu_log_event(host_state, McuLogEvent::PlanBegin, 0u, 0u, 0u, state->plan_id,
+        if (mcu_control_predicate(log_enabled)) mcu_log_event(host_state, McuLogEvent::PlanBegin, 0u, 0u, 0u, state->plan_id,
                       state->node_count, 0u);
     }
 
-    if (supervisor == McuSupervisorState::fault && !faulted) {
+    if (mcu_control_predicate(supervisor == McuSupervisorState::fault && !faulted)) {
         return 0u;
     }
     uint32_t active_completion = 0xffffffffu;
@@ -467,7 +471,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
     uint32_t pending_doorbell = 0;
     uint64_t last_published_slot = 0;
     uint64_t cached_read = ctx.cached_read;
-    if (!ctx.write_base_valid && queue.read_index != nullptr) {
+    if (mcu_control_predicate(!ctx.write_base_valid && queue.read_index != nullptr)) {
         cached_read = mcu_read_index(queue);
     }
     bool issued_any = false;
@@ -483,10 +487,10 @@ __device__ __forceinline__ uint32_t mcu_run_once(
     uint64_t run_max_ahead = 0;
     uint64_t run_wrap = 0;
 
-    while (supervisor == McuSupervisorState::running) {
-        if (pc >= stop_pc) {
-            if (ctx.active_layer_count != 0u &&
-                ctx.active_layer_idx + 1u < ctx.active_layer_count) {
+    while (mcu_control_predicate(supervisor == McuSupervisorState::running)) {
+        if (mcu_control_predicate(pc >= stop_pc)) {
+            if (mcu_control_predicate(ctx.active_layer_count != 0u &&
+                ctx.active_layer_idx + 1u < ctx.active_layer_count)) {
                 ++ctx.active_layer_idx;
                 const McuLayerScheduleEntry e =
                     state->layer_schedule[ctx.active_layer_idx];
@@ -505,7 +509,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             }
             break;
         }
-        if (pc >= node_count) {
+        if (mcu_control_predicate(pc >= node_count)) {
             mcu_fault(host_state, McuFaultCode::invalid_node, pc, 0u, 0u);
             faulted = true;
             break;
@@ -516,23 +520,23 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                 : pc;
         const uint64_t src_off = static_cast<uint64_t>(ctx.active_ptr_args_offset);
         McuPlanNode node = plan[pc];
-        if ((node.flags & kMcuNodeEnd) != 0u) {
+        if (mcu_control_predicate((node.flags & kMcuNodeEnd) != 0u)) {
             break;
         }
-        if ((node.flags & kMcuNodeInWgpRouter) != 0u) {
-            if (runtime_bindings != nullptr && bind_pc < runtime_binding_count &&
-                runtime_bindings[bind_pc].enabled == 0u) {
+        if (mcu_control_predicate((node.flags & kMcuNodeInWgpRouter) != 0u)) {
+            if (mcu_control_predicate(runtime_bindings != nullptr && bind_pc < runtime_binding_count &&
+                runtime_bindings[bind_pc].enabled == 0u)) {
                 pc = node.next == kMcuNoNext ? pc + 1u : node.next;
                 continue;
             }
-            if (doorbell_mode == McuDoorbellMode::coalesce) {
+            if (mcu_control_predicate(doorbell_mode == McuDoorbellMode::coalesce)) {
                 mcu_flush_doorbell(host_state, log_enabled, queue, pc, last_published_slot,
                                    pending_doorbell, run_doorbell,
                                    debug_records, debug_record_count,
                                    ctx.dispatch_seq);
             }
             const McuKernargSourceDesc* src = mcu_kernarg_source(state, pc);
-            if (mb == nullptr || src == nullptr || src->source == 0ull) {
+            if (mcu_control_predicate(mb == nullptr || src == nullptr || src->source == 0ull)) {
                 mcu_fault(host_state, McuFaultCode::invalid_node, pc,
                           node.variant_id, 0u);
                 faulted = true;
@@ -551,20 +555,20 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             ctx.supervisor = static_cast<uint32_t>(McuSupervisorState::running);
             return kMcuWgpCmdMoeDecodePlan;
         }
-        if ((node.flags & kMcuNodeInWgpCombineHc4) != 0u) {
-            if (runtime_bindings != nullptr && bind_pc < runtime_binding_count &&
-                runtime_bindings[bind_pc].enabled == 0u) {
+        if (mcu_control_predicate((node.flags & kMcuNodeInWgpCombineHc4) != 0u)) {
+            if (mcu_control_predicate(runtime_bindings != nullptr && bind_pc < runtime_binding_count &&
+                runtime_bindings[bind_pc].enabled == 0u)) {
                 pc = node.next == kMcuNoNext ? pc + 1u : node.next;
                 continue;
             }
-            if (doorbell_mode == McuDoorbellMode::coalesce) {
+            if (mcu_control_predicate(doorbell_mode == McuDoorbellMode::coalesce)) {
                 mcu_flush_doorbell(host_state, log_enabled, queue, pc, last_published_slot,
                                    pending_doorbell, run_doorbell,
                                    debug_records, debug_record_count,
                                    ctx.dispatch_seq);
             }
             const McuKernargSourceDesc* src = mcu_kernarg_source(state, pc);
-            if (mb == nullptr || src == nullptr || src->source == 0ull) {
+            if (mcu_control_predicate(mb == nullptr || src == nullptr || src->source == 0ull)) {
                 mcu_fault(host_state, McuFaultCode::invalid_node, pc,
                           node.variant_id, 0u);
                 faulted = true;
@@ -582,20 +586,20 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             ctx.supervisor = static_cast<uint32_t>(McuSupervisorState::running);
             return kMcuWgpCmdMoeCombineHc4;
         }
-        if ((node.flags & kMcuNodeInWgpMtpAccept) != 0u) {
-            if (runtime_bindings != nullptr && bind_pc < runtime_binding_count &&
-                runtime_bindings[bind_pc].enabled == 0u) {
+        if (mcu_control_predicate((node.flags & kMcuNodeInWgpMtpAccept) != 0u)) {
+            if (mcu_control_predicate(runtime_bindings != nullptr && bind_pc < runtime_binding_count &&
+                runtime_bindings[bind_pc].enabled == 0u)) {
                 pc = node.next == kMcuNoNext ? pc + 1u : node.next;
                 continue;
             }
-            if (doorbell_mode == McuDoorbellMode::coalesce) {
+            if (mcu_control_predicate(doorbell_mode == McuDoorbellMode::coalesce)) {
                 mcu_flush_doorbell(host_state, log_enabled, queue, pc, last_published_slot,
                                    pending_doorbell, run_doorbell,
                                    debug_records, debug_record_count,
                                    ctx.dispatch_seq);
             }
             const McuKernargSourceDesc* src = mcu_kernarg_source(state, pc);
-            if (mb == nullptr || src == nullptr || src->source == 0ull) {
+            if (mcu_control_predicate(mb == nullptr || src == nullptr || src->source == 0ull)) {
                 mcu_fault(host_state, McuFaultCode::invalid_node, pc,
                           node.variant_id, 0u);
                 faulted = true;
@@ -612,20 +616,20 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             ctx.supervisor = static_cast<uint32_t>(McuSupervisorState::running);
             return kMcuWgpCmdMtpAccept;
         }
-        if ((node.flags & kMcuNodeInWgpMtpDraftStep) != 0u) {
-            if (runtime_bindings != nullptr && bind_pc < runtime_binding_count &&
-                runtime_bindings[bind_pc].enabled == 0u) {
+        if (mcu_control_predicate((node.flags & kMcuNodeInWgpMtpDraftStep) != 0u)) {
+            if (mcu_control_predicate(runtime_bindings != nullptr && bind_pc < runtime_binding_count &&
+                runtime_bindings[bind_pc].enabled == 0u)) {
                 pc = node.next == kMcuNoNext ? pc + 1u : node.next;
                 continue;
             }
-            if (doorbell_mode == McuDoorbellMode::coalesce) {
+            if (mcu_control_predicate(doorbell_mode == McuDoorbellMode::coalesce)) {
                 mcu_flush_doorbell(host_state, log_enabled, queue, pc, last_published_slot,
                                    pending_doorbell, run_doorbell,
                                    debug_records, debug_record_count,
                                    ctx.dispatch_seq);
             }
             const McuKernargSourceDesc* src = mcu_kernarg_source(state, pc);
-            if (mb == nullptr || src == nullptr || src->source == 0ull) {
+            if (mcu_control_predicate(mb == nullptr || src == nullptr || src->source == 0ull)) {
                 mcu_fault(host_state, McuFaultCode::invalid_node, pc,
                           node.variant_id, 0u);
                 faulted = true;
@@ -642,9 +646,9 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             ctx.supervisor = static_cast<uint32_t>(McuSupervisorState::running);
             return kMcuWgpCmdMtpDraftStep;
         }
-        if ((node.flags & kMcuNodeMtpLoopBranch) != 0u) {
+        if (mcu_control_predicate((node.flags & kMcuNodeMtpLoopBranch) != 0u)) {
             const McuKernargSourceDesc* src = mcu_kernarg_source(state, pc);
-            if (src == nullptr || src->source == 0ull) {
+            if (mcu_control_predicate(src == nullptr || src->source == 0ull)) {
                 mcu_fault(host_state, McuFaultCode::invalid_node, pc,
                           node.variant_id, 0u);
                 faulted = true;
@@ -656,7 +660,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             const uint32_t cont = flag_ptr != nullptr
                 ? __scoped_atomic_load_n(flag_ptr, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE)
                 : 0u;
-            if (cont != 0u) {
+            if (mcu_control_predicate(cont != 0u)) {
                 ctx.region_seq = 0u;
                 pc = static_cast<uint32_t>(node.variant_id);
             } else {
@@ -664,13 +668,13 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             }
             continue;
         }
-        if (runtime_bindings != nullptr && bind_pc < runtime_binding_count) {
+        if (mcu_control_predicate(runtime_bindings != nullptr && bind_pc < runtime_binding_count)) {
             const McuRuntimeNodeBinding binding = runtime_bindings[bind_pc];
-            if (binding.enabled == 0u) {
+            if (mcu_control_predicate(binding.enabled == 0u)) {
                 uint32_t skip = node.next == kMcuNoNext ? pc + 1u : node.next;
-                if (skip < node_count &&
+                if (mcu_control_predicate(skip < node_count &&
                     (plan[skip].flags & kMcuNodeWait) != 0u &&
-                    plan[skip].completion_slot == node.completion_slot) {
+                    plan[skip].completion_slot == node.completion_slot)) {
                     skip = plan[skip].next == kMcuNoNext ? skip + 1u
                                                          : plan[skip].next;
                 }
@@ -679,31 +683,31 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             }
             node.variant_id = binding.variant_id;
             node.invocation_index = binding.invocation_index;
-            if (binding.variant_override != 0xFFFFFFFFu) {
+            if (mcu_control_predicate(binding.variant_override != 0xFFFFFFFFu)) {
                 node.variant_id = static_cast<uint16_t>(binding.variant_override);
             }
         }
 
-        if ((node.flags & kMcuNodeDispatch) != 0u) {
-            if (node.variant_id >= variant_count) {
+        if (mcu_control_predicate((node.flags & kMcuNodeDispatch) != 0u)) {
+            if (mcu_control_predicate(node.variant_id >= variant_count)) {
                 mcu_fault(host_state, McuFaultCode::invalid_variant, pc,
                           node.variant_id, 0u);
                 faulted = true;
                 break;
             }
-            if (node.completion_slot >= completion_count) {
+            if (mcu_control_predicate(node.completion_slot >= completion_count)) {
                 mcu_fault(host_state, McuFaultCode::invalid_node, pc,
                           node.variant_id, 0u);
                 faulted = true;
                 break;
             }
-            if (kernarg_slot_count == 0u) {
+            if (mcu_control_predicate(kernarg_slot_count == 0u)) {
                 mcu_fault(host_state, McuFaultCode::kernarg_slot_unavailable, pc,
                           node.variant_id, 0u);
                 faulted = true;
                 break;
             }
-            if (node.variant_id >= retained_count) {
+            if (mcu_control_predicate(node.variant_id >= retained_count)) {
                 mcu_fault(host_state, McuFaultCode::invalid_variant, pc,
                           node.variant_id, 0u);
                 faulted = true;
@@ -716,8 +720,8 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                 break;
             }
 
-            if (issue_wait_running != 0u && run_issues == 1u &&
-                prev_completion != 0xffffffffu && completions != nullptr) {
+            if (mcu_control_predicate(issue_wait_running != 0u && run_issues == 1u &&
+                prev_completion != 0xffffffffu && completions != nullptr)) {
                 uint64_t start_spins = 0;
                 for (;;) {
                     const uint32_t observed =
@@ -733,7 +737,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                                          GpuMcuDeviceCompletionState::running) ||
                          observed == static_cast<uint32_t>(
                                          GpuMcuDeviceCompletionState::complete));
-                    if (started) break;
+                    if (mcu_control_predicate(started)) break;
                     if (__scoped_atomic_load_n(&host_state->stop_requested,
                                                __ATOMIC_ACQUIRE,
                                                __MEMORY_SCOPE_SYSTEM) != 0u) {
@@ -758,14 +762,14 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             uint32_t record_flags = 0u;
             bool node_barrier_zero = false;
             bool prepared = have_prepared && prepared_pc == pc;
-            if (prepared) {
+            if (mcu_control_predicate(prepared)) {
                 queue_slot = prepared_queue_slot;
                 generation = prepared_generation;
                 staged = prepared_staged;
                 node_barrier_zero = prepared_barrier_zero;
                 have_prepared = false;
             } else {
-                if (run_issues == 0u && publish_host_telemetry) {
+                if (mcu_control_predicate(run_issues == 0u && publish_host_telemetry)) {
                     mcu_publish_counter(&host_state->region_start_ts,
                                         wall_clock64());
                 }
@@ -773,8 +777,8 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                 uint32_t grid_override_x = 0u;
                 uint32_t grid_override_y = 0u;
                 uint32_t grid_override_z = 0u;
-                if (runtime_bindings != nullptr &&
-                    bind_pc < runtime_binding_count) {
+                if (mcu_control_predicate(runtime_bindings != nullptr &&
+                    bind_pc < runtime_binding_count)) {
                     const McuRuntimeNodeBinding binding = runtime_bindings[bind_pc];
                     grid_override_x = binding.workgroup_count_x;
                     grid_override_y = binding.workgroup_count_y;
@@ -796,11 +800,11 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                     faulted = true;
                     break;
                 }
-                if (log_enabled) mcu_log_event(host_state, McuLogEvent::DispatchPrepare, pc,
+                if (mcu_control_predicate(log_enabled)) mcu_log_event(host_state, McuLogEvent::DispatchPrepare, pc,
                               node.variant_id, node.completion_slot, generation,
                               kernarg_slot, 0u);
-                if (grid_override_x != 0u || grid_override_y != 0u ||
-                    grid_override_z != 0u) {
+                if (mcu_control_predicate(grid_override_x != 0u || grid_override_y != 0u ||
+                    grid_override_z != 0u)) {
                     if (!mcu_override_geometry(state, node.variant_id, pc,
                                                kernarg_slot, grid_override_x,
                                                grid_override_y,
@@ -814,22 +818,22 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                 node_barrier_zero = mcu_apply_chain_record(
                     state, &ctx, node.variant_id, node.flags, kernarg_slot,
                     grid_override_x, grid_override_y, grid_override_z);
-                if (timing != nullptr && timing_index != 0xffffffffu) {
+                if (mcu_control_predicate(timing != nullptr && timing_index != 0xffffffffu)) {
                     timing[timing_index].kernarg_build_end = wall_clock64();
                 }
-                if (!ctx.write_base_valid) {
+                if (mcu_control_predicate(!ctx.write_base_valid)) {
                     ctx.write_base = *queue.write_index;
                     __threadfence_system();
                     ctx.write_base_valid = true;
                 }
                 queue_slot = ctx.write_base + ctx.dispatch_seq;
 
-                if (debug_on) {
+                if (mcu_control_predicate(debug_on)) {
                     const uint64_t read_before = mcu_read_index(queue);
-                    if (read_before == queue_slot) {
+                    if (mcu_control_predicate(read_before == queue_slot)) {
                         record_flags |= kMcuRecordQueueEmpty;
                         ++run_queue_empty;
-                        if (run_issues != 0u) {
+                        if (mcu_control_predicate(run_issues != 0u)) {
                             __scoped_atomic_store_n(
                                 &host_state->mid_region_queue_empty_count,
                                 __scoped_atomic_load_n(
@@ -840,7 +844,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                                 __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
                         }
                     }
-                    if (read_before > ctx.write_base) {
+                    if (mcu_control_predicate(read_before > ctx.write_base)) {
                         record_flags |= kMcuRecordRefill;
                         ++run_refill;
                     }
@@ -853,18 +857,18 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                     }
                 }
 
-                if (pending_doorbell != 0u &&
-                    doorbell_mode == McuDoorbellMode::coalesce) {
+                if (mcu_control_predicate(pending_doorbell != 0u &&
+                    doorbell_mode == McuDoorbellMode::coalesce)) {
                     const uint64_t eff_limit =
                         queue_ahead_depth != 0u
                             ? static_cast<uint64_t>(queue_ahead_depth)
                             : static_cast<uint64_t>(
                                   queue.size > 1u ? queue.size - 1u : 1u);
-                    if ((queue_slot - cached_read) >= eff_limit) {
+                    if (mcu_control_predicate((queue_slot - cached_read) >= eff_limit)) {
                         cached_read = mcu_read_index(queue);
-                        if ((queue_slot - cached_read) >= eff_limit &&
+                        if (mcu_control_predicate((queue_slot - cached_read) >= eff_limit &&
                             (static_cast<uint64_t>(pending_doorbell) >= eff_limit ||
-                             cached_read >= (queue_slot - pending_doorbell))) {
+                             cached_read >= (queue_slot - pending_doorbell)))) {
                             mcu_flush_doorbell(host_state, log_enabled, queue, pc,
                                                last_published_slot,
                                                pending_doorbell, run_doorbell,
@@ -873,12 +877,22 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                         }
                     }
                 }
-                if (mcu_make_queue_space(queue, queue_slot, queue_ahead_depth,
-                                         cached_read, &host_state->stop_requested)) {
+                const auto space = mcu_make_queue_space(queue, queue_slot, queue_ahead_depth,
+                                                         cached_read, &host_state->stop_requested);
+                if (mcu_control_predicate(space == McuQueueSpace::stopped)) {
+                    supervisor = McuSupervisorState::stopping;
+                    break;
+                }
+                if (mcu_control_predicate(space == McuQueueSpace::timeout)) {
+                    mcu_fault(host_state, McuFaultCode::queue_stage_failure, pc, node.variant_id, generation);
+                    faulted = true;
+                    break;
+                }
+                if (mcu_control_predicate(space == McuQueueSpace::waited)) {
                     record_flags |= kMcuRecordBackpressure;
                     ++run_queue_full;
                 }
-                if (ctx.dispatch_seq != 0u && (queue_slot % queue.size) == 0u) {
+                if (mcu_control_predicate(ctx.dispatch_seq != 0u && (queue_slot % queue.size) == 0u)) {
                     record_flags |= kMcuRecordWrap;
                     ++run_wrap;
                 }
@@ -891,22 +905,22 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                     kernarg_base +
                         static_cast<uint64_t>(kernarg_slot) * kernarg_stride,
                     grid_override_x, grid_override_y, grid_override_z);
-                if (log_enabled) mcu_log_event(
+                if (mcu_control_predicate(log_enabled)) mcu_log_event(
                     host_state, McuLogEvent::DispatchPublish, pc, node.variant_id,
                     node.completion_slot, generation, queue_slot,
                     kernarg_base +
                         static_cast<uint64_t>(kernarg_slot) * kernarg_stride);
-                if (debug_on) {
+                if (mcu_control_predicate(debug_on)) {
                     const uint64_t read_after = mcu_read_index(queue);
                     const uint64_t occupancy =
                         queue_slot + 1u > read_after
                             ? queue_slot + 1u - read_after
                             : 0u;
-                    if (occupancy > run_max_ahead) run_max_ahead = occupancy;
+                    if (mcu_control_predicate(occupancy > run_max_ahead)) run_max_ahead = occupancy;
                 }
             }
-            if (!prepared && timing != nullptr &&
-                timing_index != 0xffffffffu) {
+            if (mcu_control_predicate(!prepared && timing != nullptr &&
+                timing_index != 0xffffffffu)) {
                 timing[timing_index].node_fetch_start = stage_start;
                 timing[timing_index].packet_stage_end = wall_clock64();
             }
@@ -918,8 +932,8 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                     break;
                 case McuDoorbellMode::coalesce:
                     ++pending_doorbell;
-                    if (!issued_any || ring_immediate ||
-                        pending_doorbell >= doorbell_batch) {
+                    if (mcu_control_predicate(!issued_any || ring_immediate ||
+                        pending_doorbell >= doorbell_batch)) {
                         ring = true;
                         pending_doorbell = 0u;
                         ring_immediate = false;
@@ -935,27 +949,27 @@ __device__ __forceinline__ uint32_t mcu_run_once(
 
             const bool commit_barrier =
                 (barrier != 0u) && !node_barrier_zero;
-            if (node_barrier_zero) {
+            if (mcu_control_predicate(node_barrier_zero)) {
                 record_flags |= kMcuRecordChained;
             }
-            if ((node.flags & kMcuNodeDynamicMoE) != 0u) {
+            if (mcu_control_predicate((node.flags & kMcuNodeDynamicMoE) != 0u)) {
                 record_flags |= kMcuRecordDynamicMoE;
             }
-            if ((node.flags & kMcuNodeSyncChain) != 0u) {
+            if (mcu_control_predicate((node.flags & kMcuNodeSyncChain) != 0u)) {
                 record_flags |= kMcuRecordSyncChain;
             }
             const uint64_t commit_start = wall_clock64();
             (void)gpu_mcu_aql_commit_packet(queue, staged, queue_slot + 1u,
                                             true, commit_barrier, ring);
             const uint64_t publish_ts = wall_clock64();
-            if (timing != nullptr && timing_index != 0xffffffffu) {
+            if (mcu_control_predicate(timing != nullptr && timing_index != 0xffffffffu)) {
                 timing[timing_index].commit_start = commit_start;
                 timing[timing_index].dw0_publish = publish_ts;
                 timing[timing_index].doorbell = ring ? publish_ts : 0u;
             }
-            if (ring) {
+            if (mcu_control_predicate(ring)) {
                 ++run_doorbell;
-                if (log_enabled) mcu_log_event(host_state, McuLogEvent::DispatchDoorbell, pc,
+                if (mcu_control_predicate(log_enabled)) mcu_log_event(host_state, McuLogEvent::DispatchDoorbell, pc,
                               node.variant_id, node.completion_slot, generation,
                               queue_slot, 0u);
             }
@@ -963,7 +977,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             issued_any = true;
             ++run_issues;
 
-            if (debug_on) {
+            if (mcu_control_predicate(debug_on)) {
                 McuDispatchRecord rec{};
                 rec.dispatch_seq = ctx.dispatch_seq;
                 rec.publish_ts = publish_ts;
@@ -985,8 +999,8 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             ++ctx.dispatches_committed;
             ++ctx.dispatch_seq;
 
-            if ((node.flags & kMcuNodeSyncChain) != 0u) {
-                if (doorbell_mode == McuDoorbellMode::coalesce) {
+            if (mcu_control_predicate((node.flags & kMcuNodeSyncChain) != 0u)) {
+                if (mcu_control_predicate(doorbell_mode == McuDoorbellMode::coalesce)) {
                     mcu_flush_doorbell(host_state, log_enabled, queue, pc, last_published_slot,
                                        pending_doorbell, run_doorbell,
                                        debug_records, debug_record_count,
@@ -999,8 +1013,8 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                 const uint32_t resolve_rc = mcu_resolve_moe_dynamic_rule(
                     host_state, state, &ctx, pc, node.flags, eff_rule,
                     node.completion_slot, generation);
-                if (resolve_rc != 0u) {
-                    if (resolve_rc == 2u) {
+                if (mcu_control_predicate(resolve_rc != 0u)) {
+                    if (mcu_control_predicate(resolve_rc == 2u)) {
                         supervisor = McuSupervisorState::stopping;
                     } else {
                         faulted = true;
@@ -1014,27 +1028,27 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                 node.next == kMcuNoNext ? pc + 1u : node.next;
             uint32_t prefetch_pc = kMcuNoNext;
             bool crossed_wait = false;
-            if (prepared_enabled != 0u && (node.flags & kMcuNodeSyncChain) == 0u) {
+            if (mcu_control_predicate(prepared_enabled != 0u && (node.flags & kMcuNodeSyncChain) == 0u)) {
                 for (uint32_t cursor = next_pc, guard = 0u;
                      cursor < stop_pc && guard < node_count; ++guard) {
                     const McuPlanNode cand = plan[cursor];
-                    if ((cand.flags & kMcuNodeEnd) != 0u) break;
-                    if ((cand.flags & (kMcuNodeDynamicMoE | kMcuNodeInWgpRouter | kMcuNodeInWgpCombineHc4 | kMcuNodeInWgpMtpAccept | kMcuNodeInWgpMtpDraftStep | kMcuNodeMtpLoopBranch | kMcuNodeWaitChain)) != 0u) break;
-                    if ((cand.flags & kMcuNodeWait) != 0u) {
+                    if (mcu_control_predicate((cand.flags & kMcuNodeEnd) != 0u)) break;
+                    if (mcu_control_predicate((cand.flags & (kMcuNodeDynamicMoE | kMcuNodeInWgpRouter | kMcuNodeInWgpCombineHc4 | kMcuNodeInWgpMtpAccept | kMcuNodeInWgpMtpDraftStep | kMcuNodeMtpLoopBranch | kMcuNodeWaitChain)) != 0u)) break;
+                    if (mcu_control_predicate((cand.flags & kMcuNodeWait) != 0u)) {
                         crossed_wait = true;
                         cursor = cand.next == kMcuNoNext ? cursor + 1u
                                                          : cand.next;
                         continue;
                     }
-                    if ((cand.flags & kMcuNodeDispatch) != 0u) {
+                    if (mcu_control_predicate((cand.flags & kMcuNodeDispatch) != 0u)) {
                         const uint32_t cand_bind =
                             ctx.active_layer_count != 0u
                                 ? (ctx.active_bindings_offset +
                                    (cursor - ctx.active_entry_pc))
                                 : cursor;
-                        if (runtime_bindings != nullptr &&
+                        if (mcu_control_predicate(runtime_bindings != nullptr &&
                             cand_bind < runtime_binding_count &&
-                            runtime_bindings[cand_bind].enabled == 0u) {
+                            runtime_bindings[cand_bind].enabled == 0u)) {
                             cursor = cand.next == kMcuNoNext ? cursor + 1u
                                                              : cand.next;
                             continue;
@@ -1045,7 +1059,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                     cursor = cand.next == kMcuNoNext ? cursor + 1u : cand.next;
                 }
             }
-            if (prefetch_pc != kMcuNoNext) {
+            if (mcu_control_predicate(prefetch_pc != kMcuNoNext)) {
                 const uint32_t next_pc_dispatch = prefetch_pc;
                 const uint32_t next_bind_pc =
                     ctx.active_layer_count != 0u
@@ -1053,13 +1067,13 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                            (next_pc_dispatch - ctx.active_entry_pc))
                         : next_pc_dispatch;
                 McuPlanNode next_node = plan[next_pc_dispatch];
-                if (runtime_bindings != nullptr &&
-                    next_bind_pc < runtime_binding_count) {
+                if (mcu_control_predicate(runtime_bindings != nullptr &&
+                    next_bind_pc < runtime_binding_count)) {
                     const McuRuntimeNodeBinding binding =
                         runtime_bindings[next_bind_pc];
                     next_node.variant_id = binding.variant_id;
                     next_node.invocation_index = binding.invocation_index;
-                    if (binding.variant_override != 0xFFFFFFFFu) {
+                    if (mcu_control_predicate(binding.variant_override != 0xFFFFFFFFu)) {
                         next_node.variant_id =
                             static_cast<uint16_t>(binding.variant_override);
                     }
@@ -1074,8 +1088,8 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                     uint32_t next_grid_x = 0u;
                     uint32_t next_grid_y = 0u;
                     uint32_t next_grid_z = 0u;
-                    if (runtime_bindings != nullptr &&
-                        next_bind_pc < runtime_binding_count) {
+                    if (mcu_control_predicate(runtime_bindings != nullptr &&
+                        next_bind_pc < runtime_binding_count)) {
                         const McuRuntimeNodeBinding binding =
                             runtime_bindings[next_bind_pc];
                         next_grid_x = binding.workgroup_count_x;
@@ -1103,12 +1117,12 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                         faulted = true;
                         break;
                     }
-                    if (log_enabled) mcu_log_event(host_state, McuLogEvent::DispatchPrepare,
+                    if (mcu_control_predicate(log_enabled)) mcu_log_event(host_state, McuLogEvent::DispatchPrepare,
                                   next_pc_dispatch, next_node.variant_id,
                                   next_node.completion_slot, next_generation,
                                   next_kernarg_slot, 0u);
-                    if (next_grid_x != 0u || next_grid_y != 0u ||
-                        next_grid_z != 0u) {
+                    if (mcu_control_predicate(next_grid_x != 0u || next_grid_y != 0u ||
+                        next_grid_z != 0u)) {
                         if (!mcu_override_geometry(state, next_node.variant_id,
                                                    next_pc_dispatch,
                                                    next_kernarg_slot,
@@ -1122,7 +1136,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                             break;
                         }
                     }
-                    if (crossed_wait) {
+                    if (mcu_control_predicate(crossed_wait)) {
                         ctx.chain_prev_was_chained = 0u;
                     }
                     prepared_barrier_zero = mcu_apply_chain_record(
@@ -1131,18 +1145,18 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                         next_grid_z);
                     const uint64_t prefetch_kernarg_end = wall_clock64();
                     const uint64_t next_slot = ctx.write_base + ctx.dispatch_seq;
-                    if (pending_doorbell != 0u &&
-                        doorbell_mode == McuDoorbellMode::coalesce) {
+                    if (mcu_control_predicate(pending_doorbell != 0u &&
+                        doorbell_mode == McuDoorbellMode::coalesce)) {
                         const uint64_t eff_limit =
                             queue_ahead_depth != 0u
                                 ? static_cast<uint64_t>(queue_ahead_depth)
                                 : static_cast<uint64_t>(
                                       queue.size > 1u ? queue.size - 1u : 1u);
-                        if ((next_slot - cached_read) >= eff_limit) {
+                        if (mcu_control_predicate((next_slot - cached_read) >= eff_limit)) {
                             cached_read = mcu_read_index(queue);
-                            if ((next_slot - cached_read) >= eff_limit &&
+                            if (mcu_control_predicate((next_slot - cached_read) >= eff_limit &&
                                 (static_cast<uint64_t>(pending_doorbell) >= eff_limit ||
-                                 cached_read >= (next_slot - pending_doorbell))) {
+                                 cached_read >= (next_slot - pending_doorbell)))) {
                                 mcu_flush_doorbell(host_state, log_enabled, queue, next_pc_dispatch,
                                                    last_published_slot,
                                                    pending_doorbell, run_doorbell,
@@ -1152,9 +1166,18 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                             }
                         }
                     }
-                    (void)mcu_make_queue_space(queue, next_slot,
-                                               queue_ahead_depth, cached_read,
-                                               &host_state->stop_requested);
+                    const auto space = mcu_make_queue_space(queue, next_slot, queue_ahead_depth,
+                                                             cached_read, &host_state->stop_requested);
+                    if (mcu_control_predicate(space == McuQueueSpace::stopped)) {
+                        supervisor = McuSupervisorState::stopping;
+                        break;
+                    }
+                    if (mcu_control_predicate(space == McuQueueSpace::timeout)) {
+                        mcu_fault(host_state, McuFaultCode::queue_stage_failure, next_pc_dispatch,
+                                  next_node.variant_id, next_generation);
+                        faulted = true;
+                        break;
+                    }
                     const GpuMcuRetainedPacket& next_templ =
                         template_source != 0u ? lds[next_node.variant_id]
                                               : vram[next_node.variant_id];
@@ -1172,15 +1195,15 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                         timing != nullptr && timing_count != 0u
                             ? static_cast<uint32_t>(ctx.dispatch_seq % timing_count)
                             : 0xffffffffu;
-                    if (timing != nullptr &&
-                        prepared_timing != 0xffffffffu) {
+                    if (mcu_control_predicate(timing != nullptr &&
+                        prepared_timing != 0xffffffffu)) {
                         timing[prepared_timing].node_fetch_start = prep_start;
                         timing[prepared_timing].kernarg_build_end =
                             prefetch_kernarg_end;
                         timing[prepared_timing].packet_stage_end =
                             wall_clock64();
                     }
-                    if (log_enabled) mcu_log_event(
+                    if (mcu_control_predicate(log_enabled)) mcu_log_event(
                         host_state, McuLogEvent::DispatchPublish, next_pc_dispatch,
                         next_node.variant_id, next_node.completion_slot,
                         next_generation, next_slot,
@@ -1194,8 +1217,8 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             continue;
         }
 
-        if ((node.flags & kMcuNodeWaitChain) != 0u) {
-            if (doorbell_mode == McuDoorbellMode::coalesce) {
+        if (mcu_control_predicate((node.flags & kMcuNodeWaitChain) != 0u)) {
+            if (mcu_control_predicate(doorbell_mode == McuDoorbellMode::coalesce)) {
                 mcu_flush_doorbell(host_state, log_enabled, queue, pc, last_published_slot,
                                    pending_doorbell, run_doorbell,
                                    debug_records, debug_record_count,
@@ -1203,8 +1226,8 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             }
             const uint32_t wait_rc =
                 mcu_wait_chain_counter(host_state, state, &ctx, pc, node.flags);
-            if (wait_rc != 0u) {
-                if (wait_rc == 2u) {
+            if (mcu_control_predicate(wait_rc != 0u)) {
+                if (mcu_control_predicate(wait_rc == 2u)) {
                     supervisor = McuSupervisorState::stopping;
                 } else {
                     faulted = true;
@@ -1216,18 +1239,18 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             continue;
         }
 
-        if ((node.flags & kMcuNodeWait) != 0u) {
+        if (mcu_control_predicate((node.flags & kMcuNodeWait) != 0u)) {
             const uint64_t observed_generation =
                 have_active && active_completion < completion_count
                     ? static_cast<uint64_t>(__scoped_atomic_load_n(
                           &completions[active_completion].generation,
                           __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE))
                     : 0ull;
-            if (log_enabled) mcu_log_event(host_state, McuLogEvent::WaitBegin, pc, node.variant_id,
+            if (mcu_control_predicate(log_enabled)) mcu_log_event(host_state, McuLogEvent::WaitBegin, pc, node.variant_id,
                           node.completion_slot, active_generation,
                           have_active ? 1ull : 0ull, observed_generation);
-            if (!have_active || node.completion_slot != active_completion) {
-                if (log_enabled) mcu_log_event(host_state, McuLogEvent::CompletionSlotMismatch, pc,
+            if (mcu_control_predicate(!have_active || node.completion_slot != active_completion)) {
+                if (mcu_control_predicate(log_enabled)) mcu_log_event(host_state, McuLogEvent::CompletionSlotMismatch, pc,
                               node.variant_id, node.completion_slot,
                               active_generation, have_active ? 1ull : 0ull,
                               active_completion);
@@ -1237,7 +1260,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                 faulted = true;
                 break;
             }
-            if (doorbell_mode == McuDoorbellMode::coalesce) {
+            if (mcu_control_predicate(doorbell_mode == McuDoorbellMode::coalesce)) {
                 mcu_flush_doorbell(host_state, log_enabled, queue, pc, last_published_slot,
                                    pending_doorbell, run_doorbell,
                                    debug_records, debug_record_count,
@@ -1255,7 +1278,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                     }
                 }
                 if (++spins >= kMcuCompletionSpinLimit) {
-                    if (log_enabled) mcu_log_event(host_state, McuLogEvent::WaitSpinTimeout, pc,
+                    if (mcu_control_predicate(log_enabled)) mcu_log_event(host_state, McuLogEvent::WaitSpinTimeout, pc,
                                   node.variant_id, active_completion,
                                   active_generation, spins,
                                   static_cast<uint64_t>(active_completion));
@@ -1267,19 +1290,19 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                 }
                 __builtin_amdgcn_s_sleep(4);
             }
-            if (faulted || supervisor == McuSupervisorState::stopping) {
+            if (mcu_control_predicate(faulted || supervisor == McuSupervisorState::stopping)) {
                 break;
             }
-            if (log_enabled) mcu_log_event(host_state, McuLogEvent::WaitComplete, pc,
+            if (mcu_control_predicate(log_enabled)) mcu_log_event(host_state, McuLogEvent::WaitComplete, pc,
                           node.variant_id, active_completion, active_generation,
                           spins, ctx.completions_observed);
-            if (timing != nullptr && active_timing != 0xffffffffu) {
+            if (mcu_control_predicate(timing != nullptr && active_timing != 0xffffffffu)) {
                 timing[active_timing].dependency_ready = wall_clock64();
             }
             ++ctx.completions_observed;
             have_active = false;
             active_completion = 0xffffffffu;
-            if (!have_prepared) {
+            if (mcu_control_predicate(!have_prepared)) {
                 ctx.chain_prev_was_chained = 0u;
             }
             pc = node.next == kMcuNoNext ? pc + 1u : node.next;
@@ -1293,14 +1316,14 @@ __device__ __forceinline__ uint32_t mcu_run_once(
 
     ctx.cached_read = cached_read;
 
-    if (doorbell_mode == McuDoorbellMode::coalesce) {
+    if (mcu_control_predicate(doorbell_mode == McuDoorbellMode::coalesce)) {
         mcu_flush_doorbell(host_state, log_enabled, queue, pc, last_published_slot,
                            pending_doorbell, run_doorbell,
                            debug_records, debug_record_count,
                            ctx.dispatch_seq);
     }
 
-    if (faulted) {
+    if (mcu_control_predicate(faulted)) {
         mcu_publish_done(state, ctx.run_consumed,
                          __scoped_atomic_load_n(&host_state->fault_code,
                                                 __ATOMIC_ACQUIRE,
@@ -1308,18 +1331,18 @@ __device__ __forceinline__ uint32_t mcu_run_once(
         supervisor = McuSupervisorState::fault;
         ctx.supervisor = static_cast<uint32_t>(supervisor);
         return 1u;
-    } else if (supervisor == McuSupervisorState::stopping) {
+    } else if (mcu_control_predicate(supervisor == McuSupervisorState::stopping)) {
         ctx.supervisor = static_cast<uint32_t>(supervisor);
         return 1u;
     } else {
-        if (publish_host_telemetry) {
+        if (mcu_control_predicate(publish_host_telemetry)) {
             mcu_publish_counter(&host_state->region_end_ts, wall_clock64());
         }
         mcu_publish_done(state, ctx.run_consumed, 0u);
         ++ctx.plans_started;
-        if (log_enabled) mcu_log_event(host_state, McuLogEvent::PlanEnd, 0u, 0u, 0u, 0u,
+        if (mcu_control_predicate(log_enabled)) mcu_log_event(host_state, McuLogEvent::PlanEnd, 0u, 0u, 0u, 0u,
                       ctx.dispatches_committed, ctx.completions_observed);
-        if (publish_host_telemetry) {
+        if (mcu_control_predicate(publish_host_telemetry)) {
             mcu_publish_counter(&host_state->dispatches_committed,
                                 ctx.dispatches_committed);
             mcu_publish_counter(&host_state->completions_observed,
@@ -1327,13 +1350,13 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             mcu_publish_counter(&host_state->sync_wait_ticks,
                                 ctx.sync_wait_ticks_total);
         }
-        if (debug_records != nullptr && debug_record_count != 0u) {
+        if (mcu_control_predicate(debug_records != nullptr && debug_record_count != 0u)) {
             ctx.append_ahead_total += run_append_ahead;
             ctx.queue_empty_total += run_queue_empty;
             ctx.queue_full_total += run_queue_full;
             ctx.refill_total += run_refill;
             ctx.doorbell_total += run_doorbell;
-            if (run_max_ahead > ctx.max_ahead_total) {
+            if (mcu_control_predicate(run_max_ahead > ctx.max_ahead_total)) {
                 ctx.max_ahead_total = run_max_ahead;
             }
             ctx.wrap_total += run_wrap;
@@ -1348,12 +1371,12 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             mcu_publish_counter(&host_state->max_ahead, ctx.max_ahead_total);
             mcu_publish_counter(&host_state->wrap_count, ctx.wrap_total);
         }
-        if (publish_host_telemetry) {
+        if (mcu_control_predicate(publish_host_telemetry)) {
             mcu_publish_counter(&host_state->plans_started, ctx.plans_started);
         }
         supervisor = McuSupervisorState::idle;
         ctx.supervisor = static_cast<uint32_t>(supervisor);
-        if (publish_host_telemetry) {
+        if (mcu_control_predicate(publish_host_telemetry)) {
             __scoped_atomic_store_n(&host_state->supervisor,
                                     static_cast<uint32_t>(supervisor),
                                     __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);

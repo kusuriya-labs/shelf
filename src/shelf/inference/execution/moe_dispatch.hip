@@ -2450,7 +2450,7 @@ struct SharedOverlapPlan {
 }
 
 Status shutdown_moe_aux_streams(MoeAuxStream& aux) {
-    Status mcu_st = shutdown_mcu_moe_runtime();
+    Status mcu_st = shutdown_mcu_moe_runtime(aux.mcu_runtime);
     if (aux.stream == nullptr) return mcu_st;
     auto scope = ::shelf::gpu::ScopedDevice::create(aux.device);
     if (!scope.ok()) return scope.status();

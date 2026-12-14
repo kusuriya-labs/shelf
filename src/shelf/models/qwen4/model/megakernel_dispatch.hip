@@ -2,6 +2,7 @@
 #include "mcu_mtp_verify.h"
 
 #include <shelf/inference/execution/decode_perf_stats.h>
+#include <shelf/inference/execution/mcu_moe_dispatch.h>
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 #include <shelf/kernels/optimized/qsa.h>
 #include <shelf/weights/matrix_weight.h>
@@ -1707,6 +1708,10 @@ uint32_t qwen4_35b_verify_batch_row_budget(uint32_t kv_dtype) noexcept {
 }
 
 bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
+    if (ctx.actual_rows > 1u && ctx.tp_size <= 1u && ctx.mcu_mtp_tail == nullptr &&
+        (mcu_moe_dynamic_enabled() || mcu_mtp_verify_enabled())) {
+        return false;
+    }
     const bool is_rotg4 =
         ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::ROTG4);
     const bool is_mcu_fp8 =
@@ -2069,12 +2074,9 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         args.qsa_history_rows = ctx.spec.qsa_spec_history.rows;
     }
 
-    if (is_verify && group == nullptr && out_tail_begin == nullptr &&
-        ctx.mcu_mtp_tail != nullptr) {
-        auto mcu_res = try_launch_qwen4_35b_mcu_mtp_verify(
-            program, p.tail_begin, args, ctx, stream);
-        if (!mcu_res.ok()) return mcu_res.status();
-        if (mcu_res.value()) return true;
+    if (ctx.mcu_mtp_tail != nullptr) {
+        if (!is_verify || group != nullptr || out_tail_begin != nullptr) return false;
+        return try_launch_qwen4_35b_mcu_mtp_verify(program, p.tail_begin, args, ctx, stream);
     }
     if (args.kv_dtype == KVCacheDType::FP8_E4M3) return false;
 

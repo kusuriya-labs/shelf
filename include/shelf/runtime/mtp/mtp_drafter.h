@@ -88,6 +88,8 @@ struct MtpIterationOutput {
 };
 
 struct MtpTiming {
+    uint32_t mcu_auto_rounds = 0;
+    uint32_t mcu_verify_rounds = 0;
     uint32_t rounds = 0;
     uint32_t full_accepts = 0;
     uint32_t partial_accepts = 0;

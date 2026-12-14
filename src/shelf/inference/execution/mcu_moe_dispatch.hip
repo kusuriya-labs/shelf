@@ -304,7 +304,7 @@ __device__ __forceinline__ void bridge_ring_and_wait(
 
     uint64_t spins = 0u;
     while (__scoped_atomic_load_n(signals + 1, __ATOMIC_ACQUIRE,
-                                  __MEMORY_SCOPE_DEVICE) < epoch) {
+                                  __MEMORY_SCOPE_DEVICE) != epoch) {
         __builtin_amdgcn_s_sleep(1);
         if (++spins >= kMcuMoeBridgeSpinLimit) {
             if (error_word != nullptr) {
@@ -865,21 +865,23 @@ struct McuMoeDeviceRuntime {
                                      __FILE__, __LINE__);
         }
 
-        (void)hipMemsetAsync(vram_kernarg, 0, kSlotStride * kKernargSlots, copy_stream);
-        (void)hipMemsetAsync(output_dummy, 0, 16u * sizeof(uint32_t), copy_stream);
-        (void)hipMemsetAsync(timestamps_dummy, 0, 32u * sizeof(uint64_t), copy_stream);
-        (void)hipMemsetAsync(chain_counter, 0, 2u * sizeof(uint64_t), copy_stream);
-        (void)hipMemsetAsync(completions, 0, 4u * sizeof(mcu::GpuMcuDeviceCompletion), copy_stream);
-        (void)hipMemsetAsync(device_run_ctx, 0, sizeof(mcu::GpuMcuFsmRunContext), copy_stream);
-        (void)hipMemsetAsync(hc_work_dev, 0, sizeof(krn::HyperReadWorkState), copy_stream);
-        (void)hipMemsetAsync(signals_dev, 0, 8u * sizeof(uint32_t), copy_stream);
-        (void)hipMemsetAsync(epoch_counter_dev, 0, sizeof(uint32_t), copy_stream);
-        (void)hipMemsetAsync(last_chain_dev, 0, sizeof(uint64_t), copy_stream);
-        (void)hipMemsetAsync(ptr_args, 0, kMcuTotalPtrArgs * sizeof(mcu::McuPtrArg), copy_stream);
-        (void)hipMemsetAsync(layer_schedule, 0,
-                             kMcuMaxChainLayers * sizeof(mcu::McuLayerScheduleEntry), copy_stream);
-        (void)hipMemsetAsync(qsa_dense_counts, 0, 4u * sizeof(uint32_t), copy_stream);
-
+        if (hipMemsetAsync(vram_kernarg, 0, kSlotStride * kKernargSlots, copy_stream) != hipSuccess ||
+            hipMemsetAsync(output_dummy, 0, 16u * sizeof(uint32_t), copy_stream) != hipSuccess ||
+            hipMemsetAsync(timestamps_dummy, 0, 32u * sizeof(uint64_t), copy_stream) != hipSuccess ||
+            hipMemsetAsync(chain_counter, 0, 2u * sizeof(uint64_t), copy_stream) != hipSuccess ||
+            hipMemsetAsync(completions, 0, 4u * sizeof(mcu::GpuMcuDeviceCompletion), copy_stream) != hipSuccess ||
+            hipMemsetAsync(device_run_ctx, 0, sizeof(mcu::GpuMcuFsmRunContext), copy_stream) != hipSuccess ||
+            hipMemsetAsync(hc_work_dev, 0, sizeof(krn::HyperReadWorkState), copy_stream) != hipSuccess ||
+            hipMemsetAsync(signals_dev, 0, 8u * sizeof(uint32_t), copy_stream) != hipSuccess ||
+            hipMemsetAsync(epoch_counter_dev, 0, sizeof(uint32_t), copy_stream) != hipSuccess ||
+            hipMemsetAsync(last_chain_dev, 0, sizeof(uint64_t), copy_stream) != hipSuccess ||
+            hipMemsetAsync(ptr_args, 0, kMcuTotalPtrArgs * sizeof(mcu::McuPtrArg), copy_stream) != hipSuccess ||
+            hipMemsetAsync(layer_schedule, 0,
+                             kMcuMaxChainLayers * sizeof(mcu::McuLayerScheduleEntry), copy_stream) != hipSuccess ||
+            hipMemsetAsync(qsa_dense_counts, 0, 4u * sizeof(uint32_t), copy_stream) != hipSuccess) {
+            (void)shutdown();
+            return Status::hip_error("hipMemsetAsync(MCU)", "initialization failed", __FILE__, __LINE__);
+        }
         std::array<uint32_t, 20u> h_shared_plan{};
         h_shared_plan[0] = 0u;
         h_shared_plan[1] = 1u;
@@ -1259,6 +1261,7 @@ struct McuMoeDeviceRuntime {
         auto note = [&](Status s) { if (!s.ok() && first.ok()) first = s; };
         if (fsm.valid()) {
             note(fsm.shutdown());
+            if (fsm.valid()) return first;
         }
         if (copy_stream != nullptr) {
             if (hipStreamDestroy(copy_stream) != hipSuccess) {
@@ -1267,9 +1270,11 @@ struct McuMoeDeviceRuntime {
             }
             copy_stream = nullptr;
         }
-        auto free_dev = [](auto*& p) {
+        auto free_dev = [&](auto*& p) {
             if (p != nullptr) {
-                (void)hipFree(p);
+                if (hipFree(p) != hipSuccess) {
+                    note(Status::hip_error("hipFree(MCU)", "free failed", __FILE__, __LINE__));
+                }
                 p = nullptr;
             }
         };
@@ -1359,7 +1364,7 @@ struct McuMoeDeviceRuntime {
 };
 
 std::mutex g_mcu_moe_mutex;
-std::array<std::unique_ptr<McuMoeDeviceRuntime>, 8> g_mcu_moe_runtimes;
+
 
 bool exl3_4bpw_grouped_weight_ok(const WeightSlot& w) noexcept {
     return w.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
@@ -1455,17 +1460,21 @@ uint32_t choose_routed_splits(
     return 1u;
 }
 
-Result<McuMoeDeviceRuntime*> acquire_runtime(int device, bool capturing) {
+Result<McuMoeDeviceRuntime*> acquire_runtime(int device, bool capturing, MoeAuxStream& owner) {
     CaptureRelaxedGuard capture_guard(capturing);
-    std::lock_guard<std::mutex> lock(g_mcu_moe_mutex);
-    auto& slot_ptr = g_mcu_moe_runtimes[static_cast<size_t>(device)];
-    if (!slot_ptr) {
-        slot_ptr = std::make_unique<McuMoeDeviceRuntime>();
+    auto* rt = static_cast<McuMoeDeviceRuntime*>(owner.mcu_runtime);
+    if (rt == nullptr) {
+        auto instance = std::make_unique<McuMoeDeviceRuntime>();
+        const Status st = instance->init(device);
+        if (!st.ok()) {
+            if (instance->fsm.valid()) owner.mcu_runtime = instance.release();
+            return st;
+        }
+        rt = instance.release();
+        owner.mcu_runtime = rt;
     }
-    McuMoeDeviceRuntime* rt = slot_ptr.get();
-    if (!rt->initialized) {
-        const Status st = rt->init(device);
-        if (!st.ok()) return st;
+    if (!rt->initialized || rt->device != device) {
+        return Status::invalid_state("invalid MCU MoE runtime", __FILE__, __LINE__);
     }
     return rt;
 }
@@ -2826,22 +2835,20 @@ bool match_one_gdn_moe_layer_r1(
 bool mcu_moe_dynamic_enabled() noexcept {
     static const bool enabled = [] {
         const char* env = std::getenv("SHELF_MCU_MOE_DYNAMIC");
-        return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+        return env != nullptr && std::strcmp(env, "1") == 0;
     }();
     return enabled;
 }
 
-Status shutdown_mcu_moe_runtime() noexcept {
-    std::lock_guard<std::mutex> lock(g_mcu_moe_mutex);
-    Status first = Status::make_ok();
-    for (auto& rt : g_mcu_moe_runtimes) {
-        if (rt) {
-            Status s = rt->shutdown();
-            if (!s.ok() && first.ok()) first = s;
-            rt.reset();
-        }
+Status shutdown_mcu_moe_runtime(void*& runtime) noexcept {
+    auto* rt = static_cast<McuMoeDeviceRuntime*>(runtime);
+    if (rt == nullptr) return Status::make_ok();
+    Status st = rt->shutdown();
+    if (!rt->fsm.valid()) {
+        delete rt;
+        runtime = nullptr;
     }
-    return first;
+    return st;
 }
 
 Result<OptimizedLaunchResult> try_launch_gdn_moe_chain_mcu(
@@ -2870,11 +2877,11 @@ Result<OptimizedLaunchResult> try_launch_gdn_moe_chain_mcu(
 
     int device = 0;
     if (hipGetDevice(&device) != hipSuccess || device < 0 ||
-        static_cast<size_t>(device) >= g_mcu_moe_runtimes.size()) {
+        ctx.moe_aux == nullptr) {
         return kNone;
     }
 
-    auto rt_res = acquire_runtime(device, ctx.capturing_graph);
+    auto rt_res = acquire_runtime(device, ctx.capturing_graph, *ctx.moe_aux);
     if (!rt_res.ok()) return rt_res.status();
     McuMoeDeviceRuntime* rt = rt_res.value();
 
@@ -3253,11 +3260,11 @@ Result<OptimizedLaunchResult> try_launch_moe_subblock_mcu(
 
     int device = 0;
     if (hipGetDevice(&device) != hipSuccess || device < 0 ||
-        static_cast<size_t>(device) >= g_mcu_moe_runtimes.size()) {
+        ctx.moe_aux == nullptr) {
         return kNone;
     }
 
-    auto rt_res = acquire_runtime(device, ctx.capturing_graph);
+    auto rt_res = acquire_runtime(device, ctx.capturing_graph, *ctx.moe_aux);
     if (!rt_res.ok()) return rt_res.status();
     McuMoeDeviceRuntime* rt = rt_res.value();
 
@@ -3645,7 +3652,7 @@ Result<OptimizedLaunchResult> try_launch_moe_mcu_dynamic(
 
     int device = 0;
     if (hipGetDevice(&device) != hipSuccess || device < 0 ||
-        static_cast<size_t>(device) >= g_mcu_moe_runtimes.size()) {
+        ctx.moe_aux == nullptr) {
         return kNone;
     }
 
@@ -3744,7 +3751,7 @@ Result<OptimizedLaunchResult> try_launch_moe_mcu_dynamic(
     key.full_subblock = 0u;
     key.with_rmsnorm = 0u;
 
-    auto rt_res = acquire_runtime(device, ctx.capturing_graph);
+    auto rt_res = acquire_runtime(device, ctx.capturing_graph, *ctx.moe_aux);
     if (!rt_res.ok()) return rt_res.status();
     McuMoeDeviceRuntime* rt = rt_res.value();
 

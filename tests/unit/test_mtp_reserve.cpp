@@ -4,6 +4,7 @@
 #include <shelf/models/model_policy.h>
 #include <shelf/models/qwen4/model/mtp_verify.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/runtime/kv_pages.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <utility>
 
 using shelf::runtime::mtp::mtp_batch_rank_state_reserve_bytes;
 using shelf::runtime::mtp::mtp_spec_rows;
@@ -54,6 +56,32 @@ int main(int argc, char** argv) {
             return drafts(4u) == 2u && drafts(5u) == 1u && drafts(8u) == 0u ? 0 : 1;
         }
         return 1;
+    }
+    {
+        int shutdowns = 0;
+        int replaced = 0;
+        const auto release = [](void* counter) noexcept {
+            ++*static_cast<int*>(counter);
+            return shelf::Status::make_ok();
+        };
+        {
+            shelf::runtime::Executor source;
+            source.mcu_mtp_runtime = &shutdowns;
+            source.config.destroy_mcu_mtp = release;
+            shelf::runtime::Executor moved(std::move(source));
+            check(source.mcu_mtp_runtime == nullptr, "MCU move clears source");
+            shelf::runtime::Executor destination;
+            destination.mcu_mtp_runtime = &replaced;
+            destination.config.destroy_mcu_mtp = release;
+            destination = std::move(moved);
+            check(replaced == 1 && moved.mcu_mtp_runtime == nullptr,
+                  "MCU move assignment releases previous runtime");
+            check(executor_shutdown(source).ok() && executor_shutdown(moved).ok() && shutdowns == 0,
+                  "moved-from executors leave live MCU runtime alone");
+            check(executor_shutdown(destination).ok() && shutdowns == 1,
+                  "MCU runtime released by final owner");
+        }
+        check(shutdowns == 1 && replaced == 1, "MCU shutdown is idempotent");
     }
     check(mtp_spec_rows(1u, 4u) == 5u, "one slot reserves one verify round");
     check(mtp_spec_rows(3u, 7u) == 24u, "every slot reserves its own verify round");

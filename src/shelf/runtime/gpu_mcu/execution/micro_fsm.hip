@@ -14,6 +14,7 @@
 #include <cstring>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace shelf::runtime::gpu_mcu {
 

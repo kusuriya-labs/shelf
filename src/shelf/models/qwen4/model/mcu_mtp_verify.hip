@@ -19,7 +19,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
-#include <mutex>
 
 namespace shelf::qwen4 {
 namespace {
@@ -291,15 +290,18 @@ struct McuMtpVerifyRuntime {
                                      __FILE__, __LINE__);
         }
 
-        (void)hipMemsetAsync(vram_kernarg, 0, kSlotStride * kKernargSlots, copy_stream);
-        (void)hipMemsetAsync(output_dummy, 0, 16u * sizeof(uint32_t), copy_stream);
-        (void)hipMemsetAsync(timestamps_dummy, 0, 64u * sizeof(uint64_t), copy_stream);
-        (void)hipMemsetAsync(chain_counter, 0, 2u * sizeof(uint64_t), copy_stream);
-        (void)hipMemsetAsync(completions, 0, 4u * sizeof(mcu::GpuMcuDeviceCompletion), copy_stream);
-        (void)hipMemsetAsync(device_run_ctx, 0, sizeof(mcu::GpuMcuFsmRunContext), copy_stream);
-        (void)hipMemsetAsync(dev_ctrl_g124, 0, sizeof(krn::Qwen4_35bCtrl), copy_stream);
-        (void)hipMemsetAsync(dev_draft_ctrl, 0, sizeof(krn::Qwen4_35bCtrl), copy_stream);
-        (void)hipMemsetAsync(dev_draft_verify_ctrl, 0, sizeof(krn::Qwen4_35bVerifyCtrl), copy_stream);
+        if (hipMemsetAsync(vram_kernarg, 0, kSlotStride * kKernargSlots, copy_stream) != hipSuccess ||
+            hipMemsetAsync(output_dummy, 0, 16u * sizeof(uint32_t), copy_stream) != hipSuccess ||
+            hipMemsetAsync(timestamps_dummy, 0, 64u * sizeof(uint64_t), copy_stream) != hipSuccess ||
+            hipMemsetAsync(chain_counter, 0, 2u * sizeof(uint64_t), copy_stream) != hipSuccess ||
+            hipMemsetAsync(completions, 0, 4u * sizeof(mcu::GpuMcuDeviceCompletion), copy_stream) != hipSuccess ||
+            hipMemsetAsync(device_run_ctx, 0, sizeof(mcu::GpuMcuFsmRunContext), copy_stream) != hipSuccess ||
+            hipMemsetAsync(dev_ctrl_g124, 0, sizeof(krn::Qwen4_35bCtrl), copy_stream) != hipSuccess ||
+            hipMemsetAsync(dev_draft_ctrl, 0, sizeof(krn::Qwen4_35bCtrl), copy_stream) != hipSuccess ||
+            hipMemsetAsync(dev_draft_verify_ctrl, 0, sizeof(krn::Qwen4_35bVerifyCtrl), copy_stream) != hipSuccess) {
+            (void)shutdown();
+            return Status::hip_error("hipMemsetAsync(MCU)", "initialization failed", __FILE__, __LINE__);
+        }
         std::memset(signals_host, 0, 8u * sizeof(uint32_t));
         *host_accept_out = mcu::McuMtpAcceptOutput{};
 
@@ -520,7 +522,10 @@ struct McuMtpVerifyRuntime {
     Status shutdown() noexcept {
         Status first = Status::make_ok();
         auto note = [&](Status s) { if (!s.ok() && first.ok()) first = s; };
-        if (fsm.valid()) note(fsm.shutdown());
+        if (fsm.valid()) {
+            note(fsm.shutdown());
+            if (fsm.valid()) return first;
+        }
         if (copy_stream != nullptr) {
             if (hipStreamDestroy(copy_stream) != hipSuccess) {
                 note(Status::hip_error("hipStreamDestroy(mcu mtp copy)", "destroy failed",
@@ -528,9 +533,11 @@ struct McuMtpVerifyRuntime {
             }
             copy_stream = nullptr;
         }
-        auto free_dev = [](auto*& p) {
+        auto free_dev = [&](auto*& p) {
             if (p != nullptr) {
-                (void)hipFree(p);
+                if (hipFree(p) != hipSuccess) {
+                    note(Status::hip_error("hipFree(MCU)", "free failed", __FILE__, __LINE__));
+                }
                 p = nullptr;
             }
         };
@@ -603,23 +610,6 @@ struct McuMtpVerifyRuntime {
     ~McuMtpVerifyRuntime() { (void)shutdown(); }
 };
 
-std::mutex g_mcu_mtp_mutex;
-std::array<std::unique_ptr<McuMtpVerifyRuntime>, 8> g_mcu_mtp_runtimes;
-
-Result<McuMtpVerifyRuntime*> acquire_mtp_runtime(int device) {
-    std::lock_guard<std::mutex> lock(g_mcu_mtp_mutex);
-    if (device < 0 || static_cast<size_t>(device) >= g_mcu_mtp_runtimes.size()) {
-        return Status::invalid_argument("invalid device for mcu mtp verify", __FILE__, __LINE__);
-    }
-    auto& slot = g_mcu_mtp_runtimes[static_cast<size_t>(device)];
-    if (!slot) slot = std::make_unique<McuMtpVerifyRuntime>();
-    if (!slot->initialized) {
-        const Status st = slot->init(device);
-        if (!st.ok()) return st;
-    }
-    return slot.get();
-}
-
 bool populate_draft_weight_indices(const McuMtpVerifyTail& tail,
                                    const ::shelf::runtime::WeightSlot* dev_w,
                                    const ::shelf::runtime::StaticParameterSlot* dev_p,
@@ -690,28 +680,25 @@ bool populate_draft_weight_indices(const McuMtpVerifyTail& tail,
 bool mcu_mtp_verify_enabled() noexcept {
     static const bool enabled = [] {
         const char* env = std::getenv("SHELF_MCU_MTP");
-        return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+        return env != nullptr && (std::strcmp(env, "1") == 0 || std::strcmp(env, "2") == 0);
     }();
     return enabled;
 }
 
-Status warmup_qwen4_35b_mcu_mtp_verify(int device) {
-    if (!mcu_mtp_verify_enabled()) return Status::make_ok();
-    auto rt_res = acquire_mtp_runtime(device);
-    return rt_res.ok() ? Status::make_ok() : rt_res.status();
+Status warmup_qwen4_35b_mcu_mtp_verify(int device, void*& runtime) {
+    if (!mcu_mtp_verify_enabled() || runtime != nullptr) return Status::make_ok();
+    auto rt = std::make_unique<McuMtpVerifyRuntime>();
+    Status st = rt->init(device);
+    if (st.ok() || rt->fsm.valid()) runtime = rt.release();
+    return st;
 }
 
-Status shutdown_qwen4_35b_mcu_mtp_verify() noexcept {
-    std::lock_guard<std::mutex> lock(g_mcu_mtp_mutex);
-    Status first = Status::make_ok();
-    for (auto& rt : g_mcu_mtp_runtimes) {
-        if (rt) {
-            Status s = rt->shutdown();
-            if (!s.ok() && first.ok()) first = s;
-            rt.reset();
-        }
-    }
-    return first;
+Status shutdown_qwen4_35b_mcu_mtp_verify(void* runtime) noexcept {
+    auto* rt = static_cast<McuMtpVerifyRuntime*>(runtime);
+    if (rt == nullptr) return Status::make_ok();
+    Status st = rt->shutdown();
+    if (!rt->fsm.valid()) delete rt;
+    return st;
 }
 
 Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
@@ -722,7 +709,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     hipStream_t stream) {
     McuMtpVerifyTail* tail = ctx.mcu_mtp_tail;
     if (!mcu_mtp_verify_enabled() || tail == nullptr || ctx.capturing_graph ||
-        ctx.tp_active || ctx.tp_size > 1u ||
+        ctx.tp_active || ctx.tp_size > 1u || ctx.num_requests != 1u ||
         ctx.actual_rows < 2u || ctx.actual_rows > 4u ||
         ctx.actual_rows != tail->drafts + 1u ||
         ctx.actual_outputs != ctx.actual_rows ||
@@ -768,9 +755,8 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
 
     int device = 0;
     if (hipGetDevice(&device) != hipSuccess) return false;
-    auto rt_res = acquire_mtp_runtime(device);
-    if (!rt_res.ok()) return rt_res.status();
-    McuMtpVerifyRuntime* rt = rt_res.value();
+    auto* rt = static_cast<McuMtpVerifyRuntime*>(tail->runtime);
+    if (rt == nullptr || rt->device != device || !rt->initialized) return false;
 
     const uint32_t rows = ctx.actual_rows;
     const uint32_t vocab = lm_w->rows;
@@ -1235,34 +1221,16 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     std::atomic_ref<uint32_t>(rt->signals_host[0]).store(epoch, std::memory_order_release);
 
     const auto t_wait = std::chrono::steady_clock::now();
-    while (std::atomic_ref<uint32_t>(rt->signals_host[1]).load(std::memory_order_acquire) < epoch) {
+    while (std::atomic_ref<uint32_t>(rt->signals_host[1]).load(std::memory_order_acquire) != epoch) {
         if (std::chrono::steady_clock::now() - t_wait > std::chrono::seconds(10)) {
-            uint64_t h_cc[2]{};
-            krn::Qwen4_35bCtrl h_ctrl{};
-            krn::Qwen4_35bCtrl h_dctrl{};
-            (void)hipMemcpy(h_cc, rt->chain_counter, sizeof(h_cc), hipMemcpyDeviceToHost);
-            (void)hipMemcpy(&h_ctrl, rt->dev_ctrl_g124, sizeof(h_ctrl), hipMemcpyDeviceToHost);
-            (void)hipMemcpy(&h_dctrl, rt->dev_draft_ctrl, sizeof(h_dctrl), hipMemcpyDeviceToHost);
-            const auto* hs = rt->fsm.host_state();
-            std::fprintf(stderr,
-                         "MCU_MTP_TIMEOUT: auto=%u grid=%u sig=[%u,%u,%u,%u] cc=[%llu,%llu] "
-                         "vctrl=[arr=%llu,flag=%llu] dctrl=[arr=%llu,flag=%llu] "
-                         "fsm=[sup=%u,fault=%u,fpc=%u,fvar=%u]\n",
-                         auto_loop ? 1u : 0u, kMtpVerifyGrid, rt->signals_host[0], rt->signals_host[1],
-                         rt->signals_host[2], rt->signals_host[3],
-                         static_cast<unsigned long long>(h_cc[0]),
-                         static_cast<unsigned long long>(h_cc[1]),
-                         static_cast<unsigned long long>(h_ctrl.arrival),
-                         static_cast<unsigned long long>(h_ctrl.flag),
-                         static_cast<unsigned long long>(h_dctrl.arrival),
-                         static_cast<unsigned long long>(h_dctrl.flag),
-                         hs ? hs->supervisor : 0u, hs ? hs->fault_code : 0u,
-                         hs ? hs->fault_pc : 0u, hs ? hs->fault_variant : 0u);
+            rt->initialized = false;
+            (void)rt->fsm.request_stop();
             return Status::invalid_state("mcu mtp host-direct timeout", __FILE__, __LINE__);
         }
     }
     const uint32_t rc = std::atomic_ref<uint32_t>(rt->signals_host[2]).load(std::memory_order_acquire);
     if (rc != 0u) {
+        rt->initialized = false;
         const auto* hs = rt->fsm.host_state();
         std::fprintf(stderr, "MCU_MTP_FSM_ERR: rc=%u sup=%u fault=%u fpc=%u fvar=%u\n",
                      rc, hs ? hs->supervisor : 0u, hs ? hs->fault_code : 0u,
@@ -1271,6 +1239,15 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     }
 
     const mcu::McuMtpAcceptOutput& out = *rt->host_accept_out;
+    if (out.committed == 0u || out.committed > rows || out.emitted_count != out.committed ||
+        (auto_loop && (out.loop_total_emitted == 0u ||
+                       out.loop_total_emitted > p.accept_args.emitted_ring_capacity ||
+                       out.final_last_len != out.committed ||
+                       out.final_target_pos > tail->max_target_pos ||
+                       out.final_target_pos != tail->cur_target_pos + out.loop_total_emitted ||
+                       out.final_last_pos + out.final_last_len != out.final_target_pos))) {
+        return Status::invalid_state("invalid MCU verification result", __FILE__, __LINE__);
+    }
     tail->executed = true;
     tail->accepted_drafts = out.accepted_drafts;
     tail->committed = out.committed;

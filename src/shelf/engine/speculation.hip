@@ -175,12 +175,20 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
             extra_ranks.push_back(binding);
         }
     }
+    const std::size_t arena_mark = arena.used();
+    auto release_draft_storage = [&]() -> Status {
+        if (tp != nullptr || arena.used() == arena_mark) return Status::make_ok();
+        Status cleared = runtime::executor_clear_graphs(executor);
+        if (!cleared.ok()) return cleared;
+        return arena.rewind(arena_mark, stream);
+    };
     auto drafter_result = shelf::runtime::mtp::create_mtp_drafter(
         drafter_input, &executor, gdn_pool, arena, stream, drafter_config,
         extra_ranks.empty() ? nullptr : &extra_ranks, tp);
     if (!drafter_result.ok()) {
         (void)shelf::state::release_paged_sequence_state(sequence, stream);
-        return drafter_result.status();
+        const Status storage = release_draft_storage();
+        return storage.ok() ? drafter_result.status() : storage;
     }
     std::unique_ptr<shelf::runtime::mtp::MtpDrafter> drafter =
         drafter_result.release();
@@ -201,7 +209,9 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
             if (first.ok()) first = mirrored;
         }
         Status released = shelf::state::release_paged_sequence_state(sequence, stream);
-        return first.ok() ? released : first;
+        if (first.ok()) first = released;
+        if (!first.ok()) return first;
+        return release_draft_storage();
     };
 
     const auto t_prefill_start = std::chrono::steady_clock::now();
@@ -319,6 +329,10 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
         : 0.0f;
     add_u(result, "MTP_DRAFTS", drafter_config.num_drafts);
     add_u(result, "MTP_ROUNDS", timing.rounds);
+    if (executor.mcu_mtp_runtime != nullptr) {
+        add_u(result, "MTP_MCU_AUTO_ROUNDS", timing.mcu_auto_rounds);
+        add_u(result, "MTP_MCU_VERIFY_ROUNDS", timing.mcu_verify_rounds);
+    }
     add_u(result, "MTP_FULL_ACCEPTS", timing.full_accepts);
     add_u(result, "MTP_PARTIAL_ACCEPTS", timing.partial_accepts);
     add_u(result, "MTP_ACCEPTED_DRAFTS", timing.accepted_drafts);

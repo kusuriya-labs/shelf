@@ -111,8 +111,10 @@ Result<runtime::ModelDefinition> build_model_definition(
                                       static_cast<std::uint32_t>(cfg.hidden_size));
     }
     if (qwen4::qwen4_35b_megakernel_capable(cfg, model.weights()) &&
+        config.emit_normed_token_hidden && config.target_hidden_tap_count == 0u &&
         qwen4::mcu_mtp_verify_enabled() &&
         (config.tp == nullptr || config.tp->tp_size <= 1u)) {
+        definition.config.destroy_mcu_mtp = &qwen4::shutdown_qwen4_35b_mcu_mtp_verify;
         auto prev_post = std::move(definition.post_create);
         definition.post_create = [prev_post = std::move(prev_post)](::shelf::runtime::Executor& ex) -> Status {
             if (prev_post) {
@@ -121,7 +123,7 @@ Result<runtime::ModelDefinition> build_model_definition(
             }
             int dev = 0;
             if (hipGetDevice(&dev) == hipSuccess) {
-                return qwen4::warmup_qwen4_35b_mcu_mtp_verify(dev);
+                return qwen4::warmup_qwen4_35b_mcu_mtp_verify(dev, ex.mcu_mtp_runtime);
             }
             return Status::make_ok();
         };

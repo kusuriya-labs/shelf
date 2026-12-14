@@ -2,7 +2,7 @@
 """gfx1201 kernel ISA リソース契約のチェック。
 
 build ディレクトリの compile_commands.json から実際の Release object (.hip.o) と
-ビルド情報を取得し、全製品 .hip.o 内の gfx1201 code object (および必要に応じた
+ビルド情報を取得し、全製品 .hip.o と埋め込み用 GPU-MCU HSACO の gfx1201 code object (および必要に応じた
 -S assembly / 量子化拡張) から kernel ごとのレジスタ spill と private segment
 使用量を検査する。対象 kernel は spill 0 / private segment 0 / dynamic stack 無しが契約。
 """
@@ -484,6 +484,23 @@ def main():
                 continue
             rows_by_source[rel_src] = rows
 
+    manifest = build_dir / "gpu_mcu_images.txt"
+    if manifest.is_file():
+        images = manifest.read_text().splitlines()
+        if not images:
+            failures.append("GPU-MCU の HSACO 一覧が空です")
+        for image in images:
+            path = Path(image)
+            if not path.is_file():
+                failures.append(f"GPU-MCU の HSACO がありません: {path}")
+                continue
+            proc = subprocess.run([tools["readelf"], "--notes", image], capture_output=True, text=True)
+            rows, err = parse_amdhsa_notes(proc.stdout, tools["cxxfilt"])
+            if proc.returncode != 0 or not rows:
+                failures.append(f"{path.name}: {err or proc.stderr}")
+                continue
+            rows_by_source[path.name] = rows
+
     for rel_src, prefix in KERNELS.items():
         if rel_src not in rows_by_source:
             continue
@@ -491,7 +508,7 @@ def main():
         if not matched:
             failures.append(f"{rel_src}: {prefix} の ISA メタデータが見つからない")
 
-    total_objects = len(obj_jobs)
+    total_objects = len(obj_jobs) + sum(name.endswith(".hsaco") for name in rows_by_source)
     device_objects = 0
     total_kernels = 0
     printed_header = args.list

@@ -215,11 +215,11 @@ void test_end_flush_before_done_signal(shelf_test::TestContext& ctx) {
         return;
     }
 
-    std::atomic_ref<uint32_t>(sig_h[0]).store(1u, std::memory_order_release);
+    std::atomic_ref<uint32_t>(sig_h[0]).store(UINT32_MAX, std::memory_order_release);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     bool done_seen = false;
     while (std::chrono::steady_clock::now() < deadline) {
-        if (std::atomic_ref<uint32_t>(sig_h[1]).load(std::memory_order_acquire) >= 1u) {
+        if (std::atomic_ref<uint32_t>(sig_h[1]).load(std::memory_order_acquire) == UINT32_MAX) {
             done_seen = true;
             break;
         }
@@ -244,6 +244,15 @@ void test_end_flush_before_done_signal(shelf_test::TestContext& ctx) {
         if (got[i] != 7u * (i + 1u)) match = false;
     }
     ctx.check(match, "end-flush outputs match");
+    std::atomic_ref<uint32_t>(sig_h[0]).store(0u, std::memory_order_release);
+    const auto wrap_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::atomic_ref<uint32_t>(sig_h[1]).load(std::memory_order_acquire) != 0u &&
+           std::chrono::steady_clock::now() < wrap_deadline) {
+        std::this_thread::sleep_for(std::chrono::microseconds(10));
+    }
+    ctx.check(std::atomic_ref<uint32_t>(sig_h[1]).load(std::memory_order_acquire) == 0u,
+              "external epoch wraps to zero");
+    ctx.check(rig.drain_queue(10000u), "wrapped queue drains");
 
     (void)rig.close();
     (void)hipFreeHost(signals_host);

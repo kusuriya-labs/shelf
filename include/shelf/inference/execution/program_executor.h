@@ -23,6 +23,7 @@ namespace shelf::execution {
 class CpuMoe;
 
 struct MoeAuxStream {
+    void* mcu_runtime = nullptr;
     hipStream_t stream = nullptr;
     hipEvent_t ev_start = nullptr;
     hipEvent_t ev_done = nullptr;
@@ -202,6 +203,7 @@ struct McuPleGatherDesc {
 };
 
 struct McuMtpVerifyTail {
+    void* runtime = nullptr;
     const int32_t* host_verify_tokens = nullptr;
     uint32_t drafts = 0u;
     uint32_t remaining_tokens = 0u;

@@ -1740,7 +1740,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                 }
             }
         }
-        if (!all_valid) {
+        if (__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(all_valid)) == 0u) {
             if (blockIdx.x == 0u && tid == 0u && args.error_word != nullptr) {
                 uint32_t expected = static_cast<uint32_t>(::shelf::runtime::ProgramStatus::COMPLETE);
                 __scoped_atomic_compare_exchange_n(
@@ -1842,7 +1842,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                 args.layers + (is_final_mixer ? 0u : li));
             reinterpret_cast<uint32_t*>(s.ld_buf)[layer_tid] = src_ld[layer_tid];
         }
-        if (tid == 0u) {
+        if (layer_tid == 0u) {
             s.cta_lds = blockIdx.x;
             s.fused_o_proj_splits = 0u;
             s.fused_o_proj_w = runtime::kNoWeight;
@@ -1853,7 +1853,8 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
         bool skip_mlp_rmsnorm = false;
 
         for (;;) {
-            const uint32_t cta = scalar_live_u32(s.cta_lds);
+            const uint32_t cta = kKvDType == KVCacheDType::ROTG4
+                ? vector_live_u32(s.cta_lds) : scalar_live_u32(s.cta_lds);
             const uint32_t m_p = scalar_live_u32(args.rows);
             const uint32_t p_tid = vector_live_u32(tid);
             GemmMode gemm_mode = kGemmNone;
@@ -3178,25 +3179,35 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
 
 
 
+template <KVCacheDType DType>
+__device__ __forceinline__ void mcu_verify_dispatch(const Qwen4_35bMegakernelArgs* in_args) {
+    __shared__ uint64_t* counter;
+    if (threadIdx.x == 0u) {
+        const auto* record = ::shelf::runtime::gpu_mcu::mcu_chain_rec_ptr();
+        counter = ::shelf::runtime::gpu_mcu::mcu_chain_valid(record) ? record->ctr : nullptr;
+    }
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
+    qwen4_35b_verify_megakernel_body<DType, 1u, false>(in_args);
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    if (vector_live_u32(threadIdx.x) == 0u && counter != nullptr) {
+        __hip_atomic_fetch_add(counter, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+}
+
 extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
 void shelf_gpu_mcu_qwen4_35b_verify_rotg4_g124(const Qwen4_35bMegakernelArgs* in_args) {
-    ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
-    qwen4_35b_verify_megakernel_body<KVCacheDType::ROTG4, 1u, false>(in_args);
-    ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
+    mcu_verify_dispatch<KVCacheDType::ROTG4>(in_args);
 }
 
 extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
 void shelf_gpu_mcu_qwen4_35b_verify_bf16_g124(const Qwen4_35bMegakernelArgs* in_args) {
-    ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
-    qwen4_35b_verify_megakernel_body<KVCacheDType::BF16, 1u, false>(in_args);
-    ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
+    mcu_verify_dispatch<KVCacheDType::BF16>(in_args);
 }
 
 extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
 void shelf_gpu_mcu_qwen4_35b_verify_fp8_g124(const Qwen4_35bMegakernelArgs* in_args) {
-    ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
-    qwen4_35b_verify_megakernel_body<KVCacheDType::FP8_E4M3, 1u, false>(in_args);
-    ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
+    mcu_verify_dispatch<KVCacheDType::FP8_E4M3>(in_args);
 }
 
 }  // namespace

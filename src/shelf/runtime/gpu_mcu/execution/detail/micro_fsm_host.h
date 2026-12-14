@@ -156,6 +156,12 @@ Status GpuMcuFsm::configure(const GpuMcuFsmConfig& config) {
         return Status::invalid_argument("invalid debug record count", __FILE__,
                                         __LINE__);
     }
+    if (config.queue.size == 0u || config.queue.ring_base == nullptr ||
+        config.queue.read_index == nullptr || config.queue.write_index == nullptr ||
+        (config.queue.doorbell_handle == 0u && config.queue.hw_doorbell_addr == 0u) ||
+        config.queue_ahead_depth > config.queue.size) {
+        return Status::invalid_argument("invalid MCU queue or depth", __FILE__, __LINE__);
+    }
     if (config.doorbell_mode >
         static_cast<uint32_t>(McuDoorbellMode::first_only)) {
         return Status::invalid_argument("invalid doorbell mode", __FILE__,
@@ -186,8 +192,19 @@ Status GpuMcuFsm::configure(const GpuMcuFsmConfig& config) {
                 __LINE__);
         }
     }
+    std::vector<McuKernargSourceDesc> sources(config.kernarg_source_count);
+    std::vector<McuKernelVariantDesc> variants(config.variant_count);
+    std::vector<McuPlanNode> nodes(config.node_count);
+    const auto read_table = [](auto& host, const auto* device) {
+        return host.empty() || hipMemcpy(host.data(), device, host.size() * sizeof(*device),
+                                          hipMemcpyDefault) == hipSuccess;
+    };
+    if (!read_table(sources, config.kernarg_sources) || !read_table(variants, config.variants) ||
+        !read_table(nodes, config.plan)) {
+        return Status::hip_error("hipMemcpy(MCU tables)", "readback failed", __FILE__, __LINE__);
+    }
     for (uint32_t i = 0; i < config.kernarg_source_count; ++i) {
-        const McuKernargSourceDesc& source = config.kernarg_sources[i];
+        const McuKernargSourceDesc& source = sources[i];
         if ((source.flags & ~(kMcuKernargSourcePrepared |
                               kMcuKernargSourceSupervisorProbe)) != 0u) {
             return Status::invalid_argument("unknown kernarg source flags",
@@ -206,7 +223,7 @@ Status GpuMcuFsm::configure(const GpuMcuFsmConfig& config) {
     }
 
     for (uint32_t i = 0; i < config.variant_count; ++i) {
-        const McuKernelVariantDesc& v = config.variants[i];
+        const McuKernelVariantDesc& v = variants[i];
         if (v.hidden_args_policy >
             static_cast<uint32_t>(AqlHiddenArgsPolicy::Required)) {
             return Status::invalid_argument("invalid hidden args policy", __FILE__,
@@ -240,7 +257,7 @@ Status GpuMcuFsm::configure(const GpuMcuFsmConfig& config) {
         }
     }
     for (uint32_t i = 0; i < config.node_count; ++i) {
-        const McuPlanNode& node = config.plan[i];
+        const McuPlanNode& node = nodes[i];
         if ((node.flags & (kMcuNodeSyncChain | kMcuNodeInWgpRouter)) != 0u &&
             node.input_slot >= config.moe_rule_count) {
             return Status::invalid_argument(
@@ -248,14 +265,14 @@ Status GpuMcuFsm::configure(const GpuMcuFsmConfig& config) {
                 __LINE__);
         }
         if (node.variant_id >= config.variant_count) continue;
-        const McuKernelVariantDesc& v = config.variants[node.variant_id];
+        const McuKernelVariantDesc& v = variants[node.variant_id];
         if (static_cast<AqlHiddenArgsPolicy>(v.hidden_args_policy) !=
             AqlHiddenArgsPolicy::Required) {
             continue;
         }
         const McuKernargSourceDesc* source =
             config.kernarg_sources != nullptr && i < config.kernarg_source_count
-                ? &config.kernarg_sources[i]
+                ? &sources[i]
                 : nullptr;
         const std::size_t explicit_bytes =
             source != nullptr ? source->explicit_args_bytes : 0u;
@@ -385,7 +402,7 @@ Status GpuMcuFsm::start() {
         if (!sub.ok()) return sub;
     } else {
         (void)hipGetLastError();
-        gpu_mcu_fsm_kernel<<<1, 32, lds_bytes_, control_stream_>>>(device_state_);
+        gpu_mcu_fsm_kernel<<<1, 256, lds_bytes_, control_stream_>>>(device_state_);
         if (hipGetLastError() != hipSuccess) {
             return Status::hip_error("fsm launch", "launch failed", __FILE__, __LINE__);
         }

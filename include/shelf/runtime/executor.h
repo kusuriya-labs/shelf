@@ -274,6 +274,7 @@ struct ExecutorConfig {
         const char* single_decode_graph_env_override = nullptr;
     };
     CustomDecodeHooks custom_decode{};
+    ::shelf::execution::CustomDecodeCacheDestroyFn destroy_mcu_mtp = nullptr;
     std::vector<std::shared_ptr<const ::shelf::runtime::IProgramPass>> custom_passes;
     bool default_verify_graph_cache = false;
     bool allow_chunked_recurrent_tree_verify = false;
@@ -583,6 +584,7 @@ struct Executor {
     ::shelf::runtime::DeviceBatchContext* host_ctx_graph_staging = nullptr;
     bool graph_failed = false;
     void* custom_decode_cache = nullptr;
+    void* mcu_mtp_runtime = nullptr;
 
     gpu::Tensor input_ids;
     gpu::Tensor loop_think_state;

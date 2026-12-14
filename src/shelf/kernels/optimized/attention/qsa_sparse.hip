@@ -225,7 +225,7 @@ __device__ __forceinline__ void qsa_sparse_attention_body(
     uint32_t lane, uint32_t warp, uint32_t split, uint32_t h_kv, uint32_t row) {
     if constexpr (DType == KVCacheDType::ROTG4) {
         a.layer = 0u;
-        if constexpr (kSplit && !kDense) {
+        if constexpr (!kDense) {
             asm("" : "+v"(tier.k_host_pool), "+v"(tier.v_host_pool));
         }
     }

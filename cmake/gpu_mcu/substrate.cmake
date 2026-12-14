@@ -3,13 +3,18 @@ find_package(hsa-runtime64 1.0 REQUIRED)
 function(shelf_embed_gpu_mcu_worker_hsaco name source owner)
     set(_hsaco "${CMAKE_CURRENT_BINARY_DIR}/gpu_mcu_${name}.elf.hsaco")
     set(_inc "${CMAKE_CURRENT_BINARY_DIR}/gen/shelf_gpu_mcu_${name}_hsaco.inc")
+    set_property(GLOBAL APPEND PROPERTY SHELF_MCU_IMAGES "${_hsaco}")
+    set(_optimization -O3)
+    if(name STREQUAL "micro_fsm")
+        set(_optimization -Os)
+    endif()
     add_custom_command(
         OUTPUT "${_hsaco}"
-        COMMAND "${CMAKE_HIP_COMPILER}"
+        COMMAND ${CMAKE_HIP_COMPILER_LAUNCHER} "${CMAKE_HIP_COMPILER}"
             -x hip
             --cuda-device-only
             --no-gpu-bundle-output
-            -O3
+            ${_optimization}
             -DNDEBUG
             -DSHELF_GPU_MCU_HSACO=1
             -std=c++20
@@ -28,9 +33,10 @@ function(shelf_embed_gpu_mcu_worker_hsaco name source owner)
     add_custom_command(
         OUTPUT "${_inc}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/gen"
-        COMMAND sh -c
-            "xxd -i -n shelf_gpu_mcu_${name}_hsaco '${_hsaco}' > '${_inc}'"
-        DEPENDS "${_hsaco}"
+        COMMAND ${CMAKE_COMMAND} "-DINPUT=${_hsaco}" "-DOUTPUT=${_inc}"
+            "-DSYMBOL=shelf_gpu_mcu_${name}_hsaco"
+            -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/embed.cmake"
+        DEPENDS "${_hsaco}" "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/embed.cmake"
         VERBATIM)
     set_source_files_properties("${_inc}"
         PROPERTIES GENERATED TRUE HEADER_FILE_ONLY TRUE)
@@ -138,6 +144,7 @@ shelf_embed_gpu_mcu_worker_hsaco(
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(
@@ -185,6 +192,11 @@ shelf_embed_gpu_mcu_worker_hsaco(
     "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_control.h"
 )
 
+get_property(_mcu_images GLOBAL PROPERTY SHELF_MCU_IMAGES)
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/gpu_mcu_images.txt"
+     CONTENT "$<JOIN:${_mcu_images},\n>\n")
+set_source_files_properties(src/shelf/runtime/gpu_mcu/execution/micro_fsm.hip
+    PROPERTIES COMPILE_OPTIONS "-Os")
 target_compile_features(shelf_gpu_mcu PRIVATE cxx_std_20)
 target_include_directories(shelf_gpu_mcu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_gpu_mcu PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gen")

@@ -322,6 +322,22 @@ dense checkpoint を TP=2 で動かす場合:
 
 詳細な round 契約は [../developer/mtp.md](../developer/mtp.md) を参照。
 
+#### GPU-MCU による MTP の実験
+
+単一 GPU の Qwen4-35B-A3B で `--mtp --mtp-drafts 2 --no-ngram --temperature 0` を指定し、
+`SHELF_MCU_MTP=1` で検証、`SHELF_MCU_MTP=2` でドラフトと検証の自律ループを試せる。
+対象は対応する EXL3 出力層と 3 ビットの HeadScreen を使う単発生成である。
+自律ループのドラフトには 1 ビットの近似を用いる。候補や検証幅が変わるため、
+数値が近い候補では選択するトークンが変わる場合がある。
+
+`--mtp-stats 1` の `MTP_MCU_AUTO_ROUNDS` は自律ループの回数、
+`MTP_MCU_VERIFY_ROUNDS` は検証だけを MCU に委ねた回数を示す。
+残りが 3 トークン未満のときは自律ループを使用しない。ロジットバイアス、
+ゼロ以外の存在ペナルティ、複数 GPU、直列検証では通常の MTP を使う。
+GPU-MCU の動的 MoE または MTP を有効にすると、単一 GPU で通常の複数行メガカーネルを
+使用しない。通常の検証に戻った場合も、演算順序が変わり、出力 ID や速度に影響することがある。
+その他の設定は [環境変数一覧](env_vars.md) を参照する。
+
 ### DFlash2 speculative decoding
 
 `--dflash2-model-dir` 指定時のみ DFlash 経路に入る。未指定時は既存の

@@ -637,7 +637,7 @@ Status launch_program_run(
             if (!result.ok()) return result.status();
             launched = result.value();
         }
-        if (!launched)
+        if (!launched && ctx.mcu_mtp_tail == nullptr)
             run = runtime::execute_program_range(program, ctx, stream, 0u, dispatch_count);
     }
     if (dump_layers) ctx.value_trace = nullptr;
@@ -1561,7 +1561,7 @@ Result<PendingBatch> submit_co_batch(
         options.use_verify_graph && !dflash_target &&
         exec_role == ::shelf::runtime::ExecutionRole::Prefill &&
         R >= 1u && R <= 16u && N <= 64u && prep.num_stochastic_outputs == 0u;
-    const bool verify_graph = verify_graph_enabled &&
+    const bool verify_graph = options.mcu_mtp_tail == nullptr && verify_graph_enabled &&
         exec_role == ::shelf::runtime::ExecutionRole::Verify &&
         (single_verify_graph || multi_verify_graph) &&
         (use_verify_slot_cache || prep.num_stochastic_outputs == 0u);
@@ -2473,6 +2473,9 @@ Result<PendingBatch> submit_co_batch(
         return on_error(Status::hip_error("hipEventRecord", hipGetErrorString(re), __FILE__, __LINE__));
     }
 
+    if (options.mcu_mtp_tail != nullptr && !options.mcu_mtp_tail->executed) {
+        pending.commit_count = 0u;
+    }
     pending.done = done;
     return pending;
 }
@@ -2577,6 +2580,7 @@ Executor::Executor(Executor&& other) noexcept
       host_ctx_graph_staging(other.host_ctx_graph_staging),
       graph_failed(other.graph_failed),
       custom_decode_cache(other.custom_decode_cache),
+      mcu_mtp_runtime(std::exchange(other.mcu_mtp_runtime, nullptr)),
       input_ids(std::move(other.input_ids)),
       loop_think_state(std::move(other.loop_think_state)),
       loop_think_mask(std::move(other.loop_think_mask)),
@@ -2808,6 +2812,7 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         host_ctx_graph_staging = other.host_ctx_graph_staging;
         graph_failed = other.graph_failed;
         custom_decode_cache = other.custom_decode_cache;
+        mcu_mtp_runtime = std::exchange(other.mcu_mtp_runtime, nullptr);
         other.custom_decode_cache = nullptr;
         execution_status = std::move(other.execution_status);
         execution_workspace = std::move(other.execution_workspace);
@@ -2998,6 +3003,10 @@ Status executor_clear_graphs(Executor& ex) noexcept {
 Status executor_shutdown(Executor& ex) noexcept {
     Status first_error = ex.cpu_moe ? ex.cpu_moe->shutdown() : Status::make_ok();
     ex.cpu_moe.reset();
+    if (ex.mcu_mtp_runtime != nullptr && ex.config.destroy_mcu_mtp != nullptr) {
+        const Status st = ex.config.destroy_mcu_mtp(std::exchange(ex.mcu_mtp_runtime, nullptr));
+        if (first_error.ok()) first_error = st;
+    }
     const Status aux_status = ::shelf::execution::shutdown_moe_aux_streams(ex.moe_aux);
     if (first_error.ok()) first_error = aux_status;
     if (ex.host_sampled_staging != nullptr) {

@@ -25,9 +25,10 @@ extern "C" __global__ void shelf_gpu_mcu_fsm_worker(
             static_cast<uint32_t>(GpuMcuDeviceCompletionState::running), 0u);
     }
 
-    volatile float accumulator = static_cast<float>(args.value & 0xffffu);
+    float accumulator = static_cast<float>(args.value & 0xffffu);
     for (uint32_t i = 0; i < args.work; ++i) {
         accumulator = fmaf(accumulator, 1.0000001f, 1e-7f);
+        asm volatile("" : "+v"(accumulator));
     }
 
     const uint32_t base =
@@ -74,9 +75,10 @@ extern "C" __global__ void shelf_gpu_mcu_chained_worker(
         }
     }
 
-    volatile float accumulator = static_cast<float>(args.value & 0xffffu);
+    float accumulator = static_cast<float>(args.value & 0xffffu);
     for (uint32_t i = 0; i < args.work; ++i) {
         accumulator = fmaf(accumulator, 1.0000001f, 1e-7f);
+        asm volatile("" : "+v"(accumulator));
     }
 
     const uint32_t base =

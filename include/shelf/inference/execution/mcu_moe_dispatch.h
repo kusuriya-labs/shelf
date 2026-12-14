@@ -36,6 +36,6 @@ Result<OptimizedLaunchResult> try_launch_gdn_moe_chain_mcu(
     hipStream_t stream,
     bool starts_with_rmsnorm);
 
-Status shutdown_mcu_moe_runtime() noexcept;
+Status shutdown_mcu_moe_runtime(void*& runtime) noexcept;
 
 }

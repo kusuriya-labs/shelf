@@ -29,6 +29,18 @@ void test_configure_validation(shelf_test::TestContext& ctx) {
 
     {
         auto f = mcu::GpuMcuFsm::create(0, rig.partition.control_stream());
+        ctx.check(f.ok(), "fsm created for queue depth check");
+        if (f.ok()) {
+            auto fsm = f.release();
+            auto cfg = rig.make_config({});
+            cfg.queue_ahead_depth = cfg.queue.size + 1u;
+            ctx.check(!fsm.configure(cfg).ok(), "queue depth larger than ring rejected");
+            (void)fsm.shutdown();
+        }
+    }
+
+    {
+        auto f = mcu::GpuMcuFsm::create(0, rig.partition.control_stream());
         ctx.check(f.ok(), "fsm created for null counter check");
         if (f.ok()) {
             auto fsm = f.release();

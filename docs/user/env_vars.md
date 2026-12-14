@@ -94,6 +94,10 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | --- | --- | --- | --- |
 | `SHELF_GRAPH_VERIFY` | `1` | runtime | `0` で DFlash2 / MTP の verify HIP graph 実行を無効にする |
 | `SHELF_TP_HIP_GRAPH_VERIFY` | 未設定（`M <= 64` で有効） | runtime | マルチ GPU の `ExecutionRole::Verify` に対する TP HIP Graph を制御する。未設定は `actual_rows <= 64` で有効、`1` で行数上限なし、`0` で無効 |
+| `SHELF_MCU_MTP` | `0` | compute 単発 | Qwen4-35B-A3B の実験用。単一 GPU の貪欲生成で `1` は検証、`2` は条件を満たす場合にドラフトと検証の反復も GPU で制御する。[使用条件](compute.md#gpu-mcu-による-mtp-の実験) |
+| `SHELF_MCU_MTP_DYN_K` | `0` | compute 単発 | `SHELF_MCU_MTP=2` の自律ループで `1` にすると、ドラフト候補の得点差に応じて検証を早める |
+| `SHELF_MCU_DRAFT_HOT` | `16` | compute 単発 | 自律ループのドラフトで再評価する語彙ブロック数の上限。4〜64 を受け付ける |
+| `SHELF_MCU_MOE_DYNAMIC` | `0` | runtime | `1` で対応する EXL3 MoE のカーネル起動を GPU に委ねる。通常のメガカーネルが先に選択された場合は使われない |
 | `SHELF_MTP_FUSED_VERIFY` | `1` | compute / server / runtime | `0` で qwen4exp の MTP verify を K+1 行の融合 forward から 1 request 1 行の直列 verify に戻す |
 | `SHELF_MTP_WAVEFRONT` | `0` | compute / server / runtime | `1` で qwen4exp MTP の最大 4 request Wavefront verify batch を有効にする |
 | `SHELF_MTP_ADAPTIVE_K` | `1` | compute / server / runtime | `0` または下記のしきい値の明示指定で MTP の自動行予算を無効にする。行予算を使わない場合に同時実行数でドラフト数を調整する。分割ドラフターの非同期実行では、Flash-Next の 4 ランクで K=2・3 は 17 件から AR。4 ランクの他の K と 5 ランク以上では 4 件から AR。同モデルの 2 ランクと Qwen4-35B-A3B の EXL3 構成は K=1 で 9 件、K≥2 で 17 件から AR。ほかの非同期構成は 4 ランク以上で 5 件、それ以外は K≤2 で 9 件、K≥3 で 17 件から AR。単一 GPU の 64 行 Verify Megakernel では 17 件で最大 1、25 件で AR。それ以外は 3 件で最大 1、7 件で AR。`0` で固定 K に戻す。正の `--spec-verify-budget` はこの設定と下記のしきい値より優先する |

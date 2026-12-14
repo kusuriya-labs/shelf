@@ -12,7 +12,7 @@ namespace shelf::qwen4 {
 
 bool mcu_mtp_verify_enabled() noexcept;
 
-Status warmup_qwen4_35b_mcu_mtp_verify(int device);
+Status warmup_qwen4_35b_mcu_mtp_verify(int device, void*& runtime);
 
 Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     const ::shelf::runtime::Program& program,
@@ -21,6 +21,6 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     ::shelf::execution::HostExecutionContext& ctx,
     hipStream_t stream);
 
-Status shutdown_qwen4_35b_mcu_mtp_verify() noexcept;
+Status shutdown_qwen4_35b_mcu_mtp_verify(void* runtime) noexcept;
 
 }

@@ -16,6 +16,9 @@ int main() {
     ctx.check((mcu::kMcuChainRecOffset % 16u) == 0u, "kMcuChainRecOffset is 16B aligned");
     ctx.check(mcu::kMcuChainDefaultMaxRows == 32u, "default max rows is 32");
 
+    ctx.check(mcu::mcu_chain_pending(UINT64_MAX, 0u), "wrapped target still pending");
+    ctx.check(!mcu::mcu_chain_pending(0u, UINT64_MAX), "wrapped completion passed target");
+    ctx.check(!mcu::mcu_chain_pending(42u, 42u), "chain target reached");
     uint64_t dummy_counter = 0;
     const uint64_t check0 =
         mcu::mcu_chain_compute_check(mcu::kMcuChainMagic, 0ull, &dummy_counter);

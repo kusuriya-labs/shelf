@@ -34,6 +34,10 @@ __host__ __device__ inline uint64_t mcu_chain_compute_check(
     return magic ^ target ^ reinterpret_cast<uintptr_t>(ctr) ^ kMcuChainCheckSalt;
 }
 
+__host__ __device__ constexpr bool mcu_chain_pending(uint64_t completed, uint64_t target) noexcept {
+    return (completed - target) >> 63u;
+}
+
 #if defined(__HIP_DEVICE_COMPILE__)
 
 __device__ __forceinline__ const McuChainRec* mcu_chain_rec_ptr() noexcept {
@@ -55,8 +59,8 @@ __device__ __forceinline__ void mcu_chain_wait() noexcept {
     if (threadIdx.x == 0u && threadIdx.y == 0u && threadIdx.z == 0u) {
         const uint32_t nblk = gridDim.x * gridDim.y * gridDim.z;
         uint32_t polls = 0u;
-        while (__hip_atomic_load(r->ctr, __ATOMIC_RELAXED,
-                                 __HIP_MEMORY_SCOPE_AGENT) < r->target) {
+        while (mcu_chain_pending(__hip_atomic_load(r->ctr, __ATOMIC_RELAXED,
+                                 __HIP_MEMORY_SCOPE_AGENT), r->target)) {
             if (polls < kMcuChainFastPolls || nblk <= kMcuChainTinyGridBlocks) {
                 __builtin_amdgcn_s_sleep(1);
             } else if (nblk <= kMcuChainSmallGridBlocks) {
@@ -94,8 +98,8 @@ __device__ __forceinline__ void mcu_chain_wait_1d() noexcept {
     if (threadIdx.x == 0u) {
         const uint32_t nblk = gridDim.x;
         uint32_t polls = 0u;
-        while (__hip_atomic_load(r->ctr, __ATOMIC_RELAXED,
-                                 __HIP_MEMORY_SCOPE_AGENT) < r->target) {
+        while (mcu_chain_pending(__hip_atomic_load(r->ctr, __ATOMIC_RELAXED,
+                                 __HIP_MEMORY_SCOPE_AGENT), r->target)) {
             if (polls < kMcuChainFastPolls || nblk <= kMcuChainTinyGridBlocks) {
                 __builtin_amdgcn_s_sleep(1);
             } else if (nblk <= kMcuChainSmallGridBlocks) {
