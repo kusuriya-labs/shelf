@@ -191,6 +191,7 @@ struct McuBatchDecodeRuntime {
     uint32_t last_bind_vocab = 0u;
     uint32_t last_bind_hidden = 0u;
     uint32_t last_bind_max_unique = 0u;
+    uint32_t active_batch_grid = kBatchGrid;
     bool last_bind_full = false;
     bool bindings_uploaded = false;
 
@@ -208,7 +209,23 @@ struct McuBatchDecodeRuntime {
             return Status::hip_error("hipStreamCreateWithFlags(mcu batch decode)",
                                      "create failed", __FILE__, __LINE__);
         }
-        auto part = mcu::GpuMcuCuPartition::create(dev, mcu::kMultiReqR9700McuWgps);
+        const mcu::GpuMcuWorkerImage img_bd_g124 = mcu::gpu_mcu_qwen4_batch_decode_image();
+        const mcu::GpuMcuWorkerImage img_bd_g128 = mcu::gpu_mcu_qwen4_batch_decode_g128_image();
+        const mcu::GpuMcuWorkerImage img_hs = mcu::gpu_mcu_head_screen_image();
+
+        bool use_shared_wgp = false;
+        if (mcu::gpu_mcu_shared_wgp_env_enabled()) {
+            auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuQwen4FsmDynamicLdsBytes);
+            use_shared_wgp = fsm_res.ok() && mcu::gpu_mcu_coop_image_fits(
+                dev, img_bd_g128, {mcu::kGpuMcuQwen4BatchDecodeRotG4G128Symbol,
+                                   mcu::kGpuMcuQwen4BatchDecodeBf16G128Symbol,
+                                   mcu::kGpuMcuQwen4BatchDecodeFp8G128Symbol},
+                krn::kQwen4_35bGrid, &fsm_res.value());
+        }
+        active_batch_grid = use_shared_wgp ? krn::kQwen4_35bGrid : kBatchGrid;
+
+        auto part = mcu::GpuMcuCuPartition::create(
+            dev, mcu::kMultiReqR9700McuWgps, use_shared_wgp);
         if (!part.ok()) { (void)shutdown(); return part.status(); }
         partition = part.release();
 
@@ -218,37 +235,44 @@ struct McuBatchDecodeRuntime {
         if (!q.ok()) { (void)shutdown(); return q.status(); }
         queue = q.release();
 
-        const mcu::GpuMcuWorkerImage img_bd = mcu::gpu_mcu_qwen4_batch_decode_image();
-        const mcu::GpuMcuWorkerImage img_hs = mcu::gpu_mcu_head_screen_image();
+        const mcu::GpuMcuWorkerImage img_bd = use_shared_wgp ? img_bd_g128 : img_bd_g124;
+        const char* sym_rotg4 = use_shared_wgp ? mcu::kGpuMcuQwen4BatchDecodeRotG4G128Symbol
+                                         : mcu::kGpuMcuQwen4BatchDecodeRotG4G124Symbol;
+        const char* sym_bf16 = use_shared_wgp ? mcu::kGpuMcuQwen4BatchDecodeBf16G128Symbol
+                                        : mcu::kGpuMcuQwen4BatchDecodeBf16G124Symbol;
+        const char* sym_fp8 = use_shared_wgp ? mcu::kGpuMcuQwen4BatchDecodeFp8G128Symbol
+                                       : mcu::kGpuMcuQwen4BatchDecodeFp8G124Symbol;
 
-        hipModule_t module = nullptr;
-        if (hipModuleLoadData(&module, img_bd.data) != hipSuccess) {
-            return Status::invalid_state("cannot inspect MCU decode workers", __FILE__, __LINE__);
-        }
-        bool fits = partition.worker_wgp_count() == mcu::kMultiReqR9700WorkerWgps;
-        for (const auto* symbol : {mcu::kGpuMcuQwen4BatchDecodeRotG4G124Symbol,
-                                   mcu::kGpuMcuQwen4BatchDecodeBf16G124Symbol,
-                                   mcu::kGpuMcuQwen4BatchDecodeFp8G124Symbol}) {
-            hipFunction_t fn = nullptr;
-            int blocks = 0;
-            if (hipModuleGetFunction(&fn, module, symbol) != hipSuccess ||
-                hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, 256, 0) != hipSuccess ||
-                blocks < static_cast<int>(mcu::kMultiReqR9700MaxCoopPerWgp)) {
-                fits = false;
-                break;
+        if (!use_shared_wgp) {
+            hipModule_t module = nullptr;
+            if (hipModuleLoadData(&module, img_bd.data) != hipSuccess) {
+                (void)shutdown();
+                return Status::invalid_state("cannot inspect MCU decode workers", __FILE__, __LINE__);
+            }
+            bool fits = partition.worker_wgp_count() == mcu::kMultiReqR9700WorkerWgps;
+            for (const auto* symbol : {sym_rotg4, sym_bf16, sym_fp8}) {
+                hipFunction_t fn = nullptr;
+                int blocks = 0;
+                if (hipModuleGetFunction(&fn, module, symbol) != hipSuccess ||
+                    hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, 256, 0) != hipSuccess ||
+                    blocks < static_cast<int>(mcu::kMultiReqR9700MaxCoopPerWgp)) {
+                    fits = false;
+                    break;
+                }
+            }
+            if (hipModuleUnload(module) != hipSuccess || !fits) {
+                (void)shutdown();
+                return Status::invalid_state("MCU decode grid exceeds worker capacity", __FILE__, __LINE__);
             }
         }
-        if (hipModuleUnload(module) != hipSuccess || !fits) {
-            return Status::invalid_state("MCU decode grid exceeds worker capacity", __FILE__, __LINE__);
-        }
         auto r0 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd.data, img_bd.bytes, mcu::kGpuMcuQwen4BatchDecodeRotG4G124Symbol);
+            queue, img_bd.data, img_bd.bytes, sym_rotg4);
         auto r1 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd.data, img_bd.bytes, mcu::kGpuMcuQwen4BatchDecodeBf16G124Symbol);
+            queue, img_bd.data, img_bd.bytes, sym_bf16);
         auto r2 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd.data, img_bd.bytes, mcu::kGpuMcuQwen4BatchDecodeFp8G124Symbol);
+            queue, img_bd.data, img_bd.bytes, sym_fp8);
         auto r3 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd.data, img_bd.bytes, mcu::kGpuMcuQwen4BatchDecodeFinalizeSymbol);
+            queue, img_bd_g124.data, img_bd_g124.bytes, mcu::kGpuMcuQwen4BatchDecodeFinalizeSymbol);
         auto r4 = mcu::GpuMcuAqlCodeObject::load_memory(
             queue, img_hs.data, img_hs.bytes, mcu::kGpuMcuHeadScreenRotatePrepSymbol);
         auto r5 = mcu::GpuMcuAqlCodeObject::load_memory(
@@ -386,9 +410,9 @@ struct McuBatchDecodeRuntime {
 
         const mcu::AqlMemoryPolicy wp = mcu::kMcuAgentAqlPolicy;
         std::array<mcu::McuKernelVariantDesc, kBatchVariants> h_vars{
-            mcu::make_kernel_variant(0u, co_decode_rotg4.metadata(), 0u, 256u, kBatchGrid, wp),
-            mcu::make_kernel_variant(1u, co_decode_bf16.metadata(), 0u, 256u, kBatchGrid, wp),
-            mcu::make_kernel_variant(2u, co_decode_fp8.metadata(), 0u, 256u, kBatchGrid, wp),
+            mcu::make_kernel_variant(0u, co_decode_rotg4.metadata(), 0u, 256u, active_batch_grid, wp),
+            mcu::make_kernel_variant(1u, co_decode_bf16.metadata(), 0u, 256u, active_batch_grid, wp),
+            mcu::make_kernel_variant(2u, co_decode_fp8.metadata(), 0u, 256u, active_batch_grid, wp),
             mcu::make_kernel_variant(3u, co_finalize.metadata(), 0u, 256u, 1u, wp),
             mcu::make_kernel_variant(4u, co_hs_rot_prep.metadata(), 0u, 128u, 4u, wp,
                                      mcu::AqlHiddenArgsPolicy::IfFits, 16u, 1u),
@@ -443,7 +467,7 @@ struct McuBatchDecodeRuntime {
         cfg.output_base = reinterpret_cast<uint64_t>(output_dummy);
         cfg.timestamps_base = reinterpret_cast<uint64_t>(timestamps_dummy);
         cfg.template_source = 1u;
-        cfg.lds_budget_bytes = 2048u;
+        cfg.lds_budget_bytes = mcu::kGpuMcuQwen4FsmDynamicLdsBytes;
         cfg.barrier = 1u;
         cfg.prepared_enabled = 1u;
         cfg.idle_sleep = 1u;
@@ -785,7 +809,7 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
         }
         if (full_mcu_tail) {
             h_bind[0].variant_id = decode_var;
-            h_bind[0].workgroup_count_x = kBatchGrid;
+            h_bind[0].workgroup_count_x = rt->active_batch_grid;
             h_bind[1].variant_id = 4u;
             h_bind[1].workgroup_count_x = rows;
             h_bind[1].workgroup_count_y = hidden >> 7u;
@@ -801,7 +825,7 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
             h_bind[6].workgroup_count_x = 1u;
         } else {
             h_bind[8].variant_id = decode_var;
-            h_bind[8].workgroup_count_x = kBatchGrid;
+            h_bind[8].workgroup_count_x = rt->active_batch_grid;
         }
         if (hipMemcpyAsync(rt->bindings, h_bind.data(), sizeof(h_bind),
                            hipMemcpyHostToDevice, stream) != hipSuccess) {

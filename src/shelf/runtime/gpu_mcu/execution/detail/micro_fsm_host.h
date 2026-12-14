@@ -398,8 +398,14 @@ Status GpuMcuFsm::start() {
         build_aql_launch_metadata(slot, meta.kernarg_segment_size, 1u, 1u, 1u, 256u);
         const GpuAqlPacketTemplate pkt =
             build_aql_packet_template(desc, kMcuSystemAqlPolicy);
+        constexpr uint32_t kLaunchPending = 2u;
+        std::atomic_ref<uint32_t> started(host_state_->started);
+        started.store(kLaunchPending, std::memory_order_release);
         const Status sub = control_queue_.submit_host(&pkt, 1u);
-        if (!sub.ok()) return sub;
+        if (!sub.ok()) {
+            started.store(0u, std::memory_order_release);
+            return sub;
+        }
     } else {
         (void)hipGetLastError();
         gpu_mcu_fsm_kernel<<<1, 256, lds_bytes_, control_stream_>>>(device_state_);
@@ -410,7 +416,7 @@ Status GpuMcuFsm::start() {
     launched_ = true;
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
-    while (load_u32(&host_state_->started) == 0u) {
+    while (!running()) {
         if (std::chrono::steady_clock::now() >= deadline) {
             return Status::invalid_state("fsm did not start", __FILE__, __LINE__);
         }
@@ -454,7 +460,7 @@ Status GpuMcuFsm::wait_plans(uint64_t count, uint32_t timeout_ms) const {
 }
 
 bool GpuMcuFsm::running() const noexcept {
-    return host_state_ != nullptr && load_u32(&host_state_->started) != 0u;
+    return host_state_ != nullptr && load_u32(&host_state_->started) == 1u;
 }
 
 McuSupervisorState GpuMcuFsm::supervisor() const noexcept {
@@ -614,7 +620,9 @@ Status GpuMcuFsm::shutdown() noexcept {
                 std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
             while (control_queue_.host_consumed_index() <
                    control_queue_.host_queued_index()) {
-                if (std::chrono::steady_clock::now() >= drain_deadline) break;
+                if (std::chrono::steady_clock::now() >= drain_deadline) {
+                    return Status::invalid_state("fsm control queue did not drain", __FILE__, __LINE__);
+                }
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
             }
         } else if (hipStreamSynchronize(control_stream_) != hipSuccess) {

@@ -32,10 +32,17 @@ inline constexpr const char* kGpuMcuQwen4BatchDecodeBf16G124Symbol =
     "shelf_gpu_mcu_qwen4_35b_batch_decode_bf16_g124";
 inline constexpr const char* kGpuMcuQwen4BatchDecodeFp8G124Symbol =
     "shelf_gpu_mcu_qwen4_35b_batch_decode_fp8_g124";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeRotG4G128Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4_g128";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeBf16G128Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_bf16_g128";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeFp8G128Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_fp8_g128";
 inline constexpr const char* kGpuMcuQwen4BatchDecodeFinalizeSymbol =
     "shelf_gpu_mcu_qwen4_35b_batch_decode_finalize";
 
 GpuMcuWorkerImage gpu_mcu_qwen4_batch_decode_image();
+GpuMcuWorkerImage gpu_mcu_qwen4_batch_decode_g128_image();
 
 #if defined(__HIPCC__)
 #define SHELF_GPU_MCU_HD __host__ __device__

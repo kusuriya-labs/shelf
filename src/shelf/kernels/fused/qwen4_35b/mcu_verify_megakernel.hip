@@ -1413,7 +1413,11 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
         const bool has_table = is_int8_w32
             ? (ew.payload.block.codes != nullptr && ew.payload.block.scales != nullptr)
             : (ew.format == kEncBf16 && ew.payload.bf16.data != nullptr);
+#if defined(SHELF_QWEN4_35B_BATCH_DECODE_G128)
+        bool all_valid = has_table && m_count >= 1u && m_count <= 4u;
+#else
         bool all_valid = has_table && m_count >= 2u && m_count <= kQwen4_35bVerifyMaxM;
+#endif
         if (all_valid) {
             for (uint32_t m = 0u; m < m_count; ++m) {
                 const int32_t tok = args.token_ids[m];
@@ -1665,6 +1669,27 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                         lin_in_off = kQwen4_35bVerifyOffUnion + kQwen4_35bVerifyGdnOffGated;
                         lin_in_m_stride = kQwen4_35bVerifyGdnTokStride / 2u;
                     } else {
+#if defined(SHELF_QWEN4_35B_BATCH_DECODE_G128)
+                        const bool has_slots = uniform_bool(args.slots != nullptr);
+                        bool distinct_slots = has_slots;
+                        if (distinct_slots) {
+                            for (uint32_t a = 0u; a < m_p; ++a) {
+                                const uint32_t sa = uniform_u32(args.slots[a]);
+                                for (uint32_t b = a + 1u; b < m_p; ++b) {
+                                    if (sa == uniform_u32(args.slots[b])) distinct_slots = false;
+                                }
+                            }
+                        }
+                        distinct_slots = uniform_bool(distinct_slots);
+                        const uint32_t q_iters = distinct_slots ? 1u : m_p;
+                        for (uint32_t m_q = 0u; m_q < q_iters; ++m_q) {
+                            const uint32_t bn = distinct_slots ? m_p : 1u;
+                            const uint64_t alo = distinct_slots ? 0x0003020100ull : static_cast<uint64_t>(m_q);
+                            mcu_run_qsa_core_batch<kKvDType>(
+                                args, ld, s, s.base_epoch, scalar_live_u32(cta),
+                                vector_live_u32(p_tid), bn, alo, !has_slots);
+                        }
+#else
                         const uint32_t pos0 = uniform_u32(args.positions != nullptr ? args.positions[0] : 0u);
                         const uint32_t posl = uniform_u32(args.positions != nullptr ? args.positions[m_p - 1u] : (m_p - 1u));
                         const uint32_t c0 = (pos0 + 1u) / args.qsa_compress_ratio;
@@ -1680,6 +1705,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                                 args, ld, s, s.base_epoch, scalar_live_u32(cta),
                                 vector_live_u32(p_tid), bn, alo, same_slot_batch);
                         }
+#endif
                         w_idx = ld.w_attn3;
                         lin_in_off = kQwen4_35bVerifyOffUnion + kQwen4_35bVerifyQsaTokOffAttnGated;
                         lin_in_m_stride = kQwen4_35bVerifyQsaTokStride / 2u;
@@ -2920,6 +2946,22 @@ __device__ __forceinline__ void mcu_verify_dispatch(const Qwen4_35bMegakernelArg
     }
 }
 
+#if defined(SHELF_QWEN4_35B_BATCH_DECODE_G128)
+extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
+void shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4_g128(const Qwen4_35bMegakernelArgs* in_args) {
+    mcu_verify_dispatch<KVCacheDType::ROTG4>(in_args);
+}
+
+extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
+void shelf_gpu_mcu_qwen4_35b_batch_decode_bf16_g128(const Qwen4_35bMegakernelArgs* in_args) {
+    mcu_verify_dispatch<KVCacheDType::BF16>(in_args);
+}
+
+extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
+void shelf_gpu_mcu_qwen4_35b_batch_decode_fp8_g128(const Qwen4_35bMegakernelArgs* in_args) {
+    mcu_verify_dispatch<KVCacheDType::FP8_E4M3>(in_args);
+}
+#else
 extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
 void shelf_gpu_mcu_qwen4_35b_verify_rotg4_g124(const Qwen4_35bMegakernelArgs* in_args) {
     mcu_verify_dispatch<KVCacheDType::ROTG4>(in_args);
@@ -2934,6 +2976,7 @@ extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_pe
 void shelf_gpu_mcu_qwen4_35b_verify_fp8_g124(const Qwen4_35bMegakernelArgs* in_args) {
     mcu_verify_dispatch<KVCacheDType::FP8_E4M3>(in_args);
 }
+#endif
 
 }  // namespace
 }  // namespace shelf::kernel

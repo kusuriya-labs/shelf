@@ -1,7 +1,10 @@
 #include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
+#include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <utility>
 
@@ -46,6 +49,139 @@ Status readback_exact(uint32_t bit_count,
     return Status::make_ok();
 }
 
+uint32_t align_up_u32(uint32_t v, uint32_t g) noexcept {
+    if (g <= 1u) return v;
+    return ((v + g - 1u) / g) * g;
+}
+
+}
+
+bool gpu_mcu_shared_wgp_env_enabled() noexcept {
+    const char* env = std::getenv("SHELF_MCU_SHARED_WGP");
+    return env != nullptr && std::strcmp(env, "1") == 0;
+}
+
+GpuMcuSharedWgpCapacity gpu_mcu_compute_shared_wgp_capacity(
+    uint32_t total_wgps,
+    uint32_t mcu_wgps,
+    const GpuMcuSharedWgpKernelResource& mcu_res,
+    const GpuMcuSharedWgpKernelResource& worker_res,
+    uint32_t req_blocks) noexcept {
+    GpuMcuSharedWgpCapacity out{};
+    out.total_wgps = total_wgps;
+    out.mcu_wgps = mcu_wgps;
+    const auto valid = [](const GpuMcuSharedWgpKernelResource& r) {
+        return r.threads_per_block == 256u && r.vgpr_count > 0u && r.vgpr_count <= 256u &&
+               r.lds_bytes <= kGpuMcuR9700LdsPerWgpBytes && r.max_blocks_per_wgp > 0u;
+    };
+    if (total_wgps != 32u || mcu_wgps != 1u || !valid(mcu_res) || !valid(worker_res)) {
+        return out;
+    }
+
+    constexpr uint32_t waves = 256u / kGpuMcuR9700WaveSize / kGpuMcuR9700SimdsPerWgp;
+    const auto vgprs = [](const GpuMcuSharedWgpKernelResource& r) {
+        return waves * align_up_u32(r.vgpr_count, kGpuMcuR9700VgprGranule);
+    };
+    const uint32_t worker_lds = align_up_u32(worker_res.lds_bytes, kGpuMcuR9700LdsGranuleBytes);
+    const uint32_t mcu_lds = align_up_u32(mcu_res.lds_bytes, kGpuMcuR9700LdsGranuleBytes);
+    const auto capacity = [&](uint32_t used_waves, uint32_t used_vgprs,
+                              uint32_t used_lds, uint32_t limit) {
+        const uint32_t by_wave = (kGpuMcuR9700MaxWavesPerSimd - used_waves) / waves;
+        const uint32_t by_vgpr = (kGpuMcuR9700VgprsPerSimd - used_vgprs) / vgprs(worker_res);
+        const uint32_t by_lds = worker_lds == 0u ? by_wave :
+            (kGpuMcuR9700LdsPerWgpBytes - used_lds) / worker_lds;
+        return std::min({limit, worker_res.max_blocks_per_wgp, by_wave, by_vgpr, by_lds});
+    };
+    out.exclusive_worker_wgps = total_wgps - mcu_wgps;
+    out.worker_blocks_per_exclusive_wgp = capacity(0u, 0u, 0u, 5u);
+    out.shared_wgp_worker_blocks = capacity(waves, vgprs(mcu_res), mcu_lds, 3u);
+    out.total_coop_capacity = out.exclusive_worker_wgps * out.worker_blocks_per_exclusive_wgp +
+                              mcu_wgps * out.shared_wgp_worker_blocks;
+    out.safe_for_shared_wgp = out.shared_wgp_worker_blocks > 0u && req_blocks > 0u &&
+                              req_blocks <= out.total_coop_capacity;
+    return out;
+}
+
+bool gpu_mcu_coop_image_fits(
+    int device, const GpuMcuWorkerImage& image,
+    std::initializer_list<const char*> symbols, uint32_t req_blocks,
+    const GpuMcuSharedWgpKernelResource* shared_fsm) {
+    hipDeviceProp_t prop{};
+    int current = -1;
+    if (!image.data || !image.bytes || !symbols.size() || !req_blocks ||
+        hipGetDevice(&current) != hipSuccess || current != device ||
+        hipGetDeviceProperties(&prop, device) != hipSuccess ||
+        prop.multiProcessorCount != 32 || prop.warpSize != 32 ||
+        std::strncmp(prop.gcnArchName, "gfx1201", 7) != 0) return false;
+    hipModule_t mod = nullptr;
+    if (hipModuleLoadData(&mod, image.data) != hipSuccess) return false;
+    const bool fits = std::all_of(symbols.begin(), symbols.end(), [&](const char* sym) {
+        auto worker = gpu_mcu_query_hsaco_kernel_resource(mod, sym, 256u);
+        if (!worker.ok()) return false;
+        if (!shared_fsm) return req_blocks <= 31u * worker.value().max_blocks_per_wgp;
+        return gpu_mcu_compute_shared_wgp_capacity(
+            32u, 1u, *shared_fsm, worker.value(), req_blocks).safe_for_shared_wgp;
+    });
+    return hipModuleUnload(mod) == hipSuccess && fits;
+}
+
+Result<GpuMcuSharedWgpKernelResource> gpu_mcu_query_hsaco_kernel_resource(
+    hipModule_t module,
+    const char* symbol,
+    uint32_t threads_per_block,
+    uint32_t dynamic_lds_bytes) {
+    if (module == nullptr || symbol == nullptr || threads_per_block == 0u) {
+        return Status::invalid_argument("invalid kernel resource query arguments",
+                                        __FILE__, __LINE__);
+    }
+    hipFunction_t fn = nullptr;
+    if (hipModuleGetFunction(&fn, module, symbol) != hipSuccess) {
+        return Status::hip_error("hipModuleGetFunction", "symbol lookup failed",
+                                 __FILE__, __LINE__);
+    }
+    int num_regs = 0;
+    int static_lds = 0;
+    int max_blocks = 0;
+    if (hipFuncGetAttribute(&num_regs, HIP_FUNC_ATTRIBUTE_NUM_REGS, fn) != hipSuccess ||
+        hipFuncGetAttribute(&static_lds, HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn) != hipSuccess ||
+        hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(
+            &max_blocks, fn, static_cast<int>(threads_per_block),
+            static_cast<std::size_t>(dynamic_lds_bytes)) != hipSuccess) {
+        return Status::hip_error("hipFuncGetAttribute/Occupancy", "query failed",
+                                 __FILE__, __LINE__);
+    }
+    if (num_regs <= 0 || num_regs > 256 || static_lds < 0 || max_blocks <= 0 ||
+        static_cast<uint64_t>(static_lds) + dynamic_lds_bytes > kGpuMcuR9700LdsPerWgpBytes) {
+        return Status::invalid_state("invalid kernel resource attribute", __FILE__, __LINE__);
+    }
+    GpuMcuSharedWgpKernelResource out{};
+    out.threads_per_block = threads_per_block;
+    out.vgpr_count = static_cast<uint32_t>(num_regs);
+    out.lds_bytes = static_cast<uint32_t>(static_lds) + dynamic_lds_bytes;
+    out.max_blocks_per_wgp = static_cast<uint32_t>(max_blocks);
+    return out;
+}
+
+Result<GpuMcuSharedWgpKernelResource> gpu_mcu_query_fsm_kernel_resource(
+    uint32_t dynamic_lds_bytes) {
+    const GpuMcuWorkerImage img = gpu_mcu_fsm_kernel_image();
+    if (img.data == nullptr || img.bytes == 0u) {
+        return Status::invalid_state("missing embedded micro_fsm HSACO", __FILE__, __LINE__);
+    }
+    hipModule_t mod = nullptr;
+    if (hipModuleLoadData(&mod, img.data) != hipSuccess) {
+        return Status::hip_error("hipModuleLoadData(micro_fsm)", "load failed",
+                                 __FILE__, __LINE__);
+    }
+    auto res = gpu_mcu_query_hsaco_kernel_resource(
+        mod, kGpuMcuFsmKernelSymbol, 256u, dynamic_lds_bytes);
+    const hipError_t uerr = hipModuleUnload(mod);
+    if (!res.ok()) return res.status();
+    if (uerr != hipSuccess) {
+        return Status::hip_error("hipModuleUnload(micro_fsm)", "unload failed",
+                                 __FILE__, __LINE__);
+    }
+    return res;
 }
 
 Result<GpuMcuMaskSemantics> gpu_mcu_probe_mask_semantics(int device) {
@@ -102,8 +238,10 @@ void GpuMcuCuPartition::move_from(GpuMcuCuPartition& other) noexcept {
     hsa_cu_bit_count_ = other.hsa_cu_bit_count_;
     control_wgp_count_ = other.control_wgp_count_;
     worker_wgp_count_ = other.worker_wgp_count_;
+    exclusive_worker_wgp_count_ = other.exclusive_worker_wgp_count_;
     control_cu_count_ = other.control_cu_count_;
     worker_cu_count_ = other.worker_cu_count_;
+    shared_wgp_ = other.shared_wgp_;
     hip_control_mask_ = std::move(other.hip_control_mask_);
     hip_worker_mask_ = std::move(other.hip_worker_mask_);
     hsa_control_cu_mask_ = std::move(other.hsa_control_cu_mask_);
@@ -111,6 +249,7 @@ void GpuMcuCuPartition::move_from(GpuMcuCuPartition& other) noexcept {
     control_stream_ = other.control_stream_;
     worker_stream_ = other.worker_stream_;
     other.device_ = -1;
+    other.shared_wgp_ = false;
     other.control_stream_ = nullptr;
     other.worker_stream_ = nullptr;
 }
@@ -138,10 +277,14 @@ Status GpuMcuCuPartition::shutdown() noexcept {
     hip_worker_mask_.clear();
     hsa_control_cu_mask_.clear();
     hsa_worker_cu_mask_.clear();
+    shared_wgp_ = false;
     return first;
 }
 
-Result<GpuMcuCuPartition> GpuMcuCuPartition::create(int device, uint32_t control_wgps) {
+Result<GpuMcuCuPartition> GpuMcuCuPartition::create(
+    int device,
+    uint32_t control_wgps,
+    bool shared_wgp) {
     if (device < 0) {
         return Status::invalid_argument("device must be >= 0", __FILE__, __LINE__);
     }
@@ -174,35 +317,55 @@ Result<GpuMcuCuPartition> GpuMcuCuPartition::create(int device, uint32_t control
     std::vector<uint32_t> hip_control(hip_words, 0u);
     std::vector<uint32_t> hip_worker(hip_words, 0u);
     for (uint32_t unit = 0; unit < units; ++unit) {
-        set_bit(unit < control_wgps ? hip_control : hip_worker, unit);
+        if (unit < control_wgps) set_bit(hip_control, unit);
+        if (shared_wgp || unit >= control_wgps) set_bit(hip_worker, unit);
     }
 
     const uint32_t cu_words = (cu_count + 31u) / 32u;
     std::vector<uint32_t> hsa_control(cu_words, 0u);
     std::vector<uint32_t> hsa_worker(cu_words, 0u);
+    const uint32_t control_cus = control_wgps * kGpuMcuCusPerWgp;
     for (uint32_t cu = 0; cu < cu_count; ++cu) {
-        set_bit(cu < control_wgps * kGpuMcuCusPerWgp ? hsa_control : hsa_worker, cu);
+        if (cu < control_cus) set_bit(hsa_control, cu);
+        if (shared_wgp || cu >= control_cus) set_bit(hsa_worker, cu);
     }
 
+    const uint32_t expected_worker_wgps = shared_wgp ? units : (units - control_wgps);
+    const uint32_t expected_worker_cus = shared_wgp ? cu_count : (cu_count - control_cus);
     if (count_bits(hip_control) != control_wgps ||
-        count_bits(hip_worker) != units - control_wgps) {
+        count_bits(hip_worker) != expected_worker_wgps) {
         return Status::invalid_state("invalid HIP mask construction", __FILE__, __LINE__);
     }
-    if (count_bits(hsa_control) != control_wgps * kGpuMcuCusPerWgp ||
-        count_bits(hsa_worker) != cu_count - control_wgps * kGpuMcuCusPerWgp) {
+    if (count_bits(hsa_control) != control_cus ||
+        count_bits(hsa_worker) != expected_worker_cus) {
         return Status::invalid_state("invalid HSA CU mask construction", __FILE__,
                                      __LINE__);
     }
-    for (uint32_t i = 0; i < hip_words; ++i) {
-        if ((hip_control[i] & hip_worker[i]) != 0u) {
-            return Status::invalid_state("HIP control and worker masks overlap",
-                                         __FILE__, __LINE__);
+    if (!shared_wgp) {
+        for (uint32_t i = 0; i < hip_words; ++i) {
+            if ((hip_control[i] & hip_worker[i]) != 0u) {
+                return Status::invalid_state("HIP control and worker masks overlap",
+                                             __FILE__, __LINE__);
+            }
         }
-    }
-    for (uint32_t i = 0; i < cu_words; ++i) {
-        if ((hsa_control[i] & hsa_worker[i]) != 0u) {
-            return Status::invalid_state("HSA control and worker CU masks overlap",
-                                         __FILE__, __LINE__);
+        for (uint32_t i = 0; i < cu_words; ++i) {
+            if ((hsa_control[i] & hsa_worker[i]) != 0u) {
+                return Status::invalid_state("HSA control and worker CU masks overlap",
+                                             __FILE__, __LINE__);
+            }
+        }
+    } else {
+        for (uint32_t i = 0; i < hip_words; ++i) {
+            if ((hip_control[i] & hip_worker[i]) != hip_control[i]) {
+                return Status::invalid_state("shared WGP worker HIP mask must cover control",
+                                             __FILE__, __LINE__);
+            }
+        }
+        for (uint32_t i = 0; i < cu_words; ++i) {
+            if ((hsa_control[i] & hsa_worker[i]) != hsa_control[i]) {
+                return Status::invalid_state("shared WGP worker HSA mask must cover control",
+                                             __FILE__, __LINE__);
+            }
         }
     }
     if (!aql_cu_mask_is_wgp_paired(hsa_control.data(), cu_count) ||
@@ -218,9 +381,11 @@ Result<GpuMcuCuPartition> GpuMcuCuPartition::create(int device, uint32_t control
     out.hsa_cu_count_ = cu_count;
     out.hsa_cu_bit_count_ = cu_words * 32u;
     out.control_wgp_count_ = control_wgps;
-    out.worker_wgp_count_ = units - control_wgps;
-    out.control_cu_count_ = control_wgps * kGpuMcuCusPerWgp;
-    out.worker_cu_count_ = cu_count - control_wgps * kGpuMcuCusPerWgp;
+    out.worker_wgp_count_ = expected_worker_wgps;
+    out.exclusive_worker_wgp_count_ = units - control_wgps;
+    out.control_cu_count_ = control_cus;
+    out.worker_cu_count_ = expected_worker_cus;
+    out.shared_wgp_ = shared_wgp;
     out.hip_control_mask_ = std::move(hip_control);
     out.hip_worker_mask_ = std::move(hip_worker);
     out.hsa_control_cu_mask_ = std::move(hsa_control);

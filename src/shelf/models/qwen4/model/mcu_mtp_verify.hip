@@ -312,7 +312,33 @@ struct McuMtpVerifyRuntime {
             return Status::hip_error("hipStreamCreateWithFlags(mcu mtp copy)",
                                      "create failed", __FILE__, __LINE__);
         }
-        auto part = mcu::GpuMcuCuPartition::create(dev, 1u);
+        const mcu::GpuMcuWorkerImage img_v = mcu::gpu_mcu_qwen4_verify_image();
+        const mcu::GpuMcuWorkerImage img_d = mcu::gpu_mcu_qwen4_mtp_draft_image();
+        const mcu::GpuMcuWorkerImage img_hs = mcu::gpu_mcu_head_screen_image();
+        const mcu::GpuMcuWorkerImage img_mtp = mcu::gpu_mcu_mtp_batch_ops_image();
+        const mcu::GpuMcuWorkerImage img_rec = mcu::gpu_mcu_gdn_recurrence_image();
+        const mcu::GpuMcuWorkerImage img_ple = mcu::gpu_mcu_ple_gather_image();
+
+        bool use_shared_wgp = false;
+        if (mcu::gpu_mcu_shared_wgp_env_enabled()) {
+            auto fits = [&](const mcu::GpuMcuSharedWgpKernelResource* res) {
+                return mcu::gpu_mcu_coop_image_fits(
+                           dev, img_v, {mcu::kGpuMcuQwen4VerifyRotG4G124Symbol,
+                                        mcu::kGpuMcuQwen4VerifyBf16G124Symbol,
+                                        mcu::kGpuMcuQwen4VerifyFp8G124Symbol},
+                           kMtpVerifyGrid, res) &&
+                       mcu::gpu_mcu_coop_image_fits(
+                           dev, img_d, {mcu::kGpuMcuQwen4MtpDraftFp8Symbol}, kMtpVerifyGrid, res);
+            };
+            auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuQwen4FsmDynamicLdsBytes);
+            use_shared_wgp = fsm_res.ok() && fits(&fsm_res.value());
+            if (!use_shared_wgp && !fits(nullptr)) {
+                (void)shutdown();
+                return Status::invalid_state("MCU MTP grid exceeds worker capacity", __FILE__, __LINE__);
+            }
+        }
+
+        auto part = mcu::GpuMcuCuPartition::create(dev, 1u, use_shared_wgp);
         if (!part.ok()) { (void)shutdown(); return part.status(); }
         partition = part.release();
 
@@ -321,13 +347,6 @@ struct McuMtpVerifyRuntime {
             partition.hsa_worker_cu_mask_view());
         if (!q.ok()) { (void)shutdown(); return q.status(); }
         queue = q.release();
-
-        const mcu::GpuMcuWorkerImage img_v = mcu::gpu_mcu_qwen4_verify_image();
-        const mcu::GpuMcuWorkerImage img_d = mcu::gpu_mcu_qwen4_mtp_draft_image();
-        const mcu::GpuMcuWorkerImage img_hs = mcu::gpu_mcu_head_screen_image();
-        const mcu::GpuMcuWorkerImage img_mtp = mcu::gpu_mcu_mtp_batch_ops_image();
-        const mcu::GpuMcuWorkerImage img_rec = mcu::gpu_mcu_gdn_recurrence_image();
-        const mcu::GpuMcuWorkerImage img_ple = mcu::gpu_mcu_ple_gather_image();
 
         auto r0 = mcu::GpuMcuAqlCodeObject::load_memory(
             queue, img_v.data, img_v.bytes, mcu::kGpuMcuQwen4VerifyRotG4G124Symbol);
@@ -636,7 +655,7 @@ struct McuMtpVerifyRuntime {
         cfg.output_base = reinterpret_cast<uint64_t>(output_dummy);
         cfg.timestamps_base = reinterpret_cast<uint64_t>(timestamps_dummy);
         cfg.template_source = 1u;
-        cfg.lds_budget_bytes = 2048u;
+        cfg.lds_budget_bytes = mcu::kGpuMcuQwen4FsmDynamicLdsBytes;
         cfg.barrier = 1u;
         cfg.prepared_enabled = 1u;
         cfg.idle_sleep = 1u;

@@ -135,4 +135,102 @@ theorem r9700_masks_valid :
     isWgpPairedMask64 r9700WorkerMask = true := by
   decide
 
+/-! ## 共有 WGP モード（A-407: 全 32 WGP 開放＋MCU 1 CTA 先行常駐）の容量安全条件 -/
+
+/-- 共有 WGP モード構成。MCU を先行常駐させた WGP 上の残余ワーカー同時常駐枠 `sharedWgpWorkerBlocks` を明示する。 -/
+structure SharedWgpConfig where
+  totalWgps : Nat
+  mcuWgps : Nat
+  maxCoopBlocksPerWgp : Nat
+  sharedWgpWorkerBlocks : Nat
+  deriving DecidableEq, Repr
+
+/-- ワーカー専用 WGP 数（`totalWgps - mcuWgps`）。 -/
+def SharedWgpConfig.exclusiveWorkerWgps (cfg : SharedWgpConfig) : Nat :=
+  cfg.totalWgps - cfg.mcuWgps
+
+/-- 共有 WGP モードで同時常駐可能な協調起動ブロックの上限。 -/
+def SharedWgpConfig.sharedCoopCap (cfg : SharedWgpConfig) : Nat :=
+  cfg.exclusiveWorkerWgps * cfg.maxCoopBlocksPerWgp + cfg.mcuWgps * cfg.sharedWgpWorkerBlocks
+
+/-- 共有 WGP 構成自体の妥当性。 -/
+def SharedWgpConfig.Valid (cfg : SharedWgpConfig) : Prop :=
+  cfg.totalWgps = 32 ∧ cfg.mcuWgps = 1 ∧
+  0 < cfg.maxCoopBlocksPerWgp ∧ cfg.maxCoopBlocksPerWgp ≤ 5 ∧
+  0 < cfg.sharedWgpWorkerBlocks ∧ cfg.sharedWgpWorkerBlocks ≤ 3 ∧
+  cfg.sharedWgpWorkerBlocks ≤ cfg.maxCoopBlocksPerWgp
+
+/-- 共有 WGP モードにおける協調起動の同時常駐安全条件。 -/
+def SharedWgpCoopSafe (cfg : SharedWgpConfig) (reqBlocks : Nat) : Prop :=
+  cfg.Valid ∧ 0 < reqBlocks ∧ reqBlocks ≤ cfg.sharedCoopCap
+
+/-- 決定可能な共有 WGP 協調起動安全判定。 -/
+def checkSharedWgpCoop (cfg : SharedWgpConfig) (reqBlocks : Nat) : Bool :=
+  decide (cfg.totalWgps = 32) && decide (cfg.mcuWgps = 1) &&
+  decide (0 < cfg.maxCoopBlocksPerWgp) && decide (cfg.maxCoopBlocksPerWgp ≤ 5) &&
+  decide (0 < cfg.sharedWgpWorkerBlocks) && decide (cfg.sharedWgpWorkerBlocks ≤ 3) &&
+  decide (cfg.sharedWgpWorkerBlocks ≤ cfg.maxCoopBlocksPerWgp) &&
+  decide (0 < reqBlocks) &&
+  decide (reqBlocks ≤ cfg.sharedCoopCap)
+
+/-- 定理 3.8（共有 WGP モードの容量条件と判定の同値性） -/
+theorem checkSharedWgpCoop_iff_safe (cfg : SharedWgpConfig) (reqBlocks : Nat) :
+    checkSharedWgpCoop cfg reqBlocks = true ↔ SharedWgpCoopSafe cfg reqBlocks := by
+  unfold checkSharedWgpCoop SharedWgpCoopSafe SharedWgpConfig.Valid
+  simp [Bool.and_eq_true, and_assoc]
+
+/-- 定理 3.9（共有 WGP モードでの容量超過は必ず安全条件に違反し隔離フォールバックを要する） -/
+theorem shared_wgp_coop_unsafe_of_gt_cap (cfg : SharedWgpConfig) (reqBlocks : Nat)
+    (hGt : cfg.sharedCoopCap < reqBlocks) :
+    ¬ SharedWgpCoopSafe cfg reqBlocks := by
+  intro hSafe
+  have hLe := hSafe.2.2
+  omega
+
+/-- 定理 3.10（共有 WGP 容量は同一 WGP 単価の隔離容量以上） -/
+theorem shared_wgp_cap_ge_isolated (cfg : SharedWgpConfig) :
+    cfg.exclusiveWorkerWgps * cfg.maxCoopBlocksPerWgp ≤ cfg.sharedCoopCap := by
+  unfold SharedWgpConfig.sharedCoopCap
+  omega
+
+def aligned (n unit : Nat) : Nat := (n + unit - 1) / unit * unit
+
+def r9700SharedConfig (mcuVgpr mcuLds workerVgpr workerLds occupancy : Nat) :
+    SharedWgpConfig :=
+  let vgpr := 2 * aligned workerVgpr 24
+  let lds := aligned workerLds 1024
+  let cap := fun usedWaves usedVgpr usedLds limit =>
+    let byWave := (16 - usedWaves) / 2
+    let byVgpr := (1536 - usedVgpr) / vgpr
+    let byLds := if lds = 0 then byWave else (131072 - usedLds) / lds
+    min limit (min occupancy (min byWave (min byVgpr byLds)))
+  { totalWgps := kR9700TotalWgps, mcuWgps := kR9700DefaultMcuWgps,
+    maxCoopBlocksPerWgp := cap 0 0 0 5,
+    sharedWgpWorkerBlocks := cap 2 (2 * aligned mcuVgpr 24) (aligned mcuLds 1024) 3 }
+
+def r9700SharedWgpV120 := r9700SharedConfig 193 18432 120 12360 5
+def r9700SharedWgpV141 := r9700SharedConfig 193 18432 141 12360 4
+
+/-- 共有 WGP モードの全 64 CU ワーカーマスク。 -/
+def r9700SharedWorkerMask : BitVec 64 := 0xFFFFFFFFFFFFFFFF#64
+
+/-- 定理 3.11（R9700 共有 WGP モードの具体容量検証: v120 の 128 ブロックは安全、v141 は 127 が上限で 128 は拒否） -/
+theorem r9700_shared_wgp_instances :
+    r9700SharedWgpV120.sharedCoopCap = 158 ∧
+    SharedWgpCoopSafe r9700SharedWgpV120 158 ∧
+    ¬ SharedWgpCoopSafe r9700SharedWgpV120 159 ∧
+    checkSharedWgpCoop (r9700SharedConfig 193 18432 120 12360 4) 128 = false ∧
+    SharedWgpCoopSafe r9700SharedWgpV120 128 ∧
+    r9700SharedWgpV141.sharedCoopCap = 127 ∧
+    SharedWgpCoopSafe r9700SharedWgpV141 127 ∧
+    ¬ SharedWgpCoopSafe r9700SharedWgpV141 128 ∧
+    isWgpPairedMask64 r9700SharedWorkerMask = true ∧
+    (r9700ControlMask &&& r9700SharedWorkerMask) = r9700ControlMask := by
+  refine ⟨by decide, ?_, ?_, by decide, ?_, by decide, ?_, ?_, by decide, by decide⟩
+  · exact (checkSharedWgpCoop_iff_safe r9700SharedWgpV120 158).mp (by decide)
+  · exact shared_wgp_coop_unsafe_of_gt_cap r9700SharedWgpV120 159 (by decide)
+  · exact (checkSharedWgpCoop_iff_safe r9700SharedWgpV120 128).mp (by decide)
+  · exact (checkSharedWgpCoop_iff_safe r9700SharedWgpV141 127).mp (by decide)
+  · exact shared_wgp_coop_unsafe_of_gt_cap r9700SharedWgpV141 128 (by decide)
+
 end ShelfMcu.CuPartitionCoop

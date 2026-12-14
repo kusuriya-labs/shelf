@@ -12,6 +12,8 @@ inline constexpr const char* kGpuMcuScalarReaderSymbol = "shelf_gpu_mcu_scalar_r
 inline constexpr const char* kGpuMcuMoeSynthRouterSymbol = "shelf_gpu_mcu_moe_synth_router";
 inline constexpr const char* kGpuMcuMoeSynthExpertSparseSymbol = "shelf_gpu_mcu_moe_synth_expert_sparse";
 inline constexpr const char* kGpuMcuMoeSynthExpertDenseSymbol = "shelf_gpu_mcu_moe_synth_expert_dense";
+inline constexpr const char* kGpuMcuSharedWgpCoopV120Symbol = "shelf_gpu_mcu_shared_wgp_coop_v120";
+inline constexpr const char* kGpuMcuSharedWgpCoopV141Symbol = "shelf_gpu_mcu_shared_wgp_coop_v141";
 
 struct GpuMcuFsmWorkerArgs {
     uint64_t output = 0;
@@ -75,5 +77,20 @@ struct GpuMcuMoeSynthExpertArgs {
 };
 
 static_assert(sizeof(GpuMcuMoeSynthExpertArgs) == 24);
+
+struct GpuMcuSharedWgpProbeArgs {
+    uint64_t barrier_counter_ptr = 0;
+    uint64_t barrier_sense_ptr = 0;
+    uint64_t timed_out_ptr = 0;
+    uint64_t max_arrived_ptr = 0;
+    uint64_t wgp_hits_ptr = 0;
+    uint64_t completed_ptr = 0;
+    uint32_t expected_blocks = 0;
+    uint32_t barrier_rounds = 0;
+    uint32_t watchdog_ticks = 0;
+    uint32_t work_iters = 0;
+};
+
+static_assert(sizeof(GpuMcuSharedWgpProbeArgs) == 64);
 
 }

@@ -6,11 +6,63 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
+#include <initializer_list>
 #include <vector>
 
 namespace shelf::runtime::gpu_mcu {
 
 inline constexpr uint32_t kGpuMcuCusPerWgp = 2u;
+inline constexpr uint32_t kGpuMcuR9700SimdsPerWgp = 4u;
+inline constexpr uint32_t kGpuMcuR9700WaveSize = 32u;
+inline constexpr uint32_t kGpuMcuR9700MaxWavesPerSimd = 16u;
+inline constexpr uint32_t kGpuMcuR9700VgprsPerSimd = 1536u;
+inline constexpr uint32_t kGpuMcuR9700VgprGranule = 24u;
+inline constexpr uint32_t kGpuMcuR9700LdsPerWgpBytes = 131072u;
+inline constexpr uint32_t kGpuMcuR9700LdsGranuleBytes = 1024u;
+
+inline constexpr uint32_t kGpuMcuQwen4FsmDynamicLdsBytes = 2048u;
+
+struct GpuMcuWorkerImage;
+
+struct GpuMcuSharedWgpKernelResource {
+    uint32_t threads_per_block = 256u;
+    uint32_t vgpr_count = 0u;
+    uint32_t lds_bytes = 0u;
+    uint32_t max_blocks_per_wgp = 0u;
+};
+
+struct GpuMcuSharedWgpCapacity {
+    uint32_t total_wgps = 0u;
+    uint32_t mcu_wgps = 0u;
+    uint32_t exclusive_worker_wgps = 0u;
+    uint32_t worker_blocks_per_exclusive_wgp = 0u;
+    uint32_t shared_wgp_worker_blocks = 0u;
+    uint32_t total_coop_capacity = 0u;
+    bool safe_for_shared_wgp = false;
+};
+
+bool gpu_mcu_shared_wgp_env_enabled() noexcept;
+
+bool gpu_mcu_coop_image_fits(
+    int device, const GpuMcuWorkerImage& image,
+    std::initializer_list<const char*> symbols, uint32_t req_blocks,
+    const GpuMcuSharedWgpKernelResource* shared_fsm);
+
+GpuMcuSharedWgpCapacity gpu_mcu_compute_shared_wgp_capacity(
+    uint32_t total_wgps,
+    uint32_t mcu_wgps,
+    const GpuMcuSharedWgpKernelResource& mcu_res,
+    const GpuMcuSharedWgpKernelResource& worker_res,
+    uint32_t req_blocks) noexcept;
+
+Result<GpuMcuSharedWgpKernelResource> gpu_mcu_query_hsaco_kernel_resource(
+    hipModule_t module,
+    const char* symbol,
+    uint32_t threads_per_block,
+    uint32_t dynamic_lds_bytes = 0u);
+
+Result<GpuMcuSharedWgpKernelResource> gpu_mcu_query_fsm_kernel_resource(
+    uint32_t dynamic_lds_bytes = 0u);
 
 struct GpuMcuMaskSemantics {
     uint32_t reported_multi_processor_count = 0;
@@ -40,7 +92,10 @@ public:
         return *this;
     }
 
-    static Result<GpuMcuCuPartition> create(int device, uint32_t control_wgps = 1u);
+    static Result<GpuMcuCuPartition> create(
+        int device,
+        uint32_t control_wgps = 1u,
+        bool shared_wgp = false);
 
     bool valid() const noexcept { return control_stream_ != nullptr; }
     int device() const noexcept { return device_; }
@@ -81,8 +136,12 @@ public:
 
     uint32_t control_wgp_count() const noexcept { return control_wgp_count_; }
     uint32_t worker_wgp_count() const noexcept { return worker_wgp_count_; }
+    uint32_t exclusive_worker_wgp_count() const noexcept {
+        return exclusive_worker_wgp_count_;
+    }
     uint32_t control_cu_count() const noexcept { return control_cu_count_; }
     uint32_t worker_cu_count() const noexcept { return worker_cu_count_; }
+    bool shared_wgp() const noexcept { return shared_wgp_; }
 
     Status shutdown() noexcept;
 
@@ -96,8 +155,10 @@ private:
     uint32_t hsa_cu_bit_count_ = 0;
     uint32_t control_wgp_count_ = 0;
     uint32_t worker_wgp_count_ = 0;
+    uint32_t exclusive_worker_wgp_count_ = 0;
     uint32_t control_cu_count_ = 0;
     uint32_t worker_cu_count_ = 0;
+    bool shared_wgp_ = false;
     std::vector<uint32_t> hip_control_mask_;
     std::vector<uint32_t> hip_worker_mask_;
     std::vector<uint32_t> hsa_control_cu_mask_;
