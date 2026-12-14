@@ -1690,7 +1690,7 @@ __device__ __forceinline__ void mcu_head_screen_fwd_body(
         for (int s = 0; s < 3; ++s) {
             ring[p][s] = nt_load_u4(col + static_cast<size_t>(3 * g + static_cast<uint32_t>(s)) * vocab);
         }
-        ring_s[p] = scales[static_cast<size_t>(g) * vocab + j];
+        ring_s[p] = __builtin_nontemporal_load(scales + static_cast<size_t>(g) * vocab + j);
     }
 
 #pragma clang loop unroll(disable)
@@ -1708,7 +1708,7 @@ __device__ __forceinline__ void mcu_head_screen_fwd_body(
                 for (int s = 0; s < 3; ++s) {
                     ring[pp][s] = nt_load_u4(col + static_cast<size_t>(3 * gn + static_cast<uint32_t>(s)) * vocab);
                 }
-                ring_s[pp] = scales[static_cast<size_t>(gn) * vocab + j];
+                ring_s[pp] = __builtin_nontemporal_load(scales + static_cast<size_t>(gn) * vocab + j);
             }
             screen_accum_group<MR>(cur, xh, gscale, gbias, sw, g, groups, rows, hidden, out);
         }
@@ -1757,7 +1757,7 @@ __device__ __forceinline__ void mcu_head_screen_fwd_r1_bit1_body(
     for (int p = 0; p < PF; ++p) {
         const uint32_t g = static_cast<uint32_t>(p) < groups ? static_cast<uint32_t>(p) : (groups - 1u);
         ring[p] = nt_load_u4(col + static_cast<size_t>(3u * g + 2u) * vocab);
-        ring_s[p] = scales[static_cast<size_t>(g) * vocab + j];
+        ring_s[p] = __builtin_nontemporal_load(scales + static_cast<size_t>(g) * vocab + j);
     }
 
     constexpr float kBiasScale = 1026.0f / 1027.5f;
@@ -1770,7 +1770,7 @@ __device__ __forceinline__ void mcu_head_screen_fwd_r1_bit1_body(
             const uint32_t gn = g + static_cast<uint32_t>(PF);
             if (gn < groups) {
                 ring[pp] = nt_load_u4(col + static_cast<size_t>(3u * gn + 2u) * vocab);
-                ring_s[pp] = scales[static_cast<size_t>(gn) * vocab + j];
+                ring_s[pp] = __builtin_nontemporal_load(scales + static_cast<size_t>(gn) * vocab + j);
             }
             float acc = 0.0f;
 #pragma clang loop unroll(disable)

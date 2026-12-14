@@ -16,6 +16,23 @@ constexpr uint32_t kMtpQHeads = 16u;
 constexpr uint32_t kMtpKvHeads = 2u;
 constexpr uint32_t kMtpHeadDim = 256u;
 
+__device__ __forceinline__ uint2 mtp_load_w_u2(ConstGlobalPtr<uint8_t> p) {
+#if defined(SHELF_GPU_MCU_HSACO)
+    const u32x2_t v = *reinterpret_cast<ConstGlobalPtr<u32x2_t>>(p);
+    return make_uint2(v[0], v[1]);
+#else
+    return load_nt_u2(p);
+#endif
+}
+
+__device__ __forceinline__ short8_t mtp_load_w_s8(ConstGlobalPtr<bf16_t> p) {
+#if defined(SHELF_GPU_MCU_HSACO)
+    return *reinterpret_cast<ConstGlobalPtr<short8_t>>(p);
+#else
+    return load_nt_s8(p);
+#endif
+}
+
 __device__ __forceinline__ uint8_t mtp_cvt_fp8(float v) {
     return static_cast<uint8_t>(__hip_cvt_float_to_fp8(v, __HIP_SATFINITE, __HIP_E4M3));
 }
@@ -108,7 +125,7 @@ __device__ __forceinline__ void mtp_hc_inject_partials(
                     static_cast<const uint8_t*>(iw.payload.block.codes) + static_cast<uint64_t>(h) * kW + col;
                 const uint16_t* wscales =
                     static_cast<const uint16_t*>(iw.payload.block.scales) + static_cast<uint64_t>(h) * 256u;
-                const uint2 wv = load_nt_u2(as_global(wcodes));
+                const uint2 wv = mtp_load_w_u2(as_global(wcodes));
                 const float sc = f16_bits_to_f32(wscales[col >> 5u]);
 #pragma unroll
                 for (uint32_t j = 0u; j < 4u; ++j) {
@@ -119,7 +136,7 @@ __device__ __forceinline__ void mtp_hc_inject_partials(
             } else {
                 const bf16_t* wrow =
                     static_cast<const bf16_t*>(iw.payload.bf16.data) + static_cast<uint64_t>(h) * kW + col;
-                const short8_t wv = load_nt_s8(as_global(wrow));
+                const short8_t wv = mtp_load_w_s8(as_global(wrow));
 #pragma unroll
                 for (uint32_t j = 0u; j < 8u; ++j) am += bf16_short(wv[j]) * bf16_short(xv[j]);
             }
@@ -163,8 +180,8 @@ __device__ __forceinline__ void mtp_hc_down_fast(
             for (uint32_t iter = 0u; iter < 4u; ++iter) {
                 const uint32_t ca = c0 + iter * 512u;
                 const uint32_t cb = ca + 256u;
-                const uint2 wa = load_nt_u2(wcodes + ca);
-                const uint2 wb = load_nt_u2(wcodes + cb);
+                const uint2 wa = mtp_load_w_u2(wcodes + ca);
+                const uint2 wb = mtp_load_w_u2(wcodes + cb);
                 const float sa = f16_bits_to_f32(wscales[ca >> 5u]);
                 const float sb = f16_bits_to_f32(wscales[cb >> 5u]);
                 float wfa[8], wfb[8];
@@ -202,8 +219,8 @@ __device__ __forceinline__ void mtp_hc_down_fast(
             for (uint32_t iter = 0u; iter < 4u; ++iter) {
                 const uint32_t ca = c0 + iter * 512u;
                 const uint32_t cb = ca + 256u;
-                const short8_t wa = load_nt_s8(wrow + ca);
-                const short8_t wb = load_nt_s8(wrow + cb);
+                const short8_t wa = mtp_load_w_s8(wrow + ca);
+                const short8_t wb = mtp_load_w_s8(wrow + cb);
                 auto acc_m = [&](uint32_t m_i, float& dst) {
                     if (m_i < m_count) {
                         ConstGlobalPtr<bf16_t> in_m = in_g + m_i * kW;
@@ -280,10 +297,10 @@ __device__ __forceinline__ void mtp_hc_up_mix_fast(
         float mix0 = 0.0f, mix1 = 0.0f, mix2 = 0.0f, mix3 = 0.0f;
         if (is_i8) {
             const uint2 wis[4] = {
-                load_nt_u2(wcodes_base + static_cast<uint64_t>(0u * kH + i) * 256u),
-                load_nt_u2(wcodes_base + static_cast<uint64_t>(1u * kH + i) * 256u),
-                load_nt_u2(wcodes_base + static_cast<uint64_t>(2u * kH + i) * 256u),
-                load_nt_u2(wcodes_base + static_cast<uint64_t>(3u * kH + i) * 256u),
+                mtp_load_w_u2(wcodes_base + static_cast<uint64_t>(0u * kH + i) * 256u),
+                mtp_load_w_u2(wcodes_base + static_cast<uint64_t>(1u * kH + i) * 256u),
+                mtp_load_w_u2(wcodes_base + static_cast<uint64_t>(2u * kH + i) * 256u),
+                mtp_load_w_u2(wcodes_base + static_cast<uint64_t>(3u * kH + i) * 256u),
             };
             const float sws[4] = {
                 f16_bits_to_f32(wscales_base[static_cast<uint64_t>(0u * kH + i) * 8u]),
@@ -324,10 +341,10 @@ __device__ __forceinline__ void mtp_hc_up_mix_fast(
             }
         } else {
             const short8_t wvs[4] = {
-                load_nt_s8(wbf_base + static_cast<uint64_t>(0u * kH + i) * 256u),
-                load_nt_s8(wbf_base + static_cast<uint64_t>(1u * kH + i) * 256u),
-                load_nt_s8(wbf_base + static_cast<uint64_t>(2u * kH + i) * 256u),
-                load_nt_s8(wbf_base + static_cast<uint64_t>(3u * kH + i) * 256u),
+                mtp_load_w_s8(wbf_base + static_cast<uint64_t>(0u * kH + i) * 256u),
+                mtp_load_w_s8(wbf_base + static_cast<uint64_t>(1u * kH + i) * 256u),
+                mtp_load_w_s8(wbf_base + static_cast<uint64_t>(2u * kH + i) * 256u),
+                mtp_load_w_s8(wbf_base + static_cast<uint64_t>(3u * kH + i) * 256u),
             };
 #pragma unroll
             for (uint32_t h = 0u; h < kHc; ++h) {
@@ -470,6 +487,33 @@ __device__ __forceinline__ void mtp_exec_exl3_task(
     float* dst_p = do_rotate ? s.u.exl3.accum : partial_out;
     const uint32_t p_stride = do_rotate ? 128u : partial_m_stride;
 
+#if defined(SHELF_GPU_MCU_HSACO)
+    if (m_count == 1u) {
+        gemm_exl3_prequant_f32_dotM<1u, false, true>(
+            nmajor, tbase, rate_x2, local_nt,
+            qc, qs, s.u.exl3.q_base_lds,
+            tw.rows, tw.cols, kc0, kc1, dst_p, p_stride, tid);
+    } else if (m_count == 2u) {
+        gemm_exl3_prequant_f32_dotM<2u, false, true>(
+            nmajor, tbase, rate_x2, local_nt,
+            qc, qs, s.u.exl3.q_base_lds,
+            tw.rows, tw.cols, kc0, kc1, dst_p, p_stride, tid);
+    } else if (m_count == 3u) {
+        gemm_exl3_prequant_f32_dotM<3u, false, true>(
+            nmajor, tbase, rate_x2, local_nt,
+            qc, qs, s.u.exl3.q_base_lds,
+            tw.rows, tw.cols, kc0, kc1, dst_p, p_stride, tid);
+    } else {
+        gemm_exl3_prequant_f32_dotM<2u, false, true>(
+            nmajor, tbase, rate_x2, local_nt,
+            qc, qs, s.u.exl3.q_base_lds,
+            tw.rows, tw.cols, kc0, kc1, dst_p, p_stride, tid);
+        gemm_exl3_prequant_f32_dotM<2u, false, true>(
+            nmajor, tbase, rate_x2, local_nt,
+            qc, qs, s.u.exl3.q_base_lds + 2u,
+            tw.rows, tw.cols, kc0, kc1, dst_p + static_cast<size_t>(2u) * p_stride, p_stride, tid);
+    }
+#else
     if (m_count == 1u) {
         const uint32_t qb0 = s.u.exl3.q_base_lds[0];
         gemm_exl3_prequant_f32<false>(
@@ -496,6 +540,7 @@ __device__ __forceinline__ void mtp_exec_exl3_task(
             qc, qs, s.u.exl3.q_base_lds + 2u,
             tw.rows, tw.cols, kc0, kc1, dst_p + static_cast<size_t>(2u) * p_stride, p_stride, tid);
     }
+#endif
     if (do_rotate) {
         mtp_rotate_scatter(s.u.exl3.accum, 128u, svh_nb, task_out, task_nb << 7u, m_count, s, tid);
     }
@@ -686,8 +731,8 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
                 float ep[4]{0.f, 0.f, 0.f, 0.f};
                 float hp[4][4]{};
                 for (uint32_t c = lane * 8u; c < kH; c += 256u) {
-                    const short8_t wfe = load_nt_s8(as_global(fer + c));
-                    const short8_t wfh = load_nt_s8(as_global(fhr + c));
+                    const short8_t wfe = mtp_load_w_s8(as_global(fer + c));
+                    const short8_t wfh = mtp_load_w_s8(as_global(fhr + c));
                     for (uint32_t m = 0u; m < m_count; ++m) {
                         const short8_t xe = *reinterpret_cast<const short8_t*>(e_norm + m * kH + c);
                         float ae = 0.0f;

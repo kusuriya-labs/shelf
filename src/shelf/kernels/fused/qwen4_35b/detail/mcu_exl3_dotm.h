@@ -21,7 +21,7 @@ __device__ __forceinline__ int32x2_t mcu_decode_exl3_tile_a_rate8_with_w0(
     return a;
 }
 
-template <uint32_t kM, bool kIncludeFallback = false>
+template <uint32_t kM, bool kIncludeFallback = false, bool kTemporal = false>
 __device__ __forceinline__ void gemm_exl3_prequant_f32_dotM(
     bool nmajor,
     const uint32_t* trellis_base,
@@ -87,6 +87,10 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_dotM(
                     acci[m] = signed_dot4(a[1], static_cast<int32_t>(b1[m]), acci[m]);
                 }
             };
+            auto ld_w = [&](ConstGlobalPtr<uint32_t> p) -> uint32_t {
+                if constexpr (kTemporal) return *p;
+                else return load_nt_u32(p);
+            };
             if constexpr (kM == 1u) {
                 uint32_t cur[8]{};
                 uint32_t nxt[8]{};
@@ -94,13 +98,13 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_dotM(
                     if (nm_u) {
 #pragma unroll
                         for (uint32_t s_i = 0u; s_i < 8u; ++s_i) {
-                            dst[s_i] = load_nt_u32(wp_fast + s_i * 32u);
+                            dst[s_i] = ld_w(wp_fast + s_i * 32u);
                         }
                         wp_fast += 256u;
                     } else {
 #pragma unroll
                         for (uint32_t s_i = 0u; s_i < 8u; ++s_i) {
-                            dst[s_i] = load_nt_u32(wp_fast);
+                            dst[s_i] = ld_w(wp_fast);
                             wp_fast += kt_stride;
                         }
                     }
@@ -141,13 +145,13 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_dotM(
                     if (nm_u) {
 #pragma unroll
                         for (uint32_t s_i = 0u; s_i < 4u; ++s_i) {
-                            dst[s_i] = load_nt_u32(wp_fast + s_i * 32u);
+                            dst[s_i] = ld_w(wp_fast + s_i * 32u);
                         }
                         wp_fast += 128u;
                     } else {
 #pragma unroll
                         for (uint32_t s_i = 0u; s_i < 4u; ++s_i) {
-                            dst[s_i] = load_nt_u32(wp_fast);
+                            dst[s_i] = ld_w(wp_fast);
                             wp_fast += kt_stride;
                         }
                     }
@@ -265,7 +269,7 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_dotM(
                     if (rate_u == 10u) {
                         if ((ks & 3u) == 0u) {
                             uint32_t cur[5];
-                            load4_rate10(wp_fast, step_v, lane, true, cur);
+                            load4_rate10(wp_fast, step_v, lane, !kTemporal, cur);
                             wp_fast += static_cast<uint64_t>(step_v) * 4u;
                             w0 = cur[0]; w1 = cur[1]; w2 = cur[2]; w3 = cur[3]; w4 = cur[4];
                         }
@@ -274,7 +278,7 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_dotM(
                     } else if (rate_u == 12u || !kIncludeFallback) {
                         if ((ks & 1u) == 0u) {
                             uint32_t cur[3];
-                            load2_rate12(wp_fast, step_v, lane_high, nm_u, true, cur);
+                            load2_rate12(wp_fast, step_v, lane_high, nm_u, !kTemporal, cur);
                             wp_fast += static_cast<uint64_t>(step_v) * 2u;
                             w0 = cur[0]; w1 = cur[1]; w2 = cur[2];
                         }

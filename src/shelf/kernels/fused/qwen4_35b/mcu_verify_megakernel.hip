@@ -253,7 +253,7 @@ __device__ __forceinline__ void hc_inject_partials_m(
             const uint32_t kblk = cta & 15u;
             const uint32_t c = kblk * 512u + tid * 2u;
             const bf16_t* wrow = static_cast<const bf16_t*>(inject_w.payload.bf16.data) + static_cast<uint64_t>(row) * kW;
-            const uint32_t w2 = *reinterpret_cast<const uint32_t*>(wrow + c);
+            const uint32_t w2 = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(wrow + c));
             float a0 = mcu_fdot2_bf16(w2, *reinterpret_cast<const uint32_t*>(normed_m + c), 0.0f);
             float a1 = (m_count > 1u) ? mcu_fdot2_bf16(w2, *reinterpret_cast<const uint32_t*>(normed_m + kW + c), 0.0f) : 0.0f;
             float a2 = (m_count > 2u) ? mcu_fdot2_bf16(w2, *reinterpret_cast<const uint32_t*>(normed_m + 2u * kW + c), 0.0f) : 0.0f;
@@ -1177,7 +1177,7 @@ __device__ __forceinline__ void hc_down_fast_m(
                 static_cast<const uint16_t*>(lw.payload.block.scales) + static_cast<uint64_t>(r) * 256u);
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             uint4 w_cur = mcu_load_nt_u4(wcodes + c0);
-            float s_cur = f16_bits_to_f32(wscales[c0 >> 5u]);
+            float s_cur = f16_bits_to_f32(__builtin_nontemporal_load(wscales + (c0 >> 5u)));
 #pragma unroll
             for (uint32_t iter = 0u; iter < 4u; ++iter) {
                 const uint32_t c = c0 + iter * 512u;
@@ -1186,7 +1186,7 @@ __device__ __forceinline__ void hc_down_fast_m(
                 if (iter + 1u < 4u) {
                     const uint32_t cn = c + 512u;
                     w_nxt = mcu_load_nt_u4(wcodes + cn);
-                    s_nxt = f16_bits_to_f32(wscales[cn >> 5u]);
+                    s_nxt = f16_bits_to_f32(__builtin_nontemporal_load(wscales + (cn >> 5u)));
                 }
                 const uint32_t g = c >> 5u;
                 {
@@ -1389,8 +1389,8 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
             const uint32_t i0 = global_warp * 2u + sub;
             const uint4 wi0 = mcu_load_nt_u4(wc16_base + static_cast<uint64_t>(0u * kH + i0) * 256u);
             const uint4 wi1 = mcu_load_nt_u4(wc16_base + static_cast<uint64_t>(1u * kH + i0) * 256u);
-            const float sw0 = f16_bits_to_f32(ws16_base[static_cast<uint64_t>(0u * kH + i0) * 8u]);
-            const float sw1 = f16_bits_to_f32(ws16_base[static_cast<uint64_t>(1u * kH + i0) * 8u]);
+            const float sw0 = f16_bits_to_f32(__builtin_nontemporal_load(ws16_base + static_cast<uint64_t>(0u * kH + i0) * 8u));
+            const float sw1 = f16_bits_to_f32(__builtin_nontemporal_load(ws16_base + static_cast<uint64_t>(1u * kH + i0) * 8u));
             const uint32_t nm_m = sl >> 2u;
             const uint32_t nm_h = sl & 3u;
             const float nm_pre = (nm_m < m_count)
@@ -1419,8 +1419,8 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
 
             const uint4 wi2 = mcu_load_nt_u4(wc16_base + static_cast<uint64_t>(2u * kH + i0) * 256u);
             const uint4 wi3 = mcu_load_nt_u4(wc16_base + static_cast<uint64_t>(3u * kH + i0) * 256u);
-            const float sw2 = f16_bits_to_f32(ws16_base[static_cast<uint64_t>(2u * kH + i0) * 8u]);
-            const float sw3 = f16_bits_to_f32(ws16_base[static_cast<uint64_t>(3u * kH + i0) * 8u]);
+            const float sw2 = f16_bits_to_f32(__builtin_nontemporal_load(ws16_base + static_cast<uint64_t>(2u * kH + i0) * 8u));
+            const float sw3 = f16_bits_to_f32(__builtin_nontemporal_load(ws16_base + static_cast<uint64_t>(3u * kH + i0) * 8u));
 
             float mix0 = 0.0f, mix1 = 0.0f, mix2 = 0.0f, mix3 = 0.0f;
             auto do_h = [&](const uint4& wi, float sw, uint32_t h) {
@@ -1938,7 +1938,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                                 static_cast<uint64_t>(row) * kH);
                             ConstGlobalPtr<bf16_t> mx = as_global(mixed);
                             const uint32_t c = warp * 256u + lane * 8u;
-                            const uint4 wv = *reinterpret_cast<ConstGlobalPtr<uint4>>(wrow + c);
+                            const uint4 wv = mcu_load_nt_u4(reinterpret_cast<ConstGlobalPtr<uint8_t>>(wrow + c));
                             for (uint32_t m_off = 0u; m_off < m_p; m_off += 8u) {
                                 const uint32_t m_sub = (m_p - m_off) > 8u ? 8u : (m_p - m_off);
                                 for (uint32_t m = 0u; m < m_sub; ++m) {
@@ -2218,8 +2218,8 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
             const bf16_t* wr = wr_base + static_cast<uint64_t>(e) * kH;
             const uint32_t c0 = sub_w * 512u + lane * 8u;
             const uint32_t c1 = c0 + 256u;
-            const uint4 wv0 = *reinterpret_cast<const uint4*>(wr + c0);
-            const uint4 wv1 = *reinterpret_cast<const uint4*>(wr + c1);
+            const uint4 wv0 = mcu_load_nt_u4(as_global(reinterpret_cast<const uint8_t*>(wr + c0)));
+            const uint4 wv1 = mcu_load_nt_u4(as_global(reinterpret_cast<const uint8_t*>(wr + c1)));
             float acc[4]{0.f, 0.f, 0.f, 0.f};
             for (uint32_t m = 0u; m < m_p; ++m) {
                 const bf16_t* pm = post_norm + m * kH;
