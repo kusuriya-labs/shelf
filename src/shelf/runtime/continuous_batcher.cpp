@@ -21,6 +21,7 @@
 #include <ctime>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <thread>
 
 namespace shelf {
@@ -2051,10 +2052,10 @@ Result<StepResult> ContinuousBatcher::step() {
     const bool bt_decode = plan.batch.num_tokens == plan.batch.num_requests;
     plan.batch.sampled_ids_only = config_.sampled_ids_only;
 
-    ::shelf::runtime::gpu_mcu::McuMultiReqBurstContext mcu_burst{};
-    bool mcu_burst_armed = false;
-    std::array<uint32_t, ::shelf::runtime::gpu_mcu::kMultiReqPrimaryMaxConcurrency> mcu_burst_base_pos{};
-    std::array<uint32_t, ::shelf::runtime::gpu_mcu::kMultiReqPrimaryMaxConcurrency> mcu_burst_old_blocks{};
+    std::optional<gpu_mcu::McuMultiReqBurstContext> burst_storage;
+    gpu_mcu::McuMultiReqBurstContext* armed_burst = nullptr;
+    std::array<uint32_t, gpu_mcu::kMultiReqPrimaryMaxConcurrency> mcu_burst_base_pos;
+    std::array<uint32_t, gpu_mcu::kMultiReqPrimaryMaxConcurrency> mcu_burst_old_blocks;
     uint32_t mcu_burst_reserved = 0u;
     auto rollback_mcu_burst_reservations = [&]() {
         Status first = Status::make_ok();
@@ -2093,6 +2094,7 @@ Result<StepResult> ContinuousBatcher::step() {
             plan.batch.num_verify_requests == 0u &&
             config_.page_tokens != 0u;
         if (pure_decode_burst_candidate) {
+            auto& mcu_burst = burst_storage.emplace();
             bool all_ok = true;
             uint32_t safe_steps = burst_cap;
             uint32_t stop_cnt = 0u;
@@ -2258,7 +2260,7 @@ Result<StepResult> ContinuousBatcher::step() {
                     mcu_burst.max_burst_steps = safe_steps;
                     mcu_burst.stop_token_count = need_eos_check ? stop_cnt : 0u;
                     mcu_burst.has_mcu_ple = need_ple;
-                    mcu_burst_armed = true;
+                    armed_burst = &mcu_burst;
                 } else {
                     const auto st = rollback_mcu_burst_reservations();
                     if (!st.ok()) return quarantine_outputs(plan, 0, st);
@@ -2273,9 +2275,9 @@ Result<StepResult> ContinuousBatcher::step() {
             return verify_options.empty() ? tp_batch_hook_->on_execute(plan.batch)
                                           : tp_batch_hook_->on_execute(plan.batch, verify_options.data());
         }
-        if (mcu_burst_armed) {
+        if (armed_burst != nullptr) {
             ExecuteBatchOptions burst_opt{};
-            burst_opt.mcu_batch_burst = &mcu_burst;
+            burst_opt.mcu_batch_burst = armed_burst;
             return execute_batch(executor_, plan.batch, stream_, burst_opt);
         }
         if (verify_options.empty()) return execute_batch(executor_, plan.batch, stream_);
@@ -2319,7 +2321,7 @@ Result<StepResult> ContinuousBatcher::step() {
         }
     }
     if (!exec_result.ok()) {
-        Status first_error = mcu_burst_armed ? rollback_mcu_burst_reservations() : Status::make_ok();
+        Status first_error = armed_burst != nullptr ? rollback_mcu_burst_reservations() : Status::make_ok();
         rollback_pending_captures();
         for (auto& scheduled : plan.scheduled_requests) {
             if (!scheduled.sequence->is_poisoned()) {
@@ -2341,7 +2343,8 @@ Result<StepResult> ContinuousBatcher::step() {
 
     BatchExecutionOutput output = exec_result.release();
 
-    if (mcu_burst_armed) {
+    if (armed_burst != nullptr) {
+        const auto& mcu_burst = *armed_burst;
         const uint32_t done = mcu_burst.executed ? mcu_burst.steps_executed : 1u;
         for (uint32_t r = 0u; r < plan.batch.num_requests; ++r) {
             RuntimeRequest* req = resolve(plan.scheduled_requests[r]);
@@ -2364,7 +2367,8 @@ Result<StepResult> ContinuousBatcher::step() {
             if (!st.ok()) return quarantine_outputs(plan, 0, st);
         }
     }
-    if (mcu_burst_armed && mcu_burst.executed) {
+    if (armed_burst != nullptr && armed_burst->executed) {
+        const auto& mcu_burst = *armed_burst;
         const uint32_t steps_done = mcu_burst.steps_executed;
         const uint32_t nreq = plan.batch.num_requests;
         Status first_error = Status::make_ok();
