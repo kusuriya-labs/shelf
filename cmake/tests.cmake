@@ -468,6 +468,18 @@ target_sources(test_architecture_boundaries PRIVATE
     unit/architecture/target_graph.cpp
 )
 shelf_add_test(NAME test_gpu_mcu_chain_contract SOURCE unit/test_gpu_mcu_chain_contract.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_gpu_mcu)
+add_test(NAME test_gpu_mcu_lean_static
+    COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_gpu_mcu_lean_verify.py" --static-only)
+set_tests_properties(test_gpu_mcu_lean_static PROPERTIES LABELS "cpu;required" TIMEOUT 30)
+find_program(SHELF_LAKE_EXECUTABLE lake HINTS "$ENV{HOME}/.elan/bin")
+if(SHELF_LAKE_EXECUTABLE)
+    add_test(NAME test_gpu_mcu_lean_verify
+        COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_gpu_mcu_lean_verify.py" --require-lake)
+    set_tests_properties(test_gpu_mcu_lean_verify PROPERTIES
+        LABELS "cpu;formal"
+        TIMEOUT 120
+        ENVIRONMENT "SHELF_LAKE_EXECUTABLE=${SHELF_LAKE_EXECUTABLE}")
+endif()
 shelf_add_test(NAME test_gpu_mcu_chained_launch SOURCE unit/test_gpu_mcu_chained_launch.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_gpu_mcu)
 shelf_add_test(NAME test_gpu_mcu_doorbell_coalesce SOURCE unit/test_gpu_mcu_doorbell_coalesce.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_gpu_mcu)
 shelf_add_test(NAME test_gpu_mcu_scalar_cache SOURCE unit/test_gpu_mcu_scalar_cache.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_gpu_mcu)

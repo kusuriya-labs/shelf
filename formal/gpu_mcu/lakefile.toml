@@ -1,0 +1,14 @@
+name = "shelf_mcu"
+version = "0.1.0"
+defaultTargets = ["ShelfMcu", "shelf-mcu-cert"]
+
+# Deliberately Mathlib-free: core Lean 4 (Init / Std / Lean.Data.Json) keeps the
+# trusted computing base minimal and clean CPU-only builds fast.
+
+[[lean_lib]]
+name = "ShelfMcu"
+globs = ["ShelfMcu", "ShelfMcu.+"]
+
+[[lean_exe]]
+name = "shelf-mcu-cert"
+root = "Main"

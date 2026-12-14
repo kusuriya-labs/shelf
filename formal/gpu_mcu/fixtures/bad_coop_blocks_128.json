@@ -1,0 +1,28 @@
+{
+  "ring_cap": 64,
+  "queue_ahead_depth": 32,
+  "total_wgps": 32,
+  "mcu_wgps": 1,
+  "max_coop_per_wgp": 4,
+  "kernarg_slot_stride": 416,
+  "nodes": [
+    {
+      "name": "qwen4_35b_verify_g128_hang",
+      "kind": "dispatch",
+      "barrier": true,
+      "chain_capable": true,
+      "grid_blocks": 128,
+      "kernarg_bytes": 320,
+      "coop_launch": true
+    },
+    {
+      "name": "plan_end",
+      "kind": "end",
+      "barrier": true,
+      "chain_capable": false,
+      "grid_blocks": 0,
+      "kernarg_bytes": 0,
+      "coop_launch": false
+    }
+  ]
+}

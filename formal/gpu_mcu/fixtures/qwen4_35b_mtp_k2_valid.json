@@ -1,0 +1,91 @@
+{
+  "ring_cap": 64,
+  "queue_ahead_depth": 32,
+  "total_wgps": 32,
+  "mcu_wgps": 1,
+  "max_coop_per_wgp": 4,
+  "kernarg_slot_stride": 416,
+  "nodes": [
+    {
+      "name": "mtp_draft0_megakernel",
+      "kind": "dispatch",
+      "barrier": false,
+      "chain_capable": true,
+      "grid_blocks": 62,
+      "kernarg_bytes": 240,
+      "coop_launch": false
+    },
+    {
+      "name": "mtp_draft0_head_screen",
+      "kind": "dispatch",
+      "barrier": false,
+      "chain_capable": true,
+      "grid_blocks": 64,
+      "kernarg_bytes": 176,
+      "coop_launch": false
+    },
+    {
+      "name": "in_wgp_mtp_draft_step0",
+      "kind": "in_wgp",
+      "barrier": true,
+      "chain_capable": false,
+      "grid_blocks": 0,
+      "kernarg_bytes": 0,
+      "coop_launch": false
+    },
+    {
+      "name": "mtp_draft1_megakernel",
+      "kind": "dispatch",
+      "barrier": false,
+      "chain_capable": true,
+      "grid_blocks": 62,
+      "kernarg_bytes": 240,
+      "coop_launch": false
+    },
+    {
+      "name": "mtp_draft1_head_screen",
+      "kind": "dispatch",
+      "barrier": false,
+      "chain_capable": true,
+      "grid_blocks": 64,
+      "kernarg_bytes": 176,
+      "coop_launch": false
+    },
+    {
+      "name": "qwen4_35b_verify_g124",
+      "kind": "dispatch",
+      "barrier": true,
+      "chain_capable": true,
+      "grid_blocks": 124,
+      "kernarg_bytes": 320,
+      "coop_launch": true
+    },
+    {
+      "name": "verify_head_screen_m3",
+      "kind": "dispatch",
+      "barrier": false,
+      "chain_capable": true,
+      "grid_blocks": 96,
+      "kernarg_bytes": 192,
+      "coop_launch": false
+    },
+    {
+      "name": "in_wgp_mtp_accept",
+      "kind": "in_wgp",
+      "barrier": true,
+      "chain_capable": false,
+      "grid_blocks": 0,
+      "kernarg_bytes": 0,
+      "coop_launch": false
+    },
+    {
+      "name": "plan_end",
+      "kind": "end",
+      "barrier": true,
+      "chain_capable": false,
+      "grid_blocks": 0,
+      "kernarg_bytes": 0,
+      "coop_launch": false
+    }
+  ]
+}

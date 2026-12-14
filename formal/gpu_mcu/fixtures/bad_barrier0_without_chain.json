@@ -1,0 +1,28 @@
+{
+  "ring_cap": 64,
+  "queue_ahead_depth": 32,
+  "total_wgps": 32,
+  "mcu_wgps": 1,
+  "max_coop_per_wgp": 4,
+  "kernarg_slot_stride": 416,
+  "nodes": [
+    {
+      "name": "barrier0_missing_chain_flag",
+      "kind": "dispatch",
+      "barrier": false,
+      "chain_capable": false,
+      "grid_blocks": 62,
+      "kernarg_bytes": 240,
+      "coop_launch": false
+    },
+    {
+      "name": "plan_end",
+      "kind": "end",
+      "barrier": true,
+      "chain_capable": false,
+      "grid_blocks": 0,
+      "kernarg_bytes": 0,
+      "coop_launch": false
+    }
+  ]
+}
