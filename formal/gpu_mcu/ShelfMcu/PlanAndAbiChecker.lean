@@ -1,12 +1,18 @@
 import ShelfMcu.Constants
 import ShelfMcu.CuPartitionCoop
 import ShelfMcu.WraparoundArith
+import ShelfMcu.P2pBarrierSafety
+import ShelfMcu.MultiReqSlotSafety
+import ShelfMcu.InWgpSamplingSafety
 
 namespace ShelfMcu.PlanAndAbiChecker
 
 open ShelfMcu.Constants
 open ShelfMcu.CuPartitionCoop
 open ShelfMcu.WraparoundArith
+open ShelfMcu.P2pBarrierSafety
+open ShelfMcu.MultiReqSlotSafety
+open ShelfMcu.InWgpSamplingSafety
 
 /-- プランノードの種別（`fsm_contract.h` の `kMcuNode*` に対応）。 -/
 inductive NodeKind where
@@ -559,5 +565,60 @@ theorem checkPlan_accepts_chain :
         [⟨.dispatch, true, true, 124, 368, true, ""⟩,
          ⟨.dispatch, false, true, 1, 0, false, ""⟩,
          ⟨.endNode, true, false, 0, 0, false, ""⟩] } = .ok () := by rfl
+
+/-! ## Stage B 統合検証ファサード（P2P / MultiReq / In-WGP Sampling） -/
+
+/-- Stage B 拡張 3 契約の統合入力型。 -/
+inductive StageBSpec where
+  | p2p (spec : P2pPlanSpec)
+  | multireq (spec : MultiReqPlanSpec)
+  | sampling (spec : InWgpSamplingSpec)
+  deriving DecidableEq, Repr
+
+/-- Stage B 拡張 3 契約の統合エラー型。 -/
+inductive StageBError where
+  | p2p (err : P2pCheckError)
+  | multireq (err : MultiReqCheckError)
+  | sampling (err : SamplingCheckError)
+  deriving DecidableEq, Repr
+
+def StageBError.toMessage : StageBError → String
+  | .p2p e => e.toMessage
+  | .multireq e => e.toMessage
+  | .sampling e => e.toMessage
+
+/-- Stage B 拡張 3 契約の統合安全性述語。 -/
+def StageBSafe : StageBSpec → Prop
+  | .p2p spec => P2pPlanSafe spec
+  | .multireq spec => MultiReqPlanSafe spec
+  | .sampling spec => InWgpSamplingSafe spec
+
+/-- Stage B 拡張 3 契約の統合実行可能チェッカー。 -/
+def checkStageB : StageBSpec → Except StageBError Unit
+  | .p2p spec => (checkP2pPlan spec).mapError .p2p
+  | .multireq spec => (checkMultiReqPlan spec).mapError .multireq
+  | .sampling spec => (checkSamplingPlan spec).mapError .sampling
+
+/-- 定理 4.5（Stage B 統合チェッカー健全性定理）:
+`checkStageB spec = .ok ()` が成立すれば、対応する Stage B 安全性契約（`P2pPlanSafe` /
+`MultiReqPlanSafe` / `InWgpSamplingSafe`）が必ず成り立つ。 -/
+theorem checkStageB_sound (spec : StageBSpec) (hOk : checkStageB spec = .ok ()) :
+    StageBSafe spec := by
+  cases spec with
+  | p2p s =>
+    unfold checkStageB at hOk
+    cases h : checkP2pPlan s with
+    | error e => simp [h, Except.mapError] at hOk
+    | ok u => exact checkP2pPlan_sound s h
+  | multireq s =>
+    unfold checkStageB at hOk
+    cases h : checkMultiReqPlan s with
+    | error e => simp [h, Except.mapError] at hOk
+    | ok u => exact checkMultiReqPlan_sound s h
+  | sampling s =>
+    unfold checkStageB at hOk
+    cases h : checkSamplingPlan s with
+    | error e => simp [h, Except.mapError] at hOk
+    | ok u => exact checkSamplingPlan_sound s h
 
 end ShelfMcu.PlanAndAbiChecker

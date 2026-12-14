@@ -1,0 +1,66 @@
+{
+  "capacity": 4,
+  "output_ring_cap": 256,
+  "max_gdn_slots": 16,
+  "max_kv_pages": 1024,
+  "max_output_slots": 16,
+  "active_mask": 15,
+  "max_batch_rows": 64,
+  "total_wgps": 33,
+  "mcu_wgps": 1,
+  "max_coop_per_wgp": 4,
+  "worker_wgps_used": 31,
+  "worker_cus_used": 62,
+  "worker_grid_blocks": 128,
+  "coop_launch": true,
+  "slots": [
+    {
+      "active": true,
+      "seq_id": 100,
+      "gdn_state_slot": 0,
+      "kv_write_page": 10,
+      "kv_pages": [
+        10
+      ],
+      "output_ring_slot": 0,
+      "output_ring_pos": 0,
+      "active_rows": 1
+    },
+    {
+      "active": true,
+      "seq_id": 101,
+      "gdn_state_slot": 1,
+      "kv_write_page": 20,
+      "kv_pages": [
+        20
+      ],
+      "output_ring_slot": 1,
+      "output_ring_pos": 0,
+      "active_rows": 1
+    },
+    {
+      "active": true,
+      "seq_id": 102,
+      "gdn_state_slot": 2,
+      "kv_write_page": 30,
+      "kv_pages": [
+        30
+      ],
+      "output_ring_slot": 2,
+      "output_ring_pos": 0,
+      "active_rows": 1
+    },
+    {
+      "active": true,
+      "seq_id": 103,
+      "gdn_state_slot": 3,
+      "kv_write_page": 40,
+      "kv_pages": [
+        40
+      ],
+      "output_ring_slot": 3,
+      "output_ring_pos": 0,
+      "active_rows": 1
+    }
+  ]
+}

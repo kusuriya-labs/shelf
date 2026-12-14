@@ -1,9 +1,8 @@
 /-!
 # ShelfMcu.Constants
 
-ABI・ランタイム定数の Lean 4 正本定義。
-`include/shelf/runtime/gpu_mcu/` 配下の C++ ヘッダ定数と 1 対 1 で一致させ、
-`tests/unit/test_gpu_mcu_lean_verify.py` の自動照合テストで定数ドリフトを防止する。
+ABI 定数と検証モデルの上限を定義する。C++ 側の対応値とモデル固有の上限は
+`tests/unit/test_gpu_mcu_lean_verify.py` で区別して照合する。
 -/
 
 namespace ShelfMcu.Constants
@@ -46,6 +45,24 @@ def kR9700DefaultMaxCoopPerWgp : Nat := 4
 
 /-- 64-bit 連鎖カウンタの半周境界 (`2^63`)。 -/
 def kChainHalfModulus : Nat := 2 ^ 63
+
+/-- `include/shelf/runtime/tp/p2p_protocol_contract.h`: `kP2pGenerationWrapHalf` (`2^31`) -/
+def kP2pGenerationWrapHalf : Nat := 0x80000000
+
+/-- 0-Host P2P 複数 GPU で許可する最大ランク数（TP=2 / TP=4）。 -/
+def kP2pMaxRanks : Nat := 4
+
+/-- 複数リクエスト同時バッチ Decode の最大スロット数 (`B ∈ [1, 16]`)。 -/
+def kMultiReqMaxSlots : Nat := 16
+
+/-- Stage B モデルで許すバッチの総行数。 -/
+def kMaxBatchRows : Nat := 64
+
+/-- R9700 (`gfx1201`) の 1 WGP あたり LDS 容量予算（128 KiB）。 -/
+def kR9700LdsBudgetBytes : Nat := 131072
+
+/-- `include/shelf/inference/scheduling/sampling_params.h`: `|presence_penalty| ≤ 2.0` の milli 単位上限。 -/
+def kMaxPresencePenaltyMilli : Nat := 2000
 
 /-- `include/shelf/runtime/gpu_mcu/infrastructure/aql.h`: `aql_launch_metadata_offset` -/
 def aqlLaunchMetadataOffset (kernargSegmentSize : Nat) : Nat :=

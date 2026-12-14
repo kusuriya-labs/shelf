@@ -1,0 +1,16 @@
+{
+  "tp_ranks": 2,
+  "epoch_bits": 32,
+  "barrier_epochs": 1024,
+  "p2p_buffer_slots": 2,
+  "overlap_enabled": true,
+  "local_branch_buf_base": 0,
+  "local_branch_buf_bytes": 65536,
+  "p2p_comm_buf_base": 65536,
+  "p2p_comm_buf_bytes": 65536,
+  "timeout_poll_limit": 1000000,
+  "rank_ids": [
+    0,
+    1
+  ]
+}

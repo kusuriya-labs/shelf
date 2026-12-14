@@ -1,0 +1,22 @@
+{
+  "lds_budget_bytes": 131072,
+  "history_ring_len": 1024,
+  "penalty_table_entries": 1024,
+  "scratch_bytes": 4096,
+  "presence_penalty_finite": true,
+  "presence_penalty_abs_milli": 500,
+  "dry_enabled": true,
+  "dry_penalty_finite": true,
+  "dry_max_match_len": 32,
+  "dry_penalty_cap_milli": 10000,
+  "dfa_enabled": false,
+  "dfa_num_states": 0,
+  "dfa_num_token_classes": 0,
+  "dfa_start_state": 0,
+  "dfa_max_table_bytes": 0,
+  "dfa_table_bytes": 0,
+  "dfa_transitions": [],
+  "unsupported_constraints": true,
+  "host_fallback_enabled": true,
+  "in_wgp_execution_allowed": true
+}

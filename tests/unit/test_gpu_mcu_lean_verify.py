@@ -1,18 +1,8 @@
 #!/usr/bin/env python3
-"""CPU-only unit & integration tests for the Lean 4 GPU-MCU Stage A formal verification gate.
+"""GPU-MCU の Lean 4 証明、C++ 定数、検証 CLI を CPU だけで検査する。
 
-Covers:
-1. Static Lean hygiene (`sorry`, `admit`, `native_decide`, custom `axiom` = 0) + negative self-tests.
-2. C++ header (`include/shelf/runtime/gpu_mcu/`) <-> Lean (`formal/gpu_mcu/ShelfMcu/Constants.lean`)
-   constant drift verification (works without `lean`/`lake`).
-3. When `lake` is available (or `--require-lake` is set):
-   - Full `lake build` (including `ShelfMcu.AxiomAudit` kernel axiom check)
-   - `tools/check_lean_hygiene.py --axioms`
-   - `shelf-mcu-cert constants` cross-check against C++ headers
-   - Positive fixtures (Qwen4-35B MTP K=2/K=3 plans)
-   - Negative mutation fixtures reproducing A-376's 4 bug classes + boundary tests (`16384` vs `16385` nodes)
-
-Runnable with either `python3 tests/unit/test_gpu_mcu_lean_verify.py` or `pytest`.
+Lean がない環境でも静的検査を実施する。--require-lake では全証明のビルドと
+公理監査に加え、Stage A と Stage B の正常入力、反例、境界値を検査する。
 """
 
 from __future__ import annotations
@@ -67,13 +57,22 @@ def _extract_int(path: Path, pattern: str) -> int:
 
 
 def parse_cpp_mcu_constants() -> dict[str, int]:
-    """Extract canonical GPU-MCU ABI/runtime constants directly from shelf C++ headers."""
+    """C++ のヘッダと実装から Lean に対応する定数を抽出する。"""
     mcu_chain_h = REPO_ROOT / "include/shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h"
     micro_fsm_h = REPO_ROOT / "include/shelf/runtime/gpu_mcu/execution/micro_fsm.h"
     fsm_contract_h = REPO_ROOT / "include/shelf/runtime/gpu_mcu/execution/fsm_contract.h"
     cu_partition_h = REPO_ROOT / "include/shelf/runtime/gpu_mcu/infrastructure/cu_partition.h"
+    p2p_contract_h = REPO_ROOT / "include/shelf/runtime/tp/p2p_protocol_contract.h"
 
+    transport = REPO_ROOT / "src/shelf/runtime/tp/hip_peer_tp_transport.hip"
+    sampling = REPO_ROOT / "include/shelf/inference/scheduling/sampling_params.h"
+    limits = re.findall(r"^\s*inline constexpr float k(Min|Max)PresencePenalty = (-?\d+\.\d+)f;\s*$",
+                        _cpp_source(sampling), re.M)
+    if sorted(limits) != [("Max", "2.0"), ("Min", "-2.0")]:
+        raise AssertionError(f"Unexpected C++ presence penalty limits: {limits}")
     return {
+        "kMaxPresencePenaltyMilli": int(float(dict(limits)["Max"]) * 1000),
+        "kP2pMaxRanks": _extract_int(transport, r"constexpr\s+uint32_t\s+kMaxGraphRanks\s*=\s*(\d+)u?;"),
         "kMcuChainRecOffset": _extract_int(
             mcu_chain_h, r"constexpr\s+uint32_t\s+kMcuChainRecOffset\s*=\s*(0x[0-9a-fA-F]+|\d+)u?;"
         ),
@@ -97,6 +96,9 @@ def parse_cpp_mcu_constants() -> dict[str, int]:
         ),
         "kGpuMcuCusPerWgp": _extract_int(
             cu_partition_h, r"constexpr\s+uint32_t\s+kGpuMcuCusPerWgp\s*=\s*(\d+)u?;"
+        ),
+        "kP2pGenerationWrapHalf": _extract_int(
+            p2p_contract_h, r"constexpr\s+std::uint32_t\s+kP2pGenerationWrapHalf\s*=\s*(0x[0-9a-fA-F]+|\d+)u?;"
         ),
     }
 
@@ -142,6 +144,31 @@ class TestGpuMcuLeanStatic(unittest.TestCase):
                 cpp_val,
                 f"Constant drift detected for {name}: Lean={lean_consts[name]} vs C++={cpp_val}",
             )
+
+    def test_stage_b_contract_constants_and_audit_scope(self) -> None:
+        constants = parse_lean_constants()
+        self.assertEqual(constants["kR9700TotalWgps"], 32)
+        workers = constants["kR9700TotalWgps"] - constants["kR9700DefaultMcuWgps"]
+        self.assertEqual(workers, 31)
+        self.assertEqual(workers * constants["kGpuMcuCusPerWgp"], 62)
+        self.assertEqual(workers * constants["kR9700DefaultMaxCoopPerWgp"], 124)
+        self.assertEqual(constants["kR9700LdsBudgetBytes"], 128 * 1024)
+        self.assertEqual(constants["kMultiReqMaxSlots"], 16)
+        self.assertEqual(constants["kMaxBatchRows"], 64)
+        hygiene = runpy.run_path(str(HYGIENE_SCRIPT))
+        paths = hygiene["discover_lean_files"](FORMAL_DIR)
+        doc = (REPO_ROOT / "docs/developer/gpu_mcu_formal_verification.md").read_text()
+        audit = (FORMAL_DIR / "ShelfMcu/AxiomAudit.lean").read_text()
+        total = 0
+        for path in paths:
+            src = hygiene["strip_lean_comments"](path.read_text())
+            self.assertNotRegex(src, r"\b(?:unsafe|implemented_by|extern)\b", str(path))
+            _, names = hygiene["check_files"](FORMAL_DIR, [path])
+            if names:
+                self.assertIn(f"import ShelfMcu.{path.stem}\n", audit)
+                self.assertIn(f"| `{path.stem}` | {len(names)} |", doc)
+                total += len(names)
+        self.assertIn(f"公開定理 {total} 件", doc)
 
     def test_lean_hygiene_static_passes(self) -> None:
         res = subprocess.run(
@@ -192,6 +219,40 @@ class TestGpuMcuLeanStatic(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(res_clean.returncode, 0, f"False positive on comments/strings: {res_clean.stderr}")
+
+    def test_lean_absent_mock_skips_cert_and_passes_static(self) -> None:
+        """Lean がない場合は静的検査を実行し、必須モードでは失敗させる。"""
+        if os.environ.get("SHELF_LEAN_MOCK_SUBPROC") == "1":
+            return
+        with tempfile.TemporaryDirectory() as empty_home:
+            env = {
+                "PATH": empty_home,
+                "HOME": empty_home,
+                "SHELF_LAKE_EXECUTABLE": str(Path(empty_home) / "nonexistent_lake"),
+                "SHELF_LEAN_MOCK_SUBPROC": "1",
+            }
+            res = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), "--static-only"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(res.returncode, 0, f"Static-only failed without lake:\n{res.stdout}\n{res.stderr}")
+
+            res_auto = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve())],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(res_auto.returncode, 0, f"Lean-absent auto mode failed:\n{res_auto.stdout}\n{res_auto.stderr}")
+            self.assertIn("skipped", res_auto.stderr.lower())
+            required = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), "--require-lake", "TestGpuMcuLeanCert"],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertNotEqual(required.returncode, 0)
+            self.assertIn("`lake` executable not found", required.stderr)
 
 
 @unittest.skipIf(STATIC_ONLY, "Skipped because --static-only was requested")
@@ -250,6 +311,11 @@ class TestGpuMcuLeanCert(unittest.TestCase):
         for name, cpp_val in cpp_consts.items():
             self.assertEqual(cert_consts.get(name), cpp_val, f"Binary constant mismatch for {name}")
         self.assertEqual(cert_consts["kMcuChainSlotMinStride"], 416)
+        self.assertEqual(cert_consts["kP2pMaxRanks"], 4)
+        self.assertEqual(cert_consts["kMultiReqMaxSlots"], 16)
+        self.assertEqual(cert_consts["kMaxBatchRows"], 64)
+        self.assertEqual(cert_consts["kR9700LdsBudgetBytes"], 131072)
+        self.assertEqual(cert_consts["kMaxPresencePenaltyMilli"], 2000)
 
     def test_positive_qwen4_fixtures_pass(self) -> None:
         for fname in ("qwen4_35b_mtp_k2_valid.json", "qwen4_35b_mtp_k3_valid.json"):
@@ -484,6 +550,254 @@ class TestGpuMcuLeanCert(unittest.TestCase):
         r4 = self._run_cert(["verify", "-"], stdin_data="{not valid json")
         self.assertEqual(r4.returncode, 2)
         self.assertIn("PARSE_ERROR", r4.stderr)
+
+    def test_stage_b_strict_json(self) -> None:
+        for cmd, fixture in (("check-p2p", "p2p_tp2"), ("check-multireq", "multireq_c4"),
+                             ("check-sampling", "inwgp_sampling")):
+            plan = json.loads((FIXTURES_DIR / f"{fixture}_valid.json").read_text())
+            cases = ["null", "[]", json.dumps({**plan, "extra": 1}), json.dumps(plan) + "{}"]
+            for key, value in plan.items():
+                cases.append(json.dumps({k: v for k, v in plan.items() if k != key}))
+                cases.append(json.dumps({**plan, key: 0 if type(value) is bool else False}))
+                if type(value) is int:
+                    cases.append(json.dumps({**plan, key: 2**64}))
+            raw = json.dumps(plan)
+            key = next(iter(plan))
+            escaped = rf"\u{ord(key[0]):04x}" + key[1:]
+            cases += [f'{{"{name}":0,' + raw[1:] for name in (key, escaped)]
+            cases += [raw.replace(f'"{key}": {plan[key]}', f'"{key}": {value}', 1)
+                      for value in ("-1", "-0", "1.0", "1e0", "1e999999999", "01", "9" * 21, "null", '"2"')]
+            if "slots" in plan:
+                first, *rest = plan["slots"]
+                for field in first:
+                    for slot in ({k: v for k, v in first.items() if k != field},
+                                 {**first, field: None}):
+                        cases.append(json.dumps({**plan, "slots": [slot, *rest]}))
+                cases.extend([raw.replace('"seq_id":', '"seq_id": 0, "seq_id":', 1),
+                              raw.replace('"active":', '"extra": 1, "active":', 1),
+                              raw.replace('"seq_id": 100', f'"seq_id": {2**64}', 1),
+                              raw.replace('"kv_pages": [10, 11]', '"kv_pages": [10, null]', 1),
+                              raw.replace('"kv_pages": [10, 11]', f'"kv_pages": [10, {2**32}]', 1)])
+            for field in ("rank_ids", "dfa_transitions"):
+                if field in plan:
+                    for v in (True, -1, 2**32, "1", {}, []):
+                        cases.append(json.dumps({**plan, field: [v, *plan[field][1:]]}))
+            for idx, data in enumerate(cases):
+                with self.subTest(command=cmd, case=idx):
+                    result = self._run_cert([cmd, "-"], data)
+                    self.assertEqual(result.returncode, 2, (data, result))
+                    self.assertIn("PARSE_ERROR", result.stderr)
+                    self.assertNotIn("VERIFIED", result.stdout)
+
+    def test_stage_b_storage_and_routing(self) -> None:
+        for cmd, fixture, fields in [
+            ("check-p2p", "p2p_tp2", {"p2p_buffer_slots": 65537}),
+            ("check-p2p", "p2p_tp2", {"epoch_bits": 64, "barrier_epochs": 2**63}),
+            ("check-p2p", "p2p_tp2", {"p2p_comm_buf_base": 2**64 - 65536}),
+            ("check-multireq", "multireq_c4", {"max_coop_per_wgp": 5, "worker_grid_blocks": 128}),
+            ("check-multireq", "multireq_c4", {"worker_wgps_used": 0, "worker_cus_used": 0}),
+            ("check-multireq", "multireq_c4", {"worker_wgps_used": 30, "worker_cus_used": 60}),
+            ("check-multireq", "multireq_c4", {"worker_cus_used": 61}),
+            ("check-sampling", "inwgp_sampling", {"dfa_enabled": False}),
+            ("check-sampling", "inwgp_sampling", {"dfa_num_states": 0}),
+            ("check-sampling", "inwgp_sampling", {"dfa_num_token_classes": 0}),
+            ("check-sampling", "inwgp_sampling", {"dfa_transitions": [None]}),
+            ("check-sampling", "inwgp_sampling", {"in_wgp_execution_allowed": False, "dfa_start_state": 4}),
+            ("check-sampling", "inwgp_sampling", {"in_wgp_execution_allowed": False,
+                                                   "dfa_transitions": [None] * 11 + [4]}),
+            ("check-sampling", "inwgp_sampling", {"dry_penalty_cap_milli": 2**31}),
+        ]:
+            with self.subTest(command=cmd, fields=fields):
+                plan = json.loads((FIXTURES_DIR / f"{fixture}_valid.json").read_text())
+                result = self._run_cert([cmd, "-"], json.dumps({**plan, **fields}))
+                self.assertEqual(result.returncode, 1, result)
+                self.assertIn("REJECTED", result.stderr)
+        plan = json.loads((FIXTURES_DIR / "inwgp_sampling_valid.json").read_text())
+        for size, rc in ((47, 1), (48, 0)):
+            masked = {**plan, "dfa_table_bytes": size, "dfa_transitions": [None] * 12}
+            result = self._run_cert(["check-sampling", "-"], json.dumps(masked))
+            self.assertEqual(result.returncode, rc, result)
+        off = {**plan, "dfa_enabled": False, "dfa_num_states": 0, "dfa_num_token_classes": 0,
+               "dfa_table_bytes": 0, "dfa_transitions": [], "host_fallback_enabled": False}
+        for enabled, rc in ((False, 1), (True, 0)):
+            result = self._run_cert(["check-sampling", "-"], json.dumps({**off, "in_wgp_execution_allowed": enabled}))
+            self.assertEqual(result.returncode, rc, result)
+        plan = json.loads((FIXTURES_DIR / "multireq_c4_valid.json").read_text())
+        first, *rest = plan["slots"]
+        for fields in ({"kv_pages": [10, 10]}, {"seq_id": 101}, {"kv_write_page": 12},
+                       {"output_ring_slot": 1}, {"output_ring_pos": 256}, {"active": False}):
+            with self.subTest(slot=fields):
+                data = {**plan, "slots": [{**first, **fields}, *rest], "active_mask": 14 if "active" in fields else 15}
+                result = self._run_cert(["check-multireq", "-"], json.dumps(data))
+                self.assertEqual(result.returncode, 1, result)
+
+    def test_stage_b_integer_boundaries(self) -> None:
+        base = json.loads((FIXTURES_DIR / "p2p_tp4_valid.json").read_text())
+        valid = {**base, "timeout_poll_limit": 2**32 - 1, "barrier_epochs": 2**63 - 1,
+                 "p2p_comm_buf_base": 2**64 - base["p2p_comm_buf_bytes"] - 1}
+        for fields, rc in (({}, 0), ({"timeout_poll_limit": 2**32}, 2),
+                           ({"barrier_epochs": 2**63}, 1), ({"p2p_buffer_slots": 2**32}, 2)):
+            result = self._run_cert(["check-p2p", "-"], json.dumps({**valid, **fields}))
+            self.assertEqual(result.returncode, rc, result)
+        plan = json.loads((FIXTURES_DIR / "multireq_c4_valid.json").read_text())
+        for key in ("max_gdn_slots", "max_output_slots", "max_kv_pages", "output_ring_cap", "worker_grid_blocks"):
+            result = self._run_cert(["check-multireq", "-"], json.dumps({**plan, key: 2**32}))
+            self.assertEqual(result.returncode, 2, result)
+        plan["max_kv_pages"] = 2**32 - 1
+        pages = list(range(100, 100 + 65536))
+        plan["slots"][0].update(seq_id=2**64 - 1, kv_pages=pages, kv_write_page=100)
+        for last, rc in ((2**32 - 2, 0), (100, 1), (41, 1)):
+            pages[-1] = last
+            result = self._run_cert(["check-multireq", "-"], json.dumps(plan))
+            self.assertEqual(result.returncode, rc, result)
+
+    def test_stage_b_p2p_fixtures_and_boundaries(self) -> None:
+        for fname in ("p2p_tp2_valid.json", "p2p_tp4_valid.json"):
+            res = self._run_cert(["check-p2p", str(FIXTURES_DIR / fname)])
+            self.assertEqual(res.returncode, 0, f"{fname} should pass:\n{res.stdout}\n{res.stderr}")
+            self.assertIn("VERIFIED_P2P", res.stdout)
+
+        neg_cases = [
+            ("bad_p2p_slot_overflow.json", "p2p_buffer_slots must fit uint32"),
+            ("bad_p2p_ranks_3.json", "tp_ranks (3) must be 2 or 4"),
+            ("bad_p2p_buffer_overlap.json", "must be disjoint for overlap safety"),
+        ]
+        for fname, expected in neg_cases:
+            res = self._run_cert(["check-p2p", str(FIXTURES_DIR / fname)])
+            self.assertEqual(res.returncode, 1, f"{fname} should be rejected with rc=1, got {res.returncode}")
+            self.assertIn("REJECTED", res.stderr)
+            self.assertIn(expected, res.stderr)
+
+        base = json.loads((FIXTURES_DIR / "p2p_tp2_valid.json").read_text())
+        rejects = [
+            ({**base, "epoch_bits": 16}, "epoch_bits (16) must be 32 or 64"),
+            ({**base, "barrier_epochs": 0}, "barrier_epochs (0)"),
+            ({**base, "barrier_epochs": 2**31}, "barrier_epochs"),
+            ({**base, "p2p_buffer_slots": 1, "overlap_enabled": True}, "p2p_buffer_slots (1) must be >= 2"),
+            ({**base, "timeout_poll_limit": 0}, "timeout_poll_limit (0)"),
+            ({**base, "rank_ids": [0, 0]}, "duplicate rank_id (0)"),
+            ({**base, "rank_ids": [0, 2]}, "rank_id (2) is out of range"),
+            ({**base, "rank_ids": [0]}, "rank_ids length (1) must equal tp_ranks (2)"),
+        ]
+        for idx, (cfg, expected) in enumerate(rejects):
+            with self.subTest(p2p_reject=idx):
+                r = self._run_cert(["check-p2p", "-"], stdin_data=json.dumps(cfg))
+                self.assertEqual(r.returncode, 1, r)
+                self.assertIn(expected, r.stderr)
+
+        ok_edge = {**base, "barrier_epochs": 2**31 - 1, "overlap_enabled": False, "p2p_buffer_slots": 1}
+        r_ok = self._run_cert(["check-p2p", "-"], stdin_data=json.dumps(ok_edge))
+        self.assertEqual(r_ok.returncode, 0, r_ok)
+        self.assertIn("VERIFIED_P2P", r_ok.stdout)
+
+        r_parse = self._run_cert(["check-p2p", "-"], stdin_data=json.dumps({**base, "extra": 1}))
+        self.assertEqual(r_parse.returncode, 2, r_parse)
+        self.assertIn("PARSE_ERROR", r_parse.stderr)
+
+    def test_stage_b_multireq_fixtures_and_boundaries(self) -> None:
+        res = self._run_cert(["check-multireq", str(FIXTURES_DIR / "multireq_c4_valid.json")])
+        self.assertEqual(res.returncode, 0, f"multireq_c4_valid.json should pass:\n{res.stdout}\n{res.stderr}")
+        self.assertIn("VERIFIED_MULTIREQ", res.stdout)
+        self.assertIn("active_slots=4 total_rows=16", res.stdout)
+
+        neg_cases = [
+            ("bad_multireq_inflated_wgps.json", "R9700 limits"),
+            ("bad_multireq_slot_alias.json", "cross-slot aliasing"),
+            ("bad_multireq_coop_128.json", "exceeds worker WGP coop capacity (124)"),
+        ]
+        for fname, expected in neg_cases:
+            r = self._run_cert(["check-multireq", str(FIXTURES_DIR / fname)])
+            self.assertEqual(r.returncode, 1, f"{fname} should be rejected with rc=1, got {r.returncode}")
+            self.assertIn("REJECTED", r.stderr)
+            self.assertIn(expected, r.stderr)
+
+        base = json.loads((FIXTURES_DIR / "multireq_c4_valid.json").read_text())
+        s0, s1, s2, s3 = base["slots"]
+        kv_overlap_s1 = {**s1, "kv_pages": [11, 20]}
+        rows_65 = [{**s0, "active_rows": 62}, {**s1, "active_rows": 1}, {**s2, "active_rows": 1}, {**s3, "active_rows": 1}]
+        rejects = [
+            ({**base, "active_mask": 7}, "active_mask (7) does not match"),
+            ({**base, "worker_cus_used": 63}, "worker_cus_used (63) exceeds partition worker CU budget (62)"),
+            ({**base, "worker_wgps_used": 32}, "worker_wgps_used (32) exceeds partition worker WGP budget (31)"),
+            ({**base, "slots": [s0, kv_overlap_s1, s2, s3]}, "cross-slot aliasing"),
+            ({**base, "slots": rows_65}, "total_rows (65) exceeds max_batch_rows (64)"),
+            ({**base, "max_batch_rows": 65}, "max_batch_rows (65) must satisfy"),
+            ({**base, "capacity": 17}, "capacity (17) must satisfy"),
+        ]
+        for idx, (cfg, expected) in enumerate(rejects):
+            with self.subTest(multireq_reject=idx):
+                r = self._run_cert(["check-multireq", "-"], stdin_data=json.dumps(cfg))
+                self.assertEqual(r.returncode, 1, r)
+                self.assertIn(expected, r.stderr)
+
+        rows_64 = [{**s0, "active_rows": 16}, {**s1, "active_rows": 16}, {**s2, "active_rows": 16}, {**s3, "active_rows": 16}]
+        r_ok = self._run_cert(["check-multireq", "-"], stdin_data=json.dumps({**base, "slots": rows_64}))
+        self.assertEqual(r_ok.returncode, 0, r_ok)
+        self.assertIn("total_rows=64", r_ok.stdout)
+
+        r_parse = self._run_cert(["check-multireq", "-"], stdin_data=json.dumps({**base, "unknown_k": 0}))
+        self.assertEqual(r_parse.returncode, 2, r_parse)
+        self.assertIn("PARSE_ERROR", r_parse.stderr)
+
+    def test_stage_b_sampling_fixtures_and_boundaries(self) -> None:
+        res = self._run_cert(["check-sampling", str(FIXTURES_DIR / "inwgp_sampling_valid.json")])
+        self.assertEqual(res.returncode, 0, f"inwgp_sampling_valid.json should pass:\n{res.stdout}\n{res.stderr}")
+        self.assertIn("VERIFIED_SAMPLING", res.stdout)
+
+        neg_cases = [
+            ("bad_sampling_table_storage.json", "4 bytes per transition"),
+            ("bad_sampling_lds_overflow.json", "exceeds lds_budget_bytes (131072 B)"),
+            ("bad_sampling_dfa_oob.json", "target state (2) is out of bounds [0, 2)"),
+            ("bad_sampling_unsupported_no_fallback.json", "fail-closed"),
+        ]
+        for fname, expected in neg_cases:
+            r = self._run_cert(["check-sampling", str(FIXTURES_DIR / fname)])
+            self.assertEqual(r.returncode, 1, f"{fname} should be rejected with rc=1, got {r.returncode}")
+            self.assertIn("REJECTED", r.stderr)
+            self.assertIn(expected, r.stderr)
+
+        base = json.loads((FIXTURES_DIR / "inwgp_sampling_valid.json").read_text())
+        rejects = [
+            ({**base, "lds_budget_bytes": 131073}, "lds_budget_bytes (131073)"),
+            ({**base, "presence_penalty_finite": False}, "presence_penalty must be finite"),
+            ({**base, "presence_penalty_abs_milli": 2001}, "presence_penalty_abs_milli (2001)"),
+            ({**base, "dry_penalty_finite": False}, "finite DRY penalty"),
+            ({**base, "dry_max_match_len": 4097}, "dry_max_match_len (4097) exceeds history_ring_len (4096)"),
+            ({**base, "host_fallback_enabled": False}, "dfa_enabled=true requires host_fallback_enabled=true"),
+            ({**base, "dfa_table_bytes": 40000}, "dfa_table_bytes (40000) exceeds dfa_max_table_bytes (32768)"),
+            ({**base, "dfa_start_state": 4}, "dfa_start_state (4) must be < dfa_num_states (4)"),
+        ]
+        for idx, (cfg, expected) in enumerate(rejects):
+            with self.subTest(sampling_reject=idx):
+                r = self._run_cert(["check-sampling", "-"], stdin_data=json.dumps(cfg))
+                self.assertEqual(r.returncode, 1, r)
+                self.assertIn(expected, r.stderr)
+
+        host_fallback_ok = {
+            **base,
+            "unsupported_constraints": True,
+            "host_fallback_enabled": True,
+            "in_wgp_execution_allowed": False,
+            "dfa_table_bytes": 200000,
+        }
+        r_fb = self._run_cert(["check-sampling", "-"], stdin_data=json.dumps(host_fallback_ok))
+        self.assertEqual(r_fb.returncode, 0, r_fb)
+        self.assertIn("in_wgp=false host_fallback=true", r_fb.stdout)
+
+        exact_128k = {
+            **base,
+            "history_ring_len": 8192,
+            "penalty_table_entries": 8192,
+            "dfa_table_bytes": 32768,
+            "scratch_bytes": 32768,
+        }
+        r_128k = self._run_cert(["check-sampling", "-"], stdin_data=json.dumps(exact_128k))
+        self.assertEqual(r_128k.returncode, 0, r_128k)
+        self.assertIn("lds_bytes=131072/131072", r_128k.stdout)
+
+        r_parse = self._run_cert(["check-sampling", "-"], stdin_data=json.dumps({**base, "dfa_transitions": ["bad"]}))
+        self.assertEqual(r_parse.returncode, 2, r_parse)
+        self.assertIn("PARSE_ERROR", r_parse.stderr)
 
 
 def _cli_main() -> int:

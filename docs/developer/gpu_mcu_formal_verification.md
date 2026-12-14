@@ -1,6 +1,10 @@
-# GPU-MCU の形式検証（Lean 4 Stage A）
+# GPU-MCU の形式検証（Lean 4 Stage A / Stage B）
 
-`formal/gpu_mcu/` では、AQL リング、完了番号の周回、協調起動の容量、連鎖カウンタと引数領域の契約を検証する。使用するのは `lean-toolchain` に固定した Lean 4 v4.36.0 と同梱ライブラリで、Mathlib や GPU は不要。実行ファイル `shelf-mcu-cert` は、入力した線形プランがこのモデルの条件を満たすかを判定する。
+`formal/gpu_mcu/` では、GPU-MCU 実行基盤の安全契約を `lean-toolchain` に固定した Lean 4 v4.36.0 と同梱ライブラリ（`Init` / `Std` / `Lean.Data.Json`）のみで機械証明する。Mathlib や GPU は不要で、CPU のみで検証できる。
+
+Stage A は AQL リング、完了番号の周回、協調起動の容量、連鎖カウンタと引数領域を扱う。Stage B は、ホストの介入なしで動く P2P 分散バリア、複数リクエストの同時デコード、WGP 内の制約付きサンプリングをモデル化する。
+
+`shelf-mcu-cert` は入力した計画を検査する。`verify` と `verify-batch` は `checkPlan` を呼ぶ。Stage B の各コマンドは `checkStageB` を通じて `checkP2pPlan`、`checkMultiReqPlan`、`checkSamplingPlan` のいずれかを呼ぶ。受理した計画が対応する安全条件を満たすことを `checkStageB_sound` が保証する。`constants` は ABI とモデルの定数を JSON で出力する。
 
 ## 実行手順
 
@@ -14,14 +18,18 @@ cert=formal/gpu_mcu/.lake/build/bin/shelf-mcu-cert
 "$cert" verify formal/gpu_mcu/fixtures/qwen4_35b_mtp_k2_valid.json
 "$cert" verify-batch formal/gpu_mcu/fixtures/qwen4_35b_mtp_*.json
 "$cert" verify - < formal/gpu_mcu/fixtures/qwen4_35b_mtp_k3_valid.json
+"$cert" check-p2p formal/gpu_mcu/fixtures/p2p_tp2_valid.json
+"$cert" check-p2p formal/gpu_mcu/fixtures/p2p_tp4_valid.json
+"$cert" check-multireq formal/gpu_mcu/fixtures/multireq_c4_valid.json
+"$cert" check-sampling formal/gpu_mcu/fixtures/inwgp_sampling_valid.json
 pytest tests/unit/test_gpu_mcu_lean_verify.py
 ```
 
-`verify` は受理時に標準出力へ `VERIFIED` を出し、終了コード 0 を返す。契約違反は標準エラーへ `REJECTED` を出して 1、引数、読み込み、JSON 構文、スキーマのエラーは 2 を返す。`verify-batch` は指定順に各入力を検査し、最大の終了コードを返す。
+各検証コマンドは受理時に標準出力へ `VERIFIED`（Stage B は `VERIFIED_P2P` / `VERIFIED_MULTIREQ` / `VERIFIED_SAMPLING`）を出し、終了コード 0 を返す。契約違反は標準エラーへ `REJECTED` を出して 1、引数、読み込み、JSON 構文、スキーマのエラーは 2 を返す。`verify-batch` は指定順に各入力を検査し、最大の終了コードを返す。
 
-## 入力するプラン
+## Stage A の入力（`verify` / `verify-batch`）
 
-[正例](../../formal/gpu_mcu/fixtures/qwen4_35b_mtp_k2_valid.json)は手作りの検証用データである。ファイルと標準入力に共通で、上限は 16 MiB、文字コードは UTF-8。オブジェクトのキーは重複不可で、未知のフィールドも拒否する。整数は符号、小数部、指数のない 20 桁以内の十進表記に限る。
+[正例](../../formal/gpu_mcu/fixtures/qwen4_35b_mtp_k2_valid.json)は手作りの検証用データである。各コマンドでファイル名に `-` を指定すると標準入力を読む。`verify --plan <path>` も使用できる。ファイルと標準入力に共通で、上限は 16 MiB、文字コードは UTF-8。オブジェクトのキーは重複不可で、未知のフィールドも拒否する。整数は符号、小数部、指数のない 20 桁以内の十進表記に限る。
 
 | 必須フィールド | 条件 |
 |---|---|
@@ -37,25 +45,67 @@ pytest tests/unit/test_gpu_mcu_lean_verify.py
 - 単一レーンかつ通常のバリア設定を想定する。`chain_capable` は行数や強制バリアなどを解決した後に実際にカウンタへ加算するディスパッチを示す。`barrier=false` は自ノードが連鎖対象で、先行する連鎖状態が有効な場合だけ許す。先頭、通常の `wait` 直後、非連鎖ディスパッチ直後では許さない。
 - `kernarg_bytes` はメタデータ追加前の引数セグメント長。上限は 384 バイトで、16 バイトに切り上げてさらに 16 バイト加えた領域がスロットに収まること。プラン中に連鎖があれば、非連鎖を含む全ディスパッチでこの領域を 384 バイト以内に収め、`McuChainRec` の区間 `[384, 416)` を空ける。
 
+## Stage B の入力
+
+Stage A と同じ文字コード、サイズ上限、十進表記、キーの重複・未知フィールドの禁止が適用される。以下の正例にある全フィールドは、機能の有効・無効を問わず必須である。フラグには JSON の真偽値を使う。整数は配列要素も含めて符号なし 32 ビットで、`barrier_epochs`、各バッファの基点とサイズ、`seq_id` だけが符号なし 64 ビットである。型やビット幅の違反は終了コード 2、以下の契約違反は 1 になる。
+
+### 分散バリア（`check-p2p`）
+
+[TP=2 の正例](../../formal/gpu_mcu/fixtures/p2p_tp2_valid.json)と [TP=4 の正例](../../formal/gpu_mcu/fixtures/p2p_tp4_valid.json)を参照。
+
+- `tp_ranks` は 2 または 4。`rank_ids` は 0 から `tp_ranks - 1` までを重複なく一度ずつ含む。
+- `epoch_bits` は 32 または 64。`1 ≤ barrier_epochs < 2^(epoch_bits - 1)` とし、`timeout_poll_limit` は正とする。
+- `local_branch_buf_base` と `p2p_comm_buf_base` から始まる半開区間の長さを、それぞれ `local_branch_buf_bytes` と `p2p_comm_buf_bytes` で指定する。両方の長さが正で、基点と長さの和はそれぞれ `2^64` 未満、両区間は重複しないこと。
+- `p2p_buffer_slots` は `overlap_enabled=true` なら 2 以上、偽なら 1 以上で、通信領域のバイト数以下とする。各スロットの実データが収まること、単一スロットを使う場合に再利用前の読み取りが完了することは呼び出し側が保証する。
+
+### 複数リクエスト（`check-multireq`）
+
+[4 リクエストの正例](../../formal/gpu_mcu/fixtures/multireq_c4_valid.json)では 4 スロットから計 16 行を処理する。
+
+- `1 ≤ capacity ≤ 16`、`slots` の長さは `capacity`、`output_ring_cap` は正とする。`active_mask` のビット i は `slots[i].active` と一致し、上位の未使用ビットは 0 とする。
+- 有効なスロットの `active_rows` は正で、合計は `max_batch_rows` 以下、`max_batch_rows` は 1～64。合計 0 は拒否する。無効なスロットは行数 0、`kv_pages` は空とし、それ以外の識別子は参照しない。
+- 有効なスロット間で `seq_id`、`gdn_state_slot`、`output_ring_slot` はそれぞれ一意とする。後者二つはそれぞれ `max_gdn_slots`、`max_output_slots` 未満とし、`output_ring_pos < output_ring_cap` とする。平坦化した書き込み位置は 64 ビットに収める。
+- 有効な各スロットの `kv_pages` は重複のない配列で、全要素は `max_kv_pages` 未満とし、`kv_write_page` を含める。スロット間のページ共有は許さない。
+- `0 < mcu_wgps < total_wgps ≤ 32`、`1 ≤ max_coop_per_wgp ≤ 4`。使用する `worker_wgps_used` は正で残りの WGP 数以下、`worker_cus_used` はその 2 倍。`worker_grid_blocks` は正で、`coop_launch=true` なら `worker_wgps_used × max_coop_per_wgp` 以下とする。出力の `coop_blocks` の分母は区画全体の容量を示す。
+
+### WGP 内サンプリング（`check-sampling`）
+
+[正例](../../formal/gpu_mcu/fixtures/inwgp_sampling_valid.json)では、4 状態と 3 トークンクラスの DFA を検査する。
+
+- `1 ≤ lds_budget_bytes ≤ 131072`。履歴とペナルティ表に `4 × (history_ring_len + penalty_table_entries)` バイトを割り当て、`scratch_bytes` を加える。`dfa_enabled` と `in_wgp_execution_allowed` がともに真の場合は `dfa_table_bytes` も加え、合計を予算内に収める。
+- `presence_penalty_finite=true` かつ `presence_penalty_abs_milli ≤ 2000`。`dry_enabled=true` の場合は `history_ring_len > 0`、`dry_penalty_finite=true`、`dry_max_match_len ≤ history_ring_len`、`dry_penalty_cap_milli < 2^31` を要求する。
+- `host_fallback_enabled` と `in_wgp_execution_allowed` の少なくとも一方を真とする。`unsupported_constraints=true` の場合はホストだけを許す。DFA を有効にする場合は、候補がなくなったときに備えて必ずホストへの退避を許す。
+- DFA が有効なら状態数 `S = dfa_num_states`、クラス数 `C = dfa_num_token_classes` は正で、`dfa_start_state < S`。`dfa_transitions` は長さ `S × C` の配列で、添字は `state × C + class`。各値は遷移禁止を表す `null` または `S` 未満の状態番号とする。
+- モデルでは禁止を含む各遷移に 4 バイトを確保し、`4 × S × C ≤ dfa_table_bytes` とする。WGP 内で実行する場合はさらに `dfa_table_bytes ≤ dfa_max_table_bytes` が必要。ホスト専用でも表の形と遷移先を検査する。DFA が無効なら両次元、開始状態、表の使用バイト数は 0、遷移配列は空とする。容量の上限値は残してよい。
+
 ## 証明の範囲
 
 | モジュール | 公開定理数 | 主な保証 |
 |---|---:|---|
-| `Constants` | 5 | 引数領域の境界とレコードの整列。 |
+| `Constants` | 5 | 引数領域の境界とレコードの整列、Stage B 共通上限・P2P 半周定数。 |
 | `AqlRingSafety` | 14 | `ringStep_preserves_wellFormed`、`ring_global_progress`、停止観測後の書き込み禁止、終了後の未通知 Doorbell ゼロの保存。 |
 | `WraparoundArith` | 8 | 32 ビットの非零差が 1 周未満なら不一致を検出できる。64 ビットの `mcu_chain_pending` は符号なし差の最上位ビットで、差が半周ちょうどなら未達と判定する。 |
 | `CuPartitionCoop` | 7 | CU 数の保存、R9700 の既定マスクの排他性、申告した常駐上限に対する容量判定。32 WGP のうち 1 WGP を隔離し各 4 ブロックなら上限は 124。 |
-| `PlanAndAbiChecker` | 9 | `checkPlan_sound` は受理から `PlanSafe` を導く。`checkPlan_prefix_counter` は任意の先頭部分について、64 ビットの逐次発行値と基準値に連鎖ブロック総数を足した値の一致を示す。`checkPlan_accepts_chain` は連鎖を含む受理例。 |
+| `P2pBarrierSafety` | 22 | 世代差の保存、32・64 ビットの到達判定と論理世代の一致、前進可能性、領域の分離、アボート後の停止、`checkP2pPlan_sound`。 |
+| `MultiReqSlotSafety` | 21 | スロット間の分離、二重解放の拒否、解放・圧縮・再利用時の生存スロットの保存、R9700 のワーカー上限、`checkMultiReqPlan_sound`。 |
+| `InWgpSamplingSafety` | 16 | LDS と遷移表の境界、有限候補の保存、DFA の遷移先と候補の検査、ホストへの退避、`checkSamplingPlan_sound`。 |
+| `PlanAndAbiChecker` | 10 | Stage A の `checkPlan_sound`、連鎖カウンタの保存、Stage B の `checkStageB_sound`。 |
+
+`p2p_forward_step_exists` は、世代がそろっていない場合も含め、健全な未アボート状態では少なくとも一つの通常遷移が可能であることを示す。全ランクが同じ世代なら、ランク数を R として高々 4R ステップで次世代へ進む経路が存在する。モデルでは最初のアボートが全ランクに見えた時点から停止処理を優先する。`p2p_abort_all_paths_bounded` と `p2p_abort_terminal_iff` により、その後のどの経路も高々 R − 1 ステップで、終端では全ランクが停止する。ポーリングの回数とモデルのステップ数は別であり、フラグの伝播や実機でのタイムアウト発火は仮定する。
+
+スロットの解放と再利用は現在の添字に対する操作である。再利用前の遅延通知を識別する世代管理は扱わない。再挿入時には 64 行の上限を検査し、起動前には計画ごとの `max_batch_rows` も検査する。ロジットの有限値は任意精度整数で表し、IEEE 754 の丸めや桁あふれは扱わない。DFA のステップは文法上の許可集合と実際に選択できる候補の共通部分から選ぶ。共通部分が空ならトークンを出さずホストに戻す。CLI は表と退避設定を検査し、実行時のロジットは入力しない。
 
 リングモデルは `micro_fsm_run_once.h` の通知判定と `micro_fsm_kernarg.h` の空き待ち判定を分ける。実装で深さ 0 は `max(1, ring_cap - 1)` を意味する。空き待ち側はさらに容量で上限を切る。ホスト側の検査を外して深さ 128、容量 64 とすると、未通知 64 件で満杯でも通知されない反例が成立する。進行性は通知をまとめるモードで読み取り位置を更新した時点から次の操作が可能という性質である。読み書き位置は自然数で表し、停止はプロデューサが停止を観測した時点とする。
 
 ## 監査と信頼境界
 
-`lake build` では `ShelfMcu/AxiomAudit.lean` が読み込んだ証明モジュールの宣言を列挙し、非公開定理や自動生成された補題も含めて `Lean.collectAxioms` を実行する。許可公理は `propext`、`Classical.choice`、`Quot.sound` のみ。`--axioms` は再ビルド後、`Main` を含む全モジュールで監査を再実行し、ソース上の公開定理 43 件を `#print axioms` で個別に照合する。
+`lake build` では `ShelfMcu/AxiomAudit.lean` が読み込んだ証明モジュールの宣言を列挙し、非公開定理や自動生成された補題も含めて `Lean.collectAxioms` を実行する。許可公理は `propext`、`Classical.choice`、`Quot.sound` のみ。`--axioms` は再ビルド後、`Main` を含む全モジュールで監査を再実行し、ソース上の公開定理 103 件を `#print axioms` で個別に照合する。
 
-Lean のカーネルと許可公理が証明の信頼基盤である。CLI の判定にはコンパイラ、ランタイム、JSON から `PlanSpec` への変換も関わる。入力した機器構成や実効フラグが実機と一致すること、各ブロックがちょうど 1 回完了を通知することは仮定する。C++ 全体との同値性、分岐や複数レーン、完了スロットの識別、実アドレスや HSACO、GPU のメモリ順序、スケジューリングや実行完了時間は検証範囲外である。
+Lean のカーネルと許可公理が証明の信頼基盤である。CLI の判定にはコンパイラ、ランタイム、JSON から各仕様構造体への変換も関わる。入力した機器構成や実効フラグが実機と一致すること、各ブロックがちょうど 1 回完了を通知すること、有限性の申告が実際の値と一致することは仮定する。C++ 全体との同値性、分岐や複数レーン、完了スロットの識別、実アドレスや HSACO、GPU のメモリ順序、スケジューリングや実行完了時間は検証範囲外である。
 
-通常のテスト構成では `test_gpu_mcu_lean_static`（CPU・必須）が Python で禁止構文と C++ ヘッダの 8 定数を照合する。`lake` と `lean` の両方が CMake 構成時に見つかる場合に限り、`test_gpu_mcu_lean_verify`（CPU・必須・formal）を追加する。単独実行には次のコマンドを使う。
+CPU 必須テスト `test_gpu_mcu_lean_static` は禁止構文と `unsafe`、`implemented_by`、`extern` の混入を検査し、公開定理数も照合する。C++ と照合する Lean 定数は GPU-MCU の 8 件、P2P の半周境界とランク上限、正負のペナルティ上限から求めた絶対値の計 11 件である。32 WGP、既定のワーカー 62 CU、協調起動 124 ブロック、LDS 128 KiB は R9700 向けモデルの条件である。16 スロットと `kMaxBatchRows = 64` は Stage B の検証上限である。
+
+`lake` と `lean` の両方が CMake 構成時に見つかる場合に限り、`test_gpu_mcu_lean_verify`（CPU・必須・formal）を追加する。単独実行には次のコマンドを使う。
 
 ```bash
 python3 tests/unit/test_gpu_mcu_lean_verify.py --static-only

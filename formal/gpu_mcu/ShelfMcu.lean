@@ -2,5 +2,8 @@ import ShelfMcu.Constants
 import ShelfMcu.AqlRingSafety
 import ShelfMcu.WraparoundArith
 import ShelfMcu.CuPartitionCoop
+import ShelfMcu.P2pBarrierSafety
+import ShelfMcu.MultiReqSlotSafety
+import ShelfMcu.InWgpSamplingSafety
 import ShelfMcu.PlanAndAbiChecker
 import ShelfMcu.AxiomAudit
