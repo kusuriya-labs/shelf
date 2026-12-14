@@ -246,6 +246,9 @@ struct MtpDrafter {
     bool needs_block_align = false;
     uint64_t sample_index = 0;
     SamplingConfig sampling;
+    gpu_mcu::sampling::InWgpSamplingState* constrained_sampling = nullptr;
+    uint32_t dfa_version = 0u;
+    uint32_t host_sampling_steps = 0u;
     const int32_t* presence_tokens = nullptr;
     uint32_t presence_token_count = 0u;
     uint32_t max_seq_len = 0;

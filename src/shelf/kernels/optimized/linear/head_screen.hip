@@ -1136,7 +1136,7 @@ __global__ void __launch_bounds__(256) head_screen_dedup_kernel(
     head_screen_dedup_body(list, unique_blocks, row_masks, unique_count, rows, nb, hot);
 }
 
-template <bool kArgmaxOnly, bool kEmitSecond = false>
+template <bool kArgmaxOnly, bool kEmitSecond = false, bool kFullVocab = false>
 __device__ __forceinline__ void head_screen_refine_body(
     const int8_t* __restrict__ codes,
     const float* __restrict__ act_scales,
@@ -1160,10 +1160,10 @@ __device__ __forceinline__ void head_screen_refine_body(
             refine_max_id[static_cast<size_t>(threadIdx.x) * max_unique + blockIdx.x] = INT32_MAX;
         }
     }
-    if (blockIdx.x >= *unique_count) return;
-    const uint64_t rmask = row_masks[blockIdx.x];
+    if (!kFullVocab && blockIdx.x >= *unique_count) return;
+    const uint64_t rmask = kFullVocab ? ((1ull << rows) - 1ull) : row_masks[blockIdx.x];
     if (rmask == 0ull) return;
-    const uint32_t blk = static_cast<uint32_t>(unique_blocks[blockIdx.x]);
+    const uint32_t blk = kFullVocab ? blockIdx.x : static_cast<uint32_t>(unique_blocks[blockIdx.x]);
 
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
@@ -1976,6 +1976,16 @@ void shelf_gpu_mcu_head_screen_refine_argmax(
     ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
     const ScratchOffsets off = compute_scratch_offsets(a->rows, a->vocab, a->hidden_size, a->hot);
     auto* sb = static_cast<uint8_t*>(a->scratch);
+    if (a->full_logits != nullptr) {
+        const uint32_t offset = a->trace_offset != nullptr ? *a->trace_offset : 0u;
+        head_screen_refine_body<false, false, true>(
+            a->x_codes, a->x_scales, reinterpret_cast<const uint32_t*>(a->trellis),
+            a->svh, nullptr, nullptr, nullptr, a->full_logits + static_cast<size_t>(offset) * a->vocab,
+            nullptr, nullptr, 0u,
+            a->rows, a->hidden_size, a->code_stride, a->scale_stride, a->vocab);
+        ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
+        return;
+    }
     head_screen_refine_body<true, true>(
         a->x_codes, a->x_scales,
         reinterpret_cast<const uint32_t*>(a->trellis),

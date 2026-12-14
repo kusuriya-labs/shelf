@@ -988,7 +988,7 @@ Result<PendingBatch> submit_co_batch(
 
     prep.has_presence_penalty = last_stage && batch_has_presence_penalty(batch.requests);
     PresenceRow* device_presence_rows = nullptr;
-    if (prep.has_presence_penalty) {
+    if (prep.has_presence_penalty && options.mcu_mtp_tail == nullptr) {
         const uint32_t vocab_size =
             static_cast<uint32_t>(executor.model.geometry.vocab_size);
         const uint32_t vocab_words =
@@ -1393,7 +1393,7 @@ Result<PendingBatch> submit_co_batch(
     ctx.sampled_ids_only = batch.sampled_ids_only;
     ctx.has_presence_penalty = prep.has_presence_penalty;
     ctx.presence_rows = device_presence_rows;
-    if (prep.has_presence_penalty) {
+    if (prep.has_presence_penalty && options.mcu_mtp_tail == nullptr) {
         ctx.head_screen_codes = nullptr;
         ctx.head_screen_scales = nullptr;
         ctx.head_screen_source = nullptr;

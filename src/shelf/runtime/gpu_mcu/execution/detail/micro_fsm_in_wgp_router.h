@@ -406,7 +406,7 @@ __device__ __noinline__ void mcu_in_wgp_moe_combine_hc4(McuWgpMailbox* mb) {
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
 }
 
-__device__ __noinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
+__device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 #if defined(__GFX12__)
     asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
@@ -427,227 +427,361 @@ __device__ __noinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
 
     __shared__ int32_t s_sampled[16];
     __shared__ int32_t s_tmp_hist[12];
-    if (wave < rows && wave < 16u) {
-        const float* vr = a->refine_max_val + static_cast<size_t>(wave) * a->max_unique;
-        const int32_t* ir = a->refine_max_id + static_cast<size_t>(wave) * a->max_unique;
-        float bv = -INFINITY;
-        int32_t bi = INT32_MAX;
-        for (uint32_t i = lane; i < n; i += 32u) {
-            const float v = vr[i];
-            const int32_t id = ir[i];
-            if (v > bv || (v == bv && id < bi)) {
-                bv = v;
-                bi = id;
+    __shared__ alignas(16) unsigned char s_step_res_bytes[sizeof(sampling::InWgpSamplingStepResult)];
+    __shared__ uint32_t s_dfa_states[16];
+    __shared__ uint32_t s_row_fallback;
+    __shared__ uint32_t s_row_fallback_reason;
+    __shared__ uint32_t s_eval_rows;
+    __shared__ uint32_t s_pres_hits;
+    __shared__ uint32_t s_dry_hits;
+    auto* s_step_res = reinterpret_cast<sampling::InWgpSamplingStepResult*>(s_step_res_bytes);
+
+    sampling::InWgpSamplingState* samp = a->sampling_state;
+    if (samp == nullptr) {
+        if (wave < rows && wave < 16u) {
+            const float* vr = a->refine_max_val + static_cast<size_t>(wave) * a->max_unique;
+            const int32_t* ir = a->refine_max_id + static_cast<size_t>(wave) * a->max_unique;
+            float bv = -INFINITY;
+            int32_t bi = INT32_MAX;
+            for (uint32_t i = lane; i < n; i += 32u) {
+                const float v = vr[i];
+                const int32_t id = ir[i];
+                if (v > bv || (v == bv && id < bi)) {
+                    bv = v;
+                    bi = id;
+                }
             }
-        }
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor(bv, o, 32);
-            const int32_t oi = __shfl_xor(bi, o, 32);
-            if (ov > bv || (ov == bv && oi < bi)) {
-                bv = ov;
-                bi = oi;
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor(bv, o, 32);
+                const int32_t oi = __shfl_xor(bi, o, 32);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (lane == 0u) {
+                s_sampled[wave] = (bi == INT32_MAX) ? 0 : bi;
             }
         }
-        if (lane == 0u) {
-            s_sampled[wave] = (bi == INT32_MAX) ? 0 : bi;
+        if (tid == 0u) {
+            s_row_fallback = 0u;
+            s_row_fallback_reason = 0u;
+            s_eval_rows = rows < 16u ? rows : 16u;
+            s_pres_hits = 0u;
+            s_dry_hits = 0u;
+        }
+        __syncthreads();
+    } else {
+        if (tid == 0u) {
+            s_row_fallback = 0u;
+            s_row_fallback_reason = 0u;
+            s_eval_rows = 0u;
+            s_pres_hits = 0u;
+            s_dry_hits = 0u;
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                s_sampled[i] = -1;
+                s_dfa_states[i] = samp->dfa_current_state;
+            }
+        }
+        __syncthreads();
+
+        for (uint32_t r = 0u; r < rows && r < 16u; ++r) {
+            const uint32_t cur_dfa = (r == 0u) ? samp->dfa_current_state : s_dfa_states[r - 1u];
+            sampling::in_wgp_sample_block_candidates_wgp(
+                samp, r, cur_dfa, a->verify_tokens + 1u, r, samp->max_unique, s_step_res);
+            if (tid == 0u) {
+                if (s_step_res->fallback_to_host != 0u) {
+                    s_row_fallback = 1u;
+                    s_row_fallback_reason = s_step_res->fallback_reason;
+                    s_sampled[r] = -1;
+                } else {
+                    s_sampled[r] = s_step_res->token_id;
+                    s_dfa_states[r] = s_step_res->next_dfa_state;
+                    s_eval_rows = r + 1u;
+                    s_pres_hits += s_step_res->presence_applied;
+                    s_dry_hits += s_step_res->dry_applied;
+                }
+            }
+            __syncthreads();
+            if (s_row_fallback != 0u) break;
+            if (r + 1u >= a->remaining_tokens || r >= drafts ||
+                s_sampled[r] != a->verify_tokens[r + 1u]) break;
         }
     }
-    __syncthreads();
 
     if (tid == 0u) {
-        auto is_stop = [&](int32_t tok) -> bool {
-            for (uint32_t k = 0u; k < a->stop_token_count && k < 8u; ++k) {
-                if (a->stop_tokens[k] == tok) return true;
+        McuMtpAcceptOutput* out = a->output;
+        if (samp != nullptr && s_row_fallback != 0u && s_eval_rows == 0u) {
+            samp->fallback_to_host = 1u;
+            samp->fallback_reason = s_row_fallback_reason;
+            samp->fallback_row = 0u;
+            out->accepted_drafts = 0u;
+            out->committed = 0u;
+            out->emitted_count = 0u;
+            out->finished = 0u;
+            out->pending_token = -1;
+            out->fallback_to_host = 1u;
+            out->fallback_reason = s_row_fallback_reason;
+            out->dfa_final_state = samp->dfa_current_state;
+            out->sampling_steps = samp->steps_executed;
+            if (a->commit_args != nullptr) {
+                a->commit_args->compact_rows = 0u;
+                a->commit_args->actual_rows = 0u;
             }
-            return false;
-        };
-        uint32_t accepted = 0u;
-        while (accepted < drafts &&
-               s_sampled[accepted] == a->verify_tokens[accepted + 1u]) {
-            ++accepted;
-        }
-        if (a->stop_after_token >= 0) {
-            for (uint32_t i = 0u; i <= accepted; ++i) {
-                if (s_sampled[i] == a->stop_after_token) {
-                    accepted = i;
+            if (a->copy_hidden_args != nullptr) {
+                a->copy_hidden_args->rows = 0u;
+            }
+            if (mb->runtime_bindings != nullptr) {
+                if (a->rollback_node_pc < mb->runtime_binding_count) {
+                    mb->runtime_bindings[a->rollback_node_pc].enabled = 0u;
+                }
+                if (a->exit_rollback_node_pc < mb->runtime_binding_count) {
+                    mb->runtime_bindings[a->exit_rollback_node_pc].enabled = 0u;
+                }
+            }
+            if (a->loop_continue_flag != nullptr) {
+                __scoped_atomic_store_n(a->loop_continue_flag, 0u,
+                                        __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            }
+            __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+        } else {
+            auto is_stop = [&](int32_t tok) -> bool {
+                for (uint32_t k = 0u; k < a->stop_token_count && k < 8u; ++k) {
+                    if (a->stop_tokens[k] == tok) return true;
+                }
+                return false;
+            };
+            const uint32_t max_accept_from_eval =
+                (s_eval_rows > 0u) ? (s_eval_rows - 1u) : 0u;
+            const uint32_t accept_limit =
+                drafts < max_accept_from_eval ? drafts : max_accept_from_eval;
+            uint32_t accepted = 0u;
+            while (accepted < accept_limit &&
+                   s_sampled[accepted] == a->verify_tokens[accepted + 1u]) {
+                ++accepted;
+            }
+            if (a->stop_after_token >= 0) {
+                for (uint32_t i = 0u; i <= accepted; ++i) {
+                    if (s_sampled[i] == a->stop_after_token) {
+                        accepted = i;
+                        break;
+                    }
+                }
+            }
+            uint32_t emitted_count = accepted + 1u;
+            bool stopped = false;
+            if (a->remaining_tokens < emitted_count) {
+                emitted_count = a->remaining_tokens;
+                stopped = true;
+            }
+            for (uint32_t i = 0u; i < emitted_count; ++i) {
+                if (is_stop(s_sampled[i])) {
+                    emitted_count = i + 1u;
+                    stopped = true;
                     break;
                 }
             }
-        }
-        uint32_t emitted_count = accepted + 1u;
-        bool stopped = false;
-        if (a->remaining_tokens < emitted_count) {
-            emitted_count = a->remaining_tokens;
-            stopped = true;
-        }
-        for (uint32_t i = 0u; i < emitted_count; ++i) {
-            if (is_stop(s_sampled[i])) {
-                emitted_count = i + 1u;
+            if (emitted_count == 0u) {
+                accepted = 0u;
                 stopped = true;
-                break;
-            }
-        }
-        if (emitted_count == 0u) {
-            accepted = 0u;
-            stopped = true;
-        } else {
-            accepted = emitted_count - 1u;
-        }
-        const uint32_t committed = accepted + 1u;
-        const int32_t pending = s_sampled[accepted];
-        if (is_stop(pending)) stopped = true;
-
-        McuMtpAcceptOutput* out = a->output;
-        out->accepted_drafts = accepted;
-        out->committed = committed;
-        out->emitted_count = emitted_count;
-        out->finished = stopped ? 1u : 0u;
-        out->pending_token = pending;
-        for (uint32_t i = 0u; i < emitted_count && i < 16u; ++i) {
-            out->emitted[i] = s_sampled[i];
-        }
-        for (uint32_t i = 0u; i < rows && i < 16u; ++i) {
-            out->sampled[i] = s_sampled[i];
-        }
-
-        if (a->rollback_args != nullptr) {
-            a->rollback_args->gdn_conv_row = accepted;
-            a->rollback_args->qsa_row = accepted + 1u;
-        }
-        if (a->commit_args != nullptr) {
-            a->commit_args->compact_rows = committed;
-            a->commit_args->actual_rows = committed;
-        }
-        if (a->copy_hidden_args != nullptr) {
-            a->copy_hidden_args->rows = committed;
-        }
-        if (mb->runtime_bindings != nullptr &&
-            a->rollback_node_pc < mb->runtime_binding_count) {
-            mb->runtime_bindings[a->rollback_node_pc].enabled =
-                (accepted < drafts) ? 1u : 0u;
-        }
-
-        if (a->loop_mode != 0u) {
-            out->loop_rounds += 1u;
-            out->loop_verify_rows += rows;
-            if (accepted == drafts) out->loop_full_accepts += 1u;
-            else out->loop_partial_accepts += 1u;
-            out->loop_accepted_drafts += accepted;
-            if (a->emitted_ring != nullptr) {
-                const uint32_t base_emit = out->loop_total_emitted;
-                for (uint32_t i = 0u; i < emitted_count; ++i) {
-                    if (base_emit + i < a->emitted_ring_capacity) {
-                        a->emitted_ring[base_emit + i] = s_sampled[i];
-                    }
-                }
-            }
-            out->loop_total_emitted += emitted_count;
-            const uint32_t rem_after = a->remaining_tokens > emitted_count
-                ? (a->remaining_tokens - emitted_count) : 0u;
-            const uint32_t prev_pos = a->cur_target_pos;
-            const uint32_t next_pos = prev_pos + committed;
-            out->final_target_pos = next_pos;
-            out->final_last_pos = prev_pos;
-            out->final_last_len = committed;
-            for (uint32_t i = 0u; i < committed && i < 4u; ++i) {
-                out->final_last_tokens[i] = a->verify_tokens[i];
-            }
-
-            const uint32_t max_drafts = a->max_drafts != 0u ? a->max_drafts : drafts;
-            const bool can_continue =
-                !stopped &&
-                rem_after > 0u &&
-                out->loop_rounds < a->max_rounds &&
-                out->loop_total_emitted < a->emitted_ring_capacity &&
-                next_pos + max_drafts + 1u <= a->max_target_pos &&
-                next_pos + max_drafts <= a->max_draft_pos &&
-                a->draft0_args != nullptr &&
-                a->draft0_tokens_dev != nullptr &&
-                a->draft0_positions_dev != nullptr &&
-                a->verify_positions_dev != nullptr;
-            if (can_continue) {
-                for (uint32_t i = 0u; i + 1u < committed; ++i) {
-                    a->draft0_tokens_dev[i] = a->verify_tokens[i + 1u];
-                }
-                a->draft0_tokens_dev[committed - 1u] = pending;
-                for (uint32_t i = 0u; i < committed; ++i) {
-                    a->draft0_positions_dev[i] = prev_pos + i;
-                }
-                a->draft0_args->rows = committed;
-                if (a->verify_wide_hidden != nullptr) {
-                    a->draft0_args->hidden_in = a->verify_wide_hidden;
-                }
-                if (a->ple_gather_args != nullptr) {
-                    McuPleGatherArgs* pg = a->ple_gather_args;
-                    const uint32_t keep_max = pg->ngram_size > 1u ? (pg->ngram_size - 1u) : 0u;
-                    uint32_t hlen = 0u;
-                    for (uint32_t i = 0u; i < pg->prefix_tail_len && hlen < 8u; ++i) {
-                        s_tmp_hist[hlen++] = pg->prefix_tail[i];
-                    }
-                    for (uint32_t i = 0u; i < committed && hlen < 12u; ++i) {
-                        s_tmp_hist[hlen++] = a->verify_tokens[i];
-                    }
-                    const uint32_t new_len = hlen > keep_max ? keep_max : hlen;
-                    const uint32_t off = hlen - new_len;
-                    for (uint32_t i = 0u; i < new_len; ++i) {
-                        pg->prefix_tail[i] = s_tmp_hist[off + i];
-                    }
-                    pg->prefix_tail_len = new_len;
-                }
-                a->verify_tokens[0] = pending;
-                for (uint32_t i = 0u; i <= max_drafts; ++i) {
-                    a->verify_positions_dev[i] = next_pos + i;
-                }
-                auto* mut_a = const_cast<McuMtpAcceptArgs*>(a);
-                mut_a->remaining_tokens = rem_after;
-                mut_a->cur_target_pos = next_pos;
-                if (a->gdn_pp_enabled != 0u && a->verify_gdn_defer_ptr != nullptr) {
-                    const uint32_t next_bank = a->gdn_pp_bank ^ 1u;
-                    mut_a->gdn_pp_bank = next_bank;
-                    __scoped_atomic_store_n(
-                        a->verify_gdn_defer_ptr,
-                        1u | (next_bank << 4u) | (committed << 8u),
-                        __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-                } else if (mb->runtime_bindings != nullptr &&
-                           a->commit_node_pc < mb->runtime_binding_count) {
-                    mb->runtime_bindings[a->commit_node_pc].enabled =
-                        (a->commit_args != nullptr && a->commit_args->recurrent_state != nullptr) ? 1u : 0u;
-                }
-                if (a->rollback_pending_ptr != nullptr) {
-                    __scoped_atomic_store_n(
-                        a->rollback_pending_ptr,
-                        (accepted < drafts) ? 1u : 0u,
-                        __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-                }
-                if (a->loop_continue_flag != nullptr) {
-                    __scoped_atomic_store_n(a->loop_continue_flag, 1u,
-                                            __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-                }
             } else {
-                if (a->gdn_pp_enabled != 0u && a->commit_args != nullptr &&
-                    a->gdn_pp_delta_base != nullptr && a->gdn_pp_k_base != nullptr &&
-                    a->gdn_pp_a_base != nullptr) {
-                    const uint64_t row_off = static_cast<uint64_t>(a->gdn_pp_bank) * 4ull;
-                    a->commit_args->compact_delta =
-                        a->gdn_pp_delta_base + row_off * a->gdn_pp_vdim;
-                    a->commit_args->compact_k =
-                        a->gdn_pp_k_base + row_off * a->gdn_pp_vdim;
-                    a->commit_args->compact_a =
-                        a->gdn_pp_a_base + row_off * a->gdn_pp_vheads;
+                accepted = emitted_count - 1u;
+            }
+            const uint32_t committed = accepted + 1u;
+            const int32_t pending = s_sampled[accepted];
+            if (is_stop(pending)) stopped = true;
+
+            bool force_fallback = false;
+            uint32_t force_reason = 0u;
+            if (samp != nullptr) {
+                for (uint32_t i = 0u; i < emitted_count; ++i) {
+                    sampling::in_wgp_history_ring_push(
+                        samp->history_ring, samp->history_ring_len,
+                        samp->history_total_steps, s_sampled[i]);
+                    sampling::presence_bitset_set(
+                        samp->presence_bitset, samp->presence_bitset_words,
+                        samp->vocab_size, s_sampled[i]);
                 }
-                if (mb->runtime_bindings != nullptr &&
-                    a->exit_rollback_node_pc < mb->runtime_binding_count) {
-                    mb->runtime_bindings[a->exit_rollback_node_pc].enabled =
-                        (accepted < drafts) ? 1u : 0u;
+                if (samp->dfa.enabled != 0u && emitted_count > 0u) {
+                    samp->dfa_current_state = s_dfa_states[emitted_count - 1u];
+                    samp->dfa_transitions_taken += emitted_count;
                 }
-                if (a->loop_continue_flag != nullptr) {
-                    __scoped_atomic_store_n(a->loop_continue_flag, 0u,
-                                            __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                samp->steps_executed += emitted_count;
+                samp->presence_penalties_applied += s_pres_hits;
+                samp->dry_penalties_applied += s_dry_hits;
+
+                if (s_row_fallback != 0u) {
+                    force_fallback = true;
+                    force_reason = s_row_fallback_reason;
+                } else if (samp->dfa.enabled != 0u && !stopped &&
+                           !sampling::dfa_state_has_outgoing(samp->dfa, samp->dfa_current_state)) {
+                    force_fallback = true;
+                    force_reason =
+                        static_cast<uint32_t>(sampling::InWgpSamplingFallbackReason::DfaDeadEnd);
+                }
+                if (force_fallback) {
+                    samp->fallback_to_host = 1u;
+                    samp->fallback_reason = force_reason;
+                    samp->fallback_row = emitted_count;
+                }
+                out->fallback_to_host = force_fallback ? 1u : 0u;
+                out->fallback_reason = force_reason;
+                out->dfa_final_state = samp->dfa_current_state;
+                out->sampling_steps = samp->steps_executed;
+            }
+
+            out->accepted_drafts = accepted;
+            out->committed = committed;
+            out->emitted_count = emitted_count;
+            out->finished = stopped ? 1u : 0u;
+            out->pending_token = pending;
+            for (uint32_t i = 0u; i < emitted_count && i < 16u; ++i) {
+                out->emitted[i] = s_sampled[i];
+            }
+            for (uint32_t i = 0u; i < rows && i < 16u; ++i) {
+                out->sampled[i] = s_sampled[i];
+            }
+
+            if (a->rollback_args != nullptr) {
+                a->rollback_args->gdn_conv_row = accepted;
+                a->rollback_args->qsa_row = accepted + 1u;
+            }
+            if (a->commit_args != nullptr) {
+                a->commit_args->compact_rows = committed;
+                a->commit_args->actual_rows = committed;
+            }
+            if (a->copy_hidden_args != nullptr) {
+                a->copy_hidden_args->rows = committed;
+            }
+            if (mb->runtime_bindings != nullptr &&
+                a->rollback_node_pc < mb->runtime_binding_count) {
+                mb->runtime_bindings[a->rollback_node_pc].enabled =
+                    (accepted < drafts) ? 1u : 0u;
+            }
+
+            if (a->loop_mode != 0u) {
+                out->loop_rounds += 1u;
+                out->loop_verify_rows += rows;
+                if (accepted == drafts) out->loop_full_accepts += 1u;
+                else out->loop_partial_accepts += 1u;
+                out->loop_accepted_drafts += accepted;
+                if (a->emitted_ring != nullptr) {
+                    const uint32_t base_emit = out->loop_total_emitted;
+                    for (uint32_t i = 0u; i < emitted_count; ++i) {
+                        if (base_emit + i < a->emitted_ring_capacity) {
+                            a->emitted_ring[base_emit + i] = s_sampled[i];
+                        }
+                    }
+                }
+                out->loop_total_emitted += emitted_count;
+                const uint32_t rem_after = a->remaining_tokens > emitted_count
+                    ? (a->remaining_tokens - emitted_count) : 0u;
+                const uint32_t prev_pos = a->cur_target_pos;
+                const uint32_t next_pos = prev_pos + committed;
+                out->final_target_pos = next_pos;
+                out->final_last_pos = prev_pos;
+                out->final_last_len = committed;
+                for (uint32_t i = 0u; i < committed && i < 4u; ++i) {
+                    out->final_last_tokens[i] = a->verify_tokens[i];
+                }
+
+                const uint32_t max_drafts = a->max_drafts != 0u ? a->max_drafts : drafts;
+                const bool can_continue =
+                    !stopped &&
+                    !force_fallback &&
+                    rem_after > 0u &&
+                    out->loop_rounds < a->max_rounds &&
+                    out->loop_total_emitted < a->emitted_ring_capacity &&
+                    next_pos + max_drafts + 1u <= a->max_target_pos &&
+                    next_pos + max_drafts <= a->max_draft_pos &&
+                    a->draft0_args != nullptr &&
+                    a->draft0_tokens_dev != nullptr &&
+                    a->draft0_positions_dev != nullptr &&
+                    a->verify_positions_dev != nullptr;
+                if (can_continue) {
+                    for (uint32_t i = 0u; i + 1u < committed; ++i) {
+                        a->draft0_tokens_dev[i] = a->verify_tokens[i + 1u];
+                    }
+                    a->draft0_tokens_dev[committed - 1u] = pending;
+                    for (uint32_t i = 0u; i < committed; ++i) {
+                        a->draft0_positions_dev[i] = prev_pos + i;
+                    }
+                    a->draft0_args->rows = committed;
+                    if (a->verify_wide_hidden != nullptr) {
+                        a->draft0_args->hidden_in = a->verify_wide_hidden;
+                    }
+                    if (a->ple_gather_args != nullptr) {
+                        McuPleGatherArgs* pg = a->ple_gather_args;
+                        const uint32_t keep_max = pg->ngram_size > 1u ? (pg->ngram_size - 1u) : 0u;
+                        uint32_t hlen = 0u;
+                        for (uint32_t i = 0u; i < pg->prefix_tail_len && hlen < 8u; ++i) {
+                            s_tmp_hist[hlen++] = pg->prefix_tail[i];
+                        }
+                        for (uint32_t i = 0u; i < committed && hlen < 12u; ++i) {
+                            s_tmp_hist[hlen++] = a->verify_tokens[i];
+                        }
+                        const uint32_t new_len = hlen > keep_max ? keep_max : hlen;
+                        const uint32_t off = hlen - new_len;
+                        for (uint32_t i = 0u; i < new_len; ++i) {
+                            pg->prefix_tail[i] = s_tmp_hist[off + i];
+                        }
+                        pg->prefix_tail_len = new_len;
+                    }
+                    a->verify_tokens[0] = pending;
+                    for (uint32_t i = 0u; i <= max_drafts; ++i) {
+                        a->verify_positions_dev[i] = next_pos + i;
+                    }
+                    auto* mut_a = const_cast<McuMtpAcceptArgs*>(a);
+                    mut_a->remaining_tokens = rem_after;
+                    mut_a->cur_target_pos = next_pos;
+                    if (a->gdn_pp_enabled != 0u && a->verify_gdn_defer_ptr != nullptr) {
+                        const uint32_t next_bank = a->gdn_pp_bank ^ 1u;
+                        mut_a->gdn_pp_bank = next_bank;
+                        __scoped_atomic_store_n(
+                            a->verify_gdn_defer_ptr,
+                            1u | (next_bank << 4u) | (committed << 8u),
+                            __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                    } else if (mb->runtime_bindings != nullptr &&
+                               a->commit_node_pc < mb->runtime_binding_count) {
+                        mb->runtime_bindings[a->commit_node_pc].enabled =
+                            (a->commit_args != nullptr && a->commit_args->recurrent_state != nullptr) ? 1u : 0u;
+                    }
+                    if (a->rollback_pending_ptr != nullptr) {
+                        __scoped_atomic_store_n(
+                            a->rollback_pending_ptr,
+                            (accepted < drafts) ? 1u : 0u,
+                            __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                    }
+                    if (a->loop_continue_flag != nullptr) {
+                        __scoped_atomic_store_n(a->loop_continue_flag, 1u,
+                                                __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                    }
+                } else {
+                    if (a->gdn_pp_enabled != 0u && a->commit_args != nullptr &&
+                        a->gdn_pp_delta_base != nullptr && a->gdn_pp_k_base != nullptr &&
+                        a->gdn_pp_a_base != nullptr) {
+                        const uint64_t row_off = static_cast<uint64_t>(a->gdn_pp_bank) * 4ull;
+                        a->commit_args->compact_delta =
+                            a->gdn_pp_delta_base + row_off * a->gdn_pp_vdim;
+                        a->commit_args->compact_k =
+                            a->gdn_pp_k_base + row_off * a->gdn_pp_vdim;
+                        a->commit_args->compact_a =
+                            a->gdn_pp_a_base + row_off * a->gdn_pp_vheads;
+                    }
+                    if (mb->runtime_bindings != nullptr &&
+                        a->exit_rollback_node_pc < mb->runtime_binding_count) {
+                        mb->runtime_bindings[a->exit_rollback_node_pc].enabled =
+                            (accepted < drafts) ? 1u : 0u;
+                    }
+                    if (a->loop_continue_flag != nullptr) {
+                        __scoped_atomic_store_n(a->loop_continue_flag, 0u,
+                                                __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                    }
                 }
             }
+            __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
         }
-        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     }
     __syncthreads();
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
@@ -881,9 +1015,26 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
     if (tid < 32u) {
         const uint32_t ucnt = a->unique_count != nullptr ? (*a->unique_count) : a->max_unique;
         const uint32_t n = ucnt < a->max_unique ? ucnt : a->max_unique;
+        sampling::InWgpSamplingState* ds = a->sampling_state;
+        const bool use_dfa_draft = (ds != nullptr && ds->dfa.enabled != 0u);
+        uint32_t draft_dfa_st = sampling::kInWgpDfaInvalidState;
+        if (use_dfa_draft) {
+            draft_dfa_st = ds->dfa_current_state;
+            if (a->step_idx == 1u) {
+                draft_dfa_st = sampling::dfa_token_next_state(
+                    ds->dfa, draft_dfa_st, a->verify_tokens_dev[1]);
+            } else if (a->step_idx == 5u) {
+                const uint32_t st1 = sampling::dfa_token_next_state(
+                    ds->dfa, draft_dfa_st, a->verify_tokens_dev[1]);
+                draft_dfa_st = sampling::dfa_token_next_state(
+                    ds->dfa, st1, a->verify_tokens_dev[2]);
+            }
+        }
         float bv = -INFINITY;
         float bv2 = -INFINITY;
         int32_t bi = INT32_MAX;
+        float dbv = -INFINITY;
+        int32_t dbi = INT32_MAX;
         for (uint32_t i = tid; i < n; i += 32u) {
             const float v = a->refine_max_val[i];
             const float v2 = a->refine_max_val[static_cast<size_t>(a->max_unique) + i];
@@ -894,6 +1045,13 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                 bi = id;
             } else if (v > bv2) {
                 bv2 = v;
+            }
+            if (use_dfa_draft && draft_dfa_st < ds->dfa.num_states &&
+                sampling::dfa_token_next_state(ds->dfa, draft_dfa_st, id) < ds->dfa.num_states) {
+                if (v > dbv || (v == dbv && id < dbi)) {
+                    dbv = v;
+                    dbi = id;
+                }
             }
         }
 #pragma unroll
@@ -908,9 +1066,18 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
             } else if (ov > bv2) {
                 bv2 = ov;
             }
+            if (use_dfa_draft) {
+                const float odv = __shfl_xor(dbv, o, 32);
+                const int32_t odi = __shfl_xor(dbi, o, 32);
+                if (odv > dbv || (odv == dbv && odi < dbi)) {
+                    dbv = odv;
+                    dbi = odi;
+                }
+            }
         }
         if (tid == 0u) {
-            const int32_t tok = (bi == INT32_MAX) ? 0 : bi;
+            const int32_t chosen_id = (use_dfa_draft && dbi != INT32_MAX) ? dbi : bi;
+            const int32_t tok = (chosen_id == INT32_MAX) ? 0 : chosen_id;
             const uint32_t cur_drafts = (a->step_idx == 5u) ? 3u : (a->step_idx + 1u);
             a->verify_tokens_dev[cur_drafts] = tok;
             const float margin = bv - bv2;
@@ -950,6 +1117,7 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                     if (a->verify_refine_pc < mb->runtime_binding_count) {
                         uint32_t rx = cur_rows * a->verify_hot;
                         if (rx > a->verify_max_unique) rx = a->verify_max_unique;
+                        if (ds != nullptr) rx = ds->max_unique;
                         mb->runtime_bindings[a->verify_refine_pc].workgroup_count_x = rx;
                     }
                 }

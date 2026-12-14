@@ -14,6 +14,7 @@
 #include <shelf/kernels/optimized/linear/exl3_family/types.h>
 #include <shelf/kernels/optimized/qsa.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
+#include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h>
 
 #include <cstdint>
 
@@ -144,6 +145,8 @@ struct alignas(16) McuHeadScreenVerifyArgs {
     uint32_t scale_stride = 0u;
     uint32_t hot = 32u;
     uint32_t max_unique = 128u;
+    float* full_logits = nullptr;
+    const uint32_t* trace_offset = nullptr;
 };
 
 struct alignas(16) McuMtpRollbackArgs {
@@ -221,6 +224,10 @@ struct alignas(64) McuMtpAcceptOutput {
     int32_t final_last_tokens[4]{};
     int32_t emitted[16]{};
     int32_t sampled[16]{};
+    uint32_t fallback_to_host = 0u;
+    uint32_t fallback_reason = 0u;
+    uint32_t dfa_final_state = 0u;
+    uint32_t sampling_steps = 0u;
 };
 
 struct alignas(16) McuMtpAcceptArgs;
@@ -253,6 +260,7 @@ struct alignas(16) McuMtpDraftStepArgs {
     uint32_t max_drafts = 2u;
     uint32_t dyn_k_enabled = 0u;
     float margin_thresh = 0.0f;
+    sampling::InWgpSamplingState* sampling_state = nullptr;
 };
 
 struct alignas(16) McuMtpAcceptArgs {
@@ -298,6 +306,7 @@ struct alignas(16) McuMtpAcceptArgs {
     uint32_t* rollback_pending_ptr = nullptr;
     uint32_t max_drafts = 0u;
     uint32_t reserved_pad = 0u;
+    sampling::InWgpSamplingState* sampling_state = nullptr;
 };
 
 struct alignas(16) McuExl3B1RotateQuadArgs {

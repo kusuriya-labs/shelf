@@ -164,6 +164,11 @@ shelf_embed_gpu_mcu_worker_hsaco(
     src/shelf/kernels/optimized/linear/head_screen.hip
     shelf_gpu_mcu
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/optimized/linear/head_screen.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_abi.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_presence_penalty.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_dry.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_json_dfa.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h"
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(
@@ -192,6 +197,11 @@ shelf_embed_gpu_mcu_worker_hsaco(
     "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_in_wgp_router.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_run_once.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_control.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_abi.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_presence_penalty.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_dry.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_json_dfa.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h"
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(

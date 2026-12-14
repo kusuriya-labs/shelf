@@ -6,7 +6,10 @@
 #include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
+#include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h>
 #include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+
+#include <nlohmann/json.hpp>
 
 #include <hip/hip_runtime.h>
 
@@ -14,11 +17,17 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace shelf::qwen4 {
 namespace {
@@ -43,7 +52,13 @@ inline std::size_t align_up_256(std::size_t v) noexcept {
     return (v + 255u) & ~std::size_t{255u};
 }
 
-inline std::size_t head_screen_unique_count_offset(
+struct HeadScreenScratchOffsets {
+    std::size_t unique_blocks = 0u;
+    std::size_t row_masks = 0u;
+    std::size_t unique_count = 0u;
+};
+
+inline HeadScreenScratchOffsets head_screen_scratch_offsets_simple(
     uint32_t rows, uint32_t vocab, uint32_t hidden, uint32_t hot) noexcept {
     const uint32_t groups = hidden >> 7u;
     const uint32_t nb = vocab >> 7u;
@@ -59,9 +74,112 @@ inline std::size_t head_screen_unique_count_offset(
     cur = align_up_256(cur + static_cast<std::size_t>(rows) * groups * sizeof(float));
     cur = align_up_256(cur + static_cast<std::size_t>(rows) * nb * sizeof(float));
     cur = align_up_256(cur + max_picks * sizeof(int32_t));
+    HeadScreenScratchOffsets out{};
+    out.unique_blocks = cur;
     cur = align_up_256(cur + max_unique * sizeof(int32_t));
+    out.row_masks = cur;
     cur = align_up_256(cur + max_unique * sizeof(uint64_t));
-    return cur;
+    out.unique_count = cur;
+    return out;
+}
+
+inline std::size_t head_screen_unique_count_offset(
+    uint32_t rows, uint32_t vocab, uint32_t hidden, uint32_t hot) noexcept {
+    return head_screen_scratch_offsets_simple(rows, vocab, hidden, hot).unique_count;
+}
+
+inline std::unordered_map<uint32_t, uint8_t> build_gpt2_u2b_table() {
+    std::vector<uint32_t> bs;
+    bs.reserve(256u);
+    for (uint32_t c = 0x21u; c <= 0x7Eu; ++c) bs.push_back(c);
+    for (uint32_t c = 0xA1u; c <= 0xACu; ++c) bs.push_back(c);
+    for (uint32_t c = 0xAEu; c <= 0xFFu; ++c) bs.push_back(c);
+    std::vector<uint32_t> cs = bs;
+    uint32_t n = 0u;
+    for (uint32_t b = 0u; b < 256u; ++b) {
+        if (std::find(bs.begin(), bs.end(), b) == bs.end()) {
+            bs.push_back(b);
+            cs.push_back(256u + n);
+            ++n;
+        }
+    }
+    std::unordered_map<uint32_t, uint8_t> map;
+    map.reserve(256u);
+    for (std::size_t i = 0u; i < bs.size(); ++i) {
+        map.emplace(cs[i], static_cast<uint8_t>(bs[i]));
+    }
+    return map;
+}
+
+inline std::string decode_byte_level_token_surface(
+    const std::string& surface,
+    const std::unordered_map<uint32_t, uint8_t>& u2b) {
+    std::string out;
+    out.reserve(surface.size());
+    std::size_t i = 0u;
+    while (i < surface.size()) {
+        uint32_t cp = 0u;
+        const unsigned char c0 = static_cast<unsigned char>(surface[i]);
+        if (c0 < 0x80u) {
+            cp = c0;
+            i += 1u;
+        } else if ((c0 & 0xE0u) == 0xC0u && i + 1u < surface.size()) {
+            cp = ((c0 & 0x1Fu) << 6u) | (static_cast<unsigned char>(surface[i + 1u]) & 0x3Fu);
+            i += 2u;
+        } else if ((c0 & 0xF0u) == 0xE0u && i + 2u < surface.size()) {
+            cp = ((c0 & 0x0Fu) << 12u) |
+                 ((static_cast<unsigned char>(surface[i + 1u]) & 0x3Fu) << 6u) |
+                 (static_cast<unsigned char>(surface[i + 2u]) & 0x3Fu);
+            i += 3u;
+        } else if ((c0 & 0xF8u) == 0xF0u && i + 3u < surface.size()) {
+            cp = ((c0 & 0x07u) << 18u) |
+                 ((static_cast<unsigned char>(surface[i + 1u]) & 0x3Fu) << 12u) |
+                 ((static_cast<unsigned char>(surface[i + 2u]) & 0x3Fu) << 6u) |
+                 (static_cast<unsigned char>(surface[i + 3u]) & 0x3Fu);
+            i += 4u;
+        } else {
+            out.push_back(static_cast<char>(c0));
+            i += 1u;
+            continue;
+        }
+        auto it = u2b.find(cp);
+        if (it != u2b.end()) {
+            out.push_back(static_cast<char>(it->second));
+        } else {
+            out.push_back(static_cast<char>(c0));
+        }
+    }
+    return out;
+}
+
+inline mcu::sampling::InWgpDryConfig read_env_dry_config() noexcept {
+    mcu::sampling::InWgpDryConfig cfg{};
+    const char* mult_s = std::getenv("SHELF_MCU_DRY_MULTIPLIER");
+    if (mult_s == nullptr || mult_s[0] == '\0') return cfg;
+    char* end = nullptr;
+    const float mult = std::strtof(mult_s, &end);
+    if (end != mult_s && *end == '\0' && mult == 0.0f) return cfg;
+    cfg.enabled = 1u;
+    cfg.multiplier = end == mult_s || *end != '\0' ? NAN : mult;
+    if (const char* base = std::getenv("SHELF_MCU_DRY_BASE")) {
+        cfg.base = std::strtof(base, &end);
+        if (end == base || *end != '\0') cfg.base = NAN;
+    }
+    auto parse_uint = [](const char* name, uint32_t& value) {
+        if (const char* str = std::getenv(name)) {
+            const char* last = str + std::strlen(str);
+            const auto r = std::from_chars(str, last, value);
+            if (r.ec != std::errc{} || r.ptr != last) value = UINT32_MAX;
+        }
+    };
+    parse_uint("SHELF_MCU_DRY_ALLOWED_LENGTH", cfg.allowed_length);
+    parse_uint("SHELF_MCU_DRY_LAST_N", cfg.penalty_last_n);
+    return cfg;
+}
+
+inline const char* read_env_json_dfa_tokenizer() noexcept {
+    const char* p = std::getenv("SHELF_MCU_JSON_DFA_TOKENIZER");
+    return (p != nullptr && p[0] != '\0') ? p : nullptr;
 }
 
 struct alignas(64) McuMtpVerifyPayload {
@@ -101,6 +219,7 @@ struct alignas(64) McuMtpVerifyPayload {
     uint32_t branch_d1_flag = 0u;
     ::shelf::runtime::WeightSlot draft_weights_dev[32]{};
     ::shelf::runtime::StaticParameterSlot draft_params_dev[16]{};
+    mcu::sampling::InWgpSamplingState sampling_state{};
 };
 
 struct McuMtpVerifyRuntime {
@@ -163,6 +282,27 @@ struct McuMtpVerifyRuntime {
     float* gdn_pp_delta = nullptr;
     float* gdn_pp_k = nullptr;
     float* gdn_pp_a = nullptr;
+
+    int32_t* sampling_history_ring = nullptr;
+    uint32_t* sampling_presence_bitset = nullptr;
+    uint32_t sampling_presence_bitset_words = 8192u;
+    float* sampling_cand_logits = nullptr;
+    bool check_sampling = false;
+    uint32_t* dfa_transitions_dev = nullptr;
+    std::size_t dfa_transitions_cap = 0u;
+    uint16_t* dfa_token_to_class_dev = nullptr;
+    std::size_t dfa_token_to_class_cap = 0u;
+    const uint32_t* cached_dfa_tr_ptr = nullptr;
+    uint32_t cached_dfa_version = 0u;
+    uint32_t cached_dfa_states = 0u;
+    uint32_t cached_dfa_classes = 0u;
+    uint32_t cached_dfa_vocab = 0u;
+    std::unique_ptr<mcu::sampling::CompiledInWgpDfa> env_json_dfa;
+    std::string env_json_dfa_path;
+    std::vector<int32_t> env_json_dfa_stops;
+    uint32_t env_json_dfa_version = 0u;
+    std::vector<int32_t> host_ring_staging;
+    std::vector<uint32_t> host_bitset_staging;
 
     Status init(int dev) {
         if (initialized) return Status::make_ok();
@@ -241,6 +381,8 @@ struct McuMtpVerifyRuntime {
 
         constexpr uint32_t kKernargSlots = 64u;
         constexpr std::size_t kSlotStride = 512u;
+        const char* check = std::getenv("SHELF_MCU_SAMPLING_CHECK");
+        check_sampling = check != nullptr && std::strcmp(check, "1") == 0;
         hs_scratch_bytes = krn::head_screen_scratch_bytes(8u, 262144u, 4096u, 64u);
         if (hs_scratch_bytes < 512u * 1024u) hs_scratch_bytes = 512u * 1024u;
 
@@ -284,7 +426,13 @@ struct McuMtpVerifyRuntime {
                                     host_emitted_ring, 0u) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&gdn_pp_delta), 32u * 8u * 4096u * sizeof(float)) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&gdn_pp_k), 32u * 8u * 4096u * sizeof(float)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&gdn_pp_a), 32u * 8u * 32u * sizeof(float)) != hipSuccess) {
+            hipMalloc(reinterpret_cast<void**>(&gdn_pp_a), 32u * 8u * 32u * sizeof(float)) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&sampling_history_ring),
+                      mcu::sampling::kInWgpDefaultHistoryRingLen * sizeof(int32_t)) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&sampling_presence_bitset),
+                      sampling_presence_bitset_words * sizeof(uint32_t)) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&sampling_cand_logits),
+                      (check_sampling ? 260u : 4u) * 262144u * sizeof(float)) != hipSuccess) {
             (void)shutdown();
             return Status::hip_error("hipMalloc(mcu mtp verify runtime)", "allocation failed",
                                      __FILE__, __LINE__);
@@ -570,6 +718,21 @@ struct McuMtpVerifyRuntime {
         free_dev(gdn_pp_delta);
         free_dev(gdn_pp_k);
         free_dev(gdn_pp_a);
+        free_dev(sampling_history_ring);
+        free_dev(sampling_presence_bitset);
+        free_dev(sampling_cand_logits);
+        free_dev(dfa_transitions_dev);
+        free_dev(dfa_token_to_class_dev);
+        dfa_transitions_cap = 0u;
+        dfa_token_to_class_cap = 0u;
+        cached_dfa_tr_ptr = nullptr;
+        cached_dfa_version = 0u;
+        cached_dfa_states = 0u;
+        cached_dfa_classes = 0u;
+        cached_dfa_vocab = 0u;
+        env_json_dfa.reset();
+        env_json_dfa_path.clear();
+        env_json_dfa_stops.clear();
         if (signals_host != nullptr) {
             (void)hipHostFree(signals_host);
             signals_host = nullptr;
@@ -685,6 +848,137 @@ bool mcu_mtp_verify_enabled() noexcept {
     return enabled;
 }
 
+bool mcu_in_wgp_env_constraints_enabled() noexcept {
+    const auto dry = read_env_dry_config();
+    return dry.enabled != 0u || read_env_json_dfa_tokenizer() != nullptr;
+}
+
+Result<mcu::sampling::CompiledInWgpDfa> compile_qwen4_json_object_dfa_from_tokenizer(
+    const std::string& tokenizer_json_path,
+    std::span<const int32_t> stop_tokens,
+    uint32_t vocab_size_override,
+    uint32_t max_table_bytes) {
+    std::ifstream ifs(tokenizer_json_path);
+    if (!ifs.is_open()) {
+        return Status::invalid_argument("failed to open tokenizer.json for JSON DFA",
+                                        __FILE__, __LINE__);
+    }
+    nlohmann::json tj;
+    try {
+        ifs >> tj;
+    } catch (const nlohmann::json::exception&) {
+        return Status::invalid_argument("failed to parse tokenizer.json for JSON DFA",
+                                        __FILE__, __LINE__);
+    }
+    if (!tj.is_object() || !tj.contains("model") || !tj["model"].is_object() ||
+        !tj["model"].contains("vocab") || !tj["model"]["vocab"].is_object()) {
+        return Status::invalid_argument("tokenizer.json missing object model.vocab",
+                                        __FILE__, __LINE__);
+    }
+
+    if (vocab_size_override > 262144u) {
+        return Status::unsupported("JSON DFA vocabulary exceeds MCU capacity", __FILE__, __LINE__);
+    }
+    uint32_t max_tid = vocab_size_override;
+    const auto& vocab_obj = tj["model"]["vocab"];
+    for (const auto& item : vocab_obj.items()) {
+        if (!item.value().is_number_integer()) continue;
+        const int64_t tid = item.value().get<int64_t>();
+        if (tid < 0 || tid >= 262144 || (vocab_size_override && tid >= vocab_size_override)) {
+            return Status::invalid_argument("JSON DFA token outside vocabulary", __FILE__, __LINE__);
+        }
+        if (tid >= 0 && static_cast<uint32_t>(tid) + 1u > max_tid) {
+            max_tid = static_cast<uint32_t>(tid) + 1u;
+        }
+    }
+    if (tj.contains("added_tokens") && tj["added_tokens"].is_array()) {
+        for (const auto& item : tj["added_tokens"]) {
+            if (!item.is_object() || !item.contains("id") || !item["id"].is_number_integer()) {
+                continue;
+            }
+            const int64_t tid = item["id"].get<int64_t>();
+            if (tid < 0 || tid >= 262144 || (vocab_size_override && tid >= vocab_size_override)) {
+                return Status::invalid_argument("JSON DFA token outside vocabulary", __FILE__, __LINE__);
+            }
+            if (tid >= 0 && static_cast<uint32_t>(tid) + 1u > max_tid) {
+                max_tid = static_cast<uint32_t>(tid) + 1u;
+            }
+        }
+    }
+    if (max_tid == 0u) {
+        return Status::invalid_argument("empty vocabulary in tokenizer.json",
+                                        __FILE__, __LINE__);
+    }
+
+    const auto u2b = build_gpt2_u2b_table();
+    std::vector<std::string> pieces(max_tid);
+    for (const auto& item : vocab_obj.items()) {
+        if (!item.value().is_number_integer()) continue;
+        const int64_t tid = item.value().get<int64_t>();
+        if (tid >= 0 && static_cast<uint32_t>(tid) < max_tid) {
+            pieces[static_cast<uint32_t>(tid)] = decode_byte_level_token_surface(item.key(), u2b);
+        }
+    }
+    if (tj.contains("added_tokens") && tj["added_tokens"].is_array()) {
+        for (const auto& item : tj["added_tokens"]) {
+            if (!item.is_object() || !item.contains("id") || !item["id"].is_number_integer() ||
+                !item.contains("content") || !item["content"].is_string()) {
+                continue;
+            }
+            const int64_t tid = item["id"].get<int64_t>();
+            if (item.contains("special") && !item["special"].is_boolean()) {
+                return Status::invalid_argument("invalid special token flag", __FILE__, __LINE__);
+            }
+            const bool special = item.value("special", false);
+            if (special) pieces[static_cast<uint32_t>(tid)].clear();
+            if (tid >= 0 && static_cast<uint32_t>(tid) < max_tid && !special) {
+                pieces[static_cast<uint32_t>(tid)] = item["content"].get<std::string>();
+            }
+        }
+    }
+
+    return mcu::sampling::compile_json_object_dfa_from_vocab(
+        pieces, stop_tokens, max_table_bytes, max_tid);
+}
+
+Status prepare_mcu_sampling(void* runtime, std::vector<int32_t> stops, uint32_t vocab,
+                            mcu::sampling::InWgpSamplingState& state, uint32_t& version,
+                            uint32_t& accept_state) {
+    auto* rt = static_cast<McuMtpVerifyRuntime*>(runtime);
+    if (rt == nullptr || !rt->initialized || vocab == 0u || vocab > 262144u) {
+        return Status::unsupported("MCU sampling requires a supported Qwen4 executor", __FILE__, __LINE__);
+    }
+    state.vocab_size = vocab;
+    state.dry = read_env_dry_config();
+    if (!mcu::sampling::dry_config_valid(state.dry, state.layout.history_ring_len)) {
+        return Status::invalid_argument("invalid MCU DRY parameters", __FILE__, __LINE__);
+    }
+    if (const char* path = read_env_json_dfa_tokenizer()) {
+        std::sort(stops.begin(), stops.end());
+        stops.erase(std::unique(stops.begin(), stops.end()), stops.end());
+        if (!rt->env_json_dfa || rt->env_json_dfa_path != path ||
+            rt->env_json_dfa_stops != stops || rt->env_json_dfa->vocab_size != vocab) {
+            auto compiled = compile_qwen4_json_object_dfa_from_tokenizer(path, stops, vocab);
+            if (!compiled.ok()) return compiled.status();
+            rt->env_json_dfa = std::make_unique<mcu::sampling::CompiledInWgpDfa>(compiled.release());
+            rt->env_json_dfa_path = path;
+            rt->env_json_dfa_stops = std::move(stops);
+            ++rt->env_json_dfa_version;
+        }
+        const auto& dfa = *rt->env_json_dfa;
+        if (dfa.num_states == 0u || !mcu::sampling::dfa_state_has_outgoing(dfa.view(), dfa.start_state)) {
+            return Status::unsupported("JSON DFA has no valid first token", __FILE__, __LINE__);
+        }
+        state.dfa = dfa.view();
+        state.layout.dfa_table_bytes = dfa.actual_table_bytes;
+        state.dfa_current_state = dfa.start_state;
+        accept_state = dfa.accept_state;
+        version = rt->env_json_dfa_version;
+        if (!dfa.fits_in_wgp) state.in_wgp_execution_allowed = 0u;
+    }
+    return Status::make_ok();
+}
+
 Status warmup_qwen4_35b_mcu_mtp_verify(int device, void*& runtime) {
     if (!mcu_mtp_verify_enabled() || runtime != nullptr) return Status::make_ok();
     auto rt = std::make_unique<McuMtpVerifyRuntime>();
@@ -762,7 +1056,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     const uint32_t vocab = lm_w->rows;
     const uint32_t hidden = lm_w->cols;
     const uint32_t hot = std::min(ctx.head_screen_hot, vocab / 128u);
-    if (hot == 0u) return false;
+    if (hot == 0u || vocab > 262144u) return false;
     static const uint32_t draft_hot_cap = [] {
         const char* env = std::getenv("SHELF_MCU_DRAFT_HOT");
         if (env != nullptr && env[0] != '\0') {
@@ -896,9 +1190,9 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(rt->hs_scratch) + uc_off1);
         const uint32_t* verify_uc_ptrs[4]{};
         for (uint32_t r = 1u; r <= 4u; ++r) {
-            const std::size_t uo = head_screen_unique_count_offset(r, vocab, hidden, hot);
-            verify_uc_ptrs[r - 1u] =
-                reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(rt->hs_scratch) + uo);
+            const HeadScreenScratchOffsets so = head_screen_scratch_offsets_simple(r, vocab, hidden, hot);
+            const auto* base_sb = static_cast<const uint8_t*>(rt->hs_scratch);
+            verify_uc_ptrs[r - 1u] = reinterpret_cast<const uint32_t*>(base_sb + so.unique_count);
         }
         const bool run_ple_auto = tail->has_ple_gather && base_verify_args.ple_external != nullptr;
 
@@ -912,7 +1206,9 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             sa.verify_rows_ptr = &rt->dev_payload->verify_args.rows;
             sa.head_rows_ptr = &rt->dev_payload->head_args.rows;
             sa.accept_args = &rt->dev_payload->accept_args;
-            for (uint32_t r = 0u; r < 4u; ++r) sa.verify_uc_ptrs[r] = verify_uc_ptrs[r];
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                sa.verify_uc_ptrs[r] = verify_uc_ptrs[r];
+            }
             sa.max_unique = draft_hot;
             sa.verify_rot_pc = 31u;
             sa.verify_pick_pc = 33u;
@@ -1094,7 +1390,8 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     p.copy_hidden_args.row_bytes = tail->hidden_cache_row_bytes;
     p.copy_hidden_args.rows = rows;
 
-    const std::size_t uc_off = head_screen_unique_count_offset(rows, vocab, hidden, hot);
+    const HeadScreenScratchOffsets cur_so = head_screen_scratch_offsets_simple(rows, vocab, hidden, hot);
+    const std::size_t uc_off = cur_so.unique_count;
     p.accept_args.verify_tokens = auto_loop
         ? rt->dev_payload->verify_tokens_dev
         : const_cast<int32_t*>(base_verify_args.token_ids);
@@ -1145,6 +1442,207 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         p.accept_args.gdn_pp_enabled = 1u;
     }
 
+    mcu::sampling::InWgpDryConfig active_dry{};
+    if (tail->in_wgp_dry_config != nullptr) {
+        active_dry = *static_cast<const mcu::sampling::InWgpDryConfig*>(tail->in_wgp_dry_config);
+    }
+    mcu::sampling::InWgpDfaDesc host_dfa{};
+    const uint32_t active_dfa_version = tail->dfa_upload_version;
+    const uint32_t active_dfa_state = tail->dfa_start_state;
+    if (tail->in_wgp_dfa_desc != nullptr) {
+        host_dfa = *static_cast<const mcu::sampling::InWgpDfaDesc*>(tail->in_wgp_dfa_desc);
+    }
+
+    const bool use_in_wgp_sampling =
+        tail->presence_penalty != 0.0f ||
+        tail->frequency_penalty != 0.0f ||
+        tail->repetition_penalty != 1.0f ||
+        active_dry.enabled != 0u ||
+        host_dfa.enabled != 0u ||
+        tail->unsupported_constraints;
+
+    if (use_in_wgp_sampling) {
+        mcu::sampling::InWgpSamplingState host_check{};
+        host_check.layout.history_ring_len = mcu::sampling::kInWgpDefaultHistoryRingLen;
+        host_check.layout.penalty_table_entries = mcu::sampling::kInWgpDefaultPenaltyTableEntries;
+        host_check.layout.dfa_table_bytes =
+            host_dfa.enabled != 0u ? host_dfa.actual_table_bytes : 0u;
+        host_check.layout.scratch_bytes = mcu::sampling::kInWgpDefaultScratchBytes;
+        host_check.layout.lds_budget_bytes = mcu::sampling::kInWgpSamplingLdsBudgetBytes;
+        host_check.presence.presence_penalty = tail->presence_penalty;
+        host_check.presence.frequency_penalty = tail->frequency_penalty;
+        host_check.presence.repetition_penalty = tail->repetition_penalty;
+        host_check.presence.penalty_last_n = tail->penalty_last_n;
+        host_check.dry = active_dry;
+        if (host_check.dry.penalty_last_n == 0u) {
+            host_check.dry.penalty_last_n = host_check.layout.history_ring_len;
+        }
+        host_check.dfa = host_dfa;
+        host_check.unsupported_constraints = tail->unsupported_constraints ? 1u : 0u;
+        host_check.host_fallback_enabled = 1u;
+        host_check.in_wgp_execution_allowed = tail->unsupported_constraints ? 0u : 1u;
+        host_check.vocab_size = vocab;
+        host_check.history_ring_len = mcu::sampling::kInWgpDefaultHistoryRingLen;
+        host_check.dfa_current_state = active_dfa_state;
+
+        const mcu::sampling::InWgpSamplingError plan_err =
+            mcu::sampling::validate_in_wgp_sampling_plan(host_check);
+        if (const char* dump_path = std::getenv("SHELF_MCU_SAMPLING_DUMP_PLAN");
+            plan_err == mcu::sampling::InWgpSamplingError::Ok && dump_path != nullptr && dump_path[0] != '\0') {
+            std::ofstream dp(dump_path);
+            if (dp.is_open()) {
+                dp << mcu::sampling::format_in_wgp_sampling_plan_json(host_check);
+            }
+        }
+        if (plan_err != mcu::sampling::InWgpSamplingError::Ok ||
+            !mcu::sampling::dry_config_valid(active_dry, host_check.layout.history_ring_len) ||
+            (tail->presence_token_count != 0u && tail->presence_tokens == nullptr) ||
+            (tail->frequency_penalty != 0.0f && (tail->penalty_last_n == 0u ||
+             tail->penalty_last_n > host_check.layout.history_ring_len) &&
+             static_cast<uint64_t>(tail->presence_token_count) + tail->remaining_tokens >
+                 host_check.layout.history_ring_len) ||
+            (host_dfa.enabled != 0u && (host_dfa.token_to_class == nullptr ||
+             host_dfa.vocab_size != vocab)) ||
+            host_check.in_wgp_execution_allowed == 0u ||
+            (host_dfa.enabled != 0u &&
+             (active_dfa_state >= host_dfa.num_states ||
+              !mcu::sampling::dfa_state_has_outgoing(host_dfa, active_dfa_state)))) {
+            tail->fallback_to_host = true;
+            if (host_check.unsupported_constraints != 0u) {
+                tail->fallback_reason = static_cast<uint32_t>(
+                    mcu::sampling::InWgpSamplingFallbackReason::UnsupportedConstraints);
+            } else if (plan_err == mcu::sampling::InWgpSamplingError::DfaTableExceedsMaxBytes) {
+                tail->fallback_reason = static_cast<uint32_t>(
+                    mcu::sampling::InWgpSamplingFallbackReason::DfaTableOverflow);
+            } else if (plan_err == mcu::sampling::InWgpSamplingError::LdsUsageExceedsBudget ||
+                       plan_err == mcu::sampling::InWgpSamplingError::InvalidLdsBudget) {
+                tail->fallback_reason = static_cast<uint32_t>(
+                    mcu::sampling::InWgpSamplingFallbackReason::LdsBudgetExceeded);
+            } else if (plan_err == mcu::sampling::InWgpSamplingError::Ok &&
+                       host_dfa.enabled != 0u && active_dfa_state < host_dfa.num_states &&
+                       !mcu::sampling::dfa_state_has_outgoing(host_dfa, active_dfa_state)) {
+                tail->fallback_reason = static_cast<uint32_t>(
+                    mcu::sampling::InWgpSamplingFallbackReason::DfaDeadEnd);
+            } else {
+                tail->fallback_reason = static_cast<uint32_t>(
+                    mcu::sampling::InWgpSamplingFallbackReason::InvalidPenaltyConfig);
+            }
+            return false;
+        }
+
+        const uint32_t ring_len = mcu::sampling::kInWgpDefaultHistoryRingLen;
+        const uint32_t bitset_words = (vocab + 31u) >> 5u;
+        if (bitset_words > rt->sampling_presence_bitset_words) {
+            tail->fallback_to_host = true;
+            tail->fallback_reason = static_cast<uint32_t>(
+                mcu::sampling::InWgpSamplingFallbackReason::UnsupportedConstraints);
+            return false;
+        }
+        rt->host_ring_staging.assign(ring_len, -1);
+        rt->host_bitset_staging.assign(bitset_words, 0u);
+        uint64_t total_steps = 0ull;
+        if (tail->presence_tokens != nullptr && tail->presence_token_count > 0u) {
+            for (uint32_t i = 0u; i < tail->presence_token_count; ++i) {
+                const int32_t tid = tail->presence_tokens[i];
+                mcu::sampling::in_wgp_history_ring_push(
+                    rt->host_ring_staging.data(), ring_len, total_steps, tid);
+                mcu::sampling::presence_bitset_set(
+                    rt->host_bitset_staging.data(), bitset_words, vocab, tid);
+            }
+        }
+        if (hipMemcpyAsync(rt->sampling_history_ring, rt->host_ring_staging.data(),
+                           ring_len * sizeof(int32_t), hipMemcpyHostToDevice, stream) != hipSuccess ||
+            hipMemcpyAsync(rt->sampling_presence_bitset, rt->host_bitset_staging.data(),
+                           bitset_words * sizeof(uint32_t), hipMemcpyHostToDevice, stream) != hipSuccess) {
+            return Status::hip_error("hipMemcpyAsync(in-wgp sampling history)", "upload failed",
+                                     __FILE__, __LINE__);
+        }
+
+        mcu::sampling::InWgpDfaDesc dev_dfa = host_dfa;
+        if (host_dfa.enabled != 0u) {
+            const std::size_t tr_elems =
+                static_cast<std::size_t>(host_dfa.num_states) * host_dfa.num_token_classes;
+            const std::size_t t2c_elems = host_dfa.vocab_size;
+            const bool need_upload =
+                active_dfa_version == 0u || rt->cached_dfa_tr_ptr != host_dfa.transitions ||
+                rt->cached_dfa_version != active_dfa_version ||
+                rt->cached_dfa_states != host_dfa.num_states ||
+                rt->cached_dfa_classes != host_dfa.num_token_classes ||
+                rt->cached_dfa_vocab != host_dfa.vocab_size;
+            if (need_upload) {
+                rt->cached_dfa_tr_ptr = nullptr;
+                if (tr_elems > rt->dfa_transitions_cap) {
+                    if (rt->dfa_transitions_dev != nullptr && hipFree(rt->dfa_transitions_dev) != hipSuccess) {
+                        return Status::hip_error("hipFree(dfa_transitions)", "free failed", __FILE__, __LINE__);
+                    }
+                    rt->dfa_transitions_dev = nullptr;
+                    rt->dfa_transitions_cap = 0u;
+                    if (hipMalloc(reinterpret_cast<void**>(&rt->dfa_transitions_dev),
+                                  tr_elems * sizeof(uint32_t)) != hipSuccess) {
+                        return Status::hip_error("hipMalloc(dfa_transitions)", "alloc failed",
+                                                 __FILE__, __LINE__);
+                    }
+                    rt->dfa_transitions_cap = tr_elems;
+                }
+                if (t2c_elems > rt->dfa_token_to_class_cap) {
+                    if (rt->dfa_token_to_class_dev != nullptr && hipFree(rt->dfa_token_to_class_dev) != hipSuccess) {
+                        return Status::hip_error("hipFree(dfa_token_to_class)", "free failed", __FILE__, __LINE__);
+                    }
+                    rt->dfa_token_to_class_dev = nullptr;
+                    rt->dfa_token_to_class_cap = 0u;
+                    if (hipMalloc(reinterpret_cast<void**>(&rt->dfa_token_to_class_dev),
+                                  t2c_elems * sizeof(uint16_t)) != hipSuccess) {
+                        return Status::hip_error("hipMalloc(dfa_token_to_class)", "alloc failed",
+                                                 __FILE__, __LINE__);
+                    }
+                    rt->dfa_token_to_class_cap = t2c_elems;
+                }
+                if (hipMemcpyAsync(rt->dfa_transitions_dev, host_dfa.transitions,
+                                   tr_elems * sizeof(uint32_t), hipMemcpyHostToDevice, stream) != hipSuccess ||
+                    hipMemcpyAsync(rt->dfa_token_to_class_dev, host_dfa.token_to_class,
+                                   t2c_elems * sizeof(uint16_t), hipMemcpyHostToDevice, stream) != hipSuccess) {
+                    return Status::hip_error("hipMemcpyAsync(dfa tables)", "upload failed",
+                                             __FILE__, __LINE__);
+                }
+                rt->cached_dfa_tr_ptr = host_dfa.transitions;
+                rt->cached_dfa_version = active_dfa_version;
+                rt->cached_dfa_states = host_dfa.num_states;
+                rt->cached_dfa_classes = host_dfa.num_token_classes;
+                rt->cached_dfa_vocab = host_dfa.vocab_size;
+            }
+            dev_dfa.transitions = rt->dfa_transitions_dev;
+            dev_dfa.token_to_class = rt->dfa_token_to_class_dev;
+        }
+
+        p.sampling_state = host_check;
+        p.sampling_state.dfa = dev_dfa;
+        p.sampling_state.history_ring = rt->sampling_history_ring;
+        p.sampling_state.history_ring_len = ring_len;
+        p.sampling_state.history_total_steps = total_steps;
+        p.sampling_state.presence_bitset = rt->sampling_presence_bitset;
+        p.sampling_state.presence_bitset_words = bitset_words;
+        p.sampling_state.cand_logits = rt->sampling_cand_logits;
+        p.sampling_state.generation_limit =
+            static_cast<uint64_t>(tail->presence_token_count) + tail->remaining_tokens;
+        if (rt->check_sampling) {
+            if (auto_loop && (tail->max_target_pos < tail->cur_target_pos ||
+                tail->max_target_pos - tail->cur_target_pos > 256u)) {
+                return Status::invalid_argument("sampling check exceeds trace capacity", __FILE__, __LINE__);
+            }
+            p.sampling_state.trace_rows = 260u;
+            p.head_args.trace_offset = &rt->dev_payload->sampling_state.steps_executed;
+        }
+        p.sampling_state.max_rows = rows;
+        p.sampling_state.max_unique = vocab / 128u;
+        p.accept_args.sampling_state = &rt->dev_payload->sampling_state;
+        p.head_args.full_logits = rt->sampling_cand_logits;
+        if (auto_loop) {
+            p.draft0_step_args.sampling_state = &rt->dev_payload->sampling_state;
+            p.draft1_step_args.sampling_state = &rt->dev_payload->sampling_state;
+            p.draft2_step_args.sampling_state = &rt->dev_payload->sampling_state;
+        }
+    }
+
     const uint32_t rollback_grid_x =
         48u + p.rollback_args.qsa_num_states + p.rollback_args.ple_num_states;
     const uint16_t verify_var =
@@ -1184,7 +1682,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         h_bind[32].variant_id = 3u; h_bind[32].workgroup_count_x = vocab >> 7u;
         h_bind[33].variant_id = 4u; h_bind[33].workgroup_count_x = rows;
         h_bind[34].enabled = rows > 1u ? 1u : 0u; h_bind[34].variant_id = 5u;
-        h_bind[35].variant_id = 6u; h_bind[35].workgroup_count_x = max_unique;
+        h_bind[35].variant_id = 6u; h_bind[35].workgroup_count_x = use_in_wgp_sampling ? vocab / 128u : max_unique;
 
         h_bind[39].enabled = 0u; h_bind[39].variant_id = 7u; h_bind[39].workgroup_count_x = rollback_grid_x;
         h_bind[40].enabled = has_gdn ? 1u : 0u; h_bind[40].variant_id = 8u;
@@ -1197,7 +1695,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         h_bind[49].variant_id = 3u; h_bind[49].workgroup_count_x = vocab >> 7u;
         h_bind[50].variant_id = 4u; h_bind[50].workgroup_count_x = rows;
         h_bind[51].enabled = rows > 1u ? 1u : 0u; h_bind[51].variant_id = 5u;
-        h_bind[52].variant_id = 6u; h_bind[52].workgroup_count_x = max_unique;
+        h_bind[52].variant_id = 6u; h_bind[52].workgroup_count_x = use_in_wgp_sampling ? vocab / 128u : max_unique;
         h_bind[55].enabled = 0u; h_bind[55].variant_id = 7u; h_bind[55].workgroup_count_x = rollback_grid_x;
         h_bind[56].enabled = has_gdn ? 1u : 0u; h_bind[56].variant_id = 8u;
         h_bind[56].workgroup_count_x = gdn_commit_grid_x; h_bind[56].workgroup_count_z = gdn.num_gdn_states;
@@ -1239,6 +1737,14 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     }
 
     const mcu::McuMtpAcceptOutput& out = *rt->host_accept_out;
+    tail->fallback_to_host = out.fallback_to_host != 0u;
+    tail->fallback_reason = out.fallback_reason;
+    tail->dfa_final_state = out.dfa_final_state;
+    tail->sampling_steps = out.sampling_steps;
+    if (out.fallback_to_host != 0u && out.committed == 0u) {
+        return Status::invalid_state("MCU sampling stopped after verification, cannot replay mutated state",
+                                     __FILE__, __LINE__);
+    }
     if (out.committed == 0u || out.committed > rows || out.emitted_count != out.committed ||
         (auto_loop && (out.loop_total_emitted == 0u ||
                        out.loop_total_emitted > p.accept_args.emitted_ring_capacity ||
@@ -1247,6 +1753,42 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
                        out.final_target_pos != tail->cur_target_pos + out.loop_total_emitted ||
                        out.final_last_pos + out.final_last_len != out.final_target_pos))) {
         return Status::invalid_state("invalid MCU verification result", __FILE__, __LINE__);
+    }
+    if (use_in_wgp_sampling && rt->check_sampling) {
+        const uint32_t count = auto_loop ? out.loop_total_emitted : out.emitted_count;
+        const int32_t* ids = auto_loop ? rt->host_emitted_ring : out.emitted;
+        if (count > 256u || out.sampling_steps != count) {
+            return Status::invalid_state("invalid MCU sampling trace length", __FILE__, __LINE__);
+        }
+        auto cpu = p.sampling_state;
+        cpu.history_ring = rt->host_ring_staging.data();
+        cpu.presence_bitset = rt->host_bitset_staging.data();
+        cpu.dfa = host_dfa;
+        std::vector<float> row(vocab);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (hipMemcpyAsync(row.data(), rt->sampling_cand_logits + static_cast<size_t>(i) * vocab,
+                               vocab * sizeof(float), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                hipStreamSynchronize(stream) != hipSuccess) {
+                return Status::hip_error("MCU sampling check", "trace copy failed", __FILE__, __LINE__);
+            }
+            const auto ref = mcu::sampling::in_wgp_sample_candidates_cpu(
+                cpu, cpu.dfa_current_state, nullptr, 0u, row.data(), nullptr, vocab);
+            if (ref.fallback_to_host || ref.token_id != ids[i]) {
+                std::fprintf(stderr, "MCU_SAMPLING_MISMATCH row=%u expected=%d actual=%d\n",
+                             i, ref.token_id, ids[i]);
+                return Status::invalid_state("MCU token differs from full vocabulary CPU replay",
+                                             __FILE__, __LINE__);
+            }
+            cpu.dfa_current_state = ref.next_dfa_state;
+            mcu::sampling::in_wgp_history_ring_push(
+                cpu.history_ring, cpu.history_ring_len, cpu.history_total_steps, ids[i]);
+            mcu::sampling::presence_bitset_set(
+                cpu.presence_bitset, cpu.presence_bitset_words, vocab, ids[i]);
+        }
+        if (cpu.dfa_current_state != out.dfa_final_state) {
+            return Status::invalid_state("MCU DFA differs from CPU replay", __FILE__, __LINE__);
+        }
+        std::fprintf(stderr, "MCU_SAMPLING_CHECK rows=%u vocab=%u\n", count, vocab);
     }
     tail->executed = true;
     tail->accepted_drafts = out.accepted_drafts;

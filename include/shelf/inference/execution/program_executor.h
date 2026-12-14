@@ -251,6 +251,22 @@ struct McuMtpVerifyTail {
     int32_t* host_emitted_ring = nullptr;
     uint32_t host_emitted_capacity = 0u;
 
+    float presence_penalty = 0.0f;
+    float frequency_penalty = 0.0f;
+    float repetition_penalty = 1.0f;
+    uint32_t penalty_last_n = 0u;
+    const int32_t* presence_tokens = nullptr;
+    uint32_t presence_token_count = 0u;
+    const void* in_wgp_dry_config = nullptr;
+    const void* in_wgp_dfa_desc = nullptr;
+    uint32_t dfa_start_state = 0u;
+    uint32_t dfa_upload_version = 0u;
+    bool unsupported_constraints = false;
+    bool fallback_to_host = false;
+    uint32_t fallback_reason = 0u;
+    uint32_t dfa_final_state = 0u;
+    uint32_t sampling_steps = 0u;
+
     bool executed = false;
     uint32_t accepted_drafts = 0u;
     uint32_t committed = 0u;

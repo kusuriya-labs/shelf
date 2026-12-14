@@ -3,14 +3,30 @@
 #include <shelf/core/status.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
+#include <shelf/runtime/gpu_mcu/sampling/in_wgp_json_dfa.h>
 #include <shelf/runtime/program/program.h>
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
 
 namespace shelf::qwen4 {
 
 bool mcu_mtp_verify_enabled() noexcept;
+
+bool mcu_in_wgp_env_constraints_enabled() noexcept;
+Status prepare_mcu_sampling(void* runtime, std::vector<int32_t> stops, uint32_t vocab,
+                            ::shelf::runtime::gpu_mcu::sampling::InWgpSamplingState& state,
+                            uint32_t& version, uint32_t& accept_state);
+
+Result<::shelf::runtime::gpu_mcu::sampling::CompiledInWgpDfa>
+compile_qwen4_json_object_dfa_from_tokenizer(
+    const std::string& tokenizer_json_path,
+    std::span<const int32_t> stop_tokens,
+    uint32_t vocab_size_override = 0u,
+    uint32_t max_table_bytes = ::shelf::runtime::gpu_mcu::sampling::kInWgpDefaultDfaMaxTableBytes);
 
 Status warmup_qwen4_35b_mcu_mtp_verify(int device, void*& runtime);
 

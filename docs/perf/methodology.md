@@ -20,6 +20,13 @@ RDNA4 (gfx1201) 上で最適化を計測・採否判断するときに今後も�
 - GPU0 は別 workload と共有していることがある。隔離された device を明示する（単一 R9700 で native 測定する場合は `ROCR_VISIBLE_DEVICES=GPU-a8e9ddefa2d60f55` 等で対象 GPU を明示する）。
 - 同一コマンドで条件を揃える: seed / warmup / samples / launches / rows / dtype / model。
 
+GPU-MCU の制約付き単発生成は、入力 ID、生成上限、KV 形式、ドラフト数と制約をそろえる。
+存在ペナルティは通常の MTP と比較し、DRY と平坦な JSON はホストがドラフトする
+`SHELF_MCU_MTP=1` と自律ループの `2` で比較する。採点の照合には `SHELF_MCU_SAMPLING_CHECK=1` で
+実際に使った全語彙ロジットを CPU で再生する。速度計測では照合を切る。生成 ID は先頭から EOS まで照合し、
+JSON は特殊な終了 ID だけを除いて全バイト列を UTF-8 として復号し、構文解析する。
+出力の切り出しや修復は行わない。異なる制約間の速度差から高速化率を算出しない。
+
 ## 2. baseline / candidate
 
 - **baseline と candidate は交互に測る**（run1: base→cand, run2: cand→base, ...）。

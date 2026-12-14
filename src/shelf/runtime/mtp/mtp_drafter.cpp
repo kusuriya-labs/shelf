@@ -1,4 +1,6 @@
 #include <shelf/runtime/mtp/mtp_drafter.h>
+#include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h>
+#include <shelf/runtime/ja_langmix_guard.h>
 #include <shelf/runtime/ple_prefetch_worker.h>
 
 #include <shelf/core/gpu/scoped_device.h>
@@ -1689,6 +1691,13 @@ Result<BatchExecutionOutput> run_target(MtpDrafter& drafter,
         requests[0].presence_tokens = drafter.presence_tokens;
         requests[0].presence_token_count = drafter.presence_token_count;
     }
+    if (drafter.constrained_sampling != nullptr && compute_logits && sample) {
+        auto options = per_rank != nullptr && !per_rank->empty() ? (*per_rank)[0] : ExecuteBatchOptions{};
+        options.require_exact_logits = true;
+        batch.sampled_ids_only = false;
+        requests[0].sampling.presence_penalty = 0.0f;
+        return execute_batch(target, batch, stream, options);
+    }
     batch.sampled_ids_only = !mtp_top2_enabled();
     if (drafter.tp_hook != nullptr) {
         if (per_rank != nullptr && !per_rank->empty()) {
@@ -2860,6 +2869,64 @@ uint32_t mtp_prefill_chunk_end(uint32_t begin, uint32_t prompt_count, uint32_t c
     return end;
 }
 
+static Result<int32_t> sample_target_token(
+    MtpDrafter& drafter, const BatchExecutionOutput& output, hipStream_t stream) {
+    namespace smp = gpu_mcu::sampling;
+    if (drafter.constrained_sampling == nullptr) {
+        return copy_sampled_token(output.sampled_tokens, stream);
+    }
+    auto state = *drafter.constrained_sampling;
+    if (output.logits.ndim() != 2 || output.logits.dim(0) != 1u ||
+        output.logits.dim(1) < state.vocab_size || output.logits.data<float>() == nullptr) {
+        return Status::invalid_state("MCU host sampling requires full logits", __FILE__, __LINE__);
+    }
+    std::vector<float> logits(state.vocab_size);
+    if (hipMemcpyAsync(logits.data(), output.logits.data<float>(), logits.size() * sizeof(float),
+                       hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+        return Status::hip_error("MCU host sampling", "logits copy failed", __FILE__, __LINE__);
+    }
+    std::vector<int32_t> ring(state.layout.history_ring_len, -1);
+    std::vector<uint32_t> bits((state.vocab_size + 31u) / 32u, 0u);
+    state.history_ring = ring.data();
+    state.history_ring_len = static_cast<uint32_t>(ring.size());
+    state.presence_bitset = bits.data();
+    state.presence_bitset_words = static_cast<uint32_t>(bits.size());
+    for (uint32_t i = 0; i < drafter.presence_token_count; ++i) {
+        const auto tok = drafter.presence_tokens[i];
+        smp::in_wgp_history_ring_push(state.history_ring, state.history_ring_len,
+                                      state.history_total_steps, tok);
+        smp::presence_bitset_set(state.presence_bitset, state.presence_bitset_words, state.vocab_size, tok);
+    }
+    std::vector<smp::InWgpDryEntry> penalties(ring.size());
+    uint32_t count = 0;
+    if (!smp::dry_build_penalty_table_host(ring.data(), state.history_ring_len, state.history_total_steps,
+            nullptr, 0u, state.dry, penalties.data(), state.history_ring_len, count)) {
+        return Status::unsupported("invalid host DRY window", __FILE__, __LINE__);
+    }
+    float best = -INFINITY;
+    int32_t token = -1;
+    uint32_t next_state = state.dfa_current_state;
+    for (uint32_t i = 0; i < state.vocab_size; ++i) {
+        uint32_t next;
+        bool presence_hit, dry_hit;
+        const float score = smp::in_wgp_score_candidate(
+            static_cast<int32_t>(i), logits[i], state, state.dfa_current_state, nullptr, 0u,
+            penalties.data(), count, next, presence_hit, dry_hit);
+        if (score > best) {
+            best = score;
+            token = static_cast<int32_t>(i);
+            next_state = next;
+        }
+    }
+    if (token < 0) {
+        return Status::unsupported("host sampling found no valid token", __FILE__, __LINE__);
+    }
+    drafter.constrained_sampling->dfa_current_state = next_state;
+    ++drafter.host_sampling_steps;
+    return token;
+}
+
 Result<MtpPrefillOutput> mtp_spec_prefill(
     MtpDrafter& drafter,
     Executor& target,
@@ -2976,7 +3043,7 @@ Result<MtpPrefillOutput> mtp_spec_prefill(
             drafter.sample_index, options_ptr, stream);
         if (!target_output.ok()) return target_output.status();
         if (final_chunk) {
-            auto sampled = copy_sampled_token(target_output.value().sampled_tokens, stream);
+            auto sampled = sample_target_token(drafter, target_output.value(), stream);
             if (!sampled.ok()) return sampled.status();
             pending = sampled.value();
             drafter.sample_index += 1u;
@@ -3045,7 +3112,7 @@ Result<MtpIterationOutput> mtp_decode_only(
         drafter.sample_index, nullptr, stream);
     if (!executed.ok()) return executed.status();
     drafter.sample_index += 1u;
-    auto sampled = copy_sampled_token(executed.value().sampled_tokens, stream);
+    auto sampled = sample_target_token(drafter, executed.value(), stream);
     if (!sampled.ok()) return sampled.status();
     Status cache = cache_target_hidden(drafter, target, 0u, 1u, 0u, stream);
     if (!cache.ok()) return cache;
@@ -4022,8 +4089,13 @@ static bool mcu_mtp_eligible(const MtpDrafter& drafter, const Executor& target) 
     return target.mcu_mtp_runtime != nullptr && target.tp_schedules.empty() &&
            target.config.target_hidden_tap_count == 0u && drafter.tp_hook == nullptr &&
            drafter.peers.empty() && !drafter.serial_verify && drafter.wide_hidden &&
-           drafter.sampling.temperature == 0.0f && drafter.sampling.presence_penalty == 0.0f &&
-           drafter.sampling.langmix_guard_flags == 0u && !logit_bias_enabled() &&
+           drafter.sampling.temperature == 0.0f &&
+           std::isfinite(drafter.sampling.presence_penalty) &&
+           drafter.sampling.presence_penalty >= ::shelf::scheduling::kMinPresencePenalty &&
+           drafter.sampling.presence_penalty <= ::shelf::scheduling::kMaxPresencePenalty &&
+           drafter.sampling.langmix_guard_flags == 0u && !ja_langmix_guard_enabled() &&
+           !logit_bias_enabled() && (drafter.constrained_sampling == nullptr ||
+           drafter.constrained_sampling->in_wgp_execution_allowed != 0u) &&
            target.config.stop_tokens.size() <= 8u && target.head_screen_source != nullptr &&
            target.head_screen_mode == ::shelf::kernel::HeadScreenMode::Bit3 &&
            !mtp_top2_enabled() && drafter.hidden_cache.ndim() != 0;
@@ -4165,6 +4237,15 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     out.emitted.resize(std::min<uint32_t>(remaining_tokens, 512u), -1);
     mcu_tail.host_emitted_ring = out.emitted.data();
     mcu_tail.host_emitted_capacity = static_cast<uint32_t>(out.emitted.size());
+    mcu_tail.presence_penalty = drafter.sampling.presence_penalty;
+    mcu_tail.presence_tokens = drafter.presence_tokens;
+    mcu_tail.presence_token_count = drafter.presence_token_count;
+    if (const auto* state = drafter.constrained_sampling) {
+        mcu_tail.in_wgp_dry_config = &state->dry;
+        mcu_tail.in_wgp_dfa_desc = &state->dfa;
+        mcu_tail.dfa_start_state = state->dfa_current_state;
+        mcu_tail.dfa_upload_version = drafter.dfa_version;
+    }
 
     std::vector<int32_t> dummy_tokens(verify_count, pending_token);
     mcu_tail.host_verify_tokens = dummy_tokens.data();
@@ -4176,6 +4257,8 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
         target_sequence, requests, dummy_tokens.data(), verify_count, pos,
         verify_count, true, true, ::shelf::runtime::ExecutionClass::SPEC_VERIFY,
         true, &drafter.sampling, drafter.sample_index);
+    requests[0].presence_tokens = drafter.presence_tokens;
+    requests[0].presence_token_count = drafter.presence_token_count;
     batch.sampled_ids_only = true;
     auto pending = submit_batch(target, batch, stream, verify_options[0]);
     if (!pending.ok()) return pending.status();
@@ -4194,6 +4277,10 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     out.executed = true;
     out.finished = mcu_tail.finished;
     out.pending_token = mcu_tail.pending_token;
+    if (auto* state = drafter.constrained_sampling) {
+        state->dfa_current_state = mcu_tail.dfa_final_state;
+        if (mcu_tail.fallback_to_host) state->in_wgp_execution_allowed = 0u;
+    }
     out.emitted.resize(mcu_tail.loop_total_emitted);
 
     target_sequence.position = mcu_tail.final_target_pos;
@@ -4250,6 +4337,12 @@ Result<MtpIterationOutput> mtp_spec_step(
         return stopped;
     }
     const auto started = std::chrono::steady_clock::now();
+    if (drafter.constrained_sampling != nullptr &&
+        (!mcu_mtp_eligible(drafter, target) || matcher != nullptr || drafter.num_drafts > 3u)) {
+        drafter.constrained_sampling->in_wgp_execution_allowed = 0u;
+        return mtp_decode_only(drafter, target, target_sequence, pending_token,
+                               remaining_tokens, drafter.target_stream);
+    }
     OnlineNgramHybridPrep copy_prep{};
     const int32_t* active_precomputed = precomputed_drafts;
     uint32_t precomputed_count = 0u;
@@ -4345,6 +4438,15 @@ Result<MtpIterationOutput> mtp_spec_step(
         mcu_tail.hidden_cache_row_bytes =
             static_cast<uint32_t>(drafter.hidden_width * sizeof(bf16_t));
         mcu_tail.request_handle = target_sequence.request_handle();
+        mcu_tail.presence_penalty = drafter.sampling.presence_penalty;
+        mcu_tail.presence_tokens = drafter.presence_tokens;
+        mcu_tail.presence_token_count = drafter.presence_token_count;
+        if (const auto* state = drafter.constrained_sampling) {
+            mcu_tail.in_wgp_dry_config = &state->dry;
+            mcu_tail.in_wgp_dfa_desc = &state->dfa;
+            mcu_tail.dfa_start_state = state->dfa_current_state;
+            mcu_tail.dfa_upload_version = drafter.dfa_version;
+        }
         verify_options[0].mcu_mtp_tail = &mcu_tail;
 
         std::vector<ScheduledRequest> requests;
@@ -4352,12 +4454,18 @@ Result<MtpIterationOutput> mtp_spec_step(
             target_sequence, requests, verify_tokens.data(), verify_count, plan.position,
             verify_count, true, true, ::shelf::runtime::ExecutionClass::SPEC_VERIFY,
             true, &drafter.sampling, drafter.sample_index);
+        requests[0].presence_tokens = drafter.presence_tokens;
+        requests[0].presence_token_count = drafter.presence_token_count;
         batch.sampled_ids_only = true;
         auto pending = submit_batch(target, batch, stream, verify_options[0]);
         if (!pending.ok()) return pending.status();
         auto completed = complete_batch(target, std::move(pending.value()), stream);
         if (!completed.ok()) return completed.status();
         if (mcu_tail.executed) {
+            if (auto* state = drafter.constrained_sampling) {
+                state->dfa_current_state = mcu_tail.dfa_final_state;
+                if (mcu_tail.fallback_to_host) state->in_wgp_execution_allowed = 0u;
+            }
             ++drafter.timing.mcu_verify_rounds;
             drafter.sample_index += static_cast<uint64_t>(verify_count);
             const auto verify_done = std::chrono::steady_clock::now();
@@ -4400,6 +4508,10 @@ Result<MtpIterationOutput> mtp_spec_step(
         verify_options[0].mcu_mtp_tail = nullptr;
     }
 
+    if (drafter.constrained_sampling != nullptr) {
+        drafter.constrained_sampling->in_wgp_execution_allowed = 0u;
+        return mtp_decode_only(drafter, target, target_sequence, pending_token, remaining_tokens, stream);
+    }
     std::vector<int32_t> sampled_buf;
     const int32_t* sampled_ptr = nullptr;
     if (drafter.tp_hook == nullptr && target.host_sampled_staging != nullptr &&

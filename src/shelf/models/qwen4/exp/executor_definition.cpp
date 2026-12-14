@@ -210,6 +210,9 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
         qwen4::mcu_mtp_verify_enabled() &&
         (config.tp == nullptr || config.tp->tp_size <= 1u)) {
         definition.config.destroy_mcu_mtp = &qwen4::shutdown_qwen4_35b_mcu_mtp_verify;
+        if (qwen4::mcu_in_wgp_env_constraints_enabled()) {
+            definition.config.prepare_mcu_sampling = &qwen4::prepare_mcu_sampling;
+        }
         auto prev_post = std::move(definition.post_create);
         definition.post_create = [prev_post = std::move(prev_post)](::shelf::runtime::Executor& ex) -> Status {
             if (prev_post) {

@@ -96,6 +96,13 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_GRAPH_VERIFY` | `1` | runtime | `0` で DFlash2 / MTP の verify HIP graph 実行を無効にする |
 | `SHELF_TP_HIP_GRAPH_VERIFY` | 未設定（`M <= 64` で有効） | runtime | マルチ GPU の `ExecutionRole::Verify` に対する TP HIP Graph を制御する。未設定は `actual_rows <= 64` で有効、`1` で行数上限なし、`0` で無効 |
 | `SHELF_MCU_MTP` | `0` | compute 単発 | Qwen4-35B-A3B の実験用。単一 GPU の貪欲生成で `1` は検証、`2` は条件を満たす場合にドラフトと検証の反復も GPU で制御する。[使用条件](compute.md#gpu-mcu-による-mtp-の実験) |
+| `SHELF_MCU_DRY_MULTIPLIER` | `0` | compute 単発 | GPU-MCU MTP で反復に課すペナルティの倍率。正の有限値で有効 |
+| `SHELF_MCU_DRY_BASE` | `1.75` | compute 単発 | DRY の底。1 以上の有限値 |
+| `SHELF_MCU_DRY_ALLOWED_LENGTH` | `2` | compute 単発 | 候補を含めてペナルティを課し始める一致長。2〜64 |
+| `SHELF_MCU_DRY_LAST_N` | `0` | compute 単発 | DRY に使う直近の生成履歴。1〜4096、0 はリング全体 |
+| `SHELF_MCU_JSON_DFA_TOKENIZER` | 未設定 | compute 単発 | [平坦な JSON オブジェクトの生成](compute.md#gpu-mcu-による-mtp-の実験)に使うモデルの tokenizer.json |
+| `SHELF_MCU_SAMPLING_CHECK` | `0` | compute 単発 | `1` で制約付き検証の確定行を同じ全語彙ロジットから CPU で再採点する。検証用に GPU メモリを 256 MiB 追加し、結果不一致で停止する |
+| `SHELF_MCU_SAMPLING_DUMP_PLAN` | 未設定 | compute 単発 | 制約付き検証時に [Lean 検証用の計画](../developer/gpu_mcu_formal_verification.md)を上書きするファイル名 |
 | `SHELF_MCU_MTP_DYN_K` | `0` | compute 単発 | `SHELF_MCU_MTP=2` の自律ループで `1` にすると、ドラフト候補の得点差に応じて検証を早める |
 | `SHELF_MCU_DRAFT_HOT` | `16` | compute 単発 | 自律ループのドラフトで再評価する語彙ブロック数の上限。4〜64 を受け付ける |
 | `SHELF_MCU_MOE_DYNAMIC` | `0` | runtime | `1` で対応する EXL3 MoE のカーネル起動を GPU に委ねる。通常のメガカーネルが先に選択された場合は使われない |

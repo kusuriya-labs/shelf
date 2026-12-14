@@ -333,7 +333,18 @@ dense checkpoint を TP=2 で動かす場合:
 `--mtp-stats 1` の `MTP_MCU_AUTO_ROUNDS` は自律ループの回数、
 `MTP_MCU_VERIFY_ROUNDS` は検証だけを MCU に委ねた回数を示す。
 残りが 3 トークン未満のときは自律ループを使用しない。ロジットバイアス、
-ゼロ以外の存在ペナルティ、複数 GPU、直列検証では通常の MTP を使う。
+言語混在ガード、複数 GPU、直列検証では通常の MTP を使う。
+貪欲生成で `--presence-penalty` を指定した場合は、検証時に全語彙から選ぶ。
+
+単発の `SHELF_MCU_MTP=2` で `--no-ngram` とドラフト数 2 または 3 を指定すると、
+`SHELF_MCU_DRY_MULTIPLIER=0.8` で反復を抑えられる。
+`SHELF_MCU_JSON_DFA_TOKENIZER` に同じモデルの ByteLevel 形式の `tokenizer.json` を指定すると、
+値を文字列、数値、真偽値、null に限定した平坦な JSON オブジェクトを生成する。
+配列、入れ子、JSON Schema には対応しない。出力上限までにオブジェクトを閉じられない場合は
+エラーになる。これらの制約と温度付き生成、言語混在ガード、ロジットバイアス、
+思考終了後の設定変更との併用はできない。
+先頭と MCU で検証できない行はホストで選び、`MTP_HOST_SAMPLING_STEPS` にその回数を出す。
+JSON では生成上限内に閉じられる候補だけを許す。
 GPU-MCU の動的 MoE または MTP を有効にすると、単一 GPU で通常の複数行メガカーネルを
 使用しない。通常の検証に戻った場合も、演算順序が変わり、出力 ID や速度に影響することがある。
 その他の設定は [環境変数一覧](env_vars.md) を参照する。

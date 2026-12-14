@@ -58,6 +58,7 @@
 #include <shelf/runtime/stream_bridge.h>
 
 namespace shelf::execution { class CpuMoe; }
+namespace shelf::runtime::gpu_mcu::sampling { struct InWgpSamplingState; }
 
 namespace shelf {
 namespace runtime {
@@ -275,6 +276,9 @@ struct ExecutorConfig {
     };
     CustomDecodeHooks custom_decode{};
     ::shelf::execution::CustomDecodeCacheDestroyFn destroy_mcu_mtp = nullptr;
+    Status (*prepare_mcu_sampling)(void*, std::vector<int32_t>, uint32_t,
+                                   gpu_mcu::sampling::InWgpSamplingState&,
+                                   uint32_t&, uint32_t&) = nullptr;
     std::vector<std::shared_ptr<const ::shelf::runtime::IProgramPass>> custom_passes;
     bool default_verify_graph_cache = false;
     bool allow_chunked_recurrent_tree_verify = false;

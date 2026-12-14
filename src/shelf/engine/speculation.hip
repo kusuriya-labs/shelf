@@ -3,6 +3,8 @@
 #include "compute_session_impl.h"
 
 #include <shelf/models/loaded_model.h>
+#include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_abi.h>
+#include <optional>
 #include <shelf/runtime/dflash2/dflash2_adaptive_state.h>
 #include <shelf/runtime/dflash2/dflash2_session_pool.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
@@ -227,6 +229,26 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
         langmix.reset_for_prompt(prompt_ids, post_thinking.enabled ? post_thinking.close_token : -1);
         base_sampling.langmix_guard_flags = langmix.active_flags();
     }
+    std::optional<runtime::gpu_mcu::sampling::InWgpSamplingState> constrained;
+    uint32_t accept_state = 0u;
+    if (executor.config.prepare_mcu_sampling != nullptr) {
+        if (tp != nullptr || post_thinking.enabled || sampling.temperature != 0.0f ||
+            runtime::logit_bias_enabled() || langmix_enabled || sampling.langmix_guard_flags != 0u) {
+            cleanup();
+            return Status::unsupported("MCU DRY/JSON requires single-GPU greedy sampling without guards or bias",
+                                       __FILE__, __LINE__);
+        }
+        const auto prepared = executor.config.prepare_mcu_sampling(executor.mcu_mtp_runtime,
+            executor.config.stop_tokens, executor.model.geometry.vocab_size,
+            constrained.emplace(), drafter->dfa_version, accept_state);
+        if (!prepared.ok()) {
+            cleanup();
+            return prepared;
+        }
+        constrained->presence.presence_penalty = sampling.presence_penalty;
+        constrained->generation_limit = max_new_tokens;
+        drafter->constrained_sampling = &*constrained;
+    }
     runtime::SamplingConfig prefill_sampling = post_state.resolve(base_sampling);
     auto prefill_result = shelf::runtime::mtp::mtp_spec_prefill(
         *drafter, executor, sequence, prompt_ids.data(),
@@ -257,6 +279,8 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
     while (!finished && result.generated_ids.size() < max_new_tokens) {
         const uint32_t remaining =
             static_cast<uint32_t>(max_new_tokens - result.generated_ids.size());
+        drafter->presence_tokens = result.generated_ids.data();
+        drafter->presence_token_count = static_cast<uint32_t>(result.generated_ids.size());
         if (!impl.config_.ngram.enabled && !langmix_enabled && post_state.stop_after_token() < 0) {
             auto auto_res = shelf::runtime::mtp::mtp_spec_step_autonomous(
                 *drafter, executor, sequence, pending, remaining, -1);
@@ -278,8 +302,6 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
             }
         }
         const auto hits_before = ngram.stats().hits;
-        drafter->presence_tokens = result.generated_ids.data();
-        drafter->presence_token_count = static_cast<uint32_t>(result.generated_ids.size());
         auto step_result = shelf::runtime::mtp::mtp_spec_step(
             *drafter, executor, sequence, pending, remaining, nullptr, post_state.stop_after_token(),
             impl.config_.ngram.enabled ? &ngram : nullptr);
@@ -317,6 +339,13 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
     }
     const auto t_decode_end = std::chrono::steady_clock::now();
 
+    if (drafter->constrained_sampling != nullptr) {
+        add_u(result, "MTP_HOST_SAMPLING_STEPS", drafter->host_sampling_steps);
+        if (constrained->dfa.enabled && constrained->dfa_current_state != accept_state) {
+            cleanup();
+            return Status::invalid_state("JSON object incomplete at generation limit", __FILE__, __LINE__);
+        }
+    }
     const auto& timing = drafter->timing;
     const float mean_accepted = timing.rounds > 0u
         ? static_cast<float>(timing.accepted_drafts) / static_cast<float>(timing.rounds)
