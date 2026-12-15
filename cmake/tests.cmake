@@ -1263,7 +1263,7 @@ add_test(NAME test_serve_mcu_mtp_coexist_gpu COMMAND shelf-gpu-test-runner
     -- $<TARGET_FILE:test_serve_c1_mcu_mtp_bridge_gpu> --batch-mtp)
 set_tests_properties(test_serve_mcu_mtp_coexist_gpu PROPERTIES
     LABELS "gpu1;required;external_files" TIMEOUT 1560 SKIP_RETURN_CODE 77)
-shelf_add_test(NAME test_gpu_mcu_batch_mtp_cpu SOURCE unit/test_gpu_mcu_batch_mtp_cpu.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_mtp)
+shelf_add_test(NAME test_gpu_mcu_batch_mtp_cpu SOURCE unit/test_gpu_mcu_batch_mtp_cpu.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_mtp shelf_gpu_mcu)
 target_include_directories(test_gpu_mcu_batch_mtp_cpu PRIVATE "${CMAKE_SOURCE_DIR}/src")
 shelf_add_test(NAME test_gpu_mcu_batch_mtp_gpu SOURCE unit/test_gpu_mcu_batch_mtp_gpu.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_qwen4 shelf_gpu_mcu)
 target_include_directories(test_gpu_mcu_batch_mtp_gpu PRIVATE "${CMAKE_SOURCE_DIR}/src")

@@ -1375,6 +1375,117 @@ int main(int argc, char** argv) {
                       "Scenario 10d: stochastic Chat (temp=0.6 top_k=20 pp=1.5) + Shadow N-gram bit-reproducible");
                 check_zero_leaks(*session, "Scenario 10d: stochastic + Shadow N-gram zero leaks (0,0,0)");
 
+                if (batch_mtp) {
+                    auto run_batch_ng = [&](uint32_t concurrency, int64_t base_id,
+                                            const char* ng_env, const char* burst_env,
+                                            bool use_repeat_prompt,
+                                            uint64_t& out_ng_hits) -> std::vector<std::vector<int32_t>> {
+                        if (ng_env != nullptr) setenv("SHELF_MCU_BATCH_MTP_NGRAM", ng_env, 1);
+                        else unsetenv("SHELF_MCU_BATCH_MTP_NGRAM");
+                        if (burst_env != nullptr) setenv("SHELF_MCU_BATCH_MTP_BURST", burst_env, 1);
+                        else unsetenv("SHELF_MCU_BATCH_MTP_BURST");
+                        const auto sb = serve->spec_stats();
+                        std::unordered_map<int64_t, RequestRun> rmap;
+                        std::vector<ServeEvent> evs;
+                        for (uint32_t i = 0u; i < concurrency; ++i) {
+                            ServeRequestSpec req;
+                            req.request_id = base_id + static_cast<int64_t>(i);
+                            req.input_ids = use_repeat_prompt ? prompt_repeat
+                                                              : make_prompt(128u, static_cast<int32_t>(300 + i));
+                            req.max_new_tokens = 64u;
+                            req.sampling.temperature = 0.0f;
+                            req.ignore_eos = true;
+                            const auto adm = serve->admit(req, hooks, evs);
+                            check(adm.ok() && adm.value().accepted, "Scenario 10e: admit batch shadow ngram req");
+                        }
+                        collect_events(evs, rmap);
+                        while (serve->busy()) {
+                            evs.clear();
+                            serve->step(evs);
+                            collect_events(evs, rmap);
+                        }
+                        const auto sa = serve->spec_stats();
+                        out_ng_hits =
+                            (sa.serve_mcu_ngram_replace_hits - sb.serve_mcu_ngram_replace_hits) +
+                            (sa.serve_mcu_ngram_extend_hits - sb.serve_mcu_ngram_extend_hits) +
+                            (sa.serve_mcu_ngram_full_skip_hits - sb.serve_mcu_ngram_full_skip_hits);
+                        std::vector<std::vector<int32_t>> outs;
+                        outs.reserve(concurrency);
+                        for (uint32_t i = 0u; i < concurrency; ++i) {
+                            const auto& rr = rmap[base_id + static_cast<int64_t>(i)];
+                            check(!rr.error && rr.done && rr.done_tokens.size() == 64u &&
+                                      rr.streamed == rr.done_tokens,
+                                  "Scenario 10e: batch shadow ngram request completed cleanly");
+                            outs.push_back(rr.done_tokens);
+                        }
+                        unsetenv("SHELF_MCU_BATCH_MTP_NGRAM");
+                        unsetenv("SHELF_MCU_BATCH_MTP_BURST");
+                        return outs;
+                    };
+
+                    uint64_t hits_c2_off = 0u, hits_c2_b1 = 0u, hits_c2_b8 = 0u;
+                    const auto c2_off = run_batch_ng(2u, 220, "0", "8", true, hits_c2_off);
+                    const auto c2_b1 = run_batch_ng(2u, 230, "1", "1", true, hits_c2_b1);
+                    const auto c2_b8 = run_batch_ng(2u, 240, "1", "8", true, hits_c2_b8);
+                    check(c2_b1 == c2_off && c2_b8 == c2_off,
+                          "Scenario 10e: c=2 Batch MTP BURST=1/8 + Shadow N-gram exact parity with N-gram OFF");
+                    check(hits_c2_b8 > 0u,
+                          "Scenario 10e: c=2 Batch MTP Shadow N-gram fired (hits > 0)");
+                    check_zero_leaks(*session, "Scenario 10e: c=2 Batch MTP Shadow N-gram zero leaks (0,0,0)");
+
+                    uint64_t hits_c4_off = 0u, hits_c4_b8 = 0u, hits_c4_sw = 0u;
+                    const auto c4_off = run_batch_ng(4u, 250, "0", "8", true, hits_c4_off);
+                    const auto c4_b8 = run_batch_ng(4u, 260, "1", "8", true, hits_c4_b8);
+                    check(c4_b8 == c4_off && hits_c4_b8 > 0u,
+                          "Scenario 10e: c=4 Batch MTP BURST=8 + Shadow N-gram exact parity and hits > 0");
+                    const auto c4_sw = run_batch_ng(4u, 270, "1", "8", false, hits_c4_sw);
+                    uint64_t hits_c4_sw_ref = 0u;
+                    const auto c4_sw_ref = run_batch_ng(4u, 280, "0", "4", false, hits_c4_sw_ref);
+                    check(c4_sw == c4_sw_ref,
+                          "Scenario 10e: c=4 request-switch + BURST=8 vs BURST=4 exact parity");
+                    check_zero_leaks(*session, "Scenario 10e: c=4 request-switch zero leaks (0,0,0)");
+
+                    setenv("SHELF_MCU_BATCH_MTP_NGRAM", "1", 1);
+                    setenv("SHELF_MCU_BATCH_MTP_BURST", "8", 1);
+                    std::unordered_map<int64_t, RequestRun> runs_bc;
+                    events.clear();
+                    for (int64_t id = 290; id < 294; ++id) {
+                        ServeRequestSpec req;
+                        req.request_id = id;
+                        req.input_ids = prompt_repeat;
+                        req.max_new_tokens = 96u;
+                        req.sampling.temperature = 0.0f;
+                        req.ignore_eos = true;
+                        const auto adm = serve->admit(req, hooks, events);
+                        check(adm.ok() && adm.value().accepted, "Scenario 10f: admit c=4 mid-burst cancel");
+                    }
+                    collect_events(events, runs_bc);
+                    bool did_cancel = false;
+                    while (serve->busy()) {
+                        events.clear();
+                        serve->step(events);
+                        collect_events(events, runs_bc);
+                        if (!did_cancel && !runs_bc[291].done) {
+                            events.clear();
+                            const bool ok = serve->cancel(291, events);
+                            collect_events(events, runs_bc);
+                            check(ok, "Scenario 10f: c=4 mid-burst cancel returned true");
+                            did_cancel = true;
+                        }
+                    }
+                    unsetenv("SHELF_MCU_BATCH_MTP_NGRAM");
+                    unsetenv("SHELF_MCU_BATCH_MTP_BURST");
+                    check(did_cancel && runs_bc[291].done && runs_bc[291].finish_reason == "cancelled",
+                          "Scenario 10f: cancelled slot terminated cleanly");
+                    for (int64_t id : {290, 292, 293}) {
+                        check(!runs_bc[id].error && runs_bc[id].done &&
+                                  runs_bc[id].done_tokens.size() == 96u &&
+                                  runs_bc[id].streamed == runs_bc[id].done_tokens,
+                              "Scenario 10f: surviving c=4 slots finished cleanly after cancel");
+                    }
+                    check_zero_leaks(*session, "Scenario 10f: c=4 mid-burst cancel zero leaks (0,0,0)");
+                }
+
                 serve->write_final_stats();
                 serve.reset();
             }

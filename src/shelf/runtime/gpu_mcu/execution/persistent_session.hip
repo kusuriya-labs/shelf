@@ -83,6 +83,15 @@ Status GpuMcuPersistentSession::upload_tables(
     const GpuMcuRetainedPacket* h_ret, std::size_t ret_count,
     const McuKernargSourceDesc* h_srcs, std::size_t src_count,
     const McuRuntimeNodeBinding* h_bind, std::size_t bind_count) {
+    if (h_vars != nullptr) {
+        for (std::size_t i = 0u; i < var_count; ++i) {
+            if (static_cast<std::size_t>(h_vars[i].kernarg_size) > table_spec_.kernarg_slot_stride) {
+                return Status::invalid_argument(
+                    "GPU-MCU session kernarg_slot_stride smaller than variant kernarg_size",
+                    __FILE__, __LINE__);
+            }
+        }
+    }
     if (hipMemcpyAsync(ptr_args_, h_ptrs, ptr_count * sizeof(McuPtrArg),
                        hipMemcpyHostToDevice, copy_stream_) != hipSuccess ||
         hipMemcpyAsync(plan_, h_plan, node_count * sizeof(McuPlanNode),
@@ -94,10 +103,12 @@ Status GpuMcuPersistentSession::upload_tables(
         hipMemcpyAsync(sources_, h_srcs, src_count * sizeof(McuKernargSourceDesc),
                        hipMemcpyHostToDevice, copy_stream_) != hipSuccess ||
         hipMemcpyAsync(bindings_, h_bind, bind_count * sizeof(McuRuntimeNodeBinding),
-                       hipMemcpyHostToDevice, copy_stream_) != hipSuccess ||
-        hipStreamSynchronize(copy_stream_) != hipSuccess) {
+                       hipMemcpyHostToDevice, copy_stream_) != hipSuccess) {
         return Status::hip_error("hipMemcpyAsync(mcu session tables)", "upload failed",
                                  __FILE__, __LINE__);
+    }
+    if (const Status wait_st = gpu_mcu_wait_stream_bounded(copy_stream_, 10000u); !wait_st.ok()) {
+        return wait_st;
     }
     return Status::make_ok();
 }
@@ -193,10 +204,12 @@ Status GpuMcuPersistentSession::ensure_started(hipStream_t reset_stream, bool* s
         hipMemsetAsync(completions_, 0,
                        table_spec_.completion_count * sizeof(GpuMcuDeviceCompletion),
                        st_stream) != hipSuccess ||
-        hipMemsetAsync(device_run_ctx_, 0, sizeof(GpuMcuFsmRunContext), st_stream) != hipSuccess ||
-        hipStreamSynchronize(st_stream) != hipSuccess) {
+        hipMemsetAsync(device_run_ctx_, 0, sizeof(GpuMcuFsmRunContext), st_stream) != hipSuccess) {
         return Status::hip_error("hipMemsetAsync(mcu session reset)", "reset failed",
                                  __FILE__, __LINE__);
+    }
+    if (const Status wait_st = gpu_mcu_wait_stream_bounded(st_stream, 10000u); !wait_st.ok()) {
+        return wait_st;
     }
     const Status st = controller_.start_resident(&substrate_.queue);
     if (!st.ok()) return st;

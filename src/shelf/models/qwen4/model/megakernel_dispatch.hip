@@ -1638,13 +1638,13 @@ Status ensure_qwen4_35b_verify_allocs(
 
 Status release_qwen4_35b_mcu_batch(void* opaque) noexcept {
     auto* cache = static_cast<Qwen4_35bMegakernelCache*>(opaque);
-    return cache ? shutdown_qwen4_35b_mcu_batch_decode(cache->mcu_batch_runtime)
+    return cache ? pause_qwen4_35b_mcu_batch_decode(cache->mcu_batch_runtime)
                  : Status::make_ok();
 }
 
 Status destroy_qwen4_35b_megakernel_cache(Qwen4_35bMegakernelCache* cache) noexcept {
     if (cache == nullptr) return Status::make_ok();
-    Status st = release_qwen4_35b_mcu_batch(cache);
+    Status st = shutdown_qwen4_35b_mcu_batch_decode(cache->mcu_batch_runtime);
     if (cache->mcu_batch_runtime) return st;
     for (auto& e : cache->entries) {
         if (e != nullptr) {

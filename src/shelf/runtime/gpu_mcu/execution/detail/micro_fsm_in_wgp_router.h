@@ -1798,69 +1798,8 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_rollback(
     }
 }
 
-__device__ __forceinline__ uint64_t mcu_ngram_splitmix64(uint64_t x) {
-    x += 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30u)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27u)) * 0x94d049bb133111ebULL;
-    return x ^ (x >> 31u);
-}
-
-__device__ __forceinline__ uint32_t mcu_ngram_bucket3(int32_t a, int32_t b, int32_t c) {
-    const uint64_t h0 = mcu_ngram_splitmix64(
-        (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32u) |
-        static_cast<uint64_t>(static_cast<uint32_t>(b)));
-    return static_cast<uint32_t>(
-        mcu_ngram_splitmix64(h0 ^ (static_cast<uint64_t>(static_cast<uint32_t>(c)) + 0x9e3779b97f4a7c15ULL)) &
-        kMcuShadowNgramBucketMask);
-}
-
-__device__ __forceinline__ uint32_t mcu_ngram_bucket4(int32_t a, int32_t b, int32_t c, int32_t d) {
-    const uint64_t h0 = mcu_ngram_splitmix64(
-        (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32u) |
-        static_cast<uint64_t>(static_cast<uint32_t>(b)));
-    const uint64_t h1 = mcu_ngram_splitmix64(
-        (static_cast<uint64_t>(static_cast<uint32_t>(c)) << 32u) |
-        static_cast<uint64_t>(static_cast<uint32_t>(d)));
-    return static_cast<uint32_t>(
-        mcu_ngram_splitmix64(h0 ^ (h1 + 0x9e3779b97f4a7c15ULL)) &
-        kMcuShadowNgramBucketMask);
-}
-
-__device__ __forceinline__ void mcu_ngram_push_way(uint32_t* bucket, uint32_t enc) {
-    bucket[3] = bucket[2];
-    bucket[2] = bucket[1];
-    bucket[1] = bucket[0];
-    bucket[0] = enc;
-}
-
 __device__ __forceinline__ void mcu_shadow_ngram_ingest_pending(McuShadowNgramState* ng) {
-    if (ng == nullptr || ng->enabled == 0u || ng->pending_count == 0u ||
-        ng->ring == nullptr || ng->buckets3 == nullptr || ng->buckets4 == nullptr) {
-        return;
-    }
-    const uint32_t cnt = ng->pending_count < 8u ? ng->pending_count : 8u;
-    for (uint32_t i = 0u; i < cnt; ++i) {
-        if (ng->total_tokens >= 0xFFFFFFF0u) break;
-        const uint32_t pos = ng->total_tokens;
-        const int32_t tok = ng->pending_tokens[i];
-        ng->ring[pos & kMcuShadowNgramRingMask] = tok;
-        const uint32_t enc = pos + 1u;
-        if (pos >= 2u) {
-            const int32_t t0 = ng->ring[(pos - 2u) & kMcuShadowNgramRingMask];
-            const int32_t t1 = ng->ring[(pos - 1u) & kMcuShadowNgramRingMask];
-            const uint32_t b3 = mcu_ngram_bucket3(t0, t1, tok);
-            mcu_ngram_push_way(ng->buckets3 + static_cast<size_t>(b3) * kMcuShadowNgramWays, enc);
-        }
-        if (pos >= 3u) {
-            const int32_t t0 = ng->ring[(pos - 3u) & kMcuShadowNgramRingMask];
-            const int32_t t1 = ng->ring[(pos - 2u) & kMcuShadowNgramRingMask];
-            const int32_t t2 = ng->ring[(pos - 1u) & kMcuShadowNgramRingMask];
-            const uint32_t b4 = mcu_ngram_bucket4(t0, t1, t2, tok);
-            mcu_ngram_push_way(ng->buckets4 + static_cast<size_t>(b4) * kMcuShadowNgramWays, enc);
-        }
-        ng->total_tokens = pos + 1u;
-    }
-    ng->pending_count = 0u;
+    shadow_ngram_ingest_pending(ng);
 }
 
 __device__ __forceinline__ uint32_t mcu_shadow_ngram_match(
@@ -1869,63 +1808,7 @@ __device__ __forceinline__ uint32_t mcu_shadow_ngram_match(
     uint32_t vlen,
     uint32_t& out_cand_pos,
     uint32_t& out_avail_fwd) {
-    out_cand_pos = 0u;
-    out_avail_fwd = 0u;
-    if (ng == nullptr || ng->enabled == 0u || ng->ring == nullptr ||
-        ng->buckets3 == nullptr || ng->buckets4 == nullptr ||
-        ng->total_tokens < 4u || vlen == 0u) {
-        return 0u;
-    }
-    const uint32_t total = ng->total_tokens;
-    const uint32_t oldest = total > kMcuShadowNgramRingCap ? (total - kMcuShadowNgramRingCap) : 0u;
-    const uint32_t ctx_len = (total - oldest) + vlen;
-    if (ctx_len < 4u) return 0u;
-
-    auto ctx_at = [&](uint32_t back) -> int32_t {
-        if (back < vlen) return vtoks[vlen - 1u - back];
-        const uint32_t ridx = total - 1u - (back - vlen);
-        return ng->ring[ridx & kMcuShadowNgramRingMask];
-    };
-
-    const int32_t c0 = ctx_at(0u);
-    const int32_t c1 = ctx_at(1u);
-    const int32_t c2 = ctx_at(2u);
-    const int32_t c3 = ctx_at(3u);
-
-    uint32_t best_len = 0u;
-    uint32_t best_cand = 0u;
-
-    auto eval_bucket = [&](const uint32_t* bucket) {
-        for (uint32_t w = 0u; w < kMcuShadowNgramWays; ++w) {
-            const uint32_t enc = bucket[w];
-            if (enc == 0u) break;
-            const uint32_t cand = enc - 1u;
-            if (cand < oldest || cand + 1u >= total) continue;
-            uint32_t limit = cand - oldest + 1u;
-            if (ctx_len < limit) limit = ctx_len;
-            if (limit > 16u) limit = 16u;
-            uint32_t mlen = 0u;
-            while (mlen < limit &&
-                   ctx_at(mlen) == ng->ring[(cand - mlen) & kMcuShadowNgramRingMask]) {
-                ++mlen;
-            }
-            if (mlen > best_len || (mlen == best_len && mlen > 0u && cand > best_cand)) {
-                best_len = mlen;
-                best_cand = cand;
-            }
-        }
-    };
-
-    const uint32_t b4 = mcu_ngram_bucket4(c3, c2, c1, c0);
-    eval_bucket(ng->buckets4 + static_cast<size_t>(b4) * kMcuShadowNgramWays);
-    const uint32_t b3 = mcu_ngram_bucket3(c2, c1, c0);
-    eval_bucket(ng->buckets3 + static_cast<size_t>(b3) * kMcuShadowNgramWays);
-
-    if (best_len > 0u) {
-        out_cand_pos = best_cand;
-        out_avail_fwd = total - 1u - best_cand;
-    }
-    return best_len;
+    return shadow_ngram_match(ng, vtoks, vlen, out_cand_pos, out_avail_fwd);
 }
 
 __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {

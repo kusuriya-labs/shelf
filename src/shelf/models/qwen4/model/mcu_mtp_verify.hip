@@ -5,6 +5,7 @@
 #include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
 #include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
 #include <shelf/runtime/gpu_mcu/execution/persistent_session.h>
+#include <shelf/runtime/gpu_mcu/execution/shadow_ngram.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
@@ -55,39 +56,19 @@ std::atomic<uint32_t> g_active_mcu_mtp_fsms{0u};
 std::atomic<uint64_t> g_mcu_mtp_fsm_start_count{0u};
 
 inline uint64_t host_ngram_splitmix64(uint64_t x) noexcept {
-    x += 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30u)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27u)) * 0x94d049bb133111ebULL;
-    return x ^ (x >> 31u);
+    return mcu::shadow_ngram_splitmix64(x);
 }
 
 inline uint32_t host_ngram_bucket3(int32_t a, int32_t b, int32_t c) noexcept {
-    const uint64_t h0 = host_ngram_splitmix64(
-        (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32u) |
-        static_cast<uint64_t>(static_cast<uint32_t>(b)));
-    return static_cast<uint32_t>(
-        host_ngram_splitmix64(
-            h0 ^ (static_cast<uint64_t>(static_cast<uint32_t>(c)) + 0x9e3779b97f4a7c15ULL)) &
-        mcu::kMcuShadowNgramBucketMask);
+    return mcu::shadow_ngram_bucket3(a, b, c);
 }
 
 inline uint32_t host_ngram_bucket4(int32_t a, int32_t b, int32_t c, int32_t d) noexcept {
-    const uint64_t h0 = host_ngram_splitmix64(
-        (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32u) |
-        static_cast<uint64_t>(static_cast<uint32_t>(b)));
-    const uint64_t h1 = host_ngram_splitmix64(
-        (static_cast<uint64_t>(static_cast<uint32_t>(c)) << 32u) |
-        static_cast<uint64_t>(static_cast<uint32_t>(d)));
-    return static_cast<uint32_t>(
-        host_ngram_splitmix64(h0 ^ (h1 + 0x9e3779b97f4a7c15ULL)) &
-        mcu::kMcuShadowNgramBucketMask);
+    return mcu::shadow_ngram_bucket4(a, b, c, d);
 }
 
 inline void host_ngram_push_way(uint32_t* bucket, uint32_t enc) noexcept {
-    bucket[3] = bucket[2];
-    bucket[2] = bucket[1];
-    bucket[1] = bucket[0];
-    bucket[0] = enc;
+    mcu::shadow_ngram_push_way(bucket, enc);
 }
 
 inline std::size_t align_up_256(std::size_t v) noexcept {
@@ -743,10 +724,9 @@ struct McuMtpVerifyRuntime {
             return st;
         }
         if (upload_pending) {
-            const hipError_t sync = hipStreamSynchronize(upload_stream);
-            if (sync != hipSuccess) {
-                return Status::hip_error("hipStreamSynchronize(mcu mtp upload)",
-                                         hipGetErrorString(sync), __FILE__, __LINE__);
+            const Status wait_st = mcu::gpu_mcu_wait_stream_bounded(upload_stream, 5000u);
+            if (!wait_st.ok()) {
+                return wait_st;
             }
             upload_pending = false;
         }
@@ -2133,6 +2113,12 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
                 rt->cached_dfa_vocab != host_dfa.vocab_size;
             if (need_upload) {
                 rt->cached_dfa_tr_ptr = nullptr;
+                if (rt->session.fsm().launched() &&
+                    (tr_elems > rt->dfa_transitions_cap || t2c_elems > rt->dfa_token_to_class_cap)) {
+                    if (const Status stop_st = rt->release_fsm(); !stop_st.ok()) {
+                        return stop_st;
+                    }
+                }
                 if (tr_elems > rt->dfa_transitions_cap) {
                     if (rt->dfa_transitions_dev != nullptr && hipFree(rt->dfa_transitions_dev) != hipSuccess) {
                         return Status::hip_error("hipFree(dfa_transitions)", "free failed", __FILE__, __LINE__);
@@ -2323,10 +2309,6 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         h_bind[61].enabled = 1u;
     }
 
-    if (const Status fsm_st = rt->ensure_fsm_started(); !fsm_st.ok()) {
-        return fsm_st;
-    }
-    *rt->host_accept_out = mcu::McuMtpAcceptOutput{};
     if (auto_loop && p.shadow_ngram.enabled != 0u && need_ngram_upload) {
         if (hipMemcpyAsync(rt->dev_ngram_ring, rt->host_ngram_ring.data(),
                            rt->host_ngram_ring.size() * sizeof(int32_t),
@@ -2348,16 +2330,21 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
                                 kMtpPlanNodes * sizeof(mcu::McuRuntimeNodeBinding),
                                 hipMemcpyHostToDevice, stream);
     }
-    const hipError_t sync = hipStreamSynchronize(stream);
-    if (sync != hipSuccess || upload != hipSuccess) {
+    const Status wait_st =
+        upload == hipSuccess ? mcu::gpu_mcu_wait_stream_bounded(stream, 10000u)
+                             : Status::hip_error("hipMemcpyAsync(mcu mtp verify)",
+                                                 hipGetErrorString(upload), __FILE__, __LINE__);
+    if (!wait_st.ok()) {
         rt->initialized = false;
-        rt->upload_pending = sync != hipSuccess;
+        rt->upload_pending = upload == hipSuccess;
         rt->upload_stream = stream;
         if (const auto stopped = rt->release_fsm(); !stopped.ok()) return stopped;
-        return Status::hip_error("hipMemcpyAsync/Sync(mcu mtp verify)",
-                                 hipGetErrorString(sync != hipSuccess ? sync : upload),
-                                 __FILE__, __LINE__);
+        return wait_st;
     }
+    if (const Status fsm_st = rt->ensure_fsm_started(); !fsm_st.ok()) {
+        return fsm_st;
+    }
+    *rt->host_accept_out = mcu::McuMtpAcceptOutput{};
 
     const uint32_t epoch = rt->session.next_epoch();
     uint32_t* sig = rt->session.signals_host();
@@ -2420,9 +2407,11 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         std::vector<float> row(vocab);
         for (uint32_t i = 0; i < count; ++i) {
             if (hipMemcpyAsync(row.data(), rt->sampling_cand_logits + static_cast<size_t>(i) * vocab,
-                               vocab * sizeof(float), hipMemcpyDeviceToHost, stream) != hipSuccess ||
-                hipStreamSynchronize(stream) != hipSuccess) {
+                               vocab * sizeof(float), hipMemcpyDeviceToHost, stream) != hipSuccess) {
                 return Status::hip_error("MCU sampling check", "trace copy failed", __FILE__, __LINE__);
+            }
+            if (const Status tr_wait = mcu::gpu_mcu_wait_stream_bounded(stream, 10000u); !tr_wait.ok()) {
+                return tr_wait;
             }
             const auto ref = mcu::sampling::in_wgp_sample_candidates_cpu(
                 cpu, cpu.dfa_current_state, nullptr, 0u, row.data(), nullptr, vocab);

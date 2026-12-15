@@ -90,7 +90,9 @@ Conv1D、QSA、PLE の履歴を復元する。ホストは出力数と最終位�
 
 単一 GPU の GPU-MCU 実行ポリシーは `include/shelf/runtime/gpu_mcu/mcu_policy.h` で一元解決する。`SHELF_MCU` の既定値は `auto` であり、`include/shelf/core/gpu/display_output.h` が対象 HIP デバイスの PCI BDF（`hipDeviceGetPCIBusId` が返す `dddd:bb:dd.f`）を `/sys/class/drm/card*/device` シンボリックリンクと厳密照合する。`*-Writeback-*` を除外した非 Writeback コネクタが 1 件以上あり、全件の `enabled` を読み取れて値が `"disabled"`のときに限り `Headless` と判定し、`gfx1201` で `mcu_mtp=2`・`mcu_batch_decode=true`・`mcu_batch_mtp=true`・`mcu_shared_wgp=true` を既定有効化する。画面出力あり（`ConnectedDisplay`）または `/sys/class/drm` 不在・照合不可・空コネクタ等の `Unknown` では安全側で無効化し、起動時に 1 回だけ stderr へ案内を出力する。`SHELF_MCU=1` は画面出力あり GPU でも opt-in で有効化し（警告を 1 回出力、16 WGP ガードは維持）、`SHELF_MCU=0` や不正値は全項目を無効化する。`SHELF_MCU_MTP`・`SHELF_MCU_BATCH_DECODE`・`SHELF_MCU_BATCH_MTP`・`SHELF_MCU_SHARED_WGP` 等の個別環境変数が明示指定された場合は、その項目について個別指定が `SHELF_MCU` に優先する。
 
-貪欲生成のバッチ MTP（2～4 件）は、ホスト側でコピーに必要な 8 トークン以上の一致と指定ドラフト数分の続きが見つかった場合に通常経路へ戻る。共有キャッシュも照合する。GPU 上で完了したラウンドもコピーのクールダウンに算入する。
+貪欲生成のバッチ MTP（1～16 件）は、`include/shelf/runtime/gpu_mcu/execution/shadow_ngram.h` で共通化したスロット別 GPU 内 Shadow N-gram（遅延確保のピン留め／連続 VRAM バンク、最大 16 スロット、バースト間の再利用と指紋照合）により、ホスト往復や FSM 停止なしでドラフト置換・全スロット一致時の後続ドラフト段スキップを行う。既定（未設定）では 1～4 件で自動有効化され（5～16 件は追加 `WaitChain` とバンク転送を省くため既定無効、`SHELF_MCU_BATCH_MTP_NGRAM=1` で最大 16 件まで強制有効、`0` で明示無効）、2～4 件で全スロットが同時に 8 トークン以上の長一致かつ 7 トークン以上の続きを持つ場合のみホスト側の長尺一括コピー経路へ譲る。既定の連続バースト上限は `SHELF_MCU_BATCH_MTP_BURST=8`（1～16、待機中の Prefill や新規要求がある場合は 1 ラウンドへ短縮）とし、EOS・残余トークン上限・`max_seq_len`・Prefix Cache 境界・`kBatchMtpEmittedCap`（32）のいずれも越えない範囲で実行する。GPU 上で完了したラウンドもコピーのクールダウンに算入する。
+
+生 AQL パケット構築・ホスト投入（`validate_aql_kernarg_buffer`・`prepare_and_build_aql_packet`・`GpuMcuAqlQueue::submit_host_checked`）および `GpuMcuPersistentSession::upload_tables` では、HSACO メタデータから取得した `kernarg_segment_size`（および連鎖カーネル時の `McuChainRec` 末尾 416 B）に対するバッファ不足や必須 hidden kernargs 未設定を GPU 投入前に CPU 側で即拒否する。
 
 単一 GPU の GPU-MCU パイプライン（`mcu_mtp_verify.hip`・`mcu_batch_decode.hip`・`mcu_batch_mtp.hip`）は、
 共通の `GpuMcuWorkerSubstrate` と `GpuMcuPersistentSession`（`include/shelf/runtime/gpu_mcu/execution/persistent_session.h`）を通じて

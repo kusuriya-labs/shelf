@@ -7,6 +7,7 @@
 #include <shelf/runtime/gpu_mcu/execution/batch_mtp_abi.h>
 #include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
 #include <shelf/runtime/gpu_mcu/execution/persistent_session.h>
+#include <shelf/runtime/gpu_mcu/execution/shadow_ngram.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
@@ -48,11 +49,12 @@ using rt_ns::Program;
 using rt_ns::StaticParameterSlot;
 using rt_ns::WeightSlot;
 
-constexpr uint32_t kPlanNodes = 36u;
+constexpr uint32_t kPlanNodes = 42u;
 constexpr uint32_t kVariants = 17u;
-constexpr uint32_t kPtrSlots = 17u;
+constexpr uint32_t kPtrSlots = 20u;
 constexpr uint32_t kMaxHsBlocks = 2048u;
 constexpr uint32_t kMaxGdnStates = 32u;
+constexpr uint16_t kPcPleGather = 27u;
 
 inline std::size_t align_up_256(std::size_t v) noexcept {
     return (v + 255u) & ~std::size_t{255u};
@@ -588,6 +590,7 @@ inline bool populate_draft_weights_and_params(
 
 struct alignas(64) McuBatchMtpPayload {
     mcu::McuBatchMtpDraftArgs draft0_args{};
+    mcu::McuBatchMtpDraftStepArgs ngram_prep_args{};
     mcu::McuBatchMtpHeadArgs draft0_head_args{};
     mcu::McuBatchMtpDraftStepArgs draft0_step_args{};
     mcu::McuBatchMtpDraftArgs draft1_args{};
@@ -604,6 +607,7 @@ struct alignas(64) McuBatchMtpPayload {
     mcu::McuBatchMtpGdnFlushArgs gdn_flush_args{};
     mcu::McuBatchMtpCopyHiddenArgs copy_hidden_args{};
     mcu::McuBatchMtpGdnAnchorState anchor{};
+    mcu::McuShadowNgramState shadow_ngram[mcu::kBatchMtpMaxSlots]{};
 
     int32_t verify_tokens[mcu::kBatchMtpMaxVerifyRows]{};
     uint32_t verify_positions[mcu::kBatchMtpMaxVerifyRows]{};
@@ -621,6 +625,8 @@ struct alignas(64) McuBatchMtpPayload {
     uint8_t draft2_row_slot[mcu::kBatchMtpMaxSlots]{};
     uint8_t draft2_row_hidden_off[mcu::kBatchMtpMaxSlots]{};
     uint32_t cur_target_pos[mcu::kBatchMtpMaxSlots]{};
+    uint32_t branch_skip_draft_flag = 0u;
+    uint32_t branch_d0_skip_flag = 0u;
     uint32_t loop_continue_flag = 0u;
     uint32_t error_word = 0u;
 
@@ -685,6 +691,27 @@ struct McuBatchMtpRuntime {
     float* gdn_pp_delta = nullptr;
     float* gdn_pp_k = nullptr;
     float* gdn_pp_a = nullptr;
+
+    struct alignas(64) ShadowNgramBankData {
+        int32_t ring[mcu::kMcuShadowNgramRingCap];
+        uint32_t buckets3[mcu::kMcuShadowNgramBuckets * mcu::kMcuShadowNgramWays];
+        uint32_t buckets4[mcu::kMcuShadowNgramBuckets * mcu::kMcuShadowNgramWays];
+    };
+    struct SlotNgramBank {
+        ShadowNgramBankData* dev_data = nullptr;
+        ShadowNgramBankData* host_stage = nullptr;
+        bool resident = false;
+        const void* matcher_ptr = nullptr;
+        uint32_t seq_slot = 0u;
+        uint64_t synced_len = 0u;
+        uint32_t total_tokens = 0u;
+        uint64_t prefix_hash = 0u;
+        uint32_t copy_mode = 0u;
+        uint32_t copy_streak = 0u;
+        uint32_t fail_streak = 0u;
+    };
+    std::array<SlotNgramBank, mcu::kBatchMtpMaxSlots> ngram_banks{};
+    uint32_t allocated_ngram_banks = 0u;
 
     const Program* cached_program = nullptr;
     size_t cached_dispatch_count = 0u;
@@ -826,6 +853,9 @@ struct McuBatchMtpRuntime {
         h_ptrs[14].ptr = reinterpret_cast<uint64_t>(&dev_payload->loop_continue_flag);
         h_ptrs[15].ptr = reinterpret_cast<uint64_t>(&dev_payload->gdn_flush_args);
         h_ptrs[16].ptr = reinterpret_cast<uint64_t>(&dev_payload->copy_hidden_args);
+        h_ptrs[17].ptr = reinterpret_cast<uint64_t>(&dev_payload->ngram_prep_args);
+        h_ptrs[18].ptr = reinterpret_cast<uint64_t>(&dev_payload->branch_skip_draft_flag);
+        h_ptrs[19].ptr = reinterpret_cast<uint64_t>(&dev_payload->branch_d0_skip_flag);
 
         std::array<mcu::McuPlanNode, kPlanNodes> h_plan{};
         std::array<mcu::McuKernargSourceDesc, kPlanNodes> h_srcs{};
@@ -856,46 +886,52 @@ struct McuBatchMtpRuntime {
         };
 
         def(0u, 0u, kHwBar, 0);
-        def(1u, 4u, kHwBar, 1);
-        def(2u, 5u, kHwBar, 1);
-        def(3u, 8u, kHwBar, 1);
-        def(4u, 9u, kHwBar, 1);
-        def(5u, 10u, kHwBar, 1);
-        def(6u, 11u, kHwBar, 2);
+        def(1u, 11u, kHwBarSig, 17);
+        def(2u, 0u, mcu::kMcuNodeWaitChain, -1);
+        def(3u, kPcPleGather, mcu::kMcuNodeMtpLoopBranch, 18, 4u);
+        def(4u, 4u, kHwBar, 1);
+        def(5u, 5u, kHwBar, 1);
+        def(6u, 8u, kHwBar, 1);
+        def(7u, 9u, kHwBar, 1);
+        def(8u, 10u, kHwBar, 1);
+        def(9u, 11u, kHwBar, 2);
+        def(10u, 11u, kHwBarSig, 2);
+        def(11u, 0u, mcu::kMcuNodeWaitChain, -1);
+        def(12u, kPcPleGather, mcu::kMcuNodeMtpLoopBranch, 19, 13u);
 
-        def(7u, 0u, kHwBar, 3);
-        def(8u, 4u, kHwBar, 4);
-        def(9u, 5u, kHwBar, 4);
-        def(10u, 8u, kHwBar, 4);
-        def(11u, 9u, kHwBar, 4);
-        def(12u, 10u, kHwBar, 4);
-        def(13u, 11u, kHwBar, 5);
+        def(13u, 0u, kHwBar, 3);
+        def(14u, 4u, kHwBar, 4);
+        def(15u, 5u, kHwBar, 4);
+        def(16u, 8u, kHwBar, 4);
+        def(17u, 9u, kHwBar, 4);
+        def(18u, 10u, kHwBar, 4);
+        def(19u, 11u, kHwBar, 5);
 
-        def(14u, 0u, kHwBar, 6);
-        def(15u, 4u, kHwBar, 7);
-        def(16u, 5u, kHwBar, 7);
-        def(17u, 8u, kHwBar, 7);
-        def(18u, 9u, kHwBar, 7);
-        def(19u, 10u, kHwBar, 7);
-        def(20u, 11u, kHwBar, 8);
+        def(20u, 0u, kHwBar, 6);
+        def(21u, 4u, kHwBar, 7);
+        def(22u, 5u, kHwBar, 7);
+        def(23u, 8u, kHwBar, 7);
+        def(24u, 9u, kHwBar, 7);
+        def(25u, 10u, kHwBar, 7);
+        def(26u, 11u, kHwBar, 8);
 
-        def(21u, 12u, kHwBar, 9);
-        def(22u, 1u, kHwBar, 10);
-        def(23u, 4u, kHwBar, 11);
-        def(24u, 5u, kHwBar, 11);
-        def(25u, 8u, kHwBar, 11);
-        def(26u, 9u, kHwBar, 11);
-        def(27u, 10u, kHwBar, 11);
+        def(27u, 12u, kHwBar, 9);
+        def(28u, 1u, kHwBar, 10);
+        def(29u, 4u, kHwBar, 11);
+        def(30u, 5u, kHwBar, 11);
+        def(31u, 8u, kHwBar, 11);
+        def(32u, 9u, kHwBar, 11);
+        def(33u, 10u, kHwBar, 11);
 
-        def(28u, 13u, kHwBar, 12);
-        def(29u, 14u, kHwBarSig, 13);
-        def(30u, 0u, mcu::kMcuNodeWaitChain, -1);
-        def(31u, 0u, mcu::kMcuNodeMtpLoopBranch, 14, 32u);
-        def(32u, 15u, kHwBar, 15);
-        def(33u, 16u, kHwBarSig, 16);
-        def(34u, 0u, mcu::kMcuNodeWaitChain, -1);
-        h_plan[35u].flags = mcu::kMcuNodeEnd;
-        h_bind[35u].enabled = 1u;
+        def(34u, 13u, kHwBar, 12);
+        def(35u, 14u, kHwBarSig, 13);
+        def(36u, 0u, mcu::kMcuNodeWaitChain, -1);
+        def(37u, 0u, mcu::kMcuNodeMtpLoopBranch, 14, 38u);
+        def(38u, 15u, kHwBar, 15);
+        def(39u, 16u, kHwBarSig, 16);
+        def(40u, 0u, mcu::kMcuNodeWaitChain, -1);
+        h_plan[41u].flags = mcu::kMcuNodeEnd;
+        h_bind[41u].enabled = 1u;
 
         const mcu::AqlMemoryPolicy wp = mcu::kMcuAgentAqlPolicy;
         std::array<mcu::McuKernelVariantDesc, kVariants> h_vars{
@@ -983,6 +1019,41 @@ struct McuBatchMtpRuntime {
         return Status::make_ok();
     }
 
+    Status ensure_ngram_banks(uint32_t count) noexcept {
+        if (count > mcu::kBatchMtpMaxSlots) count = mcu::kBatchMtpMaxSlots;
+        for (uint32_t i = 0u; i < count; ++i) {
+            auto& bk = ngram_banks[i];
+            if (bk.dev_data == nullptr) {
+                if (hipMalloc(reinterpret_cast<void**>(&bk.dev_data), sizeof(ShadowNgramBankData)) != hipSuccess) {
+                    return Status::hip_error("hipMalloc(mcu batch mtp shadow ngram)", "alloc failed",
+                                             __FILE__, __LINE__);
+                }
+            }
+            if (bk.host_stage == nullptr) {
+                if (hipHostMalloc(reinterpret_cast<void**>(&bk.host_stage),
+                                  sizeof(ShadowNgramBankData), hipHostMallocDefault) != hipSuccess) {
+                    return Status::hip_error("hipHostMalloc(mcu batch mtp shadow ngram)", "alloc failed",
+                                             __FILE__, __LINE__);
+                }
+            }
+        }
+        if (count > allocated_ngram_banks) allocated_ngram_banks = count;
+        return Status::make_ok();
+    }
+
+    void reset_ngram_cache() noexcept {
+        for (auto& bk : ngram_banks) {
+            bk.resident = false;
+            bk.matcher_ptr = nullptr;
+            bk.synced_len = 0u;
+            bk.total_tokens = 0u;
+            bk.prefix_hash = 0u;
+            bk.copy_mode = 0u;
+            bk.copy_streak = 0u;
+            bk.fail_streak = 0u;
+        }
+    }
+
     Status shutdown() noexcept {
         Status first = Status::make_ok();
         auto note = [&](Status s) { if (!s.ok() && first.ok()) first = s; };
@@ -1024,6 +1095,25 @@ struct McuBatchMtpRuntime {
         free_dev(gdn_pp_delta);
         free_dev(gdn_pp_k);
         free_dev(gdn_pp_a);
+        for (auto& bk : ngram_banks) {
+            free_dev(bk.dev_data);
+            if (bk.host_stage != nullptr) {
+                if (hipHostFree(bk.host_stage) != hipSuccess) {
+                    note(Status::hip_error("hipHostFree(mcu batch mtp shadow ngram)", "free failed",
+                                           __FILE__, __LINE__));
+                }
+                bk.host_stage = nullptr;
+            }
+            bk.resident = false;
+            bk.matcher_ptr = nullptr;
+            bk.synced_len = 0u;
+            bk.total_tokens = 0u;
+            bk.prefix_hash = 0u;
+            bk.copy_mode = 0u;
+            bk.copy_streak = 0u;
+            bk.fail_streak = 0u;
+        }
+        allocated_ngram_banks = 0u;
         if (host_accept_out != nullptr) {
             if (hipHostFree(host_accept_out) != hipSuccess) note(Status::hip_error("hipHostFree", "accept", __FILE__, __LINE__));
             host_accept_out = nullptr;
@@ -1130,7 +1220,10 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     }
 
     const uint32_t active_slots = static_cast<uint32_t>(slots.size());
+    const int ngram_override = mcu::batch_mtp_env_ngram_override();
     uint32_t drafts = 0u;
+    uint32_t long_copy_ready_slots = 0u;
+    bool any_matcher = false;
     for (uint32_t s = 0u; s < active_slots; ++s) {
         const auto& sl = slots[s];
         if (sl.drafter == nullptr || sl.sequence == nullptr || sl.drafter->sequence == nullptr ||
@@ -1159,11 +1252,18 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         if (sk == 0u || sk > mcu::kBatchMtpMaxDrafts || sk > dr.num_drafts ||
             sk >= sl.remaining_tokens || dr.hidden_cache.ndim() == 0u ||
             dr.hidden_cache.dim(0) < sk + 1u || sl.pending_token < 0) return res;
-        if (sl.matcher != nullptr &&
-            ((active_slots == 1u && sl.matcher->peek_long_copy_ready(
-                std::max(4u, sl.matcher->config().min_match), 1u)) ||
-             (active_slots >= 2u && active_slots <= 4u && sl.matcher->peek_batch_copy_ready(sk)))) {
-            return res;
+        if (sl.matcher != nullptr) {
+            any_matcher = true;
+            if (active_slots == 1u && ngram_override != 1 &&
+                sl.matcher->peek_long_copy_ready(
+                    std::max(4u, sl.matcher->config().min_match), 1u)) {
+                return res;
+            }
+            if (active_slots >= 2u && active_slots <= 4u && ngram_override < 0 &&
+                sl.matcher->peek_long_copy_ready(
+                    std::max(8u, sl.matcher->config().min_match), 7u)) {
+                ++long_copy_ready_slots;
+            }
         }
         if (s == 0u) drafts = sk;
         else if (sk != drafts) return res;
@@ -1187,6 +1287,11 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
                 return res;
             }
         }
+    }
+
+    if (active_slots >= 2u && active_slots <= 4u && ngram_override < 0 &&
+        long_copy_ready_slots == active_slots) {
+        return res;
     }
 
     const uint32_t verify_stride = drafts + 1u;
@@ -1330,10 +1435,12 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         rt->parsed_target = parsed;
         if (hipMemcpyAsync(rt->dev_layers, rt->parsed_target.layers.data(),
                            krn::kQwen4_35bLayers * sizeof(krn::Qwen4_35bLayerDesc),
-                           hipMemcpyHostToDevice, stream) != hipSuccess ||
-            hipStreamSynchronize(stream) != hipSuccess) {
+                           hipMemcpyHostToDevice, stream) != hipSuccess) {
             return Status::hip_error("hipMemcpyAsync(mcu batch mtp layers)", "upload failed",
                                      __FILE__, __LINE__);
+        }
+        if (const Status wait_st = mcu::gpu_mcu_wait_stream_bounded(stream, 10000u); !wait_st.ok()) {
+            return wait_st;
         }
         rt->cached_program = target_prog;
         rt->cached_dispatch_count = target_prog->dispatches.size();
@@ -1414,18 +1521,29 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         }
     }
 
+    const bool shadow_ngram_active =
+        any_matcher && (ngram_override == 1 || (ngram_override < 0 && active_slots <= 4u));
     const std::size_t bm_bytes = static_cast<std::size_t>(verify_rows) * pt.mask_bytes;
     const std::size_t qsa_score_bytes =
         static_cast<std::size_t>(verify_rows) * pt.qsa_max_blocks * sizeof(float);
-    if (rt->session.fsm().launched() &&
-        (bm_bytes > rt->dev_block_mask_bytes || qsa_score_bytes > rt->dev_qsa_scores_bytes)) {
+    const bool need_qsa_grow =
+        bm_bytes > rt->dev_block_mask_bytes || qsa_score_bytes > rt->dev_qsa_scores_bytes;
+    const bool need_ngram_grow =
+        shadow_ngram_active && active_slots > rt->allocated_ngram_banks;
+    if (rt->session.fsm().launched() && (need_qsa_grow || need_ngram_grow)) {
         if (const Status st = pause_qwen4_35b_mcu_batch_mtp(context); !st.ok()) return st;
     }
     if (Status st = rt->ensure_qsa_buffers(bm_bytes, qsa_score_bytes); !st.ok()) return st;
+    if (shadow_ngram_active) {
+        if (Status st = rt->ensure_ngram_banks(active_slots); !st.ok()) return st;
+    }
 
     const auto started = std::chrono::steady_clock::now();
 
     McuBatchMtpPayload p{};
+    std::array<uint32_t, mcu::kBatchMtpMaxSlots> slot_bank_idx{};
+    std::array<uint64_t, mcu::kBatchMtpMaxSlots> slot_hist_end{};
+    slot_bank_idx.fill(mcu::kBatchMtpMaxSlots);
     for (size_t i = 0u; i < draft_exec.host_weight_slots.size() && i < 32u; ++i) {
         p.draft_weights[i] = draft_exec.host_weight_slots[i];
     }
@@ -1583,7 +1701,8 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         static_cast<const uint8_t*>(rt->hs_scratch) + verify_so.unique_count);
 
     auto fill_draft_step = [&](mcu::McuBatchMtpDraftStepArgs& sa, uint32_t step_idx,
-                               int32_t* next_toks, uint32_t* next_pos) {
+                               int32_t* next_toks, uint32_t* next_pos,
+                               uint32_t* skip_flag) {
         sa.refine_max_val = rt->refine_max_val;
         sa.refine_max_id = rt->refine_max_id;
         sa.unique_count = draft_uc_ptr;
@@ -1592,15 +1711,21 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         sa.next_draft_tokens = next_toks;
         sa.next_draft_positions = next_pos;
         sa.cur_target_pos = rt->dev_payload->cur_target_pos;
+        sa.shadow_ngram = shadow_ngram_active ? rt->dev_payload->shadow_ngram : nullptr;
+        sa.branch_skip_flag = skip_flag;
         sa.active_slots = active_slots;
         sa.drafts = drafts;
         sa.step_idx = step_idx;
         sa.max_unique = draft_max_unique;
         sa.verify_stride = verify_stride;
     };
-    fill_draft_step(p.draft0_step_args, 0u, rt->dev_payload->draft1_tokens, rt->dev_payload->draft1_positions);
-    fill_draft_step(p.draft1_step_args, 1u, rt->dev_payload->draft2_tokens, rt->dev_payload->draft2_positions);
-    fill_draft_step(p.draft2_step_args, 2u, nullptr, nullptr);
+    fill_draft_step(p.ngram_prep_args, mcu::kBatchMtpDraftStepPrepIdx, nullptr, nullptr,
+                    &rt->dev_payload->branch_skip_draft_flag);
+    fill_draft_step(p.draft0_step_args, 0u, rt->dev_payload->draft1_tokens,
+                    rt->dev_payload->draft1_positions, &rt->dev_payload->branch_d0_skip_flag);
+    fill_draft_step(p.draft1_step_args, 1u, rt->dev_payload->draft2_tokens,
+                    rt->dev_payload->draft2_positions, nullptr);
+    fill_draft_step(p.draft2_step_args, 2u, nullptr, nullptr, nullptr);
 
     if (has_ple) {
         const auto& pd0 = ple_descs[0];
@@ -1833,6 +1958,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     p.accept_args.rollback_args = &rt->dev_payload->rollback_args;
     p.accept_args.gdn_flush_args = has_gdn ? &rt->dev_payload->gdn_flush_args : nullptr;
     p.accept_args.copy_hidden_args = &rt->dev_payload->copy_hidden_args;
+    p.accept_args.shadow_ngram = shadow_ngram_active ? rt->dev_payload->shadow_ngram : nullptr;
     p.accept_args.output = rt->dev_accept_out;
     p.accept_args.loop_continue_flag = &rt->dev_payload->loop_continue_flag;
     p.accept_args.verify_wide_hidden = rt->dev_verify_wide_out;
@@ -1879,80 +2005,100 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     }
 
     const uint32_t active_grid = rt->session.active_grid();
-    auto set_draft_stage = [&](uint32_t base_pc, bool en) {
-        h_bind[base_pc + 0u].enabled = en ? 1u : 0u;
-        h_bind[base_pc + 0u].variant_id = 0u;
-        h_bind[base_pc + 0u].workgroup_count_x = active_grid;
+    auto set_draft_head_and_step = [&](uint32_t head_pc, bool en) {
+        h_bind[head_pc + 0u].enabled = en ? 1u : 0u;
+        h_bind[head_pc + 0u].variant_id = 4u;
+        h_bind[head_pc + 0u].workgroup_count_x = active_slots;
+        h_bind[head_pc + 0u].workgroup_count_y = groups;
 
-        h_bind[base_pc + 1u].enabled = en ? 1u : 0u;
-        h_bind[base_pc + 1u].variant_id = 4u;
-        h_bind[base_pc + 1u].workgroup_count_x = active_slots;
-        h_bind[base_pc + 1u].workgroup_count_y = groups;
+        h_bind[head_pc + 1u].enabled = en ? 1u : 0u;
+        h_bind[head_pc + 1u].variant_id = draft_fwd_var;
+        h_bind[head_pc + 1u].workgroup_count_x = nb;
 
-        h_bind[base_pc + 2u].enabled = en ? 1u : 0u;
-        h_bind[base_pc + 2u].variant_id = draft_fwd_var;
-        h_bind[base_pc + 2u].workgroup_count_x = nb;
+        h_bind[head_pc + 2u].enabled = en ? 1u : 0u;
+        h_bind[head_pc + 2u].variant_id = 8u;
+        h_bind[head_pc + 2u].workgroup_count_x = active_slots;
 
-        h_bind[base_pc + 3u].enabled = en ? 1u : 0u;
-        h_bind[base_pc + 3u].variant_id = 8u;
-        h_bind[base_pc + 3u].workgroup_count_x = active_slots;
+        h_bind[head_pc + 3u].enabled = (en && active_slots > 1u) ? 1u : 0u;
+        h_bind[head_pc + 3u].variant_id = 9u;
+        h_bind[head_pc + 3u].workgroup_count_x = 1u;
 
-        h_bind[base_pc + 4u].enabled = (en && active_slots > 1u) ? 1u : 0u;
-        h_bind[base_pc + 4u].variant_id = 9u;
-        h_bind[base_pc + 4u].workgroup_count_x = 1u;
+        h_bind[head_pc + 4u].enabled = en ? 1u : 0u;
+        h_bind[head_pc + 4u].variant_id = 10u;
+        h_bind[head_pc + 4u].workgroup_count_x = draft_max_unique;
 
-        h_bind[base_pc + 5u].enabled = en ? 1u : 0u;
-        h_bind[base_pc + 5u].variant_id = 10u;
-        h_bind[base_pc + 5u].workgroup_count_x = draft_max_unique;
-
-        h_bind[base_pc + 6u].enabled = en ? 1u : 0u;
-        h_bind[base_pc + 6u].variant_id = 11u;
-        h_bind[base_pc + 6u].workgroup_count_x = 1u;
+        h_bind[head_pc + 5u].enabled = en ? 1u : 0u;
+        h_bind[head_pc + 5u].variant_id = 11u;
+        h_bind[head_pc + 5u].workgroup_count_x = 1u;
     };
 
-    set_draft_stage(0u, true);
-    set_draft_stage(7u, drafts >= 2u);
-    set_draft_stage(14u, drafts >= 3u);
+    h_bind[0u].enabled = 1u;
+    h_bind[0u].variant_id = 0u;
+    h_bind[0u].workgroup_count_x = active_grid;
 
-    h_bind[21u].enabled = has_ple ? 1u : 0u;
-    h_bind[21u].variant_id = 12u;
-    h_bind[21u].workgroup_count_x = ple_gx;
+    h_bind[1u].enabled = shadow_ngram_active ? 1u : 0u;
+    h_bind[1u].variant_id = 11u;
+    h_bind[1u].workgroup_count_x = 1u;
+    h_bind[2u].enabled = shadow_ngram_active ? 1u : 0u;
+    h_bind[3u].enabled = 1u;
 
-    h_bind[22u].variant_id = verify_var;
-    h_bind[22u].workgroup_count_x = active_grid;
+    set_draft_head_and_step(4u, true);
+    h_bind[9u].enabled = shadow_ngram_active ? 0u : 1u;
+    h_bind[10u].enabled = shadow_ngram_active ? 1u : 0u;
+    h_bind[10u].variant_id = 11u;
+    h_bind[10u].workgroup_count_x = 1u;
+    h_bind[11u].enabled = shadow_ngram_active ? 1u : 0u;
+    h_bind[12u].enabled = 1u;
 
-    h_bind[23u].variant_id = 4u;
-    h_bind[23u].workgroup_count_x = verify_rows;
-    h_bind[23u].workgroup_count_y = groups;
+    h_bind[13u].enabled = (drafts >= 2u) ? 1u : 0u;
+    h_bind[13u].variant_id = 0u;
+    h_bind[13u].workgroup_count_x = active_grid;
+    set_draft_head_and_step(14u, drafts >= 2u);
 
-    h_bind[24u].variant_id = verify_fwd_var;
-    h_bind[24u].workgroup_count_x = nb;
+    h_bind[20u].enabled = (drafts >= 3u) ? 1u : 0u;
+    h_bind[20u].variant_id = 0u;
+    h_bind[20u].workgroup_count_x = active_grid;
+    set_draft_head_and_step(21u, drafts >= 3u);
 
-    h_bind[25u].variant_id = 8u;
-    h_bind[25u].workgroup_count_x = verify_rows;
+    h_bind[27u].enabled = has_ple ? 1u : 0u;
+    h_bind[27u].variant_id = 12u;
+    h_bind[27u].workgroup_count_x = ple_gx;
 
-    h_bind[26u].enabled = verify_rows > 1u ? 1u : 0u;
-    h_bind[26u].variant_id = 9u;
-    h_bind[26u].workgroup_count_x = 1u;
+    h_bind[28u].variant_id = verify_var;
+    h_bind[28u].workgroup_count_x = active_grid;
 
-    h_bind[27u].variant_id = 10u;
-    h_bind[27u].workgroup_count_x = verify_max_unique;
+    h_bind[29u].variant_id = 4u;
+    h_bind[29u].workgroup_count_x = verify_rows;
+    h_bind[29u].workgroup_count_y = groups;
 
-    h_bind[28u].variant_id = 13u;
-    h_bind[28u].workgroup_count_x = 1u;
+    h_bind[30u].variant_id = verify_fwd_var;
+    h_bind[30u].workgroup_count_x = nb;
 
-    h_bind[29u].variant_id = 14u;
-    h_bind[29u].workgroup_count_x = rollback_gx;
-    h_bind[29u].workgroup_count_y = active_slots;
+    h_bind[31u].variant_id = 8u;
+    h_bind[31u].workgroup_count_x = verify_rows;
 
-    h_bind[32u].enabled = has_gdn ? 1u : 0u;
-    h_bind[32u].variant_id = 15u;
-    h_bind[32u].workgroup_count_x = 128u;
-    h_bind[32u].workgroup_count_y = active_slots;
-    h_bind[32u].workgroup_count_z = has_gdn ? va.gdn_state.num_gdn_states : 1u;
+    h_bind[32u].enabled = verify_rows > 1u ? 1u : 0u;
+    h_bind[32u].variant_id = 9u;
+    h_bind[32u].workgroup_count_x = 1u;
 
-    h_bind[33u].variant_id = 16u;
-    h_bind[33u].workgroup_count_x = active_slots;
+    h_bind[33u].variant_id = 10u;
+    h_bind[33u].workgroup_count_x = verify_max_unique;
+
+    h_bind[34u].variant_id = 13u;
+    h_bind[34u].workgroup_count_x = 1u;
+
+    h_bind[35u].variant_id = 14u;
+    h_bind[35u].workgroup_count_x = rollback_gx;
+    h_bind[35u].workgroup_count_y = active_slots;
+
+    h_bind[38u].enabled = has_gdn ? 1u : 0u;
+    h_bind[38u].variant_id = 15u;
+    h_bind[38u].workgroup_count_x = 128u;
+    h_bind[38u].workgroup_count_y = active_slots;
+    h_bind[38u].workgroup_count_z = has_gdn ? va.gdn_state.num_gdn_states : 1u;
+
+    h_bind[39u].variant_id = 16u;
+    h_bind[39u].workgroup_count_x = active_slots;
 
     uint32_t reserved = 0u;
     auto trim_all = [&]() {
@@ -1981,16 +2127,137 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         if (!st.ok()) return fail(st);
     }
 
-    *rt->host_accept_out = mcu::McuBatchMtpAcceptOutput{};
-    if (hipMemcpyAsync(rt->dev_payload, &p, sizeof(p), hipMemcpyHostToDevice, stream) != hipSuccess ||
-        hipMemcpyAsync(rt->session.bindings(), h_bind.data(), sizeof(h_bind), hipMemcpyHostToDevice, stream) != hipSuccess ||
-        hipStreamSynchronize(stream) != hipSuccess) {
-        (void)hipStreamSynchronize(stream);
-        return fail(Status::hip_error("hipMemcpyAsync/Sync(mcu batch mtp)", "upload failed",
-                                      __FILE__, __LINE__));
+    if (shadow_ngram_active) {
+        static const uint32_t ngram_min_rep = [] {
+            const char* env = std::getenv("SHELF_MCU_MTP_NGRAM_REP");
+            if (env == nullptr || env[0] == '\0') return 6u;
+            const unsigned long v = std::strtoul(env, nullptr, 10);
+            return v >= 3ul ? static_cast<uint32_t>(v) : 3u;
+        }();
+        static const uint32_t ngram_min_ext = [] {
+            const char* env = std::getenv("SHELF_MCU_MTP_NGRAM_EXT");
+            if (env == nullptr || env[0] == '\0') return 5u;
+            const unsigned long v = std::strtoul(env, nullptr, 10);
+            return v >= 3ul ? static_cast<uint32_t>(v) : 3u;
+        }();
+        static const uint32_t ngram_min_full = [] {
+            const char* env = std::getenv("SHELF_MCU_MTP_NGRAM_FULL");
+            if (env == nullptr || env[0] == '\0') return 8u;
+            const unsigned long v = std::strtoul(env, nullptr, 10);
+            return v >= 4ul ? static_cast<uint32_t>(v) : 4u;
+        }();
+
+        const uint32_t bank_pool = rt->allocated_ngram_banks;
+        std::array<bool, mcu::kBatchMtpMaxSlots> bank_claimed{};
+        for (uint32_t s = 0u; s < active_slots; ++s) {
+            const auto& sl = slots[s];
+            if (sl.matcher == nullptr) continue;
+            for (uint32_t b = 0u; b < bank_pool; ++b) {
+                const auto& bk = rt->ngram_banks[b];
+                if (!bank_claimed[b] && bk.resident && bk.matcher_ptr == sl.matcher &&
+                    bk.seq_slot == sl.sequence->slot) {
+                    slot_bank_idx[s] = b;
+                    bank_claimed[b] = true;
+                    break;
+                }
+            }
+        }
+        for (uint32_t s = 0u; s < active_slots; ++s) {
+            if (slots[s].matcher == nullptr || slot_bank_idx[s] < mcu::kBatchMtpMaxSlots) continue;
+            uint32_t chosen = mcu::kBatchMtpMaxSlots;
+            for (uint32_t b = 0u; b < bank_pool; ++b) {
+                if (!bank_claimed[b] && !rt->ngram_banks[b].resident) {
+                    chosen = b;
+                    break;
+                }
+            }
+            if (chosen == mcu::kBatchMtpMaxSlots) {
+                for (uint32_t b = 0u; b < bank_pool; ++b) {
+                    if (!bank_claimed[b]) {
+                        chosen = b;
+                        break;
+                    }
+                }
+            }
+            if (chosen < mcu::kBatchMtpMaxSlots) {
+                slot_bank_idx[s] = chosen;
+                bank_claimed[chosen] = true;
+            }
+        }
+
+        constexpr uint32_t kCap = mcu::kMcuShadowNgramRingCap;
+        for (uint32_t s = 0u; s < active_slots; ++s) {
+            const auto& sl = slots[s];
+            const uint32_t b = slot_bank_idx[s];
+            if (sl.matcher == nullptr || b >= mcu::kBatchMtpMaxSlots) continue;
+            auto& bk = rt->ngram_banks[b];
+            const uint64_t m_tot = sl.matcher->total_tokens();
+            const uint64_t hist_end =
+                (m_tot == static_cast<uint64_t>(slot_start_pos[s]) + 1u) ? (m_tot - 1u) : m_tot;
+            slot_hist_end[s] = hist_end;
+            auto hist_at = [&](uint64_t idx) -> int32_t {
+                return sl.matcher->token_at(idx);
+            };
+            const bool can_reuse =
+                bk.resident &&
+                bk.matcher_ptr == sl.matcher &&
+                bk.seq_slot == sl.sequence->slot &&
+                hist_end >= bk.synced_len &&
+                (hist_end - bk.synced_len) <= 4u &&
+                mcu::shadow_ngram_fingerprint(bk.synced_len, hist_at) == bk.prefix_hash;
+
+            auto& ng = p.shadow_ngram[s];
+            ng.ring = bk.dev_data->ring;
+            ng.buckets3 = bk.dev_data->buckets3;
+            ng.buckets4 = bk.dev_data->buckets4;
+            ng.enabled = 1u;
+            ng.min_match_replace = std::max(ngram_min_rep, sl.matcher->config().min_match);
+            ng.min_match_extend = std::max(ngram_min_ext, sl.matcher->config().min_match);
+            ng.min_match_full_skip = std::max(ngram_min_full, sl.matcher->config().min_match);
+            if (can_reuse) {
+                const uint32_t delta = static_cast<uint32_t>(hist_end - bk.synced_len);
+                ng.total_tokens = bk.total_tokens;
+                ng.pending_count = delta;
+                for (uint32_t i = 0u; i < delta; ++i) {
+                    ng.pending_tokens[i] = hist_at(bk.synced_len + i);
+                }
+                ng.copy_mode = bk.copy_mode;
+                ng.copy_streak = bk.copy_streak;
+                ng.fail_streak = bk.fail_streak;
+            } else {
+                bk.resident = false;
+                auto* stg = bk.host_stage;
+                std::memset(stg, 0, sizeof(McuBatchMtpRuntime::ShadowNgramBankData));
+                uint32_t total = 0u;
+                const uint64_t oldest_matcher =
+                    m_tot > rt_ns::OnlineNgramMatcher::kWindowCapacity
+                        ? (m_tot - rt_ns::OnlineNgramMatcher::kWindowCapacity)
+                        : 0u;
+                uint64_t start = hist_end > kCap ? (hist_end - kCap) : 0u;
+                if (start < oldest_matcher) start = oldest_matcher;
+                for (uint64_t idx = start; idx < hist_end; ++idx) {
+                    mcu::shadow_ngram_ingest_token(
+                        stg->ring,
+                        stg->buckets3,
+                        stg->buckets4,
+                        total, hist_at(idx));
+                }
+                if (hipMemcpyAsync(bk.dev_data, stg, sizeof(McuBatchMtpRuntime::ShadowNgramBankData),
+                                   hipMemcpyHostToDevice, stream) != hipSuccess) {
+                    return fail(Status::hip_error("hipMemcpyAsync(mcu batch mtp shadow ngram)",
+                                                  "upload failed", __FILE__, __LINE__));
+                }
+                ng.total_tokens = total;
+                ng.pending_count = 0u;
+                ng.copy_mode = 0u;
+                ng.copy_streak = 0u;
+                ng.fail_streak = 0u;
+            }
+        }
     }
 
     auto invalidate = [&]() {
+        rt->reset_ngram_cache();
         for (const auto& sl : slots) {
             sl.sequence->mark_poisoned();
             sl.drafter->sequence->mark_poisoned();
@@ -2010,6 +2277,16 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         }
         return invalid_result(stopped.ok() ? error : stopped);
     };
+
+    *rt->host_accept_out = mcu::McuBatchMtpAcceptOutput{};
+    if (hipMemcpyAsync(rt->dev_payload, &p, sizeof(p), hipMemcpyHostToDevice, stream) != hipSuccess ||
+        hipMemcpyAsync(rt->session.bindings(), h_bind.data(), sizeof(h_bind), hipMemcpyHostToDevice, stream) != hipSuccess) {
+        return fault(Status::hip_error("hipMemcpyAsync(mcu batch mtp)", "upload failed",
+                                       __FILE__, __LINE__));
+    }
+    if (const Status wait_st = mcu::gpu_mcu_wait_stream_bounded(stream, 10000u); !wait_st.ok()) {
+        return fault(wait_st);
+    }
     if (const Status st = rt->start_controller(stream); !st.ok()) return fault(st);
     const uint32_t epoch = rt->session.next_epoch();
     uint32_t* sig = rt->session.signals_host();
@@ -2127,6 +2404,9 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         }
 
         dr.timing.mcu_auto_rounds += aout.rounds_executed;
+        dr.timing.mcu_ngram_replace_hits += aout.slot_ngram_replace_hits[s];
+        dr.timing.mcu_ngram_extend_hits += aout.slot_ngram_extend_hits[s];
+        dr.timing.mcu_ngram_full_skip_hits += aout.slot_ngram_full_skip_hits[s];
         dr.timing.rounds += aout.rounds_executed;
         dr.timing.full_accepts += aout.slot_full_accepts[s];
         dr.timing.partial_accepts += aout.slot_partial_accepts[s];
@@ -2135,6 +2415,31 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         dr.timing.generated_tokens += ecount;
         dr.timing.verify_rows += aout.slot_verify_rows[s];
         dr.timing.verify_ms += elapsed_ms / static_cast<double>(active_slots);
+
+        if (shadow_ngram_active && p.shadow_ngram[s].enabled != 0u &&
+            slot_bank_idx[s] < mcu::kBatchMtpMaxSlots) {
+            auto& bk = rt->ngram_banks[slot_bank_idx[s]];
+            if (aout.slot_finished[s] == 0u && sl.matcher != nullptr) {
+                const uint64_t hist_end = slot_hist_end[s];
+                const uint64_t new_synced = hist_end + ecount;
+                auto post_at = [&](uint64_t idx) -> int32_t {
+                    if (idx < hist_end) return sl.matcher->token_at(idx);
+                    if (idx == hist_end) return sl.pending_token;
+                    return aout.slot_emitted[s][idx - hist_end - 1u];
+                };
+                bk.resident = true;
+                bk.matcher_ptr = sl.matcher;
+                bk.seq_slot = sl.sequence->slot;
+                bk.synced_len = new_synced;
+                bk.total_tokens = aout.slot_ngram_total_tokens[s];
+                bk.prefix_hash = mcu::shadow_ngram_fingerprint(new_synced, post_at);
+                bk.copy_mode = aout.slot_ngram_copy_mode[s];
+                bk.copy_streak = aout.slot_ngram_copy_streak[s];
+                bk.fail_streak = aout.slot_ngram_fail_streak[s];
+            } else {
+                bk.resident = false;
+            }
+        }
     }
 
     return res;

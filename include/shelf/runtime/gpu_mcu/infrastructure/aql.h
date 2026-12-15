@@ -539,6 +539,51 @@ struct GpuAqlKernelMetadata {
     uint32_t kernarg_segment_size = 0;
 };
 
+constexpr std::size_t kAqlChainedKernargMinBytes = 416u;
+
+inline std::size_t aql_required_kernarg_bytes(
+    const GpuAqlKernelMetadata& meta,
+    bool chained_kernel = false) noexcept {
+    const std::size_t seg = static_cast<std::size_t>(meta.kernarg_segment_size);
+    return (chained_kernel && seg < kAqlChainedKernargMinBytes)
+        ? kAqlChainedKernargMinBytes
+        : seg;
+}
+
+Status validate_aql_kernarg_buffer(
+    const GpuAqlKernelMetadata& meta,
+    const void* kernarg_ptr,
+    std::size_t kernarg_buffer_bytes,
+    std::size_t explicit_args_bytes,
+    AqlHiddenArgsPolicy hidden_policy = AqlHiddenArgsPolicy::IfFits,
+    bool chained_kernel = false) noexcept;
+
+Result<GpuAqlPacketTemplate> prepare_and_build_aql_packet(
+    const GpuAqlKernelMetadata& meta,
+    const GpuAqlDispatchDesc& desc,
+    const AqlMemoryPolicy& policy,
+    std::size_t kernarg_buffer_bytes,
+    std::size_t explicit_args_bytes,
+    AqlHiddenArgsPolicy hidden_policy = AqlHiddenArgsPolicy::IfFits,
+    bool chained_kernel = false);
+
+struct GpuMcuStreamWaitOps {
+    hipError_t (*create_event)(void* user_data, hipEvent_t* out_event) noexcept = nullptr;
+    hipError_t (*record_event)(void* user_data, hipEvent_t event, hipStream_t stream) noexcept = nullptr;
+    hipError_t (*query_event)(void* user_data, hipEvent_t event) noexcept = nullptr;
+    hipError_t (*destroy_event)(void* user_data, hipEvent_t event) noexcept = nullptr;
+    void* user_data = nullptr;
+};
+
+Status gpu_mcu_wait_stream_bounded_with_ops(
+    hipStream_t stream,
+    uint32_t timeout_ms,
+    const GpuMcuStreamWaitOps& ops) noexcept;
+
+Status gpu_mcu_wait_stream_bounded(
+    hipStream_t stream,
+    uint32_t timeout_ms) noexcept;
+
 struct GpuMcuKernargRegion {
     unsigned char* base = nullptr;
     std::size_t requested_slot_bytes = 0;
@@ -595,6 +640,14 @@ public:
     Result<std::size_t> kernarg_granule() const;
 
     Status submit_host(const GpuAqlPacketTemplate* packets, uint32_t count);
+    Status submit_host_checked(
+        const GpuAqlKernelMetadata& meta,
+        const GpuAqlDispatchDesc& desc,
+        const AqlMemoryPolicy& policy,
+        std::size_t kernarg_buffer_bytes,
+        std::size_t explicit_args_bytes,
+        AqlHiddenArgsPolicy hidden_policy = AqlHiddenArgsPolicy::IfFits,
+        bool chained_kernel = false);
     Status drain_after_producer_stop(uint32_t timeout_ms) noexcept;
     uint64_t host_queued_index() const noexcept;
     uint64_t host_consumed_index() const noexcept;
@@ -638,6 +691,7 @@ public:
         const char* symbol_name);
 
     const GpuAqlKernelMetadata& metadata() const noexcept;
+    uint32_t kernarg_segment_size() const noexcept { return metadata().kernarg_segment_size; }
 
     Status shutdown() noexcept;
 

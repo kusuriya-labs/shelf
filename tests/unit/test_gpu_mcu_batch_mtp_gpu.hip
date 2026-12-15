@@ -1,6 +1,7 @@
 #include <shelf/models/qwen4/model/mcu_batch_mtp.h>
 #include <shelf/runtime/gpu_mcu/execution/batch_mtp_abi.h>
 #include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
+#include <shelf/runtime/gpu_mcu/execution/shadow_ngram.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
@@ -836,12 +837,14 @@ void test_batch_mtp_draft_fp8_exl3_multilane_parity(int dev) {
         desc.private_segment_size = meta.private_segment_size;
         desc.group_segment_size = meta.static_group_segment_size;
         desc.kernarg_address = ka.base;
-        check(mcu::build_aql_hidden_args(
-                  ka.base, sizeof(d_args), meta.kernarg_segment_size,
-                  mcu::AqlHiddenArgsPolicy::Required, desc),
-              "draft parity: build hidden args");
-        const mcu::GpuAqlPacketTemplate pkt = mcu::build_aql_packet_template(desc, mcu::kDefaultAqlPolicy);
-        check(queue.submit_host(&pkt, 1u).ok(), "draft parity: submit_host");
+        check(!mcu::prepare_and_build_aql_packet(
+                  meta, desc, mcu::kDefaultAqlPolicy, 264u, sizeof(d_args),
+                  mcu::AqlHiddenArgsPolicy::Required, true).ok(),
+              "draft parity: CPU guard rejects 264B < 416B chained kernarg");
+        check(queue.submit_host_checked(
+                  meta, desc, mcu::kDefaultAqlPolicy, ka.slot_stride, sizeof(d_args),
+                  mcu::AqlHiddenArgsPolicy::Required, true).ok(),
+              "draft parity: submit_host_checked");
         check(queue.drain_after_producer_stop(10000u).ok(), "draft parity: drain");
         uint32_t err = 99u;
         check(hipMemcpy(&err, d_err, sizeof(err), hipMemcpyDeviceToHost) == hipSuccess, "draft parity: read err");
@@ -1033,6 +1036,268 @@ void test_batch_mtp_draft_fp8_exl3_multilane_parity(int dev) {
     cleanup();
 }
 
+void test_batch_mtp_shadow_ngram_and_burst8_via_fsm(int dev) {
+    const mcu::GpuMcuWorkerImage img = q4::gpu_mcu_qwen4_batch_mtp_image();
+    auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuQwen4FsmDynamicLdsBytes);
+    const bool shared_wgp = fsm_res.ok() && mcu::gpu_mcu_coop_image_fits(
+        dev, img,
+        {mcu::kGpuMcuBatchMtpDraftFp8Symbol,
+         mcu::kGpuMcuBatchMtpVerifyRotG4Symbol,
+         mcu::kGpuMcuBatchMtpVerifyBf16Symbol,
+         mcu::kGpuMcuBatchMtpVerifyFp8Symbol},
+        mcu::kBatchMtpGridSharedWgp, &fsm_res.value());
+
+    auto part_r = mcu::GpuMcuCuPartition::create(dev, 1u, shared_wgp);
+    check(part_r.ok(), "shadow ngram gpu: cu partition create");
+    if (!part_r.ok()) return;
+    auto part = part_r.release();
+
+    auto q_r = mcu::GpuMcuAqlQueue::create_with_mask(
+        dev, mcu::AqlQueueOwner::GpuMcu, mcu::kAqlDefaultQueueSize,
+        part.hsa_worker_cu_mask_view());
+    check(q_r.ok(), "shadow ngram gpu: aql queue create");
+    if (!q_r.ok()) {
+        (void)part.shutdown();
+        return;
+    }
+    auto queue = q_r.release();
+
+    auto co_step_r = mcu::GpuMcuAqlCodeObject::load_memory(
+        queue, img.data, img.bytes, mcu::kGpuMcuBatchMtpDraftStepSymbol);
+    auto co_accept_r = mcu::GpuMcuAqlCodeObject::load_memory(
+        queue, img.data, img.bytes, mcu::kGpuMcuBatchMtpAcceptStepSymbol);
+    check(co_step_r.ok() && co_accept_r.ok(), "shadow ngram gpu: load step & accept");
+    if (!co_step_r.ok() || !co_accept_r.ok()) {
+        (void)queue.shutdown();
+        (void)part.shutdown();
+        return;
+    }
+    auto co_step = co_step_r.release();
+    auto co_accept = co_accept_r.release();
+
+    constexpr uint32_t kSlots = 2u;
+    constexpr uint32_t kDrafts = 2u;
+    constexpr uint32_t kStride = 3u;
+    constexpr std::size_t kRingElems = mcu::kMcuShadowNgramRingCap;
+    constexpr std::size_t kBktElems = mcu::kMcuShadowNgramBuckets * mcu::kMcuShadowNgramWays;
+
+    std::vector<void*> allocs;
+    auto dalloc = [&](std::size_t bytes) -> void* {
+        void* p = nullptr;
+        if (hipMalloc(&p, bytes) != hipSuccess) return nullptr;
+        allocs.push_back(p);
+        return p;
+    };
+
+    std::array<int32_t*, kSlots> d_ring{};
+    std::array<uint32_t*, kSlots> d_b3{};
+    std::array<uint32_t*, kSlots> d_b4{};
+    std::array<mcu::McuShadowNgramState, mcu::kBatchMtpMaxSlots> h_ng{};
+    for (uint32_t s = 0u; s < kSlots; ++s) {
+        d_ring[s] = static_cast<int32_t*>(dalloc(kRingElems * sizeof(int32_t)));
+        d_b3[s] = static_cast<uint32_t*>(dalloc(kBktElems * sizeof(uint32_t)));
+        d_b4[s] = static_cast<uint32_t*>(dalloc(kBktElems * sizeof(uint32_t)));
+        std::vector<int32_t> hr(kRingElems, 0);
+        std::vector<uint32_t> hb3(kBktElems, 0u);
+        std::vector<uint32_t> hb4(kBktElems, 0u);
+        uint32_t total = 0u;
+        const int32_t base = static_cast<int32_t>(100 + s * 100);
+        for (int rep = 0; rep < 2; ++rep) {
+            for (int k = 0; k < 12; ++k) {
+                mcu::shadow_ngram_ingest_token(hr.data(), hb3.data(), hb4.data(), total, base + k);
+            }
+        }
+        for (int k = 0; k < 8; ++k) {
+            mcu::shadow_ngram_ingest_token(hr.data(), hb3.data(), hb4.data(), total, base + k);
+        }
+        check(hipMemcpy(d_ring[s], hr.data(), kRingElems * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(d_b3[s], hb3.data(), kBktElems * sizeof(uint32_t), hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(d_b4[s], hb4.data(), kBktElems * sizeof(uint32_t), hipMemcpyHostToDevice) == hipSuccess,
+              "shadow ngram gpu: upload slot tables");
+        h_ng[s].ring = d_ring[s];
+        h_ng[s].buckets3 = d_b3[s];
+        h_ng[s].buckets4 = d_b4[s];
+        h_ng[s].total_tokens = total;
+        h_ng[s].enabled = 1u;
+        h_ng[s].min_match_replace = 6u;
+        h_ng[s].min_match_extend = 5u;
+        h_ng[s].min_match_full_skip = 8u;
+        h_ng[s].copy_mode = 0u;
+    }
+
+    auto* d_ng = static_cast<mcu::McuShadowNgramState*>(dalloc(sizeof(h_ng)));
+    auto* d_prep = static_cast<mcu::McuBatchMtpDraftStepArgs*>(dalloc(sizeof(mcu::McuBatchMtpDraftStepArgs)));
+    auto* d_step0 = static_cast<mcu::McuBatchMtpDraftStepArgs*>(dalloc(sizeof(mcu::McuBatchMtpDraftStepArgs)));
+    auto* d_accept = static_cast<mcu::McuBatchMtpAcceptArgs*>(dalloc(sizeof(mcu::McuBatchMtpAcceptArgs)));
+    auto* d_vtok = static_cast<int32_t*>(dalloc(kSlots * kStride * sizeof(int32_t)));
+    auto* d_vpos = static_cast<uint32_t*>(dalloc(kSlots * kStride * sizeof(uint32_t)));
+    auto* d_d0tok = static_cast<int32_t*>(dalloc(16u * sizeof(int32_t)));
+    auto* d_d0pos = static_cast<uint32_t*>(dalloc(16u * sizeof(uint32_t)));
+    auto* d_d0sl = static_cast<uint8_t*>(dalloc(16u));
+    auto* d_d0ho = static_cast<uint8_t*>(dalloc(16u));
+    auto* d_d0 = static_cast<mcu::McuBatchMtpDraftArgs*>(dalloc(sizeof(mcu::McuBatchMtpDraftArgs)));
+    auto* d_curpos = static_cast<uint32_t*>(dalloc(kSlots * sizeof(uint32_t)));
+    auto* d_rmv = static_cast<float*>(dalloc(kSlots * kStride * 2u * sizeof(float)));
+    auto* d_rmi = static_cast<int32_t*>(dalloc(kSlots * kStride * 2u * sizeof(int32_t)));
+    auto* d_uc = static_cast<uint32_t*>(dalloc(sizeof(uint32_t)));
+    auto* d_err = static_cast<uint32_t*>(dalloc(sizeof(uint32_t)));
+    auto* d_skip_prep = static_cast<uint32_t*>(dalloc(sizeof(uint32_t)));
+    auto* d_skip_d0 = static_cast<uint32_t*>(dalloc(sizeof(uint32_t)));
+    auto* d_cont = static_cast<uint32_t*>(dalloc(sizeof(uint32_t)));
+
+    mcu::McuBatchMtpAcceptOutput* h_aout = nullptr;
+    mcu::McuBatchMtpAcceptOutput* d_aout = nullptr;
+    check(hipHostMalloc(&h_aout, sizeof(mcu::McuBatchMtpAcceptOutput),
+                        hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess &&
+          hipHostGetDevicePointer(reinterpret_cast<void**>(&d_aout), h_aout, 0u) == hipSuccess,
+          "shadow ngram gpu: alloc accept_out");
+
+    std::array<int32_t, kSlots * kStride> h_vtok{108, 0, 0, 208, 0, 0};
+    std::array<uint32_t, kSlots> h_curpos{32u, 32u};
+    std::array<float, kSlots * kStride * 2u> h_rmv{};
+    std::array<int32_t, kSlots * kStride * 2u> h_rmi{};
+    const int32_t verify_sampled[kSlots * kStride] = {109, 110, 111, 209, 210, 211};
+    for (uint32_t r = 0u; r < kSlots * kStride; ++r) {
+        h_rmv[r * 2u + 0u] = 1.0f;
+        h_rmi[r * 2u + 0u] = 1;
+        h_rmv[r * 2u + 1u] = 5.0f;
+        h_rmi[r * 2u + 1u] = verify_sampled[r];
+    }
+    std::array<float, kSlots * 2u> h_d0_rmv{1.0f, 5.0f, 1.0f, 5.0f};
+    std::array<int32_t, kSlots * 2u> h_d0_rmi{1, 109, 1, 999};
+    auto* d_d0_rmv = static_cast<float*>(dalloc(sizeof(h_d0_rmv)));
+    auto* d_d0_rmi = static_cast<int32_t*>(dalloc(sizeof(h_d0_rmi)));
+
+    const uint32_t h_uc = 2u;
+    const uint32_t h_zero = 0u;
+    check(hipMemcpy(d_ng, h_ng.data(), sizeof(h_ng), hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(d_vtok, h_vtok.data(), sizeof(h_vtok), hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(d_curpos, h_curpos.data(), sizeof(h_curpos), hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(d_rmv, h_rmv.data(), sizeof(h_rmv), hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(d_rmi, h_rmi.data(), sizeof(h_rmi), hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(d_d0_rmv, h_d0_rmv.data(), sizeof(h_d0_rmv), hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(d_d0_rmi, h_d0_rmi.data(), sizeof(h_d0_rmi), hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(d_uc, &h_uc, sizeof(h_uc), hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(d_err, &h_zero, sizeof(h_zero), hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemset(d_d0, 0, sizeof(mcu::McuBatchMtpDraftArgs)) == hipSuccess,
+          "shadow ngram gpu: upload buffers");
+
+    mcu::McuBatchMtpDraftStepArgs h_prep{};
+    h_prep.verify_tokens = d_vtok;
+    h_prep.shadow_ngram = d_ng;
+    h_prep.branch_skip_flag = d_skip_prep;
+    h_prep.active_slots = kSlots;
+    h_prep.drafts = kDrafts;
+    h_prep.step_idx = mcu::kBatchMtpDraftStepPrepIdx;
+    h_prep.verify_stride = kStride;
+
+    mcu::McuBatchMtpDraftStepArgs h_step0{};
+    h_step0.refine_max_val = d_d0_rmv;
+    h_step0.refine_max_id = d_d0_rmi;
+    h_step0.unique_count = d_uc;
+    h_step0.verify_tokens = d_vtok;
+    h_step0.error_word = d_err;
+    h_step0.cur_target_pos = d_curpos;
+    h_step0.shadow_ngram = d_ng;
+    h_step0.branch_skip_flag = d_skip_d0;
+    h_step0.active_slots = kSlots;
+    h_step0.drafts = kDrafts;
+    h_step0.step_idx = 0u;
+    h_step0.max_unique = 2u;
+    h_step0.verify_stride = kStride;
+
+    *h_aout = mcu::McuBatchMtpAcceptOutput{};
+    mcu::McuBatchMtpAcceptArgs h_acc{};
+    h_acc.refine_max_val = d_rmv;
+    h_acc.refine_max_id = d_rmi;
+    h_acc.unique_count = d_uc;
+    h_acc.error_word = d_err;
+    h_acc.verify_tokens = d_vtok;
+    h_acc.verify_positions = d_vpos;
+    h_acc.draft0_tokens = d_d0tok;
+    h_acc.draft0_positions = d_d0pos;
+    h_acc.draft0_row_slot = d_d0sl;
+    h_acc.draft0_row_hidden_off = d_d0ho;
+    h_acc.draft0_args = d_d0;
+    h_acc.shadow_ngram = d_ng;
+    h_acc.output = d_aout;
+    h_acc.loop_continue_flag = d_cont;
+    h_acc.cur_target_pos = d_curpos;
+    h_acc.active_slots = kSlots;
+    h_acc.drafts = kDrafts;
+    h_acc.verify_stride = kStride;
+    h_acc.max_unique = 2u;
+    h_acc.max_rounds = 1u;
+    for (uint32_t s = 0u; s < kSlots; ++s) {
+        h_acc.slot_seq_id[s] = s;
+        h_acc.slot_max_target_pos[s] = 1000u;
+        h_acc.slot_max_draft_pos[s] = 1000u;
+        h_acc.slot_remaining_tokens[s] = 32u;
+        h_acc.slot_ignore_eos[s] = 1u;
+    }
+
+    check(hipMemcpy(d_prep, &h_prep, sizeof(h_prep), hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(d_step0, &h_step0, sizeof(h_step0), hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(d_accept, &h_acc, sizeof(h_acc), hipMemcpyHostToDevice) == hipSuccess,
+          "shadow ngram gpu: upload args");
+
+    auto ka_r = queue.allocate_kernarg(512u, 3u);
+    check(ka_r.ok(), "shadow ngram gpu: allocate kernarg");
+    if (ka_r.ok()) {
+        auto ka = ka_r.value();
+        auto run_k = [&](const mcu::GpuMcuAqlCodeObject& co, void* arg_dev_ptr, uint32_t slot_idx) {
+            unsigned char* slot = ka.slot(slot_idx);
+            std::memset(slot, 0, ka.slot_stride);
+            std::memcpy(slot, &arg_dev_ptr, sizeof(arg_dev_ptr));
+            mcu::GpuAqlDispatchDesc desc{};
+            desc.kernel_object = co.metadata().kernel_object;
+            desc.global_work_items_x = 256u;
+            desc.workgroup_size_x = 256u;
+            desc.private_segment_size = co.metadata().private_segment_size;
+            desc.group_segment_size = co.metadata().static_group_segment_size;
+            desc.kernarg_address = slot;
+            check(queue.submit_host_checked(
+                      co.metadata(), desc, mcu::kDefaultAqlPolicy, ka.slot_stride,
+                      sizeof(arg_dev_ptr), mcu::AqlHiddenArgsPolicy::Required, true).ok(),
+                  "shadow ngram gpu: submit_host_checked");
+            check(queue.drain_after_producer_stop(5000u).ok(), "shadow ngram gpu: drain");
+        };
+        run_k(co_step, d_prep, 0u);
+        run_k(co_step, d_step0, 1u);
+        uint32_t skip_prep = 99u, skip_d0 = 99u;
+        std::array<int32_t, kSlots * kStride> vtok_after{};
+        check(hipMemcpy(&skip_prep, d_skip_prep, sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess &&
+              hipMemcpy(&skip_d0, d_skip_d0, sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess &&
+              hipMemcpy(vtok_after.data(), d_vtok, sizeof(vtok_after), hipMemcpyDeviceToHost) == hipSuccess,
+              "shadow ngram gpu: read draft_step outputs");
+        check(skip_prep == 0u, "shadow ngram gpu: copy_mode=0 does not full-skip on round 0");
+        check(skip_d0 == 1u, "shadow ngram gpu: both slots satisfied by shadow ngram -> skips draft1");
+        check(vtok_after[1] == 109 && vtok_after[2] == 110,
+              "shadow ngram gpu: slot 0 neural-confirmed replace exact");
+        check(vtok_after[4] == 209 && vtok_after[5] == 210,
+              "shadow ngram gpu: slot 1 strong copy override exact");
+
+        run_k(co_accept, d_accept, 2u);
+        check(h_aout->error_code == 0u && h_aout->rounds_executed == 1u,
+              "shadow ngram gpu: accept completed cleanly");
+        check(h_aout->slot_accepted_drafts[0] == 2u && h_aout->slot_accepted_drafts[1] == 2u,
+              "shadow ngram gpu: both slots accepted 2 shadow-ngram drafts");
+        check(h_aout->slot_ngram_replace_hits[0] == 1u && h_aout->slot_ngram_replace_hits[1] == 1u,
+              "shadow ngram gpu: replace hits recorded for both slots");
+        check(h_aout->slot_ngram_copy_streak[0] == 1u && h_aout->slot_ngram_copy_streak[1] == 1u,
+              "shadow ngram gpu: copy streak incremented for both slots");
+        check(h_aout->slot_ngram_total_tokens[0] == 35u && h_aout->slot_ngram_total_tokens[1] == 35u,
+              "shadow ngram gpu: committed tokens ingested into per-slot GPU ring (32 + 3 = 35)");
+    }
+
+    (void)queue.shutdown();
+    (void)co_accept.shutdown();
+    (void)co_step.shutdown();
+    (void)part.shutdown();
+    if (h_aout != nullptr) (void)hipHostFree(h_aout);
+    for (void* p : allocs) (void)hipFree(p);
+}
+
 }
 
 int main() {
@@ -1046,6 +1311,7 @@ int main() {
     test_shared_wgp_occupancy(dev);
     test_gdn_flush_and_accept_via_fsm(dev);
     test_batch_mtp_draft_fp8_exl3_multilane_parity(dev);
+    test_batch_mtp_shadow_ngram_and_burst8_via_fsm(dev);
     if (g_failed != 0) {
         std::fprintf(stderr, "test_gpu_mcu_batch_mtp_gpu FAILED (%d)\n", g_failed);
         return 1;

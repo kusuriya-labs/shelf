@@ -3,6 +3,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/fused/ple_gather.h>
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
+#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
 #include <shelf/runtime/program/program.h>
 
 #include <cstddef>
@@ -16,8 +17,9 @@ inline constexpr uint32_t kBatchMtpMaxSlots = 16u;
 inline constexpr uint32_t kBatchMtpMaxDrafts = 3u;
 inline constexpr uint32_t kBatchMtpMaxVerifyRows = 64u;
 inline constexpr uint32_t kBatchMtpMaxBurstRounds = 16u;
-inline constexpr uint32_t kBatchMtpDefaultBurstRounds = 4u;
+inline constexpr uint32_t kBatchMtpDefaultBurstRounds = 8u;
 inline constexpr uint32_t kBatchMtpEmittedCap = 32u;
+inline constexpr uint32_t kBatchMtpDraftStepPrepIdx = 0xFFFFu;
 inline constexpr uint32_t kBatchMtpGdnBankRows = 64u;
 inline constexpr uint32_t kBatchMtpMaxStopTokens = 8u;
 inline constexpr uint32_t kBatchMtpMaxPleHeads = 64u;
@@ -247,11 +249,14 @@ struct alignas(16) McuBatchMtpDraftStepArgs {
     int32_t* next_draft_tokens = nullptr;
     uint32_t* next_draft_positions = nullptr;
     const uint32_t* cur_target_pos = nullptr;
+    McuShadowNgramState* shadow_ngram = nullptr;
+    uint32_t* branch_skip_flag = nullptr;
     uint32_t active_slots = 0u;
     uint32_t drafts = 0u;
     uint32_t step_idx = 0u;
     uint32_t max_unique = 0u;
     uint32_t verify_stride = 0u;
+    uint32_t reserved0 = 0u;
 };
 
 struct alignas(16) McuBatchMtpPleGatherArgs {
@@ -353,6 +358,13 @@ struct alignas(64) McuBatchMtpAcceptOutput {
     int32_t slot_pending_token[kBatchMtpMaxSlots]{};
     uint32_t slot_finished[kBatchMtpMaxSlots]{};
     int32_t slot_emitted[kBatchMtpMaxSlots][kBatchMtpEmittedCap]{};
+    uint32_t slot_ngram_total_tokens[kBatchMtpMaxSlots]{};
+    uint32_t slot_ngram_copy_mode[kBatchMtpMaxSlots]{};
+    uint32_t slot_ngram_copy_streak[kBatchMtpMaxSlots]{};
+    uint32_t slot_ngram_fail_streak[kBatchMtpMaxSlots]{};
+    uint32_t slot_ngram_replace_hits[kBatchMtpMaxSlots]{};
+    uint32_t slot_ngram_extend_hits[kBatchMtpMaxSlots]{};
+    uint32_t slot_ngram_full_skip_hits[kBatchMtpMaxSlots]{};
 };
 
 struct alignas(16) McuBatchMtpAcceptArgs {
@@ -372,6 +384,7 @@ struct alignas(16) McuBatchMtpAcceptArgs {
     McuBatchMtpRollbackArgs* rollback_args = nullptr;
     McuBatchMtpGdnFlushArgs* gdn_flush_args = nullptr;
     McuBatchMtpCopyHiddenArgs* copy_hidden_args = nullptr;
+    McuShadowNgramState* shadow_ngram = nullptr;
     McuBatchMtpAcceptOutput* output = nullptr;
     uint32_t* loop_continue_flag = nullptr;
     const ::shelf::bf16_t* verify_wide_hidden = nullptr;
@@ -413,6 +426,20 @@ inline bool batch_mtp_env_enabled() noexcept {
 
 inline uint32_t batch_mtp_env_burst_rounds() noexcept {
     return parse_batch_mtp_burst_rounds(std::getenv("SHELF_MCU_BATCH_MTP_BURST"));
+}
+
+inline int parse_batch_mtp_ngram_override(const char* env) noexcept {
+    if (env == nullptr || env[0] == '\0') return -1;
+    if (std::strcmp(env, "0") == 0) return 0;
+    return 1;
+}
+
+inline int batch_mtp_env_ngram_override() noexcept {
+    const char* batch_env = std::getenv("SHELF_MCU_BATCH_MTP_NGRAM");
+    if (batch_env != nullptr && batch_env[0] != '\0') {
+        return parse_batch_mtp_ngram_override(batch_env);
+    }
+    return parse_batch_mtp_ngram_override(std::getenv("SHELF_MCU_MTP_NGRAM"));
 }
 
 inline constexpr uint32_t batch_mtp_round_limit(uint32_t requested, uint32_t stride,

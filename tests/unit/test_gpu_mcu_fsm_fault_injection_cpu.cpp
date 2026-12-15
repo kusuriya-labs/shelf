@@ -767,6 +767,106 @@ void test_historical_7349bbb3_missing_worker_barrier_and_56a1e9d4_epoch_reset(
     }
 }
 
+void test_bounded_stream_wait_fault_injection(shelf_test::TestContext& ctx) {
+    struct FakeStreamWait {
+        hipError_t create_rc = hipSuccess;
+        hipError_t record_rc = hipSuccess;
+        hipError_t query_terminal_rc = hipSuccess;
+        uint32_t not_ready_count = 0u;
+        bool hang_forever = false;
+        uint32_t create_calls = 0u;
+        uint32_t record_calls = 0u;
+        uint32_t query_calls = 0u;
+        uint32_t destroy_calls = 0u;
+
+        mcu::GpuMcuStreamWaitOps ops() noexcept {
+            mcu::GpuMcuStreamWaitOps o{};
+            o.user_data = this;
+            o.create_event = [](void* ud, hipEvent_t* out) noexcept -> hipError_t {
+                auto* s = static_cast<FakeStreamWait*>(ud);
+                ++s->create_calls;
+                if (s->create_rc != hipSuccess) return s->create_rc;
+                *out = reinterpret_cast<hipEvent_t>(static_cast<uintptr_t>(0x100u + s->create_calls));
+                return hipSuccess;
+            };
+            o.record_event = [](void* ud, hipEvent_t, hipStream_t) noexcept -> hipError_t {
+                auto* s = static_cast<FakeStreamWait*>(ud);
+                ++s->record_calls;
+                return s->record_rc;
+            };
+            o.query_event = [](void* ud, hipEvent_t) noexcept -> hipError_t {
+                auto* s = static_cast<FakeStreamWait*>(ud);
+                const uint32_t n = s->query_calls++;
+                if (s->hang_forever) return hipErrorNotReady;
+                if (n < s->not_ready_count) return hipErrorNotReady;
+                return s->query_terminal_rc;
+            };
+            o.destroy_event = [](void* ud, hipEvent_t) noexcept -> hipError_t {
+                auto* s = static_cast<FakeStreamWait*>(ud);
+                ++s->destroy_calls;
+                return hipSuccess;
+            };
+            return o;
+        }
+    };
+
+    {
+        mcu::GpuMcuStreamWaitOps bad{};
+        ctx.check(!mcu::gpu_mcu_wait_stream_bounded_with_ops(nullptr, 20u, bad).ok(),
+                  "stream_wait: rejects null ops");
+    }
+    {
+        FakeStreamWait fw;
+        const auto st = mcu::gpu_mcu_wait_stream_bounded_with_ops(nullptr, 100u, fw.ops());
+        ctx.check(st.ok(), "stream_wait: immediate ready succeeds");
+        ctx.check(fw.create_calls == 1u && fw.record_calls == 1u &&
+                      fw.query_calls == 1u && fw.destroy_calls == 1u,
+                  "stream_wait: immediate ready creates records queries destroys once");
+    }
+    {
+        FakeStreamWait fw;
+        fw.not_ready_count = 3u;
+        const auto st = mcu::gpu_mcu_wait_stream_bounded_with_ops(nullptr, 200u, fw.ops());
+        ctx.check(st.ok(), "stream_wait: delayed ready succeeds");
+        ctx.check(fw.query_calls == 4u && fw.destroy_calls == 1u,
+                  "stream_wait: delayed ready polls until ready then destroys");
+    }
+    {
+        FakeStreamWait fw;
+        fw.hang_forever = true;
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto st = mcu::gpu_mcu_wait_stream_bounded_with_ops(nullptr, 25u, fw.ops());
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        ctx.check(!st.ok(), "stream_wait: hung stream times out");
+        ctx.check(elapsed_ms < 500, "stream_wait: hung stream escapes within bounded deadline");
+        ctx.check(fw.create_calls == 1u && fw.record_calls == 1u &&
+                      fw.query_calls >= 1u && fw.destroy_calls == 0u,
+                  "stream_wait: hung stream retains event instead of blocking in destroy");
+    }
+    {
+        FakeStreamWait fw;
+        fw.create_rc = hipErrorOutOfMemory;
+        const auto st = mcu::gpu_mcu_wait_stream_bounded_with_ops(nullptr, 50u, fw.ops());
+        ctx.check(!st.ok() && fw.record_calls == 0u && fw.destroy_calls == 0u,
+                  "stream_wait: create error aborts cleanly");
+    }
+    {
+        FakeStreamWait fw;
+        fw.record_rc = hipErrorInvalidResourceHandle;
+        const auto st = mcu::gpu_mcu_wait_stream_bounded_with_ops(nullptr, 50u, fw.ops());
+        ctx.check(!st.ok() && fw.destroy_calls == 1u,
+                  "stream_wait: record error destroys event and fails");
+    }
+    {
+        FakeStreamWait fw;
+        fw.query_terminal_rc = hipErrorLaunchFailure;
+        const auto st = mcu::gpu_mcu_wait_stream_bounded_with_ops(nullptr, 50u, fw.ops());
+        ctx.check(!st.ok() && fw.destroy_calls == 0u,
+                  "stream_wait: fatal query error returns immediately without blocking destroy");
+    }
+}
+
 }
 
 int main() {
@@ -777,5 +877,6 @@ int main() {
     test_generation_wraparound_and_reset_detection(ctx);
     test_double_start_double_decrement_and_residency_cap(ctx);
     test_historical_7349bbb3_missing_worker_barrier_and_56a1e9d4_epoch_reset(ctx);
+    test_bounded_stream_wait_fault_injection(ctx);
     return ctx.finish("test_gpu_mcu_fsm_fault_injection_cpu");
 }

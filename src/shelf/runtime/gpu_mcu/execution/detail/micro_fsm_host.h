@@ -516,12 +516,14 @@ Status GpuMcuFsm::start() {
         desc.group_segment_size = meta.static_group_segment_size + lds_bytes_;
         desc.kernarg_address = slot;
         desc.completion_signal = 0ull;
-        (void)build_aql_hidden_args(slot, sizeof(device_state_),
-                                    meta.kernarg_segment_size,
-                                    AqlHiddenArgsPolicy::IfFits, desc);
+        auto pkt_res = prepare_and_build_aql_packet(
+            meta, desc, kMcuSystemAqlPolicy, control_kernarg_.slot_stride,
+            sizeof(device_state_), AqlHiddenArgsPolicy::IfFits, false);
+        if (!pkt_res.ok()) {
+            return pkt_res.status();
+        }
         build_aql_launch_metadata(slot, meta.kernarg_segment_size, 1u, 1u, 1u, 256u);
-        const GpuAqlPacketTemplate pkt =
-            build_aql_packet_template(desc, kMcuSystemAqlPolicy);
+        const GpuAqlPacketTemplate pkt = pkt_res.value();
         constexpr uint32_t kLaunchPending = 2u;
         std::atomic_ref<uint32_t> started(host_state_->started);
         started.store(kLaunchPending, std::memory_order_release);
@@ -775,11 +777,13 @@ Status GpuMcuFsm::stop(GpuMcuAqlQueue* workers) noexcept {
                 stop_failed_ = true;
                 return drained;
             }
-        } else if (hipStreamSynchronize(control_stream_) != hipSuccess) {
-            poisoned_ = true;
-            stop_failed_ = true;
-            return Status::hip_error("hipStreamSynchronize(fsm)", "sync failed",
-                                     __FILE__, __LINE__);
+        } else {
+            const auto drained = gpu_mcu_wait_stream_bounded(control_stream_, drain_timeout_ms);
+            if (!drained.ok()) {
+                poisoned_ = true;
+                stop_failed_ = true;
+                return drained;
+            }
         }
         if (workers != nullptr) {
             const auto drained = workers->drain_after_producer_stop(5000u);

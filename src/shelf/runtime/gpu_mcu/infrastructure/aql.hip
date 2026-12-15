@@ -153,6 +153,150 @@ std::size_t align_up(std::size_t value, std::size_t alignment) noexcept {
 
 }
 
+Status validate_aql_kernarg_buffer(
+    const GpuAqlKernelMetadata& meta,
+    const void* kernarg_ptr,
+    std::size_t kernarg_buffer_bytes,
+    std::size_t explicit_args_bytes,
+    AqlHiddenArgsPolicy hidden_policy,
+    bool chained_kernel) noexcept {
+    if (meta.kernel_object == 0u) {
+        return Status::invalid_argument("AQL kernel_object is zero", __FILE__, __LINE__);
+    }
+    const std::size_t required = aql_required_kernarg_bytes(meta, chained_kernel);
+    if (required > 0u && kernarg_ptr == nullptr) {
+        return Status::invalid_argument("AQL kernarg buffer is null", __FILE__, __LINE__);
+    }
+    if (explicit_args_bytes > static_cast<std::size_t>(meta.kernarg_segment_size)) {
+        return Status::invalid_argument(
+            "AQL explicit args exceed kernel kernarg_segment_size", __FILE__, __LINE__);
+    }
+    if (hidden_policy == AqlHiddenArgsPolicy::Required &&
+        !aql_hidden_args_fits(explicit_args_bytes, meta.kernarg_segment_size)) {
+        return Status::invalid_argument(
+            "AQL kernel kernarg_segment_size too small for required hidden args",
+            __FILE__, __LINE__);
+    }
+    if (kernarg_buffer_bytes < required) {
+        char buf[192];
+        std::snprintf(
+            buf, sizeof(buf),
+            "AQL kernarg buffer too small: provided=%zu required=%zu (kernarg_segment_size=%u chained=%u)",
+            kernarg_buffer_bytes, required, meta.kernarg_segment_size,
+            chained_kernel ? 1u : 0u);
+        return Status::invalid_argument(buf, __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
+Result<GpuAqlPacketTemplate> prepare_and_build_aql_packet(
+    const GpuAqlKernelMetadata& meta,
+    const GpuAqlDispatchDesc& desc,
+    const AqlMemoryPolicy& policy,
+    std::size_t kernarg_buffer_bytes,
+    std::size_t explicit_args_bytes,
+    AqlHiddenArgsPolicy hidden_policy,
+    bool chained_kernel) {
+    if (desc.workgroup_size_x == 0u || desc.workgroup_size_y == 0u || desc.workgroup_size_z == 0u ||
+        desc.global_work_items_x == 0u || desc.global_work_items_y == 0u ||
+        desc.global_work_items_z == 0u) {
+        return Status::invalid_argument(
+            "AQL dispatch grid and workgroup sizes must be nonzero", __FILE__, __LINE__);
+    }
+    if (desc.kernel_object != 0u && desc.kernel_object != meta.kernel_object) {
+        return Status::invalid_argument(
+            "AQL dispatch kernel_object does not match code object metadata", __FILE__, __LINE__);
+    }
+    if (const Status st = validate_aql_kernarg_buffer(
+            meta, desc.kernarg_address, kernarg_buffer_bytes, explicit_args_bytes,
+            hidden_policy, chained_kernel);
+        !st.ok()) {
+        return st;
+    }
+    GpuAqlDispatchDesc resolved = desc;
+    if (resolved.kernel_object == 0u) resolved.kernel_object = meta.kernel_object;
+    if (resolved.private_segment_size < meta.private_segment_size) {
+        resolved.private_segment_size = meta.private_segment_size;
+    }
+    if (resolved.group_segment_size < meta.static_group_segment_size) {
+        resolved.group_segment_size = meta.static_group_segment_size;
+    }
+    if (resolved.kernarg_address != nullptr && hidden_policy != AqlHiddenArgsPolicy::None) {
+        const bool wrote = build_aql_hidden_args(
+            resolved.kernarg_address, explicit_args_bytes, meta.kernarg_segment_size,
+            hidden_policy, resolved);
+        if (hidden_policy == AqlHiddenArgsPolicy::Required && !wrote) {
+            return Status::invalid_argument(
+                "failed to populate required AQL hidden args", __FILE__, __LINE__);
+        }
+    }
+    return build_aql_packet_template(resolved, policy);
+}
+
+Status gpu_mcu_wait_stream_bounded_with_ops(
+    hipStream_t stream,
+    uint32_t timeout_ms,
+    const GpuMcuStreamWaitOps& ops) noexcept {
+    if (ops.create_event == nullptr || ops.record_event == nullptr ||
+        ops.query_event == nullptr || ops.destroy_event == nullptr) {
+        return Status::invalid_argument("invalid GPU-MCU stream wait ops", __FILE__, __LINE__);
+    }
+    hipEvent_t ev = nullptr;
+    const hipError_t ce = ops.create_event(ops.user_data, &ev);
+    if (ce != hipSuccess) {
+        return Status::hip_error("hipEventCreateWithFlags(mcu stream wait)",
+                                 hipGetErrorString(ce), __FILE__, __LINE__);
+    }
+    const hipError_t re = ops.record_event(ops.user_data, ev, stream);
+    if (re != hipSuccess) {
+        (void)ops.destroy_event(ops.user_data, ev);
+        return Status::hip_error("hipEventRecord(mcu stream wait)",
+                                 hipGetErrorString(re), __FILE__, __LINE__);
+    }
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        const hipError_t qe = ops.query_event(ops.user_data, ev);
+        if (qe == hipSuccess) {
+            const hipError_t de = ops.destroy_event(ops.user_data, ev);
+            if (de != hipSuccess) {
+                return Status::hip_error("hipEventDestroy(mcu stream wait)",
+                                         hipGetErrorString(de), __FILE__, __LINE__);
+            }
+            return Status::make_ok();
+        }
+        if (qe != hipErrorNotReady) {
+            return Status::hip_error("hipEventQuery(mcu stream wait)",
+                                     hipGetErrorString(qe), __FILE__, __LINE__);
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return Status::invalid_state("GPU-MCU stream wait timed out", __FILE__, __LINE__);
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+}
+
+Status gpu_mcu_wait_stream_bounded(
+    hipStream_t stream,
+    uint32_t timeout_ms) noexcept {
+    static constexpr GpuMcuStreamWaitOps kDefaultOps{
+        [](void*, hipEvent_t* out_event) noexcept -> hipError_t {
+            return hipEventCreateWithFlags(out_event, hipEventDisableTiming);
+        },
+        [](void*, hipEvent_t event, hipStream_t s) noexcept -> hipError_t {
+            return hipEventRecord(event, s);
+        },
+        [](void*, hipEvent_t event) noexcept -> hipError_t {
+            return hipEventQuery(event);
+        },
+        [](void*, hipEvent_t event) noexcept -> hipError_t {
+            return hipEventDestroy(event);
+        },
+        nullptr,
+    };
+    return gpu_mcu_wait_stream_bounded_with_ops(stream, timeout_ms, kDefaultOps);
+}
+
 GpuAqlPacketTemplate build_aql_packet_template(
     const GpuAqlDispatchDesc& desc,
     const AqlMemoryPolicy& policy) {
@@ -446,6 +590,38 @@ Result<GpuMcuKernargRegion> GpuMcuAqlQueue::allocate_log_region(
                                         __FILE__, __LINE__);
     }
     return allocate_kernarg(bytes, 1u);
+}
+
+Status GpuMcuAqlQueue::submit_host_checked(
+    const GpuAqlKernelMetadata& meta,
+    const GpuAqlDispatchDesc& desc,
+    const AqlMemoryPolicy& policy,
+    std::size_t kernarg_buffer_bytes,
+    std::size_t explicit_args_bytes,
+    AqlHiddenArgsPolicy hidden_policy,
+    bool chained_kernel) {
+    if (!valid()) {
+        return Status::invalid_state("aql queue not created", __FILE__, __LINE__);
+    }
+    std::size_t effective_bytes = kernarg_buffer_bytes;
+    if (desc.kernarg_address != nullptr) {
+        const auto addr = reinterpret_cast<uintptr_t>(desc.kernarg_address);
+        for (const auto& alloc : impl_->kernarg_allocations) {
+            const auto base = reinterpret_cast<uintptr_t>(alloc.first);
+            if (addr >= base && addr < base + alloc.second) {
+                const std::size_t remaining = static_cast<std::size_t>((base + alloc.second) - addr);
+                if (remaining < effective_bytes) effective_bytes = remaining;
+                break;
+            }
+        }
+    }
+    auto pkt_res = prepare_and_build_aql_packet(
+        meta, desc, policy, effective_bytes, explicit_args_bytes, hidden_policy, chained_kernel);
+    if (!pkt_res.ok()) {
+        return pkt_res.status();
+    }
+    const GpuAqlPacketTemplate pkt = pkt_res.value();
+    return submit_host(&pkt, 1u);
 }
 
 Status GpuMcuAqlQueue::submit_host(

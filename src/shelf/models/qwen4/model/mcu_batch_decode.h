@@ -21,6 +21,8 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
     void*& runtime,
     bool& tail_executed);
 
+Status pause_qwen4_35b_mcu_batch_decode(void* runtime) noexcept;
+
 Status shutdown_qwen4_35b_mcu_batch_decode(void*& runtime) noexcept;
 
 }

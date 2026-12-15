@@ -159,6 +159,12 @@ public:
     const OnlineNgramConfig& config() const noexcept { return config_; }
     const OnlineNgramStats& stats() const noexcept { return stats_; }
     uint64_t total_tokens() const noexcept { return total_tokens_; }
+    int32_t token_at(uint64_t pos) const noexcept {
+        if (!initialized_ || pos >= total_tokens_ || (total_tokens_ - pos) > kWindowCapacity) {
+            return -1;
+        }
+        return ring_[pos & kWindowMask];
+    }
     uint32_t cooldown_remaining() const noexcept { return cooldown_remaining_; }
     void advance_cooldown(uint32_t rounds) noexcept {
         const uint32_t elapsed = std::min(rounds, cooldown_remaining_);

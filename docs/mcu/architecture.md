@@ -309,8 +309,11 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 3. **停止確認とキュー排出（`GpuMcuFsm::stop`）**: `stop_requested = 1` を release 書込し、`started == 0` まで 5,000 ms 待機（失敗時は `poisoned_ = true` にしてさらに 5,000 ms 再試行、計最大 10 秒）。停止確認後、制御キューとワーカーキューへ `HSA_PACKET_TYPE_BARRIER_AND` + HSA シグナルを投入する `drain_after_producer_stop` で完全排出を確認する。
 4. **停止未確認時の解放拒否（多段保持）**:
    - `GpuMcuFsm::shutdown` / `~GpuMcuFsm`: 停止未確認なら一切解放せず早期リターン。
-   - `McuBatchDecodeRuntime` / `McuMtpVerifyRuntime` / `McuMoeDeviceRuntime`: `fsm.valid()` が真のままなら全 VRAM・コードオブジェクト・キュー・CU パーティション・ホスト構造体を保持。
+   - `McuBatchDecodeRuntime` / `McuMtpVerifyRuntime` / `McuBatchMtpRuntime` / `McuMoeDeviceRuntime`: `fsm.valid()` が真のままなら全 VRAM・コードオブジェクト・キュー・CU パーティション・ホスト構造体を保持。
    - `executor_shutdown` / `ComputeSession::shutdown` / `~ComputeSession`: 下位の `release_resident_decode()` が失敗した場合は GPU セッションとアリーナを解放せず保持してエラーを返す。
+5. **有限ストリーム同期と生 AQL 引数ガード**:
+   - 常駐 FSM のテーブル転送・起動・停止・MTP/Batch MTP/Batch Decode の H2D 同期では無期限 `hipStreamSynchronize` を使わず、`gpu_mcu_wait_stream_bounded`（`hipEventQuery` 有限デッドライン、タイムアウト時はブロックし得る `hipEventDestroy` をスキップして即時フェイルクローズ）を使用する。
+   - 生 AQL ホスト投入は `validate_aql_kernarg_buffer` / `prepare_and_build_aql_packet` / `submit_host_checked` により `kernarg_segment_size`（連鎖時は `kMcuChainKernargTailBytes` を含む）・`hidden_args`・`kernel_object` を CPU 側で事前検証してからリングへ書き込む。
 
 ### 6.2 HSACO 静的埋め込みと `spill=0` 強制
 
@@ -342,7 +345,7 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 | 区分 | 主なファイルパス | 役割 |
 |---|---|---|
 | **Public ABI / 基盤ヘッダ** | `include/shelf/runtime/gpu_mcu/infrastructure/` (`aql.h`, `retained_packet.h`, `mcu_chain.h`, `cu_partition.h`, `worker_runtime.h`, `completion.h`, `device_completion.h`, `worker_image.h`, `fsm_worker.h`, `wall_clock.h`) | AQL・Doorbell・Chain・CU 分割・共有／隔離グリッド自動選択・完了同期・HSACO ビュー |
-| **実行契約・バインディング** | `include/shelf/runtime/gpu_mcu/execution/` (`fsm_contract.h`, `micro_fsm.h`, `persistent_session.h`, `multi_req_batch_abi.h`, `multi_req_batch_options.h`, `batch_mtp_abi.h`), `binding/` (`kernarg_source_contract.h`, `plan_binding_contract.h`) | FSM 命令セット・常駐セッション共通ヘルパー・バッチデコード／バッチ MTP ABI・動的バインディング |
+| **実行契約・バインディング** | `include/shelf/runtime/gpu_mcu/execution/` (`fsm_contract.h`, `micro_fsm.h`, `persistent_session.h`, `shadow_ngram.h`, `multi_req_batch_abi.h`, `multi_req_batch_options.h`, `batch_mtp_abi.h`), `binding/` (`kernarg_source_contract.h`, `plan_binding_contract.h`) | FSM 命令セット・常駐セッション共通ヘルパー・共通 Shadow N-gram・バッチデコード／バッチ MTP ABI・動的バインディング |
 | **P2P / Sampling ABI** | `include/shelf/runtime/gpu_mcu/p2p/` (`p2p_barrier_abi.h`, `p2p_allreduce_mcu.h`), `sampling/` (`in_wgp_*.h`), `workers/moe_exl3_abi.h` | P2P バリア・Presence/DRY/JSON DFA・ワーカー引数 ABI |
 | **基盤・FSM 実装** | `src/shelf/runtime/gpu_mcu/infrastructure/` (`aql.hip`, `cu_partition.hip`, `worker_runtime.hip`, `worker_image.cpp`, `worker_probe.hip`, `wall_clock.cpp`), `execution/` (`micro_fsm.hip`, `persistent_session.hip`, `detail/micro_fsm_*.h`, `detail/mcu_log.h`) | HSA/HIP 操作、共有／隔離 WGP 構築、常駐 FSM 本体、共通セッション管理、In-WGP ルーター |
 | **P2P 実装** | `src/shelf/runtime/gpu_mcu/p2p/` (`p2p_ring_setup.hip`, `p2p_allreduce_mcu.hip`) | BAR1 P2P リング構築、ワンショット融合・永続デーモンカーネル |
@@ -366,6 +369,8 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 | `SHELF_MCU_BATCH_DECODE` | `0` | `1` で Qwen4-35B-A3B 単一 GPU の純粋デコード（2〜16 要求）を GPU-MCU 実行 |
 | `SHELF_MCU_BATCH_DECODE_MIN_ROWS` | `2` | `1` 指定で単一要求（1〜16 要求）もバッチデコード対象に含める |
 | `SHELF_MCU_BATCH_BURST` | `16` | バッチデコードの GPU 内自律連続生成上限（1〜32） |
+| `SHELF_MCU_BATCH_MTP_BURST` | `8` | バッチ MTP の GPU 内自律連続ラウンド上限（1〜16） |
+| `SHELF_MCU_BATCH_MTP_NGRAM` | 未設定 | バッチ MTP のスロット別 GPU 内 Shadow N-gram 制御（`0`=無効 / `1`=強制有効 / 未設定=`--ngram` 連動） |
 | `SHELF_MCU_DRY_MULTIPLIER` / `_BASE` / `_ALLOWED_LENGTH` / `_LAST_N` | `0` / `1.75` / `2` / `0` | GPU-MCU MTP における In-WGP DRY ペナルティ設定 |
 | `SHELF_MCU_JSON_DFA_TOKENIZER` | 未設定 | In-WGP 平坦 JSON オブジェクト制約生成用の `tokenizer.json` パス |
 | `SHELF_MCU_SAMPLING_CHECK` / `_DUMP_PLAN` | `0` / 未設定 | CPU 全語彙リプレイ照合（VRAM +256 MiB）／Lean 検証用 JSON 計画ダンプ |

@@ -1,5 +1,6 @@
 #include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
 
+#include <shelf/runtime/gpu_mcu/execution/shadow_ngram.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/fsm_worker.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
 #include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>

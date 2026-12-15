@@ -2146,6 +2146,14 @@ struct ServeController::Impl {
             mtp.batch.keep_batch_resident = inflight.empty() && mtp.pending_prefill.empty() &&
                 mtp.deferred_warmups.empty();
         }
+        std::vector<uint32_t> batch_ng_rep_before(slots.size(), 0u);
+        std::vector<uint32_t> batch_ng_ext_before(slots.size(), 0u);
+        std::vector<uint32_t> batch_ng_full_before(slots.size(), 0u);
+        for (std::size_t j = 0u; j < slots.size(); ++j) {
+            batch_ng_rep_before[j] = slots[j].drafter->timing.mcu_ngram_replace_hits;
+            batch_ng_ext_before[j] = slots[j].drafter->timing.mcu_ngram_extend_hits;
+            batch_ng_full_before[j] = slots[j].drafter->timing.mcu_ngram_full_skip_hits;
+        }
         auto stepped = shelf::runtime::mtp::mtp_spec_step_batch(mtp.batch, slots);
         if (!stepped.ok()) {
             if (!check_mcu_stop(mtp.batch.pause_batch(), events)) return;
@@ -2162,6 +2170,12 @@ struct ServeController::Impl {
             return;
         }
         const auto& result = stepped.value();
+        for (std::size_t j = 0u; j < slots.size(); ++j) {
+            const auto& tm = slots[j].drafter->timing;
+            mtp.mcu_ngram_replace_hits += tm.mcu_ngram_replace_hits - batch_ng_rep_before[j];
+            mtp.mcu_ngram_extend_hits += tm.mcu_ngram_extend_hits - batch_ng_ext_before[j];
+            mtp.mcu_ngram_full_skip_hits += tm.mcu_ngram_full_skip_hits - batch_ng_full_before[j];
+        }
         mtp.rounds += result.rounds;
         mtp.lane_rounds += static_cast<uint64_t>(slots.size()) * result.rounds;
         mtp.round_ms += result.round_ms;

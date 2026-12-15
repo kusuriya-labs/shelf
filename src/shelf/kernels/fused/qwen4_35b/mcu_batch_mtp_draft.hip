@@ -1,4 +1,5 @@
 #include <shelf/runtime/gpu_mcu/execution/batch_mtp_abi.h>
+#include <shelf/runtime/gpu_mcu/execution/shadow_ngram.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/kernels/optimized/linear/exl3_family/fwht.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/decode.h>
@@ -5570,29 +5571,163 @@ void shelf_gpu_mcu_batch_hs_refine_argmax(const mcu::McuBatchMtpHeadArgs* a) {
 extern "C" __global__ __launch_bounds__(256)
 void shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_step(const mcu::McuBatchMtpDraftStepArgs* a) {
     mcu::mcu_chain_wait_1d<true>();
+    __shared__ uint32_t sh_slot_flag[mcu::kBatchMtpMaxSlots];
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
+    if (tid < mcu::kBatchMtpMaxSlots) sh_slot_flag[tid] = 0u;
+    lds_barrier();
+
+    if (a->step_idx == mcu::kBatchMtpDraftStepPrepIdx) {
+        if (a->shadow_ngram != nullptr && a->verify_tokens != nullptr && a->drafts > 0u) {
+            for (uint32_t s = warp; s < a->active_slots; s += 8u) {
+                if (lane == 0u) {
+                    mcu::McuShadowNgramState* ng = &a->shadow_ngram[s];
+                    mcu::shadow_ngram_ingest_pending(ng);
+                    ng->last_used_ngram = 0u;
+                    ng->bg_cand_valid = 0u;
+                    ng->bg_cand_mlen = 0u;
+                    ng->bg_pred_len = 0u;
+                    if (ng->enabled != 0u) {
+                        uint32_t cand_pos = 0u;
+                        uint32_t avail_fwd = 0u;
+                        const uint32_t mlen = mcu::shadow_ngram_match(
+                            ng, a->verify_tokens + s * a->verify_stride, 1u, cand_pos, avail_fwd);
+                        if (mlen >= 3u && avail_fwd >= 1u) {
+                            const uint32_t cap = a->drafts < 4u ? a->drafts : 4u;
+                            const uint32_t plen = avail_fwd < cap ? avail_fwd : cap;
+                            for (uint32_t u = 0u; u < plen; ++u) {
+                                ng->bg_pred[u] =
+                                    ng->ring[(cand_pos + 1u + u) & mcu::kMcuShadowNgramRingMask];
+                            }
+                            ng->bg_cand_valid = 1u;
+                            ng->bg_cand_mlen = mlen;
+                            ng->bg_pred_len = plen;
+                        } else {
+                            ng->copy_mode = 0u;
+                            ng->copy_streak = 0u;
+                        }
+                        if (ng->copy_mode != 0u && ng->bg_cand_valid != 0u &&
+                            mlen >= ng->min_match_full_skip && ng->bg_pred_len >= a->drafts) {
+                            sh_slot_flag[s] = 1u;
+                        }
+                    }
+                }
+            }
+        }
+        lds_barrier();
+        if (tid == 0u) {
+            uint32_t all_skip =
+                (a->shadow_ngram != nullptr && a->active_slots > 0u && a->drafts > 0u) ? 1u : 0u;
+            for (uint32_t s = 0u; s < a->active_slots; ++s) {
+                if (sh_slot_flag[s] == 0u) all_skip = 0u;
+            }
+            if (all_skip != 0u) {
+                for (uint32_t s = 0u; s < a->active_slots; ++s) {
+                    mcu::McuShadowNgramState* ng = &a->shadow_ngram[s];
+                    for (uint32_t u = 0u; u < a->drafts; ++u) {
+                        a->verify_tokens[s * a->verify_stride + 1u + u] = ng->bg_pred[u];
+                    }
+                    ng->last_used_ngram = 2u;
+                    ng->hits_full_skip += 1u;
+                }
+            }
+            if (a->branch_skip_flag != nullptr) {
+                __scoped_atomic_store_n(a->branch_skip_flag, all_skip,
+                                        __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            }
+        }
+        lds_barrier();
+        mcu::mcu_chain_done_1d();
+        return;
+    }
+
     const uint32_t uc_raw = (a->unique_count != nullptr) ? *a->unique_count : a->max_unique;
     const uint32_t uc = uc_raw < a->max_unique ? uc_raw : a->max_unique;
     for (uint32_t s = warp; s < a->active_slots; s += 8u) {
-        const int32_t tok = bm_reduce_row_argmax(
+        const int32_t tok_raw = bm_reduce_row_argmax(
             a->refine_max_val + static_cast<size_t>(s) * a->max_unique,
             a->refine_max_id + static_cast<size_t>(s) * a->max_unique,
             uc, lane);
         if (lane == 0u) {
-            if (tok < 0 && a->error_word) {
+            if (tok_raw < 0 && a->error_word) {
                 __scoped_atomic_store_n(as_global(a->error_word),
                     static_cast<uint32_t>(runtime::ProgramStatus::NUMERIC_ERROR),
                     __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
             }
-            a->verify_tokens[s * a->verify_stride + 1u + a->step_idx] = tok < 0 ? 0 : tok;
-            if (a->step_idx + 1u < a->drafts && a->next_draft_tokens != nullptr) {
-                a->next_draft_tokens[s] = tok < 0 ? 0 : tok;
-                a->next_draft_positions[s] = a->cur_target_pos[s] + a->step_idx;
+            const int32_t tok = tok_raw < 0 ? 0 : tok_raw;
+            mcu::McuShadowNgramState* ng =
+                (a->shadow_ngram != nullptr && a->shadow_ngram[s].enabled != 0u)
+                    ? &a->shadow_ngram[s]
+                    : nullptr;
+            const uint32_t rb = s * a->verify_stride;
+            if (a->step_idx == 0u) {
+                bool filled_all = false;
+                if (ng != nullptr && ng->bg_cand_valid != 0u) {
+                    const bool neural_agree =
+                        (ng->bg_pred_len >= a->drafts && tok == ng->bg_pred[0] &&
+                         ng->fail_streak == 0u &&
+                         (ng->bg_cand_mlen + 1u) >= ng->min_match_replace);
+                    const bool strong_override =
+                        (ng->bg_pred_len >= a->drafts && ng->fail_streak == 0u &&
+                         ng->bg_cand_mlen >= ng->min_match_full_skip);
+                    if ((a->drafts >= 2u && (neural_agree || strong_override)) ||
+                        (a->drafts == 1u && strong_override)) {
+                        for (uint32_t u = 0u; u < a->drafts; ++u) {
+                            a->verify_tokens[rb + 1u + u] = ng->bg_pred[u];
+                        }
+                        ng->last_used_ngram = neural_agree ? 1u : 2u;
+                        ng->hits_replace += 1u;
+                        filled_all = true;
+                        sh_slot_flag[s] = 1u;
+                    } else if (tok != ng->bg_pred[0]) {
+                        ng->bg_cand_valid = 0u;
+                    }
+                }
+                if (!filled_all) {
+                    a->verify_tokens[rb + 1u] = tok;
+                }
+                if (a->step_idx + 1u < a->drafts && a->next_draft_tokens != nullptr) {
+                    a->next_draft_tokens[s] = a->verify_tokens[rb + 1u];
+                    a->next_draft_positions[s] = a->cur_target_pos[s];
+                }
+            } else {
+                if (ng != nullptr && ng->last_used_ngram != 0u) {
+                    if (a->step_idx + 1u < a->drafts && a->next_draft_tokens != nullptr) {
+                        a->next_draft_tokens[s] = a->verify_tokens[rb + 1u + a->step_idx];
+                        a->next_draft_positions[s] = a->cur_target_pos[s] + a->step_idx;
+                    }
+                } else {
+                    a->verify_tokens[rb + 1u + a->step_idx] = tok;
+                    if (a->step_idx == 1u && a->drafts >= 3u && ng != nullptr &&
+                        ng->bg_cand_valid != 0u && ng->bg_pred_len >= 3u &&
+                        tok == ng->bg_pred[1] &&
+                        (ng->bg_cand_mlen + 2u) >= ng->min_match_replace) {
+                        a->verify_tokens[rb + 3u] = ng->bg_pred[2];
+                        ng->last_used_ngram = 1u;
+                        ng->hits_replace += 1u;
+                    }
+                    if (a->step_idx + 1u < a->drafts && a->next_draft_tokens != nullptr) {
+                        a->next_draft_tokens[s] = tok;
+                        a->next_draft_positions[s] = a->cur_target_pos[s] + a->step_idx;
+                    }
+                }
             }
         }
     }
+    lds_barrier();
+    if (tid == 0u && a->branch_skip_flag != nullptr) {
+        uint32_t all_done =
+            (a->step_idx + 1u < a->drafts && a->shadow_ngram != nullptr && a->active_slots > 0u)
+                ? 1u
+                : 0u;
+        for (uint32_t s = 0u; s < a->active_slots; ++s) {
+            if (sh_slot_flag[s] == 0u) all_done = 0u;
+        }
+        __scoped_atomic_store_n(a->branch_skip_flag, all_done,
+                                __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+    }
+    lds_barrier();
     mcu::mcu_chain_done_1d();
 }
 
@@ -5694,6 +5829,13 @@ extern "C" __global__ __launch_bounds__(256)
 void shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step(mcu::McuBatchMtpAcceptArgs* a) {
     mcu::mcu_chain_wait_1d<true>();
     __shared__ int32_t sh_sampled[mcu::kBatchMtpMaxVerifyRows];
+    __shared__ uint32_t committed_arr[mcu::kBatchMtpMaxSlots];
+    __shared__ uint32_t accepted_arr[mcu::kBatchMtpMaxSlots];
+    __shared__ int32_t pending_arr[mcu::kBatchMtpMaxSlots];
+    __shared__ uint32_t last_pos_arr[mcu::kBatchMtpMaxSlots];
+    __shared__ int32_t sh_comm_toks[mcu::kBatchMtpMaxSlots][mcu::kBatchMtpMaxDrafts + 1u];
+    __shared__ uint32_t sh_err;
+    __shared__ uint32_t sh_can_continue;
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
@@ -5731,6 +5873,8 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step(mcu::McuBatchMtpAcceptArgs* a
         for (uint32_t r = 0u; r < total_rows; ++r) {
             if (sh_sampled[r] < 0) err = static_cast<uint32_t>(runtime::ProgramStatus::NUMERIC_ERROR);
         }
+        sh_err = err;
+        sh_can_continue = 0u;
         if (err != 0u) {
             out->error_code = err;
             if (a->rollback_args) a->rollback_args->count = 0u;
@@ -5740,9 +5884,6 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step(mcu::McuBatchMtpAcceptArgs* a
         } else {
             uint32_t rb_cnt = 0u;
             bool can_continue = (round_idx + 1u) < a->max_rounds;
-            __shared__ uint32_t committed_arr[mcu::kBatchMtpMaxSlots];
-            __shared__ int32_t pending_arr[mcu::kBatchMtpMaxSlots];
-            __shared__ uint32_t last_pos_arr[mcu::kBatchMtpMaxSlots];
 
             for (uint32_t s = 0u; s < active; ++s) {
                 const uint32_t rb = s * vstride;
@@ -5777,6 +5918,7 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step(mcu::McuBatchMtpAcceptArgs* a
                 const uint32_t committed = emitted_here;
                 const uint32_t accepted = committed - 1u;
                 committed_arr[s] = committed;
+                accepted_arr[s] = accepted;
                 pending_arr[s] = last_tok;
                 last_pos_arr[s] = old_pos;
 
@@ -5795,7 +5937,9 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step(mcu::McuBatchMtpAcceptArgs* a
                 out->slot_final_last_pos[s] = old_pos;
                 out->slot_final_last_len[s] = committed;
                 for (uint32_t k = 0u; k < committed; ++k) {
-                    out->slot_final_last_tokens[s][k] = a->verify_tokens[rb + k];
+                    const int32_t tv = a->verify_tokens[rb + k];
+                    out->slot_final_last_tokens[s][k] = tv;
+                    sh_comm_toks[s][k] = tv;
                 }
 
                 if (a->ple_args != nullptr) {
@@ -5838,6 +5982,7 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step(mcu::McuBatchMtpAcceptArgs* a
 
             if (a->rollback_args != nullptr) a->rollback_args->count = rb_cnt;
             if (a->anchor != nullptr) a->anchor->prev_slot_count = active;
+            sh_can_continue = can_continue ? 1u : 0u;
 
             if (can_continue) {
                 if (a->anchor != nullptr) a->anchor->cur_bank ^= 1u;
@@ -5886,6 +6031,37 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step(mcu::McuBatchMtpAcceptArgs* a
             }
         }
     }
+    lds_barrier();
+    if (sh_err == 0u && a->shadow_ngram != nullptr) {
+        const uint32_t active = a->active_slots;
+        const uint32_t drafts = a->drafts;
+        mcu::McuBatchMtpAcceptOutput* out = a->output;
+        for (uint32_t s = warp; s < active; s += 8u) {
+            if (lane == 0u) {
+                mcu::McuShadowNgramState* ng = &a->shadow_ngram[s];
+                if (ng->enabled != 0u) {
+                    mcu::shadow_ngram_update_outcome(ng, accepted_arr[s], drafts);
+                    mcu::shadow_ngram_ingest_pending(ng);
+                    const uint32_t comm = committed_arr[s];
+                    for (uint32_t k = 0u; k < comm && k <= mcu::kBatchMtpMaxDrafts; ++k) {
+                        mcu::shadow_ngram_ingest_token(
+                            ng->ring, ng->buckets3, ng->buckets4, ng->total_tokens,
+                            sh_comm_toks[s][k]);
+                    }
+                    if (sh_can_continue == 0u && out != nullptr) {
+                        out->slot_ngram_total_tokens[s] = ng->total_tokens;
+                        out->slot_ngram_copy_mode[s] = ng->copy_mode;
+                        out->slot_ngram_copy_streak[s] = ng->copy_streak;
+                        out->slot_ngram_fail_streak[s] = ng->fail_streak;
+                        out->slot_ngram_replace_hits[s] = ng->hits_replace;
+                        out->slot_ngram_extend_hits[s] = ng->hits_extend;
+                        out->slot_ngram_full_skip_hits[s] = ng->hits_full_skip;
+                    }
+                }
+            }
+        }
+    }
+    lds_barrier();
     mcu::mcu_chain_done_1d();
 }
 

@@ -673,6 +673,16 @@ bool verify_batch_mtp_scratch_and_emitted_bounds(const FuzzCase& fc) {
         }
         if (!yp_kv.verify_disjoint()) return false;
     }
+    constexpr std::size_t kNgRingBytes = 16384u * sizeof(int32_t);
+    constexpr std::size_t kNgBucketBytes = 16384u * 4u * sizeof(uint32_t);
+    constexpr std::size_t kNgBankBytes = kNgRingBytes + 2u * kNgBucketBytes;
+    std::size_t ng_total = 0u;
+    if (!checked_mul_sz(active_slots, kNgBankBytes, ng_total)) return false;
+    SlabBoundsChecker ng_slab(ng_total - (fc.inject_oob_1b ? 1u : 0u));
+    for (std::size_t s = 0u; s < active_slots; ++s) {
+        if (!ng_slab.add(s * kNgBankBytes, kNgBankBytes, s + 1u)) return false;
+    }
+    if (!ng_slab.verify_disjoint()) return false;
     return true;
 }
 

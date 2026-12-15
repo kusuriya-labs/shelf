@@ -668,6 +668,14 @@ Status warmup_qwen4_35b_mcu_batch_decode(int device, void*& runtime) {
     return st;
 }
 
+Status pause_qwen4_35b_mcu_batch_decode(void* runtime) noexcept {
+    auto* rt = static_cast<McuBatchDecodeRuntime*>(runtime);
+    if (rt == nullptr) return Status::make_ok();
+    const Status st = rt->session.stop_resident();
+    if (!st.ok()) rt->initialized = false;
+    return st;
+}
+
 Status shutdown_qwen4_35b_mcu_batch_decode(void*& runtime) noexcept {
     auto* rt = static_cast<McuBatchDecodeRuntime*>(runtime);
     if (rt == nullptr) return Status::make_ok();
@@ -1119,10 +1127,20 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
         rt->host_loop_state->steps_executed = 0u;
         rt->host_loop_state->status_code = 0xFFFFFFFFu;
     }
-    if (hipMemcpyAsync(rt->dev_payload, &p, sizeof(p), hipMemcpyHostToDevice, stream) != hipSuccess ||
-        hipStreamSynchronize(stream) != hipSuccess) {
-        return Status::hip_error("hipMemcpyAsync/Sync(mcu batch decode)", "upload failed",
+    if (hipMemcpyAsync(rt->dev_payload, &p, sizeof(p), hipMemcpyHostToDevice, stream) != hipSuccess) {
+        return Status::hip_error("hipMemcpyAsync(mcu batch decode)", "upload failed",
                                  __FILE__, __LINE__);
+    }
+    if (const Status wait_st = mcu::gpu_mcu_wait_stream_bounded(stream, 10000u); !wait_st.ok()) {
+        rt->initialized = false;
+        if (const Status stop_st = rt->session.stop_resident(); !stop_st.ok()) {
+            return stop_st;
+        }
+        return wait_st;
+    }
+    if (const Status start_st = rt->session.ensure_started(stream); !start_st.ok()) {
+        rt->initialized = false;
+        return start_st;
     }
 
     uint32_t start_pc = kBatchBackboneStartPc;
@@ -1144,6 +1162,9 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
     while (std::atomic_ref<uint32_t>(sig[1]).load(std::memory_order_acquire) != epoch) {
         if (std::chrono::steady_clock::now() >= deadline) {
             rt->initialized = false;
+            if (const Status stop_st = rt->session.stop_resident(); !stop_st.ok()) {
+                return stop_st;
+            }
             return Status::invalid_state("mcu batch decode timed out", __FILE__, __LINE__);
         }
     }
