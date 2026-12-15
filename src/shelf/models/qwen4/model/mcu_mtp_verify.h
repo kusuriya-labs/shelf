@@ -16,6 +16,7 @@ namespace shelf::qwen4 {
 
 bool mcu_mtp_verify_enabled() noexcept;
 bool mcu_mtp_verify_resident_active() noexcept;
+uint64_t mcu_mtp_verify_fsm_start_count() noexcept;
 
 bool mcu_in_wgp_env_constraints_enabled() noexcept;
 Status prepare_mcu_sampling(void* runtime, std::vector<int32_t> stops, uint32_t vocab,
@@ -31,6 +32,7 @@ compile_qwen4_json_object_dfa_from_tokenizer(
 
 Status warmup_qwen4_35b_mcu_mtp_verify(int device, void*& runtime);
 Status release_qwen4_35b_mcu_mtp_verify(void* runtime) noexcept;
+bool is_qwen4_35b_mcu_mtp_verify_resident(void* runtime) noexcept;
 uint32_t set_qwen4_35b_mcu_mtp_max_loop_rounds(void* runtime, uint32_t max_rounds) noexcept;
 
 Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(

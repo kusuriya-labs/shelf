@@ -279,6 +279,7 @@ struct ExecutorConfig {
     CustomDecodeHooks custom_decode{};
     ::shelf::execution::CustomDecodeCacheDestroyFn destroy_mcu_mtp = nullptr;
     ::shelf::execution::CustomDecodeCacheDestroyFn release_mcu_mtp = nullptr;
+    bool (*is_mcu_mtp_resident)(void*) noexcept = nullptr;
     uint32_t (*set_mcu_mtp_max_loop_rounds)(void*, uint32_t) noexcept = nullptr;
     Status (*prepare_mcu_sampling)(void*, std::vector<int32_t>, uint32_t,
                                    gpu_mcu::sampling::InWgpSamplingState&,
@@ -600,6 +601,10 @@ struct Executor {
     Status release_resident_mcu_mtp() noexcept {
         const auto release = config.release_mcu_mtp;
         return mcu_mtp_runtime && release ? release(mcu_mtp_runtime) : Status::make_ok();
+    }
+    bool is_resident_mcu_mtp_active() const noexcept {
+        const auto active = config.is_mcu_mtp_resident;
+        return mcu_mtp_runtime && active ? active(mcu_mtp_runtime) : false;
     }
     Status release_resident_decode() noexcept {
         Status first = release_resident_batch_decode();

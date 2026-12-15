@@ -61,18 +61,35 @@ uint32_t serve_mcu_mtp_burst_rounds() noexcept {
     return static_cast<uint32_t>(std::min<unsigned long>(v, 256ul));
 }
 
-struct ScopedIgnoreEosGuard {
+struct ScopedMcuStopTokensGuard {
     shelf::scheduling::StopTokens* stops = nullptr;
     shelf::scheduling::StopTokens saved{};
-    ScopedIgnoreEosGuard(shelf::scheduling::StopTokens& target_stops, bool ignore) {
-        if (ignore) {
-            stops = &target_stops;
-            saved = std::move(target_stops);
-            target_stops.clear();
+    bool ok = true;
+    ScopedMcuStopTokensGuard(shelf::scheduling::StopTokens& target_stops,
+                             bool ignore,
+                             int32_t extra0 = -1,
+                             int32_t extra1 = -1) {
+        if (!ignore && target_stops.size() > 8u) {
+            ok = false;
+            return;
         }
+        if (!ignore && extra0 < 0 && extra1 < 0) return;
+        if (!ignore) saved = target_stops;
+        for (int32_t token : {extra0, extra1}) {
+            if (token < 0 || shelf::scheduling::is_stop_token(saved, token)) continue;
+            if (saved.size() >= 8u) {
+                ok = false;
+                return;
+            }
+            saved.push_back(token);
+        }
+        stops = &target_stops;
+        saved.swap(target_stops);
     }
-    ~ScopedIgnoreEosGuard() {
-        if (stops != nullptr) *stops = std::move(saved);
+    ScopedMcuStopTokensGuard(const ScopedMcuStopTokensGuard&) = delete;
+    ScopedMcuStopTokensGuard& operator=(const ScopedMcuStopTokensGuard&) = delete;
+    ~ScopedMcuStopTokensGuard() {
+        if (stops != nullptr) saved.swap(*stops);
     }
 };
 
@@ -876,7 +893,88 @@ struct ServeController::Impl {
         auto& drafter = *mtp.batch.drafters[mtp.free_slots.back()];
         if (drafter.serial_verify || drafter.tp_hook || !drafter.peers.empty())
             return Status::make_ok();
-        return runtime::mtp::mtp_warmup_startup_draft(drafter, state.stream());
+        Status st = runtime::mtp::mtp_warmup_startup_draft(drafter, state.stream());
+        if (!st.ok()) return st;
+        auto& target = state.executor();
+        if (target.mcu_mtp_runtime == nullptr || !mtp.batch.initialized ||
+            mtp.batch.ranks.size() != 1u || mtp.drafts == 0u ||
+            state.config_.max_seq_len < 16u) {
+            return Status::make_ok();
+        }
+        auto seq_res = shelf::state::create_paged_sequence_state(
+            state.slot_pool(), state.gdn_pool(), state.kv_pool(),
+            state.config_.max_seq_len, state.stream());
+        if (!seq_res.ok()) {
+            return seq_res.status().code() == Status::Code::insufficient_memory
+                ? Status::make_ok()
+                : seq_res.status();
+        }
+        auto sequence = seq_res.release();
+        const runtime::SamplingConfig saved_sampling = drafter.sampling;
+        const int32_t dummy = target.model.geometry.vocab_size > 1u ? 1 : 0;
+        const std::array<int32_t, 1> prompt{dummy};
+        Status wst = shelf::state::reserve_sequence_append(sequence, 1u, state.stream());
+        if (wst.ok()) {
+            std::vector<shelf::runtime::ScheduledRequest> scheduled;
+            runtime::SamplingConfig greedy{};
+            greedy.temperature = 0.0f;
+            auto batch = shelf::runtime::detail::make_single_request_batch(
+                sequence, scheduled, prompt.data(), 1u, 0u, 1u, true, true,
+                shelf::runtime::ExecutionClass::PREFILL, false, &greedy, 0u);
+            auto prefilled = shelf::runtime::execute_batch(target, batch, state.stream());
+            wst = prefilled.status();
+        }
+        if (wst.ok()) {
+            wst = shelf::runtime::mtp::mtp_cache_target_hidden(
+                drafter, target, 0u, 1u, 0u, state.stream());
+        }
+        if (wst.ok()) {
+            drafter.last_tokens.assign(1u, prompt[0]);
+            drafter.last_position = 0u;
+            drafter.last_hidden_offset = 0u;
+            drafter.sampling = runtime::SamplingConfig{};
+            drafter.sampling.temperature = 0.0f;
+            auto run_warm_step = [&](uint32_t num_drafts, uint32_t rem,
+                                     int32_t& pending_tok) -> Status {
+                shelf::runtime::mtp::MtpSpecBatchSlot slot{};
+                slot.drafter = &drafter;
+                slot.sequence = &sequence;
+                slot.pending_token = pending_tok;
+                slot.use_slot_drafts = true;
+                slot.num_drafts = num_drafts;
+                slot.remaining_tokens = rem;
+                slot.ignore_eos = true;
+                auto stepped = shelf::runtime::mtp::mtp_spec_step_batch(
+                    mtp.batch,
+                    std::span<const shelf::runtime::mtp::MtpSpecBatchSlot>(&slot, 1u));
+                if (!stepped.ok()) return stepped.status();
+                if (!stepped.value().slots.empty()) {
+                    pending_tok = stepped.value().slots[0].pending_token;
+                }
+                return Status::make_ok();
+            };
+            int32_t pending_tok = dummy;
+            wst = run_warm_step(mtp.drafts, mtp.drafts + 4u, pending_tok);
+            if (wst.ok() && mtp.drafts > 1u) {
+                wst = run_warm_step(1u, 2u, pending_tok);
+            }
+            if (wst.ok()) {
+                wst = run_warm_step(0u, 1u, pending_tok);
+            }
+        }
+        const hipError_t sync_err = hipStreamSynchronize(state.stream());
+        const Status reset_st =
+            shelf::runtime::mtp::mtp_drafter_reset_sequence(drafter, state.stream());
+        drafter.sampling = saved_sampling;
+        const Status rel_st =
+            shelf::state::release_paged_sequence_state(sequence, state.stream());
+        if (sync_err != hipSuccess) {
+            return Status::hip_error("mtp verify warmup sync",
+                                     hipGetErrorString(sync_err), __FILE__, __LINE__);
+        }
+        if (!reset_st.ok()) return reset_st;
+        if (!rel_st.ok()) return rel_st;
+        return wst;
     }
 
     void mtp_flush_deferred_warmups(std::vector<ServeEvent>& events) {
@@ -1543,8 +1641,7 @@ struct ServeController::Impl {
             drafter.sampling.temperature != 0.0f ||
             drafter.sampling.langmix_guard_flags != 0u ||
             shelf::runtime::ja_langmix_guard_enabled() ||
-            shelf::runtime::logit_bias_enabled() ||
-            (!request.thinking_closed && runtime::thinking_budget_enabled(request.thinking))) {
+            shelf::runtime::logit_bias_enabled()) {
             return false;
         }
         const uint32_t eff_budget = mtp_effective_verify_budget();
@@ -1569,6 +1666,23 @@ struct ServeController::Impl {
         if (stop_pending) return false;
 
         uint32_t step_remaining = std::min(remaining, room);
+        int32_t thinking_stop_token = -1;
+        if (!request.thinking_closed && runtime::thinking_budget_enabled(request.thinking)) {
+            const bool in_soft_close =
+                !request.thinking.soft_close_tokens.empty() &&
+                request.soft_close_index > 0u;
+            if (in_soft_close || request.generated >= request.thinking.tokens ||
+                drafter.sampling.presence_penalty != 0.0f) {
+                return false;
+            }
+            const uint32_t allowance = request.thinking.tokens - request.generated;
+            if (allowance < std::max<uint32_t>(3u, drafter.num_drafts + 1u)) return false;
+            if (request.pending_token == request.thinking.close_token) return false;
+            step_remaining = std::min(step_remaining, allowance);
+            thinking_stop_token = request.thinking.close_token;
+        }
+        const int32_t post_stop_token = request.post_thinking.stop_after_token();
+        if (post_stop_token >= 0 && request.pending_token == post_stop_token) return false;
         const bool has_extra_spec_state =
             target.qsa_state_pool != nullptr || target.ple_conv_state_pool != nullptr;
         if (request.prefix_capture != 0u && state.config_.page_tokens != 0u) {
@@ -1620,7 +1734,11 @@ struct ServeController::Impl {
             if (1u > mtp.max_verify_chunks_per_round) mtp.max_verify_chunks_per_round = 1u;
             if (1u > mtp.max_active_requests) mtp.max_active_requests = 1u;
             for (uint32_t t = 0u; t < emitted_count; ++t) {
-                const int32_t token = emitted_ptr[t];
+                int32_t token = emitted_ptr[t];
+                if (request.thinking.tokens != 0u && !request.thinking_closed) {
+                    token = runtime::enforce_thinking_budget(request.thinking, request.thinking_closed,
+                                                            request.soft_close_index, request.generated, token);
+                }
                 request.pending_token = token;
                 push_token(events, request.external_id, token);
                 request.generated_ids.push_back(token);
@@ -1668,7 +1786,10 @@ struct ServeController::Impl {
 
         const uint32_t mcu_mode = serve_mcu_mtp_mode();
         if (mcu_mode == 2u) {
-            if (request.post_thinking.stop_after_token() < 0 && step_remaining >= 3u &&
+            if (!target.is_resident_mcu_mtp_active() && step_remaining < 12u) {
+                return false;
+            }
+            if (step_remaining >= std::max<uint32_t>(3u, drafter.num_drafts + 1u) &&
                 (drafter.num_drafts == 2u || drafter.num_drafts == 3u)) {
                 const uint32_t auto_rounds_before = drafter.timing.mcu_auto_rounds;
                 const uint32_t rounds_before = drafter.timing.rounds;
@@ -1678,9 +1799,12 @@ struct ServeController::Impl {
                 shelf::Result<shelf::runtime::mtp::MtpAutonomousOutput> auto_res =
                     shelf::runtime::mtp::MtpAutonomousOutput{};
                 {
+                    ScopedMcuStopTokensGuard stop_guard(
+                        target.config.stop_tokens, request.ignore_eos,
+                        thinking_stop_token, post_stop_token);
+                    if (!stop_guard.ok) return false;
                     ScopedBatchRank0Borrow borrow(drafter, mtp.batch.ranks.front(),
                                                   mtp.c1_commit_request, request.generated_ids);
-                    ScopedIgnoreEosGuard eos_guard(target.config.stop_tokens, request.ignore_eos);
                     ScopedMcuMtpBurstGuard burst_guard(target, serve_mcu_mtp_burst_rounds());
                     auto_res = shelf::runtime::mtp::mtp_spec_step_autonomous(
                         drafter, target, *request.sequence, request.pending_token,
@@ -1722,12 +1846,14 @@ struct ServeController::Impl {
         shelf::Result<shelf::runtime::mtp::MtpIterationOutput> step_res =
             shelf::runtime::mtp::MtpIterationOutput{};
         {
+            ScopedMcuStopTokensGuard stop_guard(
+                target.config.stop_tokens, request.ignore_eos, thinking_stop_token);
+            if (!stop_guard.ok) return false;
             ScopedBatchRank0Borrow borrow(drafter, mtp.batch.ranks.front(),
                                           mtp.c1_commit_request, request.generated_ids);
-            ScopedIgnoreEosGuard eos_guard(target.config.stop_tokens, request.ignore_eos);
             step_res = shelf::runtime::mtp::mtp_spec_step(
                 drafter, target, *request.sequence, request.pending_token, step_remaining,
-                nullptr, request.post_thinking.stop_after_token(), nullptr);
+                nullptr, post_stop_token, nullptr);
         }
         if (!step_res.ok()) {
             fail_request("mtp c1 mcu step failed: " + step_res.status().message());

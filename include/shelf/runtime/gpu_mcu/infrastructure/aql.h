@@ -592,6 +592,7 @@ public:
     Status shutdown() noexcept;
 
 private:
+    friend class GpuMcuFsm;
     struct Internal;
     static Result<GpuMcuAqlQueue> create_impl(
         int device,
@@ -630,6 +631,7 @@ public:
     Status shutdown() noexcept;
 
 private:
+    friend class GpuMcuFsm;
     struct Internal;
     explicit GpuMcuAqlCodeObject(Internal* impl) noexcept : impl_(impl) {}
     void move_from(GpuMcuAqlCodeObject&& other) noexcept;

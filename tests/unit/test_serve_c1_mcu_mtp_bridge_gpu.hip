@@ -5,6 +5,7 @@
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/model_policy.h>
 #include <shelf/models/qwen4/model/mcu_mtp_verify.h>
+#include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
 
 #include <hip/hip_runtime.h>
 
@@ -228,8 +229,18 @@ int main() {
     const std::vector<int32_t> prompt_a = make_prompt(128u, 1);
     const std::vector<int32_t> prompt_b = make_prompt(96u, 77);
     const std::vector<int32_t> prompt_long = make_prompt(2048u, 333);
+    const std::vector<int32_t> prompt_think = {
+        248045, 846, 198, 21483, 520, 2923, 539, 2923, 279, 2542, 314, 30308,
+        14377, 220, 16, 61, 17, 478, 220, 17, 61, 17, 478, 2423, 478, 307, 61,
+        17, 539, 35826, 321, 1179, 2873, 264, 2708, 61446, 1534, 15673, 440,
+        264, 33625, 3010, 364, 307, 28, 16, 15, 13, 248046, 198, 248045, 74455,
+        198, 248068, 198
+    };
 
     {
+        const uint64_t fsm_creates_before =
+            shelf::runtime::gpu_mcu::GpuMcuFsm::aql_create_count();
+        const uint64_t fsm_starts_before = shelf::qwen4::mcu_mtp_verify_fsm_start_count();
         ComputeConfig cfg = make_qwen4_config(model_dir, true, 4096u, 4u);
         auto sess_res = ComputeSession::create_borrowed(cfg, *loaded_model, *arena, stream);
         check(sess_res.ok(), "MTP ComputeSession::create_borrowed");
@@ -243,6 +254,10 @@ int main() {
         auto session = sess_res.release();
         check(!shelf::qwen4::mcu_mtp_verify_resident_active(),
               "MCU MTP FSM is lazy (not resident before first c=1 decode)");
+        check(shelf::runtime::gpu_mcu::GpuMcuFsm::aql_create_count() == fsm_creates_before + 1u,
+              "Persistent FSM created once in init()");
+        check(shelf::qwen4::mcu_mtp_verify_fsm_start_count() == fsm_starts_before,
+              "Persistent FSM not started before first c=1 decode");
 
         ServeConfig scfg;
         scfg.mtp_enabled = true;
@@ -259,6 +274,14 @@ int main() {
             return 1;
         }
         auto serve = ctrl_res.release();
+        check(!shelf::qwen4::mcu_mtp_verify_resident_active(),
+              "Startup verify warmup leaves MCU MTP FSM idle");
+        const auto initial = serve->spec_stats();
+        check(initial.rounds == 0u && initial.accepted_drafts == 0u &&
+                  initial.emitted_tokens == 0u && initial.serve_mcu_mtp_rounds == 0u &&
+                  initial.serve_mcu_mtp_verify_rounds == 0u && initial.proposed_drafts == 0u,
+              "Startup verify warmup leaves all request counters at zero");
+        check_zero_leaks(*session, "Startup verify warmup: zero leaks (0,0,0)");
         ServePrefillHooks hooks{};
 
         {
@@ -477,7 +500,7 @@ int main() {
             check_zero_leaks(*session, "Scenario 6: zero leaks (0,0,0)");
         }
 
-        for (uint32_t n = 1u; n <= 3u; ++n) {
+        for (uint32_t n : {1u, 2u, 3u, 8u, 11u}) {
             const auto before = serve->spec_stats().serve_mcu_mtp_rounds;
             ServeRequestSpec req;
             req.request_id = 50 + n;
@@ -503,6 +526,228 @@ int main() {
                       !shelf::qwen4::mcu_mtp_verify_resident_active(), "No autonomous tail");
             check_zero_leaks(*session, "Short generation: zero leaks");
         }
+
+        auto run_regular_ref = [&](int64_t req_id, int64_t peer_id,
+                                   ServeRequestSpec spec) -> RequestRun {
+            spec.request_id = req_id;
+            ServeRequestSpec peer;
+            peer.request_id = peer_id;
+            peer.input_ids = prompt_b;
+            peer.max_new_tokens = spec.max_new_tokens + 64u;
+            peer.sampling.temperature = 0.0f;
+            peer.ignore_eos = true;
+            std::unordered_map<int64_t, RequestRun> runs;
+            std::vector<ServeEvent> events;
+            const auto a0 = serve->admit(spec, hooks, events);
+            const auto a1 = serve->admit(peer, hooks, events);
+            check(a0.ok() && a0.value().accepted && a1.ok() && a1.value().accepted,
+                  "Thinking reference c=2 admitted");
+            collect_events(events, runs);
+            while (serve->busy()) {
+                events.clear();
+                serve->step(events);
+                collect_events(events, runs);
+                if (runs[req_id].done && !runs[peer_id].done) {
+                    events.clear();
+                    (void)serve->cancel(peer_id, events);
+                    collect_events(events, runs);
+                }
+            }
+            return runs[req_id];
+        };
+
+        {
+            const auto before = serve->spec_stats().serve_mcu_mtp_rounds;
+            ServeRequestSpec spec;
+            spec.request_id = 68;
+            spec.input_ids = prompt_think;
+            spec.max_new_tokens = 29u;
+            spec.sampling.temperature = 0.0f;
+            spec.sampling.presence_penalty = 1.0f;
+            spec.thinking.tokens = 24u;
+            spec.thinking.close_token = 248069;
+            spec.ignore_eos = true;
+            std::unordered_map<int64_t, RequestRun> runs;
+            std::vector<ServeEvent> events;
+            const auto adm = serve->admit(spec, hooks, events);
+            check(adm.ok() && adm.value().accepted, "Thinking with presence penalty admitted");
+            collect_events(events, runs);
+            while (serve->busy()) {
+                events.clear();
+                serve->step(events);
+                collect_events(events, runs);
+            }
+            check(runs[68].done && !runs[68].error && runs[68].streamed.size() == 29u &&
+                      runs[68].streamed[24] == spec.thinking.close_token &&
+                      serve->spec_stats().serve_mcu_mtp_rounds == before,
+                  "Presence penalty and short answer stay on regular MTP");
+            check_zero_leaks(*session, "Presence penalty: zero leaks (0,0,0)");
+        }
+
+        std::vector<int32_t> ref_think_tokens;
+        {
+            const int32_t close_tok = 248069;
+            ServeRequestSpec base_req;
+            base_req.input_ids = prompt_think;
+            base_req.max_new_tokens = 96u;
+            base_req.sampling.temperature = 0.0f;
+            base_req.ignore_eos = true;
+            base_req.thinking.tokens = 64u;
+            base_req.thinking.close_token = close_tok;
+
+            const RequestRun ref_hard = run_regular_ref(70, 71, base_req);
+            check(!ref_hard.error && ref_hard.done && ref_hard.done_tokens.size() == 96u,
+                  "Scenario 8a: regular MTP hard-close thinking reference completed");
+            ref_think_tokens = ref_hard.done_tokens;
+
+            const uint64_t rounds_before = serve->spec_stats().serve_mcu_mtp_rounds;
+            uint64_t rounds_during_think = 0u;
+            uint64_t rounds_after_think = 0u;
+            ServeRequestSpec c1_req = base_req;
+            c1_req.request_id = 72;
+            std::unordered_map<int64_t, RequestRun> runs;
+            std::vector<ServeEvent> events;
+            const auto adm = serve->admit(c1_req, hooks, events);
+            check(adm.ok() && adm.value().accepted, "Scenario 8a: admit c=1 hard-close thinking");
+            collect_events(events, runs);
+            while (serve->busy()) {
+                const uint64_t r0 = serve->spec_stats().serve_mcu_mtp_rounds;
+                const std::size_t emitted_before = runs[72].streamed.size();
+                events.clear();
+                serve->step(events);
+                collect_events(events, runs);
+                const uint64_t dr = serve->spec_stats().serve_mcu_mtp_rounds - r0;
+                if (emitted_before < 64u) rounds_during_think += dr;
+                else rounds_after_think += dr;
+            }
+            const auto& r = runs[72];
+            check(!r.error && r.done && r.finish_reason == ref_hard.finish_reason &&
+                      r.streamed == r.done_tokens && r.done_tokens == ref_hard.done_tokens &&
+                      r.done_tokens.size() > 64u && r.done_tokens[64u] == close_tok,
+                  "Scenario 8a: c=1 hard-close thinking exact parity with regular MTP");
+            check(serve->spec_stats().serve_mcu_mtp_rounds > rounds_before &&
+                      rounds_during_think > 0u && rounds_after_think > 0u,
+                  "Scenario 8a: GPU-MCU MTP fired in both thinking and answer phases");
+            check(!shelf::qwen4::mcu_mtp_verify_resident_active(),
+                  "Scenario 8a: MCU MTP FSM released on idle");
+            check_zero_leaks(*session, "Scenario 8a: zero leaks (0,0,0)");
+        }
+
+        {
+            const int32_t close_tok = 248069;
+            ServeRequestSpec base_req;
+            base_req.input_ids = prompt_think;
+            base_req.max_new_tokens = 96u;
+            base_req.sampling.temperature = 0.0f;
+            base_req.ignore_eos = true;
+            base_req.thinking.tokens = 64u;
+            base_req.thinking.close_token = close_tok;
+            base_req.thinking.soft_close_tokens = {198, close_tok};
+
+            const RequestRun ref_soft = run_regular_ref(73, 74, base_req);
+            check(!ref_soft.error && ref_soft.done && ref_soft.done_tokens.size() == 96u,
+                  "Scenario 8b: regular MTP soft-close thinking reference completed");
+
+            uint64_t rounds_during_think = 0u;
+            uint64_t rounds_after_think = 0u;
+            ServeRequestSpec c1_req = base_req;
+            c1_req.request_id = 75;
+            std::unordered_map<int64_t, RequestRun> runs;
+            std::vector<ServeEvent> events;
+            const auto adm = serve->admit(c1_req, hooks, events);
+            check(adm.ok() && adm.value().accepted, "Scenario 8b: admit c=1 soft-close thinking");
+            collect_events(events, runs);
+            while (serve->busy()) {
+                const uint64_t r0 = serve->spec_stats().serve_mcu_mtp_rounds;
+                const std::size_t emitted_before = runs[75].streamed.size();
+                events.clear();
+                serve->step(events);
+                collect_events(events, runs);
+                const uint64_t dr = serve->spec_stats().serve_mcu_mtp_rounds - r0;
+                if (emitted_before < 64u) rounds_during_think += dr;
+                else rounds_after_think += dr;
+            }
+            const auto& r = runs[75];
+            check(!r.error && r.done && r.finish_reason == ref_soft.finish_reason &&
+                      r.streamed == r.done_tokens && r.done_tokens == ref_soft.done_tokens &&
+                      r.done_tokens.size() > 65u && r.done_tokens[64u] == 198 &&
+                      r.done_tokens[65u] == close_tok,
+                  "Scenario 8b: c=1 soft-close thinking exact parity with regular MTP");
+            check(rounds_during_think > 0u && rounds_after_think > 0u,
+                  "Scenario 8b: GPU-MCU MTP fired in both thinking and answer phases");
+            check(!shelf::qwen4::mcu_mtp_verify_resident_active(),
+                  "Scenario 8b: MCU MTP FSM released on idle");
+            check_zero_leaks(*session, "Scenario 8b: zero leaks (0,0,0)");
+        }
+
+        if (ref_think_tokens.size() >= 48u) {
+            int32_t natural_close = -1;
+            for (std::size_t idx = 14u; idx < 28u && natural_close < 0; ++idx) {
+                const int32_t cand = ref_think_tokens[idx];
+                const bool in_prompt =
+                    std::find(prompt_think.begin(), prompt_think.end(), cand) != prompt_think.end();
+                const bool earlier =
+                    std::find(ref_think_tokens.begin(), ref_think_tokens.begin() + idx, cand) !=
+                    ref_think_tokens.begin() + idx;
+                if (!in_prompt && !earlier) natural_close = cand;
+            }
+            check(natural_close >= 0, "Scenario 8c: found unique natural close token in ref_think_tokens");
+            if (natural_close >= 0) {
+                ServeRequestSpec base_req;
+                base_req.input_ids = prompt_think;
+                base_req.max_new_tokens = 48u;
+                base_req.sampling.temperature = 0.0f;
+                base_req.ignore_eos = true;
+                base_req.thinking.tokens = 36u;
+                base_req.thinking.close_token = natural_close;
+                base_req.post_thinking.enabled = true;
+                base_req.post_thinking.close_token = natural_close;
+                base_req.post_thinking.sampling.temperature = 0.0f;
+
+                const RequestRun ref_nat = run_regular_ref(76, 77, base_req);
+                check(!ref_nat.error && ref_nat.done && ref_nat.done_tokens.size() == 48u,
+                      "Scenario 8c: regular MTP natural-close reference completed");
+
+                ServeRequestSpec c1_req = base_req;
+                c1_req.request_id = 78;
+                std::unordered_map<int64_t, RequestRun> runs;
+                std::vector<ServeEvent> events;
+                const auto adm = serve->admit(c1_req, hooks, events);
+                check(adm.ok() && adm.value().accepted, "Scenario 8c: admit c=1 natural-close thinking");
+                collect_events(events, runs);
+                bool saw_natural_close_resident = false;
+                uint64_t rounds_before_close = serve->spec_stats().serve_mcu_mtp_rounds;
+                uint64_t rounds_at_close = 0u;
+                while (serve->busy()) {
+                    events.clear();
+                    serve->step(events);
+                    collect_events(events, runs);
+                    if (!saw_natural_close_resident &&
+                        std::find(runs[78].streamed.begin(), runs[78].streamed.end(), natural_close) !=
+                            runs[78].streamed.end()) {
+                        check(runs[78].streamed.back() == natural_close,
+                              "Scenario 8c: first burst containing the close ends at the close");
+                        saw_natural_close_resident = shelf::qwen4::mcu_mtp_verify_resident_active();
+                        rounds_at_close = serve->spec_stats().serve_mcu_mtp_rounds;
+                    }
+                }
+                const auto& r = runs[78];
+                check(!r.error && r.done && r.finish_reason == ref_nat.finish_reason &&
+                          r.streamed == r.done_tokens && r.done_tokens == ref_nat.done_tokens,
+                      "Scenario 8c: c=1 natural-close thinking exact parity with regular MTP");
+                check(saw_natural_close_resident && rounds_at_close > rounds_before_close &&
+                          serve->spec_stats().serve_mcu_mtp_rounds > rounds_at_close,
+                      "Scenario 8c: natural close kept FSM resident and ran MCU in both phases");
+                check(!shelf::qwen4::mcu_mtp_verify_resident_active(),
+                      "Scenario 8c: MCU MTP FSM released on idle");
+                check_zero_leaks(*session, "Scenario 8c: zero leaks (0,0,0)");
+            }
+        }
+
+        check(shelf::runtime::gpu_mcu::GpuMcuFsm::aql_create_count() == fsm_creates_before + 1u,
+              "Zero HSA queue / HSACO recreations across all requests and transitions");
+        check(shelf::qwen4::mcu_mtp_verify_fsm_start_count() >= fsm_starts_before + 5u,
+              "Persistent FSM performed multiple lightweight start/stop cycles");
 
         serve->write_final_stats();
         serve.reset();

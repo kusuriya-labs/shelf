@@ -50,6 +50,7 @@ constexpr uint32_t kMtpVerifyGrid = krn::kQwen4_35bGrid;
 constexpr uint32_t kMtpEmittedRingCap = 512u;
 
 std::atomic<uint32_t> g_active_mcu_mtp_fsms{0u};
+std::atomic<uint64_t> g_mcu_mtp_fsm_start_count{0u};
 
 inline uint64_t host_ngram_splitmix64(uint64_t x) noexcept {
     x += 0x9e3779b97f4a7c15ULL;
@@ -274,7 +275,8 @@ struct McuMtpVerifyRuntime {
     hipStream_t copy_stream = nullptr;
     mcu::GpuMcuCuPartition partition;
     mcu::GpuMcuAqlQueue queue;
-    mcu::GpuMcuFsmConfig fsm_cfg{};
+    bool upload_pending = false;
+    hipStream_t upload_stream = nullptr;
     mcu::GpuMcuAqlCodeObject co_verify_rotg4;
     mcu::GpuMcuAqlCodeObject co_verify_bf16;
     mcu::GpuMcuAqlCodeObject co_verify_fp8;
@@ -307,6 +309,8 @@ struct McuMtpVerifyRuntime {
     uint32_t* signals_dev = nullptr;
 
     McuMtpVerifyPayload* dev_payload = nullptr;
+    McuMtpVerifyPayload* host_payload_staging = nullptr;
+    mcu::McuRuntimeNodeBinding* host_bindings_staging = nullptr;
     krn::Qwen4_35bCtrl* dev_ctrl_g124 = nullptr;
     krn::Qwen4_35bCtrl* dev_draft_ctrl = nullptr;
     krn::Qwen4_35bVerifyCtrl* dev_draft_verify_ctrl = nullptr;
@@ -474,6 +478,11 @@ struct McuMtpVerifyRuntime {
             hipHostGetDevicePointer(reinterpret_cast<void**>(&signals_dev),
                                     signals_host, 0u) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&dev_payload), sizeof(McuMtpVerifyPayload)) != hipSuccess ||
+            hipHostMalloc(reinterpret_cast<void**>(&host_payload_staging), sizeof(McuMtpVerifyPayload),
+                          hipHostMallocDefault) != hipSuccess ||
+            hipHostMalloc(reinterpret_cast<void**>(&host_bindings_staging),
+                          kMtpPlanNodes * sizeof(mcu::McuRuntimeNodeBinding),
+                          hipHostMallocDefault) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&dev_ctrl_g124), sizeof(krn::Qwen4_35bCtrl)) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&dev_draft_ctrl), sizeof(krn::Qwen4_35bCtrl)) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&dev_draft_verify_ctrl), sizeof(krn::Qwen4_35bVerifyCtrl)) != hipSuccess ||
@@ -727,22 +736,37 @@ struct McuMtpVerifyRuntime {
         cfg.external_pc_range = signals_dev + 4;
         cfg.device_run_ctx = device_run_ctx;
         cfg.external_signal_agent_scope = 0u;
-        fsm_cfg = cfg;
+        std::construct_at(host_payload_staging);
+        std::uninitialized_value_construct_n(host_bindings_staging, kMtpPlanNodes);
+        auto f = mcu::GpuMcuFsm::create_aql(device, partition.hsa_control_cu_mask_view());
+        if (!f.ok()) {
+            (void)shutdown();
+            return f.status();
+        }
+        fsm = f.release();
+        if (const Status st = fsm.configure(cfg); !st.ok()) {
+            (void)shutdown();
+            return st;
+        }
         initialized = true;
         return Status::make_ok();
     }
 
     Status ensure_fsm_started() {
-        if (!initialized) {
+        if (!initialized || !fsm.valid() || fsm.poisoned()) {
             return Status::invalid_state("mcu mtp verify runtime not initialized",
                                          __FILE__, __LINE__);
         }
-        if (fsm.valid()) {
-            if (fsm_counted && fsm.running()) return Status::make_ok();
+        if (fsm_counted) {
+            if (fsm.running()) return Status::make_ok();
             return Status::invalid_state("mcu mtp fsm is not running", __FILE__, __LINE__);
+        }
+        if (fsm.launched()) {
+            return Status::invalid_state("mcu mtp fsm already launched", __FILE__, __LINE__);
         }
         host_epoch = 0u;
         std::memset(signals_host, 0, 8u * sizeof(uint32_t));
+        std::atomic_thread_fence(std::memory_order_release);
         *host_accept_out = mcu::McuMtpAcceptOutput{};
         if (hipMemsetAsync(chain_counter, 0, 2u * sizeof(uint64_t), copy_stream) != hipSuccess ||
             hipMemsetAsync(completions, 0, 4u * sizeof(mcu::GpuMcuDeviceCompletion),
@@ -753,31 +777,36 @@ struct McuMtpVerifyRuntime {
             return Status::hip_error("hipMemsetAsync(mcu mtp fsm reset)", "reset failed",
                                      __FILE__, __LINE__);
         }
-        auto f = mcu::GpuMcuFsm::create_aql(device, partition.hsa_control_cu_mask_view());
-        if (!f.ok()) return f.status();
-        fsm = f.release();
-        if (const Status st = fsm.configure(fsm_cfg); !st.ok()) {
-            const auto released = release_fsm();
-            return released.ok() ? st : released;
-        }
         g_active_mcu_mtp_fsms.fetch_add(1u, std::memory_order_release);
         fsm_counted = true;
         if (const Status st = fsm.start(); !st.ok()) {
             const auto released = release_fsm();
             return released.ok() ? st : released;
         }
+        g_mcu_mtp_fsm_start_count.fetch_add(1u, std::memory_order_relaxed);
         return Status::make_ok();
     }
 
     Status release_fsm() noexcept {
         if (!fsm.valid()) return Status::make_ok();
-        const Status st = fsm.shutdown(&queue);
-        if (!st.ok()) initialized = false;
-        if (!fsm.valid() && fsm_counted) {
+        const Status st = fsm.stop(&queue);
+        if (!st.ok()) {
+            initialized = false;
+            return st;
+        }
+        if (upload_pending) {
+            const hipError_t sync = hipStreamSynchronize(upload_stream);
+            if (sync != hipSuccess) {
+                return Status::hip_error("hipStreamSynchronize(mcu mtp upload)",
+                                         hipGetErrorString(sync), __FILE__, __LINE__);
+            }
+            upload_pending = false;
+        }
+        if (fsm_counted) {
             fsm_counted = false;
             g_active_mcu_mtp_fsms.fetch_sub(1u, std::memory_order_release);
         }
-        return st;
+        return Status::make_ok();
     }
 
     Status shutdown() noexcept {
@@ -785,6 +814,8 @@ struct McuMtpVerifyRuntime {
         auto note = [&](Status s) { if (!s.ok() && first.ok()) first = s; };
         if (fsm.valid()) {
             note(release_fsm());
+            if (fsm.launched() || upload_pending) return first;
+            note(fsm.shutdown(&queue));
             if (fsm.valid()) return first;
         }
         if (copy_stream != nullptr) {
@@ -865,6 +896,17 @@ struct McuMtpVerifyRuntime {
         free_host(signals_host, signals_dev);
         free_host(host_accept_out, dev_accept_out);
         free_host(host_emitted_ring, dev_emitted_ring);
+        auto free_host_only = [&](auto*& host) {
+            if (host == nullptr) return;
+            const auto err = hipHostFree(host);
+            if (err != hipSuccess) {
+                note(Status::hip_error("hipHostFree(mcu mtp staging)", hipGetErrorString(err),
+                                       __FILE__, __LINE__));
+            }
+            host = nullptr;
+        };
+        free_host_only(host_payload_staging);
+        free_host_only(host_bindings_staging);
         note(co_verify_fp8.shutdown());
         note(co_ple_gather.shutdown());
         note(co_hs_fwd_r1.shutdown());
@@ -967,6 +1009,10 @@ bool mcu_mtp_verify_enabled() noexcept {
 
 bool mcu_mtp_verify_resident_active() noexcept {
     return g_active_mcu_mtp_fsms.load(std::memory_order_acquire) != 0u;
+}
+
+uint64_t mcu_mtp_verify_fsm_start_count() noexcept {
+    return g_mcu_mtp_fsm_start_count.load(std::memory_order_relaxed);
 }
 
 bool mcu_in_wgp_env_constraints_enabled() noexcept {
@@ -1114,6 +1160,11 @@ Status release_qwen4_35b_mcu_mtp_verify(void* runtime) noexcept {
     return rt->release_fsm();
 }
 
+bool is_qwen4_35b_mcu_mtp_verify_resident(void* runtime) noexcept {
+    const auto* rt = static_cast<const McuMtpVerifyRuntime*>(runtime);
+    return rt != nullptr && rt->fsm_counted && rt->fsm.running();
+}
+
 uint32_t set_qwen4_35b_mcu_mtp_max_loop_rounds(void* runtime, uint32_t max_rounds) noexcept {
     auto* rt = static_cast<McuMtpVerifyRuntime*>(runtime);
     if (rt == nullptr) return 0u;
@@ -1183,7 +1234,10 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     int device = 0;
     if (hipGetDevice(&device) != hipSuccess) return false;
     auto* rt = static_cast<McuMtpVerifyRuntime*>(tail->runtime);
-    if (rt == nullptr || rt->device != device || !rt->initialized) return false;
+    if (rt == nullptr || rt->device != device || !rt->initialized ||
+        rt->host_payload_staging == nullptr || rt->host_bindings_staging == nullptr) {
+        return false;
+    }
 
     const uint32_t rows = ctx.actual_rows;
     const uint32_t vocab = lm_w->rows;
@@ -1204,7 +1258,8 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     const std::size_t need_scratch = krn::head_screen_scratch_bytes(rows, vocab, hidden, hot);
     if (need_scratch == 0u || need_scratch > rt->hs_scratch_bytes) return false;
 
-    McuMtpVerifyPayload p{};
+    McuMtpVerifyPayload& p = *rt->host_payload_staging;
+    p = McuMtpVerifyPayload{};
     p.verify_args = base_verify_args;
     p.verify_args.ctrl = rt->dev_ctrl_g124;
 
@@ -1969,7 +2024,8 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         base_verify_args.kv_dtype == krn::KVCacheDType::ROTG4 ? 0u
         : (base_verify_args.kv_dtype == krn::KVCacheDType::FP8_E4M3 ? 13u : 1u);
 
-    std::array<mcu::McuRuntimeNodeBinding, kMtpPlanNodes> h_bind{};
+    auto* h_bind = rt->host_bindings_staging;
+    std::fill_n(h_bind, kMtpPlanNodes, mcu::McuRuntimeNodeBinding{});
     for (uint32_t i = 0u; i < kMtpPlanNodes; ++i) {
         h_bind[i].enabled = 1u;
         h_bind[i].variant_override = 0xFFFFFFFFu;
@@ -2041,10 +2097,21 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
                                      __FILE__, __LINE__);
         }
     }
-    if (hipMemcpyAsync(rt->dev_payload, &p, sizeof(p), hipMemcpyHostToDevice, stream) != hipSuccess ||
-        hipMemcpyAsync(rt->bindings, h_bind.data(), sizeof(h_bind), hipMemcpyHostToDevice, stream) != hipSuccess ||
-        hipStreamSynchronize(stream) != hipSuccess) {
-        return Status::hip_error("hipMemcpyAsync/Sync(mcu mtp verify)", "upload failed",
+    hipError_t upload = hipMemcpyAsync(rt->dev_payload, &p, sizeof(p),
+                                       hipMemcpyHostToDevice, stream);
+    if (upload == hipSuccess) {
+        upload = hipMemcpyAsync(rt->bindings, h_bind,
+                                kMtpPlanNodes * sizeof(mcu::McuRuntimeNodeBinding),
+                                hipMemcpyHostToDevice, stream);
+    }
+    const hipError_t sync = hipStreamSynchronize(stream);
+    if (sync != hipSuccess || upload != hipSuccess) {
+        rt->initialized = false;
+        rt->upload_pending = sync != hipSuccess;
+        rt->upload_stream = stream;
+        if (const auto stopped = rt->release_fsm(); !stopped.ok()) return stopped;
+        return Status::hip_error("hipMemcpyAsync/Sync(mcu mtp verify)",
+                                 hipGetErrorString(sync != hipSuccess ? sync : upload),
                                  __FILE__, __LINE__);
     }
 

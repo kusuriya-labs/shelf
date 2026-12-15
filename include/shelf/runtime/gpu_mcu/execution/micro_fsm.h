@@ -252,7 +252,7 @@ McuKernelVariantDesc make_probe_variant(
 class GpuMcuFsm {
 public:
     GpuMcuFsm() = default;
-    ~GpuMcuFsm() noexcept { (void)shutdown(); }
+    ~GpuMcuFsm() noexcept;
 
     GpuMcuFsm(const GpuMcuFsm&) = delete;
     GpuMcuFsm& operator=(const GpuMcuFsm&) = delete;
@@ -263,8 +263,11 @@ public:
     static Result<GpuMcuFsm> create(int device, hipStream_t control_stream);
     static Result<GpuMcuFsm> create_aql(int device, AqlCuMaskView control_cu_mask);
     static Result<std::size_t> kernel_local_bytes();
+    static uint64_t aql_create_count() noexcept;
 
     bool valid() const noexcept { return host_state_ != nullptr; }
+    bool launched() const noexcept { return launched_; }
+    bool poisoned() const noexcept { return poisoned_; }
 
     Status configure(const GpuMcuFsmConfig& config);
     Status start();
@@ -296,6 +299,7 @@ public:
 
     Status request_stop();
     Status wait_stopped(uint32_t timeout_ms);
+    Status stop(GpuMcuAqlQueue* workers = nullptr) noexcept;
     Status shutdown(GpuMcuAqlQueue* workers = nullptr) noexcept;
 
     GpuMcuFsmState* device_state() const noexcept { return device_state_; }
@@ -316,6 +320,7 @@ private:
     uint32_t lds_bytes_ = 0;
     uint64_t requested_runs_ = 0;
     bool launched_ = false;
+    bool poisoned_ = false;
 };
 
 }
