@@ -2057,8 +2057,31 @@ Result<StepResult> ContinuousBatcher::step() {
     std::array<uint32_t, gpu_mcu::kMultiReqPrimaryMaxConcurrency> mcu_burst_base_pos;
     std::array<uint32_t, gpu_mcu::kMultiReqPrimaryMaxConcurrency> mcu_burst_old_blocks;
     uint32_t mcu_burst_reserved = 0u;
+    std::vector<uint32_t> mcu_burst_freelist_pages;
     auto rollback_mcu_burst_reservations = [&]() {
         Status first = Status::make_ok();
+        if (armed_burst != nullptr && armed_burst->use_kv_freelist && armed_burst->kv_alloc_count > 0u) {
+            std::array<uint32_t, gpu_mcu::kMultiReqPrimaryMaxConcurrency> added_per_row{};
+            for (uint32_t i = 0u; i < armed_burst->kv_alloc_count && i < gpu_mcu::kMultiReqKvFreeListCap; ++i) {
+                const uint32_t row = armed_burst->kv_alloc_log[i].row;
+                if (row < plan.batch.num_requests) ++added_per_row[row];
+            }
+            for (uint32_t r = 0u; r < plan.batch.num_requests; ++r) {
+                if (added_per_row[r] == 0u) continue;
+                RuntimeRequest* req = resolve(plan.scheduled_requests[r]);
+                if (req != nullptr && req->sequence.is_allocated()) {
+                    const uint32_t base_blks = static_cast<uint32_t>(req->sequence.block_table.size());
+                    const auto st = seq_pool_.clear_blocks(
+                        req->sequence.slot, base_blks, added_per_row[r], stream_);
+                    if (!st.ok() && first.ok()) first = st;
+                }
+            }
+        }
+        for (const uint32_t pg : mcu_burst_freelist_pages) {
+            const auto st = kv_pool_.release(pg);
+            if (!st.ok() && first.ok()) first = st;
+        }
+        mcu_burst_freelist_pages.clear();
         for (uint32_t i = 0u; i < mcu_burst_reserved; ++i) {
             RuntimeRequest* r = resolve(plan.scheduled_requests[i]);
             if (r != nullptr && r->sequence.is_allocated()) {
@@ -2194,18 +2217,39 @@ Result<StepResult> ContinuousBatcher::step() {
             if (need_eos_check && stop_cnt > ::shelf::runtime::gpu_mcu::kMultiReqMaxStopTokens) {
                 all_ok = false;
             }
+            const bool rotg4_sink_active =
+                kv_pool_.dtype() == KVCacheDType::ROTG4 &&
+                kv_pool_.rotg4_format().sink_tokens > 0u;
+            bool any_in_sink = false;
+            if (rotg4_sink_active) {
+                const uint32_t stoks = kv_pool_.rotg4_format().sink_tokens;
+                for (uint32_t r = 0u; r < nreq; ++r) {
+                    RuntimeRequest* req = resolve(plan.scheduled_requests[r]);
+                    if (req != nullptr && req->sequence.position < stoks) {
+                        any_in_sink = true;
+                        break;
+                    }
+                }
+            }
+            const bool use_freelist =
+                gpu_mcu::mcu_batch_kv_freelist_enabled() && !any_in_sink;
             if (all_ok && safe_steps >= 2u) {
                 const uint32_t avail_pages = kv_pool_.num_free_pages();
                 while (safe_steps >= 2u) {
                     uint64_t need_pages = 0u;
+                    uint64_t need_burst_pages = 0u;
                     for (uint32_t r = 0u; r < nreq; ++r) {
                         RuntimeRequest* req = resolve(plan.scheduled_requests[r]);
-                        need_pages += additional_kv_pages(
-                            req->sequence.position,
-                            static_cast<uint32_t>(req->sequence.block_table.size()),
-                            safe_steps, config_.page_tokens);
+                        const uint32_t cur_blks = static_cast<uint32_t>(req->sequence.block_table.size());
+                        const uint32_t add_total = additional_kv_pages(
+                            req->sequence.position, cur_blks, safe_steps, config_.page_tokens);
+                        const uint32_t add_step0 = additional_kv_pages(
+                            req->sequence.position, cur_blks, 1u, config_.page_tokens);
+                        need_pages += add_total;
+                        need_burst_pages += (add_total > add_step0) ? (add_total - add_step0) : 0u;
                     }
-                    if (need_pages <= avail_pages) {
+                    if (need_pages <= avail_pages &&
+                        (!use_freelist || need_burst_pages <= gpu_mcu::kMultiReqKvFreeListCap)) {
                         if (!banker_mode) break;
                         auto projected = build_kv_banker_state();
                         bool banker_ok = true;
@@ -2240,30 +2284,92 @@ Result<StepResult> ContinuousBatcher::step() {
             }
             if (all_ok && safe_steps >= 2u) {
                 bool reserved_ok = true;
-                for (uint32_t r = 0u; r < nreq; ++r) {
-                    RuntimeRequest* req = resolve(plan.scheduled_requests[r]);
-                    mcu_burst_old_blocks[r] = static_cast<uint32_t>(req->sequence.block_table.size());
-                    Status rst = reserve_sequence_append(req->sequence, safe_steps, stream_);
-                    if (!rst.ok()) {
-                        reserved_ok = false;
-                        break;
+                if (use_freelist) {
+                    uint32_t need_burst_pages = 0u;
+                    for (uint32_t r = 0u; r < nreq; ++r) {
+                        RuntimeRequest* req = resolve(plan.scheduled_requests[r]);
+                        mcu_burst_old_blocks[r] = static_cast<uint32_t>(req->sequence.block_table.size());
+                        Status rst = reserve_sequence_append(req->sequence, 1u, stream_);
+                        if (!rst.ok()) {
+                            reserved_ok = false;
+                            break;
+                        }
+                        ++mcu_burst_reserved;
+                        const uint32_t cur_blks = static_cast<uint32_t>(req->sequence.block_table.size());
+                        mcu_burst.row_initial_blocks[r] = cur_blks;
+                        const uint64_t cap_toks =
+                            static_cast<uint64_t>(cur_blks) * config_.page_tokens;
+                        mcu_burst.row_kv_steps_left[r] =
+                            cap_toks > req->sequence.position
+                                ? static_cast<uint32_t>(cap_toks - req->sequence.position)
+                                : 0u;
+                        need_burst_pages += additional_kv_pages(
+                            req->sequence.position, cur_blks, safe_steps, config_.page_tokens);
                     }
-                    ++mcu_burst_reserved;
-                    const uint64_t cap_toks =
-                        static_cast<uint64_t>(req->sequence.block_table.size()) * config_.page_tokens;
-                    mcu_burst.row_kv_steps_left[r] =
-                        cap_toks > req->sequence.position
-                            ? static_cast<uint32_t>(cap_toks - req->sequence.position)
-                            : 0u;
-                }
-                if (reserved_ok) {
-                    mcu_burst.max_burst_steps = safe_steps;
-                    mcu_burst.stop_token_count = need_eos_check ? stop_cnt : 0u;
-                    mcu_burst.has_mcu_ple = need_ple;
-                    armed_burst = &mcu_burst;
+                    if (reserved_ok && need_burst_pages > gpu_mcu::kMultiReqKvFreeListCap) {
+                        reserved_ok = false;
+                    }
+                    if (reserved_ok && need_burst_pages > 0u) {
+                        mcu_burst_freelist_pages.reserve(need_burst_pages);
+                        for (uint32_t i = 0u; i < need_burst_pages; ++i) {
+                            auto pg_res = kv_pool_.allocate();
+                            if (!pg_res.ok()) {
+                                reserved_ok = false;
+                                break;
+                            }
+                            const uint32_t pg = pg_res.release();
+                            mcu_burst_freelist_pages.push_back(pg);
+                            if (rotg4_sink_active) {
+                                Status cst = kv_pool_.clear_sink_device_if_dirty(pg, stream_);
+                                if (!cst.ok()) {
+                                    reserved_ok = false;
+                                    break;
+                                }
+                            }
+                            mcu_burst.kv_freelist_pages[i] = pg;
+                        }
+                    }
+                    if (reserved_ok) {
+                        mcu_burst.use_kv_freelist = true;
+                        mcu_burst.kv_freelist_count = static_cast<uint32_t>(mcu_burst_freelist_pages.size());
+                        mcu_burst.kv_freelist_low_watermark =
+                            mcu_burst.kv_freelist_count > 1u
+                                ? std::max(1u, mcu_burst.kv_freelist_count / 4u)
+                                : 0u;
+                        mcu_burst.max_burst_steps = safe_steps;
+                        mcu_burst.stop_token_count = need_eos_check ? stop_cnt : 0u;
+                        mcu_burst.has_mcu_ple = need_ple;
+                        armed_burst = &mcu_burst;
+                    } else {
+                        const auto st = rollback_mcu_burst_reservations();
+                        if (!st.ok()) return quarantine_outputs(plan, 0, st);
+                    }
                 } else {
-                    const auto st = rollback_mcu_burst_reservations();
-                    if (!st.ok()) return quarantine_outputs(plan, 0, st);
+                    for (uint32_t r = 0u; r < nreq; ++r) {
+                        RuntimeRequest* req = resolve(plan.scheduled_requests[r]);
+                        mcu_burst_old_blocks[r] = static_cast<uint32_t>(req->sequence.block_table.size());
+                        Status rst = reserve_sequence_append(req->sequence, safe_steps, stream_);
+                        if (!rst.ok()) {
+                            reserved_ok = false;
+                            break;
+                        }
+                        ++mcu_burst_reserved;
+                        const uint64_t cap_toks =
+                            static_cast<uint64_t>(req->sequence.block_table.size()) * config_.page_tokens;
+                        mcu_burst.row_kv_steps_left[r] =
+                            cap_toks > req->sequence.position
+                                ? static_cast<uint32_t>(cap_toks - req->sequence.position)
+                                : 0u;
+                    }
+                    if (reserved_ok) {
+                        mcu_burst.max_burst_steps = safe_steps;
+                        mcu_burst.stop_token_count = need_eos_check ? stop_cnt : 0u;
+                        mcu_burst.has_mcu_ple = need_ple;
+                        armed_burst = &mcu_burst;
+                    } else {
+                        const auto st = rollback_mcu_burst_reservations();
+                        if (!st.ok()) return quarantine_outputs(plan, 0, st);
+                    }
                 }
             }
         }
@@ -2345,6 +2451,63 @@ Result<StepResult> ContinuousBatcher::step() {
 
     if (armed_burst != nullptr) {
         const auto& mcu_burst = *armed_burst;
+        if (mcu_burst.use_kv_freelist) {
+            std::vector<uint8_t> used(mcu_burst_freelist_pages.size(), 0u);
+            if (mcu_burst.executed) {
+                const uint32_t ac = mcu_burst.kv_alloc_count;
+                if (ac > mcu_burst_freelist_pages.size() ||
+                    ac + mcu_burst.kv_freelist_remaining != mcu_burst_freelist_pages.size()) {
+                    for (const uint32_t pg : mcu_burst_freelist_pages) (void)kv_pool_.release(pg);
+                    mcu_burst_freelist_pages.clear();
+                    return quarantine_outputs(plan, 0, Status::invalid_state(
+                        "invalid MCU KV freelist accounting", __FILE__, __LINE__));
+                }
+                for (uint32_t i = 0u; i < ac; ++i) {
+                    const auto& e = mcu_burst.kv_alloc_log[i];
+                    RuntimeRequest* req = (e.row < plan.batch.num_requests)
+                        ? resolve(plan.scheduled_requests[e.row])
+                        : nullptr;
+                    std::size_t found_idx = mcu_burst_freelist_pages.size();
+                    for (std::size_t j = 0u; j < mcu_burst_freelist_pages.size(); ++j) {
+                        if (used[j] == 0u && mcu_burst_freelist_pages[j] == e.phys_page) {
+                            found_idx = j;
+                            break;
+                        }
+                    }
+                    if (req == nullptr || req->sequence.slot != e.slot ||
+                        req->sequence.block_table.size() != e.block_idx ||
+                        found_idx == mcu_burst_freelist_pages.size()) {
+                        for (std::size_t j = 0u; j < mcu_burst_freelist_pages.size(); ++j) {
+                            if (used[j] == 0u) (void)kv_pool_.release(mcu_burst_freelist_pages[j]);
+                        }
+                        mcu_burst_freelist_pages.clear();
+                        return quarantine_outputs(plan, 0, Status::invalid_state(
+                            "invalid MCU KV freelist alloc log entry", __FILE__, __LINE__));
+                    }
+                    used[found_idx] = 1u;
+                    req->sequence.block_table.push_back(e.phys_page);
+                }
+            }
+            uint32_t returned_cnt = 0u;
+            Status rel_err = Status::make_ok();
+            for (std::size_t j = 0u; j < mcu_burst_freelist_pages.size(); ++j) {
+                if (used[j] == 0u) {
+                    ++returned_cnt;
+                    const auto st = kv_pool_.release(mcu_burst_freelist_pages[j]);
+                    if (!st.ok() && rel_err.ok()) rel_err = st;
+                }
+            }
+            const uint32_t pool_total = static_cast<uint32_t>(mcu_burst_freelist_pages.size());
+            mcu_burst_freelist_pages.clear();
+            if (!rel_err.ok()) return quarantine_outputs(plan, 0, rel_err);
+            if (std::getenv("SHELF_MCU_KV_FREELIST_STATS") != nullptr && pool_total > 0u) {
+                std::fprintf(stderr,
+                             "MCU_KV_FREELIST: pool=%u alloc=%u returned=%u low_wm_hit=%u steps=%u\n",
+                             pool_total, mcu_burst.kv_alloc_count, returned_cnt,
+                             mcu_burst.kv_freelist_low_watermark_hit,
+                             mcu_burst.executed ? mcu_burst.steps_executed : 1u);
+            }
+        }
         const uint32_t done = mcu_burst.executed ? mcu_burst.steps_executed : 1u;
         for (uint32_t r = 0u; r < plan.batch.num_requests; ++r) {
             RuntimeRequest* req = resolve(plan.scheduled_requests[r]);

@@ -1854,6 +1854,19 @@ std::size_t mtp_wide_workspace_extra_bytes(bool wide_hidden,
 
 }  // namespace
 
+static uint32_t mcu_elastic_k_cap() noexcept {
+    const char* env = std::getenv("SHELF_MCU_MTP_ELASTIC_K");
+    if (env != nullptr && env[0] != '\0') {
+        const unsigned long v = std::strtoul(env, nullptr, 10);
+        if (v >= 2u && v <= 5u) return static_cast<uint32_t>(v);
+    }
+    return 0u;
+}
+
+static uint32_t effective_verify_drafts(const MtpDrafterConfig& options) noexcept {
+    return std::max(options.verify_drafts(), mcu_elastic_k_cap());
+}
+
 std::size_t mtp_drafter_reserve_bytes(const MtpDraftGeometry& geometry,
                                       const MtpDrafterConfig& options,
                                       std::size_t token_row_intermediate,
@@ -1903,16 +1916,17 @@ std::size_t mtp_drafter_reserve_bytes(const MtpDraftGeometry& geometry,
         mtp_executor_geometry(geometry), token_row_intermediate, executor_config, 1u,
         exl3_linear_workspace) + grouped_executor_bytes;
 
+    const std::uint32_t eff_verify = effective_verify_drafts(options);
     const std::size_t hidden_cache =
-        static_cast<std::size_t>(options.verify_drafts() + 1u) * effective_hidden_width * sizeof(bf16_t);
+        static_cast<std::size_t>(eff_verify + 1u) * effective_hidden_width * sizeof(bf16_t);
     const state::GdnStatePoolLayout gdn =
         target_gdn != nullptr ? *target_gdn : draft_gdn;
     std::size_t history = 0u;
     std::size_t compact = 0u;
     if (options.allocate_spec_buffers && !options.serial_verify) {
-        history = static_cast<std::size_t>(options.verify_drafts()) * gdn.num_gdn_states *
+        history = static_cast<std::size_t>(eff_verify) * gdn.num_gdn_states *
             gdn.conv_history_stride * gdn.conv_history * sizeof(bf16_t);
-        const std::uint64_t log_rows = static_cast<std::uint64_t>(options.verify_drafts()) + 1u;
+        const std::uint64_t log_rows = static_cast<std::uint64_t>(eff_verify) + 1u;
         const std::uint64_t vdim =
             static_cast<std::uint64_t>(gdn.num_v_heads) * gdn.head_v;
         const std::uint64_t qkdim =
@@ -2275,7 +2289,8 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
     drafter->max_seq_len = options.max_seq_len;
     drafter->num_drafts = options.num_drafts;
     drafter->configured_drafts = options.num_drafts;
-    drafter->verify_capacity = options.verify_drafts();
+    const std::uint32_t eff_verify = effective_verify_drafts(options);
+    drafter->verify_capacity = eff_verify;
     drafter->hidden_width = input.hidden_width != 0u
         ? input.hidden_width
         : static_cast<std::uint32_t>(input.geometry.hidden_size);
@@ -2350,7 +2365,7 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
         return status;
     };
     {
-        const std::uint32_t cache_rows = options.verify_drafts() + 1u;
+        const std::uint32_t cache_rows = eff_verify + 1u;
         auto cache = arena.allocate_aligned(
             static_cast<std::size_t>(cache_rows) * drafter->hidden_width *
                 sizeof(bf16_t),
@@ -2367,7 +2382,7 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
     drafter->spec_pools = make_spec_pools(target);
     if (options.allocate_spec_buffers && !drafter->serial_verify) {
         auto spec_st = ::shelf::state::create_spec_state_history(
-            arena, drafter->spec_pools, options.verify_drafts() + 1u, false);
+            arena, drafter->spec_pools, eff_verify + 1u, false);
         if (!spec_st.ok()) return fail_with_sequence(spec_st.status());
         drafter->spec_state = spec_st.release();
     }
@@ -2375,11 +2390,11 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
     const GdnStatePoolDeviceView pool = target_gdn_pool.device_view();
     if (options.allocate_spec_buffers && !drafter->serial_verify) {
         auto history = create_gdn_spec_history(arena, target_gdn_pool,
-                                               options.verify_drafts(), false);
+                                               eff_verify, false);
         if (!history.ok()) return fail_with_sequence(history.status());
         drafter->gdn_history = history.release();
 
-        const std::uint64_t log_rows = static_cast<std::uint64_t>(options.verify_drafts()) + 1u;
+        const std::uint64_t log_rows = static_cast<std::uint64_t>(eff_verify) + 1u;
         const std::uint64_t vdim =
             static_cast<std::uint64_t>(pool.num_v_heads) * pool.head_v;
         const std::uint64_t qkdim =
@@ -2538,7 +2553,7 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
         }
     }
 
-    drafter->last_tokens.reserve(options.verify_drafts() + 1u);
+    drafter->last_tokens.reserve(eff_verify + 1u);
     drafter->initialized = true;
     return drafter;
 }
@@ -4173,7 +4188,7 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     MtpAutonomousOutput out{};
     const bool auto_enabled = shelf::runtime::gpu_mcu::mcu_mtp_resolved_mode() == 2u;
     if (!auto_enabled || !drafter.initialized || !mcu_mtp_eligible(drafter, target) ||
-        (drafter.num_drafts != 2u && drafter.num_drafts != 3u) || remaining_tokens < 3u ||
+        drafter.num_drafts < 2u || drafter.num_drafts > 5u || remaining_tokens < 3u ||
         drafter.hidden_cache.dim(0) < drafter.num_drafts + 1u ||
         drafter.sequence == nullptr || target_sequence.kv_pool() == nullptr ||
         target_sequence.kv_pool()->is_tiered() || stop_after_token >= 0) {
@@ -4190,7 +4205,7 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
         return out;
     }
     const uint32_t prefix_rows = pos - drafter.last_position;
-    if (prefix_rows == 0u || prefix_rows > 4u || prefix_rows > drafter.last_tokens.size()) {
+    if (prefix_rows == 0u || prefix_rows > 6u || prefix_rows > drafter.last_tokens.size()) {
         return out;
     }
     Executor& draft_exec = draft_executor(drafter);
@@ -4216,7 +4231,23 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     };
     limit = std::min<uint64_t>(limit, available(target_sequence, target_page_tokens));
     limit = std::min<uint64_t>(limit, available(*drafter.sequence, draft_page_tokens));
-    if (pos > limit || limit - pos < verify_count) return out;
+    static const uint32_t elastic_k_env = [] {
+        const char* env = std::getenv("SHELF_MCU_MTP_ELASTIC_K");
+        if (env != nullptr && env[0] != '\0') {
+            const unsigned long v = std::strtoul(env, nullptr, 10);
+            if (v >= 2u && v <= 5u) return static_cast<uint32_t>(v);
+        }
+        return 0u;
+    }();
+    const uint32_t hidden_cap_rows = static_cast<uint32_t>(drafter.hidden_cache.dim(0));
+    const uint32_t spec_cap_rows =
+        drafter.spec_state.qsa.rows != 0u ? drafter.spec_state.qsa.rows : hidden_cap_rows;
+    const uint32_t gdn_cap_rows =
+        drafter.verify_capacity != 0u ? (drafter.verify_capacity + 1u) : hidden_cap_rows;
+    const uint32_t max_verify_rows = std::min({6u, hidden_cap_rows, spec_cap_rows, gdn_cap_rows});
+    const uint32_t peak_verify_count =
+        std::max(verify_count, std::min(max_verify_rows, elastic_k_env + 1u));
+    if (pos > limit || limit - pos < peak_verify_count) return out;
     ::shelf::execution::McuMtpVerifyTail mcu_tail{};
     mcu_tail.runtime = target.mcu_mtp_runtime;
     if (target.external_input_preparer) {
@@ -4231,7 +4262,7 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     const uint32_t required_rewind = spec_pages_for_tokens(drafter.last_position, draft_page_tokens);
     Status rewind = rewind_sequences(drafter, drafter.last_position, required_rewind, stream);
     if (!rewind.ok()) return rewind;
-    const uint32_t max_chunk_tokens = std::min({std::min(remaining_tokens, 256u) + verify_count,
+    const uint32_t max_chunk_tokens = std::min({std::min(remaining_tokens, 256u) + peak_verify_count,
                                                 256u, limit - pos});
     Status dr = state::reserve_sequence_append(*drafter.sequence, prefix_rows + max_chunk_tokens, stream);
     if (!dr.ok()) return dr;
@@ -4292,6 +4323,7 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     mcu_tail.max_target_pos = max_target_pos;
     mcu_tail.max_draft_pos = max_draft_pos;
     mcu_tail.max_loop_rounds = std::min<uint32_t>(remaining_tokens, 256u);
+    mcu_tail.max_verify_rows = max_verify_rows;
 
     out.emitted.resize(std::min<uint32_t>(remaining_tokens, 512u), -1);
     mcu_tail.host_emitted_ring = out.emitted.data();

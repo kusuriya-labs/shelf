@@ -413,6 +413,98 @@ __device__ __forceinline__ void mcu_in_wgp_kv_copy_token(
     const McuMtpRollbackArgs* a, uint32_t tid);
 __device__ __noinline__ void mcu_in_wgp_mtp_accept_top2_fixup(
     const McuMtpAcceptArgs* a, uint32_t b, uint32_t is_exit, uint32_t bank, uint32_t tid);
+__device__ __forceinline__ void mcu_draft_hot_vocab_touch_impl(
+    McuDraftHotVocabState* hv, int32_t tok) {
+    if (hv == nullptr || hv->enabled == 0u || tok < 0) return;
+    const uint32_t blk = static_cast<uint32_t>(tok) >> 7u;
+    if (blk >= hv->vocab_blocks) return;
+    const uint32_t cap = hv->max_blocks <= kMcuDraftHotMaxBlocks
+        ? hv->max_blocks
+        : kMcuDraftHotMaxBlocks;
+    if (cap == 0u) return;
+    const uint32_t cnt = hv->count < cap ? hv->count : cap;
+    uint32_t found = cnt;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if (hv->blocks[i] == static_cast<int32_t>(blk)) {
+            found = i;
+            break;
+        }
+    }
+    if (found == 0u) return;
+    if (found < cnt) {
+        for (uint32_t i = found; i > 0u; --i) {
+            hv->blocks[i] = hv->blocks[i - 1u];
+        }
+        hv->blocks[0] = static_cast<int32_t>(blk);
+        return;
+    }
+    const uint32_t new_cnt = (cnt < cap) ? (cnt + 1u) : cap;
+    for (uint32_t i = new_cnt - 1u; i > 0u; --i) {
+        hv->blocks[i] = hv->blocks[i - 1u];
+    }
+    hv->blocks[0] = static_cast<int32_t>(blk);
+    hv->count = new_cnt;
+}
+
+__device__ __noinline__ void mcu_draft_hot_vocab_touch_batch(
+    McuDraftHotVocabState* hv, const int32_t* toks, uint32_t cnt) {
+    if (hv == nullptr || hv->enabled == 0u || toks == nullptr) return;
+    for (uint32_t i = 0u; i < cnt && i < 8u; ++i) {
+        mcu_draft_hot_vocab_touch_impl(hv, toks[i]);
+    }
+}
+
+__device__ __forceinline__ void mcu_draft_hot_vocab_prepare(
+    const McuMtpDraftStepArgs* a, McuWgpMailbox* mb, uint32_t tid) {
+    if (a == nullptr) return;
+    McuDraftHotVocabState* hv = a->hot_vocab;
+    const bool dfa_on = (a->sampling_state != nullptr && a->sampling_state->dfa.enabled != 0u);
+    const bool in_cooldown = (hv != nullptr && hv->cooldown > 0u);
+    if (in_cooldown && tid == 0u) {
+        hv->cooldown -= 1u;
+    }
+    const bool use_hot =
+        hv != nullptr && hv->enabled != 0u && !dfa_on && !in_cooldown &&
+        hv->count > 0u && hv->count <= kMcuDraftHotMaxBlocks &&
+        hv->ema_top1 > 0.0f &&
+        a->hs_unique_blocks != nullptr &&
+        a->hs_row_masks != nullptr &&
+        a->hs_unique_count != nullptr;
+    if (use_hot) {
+        if (tid < hv->count) {
+            a->hs_unique_blocks[tid] = hv->blocks[tid];
+            a->hs_row_masks[tid] = 1ull;
+        }
+        if (tid == 0u) {
+            *a->hs_unique_count = hv->count;
+            hv->active_pass = 1u;
+            if (mb->runtime_bindings != nullptr) {
+                if (a->hs_fwd_pc < mb->runtime_binding_count) {
+                    mb->runtime_bindings[a->hs_fwd_pc].enabled = 0u;
+                }
+                if (a->hs_pick_pc < mb->runtime_binding_count) {
+                    mb->runtime_bindings[a->hs_pick_pc].enabled = 0u;
+                }
+                if (a->hs_refine_pc < mb->runtime_binding_count) {
+                    mb->runtime_bindings[a->hs_refine_pc].workgroup_count_x = hv->count;
+                }
+            }
+        }
+    } else if (tid == 0u) {
+        if (hv != nullptr) hv->active_pass = 0u;
+        if (mb->runtime_bindings != nullptr) {
+            if (a->hs_fwd_pc < mb->runtime_binding_count) {
+                mb->runtime_bindings[a->hs_fwd_pc].enabled = 1u;
+            }
+            if (a->hs_pick_pc < mb->runtime_binding_count) {
+                mb->runtime_bindings[a->hs_pick_pc].enabled = 1u;
+            }
+            if (a->hs_refine_pc < mb->runtime_binding_count) {
+                mb->runtime_bindings[a->hs_refine_pc].workgroup_count_x = a->draft_hot_fallback;
+            }
+        }
+    }
+}
 __device__ __noinline__ void mcu_in_wgp_mtp_accept_copy_hidden(
     const McuMtpCopyHiddenArgs* ch, uint32_t tid) {
     if (ch == nullptr || ch->rows == 0u || ch->src == nullptr || ch->dst == nullptr) {
@@ -824,7 +916,7 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
     const uint32_t lane = tid & 31u;
 
     __shared__ int32_t s_sampled[16];
-    __shared__ int32_t s_tmp_hist[12];
+    __shared__ int32_t s_tmp_hist[16];
     __shared__ alignas(16) unsigned char s_step_res_bytes[sizeof(sampling::InWgpSamplingStepResult)];
     __shared__ uint32_t s_dfa_states[16];
     __shared__ uint32_t s_row_fallback;
@@ -1176,7 +1268,7 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                 out->final_target_pos = next_pos;
                 out->final_last_pos = prev_pos;
                 out->final_last_len = committed;
-                for (uint32_t i = 0u; i < committed && i < 4u; ++i) {
+                for (uint32_t i = 0u; i < committed && i < 8u; ++i) {
                     out->final_last_tokens[i] = a->verify_tokens[i];
                 }
                 if (top2_picked && a->rollback_args != nullptr) {
@@ -1216,7 +1308,7 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                         for (uint32_t i = 0u; i < pg->prefix_tail_len && hlen < 8u; ++i) {
                             s_tmp_hist[hlen++] = pg->prefix_tail[i];
                         }
-                        for (uint32_t i = 0u; i < committed && hlen < 12u; ++i) {
+                        for (uint32_t i = 0u; i < committed && hlen < 16u; ++i) {
                             s_tmp_hist[hlen++] = a->verify_tokens[i];
                         }
                         const uint32_t new_len = hlen > keep_max ? keep_max : hlen;
@@ -1248,11 +1340,21 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                             a->shadow_ngram->copy_mode = 0u;
                             a->shadow_ngram->copy_streak = 0u;
                         }
-                        const uint32_t n_pend = committed < 4u ? committed : 4u;
+                        const uint32_t n_pend = committed < 8u ? committed : 8u;
                         for (uint32_t i = 0u; i < n_pend; ++i) {
                             a->shadow_ngram->pending_tokens[i] = a->verify_tokens[i];
                         }
                         a->shadow_ngram->pending_count = n_pend;
+                    }
+                    if (a->hot_vocab != nullptr) {
+                        mcu_draft_hot_vocab_touch_batch(a->hot_vocab, s_emit_toks, emitted_count);
+                    }
+                    if (a->draft_loop_step_ptr != nullptr) {
+                        *a->draft_loop_step_ptr = 1u;
+                    }
+                    if (a->prev_full_accept_ptr != nullptr) {
+                        const uint32_t base_d = a->base_drafts != 0u ? a->base_drafts : drafts;
+                        *a->prev_full_accept_ptr = (accepted >= base_d) ? 1u : 0u;
                     }
                     a->verify_tokens[0] = pending;
                     for (uint32_t i = 0u; i <= max_drafts; ++i) {
@@ -1269,7 +1371,7 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                         mut_a->gdn_pp_bank = next_bank;
                         __scoped_atomic_store_n(
                             a->verify_gdn_defer_ptr,
-                            1u | (next_bank << 4u) | (committed << 8u) | ((gdn_row_mask & 0xFu) << 12u),
+                            1u | (next_bank << 4u) | (committed << 8u) | ((gdn_row_mask & 0xFFu) << 12u),
                             __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
                     } else if (mb->runtime_bindings != nullptr &&
                                a->commit_node_pc < mb->runtime_binding_count) {
@@ -1294,7 +1396,7 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                     if (a->gdn_pp_enabled != 0u && a->commit_args != nullptr &&
                         a->gdn_pp_delta_base != nullptr && a->gdn_pp_k_base != nullptr &&
                         a->gdn_pp_a_base != nullptr) {
-                        const uint64_t row_off = static_cast<uint64_t>(a->gdn_pp_bank) * 4ull;
+                        const uint64_t row_off = static_cast<uint64_t>(a->gdn_pp_bank) * 8ull;
                         a->commit_args->compact_delta =
                             a->gdn_pp_delta_base + row_off * a->gdn_pp_vdim;
                         a->commit_args->compact_k =
@@ -1330,7 +1432,7 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                             if (ng->pending_count > 0u) {
                                 mcu_shadow_ngram_ingest_pending(ng);
                             }
-                            const uint32_t n_pend = committed < 4u ? committed : 4u;
+                            const uint32_t n_pend = committed < 8u ? committed : 8u;
                             for (uint32_t i = 0u; i < n_pend; ++i) {
                                 ng->pending_tokens[i] = a->verify_tokens[i];
                             }
@@ -1362,6 +1464,10 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                         out->top2_tree_d1_triggers = a->top2_tree->tree_d1_triggers;
                         out->top2_tree_d0_rescues = a->top2_tree->tree_d0_rescues;
                         out->top2_tree_d1_rescues = a->top2_tree->tree_d1_rescues;
+                    }
+                    if (a->hot_vocab != nullptr) {
+                        out->draft_hot_hits = a->hot_vocab->hits;
+                        out->draft_hot_misses = a->hot_vocab->misses;
                     }
                     if (a->loop_continue_flag != nullptr) {
                         __scoped_atomic_store_n(a->loop_continue_flag, 0u,
@@ -1618,7 +1724,7 @@ __device__ __noinline__ void mcu_in_wgp_mtp_accept_top2_fixup(
             const uint64_t a_lstride = a->commit_args->compact_a_layer_stride;
             const uint64_t vdim = a->gdn_pp_vdim;
             const uint64_t vheads = a->gdn_pp_vheads;
-            const uint64_t row_off = static_cast<uint64_t>(bank) * 4ull;
+            const uint64_t row_off = static_cast<uint64_t>(bank) * 8ull;
             for (uint32_t l = 0u; l < nlayers; ++l) {
                 float* d_dst = a->gdn_pp_delta_base + l * d_lstride + (row_off + b) * vdim;
                 const float* d_src = a->gdn_pp_delta_base + l * d_lstride + (row_off + b + 1u) * vdim;
@@ -1732,7 +1838,7 @@ __device__ __forceinline__ void mcu_shadow_ngram_ingest_pending(McuShadowNgramSt
         ng->ring == nullptr || ng->buckets3 == nullptr || ng->buckets4 == nullptr) {
         return;
     }
-    const uint32_t cnt = ng->pending_count < 4u ? ng->pending_count : 4u;
+    const uint32_t cnt = ng->pending_count < 8u ? ng->pending_count : 8u;
     for (uint32_t i = 0u; i < cnt; ++i) {
         if (ng->total_tokens >= 0xFFFFFFF0u) break;
         const uint32_t pos = ng->total_tokens;
@@ -1849,8 +1955,13 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                     uint32_t avail_fwd = 0u;
                     const uint32_t mlen = mcu_shadow_ngram_match(
                         ng, a->verify_tokens_dev, 1u, cand_pos, avail_fwd);
+                    const uint32_t bg_target_drafts =
+                        (a->elastic_max_drafts > a->max_drafts && a->sampling_state == nullptr &&
+                         (a->prev_full_accept_ptr == nullptr || *a->prev_full_accept_ptr != 0u))
+                            ? a->elastic_max_drafts
+                            : a->max_drafts;
                     if (mlen >= 3u && avail_fwd >= 1u) {
-                        const uint32_t cap = a->max_drafts < 4u ? a->max_drafts : 4u;
+                        const uint32_t cap = bg_target_drafts < 8u ? bg_target_drafts : 8u;
                         const uint32_t plen = avail_fwd < cap ? avail_fwd : cap;
                         for (uint32_t u = 0u; u < plen; ++u) {
                             ng->bg_pred[u] =
@@ -1864,11 +1975,11 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                         ng->copy_streak = 0u;
                     }
                     if (ng->copy_mode != 0u && ng->bg_cand_valid != 0u &&
-                        mlen >= ng->min_match_full_skip && ng->bg_pred_len >= a->max_drafts) {
-                        for (uint32_t u = 0u; u < a->max_drafts; ++u) {
+                        mlen >= ng->min_match_full_skip && ng->bg_pred_len >= bg_target_drafts) {
+                        for (uint32_t u = 0u; u < bg_target_drafts; ++u) {
                             a->verify_tokens_dev[1u + u] = ng->bg_pred[u];
                         }
-                        const uint32_t cur_drafts = a->max_drafts;
+                        const uint32_t cur_drafts = bg_target_drafts;
                         const uint32_t cur_rows = cur_drafts + 1u;
                         if (a->verify_tree_branch_leaf_ptr != nullptr) {
                             *a->verify_tree_branch_leaf_ptr = 0u;
@@ -1883,14 +1994,18 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                         if (a->head_rows_ptr != nullptr) *a->head_rows_ptr = cur_rows;
                         if (a->accept_args != nullptr) {
                             a->accept_args->drafts = cur_drafts;
-                            if (cur_rows >= 1u && cur_rows <= 4u &&
+                            if (cur_rows >= 1u && cur_rows <= 8u &&
                                 a->verify_uc_ptrs[cur_rows - 1u] != nullptr) {
                                 a->accept_args->unique_count = a->verify_uc_ptrs[cur_rows - 1u];
                             }
                         }
                         if (mb->runtime_bindings != nullptr) {
                             if (a->verify_rot_pc < mb->runtime_binding_count) {
+                                mb->runtime_bindings[a->verify_rot_pc].variant_id = cur_rows <= 4u ? 2u : 17u;
                                 mb->runtime_bindings[a->verify_rot_pc].workgroup_count_x = cur_rows;
+                            }
+                            if (a->verify_fwd_pc < mb->runtime_binding_count) {
+                                mb->runtime_bindings[a->verify_fwd_pc].variant_id = cur_rows <= 4u ? 3u : 18u;
                             }
                             if (a->verify_pick_pc < mb->runtime_binding_count) {
                                 mb->runtime_bindings[a->verify_pick_pc].workgroup_count_x = cur_rows;
@@ -1930,9 +2045,14 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
             if (tid == 0u) a->rollback_args->kv_copy_pending = 0u;
             __syncthreads();
         }
-        const uint32_t ple_end = s_bg0_skip != 0u ? a->max_drafts : 0u;
+        const uint32_t ple_end = s_bg0_skip != 0u
+            ? ((a->accept_args != nullptr && a->accept_args->drafts > 0u) ? a->accept_args->drafts : a->max_drafts)
+            : 0u;
         for (uint32_t r = 0u; r <= ple_end; ++r) {
             mcu_in_wgp_ple_gather_row(a->ple_gather_args, r, tid);
+        }
+        if (s_bg0_skip == 0u) {
+            mcu_draft_hot_vocab_prepare(a, mb, tid);
         }
         __syncthreads();
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
@@ -1942,7 +2062,11 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
         return;
     }
     if (a->step_idx == 3u || a->step_idx == 4u) {
-        mcu_in_wgp_ple_gather_row(a->ple_gather_args, a->step_idx - 2u, tid);
+        const uint32_t ple_row = (a->step_idx == 3u && a->loop_step_ptr != nullptr)
+            ? (*a->loop_step_ptr)
+            : (a->step_idx - 2u);
+        mcu_in_wgp_ple_gather_row(a->ple_gather_args, ple_row, tid);
+        mcu_draft_hot_vocab_prepare(a, mb, tid);
         __syncthreads();
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
 #if defined(__GFX12__)
@@ -1957,6 +2081,19 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
     __shared__ uint32_t s_go_verify;
     __shared__ uint32_t s_cur_drafts;
     __shared__ uint32_t s_tree_leaf;
+    __shared__ uint32_t s_hot_miss;
+    __shared__ uint32_t s_eff_step;
+    if (tid == 0u) {
+        s_go_verify = 0u;
+        s_cur_drafts = 1u;
+        s_tree_leaf = 0u;
+        s_hot_miss = 0u;
+        s_eff_step = (a->step_idx == 0u)
+            ? 0u
+            : ((a->step_idx == 5u) ? 2u : (a->loop_step_ptr != nullptr ? *a->loop_step_ptr : 1u));
+    }
+    __syncthreads();
+    const uint32_t eff_step = s_eff_step;
     if (tid < 32u) {
         const uint32_t ucnt = a->unique_count != nullptr ? (*a->unique_count) : a->max_unique;
         const uint32_t n = ucnt < a->max_unique ? ucnt : a->max_unique;
@@ -1965,14 +2102,9 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
         uint32_t draft_dfa_st = sampling::kInWgpDfaInvalidState;
         if (use_dfa_draft) {
             draft_dfa_st = ds->dfa_current_state;
-            if (a->step_idx == 1u) {
+            for (uint32_t s = 0u; s < eff_step && s < 6u; ++s) {
                 draft_dfa_st = sampling::dfa_token_next_state(
-                    ds->dfa, draft_dfa_st, a->verify_tokens_dev[1]);
-            } else if (a->step_idx == 5u) {
-                const uint32_t st1 = sampling::dfa_token_next_state(
-                    ds->dfa, draft_dfa_st, a->verify_tokens_dev[1]);
-                draft_dfa_st = sampling::dfa_token_next_state(
-                    ds->dfa, st1, a->verify_tokens_dev[2]);
+                    ds->dfa, draft_dfa_st, a->verify_tokens_dev[1u + s]);
             }
         }
         float bv = -INFINITY;
@@ -2038,168 +2170,260 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
             }
         }
         if (tid == 0u) {
-            const int32_t chosen_id = (use_dfa_draft && dbi != INT32_MAX) ? dbi : bi;
-            const int32_t tok = (chosen_id == INT32_MAX) ? 0 : chosen_id;
-            const int32_t tok2 = (bi2 == INT32_MAX) ? -1 : bi2;
-            uint32_t cur_drafts = (a->step_idx == 5u) ? 3u : (a->step_idx + 1u);
-            a->verify_tokens_dev[cur_drafts] = tok;
+            McuDraftHotVocabState* hv = a->hot_vocab;
             const float margin = bv - bv2;
-            if (a->top2_tree != nullptr && a->top2_tree->enabled != 0u) {
-                if (a->step_idx == 0u) {
-                    a->top2_tree->d0_top2_tok = tok2;
-                    a->top2_tree->d0_margin = margin;
-                } else if (a->step_idx == 1u) {
-                    a->top2_tree->d1_top2_tok = tok2;
-                    a->top2_tree->d1_margin = margin;
+            uint32_t hot_miss = 0u;
+            if (hv != nullptr && hv->enabled != 0u && !use_dfa_draft && hv->active_pass == 1u) {
+                const bool hit =
+                    bi != INT32_MAX &&
+                    margin >= hv->margin_thresh &&
+                    bv >= (hv->ema_top1 - hv->floor_drop);
+                uint32_t win_h = (hv->probe_stats >> 16u) + (hit ? 1u : 0u);
+                uint32_t win_t = (hv->probe_stats & 0xFFFFu) + 1u;
+                if (win_t >= 16u || (win_t >= 8u && win_h < 2u)) {
+                    if (win_h * 5u < win_t * 2u) {
+                        hv->cooldown = 32u;
+                    }
+                    win_h = 0u;
+                    win_t = 0u;
                 }
-            }
-            uint32_t go_verify = 0u;
-            if (a->step_idx == 5u) {
-                go_verify = 1u;
-            } else if (a->step_idx == 0u) {
-                if (a->max_drafts <= 1u ||
-                    (a->dyn_k_enabled != 0u && a->margin_thresh > 0.0f && margin < a->margin_thresh)) {
-                    go_verify = 1u;
-                }
-            } else if (a->step_idx == 1u) {
-                if (a->max_drafts < 3u ||
-                    (a->dyn_k_enabled != 0u && margin < a->margin_thresh)) {
-                    go_verify = 1u;
-                }
-            }
-            uint32_t ngram_used = 0u;
-            if (!use_dfa_draft && (a->step_idx == 0u || a->step_idx == 1u) &&
-                a->shadow_ngram != nullptr && a->shadow_ngram->enabled != 0u &&
-                a->shadow_ngram->bg_cand_valid != 0u) {
-                McuShadowNgramState* ng = a->shadow_ngram;
-                const uint32_t p_idx = a->step_idx;
-                if (p_idx < ng->bg_pred_len && tok == ng->bg_pred[p_idx]) {
-                    const uint32_t eff_mlen = ng->bg_cand_mlen + cur_drafts;
-                    const uint32_t rem_slots = a->max_drafts > cur_drafts ? (a->max_drafts - cur_drafts) : 0u;
-                    const uint32_t avail_rem = ng->bg_pred_len > cur_drafts ? (ng->bg_pred_len - cur_drafts) : 0u;
-                    const bool agree_enough = (a->step_idx == 1u) || (ng->fail_streak == 0u);
-                    if (rem_slots > 0u && agree_enough &&
-                        eff_mlen >= ng->min_match_replace && avail_rem >= rem_slots) {
-                        for (uint32_t u = 0u; u < rem_slots; ++u) {
-                            a->verify_tokens_dev[cur_drafts + 1u + u] = ng->bg_pred[cur_drafts + u];
-                        }
-                        cur_drafts += rem_slots;
-                        go_verify = 1u;
-                        ng->hits_replace += 1u;
-                        ng->last_used_ngram = 1u;
-                        ngram_used = 1u;
-                    } else if (rem_slots > 0u && go_verify != 0u && agree_enough &&
-                               eff_mlen >= ng->min_match_extend && avail_rem >= 1u) {
-                        const uint32_t ext = avail_rem < rem_slots ? avail_rem : rem_slots;
-                        for (uint32_t u = 0u; u < ext; ++u) {
-                            a->verify_tokens_dev[cur_drafts + 1u + u] = ng->bg_pred[cur_drafts + u];
-                        }
-                        cur_drafts += ext;
-                        ng->hits_extend += 1u;
-                        ng->last_used_ngram = 1u;
-                        ngram_used = 1u;
-                    } else if (a->step_idx == 1u && rem_slots == 0u &&
-                               eff_mlen >= ng->min_match_replace) {
-                        ng->last_used_ngram = 1u;
+                hv->probe_stats = (win_h << 16u) | win_t;
+                if (hit) {
+                    hv->hits += 1u;
+                    hv->active_pass = 0u;
+                    if (a->hot_miss_flag_ptr != nullptr) {
+                        __scoped_atomic_store_n(a->hot_miss_flag_ptr, 0u,
+                                                __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
                     }
                 } else {
-                    ng->bg_cand_valid = 0u;
-                }
-            }
-            uint32_t tree_leaf = 0u;
-            if (ngram_used == 0u &&
-                a->sampling_state == nullptr &&
-                (a->step_idx == 0u || a->step_idx == 1u) &&
-                a->top2_tree != nullptr && a->top2_tree->tree_enabled != 0u &&
-                a->top2_tree->kv_copy_eligible != 0u &&
-                tok2 >= 0 && tok2 != tok &&
-                a->max_drafts > cur_drafts &&
-                a->verify_positions_dev != nullptr) {
-                const float th = (a->step_idx == 0u)
-                    ? a->top2_tree->margin_thresh
-                    : a->top2_tree->margin_thresh_d1;
-                const uint32_t sib_pos = a->verify_positions_dev[cur_drafts];
-                const bool pos_ok = ((sib_pos & 15u) <= 13u) &&
-                    (sib_pos >= a->top2_tree->sink_tokens);
-                if (th > 0.0f && margin < th && pos_ok) {
-                    a->verify_tokens_dev[cur_drafts + 1u] = tok2;
-                    cur_drafts += 1u;
-                    go_verify = 1u;
-                    tree_leaf = 1u;
-                    if (a->step_idx == 0u) a->top2_tree->tree_d0_triggers += 1u;
-                    else a->top2_tree->tree_d1_triggers += 1u;
-                }
-            }
-            s_go_verify = go_verify;
-            s_cur_drafts = cur_drafts;
-            s_tree_leaf = tree_leaf;
-            if (go_verify != 0u) {
-                const uint32_t cur_rows = cur_drafts + 1u;
-                if (a->verify_tree_branch_leaf_ptr != nullptr) {
-                    *a->verify_tree_branch_leaf_ptr = tree_leaf;
-                }
-                if (a->top2_tree != nullptr) {
-                    a->top2_tree->tree_active = tree_leaf;
-                }
-                if (a->verify_rope_positions_dev != nullptr && a->verify_positions_dev != nullptr) {
-                    for (uint32_t i = 0u; i < cur_rows; ++i) {
-                        a->verify_rope_positions_dev[i] = a->verify_positions_dev[i];
+                    hv->misses += 1u;
+                    hv->active_pass = 2u;
+                    if (mb->runtime_bindings != nullptr) {
+                        if (a->hs_fwd_pc < mb->runtime_binding_count) {
+                            mb->runtime_bindings[a->hs_fwd_pc].enabled = 1u;
+                        }
+                        if (a->hs_pick_pc < mb->runtime_binding_count) {
+                            mb->runtime_bindings[a->hs_pick_pc].enabled = 1u;
+                        }
+                        if (a->hs_refine_pc < mb->runtime_binding_count) {
+                            mb->runtime_bindings[a->hs_refine_pc].workgroup_count_x =
+                                a->draft_hot_fallback;
+                        }
                     }
-                    if (tree_leaf != 0u && cur_rows >= 3u) {
-                        a->verify_rope_positions_dev[cur_rows - 1u] =
-                            a->verify_positions_dev[cur_rows - 2u];
+                    if (a->hot_miss_flag_ptr != nullptr) {
+                        __scoped_atomic_store_n(a->hot_miss_flag_ptr, 1u,
+                                                __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
                     }
-                }
-                if (a->verify_rows_ptr != nullptr) *a->verify_rows_ptr = cur_rows;
-                if (a->head_rows_ptr != nullptr) *a->head_rows_ptr = cur_rows;
-                if (a->accept_args != nullptr) {
-                    a->accept_args->drafts = cur_drafts;
-                    if (cur_rows >= 1u && cur_rows <= 4u &&
-                        a->verify_uc_ptrs[cur_rows - 1u] != nullptr) {
-                        a->accept_args->unique_count = a->verify_uc_ptrs[cur_rows - 1u];
-                    }
-                }
-                if (mb->runtime_bindings != nullptr) {
-                    if (a->verify_rot_pc < mb->runtime_binding_count) {
-                        mb->runtime_bindings[a->verify_rot_pc].workgroup_count_x = cur_rows;
-                    }
-                    if (a->verify_pick_pc < mb->runtime_binding_count) {
-                        mb->runtime_bindings[a->verify_pick_pc].workgroup_count_x = cur_rows;
-                    }
-                    if (a->verify_refine_pc < mb->runtime_binding_count) {
-                        uint32_t rx = cur_rows * a->verify_hot;
-                        if (rx > a->verify_max_unique) rx = a->verify_max_unique;
-                        if (ds != nullptr && a->verify_refine_full_vocab != 0u) rx = ds->max_unique;
-                        mb->runtime_bindings[a->verify_refine_pc].workgroup_count_x = rx;
-                    }
-                }
-                if (a->branch_flag_ptr != nullptr) {
-                    __scoped_atomic_store_n(a->branch_flag_ptr, 1u,
-                                            __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                    hot_miss = 1u;
                 }
             } else {
-                if (a->next_draft_args != nullptr && a->next_draft_tokens_dev != nullptr &&
-                    a->next_draft_positions_dev != nullptr && a->verify_positions_dev != nullptr &&
-                    a->cur_draft_args != nullptr) {
-                    a->next_draft_tokens_dev[0] = tok;
-                    a->next_draft_positions_dev[0] = a->verify_positions_dev[0] + a->step_idx;
-                    const uint32_t prev_rows = a->cur_draft_args->rows;
-                    a->next_draft_args->hidden_in =
-                        a->cur_draft_args->wide_hidden_out +
-                        static_cast<size_t>(prev_rows > 0u ? (prev_rows - 1u) : 0u) * 8192u;
-                    a->next_draft_args->rows = 1u;
-                }
-                if (a->branch_flag_ptr != nullptr) {
-                    __scoped_atomic_store_n(a->branch_flag_ptr, 0u,
+                if (a->hot_miss_flag_ptr != nullptr) {
+                    __scoped_atomic_store_n(a->hot_miss_flag_ptr, 0u,
                                             __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                }
+                if (hv != nullptr && hv->enabled != 0u && bi != INT32_MAX) {
+                    hv->ema_top1 = (hv->ema_top1 == 0.0f)
+                        ? bv
+                        : (hv->ema_top1 * 0.75f + bv * 0.25f);
+                    mcu_draft_hot_vocab_touch_impl(hv, bi);
+                    hv->active_pass = 0u;
+                }
+            }
+            s_hot_miss = hot_miss;
+            if (hot_miss == 0u) {
+                const int32_t chosen_id = (use_dfa_draft && dbi != INT32_MAX) ? dbi : bi;
+                const int32_t tok = (chosen_id == INT32_MAX) ? 0 : chosen_id;
+                const int32_t tok2 = (bi2 == INT32_MAX) ? -1 : bi2;
+                uint32_t cur_drafts = eff_step + 1u;
+                a->verify_tokens_dev[cur_drafts] = tok;
+                if (a->top2_tree != nullptr && a->top2_tree->enabled != 0u) {
+                    if (eff_step == 0u) {
+                        a->top2_tree->d0_top2_tok = tok2;
+                        a->top2_tree->d0_margin = margin;
+                    } else if (eff_step == 1u) {
+                        a->top2_tree->d1_top2_tok = tok2;
+                        a->top2_tree->d1_margin = margin;
+                    }
+                }
+                const bool elastic_ok =
+                    a->elastic_max_drafts > a->max_drafts &&
+                    a->sampling_state == nullptr &&
+                    (a->prev_full_accept_ptr == nullptr || *a->prev_full_accept_ptr != 0u);
+                const uint32_t hard_cap = elastic_ok ? a->elastic_max_drafts : a->max_drafts;
+                uint32_t go_verify = 0u;
+                if (cur_drafts >= hard_cap) {
+                    go_verify = 1u;
+                } else if (cur_drafts >= a->max_drafts) {
+                    if (a->elastic_margin_thresh <= 0.0f || margin < a->elastic_margin_thresh) {
+                        go_verify = 1u;
+                    }
+                } else if (a->dyn_k_enabled != 0u && a->margin_thresh > 0.0f &&
+                           margin < a->margin_thresh) {
+                    go_verify = 1u;
+                }
+                uint32_t ngram_used = 0u;
+                if (!use_dfa_draft && (eff_step == 0u || eff_step == 1u) &&
+                    a->shadow_ngram != nullptr && a->shadow_ngram->enabled != 0u &&
+                    a->shadow_ngram->bg_cand_valid != 0u) {
+                    McuShadowNgramState* ng = a->shadow_ngram;
+                    const uint32_t p_idx = eff_step;
+                    if (p_idx < ng->bg_pred_len && tok == ng->bg_pred[p_idx]) {
+                        const uint32_t eff_mlen = ng->bg_cand_mlen + cur_drafts;
+                        const uint32_t ng_cap = hard_cap;
+                        const uint32_t rem_slots = ng_cap > cur_drafts ? (ng_cap - cur_drafts) : 0u;
+                        const uint32_t avail_rem = ng->bg_pred_len > cur_drafts ? (ng->bg_pred_len - cur_drafts) : 0u;
+                        const bool agree_enough = (eff_step == 1u) || (ng->fail_streak == 0u);
+                        if (rem_slots > 0u && agree_enough &&
+                            eff_mlen >= ng->min_match_replace && avail_rem >= rem_slots) {
+                            for (uint32_t u = 0u; u < rem_slots; ++u) {
+                                a->verify_tokens_dev[cur_drafts + 1u + u] = ng->bg_pred[cur_drafts + u];
+                            }
+                            cur_drafts += rem_slots;
+                            go_verify = 1u;
+                            ng->hits_replace += 1u;
+                            ng->last_used_ngram = 1u;
+                            ngram_used = 1u;
+                        } else if (rem_slots > 0u && go_verify != 0u && agree_enough &&
+                                   eff_mlen >= ng->min_match_extend && avail_rem >= 1u) {
+                            const uint32_t ext = avail_rem < rem_slots ? avail_rem : rem_slots;
+                            for (uint32_t u = 0u; u < ext; ++u) {
+                                a->verify_tokens_dev[cur_drafts + 1u + u] = ng->bg_pred[cur_drafts + u];
+                            }
+                            cur_drafts += ext;
+                            ng->hits_extend += 1u;
+                            ng->last_used_ngram = 1u;
+                            ngram_used = 1u;
+                        } else if (eff_step == 1u && rem_slots == 0u &&
+                                   eff_mlen >= ng->min_match_replace) {
+                            ng->last_used_ngram = 1u;
+                        }
+                    } else {
+                        ng->bg_cand_valid = 0u;
+                    }
+                }
+                uint32_t tree_leaf = 0u;
+                if (ngram_used == 0u &&
+                    a->sampling_state == nullptr &&
+                    (eff_step == 0u || eff_step == 1u) &&
+                    a->top2_tree != nullptr && a->top2_tree->tree_enabled != 0u &&
+                    a->top2_tree->kv_copy_eligible != 0u &&
+                    tok2 >= 0 && tok2 != tok &&
+                    a->max_drafts > cur_drafts &&
+                    a->verify_positions_dev != nullptr) {
+                    const float th = (eff_step == 0u)
+                        ? a->top2_tree->margin_thresh
+                        : a->top2_tree->margin_thresh_d1;
+                    const uint32_t sib_pos = a->verify_positions_dev[cur_drafts];
+                    const bool pos_ok = ((sib_pos & 15u) <= 13u) &&
+                        (sib_pos >= a->top2_tree->sink_tokens);
+                    if (th > 0.0f && margin < th && pos_ok) {
+                        a->verify_tokens_dev[cur_drafts + 1u] = tok2;
+                        cur_drafts += 1u;
+                        go_verify = 1u;
+                        tree_leaf = 1u;
+                        if (eff_step == 0u) a->top2_tree->tree_d0_triggers += 1u;
+                        else a->top2_tree->tree_d1_triggers += 1u;
+                    }
+                }
+                s_go_verify = go_verify;
+                s_cur_drafts = cur_drafts;
+                s_tree_leaf = tree_leaf;
+                if (go_verify != 0u) {
+                    const uint32_t cur_rows = cur_drafts + 1u;
+                    if (a->verify_tree_branch_leaf_ptr != nullptr) {
+                        *a->verify_tree_branch_leaf_ptr = tree_leaf;
+                    }
+                    if (a->top2_tree != nullptr) {
+                        a->top2_tree->tree_active = tree_leaf;
+                    }
+                    if (a->verify_rope_positions_dev != nullptr && a->verify_positions_dev != nullptr) {
+                        for (uint32_t i = 0u; i < cur_rows; ++i) {
+                            a->verify_rope_positions_dev[i] = a->verify_positions_dev[i];
+                        }
+                        if (tree_leaf != 0u && cur_rows >= 3u) {
+                            a->verify_rope_positions_dev[cur_rows - 1u] =
+                                a->verify_positions_dev[cur_rows - 2u];
+                        }
+                    }
+                    if (a->verify_rows_ptr != nullptr) *a->verify_rows_ptr = cur_rows;
+                    if (a->head_rows_ptr != nullptr) *a->head_rows_ptr = cur_rows;
+                    if (a->accept_args != nullptr) {
+                        a->accept_args->drafts = cur_drafts;
+                        if (cur_rows >= 1u && cur_rows <= 8u &&
+                            a->verify_uc_ptrs[cur_rows - 1u] != nullptr) {
+                            a->accept_args->unique_count = a->verify_uc_ptrs[cur_rows - 1u];
+                        }
+                    }
+                    if (mb->runtime_bindings != nullptr) {
+                        if (a->verify_rot_pc < mb->runtime_binding_count) {
+                            mb->runtime_bindings[a->verify_rot_pc].variant_id = cur_rows <= 4u ? 2u : 17u;
+                            mb->runtime_bindings[a->verify_rot_pc].workgroup_count_x = cur_rows;
+                        }
+                        if (a->verify_fwd_pc < mb->runtime_binding_count) {
+                            mb->runtime_bindings[a->verify_fwd_pc].variant_id = cur_rows <= 4u ? 3u : 18u;
+                        }
+                        if (a->verify_pick_pc < mb->runtime_binding_count) {
+                            mb->runtime_bindings[a->verify_pick_pc].workgroup_count_x = cur_rows;
+                        }
+                        if (a->verify_refine_pc < mb->runtime_binding_count) {
+                            uint32_t rx = cur_rows * a->verify_hot;
+                            if (rx > a->verify_max_unique) rx = a->verify_max_unique;
+                            if (ds != nullptr && a->verify_refine_full_vocab != 0u) rx = ds->max_unique;
+                            mb->runtime_bindings[a->verify_refine_pc].workgroup_count_x = rx;
+                        }
+                    }
+                    if (a->branch_flag_ptr != nullptr) {
+                        const uint32_t bv_flag = (a->step_idx == 0u) ? 1u : 0u;
+                        __scoped_atomic_store_n(a->branch_flag_ptr, bv_flag,
+                                                __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                    }
+                } else {
+                    if (a->step_idx == 0u) {
+                        if (a->loop_step_ptr != nullptr) *a->loop_step_ptr = 1u;
+                        if (a->next_draft_args != nullptr && a->next_draft_tokens_dev != nullptr &&
+                            a->next_draft_positions_dev != nullptr && a->verify_positions_dev != nullptr &&
+                            a->cur_draft_args != nullptr) {
+                            a->next_draft_tokens_dev[0] = tok;
+                            a->next_draft_positions_dev[0] = a->verify_positions_dev[0];
+                            const uint32_t prev_rows = a->cur_draft_args->rows;
+                            a->next_draft_args->hidden_in =
+                                a->cur_draft_args->wide_hidden_out +
+                                static_cast<size_t>(prev_rows > 0u ? (prev_rows - 1u) : 0u) * 8192u;
+                            if (a->pong_wide_out != nullptr) {
+                                a->next_draft_args->wide_hidden_out = a->pong_wide_out;
+                            }
+                            a->next_draft_args->rows = 1u;
+                        }
+                        if (a->branch_flag_ptr != nullptr) {
+                            __scoped_atomic_store_n(a->branch_flag_ptr, 0u,
+                                                    __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                        }
+                    } else {
+                        if (a->loop_step_ptr != nullptr) *a->loop_step_ptr = eff_step + 1u;
+                        if (a->cur_draft_args != nullptr && a->next_draft_tokens_dev != nullptr &&
+                            a->next_draft_positions_dev != nullptr && a->verify_positions_dev != nullptr) {
+                            a->next_draft_tokens_dev[0] = tok;
+                            a->next_draft_positions_dev[0] = a->verify_positions_dev[0] + eff_step;
+                            const ::shelf::bf16_t* cur_out = a->cur_draft_args->wide_hidden_out;
+                            ::shelf::bf16_t* next_out =
+                                (cur_out == a->ping_wide_out) ? a->pong_wide_out : a->ping_wide_out;
+                            a->cur_draft_args->hidden_in = cur_out;
+                            a->cur_draft_args->wide_hidden_out = next_out;
+                            a->cur_draft_args->rows = 1u;
+                        }
+                        if (a->branch_flag_ptr != nullptr) {
+                            __scoped_atomic_store_n(a->branch_flag_ptr, 1u,
+                                                    __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                        }
+                    }
                 }
             }
             __threadfence_block();
         }
     }
     __syncthreads();
-    if (s_go_verify != 0u && a->ple_gather_args != nullptr) {
-        const uint32_t ple_begin = (a->step_idx == 5u) ? 3u : (a->step_idx + 1u);
+    if (s_hot_miss == 0u && s_go_verify != 0u && a->ple_gather_args != nullptr) {
+        const uint32_t ple_begin = eff_step + 1u;
         const uint32_t ple_end = s_cur_drafts;
         for (uint32_t r = ple_begin; r <= ple_end; ++r) {
             const bool skip_sib = (s_tree_leaf != 0u && r == ple_end);

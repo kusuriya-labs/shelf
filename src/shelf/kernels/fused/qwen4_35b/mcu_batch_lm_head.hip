@@ -647,6 +647,7 @@ void shelf_gpu_mcu_qwen4_35b_batch_decode_loop_step(
     if (tid == 0u) {
         uint32_t eos_mask = 0u;
         uint32_t max_tok_mask = 0u;
+        uint32_t need_kv_mask = 0u;
         bool kv_exhausted = false;
         bool dev_err = (a->error_word != nullptr && (*a->error_word) != 0u);
         for (uint32_t r = 0u; r < rows; ++r) dev_err |= s_sampled[r] < 0;
@@ -678,6 +679,7 @@ void shelf_gpu_mcu_qwen4_35b_batch_decode_loop_step(
                 max_tok_mask |= slot_bit;
             }
             if (a->row_kv_steps_left[r] <= 1u) {
+                need_kv_mask |= (1u << r);
                 kv_exhausted = true;
             }
             if (a->step_out != nullptr) {
@@ -686,15 +688,61 @@ void shelf_gpu_mcu_qwen4_35b_batch_decode_loop_step(
             }
         }
 
-        const uint32_t active_after = a->active_mask & ~(eos_mask | max_tok_mask);
-        const bool can_continue =
+        const bool want_next_step =
             !dev_err &&
             (step + 1u < max_steps) &&
             (eos_mask == 0u) &&
             (max_tok_mask == 0u) &&
-            !kv_exhausted &&
             (a->decode_tokens_dev != nullptr) &&
             (a->decode_positions_dev != nullptr);
+
+        if (want_next_step && need_kv_mask != 0u &&
+            a->kv_freelist != nullptr && a->kv_freelist->enabled != 0u) {
+            auto* fl = a->kv_freelist;
+            const uint32_t need_cnt = static_cast<uint32_t>(__popc(need_kv_mask));
+            bool can_alloc =
+                fl->dev_block_tables != nullptr &&
+                fl->page_tokens > 0u &&
+                fl->top >= need_cnt &&
+                (fl->alloc_count + need_cnt) <= mcu::kMultiReqKvFreeListCap;
+            for (uint32_t r = 0u; can_alloc && r < rows && r < mcu::kMultiReqPrimaryMaxConcurrency; ++r) {
+                if ((need_kv_mask & (1u << r)) == 0u) continue;
+                if (fl->row_block_count[r] >= fl->block_table_stride) {
+                    can_alloc = false;
+                }
+            }
+            if (can_alloc) {
+                for (uint32_t r = 0u; r < rows && r < mcu::kMultiReqPrimaryMaxConcurrency; ++r) {
+                    if ((need_kv_mask & (1u << r)) == 0u) continue;
+                    const uint32_t phys = fl->pages[--fl->top];
+                    const uint32_t blk_idx = fl->row_block_count[r]++;
+                    const uint32_t slot = a->row_slot_index[r];
+                    fl->dev_block_tables[static_cast<size_t>(slot) * fl->block_table_stride + blk_idx] = phys;
+                    const uint32_t log_idx = fl->alloc_count++;
+                    fl->alloc_log[log_idx].row = static_cast<uint16_t>(r);
+                    fl->alloc_log[log_idx].slot = static_cast<uint16_t>(slot);
+                    fl->alloc_log[log_idx].block_idx = blk_idx;
+                    fl->alloc_log[log_idx].phys_page = phys;
+                    fl->alloc_log[log_idx].reserved0 = 0u;
+                    a->row_kv_steps_left[r] += fl->page_tokens;
+                }
+                kv_exhausted = false;
+                if (fl->top <= fl->low_watermark) {
+                    __scoped_atomic_store_n(&fl->low_watermark_hit, 1u,
+                                            __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+                }
+                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#if defined(__GFX12__)
+                asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
+            } else {
+                __scoped_atomic_store_n(&fl->low_watermark_hit, 1u,
+                                        __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+            }
+        }
+
+        const uint32_t active_after = a->active_mask & ~(eos_mask | max_tok_mask);
+        const bool can_continue = want_next_step && !kv_exhausted;
 
         if (can_continue) {
             for (uint32_t r = 0u; r < rows && r < mcu::kMultiReqPrimaryMaxConcurrency; ++r) {

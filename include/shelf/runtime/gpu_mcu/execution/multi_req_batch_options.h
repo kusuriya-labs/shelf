@@ -30,4 +30,10 @@ inline uint32_t mcu_batch_decode_burst_cap() noexcept {
     return kMultiReqDefaultBurstSteps;
 }
 
+inline bool mcu_batch_kv_freelist_enabled() noexcept {
+    const char* env = std::getenv("SHELF_MCU_KV_FREELIST");
+    if (env == nullptr || env[0] == '\0') return true;
+    return std::strcmp(env, "0") != 0;
+}
+
 }
