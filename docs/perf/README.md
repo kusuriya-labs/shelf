@@ -14,7 +14,7 @@
 
 ## 直近のマージ済み最適化・実測記録（2026-12-01〜15、R9700 / ROCm 10.2）
 
-- **Qwen4-35B-A3B 単一 GPU `SHELF_MCU=auto` 既定化**（`6c6949d7`、2026-12-15、ヘッドレス `gfx1201` 自動有効化・画面出力あり GPU 自動回避）: `shelf-server` 多プロンプト日次ベンチ（`rotg4:k4v4`・MTP-2）で `c=1` `222.88 tok/s`（AR `132.81` 比 `1.68×`）、`c=2` `325.52`、`c=4` `444.59`、`c=8` `547.92`、`c=16` `687.36 tok/s`、長文 `2Ki` `245.12 / 8,516 pf`・`16Ki` `215.13 / 8,360 pf`・`128Ki` `207.69 / 8,012 pf`、対 BF16 参照 KLD `0.0269` / Top-1 `95.9%` → [current.md](current.md)
+- **Qwen4-35B-A3B で `SHELF_MCU=auto` を既定に変更**（`6c6949d7`、2026-12-15）。画面出力のない R9700 1 枚で `shelf-server`（`rotg4:k4v4`、MTP K=2）のコード生成速度は `c=1` で 222.88 tok/s、`c=16` で合計 687.36 tok/s。長文での速度、BF16 を基準とした品質評価、GPU-MCU の有無による比較は [current.md](current.md) を参照。
 
 - **Qwen4-35B-A3B QSA Sparse Prefill 再設計（密 `int32` ブロック表・1 Wave32 FP16 WMMA・統一 `v_perm_b32`・閾値 4097）**: `rotg4:k4v4` チャンク 4,096 で `16Ki` `7,347.46 tok/s`（`+12.57%`）、`128Ki` `7,110.45 tok/s`（`+19.97%`）、`bf16` 参照 KLD `0.027744`（`rotg4`）/ `0.026337`（`bf16`）、全 4 条件 32/32 ID 一致 → [current.md](current.md)
 - **Qwen4-35B-A3B MoE Grouped Prefill 高再利用タイル化**（`f4574082..6e794d46`）: `rotg4:k4v4` `2Ki Prefill` `6,834.17 → 8,733.38 tok/s`（`+27.8%`）、`16Ki +13.3%`、`128Ki +8.9%`、BF16 参照 KLD `0.027442` → [current.md](current.md)

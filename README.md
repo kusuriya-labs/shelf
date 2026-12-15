@@ -14,38 +14,43 @@ AMD RDNA4（Radeon AI PRO R9700 / `gfx1201`、および実験的・実機未検�
 
 **ベンチマークの詳細と再現手順** — [日本語](https://jyohukuchan.github.io/r9700-local-llm-bench/) | [English](https://jyohukuchan.github.io/r9700-local-llm-bench-en/)
 
-### R9700 × 1 速度目安・エンジン比較（`Qwen4-35B-A3B`）
+### R9700 1 枚での処理速度とエンジン比較（`Qwen4-35B-A3B`）
 
-[2026-12-15（UTC）の公式ベンチマーク（`2026-12-15_6c6949d7`）](https://jyohukuchan.github.io/r9700-local-llm-bench/data/snapshots/2026-12-15_6c6949d7.json)は、Radeon AI PRO R9700 1 枚・ROCm 10.2 上で `shelf-server` の実チャット多プロンプト日次ベンチマーク（コード生成 `pp2048 → tg1024`、思考は最大 512 トークン、RAD のみ思考無効）を実行した実測値です（単発計測の `shelf-bench` `pp_2048` 等とは条件が異なります）。`shelf`（`6c6949d7`）は `Qwen4-35B-A3B` EXL3-INT8 4 bpw、BF16 / INT8 混合 HyperConnection、PLE-Ngram4、`rotg4:k4v4`、内蔵 MTP K=2、既定 `SHELF_MCU=auto`（環境変数未指定のヘッドレス自動有効化）の構成です。
+[2026-12-15（UTC）のベンチマーク](https://jyohukuchan.github.io/r9700-local-llm-bench/data/snapshots/2026-12-15_6c6949d7.json)では、Radeon AI PRO R9700 1 枚と ROCm 10.2 を使い、各エンジンのチャット API でコード生成速度を測定しました。同時実行の測定条件は `pp2048 → tg1024`、思考は最大 512 トークンです（RAD のみ思考を無効化）。
 
-品質目安は公式 BF16 モデル参照で平均 **KLD `0.0269` / Top-1 一致率 `95.9%`**（`95.91%`、評価位置数 20,841。エンジン比較表の YASAKANI のみ 5,351）です。
+`shelf-server`（`6c6949d7`）は EXL3-INT8 4 bpw、BF16 / INT8 混合の HyperConnection、PLE-Ngram4、`rotg4:k4v4`、内蔵 MTP K=2 の構成です。画面出力のない環境で、既定の `SHELF_MCU=auto` により GPU-MCU が有効になりました。同時要求数の上限は 16、プレフィックスキャッシュは無効です。条件の異なる `shelf-bench suite` の結果は[性能測定の詳細](docs/perf/current.md)に掲載しています。
 
-**`shelf`（`6c6949d7`・既定 `SHELF_MCU=auto`）同時実行スループット目安（`shelf-server`、`pp2048 → tg1024`）**
+公式 BF16 モデルを基準とした別の品質評価で、`shelf` の **平均 KLD は `0.026860`、Top-1 一致率は `95.91%`** でした。評価位置数は YASAKANI が 5,351、ほかは 20,841 です。
 
-| 同時数 | 合計 Decode (tok/s) | 1 ユーザーあたり (tok/s/user) | 備考 |
-|---|---:|---:|---|
-| `c=1` | **222.9**（約 223） | 222.9 | AR `132.8 tok/s` 比 **1.68×**（MTP-2 + 既定 `SHELF_MCU=auto`） |
-| `c=2` | **325.5**（約 326） | 162.8 | |
-| `c=4` | **444.6**（約 445） | 111.2 | |
-| `c=8` | **547.9**（約 548） | 68.5 | |
-| `c=16` | **687.4**（約 687） | 43.0 | 品質目安: KLD `0.0269` / Top-1 `95.9%`（対 BF16 参照） |
+**`shelf` の同時要求数（`c`）別の生成速度**
 
-**`shelf`（`6c6949d7`・既定 `SHELF_MCU=auto`）長文コンテキスト目安（`shelf-server`、単一要求・思考無効・MTP-2・`tg128`）**
+| 同時数 | 合計 Decode (tok/s) | 1 ユーザーあたり (tok/s/user) |
+|---|---:|---:|
+| `c=1` | **222.9** | 222.9 |
+| `c=2` | **325.5** | 162.8 |
+| `c=4` | **444.6** | 111.2 |
+| `c=8` | **547.9** | 68.5 |
+| `c=16` | **687.4** | 43.0 |
+
+`c=1` では MTP K=2 で自己回帰デコード（AR、`132.8 tok/s`）の **1.68 倍** の速度でした。両方とも `SHELF_MCU=auto` で測定しました。
+
+**`shelf` のコンテキスト長別の処理速度（単一要求、思考無効、MTP K=2、`tg128`）**
 
 | コンテキスト長 | Decode (tok/s) | Prefill (tok/s) |
 |---|---:|---:|
-| `2Ki` (2,048) | **245.1**（約 245） | **8,516** |
-| `16Ki` (16,384) | **215.1**（約 215） | **8,360** |
-| `128Ki` (131,072) | **207.7**（約 208） | **8,012** |
+| `2Ki` (2,048) | **245.1** | **8,516** |
+| `16Ki` (16,384) | **215.1** | **8,360** |
+| `128Ki` (131,072) | **207.7** | **8,012** |
 
-**R9700 × 1 エンジン比較（`2026-12-15_6c6949d7`、`pp2048 → tg1024`）**
+**R9700 1 枚でのエンジン比較（`c=1` の生成速度順）**
 
-速度の単位は tok/s です。`c` は同時要求数で、c=4 と c=16 は合計値の後にユーザーごとの値を括弧内に示します。ユーザーあたり 10 tok/s を下回った時点の実測値も掲載し、測定値のない欄を「—」としています。
+`shelf_mcu` は `SHELF_MCU_MTP=2`、`SHELF_MCU_BATCH_DECODE=1`、`SHELF_MCU_SHARED_WGP=1` を明示した構成です。既定の `shelf` でも、この環境では同じ設定が自動で有効になりました。Decode は同時実行の測定値、Prefill は別に測定した 16Ki の値です。合計値の後の括弧内は 1 ユーザーあたりの速度（tok/s）、「—」は測定値がない欄です。
 
-| エンジン | Decode c=1 (tok/s) | Decode c=4 合計 (tok/s/user) | Decode c=16 合計 (tok/s/user) | Prefill 16Ki (tok/s) | KLD (Top-1) |
+| エンジン | Decode c=1 (tok/s) | Decode c=4 合計 (tok/s) | Decode c=16 合計 (tok/s) | Prefill 16Ki (tok/s) | KLD (Top-1) |
 |---|---:|---:|---:|---:|---:|
-| **shelf**（`6c6949d7`・既定 `SHELF_MCU=auto`） | **222.9** | **444.6** (111.2) | **687.4** (43.0) | **8,360** | 0.0269 (95.9%) |
 | Radiance | 247.4 | 507.4 (126.8) | 760.1 (47.5) | 9,286 | 0.0208 (96.5%) |
+| `shelf_mcu`（個別指定） | 224.0 | 440.1 (110.0) | 679.2 (42.5) | 8,356 | 0.0269 (95.9%) |
+| **shelf**（`6c6949d7`・既定 `SHELF_MCU=auto`） | **222.9** | **444.6** (111.2) | **687.4** (43.0) | **8,360** | 0.0269 (95.9%) |
 | YASAKANI | 203.0 | — | — | 7,967 | 0.0459 (92.5%) |
 | hipfire | 164.8 | 150.9 (37.7) | — | 5,941 | 0.0371 (95.1%) |
 | RAD（思考無効） | 159.5 | 207.4 (51.9) | 270.9 (16.9) | 2,858 | 0.0270 (95.8%) |
@@ -56,7 +61,7 @@ AMD RDNA4（Radeon AI PRO R9700 / `gfx1201`、および実験的・実機未検�
 
 ### `shelf` 1× / 2× / 4× R9700 スケーリング実測
 
-[2026-12-13 の実測値](https://jyohukuchan.github.io/r9700-local-llm-bench/data/snapshots/2026-12-13_87def929.json)は `shelf 87def929`（`SHELF_MCU=auto` 既定化前の基準）、R9700 32 GiB、EXL3-INT8 4 bpw の構成です。1× R9700 の `Qwen4-35B-A3B` 最新実測値（`6c6949d7`・既定 `SHELF_MCU=auto`）は上節を参照してください。Qwen は `rotg4:k4v4`、Hy4-flash は全表を RAM に読み込んだ FP8 Engram と DSA/SWA BF16 KV を使用しました。
+[2026-12-13 の実測値](https://jyohukuchan.github.io/r9700-local-llm-bench/data/snapshots/2026-12-13_87def929.json)は `shelf 87def929`（`SHELF_MCU=auto` が既定になる前の版）、R9700 32 GiB、EXL3-INT8 4 bpw の構成です。1× R9700 の `Qwen4-35B-A3B` 最新実測値（`6c6949d7`・既定 `SHELF_MCU=auto`）は前節を参照してください。Qwen は `rotg4:k4v4`、Hy4-flash は全表を RAM に読み込んだ FP8 Engram と DSA/SWA BF16 KV を使用しました。
 
 コード生成は `pp2048 → tg1024` で、思考は Qwen が最大 512 トークン、Hy4-flash が上限なしです。c=1 は 2 回の平均、c=4 と c=16 は各 1 回の投機デコードです。16Ki と 128Ki はいずれも思考と投機を無効にした単一要求（AR、`tg128`）で測定しました。
 
@@ -93,9 +98,9 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build --parallel
 ```
 
-> **RX 9060 XT（`gfx1200`）は実験対応で、実機では未検証です。** [ビルド時](docs/user/build.md)に `-DCMAKE_HIP_ARCHITECTURES=gfx1200` を指定してください。16 WGP ガードにより、Qwen4 系の 128 CTA 協調メガカーネルと GPU-MCU を自動回避し、通常の HIP Graph と RDNA4 WMMA の経路に切り替えます。
+> **RX 9060 XT（`gfx1200`）は実験対応で、実機では未検証です。** [ビルド時](docs/user/build.md)に `-DCMAKE_HIP_ARCHITECTURES=gfx1200` を指定してください。16 WGP では Qwen4 系の 128 CTA 協調メガカーネルと GPU-MCU を使わず、通常の HIP Graph と RDNA4 WMMA の経路に切り替えます。
 >
-> **画面出力と兼用する場合**（R9700 / RX 9070 XT / RX 9060 XT）は、表示用の VRAM を残すため `--arena-gib` を固定してください。既定の `SHELF_MCU=auto` は `/sys/class/drm` の PCI BDF 厳密照合により画面出力あり GPU では自動的に GPU-MCU を無効化します。画面出力あり GPU で `SHELF_MCU=1` を試して描画応答が低下する場合は、`SHELF_MCU=0`（または未指定の既定 `auto`）に戻してください。[設定例](docs/user/README.md#画面出力と兼用する場合)
+> **画面出力と兼用する場合**（R9700 / RX 9070 XT / RX 9060 XT）は、表示用の VRAM を残すため `--arena-gib` を固定してください。`SHELF_MCU=1` を試して描画がカクつく場合は、個別設定を解除し、`SHELF_MCU=0` にするか、`SHELF_MCU` を未設定にして既定の `auto` に戻してください。[設定例](docs/user/README.md#画面出力と兼用する場合)
 
 モデル取得（[Qwen4-35B-A3B-EXL3-INT8](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8): `--revision 4bpw` 本体 + PLE-Ngram [`ple-ngram4`（既定）/ `ple-ngram6` / `ple-ngram8`]）
 ```bash
@@ -118,19 +123,19 @@ hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8 --revision ple-ngram4 \
 
 - **KV キャッシュ（`--kv-cache-dtype auto`）** — RotG4 対応の Qwen（`head_dim=256` の Qwen4、Qwen3.8-Flash-Next、Qwen3.8 など）では `rotg4:k4v4` を選び、`--kv-tier-dir` 指定時は `rotg4:k4v4:s0` を使います。Hy4-flash では `octave`、その他のモデルでは `bf16` を選びます。
 - **内蔵 MTP の自動有効化** — チェックポイントに内蔵 MTP 重みがあり、構成が対応していて競合する投機オプションがない場合に有効になります。
-- **GPU-MCU の自動有効化（`SHELF_MCU=auto`・既定）** — 単一 GPU の `Qwen4-35B-A3B` において、対象 GPU が `gfx1201`（R9700 等）かつ Linux DRM（`/sys/class/drm` の PCI BDF 厳密照合、`*-Writeback-*` 除外）で画面出力なし（ヘッドレス）と確認できた場合、`SHELF_MCU_MTP=2`・`SHELF_MCU_BATCH_DECODE=1`・`SHELF_MCU_BATCH_MTP=1`・`SHELF_MCU_SHARED_WGP=1` 相当を手動指定なしで自動有効化します。画面出力あり（デスクトップ兼用）や判定不能の GPU では安全側で自動無効化され、起動時に stderr へ 1 回案内を出します。`gfx1200`（16 WGP）でもガードにより自動回避されます（詳細は [docs/user/env_vars.md](docs/user/env_vars.md)）。
+- **GPU-MCU（既定は `SHELF_MCU=auto`）** — `Qwen4-35B-A3B` を `gfx1201` の GPU 1 枚で実行する場合、Linux DRM で画面出力がないと確認できたときに GPU-MCU を有効にします。画面出力がある場合や判定できない場合は無効にし、標準エラー出力に一度だけ案内を表示します。16 WGP の `gfx1200` では `SHELF_MCU=1` を指定しても起動しません。[環境変数の詳細](docs/user/env_vars.md)
 - **コンテキスト長の自動調整（`--max-seq-len auto`）** — モデルの上限と `131072` の小さい方を目標とし（PLaMo 3 は最大 `2048`）、KV 容量が足りない場合は自動で短縮します。`--max-seq-len N` で長さを明示した場合は短縮せず、容量不足で起動に失敗します。
 - **複数 GPU の並列構成** — 並列フラグを省略して `--device 0,1` や `--device 0,1,2,3` を指定すると、モデルに合った並列構成（`Qwen3.8-Flash-Next` EXL3 2 GPU では `EP=2 + BB-TP=2`、`Hy4-Flash` 4 GPU では `TP=4, EP=1`）を自動選択します。詳細は [docs/user/multi-gpu.md](docs/user/multi-gpu.md) を参照してください。
 
-`SHELF_MCU` の明示切り替え例（ヘッドレス環境での強制無効化、または画面出力あり GPU での opt-in 試行）:
+`SHELF_MCU_MTP`、`SHELF_MCU_BATCH_DECODE`、`SHELF_MCU_BATCH_MTP`、`SHELF_MCU_SHARED_WGP` の個別設定は `SHELF_MCU=0` よりも優先されます。次の例を試す前に、これらの個別設定を解除してください。
 ```bash
-# ヘッドレス環境で GPU-MCU を強制無効化する場合
+# ヘッドレス環境で GPU-MCU を無効にする
 SHELF_MCU=0 ./build/shelf-server \
     --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
     --port 8123
 
-# 画面出力あり GPU（32 GiB R9700 例）で GPU-MCU を試す場合
-# 注意: 永続カーネルによりデスクトップの描画応答に影響し得ます
+# 画面出力にも使う R9700（32 GiB）で GPU-MCU を試す
+# 常駐カーネルによりデスクトップの描画が遅くなる場合があります
 SHELF_MCU=1 ./build/shelf-server \
     --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
     --arena-gib 28 \
