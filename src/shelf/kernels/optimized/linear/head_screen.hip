@@ -1198,6 +1198,11 @@ __device__ __forceinline__ uint32_t screen_ord(float v) {
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
+__device__ __forceinline__ float screen_unord(uint32_t k) {
+    const uint32_t mask = (k & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
+    return __uint_as_float(k ^ mask);
+}
+
 __device__ __forceinline__ void screen_shfl_swap(uint32_t& k, int& i, int mask, bool desc) {
     const uint32_t ok = __shfl_xor(k, mask, 32);
     const int oi = __shfl_xor(i, mask, 32);
@@ -1266,7 +1271,8 @@ __device__ __forceinline__ void head_screen_pick_body(
     uint32_t* __restrict__ unique_count,
     int nb,
     int hot,
-    bool single_row) {
+    bool single_row,
+    uint32_t prune_cfg = 0u) {
     __shared__ uint32_t sm_lo[16];
     __shared__ uint32_t sm_hi[16];
     __shared__ uint16_t sm_cnt[16][16];
@@ -1490,29 +1496,53 @@ __device__ __forceinline__ void head_screen_pick_body(
     }
     lds_sync();
 
-    auto emit = [&](int pos, int idx) {
+    auto emit = [&](int pos, int idx, bool keep) {
         if (single_row) {
-            unique_blocks[pos] = idx;
-            row_masks[pos] = 1ull;
+            if (keep) {
+                unique_blocks[pos] = idx;
+                row_masks[pos] = 1ull;
+            }
         } else {
-            list[row * hot + pos] = idx;
+            list[row * hot + pos] = keep ? idx : -1;
         }
     };
 
     if (wave == 0) {
+        const int min_hot = static_cast<int>(prune_cfg & 0xFFFFu);
+        const float prune_gap = static_cast<float>(prune_cfg >> 16u) * (1.0f / 256.0f);
+        const bool do_prune = (min_hot > 0) && (min_hot < hot) && (prune_gap > 0.0f);
+        auto compute_cutoff = [&](uint32_t top_k) -> uint32_t {
+            if (!do_prune) return 0u;
+            const float top_v = screen_unord(top_k);
+            return isfinite(top_v) ? screen_ord(top_v - prune_gap) : 0u;
+        };
+        uint32_t kept_total = static_cast<uint32_t>(hot);
         if (n_cand <= 32 && hot <= 32) {
             uint32_t k = (lane < n_cand) ? cand_k[lane] : 0u;
             int idx = (lane < n_cand) ? cand_i[lane] : 0x7fffffff;
             screen_sort32(k, idx, true);
-            if (lane < hot) emit(lane, idx);
+            const uint32_t cutoff_k = compute_cutoff(__shfl(k, 0, 32));
+            const bool keep = !do_prune || (lane < min_hot) || (k >= cutoff_k);
+            if (lane < hot) emit(lane, idx, keep);
+            if (single_row && do_prune) {
+                kept_total = static_cast<uint32_t>(__popc(static_cast<unsigned int>(__ballot(lane < hot && keep))));
+            }
         } else if (n_cand <= 64) {
             uint32_t k0 = (lane < n_cand) ? cand_k[lane] : 0u;
             int i0 = (lane < n_cand) ? cand_i[lane] : 0x7fffffff;
             uint32_t k1 = (lane + 32 < n_cand) ? cand_k[lane + 32] : 0u;
             int i1 = (lane + 32 < n_cand) ? cand_i[lane + 32] : 0x7fffffff;
             screen_sort64(k0, i0, k1, i1, true);
-            if (lane < hot) emit(lane, i0);
-            if (lane + 32 < hot) emit(lane + 32, i1);
+            const uint32_t cutoff_k = compute_cutoff(__shfl(k0, 0, 32));
+            const bool keep0 = !do_prune || (lane < min_hot) || (k0 >= cutoff_k);
+            const bool keep1 = !do_prune || (lane + 32 < min_hot) || (k1 >= cutoff_k);
+            if (lane < hot) emit(lane, i0, keep0);
+            if (lane + 32 < hot) emit(lane + 32, i1, keep1);
+            if (single_row && do_prune) {
+                kept_total =
+                    static_cast<uint32_t>(__popc(static_cast<unsigned int>(__ballot(lane < hot && keep0)))) +
+                    static_cast<uint32_t>(__popc(static_cast<unsigned int>(__ballot(lane + 32 < hot && keep1))));
+            }
         } else {
             uint32_t k[4];
             int idx[4];
@@ -1523,14 +1553,21 @@ __device__ __forceinline__ void head_screen_pick_body(
                 idx[j] = (p < n_cand) ? cand_i[p] : 0x7fffffff;
             }
             screen_sort128(k, idx);
+            const uint32_t cutoff_k = compute_cutoff(__shfl(k[0], 0, 32));
+            uint32_t cnt = 0u;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int pos = lane + j * 32;
-                if (pos < hot) emit(pos, idx[j]);
+                const bool keep = !do_prune || (pos < min_hot) || (k[j] >= cutoff_k);
+                if (pos < hot) emit(pos, idx[j], keep);
+                if (single_row && do_prune) {
+                    cnt += static_cast<uint32_t>(__popc(static_cast<unsigned int>(__ballot(pos < hot && keep))));
+                }
             }
+            if (single_row && do_prune) kept_total = cnt;
         }
         if (single_row && lane == 0) {
-            *unique_count = static_cast<uint32_t>(hot);
+            *unique_count = kept_total;
         }
     }
 }
@@ -2618,13 +2655,14 @@ void shelf_gpu_mcu_head_screen_pick(
     const ScratchOffsets off = compute_scratch_offsets(a->rows, a->vocab, a->hidden_size, a->hot);
     auto* sb = static_cast<uint8_t*>(a->scratch);
     const uint32_t nb = a->vocab >> 7u;
+    const uint32_t prune_cfg = (a->full_logits == nullptr) ? a->prune_cfg : 0u;
     head_screen_pick_body(
         reinterpret_cast<const float*>(sb + off.bmax),
         reinterpret_cast<int32_t*>(sb + off.list),
         reinterpret_cast<int32_t*>(sb + off.unique_blocks),
         reinterpret_cast<uint64_t*>(sb + off.row_masks),
         reinterpret_cast<uint32_t*>(sb + off.unique_count),
-        static_cast<int>(nb), static_cast<int>(a->hot), a->rows == 1u);
+        static_cast<int>(nb), static_cast<int>(a->hot), a->rows == 1u, prune_cfg);
     ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
 }
 

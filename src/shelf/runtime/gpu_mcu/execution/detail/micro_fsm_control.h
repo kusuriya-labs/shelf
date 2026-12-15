@@ -27,6 +27,7 @@ __device__ __forceinline__ uint32_t mcu_supervisor_step(
             return rc;
         }
         if (rc != 0u) continue;
+        mcu_set_wave_prio<0>();
         if (idle_sleep >= 64u) {
             __builtin_amdgcn_s_sleep(64);
         } else if (idle_sleep >= 32u) {
@@ -36,6 +37,7 @@ __device__ __forceinline__ uint32_t mcu_supervisor_step(
         } else {
             __builtin_amdgcn_s_sleep(8);
         }
+        mcu_set_wave_prio<3>();
     }
 }
 
@@ -56,6 +58,11 @@ __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
     auto* lds_plan = reinterpret_cast<McuPlanNode*>(lds_plan_bytes);
     auto* lds_srcs = reinterpret_cast<McuKernargSourceDesc*>(lds_src_bytes);
     auto* lds_vars = reinterpret_cast<McuKernelVariantDesc*>(lds_var_bytes);
+
+    mcu_set_wave_prio<3>();
+    if (threadIdx.x < 64u) {
+        wgp_mb.wait_ema[threadIdx.x] = 0u;
+    }
 
     if (threadIdx.x == 0u) {
         *cfg = *host_state;

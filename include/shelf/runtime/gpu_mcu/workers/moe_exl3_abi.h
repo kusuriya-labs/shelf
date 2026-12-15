@@ -154,8 +154,17 @@ struct alignas(16) McuHeadScreenVerifyArgs {
     float* full_logits = nullptr;
     const uint32_t* trace_offset = nullptr;
     uint32_t full_logits_use_screen = 0u;
-    uint32_t reserved0 = 0u;
+    uint32_t prune_cfg = 0u;
 };
+
+inline uint32_t pack_head_screen_prune_cfg(uint32_t min_hot, float prune_gap) noexcept {
+    if (min_hot == 0u || !(prune_gap > 0.0f)) return 0u;
+    const uint32_t mh = min_hot > 0xFFFFu ? 0xFFFFu : min_hot;
+    const float scaled = prune_gap * 256.0f;
+    uint32_t q8 = scaled >= 65535.0f ? 65535u : static_cast<uint32_t>(scaled + 0.5f);
+    if (q8 == 0u) q8 = 1u;
+    return mh | (q8 << 16u);
+}
 
 struct alignas(16) McuMtpRollbackArgs {
     ::shelf::bf16_t* gdn_conv_base = nullptr;

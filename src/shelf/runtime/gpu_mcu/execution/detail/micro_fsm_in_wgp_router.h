@@ -8,6 +8,7 @@ struct alignas(64) McuWgpMailbox {
     const McuMtpAcceptArgs* mtp_accept_args;
     const McuMtpDraftStepArgs* mtp_draft_step_args;
     McuRuntimeNodeBinding* runtime_bindings;
+    uint32_t wait_ema[64];
 };
 
 __device__ __noinline__ void mcu_in_wgp_moe_decode_plan(McuWgpMailbox* mb) {
@@ -412,6 +413,29 @@ __device__ __forceinline__ void mcu_in_wgp_kv_copy_token(
     const McuMtpRollbackArgs* a, uint32_t tid);
 __device__ __noinline__ void mcu_in_wgp_mtp_accept_top2_fixup(
     const McuMtpAcceptArgs* a, uint32_t b, uint32_t is_exit, uint32_t bank, uint32_t tid);
+__device__ __noinline__ void mcu_in_wgp_mtp_accept_copy_hidden(
+    const McuMtpCopyHiddenArgs* ch, uint32_t tid) {
+    if (ch == nullptr || ch->rows == 0u || ch->src == nullptr || ch->dst == nullptr) {
+        return;
+    }
+    const uint32_t total_bytes = ch->rows * ch->row_bytes;
+    const uint32_t vec_count = total_bytes >> 4u;
+    if ((reinterpret_cast<uintptr_t>(ch->dst) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(ch->src) & 15u) == 0u) {
+        auto* d16 = reinterpret_cast<uint4*>(ch->dst);
+        const auto* s16 = reinterpret_cast<const uint4*>(ch->src);
+        for (uint32_t i = tid; i < vec_count; i += 256u) {
+            d16[i] = s16[i];
+        }
+        for (uint32_t i = (vec_count << 4u) + tid; i < total_bytes; i += 256u) {
+            ch->dst[i] = ch->src[i];
+        }
+    } else {
+        for (uint32_t i = tid; i < total_bytes; i += 256u) {
+            ch->dst[i] = ch->src[i];
+        }
+    }
+}
 __device__ __forceinline__ void mcu_shadow_ngram_ingest_pending(McuShadowNgramState* ng);
 
 __device__ __noinline__ bool mcu_in_wgp_sample_from_multi_wgp(
@@ -895,12 +919,14 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
     __shared__ uint32_t s_top2_b;
     __shared__ uint32_t s_top2_exit;
     __shared__ uint32_t s_top2_bank;
+    __shared__ uint32_t s_do_copy_hidden;
     __shared__ int32_t s_emit_toks[16];
     if (tid == 0u) {
         s_top2_picked = 0u;
         s_top2_b = 0u;
         s_top2_exit = 0u;
         s_top2_bank = 0u;
+        s_do_copy_hidden = 0u;
         McuMtpAcceptOutput* out = a->output;
         if (samp != nullptr && s_row_fallback != 0u && s_eval_rows == 0u) {
             samp->fallback_to_host = 1u;
@@ -1341,6 +1367,15 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                         __scoped_atomic_store_n(a->loop_continue_flag, 0u,
                                                 __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
                     }
+                    if (a->copy_hidden_args != nullptr && a->copy_hidden_args->rows != 0u &&
+                        a->copy_hidden_args->src != nullptr && a->copy_hidden_args->dst != nullptr) {
+                        s_do_copy_hidden = 1u;
+                    }
+                }
+            } else {
+                if (a->copy_hidden_args != nullptr && a->copy_hidden_args->rows != 0u &&
+                    a->copy_hidden_args->src != nullptr && a->copy_hidden_args->dst != nullptr) {
+                    s_do_copy_hidden = 1u;
                 }
             }
         }
@@ -1350,6 +1385,10 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
     __syncthreads();
     if (s_top2_picked != 0u) {
         mcu_in_wgp_mtp_accept_top2_fixup(a, s_top2_b, s_top2_exit, s_top2_bank, tid);
+        __syncthreads();
+    }
+    if (s_do_copy_hidden != 0u) {
+        mcu_in_wgp_mtp_accept_copy_hidden(a->copy_hidden_args, tid);
         __syncthreads();
     }
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");

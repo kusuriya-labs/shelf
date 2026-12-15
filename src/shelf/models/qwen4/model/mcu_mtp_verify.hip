@@ -612,6 +612,9 @@ struct McuMtpVerifyRuntime {
         const uint32_t kHwBarSig =
             mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable |
             mcu::kMcuNodeForceBarrier | mcu::kMcuNodeChainSignal;
+        const uint32_t kHwNoBarSigLane1 =
+            mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable |
+            mcu::kMcuNodeChainSignal | mcu::kMcuNodeChainLane1;
         auto def = [&](uint32_t pc, uint16_t var_id, uint32_t flags, int32_t ptr_idx,
                        uint16_t next_pc = 0xFFFFu) {
             h_plan[pc].variant_id = var_id;
@@ -674,10 +677,10 @@ struct McuMtpVerifyRuntime {
         def(41u, 0u, mcu::kMcuNodeWaitChain, -1);
         def(42u, 0u, mcu::kMcuNodeInWgpMtpAccept, 2);
         def(43u, 0u, mcu::kMcuNodeMtpLoopBranch, 13, 44u);
-        def(44u, 7u, kHwBar, 3);
-        def(45u, 8u, kHwBar, 4);
-        def(46u, 9u, kHwBarSig, 5);
-        def(47u, 0u, mcu::kMcuNodeWaitChain, -1, kMtpEndPc);
+        def(44u, 7u, kHwBarSig, 3);
+        def(45u, 8u, kHwNoBarSigLane1, 4);
+        def(46u, 0u, mcu::kMcuNodeWaitChain, -1);
+        def(47u, 0u, mcu::kMcuNodeWaitChain | mcu::kMcuNodeChainLane1, -1, kMtpEndPc);
         def(48u, 0u, mcu::kMcuNodeEnd, -1);
         def(49u, 0u, mcu::kMcuNodeEnd, -1);
 
@@ -690,10 +693,10 @@ struct McuMtpVerifyRuntime {
         def(56u, 6u, kHwBarSig, 1);
         def(57u, 0u, mcu::kMcuNodeWaitChain, -1);
         def(58u, 0u, mcu::kMcuNodeInWgpMtpAccept, 2);
-        def(59u, 7u, kHwBar, 3);
-        def(60u, 8u, kHwBar, 4);
-        def(61u, 9u, kHwBarSig, 5);
-        def(62u, 0u, mcu::kMcuNodeWaitChain, -1, kMtpEndPc);
+        def(59u, 7u, kHwBarSig, 3);
+        def(60u, 8u, kHwNoBarSigLane1, 4);
+        def(61u, 0u, mcu::kMcuNodeWaitChain, -1);
+        def(62u, 0u, mcu::kMcuNodeWaitChain | mcu::kMcuNodeChainLane1, -1, kMtpEndPc);
         h_plan[kMtpEndPc].flags = mcu::kMcuNodeEnd;
         h_bind[kMtpEndPc].enabled = 1u;
 
@@ -1427,6 +1430,18 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         p.draft2_args.final_hidden_out = rt->dev_draft0_final_out;
         p.draft2_args.rows = 1u;
 
+        static const uint32_t draft_prune_cfg = [] {
+            uint32_t min_hot = 4u;
+            if (const char* env = std::getenv("SHELF_MCU_HS_MIN_HOT"); env != nullptr && env[0] != '\0') {
+                const unsigned long v = std::strtoul(env, nullptr, 10);
+                if (v >= 1u && v <= 64u) min_hot = static_cast<uint32_t>(v);
+            }
+            float gap = 8.0f;
+            if (const char* env = std::getenv("SHELF_MCU_DRAFT_HS_PRUNE_GAP"); env != nullptr && env[0] != '\0') {
+                gap = std::strtof(env, nullptr);
+            }
+            return mcu::pack_head_screen_prune_cfg(min_hot, gap);
+        }();
         auto fill_draft_head = [&](mcu::McuHeadScreenVerifyArgs& ha, const ::shelf::bf16_t* hptr) {
             ha.hidden = hptr;
             ha.suh = static_cast<const uint16_t*>(lm_w->payload.exl3.suh);
@@ -1447,6 +1462,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             ha.scale_stride = hidden >> 7u;
             ha.hot = draft_hot;
             ha.max_unique = draft_hot;
+            ha.prune_cfg = draft_prune_cfg;
         };
         fill_draft_head(p.draft0_head_args, rt->dev_draft0_final_out);
         fill_draft_head(p.draft1_head_args, rt->dev_draft1_final_out);
@@ -1749,8 +1765,21 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     p.head_args.input_stride = hidden;
     p.head_args.code_stride = hidden;
     p.head_args.scale_stride = hidden >> 7u;
+    static const uint32_t verify_prune_cfg = [] {
+        uint32_t min_hot = 4u;
+        if (const char* env = std::getenv("SHELF_MCU_HS_MIN_HOT"); env != nullptr && env[0] != '\0') {
+            const unsigned long v = std::strtoul(env, nullptr, 10);
+            if (v >= 1u && v <= 64u) min_hot = static_cast<uint32_t>(v);
+        }
+        float gap = 6.0f;
+        if (const char* env = std::getenv("SHELF_MCU_HS_PRUNE_GAP"); env != nullptr && env[0] != '\0') {
+            gap = std::strtof(env, nullptr);
+        }
+        return mcu::pack_head_screen_prune_cfg(min_hot, gap);
+    }();
     p.head_args.hot = hot;
     p.head_args.max_unique = max_unique;
+    p.head_args.prune_cfg = verify_prune_cfg;
 
     const auto& gdn = base_verify_args.gdn_state;
     const auto& qsa = base_verify_args.qsa_state;
@@ -2298,8 +2327,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         h_bind[44].enabled = 0u; h_bind[44].variant_id = 7u; h_bind[44].workgroup_count_x = rollback_grid_x;
         h_bind[45].enabled = has_gdn ? 1u : 0u; h_bind[45].variant_id = 8u;
         h_bind[45].workgroup_count_x = gdn_commit_grid_x; h_bind[45].workgroup_count_z = gdn.num_gdn_states;
-        h_bind[46].enabled = p.copy_hidden_args.dst != nullptr ? 1u : 0u;
-        h_bind[46].variant_id = 9u; h_bind[46].workgroup_count_x = 16u;
+        h_bind[46].enabled = 1u;
     } else {
         h_bind[50].variant_id = verify_var; h_bind[50].workgroup_count_x = kMtpVerifyGrid;
         h_bind[52].variant_id = 2u; h_bind[52].workgroup_count_x = rows; h_bind[52].workgroup_count_y = hidden >> 7u;
@@ -2312,8 +2340,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         h_bind[59].enabled = 0u; h_bind[59].variant_id = 7u; h_bind[59].workgroup_count_x = rollback_grid_x;
         h_bind[60].enabled = has_gdn ? 1u : 0u; h_bind[60].variant_id = 8u;
         h_bind[60].workgroup_count_x = gdn_commit_grid_x; h_bind[60].workgroup_count_z = gdn.num_gdn_states;
-        h_bind[61].enabled = p.copy_hidden_args.dst != nullptr ? 1u : 0u;
-        h_bind[61].variant_id = 9u; h_bind[61].workgroup_count_x = 16u;
+        h_bind[61].enabled = 1u;
     }
 
     if (const Status fsm_st = rt->ensure_fsm_started(); !fsm_st.ok()) {

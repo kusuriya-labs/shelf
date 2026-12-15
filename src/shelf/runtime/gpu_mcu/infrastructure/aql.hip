@@ -272,6 +272,8 @@ struct GpuMcuAqlQueue::Internal {
     DeviceAqlQueueView view{};
     hsa_signal_t pending_drain{};
     bool created = false;
+    AqlQueuePriority priority = AqlQueuePriority::Normal;
+    bool priority_applied = false;
     std::vector<uint32_t> requested_mask;
     uint32_t mask_bit_count = 0;
     std::vector<std::pair<void*, std::size_t>> kernarg_allocations;
@@ -345,6 +347,16 @@ uint32_t GpuMcuAqlQueue::size() const noexcept {
 AqlQueueOwner GpuMcuAqlQueue::owner() const noexcept {
     if (!valid()) return AqlQueueOwner::Host;
     return impl_->view.owner;
+}
+
+AqlQueuePriority GpuMcuAqlQueue::priority() const noexcept {
+    if (!valid()) return AqlQueuePriority::Normal;
+    return impl_->priority;
+}
+
+bool GpuMcuAqlQueue::priority_applied() const noexcept {
+    if (!valid()) return false;
+    return impl_->priority_applied;
 }
 
 uint64_t GpuMcuAqlQueue::hsa_agent_handle() const noexcept {
@@ -528,23 +540,26 @@ Status GpuMcuAqlQueue::shutdown() noexcept {
 Result<GpuMcuAqlQueue> GpuMcuAqlQueue::create(
     int device,
     AqlQueueOwner owner,
-    uint32_t size) {
-    return create_impl(device, owner, size, AqlCuMaskView{});
+    uint32_t size,
+    AqlQueuePriority priority) {
+    return create_impl(device, owner, size, AqlCuMaskView{}, priority);
 }
 
 Result<GpuMcuAqlQueue> GpuMcuAqlQueue::create_with_mask(
     int device,
     AqlQueueOwner owner,
     uint32_t size,
-    AqlCuMaskView mask) {
-    return create_impl(device, owner, size, mask);
+    AqlCuMaskView mask,
+    AqlQueuePriority priority) {
+    return create_impl(device, owner, size, mask, priority);
 }
 
 Result<GpuMcuAqlQueue> GpuMcuAqlQueue::create_impl(
     int device,
     AqlQueueOwner owner,
     uint32_t size,
-    AqlCuMaskView mask) {
+    AqlCuMaskView mask,
+    AqlQueuePriority priority) {
     int hip_device = device;
     if (hip_device < 0 && hipGetDevice(&hip_device) != hipSuccess) {
         return Status::invalid_state("hipGetDevice failed", __FILE__, __LINE__);
@@ -588,6 +603,20 @@ Result<GpuMcuAqlQueue> GpuMcuAqlQueue::create_impl(
             impl->agent, size, HSA_QUEUE_TYPE_MULTI, nullptr, nullptr,
             UINT32_MAX, UINT32_MAX, &impl->queue) != HSA_STATUS_SUCCESS) {
         return fail("hsa_queue_create failed");
+    }
+
+    impl->priority = priority;
+    impl->priority_applied = false;
+    if (priority != AqlQueuePriority::Normal) {
+        const hsa_amd_queue_priority_t hsa_prio =
+            priority == AqlQueuePriority::High
+                ? HSA_AMD_QUEUE_PRIORITY_HIGH
+                : HSA_AMD_QUEUE_PRIORITY_LOW;
+        const hsa_status_t prio_st =
+            hsa_amd_queue_set_priority(impl->queue, hsa_prio);
+        if (prio_st == HSA_STATUS_SUCCESS) {
+            impl->priority_applied = true;
+        }
     }
 
     if (mask.words != nullptr && mask.bit_count != 0u) {
