@@ -4,6 +4,7 @@
 #include <shelf/kernels/optimized/linear/config.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 
 namespace shelf::runtime {
@@ -67,7 +68,13 @@ void OnlineNgramMatcher::ensure_storage() {
     initialized_ = true;
 }
 
+uint64_t OnlineNgramMatcher::next_history_generation() noexcept {
+    static std::atomic<uint64_t> generation{0u};
+    return generation.fetch_add(1u, std::memory_order_relaxed);
+}
+
 void OnlineNgramMatcher::reset() noexcept {
+    history_generation_ = next_history_generation();
     if (initialized_) {
         std::fill(buckets2_.begin(), buckets2_.end(), 0u);
         std::fill(buckets4_.begin(), buckets4_.end(), 0u);

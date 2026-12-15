@@ -159,6 +159,7 @@ public:
     const OnlineNgramConfig& config() const noexcept { return config_; }
     const OnlineNgramStats& stats() const noexcept { return stats_; }
     uint64_t total_tokens() const noexcept { return total_tokens_; }
+    uint64_t history_generation() const noexcept { return history_generation_; }
     int32_t token_at(uint64_t pos) const noexcept {
         if (!initialized_ || pos >= total_tokens_ || (total_tokens_ - pos) > kWindowCapacity) {
             return -1;
@@ -192,6 +193,8 @@ private:
     uint64_t cursor_source_ = 0u;
     uint64_t cursor_limit_ = 0u;
     uint64_t cursor_context_ = 0u;
+    static uint64_t next_history_generation() noexcept;
+    uint64_t history_generation_ = next_history_generation();
     uint64_t total_tokens_ = 0u;
     uint32_t consecutive_zero_accepts_ = 0u;
     uint32_t cooldown_remaining_ = 0u;

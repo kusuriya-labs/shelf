@@ -1128,10 +1128,12 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
         rt->host_loop_state->status_code = 0xFFFFFFFFu;
     }
     if (hipMemcpyAsync(rt->dev_payload, &p, sizeof(p), hipMemcpyHostToDevice, stream) != hipSuccess) {
+        rt->initialized = false;
+        if (const auto st = rt->session.wait_stream(stream, 10000u); !st.ok()) return st;
         return Status::hip_error("hipMemcpyAsync(mcu batch decode)", "upload failed",
                                  __FILE__, __LINE__);
     }
-    if (const Status wait_st = mcu::gpu_mcu_wait_stream_bounded(stream, 10000u); !wait_st.ok()) {
+    if (const Status wait_st = rt->session.wait_stream(stream, 10000u); !wait_st.ok()) {
         rt->initialized = false;
         if (const Status stop_st = rt->session.stop_resident(); !stop_st.ok()) {
             return stop_st;

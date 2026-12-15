@@ -1,5 +1,6 @@
 #include <shelf/core/gpu/gfx_arch.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
+#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/retained_packet.h>
 
 #include <hsa/hsa.h>
@@ -8,6 +9,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -163,6 +165,12 @@ Status validate_aql_kernarg_buffer(
     if (meta.kernel_object == 0u) {
         return Status::invalid_argument("AQL kernel_object is zero", __FILE__, __LINE__);
     }
+    static_assert(kAqlChainedKernargMinBytes == kMcuChainRecOffset + sizeof(McuChainRec));
+    if (hidden_policy > AqlHiddenArgsPolicy::Required ||
+        (reinterpret_cast<uintptr_t>(kernarg_ptr) % alignof(uint32_t)) != 0u ||
+        (chained_kernel && meta.kernarg_segment_size > kMcuChainRecOffset)) {
+        return Status::invalid_argument("invalid AQL kernarg layout", __FILE__, __LINE__);
+    }
     const std::size_t required = aql_required_kernarg_bytes(meta, chained_kernel);
     if (required > 0u && kernarg_ptr == nullptr) {
         return Status::invalid_argument("AQL kernarg buffer is null", __FILE__, __LINE__);
@@ -233,52 +241,7 @@ Result<GpuAqlPacketTemplate> prepare_and_build_aql_packet(
     return build_aql_packet_template(resolved, policy);
 }
 
-Status gpu_mcu_wait_stream_bounded_with_ops(
-    hipStream_t stream,
-    uint32_t timeout_ms,
-    const GpuMcuStreamWaitOps& ops) noexcept {
-    if (ops.create_event == nullptr || ops.record_event == nullptr ||
-        ops.query_event == nullptr || ops.destroy_event == nullptr) {
-        return Status::invalid_argument("invalid GPU-MCU stream wait ops", __FILE__, __LINE__);
-    }
-    hipEvent_t ev = nullptr;
-    const hipError_t ce = ops.create_event(ops.user_data, &ev);
-    if (ce != hipSuccess) {
-        return Status::hip_error("hipEventCreateWithFlags(mcu stream wait)",
-                                 hipGetErrorString(ce), __FILE__, __LINE__);
-    }
-    const hipError_t re = ops.record_event(ops.user_data, ev, stream);
-    if (re != hipSuccess) {
-        (void)ops.destroy_event(ops.user_data, ev);
-        return Status::hip_error("hipEventRecord(mcu stream wait)",
-                                 hipGetErrorString(re), __FILE__, __LINE__);
-    }
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    for (;;) {
-        const hipError_t qe = ops.query_event(ops.user_data, ev);
-        if (qe == hipSuccess) {
-            const hipError_t de = ops.destroy_event(ops.user_data, ev);
-            if (de != hipSuccess) {
-                return Status::hip_error("hipEventDestroy(mcu stream wait)",
-                                         hipGetErrorString(de), __FILE__, __LINE__);
-            }
-            return Status::make_ok();
-        }
-        if (qe != hipErrorNotReady) {
-            return Status::hip_error("hipEventQuery(mcu stream wait)",
-                                     hipGetErrorString(qe), __FILE__, __LINE__);
-        }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            return Status::invalid_state("GPU-MCU stream wait timed out", __FILE__, __LINE__);
-        }
-        std::this_thread::sleep_for(std::chrono::microseconds(50));
-    }
-}
-
-Status gpu_mcu_wait_stream_bounded(
-    hipStream_t stream,
-    uint32_t timeout_ms) noexcept {
+GpuMcuStreamWait::GpuMcuStreamWait() noexcept {
     static constexpr GpuMcuStreamWaitOps kDefaultOps{
         [](void*, hipEvent_t* out_event) noexcept -> hipError_t {
             return hipEventCreateWithFlags(out_event, hipEventDisableTiming);
@@ -294,7 +257,77 @@ Status gpu_mcu_wait_stream_bounded(
         },
         nullptr,
     };
-    return gpu_mcu_wait_stream_bounded_with_ops(stream, timeout_ms, kDefaultOps);
+    ops_ = kDefaultOps;
+}
+
+Status GpuMcuStreamWait::reset() noexcept {
+    if (!event_) return Status::make_ok();
+    const auto rc = ops_.destroy_event(ops_.user_data, std::exchange(event_, nullptr));
+    if (rc != hipSuccess) {
+        return Status::hip_error("hipEventDestroy(mcu stream wait)",
+                                 hipGetErrorString(rc), __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
+Status GpuMcuStreamWait::wait(hipStream_t stream, uint32_t timeout_ms) noexcept {
+    if (poisoned_) {
+        return Status::invalid_state("GPU-MCU stream completion unknown", __FILE__, __LINE__);
+    }
+    if (!ops_.create_event || !ops_.record_event || !ops_.query_event || !ops_.destroy_event) {
+        return Status::invalid_argument("invalid GPU-MCU stream wait ops", __FILE__, __LINE__);
+    }
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    if (!event_) {
+        hipEvent_t event = nullptr;
+        const auto rc = ops_.create_event(ops_.user_data, &event);
+        if (rc != hipSuccess || !event) {
+            return Status::hip_error("hipEventCreateWithFlags(mcu stream wait)",
+                                     hipGetErrorString(rc), __FILE__, __LINE__);
+        }
+        event_ = event;
+    }
+    const auto rc = ops_.record_event(ops_.user_data, event_, stream);
+    if (rc != hipSuccess) {
+        (void)reset();
+        return Status::hip_error("hipEventRecord(mcu stream wait)",
+                                 hipGetErrorString(rc), __FILE__, __LINE__);
+    }
+    const auto spin_end = Clock::now() + std::chrono::microseconds(32);
+    auto delay = std::chrono::microseconds(2);
+    for (;;) {
+        const auto qe = ops_.query_event(ops_.user_data, event_);
+        if (qe == hipSuccess) return Status::make_ok();
+        const auto now = Clock::now();
+        if (qe != hipErrorNotReady || now >= deadline) {
+            // 完了不明のイベントは破棄も再記録もしない。異常時の HIP 呼び出しで停止し得る。
+            event_ = nullptr;
+            poisoned_ = true;
+            if (qe != hipErrorNotReady) {
+                return Status::hip_error("hipEventQuery(mcu stream wait)",
+                                         hipGetErrorString(qe), __FILE__, __LINE__);
+            }
+            return Status::invalid_state("GPU-MCU stream wait timed out", __FILE__, __LINE__);
+        }
+        if (now >= spin_end) {
+            std::this_thread::sleep_until(std::min(deadline, now + delay));
+            delay = std::min(delay * 2, std::chrono::microseconds(50));
+        }
+    }
+}
+
+Status gpu_mcu_wait_stream_bounded_with_ops(
+    hipStream_t stream, uint32_t timeout_ms, const GpuMcuStreamWaitOps& ops) noexcept {
+    GpuMcuStreamWait waiter(ops);
+    const Status st = waiter.wait(stream, timeout_ms);
+    return st.ok() ? waiter.reset() : st;
+}
+
+Status gpu_mcu_wait_stream_bounded(hipStream_t stream, uint32_t timeout_ms) noexcept {
+    GpuMcuStreamWait waiter;
+    const Status st = waiter.wait(stream, timeout_ms);
+    return st.ok() ? waiter.reset() : st;
 }
 
 GpuAqlPacketTemplate build_aql_packet_template(
@@ -420,7 +453,7 @@ struct GpuMcuAqlQueue::Internal {
     bool priority_applied = false;
     std::vector<uint32_t> requested_mask;
     uint32_t mask_bit_count = 0;
-    std::vector<std::pair<void*, std::size_t>> kernarg_allocations;
+    std::vector<GpuMcuKernargRegion> kernarg_allocations;
 
     Status shutdown_noexcept() noexcept {
         Status first_error = Status::make_ok();
@@ -432,9 +465,9 @@ struct GpuMcuAqlQueue::Internal {
             queue = nullptr;
         }
         for (auto& alloc : kernarg_allocations) {
-            if (alloc.first) {
-                note(hsa_status_error(hsa_memory_free(alloc.first), "hsa_memory_free"));
-                alloc.first = nullptr;
+            if (alloc.base) {
+                note(hsa_status_error(hsa_memory_free(alloc.base), "hsa_memory_free"));
+                alloc.base = nullptr;
             }
         }
         kernarg_allocations.clear();
@@ -560,6 +593,11 @@ Result<GpuMcuKernargRegion> GpuMcuAqlQueue::allocate_kernarg(
         return granule_res.status();
     }
     const std::size_t granule = granule_res.value();
+    const std::size_t alignment = std::max<std::size_t>(granule, 16u);
+    if (slot_bytes > SIZE_MAX - 15u ||
+        align_up(slot_bytes, 16) > (SIZE_MAX - (alignment - 1u)) / slot_count) {
+        return Status::invalid_argument("kernarg allocation size overflow", __FILE__, __LINE__);
+    }
     const std::size_t stride = align_up(slot_bytes, 16);
     const std::size_t raw = stride * static_cast<std::size_t>(slot_count);
     const std::size_t actual = align_up(raw, granule > 16 ? granule : 16);
@@ -571,7 +609,6 @@ Result<GpuMcuKernargRegion> GpuMcuAqlQueue::allocate_kernarg(
         return st;
     }
     std::memset(ptr, 0, actual);
-    impl_->kernarg_allocations.emplace_back(ptr, actual);
 
     GpuMcuKernargRegion region{};
     region.base = static_cast<unsigned char*>(ptr);
@@ -580,6 +617,7 @@ Result<GpuMcuKernargRegion> GpuMcuAqlQueue::allocate_kernarg(
     region.actual_size = actual;
     region.slot_stride = stride;
     region.slot_count = slot_count;
+    impl_->kernarg_allocations.push_back(region);
     return region;
 }
 
@@ -605,14 +643,16 @@ Status GpuMcuAqlQueue::submit_host_checked(
     }
     std::size_t effective_bytes = kernarg_buffer_bytes;
     if (desc.kernarg_address != nullptr) {
-        const auto addr = reinterpret_cast<uintptr_t>(desc.kernarg_address);
+        effective_bytes = 0u;
         for (const auto& alloc : impl_->kernarg_allocations) {
-            const auto base = reinterpret_cast<uintptr_t>(alloc.first);
-            if (addr >= base && addr < base + alloc.second) {
-                const std::size_t remaining = static_cast<std::size_t>((base + alloc.second) - addr);
-                if (remaining < effective_bytes) effective_bytes = remaining;
+            const auto remaining = alloc.remaining_slot_bytes(desc.kernarg_address);
+            if (remaining != 0u) {
+                effective_bytes = std::min(kernarg_buffer_bytes, remaining);
                 break;
             }
+        }
+        if (!effective_bytes) {
+            return Status::invalid_argument("AQL kernarg outside queue slots", __FILE__, __LINE__);
         }
     }
     auto pkt_res = prepare_and_build_aql_packet(

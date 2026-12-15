@@ -257,6 +257,7 @@ struct McuMtpVerifyRuntime {
     uint32_t serve_max_loop_rounds = 0u;
     ::shelf::execution::McuMtpSamplingOverride serve_sampling{};
     mcu::GpuMcuPersistentSession session;
+    std::vector<float> trace_row;
     bool upload_pending = false;
     hipStream_t upload_stream = nullptr;
     mcu::GpuMcuAqlCodeObject co_verify_rotg4;
@@ -724,7 +725,7 @@ struct McuMtpVerifyRuntime {
             return st;
         }
         if (upload_pending) {
-            const Status wait_st = mcu::gpu_mcu_wait_stream_bounded(upload_stream, 5000u);
+            const Status wait_st = session.wait_stream(upload_stream, 5000u);
             if (!wait_st.ok()) {
                 return wait_st;
             }
@@ -2331,12 +2332,12 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
                                 hipMemcpyHostToDevice, stream);
     }
     const Status wait_st =
-        upload == hipSuccess ? mcu::gpu_mcu_wait_stream_bounded(stream, 10000u)
+        upload == hipSuccess ? rt->session.wait_stream(stream, 10000u)
                              : Status::hip_error("hipMemcpyAsync(mcu mtp verify)",
                                                  hipGetErrorString(upload), __FILE__, __LINE__);
     if (!wait_st.ok()) {
         rt->initialized = false;
-        rt->upload_pending = upload == hipSuccess;
+        rt->upload_pending = true;
         rt->upload_stream = stream;
         if (const auto stopped = rt->release_fsm(); !stopped.ok()) return stopped;
         return wait_st;
@@ -2404,13 +2405,15 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         cpu.history_ring = need_ring ? rt->host_ring_staging : nullptr;
         cpu.presence_bitset = need_bitset ? rt->host_bitset_staging : nullptr;
         cpu.dfa = host_dfa;
-        std::vector<float> row(vocab);
+        auto& row = rt->trace_row;
+        row.resize(vocab);
         for (uint32_t i = 0; i < count; ++i) {
             if (hipMemcpyAsync(row.data(), rt->sampling_cand_logits + static_cast<size_t>(i) * vocab,
                                vocab * sizeof(float), hipMemcpyDeviceToHost, stream) != hipSuccess) {
                 return Status::hip_error("MCU sampling check", "trace copy failed", __FILE__, __LINE__);
             }
-            if (const Status tr_wait = mcu::gpu_mcu_wait_stream_bounded(stream, 10000u); !tr_wait.ok()) {
+            if (const Status tr_wait = rt->session.wait_stream(stream, 10000u); !tr_wait.ok()) {
+                rt->initialized = false;
                 return tr_wait;
             }
             const auto ref = mcu::sampling::in_wgp_sample_candidates_cpu(

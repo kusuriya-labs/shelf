@@ -90,9 +90,13 @@ Conv1D、QSA、PLE の履歴を復元する。ホストは出力数と最終位�
 
 単一 GPU の GPU-MCU 実行ポリシーは `include/shelf/runtime/gpu_mcu/mcu_policy.h` で一元解決する。`SHELF_MCU` の既定値は `auto` であり、`include/shelf/core/gpu/display_output.h` が対象 HIP デバイスの PCI BDF（`hipDeviceGetPCIBusId` が返す `dddd:bb:dd.f`）を `/sys/class/drm/card*/device` シンボリックリンクと厳密照合する。`*-Writeback-*` を除外した非 Writeback コネクタが 1 件以上あり、全件の `enabled` を読み取れて値が `"disabled"`のときに限り `Headless` と判定し、`gfx1201` で `mcu_mtp=2`・`mcu_batch_decode=true`・`mcu_batch_mtp=true`・`mcu_shared_wgp=true` を既定有効化する。画面出力あり（`ConnectedDisplay`）または `/sys/class/drm` 不在・照合不可・空コネクタ等の `Unknown` では安全側で無効化し、起動時に 1 回だけ stderr へ案内を出力する。`SHELF_MCU=1` は画面出力あり GPU でも opt-in で有効化し（警告を 1 回出力、16 WGP ガードは維持）、`SHELF_MCU=0` や不正値は全項目を無効化する。`SHELF_MCU_MTP`・`SHELF_MCU_BATCH_DECODE`・`SHELF_MCU_BATCH_MTP`・`SHELF_MCU_SHARED_WGP` 等の個別環境変数が明示指定された場合は、その項目について個別指定が `SHELF_MCU` に優先する。
 
-貪欲生成のバッチ MTP（1～16 件）は、`include/shelf/runtime/gpu_mcu/execution/shadow_ngram.h` で共通化したスロット別 GPU 内 Shadow N-gram（遅延確保のピン留め／連続 VRAM バンク、最大 16 スロット、バースト間の再利用と指紋照合）により、ホスト往復や FSM 停止なしでドラフト置換・全スロット一致時の後続ドラフト段スキップを行う。既定（未設定）では 1～4 件で自動有効化され（5～16 件は追加 `WaitChain` とバンク転送を省くため既定無効、`SHELF_MCU_BATCH_MTP_NGRAM=1` で最大 16 件まで強制有効、`0` で明示無効）、2～4 件で全スロットが同時に 8 トークン以上の長一致かつ 7 トークン以上の続きを持つ場合のみホスト側の長尺一括コピー経路へ譲る。既定の連続バースト上限は `SHELF_MCU_BATCH_MTP_BURST=8`（1～16、待機中の Prefill や新規要求がある場合は 1 ラウンドへ短縮）とし、EOS・残余トークン上限・`max_seq_len`・Prefix Cache 境界・`kBatchMtpEmittedCap`（32）のいずれも越えない範囲で実行する。GPU 上で完了したラウンドもコピーのクールダウンに算入する。
+貪欲生成のバッチ MTP は、オンライン N-gram の履歴があるスロットごとに、ピン留めしたホスト領域と GPU 上のバンクを割り当てる。初回確保や拡張の前に常駐 FSM を停止する。次のバーストでは、照合器・履歴の世代・系列スロット・同期済み履歴の指紋が一致し、追加トークンが 4 個以下ならバンクを再利用する。履歴をリセットした場合は再構築する。
 
-生 AQL パケット構築・ホスト投入（`validate_aql_kernarg_buffer`・`prepare_and_build_aql_packet`・`GpuMcuAqlQueue::submit_host_checked`）および `GpuMcuPersistentSession::upload_tables` では、HSACO メタデータから取得した `kernarg_segment_size`（および連鎖カーネル時の `McuChainRec` 末尾 416 B）に対するバッファ不足や必須 hidden kernargs 未設定を GPU 投入前に CPU 側で即拒否する。
+- 自動設定では 1～4 件で GPU 内の Shadow N-gram を使う。2～4 件すべてで同時に 8 トークン以上（設定した最小一致長がこれより長ければその長さ）の一致と 7 トークン以上の続きがある場合に限り、ホスト側の一括コピーに切り替える。1 件の場合の条件は最小 4 トークン一致と 1 トークンの続きである。
+- `SHELF_MCU_BATCH_MTP_NGRAM=1` は履歴のある最大 16 件で GPU 側の照合を有効にする。`0` は無効にする。GPU は全スロットで候補がそろった場合だけ後続のドラフト段を省く。完了したラウンドはコピーのクールダウンに算入する。
+- `SHELF_MCU_BATCH_MTP_BURST` の既定値は 8（範囲は 1～16）。他の処理や Prefill、予熱の待ちがあれば 1 ラウンドに短縮する。キャンセルはホストへ戻った時点で処理する。EOS、残りの生成数、系列長、プレフィックスの保存境界、スロットごとの出力上限（32 トークン）に従って停止する。
+
+生 AQL の投入前に `prepare_and_build_aql_packet` で HSACO の引数サイズと必須の隠し引数を検査する。`submit_host_checked` ではキューが確保した 1 スロットの範囲に制限する。連鎖時は `[384, 416)` バイトを `McuChainRec` 用に確保する。常駐セッションではテーブルの件数と引数領域の容量を転送前に、起動メタデータとの重なりを FSM 構成時に検査する。
 
 単一 GPU の GPU-MCU パイプライン（`mcu_mtp_verify.hip`・`mcu_batch_decode.hip`・`mcu_batch_mtp.hip`）は、
 共通の `GpuMcuWorkerSubstrate` と `GpuMcuPersistentSession`（`include/shelf/runtime/gpu_mcu/execution/persistent_session.h`）を通じて

@@ -702,6 +702,7 @@ struct McuBatchMtpRuntime {
         ShadowNgramBankData* host_stage = nullptr;
         bool resident = false;
         const void* matcher_ptr = nullptr;
+        uint64_t history_generation = 0u;
         uint32_t seq_slot = 0u;
         uint64_t synced_len = 0u;
         uint32_t total_tokens = 0u;
@@ -1439,7 +1440,8 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
             return Status::hip_error("hipMemcpyAsync(mcu batch mtp layers)", "upload failed",
                                      __FILE__, __LINE__);
         }
-        if (const Status wait_st = mcu::gpu_mcu_wait_stream_bounded(stream, 10000u); !wait_st.ok()) {
+        if (const Status wait_st = rt->session.wait_stream(stream, 10000u); !wait_st.ok()) {
+            rt->initialized = false;
             return wait_st;
         }
         rt->cached_program = target_prog;
@@ -2202,6 +2204,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
                 bk.resident &&
                 bk.matcher_ptr == sl.matcher &&
                 bk.seq_slot == sl.sequence->slot &&
+                bk.history_generation == sl.matcher->history_generation() &&
                 hist_end >= bk.synced_len &&
                 (hist_end - bk.synced_len) <= 4u &&
                 mcu::shadow_ngram_fingerprint(bk.synced_len, hist_at) == bk.prefix_hash;
@@ -2244,6 +2247,10 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
                 }
                 if (hipMemcpyAsync(bk.dev_data, stg, sizeof(McuBatchMtpRuntime::ShadowNgramBankData),
                                    hipMemcpyHostToDevice, stream) != hipSuccess) {
+                    if (const auto st = rt->session.wait_stream(stream, 10000u); !st.ok()) {
+                        rt->initialized = false;
+                        return st;
+                    }
                     return fail(Status::hip_error("hipMemcpyAsync(mcu batch mtp shadow ngram)",
                                                   "upload failed", __FILE__, __LINE__));
                 }
@@ -2281,10 +2288,11 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     *rt->host_accept_out = mcu::McuBatchMtpAcceptOutput{};
     if (hipMemcpyAsync(rt->dev_payload, &p, sizeof(p), hipMemcpyHostToDevice, stream) != hipSuccess ||
         hipMemcpyAsync(rt->session.bindings(), h_bind.data(), sizeof(h_bind), hipMemcpyHostToDevice, stream) != hipSuccess) {
+        if (const auto st = rt->session.wait_stream(stream, 10000u); !st.ok()) return fault(st);
         return fault(Status::hip_error("hipMemcpyAsync(mcu batch mtp)", "upload failed",
                                        __FILE__, __LINE__));
     }
-    if (const Status wait_st = mcu::gpu_mcu_wait_stream_bounded(stream, 10000u); !wait_st.ok()) {
+    if (const Status wait_st = rt->session.wait_stream(stream, 10000u); !wait_st.ok()) {
         return fault(wait_st);
     }
     if (const Status st = rt->start_controller(stream); !st.ok()) return fault(st);
@@ -2429,6 +2437,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
                 };
                 bk.resident = true;
                 bk.matcher_ptr = sl.matcher;
+                bk.history_generation = sl.matcher->history_generation();
                 bk.seq_slot = sl.sequence->slot;
                 bk.synced_len = new_synced;
                 bk.total_tokens = aout.slot_ngram_total_tokens[s];

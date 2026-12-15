@@ -60,6 +60,7 @@ void test_env_parsing() {
 }
 
 void test_anchor_burst_contract() {
+    check(mcu::batch_mtp_round_limit(UINT32_MAX, 1u, true) == 1u, "reject missing draft");
     check(mcu::batch_mtp_round_limit(8u, 2u, true) == 8u, "full burst 8 at drafts=1");
     check(mcu::batch_mtp_round_limit(8u, 3u, false) == 1u, "yield to pending prefill after one round");
     check(mcu::batch_mtp_round_limit(8u, 3u, true) == 8u, "full burst 8 at drafts=2");
@@ -145,9 +146,23 @@ void test_aql_kernarg_size_guard() {
     check(!mcu::validate_aql_kernarg_buffer(big_meta, ka_buf.data(), 511u, 8u,
                                             mcu::AqlHiddenArgsPolicy::Required, true).ok(),
           "reject 511B when chained kernarg_segment_size=512");
+    check(!mcu::validate_aql_kernarg_buffer(big_meta, ka_buf.data(), 512u, 8u,
+                                            mcu::AqlHiddenArgsPolicy::Required, true).ok(),
+          "reject kernarg segment overlapping chain record");
     check(mcu::validate_aql_kernarg_buffer(big_meta, ka_buf.data(), 512u, 8u,
-                                           mcu::AqlHiddenArgsPolicy::Required, true).ok(),
-          "accept 512B when chained kernarg_segment_size=512");
+                                           mcu::AqlHiddenArgsPolicy::Required, false).ok(),
+          "accept full non-chained 512B segment");
+    check(!mcu::validate_aql_kernarg_buffer(meta, ka_buf.data() + 1u, 511u, 8u).ok(),
+          "reject misaligned hidden arguments");
+    check(!mcu::validate_aql_kernarg_buffer(meta, ka_buf.data(), 512u, 8u,
+                                            static_cast<mcu::AqlHiddenArgsPolicy>(3u)).ok(),
+          "reject unknown hidden argument policy");
+    mcu::GpuMcuKernargRegion region{ka_buf.data(), 120u, 512u, 512u, 128u, 2u};
+    check(region.remaining_slot_bytes(region.slot(0)) == 120u &&
+          region.remaining_slot_bytes(region.slot(1) + 116u) == 4u &&
+          region.remaining_slot_bytes(region.slot(0) + 120u) == 0u &&
+          region.remaining_slot_bytes(ka_buf.data() + 256u) == 0u &&
+          region.slot(2) == nullptr, "exclude adjacent slots and allocation padding");
 
     check(!mcu::validate_aql_kernarg_buffer(meta, nullptr, 512u, 8u,
                                             mcu::AqlHiddenArgsPolicy::Required, false).ok(),

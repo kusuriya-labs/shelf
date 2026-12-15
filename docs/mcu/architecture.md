@@ -88,7 +88,7 @@ GPU-MCU は 2 つの CU パーティションモードを持つ。
 
 共有 WGP が成立しない（`shared_blocks == 0` または `req_blocks > total_coop_capacity`）場合や `SHELF_MCU_SHARED_WGP=0` 指定時は、共通ヘルパー `gpu_mcu_select_coop_grid`（`worker_runtime.h`）が自動的に制御用 1 WGP を隔離した `N-1` WGP 構成（R9700 では 31 WGP × 4 CTA = 124 CTA、28 WGP SKU では 27 WGP × 4 CTA = 108 CTA）へフォールバックし、単一の動的グリッド対応 HSACO へ `active_grid` を渡して起動する。
 
-- **MTP Verify（`mcu_mtp_verify.hip`）・Batch Decode（`mcu_batch_decode.hip`）・Batch MTP（`mcu_batch_mtp.hip`）**: 3 経路すべてが共通の `GpuMcuWorkerSubstrate` / `GpuMcuPersistentSession` と単一動的グリッド HSACO を使い、共有 `N`-WGP（128 CTA）と隔離 `N-1`-WGP（124 CTA）を自動切替する。将来の高 VGPR（`>= 168`）または大 LDS（`>= 64 KiB`）カーネルや他 WGP 数 SKU でも、`N-1` WGP 隔離フォールバックによりデッドロックを回避する。
+- **MTP Verify（`mcu_mtp_verify.hip`）・Batch Decode（`mcu_batch_decode.hip`）・Batch MTP（`mcu_batch_mtp.hip`）**: 3 経路すべてが共通の `GpuMcuWorkerSubstrate` / `GpuMcuPersistentSession` と単一動的グリッド HSACO を使い、共有 `N`-WGP（128 CTA）と隔離 `N-1`-WGP（124 CTA）を自動切替する。共有時に常駐数が不足する場合は隔離時の容量を再検査し、隔離しても不足する場合は起動を拒否する。
 
 ---
 
@@ -312,8 +312,8 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
    - `McuBatchDecodeRuntime` / `McuMtpVerifyRuntime` / `McuBatchMtpRuntime` / `McuMoeDeviceRuntime`: `fsm.valid()` が真のままなら全 VRAM・コードオブジェクト・キュー・CU パーティション・ホスト構造体を保持。
    - `executor_shutdown` / `ComputeSession::shutdown` / `~ComputeSession`: 下位の `release_resident_decode()` が失敗した場合は GPU セッションとアリーナを解放せず保持してエラーを返す。
 5. **有限ストリーム同期と生 AQL 引数ガード**:
-   - 常駐 FSM のテーブル転送・起動・停止・MTP/Batch MTP/Batch Decode の H2D 同期では無期限 `hipStreamSynchronize` を使わず、`gpu_mcu_wait_stream_bounded`（`hipEventQuery` 有限デッドライン、タイムアウト時はブロックし得る `hipEventDestroy` をスキップして即時フェイルクローズ）を使用する。
-   - 生 AQL ホスト投入は `validate_aql_kernarg_buffer` / `prepare_and_build_aql_packet` / `submit_host_checked` により `kernarg_segment_size`（連鎖時は `kMcuChainKernargTailBytes` を含む）・`hidden_args`・`kernel_object` を CPU 側で事前検証してからリングへ書き込む。
+   - 常駐セッションはデバイスごとに完了イベントを所有し、転送のたびに `GpuMcuStreamWait::wait` で再記録する。最初の 32 マイクロ秒は `hipEventQuery` で完了を確認し、その後は 2～50 マイクロ秒の範囲で待機間隔を延ばす。正常終了時にイベントを破棄する。期限超過や致命的な照会エラーでは完了を確認できないため、イベントの再利用と破棄を避け、転送先を保持して再起動を拒否する。
+   - 生 AQL ホスト投入は `validate_aql_kernarg_buffer` / `prepare_and_build_aql_packet` / `submit_host_checked` により `kernarg_segment_size`（連鎖時は `kAqlChainedKernargMinBytes`（416 バイト） を含む）・`hidden_args`・`kernel_object` を CPU 側で事前検証してからリングへ書き込む。
 
 ### 6.2 HSACO 静的埋め込みと `spill=0` 強制
 
@@ -370,7 +370,7 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 | `SHELF_MCU_BATCH_DECODE_MIN_ROWS` | `2` | `1` 指定で単一要求（1〜16 要求）もバッチデコード対象に含める |
 | `SHELF_MCU_BATCH_BURST` | `16` | バッチデコードの GPU 内自律連続生成上限（1〜32） |
 | `SHELF_MCU_BATCH_MTP_BURST` | `8` | バッチ MTP の GPU 内自律連続ラウンド上限（1〜16） |
-| `SHELF_MCU_BATCH_MTP_NGRAM` | 未設定 | バッチ MTP のスロット別 GPU 内 Shadow N-gram 制御（`0`=無効 / `1`=強制有効 / 未設定=`--ngram` 連動） |
+| `SHELF_MCU_BATCH_MTP_NGRAM` | 未設定 | バッチ MTP のスロット別 GPU 内 Shadow N-gram 制御（`0`=無効 / `1`=履歴がある最大 16 件で有効 / 未設定時は `SHELF_MCU_MTP_NGRAM` を継承し、自動設定では履歴がある 1～4 件で有効） |
 | `SHELF_MCU_DRY_MULTIPLIER` / `_BASE` / `_ALLOWED_LENGTH` / `_LAST_N` | `0` / `1.75` / `2` / `0` | GPU-MCU MTP における In-WGP DRY ペナルティ設定 |
 | `SHELF_MCU_JSON_DFA_TOKENIZER` | 未設定 | In-WGP 平坦 JSON オブジェクト制約生成用の `tokenizer.json` パス |
 | `SHELF_MCU_SAMPLING_CHECK` / `_DUMP_PLAN` | `0` / 未設定 | CPU 全語彙リプレイ照合（VRAM +256 MiB）／Lean 検証用 JSON 計画ダンプ |

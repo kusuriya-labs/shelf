@@ -230,6 +230,7 @@ shelf_embed_gpu_mcu_worker_hsaco(
     shelf_gpu_mcu
     "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/infrastructure/aql.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/micro_fsm.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/shadow_ngram.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/fsm_contract.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/mcu_log.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_kernarg.h"

@@ -78,7 +78,7 @@ pytest tests/python
 ```bash
 (cd formal/gpu_mcu && lake clean && lake build)
 python3 tools/check_lean_hygiene.py --axioms --verbose
-pytest tests/unit/test_gpu_mcu_lean_verify.py
+python3 tests/unit/test_gpu_mcu_lean_verify.py --require-lake
 ```
 
 ### GPU を含む必須テスト
@@ -136,7 +136,7 @@ CTEST_PARALLEL_LEVEL=1 python3 tests/run_required_acceptance.py --build-dir buil
 GPU-MCU や生 AQL の変更では、実機ハングを未然に防ぐため次の 4 点を守る。
 
 1. **生 AQL 起動時の kernarg 検証を必須とする。** `validate_aql_kernarg_buffer`、`prepare_and_build_aql_packet`、`submit_host_checked` などの共通の `kernarg_segment_size`・hidden args 検証経路を必ず経由し、手組みの短い kernarg 確保を行わない。
-2. **無期限のストリーム待機を置かない。** 常駐 FSM やホスト同期経路に無期限の `hipStreamSynchronize` を置かず、`gpu_mcu_wait_stream_bounded` のような有限タイムアウト付き待機（フェイルクローズ）を使う。
+2. **無期限のストリーム待機を置かない。** 常駐 FSM やホスト同期経路に無期限の `hipStreamSynchronize` を置かず、常駐セッションでは `GpuMcuPersistentSession::wait_stream`、単発の待機では `gpu_mcu_wait_stream_bounded` を使う。完了を確認できなければ、転送中の領域を再利用しない。
 3. **常駐 FSM 稼働中の再確保と未同期 H2D を避ける。** 常駐 FSM の稼働中に `hipMalloc`、バッファ再確保、未同期の H2D 転送を行わない。再確保が必要な場合は FSM を一時停止し、安全に解放してから行う。
 4. **協調カーネルと常駐 AQL のテストを直列化する。** 同じ GPU でグリッド同期や WGP の取り合いによる停止を防ぐため、協調カーネルや常駐 AQL を使う新規 GPU テストには [既存のメガカーネル試験](testing.md#qwen4-35b-のメガカーネル試験)と同じ `RESOURCE_LOCK qwen4_megakernel` を `cmake/tests.cmake` で必ず設定する。単一 GPU の CTest は `-j 1` で直列実行する。
 

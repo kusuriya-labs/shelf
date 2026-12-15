@@ -774,6 +774,7 @@ void test_bounded_stream_wait_fault_injection(shelf_test::TestContext& ctx) {
         hipError_t query_terminal_rc = hipSuccess;
         uint32_t not_ready_count = 0u;
         bool hang_forever = false;
+        bool heap_event = false;
         uint32_t create_calls = 0u;
         uint32_t record_calls = 0u;
         uint32_t query_calls = 0u;
@@ -786,7 +787,8 @@ void test_bounded_stream_wait_fault_injection(shelf_test::TestContext& ctx) {
                 auto* s = static_cast<FakeStreamWait*>(ud);
                 ++s->create_calls;
                 if (s->create_rc != hipSuccess) return s->create_rc;
-                *out = reinterpret_cast<hipEvent_t>(static_cast<uintptr_t>(0x100u + s->create_calls));
+                *out = s->heap_event ? reinterpret_cast<hipEvent_t>(new uint32_t(1u))
+                                     : reinterpret_cast<hipEvent_t>(static_cast<uintptr_t>(0x100u + s->create_calls));
                 return hipSuccess;
             };
             o.record_event = [](void* ud, hipEvent_t, hipStream_t) noexcept -> hipError_t {
@@ -801,8 +803,9 @@ void test_bounded_stream_wait_fault_injection(shelf_test::TestContext& ctx) {
                 if (n < s->not_ready_count) return hipErrorNotReady;
                 return s->query_terminal_rc;
             };
-            o.destroy_event = [](void* ud, hipEvent_t) noexcept -> hipError_t {
+            o.destroy_event = [](void* ud, hipEvent_t event) noexcept -> hipError_t {
                 auto* s = static_cast<FakeStreamWait*>(ud);
+                if (s->heap_event) delete reinterpret_cast<uint32_t*>(event);
                 ++s->destroy_calls;
                 return hipSuccess;
             };
@@ -810,6 +813,31 @@ void test_bounded_stream_wait_fault_injection(shelf_test::TestContext& ctx) {
         }
     };
 
+    {
+        FakeStreamWait fw;
+        fw.heap_event = true;
+        {
+            mcu::GpuMcuStreamWait waiter(fw.ops());
+            bool ok = true;
+            for (unsigned i = 0u; i < 128u; ++i) ok &= waiter.wait(nullptr, 20u).ok();
+            ctx.check(ok && fw.create_calls == 1u && fw.record_calls == 128u &&
+                          fw.destroy_calls == 0u, "stream_wait: reuse completed event");
+        }
+        ctx.check(fw.destroy_calls == 1u, "stream_wait: destroy cached event once");
+    }
+    {
+        FakeStreamWait fw;
+        {
+            mcu::GpuMcuStreamWait waiter(fw.ops());
+            ctx.check(waiter.wait(nullptr, 20u).ok(), "stream_wait: prime cached event");
+            fw.hang_forever = true;
+            ctx.check(!waiter.wait(nullptr, 0u).ok() && waiter.poisoned(),
+                      "stream_wait: zero deadline quarantines in-flight event");
+            ctx.check(!waiter.wait(nullptr, 20u).ok() && fw.record_calls == 2u,
+                      "stream_wait: no resubmission after timeout");
+        }
+        ctx.check(fw.destroy_calls == 0u, "stream_wait: no destructor call on hung event");
+    }
     {
         mcu::GpuMcuStreamWaitOps bad{};
         ctx.check(!mcu::gpu_mcu_wait_stream_bounded_with_ops(nullptr, 20u, bad).ok(),

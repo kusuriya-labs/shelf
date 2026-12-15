@@ -444,7 +444,7 @@ inline int batch_mtp_env_ngram_override() noexcept {
 
 inline constexpr uint32_t batch_mtp_round_limit(uint32_t requested, uint32_t stride,
                                                  bool keep_resident) noexcept {
-    if (!keep_resident || requested == 0u || stride == 0u || stride > kBatchMtpMaxDrafts + 1u) return 1u;
+    if (!keep_resident || requested == 0u || stride < 2u || stride > kBatchMtpMaxDrafts + 1u) return 1u;
     const uint32_t capacity = kBatchMtpEmittedCap / stride;
     return requested < capacity ? requested : capacity;
 }

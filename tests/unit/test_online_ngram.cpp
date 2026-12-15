@@ -323,7 +323,10 @@ void test_reset_reuse_and_stats_merge() {
     CHECK(matcher.stats().accepted_drafts == 2u);
 
     shelf::runtime::OnlineNgramStats accum = matcher.stats();
+    const auto generation = matcher.history_generation();
     matcher.reset();
+    CHECK(matcher.history_generation() != generation);
+    CHECK(matcher.history_generation() != OnlineNgramMatcher{}.history_generation());
     CHECK(matcher.total_tokens() == 0u);
     CHECK(matcher.cooldown_remaining() == 0u);
     CHECK(matcher.stats().rounds == 0u);

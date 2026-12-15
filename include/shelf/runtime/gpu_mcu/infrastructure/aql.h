@@ -575,6 +575,25 @@ struct GpuMcuStreamWaitOps {
     void* user_data = nullptr;
 };
 
+// 同じデバイスの直列実行セッションが所有する。完了を確認できない場合は再利用しない。
+class GpuMcuStreamWait {
+public:
+    GpuMcuStreamWait() noexcept;
+    explicit GpuMcuStreamWait(GpuMcuStreamWaitOps ops) noexcept : ops_(ops) {}
+    ~GpuMcuStreamWait() noexcept { (void)reset(); }
+    GpuMcuStreamWait(const GpuMcuStreamWait&) = delete;
+    GpuMcuStreamWait& operator=(const GpuMcuStreamWait&) = delete;
+
+    Status wait(hipStream_t stream, uint32_t timeout_ms) noexcept;
+    Status reset() noexcept;
+    bool poisoned() const noexcept { return poisoned_; }
+
+private:
+    GpuMcuStreamWaitOps ops_;
+    hipEvent_t event_ = nullptr;
+    bool poisoned_ = false;
+};
+
 Status gpu_mcu_wait_stream_bounded_with_ops(
     hipStream_t stream,
     uint32_t timeout_ms,
@@ -593,7 +612,17 @@ struct GpuMcuKernargRegion {
     uint32_t slot_count = 0;
 
     unsigned char* slot(std::size_t index) const noexcept {
-        return base + index * slot_stride;
+        return base != nullptr && index < slot_count ? base + index * slot_stride : nullptr;
+    }
+
+    std::size_t remaining_slot_bytes(const void* ptr) const noexcept {
+        const auto addr = reinterpret_cast<uintptr_t>(ptr);
+        const auto start = reinterpret_cast<uintptr_t>(base);
+        if (!base || addr < start || addr - start >= actual_size || !slot_stride) return 0u;
+        const std::size_t offset = addr - start;
+        const std::size_t within = offset % slot_stride;
+        if (offset / slot_stride >= slot_count || within >= requested_slot_bytes) return 0u;
+        return requested_slot_bytes - within;
     }
 };
 

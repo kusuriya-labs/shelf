@@ -645,6 +645,7 @@ shelf_embed_gpu_mcu_worker_hsaco(
     src/shelf/kernels/fused/qwen4_35b/mcu_batch_mtp_draft.hip
     shelf_qwen4
     "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/batch_mtp_abi.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/shadow_ngram.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/ple_gather.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"

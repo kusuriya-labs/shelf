@@ -62,13 +62,18 @@ public:
 
     Status ensure_started(hipStream_t reset_stream, bool* started_now = nullptr);
     Status stop_resident() noexcept;
+    Status wait_stream(hipStream_t stream, uint32_t timeout_ms) noexcept {
+        const Status st = stream_wait_.wait(stream, timeout_ms);
+        if (!st.ok()) stream_failed_ = true;
+        return st;
+    }
 
     uint32_t next_epoch() noexcept;
     uint32_t current_epoch() const noexcept { return host_epoch_; }
 
     Status stop_and_drain_for_shutdown() noexcept;
     bool safe_to_free() const noexcept {
-        return !controller_.fsm().valid() && !substrate_.worker_stop_failed;
+        return !stream_failed_ && !controller_.fsm().valid() && !substrate_.worker_stop_failed;
     }
     Status release_resources() noexcept;
     Status shutdown() noexcept;
@@ -97,6 +102,8 @@ private:
     int device_ = -1;
     uint32_t host_epoch_ = 0u;
     hipStream_t copy_stream_ = nullptr;
+    GpuMcuStreamWait stream_wait_{};
+    bool stream_failed_ = false;
     GpuMcuWorkerSubstrate substrate_{};
     GpuMcuFsmResidentController controller_{};
     std::atomic<uint32_t> local_active_fsms_{0u};
