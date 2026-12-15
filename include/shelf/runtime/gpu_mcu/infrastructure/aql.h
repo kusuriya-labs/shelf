@@ -585,6 +585,7 @@ public:
     Result<std::size_t> kernarg_granule() const;
 
     Status submit_host(const GpuAqlPacketTemplate* packets, uint32_t count);
+    Status drain_after_producer_stop(uint32_t timeout_ms) noexcept;
     uint64_t host_queued_index() const noexcept;
     uint64_t host_consumed_index() const noexcept;
 

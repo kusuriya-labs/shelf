@@ -27,6 +27,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace shelf::qwen4 {
@@ -47,6 +48,8 @@ constexpr uint32_t kMtpVariants = 14u;
 constexpr uint32_t kMtpPtrSlots = 22u;
 constexpr uint32_t kMtpVerifyGrid = krn::kQwen4_35bGrid;
 constexpr uint32_t kMtpEmittedRingCap = 512u;
+
+std::atomic<uint32_t> g_active_mcu_mtp_fsms{0u};
 
 inline std::size_t align_up_256(std::size_t v) noexcept {
     return (v + 255u) & ~std::size_t{255u};
@@ -225,10 +228,13 @@ struct alignas(64) McuMtpVerifyPayload {
 struct McuMtpVerifyRuntime {
     int device = -1;
     bool initialized = false;
+    bool fsm_counted = false;
     uint32_t host_epoch = 0u;
+    uint32_t serve_max_loop_rounds = 0u;
     hipStream_t copy_stream = nullptr;
     mcu::GpuMcuCuPartition partition;
     mcu::GpuMcuAqlQueue queue;
+    mcu::GpuMcuFsmConfig fsm_cfg{};
     mcu::GpuMcuAqlCodeObject co_verify_rotg4;
     mcu::GpuMcuAqlCodeObject co_verify_bf16;
     mcu::GpuMcuAqlCodeObject co_verify_fp8;
@@ -630,10 +636,6 @@ struct McuMtpVerifyRuntime {
                                      __FILE__, __LINE__);
         }
 
-        auto f = mcu::GpuMcuFsm::create_aql(dev, partition.hsa_control_cu_mask_view());
-        if (!f.ok()) { (void)shutdown(); return f.status(); }
-        fsm = f.release();
-
         mcu::GpuMcuFsmConfig cfg{};
         cfg.queue = queue.device_queue_view();
         cfg.plan = plan;
@@ -673,24 +675,64 @@ struct McuMtpVerifyRuntime {
         cfg.external_pc_range = signals_dev + 4;
         cfg.device_run_ctx = device_run_ctx;
         cfg.external_signal_agent_scope = 0u;
-
-        if (const Status st = fsm.configure(cfg); !st.ok()) {
-            (void)shutdown();
-            return st;
-        }
-        if (const Status st = fsm.start(); !st.ok()) {
-            (void)shutdown();
-            return st;
-        }
+        fsm_cfg = cfg;
         initialized = true;
         return Status::make_ok();
+    }
+
+    Status ensure_fsm_started() {
+        if (!initialized) {
+            return Status::invalid_state("mcu mtp verify runtime not initialized",
+                                         __FILE__, __LINE__);
+        }
+        if (fsm.valid()) {
+            if (fsm_counted && fsm.running()) return Status::make_ok();
+            return Status::invalid_state("mcu mtp fsm is not running", __FILE__, __LINE__);
+        }
+        host_epoch = 0u;
+        std::memset(signals_host, 0, 8u * sizeof(uint32_t));
+        *host_accept_out = mcu::McuMtpAcceptOutput{};
+        if (hipMemsetAsync(chain_counter, 0, 2u * sizeof(uint64_t), copy_stream) != hipSuccess ||
+            hipMemsetAsync(completions, 0, 4u * sizeof(mcu::GpuMcuDeviceCompletion),
+                           copy_stream) != hipSuccess ||
+            hipMemsetAsync(device_run_ctx, 0, sizeof(mcu::GpuMcuFsmRunContext),
+                           copy_stream) != hipSuccess ||
+            hipStreamSynchronize(copy_stream) != hipSuccess) {
+            return Status::hip_error("hipMemsetAsync(mcu mtp fsm reset)", "reset failed",
+                                     __FILE__, __LINE__);
+        }
+        auto f = mcu::GpuMcuFsm::create_aql(device, partition.hsa_control_cu_mask_view());
+        if (!f.ok()) return f.status();
+        fsm = f.release();
+        if (const Status st = fsm.configure(fsm_cfg); !st.ok()) {
+            const auto released = release_fsm();
+            return released.ok() ? st : released;
+        }
+        g_active_mcu_mtp_fsms.fetch_add(1u, std::memory_order_release);
+        fsm_counted = true;
+        if (const Status st = fsm.start(); !st.ok()) {
+            const auto released = release_fsm();
+            return released.ok() ? st : released;
+        }
+        return Status::make_ok();
+    }
+
+    Status release_fsm() noexcept {
+        if (!fsm.valid()) return Status::make_ok();
+        const Status st = fsm.shutdown(&queue);
+        if (!st.ok()) initialized = false;
+        if (!fsm.valid() && fsm_counted) {
+            fsm_counted = false;
+            g_active_mcu_mtp_fsms.fetch_sub(1u, std::memory_order_release);
+        }
+        return st;
     }
 
     Status shutdown() noexcept {
         Status first = Status::make_ok();
         auto note = [&](Status s) { if (!s.ok() && first.ok()) first = s; };
         if (fsm.valid()) {
-            note(fsm.shutdown());
+            note(release_fsm());
             if (fsm.valid()) return first;
         }
         if (copy_stream != nullptr) {
@@ -752,21 +794,19 @@ struct McuMtpVerifyRuntime {
         env_json_dfa.reset();
         env_json_dfa_path.clear();
         env_json_dfa_stops.clear();
-        if (signals_host != nullptr) {
-            (void)hipHostFree(signals_host);
-            signals_host = nullptr;
-            signals_dev = nullptr;
-        }
-        if (host_accept_out != nullptr) {
-            (void)hipHostFree(host_accept_out);
-            host_accept_out = nullptr;
-            dev_accept_out = nullptr;
-        }
-        if (host_emitted_ring != nullptr) {
-            (void)hipHostFree(host_emitted_ring);
-            host_emitted_ring = nullptr;
-            dev_emitted_ring = nullptr;
-        }
+        auto free_host = [&](auto*& host, auto*& device_ptr) {
+            if (host == nullptr) return;
+            const auto err = hipHostFree(host);
+            if (err != hipSuccess) {
+                note(Status::hip_error("hipHostFree(mcu mtp)", hipGetErrorString(err),
+                                       __FILE__, __LINE__));
+            }
+            host = nullptr;
+            device_ptr = nullptr;
+        };
+        free_host(signals_host, signals_dev);
+        free_host(host_accept_out, dev_accept_out);
+        free_host(host_emitted_ring, dev_emitted_ring);
         note(co_verify_fp8.shutdown());
         note(co_ple_gather.shutdown());
         note(co_hs_fwd_r1.shutdown());
@@ -865,6 +905,10 @@ bool mcu_mtp_verify_enabled() noexcept {
         return env != nullptr && (std::strcmp(env, "1") == 0 || std::strcmp(env, "2") == 0);
     }();
     return enabled;
+}
+
+bool mcu_mtp_verify_resident_active() noexcept {
+    return g_active_mcu_mtp_fsms.load(std::memory_order_acquire) != 0u;
 }
 
 bool mcu_in_wgp_env_constraints_enabled() noexcept {
@@ -1004,6 +1048,18 @@ Status warmup_qwen4_35b_mcu_mtp_verify(int device, void*& runtime) {
     Status st = rt->init(device);
     if (st.ok() || rt->fsm.valid()) runtime = rt.release();
     return st;
+}
+
+Status release_qwen4_35b_mcu_mtp_verify(void* runtime) noexcept {
+    auto* rt = static_cast<McuMtpVerifyRuntime*>(runtime);
+    if (rt == nullptr) return Status::make_ok();
+    return rt->release_fsm();
+}
+
+uint32_t set_qwen4_35b_mcu_mtp_max_loop_rounds(void* runtime, uint32_t max_rounds) noexcept {
+    auto* rt = static_cast<McuMtpVerifyRuntime*>(runtime);
+    if (rt == nullptr) return 0u;
+    return std::exchange(rt->serve_max_loop_rounds, max_rounds);
 }
 
 Status shutdown_qwen4_35b_mcu_mtp_verify(void* runtime) noexcept {
@@ -1435,7 +1491,11 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     p.accept_args.cur_target_pos = tail->cur_target_pos;
     p.accept_args.max_target_pos = tail->max_target_pos;
     p.accept_args.max_draft_pos = tail->max_draft_pos;
-    p.accept_args.max_rounds = auto_loop ? tail->max_loop_rounds : 1u;
+    uint32_t max_rounds = auto_loop ? tail->max_loop_rounds : 1u;
+    if (auto_loop && rt->serve_max_loop_rounds != 0u && rt->serve_max_loop_rounds < max_rounds) {
+        max_rounds = rt->serve_max_loop_rounds;
+    }
+    p.accept_args.max_rounds = max_rounds;
     p.accept_args.drafts = tail->drafts;
     p.accept_args.max_drafts = tail->drafts;
     p.accept_args.max_unique = max_unique;
@@ -1722,6 +1782,9 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         h_bind[57].variant_id = 9u; h_bind[57].workgroup_count_x = 16u;
     }
 
+    if (const Status fsm_st = rt->ensure_fsm_started(); !fsm_st.ok()) {
+        return fsm_st;
+    }
     *rt->host_accept_out = mcu::McuMtpAcceptOutput{};
     if (hipMemcpyAsync(rt->dev_payload, &p, sizeof(p), hipMemcpyHostToDevice, stream) != hipSuccess ||
         hipMemcpyAsync(rt->bindings, h_bind.data(), sizeof(h_bind), hipMemcpyHostToDevice, stream) != hipSuccess ||
@@ -1730,7 +1793,8 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
                                  __FILE__, __LINE__);
     }
 
-    const uint32_t epoch = ++rt->host_epoch;
+    if (++rt->host_epoch == 0u) ++rt->host_epoch;
+    const uint32_t epoch = rt->host_epoch;
     rt->signals_host[3] = rows;
     rt->signals_host[4] = auto_loop ? 0u : kMtpSingleStartPc;
     rt->signals_host[5] = kMtpPlanNodes;
@@ -1741,7 +1805,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     while (std::atomic_ref<uint32_t>(rt->signals_host[1]).load(std::memory_order_acquire) != epoch) {
         if (std::chrono::steady_clock::now() - t_wait > std::chrono::seconds(10)) {
             rt->initialized = false;
-            (void)rt->fsm.request_stop();
+            if (const auto st = rt->release_fsm(); !st.ok()) return st;
             return Status::invalid_state("mcu mtp host-direct timeout", __FILE__, __LINE__);
         }
     }
@@ -1752,6 +1816,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         std::fprintf(stderr, "MCU_MTP_FSM_ERR: rc=%u sup=%u fault=%u fpc=%u fvar=%u\n",
                      rc, hs ? hs->supervisor : 0u, hs ? hs->fault_code : 0u,
                      hs ? hs->fault_pc : 0u, hs ? hs->fault_variant : 0u);
+        if (const auto st = rt->release_fsm(); !st.ok()) return st;
         return Status::invalid_state("mcu mtp fsm returned error", __FILE__, __LINE__);
     }
 
@@ -1765,7 +1830,10 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
                                      __FILE__, __LINE__);
     }
     if (out.committed == 0u || out.committed > rows || out.emitted_count != out.committed ||
-        (auto_loop && (out.loop_total_emitted == 0u ||
+        out.emitted_count > tail->remaining_tokens ||
+        (auto_loop && (out.loop_rounds == 0u || out.loop_rounds > max_rounds ||
+                       out.loop_total_emitted == 0u ||
+                       out.loop_total_emitted > tail->remaining_tokens ||
                        out.loop_total_emitted > p.accept_args.emitted_ring_capacity ||
                        out.final_last_len != out.committed ||
                        out.final_target_pos > tail->max_target_pos ||

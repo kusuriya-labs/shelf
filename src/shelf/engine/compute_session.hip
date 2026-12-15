@@ -142,8 +142,11 @@ Result<std::unique_ptr<ComputeSession>> ComputeSession::create_borrowed(
 
 ComputeSession::~ComputeSession() noexcept {
     if (impl_ != nullptr && !impl_->shutdown_) {
-        auto st = shutdown();
-        (void)st;
+        const auto st = shutdown();
+        if (!st.ok() && !impl_->shutdown_) {
+            std::fprintf(stderr, "retaining live GPU session: %s\n", st.message().c_str());
+            (void)impl_.release();
+        }
     }
 }
 
@@ -1511,6 +1514,10 @@ Status ComputeSession::shutdown() {
     }
     Status first_error = Status::make_ok();
 
+    if (state.local_.executor_ready()) {
+        const auto st = state.local_.executor().release_resident_decode();
+        if (!st.ok()) return st;
+    }
     first_error = release_requests();
 
     if (state.tp_coordinator_ != nullptr) {

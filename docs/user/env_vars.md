@@ -98,8 +98,9 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_MCU_SHARED_WGP` | `0` | runtime | `1` で Qwen4-35B-A3B の単一 GPU の GPU-MCU バッチデコードまたは MTP で制御用 WGP をワーカーと共有する。共有できない場合は 1 WGP を隔離し、隔離時にも常駐容量が不足すれば起動を拒否する。この指定だけでは GPU-MCU は有効にならない。 |
 | `SHELF_MCU_BATCH_DECODE_MIN_ROWS` | `2` | runtime | バッチデコードが有効なとき、`1` を指定すると単一リクエストも対象にする。 |
 | `SHELF_MCU_BATCH_BURST` | `16` | runtime | GPU 内で連続して生成する最大トークン数（1～32）。`1` で毎歩ホストに戻る。キャンセルや新規要求はホストに戻った時点で処理する。 |
-| `SHELF_MCU_BATCH_DECODE` | `0` | runtime | `1` で Qwen4-35B-A3B の単一 GPU、純粋なデコード 2～16 リクエスト（`SHELF_MCU_BATCH_DECODE_MIN_ROWS=1` で 1～16）に GPU-MCU を使う。RotG4・BF16・FP8 KV に対応。標準の HIP Graph より遅くなる場合がある。[適用条件](../developer/gpu_mcu_formal_verification.md#qwen4-35b-a3b-のバッチデコード) |
-| `SHELF_MCU_MTP` | `0` | compute 単発 | Qwen4-35B-A3B の実験用。単一 GPU の貪欲生成で `1` は検証、`2` は条件を満たす場合にドラフトと検証の反復も GPU で制御する。[使用条件](compute.md#gpu-mcu-による-mtp-の実験) |
+| `SHELF_MCU_BATCH_DECODE` | `0` | runtime | `1` で Qwen4-35B-A3B の単一 GPU、純粋なデコード 2～16 リクエスト（`SHELF_MCU_BATCH_DECODE_MIN_ROWS=1` で 1～16）に GPU-MCU を使う。RotG4・BF16・FP8 KV に対応。`SHELF_MCU_MTP` と同時指定した場合は AR デコード時にバッチデコード、単一 MTP 実行時に MTP 経路へ自動で切り替える。標準の HIP Graph より遅くなる場合がある。[適用条件](../developer/gpu_mcu_formal_verification.md#qwen4-35b-a3b-のバッチデコード) |
+| `SHELF_MCU_MTP` | `0` | compute 単発 / server (`c=1`) | Qwen4-35B-A3B の実験用。単一 GPU の貪欲生成で `1` は検証、`2` は条件を満たす場合にドラフトと検証の反復も GPU で制御する。`shelf-server` では単一アクティブ要求（`c=1`）かつ Prefill 待機なしのときに発火し、`c>=2`・Prefill・非対応条件では自動で既存経路へ切り替える。[使用条件](compute.md#gpu-mcu-による-mtp-の実験) |
+| `SHELF_MCU_SERVE_MTP_BURST` | `8` | server (`c=1`) | `shelf-server` で `SHELF_MCU_MTP=2` の自律ループがホストへ戻るまでの最大反復回数（1～256）。新規要求の受付・キャンセル・ストリーム返却の応答性を保つための上限 |
 | `SHELF_MCU_DRY_MULTIPLIER` | `0` | compute 単発 | GPU-MCU MTP で反復に課すペナルティの倍率。正の有限値で有効 |
 | `SHELF_MCU_DRY_BASE` | `1.75` | compute 単発 | DRY の底。1 以上の有限値 |
 | `SHELF_MCU_DRY_ALLOWED_LENGTH` | `2` | compute 単発 | 候補を含めてペナルティを課し始める一致長。2〜64 |

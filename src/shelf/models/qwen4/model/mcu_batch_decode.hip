@@ -687,7 +687,8 @@ struct McuBatchDecodeRuntime {
         Status first = Status::make_ok();
         auto note = [&](Status s) { if (!s.ok() && first.ok()) first = s; };
         if (fsm.valid()) {
-            note(fsm.shutdown());
+            initialized = false;
+            note(fsm.shutdown(&queue));
             if (fsm.valid()) return first;
         }
         note(queue.shutdown());
@@ -786,7 +787,7 @@ struct McuBatchDecodeRuntime {
 bool mcu_batch_decode_eligible(const HostExecutionContext& ctx) noexcept {
     if (!mcu::mcu_batch_decode_enabled() || !ctx.scheduled_requests || ctx.capturing_graph ||
         ctx.tp_active || ctx.tp_size > 1u ||
-        mcu_mtp_verify_enabled() || ::shelf::execution::mcu_moe_dynamic_enabled() ||
+        mcu_mtp_verify_resident_active() || ::shelf::execution::mcu_moe_dynamic_enabled() ||
         (ctx.moe_aux && ctx.moe_aux->mcu_runtime) ||
         ctx.mcu_mtp_tail != nullptr ||
         ctx.role != ExecutionRole::Decode ||

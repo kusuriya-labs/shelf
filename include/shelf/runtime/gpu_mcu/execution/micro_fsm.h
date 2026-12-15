@@ -296,7 +296,7 @@ public:
 
     Status request_stop();
     Status wait_stopped(uint32_t timeout_ms);
-    Status shutdown() noexcept;
+    Status shutdown(GpuMcuAqlQueue* workers = nullptr) noexcept;
 
     GpuMcuFsmState* device_state() const noexcept { return device_state_; }
     GpuMcuFsmState* host_state() const noexcept { return host_state_; }

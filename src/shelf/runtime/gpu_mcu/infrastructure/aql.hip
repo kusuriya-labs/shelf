@@ -8,10 +8,12 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -266,6 +268,7 @@ struct GpuMcuAqlQueue::Internal {
     hsa_queue_t* queue = nullptr;
     char arch_name[32] = {};
     DeviceAqlQueueView view{};
+    hsa_signal_t pending_drain{};
     bool created = false;
     std::vector<uint32_t> requested_mask;
     uint32_t mask_bit_count = 0;
@@ -469,6 +472,36 @@ Status GpuMcuAqlQueue::submit_host(
     std::atomic_thread_fence(std::memory_order_release);
     hsa_signal_store_screlease(impl_->queue->doorbell_signal, base + count - 1u);
     return Status::make_ok();
+}
+
+Status GpuMcuAqlQueue::drain_after_producer_stop(uint32_t timeout_ms) noexcept {
+    if (!valid() || host_queued_index() == 0u) return Status::make_ok();
+    auto& signal = impl_->pending_drain;
+    if (signal.handle == 0u) {
+        const auto created = hsa_signal_create(1, 0, nullptr, &signal);
+        if (created != HSA_STATUS_SUCCESS) return hsa_status_error(created, "hsa_signal_create(drain)");
+        GpuAqlPacketTemplate packet{};
+        static_assert(offsetof(hsa_barrier_and_packet_t, completion_signal) == kAqlOffCompletionSignal);
+        packet.publish_dw0 = static_cast<uint32_t>(HSA_PACKET_TYPE_BARRIER_AND) |
+            (1u << kAqlDw0BarrierBit) |
+            (static_cast<uint32_t>(AqlFenceScope::System) << kAqlDw0AcquireBit) |
+            (static_cast<uint32_t>(AqlFenceScope::System) << kAqlDw0ReleaseBit);
+        std::memcpy(packet.bytes + kAqlOffCompletionSignal, &signal, sizeof(signal));
+        if (const auto st = submit_host(&packet, 1u); !st.ok()) {
+            (void)hsa_signal_destroy(std::exchange(signal, hsa_signal_t{}));
+            return st;
+        }
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (hsa_signal_load_scacquire(signal) != 0) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return Status::invalid_state("AQL worker completion unconfirmed", __FILE__, __LINE__);
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    const auto destroyed = hsa_signal_destroy(signal);
+    if (destroyed == HSA_STATUS_SUCCESS) signal = {};
+    return hsa_status_error(destroyed, "hsa_signal_destroy(drain)");
 }
 
 uint64_t GpuMcuAqlQueue::host_queued_index() const noexcept {

@@ -35,6 +35,9 @@ struct ServeSpecStats {
     uint64_t accepted_drafts = 0;
     uint64_t emitted_tokens = 0;
     double round_ms = 0.0;
+    uint64_t serve_mcu_mtp_rounds = 0;
+    uint64_t serve_mcu_mtp_tokens = 0;
+    uint64_t serve_mcu_mtp_verify_rounds = 0;
 };
 
 constexpr std::size_t token_mask_words(std::uint32_t vocab_size) noexcept {

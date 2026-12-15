@@ -278,6 +278,8 @@ struct ExecutorConfig {
     };
     CustomDecodeHooks custom_decode{};
     ::shelf::execution::CustomDecodeCacheDestroyFn destroy_mcu_mtp = nullptr;
+    ::shelf::execution::CustomDecodeCacheDestroyFn release_mcu_mtp = nullptr;
+    uint32_t (*set_mcu_mtp_max_loop_rounds)(void*, uint32_t) noexcept = nullptr;
     Status (*prepare_mcu_sampling)(void*, std::vector<int32_t>, uint32_t,
                                    gpu_mcu::sampling::InWgpSamplingState&,
                                    uint32_t&, uint32_t&) = nullptr;
@@ -591,9 +593,19 @@ struct Executor {
     ::shelf::runtime::DeviceBatchContext* host_ctx_graph_staging = nullptr;
     bool graph_failed = false;
     void* custom_decode_cache = nullptr;
-    Status release_resident_decode() noexcept {
+    Status release_resident_batch_decode() noexcept {
         const auto release = config.custom_decode.release_resident;
         return custom_decode_cache && release ? release(custom_decode_cache) : Status::make_ok();
+    }
+    Status release_resident_mcu_mtp() noexcept {
+        const auto release = config.release_mcu_mtp;
+        return mcu_mtp_runtime && release ? release(mcu_mtp_runtime) : Status::make_ok();
+    }
+    Status release_resident_decode() noexcept {
+        Status first = release_resident_batch_decode();
+        const Status mtp = release_resident_mcu_mtp();
+        if (first.ok() && !mtp.ok()) first = mtp;
+        return first;
     }
     void* mcu_mtp_runtime = nullptr;
 

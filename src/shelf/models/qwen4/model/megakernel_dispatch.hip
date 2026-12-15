@@ -1761,7 +1761,7 @@ bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
         return false;
     }
     if (ctx.actual_rows > 1u && ctx.tp_size <= 1u && ctx.mcu_mtp_tail == nullptr &&
-        (mcu_moe_dynamic_enabled() || mcu_mtp_verify_enabled())) {
+        (mcu_moe_dynamic_enabled() || mcu_mtp_verify_resident_active())) {
         return false;
     }
     const bool is_rotg4 =

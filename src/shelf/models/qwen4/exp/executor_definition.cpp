@@ -212,6 +212,8 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
         qwen4::mcu_mtp_verify_enabled() &&
         (config.tp == nullptr || config.tp->tp_size <= 1u)) {
         definition.config.destroy_mcu_mtp = &qwen4::shutdown_qwen4_35b_mcu_mtp_verify;
+        definition.config.release_mcu_mtp = &qwen4::release_qwen4_35b_mcu_mtp_verify;
+        definition.config.set_mcu_mtp_max_loop_rounds = &qwen4::set_qwen4_35b_mcu_mtp_max_loop_rounds;
         if (qwen4::mcu_in_wgp_env_constraints_enabled()) {
             definition.config.prepare_mcu_sampling = &qwen4::prepare_mcu_sampling;
         }

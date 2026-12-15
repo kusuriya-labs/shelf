@@ -596,7 +596,7 @@ Status GpuMcuFsm::wait_stopped(uint32_t timeout_ms) {
     return Status::make_ok();
 }
 
-Status GpuMcuFsm::shutdown() noexcept {
+Status GpuMcuFsm::shutdown(GpuMcuAqlQueue* workers) noexcept {
     if (host_state_ == nullptr) return Status::make_ok();
     Status first = Status::make_ok();
     auto note = [&](Status s) {
@@ -616,18 +616,15 @@ Status GpuMcuFsm::shutdown() noexcept {
                 __FILE__, __LINE__);
         }
         if (use_aql_launch_) {
-            const auto drain_deadline =
-                std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
-            while (control_queue_.host_consumed_index() <
-                   control_queue_.host_queued_index()) {
-                if (std::chrono::steady_clock::now() >= drain_deadline) {
-                    return Status::invalid_state("fsm control queue did not drain", __FILE__, __LINE__);
-                }
-                std::this_thread::sleep_for(std::chrono::microseconds(50));
-            }
+            const auto drained = control_queue_.drain_after_producer_stop(5000u);
+            if (!drained.ok()) return drained;
         } else if (hipStreamSynchronize(control_stream_) != hipSuccess) {
             note(Status::hip_error("hipStreamSynchronize(fsm)", "sync failed",
                                    __FILE__, __LINE__));
+        }
+        if (workers != nullptr) {
+            const auto drained = workers->drain_after_producer_stop(5000u);
+            if (!drained.ok()) return drained;
         }
         launched_ = false;
     }

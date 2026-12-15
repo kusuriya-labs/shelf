@@ -1394,13 +1394,18 @@ Result<PendingBatch> submit_co_batch(
         ctx.hc_stream = stream;
     }
     const auto& hooks = executor.config.custom_decode;
+    if (options.mcu_mtp_tail == nullptr) {
+        const Status released_mtp = executor.release_resident_mcu_mtp();
+        if (!released_mtp.ok()) return on_error(released_mtp);
+    }
     ctx.scheduled_requests = hooks.release_resident ? batch.requests.data() : nullptr;
     const bool resident_decode = hooks.resident_eligible && hooks.resident_eligible(ctx) &&
-                                 executor.tp_schedules.empty() && !executor.mcu_mtp_runtime &&
+                                 executor.tp_schedules.empty() &&
+                                 options.mcu_mtp_tail == nullptr &&
                                  !batch.speculative_verify && capture_count == 0u;
     if (!resident_decode) {
         ctx.scheduled_requests = nullptr;
-        const Status released = executor.release_resident_decode();
+        const Status released = executor.release_resident_batch_decode();
         if (!released.ok()) return on_error(released);
     }
     ctx.sampled_ids_only = batch.sampled_ids_only;
@@ -3023,6 +3028,7 @@ Status executor_clear_graphs(Executor& ex) noexcept {
 
 Status executor_shutdown(Executor& ex) noexcept {
     Status first_error = ex.release_resident_decode();
+    if (!first_error.ok()) return first_error;
     if (ex.cpu_moe) {
         const Status stopped = ex.cpu_moe->shutdown();
         if (first_error.ok()) first_error = stopped;

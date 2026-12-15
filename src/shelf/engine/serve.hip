@@ -41,6 +41,108 @@ namespace {
 
 constexpr std::size_t kRecentTerminalLimit = 256;
 
+uint32_t serve_mcu_mtp_mode() noexcept {
+    static const uint32_t mode = []() -> uint32_t {
+        const char* env = std::getenv("SHELF_MCU_MTP");
+        if (env == nullptr) return 0u;
+        if (std::strcmp(env, "2") == 0) return 2u;
+        if (std::strcmp(env, "1") == 0) return 1u;
+        return 0u;
+    }();
+    return mode;
+}
+
+uint32_t serve_mcu_mtp_burst_rounds() noexcept {
+    const char* env = std::getenv("SHELF_MCU_SERVE_MTP_BURST");
+    if (env == nullptr || env[0] == '\0' || env[0] == '-') return 8u;
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(env, &end, 10);
+    if (end == env || *end != '\0' || v == 0ul) return 8u;
+    return static_cast<uint32_t>(std::min<unsigned long>(v, 256ul));
+}
+
+struct ScopedIgnoreEosGuard {
+    shelf::scheduling::StopTokens* stops = nullptr;
+    shelf::scheduling::StopTokens saved{};
+    ScopedIgnoreEosGuard(shelf::scheduling::StopTokens& target_stops, bool ignore) {
+        if (ignore) {
+            stops = &target_stops;
+            saved = std::move(target_stops);
+            target_stops.clear();
+        }
+    }
+    ~ScopedIgnoreEosGuard() {
+        if (stops != nullptr) *stops = std::move(saved);
+    }
+};
+
+struct ScopedMcuMtpBurstGuard {
+    runtime::Executor& executor;
+    uint32_t prev = 0u;
+    bool active = false;
+    ScopedMcuMtpBurstGuard(runtime::Executor& ex, uint32_t max_rounds) : executor(ex) {
+        if (executor.mcu_mtp_runtime != nullptr &&
+            executor.config.set_mcu_mtp_max_loop_rounds != nullptr) {
+            prev = executor.config.set_mcu_mtp_max_loop_rounds(
+                executor.mcu_mtp_runtime, max_rounds);
+            active = true;
+        }
+    }
+    ~ScopedMcuMtpBurstGuard() {
+        if (active && executor.mcu_mtp_runtime != nullptr &&
+            executor.config.set_mcu_mtp_max_loop_rounds != nullptr) {
+            (void)executor.config.set_mcu_mtp_max_loop_rounds(
+                executor.mcu_mtp_runtime, prev);
+        }
+    }
+};
+
+struct ScopedBatchRank0Borrow {
+    runtime::mtp::MtpDrafter& drafter;
+    runtime::mtp::MtpGdnRankState saved;
+
+    void exchange() noexcept {
+        using std::swap;
+        swap(drafter.target_pool, saved.pool);
+        swap(drafter.target_stream, saved.stream);
+        swap(drafter.target_device, saved.device);
+        swap(drafter.gdn_history, saved.history);
+        swap(drafter.compact_delta, saved.compact_delta);
+        swap(drafter.compact_k, saved.compact_k);
+        swap(drafter.compact_a, saved.compact_a);
+        swap(drafter.compact_delta_layer_stride, saved.compact_delta_layer_stride);
+        swap(drafter.compact_k_layer_stride, saved.compact_k_layer_stride);
+        swap(drafter.compact_a_layer_stride, saved.compact_a_layer_stride);
+        swap(drafter.commit_request, saved.commit_request);
+        swap(drafter.commit_request_host, saved.commit_request_host);
+        swap(drafter.commit_request_pinned, saved.commit_request_pinned);
+        swap(drafter.gdn_key_heads, saved.gdn_key_heads);
+        swap(drafter.target_executor, saved.target);
+        swap(drafter.spec_pools, saved.spec_pools);
+        swap(drafter.spec_state, saved.spec_state);
+    }
+
+    ScopedBatchRank0Borrow(runtime::mtp::MtpDrafter& d,
+                           const runtime::mtp::MtpGdnRankState& rank,
+                           runtime::DeviceRequestDescriptor* fallback,
+                           std::span<const int32_t> presence) noexcept
+        : drafter(d), saved(rank) {
+        if (saved.commit_request == nullptr) saved.commit_request = fallback;
+        exchange();
+        drafter.presence_tokens = presence.data();
+        drafter.presence_token_count = static_cast<uint32_t>(presence.size());
+    }
+
+    ScopedBatchRank0Borrow(const ScopedBatchRank0Borrow&) = delete;
+    ScopedBatchRank0Borrow& operator=(const ScopedBatchRank0Borrow&) = delete;
+
+    ~ScopedBatchRank0Borrow() {
+        drafter.presence_tokens = nullptr;
+        drafter.presence_token_count = 0u;
+        exchange();
+    }
+};
+
 struct ServeGeneration {
     int64_t external_request_id = 0;
     uint64_t internal_request_id = 0;
@@ -259,6 +361,7 @@ struct MtpServeContext {
     uint64_t next_admit_order = 0u;
     shelf::runtime::mtp::MtpSpecBatchContext batch;
     std::vector<std::unique_ptr<MtpRequest>> active;
+    std::vector<std::unique_ptr<MtpRequest>> quarantined;
     std::deque<std::unique_ptr<MtpPendingPrefill>> pending_prefill;
     std::vector<MtpDeferredWarmup> deferred_warmups;
     uint32_t prefill_chunks_since_decode = 0u;
@@ -274,6 +377,10 @@ struct MtpServeContext {
     uint32_t max_draft_forwards_per_round = 0u;
     uint32_t max_verify_chunks_per_round = 0u;
     double round_ms = 0.0;
+    uint64_t mcu_auto_rounds = 0u;
+    uint64_t mcu_auto_tokens = 0u;
+    uint64_t mcu_verify_rounds = 0u;
+    shelf::runtime::DeviceRequestDescriptor* c1_commit_request = nullptr;
     runtime::mtp::MtpSnapshotCache snapshots;
     runtime::OnlineNgramStats completed_ngram_stats{};
     std::unique_ptr<shelf::runtime::PlePrefetchWorker> ple_worker;
@@ -1349,8 +1456,303 @@ struct ServeController::Impl {
         }
     }
 
+    void mtp_log_batch_summary() const {
+        if (state.executor().mcu_mtp_runtime != nullptr ||
+            mtp.mcu_auto_rounds > 0u || mtp.mcu_verify_rounds > 0u) {
+            fprintf(stderr,
+                    "MTP_BATCH rounds=%llu accepted=%llu emitted=%llu chunks=%llu "
+                    "draft_forwards=%llu max_draft_per_round=%u max_verify_per_round=%u "
+                    "max_active=%u round_ms=%.3f shared_draft=%u "
+                    "serve_mcu_mtp_rounds=%llu serve_mcu_mtp_tokens=%llu "
+                    "serve_mcu_mtp_verify_rounds=%llu\n",
+                    static_cast<unsigned long long>(mtp.rounds),
+                    static_cast<unsigned long long>(mtp.accepted_drafts),
+                    static_cast<unsigned long long>(mtp.emitted_tokens),
+                    static_cast<unsigned long long>(mtp.verify_chunks),
+                    static_cast<unsigned long long>(mtp.draft_forwards),
+                    mtp.max_draft_forwards_per_round,
+                    mtp.max_verify_chunks_per_round,
+                    mtp.max_active_requests,
+                    mtp.rounds > 0u ? mtp.round_ms / static_cast<double>(mtp.rounds) : 0.0,
+                    static_cast<unsigned>(mtp.batch.shared_draft != nullptr),
+                    static_cast<unsigned long long>(mtp.mcu_auto_rounds),
+                    static_cast<unsigned long long>(mtp.mcu_auto_tokens),
+                    static_cast<unsigned long long>(mtp.mcu_verify_rounds));
+        } else {
+            fprintf(stderr,
+                    "MTP_BATCH rounds=%llu accepted=%llu emitted=%llu chunks=%llu "
+                    "draft_forwards=%llu max_draft_per_round=%u max_verify_per_round=%u "
+                    "max_active=%u round_ms=%.3f shared_draft=%u\n",
+                    static_cast<unsigned long long>(mtp.rounds),
+                    static_cast<unsigned long long>(mtp.accepted_drafts),
+                    static_cast<unsigned long long>(mtp.emitted_tokens),
+                    static_cast<unsigned long long>(mtp.verify_chunks),
+                    static_cast<unsigned long long>(mtp.draft_forwards),
+                    mtp.max_draft_forwards_per_round,
+                    mtp.max_verify_chunks_per_round,
+                    mtp.max_active_requests,
+                    mtp.rounds > 0u ? mtp.round_ms / static_cast<double>(mtp.rounds) : 0.0,
+                    static_cast<unsigned>(mtp.batch.shared_draft != nullptr));
+        }
+    }
+
+    bool stop_mcu_mtp(std::vector<ServeEvent>& events) {
+        const Status stopped = state.executor().release_resident_mcu_mtp();
+        if (stopped.ok()) return true;
+        exit_requested = true;
+        auto fail = [&](int64_t id) {
+            ServeEvent error;
+            error.kind = ServeEvent::Kind::Error;
+            error.request_id = id;
+            error.message = "MCU MTP shutdown failed: " + stopped.message();
+            push_event(events, std::move(error));
+            push_terminal(id);
+        };
+        for (auto& req : mtp.active) {
+            req->sequence->mark_poisoned();
+            fail(req->external_id);
+        }
+        mtp.quarantined.swap(mtp.active);
+        mtp.deferred_warmups.clear();
+        while (!mtp.pending_prefill.empty()) {
+            fail(mtp.pending_prefill.front()->external_id);
+            mtp_release_pending(mtp, 0u);
+        }
+        return false;
+    }
+
+    bool try_mtp_c1_mcu_step(std::vector<ServeEvent>& events) {
+        auto& target = state.executor();
+        if (mtp.batch.ranks.size() != 1u || target.config.prepare_mcu_sampling != nullptr) return false;
+        if (mtp.active.size() != 1u || !mtp.pending_prefill.empty() || !inflight.empty()) {
+            return false;
+        }
+        if (state.tp_coordinator_ != nullptr || state.config_.tp != 1u ||
+            state.config_.expert_parallel != 1u || state.config_.pipeline_parallel != 1u) {
+            return false;
+        }
+        MtpRequest& request = *mtp.active[0];
+        if (request.generated >= request.max_new_tokens) return false;
+        auto& drafter = *mtp.batch.drafters[request.drafter_slot];
+        if (!drafter.initialized || drafter.needs_block_align || drafter.serial_verify ||
+            drafter.constrained_sampling != nullptr || !drafter.peers.empty() ||
+            !drafter.extra_ranks.empty() || drafter.tp_hook != nullptr ||
+            drafter.sequence == nullptr || !drafter.sequence->is_usable() ||
+            !request.sequence->is_usable() ||
+            drafter.last_hidden_offset != 0u ||
+            drafter.sampling.temperature != 0.0f ||
+            drafter.sampling.langmix_guard_flags != 0u ||
+            shelf::runtime::ja_langmix_guard_enabled() ||
+            shelf::runtime::logit_bias_enabled() ||
+            (!request.thinking_closed && runtime::thinking_budget_enabled(request.thinking))) {
+            return false;
+        }
+        const uint32_t eff_budget = mtp_effective_verify_budget();
+        mtp.batch.verify_row_budget = eff_budget;
+        const uint32_t base_drafts = eff_budget != 0u
+            ? mtp.drafts
+            : shelf::runtime::mtp::mtp_adaptive_drafts(
+                  mtp.drafts, 1u, mtp.wide_verify, mtp.multi_rank_async,
+                  mtp.world_size, mtp.async_verify);
+        if ((eff_budget != 0u && eff_budget <= base_drafts) ||
+            base_drafts == 0u || base_drafts != drafter.num_drafts ||
+            drafter.num_drafts < 1u || drafter.num_drafts > 3u) {
+            return false;
+        }
+        const uint32_t remaining = request.max_new_tokens - request.generated;
+        const uint32_t pos = request.sequence->position;
+        const uint32_t room = pos < drafter.max_seq_len ? drafter.max_seq_len - pos : 0u;
+        if (room < 2u) return false;
+        const bool stop_pending = !request.ignore_eos &&
+            shelf::scheduling::is_stop_token(state.model().hybrid_config().stop_tokens,
+                                             request.pending_token);
+        if (stop_pending) return false;
+
+        uint32_t step_remaining = std::min(remaining, room);
+        const bool has_extra_spec_state =
+            target.qsa_state_pool != nullptr || target.ple_conv_state_pool != nullptr;
+        if (request.prefix_capture != 0u && state.config_.page_tokens != 0u) {
+            const uint32_t pt = state.config_.page_tokens;
+            if (request.ignore_eos) {
+                const uint32_t prompt_end = static_cast<uint32_t>(request.prompt_tokens);
+                const uint32_t end_pos = prompt_end + request.max_new_tokens - 1u;
+                const uint32_t final_boundary = (end_pos / pt) * pt;
+                if (final_boundary > prompt_end && pos < final_boundary) {
+                    const uint32_t backup_boundary =
+                        final_boundary > prompt_end + pt ? final_boundary - pt : 0u;
+                    const uint32_t target_boundary =
+                        (request.tail_position == 0u && backup_boundary > prompt_end &&
+                         pos < backup_boundary)
+                            ? backup_boundary
+                            : final_boundary;
+                    step_remaining = std::min(step_remaining, target_boundary - pos);
+                }
+            } else if (has_extra_spec_state && request.tail_position == 0u) {
+                const uint32_t to_boundary = pt - (pos % pt);
+                step_remaining = std::min(step_remaining, to_boundary);
+            }
+        }
+        if (step_remaining < 2u) return false;
+
+        auto fail_request = [&](const std::string& message) {
+            if (!stop_mcu_mtp(events)) return;
+            ServeEvent error;
+            error.kind = ServeEvent::Kind::Error;
+            error.request_id = request.external_id;
+            error.message = message;
+            push_event(events, std::move(error));
+            push_terminal(request.external_id);
+            mtp_release(mtp, 0u);
+        };
+
+        auto finish_c1_step = [&](const int32_t* emitted_ptr, uint32_t emitted_count,
+                                  int32_t next_pending, uint32_t d_rounds,
+                                  uint32_t d_accepted, uint32_t d_proposed,
+                                  double d_round_ms, uint32_t d_draft_forwards) {
+            mtp.rounds += d_rounds;
+            mtp.lane_rounds += d_rounds;
+            mtp.round_ms += d_round_ms;
+            mtp.verify_chunks += d_rounds;
+            mtp.draft_forwards += d_draft_forwards;
+            if (d_draft_forwards > mtp.max_draft_forwards_per_round) {
+                mtp.max_draft_forwards_per_round = d_draft_forwards;
+            }
+            if (1u > mtp.max_verify_chunks_per_round) mtp.max_verify_chunks_per_round = 1u;
+            if (1u > mtp.max_active_requests) mtp.max_active_requests = 1u;
+            for (uint32_t t = 0u; t < emitted_count; ++t) {
+                const int32_t token = emitted_ptr[t];
+                request.pending_token = token;
+                push_token(events, request.external_id, token);
+                request.generated_ids.push_back(token);
+                if (state.config_.ngram.enabled) {
+                    request.ngram.ingest_timed(token);
+                }
+                request.post_thinking.ingest_token(token);
+                request.generated += 1u;
+            }
+            if (emitted_count == 0u) {
+                request.pending_token = next_pending;
+            }
+            const runtime::SamplingConfig next_sampling =
+                request.post_thinking.resolve(request.base_sampling);
+            drafter.sampling = next_sampling;
+            request.stochastic = next_sampling.temperature != 0.0f;
+            if (d_rounds > 0u) {
+                request.budget_state.observe_round(d_accepted, d_proposed);
+            }
+            mtp.proposed_drafts += d_proposed;
+            mtp.accepted_drafts += d_accepted;
+            mtp.emitted_tokens += emitted_count;
+            if (request.prefix_capture != 0u && state.config_.page_tokens != 0u) {
+                const uint32_t pt = state.config_.page_tokens;
+                const uint32_t pos_after = request.sequence->position;
+                if (pos_after > request.prompt_tokens && pos_after % pt == 0u) {
+                    MtpBoundaryContext bc{this_controller, &request};
+                    mtp_capture_target_boundary(&bc, pos_after);
+                }
+            }
+            log_decode_interval(request.external_id, request.timing, request.generated);
+            const bool length_done = request.generated >= request.max_new_tokens;
+            const bool stop = !request.ignore_eos && shelf::scheduling::is_stop_token(
+                state.model().hybrid_config().stop_tokens, request.pending_token);
+            if (stop || length_done) {
+                if (!stop_mcu_mtp(events)) return;
+                mtp_emit_done(events, request, stop ? "stop" : "length");
+                request.max_new_tokens = request.generated;
+                mtp_release(mtp, 0u);
+                if (mtp.active.empty() && mtp.pending_prefill.empty() && !exit_requested) {
+                    mtp_log_batch_summary();
+                }
+            }
+        };
+
+        const uint32_t mcu_mode = serve_mcu_mtp_mode();
+        if (mcu_mode == 2u) {
+            if (request.post_thinking.stop_after_token() < 0 && step_remaining >= 3u &&
+                (drafter.num_drafts == 2u || drafter.num_drafts == 3u)) {
+                const uint32_t auto_rounds_before = drafter.timing.mcu_auto_rounds;
+                const uint32_t rounds_before = drafter.timing.rounds;
+                const uint32_t accepted_before = drafter.timing.accepted_drafts;
+                const uint32_t verify_rows_before = drafter.timing.verify_rows;
+                const double round_ms_before = drafter.timing.round_ms;
+                shelf::Result<shelf::runtime::mtp::MtpAutonomousOutput> auto_res =
+                    shelf::runtime::mtp::MtpAutonomousOutput{};
+                {
+                    ScopedBatchRank0Borrow borrow(drafter, mtp.batch.ranks.front(),
+                                                  mtp.c1_commit_request, request.generated_ids);
+                    ScopedIgnoreEosGuard eos_guard(target.config.stop_tokens, request.ignore_eos);
+                    ScopedMcuMtpBurstGuard burst_guard(target, serve_mcu_mtp_burst_rounds());
+                    auto_res = shelf::runtime::mtp::mtp_spec_step_autonomous(
+                        drafter, target, *request.sequence, request.pending_token,
+                        step_remaining, -1);
+                }
+                if (!auto_res.ok()) {
+                    fail_request("mtp c1 mcu autonomous step failed: " +
+                                 auto_res.status().message());
+                    return true;
+                }
+                auto auto_out = auto_res.release();
+                if (auto_out.executed) {
+                    const uint32_t d_auto_rounds =
+                        drafter.timing.mcu_auto_rounds - auto_rounds_before;
+                    const uint32_t d_rounds = drafter.timing.rounds - rounds_before;
+                    const uint32_t d_accepted = drafter.timing.accepted_drafts - accepted_before;
+                    const uint32_t d_verify_rows = drafter.timing.verify_rows - verify_rows_before;
+                    const double d_round_ms = drafter.timing.round_ms - round_ms_before;
+                    const uint32_t d_proposed =
+                        d_verify_rows >= d_rounds ? (d_verify_rows - d_rounds) : 0u;
+                    mtp.mcu_auto_rounds += d_auto_rounds;
+                    mtp.mcu_auto_tokens += static_cast<uint64_t>(auto_out.emitted.size());
+                    finish_c1_step(auto_out.emitted.data(),
+                                   static_cast<uint32_t>(auto_out.emitted.size()),
+                                   auto_out.pending_token, d_rounds, d_accepted, d_proposed,
+                                   d_round_ms, 0u);
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (mcu_mode != 1u) return false;
+
+        const uint32_t verify_rounds_before = drafter.timing.mcu_verify_rounds;
+        const uint32_t rounds_before = drafter.timing.rounds;
+        const uint32_t accepted_before = drafter.timing.accepted_drafts;
+        const uint32_t verify_rows_before = drafter.timing.verify_rows;
+        const double round_ms_before = drafter.timing.round_ms;
+        shelf::Result<shelf::runtime::mtp::MtpIterationOutput> step_res =
+            shelf::runtime::mtp::MtpIterationOutput{};
+        {
+            ScopedBatchRank0Borrow borrow(drafter, mtp.batch.ranks.front(),
+                                          mtp.c1_commit_request, request.generated_ids);
+            ScopedIgnoreEosGuard eos_guard(target.config.stop_tokens, request.ignore_eos);
+            step_res = shelf::runtime::mtp::mtp_spec_step(
+                drafter, target, *request.sequence, request.pending_token, step_remaining,
+                nullptr, request.post_thinking.stop_after_token(), nullptr);
+        }
+        if (!step_res.ok()) {
+            fail_request("mtp c1 mcu step failed: " + step_res.status().message());
+            return true;
+        }
+        const auto step_out = step_res.release();
+        const uint32_t d_verify_rounds =
+            drafter.timing.mcu_verify_rounds - verify_rounds_before;
+        const uint32_t d_rounds = drafter.timing.rounds - rounds_before;
+        const uint32_t d_accepted = drafter.timing.accepted_drafts - accepted_before;
+        const uint32_t d_verify_rows = drafter.timing.verify_rows - verify_rows_before;
+        const double d_round_ms = drafter.timing.round_ms - round_ms_before;
+        const uint32_t d_proposed =
+            d_verify_rows >= d_rounds ? (d_verify_rows - d_rounds) : 0u;
+        mtp.mcu_verify_rounds += d_verify_rounds;
+        finish_c1_step(step_out.emitted.data(), step_out.emitted_count,
+                       step_out.pending_token, d_rounds, d_accepted, d_proposed,
+                       d_round_ms, d_proposed);
+        return true;
+    }
+
     void mtp_step(std::vector<ServeEvent>& events) {
         if (mtp.active.empty()) return;
+        if (state.executor().mcu_mtp_runtime != nullptr &&
+            (try_mtp_c1_mcu_step(events) || !stop_mcu_mtp(events))) return;
         std::vector<shelf::runtime::mtp::MtpSpecBatchSlot> slots;
         std::vector<std::size_t> indices;
         std::vector<uint64_t> ngram_hits_before;
@@ -1580,20 +1982,7 @@ struct ServeController::Impl {
             mtp_release(mtp, indices[j]);
         }
         if (mtp.active.empty() && mtp.pending_prefill.empty() && !exit_requested) {
-            fprintf(stderr,
-                    "MTP_BATCH rounds=%llu accepted=%llu emitted=%llu chunks=%llu "
-                    "draft_forwards=%llu max_draft_per_round=%u max_verify_per_round=%u "
-                    "max_active=%u round_ms=%.3f shared_draft=%u\n",
-                    static_cast<unsigned long long>(mtp.rounds),
-                    static_cast<unsigned long long>(mtp.accepted_drafts),
-                    static_cast<unsigned long long>(mtp.emitted_tokens),
-                    static_cast<unsigned long long>(mtp.verify_chunks),
-                    static_cast<unsigned long long>(mtp.draft_forwards),
-                    mtp.max_draft_forwards_per_round,
-                    mtp.max_verify_chunks_per_round,
-                    mtp.max_active_requests,
-                    mtp.rounds > 0u ? mtp.round_ms / static_cast<double>(mtp.rounds) : 0.0,
-                    static_cast<unsigned>(mtp.batch.shared_draft != nullptr));
+            mtp_log_batch_summary();
         }
     }
 
@@ -2022,6 +2411,13 @@ struct ServeController::Impl {
 ServeController::~ServeController() {
     if (impl_ == nullptr) return;
     Impl& self = *impl_;
+    const auto stopped = self.state.executor().release_resident_decode();
+    if (!stopped.ok()) {
+        std::fprintf(stderr, "resident decode shutdown failed: %s\n", stopped.message().c_str());
+        (void)impl_.release();
+        return;
+    }
+    if (!self.mtp.quarantined.empty()) self.mtp.active = std::move(self.mtp.quarantined);
     if (!self.inflight.empty()) {
         const auto st = self.session.cancel_all();
         if (!st.ok()) std::fprintf(stderr, "cancel_all failed: %s\n", st.message().c_str());
@@ -2037,6 +2433,13 @@ ServeController::~ServeController() {
         self.mtp_release_pending(self.mtp, i);
     }
     self.mtp.deferred_warmups.clear();
+    if (self.mtp.c1_commit_request != nullptr) {
+        const hipError_t ferr = hipFree(self.mtp.c1_commit_request);
+        if (ferr != hipSuccess) {
+            fprintf(stderr, "mtp c1 commit request free failed: %s\n", hipGetErrorString(ferr));
+        }
+        self.mtp.c1_commit_request = nullptr;
+    }
     if (self.mtp.batch.initialized) {
         const shelf::Status mtp_st =
             shelf::runtime::mtp::shutdown_mtp_spec_batch_context(self.mtp.batch);
@@ -2416,6 +2819,16 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
             extra_ranks.empty() ? nullptr : &extra_ranks, tp);
         if (!batch.ok()) return batch.status();
         self.mtp.batch = batch.release();
+        if (self.state.executor().mcu_mtp_runtime != nullptr &&
+            self.mtp.batch.ranks.size() == 1u && self.mtp.batch.ranks.front().commit_request == nullptr) {
+            const hipError_t merr = hipMalloc(
+                reinterpret_cast<void**>(&self.mtp.c1_commit_request),
+                sizeof(shelf::runtime::DeviceRequestDescriptor));
+            if (merr != hipSuccess) {
+                return Status::hip_error("hipMalloc(mtp c1 commit request)",
+                                         hipGetErrorString(merr), __FILE__, __LINE__);
+            }
+        }
         const uint32_t executor_verify_budget = self.state.executor().verify_batch_row_budget();
         const bool serial_verify = self.mtp.batch.drafters.front()->serial_verify;
         self.mtp.wide_verify =
@@ -2511,6 +2924,14 @@ Result<ServeAdmitResult> ServeController::admit(const ServeRequestSpec& request,
         outcome.message = "invalid initial bitmask";
         return outcome;
     }
+    if (!impl_->mtp.quarantined.empty()) {
+        return Status::invalid_state("MCU MTP shutdown failed", __FILE__, __LINE__);
+    }
+    if (impl_->state.executor().mcu_mtp_runtime != nullptr && !impl_->mtp.active.empty()) {
+        if (!impl_->stop_mcu_mtp(events)) {
+            return Status::invalid_state("MCU MTP shutdown failed", __FILE__, __LINE__);
+        }
+    }
     return impl_->admit(request, hooks, events);
 }
 
@@ -2527,6 +2948,7 @@ void ServeController::step(std::vector<ServeEvent>& events) {
             (impl_->mtp.pending_prefill.empty() ||
              (pdi != 0u && impl_->mtp.prefill_chunks_since_decode >= pdi));
         if (!decode_due && !impl_->mtp.pending_prefill.empty()) {
+            if (impl_->state.executor().mcu_mtp_runtime != nullptr && !impl_->stop_mcu_mtp(events)) return;
             impl_->mtp_prefill_step(events);
         } else if (!impl_->mtp.active.empty()) {
             impl_->mtp.prefill_chunks_since_decode = 0u;
@@ -2543,6 +2965,7 @@ bool ServeController::cancel(int64_t external_request_id,
     if (impl_->mtp.enabled) {
         for (std::size_t i = 0u; i < impl_->mtp.active.size(); ++i) {
             if (impl_->mtp.active[i]->external_id != external_request_id) continue;
+            if (impl_->mtp.active.size() == 1u && !impl_->stop_mcu_mtp(events)) return true;
             impl_->mtp_emit_done(events, *impl_->mtp.active[i], "cancelled");
             impl_->mtp_release(impl_->mtp, i);
             return true;
@@ -2717,6 +3140,9 @@ ServeSpecStats ServeController::spec_stats() const noexcept {
         out.accepted_drafts = impl_->mtp.accepted_drafts;
         out.emitted_tokens = impl_->mtp.emitted_tokens;
         out.round_ms = impl_->mtp.round_ms;
+        out.serve_mcu_mtp_rounds = impl_->mtp.mcu_auto_rounds;
+        out.serve_mcu_mtp_tokens = impl_->mtp.mcu_auto_tokens;
+        out.serve_mcu_mtp_verify_rounds = impl_->mtp.mcu_verify_rounds;
         return out;
     }
     if (impl_->config.dflash_enabled) {
@@ -2732,6 +3158,17 @@ ServeSpecStats ServeController::spec_stats() const noexcept {
 }
 
 void ServeController::write_final_stats() {
+    if (impl_->mtp.enabled &&
+        (impl_->state.executor().mcu_mtp_runtime != nullptr ||
+         impl_->mtp.mcu_auto_rounds > 0u || impl_->mtp.mcu_verify_rounds > 0u)) {
+        fprintf(stderr,
+                "SERVE_MCU_MTP serve_mcu_mtp_rounds=%llu serve_mcu_mtp_tokens=%llu "
+                "serve_mcu_mtp_verify_rounds=%llu\n",
+                static_cast<unsigned long long>(impl_->mtp.mcu_auto_rounds),
+                static_cast<unsigned long long>(impl_->mtp.mcu_auto_tokens),
+                static_cast<unsigned long long>(impl_->mtp.mcu_verify_rounds));
+        fflush(stderr);
+    }
     const char* serve_stats_env = std::getenv("SHELF_DFLASH2_SERVE_STATS");
     const bool show_ngram =
         impl_->state.config_.ngram.enabled &&
