@@ -923,7 +923,7 @@ set_tests_properties(test_mcu_hsaco_static_safety_unit
 
 add_test(NAME test_mcu_hsaco_static_safety
          COMMAND python3 "${CMAKE_SOURCE_DIR}/scripts/check_mcu_hsaco_static_safety.py"
-             --build-dir "${CMAKE_BINARY_DIR}")
+             --build-dir "${CMAKE_BINARY_DIR}" --arch "${_shelf_mcu_arch}")
 set_tests_properties(test_mcu_hsaco_static_safety
                      PROPERTIES LABELS "cpu;required" TIMEOUT 300)
 

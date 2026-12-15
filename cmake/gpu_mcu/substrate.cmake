@@ -1,5 +1,12 @@
 find_package(hsa-runtime64 1.0 REQUIRED)
 
+# 埋め込みイメージと CTest の静的検査で同じアーキテクチャを使う。
+if("gfx1201" IN_LIST CMAKE_HIP_ARCHITECTURES)
+    set(_shelf_mcu_arch "gfx1201")
+else()
+    list(GET CMAKE_HIP_ARCHITECTURES 0 _shelf_mcu_arch)
+endif()
+
 function(shelf_embed_gpu_mcu_worker_hsaco name source owner)
     set(_hsaco "${CMAKE_CURRENT_BINARY_DIR}/gpu_mcu_${name}.elf.hsaco")
     set(_inc "${CMAKE_CURRENT_BINARY_DIR}/gen/shelf_gpu_mcu_${name}_hsaco.inc")
@@ -11,11 +18,6 @@ function(shelf_embed_gpu_mcu_worker_hsaco name source owner)
     if("${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h" IN_LIST ARGN)
         list(APPEND ARGN "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/qsa_indexer_batch.h")
     endif()
-    if("gfx1201" IN_LIST CMAKE_HIP_ARCHITECTURES)
-        set(_mcu_arch "gfx1201")
-    else()
-        list(GET CMAKE_HIP_ARCHITECTURES 0 _mcu_arch)
-    endif()
     add_custom_command(
         OUTPUT "${_hsaco}"
         COMMAND ${CMAKE_HIP_COMPILER_LAUNCHER} "${CMAKE_HIP_COMPILER}"
@@ -26,7 +28,7 @@ function(shelf_embed_gpu_mcu_worker_hsaco name source owner)
             -DNDEBUG
             -DSHELF_GPU_MCU_HSACO=1
             -std=c++20
-            --offload-arch=${_mcu_arch}
+            --offload-arch=${_shelf_mcu_arch}
             --rocm-path=${SHELF_ROCM_ROOT}
             -I${CMAKE_SOURCE_DIR}/include
             -I${CMAKE_SOURCE_DIR}/src
