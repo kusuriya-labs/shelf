@@ -5,7 +5,7 @@
 
 ## workflow
 
-- [workflow.md](workflow.md) — 変更種別ごとの推奨開発・検証ゲート、CPU-First 検証順序、性能・品質計測指標、独立クロス監査パターン、既知の落とし穴
+- [workflow.md](workflow.md) — 変更内容別の必須項目と推奨項目、CPU から始める検証手順、性能と品質の測定、独立レビュー、検証時の注意点
 
 ## roadmap
 
