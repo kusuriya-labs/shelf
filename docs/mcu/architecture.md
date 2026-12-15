@@ -116,6 +116,10 @@ GPU-MCU は HSA AQL キューの 64 B パケット（`kAqlPacketBytes = 64`）�
 
 `GpuMcuAqlQueue::create_impl` は `hsa_queue_t::doorbell_signal.handle` の `AmdSignalDoorbell` から `sig->kind == -1` を確認し、ハードウェア Doorbell アドレス `hw_doorbell_addr` をキャッシュする。デバイス側 `ring_aql_doorbell` は RDNA4 DoorbellType 2（8 B）契約に従い `hw_doorbell_addr` へ直接 64-bit `__ATOMIC_RELEASE`（`__MEMORY_SCOPE_SYSTEM`）書き込みを行うことで CP を即座に起動する。また、AQL パケット公開時は `dw0` をシステムスコープ release で書き込んだ後に `write_index` をシステムスコープ release で前進させ、`coalesce` 時のパケット可視化順序を保証する。
 
+デバイス側のキューは単一のプロデューサーが所有する。バッチ公開でも全パケットの `dw0` を公開してから `write_index` を進める。ホスト側は HSA の予約操作で範囲を確保し、本文の書き込み後、32 ビットの `dw0` をアトミックに release 公開してから `hsa_signal_store_screlease` で通知する。GPU 側からホスト側への所有権移行にはプロデューサーの停止が必要となる。
+
+ドレインではリングの空き、`BARRIER_AND` の完了、スロット退役を同じ期限内に確認する。キュー位置は 64 ビット符号なしの差で比較し、未退役数がリング容量以内であることを前提とする。位置 0 も周回直後の有効な値として扱う。タイムアウト後の再試行では発行済みシグナルを再利用する。`wait_pc` は 1,024 回以上待った直近の `WaitChain` の位置で、現在位置とは限らない。`dispatches` と `completions` は個別のアトミックカウンターである。
+
 Doorbell 発行頻度は `McuDoorbellMode` で制御できる。
 
 | モード | 挙動 |
@@ -260,6 +264,8 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 
 **対象**: 単一 GPU・純粋 Decode（2〜16 要求、`SHELF_MCU_BATCH_DECODE_MIN_ROWS=1` で 1 要求も含む）・KV dtype `ROTG4` / `BF16` / `FP8_E4M3`。
 **主要ファイル**: `src/shelf/models/qwen4/model/mcu_batch_decode.hip`, `mcu_batch_decode_megakernel.hip`, `mcu_batch_decode_m16_megakernel.hip`, `mcu_batch_lm_head.hip`, `src/shelf/runtime/continuous_batcher.cpp`。
+
+HC の切り替えには `kQwen4_35bHcFastMaxM` を使う。通常の Verify と MCU の Batch Decode、Batch MTP の Verify は 4 行以下の BF16 注入部分和と HC の高速演算を共有する。Batch MTP の Verify では検証行数を使う。ドラフト専用の重みと作業領域は別に扱う。線形演算の K 分割数は MCU の実行グリッドから求める。
 
 - **カーネル経路の分離（単一動的グリッド HSACO）**:
   - 1〜4 行: `detail/mcu_verify_body.h` を `mcu_verify_megakernel.hip` と共有する `qwen4_batch_decode` HSACO（`dotM<1..4>`・40 層の HC 融合・VGPR=120）。共有 WGP では 128 CTA、隔離時は 124 CTA で動的実行し、`c=1` ROTG4 は 64 分割スカラー経路で両グリッド同一の縮約順を保つ。

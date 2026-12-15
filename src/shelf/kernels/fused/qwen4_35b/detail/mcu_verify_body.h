@@ -1176,7 +1176,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
             : (ew.format == kEncBf16 && ew.payload.bf16.data != nullptr);
         bool all_valid = false;
         if constexpr (kBatchDecode) {
-            all_valid = has_table && m_count >= 1u && m_count <= (kSingleDecode ? 1u : 4u);
+            all_valid = has_table && m_count >= 1u && m_count <= (kSingleDecode ? 1u : kQwen4_35bHcFastMaxM);
         } else {
             all_valid = has_table && m_count >= 2u && m_count <= kQwen4_35bVerifyMaxM;
         }

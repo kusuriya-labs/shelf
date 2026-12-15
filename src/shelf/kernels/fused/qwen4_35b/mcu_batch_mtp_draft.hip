@@ -622,6 +622,7 @@ __device__ __forceinline__ void bm_rmsnorm_groups_m(
     grid_barrier(ctrl, base_epoch, tid);
 }
 
+template <bool kVerify = false>
 __device__ __forceinline__ void bm_hc_inject_partials_m(
     const runtime::WeightSlot& iw,
     const bf16_t* normed_m,
@@ -635,6 +636,10 @@ __device__ __forceinline__ void bm_hc_inject_partials_m(
     const uint32_t lane = tid & 31u;
     const uint32_t total = m_count * 64u;
     const bool is_i8 = uniform_bool(iw.format == kEncInt8W32);
+    if (kVerify && uniform_bool(m_count <= kQwen4_35bHcFastMaxM && !is_i8)) {
+        hc_inject_partials_vec_m(iw, normed_m, q_scales, inject_scale_off, m_count, cta, tid);
+        return;
+    }
     for (uint32_t idx = cta; idx < total; idx += active_grid()) {
         const uint32_t m = idx >> 6u;
         const uint32_t u = idx & 63u;
@@ -3295,7 +3300,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                             m_p, kHc, kH, args.eps, args.ctrl, s.base_epoch, s, cta, p_tid);
                     }
                     skip_next_hc_rmsnorm = false;
-                    bm_hc_inject_partials_m(
+                    bm_hc_inject_partials_m<true>(
                         args.weights[ld.w_attn_hc_inject], sc_bf16(kQwen4_35bVerifyOffNormed),
                         sc_qs(), kQwen4_35bVerifyInjectScaleOff, m_p, s, cta, p_tid);
                     pq_count = (!is_hc_fast_enc(args.weights[ld.w_attn_hc_down].format)) ? (64u * m_p) : 0u;
@@ -3563,7 +3568,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                     skip_next_hc_rmsnorm = false;
                     const uint32_t w_dn = is_final_mixer ? args.w_mixer_down : ld.w_mlp_hc_down;
                     if (!is_final_mixer) {
-                        bm_hc_inject_partials_m(
+                        bm_hc_inject_partials_m<true>(
                             args.weights[ld.w_mlp_hc_inject], sc_bf16(kQwen4_35bVerifyOffNormed),
                             sc_qs(), kQwen4_35bVerifyInjectScaleOff, m_p, s, cta, p_tid);
                     }
@@ -3960,7 +3965,8 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                         bm_hc_down_wmma_m(args.weights[w_idx_u], lin_in, lin_out, yprime_split, m_p,
                                           args.ctrl, s.base_epoch, s, cta, p_tid);
                     } else {
-                        bm_hc_down_fast_m(args.weights[w_idx_u], lin_in, lin_out, m_p, s, cta, p_tid);
+                        hc_down_fast_common_m<kQwen4_35bHcFastMaxM, false>(
+                            args.weights[w_idx_u], lin_in, lin_out, yprime_split, m_p, s, cta, p_tid);
                     }
                     grid_barrier(args.ctrl, s.base_epoch, p_tid);
                     if (m_p > kQwen4_35bHcFastMaxM) {
@@ -3971,10 +3977,10 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                             is_final_mixer ? args.final_hidden_out : sc_bf16(kQwen4_35bVerifyOffMixed),
                             !is_final_mixer, m_p, s, cta, p_tid);
                     } else {
-                        bm_hc_up_mix_fast_m(
-                            args.weights[up_w_u], lin_out, sc_bf16(kQwen4_35bVerifyOffNormed),
+                        hc_up_mix_fast_common_m<kQwen4_35bHcFastMaxM, false>(
+                            args.weights[up_w_u], lin_out, yprime_split, sc_bf16(kQwen4_35bVerifyOffNormed),
                             sc_qs(), kQwen4_35bVerifyInjectScaleOff,
-                            sc_bf16(kQwen4_35bVerifyOffInject),
+                            sc_bf16(kQwen4_35bVerifyOffInject), 256u,
                             is_final_mixer ? args.final_hidden_out : sc_bf16(kQwen4_35bVerifyOffMixed),
                             !is_final_mixer, m_p, s, cta, p_tid);
                     }

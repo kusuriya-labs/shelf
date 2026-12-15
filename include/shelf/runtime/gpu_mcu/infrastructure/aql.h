@@ -100,6 +100,15 @@ constexpr uint32_t kAqlBatchMaxPackets = 64;
 constexpr uint32_t kAqlDefaultQueueSize = 1024;
 constexpr uint32_t kAqlHardwareDoorbellBytes = sizeof(uint64_t);
 
+__host__ __device__ constexpr bool aql_has_packet_space(
+    uint64_t write, uint64_t read, uint32_t count, uint32_t size) noexcept {
+    return count != 0u && count <= size && write - read <= size - count;
+}
+
+__host__ __device__ constexpr bool aql_index_reached(uint64_t read, uint64_t target) noexcept {
+    return read - target < (uint64_t{1} << 63u);
+}
+
 constexpr uint32_t aql_ring_slot_index(uint64_t slot, uint32_t ring_size) noexcept {
     if (ring_size == 0u) return 0u;
     if ((ring_size & (ring_size - 1u)) == 0u) {
@@ -381,33 +390,13 @@ const char* gpu_mcu_aql_status_name(uint32_t status);
 constexpr uint32_t kAqlQueueFullSpinLimit = 50000000u;
 constexpr uint32_t kAqlQueueCaughtUpSpinLimit = 50000000u;
 
-__device__ __forceinline__ bool aql_reserve_packets(
-    const DeviceAqlQueueView& queue,
-    uint32_t count,
-    uint64_t* base_slot,
-    uint32_t spin_limit) {
-    if (count == 0 || count > queue.size) {
-        return false;
-    }
-    uint32_t spins = 0;
-    while ((*queue.write_index - *queue.read_index) + count > queue.size) {
-        __builtin_amdgcn_s_sleep(8);
-        if (++spins >= spin_limit) {
-            return false;
-        }
-    }
-    *base_slot = __atomic_fetch_add(
-        queue.write_index,
-        static_cast<unsigned long long>(count),
-        __ATOMIC_SEQ_CST);
-    return true;
-}
-
 __device__ __forceinline__ bool aql_wait_queue_caught_up(
     const DeviceAqlQueueView& queue,
     uint32_t spin_limit) {
     uint32_t spins = 0;
-    while (*queue.read_index < *queue.write_index) {
+    while (!aql_index_reached(
+        __scoped_atomic_load_n(queue.read_index, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM),
+        __scoped_atomic_load_n(queue.write_index, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM))) {
         __builtin_amdgcn_s_sleep(8);
         if (++spins >= spin_limit) {
             return false;
@@ -421,41 +410,6 @@ struct GpuMcuPublishBatchArgs {
     const GpuAqlPacketTemplate* packet_templates = nullptr;
     uint32_t packet_count = 0;
 };
-
-__device__ __forceinline__ GpuMcuAqlStatus gpu_mcu_aql_publish_batch(
-    const GpuMcuPublishBatchArgs& args) {
-    if (args.queue.queue_ptr == nullptr || args.queue.ring_base == nullptr ||
-        args.queue.write_index == nullptr || args.queue.read_index == nullptr ||
-        args.queue.doorbell_handle == 0 || args.queue.size == 0 ||
-        (args.queue.size & (args.queue.size - 1)) != 0 ||
-        (reinterpret_cast<uintptr_t>(args.queue.ring_base) & 63u) != 0u ||
-        args.queue.owner != AqlQueueOwner::GpuMcu ||
-        args.packet_templates == nullptr ||
-        args.packet_count == 0 ||
-        args.packet_count > kAqlBatchMaxPackets ||
-        args.packet_count > args.queue.size) {
-        return GpuMcuAqlStatus::INVALID_PARAMS;
-    }
-
-    uint64_t base_slot = 0;
-    if (!aql_reserve_packets(args.queue, args.packet_count, &base_slot,
-                             kAqlQueueFullSpinLimit)) {
-        return GpuMcuAqlStatus::RESERVE_TIMEOUT;
-    }
-
-    for (uint32_t i = 0; i < args.packet_count; ++i) {
-        unsigned char* pkt = aql_packet_at(args.queue, base_slot + i);
-        construct_aql_packet_nonvolatile(pkt, args.packet_templates[i]);
-    }
-
-    for (uint32_t i = 0; i < args.packet_count; ++i) {
-        unsigned char* pkt = aql_packet_at(args.queue, base_slot + i);
-        aql_publish_dw0(pkt, args.packet_templates[i].publish_dw0);
-    }
-
-    ring_aql_doorbell(args.queue, base_slot + args.packet_count - 1);
-    return GpuMcuAqlStatus::COMPLETE;
-}
 
 __device__ __forceinline__ GpuMcuAqlStatus gpu_mcu_aql_publish_streaming(
     const DeviceAqlQueueView& queue,
@@ -473,8 +427,7 @@ __device__ __forceinline__ GpuMcuAqlStatus gpu_mcu_aql_publish_streaming(
     }
     for (uint32_t i = 0; i < packet_count; ++i) {
         unsigned char* pkt = aql_packet_at(queue, base_slot + i);
-        aql_set_packet_invalid(pkt);
-        copy_aql_packet_body(pkt, packet_templates[i].bytes);
+        construct_aql_packet_nonvolatile(pkt, packet_templates[i]);
     }
     for (uint32_t i = 0; i < packet_count; ++i) {
         unsigned char* pkt = aql_packet_at(queue, base_slot + i);
@@ -488,6 +441,35 @@ __device__ __forceinline__ GpuMcuAqlStatus gpu_mcu_aql_publish_streaming(
                             __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     ring_aql_doorbell(queue, base_slot + packet_count - 1u);
     return GpuMcuAqlStatus::COMPLETE;
+}
+
+__device__ __forceinline__ GpuMcuAqlStatus gpu_mcu_aql_publish_batch(
+    const GpuMcuPublishBatchArgs& args) {
+    if (args.queue.queue_ptr == nullptr || args.queue.ring_base == nullptr ||
+        args.queue.write_index == nullptr || args.queue.read_index == nullptr ||
+        args.queue.doorbell_handle == 0 || args.queue.size == 0 ||
+        (args.queue.size & (args.queue.size - 1)) != 0 ||
+        (reinterpret_cast<uintptr_t>(args.queue.ring_base) & 63u) != 0u ||
+        args.queue.owner != AqlQueueOwner::GpuMcu ||
+        args.packet_templates == nullptr ||
+        args.packet_count == 0 ||
+        args.packet_count > kAqlBatchMaxPackets ||
+        args.packet_count > args.queue.size) {
+        return GpuMcuAqlStatus::INVALID_PARAMS;
+    }
+
+    const uint64_t base = __scoped_atomic_load_n(
+        args.queue.write_index, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    for (uint32_t spins = 0; spins < kAqlQueueFullSpinLimit; ++spins) {
+        const uint64_t read = __scoped_atomic_load_n(
+            args.queue.read_index, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+        if (aql_has_packet_space(base, read, args.packet_count, args.queue.size)) {
+            return gpu_mcu_aql_publish_streaming(
+                args.queue, args.packet_templates, args.packet_count, base, true);
+        }
+        __builtin_amdgcn_s_sleep(8);
+    }
+    return GpuMcuAqlStatus::RESERVE_TIMEOUT;
 }
 
 struct GpuMcuStagedPacket {

@@ -2305,6 +2305,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     const auto t_wait = std::chrono::steady_clock::now();
     while (std::atomic_ref<uint32_t>(sig[1]).load(std::memory_order_acquire) != epoch) {
         if (std::chrono::steady_clock::now() - t_wait > std::chrono::seconds(20)) {
+            const auto wait_pc = rt->session.fsm().last_wait_pc();
             std::fprintf(stderr,
                          "MCU batch MTP timeout: slots=%u rows=%u epoch=%u seen=%u done=%u "
                          "state=%u fault=%u pc=%u wait_pc=%u dispatches=%llu completions=%llu "
@@ -2314,7 +2315,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
                          static_cast<unsigned>(rt->session.fsm().supervisor()),
                          static_cast<unsigned>(rt->session.fsm().fault_code()),
                          rt->session.fsm().fault_pc(),
-                         rt->session.fsm().last_wait_pc(),
+                         wait_pc,
                          static_cast<unsigned long long>(rt->session.fsm().dispatches()),
                          static_cast<unsigned long long>(rt->session.fsm().completions_observed()),
                          static_cast<unsigned long long>(rt->session.queue().host_consumed_index()),

@@ -299,7 +299,7 @@ struct ProbeRig {
     bool drain_queue(uint32_t timeout_ms) const {
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-        while (queue.host_consumed_index() < queue.host_queued_index()) {
+        while (!mcu::aql_index_reached(queue.host_consumed_index(), queue.host_queued_index())) {
             if (std::chrono::steady_clock::now() >= deadline) {
                 return false;
             }

@@ -318,7 +318,6 @@ theorem ring_slot_no_collision_across_wrap (s : RingState) (hwf : s.WellFormed)
     (hMod : p₁ % s.ringCap = p₂ % s.ringCap) :
     p₁ = p₂ := by
   have hNoOv : s.writeIdx - s.readIdx ≤ s.ringCap := hwf.noOverwrite
-  have hCapPos : 0 < s.ringCap := hwf.capPos
   have h1 : p₁ = s.ringCap * (p₁ / s.ringCap) + p₁ % s.ringCap := (Nat.div_add_mod p₁ s.ringCap).symm
   have h2 : p₂ = s.ringCap * (p₂ / s.ringCap) + p₂ % s.ringCap := (Nat.div_add_mod p₂ s.ringCap).symm
   by_cases hlt : p₁ / s.ringCap < p₂ / s.ringCap
@@ -342,19 +341,21 @@ theorem ring_slot_no_collision_across_wrap (s : RingState) (hwf : s.WellFormed)
 /-- 定理 1.6（ホスト停止ドレイン後のリング再開健全性）:
 停止ドレイン（`BARRIER_AND` 完了と `readIdx = writeIdx = n` までのスロット退役）後の
 任意周回位置 `n`（`4251`, `8192` 等）から FSM を再開しても `WellFormed` を満たす。 -/
-theorem restart_after_host_drain_wellFormed (cap depth baseIdx : Nat) (hCap : 0 < cap) :
-    RingState.WellFormed
-      { ringCap := cap
-        writeIdx := baseIdx
-        readIdx := baseIdx
-        pendingDoorbell := 0
-        queueAheadDepth := depth
-        stopped := false
-        donePublished := false } where
-  capPos := hCap
-  readLeWrite := Nat.le_refl baseIdx
-  noOverwrite := by simp [RingState.inFlight]
-  pendingBounded := by simp [RingState.inFlight]
-  doneZeroPending := by simp
+theorem restart_after_host_drain_wellFormed {s drained : RingState}
+    (hwf : s.WellFormed) (hstop : s.stopped = true) (hr : RingReach s drained)
+    (hretired : s.writeIdx ≤ drained.readIdx) :
+    drained.pendingDoorbell = 0 ∧ drained.readIdx = s.writeIdx ∧
+    (∀ t, RingReach { drained with stopped := false, donePublished := false } t →
+      t.WellFormed) := by
+  have hd := ringReach_preserves_wellFormed hwf hr
+  have hw := (stopped_forbids_all_writes_reachable hstop hr).2
+  have heq := Nat.le_antisymm (Nat.le_trans hd.readLeWrite (Nat.le_of_eq hw)) hretired
+  have hp := hd.pendingBounded
+  simp only [RingState.inFlight, hw, heq, Nat.sub_self, Nat.le_zero] at hp
+  refine ⟨hp, heq, ?_⟩
+  intro t ht
+  apply ringReach_preserves_wellFormed _ ht
+  exact
+    ⟨hd.capPos, hd.readLeWrite, hd.noOverwrite, hd.pendingBounded, by simp⟩
 
 end ShelfMcu.AqlRingSafety

@@ -5,6 +5,7 @@
 
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
+#include <hsa/amd_hsa_signal.h>
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -15,6 +16,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -27,6 +29,13 @@ namespace {
 constexpr uint64_t kAmdQueueWriteIndexOffset = 56;
 constexpr uint64_t kAmdQueueReadIndexOffset = 128;
 
+static_assert(offsetof(amd_queue_v2_t, write_dispatch_id) == kAmdQueueWriteIndexOffset);
+static_assert(offsetof(amd_queue_v2_t, read_dispatch_id) == kAmdQueueReadIndexOffset);
+static_assert(AMD_SIGNAL_KIND_DOORBELL == -1);
+static_assert(sizeof(AmdSignalDoorbell) == sizeof(amd_signal_t));
+static_assert(offsetof(AmdSignalDoorbell, hardware_doorbell_ptr) ==
+              offsetof(amd_signal_t, hardware_doorbell_ptr));
+static_assert(std::atomic_ref<uint32_t>::is_always_lock_free);
 static_assert(offsetof(hsa_queue_t, base_address) == 8);
 static_assert(offsetof(hsa_queue_t, doorbell_signal) == 16);
 static_assert(offsetof(hsa_queue_t, size) == 24);
@@ -447,6 +456,7 @@ struct GpuMcuAqlQueue::Internal {
     hsa_queue_t* queue = nullptr;
     char arch_name[32] = {};
     DeviceAqlQueueView view{};
+    std::mutex host_submit_mutex;
     hsa_signal_t pending_drain{};
     bool created = false;
     AqlQueuePriority priority = AqlQueuePriority::Normal;
@@ -673,17 +683,15 @@ Status GpuMcuAqlQueue::submit_host(
     if (packets == nullptr || count == 0 || count > impl_->view.size) {
         return Status::invalid_argument("invalid host submit batch", __FILE__, __LINE__);
     }
+    const std::lock_guard lock(impl_->host_submit_mutex);
     uint32_t spins = 0;
-    while ((hsa_queue_load_write_index_scacquire(impl_->queue) -
-            hsa_queue_load_read_index_scacquire(impl_->queue)) + count >
-           impl_->view.size) {
+    while (!aql_has_packet_space(host_queued_index(), host_consumed_index(), count, impl_->view.size)) {
         if (++spins >= 50000000u) {
             return Status::invalid_state("host submit queue full", __FILE__, __LINE__);
         }
         __builtin_ia32_pause();
     }
-    const uint64_t base =
-        hsa_queue_add_write_index_scacq_screl(impl_->queue, count);
+    const uint64_t base = hsa_queue_add_write_index_scacq_screl(impl_->queue, count);
     auto* ring = static_cast<unsigned char*>(impl_->queue->base_address);
     for (uint32_t i = 0; i < count; ++i) {
         unsigned char* pkt =
@@ -705,9 +713,17 @@ Status GpuMcuAqlQueue::submit_host(
 }
 
 Status GpuMcuAqlQueue::drain_after_producer_stop(uint32_t timeout_ms) noexcept {
-    if (!valid() || host_queued_index() == 0u) return Status::make_ok();
+    if (!valid()) return Status::make_ok();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     auto& signal = impl_->pending_drain;
     if (signal.handle == 0u) {
+        const uint64_t write = host_queued_index();
+        while (!aql_has_packet_space(write, host_consumed_index(), 1u, impl_->view.size)) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return Status::invalid_state("AQL drain queue full", __FILE__, __LINE__);
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(20));
+        }
         const auto created = hsa_signal_create(1, 0, nullptr, &signal);
         if (created != HSA_STATUS_SUCCESS) return hsa_status_error(created, "hsa_signal_create(drain)");
         GpuAqlPacketTemplate packet{};
@@ -723,14 +739,13 @@ Status GpuMcuAqlQueue::drain_after_producer_stop(uint32_t timeout_ms) noexcept {
         }
     }
     const uint64_t drain_target = host_queued_index();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (hsa_signal_load_scacquire(signal) != 0) {
         if (std::chrono::steady_clock::now() >= deadline) {
             return Status::invalid_state("AQL worker completion unconfirmed", __FILE__, __LINE__);
         }
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
-    while (host_consumed_index() < drain_target) {
+    while (!aql_index_reached(host_consumed_index(), drain_target)) {
         if (std::chrono::steady_clock::now() >= deadline) {
             return Status::invalid_state("AQL ring slot retirement unconfirmed", __FILE__, __LINE__);
         }

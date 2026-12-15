@@ -166,6 +166,10 @@ struct alignas(64) GpuMcuFsmState {
     GpuMcuFsmRunContext run_ctx{};
 };
 
+static_assert(offsetof(GpuMcuFsmState, reserved_ctrl) == 12u);
+static_assert(offsetof(GpuMcuFsmState, dispatches_committed) == 48u);
+static_assert(offsetof(GpuMcuFsmState, completions_observed) == 56u);
+
 struct GpuMcuFsmConfig {
     DeviceAqlQueueView queue{};
     const McuPlanNode* plan = nullptr;

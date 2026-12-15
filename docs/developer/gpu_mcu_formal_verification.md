@@ -125,7 +125,7 @@ INT8-W32 のブロック数は実機の常駐上限から後続の 1 ブロッ�
 | モジュール | 公開定理数 | 主な保証 |
 |---|---:|---|
 | `Constants` | 5 | 引数領域の境界とレコードの整列、Stage B 共通上限・P2P 半周定数。 |
-| `AqlRingSafety` | 16 | `ringStep_preserves_wellFormed`、`ring_global_progress`、停止観測後の書き込み禁止、終了後の未通知 Doorbell ゼロの保存、任意周回（`4096`/`8192` 等）でのリングスロット非衝突（`ring_slot_no_collision_across_wrap`）、ホストドレイン完了後からの任意起点再起動不変条件（`restart_after_host_drain_wellFormed`）。 |
+| `AqlRingSafety` | 16 | `ringStep_preserves_wellFormed`、`ring_global_progress`、停止観測後の書き込み禁止、終了後の未通知 Doorbell ゼロの保存、任意周回（`4096`/`8192` 等）でのリングスロット非衝突（`ring_slot_no_collision_across_wrap`）、停止後の退役から導く未通知数ゼロと再開後の全到達状態の健全性（`restart_after_host_drain_wellFormed`）。 |
 | `WraparoundArith` | 8 | 32 ビットの非零差が 1 周未満なら不一致を検出できる。64 ビットの `mcu_chain_pending` は符号なし差の最上位ビットで、差が半周ちょうどなら未達と判定する。 |
 | `CuPartitionCoop` | 11 | CU 数の保存、R9700 の既定マスクの排他性、隔離および共有 WGP モードの協調起動容量判定（31×4=124、31×5+3=158、31×4+3=127）。 |
 | `P2pBarrierSafety` | 22 | 世代差の保存、32・64 ビットの到達判定と論理世代の一致、前進可能性、領域の分離、アボート後の停止、`checkP2pPlan_sound`。 |

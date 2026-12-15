@@ -260,12 +260,12 @@ __device__ __noinline__ uint32_t mcu_wait_chain_counter(
                              __HIP_MEMORY_SCOPE_AGENT), target)) {
         ++spins;
         if (spins == 1024u) {
-            __scoped_atomic_store_n(&host_state->reserved_ctrl, pc,
-                                    __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
             mcu_publish_counter(&host_state->dispatches_committed,
                                 ctx->dispatches_committed);
             mcu_publish_counter(&host_state->completions_observed,
                                 ctx->completions_observed);
+            __scoped_atomic_store_n(&host_state->reserved_ctrl, pc,
+                                    __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
         }
         if (spins >= 1024u && (spins & 0xfffu) == 0u) {
             if (__scoped_atomic_load_n(&host_state->stop_requested,
@@ -902,7 +902,8 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                                 __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
                         }
                     }
-                    if (mcu_control_predicate(read_before > ctx.write_base)) {
+                    if (mcu_control_predicate(read_before != ctx.write_base &&
+                                              aql_index_reached(read_before, ctx.write_base))) {
                         record_flags |= kMcuRecordRefill;
                         ++run_refill;
                     }
@@ -926,7 +927,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                         cached_read = mcu_read_index(queue);
                         if (mcu_control_predicate((queue_slot - cached_read) >= eff_limit &&
                             (static_cast<uint64_t>(pending_doorbell) >= eff_limit ||
-                             cached_read >= (queue_slot - pending_doorbell)))) {
+                             aql_index_reached(cached_read, queue_slot - pending_doorbell)))) {
                             mcu_flush_doorbell(host_state, log_enabled, queue, pc,
                                                last_published_slot,
                                                pending_doorbell, run_doorbell,
@@ -970,10 +971,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                         static_cast<uint64_t>(kernarg_slot) * kernarg_stride);
                 if (mcu_control_predicate(debug_on)) {
                     const uint64_t read_after = mcu_read_index(queue);
-                    const uint64_t occupancy =
-                        queue_slot + 1u > read_after
-                            ? queue_slot + 1u - read_after
-                            : 0u;
+                    const uint64_t occupancy = queue_slot + 1u - read_after;
                     if (mcu_control_predicate(occupancy > run_max_ahead)) run_max_ahead = occupancy;
                 }
             }
@@ -1214,7 +1212,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                             cached_read = mcu_read_index(queue);
                             if (mcu_control_predicate((next_slot - cached_read) >= eff_limit &&
                                 (static_cast<uint64_t>(pending_doorbell) >= eff_limit ||
-                                 cached_read >= (next_slot - pending_doorbell)))) {
+                                 aql_index_reached(cached_read, next_slot - pending_doorbell)))) {
                                 mcu_flush_doorbell(host_state, log_enabled, queue, next_pc_dispatch,
                                                    last_published_slot,
                                                    pending_doorbell, run_doorbell,

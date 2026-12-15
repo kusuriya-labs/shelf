@@ -312,6 +312,16 @@ void test_aql_64bit_doorbell_and_burst8_ring_wrap_48rows() {
     constexpr uint32_t kPacketsPerRound = 23u;
     constexpr uint32_t kBurstRounds = mcu::kBatchMtpDefaultBurstRounds;
 
+    check(!mcu::aql_index_reached(UINT64_MAX, 0u), "drain still pending across uint64 wrap");
+    check(mcu::aql_index_reached(0u, 0u), "wrapped drain target retired");
+    check(mcu::aql_index_reached(0u, UINT64_MAX), "read advanced past wrapped target");
+    check(!mcu::aql_has_packet_space(0u, 1u, 1u, kRingSize), "invalid distance cannot wrap to zero");
+    for (uint32_t n = 0; n <= kRingSize; ++n) {
+        const uint64_t r = uint64_t{0} - n;
+        check(mcu::aql_has_packet_space(0u, r, 1u, kRingSize) == (n < kRingSize),
+              "space for host barrier at uint64 wrap");
+        check(mcu::aql_index_reached(r, 0u) == (n == 0u), "retirement at uint64 wrap");
+    }
     check(kRingSize == 1024u, "default AQL queue size == 1024");
     check(kPacketsPerRound <= kKernargSlots, "23 packets/round fits inside 64 kernarg slots");
     check(kPacketsPerRound + 2u <= kKernargSlots, "round + tail flush fits inside 64 kernarg slots");
@@ -496,21 +506,13 @@ void test_c4_hc_threshold_and_pos65_qsa_boundary_parity() {
     check(krn::kQwen4_35bHcFastMaxM == 4u,
           "HC fast-path max M threshold must be unified at 4 across verify and MCU kernels");
 
-    // Both SHELF_MCU=0 (verify_megakernel) and SHELF_MCU=auto (mcu_verify_body / mcu_batch_decode_m16)
-    // must select the identical HC path (fast vs WMMA) for every batch size c in {1, 2, 3, 4, 5, 16, 48}.
-    constexpr uint32_t kTestMs[] = {1u, 2u, 3u, 4u, 5u, 8u, 16u, 48u};
-    for (const uint32_t m : kTestMs) {
-        const bool verify_uses_wmma = (m > krn::kQwen4_35bHcFastMaxM);
-        const bool mcu_decode_uses_m16 = (m > krn::kQwen4_35bHcFastMaxM);
-        const bool mcu_verify_uses_fast = (m <= krn::kQwen4_35bHcFastMaxM);
-        const bool batch_mtp_uses_wmma = (m > krn::kQwen4_35bHcFastMaxM);
-        check(verify_uses_wmma == mcu_decode_uses_m16 &&
-              verify_uses_wmma == !mcu_verify_uses_fast &&
-              verify_uses_wmma == batch_mtp_uses_wmma,
-              "SHELF_MCU=0 and SHELF_MCU=auto agree on HC fast/WMMA dispatch threshold");
+    for (uint32_t rows = 1u; rows <= mcu::kBatchMtpMaxVerifyRows; ++rows) {
+        check((rows <= krn::kQwen4_35bHcFastMaxM) == (rows <= 4u), "HC fast path row range");
+        const size_t last = krn::kQwen4_35bVerifyInjectScaleOff + (rows - 1u) * 64u + 63u;
+        check(krn::kQwen4_35bVerifyOffQScales + (last + 1u) * sizeof(float) <=
+              krn::kQwen4_35bVerifyOffUnion, "HC partials fit before scratch union");
+        check(krn::kQwen4_35bVerifyInjectScaleOff >= rows * 64u, "HC partials follow linear scales");
     }
-    check(!(4u > krn::kQwen4_35bHcFastMaxM), "c=4 selects HC fast path on both MCU=0 and MCU=auto");
-    check((16u > krn::kQwen4_35bHcFastMaxM), "c=16 selects HC WMMA path on both MCU=0 and MCU=auto");
 
     // Verify pos=64->65 (context=64, first scored decode pos=65, 32 positions 65..96) QSA block math
     // is invariant across batch sizes c=1,2,4,16.
