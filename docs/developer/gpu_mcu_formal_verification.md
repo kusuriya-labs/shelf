@@ -125,7 +125,7 @@ INT8-W32 のブロック数は実機の常駐上限から後続の 1 ブロッ�
 | モジュール | 公開定理数 | 主な保証 |
 |---|---:|---|
 | `Constants` | 5 | 引数領域の境界とレコードの整列、Stage B 共通上限・P2P 半周定数。 |
-| `AqlRingSafety` | 14 | `ringStep_preserves_wellFormed`、`ring_global_progress`、停止観測後の書き込み禁止、終了後の未通知 Doorbell ゼロの保存。 |
+| `AqlRingSafety` | 16 | `ringStep_preserves_wellFormed`、`ring_global_progress`、停止観測後の書き込み禁止、終了後の未通知 Doorbell ゼロの保存、任意周回（`4096`/`8192` 等）でのリングスロット非衝突（`ring_slot_no_collision_across_wrap`）、ホストドレイン完了後からの任意起点再起動不変条件（`restart_after_host_drain_wellFormed`）。 |
 | `WraparoundArith` | 8 | 32 ビットの非零差が 1 周未満なら不一致を検出できる。64 ビットの `mcu_chain_pending` は符号なし差の最上位ビットで、差が半周ちょうどなら未達と判定する。 |
 | `CuPartitionCoop` | 11 | CU 数の保存、R9700 の既定マスクの排他性、隔離および共有 WGP モードの協調起動容量判定（31×4=124、31×5+3=158、31×4+3=127）。 |
 | `P2pBarrierSafety` | 22 | 世代差の保存、32・64 ビットの到達判定と論理世代の一致、前進可能性、領域の分離、アボート後の停止、`checkP2pPlan_sound`。 |
@@ -142,7 +142,7 @@ INT8-W32 のブロック数は実機の常駐上限から後続の 1 ブロッ�
 
 ## 監査と信頼境界
 
-`lake build` では `ShelfMcu/AxiomAudit.lean` が読み込んだ証明モジュールの宣言を列挙し、非公開定理や自動生成された補題も含めて `Lean.collectAxioms` を実行する。許可公理は `propext`、`Classical.choice`、`Quot.sound` のみ。`--axioms` は再ビルド後、`Main` を含む全モジュールで監査を再実行し、ソース上の公開定理 133 件を `#print axioms` で個別に照合する。
+`lake build` では `ShelfMcu/AxiomAudit.lean` が読み込んだ証明モジュールの宣言を列挙し、非公開定理や自動生成された補題も含めて `Lean.collectAxioms` を実行する。許可公理は `propext`、`Classical.choice`、`Quot.sound` のみ。`--axioms` は再ビルド後、`Main` を含む全モジュールで監査を再実行し、ソース上の公開定理 135 件を `#print axioms` で個別に照合する。
 
 Lean のカーネルと許可公理が証明の信頼基盤である。CLI の判定にはコンパイラ、ランタイム、JSON から各仕様構造体への変換も関わる。入力した機器構成や実効フラグが実機と一致すること、各ブロックがちょうど 1 回完了を通知すること、有限性の申告が実際の値と一致することは仮定する。C++ 全体との同値性、分岐や複数レーン、完了スロットの識別、実アドレスや HSACO、GPU のメモリ順序、スケジューリングや実行完了時間は検証範囲外である。
 

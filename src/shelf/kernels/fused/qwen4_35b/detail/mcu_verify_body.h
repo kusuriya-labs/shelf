@@ -1016,7 +1016,7 @@ __device__ __forceinline__ void hc_down_fast_m(
     Qwen4VerifySharedMem& s,
     uint32_t cta,
     uint32_t tid) {
-    hc_down_fast_common_m<4u, false>(
+    hc_down_fast_common_m<kQwen4_35bHcFastMaxM, false>(
         lw, in_base, out_base, yprime_split, m_count, s, cta, tid);
 }
 
@@ -1033,7 +1033,7 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
     Qwen4VerifySharedMem& s,
     uint32_t cta,
     uint32_t tid) {
-    hc_up_mix_fast_common_m<4u, false>(
+    hc_up_mix_fast_common_m<kQwen4_35bHcFastMaxM, false>(
         up_w, hc_low, yprime_split, normed, q_scales, kQwen4_35bVerifyInjectScaleOff,
         inject_out, 256u, mixed_out, with_inject, m_count, s, cta, tid);
 }
@@ -2117,7 +2117,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                     weights_g[w_idx_u].rows == 256u && weights_g[w_idx_u].cols == 8192u);
                 const uint32_t up_w_u = uniform_u32(is_final_mixer ? args.w_mixer_up
                     : (pc == 3u ? ld.w_attn_hc_up : ld.w_mlp_hc_up));
-                const bool up_fast_ok = fast_hc_inj && uniform_bool(m_p <= 4u && is_hc_fast_enc(weights_g[up_w_u].format));
+                const bool up_fast_ok = fast_hc_inj && uniform_bool(m_p <= kQwen4_35bHcFastMaxM && is_hc_fast_enc(weights_g[up_w_u].format));
                 if (up_fast_ok) {
                     const bf16_t* lin_in = (lin_in_off_u == kExtPleIn) ? args.ple_external : sc_bf16(lin_in_off_u);
                     bf16_t* lin_out = (lin_out_off_u == kExtFinalOut) ? args.final_hidden_out : sc_bf16(lin_out_off_u);
@@ -2160,7 +2160,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                     lin_nblocks = lin_n >> 7u;
                     lin_kchunks = lin_k >> 7u;
                     if (lin_nblocks >= 8u && lin_nblocks <= 16u && lin_kchunks >= 8u) {
-                        lin_ksplits = kQwen4_35bGrid / lin_nblocks;
+                        lin_ksplits = active_grid() / lin_nblocks;
                         if (lin_ksplits > (lin_kchunks >> 1u)) lin_ksplits = (lin_kchunks >> 1u);
                         const uint32_t max_yprime_splits = 16384u / lin_n;
                         if (lin_ksplits > max_yprime_splits) lin_ksplits = max_yprime_splits;

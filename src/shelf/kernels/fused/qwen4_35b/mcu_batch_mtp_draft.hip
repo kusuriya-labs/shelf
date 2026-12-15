@@ -1720,7 +1720,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
     bm_hc_inject_partials_m(
         in_args.weights[in_args.w_attn_hc_inject], sc_bf16(mcu::kBatchMtpDraftOffNormed),
         sc_qs(), mcu::kBatchMtpDraftInjectScaleOff, m_count, s, cta, tid);
-    if (m_count > 4u) {
+    if (m_count > kQwen4_35bHcFastMaxM) {
         bm_hc_down_wmma_m(
             in_args.weights[in_args.w_attn_hc_down], sc_bf16(mcu::kBatchMtpDraftOffNormed),
             sc_bf16(mcu::kBatchMtpDraftOffHcLow), sc_f32(mcu::kBatchMtpDraftOffYprime),
@@ -1731,7 +1731,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
             sc_bf16(mcu::kBatchMtpDraftOffHcLow), m_count, s, cta, tid);
     }
     grid_barrier(in_args.ctrl, s.base_epoch, tid);
-    if (m_count > 4u) {
+    if (m_count > kQwen4_35bHcFastMaxM) {
         bm_hc_up_mix_wmma_m(
             in_args.weights[in_args.w_attn_hc_up], sc_bf16(mcu::kBatchMtpDraftOffHcLow),
             sc_bf16(mcu::kBatchMtpDraftOffNormed), sc_qs(), mcu::kBatchMtpDraftInjectScaleOff,
@@ -2193,7 +2193,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
     bm_hc_inject_partials_m(
         in_args.weights[in_args.w_mlp_hc_inject], sc_bf16(mcu::kBatchMtpDraftOffNormed),
         sc_qs(), mcu::kBatchMtpDraftInjectScaleOff, m_count, s, cta, tid);
-    if (m_count > 4u) {
+    if (m_count > kQwen4_35bHcFastMaxM) {
         bm_hc_down_wmma_m(
             in_args.weights[in_args.w_mlp_hc_down], sc_bf16(mcu::kBatchMtpDraftOffNormed),
             sc_bf16(mcu::kBatchMtpDraftOffHcLow), sc_f32(mcu::kBatchMtpDraftOffYprime),
@@ -2204,7 +2204,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
             sc_bf16(mcu::kBatchMtpDraftOffHcLow), m_count, s, cta, tid);
     }
     grid_barrier(in_args.ctrl, s.base_epoch, tid);
-    if (m_count > 4u) {
+    if (m_count > kQwen4_35bHcFastMaxM) {
         bm_hc_up_mix_wmma_m(
             in_args.weights[in_args.w_mlp_hc_up], sc_bf16(mcu::kBatchMtpDraftOffHcLow),
             sc_bf16(mcu::kBatchMtpDraftOffNormed), sc_qs(), mcu::kBatchMtpDraftInjectScaleOff,
@@ -2568,7 +2568,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
         grid_barrier(in_args.ctrl, s.base_epoch, tid);
     }
 
-    if (active_slots > 4u) {
+    if (active_slots > kQwen4_35bHcFastMaxM) {
         bm_hc_down_wmma_m(
             in_args.weights[in_args.w_mixer_down], sc_bf16(mcu::kBatchMtpDraftOffNormed),
             sc_bf16(mcu::kBatchMtpDraftOffHcLow), sc_f32(mcu::kBatchMtpDraftOffYprime),
@@ -2579,7 +2579,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
             sc_bf16(mcu::kBatchMtpDraftOffHcLow), active_slots, s, cta, tid);
     }
     grid_barrier(in_args.ctrl, s.base_epoch, tid);
-    if (active_slots > 4u) {
+    if (active_slots > kQwen4_35bHcFastMaxM) {
         bm_hc_up_mix_wmma_m(
             in_args.weights[in_args.w_mixer_up], sc_bf16(mcu::kBatchMtpDraftOffHcLow),
             sc_bf16(mcu::kBatchMtpDraftOffNormed), sc_qs(), mcu::kBatchMtpDraftInjectScaleOff,
@@ -3956,14 +3956,14 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                 if (up_fast_ok) {
                     const bf16_t* lin_in = (lin_in_off_u == kExtPleIn) ? args.ple_external : sc_bf16(lin_in_off_u);
                     bf16_t* lin_out = (lin_out_off_u == kExtFinalOut) ? args.final_hidden_out : sc_bf16(lin_out_off_u);
-                    if (m_p > 4u) {
+                    if (m_p > kQwen4_35bHcFastMaxM) {
                         bm_hc_down_wmma_m(args.weights[w_idx_u], lin_in, lin_out, yprime_split, m_p,
                                           args.ctrl, s.base_epoch, s, cta, p_tid);
                     } else {
                         bm_hc_down_fast_m(args.weights[w_idx_u], lin_in, lin_out, m_p, s, cta, p_tid);
                     }
                     grid_barrier(args.ctrl, s.base_epoch, p_tid);
-                    if (m_p > 4u) {
+                    if (m_p > kQwen4_35bHcFastMaxM) {
                         bm_hc_up_mix_wmma_m(
                             args.weights[up_w_u], lin_out, sc_bf16(kQwen4_35bVerifyOffNormed),
                             sc_qs(), kQwen4_35bVerifyInjectScaleOff,
@@ -4001,7 +4001,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                     lin_nblocks = lin_n >> 7u;
                     lin_kchunks = lin_k >> 7u;
                     if (lin_nblocks >= 8u && lin_nblocks <= 16u && lin_kchunks >= 8u) {
-                        lin_ksplits = kQwen4_35bGrid / lin_nblocks;
+                        lin_ksplits = active_grid() / lin_nblocks;
                         if (lin_ksplits > (lin_kchunks >> 1u)) lin_ksplits = (lin_kchunks >> 1u);
                         const uint32_t max_yprime_splits = 16384u / lin_n;
                         if (lin_ksplits > max_yprime_splits) lin_ksplits = max_yprime_splits;

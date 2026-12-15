@@ -259,6 +259,14 @@ __device__ __noinline__ uint32_t mcu_wait_chain_counter(
     while (mcu_chain_pending(__hip_atomic_load(ctr, __ATOMIC_RELAXED,
                              __HIP_MEMORY_SCOPE_AGENT), target)) {
         ++spins;
+        if (spins == 1024u) {
+            __scoped_atomic_store_n(&host_state->reserved_ctrl, pc,
+                                    __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+            mcu_publish_counter(&host_state->dispatches_committed,
+                                ctx->dispatches_committed);
+            mcu_publish_counter(&host_state->completions_observed,
+                                ctx->completions_observed);
+        }
         if (spins >= 1024u && (spins & 0xfffu) == 0u) {
             if (__scoped_atomic_load_n(&host_state->stop_requested,
                                        __ATOMIC_ACQUIRE,
@@ -873,8 +881,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                     timing[timing_index].kernarg_build_end = wall_clock64();
                 }
                 if (mcu_control_predicate(!ctx.write_base_valid)) {
-                    ctx.write_base = *queue.write_index;
-                    __threadfence_system();
+                    ctx.write_base = mcu_write_index(queue);
                     ctx.write_base_valid = true;
                 }
                 queue_slot = ctx.write_base + ctx.dispatch_seq;
@@ -1286,6 +1293,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                 break;
             }
             ++ctx.completions_observed;
+            ring_immediate = true;
             pc = node.next == kMcuNoNext ? pc + 1u : node.next;
             continue;
         }

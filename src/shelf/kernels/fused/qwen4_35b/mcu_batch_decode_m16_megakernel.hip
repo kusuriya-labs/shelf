@@ -1473,7 +1473,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
         const bool has_table = is_int8_w32
             ? (ew.payload.block.codes != nullptr && ew.payload.block.scales != nullptr)
             : (ew.format == kEncBf16 && ew.payload.bf16.data != nullptr);
-        const bool valid_rows = m_count > 4u && m_count <= ::shelf::runtime::gpu_mcu::kMultiReqPrimaryMaxConcurrency;
+        const bool valid_rows = m_count > kQwen4_35bHcFastMaxM && m_count <= ::shelf::runtime::gpu_mcu::kMultiReqPrimaryMaxConcurrency;
         bool all_valid = has_table && valid_rows;
         if (all_valid) {
             for (uint32_t m = 0u; m < m_count; ++m) {

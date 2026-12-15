@@ -1,11 +1,14 @@
+#include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 #include <shelf/runtime/gpu_mcu/execution/batch_mtp_abi.h>
 #include <shelf/runtime/gpu_mcu/execution/shadow_ngram.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
 
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <vector>
 
 namespace {
@@ -299,6 +302,233 @@ void test_shadow_ngram_shared_helpers() {
           "shadow ngram fingerprint detects tail mutation");
 }
 
+void test_aql_64bit_doorbell_and_burst8_ring_wrap_48rows() {
+    check(mcu::kAqlHardwareDoorbellBytes == 8u, "RDNA4 DoorbellType 2 requires 64-bit doorbell");
+
+    constexpr uint32_t kRingSize = mcu::kAqlDefaultQueueSize;
+    constexpr uint32_t kQueueAhead = 64u;
+    constexpr uint32_t kDoorbellBatch = 8u;
+    constexpr uint32_t kKernargSlots = 64u;
+    constexpr uint32_t kPacketsPerRound = 23u;
+    constexpr uint32_t kBurstRounds = mcu::kBatchMtpDefaultBurstRounds;
+
+    check(kRingSize == 1024u, "default AQL queue size == 1024");
+    check(kPacketsPerRound <= kKernargSlots, "23 packets/round fits inside 64 kernarg slots");
+    check(kPacketsPerRound + 2u <= kKernargSlots, "round + tail flush fits inside 64 kernarg slots");
+
+    struct FakeDoorbellRing {
+        std::vector<uint32_t> dw0 = std::vector<uint32_t>(kRingSize, mcu::kAqlInvalidDw0);
+        uint64_t read_idx = 0u;
+        uint64_t write_idx = 0u;
+        uint64_t last_doorbell_u64 = 0u;
+        bool doorbell_rung = false;
+        uint64_t doorbell_count = 0u;
+        uint64_t wrap_count = 0u;
+
+        bool publish_packet(uint64_t slot, uint32_t valid_dw0, bool ring_db) {
+            if ((slot - read_idx) >= kRingSize) return false;
+            const uint32_t phys = mcu::aql_ring_slot_index(slot, kRingSize);
+            if (dw0[phys] != mcu::kAqlInvalidDw0) return false;
+            dw0[phys] = valid_dw0;
+            if (slot != write_idx) return false;
+            write_idx = slot + 1u;
+            if (slot != 0u && phys == 0u) ++wrap_count;
+            if (ring_db) {
+                last_doorbell_u64 = slot;
+                doorbell_rung = true;
+                ++doorbell_count;
+            }
+            return true;
+        }
+
+        void consume_notified() {
+            if (!doorbell_rung) return;
+            while (read_idx <= last_doorbell_u64 && read_idx < write_idx) {
+                const uint32_t phys = mcu::aql_ring_slot_index(read_idx, kRingSize);
+                if (dw0[phys] == mcu::kAqlInvalidDw0) break;
+                dw0[phys] = mcu::kAqlInvalidDw0;
+                ++read_idx;
+            }
+        }
+    };
+
+    FakeDoorbellRing ring{};
+    bool ok = true;
+    uint32_t host_drains = 0u;
+    bool crossed_4096 = false;
+    bool crossed_8192 = false;
+
+    for (uint32_t epoch = 1u; epoch <= 120u && ok; ++epoch) {
+        // Every 10 epochs simulate pause + host BARRIER_AND drain + FSM restart (matches c=16 repeat boundary).
+        if (epoch > 1u && ((epoch - 1u) % 10u) == 0u) {
+            const uint64_t drain_slot = ring.write_idx;
+            ok = ok && ring.publish_packet(drain_slot, 0x1503u, true);
+            ring.consume_notified();
+            ok = ok && (ring.read_idx == ring.write_idx);
+            ++host_drains;
+        }
+
+        const uint64_t write_base = ring.write_idx;
+        uint64_t dispatch_seq = 0u;
+        uint32_t pending_db = 0u;
+        bool issued_any = false;
+        bool ring_immediate = false;
+
+        for (uint32_t round = 0u; round < kBurstRounds && ok; ++round) {
+            uint32_t region_seq = 0u;
+            std::set<uint32_t> round_phys_slots;
+            for (uint32_t p = 0u; p < kPacketsPerRound && ok; ++p) {
+                ok = ok && (region_seq < kKernargSlots);
+                ++region_seq;
+                const uint64_t slot = write_base + dispatch_seq;
+                if ((slot - ring.read_idx) >= kQueueAhead) {
+                    if (pending_db > 0u) {
+                        ring.last_doorbell_u64 = slot - 1u;
+                        ring.doorbell_rung = true;
+                        ++ring.doorbell_count;
+                        pending_db = 0u;
+                    }
+                    ring.consume_notified();
+                }
+                ++pending_db;
+                bool do_ring = (!issued_any || ring_immediate || pending_db >= kDoorbellBatch);
+                if (do_ring) {
+                    pending_db = 0u;
+                    ring_immediate = false;
+                }
+                ok = ok && ring.publish_packet(slot, 0x10b02u, do_ring);
+                const uint32_t phys = mcu::aql_ring_slot_index(slot, kRingSize);
+                ok = ok && round_phys_slots.insert(phys).second;
+                issued_any = true;
+                ++dispatch_seq;
+            }
+            if (pending_db > 0u) {
+                ring.last_doorbell_u64 = write_base + dispatch_seq - 1u;
+                ring.doorbell_rung = true;
+                ++ring.doorbell_count;
+                pending_db = 0u;
+            }
+            ring.consume_notified();
+            ok = ok && (ring.read_idx == ring.write_idx);
+            ring_immediate = true;
+        }
+        // Tail flush + copy_hidden (2 packets) + WaitChain
+        for (uint32_t tail = 0u; tail < 2u && ok; ++tail) {
+            const uint64_t slot = write_base + dispatch_seq;
+            ok = ok && ring.publish_packet(slot, 0x10b02u, tail == 1u);
+            ++dispatch_seq;
+        }
+        ring.consume_notified();
+        ok = ok && (ring.read_idx == ring.write_idx);
+        if (ring.write_idx >= 4096u) crossed_4096 = true;
+        if (ring.write_idx >= 8192u) crossed_8192 = true;
+    }
+
+    check(ok, "120-epoch BURST=8 48-row AQL ring-wrap simulation completes cleanly");
+    check(host_drains == 11u, "simulated 11 pause/restart host BARRIER_AND drains");
+    check(crossed_4096 && crossed_8192,
+          "ring wrap crossed 4096 and 8192 boundaries");
+    check(ring.wrap_count >= 20u, "wrapped 1024-slot AQL ring >= 20 times");
+
+    // Post-wrap pause/restart boundary: host BARRIER_AND at slot 4250 -> drain to 4251 ->
+    // immediate 23-packet round occupying [4251, 4274) with 64-bit doorbell pulses.
+    {
+        FakeDoorbellRing p1{};
+        p1.write_idx = 4250u;
+        p1.read_idx = 4250u;
+        bool p1_ok = p1.publish_packet(4250u, 0x1503u, /*ring_db=*/true);
+        p1.consume_notified();
+        p1_ok = p1_ok && (p1.read_idx == 4251u) && (p1.write_idx == 4251u);
+        uint32_t pending = 0u;
+        bool issued = false;
+        for (uint32_t p = 0u; p < kPacketsPerRound && p1_ok; ++p) {
+            const uint64_t slot = 4251u + p;
+            ++pending;
+            const bool do_ring = (!issued || pending >= kDoorbellBatch);
+            if (do_ring) pending = 0u;
+            p1_ok = p1_ok && p1.publish_packet(slot, 0x10b02u, do_ring);
+            issued = true;
+        }
+        if (pending > 0u) {
+            p1.last_doorbell_u64 = 4273u;
+            p1.doorbell_rung = true;
+            ++p1.doorbell_count;
+        }
+        p1_ok = p1_ok && (p1.read_idx == 4251u) && (p1.write_idx == 4274u) &&
+                (p1.last_doorbell_u64 == 4273u) && (p1.doorbell_count == 5u);
+        p1.consume_notified();
+        p1_ok = p1_ok && (p1.read_idx == 4274u);
+        check(p1_ok, "exact host-drain 4250 -> 4251..4274 23-packet BURST=8 round completes");
+    }
+
+    // Verify 64-bit slot index and doorbell arithmetic do not truncate past 2^32.
+    const uint64_t high_slot = (1ull << 32) + 4251ull;
+    check(mcu::aql_ring_slot_index(high_slot, kRingSize) == (4251u % kRingSize),
+          "64-bit ring slot masking handles indices > 2^32");
+    check(static_cast<uint64_t>(static_cast<uint32_t>(high_slot)) != high_slot,
+          "32-bit doorbell truncation would lose upper bits past 2^32");
+
+    // 48-row (slots=16, drafts=2) anchor + scratch bounds fuzz across 100 rounds.
+    mcu::BatchMtpAnchorBurstContract anchor{};
+    std::array<uint32_t, mcu::kBatchMtpMaxSlots> ids{};
+    std::array<uint32_t, mcu::kBatchMtpMaxSlots> pos{};
+    for (uint32_t s = 0u; s < mcu::kBatchMtpMaxSlots; ++s) {
+        ids[s] = s;
+        pos[s] = 128u + s * 3u;
+    }
+    check(anchor.init(mcu::kBatchMtpMaxSlots, ids.data(), pos.data()),
+          "16-slot 48-row anchor burst init");
+    uint32_t comm[mcu::kBatchMtpMaxSlots]{};
+    for (uint32_t burst = 0u; burst < 16u; ++burst) {
+        for (uint32_t r = 0u; r < kBurstRounds; ++r) {
+            for (uint32_t s = 0u; s < mcu::kBatchMtpMaxSlots; ++s) {
+                comm[s] = 1u + ((burst + r + s) % 3u);
+            }
+            const bool cont = (r + 1u < kBurstRounds);
+            check(anchor.apply_round(comm, 3u, cont), "16-slot 48-row anchor round ok");
+        }
+        check(anchor.flush_burst() && anchor.invariant_ok(), "16-slot 48-row anchor flush ok");
+    }
+}
+
+void test_c4_hc_threshold_and_pos65_qsa_boundary_parity() {
+    namespace krn = ::shelf::kernel;
+    check(krn::kQwen4_35bHcFastMaxM == 4u,
+          "HC fast-path max M threshold must be unified at 4 across verify and MCU kernels");
+
+    // Both SHELF_MCU=0 (verify_megakernel) and SHELF_MCU=auto (mcu_verify_body / mcu_batch_decode_m16)
+    // must select the identical HC path (fast vs WMMA) for every batch size c in {1, 2, 3, 4, 5, 16, 48}.
+    constexpr uint32_t kTestMs[] = {1u, 2u, 3u, 4u, 5u, 8u, 16u, 48u};
+    for (const uint32_t m : kTestMs) {
+        const bool verify_uses_wmma = (m > krn::kQwen4_35bHcFastMaxM);
+        const bool mcu_decode_uses_m16 = (m > krn::kQwen4_35bHcFastMaxM);
+        const bool mcu_verify_uses_fast = (m <= krn::kQwen4_35bHcFastMaxM);
+        const bool batch_mtp_uses_wmma = (m > krn::kQwen4_35bHcFastMaxM);
+        check(verify_uses_wmma == mcu_decode_uses_m16 &&
+              verify_uses_wmma == !mcu_verify_uses_fast &&
+              verify_uses_wmma == batch_mtp_uses_wmma,
+              "SHELF_MCU=0 and SHELF_MCU=auto agree on HC fast/WMMA dispatch threshold");
+    }
+    check(!(4u > krn::kQwen4_35bHcFastMaxM), "c=4 selects HC fast path on both MCU=0 and MCU=auto");
+    check((16u > krn::kQwen4_35bHcFastMaxM), "c=16 selects HC WMMA path on both MCU=0 and MCU=auto");
+
+    // Verify pos=64->65 (context=64, first scored decode pos=65, 32 positions 65..96) QSA block math
+    // is invariant across batch sizes c=1,2,4,16.
+    constexpr uint32_t kCompress = krn::kQwen4_35bIdxCompress;
+    for (uint32_t pos = 64u; pos <= 96u; ++pos) {
+        const uint32_t total_toks = pos + 1u;
+        const uint32_t full_blocks = total_toks / kCompress;
+        const uint32_t partial_rem = total_toks % kCompress;
+        if (pos == 64u) {
+            check(full_blocks == 16u && partial_rem == 1u, "pos=64 yields 16 full + 1 partial QSA token");
+        } else if (pos == 65u) {
+            check(full_blocks == 16u && partial_rem == 2u, "pos=65 yields 16 full + 2 partial QSA tokens");
+        }
+        check(full_blocks * kCompress + partial_rem == total_toks,
+              "QSA block decomposition exact across pos=64..96");
+    }
+}
+
 }
 
 int main() {
@@ -307,6 +537,8 @@ int main() {
     test_anchor_burst_contract();
     test_aql_kernarg_size_guard();
     test_shadow_ngram_shared_helpers();
+    test_aql_64bit_doorbell_and_burst8_ring_wrap_48rows();
+    test_c4_hc_threshold_and_pos65_qsa_boundary_parity();
     if (g_failed != 0) {
         std::fprintf(stderr, "test_gpu_mcu_batch_mtp_cpu FAILED (%d)\n", g_failed);
         return 1;

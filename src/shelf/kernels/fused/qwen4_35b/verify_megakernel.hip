@@ -404,6 +404,11 @@ __device__ __forceinline__ void hc_inject_partials_m(
     Qwen4VerifySharedMem& s,
     uint32_t cta,
     uint32_t tid) {
+    if (uniform_bool(m_count <= kQwen4_35bHcFastMaxM)) {
+        hc_inject_partials_vec_m(
+            inject_w, normed_m, q_scales, kQwen4_35bVerifyInjectScaleOff, m_count, cta, tid);
+        return;
+    }
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
     if (cta >= 64u) {
@@ -1170,7 +1175,7 @@ __device__ __forceinline__ void hc_down_fast_m(
     Qwen4VerifySharedMem& s,
     uint32_t cta,
     uint32_t tid) {
-    hc_down_fast_common_m<2u, false>(
+    hc_down_fast_common_m<kQwen4_35bHcFastMaxM, false>(
         lw, in_base, out_base, yprime_split, m_count, s, cta, tid);
 }
 
@@ -1637,7 +1642,7 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
     Qwen4VerifySharedMem& s,
     uint32_t cta,
     uint32_t tid) {
-    hc_up_mix_fast_common_m<2u, false>(
+    hc_up_mix_fast_common_m<kQwen4_35bHcFastMaxM, false>(
         up_w, hc_low, yprime_split, normed, q_scales, kQwen4_35bVerifyInjectScaleOff,
         inject_out, 256u, mixed_out, with_inject, m_count, s, cta, tid);
 }
@@ -2778,7 +2783,7 @@ void qwen4_35b_verify_megakernel_kernel(
                     : (pc == 3u ? ld.w_attn_hc_up : ld.w_mlp_hc_up));
                 const bool up_fast_ok = fast_hc_inj && uniform_bool(is_hc_fast_enc(args.weights[up_w].format));
                 if (up_fast_ok) {
-                    if (m_p > 2u) {
+                    if (m_p > kQwen4_35bHcFastMaxM) {
                         const bool fuse_wmma = uniform_bool(
                             m_p <= 16u && args.weights[up_w].format == kEncInt8W32);
                         hc_down_wmma_m(lw, lin_in, lin_out, yprime_split, m_p, fuse_wmma,

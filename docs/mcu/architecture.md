@@ -114,14 +114,14 @@ GPU-MCU は HSA AQL キューの 64 B パケット（`kAqlPacketBytes = 64`）�
 
 ### 3.2 ハードウェア Doorbell 直接書込と Coalescing
 
-`GpuMcuAqlQueue::create_impl` は `hsa_queue_t::doorbell_signal.handle` の `AmdSignalDoorbell` から `sig->kind == -1` を確認し、ハードウェア Doorbell アドレス `hw_doorbell_addr` をキャッシュする。デバイス側 `ring_aql_doorbell` は `hw_doorbell_addr` へ直接 32-bit `__ATOMIC_RELEASE` 書き込みを行うことで CP を即座に起動する。
+`GpuMcuAqlQueue::create_impl` は `hsa_queue_t::doorbell_signal.handle` の `AmdSignalDoorbell` から `sig->kind == -1` を確認し、ハードウェア Doorbell アドレス `hw_doorbell_addr` をキャッシュする。デバイス側 `ring_aql_doorbell` は RDNA4 DoorbellType 2（8 B）契約に従い `hw_doorbell_addr` へ直接 64-bit `__ATOMIC_RELEASE`（`__MEMORY_SCOPE_SYSTEM`）書き込みを行うことで CP を即座に起動する。また、AQL パケット公開時は `dw0` をシステムスコープ release で書き込んだ後に `write_index` をシステムスコープ release で前進させ、`coalesce` 時のパケット可視化順序を保証する。
 
 Doorbell 発行頻度は `McuDoorbellMode` で制御できる。
 
 | モード | 挙動 |
 |---|---|
 | `per_packet (0)` | パケットごとに即座に Doorbell を発行 |
-| `coalesce (1)` | 初回パケット、`SyncChain` 直後、`pending_doorbell >= doorbell_batch`、リング空間枯渇時、および `Wait` / `WaitChain` / In-WGP / PlanEnd 境界でまとめて発行（MTP では `doorbell_batch = 8`） |
+| `coalesce (1)` | 初回パケット、`SyncChain` / `WaitChain` 完了直後、`pending_doorbell >= doorbell_batch`、リング空間枯渇時、および `Wait` / `WaitChain` / In-WGP / PlanEnd 境界でまとめて発行（MTP では `doorbell_batch = 8`） |
 | `first_only (2)` | 最初の 1 回のみ発行 |
 
 リングの空き待ち（`mcu_make_queue_space`）は `cached_read` でシステムスコープの `read_index`（`hsa_queue_t` オフセット 128 B）読込を抑え、空きがない場合は `s_sleep(8)` しつつ `stop_requested` と `kMcuCompletionSpinLimit` を監視する。
@@ -328,9 +328,9 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 
 `formal/gpu_mcu/` では、Mathlib 不使用の **Lean 4 v4.36.0** により GPU-MCU の安全契約を CPU 単体で機械証明している（詳細は [gpu_mcu_formal_verification.md](../developer/gpu_mcu_formal_verification.md) を参照）。
 
-- **Stage A（実行基盤）**: `Constants`（5 定理）、`AqlRingSafety`（14 定理）、`WraparoundArith`（8 定理）、`CuPartitionCoop`（11 定理）、`PlanAndAbiChecker`（10 定理）。
+- **Stage A（実行基盤）**: `Constants`（5 定理）、`AqlRingSafety`（16 定理）、`WraparoundArith`（8 定理）、`CuPartitionCoop`（11 定理）、`PlanAndAbiChecker`（10 定理）。
 - **Stage B（応用機能）**: `P2pBarrierSafety`（22 定理）、`MultiReqSlotSafety`（22 定理）、`InWgpSamplingSafety`（16 定理）。
-- **公開定理 計 108 件**（＋内部補題 32 件）に対し `AxiomAudit.lean` と `tools/check_lean_hygiene.py --axioms` が `sorry=0`、`unsafe/extern/implemented_by=0`、許可公理 `{propext, Classical.choice, Quot.sound}` のみを強制する。
+- **公開定理 計 110 件**（Stage C 含む全 135 件、＋内部補題 32 件）に対し `AxiomAudit.lean` と `tools/check_lean_hygiene.py --axioms` が `sorry=0`、`unsafe/extern/implemented_by=0`、許可公理 `{propext, Classical.choice, Quot.sound}` のみを強制する。
 - ネイティブ検証 CLI `shelf-mcu-cert`（`verify`, `verify-batch`, `check-p2p`, `check-multireq`, `check-sampling`, `constants`）は受理時に各安全性定理の成立を保証する（`checkPlan_sound`, `checkStageB_sound`）。
 
 **単体・結合テスト群（`cmake/tests.cmake` 登録、全 19 テスト）**:

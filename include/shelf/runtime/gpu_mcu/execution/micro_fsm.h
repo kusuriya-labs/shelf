@@ -313,6 +313,7 @@ public:
     McuSupervisorState supervisor() const noexcept;
     McuFaultCode fault_code() const noexcept;
     uint32_t fault_pc() const noexcept;
+    uint32_t last_wait_pc() const noexcept;
     uint32_t log_head() const noexcept;
     const McuLogRecord* log_record(uint32_t slot) const noexcept;
     uint64_t plans_started() const noexcept;

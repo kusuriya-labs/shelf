@@ -2307,12 +2307,16 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         if (std::chrono::steady_clock::now() - t_wait > std::chrono::seconds(20)) {
             std::fprintf(stderr,
                          "MCU batch MTP timeout: slots=%u rows=%u epoch=%u seen=%u done=%u "
-                         "state=%u fault=%u pc=%u read=%llu write=%llu\n",
+                         "state=%u fault=%u pc=%u wait_pc=%u dispatches=%llu completions=%llu "
+                         "read=%llu write=%llu\n",
                          active_slots, verify_rows, epoch, rt->session.fsm().external_epoch_seen(),
                          std::atomic_ref<uint32_t>(sig[1]).load(std::memory_order_acquire),
                          static_cast<unsigned>(rt->session.fsm().supervisor()),
                          static_cast<unsigned>(rt->session.fsm().fault_code()),
                          rt->session.fsm().fault_pc(),
+                         rt->session.fsm().last_wait_pc(),
+                         static_cast<unsigned long long>(rt->session.fsm().dispatches()),
+                         static_cast<unsigned long long>(rt->session.fsm().completions_observed()),
                          static_cast<unsigned long long>(rt->session.queue().host_consumed_index()),
                          static_cast<unsigned long long>(rt->session.queue().host_queued_index()));
             return fault(Status::invalid_state("mcu batch mtp timeout", __FILE__, __LINE__));

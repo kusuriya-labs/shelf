@@ -98,6 +98,15 @@ constexpr uint32_t kAqlOffCompletionSignal = 56;
 
 constexpr uint32_t kAqlBatchMaxPackets = 64;
 constexpr uint32_t kAqlDefaultQueueSize = 1024;
+constexpr uint32_t kAqlHardwareDoorbellBytes = sizeof(uint64_t);
+
+constexpr uint32_t aql_ring_slot_index(uint64_t slot, uint32_t ring_size) noexcept {
+    if (ring_size == 0u) return 0u;
+    if ((ring_size & (ring_size - 1u)) == 0u) {
+        return static_cast<uint32_t>(slot & static_cast<uint64_t>(ring_size - 1u));
+    }
+    return static_cast<uint32_t>(slot % ring_size);
+}
 
 struct AqlCuMaskView {
     const uint32_t* words = nullptr;
@@ -308,10 +317,11 @@ __device__ __forceinline__ void construct_aql_packet_nonvolatile(
 __device__ __forceinline__ void aql_publish_dw0(
     unsigned char* pkt,
     uint32_t dw0) {
-    __atomic_store_n(
+    __scoped_atomic_store_n(
         reinterpret_cast<uint32_t*>(pkt + kAqlDw0Offset),
         dw0,
-        __ATOMIC_RELEASE);
+        __ATOMIC_RELEASE,
+        __MEMORY_SCOPE_SYSTEM);
 }
 
 struct AmdSignalDoorbell {
@@ -335,24 +345,28 @@ struct AmdSignalDoorbell {
 __device__ __forceinline__ void ring_aql_doorbell(
     const DeviceAqlQueueView& queue,
     uint64_t last_valid_packet) {
+    static_assert(sizeof(unsigned long long) == kAqlHardwareDoorbellBytes);
     if (queue.hw_doorbell_addr != 0ull) {
-        __atomic_store_n(
-            reinterpret_cast<volatile unsigned int*>(queue.hw_doorbell_addr),
-            static_cast<unsigned int>(last_valid_packet),
-            __ATOMIC_RELEASE);
+        __scoped_atomic_store_n(
+            reinterpret_cast<volatile unsigned long long*>(queue.hw_doorbell_addr),
+            static_cast<unsigned long long>(last_valid_packet),
+            __ATOMIC_RELEASE,
+            __MEMORY_SCOPE_SYSTEM);
         return;
     }
     auto* sig = reinterpret_cast<AmdSignalDoorbell*>(queue.doorbell_handle);
     if (sig->kind == -1) {
-        __atomic_store_n(
-            reinterpret_cast<volatile unsigned int*>(sig->hardware_doorbell_ptr),
-            static_cast<unsigned int>(last_valid_packet),
-            __ATOMIC_RELEASE);
+        __scoped_atomic_store_n(
+            sig->hardware_doorbell_ptr,
+            static_cast<unsigned long long>(last_valid_packet),
+            __ATOMIC_RELEASE,
+            __MEMORY_SCOPE_SYSTEM);
     } else {
-        __atomic_store_n(
+        __scoped_atomic_store_n(
             &sig->value,
             static_cast<long long>(last_valid_packet),
-            __ATOMIC_RELEASE);
+            __ATOMIC_RELEASE,
+            __MEMORY_SCOPE_SYSTEM);
     }
 }
 
@@ -470,7 +484,8 @@ __device__ __forceinline__ GpuMcuAqlStatus gpu_mcu_aql_publish_streaming(
         }
         aql_publish_dw0(pkt, dw0);
     }
-    __atomic_store_n(queue.write_index, base_slot + packet_count, __ATOMIC_RELAXED);
+    __scoped_atomic_store_n(queue.write_index, base_slot + packet_count,
+                            __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     ring_aql_doorbell(queue, base_slot + packet_count - 1u);
     return GpuMcuAqlStatus::COMPLETE;
 }
@@ -522,7 +537,7 @@ __device__ __forceinline__ uint32_t gpu_mcu_aql_commit_packet(
     aql_publish_dw0(staged.packet, dw0);
     if (publish_write_index) {
         __scoped_atomic_store_n(queue.write_index, new_write_index,
-                                __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+                                __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     }
     if (signal_doorbell) {
         ring_aql_doorbell(queue, new_write_index - 1u);

@@ -687,17 +687,17 @@ Status GpuMcuAqlQueue::submit_host(
     auto* ring = static_cast<unsigned char*>(impl_->queue->base_address);
     for (uint32_t i = 0; i < count; ++i) {
         unsigned char* pkt =
-            ring + static_cast<uint32_t>((base + i) % impl_->view.size) * kAqlPacketBytes;
-        const uint32_t invalid = kAqlInvalidDw0;
-        std::memcpy(pkt + kAqlDw0Offset, &invalid, sizeof(invalid));
+            ring + aql_ring_slot_index(base + i, impl_->view.size) * kAqlPacketBytes;
+        std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(pkt + kAqlDw0Offset))
+            .store(kAqlInvalidDw0, std::memory_order_relaxed);
         std::memcpy(pkt + 4, packets[i].bytes + 4, kAqlBodyBytes);
     }
     std::atomic_thread_fence(std::memory_order_release);
     for (uint32_t i = 0; i < count; ++i) {
         unsigned char* pkt =
-            ring + static_cast<uint32_t>((base + i) % impl_->view.size) * kAqlPacketBytes;
-        std::memcpy(pkt + kAqlDw0Offset, &packets[i].publish_dw0,
-                    sizeof(packets[i].publish_dw0));
+            ring + aql_ring_slot_index(base + i, impl_->view.size) * kAqlPacketBytes;
+        std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(pkt + kAqlDw0Offset))
+            .store(packets[i].publish_dw0, std::memory_order_release);
     }
     std::atomic_thread_fence(std::memory_order_release);
     hsa_signal_store_screlease(impl_->queue->doorbell_signal, base + count - 1u);
@@ -722,12 +722,19 @@ Status GpuMcuAqlQueue::drain_after_producer_stop(uint32_t timeout_ms) noexcept {
             return st;
         }
     }
+    const uint64_t drain_target = host_queued_index();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (hsa_signal_load_scacquire(signal) != 0) {
         if (std::chrono::steady_clock::now() >= deadline) {
             return Status::invalid_state("AQL worker completion unconfirmed", __FILE__, __LINE__);
         }
         std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    while (host_consumed_index() < drain_target) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return Status::invalid_state("AQL ring slot retirement unconfirmed", __FILE__, __LINE__);
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(20));
     }
     const auto destroyed = hsa_signal_destroy(signal);
     if (destroyed == HSA_STATUS_SUCCESS) signal = {};

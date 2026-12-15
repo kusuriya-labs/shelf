@@ -1034,7 +1034,7 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
     const uint16_t decode_var =
         (rows == 1u && base_args.kv_dtype == krn::KVCacheDType::ROTG4)
             ? kSingleRotG4Var
-            : static_cast<uint16_t>((rows <= 4u ? 0u : 12u) + kv_off);
+            : static_cast<uint16_t>((rows <= krn::kQwen4_35bHcFastMaxM ? 0u : 12u) + kv_off);
     const uint16_t lm_var = use_int8_wmma ? 15u : 9u;
 
     const bool need_bind_upload =

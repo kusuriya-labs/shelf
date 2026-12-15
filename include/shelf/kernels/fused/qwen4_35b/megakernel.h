@@ -21,6 +21,7 @@ inline constexpr uint32_t kQwen4_35bThreads = 256u;
 inline constexpr uint32_t kQwen4_35bLayers = 40u;
 inline constexpr uint32_t kQwen4_35bHidden = 2048u;
 inline constexpr uint32_t kQwen4_35bHc = 4u;
+inline constexpr uint32_t kQwen4_35bHcFastMaxM = 4u;
 inline constexpr uint32_t kQwen4_35bWidth = kQwen4_35bHc * kQwen4_35bHidden;
 inline constexpr uint32_t kQwen4_35bLowrank = 256u;
 inline constexpr uint32_t kQwen4_35bExperts = 256u;

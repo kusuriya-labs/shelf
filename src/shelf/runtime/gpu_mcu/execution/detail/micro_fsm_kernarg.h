@@ -50,6 +50,12 @@ __device__ __forceinline__ uint64_t mcu_read_index(const DeviceAqlQueueView& que
         __MEMORY_SCOPE_SYSTEM);
 }
 
+__device__ __forceinline__ uint64_t mcu_write_index(const DeviceAqlQueueView& queue) {
+    return __scoped_atomic_load_n(
+        const_cast<const uint64_t*>(queue.write_index), __ATOMIC_ACQUIRE,
+        __MEMORY_SCOPE_SYSTEM);
+}
+
 enum class McuQueueSpace { ready, waited, stopped, timeout };
 
 __device__ __forceinline__ McuQueueSpace mcu_make_queue_space(

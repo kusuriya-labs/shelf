@@ -895,6 +895,57 @@ void test_bounded_stream_wait_fault_injection(shelf_test::TestContext& ctx) {
     }
 }
 
+void test_pause_restart_ring_wrap_and_wait_pc_telemetry(shelf_test::TestContext& ctx) {
+    FakeAqlRuntime env;
+    env.ring_storage.resize(mcu::kAqlDefaultQueueSize * mcu::kAqlPacketBytes, 0u);
+    auto fsm_res = mcu::GpuMcuFsm::create_with_ops(0, true, env.make_ops());
+    ctx.check(fsm_res.ok(), "wrap_restart: create_with_ops");
+    if (!fsm_res.ok()) return;
+    auto fsm = fsm_res.release();
+    auto cfg = env.make_valid_config();
+    cfg.queue.size = mcu::kAqlDefaultQueueSize;
+    cfg.queue_ahead_depth = 64u;
+    cfg.doorbell_batch = 8u;
+    ctx.check(fsm.configure(cfg).ok(), "wrap_restart: configure");
+
+    std::atomic<uint32_t> active_fsms{0u};
+    mcu::GpuMcuFsmResidentController ctrl;
+    ctx.check(ctrl.attach(std::move(fsm), &active_fsms, 1u, env.fake_workers()).ok(),
+              "wrap_restart: attach");
+
+    // Simulate 5 pause/restart cycles crossing ring indices 4096, 4251..4274, and 8192.
+    const uint64_t seed_indices[] = {0u, 1417u, 2834u, 4251u, 8190u};
+    uint32_t expected_epoch = 0u;
+    for (uint32_t cycle = 0u; cycle < 5u; ++cycle) {
+        env.ring_read_idx = seed_indices[cycle];
+        env.ring_write_idx = seed_indices[cycle];
+        ctx.check(ctrl.start_resident(env.fake_workers()).ok(), "wrap_restart: start");
+        ctx.check(ctrl.fsm().last_wait_pc() == 0u, "wrap_restart: initial last_wait_pc == 0");
+
+        for (uint32_t r = 0u; r < 6u; ++r) {
+            const uint32_t gen = ctrl.next_generation();
+            ++expected_epoch;
+            ctx.check(gen == expected_epoch, "wrap_restart: monotonic generation");
+            ctx.check(env.submit_generation_checked(gen).ok(), "wrap_restart: submit gen");
+            ctx.check(ctrl.fsm().request_run().ok(), "wrap_restart: request_run");
+            ctx.check(ctrl.fsm().wait_plans(r + 1u, 200u).ok(), "wrap_restart: wait_plans");
+        }
+        // Verify last_wait_pc telemetry reports reserved_ctrl atomically.
+        std::atomic_ref<uint32_t>(ctrl.fsm().host_state()->reserved_ctrl)
+            .store(36u, std::memory_order_release);
+        ctx.check(ctrl.fsm().last_wait_pc() == 36u, "wrap_restart: last_wait_pc reads wait PC 36");
+
+        ctx.check(ctrl.stop_resident(env.fake_workers()).ok(), "wrap_restart: stop_resident");
+        ctx.check(env.ring_read_idx == env.ring_write_idx,
+                  "wrap_restart: ring drained before restart");
+    }
+
+    ctx.check(ctrl.shutdown(env.fake_workers()).ok(), "wrap_restart: shutdown");
+    ctx.check(active_fsms.load(std::memory_order_acquire) == 0u, "wrap_restart: active_fsms == 0");
+    ctx.check(env.tracker.premature_free_violations.load(std::memory_order_acquire) == 0u,
+              "wrap_restart: zero premature free");
+}
+
 }
 
 int main() {
@@ -906,5 +957,6 @@ int main() {
     test_double_start_double_decrement_and_residency_cap(ctx);
     test_historical_7349bbb3_missing_worker_barrier_and_56a1e9d4_epoch_reset(ctx);
     test_bounded_stream_wait_fault_injection(ctx);
+    test_pause_restart_ring_wrap_and_wait_pc_telemetry(ctx);
     return ctx.finish("test_gpu_mcu_fsm_fault_injection_cpu");
 }

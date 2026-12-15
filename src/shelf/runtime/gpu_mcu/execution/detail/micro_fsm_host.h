@@ -606,6 +606,11 @@ uint32_t GpuMcuFsm::fault_pc() const noexcept {
     return load_u32(&host_state_->fault_pc);
 }
 
+uint32_t GpuMcuFsm::last_wait_pc() const noexcept {
+    if (host_state_ == nullptr) return 0;
+    return load_u32(&host_state_->reserved_ctrl);
+}
+
 uint32_t GpuMcuFsm::log_head() const noexcept {
     if (host_state_ == nullptr) return 0u;
     return load_u32(&host_state_->log_head);
