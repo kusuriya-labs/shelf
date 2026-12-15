@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""gfx1201 kernel ISA リソース契約のチェック。
+"""RDNA4 (gfx1201 / gfx1200) kernel ISA リソース契約のチェック。
 
 build ディレクトリの compile_commands.json から実際の Release object (.hip.o) と
-ビルド情報を取得し、全製品 .hip.o と埋め込み用 GPU-MCU HSACO の gfx1201 code object (および必要に応じた
+ビルド情報を取得し、全製品 .hip.o と埋め込み用 GPU-MCU HSACO の対象 code object (および必要に応じた
 -S assembly / 量子化拡張) から kernel ごとのレジスタ spill と private segment
 使用量を検査する。対象 kernel は spill 0 / private segment 0 / dynamic stack 無しが契約。
 """
@@ -285,7 +285,34 @@ def parse_amdhsa_notes(text, cxxfilt_bin, allow_empty=False):
     return rows, None
 
 
-def inspect_object(obj_path, entry, tools):
+def detect_target_archs(build_dir, compile_db, explicit_arch=None):
+    if explicit_arch:
+        archs = [a.strip() for a in re.split(r"[;,]", explicit_arch) if a.strip()]
+        if archs:
+            return archs
+    cache = Path(build_dir) / "CMakeCache.txt"
+    if cache.is_file():
+        for line in cache.read_text(errors="ignore").splitlines():
+            if line.startswith("CMAKE_HIP_ARCHITECTURES:"):
+                val = line.split("=", 1)[1].strip()
+                archs = [a.strip() for a in val.split(";") if a.strip()]
+                if archs:
+                    return archs
+    found = []
+    for entry in compile_db:
+        if not entry.get("file", "").endswith(".hip"):
+            continue
+        for arg in resolve_entry_args(entry):
+            if arg.startswith("--offload-arch="):
+                arch = arg.split("=", 1)[1].strip()
+                if arch and arch not in found:
+                    found.append(arch)
+        if found:
+            break
+    return found or ["gfx1201"]
+
+
+def inspect_object(obj_path, entry, tools, target_archs):
     src_path = entry["file"]
     if not obj_path.is_file():
         return None, f"object が存在しない: {obj_path}"
@@ -306,7 +333,6 @@ def inspect_object(obj_path, entry, tools):
         if Path(src_path).is_file():
             src_text = Path(src_path).read_text(errors="ignore")
             if re.search(r"\b__global__\b", src_text):
-                # 条件付きカーネルを含む翻訳単位は、構成によってホストコードだけになる。
                 directory = entry["directory"]
                 command = build_command([entry], src_path, directory)
                 rows, err = analyze_asm(src_path, command, directory, False, tools["cxxfilt"])
@@ -316,11 +342,11 @@ def inspect_object(obj_path, entry, tools):
                     return None, f"{rel}: デバイスカーネルに対応する .hip_fatbin が無い ({obj_path})"
         return [], None
 
+    all_rows = []
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         fatbin = tmp_dir / "device.bundle"
         dummy_out = tmp_dir / "stripped.o"
-        hsaco = tmp_dir / "gfx1201.hsaco"
 
         r1 = subprocess.run(
             [tools["objcopy"], "--dump-section", f".hip_fatbin={fatbin}", str(obj_path), str(dummy_out)],
@@ -329,31 +355,45 @@ def inspect_object(obj_path, entry, tools):
         if r1.returncode != 0 or not fatbin.is_file() or fatbin.stat().st_size == 0:
             return None, f".hip_fatbin 抽出失敗 ({obj_path}): {r1.stderr.strip()}"
 
-        r2 = subprocess.run(
-            [
-                tools["bundler"],
-                "--unbundle",
-                "--type=o",
-                "--targets=hip-amdgcn-amd-amdhsa--gfx1201",
-                f"--input={fatbin}",
-                f"--output={hsaco}",
-            ],
-            capture_output=True, text=True,
-        )
-        if r2.returncode != 0 or not hsaco.is_file() or hsaco.stat().st_size == 0:
-            return None, f"gfx1201 code object 展開失敗 ({obj_path}): {r2.stderr.strip()}"
+        for arch in target_archs:
+            hsaco = tmp_dir / f"{arch}.hsaco"
+            r2 = subprocess.run(
+                [
+                    tools["bundler"],
+                    "--unbundle",
+                    "--type=o",
+                    f"--targets=hip-amdgcn-amd-amdhsa--{arch}",
+                    f"--input={fatbin}",
+                    f"--output={hsaco}",
+                ],
+                capture_output=True, text=True,
+            )
+            if r2.returncode != 0 or not hsaco.is_file() or hsaco.stat().st_size == 0:
+                return None, f"{arch} code object 展開失敗 ({obj_path}): {r2.stderr.strip()}"
 
-        r3 = subprocess.run([tools["readelf"], "--notes", str(hsaco)], capture_output=True, text=True)
-        if r3.returncode != 0:
-            return None, f"llvm-readelf --notes 失敗 ({obj_path}): {r3.stderr.strip()}"
+            r3 = subprocess.run([tools["readelf"], "--notes", str(hsaco)], capture_output=True, text=True)
+            if r3.returncode != 0:
+                return None, f"llvm-readelf --notes 失敗 ({obj_path}, {arch}): {r3.stderr.strip()}"
 
-    rows, err = parse_amdhsa_notes(r3.stdout, tools.get("cxxfilt"))
-    if rows is None:
-        return None, f"{obj_path}: {err}"
-    return rows, None
+            rows, err = parse_amdhsa_notes(r3.stdout, tools.get("cxxfilt"))
+            if rows is None:
+                return None, f"{obj_path} ({arch}): {err}"
+            all_rows.extend(rows)
+
+    return all_rows, None
 
 
 def analyze_asm(source, command, workdir, keep, cxxfilt_bin):
+    archs = list(dict.fromkeys(arg for arg in command if arg.startswith("--offload-arch=")))
+    if len(archs) > 1:
+        common = [arg for arg in command if arg not in archs]
+        rows = []
+        for arch in archs:
+            result, err = analyze_asm(source, common + [arch], workdir, keep, cxxfilt_bin)
+            if err:
+                return None, f"{arch}: {err}"
+            rows.extend(result)
+        return rows, None
     with tempfile.NamedTemporaryFile(suffix=".s", dir=workdir, delete=False) as tmp:
         asm_path = tmp.name
     cmd = command + ["-o", asm_path]
@@ -373,15 +413,15 @@ def analyze(source, command, workdir, keep):
     return analyze_asm(source, command, workdir, keep, find_llvm_tool("llvm-cxxfilt") or shutil.which("c++filt"))
 
 
-def quantizer_metadata(extension, tools, build_dir):
+def quantizer_metadata(extension, tools, build_dir, target_arch="gfx1201"):
     if not extension.is_file():
         raise RuntimeError(f"quantizer extension が見つかりません: {extension}")
     with tempfile.TemporaryDirectory(dir=build_dir) as tmp:
-        fatbin, image = Path(tmp) / "device.bundle", Path(tmp) / "gfx1201.hsaco"
+        fatbin, image = Path(tmp) / "device.bundle", Path(tmp) / f"{target_arch}.hsaco"
         subprocess.run([tools["objcopy"], "--dump-section", f".hip_fatbin={fatbin}",
                         str(extension), str(Path(tmp) / "extension.so")], check=True)
         subprocess.run([tools["bundler"], "--unbundle", "--type=o",
-                        "--targets=hip-amdgcn-amd-amdhsa--gfx1201", f"--input={fatbin}", f"--output={image}"],
+                        f"--targets=hip-amdgcn-amd-amdhsa--{target_arch}", f"--input={fatbin}", f"--output={image}"],
                        check=True)
         notes = subprocess.check_output([tools["readelf"], "--notes", str(image)], text=True)
     rows, err = parse_amdhsa_notes(notes, tools.get("cxxfilt"))
@@ -416,7 +456,8 @@ def format_kernel_line(row, bad, verbose):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--build-dir", default="build")
-    ap.add_argument("--quantizer-extension", type=Path, help="gfx1201 用量子化拡張の ISA も検査")
+    ap.add_argument("--arch", default=None, help="検査対象 GPU アーキテクチャ（省略時は CMakeCache から自動検出）")
+    ap.add_argument("--quantizer-extension", type=Path, help="量子化拡張の ISA も検査")
     ap.add_argument("--list", action="store_true", help="全 kernel の資源値を表示")
     ap.add_argument("--keep-asm", action="store_true", help="KERNELS の assembly を -S 生成して残す")
     args = ap.parse_args()
@@ -427,6 +468,9 @@ def main():
         print(f"FAIL: {db_path} が見つからない。先に build を行うこと", file=sys.stderr)
         return 1
     compile_db = json.loads(db_path.read_text())
+    target_archs = detect_target_archs(build_dir, compile_db, args.arch)
+    if any(arch not in ("gfx1200", "gfx1201") for arch in target_archs):
+        ap.error(f"未対応の HIP アーキテクチャ: {target_archs}")
 
     compiler_hint = resolve_compiler_hint(compile_db)
     tools = {
@@ -474,7 +518,7 @@ def main():
     rows_by_source = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
         futs = [
-            (rel_src, pool.submit(inspect_object, obj_path, entry, tools))
+            (rel_src, pool.submit(inspect_object, obj_path, entry, tools, target_archs))
             for rel_src, obj_path, entry in obj_jobs
         ]
         for rel_src, fut in futs:
@@ -551,7 +595,7 @@ def main():
 
     if args.quantizer_extension:
         try:
-            q_rows = quantizer_metadata(args.quantizer_extension, tools, build_dir)
+            q_rows = quantizer_metadata(args.quantizer_extension, tools, build_dir, target_archs[0])
         except Exception as exc:
             failures.append(str(exc))
             q_rows = []
@@ -572,7 +616,8 @@ def main():
         return 1
     print(
         f"kernel spill / private segment contract: OK "
-        f"(objects={total_objects}, device_objects={device_objects}, kernels={total_kernels})"
+        f"(archs={','.join(target_archs)}, objects={total_objects}, "
+        f"device_objects={device_objects}, kernels={total_kernels})"
     )
     return 0
 

@@ -39,7 +39,7 @@ runtime test、bench `--help` smoke からなる。
 条件付きカーネルを含む翻訳単位にデバイスイメージがない場合、同じコンパイル条件で
 デバイスコードを生成し、その構成でカーネルが生成されないことを確認する。
 全製品 GPU kernel には ISA 資源契約があり、`tools/check_kernel_spills.py` が
-`compile_commands.json` に含まれる全製品 `.hip.o` の `gfx1201` code object を
+`compile_commands.json` に含まれる全製品 `.hip.o` からビルド対象の各アーキテクチャの code object と、埋め込み用 GPU-MCU HSACO を
 直接検査し、`VGPR` / `SGPR` spill・`private_segment_fixed_size`・
 `uses_dynamic_stack` がすべて 0 / false であることを検証する
 （`test_kernel_spill_contract`、label `cpu;required`）。

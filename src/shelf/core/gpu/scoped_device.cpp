@@ -25,13 +25,13 @@ Result<ScopedDevice> ScopedDevice::create(int target_device) {
             __LINE__);
     }
 
-    if (!is_gfx1201(static_cast<uint32_t>(target_device))) {
+    if (!is_rdna4(static_cast<uint32_t>(target_device))) {
         hipDeviceProp_t props{};
         const char* name = (hipGetDeviceProperties(&props, target_device) == hipSuccess)
             ? props.gcnArchName
             : "unknown";
         return Status::invalid_argument(
-            ("Shelf requires gfx1201 (AMD Radeon AI PRO R9700); device "
+            ("Shelf requires RDNA4 (gfx1201 / experimental gfx1200); device "
              + std::to_string(target_device) + " is " + name).c_str(),
             __FILE__,
             __LINE__);

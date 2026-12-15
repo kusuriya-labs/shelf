@@ -1,7 +1,7 @@
 # カーネル最適化の手順
 
 カーネル最適化を扱うときの標準手順を定義する。
-対象は AMD RDNA4（gfx1201）/ ROCm / HIP のみ。
+対象は AMD RDNA4（`gfx1201` と実験対応の `gfx1200`）/ ROCm / HIP のみ。
 性能値の正本は `docs/perf/`、計測原則は `docs/perf/methodology.md`、
 採否の R&D 記録は Git history にある。本ドキュメントは手順とルールの
 現在の契約を書く。

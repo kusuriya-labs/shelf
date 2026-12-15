@@ -1,5 +1,6 @@
 #pragma once
 
+#include <shelf/core/gpu/gfx_arch.h>
 #include <shelf/core/status.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
 
@@ -12,6 +13,7 @@
 namespace shelf::runtime::gpu_mcu {
 
 inline constexpr uint32_t kGpuMcuCusPerWgp = 2u;
+inline constexpr uint32_t kGpuMcuRequiredWgps = 32u;
 inline constexpr uint32_t kGpuMcuR9700SimdsPerWgp = 4u;
 inline constexpr uint32_t kGpuMcuR9700WaveSize = 32u;
 inline constexpr uint32_t kGpuMcuR9700MaxWavesPerSimd = 16u;
@@ -21,6 +23,14 @@ inline constexpr uint32_t kGpuMcuR9700LdsPerWgpBytes = 131072u;
 inline constexpr uint32_t kGpuMcuR9700LdsGranuleBytes = 1024u;
 
 inline constexpr uint32_t kGpuMcuQwen4FsmDynamicLdsBytes = 2048u;
+
+inline bool gpu_mcu_device_props_supported(const hipDeviceProp_t& prop) noexcept {
+    return prop.multiProcessorCount == static_cast<int>(kGpuMcuRequiredWgps) &&
+           prop.warpSize == static_cast<int>(kGpuMcuR9700WaveSize) &&
+           ::shelf::gpu::is_rdna4_arch_name(prop.gcnArchName);
+}
+
+bool gpu_mcu_device_supported(int device) noexcept;
 
 struct GpuMcuWorkerImage;
 

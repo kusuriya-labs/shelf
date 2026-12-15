@@ -5,8 +5,8 @@ cmake_minimum_required(VERSION 3.24)
 include(cmake/rocm_root.cmake)
 
 option(SHELF_HY4_ONLY "Hy4-flash 専用の shelf-compute を構築する" OFF)
-if(SHELF_HY4_ONLY AND NOT DEFINED CMAKE_HIP_ARCHITECTURES)
-    set(CMAKE_HIP_ARCHITECTURES gfx1201 CACHE STRING "Hy4-flash のホスト側 HIP ターゲット")
+if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
+    set(CMAKE_HIP_ARCHITECTURES gfx1201 CACHE STRING "Shelf の HIP ターゲット")
 endif()
 
 project(

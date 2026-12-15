@@ -1147,7 +1147,8 @@ Status prepare_mcu_sampling(void* runtime, std::vector<int32_t> stops, uint32_t 
 }
 
 Status warmup_qwen4_35b_mcu_mtp_verify(int device, void*& runtime) {
-    if (!mcu_mtp_verify_enabled() || runtime != nullptr) return Status::make_ok();
+    if (!mcu_mtp_verify_enabled() || runtime != nullptr ||
+        !mcu::gpu_mcu_device_supported(device)) return Status::make_ok();
     auto rt = std::make_unique<McuMtpVerifyRuntime>();
     Status st = rt->init(device);
     if (st.ok() || rt->fsm.valid()) runtime = rt.release();

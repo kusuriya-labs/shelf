@@ -1,11 +1,11 @@
 # Shelf 利用者ガイド（docs/user）
 
-Shelf は AMD RDNA4 GPU（`gfx1201`）向けの推論ランタイムである。初めて利用する場合は、以下の順に進める。
+Shelf は AMD RDNA4 GPU（`gfx1201`、実験対応の `gfx1200`）向けの推論ランタイムである。初めて利用する場合は、以下の順に進める。
 
 ## 導入フロー
 
 1. **要件確認とビルド** — [build.md](build.md)
-   - Linux・ROCm clang/hipcc・host libc++ 23・`gfx1201` GPU を準備し、`shelf-compute` / `shelf-server` / `shelf-bench` をビルドする。3 階層のプレフィックスキャッシュを使う場合は、外部の `kv-tier` を `cargo build --release` でビルドし、CMake に `-DSHELF_ENABLE_KV_TIER=ON` と `-DSHELF_KV_TIER_DIR=<path>` を指定する。
+   - Linux・ROCm clang/hipcc・host libc++ 23・RDNA4 GPU を準備し、`shelf-compute` / `shelf-server` / `shelf-bench` をビルドする。3 階層のプレフィックスキャッシュを使う場合は、外部の `kv-tier` を `cargo build --release` でビルドし、CMake に `-DSHELF_ENABLE_KV_TIER=ON` と `-DSHELF_KV_TIER_DIR=<path>` を指定する。
    - ROCm 10 以降（ROCm 10.2 等）の hipBLASLt / `libstdc++` ABI の注意点も [build.md](build.md#rocm-バージョンごとの注意とトラブルシュート) に記載している。
 2. **モデルの入手または量子化変換** — [quantize.md](quantize.md)
    - BF16・HF FP8・Quark MXFP4 に加え、Shelf の **EXL3-INT8（mul24、`0x00DCD12D`）** および事前量子化 **`Int8W32`（`embed_tokens` / DFlash2 `candidate_selector` codebook / Qwen4-35B-A3B HyperConnection / Inkling-2 `attn.gate_attn`・`controllers`）** checkpoint をそのまま読み込める。
@@ -47,7 +47,7 @@ Shelf は AMD RDNA4 GPU（`gfx1201`）向けの推論ランタイムである。
 
 ### 対応ハードウェア
 
-Shelf がビルド・実行対象とするのは **`gfx1201`（RDNA4）のみ**である（`cmake/options.cmake` で `CMAKE_HIP_ARCHITECTURES=gfx1201` 以外は configure エラーになる）。
+既定は `gfx1201`。RX 9060 XT（`gfx1200`）は実験対応で実機未検証のため、[ビルド](build.md)時に `-DCMAKE_HIP_ARCHITECTURES=gfx1200` を指定する。16 WGP では Qwen4 系の 128 CTA 協調メガカーネルと GPU-MCU を使わず、通常の HIP Graph と RDNA4 WMMA の経路に自動で切り替える。
 
 | 構成の目安 | 想定 GPU | 推奨される使い方 |
 | --- | --- | --- |
@@ -55,8 +55,9 @@ Shelf がビルド・実行対象とするのは **`gfx1201`（RDNA4）のみ**�
 | **32 GiB VRAM** | Radeon AI PRO R9700 | `Qwen4-35B-A3B` **EXL3-INT8 4bpw**（内蔵 MTP 付きの最小起動で `rotg4:k4v4` + MTP、最大 128Ki を自動選択。1Mi も明示指定可）、または `Qwen3.8-27B` **EXL3-INT8 4bpw** + DFlash2 + `rotg4:k5v4` / `rotg4:k4v4` |
 | **マルチ GPU（2 枚または 4 枚）** | R9700 × 2 / 4 | `--device 0,1` / `--device 0,1,2,3` で並列構成を自動選択（`Qwen4-35B-A3B` 2× `TP=2`、`Qwen3.8-Flash-Next` 2× `3.05bpw` `EP=2+BB-TP=2`・4× `TP=4` 永続 MK、`Hy4-flash` 4× `TP=4, EP=1` は `--placement` 必須）。高並列や DP 構成は `--expert-parallel` / `--data-parallel` を明示。詳細は [multi-gpu.md](multi-gpu.md) / [hy4_flash.md](hy4_flash.md) |
 
-> [!NOTE]
-> **デスクトップ共有環境（NixOS デスクトップ等）での注意**: 表示（Wayland / X11 コンポジタ等）に同じ GPU を使っている場合、起動時の空き VRAM や実効上限が物理容量より 0.5〜1 GiB 以上少なくなる。`--arena-gib auto` は空き VRAM のほぼ全量を KV に割り当てるため、表示共有環境や 16 GiB カードでは `--arena-gib 14` のように固定値を指定する方が安定する。
+### 画面出力と兼用する場合
+
+R9700 / RX 9070 XT / RX 9060 XT をデスクトップ表示にも使う場合は、描画用の VRAM を残すため `--arena-gib` を固定する。16 GiB 搭載カードでは `--arena-gib 14` を目安に、ほかのアプリの使用量に合わせて減らす。GPU-MCU の常駐処理で描画がカクつく場合は `SHELF_MCU_MTP=0` に戻し、バッチデコードも有効にしている場合は `SHELF_MCU_BATCH_DECODE=0` にする。
 
 ### `--arena-gib` と KV キャッシュの消費量
 

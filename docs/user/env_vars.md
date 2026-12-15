@@ -4,6 +4,8 @@ Shelf のビルド・実行・ベンチマーク・量子化ツール・テス�
 
 CLI オプションと環境変数の両方が用意されている項目（`--moe-*` / `--ple-*` / `--pcie-*` / `--lm-head-int8` / `--dflash2-prefill-rows` / `--tp-transport` 等）は、CLI 引数が指定された場合に CLI 側が優先される。
 
+R9700 / RX 9070 XT / RX 9060 XT を[画面出力と兼用する場合](README.md#画面出力と兼用する場合)は、表示用の VRAM を残すため `--arena-gib` を固定する。GPU-MCU で描画がカクつく場合は `SHELF_MCU_MTP=0` に戻す。RX 9060 XT（実験対応、実機未検証）の 16 WGP では、環境変数で有効にしても常駐型 GPU-MCU は起動しない。
+
 ## 1. ビルド・ROCm 関連
 
 | 変数名 | 既定値 | 対象範囲 | 用途 |
@@ -253,7 +255,7 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_LINEAR_INPUT_DUMP`（`_MAX_ROWS`, `_MAX_TENSORS`） | 未設定 | runtime | linear 入力テンソルをダンプする |
 | `SHELF_DISABLE_QSA_DECODE_PREP` | 未設定 | runtime | `1` で QSA decode の Q 正規化・RoPE と K 状態更新を個別起動に切り替える（比較用） |
 | `SHELF_DISABLE_QSA_DENSE_NO_MASK` | 未設定 | runtime | 設定すると QSA の全 block が選択予算内でも dense attention の block mask を外さない（A/B 用） |
-| `SHELF_DISABLE_QSA_UNION_PREFILL` | 未設定 | runtime | `0` 以外の値を設定すると `gfx1201` QSA Prefill の 8 行 Union WMMA 経路を無効化し、行単位 WMMA 経路へ切り替える（A/B 比較用） |
+| `SHELF_DISABLE_QSA_UNION_PREFILL` | 未設定 | runtime | `0` 以外の値を設定すると RDNA4 QSA Prefill の 8 行 Union WMMA 経路を無効化し、行単位 WMMA 経路へ切り替える（A/B 比較用） |
 | `SHELF_DISABLE_BF16_PAIR` | 未設定 | runtime | 設定すると同一入力の BF16 GEMM 2 本を 1 launch にまとめる pair 融合を無効化する（A/B 用） |
 | `SHELF_DISABLE_HC_PREFILL_INJECT` | 未設定 | runtime | Qwen4 の単一 GPU Prefill で `hc_inject` を独立した BF16 行列積に戻す。加算順による出力差を調べる場合に設定する。射影をまたぐ後続演算の融合も止まる |
 | `SHELF_DISABLE_HYPER_APPLY_RMSNORM` | 未設定 | runtime | Qwen4Exp で `HYPER_APPLY` に続く `RMS_NORM` の融合を無効にする。直前の `MOE_COMBINE` と `HYPER_APPLY` は引き続き融合できる。`SHELF_OP_DUMP`、`SHELF_OP_SYNC`、`SHELF_LINEAR_INPUT_DUMP` のいずれかを設定した場合も両演算を個別に実行する |

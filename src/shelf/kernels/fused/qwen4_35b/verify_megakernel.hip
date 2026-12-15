@@ -1,3 +1,4 @@
+#include <shelf/core/gpu/gfx_arch.h>
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 #include "detail/common_device.h"
 
@@ -3541,7 +3542,7 @@ bool qwen4_35b_verify_megakernel_supported() {
     int blocks_bf16_ep2 = 0, blocks_rotg4_ep2 = 0;
     const bool ok =
         hipGetDeviceProperties(&prop, dev) == hipSuccess &&
-        prop.cooperativeLaunch &&
+        ::shelf::gpu::supports_128_cta_megakernel(prop) &&
         hipOccupancyMaxActiveBlocksPerMultiprocessor(
             &blocks_bf16, qwen4_35b_verify_megakernel_kernel<KVCacheDType::BF16, 1u, false, true>, kThreads, 0) == hipSuccess &&
         hipOccupancyMaxActiveBlocksPerMultiprocessor(
@@ -3578,6 +3579,7 @@ hipError_t launch_qwen4_35b_verify_megakernel(const Qwen4_35bMegakernelArgs& arg
         args.scratch == nullptr || args.rows < 2u || args.rows > kQwen4_35bVerifyMaxM) {
         return hipErrorInvalidValue;
     }
+    if (!qwen4_35b_verify_megakernel_supported()) return hipErrorNotSupported;
     void* kernel_args[] = {const_cast<Qwen4_35bMegakernelArgs*>(&args)};
     if (args.tp_size == 2u) {
         if (args.local_experts < kQwen4_35bExperts) {

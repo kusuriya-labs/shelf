@@ -2876,8 +2876,8 @@ Result<OptimizedLaunchResult> try_launch_gdn_moe_chain_mcu(
     }
 
     int device = 0;
-    if (hipGetDevice(&device) != hipSuccess || device < 0 ||
-        ctx.moe_aux == nullptr) {
+    if (hipGetDevice(&device) != hipSuccess || ctx.moe_aux == nullptr ||
+        !mcu::gpu_mcu_device_supported(device)) {
         return kNone;
     }
 
@@ -3259,8 +3259,8 @@ Result<OptimizedLaunchResult> try_launch_moe_subblock_mcu(
     }
 
     int device = 0;
-    if (hipGetDevice(&device) != hipSuccess || device < 0 ||
-        ctx.moe_aux == nullptr) {
+    if (hipGetDevice(&device) != hipSuccess || ctx.moe_aux == nullptr ||
+        !mcu::gpu_mcu_device_supported(device)) {
         return kNone;
     }
 
@@ -3651,8 +3651,8 @@ Result<OptimizedLaunchResult> try_launch_moe_mcu_dynamic(
     }
 
     int device = 0;
-    if (hipGetDevice(&device) != hipSuccess || device < 0 ||
-        ctx.moe_aux == nullptr) {
+    if (hipGetDevice(&device) != hipSuccess || ctx.moe_aux == nullptr ||
+        !mcu::gpu_mcu_device_supported(device)) {
         return kNone;
     }
 

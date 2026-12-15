@@ -292,7 +292,7 @@ __global__ __launch_bounds__(kQsaThreads) void qsa_select_batch_kernel(
     }
 }
 
-#if defined(__gfx1201__)
+#if defined(__gfx1200__) || defined(__gfx1201__)
 
 using qsa_wbf8_t = short __attribute__((ext_vector_type(8)));
 using qsa_wh8_t = _Float16 __attribute__((ext_vector_type(8)));
@@ -357,7 +357,7 @@ __device__ __forceinline__ void qsa_score_cta_body(
     const uint32_t mt = t >> 5u;
     if (mt * 4u >= valid_rows) return;
     constexpr bool kHasScale = (kDType == kQsaIndexInt8Scaled);
-#if defined(__gfx1201__)
+#if defined(__gfx1200__) || defined(__gfx1201__)
     const uint32_t hi = lane >> 4u;
     const uint32_t lo = lane & 15u;
 

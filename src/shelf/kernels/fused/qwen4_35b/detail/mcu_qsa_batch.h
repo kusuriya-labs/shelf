@@ -15,7 +15,7 @@ __device__ __forceinline__ uint8_t mcu_qsa_cvt_fp8_e4m3(float v) {
 }
 
 __device__ __forceinline__ void mcu_qsa_unpack_fp8_4(uint32_t w, float& f0, float& f1, float& f2, float& f3) {
-#if defined(__gfx1201__)
+#if defined(__gfx1200__) || defined(__gfx1201__)
     const auto p0 = __builtin_amdgcn_cvt_pk_f32_fp8(w, false);
     const auto p1 = __builtin_amdgcn_cvt_pk_f32_fp8(w, true);
     f0 = p0[0]; f1 = p0[1]; f2 = p1[0]; f3 = p1[1];

@@ -799,6 +799,8 @@ bool mcu_batch_decode_eligible(const HostExecutionContext& ctx) noexcept {
         ctx.num_verify_requests != 0u) {
         return false;
     }
+    int device = 0;
+    if (hipGetDevice(&device) != hipSuccess || !mcu::gpu_mcu_device_supported(device)) return false;
     const auto kv = static_cast<krn::KVCacheDType>(ctx.model_state.kv_dtype);
     return kv == krn::KVCacheDType::ROTG4 ||
            kv == krn::KVCacheDType::BF16 ||
@@ -806,7 +808,9 @@ bool mcu_batch_decode_eligible(const HostExecutionContext& ctx) noexcept {
 }
 
 Status warmup_qwen4_35b_mcu_batch_decode(int device, void*& runtime) {
-    if (!mcu::mcu_batch_decode_enabled()) return Status::make_ok();
+    if (!mcu::mcu_batch_decode_enabled() || !mcu::gpu_mcu_device_supported(device)) {
+        return Status::make_ok();
+    }
     if (runtime != nullptr) {
         auto* existing = static_cast<McuBatchDecodeRuntime*>(runtime);
         if (existing->initialized && existing->device == device) return Status::make_ok();
@@ -900,6 +904,7 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
     if (runtime == nullptr) {
         Status wst = warmup_qwen4_35b_mcu_batch_decode(device, runtime);
         if (!wst.ok()) return wst;
+        if (runtime == nullptr) return false;
     }
     auto* rt = static_cast<McuBatchDecodeRuntime*>(runtime);
     if (rt == nullptr || !rt->initialized || rt->device != device) {

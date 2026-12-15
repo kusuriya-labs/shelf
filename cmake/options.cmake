@@ -132,14 +132,13 @@ add_link_options(
     "${SHELF_LIBCXX_LLVM_ROOT}/lib/libc++.so"
 )
 
-# ---------------------------------------------------------------------------
-# GPU architecture: gfx1201 only (AMD Radeon AI PRO R9700).
-# CMAKE_HIP_ARCHITECTURES may be auto-detected (the local GPU codename) or set
-# explicitly. Any other architecture is rejected at configure time.
-# ---------------------------------------------------------------------------
-
-if(NOT CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1201")
-    message(FATAL_ERROR "Shelf の対象は gfx1201 です: ${CMAKE_HIP_ARCHITECTURES}")
+foreach(_shelf_arch IN LISTS CMAKE_HIP_ARCHITECTURES)
+    if(NOT _shelf_arch MATCHES "^gfx120[01]$")
+        message(FATAL_ERROR "Shelf の対象は RDNA4 (gfx1201 / gfx1200) です: ${CMAKE_HIP_ARCHITECTURES}")
+    endif()
+endforeach()
+if(NOT CMAKE_HIP_ARCHITECTURES)
+    message(FATAL_ERROR "Shelf の対象 GPU を指定してください")
 endif()
 
 message(STATUS "Shelf GPU architecture: ${CMAKE_HIP_ARCHITECTURES}")
@@ -190,7 +189,7 @@ add_compile_definitions(
 
 find_package(hip REQUIRED CONFIG)
 
-# Applies the single selected GPU architecture to a HIP target. CMake
+# Applies the selected GPU architectures to a HIP target. CMake
 # already adds CMAKE_HIP_ARCHITECTURES to every HIP translation unit;
 # this appends the explicit --offload-arch flag for determinism.
 #

@@ -1,6 +1,6 @@
 # Hy4-flash の実装
 
-Hy4 は専用の checkpoint loader と decoder を使用する。MLA・sliding attention・EXL3 線形・WMMA の Hy4 固有実装は `models/hy4_flash` に置く。radix 選択は model 非依存の `kernels/fused/detail` を共有する。checkpoint の model_type、層数、形状、量子化形式を検証してから実行する。TP=1 では attention、KV、DFly と shared expert を rank 0 に置き、routed expert を配置表に従って各 rank に置く。FP8 Engram はホストに保持し、必要行だけを取得する。GPU の一覧は ROCr の可視 device 順を使用し、gfx1201 以外を拒否する。
+Hy4 は専用の checkpoint loader と decoder を使用する。MLA・sliding attention・EXL3 線形・WMMA の Hy4 固有実装は `models/hy4_flash` に置く。radix 選択は model 非依存の `kernels/fused/detail` を共有する。checkpoint の model_type、層数、形状、量子化形式を検証してから実行する。TP=1 では attention、KV、DFly と shared expert を rank 0 に置き、routed expert を配置表に従って各 rank に置く。FP8 Engram はホストに保持し、必要行だけを取得する。GPU の一覧は ROCr の可視 device 順を使用し、`gfx1201` と実験対応の `gfx1200` を受け付ける。
 
 expert の転送は peer access を有効にし、送信側 rank の kernel から受信側 rank の領域へ書く push を既定とする。宛先バッファの再利用と転送完了は event で順序付ける。peer access を利用できない場合は pinned host buffer を使用する。`SHELF_HY4_EP_TRANSPORT=host` で host 経由、`peer` で受信側 rank の kernel による peer 読み出しを選べる。各 rank は expert ID 順に BF16 で部分和を計算し、rank 0 が rank 順に BF16 で合算する。配置表や EP 数を変えると加算の括り方が変わり、greedy ID が変わることがある。予約時に各 rank の実空き容量と配置表を照合する。収まらない場合は `Status::unsupported` を返す。配置作成手順は[操作方法](../user/hy4_flash.md)を参照する。
 

@@ -1,3 +1,4 @@
+#include <shelf/core/gpu/gfx_arch.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/retained_packet.h>
 
@@ -91,7 +92,8 @@ hsa_status_t agent_match_cb(hsa_agent_t agent, void* data) {
     if (hsa_agent_get_info(agent, HSA_AGENT_INFO_NAME, name) != HSA_STATUS_SUCCESS) {
         return HSA_STATUS_SUCCESS;
     }
-    if (std::strstr(name, "gfx1201") == nullptr) {
+    const char* gfx = std::strstr(name, "gfx");
+    if (gfx == nullptr || !::shelf::gpu::is_rdna4_arch_name(gfx)) {
         return HSA_STATUS_SUCCESS;
     }
     uint32_t bdfid = 0;
@@ -247,7 +249,7 @@ Result<uint32_t> gpu_mcu_hsa_compute_unit_count(int device) {
         return Status::invalid_state("hsa_iterate_agents failed", __FILE__, __LINE__);
     }
     if (!match.found) {
-        return Status::invalid_state("no gfx1201 HSA agent matching the HIP device",
+        return Status::invalid_state("no RDNA4 HSA agent matching the HIP device",
                                      __FILE__, __LINE__);
     }
     uint32_t cu_count = 0;
@@ -566,7 +568,7 @@ Result<GpuMcuAqlQueue> GpuMcuAqlQueue::create_impl(
         return fail("hsa_iterate_agents failed");
     }
     if (!match.found) {
-        return fail("no gfx1201 HSA agent matching the HIP device PCI BDF");
+        return fail("no RDNA4 HSA agent matching the HIP device PCI BDF");
     }
     impl->agent = match.agent;
     extract_arch_name(match.name, impl->arch_name, sizeof(impl->arch_name));
@@ -578,7 +580,7 @@ Result<GpuMcuAqlQueue> GpuMcuAqlQueue::create_impl(
         return fail("hsa_agent_iterate_regions failed");
     }
     if (!kernarg_region.handle) {
-        return fail("no kernarg region on gfx1201 agent");
+        return fail("no kernarg region on RDNA4 agent");
     }
     impl->kernarg_region = kernarg_region;
 

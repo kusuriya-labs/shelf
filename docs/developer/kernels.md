@@ -89,7 +89,7 @@ E8M0 scale は row-major）を読む。activation 平面は行基準 fold 形で
 ## Optimized
 
 optimized variantは `src/shelf/kernels/optimized/` に実装する。
-対象platformはgfx1201のみであり、arch suffixは付けない。ソースは
+対象は RDNA4（`gfx1201` と実験対応の `gfx1200`）で、ファイル名にアーキテクチャの接尾辞は付けない。ソースは
 `cmake/targets.cmake` に明示列挙する。
 
 - correctness referenceはarch-independentで1つ。

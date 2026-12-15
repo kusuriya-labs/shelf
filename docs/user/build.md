@@ -6,7 +6,7 @@
 - ROCm toolchain（clang++ / hipcc）。GCC・libstdc++は使用不可
 - host libc++ 23: `/usr/lib/llvm-23/include/c++/v1`（`libc++-23-dev` / `libc++abi-23-dev`）。
   別箇所なら `-DSHELF_LIBCXX_LLVM_ROOT=<root>` で指定
-- GPU: AMD Radeon AI PRO R9700（gfx1201）
+- GPU: AMD RDNA4（主要対象: Radeon AI PRO R9700 / `gfx1201`、実験的・実機未検証対応: Radeon RX 9060 XT / `gfx1200`）
 - CMake >= 3.24
 - Ninja
 - OpenSSL（libcrypto）
@@ -42,8 +42,10 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build --parallel
 ```
 
-Shelfが対象とするのは `gfx1201`（AMD Radeon AI PRO R9700）のみである。
-`CMAKE_HIP_ARCHITECTURES` に他のarchを指定した場合、configureで `FATAL_ERROR` になる。
+Shelf が対象とするのは RDNA4（`gfx1201` および実験的・実機未検証対応の `gfx1200`）である。
+既定の `CMAKE_HIP_ARCHITECTURES` は `gfx1201` であり、`gfx1200` 単体または `"gfx1201;gfx1200"` のリスト指定も許可する。非 RDNA4 アーキテクチャを指定した場合、configure で `FATAL_ERROR` になる。
+
+RX 9060 XT（`gfx1200`、16 WGP）向けには `-DCMAKE_HIP_ARCHITECTURES=gfx1200` を指定する。Qwen4 系の 128 CTA 協調メガカーネルと GPU-MCU は起動せず、通常の HIP Graph と RDNA4 WMMA の経路に自動で切り替える。両方を対象にする場合は `-DCMAKE_HIP_ARCHITECTURES="gfx1201;gfx1200"` を指定する。埋め込み GPU-MCU 用 HSACO はこの構成では 32 WGP の `gfx1201` 向けに生成する。[画面出力と兼用する場合の注意](README.md#画面出力と兼用する場合)も参照。
 
 ## options
 
@@ -57,7 +59,7 @@ Shelfが対象とするのは `gfx1201`（AMD Radeon AI PRO R9700）のみであ
 | `SHELF_KV_TIER_DIR` | 空文字 | `SHELF_ENABLE_KV_TIER=ON` 時に必須。`kv-tier` リポジトリのルートパス（事前に同ディレクトリで `cargo build --release` を実行して `target/release/libkv_tier.a` を生成しておく） |
 | `SHELF_LIBCXX_LLVM_ROOT` | `/usr/lib/llvm-23` | host libc++ 23 root |
 | `SHELF_LOAD_LIBSTDCXX_FIRST` | ROCm 10 以上で ON、それ未満・不明時は OFF | ROCm C++ ライブラリ互換のため `libstdc++.so.6` を `libc++abi.so` より先にリンクする |
-| `CMAKE_HIP_ARCHITECTURES` | 必須 | 対象GPUアーキテクチャ（`gfx1201` のみ） |
+| `CMAKE_HIP_ARCHITECTURES` | `gfx1201` | 対象 GPU アーキテクチャ（`gfx1201`、`gfx1200`（実験的・実機未検証）、または `"gfx1201;gfx1200"`） |
 
 `SHELF_ENABLE_KV_TIER=OFF`（既定）では外部 Rust 依存を一切リンクしない。`ON` にすると `target/release/libkv_tier.a` と `include/kv_tier.h` が `shelf_runtime` へリンクされ、`SHELF_HAS_KV_TIER=1` が定義されて `shelf-compute` の `--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib` が有効になる（設計と検証は [../developer/prefix_cache.md](../developer/prefix_cache.md#kv-tier-連携オプショナル-l2-ram--l3-nvme-オフロード) を参照）。
 

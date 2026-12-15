@@ -73,10 +73,10 @@ shelf_set_hip_archs(shelf_exl3_prefill)
 
 add_library(shelf_hy4_wmma OBJECT src/shelf/models/hy4_flash/prefill_wmma.hip src/shelf/models/hy4_flash/wmma.hip src/shelf/models/hy4_flash/mla_prefill.hip)
 target_link_libraries(shelf_hy4_wmma PRIVATE shelf_core hip::host)
-set_target_properties(shelf_hy4_wmma PROPERTIES HIP_ARCHITECTURES gfx1201 POSITION_INDEPENDENT_CODE ON)
+set_target_properties(shelf_hy4_wmma PROPERTIES HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}" POSITION_INDEPENDENT_CODE ON)
 add_library(shelf_hy4_flash SHARED src/shelf/models/hy4_flash/linear.hip $<TARGET_OBJECTS:shelf_hy4_wmma>)
 target_link_libraries(shelf_hy4_flash PRIVATE shelf_core hip::host shelf_exl3_prefill)
-set_target_properties(shelf_hy4_flash PROPERTIES HIP_ARCHITECTURES gfx1201)
+set_target_properties(shelf_hy4_flash PROPERTIES HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}")
 shelf_set_rocm_rpath(shelf_hy4_flash)
 set_property(TARGET shelf_hy4_flash APPEND PROPERTY BUILD_RPATH "${SHELF_LIBCXX_LLVM_ROOT}/lib")
 
@@ -120,7 +120,7 @@ add_library(shelf_hy4_model STATIC
 )
 target_include_directories(shelf_hy4_model SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 target_link_libraries(shelf_hy4_model PUBLIC shelf_io shelf_gpu shelf_hy4_flash shelf_head_screen shelf_cpu_moe_runtime shelf_quant_reference shelf_spec_budget)
-set_target_properties(shelf_hy4_model PROPERTIES HIP_ARCHITECTURES gfx1201)
+set_target_properties(shelf_hy4_model PROPERTIES HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}")
 
 if(SHELF_HIP_GRAPH)
     set_property(SOURCE src/shelf/models/hy4_flash/generate.hip APPEND PROPERTY COMPILE_DEFINITIONS SHELF_HIP_GRAPH)

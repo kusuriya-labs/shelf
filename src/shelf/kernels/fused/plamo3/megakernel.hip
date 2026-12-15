@@ -1,3 +1,4 @@
+#include <shelf/core/gpu/gfx_arch.h>
 #include <shelf/kernels/fused/plamo3/megakernel.h>
 #include <shelf/kernels/fused/exl3/group_body.h>
 
@@ -430,9 +431,9 @@ bool plamo3_megakernel_supported() {
     hipDeviceProp_t prop{};
     int blocks = 0;
     const bool ok = hipGetDeviceProperties(&prop, dev) == hipSuccess &&
-        std::strcmp(prop.gcnArchName, "gfx1201") == 0 && prop.cooperativeLaunch &&
+        ::shelf::gpu::is_rdna4_arch_name(prop.gcnArchName) &&
         hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, plamo3_persistent_decode, kThreads, 0) == hipSuccess &&
-        blocks > 0 && blocks * prop.multiProcessorCount >= static_cast<int>(kGrid);
+        ::shelf::gpu::cooperative_grid_fits(prop, blocks, kGrid);
     cached[dev].store(ok ? 1 : -1, std::memory_order_release);
     return ok;
 }
@@ -440,6 +441,7 @@ bool plamo3_megakernel_supported() {
 hipError_t launch_plamo3_megakernel(const Plamo3MegakernelArgs& a, hipStream_t stream) {
     if (a.layer_count == 0 || a.layer_count > kPlamo3MaxLayers || !a.workspace)
         return hipErrorInvalidValue;
+    if (!plamo3_megakernel_supported()) return hipErrorNotSupported;
     const hipError_t reset = hipMemsetAsync(a.workspace, 0, 2u * sizeof(uint32_t), stream);
     if (reset != hipSuccess) return reset;
     void* args[] = {const_cast<Plamo3MegakernelArgs*>(&a)};

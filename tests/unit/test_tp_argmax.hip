@@ -1,4 +1,5 @@
 #include <shelf/core/gpu/cleanup.h>
+#include <shelf/core/gpu/gfx_arch.h>
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/runtime/tp/tp_argmax.h>
@@ -416,7 +417,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < ranks; ++i) {
             hipDeviceProp_t props{};
             if (hipGetDeviceProperties(&props, i) != hipSuccess) return 1;
-            if (std::strncmp(props.gcnArchName, "gfx1201", 7) != 0) return 77;
+            if (!shelf::gpu::is_rdna4_arch_name(props.gcnArchName)) return 77;
             devices.push_back(i);
         }
         auto links = shelf::runtime::probe_tp_peer_links(devices);

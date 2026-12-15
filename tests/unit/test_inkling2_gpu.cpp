@@ -1,4 +1,5 @@
 #include "inkling2_gpu/fixture.h"
+#include <shelf/core/gpu/gfx_arch.h>
 
 int main(int argc, char** argv) {
     using namespace inkling2_gpu_test;
@@ -17,7 +18,7 @@ int main(int argc, char** argv) {
         check(count == 1, "run with exactly one broker-assigned GPU");
         hipDeviceProp_t props{};
         hip(hipGetDeviceProperties(&props, 0));
-        check(std::string_view(props.gcnArchName).starts_with("gfx1201"), "requires gfx1201");
+        check(shelf::gpu::is_rdna4_arch_name(props.gcnArchName), "requires RDNA4 (gfx1201/gfx1200)");
         std::printf("device: %s (%s)\n", props.name, props.gcnArchName);
         const std::size_t mib = 1024 * 1024;
         auto arena = require(shelf::gpu::GpuArena::create(0, (real ? 19456 : exl ? 128 : 64) * mib));

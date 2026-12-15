@@ -1,5 +1,6 @@
 #include <shelf/models/inkling2/executor.h>
 #include <shelf/models/inkling2/exl3_decode.h>
+#include <shelf/core/gpu/gfx_arch.h>
 #include <shelf/core/gpu/staged_upload.h>
 #include <shelf/kernels/fused/exl3/rotate_out.h>
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
@@ -77,8 +78,8 @@ Result<ModelWeights> ModelWeights::load(const std::string& dir, gpu::GpuArena& a
     hipDeviceProp_t props{};
     auto device_status = hip_status(hipGetDeviceProperties(&props, arena.device()), "inkling2 GPU properties");
     if (!device_status.ok()) return device_status;
-    if (!std::string_view(props.gcnArchName).starts_with("gfx1201"))
-        return Status::unsupported("inkling2: requires gfx1201", __FILE__, __LINE__);
+    if (!gpu::is_rdna4_arch_name(props.gcnArchName))
+        return Status::unsupported("inkling2: requires RDNA4 (gfx1201 / gfx1200)", __FILE__, __LINE__);
     auto kernels = hip_status(gpu_ops::prepare(), "inkling2 prepare kernels");
     if (!kernels.ok()) return kernels;
     const std::string root = "model.llm.";

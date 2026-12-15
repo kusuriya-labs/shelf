@@ -2,6 +2,7 @@
 #include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -54,6 +55,18 @@ uint32_t align_up_u32(uint32_t v, uint32_t g) noexcept {
     return ((v + g - 1u) / g) * g;
 }
 
+}
+
+bool gpu_mcu_device_supported(int device) noexcept {
+    static std::atomic<int> cached[16]{};
+    if (device < 0 || device >= 16) return false;
+    const int prev = cached[device].load(std::memory_order_relaxed);
+    if (prev != 0) return prev > 0;
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, device) != hipSuccess) return false;
+    const bool ok = gpu_mcu_device_props_supported(prop);
+    cached[device].store(ok ? 1 : -1, std::memory_order_relaxed);
+    return ok;
 }
 
 bool gpu_mcu_shared_wgp_env_enabled() noexcept {
@@ -111,8 +124,7 @@ bool gpu_mcu_coop_image_fits(
     if (!image.data || !image.bytes || !symbols.size() || !req_blocks ||
         hipGetDevice(&current) != hipSuccess || current != device ||
         hipGetDeviceProperties(&prop, device) != hipSuccess ||
-        prop.multiProcessorCount != 32 || prop.warpSize != 32 ||
-        std::strncmp(prop.gcnArchName, "gfx1201", 7) != 0) return false;
+        !gpu_mcu_device_props_supported(prop)) return false;
     hipModule_t mod = nullptr;
     if (hipModuleLoadData(&mod, image.data) != hipSuccess) return false;
     const bool fits = std::all_of(symbols.begin(), symbols.end(), [&](const char* sym) {
@@ -297,6 +309,10 @@ Result<GpuMcuCuPartition> GpuMcuCuPartition::create(
     if (hipGetDeviceProperties(&prop, device) != hipSuccess) {
         return Status::hip_error("hipGetDeviceProperties", "query failed",
                                  __FILE__, __LINE__);
+    }
+    if (!gpu_mcu_device_props_supported(prop)) {
+        return Status::unsupported("GPU-MCU requires a 32-WGP RDNA4 GPU",
+                                   __FILE__, __LINE__);
     }
     const uint32_t units = static_cast<uint32_t>(prop.multiProcessorCount);
     if (units <= control_wgps) {

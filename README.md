@@ -2,7 +2,7 @@
 
 **日本語** | [English](README.en.md)
 
-AMD RDNA4（Radeon AI PRO R9700 / `gfx1201`）向けにゼロから設計した、最小依存・実用重視の軽量 LLM 推論エンジンです。
+AMD RDNA4（Radeon AI PRO R9700 / `gfx1201`、および実験的・実機未検証対応として Radeon RX 9060 XT / `gfx1200`）向けにゼロから設計した、最小依存・実用重視の軽量 LLM 推論エンジンです。
 
 - **RDNA4 向けの推論** — 独自の `EXL3-INT8`（`mul24`）形式でトレリスから INT8 格子へ直接復号します。専用の WMMA カーネルと永続メガカーネルで、単一要求の生成から 16 並列の処理、長文のプリフィルまで対応します。
 - **長文と KV キャッシュ** — PLE テーブルは `Ngram4` / `Ngram5` / `Ngram6` / `Ngram8` で圧縮できます。RotG4 KV（`rotg4:k4v4` / `rotg4:k5v4`）の古いページは、単一 GPU や TP / EP 構成でホスト RAM に退避できます（`--kv-vram-tokens`）。2Mi トークンの利用には、対応するモデルのコンテキスト上限または YaRN の設定と、十分なメモリが必要です。
@@ -68,6 +68,10 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_HIP_ARCHITECTURES=gfx1201
 cmake --build build --parallel
 ```
+
+> **RX 9060 XT（`gfx1200`）は実験対応で、実機では未検証です。** [ビルド時](docs/user/build.md)に `-DCMAKE_HIP_ARCHITECTURES=gfx1200` を指定してください。16 WGP では Qwen4 系の 128 CTA 協調メガカーネルと GPU-MCU を使わず、通常の HIP Graph と RDNA4 WMMA の経路に自動で切り替えます。
+>
+> **画面出力と兼用する場合**（R9700 / RX 9070 XT / RX 9060 XT）は、表示用の VRAM を残すため `--arena-gib` を固定してください。GPU-MCU で描画がカクつく場合は `SHELF_MCU_MTP=0` に戻してください。[設定例](docs/user/README.md#画面出力と兼用する場合)
 
 モデル取得（[Qwen4-35B-A3B-EXL3-INT8](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8): `--revision 4bpw` 本体 + PLE-Ngram [`ple-ngram4`（既定）/ `ple-ngram6` / `ple-ngram8`]）
 ```bash

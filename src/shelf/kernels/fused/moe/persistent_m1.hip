@@ -831,6 +831,7 @@ hipError_t launch_moe_b1_persistent_m1(const MoePersistentB1Args& args, hipStrea
         args.up_row_stride < kI || args.expert_out_stride < kH ||
         args.shared_gate_up_splits == 0u || args.shared_gate_up_splits > 2u)
         return hipErrorInvalidValue;
+    if (!moe_b1_persistent_m1_supported()) return hipErrorNotSupported;
     void* params[] = {const_cast<MoePersistentB1Args*>(&args)};
     return hipLaunchCooperativeKernel(reinterpret_cast<const void*>(moe_b1_persistent_kernel),
                                       dim3(kGrid), dim3(kThreads), params, 0, stream);
@@ -1509,6 +1510,7 @@ hipError_t launch_moe_b1_persistent_ep4_m1(const MoePersistentEp4B1Args& args, h
             return hipErrorInvalidValue;
         }
     }
+    if (!moe_b1_persistent_ep4_m1_supported()) return hipErrorNotSupported;
     void* params[] = {const_cast<MoePersistentEp4B1Args*>(&args)};
     return hipLaunchCooperativeKernel(reinterpret_cast<const void*>(moe_b1_persistent_ep4_kernel),
                                       dim3(kGrid), dim3(kThreads), params, 0, stream);

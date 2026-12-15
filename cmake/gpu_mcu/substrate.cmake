@@ -17,6 +17,11 @@ function(shelf_embed_gpu_mcu_worker_hsaco name source owner)
     if("${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h" IN_LIST ARGN)
         list(APPEND ARGN "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/qsa_indexer_batch.h")
     endif()
+    if("gfx1201" IN_LIST CMAKE_HIP_ARCHITECTURES)
+        set(_mcu_arch "gfx1201")
+    else()
+        list(GET CMAKE_HIP_ARCHITECTURES 0 _mcu_arch)
+    endif()
     add_custom_command(
         OUTPUT "${_hsaco}"
         COMMAND ${CMAKE_HIP_COMPILER_LAUNCHER} "${CMAKE_HIP_COMPILER}"
@@ -28,7 +33,7 @@ function(shelf_embed_gpu_mcu_worker_hsaco name source owner)
             -DSHELF_GPU_MCU_HSACO=1
             ${_extra_defs}
             -std=c++20
-            --offload-arch=${CMAKE_HIP_ARCHITECTURES}
+            --offload-arch=${_mcu_arch}
             --rocm-path=${SHELF_ROCM_ROOT}
             -I${CMAKE_SOURCE_DIR}/include
             -I${CMAKE_SOURCE_DIR}/src

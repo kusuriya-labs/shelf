@@ -1,3 +1,4 @@
+#include <shelf/core/gpu/gfx_arch.h>
 #include <shelf/kernels/fused/qwen4_flashnext/megakernel.h>
 #include "detail/qsa_device.h"
 
@@ -2639,7 +2640,7 @@ bool qwen4_flashnext_verify_megakernel_supported() {
     int blocks_bf16_tp4 = 0, blocks_rotg4_tp4 = 0;
     const bool ok =
         hipGetDeviceProperties(&prop, dev) == hipSuccess &&
-        prop.cooperativeLaunch &&
+        ::shelf::gpu::supports_128_cta_megakernel(prop) &&
         hipOccupancyMaxActiveBlocksPerMultiprocessor(
             &blocks_bf16_tp1,
             qwen4_flashnext_verify_megakernel_kernel<KVCacheDType::BF16, 1u>, kThreads, 0) == hipSuccess &&
@@ -2681,6 +2682,7 @@ hipError_t launch_qwen4_flashnext_verify_megakernel(const Qwen4FlashNextMegakern
         args.rows < 2u || args.rows > kQwen4FlashNextVerifyMaxM) {
         return hipErrorInvalidValue;
     }
+    if (!qwen4_flashnext_verify_megakernel_supported()) return hipErrorNotSupported;
     void* kernel_args[] = {const_cast<Qwen4FlashNextMegakernelArgs*>(&args)};
     if (args.tp_size == 4u) {
         if (args.kv_dtype == KVCacheDType::ROTG4) {

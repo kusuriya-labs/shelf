@@ -1,3 +1,4 @@
+#include <shelf/core/gpu/gfx_arch.h>
 #include <shelf/models/hy4_flash/residency.h>
 #include <shelf/models/hy4_flash/absorbed.h>
 #include <shelf/models/hy4_flash/linear.h>
@@ -248,8 +249,8 @@ Status Residency::reserve() {
         }
         hipDeviceProp_t props{};
         check(hipGetDeviceProperties(&props, device));
-        if (!std::string_view(props.gcnArchName).starts_with("gfx1201"))
-            throw std::runtime_error("gfx1201 の R9700 のみ指定してください");
+        if (!shelf::gpu::is_rdna4_arch_name(props.gcnArchName))
+            throw std::runtime_error("RDNA4 (gfx1201 / experimental gfx1200) GPU のみ指定してください");
         physical[r] = device;
     }
     std::array<size_t, 4> available{}, base_overhead{}, overhead{};
