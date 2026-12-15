@@ -6,6 +6,14 @@
 
 リポジトリ構造、ネームスペースマッピング、include規則、CMakeターゲットについては [docs/developer/architecture.md](docs/developer/architecture.md) を参照。
 
+| 作業内容 | 参照先 |
+| --- | --- |
+| 利用・CLI・クイックリファレンス | [docs/user/README.md](docs/user/README.md) |
+| リポジトリ構成・依存ルール・層境界 | [docs/developer/architecture.md](docs/developer/architecture.md) |
+| 変更種別別ゲート・CPU-First 検証順序 | [docs/developer/workflow.md](docs/developer/workflow.md#1-変更種別ごとの推奨ゲート表) / [CPU-First](docs/developer/workflow.md#2-cpu-first-検証順序gpu-投入前にバグを落とす) |
+| 性能／品質計測・カーネル最適化・既定値再評価 | [docs/developer/workflow.md](docs/developer/workflow.md#3-性能品質計測で見るべき数値セット) / [docs/developer/default_policies.md](docs/developer/default_policies.md) |
+| GPU-MCU・協調カーネル・既知の落とし穴 | [docs/developer/workflow.md](docs/developer/workflow.md#5-既知の落とし穴地雷チェックリスト) / [docs/developer/testing.md](docs/developer/testing.md) |
+
 ---
 
 # worktree

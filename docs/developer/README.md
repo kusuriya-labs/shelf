@@ -3,6 +3,10 @@
 現在実装されている architecture / runtime / server / kernel contract のみを置く。
 過去の PoC・Gate・採否判断は Git history、現在の性能値は `docs/perf/` を参照。
 
+## workflow
+
+- [workflow.md](workflow.md) — 変更種別ごとの推奨開発・検証ゲート、CPU-First 検証順序、性能・品質計測指標、独立クロス監査パターン、既知の落とし穴
+
 ## roadmap
 
 - [roadmap.md](roadmap.md) — 今後の作業予定

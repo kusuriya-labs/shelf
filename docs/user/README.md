@@ -2,6 +2,67 @@
 
 Shelf は AMD RDNA4 GPU（`gfx1201`、実験対応の `gfx1200`）向けの推論ランタイムである。初めて利用する場合は、以下の順に進める。
 
+## 最短クイックリファレンス
+
+### 4 コマンドの最短起動例
+
+```bash
+# 1. HTTP API サーバー起動（既定: SHELF_MCU=auto、対応モデルで rotg4:k4v4 / 内蔵 MTP を自動有効化）
+./build/shelf-server --model-dir /path/to/model
+
+# 2. 単発推論（既定: BF16 KV / MTP 無効。--kv-cache-dtype auto や --mtp は必要に応じて指定）
+./build/shelf-compute --model-dir /path/to/model \
+  --input-ids-file /path/to/prompt_ids.txt --max-new-tokens 128
+
+# 3. 単一ロード連続ベンチマーク（pp / tg / batch / quality / serve）
+./build/shelf-bench suite --model-dir /path/to/model \
+  --case 'serve:mode=ar,concurrencies=1+4,prompt_tokens=2048,gen=128' \
+  --json-out /tmp/suite_result.json
+
+# 4. BF16 モデルから EXL3-INT8（mul24）への変換と形式検証
+python3 tools/quantize/shelf_quantize.py convert \
+  --model /path/to/model-bf16 --output /path/to/model-exl3 \
+  --work /path/to/work --bpw 4.0 --threads 8
+```
+
+### まず押さえる主要オプションと環境変数
+
+| オプション / 環境変数 | 主な対象 | 用途・要点 |
+| --- | --- | --- |
+| `--model-dir PATH` | `server` / `compute` / `bench` | モデルディレクトリ（BF16 / FP8 / MXFP4 / EXL3-INT8 を自動検出） |
+| `--kv-cache-dtype TYPE` | `server` / `compute` / `bench` | KV 形式（`auto` / `bf16` / `fp8` / `rotg4:k4v4` / `rotg4:k5v4` 等） |
+| `--arena-gib N\|auto\|-N` | `server` / `compute` / `bench` | VRAM アリーナ容量（既定 `auto` = 空き VRAM − 0.8 GiB。画面出力兼用時は固定値推奨） |
+| `--max-seq-len N\|auto` | `server` / `compute` | 最大系列長（`server` 既定 `auto` = 最大 131,072、`compute` 既定 `512`） |
+| `--mtp` / `--no-mtp` | `server` / `compute` | 内蔵 MTP 投機デコードの明示有効化 / 無効化（`server` は対応モデルで自動有効） |
+| `--dflash2-model-dir PATH` | `server` / `compute` / `bench` | DFlash2 ドラフトモデルを指定して投機デコードを有効化（`--mtp` とは排他） |
+| `--device` / `--tensor-parallel` / `--expert-parallel` / `--data-parallel` | `server` / `compute` / `bench` | 複数 GPU 実行のデバイス一覧と TP / EP / DP（`--data-parallel` は `server` のみ）。複数 GPU で並列フラグ省略時は自動選択 |
+| `--kv-tier-dir PATH` | `server` / `compute` | L2 RAM / L3 NVMe 3 階層プレフィックスキャッシュ保存先（要 `-DSHELF_ENABLE_KV_TIER=ON`、単一 GPU・Hy4-flash 対象外） |
+| `SHELF_MCU=auto\|1\|0` | `server` / `compute` / runtime | GPU-MCU 統一ポリシー（既定 `auto` はヘッドレス `gfx1201` のみ有効、`0` で全面無効、`1` で表示兼用 GPU でも opt-in） |
+| `ROCR_VISIBLE_DEVICES` | 全バイナリ / 量子化 | 実行プロセスから可視にする ROCm GPU の制限（UUID またはインデックス指定） |
+
+### よくある落とし穴 5 選
+
+1. **画面出力兼用 GPU での VRAM 確保と GPU-MCU**: デスクトップ描画と兼用する場合は `--arena-gib` を固定する（16 GiB カードでは `14` 目安）。既定の `SHELF_MCU=auto` は画面出力を検出すると GPU-MCU を自動回避する。`SHELF_MCU=1` で強制有効化すると描画がカクつく場合があるため、不調時は `SHELF_MCU=0` または未設定（`auto`）に戻す。
+2. **`--kv-cache-dtype` の既定値差**: `shelf-server` は既定 `auto`（対応 Qwen で `rotg4:k4v4`、`--kv-tier-dir` 併用時は `rotg4:k4v4:s0`、Hy4-flash で `octave`）だが、`shelf-compute` は既定 `bf16` である。比較・再現時は明示指定する。
+3. **`gfx1200`（16 WGP）の実験的サポート制約**: ビルド時に `-DCMAKE_HIP_ARCHITECTURES=gfx1200` が必要。128 CTA 協調メガカーネルと GPU-MCU は `SHELF_MCU=1` を指定しても起動せず、通常の HIP Graph + WMMA 経路へ自動で切り替わる。
+4. **モデル系統別の対応範囲**: `Inkling-2-Mini` は単一 GPU の `shelf-compute` / `shelf-bench` のみ対応、`Hy4-flash` は `--kv-tier-dir` 対象外かつマルチ GPU で `--placement` が必要、`PLaMo 3 Translate` は単一 GPU・最大 2,048 トークンまで（TP / MTP / DFlash2 未対応）。
+5. **現行フラグの最終確認は `--help` を優先**: オプション追加・変更が最速で反映されるのは実バイナリのヘルプ出力である。迷ったら `./build/shelf-server --help`、`./build/shelf-compute --help`、`./build/shelf-bench <subcommand> --help`、`python3 tools/quantize/shelf_quantize.py --help` で確認する。
+
+### 目的別・詳細ドキュメントへの見出しジャンプ
+
+| やりたいこと | 参照先セクション |
+| --- | --- |
+| ビルド要件・CMake オプション・ROCm 10 系の注意点 | [build.md#手順](build.md#手順) / [build.md#rocm-バージョンごとの注意とトラブルシュート](build.md#rocm-バージョンごとの注意とトラブルシュート) |
+| サーバー起動の既定挙動・API・構造化出力・Data Parallel | [server.md#起動](server.md#起動) / [server.md#options](server.md#options) / [server.md#responses-api](server.md#responses-api) / [server.md#構造化出力](server.md#構造化出力) |
+| 単発推論・`--serve-stdio`・CPU 併用 MoE・EXL3 Prefill | [compute.md#options](compute.md#options) / [compute.md#serve-stdio](compute.md#serve-stdio) / [compute.md#qwen38-flash-next--hy4-flash-の-cpu-併用](compute.md#qwen38-flash-next--hy4-flash-の-cpu-併用) |
+| 性能計測（`suite` / `pp` / `tg` / `kv-tier`）・品質比較 | [bench.md#suite](bench.md#suite) / [bench.md#quality](bench.md#quality) / [bench.md#統一ベンチマークスイートtoolsbenchshelf_bench_suitepy](bench.md#統一ベンチマークスイートtoolsbenchshelf_bench_suitepy) |
+| `SHELF_*` 環境変数の全体一覧（GPU-MCU / EXL3 / Graph / KV） | [env_vars.md#2-実行メモリ通信compute--server--bench--runtime](env_vars.md#2-実行メモリ通信compute--server--bench--runtime) / [env_vars.md#4-hip-graphgdnrotg4-kvplamo-3-制御](env_vars.md#4-hip-graphgdnrotg4-kvplamo-3-制御) |
+| EXL3-INT8 / `Int8W32` / N-gram 量子化と BF16 基準 KLD 確認 | [quantize.md#変換と検査](quantize.md#変換と検査) / [quantize.md#品質確認](quantize.md#品質確認) |
+| マルチ GPU 並列（TP / EP / PP / DP）の自動選択と構成例 | [multi-gpu.md#複数-gpu-での自動選択](multi-gpu.md#複数-gpu-での自動選択) / [multi-gpu.md#モデルと量子化方式ごとの対応](multi-gpu.md#モデルと量子化方式ごとの対応) |
+| Hy4-flash 固有の配置・Engram・DFly2・CPU 併用 MoE | [hy4_flash.md#ep2--tp2-の例](hy4_flash.md#ep2--tp2-の例) / [hy4_flash.md#単一-r9700-での-cpu-併用-moe--moe-cpu](hy4_flash.md#単一-r9700-での-cpu-併用-moe--moe-cpu) |
+
+---
+
 ## 導入フロー
 
 1. **要件確認とビルド** — [build.md](build.md)
