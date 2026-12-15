@@ -14,25 +14,49 @@ Shelf is a lightweight LLM inference engine built from scratch for AMD RDNA4 GPU
 
 **Benchmark details and reproduction steps** — [English](https://jyohukuchan.github.io/r9700-local-llm-bench-en/) | [Japanese](https://jyohukuchan.github.io/r9700-local-llm-bench/)
 
-### 1× R9700 Engine Comparison (`Qwen4-35B-A3B`)
+### 1× R9700 Speed Guidelines & Engine Comparison (`Qwen4-35B-A3B`)
 
-The [2026-12-11 UTC engine comparison](https://jyohukuchan.github.io/r9700-local-llm-bench-en/data/engine_compare/r9700-qwen4-35b-a3b.json) used `pp2048 → tg1024` for code generation with up to 512 thinking tokens. The `shelf 71c3d088b` configuration used EXL3-INT8 4 bpw, mixed BF16 / INT8 HyperConnection weights, PLE-Ngram4, `rotg4:k4v4`, and MTP K=2. KLD is the mean divergence from the official BF16 model across 5,351 positions for YASAKANI and 20,841 for each other engine.
+The [2026-12-15 UTC official benchmark (`2026-12-15_6c6949d7`)](https://jyohukuchan.github.io/r9700-local-llm-bench-en/data/snapshots/2026-12-15_6c6949d7.json) was measured on 1× Radeon AI PRO R9700 (ROCm 10.2) using the `shelf-server` multi-prompt daily chat benchmark (code generation `pp2048 → tg1024`, up to 512 thinking tokens; thinking disabled for RAD). Note that these serving numbers differ in protocol from single-shot `shelf-bench` runs (such as `pp_2048`). The `shelf` (`6c6949d7`) configuration used `Qwen4-35B-A3B` EXL3-INT8 4 bpw, mixed BF16 / INT8 HyperConnection weights, PLE-Ngram4, `rotg4:k4v4`, built-in MTP K=2, and the default `SHELF_MCU=auto` (headless GPU-MCU enabled automatically without manual environment variables).
 
-Both tables report throughput in tok/s. The value of `c` is the number of concurrent requests. For c=4 and c=16, the per-user rate follows the total in parentheses. The tables retain measured rates below 10 tok/s per user. A dash (—) means no measurement was available.
+Quality against the official BF16 reference is mean **KLD `0.0269` / Top-1 match `95.9%`** (`95.91%`, evaluated across 20,841 positions; YASAKANI in the comparison table uses 5,351 positions).
 
-| Engine | Decode c=1 (tok/s) | Decode c=4 total (tok/s/user) | Decode c=16 total (tok/s/user) | Prefill 16Ki (tok/s) | KLD |
+**`shelf` (`6c6949d7`, default `SHELF_MCU=auto`) concurrency throughput guidelines (`shelf-server`, `pp2048 → tg1024`)**
+
+| Concurrency | Total Decode (tok/s) | Per-User Decode (tok/s/user) | Notes |
+|---|---:|---:|---|
+| `c=1` | **222.9** (~223) | 222.9 | **1.68×** vs. AR `132.8 tok/s` (MTP-2 + default `SHELF_MCU=auto`) |
+| `c=2` | **325.5** (~326) | 162.8 | |
+| `c=4` | **444.6** (~445) | 111.2 | |
+| `c=8` | **547.9** (~548) | 68.5 | |
+| `c=16` | **687.4** (~687) | 43.0 | Quality: KLD `0.0269` / Top-1 `95.9%` vs. BF16 reference |
+
+**`shelf` (`6c6949d7`, default `SHELF_MCU=auto`) long-context guidelines (`shelf-server`, single request, thinking off, MTP-2, `tg128`)**
+
+| Context Length | Decode (tok/s) | Prefill (tok/s) |
+|---|---:|---:|
+| `2Ki` (2,048) | **245.1** (~245) | **8,516** |
+| `16Ki` (16,384) | **215.1** (~215) | **8,360** |
+| `128Ki` (131,072) | **207.7** (~208) | **8,012** |
+
+**1× R9700 Engine Comparison (`2026-12-15_6c6949d7`, `pp2048 → tg1024`)**
+
+Throughput is reported in tok/s. The value of `c` is the number of concurrent requests. For c=4 and c=16, the per-user rate follows the total in parentheses. The table retains measured rates below 10 tok/s per user. A dash (—) means no measurement was available.
+
+| Engine | Decode c=1 (tok/s) | Decode c=4 total (tok/s/user) | Decode c=16 total (tok/s/user) | Prefill 16Ki (tok/s) | KLD (Top-1) |
 |---|---:|---:|---:|---:|---:|
-| **shelf** | **188.1** | **392.0** (98.0) | **574.7** (35.9) | **8,552** | 0.0269 |
-| Radiance | 247.8 | 519.3 (129.8) | 754.0 (47.1) | 9,353 | 0.0208 |
-| YASAKANI | 204.0 | — | — | 8,033 | 0.0459 |
-| hipfire | 164.3 | 146.5 (36.6) | — | 3,294 | 0.0371 |
-| llama.cpp | 100.4 | 162.2 (40.5) | 144.3 (9.0) | 2,846 | 0.0187 |
-| Strata (Balanced) | 99.3 | 38.2 (9.6) | — | 1,835 | 0.0231 |
-| Strata (GSQ-RCO) | 78.1 | 114.9 (28.7) | — | 2,168 | 0.0395 |
+| **shelf** (`6c6949d7`, default `SHELF_MCU=auto`) | **222.9** | **444.6** (111.2) | **687.4** (43.0) | **8,360** | 0.0269 (95.9%) |
+| Radiance | 247.4 | 507.4 (126.8) | 760.1 (47.5) | 9,286 | 0.0208 (96.5%) |
+| YASAKANI | 203.0 | — | — | 7,967 | 0.0459 (92.5%) |
+| hipfire | 164.8 | 150.9 (37.7) | — | 5,941 | 0.0371 (95.1%) |
+| RAD (thinking off) | 159.5 | 207.4 (51.9) | 270.9 (16.9) | 2,858 | 0.0270 (95.8%) |
+| TensorFold | 116.6 | 131.7 (32.9) | 173.3 (10.8) | 2,381 | 0.0185 (96.6%) |
+| Strata (Balanced) | 99.4 | 38.0 (9.5) | — | 1,848 | 0.0231 (96.0%) |
+| llama.cpp | 95.8 | 155.5 (38.9) | 148.5 (9.3) | 2,823 | 0.0187 (96.6%) |
+| Strata (GSQ-RCO) | 80.8 | 127.6 (31.9) | — | 2,184 | 0.0395 (94.9%) |
 
 ### `shelf` 1× / 2× / 4× R9700 Scaling Measurements
 
-The [2026-12-13 measurements](https://jyohukuchan.github.io/r9700-local-llm-bench-en/data/snapshots/2026-12-13_87def929.json) used `shelf 87def929`, 32 GiB R9700 cards, and EXL3-INT8 4 bpw. Qwen used `rotg4:k4v4`. Hy4-flash used FP8 Engram tables fully resident in host RAM and DSA/SWA BF16 KV.
+The [2026-12-13 measurements](https://jyohukuchan.github.io/r9700-local-llm-bench-en/data/snapshots/2026-12-13_87def929.json) used `shelf 87def929` (baseline prior to `SHELF_MCU=auto` defaultization), 32 GiB R9700 cards, and EXL3-INT8 4 bpw. For the latest 1× R9700 `Qwen4-35B-A3B` numbers (`6c6949d7`, default `SHELF_MCU=auto`), see the section above. Qwen used `rotg4:k4v4`. Hy4-flash used FP8 Engram tables fully resident in host RAM and DSA/SWA BF16 KV.
 
 Code generation used `pp2048 → tg1024` with a 512-token thinking budget for Qwen and no thinking cap for Hy4-flash. The c=1 results average 2 runs. The c=4 and c=16 results each come from 1 run with speculation enabled. Both the 16Ki and 128Ki measurements used a single request with thinking and speculation disabled (AR, `tg128`).
 
@@ -69,9 +93,9 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build --parallel
 ```
 
-> **RX 9060 XT (`gfx1200`) support is experimental and untested on hardware.** [Build](docs/user/build.md) with `-DCMAKE_HIP_ARCHITECTURES=gfx1200`. On 16 WGPs, Shelf skips the Qwen4 family's 128-CTA cooperative megakernels and GPU-MCU and falls back to the standard HIP Graph and RDNA4 WMMA path.
+> **RX 9060 XT (`gfx1200`) support is experimental and untested on hardware.** [Build](docs/user/build.md) with `-DCMAKE_HIP_ARCHITECTURES=gfx1200`. A 16-WGP guard automatically skips the Qwen4 family's 128-CTA cooperative megakernels and GPU-MCU and falls back to the standard HIP Graph and RDNA4 WMMA path.
 >
-> **Using the GPU for display as well** (R9700 / RX 9070 XT / RX 9060 XT)? Set a fixed `--arena-gib` value to leave VRAM for the desktop. If GPU-MCU causes stuttering, set `SHELF_MCU_MTP=0`.
+> **Using the GPU for display as well** (R9700 / RX 9070 XT / RX 9060 XT)? Set a fixed `--arena-gib` value to leave VRAM for the desktop. The default `SHELF_MCU=auto` detects display-attached GPUs via strict `/sys/class/drm` PCI BDF matching and automatically disables GPU-MCU for safety. If you opt in with `SHELF_MCU=1` on a display-attached GPU and notice desktop stuttering, switch back to `SHELF_MCU=0` (or the default unset `auto`).
 
 Download model ([Qwen4-35B-A3B-EXL3-INT8](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8): `--revision 4bpw` body + PLE-Ngram [`ple-ngram4` (default) / `ple-ngram6` / `ple-ngram8`]):
 ```bash
@@ -94,8 +118,24 @@ Launching `shelf-server` with just `--model-dir` automatically selects the recom
 
 - **KV cache (`--kv-cache-dtype auto`)** — For RotG4-compatible Qwen models (including Qwen4, Qwen3.8-Flash-Next, and Qwen3.8 with `head_dim=256`), the server selects `rotg4:k4v4` or `rotg4:k4v4:s0` when `--kv-tier-dir` is set. It selects `octave` for Hy4-flash and `bf16` for other models.
 - **Built-in MTP** — The server enables MTP automatically when the checkpoint includes the weights, the configuration supports it, and no other speculative option conflicts.
+- **Automatic GPU-MCU (`SHELF_MCU=auto`, default)** — For single-GPU `Qwen4-35B-A3B` on headless `gfx1201` GPUs (such as R9700, confirmed via strict `/sys/class/drm` PCI BDF matching excluding `*-Writeback-*` connectors), Shelf automatically enables GPU-MCU (equivalent to `SHELF_MCU_MTP=2`, `SHELF_MCU_BATCH_DECODE=1`, `SHELF_MCU_BATCH_MTP=1`, and `SHELF_MCU_SHARED_WGP=1`) with no manual environment variables required. On display-attached GPUs or when DRM state cannot be confirmed, GPU-MCU stays safely disabled and logs a one-time notice to stderr. On `gfx1200` (16 WGPs), the small-GPU guard automatically bypasses it (see [docs/user/env_vars.md](docs/user/env_vars.md)).
 - **Automatic context sizing (`--max-seq-len auto`)** — The server targets the lower of the model limit and `131072` (at most `2048` for PLaMo 3) and shortens the context to fit the available KV capacity. An explicit `--max-seq-len N` stays fixed. Startup fails if the KV cache does not fit.
 - **Automatic multi-GPU parallelism** — Passing multiple GPUs such as `--device 0,1` or `--device 0,1,2,3` without parallel flags automatically selects the parallel configuration (`EP=2 + BB-TP=2` for 2-GPU EXL3 `Qwen3.8-Flash-Next`, `TP=4, EP=1` for 4-GPU `Hy4-Flash`). See [docs/user/multi-gpu.md](docs/user/multi-gpu.md) for details.
+
+Explicit `SHELF_MCU` override examples (force-disabling on headless GPUs, or opting in on a display-attached GPU):
+```bash
+# Force-disable GPU-MCU on a headless GPU
+SHELF_MCU=0 ./build/shelf-server \
+    --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
+    --port 8123
+
+# Opt in to GPU-MCU on a display-attached GPU (32 GiB R9700 example)
+# Note: persistent GPU-MCU kernels may affect desktop display responsiveness
+SHELF_MCU=1 ./build/shelf-server \
+    --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
+    --arena-gib 28 \
+    --port 8123
+```
 
 To run Qwen4 with BF16 KV, MTP disabled, and a fixed 32Ki context, use the following command.
 ```bash

@@ -75,6 +75,7 @@ Ready.
 
 - **KV キャッシュ（`--kv-cache-dtype auto`）**: RotG4 対応モデル（`Qwen4`・`Qwen3.8-Flash-Next`・`Qwen3.8`・`Qwen3.6`・`Qwen3.5` の `head_dim=256`）は `rotg4:k4v4`（`--kv-tier-dir` 併用時は `rotg4:k4v4:s0`）、`Hy4-flash` は `octave`、非対応モデル（`PLaMo 3`・`Hy-MT3` 等）は `bf16` を自動選択する。
 - **MTP 投機デコード**: チェックポイントに内蔵 MTP 重みが含まれ、競合する投機指定（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独）や非対応構成（`--pipeline-parallel > 1` 等）がない場合に自動有効化する。
+- **GPU-MCU 自動有効化（`SHELF_MCU=auto`・既定）**: 単一 GPU の `Qwen4-35B-A3B` において、対象 GPU が `gfx1201` かつ Linux DRM（`/sys/class/drm` の PCI BDF 厳密照合、`*-Writeback-*` 除外）で画面出力なし（ヘッドレス）と確認できた場合、`SHELF_MCU_MTP=2`・`SHELF_MCU_BATCH_DECODE=1`・`SHELF_MCU_BATCH_MTP=1`・`SHELF_MCU_SHARED_WGP=1` 相当を手動指定なしで自動有効化する。画面出力ありまたは判定不能の GPU では安全側で無効化し、起動時に stderr へ 1 回案内を出力する。`gfx1200`（16 WGP）でも小規模 GPU ガードにより自動回避される。詳細は [env_vars.md](env_vars.md) を参照。
 - **コンテキスト長（`--max-seq-len auto`）**: モデルのネイティブ上限と `131072` の小さい方を目標とし（`PLaMo 3` は `2048`）、VRAM 逼迫時は利用可能 KV 容量に収まる範囲へ自動縮小する。
 - **複数 GPU の並列構成自動選択**: `--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` / `--data-parallel` / `--backbone-tp` をいずれも指定せずに複数 GPU（例: `--device 0,1` や `--device 0,1,2,3`）を渡した場合、モデル、量子化方式、GPU 枚数に応じた並列構成（`Qwen3.8-Flash-Next` EXL3 2 GPU では `EP=2 + BB-TP=2`、`Hy4-flash` 4 GPU では `TP=4, EP=1`、3 GPU では `EP=3, TP=1`）を自動選択し、起動バナー（`Parallel: ... (auto)`）および `/v1/meta`（`parallel_mode: "auto"`、`backbone_tp`）へ反映する。自動選択には同じ版の `shelf-compute --resolve-parallel` を使い、解決済みの構成で推論プロセスを起動する。並列フラグを明示すると問い合わせを省略する。詳細は [multi-gpu.md](multi-gpu.md) を参照。
 
@@ -86,6 +87,20 @@ Ready.
 ./build/shelf-server \
     --model-dir /path/to/Qwen4-35B-A3B-EXL3-INT8-4bpw \
     --no-mtp --kv-cache-dtype bf16 --max-seq-len 32768
+```
+
+ヘッドレス環境で GPU-MCU を強制無効化する場合や、画面出力あり GPU で試す場合の指定例:
+
+```bash
+# ヘッドレス環境で GPU-MCU を強制無効化
+SHELF_MCU=0 ./build/shelf-server \
+    --model-dir /path/to/Qwen4-35B-A3B-EXL3-INT8-4bpw
+
+# 画面出力あり GPU（32 GiB R9700 例）で GPU-MCU を試す場合
+# 注意: 永続カーネルによりデスクトップ描画応答に影響し得る
+SHELF_MCU=1 ./build/shelf-server \
+    --model-dir /path/to/Qwen4-35B-A3B-EXL3-INT8-4bpw \
+    --arena-gib 28
 ```
 
 ## options
