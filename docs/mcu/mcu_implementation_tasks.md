@@ -1,7 +1,7 @@
 # `shelf` GPU-MCU 側 実装タスクリスト（現行常駐＋共有 WGP ベース）
 
 対象アーキテクチャ: AMD RDNA4 (`gfx1201` / 32 WGP, 共有 WGP 0 常駐モデル)  
-前提方針: 現行の常駐 MCU＋共有 WGP（`SHELF_MCU_SHARED_WGP=1`）を維持し、`docs/idea/mcu_cheating.md` 未記載の発展施策を優先度順に段階実装する。
+前提方針: 現行の常駐 MCU＋共有 WGP（`SHELF_MCU_SHARED_WGP=1`）を維持し、`docs/mcu/mcu_cheating.md` 未記載の発展施策を優先度順に段階実装する。
 
 ## 優先度サマリ
 
