@@ -182,7 +182,6 @@ R9700 × 1 / 2（EP=2）での 1Mi コンテキスト起動例（L2 Host KV オ�
 - [multi-gpu.md](docs/user/multi-gpu.md) — PP / EP / TP / DP（`--data-parallel` / `ReplicaRouter`）によるマルチ GPU 実行とモデル別対応（Qwen3.8-Flash-Next 2-GPU `3.05bpw` `EP=2+BB-TP=2`・4-GPU `TP=4` 永続 Megakernel 含む）
 - [bench.md](docs/user/bench.md) — `shelf-bench`（`pp` / `tg` / `batch` / `suite` / `kv-tier` / `multi-turn` / `quality` / microbench）
 - [env_vars.md](docs/user/env_vars.md) — `SHELF_*` 環境変数リファレンス（正本）
-- [recipes/](docs/user/recipes/) — レシピ一覧
 
 ### 開発・性能・R&D
 

@@ -10,7 +10,7 @@ Shelf は AMD RDNA4 GPU（`gfx1201`、実験対応の `gfx1200`）向けの推�
 2. **モデルの入手または量子化変換** — [quantize.md](quantize.md)
    - BF16・HF FP8・Quark MXFP4 に加え、Shelf の **EXL3-INT8（mul24、`0x00DCD12D`）** および事前量子化 **`Int8W32`（`embed_tokens` / DFlash2 `candidate_selector` codebook / Qwen4-35B-A3B HyperConnection / Inkling-2 `attn.gate_attn`・`controllers`）** checkpoint をそのまま読み込める。
    - 公開済み EXL3-INT8 モデル（例: [Qwen4-35B-A3B-EXL3-INT8（本体 `4bpw` と PLE 表 `ple-ngram4` など）](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8)、[Qwen3.8-27B-EXL3-INT8 (`--revision 3.05bpw`)](https://huggingface.co/kusuriya-labs/Qwen3.8-27B-EXL3-INT8/tree/3.05bpw)）を使うか、`tools/quantize/shelf_quantize.py`（ROCm / CUDA C++ 対応）で BF16 checkpoint から変換する。N-gram table を持つモデルでは `--ngram ngram4` / `ngram5` / `ngram6` / `ngram8` も指定できる。
-3. **メモリ設定の確認** — 下節「対応ハードウェアとメモリ見積もり」および [recipes/qwen3.8-27b-128k-16gib.md](recipes/qwen3.8-27b-128k-16gib.md)
+3. **メモリ設定の確認** — 下節「[対応ハードウェアとメモリ見積もり](#対応ハードウェアとメモリ見積もり)」
    - GPU の VRAM 容量（16 GiB / 32 GiB / マルチ GPU）に応じて `--arena-gib`、`--kv-cache-dtype`、`--prefill-chunk`、`--max-seq-len`、必要に応じ L2 Host KV オフロード（`--kv-vram-tokens`）や 3 階層 `kv-tier`（`--kv-tier-dir`）を決める。
 4. **推論の起動** — [compute.md](compute.md) / [server.md](server.md) / [multi-gpu.md](multi-gpu.md) / [hy4_flash.md](hy4_flash.md)
    - 単発実行・標準入出力エンジンは `shelf-compute`、OpenAI 互換 API（Chat Completions・Responses API `/v1/responses`、OpenCode / Codex CLI 等からの接続）は `shelf-server` を使う。
@@ -52,7 +52,7 @@ Shelf は AMD RDNA4 GPU（`gfx1201`、実験対応の `gfx1200`）向けの推�
 
 | 構成の目安 | 想定 GPU | 推奨される使い方 |
 | --- | --- | --- |
-| **16 GiB VRAM**（表示共有時は実効約 15 GiB） | RX 9070 XT など | Qwen3.8-27B **EXL3-INT8 3.05bpw** + `--kv-cache-dtype rotg4:k5v4` + `--arena-gib 14` + `--prefill-chunk 512` で 128Ki コンテキストを目指す（`shelf-server` では `--no-mtp` を指定。この構成は未検証）。詳細は [recipes/qwen3.8-27b-128k-16gib.md](recipes/qwen3.8-27b-128k-16gib.md) |
+| **16 GiB VRAM**（表示共有時は実効約 15 GiB） | RX 9070 XT など | Qwen3.8-27B **EXL3-INT8 3.05bpw** + `--kv-cache-dtype rotg4:k5v4` + `--arena-gib 14` + `--prefill-chunk 512` で 128Ki コンテキストを目指す（`shelf-server` では `--no-mtp` を指定。この構成は未検証） |
 | **32 GiB VRAM** | Radeon AI PRO R9700 | `Qwen4-35B-A3B` **EXL3-INT8 4bpw**（内蔵 MTP 重みがあれば、最小構成で `rotg4:k4v4`、MTP、最大 128Ki を自動選択。画面出力がなければ GPU-MCU も自動で有効になる。1Mi も明示指定可）、または `Qwen3.8-27B` **EXL3-INT8 4bpw** + DFlash2 + `rotg4:k5v4` / `rotg4:k4v4` |
 | **マルチ GPU（2 枚または 4 枚）** | R9700 × 2 / 4 | `--device 0,1` / `--device 0,1,2,3` で並列構成を自動選択（`Qwen4-35B-A3B` 2× `TP=2`、`Qwen3.8-Flash-Next` 2× `3.05bpw` `EP=2+BB-TP=2`・4× `TP=4` 永続 MK、`Hy4-flash` 4× `TP=4, EP=1` は `--placement` 必須）。高並列や DP 構成は `--expert-parallel` / `--data-parallel` を明示。詳細は [multi-gpu.md](multi-gpu.md) / [hy4_flash.md](hy4_flash.md) |
 
@@ -90,4 +90,3 @@ R9700 / RX 9070 XT / RX 9060 XT をデスクトップ表示にも使う場合は
 - [bench.md](bench.md) — `shelf-bench`（`pp` / `tg` / `batch` / `suite` / `kv-tier` / `multi-turn` / `quality` / microbench）
 - [multi-gpu.md](multi-gpu.md) — PP / EP / TP / DP（`--data-parallel` / `ReplicaRouter`）によるマルチ GPU 実行とモデル別対応（Qwen3.8-Flash-Next 2-GPU `3.05bpw` `EP=2+BB-TP=2`・4-GPU `TP=4` 永続 Megakernel 含む）
 - [env_vars.md](env_vars.md) — `SHELF_*` 環境変数リファレンス（正本）
-- [recipes/qwen3.8-27b-128k-16gib.md](recipes/qwen3.8-27b-128k-16gib.md) — 16 GiB VRAM で Qwen3.8-27B 128Ki コンテキストを動かす構成例

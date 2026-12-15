@@ -94,7 +94,7 @@ Shelf 本体は Clang + libc++ でビルドするが、ROCm の C++ ライブラ
 ### 起動時のその他の注意点
 
 - **`libhipblaslt.so.1` が見つからない**: 実行ファイルは `libhipblaslt.so.1` に直接リンクされているため、欠落すると起動前に動的リンカエラーになる。`LD_LIBRARY_PATH` に `${ROCM_PATH}/lib` と `${SHELF_LIBCXX_LLVM_ROOT}/lib` が含まれているか、ビルド時の RPATH が有効か確認する。
-- **デスクトップ表示と GPU を共有する環境（NixOS 等）**: 表示コンポジタが VRAM を消費するため、`--arena-gib auto` では 16 GiB カード等でメモリ上限に当たりやすい。`--arena-gib 14` のように明示指定する（[recipes/qwen3.8-27b-128k-16gib.md](recipes/qwen3.8-27b-128k-16gib.md)）。
+- **デスクトップ表示と GPU を共有する環境（NixOS 等）**: 表示コンポジタが VRAM を消費するため、`--arena-gib auto` では 16 GiB カード等でメモリ上限に当たりやすい。`--arena-gib 14` のように明示指定する（[画面出力と兼用する場合](README.md#画面出力と兼用する場合)）。
 - **複数 GPU 環境での device 選択**: `rocm-smi` と ROCr の番号が一致しないことがある。使用する GPU を固定したい場合は `rocm-smi --showproductname --showuniqueid` で UUID を確認し、`ROCR_VISIBLE_DEVICES=GPU-<UUID> HIP_VISIBLE_DEVICES=0` で絞り込む。
 
 ## 成果物

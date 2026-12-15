@@ -184,7 +184,6 @@ The canonical references for supported features, design specifications, and perf
 - [multi-gpu.md](docs/user/multi-gpu.md) — Multi-GPU execution via PP / EP / TP / DP (`--data-parallel` / `ReplicaRouter`) and per-model support (including Qwen3.8-Flash-Next 2-GPU `3.05bpw` `EP=2+BB-TP=2` and 4-GPU `TP=4` persistent megakernel)
 - [bench.md](docs/user/bench.md) — `shelf-bench` (`pp` / `tg` / `batch` / `suite` / `kv-tier` / `multi-turn` / `quality` / microbench)
 - [env_vars.md](docs/user/env_vars.md) — `SHELF_*` environment variable reference (canonical)
-- [recipes/](docs/user/recipes/) — Recipe index
 
 ### Developer, Performance, and R&D
 
