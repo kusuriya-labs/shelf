@@ -1375,7 +1375,12 @@ void mcu_run_qsa_core_batch(
     uint32_t batch_n,
     uint64_t active_lo,
     bool same_slot_serial_partial) {
-    mcu_run_qsa_core_batch_impl<kKvDType, false, true>(
+#if defined(SHELF_QWEN4_35B_BATCH_DECODE_G128)
+    constexpr bool kTreeLeaf = false;
+#else
+    constexpr bool kTreeLeaf = true;
+#endif
+    mcu_run_qsa_core_batch_impl<kKvDType, false, kTreeLeaf>(
         args, ld, s, base_epoch, cta, p_tid, batch_n, active_lo, same_slot_serial_partial);
 }
 
