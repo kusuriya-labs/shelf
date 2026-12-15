@@ -1,4 +1,5 @@
 #include <shelf/runtime/mtp/mtp_drafter.h>
+#include <shelf/runtime/gpu_mcu/mcu_policy.h>
 #include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h>
 #include <shelf/runtime/ja_langmix_guard.h>
 #include <shelf/runtime/ple_prefetch_worker.h>
@@ -4116,12 +4117,10 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     uint32_t remaining_tokens,
     int32_t stop_after_token,
     std::span<const int32_t> history_prefix,
-    bool ngram_requested) {
+    bool ngram_requested,
+    std::span<const int32_t> history_suffix) {
     MtpAutonomousOutput out{};
-    static const bool auto_enabled = [] {
-        const char* env = std::getenv("SHELF_MCU_MTP");
-        return env != nullptr && std::strcmp(env, "2") == 0;
-    }();
+    const bool auto_enabled = shelf::runtime::gpu_mcu::mcu_mtp_resolved_mode() == 2u;
     if (!auto_enabled || !drafter.initialized || !mcu_mtp_eligible(drafter, target) ||
         (drafter.num_drafts != 2u && drafter.num_drafts != 3u) || remaining_tokens < 3u ||
         drafter.hidden_cache.dim(0) < drafter.num_drafts + 1u ||
@@ -4257,6 +4256,8 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     }
     mcu_tail.ngram_history_tokens = history_prefix.empty() ? nullptr : history_prefix.data();
     mcu_tail.ngram_history_len = static_cast<uint32_t>(history_prefix.size());
+    mcu_tail.ngram_history_suffix_tokens = history_suffix.empty() ? nullptr : history_suffix.data();
+    mcu_tail.ngram_history_suffix_len = static_cast<uint32_t>(history_suffix.size());
     mcu_tail.ngram_requested = ngram_requested;
 
     std::vector<int32_t> dummy_tokens(verify_count, pending_token);
@@ -4322,6 +4323,9 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     const double elapsed_ms =
         std::chrono::duration<double, std::milli>(finished_at - started).count();
     drafter.timing.mcu_auto_rounds += mcu_tail.loop_rounds;
+    drafter.timing.mcu_ngram_replace_hits += mcu_tail.loop_ngram_replace_hits;
+    drafter.timing.mcu_ngram_extend_hits += mcu_tail.loop_ngram_extend_hits;
+    drafter.timing.mcu_ngram_full_skip_hits += mcu_tail.loop_ngram_full_skip_hits;
     drafter.timing.rounds += mcu_tail.loop_rounds;
     drafter.timing.full_accepts += mcu_tail.loop_full_accepts;
     drafter.timing.partial_accepts += mcu_tail.loop_partial_accepts;
@@ -4629,6 +4633,7 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
     }
     MtpSpecBatchContext context;
     context.target = &target;
+    context.batch_backend = input.batch_backend;
     const std::uint32_t spec_rows = mtp_spec_rows(max_requests, options.num_drafts, options.copy_drafts);
     context.max_rows = spec_rows;
     context.max_requests = max_requests;
@@ -4885,6 +4890,10 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
 
 Status shutdown_mtp_spec_batch_context(MtpSpecBatchContext& context) noexcept {
     Status first_error = Status::make_ok();
+    if (context.batch_backend && context.mcu_batch_runtime) {
+        first_error = context.batch_backend->shutdown(context);
+        if (context.mcu_batch_runtime) return first_error;
+    }
     context.rank_workers.reset();
     free_sharded_argmax_sync(context.sharded_argmax_sync);
     for (MtpGdnRankState& rank : context.ranks) {
@@ -6084,6 +6093,12 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
         if (slot.drafter == nullptr || slot.sequence == nullptr || slot.remaining_tokens == 0u) {
             return Status::invalid_argument("mtp batch: no runnable request in slot", __FILE__, __LINE__);
         }
+    }
+    if (context.batch_backend) {
+        auto result = context.batch_backend->step(context, slots);
+        if (result.ok() && result.value().executed) return std::move(result.value().output);
+        if (const Status st = context.pause_batch(); !st.ok()) return st;
+        if (!result.ok()) return result.status();
     }
     if (slots.front().drafter->serial_verify) {
         return mtp_verify_wavefront(context, slots);

@@ -13,6 +13,10 @@ function(shelf_embed_gpu_mcu_worker_hsaco name source owner)
         list(APPEND _extra_defs -DSHELF_QWEN4_35B_BATCH_DECODE_G128=1)
     elseif(name STREQUAL "qwen4_batch_decode_m16")
         list(APPEND _extra_defs -DSHELF_QWEN4_35B_ACTIVE_GRID=124u)
+    elseif(name STREQUAL "qwen4_batch_mtp_draft")
+        list(APPEND _extra_defs -DSHELF_QWEN4_35B_ACTIVE_GRID=128)
+    elseif(name STREQUAL "qwen4_batch_mtp_draft_g124")
+        list(APPEND _extra_defs -DSHELF_QWEN4_35B_ACTIVE_GRID=124)
     endif()
     if("${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h" IN_LIST ARGN)
         list(APPEND ARGN "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/qsa_indexer_batch.h")
@@ -64,6 +68,7 @@ add_library(shelf_gpu_mcu STATIC
     src/shelf/runtime/gpu_mcu/execution/micro_fsm.hip
     src/shelf/runtime/gpu_mcu/p2p/p2p_ring_setup.hip
     src/shelf/runtime/gpu_mcu/p2p/p2p_allreduce_mcu.hip
+    src/shelf/runtime/gpu_mcu/mcu_policy.cpp
     src/shelf/runtime/gpu_mcu/infrastructure/wall_clock.cpp
     src/shelf/runtime/gpu_mcu/infrastructure/worker_image.cpp
 )
@@ -277,9 +282,13 @@ shelf_embed_gpu_mcu_worker_hsaco(
     "${CMAKE_SOURCE_DIR}/include/shelf/runtime/tp/p2p_protocol_contract.h"
 )
 
-get_property(_mcu_images GLOBAL PROPERTY SHELF_MCU_IMAGES)
-file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/gpu_mcu_images.txt"
-     CONTENT "$<JOIN:${_mcu_images},\n>\n")
+function(shelf_generate_gpu_mcu_image_list)
+    get_property(_mcu_images GLOBAL PROPERTY SHELF_MCU_IMAGES)
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/gpu_mcu_images.txt"
+         CONTENT "$<JOIN:${_mcu_images},\n>\n")
+endfunction()
+cmake_language(DEFER CALL shelf_generate_gpu_mcu_image_list)
+
 set_source_files_properties(src/shelf/runtime/gpu_mcu/execution/micro_fsm.hip
     PROPERTIES COMPILE_OPTIONS "-Os")
 target_compile_features(shelf_gpu_mcu PRIVATE cxx_std_20)

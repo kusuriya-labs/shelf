@@ -36,6 +36,7 @@
 #include <shelf/models/qwen4/exp/tp_rank_model.h>
 #include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/model/mcu_batch_mtp.h>
 #include <shelf/models/qwen4/model/mtp_verify.h>
 #include <shelf/models/qwen4/model/executor_footprint.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
@@ -911,6 +912,7 @@ public:
         note_qwen4_head_override(lm_head_override, input.exl3_linear_shape);
         input.hidden_width = mtp_token_hidden_width();
         input.wide_hidden = true;
+        input.batch_backend = shelf::qwen4::mcu_batch_mtp_backend();
         input.coarse_lm_head = lm_head_override ? lm_head_override : &model_->weights().lm_head;
         return input;
     }
@@ -1128,6 +1130,7 @@ public:
         note_qwen4_head_override(lm_head_override, input.exl3_linear_shape);
         input.hidden_width = mtp_token_hidden_width();
         input.wide_hidden = true;
+        input.batch_backend = shelf::qwen4::mcu_batch_mtp_backend();
         input.coarse_lm_head = lm_head_override ? lm_head_override : &model_->weights().lm_head;
         return input;
     }

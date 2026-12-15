@@ -160,6 +160,13 @@ public:
     const OnlineNgramStats& stats() const noexcept { return stats_; }
     uint64_t total_tokens() const noexcept { return total_tokens_; }
     uint32_t cooldown_remaining() const noexcept { return cooldown_remaining_; }
+    void advance_cooldown(uint32_t rounds) noexcept {
+        const uint32_t elapsed = std::min(rounds, cooldown_remaining_);
+        cooldown_remaining_ -= elapsed;
+        stats_.cooldown_skips += elapsed;
+    }
+    bool peek_batch_copy_ready(uint32_t drafts) const noexcept;
+    bool peek_long_copy_ready(uint32_t min_match, uint32_t min_avail) const noexcept;
 
     static uint32_t bucket_index_2(int32_t a, int32_t b) noexcept;
     static uint32_t bucket_index_4(int32_t a, int32_t b, int32_t c, int32_t d) noexcept;

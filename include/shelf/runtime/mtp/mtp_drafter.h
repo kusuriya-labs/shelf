@@ -90,6 +90,9 @@ struct MtpIterationOutput {
 struct MtpTiming {
     uint32_t mcu_auto_rounds = 0;
     uint32_t mcu_verify_rounds = 0;
+    uint32_t mcu_ngram_replace_hits = 0;
+    uint32_t mcu_ngram_extend_hits = 0;
+    uint32_t mcu_ngram_full_skip_hits = 0;
     uint32_t rounds = 0;
     uint32_t full_accepts = 0;
     uint32_t partial_accepts = 0;
@@ -106,6 +109,7 @@ struct MtpTiming {
 
 
 struct MtpDrafterInput;
+struct MtpBatchBackend;
 
 struct MtpGdnRankBinding {
     const state::GdnStatePool* pool = nullptr;
@@ -267,6 +271,7 @@ struct MtpDrafter {
 // runs on grouped expert rows also names the workspace term those rows add, because the
 // shared executor estimate cannot take it from a dense intermediate width.
 struct MtpDrafterInput {
+    const MtpBatchBackend* batch_backend = nullptr;
     const shelf::weights::MatrixWeight* coarse_lm_head = nullptr;
     MtpDraftGeometry geometry;
     const shelf::weights::MatrixWeight* embed_tokens = nullptr;
@@ -365,7 +370,8 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     uint32_t remaining_tokens,
     int32_t stop_after_token = -1,
     std::span<const int32_t> history_prefix = {},
-    bool ngram_requested = false);
+    bool ngram_requested = false,
+    std::span<const int32_t> history_suffix = {});
 
 Result<MtpIterationOutput> mtp_spec_step(
     MtpDrafter& drafter,
@@ -551,6 +557,24 @@ struct MtpBatchScratch {
     std::vector<DeviceCopyRange> draft_hidden_copies;
 };
 
+struct MtpSpecBatchContext;
+
+struct MtpBatchStepResult {
+    bool executed = false;
+    MtpSpecBatchOutput output{};
+};
+
+struct MtpBatchBackend {
+    Result<MtpBatchStepResult> (*step)(MtpSpecBatchContext&, std::span<const MtpSpecBatchSlot>);
+    Status (*pause)(MtpSpecBatchContext&) noexcept;
+    Status (*shutdown)(MtpSpecBatchContext&) noexcept;
+};
+
+struct MtpBatchRuntimeDeleter {
+    void (*destroy)(void*) noexcept = nullptr;
+    void operator()(void* p) const noexcept { destroy(p); }
+};
+
 struct MtpSpecBatchContext {
     Executor* target = nullptr;
     std::vector<std::unique_ptr<MtpDrafter>> drafters;
@@ -570,6 +594,13 @@ struct MtpSpecBatchContext {
     std::unique_ptr<MtpRankWorkerPool, MtpRankWorkerPoolDeleter> rank_workers;
     bool gdn_spec_write = false;
     MtpBatchScratch scratch;
+    const MtpBatchBackend* batch_backend = nullptr;
+    std::unique_ptr<void, MtpBatchRuntimeDeleter> mcu_batch_runtime;
+    bool keep_batch_resident = false;
+
+    Status pause_batch() noexcept {
+        return batch_backend && mcu_batch_runtime ? batch_backend->pause(*this) : Status::make_ok();
+    }
 };
 
 // The rows one fused verify round can produce: every request contributes its drafts plus

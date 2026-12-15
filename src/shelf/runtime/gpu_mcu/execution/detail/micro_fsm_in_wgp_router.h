@@ -412,6 +412,373 @@ __device__ __forceinline__ void mcu_in_wgp_kv_copy_token(
     const McuMtpRollbackArgs* a, uint32_t tid);
 __device__ __noinline__ void mcu_in_wgp_mtp_accept_top2_fixup(
     const McuMtpAcceptArgs* a, uint32_t b, uint32_t is_exit, uint32_t bank, uint32_t tid);
+__device__ __forceinline__ void mcu_shadow_ngram_ingest_pending(McuShadowNgramState* ng);
+
+__device__ __noinline__ bool mcu_in_wgp_sample_from_multi_wgp(
+    const McuMultiWgpSamplingArgs* mw,
+    const sampling::InWgpSamplingState* s,
+    uint32_t row,
+    const int32_t* spec_tokens,
+    uint32_t spec_count,
+    sampling::InWgpSamplingStepResult* out_res) noexcept {
+    __shared__ float s_wval[9];
+    __shared__ int32_t s_wid[9];
+    __shared__ uint32_t s_wflg[8];
+    __shared__ uint32_t s_wcnt[9];
+    __shared__ double s_wacc[9];
+    __shared__ float s_topk_val[kMcuMultiWgpTopKCap];
+    __shared__ int32_t s_topk_id[kMcuMultiWgpTopKCap];
+    __shared__ uint32_t s_take[kMcuMultiWgpTopKCap];
+    __shared__ uint32_t s_head_idx[kMcuMultiWgpTopKParts];
+    __shared__ uint32_t s_head_cnt[kMcuMultiWgpTopKParts];
+    __shared__ int32_t s_chosen;
+
+    if (mw == nullptr || mw->enabled == 0u || mw->scratch == nullptr || s == nullptr ||
+        row >= kMcuMultiWgpMaxRows || row >= s->max_rows || s->cand_logits == nullptr) {
+        return false;
+    }
+    const McuMultiWgpSamplingScratch* sc = mw->scratch;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t parts = mw->parts;
+    const uint32_t vocab_size = s->vocab_size;
+
+    auto block_argmax = [&](float& bv, int32_t& bi) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor(bv, o, 32);
+            const int32_t oi = __shfl_xor(bi, o, 32);
+            const bool ov_ok = (oi != INT32_MAX) && sampling::in_wgp_is_finite_f32(ov);
+            const bool bv_ok = (bi != INT32_MAX) && sampling::in_wgp_is_finite_f32(bv);
+            if (ov_ok && (!bv_ok || ov > bv || (ov == bv && oi < bi))) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0u) {
+            s_wval[wave] = bv;
+            s_wid[wave] = bi;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            float fv = -INFINITY;
+            int32_t fi = INT32_MAX;
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                const float wv = s_wval[w];
+                const int32_t wi = s_wid[w];
+                if (wi == INT32_MAX || !sampling::in_wgp_is_finite_f32(wv)) continue;
+                if (fi == INT32_MAX || wv > fv || (wv == fv && wi < fi)) {
+                    fv = wv;
+                    fi = wi;
+                }
+            }
+            s_wval[8] = fv;
+            s_wid[8] = fi;
+        }
+        __syncthreads();
+        bv = s_wval[8];
+        bi = s_wid[8];
+    };
+
+    auto block_sum_u32 = [&](uint32_t v) -> uint32_t {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+        if (lane == 0u) s_wcnt[wave] = v;
+        __syncthreads();
+        if (tid == 0u) {
+            uint32_t tot = 0u;
+            for (uint32_t w = 0u; w < 8u; ++w) tot += s_wcnt[w];
+            s_wcnt[8] = tot;
+        }
+        __syncthreads();
+        return s_wcnt[8];
+    };
+
+    auto block_sum_f64 = [&](double v) -> double {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const uint64_t bits = static_cast<uint64_t>(__double_as_longlong(v));
+            const uint32_t lo = __shfl_xor(static_cast<uint32_t>(bits & 0xFFFFFFFFull), o, 32);
+            const uint32_t hi = __shfl_xor(static_cast<uint32_t>(bits >> 32u), o, 32);
+            const uint64_t obits = (static_cast<uint64_t>(hi) << 32u) | static_cast<uint64_t>(lo);
+            v += __longlong_as_double(static_cast<long long>(obits));
+        }
+        if (lane == 0u) s_wacc[wave] = v;
+        __syncthreads();
+        if (tid == 0u) {
+            double tot = 0.0;
+            for (uint32_t w = 0u; w < 8u; ++w) tot += s_wacc[w];
+            s_wacc[8] = tot;
+        }
+        __syncthreads();
+        return s_wacc[8];
+    };
+
+    auto write_chosen = [&](int32_t chosen, bool budget_exhausted) {
+        if (tid == 0u && out_res != nullptr) {
+            *out_res = sampling::InWgpSamplingStepResult{};
+            out_res->next_dfa_state = s->dfa_current_state;
+            if (chosen < 0 || static_cast<uint32_t>(chosen) >= vocab_size) {
+                out_res->fallback_to_host = 1u;
+                out_res->fallback_reason = static_cast<uint32_t>(
+                    budget_exhausted ? sampling::InWgpSamplingFallbackReason::SamplingBudgetExceeded
+                                     : sampling::InWgpSamplingFallbackReason::NoFiniteCandidate);
+            } else {
+                const uint32_t base_row = s->trace_rows != 0u ? s->steps_executed : 0u;
+                const float* row_base = s->cand_logits + static_cast<size_t>(base_row + row) * vocab_size;
+                float val = row_base[static_cast<uint32_t>(chosen)];
+                uint32_t pres_hit = 0u;
+                const bool has_presence =
+                    s->presence.presence_penalty != 0.0f ||
+                    s->presence.frequency_penalty != 0.0f ||
+                    s->presence.repetition_penalty != 1.0f;
+                if (has_presence) {
+                    bool present = false;
+                    uint32_t count = 0u;
+                    sampling::lookup_token_history_stats(
+                        chosen, s->history_ring, s->history_ring_len, s->history_total_steps,
+                        s->presence_bitset, s->presence_bitset_words,
+                        spec_tokens, spec_count, s->presence.penalty_last_n,
+                        false, present, count);
+                    if (present) {
+                        pres_hit = 1u;
+                        val = sampling::apply_presence_freq_rep_penalties(val, s->presence, true, count);
+                    }
+                }
+                out_res->token_id = chosen;
+                out_res->best_logit = val;
+                out_res->fallback_to_host = 0u;
+                out_res->fallback_reason = 0u;
+                out_res->presence_applied = pres_hit;
+                out_res->dry_applied = 0u;
+            }
+        }
+        __syncthreads();
+    };
+
+    if (mw->mode == 0u) {
+        float bv = (tid < parts) ? sc->part_lmax[row][tid] : -INFINITY;
+        int32_t bi = (tid < parts) ? sc->part_lmax_id[row][tid] : INT32_MAX;
+        uint32_t bf = (tid < parts) ? sc->part_lmax_flags[row][tid] : 0u;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor(bv, o, 32);
+            const int32_t oi = __shfl_xor(bi, o, 32);
+            const uint32_t of = __shfl_xor(bf, o, 32);
+            const bool ov_ok = (oi != INT32_MAX) && sampling::in_wgp_is_finite_f32(ov);
+            const bool bv_ok = (bi != INT32_MAX) && sampling::in_wgp_is_finite_f32(bv);
+            if (ov_ok && (!bv_ok || ov > bv || (ov == bv && oi < bi))) {
+                bv = ov;
+                bi = oi;
+                bf = of;
+            }
+        }
+        if (lane == 0u) {
+            s_wval[wave] = bv;
+            s_wid[wave] = bi;
+            s_wflg[wave] = bf;
+        }
+        __syncthreads();
+        if (tid == 0u && out_res != nullptr) {
+            float fv = -INFINITY;
+            int32_t fi = INT32_MAX;
+            uint32_t ff = 0u;
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                const float wv = s_wval[w];
+                const int32_t wi = s_wid[w];
+                if (wi == INT32_MAX || !sampling::in_wgp_is_finite_f32(wv)) continue;
+                if (fi == INT32_MAX || wv > fv || (wv == fv && wi < fi)) {
+                    fv = wv;
+                    fi = wi;
+                    ff = s_wflg[w];
+                }
+            }
+            *out_res = sampling::InWgpSamplingStepResult{};
+            out_res->next_dfa_state = s->dfa_current_state;
+            if (fi == INT32_MAX) {
+                out_res->fallback_to_host = 1u;
+                out_res->fallback_reason =
+                    static_cast<uint32_t>(sampling::InWgpSamplingFallbackReason::NoFiniteCandidate);
+            } else {
+                out_res->token_id = fi;
+                out_res->best_logit = fv;
+                out_res->presence_applied = (ff & 1u) != 0u ? 1u : 0u;
+            }
+        }
+        __syncthreads();
+        return true;
+    }
+
+    if (mw->mode == 1u) {
+        const uint32_t ov_local = (tid < parts) ? sc->part_topk_overflow[row][tid] : 0u;
+        const uint32_t any_ov = block_sum_u32(ov_local);
+        if (any_ov != 0u) return false;
+
+        const uint32_t fin_local = (tid < parts) ? sc->part_finite[row][tid] : 0u;
+        const uint32_t total_finite = block_sum_u32(fin_local);
+        if (total_finite == 0u) {
+            write_chosen(-1, false);
+            return true;
+        }
+        const uint32_t top_k = s->stochastic.top_k;
+        const uint32_t eff_k = top_k < total_finite ? top_k : total_finite;
+        if (eff_k == 0u || eff_k > kMcuMultiWgpTopKCap) return false;
+
+        if (tid < parts) {
+            s_head_idx[tid] = 0u;
+            s_head_cnt[tid] = sc->part_topk_cnt[row][tid];
+        }
+        __syncthreads();
+
+        if (wave == 0u) {
+            uint32_t idx = (lane < parts) ? s_head_idx[lane] : 0u;
+            const uint32_t cnt = (lane < parts) ? s_head_cnt[lane] : 0u;
+            float cv = (lane < parts && idx < cnt) ? sc->part_topk_val[row][lane][idx] : -INFINITY;
+            int32_t ci = (lane < parts && idx < cnt) ? sc->part_topk_id[row][lane][idx] : INT32_MAX;
+            for (uint32_t it = 0u; it < eff_k; ++it) {
+                float bv = cv;
+                int32_t bi = ci;
+                uint32_t bp = lane;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    const float ov = __shfl_xor(bv, o, 32);
+                    const int32_t oi = __shfl_xor(bi, o, 32);
+                    const uint32_t op = __shfl_xor(bp, o, 32);
+                    const bool ov_ok = (oi != INT32_MAX) && sampling::in_wgp_is_finite_f32(ov);
+                    const bool bv_ok = (bi != INT32_MAX) && sampling::in_wgp_is_finite_f32(bv);
+                    if (ov_ok && (!bv_ok || ov > bv || (ov == bv && oi < bi))) {
+                        bv = ov;
+                        bi = oi;
+                        bp = op;
+                    }
+                }
+                if (lane == 0u) {
+                    s_topk_val[it] = bv;
+                    s_topk_id[it] = bi;
+                }
+                if (lane == bp && lane < parts && idx < cnt) {
+                    ++idx;
+                    cv = (idx < cnt) ? sc->part_topk_val[row][lane][idx] : -INFINITY;
+                    ci = (idx < cnt) ? sc->part_topk_id[row][lane][idx] : INT32_MAX;
+                }
+            }
+        }
+        __syncthreads();
+
+        const float temp = s->stochastic.temperature;
+        const float top_p = s->stochastic.top_p;
+        const float min_p = s->stochastic.min_p;
+        const float lmax = s_topk_val[0];
+        bool usable = sampling::in_wgp_is_finite_f32(lmax);
+        double z = 0.0;
+        if (usable && top_p < 1.0f) {
+            const double term = tid < eff_k
+                ? static_cast<double>(::expf((s_topk_val[tid] - lmax) / temp))
+                : 0.0;
+            z = block_sum_f64(term);
+            usable = (isfinite(z) != 0) && z > 0.0;
+        }
+        if (tid == 0u) s_chosen = -1;
+        __syncthreads();
+        if (usable) {
+            if (tid == 0u) {
+                const bool top_p_active = top_p < 1.0f;
+                const bool min_p_active = min_p > 0.0f;
+                const double top_p_mass = top_p_active ? static_cast<double>(top_p) * z : 0.0;
+                double prefix = 0.0;
+                for (uint32_t i = 0u; i < eff_k; ++i) {
+                    const float weight = ::expf((s_topk_val[i] - lmax) / temp);
+                    const bool take =
+                        (!top_p_active || prefix < top_p_mass) &&
+                        (!min_p_active || weight >= min_p);
+                    s_take[i] = take ? 1u : 0u;
+                    prefix += static_cast<double>(weight);
+                }
+            }
+            __syncthreads();
+
+            const uint64_t row_sidx = s->stochastic.sample_index + static_cast<uint64_t>(row);
+            const uint64_t att_base = sampling::in_wgp_rng_attempt_base(s->stochastic.seed, row_sidx, 0u);
+            float g_best = -INFINITY;
+            int32_t g_tok = INT32_MAX;
+            if (tid < eff_k && s_take[tid] != 0u) {
+                const int32_t tok = s_topk_id[tid];
+                const float u = sampling::in_wgp_uniform_from_base(att_base, static_cast<uint64_t>(tok));
+                const float g = (s_topk_val[tid] - lmax) / temp + sampling::in_wgp_gumbel(u);
+                if (sampling::in_wgp_is_finite_f32(g)) {
+                    g_best = g;
+                    g_tok = tok;
+                }
+            }
+            block_argmax(g_best, g_tok);
+            if (tid == 0u && g_tok != INT32_MAX) s_chosen = g_tok;
+            __syncthreads();
+        }
+        write_chosen(s_chosen, false);
+        return true;
+    }
+
+    if (mw->mode == 2u) {
+        const uint32_t top_k = s->stochastic.top_k;
+        const float top_p = s->stochastic.top_p;
+        const float min_p = s->stochastic.min_p;
+        const float temp = s->stochastic.temperature;
+        if (top_k > 0u && top_p < 1.0f) return false;
+
+        float lmax = (tid < parts) ? sc->part_lmax[row][tid] : -INFINITY;
+        int32_t lmax_id = (tid < parts) ? sc->part_lmax_id[row][tid] : INT32_MAX;
+        const uint32_t fin_in = (tid < parts) ? sc->part_finite[row][tid] : 0u;
+        block_argmax(lmax, lmax_id);
+        const uint32_t total_finite = block_sum_u32(fin_in);
+        if (total_finite == 0u || lmax_id == INT32_MAX || !sampling::in_wgp_is_finite_f32(lmax)) {
+            write_chosen(-1, false);
+            return true;
+        }
+        double z = 0.0;
+        if (top_p < 1.0f) {
+            const double zp = (tid < parts) ? sc->part_z[row][tid] : 0.0;
+            z = block_sum_f64(zp);
+            if (isfinite(z) == 0 || !(z > 0.0)) {
+                write_chosen(-1, false);
+                return true;
+            }
+        }
+        const double top_p_mass = static_cast<double>(top_p) * z;
+        if (tid == 0u) s_chosen = -1;
+        __syncthreads();
+
+        for (uint32_t att = 0u; att < kMcuMultiWgpGumbelAttempts; ++att) {
+            const int32_t cand = sc->row_cand_id[row][att];
+            const float cand_logit = sc->row_cand_logit[row][att];
+            if (cand == INT32_MAX || !sampling::in_wgp_is_finite_f32(cand_logit)) continue;
+            if (top_k == 0u && top_p >= 1.0f && min_p <= 0.0f) {
+                if (tid == 0u) s_chosen = cand;
+                __syncthreads();
+                break;
+            }
+            const float cand_w = ::expf((cand_logit - lmax) / temp);
+            if (min_p > 0.0f && cand_w < min_p) continue;
+            if (top_k > 0u || top_p < 1.0f) {
+                const uint32_t bcp = (tid < parts) ? sc->part_bc[row][att][tid] : 0u;
+                const double bmp = (tid < parts) ? sc->part_bm[row][att][tid] : 0.0;
+                const uint32_t better_count = block_sum_u32(bcp);
+                const double better_mass = block_sum_f64(bmp);
+                const bool top_k_ok = (top_k == 0u) || (better_count < top_k);
+                const bool top_p_ok = (top_p >= 1.0f) || (better_mass < top_p_mass);
+                if (!top_k_ok || !top_p_ok) continue;
+            }
+            if (tid == 0u) s_chosen = cand;
+            __syncthreads();
+            break;
+        }
+        if (s_chosen < 0) return false;
+        write_chosen(s_chosen, false);
+        return true;
+    }
+
+    return false;
+}
 
 __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
@@ -495,8 +862,15 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
 
         for (uint32_t r = 0u; r < rows && r < 16u; ++r) {
             const uint32_t cur_dfa = (r == 0u) ? samp->dfa_current_state : s_dfa_states[r - 1u];
-            sampling::in_wgp_sample_block_candidates_wgp(
-                samp, r, cur_dfa, a->verify_tokens + 1u, r, samp->max_unique, s_step_res);
+            const bool fast_done =
+                (a->multi_wgp_sampling != nullptr && a->multi_wgp_sampling->enabled != 0u &&
+                 samp->dfa.enabled == 0u && samp->dry.enabled == 0u &&
+                 mcu_in_wgp_sample_from_multi_wgp(
+                     a->multi_wgp_sampling, samp, r, a->verify_tokens + 1u, r, s_step_res));
+            if (!fast_done) {
+                sampling::in_wgp_sample_block_candidates_wgp(
+                    samp, r, cur_dfa, a->verify_tokens + 1u, r, samp->max_unique, s_step_res);
+            }
             if (tid == 0u) {
                 if (s_step_res->fallback_to_host != 0u) {
                     s_row_fallback = 1u;
@@ -662,6 +1036,9 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                     samp->dfa_transitions_taken += emitted_count;
                 }
                 samp->steps_executed += emitted_count;
+                if (samp->stochastic.temperature > 0.0f) {
+                    samp->stochastic.sample_index += static_cast<uint64_t>(rows);
+                }
                 samp->presence_penalties_applied += s_pres_hits;
                 samp->dry_penalties_applied += s_dry_hits;
 
@@ -905,9 +1282,42 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                             need_rollback ? 1u : 0u;
                     }
                     if (a->shadow_ngram != nullptr) {
-                        out->loop_ngram_replace_hits = a->shadow_ngram->hits_replace;
-                        out->loop_ngram_extend_hits = a->shadow_ngram->hits_extend;
-                        out->loop_ngram_full_skip_hits = a->shadow_ngram->hits_full_skip;
+                        McuShadowNgramState* ng = a->shadow_ngram;
+                        if (ng->enabled != 0u) {
+                            if (ng->last_used_ngram != 0u) {
+                                if (accepted == drafts && drafts > 0u) {
+                                    if (ng->copy_streak < 8u) ng->copy_streak += 1u;
+                                    if (ng->copy_streak >= 2u) {
+                                        ng->copy_mode = 1u;
+                                        ng->fail_streak = 0u;
+                                    }
+                                } else {
+                                    ng->copy_mode = 0u;
+                                    ng->copy_streak = 0u;
+                                    if (ng->fail_streak < 8u) ng->fail_streak += 1u;
+                                }
+                                ng->last_used_ngram = 0u;
+                            } else {
+                                ng->copy_mode = 0u;
+                                ng->copy_streak = 0u;
+                            }
+                            if (ng->pending_count > 0u) {
+                                mcu_shadow_ngram_ingest_pending(ng);
+                            }
+                            const uint32_t n_pend = committed < 4u ? committed : 4u;
+                            for (uint32_t i = 0u; i < n_pend; ++i) {
+                                ng->pending_tokens[i] = a->verify_tokens[i];
+                            }
+                            ng->pending_count = n_pend;
+                            mcu_shadow_ngram_ingest_pending(ng);
+                        }
+                        out->loop_ngram_replace_hits = ng->hits_replace;
+                        out->loop_ngram_extend_hits = ng->hits_extend;
+                        out->loop_ngram_full_skip_hits = ng->hits_full_skip;
+                        out->final_ngram_total_tokens = ng->total_tokens;
+                        out->final_ngram_copy_mode = ng->copy_mode;
+                        out->final_ngram_copy_streak = ng->copy_streak;
+                        out->final_ngram_fail_streak = ng->fail_streak;
                     }
                     if (a->top2_tree != nullptr) {
                         out->top2_d0_total = a->top2_tree->probe_d0_total;
@@ -1133,16 +1543,17 @@ __device__ __forceinline__ void mcu_in_wgp_kv_copy_token(
         }
     } else if (a->kv_copy_dtype == 2u) {
         const uint32_t kb = a->kv_copy_k_bytes;
+        const uint32_t vb = a->kv_copy_v_bytes != 0u ? a->kv_copy_v_bytes : 136u;
         for (uint32_t l = 0u; l < nlayers; ++l) {
             const size_t lbase = static_cast<size_t>(l) * num_pages;
             for (uint32_t h = 0u; h < kvh; ++h) {
                 const size_t s_gv = ((lbase + src_phys) * pt + src_tok) * kvh + h;
                 const size_t d_gv = ((lbase + dst_phys) * pt + dst_tok) * kvh + h;
-                if (tid < kb) {
-                    a->kv_k_pool[d_gv * kb + tid] = a->kv_k_pool[s_gv * kb + tid];
+                for (uint32_t b = tid; b < kb; b += 256u) {
+                    a->kv_k_pool[d_gv * kb + b] = a->kv_k_pool[s_gv * kb + b];
                 }
-                if (tid < 136u) {
-                    a->kv_v_pool[d_gv * 136u + tid] = a->kv_v_pool[s_gv * 136u + tid];
+                for (uint32_t b = tid; b < vb; b += 256u) {
+                    a->kv_v_pool[d_gv * vb + b] = a->kv_v_pool[s_gv * vb + b];
                 }
             }
         }
@@ -1284,6 +1695,7 @@ __device__ __forceinline__ void mcu_shadow_ngram_ingest_pending(McuShadowNgramSt
     }
     const uint32_t cnt = ng->pending_count < 4u ? ng->pending_count : 4u;
     for (uint32_t i = 0u; i < cnt; ++i) {
+        if (ng->total_tokens >= 0xFFFFFFF0u) break;
         const uint32_t pos = ng->total_tokens;
         const int32_t tok = ng->pending_tokens[i];
         ng->ring[pos & kMcuShadowNgramRingMask] = tok;
@@ -1390,7 +1802,10 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                 ng->bg_cand_valid = 0u;
                 ng->bg_cand_mlen = 0u;
                 ng->bg_pred_len = 0u;
-                if (ng->enabled != 0u && a->verify_tokens_dev != nullptr && a->max_drafts > 0u) {
+                const bool allow_ngram_draft =
+                    (a->sampling_state == nullptr || a->sampling_state->dfa.enabled == 0u);
+                if (ng->enabled != 0u && allow_ngram_draft &&
+                    a->verify_tokens_dev != nullptr && a->max_drafts > 0u) {
                     uint32_t cand_pos = 0u;
                     uint32_t avail_fwd = 0u;
                     const uint32_t mlen = mcu_shadow_ngram_match(
@@ -1444,6 +1859,9 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                             if (a->verify_refine_pc < mb->runtime_binding_count) {
                                 uint32_t rx = cur_rows * a->verify_hot;
                                 if (rx > a->verify_max_unique) rx = a->verify_max_unique;
+                                if (a->sampling_state != nullptr && a->verify_refine_full_vocab != 0u) {
+                                    rx = a->sampling_state->max_unique;
+                                }
                                 mb->runtime_bindings[a->verify_refine_pc].workgroup_count_x = rx;
                             }
                         }
@@ -1460,17 +1878,18 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
             }
             __threadfence_block();
         }
+        __syncthreads();
         if (a->rollback_pending_ptr != nullptr && *a->rollback_pending_ptr != 0u) {
             mcu_in_wgp_mtp_rollback(a->rollback_args, tid);
             __syncthreads();
             if (tid == 0u) *a->rollback_pending_ptr = 0u;
-        } else {
             __syncthreads();
         }
         if (a->rollback_args != nullptr && a->rollback_args->kv_copy_pending != 0u) {
             mcu_in_wgp_kv_copy_token(a->rollback_args, tid);
             __syncthreads();
             if (tid == 0u) a->rollback_args->kv_copy_pending = 0u;
+            __syncthreads();
         }
         const uint32_t ple_end = s_bg0_skip != 0u ? a->max_drafts : 0u;
         for (uint32_t r = 0u; r <= ple_end; ++r) {
@@ -1610,7 +2029,7 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                 }
             }
             uint32_t ngram_used = 0u;
-            if ((a->step_idx == 0u || a->step_idx == 1u) &&
+            if (!use_dfa_draft && (a->step_idx == 0u || a->step_idx == 1u) &&
                 a->shadow_ngram != nullptr && a->shadow_ngram->enabled != 0u &&
                 a->shadow_ngram->bg_cand_valid != 0u) {
                 McuShadowNgramState* ng = a->shadow_ngram;
@@ -1711,7 +2130,7 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                     if (a->verify_refine_pc < mb->runtime_binding_count) {
                         uint32_t rx = cur_rows * a->verify_hot;
                         if (rx > a->verify_max_unique) rx = a->verify_max_unique;
-                        if (ds != nullptr) rx = ds->max_unique;
+                        if (ds != nullptr && a->verify_refine_full_vocab != 0u) rx = ds->max_unique;
                         mb->runtime_bindings[a->verify_refine_pc].workgroup_count_x = rx;
                     }
                 }

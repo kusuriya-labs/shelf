@@ -1,0 +1,55 @@
+{
+  "base_active_fsms": 0,
+  "initial_generation": 0,
+  "events": [
+    {
+      "action": "init",
+      "observed_active_fsms": 0,
+      "observed_aql_create_count": 1,
+      "observed_generation": 1,
+      "observed_gpu_resources_held": true
+    },
+    {
+      "action": "begin_start",
+      "observed_active_fsms": 1,
+      "observed_aql_create_count": 1,
+      "observed_generation": 2,
+      "observed_gpu_resources_held": true
+    },
+    {
+      "action": "start_ack",
+      "observed_active_fsms": 1,
+      "observed_aql_create_count": 1,
+      "observed_generation": 2,
+      "observed_gpu_resources_held": true
+    },
+    {
+      "action": "request_stop",
+      "observed_active_fsms": 1,
+      "observed_aql_create_count": 1,
+      "observed_generation": 2,
+      "observed_gpu_resources_held": true
+    },
+    {
+      "action": "cta_stopped_ack",
+      "observed_active_fsms": 1,
+      "observed_aql_create_count": 1,
+      "observed_generation": 2,
+      "observed_gpu_resources_held": true
+    },
+    {
+      "action": "ctrl_barrier_complete",
+      "observed_active_fsms": 1,
+      "observed_aql_create_count": 1,
+      "observed_generation": 2,
+      "observed_gpu_resources_held": true
+    },
+    {
+      "action": "free_gpu_resources",
+      "observed_active_fsms": 1,
+      "observed_aql_create_count": 1,
+      "observed_generation": 2,
+      "observed_gpu_resources_held": false
+    }
+  ]
+}

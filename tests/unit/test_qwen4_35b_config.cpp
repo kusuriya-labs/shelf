@@ -710,12 +710,16 @@ void test_qwen4_35b_full_lowering_and_mtp() {
     {
         auto i8_lm_head_weights = weights;
         i8_lm_head_weights.lm_head.encoding = shelf::weights::MatrixEncoding::Int8W32;
+        const char* master_key = "SHELF_MCU";
+        const char* prior_master = std::getenv(master_key);
+        const std::string saved_master = prior_master ? prior_master : "";
         const char* key = "SHELF_MCU_BATCH_DECODE";
         const char* prior = std::getenv(key);
         const std::string saved = prior ? prior : "";
+        setenv(master_key, "0", 1);
         unsetenv(key);
         check(!shelf::qwen4::qwen4_35b_megakernel_capable(config, i8_lm_head_weights),
-              "Int8W32 lm_head default path");
+              "Int8W32 lm_head off when SHELF_MCU=0");
         setenv(key, "0", 1);
         check(!shelf::qwen4::qwen4_35b_megakernel_capable(config, i8_lm_head_weights),
               "Int8W32 lm_head explicit off");
@@ -724,6 +728,8 @@ void test_qwen4_35b_full_lowering_and_mtp() {
               "Int8W32 lm_head opt-in");
         if (prior) setenv(key, saved.c_str(), 1);
         else unsetenv(key);
+        if (prior_master) setenv(master_key, saved_master.c_str(), 1);
+        else unsetenv(master_key);
     }
     {
         auto fp8_weights = weights;

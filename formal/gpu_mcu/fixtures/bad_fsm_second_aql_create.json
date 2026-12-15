@@ -1,0 +1,20 @@
+{
+  "base_active_fsms": 0,
+  "initial_generation": 0,
+  "events": [
+    {
+      "action": "init",
+      "observed_active_fsms": 0,
+      "observed_aql_create_count": 1,
+      "observed_generation": 1,
+      "observed_gpu_resources_held": true
+    },
+    {
+      "action": "init",
+      "observed_active_fsms": 0,
+      "observed_aql_create_count": 2,
+      "observed_generation": 1,
+      "observed_gpu_resources_held": true
+    }
+  ]
+}

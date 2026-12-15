@@ -54,11 +54,12 @@ EXL3 の 4 行積和は 16 チャンクずつ LDS を再利用する。QSA は�
 呼び出し元は仮予約を切り詰め、通常の検証を一度だけ実行する。実行後の異常時には
 通常経路で再試行しない。
 
-制約付き検証では HeadScreen の候補数にかかわらず、出力層の全 128 語単位のブロックを再計算する。
+制約付き検証またはペナルティ付き検証（`presence_penalty` / `frequency_penalty` / `repetition_penalty` / DRY / DFA）では HeadScreen の 3 ビット粗選別・選択・重複除去ノードをスキップし、出力層の全 128 語単位のブロックを非一時ロードで直接再計算する。ペナルティなしの温度付きサンプリング（`temperature > 0` かつペナルティ・DRY・DFA なし）では通常 MTP と同じく HeadScreen の 3 ビット粗選別ロジット＋上位ブロック精製を使う。
 各行の連続したロジットに対し、DFA で許可された有限値だけを対象に、反復、存在、頻度、DRY の順に
-ペナルティを適用する。同点では小さい ID を選ぶ。反復と頻度は内部 API で指定できる。
+ペナルティを適用する。O(1) ビット集合のみで完結する条件（`frequency_penalty == 0`、`penalty_last_n == 0`、DRY・DFA なし）では、AQL 経由のマルチ WGP 並列サンプリング段（貪欲＋存在ペナルティ 64 分割、`1 <= top_k <= 128` は 32 分割の局所 Top-K＋WGP 内 32-way マージ、`top_k == 0` は 64 分割の `lmax`/`Z`/4 試行 Gumbel-Max 事前評価）で全 64 CU を使って縮約し、WGP 内で最終決定する。貪欲時は同点では小さい ID を選ぶ。温度付きサンプリング時は `1 <= top_k <= 128` で標準の `sampling_topk_active_row` と同一の Top-K + `top_p` / `min_p` + Gumbel-Max（`attempt=0`）、それ以外では `sampling_sample_row` と同一の棄却サンプリング（最大 32 試行、上限超過時は `SamplingBudgetExceeded` でホストフォールバック）を実行し、各ラウンド終了時に検証行数 `rows` だけ `sample_index` を進める。単一 WGP の計算量上限を超える履歴リング線形走査（例: `top_k == 0` や `top_k > 128` で `penalty_last_n > 0` または `frequency_penalty != 0` が大規模リング走査を要する条件）も実行前にホストフォールバックへ逃がす。反復と頻度は内部 API で指定できる。
+また `serve` の `c=1` 自律ループでは `ngram` が有効（または `SHELF_MCU_MTP_NGRAM=1`）な場合にプロンプトおよび生成済み履歴を永続 Shadow N-gram リングへ供給し、同一要求のバースト境界ではリングとコピー状態を GPU 上に保持したまま増分運用し、要求切替・キャンセル・FSM 解放時に確実にリセットする。`SHELF_MCU_MTP_NGRAM` 未設定時に長尺一致（貪欲 8 語・確率 10 語以上で前方 5 語以上継続）を検知した場合はホスト側の多ドラフト Online N-gram 経路（最大 15 ドラフト）へ自動で譲り、一致終了後に GPU-MCU 自律ループへ復帰する。
 反復係数は負値に掛け、非負値は係数で割る。存在判定は生成履歴全体のビット集合を使い、
-窓を指定した場合と頻度の計算にはリングを使う。投機した接頭辞は受理済みの行だけを加える。
+窓を指定した場合と頻度の計算にはリングを使う。履歴・ビット集合のホストステージングは初期化時に固定ホストメモリとして 1 回だけ確保する。投機した接頭辞は受理済みの行だけを加える。
 DRY は候補を含めた最長一致長を L とし、L が指定長 A 以上なら
 `min(上限, 倍率 × 底^(L-A))` を引く。区切り ID は一致に含めない。
 
@@ -82,6 +83,10 @@ GPU が検証を開始した後に有効な候補がなくなった場合は退�
 GPU は各回に受理した入力行数に合わせて GDN の差分を確定し、部分受理時には
 Conv1D、QSA、PLE の履歴を復元する。ホストは出力数と最終位置を検査し、
 確定した入力だけを PLE の履歴に反映する。
+
+単一 GPU の GPU-MCU 実行ポリシーは `include/shelf/runtime/gpu_mcu/mcu_policy.h` で一元解決する。`SHELF_MCU` の既定値は `auto` であり、`include/shelf/core/gpu/display_output.h` が対象 HIP デバイスの PCI BDF（`hipDeviceGetPCIBusId` が返す `dddd:bb:dd.f`）を `/sys/class/drm/card*/device` シンボリックリンクと厳密照合する。`*-Writeback-*` を除外した非 Writeback コネクタが 1 件以上あり、全件の `enabled` を読み取れて値が `"disabled"`のときに限り `Headless` と判定し、`gfx1201` で `mcu_mtp=2`・`mcu_batch_decode=true`・`mcu_batch_mtp=true`・`mcu_shared_wgp=true` を既定有効化する。画面出力あり（`ConnectedDisplay`）または `/sys/class/drm` 不在・照合不可・空コネクタ等の `Unknown` では安全側で無効化し、起動時に 1 回だけ stderr へ案内を出力する。`SHELF_MCU=1` は画面出力あり GPU でも opt-in で有効化し（警告を 1 回出力、16 WGP ガードは維持）、`SHELF_MCU=0` や不正値は全項目を無効化する。`SHELF_MCU_MTP`・`SHELF_MCU_BATCH_DECODE`・`SHELF_MCU_BATCH_MTP`・`SHELF_MCU_SHARED_WGP` 等の個別環境変数が明示指定された場合は、その項目について個別指定が `SHELF_MCU` に優先する。
+
+貪欲生成のバッチ MTP（2～4 件）は、ホスト側でコピーに必要な 8 トークン以上の一致と指定ドラフト数分の続きが見つかった場合に通常経路へ戻る。共有キャッシュも照合する。GPU 上で完了したラウンドもコピーのクールダウンに算入する。
 
 単一 GPU の GPU-MCU MTP を有効にすると、Executor は制御キュー、命令、カーネル引数、
 固定ホストメモリを初期化時に確保する。サーバーの起動時には一時系列で通常の検証も予熱し、

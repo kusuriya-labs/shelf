@@ -1,4 +1,5 @@
 #include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
+#include <shelf/runtime/gpu_mcu/mcu_policy.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
 
 #include <algorithm>
@@ -70,8 +71,7 @@ bool gpu_mcu_device_supported(int device) noexcept {
 }
 
 bool gpu_mcu_shared_wgp_env_enabled() noexcept {
-    const char* env = std::getenv("SHELF_MCU_SHARED_WGP");
-    return env != nullptr && std::strcmp(env, "1") == 0;
+    return mcu_shared_wgp_resolved_enabled();
 }
 
 GpuMcuSharedWgpCapacity gpu_mcu_compute_shared_wgp_capacity(

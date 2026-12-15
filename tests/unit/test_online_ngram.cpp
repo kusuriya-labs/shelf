@@ -208,7 +208,9 @@ void test_adaptive_cooldown() {
     matcher.record_outcome(0u);
     CHECK(matcher.cooldown_remaining() == 16u);
 
-    for (uint32_t r = 0u; r < 16u; ++r) {
+    matcher.advance_cooldown(4u);
+    CHECK(matcher.cooldown_remaining() == 12u);
+    for (uint32_t r = 0u; r < 12u; ++r) {
         const OnlineNgramProposal during = matcher.propose(3u, false);
         CHECK(!during.hit);
         matcher.ingest(100 + static_cast<int32_t>(r));
@@ -456,6 +458,8 @@ int main(int argc, char** argv) {
     cfg.enabled = true;
     OnlineNgramMatcher hybrid(cfg);
     hybrid.ingest_span(std::vector<int32_t>{1,2,3,4,5,6,7,8,9,1,2,3,4});
+    CHECK(hybrid.peek_long_copy_ready(4u, 1u));
+    CHECK(!hybrid.peek_batch_copy_ready(2u));
     CHECK(!hybrid.propose_hybrid(7, 7, 0.95, 1, false).hit);
     CHECK(hybrid.propose_hybrid(7, 7, 0.8, 4, false).hit);
     CHECK(hybrid.propose(7).way_matches == 1u);
@@ -492,7 +496,22 @@ int main(int argc, char** argv) {
         }
         const auto prep = copy.prepare_hybrid_copy(7, 7, false);
         CHECK(prep.skip_drafter && prep.direct.count == 7 && prep.direct.tokens[6] == 14);
+        CHECK(copy.peek_long_copy_ready(8u, 5u));
+        CHECK(copy.peek_batch_copy_ready(2u));
+        CHECK(!copy.peek_batch_copy_ready(0u));
+        CHECK(!copy.peek_batch_copy_ready(16u));
+        shelf::runtime::SharedNgramCache cache;
+        shelf::runtime::SharedNgramCache::Prefix prefix{0,1,2,3,4,5,6,7};
+        cache.insert(1u, prefix, {});
+        OnlineNgramMatcher peer(cfg);
+        peer.bind_shared_cache(&cache, 2u);
+        peer.ingest_span(prefix);
+        CHECK(peer.peek_batch_copy_ready(2u));
+        CHECK(peer.prepare_hybrid_copy(7u, 2u, false).skip_drafter);
+        CHECK(!copy.peek_long_copy_ready(12u, 5u));
+        CHECK(!copy.peek_long_copy_ready(8u, 64u));
         copy.reset();
+        CHECK(!copy.peek_long_copy_ready(8u, 5u));
         std::array<int32_t, 4> window{8, 9, -1, -1};
         CHECK(copy.extend_draft(std::span(window).first(3), 2, false) == 2);
         CHECK(window[2] == -1 && window[3] == -1 && copy.stats().resumed == 0);

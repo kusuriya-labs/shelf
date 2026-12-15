@@ -13,6 +13,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#if !defined(SHELF_GPU_MCU_HSACO)
+#include <atomic>
+#endif
 
 namespace shelf::runtime::gpu_mcu {
 
@@ -249,6 +252,31 @@ McuKernelVariantDesc make_probe_variant(
     const AqlMemoryPolicy& policy = kMcuAgentAqlPolicy,
     AqlHiddenArgsPolicy hidden_policy = AqlHiddenArgsPolicy::IfFits);
 
+#if !defined(SHELF_GPU_MCU_HSACO)
+constexpr uint32_t gpu_mcu_next_nonzero_generation(uint32_t current) noexcept {
+    return current == 0xFFFFFFFFu ? 1u : (current + 1u);
+}
+
+struct GpuMcuFsmHostOps {
+    void* user_data = nullptr;
+    Result<GpuMcuFsmState*> (*alloc_state)(void* user_data, GpuMcuFsmState** device_out) = nullptr;
+    Status (*free_state)(void* user_data, GpuMcuFsmState* host_state) noexcept = nullptr;
+    Status (*read_device_table)(void* user_data, void* dst, const void* src, std::size_t bytes) = nullptr;
+    Result<uint32_t> (*query_shared_mem_per_block)(void* user_data, int device) = nullptr;
+    Status (*launch_control)(void* user_data, GpuMcuFsmState* host_state,
+                             GpuMcuFsmState* device_state, uint32_t lds_bytes,
+                             bool use_aql_launch) = nullptr;
+    Status (*drain_control)(void* user_data, uint32_t timeout_ms,
+                            bool use_aql_launch) noexcept = nullptr;
+    Status (*drain_workers)(void* user_data, GpuMcuAqlQueue* workers,
+                            uint32_t timeout_ms) noexcept = nullptr;
+    Status (*shutdown_control)(void* user_data, bool use_aql_launch) noexcept = nullptr;
+    uint32_t start_timeout_ms = 2000u;
+    uint32_t stop_timeout_ms = 5000u;
+    uint32_t drain_timeout_ms = 5000u;
+};
+#endif
+
 class GpuMcuFsm {
 public:
     GpuMcuFsm() = default;
@@ -262,6 +290,10 @@ public:
 
     static Result<GpuMcuFsm> create(int device, hipStream_t control_stream);
     static Result<GpuMcuFsm> create_aql(int device, AqlCuMaskView control_cu_mask);
+#if !defined(SHELF_GPU_MCU_HSACO)
+    static Result<GpuMcuFsm> create_with_ops(int device, bool use_aql_launch,
+                                             const GpuMcuFsmHostOps& ops);
+#endif
     static Result<std::size_t> kernel_local_bytes();
     static uint64_t aql_create_count() noexcept;
 
@@ -321,6 +353,47 @@ private:
     uint64_t requested_runs_ = 0;
     bool launched_ = false;
     bool poisoned_ = false;
+#if !defined(SHELF_GPU_MCU_HSACO)
+    GpuMcuFsmHostOps host_ops_{};
+    bool has_host_ops_ = false;
+    bool stop_failed_ = false;
+#endif
 };
+
+#if !defined(SHELF_GPU_MCU_HSACO)
+class GpuMcuFsmResidentController {
+public:
+    GpuMcuFsmResidentController() = default;
+    ~GpuMcuFsmResidentController() noexcept;
+
+    GpuMcuFsmResidentController(const GpuMcuFsmResidentController&) = delete;
+    GpuMcuFsmResidentController& operator=(const GpuMcuFsmResidentController&) = delete;
+
+    Status attach(GpuMcuFsm&& fsm,
+                  std::atomic<uint32_t>* active_fsms,
+                  uint32_t max_resident_fsms = 1u,
+                  GpuMcuAqlQueue* default_workers = nullptr);
+    Status start_resident(GpuMcuAqlQueue* workers = nullptr);
+    Status stop_resident(GpuMcuAqlQueue* workers = nullptr) noexcept;
+    Status shutdown(GpuMcuAqlQueue* workers = nullptr) noexcept;
+
+    uint32_t next_generation() noexcept;
+    Status verify_monotonic_generation(uint32_t candidate_generation) const noexcept;
+    void seed_generation(uint32_t value) noexcept { generation_ = value; }
+    uint32_t current_generation() const noexcept { return generation_; }
+
+    GpuMcuFsm& fsm() noexcept { return fsm_; }
+    const GpuMcuFsm& fsm() const noexcept { return fsm_; }
+    bool counted() const noexcept { return counted_; }
+
+private:
+    GpuMcuFsm fsm_;
+    std::atomic<uint32_t>* active_fsms_ = nullptr;
+    GpuMcuAqlQueue* default_workers_ = nullptr;
+    uint32_t max_resident_fsms_ = 1u;
+    bool counted_ = false;
+    uint32_t generation_ = 0u;
+};
+#endif
 
 }

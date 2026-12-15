@@ -91,12 +91,20 @@ void test_capacity_contract(shelf_test::TestContext& ctx) {
     ctx.check(c_lds.shared_wgp_worker_blocks == 0u && !c_lds.safe_for_shared_wgp,
               "LDS overflow on shared WGP triggers rejection");
 
+    setenv("SHELF_MCU", "0", 1);
     unsetenv("SHELF_MCU_SHARED_WGP");
-    ctx.check(!mcu::gpu_mcu_shared_wgp_env_enabled(), "SHELF_MCU_SHARED_WGP default OFF");
+    ctx.check(!mcu::gpu_mcu_shared_wgp_env_enabled(), "SHELF_MCU_SHARED_WGP OFF under SHELF_MCU=0");
     setenv("SHELF_MCU_SHARED_WGP", "1", 1);
     ctx.check(mcu::gpu_mcu_shared_wgp_env_enabled(), "SHELF_MCU_SHARED_WGP=1 enables opt-in");
     setenv("SHELF_MCU_SHARED_WGP", "0", 1);
     ctx.check(!mcu::gpu_mcu_shared_wgp_env_enabled(), "SHELF_MCU_SHARED_WGP=0 disables opt-in");
+    setenv("SHELF_MCU", "1", 1);
+    unsetenv("SHELF_MCU_SHARED_WGP");
+    ctx.check(mcu::gpu_mcu_shared_wgp_env_enabled(), "SHELF_MCU=1 enables shared WGP by default");
+    setenv("SHELF_MCU_SHARED_WGP", "0", 1);
+    ctx.check(!mcu::gpu_mcu_shared_wgp_env_enabled(), "SHELF_MCU_SHARED_WGP=0 overrides SHELF_MCU=1");
+    unsetenv("SHELF_MCU");
+    unsetenv("SHELF_MCU_SHARED_WGP");
 }
 
 void test_partition_masks(shelf_test::TestContext& ctx) {

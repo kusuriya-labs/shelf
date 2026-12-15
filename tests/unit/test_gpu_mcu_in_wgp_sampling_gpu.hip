@@ -584,7 +584,177 @@ int main() {
                                   static_cast<uint32_t>(smp::InWgpSamplingFallbackReason::DfaDeadEnd),
                           "FSM InWgpMtpAccept Dead-End triggers clean host fallback");
 
-                ctx.check(fsm.shutdown().ok(), "FSM shutdown succeeds");
+                ctx.check(fsm.external_epoch_seen() == 2u,
+                          "FSM tracks external_epoch_seen == 2 before stop/restart");
+                ctx.check(fsm.stop(&queue).ok(), "FSM stop succeeds before monotonic restart");
+                ctx.check(fsm.external_epoch_seen() == 2u,
+                          "FSM preserves external_epoch_seen == 2 across stop");
+                ctx.check(fsm.start().ok(), "FSM monotonic restart succeeds");
+                run_fsm_accept(3u, {5, 0, 2}, cand_all, s_cfg);
+                ctx.check(h_sig[2] == 0u && h_acc_out->fallback_to_host == 0u &&
+                              h_acc_out->accepted_drafts == 2u && fsm.external_epoch_seen() == 3u,
+                          "FSM monotonic restart executes epoch=3 cleanly without epoch reset");
+
+                {
+                    smp::InWgpSamplingState stoch_s{};
+                    stoch_s.layout.history_ring_len = kRingLen;
+                    stoch_s.layout.penalty_table_entries = 64u;
+                    stoch_s.layout.scratch_bytes = 16384u;
+                    stoch_s.layout.lds_budget_bytes = smp::kInWgpSamplingLdsBudgetBytes;
+                    stoch_s.presence.presence_penalty = 1.0f;
+                    stoch_s.dry.enabled = 1u;
+                    stoch_s.dry.multiplier = 0.8f;
+                    stoch_s.dry.base = 1.75f;
+                    stoch_s.dry.allowed_length = 2u;
+                    stoch_s.dry.max_match_len = 16u;
+                    stoch_s.dry.penalty_cap_milli = 10000u;
+                    stoch_s.host_fallback_enabled = 1u;
+                    stoch_s.in_wgp_execution_allowed = 1u;
+                    stoch_s.vocab_size = 1024u;
+                    stoch_s.history_ring_len = kRingLen;
+                    stoch_s.presence_bitset_words = 32u;
+                    stoch_s.max_rows = 4u;
+                    stoch_s.max_unique = 8u;
+
+                    std::vector<int32_t> s_ring(kRingLen, -1);
+                    std::vector<uint32_t> s_bits(32u, 0u);
+                    for (int32_t tok : {10, 20, 30, 10, 20}) {
+                        smp::in_wgp_history_ring_push(s_ring.data(), kRingLen, stoch_s.history_total_steps, tok);
+                        smp::presence_bitset_set(s_bits.data(), 32u, 1024u, tok);
+                    }
+                    std::vector<float> s_logits(4u * 1024u, -3.0f);
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        for (uint32_t i = 0u; i < 64u; ++i) {
+                            s_logits[r * 1024u + i] = 4.0f - static_cast<float>(i) * 0.08f + static_cast<float>(r) * 0.01f;
+                        }
+                    }
+
+                    bool topk_all_match = true;
+                    for (uint64_t seed : {1ull, 42ull, 2026ull}) {
+                        for (uint32_t row = 0u; row < 3u; ++row) {
+                            smp::InWgpSamplingState st = stoch_s;
+                            st.stochastic.temperature = 0.7f;
+                            st.stochastic.top_p = 0.95f;
+                            st.stochastic.top_k = 20u;
+                            st.stochastic.min_p = 0.02f;
+                            st.stochastic.seed = seed;
+                            st.stochastic.sample_index = 10u;
+
+                            const std::vector<int32_t> full_sp{12, 14};
+                            const std::vector<int32_t> sp(full_sp.begin(), full_sp.begin() + row);
+                            const auto gpu_r = run_gpu_step(
+                                st, s_ring, s_bits, s_logits, {}, {}, sp, row, 0u, 8u);
+                            st.history_ring = s_ring.data();
+                            st.presence_bitset = s_bits.data();
+                            st.stochastic.sample_index = 10u + row;
+                            const auto cpu_r = smp::in_wgp_sample_candidates_cpu(
+                                st, 0u, sp.empty() ? nullptr : sp.data(), row,
+                                s_logits.data() + row * 1024u, nullptr, 1024u);
+                            if (gpu_r.fallback_to_host != 0u || cpu_r.fallback_to_host != 0u ||
+                                gpu_r.token_id != cpu_r.token_id ||
+                                std::fabs(gpu_r.best_logit - cpu_r.best_logit) > 1e-6f) {
+                                topk_all_match = false;
+                            }
+                        }
+                    }
+                    ctx.check(topk_all_match,
+                              "Stochastic top_k=20 + top_p + min_p + presence + DRY GPU == CPU bit-exact");
+
+                    bool full_all_match = true;
+                    for (uint64_t seed : {7ull, 99ull}) {
+                        smp::InWgpSamplingState st = stoch_s;
+                        st.stochastic.temperature = 0.8f;
+                        st.stochastic.top_p = 0.9f;
+                        st.stochastic.top_k = 0u;
+                        st.stochastic.min_p = 0.05f;
+                        st.stochastic.seed = seed;
+                        st.stochastic.sample_index = 3u;
+
+                        const auto gpu_r = run_gpu_step(
+                            st, s_ring, s_bits, s_logits, {}, {}, {}, 1u, 0u, 8u);
+                        st.history_ring = s_ring.data();
+                        st.presence_bitset = s_bits.data();
+                        st.stochastic.sample_index = 4u;
+                        const auto cpu_r = smp::in_wgp_sample_candidates_cpu(
+                            st, 0u, nullptr, 0u, s_logits.data() + 1024u, nullptr, 1024u);
+                        if (gpu_r.fallback_to_host != 0u || cpu_r.fallback_to_host != 0u ||
+                            gpu_r.token_id != cpu_r.token_id) {
+                            full_all_match = false;
+                        }
+                    }
+                    ctx.check(full_all_match,
+                              "Stochastic full-vocab (top_k=0) top_p + min_p + presence + DRY GPU == CPU");
+
+                    std::vector<float> tied_logits(4u * 1024u, 2.5f);
+                    smp::InWgpSamplingState tied_st = stoch_s;
+                    tied_st.presence.presence_penalty = 0.0f;
+                    tied_st.dry.enabled = 0u;
+                    tied_st.stochastic.temperature = 0.6f;
+                    tied_st.stochastic.top_p = 0.95f;
+                    tied_st.stochastic.top_k = 20u;
+                    tied_st.stochastic.seed = 12345ull;
+                    tied_st.stochastic.sample_index = 0u;
+                    const auto gpu_tied = run_gpu_step(
+                        tied_st, s_ring, s_bits, tied_logits, {}, {}, {}, 0u, 0u, 8u);
+                    tied_st.history_ring = s_ring.data();
+                    tied_st.presence_bitset = s_bits.data();
+                    const auto cpu_tied = smp::in_wgp_sample_candidates_cpu(
+                        tied_st, 0u, nullptr, 0u, tied_logits.data(), nullptr, 1024u);
+                    ctx.check(gpu_tied.fallback_to_host == 0u && cpu_tied.fallback_to_host == 0u &&
+                                  gpu_tied.token_id == cpu_tied.token_id &&
+                                  gpu_tied.token_id >= 0 && gpu_tied.token_id < 20,
+                              "Stochastic top_k=20 radix tie-fallback GPU == CPU bit-exact");
+
+                    smp::InWgpSamplingState budget_ln = stoch_s;
+                    budget_ln.layout.history_ring_len = smp::kInWgpDefaultHistoryRingLen;
+                    budget_ln.history_ring_len = smp::kInWgpDefaultHistoryRingLen;
+                    budget_ln.presence.penalty_last_n = 4096u;
+                    budget_ln.stochastic.temperature = 0.7f;
+                    budget_ln.stochastic.top_k = 0u;
+                    budget_ln.stochastic.top_p = 0.95f;
+                    std::vector<int32_t> big_ring(smp::kInWgpDefaultHistoryRingLen, -1);
+                    const auto gpu_ln = run_gpu_step(
+                        budget_ln, big_ring, s_bits, s_logits, {}, {}, {}, 0u, 0u, 8u);
+                    ctx.check(gpu_ln.fallback_to_host == 1u &&
+                                  gpu_ln.fallback_reason ==
+                                      static_cast<uint32_t>(smp::InWgpSamplingFallbackReason::SamplingBudgetExceeded),
+                              "GPU full-vocab top_k=0 + penalty_last_n=4096 falls back with SamplingBudgetExceeded");
+
+                    smp::InWgpSamplingState budget_fr = budget_ln;
+                    budget_fr.stochastic.top_k = 256u;
+                    budget_fr.presence.presence_penalty = 0.0f;
+                    budget_fr.presence.frequency_penalty = 0.5f;
+                    budget_fr.presence.penalty_last_n = 0u;
+                    const auto gpu_fr = run_gpu_step(
+                        budget_fr, big_ring, s_bits, s_logits, {}, {}, {}, 0u, 0u, 8u);
+                    ctx.check(gpu_fr.fallback_to_host == 1u &&
+                                  gpu_fr.fallback_reason ==
+                                      static_cast<uint32_t>(smp::InWgpSamplingFallbackReason::SamplingBudgetExceeded),
+                              "GPU full-vocab top_k=256 + frequency_penalty!=0 falls back with SamplingBudgetExceeded");
+
+                    smp::InWgpSamplingState high_rej = stoch_s;
+                    high_rej.presence.presence_penalty = 0.0f;
+                    high_rej.dry.enabled = 0u;
+                    high_rej.stochastic.temperature = 1.0f;
+                    high_rej.stochastic.top_k = 0u;
+                    high_rej.stochastic.top_p = 1e-4f;
+                    high_rej.stochastic.min_p = 0.0f;
+                    high_rej.stochastic.seed = 2026u;
+                    high_rej.stochastic.sample_index = 0u;
+                    const auto gpu_rej = run_gpu_step(
+                        high_rej, s_ring, s_bits, tied_logits, {}, {}, {}, 0u, 0u, 8u);
+                    high_rej.history_ring = s_ring.data();
+                    high_rej.presence_bitset = s_bits.data();
+                    const auto cpu_rej = smp::in_wgp_sample_candidates_cpu(
+                        high_rej, 0u, nullptr, 0u, tied_logits.data(), nullptr, 1024u);
+                    ctx.check(gpu_rej.fallback_to_host == 1u && cpu_rej.fallback_to_host == 1u &&
+                                  gpu_rej.fallback_reason == cpu_rej.fallback_reason &&
+                                  gpu_rej.fallback_reason ==
+                                      static_cast<uint32_t>(smp::InWgpSamplingFallbackReason::SamplingBudgetExceeded),
+                              "GPU high-rejection full-vocab sampling hits 32-attempt cap and matches CPU");
+                }
+
+                ctx.check(fsm.shutdown(&queue).ok(), "FSM shutdown succeeds");
                 ctx.check(queue.shutdown().ok(), "queue shutdown succeeds");
 
                 (void)hipFree(vram_ka);

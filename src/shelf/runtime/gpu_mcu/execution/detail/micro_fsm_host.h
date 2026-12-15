@@ -37,6 +37,9 @@ void GpuMcuFsm::move_from(GpuMcuFsm& other) noexcept {
     requested_runs_ = other.requested_runs_;
     launched_ = other.launched_;
     poisoned_ = other.poisoned_;
+    host_ops_ = other.host_ops_;
+    has_host_ops_ = other.has_host_ops_;
+    stop_failed_ = other.stop_failed_;
     other.device_ = -1;
     other.host_allocation_ = nullptr;
     other.host_state_ = nullptr;
@@ -48,6 +51,9 @@ void GpuMcuFsm::move_from(GpuMcuFsm& other) noexcept {
     other.requested_runs_ = 0;
     other.launched_ = false;
     other.poisoned_ = false;
+    other.host_ops_ = GpuMcuFsmHostOps{};
+    other.has_host_ops_ = false;
+    other.stop_failed_ = false;
 }
 
 Result<std::size_t> GpuMcuFsm::kernel_local_bytes() {
@@ -144,6 +150,41 @@ Result<GpuMcuFsm> GpuMcuFsm::create_aql(int device, AqlCuMaskView control_cu_mas
     return out;
 }
 
+Result<GpuMcuFsm> GpuMcuFsm::create_with_ops(int device, bool use_aql_launch,
+                                             const GpuMcuFsmHostOps& ops) {
+    if (device < 0) {
+        return Status::invalid_argument("device must be >= 0", __FILE__, __LINE__);
+    }
+    if (ops.alloc_state == nullptr || ops.free_state == nullptr ||
+        ops.read_device_table == nullptr || ops.query_shared_mem_per_block == nullptr ||
+        ops.launch_control == nullptr || ops.drain_control == nullptr ||
+        ops.shutdown_control == nullptr) {
+        return Status::invalid_argument("incomplete fsm host ops", __FILE__, __LINE__);
+    }
+    GpuMcuFsmState* dev = nullptr;
+    auto alloc_res = ops.alloc_state(ops.user_data, &dev);
+    if (!alloc_res.ok()) return alloc_res.status();
+    GpuMcuFsmState* host_state = alloc_res.release();
+    if (host_state == nullptr) {
+        return Status::invalid_state("null host state from ops", __FILE__, __LINE__);
+    }
+    *host_state = GpuMcuFsmState{};
+
+    GpuMcuFsm out;
+    out.device_ = device;
+    out.host_allocation_ = host_state;
+    out.host_state_ = host_state;
+    out.device_state_ = dev != nullptr ? dev : host_state;
+    out.control_stream_ = nullptr;
+    out.use_aql_launch_ = use_aql_launch;
+    out.host_ops_ = ops;
+    out.has_host_ops_ = true;
+    if (use_aql_launch) {
+        g_gpu_mcu_fsm_aql_create_count.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return out;
+}
+
 Status GpuMcuFsm::configure(const GpuMcuFsmConfig& config) {
     if (host_state_ == nullptr) {
         return Status::invalid_state("fsm not created", __FILE__, __LINE__);
@@ -216,9 +257,15 @@ Status GpuMcuFsm::configure(const GpuMcuFsmConfig& config) {
     std::vector<McuKernargSourceDesc> sources(config.kernarg_source_count);
     std::vector<McuKernelVariantDesc> variants(config.variant_count);
     std::vector<McuPlanNode> nodes(config.node_count);
-    const auto read_table = [](auto& host, const auto* device) {
-        return host.empty() || hipMemcpy(host.data(), device, host.size() * sizeof(*device),
-                                          hipMemcpyDefault) == hipSuccess;
+    const auto read_table = [this](auto& host, const auto* device) {
+        if (host.empty()) return true;
+        if (has_host_ops_) {
+            return host_ops_.read_device_table(
+                host_ops_.user_data, host.data(), device,
+                host.size() * sizeof(*device)).ok();
+        }
+        return hipMemcpy(host.data(), device, host.size() * sizeof(*device),
+                         hipMemcpyDefault) == hipSuccess;
     };
     if (!read_table(sources, config.kernarg_sources) || !read_table(variants, config.variants) ||
         !read_table(nodes, config.plan)) {
@@ -317,12 +364,20 @@ Status GpuMcuFsm::configure(const GpuMcuFsmConfig& config) {
                 "retained templates exceed the LDS budget", __FILE__, __LINE__);
         }
     }
-    hipDeviceProp_t prop{};
-    if (hipGetDeviceProperties(&prop, device_) != hipSuccess) {
-        return Status::hip_error("hipGetDeviceProperties", "query failed",
-                                 __FILE__, __LINE__);
+    std::size_t shared_mem_per_block = 0u;
+    if (has_host_ops_) {
+        auto shmem_res = host_ops_.query_shared_mem_per_block(host_ops_.user_data, device_);
+        if (!shmem_res.ok()) return shmem_res.status();
+        shared_mem_per_block = shmem_res.value();
+    } else {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, device_) != hipSuccess) {
+            return Status::hip_error("hipGetDeviceProperties", "query failed",
+                                     __FILE__, __LINE__);
+        }
+        shared_mem_per_block = prop.sharedMemPerBlock;
     }
-    if (config.lds_budget_bytes > prop.sharedMemPerBlock) {
+    if (config.lds_budget_bytes > shared_mem_per_block) {
         return Status::invalid_argument("LDS budget exceeds device limit",
                                         __FILE__, __LINE__);
     }
@@ -425,12 +480,26 @@ Status GpuMcuFsm::start() {
     s->doorbell_count = 0u;
     s->max_ahead = 0u;
     s->wrap_count = 0u;
-    s->external_epoch_seen = 0u;
     s->log_head = 0u;
     s->run_ctx = GpuMcuFsmRunContext{};
     requested_runs_ = 0u;
     std::atomic_thread_fence(std::memory_order_release);
-    if (use_aql_launch_) {
+    if (has_host_ops_) {
+        constexpr uint32_t kLaunchPending = 2u;
+        std::atomic_ref<uint32_t> started(host_state_->started);
+        if (use_aql_launch_) {
+            started.store(kLaunchPending, std::memory_order_release);
+        }
+        const Status sub = host_ops_.launch_control(
+            host_ops_.user_data, host_state_, device_state_, lds_bytes_,
+            use_aql_launch_);
+        if (!sub.ok()) {
+            if (use_aql_launch_) {
+                started.store(0u, std::memory_order_release);
+            }
+            return sub;
+        }
+    } else if (use_aql_launch_) {
         const GpuAqlKernelMetadata& meta = control_code_.metadata();
         unsigned char* slot = control_kernarg_.slot(0);
         std::memset(slot, 0, control_kernarg_.slot_stride);
@@ -469,8 +538,9 @@ Status GpuMcuFsm::start() {
         }
     }
     launched_ = true;
+    const uint32_t start_timeout_ms = has_host_ops_ ? host_ops_.start_timeout_ms : 2000u;
     const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(start_timeout_ms);
     while (!running()) {
         if (std::chrono::steady_clock::now() >= deadline) {
             poisoned_ = true;
@@ -653,40 +723,71 @@ Status GpuMcuFsm::wait_stopped(uint32_t timeout_ms) {
 }
 
 Status GpuMcuFsm::stop(GpuMcuAqlQueue* workers) noexcept {
-    if (host_state_ == nullptr || !launched_) return Status::make_ok();
+    if (host_state_ == nullptr) return Status::make_ok();
+    if (stop_failed_) {
+        return Status::invalid_state(
+            "mcu fsm stop/barrier previously failed; retaining GPU resources",
+            __FILE__, __LINE__);
+    }
+    if (!launched_) return Status::make_ok();
     Status first = Status::make_ok();
     auto note = [&](Status s) {
         if (!s.ok() && first.ok()) first = s;
     };
+    const uint32_t stop_timeout_ms = has_host_ops_ ? host_ops_.stop_timeout_ms : 5000u;
+    const uint32_t drain_timeout_ms = has_host_ops_ ? host_ops_.drain_timeout_ms : 5000u;
     note(request_stop());
-    Status stopped = wait_stopped(5000);
+    Status stopped = wait_stopped(stop_timeout_ms);
     if (!stopped.ok()) {
         poisoned_ = true;
         note(request_stop());
-        stopped = wait_stopped(5000);
+        stopped = wait_stopped(stop_timeout_ms);
     }
     if (!stopped.ok()) {
+        stop_failed_ = true;
         return Status::invalid_state(
             "mcu fsm did not stop; refusing to release resources while the "
             "device loop is alive",
             __FILE__, __LINE__);
     }
-    if (use_aql_launch_) {
-        const auto drained = control_queue_.drain_after_producer_stop(5000u);
+    if (has_host_ops_) {
+        const auto drained = host_ops_.drain_control(
+            host_ops_.user_data, drain_timeout_ms, use_aql_launch_);
         if (!drained.ok()) {
             poisoned_ = true;
+            stop_failed_ = true;
             return drained;
         }
-    } else if (hipStreamSynchronize(control_stream_) != hipSuccess) {
-        poisoned_ = true;
-        return Status::hip_error("hipStreamSynchronize(fsm)", "sync failed",
-                                 __FILE__, __LINE__);
-    }
-    if (workers != nullptr) {
-        const auto drained = workers->drain_after_producer_stop(5000u);
-        if (!drained.ok()) {
+        if (workers != nullptr && host_ops_.drain_workers != nullptr) {
+            const auto w_drained = host_ops_.drain_workers(
+                host_ops_.user_data, workers, drain_timeout_ms);
+            if (!w_drained.ok()) {
+                poisoned_ = true;
+                stop_failed_ = true;
+                return w_drained;
+            }
+        }
+    } else {
+        if (use_aql_launch_) {
+            const auto drained = control_queue_.drain_after_producer_stop(5000u);
+            if (!drained.ok()) {
+                poisoned_ = true;
+                stop_failed_ = true;
+                return drained;
+            }
+        } else if (hipStreamSynchronize(control_stream_) != hipSuccess) {
             poisoned_ = true;
-            return drained;
+            stop_failed_ = true;
+            return Status::hip_error("hipStreamSynchronize(fsm)", "sync failed",
+                                     __FILE__, __LINE__);
+        }
+        if (workers != nullptr) {
+            const auto drained = workers->drain_after_producer_stop(5000u);
+            if (!drained.ok()) {
+                poisoned_ = true;
+                stop_failed_ = true;
+                return drained;
+            }
         }
     }
     launched_ = false;
@@ -695,6 +796,11 @@ Status GpuMcuFsm::stop(GpuMcuAqlQueue* workers) noexcept {
 
 Status GpuMcuFsm::shutdown(GpuMcuAqlQueue* workers) noexcept {
     if (host_state_ == nullptr) return Status::make_ok();
+    if (stop_failed_) {
+        return Status::invalid_state(
+            "mcu fsm stop/barrier previously failed; refusing to free GPU resources",
+            __FILE__, __LINE__);
+    }
     Status first = Status::make_ok();
     auto note = [&](Status s) {
         if (!s.ok() && first.ok()) first = s;
@@ -707,16 +813,131 @@ Status GpuMcuFsm::shutdown(GpuMcuAqlQueue* workers) noexcept {
     host_allocation_ = nullptr;
     host_state_ = nullptr;
     device_state_ = nullptr;
-    if (host != nullptr && hipFreeHost(host) != hipSuccess) {
-        note(Status::hip_error("hipFreeHost(fsm state)", "free failed", __FILE__,
-                               __LINE__));
-    }
-    if (use_aql_launch_) {
-        note(control_code_.shutdown());
-        note(control_queue_.shutdown());
-        control_kernarg_ = GpuMcuKernargRegion{};
+    if (has_host_ops_) {
+        const auto ops = host_ops_;
+        const bool was_aql = use_aql_launch_;
+        host_ops_ = GpuMcuFsmHostOps{};
+        has_host_ops_ = false;
         use_aql_launch_ = false;
+        control_kernarg_ = GpuMcuKernargRegion{};
+        if (host != nullptr) {
+            note(ops.free_state(ops.user_data, static_cast<GpuMcuFsmState*>(host)));
+        }
+        note(ops.shutdown_control(ops.user_data, was_aql));
+    } else {
+        if (host != nullptr && hipFreeHost(host) != hipSuccess) {
+            note(Status::hip_error("hipFreeHost(fsm state)", "free failed", __FILE__,
+                                   __LINE__));
+        }
+        if (use_aql_launch_) {
+            note(control_code_.shutdown());
+            note(control_queue_.shutdown());
+            control_kernarg_ = GpuMcuKernargRegion{};
+            use_aql_launch_ = false;
+        }
     }
     poisoned_ = false;
+    stop_failed_ = false;
     return first;
+}
+
+GpuMcuFsmResidentController::~GpuMcuFsmResidentController() noexcept {
+    (void)shutdown();
+}
+
+Status GpuMcuFsmResidentController::attach(GpuMcuFsm&& fsm,
+                                           std::atomic<uint32_t>* active_fsms,
+                                           uint32_t max_resident_fsms,
+                                           GpuMcuAqlQueue* default_workers) {
+    if (!fsm.valid() || active_fsms == nullptr || max_resident_fsms == 0u) {
+        return Status::invalid_argument("invalid resident controller attach args",
+                                        __FILE__, __LINE__);
+    }
+    if (fsm_.valid()) {
+        return Status::invalid_state("resident controller already attached",
+                                     __FILE__, __LINE__);
+    }
+    fsm_ = std::move(fsm);
+    active_fsms_ = active_fsms;
+    default_workers_ = default_workers;
+    max_resident_fsms_ = max_resident_fsms;
+    counted_ = false;
+    generation_ = 0u;
+    return Status::make_ok();
+}
+
+Status GpuMcuFsmResidentController::start_resident(GpuMcuAqlQueue* workers) {
+    if (!fsm_.valid() || active_fsms_ == nullptr) {
+        return Status::invalid_state("resident controller not attached",
+                                     __FILE__, __LINE__);
+    }
+    if (fsm_.poisoned()) {
+        return Status::invalid_state("resident fsm is poisoned", __FILE__, __LINE__);
+    }
+    if (counted_ || fsm_.launched()) {
+        return Status::invalid_state("resident fsm already started", __FILE__, __LINE__);
+    }
+    uint32_t cur = active_fsms_->load(std::memory_order_acquire);
+    for (;;) {
+        if (cur >= max_resident_fsms_) {
+            return Status::invalid_state("resident fsm cap exceeded", __FILE__, __LINE__);
+        }
+        if (active_fsms_->compare_exchange_weak(
+                cur, cur + 1u, std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            break;
+        }
+    }
+    counted_ = true;
+    const Status st = fsm_.start();
+    if (!st.ok()) {
+        const Status rel = stop_resident(workers != nullptr ? workers : default_workers_);
+        return rel.ok() ? st : rel;
+    }
+    return Status::make_ok();
+}
+
+Status GpuMcuFsmResidentController::stop_resident(GpuMcuAqlQueue* workers) noexcept {
+    if (!fsm_.valid()) return Status::make_ok();
+    GpuMcuAqlQueue* eff_workers = workers != nullptr ? workers : default_workers_;
+    const Status st = fsm_.stop(eff_workers);
+    if (!st.ok()) {
+        return st;
+    }
+    if (counted_) {
+        counted_ = false;
+        if (active_fsms_ != nullptr) {
+            active_fsms_->fetch_sub(1u, std::memory_order_release);
+        }
+    }
+    return Status::make_ok();
+}
+
+Status GpuMcuFsmResidentController::shutdown(GpuMcuAqlQueue* workers) noexcept {
+    if (!fsm_.valid()) return Status::make_ok();
+    GpuMcuAqlQueue* eff_workers = workers != nullptr ? workers : default_workers_;
+    const Status st = stop_resident(eff_workers);
+    if (!st.ok()) return st;
+    return fsm_.shutdown(eff_workers);
+}
+
+uint32_t GpuMcuFsmResidentController::next_generation() noexcept {
+    generation_ = gpu_mcu_next_nonzero_generation(generation_);
+    return generation_;
+}
+
+Status GpuMcuFsmResidentController::verify_monotonic_generation(
+    uint32_t candidate_generation) const noexcept {
+    if (candidate_generation == 0u) {
+        return Status::invalid_state("zero generation rejected", __FILE__, __LINE__);
+    }
+    if (generation_ == 0u) {
+        return Status::make_ok();
+    }
+    const uint32_t delta = candidate_generation - generation_;
+    if (delta == 0u || delta >= 0x80000000u) {
+        return Status::invalid_state("non-monotonic or reset generation rejected",
+                                     __FILE__, __LINE__);
+    }
+    return Status::make_ok();
 }

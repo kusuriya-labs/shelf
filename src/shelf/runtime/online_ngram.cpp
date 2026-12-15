@@ -196,6 +196,61 @@ uint32_t OnlineNgramMatcher::match_backward_len(uint64_t end_pos, uint64_t cand_
     return len;
 }
 
+bool OnlineNgramMatcher::peek_batch_copy_ready(uint32_t drafts) const noexcept {
+    const uint32_t required = std::max(8u, effective_min_match(false));
+    if (drafts == 0u || drafts > (config_.num_drafts ? std::min(15u, config_.num_drafts) : 15u) ||
+        std::max(config_.max_match, effective_min_match(false)) < required) return false;
+    return peek_long_copy_ready(required, drafts);
+}
+
+bool OnlineNgramMatcher::peek_long_copy_ready(uint32_t min_match,
+                                              uint32_t min_avail) const noexcept {
+    if (!config_.enabled || !initialized_ || cooldown_remaining_ != 0u || min_avail == 0u) {
+        return false;
+    }
+    const uint32_t req_match = std::max<uint32_t>(4u, min_match);
+    if (ring_.size() < kWindowCapacity ||
+        buckets4_.size() < static_cast<std::size_t>(kBucketCount) * kBucketWays) {
+        return false;
+    }
+    if (shared_ && req_match <= SharedNgramCache::kPrefix &&
+        min_avail <= SharedNgramCache::kSuffix && total_tokens_ >= SharedNgramCache::kPrefix &&
+        total_tokens_ > effective_min_match(false) && config_.max_match >= SharedNgramCache::kPrefix) {
+        SharedNgramCache::Prefix prefix;
+        for (uint32_t i = 0u; i < prefix.size(); ++i) {
+            prefix[i] = ring_[(total_tokens_ - prefix.size() + i) & kWindowMask];
+        }
+        if (shared_->find(owner_, prefix)) return true;
+    }
+    if (total_tokens_ < static_cast<uint64_t>(req_match) + 1u) return false;
+    const uint64_t end_pos = total_tokens_ - 1u;
+    const uint64_t oldest_valid =
+        total_tokens_ > kWindowCapacity ? (total_tokens_ - kWindowCapacity) : 0u;
+    const uint32_t max_match = std::max(req_match, config_.max_match);
+    if (cursor_limit_ != 0u && cursor_context_ == total_tokens_ &&
+        cursor_source_ > oldest_valid && cursor_source_ < cursor_limit_ &&
+        cursor_limit_ - cursor_source_ >= min_avail &&
+        match_backward_len(end_pos, cursor_source_ - 1u, oldest_valid, max_match) >= req_match) {
+        return true;
+    }
+    if (end_pos < 3u) return false;
+    const uint32_t idx4 = bucket_index_4(
+        ring_[(end_pos - 3u) & kWindowMask], ring_[(end_pos - 2u) & kWindowMask],
+        ring_[(end_pos - 1u) & kWindowMask], ring_[end_pos & kWindowMask]);
+    const uint32_t* bucket = &buckets4_[static_cast<std::size_t>(idx4) * kBucketWays];
+    for (uint32_t w = 0u; w < kBucketWays; ++w) {
+        const uint32_t encoded = bucket[w];
+        if (encoded == 0u) break;
+        const uint64_t cand_pos = static_cast<uint64_t>(encoded) - 1u;
+        if (cand_pos >= end_pos || cand_pos < oldest_valid) continue;
+        if (end_pos - cand_pos < min_avail) continue;
+        if (match_backward_len(end_pos, cand_pos, oldest_valid, max_match) >= req_match) {
+            return true;
+        }
+    }
+    return false;
+}
+
 OnlineNgramProposal OnlineNgramMatcher::propose(uint32_t num_drafts, bool stochastic) {
     matches_ = 0u;
     OnlineNgramProposal out{};
@@ -208,10 +263,7 @@ OnlineNgramProposal OnlineNgramMatcher::propose(uint32_t num_drafts, bool stocha
     ++stats_.rounds;
 
     const bool cooling = cooldown_remaining_ != 0u;
-    if (cooling) {
-        --cooldown_remaining_;
-        ++stats_.cooldown_skips;
-    }
+    advance_cooldown(1u);
 
     ensure_storage();
     const uint32_t min_match = effective_min_match(stochastic);

@@ -1607,8 +1607,13 @@ void run_multireq_autonomous_int8_burst_lifecycle(
         setenv("SHELF_QWEN4_35B_MEGAKERNEL", "1", 1);
         setenv("SHELF_QWEN4_35B_BATCH_MEGAKERNEL", "1", 1);
         setenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL", "1", 1);
-        if (route == Route::Default) unsetenv("SHELF_MCU_BATCH_DECODE");
-        else setenv("SHELF_MCU_BATCH_DECODE", register_mega ? "1" : "0", 1);
+        if (route == Route::Default) {
+            setenv("SHELF_MCU", "0", 1);
+            unsetenv("SHELF_MCU_BATCH_DECODE");
+        } else {
+            unsetenv("SHELF_MCU");
+            setenv("SHELF_MCU_BATCH_DECODE", register_mega ? "1" : "0", 1);
+        }
         setenv("SHELF_MCU_BATCH_BURST", route == Route::McuSingle ? "1" : "8", 1);
         setenv("SHELF_MCU_SHARED_WGP", shared_wgp ? "1" : "0", 1);
 
@@ -1810,6 +1815,7 @@ void run_multireq_autonomous_int8_burst_lifecycle(
                cancel_mcu.generated[0].size() == 9u && cancel_mcu.generated == cancel_ref.generated &&
                !cancel_mcu.leaked_kv_pages && !cancel_mcu.leaked_seq_slots && !cancel_mcu.leaked_gdn_slots,
                "cancel and reuse retain survivor tokens and release resources");
+    unsetenv("SHELF_MCU");
     setenv("SHELF_MCU_BATCH_DECODE", "0", 1);
     setenv("SHELF_MCU_SHARED_WGP", "0", 1);
     unsetenv("SHELF_MCU_BATCH_BURST");

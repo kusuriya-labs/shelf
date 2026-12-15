@@ -1,10 +1,10 @@
-# GPU-MCU の形式検証（Lean 4 Stage A / Stage B）
+# GPU-MCU の形式検証（Lean 4 Stage A / Stage B / Stage C）
 
 `formal/gpu_mcu/` では、GPU-MCU 実行基盤の安全契約を `lean-toolchain` に固定した Lean 4 v4.36.0 と同梱ライブラリ（`Init` / `Std` / `Lean.Data.Json`）のみで機械証明する。Mathlib や GPU は不要で、CPU のみで検証できる。
 
-Stage A は AQL リング、完了番号の周回、協調起動の容量、連鎖カウンタと引数領域を扱う。Stage B は、ホストの介入なしで動く P2P 分散バリア、複数リクエストの同時デコード、WGP 内の制約付きサンプリングをモデル化する。
+Stage A は AQL リング、完了番号の周回、協調起動の容量、連鎖カウンタと引数領域を扱う。Stage B は、ホストの介入なしで動く P2P 分散バリア、複数リクエストの同時デコード、WGP 内の制約付きサンプリングをモデル化する。Stage C は、永続 `GpuMcuFsm` の起動・再利用・停止・制御/ワーカー両キューの AQL バリア完了後の解放、`poisoned_` 状態の吸収性、原子的常駐数 `active_fsms` の単一減算、非ゼロ 32-bit 世代番号周回をモデル化する。
 
-`shelf-mcu-cert` は入力した計画を検査する。`verify` と `verify-batch` は `checkPlan` を呼ぶ。Stage B の各コマンドは `checkStageB` を通じて `checkP2pPlan`、`checkMultiReqPlan`、`checkSamplingPlan` のいずれかを呼ぶ。受理した計画が対応する安全条件を満たすことを `checkStageB_sound` が保証する。`constants` は ABI とモデルの定数を JSON で出力する。
+`shelf-mcu-cert` は入力した計画や実行トレースを検査する。`verify` と `verify-batch` は `checkPlan` を呼ぶ。Stage B の各コマンドは `checkStageB` を通じて `checkP2pPlan`、`checkMultiReqPlan`、`checkSamplingPlan` のいずれかを呼ぶ。Stage C の `check-fsm-lifecycle` は `checkStageC` を通じて `checkFsmLifecycleTrace` を呼び、受理した実行トレースが永続 FSM ライフサイクル契約を満たすことを `checkStageC_sound` が保証する。`constants` は ABI とモデルの定数を JSON で出力する。
 
 ## 実行手順
 
@@ -22,10 +22,12 @@ cert=formal/gpu_mcu/.lake/build/bin/shelf-mcu-cert
 "$cert" check-p2p formal/gpu_mcu/fixtures/p2p_tp4_valid.json
 "$cert" check-multireq formal/gpu_mcu/fixtures/multireq_c4_valid.json
 "$cert" check-sampling formal/gpu_mcu/fixtures/inwgp_sampling_valid.json
+"$cert" check-fsm-lifecycle formal/gpu_mcu/fixtures/fsm_lifecycle_reuse_valid.json
+"$cert" check-fsm-lifecycle formal/gpu_mcu/fixtures/fsm_lifecycle_poisoned_valid.json
 pytest tests/unit/test_gpu_mcu_lean_verify.py
 ```
 
-各検証コマンドは受理時に標準出力へ `VERIFIED`（Stage B は `VERIFIED_P2P` / `VERIFIED_MULTIREQ` / `VERIFIED_SAMPLING`）を出し、終了コード 0 を返す。契約違反は標準エラーへ `REJECTED` を出して 1、引数、読み込み、JSON 構文、スキーマのエラーは 2 を返す。`verify-batch` は指定順に各入力を検査し、最大の終了コードを返す。
+各検証コマンドは受理時に標準出力へ `VERIFIED`（Stage B は `VERIFIED_P2P` / `VERIFIED_MULTIREQ` / `VERIFIED_SAMPLING`、Stage C は `VERIFIED_FSM_LIFECYCLE`）を出し、終了コード 0 を返す。契約違反は標準エラーへ `REJECTED` を出して 1、引数、読み込み、JSON 構文、スキーマのエラーは 2 を返す。`verify-batch` は指定順に各入力を検査し、最大の終了コードを返す。
 
 ## Stage A の入力（`verify` / `verify-batch`）
 
@@ -79,7 +81,7 @@ Stage A と同じ文字コード、サイズ上限、十進表記、キーの重
 
 共有の可否は埋め込み HSACO の各シンボルについて検査する。256 スレッドは SIMD 当たり 2 ウェーブを使う。制御側の動的 LDS 2 KiB を加えてから LDS を 1 KiB、VGPR を 24 個単位で切り上げる。SIMD 当たり 16 ウェーブ・VGPR 1536 個、WGP 当たり LDS 128 KiB から常駐分を引き、各資源の残量と HIP の常駐数の最小値を取る。さらに専用 WGP は最大 5、同居 WGP は最大 3 ブロックに制限する。したがって 5 ブロック構成の上限は 158、4 ブロック構成は 127 である。これは起動判定の保守的な上限であり、実際の配置を指定するものではない。
 
-128 ブロックを許可できなければ 1 WGP を隔離する。バッチデコードでは 124 ブロックの専用カーネルを再検査する。MTP は 128 ブロックを維持するため、隔離後の容量も不足する場合は起動を拒否する。Lean の具体例は有効な資源属性と制御側の LDS 18 KiB を仮定し、両構成の許可と拒否の境界を検査する。
+128 ブロックを許可できなければ 1 WGP を隔離する。バッチデコードでは 124 ブロックの専用カーネルを再検査する。単発の MTP は 128 ブロックを維持するため、隔離後の容量も不足する場合は起動を拒否する。Lean の具体例は有効な資源属性と制御側の LDS 18 KiB を仮定し、両構成の許可と拒否の境界を検査する。
 
 ホストは予約済みのページ表と世代付きハンドルを検査する。GDN、QSA、PLE と出力リングは同じ物理スロットを使い、リングの書き込み位置は世代が変わると初期化する。スロット番号が 16 以上、リング形式の KV、共有ページを含む場合は標準経路に戻る。EOS・長さ上限・キャンセルによる実際の解放はスケジューラーが担当する。Lean の検証対象は入力計画であり、デバイス上のメモリアクセスやスケジューラーの実装は実機試験で検査する。
 
@@ -91,6 +93,14 @@ INT8-W32 のブロック数は実機の常駐上限から後続の 1 ブロッ�
 
 `test_gpu_mcu_multireq_cpu --dump-plans <ディレクトリ>` は、初期状態、EOS 解放、圧縮、再利用の各計画を出力する。出力先を事前に作成し、各 JSON を `shelf-mcu-cert check-multireq` に渡す。
 
+#### Qwen4-35B-A3B のバッチ MTP
+
+[`SHELF_MCU_BATCH_MTP`](../user/env_vars.md) は統一ポリシー [`SHELF_MCU`](../user/env_vars.md) に追従する（ヘッドレス `gfx1201` の `SHELF_MCU=auto` で既定有効、`SHELF_MCU=0`・個別 `SHELF_MCU_BATCH_MTP=0`・画面出力あり／判定不能／`gfx1200` では安全側で無効）。単一 GPU で 1～16 件、各 1～3 候補の同じ長さを使い、検証行を最大 64 行に収める。ドラフトの KV は FP8、出力層はターゲットと共通の 6 bpw EXL3 と Bit3 HeadScreen を使う。異なるドラフト長、非貪欲サンプリング、トークン制約、`c<=4` でオンライン N-gram コピー一致が待機中の場合、階層 KV、未対応の重みや履歴、残り枠の不足時は通常処理に戻る。制御用 WGP を共有できる場合は 128 ブロック、隔離する場合は 124 ブロックの常駐容量を確認する。
+
+各系列の確定済み行を詰めて最初のドラフトに渡し、各系列の最終行から次の候補を生成する。検証側の RMSNorm は標準の検証カーネルと同じ二乗和の計算順を使う。部分受容や EOS では受容済み候補と先頭入力だけを確定する。GDN の再帰状態は直前の確定行の FP32 差分を次の検証の先頭で反映する。継続時は記録先を切り替え、終了時は最終バンクの反映と隠れ状態の退避が終わってからホストに通知する。生成枠、ページ予約または 32 トークンの出力領域に次のラウンドが収まらない場合も全系列を同時に止める。
+
+バッチコンテキストがキューと作業領域を所有する。単一要求の MCU MTP を併用する場合、1 件では単一要求用の経路を優先し、その適用外では通常処理に戻る。2 件以上では単一要求用の制御カーネルと AR の停止を確認してからバッチ MTP を開始する。単一要求に戻る前にもバッチ側の制御カーネルを停止し、ワーカーキューのバリア完了を待つ。単一要求用の制御キューとコードは停止中も保持する。バッチ用の制御カーネルは連続実行中だけ再利用し、停止後は制御キューを作り直す。再開時は完了記録と信号を初期化し、開始信号の世代番号は前回から進める。事前充填やウォームアップ、他の処理が待機中なら 1 ラウンドでホストへ戻り、バースト上限によって新しい系列の参加時点が変わるのを防ぐ。新規要求の受け入れ、系列解放、通常処理への切り替えでは制御カーネルの停止を確認する。これにより、同期呼び出しの間にキャンセル、事前充填、AR への移行を行える。検証に失敗した行は確定せず、書き込み後の異常では対象系列の再利用を禁止する。起動前に重みと正規化・畳み込み用パラメーターの型と要素数、系列ごとの KV・GDN・QSA・PLE 領域を検査する。RotG4 と BF16 の検証では標準の並列 QSA インデクサーと同じタイル分割を使う。RotG4 は低 VGPR の WMMA、FP8 は専用の KV 読み書きを使う。終了時と制御エラー時は制御カーネルの停止後にワーカーキューへ AQL バリアを投入し、完了信号を確認してから作業領域を解放する。5 秒以内に完了を確認できない場合は、信号と作業領域を保持したままエラーを返す。
+
 ### WGP 内サンプリング（`check-sampling`）
 
 [正例](../../formal/gpu_mcu/fixtures/inwgp_sampling_valid.json)では、4 状態と 3 トークンクラスの DFA を検査する。
@@ -100,6 +110,15 @@ INT8-W32 のブロック数は実機の常駐上限から後続の 1 ブロッ�
 - `host_fallback_enabled` と `in_wgp_execution_allowed` の少なくとも一方を真とする。`unsupported_constraints=true` の場合はホストだけを許す。DFA を有効にする場合は、候補がなくなったときに備えて必ずホストへの退避を許す。
 - DFA が有効なら状態数 `S = dfa_num_states`、クラス数 `C = dfa_num_token_classes` は正で、`dfa_start_state < S`。`dfa_transitions` は長さ `S × C` の配列で、添字は `state × C + class`。各値は遷移禁止を表す `null` または `S` 未満の状態番号とする。
 - モデルでは禁止を含む各遷移に 4 バイトを確保し、`4 × S × C ≤ dfa_table_bytes` とする。WGP 内で実行する場合はさらに `dfa_table_bytes ≤ dfa_max_table_bytes` が必要。ホスト専用でも表の形と遷移先を検査する。DFA が無効なら両次元、開始状態、表の使用バイト数は 0、遷移配列は空とする。容量の上限値は残してよい。
+
+## Stage C の入力（永続 FSM ライフサイクル `check-fsm-lifecycle`）
+
+[再利用＋正常解放の正例](../../formal/gpu_mcu/fixtures/fsm_lifecycle_reuse_valid.json)と[タイムアウト後 `poisoned` 吸収の正例](../../formal/gpu_mcu/fixtures/fsm_lifecycle_poisoned_valid.json)を参照。Stage A/B と同じ UTF-8、16 MiB 上限、厳格十進整数、重複キー・未知フィールド禁止を適用する。
+
+- 必須トップレベルフィールドは `base_active_fsms`（`base_active_fsms + 1 < 2^32`）、`initial_generation`（符号なし 32 ビット、`0` なら `init` で `1` を採用）、`events`（1 件以上の配列）。
+- 各イベントは `action`、`observed_active_fsms`（uint32）、`observed_aql_create_count`（uint64）、`observed_generation`（uint32）、`observed_gpu_resources_held`（bool）を持つ。
+- 状態遷移は `Uninitialized → InitializedIdle → Starting → Running → StopRequested → CtaStopped → CtrlBarrierDone → WorkerBarrierDone → InitializedIdle`（再利用）および `InitializedIdle → Destroyed`（`free_gpu_resources`）を強制する。タイムアウト系イベントで `Poisoned` に遷移した後は、再起動・再利用・資源解放を含む一切のアクションを拒否し、`gpu_resources_held=true` を保持させる。
+- 早期解放（両キュー AQL バリア完了前または `Poisoned` 中の `free_gpu_resources`）、`active_fsms` の二重減算・不一致、初期化後の世代番号 `0`、2 回目の `init` / `aql_create` はすべて終了コード 1 (`REJECTED`) で拒否する。
 
 ## 証明の範囲
 
@@ -112,7 +131,8 @@ INT8-W32 のブロック数は実機の常駐上限から後続の 1 ブロッ�
 | `P2pBarrierSafety` | 22 | 世代差の保存、32・64 ビットの到達判定と論理世代の一致、前進可能性、領域の分離、アボート後の停止、`checkP2pPlan_sound`。 |
 | `MultiReqSlotSafety` | 22 | スロット間の分離、二重解放の拒否、解放・圧縮・再利用時の生存スロットの保存、R9700 のワーカー上限（`c=4`/`c=16`）、`checkMultiReqPlan_sound`。 |
 | `InWgpSamplingSafety` | 16 | LDS と遷移表の境界、有限候補の保存、DFA の遷移先と候補の検査、ホストへの退避、`checkSamplingPlan_sound`。 |
-| `PlanAndAbiChecker` | 10 | Stage A の `checkPlan_sound`、連鎖カウンタの保存、Stage B の `checkStageB_sound`。 |
+| `PersistentFsmLifecycle` | 24 | 早期解放禁止（No UAF）、`Poisoned` 吸収性と資源保持、`active_fsms` 単一減算・非負不変条件、非ゼロ 32-bit 世代周回、再利用時 AQL 再確保ゼロ、停止→制御/ワーカー AQL バリア順序、`checkFsmLifecycleTrace_sound`。 |
+| `PlanAndAbiChecker` | 11 | Stage A の `checkPlan_sound`、連鎖カウンタの保存、Stage B の `checkStageB_sound`、Stage C の `checkStageC_sound`。 |
 
 `p2p_forward_step_exists` は、世代がそろっていない場合も含め、健全な未アボート状態では少なくとも一つの通常遷移が可能であることを示す。全ランクが同じ世代なら、ランク数を R として高々 4R ステップで次世代へ進む経路が存在する。モデルでは最初のアボートが全ランクに見えた時点から停止処理を優先する。`p2p_abort_all_paths_bounded` と `p2p_abort_terminal_iff` により、その後のどの経路も高々 R − 1 ステップで、終端では全ランクが停止する。ポーリングの回数とモデルのステップ数は別であり、フラグの伝播や実機でのタイムアウト発火は仮定する。
 
@@ -122,7 +142,7 @@ INT8-W32 のブロック数は実機の常駐上限から後続の 1 ブロッ�
 
 ## 監査と信頼境界
 
-`lake build` では `ShelfMcu/AxiomAudit.lean` が読み込んだ証明モジュールの宣言を列挙し、非公開定理や自動生成された補題も含めて `Lean.collectAxioms` を実行する。許可公理は `propext`、`Classical.choice`、`Quot.sound` のみ。`--axioms` は再ビルド後、`Main` を含む全モジュールで監査を再実行し、ソース上の公開定理 108 件を `#print axioms` で個別に照合する。
+`lake build` では `ShelfMcu/AxiomAudit.lean` が読み込んだ証明モジュールの宣言を列挙し、非公開定理や自動生成された補題も含めて `Lean.collectAxioms` を実行する。許可公理は `propext`、`Classical.choice`、`Quot.sound` のみ。`--axioms` は再ビルド後、`Main` を含む全モジュールで監査を再実行し、ソース上の公開定理 133 件を `#print axioms` で個別に照合する。
 
 Lean のカーネルと許可公理が証明の信頼基盤である。CLI の判定にはコンパイラ、ランタイム、JSON から各仕様構造体への変換も関わる。入力した機器構成や実効フラグが実機と一致すること、各ブロックがちょうど 1 回完了を通知すること、有限性の申告が実際の値と一致することは仮定する。C++ 全体との同値性、分岐や複数レーン、完了スロットの識別、実アドレスや HSACO、GPU のメモリ順序、スケジューリングや実行完了時間は検証範囲外である。
 

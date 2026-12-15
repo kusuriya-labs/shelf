@@ -324,10 +324,14 @@ dense checkpoint を TP=2 で動かす場合:
 
 #### GPU-MCU による MTP の実験
 
-単一 GPU の Qwen4-35B-A3B で `--mtp --mtp-drafts 2 --no-ngram --temperature 0` を指定し、
-`SHELF_MCU_MTP=1` で検証、`SHELF_MCU_MTP=2` でドラフトと検証の自律ループを試せる。
+単一 GPU の Qwen4-35B-A3B で `--mtp --mtp-drafts 2`（または `3`）を指定すると、
+統一環境変数 `SHELF_MCU`（既定 `auto`）により GPU-MCU が自動選択される。
+`SHELF_MCU=auto` では、対象 GPU が `gfx1201` かつ Linux DRM（`/sys/class/drm` の PCI BDF 厳密照合、`*-Writeback-*` 除外）で画面出力なし（ヘッドレス）と確認できた場合に既定で有効（`SHELF_MCU_MTP=2`・`SHELF_MCU_BATCH_DECODE=1`・`SHELF_MCU_BATCH_MTP=1`・`SHELF_MCU_SHARED_WGP=1` 相当）になる。
+画面出力ありまたは判定不能の GPU では安全側で無効化し、起動時に stderr へ 1 回案内を出力する。
+画面出力あり GPU で試す場合は `SHELF_MCU=1` を明示指定する（永続カーネルによりデスクトップ応答に影響し得る旨の警告を 1 回出力する）。
+全 GPU-MCU 機能を無効にするには `SHELF_MCU=0`、MTP だけ検証専用や無効に切り替えるには `SHELF_MCU_MTP=1` / `SHELF_MCU_MTP=0` のように個別変数を明示する（個別変数は `SHELF_MCU` より優先される）。
 対応する EXL3 出力層と 3 ビットの HeadScreen を使う単発生成、または
-`--serve-stdio` と `shelf-server` の単一要求が対象になる。既定は無効。
+`--serve-stdio` と `shelf-server` の単一要求が対象になる。
 自律ループのドラフトには 1 ビットの近似を用いる。候補や検証幅が変わるため、
 数値が近い候補では選択するトークンが変わる場合がある。
 
@@ -347,11 +351,12 @@ dense checkpoint を TP=2 で動かす場合:
 先頭と MCU で検証できない行はホストで選び、`MTP_HOST_SAMPLING_STEPS` にその回数を出す。
 JSON では生成上限内に閉じられる候補だけを許す。
 
-サーバーでは事前充填の待ち行列が空で、貪欲生成の要求が 1 件のときに使用する。
+サーバーでは事前充填の待ち行列が空で、単一要求（`c=1`）のときに使用する。
+`SHELF_MCU_MTP=2` の自律ループは貪欲生成に加えて、温度付きサンプリング（`temperature > 0`、`top_p`、`top_k`、`min_p`）、`presence_penalty`、`SHELF_MCU_DRY_*` による DRY ペナルティに対応する。
 自律ループは今回生成できる残りが 12 トークン未満のときには新たに起動しない。
 起動後は、残りが 3 とドラフト数 + 1 の大きい方を下回ると通常の検証に戻る。
-思考中は思考予算の残りも上限とし、閉じタグを生成した時点でホストに戻って解答用の設定を適用する。
-思考中に存在ペナルティが非ゼロの場合や、予算到達後に終了トークン列を挿入する間は通常の MTP を使う。
+思考中は思考予算の残りも上限とし、閉じタグを生成した時点でホストに戻って解答用の設定（例: 思考中 `presence_penalty=1.0` から解答時 `0.0` への切替）を適用する。
+予算到達後に終了トークン列を挿入する間や、文法制約（xgrammar）、ロジットバイアス、言語混在ガード、`SHELF_MCU_JSON_DFA_TOKENIZER`、範囲外の DRY 設定、単一 WGP 計算量上限を超える極端なサンプリング条件（`top_k == 0` / `top_k > 128` かつ `top_p < 0.05` / `min_p > 0.5` や大規模履歴リング走査を要するペナルティ設定）では通常の MTP を使う。
 `SHELF_MCU_SERVE_MTP_BURST` はホストへ制御を戻すまでの最大反復数で、既定は 8。
 新しい要求の受付とキャンセルの処理は反復のまとまりごとに行う。複数要求や文法制約、
 検証行の予算不足では通常の処理に戻る。`--mtp-window 4096` でドラフトのリング容量を

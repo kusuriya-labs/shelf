@@ -808,6 +808,11 @@ int main() {
         run_up_mix_bf16_wide(65u, 128u, 320u, 0u, 1u, "hyper_up_mix_wide M=65 h=128 k=320");
         run_up_mix_bf16_wide(129u, 256u, 256u, 0u, 1u, "hyper_up_mix_wide M=129 h=256 k=256");
         run_up_mix_bf16_wide(257u, 256u, 80u, 16u, 0u, "hyper_up_mix_wide M=257 h=256 k=80 no-sigmoid");
+        run_up_mix_bf16_wide(1u, 2048u, 256u, 0u, 1u, "hyper_up_mix_bf16_vec M=1 h=2048 k=256");
+        run_up_mix_bf16_wide(3u, 2048u, 256u, 0u, 1u, "hyper_up_mix_bf16_vec M=3 h=2048 k=256");
+        run_up_mix_bf16_wide(6u, 2048u, 256u, 0u, 1u, "hyper_up_mix_bf16_vec M=6 h=2048 k=256");
+        run_up_mix_bf16_wide(12u, 2048u, 256u, 0u, 1u, "hyper_up_mix_bf16_vec M=12 h=2048 k=256");
+        run_up_mix_bf16_wide(16u, 2048u, 256u, 0u, 1u, "hyper_up_mix_bf16_vec M=16 h=2048 k=256");
     }
 
     {
@@ -1066,6 +1071,8 @@ int main() {
         run_up_mix_wide_w8a8(131u, 256u, 256u, 0u, 1u, true, "hyper_up_mix_wide_w8a8 M=131 h=256 k=256 skew");
         run_up_mix_wide_w8a8(257u, 256u, 96u, 16u, 0u, false, "hyper_up_mix_wide_w8a8 M=257 h=256 k=96 no-sig");
         run_up_mix_wide_w8a8(64u, 2048u, 256u, 0u, 1u, true, "hyper_up_mix_wide_w8a8 M=64 h=2048 k=256 qwen4");
+        run_up_mix_wide_w8a8(131u, 2048u, 256u, 0u, 1u, true, "hyper_up_mix_wide_w8a8 M=131 h=2048 k=256 qwen4");
+        run_up_mix_wide_w8a8(2048u, 2048u, 256u, 0u, 1u, true, "hyper_up_mix_wide_w8a8 M=2048 h=2048 k=256 qwen4");
 
         auto run_apply_rmsnorm_quant = [&](std::uint32_t rows, std::uint32_t hidden,
                                            std::uint32_t pad, const char* label) {
@@ -1198,6 +1205,7 @@ int main() {
         run_apply_rmsnorm_quant(1u, 32u, 0u, "hyper_apply_rmsnorm_quant M=1 h=32");
         run_apply_rmsnorm_quant(17u, 96u, 0u, "hyper_apply_rmsnorm_quant M=17 h=96");
         run_apply_rmsnorm_quant(33u, 2048u, 32u, "hyper_apply_rmsnorm_quant M=33 h=2048 strided");
+        run_apply_rmsnorm_quant(2048u, 2048u, 0u, "hyper_apply_rmsnorm_quant_vec8 M=2048 h=2048");
         run_apply_rmsnorm_quant(19u, 2560u, 0u, "hyper_apply_rmsnorm_quant M=19 h=2560");
 
         auto run_w8a8_down_parity = [&](std::uint32_t rows, std::uint32_t n_out, std::uint32_t k_in,
@@ -2089,6 +2097,14 @@ int main() {
         run_hc_read_fused(8u, 2560u, 320u, false, true, false, "hc_read_fused M=8 h=2560 r=320 inj");
         run_hc_read_fused(12u, 2560u, 320u, true, true, true, "hc_read_fused M=12 h=2560 r=320 wmma graph");
         run_hc_read_fused(16u, 2560u, 320u, true, false, true, "hc_read_fused M=16 h=2560 r=320 mixer graph");
+        run_hc_read_fused(1u, 2048u, 256u, true, true, true, "hc_read_fused M=1 h=2048 r=256 qwen4 graph");
+        run_hc_read_fused(2u, 2048u, 256u, true, true, true, "hc_read_fused M=2 h=2048 r=256 qwen4 graph");
+        run_hc_read_fused(3u, 2048u, 256u, true, true, true, "hc_read_fused M=3 h=2048 r=256 qwen4 graph");
+        run_hc_read_fused(4u, 2048u, 256u, true, true, true, "hc_read_fused M=4 h=2048 r=256 qwen4 graph");
+        run_hc_read_fused(6u, 2048u, 256u, true, true, true, "hc_read_fused M=6 h=2048 r=256 qwen4 graph");
+        run_hc_read_fused(8u, 2048u, 256u, true, true, true, "hc_read_fused M=8 h=2048 r=256 qwen4 graph");
+        run_hc_read_fused(12u, 2048u, 256u, true, true, true, "hc_read_fused M=12 h=2048 r=256 qwen4 graph");
+        run_hc_read_fused(16u, 2048u, 256u, true, true, true, "hc_read_fused M=16 h=2048 r=256 qwen4 graph");
     }
 
     std::fprintf(stderr, context.failed == 0 ? "PASS\n" : "FAILURES=%d\n", context.failed);

@@ -2,6 +2,7 @@
 
 #include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h>
 
+#include <chrono>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -371,6 +372,141 @@ int main(int argc, char** argv) {
                       un_res.fallback_reason ==
                           static_cast<uint32_t>(smp::InWgpSamplingFallbackReason::UnsupportedConstraints),
                   "unsupported_constraints forces deterministic host fallback");
+    }
+
+    {
+        constexpr uint32_t kVocab = 512u;
+        std::vector<float> logits(kVocab, -2.0f);
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            logits[i] = 5.0f - static_cast<float>(i) * 0.15f;
+        }
+        std::vector<int32_t> ring(smp::kInWgpDefaultHistoryRingLen, -1);
+        std::vector<uint32_t> bitset((kVocab + 31u) / 32u, 0u);
+        smp::InWgpSamplingState st{};
+        st.vocab_size = kVocab;
+        st.history_ring = ring.data();
+        st.history_ring_len = smp::kInWgpDefaultHistoryRingLen;
+        st.presence_bitset = bitset.data();
+        st.presence_bitset_words = static_cast<uint32_t>(bitset.size());
+        st.presence.presence_penalty = 1.0f;
+        st.stochastic.temperature = 0.7f;
+        st.stochastic.top_p = 0.95f;
+        st.stochastic.top_k = 20u;
+        st.stochastic.min_p = 0.0f;
+        st.stochastic.seed = 42u;
+        st.stochastic.sample_index = 7u;
+        smp::presence_bitset_set(bitset.data(), static_cast<uint32_t>(bitset.size()), kVocab, 0);
+        smp::in_wgp_history_ring_push(ring.data(), st.history_ring_len, st.history_total_steps, 0);
+
+        const auto r0 = smp::in_wgp_sample_candidates_cpu(
+            st, 0u, nullptr, 0u, logits.data(), nullptr, kVocab);
+        const auto r1 = smp::in_wgp_sample_candidates_cpu(
+            st, 0u, nullptr, 0u, logits.data(), nullptr, kVocab);
+        ctx.check(r0.fallback_to_host == 0u && r0.token_id >= 0 && r0.token_id < 21 &&
+                      r0.token_id == r1.token_id && r0.best_logit == r1.best_logit,
+                  "Stochastic top_k=20 + presence_penalty is deterministic for fixed seed/index");
+
+        st.stochastic.top_k = 0u;
+        st.stochastic.top_p = 0.9f;
+        st.stochastic.min_p = 0.05f;
+        const auto r_full0 = smp::in_wgp_sample_candidates_cpu(
+            st, 0u, nullptr, 0u, logits.data(), nullptr, kVocab);
+        const auto r_full1 = smp::in_wgp_sample_candidates_cpu(
+            st, 0u, nullptr, 0u, logits.data(), nullptr, kVocab);
+        ctx.check(r_full0.fallback_to_host == 0u && r_full0.token_id >= 0 &&
+                      r_full0.token_id == r_full1.token_id,
+                  "Stochastic full-vocab top_p + min_p is deterministic");
+
+        smp::InWgpSamplingState bad = st;
+        bad.stochastic.temperature = -0.5f;
+        const auto r_bad = smp::in_wgp_sample_candidates_cpu(
+            bad, 0u, nullptr, 0u, logits.data(), nullptr, kVocab);
+        ctx.check(r_bad.fallback_to_host == 1u &&
+                      r_bad.fallback_reason ==
+                          static_cast<uint32_t>(smp::InWgpSamplingFallbackReason::InvalidPenaltyConfig),
+                  "Negative temperature fails closed");
+
+        ctx.check(smp::kInWgpMaxSamplingAttempts == 32u,
+                  "Full-vocab stochastic rejection attempts capped at 32");
+
+        for (uint32_t big_topk : {0u, 256u}) {
+            smp::InWgpSamplingState last_n_st = st;
+            last_n_st.stochastic.top_k = big_topk;
+            last_n_st.presence.presence_penalty = 1.0f;
+            last_n_st.presence.penalty_last_n = 4096u;
+            const auto r_ln = smp::in_wgp_sample_candidates_cpu(
+                last_n_st, 0u, nullptr, 0u, logits.data(), nullptr, kVocab);
+            ctx.check(r_ln.fallback_to_host == 1u &&
+                          r_ln.fallback_reason ==
+                              static_cast<uint32_t>(smp::InWgpSamplingFallbackReason::SamplingBudgetExceeded),
+                      "Full-vocab top_k=0/256 with penalty_last_n=4096 falls back cleanly");
+
+            smp::InWgpSamplingState freq_st = st;
+            freq_st.stochastic.top_k = big_topk;
+            freq_st.presence.presence_penalty = 0.0f;
+            freq_st.presence.frequency_penalty = 0.5f;
+            freq_st.presence.penalty_last_n = 0u;
+            const auto r_fr = smp::in_wgp_sample_candidates_cpu(
+                freq_st, 0u, nullptr, 0u, logits.data(), nullptr, kVocab);
+            ctx.check(r_fr.fallback_to_host == 1u &&
+                          r_fr.fallback_reason ==
+                              static_cast<uint32_t>(smp::InWgpSamplingFallbackReason::SamplingBudgetExceeded),
+                      "Full-vocab top_k=0/256 with frequency_penalty!=0 falls back cleanly");
+        }
+
+        smp::InWgpSamplingState o1_st = st;
+        o1_st.stochastic.top_k = 0u;
+        o1_st.stochastic.top_p = 0.95f;
+        o1_st.stochastic.min_p = 0.0f;
+        o1_st.presence.presence_penalty = 1.5f;
+        o1_st.presence.frequency_penalty = 0.0f;
+        o1_st.presence.penalty_last_n = 0u;
+        const auto r_o1 = smp::in_wgp_sample_candidates_cpu(
+            o1_st, 0u, nullptr, 0u, logits.data(), nullptr, kVocab);
+        ctx.check(r_o1.fallback_to_host == 0u && r_o1.token_id >= 0,
+                  "Full-vocab top_k=0 with O(1) presence bitset executes without fallback");
+
+        constexpr uint32_t kRejVocab = 16384u;
+        std::vector<float> flat_logits(kRejVocab, 1.0f);
+        std::vector<uint32_t> flat_bits((kRejVocab + 31u) / 32u, 0u);
+        smp::InWgpSamplingState rej_st{};
+        rej_st.vocab_size = kRejVocab;
+        rej_st.presence_bitset = flat_bits.data();
+        rej_st.presence_bitset_words = static_cast<uint32_t>(flat_bits.size());
+        rej_st.stochastic.temperature = 1.0f;
+        rej_st.stochastic.top_k = 0u;
+        rej_st.stochastic.top_p = 1e-5f;
+        rej_st.stochastic.min_p = 0.0f;
+        rej_st.stochastic.seed = 2026u;
+        rej_st.stochastic.sample_index = 0u;
+        const auto t_start = std::chrono::steady_clock::now();
+        const auto r_rej = smp::in_wgp_sample_candidates_cpu(
+            rej_st, 0u, nullptr, 0u, flat_logits.data(), nullptr, kRejVocab);
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t_start).count();
+        ctx.check(r_rej.fallback_to_host == 1u &&
+                      r_rej.fallback_reason ==
+                          static_cast<uint32_t>(smp::InWgpSamplingFallbackReason::SamplingBudgetExceeded),
+                  "High-rejection full-vocab sampling stops at 32 attempts with SamplingBudgetExceeded");
+        ctx.check(elapsed_ms < 2000,
+                  "Worst-case 32-attempt rejection sampling completes within bounded step time");
+
+        bool hoisted_rng_exact = true;
+        for (uint64_t seed : {0ull, 42ull, 0x123456789abcdef0ull}) {
+            for (uint64_t sidx : {0ull, 1ull, 17ull}) {
+                for (uint64_t att = 0ull; att < 4ull; ++att) {
+                    const uint64_t base = smp::in_wgp_rng_attempt_base(seed, sidx, att);
+                    for (uint64_t tid : {0ull, 1ull, 127ull, 248319ull}) {
+                        if (smp::in_wgp_uniform_from_base(base, tid) !=
+                            smp::in_wgp_uniform(seed, sidx, att, tid)) {
+                            hoisted_rng_exact = false;
+                        }
+                    }
+                }
+            }
+        }
+        ctx.check(hoisted_rng_exact,
+                  "Hoisted splitmix64 attempt base matches in_wgp_uniform bit-for-bit");
     }
 
     return ctx.finish("test_gpu_mcu_in_wgp_sampling_cpu");

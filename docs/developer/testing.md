@@ -58,6 +58,29 @@ Skipped は開発者ローカル向けの表示にすぎず、required acceptanc
 - `test_pillar_b_workspace_poison_gpu` は通常実行と、実行前にワークスペースを `0x7F` で埋めた場合の出力を比較する。調査時にはプロセス起動前に `SHELF_POISON_WORKSPACE_7F=1` を指定する。既定は無効で、最初の参照時に設定を読み込む。MoE の計画領域は書き込み後にゼロで初期化する。HIP Graph は設定ごとに区別する。テスト用の切り替えは実行の合間に行う。
 - `SHELF_BUILD_OPTIONAL_TESTS=ON` で登録する `test_pillar_b_poison_p2p_gpu` は、P2P 対応の GPU 2 台で上記の比較に加え、AllReduce、バリア、Qwen4 の送受信関数によるデータ交換、中断と再構築を検査する。
 
+### GPU-MCU の完全 CPU 事前防御ゲート
+
+GPU 実行を伴わずに GPU-MCU のハングおよびメモリ境界障害をビルド・CPU テスト段階で遮断するため、次の 3 本の `cpu;required` ゲートを常設する。
+
+1. **FSM 障害注入・ライフサイクル試験 (`test_gpu_mcu_fsm_fault_injection_cpu`)**:
+   - `GpuMcuFsmHostOps` seam 経由の `FakeAqlRuntime`（モック制御 CTA スレッドとメモリ生存トラッカ）で、`GpuMcuFsm` および `GpuMcuFsmResidentController` の永続再利用、制御 CTA 停止タイムアウト時の `poisoned` 遷移とリソース保持、制御／ワーカー AQL バリア未完了時およびワーカーキュー未指定 `shutdown(nullptr)` 時の早期解放検出、非ゼロ 32-bit 世代番号周回（`0xFFFFFFFE -> 0xFFFFFFFF -> 1`）と停止後リセット（`0` / `1` 巻き戻し）拒否、二重起動・二重減算・同時常駐上限超過の拒否を検証する。
+2. **HSACO / 協調 ELF 静的常駐・デッドロック検査 (`scripts/check_mcu_hsaco_static_safety.py`, `test_mcu_hsaco_static_safety`, `test_mcu_hsaco_static_safety_unit`)**:
+   - ビルド済みの全 GPU-MCU HSACO・協調メガカーネル `.hip.o`、または `--binary <elf>` で指定したリンク済み実行ファイル内の全埋込 HSACO から AMDGPU コードオブジェクトメタデータと逆アセンブリ（エントリカーネルおよび `__noinline__` デバイス関数の全件）を解析し、RDNA4（`gfx1201` / `gfx1200`）の理論最大同時常駐 CTA 数（Shared-WGP 128+1 CTA・`VGPR <= 120`、バッチ MTP 共有 128 / 隔離 124 等）、`spill == 0 && private == 0 && dynamic_stack == 0`、EXEC 縮小ブロック内の非一様バリア不在、ポーリングループの脱出エッジ存在を検査する。
+   - 意図的な違反フィクスチャ（VGPR 超過による常駐不能、バッチ MTP 常駐超過、PR #64 型 SGPR スピル、`__noinline__` 関数内スピンループ・非一様バリア）の検出能力は `tests/python/test_check_mcu_hsaco_static_safety.py` で固定する。
+3. **MCU 引数・スクラッチ境界ファジング (`test_gpu_mcu_bounds_fuzz_cpu`)**:
+   - 決定論的シードで 12,000 パターン以上（`c=1..16`, `M=1..64`, `pp=1..131072`, `K=1..3`, `BURST=1..32`, `page_tokens=16`, `mtp_window=0/4096`, 欠番スロットマスク, `max_tokens=1..3`, `splits=1/2/4`）を生成し、`Yprime`・スクラッチ・バッチ MTP `Yprime`/`emitted_cap`・In-WGP サンプリング領域と単一 WGP 計算予算・`page_table`・`gdn`/`qsa`/`ple`・`draft_kv`・出力リング・メタデータ・`DeviceBatchContext`・AQL/kernarg/`McuChainRec` のオーバーフロー不在、容量内収容、同時生存領域の 1 バイト非重複を検証する（1 バイト境界超過・重複およびサンプリング過大ループ予算の負例自己検証を含む）。
+
+実行例（GPU 不要）:
+
+```bash
+ctest --test-dir build-release -R "test_gpu_mcu_fsm_fault_injection_cpu|test_gpu_mcu_bounds_fuzz_cpu|test_gpu_mcu_policy_cpu|test_mcu_hsaco_static_safety" --output-on-failure
+pytest -v tests/python/test_check_mcu_hsaco_static_safety.py
+python3 scripts/check_mcu_hsaco_static_safety.py --build-dir build-release
+python3 scripts/check_mcu_hsaco_static_safety.py --binary build-release/shelf-bench
+```
+
+ASan + UBSan 検証（`test_gpu_mcu_fsm_fault_injection_cpu` / `test_gpu_mcu_bounds_fuzz_cpu` / `test_gpu_mcu_policy_cpu`）は、`-std=gnu++20 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all` でホスト側実装（`micro_fsm.hip`・`aql.hip` の `-Xarch_host -fsanitize=address,undefined` コンパイルを含む）と合わせて単独ビルドし、`ASAN_OPTIONS=detect_leaks=1:abort_on_error=1:halt_on_error=1`・`UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1` で実行してエラー 0 件を確認する。
+
 ## test tree の区分
 
 - `tests/support` — テスト共通ヘルパー（`shelf-gpu-test-runner`、RAII 一時ディレクトリ `temp_dir.h`、CPU テストハーネス・数値比較 `test_harness.h`、config/TP fixture）。`tests/unit` / `tests/kernels` の各テストは固定 `/tmp` パスや Release で消える `assert()` を使わず、これらの共通ヘルパーを用いる。
@@ -403,3 +426,33 @@ server regression      model + compute E2E（tests/server/run_server_regression.
 ```
 
 `support.py` は共有 helper であり test ではない。manifest へ入れない。
+
+## 実モデル同一入力 KLD / ロジットパリティスモークゲート
+
+合成小モデル単体テストを通過する一方で、実モデル（例: `Qwen4-35B-A3B` の 256 エキスパート MoE + FWHT128 動的 INT8）で 1-ULP 誤差が増幅して `KLD` や Top-1 反転を起こす回帰を早期に検知するため、`scripts/check_real_model_kld_smoke.py` を用意している。追加の C++/HIP 変更なしで既存の `shelf-bench quality`（全語彙 FP32 `PSQUAL01` ダンプ）および `shelf-compute`（`--dump-logits` / `GENERATED_IDS` / 終了時プールリーク検査）を呼び出す。
+
+主なモードとプロファイル:
+
+- `--mode quality`（既定）: 同一プロンプトに対する教師強制デコードの全語彙 FP32 ロジットを比較し、FP64 log-softmax による `KL(ref || cand)`（`mean_kld` / `max_kld` / `p95_kld`）、`top1_match_rate`（`top1_flips`）、`max_abs_logit_diff`、`mean_rel_l2`、`token_id_match_len` を計測する。
+- `--mode compute`: `shelf-compute --dump-logits` で自己回帰ステップのロジットと `GENERATED_IDS`、および終了時プールリーク `(KV, seq, GDN) == (0, 0, 0)` を比較する。
+- `--mode quality+compute`: `shelf-bench quality` の全語彙 KLD 計測と、`shelf-compute`（`SHELF_MCU_MTP=2` 等の `--mtp` 経路を含む）による貪欲出力 ID 一致・プールリーク `(0, 0, 0)` 検査を 1 コマンドで実行する。
+- `--mode compare-files`: 保存済みの `.psqual` / 生 `.f32` / `.npy` ロジットファイルを CPU のみで比較する。
+- `--profile bit-exact`: 厳密ビット一致（`mean_kld == 0`, `max_abs == 0`, `flips == 0`, リーク 0）。
+- `--profile mcu-parity`（既定）: `mean_kld <= 0.005`, `max_kld <= 0.015`, `top1_flip_rate <= 0.02`, `max_abs_logit_diff <= 0.50`, `mean_rel_l2 <= 0.02`, リーク `(0, 0, 0)`。各しきい値は CLI オプションで上書きできる。
+
+実行例（1 GPU スモーク・`SHELF_MCU=0` vs `SHELF_MCU=auto`）:
+
+```bash
+python3 scripts/check_real_model_kld_smoke.py \
+  --mode quality+compute \
+  --profile mcu-parity \
+  --bin-dir /path/to/shelf-binaries \
+  --model-dir /path/to/Qwen4-35B-A3B-EXL3-INT8-4bpw \
+  --kv-cache-dtype rotg4:k4v4 \
+  --context 64 --positions 32 --max-new-tokens 32 \
+  --ref-env SHELF_MCU=0 \
+  --cand-env SHELF_MCU=auto \
+  --out /tmp/kld_smoke_report.json
+```
+
+CPU 単体テストは `tests/python/test_real_model_kld_smoke.py` にあり、`pytest tests/python` で自動実行される。

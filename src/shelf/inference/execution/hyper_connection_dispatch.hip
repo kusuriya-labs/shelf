@@ -1125,7 +1125,7 @@ Result<OptimizedLaunchResult> try_launch_hyper_read_fused(
     }
 
     if (!::shelf::kernel::hyper_read_fused_eligible(args)) return miss;
-    const bool allow_split_k = ctx.mtp_draft && ctx.head_screen_mode == ::shelf::kernel::HeadScreenMode::Bit2;
+    const bool allow_split_k = true;
     const hipError_t herr = ::shelf::kernel::launch_hyper_read_fused_int8_w32(args, stream, allow_split_k);
     if (herr == hipErrorNotSupported) return miss;
     if (herr != hipSuccess) {

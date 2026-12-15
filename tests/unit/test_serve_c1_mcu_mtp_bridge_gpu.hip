@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -161,7 +162,9 @@ ComputeConfig make_qwen4_config(const std::string& model_dir, bool mtp_mode,
 
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const bool batch_mtp = argc == 2 && std::strcmp(argv[1], "--batch-mtp") == 0;
+    setenv("SHELF_MCU_BATCH_MTP", batch_mtp ? "1" : "0", 1);
     setenv("SHELF_MCU_MTP", "2", 1);
     setenv("SHELF_MCU_BATCH_DECODE", "1", 1);
     setenv("SHELF_MCU_SHARED_WGP", "1", 1);
@@ -363,6 +366,7 @@ int main() {
             uint64_t rounds_before_c4 = 0u;
             bool c1_resumed_after_c4 = false;
             uint64_t rounds_when_peers_done = 0u;
+            uint64_t controllers_when_peers_done = 0u;
             while (serve->busy()) {
                 events.clear();
                 serve->step(events);
@@ -376,6 +380,7 @@ int main() {
                         ServeRequestSpec next;
                         next.request_id = id;
                         next.input_ids = make_prompt(64u, static_cast<int32_t>(id));
+                        next.sampling.temperature = 0.0f;
                         next.max_new_tokens = 8u;
                         next.ignore_eos = true;
                         events.clear();
@@ -390,10 +395,16 @@ int main() {
                 }
                 if (admitted_peers && runs[11].done && runs[12].done && runs[13].done && rounds_when_peers_done == 0u) {
                     rounds_when_peers_done = cur_auto;
+                    controllers_when_peers_done = shelf::runtime::gpu_mcu::GpuMcuFsm::aql_create_count();
                 }
                 if (rounds_when_peers_done != 0u && cur_auto > rounds_when_peers_done) {
                     c1_resumed_after_c4 = true;
                 }
+            }
+            if (batch_mtp) {
+                check(controllers_when_peers_done > fsm_creates_before + 1u &&
+                          shelf::runtime::gpu_mcu::GpuMcuFsm::aql_create_count() == controllers_when_peers_done,
+                      "Scenario 3: batch MTP created and c=1 resumed without controller recreation");
             }
             check(admitted_peers && rounds_before_c4 > rounds_start,
                   "Scenario 3: c=1 fired before c=4 arrival");
@@ -451,26 +462,136 @@ int main() {
             std::vector<ServeEvent> events;
             ServeRequestSpec req30;
             req30.request_id = 30;
-            req30.input_ids = prompt_b;
-            req30.max_new_tokens = 12u;
+            req30.input_ids = prompt_think;
+            req30.max_new_tokens = 48u;
             req30.sampling.temperature = 0.7f;
-            req30.sampling.top_p = 0.9f;
+            req30.sampling.top_p = 0.95f;
             req30.sampling.top_k = 20u;
             req30.sampling.seed = 42u;
             req30.ignore_eos = true;
             auto adm30 = serve->admit(req30, hooks, events);
-            check(adm30.ok() && adm30.value().accepted, "Scenario 5: admit stochastic fallback");
+            check(adm30.ok() && adm30.value().accepted, "Scenario 5a: admit stochastic c=1");
             collect_events(events, runs);
             while (serve->busy()) {
                 events.clear();
                 serve->step(events);
                 collect_events(events, runs);
             }
-            check(!runs[30].error && runs[30].done && runs[30].done_tokens.size() == 12u,
-                  "Scenario 5: stochastic request completed 12 tokens");
-            check(serve->spec_stats().serve_mcu_mtp_rounds == rounds_before,
-                  "Scenario 5: stochastic request did not fire autonomous MCU MTP");
-            check_zero_leaks(*session, "Scenario 5: zero leaks (0,0,0)");
+            check(!runs[30].error && runs[30].done && runs[30].done_tokens.size() == 48u &&
+                      runs[30].streamed == runs[30].done_tokens,
+                  "Scenario 5a: stochastic request completed 48 tokens");
+            check(serve->spec_stats().serve_mcu_mtp_rounds > rounds_before,
+                  "Scenario 5a: stochastic request fired autonomous GPU-MCU MTP");
+            check(!shelf::qwen4::mcu_mtp_verify_resident_active(),
+                  "Scenario 5a: MCU MTP FSM released on idle");
+            check_zero_leaks(*session, "Scenario 5a: zero leaks (0,0,0)");
+
+            ServeRequestSpec req31 = req30;
+            req31.request_id = 31;
+            std::unordered_map<int64_t, RequestRun> runs_rep;
+            events.clear();
+            auto adm31 = serve->admit(req31, hooks, events);
+            check(adm31.ok() && adm31.value().accepted, "Scenario 5b: admit stochastic repeat");
+            collect_events(events, runs_rep);
+            while (serve->busy()) {
+                events.clear();
+                serve->step(events);
+                collect_events(events, runs_rep);
+            }
+            check(!runs_rep[31].error && runs_rep[31].done &&
+                      runs_rep[31].done_tokens == runs[30].done_tokens,
+                  "Scenario 5b: fixed-seed stochastic GPU-MCU MTP is bit-reproducible");
+            check_zero_leaks(*session, "Scenario 5b: zero leaks (0,0,0)");
+
+            for (uint32_t k : {1u, 127u, 128u}) {
+                std::vector<int32_t> previous;
+                for (int rep = 0; rep < 2; ++rep) {
+                    const int64_t id = 2000 + 2 * k + rep;
+                    ServeRequestSpec req = req30;
+                    req.request_id = id;
+                    req.sampling.top_k = k;
+                    req.max_new_tokens = 24u;
+                    events.clear();
+                    const auto before = serve->spec_stats().serve_mcu_mtp_rounds;
+                    const auto admitted = serve->admit(req, hooks, events);
+                    check(admitted.ok() && admitted.value().accepted, "admit top-k boundary");
+                    collect_events(events, runs);
+                    while (serve->busy()) {
+                        events.clear();
+                        serve->step(events);
+                        collect_events(events, runs);
+                    }
+                    check(!runs[id].error && runs[id].done && runs[id].done_tokens.size() == 24u &&
+                              serve->spec_stats().serve_mcu_mtp_rounds > before,
+                          "top-k boundary completes on MCU");
+                    if (rep) check(previous == runs[id].done_tokens, "reproducible top-k boundary");
+                    previous = runs[id].done_tokens;
+                    check_zero_leaks(*session, "top-k boundary: zero leaks");
+                }
+            }
+
+            ServeRequestSpec req32 = req30;
+            req32.request_id = 32;
+            ServeRequestSpec peer33;
+            peer33.request_id = 33;
+            peer33.input_ids = prompt_a;
+            peer33.max_new_tokens = 96u;
+            peer33.sampling.temperature = 0.0f;
+            peer33.ignore_eos = true;
+            std::unordered_map<int64_t, RequestRun> runs_ref;
+            events.clear();
+            const auto a32 = serve->admit(req32, hooks, events);
+            const auto a33 = serve->admit(peer33, hooks, events);
+            check(a32.ok() && a32.value().accepted && a33.ok() && a33.value().accepted,
+                  "Scenario 5c: admit stochastic c=2 regular MTP reference");
+            collect_events(events, runs_ref);
+            while (serve->busy()) {
+                events.clear();
+                serve->step(events);
+                collect_events(events, runs_ref);
+                if (runs_ref[32].done && !runs_ref[33].done) {
+                    events.clear();
+                    (void)serve->cancel(33, events);
+                    collect_events(events, runs_ref);
+                }
+            }
+            std::size_t common_5c = 0u;
+            while (common_5c < runs_ref[32].done_tokens.size() &&
+                   common_5c < runs[30].done_tokens.size() &&
+                   runs_ref[32].done_tokens[common_5c] == runs[30].done_tokens[common_5c]) {
+                ++common_5c;
+            }
+            check(!runs_ref[32].error && runs_ref[32].done &&
+                      runs_ref[32].done_tokens.size() == 48u && common_5c >= 2u,
+                  "Scenario 5c: stochastic top_k=20 GPU-MCU MTP matches regular MTP initial stochastic prefix");
+            check_zero_leaks(*session, "Scenario 5c: zero leaks (0,0,0)");
+
+            const uint64_t rounds_full_before = serve->spec_stats().serve_mcu_mtp_rounds;
+            ServeRequestSpec req34;
+            req34.request_id = 34;
+            req34.input_ids = prompt_b;
+            req34.max_new_tokens = 32u;
+            req34.sampling.temperature = 0.7f;
+            req34.sampling.top_p = 0.95f;
+            req34.sampling.top_k = 0u;
+            req34.sampling.min_p = 0.05f;
+            req34.sampling.seed = 99u;
+            req34.ignore_eos = true;
+            std::unordered_map<int64_t, RequestRun> runs_full;
+            events.clear();
+            auto adm34 = serve->admit(req34, hooks, events);
+            check(adm34.ok() && adm34.value().accepted, "Scenario 5d: admit full-vocab stochastic");
+            collect_events(events, runs_full);
+            while (serve->busy()) {
+                events.clear();
+                serve->step(events);
+                collect_events(events, runs_full);
+            }
+            check(!runs_full[34].error && runs_full[34].done &&
+                      runs_full[34].done_tokens.size() == 32u &&
+                      serve->spec_stats().serve_mcu_mtp_rounds > rounds_full_before,
+                  "Scenario 5d: full-vocab (top_k=0, top_p=0.95, min_p=0.05) fired GPU-MCU MTP");
+            check_zero_leaks(*session, "Scenario 5d: zero leaks (0,0,0)");
         }
 
         {
@@ -557,31 +678,125 @@ int main() {
         };
 
         {
-            const auto before = serve->spec_stats().serve_mcu_mtp_rounds;
             ServeRequestSpec spec;
             spec.request_id = 68;
             spec.input_ids = prompt_think;
-            spec.max_new_tokens = 29u;
+            spec.max_new_tokens = 64u;
             spec.sampling.temperature = 0.0f;
             spec.sampling.presence_penalty = 1.0f;
-            spec.thinking.tokens = 24u;
+            spec.thinking.tokens = 32u;
             spec.thinking.close_token = 248069;
+            spec.post_thinking.enabled = true;
+            spec.post_thinking.close_token = 248069;
+            spec.post_thinking.sampling.temperature = 0.0f;
+            spec.post_thinking.sampling.presence_penalty = 0.0f;
             spec.ignore_eos = true;
+
+            const RequestRun ref_pp = run_regular_ref(66, 67, spec);
+            check(!ref_pp.error && ref_pp.done && ref_pp.done_tokens.size() == 64u,
+                  "Scenario 7a: regular MTP greedy presence_penalty 1.0->0.0 reference completed");
+
+            const auto before = serve->spec_stats().serve_mcu_mtp_rounds;
+            uint64_t pp_rounds_think = 0u;
+            uint64_t pp_rounds_answer = 0u;
             std::unordered_map<int64_t, RequestRun> runs;
             std::vector<ServeEvent> events;
             const auto adm = serve->admit(spec, hooks, events);
-            check(adm.ok() && adm.value().accepted, "Thinking with presence penalty admitted");
+            check(adm.ok() && adm.value().accepted, "Scenario 7a: greedy presence_penalty 1.0->0.0 admitted");
             collect_events(events, runs);
             while (serve->busy()) {
+                const uint64_t r0 = serve->spec_stats().serve_mcu_mtp_rounds;
+                const std::size_t emitted_before = runs[68].streamed.size();
                 events.clear();
                 serve->step(events);
                 collect_events(events, runs);
+                const uint64_t dr = serve->spec_stats().serve_mcu_mtp_rounds - r0;
+                if (emitted_before < 32u) pp_rounds_think += dr;
+                else pp_rounds_answer += dr;
             }
-            check(runs[68].done && !runs[68].error && runs[68].streamed.size() == 29u &&
-                      runs[68].streamed[24] == spec.thinking.close_token &&
-                      serve->spec_stats().serve_mcu_mtp_rounds == before,
-                  "Presence penalty and short answer stay on regular MTP");
-            check_zero_leaks(*session, "Presence penalty: zero leaks (0,0,0)");
+            check(runs[68].done && !runs[68].error && runs[68].streamed.size() == 64u &&
+                      runs[68].streamed == runs[68].done_tokens &&
+                      runs[68].done_tokens == ref_pp.done_tokens &&
+                      runs[68].streamed[32] == spec.thinking.close_token,
+                  "Scenario 7a: greedy presence_penalty 1.0->0.0 exact parity with regular MTP");
+            check(serve->spec_stats().serve_mcu_mtp_rounds > before &&
+                      pp_rounds_think > 0u && pp_rounds_answer > 0u,
+                  "Scenario 7a: GPU-MCU MTP fired with presence_penalty=1.0 (think) and 0.0 (answer)");
+            check(!shelf::qwen4::mcu_mtp_verify_resident_active(),
+                  "Scenario 7a: MCU MTP FSM released on idle");
+            check_zero_leaks(*session, "Scenario 7a: presence_penalty zero leaks (0,0,0)");
+        }
+
+        {
+            ServeRequestSpec chat_spec;
+            chat_spec.request_id = 69;
+            chat_spec.input_ids = prompt_think;
+            chat_spec.max_new_tokens = 64u;
+            chat_spec.sampling.temperature = 0.6f;
+            chat_spec.sampling.top_p = 0.95f;
+            chat_spec.sampling.top_k = 20u;
+            chat_spec.sampling.presence_penalty = 1.0f;
+            chat_spec.sampling.seed = 777u;
+            chat_spec.thinking.tokens = 32u;
+            chat_spec.thinking.close_token = 248069;
+            chat_spec.post_thinking.enabled = true;
+            chat_spec.post_thinking.close_token = 248069;
+            chat_spec.post_thinking.sampling.temperature = 0.6f;
+            chat_spec.post_thinking.sampling.top_p = 0.95f;
+            chat_spec.post_thinking.sampling.top_k = 20u;
+            chat_spec.post_thinking.sampling.presence_penalty = 0.0f;
+            chat_spec.ignore_eos = true;
+
+            const RequestRun ref_chat = run_regular_ref(64, 65, chat_spec);
+            check(!ref_chat.error && ref_chat.done && ref_chat.done_tokens.size() == 64u,
+                  "Scenario 7b: regular MTP chat-standard (temp=0.6 pp=1.0->0.0) reference completed");
+
+            uint64_t chat_rounds_think = 0u;
+            uint64_t chat_rounds_answer = 0u;
+            std::unordered_map<int64_t, RequestRun> runs;
+            std::vector<ServeEvent> events;
+            const auto adm = serve->admit(chat_spec, hooks, events);
+            check(adm.ok() && adm.value().accepted, "Scenario 7b: chat-standard c=1 admitted");
+            collect_events(events, runs);
+            while (serve->busy()) {
+                const uint64_t r0 = serve->spec_stats().serve_mcu_mtp_rounds;
+                const std::size_t emitted_before = runs[69].streamed.size();
+                events.clear();
+                serve->step(events);
+                collect_events(events, runs);
+                const uint64_t dr = serve->spec_stats().serve_mcu_mtp_rounds - r0;
+                if (emitted_before < 32u) chat_rounds_think += dr;
+                else chat_rounds_answer += dr;
+            }
+            ServeRequestSpec chat_rep = chat_spec;
+            chat_rep.request_id = 169;
+            std::unordered_map<int64_t, RequestRun> runs_rep;
+            events.clear();
+            const auto adm_rep = serve->admit(chat_rep, hooks, events);
+            check(adm_rep.ok() && adm_rep.value().accepted, "Scenario 7b: chat-standard repeat admitted");
+            collect_events(events, runs_rep);
+            while (serve->busy()) {
+                events.clear();
+                serve->step(events);
+                collect_events(events, runs_rep);
+            }
+            std::size_t common_7b = 0u;
+            while (common_7b < runs[69].done_tokens.size() &&
+                   common_7b < ref_chat.done_tokens.size() &&
+                   runs[69].done_tokens[common_7b] == ref_chat.done_tokens[common_7b]) {
+                ++common_7b;
+            }
+            check(runs[69].done && !runs[69].error && runs[69].streamed.size() == 64u &&
+                      runs[69].streamed == runs[69].done_tokens &&
+                      runs_rep[169].done && runs_rep[169].done_tokens == runs[69].done_tokens &&
+                      common_7b >= 8u &&
+                      runs[69].streamed[32] == chat_spec.thinking.close_token,
+                  "Scenario 7b: chat-standard temp=0.6 top_p=0.95 top_k=20 pp=1.0->0.0 bit-reproducible & prefix parity");
+            check(chat_rounds_think > 0u && chat_rounds_answer > 0u,
+                  "Scenario 7b: chat-standard fired GPU-MCU MTP in both thinking and answer phases");
+            check(!shelf::qwen4::mcu_mtp_verify_resident_active(),
+                  "Scenario 7b: MCU MTP FSM released on idle");
+            check_zero_leaks(*session, "Scenario 7b: chat-standard zero leaks (0,0,0)");
         }
 
         std::vector<int32_t> ref_think_tokens;
@@ -744,8 +959,107 @@ int main() {
             }
         }
 
-        check(shelf::runtime::gpu_mcu::GpuMcuFsm::aql_create_count() == fsm_creates_before + 1u,
-              "Zero HSA queue / HSACO recreations across all requests and transitions");
+        {
+            setenv("SHELF_MCU_DRY_MULTIPLIER", "0.8", 1);
+            setenv("SHELF_MCU_DRY_BASE", "1.75", 1);
+            setenv("SHELF_MCU_DRY_ALLOWED_LENGTH", "2", 1);
+            unsetenv("SHELF_MCU_DRY_LAST_N");
+            const uint64_t rounds_before = serve->spec_stats().serve_mcu_mtp_rounds;
+            ServeRequestSpec req80;
+            req80.request_id = 80;
+            req80.input_ids = prompt_a;
+            req80.max_new_tokens = 40u;
+            req80.sampling.temperature = 0.6f;
+            req80.sampling.top_p = 0.95f;
+            req80.sampling.top_k = 20u;
+            req80.sampling.seed = 101u;
+            req80.ignore_eos = true;
+            std::unordered_map<int64_t, RequestRun> runs;
+            std::vector<ServeEvent> events;
+            const auto adm = serve->admit(req80, hooks, events);
+            check(adm.ok() && adm.value().accepted, "Scenario 9a: admit DRY + stochastic c=1");
+            collect_events(events, runs);
+            while (serve->busy()) {
+                events.clear();
+                serve->step(events);
+                collect_events(events, runs);
+            }
+            check(!runs[80].error && runs[80].done && runs[80].done_tokens.size() == 40u &&
+                      serve->spec_stats().serve_mcu_mtp_rounds > rounds_before,
+                  "Scenario 9a: DRY + stochastic fired autonomous GPU-MCU MTP");
+            check_zero_leaks(*session, "Scenario 9a: DRY zero leaks (0,0,0)");
+
+            setenv("SHELF_MCU_DRY_LAST_N", "8192", 1);
+            const uint64_t rounds_unsup = serve->spec_stats().serve_mcu_mtp_rounds;
+            ServeRequestSpec req81 = req80;
+            req81.request_id = 81;
+            req81.max_new_tokens = 24u;
+            events.clear();
+            const auto adm81 = serve->admit(req81, hooks, events);
+            check(adm81.ok() && adm81.value().accepted, "Scenario 9b: admit unsupported DRY last_n");
+            collect_events(events, runs);
+            while (serve->busy()) {
+                events.clear();
+                serve->step(events);
+                collect_events(events, runs);
+            }
+            unsetenv("SHELF_MCU_DRY_MULTIPLIER");
+            unsetenv("SHELF_MCU_DRY_BASE");
+            unsetenv("SHELF_MCU_DRY_ALLOWED_LENGTH");
+            unsetenv("SHELF_MCU_DRY_LAST_N");
+            check(!runs[81].error && runs[81].done && runs[81].done_tokens.size() == 24u &&
+                      serve->spec_stats().serve_mcu_mtp_rounds == rounds_unsup,
+                  "Scenario 9b: unsupported DRY last_n=8192 safely falls back to regular MTP");
+            check_zero_leaks(*session, "Scenario 9b: unsupported DRY zero leaks (0,0,0)");
+        }
+
+        {
+            const uint64_t rounds_before = serve->spec_stats().serve_mcu_mtp_rounds;
+            const std::size_t mask_words = shelf::engine::token_mask_words(serve->vocab_size());
+            std::vector<uint32_t> allow_all(mask_words, 0xFFFFFFFFu);
+            ServeRequestSpec req83;
+            req83.request_id = 83;
+            req83.input_ids = prompt_b;
+            req83.max_new_tokens = 16u;
+            req83.sampling.temperature = 0.6f;
+            req83.sampling.top_p = 0.95f;
+            req83.sampling.top_k = 20u;
+            req83.sampling.seed = 55u;
+            req83.grammar = true;
+            req83.has_token_bitmask = true;
+            req83.token_bitmask = allow_all;
+            req83.ignore_eos = false;
+            std::unordered_map<int64_t, RequestRun> runs;
+            std::vector<ServeEvent> events;
+            const auto adm = serve->admit(req83, hooks, events);
+            check(adm.ok() && adm.value().accepted, "Scenario 9d: admit xgrammar request");
+            collect_events(events, runs);
+            for (const auto& ev : events) {
+                if (ev.kind == ServeEvent::Kind::Token && ev.need_mask) {
+                    (void)serve->apply_token_mask(83, allow_all);
+                }
+            }
+            while (serve->busy()) {
+                events.clear();
+                serve->step(events);
+                collect_events(events, runs);
+                for (const auto& ev : events) {
+                    if (ev.kind == ServeEvent::Kind::Token && ev.need_mask) {
+                        (void)serve->apply_token_mask(83, allow_all);
+                    }
+                }
+            }
+            check(!runs[83].error && runs[83].done && !runs[83].done_tokens.empty() &&
+                      runs[83].done_tokens.size() <= 16u &&
+                      serve->spec_stats().serve_mcu_mtp_rounds == rounds_before,
+                  "Scenario 9d: xgrammar request safely falls back off GPU-MCU MTP");
+            check_zero_leaks(*session, "Scenario 9d: xgrammar zero leaks (0,0,0)");
+        }
+
+        if (!batch_mtp) {
+            check(shelf::runtime::gpu_mcu::GpuMcuFsm::aql_create_count() == fsm_creates_before + 1u,
+                  "Zero HSA queue / HSACO recreations across all requests and transitions");
+        }
         check(shelf::qwen4::mcu_mtp_verify_fsm_start_count() >= fsm_starts_before + 5u,
               "Persistent FSM performed multiple lightweight start/stop cycles");
 
@@ -787,22 +1101,284 @@ int main() {
                 auto a1 = serve->admit(r1, hooks, events);
                 auto a2 = serve->admit(r2, hooks, events);
                 check(a1.ok() && a1.value().accepted && a2.ok() && a2.value().accepted,
-                      "Scenario 7: admit AR c=2 with SHELF_MCU_MTP=2 + SHELF_MCU_BATCH_DECODE=1");
+                      "Scenario 7: admit AR pair with MCU MTP and batch decode");
+                if (batch_mtp) {
+                    for (int64_t id = 103; id <= 104; ++id) {
+                        ServeRequestSpec next = r1;
+                        next.request_id = id;
+                        next.input_ids = make_prompt(128u, static_cast<int32_t>(id));
+                        auto admitted = serve->admit(next, hooks, events);
+                        check(admitted.ok() && admitted.value().accepted, "Scenario 7: admit AR c=4");
+                    }
+                }
                 collect_events(events, runs);
                 while (serve->busy()) {
                     events.clear();
                     serve->step(events);
                     collect_events(events, runs);
                 }
-                check(!runs[101].error && runs[101].done && runs[101].done_tokens.size() == 24u &&
-                          !runs[102].error && runs[102].done && runs[102].done_tokens.size() == 24u,
-                      "Scenario 7: AR c=2 coexistence completed cleanly");
+                for (int64_t id = 101; id <= (batch_mtp ? 104 : 102); ++id) {
+                    check(!runs[id].error && runs[id].done && runs[id].done_tokens.size() == 24u &&
+                              runs[id].streamed == runs[id].done_tokens,
+                          "Scenario 7: AR coexistence completed cleanly");
+                }
                 check(!shelf::qwen4::mcu_mtp_verify_resident_active(),
                       "Scenario 7: no resident MCU MTP FSM after AR coexistence");
                 check_zero_leaks(*session, "Scenario 7: AR zero leaks (0,0,0)");
                 serve.reset();
             }
             check(session->shutdown().ok(), "Scenario 7: AR ComputeSession::shutdown");
+        }
+    }
+
+    check(arena->rewind(weight_mark, stream).ok(), "arena rewind before logit_bias fallback");
+
+    {
+        const std::string bias_path = "/tmp/shelf_test_a458_logit_bias.json";
+        {
+            std::ofstream bf(bias_path);
+            bf << "{\"10\": -5.0}\n";
+        }
+        ComputeConfig bias_cfg = make_qwen4_config(model_dir, true, 2048u, 4u);
+        bias_cfg.logit_bias_file = bias_path;
+        auto sess_res = ComputeSession::create_borrowed(bias_cfg, *loaded_model, *arena, stream);
+        std::filesystem::remove(bias_path);
+        check(sess_res.ok(), "Scenario 9c: logit_bias ComputeSession::create_borrowed");
+        if (sess_res.ok()) {
+            auto session = sess_res.release();
+            ServeConfig scfg;
+            scfg.mtp_enabled = true;
+            scfg.mtp_drafts = 2u;
+            auto ctrl_res = ServeController::create(*session, scfg);
+            check(ctrl_res.ok(), "Scenario 9c: logit_bias ServeController::create");
+            if (ctrl_res.ok()) {
+                auto serve = ctrl_res.release();
+                ServePrefillHooks hooks{};
+                std::unordered_map<int64_t, RequestRun> runs;
+                std::vector<ServeEvent> events;
+                ServeRequestSpec req82;
+                req82.request_id = 82;
+                req82.input_ids = prompt_b;
+                req82.max_new_tokens = 24u;
+                req82.sampling.temperature = 0.0f;
+                req82.ignore_eos = true;
+                const auto adm = serve->admit(req82, hooks, events);
+                check(adm.ok() && adm.value().accepted, "Scenario 9c: admit logit_bias request");
+                collect_events(events, runs);
+                while (serve->busy()) {
+                    events.clear();
+                    serve->step(events);
+                    collect_events(events, runs);
+                }
+                check(!runs[82].error && runs[82].done && runs[82].done_tokens.size() == 24u &&
+                          serve->spec_stats().serve_mcu_mtp_rounds == 0u,
+                      "Scenario 9c: logit_bias safely falls back to regular MTP");
+                check_zero_leaks(*session, "Scenario 9c: logit_bias zero leaks (0,0,0)");
+                serve.reset();
+            }
+            check(session->shutdown().ok(), "Scenario 9c: logit_bias ComputeSession::shutdown");
+        }
+    }
+
+    check(arena->rewind(weight_mark, stream).ok(), "arena rewind before shadow n-gram session");
+
+    {
+        ComputeConfig ng_cfg = make_qwen4_config(model_dir, true, 4096u, 4u);
+        ng_cfg.ngram.enabled = true;
+        ng_cfg.prefix_cache = false;
+        auto sess_res = ComputeSession::create_borrowed(ng_cfg, *loaded_model, *arena, stream);
+        check(sess_res.ok(), "Scenario 10: Shadow N-gram ComputeSession::create_borrowed");
+        if (sess_res.ok()) {
+            auto session = sess_res.release();
+            ServeConfig scfg;
+            scfg.mtp_enabled = true;
+            scfg.mtp_drafts = 2u;
+            auto ctrl_res = ServeController::create(*session, scfg);
+            check(ctrl_res.ok(), "Scenario 10: Shadow N-gram ServeController::create");
+            if (ctrl_res.ok()) {
+                auto serve = ctrl_res.release();
+                ServePrefillHooks hooks{};
+
+                std::vector<int32_t> prompt_repeat;
+                const int32_t header[] = {
+                    248045, 846, 198, 22493, 279, 2701, 4195, 290, 4682, 279, 1008, 3774, 25, 198
+                };
+                const int32_t snippet[] = {
+                    2821, 220, 16, 25, 220, 755, 220, 4189, 220, 61, 220, 220, 16, 15, 26, 198,
+                    2821, 220, 17, 25, 220, 755, 220, 4189, 220, 61, 220, 220, 17, 15, 26, 198,
+                    2821, 220, 18, 25, 220, 755, 220, 4189, 220, 61, 220, 220, 18, 15, 26, 198,
+                    2821, 220, 19, 25, 220, 755, 220, 4189, 220, 61, 220, 220, 19, 15, 26, 198
+                };
+                prompt_repeat.insert(prompt_repeat.end(), std::begin(header), std::end(header));
+                for (int rep = 0; rep < 3; ++rep) {
+                    prompt_repeat.insert(prompt_repeat.end(), std::begin(snippet), std::end(snippet));
+                }
+                prompt_repeat.push_back(248046);
+                prompt_repeat.push_back(198);
+                prompt_repeat.push_back(248045);
+                prompt_repeat.push_back(74455);
+                prompt_repeat.push_back(198);
+
+                ServeRequestSpec ng_ref_req;
+                ng_ref_req.request_id = 200;
+                ng_ref_req.input_ids = prompt_repeat;
+                ng_ref_req.max_new_tokens = 96u;
+                ng_ref_req.sampling.temperature = 0.0f;
+                ng_ref_req.ignore_eos = true;
+
+                setenv("SHELF_MCU_MTP_NGRAM", "0", 1);
+                const auto st_ref_before = serve->spec_stats();
+                std::unordered_map<int64_t, RequestRun> runs_ref;
+                std::vector<ServeEvent> events;
+                const auto adm_ref = serve->admit(ng_ref_req, hooks, events);
+                check(adm_ref.ok() && adm_ref.value().accepted,
+                      "Scenario 10a: admit c=1 no-ngram MCU reference");
+                collect_events(events, runs_ref);
+                while (serve->busy()) {
+                    events.clear();
+                    serve->step(events);
+                    collect_events(events, runs_ref);
+                }
+                const auto st_ref_after = serve->spec_stats();
+                const uint64_t ref_ng_hits =
+                    (st_ref_after.serve_mcu_ngram_replace_hits - st_ref_before.serve_mcu_ngram_replace_hits) +
+                    (st_ref_after.serve_mcu_ngram_extend_hits - st_ref_before.serve_mcu_ngram_extend_hits) +
+                    (st_ref_after.serve_mcu_ngram_full_skip_hits - st_ref_before.serve_mcu_ngram_full_skip_hits);
+                check(!runs_ref[200].error && runs_ref[200].done &&
+                          runs_ref[200].done_tokens.size() == 96u && ref_ng_hits == 0u,
+                      "Scenario 10a: c=1 no-ngram MCU reference completed cleanly");
+
+                ServeRequestSpec ng_req = ng_ref_req;
+                ng_req.request_id = 201;
+                setenv("SHELF_MCU_MTP_NGRAM", "1", 1);
+                const auto st_before = serve->spec_stats();
+                std::unordered_map<int64_t, RequestRun> runs_ng;
+                events.clear();
+                const auto adm_ng = serve->admit(ng_req, hooks, events);
+                check(adm_ng.ok() && adm_ng.value().accepted,
+                      "Scenario 10a: admit Shadow N-gram greedy c=1");
+                collect_events(events, runs_ng);
+                while (serve->busy()) {
+                    events.clear();
+                    serve->step(events);
+                    collect_events(events, runs_ng);
+                }
+                const auto st_after = serve->spec_stats();
+                const uint64_t ng_hits =
+                    (st_after.serve_mcu_ngram_replace_hits - st_before.serve_mcu_ngram_replace_hits) +
+                    (st_after.serve_mcu_ngram_extend_hits - st_before.serve_mcu_ngram_extend_hits) +
+                    (st_after.serve_mcu_ngram_full_skip_hits - st_before.serve_mcu_ngram_full_skip_hits);
+                check(!runs_ng[201].error && runs_ng[201].done &&
+                          runs_ng[201].done_tokens == runs_ref[200].done_tokens &&
+                          st_after.serve_mcu_mtp_rounds > st_before.serve_mcu_mtp_rounds,
+                      "Scenario 10a: Shadow N-gram greedy exact parity with no-ngram MCU");
+                check(ng_hits > 0u,
+                      "Scenario 10a: Shadow N-gram fired (hits > 0) across persistent bursts");
+                check_zero_leaks(*session, "Scenario 10a: Shadow N-gram zero leaks (0,0,0)");
+
+                ServeRequestSpec cancel_req = ng_req;
+                cancel_req.request_id = 202;
+                std::unordered_map<int64_t, RequestRun> runs_cancel;
+                events.clear();
+                const auto adm_c = serve->admit(cancel_req, hooks, events);
+                check(adm_c.ok() && adm_c.value().accepted,
+                      "Scenario 10b: admit Shadow N-gram request for mid-burst cancel");
+                collect_events(events, runs_cancel);
+                bool cancelled_ng = false;
+                const uint64_t r_before_c = serve->spec_stats().serve_mcu_mtp_rounds;
+                while (serve->busy()) {
+                    events.clear();
+                    serve->step(events);
+                    collect_events(events, runs_cancel);
+                    if (!cancelled_ng && serve->spec_stats().serve_mcu_mtp_rounds > r_before_c &&
+                        !runs_cancel[202].done) {
+                        events.clear();
+                        const bool ok = serve->cancel(202, events);
+                        collect_events(events, runs_cancel);
+                        check(ok, "Scenario 10b: mid-burst Shadow N-gram cancel returned true");
+                        cancelled_ng = true;
+                    }
+                }
+                check(cancelled_ng && runs_cancel[202].done &&
+                          runs_cancel[202].finish_reason == "cancelled" &&
+                          !shelf::qwen4::mcu_mtp_verify_resident_active(),
+                      "Scenario 10b: Shadow N-gram mid-burst cancel cleaned up cleanly");
+                check_zero_leaks(*session, "Scenario 10b: Shadow N-gram cancel zero leaks (0,0,0)");
+                unsetenv("SHELF_MCU_MTP_NGRAM");
+
+                ServeRequestSpec switch_req;
+                switch_req.request_id = 203;
+                switch_req.input_ids = prompt_a;
+                switch_req.max_new_tokens = 48u;
+                switch_req.sampling.temperature = 0.0f;
+                switch_req.ignore_eos = true;
+                std::unordered_map<int64_t, RequestRun> runs_sw;
+                events.clear();
+                const auto adm_sw = serve->admit(switch_req, hooks, events);
+                check(adm_sw.ok() && adm_sw.value().accepted,
+                      "Scenario 10c: admit different prompt after Shadow N-gram");
+                collect_events(events, runs_sw);
+                while (serve->busy()) {
+                    events.clear();
+                    serve->step(events);
+                    collect_events(events, runs_sw);
+                }
+                setenv("SHELF_MCU_MTP_NGRAM", "0", 1);
+                ServeRequestSpec switch_ref_req = switch_req;
+                switch_ref_req.request_id = 206;
+                std::unordered_map<int64_t, RequestRun> runs_sw_ref;
+                events.clear();
+                const auto adm_sw_ref = serve->admit(switch_ref_req, hooks, events);
+                check(adm_sw_ref.ok() && adm_sw_ref.value().accepted,
+                      "Scenario 10c: admit clean no-ngram reference for switched prompt");
+                collect_events(events, runs_sw_ref);
+                while (serve->busy()) {
+                    events.clear();
+                    serve->step(events);
+                    collect_events(events, runs_sw_ref);
+                }
+                unsetenv("SHELF_MCU_MTP_NGRAM");
+                check(!runs_sw[203].error && runs_sw[203].done &&
+                          !runs_sw_ref[206].error && runs_sw_ref[206].done &&
+                          runs_sw[203].done_tokens == runs_sw_ref[206].done_tokens,
+                      "Scenario 10c: request-switch resets persistent ring with exact parity");
+                check_zero_leaks(*session, "Scenario 10c: request-switch zero leaks (0,0,0)");
+
+                ServeRequestSpec stoch_ng;
+                stoch_ng.request_id = 204;
+                stoch_ng.input_ids = prompt_repeat;
+                stoch_ng.max_new_tokens = 64u;
+                stoch_ng.sampling.temperature = 0.6f;
+                stoch_ng.sampling.top_p = 0.95f;
+                stoch_ng.sampling.top_k = 20u;
+                stoch_ng.sampling.presence_penalty = 1.5f;
+                stoch_ng.sampling.seed = 1234u;
+                stoch_ng.ignore_eos = true;
+                auto run_once = [&](ServeRequestSpec req) -> RequestRun {
+                    std::unordered_map<int64_t, RequestRun> rmap;
+                    std::vector<ServeEvent> evs;
+                    const auto a = serve->admit(req, hooks, evs);
+                    check(a.ok() && a.value().accepted, "Scenario 10d: admit stochastic + Shadow N-gram");
+                    collect_events(evs, rmap);
+                    while (serve->busy()) {
+                        evs.clear();
+                        serve->step(evs);
+                        collect_events(evs, rmap);
+                    }
+                    return rmap[req.request_id];
+                };
+                const RequestRun sng0 = run_once(stoch_ng);
+                stoch_ng.request_id = 205;
+                const RequestRun sng1 = run_once(stoch_ng);
+                check(!sng0.error && sng0.done && sng0.done_tokens.size() == 64u &&
+                          !sng1.error && sng1.done && sng1.done_tokens == sng0.done_tokens,
+                      "Scenario 10d: stochastic Chat (temp=0.6 top_k=20 pp=1.5) + Shadow N-gram bit-reproducible");
+                check_zero_leaks(*session, "Scenario 10d: stochastic + Shadow N-gram zero leaks (0,0,0)");
+
+                serve->write_final_stats();
+                serve.reset();
+            }
+            check(session->shutdown().ok(), "Scenario 10: Shadow N-gram ComputeSession::shutdown");
         }
     }
 

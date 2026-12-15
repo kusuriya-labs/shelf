@@ -1734,12 +1734,24 @@ __device__ __forceinline__ void head_screen_refine_body(
         uint32_t cur[12];
         uint32_t nxt[12];
 #pragma unroll
-        for (uint32_t w_i = 0u; w_i < 12u; ++w_i) cur[w_i] = wp_fast[w_i * 32u];
+        for (uint32_t w_i = 0u; w_i < 12u; ++w_i) {
+            if constexpr (kFullVocab) {
+                cur[w_i] = __builtin_nontemporal_load(wp_fast + w_i * 32u);
+            } else {
+                cur[w_i] = wp_fast[w_i * 32u];
+            }
+        }
 
         for (uint32_t g = 0u; g < groups; ++g) {
             if (g + 1u < groups) {
 #pragma unroll
-                for (uint32_t w_i = 0u; w_i < 12u; ++w_i) nxt[w_i] = wp_fast[384u + w_i * 32u];
+                for (uint32_t w_i = 0u; w_i < 12u; ++w_i) {
+                    if constexpr (kFullVocab) {
+                        nxt[w_i] = __builtin_nontemporal_load(wp_fast + 384u + w_i * 32u);
+                    } else {
+                        nxt[w_i] = wp_fast[384u + w_i * 32u];
+                    }
+                }
             }
             int32x2_t afrag[8];
 #pragma unroll
@@ -2318,6 +2330,7 @@ __device__ __forceinline__ void mcu_head_screen_fwd_body(
     const _Float16* __restrict__ xh,
     const float* __restrict__ gscale,
     const float* __restrict__ gbias,
+    float* __restrict__ logits,
     float* __restrict__ bmax,
     uint32_t rows,
     uint32_t vocab,
@@ -2372,6 +2385,9 @@ __device__ __forceinline__ void mcu_head_screen_fwd_body(
     for (int r = 0; r < MR; ++r) {
         if (static_cast<uint32_t>(r) < rows) {
             const float v = out[r];
+            if (logits != nullptr) {
+                logits[static_cast<size_t>(r) * vocab + j] = v;
+            }
             float m = (v == v) ? v : -INFINITY;
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
@@ -2579,12 +2595,17 @@ void shelf_gpu_mcu_head_screen_fwd_r4(
     const uint32_t hot = a->hot;
     const ScratchOffsets off = compute_scratch_offsets(rows, vocab, hidden, hot);
     auto* sb = static_cast<uint8_t*>(a->scratch);
+    const uint32_t offset = a->trace_offset != nullptr ? *a->trace_offset : 0u;
+    float* out_logits = (a->full_logits != nullptr && a->full_logits_use_screen != 0u)
+        ? (a->full_logits + static_cast<size_t>(offset) * vocab)
+        : nullptr;
     mcu_head_screen_fwd_body<4, 2>(
         static_cast<const uint4*>(a->screen_codes),
         a->screen_scales,
         reinterpret_cast<const _Float16*>(sb + off.xh),
         reinterpret_cast<const float*>(sb + off.gscale),
         reinterpret_cast<const float*>(sb + off.gbias),
+        out_logits,
         reinterpret_cast<float*>(sb + off.bmax),
         rows, vocab, hidden);
     ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
@@ -2632,11 +2653,23 @@ void shelf_gpu_mcu_head_screen_refine_argmax(
     auto* sb = static_cast<uint8_t*>(a->scratch);
     if (a->full_logits != nullptr) {
         const uint32_t offset = a->trace_offset != nullptr ? *a->trace_offset : 0u;
-        head_screen_refine_body<false, false, true>(
-            a->x_codes, a->x_scales, reinterpret_cast<const uint32_t*>(a->trellis),
-            a->svh, nullptr, nullptr, nullptr, a->full_logits + static_cast<size_t>(offset) * a->vocab,
-            nullptr, nullptr, 0u,
-            a->rows, a->hidden_size, a->code_stride, a->scale_stride, a->vocab);
+        float* dst_logits = a->full_logits + static_cast<size_t>(offset) * a->vocab;
+        if (a->full_logits_use_screen != 0u) {
+            head_screen_refine_body<false, false, false>(
+                a->x_codes, a->x_scales, reinterpret_cast<const uint32_t*>(a->trellis),
+                a->svh,
+                reinterpret_cast<const int32_t*>(sb + off.unique_blocks),
+                reinterpret_cast<const uint64_t*>(sb + off.row_masks),
+                reinterpret_cast<const uint32_t*>(sb + off.unique_count),
+                dst_logits, nullptr, nullptr, 0u,
+                a->rows, a->hidden_size, a->code_stride, a->scale_stride, a->vocab);
+        } else {
+            head_screen_refine_body<false, false, true>(
+                a->x_codes, a->x_scales, reinterpret_cast<const uint32_t*>(a->trellis),
+                a->svh, nullptr, nullptr, nullptr, dst_logits,
+                nullptr, nullptr, 0u,
+                a->rows, a->hidden_size, a->code_stride, a->scale_stride, a->vocab);
+        }
         ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
         return;
     }

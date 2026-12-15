@@ -8,8 +8,88 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#if !defined(SHELF_GPU_MCU_HSACO)
+#include <algorithm>
+#include <vector>
+#endif
 
 namespace shelf::runtime::gpu_mcu::sampling {
+
+inline constexpr uint32_t kInWgpMaxSamplingAttempts = 32u;
+inline constexpr uint32_t kInWgpStochasticMaxTopK = 128u;
+inline constexpr uint32_t kInWgpTopKCandCap = 512u;
+inline constexpr uint64_t kInWgpMaxSingleWgpScanOps = 33554432ull;
+inline constexpr uint32_t kInWgpMaxRingScanWindowForFullVocab = 64u;
+
+SHELF_IN_WGP_INLINE uint64_t in_wgp_splitmix64(uint64_t x) noexcept {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27u)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31u);
+}
+
+SHELF_IN_WGP_INLINE uint64_t in_wgp_rng_attempt_base(
+    uint64_t seed,
+    uint64_t sample_index,
+    uint64_t attempt) noexcept {
+    uint64_t h = in_wgp_splitmix64(seed + 0x243F6A8885A308D3ull);
+    h = in_wgp_splitmix64(h ^ (sample_index * 0x9E3779B97F4A7C15ull));
+    h = in_wgp_splitmix64(h ^ (attempt * 0xC2B2AE3D27D4EB4Full));
+    return h;
+}
+
+SHELF_IN_WGP_INLINE uint64_t in_wgp_rng_bits_from_base(
+    uint64_t attempt_base,
+    uint64_t token_id) noexcept {
+    return in_wgp_splitmix64(attempt_base ^ (token_id + 0x165667B19E3779F9ull));
+}
+
+SHELF_IN_WGP_INLINE float in_wgp_uniform_from_base(
+    uint64_t attempt_base,
+    uint64_t token_id) noexcept {
+    const uint32_t bits =
+        static_cast<uint32_t>(in_wgp_rng_bits_from_base(attempt_base, token_id));
+    const float u = (static_cast<float>(bits) + 0.5f) * 0x1p-32f;
+#if defined(__HIP_DEVICE_COMPILE__)
+    return ::fminf(u, 0x1.fffffep-1f);
+#else
+    return u < 0x1.fffffep-1f ? u : 0x1.fffffep-1f;
+#endif
+}
+
+SHELF_IN_WGP_INLINE uint64_t in_wgp_rng_bits(
+    uint64_t seed,
+    uint64_t sample_index,
+    uint64_t attempt,
+    uint64_t token_id) noexcept {
+    return in_wgp_rng_bits_from_base(
+        in_wgp_rng_attempt_base(seed, sample_index, attempt), token_id);
+}
+
+SHELF_IN_WGP_INLINE float in_wgp_uniform(
+    uint64_t seed,
+    uint64_t sample_index,
+    uint64_t attempt,
+    uint64_t token_id) noexcept {
+    return in_wgp_uniform_from_base(
+        in_wgp_rng_attempt_base(seed, sample_index, attempt), token_id);
+}
+
+SHELF_IN_WGP_INLINE float in_wgp_gumbel(float u) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return -::logf(-::logf(u));
+#else
+    return -std::log(-std::log(u));
+#endif
+}
+
+SHELF_IN_WGP_INLINE float in_wgp_expf(float x) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return ::expf(x);
+#else
+    return std::exp(x);
+#endif
+}
 
 SHELF_IN_WGP_INLINE void in_wgp_history_ring_push(
     int32_t* ring,
@@ -20,6 +100,50 @@ SHELF_IN_WGP_INLINE void in_wgp_history_ring_push(
     const uint32_t idx = static_cast<uint32_t>(total_steps % static_cast<uint64_t>(ring_len));
     ring[idx] = token_id;
     ++total_steps;
+}
+
+SHELF_IN_WGP_INLINE bool in_wgp_sampling_work_within_budget(
+    const InWgpSamplingState& s) noexcept {
+    const bool has_presence =
+        s.presence.presence_penalty != 0.0f ||
+        s.presence.frequency_penalty != 0.0f ||
+        s.presence.repetition_penalty != 1.0f;
+    const bool o1_bitset_only =
+        !has_presence ||
+        (s.presence.frequency_penalty == 0.0f &&
+         s.presence.penalty_last_n == 0u &&
+         s.presence_bitset != nullptr);
+    if (o1_bitset_only) {
+        return true;
+    }
+    const bool full_vocab_stoch =
+        s.stochastic.temperature > 0.0f &&
+        (s.stochastic.top_k == 0u || s.stochastic.top_k > kInWgpStochasticMaxTopK);
+    const uint32_t ring_cap =
+        s.history_ring_len != 0u ? s.history_ring_len : s.layout.history_ring_len;
+    const uint32_t worst_window =
+        (s.presence.penalty_last_n > 0u &&
+         (ring_cap == 0u || s.presence.penalty_last_n < ring_cap))
+            ? s.presence.penalty_last_n
+            : ring_cap;
+    if (worst_window == 0u) {
+        return true;
+    }
+    if (full_vocab_stoch && worst_window > kInWgpMaxRingScanWindowForFullVocab) {
+        return false;
+    }
+    const uint64_t est_passes =
+        s.stochastic.temperature == 0.0f
+            ? 1ull
+            : (full_vocab_stoch
+                   ? (6ull + 2ull * static_cast<uint64_t>(kInWgpMaxSamplingAttempts))
+                   : 8ull);
+    const uint64_t vocab = s.vocab_size != 0u ? static_cast<uint64_t>(s.vocab_size) : 1ull;
+    const uint64_t max_per_pass = kInWgpMaxSingleWgpScanOps / est_passes;
+    if (vocab > max_per_pass) {
+        return false;
+    }
+    return static_cast<uint64_t>(worst_window) <= (max_per_pass / vocab);
 }
 
 SHELF_IN_WGP_INLINE bool in_wgp_state_can_execute(
@@ -36,7 +160,7 @@ SHELF_IN_WGP_INLINE bool in_wgp_state_can_execute(
         out_reason = InWgpSamplingFallbackReason::LdsBudgetExceeded;
         return false;
     }
-    if (!presence_config_valid(s.presence)) {
+    if (!presence_config_valid(s.presence) || !in_wgp_stochastic_config_valid(s.stochastic)) {
         out_reason = InWgpSamplingFallbackReason::InvalidPenaltyConfig;
         return false;
     }
@@ -66,6 +190,10 @@ SHELF_IN_WGP_INLINE bool in_wgp_state_can_execute(
             out_reason = InWgpSamplingFallbackReason::InvalidPenaltyConfig;
             return false;
         }
+    }
+    if (!in_wgp_sampling_work_within_budget(s)) {
+        out_reason = InWgpSamplingFallbackReason::SamplingBudgetExceeded;
+        return false;
     }
     if (s.dfa.enabled != 0u) {
         if (s.dfa.actual_table_bytes > s.dfa.max_table_bytes) {
@@ -189,6 +317,196 @@ inline InWgpSamplingStepResult in_wgp_sample_candidates_cpu(
             res.fallback_reason = static_cast<uint32_t>(InWgpSamplingFallbackReason::DryTableOverflow);
             return res;
         }
+    }
+
+    if (s.stochastic.temperature > 0.0f) {
+        const float temp = s.stochastic.temperature;
+        const float top_p = s.stochastic.top_p;
+        const float min_p = s.stochastic.min_p;
+        const uint32_t top_k = s.stochastic.top_k;
+        const uint64_t seed = s.stochastic.seed;
+        const uint64_t sample_index = s.stochastic.sample_index;
+
+        std::vector<float> scores(cand_count, -INFINITY);
+        std::vector<uint32_t> next_states(cand_count, dfa_state);
+        std::vector<uint8_t> flags_arr(cand_count, 0u);
+        float lmax = -INFINITY;
+        uint32_t finite_count = 0u;
+        for (uint32_t i = 0u; i < cand_count; ++i) {
+            const int32_t tid = static_cast<int32_t>(i);
+            uint32_t nxt = dfa_state;
+            bool phit = false;
+            bool dhit = false;
+            const float sc = in_wgp_score_candidate(
+                tid, cand_logits[i], s, dfa_state, spec_tokens, spec_count,
+                dry_entries, dry_count, nxt, phit, dhit);
+            if (in_wgp_is_finite_f32(sc)) {
+                scores[i] = sc;
+                next_states[i] = nxt;
+                flags_arr[i] = static_cast<uint8_t>((phit ? 1u : 0u) | (dhit ? 2u : 0u));
+                if (sc > lmax) lmax = sc;
+                ++finite_count;
+            }
+        }
+        if (finite_count == 0u || !in_wgp_is_finite_f32(lmax)) {
+            res.fallback_to_host = 1u;
+            res.fallback_reason = static_cast<uint32_t>(
+                s.dfa.enabled != 0u ? InWgpSamplingFallbackReason::DfaDeadEnd
+                                    : InWgpSamplingFallbackReason::NoFiniteCandidate);
+            return res;
+        }
+
+        int32_t chosen = -1;
+        bool budget_exhausted = false;
+        if (top_k > 0u && top_k <= kInWgpStochasticMaxTopK) {
+            struct CandPair {
+                float val;
+                int32_t id;
+            };
+            std::vector<CandPair> finite_list;
+            finite_list.reserve(finite_count);
+            for (uint32_t i = 0u; i < cand_count; ++i) {
+                if (in_wgp_is_finite_f32(scores[i])) {
+                    finite_list.push_back(CandPair{scores[i], static_cast<int32_t>(i)});
+                }
+            }
+            const uint32_t eff_k = top_k < finite_count ? top_k : finite_count;
+            auto cmp = [](const CandPair& a, const CandPair& b) {
+                return a.val > b.val || (a.val == b.val && a.id < b.id);
+            };
+            std::partial_sort(finite_list.begin(), finite_list.begin() + eff_k,
+                              finite_list.end(), cmp);
+            double z = 0.0;
+            if (top_p < 1.0f) {
+                for (uint32_t i = 0u; i < eff_k; ++i) {
+                    z += static_cast<double>(in_wgp_expf((finite_list[i].val - lmax) / temp));
+                }
+                if (!std::isfinite(z) || !(z > 0.0)) {
+                    res.fallback_to_host = 1u;
+                    res.fallback_reason = static_cast<uint32_t>(
+                        InWgpSamplingFallbackReason::NoFiniteCandidate);
+                    return res;
+                }
+            }
+            const bool top_p_active = top_p < 1.0f;
+            const bool min_p_active = min_p > 0.0f;
+            const double top_p_mass = top_p_active ? static_cast<double>(top_p) * z : 0.0;
+            double prefix = 0.0;
+            float best_g = -INFINITY;
+            int32_t best_tok = INT32_MAX;
+            for (uint32_t i = 0u; i < eff_k; ++i) {
+                const float w = in_wgp_expf((finite_list[i].val - lmax) / temp);
+                const bool take =
+                    (!top_p_active || prefix < top_p_mass) &&
+                    (!min_p_active || w >= min_p);
+                prefix += static_cast<double>(w);
+                if (!take) continue;
+                const int32_t tok = finite_list[i].id;
+                const float u = in_wgp_uniform(seed, sample_index, 0u, static_cast<uint64_t>(tok));
+                const float g = (finite_list[i].val - lmax) / temp + in_wgp_gumbel(u);
+                if (in_wgp_is_finite_f32(g) &&
+                    (best_tok == INT32_MAX || g > best_g || (g == best_g && tok < best_tok))) {
+                    best_g = g;
+                    best_tok = tok;
+                }
+            }
+            if (best_tok != INT32_MAX) chosen = best_tok;
+        } else {
+            double z = 0.0;
+            if (top_p < 1.0f) {
+                const bool truncated = top_k > 0u && top_k < finite_count;
+                float cutoff = -INFINITY;
+                if (truncated) {
+                    std::vector<float> tmp = scores;
+                    std::nth_element(tmp.begin(), tmp.begin() + (top_k - 1u), tmp.end(),
+                                     [](float a, float b) { return a > b; });
+                    cutoff = tmp[top_k - 1u];
+                }
+                uint32_t above = 0u;
+                for (uint32_t i = 0u; i < cand_count; ++i) {
+                    const float val = scores[i];
+                    if (!in_wgp_is_finite_f32(val)) continue;
+                    if (!truncated || val > cutoff) {
+                        z += static_cast<double>(in_wgp_expf((val - lmax) / temp));
+                        ++above;
+                    }
+                }
+                if (truncated && in_wgp_is_finite_f32(cutoff) && top_k > above) {
+                    z += static_cast<double>(top_k - above) *
+                         static_cast<double>(in_wgp_expf((cutoff - lmax) / temp));
+                }
+                if (!std::isfinite(z) || !(z > 0.0)) {
+                    res.fallback_to_host = 1u;
+                    res.fallback_reason = static_cast<uint32_t>(
+                        InWgpSamplingFallbackReason::NoFiniteCandidate);
+                    return res;
+                }
+            }
+            const double top_p_mass = static_cast<double>(top_p) * z;
+            for (uint32_t attempt = 0u; attempt < kInWgpMaxSamplingAttempts; ++attempt) {
+                const uint64_t att_base = in_wgp_rng_attempt_base(seed, sample_index, attempt);
+                float best_g = -INFINITY;
+                int32_t cand = INT32_MAX;
+                for (uint32_t i = 0u; i < cand_count; ++i) {
+                    const float val = scores[i];
+                    if (!in_wgp_is_finite_f32(val)) continue;
+                    const float u = in_wgp_uniform_from_base(att_base, i);
+                    const float g = (val - lmax) / temp + in_wgp_gumbel(u);
+                    if (in_wgp_is_finite_f32(g) &&
+                        (cand == INT32_MAX || g > best_g ||
+                         (g == best_g && static_cast<int32_t>(i) < cand))) {
+                        best_g = g;
+                        cand = static_cast<int32_t>(i);
+                    }
+                }
+                if (cand == INT32_MAX) continue;
+                if (top_k == 0u && top_p >= 1.0f && min_p <= 0.0f) {
+                    chosen = cand;
+                    break;
+                }
+                const float cand_logit = scores[static_cast<uint32_t>(cand)];
+                const float cand_w = in_wgp_expf((cand_logit - lmax) / temp);
+                if (min_p > 0.0f && cand_w < min_p) continue;
+                if (top_k > 0u || top_p < 1.0f) {
+                    uint32_t better_count = 0u;
+                    double better_mass = 0.0;
+                    for (uint32_t i = 0u; i < cand_count; ++i) {
+                        const float val = scores[i];
+                        if (!in_wgp_is_finite_f32(val)) continue;
+                        if (val > cand_logit ||
+                            (val == cand_logit && static_cast<int32_t>(i) < cand)) {
+                            ++better_count;
+                            better_mass += static_cast<double>(in_wgp_expf((val - lmax) / temp));
+                        }
+                    }
+                    const bool top_k_ok = (top_k == 0u) || (better_count < top_k);
+                    const bool top_p_ok = (top_p >= 1.0f) || (better_mass < top_p_mass);
+                    if (!top_k_ok || !top_p_ok) continue;
+                }
+                chosen = cand;
+                break;
+            }
+            if (chosen < 0) {
+                budget_exhausted = true;
+            }
+        }
+
+        if (chosen < 0) {
+            res.fallback_to_host = 1u;
+            res.fallback_reason = static_cast<uint32_t>(
+                budget_exhausted ? InWgpSamplingFallbackReason::SamplingBudgetExceeded
+                                 : InWgpSamplingFallbackReason::NoFiniteCandidate);
+            return res;
+        }
+        const uint32_t uchosen = static_cast<uint32_t>(chosen);
+        res.token_id = chosen;
+        res.best_logit = scores[uchosen];
+        res.next_dfa_state = next_states[uchosen];
+        res.fallback_to_host = 0u;
+        res.fallback_reason = 0u;
+        res.presence_applied = (flags_arr[uchosen] & 1u) != 0u ? 1u : 0u;
+        res.dry_applied = (flags_arr[uchosen] & 2u) != 0u ? 1u : 0u;
+        return res;
     }
 
     float best_v = -INFINITY;
@@ -366,6 +684,556 @@ __device__ __forceinline__ bool in_wgp_build_dry_hash_wgp(
     return (*s_overflow == 0u);
 }
 
+__device__ __noinline__ void in_wgp_sample_stochastic_wgp(
+    const InWgpSamplingState* s,
+    const float* row_base,
+    uint32_t dfa_state,
+    const int32_t* spec_tokens,
+    uint32_t spec_count,
+    const int32_t* s_ht_tok,
+    const uint32_t* s_ht_len,
+    uint32_t has_dry,
+    uint64_t row_sample_index,
+    InWgpSamplingStepResult* out_res) noexcept {
+    __shared__ float s_cand_val[kInWgpTopKCandCap];
+    __shared__ int32_t s_cand_id[kInWgpTopKCandCap];
+    __shared__ float s_topk_val[kInWgpStochasticMaxTopK];
+    __shared__ int32_t s_topk_id[kInWgpStochasticMaxTopK];
+    __shared__ float s_wval[9];
+    __shared__ int32_t s_wid[9];
+    __shared__ double s_wacc[9];
+    __shared__ uint32_t s_wcnt[9];
+    __shared__ uint32_t s_cand_cnt;
+    __shared__ float s_lb_val;
+    __shared__ int32_t s_lb_id;
+    __shared__ uint32_t s_sel_bits;
+    __shared__ uint32_t s_rem_k;
+    __shared__ int32_t s_chosen;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t vocab_size = s->vocab_size;
+    const float temp = s->stochastic.temperature;
+    const float top_p = s->stochastic.top_p;
+    const float min_p = s->stochastic.min_p;
+    const uint32_t top_k = s->stochastic.top_k;
+    const uint64_t seed = s->stochastic.seed;
+    const bool has_presence =
+        s->presence.presence_penalty != 0.0f ||
+        s->presence.frequency_penalty != 0.0f ||
+        s->presence.repetition_penalty != 1.0f;
+    const bool need_count = (s->presence.frequency_penalty != 0.0f);
+    const bool fast_bitset =
+        has_presence && !need_count && s->presence.penalty_last_n == 0u &&
+        s->presence_bitset != nullptr && s->dfa.enabled == 0u &&
+        has_dry == 0u && spec_count <= 4u;
+    const int32_t sp0 = (spec_count >= 1u && spec_tokens != nullptr) ? spec_tokens[0] : -1;
+    const int32_t sp1 = (spec_count >= 2u && spec_tokens != nullptr) ? spec_tokens[1] : -1;
+    const int32_t sp2 = (spec_count >= 3u && spec_tokens != nullptr) ? spec_tokens[2] : -1;
+    const int32_t sp3 = (spec_count >= 4u && spec_tokens != nullptr) ? spec_tokens[3] : -1;
+
+    auto eval_score = [&](int32_t tok, float raw) -> float {
+        if (tok < 0 || !in_wgp_is_finite_f32(raw)) return -INFINITY;
+        if (fast_bitset) {
+            const uint32_t utok = static_cast<uint32_t>(tok);
+            const uint32_t widx = utok >> 5u;
+            bool present = (widx < s->presence_bitset_words) &&
+                           ((s->presence_bitset[widx] & (1u << (utok & 31u))) != 0u);
+            if (!present && spec_count > 0u) {
+                present = (tok == sp0) || (spec_count >= 2u && tok == sp1) ||
+                          (spec_count >= 3u && tok == sp2) || (spec_count >= 4u && tok == sp3);
+            }
+            if (!present) return raw;
+            const float sc = apply_presence_freq_rep_penalties(raw, s->presence, true, 1u);
+            return in_wgp_is_finite_f32(sc) ? sc : -INFINITY;
+        }
+        if (s->dfa.enabled != 0u) {
+            const uint32_t nxt = dfa_token_next_state(s->dfa, dfa_state, tok);
+            if (!dfa_can_finish(*s, nxt, spec_count)) return -INFINITY;
+        }
+        float sc = raw;
+        if (has_presence) {
+            bool present = false;
+            uint32_t count = 0u;
+            lookup_token_history_stats(
+                tok, s->history_ring, s->history_ring_len, s->history_total_steps,
+                s->presence_bitset, s->presence_bitset_words,
+                spec_tokens, spec_count, s->presence.penalty_last_n,
+                need_count, present, count);
+            if (present) {
+                sc = apply_presence_freq_rep_penalties(sc, s->presence, present, count);
+            }
+        }
+        if (has_dry != 0u) {
+            const float dpen =
+                in_wgp_dry_hash_lookup_penalty(tok, s_ht_tok, s_ht_len, has_dry, s->dry);
+            if (dpen > 0.0f) {
+                sc = apply_finite_penalty(sc, dpen);
+            }
+        }
+        return in_wgp_is_finite_f32(sc) ? sc : -INFINITY;
+    };
+
+    auto block_argmax = [&](float& bv, int32_t& bi) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor(bv, o, 32);
+            const int32_t oi = __shfl_xor(bi, o, 32);
+            const bool o_valid = (oi != INT32_MAX) && in_wgp_is_finite_f32(ov);
+            const bool b_valid = (bi != INT32_MAX) && in_wgp_is_finite_f32(bv);
+            if (o_valid && (!b_valid || ov > bv || (ov == bv && oi < bi))) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0u) {
+            s_wval[wave] = bv;
+            s_wid[wave] = bi;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            float fv = -INFINITY;
+            int32_t fi = INT32_MAX;
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                const float wv = s_wval[w];
+                const int32_t wi = s_wid[w];
+                if (wi == INT32_MAX || !in_wgp_is_finite_f32(wv)) continue;
+                if (fi == INT32_MAX || wv > fv || (wv == fv && wi < fi)) {
+                    fv = wv;
+                    fi = wi;
+                }
+            }
+            s_wval[8] = fv;
+            s_wid[8] = fi;
+        }
+        __syncthreads();
+        bv = s_wval[8];
+        bi = s_wid[8];
+    };
+
+    auto block_sum_u32 = [&](uint32_t v) -> uint32_t {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            v += __shfl_xor(v, o, 32);
+        }
+        if (lane == 0u) s_wcnt[wave] = v;
+        __syncthreads();
+        if (tid == 0u) {
+            uint32_t total = 0u;
+            for (uint32_t w = 0u; w < 8u; ++w) total += s_wcnt[w];
+            s_wcnt[8] = total;
+        }
+        __syncthreads();
+        return s_wcnt[8];
+    };
+
+    auto block_sum_f64 = [&](double v) -> double {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const uint64_t bits = static_cast<uint64_t>(__double_as_longlong(v));
+            const uint32_t lo = __shfl_xor(static_cast<uint32_t>(bits & 0xFFFFFFFFull), o, 32);
+            const uint32_t hi = __shfl_xor(static_cast<uint32_t>(bits >> 32u), o, 32);
+            const uint64_t obits = (static_cast<uint64_t>(hi) << 32u) | static_cast<uint64_t>(lo);
+            v += __longlong_as_double(static_cast<long long>(obits));
+        }
+        if (lane == 0u) s_wacc[wave] = v;
+        __syncthreads();
+        if (tid == 0u) {
+            double total = 0.0;
+            for (uint32_t w = 0u; w < 8u; ++w) total += s_wacc[w];
+            s_wacc[8] = total;
+        }
+        __syncthreads();
+        return s_wacc[8];
+    };
+
+    auto radix_kth = [&](uint32_t k) -> float {
+        auto* hist = reinterpret_cast<uint32_t*>(s_cand_id);
+        if (tid == 0u) {
+            s_sel_bits = 0u;
+            s_rem_k = k;
+        }
+        __syncthreads();
+        uint32_t mask = 0u;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            hist[tid] = 0u;
+            __syncthreads();
+            const uint32_t sel = s_sel_bits;
+            for (uint32_t tok = tid; tok < vocab_size; tok += 256u) {
+                const float sc = eval_score(static_cast<int32_t>(tok), row_base[tok]);
+                const uint32_t bits = sc == 0.0f ? 0u : __float_as_uint(sc);
+                const uint32_t key = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+                if ((key & mask) == sel) {
+                    atomicAdd(hist + ((key >> shift) & 255u), 1u);
+                }
+            }
+            __syncthreads();
+            if (tid == 0u) {
+                uint32_t rem = s_rem_k;
+                for (int bin = 255; bin >= 0; --bin) {
+                    const uint32_t cnt = hist[bin];
+                    if (rem <= cnt) {
+                        s_sel_bits |= static_cast<uint32_t>(bin) << shift;
+                        break;
+                    }
+                    rem -= cnt;
+                }
+                s_rem_k = rem;
+            }
+            mask |= 255u << shift;
+            __syncthreads();
+        }
+        const uint32_t sel = s_sel_bits;
+        return __uint_as_float((sel & 0x80000000u) ? (sel ^ 0x80000000u) : ~sel);
+    };
+
+    if (tid == 0u) {
+        s_chosen = -1;
+        s_lb_val = -INFINITY;
+        s_lb_id = INT32_MAX;
+    }
+    __syncthreads();
+    bool budget_exhausted = false;
+
+    float t_max_v = -INFINITY;
+    int32_t t_max_i = INT32_MAX;
+    uint32_t t_finite = 0u;
+    for (uint32_t tok = tid; tok < vocab_size; tok += 256u) {
+        const float sc = eval_score(static_cast<int32_t>(tok), row_base[tok]);
+        if (in_wgp_is_finite_f32(sc)) {
+            ++t_finite;
+            if (t_max_i == INT32_MAX || sc > t_max_v ||
+                (sc == t_max_v && static_cast<int32_t>(tok) < t_max_i)) {
+                t_max_v = sc;
+                t_max_i = static_cast<int32_t>(tok);
+            }
+        }
+    }
+    const uint32_t total_finite = block_sum_u32(t_finite);
+
+    if (total_finite == 0u) {
+        if (tid == 0u && out_res != nullptr) {
+            *out_res = InWgpSamplingStepResult{};
+            out_res->next_dfa_state = dfa_state;
+            out_res->fallback_to_host = 1u;
+            out_res->fallback_reason = static_cast<uint32_t>(
+                s->dfa.enabled != 0u ? InWgpSamplingFallbackReason::DfaDeadEnd
+                                     : InWgpSamplingFallbackReason::NoFiniteCandidate);
+        }
+        __syncthreads();
+        return;
+    }
+
+    if (top_k > 0u && top_k <= kInWgpStochasticMaxTopK) {
+        const uint32_t eff_k = top_k < total_finite ? top_k : total_finite;
+        float tv = t_max_v;
+        int32_t ti = t_max_i;
+        for (uint32_t it = 0u; it < eff_k; ++it) {
+            float gv = tv;
+            int32_t gi = ti;
+            block_argmax(gv, gi);
+            if (gi == INT32_MAX) {
+                if (tid == 0u) {
+                    s_lb_val = -INFINITY;
+                    s_lb_id = INT32_MAX;
+                }
+                break;
+            }
+            if (it + 1u == eff_k && tid == 0u) {
+                s_lb_val = gv;
+                s_lb_id = gi;
+            }
+            if (ti == gi) {
+                tv = -INFINITY;
+                ti = INT32_MAX;
+            }
+        }
+        if (tid == 0u) s_cand_cnt = 0u;
+        __syncthreads();
+
+        const float lb_v = s_lb_val;
+        const int32_t lb_i = s_lb_id;
+        for (uint32_t tok = tid; tok < vocab_size; tok += 256u) {
+            const float sc = eval_score(static_cast<int32_t>(tok), row_base[tok]);
+            if (in_wgp_is_finite_f32(sc) &&
+                (lb_i == INT32_MAX || sc > lb_v ||
+                 (sc == lb_v && static_cast<int32_t>(tok) <= lb_i))) {
+                const uint32_t pos = atomicAdd(&s_cand_cnt, 1u);
+                if (pos < kInWgpTopKCandCap) {
+                    s_cand_val[pos] = sc;
+                    s_cand_id[pos] = static_cast<int32_t>(tok);
+                }
+            }
+        }
+        __syncthreads();
+
+        const uint32_t cand_cnt = s_cand_cnt;
+        if (cand_cnt <= kInWgpTopKCandCap) {
+            for (uint32_t it = 0u; it < eff_k; ++it) {
+                float bv = -INFINITY;
+                int32_t bi = INT32_MAX;
+                for (uint32_t j = tid; j < cand_cnt; j += 256u) {
+                    const float v = s_cand_val[j];
+                    const int32_t id = s_cand_id[j];
+                    if (in_wgp_is_finite_f32(v) &&
+                        (bi == INT32_MAX || v > bv || (v == bv && id < bi))) {
+                        bv = v;
+                        bi = id;
+                    }
+                }
+                block_argmax(bv, bi);
+                if (tid == 0u) {
+                    s_topk_val[it] = bv;
+                    s_topk_id[it] = bi;
+                }
+                for (uint32_t j = tid; j < cand_cnt; j += 256u) {
+                    if (s_cand_id[j] == bi) s_cand_val[j] = -INFINITY;
+                }
+                __syncthreads();
+            }
+        } else {
+            const float cutoff = radix_kth(eff_k);
+            if (tid == 0u) s_cand_cnt = 0u;
+            __syncthreads();
+            for (uint32_t tok = tid; tok < vocab_size; tok += 256u) {
+                const float sc = eval_score(static_cast<int32_t>(tok), row_base[tok]);
+                if (in_wgp_is_finite_f32(sc) && sc > cutoff) {
+                    const uint32_t pos = atomicAdd(&s_cand_cnt, 1u);
+                    if (pos < eff_k) {
+                        s_topk_val[pos] = sc;
+                        s_topk_id[pos] = static_cast<int32_t>(tok);
+                    }
+                }
+            }
+            __syncthreads();
+            if (tid == 0u) {
+                const uint32_t n_gt = s_cand_cnt < eff_k ? s_cand_cnt : eff_k;
+                for (uint32_t i = 1u; i < n_gt; ++i) {
+                    const float kv = s_topk_val[i];
+                    const int32_t ki = s_topk_id[i];
+                    uint32_t j = i;
+                    while (j > 0u &&
+                           (kv > s_topk_val[j - 1u] ||
+                            (kv == s_topk_val[j - 1u] && ki < s_topk_id[j - 1u]))) {
+                        s_topk_val[j] = s_topk_val[j - 1u];
+                        s_topk_id[j] = s_topk_id[j - 1u];
+                        --j;
+                    }
+                    s_topk_val[j] = kv;
+                    s_topk_id[j] = ki;
+                }
+                s_cand_cnt = n_gt;
+            }
+            __syncthreads();
+            for (uint32_t base = 0u; base < vocab_size && s_cand_cnt < eff_k; base += 256u) {
+                const uint32_t tok = base + tid;
+                const bool eq = tok < vocab_size &&
+                                eval_score(static_cast<int32_t>(tok), row_base[tok]) == cutoff;
+                const uint32_t mask = static_cast<uint32_t>(__ballot(eq));
+                if (lane == 0u) s_wcnt[wave] = __popc(mask);
+                __syncthreads();
+                uint32_t off = __popc(mask & ((1u << lane) - 1u));
+                for (uint32_t w = 0u; w < wave; ++w) off += s_wcnt[w];
+                const uint32_t dst = s_cand_cnt + off;
+                if (eq && dst < eff_k) {
+                    s_topk_val[dst] = cutoff;
+                    s_topk_id[dst] = static_cast<int32_t>(tok);
+                }
+                __syncthreads();
+                if (tid == 0u) {
+                    uint32_t chunk_add = 0u;
+                    for (uint32_t w = 0u; w < 8u; ++w) chunk_add += s_wcnt[w];
+                    s_cand_cnt += chunk_add;
+                    if (s_cand_cnt > eff_k) s_cand_cnt = eff_k;
+                }
+                __syncthreads();
+            }
+        }
+
+        const float lmax = s_topk_val[0];
+        bool usable = in_wgp_is_finite_f32(lmax);
+        double z = 0.0;
+        if (usable && top_p < 1.0f) {
+            const double term = tid < eff_k
+                ? static_cast<double>(::expf((s_topk_val[tid] - lmax) / temp))
+                : 0.0;
+            z = block_sum_f64(term);
+            usable = (isfinite(z) != 0) && z > 0.0;
+        }
+        if (usable) {
+            if (tid == 0u) {
+                const bool top_p_active = top_p < 1.0f;
+                const bool min_p_active = min_p > 0.0f;
+                const double top_p_mass = top_p_active ? static_cast<double>(top_p) * z : 0.0;
+                double prefix = 0.0;
+                for (uint32_t i = 0u; i < eff_k; ++i) {
+                    const float weight = ::expf((s_topk_val[i] - lmax) / temp);
+                    const bool take =
+                        (!top_p_active || prefix < top_p_mass) &&
+                        (!min_p_active || weight >= min_p);
+                    s_cand_id[i] = take ? 1 : 0;
+                    prefix += static_cast<double>(weight);
+                }
+            }
+            __syncthreads();
+
+            float g_best = -INFINITY;
+            int32_t g_tok = INT32_MAX;
+            if (tid < eff_k && s_cand_id[tid] != 0) {
+                const int32_t tok = s_topk_id[tid];
+                const float u = in_wgp_uniform(seed, row_sample_index, 0u, static_cast<uint64_t>(tok));
+                const float g = (s_topk_val[tid] - lmax) / temp + in_wgp_gumbel(u);
+                if (in_wgp_is_finite_f32(g)) {
+                    g_best = g;
+                    g_tok = tok;
+                }
+            }
+            block_argmax(g_best, g_tok);
+            if (tid == 0u && g_tok != INT32_MAX) {
+                s_chosen = g_tok;
+            }
+            __syncthreads();
+        }
+    } else {
+        float lmax = t_max_v;
+        int32_t lmax_id = t_max_i;
+        block_argmax(lmax, lmax_id);
+        bool usable = (lmax_id != INT32_MAX) && in_wgp_is_finite_f32(lmax);
+        double z = 0.0;
+        if (usable && top_p < 1.0f) {
+            const bool truncated = top_k > 0u && top_k < total_finite;
+            const float cutoff = truncated ? radix_kth(top_k) : -INFINITY;
+            double z_local = 0.0;
+            uint32_t above_local = 0u;
+            for (uint32_t tok = tid; tok < vocab_size; tok += 256u) {
+                const float sc = eval_score(static_cast<int32_t>(tok), row_base[tok]);
+                if (!in_wgp_is_finite_f32(sc)) continue;
+                if (!truncated || sc > cutoff) {
+                    z_local += static_cast<double>(::expf((sc - lmax) / temp));
+                    ++above_local;
+                }
+            }
+            z = block_sum_f64(z_local);
+            if (truncated) {
+                const uint32_t above = block_sum_u32(above_local);
+                if (in_wgp_is_finite_f32(cutoff) && top_k > above) {
+                    z += static_cast<double>(top_k - above) *
+                         static_cast<double>(::expf((cutoff - lmax) / temp));
+                }
+            }
+            usable = (isfinite(z) != 0) && z > 0.0;
+        }
+        if (usable) {
+            const double top_p_mass = static_cast<double>(top_p) * z;
+            for (uint32_t attempt = 0u; attempt < kInWgpMaxSamplingAttempts; ++attempt) {
+                const uint64_t att_base = in_wgp_rng_attempt_base(seed, row_sample_index, attempt);
+                float best_g = -INFINITY;
+                int32_t cand = INT32_MAX;
+                for (uint32_t tok = tid; tok < vocab_size; tok += 256u) {
+                    const float sc = eval_score(static_cast<int32_t>(tok), row_base[tok]);
+                    if (!in_wgp_is_finite_f32(sc)) continue;
+                    const float u = in_wgp_uniform_from_base(att_base, tok);
+                    const float g = (sc - lmax) / temp + in_wgp_gumbel(u);
+                    if (in_wgp_is_finite_f32(g) &&
+                        (cand == INT32_MAX || g > best_g ||
+                         (g == best_g && static_cast<int32_t>(tok) < cand))) {
+                        best_g = g;
+                        cand = static_cast<int32_t>(tok);
+                    }
+                }
+                block_argmax(best_g, cand);
+                if (cand == INT32_MAX) continue;
+                if (top_k == 0u && top_p >= 1.0f && min_p <= 0.0f) {
+                    if (tid == 0u) s_chosen = cand;
+                    __syncthreads();
+                    break;
+                }
+                if (tid == 0u) {
+                    s_lb_val = eval_score(cand, row_base[cand]);
+                }
+                __syncthreads();
+                const float cand_logit = s_lb_val;
+                const float cand_w = ::expf((cand_logit - lmax) / temp);
+                if (min_p > 0.0f && cand_w < min_p) continue;
+                if (top_k > 0u || top_p < 1.0f) {
+                    uint32_t bc = 0u;
+                    double bm = 0.0;
+                    for (uint32_t tok = tid; tok < vocab_size; tok += 256u) {
+                        const float sc = eval_score(static_cast<int32_t>(tok), row_base[tok]);
+                        if (!in_wgp_is_finite_f32(sc)) continue;
+                        if (sc > cand_logit ||
+                            (sc == cand_logit && static_cast<int32_t>(tok) < cand)) {
+                            ++bc;
+                            bm += static_cast<double>(::expf((sc - lmax) / temp));
+                        }
+                    }
+                    const uint32_t better_count = block_sum_u32(bc);
+                    const double better_mass = block_sum_f64(bm);
+                    const bool top_k_ok = (top_k == 0u) || (better_count < top_k);
+                    const bool top_p_ok = (top_p >= 1.0f) || (better_mass < top_p_mass);
+                    if (!top_k_ok || !top_p_ok) continue;
+                }
+                if (tid == 0u) s_chosen = cand;
+                __syncthreads();
+                break;
+            }
+            if (s_chosen < 0) {
+                budget_exhausted = true;
+            }
+        }
+    }
+
+    if (tid == 0u && out_res != nullptr) {
+        *out_res = InWgpSamplingStepResult{};
+        const int32_t chosen = s_chosen;
+        if (chosen < 0 || static_cast<uint32_t>(chosen) >= vocab_size) {
+            out_res->next_dfa_state = dfa_state;
+            out_res->fallback_to_host = 1u;
+            out_res->fallback_reason = static_cast<uint32_t>(
+                budget_exhausted ? InWgpSamplingFallbackReason::SamplingBudgetExceeded
+                                 : InWgpSamplingFallbackReason::NoFiniteCandidate);
+        } else {
+            uint32_t nxt = dfa_state;
+            if (s->dfa.enabled != 0u) {
+                nxt = dfa_token_next_state(s->dfa, dfa_state, chosen);
+            }
+            float sc = row_base[chosen];
+            uint32_t pres_hit = 0u;
+            uint32_t dry_hit = 0u;
+            if (has_presence) {
+                bool present = false;
+                uint32_t count = 0u;
+                lookup_token_history_stats(
+                    chosen, s->history_ring, s->history_ring_len, s->history_total_steps,
+                    s->presence_bitset, s->presence_bitset_words,
+                    spec_tokens, spec_count, s->presence.penalty_last_n,
+                    need_count, present, count);
+                if (present) {
+                    pres_hit = 1u;
+                    sc = apply_presence_freq_rep_penalties(sc, s->presence, present, count);
+                }
+            }
+            if (has_dry != 0u) {
+                const float dpen =
+                    in_wgp_dry_hash_lookup_penalty(chosen, s_ht_tok, s_ht_len, has_dry, s->dry);
+                if (dpen > 0.0f) {
+                    dry_hit = 1u;
+                    sc = apply_finite_penalty(sc, dpen);
+                }
+            }
+            out_res->token_id = chosen;
+            out_res->best_logit = sc;
+            out_res->next_dfa_state = nxt;
+            out_res->fallback_to_host = 0u;
+            out_res->fallback_reason = 0u;
+            out_res->presence_applied = pres_hit;
+            out_res->dry_applied = dry_hit;
+        }
+    }
+    __syncthreads();
+}
+
 __device__ __forceinline__ void in_wgp_sample_block_candidates_wgp(
     const InWgpSamplingState* s,
     uint32_t row,
@@ -440,6 +1308,17 @@ __device__ __forceinline__ void in_wgp_sample_block_candidates_wgp(
     }
 
     const uint32_t has_dry = s_has_dry;
+    const uint32_t base = s->trace_rows != 0u ? s->steps_executed : 0u;
+    const float* row_base = s->cand_logits + static_cast<size_t>(base + row) * s->vocab_size;
+
+    if (s->stochastic.temperature > 0.0f) {
+        in_wgp_sample_stochastic_wgp(
+            s, row_base, dfa_state, spec_tokens, spec_count,
+            s_ht_tok, s_ht_len, has_dry,
+            s->stochastic.sample_index + static_cast<uint64_t>(row), out_res);
+        return;
+    }
+
     const bool has_presence =
         s->presence.presence_penalty != 0.0f ||
         s->presence.frequency_penalty != 0.0f ||
@@ -493,8 +1372,6 @@ __device__ __forceinline__ void in_wgp_sample_block_candidates_wgp(
         }
     };
 
-    const uint32_t base = s->trace_rows != 0u ? s->steps_executed : 0u;
-    const float* row_base = s->cand_logits + static_cast<size_t>(base + row) * s->vocab_size;
     for (uint32_t tok = tid; tok < s->vocab_size; tok += 256u) {
         eval_candidate(static_cast<int32_t>(tok), row_base[tok]);
     }

@@ -281,6 +281,8 @@ struct ExecutorConfig {
     ::shelf::execution::CustomDecodeCacheDestroyFn release_mcu_mtp = nullptr;
     bool (*is_mcu_mtp_resident)(void*) noexcept = nullptr;
     uint32_t (*set_mcu_mtp_max_loop_rounds)(void*, uint32_t) noexcept = nullptr;
+    ::shelf::execution::McuMtpSamplingOverride (*set_mcu_mtp_sampling_override)(
+        void*, ::shelf::execution::McuMtpSamplingOverride) noexcept = nullptr;
     Status (*prepare_mcu_sampling)(void*, std::vector<int32_t>, uint32_t,
                                    gpu_mcu::sampling::InWgpSamplingState&,
                                    uint32_t&, uint32_t&) = nullptr;

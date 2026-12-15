@@ -8,6 +8,7 @@
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/kernels/optimized/qsa.h>
 #include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/model/mcu_batch_mtp.h>
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 #include <shelf/models/common/qwen_hybrid/tensor_partition.h>
 #include <shelf/runtime/executor.h>
@@ -238,6 +239,7 @@ public:
         input.hidden_width =
             static_cast<std::uint32_t>(cfg.hc_count * cfg.hidden_size);
         input.wide_hidden = true;
+        input.batch_backend = shelf::qwen4::mcu_batch_mtp_backend();
         return input;
     }
 

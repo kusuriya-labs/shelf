@@ -406,7 +406,7 @@ int main(int argc, char** argv) {
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess || count < 2) {
         std::printf("SKIP: test_gpu_mcu_p2p_tp2_qwen4_gpu requires >= 2 GPUs (found %d)\n", count);
-        return g_fail == 0 ? 0 : 1;
+        return g_fail == 0 ? 77 : 1;
     }
 
     const std::vector<int> devices = {0, 1};

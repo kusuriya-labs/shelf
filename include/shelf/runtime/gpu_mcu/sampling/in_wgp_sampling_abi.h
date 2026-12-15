@@ -68,6 +68,7 @@ enum class InWgpSamplingFallbackReason : uint32_t {
     LdsBudgetExceeded = 8u,
     DryTableOverflow = 9u,
     IncompleteVocabulary = 10u,
+    SamplingBudgetExceeded = 11u,
 };
 
 struct alignas(16) InWgpSamplingLdsLayout {
@@ -115,6 +116,15 @@ struct alignas(16) InWgpPresenceConfig {
     float frequency_penalty = 0.0f;
     float repetition_penalty = 1.0f;
     uint32_t penalty_last_n = 0u;
+};
+
+struct alignas(16) InWgpStochasticConfig {
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    uint32_t top_k = 0u;
+    uint64_t seed = 0u;
+    uint64_t sample_index = 0u;
 };
 
 struct alignas(16) InWgpDryConfig {
@@ -177,6 +187,7 @@ struct alignas(64) InWgpSamplingState {
     uint32_t presence_penalties_applied = 0u;
     uint32_t dfa_transitions_taken = 0u;
 
+    InWgpStochasticConfig stochastic{};
 };
 
 struct alignas(16) InWgpSamplingStepResult {
@@ -218,8 +229,26 @@ SHELF_IN_WGP_INLINE uint32_t in_wgp_penalty_abs_milli(float v) noexcept {
 #endif
 }
 
+SHELF_IN_WGP_INLINE bool in_wgp_stochastic_config_valid(
+    const InWgpStochasticConfig& cfg) noexcept {
+    if (!in_wgp_is_finite_f32(cfg.temperature) || cfg.temperature < 0.0f) {
+        return false;
+    }
+    if (cfg.temperature == 0.0f) {
+        return true;
+    }
+    if (!in_wgp_is_finite_f32(cfg.top_p) || !(cfg.top_p > 0.0f) || cfg.top_p > 1.0f) {
+        return false;
+    }
+    if (!in_wgp_is_finite_f32(cfg.min_p) || cfg.min_p < 0.0f || cfg.min_p > 1.0f) {
+        return false;
+    }
+    return true;
+}
+
 SHELF_IN_WGP_INLINE bool in_wgp_has_any_constraint(const InWgpSamplingState& s) noexcept {
-    return s.presence.presence_penalty != 0.0f ||
+    return s.stochastic.temperature > 0.0f ||
+           s.presence.presence_penalty != 0.0f ||
            s.presence.frequency_penalty != 0.0f ||
            s.presence.repetition_penalty != 1.0f ||
            (s.dry.enabled != 0u && s.dry.multiplier != 0.0f) ||

@@ -5,5 +5,6 @@ import ShelfMcu.CuPartitionCoop
 import ShelfMcu.P2pBarrierSafety
 import ShelfMcu.MultiReqSlotSafety
 import ShelfMcu.InWgpSamplingSafety
+import ShelfMcu.PersistentFsmLifecycle
 import ShelfMcu.PlanAndAbiChecker
 import ShelfMcu.AxiomAudit

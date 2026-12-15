@@ -39,6 +39,7 @@ target_compile_options(shelf_quant_reference PRIVATE -Wall -Wextra -Wpedantic -W
 # GPU abstraction.
 add_library(shelf_gpu STATIC
     src/shelf/core/memory/tensor.cpp
+    src/shelf/core/gpu/display_output.cpp
     src/shelf/core/gpu/scoped_device.cpp
     src/shelf/core/gpu/staged_upload.cpp
     src/shelf/core/gpu/debug_ring.hip
@@ -597,6 +598,7 @@ set(
     src/shelf/models/qwen4/model/megakernel_dispatch.hip
     src/shelf/models/qwen4/model/mcu_batch_decode.hip
     src/shelf/models/qwen4/model/mcu_mtp_verify.hip
+    src/shelf/models/qwen4/model/mcu_batch_mtp.hip
     src/shelf/models/qwen4/model/mcu_tp_p2p.hip
     src/shelf/models/qwen4/exp/megakernel_dispatch.hip
     src/shelf/models/qwen4/moe/config.cpp
@@ -631,6 +633,29 @@ target_link_libraries(shelf_qwen4 PUBLIC
     shelf_quant_ngram shelf_inference_state shelf_inference_execution)
 target_compile_options(shelf_qwen4 PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_qwen4)
+target_include_directories(shelf_qwen4 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gen")
+shelf_embed_gpu_mcu_worker_hsaco(
+    qwen4_batch_mtp_draft
+    src/shelf/kernels/fused/qwen4_35b/mcu_batch_mtp_draft.hip
+    shelf_qwen4
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/batch_mtp_abi.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/ple_gather.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
+)
+shelf_embed_gpu_mcu_worker_hsaco(
+    qwen4_batch_mtp_draft_g124
+    src/shelf/kernels/fused/qwen4_35b/mcu_batch_mtp_draft.hip
+    shelf_qwen4
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/batch_mtp_abi.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/ple_gather.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
+)
 
 # Model weight loading entry for the qwen35 family: the one place that links both the
 # dense and the MoE loaders and picks between them.

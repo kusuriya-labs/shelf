@@ -60,6 +60,9 @@ __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
     if (threadIdx.x == 0u) {
         *cfg = *host_state;
         *lds_ctx = GpuMcuFsmRunContext{};
+        if (cfg->external_start_signal != nullptr) {
+            lds_ctx->run_consumed = static_cast<uint64_t>(cfg->external_epoch_seen);
+        }
         wgp_mb.cmd = kMcuWgpCmdContinue;
         wgp_mb.out_active_groups = 0u;
         wgp_mb.out_max_rows = 0u;
@@ -142,6 +145,11 @@ __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
     }
 
     if (threadIdx.x == 0u) {
+        if (cfg->external_start_signal != nullptr) {
+            __scoped_atomic_store_n(&host_state->external_epoch_seen,
+                                    static_cast<uint32_t>(lds_ctx->run_consumed),
+                                    __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+        }
         mcu_publish_counter(&host_state->dispatches_committed,
                             lds_ctx->dispatches_committed);
         mcu_publish_counter(&host_state->completions_observed,

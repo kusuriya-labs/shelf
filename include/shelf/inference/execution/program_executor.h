@@ -205,6 +205,17 @@ struct McuPleGatherDesc {
     int64_t head_vocab_sizes[64]{};
 };
 
+struct McuMtpSamplingOverride {
+    bool active = false;
+    bool allow_env_dry = false;
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    uint32_t top_k = 0u;
+    uint64_t seed = 0u;
+    uint64_t sample_index = 0u;
+};
+
 struct McuMtpVerifyTail {
     void* runtime = nullptr;
     const int32_t* host_verify_tokens = nullptr;
@@ -255,6 +266,8 @@ struct McuMtpVerifyTail {
     uint32_t host_emitted_capacity = 0u;
     const int32_t* ngram_history_tokens = nullptr;
     uint32_t ngram_history_len = 0u;
+    const int32_t* ngram_history_suffix_tokens = nullptr;
+    uint32_t ngram_history_suffix_len = 0u;
     bool ngram_requested = false;
 
     float presence_penalty = 0.0f;

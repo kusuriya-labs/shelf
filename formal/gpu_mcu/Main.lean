@@ -3,14 +3,15 @@ import ShelfMcu.Constants
 import ShelfMcu.P2pBarrierSafety
 import ShelfMcu.MultiReqSlotSafety
 import ShelfMcu.InWgpSamplingSafety
+import ShelfMcu.PersistentFsmLifecycle
 import ShelfMcu.PlanAndAbiChecker
 
 /-!
 # Main (`shelf-mcu-cert`)
 
-Lean 4 で健全性が機械証明された Stage A (`checkPlan`) および Stage B
-(`checkP2pPlan` / `checkMultiReqPlan` / `checkSamplingPlan`) を
-ネイティブ CPU 実行ファイルとして公開する CLI。
+Lean 4 で健全性が機械証明された Stage A (`checkPlan`)、Stage B
+(`checkP2pPlan` / `checkMultiReqPlan` / `checkSamplingPlan`)、および Stage C
+(`checkFsmLifecycleTrace`) をネイティブ CPU 実行ファイルとして公開する CLI。
 
 使い方:
 - `shelf-mcu-cert verify <plan.json | ->`
@@ -18,6 +19,7 @@ Lean 4 で健全性が機械証明された Stage A (`checkPlan`) および Stag
 - `shelf-mcu-cert check-p2p <p2p.json | ->`
 - `shelf-mcu-cert check-multireq <multireq.json | ->`
 - `shelf-mcu-cert check-sampling <sampling.json | ->`
+- `shelf-mcu-cert check-fsm-lifecycle <trace.json | ->`
 - `shelf-mcu-cert constants` (Lean 側 ABI / Stage B 定数を JSON 出力)
 -/
 
@@ -26,6 +28,7 @@ open ShelfMcu.Constants
 open ShelfMcu.P2pBarrierSafety
 open ShelfMcu.MultiReqSlotSafety
 open ShelfMcu.InWgpSamplingSafety
+open ShelfMcu.PersistentFsmLifecycle
 open ShelfMcu.PlanAndAbiChecker
 
 private def parseNodeKind (s : String) : Except String NodeKind :=
@@ -341,6 +344,69 @@ private def parseSamplingJson (raw : String) : Except String InWgpSamplingSpec :
     inWgpExecutionAllowed := inWgpExecutionAllowed
   }
 
+/-! ## Stage C パーサ (`check-fsm-lifecycle`) -/
+
+private def parseFsmAction (s : String) : Except String FsmAction :=
+  match s with
+  | "init"                    => .ok .init
+  | "begin_start"             => .ok .beginStart
+  | "start_ack"               => .ok .startAck
+  | "start_submit_fail"       => .ok .startSubmitFail
+  | "start_timeout"           => .ok .startTimeout
+  | "request_stop"            => .ok .requestStop
+  | "cta_stopped_ack"         => .ok .ctaStoppedAck
+  | "stop_timeout"            => .ok .stopTimeout
+  | "ctrl_barrier_complete"   => .ok .ctrlBarrierComplete
+  | "ctrl_barrier_timeout"    => .ok .ctrlBarrierTimeout
+  | "worker_barrier_complete" => .ok .workerBarrierComplete
+  | "worker_barrier_timeout"  => .ok .workerBarrierTimeout
+  | "finish_stop_reuse"       => .ok .finishStopReuse
+  | "free_gpu_resources"      => .ok .freeGpuResources
+  | other                     => .error s!"unknown fsm action: '{other}'"
+
+private def parseFsmTraceEvent (idx : Nat) (j : Json) : Except String FsmTraceEvent := do
+  checkKeys j [
+    "action", "observed_active_fsms", "observed_aql_create_count",
+    "observed_generation", "observed_gpu_resources_held"
+  ] |>.mapError (fun e => s!"events[{idx}]: {e}")
+  let actStr ← getStrField j "action"
+    |>.mapError (fun e => s!"events[{idx}].action: {e}")
+  let action ← parseFsmAction actStr
+    |>.mapError (fun e => s!"events[{idx}].action: {e}")
+  let observedActiveFsms ← getUIntField j "observed_active_fsms"
+    |>.mapError (fun e => s!"events[{idx}].observed_active_fsms: {e}")
+  let observedAqlCreateCount ← getUIntField j "observed_aql_create_count" 64
+    |>.mapError (fun e => s!"events[{idx}].observed_aql_create_count: {e}")
+  let observedGeneration ← getUIntField j "observed_generation"
+    |>.mapError (fun e => s!"events[{idx}].observed_generation: {e}")
+  let observedGpuResourcesHeld ← getBoolField j "observed_gpu_resources_held"
+    |>.mapError (fun e => s!"events[{idx}].observed_gpu_resources_held: {e}")
+  pure {
+    action := action
+    observedActiveFsms := observedActiveFsms
+    observedAqlCreateCount := observedAqlCreateCount
+    observedGeneration := observedGeneration
+    observedGpuResourcesHeld := observedGpuResourcesHeld
+  }
+
+private def parseFsmLifecycleJson (raw : String) : Except String FsmLifecycleTraceSpec := do
+  checkTokens raw 3
+  let j ← Json.parse raw
+  checkKeys j ["base_active_fsms", "initial_generation", "events"]
+  let baseActiveFsms ← getUIntField j "base_active_fsms"
+  let initialGeneration ← getUIntField j "initial_generation"
+  let evVal ← j.getObjVal? "events"
+  let evArr ← evVal.getArr?
+  let mut parsed : Array FsmTraceEvent := Array.mkEmpty evArr.size
+  for i in [:evArr.size] do
+    let ev ← parseFsmTraceEvent i evArr[i]!
+    parsed := parsed.push ev
+  pure {
+    baseActiveFsms := baseActiveFsms
+    initialGeneration := initialGeneration
+    events := parsed.toList
+  }
+
 /-! ## 入出力と CLI コマンド実行 -/
 
 private def readPlan (stream : IO.FS.Stream) : IO String := do
@@ -438,6 +504,25 @@ private def checkSamplingOne (path : String) : IO UInt32 := do
       IO.eprintln s!"REJECTED {path}: {err.toMessage}"
       return 1
 
+private def checkFsmLifecycleOne (path : String) : IO UInt32 := do
+  let raw ← try
+    readInput path
+  catch e =>
+    IO.eprintln s!"PARSE_ERROR {path}: failed to read file: {e}"
+    return 2
+  match parseFsmLifecycleJson raw with
+  | .error msg =>
+    IO.eprintln s!"PARSE_ERROR {path}: {msg}"
+    return 2
+  | .ok spec =>
+    match checkStageC (.fsmLifecycle spec) with
+    | .ok finalState =>
+      IO.println s!"VERIFIED_FSM_LIFECYCLE {path}: events={spec.events.length} final_phase={finalState.phase.toName} active_fsms={finalState.activeFsms} aql_create_count={finalState.aqlCreateCount} gen={finalState.generation} gpu_resources_held={finalState.gpuResourcesHeld} cycles={finalState.completedCycles}"
+      return 0
+    | .error err =>
+      IO.eprintln s!"REJECTED {path}: {err.toMessage}"
+      return 1
+
 private def printConstants : IO UInt32 := do
   let obj := Json.mkObj
     [ ("kMcuChainRecOffset", toJson kMcuChainRecOffset)
@@ -469,6 +554,7 @@ private def printUsage : IO Unit := do
   IO.eprintln "  shelf-mcu-cert check-p2p <p2p.json | ->"
   IO.eprintln "  shelf-mcu-cert check-multireq <multireq.json | ->"
   IO.eprintln "  shelf-mcu-cert check-sampling <sampling.json | ->"
+  IO.eprintln "  shelf-mcu-cert check-fsm-lifecycle <trace.json | ->"
   IO.eprintln "  shelf-mcu-cert constants"
 
 def main (args : List String) : IO UInt32 := do
@@ -492,6 +578,8 @@ def main (args : List String) : IO UInt32 := do
     checkMultiReqOne path
   | ["check-sampling", path] =>
     checkSamplingOne path
+  | ["check-fsm-lifecycle", path] =>
+    checkFsmLifecycleOne path
   | ["constants"] =>
     printConstants
   | _ =>

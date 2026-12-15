@@ -799,6 +799,130 @@ class TestGpuMcuLeanCert(unittest.TestCase):
         self.assertEqual(r_parse.returncode, 2, r_parse)
         self.assertIn("PARSE_ERROR", r_parse.stderr)
 
+    def test_stage_c_fsm_lifecycle_fixtures_and_boundaries(self) -> None:
+        # Positive fixtures: multi-cycle reuse + clean shutdown & poisoned absorption
+        r_reuse = self._run_cert(["check-fsm-lifecycle", str(FIXTURES_DIR / "fsm_lifecycle_reuse_valid.json")])
+        self.assertEqual(r_reuse.returncode, 0, f"reuse fixture should pass:\n{r_reuse.stdout}\n{r_reuse.stderr}")
+        self.assertIn("VERIFIED_FSM_LIFECYCLE", r_reuse.stdout)
+        self.assertIn("final_phase=destroyed", r_reuse.stdout)
+        self.assertIn("aql_create_count=1", r_reuse.stdout)
+        self.assertIn("cycles=2", r_reuse.stdout)
+
+        r_pois = self._run_cert(["check-fsm-lifecycle", str(FIXTURES_DIR / "fsm_lifecycle_poisoned_valid.json")])
+        self.assertEqual(r_pois.returncode, 0, f"poisoned fixture should pass:\n{r_pois.stdout}\n{r_pois.stderr}")
+        self.assertIn("VERIFIED_FSM_LIFECYCLE", r_pois.stdout)
+        self.assertIn("final_phase=poisoned", r_pois.stdout)
+        self.assertIn("gpu_resources_held=true", r_pois.stdout)
+
+        # All 5 core negative fixtures must be rejected with rc=1
+        neg_cases = [
+            ("bad_fsm_free_before_barrier.json", "free_gpu_resources rejected in phase 'ctrl_barrier_done'"),
+            ("bad_fsm_double_decrement.json", "double decrement / active_fsms underflow prevented"),
+            ("bad_fsm_gen_zero.json", "observed_generation must be non-zero"),
+            ("bad_fsm_restart_after_poisoned.json", "poisoned FSM is absorbing; action 'begin_start' is rejected"),
+            ("bad_fsm_second_aql_create.json", "second init / aql_create rejected"),
+        ]
+        for fname, expected in neg_cases:
+            with self.subTest(fixture=fname):
+                r = self._run_cert(["check-fsm-lifecycle", str(FIXTURES_DIR / fname)])
+                self.assertEqual(r.returncode, 1, f"{fname} should be rejected with rc=1, got {r.returncode}")
+                self.assertIn("REJECTED", r.stderr)
+                self.assertIn(expected, r.stderr)
+
+        def ev(action: str, active: int, aql: int, gen: int, held: bool) -> dict[str, object]:
+            return {
+                "action": action,
+                "observed_active_fsms": active,
+                "observed_aql_create_count": aql,
+                "observed_generation": gen,
+                "observed_gpu_resources_held": held,
+            }
+
+        # Additional valid lifecycle traces: start_submit_fail common recovery + non-zero base_active_fsms
+        submit_fail_ok = {
+            "base_active_fsms": 3,
+            "initial_generation": 0,
+            "events": [
+                ev("init", 3, 1, 1, True),
+                ev("begin_start", 4, 1, 2, True),
+                ev("start_submit_fail", 3, 1, 2, True),
+                ev("free_gpu_resources", 3, 1, 2, False),
+            ],
+        }
+        r_sf = self._run_cert(["check-fsm-lifecycle", "-"], stdin_data=json.dumps(submit_fail_ok))
+        self.assertEqual(r_sf.returncode, 0, r_sf)
+        self.assertIn("active_fsms=3", r_sf.stdout)
+        self.assertIn("final_phase=destroyed", r_sf.stdout)
+
+        # Additional contract rejections covering every barrier/free/poison/counter violation
+        rejects = [
+            ({"base_active_fsms": 0, "initial_generation": 0, "events": []}, "events must not be empty"),
+            ({"base_active_fsms": 2**32 - 1, "initial_generation": 0, "events": [ev("init", 2**32 - 1, 1, 1, True)]},
+             "base_active_fsms"),
+            # Free while running
+            ({"base_active_fsms": 0, "initial_generation": 0, "events": [
+                ev("init", 0, 1, 1, True), ev("begin_start", 1, 1, 2, True),
+                ev("start_ack", 1, 1, 2, True), ev("free_gpu_resources", 1, 1, 2, False),
+            ]}, "free_gpu_resources rejected in phase 'running'"),
+            # Free while poisoned
+            ({"base_active_fsms": 0, "initial_generation": 0, "events": [
+                ev("init", 0, 1, 1, True), ev("begin_start", 1, 1, 2, True),
+                ev("start_timeout", 1, 1, 2, True), ev("free_gpu_resources", 1, 1, 2, False),
+            ]}, "poisoned FSM is absorbing; action 'free_gpu_resources' is rejected"),
+            # Worker barrier before control barrier
+            ({"base_active_fsms": 0, "initial_generation": 0, "events": [
+                ev("init", 0, 1, 1, True), ev("begin_start", 1, 1, 2, True),
+                ev("start_ack", 1, 1, 2, True), ev("request_stop", 1, 1, 2, True),
+                ev("cta_stopped_ack", 1, 1, 2, True), ev("worker_barrier_complete", 1, 1, 2, True),
+            ]}, "barrier order violation"),
+            # Control barrier before CTA stopped
+            ({"base_active_fsms": 0, "initial_generation": 0, "events": [
+                ev("init", 0, 1, 1, True), ev("begin_start", 1, 1, 2, True),
+                ev("start_ack", 1, 1, 2, True), ev("request_stop", 1, 1, 2, True),
+                ev("ctrl_barrier_complete", 1, 1, 2, True),
+            ]}, "barrier order violation"),
+            # Observed aql_create_count inflated on reuse
+            ({"base_active_fsms": 0, "initial_generation": 0, "events": [
+                ev("init", 0, 1, 1, True), ev("begin_start", 1, 2, 2, True),
+            ]}, "observed_aql_create_count (2) does not match expected (1)"),
+            # Observed active_fsms double-decremented
+            ({"base_active_fsms": 1, "initial_generation": 0, "events": [
+                ev("init", 1, 1, 1, True), ev("begin_start", 2, 1, 2, True),
+                ev("start_submit_fail", 0, 1, 2, True),
+            ]}, "observed_active_fsms (0) does not match expected (1)"),
+            # Observed GPU resources released while poisoned
+            ({"base_active_fsms": 0, "initial_generation": 0, "events": [
+                ev("init", 0, 1, 1, True), ev("begin_start", 1, 1, 2, True),
+                ev("start_timeout", 1, 1, 2, False),
+            ]}, "observed_gpu_resources_held (false) does not match expected (true)"),
+        ]
+        for idx, (trace, expected) in enumerate(rejects):
+            with self.subTest(stage_c_reject=idx):
+                r = self._run_cert(["check-fsm-lifecycle", "-"], stdin_data=json.dumps(trace))
+                self.assertEqual(r.returncode, 1, (trace, r))
+                self.assertIn("REJECTED", r.stderr)
+                self.assertIn(expected, r.stderr)
+
+        # Strict JSON schema rejections (rc=2)
+        base_trace = json.loads((FIXTURES_DIR / "fsm_lifecycle_poisoned_valid.json").read_text())
+        parse_bad = [
+            "null",
+            "[]",
+            json.dumps({**base_trace, "extra": 1}),
+            json.dumps({k: v for k, v in base_trace.items() if k != "events"}),
+            json.dumps({**base_trace, "base_active_fsms": -1}),
+            json.dumps({**base_trace, "initial_generation": 2**32}),
+            json.dumps({**base_trace, "events": [{**base_trace["events"][0], "action": "bogus"}]}),
+            json.dumps({**base_trace, "events": [{**base_trace["events"][0], "observed_gpu_resources_held": 1}]}),
+            json.dumps({**base_trace, "events": [{**base_trace["events"][0], "extra": 0}]}),
+        ]
+        for idx, raw in enumerate(parse_bad):
+            with self.subTest(stage_c_parse=idx):
+                r = self._run_cert(["check-fsm-lifecycle", "-"], stdin_data=raw)
+                self.assertEqual(r.returncode, 2, (raw, r))
+                self.assertIn("PARSE_ERROR", r.stderr)
+                self.assertNotIn("VERIFIED", r.stdout)
+
 
 def _cli_main() -> int:
     global STATIC_ONLY, REQUIRE_LAKE

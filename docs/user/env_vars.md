@@ -4,7 +4,7 @@ Shelf のビルド・実行・ベンチマーク・量子化ツール・テス�
 
 CLI オプションと環境変数の両方が用意されている項目（`--moe-*` / `--ple-*` / `--pcie-*` / `--lm-head-int8` / `--dflash2-prefill-rows` / `--tp-transport` 等）は、CLI 引数が指定された場合に CLI 側が優先される。
 
-R9700 / RX 9070 XT / RX 9060 XT を[画面出力と兼用する場合](README.md#画面出力と兼用する場合)は、表示用の VRAM を残すため `--arena-gib` を固定する。GPU-MCU で描画がカクつく場合は `SHELF_MCU_MTP=0` に戻す。RX 9060 XT（実験対応、実機未検証）の 16 WGP では、環境変数で有効にしても常駐型 GPU-MCU は起動しない。
+R9700 / RX 9070 XT / RX 9060 XT を[画面出力と兼用する場合](README.md#画面出力と兼用する場合)は、表示用の VRAM を残すため `--arena-gib` を固定する。GPU-MCU で描画がカクつく場合は個別指定を解除して `SHELF_MCU=0` にする。RX 9060 XT（実験対応、実機未検証）の 16 WGP では、環境変数で有効にしても常駐型 GPU-MCU は起動しない。
 
 ## 1. ビルド・ROCm 関連
 
@@ -97,16 +97,20 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | --- | --- | --- | --- |
 | `SHELF_GRAPH_VERIFY` | `1` | runtime | `0` で DFlash2 / MTP の verify HIP graph 実行を無効にする |
 | `SHELF_TP_HIP_GRAPH_VERIFY` | 未設定（`M <= 64` で有効） | runtime | マルチ GPU の `ExecutionRole::Verify` に対する TP HIP Graph を制御する。未設定は `actual_rows <= 64` で有効、`1` で行数上限なし、`0` で無効 |
-| `SHELF_MCU_SHARED_WGP` | `0` | runtime | `1` で Qwen4-35B-A3B の単一 GPU の GPU-MCU バッチデコードまたは MTP で制御用 WGP をワーカーと共有する。共有できない場合は 1 WGP を隔離し、隔離時にも常駐容量が不足すれば起動を拒否する。この指定だけでは GPU-MCU は有効にならない。 |
-| `SHELF_MCU_BATCH_DECODE_MIN_ROWS` | `2` | runtime | バッチデコードが有効なとき、`1` を指定すると単一リクエストも対象にする。 |
-| `SHELF_MCU_BATCH_BURST` | `16` | runtime | GPU 内で連続して生成する最大トークン数（1～32）。`1` で毎歩ホストに戻る。キャンセルや新規要求はホストに戻った時点で処理する。 |
-| `SHELF_MCU_BATCH_DECODE` | `0` | runtime | `1` で Qwen4-35B-A3B の単一 GPU、純粋なデコード 2～16 リクエスト（`SHELF_MCU_BATCH_DECODE_MIN_ROWS=1` で 1～16）に GPU-MCU を使う。RotG4・BF16・FP8 KV に対応。`SHELF_MCU_MTP` と同時指定した場合は AR デコード時にバッチデコード、単一 MTP 実行時に MTP 経路へ自動で切り替える。標準の HIP Graph より遅くなる場合がある。[適用条件](../developer/gpu_mcu_formal_verification.md#qwen4-35b-a3b-のバッチデコード) |
-| `SHELF_MCU_MTP` | `0` | compute 単発 / server (`c=1`) | Qwen4-35B-A3B の実験用。単一 GPU の貪欲生成で `1` は検証、`2` は条件を満たす場合にドラフトと検証の反復も GPU で制御する。`shelf-server` では単一アクティブ要求（`c=1`）かつ Prefill 待機なしのときに発火し、`c>=2`・Prefill・非対応条件では自動で既存経路へ切り替える。[使用条件](compute.md#gpu-mcu-による-mtp-の実験) |
+| `SHELF_MCU` | `auto` | compute 単発 / server / runtime | GPU-MCU の統一ポリシーを指定する（`auto` / `1`・`on`・`true` / `0`・`off`・`false`）。既定の `auto` では、対象 GPU が `gfx1201` かつ Linux DRM（`/sys/class/drm/card*/device` の PCI BDF 厳密照合、`*-Writeback-*` コネクタ除外）で非 Writeback コネクタが 1 件以上あり、全件の `enabled` が `"disabled"`（ヘッドレス）と確認できた場合のみ GPU-MCU を既定有効化（`SHELF_MCU_MTP=2`・`SHELF_MCU_BATCH_DECODE=1`・`SHELF_MCU_BATCH_MTP=1`・`SHELF_MCU_SHARED_WGP=1` 相当）する。画面出力ありまたは判定不能（`/sys/class/drm` 不在・照合不可・非 Writeback コネクタ 0 件等）の場合は安全側で無効化し、起動時に stderr へ 1 回案内を出力する。`gfx1200` や非 RDNA4 では `auto` で無効。`1` は画面出力あり GPU でも opt-in 有効化（デスクトップ応答低下の警告を 1 回出力、16 WGP ガードは維持）。`0` または不正値は安全側で全項目無効。個別の `SHELF_MCU_*` が明示指定されている場合はその項目のみ個別指定が優先される |
+| `SHELF_MCU_SHARED_WGP` | `SHELF_MCU` に追従（ヘッドレス `gfx1201` で `1`） | runtime | `1`（`on`/`true`）で Qwen4-35B-A3B の単一 GPU の GPU-MCU バッチデコードまたは MTP で制御用 WGP をワーカーと共有する。`0`（`off`/`false`）で明示無効。共有できない場合は 1 WGP を隔離し、隔離時にも常駐容量が不足すれば起動を拒否する。この指定だけでは GPU-MCU は有効にならない |
+| `SHELF_MCU_BATCH_DECODE_MIN_ROWS` | `2` | runtime | バッチデコードが有効なとき、`1` を指定すると単一リクエストも対象にする |
+| `SHELF_MCU_BATCH_BURST` | `16` | runtime | GPU 内で連続して生成する最大トークン数（1～32）。`1` で毎歩ホストに戻る。キャンセルや新規要求はホストに戻った時点で処理する |
+| `SHELF_MCU_BATCH_DECODE` | `SHELF_MCU` に追従（ヘッドレス `gfx1201` で `1`） | runtime | `1`（`on`/`true`）で Qwen4-35B-A3B の単一 GPU、純粋なデコード 2～16 リクエスト（`SHELF_MCU_BATCH_DECODE_MIN_ROWS=1` で 1～16）に GPU-MCU を使う。`0`（`off`/`false`）で明示無効。RotG4・BF16・FP8 KV に対応。`SHELF_MCU_MTP` と同時指定した場合は AR デコード時にバッチデコード、単一 MTP 実行時に MTP 経路へ自動で切り替える。標準の HIP Graph より遅くなる場合がある。[適用条件](../developer/gpu_mcu_formal_verification.md#qwen4-35b-a3b-のバッチデコード) |
+| `SHELF_MCU_MTP` | `SHELF_MCU` に追従（ヘッドレス `gfx1201` で `2`） | compute 単発 / server (`c=1`) | Qwen4-35B-A3B の単一 GPU 向け GPU-MCU MTP モードを個別指定する。`0`（`off`/`false`）で明示無効、`1` は検証のみ、`2` は条件を満たす場合にドラフトと検証の反復も GPU で制御する。`shelf-server` では単一アクティブ要求（`c=1`）かつ Prefill 待機なしのときに発火し、`2` では温度付きサンプリング（`temperature>0` / `top_p` / `top_k` / `min_p`）・`presence_penalty`（思考中から解答への切替を含む）・DRY ペナルティにも対応する。`c>=2`・Prefill・非対応条件（文法制約・ロジットバイアス・言語混在ガード等）では自動で既存経路へ切り替える。[使用条件](compute.md#gpu-mcu-による-mtp-の実験) |
 | `SHELF_MCU_SERVE_MTP_BURST` | `8` | server (`c=1`) | `shelf-server` で `SHELF_MCU_MTP=2` の自律ループがホストへ戻るまでの最大反復回数（1～256）。新規要求の受付・キャンセル・ストリーム返却の応答性を保つための上限 |
-| `SHELF_MCU_DRY_MULTIPLIER` | `0` | compute 単発 | GPU-MCU MTP で反復に課すペナルティの倍率。正の有限値で有効 |
-| `SHELF_MCU_DRY_BASE` | `1.75` | compute 単発 | DRY の底。1 以上の有限値 |
-| `SHELF_MCU_DRY_ALLOWED_LENGTH` | `2` | compute 単発 | 候補を含めてペナルティを課し始める一致長。2〜64 |
-| `SHELF_MCU_DRY_LAST_N` | `0` | compute 単発 | DRY に使う直近の生成履歴。1〜4096、0 はリング全体 |
+| `SHELF_MCU_BATCH_MTP` | `SHELF_MCU` に追従（ヘッドレス `gfx1201` で `1`） | runtime | `1`（`on`/`true`）で Qwen4-35B-A3B の単一 GPU バッチ MTP を有効にする。`0`（`off`/`false`）で明示無効。貪欲生成、1～16 リクエスト、同じドラフト数が対象。サーバーで `SHELF_MCU_MTP` も有効な場合、1 件は単一要求用の経路を優先し、2 件以上でバッチ MTP を試す。AR には `SHELF_MCU_BATCH_DECODE` が適用される。通常の MTP と生成結果や速度が異なることがある。[適用条件](../developer/gpu_mcu_formal_verification.md#qwen4-35b-a3b-のバッチ-mtp) |
+| `SHELF_MCU_BATCH_MTP_BURST` | `4` | runtime | バッチ MTP 有効時に GPU 内で連続実行するラウンド数の上限（1～16）。この指定単独ではバッチ MTP の有効／無効は切り替わらない。`1` で毎ラウンドホストに戻る。キャンセルと新規要求はその時点で処理する |
+| `SHELF_MCU_MTP_NGRAM` | 未設定（`--ngram` に連動） | compute 単発 / server (`c=1`) | `SHELF_MCU_MTP=2` の GPU 内 Shadow N-gram 予測を制御する。未設定時はオンライン N-gram 有効状態に従い、長尺完全一致コピーではホスト側多ドラフト N-gram へ自動切替する。`0` で明示無効、`1` で GPU 内 Shadow N-gram を強制有効 |
+| `SHELF_MCU_DRY_MULTIPLIER` | `0` | compute 単発 / server (`c=1`) | GPU-MCU MTP で反復に課すペナルティの倍率。正の有限値で有効 |
+| `SHELF_MCU_DRY_BASE` | `1.75` | compute 単発 / server (`c=1`) | DRY の底。1 以上の有限値 |
+| `SHELF_MCU_DRY_ALLOWED_LENGTH` | `2` | compute 単発 / server (`c=1`) | 候補を含めてペナルティを課し始める一致長。2〜64 |
+| `SHELF_MCU_DRY_LAST_N` | `0` | compute 単発 / server (`c=1`) | DRY に使う直近の生成履歴。1〜4096、0 はリング全体 |
 | `SHELF_MCU_JSON_DFA_TOKENIZER` | 未設定 | compute 単発 | [平坦な JSON オブジェクトの生成](compute.md#gpu-mcu-による-mtp-の実験)に使うモデルの tokenizer.json |
 | `SHELF_MCU_SAMPLING_CHECK` | `0` | compute 単発 | `1` で制約付き検証の確定行を同じ全語彙ロジットから CPU で再採点する。検証用に GPU メモリを 256 MiB 追加し、結果不一致で停止する |
 | `SHELF_MCU_SAMPLING_DUMP_PLAN` | 未設定 | compute 単発 | 制約付き検証時に [Lean 検証用の計画](../developer/gpu_mcu_formal_verification.md)を上書きするファイル名 |

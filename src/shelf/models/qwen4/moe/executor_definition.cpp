@@ -120,6 +120,7 @@ Result<runtime::ModelDefinition> build_model_definition(
         definition.config.release_mcu_mtp = &qwen4::release_qwen4_35b_mcu_mtp_verify;
         definition.config.is_mcu_mtp_resident = &qwen4::is_qwen4_35b_mcu_mtp_verify_resident;
         definition.config.set_mcu_mtp_max_loop_rounds = &qwen4::set_qwen4_35b_mcu_mtp_max_loop_rounds;
+        definition.config.set_mcu_mtp_sampling_override = &qwen4::set_qwen4_35b_mcu_mtp_sampling_override;
         if (qwen4::mcu_in_wgp_env_constraints_enabled()) {
             definition.config.prepare_mcu_sampling = &qwen4::prepare_mcu_sampling;
         }

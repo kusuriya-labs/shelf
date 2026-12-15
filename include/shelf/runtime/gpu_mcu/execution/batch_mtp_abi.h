@@ -1,0 +1,504 @@
+#pragma once
+
+#include <shelf/core/memory/types.h>
+#include <shelf/kernels/fused/ple_gather.h>
+#include <shelf/kernels/fused/qwen4_35b/megakernel.h>
+#include <shelf/runtime/program/program.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
+namespace shelf::runtime::gpu_mcu {
+
+inline constexpr uint32_t kBatchMtpMaxSlots = 16u;
+inline constexpr uint32_t kBatchMtpMaxDrafts = 3u;
+inline constexpr uint32_t kBatchMtpMaxVerifyRows = 64u;
+inline constexpr uint32_t kBatchMtpMaxBurstRounds = 16u;
+inline constexpr uint32_t kBatchMtpDefaultBurstRounds = 4u;
+inline constexpr uint32_t kBatchMtpEmittedCap = 32u;
+inline constexpr uint32_t kBatchMtpGdnBankRows = 64u;
+inline constexpr uint32_t kBatchMtpMaxStopTokens = 8u;
+inline constexpr uint32_t kBatchMtpMaxPleHeads = 64u;
+inline constexpr uint32_t kBatchMtpDraftMaxAttnSplits = 8u;
+
+inline constexpr uint32_t kBatchMtpGridSharedWgp = 128u;
+inline constexpr uint32_t kBatchMtpGridExclusive = 124u;
+
+inline constexpr const char* kGpuMcuBatchMtpDraftFp8Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_fp8";
+inline constexpr const char* kGpuMcuBatchMtpVerifyRotG4Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_rotg4";
+inline constexpr const char* kGpuMcuBatchMtpVerifyBf16Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_bf16";
+inline constexpr const char* kGpuMcuBatchMtpVerifyFp8Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_fp8";
+inline constexpr const char* kGpuMcuBatchHsRotatePrepSymbol =
+    "shelf_gpu_mcu_batch_hs_rotate_prep";
+inline constexpr const char* kGpuMcuBatchHsFwdR4Symbol =
+    "shelf_gpu_mcu_batch_hs_fwd_r4";
+inline constexpr const char* kGpuMcuBatchHsFwdWmma16Symbol =
+    "shelf_gpu_mcu_batch_hs_fwd_wmma16";
+inline constexpr const char* kGpuMcuBatchHsFwdWmma48Symbol =
+    "shelf_gpu_mcu_batch_hs_fwd_wmma48";
+inline constexpr const char* kGpuMcuBatchHsPickSymbol =
+    "shelf_gpu_mcu_batch_hs_pick";
+inline constexpr const char* kGpuMcuBatchHsDedupSymbol =
+    "shelf_gpu_mcu_batch_hs_dedup";
+inline constexpr const char* kGpuMcuBatchHsRefineArgmaxSymbol =
+    "shelf_gpu_mcu_batch_hs_refine_argmax";
+inline constexpr const char* kGpuMcuBatchMtpDraftStepSymbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_step";
+inline constexpr const char* kGpuMcuBatchMtpPleGatherSymbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_mtp_ple_gather";
+inline constexpr const char* kGpuMcuBatchMtpAcceptStepSymbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step";
+inline constexpr const char* kGpuMcuBatchMtpRollbackSymbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_mtp_rollback";
+inline constexpr const char* kGpuMcuBatchMtpGdnFlushSymbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_mtp_gdn_flush";
+inline constexpr const char* kGpuMcuBatchMtpCopyHiddenSymbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_mtp_copy_hidden";
+
+inline constexpr std::size_t kBatchMtpDraftOffHyperA = 0u;
+inline constexpr std::size_t kBatchMtpDraftOffHyperB =
+    kBatchMtpDraftOffHyperA + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 16384u;
+inline constexpr std::size_t kBatchMtpDraftOffNormed =
+    kBatchMtpDraftOffHyperB + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 16384u;
+inline constexpr std::size_t kBatchMtpDraftOffHcLow =
+    kBatchMtpDraftOffNormed + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 16384u;
+inline constexpr std::size_t kBatchMtpDraftOffHcUp =
+    kBatchMtpDraftOffHcLow + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 512u;
+inline constexpr std::size_t kBatchMtpDraftOffMixed =
+    kBatchMtpDraftOffHcUp + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 16384u;
+inline constexpr std::size_t kBatchMtpDraftOffSublayer =
+    kBatchMtpDraftOffMixed + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 4096u;
+inline constexpr std::size_t kBatchMtpDraftOffInject =
+    kBatchMtpDraftOffSublayer + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 4096u;
+inline constexpr std::size_t kBatchMtpDraftOffEmbedNorm =
+    kBatchMtpDraftOffInject + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 512u;
+inline constexpr std::size_t kBatchMtpDraftOffEmbedProj =
+    kBatchMtpDraftOffEmbedNorm + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 4096u;
+inline constexpr std::size_t kBatchMtpDraftOffYprime =
+    kBatchMtpDraftOffEmbedProj + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 4096u;
+inline constexpr std::size_t kBatchMtpDraftOffQCodes =
+    kBatchMtpDraftOffYprime + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 16384u * sizeof(float);
+inline constexpr std::size_t kBatchMtpDraftOffQScales =
+    kBatchMtpDraftOffQCodes + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 260u * 128u;
+inline constexpr std::size_t kBatchMtpDraftOffUnion =
+    kBatchMtpDraftOffQScales + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 260u * sizeof(float) + 16384u;
+
+inline constexpr uint32_t kBatchMtpDraftInjectScaleOff = kBatchMtpMaxVerifyRows * 260u;
+
+inline constexpr std::size_t kBatchMtpDraftAttnOffQproj = kBatchMtpDraftOffUnion;
+inline constexpr std::size_t kBatchMtpDraftAttnOffKraw =
+    kBatchMtpDraftAttnOffQproj + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 16384u;
+inline constexpr std::size_t kBatchMtpDraftAttnOffVraw =
+    kBatchMtpDraftAttnOffKraw + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 1024u;
+inline constexpr std::size_t kBatchMtpDraftAttnOffQrot =
+    kBatchMtpDraftAttnOffVraw + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 1024u;
+inline constexpr std::size_t kBatchMtpDraftAttnOffGated =
+    kBatchMtpDraftAttnOffQrot + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 8192u;
+inline constexpr std::size_t kBatchMtpDraftAttnOffPartials =
+    kBatchMtpDraftAttnOffGated + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 8192u;
+
+inline constexpr std::size_t kBatchMtpDraftMoeOffSharedGate = kBatchMtpDraftOffUnion;
+inline constexpr std::size_t kBatchMtpDraftMoeOffSharedUp =
+    kBatchMtpDraftMoeOffSharedGate + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 1024u;
+inline constexpr std::size_t kBatchMtpDraftMoeOffSharedOut =
+    kBatchMtpDraftMoeOffSharedUp + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 1024u;
+inline constexpr std::size_t kBatchMtpDraftMoeOffRoutedGate =
+    kBatchMtpDraftMoeOffSharedOut + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 4096u;
+inline constexpr std::size_t kBatchMtpDraftMoeOffRoutedUp =
+    kBatchMtpDraftMoeOffRoutedGate + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 8192u;
+inline constexpr std::size_t kBatchMtpDraftMoeOffRoutedOut =
+    kBatchMtpDraftMoeOffRoutedUp + static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 8192u;
+
+inline constexpr std::size_t kBatchMtpDraftScratchBytes = 16u * 1024u * 1024u;
+
+static_assert((kBatchMtpDraftOffUnion % 256u) == 0u);
+static_assert((kBatchMtpDraftOffQCodes % 256u) == 0u);
+static_assert((kBatchMtpDraftOffQScales % 256u) == 0u);
+static_assert(kBatchMtpDraftOffUnion - kBatchMtpDraftOffQScales >=
+              (static_cast<std::size_t>(kBatchMtpDraftInjectScaleOff) +
+               static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 64u) * sizeof(float));
+static_assert(kBatchMtpDraftAttnOffPartials +
+                  16u * 16u * kBatchMtpDraftMaxAttnSplits * 258u * sizeof(float) <=
+              kBatchMtpDraftScratchBytes);
+static_assert(kBatchMtpDraftMoeOffRoutedOut +
+                  static_cast<std::size_t>(kBatchMtpMaxVerifyRows) * 32768u <=
+              kBatchMtpDraftScratchBytes);
+
+struct alignas(64) McuBatchMtpGdnAnchorState {
+    uint32_t cur_bank = 0u;
+    uint32_t prev_slot_count = 0u;
+    uint32_t bank_row_stride = kBatchMtpGdnBankRows;
+    uint32_t defer_store = 1u;
+    uint32_t prev_slot_id[kBatchMtpMaxSlots]{};
+    uint32_t prev_row_begin[kBatchMtpMaxSlots]{};
+    uint32_t prev_committed[kBatchMtpMaxSlots]{};
+};
+
+struct alignas(16) McuBatchMtpDraftArgs {
+    const ::shelf::runtime::WeightSlot* weights = nullptr;
+    const ::shelf::runtime::StaticParameterSlot* params = nullptr;
+    uint32_t* error_word = nullptr;
+    const int32_t* token_ids = nullptr;
+    const uint32_t* positions = nullptr;
+    const uint8_t* row_slot = nullptr;
+    const uint8_t* row_hidden_off = nullptr;
+    const ::shelf::bf16_t* slot_hidden_in_ptrs[kBatchMtpMaxSlots]{};
+    uint32_t slot_last_row[kBatchMtpMaxSlots]{};
+    ::shelf::bf16_t* wide_hidden_out = nullptr;
+    ::shelf::bf16_t* final_hidden_out = nullptr;
+    uint8_t* scratch = nullptr;
+    ::shelf::kernel::Qwen4_35bCtrl* ctrl = nullptr;
+    ::shelf::kernel::Qwen4_35bVerifyCtrl* verify_ctrl = nullptr;
+
+    uint8_t* fp8_k_pool = nullptr;
+    uint8_t* fp8_v_pool = nullptr;
+    float* fp8_k_scale_pool = nullptr;
+    float* fp8_v_scale_pool = nullptr;
+    const uint32_t* slot_block_tables[kBatchMtpMaxSlots]{};
+    uint32_t slot_kv_valid_from[kBatchMtpMaxSlots]{};
+    uint32_t slot_sink_valid[kBatchMtpMaxSlots]{};
+    uint32_t block_table_stride = 0u;
+    uint32_t num_pages = 0u;
+    uint32_t page_tokens = 0u;
+    uint32_t sink_tokens = 0u;
+    uint32_t window_tokens = 0u;
+
+    const double* rope_inv_freq = nullptr;
+    uint32_t rope_has_inv_freq = 0u;
+    float rope_theta = 10000000.0f;
+    float rope_attention_factor = 1.0f;
+    float eps = 1e-6f;
+    uint32_t active_slots = 0u;
+    uint32_t total_rows = 0u;
+
+    uint32_t w_embed = ::shelf::runtime::kNoWeight;
+    uint32_t w_fc_embed = ::shelf::runtime::kNoWeight;
+    uint32_t w_fc_hidden = ::shelf::runtime::kNoWeight;
+    uint32_t w_attn_hc_down = ::shelf::runtime::kNoWeight;
+    uint32_t w_attn_hc_up = ::shelf::runtime::kNoWeight;
+    uint32_t w_attn_hc_inject = ::shelf::runtime::kNoWeight;
+    uint32_t w_q = ::shelf::runtime::kNoWeight;
+    uint32_t w_k = ::shelf::runtime::kNoWeight;
+    uint32_t w_v = ::shelf::runtime::kNoWeight;
+    uint32_t w_o = ::shelf::runtime::kNoWeight;
+    uint32_t w_mlp_hc_down = ::shelf::runtime::kNoWeight;
+    uint32_t w_mlp_hc_up = ::shelf::runtime::kNoWeight;
+    uint32_t w_mlp_hc_inject = ::shelf::runtime::kNoWeight;
+    uint32_t w_router = ::shelf::runtime::kNoWeight;
+    uint32_t w_shared_gate = ::shelf::runtime::kNoWeight;
+    uint32_t w_shared_gate_proj = ::shelf::runtime::kNoWeight;
+    uint32_t w_shared_up_proj = ::shelf::runtime::kNoWeight;
+    uint32_t w_shared_down_proj = ::shelf::runtime::kNoWeight;
+    uint32_t w_gate_experts = ::shelf::runtime::kNoWeight;
+    uint32_t w_up_experts = ::shelf::runtime::kNoWeight;
+    uint32_t w_down_experts = ::shelf::runtime::kNoWeight;
+    uint32_t w_mixer_down = ::shelf::runtime::kNoWeight;
+    uint32_t w_mixer_up = ::shelf::runtime::kNoWeight;
+
+    uint32_t p_enorm = ::shelf::runtime::kNoParameter;
+    uint32_t p_hnorm = ::shelf::runtime::kNoParameter;
+    uint32_t p_attn_hc_norm = ::shelf::runtime::kNoParameter;
+    uint32_t p_q_norm = ::shelf::runtime::kNoParameter;
+    uint32_t p_k_norm = ::shelf::runtime::kNoParameter;
+    uint32_t p_mlp_hc_norm = ::shelf::runtime::kNoParameter;
+    uint32_t p_mixer_norm = ::shelf::runtime::kNoParameter;
+    uint32_t reserved0 = 0u;
+};
+
+struct alignas(16) McuBatchMtpVerifyArgs {
+    ::shelf::kernel::Qwen4_35bMegakernelArgs base{};
+    McuBatchMtpGdnAnchorState* anchor = nullptr;
+};
+
+struct alignas(16) McuBatchMtpHeadArgs {
+    const ::shelf::bf16_t* hidden = nullptr;
+    const uint16_t* suh = nullptr;
+    const void* screen_codes = nullptr;
+    const uint16_t* screen_scales = nullptr;
+    const uint16_t* trellis = nullptr;
+    const uint16_t* svh = nullptr;
+    int8_t* x_codes = nullptr;
+    float* x_scales = nullptr;
+    void* scratch = nullptr;
+    float* refine_max_val = nullptr;
+    int32_t* refine_max_id = nullptr;
+    uint32_t rows = 0u;
+    uint32_t vocab = 0u;
+    uint32_t hidden_size = 0u;
+    uint32_t input_stride = 0u;
+    uint32_t code_stride = 0u;
+    uint32_t scale_stride = 0u;
+    uint32_t hot = 0u;
+    uint32_t max_unique = 0u;
+};
+
+struct alignas(16) McuBatchMtpDraftStepArgs {
+    const float* refine_max_val = nullptr;
+    const int32_t* refine_max_id = nullptr;
+    const uint32_t* unique_count = nullptr;
+    int32_t* verify_tokens = nullptr;
+    uint32_t* error_word = nullptr;
+    int32_t* next_draft_tokens = nullptr;
+    uint32_t* next_draft_positions = nullptr;
+    const uint32_t* cur_target_pos = nullptr;
+    uint32_t active_slots = 0u;
+    uint32_t drafts = 0u;
+    uint32_t step_idx = 0u;
+    uint32_t max_unique = 0u;
+    uint32_t verify_stride = 0u;
+};
+
+struct alignas(16) McuBatchMtpPleGatherArgs {
+    const ::shelf::kernel::PleGatherNgramHead* ngram_heads = nullptr;
+    const int32_t* verify_tokens = nullptr;
+    ::shelf::bf16_t* output = nullptr;
+    uint32_t active_slots = 0u;
+    uint32_t verify_stride = 0u;
+    uint32_t head_count = 0u;
+    uint32_t row_width = 0u;
+    uint32_t output_row_stride = 0u;
+    uint32_t ngram_size = 0u;
+    uint32_t heads_per_ngram = 0u;
+    int32_t eos_token_id = 0;
+    uint32_t slot_prefix_tail_len[kBatchMtpMaxSlots]{};
+    int32_t slot_prefix_tail[kBatchMtpMaxSlots][8]{};
+    int64_t layer_multipliers[8]{};
+    int64_t head_vocab_sizes[kBatchMtpMaxPleHeads]{};
+};
+
+struct alignas(16) McuBatchMtpRollbackArgs {
+    ::shelf::bf16_t* gdn_conv_base = nullptr;
+    const ::shelf::bf16_t* gdn_hist_conv_base = nullptr;
+    uint64_t gdn_conv_slot_stride = 0u;
+    uint64_t gdn_hist_row_stride = 0u;
+    uint16_t* qsa_partial_base = nullptr;
+    const uint16_t* qsa_hist_partial = nullptr;
+    uint32_t* qsa_pool_count_base = nullptr;
+    uint32_t* qsa_partial_count_base = nullptr;
+    const uint32_t* qsa_hist_counts = nullptr;
+    uint64_t qsa_partial_slot_stride = 0u;
+    uint64_t qsa_partial_layer_stride = 0u;
+    uint64_t qsa_hist_partial_state_stride = 0u;
+    uint64_t qsa_count_slot_stride = 0u;
+    uint64_t qsa_count_layer_stride = 0u;
+    uint64_t qsa_hist_count_state_stride = 0u;
+    uint32_t qsa_num_states = 0u;
+    uint32_t qsa_partial_elems = 0u;
+    uint16_t* ple_base = nullptr;
+    const uint16_t* ple_hist_store = nullptr;
+    uint64_t ple_slot_stride = 0u;
+    uint64_t ple_layer_stride = 0u;
+    uint64_t ple_hist_state_stride = 0u;
+    uint32_t ple_num_states = 0u;
+    uint32_t ple_history_elems = 0u;
+    uint32_t count = 0u;
+    uint32_t reserved0 = 0u;
+    uint32_t slots[kBatchMtpMaxSlots]{};
+    uint32_t gdn_conv_rows[kBatchMtpMaxSlots]{};
+    uint32_t qsa_rows[kBatchMtpMaxSlots]{};
+};
+
+struct alignas(16) McuBatchMtpGdnFlushArgs {
+    float* recurrent_base = nullptr;
+    const float* compact_delta = nullptr;
+    const float* compact_k = nullptr;
+    const float* compact_a = nullptr;
+    McuBatchMtpGdnAnchorState* anchor = nullptr;
+    uint64_t recurrent_slot_stride = 0u;
+    uint64_t recurrent_layer_stride = 0u;
+    uint64_t compact_delta_layer_stride = 0u;
+    uint64_t compact_k_layer_stride = 0u;
+    uint64_t compact_a_layer_stride = 0u;
+    uint32_t max_sequences = 0u;
+    uint32_t num_gdn_states = 0u;
+    uint32_t num_v_heads = 32u;
+    uint32_t bank = 0u;
+    uint32_t bank_row_stride = kBatchMtpGdnBankRows;
+    uint32_t count = 0u;
+    uint32_t slots[kBatchMtpMaxSlots]{};
+    uint32_t row_begin[kBatchMtpMaxSlots]{};
+    uint32_t committed[kBatchMtpMaxSlots]{};
+};
+
+struct alignas(16) McuBatchMtpCopyHiddenArgs {
+    const uint8_t* src_base = nullptr;
+    uint8_t* dst_ptrs[kBatchMtpMaxSlots]{};
+    uint32_t src_row_begin[kBatchMtpMaxSlots]{};
+    uint32_t row_counts[kBatchMtpMaxSlots]{};
+    uint32_t row_bytes = 0u;
+    uint32_t count = 0u;
+};
+
+struct alignas(64) McuBatchMtpAcceptOutput {
+    uint32_t rounds_executed = 0u;
+    uint32_t total_verify_rows = 0u;
+    uint32_t error_code = 0u;
+    uint32_t stop_reason = 0u;
+    uint32_t slot_emitted_count[kBatchMtpMaxSlots]{};
+    uint32_t slot_proposed_drafts[kBatchMtpMaxSlots]{};
+    uint32_t slot_accepted_drafts[kBatchMtpMaxSlots]{};
+    uint32_t slot_full_accepts[kBatchMtpMaxSlots]{};
+    uint32_t slot_partial_accepts[kBatchMtpMaxSlots]{};
+    uint32_t slot_verify_rows[kBatchMtpMaxSlots]{};
+    uint32_t slot_final_target_pos[kBatchMtpMaxSlots]{};
+    uint32_t slot_final_last_pos[kBatchMtpMaxSlots]{};
+    uint32_t slot_final_last_len[kBatchMtpMaxSlots]{};
+    int32_t slot_final_last_tokens[kBatchMtpMaxSlots][kBatchMtpMaxDrafts + 1u]{};
+    int32_t slot_pending_token[kBatchMtpMaxSlots]{};
+    uint32_t slot_finished[kBatchMtpMaxSlots]{};
+    int32_t slot_emitted[kBatchMtpMaxSlots][kBatchMtpEmittedCap]{};
+};
+
+struct alignas(16) McuBatchMtpAcceptArgs {
+    const float* refine_max_val = nullptr;
+    const int32_t* refine_max_id = nullptr;
+    const uint32_t* unique_count = nullptr;
+    const uint32_t* error_word = nullptr;
+    int32_t* verify_tokens = nullptr;
+    uint32_t* verify_positions = nullptr;
+    int32_t* draft0_tokens = nullptr;
+    uint32_t* draft0_positions = nullptr;
+    uint8_t* draft0_row_slot = nullptr;
+    uint8_t* draft0_row_hidden_off = nullptr;
+    McuBatchMtpDraftArgs* draft0_args = nullptr;
+    McuBatchMtpPleGatherArgs* ple_args = nullptr;
+    McuBatchMtpGdnAnchorState* anchor = nullptr;
+    McuBatchMtpRollbackArgs* rollback_args = nullptr;
+    McuBatchMtpGdnFlushArgs* gdn_flush_args = nullptr;
+    McuBatchMtpCopyHiddenArgs* copy_hidden_args = nullptr;
+    McuBatchMtpAcceptOutput* output = nullptr;
+    uint32_t* loop_continue_flag = nullptr;
+    const ::shelf::bf16_t* verify_wide_hidden = nullptr;
+    uint8_t* slot_hidden_cache_dst[kBatchMtpMaxSlots]{};
+    uint32_t* cur_target_pos = nullptr;
+    uint32_t slot_seq_id[kBatchMtpMaxSlots]{};
+    uint32_t slot_max_target_pos[kBatchMtpMaxSlots]{};
+    uint32_t slot_max_draft_pos[kBatchMtpMaxSlots]{};
+    uint32_t slot_remaining_tokens[kBatchMtpMaxSlots]{};
+    uint32_t slot_ignore_eos[kBatchMtpMaxSlots]{};
+    uint32_t active_slots = 0u;
+    uint32_t drafts = 0u;
+    uint32_t verify_stride = 0u;
+    uint32_t max_unique = 0u;
+    uint32_t max_rounds = 1u;
+    uint32_t cur_round = 0u;
+    uint32_t stop_token_count = 0u;
+    int32_t stop_tokens[kBatchMtpMaxStopTokens]{};
+};
+
+inline bool parse_batch_mtp_enabled(const char* env) noexcept {
+    if (env == nullptr || env[0] == '\0') return false;
+    return std::strcmp(env, "1") == 0;
+}
+
+inline uint32_t parse_batch_mtp_burst_rounds(const char* env) noexcept {
+    if (env == nullptr || env[0] == '\0') return kBatchMtpDefaultBurstRounds;
+    if (*env < '0' || *env > '9') return kBatchMtpDefaultBurstRounds;
+    char* end = nullptr;
+    const unsigned long val = std::strtoul(env, &end, 10);
+    if (end == env || *end != '\0' || val == 0ul) return kBatchMtpDefaultBurstRounds;
+    if (val > kBatchMtpMaxBurstRounds) return kBatchMtpMaxBurstRounds;
+    return static_cast<uint32_t>(val);
+}
+
+inline bool batch_mtp_env_enabled() noexcept {
+    return parse_batch_mtp_enabled(std::getenv("SHELF_MCU_BATCH_MTP"));
+}
+
+inline uint32_t batch_mtp_env_burst_rounds() noexcept {
+    return parse_batch_mtp_burst_rounds(std::getenv("SHELF_MCU_BATCH_MTP_BURST"));
+}
+
+inline constexpr uint32_t batch_mtp_round_limit(uint32_t requested, uint32_t stride,
+                                                 bool keep_resident) noexcept {
+    if (!keep_resident || requested == 0u || stride == 0u || stride > kBatchMtpMaxDrafts + 1u) return 1u;
+    const uint32_t capacity = kBatchMtpEmittedCap / stride;
+    return requested < capacity ? requested : capacity;
+}
+
+struct BatchMtpAnchorSlotContract {
+    uint32_t slot_id = 0u;
+    uint32_t anchor_pos = 0u;
+    uint32_t committed_pos = 0u;
+    uint32_t pending_rows = 0u;
+};
+
+struct BatchMtpAnchorBurstContract {
+    uint32_t active_slots = 0u;
+    uint32_t cur_bank = 0u;
+    uint32_t rounds = 0u;
+    bool flushed = true;
+    BatchMtpAnchorSlotContract slots[kBatchMtpMaxSlots]{};
+
+    bool init(uint32_t count, const uint32_t* slot_ids, const uint32_t* start_pos) noexcept {
+        if (count == 0u || count > kBatchMtpMaxSlots || slot_ids == nullptr || start_pos == nullptr) {
+            return false;
+        }
+        for (uint32_t i = 0u; i < count; ++i) {
+            for (uint32_t j = i + 1u; j < count; ++j) {
+                if (slot_ids[i] == slot_ids[j]) return false;
+            }
+        }
+        active_slots = count;
+        cur_bank = 0u;
+        rounds = 0u;
+        flushed = true;
+        for (uint32_t i = 0u; i < count; ++i) {
+            slots[i].slot_id = slot_ids[i];
+            slots[i].anchor_pos = start_pos[i];
+            slots[i].committed_pos = start_pos[i];
+            slots[i].pending_rows = 0u;
+        }
+        return true;
+    }
+
+    bool apply_round(const uint32_t* committed_rows, uint32_t max_rows_per_slot, bool continue_burst) noexcept {
+        if (active_slots == 0u || committed_rows == nullptr || max_rows_per_slot == 0u) return false;
+        if (rounds > 0u) {
+            for (uint32_t i = 0u; i < active_slots; ++i) {
+                slots[i].anchor_pos += slots[i].pending_rows;
+                if (slots[i].anchor_pos != slots[i].committed_pos) return false;
+                slots[i].pending_rows = 0u;
+            }
+        }
+        for (uint32_t i = 0u; i < active_slots; ++i) {
+            const uint32_t c = committed_rows[i];
+            if (c == 0u || c > max_rows_per_slot) return false;
+            slots[i].committed_pos += c;
+            slots[i].pending_rows = c;
+        }
+        ++rounds;
+        flushed = false;
+        if (continue_burst) cur_bank ^= 1u;
+        return true;
+    }
+
+    bool flush_burst() noexcept {
+        if (active_slots == 0u) return false;
+        for (uint32_t i = 0u; i < active_slots; ++i) {
+            slots[i].anchor_pos += slots[i].pending_rows;
+            slots[i].pending_rows = 0u;
+            if (slots[i].anchor_pos != slots[i].committed_pos) return false;
+        }
+        flushed = true;
+        return true;
+    }
+
+    bool invariant_ok() const noexcept {
+        if (active_slots == 0u || active_slots > kBatchMtpMaxSlots) return false;
+        if (cur_bank > 1u) return false;
+        for (uint32_t i = 0u; i < active_slots; ++i) {
+            if (slots[i].anchor_pos + slots[i].pending_rows != slots[i].committed_pos) return false;
+            if (flushed && slots[i].pending_rows != 0u) return false;
+        }
+        return true;
+    }
+};
+
+}

@@ -34,6 +34,8 @@ Status warmup_qwen4_35b_mcu_mtp_verify(int device, void*& runtime);
 Status release_qwen4_35b_mcu_mtp_verify(void* runtime) noexcept;
 bool is_qwen4_35b_mcu_mtp_verify_resident(void* runtime) noexcept;
 uint32_t set_qwen4_35b_mcu_mtp_max_loop_rounds(void* runtime, uint32_t max_rounds) noexcept;
+::shelf::execution::McuMtpSamplingOverride set_qwen4_35b_mcu_mtp_sampling_override(
+    void* runtime, ::shelf::execution::McuMtpSamplingOverride override_cfg) noexcept;
 
 Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     const ::shelf::runtime::Program& program,

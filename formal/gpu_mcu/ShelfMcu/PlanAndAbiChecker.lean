@@ -4,6 +4,7 @@ import ShelfMcu.WraparoundArith
 import ShelfMcu.P2pBarrierSafety
 import ShelfMcu.MultiReqSlotSafety
 import ShelfMcu.InWgpSamplingSafety
+import ShelfMcu.PersistentFsmLifecycle
 
 namespace ShelfMcu.PlanAndAbiChecker
 
@@ -13,6 +14,7 @@ open ShelfMcu.WraparoundArith
 open ShelfMcu.P2pBarrierSafety
 open ShelfMcu.MultiReqSlotSafety
 open ShelfMcu.InWgpSamplingSafety
+open ShelfMcu.PersistentFsmLifecycle
 
 /-- プランノードの種別（`fsm_contract.h` の `kMcuNode*` に対応）。 -/
 inductive NodeKind where
@@ -620,5 +622,44 @@ theorem checkStageB_sound (spec : StageBSpec) (hOk : checkStageB spec = .ok ()) 
     cases h : checkSamplingPlan s with
     | error e => simp [h, Except.mapError] at hOk
     | ok u => exact checkSamplingPlan_sound s h
+
+/-! ## Stage C 統合検証ファサード（永続 FSM ライフサイクル & AQL バリア順序） -/
+
+/-- Stage C 契約の統合入力型。 -/
+inductive StageCSpec where
+  | fsmLifecycle (spec : FsmLifecycleTraceSpec)
+  deriving DecidableEq, Repr
+
+/-- Stage C 契約の統合エラー型。 -/
+inductive StageCError where
+  | fsmLifecycle (err : FsmLifecycleError)
+  deriving DecidableEq, Repr
+
+def StageCError.toMessage : StageCError → String
+  | .fsmLifecycle e => e.toMessage
+
+/-- Stage C 契約の統合安全性述語。 -/
+def StageCSafe : StageCSpec → FsmRuntimeState → Prop
+  | .fsmLifecycle spec, finalState => FsmLifecycleTraceSafe spec finalState
+
+/-- Stage C 契約の統合実行可能チェッカー。 -/
+def checkStageC : StageCSpec → Except StageCError FsmRuntimeState
+  | .fsmLifecycle spec => (checkFsmLifecycleTrace spec).mapError .fsmLifecycle
+
+/-- 定理 4.6（Stage C 統合チェッカー健全性定理）:
+`checkStageC spec = .ok finalState` が成立すれば、永続 FSM ライフサイクル安全性契約
+`StageCSafe spec finalState` が必ず成り立つ。 -/
+theorem checkStageC_sound (spec : StageCSpec) (finalState : FsmRuntimeState)
+    (hOk : checkStageC spec = .ok finalState) :
+    StageCSafe spec finalState := by
+  cases spec with
+  | fsmLifecycle s =>
+    unfold checkStageC at hOk
+    cases h : checkFsmLifecycleTrace s with
+    | error e => simp [h, Except.mapError] at hOk
+    | ok st =>
+      simp [h, Except.mapError] at hOk
+      subst hOk
+      exact checkFsmLifecycleTrace_sound s st h
 
 end ShelfMcu.PlanAndAbiChecker

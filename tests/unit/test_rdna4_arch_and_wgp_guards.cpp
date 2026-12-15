@@ -5,11 +5,16 @@
 #include <shelf/kernels/fused/qwen4_flashnext/megakernel.h>
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
 #include <shelf/models/qwen4/model/mcu_batch_decode.h>
+#include <shelf/models/qwen4/model/mcu_batch_mtp.h>
 #include <shelf/models/qwen4/model/mcu_mtp_verify.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+extern "C" hipError_t hipDeviceGetPCIBusId(char*, int, int) {
+    return hipErrorInvalidDevice;
+}
 
 extern "C" hipError_t hipGetDevice(int* device) {
     *device = 0;
@@ -122,7 +127,10 @@ void test_16_wgp_fallback() {
     check(!qwen4_flashnext_verify_megakernel_supported(), "disable Flash-Next verify");
     setenv("SHELF_MCU_MTP", "2", 1);
     setenv("SHELF_MCU_BATCH_DECODE", "1", 1);
+    setenv("SHELF_MCU_BATCH_MTP", "1", 1);
     check(shelf::qwen4::mcu_mtp_verify_enabled(), "MTP opt-in");
+    check(shelf::qwen4::mcu_batch_mtp_backend() == nullptr,
+          "batch MTP falls back on 16-WGP gfx1200 even under explicit opt-in");
     shelf::scheduling::ScheduledRequest requests[2]{};
     shelf::execution::HostExecutionContext ctx{};
     ctx.scheduled_requests = requests;
@@ -137,6 +145,24 @@ void test_16_wgp_fallback() {
         check(shelf::qwen4::warmup_qwen4_35b_mcu_batch_decode(0, runtime).ok() && runtime == nullptr,
               "batch decode falls back without creating resident workers");
     }
+    // Verify unified SHELF_MCU=auto and SHELF_MCU=1 also fall back safely on 16-WGP gfx1200.
+    unsetenv("SHELF_MCU_MTP");
+    unsetenv("SHELF_MCU_BATCH_DECODE");
+    unsetenv("SHELF_MCU_BATCH_MTP");
+    unsetenv("SHELF_MCU_SHARED_WGP");
+    for (const char* master : {"auto", "1"}) {
+        setenv("SHELF_MCU", master, 1);
+        check(shelf::qwen4::mcu_batch_mtp_backend() == nullptr,
+              "batch MTP falls back on 16-WGP gfx1200 under SHELF_MCU=auto/1");
+        check(!shelf::qwen4::mcu_batch_decode_eligible(ctx),
+              "batch decode falls back on 16-WGP gfx1200 under SHELF_MCU=auto/1");
+        void* runtime = nullptr;
+        check(shelf::qwen4::warmup_qwen4_35b_mcu_mtp_verify(0, runtime).ok() && runtime == nullptr,
+              "MTP falls back on 16-WGP gfx1200 under SHELF_MCU=auto/1");
+        check(shelf::qwen4::warmup_qwen4_35b_mcu_batch_decode(0, runtime).ok() && runtime == nullptr,
+              "batch decode warmup falls back on 16-WGP gfx1200 under SHELF_MCU=auto/1");
+    }
+    unsetenv("SHELF_MCU");
 }
 
 void test_cooperative_grid_fits() {

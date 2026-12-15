@@ -120,6 +120,12 @@ inline constexpr const char* kGpuMcuMtpRollbackFusedSymbol =
     "shelf_gpu_mcu_mtp_rollback_fused";
 inline constexpr const char* kGpuMcuMtpCopyHiddenSymbol =
     "shelf_gpu_mcu_mtp_copy_hidden";
+inline constexpr const char* kGpuMcuMtpSampleStage1Symbol =
+    "shelf_gpu_mcu_mtp_sample_stage1";
+inline constexpr const char* kGpuMcuMtpSampleStage2Symbol =
+    "shelf_gpu_mcu_mtp_sample_stage2";
+inline constexpr const char* kGpuMcuMtpSampleStage3Symbol =
+    "shelf_gpu_mcu_mtp_sample_stage3";
 inline constexpr const char* kGpuMcuGdnCommitCompactLogSymbol =
     "shelf_gpu_mcu_gdn_commit_compact_log";
 inline constexpr const char* kGpuMcuPleGatherNgram4Symbol =
@@ -147,6 +153,8 @@ struct alignas(16) McuHeadScreenVerifyArgs {
     uint32_t max_unique = 128u;
     float* full_logits = nullptr;
     const uint32_t* trace_offset = nullptr;
+    uint32_t full_logits_use_screen = 0u;
+    uint32_t reserved0 = 0u;
 };
 
 struct alignas(16) McuMtpRollbackArgs {
@@ -188,7 +196,7 @@ struct alignas(16) McuMtpRollbackArgs {
     uint32_t kv_copy_dst_pos = 0u;
     const uint32_t* kv_block_table = nullptr;
     uint32_t kv_block_table_stride = 0u;
-    uint32_t kv_copy_pad = 0u;
+    uint32_t kv_copy_v_bytes = 136u;
     uint8_t* kv_k_pool = nullptr;
     uint8_t* kv_v_pool = nullptr;
     float* kv_k_scales = nullptr;
@@ -325,6 +333,45 @@ struct alignas(64) McuMtpAcceptOutput {
     uint32_t fallback_reason = 0u;
     uint32_t dfa_final_state = 0u;
     uint32_t sampling_steps = 0u;
+    uint32_t final_ngram_total_tokens = 0u;
+    uint32_t final_ngram_copy_mode = 0u;
+    uint32_t final_ngram_copy_streak = 0u;
+    uint32_t final_ngram_fail_streak = 0u;
+};
+
+static constexpr uint32_t kMcuMultiWgpMaxRows = 4u;
+static constexpr uint32_t kMcuMultiWgpParts = 64u;
+static constexpr uint32_t kMcuMultiWgpTopKParts = 32u;
+static constexpr uint32_t kMcuMultiWgpTopKCap = 128u;
+static constexpr uint32_t kMcuMultiWgpGumbelAttempts = 4u;
+
+struct alignas(64) McuMultiWgpSamplingScratch {
+    float part_lmax[kMcuMultiWgpMaxRows][kMcuMultiWgpParts]{};
+    int32_t part_lmax_id[kMcuMultiWgpMaxRows][kMcuMultiWgpParts]{};
+    uint32_t part_lmax_flags[kMcuMultiWgpMaxRows][kMcuMultiWgpParts]{};
+    uint32_t part_finite[kMcuMultiWgpMaxRows][kMcuMultiWgpParts]{};
+    double part_z[kMcuMultiWgpMaxRows][kMcuMultiWgpParts]{};
+    float part_gval[kMcuMultiWgpMaxRows][kMcuMultiWgpGumbelAttempts][kMcuMultiWgpParts]{};
+    int32_t part_gid[kMcuMultiWgpMaxRows][kMcuMultiWgpGumbelAttempts][kMcuMultiWgpParts]{};
+    uint32_t part_bc[kMcuMultiWgpMaxRows][kMcuMultiWgpGumbelAttempts][kMcuMultiWgpParts]{};
+    double part_bm[kMcuMultiWgpMaxRows][kMcuMultiWgpGumbelAttempts][kMcuMultiWgpParts]{};
+    int32_t row_cand_id[kMcuMultiWgpMaxRows][kMcuMultiWgpGumbelAttempts]{};
+    float row_cand_logit[kMcuMultiWgpMaxRows][kMcuMultiWgpGumbelAttempts]{};
+    float part_topk_val[kMcuMultiWgpMaxRows][kMcuMultiWgpTopKParts][kMcuMultiWgpTopKCap]{};
+    int32_t part_topk_id[kMcuMultiWgpMaxRows][kMcuMultiWgpTopKParts][kMcuMultiWgpTopKCap]{};
+    uint32_t part_topk_cnt[kMcuMultiWgpMaxRows][kMcuMultiWgpTopKParts]{};
+    uint32_t part_topk_overflow[kMcuMultiWgpMaxRows][kMcuMultiWgpTopKParts]{};
+};
+
+struct alignas(16) McuMultiWgpSamplingArgs {
+    const sampling::InWgpSamplingState* sampling_state = nullptr;
+    const int32_t* verify_tokens = nullptr;
+    const uint32_t* rows_ptr = nullptr;
+    McuMultiWgpSamplingScratch* scratch = nullptr;
+    uint32_t enabled = 0u;
+    uint32_t mode = 0u;
+    uint32_t parts = kMcuMultiWgpParts;
+    uint32_t max_rows = kMcuMultiWgpMaxRows;
 };
 
 struct alignas(16) McuMtpAcceptArgs;
@@ -362,6 +409,8 @@ struct alignas(16) McuMtpDraftStepArgs {
     uint32_t dyn_k_enabled = 0u;
     float margin_thresh = 0.0f;
     sampling::InWgpSamplingState* sampling_state = nullptr;
+    uint32_t verify_refine_full_vocab = 0u;
+    uint32_t reserved_pad = 0u;
 };
 
 struct alignas(16) McuMtpAcceptArgs {
@@ -411,6 +460,7 @@ struct alignas(16) McuMtpAcceptArgs {
     uint32_t max_drafts = 0u;
     uint32_t reserved_pad = 0u;
     sampling::InWgpSamplingState* sampling_state = nullptr;
+    McuMultiWgpSamplingArgs* multi_wgp_sampling = nullptr;
 };
 
 struct alignas(16) McuExl3B1RotateQuadArgs {

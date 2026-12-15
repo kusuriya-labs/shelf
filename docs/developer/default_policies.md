@@ -8,6 +8,8 @@ Verify / AllReduce / Megakernel / KV / Prefix Cache の性能改善を行った�
 
 ---
 
+Qwen4-35B-A3B の単一 GPU で使う GPU-MCU の選択は [環境変数の設定](../user/env_vars.md) に従う。既定の `SHELF_MCU=auto` はヘッドレスと確認できる `gfx1201` が対象で、常駐容量の検査を通った場合に使う。検証行数予算やドラフト数は変えない。
+
 ## 1. モデル系統 × GPU 数 × 並列構成ごとの既定値一覧
 
 | モデル系統 | GPU 数 / 構成 | `default_mtp_drafts (K)` | `auto_verify_budget (B)` | `k1_min / ar_min`（既定） | DFlash2 / DFly2 `B` 上限・`K` 上限 | `SHELF_TP_HIP_GRAPH_VERIFY` / Graph 既定 | Megakernel 既定 | 最終チューニング SHA・日付 | 今後の見直し候補 |

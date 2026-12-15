@@ -29,6 +29,8 @@ using f16x8_t = _Float16 __attribute__((ext_vector_type(8)));
 using f32x4_t = float __attribute__((ext_vector_type(4)));
 using f32x8_t = float __attribute__((ext_vector_type(8)));
 using u32x2_t = uint32_t __attribute__((ext_vector_type(2)));
+using u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
+using short2_t = short __attribute__((ext_vector_type(2)));
 using short4_t = short __attribute__((ext_vector_type(4)));
 using short8_t = short __attribute__((ext_vector_type(8)));
 using bf16x2_t = __bf16 __attribute__((ext_vector_type(2)));
@@ -60,6 +62,11 @@ __device__ __forceinline__ uint2 load_g_u2(ConstGlobalPtr<uint8_t> p) {
     return make_uint2(v[0], v[1]);
 }
 
+__device__ __forceinline__ uint4 load_g_u4_bf16(ConstGlobalPtr<bf16_t> p) {
+    const u32x4_t v = *reinterpret_cast<ConstGlobalPtr<u32x4_t>>(p);
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+
 __device__ __forceinline__ uint32_t load_nt_u32(ConstGlobalPtr<uint32_t> p) {
     return __builtin_nontemporal_load(p);
 }
@@ -67,6 +74,86 @@ __device__ __forceinline__ uint32_t load_nt_u32(ConstGlobalPtr<uint32_t> p) {
 __device__ __forceinline__ uint2 load_nt_u2(ConstGlobalPtr<uint8_t> p) {
     const u32x2_t v = __builtin_nontemporal_load(reinterpret_cast<ConstGlobalPtr<u32x2_t>>(p));
     return make_uint2(v[0], v[1]);
+}
+
+__device__ __forceinline__ uint4 load_nt_u4(ConstGlobalPtr<uint8_t> p) {
+    const u32x4_t v = __builtin_nontemporal_load(reinterpret_cast<ConstGlobalPtr<u32x4_t>>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+
+__device__ __forceinline__ uint4 load_nt_u4_bf16(ConstGlobalPtr<bf16_t> p) {
+    const u32x4_t v = __builtin_nontemporal_load(reinterpret_cast<ConstGlobalPtr<u32x4_t>>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+
+__device__ __forceinline__ float hc_fdot2_bf16(uint32_t a, uint32_t b, float acc) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_fdot2_f32_bf16(
+        __builtin_bit_cast(short2_t, a), __builtin_bit_cast(short2_t, b), acc, false);
+#else
+    acc = __fmaf_rn(__uint_as_float(a << 16u), __uint_as_float(b << 16u), acc);
+    return __fmaf_rn(__uint_as_float(a & 0xFFFF0000u), __uint_as_float(b & 0xFFFF0000u), acc);
+#endif
+}
+
+__device__ __forceinline__ uint32_t hc_i8x2_to_bf16x2_u32(int32_t a, int32_t b) {
+    const uint32_t fa = __float_as_uint(static_cast<float>(a));
+    const uint32_t fb = __float_as_uint(static_cast<float>(b));
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_perm(fb, fa, 0x07060302u);
+#else
+    return (fa >> 16u) | (fb & 0xFFFF0000u);
+#endif
+}
+
+__device__ __forceinline__ short8_t hc_unpack_i8x8_to_short8(uint32_t c0, uint32_t c1) {
+    const uint32_t b0 = hc_i8x2_to_bf16x2_u32(
+        static_cast<int8_t>(c0 & 0xFFu), static_cast<int8_t>((c0 >> 8u) & 0xFFu));
+    const uint32_t b1 = hc_i8x2_to_bf16x2_u32(
+        static_cast<int8_t>((c0 >> 16u) & 0xFFu), static_cast<int8_t>((c0 >> 24u) & 0xFFu));
+    const uint32_t b2 = hc_i8x2_to_bf16x2_u32(
+        static_cast<int8_t>(c1 & 0xFFu), static_cast<int8_t>((c1 >> 8u) & 0xFFu));
+    const uint32_t b3 = hc_i8x2_to_bf16x2_u32(
+        static_cast<int8_t>((c1 >> 16u) & 0xFFu), static_cast<int8_t>((c1 >> 24u) & 0xFFu));
+    return __builtin_bit_cast(short8_t, make_uint4(b0, b1, b2, b3));
+}
+
+__device__ __forceinline__ void hc_unpack_i8x16_to_bf16x2(uint4 w, uint32_t (&wb)[8]) {
+    wb[0] = hc_i8x2_to_bf16x2_u32(static_cast<int8_t>(w.x & 0xFFu),
+                                  static_cast<int8_t>((w.x >> 8u) & 0xFFu));
+    wb[1] = hc_i8x2_to_bf16x2_u32(static_cast<int8_t>((w.x >> 16u) & 0xFFu),
+                                  static_cast<int8_t>((w.x >> 24u) & 0xFFu));
+    wb[2] = hc_i8x2_to_bf16x2_u32(static_cast<int8_t>(w.y & 0xFFu),
+                                  static_cast<int8_t>((w.y >> 8u) & 0xFFu));
+    wb[3] = hc_i8x2_to_bf16x2_u32(static_cast<int8_t>((w.y >> 16u) & 0xFFu),
+                                  static_cast<int8_t>((w.y >> 24u) & 0xFFu));
+    wb[4] = hc_i8x2_to_bf16x2_u32(static_cast<int8_t>(w.z & 0xFFu),
+                                  static_cast<int8_t>((w.z >> 8u) & 0xFFu));
+    wb[5] = hc_i8x2_to_bf16x2_u32(static_cast<int8_t>((w.z >> 16u) & 0xFFu),
+                                  static_cast<int8_t>((w.z >> 24u) & 0xFFu));
+    wb[6] = hc_i8x2_to_bf16x2_u32(static_cast<int8_t>(w.w & 0xFFu),
+                                  static_cast<int8_t>((w.w >> 8u) & 0xFFu));
+    wb[7] = hc_i8x2_to_bf16x2_u32(static_cast<int8_t>((w.w >> 16u) & 0xFFu),
+                                  static_cast<int8_t>((w.w >> 24u) & 0xFFu));
+}
+
+__device__ __forceinline__ float hc_dot8_bf16x2_acc(uint4 a, uint4 b, float acc) {
+    acc = hc_fdot2_bf16(a.x, b.x, acc);
+    acc = hc_fdot2_bf16(a.y, b.y, acc);
+    acc = hc_fdot2_bf16(a.z, b.z, acc);
+    return hc_fdot2_bf16(a.w, b.w, acc);
+}
+
+__device__ __forceinline__ float hc_dot16_bf16x2(const uint32_t (&wb)[8], uint4 x0, uint4 x1) {
+    float acc = 0.0f;
+    acc = hc_fdot2_bf16(wb[0], x0.x, acc);
+    acc = hc_fdot2_bf16(wb[1], x0.y, acc);
+    acc = hc_fdot2_bf16(wb[2], x0.z, acc);
+    acc = hc_fdot2_bf16(wb[3], x0.w, acc);
+    acc = hc_fdot2_bf16(wb[4], x1.x, acc);
+    acc = hc_fdot2_bf16(wb[5], x1.y, acc);
+    acc = hc_fdot2_bf16(wb[6], x1.z, acc);
+    return hc_fdot2_bf16(wb[7], x1.w, acc);
 }
 
 __device__ __forceinline__ short8_t load_nt_s8(ConstGlobalPtr<bf16_t> p) {
@@ -1652,6 +1739,39 @@ __device__ __forceinline__ void rmsnorm_groups_bf16_all_ctas(
     grid_barrier(ctrl, next_epoch, tid);
 }
 
+__device__ __forceinline__ void hc_inject_partials_vec_m(
+    const runtime::WeightSlot& inject_w,
+    const bf16_t* normed_m,
+    float* q_scales,
+    uint32_t scale_off,
+    uint32_t m_count,
+    uint32_t cta,
+    uint32_t tid) {
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    if (cta < 64u && warp == 0u) {
+        const uint32_t row = cta >> 4u;
+        const uint32_t kblk = cta & 15u;
+        const uint32_t c = kblk * 512u + lane * 16u;
+        ConstGlobalPtr<bf16_t> wrow = as_global(
+            static_cast<const bf16_t*>(inject_w.payload.bf16.data) + static_cast<uint64_t>(row) * kW);
+        ConstGlobalPtr<bf16_t> nm_g = as_global(normed_m);
+        const uint4 w0 = load_nt_u4_bf16(wrow + c);
+        const uint4 w1 = load_nt_u4_bf16(wrow + c + 8u);
+#pragma clang loop unroll(disable)
+        for (uint32_t m = 0u; m < m_count; ++m) {
+            ConstGlobalPtr<bf16_t> nm = nm_g + static_cast<uint64_t>(m) * kW + c;
+            const uint4 x0 = load_g_u4_bf16(nm);
+            const uint4 x1 = load_g_u4_bf16(nm + 8u);
+            float acc = hc_dot8_bf16x2_acc(w0, x0, 0.0f);
+            acc = hc_dot8_bf16x2_acc(w1, x1, acc);
+#pragma unroll
+            for (uint32_t off = 16u; off > 0u; off >>= 1u) acc += __shfl_down(acc, off, 32);
+            if (lane == 0u) q_scales[scale_off + m * 64u + cta] = acc;
+        }
+    }
+}
+
 template <typename SharedT>
 __device__ __forceinline__ void hc_inject_partials(
     const runtime::WeightSlot& inject_w,
@@ -1682,6 +1802,28 @@ __device__ __forceinline__ void hc_inject_partials(
                 q_scales[512u + row * 16u + kblk] = bsum;
             }
         }
+        lds_barrier();
+    }
+}
+
+__device__ __forceinline__ void hc_inject_finish_warp_common(
+    const float* q_scales,
+    uint32_t scale_off,
+    bf16_t* inject_out,
+    uint32_t inject_stride,
+    uint32_t m,
+    uint32_t tid) {
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    if (warp < kHc && lane < 16u) {
+        float acc = q_scales[scale_off + m * 64u + warp * 16u + lane];
+#pragma unroll
+        for (uint32_t off = 8u; off > 0u; off >>= 1u) acc += __shfl_down(acc, off, 32);
+        if (lane == 0u) {
+            const float inj_bf = __bfloat162float(__float2bfloat16(acc)) *
+                                 (1.0f / static_cast<float>(kHc));
+            inject_out[m * inject_stride + warp] = to_bf16(2.0f / (1.0f + __expf(-inj_bf)));
+        }
     }
 }
 
@@ -1689,17 +1831,342 @@ __device__ __forceinline__ void hc_inject_finish_warp(
     const float* q_scales,
     bf16_t* inject_out,
     uint32_t tid) {
+    hc_inject_finish_warp_common(q_scales, 512u, inject_out, 256u, 0u, tid);
+}
+
+template <uint32_t kMaxM, bool kExact, typename SharedT>
+__device__ __forceinline__ void hc_down_fast_common_m(
+    const runtime::WeightSlot& lw,
+    const bf16_t* in_base,
+    bf16_t* out_base,
+    float* yprime_split,
+    uint32_t m_count,
+    SharedT& s,
+    uint32_t cta,
+    uint32_t tid) {
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
-    if (warp < kHc && lane < 16u) {
-        float acc = q_scales[512u + warp * 16u + lane];
+    const uint32_t sp = warp & 3u;
+    const bool is_i8 = uniform_bool(lw.format == kEncInt8W32);
+    ConstGlobalPtr<bf16_t> in_g = as_global(in_base);
+
+    if (cta < 128u) {
+        const uint32_t r = cta * 2u + (warp >> 2u);
+        float acc[kMaxM];
 #pragma unroll
-        for (uint32_t off = 8u; off > 0u; off >>= 1u) acc += __shfl_down(acc, off, 32);
-        if (lane == 0u) {
-            const float inj_bf = __bfloat162float(__float2bfloat16(acc)) *
-                                 (1.0f / static_cast<float>(kHc));
-            inject_out[warp] = to_bf16(2.0f / (1.0f + __expf(-inj_bf)));
+        for (uint32_t m_i = 0u; m_i < kMaxM; ++m_i) acc[m_i] = 0.0f;
+
+        if (is_i8) {
+            const uint32_t c0 = sp * 2048u + lane * 16u;
+            ConstGlobalPtr<uint8_t> wcodes = as_global(
+                static_cast<const uint8_t*>(lw.payload.block.codes) + static_cast<uint64_t>(r) * kW);
+            ConstGlobalPtr<uint16_t> wscales = as_global(
+                static_cast<const uint16_t*>(lw.payload.block.scales) + static_cast<uint64_t>(r) * 256u);
+            uint4 w_cur = load_nt_u4(wcodes + c0);
+            uint16_t s_cur = wscales[c0 >> 5u];
+#pragma clang loop unroll(disable)
+            for (uint32_t iter = 0u; iter < 4u; ++iter) {
+                const uint32_t c = c0 + iter * 512u;
+                uint4 w_nxt{};
+                uint16_t s_nxt = 0u;
+                if (iter + 1u < 4u) {
+                    const uint32_t cn = c + 512u;
+                    w_nxt = load_nt_u4(wcodes + cn);
+                    s_nxt = wscales[cn >> 5u];
+                }
+                uint32_t wb[8];
+                hc_unpack_i8x16_to_bf16x2(w_cur, wb);
+                const float sw = f16_bits_to_f32(s_cur);
+#pragma unroll
+                for (uint32_t m_i = 0u; m_i < kMaxM; ++m_i) {
+                    if (kExact || m_i < m_count) {
+                        ConstGlobalPtr<bf16_t> in_m = in_g + static_cast<uint64_t>(m_i) * kW + c;
+                        const uint4 x0 = load_g_u4_bf16(in_m);
+                        const uint4 x1 = load_g_u4_bf16(in_m + 8u);
+                        acc[m_i] = __fmaf_rn(hc_dot16_bf16x2(wb, x0, x1), sw, acc[m_i]);
+                    }
+                }
+                w_cur = w_nxt;
+                s_cur = s_nxt;
+            }
+        } else {
+            const uint32_t c0 = sp * 2048u + lane * 8u;
+            ConstGlobalPtr<bf16_t> wrow = as_global(
+                static_cast<const bf16_t*>(lw.payload.bf16.data) + static_cast<uint64_t>(r) * kW);
+            uint4 w_cur = load_nt_u4_bf16(wrow + c0);
+#pragma clang loop unroll(disable)
+            for (uint32_t iter = 0u; iter < 8u; ++iter) {
+                const uint32_t c = c0 + iter * 256u;
+                uint4 w_nxt{};
+                if (iter + 1u < 8u) {
+                    w_nxt = load_nt_u4_bf16(wrow + c + 256u);
+                }
+#pragma unroll
+                for (uint32_t m_i = 0u; m_i < kMaxM; ++m_i) {
+                    if (kExact || m_i < m_count) {
+                        const uint4 x0 = load_g_u4_bf16(
+                            in_g + static_cast<uint64_t>(m_i) * kW + c);
+                        acc[m_i] = hc_dot8_bf16x2_acc(w_cur, x0, acc[m_i]);
+                    }
+                }
+                w_cur = w_nxt;
+            }
         }
+
+#pragma unroll
+        for (uint32_t m_i = 0u; m_i < kMaxM; ++m_i) {
+            if (kExact || m_i < m_count) {
+#pragma unroll
+                for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+                    acc[m_i] += __shfl_down(acc[m_i], off, 32);
+                }
+                if (lane == 0u) s.red[m_i * 8u + warp] = acc[m_i];
+            }
+        }
+        lds_barrier();
+        if (tid < m_count * 2u) {
+            const uint32_t m_i = tid >> 1u;
+            const uint32_t sub = tid & 1u;
+            const uint32_t base = m_i * 8u + sub * 4u;
+            const float raw = __bfloat162float(__float2bfloat16(
+                s.red[base + 0u] + s.red[base + 1u] +
+                s.red[base + 2u] + s.red[base + 3u]));
+            const float v = raw * (1.0f / static_cast<float>(kHc));
+            out_base[m_i * 256u + cta * 2u + sub] = to_bf16(v / (1.0f + __expf(-v)));
+        }
+    }
+
+    if constexpr (kGrid < 128u) {
+        constexpr uint32_t kTailRows = 256u - kGrid * 2u;
+        constexpr uint32_t kTailTasks = kTailRows * 16u;
+        for (uint32_t w_task = warp * kGrid + cta; w_task < kTailTasks; w_task += kGrid * 8u) {
+            const uint32_t tail_idx = w_task >> 4u;
+            const uint32_t kblk = w_task & 15u;
+            const uint32_t tr = kGrid * 2u + tail_idx;
+            if (is_i8) {
+                const uint32_t c = kblk * 512u + lane * 16u;
+                ConstGlobalPtr<uint8_t> wcodes = as_global(
+                    static_cast<const uint8_t*>(lw.payload.block.codes) + static_cast<uint64_t>(tr) * kW);
+                ConstGlobalPtr<uint16_t> wscales = as_global(
+                    static_cast<const uint16_t*>(lw.payload.block.scales) + static_cast<uint64_t>(tr) * 256u);
+                const uint4 wv = load_nt_u4(wcodes + c);
+                const float sw = f16_bits_to_f32(wscales[c >> 5u]);
+                uint32_t wb[8];
+                hc_unpack_i8x16_to_bf16x2(wv, wb);
+#pragma clang loop unroll(disable)
+                for (uint32_t m_i = 0u; m_i < m_count; ++m_i) {
+                    ConstGlobalPtr<bf16_t> in_m = in_g + static_cast<uint64_t>(m_i) * kW + c;
+                    const uint4 x0 = load_g_u4_bf16(in_m);
+                    const uint4 x1 = load_g_u4_bf16(in_m + 8u);
+                    float d = hc_dot16_bf16x2(wb, x0, x1) * sw;
+#pragma unroll
+                    for (uint32_t off = 16u; off > 0u; off >>= 1u) d += __shfl_down(d, off, 32);
+                    if (lane == 0u) yprime_split[(m_i * kTailRows + tail_idx) * 16u + kblk] = d;
+                }
+            } else {
+                const uint32_t ca = kblk * 512u + lane * 8u;
+                const uint32_t cb = ca + 256u;
+                ConstGlobalPtr<bf16_t> wrow = as_global(
+                    static_cast<const bf16_t*>(lw.payload.bf16.data) + static_cast<uint64_t>(tr) * kW);
+                const uint4 wa = load_nt_u4_bf16(wrow + ca);
+                const uint4 wb_v = load_nt_u4_bf16(wrow + cb);
+#pragma clang loop unroll(disable)
+                for (uint32_t m_i = 0u; m_i < m_count; ++m_i) {
+                    ConstGlobalPtr<bf16_t> in_m = in_g + static_cast<uint64_t>(m_i) * kW;
+                    const uint4 xa = load_g_u4_bf16(in_m + ca);
+                    const uint4 xb = load_g_u4_bf16(in_m + cb);
+                    float d = hc_dot8_bf16x2_acc(wa, xa, 0.0f);
+                    d = hc_dot8_bf16x2_acc(wb_v, xb, d);
+#pragma unroll
+                    for (uint32_t off = 16u; off > 0u; off >>= 1u) d += __shfl_down(d, off, 32);
+                    if (lane == 0u) yprime_split[(m_i * kTailRows + tail_idx) * 16u + kblk] = d;
+                }
+            }
+        }
+    } else {
+        (void)yprime_split;
+    }
+}
+
+template <uint32_t kMaxM, bool kExact, typename SharedT>
+__device__ __forceinline__ void hc_up_mix_fast_common_m(
+    const runtime::WeightSlot& up_w,
+    const bf16_t* hc_low,
+    const float* yprime_split,
+    const bf16_t* normed,
+    const float* q_scales,
+    uint32_t scale_off,
+    bf16_t* inject_out,
+    uint32_t inject_stride,
+    bf16_t* mixed_out,
+    bool with_inject,
+    uint32_t m_count,
+    SharedT& s,
+    uint32_t cta,
+    uint32_t tid) {
+    short* hcl_lds = reinterpret_cast<short*>(s.u.exl3.accum);
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const bool is_i8 = uniform_bool(up_w.format == kEncInt8W32);
+
+    if constexpr (kGrid < 128u) {
+        constexpr uint32_t kMainRows = kGrid * 2u;
+        constexpr uint32_t kTailRows = 256u - kMainRows;
+        for (uint32_t m_i = 0u; m_i < m_count; ++m_i) {
+            if (tid < kMainRows) {
+                hcl_lds[m_i * 256u + tid] = static_cast<short>(hc_low[m_i * 256u + tid].data);
+            }
+        }
+        if (tid < kTailRows * 16u) {
+            const uint32_t tail_idx = tid >> 4u;
+            const uint32_t kblk = tid & 15u;
+            for (uint32_t m_i = 0u; m_i < m_count; ++m_i) {
+                float v = yprime_split[(m_i * kTailRows + tail_idx) * 16u + kblk];
+#pragma unroll
+                for (uint32_t off = 8u; off > 0u; off >>= 1u) v += __shfl_down(v, off, 16);
+                if (kblk == 0u) {
+                    const float raw = __bfloat162float(__float2bfloat16(v));
+                    const float scaled = raw * (1.0f / static_cast<float>(kHc));
+                    const bf16_t act = to_bf16(scaled / (1.0f + __expf(-scaled)));
+                    hcl_lds[m_i * 256u + kMainRows + tail_idx] = static_cast<short>(act.data);
+                }
+            }
+        }
+    } else {
+        (void)yprime_split;
+        for (uint32_t m_i = 0u; m_i < m_count; ++m_i) {
+            hcl_lds[m_i * 256u + tid] = static_cast<short>(hc_low[m_i * 256u + tid].data);
+        }
+    }
+    lds_barrier();
+
+    if (is_i8) {
+        const uint32_t half = lane >> 4u;
+        const uint32_t lane16 = lane & 15u;
+        const uint32_t k_off = lane16 * 16u;
+        const uint32_t g = lane16 >> 1u;
+        ConstGlobalPtr<uint8_t> wcodes_base = as_global(
+            static_cast<const uint8_t*>(up_w.payload.block.codes) + k_off);
+        ConstGlobalPtr<uint16_t> wscales_base = as_global(
+            static_cast<const uint16_t*>(up_w.payload.block.scales) + g);
+
+        auto run_col_i8 = [&](uint32_t i) __attribute__((always_inline)) {
+            float mix[kMaxM];
+#pragma unroll
+            for (uint32_t m_i = 0u; m_i < kMaxM; ++m_i) mix[m_i] = 0.0f;
+            uint4 w_cur = load_nt_u4(wcodes_base + static_cast<uint64_t>(i) * 256u);
+            uint16_t s_cur = wscales_base[static_cast<uint64_t>(i) * 8u];
+#pragma unroll
+            for (uint32_t h = 0u; h < kHc; ++h) {
+                uint4 w_nxt{};
+                uint16_t s_nxt = 0u;
+                if (h + 1u < kHc) {
+                    const uint64_t nr = static_cast<uint64_t>(h + 1u) * kH + i;
+                    w_nxt = load_nt_u4(wcodes_base + nr * 256u);
+                    s_nxt = wscales_base[nr * 8u];
+                }
+                uint32_t wb[8];
+                hc_unpack_i8x16_to_bf16x2(w_cur, wb);
+                const float sw = f16_bits_to_f32(s_cur);
+                const uint32_t r = h * kH + i;
+#pragma unroll
+                for (uint32_t m_i = 0u; m_i < kMaxM; ++m_i) {
+                    if (kExact || m_i < m_count) {
+                        const uint4 x0 = *reinterpret_cast<const uint4*>(hcl_lds + m_i * 256u + k_off);
+                        const uint4 x1 = *reinterpret_cast<const uint4*>(hcl_lds + m_i * 256u + k_off + 8u);
+                        float d = hc_dot16_bf16x2(wb, x0, x1) * sw;
+#pragma unroll
+                        for (uint32_t off = 8u; off > 0u; off >>= 1u) d += __shfl_down(d, off, 16);
+                        if (lane16 == 0u) {
+                            const bf16_t up_bf = to_bf16(d);
+                            const float gt = 1.0f / (1.0f + __expf(-bf16_ptr(&up_bf)));
+                            mix[m_i] = __fmaf_rn(gt, bf16_ptr(normed + m_i * kW + r), mix[m_i]);
+                        }
+                    }
+                }
+                w_cur = w_nxt;
+                s_cur = s_nxt;
+            }
+            if (lane16 == 0u) {
+#pragma unroll
+                for (uint32_t m_i = 0u; m_i < kMaxM; ++m_i) {
+                    if (kExact || m_i < m_count) {
+                        mixed_out[m_i * kH + i] = to_bf16(mix[m_i] * (1.0f / static_cast<float>(kHc)));
+                    }
+                }
+            }
+        };
+
+        const uint32_t i_main = (cta * 8u + warp) * 2u + half;
+        if (i_main < kH) run_col_i8(i_main);
+        if constexpr (kGrid * 16u < kH) {
+            constexpr uint32_t kMainCols = kGrid * 16u;
+            const uint32_t hw_id = (warp * 2u + half) * kGrid + cta;
+            for (uint32_t t = hw_id; kMainCols + t < kH; t += kGrid * 16u) {
+                run_col_i8(kMainCols + t);
+            }
+        }
+    } else {
+        ConstGlobalPtr<bf16_t> wbf_base = as_global(
+            static_cast<const bf16_t*>(up_w.payload.bf16.data) + lane * 8u);
+
+        auto run_col_bf16 = [&](uint32_t i) __attribute__((always_inline)) {
+            float mix[kMaxM];
+#pragma unroll
+            for (uint32_t m_i = 0u; m_i < kMaxM; ++m_i) mix[m_i] = 0.0f;
+            uint4 w_cur = load_nt_u4_bf16(wbf_base + static_cast<uint64_t>(i) * 256u);
+#pragma unroll
+            for (uint32_t h = 0u; h < kHc; ++h) {
+                uint4 w_nxt{};
+                if (h + 1u < kHc) {
+                    w_nxt = load_nt_u4_bf16(wbf_base + static_cast<uint64_t>((h + 1u) * kH + i) * 256u);
+                }
+                const uint32_t r = h * kH + i;
+#pragma unroll
+                for (uint32_t m_i = 0u; m_i < kMaxM; ++m_i) {
+                    if (kExact || m_i < m_count) {
+                        const uint4 xv = *reinterpret_cast<const uint4*>(hcl_lds + m_i * 256u + lane * 8u);
+                        float d = hc_dot8_bf16x2_acc(w_cur, xv, 0.0f);
+#pragma unroll
+                        for (uint32_t off = 16u; off > 0u; off >>= 1u) d += __shfl_down(d, off, 32);
+                        if (lane == 0u) {
+                            const bf16_t up_bf = to_bf16(d);
+                            const float gt = 1.0f / (1.0f + __expf(-bf16_ptr(&up_bf)));
+                            mix[m_i] = __fmaf_rn(gt, bf16_ptr(normed + m_i * kW + r), mix[m_i]);
+                        }
+                    }
+                }
+                w_cur = w_nxt;
+            }
+            if (lane == 0u) {
+#pragma unroll
+                for (uint32_t m_i = 0u; m_i < kMaxM; ++m_i) {
+                    if (kExact || m_i < m_count) {
+                        mixed_out[m_i * kH + i] = to_bf16(mix[m_i] * (1.0f / static_cast<float>(kHc)));
+                    }
+                }
+            }
+        };
+
+        const uint32_t gw = cta * 8u + warp;
+        if constexpr (kGrid == 128u) {
+            run_col_bf16(gw);
+            run_col_bf16(gw + 1024u);
+        } else {
+            constexpr uint32_t kFullWaves = kH / (kGrid * 8u);
+            constexpr uint32_t kMainCols = kFullWaves * (kGrid * 8u);
+            for (uint32_t wv = 0u; wv < kFullWaves; ++wv) {
+                run_col_bf16(wv * (kGrid * 8u) + gw);
+            }
+            const uint32_t w_id = warp * kGrid + cta;
+            for (uint32_t t = w_id; kMainCols + t < kH; t += kGrid * 8u) {
+                run_col_bf16(kMainCols + t);
+            }
+        }
+    }
+
+    if (with_inject && cta < m_count) {
+        hc_inject_finish_warp_common(q_scales, scale_off, inject_out, inject_stride, cta, tid);
     }
 }
 
@@ -5488,7 +5955,8 @@ __device__ __forceinline__ void rotg4_far_lru_run_batch(
 #include "qsa_indexer_batch.h"
 namespace shelf::kernel {
 
-template <KVCacheDType kKvDType, uint32_t kTpSize = 1u, bool kQsaWmma = true, bool kSkipPrep = false>
+template <KVCacheDType kKvDType, uint32_t kTpSize = 1u, bool kQsaWmma = true, bool kSkipPrep = false,
+          bool kMcuLocal = false>
 __device__ __forceinline__ void run_qsa_core_batch(
     const Qwen4_35bMegakernelArgs& args,
     const Qwen4_35bLayerDesc& ld,
@@ -6183,7 +6651,7 @@ __device__ __forceinline__ void run_qsa_core_batch(
     }
     }
 
-    if constexpr (kKvDType != KVCacheDType::BF16) {
+    if constexpr (!kMcuLocal && kKvDType != KVCacheDType::BF16) {
         if (args.far_lru.num_sets != 0u && args.k_rotg4_host_pool != nullptr) {
             rotg4_far_lru_run_batch(
                 args, ld.state_index, batch_n, active_lo, active_hi,
@@ -6295,7 +6763,7 @@ __device__ __forceinline__ void run_qsa_core_batch(
                 }
             }
         } else if constexpr (kQsaWmma) {
-            rotg4_wmma_attn_cta(
+            rotg4_wmma_attn_cta<kMcuLocal>(
                 args, ld, q_rot, attn_partials, cta, b, m, kv_head, slot,
                 visible_tok, complete, visible_blocks, all_vis,
                 sb_begin, sb_end, slot_valid, attn_scale, s, tid);

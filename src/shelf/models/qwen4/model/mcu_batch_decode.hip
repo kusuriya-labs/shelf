@@ -13,6 +13,7 @@
 #include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
+#include <shelf/runtime/gpu_mcu/mcu_policy.h>
 #include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
 #include <shelf/runtime/request_handle.h>
 #include <shelf/runtime/tp/tp_argmax.h>
@@ -259,6 +260,7 @@ struct McuBatchDecodeRuntime {
             mcu::kGpuMcuQwen4BatchDecodeBf16G124Symbol,
             mcu::kGpuMcuQwen4BatchDecodeFp8G124Symbol};
         const bool allow_single = mcu::mcu_batch_decode_min_rows() == 1u;
+        (void)mcu::resolve_runtime_mcu_policy(dev, /*emit_startup_log=*/true);
         bool use_shared_wgp = false;
         if (mcu::gpu_mcu_shared_wgp_env_enabled()) {
             auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuQwen4FsmDynamicLdsBytes);
