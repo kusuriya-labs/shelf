@@ -50,36 +50,45 @@ def make_meta(
 class TestMcuHsacoStaticSafety(unittest.TestCase):
     def test_valid_shared_wgp_128_residency_passes(self):
         arch = checker.ARCH_PROFILES["gfx1201"]
-        meta = make_meta("shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4_g128", vgpr=120, lds=12360)
+        meta = make_meta("shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4", vgpr=120, lds=12360)
         req = checker.infer_residency_requirement(meta.name, arch)
         self.assertIsNotNone(req)
-        self.assertEqual(req.mode, "shared_wgp")
+        self.assertEqual(req.mode, "shared_and_isolated")
         self.assertEqual(req.required_ctas, 128)
+        self.assertEqual(req.isolated_required_ctas, 124)
         viols, res = checker.check_kernel_residency_and_spills(meta, arch, req=req)
         self.assertEqual(viols, [])
         self.assertGreaterEqual(res.shared_wgp_worker_ctas, 128)
         self.assertGreaterEqual(res.shared_wgp_total_with_mcu, 129)
+        self.assertGreaterEqual(res.isolated_worker_ctas, 124)
 
     def test_valid_isolated_124_and_gfx1200_residency_passes(self):
         arch_r9700 = checker.ARCH_PROFILES["gfx1201"]
-        meta_124 = make_meta("shelf_gpu_mcu_qwen4_35b_verify_rotg4_g124", vgpr=141, lds=12360)
+        meta_124 = make_meta("shelf_gpu_mcu_shared_wgp_coop_v141", vgpr=141, lds=12360)
         req_124 = checker.infer_residency_requirement(meta_124.name, arch_r9700)
+        self.assertIsNotNone(req_124)
+        self.assertEqual(req_124.mode, "isolated_31wgp")
         viols, res = checker.check_kernel_residency_and_spills(meta_124, arch_r9700, req=req_124)
         self.assertEqual(viols, [])
         self.assertEqual(res.isolated_worker_ctas, 124)
 
         arch_1200 = checker.ARCH_PROFILES["gfx1200"]
-        meta_g128 = make_meta("shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4_g128", vgpr=120, lds=12360)
-        req_1200 = checker.infer_residency_requirement(meta_g128.name, arch_1200)
+        meta_unified = make_meta("shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4", vgpr=120, lds=12360)
+        req_1200 = checker.infer_residency_requirement(meta_unified.name, arch_1200)
+        self.assertIsNotNone(req_1200)
+        self.assertEqual(req_1200.mode, "shared_and_isolated")
+        self.assertEqual(req_1200.required_ctas, 64)
+        self.assertEqual(req_1200.isolated_required_ctas, 60)
         viols_1200, res_1200 = checker.check_kernel_residency_and_spills(
-            meta_g128, arch_1200, req=req_1200
+            meta_unified, arch_1200, req=req_1200
         )
         self.assertEqual(viols_1200, [])
         self.assertGreaterEqual(res_1200.shared_wgp_worker_ctas, 64)
+        self.assertGreaterEqual(res_1200.isolated_worker_ctas, 60)
 
     def test_fixture_1_vgpr_128_fails_shared_wgp_128_residency(self):
         arch = checker.ARCH_PROFILES["gfx1201"]
-        meta = make_meta("shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4_g128", vgpr=128, lds=12360)
+        meta = make_meta("shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4", vgpr=128, lds=12360)
         req = checker.infer_residency_requirement(meta.name, arch)
         viols, res = checker.check_kernel_residency_and_spills(meta, arch, req=req)
         self.assertEqual(res.ctas_per_wgp, 4)
@@ -182,7 +191,7 @@ amdhsa.kernels:
   - .group_segment_fixed_size: 12360
     .kernarg_segment_size: 264
     .max_flat_workgroup_size: 256
-    .name: shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4_g128
+    .name: shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4
     .private_segment_fixed_size: 0
     .sgpr_count: 107
     .sgpr_spill_count: 0
@@ -199,34 +208,41 @@ amdhsa.kernels:
         self.assertEqual(kernels[0].vgpr_count, 120)
         self.assertEqual(kernels[0].lds_size, 12360)
 
-    def test_batch_mtp_residency_shared_wgp_and_isolated_g124(self):
+    def test_unified_dynamic_grid_qwen4_coop_residency(self):
         arch = checker.ARCH_PROFILES["gfx1201"]
-        meta_ok = make_meta("shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_fp8", vgpr=120, lds=12872)
-        req_sh = checker.infer_residency_requirement(
-            meta_ok.name, arch, label="gpu_mcu_qwen4_batch_mtp_draft.elf.hsaco"
-        )
-        self.assertIsNotNone(req_sh)
-        self.assertEqual(req_sh.mode, "shared_wgp")
-        self.assertEqual(req_sh.required_ctas, 128)
-        viols_ok, _ = checker.check_kernel_residency_and_spills(meta_ok, arch, req=req_sh)
-        self.assertEqual(viols_ok, [])
+        for sym in (
+            "shelf_gpu_mcu_qwen4_35b_verify_rotg4",
+            "shelf_gpu_mcu_qwen4_35b_mtp_draft_fp8",
+            "shelf_gpu_mcu_qwen4_35b_batch_decode_single_rotg4",
+            "shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4",
+            "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_rotg4",
+            "shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_fp8",
+            "shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_rotg4",
+        ):
+            meta_ok = make_meta(sym, vgpr=120, lds=12872)
+            req = checker.infer_residency_requirement(meta_ok.name, arch)
+            self.assertIsNotNone(req, sym)
+            self.assertEqual(req.mode, "shared_and_isolated", sym)
+            self.assertEqual(req.required_ctas, 128, sym)
+            self.assertEqual(req.isolated_required_ctas, 124, sym)
+            viols_ok, res_ok = checker.check_kernel_residency_and_spills(meta_ok, arch, req=req)
+            self.assertEqual(viols_ok, [], sym)
+            self.assertGreaterEqual(res_ok.shared_wgp_worker_ctas, 128, sym)
+            self.assertGreaterEqual(res_ok.isolated_worker_ctas, 124, sym)
 
         meta_bad = make_meta("shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_rotg4", vgpr=128, lds=12400)
-        req_sh_v = checker.infer_residency_requirement(
+        req_v = checker.infer_residency_requirement(
             meta_bad.name, arch, label="shelf_gpu_mcu_qwen4_batch_mtp_draft_hsaco"
         )
-        self.assertIsNotNone(req_sh_v)
-        viols_bad, _ = checker.check_kernel_residency_and_spills(meta_bad, arch, req=req_sh_v)
+        self.assertIsNotNone(req_v)
+        viols_bad, _ = checker.check_kernel_residency_and_spills(meta_bad, arch, req=req_v)
         self.assertTrue(any("Shared-WGP" in v or "VGPR" in v for v in viols_bad))
 
-        meta_124 = make_meta("shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_rotg4", vgpr=143, lds=12400)
-        req_124 = checker.infer_residency_requirement(
-            meta_124.name, arch, label="gpu_mcu_qwen4_batch_mtp_draft_g124.elf.hsaco"
+        self.assertIsNone(
+            checker.infer_residency_requirement(
+                "shelf_gpu_mcu_qwen4_35b_batch_decode_finalize", arch
+            )
         )
-        self.assertIsNotNone(req_124)
-        self.assertEqual(req_124.mode, "isolated_31wgp")
-        viols_124, _ = checker.check_kernel_residency_and_spills(meta_124, arch, req=req_124)
-        self.assertEqual(viols_124, [])
 
     def test_noinline_device_helper_spin_loop_and_divergent_barrier_caught(self):
         bad_helper_spin = """
@@ -281,14 +297,14 @@ amdhsa.kernels:
     def test_pr64_a63b631e_sgpr_spill_regression(self):
         arch = checker.ARCH_PROFILES["gfx1201"]
         meta = make_meta(
-            "shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4_g128",
+            "shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4",
             vgpr=120,
             sgpr=107,
             sgpr_spill=1,
             lds=12360,
         )
         req = checker.infer_residency_requirement(
-            meta.name, arch, label="gpu_mcu_qwen4_batch_decode_g128.elf.hsaco"
+            meta.name, arch, label="gpu_mcu_qwen4_batch_decode.elf.hsaco"
         )
         viols, _ = checker.check_kernel_residency_and_spills(meta, arch, req=req)
         self.assertTrue(any("sgpr_spill_count=1" in v for v in viols))

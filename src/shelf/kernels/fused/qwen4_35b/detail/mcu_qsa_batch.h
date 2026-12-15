@@ -55,7 +55,7 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
         constexpr uint32_t qk_subs = q_heads + kv_heads;
         constexpr uint32_t p1_subs = qk_subs + 6u;
         const uint32_t p1_tasks = batch_n * p1_subs;
-        for (uint32_t t = cta; t < p1_tasks; t += kGrid) {
+        for (uint32_t t = cta; t < p1_tasks; t += active_grid()) {
             const uint32_t b = t / 24u;
             const uint32_t sub = t - b * p1_subs;
             const uint32_t m = unpack_qsa_active_m(active_lo, 0ull, b);
@@ -241,7 +241,7 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                     }
                 }
             }
-            if (t + kGrid < p1_tasks) lds_barrier();
+            if (t + active_grid() < p1_tasks) lds_barrier();
         }
     }
     grid_barrier(args.ctrl, next_epoch, tid);
@@ -586,11 +586,11 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
     } else if (overlap_ts) {
         qsa_coarse_score_rows_parallel(
             args, ld, shared_idx_q, ts_scores_buf, ts_row_stride,
-            ts_lo, 0ull, 0u, ts_wave0_n, cta - kv_ctas, kGrid - kv_ctas, s, tid);
+            ts_lo, 0ull, 0u, ts_wave0_n, cta - kv_ctas, active_grid() - kv_ctas, s, tid);
     } else if (overlap_os) {
         qsa_score_rows_parallel(
             args, ld, shared_idx_q, os_scores_buf, os_row_stride,
-            os_lo, 0ull, 0u, os_wave0_n, cta - kv_ctas, kGrid - kv_ctas, s, tid);
+            os_lo, 0ull, 0u, os_wave0_n, cta - kv_ctas, active_grid() - kv_ctas, s, tid);
     }
     grid_barrier(args.ctrl, next_epoch, tid);
 
@@ -605,7 +605,7 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
             const uint32_t wn = (ts_cnt - w0) < ts_step ? (ts_cnt - w0) : ts_step;
             qsa_coarse_score_rows_parallel(
                 args, ld, shared_idx_q, ts_scores_buf, ts_row_stride,
-                ts_lo, 0ull, w0, wn, cta, kGrid, s, tid);
+                ts_lo, 0ull, w0, wn, cta, active_grid(), s, tid);
             grid_barrier(args.ctrl, next_epoch, tid);
             qsa_multi_cta_topk_wave<1u>(
                 args, ts_scores_buf, ts_row_stride, topk_ws,
@@ -614,7 +614,7 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
         const uint32_t fine_row_stride = (((top_m + 1u) * 16u) + 31u) & ~31u;
         qsa_fine_score_rows_parallel(
             args, ld, shared_idx_q, yprime_u32, fine_row_stride,
-            ts_lo, 0ull, 0u, ts_cnt, cta, kGrid, s, tid);
+            ts_lo, 0ull, 0u, ts_cnt, cta, active_grid(), s, tid);
         grid_barrier(args.ctrl, next_epoch, tid);
         qsa_multi_cta_topk_wave<2u>(
             args, yprime_u32, fine_row_stride, topk_ws,
@@ -625,7 +625,7 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
         if (!overlap_os) {
             qsa_score_rows_parallel(
                 args, ld, shared_idx_q, os_scores_buf, os_row_stride,
-                os_lo, 0ull, 0u, os_wave0_n, cta, kGrid, s, tid);
+                os_lo, 0ull, 0u, os_wave0_n, cta, active_grid(), s, tid);
             grid_barrier(args.ctrl, next_epoch, tid);
         }
         if (os_max_vis > 2048u) {
@@ -652,7 +652,7 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
             const uint32_t wn = (os_cnt - w0) < step ? (os_cnt - w0) : step;
             qsa_score_rows_parallel(
                 args, ld, shared_idx_q, os_scores_buf, os_row_stride,
-                os_lo, 0ull, w0, wn, cta, kGrid, s, tid);
+                os_lo, 0ull, w0, wn, cta, active_grid(), s, tid);
             grid_barrier(args.ctrl, next_epoch, tid);
             if (os_max_vis > 2048u) {
                 qsa_multi_cta_topk_wave<0u>(
@@ -687,7 +687,7 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
     const uint32_t head_groups = uniform_u32(batch_n * 2u);
     constexpr bool scalar_single = kSingleDecode && kKvDType == KVCacheDType::ROTG4;
     static_assert(2u * kQwen4_35bAttnSplits <= kQwen4_35bGrid);
-    const QsaPhysSplit ps = qsa_phys_split(head_groups, uniform_u32(cta), kGrid);
+    const QsaPhysSplit ps = qsa_phys_split(head_groups, uniform_u32(cta), active_grid());
     const uint32_t q_sp = uniform_u32(ps.group);
     const uint32_t split = uniform_u32(ps.split);
     const uint32_t my_splits = uniform_u32(ps.splits);
@@ -875,7 +875,7 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
             }
         } else if constexpr (scalar_single) {
             for (uint32_t sp = split; sp < kQwen4_35bAttnSplits; sp += my_splits) {
-                rotg4_scalar_attn_cta<kTreeLeaf>(
+                rotg4_scalar_attn_cta<kTreeLeaf, true>(
                     args, ld, q_rot, attn_partials, kv_head * kQwen4_35bAttnSplits + sp, b, m, kv_head, slot,
                     visible_tok, complete, visible_blocks, all_vis,
                     sp * sel_cnt / kQwen4_35bAttnSplits, (sp + 1u) * sel_cnt / kQwen4_35bAttnSplits,
@@ -893,14 +893,14 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
     {
         constexpr uint32_t q_heads = 16u;
         constexpr uint32_t q_chunks = 32u;
-        const uint32_t partitions = scalar_single ? 2u * kQwen4_35bAttnSplits : kGrid;
+        const uint32_t partitions = scalar_single ? 2u * kQwen4_35bAttnSplits : active_grid();
         const uint32_t phys_splits = uniform_u32(partitions / head_groups);
         const uint32_t phys_rem = uniform_u32(partitions - head_groups * phys_splits);
         const uint32_t phys_big_ctas = uniform_u32(phys_rem * (phys_splits + 1u));
         const auto& w_out = args.weights[ld.w_attn3];
         const uint32_t warp = tid >> 5u;
         const uint32_t lane = tid & 31u;
-        for (uint32_t rt = cta; rt < batch_n * q_heads; rt += kGrid) {
+        for (uint32_t rt = cta; rt < batch_n * q_heads; rt += active_grid()) {
             const uint32_t b = rt >> 4u;
             const uint32_t reduce_qh = rt & 15u;
             const uint32_t kv_head = reduce_qh >> 3u;
@@ -971,7 +971,7 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                     if (lane == 0u) q_scales_dst[chunk] = qsc;
                 }
             }
-            if (rt + kGrid < batch_n * q_heads) lds_barrier();
+            if (rt + active_grid() < batch_n * q_heads) lds_barrier();
         }
     }
     grid_barrier(args.ctrl, next_epoch, tid);

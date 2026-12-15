@@ -79,7 +79,7 @@ __device__ __forceinline__ void mtp_rmsnorm_groups_m(
     uint32_t cta,
     uint32_t tid) {
     const uint32_t total = m_count * num_groups;
-    for (uint32_t idx = cta; idx < total; idx += kGrid) {
+    for (uint32_t idx = cta; idx < total; idx += active_grid()) {
         const uint32_t m = idx / num_groups;
         const uint32_t g = idx % num_groups;
         const bf16_t* src = in_base + static_cast<size_t>(m) * m_in_stride + static_cast<size_t>(g) * group_size;
@@ -112,7 +112,7 @@ __device__ __forceinline__ void mtp_hc_inject_partials(
     if (cta >= 64u) {
         const uint32_t total = m_count * kHc * 4u;
         const bool is_i8 = (iw.format == kEncInt8W32);
-        for (uint32_t idx = cta - 64u; idx < total; idx += (kGrid - 64u)) {
+        for (uint32_t idx = cta - 64u; idx < total; idx += (active_grid() - 64u)) {
             const uint32_t m = idx >> 4u;
             const uint32_t h = (idx >> 2u) & 3u;
             const uint32_t seg = idx & 3u;
@@ -168,7 +168,7 @@ __device__ __forceinline__ void mtp_hc_down_fast_sub4(
     const uint32_t sp = warp & 3u;
     const uint32_t c0 = sp * 2048u + lane * 8u;
     ConstGlobalPtr<bf16_t> in_g = as_global(in_base);
-    for (uint32_t rc = cta; rc < 128u; rc += kGrid) {
+    for (uint32_t rc = cta; rc < 128u; rc += active_grid()) {
         const uint32_t r = rc * 2u + (warp >> 2u);
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         if (lw.format == kEncInt8W32) {
@@ -307,7 +307,7 @@ __device__ __forceinline__ void mtp_hc_up_mix_fast_sub4(
     const short8_t xv1 = (m_count > 1u) ? *reinterpret_cast<const short8_t*>(hcl_lds + 1u * 256u + lane * 8u) : xv0;
     const short8_t xv2 = (m_count > 2u) ? *reinterpret_cast<const short8_t*>(hcl_lds + 2u * 256u + lane * 8u) : xv0;
     const short8_t xv3 = (m_count > 3u) ? *reinterpret_cast<const short8_t*>(hcl_lds + 3u * 256u + lane * 8u) : xv0;
-    for (uint32_t i = global_warp; i < kH; i += kGrid * 8u) {
+    for (uint32_t i = global_warp; i < kH; i += active_grid() * 8u) {
         float mix0 = 0.0f, mix1 = 0.0f, mix2 = 0.0f, mix3 = 0.0f;
         if (is_i8) {
             const uint2 wis[4] = {
@@ -670,7 +670,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
         const bool is_i8 = (ew.format == kEncInt8W32);
         const bf16_t* p_en = static_cast<const bf16_t*>(in_args.params[in_args.p_enorm].device_ptr);
         const bf16_t* p_hn = static_cast<const bf16_t*>(in_args.params[in_args.p_hnorm].device_ptr);
-        for (uint32_t idx = cta; idx < m_count; idx += kGrid) {
+        for (uint32_t idx = cta; idx < m_count; idx += active_grid()) {
             const int32_t tok = in_args.token_ids[idx];
             bf16_t* dst = sc_bf16(kQwen4_35bMtpOffEmbedNorm) + idx * kH;
             float acc = 0.0f;
@@ -751,7 +751,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
             const bf16_t* fe_base = static_cast<const bf16_t*>(w_fe.payload.bf16.data);
             const bf16_t* fh_base = static_cast<const bf16_t*>(w_fh.payload.bf16.data);
             const uint32_t global_warp = cta * 8u + warp;
-            for (uint32_t r = global_warp; r < kH; r += kGrid * 8u) {
+            for (uint32_t r = global_warp; r < kH; r += active_grid() * 8u) {
                 const bf16_t* fer = fe_base + static_cast<uint64_t>(r) * kH;
                 const bf16_t* fhr = fh_base + static_cast<uint64_t>(r) * kH;
                 for (uint32_t m0 = 0u; m0 < m_count; m0 += 4u) {
@@ -801,7 +801,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
             grid_barrier(in_args.ctrl, s.base_epoch, tid);
         } else {
             // EXL3 fallback for fc_embedding / fc_hidden
-            for (uint32_t gw = cta * 8u + warp; gw < 16u * m_count * (1u + kHc); gw += kGrid * 8u) {
+            for (uint32_t gw = cta * 8u + warp; gw < 16u * m_count * (1u + kHc); gw += active_grid() * 8u) {
                 const bool is_h = (gw >= 16u * m_count);
                 const uint32_t rel = is_h ? (gw - 16u * m_count) : gw;
                 const uint32_t row_id = rel >> 4u;
@@ -815,7 +815,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
                 }
             }
             grid_barrier(in_args.ctrl, s.base_epoch, tid);
-            for (uint32_t nb = cta; nb < 16u; nb += kGrid) {
+            for (uint32_t nb = cta; nb < 16u; nb += active_grid()) {
                 if (tid < m_count) {
                     s.u.exl3.q_base_lds[tid] = tid * 16u;
                     s.u.exl3.in_off_lds[tid] = tid * kH;
@@ -825,7 +825,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
                 mtp_exec_exl3_task(w_fe, 0u, nb, m_count, 0u, 16u, sc_qc(), sc_qs(),
                                    e_norm, nullptr, true, e_proj, nullptr, 128u, s, tid);
             }
-            for (uint32_t t = cta; t < 16u * kHc; t += kGrid) {
+            for (uint32_t t = cta; t < 16u * kHc; t += active_grid()) {
                 const uint32_t h = t >> 4u;
                 const uint32_t nb = t & 15u;
                 if (tid < m_count) {
@@ -838,7 +838,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
                                    h_norm, nullptr, true, hyper_a, nullptr, 128u, s, tid);
             }
             grid_barrier(in_args.ctrl, s.base_epoch, tid);
-            for (uint32_t idx = cta; idx < m_count * kHc; idx += kGrid) {
+            for (uint32_t idx = cta; idx < m_count * kHc; idx += active_grid()) {
                 const uint32_t m = idx >> 2u;
                 const uint32_t h = idx & 3u;
                 const bf16_t* ep = e_proj + m * kH;
@@ -874,7 +874,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
     // 4. Q / K / V projection pack (64 + 4 + 4 = 72 tasks <= 124 WG -> 1 wave!)
     {
         const uint32_t pq_count = 48u * m_count;
-        for (uint32_t gw = cta * 8u + warp; gw < pq_count; gw += kGrid * 8u) {
+        for (uint32_t gw = cta * 8u + warp; gw < pq_count; gw += active_grid() * 8u) {
             const uint32_t slot_id = gw / (16u * m_count);
             const uint32_t rel = gw % (16u * m_count);
             const uint32_t m = rel >> 4u;
@@ -889,7 +889,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
             }
         }
         grid_barrier(in_args.ctrl, s.base_epoch, tid);
-        for (uint32_t task = cta; task < 72u; task += kGrid) {
+        for (uint32_t task = cta; task < 72u; task += active_grid()) {
             uint32_t slot_id = 0u, nb = 0u, out_stride = 8192u;
             bf16_t* dst = sc_bf16(kQwen4_35bMtpAttnOffQproj);
             uint32_t tw_idx = in_args.w_q;
@@ -921,7 +921,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
         const uint32_t total_qk = m_count * (kMtpQHeads + kMtpKvHeads);
         const bf16_t* qnw = static_cast<const bf16_t*>(in_args.params[in_args.p_q_norm].device_ptr);
         const bf16_t* knw = static_cast<const bf16_t*>(in_args.params[in_args.p_k_norm].device_ptr);
-        for (uint32_t idx = cta; idx < total_qk; idx += kGrid) {
+        for (uint32_t idx = cta; idx < total_qk; idx += active_grid()) {
             const uint32_t m = idx / (kMtpQHeads + kMtpKvHeads);
             const uint32_t sub = idx % (kMtpQHeads + kMtpKvHeads);
             const bool is_k = (sub >= kMtpQHeads);
@@ -1014,7 +1014,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
         lds_barrier();
 
         const float attn_scale = 0.0625f;
-        for (uint32_t idx = cta; idx < total_attn; idx += kGrid) {
+        for (uint32_t idx = cta; idx < total_attn; idx += active_grid()) {
             const uint32_t sp = idx % splits;
             const uint32_t mh = idx / splits;
             const uint32_t m = mh / kMtpQHeads;
@@ -1117,7 +1117,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
         grid_barrier(in_args.ctrl, s.base_epoch, tid);
 
         if (splits > 1u) {
-            for (uint32_t mh = cta; mh < m_count * kMtpQHeads; mh += kGrid) {
+            for (uint32_t mh = cta; mh < m_count * kMtpQHeads; mh += active_grid()) {
                 const uint32_t m = mh / kMtpQHeads;
                 const uint32_t qh = mh % kMtpQHeads;
                 float gmax = -INFINITY;
@@ -1151,7 +1151,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
         const uint32_t o_nblocks = wo.rows >> 7u;
         const uint32_t o_ksplits = (wo.format != kEncBf16 && o_nblocks == 16u && o_kchunks == 32u) ? 7u : 1u;
         if (wo.format != kEncBf16) {
-            for (uint32_t gw = cta * 8u + warp; gw < m_count * o_kchunks; gw += kGrid * 8u) {
+            for (uint32_t gw = cta * 8u + warp; gw < m_count * o_kchunks; gw += active_grid() * 8u) {
                 const uint32_t m = gw / o_kchunks;
                 const uint32_t qkc = gw % o_kchunks;
                 quantize_128_chunk_suh(
@@ -1162,7 +1162,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
             grid_barrier(in_args.ctrl, s.base_epoch, tid);
         }
         float* yprime = sc_f32(kQwen4_35bMtpOffYprime);
-        for (uint32_t task = cta; task < o_nblocks * o_ksplits; task += kGrid) {
+        for (uint32_t task = cta; task < o_nblocks * o_ksplits; task += active_grid()) {
             const uint32_t nb = task % o_nblocks;
             const uint32_t sp = task / o_nblocks;
             const uint32_t kc0 = (sp * o_kchunks) / o_ksplits;
@@ -1183,7 +1183,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
 
         // 8. Attn HC Apply + fused O-proj reduce + MLP HC RMSNorm -> HyperB + Normed
         const bf16_t* mlp_nw = static_cast<const bf16_t*>(in_args.params[in_args.p_mlp_hc_norm].device_ptr);
-        for (uint32_t idx = cta; idx < m_count * kHc; idx += kGrid) {
+        for (uint32_t idx = cta; idx < m_count * kHc; idx += active_grid()) {
             const uint32_t m = idx >> 2u;
             const uint32_t h = idx & 3u;
             const bf16_t* raw = sc_bf16(kQwen4_35bMtpOffHyperA) + m * kW + h * kH;
@@ -1344,7 +1344,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
                 if (lane == 0u) in_args.verify_ctrl->shared_logit[m] = sg;
             }
         } else if (cta >= 80u && has_shared) {
-            for (uint32_t lc = cta - 80u; lc < m_count * 4u; lc += (kGrid - 80u)) {
+            for (uint32_t lc = cta - 80u; lc < m_count * 4u; lc += (active_grid() - 80u)) {
                 const uint32_t m = lc >> 2u;
                 const uint32_t hb = lc & 3u;
                 const bool is_up = (hb >= 2u);
@@ -1400,7 +1400,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
         const auto& wsd = in_args.weights[in_args.w_shared_down_proj];
         const uint32_t routed_pq = ucnt * 32u * m_count;
         const uint32_t shared_pq = has_shared ? (m_count * 4u) : 0u;
-        for (uint32_t gw = cta * 8u + warp; gw < routed_pq + shared_pq; gw += kGrid * 8u) {
+        for (uint32_t gw = cta * 8u + warp; gw < routed_pq + shared_pq; gw += active_grid() * 8u) {
             if (gw < routed_pq) {
                 const uint32_t pair = gw / (16u * m_count);
                 const uint32_t u = pair >> 1u;
@@ -1437,7 +1437,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
         // 13. Routed P1 + Shared P2
         const uint32_t routed_tasks = ucnt * 8u;
         const uint32_t shared_tasks = has_shared ? 16u : 0u;
-        for (uint32_t task = cta; task < routed_tasks + shared_tasks; task += kGrid) {
+        for (uint32_t task = cta; task < routed_tasks + shared_tasks; task += active_grid()) {
             if (task < routed_tasks) {
                 const uint32_t u = task >> 3u;
                 const uint32_t sub = task & 7u;
@@ -1483,7 +1483,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
         const auto& wd = in_args.weights[in_args.w_down_experts];
         if (wd.format != kEncBf16) {
             const uint32_t p2_pq = m_count * kTopK * 4u;
-            for (uint32_t gw = cta * 8u + warp; gw < p2_pq; gw += kGrid * 8u) {
+            for (uint32_t gw = cta * 8u + warp; gw < p2_pq; gw += active_grid() * 8u) {
                 const uint32_t ps = gw >> 2u;
                 const uint32_t qkc = gw & 3u;
                 const uint32_t pm = ps / kTopK;
@@ -1500,7 +1500,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
             grid_barrier(in_args.ctrl, s.base_epoch, tid);
         }
         const uint32_t p2_tasks = ucnt * 16u;
-        for (uint32_t task = cta; task < p2_tasks; task += kGrid) {
+        for (uint32_t task = cta; task < p2_tasks; task += active_grid()) {
             const uint32_t u = task >> 4u;
             const uint32_t nb = task & 15u;
             const uint32_t m_cnt = in_args.verify_ctrl->unique_pair_count[u];
@@ -1525,7 +1525,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
 
     // 15. MoE Combine + MLP HC Apply -> wide_hidden_out[0..m_count-1] + Mixer RMSNorm on last row!
     {
-        for (uint32_t idx = cta; idx < m_count * 8u; idx += kGrid) {
+        for (uint32_t idx = cta; idx < m_count * 8u; idx += active_grid()) {
             const uint32_t m = idx >> 3u;
             const uint32_t f = (idx & 7u) * kThreads + tid;
             float acc = 0.0f;
@@ -1545,7 +1545,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
         grid_barrier(in_args.ctrl, s.base_epoch, tid);
 
         const bf16_t* mixer_nw = static_cast<const bf16_t*>(in_args.params[in_args.p_mixer_norm].device_ptr);
-        for (uint32_t idx = cta; idx < m_count * kHc; idx += kGrid) {
+        for (uint32_t idx = cta; idx < m_count * kHc; idx += active_grid()) {
             const uint32_t m = idx >> 2u;
             const uint32_t h = idx & 3u;
             const bf16_t* raw = sc_bf16(kQwen4_35bMtpOffHyperB) + m * kW + h * kH;

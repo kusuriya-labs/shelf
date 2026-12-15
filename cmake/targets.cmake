@@ -651,17 +651,6 @@ shelf_embed_gpu_mcu_worker_hsaco(
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
 )
-shelf_embed_gpu_mcu_worker_hsaco(
-    qwen4_batch_mtp_draft_g124
-    src/shelf/kernels/fused/qwen4_35b/mcu_batch_mtp_draft.hip
-    shelf_qwen4
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/batch_mtp_abi.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/ple_gather.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
-)
 
 # Model weight loading entry for the qwen35 family: the one place that links both the
 # dense and the MoE loaders and picks between them.

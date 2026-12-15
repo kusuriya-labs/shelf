@@ -87,7 +87,7 @@ GpuMcuSharedWgpCapacity gpu_mcu_compute_shared_wgp_capacity(
         return r.threads_per_block == 256u && r.vgpr_count > 0u && r.vgpr_count <= 256u &&
                r.lds_bytes <= kGpuMcuR9700LdsPerWgpBytes && r.max_blocks_per_wgp > 0u;
     };
-    if (total_wgps != 32u || mcu_wgps != 1u || !valid(mcu_res) || !valid(worker_res)) {
+    if (total_wgps != kGpuMcuRequiredWgps || mcu_wgps != 1u || !valid(mcu_res) || !valid(worker_res)) {
         return out;
     }
 
@@ -117,24 +117,38 @@ GpuMcuSharedWgpCapacity gpu_mcu_compute_shared_wgp_capacity(
 
 bool gpu_mcu_coop_image_fits(
     int device, const GpuMcuWorkerImage& image,
-    std::initializer_list<const char*> symbols, uint32_t req_blocks,
-    const GpuMcuSharedWgpKernelResource* shared_fsm) {
+    std::span<const char* const> symbols, uint32_t req_blocks,
+    const GpuMcuSharedWgpKernelResource* shared_fsm,
+    uint32_t control_wgps) {
     hipDeviceProp_t prop{};
     int current = -1;
-    if (!image.data || !image.bytes || !symbols.size() || !req_blocks ||
+    if (!image.data || !image.bytes || symbols.empty() || !req_blocks || !control_wgps ||
         hipGetDevice(&current) != hipSuccess || current != device ||
         hipGetDeviceProperties(&prop, device) != hipSuccess ||
         !gpu_mcu_device_props_supported(prop)) return false;
+    const uint32_t total_wgps = static_cast<uint32_t>(prop.multiProcessorCount);
+    if (total_wgps <= control_wgps) return false;
     hipModule_t mod = nullptr;
     if (hipModuleLoadData(&mod, image.data) != hipSuccess) return false;
     const bool fits = std::all_of(symbols.begin(), symbols.end(), [&](const char* sym) {
         auto worker = gpu_mcu_query_hsaco_kernel_resource(mod, sym, 256u);
         if (!worker.ok()) return false;
-        if (!shared_fsm) return req_blocks <= 31u * worker.value().max_blocks_per_wgp;
+        if (!shared_fsm) {
+            return req_blocks <= (total_wgps - control_wgps) * worker.value().max_blocks_per_wgp;
+        }
         return gpu_mcu_compute_shared_wgp_capacity(
-            32u, 1u, *shared_fsm, worker.value(), req_blocks).safe_for_shared_wgp;
+            total_wgps, control_wgps, *shared_fsm, worker.value(), req_blocks).safe_for_shared_wgp;
     });
     return hipModuleUnload(mod) == hipSuccess && fits;
+}
+
+bool gpu_mcu_coop_image_fits(
+    int device, const GpuMcuWorkerImage& image,
+    std::initializer_list<const char*> symbols, uint32_t req_blocks,
+    const GpuMcuSharedWgpKernelResource* shared_fsm) {
+    return gpu_mcu_coop_image_fits(
+        device, image, std::span<const char* const>(symbols.begin(), symbols.size()),
+        req_blocks, shared_fsm, 1u);
 }
 
 Result<GpuMcuSharedWgpKernelResource> gpu_mcu_query_hsaco_kernel_resource(

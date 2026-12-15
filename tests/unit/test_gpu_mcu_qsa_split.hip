@@ -91,8 +91,8 @@ int main() {
     int devices = 0;
     if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) return 77;
     check_residency(ctx, mcu::gpu_mcu_qwen4_verify_image(),
-                    {mcu::kGpuMcuQwen4VerifyRotG4G124Symbol, mcu::kGpuMcuQwen4VerifyBf16G124Symbol,
-                     mcu::kGpuMcuQwen4VerifyFp8G124Symbol});
+                    {mcu::kGpuMcuQwen4VerifyRotG4Symbol, mcu::kGpuMcuQwen4VerifyBf16Symbol,
+                     mcu::kGpuMcuQwen4VerifyFp8Symbol});
     check_residency(ctx, mcu::gpu_mcu_qwen4_mtp_draft_image(), {mcu::kGpuMcuQwen4MtpDraftFp8Symbol});
     uint32_t* dev = nullptr;
     std::array<uint32_t, kCap + 2u> out{};

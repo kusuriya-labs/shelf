@@ -8,16 +8,6 @@ function(shelf_embed_gpu_mcu_worker_hsaco name source owner)
     if(name STREQUAL "micro_fsm")
         set(_optimization -Os)
     endif()
-    set(_extra_defs)
-    if(name STREQUAL "qwen4_batch_decode_g128")
-        list(APPEND _extra_defs -DSHELF_QWEN4_35B_BATCH_DECODE_G128=1)
-    elseif(name STREQUAL "qwen4_batch_decode_m16")
-        list(APPEND _extra_defs -DSHELF_QWEN4_35B_ACTIVE_GRID=124u)
-    elseif(name STREQUAL "qwen4_batch_mtp_draft")
-        list(APPEND _extra_defs -DSHELF_QWEN4_35B_ACTIVE_GRID=128)
-    elseif(name STREQUAL "qwen4_batch_mtp_draft_g124")
-        list(APPEND _extra_defs -DSHELF_QWEN4_35B_ACTIVE_GRID=124)
-    endif()
     if("${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h" IN_LIST ARGN)
         list(APPEND ARGN "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/qsa_indexer_batch.h")
     endif()
@@ -35,7 +25,6 @@ function(shelf_embed_gpu_mcu_worker_hsaco name source owner)
             ${_optimization}
             -DNDEBUG
             -DSHELF_GPU_MCU_HSACO=1
-            ${_extra_defs}
             -std=c++20
             --offload-arch=${_mcu_arch}
             --rocm-path=${SHELF_ROCM_ROOT}
@@ -65,7 +54,9 @@ endfunction()
 add_library(shelf_gpu_mcu STATIC
     src/shelf/runtime/gpu_mcu/infrastructure/aql.hip
     src/shelf/runtime/gpu_mcu/infrastructure/cu_partition.hip
+    src/shelf/runtime/gpu_mcu/infrastructure/worker_runtime.hip
     src/shelf/runtime/gpu_mcu/execution/micro_fsm.hip
+    src/shelf/runtime/gpu_mcu/execution/persistent_session.hip
     src/shelf/runtime/gpu_mcu/p2p/p2p_ring_setup.hip
     src/shelf/runtime/gpu_mcu/p2p/p2p_allreduce_mcu.hip
     src/shelf/runtime/gpu_mcu/mcu_policy.cpp
@@ -166,6 +157,7 @@ shelf_embed_gpu_mcu_worker_hsaco(
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_verify_body.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
 )
 
@@ -180,34 +172,12 @@ shelf_embed_gpu_mcu_worker_hsaco(
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
-)
-
-shelf_embed_gpu_mcu_worker_hsaco(
-    qwen4_batch_decode_g128
-    src/shelf/kernels/fused/qwen4_35b/mcu_verify_megakernel.hip
-    shelf_gpu_mcu
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_verify_body.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(
     qwen4_batch_decode_m16
-    src/shelf/kernels/fused/qwen4_35b/mcu_batch_decode_m16_megakernel.hip
-    shelf_gpu_mcu
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
-)
-
-shelf_embed_gpu_mcu_worker_hsaco(
-    qwen4_batch_decode_m16_g128
     src/shelf/kernels/fused/qwen4_35b/mcu_batch_decode_m16_megakernel.hip
     shelf_gpu_mcu
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"

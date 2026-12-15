@@ -300,6 +300,9 @@ public:
     bool valid() const noexcept { return host_state_ != nullptr; }
     bool launched() const noexcept { return launched_; }
     bool poisoned() const noexcept { return poisoned_; }
+#if !defined(SHELF_GPU_MCU_HSACO)
+    bool stop_failed() const noexcept { return stop_failed_; }
+#endif
 
     Status configure(const GpuMcuFsmConfig& config);
     Status start();

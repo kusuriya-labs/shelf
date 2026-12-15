@@ -160,17 +160,29 @@ void test_embedded_megakernels_audit(shelf_test::TestContext& ctx) {
                   0, probe, {mcu::kGpuMcuSharedWgpCoopV141Symbol}, 124u, nullptr),
               "real image rejects grid 128 and permits isolated grid 124");
     ctx.check(mcu::gpu_mcu_coop_image_fits(
-                  0, mcu::gpu_mcu_qwen4_batch_decode_g128_image(),
-                  {mcu::kGpuMcuQwen4BatchDecodeRotG4G128Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeBf16G128Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeFp8G128Symbol}, 128u, &fsm),
-              "production batch grid passes shared capacity gate");
+                  0, mcu::gpu_mcu_qwen4_batch_decode_image(),
+                  {mcu::kGpuMcuQwen4BatchDecodeSingleRotG4Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeRotG4Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeBf16Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeFp8Symbol}, 128u, &fsm) &&
+              mcu::gpu_mcu_coop_image_fits(
+                  0, mcu::gpu_mcu_qwen4_batch_decode_image(),
+                  {mcu::kGpuMcuQwen4BatchDecodeSingleRotG4Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeRotG4Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeBf16Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeFp8Symbol}, 124u, nullptr),
+              "production unified batch decode image passes both shared 128 and isolated 124 gates");
     ctx.check(mcu::gpu_mcu_coop_image_fits(
-                  0, mcu::gpu_mcu_qwen4_batch_decode_m16_g128_image(),
-                  {mcu::kGpuMcuQwen4BatchDecodeM16RotG4G128Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeM16Bf16G128Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeM16Fp8G128Symbol}, 128u, &fsm),
-              "production batch m16 grid passes shared capacity gate");
+                  0, mcu::gpu_mcu_qwen4_batch_decode_m16_image(),
+                  {mcu::kGpuMcuQwen4BatchDecodeM16RotG4Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeM16Bf16Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeM16Fp8Symbol}, 128u, &fsm) &&
+              mcu::gpu_mcu_coop_image_fits(
+                  0, mcu::gpu_mcu_qwen4_batch_decode_m16_image(),
+                  {mcu::kGpuMcuQwen4BatchDecodeM16RotG4Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeM16Bf16Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeM16Fp8Symbol}, 124u, nullptr),
+              "production unified batch decode m16 image passes both shared 128 and isolated 124 gates");
     auto inspect_image = [&](const char* tag, const mcu::GpuMcuWorkerImage& img,
                              std::initializer_list<const char*> syms, uint32_t req_grid,
                              bool expect_safe) {
@@ -199,33 +211,23 @@ void test_embedded_megakernels_audit(shelf_test::TestContext& ctx) {
     inspect_image("probe_worker_v141", mcu::gpu_mcu_worker_image(),
                   {mcu::kGpuMcuSharedWgpCoopV141Symbol}, 127u, true);
     inspect_image("qwen4_verify", mcu::gpu_mcu_qwen4_verify_image(),
-                  {mcu::kGpuMcuQwen4VerifyRotG4G124Symbol,
-                   mcu::kGpuMcuQwen4VerifyBf16G124Symbol,
-                   mcu::kGpuMcuQwen4VerifyFp8G124Symbol},
+                  {mcu::kGpuMcuQwen4VerifyRotG4Symbol,
+                   mcu::kGpuMcuQwen4VerifyBf16Symbol,
+                   mcu::kGpuMcuQwen4VerifyFp8Symbol},
                   128u, true);
     inspect_image("qwen4_mtp_draft", mcu::gpu_mcu_qwen4_mtp_draft_image(),
                   {mcu::kGpuMcuQwen4MtpDraftFp8Symbol}, 128u, true);
-    inspect_image("qwen4_batch_decode_single_g124", mcu::gpu_mcu_qwen4_batch_decode_image(),
-                  {mcu::kGpuMcuQwen4BatchDecodeSingleRotG4G124Symbol}, 124u, true);
-    inspect_image("qwen4_batch_decode_g124", mcu::gpu_mcu_qwen4_batch_decode_image(),
-                  {mcu::kGpuMcuQwen4BatchDecodeRotG4G124Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeBf16G124Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeFp8G124Symbol},
-                  124u, true);
-    inspect_image("qwen4_batch_decode_g128", mcu::gpu_mcu_qwen4_batch_decode_g128_image(),
-                  {mcu::kGpuMcuQwen4BatchDecodeRotG4G128Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeBf16G128Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeFp8G128Symbol},
+    inspect_image("qwen4_batch_decode_single", mcu::gpu_mcu_qwen4_batch_decode_image(),
+                  {mcu::kGpuMcuQwen4BatchDecodeSingleRotG4Symbol}, 128u, true);
+    inspect_image("qwen4_batch_decode", mcu::gpu_mcu_qwen4_batch_decode_image(),
+                  {mcu::kGpuMcuQwen4BatchDecodeRotG4Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeBf16Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeFp8Symbol},
                   128u, true);
-    inspect_image("qwen4_batch_decode_m16_g124", mcu::gpu_mcu_qwen4_batch_decode_m16_image(),
-                  {mcu::kGpuMcuQwen4BatchDecodeM16RotG4G124Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeM16Bf16G124Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeM16Fp8G124Symbol},
-                  124u, true);
-    inspect_image("qwen4_batch_decode_m16_g128", mcu::gpu_mcu_qwen4_batch_decode_m16_g128_image(),
-                  {mcu::kGpuMcuQwen4BatchDecodeM16RotG4G128Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeM16Bf16G128Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeM16Fp8G128Symbol},
+    inspect_image("qwen4_batch_decode_m16", mcu::gpu_mcu_qwen4_batch_decode_m16_image(),
+                  {mcu::kGpuMcuQwen4BatchDecodeM16RotG4Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeM16Bf16Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeM16Fp8Symbol},
                   128u, true);
 }
 

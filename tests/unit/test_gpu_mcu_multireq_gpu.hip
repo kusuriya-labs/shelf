@@ -40,10 +40,10 @@ void test_hsaco_residency() {
         return;
     }
     const char* mega_syms[] = {
-        mcu::kGpuMcuQwen4BatchDecodeSingleRotG4G124Symbol,
-        mcu::kGpuMcuQwen4BatchDecodeRotG4G124Symbol,
-        mcu::kGpuMcuQwen4BatchDecodeBf16G124Symbol,
-        mcu::kGpuMcuQwen4BatchDecodeFp8G124Symbol,
+        mcu::kGpuMcuQwen4BatchDecodeSingleRotG4Symbol,
+        mcu::kGpuMcuQwen4BatchDecodeRotG4Symbol,
+        mcu::kGpuMcuQwen4BatchDecodeBf16Symbol,
+        mcu::kGpuMcuQwen4BatchDecodeFp8Symbol,
     };
     for (const char* sym : mega_syms) {
         hipFunction_t fn = nullptr;
@@ -52,11 +52,11 @@ void test_hsaco_residency() {
         }
         int blocks = 0;
         const hipError_t rc = hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, 256, 0);
-        std::printf("[residency] %s blocks_per_wgp=%d grid=%u\n", sym, blocks, mcu::kMultiReqR9700MaxCoopGrid);
-        q4m::check(rc == hipSuccess && blocks > 0 &&
+        std::printf("[residency] %s blocks_per_wgp=%d grid=%u/128\n", sym, blocks, mcu::kMultiReqR9700MaxCoopGrid);
+        q4m::check(rc == hipSuccess && blocks >= 5 &&
                        mcu::kMultiReqR9700WorkerWgps * static_cast<uint32_t>(blocks) >=
                            mcu::kMultiReqR9700MaxCoopGrid,
-                   "batch decode megakernel fits 31-WGP cooperative grid (124)");
+                   "batch decode megakernel fits both isolated 124 and shared-WGP 128 cooperative grids");
     }
     for (const char* aux_sym : {mcu::kGpuMcuQwen4BatchDecodeFinalizeSymbol,
                                 mcu::kGpuMcuQwen4BatchLmHeadInt8W32Symbol,
@@ -78,45 +78,23 @@ void test_hsaco_residency() {
     q4m::check(img_m16.data != nullptr && img_m16.bytes > 0u, "batch decode m16 HSACO embedded");
     hipModule_t mod_m16 = nullptr;
     if (q4m::context.check(hipModuleLoadData(&mod_m16, img_m16.data) == hipSuccess, "load batch decode m16 HSACO")) {
-        for (const char* sym : {mcu::kGpuMcuQwen4BatchDecodeM16RotG4G124Symbol,
-                                mcu::kGpuMcuQwen4BatchDecodeM16Bf16G124Symbol,
-                                mcu::kGpuMcuQwen4BatchDecodeM16Fp8G124Symbol}) {
+        for (const char* sym : {mcu::kGpuMcuQwen4BatchDecodeM16RotG4Symbol,
+                                mcu::kGpuMcuQwen4BatchDecodeM16Bf16Symbol,
+                                mcu::kGpuMcuQwen4BatchDecodeM16Fp8Symbol}) {
             hipFunction_t fn = nullptr;
             if (!q4m::context.check(hipModuleGetFunction(&fn, mod_m16, sym) == hipSuccess,
-                                    "resolve m16 g124 megakernel symbol")) {
+                                    "resolve m16 megakernel symbol")) {
                 continue;
             }
             int blocks = 0;
             const hipError_t rc = hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, 256, 0);
-            std::printf("[residency] %s blocks_per_wgp=%d grid=%u\n", sym, blocks, mcu::kMultiReqR9700MaxCoopGrid);
-            q4m::check(rc == hipSuccess && blocks > 0 &&
+            std::printf("[residency] %s blocks_per_wgp=%d grid=%u/128\n", sym, blocks, mcu::kMultiReqR9700MaxCoopGrid);
+            q4m::check(rc == hipSuccess && blocks >= 5 &&
                            mcu::kMultiReqR9700WorkerWgps * static_cast<uint32_t>(blocks) >=
                                mcu::kMultiReqR9700MaxCoopGrid,
-                       "batch decode m16 g124 megakernel fits 31-WGP cooperative grid (124)");
+                       "batch decode m16 megakernel fits both isolated 124 and shared-WGP 128 cooperative grids");
         }
         q4m::check(hipModuleUnload(mod_m16) == hipSuccess, "unload batch decode m16 HSACO");
-    }
-
-    const auto img_m16_g128 = mcu::gpu_mcu_qwen4_batch_decode_m16_g128_image();
-    q4m::check(img_m16_g128.data != nullptr && img_m16_g128.bytes > 0u, "batch decode m16 g128 HSACO embedded");
-    hipModule_t mod_m16_g128 = nullptr;
-    if (q4m::context.check(hipModuleLoadData(&mod_m16_g128, img_m16_g128.data) == hipSuccess,
-                           "load batch decode m16 g128 HSACO")) {
-        for (const char* sym : {mcu::kGpuMcuQwen4BatchDecodeM16RotG4G128Symbol,
-                                mcu::kGpuMcuQwen4BatchDecodeM16Bf16G128Symbol,
-                                mcu::kGpuMcuQwen4BatchDecodeM16Fp8G128Symbol}) {
-            hipFunction_t fn = nullptr;
-            if (!q4m::context.check(hipModuleGetFunction(&fn, mod_m16_g128, sym) == hipSuccess,
-                                    "resolve m16 g128 megakernel symbol")) {
-                continue;
-            }
-            int blocks = 0;
-            const hipError_t rc = hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, 256, 0);
-            std::printf("[residency] %s blocks_per_wgp=%d grid=128\n", sym, blocks);
-            q4m::check(rc == hipSuccess && blocks >= 5,
-                       "batch decode m16 g128 megakernel achieves >=5 blocks/WGP for shared WGP");
-        }
-        q4m::check(hipModuleUnload(mod_m16_g128) == hipSuccess, "unload batch decode m16 g128 HSACO");
     }
 }
 

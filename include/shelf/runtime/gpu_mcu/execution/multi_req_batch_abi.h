@@ -33,32 +33,20 @@ inline constexpr uint32_t kMultiReqMaxPleHeads = 64u;
 inline constexpr uint32_t kMultiReqMaxPleTail = 8u;
 inline constexpr uint32_t kMultiReqKvFreeListCap = 64u;
 
-inline constexpr const char* kGpuMcuQwen4BatchDecodeSingleRotG4G124Symbol =
-    "shelf_gpu_mcu_qwen4_35b_batch_decode_single_rotg4_g124";
-inline constexpr const char* kGpuMcuQwen4BatchDecodeRotG4G124Symbol =
-    "shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4_g124";
-inline constexpr const char* kGpuMcuQwen4BatchDecodeBf16G124Symbol =
-    "shelf_gpu_mcu_qwen4_35b_batch_decode_bf16_g124";
-inline constexpr const char* kGpuMcuQwen4BatchDecodeFp8G124Symbol =
-    "shelf_gpu_mcu_qwen4_35b_batch_decode_fp8_g124";
-inline constexpr const char* kGpuMcuQwen4BatchDecodeRotG4G128Symbol =
-    "shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4_g128";
-inline constexpr const char* kGpuMcuQwen4BatchDecodeBf16G128Symbol =
-    "shelf_gpu_mcu_qwen4_35b_batch_decode_bf16_g128";
-inline constexpr const char* kGpuMcuQwen4BatchDecodeFp8G128Symbol =
-    "shelf_gpu_mcu_qwen4_35b_batch_decode_fp8_g128";
-inline constexpr const char* kGpuMcuQwen4BatchDecodeM16RotG4G124Symbol =
-    "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_rotg4_g124";
-inline constexpr const char* kGpuMcuQwen4BatchDecodeM16Bf16G124Symbol =
-    "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_bf16_g124";
-inline constexpr const char* kGpuMcuQwen4BatchDecodeM16Fp8G124Symbol =
-    "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_fp8_g124";
-inline constexpr const char* kGpuMcuQwen4BatchDecodeM16RotG4G128Symbol =
-    "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_rotg4_g128";
-inline constexpr const char* kGpuMcuQwen4BatchDecodeM16Bf16G128Symbol =
-    "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_bf16_g128";
-inline constexpr const char* kGpuMcuQwen4BatchDecodeM16Fp8G128Symbol =
-    "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_fp8_g128";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeSingleRotG4Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_single_rotg4";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeRotG4Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeBf16Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_bf16";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeFp8Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_fp8";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeM16RotG4Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_rotg4";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeM16Bf16Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_bf16";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeM16Fp8Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_fp8";
 inline constexpr const char* kGpuMcuQwen4BatchDecodeFinalizeSymbol =
     "shelf_gpu_mcu_qwen4_35b_batch_decode_finalize";
 inline constexpr const char* kGpuMcuQwen4BatchLmHeadInt8W32Symbol =
@@ -75,9 +63,7 @@ inline constexpr const char* kGpuMcuQwen4BatchLoopStepSymbol =
     "shelf_gpu_mcu_qwen4_35b_batch_decode_loop_step";
 
 GpuMcuWorkerImage gpu_mcu_qwen4_batch_decode_image();
-GpuMcuWorkerImage gpu_mcu_qwen4_batch_decode_g128_image();
 GpuMcuWorkerImage gpu_mcu_qwen4_batch_decode_m16_image();
-GpuMcuWorkerImage gpu_mcu_qwen4_batch_decode_m16_g128_image();
 
 #if defined(__HIPCC__)
 #define SHELF_GPU_MCU_HD __host__ __device__

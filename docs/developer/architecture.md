@@ -141,6 +141,7 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   共通の `StagedH2DUploader` は既定で 16 MiB のスロットを 2 個使う。各転送の完了イベントをストリームのデバイスで記録し、完了を確認してからスロットを再利用・解放する。pinned メモリが不足した場合はヒープ上のスロットを使い、転送ごとにストリームを同期する。
   ロードスコープはスレッド単位で外側のアップローダーを再利用する。複数スレッドで共有するアップローダーはスロットの操作を直列化する。
   EXL3 の expert グループではコード列を先行して転送し、各 expert の `suh`、`svh`、マーカーをそれぞれ連続した領域に集めて転送してから重みを返す。
+- `shelf_gpu_mcu` は model 非依存の GPU-MCU 実行基盤。AQL キュー・CU 分割・共有／隔離 WGP 自動選択（`worker_runtime`）・常駐 FSM ライフサイクル共通セッション（`persistent_session`）・P2P リング・実行ポリシー解決（`mcu_policy`）と埋め込み HSACO ビューを持つ（具体 family を参照しない）
 - `shelf_runtime` は model 非依存の共通 runtime。Executor / ContinuousBatcher /
   DFlash2 spec decode / `ISpecDrafter` / spec state 操作 / request 処理 / token budget /
   prefix cache / decode backend / TP / pipeline parallel / graph / program / `IProgramPass` /

@@ -86,10 +86,9 @@ GPU-MCU は 2 つの CU パーティションモードを持つ。
 - **総協調収容容量**: `total_coop_capacity = 31 × exclusive_blocks + 1 × shared_blocks`
   （保守的上限は 5 ブロック構成で `31×5+3 = 158`、4 ブロック構成で `31×4+3 = 127`）
 
-共有 WGP が成立しない（`shared_blocks == 0` または `req_blocks > total_coop_capacity`）場合の挙動はランタイムごとに異なる。
+共有 WGP が成立しない（`shared_blocks == 0` または `req_blocks > total_coop_capacity`）場合や `SHELF_MCU_SHARED_WGP=0` 指定時は、共通ヘルパー `gpu_mcu_select_coop_grid`（`worker_runtime.h`）が自動的に制御用 1 WGP を隔離した `N-1` WGP 構成（R9700 では 31 WGP × 4 CTA = 124 CTA、28 WGP SKU では 27 WGP × 4 CTA = 108 CTA）へフォールバックし、単一の動的グリッド対応 HSACO へ `active_grid` を渡して起動する。
 
-- **Batch Decode（`mcu_batch_decode.hip`）**: 1 WGP 隔離へフォールバックし、31 WGP × 4 CTA の 124 CTA イメージ群を再検査する。
-- **MTP（`mcu_mtp_verify.hip`）**: 128 CTA を維持するため、隔離側（31 WGP）で 128 CTA が収まらない場合は起動を拒否する。
+- **MTP Verify（`mcu_mtp_verify.hip`）・Batch Decode（`mcu_batch_decode.hip`）・Batch MTP（`mcu_batch_mtp.hip`）**: 3 経路すべてが共通の `GpuMcuWorkerSubstrate` / `GpuMcuPersistentSession` と単一動的グリッド HSACO を使い、共有 `N`-WGP（128 CTA）と隔離 `N-1`-WGP（124 CTA）を自動切替する。将来の高 VGPR（`>= 168`）または大 LDS（`>= 64 KiB`）カーネルや他 WGP 数 SKU でも、`N-1` WGP 隔離フォールバックによりデッドロックを回避する。
 
 ---
 
@@ -262,9 +261,9 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 **対象**: 単一 GPU・純粋 Decode（2〜16 要求、`SHELF_MCU_BATCH_DECODE_MIN_ROWS=1` で 1 要求も含む）・KV dtype `ROTG4` / `BF16` / `FP8_E4M3`。
 **主要ファイル**: `src/shelf/models/qwen4/model/mcu_batch_decode.hip`, `mcu_batch_decode_megakernel.hip`, `mcu_batch_decode_m16_megakernel.hip`, `mcu_batch_lm_head.hip`, `src/shelf/runtime/continuous_batcher.cpp`。
 
-- **カーネル経路の分離**:
-  - 1〜4 行: 軽量経路（1〜2 行は dot 積、3〜4 行は WMMA）。共有 WGP 時は 2〜4 行で 128 CTA、1 行は全 32 WGP 有効のまま 124 CTA で計算順を統一。
-  - 5〜16 行: 16 行 WMMA 経路（`m16_g128` / `m16_g124`）。
+- **カーネル経路の分離（単一動的グリッド HSACO）**:
+  - 1〜4 行: `detail/mcu_verify_body.h` を `mcu_verify_megakernel.hip` と共有する `qwen4_batch_decode` HSACO（`dotM<1..4>`・40 層の HC 融合・VGPR=120）。共有 WGP では 128 CTA、隔離時は 124 CTA で動的実行し、`c=1` ROTG4 は 64 分割スカラー経路で両グリッド同一の縮約順を保つ。
+  - 5〜16 行: 16 行 WMMA 経路の単一動的グリッド `qwen4_batch_decode_m16` HSACO（共有 128 CTA / 隔離 124 CTA）。
 - **3 種の出力層テールモード（`BatchTailMode`）**:
   1. `HeadScreenExl3`: 6 bpw EXL3 LM Head + Bit3 HeadScreen（5〜16 行は WMMA、`max_unique ≤ 1024`）
   2. `Int8W32`: INT8-W32 LM Head（1〜4 行はスカラ、5〜16 行は WMMA、最大 216 CTA）
@@ -315,7 +314,7 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 
 ### 6.2 HSACO 静的埋め込みと `spill=0` 強制
 
-- **ビルド埋め込み（`cmake/gpu_mcu/substrate.cmake`, `embed.cmake`）**: 合計 **22 個の単独 `.elf.hsaco`**（`worker_image.cpp` へ 21 個、`p2p_ring_setup.hip` へ `p2p_allreduce_mcu` 1 個）を `-x hip --cuda-device-only --no-gpu-bundle-output -DSHELF_GPU_MCU_HSACO=1 --offload-arch=gfx1201` でビルドし（`micro_fsm` は `-Os`、他は `-O3`）、`alignas(64)` の C++ バイト配列 `.inc` として静的埋め込みする。全イメージパスは `build/gpu_mcu_images.txt` へ出力される。
+- **ビルド埋め込み（`cmake/gpu_mcu/substrate.cmake`, `cmake/targets.cmake`, `embed.cmake`）**: 合計 **21 個の単独 `.elf.hsaco`**（`worker_image.cpp` へ 19 個、`p2p_ring_setup.hip` へ `p2p_allreduce_mcu` 1 個、`mcu_batch_mtp.hip` へ `qwen4_batch_mtp_draft` 1 個）を `-x hip --cuda-device-only --no-gpu-bundle-output -DSHELF_GPU_MCU_HSACO=1 --offload-arch=gfx1201` でビルドし（`micro_fsm` は `-Os`、他は `-O3`）、`alignas(64)` の C++ バイト配列 `.inc` として静的埋め込みする。`*_g124` / `*_g128` の二重 HSACO は動的グリッド対応により一本化済みで、全イメージパスは `build/gpu_mcu_images.txt` へ出力される。
 - **レジスタスピルゼロ検査（`tools/check_kernel_spills.py`）**: 全製品 `.hip.o` および `gpu_mcu_images.txt` の全 `.hsaco` を `llvm-readelf --notes` で解析し、全カーネルについて以下 4 条件を CI / ビルドゲートで強制する。
   - `.vgpr_spill_count == 0`
   - `.sgpr_spill_count == 0`
@@ -342,14 +341,14 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 
 | 区分 | 主なファイルパス | 役割 |
 |---|---|---|
-| **Public ABI / 基盤ヘッダ** | `include/shelf/runtime/gpu_mcu/infrastructure/` (`aql.h`, `retained_packet.h`, `mcu_chain.h`, `cu_partition.h`, `completion.h`, `device_completion.h`, `worker_image.h`, `fsm_worker.h`, `wall_clock.h`) | AQL・Doorbell・Chain・CU 分割・完了同期・HSACO ビュー |
-| **実行契約・バインディング** | `include/shelf/runtime/gpu_mcu/execution/` (`fsm_contract.h`, `micro_fsm.h`, `multi_req_batch_abi.h`, `multi_req_batch_options.h`), `binding/` (`kernarg_source_contract.h`, `plan_binding_contract.h`) | FSM 命令セット・状態・バッチデコード ABI・動的バインディング |
+| **Public ABI / 基盤ヘッダ** | `include/shelf/runtime/gpu_mcu/infrastructure/` (`aql.h`, `retained_packet.h`, `mcu_chain.h`, `cu_partition.h`, `worker_runtime.h`, `completion.h`, `device_completion.h`, `worker_image.h`, `fsm_worker.h`, `wall_clock.h`) | AQL・Doorbell・Chain・CU 分割・共有／隔離グリッド自動選択・完了同期・HSACO ビュー |
+| **実行契約・バインディング** | `include/shelf/runtime/gpu_mcu/execution/` (`fsm_contract.h`, `micro_fsm.h`, `persistent_session.h`, `multi_req_batch_abi.h`, `multi_req_batch_options.h`, `batch_mtp_abi.h`), `binding/` (`kernarg_source_contract.h`, `plan_binding_contract.h`) | FSM 命令セット・常駐セッション共通ヘルパー・バッチデコード／バッチ MTP ABI・動的バインディング |
 | **P2P / Sampling ABI** | `include/shelf/runtime/gpu_mcu/p2p/` (`p2p_barrier_abi.h`, `p2p_allreduce_mcu.h`), `sampling/` (`in_wgp_*.h`), `workers/moe_exl3_abi.h` | P2P バリア・Presence/DRY/JSON DFA・ワーカー引数 ABI |
-| **基盤・FSM 実装** | `src/shelf/runtime/gpu_mcu/infrastructure/` (`aql.hip`, `cu_partition.hip`, `worker_image.cpp`, `worker_probe.hip`, `wall_clock.cpp`), `execution/` (`micro_fsm.hip`, `detail/micro_fsm_*.h`, `detail/mcu_log.h`) | HSA/HIP 操作、常駐 FSM 本体、In-WGP ルーター、ホスト制御 |
+| **基盤・FSM 実装** | `src/shelf/runtime/gpu_mcu/infrastructure/` (`aql.hip`, `cu_partition.hip`, `worker_runtime.hip`, `worker_image.cpp`, `worker_probe.hip`, `wall_clock.cpp`), `execution/` (`micro_fsm.hip`, `persistent_session.hip`, `detail/micro_fsm_*.h`, `detail/mcu_log.h`) | HSA/HIP 操作、共有／隔離 WGP 構築、常駐 FSM 本体、共通セッション管理、In-WGP ルーター |
 | **P2P 実装** | `src/shelf/runtime/gpu_mcu/p2p/` (`p2p_ring_setup.hip`, `p2p_allreduce_mcu.hip`) | BAR1 P2P リング構築、ワンショット融合・永続デーモンカーネル |
-| **モデル・推論ランタイム統合** | `src/shelf/models/qwen4/model/` (`mcu_mtp_verify.hip`, `mcu_batch_decode.hip`, `mcu_tp_p2p.hip`), `src/shelf/inference/execution/mcu_moe_dispatch.hip`, `src/shelf/engine/serve.hip`, `src/shelf/runtime/continuous_batcher.cpp` | MTP 自律ループ、Batch Decode、TP=2 オーバーラップ、動的 MoE、`shelf-server` 切替、Banker 予約 |
-| **専用メガカーネル** | `src/shelf/kernels/fused/qwen4_35b/` (`mcu_verify_megakernel.hip`, `mtp_draft_megakernel.hip`, `mcu_batch_decode_megakernel.hip`, `mcu_batch_decode_m16_megakernel.hip`, `mcu_batch_lm_head.hip`) | Verify / Draft / Batch Decode / Batch LM Head カーネル群 |
-| **ビルド・検証・形式証明** | `cmake/gpu_mcu/` (`substrate.cmake`, `embed.cmake`), `tools/check_kernel_spills.py`, `tools/check_lean_hygiene.py`, `formal/gpu_mcu/` | 22 HSACO ビルド埋め込み、`spill=0` 検査、Lean 4 証明と `shelf-mcu-cert` |
+| **モデル・推論ランタイム統合** | `src/shelf/models/qwen4/model/` (`mcu_mtp_verify.hip`, `mcu_batch_decode.hip`, `mcu_batch_mtp.hip`, `mcu_tp_p2p.hip`), `src/shelf/inference/execution/mcu_moe_dispatch.hip`, `src/shelf/engine/serve.hip`, `src/shelf/runtime/continuous_batcher.cpp` | MTP 自律ループ、Batch Decode、Batch MTP、TP=2 オーバーラップ、動的 MoE、`shelf-server` 切替、Banker 予約 |
+| **専用メガカーネル** | `src/shelf/kernels/fused/qwen4_35b/` (`detail/mcu_verify_body.h`, `mcu_verify_megakernel.hip`, `mtp_draft_megakernel.hip`, `mcu_batch_decode_megakernel.hip`, `mcu_batch_decode_m16_megakernel.hip`, `mcu_batch_mtp_draft.hip`, `mcu_batch_lm_head.hip`) | 動的グリッド Verify / Draft / Batch Decode / Batch MTP / Batch LM Head カーネル群 |
+| **ビルド・検証・形式証明** | `cmake/gpu_mcu/` (`substrate.cmake`, `embed.cmake`), `tools/check_kernel_spills.py`, `scripts/check_mcu_hsaco_static_safety.py`, `tools/check_lean_hygiene.py`, `formal/gpu_mcu/` | 21 HSACO ビルド埋め込み、`spill=0`・静的常駐検査、Lean 4 証明と `shelf-mcu-cert` |
 
 ---
 

@@ -11,8 +11,7 @@ namespace shelf::kernel {
 namespace {
 
 static_assert(::shelf::runtime::gpu_mcu::kMultiReqPrimaryMaxConcurrency == 16u);
-static_assert(kGrid == ::shelf::runtime::gpu_mcu::kMultiReqR9700MaxCoopGrid ||
-              kGrid == kQwen4_35bGrid);
+static_assert(kGrid == kQwen4_35bGrid);
 
 __device__ __forceinline__ void rotate_out_128_bf16_m(
     const float* yprime_m,
@@ -84,7 +83,7 @@ __device__ __forceinline__ void rmsnorm_strided_groups_m(
     uint32_t cta,
     uint32_t tid) {
     const uint32_t total = m_count * num_groups;
-    for (uint32_t idx = cta; idx < total; idx += kGrid) {
+    for (uint32_t idx = cta; idx < total; idx += active_grid()) {
         const uint32_t m = idx / num_groups;
         const uint32_t g = idx % num_groups;
         const bf16_t* xi = input_base + static_cast<size_t>(m) * m_in_stride + g * group_size;
@@ -148,7 +147,7 @@ __device__ __forceinline__ void hc_inject_partials_m(
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
     const uint32_t total = m_count * 64u;
-    for (uint32_t idx = cta; idx < total; idx += kGrid) {
+    for (uint32_t idx = cta; idx < total; idx += active_grid()) {
         const uint32_t m = idx >> 6u;
         const uint32_t u = idx & 63u;
         const uint32_t row = u >> 4u;
@@ -242,7 +241,7 @@ __device__ __forceinline__ void hc_mix_reduce_m(
     uint32_t tid) {
     const uint32_t mix_tasks = m_count * 8u;
     const uint32_t total_tasks = mix_tasks + (finish_inject ? m_count : 0u);
-    for (uint32_t idx = cta; idx < total_tasks; idx += kGrid) {
+    for (uint32_t idx = cta; idx < total_tasks; idx += active_grid()) {
         if (idx < mix_tasks) {
             const uint32_t m = idx >> 3u;
             const uint32_t i = (idx & 7u) * kThreads + tid;
@@ -291,7 +290,7 @@ __device__ __forceinline__ void run_ple_tail_batch(
         ple_m(0u, kQwen4_35bVerifyPleOffQueryNorm), kQwen4_35bVerifyPleTokStride / 2u,
         m_count, kHc, kH, args.eps, args.ctrl, next_epoch, s, cta, tid);
 
-    for (uint32_t idx = cta; idx < m_count * kHc; idx += kGrid) {
+    for (uint32_t idx = cta; idx < m_count * kHc; idx += active_grid()) {
         const uint32_t m = idx >> 2u;
         const uint32_t h = idx & 3u;
         const bf16_t* kp = ple_m(m, kQwen4_35bVerifyPleOffKeyNorm) + h * kH;
@@ -310,7 +309,7 @@ __device__ __forceinline__ void run_ple_tail_batch(
     }
     grid_barrier(args.ctrl, next_epoch, tid);
 
-    for (uint32_t idx = cta; idx < m_count * 8u; idx += kGrid) {
+    for (uint32_t idx = cta; idx < m_count * 8u; idx += active_grid()) {
         const uint32_t m = idx >> 3u;
         const uint32_t i = (idx & 7u) * kThreads + tid;
         const bf16_t* ple_val = ple_m(m, kQwen4_35bVerifyPleOffVal);
@@ -332,7 +331,7 @@ __device__ __forceinline__ void run_ple_tail_batch(
         m_count, kHc, kH, args.eps, args.ctrl, next_epoch, s, cta, tid);
 
     const uint32_t run_count = args.verify_ctrl->run_count;
-    for (uint32_t tc = cta; tc < run_count * 32u; tc += kGrid) {
+    for (uint32_t tc = cta; tc < run_count * 32u; tc += active_grid()) {
         const uint32_t r_idx = tc >> 5u;
         const uint32_t run_slot = args.verify_ctrl->run_slot[r_idx];
         if (run_slot >= args.ple_conv_max_sequences || args.ple_conv_state_base == nullptr) continue;
@@ -367,7 +366,7 @@ __device__ __forceinline__ void run_ple_tail_batch(
     }
     grid_barrier(args.ctrl, next_epoch, tid);
 
-    for (uint32_t mc = cta; mc < m_count * 32u; mc += kGrid) {
+    for (uint32_t mc = cta; mc < m_count * 32u; mc += active_grid()) {
         const uint32_t m = mc >> 5u;
         const uint32_t ch = (mc & 31u) * kThreads + tid;
         const float out_val = __bfloat162float(__float2bfloat16(
@@ -406,7 +405,7 @@ __device__ __forceinline__ void run_gdn_conv_batch(
          args.weights[ld.w_attn1].rows == kQwen4_35bGdnValFeat)
             ? 32u
             : 0u;
-    for (uint32_t tc = cta; tc < conv_tasks + z_tasks; tc += kGrid) {
+    for (uint32_t tc = cta; tc < conv_tasks + z_tasks; tc += active_grid()) {
         if (tc < conv_tasks) {
             const uint32_t r_idx = tc >> 5u;
             const uint32_t sub_cta = tc & (conv_ctas - 1u);
@@ -505,7 +504,7 @@ __device__ __forceinline__ void run_gdn_rec_batch(
     };
     const uint32_t run_count = args.verify_ctrl->run_count;
     constexpr uint32_t gdn_rec_ctas = gdn_val_heads * 4u;
-    for (uint32_t gr = cta; gr < run_count * gdn_rec_ctas; gr += kGrid) {
+    for (uint32_t gr = cta; gr < run_count * gdn_rec_ctas; gr += active_grid()) {
         const uint32_t r_idx = gr >> 7u;
         const uint32_t g_cta = gr & (gdn_rec_ctas - 1u);
         const uint32_t run_slot = args.verify_ctrl->run_slot[r_idx];
@@ -677,7 +676,7 @@ __device__ __forceinline__ void run_gdn_gate_batch(
     const uint32_t total_g = m_count * gdn_val_heads;
     const uint32_t warp_g = tid >> 5u;
     const uint32_t lane_g = tid & 31u;
-    for (uint32_t g_cta = cta * 8u + warp_g; g_cta < total_g; g_cta += kGrid * 8u) {
+    for (uint32_t g_cta = cta * 8u + warp_g; g_cta < total_g; g_cta += active_grid() * 8u) {
         const uint32_t m = g_cta >> 5u;
         const uint32_t v_head = g_cta & (gdn_val_heads - 1u);
         const float* rv = gdn_f32(m, kQwen4_35bVerifyGdnOffRec) + v_head * 128u;
@@ -844,7 +843,7 @@ __device__ __forceinline__ void bf16_linear_all_ctas_m(
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
     const uint32_t global_warp = cta * 8u + warp;
-    for (uint32_t r = global_warp; r < n; r += kGrid * 8u) {
+    for (uint32_t r = global_warp; r < n; r += active_grid() * 8u) {
         const bf16_t* wrow = is_i8 ? nullptr : (wmat + static_cast<uint64_t>(r) * k);
         const uint8_t* wc_row = is_i8 ? (wc_mat + static_cast<uint64_t>(r) * k) : nullptr;
         const __half* ws_row = is_i8 ? (ws_mat + static_cast<uint64_t>(r) * scale_stride) : nullptr;
@@ -943,7 +942,7 @@ __device__ __forceinline__ void hc_down_wmma_m16(
     const bool m_ok = (lane_low4 < m_count);
     ConstGlobalPtr<bf16_t> xrow = in_g + static_cast<uint64_t>(m_ok ? lane_low4 : 0u) * kW;
 
-    for (uint32_t vcta = cta; vcta < 128u; vcta += kGrid) {
+    for (uint32_t vcta = cta; vcta < 128u; vcta += active_grid()) {
         const uint32_t out_tile = vcta >> 3u;
         const uint32_t cta_ks = vcta & 7u;
         const uint32_t tile_row0 = out_tile * 16u;
@@ -1073,7 +1072,7 @@ __device__ __forceinline__ void hc_up_mix_wmma_m16(
     const bool m_ok = (lane_low4 < m_count);
     ConstGlobalPtr<bf16_t> xrow = hcl_g + static_cast<uint64_t>(m_ok ? lane_low4 : 0u) * 256u;
 
-    for (uint32_t vcta = cta; vcta < 128u; vcta += kGrid) {
+    for (uint32_t vcta = cta; vcta < 128u; vcta += active_grid()) {
         const uint32_t i_base = vcta * 16u;
         const uint32_t tile_row0 = h * kH + i_base;
         const uint32_t w_row_idx = tile_row0 + lane_low4;
@@ -1496,27 +1495,27 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
             if (!valid_rows) return;
             if (args.final_hidden_out != nullptr) {
                 const uint32_t total = 8u * m_count;
-                for (uint32_t b = blockIdx.x; b < total; b += kGrid) {
+                for (uint32_t b = blockIdx.x; b < total; b += active_grid()) {
                     args.final_hidden_out[b * kThreads + tid] = bf16_t{0};
                 }
             }
             if (args.wide_hidden_out != nullptr) {
                 const uint32_t total = 32u * m_count;
-                for (uint32_t b = blockIdx.x; b < total; b += kGrid) {
+                for (uint32_t b = blockIdx.x; b < total; b += active_grid()) {
                     args.wide_hidden_out[b * kThreads + tid] = bf16_t{0};
                 }
             }
             for (uint32_t t = 0u; t < kQwen4_35bMaxTaps; ++t) {
                 if (args.tap_outputs[t] != nullptr) {
                     const uint32_t total = 8u * m_count;
-                    for (uint32_t b = blockIdx.x; b < total; b += kGrid) {
+                    for (uint32_t b = blockIdx.x; b < total; b += active_grid()) {
                         args.tap_outputs[t][b * kThreads + tid] = bf16_t{0};
                     }
                 }
             }
             return;
         }
-        for (uint32_t eb = blockIdx.x; eb < 8u * m_count; eb += kGrid) {
+        for (uint32_t eb = blockIdx.x; eb < 8u * m_count; eb += active_grid()) {
             const uint32_t m = eb >> 3u;
             const uint32_t c = (eb & 7u) * kThreads + tid;
             const int32_t tok = args.token_ids[m];
@@ -1766,7 +1765,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
                 case 10u: {
                     float* const ar_f32_10 =
                         reinterpret_cast<float*>(args.scratch + kQwen4_35bVerifyOffYprime);
-                    for (uint32_t idx = cta; idx < m_p * kHc; idx += kGrid) {
+                    for (uint32_t idx = cta; idx < m_p * kHc; idx += active_grid()) {
                         const uint32_t m = idx >> 2u;
                         const uint32_t h = idx & 3u;
                         const bf16_t* raw = sc_bf16(h_cur_off_fn()) + m * kW + h * kH;
@@ -1869,7 +1868,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
                 }
                 case 11u: {
                     if (is_final_mixer && args.wide_hidden_out != nullptr && (loop_flags & 2u) == 0u) {
-                        for (uint32_t cb = cta; cb < 32u * m_p; cb += kGrid) {
+                        for (uint32_t cb = cta; cb < 32u * m_p; cb += active_grid()) {
                             args.wide_hidden_out[cb * kThreads + p_tid] =
                                 sc_bf16(h_cur_off_fn())[cb * kThreads + p_tid];
                         }
@@ -1976,7 +1975,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
                             if (lane == 0u) args.verify_ctrl->shared_logit[m] = sg_acc;
                         }
                     } else if (cta >= 80u && ld.w_shared_gate_proj != runtime::kNoWeight) {
-                        for (uint32_t lc = cta - 80u; lc < m_p * 4u; lc += (kGrid - 80u)) {
+                        for (uint32_t lc = cta - 80u; lc < m_p * 4u; lc += (active_grid() - 80u)) {
                             const uint32_t m = lc >> 2u;
                             const uint32_t half_blk = (lc & 3u);
                             const bool is_up = (half_blk >= 2u);
@@ -2010,8 +2009,8 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
                         group_verify_routes<false>(*args.verify_ctrl, s.u.routes, m_p,
                                                    args.expert_begin, args.local_experts, tid_r);
                         if (p_tid == 0u) {
-                            __scoped_atomic_store_n(&args.ctrl->queue_p1, kGrid, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-                            __scoped_atomic_store_n(&args.ctrl->queue_p2, kGrid, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                            __scoped_atomic_store_n(&args.ctrl->queue_p1, active_grid(), __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                            __scoped_atomic_store_n(&args.ctrl->queue_p2, active_grid(), __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                         }
                     } else if (cta >= 1u && cta <= 8u && ld.w_shared_gate_proj != runtime::kNoWeight) {
                         const bool is_up = (cta >= 5u);
@@ -2047,7 +2046,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
                         (ld.w_shared_down_proj != runtime::kNoWeight &&
                          args.weights[ld.w_shared_down_proj].format != kEncBf16) ? (m_p * 4u) : 0u;
                     const uint32_t total_pq = total_routed_pq + total_sd_pq;
-                    for (uint32_t gw = cta * 8u + warp; gw < total_pq; gw += kGrid * 8u) {
+                    for (uint32_t gw = cta * 8u + warp; gw < total_pq; gw += active_grid() * 8u) {
                         if (gw < total_routed_pq) {
                             const uint32_t pair_slot = gw >> 5u;
                             const uint32_t rem = gw & 31u;
@@ -2093,7 +2092,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
                         constexpr uint32_t p2_chunks = kMoeNb;
                         constexpr uint32_t p2_shift = kP2ChunkShift;
                         const uint32_t total_p2_pq = m_p * kTopK * p2_chunks;
-                        for (uint32_t gw = cta * 8u + warp; gw < total_p2_pq; gw += kGrid * 8u) {
+                        for (uint32_t gw = cta * 8u + warp; gw < total_p2_pq; gw += active_grid() * 8u) {
                             const uint32_t pair_slot = gw >> p2_shift;
                             const uint32_t kc = gw & (p2_chunks - 1u);
                             const uint32_t m = pair_slot >> 3u;
@@ -2126,7 +2125,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
                         !next_is_final &&
                         (args.layers[li + 1u].has_ple != 0u && args.ple_external != nullptr);
                     if (!next_has_ple) {
-                        for (uint32_t idx = cta; idx < m_p * kHc; idx += kGrid) {
+                        for (uint32_t idx = cta; idx < m_p * kHc; idx += active_grid()) {
                             const uint32_t m = idx >> 2u;
                             const uint32_t h = idx & 3u;
                             const uint32_t b0 = p_tid * 4u;
@@ -2188,7 +2187,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
                         }
                         loop_flags |= 2u;
                     } else {
-                        for (uint32_t idx = cta; idx < m_p * 8u; idx += kGrid) {
+                        for (uint32_t idx = cta; idx < m_p * 8u; idx += active_grid()) {
                             const uint32_t m = idx >> 3u;
                             const uint32_t f = (idx & 7u) * kThreads + p_tid;
                             const bf16_t* ro_m = routed_out + m * kTopK * kH;
@@ -2214,7 +2213,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
                     loop_flags ^= 1u;
                     if (ld.tap_index < kQwen4_35bMaxTaps &&
                         args.tap_outputs[ld.tap_index] != nullptr) {
-                        for (uint32_t idx = cta; idx < m_p * 8u; idx += kGrid) {
+                        for (uint32_t idx = cta; idx < m_p * 8u; idx += active_grid()) {
                             const uint32_t m = idx >> 3u;
                             const uint32_t f = (idx & 7u) * kThreads + p_tid;
                             const bf16_t* h_layer = sc_bf16(h_cur_off_fn()) + m * kW + f;
@@ -2239,7 +2238,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
             if (pq_count > 0u) {
                 const uint32_t warp = p_tid >> 5u;
                 const uint32_t lane = p_tid & 31u;
-                for (uint32_t gw = cta * 8u + warp; gw < pq_count; gw += kGrid * 8u) {
+                for (uint32_t gw = cta * 8u + warp; gw < pq_count; gw += active_grid() * 8u) {
                     uint32_t qw = runtime::kNoWeight, qkc = 0u, m = 0u;
                     const bf16_t* qin = nullptr;
                     if (pc == 0u) {
@@ -2410,7 +2409,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
                 }
                 lds_barrier();
                 const uint32_t total_tasks_u = uniform_u32(s.cfg_total_tasks);
-                const bool use_dyn_moe = uniform_bool((is_moe_p1 || is_moe_p2) && (total_tasks_u > kGrid));
+                const bool use_dyn_moe = uniform_bool((is_moe_p1 || is_moe_p2) && (total_tasks_u > active_grid()));
                 auto next_task = [&](uint32_t cur_task) -> uint32_t {
                     if (use_dyn_moe) {
                         if (p_tid == 0u) {
@@ -2420,7 +2419,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
                         lds_barrier();
                         return uniform_u32(s.tile);
                     }
-                    return cur_task + kGrid;
+                    return cur_task + active_grid();
                 };
                 asm volatile("" ::: "memory");
                 for (uint32_t task = cta; task < total_tasks_u; task = next_task(task)) {
@@ -2871,37 +2870,20 @@ __device__ __forceinline__ void mcu_batch_decode_dispatch(const Qwen4_35bMegaker
     }
 }
 
-#if defined(SHELF_QWEN4_35B_ACTIVE_GRID)
 extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
-void shelf_gpu_mcu_qwen4_35b_batch_decode_m16_rotg4_g124(const Qwen4_35bMegakernelArgs* in_args) {
+void shelf_gpu_mcu_qwen4_35b_batch_decode_m16_rotg4(const Qwen4_35bMegakernelArgs* in_args) {
     mcu_batch_decode_dispatch<KVCacheDType::ROTG4>(in_args);
 }
 
 extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
-void shelf_gpu_mcu_qwen4_35b_batch_decode_m16_bf16_g124(const Qwen4_35bMegakernelArgs* in_args) {
+void shelf_gpu_mcu_qwen4_35b_batch_decode_m16_bf16(const Qwen4_35bMegakernelArgs* in_args) {
     mcu_batch_decode_dispatch<KVCacheDType::BF16>(in_args);
 }
 
 extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
-void shelf_gpu_mcu_qwen4_35b_batch_decode_m16_fp8_g124(const Qwen4_35bMegakernelArgs* in_args) {
+void shelf_gpu_mcu_qwen4_35b_batch_decode_m16_fp8(const Qwen4_35bMegakernelArgs* in_args) {
     mcu_batch_decode_dispatch<KVCacheDType::FP8_E4M3>(in_args);
 }
-#else
-extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
-void shelf_gpu_mcu_qwen4_35b_batch_decode_m16_rotg4_g128(const Qwen4_35bMegakernelArgs* in_args) {
-    mcu_batch_decode_dispatch<KVCacheDType::ROTG4>(in_args);
-}
-
-extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
-void shelf_gpu_mcu_qwen4_35b_batch_decode_m16_bf16_g128(const Qwen4_35bMegakernelArgs* in_args) {
-    mcu_batch_decode_dispatch<KVCacheDType::BF16>(in_args);
-}
-
-extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
-void shelf_gpu_mcu_qwen4_35b_batch_decode_m16_fp8_g128(const Qwen4_35bMegakernelArgs* in_args) {
-    mcu_batch_decode_dispatch<KVCacheDType::FP8_E4M3>(in_args);
-}
-#endif
 
 }
 }

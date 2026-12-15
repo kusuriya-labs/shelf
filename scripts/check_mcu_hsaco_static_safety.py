@@ -76,6 +76,7 @@ class ResidencyRequirement:
     required_ctas: int
     max_vgpr: int | None = None
     dynamic_lds_bytes: int = 0
+    isolated_required_ctas: int | None = None
 
 
 @dataclass(frozen=True)
@@ -315,40 +316,36 @@ def infer_residency_requirement(
             required_ctas=1,
             dynamic_lds_bytes=MCU_FSM_DYNAMIC_LDS_BYTES,
         )
-    if (
-        kernel_name.startswith("shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_")
+    is_unified_qwen4_coop = (
+        kernel_name.startswith("shelf_gpu_mcu_qwen4_35b_verify_")
+        or kernel_name == "shelf_gpu_mcu_qwen4_35b_mtp_draft_fp8"
+        or kernel_name in (
+            "shelf_gpu_mcu_qwen4_35b_batch_decode_single_rotg4",
+            "shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4",
+            "shelf_gpu_mcu_qwen4_35b_batch_decode_bf16",
+            "shelf_gpu_mcu_qwen4_35b_batch_decode_fp8",
+        )
+        or kernel_name.startswith("shelf_gpu_mcu_qwen4_35b_batch_decode_m16_")
+        or kernel_name.startswith("shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_")
         or kernel_name.startswith("shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_")
-    ):
-        if "_g124" in label or kernel_name.endswith("_g124"):
-            return ResidencyRequirement(
-                mode="isolated_31wgp",
-                required_ctas=124 // scale if scale == 1 else 60,
-            )
+    )
+    if is_unified_qwen4_coop:
+        return ResidencyRequirement(
+            mode="shared_and_isolated",
+            required_ctas=128 // scale,
+            max_vgpr=120,
+            isolated_required_ctas=124 if scale == 1 else 60,
+        )
+    if kernel_name == "shelf_gpu_mcu_shared_wgp_coop_v120":
         return ResidencyRequirement(
             mode="shared_wgp",
             required_ctas=128 // scale,
             max_vgpr=120,
         )
-    if kernel_name == "shelf_gpu_mcu_shared_wgp_coop_v120" or (
-        kernel_name.startswith("shelf_gpu_mcu_qwen4_") and kernel_name.endswith("_g128")
-    ):
-        return ResidencyRequirement(
-            mode="shared_wgp",
-            required_ctas=128 // scale,
-            max_vgpr=120,
-        )
-    if kernel_name == "shelf_gpu_mcu_qwen4_35b_mtp_draft_fp8":
-        return ResidencyRequirement(
-            mode="shared_wgp",
-            required_ctas=128 // scale,
-            max_vgpr=120,
-        )
-    if kernel_name == "shelf_gpu_mcu_shared_wgp_coop_v141" or (
-        kernel_name.startswith("shelf_gpu_mcu_qwen4_") and kernel_name.endswith("_g124")
-    ):
+    if kernel_name == "shelf_gpu_mcu_shared_wgp_coop_v141":
         return ResidencyRequirement(
             mode="isolated_31wgp",
-            required_ctas=124 // scale if scale == 1 else 60,
+            required_ctas=124 if scale == 1 else 60,
         )
     if (
         "qwen4_35b_decode_megakernel" in kernel_name
@@ -401,7 +398,7 @@ def check_kernel_residency_and_spills(
             violations.append(
                 f"VGPR 上限超過: vgpr={meta.vgpr_count} > {req.max_vgpr} ({req.mode})"
             )
-        if req.mode == "shared_wgp":
+        if req.mode in ("shared_wgp", "shared_and_isolated"):
             required_total = req.required_ctas + 1
             if res.shared_wgp_worker_ctas < req.required_ctas or res.shared_wgp_total_with_mcu < required_total:
                 violations.append(
@@ -409,13 +406,14 @@ def check_kernel_residency_and_spills(
                     f"(total_with_mcu={res.shared_wgp_total_with_mcu}) < required={req.required_ctas}+1 "
                     f"(vgpr={meta.vgpr_count}, ctas/wgp={res.ctas_per_wgp})"
                 )
-        elif req.mode == "isolated_31wgp":
-            if res.isolated_worker_ctas < req.required_ctas:
+        if req.mode in ("isolated_31wgp", "shared_and_isolated"):
+            iso_req = req.isolated_required_ctas if req.isolated_required_ctas is not None else req.required_ctas
+            if res.isolated_worker_ctas < iso_req:
                 violations.append(
                     f"Isolated-WGP 常駐不足: isolated_ctas={res.isolated_worker_ctas} "
-                    f"< required={req.required_ctas} (vgpr={meta.vgpr_count}, ctas/wgp={res.ctas_per_wgp})"
+                    f"< required={iso_req} (vgpr={meta.vgpr_count}, ctas/wgp={res.ctas_per_wgp})"
                 )
-        elif req.mode == "mcu_control":
+        if req.mode == "mcu_control":
             if res.ctas_per_wgp < req.required_ctas:
                 violations.append(
                     f"MCU 制御カーネル常駐不足: ctas/wgp={res.ctas_per_wgp} < {req.required_ctas}"

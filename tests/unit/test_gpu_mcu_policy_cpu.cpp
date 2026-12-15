@@ -629,6 +629,55 @@ void test_runtime_env_wrappers_cpu_only(shelf_test::TestContext& ctx) {
               "invalid SHELF_MCU runtime wrappers safely fall back to OFF");
 }
 
+void test_common_wgp_grid_and_capacity_helpers(shelf_test::TestContext& ctx) {
+    ctx.check(mcu::gpu_mcu_shared_wgp_grid(32u) == 128u, "32-WGP shared grid == 128");
+    ctx.check(mcu::gpu_mcu_isolated_wgp_grid(32u, 1u) == 124u, "32-WGP isolated grid == 124");
+    ctx.check(mcu::gpu_mcu_shared_wgp_grid(28u) == 112u, "28-WGP shared grid == 112");
+    ctx.check(mcu::gpu_mcu_isolated_wgp_grid(28u, 1u) == 108u, "28-WGP isolated grid == 108");
+    ctx.check(mcu::gpu_mcu_shared_wgp_grid(16u) == 64u, "16-WGP shared grid == 64");
+    ctx.check(mcu::gpu_mcu_isolated_wgp_grid(16u, 1u) == 60u, "16-WGP isolated grid == 60");
+    ctx.check(mcu::gpu_mcu_isolated_wgp_grid(1u, 1u) == 0u, "isolated grid 0 when total <= control");
+    ctx.check(mcu::gpu_mcu_isolated_wgp_grid(0u, 1u) == 0u, "isolated grid 0 when total == 0");
+
+    mcu::GpuMcuSharedWgpKernelResource fsm{};
+    fsm.threads_per_block = 256u;
+    fsm.vgpr_count = 193u;
+    fsm.lds_bytes = 18u * 1024u;
+    fsm.max_blocks_per_wgp = 3u;
+
+    mcu::GpuMcuSharedWgpKernelResource w120{};
+    w120.threads_per_block = 256u;
+    w120.vgpr_count = 120u;
+    w120.lds_bytes = 12360u;
+    w120.max_blocks_per_wgp = 5u;
+
+    const auto cap28_guard = mcu::gpu_mcu_compute_shared_wgp_capacity(
+        28u, 1u, fsm, w120, mcu::gpu_mcu_shared_wgp_grid(28u));
+    ctx.check(!cap28_guard.safe_for_shared_wgp && cap28_guard.total_coop_capacity == 0u,
+              "28-WGP SKU stays safely guarded by kGpuMcuRequiredWgps until enabled");
+
+    mcu::GpuMcuSharedWgpKernelResource w168{};
+    w168.threads_per_block = 256u;
+    w168.vgpr_count = 168u;
+    w168.lds_bytes = 12360u;
+    w168.max_blocks_per_wgp = 4u;
+    const auto cap32_heavy = mcu::gpu_mcu_compute_shared_wgp_capacity(
+        32u, 1u, fsm, w168, mcu::gpu_mcu_shared_wgp_grid(32u));
+    ctx.check(!cap32_heavy.safe_for_shared_wgp &&
+                  cap32_heavy.total_coop_capacity < mcu::gpu_mcu_shared_wgp_grid(32u),
+              "32-WGP SKU heavy VGPR=168 falls back to isolated 31-WGP");
+
+    mcu::GpuMcuSharedWgpKernelResource w_lds64k{};
+    w_lds64k.threads_per_block = 256u;
+    w_lds64k.vgpr_count = 96u;
+    w_lds64k.lds_bytes = 65536u;
+    w_lds64k.max_blocks_per_wgp = 2u;
+    const auto cap32_lds = mcu::gpu_mcu_compute_shared_wgp_capacity(
+        32u, 1u, fsm, w_lds64k, mcu::gpu_mcu_shared_wgp_grid(32u));
+    ctx.check(!cap32_lds.safe_for_shared_wgp,
+              "32-WGP SKU 64KB LDS falls back to isolated 31-WGP");
+}
+
 }  // namespace
 
 int main() {
@@ -638,5 +687,6 @@ int main() {
     test_real_sysfs_drm_smoke(ctx);
     test_mcu_policy_matrix(ctx);
     test_runtime_env_wrappers_cpu_only(ctx);
+    test_common_wgp_grid_and_capacity_helpers(ctx);
     return ctx.finish("test_gpu_mcu_policy_cpu");
 }

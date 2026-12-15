@@ -281,7 +281,7 @@ __device__ __forceinline__ void qsa_batch_prepare_and_index(
         const uint32_t tok_tasks = m_p * p1_subs;
         const uint32_t p1_tasks = tok_tasks + run_count;
 
-    for (uint32_t t = cta; t < p1_tasks; t += kGrid) {
+    for (uint32_t t = cta; t < p1_tasks; t += active_grid()) {
         if (t < tok_tasks) {
             const uint32_t m = t / p1_subs;
             const uint32_t sub = t - m * p1_subs;
@@ -464,7 +464,7 @@ __device__ __forceinline__ void qsa_batch_prepare_and_index(
                 }
             }
         }
-        if (t + kGrid < p1_tasks) lds_barrier();
+        if (t + active_grid() < p1_tasks) lds_barrier();
     }
     }
     grid_barrier(args.ctrl, next_epoch, tid);
@@ -473,7 +473,7 @@ __device__ __forceinline__ void qsa_batch_prepare_and_index(
     uint8_t* const qsa_u = args.scratch + kQwen4_35bVerifyOffUnion;
     bf16_t* const shared_k_rot = reinterpret_cast<bf16_t*>(args.scratch + kQwen4_35bVerifyQsaSharedOffKRot);
     const uint32_t kv_ctas = m_p * kv_heads;
-    for (uint32_t kt = cta; kt < kv_ctas; kt += kGrid) {
+    for (uint32_t kt = cta; kt < kv_ctas; kt += active_grid()) {
         const uint32_t m = is_tp2 ? kt : (kt >> 1u);
         const uint32_t kv_head = is_tp2 ? 0u : (kt & 1u);
         const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
@@ -701,7 +701,7 @@ __device__ __forceinline__ void qsa_batch_prepare_and_index(
         }
     }
     }
-    if (cta == kGrid - 1u && tid == 0u) {
+    if (cta == active_grid() - 1u && tid == 0u) {
         uint8_t* const meta_bytes =
             args.scratch + kQsaMetaOffset;
         uint8_t* const os_rows = meta_bytes;
@@ -793,7 +793,7 @@ __device__ __forceinline__ void qsa_batch_prepare_and_index(
                 reinterpret_cast<const uint32_t*>(meta_bytes + 192u),
                 reinterpret_cast<const uint32_t*>(meta_bytes + 448u),
                 meta_bytes + 128u, num_groups,
-                cta, kGrid, s, tid);
+                cta, active_grid(), s, tid);
             grid_barrier(args.ctrl, next_epoch, tid);
             if (os_max_vis <= 2048u) {
                 if (cta < os_cnt) {
@@ -848,7 +848,7 @@ __device__ __forceinline__ void qsa_batch_prepare_and_index(
                 }
                 qsa_score_rows_parallel(
                     args, ld, shared_idx_q, scores_buf, os_row_stride,
-                    lo, hi, 0u, wn, cta, kGrid, s, tid);
+                    lo, hi, 0u, wn, cta, active_grid(), s, tid);
                 grid_barrier(args.ctrl, next_epoch, tid);
                 qsa_multi_cta_topk_wave<0u>(
                     args, scores_buf, os_row_stride, topk_ws,
@@ -883,14 +883,14 @@ __device__ __forceinline__ void qsa_batch_prepare_and_index(
             }
             qsa_coarse_score_rows_parallel(
                 args, ld, shared_idx_q, ts_scores_buf, ts_row_stride,
-                lo, hi, 0u, wn, cta, kGrid, s, tid);
+                lo, hi, 0u, wn, cta, active_grid(), s, tid);
             grid_barrier(args.ctrl, next_epoch, tid);
             qsa_multi_cta_topk_wave<1u>(
                 args, ts_scores_buf, ts_row_stride, topk_ws,
                 lo, hi, 0u, wn, top_m, next_epoch, s, cta, tid);
             qsa_fine_score_rows_parallel(
                 args, ld, shared_idx_q, yprime_u32, fine_row_stride,
-                lo, hi, 0u, wn, cta, kGrid, s, tid);
+                lo, hi, 0u, wn, cta, active_grid(), s, tid);
             grid_barrier(args.ctrl, next_epoch, tid);
             qsa_multi_cta_topk_wave<2u>(
                 args, yprime_u32, fine_row_stride, topk_ws,

@@ -96,12 +96,12 @@ inline constexpr const char* kGpuMcuQsaSparseAttnBf16B1Symbol =
     "shelf_gpu_mcu_qsa_sparse_attn_bf16_b1";
 inline constexpr const char* kGpuMcuQsaSparseAttnFp8B1Symbol =
     "shelf_gpu_mcu_qsa_sparse_attn_fp8_b1";
-inline constexpr const char* kGpuMcuQwen4VerifyRotG4G124Symbol =
-    "shelf_gpu_mcu_qwen4_35b_verify_rotg4_g124";
-inline constexpr const char* kGpuMcuQwen4VerifyBf16G124Symbol =
-    "shelf_gpu_mcu_qwen4_35b_verify_bf16_g124";
-inline constexpr const char* kGpuMcuQwen4VerifyFp8G124Symbol =
-    "shelf_gpu_mcu_qwen4_35b_verify_fp8_g124";
+inline constexpr const char* kGpuMcuQwen4VerifyRotG4Symbol =
+    "shelf_gpu_mcu_qwen4_35b_verify_rotg4";
+inline constexpr const char* kGpuMcuQwen4VerifyBf16Symbol =
+    "shelf_gpu_mcu_qwen4_35b_verify_bf16";
+inline constexpr const char* kGpuMcuQwen4VerifyFp8Symbol =
+    "shelf_gpu_mcu_qwen4_35b_verify_fp8";
 inline constexpr const char* kGpuMcuQwen4MtpDraftFp8Symbol =
     "shelf_gpu_mcu_qwen4_35b_mtp_draft_fp8";
 inline constexpr const char* kGpuMcuHeadScreenRotatePrepSymbol =

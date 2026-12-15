@@ -598,7 +598,7 @@ __device__ __forceinline__ void bm_rmsnorm_groups_m(
     uint32_t cta,
     uint32_t tid) {
     const uint32_t total = m_count * num_groups;
-    for (uint32_t idx = cta; idx < total; idx += kGrid) {
+    for (uint32_t idx = cta; idx < total; idx += active_grid()) {
         const uint32_t m = idx / num_groups;
         const uint32_t g = idx % num_groups;
         const bf16_t* src = in_base + static_cast<size_t>(m) * m_in_stride + static_cast<size_t>(g) * group_size;
@@ -616,7 +616,7 @@ __device__ __forceinline__ void bm_rmsnorm_groups_m(
         }
         rmsnorm_2048_from_regs(x0, x1, *reinterpret_cast<const short4_t*>(w + b0),
                                *reinterpret_cast<const short4_t*>(w + b1), dst, b0, b1, eps, s, tid);
-        if (idx + kGrid < total) lds_barrier();
+        if (idx + active_grid() < total) lds_barrier();
     }
     grid_barrier(ctrl, base_epoch, tid);
 }
@@ -634,7 +634,7 @@ __device__ __forceinline__ void bm_hc_inject_partials_m(
     const uint32_t lane = tid & 31u;
     const uint32_t total = m_count * 64u;
     const bool is_i8 = uniform_bool(iw.format == kEncInt8W32);
-    for (uint32_t idx = cta; idx < total; idx += kGrid) {
+    for (uint32_t idx = cta; idx < total; idx += active_grid()) {
         const uint32_t m = idx >> 6u;
         const uint32_t u = idx & 63u;
         const uint32_t row = u >> 4u;
@@ -677,7 +677,7 @@ __device__ __forceinline__ void bm_hc_inject_finish_m(
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
     if (warp < kHc && lane < 16u) {
-        for (uint32_t m = cta; m < m_count; m += kGrid) {
+        for (uint32_t m = cta; m < m_count; m += active_grid()) {
             float acc = q_scales[inject_scale_off + m * 64u + warp * 16u + lane];
 #pragma unroll
             for (uint32_t off = 8u; off > 0u; off >>= 1u) acc += __shfl_down(acc, off, 32);
@@ -737,7 +737,7 @@ __device__ __forceinline__ void bm_hc_down_fast_m(
     const uint32_t sp = warp & 3u;
     ConstGlobalPtr<bf16_t> in_g = as_global(in_base);
     const uint32_t c0 = sp * 2048u + lane * 8u;
-    for (uint32_t rc = cta; rc < 128u; rc += kGrid) {
+    for (uint32_t rc = cta; rc < 128u; rc += active_grid()) {
         const uint32_t r = rc * 2u + (warp >> 2u);
         for (uint32_t m0 = 0u; m0 < m_count; m0 += 4u) {
             const uint32_t mc = (m_count - m0) > 4u ? 4u : (m_count - m0);
@@ -850,7 +850,7 @@ __device__ __forceinline__ void bm_hc_down_wmma_m(
     bf16_t* w_lds = s.u.exl3.w_lds + warp * (16u * kWLdsStride);
     uint8_t* wc_lds = reinterpret_cast<uint8_t*>(s.u.exl3.w_lds) + warp * (16u * kWLdsStride);
 
-    for (uint32_t task = cta; task < 128u; task += kGrid) {
+    for (uint32_t task = cta; task < 128u; task += active_grid()) {
         const uint32_t out_tile = task >> 3u;
         const uint32_t cta_ks = task & 7u;
         const uint32_t tile_row0 = out_tile * 16u;
@@ -935,7 +935,7 @@ __device__ __forceinline__ void bm_hc_down_wmma_m(
         }
     }
     grid_barrier(ctrl, next_epoch, tid);
-    for (uint32_t task = cta; task < 16u * num_tiles; task += kGrid) {
+    for (uint32_t task = cta; task < 16u * num_tiles; task += active_grid()) {
         const uint32_t t = task >> 4u;
         const uint32_t ot = task & 15u;
         const uint32_t m0 = t * 16u;
@@ -993,7 +993,7 @@ __device__ __forceinline__ void bm_hc_up_mix_fast_m(
         const short8_t xv1 = (mc > 1u) ? *reinterpret_cast<const short8_t*>(hcl_lds + 1u * 256u + lane * 8u) : xv0;
         const short8_t xv2 = (mc > 2u) ? *reinterpret_cast<const short8_t*>(hcl_lds + 2u * 256u + lane * 8u) : xv0;
         const short8_t xv3 = (mc > 3u) ? *reinterpret_cast<const short8_t*>(hcl_lds + 3u * 256u + lane * 8u) : xv0;
-        for (uint32_t i = global_warp; i < kH; i += kGrid * 8u) {
+        for (uint32_t i = global_warp; i < kH; i += active_grid() * 8u) {
             float mix0 = 0.0f, mix1 = 0.0f, mix2 = 0.0f, mix3 = 0.0f;
             if (is_i8) {
                 for (uint32_t h = 0u; h < kHc; ++h) {
@@ -1097,7 +1097,7 @@ __device__ __forceinline__ void bm_hc_up_mix_wmma_m(
     bf16_t* w_lds = s.u.exl3.w_lds + warp * (16u * kWLdsStride);
     uint8_t* wc_lds = reinterpret_cast<uint8_t*>(s.u.exl3.w_lds) + warp * (16u * kWLdsStride);
 
-    for (uint32_t task = cta; task < 128u; task += kGrid) {
+    for (uint32_t task = cta; task < 128u; task += active_grid()) {
         const uint32_t i_base = task * 16u;
         const uint32_t tile_row0 = h * kH + i_base;
         const uint32_t w_row_idx = tile_row0 + lane_low4;
@@ -1319,7 +1319,7 @@ __device__ __forceinline__ void bm_bf16_linear_all_ctas_m(
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
     const uint32_t global_warp = cta * 8u + warp;
-    for (uint32_t r = global_warp; r < n; r += kGrid * 8u) {
+    for (uint32_t r = global_warp; r < n; r += active_grid() * 8u) {
         const bf16_t* wrow = is_i8 ? nullptr : (wmat + static_cast<uint64_t>(r) * k);
         const uint8_t* wc_row = is_i8 ? (wc_mat + static_cast<uint64_t>(r) * k) : nullptr;
         const __half* ws_row = is_i8 ? (ws_mat + static_cast<uint64_t>(r) * scale_stride) : nullptr;
@@ -1367,7 +1367,7 @@ __device__ __forceinline__ void bm_router_logits_m(
     const bf16_t* wr_base = static_cast<const bf16_t*>(rw.payload.bf16.data);
     if (m_count > 4u) {
         const uint32_t num_m_tiles = (m_count + 15u) >> 4u;
-        for (uint32_t task = cta; task < 16u * num_m_tiles; task += kGrid) {
+        for (uint32_t task = cta; task < 16u * num_m_tiles; task += active_grid()) {
             const uint32_t m_tile = task >> 4u;
             const uint32_t out_tile = task & 15u;
             const uint32_t m0 = m_tile * 16u;
@@ -1404,7 +1404,7 @@ __device__ __forceinline__ void bm_router_logits_m(
     } else {
         const uint32_t sub = warp >> 2u;
         const uint32_t sub_w = warp & 3u;
-        for (uint32_t r_cta = cta; r_cta < 128u; r_cta += kGrid) {
+        for (uint32_t r_cta = cta; r_cta < 128u; r_cta += active_grid()) {
             const uint32_t e = r_cta * 2u + sub;
             const bf16_t* wr = wr_base + static_cast<uint64_t>(e) * kH;
             const uint32_t c0 = sub_w * 512u + lane * 8u;
@@ -1486,7 +1486,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
         const uint32_t embed_tasks = m_count;
         const uint32_t hnorm_tasks = m_count * kHc;
         const uint32_t total_p1 = embed_tasks + hnorm_tasks + m_count;
-        for (uint32_t t = cta; t < total_p1; t += kGrid) {
+        for (uint32_t t = cta; t < total_p1; t += active_grid()) {
             if (t < embed_tasks) {
                 const uint32_t idx = t;
                 const int32_t tok = in_args.token_ids[idx];
@@ -1549,7 +1549,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
                 in_args.verify_ctrl->qsa_rope_cos[m][tid] = static_cast<float>(cs) * in_args.rope_attention_factor;
                 in_args.verify_ctrl->qsa_rope_sin[m][tid] = static_cast<float>(sn) * in_args.rope_attention_factor;
             }
-            if (t + kGrid < total_p1) lds_barrier();
+            if (t + active_grid() < total_p1) lds_barrier();
         }
     }
     grid_barrier(in_args.ctrl, s.base_epoch, tid);
@@ -1565,7 +1565,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
             const bf16_t* fe_base = static_cast<const bf16_t*>(w_fe.payload.bf16.data);
             const bf16_t* fh_base = static_cast<const bf16_t*>(w_fh.payload.bf16.data);
             const uint32_t global_warp = cta * 8u + warp;
-            for (uint32_t r = global_warp; r < kH; r += kGrid * 8u) {
+            for (uint32_t r = global_warp; r < kH; r += active_grid() * 8u) {
                 const bf16_t* fer = fe_base + static_cast<uint64_t>(r) * kH;
                 const bf16_t* fhr = fh_base + static_cast<uint64_t>(r) * kH;
                 for (uint32_t m0 = 0u; m0 < m_count; m0 += 2u) {
@@ -1614,7 +1614,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
             }
             grid_barrier(in_args.ctrl, s.base_epoch, tid);
         } else {
-            for (uint32_t gw = cta * 8u + warp; gw < 16u * m_count * (1u + kHc); gw += kGrid * 8u) {
+            for (uint32_t gw = cta * 8u + warp; gw < 16u * m_count * (1u + kHc); gw += active_grid() * 8u) {
                 const bool is_h = (gw >= 16u * m_count);
                 const uint32_t rel = is_h ? (gw - 16u * m_count) : gw;
                 const uint32_t row_id = rel >> 4u;
@@ -1635,7 +1635,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
             float* const fh_yp = fe_yp + static_cast<size_t>(mcu::kBatchMtpMaxVerifyRows) * (2u * kH);
             const uint32_t fe_tasks = 16u * fe_ksplits;
             const uint32_t fh_tasks = 16u * kHc * fh_ksplits;
-            for (uint32_t task = cta; task < fe_tasks + fh_tasks; task += kGrid) {
+            for (uint32_t task = cta; task < fe_tasks + fh_tasks; task += active_grid()) {
                 if (task < fe_tasks) {
                     const uint32_t nb = task & 15u;
                     const uint32_t sp = task >> 4u;
@@ -1676,7 +1676,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
                 (fe_ksplits == 2u) ? static_cast<const uint16_t*>(w_fe.payload.exl3.svh) : nullptr;
             const uint16_t* const fh_svh =
                 (fh_ksplits == 2u) ? static_cast<const uint16_t*>(w_fh.payload.exl3.svh) : nullptr;
-            for (uint32_t gw = cta * 8u + warp; gw < m_count * kHc * 16u; gw += kGrid * 8u) {
+            for (uint32_t gw = cta * 8u + warp; gw < m_count * kHc * 16u; gw += active_grid() * 8u) {
                 const uint32_t m = gw >> 6u;
                 const uint32_t h = (gw >> 4u) & 3u;
                 const uint32_t cb = gw & 15u;
@@ -1747,7 +1747,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
 
     {
         const uint32_t pq_count = 48u * m_count;
-        for (uint32_t gw = cta * 8u + warp; gw < pq_count; gw += kGrid * 8u) {
+        for (uint32_t gw = cta * 8u + warp; gw < pq_count; gw += active_grid() * 8u) {
             const uint32_t slot_id = gw / (16u * m_count);
             const uint32_t rel = gw % (16u * m_count);
             const uint32_t m = rel >> 4u;
@@ -1770,7 +1770,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
         const uint32_t v_tasks = 4u * v_ksplits;
         float* const k_yp = sc_f32(mcu::kBatchMtpDraftOffYprime);
         float* const v_yp = k_yp + static_cast<size_t>(mcu::kBatchMtpMaxVerifyRows) * 1024u;
-        for (uint32_t task = cta; task < 64u + k_tasks + v_tasks; task += kGrid) {
+        for (uint32_t task = cta; task < 64u + k_tasks + v_tasks; task += active_grid()) {
             uint32_t slot_id = 0u, nb = 0u, out_stride = 8192u, kc0 = 0u, kc1 = 16u, pstride = 128u;
             bool do_rot = true;
             bf16_t* dst = sc_bf16(mcu::kBatchMtpDraftAttnOffQproj);
@@ -1814,7 +1814,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
                 (k_ksplits == 2u) ? static_cast<const uint16_t*>(wk.payload.exl3.svh) : nullptr;
             const uint16_t* const v_svh =
                 (v_ksplits == 2u) ? static_cast<const uint16_t*>(wv.payload.exl3.svh) : nullptr;
-            for (uint32_t gw = cta * 8u + warp; gw < m_count * 8u; gw += kGrid * 8u) {
+            for (uint32_t gw = cta * 8u + warp; gw < m_count * 8u; gw += active_grid() * 8u) {
                 const uint32_t m = gw >> 3u;
                 const bool is_v = ((gw & 7u) >= 4u);
                 const uint32_t cb = gw & 3u;
@@ -1838,7 +1838,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
         const uint32_t total_qk = m_count * (kBatchMtpQHeads + kBatchMtpKvHeads);
         const bf16_t* qnw = static_cast<const bf16_t*>(in_args.params[in_args.p_q_norm].device_ptr);
         const bf16_t* knw = static_cast<const bf16_t*>(in_args.params[in_args.p_k_norm].device_ptr);
-        for (uint32_t idx = cta; idx < total_qk; idx += kGrid) {
+        for (uint32_t idx = cta; idx < total_qk; idx += active_grid()) {
             const uint32_t m = idx / (kBatchMtpQHeads + kBatchMtpKvHeads);
             const uint32_t sub = idx % (kBatchMtpQHeads + kBatchMtpKvHeads);
             const bool is_k = (sub >= kBatchMtpQHeads);
@@ -1919,14 +1919,14 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
                     }
                 }
             }
-            if (idx + kGrid < total_qk) lds_barrier();
+            if (idx + active_grid() < total_qk) lds_barrier();
         }
         grid_barrier(in_args.ctrl, s.base_epoch, tid);
     }
 
     {
         const uint32_t heads_total = m_count * kBatchMtpQHeads;
-        uint32_t splits = (heads_total < kGrid) ? (kGrid / heads_total) : 1u;
+        uint32_t splits = (heads_total < active_grid()) ? (active_grid() / heads_total) : 1u;
         if (splits > mcu::kBatchMtpDraftMaxAttnSplits) splits = mcu::kBatchMtpDraftMaxAttnSplits;
         if (splits == 0u) splits = 1u;
         const uint32_t total_attn = heads_total * splits;
@@ -1936,7 +1936,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
         lds_barrier();
 
         const float attn_scale = 0.0625f;
-        for (uint32_t idx = cta; idx < total_attn; idx += kGrid) {
+        for (uint32_t idx = cta; idx < total_attn; idx += active_grid()) {
             const uint32_t sp = idx % splits;
             const uint32_t mh = idx / splits;
             const uint32_t m = mh / kBatchMtpQHeads;
@@ -2042,7 +2042,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
         grid_barrier(in_args.ctrl, s.base_epoch, tid);
 
         if (splits > 1u) {
-            for (uint32_t mh = cta; mh < heads_total; mh += kGrid) {
+            for (uint32_t mh = cta; mh < heads_total; mh += active_grid()) {
                 const uint32_t m = mh / kBatchMtpQHeads;
                 const uint32_t qh = mh % kBatchMtpQHeads;
                 float gmax = -INFINITY;
@@ -2075,7 +2075,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
         const uint32_t o_nblocks = wo.rows >> 7u;
         const uint32_t o_ksplits = (wo.format != kEncBf16 && o_nblocks == 16u && o_kchunks == 32u) ? 4u : 1u;
         if (wo.format != kEncBf16) {
-            for (uint32_t gw = cta * 8u + warp; gw < m_count * o_kchunks; gw += kGrid * 8u) {
+            for (uint32_t gw = cta * 8u + warp; gw < m_count * o_kchunks; gw += active_grid() * 8u) {
                 const uint32_t m = gw / o_kchunks;
                 const uint32_t qkc = gw % o_kchunks;
                 quantize_128_chunk_suh(
@@ -2086,7 +2086,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
             grid_barrier(in_args.ctrl, s.base_epoch, tid);
         }
         float* yprime = sc_f32(mcu::kBatchMtpDraftOffYprime);
-        for (uint32_t task = cta; task < o_nblocks * o_ksplits; task += kGrid) {
+        for (uint32_t task = cta; task < o_nblocks * o_ksplits; task += active_grid()) {
             const uint32_t nb = task % o_nblocks;
             const uint32_t sp = task / o_nblocks;
             const uint32_t kc0 = (sp * o_kchunks) / o_ksplits;
@@ -2106,7 +2106,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
         grid_barrier(in_args.ctrl, s.base_epoch, tid);
 
         const bf16_t* mlp_nw = static_cast<const bf16_t*>(in_args.params[in_args.p_mlp_hc_norm].device_ptr);
-        for (uint32_t idx = cta; idx < m_count * kHc; idx += kGrid) {
+        for (uint32_t idx = cta; idx < m_count * kHc; idx += active_grid()) {
             const uint32_t m = idx >> 2u;
             const uint32_t h = idx & 3u;
             const bf16_t* raw = sc_bf16(mcu::kBatchMtpDraftOffHyperA) + m * kW + h * kH;
@@ -2223,7 +2223,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
         const bf16_t* post_norm = sc_bf16(mcu::kBatchMtpDraftOffMixed);
         bm_router_logits_m(in_args.weights[in_args.w_router], post_norm, in_args.verify_ctrl, m_count, s, cta, tid);
         if (in_args.w_shared_gate != runtime::kNoWeight) {
-            for (uint32_t m = cta; m < m_count; m += kGrid) {
+            for (uint32_t m = cta; m < m_count; m += active_grid()) {
                 if (warp == 0u) {
                     const bf16_t* ws = static_cast<const bf16_t*>(in_args.weights[in_args.w_shared_gate].payload.bf16.data);
                     const bf16_t* pm = post_norm + m * kH;
@@ -2241,7 +2241,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
             }
         }
         if (has_shared) {
-            for (uint32_t lc = cta; lc < m_count * 4u; lc += kGrid) {
+            for (uint32_t lc = cta; lc < m_count * 4u; lc += active_grid()) {
                 const uint32_t m = lc >> 2u;
                 const uint32_t hb = lc & 3u;
                 const bool is_up = (hb >= 2u);
@@ -2282,8 +2282,8 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
             lds_barrier();
             group_verify_routes<false>(*in_args.verify_ctrl, s.u.routes, m_count, 0u, kE, tid);
             if (tid == 0u) {
-                __scoped_atomic_store_n(&in_args.ctrl->queue_p1, kGrid, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-                __scoped_atomic_store_n(&in_args.ctrl->queue_p2, kGrid, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                __scoped_atomic_store_n(&in_args.ctrl->queue_p1, active_grid(), __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                __scoped_atomic_store_n(&in_args.ctrl->queue_p2, active_grid(), __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
             }
         } else if (has_shared && cta >= 1u && cta <= sg_tasks + su_tasks) {
             const bool is_up = (cta > sg_tasks);
@@ -2322,7 +2322,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
             const uint16_t* const su_svh = su_split2
                 ? static_cast<const uint16_t*>(in_args.weights[in_args.w_shared_up_proj].payload.exl3.svh)
                 : nullptr;
-            for (uint32_t gw = cta * 8u + warp; gw < m_count * 8u; gw += kGrid * 8u) {
+            for (uint32_t gw = cta * 8u + warp; gw < m_count * 8u; gw += active_grid() * 8u) {
                 const uint32_t m = gw >> 3u;
                 const bool is_up = ((gw & 7u) >= 4u);
                 const uint32_t cb = gw & 3u;
@@ -2348,7 +2348,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
         const uint16_t* const su_svh = su_split2
             ? static_cast<const uint16_t*>(in_args.weights[in_args.w_shared_up_proj].payload.exl3.svh)
             : nullptr;
-        for (uint32_t gw = cta * 8u + warp; gw < total_routed_pq + total_sd_pq; gw += kGrid * 8u) {
+        for (uint32_t gw = cta * 8u + warp; gw < total_routed_pq + total_sd_pq; gw += active_grid() * 8u) {
             if (gw < total_routed_pq) {
                 const uint32_t pair_slot = gw >> 5u;
                 const uint32_t rem = gw & 31u;
@@ -2400,7 +2400,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
         const uint32_t routed_tasks = ucnt * 8u;
         const uint32_t shared_tasks = has_shared ? 16u : 0u;
         const uint32_t total_p1 = routed_tasks + shared_tasks;
-        const bool use_dyn = uniform_bool(total_p1 > kGrid);
+        const bool use_dyn = uniform_bool(total_p1 > active_grid());
         auto next_p1 = [&](uint32_t cur) -> uint32_t {
             if (use_dyn) {
                 if (tid == 0u) {
@@ -2409,7 +2409,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
                 lds_barrier();
                 return uniform_u32(s.tile);
             }
-            return cur + kGrid;
+            return cur + active_grid();
         };
         for (uint32_t task = cta; task < total_p1; task = next_p1(task)) {
             if (task < routed_tasks) {
@@ -2456,7 +2456,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
         const auto& wd = in_args.weights[in_args.w_down_experts];
         if (wd.format != kEncBf16) {
             const uint32_t p2_pq = m_count * kTopK * 4u;
-            for (uint32_t gw = cta * 8u + warp; gw < p2_pq; gw += kGrid * 8u) {
+            for (uint32_t gw = cta * 8u + warp; gw < p2_pq; gw += active_grid() * 8u) {
                 const uint32_t ps = gw >> 2u;
                 const uint32_t qkc = gw & 3u;
                 const uint32_t pm = ps / kTopK;
@@ -2473,7 +2473,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
             grid_barrier(in_args.ctrl, s.base_epoch, tid);
         }
         const uint32_t p2_tasks = ucnt * 16u;
-        const bool use_dyn = uniform_bool(p2_tasks > kGrid);
+        const bool use_dyn = uniform_bool(p2_tasks > active_grid());
         auto next_p2 = [&](uint32_t cur) -> uint32_t {
             if (use_dyn) {
                 if (tid == 0u) {
@@ -2482,7 +2482,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
                 lds_barrier();
                 return uniform_u32(s.tile);
             }
-            return cur + kGrid;
+            return cur + active_grid();
         };
         for (uint32_t task = cta; task < p2_tasks; task = next_p2(task)) {
             const uint32_t u = task >> 4u;
@@ -2508,7 +2508,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
     }
 
     {
-        for (uint32_t idx = cta; idx < active_slots * 8u; idx += kGrid) {
+        for (uint32_t idx = cta; idx < active_slots * 8u; idx += active_grid()) {
             const uint32_t sl = idx >> 3u;
             const uint32_t m = in_args.slot_last_row[sl];
             const uint32_t f = (idx & 7u) * kThreads + tid;
@@ -2529,7 +2529,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
         grid_barrier(in_args.ctrl, s.base_epoch, tid);
 
         const bf16_t* mixer_nw = static_cast<const bf16_t*>(in_args.params[in_args.p_mixer_norm].device_ptr);
-        for (uint32_t idx = cta; idx < active_slots * kHc; idx += kGrid) {
+        for (uint32_t idx = cta; idx < active_slots * kHc; idx += active_grid()) {
             const uint32_t sl = idx >> 2u;
             const uint32_t m = in_args.slot_last_row[sl];
             const uint32_t h = idx & 3u;
@@ -2619,7 +2619,7 @@ __device__ __forceinline__ void bm_run_ple_tail(
         ple_m(0u, kQwen4_35bVerifyPleOffQueryNorm), kQwen4_35bVerifyPleTokStride / 2u,
         m_count, kHc, kH, args.eps, args.ctrl, next_epoch, s, cta, tid);
 
-    for (uint32_t idx = cta; idx < m_count * kHc; idx += kGrid) {
+    for (uint32_t idx = cta; idx < m_count * kHc; idx += active_grid()) {
         const uint32_t m = idx >> 2u;
         const uint32_t h = idx & 3u;
         const bf16_t* kp = ple_m(m, kQwen4_35bVerifyPleOffKeyNorm) + h * kH;
@@ -2635,11 +2635,11 @@ __device__ __forceinline__ void bm_run_ple_tail(
             const float sign = scaled < 0.0f ? -1.0f : (scaled > 0.0f ? 1.0f : 0.0f);
             ple_m(m, kQwen4_35bVerifyPleOffDotGate)[h] = to_bf16(sign * root);
         }
-        if (idx + kGrid < m_count * kHc) lds_barrier();
+        if (idx + active_grid() < m_count * kHc) lds_barrier();
     }
     grid_barrier(args.ctrl, next_epoch, tid);
 
-    for (uint32_t idx = cta; idx < m_count * 8u; idx += kGrid) {
+    for (uint32_t idx = cta; idx < m_count * 8u; idx += active_grid()) {
         const uint32_t m = idx >> 3u;
         const uint32_t i = (idx & 7u) * kThreads + tid;
         const bf16_t* ple_val = ple_m(m, kQwen4_35bVerifyPleOffVal);
@@ -2661,7 +2661,7 @@ __device__ __forceinline__ void bm_run_ple_tail(
         m_count, kHc, kH, args.eps, args.ctrl, next_epoch, s, cta, tid);
 
     const uint32_t run_count = args.verify_ctrl->run_count;
-    for (uint32_t tc = cta; tc < run_count * 32u; tc += kGrid) {
+    for (uint32_t tc = cta; tc < run_count * 32u; tc += active_grid()) {
         const uint32_t r_idx = tc >> 5u;
         const uint32_t run_slot = args.verify_ctrl->run_slot[r_idx];
         if (run_slot >= args.ple_conv_max_sequences || args.ple_conv_state_base == nullptr) continue;
@@ -2705,7 +2705,7 @@ __device__ __forceinline__ void bm_run_ple_tail(
     }
     grid_barrier(args.ctrl, next_epoch, tid);
 
-    for (uint32_t mc = cta; mc < m_count * 32u; mc += kGrid) {
+    for (uint32_t mc = cta; mc < m_count * 32u; mc += active_grid()) {
         const uint32_t m = mc >> 5u;
         const uint32_t ch = (mc & 31u) * kThreads + tid;
         const float out_val = __bfloat162float(__float2bfloat16(
@@ -2743,7 +2743,7 @@ __device__ __forceinline__ void bm_run_gdn_core_verify(
     const uint32_t z_tasks =
         (args.weights[ld.w_attn1].format != kEncBf16 &&
          args.weights[ld.w_attn1].rows == kQwen4_35bGdnValFeat) ? 32u : 0u;
-    for (uint32_t tc = cta; tc < conv_tasks + z_tasks; tc += kGrid) {
+    for (uint32_t tc = cta; tc < conv_tasks + z_tasks; tc += active_grid()) {
         if (tc < conv_tasks) {
             const uint32_t r_idx = tc >> 5u;
             const uint32_t sub_cta = tc & (conv_ctas - 1u);
@@ -2841,7 +2841,7 @@ __device__ __forceinline__ void bm_run_gdn_core_verify(
     const uint32_t cur_row_base = cur_bank * bank_stride;
     const uint32_t prev_row_bank_base = (1u - cur_bank) * bank_stride;
 
-    for (uint32_t gr = cta; gr < run_count * gdn_rec_ctas; gr += kGrid) {
+    for (uint32_t gr = cta; gr < run_count * gdn_rec_ctas; gr += active_grid()) {
         const uint32_t r_idx = gr >> 7u;
         const uint32_t g_cta = gr & (gdn_rec_ctas - 1u);
         const uint32_t run_slot = args.verify_ctrl->run_slot[r_idx];
@@ -3064,7 +3064,7 @@ __device__ __forceinline__ void bm_run_gdn_core_verify(
     const uint32_t total_g = m_count * gdn_val_heads;
     const uint32_t warp_g = tid >> 5u;
     const uint32_t lane_g = tid & 31u;
-    for (uint32_t g_cta = cta * 8u + warp_g; g_cta < total_g; g_cta += kGrid * 8u) {
+    for (uint32_t g_cta = cta * 8u + warp_g; g_cta < total_g; g_cta += active_grid() * 8u) {
         const uint32_t m = g_cta >> 5u;
         const uint32_t v_head = g_cta & (gdn_val_heads - 1u);
         const float* rv = gdn_f32(m, kQwen4_35bVerifyGdnOffRec) + v_head * 128u;
@@ -3179,7 +3179,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
             }
             return;
         }
-        for (uint32_t eb = blockIdx.x; eb < 8u * m_count; eb += kGrid) {
+        for (uint32_t eb = blockIdx.x; eb < 8u * m_count; eb += active_grid()) {
             const uint32_t m = eb >> 3u;
             const uint32_t c = (eb & 7u) * kThreads + tid;
             const int32_t tok = args.token_ids[m];
@@ -3315,7 +3315,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                     break;
                 case 5u: {
                     if (!skip_hc_mix) {
-                        for (uint32_t idx = cta; idx < m_p * 8u; idx += kGrid) {
+                        for (uint32_t idx = cta; idx < m_p * 8u; idx += active_grid()) {
                             const uint32_t m = idx >> 3u;
                             const uint32_t col = (idx & 7u) * kThreads + p_tid;
                             float sum = 0.0f;
@@ -3450,7 +3450,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                 case 10u: {
                     float* const ar_f32_10 =
                         reinterpret_cast<float*>(args.scratch + kQwen4_35bVerifyOffYprime);
-                    for (uint32_t idx = cta; idx < m_p * kHc; idx += kGrid) {
+                    for (uint32_t idx = cta; idx < m_p * kHc; idx += active_grid()) {
                         const uint32_t m = idx >> 2u;
                         const uint32_t h = idx & 3u;
                         const bf16_t* raw = sc_bf16(h_cur_off) + m * kW + h * kH;
@@ -3545,7 +3545,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                 }
                 case 11u: {
                     if (is_final_mixer && args.wide_hidden_out != nullptr && !skip_next_hc_rmsnorm) {
-                        for (uint32_t cb = cta; cb < 32u * m_p; cb += kGrid) {
+                        for (uint32_t cb = cta; cb < 32u * m_p; cb += active_grid()) {
                             args.wide_hidden_out[cb * kThreads + p_tid] =
                                 sc_bf16(h_cur_off)[cb * kThreads + p_tid];
                         }
@@ -3586,7 +3586,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                 case 13u: {
                     if (!skip_hc_mix) {
                         bf16_t* mix_dst = is_final_mixer ? args.final_hidden_out : sc_bf16(kQwen4_35bVerifyOffMixed);
-                        for (uint32_t idx = cta; idx < m_p * 8u; idx += kGrid) {
+                        for (uint32_t idx = cta; idx < m_p * 8u; idx += active_grid()) {
                             const uint32_t m = idx >> 3u;
                             const uint32_t col = (idx & 7u) * kThreads + p_tid;
                             float sum = 0.0f;
@@ -3614,7 +3614,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                     const uint32_t lane = p_tid & 31u;
                     bm_router_logits_m(args.weights[ld.w_router], post_norm, args.verify_ctrl, m_p, s, cta, p_tid);
                     if (ld.w_shared_gate != runtime::kNoWeight) {
-                        for (uint32_t m = cta; m < m_p; m += kGrid) {
+                        for (uint32_t m = cta; m < m_p; m += active_grid()) {
                             if (warp == 0u) {
                                 const bf16_t* ws = static_cast<const bf16_t*>(args.weights[ld.w_shared_gate].payload.bf16.data);
                                 const bf16_t* pm = post_norm + m * kH;
@@ -3632,7 +3632,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                         }
                     }
                     if (ld.w_shared_gate_proj != runtime::kNoWeight) {
-                        for (uint32_t lc = cta; lc < m_p * 4u; lc += kGrid) {
+                        for (uint32_t lc = cta; lc < m_p * 4u; lc += active_grid()) {
                             const uint32_t m = lc >> 2u;
                             const uint32_t half_blk = (lc & 3u);
                             const bool is_up = (half_blk >= 2u);
@@ -3667,8 +3667,8 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                         asm volatile("" : "+v"(tid_r));
                         group_verify_routes<false>(*args.verify_ctrl, s.u.routes, m_p, 0u, kE, tid_r);
                         if (p_tid == 0u) {
-                            __scoped_atomic_store_n(&args.ctrl->queue_p1, kGrid, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-                            __scoped_atomic_store_n(&args.ctrl->queue_p2, kGrid, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                            __scoped_atomic_store_n(&args.ctrl->queue_p1, active_grid(), __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                            __scoped_atomic_store_n(&args.ctrl->queue_p2, active_grid(), __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                         }
                     } else if (cta >= 1u && cta <= 8u && ld.w_shared_gate_proj != runtime::kNoWeight) {
                         const bool is_up = (cta >= 5u);
@@ -3708,7 +3708,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                         (ld.w_shared_down_proj != runtime::kNoWeight &&
                          args.weights[ld.w_shared_down_proj].format != kEncBf16) ? (m_p * 4u) : 0u;
                     const uint32_t total_pq = total_routed_pq + total_sd_pq;
-                    for (uint32_t gw = cta * 8u + warp; gw < total_pq; gw += kGrid * 8u) {
+                    for (uint32_t gw = cta * 8u + warp; gw < total_pq; gw += active_grid() * 8u) {
                         if (gw < total_routed_pq) {
                             const uint32_t pair_slot = gw >> 5u;
                             const uint32_t rem = gw & 31u;
@@ -3751,7 +3751,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                     const uint32_t lane = p_tid & 31u;
                     if (args.weights[ld.w_down_experts].format != kEncBf16) {
                         const uint32_t total_p2_pq = m_p * kTopK * 4u;
-                        for (uint32_t gw = cta * 8u + warp; gw < total_p2_pq; gw += kGrid * 8u) {
+                        for (uint32_t gw = cta * 8u + warp; gw < total_p2_pq; gw += active_grid() * 8u) {
                             const uint32_t pair_slot = gw >> 2u;
                             const uint32_t kc = gw & 3u;
                             const uint32_t m = pair_slot >> 3u;
@@ -3784,7 +3784,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                         (args.layers[li + 1u].has_ple != 0u && args.ple_external != nullptr);
                     const bool has_shared = (ld.w_shared_gate_proj != runtime::kNoWeight);
                     if (!next_has_ple) {
-                        for (uint32_t idx = cta; idx < m_p * kHc; idx += kGrid) {
+                        for (uint32_t idx = cta; idx < m_p * kHc; idx += active_grid()) {
                             const uint32_t m = idx >> 2u;
                             const uint32_t h = idx & 3u;
                             const uint32_t b0 = p_tid * 4u;
@@ -3856,7 +3856,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                         }
                         skip_next_hc_rmsnorm = true;
                     } else {
-                        for (uint32_t idx = cta; idx < m_p * 8u; idx += kGrid) {
+                        for (uint32_t idx = cta; idx < m_p * 8u; idx += active_grid()) {
                             const uint32_t m = idx >> 3u;
                             const uint32_t f = (idx & 7u) * kThreads + p_tid;
                             const bf16_t* ro_m = routed_out + m * kTopK * kH;
@@ -3895,7 +3895,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
             if (pq_count > 0u) {
                 const uint32_t warp = p_tid >> 5u;
                 const uint32_t lane = p_tid & 31u;
-                for (uint32_t gw = cta * 8u + warp; gw < pq_count; gw += kGrid * 8u) {
+                for (uint32_t gw = cta * 8u + warp; gw < pq_count; gw += active_grid() * 8u) {
                     uint32_t qw = runtime::kNoWeight, qkc = 0u, m = 0u;
                     const bf16_t* qin = nullptr;
                     if (pc == 0u) {
@@ -4064,7 +4064,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                 }
                 lds_barrier();
                 const uint32_t total_tasks_u = uniform_u32(s.cfg_total_tasks);
-                const bool use_dyn_moe = uniform_bool((is_moe_p1 || is_moe_p2) && (total_tasks_u > kGrid));
+                const bool use_dyn_moe = uniform_bool((is_moe_p1 || is_moe_p2) && (total_tasks_u > active_grid()));
                 auto next_task = [&](uint32_t cur_task) -> uint32_t {
                     if (use_dyn_moe) {
                         if (p_tid == 0u) {
@@ -4074,7 +4074,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                         lds_barrier();
                         return uniform_u32(s.tile);
                     }
-                    return cur_task + kGrid;
+                    return cur_task + active_grid();
                 };
                 for (uint32_t task = cta; task < total_tasks_u; task = next_task(task)) {
                     uint32_t task_w = runtime::kNoWeight;
@@ -4330,7 +4330,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                             ? args.final_hidden_out : sc_bf16(s.cfg_lin_out_off);
                         const uint32_t warp = p_tid >> 5u;
                         const uint32_t lane = p_tid & 31u;
-                        for (uint32_t nb = cta; nb < c_nb; nb += kGrid) {
+                        for (uint32_t nb = cta; nb < c_nb; nb += active_grid()) {
                             for (uint32_t m0 = 0u; m0 < m_p; m0 += kQwen4_35bVerifyTileM) {
                                 const uint32_t tile_m = (m_p - m0) > kQwen4_35bVerifyTileM
                                     ? kQwen4_35bVerifyTileM : (m_p - m0);
@@ -4418,7 +4418,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                 const bool need_pq = !is_hc_fast_enc(args.weights[up_w].format);
                 const uint32_t warp = p_tid >> 5u;
                 const uint32_t lane = p_tid & 31u;
-                for (uint32_t m = cta; m < m_p; m += kGrid) {
+                for (uint32_t m = cta; m < m_p; m += active_grid()) {
                     bf16_t* hc = sc_bf16(kQwen4_35bVerifyOffHcLow) + m * 256u;
                     const float x = bf16_ptr(hc + p_tid) * (1.0f / static_cast<float>(kHc));
                     const bf16_t v = to_bf16(x / (1.0f + __expf(-x)));
@@ -4846,11 +4846,7 @@ __device__ __forceinline__ int32_t bm_reduce_row_argmax(
 
 #if defined(SHELF_GPU_MCU_HSACO)
 
-#if SHELF_QWEN4_35B_ACTIVE_GRID >= 128
 #define SHELF_BMTP_COOP_WAVES __attribute__((amdgpu_waves_per_eu(12, 12)))
-#else
-#define SHELF_BMTP_COOP_WAVES __attribute__((amdgpu_waves_per_eu(10, 12)))
-#endif
 
 extern "C" __global__ __launch_bounds__(kThreads) SHELF_BMTP_COOP_WAVES
 void shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_fp8(const mcu::McuBatchMtpDraftArgs* a) {

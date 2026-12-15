@@ -8,12 +8,14 @@
 
 #include <cstdint>
 #include <initializer_list>
+#include <span>
 #include <vector>
 
 namespace shelf::runtime::gpu_mcu {
 
 inline constexpr uint32_t kGpuMcuCusPerWgp = 2u;
 inline constexpr uint32_t kGpuMcuRequiredWgps = 32u;
+inline constexpr uint32_t kGpuMcuDefaultCtasPerWgp = 4u;
 inline constexpr uint32_t kGpuMcuR9700SimdsPerWgp = 4u;
 inline constexpr uint32_t kGpuMcuR9700WaveSize = 32u;
 inline constexpr uint32_t kGpuMcuR9700MaxWavesPerSimd = 16u;
@@ -23,6 +25,19 @@ inline constexpr uint32_t kGpuMcuR9700LdsPerWgpBytes = 131072u;
 inline constexpr uint32_t kGpuMcuR9700LdsGranuleBytes = 1024u;
 
 inline constexpr uint32_t kGpuMcuQwen4FsmDynamicLdsBytes = 2048u;
+
+inline constexpr uint32_t gpu_mcu_shared_wgp_grid(
+    uint32_t total_wgps,
+    uint32_t ctas_per_wgp = kGpuMcuDefaultCtasPerWgp) noexcept {
+    return total_wgps * ctas_per_wgp;
+}
+
+inline constexpr uint32_t gpu_mcu_isolated_wgp_grid(
+    uint32_t total_wgps,
+    uint32_t control_wgps = 1u,
+    uint32_t ctas_per_wgp = kGpuMcuDefaultCtasPerWgp) noexcept {
+    return total_wgps > control_wgps ? (total_wgps - control_wgps) * ctas_per_wgp : 0u;
+}
 
 inline bool gpu_mcu_device_props_supported(const hipDeviceProp_t& prop) noexcept {
     return prop.multiProcessorCount == static_cast<int>(kGpuMcuRequiredWgps) &&
@@ -52,6 +67,12 @@ struct GpuMcuSharedWgpCapacity {
 };
 
 bool gpu_mcu_shared_wgp_env_enabled() noexcept;
+
+bool gpu_mcu_coop_image_fits(
+    int device, const GpuMcuWorkerImage& image,
+    std::span<const char* const> symbols, uint32_t req_blocks,
+    const GpuMcuSharedWgpKernelResource* shared_fsm,
+    uint32_t control_wgps = 1u);
 
 bool gpu_mcu_coop_image_fits(
     int device, const GpuMcuWorkerImage& image,

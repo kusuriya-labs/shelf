@@ -3,6 +3,7 @@
 #include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
+#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
 #include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
 
@@ -33,10 +34,8 @@ void check(bool cond, const char* msg) {
 }
 
 void test_shared_wgp_occupancy(int dev) {
-    const mcu::GpuMcuWorkerImage img128 = q4::gpu_mcu_qwen4_batch_mtp_image(true);
-    const mcu::GpuMcuWorkerImage img124 = q4::gpu_mcu_qwen4_batch_mtp_image(false);
-    check(img128.data != nullptr && img128.bytes > 0u, "img128 non-empty");
-    check(img124.data != nullptr && img124.bytes > 0u, "img124 non-empty");
+    const mcu::GpuMcuWorkerImage img = q4::gpu_mcu_qwen4_batch_mtp_image();
+    check(img.data != nullptr && img.bytes > 0u, "batch_mtp image non-empty");
 
     auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuQwen4FsmDynamicLdsBytes);
     check(fsm_res.ok(), "query fsm kernel resource ok");
@@ -49,17 +48,17 @@ void test_shared_wgp_occupancy(int dev) {
         mcu::kGpuMcuBatchMtpVerifyFp8Symbol,
     };
     const bool fits128 = mcu::gpu_mcu_coop_image_fits(
-        dev, img128, coop_syms, mcu::kBatchMtpGridSharedWgp, &fsm_res.value());
+        dev, img, coop_syms, mcu::kBatchMtpGridSharedWgp, &fsm_res.value());
     const bool fits124 = mcu::gpu_mcu_coop_image_fits(
-        dev, img124, coop_syms, mcu::kBatchMtpGridExclusive, nullptr);
-    check(fits128, "shared-wgp 128-CTA coop image fits with FSM resident");
-    check(fits124, "exclusive 124-CTA coop image fits");
+        dev, img, coop_syms, mcu::kBatchMtpGridExclusive, nullptr);
+    check(fits128, "unified batch_mtp coop image fits 128-CTA shared-WGP with FSM resident");
+    check(fits124, "unified batch_mtp coop image fits 124-CTA isolated-WGP");
     std::printf("occupancy: shared_wgp_128=%d exclusive_124=%d\n",
                 fits128 ? 1 : 0, fits124 ? 1 : 0);
 }
 
 void test_gdn_flush_and_accept_via_fsm(int dev) {
-    const mcu::GpuMcuWorkerImage img = q4::gpu_mcu_qwen4_batch_mtp_image(true);
+    const mcu::GpuMcuWorkerImage img = q4::gpu_mcu_qwen4_batch_mtp_image();
     auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuQwen4FsmDynamicLdsBytes);
     const bool shared_wgp = fsm_res.ok() && mcu::gpu_mcu_coop_image_fits(
         dev, img,
@@ -568,13 +567,11 @@ void test_batch_mtp_draft_fp8_exl3_multilane_parity(int dev) {
     namespace rt_ns = ::shelf::runtime;
     namespace qnt = ::shelf::quantization;
 
-    const mcu::GpuMcuWorkerImage img128 = q4::gpu_mcu_qwen4_batch_mtp_image(true);
-    const mcu::GpuMcuWorkerImage img124 = q4::gpu_mcu_qwen4_batch_mtp_image(false);
+    const mcu::GpuMcuWorkerImage img = q4::gpu_mcu_qwen4_batch_mtp_image();
     auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuQwen4FsmDynamicLdsBytes);
     const bool shared_wgp = fsm_res.ok() && mcu::gpu_mcu_coop_image_fits(
-        dev, img128, {mcu::kGpuMcuBatchMtpDraftFp8Symbol},
+        dev, img, {mcu::kGpuMcuBatchMtpDraftFp8Symbol},
         mcu::kBatchMtpGridSharedWgp, &fsm_res.value());
-    const mcu::GpuMcuWorkerImage img = shared_wgp ? img128 : img124;
     const uint32_t grid = shared_wgp ? mcu::kBatchMtpGridSharedWgp : mcu::kBatchMtpGridExclusive;
 
     auto part_r = mcu::GpuMcuCuPartition::create(dev, 1u, shared_wgp);
@@ -602,7 +599,10 @@ void test_batch_mtp_draft_fp8_exl3_multilane_parity(int dev) {
     }
     auto co_draft = co_r.release();
     const auto& meta = co_draft.metadata();
-    auto ka_r = queue.allocate_kernarg(std::max<std::size_t>(meta.kernarg_segment_size, 256u), 1u);
+    const std::size_t ka_bytes = std::max<std::size_t>(
+        meta.kernarg_segment_size,
+        static_cast<std::size_t>(mcu::kMcuChainRecOffset) + sizeof(mcu::McuChainRec));
+    auto ka_r = queue.allocate_kernarg(ka_bytes, 1u);
     check(ka_r.ok(), "draft parity: allocate kernarg");
     if (!ka_r.ok()) {
         (void)co_draft.shutdown();
@@ -836,6 +836,10 @@ void test_batch_mtp_draft_fp8_exl3_multilane_parity(int dev) {
         desc.private_segment_size = meta.private_segment_size;
         desc.group_segment_size = meta.static_group_segment_size;
         desc.kernarg_address = ka.base;
+        check(mcu::build_aql_hidden_args(
+                  ka.base, sizeof(d_args), meta.kernarg_segment_size,
+                  mcu::AqlHiddenArgsPolicy::Required, desc),
+              "draft parity: build hidden args");
         const mcu::GpuAqlPacketTemplate pkt = mcu::build_aql_packet_template(desc, mcu::kDefaultAqlPolicy);
         check(queue.submit_host(&pkt, 1u).ok(), "draft parity: submit_host");
         check(queue.drain_after_producer_stop(10000u).ok(), "draft parity: drain");
