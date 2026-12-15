@@ -11,7 +11,7 @@
 | 文書のみ | 相対リンクと見出しへのリンクを確認し、オプション・環境変数・スクリプトのパスを実装と照合する。`git diff --check` で空白の不備を調べる | 変更したコマンドを実行し、手順を再現する |
 | CPU 側の処理（CLI・スケジューラー・サーバー・量子化器など） | Release ビルドで警告を増やさず、必須の CPU テストと関連する Python テストを通す。CLI 変更時は[オプション表を同期する](#5-検証時の注意点) | 境界処理や状態遷移にはサニタイザーを使う。サーバー変更時は `tests/server/run_server_regression.py` で回帰を調べる |
 | GPU カーネル・GPU を使う量子化処理 | Release ビルドで警告を増やさず、カーネルの資源検査と[必須テスト一式](testing.md#required-acceptance)を通す | `rocprofv3` で律速箇所を特定し、実モデルで KLD と出力 ID を確認する |
-| GPU-MCU・協調カーネル | GPU の必須項目に加え、[CPU での事前検査](testing.md#gpu-mcu-の完全-cpu-事前防御ゲート)を通す。協調カーネルや常駐 AQL を使う新規 GPU テストに `RESOURCE_LOCK qwen4_megakernel` を設定する | サニタイザーで検査し、形式検証の対象を変更した場合は Lean 4 で証明を再確認する |
+| GPU-MCU・協調カーネル | GPU の必須項目に加え、[CPU での事前検査](testing.md#gpu-mcu-の完全-cpu-事前防御ゲート)を通し、[上流実装規約](#gpu-mcu-と-aql-の上流実装規約)を守る。協調カーネルや常駐 AQL を使う新規 GPU テストに `RESOURCE_LOCK qwen4_megakernel` を設定する | サニタイザーで検査し、形式検証の対象を変更した場合は Lean 4 で証明を再確認する |
 | 投機デコード | GPU の必須項目に加え、ロールバックと状態の整合性を検証する | 実モデルで受理数、出力 ID、KLD、終了時のリソース使用数を確認する |
 
 文書だけの変更にビルドや GPU テストは不要である。必須テストの失敗を隠すために、しきい値を緩めたりテストをスキップしたりしてはならない。
@@ -20,7 +20,7 @@ Verify / AllReduce / Megakernel / KV / Prefix Cache の最適化後は、[既定
 
 ## 2. CPU から始める検証手順
 
-次の順序を推奨する。リポジトリのルートから、変更内容に該当する手順を実行する。GPU-MCU と協調カーネルの事前検査は、実機での実行前に済ませる。
+コード、カーネル、AQL・GPU-MCU、テストを変更した場合は、**GPU テストを 1 本も実行する前に**、必ず CPU 上で Release ビルド（警告を増やさないこと）、カーネルの資源検査、GPU-MCU・協調カーネルの静的検査、CPU テスト、関連する Python テストをすべて通す（該当する場合はサニタイザーと Lean 4 の検証も先に済ませる）。リポジトリのルートから、変更内容に該当する手順を次の順序で実行する。
 
 ### Release ビルド
 
@@ -64,7 +64,7 @@ ctest --test-dir build -L '^cpu$' -L '^required$' --output-on-failure
 pytest tests/python
 ```
 
-この CTest の対象には `test_gpu_mcu_fsm_fault_injection_cpu`、`test_gpu_mcu_bounds_fuzz_cpu`、`test_gpu_mcu_policy_cpu`、`test_mcu_hsaco_static_safety` と `test_mcu_hsaco_static_safety_unit` が含まれる。CPU テストだけでは GPU を含む必須テスト一式の合否は判定できない。
+この CTest の対象には `test_gpu_mcu_fsm_fault_injection_cpu`、`test_gpu_mcu_bounds_fuzz_cpu`、`test_gpu_mcu_policy_cpu`、`test_gpu_mcu_batch_mtp_cpu`、`test_mcu_hsaco_static_safety` と `test_mcu_hsaco_static_safety_unit` が含まれる。CPU テストだけでは GPU を含む必須テスト一式の合否は判定できない。
 
 ### サニタイザーによる検査（推奨）
 
@@ -131,7 +131,26 @@ CTEST_PARALLEL_LEVEL=1 python3 tests/run_required_acceptance.py --build-dir buil
 
 ## 5. 検証時の注意点
 
-- **協調カーネルと常駐 AQL のテストを同じ GPU で同時に実行しない。** グリッド同期や WGP の取り合いで停止するおそれがある。新規テストには [既存のメガカーネル試験](testing.md#qwen4-35b-のメガカーネル試験)と同じロックを `cmake/tests.cmake` で設定する。単一 GPU の CTest は `-j 1` で実行する。
+### GPU-MCU と AQL の上流実装規約
+
+GPU-MCU や生 AQL の変更では、実機ハングを未然に防ぐため次の 4 点を守る。
+
+1. **生 AQL 起動時の kernarg 検証を必須とする。** `validate_aql_kernarg_buffer`、`prepare_and_build_aql_packet`、`submit_host_checked` などの共通の `kernarg_segment_size`・hidden args 検証経路を必ず経由し、手組みの短い kernarg 確保を行わない。
+2. **無期限のストリーム待機を置かない。** 常駐 FSM やホスト同期経路に無期限の `hipStreamSynchronize` を置かず、`gpu_mcu_wait_stream_bounded` のような有限タイムアウト付き待機（フェイルクローズ）を使う。
+3. **常駐 FSM 稼働中の再確保と未同期 H2D を避ける。** 常駐 FSM の稼働中に `hipMalloc`、バッファ再確保、未同期の H2D 転送を行わない。再確保が必要な場合は FSM を一時停止し、安全に解放してから行う。
+4. **協調カーネルと常駐 AQL のテストを直列化する。** 同じ GPU でグリッド同期や WGP の取り合いによる停止を防ぐため、協調カーネルや常駐 AQL を使う新規 GPU テストには [既存のメガカーネル試験](testing.md#qwen4-35b-のメガカーネル試験)と同じ `RESOURCE_LOCK qwen4_megakernel` を `cmake/tests.cmake` で必ず設定する。単一 GPU の CTest は `-j 1` で直列実行する。
+
+### 実行基盤とランナー側の GPU ハング隔離と保護
+
+ソフトウェア側の上流対策だけでは防ぎきれないハードウェアやドライバ起因の SMU 無応答、リング固着、PCIe バス脱落に備え、テストランナーやジョブスケジューラーなどの下流側では次の方針をとる。
+
+1. **ジョブ前後の GPU 健全性確認と異常時の自動隔離。** 負荷実行中ではないジョブ開始前と終了直後に、PCIe・DRM デバイスの存在、アイドル時のリング固着（実行プロセス 0 件で高使用率が継続する状態）、`amd-smi` の応答タイムアウトを確認する。異常を検知した場合は後続の GPU ジョブ投入を自動で一時停止し、被害の連鎖を遮断する。
+2. **実行中ハングの早期検出と段階的停止。** 異常の継続や長時間の無出力を検知しても、最初から `SIGKILL` を送って複数 KFD キューの同時破棄やリセット失敗を誘発しない。まず `SIGTERM` でクリーンアップの猶予を与え、未終了の場合のみ `SIGKILL` へ昇格したうえで、終了直後に GPU の健全性を再確認する。監視処理は、**GPU 負荷実行中は SMU メトリクス（`rocm-smi`、`amd-smi metric`、`gpu_metrics`）を読み出さない**制約と両立させる。
+3. **投入前ガード。** 単一 GPU 割当に対する `ctest -L gpu -j 2` 以上の並列実行指定は投入前に拒否し、`-j 1` での直列実行へ誘導する。
+4. **段階的な実機検証。** 未検証の GPU-MCU、生 AQL、協調カーネルの変更は、直接再起動できないリモート環境や共有環境へいきなり投入しない。CPU ゲートをすべて通した後、まず再起動可能な手元環境で単体スモークとパリティ通過を確認してから次段階へ進める。
+
+### 監視・文書・計測の注意点
+
 - **GPU の負荷実行中は SMU メトリクスを取得しない。** `rocm-smi`、`amd-smi metric`、`gpu_metrics` の読み出しで異常終了するおそれがある。温度は負荷をかける直前と直後だけ `amd-smi metric -t` で確認する。[監視上の制約](testing.md#gpu-負荷をかけている間の監視制約)を参照する。
 - **CLI の自動生成部分は手で編集しない。** オプション変更後は `python3 tools/gen_cli_docs.py --build-dir build` で表を再生成し、同じコマンドに `--check` を付けて確認する。`test_cli_docs_sync` は C++ 側を検査する。[オプション表の同期](testing.md#cli-option-表の同期)を参照する。
 - **診断時の実行時間を性能比較に使わない。** `SHELF_OP_DUMP=1` や `SHELF_POISON_WORKSPACE_7F=1` は診断用である。マイクロベンチマークでは L3 キャッシュの再利用で順位が逆転する場合もあるため、[実モデルでの交互測定](kernel_optimization_and_fusion.md#時間計測の禁則)で採否を判断する。
