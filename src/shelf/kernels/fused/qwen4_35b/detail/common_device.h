@@ -2702,6 +2702,7 @@ __host__ __device__ constexpr QsaPhysSplit qsa_phys_split(
     return {g, c - (g - rem) * base, base};
 }
 
+template <bool kTreeLeaf = false>
 __device__ __forceinline__ void rotg4_scalar_attn_cta(
     const Qwen4_35bMegakernelArgs& args,
     const Qwen4_35bLayerDesc& ld,
@@ -2776,6 +2777,12 @@ __device__ __forceinline__ void rotg4_scalar_attn_cta(
             const int32_t lru_slot = has_far_lru ? args.far_lru.slot_map[lru_row_base + sb] : -1;
             for (uint32_t c = 0u; c < cells; ++c) {
                 const uint32_t kpos = tok0 + c;
+                if constexpr (kTreeLeaf) {
+                    if (args.tree_branch_leaf != 0u && args.rows >= 3u &&
+                        m + 1u == args.rows && kpos + 2u == visible_tok) {
+                        continue;
+                    }
+                }
                 uint32_t tok_in_pg = 0u;
                 uint32_t sid = 0xFFFFFFFFu;
                 const uint8_t* ks;
@@ -2815,7 +2822,7 @@ __device__ __forceinline__ void rotg4_scalar_attn_cta(
     }
 }
 
-template <bool kLowVgpr = false>
+template <bool kLowVgpr = false, bool kTreeLeaf = false>
 __device__ __forceinline__ void rotg4_wmma_attn_cta(
     const Qwen4_35bMegakernelArgs& args,
     const Qwen4_35bLayerDesc& ld,
@@ -2944,7 +2951,13 @@ __device__ __forceinline__ void rotg4_wmma_attn_cta(
                     ? ((sb < visible_blocks) ? sb : complete)
                     : args.verify_ctrl->qsa_batch_sel_blocks[m][sb];
                 const uint32_t kpos = blk * ratio + c;
-                if (kpos < visible_tok) {
+                bool skip_tree_sib = false;
+                if constexpr (kTreeLeaf) {
+                    skip_tree_sib =
+                        (args.tree_branch_leaf != 0u && args.rows >= 3u &&
+                         m + 1u == args.rows && kpos + 2u == visible_tok);
+                }
+                if (kpos < visible_tok && !skip_tree_sib) {
                     const bool has_far_lru =
                         (args.far_lru.num_sets != 0u) && (args.k_rotg4_host_pool != nullptr);
                     const int32_t lru_slot = has_far_lru

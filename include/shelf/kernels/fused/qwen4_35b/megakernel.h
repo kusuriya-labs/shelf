@@ -453,6 +453,7 @@ struct Qwen4_35bMegakernelArgs {
     uint32_t moe_inter = kQwen4_35bMoeInter;
     uint32_t expert_begin = 0u;
     uint32_t local_experts = kQwen4_35bExperts;
+    uint32_t tree_branch_leaf = 0u;
     void* fg_my_inbox = nullptr;
     void* fg_peer_inbox = nullptr;
     uint32_t* fg_my_flags = nullptr;

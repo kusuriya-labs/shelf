@@ -1665,6 +1665,12 @@ __device__ __forceinline__ void head_screen_refine_body(
             refine_max_val[static_cast<size_t>(threadIdx.x) * max_unique + blockIdx.x] = -INFINITY;
             refine_max_id[static_cast<size_t>(threadIdx.x) * max_unique + blockIdx.x] = INT32_MAX;
         }
+        if constexpr (kEmitSecond) {
+            if (rows == 1u && threadIdx.x == 0u && blockIdx.x < max_unique) {
+                refine_max_val[static_cast<size_t>(max_unique) + blockIdx.x] = -INFINITY;
+                refine_max_id[static_cast<size_t>(max_unique) + blockIdx.x] = INT32_MAX;
+            }
+        }
     }
     if (!kFullVocab && blockIdx.x >= *unique_count) return;
     const uint64_t rmask = kFullVocab ? ((1ull << rows) - 1ull) : row_masks[blockIdx.x];
@@ -1844,13 +1850,18 @@ __device__ __forceinline__ void head_screen_refine_body(
                 float bv = v0;
                 float bv2 = -INFINITY;
                 int32_t bi = static_cast<int32_t>(out_col + 0u);
+                int32_t bi2 = INT32_MAX;
                 auto upd = [&](float val, int32_t id) {
                     if (val > bv) {
                         bv2 = bv;
+                        bi2 = bi;
                         bv = val;
                         bi = id;
                     } else if constexpr (kEmitSecond) {
-                        if (val > bv2) bv2 = val;
+                        if (val > bv2) {
+                            bv2 = val;
+                            bi2 = id;
+                        }
                     }
                 };
                 upd(v1, static_cast<int32_t>(out_col + 1u));
@@ -1862,12 +1873,20 @@ __device__ __forceinline__ void head_screen_refine_body(
                     const int32_t oi = __shfl_xor(bi, o, 32);
                     if constexpr (kEmitSecond) {
                         const float ov2 = __shfl_xor(bv2, o, 32);
+                        const int32_t oi2 = __shfl_xor(bi2, o, 32);
                         if (ov > bv || (ov == bv && oi < bi)) {
-                            bv2 = fmaxf(bv, ov2);
+                            if (ov2 > bv || (ov2 == bv && oi2 < bi)) {
+                                bv2 = ov2;
+                                bi2 = oi2;
+                            } else {
+                                bv2 = bv;
+                                bi2 = bi;
+                            }
                             bv = ov;
                             bi = oi;
-                        } else if (ov > bv2) {
+                        } else if (ov > bv2 || (ov == bv2 && oi < bi2)) {
                             bv2 = ov;
+                            bi2 = oi;
                         }
                     } else {
                         if (ov > bv || (ov == bv && oi < bi)) {
@@ -1882,6 +1901,7 @@ __device__ __forceinline__ void head_screen_refine_body(
                     if constexpr (kEmitSecond) {
                         if (rows == 1u && r == 0u) {
                             refine_max_val[static_cast<size_t>(max_unique) + blockIdx.x] = bv2;
+                            refine_max_id[static_cast<size_t>(max_unique) + blockIdx.x] = bi2;
                         }
                     }
                 }

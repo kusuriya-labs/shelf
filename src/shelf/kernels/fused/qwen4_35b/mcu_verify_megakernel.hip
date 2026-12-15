@@ -383,6 +383,8 @@ __device__ __forceinline__ void run_ple_tail_verify(
         const float w3 = bf16_ptr(cw + 3u);
         const uint32_t m_beg = args.verify_ctrl->run_begin[r_idx];
         const uint32_t m_len = args.verify_ctrl->run_len[r_idx];
+        const bool tree_leaf = (args.tree_branch_leaf != 0u && m_len >= 3u);
+        float saved_h0 = 0.0f;
         for (uint32_t k_i = 0u; k_i < m_len; ++k_i) {
             const uint32_t m = m_beg + k_i;
             if (args.ple_conv_history_store != nullptr && m < args.ple_conv_history_rows) {
@@ -393,6 +395,13 @@ __device__ __forceinline__ void run_ple_tail_verify(
                 for (uint32_t i = 0u; i < kQwen4_35bPleConvHist; ++i) {
                     hp[static_cast<uint64_t>(i) * args.ple_conv_history_stride + ch] = to_bf16(hist[i]);
                 }
+            }
+            if (tree_leaf && k_i + 2u == m_len) {
+                saved_h0 = hist[0];
+            } else if (tree_leaf && k_i + 1u == m_len) {
+#pragma unroll
+                for (uint32_t i = kQwen4_35bPleConvHist - 1u; i > 0u; --i) hist[i] = hist[i - 1u];
+                hist[0] = saved_h0;
             }
             const float x = bf16_ptr(ple_m(m, kQwen4_35bVerifyPleOffConvNorm) + ch);
             const float y = w0 * hist[0] + w1 * hist[3] + w2 * hist[6] + w3 * x;
@@ -469,8 +478,17 @@ __device__ __forceinline__ void run_gdn_conv_verify(
             const float w3 = bf16_ptr(cw + 3u);
             const uint32_t m_beg = args.verify_ctrl->run_begin[r_idx];
             const uint32_t m_len = args.verify_ctrl->run_len[r_idx];
+            const bool tree_leaf = (args.tree_branch_leaf != 0u && m_len >= 3u);
+            float saved_s0 = 0.0f;
             for (uint32_t k_i = 0u; k_i < m_len; ++k_i) {
                 const uint32_t m = m_beg + k_i;
+                if (tree_leaf && k_i + 2u == m_len) {
+                    saved_s0 = s0;
+                } else if (tree_leaf && k_i + 1u == m_len) {
+                    s2 = s1;
+                    s1 = s0;
+                    s0 = saved_s0;
+                }
                 const bf16_t x_b = gdn_bf16(m, kQwen4_35bVerifyGdnOffQkv)[ch];
                 const float x = bf16_ptr(&x_b);
                 const float y = w0 * s0 + w1 * s1 + w2 * s2 + w3 * x;
@@ -605,8 +623,12 @@ __device__ __forceinline__ void run_gdn_rec_verify(
         const uint32_t defer_mode = defer_raw & 1u;
         const uint32_t cur_bank = (defer_raw >> 4u) & 1u;
         const uint32_t prev_committed = (defer_raw >> 8u) & 0xFu;
+        const uint32_t prev_mask_bits = (defer_raw >> 12u) & 0xFu;
+        const uint32_t prev_row_mask = prev_mask_bits != 0u
+            ? prev_mask_bits
+            : (prev_committed > 0u ? ((1u << prev_committed) - 1u) : 0u);
         const uint32_t cur_row_base = cur_bank * 4u;
-        if (prev_committed > 0u &&
+        if (prev_row_mask != 0u &&
             args.gdn_compact_delta != nullptr &&
             args.gdn_compact_k != nullptr &&
             args.gdn_compact_a != nullptr) {
@@ -617,7 +639,8 @@ __device__ __forceinline__ void run_gdn_rec_verify(
                 static_cast<uint64_t>(ld.state_index) * args.gdn_compact_k_layer_stride;
             const uint64_t a_layer_off =
                 static_cast<uint64_t>(ld.state_index) * args.gdn_compact_a_layer_stride;
-            for (uint32_t pm = 0u; pm < prev_committed; ++pm) {
+            for (uint32_t pm = 0u; pm < 4u; ++pm) {
+                if ((prev_row_mask & (1u << pm)) == 0u) continue;
                 const uint64_t row_idx = static_cast<uint64_t>(prev_row_base + pm);
                 const float4 pdelta = *reinterpret_cast<const float4*>(
                     args.gdn_compact_delta + d_layer_off +
@@ -652,6 +675,7 @@ __device__ __forceinline__ void run_gdn_rec_verify(
 
         const uint32_t m_beg = args.verify_ctrl->run_begin[r_idx];
         const uint32_t m_len = args.verify_ctrl->run_len[r_idx];
+        const bool tree_leaf = (args.tree_branch_leaf != 0u && m_len >= 3u);
         for (uint32_t k_i = 0u; k_i < m_len; ++k_i) {
             const uint32_t m = m_beg + k_i;
             const bf16_t* b_buf = gdn_bf16(m, kQwen4_35bVerifyGdnOffAB);
@@ -765,13 +789,15 @@ __device__ __forceinline__ void run_gdn_rec_verify(
                     args.gdn_compact_k[koff] = k_row[tid];
                 }
             }
+            if (!tree_leaf || k_i + 2u != m_len) {
 #pragma unroll
-            for (uint32_t r = 0u; r < kReps; ++r) {
-                const float kr = __shfl(kl, r * kKStride + lane_k);
-                s_reg[r].x = __fmaf_rn(s_reg[r].x, d_t, kr * delta.x);
-                s_reg[r].y = __fmaf_rn(s_reg[r].y, d_t, kr * delta.y);
-                s_reg[r].z = __fmaf_rn(s_reg[r].z, d_t, kr * delta.z);
-                s_reg[r].w = __fmaf_rn(s_reg[r].w, d_t, kr * delta.w);
+                for (uint32_t r = 0u; r < kReps; ++r) {
+                    const float kr = __shfl(kl, r * kKStride + lane_k);
+                    s_reg[r].x = __fmaf_rn(s_reg[r].x, d_t, kr * delta.x);
+                    s_reg[r].y = __fmaf_rn(s_reg[r].y, d_t, kr * delta.y);
+                    s_reg[r].z = __fmaf_rn(s_reg[r].z, d_t, kr * delta.z);
+                    s_reg[r].w = __fmaf_rn(s_reg[r].w, d_t, kr * delta.w);
+                }
             }
             lds_barrier();
         }
@@ -1349,7 +1375,7 @@ void mcu_run_qsa_core_batch(
     uint32_t batch_n,
     uint64_t active_lo,
     bool same_slot_serial_partial) {
-    mcu_run_qsa_core_batch_impl<kKvDType>(
+    mcu_run_qsa_core_batch_impl<kKvDType, false, true>(
         args, ld, s, base_epoch, cta, p_tid, batch_n, active_lo, same_slot_serial_partial);
 }
 
