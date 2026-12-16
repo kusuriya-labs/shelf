@@ -135,6 +135,11 @@ public:
 
     void ingest(int32_t token_id);
     void ingest_span(std::span<const int32_t> tokens);
+    void ingest_prompt_prefix(std::span<const int32_t> prefix, std::size_t budget = SIZE_MAX) {
+        if (total_tokens_ >= prefix.size()) return;
+        const auto remaining = prefix.subspan(static_cast<std::size_t>(total_tokens_));
+        ingest_span(remaining.first(std::min(remaining.size(), budget)));
+    }
     void ingest_timed(int32_t token_id);
     void ingest_span_timed(std::span<const int32_t> tokens);
 

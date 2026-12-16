@@ -363,6 +363,7 @@ struct MtpPendingPrefill {
     runtime::ThinkingBudget thinking{};
     runtime::PostThinkingSamplingState post_thinking{};
     runtime::JaLangMixRequestState langmix{};
+    runtime::OnlineNgramMatcher ngram{};
     MtpPrefillLog log{};
     bool ple_history_stale = false;
     uint32_t save_interval = 0u;
@@ -1305,6 +1306,16 @@ struct ServeController::Impl {
             if (!submitted.ok()) {
                 exec_status = submitted.status();
             } else {
+                if (state.config_.ngram.enabled) {
+                    for (const PrefillItem& item : items) {
+                        auto& req = *mtp.pending_prefill[item.pending_idx];
+                        if (req.max_new_tokens == 1u) continue;
+                        const std::size_t rows = item.prompt_end - item.prompt_begin;
+                        req.ngram.ingest_prompt_prefix(
+                            std::span(req.input_tokens).first(item.prompt_end),
+                            std::max<std::size_t>(4096u, 4u * rows));
+                    }
+                }
                 auto* host_sampled = static_cast<int32_t*>(target.host_sampled_staging);
                 auto completed = shelf::runtime::complete_batch_with_samples(
                     target, std::move(submitted.value()), state.stream(), output_count);
@@ -1541,11 +1552,6 @@ struct ServeController::Impl {
             admitted->base_sampling = req.base_sampling;
             admitted->post_thinking = req.post_thinking;
             admitted->post_thinking.ingest_token(pending_token);
-            if (state.config_.ngram.enabled) {
-                admitted->ngram.configure(state.config_.ngram);
-                admitted->ngram.ingest_span(admitted->input_tokens);
-                admitted->ngram.ingest_timed(pending_token);
-            }
             if (shelf::runtime::ja_langmix_guard_enabled()) {
                 admitted->langmix = std::move(req.langmix);
                 admitted->langmix.ingest_token(pending_token);
@@ -1567,6 +1573,12 @@ struct ServeController::Impl {
                                                                  state.stream());
                 mtp.free_slots.push_back(admitted->drafter_slot);
             } else {
+                if (state.config_.ngram.enabled) {
+                    admitted->ngram = std::move(req.ngram);
+                    admitted->ngram.configure(state.config_.ngram);
+                    admitted->ngram.ingest_prompt_prefix(admitted->input_tokens);
+                    admitted->ngram.ingest_timed(pending_token);
+                }
                 if (skip_draft_warmup) {
                     if (drafter.kv_valid_from < prompt_len) {
                         drafter.kv_valid_from = prompt_len;
