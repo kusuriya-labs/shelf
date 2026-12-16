@@ -35,6 +35,18 @@ __device__ __forceinline__ float hc_bits_load(uint32_t bits) {
     return __uint_as_float(bits << 16u);
 }
 
+__device__ __forceinline__ uint32_t hc_pack_bf16x2_rne(float a, float b) {
+    uint32_t ua = __float_as_uint(a);
+    uint32_t ub = __float_as_uint(b);
+    ua += 0x7FFFu + ((ua >> 16u) & 1u);
+    ub += 0x7FFFu + ((ub >> 16u) & 1u);
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_perm(ub, ua, 0x07060302u);
+#else
+    return (ua >> 16u) | (ub & 0xFFFF0000u);
+#endif
+}
+
 __device__ __forceinline__ uint32_t hc_bits_store(float value) {
     return static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16(value)));
 }
@@ -871,15 +883,14 @@ __global__ __launch_bounds__((kRowsTile / 16u) * 32u, 2) void hyper_up_mix_wide_
 #endif
 }
 
-template <uint32_t kHc, uint32_t kRowsTile, uint32_t kCh, uint32_t kKt>
-__global__ __launch_bounds__((kRowsTile / 16u) * (kCh / 16u) * 32u, 2) void hyper_up_mix_wide_w8a8_pq_kernel(
+template <uint32_t kHc, uint32_t kRowsTile, uint32_t kCh, uint32_t kKt,
+          uint32_t kMWaves = kRowsTile / 16u, uint32_t kChWaves = kCh / 16u>
+__global__ __launch_bounds__(kMWaves * kChWaves * 32u, 2) void hyper_up_mix_wide_w8a8_pq_kernel(
     HyperUpMixArgs args) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     constexpr uint32_t kNt = kHc * kCh;
     constexpr uint32_t kGroups = kKt / 32u;
     constexpr uint32_t kPitch = kKt + 8u;
-    constexpr uint32_t kMWaves = kRowsTile / 16u;
-    constexpr uint32_t kChWaves = kCh / 16u;
     constexpr uint32_t kWaves = kMWaves * kChWaves;
     constexpr uint32_t kThreads = kWaves * 32u;
     constexpr uint32_t kChunks = kKt / 16u;
@@ -1095,7 +1106,7 @@ __global__ __launch_bounds__((kRowsTile / 16u) * (kCh / 16u) * 32u, 2) void hype
         for (uint32_t c = 0u; c < kHc; ++c) {
             const float g = bf16_round_f32(acc[c][e]);
             const float gate =
-                (args.sigmoid_gate != 0u) ? (1.0f / (1.0f + __expf(-g))) : g;
+                (args.sigmoid_gate != 0u) ? __fdividef(1.0f, 1.0f + __expf(-g)) : g;
             const float nv =
                 hc_bits_load(static_cast<uint32_t>(smem.norm[(rl * kHc + c) * kCh + ch_off]));
             total = __fmaf_rn(gate, nv, total);
@@ -1117,6 +1128,22 @@ __global__ __launch_bounds__((kRowsTile / 16u) * (kCh / 16u) * 32u, 2) void hype
         *reinterpret_cast<uint4*>(
             out_base + static_cast<uint64_t>(out_r) * args.output_stride + i0 + out_i8) =
             *reinterpret_cast<const uint4*>(&smem.norm[out_rl * kCh + out_i8]);
+    }
+    if (args.inject_output != nullptr && blockIdx.x == 0u) {
+        const shelf::bf16_t* inj_in = static_cast<const shelf::bf16_t*>(args.inject_input);
+        shelf::bf16_t* inj_out = static_cast<shelf::bf16_t*>(args.inject_output);
+        for (uint32_t idx = tid; idx < kRowsTile * kHc; idx += kThreads) {
+            const uint32_t rl = idx / kHc;
+            const uint32_t h = idx % kHc;
+            const uint32_t r = r0 + rl;
+            if (r < args.rows) {
+                const float x =
+                    bf16_load(inj_in + static_cast<uint64_t>(r) * args.inject_input_stride + h) *
+                    args.inject_inv_hc;
+                inj_out[static_cast<uint64_t>(r) * args.inject_output_stride + h] =
+                    bf16_store(__fdividef(args.inject_scale, 1.0f + __expf(-x)));
+            }
+        }
     }
 #else
     (void)args;
@@ -1444,17 +1471,17 @@ __global__ __launch_bounds__(256) void hyper_apply_rmsnorm_hc4_single_kernel(
     float y1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (active0) {
         const uint2 yp = *reinterpret_cast<const uint2*>(y_row + b0);
-        y0[0] = hc_bits_load(yp.x & 0xFFFFu);
-        y0[1] = hc_bits_load(yp.x >> 16u);
-        y0[2] = hc_bits_load(yp.y & 0xFFFFu);
-        y0[3] = hc_bits_load(yp.y >> 16u);
+        y0[0] = __uint_as_float(yp.x << 16u);
+        y0[1] = __uint_as_float(yp.x & 0xFFFF0000u);
+        y0[2] = __uint_as_float(yp.y << 16u);
+        y0[3] = __uint_as_float(yp.y & 0xFFFF0000u);
     }
     if (active1) {
         const uint2 yp = *reinterpret_cast<const uint2*>(y_row + b1);
-        y1[0] = hc_bits_load(yp.x & 0xFFFFu);
-        y1[1] = hc_bits_load(yp.x >> 16u);
-        y1[2] = hc_bits_load(yp.y & 0xFFFFu);
-        y1[3] = hc_bits_load(yp.y >> 16u);
+        y1[0] = __uint_as_float(yp.x << 16u);
+        y1[1] = __uint_as_float(yp.x & 0xFFFF0000u);
+        y1[2] = __uint_as_float(yp.y << 16u);
+        y1[3] = __uint_as_float(yp.y & 0xFFFF0000u);
     }
 
     uint2 av0[kHc];
@@ -1464,35 +1491,41 @@ __global__ __launch_bounds__(256) void hyper_apply_rmsnorm_hc4_single_kernel(
     #pragma unroll
     for (uint32_t h = 0u; h < kHc; ++h) {
         const size_t h_off = static_cast<size_t>(h) * args.hidden;
+        const uint2 rv0 = active0 ? *reinterpret_cast<const uint2*>(raw_row + h_off + b0)
+                                  : make_uint2(0u, 0u);
+        const uint2 rv1 = active1 ? *reinterpret_cast<const uint2*>(raw_row + h_off + b1)
+                                  : make_uint2(0u, 0u);
         if (active0) {
-            const uint2 rv = *reinterpret_cast<const uint2*>(raw_row + h_off + b0);
-            const uint32_t c0 = hc_bits_store(hc_bits_load(rv.x & 0xFFFFu) + inj[h] * y0[0]);
-            const uint32_t c1 = hc_bits_store(hc_bits_load(rv.x >> 16u) + inj[h] * y0[1]);
-            const uint32_t c2 = hc_bits_store(hc_bits_load(rv.y & 0xFFFFu) + inj[h] * y0[2]);
-            const uint32_t c3 = hc_bits_store(hc_bits_load(rv.y >> 16u) + inj[h] * y0[3]);
-            av0[h] = make_uint2(c0 | (c1 << 16u), c2 | (c3 << 16u));
+            const uint32_t p0 = hc_pack_bf16x2_rne(
+                __fmaf_rn(inj[h], y0[0], __uint_as_float(rv0.x << 16u)),
+                __fmaf_rn(inj[h], y0[1], __uint_as_float(rv0.x & 0xFFFF0000u)));
+            const uint32_t p1 = hc_pack_bf16x2_rne(
+                __fmaf_rn(inj[h], y0[2], __uint_as_float(rv0.y << 16u)),
+                __fmaf_rn(inj[h], y0[3], __uint_as_float(rv0.y & 0xFFFF0000u)));
+            av0[h] = make_uint2(p0, p1);
             *reinterpret_cast<uint2*>(apply_row + h_off + b0) = av0[h];
-            const float f0 = hc_bits_load(c0);
-            const float f1 = hc_bits_load(c1);
-            const float f2 = hc_bits_load(c2);
-            const float f3 = hc_bits_load(c3);
+            const float f0 = __uint_as_float(p0 << 16u);
+            const float f1 = __uint_as_float(p0 & 0xFFFF0000u);
+            const float f2 = __uint_as_float(p1 << 16u);
+            const float f3 = __uint_as_float(p1 & 0xFFFF0000u);
             sum0[h] = __fmaf_rn(f0, f0, sum0[h]);
             sum1[h] = __fmaf_rn(f1, f1, sum1[h]);
             sum0[h] = __fmaf_rn(f2, f2, sum0[h]);
             sum1[h] = __fmaf_rn(f3, f3, sum1[h]);
         }
         if (active1) {
-            const uint2 rv = *reinterpret_cast<const uint2*>(raw_row + h_off + b1);
-            const uint32_t c0 = hc_bits_store(hc_bits_load(rv.x & 0xFFFFu) + inj[h] * y1[0]);
-            const uint32_t c1 = hc_bits_store(hc_bits_load(rv.x >> 16u) + inj[h] * y1[1]);
-            const uint32_t c2 = hc_bits_store(hc_bits_load(rv.y & 0xFFFFu) + inj[h] * y1[2]);
-            const uint32_t c3 = hc_bits_store(hc_bits_load(rv.y >> 16u) + inj[h] * y1[3]);
-            av1[h] = make_uint2(c0 | (c1 << 16u), c2 | (c3 << 16u));
+            const uint32_t p0 = hc_pack_bf16x2_rne(
+                __fmaf_rn(inj[h], y1[0], __uint_as_float(rv1.x << 16u)),
+                __fmaf_rn(inj[h], y1[1], __uint_as_float(rv1.x & 0xFFFF0000u)));
+            const uint32_t p1 = hc_pack_bf16x2_rne(
+                __fmaf_rn(inj[h], y1[2], __uint_as_float(rv1.y << 16u)),
+                __fmaf_rn(inj[h], y1[3], __uint_as_float(rv1.y & 0xFFFF0000u)));
+            av1[h] = make_uint2(p0, p1);
             *reinterpret_cast<uint2*>(apply_row + h_off + b1) = av1[h];
-            const float f0 = hc_bits_load(c0);
-            const float f1 = hc_bits_load(c1);
-            const float f2 = hc_bits_load(c2);
-            const float f3 = hc_bits_load(c3);
+            const float f0 = __uint_as_float(p0 << 16u);
+            const float f1 = __uint_as_float(p0 & 0xFFFF0000u);
+            const float f2 = __uint_as_float(p1 << 16u);
+            const float f3 = __uint_as_float(p1 & 0xFFFF0000u);
             sum0[h] = __fmaf_rn(f0, f0, sum0[h]);
             sum1[h] = __fmaf_rn(f1, f1, sum1[h]);
             sum0[h] = __fmaf_rn(f2, f2, sum0[h]);
@@ -1507,34 +1540,41 @@ __global__ __launch_bounds__(256) void hyper_apply_rmsnorm_hc4_single_kernel(
     }
     detail::lds_barrier();
     if (wave == 0u) {
-        #pragma unroll
-        for (uint32_t h = 0u; h < kHc; ++h) {
-            float total = lane < 8u ? wave_sums[h][lane] : 0.0f;
-            total = detail::rms_wave_reduce_sum(total);
-            if (lane == 0u) {
-                s_rescale[h] = detail::rms_needs_scaling(total, args.hidden, args.eps) ? 1u : 0u;
-                s_inv[h] = rsqrtf(total / static_cast<float>(args.hidden) + args.eps);
-            }
+        const uint32_t rh = lane >> 3u;
+        const uint32_t rw = lane & 7u;
+        float total = wave_sums[rh][rw];
+        total += __shfl_down(total, 4, 8);
+        total += __shfl_down(total, 2, 8);
+        total += __shfl_down(total, 1, 8);
+        if (rw == 0u) {
+            s_rescale[rh] = detail::rms_needs_scaling(total, args.hidden, args.eps) ? 1u : 0u;
+            s_inv[rh] = rsqrtf(total / static_cast<float>(args.hidden) + args.eps);
         }
     }
     detail::lds_barrier();
 
     const uint32_t any_rescale = s_rescale[0] | s_rescale[1] | s_rescale[2] | s_rescale[3];
     if (__builtin_expect(any_rescale != 0u, 0)) {
+        #pragma clang loop unroll(disable)
         for (uint32_t h = 0u; h < kHc; ++h) {
             if (s_rescale[h] == 0u) continue;
+            const size_t h_off = static_cast<size_t>(h) * args.hidden;
+            uint2 a0_r = make_uint2(0u, 0u);
+            uint2 a1_r = make_uint2(0u, 0u);
             float lmax = 0.0f;
             if (active0) {
-                lmax = fmaxf(lmax, fabsf(hc_bits_load(av0[h].x & 0xFFFFu)));
-                lmax = fmaxf(lmax, fabsf(hc_bits_load(av0[h].x >> 16u)));
-                lmax = fmaxf(lmax, fabsf(hc_bits_load(av0[h].y & 0xFFFFu)));
-                lmax = fmaxf(lmax, fabsf(hc_bits_load(av0[h].y >> 16u)));
+                a0_r = *reinterpret_cast<const uint2*>(apply_row + h_off + b0);
+                lmax = fmaxf(lmax, fabsf(__uint_as_float(a0_r.x << 16u)));
+                lmax = fmaxf(lmax, fabsf(__uint_as_float(a0_r.x & 0xFFFF0000u)));
+                lmax = fmaxf(lmax, fabsf(__uint_as_float(a0_r.y << 16u)));
+                lmax = fmaxf(lmax, fabsf(__uint_as_float(a0_r.y & 0xFFFF0000u)));
             }
             if (active1) {
-                lmax = fmaxf(lmax, fabsf(hc_bits_load(av1[h].x & 0xFFFFu)));
-                lmax = fmaxf(lmax, fabsf(hc_bits_load(av1[h].x >> 16u)));
-                lmax = fmaxf(lmax, fabsf(hc_bits_load(av1[h].y & 0xFFFFu)));
-                lmax = fmaxf(lmax, fabsf(hc_bits_load(av1[h].y >> 16u)));
+                a1_r = *reinterpret_cast<const uint2*>(apply_row + h_off + b1);
+                lmax = fmaxf(lmax, fabsf(__uint_as_float(a1_r.x << 16u)));
+                lmax = fmaxf(lmax, fabsf(__uint_as_float(a1_r.x & 0xFFFF0000u)));
+                lmax = fmaxf(lmax, fabsf(__uint_as_float(a1_r.y << 16u)));
+                lmax = fmaxf(lmax, fabsf(__uint_as_float(a1_r.y & 0xFFFF0000u)));
             }
             const float max_abs =
                 detail::rms_scale(detail::rms_block_reduce_max(lmax, wave_sums[0]), args.eps);
@@ -1542,20 +1582,20 @@ __global__ __launch_bounds__(256) void hyper_apply_rmsnorm_hc4_single_kernel(
                 float ss0 = 0.0f;
                 float ss1 = 0.0f;
                 if (active0) {
-                    const float x0 = hc_bits_load(av0[h].x & 0xFFFFu) / max_abs;
-                    const float x1 = hc_bits_load(av0[h].x >> 16u) / max_abs;
-                    const float x2 = hc_bits_load(av0[h].y & 0xFFFFu) / max_abs;
-                    const float x3 = hc_bits_load(av0[h].y >> 16u) / max_abs;
+                    const float x0 = __uint_as_float(a0_r.x << 16u) / max_abs;
+                    const float x1 = __uint_as_float(a0_r.x & 0xFFFF0000u) / max_abs;
+                    const float x2 = __uint_as_float(a0_r.y << 16u) / max_abs;
+                    const float x3 = __uint_as_float(a0_r.y & 0xFFFF0000u) / max_abs;
                     ss0 = __fmaf_rn(x0, x0, ss0);
                     ss1 = __fmaf_rn(x1, x1, ss1);
                     ss0 = __fmaf_rn(x2, x2, ss0);
                     ss1 = __fmaf_rn(x3, x3, ss1);
                 }
                 if (active1) {
-                    const float x0 = hc_bits_load(av1[h].x & 0xFFFFu) / max_abs;
-                    const float x1 = hc_bits_load(av1[h].x >> 16u) / max_abs;
-                    const float x2 = hc_bits_load(av1[h].y & 0xFFFFu) / max_abs;
-                    const float x3 = hc_bits_load(av1[h].y >> 16u) / max_abs;
+                    const float x0 = __uint_as_float(a1_r.x << 16u) / max_abs;
+                    const float x1 = __uint_as_float(a1_r.x & 0xFFFF0000u) / max_abs;
+                    const float x2 = __uint_as_float(a1_r.y << 16u) / max_abs;
+                    const float x3 = __uint_as_float(a1_r.y & 0xFFFF0000u) / max_abs;
                     ss0 = __fmaf_rn(x0, x0, ss0);
                     ss1 = __fmaf_rn(x1, x1, ss1);
                     ss0 = __fmaf_rn(x2, x2, ss0);
@@ -1590,43 +1630,37 @@ __global__ __launch_bounds__(256) void hyper_apply_rmsnorm_hc4_single_kernel(
         const size_t col = static_cast<size_t>(h) * args.hidden + base;
         const uint2 wv = *reinterpret_cast<const uint2*>(weight_base + col);
         const float inv = s_inv[h];
-        const uint32_t n0 = hc_bits_store(
-            (hc_bits_load(av.x & 0xFFFFu) * inv) * (1.0f + hc_bits_load(wv.x & 0xFFFFu)));
-        const uint32_t n1 = hc_bits_store(
-            (hc_bits_load(av.x >> 16u) * inv) * (1.0f + hc_bits_load(wv.x >> 16u)));
-        const uint32_t n2 = hc_bits_store(
-            (hc_bits_load(av.y & 0xFFFFu) * inv) * (1.0f + hc_bits_load(wv.y & 0xFFFFu)));
-        const uint32_t n3 = hc_bits_store(
-            (hc_bits_load(av.y >> 16u) * inv) * (1.0f + hc_bits_load(wv.y >> 16u)));
-        *reinterpret_cast<uint2*>(norm_row + col) =
-            make_uint2(n0 | (n1 << 16u), n2 | (n3 << 16u));
-        if constexpr (kQuantInt8G32 || kWithInject) {
-            const float q0 = hc_bits_load(n0);
-            const float q1 = hc_bits_load(n1);
-            const float q2 = hc_bits_load(n2);
-            const float q3 = hc_bits_load(n3);
-            if constexpr (kQuantInt8G32) {
-                float amax = fmaxf(fmaxf(fabsf(q0), fabsf(q1)), fmaxf(fabsf(q2), fabsf(q3)));
-                amax = fmaxf(amax, __shfl_xor(amax, 1u, 8u));
-                amax = fmaxf(amax, __shfl_xor(amax, 2u, 8u));
-                amax = fmaxf(amax, __shfl_xor(amax, 4u, 8u));
-                const bool nz = (amax > 0.0f && isfinite(amax));
-                const float scale = nz ? (amax * (1.0f / 127.0f)) : 1.0f;
-                const float inv_s = nz ? __fdividef(127.0f, amax) : 0.0f;
-                *reinterpret_cast<uint32_t*>(qcode_row + col) =
-                    hc_pack_i8x4(q0, q1, q2, q3, inv_s);
-                if ((tid & 7u) == 0u) qscale_row[col >> 5u] = scale;
-            }
-            if constexpr (kWithInject) {
-                #pragma unroll
-                for (uint32_t r = 0u; r < kHc; ++r) {
-                    const uint2 iw = *reinterpret_cast<const uint2*>(
-                        inj_weight_base + static_cast<size_t>(r) * width + col);
-                    inj_acc[r] = __fmaf_rn(__uint_as_float((iw.x & 0xFFFFu) << 16u), q0, inj_acc[r]);
-                    inj_acc[r] = __fmaf_rn(__uint_as_float(iw.x & 0xFFFF0000u), q1, inj_acc[r]);
-                    inj_acc[r] = __fmaf_rn(__uint_as_float((iw.y & 0xFFFFu) << 16u), q2, inj_acc[r]);
-                    inj_acc[r] = __fmaf_rn(__uint_as_float(iw.y & 0xFFFF0000u), q3, inj_acc[r]);
-                }
+        const uint32_t p0 = hc_pack_bf16x2_rne(
+            (__uint_as_float(av.x << 16u) * inv) * (1.0f + __uint_as_float(wv.x << 16u)),
+            (__uint_as_float(av.x & 0xFFFF0000u) * inv) * (1.0f + __uint_as_float(wv.x & 0xFFFF0000u)));
+        const uint32_t p1 = hc_pack_bf16x2_rne(
+            (__uint_as_float(av.y << 16u) * inv) * (1.0f + __uint_as_float(wv.y << 16u)),
+            (__uint_as_float(av.y & 0xFFFF0000u) * inv) * (1.0f + __uint_as_float(wv.y & 0xFFFF0000u)));
+        const uint2 nv = make_uint2(p0, p1);
+        *reinterpret_cast<uint2*>(norm_row + col) = nv;
+        if constexpr (kQuantInt8G32) {
+            const float q0 = __uint_as_float(p0 << 16u);
+            const float q1 = __uint_as_float(p0 & 0xFFFF0000u);
+            const float q2 = __uint_as_float(p1 << 16u);
+            const float q3 = __uint_as_float(p1 & 0xFFFF0000u);
+            float amax = fmaxf(fmaxf(fabsf(q0), fabsf(q1)), fmaxf(fabsf(q2), fabsf(q3)));
+            amax = fmaxf(amax, __shfl_xor(amax, 1u, 8u));
+            amax = fmaxf(amax, __shfl_xor(amax, 2u, 8u));
+            amax = fmaxf(amax, __shfl_xor(amax, 4u, 8u));
+            const bool nz = (amax > 0.0f && isfinite(amax));
+            const float scale = nz ? (amax * (1.0f / 127.0f)) : 1.0f;
+            const float inv_s = nz ? __fdividef(127.0f, amax) : 0.0f;
+            *reinterpret_cast<uint32_t*>(qcode_row + col) =
+                hc_pack_i8x4(q0, q1, q2, q3, inv_s);
+            if ((tid & 7u) == 0u) qscale_row[col >> 5u] = scale;
+        }
+        if constexpr (kWithInject) {
+            #pragma unroll
+            for (uint32_t r = 0u; r < kHc; ++r) {
+                const uint2 iw = *reinterpret_cast<const uint2*>(
+                    inj_weight_base + static_cast<size_t>(r) * width + col);
+                inj_acc[r] = hc_accumulate_bf16_pair(iw.x, nv.x, inj_acc[r]);
+                inj_acc[r] = hc_accumulate_bf16_pair(iw.y, nv.y, inj_acc[r]);
             }
         }
     };
@@ -1648,11 +1682,19 @@ __global__ __launch_bounds__(256) void hyper_apply_rmsnorm_hc4_single_kernel(
             shelf::bf16_t* inj_out =
                 static_cast<shelf::bf16_t*>(args.inject_output) +
                 static_cast<size_t>(row) * args.inject_output_stride;
-            #pragma unroll
-            for (uint32_t r = 0u; r < kHc; ++r) {
-                float total = lane < 8u ? wave_sums[r][lane] : 0.0f;
-                total = detail::rms_wave_reduce_sum(total);
-                if (lane == 0u) inj_out[r] = bf16_store(total);
+            const uint32_t rr = lane >> 3u;
+            const uint32_t rw = lane & 7u;
+            float total = wave_sums[rr][rw];
+            total += __shfl_down(total, 4, 8);
+            total += __shfl_down(total, 2, 8);
+            total += __shfl_down(total, 1, 8);
+            if (rw == 0u) {
+                if (args.inject_apply_sigmoid != 0u) {
+                    const float x = bf16_round_f32(total) * args.inject_inv_hc;
+                    inj_out[rr] = bf16_store(__fdividef(args.inject_scale, 1.0f + __expf(-x)));
+                } else {
+                    inj_out[rr] = bf16_store(total);
+                }
             }
         }
     }
@@ -2873,6 +2915,13 @@ bool hyper_up_mix_wide_eligible(const HyperUpMixArgs& args) noexcept {
         if ((args.k & 15u) != 0u) return false;
         if ((args.input_stride & 7u) != 0u) return false;
         if ((reinterpret_cast<uintptr_t>(args.input) & 15u) != 0u) return false;
+    }
+    if (args.inject_output != nullptr || args.inject_input != nullptr) {
+        if (args.inject_input == nullptr || args.inject_output == nullptr ||
+            args.inject_input_stride < args.hc || args.inject_output_stride < args.hc ||
+            args.up_is_int8_w32 == 0u || args.act_is_int8_g32 == 0u) {
+            return false;
+        }
     }
     return detail::device_supports_gfx12_wmma();
 }

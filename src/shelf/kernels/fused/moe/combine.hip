@@ -24,24 +24,55 @@ __device__ __forceinline__ float bf16_bits_f32(uint32_t bits) {
     return __uint_as_float(bits << 16u);
 }
 
-__device__ __forceinline__ uint32_t f32_bf16_bits(float v) {
-    return static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16(v)));
+__device__ __forceinline__ uint4 combine_load_nt_u4(const void* p) {
+    using u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
+    const u32x4_t v = __builtin_nontemporal_load(static_cast<const u32x4_t*>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+
+__device__ __forceinline__ void combine_store_nt_u4(void* p, uint4 v) {
+    using u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
+    const u32x4_t packed{v.x, v.y, v.z, v.w};
+    __builtin_nontemporal_store(packed, static_cast<u32x4_t*>(p));
+}
+
+__device__ __forceinline__ float combine_dot2_bf16(uint32_t a, uint32_t b, float acc) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using Short2 = short __attribute__((ext_vector_type(2)));
+    return __builtin_amdgcn_fdot2_f32_bf16(
+        __builtin_bit_cast(Short2, a), __builtin_bit_cast(Short2, b), acc, false);
+#else
+    acc = __fmaf_rn(__uint_as_float(a << 16u), __uint_as_float(b << 16u), acc);
+    return __fmaf_rn(__uint_as_float(a & 0xFFFF0000u), __uint_as_float(b & 0xFFFF0000u), acc);
+#endif
 }
 
 __device__ __forceinline__ void fma_bf16x8(uint4 packed, float w, float (&acc)[8]) {
     const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
     #pragma unroll
     for (uint32_t p = 0u; p < 4u; ++p) {
-        acc[2u * p + 0u] = __fmaf_rn(w, bf16_bits_f32(words[p] & 0xFFFFu), acc[2u * p + 0u]);
-        acc[2u * p + 1u] = __fmaf_rn(w, bf16_bits_f32(words[p] >> 16u), acc[2u * p + 1u]);
+        acc[2u * p + 0u] = __fmaf_rn(w, __uint_as_float(words[p] << 16u), acc[2u * p + 0u]);
+        acc[2u * p + 1u] = __fmaf_rn(w, __uint_as_float(words[p] & 0xFFFF0000u), acc[2u * p + 1u]);
     }
+}
+
+__device__ __forceinline__ uint32_t combine_pack_bf16x2_rne(float a, float b) {
+    uint32_t ua = __float_as_uint(a);
+    uint32_t ub = __float_as_uint(b);
+    ua += 0x7FFFu + ((ua >> 16u) & 1u);
+    ub += 0x7FFFu + ((ub >> 16u) & 1u);
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_perm(ub, ua, 0x07060302u);
+#else
+    return (ua >> 16u) | (ub & 0xFFFF0000u);
+#endif
 }
 
 __device__ __forceinline__ uint4 pack_bf16x8(const float (&v)[8]) {
     uint32_t words[4];
     #pragma unroll
     for (uint32_t p = 0u; p < 4u; ++p) {
-        words[p] = f32_bf16_bits(v[2u * p + 0u]) | (f32_bf16_bits(v[2u * p + 1u]) << 16u);
+        words[p] = combine_pack_bf16x2_rne(v[2u * p + 0u], v[2u * p + 1u]);
     }
     return make_uint4(words[0], words[1], words[2], words[3]);
 }
@@ -89,6 +120,7 @@ __device__ __forceinline__ void accumulate_scaled_squares_bf16x8(
     }
 }
 
+template <bool kNonTemporal = false>
 __device__ __forceinline__ uint4 combine_vec8_element(
     const shelf::bf16_t* __restrict__ expert_output,
     const int32_t* s_row,
@@ -102,6 +134,10 @@ __device__ __forceinline__ uint4 combine_vec8_element(
     uint32_t shared_row_stride,
     bool include_experts) {
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    auto ld_u4 = [&](const shelf::bf16_t* p) -> uint4 {
+        if constexpr (kNonTemporal) return combine_load_nt_u4(p);
+        else return *reinterpret_cast<const uint4*>(p);
+    };
     if (include_experts) {
         uint32_t j = 0u;
         for (; j + 4u <= top_k; j += 4u) {
@@ -109,14 +145,10 @@ __device__ __forceinline__ uint4 combine_vec8_element(
             const int32_t r1 = s_row[j + 1u];
             const int32_t r2 = s_row[j + 2u];
             const int32_t r3 = s_row[j + 3u];
-            const uint4 v0 = r0 >= 0 ? *reinterpret_cast<const uint4*>(
-                expert_output + static_cast<size_t>(r0) * expert_row_stride + f) : make_uint4(0u, 0u, 0u, 0u);
-            const uint4 v1 = r1 >= 0 ? *reinterpret_cast<const uint4*>(
-                expert_output + static_cast<size_t>(r1) * expert_row_stride + f) : make_uint4(0u, 0u, 0u, 0u);
-            const uint4 v2 = r2 >= 0 ? *reinterpret_cast<const uint4*>(
-                expert_output + static_cast<size_t>(r2) * expert_row_stride + f) : make_uint4(0u, 0u, 0u, 0u);
-            const uint4 v3 = r3 >= 0 ? *reinterpret_cast<const uint4*>(
-                expert_output + static_cast<size_t>(r3) * expert_row_stride + f) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 v0 = r0 >= 0 ? ld_u4(expert_output + static_cast<size_t>(r0) * expert_row_stride + f) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 v1 = r1 >= 0 ? ld_u4(expert_output + static_cast<size_t>(r1) * expert_row_stride + f) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 v2 = r2 >= 0 ? ld_u4(expert_output + static_cast<size_t>(r2) * expert_row_stride + f) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 v3 = r3 >= 0 ? ld_u4(expert_output + static_cast<size_t>(r3) * expert_row_stride + f) : make_uint4(0u, 0u, 0u, 0u);
             if (r0 >= 0) fma_bf16x8(v0, s_weight[j + 0u], acc);
             if (r1 >= 0) fma_bf16x8(v1, s_weight[j + 1u], acc);
             if (r2 >= 0) fma_bf16x8(v2, s_weight[j + 2u], acc);
@@ -125,19 +157,18 @@ __device__ __forceinline__ uint4 combine_vec8_element(
         for (; j < top_k; ++j) {
             const int32_t r = s_row[j];
             if (r < 0) continue;
-            const uint4 v = *reinterpret_cast<const uint4*>(
-                expert_output + static_cast<size_t>(r) * expert_row_stride + f);
+            const uint4 v = ld_u4(expert_output + static_cast<size_t>(r) * expert_row_stride + f);
             fma_bf16x8(v, s_weight[j], acc);
         }
     }
     if (shared_output != nullptr) {
-        const uint4 sv = *reinterpret_cast<const uint4*>(
-            shared_output + static_cast<size_t>(t) * shared_row_stride + f);
+        const uint4 sv = ld_u4(shared_output + static_cast<size_t>(t) * shared_row_stride + f);
         fma_bf16x8(sv, gate, acc);
     }
     return pack_bf16x8(acc);
 }
 
+template <bool kNonTemporal = false>
 __device__ __forceinline__ uint4 combine_from_packed_vec8_element(
     const shelf::bf16_t* __restrict__ packed_bf16,
     const float* __restrict__ packed_weight,
@@ -150,27 +181,30 @@ __device__ __forceinline__ uint4 combine_from_packed_vec8_element(
     uint32_t packed_row_stride,
     uint32_t shared_row_stride) {
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    auto ld_u4 = [&](const shelf::bf16_t* p) -> uint4 {
+        if constexpr (kNonTemporal) return combine_load_nt_u4(p);
+        else return *reinterpret_cast<const uint4*>(p);
+    };
     const size_t base_slot = static_cast<size_t>(t) * top_k;
     const shelf::bf16_t* row_ptr = packed_bf16 + base_slot * packed_row_stride + f;
     const float* w_ptr = packed_weight + base_slot;
     uint32_t j = 0u;
     for (; j + 4u <= cnt; j += 4u) {
-        const uint4 v0 = *reinterpret_cast<const uint4*>(row_ptr + static_cast<size_t>(j + 0u) * packed_row_stride);
-        const uint4 v1 = *reinterpret_cast<const uint4*>(row_ptr + static_cast<size_t>(j + 1u) * packed_row_stride);
-        const uint4 v2 = *reinterpret_cast<const uint4*>(row_ptr + static_cast<size_t>(j + 2u) * packed_row_stride);
-        const uint4 v3 = *reinterpret_cast<const uint4*>(row_ptr + static_cast<size_t>(j + 3u) * packed_row_stride);
+        const uint4 v0 = ld_u4(row_ptr + static_cast<size_t>(j + 0u) * packed_row_stride);
+        const uint4 v1 = ld_u4(row_ptr + static_cast<size_t>(j + 1u) * packed_row_stride);
+        const uint4 v2 = ld_u4(row_ptr + static_cast<size_t>(j + 2u) * packed_row_stride);
+        const uint4 v3 = ld_u4(row_ptr + static_cast<size_t>(j + 3u) * packed_row_stride);
         fma_bf16x8(v0, w_ptr[j + 0u], acc);
         fma_bf16x8(v1, w_ptr[j + 1u], acc);
         fma_bf16x8(v2, w_ptr[j + 2u], acc);
         fma_bf16x8(v3, w_ptr[j + 3u], acc);
     }
     for (; j < cnt; ++j) {
-        const uint4 v = *reinterpret_cast<const uint4*>(row_ptr + static_cast<size_t>(j) * packed_row_stride);
+        const uint4 v = ld_u4(row_ptr + static_cast<size_t>(j) * packed_row_stride);
         fma_bf16x8(v, w_ptr[j], acc);
     }
     if (shared_output != nullptr) {
-        const uint4 sv = *reinterpret_cast<const uint4*>(
-            shared_output + static_cast<size_t>(t) * shared_row_stride + f);
+        const uint4 sv = ld_u4(shared_output + static_cast<size_t>(t) * shared_row_stride + f);
         fma_bf16x8(sv, gate, acc);
     }
     return pack_bf16x8(acc);
@@ -181,10 +215,10 @@ __device__ __forceinline__ uint4 apply_bf16x8(uint4 rv, const float (&yv)[8], fl
     uint32_t ow[4];
     #pragma unroll
     for (uint32_t p = 0u; p < 4u; ++p) {
-        const float a0 = bf16_bits_f32(rw[p] & 0xFFFFu);
-        const float a1 = bf16_bits_f32(rw[p] >> 16u);
-        ow[p] = f32_bf16_bits(__fmaf_rn(inj, yv[2u * p + 0u], a0)) |
-                (f32_bf16_bits(__fmaf_rn(inj, yv[2u * p + 1u], a1)) << 16u);
+        const float a0 = __uint_as_float(rw[p] << 16u);
+        const float a1 = __uint_as_float(rw[p] & 0xFFFF0000u);
+        ow[p] = combine_pack_bf16x2_rne(
+            __fmaf_rn(inj, yv[2u * p + 0u], a0), __fmaf_rn(inj, yv[2u * p + 1u], a1));
     }
     return make_uint4(ow[0], ow[1], ow[2], ow[3]);
 }
@@ -195,12 +229,11 @@ __device__ __forceinline__ uint4 norm_bf16x8(uint4 av, uint4 wv, float inv) {
     uint32_t ow[4];
     #pragma unroll
     for (uint32_t p = 0u; p < 4u; ++p) {
-        const float x0 = bf16_bits_f32(aw[p] & 0xFFFFu);
-        const float x1 = bf16_bits_f32(aw[p] >> 16u);
-        const float w0 = bf16_bits_f32(ww[p] & 0xFFFFu);
-        const float w1 = bf16_bits_f32(ww[p] >> 16u);
-        ow[p] = f32_bf16_bits((x0 * inv) * (1.0f + w0)) |
-                (f32_bf16_bits((x1 * inv) * (1.0f + w1)) << 16u);
+        const float x0 = __uint_as_float(aw[p] << 16u);
+        const float x1 = __uint_as_float(aw[p] & 0xFFFF0000u);
+        const float w0 = __uint_as_float(ww[p] << 16u);
+        const float w1 = __uint_as_float(ww[p] & 0xFFFF0000u);
+        ow[p] = combine_pack_bf16x2_rne((x0 * inv) * (1.0f + w0), (x1 * inv) * (1.0f + w1));
     }
     return make_uint4(ow[0], ow[1], ow[2], ow[3]);
 }
@@ -617,7 +650,7 @@ __device__ __forceinline__ uint32_t combine_pack_i8x4(
            (static_cast<uint32_t>(static_cast<uint8_t>(combine_i8_code(v3 * inv))) << 24u);
 }
 
-template <bool kWithRmsNorm, bool kQuantInt8G32, bool kWithInject>
+template <bool kWithRmsNorm, bool kQuantInt8G32, bool kWithInject, bool kPacked>
 __device__ __forceinline__ void moe_combine_hyper_apply_hc4_single_body(
     MoeCombineHyperApplyArgs args) {
     constexpr uint32_t kHc = 4u;
@@ -629,14 +662,16 @@ __device__ __forceinline__ void moe_combine_hyper_apply_hc4_single_body(
     const uint32_t f = tid * 8u;
     const bool active = f < args.hidden;
 
-    __shared__ int32_t s_row[kCombineMaxTopK];
-    __shared__ float s_weight[kCombineMaxTopK];
+    __shared__ int32_t s_row[kPacked ? 1 : kCombineMaxTopK];
+    __shared__ float s_weight[kPacked ? 1 : kCombineMaxTopK];
     __shared__ float wave_sums[kHc][8];
     __shared__ float s_inv[kHc];
     __shared__ uint32_t s_rescale[kHc];
 
-    const uint32_t packed_cnt = args.packed_bf16 != nullptr ? min(args.top_k, args.tok_count[t]) : 0u;
-    if (args.packed_bf16 == nullptr) {
+    uint32_t packed_cnt = 0u;
+    if constexpr (kPacked) {
+        packed_cnt = min(args.top_k, args.tok_count[t]);
+    } else {
         load_and_sort_slots(args.slot_row_of, args.sel_weight, s_row, s_weight, t, args.top_k, tid);
     }
 
@@ -648,13 +683,16 @@ __device__ __forceinline__ void moe_combine_hyper_apply_hc4_single_body(
 
     float yv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     if (active) {
-        const uint4 y_pack = args.packed_bf16 != nullptr
-            ? combine_from_packed_vec8_element(
-                  args.packed_bf16, args.packed_weight, args.shared_output, gate, t, f,
-                  args.top_k, packed_cnt, args.packed_row_stride, args.shared_row_stride)
-            : combine_vec8_element(
-                  args.expert_output, s_row, s_weight, args.shared_output, gate, t, f, args.top_k,
-                  args.expert_row_stride, args.shared_row_stride, args.include_experts);
+        uint4 y_pack;
+        if constexpr (kPacked) {
+            y_pack = combine_from_packed_vec8_element<kQuantInt8G32>(
+                args.packed_bf16, args.packed_weight, args.shared_output, gate, t, f,
+                args.top_k, packed_cnt, args.packed_row_stride, args.shared_row_stride);
+        } else {
+            y_pack = combine_vec8_element<kQuantInt8G32>(
+                args.expert_output, s_row, s_weight, args.shared_output, gate, t, f, args.top_k,
+                args.expert_row_stride, args.shared_row_stride, args.include_experts);
+        }
         unpack_bf16x8(y_pack, yv);
     }
 
@@ -673,8 +711,12 @@ __device__ __forceinline__ void moe_combine_hyper_apply_hc4_single_body(
     if (active) {
         #pragma unroll
         for (uint32_t h = 0u; h < kHc; ++h) {
-            rv[h] = *reinterpret_cast<const uint4*>(
-                raw_row + static_cast<size_t>(h) * args.hidden + f);
+            if constexpr (kQuantInt8G32) {
+                rv[h] = combine_load_nt_u4(raw_row + static_cast<size_t>(h) * args.hidden + f);
+            } else {
+                rv[h] = *reinterpret_cast<const uint4*>(
+                    raw_row + static_cast<size_t>(h) * args.hidden + f);
+            }
         }
     }
 
@@ -685,8 +727,12 @@ __device__ __forceinline__ void moe_combine_hyper_apply_hc4_single_body(
         #pragma unroll
         for (uint32_t h = 0u; h < kHc; ++h) {
             av[h] = apply_bf16x8(rv[h], yv, inj[h]);
-            *reinterpret_cast<uint4*>(
-                apply_row + static_cast<size_t>(h) * args.hidden + f) = av[h];
+            if constexpr (kQuantInt8G32) {
+                combine_store_nt_u4(apply_row + static_cast<size_t>(h) * args.hidden + f, av[h]);
+            } else {
+                *reinterpret_cast<uint4*>(
+                    apply_row + static_cast<size_t>(h) * args.hidden + f) = av[h];
+            }
             if constexpr (kWithRmsNorm) {
                 accumulate_squares_bf16x8(av[h], sum0[h], sum1[h]);
             }
@@ -701,29 +747,35 @@ __device__ __forceinline__ void moe_combine_hyper_apply_hc4_single_body(
         }
         detail::lds_barrier();
         if (wave == 0u) {
-            #pragma unroll
-            for (uint32_t h = 0u; h < kHc; ++h) {
-                float total = lane < 8u ? wave_sums[h][lane] : 0.0f;
-                total = detail::rms_wave_reduce_sum(total);
-                if (lane == 0u) {
-                    s_rescale[h] = detail::rms_needs_scaling(total, args.hidden, args.eps) ? 1u : 0u;
-                    s_inv[h] = rsqrtf(total / static_cast<float>(args.hidden) + args.eps);
-                }
+            const uint32_t rh = lane >> 3u;
+            const uint32_t rw = lane & 7u;
+            float total = wave_sums[rh][rw];
+            total += __shfl_down(total, 4, 8);
+            total += __shfl_down(total, 2, 8);
+            total += __shfl_down(total, 1, 8);
+            if (rw == 0u) {
+                s_rescale[rh] = detail::rms_needs_scaling(total, args.hidden, args.eps) ? 1u : 0u;
+                s_inv[rh] = rsqrtf(total / static_cast<float>(args.hidden) + args.eps);
             }
         }
         detail::lds_barrier();
 
         const uint32_t any_rescale = s_rescale[0] | s_rescale[1] | s_rescale[2] | s_rescale[3];
         if (__builtin_expect(any_rescale != 0u, 0)) {
+            #pragma clang loop unroll(disable)
             for (uint32_t h = 0u; h < kHc; ++h) {
                 if (s_rescale[h] == 0u) continue;
-                const float lmax = active ? max_abs_bf16x8(av[h]) : 0.0f;
+                const uint4 av_r = active
+                    ? *reinterpret_cast<const uint4*>(
+                          apply_row + static_cast<size_t>(h) * args.hidden + f)
+                    : make_uint4(0u, 0u, 0u, 0u);
+                const float lmax = active ? max_abs_bf16x8(av_r) : 0.0f;
                 const float max_abs = detail::rms_scale(
                     detail::rms_block_reduce_max(lmax, wave_sums[0]), args.eps);
                 if (isfinite(max_abs) && max_abs > 0.0f) {
                     float ss0 = 0.0f;
                     float ss1 = 0.0f;
-                    if (active) accumulate_scaled_squares_bf16x8(av[h], max_abs, ss0, ss1);
+                    if (active) accumulate_scaled_squares_bf16x8(av_r, max_abs, ss0, ss1);
                     const float stotal = detail::rms_block_reduce_sum(ss0 + ss1, wave_sums[0]);
                     if (tid == 0u) {
                         const float seps = (args.eps / max_abs) / max_abs;
@@ -759,39 +811,31 @@ __device__ __forceinline__ void moe_combine_hyper_apply_hc4_single_body(
                 const uint4 nv = norm_bf16x8(av[h], wv[h], s_inv[h]);
                 const size_t col = static_cast<size_t>(h) * args.hidden + f;
                 *reinterpret_cast<uint4*>(norm_row + col) = nv;
-                if constexpr (kQuantInt8G32 || kWithInject) {
+                if constexpr (kQuantInt8G32) {
                     float q[8];
                     unpack_bf16x8(nv, q);
-                    if constexpr (kQuantInt8G32) {
-                        float amax = fmaxf(
-                            fmaxf(fmaxf(fabsf(q[0]), fabsf(q[1])), fmaxf(fabsf(q[2]), fabsf(q[3]))),
-                            fmaxf(fmaxf(fabsf(q[4]), fabsf(q[5])), fmaxf(fabsf(q[6]), fabsf(q[7]))));
-                        amax = fmaxf(amax, __shfl_xor(amax, 1u, 4u));
-                        amax = fmaxf(amax, __shfl_xor(amax, 2u, 4u));
-                        const bool nz = (amax > 0.0f && isfinite(amax));
-                        const float scale = nz ? (amax * (1.0f / 127.0f)) : 1.0f;
-                        const float inv_s = nz ? __fdividef(127.0f, amax) : 0.0f;
-                        const uint32_t c0 = combine_pack_i8x4(q[0], q[1], q[2], q[3], inv_s);
-                        const uint32_t c1 = combine_pack_i8x4(q[4], q[5], q[6], q[7], inv_s);
-                        *reinterpret_cast<uint2*>(qcode_row + col) = make_uint2(c0, c1);
-                        if ((tid & 3u) == 0u) qscale_row[col >> 5u] = scale;
-                    }
-                    if constexpr (kWithInject) {
-                        #pragma unroll
-                        for (uint32_t r = 0u; r < kHc; ++r) {
-                            const uint4 iw = *reinterpret_cast<const uint4*>(
-                                args.inject_weight + static_cast<size_t>(r) * width + col);
-                            const uint32_t iww[4] = {iw.x, iw.y, iw.z, iw.w};
-                            #pragma unroll
-                            for (uint32_t p = 0u; p < 4u; ++p) {
-                                inj_acc[r] = __fmaf_rn(
-                                    __uint_as_float((iww[p] & 0xFFFFu) << 16u), q[2u * p + 0u],
-                                    inj_acc[r]);
-                                inj_acc[r] = __fmaf_rn(
-                                    __uint_as_float(iww[p] & 0xFFFF0000u), q[2u * p + 1u],
-                                    inj_acc[r]);
-                            }
-                        }
+                    float amax = fmaxf(
+                        fmaxf(fmaxf(fabsf(q[0]), fabsf(q[1])), fmaxf(fabsf(q[2]), fabsf(q[3]))),
+                        fmaxf(fmaxf(fabsf(q[4]), fabsf(q[5])), fmaxf(fabsf(q[6]), fabsf(q[7]))));
+                    amax = fmaxf(amax, __shfl_xor(amax, 1u, 4u));
+                    amax = fmaxf(amax, __shfl_xor(amax, 2u, 4u));
+                    const bool nz = (amax > 0.0f && isfinite(amax));
+                    const float scale = nz ? (amax * (1.0f / 127.0f)) : 1.0f;
+                    const float inv_s = nz ? __fdividef(127.0f, amax) : 0.0f;
+                    const uint32_t c0 = combine_pack_i8x4(q[0], q[1], q[2], q[3], inv_s);
+                    const uint32_t c1 = combine_pack_i8x4(q[4], q[5], q[6], q[7], inv_s);
+                    *reinterpret_cast<uint2*>(qcode_row + col) = make_uint2(c0, c1);
+                    if ((tid & 3u) == 0u) qscale_row[col >> 5u] = scale;
+                }
+                if constexpr (kWithInject) {
+                    #pragma unroll
+                    for (uint32_t r = 0u; r < kHc; ++r) {
+                        const uint4 iw = *reinterpret_cast<const uint4*>(
+                            args.inject_weight + static_cast<size_t>(r) * width + col);
+                        inj_acc[r] = combine_dot2_bf16(iw.x, nv.x, inj_acc[r]);
+                        inj_acc[r] = combine_dot2_bf16(iw.y, nv.y, inj_acc[r]);
+                        inj_acc[r] = combine_dot2_bf16(iw.z, nv.z, inj_acc[r]);
+                        inj_acc[r] = combine_dot2_bf16(iw.w, nv.w, inj_acc[r]);
                     }
                 }
             }
@@ -806,12 +850,20 @@ __device__ __forceinline__ void moe_combine_hyper_apply_hc4_single_body(
             if (wave == 0u) {
                 shelf::bf16_t* inj_out =
                     args.inject_output + static_cast<size_t>(t) * args.inject_output_stride;
-                #pragma unroll
-                for (uint32_t r = 0u; r < kHc; ++r) {
-                    float total = lane < 8u ? wave_sums[r][lane] : 0.0f;
-                    total = detail::rms_wave_reduce_sum(total);
-                    if (lane == 0u) {
-                        inj_out[r] = shelf::bf16_t{
+                const uint32_t rr = lane >> 3u;
+                const uint32_t rw = lane & 7u;
+                float total = wave_sums[rr][rw];
+                total += __shfl_down(total, 4, 8);
+                total += __shfl_down(total, 2, 8);
+                total += __shfl_down(total, 1, 8);
+                if (rw == 0u) {
+                    if (args.inject_apply_sigmoid != 0u) {
+                        const float x = __bfloat162float(__float2bfloat16(total)) * args.inject_inv_hc;
+                        const float y = __fdividef(args.inject_scale, 1.0f + __expf(-x));
+                        inj_out[rr] = shelf::bf16_t{
+                            static_cast<uint16_t>(__bfloat16_as_ushort(__float2bfloat16(y)))};
+                    } else {
+                        inj_out[rr] = shelf::bf16_t{
                             static_cast<uint16_t>(__bfloat16_as_ushort(__float2bfloat16(total)))};
                     }
                 }
@@ -820,10 +872,10 @@ __device__ __forceinline__ void moe_combine_hyper_apply_hc4_single_body(
     }
 }
 
-template <bool kWithRmsNorm, bool kQuantInt8G32, bool kWithInject>
+template <bool kWithRmsNorm, bool kQuantInt8G32, bool kWithInject, bool kPacked>
 __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_hc4_single_kernel(
     MoeCombineHyperApplyArgs args) {
-    moe_combine_hyper_apply_hc4_single_body<kWithRmsNorm, kQuantInt8G32, kWithInject>(args);
+    moe_combine_hyper_apply_hc4_single_body<kWithRmsNorm, kQuantInt8G32, kWithInject, kPacked>(args);
 }
 
 #if defined(SHELF_GPU_MCU_HSACO)
@@ -831,7 +883,7 @@ extern "C" __global__ __launch_bounds__(kCombineVec8Threads)
 void shelf_gpu_mcu_moe_combine_hyper_apply_hc4(
     const MoeCombineHyperApplyArgs* args) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
-    moe_combine_hyper_apply_hc4_single_body<false, false, false>(*args);
+    moe_combine_hyper_apply_hc4_single_body<false, false, false, false>(*args);
     ::shelf::runtime::gpu_mcu::mcu_chain_done();
 }
 
@@ -839,7 +891,7 @@ extern "C" __global__ __launch_bounds__(kCombineVec8Threads)
 void shelf_gpu_mcu_moe_combine_hyper_apply_hc4_rmsnorm(
     const MoeCombineHyperApplyArgs* args) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
-    moe_combine_hyper_apply_hc4_single_body<true, false, false>(*args);
+    moe_combine_hyper_apply_hc4_single_body<true, false, false, false>(*args);
     ::shelf::runtime::gpu_mcu::mcu_chain_done();
 }
 #endif
@@ -1200,23 +1252,49 @@ hipError_t launch_moe_combine_hyper_apply(
     const bool want_quant = args.quant_codes != nullptr;
     const bool want_inject = args.inject_weight != nullptr;
     if (args.hc == 4u && args.hidden <= kCombineVec8Threads * 8u) {
+        const bool packed = args.packed_bf16 != nullptr;
         if (args.with_rmsnorm) {
             if (want_quant && want_inject) {
-                moe_combine_hyper_apply_hc4_single_kernel<true, true, true>
-                    <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
+                if (packed) {
+                    moe_combine_hyper_apply_hc4_single_kernel<true, true, true, true>
+                        <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
+                } else {
+                    moe_combine_hyper_apply_hc4_single_kernel<true, true, true, false>
+                        <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
+                }
             } else if (want_quant) {
-                moe_combine_hyper_apply_hc4_single_kernel<true, true, false>
-                    <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
+                if (packed) {
+                    moe_combine_hyper_apply_hc4_single_kernel<true, true, false, true>
+                        <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
+                } else {
+                    moe_combine_hyper_apply_hc4_single_kernel<true, true, false, false>
+                        <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
+                }
             } else if (want_inject) {
-                moe_combine_hyper_apply_hc4_single_kernel<true, false, true>
-                    <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
+                if (packed) {
+                    moe_combine_hyper_apply_hc4_single_kernel<true, false, true, true>
+                        <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
+                } else {
+                    moe_combine_hyper_apply_hc4_single_kernel<true, false, true, false>
+                        <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
+                }
             } else {
-                moe_combine_hyper_apply_hc4_single_kernel<true, false, false>
-                    <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
+                if (packed) {
+                    moe_combine_hyper_apply_hc4_single_kernel<true, false, false, true>
+                        <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
+                } else {
+                    moe_combine_hyper_apply_hc4_single_kernel<true, false, false, false>
+                        <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
+                }
             }
         } else {
-            moe_combine_hyper_apply_hc4_single_kernel<false, false, false>
-                <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
+            if (packed) {
+                moe_combine_hyper_apply_hc4_single_kernel<false, false, false, true>
+                    <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
+            } else {
+                moe_combine_hyper_apply_hc4_single_kernel<false, false, false, false>
+                    <<<args.rows, kCombineVec8Threads, 0, stream>>>(args);
+            }
         }
     } else {
         if (args.with_rmsnorm) {

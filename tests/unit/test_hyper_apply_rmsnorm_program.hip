@@ -983,6 +983,54 @@ void run_prefill_full_hc_chain_fusion_test() {
     (void)hipGraphExecDestroy(exec);
     (void)hipGraphDestroy(graph);
 
+    {
+        rt::PrimitiveGraph g8 = g;
+        const rt::ValueId hinj_out = g8.alloc_value(kHc);
+        {
+            rt::HyperInjectNode n;
+            n.shape = rt::RowwiseShapeKey{kHc};
+            n.scale = 2.0f;
+            auto& node = g8.add_node(rt::PrimitiveNode{n});
+            node.inputs = {raw_inj};
+            node.outputs = {hinj_out};
+        }
+        g8.external_outputs = {applied, hinj_out, mixed};
+        auto built8 = rt::build_program(g8, view, rt::RowBucket::R1024,
+                                        rt::ExecutionClass::PREFILL,
+                                        rt::ProgramBuildOptions{});
+        check(built8.ok(), "full hc8 build_program");
+        if (built8.ok()) {
+            const rt::Program prog8 = built8.release();
+            auto* d_ws8 = dalloc<uint8_t>(prog8.workspace.total_bytes > 0u ? prog8.workspace.total_bytes : 256u);
+            auto ctx8 = ctx;
+            ctx8.workspace = d_ws8;
+            ctx8.workspace_bytes = prog8.workspace.total_bytes;
+            ex::perf_stats_reset();
+            check(ex::execute_program(prog8, ctx8, stream).ok(), "full hc8 fused exec");
+            check(hipStreamSynchronize(stream) == hipSuccess, "full hc8 fused sync");
+            const uint64_t launches8 = ex::perf_stats_instance().physical_kernel_launches;
+            check(launches8 == 3u, "full 8-op hc chain with hyper_inject uses 3 launches");
+
+            auto ref8 = ctx8;
+            ref8.external_outputs = outputs_ref;
+            ref8.exl3_accum = nullptr;
+            ref8.exl3_accum_bytes = 0u;
+            check(ex::execute_program(prog8, ref8, stream).ok(), "full hc8 fallback exec");
+            check(hipStreamSynchronize(stream) == hipSuccess, "full hc8 fallback sync");
+            std::vector<shelf::bf16_t> gi8(static_cast<std::size_t>(kRows) * kHc), wi8(gi8.size());
+            check(hipMemcpy(gi8.data(), d_inj_out, gi8.size() * 2u, hipMemcpyDeviceToHost) == hipSuccess, "hc8 d2h gi");
+            check(hipMemcpy(wi8.data(), d_inj_ref, wi8.size() * 2u, hipMemcpyDeviceToHost) == hipSuccess, "hc8 d2h wi");
+            float max_i8 = 0.0f;
+            for (std::size_t i = 0; i < gi8.size(); ++i) {
+                const float d = std::fabs(b2f(gi8[i]) - b2f(wi8[i]));
+                if (!std::isfinite(d)) { ++failures; break; }
+                max_i8 = std::max(max_i8, d);
+            }
+            check(max_i8 < 2e-2f, "full 8-op hc chain hyper_inject matches unfused");
+            (void)hipFree(d_ws8);
+        }
+    }
+
     (void)hipStreamDestroy(stream);
     (void)hipFree(d_params);
     (void)hipFree(d_ws);

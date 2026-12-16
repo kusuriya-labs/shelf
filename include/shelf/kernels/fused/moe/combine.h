@@ -99,6 +99,9 @@ struct MoeCombineHyperApplyArgs {
     const shelf::bf16_t* inject_weight = nullptr;
     shelf::bf16_t* inject_output = nullptr;
     uint32_t inject_output_stride = 0u;
+    uint32_t inject_apply_sigmoid = 0u;
+    float inject_scale = 1.0f;
+    float inject_inv_hc = 0.25f;
 };
 
 hipError_t launch_moe_combine_from_packed(

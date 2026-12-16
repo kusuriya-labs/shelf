@@ -498,6 +498,7 @@ Result<OptimizedLaunchResult> try_launch_hyper_apply_rmsnorm(
 
                         const uint32_t base_consumed = fused_inject ? 4u : 3u;
                         bool fused_up_mix = false;
+                        bool fused_hyper_inject = false;
                         ::shelf::kernel::HyperUpMixArgs up_args{};
                         uint8_t* silu_codes_ptr = nullptr;
                         float* silu_scales_ptr = nullptr;
@@ -600,6 +601,164 @@ Result<OptimizedLaunchResult> try_launch_hyper_apply_rmsnorm(
                                             if (::shelf::kernel::hyper_up_mix_wide_eligible(
                                                     up_args)) {
                                                 fused_up_mix = true;
+                                                if (fused_inject &&
+                                                    idx_silu + 3u < dispatch_end) {
+                                                    const auto& b3 =
+                                                        program.dispatches[dispatch_index + 3u];
+                                                    const auto& d_hinj =
+                                                        program.dispatches[idx_silu + 3u];
+                                                    if (d_hinj.kernel_id ==
+                                                            ::shelf::runtime::KernelId::HYPER_INJECT &&
+                                                        d_hinj.input_count == 1u &&
+                                                        d_hinj.output_count == 1u &&
+                                                        d_hinj.group_size == hc &&
+                                                        d_hinj.input_slots[0] ==
+                                                            b3.output_slots[0] &&
+                                                        (!ctx.tp_peer_armed ||
+                                                         ctx.tp_peer_value !=
+                                                             d_hinj.output_slots[0]) &&
+                                                        program.has_exclusive_workspace_input(
+                                                            idx_silu + 3u, 0u)) {
+                                                        auto hinj_out_res = resolve_host_value(
+                                                            program,
+                                                            ValueId{d_hinj.output_slots[0]}, ctx);
+                                                        if (!hinj_out_res.ok()) {
+                                                            return hinj_out_res.status();
+                                                        }
+                                                        const HostResolvedValue& hinj_out =
+                                                            hinj_out_res.value();
+                                                        if (hinj_out.ptr != nullptr &&
+                                                            hinj_out.dtype == ValueDType::BF16 &&
+                                                            hinj_out.row_domain ==
+                                                                apply_out.row_domain &&
+                                                            hinj_out.feature_count == hc &&
+                                                            hinj_out.row_stride >= hc) {
+                                                            const uint64_t hinj_out_bytes =
+                                                                (static_cast<uint64_t>(rows - 1u) *
+                                                                     hinj_out.row_stride +
+                                                                 hc) *
+                                                                2ull;
+                                                            const uint64_t silu_total_bytes =
+                                                                silu_codes_bytes + silu_scales_bytes;
+                                                            uint8_t* eff_silu_codes = silu_codes_ptr;
+                                                            float* eff_silu_scales = silu_scales_ptr;
+                                                            if (!byte_spans_disjoint(
+                                                                    hinj_out.ptr, hinj_out_bytes,
+                                                                    eff_silu_codes,
+                                                                    silu_total_bytes)) {
+                                                                const uint64_t tail_off =
+                                                                    (down_bytes - silu_total_bytes) &
+                                                                    ~255ull;
+                                                                uint8_t* cand_codes =
+                                                                    static_cast<uint8_t*>(
+                                                                        down_out.ptr) +
+                                                                    tail_off;
+                                                                if (tail_off + silu_total_bytes <=
+                                                                        down_bytes &&
+                                                                    byte_spans_disjoint(
+                                                                        hinj_out.ptr,
+                                                                        hinj_out_bytes, cand_codes,
+                                                                        silu_total_bytes)) {
+                                                                    eff_silu_codes = cand_codes;
+                                                                    eff_silu_scales =
+                                                                        reinterpret_cast<float*>(
+                                                                            cand_codes +
+                                                                            silu_codes_bytes);
+                                                                }
+                                                            }
+                                                            const bool silu_disjoint =
+                                                                byte_spans_disjoint(
+                                                                    hinj_out.ptr, hinj_out_bytes,
+                                                                    eff_silu_codes,
+                                                                    silu_total_bytes);
+                                                            const bool inj_alias_ok =
+                                                                byte_spans_disjoint(
+                                                                    hinj_out.ptr, hinj_out_bytes,
+                                                                    injection.ptr, inj_bytes) ||
+                                                                (hinj_out.ptr == injection.ptr &&
+                                                                 hinj_out.row_stride ==
+                                                                     injection.row_stride);
+                                                            if (silu_disjoint && inj_alias_ok &&
+                                                                byte_spans_disjoint(
+                                                                    hinj_out.ptr, hinj_out_bytes,
+                                                                    raw.ptr, raw_bytes) &&
+                                                                byte_spans_disjoint(
+                                                                    hinj_out.ptr, hinj_out_bytes,
+                                                                    y.ptr, y_bytes) &&
+                                                                byte_spans_disjoint(
+                                                                    hinj_out.ptr, hinj_out_bytes,
+                                                                    apply_out.ptr, apply_bytes) &&
+                                                                byte_spans_disjoint(
+                                                                    hinj_out.ptr, hinj_out_bytes,
+                                                                    norm_ptr, norm_bytes) &&
+                                                                byte_spans_disjoint(
+                                                                    hinj_out.ptr, hinj_out_bytes,
+                                                                    mix_out.ptr, mix_out_bytes) &&
+                                                                byte_spans_disjoint(
+                                                                    hinj_out.ptr, hinj_out_bytes,
+                                                                    scratch, scratch_cap)) {
+                                                                silu_codes_ptr = eff_silu_codes;
+                                                                silu_scales_ptr = eff_silu_scales;
+                                                                up_args.input = eff_silu_codes;
+                                                                up_args.act_scales = eff_silu_scales;
+                                                                args.inject_output = hinj_out.ptr;
+                                                                args.inject_output_stride =
+                                                                    hinj_out.row_stride;
+                                                                args.inject_apply_sigmoid = 1u;
+                                                                args.inject_scale = d_hinj.scalar_a;
+                                                                args.inject_inv_hc =
+                                                                    1.0f / static_cast<float>(hc);
+                                                                fused_hyper_inject = true;
+                                                            } else if (silu_disjoint) {
+                                                                const uint64_t inj_out_bytes =
+                                                                    (static_cast<uint64_t>(rows - 1u) *
+                                                                         args.inject_output_stride +
+                                                                     hc) *
+                                                                    2ull;
+                                                                const bool up_inj_alias_ok =
+                                                                    byte_spans_disjoint(
+                                                                        hinj_out.ptr,
+                                                                        hinj_out_bytes,
+                                                                        args.inject_output,
+                                                                        inj_out_bytes) ||
+                                                                    (hinj_out.ptr ==
+                                                                         args.inject_output &&
+                                                                     hinj_out.row_stride ==
+                                                                         args.inject_output_stride);
+                                                                if (up_inj_alias_ok &&
+                                                                    byte_spans_disjoint(
+                                                                        hinj_out.ptr,
+                                                                        hinj_out_bytes, norm_ptr,
+                                                                        norm_bytes) &&
+                                                                    byte_spans_disjoint(
+                                                                        hinj_out.ptr,
+                                                                        hinj_out_bytes, mix_out.ptr,
+                                                                        mix_out_bytes)) {
+                                                                    silu_codes_ptr = eff_silu_codes;
+                                                                    silu_scales_ptr =
+                                                                        eff_silu_scales;
+                                                                    up_args.input = eff_silu_codes;
+                                                                    up_args.act_scales =
+                                                                        eff_silu_scales;
+                                                                    up_args.inject_input =
+                                                                        args.inject_output;
+                                                                    up_args.inject_output =
+                                                                        hinj_out.ptr;
+                                                                    up_args.inject_input_stride =
+                                                                        args.inject_output_stride;
+                                                                    up_args.inject_output_stride =
+                                                                        hinj_out.row_stride;
+                                                                    up_args.inject_scale =
+                                                                        d_hinj.scalar_a;
+                                                                    up_args.inject_inv_hc =
+                                                                        1.0f /
+                                                                        static_cast<float>(hc);
+                                                                    fused_hyper_inject = true;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -636,7 +795,8 @@ Result<OptimizedLaunchResult> try_launch_hyper_apply_rmsnorm(
                             record_physical_launch(3u);
                             record_optimized_op();
                             return OptimizedLaunchResult{
-                                OptimizedLaunchKind::Launched, base_consumed + 3u};
+                                OptimizedLaunchKind::Launched,
+                                base_consumed + (fused_hyper_inject ? 4u : 3u)};
                         }
                         void* down_ptr =
                             static_cast<uint8_t*>(down_out.ptr) +

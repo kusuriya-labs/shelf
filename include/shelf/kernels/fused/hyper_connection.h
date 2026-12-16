@@ -72,6 +72,12 @@ struct HyperUpMixArgs {
     const float* act_scales = nullptr;
     uint32_t act_scales_stride = 0;
     uint32_t act_is_int8_g32 = 0;
+    const void* inject_input = nullptr;
+    void* inject_output = nullptr;
+    uint32_t inject_input_stride = 0;
+    uint32_t inject_output_stride = 0;
+    float inject_scale = 1.0f;
+    float inject_inv_hc = 0.25f;
 };
 
 struct HyperApplyRmsNormArgs {
@@ -97,6 +103,9 @@ struct HyperApplyRmsNormArgs {
     const void* inject_weight = nullptr;
     void* inject_output = nullptr;
     uint32_t inject_output_stride = 0;
+    uint32_t inject_apply_sigmoid = 0;
+    float inject_scale = 1.0f;
+    float inject_inv_hc = 0.25f;
 };
 
 struct RmsNormQuantInt8G32Args {
