@@ -39,6 +39,92 @@ __device__ __forceinline__ unsigned short f2bf(float f) {
     return static_cast<unsigned short>((__builtin_bit_cast(unsigned, f) + 0x8000u) >> 16u);
 }
 
+__device__ __forceinline__ float fast_exp2(float x) {
+    float y;
+    asm("v_exp_f32 %0, %1" : "=v"(y) : "v"(x));
+    return y;
+}
+
+__device__ __forceinline__ uint32_t lane_xor1(uint32_t x) {
+    return static_cast<uint32_t>(
+        __builtin_amdgcn_mov_dpp(static_cast<int>(x), 0xb1, 0xf, 0xf, true));
+}
+
+__device__ __forceinline__ uint32_t lane_xor2(uint32_t x) {
+    return static_cast<uint32_t>(
+        __builtin_amdgcn_mov_dpp(static_cast<int>(x), 0x4e, 0xf, 0xf, true));
+}
+
+__device__ __forceinline__ uint32_t lane_xor4(uint32_t x) {
+    return static_cast<uint32_t>(
+        __builtin_amdgcn_permlane16(
+            0, static_cast<int>(x), 0x32107654u, 0xba98fedcu, false, false));
+}
+
+__device__ __forceinline__ uint32_t lane_xor8(uint32_t x) {
+    return static_cast<uint32_t>(
+        __builtin_amdgcn_permlane16(
+            0, static_cast<int>(x), 0xfedcba98u, 0x76543210u, false, false));
+}
+
+__device__ __forceinline__ float lane_xor1_f(float x) {
+    return __builtin_bit_cast(float, lane_xor1(__builtin_bit_cast(uint32_t, x)));
+}
+
+__device__ __forceinline__ float lane_xor2_f(float x) {
+    return __builtin_bit_cast(float, lane_xor2(__builtin_bit_cast(uint32_t, x)));
+}
+
+__device__ __forceinline__ float lane_xor4_f(float x) {
+    return __builtin_bit_cast(float, lane_xor4(__builtin_bit_cast(uint32_t, x)));
+}
+
+__device__ __forceinline__ float lane_xor8_f(float x) {
+    return __builtin_bit_cast(float, lane_xor8(__builtin_bit_cast(uint32_t, x)));
+}
+
+__device__ __forceinline__ void transpose_store_v4x8_n32(
+    uint4 v,
+    uint32_t sub,
+    uint32_t grp,
+    uint32_t d_even,
+    uint32_t swiz,
+    uint2 (&v_lds)[256u][8u]) {
+    const uint32_t w0 = v.x;
+    const uint32_t w1 = v.y;
+    const uint32_t w2 = v.z;
+    const uint32_t w3 = v.w;
+
+    const uint32_t t0 = lane_xor1((sub & 1u) ? w0 : w1);
+    const uint32_t t1 = lane_xor1((sub & 1u) ? w2 : w3);
+
+    const uint32_t r0 = (sub & 1u) ? t0 : w0;
+    const uint32_t r1 = (sub & 1u) ? w1 : t0;
+    const uint32_t r2 = (sub & 1u) ? t1 : w2;
+    const uint32_t r3 = (sub & 1u) ? w3 : t1;
+
+    const uint32_t u0 = lane_xor2((sub & 2u) ? r0 : r2);
+    const uint32_t u1 = lane_xor2((sub & 2u) ? r1 : r3);
+
+    const uint32_t p0 = (sub & 2u) ? u0 : r0;
+    const uint32_t p1 = (sub & 2u) ? u1 : r1;
+    const uint32_t p2 = (sub & 2u) ? r2 : u0;
+    const uint32_t p3 = (sub & 2u) ? r3 : u1;
+
+    uint2 out0;
+    out0.x = (p0 & 0xFFFFu) | (p1 << 16u);
+    out0.y = (p2 & 0xFFFFu) | (p3 << 16u);
+    uint2 out1;
+    out1.x = (p0 >> 16u) | (p1 & 0xFFFF0000u);
+    out1.y = (p2 >> 16u) | (p3 & 0xFFFF0000u);
+
+    const uint32_t odd_grp = grp & 1u;
+    const uint2 first = odd_grp ? out1 : out0;
+    const uint2 second = odd_grp ? out0 : out1;
+    v_lds[d_even + odd_grp][swiz] = first;
+    v_lds[d_even + (odd_grp ^ 1u)][swiz] = second;
+}
+
 __device__ __forceinline__ wbf8_t pack_frag(uint2 a, uint2 b) {
     union { unsigned w[4]; wbf8_t f; } u;
     u.w[0] = a.x; u.w[1] = a.y; u.w[2] = b.x; u.w[3] = b.y;
@@ -579,6 +665,558 @@ void attention_paged_prefill_bf16_impl(
         state_sum, k_host_pool, v_host_pool, vram_num_pages, host_num_pages);
 }
 
+template <bool kMasked>
+struct PrefillFastShared64N32 {
+    static constexpr uint32_t kPPitch32 = 36u;
+    union {
+        uint4 k_u4[32u][32u];
+        uint2 k_u2[32u][64u];
+        uint2 v_lds[256u][8u];
+    } kv;
+    union HalfSP {
+        float s_part[2u][4u][32u];
+        unsigned short p_tile_lo[8u][kPPitch32];
+    };
+    HalfSP sp[4u][2u];
+    unsigned short p_tile[64u][kPPitch32];
+    float row_alpha[64u];
+    float row_m[64u];
+    float row_l[64u];
+    uint32_t vis[64u];
+    uint32_t page_bits[kMasked ? kPageBitmapWords : 1u];
+};
+
+static_assert(sizeof(PrefillFastShared64N32<false>) <= 32u * 1024u);
+static_assert(sizeof(PrefillFastShared64N32<true>) <= 32u * 1024u);
+
+template <uint32_t kMode, bool kMasked = false>
+__global__ __launch_bounds__(kThreads)
+__attribute__((amdgpu_waves_per_eu(8, 8)))
+void attention_paged_prefill_bf16_hd256_fast(
+    const PagedAttentionCommonArgs a,
+    const bf16* k_pool,
+    const bf16* v_pool,
+    void* out_base,
+    uint32_t kv_block_start,
+    float* state_max,
+    float* state_sum) {
+    static_assert(kMode == 0u || kMode == 3u);
+    constexpr uint32_t kHeadDim = 256u;
+    constexpr uint32_t kTileRows = 64u;
+    constexpr uint32_t kMTiles = 4u;
+    constexpr uint32_t kDimSplits = 2u;
+    constexpr uint32_t kDimsPerSplit = kHeadDim / kDimSplits;
+    constexpr uint32_t kKsPerWarp = kDimsPerSplit / 16u;
+    constexpr uint32_t kOFrags = kDimsPerSplit / 16u;
+    constexpr uint32_t kPPitch32 = PrefillFastShared64N32<kMasked>::kPPitch32;
+    constexpr float kLog2E = 1.4426950408889634074f;
+
+    const uint32_t q_heads = a.q_heads;
+    const uint32_t kv_heads = a.kv_heads;
+    const uint32_t q_per_kv = q_heads / kv_heads;
+    const float scale_log2 = a.scale * kLog2E;
+
+    const uint32_t tile_x = (gridDim.x - 1u) - blockIdx.x;
+    const uint32_t row0 = tile_x * kTileRows;
+    if (row0 >= a.rows) return;
+
+    const uint32_t rows = min(a.rows - row0, kTileRows);
+    const uint32_t slot = a.row_sequence_slots[row0];
+    if (slot >= a.max_sequences) return;
+    const uint32_t visible_max = a.row_positions[row0 + rows - 1u] + 1u;
+    const uint64_t cap = static_cast<uint64_t>(a.block_table_stride) * a.page_tokens;
+    if (static_cast<uint64_t>(visible_max) > cap) return;
+
+    uint32_t page_count = 0u;
+    if constexpr (kMode == 3u) {
+        const uint32_t block_end = min(
+            visible_max, kv_block_start + kRotG4PrefillKvBlockTokens);
+        page_count = block_end > kv_block_start
+            ? (block_end - kv_block_start + kPageTokens - 1u) / kPageTokens
+            : 0u;
+        if (page_count == 0u) return;
+    } else {
+        page_count = (visible_max + kPageTokens - 1u) / kPageTokens;
+    }
+
+    const uint32_t* block_table =
+        a.block_tables + static_cast<size_t>(slot) * a.block_table_stride;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t hi = lane >> 4u;
+    const uint32_t lo = lane & 15u;
+
+    const uint32_t mt = warp & (kMTiles - 1u);
+    const uint32_t kq = warp >> 2u;
+    const uint32_t nq = kq;
+    const uint32_t q_head = blockIdx.y;
+    const uint32_t kv_head = q_head / q_per_kv;
+
+    __shared__ PrefillFastShared64N32<kMasked> s;
+
+    bool page_filter = false;
+    if constexpr (kMasked) {
+        page_filter = a.block_mask != nullptr && page_count <= kPageBitmapWords * 32u;
+        if (page_filter) {
+            if constexpr (kMode == 3u) {
+                const uint32_t block_end =
+                    min(visible_max, kv_block_start + kRotG4PrefillKvBlockTokens);
+                paged_build_page_bits_range(
+                    a.block_mask, a.mask_stride, a.mask_blocks, a.mask_block_shift,
+                    row0, rows, kv_block_start, block_end, kPageTokens,
+                    kv_block_start / kPageTokens, page_count, kPageBitmapWords,
+                    s.page_bits);
+            } else {
+                paged_build_page_bits(a.block_mask, a.mask_stride, a.mask_block_shift, row0,
+                                      rows, visible_max, kPageTokens, page_count,
+                                      kPageBitmapWords, s.page_bits);
+            }
+        }
+    }
+
+    const uint32_t r_base = mt * 16u + 8u * hi;
+    if (tid < kTileRows) {
+        s.vis[tid] = (tid < rows) ? (a.row_positions[row0 + tid] + 1u) : 0u;
+        if constexpr (kMode == 3u) {
+            if (kv_block_start != 0u && tid < rows) {
+                const size_t state = static_cast<size_t>(row0 + tid) * q_heads + q_head;
+                s.row_m[tid] = state_max[state];
+                s.row_l[tid] = state_sum[state];
+            } else {
+                s.row_m[tid] = -FLT_MAX;
+                s.row_l[tid] = 0.0f;
+            }
+        } else {
+            s.row_m[tid] = -FLT_MAX;
+            s.row_l[tid] = 0.0f;
+        }
+    }
+    if constexpr (kMasked) {
+        detail::lds_barrier();
+    }
+
+    wf8_t oacc[kOFrags];
+    #pragma unroll
+    for (uint32_t nt = 0u; nt < kOFrags; ++nt) {
+        oacc[nt] = wf8_t{};
+    }
+    if constexpr (kMode == 3u) {
+        if (kv_block_start != 0u) {
+            if (a.output_dtype == PagedAttentionOutputDType::F32) {
+                const float* out_f32 = reinterpret_cast<const float*>(out_base);
+                #pragma unroll
+                for (uint32_t nt = 0u; nt < kOFrags; ++nt) {
+                    const uint32_t dim = nq * kDimsPerSplit + nt * 16u + lo;
+                    #pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) {
+                        const uint32_t r = r_base + e;
+                        if (r < rows) {
+                            const size_t o = static_cast<size_t>(row0 + r) *
+                                a.output_row_stride +
+                                static_cast<size_t>(q_head) * kHeadDim + dim;
+                            oacc[nt][e] = out_f32[o];
+                        }
+                    }
+                    asm volatile("");
+                }
+            } else {
+                const bf16* out_bf16 = reinterpret_cast<const bf16*>(out_base);
+                #pragma unroll
+                for (uint32_t nt = 0u; nt < kOFrags; ++nt) {
+                    const uint32_t dim = nq * kDimsPerSplit + nt * 16u + lo;
+                    #pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) {
+                        const uint32_t r = r_base + e;
+                        if (r < rows) {
+                            const size_t o = static_cast<size_t>(row0 + r) *
+                                a.output_row_stride +
+                                static_cast<size_t>(q_head) * kHeadDim + dim;
+                            oacc[nt][e] = __bfloat162float(out_bf16[o]);
+                        }
+                    }
+                    asm volatile("");
+                }
+            }
+        }
+    }
+
+    const uint32_t q_local_row = mt * 16u + lo;
+    const uint32_t q_row_clamped = q_local_row < rows ? row0 + q_local_row : row0;
+    const unsigned short* q_row_ptr = reinterpret_cast<const unsigned short*>(a.q)
+        + static_cast<size_t>(q_row_clamped) * a.q_row_stride
+        + static_cast<size_t>(q_head) * kHeadDim
+        + kq * kDimsPerSplit + 4u * hi;
+
+    wbf8_t q_frag[kKsPerWarp];
+    #pragma unroll
+    for (uint32_t ks = 0u; ks < kKsPerWarp; ++ks) {
+        const unsigned short* p = q_row_ptr + ks * 16u;
+        q_frag[ks] = pack_frag(
+            *reinterpret_cast<const uint2*>(p),
+            *reinterpret_cast<const uint2*>(p + 8u));
+        if (ks == 3u) asm volatile("");
+    }
+
+    const uint64_t layer_base = static_cast<uint64_t>(a.layer) * a.elems_per_layer;
+    const uint64_t head_off = static_cast<uint64_t>(kv_head) * kHeadDim;
+    bool invalid = false;
+
+    for (uint32_t page_index = 0u; page_index < page_count; page_index += 2u) {
+        const bool has_p1 = (page_index + 1u) < page_count;
+        const uint32_t page0 = kMode == 3u ? page_index : block_table[page_index];
+        const uint32_t page1 = has_p1
+            ? (kMode == 3u ? (page_index + 1u) : block_table[page_index + 1u])
+            : page0;
+        if constexpr (kMode == 0u) {
+            if (page0 >= a.num_pages || (has_p1 && page1 >= a.num_pages)) {
+                invalid = true;
+                break;
+            }
+        }
+        if constexpr (kMasked) {
+            if (page_filter) {
+                const bool sel0 = paged_page_selected(s.page_bits, page_index);
+                const bool sel1 = has_p1 && paged_page_selected(s.page_bits, page_index + 1u);
+                if (!sel0 && !sel1) continue;
+            }
+        }
+        const uint32_t page_start0 = (kMode == 3u ? kv_block_start : 0u) +
+            page_index * kPageTokens;
+        const uint32_t page_start1 = page_start0 + kPageTokens;
+        uint32_t tok0 = visible_max - page_start0;
+        if (tok0 > kPageTokens) tok0 = kPageTokens;
+        uint32_t tok1 = has_p1 ? (visible_max - page_start1) : 0u;
+        if (tok1 > kPageTokens) tok1 = kPageTokens;
+
+        const uint64_t pbase0 = kMode == 3u
+            ? static_cast<uint64_t>(page_index) * kPageTokens * a.elems_per_token
+            : layer_base + static_cast<uint64_t>(page0) * a.elems_per_page;
+        const uint64_t pbase1 = kMode == 3u
+            ? static_cast<uint64_t>(page_index + 1u) * kPageTokens * a.elems_per_token
+            : layer_base + static_cast<uint64_t>(page1) * a.elems_per_page;
+
+        auto load_k = [](const bf16* src, uint32_t t, uint32_t lim, uint32_t c, uint32_t stride, bool swap_hl) {
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (t < lim) {
+                const uint32_t off = t * stride + c * 8u;
+                v = *reinterpret_cast<const uint4*>(src + off);
+            }
+            if (swap_hl) {
+                return make_uint4(v.z, v.w, v.x, v.y);
+            }
+            return v;
+        };
+
+        {
+            const bf16* k_src0 = k_pool + pbase0 + head_off;
+            const bf16* k_src1 = k_pool + pbase1 + head_off;
+            const uint32_t kt0 = warp;
+            const uint32_t kt1 = warp + 8u;
+            const uint32_t kc_sw0 = lane ^ (kt0 & 7u);
+            const uint32_t kc_sw1 = lane ^ (kt1 & 7u);
+            const bool k_swap0 = (kt0 & 8u) != 0u;
+            const bool k_swap1 = (kt1 & 8u) != 0u;
+            s.kv.k_u4[kt0][kc_sw0] = load_k(k_src0, kt0, tok0, lane, a.elems_per_token, k_swap0);
+            s.kv.k_u4[kt1][kc_sw1] = load_k(k_src0, kt1, tok0, lane, a.elems_per_token, k_swap1);
+            asm volatile("");
+            s.kv.k_u4[warp + 16u][kc_sw0] = load_k(k_src1, kt0, tok1, lane, a.elems_per_token, k_swap0);
+            s.kv.k_u4[warp + 24u][kc_sw1] = load_k(k_src1, kt1, tok1, lane, a.elems_per_token, k_swap1);
+        }
+
+        detail::lds_barrier();
+
+        wf8_t sc0 = wf8_t{};
+        wf8_t sc1 = wf8_t{};
+        {
+            const uint32_t k_lo7 = lo & 7u;
+            const uint32_t k_hi_xor = hi ^ ((lo >> 3u) & 1u);
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < kKsPerWarp; ++ks) {
+                const uint32_t c_base = kq * 16u + ks * 2u;
+                const uint32_t idx_a = ((c_base ^ k_lo7) << 1u) | k_hi_xor;
+                const uint32_t idx_b = (((c_base + 1u) ^ k_lo7) << 1u) | k_hi_xor;
+                const wbf8_t fk0 = pack_frag(s.kv.k_u2[lo][idx_a], s.kv.k_u2[lo][idx_b]);
+                const wbf8_t fk1 = pack_frag(s.kv.k_u2[16u + lo][idx_a], s.kv.k_u2[16u + lo][idx_b]);
+                sc0 = wmma_bf16(q_frag[ks], fk0, sc0);
+                sc1 = wmma_bf16(q_frag[ks], fk1, sc1);
+                if ((ks & 1u) == 1u) asm volatile("");
+            }
+        }
+        float s0_loc[4];
+        float s1_loc[4];
+        if (kq == 0u) {
+            #pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) {
+                s.sp[mt][1u].s_part[0u][e][lane] = sc0[4u + e];
+                s.sp[mt][1u].s_part[1u][e][lane] = sc1[4u + e];
+                s0_loc[e] = sc0[e];
+                s1_loc[e] = sc1[e];
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) {
+                s.sp[mt][0u].s_part[0u][e][lane] = sc0[e];
+                s.sp[mt][0u].s_part[1u][e][lane] = sc1[e];
+                s0_loc[e] = sc0[4u + e];
+                s1_loc[e] = sc1[4u + e];
+            }
+        }
+
+        detail::lds_barrier();
+
+        {
+            const bf16* v_src0 = v_pool + pbase0 + head_off;
+            const bf16* v_src1 = v_pool + pbase1 + head_off;
+            const uint32_t grp = lane >> 2u;
+            const uint32_t sub = lane & 3u;
+            const uint32_t pair0 = warp * 8u + grp;
+            const uint32_t g0 = pair0 >> 5u;
+            const uint32_t vc0 = pair0 & 31u;
+            const uint32_t vt0 = g0 * 4u + sub;
+            const uint32_t vt1 = (g0 + 2u) * 4u + sub;
+            const uint32_t d_even = vc0 * 8u + sub * 2u;
+            const uint32_t v_sw_base = (d_even >> 1u) & 7u;
+            asm volatile("");
+
+            const uint32_t vt0_s0 = min(vt0, tok0 - 1u);
+            const uint32_t vt1_s0 = min(vt1, tok0 - 1u);
+            const uint4 vr0 = vt0 < tok0
+                ? *reinterpret_cast<const uint4*>(v_src0 + (vt0_s0 * a.elems_per_token + vc0 * 8u))
+                : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 vr1 = vt1 < tok0
+                ? *reinterpret_cast<const uint4*>(v_src0 + (vt1_s0 * a.elems_per_token + vc0 * 8u))
+                : make_uint4(0u, 0u, 0u, 0u);
+            transpose_store_v4x8_n32(vr0, sub, grp, d_even, g0 ^ v_sw_base, s.kv.v_lds);
+            transpose_store_v4x8_n32(vr1, sub, grp, d_even, (g0 + 2u) ^ v_sw_base, s.kv.v_lds);
+            asm volatile("");
+
+            uint4 vr2 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 vr3 = make_uint4(0u, 0u, 0u, 0u);
+            if (tok1 > 0u) {
+                const uint32_t vt0_s1 = min(vt0, tok1 - 1u);
+                const uint32_t vt1_s1 = min(vt1, tok1 - 1u);
+                if (vt0 < tok1)
+                    vr2 = *reinterpret_cast<const uint4*>(v_src1 + (vt0_s1 * a.elems_per_token + vc0 * 8u));
+                if (vt1 < tok1)
+                    vr3 = *reinterpret_cast<const uint4*>(v_src1 + (vt1_s1 * a.elems_per_token + vc0 * 8u));
+            }
+            transpose_store_v4x8_n32(vr2, sub, grp, d_even, (g0 + 4u) ^ v_sw_base, s.kv.v_lds);
+            transpose_store_v4x8_n32(vr3, sub, grp, d_even, (g0 + 6u) ^ v_sw_base, s.kv.v_lds);
+        }
+
+        {
+            uint32_t sm_tid = tid;
+            asm volatile("" : "+v"(sm_tid));
+            const uint32_t sm_lane = sm_tid & 31u;
+            const uint32_t sm_warp = sm_tid >> 5u;
+            const uint32_t sm_mt = sm_warp & (kMTiles - 1u);
+            const uint32_t sm_kq = sm_warp >> 2u;
+            const uint32_t sm_hi = sm_lane >> 4u;
+            const uint32_t sm_lo = sm_lane & 15u;
+            const uint32_t sm_r_base = sm_mt * 16u + 8u * sm_hi + 4u * sm_kq;
+            #pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) {
+                s0_loc[e] += s.sp[sm_mt][sm_kq].s_part[0u][e][sm_lane];
+                s1_loc[e] += s.sp[sm_mt][sm_kq].s_part[1u][e][sm_lane];
+            }
+            asm volatile("s_wait_dscnt 0" ::: "memory");
+            const uint32_t t_a = page_start0 + sm_lo;
+            const uint32_t t_b = page_start1 + sm_lo;
+            const bool is_even = (sm_lo & 1u) == 0u;
+            #pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) {
+                const uint32_t r = sm_r_base + e;
+                const uint32_t local_r = 4u * sm_hi + e;
+                const uint32_t visr = s.vis[r];
+                bool ok0 = t_a < visr;
+                bool ok1 = has_p1 && (t_b < visr);
+                if constexpr (kMasked) {
+                    const uint32_t mask_row = row0 + r;
+                    ok0 = ok0 && paged_token_visible(
+                        a.block_mask, a.mask_stride, a.mask_blocks,
+                        a.mask_block_shift, mask_row, t_a);
+                    ok1 = ok1 && paged_token_visible(
+                        a.block_mask, a.mask_stride, a.mask_blocks,
+                        a.mask_block_shift, mask_row, t_b);
+                }
+                const float f0 = ok0 ? (s0_loc[e] * scale_log2) : -FLT_MAX;
+                const float f1 = ok1 ? (s1_loc[e] * scale_log2) : -FLT_MAX;
+                float pmax = fmaxf(f0, f1);
+                pmax = fmaxf(pmax, lane_xor1_f(pmax));
+                pmax = fmaxf(pmax, lane_xor2_f(pmax));
+                pmax = fmaxf(pmax, lane_xor4_f(pmax));
+                pmax = fmaxf(pmax, lane_xor8_f(pmax));
+                const float m_old = s.row_m[r];
+                const float m_new = fmaxf(m_old, pmax);
+                const float al = fast_exp2(m_old - m_new);
+                const float p0r = fast_exp2(f0 - m_new);
+                const float p1r = fast_exp2(f1 - m_new);
+                const float p0v = ok0 ? p0r : 0.0f;
+                const float p1v = ok1 ? p1r : 0.0f;
+                float psum = p0v + p1v;
+                psum += lane_xor1_f(psum);
+                psum += lane_xor2_f(psum);
+                psum += lane_xor4_f(psum);
+                psum += lane_xor8_f(psum);
+                if (sm_lo == 0u) {
+                    s.row_m[r] = m_new;
+                    s.row_l[r] = s.row_l[r] * al + psum;
+                    s.row_alpha[r] = al;
+                }
+                const uint32_t u0 = __builtin_bit_cast(uint32_t, p0v) + 0x8000u;
+                const uint32_t u0_o = lane_xor1(u0);
+                const uint32_t u1 = __builtin_bit_cast(uint32_t, p1v) + 0x8000u;
+                const uint32_t u1_o = lane_xor1(u1);
+                const float p0_res = p0v - __builtin_bit_cast(float, u0 & 0xFFFF0000u);
+                const float p1_res = p1v - __builtin_bit_cast(float, u1 & 0xFFFF0000u);
+                const uint32_t l0 = __builtin_bit_cast(uint32_t, p0_res) + 0x8000u;
+                const uint32_t l0_o = lane_xor1(l0);
+                const uint32_t l1 = __builtin_bit_cast(uint32_t, p1_res) + 0x8000u;
+                const uint32_t l1_o = lane_xor1(l1);
+                if (is_even) {
+                    *reinterpret_cast<uint32_t*>(&s.p_tile[r][sm_lo]) =
+                        __builtin_amdgcn_perm(u0_o, u0, 0x07060302u);
+                    *reinterpret_cast<uint32_t*>(&s.p_tile[r][16u + sm_lo]) =
+                        __builtin_amdgcn_perm(u1_o, u1, 0x07060302u);
+                    *reinterpret_cast<uint32_t*>(&s.sp[sm_mt][sm_kq].p_tile_lo[local_r][sm_lo]) =
+                        __builtin_amdgcn_perm(l0_o, l0, 0x07060302u);
+                    *reinterpret_cast<uint32_t*>(&s.sp[sm_mt][sm_kq].p_tile_lo[local_r][16u + sm_lo]) =
+                        __builtin_amdgcn_perm(l1_o, l1, 0x07060302u);
+                }
+                if (e == 1u) asm volatile("");
+            }
+        }
+
+        detail::lds_barrier();
+
+        #pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const float al = s.row_alpha[r_base + e];
+            #pragma unroll
+            for (uint32_t nt = 0u; nt < kOFrags; ++nt) {
+                oacc[nt][e] *= al;
+            }
+        }
+
+        const uint32_t v_lo_sw = (lo >> 1u) & 7u;
+        const uint32_t lo_sp_half = (lo >> 2u) & 1u;
+        const uint32_t lo_sp_row = ((lo >> 3u) << 2u) | (lo & 3u);
+        {
+            const wbf8_t fa0 = frag_nk(&s.p_tile[0][0], kPPitch32, mt * 16u, 0u, lane);
+            const unsigned short* plo0 = &s.sp[mt][lo_sp_half].p_tile_lo[lo_sp_row][4u * hi];
+            const wbf8_t fa0_lo = pack_frag(
+                *reinterpret_cast<const uint2*>(plo0),
+                *reinterpret_cast<const uint2*>(plo0 + 8u));
+            const uint32_t vcol0a = hi ^ v_lo_sw;
+            const uint32_t vcol0b = (hi + 2u) ^ v_lo_sw;
+            #pragma unroll
+            for (uint32_t nt = 0u; nt < kOFrags; ++nt) {
+                const uint32_t d = nq * kDimsPerSplit + nt * 16u + lo;
+                const wbf8_t fb0 = pack_frag(s.kv.v_lds[d][vcol0a], s.kv.v_lds[d][vcol0b]);
+                oacc[nt] = wmma_bf16(fa0, fb0, oacc[nt]);
+                oacc[nt] = wmma_bf16(fa0_lo, fb0, oacc[nt]);
+                if ((nt & 1u) == 1u) asm volatile("");
+            }
+        }
+        asm volatile("");
+        {
+            const wbf8_t fa1 = frag_nk(&s.p_tile[0][0], kPPitch32, mt * 16u, 16u, lane);
+            const unsigned short* plo1 = &s.sp[mt][lo_sp_half].p_tile_lo[lo_sp_row][16u + 4u * hi];
+            const wbf8_t fa1_lo = pack_frag(
+                *reinterpret_cast<const uint2*>(plo1),
+                *reinterpret_cast<const uint2*>(plo1 + 8u));
+            const uint32_t vcol1a = (hi + 4u) ^ v_lo_sw;
+            const uint32_t vcol1b = (hi + 6u) ^ v_lo_sw;
+            #pragma unroll
+            for (uint32_t nt = 0u; nt < kOFrags; ++nt) {
+                const uint32_t d = nq * kDimsPerSplit + nt * 16u + lo;
+                const wbf8_t fb1 = pack_frag(s.kv.v_lds[d][vcol1a], s.kv.v_lds[d][vcol1b]);
+                oacc[nt] = wmma_bf16(fa1, fb1, oacc[nt]);
+                oacc[nt] = wmma_bf16(fa1_lo, fb1, oacc[nt]);
+                if ((nt & 1u) == 1u) asm volatile("");
+            }
+        }
+
+        detail::lds_barrier();
+    }
+
+    if (invalid) return;
+
+    const bool final_block = kMode != 3u ||
+        kv_block_start + kRotG4PrefillKvBlockTokens >= visible_max;
+    uint32_t ep_tid = threadIdx.x;
+    asm volatile("" : "+v"(ep_tid));
+    if (ep_tid < kTileRows && ep_tid < rows) {
+        if constexpr (kMode == 3u) {
+            const size_t state = static_cast<size_t>(row0 + ep_tid) * q_heads + q_head;
+            state_max[state] = s.row_m[ep_tid];
+            state_sum[state] = s.row_l[ep_tid];
+        }
+        s.row_alpha[ep_tid] = (final_block && s.row_l[ep_tid] > 0.0f) ? (1.0f / s.row_l[ep_tid]) : 0.0f;
+    }
+    detail::lds_barrier();
+
+    const uint32_t ep_lane = ep_tid & 31u;
+    const uint32_t ep_warp = ep_tid >> 5u;
+    const uint32_t ep_hi = ep_lane >> 4u;
+    const uint32_t ep_lo = ep_lane & 15u;
+    const uint32_t ep_mt = ep_warp & (kMTiles - 1u);
+    const uint32_t ep_nq = ep_warp >> 2u;
+    const uint32_t ep_r_base = ep_mt * 16u + 8u * ep_hi;
+
+    float inv_l[8];
+    #pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) {
+        inv_l[e] = s.row_alpha[ep_r_base + e];
+    }
+
+    void* ep_out_base = out_base;
+    asm volatile("" : "+s"(ep_out_base));
+    uint32_t ep_stride = a.output_row_stride;
+    asm volatile("" : "+s"(ep_stride));
+    uint32_t ep_row0 = row0;
+    asm volatile("" : "+s"(ep_row0));
+    uint32_t ep_q_head = q_head;
+    asm volatile("" : "+s"(ep_q_head));
+    if (a.output_dtype == PagedAttentionOutputDType::F32) {
+        float* out_f32 = reinterpret_cast<float*>(ep_out_base);
+        #pragma unroll
+        for (uint32_t nt = 0u; nt < kOFrags; ++nt) {
+            const uint32_t dim = ep_nq * kDimsPerSplit + nt * 16u + ep_lo;
+            #pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t r = ep_r_base + e;
+                if (r < rows && (!final_block || inv_l[e] > 0.0f)) {
+                    const float v = final_block ? (oacc[nt][e] * inv_l[e]) : oacc[nt][e];
+                    const size_t o = static_cast<size_t>(ep_row0 + r) * ep_stride
+                        + static_cast<size_t>(ep_q_head) * kHeadDim + dim;
+                    out_f32[o] = v;
+                }
+            }
+            asm volatile("");
+        }
+    } else {
+        bf16* out_bf16 = reinterpret_cast<bf16*>(ep_out_base);
+        #pragma unroll
+        for (uint32_t nt = 0u; nt < kOFrags; ++nt) {
+            const uint32_t dim = ep_nq * kDimsPerSplit + nt * 16u + ep_lo;
+            #pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t r = ep_r_base + e;
+                if (r < rows && (!final_block || inv_l[e] > 0.0f)) {
+                    const float v = final_block ? (oacc[nt][e] * inv_l[e]) : oacc[nt][e];
+                    const size_t o = static_cast<size_t>(ep_row0 + r) * ep_stride
+                        + static_cast<size_t>(ep_q_head) * kHeadDim + dim;
+                    out_bf16[o] = __float2bfloat16(v);
+                }
+            }
+            asm volatile("");
+        }
+    }
+}
+
 } }  // namespace v_prefill_bf16
 
 namespace { namespace v_prefill_rotg4 {
@@ -731,8 +1369,22 @@ hipError_t launch_attention_paged_prefill_bf16(
                 nullptr, nullptr, nullptr, nullptr, 0u,
                 nullptr, nullptr, nullptr, 0u, 0u, {}, common.output);
     };
-    if (common.head_dim == 256u)
-        launch.operator()<256u, kPagedAttentionPrefillTileRows>();
+    if (common.head_dim == 256u) {
+        const uint32_t tiles = (common.rows + 63u) / 64u;
+        if (common.block_mask == nullptr) {
+            attention_paged_prefill_bf16_hd256_fast<0u, false>
+                <<<dim3(tiles, common.q_heads), kThreads, 0, stream>>>(
+                    common, reinterpret_cast<const bf16*>(k_pool),
+                    reinterpret_cast<const bf16*>(v_pool), common.output,
+                    0u, nullptr, nullptr);
+        } else {
+            attention_paged_prefill_bf16_hd256_fast<0u, true>
+                <<<dim3(tiles, common.q_heads), kThreads, 0, stream>>>(
+                    common, reinterpret_cast<const bf16*>(k_pool),
+                    reinterpret_cast<const bf16*>(v_pool), common.output,
+                    0u, nullptr, nullptr);
+        }
+    }
     else if (common.rows <= 128u)
         launch.operator()<128u, 32u>();
     else
@@ -816,9 +1468,8 @@ hipError_t launch_attention_paged_prefill_rotg4_splitkv(
     auto* state_max = reinterpret_cast<float*>(v_scratch + decoded_elems);
     auto* state_sum = state_max +
         static_cast<uint64_t>(common.rows) * common.q_heads;
-    const uint32_t tiles =
-        (common.rows + v_prefill_rotg4::kTileRows - 1u) /
-        v_prefill_rotg4::kTileRows;
+    const bool masked = common.block_mask != nullptr;
+    const uint32_t tiles = (common.rows + 63u) / 64u;
     const dim3 attention_grid(tiles, common.q_heads);
     const uint32_t unpack_grid =
         kRotG4PrefillKvBlockTokens * common.kv_heads;
@@ -831,11 +1482,17 @@ hipError_t launch_attention_paged_prefill_rotg4_splitkv(
                 page_sink_ids, sink_slots, sink_slot_tokens, format,
                 block_start, k_scratch, v_scratch,
                 k_host_pool, v_host_pool, vram_num_pages, host_num_pages);
-        v_prefill_bf16::attention_paged_prefill_bf16_impl<3u, 256u, 32u>
-            <<<attention_grid, v_prefill_bf16::kThreads, 0, stream>>>(
-                common, k_scratch, v_scratch, nullptr, nullptr, nullptr,
-                nullptr, 0u, nullptr, nullptr, nullptr, 0u, 0u, {},
-                common.output, block_start, state_max, state_sum);
+        if (!masked) {
+            v_prefill_bf16::attention_paged_prefill_bf16_hd256_fast<3u, false>
+                <<<attention_grid, v_prefill_bf16::kThreads, 0, stream>>>(
+                    common, k_scratch, v_scratch,
+                    common.output, block_start, state_max, state_sum);
+        } else {
+            v_prefill_bf16::attention_paged_prefill_bf16_hd256_fast<3u, true>
+                <<<attention_grid, v_prefill_bf16::kThreads, 0, stream>>>(
+                    common, k_scratch, v_scratch,
+                    common.output, block_start, state_max, state_sum);
+        }
     }
     return hipGetLastError();
 }

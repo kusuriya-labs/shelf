@@ -493,6 +493,10 @@ void run_attention_parity_tests() {
         {{4, 4, 16}, 24u, 4u, 48u, 6u, 4u, false, false, true,  false, false, "tree verify multi-split"},
         {{4, 4, 16}, 24u, 4u, 48u, 2u, 4u, false, false, false, true,  false, "qsa sparse rotg4"},
         {{4, 4, 16}, 24u, 4u, 48u, 48u, 1u, true, false, false, false, false, "prefill splitkv + direct"},
+        {{4, 4, 16}, 16u, 2u, 77u, 77u, 1u, true, false, false, false, false, "prefill splitkv hd256 nonaligned rows=77"},
+        {{4, 4, 16}, 12u, 4u, 145u, 77u, 1u, true, false, false, false, false, "prefill splitkv hd256 prefix=68 rows=77 odd-gqa"},
+        {{4, 4, 16}, 4u, 2u, 2115u, 77u, 1u, true, false, false, false, false, "prefill splitkv hd256 multiblock cross-2048"},
+        {{4, 4, 16}, 16u, 2u, 96u, 65u, 1u, true, false, false, true, false, "prefill splitkv hd256 qsa masked rows=65"},
         {{4, 4, 16}, 24u, 2u, 48u, 6u, 4u, false, true, false, false, false, "paged verify 24/2 k4v4 rows=6"},
         {{5, 4, 16}, 24u, 2u, 48u, 12u, 4u, false, true, false, false, false, "paged verify 24/2 k5v4 rows=12"},
         {{4, 4, 16}, 24u, 4u, 48u, 6u, 4u, false, true,  false, false, false, "paged verify k4v4 rows=6"},
@@ -546,7 +550,8 @@ void run_attention_parity_tests() {
 
         std::vector<uint32_t> h_row_pos(tc.query_rows);
         if (tc.use_prefill) {
-            for (uint32_t r = 0u; r < tc.query_rows; ++r) h_row_pos[r] = r;
+            const uint32_t base_pos = total_kv_tok - tc.query_rows;
+            for (uint32_t r = 0u; r < tc.query_rows; ++r) h_row_pos[r] = base_pos + r;
         } else if (tc.use_verify_tile) {
             const uint32_t base_pos = total_kv_tok - tc.query_rows;
             for (uint32_t r = 0u; r < tc.query_rows; ++r) h_row_pos[r] = base_pos + r;

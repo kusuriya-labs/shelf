@@ -132,6 +132,64 @@ void prefill_tiles() {
     c.mask_blocks = 64;
     c.mask_block_shift = 2;
     run_case(c, "fp8 PREFILL hd=128 masked rows=65");
+
+    for (const auto [qh, kvh] : {
+             std::pair{16u, 2u},
+             std::pair{24u, 4u},
+             std::pair{12u, 4u},
+             std::pair{8u, 8u}}) {
+        for (const bool out_bf16 : {false, true}) {
+            c = Config{};
+            c.rows = 131;
+            c.q_heads = qh;
+            c.kv_heads = kvh;
+            c.head_dim = 256;
+            c.page_tokens = 16;
+            c.num_pages = 32;
+            c.num_layers = 2;
+            c.layer = 1;
+            c.block_table_stride = 32;
+            c.max_sequences = 4;
+            c.pos_offset = 67;
+            c.prefill = true;
+            c.out_bf16 = out_bf16;
+            c.compare_decode = true;
+            c.scale = 1.0f / std::sqrt(256.0f);
+            char lbl[192];
+            std::snprintf(lbl, sizeof(lbl),
+                          "bf16 PREFILL hd=256 qh=%u kvh=%u rows=131 pos_off=67 %s",
+                          qh, kvh, out_bf16 ? "BF16" : "F32");
+            run_case(c, lbl);
+        }
+    }
+    c = Config{};
+    c.rows = 17;
+    c.q_heads = 16;
+    c.kv_heads = 2;
+    c.head_dim = 256;
+    c.page_tokens = 16;
+    c.num_pages = 16;
+    c.block_table_stride = 16;
+    c.max_sequences = 4;
+    c.pos_offset = 17;
+    c.prefill = true;
+    c.out_bf16 = true;
+    c.compare_decode = true;
+    c.scale = 1.0f / std::sqrt(256.0f);
+    run_case(c, "bf16 PREFILL hd=256 tail rows=17 pos_off=17 BF16");
+    c.rows = 65;
+    c.pos_offset = 0;
+    c.out_bf16 = false;
+    run_case(c, "bf16 PREFILL hd=256 nonaligned rows=65 pos_off=0 F32");
+    c.rows = 191;
+    c.num_pages = 32;
+    c.block_table_stride = 32;
+    c.pos_offset = 19;
+    c.skip_alternate_pages = true;
+    c.mask_blocks = 80;
+    c.mask_block_shift = 2;
+    c.out_bf16 = true;
+    run_case(c, "bf16 PREFILL hd=256 masked rows=191 pos_off=19 BF16");
     {
         ::shelf::kernel::PagedAttentionCommonArgs bad{};
         bad.rows = 64u;
