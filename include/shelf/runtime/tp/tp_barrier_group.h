@@ -51,6 +51,7 @@ public:
     Status record_graph_argmax(int rank, uint32_t barrier_idx,
                                const TpArgmaxInvocation& invocation) override;
     Status record_graph_barrier(int rank, uint32_t barrier_idx, hipStream_t stream) override;
+    uint32_t rank_count() const noexcept override;
 
 private:
     int rank_count_;

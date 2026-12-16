@@ -891,6 +891,121 @@ int main() {
         check(rt::qsa_multi_window_dense_row_tile(8192u, 1024u, rt::kQsaTopkWorkspaceBytes) == 0u,
               "multi-window dense layout rejects 8192 rows x top_k 1024 overflow");
     }
+    {
+        namespace rt = shelf::runtime;
+        rt::Program program;
+        auto& attention = program.dispatches.emplace_back();
+        attention.kernel_id = rt::KernelId::PAGED_ATTENTION;
+        attention.descriptor_slot = 1u;
+        attention.group_size = 256u;
+        attention.input_count = attention.output_count = 1u;
+        attention.output_slots[0] = 1u;
+        program.states.emplace_back();
+        constexpr uint32_t width = 16u * 256u;
+        program.values = {
+            {rt::ValueId{0}, rt::ValueStorage::WORKSPACE, ValueDType::BF16,
+             rt::ValueRowDomain::TOKEN_ROWS, 0u, width, width},
+            {rt::ValueId{1}, rt::ValueStorage::WORKSPACE, ValueDType::F32,
+             rt::ValueRowDomain::TOKEN_ROWS, 0u, width, width},
+        };
+        rt::DeviceRequestDescriptor reqs[3]{};
+        reqs[0].execution_class = rt::ExecutionClass::DECODE;
+        reqs[0].row_begin = 0u;
+        reqs[0].row_count = 1u;
+        reqs[0].sequence_length = 16384u;
+        reqs[1].execution_class = rt::ExecutionClass::PREFILL;
+        reqs[1].row_begin = 1u;
+        reqs[1].row_count = 256u;
+        reqs[1].sequence_length = 256u;
+        HostExecutionContext ctx{};
+        ctx.staged_requests = reqs;
+        ctx.staged_request_count = ctx.num_requests = 2u;
+        ctx.num_decode_requests = 1u;
+        ctx.num_prefill_requests = 1u;
+        ctx.actual_rows = 257u;
+        ctx.spec.max_visible_tokens = 16384u;
+        static uint8_t workspace[513u * width * 4u]{};
+        uint8_t rot_pool[64]{};
+        uint32_t positions[513]{};
+        ctx.workspace = workspace;
+        ctx.row_positions = ctx.row_sequence_slots = positions;
+        ctx.decode_attn_partials = kPartials;
+        ctx.decode_attn_partial_bytes = shelf::execution::kDecodeAttnPartialBytes;
+        ctx.model_state.kv_dtype = static_cast<uint32_t>(KVCacheDType::ROTG4);
+        ctx.model_state.block_table = {positions, 2u, 1024u};
+        ctx.model_state.kv_rotg4.k_pool = rot_pool;
+        ctx.model_state.kv_rotg4.v_pool = rot_pool;
+        ctx.model_state.kv_rotg4.page_tokens = 16u;
+        ctx.model_state.kv_rotg4.num_pages = 1024u;
+        ctx.model_state.kv_rotg4.num_attention_layers = 1u;
+        ctx.model_state.kv_rotg4.kv_heads = 2u;
+        ctx.model_state.kv_rotg4.head_dim = 256u;
+        ctx.model_state.kv_rotg4.format = shelf::kernel::RotG4KVCacheFormat{4u, 4u, 0u};
+        shelf::execution::PhysicalPagedAttentionPlan plan{};
+        const auto status = shelf::execution::resolve_paged_attention_physical(program, 0u, ctx, plan);
+        check(status.ok() && status.value() == shelf::execution::PhysicalResolveStatus::Applicable &&
+                  plan.physical_count == 3u &&
+                  plan.kernels[2].variant == shelf::execution::PhysicalPagedAttentionVariant::RotG4Prefill &&
+                  plan.kernels[2].partials != 0u &&
+                  plan.kernels[2].splits == 256u,
+              "mixed batch RotG4 prefill bounds splitkv blocks by request sequence length");
+        reqs[2] = reqs[1];
+        reqs[2].row_begin = 257u;
+        reqs[2].prefix_length = 1793u;
+        reqs[2].sequence_length = 2049u;
+        ctx.staged_request_count = ctx.num_requests = 3u;
+        ctx.num_prefill_requests = 2u;
+        ctx.actual_rows = 513u;
+        ctx.model_state.block_table.max_sequences = 3u;
+        auto resolve = [&] {
+            return shelf::execution::resolve_paged_attention_physical(program, 0u, ctx, plan);
+        };
+        for (uint32_t length : {2047u, 2048u, 2049u, 0u}) {
+            reqs[1].prefix_length = length ? length - 256u : 2048u;
+            reqs[1].sequence_length = length;
+            const auto res = resolve();
+            check(res.ok() && res.value() == shelf::execution::PhysicalResolveStatus::Applicable &&
+                      plan.physical_count == 4u && plan.kernels[2].row_begin == 1u &&
+                      plan.kernels[2].splits == (length ? length : 16384u) &&
+                      plan.kernels[3].row_begin == 257u && plan.kernels[3].splits == 2049u,
+                  "independent prefills include cached prefixes and fall back to batch visibility");
+        }
+        ctx.role = rt::ExecutionRole::Verify;
+        reqs[0].execution_class = rt::ExecutionClass::SPEC_VERIFY;
+        ctx.num_decode_requests = 0u;
+        ctx.num_verify_requests = 1u;
+        const auto key = [&] { return shelf::execution::tp_segment_graph_key(program, ctx); };
+        const auto unspecified = key();
+        reqs[1].sequence_length = 2304u;
+        const auto first = key();
+        ++reqs[1].sequence_length;
+        ++reqs[1].prefix_length;
+        check(first != unspecified && key() != first,
+              "RotG4 graph distinguishes different visible lengths");
+        reqs[1].execution_class = rt::ExecutionClass::SPEC_VERIFY;
+        ctx.num_verify_requests = 2u;
+        ctx.num_prefill_requests = 1u;
+        const auto verify = key();
+        --ctx.spec.max_visible_tokens;
+        check(key() != verify, "tiled verify graph uses batch visibility");
+        ++ctx.spec.max_visible_tokens;
+        reqs[1].execution_class = rt::ExecutionClass::PREFILL;
+        ctx.num_verify_requests = 1u;
+        ctx.num_prefill_requests = 2u;
+        reqs[1].sequence_length = 2048u;
+        check(!resolve().ok(), "incomplete prefill length cannot expose stale scratch");
+        reqs[1].sequence_length = 16385u;
+        check(!resolve().ok(), "prefill length exceeds batch visibility");
+        reqs[1].sequence_length = 0u;
+        reqs[1].prefix_length = UINT32_MAX;
+        check(!resolve().ok(), "prefill prefix plus row count cannot wrap around");
+        reqs[1].prefix_length = 2048u;
+        ctx.spec.max_visible_tokens = 0u;
+        const auto fallback = resolve();
+        check(fallback.ok() && fallback.value() == shelf::execution::PhysicalResolveStatus::NotApplicable &&
+                  plan.physical_count == 0u,
+              "missing batch visibility disables optimized launches");
+    }
 
     std::printf("\nResults: %d failed\n", failed);
     return failed > 0 ? 1 : 0;

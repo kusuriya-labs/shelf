@@ -802,8 +802,9 @@ PhysicalResolveStatus append_prefill_region(
             k.blocks_per_head = ctx.decode_attn_partial_bytes;
             const uint64_t capacity = static_cast<uint64_t>(
                 region.block_table_stride) * region.page_tokens;
-            const uint64_t visible = ctx.spec.max_visible_tokens != 0u
-                ? ctx.spec.max_visible_tokens : capacity;
+            const uint64_t visible = max_visible_tokens != 0u
+                ? max_visible_tokens
+                : (ctx.spec.max_visible_tokens != 0u ? ctx.spec.max_visible_tokens : capacity);
             k.splits = static_cast<uint32_t>(std::min<uint64_t>(
                 visible, UINT32_MAX));
         }
@@ -1078,6 +1079,13 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
                 const uint32_t max_visible =
                     d.execution_class == ::shelf::runtime::ExecutionClass::PREFILL
                         ? d.sequence_length : 0u;
+                if (a.kv_dtype == ::shelf::kernel::KVCacheDType::ROTG4 &&
+                    d.execution_class == ::shelf::runtime::ExecutionClass::PREFILL) {
+                    const uint64_t end = static_cast<uint64_t>(d.prefix_length) + d.row_count;
+                    if (end > ctx.spec.max_visible_tokens || max_visible > ctx.spec.max_visible_tokens ||
+                        (max_visible != 0u && max_visible < end))
+                        return Status::invalid_state("paged-attention: invalid prefill length", __FILE__, __LINE__);
+                }
                 if (append_prefill_region(a, paged_region_mask(region, drop_mask), ctx,
                                           max_visible, out) != PhysicalResolveStatus::Applicable)
                     return PhysicalResolveStatus::NotApplicable;

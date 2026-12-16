@@ -1454,6 +1454,9 @@ hipError_t launch_attention_paged_prefill_rotg4_splitkv(
         common.row_sequence_slots == nullptr || common.row_positions == nullptr ||
         common.block_tables == nullptr || k_pool == nullptr || v_pool == nullptr ||
         scratch == nullptr || max_visible_tokens == 0u ||
+        max_visible_tokens > static_cast<uint64_t>(common.block_table_stride) * common.page_tokens ||
+        max_visible_tokens > UINT32_MAX - (kRotG4PrefillKvBlockTokens - 1u) ||
+        common.kv_heads > UINT32_MAX / kRotG4PrefillKvBlockTokens ||
         !rotg4_format_valid(format))
         return hipErrorInvalidValue;
     const uint64_t required = rotg4_prefill_splitkv_scratch_bytes(

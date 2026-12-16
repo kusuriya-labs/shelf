@@ -495,6 +495,9 @@ void run_attention_parity_tests() {
         {{4, 4, 16}, 24u, 4u, 48u, 48u, 1u, true, false, false, false, false, "prefill splitkv + direct"},
         {{4, 4, 16}, 16u, 2u, 77u, 77u, 1u, true, false, false, false, false, "prefill splitkv hd256 nonaligned rows=77"},
         {{4, 4, 16}, 12u, 4u, 145u, 77u, 1u, true, false, false, false, false, "prefill splitkv hd256 prefix=68 rows=77 odd-gqa"},
+        {{4, 4, 16}, 4u, 2u, 2047u, 65u, 1u, true, false, false, false, false, "prefill splitkv tail 2047"},
+        {{4, 4, 16}, 4u, 2u, 2048u, 65u, 1u, true, false, false, false, false, "prefill splitkv full block"},
+        {{4, 4, 16}, 4u, 2u, 2049u, 65u, 1u, true, false, false, true, false, "prefill splitkv masked tail 1"},
         {{4, 4, 16}, 4u, 2u, 2115u, 77u, 1u, true, false, false, false, false, "prefill splitkv hd256 multiblock cross-2048"},
         {{4, 4, 16}, 16u, 2u, 96u, 65u, 1u, true, false, false, true, false, "prefill splitkv hd256 qsa masked rows=65"},
         {{4, 4, 16}, 24u, 2u, 48u, 6u, 4u, false, true, false, false, false, "paged verify 24/2 k4v4 rows=6"},
@@ -762,7 +765,24 @@ void run_attention_parity_tests() {
                                     pa, KVCacheDType::ROTG4, d_partials, tc.splits, nullptr),
                                 "verify reduce");
                 } else if (tc.use_prefill) {
-                    ok = hip_ok(shelf::kernel::launch_attention_paged_prefill_rotg4_splitkv(
+                    const auto reject_invalid = [&](const auto& args, uint32_t visible, const char* label) {
+                        check(shelf::kernel::launch_attention_paged_prefill_rotg4_splitkv(
+                                  args, d_kpool, d_vpool, d_ksink, d_vsink, d_psid, sink_slots,
+                                  sink_slot_tokens, tc.fmt, d_partials, 0u, visible,
+                                  nullptr) == hipErrorInvalidValue, label);
+                    };
+                    reject_invalid(pa, 0u, "reject zero splitkv length");
+                    reject_invalid(pa, pa.block_table_stride * pa.page_tokens + 1u,
+                                   "reject splitkv length beyond block table");
+                    auto oversized = pa;
+                    oversized.block_table_stride = UINT32_MAX;
+                    constexpr uint32_t block = shelf::kernel::kRotG4PrefillKvBlockTokens;
+                    reject_invalid(oversized, UINT32_MAX - block + 2u, "reject splitkv block rounding overflow");
+                    reject_invalid(oversized, UINT32_MAX, "reject maximum splitkv length");
+                    oversized.q_heads = oversized.kv_heads = UINT32_MAX / block + 1u;
+                    reject_invalid(oversized, 1u, "reject splitkv grid overflow");
+                    ok = hip_ok(hipMemset(d_partials, 0xff, partials_bytes), "poison splitkv scratch") &&
+                         hip_ok(shelf::kernel::launch_attention_paged_prefill_rotg4_splitkv(
                                     pa, d_kpool, d_vpool, d_ksink, d_vsink, d_psid,
                                     sink_slots, sink_slot_tokens, tc.fmt, d_partials,
                                     partials_bytes, total_kv_tok, nullptr),

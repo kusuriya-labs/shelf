@@ -274,6 +274,10 @@ Status TpBarrierGroup::reserve(std::size_t bytes) {
     return transport_->reserve(bytes);
 }
 
+uint32_t TpBarrierGroup::rank_count() const noexcept {
+    return rank_count_ > 0 ? static_cast<uint32_t>(rank_count_) : 0u;
+}
+
 bool TpBarrierGroup::supports_combine_fusion() const noexcept {
     return transport_ != nullptr && transport_->supports_combine_fusion();
 }

@@ -43,7 +43,8 @@ void run_verify_parity_suite(const char* tag,
     const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
     const uint32_t gdn_layers = static_cast<uint32_t>(gdn_layout.num_gdn_states);
     const uint32_t capture_rows = m_rows - 1u;
-    const uint32_t ple_elems = m_rows * 3u * 8192u;
+    const size_t ple_elems = static_cast<size_t>(m_rows) *
+                             shelf::kernel::kQwen4_35bPleConvHist * 8192u;
     const uint32_t gdn_conv_stride = 3u * gdn_layout.conv_history_stride;
     const uint32_t gdn_conv_elems = gdn_layers * capture_rows * gdn_conv_stride;
     const uint32_t compact_delta_stride = m_rows * 32u * 128u;
@@ -299,7 +300,8 @@ void run_verify_parity_suite(const char* tag,
         ref_res.logits.size() == static_cast<size_t>(m_rows) * kVocab &&
         mega_res.logits.size() == static_cast<size_t>(m_rows) * kVocab;
     check(have_logits, "verify logits size");
-    if (have_logits) {
+    if (!have_logits) return;
+    {
         for (uint32_t m = 0u; m < m_rows; ++m) {
             double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
             uint32_t arg_ref = 0u, arg_mega = 0u;
@@ -377,6 +379,8 @@ void run_verify_parity_suite(const char* tag,
         for (uint32_t l = 0u; l < 10u; ++l) {
             for (uint32_t m = 0u; m < m_rows; ++m) {
                 const uint32_t pc = ref_res.qsa_counts[l * qsa_count_stride + m * 2u + 1u];
+                check(pc <= 4u, "valid QSA partial count");
+                if (pc > 4u) continue;
                 for (uint32_t i = 0u; i < pc; ++i) {
                     const size_t base = static_cast<size_t>(l) * qsa_partial_stride +
                         static_cast<size_t>(m) * 4u * 128u + static_cast<size_t>(i) * 128u;

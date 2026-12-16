@@ -326,6 +326,7 @@ RotG4 は同じ一時領域の末尾に回転済みの Q を置き、split 間�
   `tests/unit/test_paged_attention_split_reduce_exact.hip` の q_per_kv 6 / 8 が対にする。
 
 - `rotg4` は `src/shelf/kernels/fused/attention/rotg4.hip` の `rotg4_split_wmma`（FP16 WMMA・`kKBits` 4/5・`kQsa` bool・`q_per_kv` 16 列タイル反復）＋ `rotg4_reduce`（256-dim 逆 WHT 統合）を用いるため、任意の `q_per_kv` に対して同一 split/reduce 経路で動作し、DFlash2 の tree / QSA マスクにも対応する。
+- RotG4 の Split-KV prefill では、混在バッチの各要求についてプレフィックスを含む系列長を使う。系列長が未指定ならバッチの最大可視長を使う。バッチの最大可視長がゼロなら最適化経路を選ばない。2,048 トークン単位のブロックで可視範囲までを展開し、範囲外の K と V はゼロとして扱う。TP の Verify グラフでこの経路を使用できる行数では、要求ごとの可視長をグラフの再利用判定に含める。
 - QSA の block mask が付いた decode / prefill では、可視 block 数が indexer の
   select budget（`qsa_top_k`）以下なら全 block が選ばれる。このとき planner は
   `PagedAttentionPlan::mask_all_visible` を立て、dense kernel へ渡す mask を外す。

@@ -359,6 +359,8 @@ public:
         (void)stream;
         return Status::unsupported("graph barrier is not supported", __FILE__, __LINE__);
     }
+
+    virtual uint32_t rank_count() const noexcept { return 0u; }
 };
 
 }  // namespace shelf::runtime

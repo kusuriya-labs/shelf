@@ -970,6 +970,16 @@ TpSegmentGraphKey tp_segment_graph_key(const ::shelf::runtime::Program& program,
                 static_cast<uint64_t>(req.output_count);
             shape_sig = (shape_sig ^ req.row_begin) * 1099511628211ull;
             shape_sig = (shape_sig ^ packed) * 1099511628211ull;
+            if (req.row_count >= kPagedAttentionPrefillMinRows &&
+                ctx.model_state.kv_dtype == static_cast<uint32_t>(::shelf::kernel::KVCacheDType::ROTG4) &&
+                (req.execution_class == ::shelf::runtime::ExecutionClass::PREFILL ||
+                 req.execution_class == ::shelf::runtime::ExecutionClass::SPEC_VERIFY)) {
+                const uint32_t visible =
+                    req.execution_class == ::shelf::runtime::ExecutionClass::PREFILL &&
+                    req.sequence_length != 0u && ctx.staged_request_count > 1u
+                        ? req.sequence_length : ctx.spec.max_visible_tokens;
+                shape_sig = (shape_sig ^ visible) * 1099511628211ull;
+            }
         }
     }
     key.row_sequence_slots = ctx.row_sequence_slots;
@@ -1346,9 +1356,11 @@ static Result<bool> try_bind_tp_moe_combine(
         fused.moe_combine.gate_bf16 = gate.dtype == ::shelf::runtime::ValueDType::BF16;
     }
 
+    const uint32_t barrier_ranks = active_barrier->rank_count();
+    if (barrier_ranks != 2u && barrier_ranks != 4u) return false;
     if (use_oneshot) {
         if (!::shelf::runtime::tp4_oneshot_target_eligible(fused)) return false;
-    } else if (ctx.tp_size == 2u) {
+    } else if (barrier_ranks == 2u) {
         if (!::shelf::runtime::tp2_pair_moe_target_eligible(
                 fused, active_barrier->graph_inbox_capacity())) return false;
     } else if (!::shelf::runtime::tp4_twoshot_target_eligible(
