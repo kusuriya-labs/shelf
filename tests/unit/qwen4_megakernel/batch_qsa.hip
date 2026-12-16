@@ -295,7 +295,8 @@ void test_batch_qsa_sparse_over_512_blocks_parity(
                 ++top1_tie_ok;
             } else {
                 const double gap_ref = double(ref[base + arg_r]) - double(ref[base + arg_g]);
-                if (gap_ref <= 0.005 && row_max_abs <= 0.02) {
+                const double gap_got = double(got[base + arg_g]) - double(got[base + arg_r]);
+                if (gap_ref <= 0.002 && gap_got <= 0.004 && row_max_abs <= 0.008 && c >= 0.9999) {
                     ++top1_tie_ok;
                 }
             }
@@ -304,7 +305,8 @@ void test_batch_qsa_sparse_over_512_blocks_parity(
                     tag, phase, rows, static_cast<unsigned long long>(ref_l),
                     static_cast<unsigned long long>(mega_l), min_cos, max_abs,
                     top1_match, rows, top1_tie_ok, rows);
-        check(finite && min_cos >= 0.9997 && max_abs <= 0.15 && top1_tie_ok == rows,
+        check(finite && min_cos >= 0.9997 && max_abs <= 0.15 &&
+                  top1_tie_ok == rows && rows - top1_match <= 2u,
               "batch qsa sparse >512 blocks parity");
     };
 
