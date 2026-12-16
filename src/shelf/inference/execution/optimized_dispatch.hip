@@ -672,16 +672,16 @@ bool exl3_prefill_swiglu_enabled() {
 }
 
 bool exl3_prefill_rb32_weight_ok(const ::shelf::runtime::WeightSlot& w) {
-    static const bool wide_rates = [] {
+    static const bool narrow_rates = [] {
         const char* mode = std::getenv("SHELF_EXL3_PREFILL_MODE");
-        return mode && std::strcmp(mode, "rb32_5_6bpw") == 0;
+        return mode && std::strcmp(mode, "rb32_4bpw") == 0;
     }();
     return w.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
            w.payload.exl3.codes != nullptr &&
            w.payload.exl3.suh != nullptr && w.payload.exl3.svh != nullptr &&
            !w.has_exl3_linear_dense2b() &&
            (w.exl3_rate_blocks() || w.payload.exl3.half_rate ||
-            w.payload.exl3.ka == 4u || (wide_rates && (w.payload.exl3.ka == 5u || w.payload.exl3.ka == 6u))) &&
+            w.payload.exl3.ka == 4u || (!narrow_rates && (w.payload.exl3.ka == 5u || w.payload.exl3.ka == 6u))) &&
            w.experts == 1u && w.output_col_total == 0u && w.output_col_offset == 0u &&
            w.rows != 0u && w.cols != 0u && w.k_padded == w.cols &&
            (w.rows % 128u) == 0u && (w.cols % 128u) == 0u;

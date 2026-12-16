@@ -25,8 +25,9 @@ void check(const char* name, bool ok) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const bool wide_rates = argc == 2 && std::strcmp(argv[1], "rb32_5_6bpw") == 0;
-    if (wide_rates) setenv("SHELF_EXL3_PREFILL_MODE", "rb32_5_6bpw", 1);
+    const bool narrow_rates = argc == 2 && std::strcmp(argv[1], "rb32_4bpw") == 0;
+    const bool wide_rates = !narrow_rates;
+    if (argc == 2) setenv("SHELF_EXL3_PREFILL_MODE", argv[1], 1);
     else unsetenv("SHELF_EXL3_PREFILL_MODE");
     using shelf::execution::exl3_mul24_use_dense;
 

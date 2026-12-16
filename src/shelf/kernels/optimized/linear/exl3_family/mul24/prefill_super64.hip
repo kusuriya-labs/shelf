@@ -6,6 +6,7 @@
 #include <hip/hip_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace shelf::kernel {
 namespace {
@@ -513,8 +514,8 @@ __global__ void __launch_bounds__(kThreads) exl3_mul24_prefill_super64_gemmd_ker
     }
 }
 
-constexpr uint32_t kPTW = 2u, kPTA = 4u, kPWW = 4u;
-constexpr uint32_t kPBN = 128u, kPBM = 128u, kPFK = 64u, kP = 72u;
+constexpr uint32_t kPTW = 2u, kPWW = 4u;
+constexpr uint32_t kPBN = 128u, kPFK = 64u, kP = 72u;
 constexpr int kRbBias = 0x4B400000;
 constexpr float kRbBiasF = 12582912.0f;
 
@@ -534,6 +535,10 @@ __device__ __forceinline__ void stage8_store(uint8_t* __restrict__ lds, uint32_t
     *(uint2*)(lds + (size_t)row * kP + k0 + 16u) = make_uint2(w.x, w.y);
     *(uint2*)(lds + (size_t)row * kP + k0 + 24u) = make_uint2(w.z, w.w);
 }
+__device__ __forceinline__ void stage4_store(uint8_t* __restrict__ lds, uint32_t row, uint32_t k0, uint4 v) {
+    *(uint2*)(lds + (size_t)row * kP + k0 + 0u) = make_uint2(v.x, v.y);
+    *(uint2*)(lds + (size_t)row * kP + k0 + 8u) = make_uint2(v.z, v.w);
+}
 __device__ __forceinline__ i2v frag_lds(const uint8_t* __restrict__ lds, uint32_t row0, uint32_t k0, uint32_t lane) {
     const uint2 v = *(const uint2*)(lds + (size_t)(row0 + (lane & 15u)) * kP + k0 + (lane >> 4u) * 8u);
     return i2v{ (int)v.x, (int)v.y };
@@ -543,7 +548,7 @@ __device__ __forceinline__ f8v mma8(i2v a, i2v b, f8v c) {
         true, a, true, b, __builtin_bit_cast(i8v, c), false));
 }
 
-template <int WPE, int GROUP_M, uint32_t RB_FLUSH, uint32_t RateX2, bool PeerOut = false>
+template <int WPE, int GROUP_M, uint32_t RB_FLUSH, uint32_t RateX2, bool PeerOut = false, uint32_t PTA = 4u>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE, WPE)))
 exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
     const uint8_t* __restrict__ A, const float* __restrict__ Sa,
@@ -554,6 +559,8 @@ exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
     uint32_t c0, float C, const ::shelf::quantization::exl3::RateBlock* rate_blocks,
     uint16_t* __restrict__ peer_y) {
     (void)N;
+    static_assert(PTA == 2u || PTA == 4u);
+    constexpr uint32_t kPBM = PTA * 32u;
     uint32_t bm = blockIdx.x, bn = blockIdx.y;
     if (gridDim.x > GROUP_M) {
         const uint32_t per = GROUP_M * gridDim.y, lin = blockIdx.y * gridDim.x + blockIdx.x;
@@ -589,28 +596,42 @@ exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
         __threadfence();
     }
 
-    __shared__ __attribute__((aligned(16))) uint8_t s_a[2][kPBM * kP];
+    __shared__ __attribute__((aligned(16))) union {
+        uint8_t s_a[2][kPBM * kP];
+        float xs[4096];
+    } smem;
     __shared__ float s_as[2][kPBM];
     const uint32_t ww = wave % kPWW, wa = wave / kPWW;
     const uint32_t ksuper = K / 64u, nkb = K / 128u;
-    const uint32_t sr = tid / 2u, sc = (tid % 2u) * 32u;
+    const uint32_t sr = PTA == 4u ? (tid / 2u) : (tid / 4u);
+    const uint32_t sc = PTA == 4u ? ((tid % 2u) * 32u) : ((tid % 4u) * 16u);
     const uint8_t* const asrc = A + (size_t)min(m0 + sr, M - 1u) * a_stride + sc;
     const float* const ssrc = Sa + (size_t)min(m0 + (tid % kPBM), M - 1u) * sa_stride_f;
     const uint32_t wt0 = n0 / 16u + ww * kPTW;
     const uint8_t* const wsrc = (const uint8_t*)W + (size_t)wt0 * ksuper * 1024u + lane * 32u;
-    const uint32_t arow = wa * kPTA * 16u;
+    const uint32_t arow = wa * PTA * 16u;
 
-    f8v raw[kPTW][kPTA], out[kPTW][kPTA];
-    float corr[kPTA];
+    f8v raw[kPTW][PTA], out[kPTW][PTA];
+    float corr[PTA];
 #pragma unroll
     for (uint32_t i = 0; i < kPTW; ++i)
 #pragma unroll
-        for (uint32_t j = 0; j < kPTA; ++j)
+        for (uint32_t j = 0; j < PTA; ++j)
             for (int t = 0; t < 8; ++t) { out[i][j][t] = 0.0f; raw[i][j][t] = 0.0f; }
 #pragma unroll
-    for (uint32_t j = 0; j < kPTA; ++j) corr[j] = 0.0f;
+    for (uint32_t j = 0; j < PTA; ++j) corr[j] = 0.0f;
 
-    Stage8 pa = stage8_load(asrc);
+    using PaType = std::conditional_t<PTA == 4u, Stage8, uint4>;
+    auto load_pa = [&](const uint8_t* p) -> PaType {
+        if constexpr (PTA == 4u) return stage8_load(p);
+        else return *reinterpret_cast<const uint4*>(p);
+    };
+    auto store_pa = [&](uint32_t half, const PaType& v) {
+        if constexpr (PTA == 4u) stage8_store(smem.s_a[half], sr, sc, v);
+        else stage4_store(smem.s_a[half], sr, sc, v);
+    };
+
+    PaType pa = load_pa(asrc);
     Stage8 w0[kPTW], w1[kPTW];
 #pragma unroll
     for (uint32_t i = 0; i < kPTW; ++i) w0[i] = stage8_load(wsrc + (size_t)i * ksuper * 1024u);
@@ -618,25 +639,25 @@ exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
     float scn = ssrc[min(1u, nkb - 1u)];
 
     auto tile = [&](uint32_t kb, uint32_t half, Stage8 (&cur)[kPTW], Stage8 (&nxt)[kPTW]) {
-        stage8_store(s_a[half], sr, sc, pa);
+        store_pa(half, pa);
         if (half == 1u && tid < kPBM) s_as[(kb + 1u) % 2u][tid] = scn;
         ::shelf::kernel::detail::lds_barrier();
         const uint32_t c1 = min(kb * 128u + (half + 1u) * kPFK, K - kPFK);
-        pa = stage8_load(asrc + c1);
+        pa = load_pa(asrc + c1);
 #pragma unroll
         for (uint32_t i = 0; i < kPTW; ++i)
             nxt[i] = stage8_load(wsrc + ((size_t)i * ksuper + c1 / 64u) * 1024u);
         if (half == 1u) scn = ssrc[min(kb + 2u, nkb - 1u)];
 #pragma unroll
         for (uint32_t ks = 0; ks < 4u; ++ks) {
-            i2v bf[kPTA];
+            i2v bf[PTA];
 #pragma unroll
-            for (uint32_t j = 0; j < kPTA; ++j) bf[j] = frag_lds(s_a[half], arow + j * 16u, ks * 16u, lane);
+            for (uint32_t j = 0; j < PTA; ++j) bf[j] = frag_lds(smem.s_a[half], arow + j * 16u, ks * 16u, lane);
 #pragma unroll
             for (uint32_t i = 0; i < kPTW; ++i) {
                 const i2v af = frag_of(cur[i], ks);
 #pragma unroll
-                for (uint32_t j = 0; j < kPTA; ++j)
+                for (uint32_t j = 0; j < PTA; ++j)
                     raw[i][j] = mma8(af, bf[j], (half == 0u && ks == 0u) ? __builtin_bit_cast(f8v, (i8v)(kRbBias)) : raw[i][j]);
             }
         }
@@ -649,14 +670,14 @@ exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
 #pragma unroll
             for (uint32_t i = 0; i < kPTW; ++i)
 #pragma unroll
-                for (uint32_t j = 0; j < kPTA; ++j)
+                for (uint32_t j = 0; j < PTA; ++j)
 #pragma unroll
                     for (uint32_t t = 0; t < 8; ++t) out[i][j][t] = __builtin_fmaf(-kRbBiasF, corr[j], out[i][j][t]);
 #pragma unroll
-            for (uint32_t j = 0; j < kPTA; ++j) corr[j] = 0.0f;
+            for (uint32_t j = 0; j < PTA; ++j) corr[j] = 0.0f;
         }
 #pragma unroll
-        for (uint32_t j = 0; j < kPTA; ++j) {
+        for (uint32_t j = 0; j < PTA; ++j) {
             const float as = s_as[kb % 2u][arow + j * 16u + (lane & 15u)];
             corr[j] += as;
 #pragma unroll
@@ -667,10 +688,10 @@ exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
     }
 
     const float sgn_h = (lane & 16u) ? -1.0f : 1.0f;
-    float* const xs = (float*)&s_a[0][0];
+    float* const xs = smem.xs;
     ::shelf::kernel::detail::lds_barrier();
 #pragma unroll
-    for (uint32_t j = 0; j < kPTA; ++j) {
+    for (uint32_t j = 0; j < PTA; ++j) {
 #pragma unroll
         for (uint32_t i = 0; i < kPTW; ++i) {
             f8v& v = out[i][j];
@@ -819,13 +840,25 @@ hipError_t launch_exl3_mul24_prefill_8a8_rb32_gemmd(
     const uint32_t nbp = (nb + parts - 1u) / parts;
     for (uint32_t b0 = 0u; b0 < nb; b0 += nbp) {
         const uint32_t nbc = nb - b0 < nbp ? nb - b0 : nbp;
+        const bool use_m64 = nbc <= 4u && rows > 64u;
+        const uint32_t gm_launch = use_m64 ? (1u + (rows - 1u) / 64u) : gm;
         auto launch = [&]<uint32_t RateX2>() {
-            if (peer16 != nullptr) {
-                prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, true><<<dim3(gm, nbc), 256, 0, stream>>>(
+            if (use_m64) {
+                if (peer16 != nullptr) {
+                    prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, true, 2u><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
+                        reinterpret_cast<const uint8_t*>(codes), scales, code_stride, sa_stride_f,
+                        trellis32, weights_dense, svh, out16, out_row_stride, ctl, rows, n, k, b0 * 128u, C, rate_blocks, peer16);
+                } else {
+                    prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, false, 2u><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
+                        reinterpret_cast<const uint8_t*>(codes), scales, code_stride, sa_stride_f,
+                        trellis32, weights_dense, svh, out16, out_row_stride, ctl, rows, n, k, b0 * 128u, C, rate_blocks, nullptr);
+                }
+            } else if (peer16 != nullptr) {
+                prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, true, 4u><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
                     reinterpret_cast<const uint8_t*>(codes), scales, code_stride, sa_stride_f,
                     trellis32, weights_dense, svh, out16, out_row_stride, ctl, rows, n, k, b0 * 128u, C, rate_blocks, peer16);
             } else {
-                prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, false><<<dim3(gm, nbc), 256, 0, stream>>>(
+                prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, false, 4u><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
                     reinterpret_cast<const uint8_t*>(codes), scales, code_stride, sa_stride_f,
                     trellis32, weights_dense, svh, out16, out_row_stride, ctl, rows, n, k, b0 * 128u, C, rate_blocks, nullptr);
             }
