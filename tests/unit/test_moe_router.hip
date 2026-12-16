@@ -705,7 +705,7 @@ void check_fused_scan_scatter(Buffers& b, hipStream_t stream) {
         host_slot[e] = e < kVram ? static_cast<int32_t>(e)
                                  : -1 - static_cast<int32_t>(e - kVram);
     h2d(slot_map, host_slot);
-    for (const uint32_t rows : {1u, 7u, 16u, kMoeSlotTileTokens, kMoeSlotTileTokens + 1u, 2048u}) {
+    for (const uint32_t rows : {1u, 7u, 16u, kMoeSlotTileTokens, kMoeSlotTileTokens + 1u, 255u, 256u, 257u, 2048u}) {
         const std::vector<float> logits = make_logits(rows, kExperts, kTopK, 91u + rows, false);
         h2d(b.logits, logits);
         PlanSnapshot split{}, fused{};

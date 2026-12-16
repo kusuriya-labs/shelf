@@ -36,12 +36,9 @@ struct Ws {
     uint32_t seg = 0;
     uint32_t seg_rows = 0;
     uint32_t ws_rows = 0;
-    uint32_t scan_blocks = 0;
 };
 
 struct WsView {
-    uint32_t* nf_any;
-    uint32_t* nf_chunk;
     _Float16* t16;
     _Float16* t16l;
     _Float16* sc16;
@@ -54,9 +51,6 @@ struct WsView {
     _Float16* q16l;
 };
 
-__host__ __device__ __forceinline__ size_t ws_bytes_nf(size_t scan_blocks) {
-    return align256((1u + scan_blocks) * sizeof(uint32_t));
-}
 __host__ __device__ __forceinline__ size_t ws_bytes_t(size_t nvh, size_t ws_rows) {
     return align256(ws_rows * nvh * kC * 2u);
 }
@@ -68,25 +62,20 @@ __host__ __device__ __forceinline__ size_t ws_bytes_k(size_t kh, size_t ws_rows)
 }
 
 template <bool kHiPrec>
-__host__ __device__ __forceinline__ size_t ws_bytes(size_t nvh, size_t kh, size_t ws_rows,
-                                                    size_t scan_blocks) {
+__host__ __device__ __forceinline__ size_t ws_bytes(size_t nvh, size_t kh, size_t ws_rows) {
     constexpr size_t kNt = kHiPrec ? 4u : 3u;
     constexpr size_t kNk = kHiPrec ? 4u : 2u;
-    return ws_bytes_nf(scan_blocks) + kNt * ws_bytes_t(nvh, ws_rows) +
+    return kNt * ws_bytes_t(nvh, ws_rows) +
            2u * ws_bytes_g(nvh, ws_rows) + kNk * ws_bytes_k(kh, ws_rows);
 }
 
 template <bool kHiPrec>
-__device__ __forceinline__ WsView ws_view(uint8_t* b, size_t nvh, size_t kh, size_t ws_rows,
-                                          size_t scan_blocks) {
-    const size_t bnf = ws_bytes_nf(scan_blocks);
+__device__ __forceinline__ WsView ws_view(uint8_t* b, size_t nvh, size_t kh, size_t ws_rows) {
     const size_t bt = ws_bytes_t(nvh, ws_rows);
     const size_t bg = ws_bytes_g(nvh, ws_rows);
     const size_t bk = ws_bytes_k(kh, ws_rows);
     WsView v{};
-    v.nf_any = reinterpret_cast<uint32_t*>(b);
-    v.nf_chunk = v.nf_any + 1u;
-    uint8_t* p = b + bnf;
+    uint8_t* p = b;
     v.t16 = reinterpret_cast<_Float16*>(p);
     v.t16l = reinterpret_cast<_Float16*>(p + bt);
     v.sc16 = reinterpret_cast<_Float16*>(p + 2u * bt);
@@ -238,10 +227,7 @@ __device__ __forceinline__ void gdn_prefill_prep_fast(const GdnRecurrenceArgs& a
     const uint32_t kh = blockIdx.y;
     const uint32_t KH = a.key_heads;
     const uint32_t nvh = a.num_v_heads;
-    const WsView ws = ws_view<false>(wsa.base, nvh, KH, wsa.ws_rows, wsa.scan_blocks);
-    if (blockIdx.x == 0u && blockIdx.y == 0u && threadIdx.x == 0u) {
-        *ws.nf_any = 0u;
-    }
+    const WsView ws = ws_view<false>(wsa.base, nvh, KH, wsa.ws_rows);
     uint32_t row_begin = 0u, row_count = 0u, slot = 0u;
     if (!request_rows(a, r, row_begin, row_count, slot)) return;
     const uint32_t local0 = wsa.seg * wsa.seg_rows + c * kC;
@@ -575,10 +561,7 @@ __device__ __forceinline__ void gdn_prefill_prep_hp(const GdnRecurrenceArgs& a, 
     const uint32_t kh = blockIdx.y;
     const uint32_t KH = a.key_heads;
     const uint32_t nvh = a.num_v_heads;
-    const WsView ws = ws_view<true>(wsa.base, nvh, KH, wsa.ws_rows, wsa.scan_blocks);
-    if (blockIdx.x == 0u && blockIdx.y == 0u && threadIdx.x == 0u) {
-        *ws.nf_any = 0u;
-    }
+    const WsView ws = ws_view<true>(wsa.base, nvh, KH, wsa.ws_rows);
     uint32_t row_begin = 0u, row_count = 0u, slot = 0u;
     if (!request_rows(a, r, row_begin, row_count, slot)) return;
     const uint32_t local0 = wsa.seg * wsa.seg_rows + c * kC;
@@ -906,7 +889,7 @@ __device__ __forceinline__ void gdn_prefill_scan_impl(const GdnRecurrenceArgs& a
     const uint32_t hv = a.head_v;
     const uint32_t nvh = a.num_v_heads;
     const uint32_t KH = a.key_heads;
-    const WsView ws = ws_view<kHiPrec>(wsa.base, nvh, KH, wsa.ws_rows, wsa.scan_blocks);
+    const WsView ws = ws_view<kHiPrec>(wsa.base, nvh, KH, wsa.ws_rows);
     const uint32_t vgroups = hv / kSV;
     const uint32_t vg = blockIdx.x % vgroups;
     const uint32_t vh = (blockIdx.x / vgroups) % nvh;
@@ -1230,8 +1213,7 @@ __device__ __forceinline__ void gdn_prefill_scan_impl(const GdnRecurrenceArgs& a
         }
 
     if (fail_local0 != UINT32_MAX) {
-        __threadfence_block();
-        detail::lds_barrier();
+        __syncthreads();
         const uint32_t col = tid & 63u;
         const uint32_t grp = tid >> 6u;
         const uint32_t k_off = grp * 32u;
@@ -1348,8 +1330,8 @@ hipError_t launch_gdn_recurrence_prefill_chunked(const GdnRecurrenceArgs& a,
     auto calc_bytes = [&](uint32_t sr) -> size_t {
         const size_t wr = static_cast<size_t>(a.num_requests) * sr;
         return hi_prec
-            ? p::ws_bytes<true>(a.num_v_heads, a.key_heads, wr, scan_blocks)
-            : p::ws_bytes<false>(a.num_v_heads, a.key_heads, wr, scan_blocks);
+            ? p::ws_bytes<true>(a.num_v_heads, a.key_heads, wr)
+            : p::ws_bytes<false>(a.num_v_heads, a.key_heads, wr);
     };
 
     const bool scratch_aligned = scratch != nullptr && (reinterpret_cast<uintptr_t>(scratch) & 15u) == 0u;
@@ -1383,7 +1365,6 @@ hipError_t launch_gdn_recurrence_prefill_chunked(const GdnRecurrenceArgs& a,
     ws.base = static_cast<uint8_t*>(scratch);
     ws.seg_rows = seg_rows;
     ws.ws_rows = static_cast<uint32_t>(static_cast<size_t>(a.num_requests) * seg_rows);
-    ws.scan_blocks = static_cast<uint32_t>(scan_blocks);
 
     const uint32_t nseg = (a.max_request_rows + seg_rows - 1u) / seg_rows;
     const dim3 prep_grid(a.num_requests * (seg_rows / p::kC), a.key_heads);

@@ -420,7 +420,7 @@ Auto モードでは `execute_program` が単体 launcher を試す。
 
 ### 7.4 EXL3-INT8 Prefill 融合（`8a8_rb32_gemmd` + A3）と chunked GDN Prefill
 
-EXL3-INT8（mul24）4 bit の 256 行以上 prefill と GDN 層の prefill では、次の最適化経路を既定で使用する。
+EXL3-INT8（mul24）の均一 4・5・6 ビット重みに対する 256 行以上の dense prefill と GDN 層の prefill では、次の最適化経路を既定で使用する。
 
 - **EXL3-INT8 融合 GEMM（`8a8_rb32_gemmd`）**
   - 実装: `src/shelf/kernels/optimized/linear/exl3_family/mul24/prefill_super64.hip`（`launch_exl3_mul24_prefill_8a8_rb32_gemmd`）、`src/shelf/inference/execution/optimized_dispatch.hip`。
@@ -541,7 +541,7 @@ Qwen35 の top-level load path は partition plan を
   - `exl3_mul24_norm_rotate_multi_kernel` / `exl3_mul24_swiglu_rotate_f4_kernel` /
     `exl3_mul24_gdn_norm_gate_rotate_f4_kernel` / `exl3_mul24_attn_sigmoid_mul_rotate_f4_kernel`
 - `src/shelf/kernels/optimized/gdn/recurrence_prefill.hip`
-  - `launch_gdn_recurrence_prefill_chunked`（`shelf_gdn_prefill_prep[_hp]` / `shelf_gdn_prefill_scan[_hp]` / `shelf_gdn_prefill_fallback`）
+  - `launch_gdn_recurrence_prefill_chunked`（`shelf_gdn_prefill_prep[_hp]` / `shelf_gdn_prefill_scan[_hp]`）。非有限値を検出した場合は同じ scan カーネル内で該当チャンクの先頭から逐次計算に切り替える。
 
 ### Correctness
 
