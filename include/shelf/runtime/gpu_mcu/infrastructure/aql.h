@@ -788,6 +788,10 @@ public:
     const GpuAqlKernelMetadata& metadata() const noexcept;
     uint32_t kernarg_segment_size() const noexcept { return metadata().kernarg_segment_size; }
 
+    Result<GpuAqlKernelMetadata> resolve_symbol(
+        const GpuMcuAqlQueue& queue,
+        const char* symbol_name) const;
+
     Status shutdown() noexcept;
 
 private:

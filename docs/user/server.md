@@ -132,7 +132,7 @@ SHELF_MCU=1 ./build/shelf-server \
 | `--reasoning-budget-tokens REASONING_BUDGET_TOKENS` | default max thinking tokens per request; 0 disables forced thinking stop (default 0; values 1..4095 are deprecated) |
 | `--answer-reserve-tokens ANSWER_RESERVE_TOKENS` | default answer token reserve kept when a thinking budget is active (default 2048) |
 | `--reasoning-close-mode {soft,hard}` | how to close thinking at reasoning_budget_tokens: soft or hard (default soft) |
-| `--arena-gib N\|auto\|-N` | arena GiB: N - 0.3 (N > 0.3); -N = total VRAM minus (N + 0.3); auto = free VRAM minus 0.8 GiB (default auto) |
+| `--arena-gib N\|auto\|-N` | arena GiB: N - 0.3 (N > 0.3); -N = total VRAM minus (N + 0.3); auto = free VRAM minus 1.125 GiB (default auto) |
 | `--device DEVICE` | comma separated GPU devices, one per rank; when parallel flags are omitted and multiple GPUs are given, automatically selects TP or EP on supported models; otherwise count must match data_parallel * pipeline_parallel * expert_parallel * tensor_parallel (default 0; auto-assigned 0..N-1 when --data-parallel > 1) |
 | `--data-parallel N, --dp N` | number of independent compute replicas routed by prefix affinity and load (default 1) |
 | `--tensor-parallel {1,2,4}, --tp {1,2,4}` | tensor parallel size forwarded to compute (default 1; auto on multi-GPU when omitted) |

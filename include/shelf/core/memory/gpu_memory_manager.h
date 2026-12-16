@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shelf/core/memory/arena.h>
+#include <shelf/core/memory/auto_arena_budget.h>
 #include <shelf/core/status.h>
 
 #include <hip/hip_runtime.h>

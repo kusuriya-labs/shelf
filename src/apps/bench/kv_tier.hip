@@ -1,6 +1,7 @@
 #include "kv_tier_common.h"
 
 #include <shelf/core/memory/arena.h>
+#include <shelf/core/memory/auto_arena_budget.h>
 #include <shelf/engine/compute_session.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/models/loaded_model.h>
@@ -292,12 +293,12 @@ int run_kv_tier(int argc, char** argv) {
                      hipGetErrorString(mem_err));
         return 1;
     }
-    const std::size_t margin = 820ull * 1024ull * 1024ull;
-    const std::size_t arena_bytes = free_bytes > margin ? free_bytes - margin : free_bytes / 2u;
-    if (arena_bytes == 0u) {
-        std::fprintf(stderr, "error: no VRAM available for arena\n");
+    auto cap_res = shelf::gpu::compute_auto_arena_capacity(free_bytes);
+    if (!cap_res.ok()) {
+        std::fprintf(stderr, "error: %s\n", cap_res.status().message().c_str());
         return 1;
     }
+    const std::size_t arena_bytes = cap_res.value();
 
     hipStream_t stream = nullptr;
     const hipError_t st_err = hipStreamCreate(&stream);

@@ -175,25 +175,28 @@ struct McuBatchDecodeRuntime {
     int device = -1;
     bool initialized = false;
     mcu::GpuMcuPersistentSession session;
-    mcu::GpuMcuAqlCodeObject co_decode_rotg4;
-    mcu::GpuMcuAqlCodeObject co_decode_bf16;
-    mcu::GpuMcuAqlCodeObject co_decode_fp8;
-    mcu::GpuMcuAqlCodeObject co_decode_m16_rotg4;
-    mcu::GpuMcuAqlCodeObject co_decode_m16_bf16;
-    mcu::GpuMcuAqlCodeObject co_decode_m16_fp8;
-    mcu::GpuMcuAqlCodeObject co_decode_single_rotg4;
-    mcu::GpuMcuAqlCodeObject co_finalize;
-    mcu::GpuMcuAqlCodeObject co_hs_rot_prep;
-    mcu::GpuMcuAqlCodeObject co_hs_fwd_r4;
-    mcu::GpuMcuAqlCodeObject co_hs_rot_prep_wmma;
-    mcu::GpuMcuAqlCodeObject co_hs_fwd_wmma;
-    mcu::GpuMcuAqlCodeObject co_hs_pick;
-    mcu::GpuMcuAqlCodeObject co_hs_dedup;
-    mcu::GpuMcuAqlCodeObject co_hs_refine_argmax;
-    mcu::GpuMcuAqlCodeObject co_lm_head_int8;
-    mcu::GpuMcuAqlCodeObject co_lm_head_int8_wmma;
-    mcu::GpuMcuAqlCodeObject co_ple_gather;
-    mcu::GpuMcuAqlCodeObject co_loop_step;
+    mcu::GpuMcuAqlCodeObject mod_bd;
+    mcu::GpuMcuAqlCodeObject mod_bd_m16;
+    mcu::GpuMcuAqlCodeObject mod_hs;
+    mcu::GpuAqlKernelMetadata km_decode_rotg4{};
+    mcu::GpuAqlKernelMetadata km_decode_bf16{};
+    mcu::GpuAqlKernelMetadata km_decode_fp8{};
+    mcu::GpuAqlKernelMetadata km_decode_m16_rotg4{};
+    mcu::GpuAqlKernelMetadata km_decode_m16_bf16{};
+    mcu::GpuAqlKernelMetadata km_decode_m16_fp8{};
+    mcu::GpuAqlKernelMetadata km_decode_single_rotg4{};
+    mcu::GpuAqlKernelMetadata km_finalize{};
+    mcu::GpuAqlKernelMetadata km_hs_rot_prep{};
+    mcu::GpuAqlKernelMetadata km_hs_fwd_r4{};
+    mcu::GpuAqlKernelMetadata km_hs_rot_prep_wmma{};
+    mcu::GpuAqlKernelMetadata km_hs_fwd_wmma{};
+    mcu::GpuAqlKernelMetadata km_hs_pick{};
+    mcu::GpuAqlKernelMetadata km_hs_dedup{};
+    mcu::GpuAqlKernelMetadata km_hs_refine_argmax{};
+    mcu::GpuAqlKernelMetadata km_lm_head_int8{};
+    mcu::GpuAqlKernelMetadata km_lm_head_int8_wmma{};
+    mcu::GpuAqlKernelMetadata km_ple_gather{};
+    mcu::GpuAqlKernelMetadata km_loop_step{};
 
     McuBatchDecodePayload* dev_payload = nullptr;
     krn::Qwen4_35bCtrl* dev_decode_ctrl = nullptr;
@@ -298,71 +301,51 @@ struct McuBatchDecodeRuntime {
         refine_occ = refine;
         refine_chain_limit = (workers - 4u - 2u) * refine;
 
-        auto r0 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd.data, img_bd.bytes, mcu::kGpuMcuQwen4BatchDecodeRotG4Symbol);
-        auto r1 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd.data, img_bd.bytes, mcu::kGpuMcuQwen4BatchDecodeBf16Symbol);
-        auto r2 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd.data, img_bd.bytes, mcu::kGpuMcuQwen4BatchDecodeFp8Symbol);
-        auto r3 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd.data, img_bd.bytes, mcu::kGpuMcuQwen4BatchDecodeFinalizeSymbol);
-        auto r4 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_hs.data, img_hs.bytes, mcu::kGpuMcuHeadScreenRotatePrepSymbol);
-        auto r5 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_hs.data, img_hs.bytes, mcu::kGpuMcuHeadScreenFwdR4Symbol);
-        auto r6 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_hs.data, img_hs.bytes, mcu::kGpuMcuHeadScreenPickSymbol);
-        auto r7 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_hs.data, img_hs.bytes, mcu::kGpuMcuHeadScreenDedupSymbol);
-        auto r8 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_hs.data, img_hs.bytes, mcu::kGpuMcuHeadScreenRefineArgmaxSymbol);
-        auto r9 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd.data, img_bd.bytes, mcu::kGpuMcuQwen4BatchLmHeadInt8W32Symbol);
-        auto r10 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd.data, img_bd.bytes, mcu::kGpuMcuQwen4BatchPleGatherSymbol);
-        auto r11 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd.data, img_bd.bytes, mcu::kGpuMcuQwen4BatchLoopStepSymbol);
-        auto r12 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd_m16.data, img_bd_m16.bytes, mcu::kGpuMcuQwen4BatchDecodeM16RotG4Symbol);
-        auto r13 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd_m16.data, img_bd_m16.bytes, mcu::kGpuMcuQwen4BatchDecodeM16Bf16Symbol);
-        auto r14 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd_m16.data, img_bd_m16.bytes, mcu::kGpuMcuQwen4BatchDecodeM16Fp8Symbol);
-        auto r15 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd.data, img_bd.bytes, mcu::kGpuMcuQwen4BatchLmHeadInt8W32WmmaSymbol);
-        auto r16 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd.data, img_bd.bytes, mcu::kGpuMcuQwen4BatchHeadScreenRotatePrepWmmaSymbol);
-        auto r17 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd.data, img_bd.bytes, mcu::kGpuMcuQwen4BatchHeadScreenFwdWmmaSymbol);
-        auto r18 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd.data, img_bd.bytes, mcu::kGpuMcuQwen4BatchDecodeSingleRotG4Symbol);
-        if (!r0.ok() || !r1.ok() || !r2.ok() || !r3.ok() || !r4.ok() ||
-            !r5.ok() || !r6.ok() || !r7.ok() || !r8.ok() || !r9.ok() ||
-            !r10.ok() || !r11.ok() || !r12.ok() || !r13.ok() || !r14.ok() ||
-            !r15.ok() || !r16.ok() || !r17.ok() || !r18.ok()) {
+        Status load_error = Status::make_ok();
+        auto load_mod = [&](mcu::GpuMcuAqlCodeObject& mod, const mcu::GpuMcuWorkerImage& img,
+                            const char* first_sym, mcu::GpuAqlKernelMetadata& first_meta) -> bool {
+            auto r = mcu::GpuMcuAqlCodeObject::load_memory(queue, img.data, img.bytes, first_sym);
+            if (!r.ok()) {
+                load_error = r.status().with_context(first_sym);
+                return false;
+            }
+            mod = r.release();
+            first_meta = mod.metadata();
+            return true;
+        };
+        auto resolve_km = [&](const mcu::GpuMcuAqlCodeObject& mod, const char* sym,
+                              mcu::GpuAqlKernelMetadata& dst) -> bool {
+            auto r = mod.resolve_symbol(queue, sym);
+            if (!r.ok()) {
+                load_error = r.status().with_context(sym);
+                return false;
+            }
+            dst = r.value();
+            return true;
+        };
+        if (!load_mod(mod_bd, img_bd, mcu::kGpuMcuQwen4BatchDecodeRotG4Symbol, km_decode_rotg4) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchDecodeBf16Symbol, km_decode_bf16) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchDecodeFp8Symbol, km_decode_fp8) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchDecodeFinalizeSymbol, km_finalize) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchLmHeadInt8W32Symbol, km_lm_head_int8) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchPleGatherSymbol, km_ple_gather) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchLoopStepSymbol, km_loop_step) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchLmHeadInt8W32WmmaSymbol, km_lm_head_int8_wmma) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchHeadScreenRotatePrepWmmaSymbol, km_hs_rot_prep_wmma) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchHeadScreenFwdWmmaSymbol, km_hs_fwd_wmma) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchDecodeSingleRotG4Symbol, km_decode_single_rotg4) ||
+            !load_mod(mod_hs, img_hs, mcu::kGpuMcuHeadScreenRotatePrepSymbol, km_hs_rot_prep) ||
+            !resolve_km(mod_hs, mcu::kGpuMcuHeadScreenFwdR4Symbol, km_hs_fwd_r4) ||
+            !resolve_km(mod_hs, mcu::kGpuMcuHeadScreenPickSymbol, km_hs_pick) ||
+            !resolve_km(mod_hs, mcu::kGpuMcuHeadScreenDedupSymbol, km_hs_dedup) ||
+            !resolve_km(mod_hs, mcu::kGpuMcuHeadScreenRefineArgmaxSymbol, km_hs_refine_argmax) ||
+            !load_mod(mod_bd_m16, img_bd_m16, mcu::kGpuMcuQwen4BatchDecodeM16RotG4Symbol,
+                      km_decode_m16_rotg4) ||
+            !resolve_km(mod_bd_m16, mcu::kGpuMcuQwen4BatchDecodeM16Bf16Symbol, km_decode_m16_bf16) ||
+            !resolve_km(mod_bd_m16, mcu::kGpuMcuQwen4BatchDecodeM16Fp8Symbol, km_decode_m16_fp8)) {
             (void)shutdown();
-            return Status::invalid_state("failed to load GPU-MCU batch decode HSACO kernels",
-                                         __FILE__, __LINE__);
+            return load_error;
         }
-        co_decode_rotg4 = r0.release();
-        co_decode_bf16 = r1.release();
-        co_decode_fp8 = r2.release();
-        co_finalize = r3.release();
-        co_hs_rot_prep = r4.release();
-        co_hs_fwd_r4 = r5.release();
-        co_hs_pick = r6.release();
-        co_hs_dedup = r7.release();
-        co_hs_refine_argmax = r8.release();
-        co_lm_head_int8 = r9.release();
-        co_ple_gather = r10.release();
-        co_loop_step = r11.release();
-        co_decode_m16_rotg4 = r12.release();
-        co_decode_m16_bf16 = r13.release();
-        co_decode_m16_fp8 = r14.release();
-        co_lm_head_int8_wmma = r15.release();
-        co_hs_rot_prep_wmma = r16.release();
-        co_hs_fwd_wmma = r17.release();
-        co_decode_single_rotg4 = r18.release();
 
         mcu::GpuMcuSessionTableSpec tspec{};
         tspec.plan_nodes = kBatchPlanNodes;
@@ -385,32 +368,33 @@ struct McuBatchDecodeRuntime {
             static_cast<std::size_t>(mcu::kMultiReqMaxSlots) *
             mcu::kMultiReqDefaultOutputRingCap * sizeof(int32_t);
 
-        if (hipMalloc(reinterpret_cast<void**>(&dev_payload), sizeof(McuBatchDecodePayload)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&dev_decode_ctrl), sizeof(krn::Qwen4_35bCtrl)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&hs_x_codes),
-                      mcu::kMultiReqPrimaryMaxConcurrency * 4096u) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&hs_x_scales),
-                      mcu::kMultiReqPrimaryMaxConcurrency * 32u * sizeof(float)) != hipSuccess ||
-            hipMalloc(&hs_scratch, hs_scratch_bytes) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&refine_max_val),
-                      mcu::kMultiReqPrimaryMaxConcurrency * kBatchMaxUnique * sizeof(float)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&refine_max_id),
-                      mcu::kMultiReqPrimaryMaxConcurrency * kBatchMaxUnique * sizeof(int32_t)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&dev_output_ring), output_ring_bytes) != hipSuccess ||
-            hipHostMalloc(reinterpret_cast<void**>(&host_step_out), sizeof(mcu::McuMultiReqStepOutput),
-                          hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess ||
-            hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_step_out),
-                                    host_step_out, 0u) != hipSuccess ||
-            hipHostMalloc(reinterpret_cast<void**>(&host_loop_state), sizeof(mcu::McuMultiReqLoopState),
-                          hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess ||
-            hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_loop_state),
-                                    host_loop_state, 0u) != hipSuccess ||
-            hipHostMalloc(reinterpret_cast<void**>(&host_kv_freelist), sizeof(mcu::McuMultiReqKvFreeList),
-                          hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess ||
-            hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_kv_freelist),
-                                    host_kv_freelist, 0u) != hipSuccess) {
+        hipError_t alloc_err = hipSuccess;
+        if ((alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_payload), sizeof(McuBatchDecodePayload))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_decode_ctrl), sizeof(krn::Qwen4_35bCtrl))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&hs_x_codes),
+                      mcu::kMultiReqPrimaryMaxConcurrency * 4096u)) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&hs_x_scales),
+                      mcu::kMultiReqPrimaryMaxConcurrency * 32u * sizeof(float))) != hipSuccess ||
+            (alloc_err = hipMalloc(&hs_scratch, hs_scratch_bytes)) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&refine_max_val),
+                      mcu::kMultiReqPrimaryMaxConcurrency * kBatchMaxUnique * sizeof(float))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&refine_max_id),
+                      mcu::kMultiReqPrimaryMaxConcurrency * kBatchMaxUnique * sizeof(int32_t))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_output_ring), output_ring_bytes)) != hipSuccess ||
+            (alloc_err = hipHostMalloc(reinterpret_cast<void**>(&host_step_out), sizeof(mcu::McuMultiReqStepOutput),
+                          hipHostMallocMapped | hipHostMallocCoherent)) != hipSuccess ||
+            (alloc_err = hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_step_out),
+                                    host_step_out, 0u)) != hipSuccess ||
+            (alloc_err = hipHostMalloc(reinterpret_cast<void**>(&host_loop_state), sizeof(mcu::McuMultiReqLoopState),
+                          hipHostMallocMapped | hipHostMallocCoherent)) != hipSuccess ||
+            (alloc_err = hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_loop_state),
+                                    host_loop_state, 0u)) != hipSuccess ||
+            (alloc_err = hipHostMalloc(reinterpret_cast<void**>(&host_kv_freelist), sizeof(mcu::McuMultiReqKvFreeList),
+                          hipHostMallocMapped | hipHostMallocCoherent)) != hipSuccess ||
+            (alloc_err = hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_kv_freelist),
+                                    host_kv_freelist, 0u)) != hipSuccess) {
             (void)shutdown();
-            return Status::hip_error("hipMalloc(mcu batch decode runtime)", "allocation failed",
+            return Status::hip_error("hipMalloc(mcu batch decode runtime)", hipGetErrorString(alloc_err),
                                      __FILE__, __LINE__);
         }
 
@@ -495,29 +479,29 @@ struct McuBatchDecodeRuntime {
 
         const mcu::AqlMemoryPolicy wp = mcu::kMcuAgentAqlPolicy;
         std::array<mcu::McuKernelVariantDesc, kBatchVariants> h_vars{
-            mcu::make_kernel_variant(0u, co_decode_rotg4.metadata(), 0u, 256u, active_grid, wp),
-            mcu::make_kernel_variant(1u, co_decode_bf16.metadata(), 0u, 256u, active_grid, wp),
-            mcu::make_kernel_variant(2u, co_decode_fp8.metadata(), 0u, 256u, active_grid, wp),
-            mcu::make_kernel_variant(3u, co_finalize.metadata(), 0u, 256u, 1u, wp),
-            mcu::make_kernel_variant(4u, co_hs_rot_prep.metadata(), 0u, 128u, 4u, wp,
+            mcu::make_kernel_variant(0u, km_decode_rotg4, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(1u, km_decode_bf16, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(2u, km_decode_fp8, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(3u, km_finalize, 0u, 256u, 1u, wp),
+            mcu::make_kernel_variant(4u, km_hs_rot_prep, 0u, 128u, 4u, wp,
                                      mcu::AqlHiddenArgsPolicy::IfFits, 16u, 1u),
-            mcu::make_kernel_variant(5u, co_hs_fwd_r4.metadata(), 0u, 128u, 1940u, wp),
-            mcu::make_kernel_variant(6u, co_hs_pick.metadata(), 0u, 512u, mcu::kMultiReqPrimaryMaxConcurrency, wp),
-            mcu::make_kernel_variant(7u, co_hs_dedup.metadata(), 0u, 256u, 1u, wp),
-            mcu::make_kernel_variant(8u, co_hs_refine_argmax.metadata(), 0u, 256u, kBatchMaxUnique, wp),
-            mcu::make_kernel_variant(9u, co_lm_head_int8.metadata(), 0u, 256u, mcu::kMultiReqInt8LmHeadBlocks, wp),
-            mcu::make_kernel_variant(10u, co_ple_gather.metadata(), 0u, 256u,
+            mcu::make_kernel_variant(5u, km_hs_fwd_r4, 0u, 128u, 1940u, wp),
+            mcu::make_kernel_variant(6u, km_hs_pick, 0u, 512u, mcu::kMultiReqPrimaryMaxConcurrency, wp),
+            mcu::make_kernel_variant(7u, km_hs_dedup, 0u, 256u, 1u, wp),
+            mcu::make_kernel_variant(8u, km_hs_refine_argmax, 0u, 256u, kBatchMaxUnique, wp),
+            mcu::make_kernel_variant(9u, km_lm_head_int8, 0u, 256u, mcu::kMultiReqInt8LmHeadBlocks, wp),
+            mcu::make_kernel_variant(10u, km_ple_gather, 0u, 256u,
                                      (mcu::kMultiReqPrimaryMaxConcurrency * mcu::kMultiReqMaxPleHeads + 63u) / 64u, wp),
-            mcu::make_kernel_variant(11u, co_loop_step.metadata(), 0u, 256u, 1u, wp),
-            mcu::make_kernel_variant(12u, co_decode_m16_rotg4.metadata(), 0u, 256u, active_grid, wp),
-            mcu::make_kernel_variant(13u, co_decode_m16_bf16.metadata(), 0u, 256u, active_grid, wp),
-            mcu::make_kernel_variant(14u, co_decode_m16_fp8.metadata(), 0u, 256u, active_grid, wp),
-            mcu::make_kernel_variant(15u, co_lm_head_int8_wmma.metadata(), 0u, 256u, mcu::kMultiReqInt8LmHeadBlocks, wp),
-            mcu::make_kernel_variant(16u, co_hs_rot_prep_wmma.metadata(), 0u, 32u,
+            mcu::make_kernel_variant(11u, km_loop_step, 0u, 256u, 1u, wp),
+            mcu::make_kernel_variant(12u, km_decode_m16_rotg4, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(13u, km_decode_m16_bf16, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(14u, km_decode_m16_fp8, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(15u, km_lm_head_int8_wmma, 0u, 256u, mcu::kMultiReqInt8LmHeadBlocks, wp),
+            mcu::make_kernel_variant(16u, km_hs_rot_prep_wmma, 0u, 32u,
                                      mcu::kMultiReqPrimaryMaxConcurrency, wp,
                                      mcu::AqlHiddenArgsPolicy::IfFits, 16u, 1u),
-            mcu::make_kernel_variant(17u, co_hs_fwd_wmma.metadata(), 0u, 256u, 1940u, wp),
-            mcu::make_kernel_variant(kSingleRotG4Var, co_decode_single_rotg4.metadata(), 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(17u, km_hs_fwd_wmma, 0u, 256u, 1940u, wp),
+            mcu::make_kernel_variant(kSingleRotG4Var, km_decode_single_rotg4, 0u, 256u, active_grid, wp),
         };
         std::array<mcu::GpuMcuRetainedPacket, kBatchVariants> h_ret{};
         for (uint32_t i = 0u; i < kBatchVariants; ++i) h_ret[i] = h_vars[i].packet;
@@ -600,25 +584,9 @@ struct McuBatchDecodeRuntime {
             host_kv_freelist = nullptr;
             dev_kv_freelist = nullptr;
         }
-        note(co_decode_single_rotg4.shutdown());
-        note(co_hs_fwd_wmma.shutdown());
-        note(co_hs_rot_prep_wmma.shutdown());
-        note(co_lm_head_int8_wmma.shutdown());
-        note(co_decode_m16_fp8.shutdown());
-        note(co_decode_m16_bf16.shutdown());
-        note(co_decode_m16_rotg4.shutdown());
-        note(co_loop_step.shutdown());
-        note(co_ple_gather.shutdown());
-        note(co_lm_head_int8.shutdown());
-        note(co_hs_refine_argmax.shutdown());
-        note(co_hs_dedup.shutdown());
-        note(co_hs_pick.shutdown());
-        note(co_hs_fwd_r4.shutdown());
-        note(co_hs_rot_prep.shutdown());
-        note(co_finalize.shutdown());
-        note(co_decode_fp8.shutdown());
-        note(co_decode_bf16.shutdown());
-        note(co_decode_rotg4.shutdown());
+        note(mod_bd_m16.shutdown());
+        note(mod_hs.shutdown());
+        note(mod_bd.shutdown());
         note(session.release_resources());
         device = -1;
         bindings_uploaded = false;

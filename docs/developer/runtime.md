@@ -99,7 +99,7 @@ batcher、TP worker / PP stage、`LocalRuntime::shutdown`、`GpuMemoryManager::s
 生成も破棄もしない。
 
 - `GpuMemoryManager::create(devices, capacity_bytes)` が全 device の arena と stream を
-  まとめて生成する。`capacity_bytes == 0` は device ごとの空き VRAM から 0.8 GiB を
+  まとめて生成する。`capacity_bytes == 0` は device ごとの空き VRAM から 1.125 GiB（1152 MiB）を
   引いた auto。
 - `arena_for(device)` / `stream_for(device)` は所有権を移さないハンドルを返す。
 - `shutdown()` は stream → arena の順で全リソースを解放し、最初の失敗を返す。
@@ -121,8 +121,14 @@ batcher、TP worker / PP stage、`LocalRuntime::shutdown`、`GpuMemoryManager::s
 
 `Qwen35RuntimeConfig::arena_bytes == 0` は auto である。compute は起動時に
 `GpuMemoryManager` を作り、manager が device ごとに `hipMemGetInfo` を 1 回呼んで
-空き VRAM から 0.8 GiB を引いた値を arena の容量にする。同じ容量が PP / TP の
+空き VRAM から 1.125 GiB（1152 MiB）を引いた値を arena の容量にする。同じ容量が PP / TP の
 全 stage / rank に貸し出される（device ごとの空きが違えば容量も違う）。
+
+追加の P2P 予約がある場合はその分も差し引く。余白を確保できない場合、追加予約がなければ空き容量の半分を使い、追加予約があればエラーを返す。
+
+GPU-MCU のバッチ MTP では、同じ HSACO に含まれるカーネルを一つの実行イメージから解決する。キューの処理が完了するまで実行イメージを保持する。
+検証用の作業領域は実行ごとに対象 executor の `execution_workspace` の位置と容量を確認して借りる。GDN の二つのバンクは実際の検証行数に合わせて確保し、容量を超えるときは常駐処理を停止してから拡張する。バッチが小さくなっても縮小しない。
+初期化や GDN の拡張で HIP のメモリ不足が発生した場合は、解放の成功を確認してから通常経路に戻る。その他の HIP エラーやシンボル解決の失敗は呼び出し側に返す。
 
 起動時 plan は stderr にだけ出す（`--serve-stdio` の stdout を汚さない）。
 

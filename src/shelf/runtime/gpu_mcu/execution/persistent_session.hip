@@ -118,30 +118,34 @@ Status GpuMcuPersistentSession::allocate_tables(const GpuMcuSessionTableSpec& sp
     }
     table_spec_ = spec;
     const std::size_t kernarg_bytes = spec.kernarg_slot_stride * spec.kernarg_slots;
-    if (hipMalloc(&vram_kernarg_, kernarg_bytes) != hipSuccess ||
-        hipMalloc(reinterpret_cast<void**>(&output_dummy_), 16u * sizeof(uint32_t)) != hipSuccess ||
-        hipMalloc(reinterpret_cast<void**>(&timestamps_dummy_), 64u * sizeof(uint64_t)) != hipSuccess ||
-        hipMalloc(reinterpret_cast<void**>(&chain_counter_), 2u * sizeof(uint64_t)) != hipSuccess ||
-        hipMalloc(reinterpret_cast<void**>(&completions_),
-                  spec.completion_count * sizeof(GpuMcuDeviceCompletion)) != hipSuccess ||
-        hipMalloc(reinterpret_cast<void**>(&plan_), spec.plan_nodes * sizeof(McuPlanNode)) != hipSuccess ||
-        hipMalloc(reinterpret_cast<void**>(&variants_),
-                  spec.variant_count * sizeof(McuKernelVariantDesc)) != hipSuccess ||
-        hipMalloc(reinterpret_cast<void**>(&retained_),
-                  spec.variant_count * sizeof(GpuMcuRetainedPacket)) != hipSuccess ||
-        hipMalloc(reinterpret_cast<void**>(&sources_),
-                  spec.plan_nodes * sizeof(McuKernargSourceDesc)) != hipSuccess ||
-        hipMalloc(reinterpret_cast<void**>(&bindings_),
-                  spec.plan_nodes * sizeof(McuRuntimeNodeBinding)) != hipSuccess ||
-        hipMalloc(reinterpret_cast<void**>(&ptr_args_),
-                  spec.ptr_slots * sizeof(McuPtrArg)) != hipSuccess ||
-        hipMalloc(reinterpret_cast<void**>(&device_run_ctx_),
-                  sizeof(GpuMcuFsmRunContext)) != hipSuccess ||
-        hipHostMalloc(reinterpret_cast<void**>(&signals_host_), 8u * sizeof(uint32_t),
-                      hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess ||
-        hipHostGetDevicePointer(reinterpret_cast<void**>(&signals_dev_),
-                                signals_host_, 0u) != hipSuccess) {
-        return Status::hip_error("hipMalloc(mcu session tables)", "allocation failed",
+    hipError_t alloc_err = hipSuccess;
+    if ((alloc_err = hipMalloc(&vram_kernarg_, kernarg_bytes)) != hipSuccess ||
+        (alloc_err = hipMalloc(reinterpret_cast<void**>(&output_dummy_), 16u * sizeof(uint32_t))) != hipSuccess ||
+        (alloc_err = hipMalloc(reinterpret_cast<void**>(&timestamps_dummy_), 64u * sizeof(uint64_t))) != hipSuccess ||
+        (alloc_err = hipMalloc(reinterpret_cast<void**>(&chain_counter_), 2u * sizeof(uint64_t))) != hipSuccess ||
+        (alloc_err = hipMalloc(reinterpret_cast<void**>(&completions_),
+                  spec.completion_count * sizeof(GpuMcuDeviceCompletion))) != hipSuccess ||
+        (alloc_err = hipMalloc(reinterpret_cast<void**>(&plan_), spec.plan_nodes * sizeof(McuPlanNode))) != hipSuccess ||
+        (alloc_err = hipMalloc(reinterpret_cast<void**>(&variants_),
+                  spec.variant_count * sizeof(McuKernelVariantDesc))) != hipSuccess ||
+        (alloc_err = hipMalloc(reinterpret_cast<void**>(&retained_),
+                  spec.variant_count * sizeof(GpuMcuRetainedPacket))) != hipSuccess ||
+        (alloc_err = hipMalloc(reinterpret_cast<void**>(&sources_),
+                  spec.plan_nodes * sizeof(McuKernargSourceDesc))) != hipSuccess ||
+        (alloc_err = hipMalloc(reinterpret_cast<void**>(&bindings_),
+                  spec.plan_nodes * sizeof(McuRuntimeNodeBinding))) != hipSuccess ||
+        (alloc_err = hipMalloc(reinterpret_cast<void**>(&ptr_args_),
+                  spec.ptr_slots * sizeof(McuPtrArg))) != hipSuccess ||
+        (alloc_err = hipMalloc(reinterpret_cast<void**>(&device_run_ctx_),
+                  sizeof(GpuMcuFsmRunContext))) != hipSuccess ||
+        (alloc_err = hipHostMalloc(reinterpret_cast<void**>(&signals_host_), 8u * sizeof(uint32_t),
+                      hipHostMallocMapped | hipHostMallocCoherent)) != hipSuccess ||
+        (alloc_err = hipHostGetDevicePointer(reinterpret_cast<void**>(&signals_dev_),
+                                signals_host_, 0u)) != hipSuccess) {
+        if (alloc_err == hipErrorOutOfMemory) {
+            return Status::insufficient_memory("hipMalloc(mcu session tables)", __FILE__, __LINE__);
+        }
+        return Status::hip_error("hipMalloc(mcu session tables)", hipGetErrorString(alloc_err),
                                  __FILE__, __LINE__);
     }
     if (hipMemsetAsync(vram_kernarg_, 0, kernarg_bytes, copy_stream_) != hipSuccess ||

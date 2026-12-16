@@ -86,7 +86,7 @@ Qwen の RoPE 設定はモデルから自動で読み取り、この合計が Ro
 | `--kv-vram-sink-tokens N` | leading sink tokens kept resident in VRAM (default 512) |
 | `--kv-l2-cache-mb MODE` | far VRAM 8-way LRU cache: auto \| 0 \| N (default auto) |
 | `--rope-factor auto \| 1 \| 2 \| 4` | (default auto) |
-| `--arena-gib N` | (default auto = free VRAM minus 0.8 GiB) |
+| `--arena-gib N` | (default auto = free VRAM minus 1.125 GiB) |
 | `--moe-cpu` | use AVX2 cold experts (single GPU, EXL3) |
 | `--moe-host-experts N` | routed experts per layer kept in host memory (default 0) |
 | `--moe-cache-swap-budget N` | expert cache swap budget (default 96) |
@@ -163,7 +163,7 @@ backbone kernel の allowlist に登録済みで、prefill の throughput は TP
 | `--kv-vram-sink-tokens N` | leading sink tokens kept resident in VRAM (default 512) |
 | `--kv-l2-cache-mb MODE` | far VRAM 8-way LRU cache: auto \| 0 \| N (default auto) |
 | `--rope-factor auto \| 1 \| 2 \| 4` | (default auto) |
-| `--arena-gib N` | (default auto = free VRAM minus 0.8 GiB) |
+| `--arena-gib N` | (default auto = free VRAM minus 1.125 GiB) |
 | `--moe-cpu` | use AVX2 cold experts (single GPU, EXL3) |
 | `--moe-host-experts N` | routed experts per layer kept in host memory (default 0) |
 | `--moe-cache-swap-budget N` | expert cache swap budget (default 96) |
@@ -280,7 +280,7 @@ byte order は同一ホスト内での比較を前提とする。
 | `--tensor-parallel N` | tensor parallel degree 1 \| 2 \| 4 (default 1) |
 | `--expert-parallel N` | expert parallel degree 1 \| 2 \| 4 (default 1, alias --ep) |
 | `--backbone-tp N` | backbone TP degree within EP stage 0 \| 1 \| 2 (default 0 = auto) |
-| `--arena-gib N` | VRAM arena limit in GiB or auto (default auto = free VRAM minus 0.8 GiB) |
+| `--arena-gib N` | VRAM arena limit in GiB or auto (default auto = free VRAM minus 1.125 GiB) |
 | `--page-tokens N` | default KV page size in tokens (default 16) |
 | `--kv-cache-dtype SPEC` | default KV cache dtype: bf16\|fp8\|rotg4[:FORMAT] (default bf16) |
 | `--kv-vram-tokens N` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0 = full VRAM) |

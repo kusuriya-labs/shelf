@@ -961,6 +961,7 @@ Result<GpuMcuAqlQueue> GpuMcuAqlQueue::create_impl(
 
 struct GpuMcuAqlCodeObject::Internal {
     int fd = -1;
+    uint64_t loaded_agent = 0;
     hsa_code_object_reader_t reader{};
     hsa_executable_t executable{};
     GpuAqlKernelMetadata meta{};
@@ -990,7 +991,13 @@ struct GpuMcuAqlCodeObject::Internal {
     }
 
     Result<GpuAqlKernelMetadata> resolve_symbol(
-        uint64_t agent_handle, const char* symbol_name) {
+        uint64_t agent_handle, const char* symbol_name) const {
+        if (agent_handle != loaded_agent) {
+            return Status::invalid_argument("kernel and queue agents differ", __FILE__, __LINE__);
+        }
+        if (symbol_name == nullptr || symbol_name[0] == '\0') {
+            return Status::invalid_argument("empty kernel symbol name", __FILE__, __LINE__);
+        }
         hsa_agent_t agent{};
         agent.handle = agent_handle;
         hsa_executable_symbol_t symbol{};
@@ -1040,6 +1047,13 @@ struct GpuMcuAqlCodeObject::Internal {
             symbol = data.symbol;
         }
 
+        hsa_symbol_kind_t kind{};
+        if (const Status st = hsa_status_error(
+                hsa_executable_symbol_get_info(symbol, HSA_EXECUTABLE_SYMBOL_INFO_TYPE, &kind),
+                "symbol type"); !st.ok()) return st;
+        if (kind != HSA_SYMBOL_KIND_KERNEL) {
+            return Status::invalid_argument("symbol is not a kernel", __FILE__, __LINE__);
+        }
         GpuAqlKernelMetadata meta{};
         if (const Status st = hsa_status_error(
                 hsa_executable_symbol_get_info(
@@ -1125,6 +1139,7 @@ Result<GpuMcuAqlCodeObject> GpuMcuAqlCodeObject::load(
     hsa_agent_t agent{};
     agent.handle = agent_handle;
     auto* impl = new Internal();
+    impl->loaded_agent = agent_handle;
     impl->fd = ::open(hsaco_path, O_RDONLY);
     if (impl->fd < 0) {
         delete impl;
@@ -1185,6 +1200,7 @@ Result<GpuMcuAqlCodeObject> GpuMcuAqlCodeObject::load_memory(
     hsa_agent_t agent{};
     agent.handle = agent_handle;
     auto* impl = new Internal();
+    impl->loaded_agent = agent_handle;
     auto fail = [&](const std::string& msg) -> Result<GpuMcuAqlCodeObject> {
         (void)impl->shutdown_noexcept();
         delete impl;
@@ -1224,6 +1240,25 @@ Result<GpuMcuAqlCodeObject> GpuMcuAqlCodeObject::load_memory(
     }
     impl->valid = true;
     return GpuMcuAqlCodeObject(impl);
+}
+
+Result<GpuAqlKernelMetadata> GpuMcuAqlCodeObject::resolve_symbol(
+    const GpuMcuAqlQueue& queue,
+    const char* symbol_name) const {
+    if (!queue.valid()) {
+        return Status::invalid_state("aql queue not created", __FILE__, __LINE__);
+    }
+    if (impl_ == nullptr || !impl_->valid) {
+        return Status::invalid_state("aql code object not loaded", __FILE__, __LINE__);
+    }
+    auto meta = impl_->resolve_symbol(queue.hsa_agent_handle(), symbol_name);
+    if (!meta.ok()) {
+        return meta.status();
+    }
+    if (meta.value().kernel_object == 0) {
+        return Status::invalid_state("aql kernel_object resolved to zero", __FILE__, __LINE__);
+    }
+    return meta;
 }
 
 }

@@ -535,6 +535,24 @@ void test_c4_hc_threshold_and_pos65_qsa_boundary_parity() {
     }
 }
 
+void test_gdn_bank_row_sizing() {
+    check(mcu::batch_mtp_gdn_bank_rows(0u, 0u) == 0u, "empty batch needs no GDN storage");
+    check(mcu::batch_mtp_gdn_bank_rows(12u, 0u) == 12u,
+          "gdn bank rows sizes tightly to c=4 drafts=2");
+    check(mcu::batch_mtp_gdn_bank_rows(6u, 12u) == 12u,
+          "smaller batches retain the allocated GDN rows");
+    check(mcu::batch_mtp_gdn_bank_rows(16u, 12u) == 16u,
+          "GDN banks grow when active rows exceed capacity");
+    check(mcu::batch_mtp_gdn_bank_rows(48u, 12u) == 48u,
+          "gdn bank rows sizes tightly to c=16 drafts=2");
+    check(mcu::batch_mtp_gdn_bank_rows(65u, 48u) > mcu::kBatchMtpGdnBankRows,
+          "oversized requests remain visible to the bounds check");
+    constexpr std::size_t kPerRowBytes = 32ull * 2ull * (4096ull + 4096ull + 32ull) * sizeof(float);
+    check(mcu::batch_mtp_gdn_bank_rows(12u, 12u) * kPerRowBytes <
+              mcu::kBatchMtpGdnBankRows * kPerRowBytes / 4u,
+          "c=4 gdn bank allocation uses less than a quarter of max 64-row footprint");
+}
+
 }
 
 int main() {
@@ -545,6 +563,7 @@ int main() {
     test_shadow_ngram_shared_helpers();
     test_aql_64bit_doorbell_and_burst8_ring_wrap_48rows();
     test_c4_hc_threshold_and_pos65_qsa_boundary_parity();
+    test_gdn_bank_row_sizing();
     if (g_failed != 0) {
         std::fprintf(stderr, "test_gpu_mcu_batch_mtp_cpu FAILED (%d)\n", g_failed);
         return 1;

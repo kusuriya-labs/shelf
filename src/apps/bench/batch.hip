@@ -2,6 +2,7 @@
 #include "bench_runners.h"
 #include "executor_build.h"
 #include <shelf/core/memory/arena.h>
+#include <shelf/core/memory/auto_arena_budget.h>
 #include <shelf/core/memory/gpu_memory_manager.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/model_weights_factory.h>
@@ -47,7 +48,7 @@ void usage(FILE* f) {
         "  --page-tokens N        (default 16)\n"
         "  --kv-cache-dtype SPEC  bf16|fp8|rotg4[:FORMAT] (default bf16)\n"
         "  --rope-factor FACTOR   auto | 1 | 2 | 4 (default auto)\n"
-        "  --arena-gib N          (default auto = free VRAM minus 0.8 GiB)\n"
+        "  --arena-gib N          (default auto = free VRAM minus 1.125 GiB)\n"
         "  --prefix-tokens N      shared prefix length (default 512)\n"
         "  --suffix-tokens N      per-request suffix length (default 8)\n"
         "  --max-new-tokens N     decode tokens per request (default 8)\n"
@@ -465,12 +466,12 @@ int run_batch(int argc, char** argv) {
             std::fprintf(stderr, "hipMemGetInfo failed: %s\n", hipGetErrorString(arena_err));
             return 1;
         }
-        const std::size_t margin = 820ull * 1024ull * 1024ull;
-        arena_bytes = free_bytes > margin ? free_bytes - margin : free_bytes / 2u;
-        if (arena_bytes == 0) {
-            std::fprintf(stderr, "no VRAM available for the arena\n");
+        auto cap = shelf::gpu::compute_auto_arena_capacity(free_bytes);
+        if (!cap.ok()) {
+            std::fprintf(stderr, "%s\n", cap.status().message().c_str());
             return 1;
         }
+        arena_bytes = cap.value();
         std::fprintf(stderr, "batch arena auto: free=%zu capacity=%zu\n", free_bytes, arena_bytes);
     } else {
         arena_bytes = static_cast<std::size_t>(opts.arena_gib * 1024.0 * 1024.0 * 1024.0);

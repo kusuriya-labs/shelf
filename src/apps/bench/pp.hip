@@ -5,6 +5,7 @@
 #include "inkling2.h"
 
 #include <shelf/core/memory/arena.h>
+#include <shelf/core/memory/auto_arena_budget.h>
 #include <shelf/core/memory/gpu_memory_manager.h>
 #include <shelf/runtime/execution/row_bucket.h>
 #include <shelf/models/loaded_model.h>
@@ -70,7 +71,7 @@ void print_usage(FILE* out) {
         "  --kv-vram-sink-tokens N    leading sink tokens kept resident in VRAM (default 512)\n"
         "  --kv-l2-cache-mb MODE      far VRAM 8-way LRU cache: auto | 0 | N (default auto)\n"
         "  --rope-factor auto | 1 | 2 | 4  (default auto)\n"
-        "  --arena-gib N                (default auto = free VRAM minus 0.8 GiB)\n"
+        "  --arena-gib N                (default auto = free VRAM minus 1.125 GiB)\n"
         "  --moe-cpu                    use AVX2 cold experts (single GPU, EXL3)\n"
         "  --moe-host-experts N       routed experts per layer kept in host memory (default 0)\n"
         "  --moe-cache-swap-budget N  expert cache swap budget (default 96)\n"
@@ -1233,12 +1234,12 @@ int run_pp(int argc, char** argv) {
             fprintf(stderr, "hipMemGetInfo failed: %s\n", hipGetErrorString(arena_err));
             return 1;
         }
-        const std::size_t margin = 820ull * 1024ull * 1024ull;
-        arena_bytes = free_bytes > margin ? free_bytes - margin : free_bytes / 2u;
-        if (arena_bytes == 0) {
-            fprintf(stderr, "no VRAM available for the arena\n");
+        auto cap = shelf::gpu::compute_auto_arena_capacity(free_bytes);
+        if (!cap.ok()) {
+            fprintf(stderr, "%s\n", cap.status().message().c_str());
             return 1;
         }
+        arena_bytes = cap.value();
         fprintf(stderr, "pp arena auto: free=%zu capacity=%zu\n", free_bytes, arena_bytes);
     } else {
         arena_bytes = static_cast<std::size_t>(opts.arena_gib * 1024.0 * 1024.0 * 1024.0);

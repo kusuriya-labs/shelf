@@ -60,6 +60,18 @@ inline std::size_t align_up_256(std::size_t v) noexcept {
     return (v + 255u) & ~std::size_t{255u};
 }
 
+inline uint8_t* target_verify_scratch(const Executor& target) noexcept {
+    static_assert(krn::kQwen4_35bVerifyTotalFixedScratchBytes + 255u <=
+                  ::shelf::execution::kDecodeAttnPartialBytes);
+    auto* const base = target.execution_workspace.data<uint8_t>();
+    const std::size_t total = target.execution_workspace.allocation_bytes();
+    if (base == nullptr || total == 0u) return nullptr;
+    const auto addr = reinterpret_cast<uintptr_t>(base);
+    const std::size_t padding = static_cast<std::size_t>((uintptr_t{0} - addr) & uintptr_t{255u});
+    if (total < padding + krn::kQwen4_35bVerifyTotalFixedScratchBytes) return nullptr;
+    return base + padding;
+}
+
 struct HsScratchOffsets {
     std::size_t unique_blocks = 0u;
     std::size_t row_masks = 0u;
@@ -639,23 +651,24 @@ struct McuBatchMtpRuntime {
     bool initialized = false;
     mcu::GpuMcuPersistentSession session;
 
-    mcu::GpuMcuAqlCodeObject co_draft_fp8;
-    mcu::GpuMcuAqlCodeObject co_verify_rotg4;
-    mcu::GpuMcuAqlCodeObject co_verify_bf16;
-    mcu::GpuMcuAqlCodeObject co_verify_fp8;
-    mcu::GpuMcuAqlCodeObject co_hs_rot_prep;
-    mcu::GpuMcuAqlCodeObject co_hs_fwd_r4;
-    mcu::GpuMcuAqlCodeObject co_hs_fwd_wmma16;
-    mcu::GpuMcuAqlCodeObject co_hs_fwd_wmma48;
-    mcu::GpuMcuAqlCodeObject co_hs_pick;
-    mcu::GpuMcuAqlCodeObject co_hs_dedup;
-    mcu::GpuMcuAqlCodeObject co_hs_refine_argmax;
-    mcu::GpuMcuAqlCodeObject co_draft_step;
-    mcu::GpuMcuAqlCodeObject co_ple_gather;
-    mcu::GpuMcuAqlCodeObject co_accept_step;
-    mcu::GpuMcuAqlCodeObject co_rollback;
-    mcu::GpuMcuAqlCodeObject co_gdn_flush;
-    mcu::GpuMcuAqlCodeObject co_copy_hidden;
+    mcu::GpuMcuAqlCodeObject mod_batch_mtp;
+    mcu::GpuAqlKernelMetadata km_draft_fp8{};
+    mcu::GpuAqlKernelMetadata km_verify_rotg4{};
+    mcu::GpuAqlKernelMetadata km_verify_bf16{};
+    mcu::GpuAqlKernelMetadata km_verify_fp8{};
+    mcu::GpuAqlKernelMetadata km_hs_rot_prep{};
+    mcu::GpuAqlKernelMetadata km_hs_fwd_r4{};
+    mcu::GpuAqlKernelMetadata km_hs_fwd_wmma16{};
+    mcu::GpuAqlKernelMetadata km_hs_fwd_wmma48{};
+    mcu::GpuAqlKernelMetadata km_hs_pick{};
+    mcu::GpuAqlKernelMetadata km_hs_dedup{};
+    mcu::GpuAqlKernelMetadata km_hs_refine_argmax{};
+    mcu::GpuAqlKernelMetadata km_draft_step{};
+    mcu::GpuAqlKernelMetadata km_ple_gather{};
+    mcu::GpuAqlKernelMetadata km_accept_step{};
+    mcu::GpuAqlKernelMetadata km_rollback{};
+    mcu::GpuAqlKernelMetadata km_gdn_flush{};
+    mcu::GpuAqlKernelMetadata km_copy_hidden{};
 
     McuBatchMtpPayload* dev_payload = nullptr;
     mcu::McuBatchMtpAcceptOutput* host_accept_out = nullptr;
@@ -666,7 +679,6 @@ struct McuBatchMtpRuntime {
     krn::Qwen4_35bCtrl* dev_verify_ctrl_sync = nullptr;
     krn::Qwen4_35bVerifyCtrl* dev_verify_ctrl = nullptr;
     uint8_t* dev_draft_scratch = nullptr;
-    uint8_t* dev_verify_scratch = nullptr;
     krn::Qwen4_35bLayerDesc* dev_layers = nullptr;
 
     ::shelf::bf16_t* dev_draft0_wide_out = nullptr;
@@ -691,6 +703,7 @@ struct McuBatchMtpRuntime {
     float* gdn_pp_delta = nullptr;
     float* gdn_pp_k = nullptr;
     float* gdn_pp_a = nullptr;
+    uint32_t gdn_bank_rows = 0u;
 
     struct alignas(64) ShadowNgramBankData {
         int32_t ring[mcu::kMcuShadowNgramRingCap];
@@ -733,37 +746,45 @@ struct McuBatchMtpRuntime {
             mcu::GpuMcuCoopImageRequirement{img, coop_syms},
         };
         if (const Status st = session.init_substrate(dev, coop_reqs); !st.ok()) {
-            (void)shutdown();
             return st;
         }
         const uint32_t active_grid = session.active_grid();
         auto& queue = session.queue();
 
-        auto load_sym = [&](mcu::GpuMcuAqlCodeObject& dst, const char* sym) -> Status {
-            auto r = mcu::GpuMcuAqlCodeObject::load_memory(queue, img.data, img.bytes, sym);
-            if (!r.ok()) return r.status();
-            dst = r.release();
-            return Status::make_ok();
+        auto mod_res = mcu::GpuMcuAqlCodeObject::load_memory(
+            queue, img.data, img.bytes, mcu::kGpuMcuBatchMtpDraftFp8Symbol);
+        if (!mod_res.ok()) {
+            return mod_res.status().with_context(mcu::kGpuMcuBatchMtpDraftFp8Symbol);
+        }
+        mod_batch_mtp = mod_res.release();
+        km_draft_fp8 = mod_batch_mtp.metadata();
+        Status load_error = Status::make_ok();
+        auto resolve_km = [&](mcu::GpuAqlKernelMetadata& dst, const char* sym) -> bool {
+            auto r = mod_batch_mtp.resolve_symbol(queue, sym);
+            if (!r.ok()) {
+                load_error = r.status().with_context(sym);
+                return false;
+            }
+            dst = r.value();
+            return true;
         };
-        if (!load_sym(co_draft_fp8, mcu::kGpuMcuBatchMtpDraftFp8Symbol).ok() ||
-            !load_sym(co_verify_rotg4, mcu::kGpuMcuBatchMtpVerifyRotG4Symbol).ok() ||
-            !load_sym(co_verify_bf16, mcu::kGpuMcuBatchMtpVerifyBf16Symbol).ok() ||
-            !load_sym(co_verify_fp8, mcu::kGpuMcuBatchMtpVerifyFp8Symbol).ok() ||
-            !load_sym(co_hs_rot_prep, mcu::kGpuMcuBatchHsRotatePrepSymbol).ok() ||
-            !load_sym(co_hs_fwd_r4, mcu::kGpuMcuBatchHsFwdR4Symbol).ok() ||
-            !load_sym(co_hs_fwd_wmma16, mcu::kGpuMcuBatchHsFwdWmma16Symbol).ok() ||
-            !load_sym(co_hs_fwd_wmma48, mcu::kGpuMcuBatchHsFwdWmma48Symbol).ok() ||
-            !load_sym(co_hs_pick, mcu::kGpuMcuBatchHsPickSymbol).ok() ||
-            !load_sym(co_hs_dedup, mcu::kGpuMcuBatchHsDedupSymbol).ok() ||
-            !load_sym(co_hs_refine_argmax, mcu::kGpuMcuBatchHsRefineArgmaxSymbol).ok() ||
-            !load_sym(co_draft_step, mcu::kGpuMcuBatchMtpDraftStepSymbol).ok() ||
-            !load_sym(co_ple_gather, mcu::kGpuMcuBatchMtpPleGatherSymbol).ok() ||
-            !load_sym(co_accept_step, mcu::kGpuMcuBatchMtpAcceptStepSymbol).ok() ||
-            !load_sym(co_rollback, mcu::kGpuMcuBatchMtpRollbackSymbol).ok() ||
-            !load_sym(co_gdn_flush, mcu::kGpuMcuBatchMtpGdnFlushSymbol).ok() ||
-            !load_sym(co_copy_hidden, mcu::kGpuMcuBatchMtpCopyHiddenSymbol).ok()) {
-            (void)shutdown();
-            return Status::invalid_state("failed to load MCU Batch MTP HSACO kernels", __FILE__, __LINE__);
+        if (!resolve_km(km_verify_rotg4, mcu::kGpuMcuBatchMtpVerifyRotG4Symbol) ||
+            !resolve_km(km_verify_bf16, mcu::kGpuMcuBatchMtpVerifyBf16Symbol) ||
+            !resolve_km(km_verify_fp8, mcu::kGpuMcuBatchMtpVerifyFp8Symbol) ||
+            !resolve_km(km_hs_rot_prep, mcu::kGpuMcuBatchHsRotatePrepSymbol) ||
+            !resolve_km(km_hs_fwd_r4, mcu::kGpuMcuBatchHsFwdR4Symbol) ||
+            !resolve_km(km_hs_fwd_wmma16, mcu::kGpuMcuBatchHsFwdWmma16Symbol) ||
+            !resolve_km(km_hs_fwd_wmma48, mcu::kGpuMcuBatchHsFwdWmma48Symbol) ||
+            !resolve_km(km_hs_pick, mcu::kGpuMcuBatchHsPickSymbol) ||
+            !resolve_km(km_hs_dedup, mcu::kGpuMcuBatchHsDedupSymbol) ||
+            !resolve_km(km_hs_refine_argmax, mcu::kGpuMcuBatchHsRefineArgmaxSymbol) ||
+            !resolve_km(km_draft_step, mcu::kGpuMcuBatchMtpDraftStepSymbol) ||
+            !resolve_km(km_ple_gather, mcu::kGpuMcuBatchMtpPleGatherSymbol) ||
+            !resolve_km(km_accept_step, mcu::kGpuMcuBatchMtpAcceptStepSymbol) ||
+            !resolve_km(km_rollback, mcu::kGpuMcuBatchMtpRollbackSymbol) ||
+            !resolve_km(km_gdn_flush, mcu::kGpuMcuBatchMtpGdnFlushSymbol) ||
+            !resolve_km(km_copy_hidden, mcu::kGpuMcuBatchMtpCopyHiddenSymbol)) {
+            return load_error;
         }
 
         mcu::GpuMcuSessionTableSpec tspec{};
@@ -774,64 +795,56 @@ struct McuBatchMtpRuntime {
         tspec.kernarg_slot_stride = 512u;
         tspec.completion_count = 4u;
         if (const Status st = session.allocate_tables(tspec); !st.ok()) {
-            (void)shutdown();
             return st;
         }
         hs_scratch_bytes = krn::head_screen_scratch_bytes(
             mcu::kBatchMtpMaxVerifyRows, 262144u, 4096u, 64u);
-        if (hs_scratch_bytes < 8u * 1024u * 1024u) hs_scratch_bytes = 8u * 1024u * 1024u;
+        if (hs_scratch_bytes < 1024u * 1024u) hs_scratch_bytes = 1024u * 1024u;
 
-        constexpr std::size_t kGdnBankElems =
-            static_cast<std::size_t>(kMaxGdnStates) * 2u * mcu::kBatchMtpGdnBankRows * 4096u;
-        constexpr std::size_t kGdnABankElems =
-            static_cast<std::size_t>(kMaxGdnStates) * 2u * mcu::kBatchMtpGdnBankRows * 32u;
-
-        if (hipMalloc(reinterpret_cast<void**>(&dev_payload), sizeof(McuBatchMtpPayload)) != hipSuccess ||
-            hipHostMalloc(reinterpret_cast<void**>(&host_accept_out), sizeof(mcu::McuBatchMtpAcceptOutput),
-                          hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess ||
-            hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_accept_out), host_accept_out, 0u) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&dev_draft_ctrl), sizeof(krn::Qwen4_35bCtrl)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&dev_draft_verify_ctrl), sizeof(krn::Qwen4_35bVerifyCtrl)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&dev_verify_ctrl_sync), sizeof(krn::Qwen4_35bCtrl)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&dev_verify_ctrl), sizeof(krn::Qwen4_35bVerifyCtrl)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&dev_draft_scratch), mcu::kBatchMtpDraftScratchBytes) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&dev_verify_scratch), krn::kQwen4_35bVerifyTotalFixedScratchBytes) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&dev_layers), krn::kQwen4_35bLayers * sizeof(krn::Qwen4_35bLayerDesc)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&dev_draft0_wide_out),
-                      static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) * krn::kQwen4_35bWidth * sizeof(::shelf::bf16_t)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&dev_draft1_wide_out),
-                      static_cast<std::size_t>(mcu::kBatchMtpMaxSlots) * krn::kQwen4_35bWidth * sizeof(::shelf::bf16_t)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&dev_draft0_final_out),
-                      static_cast<std::size_t>(mcu::kBatchMtpMaxSlots) * krn::kQwen4_35bHidden * sizeof(::shelf::bf16_t)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&dev_draft1_final_out),
-                      static_cast<std::size_t>(mcu::kBatchMtpMaxSlots) * krn::kQwen4_35bHidden * sizeof(::shelf::bf16_t)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&dev_verify_wide_out),
-                      static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) * krn::kQwen4_35bWidth * sizeof(::shelf::bf16_t)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&dev_verify_final_out),
-                      static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) * krn::kQwen4_35bHidden * sizeof(::shelf::bf16_t)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&dev_ple_external),
-                      static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) * krn::kQwen4_35bHidden * sizeof(::shelf::bf16_t)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&hs_x_codes),
-                      static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) * 4096u) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&hs_x_scales),
-                      static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) * 32u * sizeof(float)) != hipSuccess ||
-            hipMalloc(&hs_scratch, hs_scratch_bytes) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&refine_max_val),
-                      static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) * kMaxHsBlocks * sizeof(float)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&refine_max_id),
-                      static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) * kMaxHsBlocks * sizeof(int32_t)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&gdn_pp_delta), kGdnBankElems * sizeof(float)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&gdn_pp_k), kGdnBankElems * sizeof(float)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&gdn_pp_a), kGdnABankElems * sizeof(float)) != hipSuccess) {
-            (void)shutdown();
-            return Status::hip_error("hipMalloc(mcu batch mtp)", "allocation failed", __FILE__, __LINE__);
+        hipError_t alloc_err = hipSuccess;
+        if ((alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_payload), sizeof(McuBatchMtpPayload))) != hipSuccess ||
+            (alloc_err = hipHostMalloc(reinterpret_cast<void**>(&host_accept_out), sizeof(mcu::McuBatchMtpAcceptOutput),
+                          hipHostMallocMapped | hipHostMallocCoherent)) != hipSuccess ||
+            (alloc_err = hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_accept_out), host_accept_out, 0u)) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_draft_ctrl), sizeof(krn::Qwen4_35bCtrl))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_draft_verify_ctrl), sizeof(krn::Qwen4_35bVerifyCtrl))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_verify_ctrl_sync), sizeof(krn::Qwen4_35bCtrl))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_verify_ctrl), sizeof(krn::Qwen4_35bVerifyCtrl))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_draft_scratch), mcu::kBatchMtpDraftScratchBytes)) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_layers), krn::kQwen4_35bLayers * sizeof(krn::Qwen4_35bLayerDesc))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_draft0_wide_out),
+                      static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) * krn::kQwen4_35bWidth * sizeof(::shelf::bf16_t))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_draft1_wide_out),
+                      static_cast<std::size_t>(mcu::kBatchMtpMaxSlots) * krn::kQwen4_35bWidth * sizeof(::shelf::bf16_t))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_draft0_final_out),
+                      static_cast<std::size_t>(mcu::kBatchMtpMaxSlots) * krn::kQwen4_35bHidden * sizeof(::shelf::bf16_t))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_draft1_final_out),
+                      static_cast<std::size_t>(mcu::kBatchMtpMaxSlots) * krn::kQwen4_35bHidden * sizeof(::shelf::bf16_t))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_verify_wide_out),
+                      static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) * krn::kQwen4_35bWidth * sizeof(::shelf::bf16_t))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_verify_final_out),
+                      static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) * krn::kQwen4_35bHidden * sizeof(::shelf::bf16_t))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_ple_external),
+                      static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) * krn::kQwen4_35bHidden * sizeof(::shelf::bf16_t))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&hs_x_codes),
+                      static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) * 4096u)) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&hs_x_scales),
+                      static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) * 32u * sizeof(float))) != hipSuccess ||
+            (alloc_err = hipMalloc(&hs_scratch, hs_scratch_bytes)) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&refine_max_val),
+                      static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) * kMaxHsBlocks * sizeof(float))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&refine_max_id),
+                      static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) * kMaxHsBlocks * sizeof(int32_t))) != hipSuccess) {
+            if (alloc_err == hipErrorOutOfMemory) {
+                return Status::insufficient_memory("hipMalloc(mcu batch mtp)", __FILE__, __LINE__);
+            }
+            return Status::hip_error("hipMalloc(mcu batch mtp)", hipGetErrorString(alloc_err),
+                                     __FILE__, __LINE__);
         }
-
         if (hipMemsetAsync(dev_draft_ctrl, 0, sizeof(krn::Qwen4_35bCtrl), session.copy_stream()) != hipSuccess ||
             hipMemsetAsync(dev_draft_verify_ctrl, 0, sizeof(krn::Qwen4_35bVerifyCtrl), session.copy_stream()) != hipSuccess ||
             hipMemsetAsync(dev_verify_ctrl_sync, 0, sizeof(krn::Qwen4_35bCtrl), session.copy_stream()) != hipSuccess ||
             hipMemsetAsync(dev_verify_ctrl, 0, sizeof(krn::Qwen4_35bVerifyCtrl), session.copy_stream()) != hipSuccess) {
-            (void)shutdown();
             return Status::hip_error("hipMemsetAsync(mcu batch mtp)", "init failed", __FILE__, __LINE__);
         }
         *host_accept_out = mcu::McuBatchMtpAcceptOutput{};
@@ -936,26 +949,26 @@ struct McuBatchMtpRuntime {
 
         const mcu::AqlMemoryPolicy wp = mcu::kMcuAgentAqlPolicy;
         std::array<mcu::McuKernelVariantDesc, kVariants> h_vars{
-            mcu::make_kernel_variant(0u, co_draft_fp8.metadata(), 0u, 256u, active_grid, wp),
-            mcu::make_kernel_variant(1u, co_verify_rotg4.metadata(), 0u, 256u, active_grid, wp),
-            mcu::make_kernel_variant(2u, co_verify_bf16.metadata(), 0u, 256u, active_grid, wp),
-            mcu::make_kernel_variant(3u, co_verify_fp8.metadata(), 0u, 256u, active_grid, wp),
-            mcu::make_kernel_variant(4u, co_hs_rot_prep.metadata(), 0u, 128u, 16u, wp,
+            mcu::make_kernel_variant(0u, km_draft_fp8, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(1u, km_verify_rotg4, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(2u, km_verify_bf16, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(3u, km_verify_fp8, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(4u, km_hs_rot_prep, 0u, 128u, 16u, wp,
                                      mcu::AqlHiddenArgsPolicy::IfFits, 16u, 1u),
-            mcu::make_kernel_variant(5u, co_hs_fwd_r4.metadata(), 0u, 128u, 1940u, wp),
-            mcu::make_kernel_variant(6u, co_hs_fwd_wmma16.metadata(), 0u, 256u, 1940u, wp),
-            mcu::make_kernel_variant(7u, co_hs_fwd_wmma48.metadata(), 0u, 256u, 1940u, wp),
-            mcu::make_kernel_variant(8u, co_hs_pick.metadata(), 0u, 512u, 16u, wp),
-            mcu::make_kernel_variant(9u, co_hs_dedup.metadata(), 0u, 256u, 1u, wp),
-            mcu::make_kernel_variant(10u, co_hs_refine_argmax.metadata(), 0u, 256u, 256u, wp),
-            mcu::make_kernel_variant(11u, co_draft_step.metadata(), 0u, 256u, 1u, wp),
-            mcu::make_kernel_variant(12u, co_ple_gather.metadata(), 0u, 256u, 16u, wp),
-            mcu::make_kernel_variant(13u, co_accept_step.metadata(), 0u, 256u, 1u, wp),
-            mcu::make_kernel_variant(14u, co_rollback.metadata(), 0u, 256u, 80u, wp,
+            mcu::make_kernel_variant(5u, km_hs_fwd_r4, 0u, 128u, 1940u, wp),
+            mcu::make_kernel_variant(6u, km_hs_fwd_wmma16, 0u, 256u, 1940u, wp),
+            mcu::make_kernel_variant(7u, km_hs_fwd_wmma48, 0u, 256u, 1940u, wp),
+            mcu::make_kernel_variant(8u, km_hs_pick, 0u, 512u, 16u, wp),
+            mcu::make_kernel_variant(9u, km_hs_dedup, 0u, 256u, 1u, wp),
+            mcu::make_kernel_variant(10u, km_hs_refine_argmax, 0u, 256u, 256u, wp),
+            mcu::make_kernel_variant(11u, km_draft_step, 0u, 256u, 1u, wp),
+            mcu::make_kernel_variant(12u, km_ple_gather, 0u, 256u, 16u, wp),
+            mcu::make_kernel_variant(13u, km_accept_step, 0u, 256u, 1u, wp),
+            mcu::make_kernel_variant(14u, km_rollback, 0u, 256u, 80u, wp,
                                      mcu::AqlHiddenArgsPolicy::IfFits, 16u, 1u),
-            mcu::make_kernel_variant(15u, co_gdn_flush.metadata(), 0u, 256u, 128u, wp,
+            mcu::make_kernel_variant(15u, km_gdn_flush, 0u, 256u, 128u, wp,
                                      mcu::AqlHiddenArgsPolicy::IfFits, 16u, 30u),
-            mcu::make_kernel_variant(16u, co_copy_hidden.metadata(), 0u, 256u, 16u, wp),
+            mcu::make_kernel_variant(16u, km_copy_hidden, 0u, 256u, 16u, wp),
         };
         std::array<mcu::GpuMcuRetainedPacket, kVariants> h_ret{};
         for (uint32_t i = 0u; i < kVariants; ++i) h_ret[i] = h_vars[i].packet;
@@ -968,7 +981,6 @@ struct McuBatchMtpRuntime {
                 h_srcs.data(), h_srcs.size(),
                 h_bind.data(), h_bind.size());
             !st.ok()) {
-            (void)shutdown();
             return st;
         }
 
@@ -980,7 +992,6 @@ struct McuBatchMtpRuntime {
         fspec.queue_ahead_depth = 64u;
         fspec.doorbell_batch = 8u;
         if (const Status st = session.create_and_configure_fsm(fspec); !st.ok()) {
-            (void)shutdown();
             return st;
         }
 
@@ -992,6 +1003,60 @@ struct McuBatchMtpRuntime {
         return session.ensure_started(stream);
     }
 
+    Status ensure_gdn_buffers(uint32_t bank_rows) noexcept {
+        if (bank_rows == 0u) return Status::make_ok();
+        if (bank_rows > mcu::kBatchMtpGdnBankRows) {
+            return Status::out_of_range("MCU batch MTP GDN bank rows", __FILE__, __LINE__);
+        }
+        if (gdn_bank_rows >= bank_rows && gdn_pp_delta != nullptr &&
+            gdn_pp_k != nullptr && gdn_pp_a != nullptr) {
+            return Status::make_ok();
+        }
+        if (session.fsm().launched()) {
+            return Status::invalid_state("MCU batch MTP GDN resize while running", __FILE__, __LINE__);
+        }
+        const uint32_t previous_rows = gdn_bank_rows;
+        auto free_gdn = [&]() -> Status {
+            Status first = Status::make_ok();
+            auto drop = [&](float*& p) {
+                if (p != nullptr) {
+                    const hipError_t ferr = hipFree(p);
+                    if (ferr != hipSuccess && first.ok()) {
+                        first = Status::hip_error("hipFree(mcu batch mtp gdn)",
+                                                  hipGetErrorString(ferr), __FILE__, __LINE__);
+                    }
+                    p = nullptr;
+                }
+            };
+            drop(gdn_pp_delta);
+            drop(gdn_pp_k);
+            drop(gdn_pp_a);
+            gdn_bank_rows = 0u;
+            return first;
+        };
+        if (const Status st = free_gdn(); !st.ok()) return st;
+        const std::size_t gdn_bank_elems =
+            static_cast<std::size_t>(kMaxGdnStates) * 2u * bank_rows * 4096u;
+        const std::size_t gdn_a_bank_elems =
+            static_cast<std::size_t>(kMaxGdnStates) * 2u * bank_rows * 32u;
+        hipError_t alloc_err = hipSuccess;
+        if ((alloc_err = hipMalloc(reinterpret_cast<void**>(&gdn_pp_delta), gdn_bank_elems * sizeof(float))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&gdn_pp_k), gdn_bank_elems * sizeof(float))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&gdn_pp_a), gdn_a_bank_elems * sizeof(float))) != hipSuccess) {
+            if (const Status st = free_gdn(); !st.ok()) return st;
+            if (alloc_err == hipErrorOutOfMemory) {
+                return Status::insufficient_memory("hipMalloc(mcu batch mtp gdn)", __FILE__, __LINE__);
+            }
+            return Status::hip_error("hipMalloc(mcu batch mtp gdn)", hipGetErrorString(alloc_err),
+                                     __FILE__, __LINE__);
+        }
+        gdn_bank_rows = bank_rows;
+        if (std::getenv("SHELF_QWEN4_35B_MEGAKERNEL_DEBUG")) {
+            std::fprintf(stderr, "MCU batch MTP GDN rows=%u->%u\n", previous_rows, bank_rows);
+        }
+        return Status::make_ok();
+    }
+
     Status ensure_qsa_buffers(std::size_t mask_bytes, std::size_t score_bytes) noexcept {
         if (mask_bytes > 0u && dev_block_mask_bytes < mask_bytes) {
             if (dev_block_mask != nullptr) {
@@ -999,8 +1064,9 @@ struct McuBatchMtpRuntime {
                 dev_block_mask = nullptr;
                 dev_block_mask_bytes = 0u;
             }
-            if (hipMalloc(reinterpret_cast<void**>(&dev_block_mask), mask_bytes) != hipSuccess) {
-                return Status::hip_error("hipMalloc(mcu batch mtp block_mask)", "alloc failed",
+            if (const hipError_t alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_block_mask), mask_bytes); alloc_err != hipSuccess) {
+                return Status::hip_error("hipMalloc(mcu batch mtp block_mask)",
+                                         hipGetErrorString(alloc_err),
                                          __FILE__, __LINE__);
             }
             dev_block_mask_bytes = mask_bytes;
@@ -1011,8 +1077,9 @@ struct McuBatchMtpRuntime {
                 dev_qsa_scores = nullptr;
                 dev_qsa_scores_bytes = 0u;
             }
-            if (hipMalloc(reinterpret_cast<void**>(&dev_qsa_scores), score_bytes) != hipSuccess) {
-                return Status::hip_error("hipMalloc(mcu batch mtp qsa_scores)", "alloc failed",
+            if (const hipError_t alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_qsa_scores), score_bytes); alloc_err != hipSuccess) {
+                return Status::hip_error("hipMalloc(mcu batch mtp qsa_scores)",
+                                         hipGetErrorString(alloc_err),
                                          __FILE__, __LINE__);
             }
             dev_qsa_scores_bytes = score_bytes;
@@ -1025,15 +1092,17 @@ struct McuBatchMtpRuntime {
         for (uint32_t i = 0u; i < count; ++i) {
             auto& bk = ngram_banks[i];
             if (bk.dev_data == nullptr) {
-                if (hipMalloc(reinterpret_cast<void**>(&bk.dev_data), sizeof(ShadowNgramBankData)) != hipSuccess) {
-                    return Status::hip_error("hipMalloc(mcu batch mtp shadow ngram)", "alloc failed",
+                if (const hipError_t alloc_err = hipMalloc(reinterpret_cast<void**>(&bk.dev_data), sizeof(ShadowNgramBankData)); alloc_err != hipSuccess) {
+                    return Status::hip_error("hipMalloc(mcu batch mtp shadow ngram)",
+                                             hipGetErrorString(alloc_err),
                                              __FILE__, __LINE__);
                 }
             }
             if (bk.host_stage == nullptr) {
-                if (hipHostMalloc(reinterpret_cast<void**>(&bk.host_stage),
-                                  sizeof(ShadowNgramBankData), hipHostMallocDefault) != hipSuccess) {
-                    return Status::hip_error("hipHostMalloc(mcu batch mtp shadow ngram)", "alloc failed",
+                if (const hipError_t alloc_err = hipHostMalloc(reinterpret_cast<void**>(&bk.host_stage),
+                                  sizeof(ShadowNgramBankData), hipHostMallocDefault); alloc_err != hipSuccess) {
+                    return Status::hip_error("hipHostMalloc(mcu batch mtp shadow ngram)",
+                                             hipGetErrorString(alloc_err),
                                              __FILE__, __LINE__);
                 }
             }
@@ -1075,7 +1144,6 @@ struct McuBatchMtpRuntime {
         free_dev(dev_verify_ctrl_sync);
         free_dev(dev_verify_ctrl);
         free_dev(dev_draft_scratch);
-        free_dev(dev_verify_scratch);
         free_dev(dev_layers);
         free_dev(dev_draft0_wide_out);
         free_dev(dev_draft1_wide_out);
@@ -1096,6 +1164,7 @@ struct McuBatchMtpRuntime {
         free_dev(gdn_pp_delta);
         free_dev(gdn_pp_k);
         free_dev(gdn_pp_a);
+        gdn_bank_rows = 0u;
         for (auto& bk : ngram_banks) {
             free_dev(bk.dev_data);
             if (bk.host_stage != nullptr) {
@@ -1120,23 +1189,7 @@ struct McuBatchMtpRuntime {
             host_accept_out = nullptr;
             dev_accept_out = nullptr;
         }
-        note(co_copy_hidden.shutdown());
-        note(co_gdn_flush.shutdown());
-        note(co_rollback.shutdown());
-        note(co_accept_step.shutdown());
-        note(co_ple_gather.shutdown());
-        note(co_draft_step.shutdown());
-        note(co_hs_refine_argmax.shutdown());
-        note(co_hs_dedup.shutdown());
-        note(co_hs_pick.shutdown());
-        note(co_hs_fwd_wmma48.shutdown());
-        note(co_hs_fwd_wmma16.shutdown());
-        note(co_hs_fwd_r4.shutdown());
-        note(co_hs_rot_prep.shutdown());
-        note(co_verify_fp8.shutdown());
-        note(co_verify_bf16.shutdown());
-        note(co_verify_rotg4.shutdown());
-        note(co_draft_fp8.shutdown());
+        note(mod_batch_mtp.shutdown());
         note(session.release_resources());
         cached_program = nullptr;
         cached_dispatch_count = 0u;
@@ -1412,7 +1465,21 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     }
 
     if (const Status st = target->release_resident_decode(); !st.ok()) return st;
+    uint8_t* const verify_scratch = target_verify_scratch(*target);
+    if (verify_scratch == nullptr) return res;
     auto* rt = static_cast<McuBatchMtpRuntime*>(context.mcu_batch_runtime.get());
+    auto handle_failure = [&](const Status& error) -> Result<mtp_ns::MtpBatchStepResult> {
+        const Status cleanup = shutdown_qwen4_35b_mcu_batch_mtp(context);
+        if (!cleanup.ok()) return cleanup;
+        if (error.code() != Status::Code::insufficient_memory) return error;
+        hipError_t pending = hipPeekAtLastError();
+        if (pending == hipErrorOutOfMemory) pending = hipGetLastError();
+        if (pending != hipSuccess && pending != hipErrorOutOfMemory) {
+            return Status::hip_error("MCU batch MTP fallback", hipGetErrorString(pending),
+                                     __FILE__, __LINE__);
+        }
+        return res;
+    };
     const bool need_parse_upload = !rt || !rt->initialized || rt->device != device ||
         rt->cached_program != target_prog ||
         rt->cached_dispatch_count != target_prog->dispatches.size() || !rt->parsed_target.valid;
@@ -1427,11 +1494,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
             context.mcu_batch_runtime = {new McuBatchMtpRuntime{},
                 mtp_ns::MtpBatchRuntimeDeleter{destroy_batch_runtime}};
             rt = static_cast<McuBatchMtpRuntime*>(context.mcu_batch_runtime.get());
-            if (const Status st = rt->init(device); !st.ok()) {
-                const Status cleanup = shutdown_qwen4_35b_mcu_batch_mtp(context);
-                if (!cleanup.ok()) return cleanup;
-                return res;
-            }
+            if (const Status st = rt->init(device); !st.ok()) return handle_failure(st);
         }
         rt->parsed_target = parsed;
         if (hipMemcpyAsync(rt->dev_layers, rt->parsed_target.layers.data(),
@@ -1523,6 +1586,9 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         }
     }
 
+    const uint32_t want_gdn_rows =
+        has_gdn ? mcu::batch_mtp_gdn_bank_rows(verify_rows, rt->gdn_bank_rows) : 0u;
+    const bool need_gdn_grow = has_gdn && want_gdn_rows > rt->gdn_bank_rows;
     const bool shadow_ngram_active =
         any_matcher && (ngram_override == 1 || (ngram_override < 0 && active_slots <= 4u));
     const std::size_t bm_bytes = static_cast<std::size_t>(verify_rows) * pt.mask_bytes;
@@ -1532,8 +1598,15 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         bm_bytes > rt->dev_block_mask_bytes || qsa_score_bytes > rt->dev_qsa_scores_bytes;
     const bool need_ngram_grow =
         shadow_ngram_active && active_slots > rt->allocated_ngram_banks;
-    if (rt->session.fsm().launched() && (need_qsa_grow || need_ngram_grow)) {
+    if (rt->session.fsm().launched() && (need_gdn_grow || need_qsa_grow || need_ngram_grow)) {
         if (const Status st = pause_qwen4_35b_mcu_batch_mtp(context); !st.ok()) return st;
+    }
+    if (need_gdn_grow) {
+        if (Status st = rt->ensure_gdn_buffers(want_gdn_rows); !st.ok()) return handle_failure(st);
+    }
+    if (has_gdn && (verify_rows > rt->gdn_bank_rows || !rt->gdn_pp_delta ||
+                    !rt->gdn_pp_k || !rt->gdn_pp_a)) {
+        return Status::invalid_state("insufficient MCU batch MTP GDN storage", __FILE__, __LINE__);
     }
     if (Status st = rt->ensure_qsa_buffers(bm_bytes, qsa_score_bytes); !st.ok()) return st;
     if (shadow_ngram_active) {
@@ -1877,16 +1950,17 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     va.qsa_history_count_state_stride = rank0.spec_state.qsa.count_state_stride;
     va.qsa_history_rows = rank0.spec_state.qsa.rows;
 
-    constexpr uint64_t kBankRowsTotal = 2ull * mcu::kBatchMtpGdnBankRows;
+    const uint32_t gdn_bank_rows = has_gdn ? rt->gdn_bank_rows : mcu::kBatchMtpGdnBankRows;
+    const uint64_t bank_rows_total = 2ull * gdn_bank_rows;
     va.gdn_compact_delta = has_gdn ? rt->gdn_pp_delta : nullptr;
     va.gdn_compact_k = has_gdn ? rt->gdn_pp_k : nullptr;
     va.gdn_compact_a = has_gdn ? rt->gdn_pp_a : nullptr;
-    va.gdn_compact_delta_layer_stride = kBankRowsTotal * 4096ull;
-    va.gdn_compact_k_layer_stride = kBankRowsTotal * 4096ull;
-    va.gdn_compact_a_layer_stride = kBankRowsTotal * 32ull;
+    va.gdn_compact_delta_layer_stride = bank_rows_total * 4096ull;
+    va.gdn_compact_k_layer_stride = bank_rows_total * 4096ull;
+    va.gdn_compact_a_layer_stride = bank_rows_total * 32ull;
     va.gdn_defer_state_store = has_gdn ? 1u : 0u;
 
-    va.scratch = rt->dev_verify_scratch;
+    va.scratch = verify_scratch;
     va.ctrl = rt->dev_verify_ctrl_sync;
     va.verify_ctrl = rt->dev_verify_ctrl;
     va.block_mask = rt->dev_block_mask;
@@ -1896,7 +1970,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
 
     p.anchor.cur_bank = 0u;
     p.anchor.prev_slot_count = 0u;
-    p.anchor.bank_row_stride = mcu::kBatchMtpGdnBankRows;
+    p.anchor.bank_row_stride = gdn_bank_rows;
     p.anchor.defer_store = has_gdn ? 1u : 0u;
     p.verify_args.anchor = &rt->dev_payload->anchor;
 
@@ -1939,7 +2013,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     p.gdn_flush_args.max_sequences = va.gdn_state.max_sequences;
     p.gdn_flush_args.num_gdn_states = va.gdn_state.num_gdn_states;
     p.gdn_flush_args.num_v_heads = va.gdn_state.num_v_heads;
-    p.gdn_flush_args.bank_row_stride = mcu::kBatchMtpGdnBankRows;
+    p.gdn_flush_args.bank_row_stride = gdn_bank_rows;
 
     p.copy_hidden_args.src_base = reinterpret_cast<const uint8_t*>(rt->dev_verify_wide_out);
     p.copy_hidden_args.row_bytes = krn::kQwen4_35bWidth * sizeof(::shelf::bf16_t);

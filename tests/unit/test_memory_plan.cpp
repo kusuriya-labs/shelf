@@ -1,3 +1,4 @@
+#include <shelf/core/memory/auto_arena_budget.h>
 #include <shelf/runtime/memory_plan.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 
@@ -600,6 +601,47 @@ int main() {
             check(budget.ok() && budget.value().usable_tokens == 8u,
                   "auto cannot exceed the downstream stage page limit");
         }
+    }
+
+    {
+        namespace gpu = shelf::gpu;
+        constexpr std::size_t kFree32 = 34134253568ull;
+        constexpr std::size_t kFree16 = 16965120000ull;
+        constexpr std::size_t kExtraP2P = 128ull * 1024ull * 1024ull;
+
+        check(gpu::kAutoArenaMarginBytes >=
+                  gpu::kAutoArenaBaseMarginBytes + gpu::kAutoArenaRuntimeHeadroomBytes,
+              "auto arena margin includes base and runtime headroom");
+        check(gpu::kAutoArenaMarginBytes == 1152ull * 1024ull * 1024ull,
+              "auto arena margin matches the documented 1.125 GiB");
+
+        auto cap32 = gpu::compute_auto_arena_capacity(kFree32);
+        check(cap32.ok() && cap32.value() == kFree32 - gpu::kAutoArenaMarginBytes &&
+                  kFree32 - cap32.value() == gpu::kAutoArenaMarginBytes,
+              "auto arena on 32 GiB GPU reserves full non-arena headroom");
+
+        auto cap16 = gpu::compute_auto_arena_capacity(kFree16);
+        check(cap16.ok() && cap16.value() == kFree16 - gpu::kAutoArenaMarginBytes,
+              "auto arena on 16 GiB GPU reserves full non-arena headroom");
+
+        auto cap_p2p = gpu::compute_auto_arena_capacity(kFree32, kExtraP2P);
+        check(cap_p2p.ok() &&
+                  cap_p2p.value() == kFree32 - gpu::kAutoArenaMarginBytes - kExtraP2P,
+              "auto arena adds extra P2P margin on top of default headroom");
+
+        auto cap_zero = gpu::compute_auto_arena_capacity(0u);
+        check(!cap_zero.ok(), "auto arena rejects zero free VRAM");
+
+        auto cap_small = gpu::compute_auto_arena_capacity(512ull * 1024ull * 1024ull);
+        check(cap_small.ok() && cap_small.value() == 256ull * 1024ull * 1024ull,
+              "auto arena falls back to half VRAM when below default margin");
+
+        auto cap_p2p_oom = gpu::compute_auto_arena_capacity(gpu::kAutoArenaMarginBytes, kExtraP2P);
+        check(!cap_p2p_oom.ok(), "auto arena rejects P2P margin exceeding free VRAM");
+
+        auto cap_overflow = gpu::compute_auto_arena_capacity(
+            kFree32, static_cast<std::size_t>(-1));
+        check(!cap_overflow.ok(), "auto arena guards margin addition overflow");
     }
 
     std::printf("test_memory_plan: %s\n", g_failed == 0 ? "PASS" : "FAIL");

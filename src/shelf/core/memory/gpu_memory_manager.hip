@@ -12,8 +12,6 @@ namespace gpu {
 
 namespace {
 
-constexpr std::size_t kAutoMarginBytes = 820ull * 1024ull * 1024ull;
-
 Result<std::size_t> resolve_capacity(int physical_device, std::size_t capacity_bytes,
                                      std::size_t extra_auto_margin_bytes) {
     if (capacity_bytes != 0u) {
@@ -27,24 +25,11 @@ Result<std::size_t> resolve_capacity(int physical_device, std::size_t capacity_b
     if (err != hipSuccess) {
         return Status::hip_error("hipMemGetInfo", hipGetErrorString(err), __FILE__, __LINE__);
     }
-    if (free_bytes == 0u) {
-        return Status::insufficient_memory(
-            "no VRAM available for the arena", __FILE__, __LINE__);
+    auto capacity_res = compute_auto_arena_capacity(free_bytes, extra_auto_margin_bytes);
+    if (!capacity_res.ok()) {
+        return capacity_res.status();
     }
-    const std::size_t margin =
-        extra_auto_margin_bytes <= (static_cast<std::size_t>(-1) - kAutoMarginBytes)
-            ? kAutoMarginBytes + extra_auto_margin_bytes
-            : static_cast<std::size_t>(-1);
-    if (extra_auto_margin_bytes != 0u && free_bytes <= margin) {
-        return Status::insufficient_memory("P2P reserve exceeds free VRAM", __FILE__, __LINE__);
-    }
-    const std::size_t capacity = free_bytes > margin
-        ? free_bytes - margin
-        : free_bytes / 2u;
-    if (capacity == 0u) {
-        return Status::insufficient_memory(
-            "no VRAM available for the arena", __FILE__, __LINE__);
-    }
+    const std::size_t capacity = capacity_res.value();
     if (extra_auto_margin_bytes != 0u) {
         std::fprintf(stderr, "ARENA auto: device=%d free=%s capacity=%s p2p_margin=%s\n",
                      physical_device, format_gib(free_bytes).c_str(),

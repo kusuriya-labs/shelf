@@ -63,7 +63,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--input-ids-file PATH` | whitespace separated or PSKLDTOK binary prompt token ids |
 | `--max-new-tokens N` | max tokens to generate (default 32) |
 | `--max-seq-len N\|auto` | max sequence length or auto (default 512; auto sizes up to 131072 within model/VRAM limits) |
-| `--arena-gib N\|auto\|-N` | arena GiB: N - 0.3 (N > 0.3); -N = total VRAM minus (N + 0.3); auto = free VRAM minus 0.8 GiB (default auto) |
+| `--arena-gib N\|auto\|-N` | arena GiB: N - 0.3 (N > 0.3); -N = total VRAM minus (N + 0.3); auto = free VRAM minus 1.125 GiB (default auto) |
 | `--page-tokens N` | paged KV page size in tokens (default 16) |
 | `--max-concurrent-requests N` | max in-flight requests (default 4) |
 | `--max-num-batched-tokens N` | token budget per scheduled step; also sets the executor row bucket (default 2048) |
@@ -164,7 +164,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 decode 待ちの request があれば prefill を中断して decode ステップを優先する。
 既定は `1` で、`0` を指定すると割り込みを無効化して従来の prefill 連続実行に戻る。decode を実行すると連続回数は 0 に戻る。切り替えはスケジューラのバッチ境界で行い、実行中のカーネルを中断しない。DFlash2 や MTP の初回セッション準備は、1要求の prefill 完了を1回として数える。
 
-`--arena-gib auto` は起動時の空き VRAM から 0.8 GiB を引いた容量を arena に使う。
+`--arena-gib auto` は起動時の空き VRAM から 1.125 GiB（1152 MiB）を引いた容量を arena に使う。
 `--arena-gib N`（N > 0.3）は arena 外の消費を見込んで N - 0.3 GiB を使う。
 `--arena-gib -N` は VRAM の総容量から N + 0.3 GiB を引いた容量を使う。
 KV の物理容量は個別に指定できない。model weight、`--working-set-reserve-gib`、

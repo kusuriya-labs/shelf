@@ -1477,7 +1477,7 @@ void print_suite_usage(FILE* out) {
         "  --tensor-parallel N          tensor parallel degree 1 | 2 | 4 (default 1)\n"
         "  --expert-parallel N          expert parallel degree 1 | 2 | 4 (default 1, alias --ep)\n"
         "  --backbone-tp N              backbone TP degree within EP stage 0 | 1 | 2 (default 0 = auto)\n"
-        "  --arena-gib N                VRAM arena limit in GiB or auto (default auto = free VRAM minus 0.8 GiB)\n"
+        "  --arena-gib N                VRAM arena limit in GiB or auto (default auto = free VRAM minus 1.125 GiB)\n"
         "  --page-tokens N              default KV page size in tokens (default 16)\n"
         "  --kv-cache-dtype SPEC        default KV cache dtype: bf16|fp8|rotg4[:FORMAT] (default bf16)\n"
         "  --kv-vram-tokens N           cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0 = full VRAM)\n"

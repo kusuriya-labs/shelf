@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -83,19 +84,26 @@ void test_gdn_flush_and_accept_via_fsm(int dev) {
 
     auto co_flush_r = mcu::GpuMcuAqlCodeObject::load_memory(
         queue, img.data, img.bytes, mcu::kGpuMcuBatchMtpGdnFlushSymbol);
-    auto co_accept_r = mcu::GpuMcuAqlCodeObject::load_memory(
-        queue, img.data, img.bytes, mcu::kGpuMcuBatchMtpAcceptStepSymbol);
-    check(co_flush_r.ok() && co_accept_r.ok(), "load flush and accept code objects");
-    if (!co_flush_r.ok() || !co_accept_r.ok()) return;
+    check(co_flush_r.ok(), "load batch MTP image");
+    if (!co_flush_r.ok()) return;
     auto co_flush = co_flush_r.release();
-    auto co_accept = co_accept_r.release();
+    check(!co_flush.resolve_symbol(queue, nullptr).ok(), "reject null kernel name");
+    check(!co_flush.resolve_symbol(queue, "").ok(), "reject empty kernel name");
+    auto missing = co_flush.resolve_symbol(queue, "missing_batch_mtp_kernel");
+    check(!missing.ok() && missing.status().message().find("missing_batch_mtp_kernel") !=
+          std::string::npos, "report missing kernel name");
+    auto accept = co_flush.resolve_symbol(queue, mcu::kGpuMcuBatchMtpAcceptStepSymbol);
+    check(accept.ok(), "resolve accept from flush executable");
+    if (!accept.ok()) return;
+    check(accept.value().kernel_object != co_flush.metadata().kernel_object,
+          "independent kernel metadata");
 
     constexpr uint32_t kSlots = 4u;
     constexpr uint32_t kLayers = 2u;
     constexpr uint32_t kVHeads = 32u;
     constexpr uint32_t kKDim = 128u;
     constexpr uint32_t kVDim = 128u;
-    constexpr uint32_t kBankRows = mcu::kBatchMtpGdnBankRows;
+    constexpr uint32_t kBankRows = 3u * kSlots;
     constexpr uint64_t kLayerStateStride = static_cast<uint64_t>(kVHeads) * kKDim * kVDim;
     constexpr uint64_t kSlotStateStride = static_cast<uint64_t>(kLayers) * kLayerStateStride;
     constexpr uint64_t kStateTotal = static_cast<uint64_t>(kSlots) * kSlotStateStride;
@@ -375,7 +383,7 @@ void test_gdn_flush_and_accept_via_fsm(int dev) {
     std::array<mcu::McuKernelVariantDesc, kVars> h_vars{
         mcu::make_kernel_variant(0u, co_flush.metadata(), 0u, 256u, 128u, wp,
                                  mcu::AqlHiddenArgsPolicy::IfFits, kSlots, kLayers),
-        mcu::make_kernel_variant(1u, co_accept.metadata(), 0u, 256u, 1u, wp),
+        mcu::make_kernel_variant(1u, accept.value(), 0u, 256u, 1u, wp),
     };
     std::array<mcu::GpuMcuRetainedPacket, kVars> h_ret{h_vars[0].packet, h_vars[1].packet};
 
@@ -558,8 +566,7 @@ void test_gdn_flush_and_accept_via_fsm(int dev) {
     (void)hipFree(d_d0ho);
     (void)hipFree(d_curpos);
     (void)hipFree(d_cont);
-    (void)co_accept.shutdown();
-    (void)co_flush.shutdown();
+    check(co_flush.shutdown().ok() && co_flush.shutdown().ok(), "shared executable shutdown");
     (void)part.shutdown();
 }
 

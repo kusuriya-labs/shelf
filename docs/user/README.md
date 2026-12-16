@@ -36,7 +36,7 @@ python3 tools/quantize/shelf_quantize.py convert \
 | --- | --- | --- |
 | `--model-dir PATH` | `server` / `compute` / `suite` | モデルを格納したディレクトリを指定する |
 | `--kv-cache-dtype TYPE` | `server` / `compute` / `suite` | `bf16`、`fp8`、`rotg4:k4v4`、`rotg4:k5v4` などの KV キャッシュ形式を指定する。対応形式はモデルによって異なる |
-| `--arena-gib N\|auto\|-N` | `server` / `compute` | VRAM の割り当て量を調整する。既定の `auto` では空き容量から 0.8 GiB を引く |
+| `--arena-gib N\|auto\|-N` | `server` / `compute` | VRAM の割り当て量を調整する。既定の `auto` では空き容量から 1.125 GiB（1152 MiB）を引く |
 | `--max-seq-len N\|auto` | `server` / `compute` | 最大系列長を指定する。`server` の既定は `auto`（モデルとメモリの制約内で最大 131,072）、`compute` の既定は `512` |
 | `--mtp` / `--no-mtp` | `server` / `compute` | MTP を有効または無効にする。`server` は内蔵 MTP 重みがあり、構成が対応していれば自動で有効にする |
 | `--dflash2-model-dir PATH` | `server` / `compute` | DFlash2 のドラフトモデルを指定する。`--mtp` との併用はできない |
@@ -129,7 +129,7 @@ R9700 / RX 9070 XT / RX 9060 XT をデスクトップ表示にも使う場合は
 
 ### `--arena-gib` と KV キャッシュの消費量
 
-- `--arena-gib auto`（既定）: 起動時の空き VRAM（`hipMemGetInfo`）から **0.8 GiB**（820 MiB）を引いた値を arena 容量とする。
+- `--arena-gib auto`（既定）: 起動時の空き VRAM（`hipMemGetInfo`）から **1.125 GiB**（1152 MiB）を引いた値を arena 容量とする。
 - `--arena-gib -N`: 総 VRAM から `N + 0.3` GiB を引いた値を使う。
 - `--arena-gib N`: arena 容量を `N - 0.3` GiB に固定する（`N > 0.3`）（再現測定や 16 GiB 運用向け）。
 - arena 内では model weights → drafter（使用時）→ working set reserve（`--prefill-chunk` / `--max-num-batched-tokens` に応じて決まる）→ prefix cache capture slot を確保した**残りをすべて KV pool に割り当てる**。`embed_tokens` と prefix checkpoint 本体は pinned host RAM に置くため VRAM を消費しない。起動時の `MEMORY_PLAN`（stderr）で実際の内訳と収容可能 token 数を確認できる。

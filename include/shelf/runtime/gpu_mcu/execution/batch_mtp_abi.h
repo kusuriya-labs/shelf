@@ -25,6 +25,12 @@ inline constexpr uint32_t kBatchMtpMaxStopTokens = 8u;
 inline constexpr uint32_t kBatchMtpMaxPleHeads = 64u;
 inline constexpr uint32_t kBatchMtpDraftMaxAttnSplits = 8u;
 
+inline constexpr uint32_t batch_mtp_gdn_bank_rows(
+    uint32_t active_verify_rows,
+    uint32_t allocated_rows) noexcept {
+    return active_verify_rows > allocated_rows ? active_verify_rows : allocated_rows;
+}
+
 inline constexpr uint32_t kBatchMtpGridSharedWgp = 128u;
 inline constexpr uint32_t kBatchMtpGridExclusive = 124u;
 
