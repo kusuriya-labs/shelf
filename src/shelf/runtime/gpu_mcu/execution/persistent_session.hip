@@ -61,8 +61,10 @@ Status gpu_mcu_wait_epoch_done_with_ops(
                     ? (kicks == 0u ? initial_delay : retry_interval)
                     : mid_delay;
                 if (now - stall_since >= threshold) {
-                    ops.ring_doorbell(ops.user_data, doorbell);
-                    ++kicks;
+                    if (ops.load_done(ops.user_data) != epoch &&
+                        ops.ring_doorbell(ops.user_data, doorbell)) {
+                        ++kicks;
+                    }
                     stall_since = now;
                     next_poll_at = now + ((read == initial_read) ? retry_interval : mid_delay);
                 } else {
@@ -334,8 +336,8 @@ Status GpuMcuPersistentSession::wait_epoch_done(
     ops.load_write_index = [](void* p) noexcept -> uint64_t {
         return static_cast<WaitCtx*>(p)->queue->host_queued_index();
     };
-    ops.ring_doorbell = [](void* p, uint64_t) noexcept {
-        (void)static_cast<WaitCtx*>(p)->queue->ring_host_doorbell_if_pending();
+    ops.ring_doorbell = [](void* p, uint64_t expected) noexcept {
+        return static_cast<WaitCtx*>(p)->queue->ring_host_doorbell_if_pending(expected);
     };
     ops.user_data = &ctx;
     ops.initial_kick_delay_us = 250000u;

@@ -546,12 +546,15 @@ Status GpuMcuFsm::start() {
     const uint32_t start_timeout_ms = has_host_ops_ ? host_ops_.start_timeout_ms : 2000u;
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(start_timeout_ms);
+    const auto spin_end = std::chrono::steady_clock::now() + std::chrono::microseconds(50);
     while (!running()) {
         if (std::chrono::steady_clock::now() >= deadline) {
             poisoned_ = true;
             return Status::invalid_state("fsm did not start", __FILE__, __LINE__);
         }
-        std::this_thread::sleep_for(std::chrono::microseconds(50));
+        if (std::chrono::steady_clock::now() >= spin_end) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
     }
     return Status::make_ok();
 }
@@ -723,11 +726,14 @@ Status GpuMcuFsm::wait_stopped(uint32_t timeout_ms) {
     }
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    const auto spin_end = std::chrono::steady_clock::now() + std::chrono::microseconds(50);
     while (load_u32(&host_state_->started) != 0u) {
         if (std::chrono::steady_clock::now() >= deadline) {
             return Status::invalid_state("fsm did not stop", __FILE__, __LINE__);
         }
-        std::this_thread::sleep_for(std::chrono::microseconds(50));
+        if (std::chrono::steady_clock::now() >= spin_end) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
     }
     return Status::make_ok();
 }
@@ -751,6 +757,8 @@ Status GpuMcuFsm::stop(GpuMcuAqlQueue* workers) noexcept {
         auto sig_res = workers->create_drain_signal();
         if (sig_res.ok()) {
             gpu_drain_sig = sig_res.value();
+        } else {
+            note(sig_res.status());
         }
         std::atomic_ref<uint64_t>(host_state_->stop_barrier_target)
             .store(0u, std::memory_order_relaxed);
@@ -810,14 +818,12 @@ Status GpuMcuFsm::stop(GpuMcuAqlQueue* workers) noexcept {
             Status drained = Status::make_ok();
             if (gpu_drain_sig != 0u && load_u32(&host_state_->stop_barrier_submitted) == 1u) {
                 const uint64_t drain_target = load_u64(&host_state_->stop_barrier_target);
-                drained = workers->wait_gpu_drain_signal(gpu_drain_sig, drain_target, 5000u);
-                gpu_drain_sig = 0u;
+                drained = workers->wait_gpu_drain_signal(gpu_drain_sig, drain_target, drain_timeout_ms);
             } else {
                 if (gpu_drain_sig != 0u) {
-                    workers->destroy_drain_signal(gpu_drain_sig);
-                    gpu_drain_sig = 0u;
+                    drained = workers->destroy_drain_signal(gpu_drain_sig);
                 }
-                drained = workers->drain_after_producer_stop(5000u);
+                if (drained.ok()) drained = workers->drain_after_producer_stop(drain_timeout_ms);
             }
             std::atomic_ref<uint64_t>(host_state_->stop_barrier_signal_handle)
                 .store(0u, std::memory_order_relaxed);

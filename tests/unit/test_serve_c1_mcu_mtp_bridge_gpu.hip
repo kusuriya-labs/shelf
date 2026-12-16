@@ -1431,8 +1431,8 @@ int main(int argc, char** argv) {
                           "Scenario 10e: c=2 Batch MTP BURST=1/8 + Shadow N-gram exact parity with N-gram OFF");
                     if (c2_b1 != c2_off || c2_b8 != c2_off) {
                         for (size_t s = 0u; s < c2_off.size(); ++s) {
-                            auto d1 = std::mismatch(c2_off[s].begin(), c2_off[s].end(), c2_b1[s].begin());
-                            auto d8 = std::mismatch(c2_off[s].begin(), c2_off[s].end(), c2_b8[s].begin());
+                            auto d1 = std::mismatch(c2_off[s].begin(), c2_off[s].end(), c2_b1[s].begin(), c2_b1[s].end());
+                            auto d8 = std::mismatch(c2_off[s].begin(), c2_off[s].end(), c2_b8[s].begin(), c2_b8[s].end());
                             std::printf("Scenario 10e diag slot=%zu b1==b8:%d off_vs_b1_diff=%zu off_vs_b8_diff=%zu\n",
                                         s, int(c2_b1[s] == c2_b8[s]),
                                         static_cast<size_t>(d1.first - c2_off[s].begin()),
@@ -1581,8 +1581,12 @@ int main(int argc, char** argv) {
                             serve->step(events);
                             collect_events(events, sruns);
                         }
+                        if (sruns.size() != 16u) stress_ok = false;
                         for (const auto& [rid, rr] : sruns) {
-                            if (rr.error || !rr.done || rr.streamed != rr.done_tokens) {
+                            const auto lane = rid - (next_stress_id - 16);
+                            const size_t expected = lane < 10 ? 5u : (lane < 14 ? 10u : 15u);
+                            if (lane < 0 || lane >= 16 || rr.error || !rr.done ||
+                                rr.streamed != rr.done_tokens || rr.done_tokens.size() != expected) {
                                 std::fprintf(stderr,
                                              "Scenario 10g stress fail iter=%u req=%lld err=%d done=%d\n",
                                              iter, static_cast<long long>(rid),
@@ -1590,7 +1594,7 @@ int main(int argc, char** argv) {
                                 stress_ok = false;
                             }
                         }
-                        total_transitions += 3u;
+                        if (stress_ok) total_transitions += 3u;
                     }
                     unsetenv("SHELF_MCU_BATCH_MTP_NGRAM");
                     unsetenv("SHELF_MCU_BATCH_MTP_BURST");

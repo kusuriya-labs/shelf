@@ -365,10 +365,10 @@ __device__ __forceinline__ void aql_store_write_index(
     volatile uint64_t* write_index,
     uint64_t new_write_index) {
 #if defined(__GFX12__)
-    asm volatile("s_wait_storecnt 0" ::: "memory");
+    // ホストの acquire 読み出しと対にして、DW0 までの書き込みを公開する。
     auto* ptr = (uint64_t __attribute__((address_space(1)))*)(
         const_cast<uint64_t*>(write_index));
-    __scoped_atomic_store_n(ptr, new_write_index, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_store_n(ptr, new_write_index, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
 #else
     __scoped_atomic_store_n(write_index, new_write_index,
                             __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
@@ -742,8 +742,8 @@ public:
         uint64_t signal_handle,
         uint64_t drain_target,
         uint32_t timeout_ms) noexcept;
-    void destroy_drain_signal(uint64_t signal_handle) noexcept;
-    bool ring_host_doorbell_if_pending() noexcept;
+    Status destroy_drain_signal(uint64_t signal_handle) noexcept;
+    bool ring_host_doorbell_if_pending(uint64_t expected_doorbell) noexcept;
     uint64_t host_queued_index() const noexcept;
     uint64_t host_consumed_index() const noexcept;
 

@@ -64,6 +64,8 @@ GPU 実行を伴わずに GPU-MCU のハングおよびメモリ境界障害を�
 
 1. **FSM 障害注入・ライフサイクル試験 (`test_gpu_mcu_fsm_fault_injection_cpu`)**:
    - `GpuMcuFsmHostOps` seam 経由の `FakeAqlRuntime`（モック制御 CTA スレッドとメモリ生存トラッカ）で、`GpuMcuFsm` および `GpuMcuFsmResidentController` の永続再利用、制御 CTA 停止タイムアウト時の `poisoned` 遷移とリソース保持、制御／ワーカー AQL バリア未完了時およびワーカーキュー未指定 `shutdown(nullptr)` 時の早期解放検出、非ゼロ 32-bit 世代番号周回（`0xFFFFFFFE -> 0xFFFFFFFF -> 1`）と停止後リセット（`0` / `1` 巻き戻し）拒否、二重起動・二重減算・同時常駐上限超過の拒否を検証する。
+   - 常駐 FSM の停止時には、ワーカーキューが完了シグナルを確保し、GPU が最後のパケットとしてシステムスコープの `BARRIER_AND` を発行する。制御側の停止、シグナルの完了、読み取り位置の進行を確認してから再利用する。未発行の場合は制御側の停止確認後にホストがバリアを発行する。タイムアウト時は使用中の資源を保持する。
+   - ホストは 250 ms 進行がなく未処理パケットがある場合だけ、書き込み位置を再確認して Doorbell を再通知する。`SHELF_MCU_DEBUG_KICKS=1` で実際のホスト再通知を記録する。GPU 内部の再通知はこの回数に含まれない。
 2. **HSACO / 協調 ELF 静的常駐・デッドロック検査 (`scripts/check_mcu_hsaco_static_safety.py`, `test_mcu_hsaco_static_safety`, `test_mcu_hsaco_static_safety_unit`)**:
    - ビルド済みの全 GPU-MCU HSACO・協調メガカーネル `.hip.o`、または `--binary <elf>` で指定したリンク済み実行ファイル内の全埋込 HSACO から AMDGPU コードオブジェクトメタデータと逆アセンブリ（エントリカーネルおよび `__noinline__` デバイス関数の全件）を解析し、RDNA4（`gfx1201` / `gfx1200`）の理論最大同時常駐 CTA 数（動的グリッド統合後の Qwen4 協調カーネル群は単一 HSACO で Shared-WGP 128+1 CTA・`VGPR <= 120` と隔離 31-WGP 124 CTA の両方を同時検証、`gfx1200` は 64+1 / 60 CTA）、`spill == 0 && private == 0 && dynamic_stack == 0`、EXEC 縮小ブロック内の非一様バリア不在、ポーリングループの脱出エッジ存在を検査する。
    - 意図的な違反フィクスチャ（VGPR 超過による常駐不能、バッチ MTP 常駐超過、PR #64 型 SGPR スピル、`__noinline__` 関数内スピンループ・非一様バリア）の検出能力は `tests/python/test_check_mcu_hsaco_static_safety.py` で固定する。

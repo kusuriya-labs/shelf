@@ -114,7 +114,9 @@ GPU-MCU は HSA AQL キューの 64 B パケット（`kAqlPacketBytes = 64`）�
 
 ### 3.2 ハードウェア Doorbell 直接書込と Coalescing
 
-`GpuMcuAqlQueue::create_impl` は `hsa_queue_t::doorbell_signal.handle` の `AmdSignalDoorbell` から `sig->kind == -1` を確認し、ハードウェア Doorbell アドレス `hw_doorbell_addr` をキャッシュする。デバイス側 `ring_aql_doorbell` は RDNA4 DoorbellType 2（8 B）契約に従い `hw_doorbell_addr` へ直接 64-bit `__ATOMIC_RELEASE`（`__MEMORY_SCOPE_SYSTEM`）書き込みを行うことで CP を即座に起動する。また、AQL パケット公開時は `dw0` をシステムスコープ release で書き込んだ後に `write_index` をシステムスコープ release で前進させ、`coalesce` 時のパケット可視化順序を保証する。
+`GpuMcuAqlQueue::create_impl` は `AmdSignalDoorbell` の `kind == -1` を確認してハードウェア Doorbell アドレスを保存する。GFX12 では、パケット本文、32 ビットの `dw0`、64 ビットの `write_index`、Doorbell の順で公開する。`dw0` と `write_index` はグローバルアドレス空間でシステムスコープの release ストアを使う。ハードウェア Doorbell には `s_wait_storecnt 0` の後にシステムスコープの 64 ビット relaxed ストアを行う。
+
+`WaitChain` では 4,096 スピンごとに読み取り位置を確認し、進行がなく未処理パケットがあれば GPU が再通知する。ホストの世代待ちでは 250 ms 間隔で進行を調べる。再通知は `HSA_QUEUE_TYPE_MULTI` の既に公開済みの位置に限り、パケットの予約も書き換えもしない。
 
 デバイス側のキューは単一のプロデューサーが所有する。バッチ公開でも全パケットの `dw0` を公開してから `write_index` を進める。ホスト側は HSA の予約操作で範囲を確保し、本文の書き込み後、32 ビットの `dw0` をアトミックに release 公開してから `hsa_signal_store_screlease` で通知する。GPU 側からホスト側への所有権移行にはプロデューサーの停止が必要となる。
 
@@ -311,8 +313,8 @@ HC の切り替えには `kQwen4_35bHcFastMaxM` を使う。通常の Verify と
 常駐 GPU カーネルは、ホストが誤って VRAM アリーナや AQL キューを先に解放すると GPU ページフォルトやハングを引き起こす。`shelf` では以下の厳格な寿命契約を全レイヤで貫徹している。
 
 1. **起動確認（`GpuMcuFsm::start`）**: AQL 投入前に `started = 2`（`kLaunchPending`）をセットし、デバイスが LDS 初期化完了後に `started = 1` を公開するまで最大 2,000 ms 待機する。未起動タイムアウト時は `poisoned_ = true` とする。
-2. **実行タイムアウト**: バッチデコードは 15 秒、MTP は 10 秒。超過または非ゼロ `rc` でランタイムを無効化し停止処理へ移行する。
-3. **停止確認とキュー排出（`GpuMcuFsm::stop`）**: `stop_requested = 1` を release 書込し、`started == 0` まで 5,000 ms 待機（失敗時は `poisoned_ = true` にしてさらに 5,000 ms 再試行、計最大 10 秒）。停止確認後、制御キューとワーカーキューへ `HSA_PACKET_TYPE_BARRIER_AND` + HSA シグナルを投入する `drain_after_producer_stop` で完全排出を確認する。
+2. **実行タイムアウト**　バッチデコードは 15 秒、単一系列 MTP は 10 秒、バッチ MTP は 20 秒。超過または非ゼロの結果コードで停止処理へ移行する。
+3. **停止確認とキュー排出（`GpuMcuFsm::stop`）**　ワーカーキューの完了シグナルを確保してから `stop_requested = 1` を release で公開する。制御 CTA は終了直前にワーカーキューへ `BARRIER_AND` を発行し、退役の目標位置と発行済みフラグを公開する。ホストは `started == 0` を最大 5 秒待ち、失敗時は `poisoned_ = true` にしてもう一度 5 秒待つ。続いて制御キューの排出とワーカー側の完了・退役を順に確認する。ワーカー側が未発行の場合のみ、停止確認後にホストが代わって発行する。
 4. **停止未確認時の解放拒否（多段保持）**:
    - `GpuMcuFsm::shutdown` / `~GpuMcuFsm`: 停止未確認なら一切解放せず早期リターン。
    - `McuBatchDecodeRuntime` / `McuMtpVerifyRuntime` / `McuBatchMtpRuntime` / `McuMoeDeviceRuntime`: `fsm.valid()` が真のままなら全 VRAM・コードオブジェクト・キュー・CU パーティション・ホスト構造体を保持。

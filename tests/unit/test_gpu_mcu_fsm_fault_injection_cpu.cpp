@@ -974,6 +974,7 @@ void test_pending_doorbell_and_epoch_wait_rescue(shelf_test::TestContext& ctx) {
         ops.load_write_index = [](void*) noexcept { return uint64_t{5253u}; };
         ops.ring_doorbell = [](void* p, uint64_t) noexcept {
             ++static_cast<FastState*>(p)->ring_calls;
+            return true;
         };
         ops.user_data = &st;
         ops.initial_kick_delay_us = 100u;
@@ -1002,6 +1003,7 @@ void test_pending_doorbell_and_epoch_wait_rescue(shelf_test::TestContext& ctx) {
             ++s->kicks;
             s->read = s->write;
             s->done = 37u;
+            return true;
         };
         ops.user_data = &st;
         ops.initial_kick_delay_us = 100u;
@@ -1033,6 +1035,7 @@ void test_pending_doorbell_and_epoch_wait_rescue(shelf_test::TestContext& ctx) {
         ops.load_write_index = [](void* p) noexcept { return static_cast<AdvancingState*>(p)->write; };
         ops.ring_doorbell = [](void* p, uint64_t) noexcept {
             ++static_cast<AdvancingState*>(p)->kicks;
+            return true;
         };
         ops.user_data = &st;
         ops.initial_kick_delay_us = 50u;
@@ -1046,6 +1049,22 @@ void test_pending_doorbell_and_epoch_wait_rescue(shelf_test::TestContext& ctx) {
     }
 
     {
+        uint32_t done = 0u;
+        mcu::GpuMcuEpochWaitOps ops{};
+        ops.user_data = &done;
+        ops.load_done = [](void* p) noexcept { return *static_cast<uint32_t*>(p); };
+        ops.load_read_index = [](void*) noexcept { return uint64_t{1u}; };
+        ops.load_write_index = [](void*) noexcept { return uint64_t{2u}; };
+        ops.ring_doorbell = [](void* p, uint64_t) noexcept {
+            *static_cast<uint32_t*>(p) = 1u;
+            return false;
+        };
+        uint32_t kicks = 99u;
+        ctx.check(mcu::gpu_mcu_wait_epoch_done_with_ops(1u, 100u, ops, &kicks).ok() &&
+                      kicks == 0u, "epoch_wait: recheck skipped notification is not a kick");
+    }
+
+    {
         struct StuckState {
             uint32_t kicks = 0u;
         } st;
@@ -1055,6 +1074,7 @@ void test_pending_doorbell_and_epoch_wait_rescue(shelf_test::TestContext& ctx) {
         ops.load_write_index = [](void*) noexcept { return uint64_t{2713u}; };
         ops.ring_doorbell = [](void* p, uint64_t) noexcept {
             ++static_cast<StuckState*>(p)->kicks;
+            return true;
         };
         ops.user_data = &st;
         ops.initial_kick_delay_us = 200u;
@@ -1090,6 +1110,7 @@ void test_pending_doorbell_and_epoch_wait_rescue(shelf_test::TestContext& ctx) {
         ops.load_write_index = [](void* p) noexcept { return static_cast<SlowKernelState*>(p)->write; };
         ops.ring_doorbell = [](void* p, uint64_t) noexcept {
             ++static_cast<SlowKernelState*>(p)->kicks;
+            return true;
         };
         ops.user_data = &st;
         ops.initial_kick_delay_us = 200u;

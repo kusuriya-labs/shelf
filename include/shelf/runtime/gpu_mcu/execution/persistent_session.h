@@ -38,7 +38,7 @@ struct GpuMcuEpochWaitOps {
     uint32_t (*load_done)(void* user_data) noexcept = nullptr;
     uint64_t (*load_read_index)(void* user_data) noexcept = nullptr;
     uint64_t (*load_write_index)(void* user_data) noexcept = nullptr;
-    void (*ring_doorbell)(void* user_data, uint64_t doorbell_value) noexcept = nullptr;
+    bool (*ring_doorbell)(void* user_data, uint64_t doorbell_value) noexcept = nullptr;
     void* user_data = nullptr;
     uint32_t initial_kick_delay_us = 500u;
     uint32_t retry_kick_interval_us = 5000u;
