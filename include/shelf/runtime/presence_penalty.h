@@ -11,15 +11,11 @@
 
 namespace shelf::runtime {
 
-inline constexpr uint32_t kMaxTransientPresenceTokens = 4u;
-
 struct PresenceRow {
     const uint32_t* presence_bitset = nullptr;
     float presence_penalty = 0.0f;
     uint32_t presence_row_begin = 0;
     uint32_t presence_spec_step = 0;
-    int32_t transient_tokens[kMaxTransientPresenceTokens] = {-1, -1, -1, -1};
-    uint32_t transient_token_count = 0u;
 };
 
 struct PresenceTokenUpdate {
@@ -30,7 +26,6 @@ struct PresenceTokenUpdate {
 struct PresenceSlotSyncState {
     uint32_t generation = 0u;
     uint32_t synced_count = 0u;
-    uint64_t prefix_hash = 0u;
 };
 
 struct PresenceSlotTransition {

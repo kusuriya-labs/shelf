@@ -1482,11 +1482,7 @@ Result<PendingBatch> submit_mtp_forward_tokens(
     hipStream_t stream,
     uint32_t staging_slot,
     const SamplingConfig* draft_sampling = nullptr,
-    uint64_t draft_sampling_index = 0u,
-    const int32_t* draft_presence_tokens = nullptr,
-    uint32_t draft_presence_token_count = 0u,
-    const int32_t* draft_transient_tokens = nullptr,
-    uint32_t draft_transient_token_count = 0u) {
+    uint64_t draft_sampling_index = 0u) {
     if (rows == 0u) {
         return Status::invalid_argument("mtp forward has no tokens", __FILE__, __LINE__);
     }
@@ -1505,19 +1501,13 @@ Result<PendingBatch> submit_mtp_forward_tokens(
         *drafter.sequence, requests, token_ptr, rows, prefix, 1u, compute_logits,
         true, execution_class, false, compute_logits ? draft_sampling : nullptr,
         draft_sampling_index, token_location);
-    if (compute_logits && draft_sampling != nullptr && draft_sampling->presence_penalty != 0.0f) {
-        requests[0].presence_tokens = draft_presence_tokens;
-        requests[0].presence_token_count = draft_presence_token_count;
-        requests[0].transient_presence_tokens = draft_transient_tokens;
-        requests[0].transient_presence_token_count = draft_transient_token_count;
-    }
     const bool all_ones = draft_window_mask_is_all_ones(drafter, prefix, rows);
     if (!all_ones) {
         Status mask = fill_draft_window_mask(drafter, prefix, rows, stream, staging_slot);
         if (!mask.ok()) return mask;
     }
     ::shelf::runtime::ExecuteBatchOptions options;
-    options.use_verify_graph = compute_logits && draft_sampling == nullptr && rows <= 64u;
+    options.use_verify_graph = compute_logits && rows <= 64u;
     options.mask_all_ones = all_ones;
     options.staging_slot = staging_slot & 1u;
     options.require_exact_logits = !compute_logits;
@@ -1533,17 +1523,11 @@ Result<BatchExecutionOutput> run_mtp_forward_tokens(
     bool compute_logits,
     hipStream_t stream,
     const SamplingConfig* draft_sampling = nullptr,
-    uint64_t draft_sampling_index = 0u,
-    const int32_t* draft_presence_tokens = nullptr,
-    uint32_t draft_presence_token_count = 0u,
-    const int32_t* draft_transient_tokens = nullptr,
-    uint32_t draft_transient_token_count = 0u) {
+    uint64_t draft_sampling_index = 0u) {
     if (drafter.peers.empty()) {
         auto pending = submit_mtp_forward_tokens(
             drafter, token_ptr, rows, token_location, prefix, compute_logits, stream, 0u,
-            draft_sampling, draft_sampling_index, draft_presence_tokens,
-            draft_presence_token_count, draft_transient_tokens,
-            draft_transient_token_count);
+            draft_sampling, draft_sampling_index);
         if (!pending.ok()) return pending.status();
         return complete_batch(draft_executor(drafter), std::move(pending.value()), stream);
     }
@@ -1566,12 +1550,6 @@ Result<BatchExecutionOutput> run_mtp_forward_tokens(
         *drafter.sequence, requests, token_ptr, rows, prefix, 1u, compute_logits,
         true, execution_class, false, compute_logits ? draft_sampling : nullptr,
         draft_sampling_index, token_location);
-    if (compute_logits && draft_sampling != nullptr && draft_sampling->presence_penalty != 0.0f) {
-        requests[0].presence_tokens = draft_presence_tokens;
-        requests[0].presence_token_count = draft_presence_token_count;
-        requests[0].transient_presence_tokens = draft_transient_tokens;
-        requests[0].transient_presence_token_count = draft_transient_token_count;
-    }
     const MtpShardedHeadInfo& sh_info = drafter.shared_draft != nullptr
         ? drafter.shared_draft->sharded_head
         : drafter.sharded_head;
@@ -1586,7 +1564,7 @@ Result<BatchExecutionOutput> run_mtp_forward_tokens(
         if (!mask.ok()) return mask;
     }
     ::shelf::runtime::ExecuteBatchOptions options;
-    options.use_verify_graph = compute_logits && draft_sampling == nullptr && rows <= 64u;
+    options.use_verify_graph = compute_logits && rows <= 64u;
     options.mask_all_ones = all_ones;
     options.require_exact_logits = !compute_logits;
     if (drafter.tp_hook == nullptr) {
@@ -1635,17 +1613,11 @@ Result<BatchExecutionOutput> run_mtp_forward(MtpDrafter& drafter,
                                              bool compute_logits,
                                              hipStream_t stream,
                                              const SamplingConfig* draft_sampling = nullptr,
-                                             uint64_t draft_sampling_index = 0u,
-                                             const int32_t* draft_presence_tokens = nullptr,
-                                             uint32_t draft_presence_token_count = 0u,
-                                             const int32_t* draft_transient_tokens = nullptr,
-                                             uint32_t draft_transient_token_count = 0u) {
+                                             uint64_t draft_sampling_index = 0u) {
     return run_mtp_forward_tokens(
         drafter, tokens.data(), static_cast<uint32_t>(tokens.size()),
         ::shelf::runtime::TokenIdsLocation::Host, prefix, compute_logits, stream,
-        draft_sampling, draft_sampling_index, draft_presence_tokens,
-        draft_presence_token_count, draft_transient_tokens,
-        draft_transient_token_count);
+        draft_sampling, draft_sampling_index);
 }
 
 MtpGdnRankState rank0_state_view(const MtpDrafter& drafter) {
@@ -3785,14 +3757,18 @@ Result<MtpDraftResult> mtp_draft(
     const MtpShardedHeadInfo& draft_sh = drafter.shared_draft != nullptr
         ? drafter.shared_draft->sharded_head
         : drafter.sharded_head;
-    const bool aligned_draft =
-        !draft_sh.enabled && drafter_needs_aligned_execution(drafter.sampling, coupling_policy);
+    const bool coupled_draft =
+        !draft_sh.enabled && drafter_needs_gumbel_coupling(drafter.sampling, coupling_policy);
+    const SamplingConfig draft_sampling =
+        coupled_draft ? build_gumbel_drafter_sampling(drafter.sampling, coupling_policy)
+                      : SamplingConfig{};
+    const SamplingConfig* draft_sampling_ptr = coupled_draft ? &draft_sampling : nullptr;
     if (precomputed_drafts != nullptr) {
         auto first = run_mtp_forward(drafter, first_pass, drafter.last_position, false,
                                      stream);
         if (!first.ok()) return first.status();
         std::copy_n(precomputed_drafts, drafts, result.proposals.begin());
-    } else if (!aligned_draft && mtp_multi_rank_async_enabled() &&
+    } else if (!coupled_draft && mtp_multi_rank_async_enabled() &&
                !drafter.peers.empty() && !draft_executor(drafter).cpu_moe &&
                (draft_executor(drafter).tp_schedules.empty() ||
                 draft_executor(drafter).tp_barrier != nullptr ||
@@ -3863,7 +3839,7 @@ Result<MtpDraftResult> mtp_draft(
         Status st = run_multi_rank_async_draft_pipeline(plan);
         if (!st.ok()) return st;
         std::copy_n(drafter.proposals_pinned, drafts, result.proposals.begin());
-    } else if (!aligned_draft && drafter.peers.empty() && !draft_executor(drafter).cpu_moe &&
+    } else if (drafter.peers.empty() && !draft_executor(drafter).cpu_moe &&
                drafter.draft_step_tokens_device != nullptr &&
                drafter.proposals_pinned != nullptr &&
                !(boundary != nullptr && boundary->capture != nullptr &&
@@ -3885,7 +3861,8 @@ Result<MtpDraftResult> mtp_draft(
         auto first_pending = submit_mtp_forward_tokens(
             drafter, first_pass.data(), prefix_rows,
             ::shelf::runtime::TokenIdsLocation::Host, drafter.last_position, true,
-            stream, 0u);
+            stream, 0u, draft_sampling_ptr,
+            coupled_draft ? spec_step_sample_index(drafter.sample_index, 0u) : 0u);
         if (!first_pending.ok()) {
             (void)hipStreamSynchronize(stream);
             return first_pending.status();
@@ -3945,7 +3922,8 @@ Result<MtpDraftResult> mtp_draft(
                 const uint32_t slot_idx = i & 1u;
                 auto step_pending = submit_mtp_forward_tokens(
                     drafter, step_dev, 1u, ::shelf::runtime::TokenIdsLocation::Device,
-                    position + i - 1u, true, stream, slot_idx);
+                    position + i - 1u, true, stream, slot_idx, draft_sampling_ptr,
+                    coupled_draft ? spec_step_sample_index(drafter.sample_index, i) : 0u);
                 if (!step_pending.ok()) return step_pending.status();
                 const int32_t* di_sampled =
                     step_pending.value().output.sampled_tokens.data<int32_t>();
@@ -4012,11 +3990,12 @@ Result<MtpDraftResult> mtp_draft(
             std::copy_n(pinned, drafts, result.proposals.begin());
         }
         pipeline.completed = true;
-    } else if (!aligned_draft && drafts > 1u && drafter.peers.empty() &&
+    } else if (drafts > 1u && drafter.peers.empty() &&
                drafter.draft_proposals_device != nullptr &&
                drafter.draft_step_tokens_device != nullptr) {
-        auto first = run_mtp_forward(drafter, first_pass, drafter.last_position, true,
-                                     stream);
+        auto first = run_mtp_forward(
+            drafter, first_pass, drafter.last_position, true, stream, draft_sampling_ptr,
+            coupled_draft ? spec_step_sample_index(drafter.sample_index, 0u) : 0u);
         if (!first.ok()) return first.status();
         int32_t* prop_dev = drafter.draft_proposals_device;
         int32_t* step_dev = drafter.draft_step_tokens_device;
@@ -4041,7 +4020,8 @@ Result<MtpDraftResult> mtp_draft(
         for (uint32_t i = 1u; i < drafts; ++i) {
             auto step = run_mtp_forward_tokens(
                 drafter, step_dev, 1u, ::shelf::runtime::TokenIdsLocation::Device,
-                position + i - 1u, true, stream);
+                position + i - 1u, true, stream, draft_sampling_ptr,
+                coupled_draft ? spec_step_sample_index(drafter.sample_index, i) : 0u);
             if (!step.ok()) return step.status();
             err = hipMemcpyAsync(
                 prop_dev + i, step.value().sampled_tokens.data<int32_t>(), sizeof(int32_t),
@@ -4071,20 +4051,9 @@ Result<MtpDraftResult> mtp_draft(
                                      __FILE__, __LINE__);
         }
     } else {
-        const SamplingConfig draft_sampling =
-            aligned_draft ? build_aligned_drafter_sampling(drafter.sampling, coupling_policy)
-                          : SamplingConfig{};
-        const SamplingConfig* draft_sampling_ptr = aligned_draft ? &draft_sampling : nullptr;
-        const bool track_draft_presence =
-            aligned_draft && draft_sampling.presence_penalty != 0.0f;
-        const int32_t* committed_presence =
-            track_draft_presence ? drafter.presence_tokens : nullptr;
-        const uint32_t committed_presence_count =
-            track_draft_presence ? drafter.presence_token_count : 0u;
         auto first = run_mtp_forward(
             drafter, first_pass, drafter.last_position, true, stream, draft_sampling_ptr,
-            aligned_draft ? spec_step_sample_index(drafter.sample_index, 0u) : 0u,
-            committed_presence, committed_presence_count, nullptr, 0u);
+            coupled_draft ? spec_step_sample_index(drafter.sample_index, 0u) : 0u);
         if (!first.ok()) return first.status();
         auto first_sampled = copy_sampled_token(first.value().sampled_tokens, stream);
         if (!first_sampled.ok()) return first_sampled.status();
@@ -4098,10 +4067,7 @@ Result<MtpDraftResult> mtp_draft(
             std::vector<int32_t> step_tokens{result.proposals[i - 1u]};
             auto step = run_mtp_forward(
                 drafter, step_tokens, position + i - 1u, true, stream, draft_sampling_ptr,
-                aligned_draft ? spec_step_sample_index(drafter.sample_index, i) : 0u,
-                committed_presence, committed_presence_count,
-                track_draft_presence ? result.proposals.data() : nullptr,
-                track_draft_presence ? i : 0u);
+                coupled_draft ? spec_step_sample_index(drafter.sample_index, i) : 0u);
             if (!step.ok()) return step.status();
             auto sampled = copy_sampled_token(step.value().sampled_tokens, stream);
             if (!sampled.ok()) return sampled.status();
@@ -4430,18 +4396,6 @@ Result<MtpIterationOutput> mtp_spec_step(
         if (neural_k != 0u) {
             copy_prep = matcher->prepare_single_mtp_copy(
                 limit, neural_k, drafter.sampling.temperature != 0.0f);
-            const SpecCouplingPolicy ngram_policy = resolve_spec_coupling_policy();
-            if (ngram_policy.drafter_penalty_align && copy_prep.skip_drafter) {
-                filter_ngram_proposal_for_penalties(
-                    copy_prep.direct, ngram_policy, drafter.sampling,
-                    std::span<const int32_t>(drafter.presence_tokens,
-                                             drafter.presence_tokens ? drafter.presence_token_count : 0u),
-                    logit_bias_host_entries(), nullptr,
-                    static_cast<uint32_t>(drafter.geometry.vocab_size), true);
-                if (!copy_prep.direct.hit || copy_prep.direct.count < neural_k) {
-                    copy_prep.skip_drafter = false;
-                }
-            }
             if (copy_prep.skip_drafter) {
                 active_precomputed = copy_prep.direct.tokens.data();
                 precomputed_count = copy_prep.direct.count;
@@ -5217,12 +5171,12 @@ Status mtp_draft_batch(
     }
 
     const SpecCouplingPolicy coupling_policy = resolve_spec_coupling_policy();
-    bool any_aligned_draft = false;
+    bool any_coupled_draft = false;
     if (!context.shared_draft->sharded_head.enabled) {
         for (std::size_t i : active) {
             if (slots[i].precomputed_drafts == nullptr &&
-                drafter_needs_aligned_execution(slots[i].drafter->sampling, coupling_policy)) {
-                any_aligned_draft = true;
+                drafter_needs_gumbel_coupling(slots[i].drafter->sampling, coupling_policy)) {
+                any_coupled_draft = true;
                 break;
             }
         }
@@ -5259,18 +5213,10 @@ Status mtp_draft_batch(
             req.compute_logits = compute_logits;
             req.sample = compute_logits;
             req.num_output_rows = 1u;
-            if (any_aligned_draft && compute_logits &&
-                drafter_needs_aligned_execution(d.sampling, coupling_policy)) {
-                req.sampling = build_aligned_drafter_sampling(d.sampling, coupling_policy);
+            if (any_coupled_draft && compute_logits &&
+                drafter_needs_gumbel_coupling(d.sampling, coupling_policy)) {
+                req.sampling = build_gumbel_drafter_sampling(d.sampling, coupling_policy);
                 req.sampling_index = spec_step_sample_index(d.sample_index, depth_idx);
-                if (req.sampling.presence_penalty != 0.0f) {
-                    req.presence_tokens = d.presence_tokens;
-                    req.presence_token_count = d.presence_token_count;
-                    if (depth_idx > 0u) {
-                        req.transient_presence_tokens = plans[i].proposals.data();
-                        req.transient_presence_token_count = depth_idx;
-                    }
-                }
             }
             requests.push_back(req);
             token_begin += depth_row_counts[b];
@@ -5340,8 +5286,7 @@ Status mtp_draft_batch(
             !force_prefill || depth_active.size() <= 4u || mtp_draft0_graph_enabled();
         options = ::shelf::runtime::ExecuteBatchOptions{};
         options.use_verify_graph =
-            compute_logits && !any_aligned_draft && allow_graph && token_count <= 64u &&
-            depth_active.size() <= 16u;
+            compute_logits && allow_graph && token_count <= 64u && depth_active.size() <= 16u;
         options.mask_all_ones = all_ones;
         options.staging_slot = staging_slot & 1u;
         options.require_exact_logits = !compute_logits;
@@ -5355,13 +5300,14 @@ Status mtp_draft_batch(
                             const std::vector<uint32_t>& depth_prefixes,
                             bool force_prefill,
                             bool compute_logits,
-                            uint32_t staging_slot) -> Result<PendingBatch> {
+                            uint32_t staging_slot,
+                            uint32_t depth_idx = 0u) -> Result<PendingBatch> {
         ScheduledBatch batch;
         ::shelf::runtime::ExecuteBatchOptions options;
         Status built = build_depth_batch(depth_active, token_ptr, token_count, token_location,
                                          depth_row_counts, depth_prefixes, force_prefill,
                                          compute_logits, staging_slot, sc.draft_requests,
-                                         batch, options);
+                                         batch, options, depth_idx);
         if (!built.ok()) return built;
         return submit_batch(executor, batch, stream, options);
     };
@@ -5449,7 +5395,7 @@ Status mtp_draft_batch(
     const bool all_single_row = std::all_of(
         row_counts.begin(), row_counts.end(), [](uint32_t r) { return r == 1u; });
     const bool multi_rank_pipeline =
-        !any_aligned_draft &&
+        !any_coupled_draft &&
         mtp_multi_rank_async_enabled() &&
         !all_precomputed && !any_precomputed && uniform_drafts &&
         !any_boundary_due && !executor.cpu_moe &&
@@ -5544,7 +5490,6 @@ Status mtp_draft_batch(
         return Status::make_ok();
     }
     const bool device_pipeline =
-        !any_aligned_draft &&
         !all_precomputed && !any_precomputed && uniform_drafts &&
         context.peer_shared_drafts.empty() &&
         context.shared_draft->draft_proposals_device != nullptr &&
@@ -5570,7 +5515,7 @@ Status mtp_draft_batch(
         auto first_pending = submit_depth(
             active, tokens.data(), static_cast<uint32_t>(tokens.size()),
             ::shelf::runtime::TokenIdsLocation::Host, row_counts, prefixes,
-            !all_single_row, true, 0u);
+            !all_single_row, true, 0u, 0u);
         if (!first_pending.ok()) {
             (void)hipStreamSynchronize(stream);
             return first_pending.status();
@@ -5669,7 +5614,7 @@ Status mtp_draft_batch(
                 auto depth_pending = submit_depth(
                     active, step_dev, static_cast<uint32_t>(active.size()),
                     ::shelf::runtime::TokenIdsLocation::Device, row_counts, prefixes,
-                    false, true, slot_idx);
+                    false, true, slot_idx, depth);
                 if (!depth_pending.ok()) return depth_pending.status();
                 ++draft_forwards;
                 const int32_t* dd_sampled =
@@ -5821,7 +5766,8 @@ Status mtp_draft_batch(
                 }
                 auto sampled = execute_depth(
                     active, step_dev, static_cast<uint32_t>(active.size()),
-                    ::shelf::runtime::TokenIdsLocation::Device, row_counts, prefixes, false);
+                    ::shelf::runtime::TokenIdsLocation::Device, row_counts, prefixes, false, true,
+                    depth);
                 if (!sampled.ok()) return sampled.status();
                 ++draft_forwards;
                 err = hipMemcpyAsync(

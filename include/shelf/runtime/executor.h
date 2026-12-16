@@ -847,11 +847,6 @@ struct QsaSpecReplayRequest {
 Status replay_qsa_spec_state(Executor& executor, const QsaSpecReplayRequest& request,
                              hipStream_t stream);
 
-Status sync_executor_presence_bitsets(
-    Executor& executor,
-    std::span<const ::shelf::scheduling::ScheduledRequest> requests,
-    hipStream_t stream);
-
 Result<PendingBatch> submit_batch(
     Executor& executor,
     const ScheduledBatch& batch,

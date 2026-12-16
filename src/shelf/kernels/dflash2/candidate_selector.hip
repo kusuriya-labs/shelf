@@ -72,22 +72,6 @@ __device__ __forceinline__ void report_invalid_binding(uint32_t* error_word) {
               static_cast<uint32_t>(::shelf::runtime::ProgramStatus::INVALID_BINDING));
 }
 
-__device__ __forceinline__ const ::shelf::runtime::LogitBiasEntry* selector_find_bias(
-    const ::shelf::runtime::LogitBiasEntry* entries,
-    uint32_t count,
-    uint32_t token) {
-    if (entries == nullptr || count == 0u) return nullptr;
-    uint32_t lo = 0u;
-    uint32_t hi = count;
-    while (lo < hi) {
-        const uint32_t mid = lo + ((hi - lo) >> 1u);
-        if (entries[mid].token_id < token) lo = mid + 1u;
-        else hi = mid;
-    }
-    if (lo < count && entries[lo].token_id == token) return entries + lo;
-    return nullptr;
-}
-
 __device__ __forceinline__ void candidate_selector_body(
     const bf16* hidden_proj,
     const int32_t* topk_ids,
@@ -217,13 +201,11 @@ __device__ __forceinline__ void candidate_selector_body(
     }
 }
 
-__device__ __forceinline__ int32_t selector_pick_aligned_row(
+__device__ __forceinline__ int32_t selector_pick_gumbel_row(
     const int32_t* row_topk_ids,
     const float* row_topk_logits,
     const float* partial,
     uint32_t per_candidate,
-    const int32_t* prev_tokens,
-    uint32_t prev_count,
     float* row_output_scores,
     uint32_t top_k,
     uint32_t vocab_size,
@@ -242,37 +224,7 @@ __device__ __forceinline__ int32_t selector_pick_aligned_row(
             if (row_output_scores != nullptr) row_output_scores[j] = -INFINITY;
             continue;
         }
-        float score = row_topk_logits[j] + partial[j * per_candidate];
-        if (sampling.penalty_align != 0u) {
-            const uint32_t utok = static_cast<uint32_t>(token);
-            const auto* bias = selector_find_bias(
-                sampling.logit_bias_entries, sampling.logit_bias_count, utok);
-            if (bias != nullptr) {
-                if (bias->bias <= ::shelf::runtime::kLogitBiasHardBanThreshold ||
-                    (isinf(bias->bias) && bias->bias < 0.0f)) {
-                    score = -INFINITY;
-                } else if (isfinite(score)) {
-                    score += bias->bias;
-                }
-            }
-            if (sampling.presence_penalty != 0.0f && isfinite(score)) {
-                bool present = false;
-                if (sampling.presence_bitset != nullptr &&
-                    (utok >> 5u) < sampling.presence_vocab_words) {
-                    present = (sampling.presence_bitset[utok >> 5u] &
-                               (1u << (utok & 31u))) != 0u;
-                }
-                if (!present && prev_tokens != nullptr) {
-                    for (uint32_t prev = 0u; prev < prev_count; ++prev) {
-                        if (prev_tokens[prev] == token) {
-                            present = true;
-                            break;
-                        }
-                    }
-                }
-                if (present) score -= sampling.presence_penalty;
-            }
-        }
+        const float score = row_topk_logits[j] + partial[j * per_candidate];
         if (row_output_scores != nullptr) row_output_scores[j] = score;
         if (isfinite(score)) {
             cand_scores[valid_count] = score;
@@ -440,11 +392,10 @@ __global__ void dflash2_candidate_selector_aligned_kernel(AlignedSelectorArgs ar
             __syncthreads();
         }
         if (tid == 0u) {
-            args.output_tokens[row] = selector_pick_aligned_row(
+            args.output_tokens[row] = selector_pick_gumbel_row(
                 args.topk_ids + static_cast<std::size_t>(row) * top_k,
                 args.topk_logits + static_cast<std::size_t>(row) * top_k,
                 partial, per_candidate,
-                args.output_tokens, row,
                 args.output_scores != nullptr ? args.output_scores + static_cast<std::size_t>(row) * top_k : nullptr,
                 top_k, vocab_size, args.error_word, args.sampling,
                 args.sampling.sample_index + static_cast<uint64_t>(row),
@@ -647,9 +598,9 @@ hipError_t launch_dflash2_candidate_selector(
         static_cast<uint32_t>(args.anchor_token) >= args.vocab_size)) {
         return hipErrorInvalidValue;
     }
-    const bool aligned_sampling =
-        args.sampling.coupling_mode != 0u || args.sampling.penalty_align != 0u;
-    if (aligned_sampling && args.row_predecessors == nullptr) {
+    const bool gumbel_sampling =
+        args.sampling.coupling_mode != 0u && args.sampling.temperature > 0.0f;
+    if (gumbel_sampling && args.row_predecessors == nullptr) {
         AlignedSelectorArgs kargs{
             reinterpret_cast<const bf16*>(args.hidden_proj),
             args.topk_ids,

@@ -2449,7 +2449,7 @@ Status dflash2_propose_cached(
     }
     const uint32_t block_rows = num_drafts + 1u;
     const bool sampling_active = sampling != nullptr &&
-        (sampling->coupling_mode != 0u || sampling->penalty_align != 0u);
+        sampling->coupling_mode != 0u && sampling->temperature > 0.0f;
 #ifdef SHELF_HIP_GRAPH
     if (!sampling_active && executor.proposal_graph_enabled &&
         executor.proposal_distributor == nullptr && executor.target_embed_tokens != nullptr &&
@@ -2596,8 +2596,8 @@ Status dflash2_propose_batch(
     }();
     bool any_sampling_hint = false;
     for (uint32_t i = 0u; i < request_count; ++i) {
-        if (requests[i].sampling.coupling_mode != 0u ||
-            requests[i].sampling.penalty_align != 0u) {
+        if (requests[i].sampling.coupling_mode != 0u &&
+            requests[i].sampling.temperature > 0.0f) {
             any_sampling_hint = true;
             break;
         }

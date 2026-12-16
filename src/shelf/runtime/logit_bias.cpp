@@ -37,7 +37,6 @@ struct LogitBiasDeviceTable {
 struct LogitBiasTables {
     uint32_t entry_count = 0u;
     std::size_t vocab_size = 0u;
-    std::vector<LogitBiasEntry> host_entries;
     std::vector<std::unique_ptr<LogitBiasDeviceTable>> devices;
 };
 
@@ -215,7 +214,6 @@ Result<LogitBiasHandle> acquire_logit_bias_tables(const std::string& path,
     if (!st.ok()) return st;
     tables->entry_count = static_cast<uint32_t>(entries.size());
     tables->vocab_size = vocab_size;
-    tables->host_entries = entries;
     if (entries.empty()) {
         return LogitBiasHandle(std::move(tables));
     }
@@ -293,11 +291,6 @@ const LogitBiasEntry* logit_bias_device_entries() noexcept {
 
 uint32_t logit_bias_entry_count() noexcept {
     return active_logit_bias ? active_logit_bias->entry_count : 0u;
-}
-
-std::span<const LogitBiasEntry> logit_bias_host_entries() noexcept {
-    if (!active_logit_bias) return {};
-    return active_logit_bias->host_entries;
 }
 
 }

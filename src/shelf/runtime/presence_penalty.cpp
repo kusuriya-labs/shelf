@@ -6,26 +6,6 @@
 
 namespace shelf::runtime {
 
-namespace {
-
-constexpr uint64_t kPresenceHashSeed = 0xcbf29ce484222325ull;
-constexpr uint64_t kPresenceHashPrime = 0x100000001b3ull;
-
-uint64_t presence_hash_step(uint64_t h, int32_t token) noexcept {
-    h ^= static_cast<uint32_t>(token);
-    return h * kPresenceHashPrime;
-}
-
-uint64_t presence_hash_prefix(const int32_t* tokens, uint32_t count) noexcept {
-    uint64_t h = kPresenceHashSeed;
-    for (uint32_t i = 0u; i < count; ++i) {
-        h = presence_hash_step(h, tokens[i]);
-    }
-    return h;
-}
-
-}  // namespace
-
 bool batch_has_presence_penalty(
     std::span<const ::shelf::scheduling::ScheduledRequest> requests) noexcept {
     for (const auto& req : requests) {
@@ -75,39 +55,22 @@ Status plan_presence_sync(
 
         const uint32_t slot = req.handle.slot;
         PresenceSlotSyncState st = current_states[slot];
-        bool needs_clear =
-            st.generation != req.handle.generation ||
-            req.presence_token_count < st.synced_count;
-        if (!needs_clear && st.synced_count > 0u) {
-            const uint64_t cur_prefix_hash =
-                presence_hash_prefix(req.presence_tokens, st.synced_count);
-            if (cur_prefix_hash != st.prefix_hash) {
-                needs_clear = true;
-            }
-        }
-        if (needs_clear) {
+        if (st.generation != req.handle.generation ||
+            req.presence_token_count < st.synced_count) {
             out_plan.clear_slots.push_back(slot);
             st.generation = req.handle.generation;
             st.synced_count = 0u;
-            st.prefix_hash = kPresenceHashSeed;
-        } else if (st.synced_count == 0u) {
-            st.prefix_hash = kPresenceHashSeed;
         }
 
-        uint64_t next_hash = st.prefix_hash;
         for (uint32_t k = st.synced_count; k < req.presence_token_count; ++k) {
             const int32_t tid = req.presence_tokens[k];
-            next_hash = presence_hash_step(next_hash, tid);
             if (tid >= 0 && static_cast<uint32_t>(tid) < vocab_size) {
                 out_plan.updates.push_back(PresenceTokenUpdate{slot, static_cast<uint32_t>(tid)});
             }
         }
-        if (needs_clear ||
-            current_states[slot].generation != st.generation ||
-            current_states[slot].synced_count != req.presence_token_count ||
-            current_states[slot].prefix_hash != next_hash) {
+        if (current_states[slot].generation != st.generation ||
+            current_states[slot].synced_count != req.presence_token_count) {
             st.synced_count = req.presence_token_count;
-            st.prefix_hash = next_hash;
             out_plan.transitions.push_back({slot, st});
         }
     }
@@ -237,24 +200,6 @@ void apply_presence_penalty_host(
                         row_logits[utid] -= penalty;
                     }
                 }
-            }
-        }
-        const uint32_t transient_n =
-            std::min(sp.transient_token_count, kMaxTransientPresenceTokens);
-        for (uint32_t t = 0u; t < transient_n; ++t) {
-            const int32_t tid = sp.transient_tokens[t];
-            if (tid < 0 || static_cast<uint32_t>(tid) >= vocab_size) continue;
-            const uint32_t utid = static_cast<uint32_t>(tid);
-            if ((sp.presence_bitset[utid >> 5] & (1u << (utid & 31u))) != 0u) continue;
-            bool dup = false;
-            for (uint32_t prev = 0u; prev < t; ++prev) {
-                if (sp.transient_tokens[prev] == tid) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) {
-                row_logits[utid] -= penalty;
             }
         }
     }

@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <span>
 #include <string>
 #include <vector>
 
@@ -48,6 +47,5 @@ bool logit_bias_applies_to_vocab(uint32_t vocab_size) noexcept;
 const LogitBiasEntry* logit_bias_device_entries() noexcept;
 const LogitBiasEntry* logit_bias_device_entries_for_device(int device_id) noexcept;
 uint32_t logit_bias_entry_count() noexcept;
-std::span<const LogitBiasEntry> logit_bias_host_entries() noexcept;
 
 }
