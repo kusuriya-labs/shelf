@@ -12,6 +12,7 @@
 #include <shelf/runtime/gpu_mcu/mcu_policy.h>
 #include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h>
 #include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/runtime/spec_sampling_coupling.h>
 
 #include <nlohmann/json.hpp>
 
@@ -331,6 +332,7 @@ struct McuMtpVerifyRuntime {
     uint32_t* sampling_presence_bitset = nullptr;
     uint32_t sampling_presence_bitset_words = 8192u;
     float* sampling_cand_logits = nullptr;
+    float* draft_cand_logits = nullptr;
     mcu::McuMultiWgpSamplingScratch* multi_wgp_scratch = nullptr;
     bool check_sampling = false;
     uint32_t* dfa_transitions_dev = nullptr;
@@ -486,6 +488,8 @@ struct McuMtpVerifyRuntime {
                       sampling_presence_bitset_words * sizeof(uint32_t))) != hipSuccess ||
             (alloc_err = hipMalloc(reinterpret_cast<void**>(&sampling_cand_logits),
                       (check_sampling ? 260u : 4u) * 262144u * sizeof(float))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&draft_cand_logits),
+                      262144u * sizeof(float))) != hipSuccess ||
             (alloc_err = hipMalloc(reinterpret_cast<void**>(&multi_wgp_scratch),
                       sizeof(mcu::McuMultiWgpSamplingScratch))) != hipSuccess ||
             (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_ngram_ring), mcu::kMcuShadowNgramRingCap * sizeof(int32_t))) != hipSuccess ||
@@ -763,6 +767,7 @@ struct McuMtpVerifyRuntime {
         free_dev(sampling_history_ring);
         free_dev(sampling_presence_bitset);
         free_dev(sampling_cand_logits);
+        free_dev(draft_cand_logits);
         free_dev(multi_wgp_scratch);
         free_dev(dfa_transitions_dev);
         free_dev(dfa_token_to_class_dev);
@@ -1144,6 +1149,45 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     const uint32_t hidden = lm_w->cols;
     const uint32_t hot = std::min(ctx.head_screen_hot, vocab / 128u);
     if (hot == 0u || vocab > 262144u) return false;
+
+    mcu::sampling::InWgpDryConfig active_dry{};
+    if (tail->in_wgp_dry_config != nullptr) {
+        active_dry = *static_cast<const mcu::sampling::InWgpDryConfig*>(tail->in_wgp_dry_config);
+    } else if (rt->serve_sampling.active && rt->serve_sampling.allow_env_dry) {
+        active_dry = read_env_dry_config();
+    }
+    mcu::sampling::InWgpStochasticConfig active_stoch{};
+    if (rt->serve_sampling.active) {
+        active_stoch.temperature = rt->serve_sampling.temperature;
+        active_stoch.top_p = rt->serve_sampling.top_p;
+        active_stoch.min_p = rt->serve_sampling.min_p;
+        active_stoch.top_k = rt->serve_sampling.top_k;
+        active_stoch.seed = rt->serve_sampling.seed;
+        active_stoch.sample_index = rt->serve_sampling.sample_index;
+    }
+    mcu::sampling::InWgpDfaDesc host_dfa{};
+    const uint32_t active_dfa_version = tail->dfa_upload_version;
+    const uint32_t active_dfa_state = tail->dfa_start_state;
+    if (tail->in_wgp_dfa_desc != nullptr) {
+        host_dfa = *static_cast<const mcu::sampling::InWgpDfaDesc*>(tail->in_wgp_dfa_desc);
+    }
+    const bool use_in_wgp_sampling =
+        !mcu::sampling::in_wgp_is_finite_f32(active_stoch.temperature) ||
+        active_stoch.temperature != 0.0f ||
+        tail->presence_penalty != 0.0f ||
+        tail->frequency_penalty != 0.0f ||
+        tail->repetition_penalty != 1.0f ||
+        active_dry.enabled != 0u ||
+        host_dfa.enabled != 0u ||
+        tail->unsupported_constraints;
+    const auto coupling_policy = ::shelf::runtime::resolve_spec_coupling_policy();
+    const bool use_draft_gumbel_coupling =
+        use_in_wgp_sampling && auto_loop && rt->draft_cand_logits != nullptr &&
+        mcu::sampling::in_wgp_gumbel_coupling_eligible(
+            active_stoch.temperature, active_stoch.top_k,
+            host_dfa.enabled != 0u, active_dry.enabled != 0u,
+            rt->check_sampling, coupling_policy.is_off());
+
     static const uint32_t draft_hot_cap = [] {
         const char* env = std::getenv("SHELF_MCU_DRAFT_HOT");
         if (env != nullptr && env[0] != '\0') {
@@ -1193,12 +1237,16 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             ? std::min(elastic_k_cfg, max_rows_cap - 1u)
             : tail->drafts;
     const uint32_t peak_verify_rows = elastic_max_drafts + 1u;
+    const bool use_hot_vocab = draft_hot_vocab_enabled && !use_draft_gumbel_coupling;
     const uint32_t draft_hs_hot = std::min(
         vocab / 128u,
-        std::max(draft_hot, draft_hot_vocab_enabled ? draft_hot_vocab_blocks : 0u));
+        std::max(draft_hot,
+                 use_draft_gumbel_coupling ? hot : (use_hot_vocab ? draft_hot_vocab_blocks : 0u)));
     const uint32_t max_unique = std::min(peak_verify_rows * hot, vocab / 128u);
     if (max_unique > 512u) return false;
-    const std::size_t need_scratch = krn::head_screen_scratch_bytes(peak_verify_rows, vocab, hidden, hot);
+    const std::size_t need_scratch = std::max(
+        krn::head_screen_scratch_bytes(peak_verify_rows, vocab, hidden, hot),
+        krn::head_screen_scratch_bytes(1u, vocab, hidden, draft_hs_hot));
     if (need_scratch == 0u || need_scratch > rt->hs_scratch_bytes) return false;
 
     McuMtpVerifyPayload& p = *rt->host_payload_staging;
@@ -1334,12 +1382,14 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             ha.hot = draft_hs_hot;
             ha.max_unique = draft_hs_hot;
             ha.prune_cfg = draft_prune_cfg;
+            ha.full_logits = use_draft_gumbel_coupling ? rt->draft_cand_logits : nullptr;
+            ha.full_logits_use_screen = use_draft_gumbel_coupling ? 1u : 0u;
         };
         fill_draft_head(p.draft0_head_args, rt->dev_draft0_final_out);
         fill_draft_head(p.draft1_head_args, rt->dev_draft1_final_out);
         fill_draft_head(p.draft2_head_args, rt->dev_draft0_final_out);
 
-        if (draft_hot_vocab_enabled) {
+        if (use_hot_vocab) {
             const uint32_t nb = vocab >> 7u;
             const uint32_t cap = std::min(draft_hot_vocab_blocks, std::min(nb, mcu::kMcuDraftHotMaxBlocks));
             p.hot_vocab.enabled = 1u;
@@ -1599,13 +1649,15 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             sa.prev_full_accept_ptr = &rt->dev_payload->prev_full_accept;
             sa.dyn_k_enabled = dyn_k_enabled ? 1u : 0u;
             sa.draft_hot_fallback = draft_hs_hot;
-            sa.hot_vocab = draft_hot_vocab_enabled ? &rt->dev_payload->hot_vocab : nullptr;
+            sa.hot_vocab = use_hot_vocab ? &rt->dev_payload->hot_vocab : nullptr;
             sa.hs_unique_blocks = hs1_ub;
             sa.hs_row_masks = hs1_rm;
             sa.hs_unique_count = hs1_uc;
             sa.loop_step_ptr = &rt->dev_payload->draft_loop_step;
             sa.ping_wide_out = rt->dev_draft0_wide_out;
             sa.pong_wide_out = rt->dev_draft1_wide_out;
+            sa.draft_cand_logits = use_draft_gumbel_coupling ? rt->draft_cand_logits : nullptr;
+            sa.draft_gumbel_coupling = use_draft_gumbel_coupling ? 1u : 0u;
         };
 
         fill_step_common(p.draft0_step_args);
@@ -1896,7 +1948,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     p.accept_args.loop_mode = auto_loop ? 1u : 0u;
     p.accept_args.rollback_pending_ptr = auto_loop ? &rt->dev_payload->rollback_pending_flag : nullptr;
     p.accept_args.hot_vocab =
-        (auto_loop && draft_hot_vocab_enabled) ? &rt->dev_payload->hot_vocab : nullptr;
+        (auto_loop && use_hot_vocab) ? &rt->dev_payload->hot_vocab : nullptr;
     p.accept_args.draft_loop_step_ptr = auto_loop ? &rt->dev_payload->draft_loop_step : nullptr;
     p.accept_args.prev_full_accept_ptr = auto_loop ? &rt->dev_payload->prev_full_accept : nullptr;
     p.accept_args.base_drafts = tail->drafts;
@@ -1910,38 +1962,6 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         p.accept_args.gdn_pp_vheads = 32u;
         p.accept_args.gdn_pp_enabled = 1u;
     }
-
-    mcu::sampling::InWgpDryConfig active_dry{};
-    if (tail->in_wgp_dry_config != nullptr) {
-        active_dry = *static_cast<const mcu::sampling::InWgpDryConfig*>(tail->in_wgp_dry_config);
-    } else if (rt->serve_sampling.active && rt->serve_sampling.allow_env_dry) {
-        active_dry = read_env_dry_config();
-    }
-    mcu::sampling::InWgpStochasticConfig active_stoch{};
-    if (rt->serve_sampling.active) {
-        active_stoch.temperature = rt->serve_sampling.temperature;
-        active_stoch.top_p = rt->serve_sampling.top_p;
-        active_stoch.min_p = rt->serve_sampling.min_p;
-        active_stoch.top_k = rt->serve_sampling.top_k;
-        active_stoch.seed = rt->serve_sampling.seed;
-        active_stoch.sample_index = rt->serve_sampling.sample_index;
-    }
-    mcu::sampling::InWgpDfaDesc host_dfa{};
-    const uint32_t active_dfa_version = tail->dfa_upload_version;
-    const uint32_t active_dfa_state = tail->dfa_start_state;
-    if (tail->in_wgp_dfa_desc != nullptr) {
-        host_dfa = *static_cast<const mcu::sampling::InWgpDfaDesc*>(tail->in_wgp_dfa_desc);
-    }
-
-    const bool use_in_wgp_sampling =
-        !mcu::sampling::in_wgp_is_finite_f32(active_stoch.temperature) ||
-        active_stoch.temperature != 0.0f ||
-        tail->presence_penalty != 0.0f ||
-        tail->frequency_penalty != 0.0f ||
-        tail->repetition_penalty != 1.0f ||
-        active_dry.enabled != 0u ||
-        host_dfa.enabled != 0u ||
-        tail->unsupported_constraints;
 
     bool need_ring = false;
     bool need_bitset = false;

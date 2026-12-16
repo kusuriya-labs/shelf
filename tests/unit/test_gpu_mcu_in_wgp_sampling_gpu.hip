@@ -36,6 +36,31 @@ __global__ __launch_bounds__(256) void test_in_wgp_sampling_kernel(
         out_res);
 }
 
+__global__ __launch_bounds__(256) void test_in_wgp_screened_gumbel_kernel(
+    const float* row_logits,
+    uint32_t vocab_size,
+    const int32_t* block_ids,
+    uint32_t num_blocks,
+    float temperature,
+    float top_p,
+    float min_p,
+    uint32_t top_k,
+    uint64_t seed,
+    uint64_t sample_index,
+    float presence_penalty,
+    const uint32_t* presence_bitset,
+    uint32_t presence_bitset_words,
+    const int32_t* spec_tokens,
+    uint32_t spec_count,
+    int32_t* out_tok) {
+    const int32_t tok = smp::in_wgp_sample_screened_topk_gumbel_wgp(
+        row_logits, vocab_size, block_ids, num_blocks,
+        temperature, top_p, min_p, top_k, seed, sample_index,
+        presence_penalty, presence_bitset, presence_bitset_words,
+        spec_tokens, spec_count);
+    if (threadIdx.x == 0u) *out_tok = tok;
+}
+
 std::vector<std::string> build_test_json_vocab(uint32_t vocab_size) {
     std::vector<std::string> pieces(vocab_size, "word");
     pieces[0] = "{";
@@ -784,6 +809,70 @@ int main() {
             }
             (void)part.value().shutdown();
         }
+    }
+
+    {
+        constexpr uint32_t kV = 2048u;
+        constexpr uint32_t kBlks = 10u;
+        constexpr uint32_t kWords = (kV + 31u) >> 5u;
+        std::vector<float> h_logits(kV, -6.0f);
+        for (uint32_t i = 0u; i < kV; ++i) {
+            h_logits[i] = std::cos(static_cast<float>(i) * 0.097f) * 3.0f -
+                          static_cast<float>(i % 17u) * 0.05f;
+        }
+        h_logits[256] = 4.0f;
+        h_logits[257] = 4.0f;
+        const std::array<int32_t, kBlks> h_blks{0, 2, 3, 5, 7, 8, 9, 11, 13, 15};
+        std::vector<uint32_t> h_bits(kWords, 0u);
+        smp::presence_bitset_set(h_bits.data(), kWords, kV, 256);
+        const std::array<int32_t, 2> h_spec{257, 640};
+
+        float* d_logits = nullptr;
+        int32_t* d_blks = nullptr;
+        uint32_t* d_bits = nullptr;
+        int32_t* d_spec = nullptr;
+        int32_t* d_out = nullptr;
+        ctx.check(hipMalloc(&d_logits, kV * sizeof(float)) == hipSuccess &&
+                  hipMalloc(&d_blks, kBlks * sizeof(int32_t)) == hipSuccess &&
+                  hipMalloc(&d_bits, kWords * sizeof(uint32_t)) == hipSuccess &&
+                  hipMalloc(&d_spec, h_spec.size() * sizeof(int32_t)) == hipSuccess &&
+                  hipMalloc(&d_out, sizeof(int32_t)) == hipSuccess,
+                  "screened gumbel gpu alloc");
+        if (d_logits && d_blks && d_bits && d_spec && d_out) {
+            (void)hipMemcpy(d_logits, h_logits.data(), kV * sizeof(float), hipMemcpyHostToDevice);
+            (void)hipMemcpy(d_blks, h_blks.data(), kBlks * sizeof(int32_t), hipMemcpyHostToDevice);
+            (void)hipMemcpy(d_bits, h_bits.data(), kWords * sizeof(uint32_t), hipMemcpyHostToDevice);
+            (void)hipMemcpy(d_spec, h_spec.data(), h_spec.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+
+            bool parity_ok = true;
+            for (uint32_t k : {1u, 20u, 32u, 33u, 64u}) {
+                for (float pp : {0.0f, 1.5f}) {
+                    hipLaunchKernelGGL(
+                        test_in_wgp_screened_gumbel_kernel, dim3(1), dim3(256), 0, nullptr,
+                        d_logits, kV, d_blks, kBlks, 0.85f, 0.90f, 0.02f, k,
+                        77777ull, 19ull, pp, d_bits, kWords, d_spec, 2u, d_out);
+                    (void)hipDeviceSynchronize();
+                    int32_t gpu_tok = -99;
+                    (void)hipMemcpy(&gpu_tok, d_out, sizeof(int32_t), hipMemcpyDeviceToHost);
+                    const int32_t cpu_tok = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+                        h_logits.data(), kV, h_blks.data(), kBlks,
+                        0.85f, 0.90f, 0.02f, k, 77777ull, 19ull,
+                        pp, h_bits.data(), kWords, h_spec.data(), 2u);
+                    if (gpu_tok != cpu_tok || cpu_tok < 0) {
+                        std::fprintf(stderr, "screened gumbel mismatch: k=%u pp=%.2f gpu=%d cpu=%d\n",
+                                     k, pp, gpu_tok, cpu_tok);
+                        parity_ok = false;
+                    }
+                }
+            }
+            ctx.check(parity_ok,
+                      "in_wgp_sample_screened_topk_gumbel_wgp matches CPU bit-exact for K=1,20,32,33,64");
+        }
+        if (d_logits) (void)hipFree(d_logits);
+        if (d_blks) (void)hipFree(d_blks);
+        if (d_bits) (void)hipFree(d_bits);
+        if (d_spec) (void)hipFree(d_spec);
+        if (d_out) (void)hipFree(d_out);
     }
 
     return ctx.finish("test_gpu_mcu_in_wgp_sampling_gpu");

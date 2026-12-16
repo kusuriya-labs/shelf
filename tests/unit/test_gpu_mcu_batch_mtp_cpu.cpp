@@ -2,13 +2,17 @@
 #include <shelf/runtime/gpu_mcu/execution/batch_mtp_abi.h>
 #include <shelf/runtime/gpu_mcu/execution/shadow_ngram.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
+#include <shelf/runtime/spec_sampling_coupling.h>
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <set>
+#include <span>
 #include <vector>
 
 namespace {
@@ -553,6 +557,176 @@ void test_gdn_bank_row_sizing() {
           "c=4 gdn bank allocation uses less than a quarter of max 64-row footprint");
 }
 
+void test_batch_mtp_sampling_policy_and_abi() {
+    check((alignof(mcu::McuBatchMtpSlotSamplingState) % 64u) == 0u, "sampling state 64-byte align");
+    check((alignof(mcu::McuBatchMtpSampleArgs) % 16u) == 0u, "sample args 16-byte align");
+    check(mcu::kBatchMtpSampleParts == 16u, "batch mtp sample parts == 16");
+    check(mcu::kBatchMtpSampleMaxTopK == 64u, "batch mtp sample max top_k == 64");
+    check(mcu::kBatchMtpPresenceBitsetWords == 8192u, "batch mtp presence bitset words == 8192");
+
+    using ::shelf::runtime::SpecCouplingPolicy;
+    using ::shelf::runtime::SpecSamplingCouplingMode;
+    using ::shelf::scheduling::SamplingConfig;
+
+    const SpecCouplingPolicy pol_off{SpecSamplingCouplingMode::Off};
+    const SpecCouplingPolicy pol_auto{SpecSamplingCouplingMode::Auto};
+    const SpecCouplingPolicy pol_force{SpecSamplingCouplingMode::GumbelMax};
+
+    {
+        const std::vector<SamplingConfig> empty;
+        const auto d = mcu::classify_batch_mtp_sampling(empty, pol_auto);
+        check(d.kind == mcu::BatchMtpSamplingKind::Unsupported, "empty batch unsupported");
+    }
+
+    {
+        SamplingConfig g{};
+        g.temperature = 0.0f;
+        std::array<SamplingConfig, 4> batch{g, g, g, g};
+        for (const auto& pol : {pol_off, pol_auto, pol_force}) {
+            const auto d = mcu::classify_batch_mtp_sampling(batch, pol);
+            check(d.kind == mcu::BatchMtpSamplingKind::Greedy &&
+                  !d.draft_gumbel_coupling && !d.any_presence_penalty && d.uniform_top_k == 0u,
+                  "homogeneous greedy stays on zero-overhead greedy path");
+        }
+        batch[2].presence_penalty = 1.5f;
+        const auto d_gp = mcu::classify_batch_mtp_sampling(batch, pol_auto);
+        check(d_gp.kind == mcu::BatchMtpSamplingKind::Unsupported,
+              "greedy with presence_penalty falls back");
+    }
+
+    {
+        SamplingConfig think{};
+        think.temperature = 1.0f;
+        think.top_p = 0.95f;
+        think.top_k = 20u;
+        think.min_p = 0.0f;
+        think.presence_penalty = 0.0f;
+        const std::array<SamplingConfig, 4> batch{think, think, think, think};
+
+        const auto d_off = mcu::classify_batch_mtp_sampling(batch, pol_off);
+        check(d_off.kind == mcu::BatchMtpSamplingKind::StochasticTopK &&
+              d_off.uniform_top_k == 20u && !d_off.draft_gumbel_coupling &&
+              !d_off.any_presence_penalty,
+              "coupling=0 disables draft coupling on homogeneous K=20");
+
+        const auto d_auto = mcu::classify_batch_mtp_sampling(batch, pol_auto);
+        check(d_auto.kind == mcu::BatchMtpSamplingKind::StochasticTopK &&
+              d_auto.uniform_top_k == 20u && d_auto.draft_gumbel_coupling &&
+              !d_auto.any_presence_penalty,
+              "coupling=auto enables draft coupling on homogeneous K=20");
+
+        const auto d_force = mcu::classify_batch_mtp_sampling(batch, pol_force);
+        check(d_force.kind == mcu::BatchMtpSamplingKind::StochasticTopK &&
+              d_force.uniform_top_k == 20u && d_force.draft_gumbel_coupling &&
+              !d_force.any_presence_penalty,
+              "coupling=1 enables draft coupling on homogeneous K=20");
+    }
+
+    {
+        SamplingConfig nonthink{};
+        nonthink.temperature = 0.7f;
+        nonthink.top_p = 0.80f;
+        nonthink.top_k = 20u;
+        nonthink.presence_penalty = 1.5f;
+        std::array<SamplingConfig, 2> batch{nonthink, nonthink};
+        batch[1].presence_penalty = 0.0f;
+        const auto d_auto = mcu::classify_batch_mtp_sampling(batch, pol_auto);
+        check(d_auto.kind == mcu::BatchMtpSamplingKind::StochasticTopK &&
+              d_auto.uniform_top_k == 20u && d_auto.draft_gumbel_coupling &&
+              d_auto.any_presence_penalty,
+              "homogeneous K=20 with presence_penalty marks any_presence_penalty");
+
+        const auto d_off = mcu::classify_batch_mtp_sampling(batch, pol_off);
+        check(d_off.kind == mcu::BatchMtpSamplingKind::StochasticTopK &&
+              !d_off.draft_gumbel_coupling && d_off.any_presence_penalty,
+              "homogeneous K=20 with presence_penalty respects coupling=0");
+    }
+
+    for (uint32_t k : {1u, 32u, 33u, 64u}) {
+        SamplingConfig sc{};
+        sc.temperature = 0.8f;
+        sc.top_p = 0.95f;
+        sc.top_k = k;
+        const std::array<SamplingConfig, 2> batch{sc, sc};
+        const auto d = mcu::classify_batch_mtp_sampling(batch, pol_auto);
+        check(d.kind == mcu::BatchMtpSamplingKind::StochasticTopK &&
+              d.uniform_top_k == k && d.draft_gumbel_coupling,
+              "boundary top_k in [1, 64] eligible");
+    }
+
+    for (uint32_t bad_k : {0u, 65u, 128u}) {
+        SamplingConfig sc{};
+        sc.temperature = 1.0f;
+        sc.top_p = 0.95f;
+        sc.top_k = bad_k;
+        const std::array<SamplingConfig, 2> batch{sc, sc};
+        const auto d = mcu::classify_batch_mtp_sampling(batch, pol_auto);
+        check(d.kind == mcu::BatchMtpSamplingKind::Unsupported,
+              "top_k == 0 or top_k > 64 rejected by batch MTP");
+    }
+
+    {
+        SamplingConfig g{};
+        g.temperature = 0.0f;
+        SamplingConfig s1{};
+        s1.temperature = 1.0f;
+        s1.top_p = 0.95f;
+        s1.top_k = 20u;
+        SamplingConfig s2 = s1;
+        s2.top_k = 40u;
+
+        const std::array<SamplingConfig, 3> mixed_gs{g, s1, s1};
+        check(mcu::classify_batch_mtp_sampling(mixed_gs, pol_auto).kind ==
+              mcu::BatchMtpSamplingKind::Unsupported,
+              "mixed greedy + stochastic c=3 batch rejected");
+
+        const std::array<SamplingConfig, 2> mixed_k{s1, s2};
+        check(mcu::classify_batch_mtp_sampling(mixed_k, pol_auto).kind ==
+              mcu::BatchMtpSamplingKind::Unsupported,
+              "mixed top_k=20 + top_k=40 batch rejected");
+
+        SamplingConfig bad = s1;
+        bad.temperature = std::numeric_limits<float>::quiet_NaN();
+        check(mcu::classify_batch_mtp_sampling(std::span<const SamplingConfig>(&bad, 1u), pol_auto).kind ==
+              mcu::BatchMtpSamplingKind::Unsupported, "NaN temperature rejected");
+
+        bad = s1;
+        bad.top_p = 0.0f;
+        check(mcu::classify_batch_mtp_sampling(std::span<const SamplingConfig>(&bad, 1u), pol_auto).kind ==
+              mcu::BatchMtpSamplingKind::Unsupported, "top_p=0 rejected");
+
+        bad = s1;
+        bad.min_p = 1.1f;
+        check(mcu::classify_batch_mtp_sampling(std::span<const SamplingConfig>(&bad, 1u), pol_auto).kind ==
+              mcu::BatchMtpSamplingKind::Unsupported, "min_p>1 rejected");
+
+        bad = s1;
+        bad.min_p = -0.1f;
+        check(mcu::classify_batch_mtp_sampling(std::span<const SamplingConfig>(&bad, 1u), pol_auto).kind ==
+              mcu::BatchMtpSamplingKind::Unsupported, "min_p<0 rejected");
+
+        bad = s1;
+        bad.presence_penalty = std::numeric_limits<float>::quiet_NaN();
+        check(mcu::classify_batch_mtp_sampling(std::span<const SamplingConfig>(&bad, 1u), pol_auto).kind ==
+              mcu::BatchMtpSamplingKind::Unsupported, "NaN presence_penalty rejected");
+
+        bad = s1;
+        bad.presence_penalty = std::numeric_limits<float>::infinity();
+        check(mcu::classify_batch_mtp_sampling(std::span<const SamplingConfig>(&bad, 1u), pol_auto).kind ==
+              mcu::BatchMtpSamplingKind::Unsupported, "+Inf presence_penalty rejected");
+
+        bad = s1;
+        bad.temperature = -0.5f;
+        check(mcu::classify_batch_mtp_sampling(std::span<const SamplingConfig>(&bad, 1u), pol_auto).kind ==
+              mcu::BatchMtpSamplingKind::Unsupported, "negative temperature rejected");
+
+        bad = s1;
+        bad.langmix_guard_flags = 1u;
+        check(mcu::classify_batch_mtp_sampling(std::span<const SamplingConfig>(&bad, 1u), pol_auto).kind ==
+              mcu::BatchMtpSamplingKind::Unsupported, "langmix_guard_flags != 0 rejected");
+    }
+}
+
 }
 
 int main() {
@@ -564,6 +738,7 @@ int main() {
     test_aql_64bit_doorbell_and_burst8_ring_wrap_48rows();
     test_c4_hc_threshold_and_pos65_qsa_boundary_parity();
     test_gdn_bank_row_sizing();
+    test_batch_mtp_sampling_policy_and_abi();
     if (g_failed != 0) {
         std::fprintf(stderr, "test_gpu_mcu_batch_mtp_cpu FAILED (%d)\n", g_failed);
         return 1;

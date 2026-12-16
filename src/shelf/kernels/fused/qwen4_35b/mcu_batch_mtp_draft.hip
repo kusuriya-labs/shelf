@@ -1,5 +1,6 @@
 #include <shelf/runtime/gpu_mcu/execution/batch_mtp_abi.h>
 #include <shelf/runtime/gpu_mcu/execution/shadow_ngram.h>
+#include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/kernels/optimized/linear/exl3_family/fwht.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/decode.h>
@@ -5428,6 +5429,9 @@ void shelf_gpu_mcu_batch_hs_refine_argmax(const mcu::McuBatchMtpHeadArgs* a) {
     mcu::mcu_chain_wait_1d<true>();
     const uint32_t rows = a->rows;
     const uint32_t max_unique = a->max_unique;
+    const bool write_full = (a->full_logits != nullptr);
+    const bool full_vocab = write_full && (a->full_vocab != 0u);
+    const uint32_t nb = a->vocab >> 7u;
     const BmHsOffsets off = bm_hs_offsets(rows, a->vocab, a->hidden_size, a->hot);
     auto* sb = static_cast<uint8_t*>(a->scratch);
     const int32_t* unique_blocks = reinterpret_cast<const int32_t*>(sb + off.unique_blocks);
@@ -5435,14 +5439,17 @@ void shelf_gpu_mcu_batch_hs_refine_argmax(const mcu::McuBatchMtpHeadArgs* a) {
     const uint32_t* unique_count = reinterpret_cast<const uint32_t*>(sb + off.unique_count);
     const uint32_t tid = threadIdx.x;
 
-    if (tid < rows && blockIdx.x < max_unique) {
+    if (!write_full && tid < rows && blockIdx.x < max_unique) {
         a->refine_max_val[static_cast<size_t>(tid) * max_unique + blockIdx.x] = -INFINITY;
         a->refine_max_id[static_cast<size_t>(tid) * max_unique + blockIdx.x] = INT32_MAX;
     }
-    if (blockIdx.x < *unique_count) {
-        const uint64_t rmask = row_masks[blockIdx.x];
-        if (rmask != 0ull) {
-            const uint32_t blk = static_cast<uint32_t>(unique_blocks[blockIdx.x]);
+    const uint32_t block_limit = full_vocab ? nb : *unique_count;
+    if (blockIdx.x < block_limit) {
+        const uint64_t rmask = full_vocab ? ~0ull : row_masks[blockIdx.x];
+        if (full_vocab || rmask != 0ull) {
+            const uint32_t blk = full_vocab
+                ? blockIdx.x
+                : static_cast<uint32_t>(unique_blocks[blockIdx.x]);
             const uint32_t lane = tid & 31u;
             const uint32_t wave = tid >> 5u;
             const uint32_t nt = blk * 8u + wave;
@@ -5454,7 +5461,12 @@ void shelf_gpu_mcu_batch_hs_refine_argmax(const mcu::McuBatchMtpHeadArgs* a) {
             __shared__ uint8_t active_rows[kHeadScreenMaxRows];
             __shared__ uint32_t sh_n_active;
 
-            if (tid < 32u) {
+            if (full_vocab) {
+                if (tid < rows && tid < kHeadScreenMaxRows) {
+                    active_rows[tid] = static_cast<uint8_t>(tid);
+                }
+                if (tid == 0u) sh_n_active = rows < kHeadScreenMaxRows ? rows : kHeadScreenMaxRows;
+            } else if (tid < 32u) {
                 const uint32_t lo_mask = static_cast<uint32_t>(rmask);
                 const uint32_t hi_mask = static_cast<uint32_t>(rmask >> 32u);
                 const uint32_t lo_cnt = __popc(lo_mask);
@@ -5535,20 +5547,34 @@ void shelf_gpu_mcu_batch_hs_refine_argmax(const mcu::McuBatchMtpHeadArgs* a) {
                     v1 = (v1 * kInvSqrt128) * f16_bits_to_f32(a->svh[out_col + 1u]);
                     v2 = (v2 * kInvSqrt128) * f16_bits_to_f32(a->svh[out_col + 2u]);
                     v3 = (v3 * kInvSqrt128) * f16_bits_to_f32(a->svh[out_col + 3u]);
-                    float bv = v0;
-                    int32_t bi = static_cast<int32_t>(out_col + 0u);
-                    if (v1 > bv) { bv = v1; bi = static_cast<int32_t>(out_col + 1u); }
-                    if (v2 > bv) { bv = v2; bi = static_cast<int32_t>(out_col + 2u); }
-                    if (v3 > bv) { bv = v3; bi = static_cast<int32_t>(out_col + 3u); }
+                    if (write_full) {
+                        if (r < rows) {
+                            float* dst = a->full_logits + static_cast<size_t>(r) * a->vocab + out_col;
+                            if ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) {
+                                *reinterpret_cast<float4*>(dst) = make_float4(v0, v1, v2, v3);
+                            } else {
+                                dst[0] = v0;
+                                dst[1] = v1;
+                                dst[2] = v2;
+                                dst[3] = v3;
+                            }
+                        }
+                    } else {
+                        float bv = v0;
+                        int32_t bi = static_cast<int32_t>(out_col + 0u);
+                        if (v1 > bv) { bv = v1; bi = static_cast<int32_t>(out_col + 1u); }
+                        if (v2 > bv) { bv = v2; bi = static_cast<int32_t>(out_col + 2u); }
+                        if (v3 > bv) { bv = v3; bi = static_cast<int32_t>(out_col + 3u); }
 #pragma unroll
-                    for (int o = 16; o > 0; o >>= 1) {
-                        const float ov = __shfl_xor(bv, o, 32);
-                        const int32_t oi = __shfl_xor(bi, o, 32);
-                        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-                    }
-                    if (lane == 0u && r < rows) {
-                        a->refine_max_val[static_cast<size_t>(r) * max_unique + blockIdx.x] = bv;
-                        a->refine_max_id[static_cast<size_t>(r) * max_unique + blockIdx.x] = bi;
+                        for (int o = 16; o > 0; o >>= 1) {
+                            const float ov = __shfl_xor(bv, o, 32);
+                            const int32_t oi = __shfl_xor(bi, o, 32);
+                            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                        }
+                        if (lane == 0u && r < rows) {
+                            a->refine_max_val[static_cast<size_t>(r) * max_unique + blockIdx.x] = bv;
+                            a->refine_max_id[static_cast<size_t>(r) * max_unique + blockIdx.x] = bi;
+                        }
                     }
                 }
                 lds_barrier();
@@ -5635,10 +5661,12 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_step(const mcu::McuBatchMtpDraftSte
     const uint32_t uc_raw = (a->unique_count != nullptr) ? *a->unique_count : a->max_unique;
     const uint32_t uc = uc_raw < a->max_unique ? uc_raw : a->max_unique;
     for (uint32_t s = warp; s < a->active_slots; s += 8u) {
-        const int32_t tok_raw = bm_reduce_row_argmax(
-            a->refine_max_val + static_cast<size_t>(s) * a->max_unique,
-            a->refine_max_id + static_cast<size_t>(s) * a->max_unique,
-            uc, lane);
+        const int32_t tok_raw = (a->sampled_tokens != nullptr)
+            ? a->sampled_tokens[s]
+            : bm_reduce_row_argmax(
+                  a->refine_max_val + static_cast<size_t>(s) * a->max_unique,
+                  a->refine_max_id + static_cast<size_t>(s) * a->max_unique,
+                  uc, lane);
         if (lane == 0u) {
             if (tok_raw < 0 && a->error_word) {
                 __scoped_atomic_store_n(as_global(a->error_word),
@@ -5833,12 +5861,18 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step(mcu::McuBatchMtpAcceptArgs* a
     const uint32_t uc_raw = (a->unique_count != nullptr) ? *a->unique_count : a->max_unique;
     const uint32_t uc = uc_raw < a->max_unique ? uc_raw : a->max_unique;
 
-    for (uint32_t row = warp; row < total_rows; row += 8u) {
-        const int32_t tok = bm_reduce_row_argmax(
-            a->refine_max_val + static_cast<size_t>(row) * a->max_unique,
-            a->refine_max_id + static_cast<size_t>(row) * a->max_unique,
-            uc, lane);
-        if (lane == 0u) sh_sampled[row] = tok;
+    if (a->sampled_tokens != nullptr) {
+        for (uint32_t row = tid; row < total_rows; row += 256u) {
+            sh_sampled[row] = a->sampled_tokens[row];
+        }
+    } else {
+        for (uint32_t row = warp; row < total_rows; row += 8u) {
+            const int32_t tok = bm_reduce_row_argmax(
+                a->refine_max_val + static_cast<size_t>(row) * a->max_unique,
+                a->refine_max_id + static_cast<size_t>(row) * a->max_unique,
+                uc, lane);
+            if (lane == 0u) sh_sampled[row] = tok;
+        }
     }
     lds_barrier();
 
@@ -5892,6 +5926,14 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step(mcu::McuBatchMtpAcceptArgs* a
                     if (emitted_tot < mcu::kBatchMtpEmittedCap) {
                         out->slot_emitted[s][emitted_tot] = st;
                     }
+                    if (a->sampling != nullptr && a->sampling->any_presence_penalty != 0u &&
+                        a->sampling->presence_bitsets != nullptr) {
+                        mcu::sampling::presence_bitset_set(
+                            a->sampling->presence_bitsets +
+                                static_cast<size_t>(s) * a->sampling->presence_bitset_words,
+                            a->sampling->presence_bitset_words,
+                            a->sampling->vocab_size, st);
+                    }
                     ++emitted_tot;
                     ++emitted_here;
                     const bool hit_stop = (!ign_eos) && is_stop(st);
@@ -5903,6 +5945,9 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step(mcu::McuBatchMtpAcceptArgs* a
                     if (i < drafts && st != a->verify_tokens[rb + 1u + i]) {
                         break;
                     }
+                }
+                if (a->sampling != nullptr) {
+                    a->sampling->sample_index[s] += static_cast<uint64_t>(vstride);
                 }
 
                 const uint32_t committed = emitted_here;
@@ -6228,6 +6273,143 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_copy_hidden(const mcu::McuBatchMtpCopyHid
         const uint32_t total_bytes = a->row_counts[entry] * a->row_bytes;
         const uint8_t* src = a->src_base + static_cast<size_t>(a->src_row_begin[entry]) * a->row_bytes;
         bm_copy_bytes_vec(a->dst_ptrs[entry], src, total_bytes, tid, 256u);
+    }
+    mcu::mcu_chain_done_1d();
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void shelf_gpu_mcu_qwen4_35b_batch_mtp_sample_screened(const mcu::McuBatchMtpSampleArgs* a) {
+    mcu::mcu_chain_wait_1d<true>();
+    const uint32_t row = blockIdx.x;
+    if (a != nullptr && row < a->rows && a->logits != nullptr && a->hs_scratch != nullptr &&
+        a->sampling != nullptr && a->out_tokens != nullptr && a->vocab > 0u && a->hot > 0u) {
+        const mcu::McuBatchMtpSlotSamplingState* s = a->sampling;
+        const uint32_t slot = a->is_draft != 0u ? row : (row / a->verify_stride);
+        const uint32_t step = a->is_draft != 0u ? a->draft_step_idx : (row - slot * a->verify_stride);
+        if (slot < a->active_slots && slot < mcu::kBatchMtpMaxSlots) {
+            const BmHsOffsets off = bm_hs_offsets(a->rows, a->vocab, a->hidden_size, a->hot);
+            const auto* sb = static_cast<const uint8_t*>(a->hs_scratch);
+            const uint32_t nb = a->vocab >> 7u;
+            const uint32_t eff_hot = nb < a->hot ? nb : a->hot;
+            const int32_t* block_ids = (a->rows == 1u)
+                ? reinterpret_cast<const int32_t*>(sb + off.unique_blocks)
+                : (reinterpret_cast<const int32_t*>(sb + off.list) +
+                   static_cast<size_t>(row) * a->hot);
+            const uint32_t uc = (a->rows == 1u)
+                ? *reinterpret_cast<const uint32_t*>(sb + off.unique_count)
+                : eff_hot;
+            const uint32_t n_blocks = uc < eff_hot ? uc : eff_hot;
+            const uint32_t* bitset =
+                (s->presence_bitsets != nullptr && s->presence_bitset_words != 0u)
+                    ? (s->presence_bitsets + static_cast<size_t>(slot) * s->presence_bitset_words)
+                    : nullptr;
+            const int32_t* spec_toks = (a->verify_tokens != nullptr)
+                ? (a->verify_tokens + static_cast<size_t>(slot) * a->verify_stride + 1u)
+                : nullptr;
+            const int32_t tok = mcu::sampling::in_wgp_sample_screened_topk_gumbel_wgp(
+                a->logits + static_cast<size_t>(row) * a->vocab,
+                a->vocab, block_ids, n_blocks,
+                s->temperature[slot], s->top_p[slot], s->min_p[slot], s->top_k,
+                s->seed[slot], s->sample_index[slot] + static_cast<uint64_t>(step),
+                s->presence_penalty[slot], bitset, s->presence_bitset_words,
+                spec_toks, step);
+            if (threadIdx.x == 0u) {
+                a->out_tokens[row] = tok;
+                if (tok < 0 && a->error_word != nullptr) {
+                    __scoped_atomic_store_n(
+                        as_global(a->error_word),
+                        static_cast<uint32_t>(runtime::ProgramStatus::NUMERIC_ERROR),
+                        __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                }
+            }
+        }
+    }
+    mcu::mcu_chain_done_1d();
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void shelf_gpu_mcu_qwen4_35b_batch_mtp_sample_full_s1(const mcu::McuBatchMtpSampleArgs* a) {
+    mcu::mcu_chain_wait_1d<true>();
+    const uint32_t parts = (a != nullptr && a->parts != 0u) ? a->parts : 1u;
+    const uint32_t row = blockIdx.x / parts;
+    const uint32_t part = blockIdx.x - row * parts;
+    if (a != nullptr && row < a->rows && part < parts && a->logits != nullptr &&
+        a->sampling != nullptr && a->part_topk_val != nullptr && a->part_topk_id != nullptr &&
+        a->part_invalid != nullptr && a->vocab > 0u) {
+        const mcu::McuBatchMtpSlotSamplingState* s = a->sampling;
+        const uint32_t slot = a->is_draft != 0u ? row : (row / a->verify_stride);
+        const uint32_t step = a->is_draft != 0u ? a->draft_step_idx : (row - slot * a->verify_stride);
+        if (slot < a->active_slots && slot < mcu::kBatchMtpMaxSlots &&
+            s->top_k >= 1u && s->top_k <= mcu::kBatchMtpSampleMaxTopK) {
+            const uint32_t beg = static_cast<uint32_t>(
+                (static_cast<uint64_t>(a->vocab) * part) / parts);
+            const uint32_t end = static_cast<uint32_t>(
+                (static_cast<uint64_t>(a->vocab) * (part + 1u)) / parts);
+            const uint32_t* bitset =
+                (s->presence_bitsets != nullptr && s->presence_bitset_words != 0u)
+                    ? (s->presence_bitsets + static_cast<size_t>(slot) * s->presence_bitset_words)
+                    : nullptr;
+            const int32_t* spec_toks = (a->verify_tokens != nullptr)
+                ? (a->verify_tokens + static_cast<size_t>(slot) * a->verify_stride + 1u)
+                : nullptr;
+            const size_t p_idx = static_cast<size_t>(row) * parts + part;
+            const size_t dst_off = p_idx * mcu::kBatchMtpSampleMaxTopK;
+            if (s->top_k <= 32u) {
+                mcu::sampling::in_wgp_partition_topk_impl<false>(
+                    a->logits + static_cast<size_t>(row) * a->vocab,
+                    beg, end, s->top_k, s->presence_penalty[slot],
+                    bitset, s->presence_bitset_words, spec_toks, step,
+                    a->part_topk_val + dst_off, a->part_topk_id + dst_off,
+                    a->part_invalid + p_idx);
+            } else {
+                mcu::sampling::in_wgp_partition_topk_impl<true>(
+                    a->logits + static_cast<size_t>(row) * a->vocab,
+                    beg, end, s->top_k, s->presence_penalty[slot],
+                    bitset, s->presence_bitset_words, spec_toks, step,
+                    a->part_topk_val + dst_off, a->part_topk_id + dst_off,
+                    a->part_invalid + p_idx);
+            }
+        }
+    }
+    mcu::mcu_chain_done_1d();
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void shelf_gpu_mcu_qwen4_35b_batch_mtp_sample_full_s2(const mcu::McuBatchMtpSampleArgs* a) {
+    mcu::mcu_chain_wait_1d<true>();
+    const uint32_t row = blockIdx.x;
+    const uint32_t parts = (a != nullptr && a->parts != 0u) ? a->parts : 1u;
+    if (a != nullptr && row < a->rows && a->sampling != nullptr &&
+        a->part_topk_val != nullptr && a->part_topk_id != nullptr &&
+        a->part_invalid != nullptr && a->out_tokens != nullptr) {
+        const mcu::McuBatchMtpSlotSamplingState* s = a->sampling;
+        const uint32_t slot = a->is_draft != 0u ? row : (row / a->verify_stride);
+        const uint32_t step = a->is_draft != 0u ? a->draft_step_idx : (row - slot * a->verify_stride);
+        if (slot < a->active_slots && slot < mcu::kBatchMtpMaxSlots &&
+            s->top_k >= 1u && s->top_k <= mcu::kBatchMtpSampleMaxTopK) {
+            const size_t base_p = static_cast<size_t>(row) * parts;
+            const size_t base_v = base_p * mcu::kBatchMtpSampleMaxTopK;
+            const int32_t tok = (s->top_k <= 32u)
+                ? mcu::sampling::in_wgp_merge_parts_topk_gumbel_impl<false>(
+                      a->part_topk_val + base_v, a->part_topk_id + base_v,
+                      a->part_invalid + base_p, parts, mcu::kBatchMtpSampleMaxTopK,
+                      s->temperature[slot], s->top_p[slot], s->min_p[slot], s->top_k,
+                      s->seed[slot], s->sample_index[slot] + static_cast<uint64_t>(step))
+                : mcu::sampling::in_wgp_merge_parts_topk_gumbel_impl<true>(
+                      a->part_topk_val + base_v, a->part_topk_id + base_v,
+                      a->part_invalid + base_p, parts, mcu::kBatchMtpSampleMaxTopK,
+                      s->temperature[slot], s->top_p[slot], s->min_p[slot], s->top_k,
+                      s->seed[slot], s->sample_index[slot] + static_cast<uint64_t>(step));
+            if (threadIdx.x == 0u) {
+                a->out_tokens[row] = tok;
+                if (tok < 0 && a->error_word != nullptr) {
+                    __scoped_atomic_store_n(
+                        as_global(a->error_word),
+                        static_cast<uint32_t>(runtime::ProgramStatus::NUMERIC_ERROR),
+                        __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                }
+            }
+        }
     }
     mcu::mcu_chain_done_1d();
 }

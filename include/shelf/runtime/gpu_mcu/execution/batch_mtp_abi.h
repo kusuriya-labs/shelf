@@ -5,7 +5,11 @@
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 #include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
 #include <shelf/runtime/program/program.h>
+#if !defined(SHELF_GPU_MCU_HSACO)
+#include <shelf/runtime/spec_sampling_coupling.h>
+#endif
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -24,6 +28,9 @@ inline constexpr uint32_t kBatchMtpGdnBankRows = 64u;
 inline constexpr uint32_t kBatchMtpMaxStopTokens = 8u;
 inline constexpr uint32_t kBatchMtpMaxPleHeads = 64u;
 inline constexpr uint32_t kBatchMtpDraftMaxAttnSplits = 8u;
+inline constexpr uint32_t kBatchMtpSampleParts = 16u;
+inline constexpr uint32_t kBatchMtpSampleMaxTopK = 64u;
+inline constexpr uint32_t kBatchMtpPresenceBitsetWords = 8192u;
 
 inline constexpr uint32_t batch_mtp_gdn_bank_rows(
     uint32_t active_verify_rows,
@@ -68,6 +75,12 @@ inline constexpr const char* kGpuMcuBatchMtpGdnFlushSymbol =
     "shelf_gpu_mcu_qwen4_35b_batch_mtp_gdn_flush";
 inline constexpr const char* kGpuMcuBatchMtpCopyHiddenSymbol =
     "shelf_gpu_mcu_qwen4_35b_batch_mtp_copy_hidden";
+inline constexpr const char* kGpuMcuBatchMtpSampleScreenedSymbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_mtp_sample_screened";
+inline constexpr const char* kGpuMcuBatchMtpSampleFullS1Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_mtp_sample_full_s1";
+inline constexpr const char* kGpuMcuBatchMtpSampleFullS2Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_mtp_sample_full_s2";
 
 inline constexpr std::size_t kBatchMtpDraftOffHyperA = 0u;
 inline constexpr std::size_t kBatchMtpDraftOffHyperB =
@@ -244,6 +257,45 @@ struct alignas(16) McuBatchMtpHeadArgs {
     uint32_t scale_stride = 0u;
     uint32_t hot = 0u;
     uint32_t max_unique = 0u;
+    float* full_logits = nullptr;
+    uint32_t full_vocab = 0u;
+    uint32_t reserved0 = 0u;
+};
+
+struct alignas(64) McuBatchMtpSlotSamplingState {
+    float temperature[kBatchMtpMaxSlots]{};
+    float top_p[kBatchMtpMaxSlots]{};
+    float min_p[kBatchMtpMaxSlots]{};
+    float presence_penalty[kBatchMtpMaxSlots]{};
+    uint64_t seed[kBatchMtpMaxSlots]{};
+    uint64_t sample_index[kBatchMtpMaxSlots]{};
+    uint32_t* presence_bitsets = nullptr;
+    uint32_t presence_bitset_words = 0u;
+    uint32_t top_k = 0u;
+    uint32_t vocab_size = 0u;
+    uint32_t any_presence_penalty = 0u;
+};
+
+struct alignas(16) McuBatchMtpSampleArgs {
+    const float* logits = nullptr;
+    const void* hs_scratch = nullptr;
+    const int32_t* verify_tokens = nullptr;
+    const McuBatchMtpSlotSamplingState* sampling = nullptr;
+    float* part_topk_val = nullptr;
+    int32_t* part_topk_id = nullptr;
+    uint32_t* part_invalid = nullptr;
+    int32_t* out_tokens = nullptr;
+    uint32_t* error_word = nullptr;
+    uint32_t rows = 0u;
+    uint32_t vocab = 0u;
+    uint32_t hidden_size = 0u;
+    uint32_t hot = 0u;
+    uint32_t active_slots = 0u;
+    uint32_t verify_stride = 0u;
+    uint32_t is_draft = 0u;
+    uint32_t draft_step_idx = 0u;
+    uint32_t parts = kBatchMtpSampleParts;
+    uint32_t reserved0 = 0u;
 };
 
 struct alignas(16) McuBatchMtpDraftStepArgs {
@@ -257,6 +309,7 @@ struct alignas(16) McuBatchMtpDraftStepArgs {
     const uint32_t* cur_target_pos = nullptr;
     McuShadowNgramState* shadow_ngram = nullptr;
     uint32_t* branch_skip_flag = nullptr;
+    const int32_t* sampled_tokens = nullptr;
     uint32_t active_slots = 0u;
     uint32_t drafts = 0u;
     uint32_t step_idx = 0u;
@@ -409,7 +462,63 @@ struct alignas(16) McuBatchMtpAcceptArgs {
     uint32_t cur_round = 0u;
     uint32_t stop_token_count = 0u;
     int32_t stop_tokens[kBatchMtpMaxStopTokens]{};
+    const int32_t* sampled_tokens = nullptr;
+    McuBatchMtpSlotSamplingState* sampling = nullptr;
 };
+
+#if !defined(SHELF_GPU_MCU_HSACO)
+enum class BatchMtpSamplingKind : uint8_t {
+    Unsupported = 0u,
+    Greedy = 1u,
+    StochasticTopK = 2u,
+};
+
+struct BatchMtpSamplingDecision {
+    BatchMtpSamplingKind kind = BatchMtpSamplingKind::Unsupported;
+    bool draft_gumbel_coupling = false;
+    bool any_presence_penalty = false;
+    uint32_t uniform_top_k = 0u;
+};
+
+inline BatchMtpSamplingDecision classify_batch_mtp_sampling(
+    std::span<const ::shelf::scheduling::SamplingConfig> configs,
+    const ::shelf::runtime::SpecCouplingPolicy& policy) noexcept {
+    BatchMtpSamplingDecision out{};
+    if (configs.empty() || configs.size() > kBatchMtpMaxSlots) return out;
+    bool all_greedy = true;
+    for (const auto& cfg : configs) {
+        if (cfg.langmix_guard_flags != 0u) return out;
+        if (!std::isfinite(cfg.temperature) || cfg.temperature < 0.0f) return out;
+        if (!std::isfinite(cfg.presence_penalty) ||
+            cfg.presence_penalty < ::shelf::scheduling::kMinPresencePenalty ||
+            cfg.presence_penalty > ::shelf::scheduling::kMaxPresencePenalty) {
+            return out;
+        }
+        if (cfg.temperature != 0.0f || cfg.presence_penalty != 0.0f) {
+            all_greedy = false;
+        }
+    }
+    if (all_greedy) {
+        out.kind = BatchMtpSamplingKind::Greedy;
+        return out;
+    }
+    uint32_t uniform_k = 0u;
+    if (!::shelf::runtime::spec_batch_homogeneous_partitioned_topk(configs, uniform_k)) {
+        return out;
+    }
+    bool any_pres = false;
+    for (const auto& cfg : configs) {
+        if (!std::isfinite(cfg.top_p) || !(cfg.top_p > 0.0f) || cfg.top_p > 1.0f) return out;
+        if (!std::isfinite(cfg.min_p) || cfg.min_p < 0.0f || cfg.min_p > 1.0f) return out;
+        if (cfg.presence_penalty != 0.0f) any_pres = true;
+    }
+    out.kind = BatchMtpSamplingKind::StochasticTopK;
+    out.uniform_top_k = uniform_k;
+    out.any_presence_penalty = any_pres;
+    out.draft_gumbel_coupling = !policy.is_off();
+    return out;
+}
+#endif
 
 inline bool parse_batch_mtp_enabled(const char* env) noexcept {
     if (env == nullptr || env[0] == '\0') return false;

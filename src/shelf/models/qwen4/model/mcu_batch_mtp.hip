@@ -12,11 +12,13 @@
 #include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
 #include <shelf/runtime/gpu_mcu/mcu_policy.h>
+#include <shelf/runtime/gpu_mcu/sampling/in_wgp_presence_penalty.h>
 #include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
 #include <shelf/runtime/ja_langmix_guard.h>
 #include <shelf/runtime/logit_bias.h>
 #include <shelf/runtime/online_ngram.h>
 #include <shelf/runtime/program/program.h>
+#include <shelf/runtime/spec_sampling_coupling.h>
 #include <shelf/runtime/spec_verify_options.h>
 
 #include "shelf_gpu_mcu_qwen4_batch_mtp_draft_hsaco.inc"
@@ -49,12 +51,12 @@ using rt_ns::Program;
 using rt_ns::StaticParameterSlot;
 using rt_ns::WeightSlot;
 
-constexpr uint32_t kPlanNodes = 42u;
-constexpr uint32_t kVariants = 17u;
-constexpr uint32_t kPtrSlots = 20u;
+constexpr uint32_t kPlanNodes = 47u;
+constexpr uint32_t kVariants = 20u;
+constexpr uint32_t kPtrSlots = 24u;
 constexpr uint32_t kMaxHsBlocks = 2048u;
 constexpr uint32_t kMaxGdnStates = 32u;
-constexpr uint16_t kPcPleGather = 27u;
+constexpr uint16_t kPcPleGather = 30u;
 
 inline std::size_t align_up_256(std::size_t v) noexcept {
     return (v + 255u) & ~std::size_t{255u};
@@ -620,6 +622,11 @@ struct alignas(64) McuBatchMtpPayload {
     mcu::McuBatchMtpCopyHiddenArgs copy_hidden_args{};
     mcu::McuBatchMtpGdnAnchorState anchor{};
     mcu::McuShadowNgramState shadow_ngram[mcu::kBatchMtpMaxSlots]{};
+    mcu::McuBatchMtpSlotSamplingState sampling_state{};
+    mcu::McuBatchMtpSampleArgs draft0_sample_args{};
+    mcu::McuBatchMtpSampleArgs draft1_sample_args{};
+    mcu::McuBatchMtpSampleArgs draft2_sample_args{};
+    mcu::McuBatchMtpSampleArgs verify_sample_args{};
 
     int32_t verify_tokens[mcu::kBatchMtpMaxVerifyRows]{};
     uint32_t verify_positions[mcu::kBatchMtpMaxVerifyRows]{};
@@ -669,6 +676,9 @@ struct McuBatchMtpRuntime {
     mcu::GpuAqlKernelMetadata km_rollback{};
     mcu::GpuAqlKernelMetadata km_gdn_flush{};
     mcu::GpuAqlKernelMetadata km_copy_hidden{};
+    mcu::GpuAqlKernelMetadata km_sample_screened{};
+    mcu::GpuAqlKernelMetadata km_sample_full_s1{};
+    mcu::GpuAqlKernelMetadata km_sample_full_s2{};
 
     McuBatchMtpPayload* dev_payload = nullptr;
     mcu::McuBatchMtpAcceptOutput* host_accept_out = nullptr;
@@ -704,6 +714,16 @@ struct McuBatchMtpRuntime {
     float* gdn_pp_k = nullptr;
     float* gdn_pp_a = nullptr;
     uint32_t gdn_bank_rows = 0u;
+
+    float* dev_sampling_logits = nullptr;
+    std::size_t dev_sampling_logits_bytes = 0u;
+    float* dev_sample_part_val = nullptr;
+    int32_t* dev_sample_part_id = nullptr;
+    uint32_t* dev_sample_part_invalid = nullptr;
+    int32_t* dev_sampled_tokens = nullptr;
+    uint32_t* dev_presence_bitsets = nullptr;
+    uint32_t* host_presence_staging = nullptr;
+    std::size_t dev_presence_bitset_words = 0u;
 
     struct alignas(64) ShadowNgramBankData {
         int32_t ring[mcu::kMcuShadowNgramRingCap];
@@ -783,7 +803,10 @@ struct McuBatchMtpRuntime {
             !resolve_km(km_accept_step, mcu::kGpuMcuBatchMtpAcceptStepSymbol) ||
             !resolve_km(km_rollback, mcu::kGpuMcuBatchMtpRollbackSymbol) ||
             !resolve_km(km_gdn_flush, mcu::kGpuMcuBatchMtpGdnFlushSymbol) ||
-            !resolve_km(km_copy_hidden, mcu::kGpuMcuBatchMtpCopyHiddenSymbol)) {
+            !resolve_km(km_copy_hidden, mcu::kGpuMcuBatchMtpCopyHiddenSymbol) ||
+            !resolve_km(km_sample_screened, mcu::kGpuMcuBatchMtpSampleScreenedSymbol) ||
+            !resolve_km(km_sample_full_s1, mcu::kGpuMcuBatchMtpSampleFullS1Symbol) ||
+            !resolve_km(km_sample_full_s2, mcu::kGpuMcuBatchMtpSampleFullS2Symbol)) {
             return load_error;
         }
 
@@ -870,6 +893,10 @@ struct McuBatchMtpRuntime {
         h_ptrs[17].ptr = reinterpret_cast<uint64_t>(&dev_payload->ngram_prep_args);
         h_ptrs[18].ptr = reinterpret_cast<uint64_t>(&dev_payload->branch_skip_draft_flag);
         h_ptrs[19].ptr = reinterpret_cast<uint64_t>(&dev_payload->branch_d0_skip_flag);
+        h_ptrs[20].ptr = reinterpret_cast<uint64_t>(&dev_payload->draft0_sample_args);
+        h_ptrs[21].ptr = reinterpret_cast<uint64_t>(&dev_payload->draft1_sample_args);
+        h_ptrs[22].ptr = reinterpret_cast<uint64_t>(&dev_payload->draft2_sample_args);
+        h_ptrs[23].ptr = reinterpret_cast<uint64_t>(&dev_payload->verify_sample_args);
 
         std::array<mcu::McuPlanNode, kPlanNodes> h_plan{};
         std::array<mcu::McuKernargSourceDesc, kPlanNodes> h_srcs{};
@@ -908,44 +935,49 @@ struct McuBatchMtpRuntime {
         def(6u, 8u, kHwBar, 1);
         def(7u, 9u, kHwBar, 1);
         def(8u, 10u, kHwBar, 1);
-        def(9u, 11u, kHwBar, 2);
-        def(10u, 11u, kHwBarSig, 2);
-        def(11u, 0u, mcu::kMcuNodeWaitChain, -1);
-        def(12u, kPcPleGather, mcu::kMcuNodeMtpLoopBranch, 19, 13u);
+        def(9u, 17u, kHwBar, 20);
+        def(10u, 11u, kHwBar, 2);
+        def(11u, 11u, kHwBarSig, 2);
+        def(12u, 0u, mcu::kMcuNodeWaitChain, -1);
+        def(13u, kPcPleGather, mcu::kMcuNodeMtpLoopBranch, 19, 14u);
 
-        def(13u, 0u, kHwBar, 3);
-        def(14u, 4u, kHwBar, 4);
-        def(15u, 5u, kHwBar, 4);
-        def(16u, 8u, kHwBar, 4);
-        def(17u, 9u, kHwBar, 4);
-        def(18u, 10u, kHwBar, 4);
-        def(19u, 11u, kHwBar, 5);
+        def(14u, 0u, kHwBar, 3);
+        def(15u, 4u, kHwBar, 4);
+        def(16u, 5u, kHwBar, 4);
+        def(17u, 8u, kHwBar, 4);
+        def(18u, 9u, kHwBar, 4);
+        def(19u, 10u, kHwBar, 4);
+        def(20u, 17u, kHwBar, 21);
+        def(21u, 11u, kHwBar, 5);
 
-        def(20u, 0u, kHwBar, 6);
-        def(21u, 4u, kHwBar, 7);
-        def(22u, 5u, kHwBar, 7);
-        def(23u, 8u, kHwBar, 7);
-        def(24u, 9u, kHwBar, 7);
-        def(25u, 10u, kHwBar, 7);
-        def(26u, 11u, kHwBar, 8);
+        def(22u, 0u, kHwBar, 6);
+        def(23u, 4u, kHwBar, 7);
+        def(24u, 5u, kHwBar, 7);
+        def(25u, 8u, kHwBar, 7);
+        def(26u, 9u, kHwBar, 7);
+        def(27u, 10u, kHwBar, 7);
+        def(28u, 17u, kHwBar, 22);
+        def(29u, 11u, kHwBar, 8);
 
-        def(27u, 12u, kHwBar, 9);
-        def(28u, 1u, kHwBar, 10);
-        def(29u, 4u, kHwBar, 11);
-        def(30u, 5u, kHwBar, 11);
-        def(31u, 8u, kHwBar, 11);
-        def(32u, 9u, kHwBar, 11);
-        def(33u, 10u, kHwBar, 11);
+        def(30u, 12u, kHwBar, 9);
+        def(31u, 1u, kHwBar, 10);
+        def(32u, 4u, kHwBar, 11);
+        def(33u, 5u, kHwBar, 11);
+        def(34u, 8u, kHwBar, 11);
+        def(35u, 9u, kHwBar, 11);
+        def(36u, 10u, kHwBar, 11);
+        def(37u, 17u, kHwBar, 23);
+        def(38u, 19u, kHwBar, 23);
 
-        def(34u, 13u, kHwBar, 12);
-        def(35u, 14u, kHwBarSig, 13);
-        def(36u, 0u, mcu::kMcuNodeWaitChain, -1);
-        def(37u, 0u, mcu::kMcuNodeMtpLoopBranch, 14, 38u);
-        def(38u, 15u, kHwBar, 15);
-        def(39u, 16u, kHwBarSig, 16);
-        def(40u, 0u, mcu::kMcuNodeWaitChain, -1);
-        h_plan[41u].flags = mcu::kMcuNodeEnd;
-        h_bind[41u].enabled = 1u;
+        def(39u, 13u, kHwBar, 12);
+        def(40u, 14u, kHwBarSig, 13);
+        def(41u, 0u, mcu::kMcuNodeWaitChain, -1);
+        def(42u, 0u, mcu::kMcuNodeMtpLoopBranch, 14, 43u);
+        def(43u, 15u, kHwBar, 15);
+        def(44u, 16u, kHwBarSig, 16);
+        def(45u, 0u, mcu::kMcuNodeWaitChain, -1);
+        h_plan[46u].flags = mcu::kMcuNodeEnd;
+        h_bind[46u].enabled = 1u;
 
         const mcu::AqlMemoryPolicy wp = mcu::kMcuAgentAqlPolicy;
         std::array<mcu::McuKernelVariantDesc, kVariants> h_vars{
@@ -969,6 +1001,12 @@ struct McuBatchMtpRuntime {
             mcu::make_kernel_variant(15u, km_gdn_flush, 0u, 256u, 128u, wp,
                                      mcu::AqlHiddenArgsPolicy::IfFits, 16u, 30u),
             mcu::make_kernel_variant(16u, km_copy_hidden, 0u, 256u, 16u, wp),
+            mcu::make_kernel_variant(17u, km_sample_screened, 0u, 256u,
+                                     mcu::kBatchMtpMaxVerifyRows, wp),
+            mcu::make_kernel_variant(18u, km_sample_full_s1, 0u, 256u,
+                                     mcu::kBatchMtpMaxVerifyRows * mcu::kBatchMtpSampleParts, wp),
+            mcu::make_kernel_variant(19u, km_sample_full_s2, 0u, 256u,
+                                     mcu::kBatchMtpMaxVerifyRows, wp),
         };
         std::array<mcu::GpuMcuRetainedPacket, kVariants> h_ret{};
         for (uint32_t i = 0u; i < kVariants; ++i) h_ret[i] = h_vars[i].packet;
@@ -1111,6 +1149,74 @@ struct McuBatchMtpRuntime {
         return Status::make_ok();
     }
 
+    Status ensure_stochastic_buffers(uint32_t vocab, bool need_presence) noexcept {
+        const std::size_t logits_bytes =
+            static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) * vocab * sizeof(float);
+        if (dev_sampling_logits_bytes < logits_bytes) {
+            if (dev_sampling_logits != nullptr) {
+                if (hipFree(dev_sampling_logits) != hipSuccess) {
+                    return Status::hip_error("hipFree(batch mtp logits)", "free failed",
+                                             __FILE__, __LINE__);
+                }
+                dev_sampling_logits = nullptr;
+                dev_sampling_logits_bytes = 0u;
+            }
+            if (hipMalloc(reinterpret_cast<void**>(&dev_sampling_logits), logits_bytes) != hipSuccess) {
+                return Status::hip_error("hipMalloc(batch mtp logits)", "alloc failed",
+                                         __FILE__, __LINE__);
+            }
+            dev_sampling_logits_bytes = logits_bytes;
+        }
+        if (dev_sample_part_val == nullptr) {
+            const std::size_t part_elems =
+                static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) *
+                mcu::kBatchMtpSampleParts * mcu::kBatchMtpSampleMaxTopK;
+            if (hipMalloc(reinterpret_cast<void**>(&dev_sample_part_val),
+                          part_elems * sizeof(float)) != hipSuccess ||
+                hipMalloc(reinterpret_cast<void**>(&dev_sample_part_id),
+                          part_elems * sizeof(int32_t)) != hipSuccess ||
+                hipMalloc(reinterpret_cast<void**>(&dev_sample_part_invalid),
+                          static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) *
+                              mcu::kBatchMtpSampleParts * sizeof(uint32_t)) != hipSuccess ||
+                hipMalloc(reinterpret_cast<void**>(&dev_sampled_tokens),
+                          static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) *
+                              sizeof(int32_t)) != hipSuccess) {
+                return Status::hip_error("hipMalloc(batch mtp sample scratch)", "alloc failed",
+                                         __FILE__, __LINE__);
+            }
+        }
+        if (need_presence) {
+            const std::size_t words = (static_cast<std::size_t>(vocab) + 31u) >> 5u;
+            if (dev_presence_bitset_words < words) {
+                if (dev_presence_bitsets != nullptr) {
+                    if (hipFree(dev_presence_bitsets) != hipSuccess) {
+                        return Status::hip_error("hipFree(batch mtp presence)", "free failed",
+                                                 __FILE__, __LINE__);
+                    }
+                    dev_presence_bitsets = nullptr;
+                }
+                if (host_presence_staging != nullptr) {
+                    if (hipHostFree(host_presence_staging) != hipSuccess) {
+                        return Status::hip_error("hipHostFree(batch mtp presence)", "free failed",
+                                                 __FILE__, __LINE__);
+                    }
+                    host_presence_staging = nullptr;
+                }
+                dev_presence_bitset_words = 0u;
+                const std::size_t bytes =
+                    static_cast<std::size_t>(mcu::kBatchMtpMaxSlots) * words * sizeof(uint32_t);
+                if (hipMalloc(reinterpret_cast<void**>(&dev_presence_bitsets), bytes) != hipSuccess ||
+                    hipHostMalloc(reinterpret_cast<void**>(&host_presence_staging), bytes,
+                                  hipHostMallocDefault) != hipSuccess) {
+                    return Status::hip_error("hipMalloc(batch mtp presence)", "alloc failed",
+                                             __FILE__, __LINE__);
+                }
+                dev_presence_bitset_words = words;
+            }
+        }
+        return Status::make_ok();
+    }
+
     void reset_ngram_cache() noexcept {
         for (auto& bk : ngram_banks) {
             bk.resident = false;
@@ -1165,6 +1271,21 @@ struct McuBatchMtpRuntime {
         free_dev(gdn_pp_k);
         free_dev(gdn_pp_a);
         gdn_bank_rows = 0u;
+        free_dev(dev_sampling_logits);
+        dev_sampling_logits_bytes = 0u;
+        free_dev(dev_sample_part_val);
+        free_dev(dev_sample_part_id);
+        free_dev(dev_sample_part_invalid);
+        free_dev(dev_sampled_tokens);
+        free_dev(dev_presence_bitsets);
+        if (host_presence_staging != nullptr) {
+            if (hipHostFree(host_presence_staging) != hipSuccess) {
+                note(Status::hip_error("hipHostFree(batch mtp presence)", "free failed",
+                                       __FILE__, __LINE__));
+            }
+            host_presence_staging = nullptr;
+        }
+        dev_presence_bitset_words = 0u;
         for (auto& bk : ngram_banks) {
             free_dev(bk.dev_data);
             if (bk.host_stage != nullptr) {
@@ -1278,6 +1399,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     uint32_t drafts = 0u;
     uint32_t long_copy_ready_slots = 0u;
     bool any_matcher = false;
+    std::array<::shelf::scheduling::SamplingConfig, mcu::kBatchMtpMaxSlots> slot_samplings{};
     for (uint32_t s = 0u; s < active_slots; ++s) {
         const auto& sl = slots[s];
         if (sl.drafter == nullptr || sl.sequence == nullptr || sl.drafter->sequence == nullptr ||
@@ -1297,11 +1419,11 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
             sl.sequence->slot >= target->sequence_pool->max_sequences() ||
             dr.window_tokens != slots.front().drafter->window_tokens ||
             dr.sink_tokens != slots.front().drafter->sink_tokens ||
-            dr.sampling.temperature != 0.0f ||
-            dr.sampling.presence_penalty != 0.0f ||
-            dr.sampling.langmix_guard_flags != 0u) {
+            dr.sampling.langmix_guard_flags != 0u ||
+            (dr.presence_token_count != 0u && dr.presence_tokens == nullptr)) {
             return res;
         }
+        slot_samplings[s] = dr.sampling;
         const uint32_t sk = sl.use_slot_drafts ? sl.num_drafts : dr.num_drafts;
         if (sk == 0u || sk > mcu::kBatchMtpMaxDrafts || sk > dr.num_drafts ||
             sk >= sl.remaining_tokens || dr.hidden_cache.ndim() == 0u ||
@@ -1347,6 +1469,20 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         long_copy_ready_slots == active_slots) {
         return res;
     }
+
+    const rt_ns::SpecCouplingPolicy coupling_policy = rt_ns::resolve_spec_coupling_policy();
+    const mcu::BatchMtpSamplingDecision samp_decision = mcu::classify_batch_mtp_sampling(
+        std::span<const ::shelf::scheduling::SamplingConfig>(slot_samplings.data(), active_slots),
+        coupling_policy);
+    if (samp_decision.kind == mcu::BatchMtpSamplingKind::Unsupported) {
+        return res;
+    }
+    const bool is_stochastic_batch =
+        (samp_decision.kind == mcu::BatchMtpSamplingKind::StochasticTopK);
+    const bool batch_draft_gumbel_coupling =
+        is_stochastic_batch && samp_decision.draft_gumbel_coupling;
+    const bool any_presence_penalty =
+        is_stochastic_batch && samp_decision.any_presence_penalty;
 
     const uint32_t verify_stride = drafts + 1u;
     const uint32_t verify_rows = active_slots * verify_stride;
@@ -1590,15 +1726,28 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         has_gdn ? mcu::batch_mtp_gdn_bank_rows(verify_rows, rt->gdn_bank_rows) : 0u;
     const bool need_gdn_grow = has_gdn && want_gdn_rows > rt->gdn_bank_rows;
     const bool shadow_ngram_active =
+        !is_stochastic_batch &&
         any_matcher && (ngram_override == 1 || (ngram_override < 0 && active_slots <= 4u));
     const std::size_t bm_bytes = static_cast<std::size_t>(verify_rows) * pt.mask_bytes;
     const std::size_t qsa_score_bytes =
         static_cast<std::size_t>(verify_rows) * pt.qsa_max_blocks * sizeof(float);
+    const std::size_t need_logits_bytes = is_stochastic_batch
+        ? (static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) * vocab * sizeof(float))
+        : 0u;
+    const std::size_t need_pres_words = any_presence_penalty
+        ? ((static_cast<std::size_t>(vocab) + 31u) >> 5u)
+        : 0u;
     const bool need_qsa_grow =
         bm_bytes > rt->dev_block_mask_bytes || qsa_score_bytes > rt->dev_qsa_scores_bytes;
     const bool need_ngram_grow =
         shadow_ngram_active && active_slots > rt->allocated_ngram_banks;
-    if (rt->session.fsm().launched() && (need_gdn_grow || need_qsa_grow || need_ngram_grow)) {
+    const bool need_stoch_grow =
+        is_stochastic_batch &&
+        (need_logits_bytes > rt->dev_sampling_logits_bytes ||
+         rt->dev_sample_part_val == nullptr ||
+         (any_presence_penalty && need_pres_words > rt->dev_presence_bitset_words));
+    if (rt->session.fsm().launched() &&
+        (need_gdn_grow || need_qsa_grow || need_ngram_grow || need_stoch_grow)) {
         if (const Status st = pause_qwen4_35b_mcu_batch_mtp(context); !st.ok()) return st;
     }
     if (need_gdn_grow) {
@@ -1611,6 +1760,9 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     if (Status st = rt->ensure_qsa_buffers(bm_bytes, qsa_score_bytes); !st.ok()) return st;
     if (shadow_ngram_active) {
         if (Status st = rt->ensure_ngram_banks(active_slots); !st.ok()) return st;
+    }
+    if (is_stochastic_batch) {
+        if (Status st = rt->ensure_stochastic_buffers(vocab, any_presence_penalty); !st.ok()) return st;
     }
 
     const auto started = std::chrono::steady_clock::now();
@@ -1742,7 +1894,8 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     p.draft2_args.total_rows = active_slots;
 
     auto fill_head = [&](mcu::McuBatchMtpHeadArgs& ha, const ::shelf::bf16_t* hptr,
-                         uint32_t rows, uint32_t h_hot, uint32_t max_u) {
+                         uint32_t rows, uint32_t h_hot, uint32_t max_u,
+                         float* full_logits_ptr, bool full_vocab_mode) {
         ha.hidden = hptr;
         ha.suh = static_cast<const uint16_t*>(lm_w.payload.exl3.suh);
         ha.screen_codes = target->head_screen_codes.data<void>();
@@ -1762,11 +1915,63 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         ha.scale_stride = hidden >> 7u;
         ha.hot = h_hot;
         ha.max_unique = max_u;
+        ha.full_logits = full_logits_ptr;
+        ha.full_vocab = full_vocab_mode ? 1u : 0u;
     };
-    fill_head(p.draft0_head_args, rt->dev_draft0_final_out, active_slots, draft_hot, draft_max_unique);
-    fill_head(p.draft1_head_args, rt->dev_draft1_final_out, active_slots, draft_hot, draft_max_unique);
-    fill_head(p.draft2_head_args, rt->dev_draft0_final_out, active_slots, draft_hot, draft_max_unique);
-    fill_head(p.verify_head_args, rt->dev_verify_final_out, verify_rows, hot, verify_max_unique);
+    float* draft_logits_ptr = batch_draft_gumbel_coupling ? rt->dev_sampling_logits : nullptr;
+    float* verify_logits_ptr = is_stochastic_batch ? rt->dev_sampling_logits : nullptr;
+    fill_head(p.draft0_head_args, rt->dev_draft0_final_out, active_slots, draft_hot,
+              draft_max_unique, draft_logits_ptr, false);
+    fill_head(p.draft1_head_args, rt->dev_draft1_final_out, active_slots, draft_hot,
+              draft_max_unique, draft_logits_ptr, false);
+    fill_head(p.draft2_head_args, rt->dev_draft0_final_out, active_slots, draft_hot,
+              draft_max_unique, draft_logits_ptr, false);
+    fill_head(p.verify_head_args, rt->dev_verify_final_out, verify_rows, hot,
+              verify_max_unique, verify_logits_ptr, any_presence_penalty);
+
+    if (is_stochastic_batch) {
+        p.sampling_state.top_k = samp_decision.uniform_top_k;
+        p.sampling_state.vocab_size = vocab;
+        p.sampling_state.any_presence_penalty = any_presence_penalty ? 1u : 0u;
+        p.sampling_state.presence_bitsets =
+            any_presence_penalty ? rt->dev_presence_bitsets : nullptr;
+        p.sampling_state.presence_bitset_words =
+            any_presence_penalty ? static_cast<uint32_t>(need_pres_words) : 0u;
+        for (uint32_t s = 0u; s < active_slots; ++s) {
+            const auto& dr = *slots[s].drafter;
+            p.sampling_state.temperature[s] = dr.sampling.temperature;
+            p.sampling_state.top_p[s] = dr.sampling.top_p;
+            p.sampling_state.min_p[s] = dr.sampling.min_p;
+            p.sampling_state.presence_penalty[s] = dr.sampling.presence_penalty;
+            p.sampling_state.seed[s] = dr.sampling.seed;
+            p.sampling_state.sample_index[s] = dr.sample_index;
+        }
+        auto fill_sample_args = [&](mcu::McuBatchMtpSampleArgs& sa, uint32_t rows_n,
+                                    uint32_t h_hot, bool is_dr, uint32_t step_i) {
+            sa.logits = rt->dev_sampling_logits;
+            sa.hs_scratch = rt->hs_scratch;
+            sa.verify_tokens = rt->dev_payload->verify_tokens;
+            sa.sampling = &rt->dev_payload->sampling_state;
+            sa.part_topk_val = rt->dev_sample_part_val;
+            sa.part_topk_id = rt->dev_sample_part_id;
+            sa.part_invalid = rt->dev_sample_part_invalid;
+            sa.out_tokens = rt->dev_sampled_tokens;
+            sa.error_word = &rt->dev_payload->error_word;
+            sa.rows = rows_n;
+            sa.vocab = vocab;
+            sa.hidden_size = hidden;
+            sa.hot = h_hot;
+            sa.active_slots = active_slots;
+            sa.verify_stride = verify_stride;
+            sa.is_draft = is_dr ? 1u : 0u;
+            sa.draft_step_idx = step_i;
+            sa.parts = mcu::kBatchMtpSampleParts;
+        };
+        fill_sample_args(p.draft0_sample_args, active_slots, draft_hot, true, 0u);
+        fill_sample_args(p.draft1_sample_args, active_slots, draft_hot, true, 1u);
+        fill_sample_args(p.draft2_sample_args, active_slots, draft_hot, true, 2u);
+        fill_sample_args(p.verify_sample_args, verify_rows, hot, false, 0u);
+    }
 
     const HsScratchOffsets draft_so = hs_scratch_offsets(active_slots, vocab, hidden, draft_hot);
     const HsScratchOffsets verify_so = hs_scratch_offsets(verify_rows, vocab, hidden, hot);
@@ -1788,6 +1993,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         sa.cur_target_pos = rt->dev_payload->cur_target_pos;
         sa.shadow_ngram = shadow_ngram_active ? rt->dev_payload->shadow_ngram : nullptr;
         sa.branch_skip_flag = skip_flag;
+        sa.sampled_tokens = batch_draft_gumbel_coupling ? rt->dev_sampled_tokens : nullptr;
         sa.active_slots = active_slots;
         sa.drafts = drafts;
         sa.step_idx = step_idx;
@@ -2045,6 +2251,8 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     p.accept_args.max_unique = verify_max_unique;
     p.accept_args.max_rounds = max_rounds;
     p.accept_args.cur_round = 0u;
+    p.accept_args.sampled_tokens = is_stochastic_batch ? rt->dev_sampled_tokens : nullptr;
+    p.accept_args.sampling = is_stochastic_batch ? &rt->dev_payload->sampling_state : nullptr;
     p.accept_args.stop_token_count = 0u;
     for (const int32_t tok : target->config.stop_tokens) {
         if (tok >= 0 && p.accept_args.stop_token_count < mcu::kBatchMtpMaxStopTokens) {
@@ -2103,9 +2311,13 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         h_bind[head_pc + 4u].variant_id = 10u;
         h_bind[head_pc + 4u].workgroup_count_x = draft_max_unique;
 
-        h_bind[head_pc + 5u].enabled = en ? 1u : 0u;
-        h_bind[head_pc + 5u].variant_id = 11u;
-        h_bind[head_pc + 5u].workgroup_count_x = 1u;
+        h_bind[head_pc + 5u].enabled = (en && batch_draft_gumbel_coupling) ? 1u : 0u;
+        h_bind[head_pc + 5u].variant_id = 17u;
+        h_bind[head_pc + 5u].workgroup_count_x = active_slots;
+
+        h_bind[head_pc + 6u].enabled = en ? 1u : 0u;
+        h_bind[head_pc + 6u].variant_id = 11u;
+        h_bind[head_pc + 6u].workgroup_count_x = 1u;
     };
 
     h_bind[0u].enabled = 1u;
@@ -2119,62 +2331,75 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     h_bind[3u].enabled = 1u;
 
     set_draft_head_and_step(4u, true);
-    h_bind[9u].enabled = shadow_ngram_active ? 0u : 1u;
-    h_bind[10u].enabled = shadow_ngram_active ? 1u : 0u;
-    h_bind[10u].variant_id = 11u;
-    h_bind[10u].workgroup_count_x = 1u;
+    h_bind[10u].enabled = shadow_ngram_active ? 0u : 1u;
     h_bind[11u].enabled = shadow_ngram_active ? 1u : 0u;
-    h_bind[12u].enabled = 1u;
+    h_bind[11u].variant_id = 11u;
+    h_bind[11u].workgroup_count_x = 1u;
+    h_bind[12u].enabled = shadow_ngram_active ? 1u : 0u;
+    h_bind[13u].enabled = 1u;
 
-    h_bind[13u].enabled = (drafts >= 2u) ? 1u : 0u;
-    h_bind[13u].variant_id = 0u;
-    h_bind[13u].workgroup_count_x = active_grid;
-    set_draft_head_and_step(14u, drafts >= 2u);
+    h_bind[14u].enabled = (drafts >= 2u) ? 1u : 0u;
+    h_bind[14u].variant_id = 0u;
+    h_bind[14u].workgroup_count_x = active_grid;
+    set_draft_head_and_step(15u, drafts >= 2u);
 
-    h_bind[20u].enabled = (drafts >= 3u) ? 1u : 0u;
-    h_bind[20u].variant_id = 0u;
-    h_bind[20u].workgroup_count_x = active_grid;
-    set_draft_head_and_step(21u, drafts >= 3u);
+    h_bind[22u].enabled = (drafts >= 3u) ? 1u : 0u;
+    h_bind[22u].variant_id = 0u;
+    h_bind[22u].workgroup_count_x = active_grid;
+    set_draft_head_and_step(23u, drafts >= 3u);
 
-    h_bind[27u].enabled = has_ple ? 1u : 0u;
-    h_bind[27u].variant_id = 12u;
-    h_bind[27u].workgroup_count_x = ple_gx;
+    h_bind[30u].enabled = has_ple ? 1u : 0u;
+    h_bind[30u].variant_id = 12u;
+    h_bind[30u].workgroup_count_x = ple_gx;
 
-    h_bind[28u].variant_id = verify_var;
-    h_bind[28u].workgroup_count_x = active_grid;
+    h_bind[31u].variant_id = verify_var;
+    h_bind[31u].workgroup_count_x = active_grid;
 
-    h_bind[29u].variant_id = 4u;
-    h_bind[29u].workgroup_count_x = verify_rows;
-    h_bind[29u].workgroup_count_y = groups;
+    h_bind[32u].variant_id = 4u;
+    h_bind[32u].workgroup_count_x = verify_rows;
+    h_bind[32u].workgroup_count_y = groups;
 
-    h_bind[30u].variant_id = verify_fwd_var;
-    h_bind[30u].workgroup_count_x = nb;
+    const bool run_verify_screen = !any_presence_penalty;
+    h_bind[33u].enabled = run_verify_screen ? 1u : 0u;
+    h_bind[33u].variant_id = verify_fwd_var;
+    h_bind[33u].workgroup_count_x = nb;
 
-    h_bind[31u].variant_id = 8u;
-    h_bind[31u].workgroup_count_x = verify_rows;
+    h_bind[34u].enabled = run_verify_screen ? 1u : 0u;
+    h_bind[34u].variant_id = 8u;
+    h_bind[34u].workgroup_count_x = verify_rows;
 
-    h_bind[32u].enabled = verify_rows > 1u ? 1u : 0u;
-    h_bind[32u].variant_id = 9u;
-    h_bind[32u].workgroup_count_x = 1u;
+    h_bind[35u].enabled = (run_verify_screen && verify_rows > 1u) ? 1u : 0u;
+    h_bind[35u].variant_id = 9u;
+    h_bind[35u].workgroup_count_x = 1u;
 
-    h_bind[33u].variant_id = 10u;
-    h_bind[33u].workgroup_count_x = verify_max_unique;
+    h_bind[36u].variant_id = 10u;
+    h_bind[36u].workgroup_count_x = run_verify_screen ? verify_max_unique : nb;
 
-    h_bind[34u].variant_id = 13u;
-    h_bind[34u].workgroup_count_x = 1u;
+    h_bind[37u].enabled = is_stochastic_batch ? 1u : 0u;
+    h_bind[37u].variant_id = any_presence_penalty ? 18u : 17u;
+    h_bind[37u].workgroup_count_x = any_presence_penalty
+        ? (verify_rows * mcu::kBatchMtpSampleParts)
+        : verify_rows;
 
-    h_bind[35u].variant_id = 14u;
-    h_bind[35u].workgroup_count_x = rollback_gx;
-    h_bind[35u].workgroup_count_y = active_slots;
+    h_bind[38u].enabled = (is_stochastic_batch && any_presence_penalty) ? 1u : 0u;
+    h_bind[38u].variant_id = 19u;
+    h_bind[38u].workgroup_count_x = verify_rows;
 
-    h_bind[38u].enabled = has_gdn ? 1u : 0u;
-    h_bind[38u].variant_id = 15u;
-    h_bind[38u].workgroup_count_x = 128u;
-    h_bind[38u].workgroup_count_y = active_slots;
-    h_bind[38u].workgroup_count_z = has_gdn ? va.gdn_state.num_gdn_states : 1u;
+    h_bind[39u].variant_id = 13u;
+    h_bind[39u].workgroup_count_x = 1u;
 
-    h_bind[39u].variant_id = 16u;
-    h_bind[39u].workgroup_count_x = active_slots;
+    h_bind[40u].variant_id = 14u;
+    h_bind[40u].workgroup_count_x = rollback_gx;
+    h_bind[40u].workgroup_count_y = active_slots;
+
+    h_bind[43u].enabled = has_gdn ? 1u : 0u;
+    h_bind[43u].variant_id = 15u;
+    h_bind[43u].workgroup_count_x = 128u;
+    h_bind[43u].workgroup_count_y = active_slots;
+    h_bind[43u].workgroup_count_z = has_gdn ? va.gdn_state.num_gdn_states : 1u;
+
+    h_bind[44u].variant_id = 16u;
+    h_bind[44u].workgroup_count_x = active_slots;
 
     uint32_t reserved = 0u;
     auto trim_all = [&]() {
@@ -2360,6 +2585,27 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     };
 
     *rt->host_accept_out = mcu::McuBatchMtpAcceptOutput{};
+    if (any_presence_penalty) {
+        const std::size_t words = need_pres_words;
+        std::fill_n(rt->host_presence_staging, active_slots * words, 0u);
+        for (uint32_t s = 0u; s < active_slots; ++s) {
+            const auto& dr = *slots[s].drafter;
+            uint32_t* dst = rt->host_presence_staging + static_cast<std::size_t>(s) * words;
+            if (dr.presence_tokens != nullptr && dr.presence_token_count > 0u) {
+                for (uint32_t i = 0u; i < dr.presence_token_count; ++i) {
+                    mcu::sampling::presence_bitset_set(
+                        dst, static_cast<uint32_t>(words), vocab, dr.presence_tokens[i]);
+                }
+            }
+        }
+        if (hipMemcpyAsync(rt->dev_presence_bitsets, rt->host_presence_staging,
+                           active_slots * words * sizeof(uint32_t),
+                           hipMemcpyHostToDevice, stream) != hipSuccess) {
+            if (const auto st = rt->session.wait_stream(stream, 10000u); !st.ok()) return fault(st);
+            return fault(Status::hip_error("hipMemcpyAsync(mcu batch mtp presence)",
+                                           "upload failed", __FILE__, __LINE__));
+        }
+    }
     if (hipMemcpyAsync(rt->dev_payload, &p, sizeof(p), hipMemcpyHostToDevice, stream) != hipSuccess ||
         hipMemcpyAsync(rt->session.bindings(), h_bind.data(), sizeof(h_bind), hipMemcpyHostToDevice, stream) != hipSuccess) {
         if (const auto st = rt->session.wait_stream(stream, 10000u); !st.ok()) return fault(st);

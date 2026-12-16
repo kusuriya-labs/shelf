@@ -455,6 +455,9 @@ struct alignas(16) McuMtpDraftStepArgs {
     uint32_t* loop_step_ptr = nullptr;
     ::shelf::bf16_t* ping_wide_out = nullptr;
     ::shelf::bf16_t* pong_wide_out = nullptr;
+    const float* draft_cand_logits = nullptr;
+    uint32_t draft_gumbel_coupling = 0u;
+    uint32_t draft_gumbel_reserved = 0u;
 };
 
 struct alignas(16) McuMtpAcceptArgs {

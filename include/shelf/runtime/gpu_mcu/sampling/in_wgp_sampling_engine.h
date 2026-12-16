@@ -17,9 +17,22 @@ namespace shelf::runtime::gpu_mcu::sampling {
 
 inline constexpr uint32_t kInWgpMaxSamplingAttempts = 32u;
 inline constexpr uint32_t kInWgpStochasticMaxTopK = 128u;
+inline constexpr uint32_t kInWgpGumbelCouplingMaxTopK = 64u;
 inline constexpr uint32_t kInWgpTopKCandCap = 512u;
 inline constexpr uint64_t kInWgpMaxSingleWgpScanOps = 33554432ull;
 inline constexpr uint32_t kInWgpMaxRingScanWindowForFullVocab = 64u;
+
+SHELF_IN_WGP_INLINE bool in_wgp_gumbel_coupling_eligible(
+    float temperature,
+    uint32_t top_k,
+    bool dfa_enabled,
+    bool dry_enabled,
+    bool check_sampling,
+    bool coupling_off) noexcept {
+    if (coupling_off || dfa_enabled || dry_enabled || check_sampling) return false;
+    if (!in_wgp_is_finite_f32(temperature) || !(temperature > 0.0f)) return false;
+    return top_k >= 1u && top_k <= kInWgpGumbelCouplingMaxTopK;
+}
 
 SHELF_IN_WGP_INLINE uint64_t in_wgp_splitmix64(uint64_t x) noexcept {
     x += 0x9E3779B97F4A7C15ull;
@@ -543,7 +556,6 @@ inline InWgpSamplingStepResult in_wgp_sample_candidates_cpu(
                                 : InWgpSamplingFallbackReason::NoFiniteCandidate);
         return res;
     }
-
     res.token_id = best_id;
     res.best_logit = best_v;
     res.next_dfa_state = best_nxt;
@@ -552,6 +564,121 @@ inline InWgpSamplingStepResult in_wgp_sample_candidates_cpu(
     res.presence_applied = best_pres ? 1u : 0u;
     res.dry_applied = best_dry ? 1u : 0u;
     return res;
+}
+
+inline int32_t in_wgp_sample_screened_topk_gumbel_cpu(
+    const float* row_logits,
+    uint32_t vocab_size,
+    const int32_t* block_ids,
+    uint32_t num_blocks,
+    float temperature,
+    float top_p,
+    float min_p,
+    uint32_t top_k,
+    uint64_t seed,
+    uint64_t sample_index,
+    float presence_penalty,
+    const uint32_t* presence_bitset,
+    uint32_t presence_bitset_words,
+    const int32_t* spec_tokens,
+    uint32_t spec_count) noexcept {
+    if (row_logits == nullptr || vocab_size == 0u ||
+        !in_wgp_is_finite_f32(temperature) || !(temperature > 0.0f) ||
+        !in_wgp_is_finite_f32(top_p) || !(top_p > 0.0f) || top_p > 1.0f ||
+        !in_wgp_is_finite_f32(min_p) || min_p < 0.0f || min_p > 1.0f ||
+        top_k == 0u || top_k > kInWgpGumbelCouplingMaxTopK) {
+        return -1;
+    }
+    const bool has_presence = in_wgp_is_finite_f32(presence_penalty) && presence_penalty != 0.0f;
+    struct CandPair {
+        float val;
+        int32_t id;
+    };
+    std::vector<CandPair> cands;
+    auto push_token = [&](uint32_t tok) -> bool {
+        if (tok >= vocab_size) return true;
+        const float raw = row_logits[tok];
+        if (std::isnan(raw) || (std::isinf(raw) && raw > 0.0f)) return false;
+        if (!std::isfinite(raw)) return true;
+        float sc = raw;
+        if (has_presence) {
+            const uint32_t widx = tok >> 5u;
+            bool present = (presence_bitset != nullptr && widx < presence_bitset_words) &&
+                           ((presence_bitset[widx] & (1u << (tok & 31u))) != 0u);
+            if (!present && spec_tokens != nullptr) {
+                for (uint32_t k = 0u; k < spec_count; ++k) {
+                    if (spec_tokens[k] == static_cast<int32_t>(tok)) {
+                        present = true;
+                        break;
+                    }
+                }
+            }
+            if (present) {
+                sc -= presence_penalty;
+                if (!std::isfinite(sc)) return false;
+            }
+        }
+        cands.push_back(CandPair{sc, static_cast<int32_t>(tok)});
+        return true;
+    };
+    if (block_ids != nullptr) {
+        cands.reserve(static_cast<std::size_t>(num_blocks) * 128u);
+        for (uint32_t b = 0u; b < num_blocks; ++b) {
+            const int32_t blk = block_ids[b];
+            if (blk < 0) continue;
+            const uint32_t base = static_cast<uint32_t>(blk) * 128u;
+            for (uint32_t j = 0u; j < 128u; ++j) {
+                if (!push_token(base + j)) return -1;
+            }
+        }
+    } else {
+        cands.reserve(vocab_size);
+        for (uint32_t tok = 0u; tok < vocab_size; ++tok) {
+            if (!push_token(tok)) return -1;
+        }
+    }
+    if (cands.empty()) return -1;
+    const uint32_t eff_k = top_k < static_cast<uint32_t>(cands.size())
+        ? top_k
+        : static_cast<uint32_t>(cands.size());
+    auto cmp = [](const CandPair& a, const CandPair& b) {
+        return a.val > b.val || (a.val == b.val && a.id < b.id);
+    };
+    std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(eff_k),
+                      cands.end(), cmp);
+    const float lmax = cands[0].val;
+    if (!std::isfinite(lmax)) return -1;
+    double z = 0.0;
+    const bool top_p_active = top_p < 1.0f;
+    const bool min_p_active = min_p > 0.0f;
+    if (top_p_active) {
+        for (uint32_t i = 0u; i < eff_k; ++i) {
+            z += static_cast<double>(in_wgp_expf((cands[i].val - lmax) / temperature));
+        }
+        if (!std::isfinite(z) || !(z > 0.0)) return -1;
+    }
+    const double top_p_mass = top_p_active ? static_cast<double>(top_p) * z : 0.0;
+    const uint64_t att_base = in_wgp_rng_attempt_base(seed, sample_index, 0u);
+    double prefix = 0.0;
+    float best_g = -INFINITY;
+    int32_t best_tok = INT32_MAX;
+    for (uint32_t i = 0u; i < eff_k; ++i) {
+        const float w = in_wgp_expf((cands[i].val - lmax) / temperature);
+        const bool take =
+            (!top_p_active || prefix < top_p_mass) &&
+            (!min_p_active || w >= min_p);
+        prefix += static_cast<double>(w);
+        if (!take) continue;
+        const int32_t tok = cands[i].id;
+        const float u = in_wgp_uniform_from_base(att_base, static_cast<uint64_t>(tok));
+        const float g = (cands[i].val - lmax) / temperature + in_wgp_gumbel(u);
+        if (std::isfinite(g) &&
+            (best_tok == INT32_MAX || g > best_g || (g == best_g && tok < best_tok))) {
+            best_g = g;
+            best_tok = tok;
+        }
+    }
+    return best_tok == INT32_MAX ? -1 : best_tok;
 }
 
 #endif
@@ -1440,6 +1567,692 @@ __device__ __forceinline__ void in_wgp_sample_block_candidates_wgp(
         }
     }
     __syncthreads();
+}
+
+__device__ __forceinline__ bool in_wgp_topk_better(
+    float va, int32_t ia, float vb, int32_t ib) noexcept {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+__device__ __forceinline__ bool in_wgp_cand_beats_thresh(
+    float val, int32_t id, float thresh_v, int32_t thresh_id) noexcept {
+    return in_wgp_is_finite_f32(val) &&
+           ((val > thresh_v) || (val == thresh_v && thresh_id != INT32_MAX && id < thresh_id));
+}
+
+__device__ __forceinline__ void in_wgp_warp_bitonic_merge32_desc(
+    float& v, int32_t& id, uint32_t lane) noexcept {
+#pragma unroll
+    for (uint32_t j = 16u; j > 0u; j >>= 1u) {
+        const float ov = __shfl_xor(v, static_cast<int>(j), 32);
+        const int32_t oi = __shfl_xor(id, static_cast<int>(j), 32);
+        const bool is_lo = (lane & j) == 0u;
+        const bool take_other =
+            is_lo ? in_wgp_topk_better(ov, oi, v, id) : in_wgp_topk_better(v, id, ov, oi);
+        if (take_other) {
+            v = ov;
+            id = oi;
+        }
+    }
+}
+
+__device__ __forceinline__ void in_wgp_warp_bitonic_sort32_desc(
+    float& v, int32_t& id, uint32_t lane) noexcept {
+#pragma unroll
+    for (uint32_t k = 2u; k <= 32u; k <<= 1u) {
+        const bool dir = (lane & k) == 0u;
+#pragma unroll
+        for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
+            const float ov = __shfl_xor(v, static_cast<int>(j), 32);
+            const int32_t oi = __shfl_xor(id, static_cast<int>(j), 32);
+            const bool is_lo = (lane & j) == 0u;
+            const bool want_max = (is_lo == dir);
+            const bool take_other =
+                want_max ? in_wgp_topk_better(ov, oi, v, id) : in_wgp_topk_better(v, id, ov, oi);
+            if (take_other) {
+                v = ov;
+                id = oi;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void in_wgp_warp_merge_top32(
+    float& av, int32_t& aid, float bv, int32_t bid, uint32_t lane) noexcept {
+    const float rbv = __shfl(bv, static_cast<int>(31u - lane), 32);
+    const int32_t rbi = __shfl(bid, static_cast<int>(31u - lane), 32);
+    if (in_wgp_topk_better(rbv, rbi, av, aid)) {
+        av = rbv;
+        aid = rbi;
+    }
+    in_wgp_warp_bitonic_merge32_desc(av, aid, lane);
+}
+
+__device__ __forceinline__ void in_wgp_warp_merge_top64(
+    float& a0v, int32_t& a0i, float& a1v, int32_t& a1i,
+    float b0v, int32_t b0i, float b1v, int32_t b1i, uint32_t lane) noexcept {
+    const int rev_lane = static_cast<int>(31u - lane);
+    const float rb1v = __shfl(b1v, rev_lane, 32);
+    const int32_t rb1i = __shfl(b1i, rev_lane, 32);
+    const float rb0v = __shfl(b0v, rev_lane, 32);
+    const int32_t rb0i = __shfl(b0i, rev_lane, 32);
+    float h0v = a0v;
+    int32_t h0i = a0i;
+    if (in_wgp_topk_better(rb1v, rb1i, h0v, h0i)) {
+        h0v = rb1v;
+        h0i = rb1i;
+    }
+    float h1v = a1v;
+    int32_t h1i = a1i;
+    if (in_wgp_topk_better(rb0v, rb0i, h1v, h1i)) {
+        h1v = rb0v;
+        h1i = rb0i;
+    }
+    if (in_wgp_topk_better(h1v, h1i, h0v, h0i)) {
+        a0v = h1v;
+        a0i = h1i;
+        a1v = h0v;
+        a1i = h0i;
+    } else {
+        a0v = h0v;
+        a0i = h0i;
+        a1v = h1v;
+        a1i = h1i;
+    }
+    in_wgp_warp_bitonic_merge32_desc(a0v, a0i, lane);
+    in_wgp_warp_bitonic_merge32_desc(a1v, a1i, lane);
+}
+
+__device__ __forceinline__ void in_wgp_warp_merge_32_into_top64(
+    float& a0v, int32_t& a0i, float& a1v, int32_t& a1i,
+    float cv, int32_t ci, uint32_t lane) noexcept {
+    in_wgp_warp_merge_top32(a1v, a1i, cv, ci, lane);
+    const int rev_lane = static_cast<int>(31u - lane);
+    const float ra1v = __shfl(a1v, rev_lane, 32);
+    const int32_t ra1i = __shfl(a1i, rev_lane, 32);
+    if (in_wgp_topk_better(ra1v, ra1i, a0v, a0i)) {
+        a1v = a0v;
+        a1i = a0i;
+        a0v = ra1v;
+        a0i = ra1i;
+    } else {
+        a1v = ra1v;
+        a1i = ra1i;
+    }
+    in_wgp_warp_bitonic_merge32_desc(a0v, a0i, lane);
+    in_wgp_warp_bitonic_merge32_desc(a1v, a1i, lane);
+}
+
+__device__ __forceinline__ void in_wgp_warp_insert_top32(
+    float& top_v, int32_t& top_id, float nv, int32_t nid, uint32_t lane) noexcept {
+    const uint32_t b = static_cast<uint32_t>(__ballot(in_wgp_topk_better(nv, nid, top_v, top_id)));
+    if (b != 0u) {
+        const uint32_t pos = static_cast<uint32_t>(__builtin_ctz(b));
+        const float prev_v = __shfl_up(top_v, 1, 32);
+        const int32_t prev_id = __shfl_up(top_id, 1, 32);
+        if (lane > pos) {
+            top_v = prev_v;
+            top_id = prev_id;
+        } else if (lane == pos) {
+            top_v = nv;
+            top_id = nid;
+        }
+    }
+}
+
+__device__ __forceinline__ void in_wgp_warp_insert_top64(
+    float& top0_v, int32_t& top0_id,
+    float& top1_v, int32_t& top1_id,
+    float nv, int32_t nid, uint32_t lane) noexcept {
+    const uint32_t b0 =
+        static_cast<uint32_t>(__ballot(in_wgp_topk_better(nv, nid, top0_v, top0_id)));
+    if (b0 != 0u) {
+        const uint32_t pos0 = static_cast<uint32_t>(__builtin_ctz(b0));
+        const float carry_v = __shfl(top0_v, 31, 32);
+        const int32_t carry_id = __shfl(top0_id, 31, 32);
+        const float prev1_v = __shfl_up(top1_v, 1, 32);
+        const int32_t prev1_id = __shfl_up(top1_id, 1, 32);
+        if (lane == 0u) {
+            top1_v = carry_v;
+            top1_id = carry_id;
+        } else {
+            top1_v = prev1_v;
+            top1_id = prev1_id;
+        }
+        const float prev0_v = __shfl_up(top0_v, 1, 32);
+        const int32_t prev0_id = __shfl_up(top0_id, 1, 32);
+        if (lane > pos0) {
+            top0_v = prev0_v;
+            top0_id = prev0_id;
+        } else if (lane == pos0) {
+            top0_v = nv;
+            top0_id = nid;
+        }
+        return;
+    }
+    const uint32_t b1 =
+        static_cast<uint32_t>(__ballot(in_wgp_topk_better(nv, nid, top1_v, top1_id)));
+    if (b1 != 0u) {
+        const uint32_t pos1 = static_cast<uint32_t>(__builtin_ctz(b1));
+        const float prev1_v = __shfl_up(top1_v, 1, 32);
+        const int32_t prev1_id = __shfl_up(top1_id, 1, 32);
+        if (lane > pos1) {
+            top1_v = prev1_v;
+            top1_id = prev1_id;
+        } else if (lane == pos1) {
+            top1_v = nv;
+            top1_id = nid;
+        }
+    }
+}
+
+template <bool Top64>
+__device__ __forceinline__ void in_wgp_warp_process_hits(
+    float& top0_v, int32_t& top0_id,
+    float& top1_v, int32_t& top1_id,
+    float val, int32_t id, uint32_t mask, uint32_t lane,
+    int thresh_lane, float& thresh_v, int32_t& thresh_id) noexcept {
+    const uint32_t hits = static_cast<uint32_t>(__popc(mask));
+    if (hits <= 4u) {
+        uint32_t m = mask;
+        while (m != 0u) {
+            const uint32_t src = static_cast<uint32_t>(__builtin_ctz(m));
+            m &= (m - 1u);
+            const float nv = __shfl(val, static_cast<int>(src), 32);
+            const int32_t nid = __shfl(id, static_cast<int>(src), 32);
+            if constexpr (Top64) {
+                in_wgp_warp_insert_top64(top0_v, top0_id, top1_v, top1_id, nv, nid, lane);
+            } else {
+                in_wgp_warp_insert_top32(top0_v, top0_id, nv, nid, lane);
+            }
+        }
+    } else {
+        const bool keep = ((mask >> lane) & 1u) != 0u;
+        float cv = keep ? val : -INFINITY;
+        int32_t ci = keep ? id : INT32_MAX;
+        in_wgp_warp_bitonic_sort32_desc(cv, ci, lane);
+        if constexpr (Top64) {
+            in_wgp_warp_merge_32_into_top64(top0_v, top0_id, top1_v, top1_id, cv, ci, lane);
+        } else {
+            in_wgp_warp_merge_top32(top0_v, top0_id, cv, ci, lane);
+        }
+    }
+    if constexpr (Top64) {
+        thresh_v = __shfl(top1_v, thresh_lane, 32);
+        thresh_id = __shfl(top1_id, thresh_lane, 32);
+    } else {
+        thresh_v = __shfl(top0_v, thresh_lane, 32);
+        thresh_id = __shfl(top0_id, thresh_lane, 32);
+    }
+}
+
+template <bool Top64>
+__device__ __forceinline__ void in_wgp_block_merge_8warps(
+    float& top0_v, int32_t& top0_id,
+    float& top1_v, int32_t& top1_id,
+    float* s_val,
+    int32_t* s_id,
+    uint32_t warp,
+    uint32_t lane) noexcept {
+    constexpr uint32_t kSlots = Top64 ? 64u : 32u;
+    const uint32_t wbase = warp * kSlots;
+    s_val[wbase + lane] = top0_v;
+    s_id[wbase + lane] = top0_id;
+    if constexpr (Top64) {
+        s_val[wbase + 32u + lane] = top1_v;
+        s_id[wbase + 32u + lane] = top1_id;
+    }
+    __syncthreads();
+#pragma unroll
+    for (uint32_t stride = 4u; stride > 0u; stride >>= 1u) {
+        if (warp < stride) {
+            const uint32_t pbase = (warp + stride) * kSlots;
+            const float p0v = s_val[pbase + lane];
+            const int32_t p0i = s_id[pbase + lane];
+            if constexpr (Top64) {
+                const float p1v = s_val[pbase + 32u + lane];
+                const int32_t p1i = s_id[pbase + 32u + lane];
+                in_wgp_warp_merge_top64(top0_v, top0_id, top1_v, top1_id,
+                                        p0v, p0i, p1v, p1i, lane);
+            } else {
+                in_wgp_warp_merge_top32(top0_v, top0_id, p0v, p0i, lane);
+            }
+            if (stride > 1u) {
+                s_val[wbase + lane] = top0_v;
+                s_id[wbase + lane] = top0_id;
+                if constexpr (Top64) {
+                    s_val[wbase + 32u + lane] = top1_v;
+                    s_id[wbase + 32u + lane] = top1_id;
+                }
+            }
+        }
+        if (stride > 1u) {
+            __syncthreads();
+        }
+    }
+}
+
+__device__ __forceinline__ float in_wgp_apply_o1_presence(
+    uint32_t tok,
+    float raw,
+    bool has_presence,
+    float presence_penalty,
+    const uint32_t* presence_bitset,
+    uint32_t presence_bitset_words,
+    uint32_t spec_count,
+    int32_t sp0,
+    int32_t sp1,
+    int32_t sp2,
+    int32_t sp3,
+    uint32_t& out_invalid) noexcept {
+    if (isnan(raw) != 0 || (isinf(raw) != 0 && raw > 0.0f)) {
+        out_invalid = 1u;
+        return -INFINITY;
+    }
+    if (!in_wgp_is_finite_f32(raw)) return -INFINITY;
+    if (!has_presence) return raw;
+    const uint32_t widx = tok >> 5u;
+    bool present = (presence_bitset != nullptr && widx < presence_bitset_words) &&
+                   ((presence_bitset[widx] & (1u << (tok & 31u))) != 0u);
+    if (!present && spec_count > 0u) {
+        const int32_t itok = static_cast<int32_t>(tok);
+        present = (itok == sp0) || (spec_count >= 2u && itok == sp1) ||
+                  (spec_count >= 3u && itok == sp2) || (spec_count >= 4u && itok == sp3);
+    }
+    if (!present) return raw;
+    const float sc = raw - presence_penalty;
+    if (!in_wgp_is_finite_f32(sc)) {
+        out_invalid = 1u;
+        return -INFINITY;
+    }
+    return sc;
+}
+
+__device__ __forceinline__ int32_t in_wgp_finalize_topk_gumbel_wgp(
+    const float* s_topk_val,
+    const int32_t* s_topk_id,
+    uint32_t* s_take,
+    float* s_wval,
+    int32_t* s_wid,
+    volatile uint32_t* s_eff_k,
+    volatile int32_t* s_chosen,
+    uint32_t top_k,
+    uint32_t any_invalid,
+    float temperature,
+    float top_p,
+    float min_p,
+    uint64_t seed,
+    uint64_t sample_index) noexcept {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    if (tid == 0u) {
+        *s_chosen = -1;
+        uint32_t eff_k = 0u;
+        if (any_invalid == 0u && in_wgp_is_finite_f32(temperature) && temperature > 0.0f &&
+            top_k > 0u && top_k <= kInWgpGumbelCouplingMaxTopK) {
+            while (eff_k < top_k && s_topk_id[eff_k] != INT32_MAX &&
+                   in_wgp_is_finite_f32(s_topk_val[eff_k])) {
+                ++eff_k;
+            }
+        }
+        bool usable = eff_k > 0u;
+        const float lmax = usable ? s_topk_val[0] : -INFINITY;
+        double z = 0.0;
+        const bool top_p_active = top_p < 1.0f;
+        const bool min_p_active = min_p > 0.0f;
+        if (usable && top_p_active) {
+            for (uint32_t i = 0u; i < eff_k; ++i) {
+                z += static_cast<double>(::expf((s_topk_val[i] - lmax) / temperature));
+            }
+            usable = (isfinite(z) != 0) && z > 0.0;
+        }
+        if (usable) {
+            const double top_p_mass = top_p_active ? static_cast<double>(top_p) * z : 0.0;
+            double prefix = 0.0;
+            for (uint32_t i = 0u; i < eff_k; ++i) {
+                const float w = ::expf((s_topk_val[i] - lmax) / temperature);
+                const bool take =
+                    (!top_p_active || prefix < top_p_mass) &&
+                    (!min_p_active || w >= min_p);
+                s_take[i] = take ? 1u : 0u;
+                prefix += static_cast<double>(w);
+            }
+            *s_eff_k = eff_k;
+        } else {
+            *s_eff_k = 0u;
+        }
+    }
+    __syncthreads();
+    const uint32_t eff_k = *s_eff_k;
+    if (eff_k > 0u) {
+        const float lmax = s_topk_val[0];
+        const uint64_t att_base = in_wgp_rng_attempt_base(seed, sample_index, 0u);
+        float g_best = -INFINITY;
+        int32_t g_tok = INT32_MAX;
+        if (tid < eff_k && s_take[tid] != 0u) {
+            const int32_t tok = s_topk_id[tid];
+            const float u = in_wgp_uniform_from_base(att_base, static_cast<uint64_t>(tok));
+            const float g = (s_topk_val[tid] - lmax) / temperature + in_wgp_gumbel(u);
+            if (in_wgp_is_finite_f32(g)) {
+                g_best = g;
+                g_tok = tok;
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor(g_best, o, 32);
+            const int32_t oi = __shfl_xor(g_tok, o, 32);
+            const bool o_ok = (oi != INT32_MAX) && in_wgp_is_finite_f32(ov);
+            const bool b_ok = (g_tok != INT32_MAX) && in_wgp_is_finite_f32(g_best);
+            if (o_ok && (!b_ok || ov > g_best || (ov == g_best && oi < g_tok))) {
+                g_best = ov;
+                g_tok = oi;
+            }
+        }
+        if (lane == 0u && wave < 2u) {
+            s_wval[wave] = g_best;
+            s_wid[wave] = g_tok;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            float fv = s_wval[0];
+            int32_t fi = s_wid[0];
+            const float w1v = s_wval[1];
+            const int32_t w1i = s_wid[1];
+            const bool w1_ok = (w1i != INT32_MAX) && in_wgp_is_finite_f32(w1v);
+            const bool f_ok = (fi != INT32_MAX) && in_wgp_is_finite_f32(fv);
+            if (w1_ok && (!f_ok || w1v > fv || (w1v == fv && w1i < fi))) {
+                fv = w1v;
+                fi = w1i;
+            }
+            *s_chosen = (fi == INT32_MAX) ? -1 : fi;
+        }
+    }
+    __syncthreads();
+    return *s_chosen;
+}
+
+template <bool Top64>
+__device__ __forceinline__ int32_t in_wgp_sample_screened_topk_gumbel_impl(
+    const float* __restrict__ row_logits,
+    uint32_t vocab_size,
+    const int32_t* __restrict__ block_ids,
+    uint32_t num_blocks,
+    float temperature,
+    float top_p,
+    float min_p,
+    uint32_t top_k,
+    uint64_t seed,
+    uint64_t sample_index,
+    float presence_penalty,
+    const uint32_t* __restrict__ presence_bitset,
+    uint32_t presence_bitset_words,
+    const int32_t* __restrict__ spec_tokens,
+    uint32_t spec_count,
+    float* s_val,
+    int32_t* s_id,
+    uint32_t* s_take,
+    uint32_t* s_inv,
+    float* s_wval,
+    int32_t* s_wid,
+    volatile uint32_t* s_eff_k,
+    volatile int32_t* s_chosen) noexcept {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5u);
+    const uint32_t lane = tid & 31u;
+    const bool has_presence = in_wgp_is_finite_f32(presence_penalty) && presence_penalty != 0.0f;
+    const int32_t sp0 = (spec_count >= 1u && spec_tokens != nullptr) ? spec_tokens[0] : -1;
+    const int32_t sp1 = (spec_count >= 2u && spec_tokens != nullptr) ? spec_tokens[1] : -1;
+    const int32_t sp2 = (spec_count >= 3u && spec_tokens != nullptr) ? spec_tokens[2] : -1;
+    const int32_t sp3 = (spec_count >= 4u && spec_tokens != nullptr) ? spec_tokens[3] : -1;
+
+    float top0_v = -INFINITY;
+    int32_t top0_id = INT32_MAX;
+    float top1_v = -INFINITY;
+    int32_t top1_id = INT32_MAX;
+    const int thresh_lane = Top64 ? static_cast<int>(top_k - 33u) : static_cast<int>(top_k - 1u);
+    float thresh_v = -INFINITY;
+    int32_t thresh_id = INT32_MAX;
+    uint32_t local_invalid = 0u;
+
+    for (uint32_t u = wave; u < num_blocks; u += 8u) {
+        const int32_t blk = __builtin_amdgcn_readfirstlane(block_ids[u]);
+        if (blk < 0) continue;
+        const uint32_t base = static_cast<uint32_t>(blk) * 128u;
+#pragma unroll
+        for (uint32_t q = 0u; q < 4u; ++q) {
+            const uint32_t tok = base + q * 32u + lane;
+            const bool valid = tok < vocab_size;
+            const float sc = valid
+                ? in_wgp_apply_o1_presence(
+                      tok, row_logits[tok], has_presence, presence_penalty,
+                      presence_bitset, presence_bitset_words,
+                      spec_count, sp0, sp1, sp2, sp3, local_invalid)
+                : -INFINITY;
+            const bool pass = valid &&
+                in_wgp_cand_beats_thresh(sc, static_cast<int32_t>(tok), thresh_v, thresh_id);
+            const uint32_t mask = static_cast<uint32_t>(__ballot(pass));
+            if (mask != 0u) {
+                in_wgp_warp_process_hits<Top64>(
+                    top0_v, top0_id, top1_v, top1_id,
+                    sc, static_cast<int32_t>(tok), mask, lane,
+                    thresh_lane, thresh_v, thresh_id);
+            }
+        }
+    }
+
+    const uint32_t wave_inv = static_cast<uint32_t>(__ballot(local_invalid != 0u)) != 0u ? 1u : 0u;
+    if (lane == 0u) s_inv[wave] = wave_inv;
+    in_wgp_block_merge_8warps<Top64>(top0_v, top0_id, top1_v, top1_id, s_val, s_id, wave, lane);
+    if (wave == 0u) {
+        s_val[lane] = top0_v;
+        s_id[lane] = top0_id;
+        if constexpr (Top64) {
+            s_val[32u + lane] = top1_v;
+            s_id[32u + lane] = top1_id;
+        }
+    }
+    __syncthreads();
+    uint32_t any_invalid = 0u;
+    if (tid == 0u) {
+        for (uint32_t w = 0u; w < 8u; ++w) any_invalid |= s_inv[w];
+        s_inv[0] = any_invalid;
+    }
+    __syncthreads();
+    return in_wgp_finalize_topk_gumbel_wgp(
+        s_val, s_id, s_take, s_wval, s_wid, s_eff_k, s_chosen,
+        top_k, s_inv[0], temperature, top_p, min_p, seed, sample_index);
+}
+
+__device__ __forceinline__ int32_t in_wgp_sample_screened_topk_gumbel_wgp(
+    const float* __restrict__ row_logits,
+    uint32_t vocab_size,
+    const int32_t* __restrict__ block_ids,
+    uint32_t num_blocks,
+    float temperature,
+    float top_p,
+    float min_p,
+    uint32_t top_k,
+    uint64_t seed,
+    uint64_t sample_index,
+    float presence_penalty,
+    const uint32_t* __restrict__ presence_bitset,
+    uint32_t presence_bitset_words,
+    const int32_t* __restrict__ spec_tokens,
+    uint32_t spec_count) noexcept {
+    __shared__ float s_val[8u * kInWgpGumbelCouplingMaxTopK];
+    __shared__ int32_t s_id[8u * kInWgpGumbelCouplingMaxTopK];
+    __shared__ uint32_t s_take[kInWgpGumbelCouplingMaxTopK];
+    __shared__ uint32_t s_inv[8];
+    __shared__ float s_wval[2];
+    __shared__ int32_t s_wid[2];
+    __shared__ volatile uint32_t s_eff_k;
+    __shared__ volatile int32_t s_chosen;
+
+    if (row_logits == nullptr || block_ids == nullptr || vocab_size == 0u ||
+        num_blocks == 0u || top_k == 0u || top_k > kInWgpGumbelCouplingMaxTopK) {
+        return -1;
+    }
+    if (top_k <= 32u) {
+        return in_wgp_sample_screened_topk_gumbel_impl<false>(
+            row_logits, vocab_size, block_ids, num_blocks,
+            temperature, top_p, min_p, top_k, seed, sample_index,
+            presence_penalty, presence_bitset, presence_bitset_words,
+            spec_tokens, spec_count,
+            s_val, s_id, s_take, s_inv, s_wval, s_wid, &s_eff_k, &s_chosen);
+    }
+    return in_wgp_sample_screened_topk_gumbel_impl<true>(
+        row_logits, vocab_size, block_ids, num_blocks,
+        temperature, top_p, min_p, top_k, seed, sample_index,
+        presence_penalty, presence_bitset, presence_bitset_words,
+        spec_tokens, spec_count,
+        s_val, s_id, s_take, s_inv, s_wval, s_wid, &s_eff_k, &s_chosen);
+}
+
+template <bool Top64>
+__device__ __forceinline__ void in_wgp_partition_topk_impl(
+    const float* __restrict__ row_logits,
+    uint32_t beg,
+    uint32_t end,
+    uint32_t top_k,
+    float presence_penalty,
+    const uint32_t* __restrict__ presence_bitset,
+    uint32_t presence_bitset_words,
+    const int32_t* __restrict__ spec_tokens,
+    uint32_t spec_count,
+    float* __restrict__ out_vals,
+    int32_t* __restrict__ out_ids,
+    uint32_t* __restrict__ out_invalid) noexcept {
+    constexpr uint32_t kSlots = Top64 ? 64u : 32u;
+    __shared__ float s_val[8u * kSlots];
+    __shared__ int32_t s_id[8u * kSlots];
+    __shared__ uint32_t s_inv[8];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5u);
+    const uint32_t lane = tid & 31u;
+    const bool has_presence = in_wgp_is_finite_f32(presence_penalty) && presence_penalty != 0.0f;
+    const int32_t sp0 = (spec_count >= 1u && spec_tokens != nullptr) ? spec_tokens[0] : -1;
+    const int32_t sp1 = (spec_count >= 2u && spec_tokens != nullptr) ? spec_tokens[1] : -1;
+    const int32_t sp2 = (spec_count >= 3u && spec_tokens != nullptr) ? spec_tokens[2] : -1;
+    const int32_t sp3 = (spec_count >= 4u && spec_tokens != nullptr) ? spec_tokens[3] : -1;
+
+    float top0_v = -INFINITY;
+    int32_t top0_id = INT32_MAX;
+    float top1_v = -INFINITY;
+    int32_t top1_id = INT32_MAX;
+    const int thresh_lane = Top64 ? static_cast<int>(top_k - 33u) : static_cast<int>(top_k - 1u);
+    float thresh_v = -INFINITY;
+    int32_t thresh_id = INT32_MAX;
+    uint32_t local_invalid = 0u;
+
+    for (uint32_t base = beg + wave * 32u; base < end; base += 256u) {
+        const uint32_t tok = base + lane;
+        const bool valid = tok < end;
+        const float sc = valid
+            ? in_wgp_apply_o1_presence(
+                  tok, row_logits[tok], has_presence, presence_penalty,
+                  presence_bitset, presence_bitset_words,
+                  spec_count, sp0, sp1, sp2, sp3, local_invalid)
+            : -INFINITY;
+        const bool pass = valid &&
+            in_wgp_cand_beats_thresh(sc, static_cast<int32_t>(tok), thresh_v, thresh_id);
+        const uint32_t mask = static_cast<uint32_t>(__ballot(pass));
+        if (mask != 0u) {
+            in_wgp_warp_process_hits<Top64>(
+                top0_v, top0_id, top1_v, top1_id,
+                sc, static_cast<int32_t>(tok), mask, lane,
+                thresh_lane, thresh_v, thresh_id);
+        }
+    }
+
+    const uint32_t wave_inv = static_cast<uint32_t>(__ballot(local_invalid != 0u)) != 0u ? 1u : 0u;
+    if (lane == 0u) s_inv[wave] = wave_inv;
+    in_wgp_block_merge_8warps<Top64>(top0_v, top0_id, top1_v, top1_id, s_val, s_id, wave, lane);
+    if (wave == 0u) {
+        if (lane < top_k) {
+            out_vals[lane] = top0_v;
+            out_ids[lane] = top0_id;
+        }
+        if constexpr (Top64) {
+            if (32u + lane < top_k) {
+                out_vals[32u + lane] = top1_v;
+                out_ids[32u + lane] = top1_id;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0u && out_invalid != nullptr) {
+        uint32_t any_inv = 0u;
+        for (uint32_t w = 0u; w < 8u; ++w) any_inv |= s_inv[w];
+        *out_invalid = any_inv;
+    }
+}
+
+template <bool Top64>
+__device__ __forceinline__ int32_t in_wgp_merge_parts_topk_gumbel_impl(
+    const float* __restrict__ part_vals,
+    const int32_t* __restrict__ part_ids,
+    const uint32_t* __restrict__ part_invalid,
+    uint32_t parts,
+    uint32_t part_stride,
+    float temperature,
+    float top_p,
+    float min_p,
+    uint32_t top_k,
+    uint64_t seed,
+    uint64_t sample_index) noexcept {
+    constexpr uint32_t kSlots = Top64 ? 64u : 32u;
+    __shared__ float s_val[8u * kSlots];
+    __shared__ int32_t s_id[8u * kSlots];
+    __shared__ uint32_t s_take[kInWgpGumbelCouplingMaxTopK];
+    __shared__ float s_wval[2];
+    __shared__ int32_t s_wid[2];
+    __shared__ volatile uint32_t s_eff_k;
+    __shared__ volatile uint32_t s_any_inv;
+    __shared__ volatile int32_t s_chosen;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5u);
+    const uint32_t lane = tid & 31u;
+
+    float top0_v = -INFINITY;
+    int32_t top0_id = INT32_MAX;
+    float top1_v = -INFINITY;
+    int32_t top1_id = INT32_MAX;
+
+    for (uint32_t p = wave; p < parts; p += 8u) {
+        const size_t base = static_cast<size_t>(p) * part_stride;
+        const float b0v = lane < top_k ? part_vals[base + lane] : -INFINITY;
+        const int32_t b0i = lane < top_k ? part_ids[base + lane] : INT32_MAX;
+        if constexpr (Top64) {
+            const float b1v = (32u + lane) < top_k ? part_vals[base + 32u + lane] : -INFINITY;
+            const int32_t b1i = (32u + lane) < top_k ? part_ids[base + 32u + lane] : INT32_MAX;
+            in_wgp_warp_merge_top64(top0_v, top0_id, top1_v, top1_id, b0v, b0i, b1v, b1i, lane);
+        } else {
+            in_wgp_warp_merge_top32(top0_v, top0_id, b0v, b0i, lane);
+        }
+    }
+
+    in_wgp_block_merge_8warps<Top64>(top0_v, top0_id, top1_v, top1_id, s_val, s_id, wave, lane);
+    if (wave == 0u) {
+        s_val[lane] = top0_v;
+        s_id[lane] = top0_id;
+        if constexpr (Top64) {
+            s_val[32u + lane] = top1_v;
+            s_id[32u + lane] = top1_id;
+        }
+    }
+    if (tid == 0u) {
+        uint32_t inv = 0u;
+        for (uint32_t p = 0u; p < parts; ++p) inv |= part_invalid[p];
+        s_any_inv = inv;
+    }
+    __syncthreads();
+    return in_wgp_finalize_topk_gumbel_wgp(
+        s_val, s_id, s_take, s_wval, s_wid, &s_eff_k, &s_chosen,
+        top_k, s_any_inv, temperature, top_p, min_p, seed, sample_index);
 }
 
 #endif

@@ -1831,6 +1831,7 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                 ng->bg_cand_mlen = 0u;
                 ng->bg_pred_len = 0u;
                 const bool allow_ngram_draft =
+                    a->draft_gumbel_coupling == 0u &&
                     (a->sampling_state == nullptr || a->sampling_state->dfa.enabled == 0u);
                 if (ng->enabled != 0u && allow_ngram_draft &&
                     a->verify_tokens_dev != nullptr && a->max_drafts > 0u) {
@@ -1966,17 +1967,49 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
     __shared__ uint32_t s_tree_leaf;
     __shared__ uint32_t s_hot_miss;
     __shared__ uint32_t s_eff_step;
+    __shared__ int32_t s_coupled_tok;
     if (tid == 0u) {
         s_go_verify = 0u;
         s_cur_drafts = 1u;
         s_tree_leaf = 0u;
         s_hot_miss = 0u;
+        s_coupled_tok = -1;
         s_eff_step = (a->step_idx == 0u)
             ? 0u
             : ((a->step_idx == 5u) ? 2u : (a->loop_step_ptr != nullptr ? *a->loop_step_ptr : 1u));
     }
     __syncthreads();
     const uint32_t eff_step = s_eff_step;
+    const bool use_coupled_draft =
+        a->draft_gumbel_coupling != 0u &&
+        a->draft_cand_logits != nullptr &&
+        a->hs_unique_blocks != nullptr &&
+        a->sampling_state != nullptr &&
+        a->sampling_state->dfa.enabled == 0u &&
+        a->sampling_state->stochastic.temperature > 0.0f &&
+        a->sampling_state->stochastic.top_k >= 1u &&
+        a->sampling_state->stochastic.top_k <= sampling::kInWgpGumbelCouplingMaxTopK;
+    if (use_coupled_draft) {
+        const sampling::InWgpSamplingState* ds_c = a->sampling_state;
+        const uint32_t ucnt_c = a->hs_unique_count != nullptr ? (*a->hs_unique_count) : a->max_unique;
+        const uint32_t n_blocks = ucnt_c < a->max_unique ? ucnt_c : a->max_unique;
+        const uint64_t row_sidx = ds_c->stochastic.sample_index + static_cast<uint64_t>(eff_step);
+        const float pres_pen =
+            (ds_c->presence.frequency_penalty == 0.0f &&
+             ds_c->presence.penalty_last_n == 0u &&
+             ds_c->presence.repetition_penalty == 1.0f &&
+             ds_c->presence_bitset != nullptr)
+                ? ds_c->presence.presence_penalty
+                : 0.0f;
+        const int32_t ctok = sampling::in_wgp_sample_screened_topk_gumbel_wgp(
+            a->draft_cand_logits, ds_c->vocab_size, a->hs_unique_blocks, n_blocks,
+            ds_c->stochastic.temperature, ds_c->stochastic.top_p, ds_c->stochastic.min_p,
+            ds_c->stochastic.top_k, ds_c->stochastic.seed, row_sidx, pres_pen,
+            ds_c->presence_bitset, ds_c->presence_bitset_words,
+            a->verify_tokens_dev + 1u, eff_step);
+        if (tid == 0u) s_coupled_tok = ctok;
+        __syncthreads();
+    }
     if (tid < 32u) {
         const uint32_t ucnt = a->unique_count != nullptr ? (*a->unique_count) : a->max_unique;
         const uint32_t n = ucnt < a->max_unique ? ucnt : a->max_unique;
@@ -1996,59 +2029,64 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
         int32_t bi2 = INT32_MAX;
         float dbv = -INFINITY;
         int32_t dbi = INT32_MAX;
-        for (uint32_t i = tid; i < n; i += 32u) {
-            const float v = a->refine_max_val[i];
-            const float v2 = a->refine_max_val[static_cast<size_t>(a->max_unique) + i];
-            const int32_t id = a->refine_max_id[i];
-            const int32_t id2 = a->refine_max_id[static_cast<size_t>(a->max_unique) + i];
-            if (v > bv || (v == bv && id < bi)) {
-                if (v2 > bv || (v2 == bv && id2 < bi)) {
-                    bv2 = v2;
-                    bi2 = id2;
-                } else {
-                    bv2 = bv;
-                    bi2 = bi;
+        if (use_coupled_draft) {
+            bv = 0.0f;
+            bi = (s_coupled_tok >= 0) ? s_coupled_tok : INT32_MAX;
+        } else {
+            for (uint32_t i = tid; i < n; i += 32u) {
+                const float v = a->refine_max_val[i];
+                const float v2 = a->refine_max_val[static_cast<size_t>(a->max_unique) + i];
+                const int32_t id = a->refine_max_id[i];
+                const int32_t id2 = a->refine_max_id[static_cast<size_t>(a->max_unique) + i];
+                if (v > bv || (v == bv && id < bi)) {
+                    if (v2 > bv || (v2 == bv && id2 < bi)) {
+                        bv2 = v2;
+                        bi2 = id2;
+                    } else {
+                        bv2 = bv;
+                        bi2 = bi;
+                    }
+                    bv = v;
+                    bi = id;
+                } else if (v > bv2 || (v == bv2 && id < bi2)) {
+                    bv2 = v;
+                    bi2 = id;
                 }
-                bv = v;
-                bi = id;
-            } else if (v > bv2 || (v == bv2 && id < bi2)) {
-                bv2 = v;
-                bi2 = id;
-            }
-            if (use_dfa_draft && draft_dfa_st < ds->dfa.num_states &&
-                sampling::dfa_token_next_state(ds->dfa, draft_dfa_st, id) < ds->dfa.num_states) {
-                if (v > dbv || (v == dbv && id < dbi)) {
-                    dbv = v;
-                    dbi = id;
+                if (use_dfa_draft && draft_dfa_st < ds->dfa.num_states &&
+                    sampling::dfa_token_next_state(ds->dfa, draft_dfa_st, id) < ds->dfa.num_states) {
+                    if (v > dbv || (v == dbv && id < dbi)) {
+                        dbv = v;
+                        dbi = id;
+                    }
                 }
             }
-        }
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor(bv, o, 32);
-            const float ov2 = __shfl_xor(bv2, o, 32);
-            const int32_t oi = __shfl_xor(bi, o, 32);
-            const int32_t oi2 = __shfl_xor(bi2, o, 32);
-            if (ov > bv || (ov == bv && oi < bi)) {
-                if (ov2 > bv || (ov2 == bv && oi2 < bi)) {
-                    bv2 = ov2;
-                    bi2 = oi2;
-                } else {
-                    bv2 = bv;
-                    bi2 = bi;
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor(bv, o, 32);
+                const float ov2 = __shfl_xor(bv2, o, 32);
+                const int32_t oi = __shfl_xor(bi, o, 32);
+                const int32_t oi2 = __shfl_xor(bi2, o, 32);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    if (ov2 > bv || (ov2 == bv && oi2 < bi)) {
+                        bv2 = ov2;
+                        bi2 = oi2;
+                    } else {
+                        bv2 = bv;
+                        bi2 = bi;
+                    }
+                    bv = ov;
+                    bi = oi;
+                } else if (ov > bv2 || (ov == bv2 && oi < bi2)) {
+                    bv2 = ov;
+                    bi2 = oi;
                 }
-                bv = ov;
-                bi = oi;
-            } else if (ov > bv2 || (ov == bv2 && oi < bi2)) {
-                bv2 = ov;
-                bi2 = oi;
-            }
-            if (use_dfa_draft) {
-                const float odv = __shfl_xor(dbv, o, 32);
-                const int32_t odi = __shfl_xor(dbi, o, 32);
-                if (odv > dbv || (odv == dbv && odi < dbi)) {
-                    dbv = odv;
-                    dbi = odi;
+                if (use_dfa_draft) {
+                    const float odv = __shfl_xor(dbv, o, 32);
+                    const int32_t odi = __shfl_xor(dbi, o, 32);
+                    if (odv > dbv || (odv == dbv && odi < dbi)) {
+                        dbv = odv;
+                        dbi = odi;
+                    }
                 }
             }
         }
@@ -2140,12 +2178,12 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                     if (a->elastic_margin_thresh <= 0.0f || margin < a->elastic_margin_thresh) {
                         go_verify = 1u;
                     }
-                } else if (a->dyn_k_enabled != 0u && a->margin_thresh > 0.0f &&
+                } else if (!use_coupled_draft && a->dyn_k_enabled != 0u && a->margin_thresh > 0.0f &&
                            margin < a->margin_thresh) {
                     go_verify = 1u;
                 }
                 uint32_t ngram_used = 0u;
-                if (!use_dfa_draft && (eff_step == 0u || eff_step == 1u) &&
+                if (!use_dfa_draft && !use_coupled_draft && (eff_step == 0u || eff_step == 1u) &&
                     a->shadow_ngram != nullptr && a->shadow_ngram->enabled != 0u &&
                     a->shadow_ngram->bg_cand_valid != 0u) {
                     McuShadowNgramState* ng = a->shadow_ngram;

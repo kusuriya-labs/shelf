@@ -6,7 +6,9 @@
 #include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
+#include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h>
 #include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/kernels/optimized/linear/head_screen.h>
 
 #include <hip/hip_runtime.h>
 
@@ -1305,6 +1307,412 @@ void test_batch_mtp_shadow_ngram_and_burst8_via_fsm(int dev) {
     for (void* p : allocs) (void)hipFree(p);
 }
 
+void test_batch_mtp_gumbel_coupling_kernels_gpu(int dev) {
+    namespace smp = ::shelf::runtime::gpu_mcu::sampling;
+    const mcu::GpuMcuWorkerImage img = q4::gpu_mcu_qwen4_batch_mtp_image();
+    auto part_r = mcu::GpuMcuCuPartition::create(dev, 1u, false);
+    check(part_r.ok(), "gumbel gpu: partition create");
+    if (!part_r.ok()) return;
+    auto part = part_r.release();
+
+    auto q_r = mcu::GpuMcuAqlQueue::create_with_mask(
+        dev, mcu::AqlQueueOwner::GpuMcu, mcu::kAqlDefaultQueueSize,
+        part.hsa_worker_cu_mask_view());
+    check(q_r.ok(), "gumbel gpu: queue create");
+    if (!q_r.ok()) {
+        (void)part.shutdown();
+        return;
+    }
+    auto queue = q_r.release();
+
+    auto co_scr_r = mcu::GpuMcuAqlCodeObject::load_memory(
+        queue, img.data, img.bytes, mcu::kGpuMcuBatchMtpSampleScreenedSymbol);
+    auto co_s1_r = mcu::GpuMcuAqlCodeObject::load_memory(
+        queue, img.data, img.bytes, mcu::kGpuMcuBatchMtpSampleFullS1Symbol);
+    auto co_s2_r = mcu::GpuMcuAqlCodeObject::load_memory(
+        queue, img.data, img.bytes, mcu::kGpuMcuBatchMtpSampleFullS2Symbol);
+    auto co_step_r = mcu::GpuMcuAqlCodeObject::load_memory(
+        queue, img.data, img.bytes, mcu::kGpuMcuBatchMtpDraftStepSymbol);
+    auto co_acc_r = mcu::GpuMcuAqlCodeObject::load_memory(
+        queue, img.data, img.bytes, mcu::kGpuMcuBatchMtpAcceptStepSymbol);
+    check(co_scr_r.ok() && co_s1_r.ok() && co_s2_r.ok() && co_step_r.ok() && co_acc_r.ok(),
+          "gumbel gpu: load batch mtp sampling & step code objects");
+    if (!co_scr_r.ok() || !co_s1_r.ok() || !co_s2_r.ok() || !co_step_r.ok() || !co_acc_r.ok()) {
+        (void)queue.shutdown();
+        (void)part.shutdown();
+        return;
+    }
+    auto co_scr = co_scr_r.release();
+    auto co_s1 = co_s1_r.release();
+    auto co_s2 = co_s2_r.release();
+    auto co_step = co_step_r.release();
+    auto co_acc = co_acc_r.release();
+
+    constexpr uint32_t kSlots = 2u;
+    constexpr uint32_t kDrafts = 2u;
+    constexpr uint32_t kStride = kDrafts + 1u;
+    constexpr uint32_t kRows = kSlots * kStride;
+    constexpr uint32_t kVocab = 2048u;
+    constexpr uint32_t kHidden = 256u;
+    constexpr uint32_t kHot = 8u;
+    constexpr uint32_t kParts = mcu::kBatchMtpSampleParts;
+    constexpr uint32_t kBitWords = (kVocab + 31u) >> 5u;
+
+    auto align256 = [](std::size_t v) -> std::size_t { return (v + 255u) & ~std::size_t{255u}; };
+    const uint32_t nb = kVocab >> 7u;
+    const uint32_t groups = kHidden >> 7u;
+    const bool use_wmma = kRows > 4u;
+    std::size_t off = 0u;
+    if (!use_wmma) off = align256(off + static_cast<std::size_t>(kRows) * kHidden * sizeof(uint16_t));
+    if (!use_wmma) off = align256(off + static_cast<std::size_t>(kRows) * groups * sizeof(float));
+    off = align256(off + static_cast<std::size_t>(kRows) * groups * sizeof(float));
+    off = align256(off + static_cast<std::size_t>(kRows) * nb * sizeof(float));
+    const std::size_t off_list = off;
+    off = align256(off + static_cast<std::size_t>(kRows) * kHot * sizeof(int32_t));
+    const std::size_t off_ub = off;
+    off = align256(off + static_cast<std::size_t>(nb) * sizeof(int32_t));
+    off = align256(off + static_cast<std::size_t>(nb) * sizeof(uint64_t));
+    const std::size_t off_uc = off;
+    const std::size_t hs_bytes = align256(off + sizeof(uint32_t));
+
+    std::vector<void*> allocs;
+    auto dev_alloc = [&](auto*& ptr, std::size_t bytes) -> bool {
+        void* p = nullptr;
+        if (hipMalloc(&p, bytes) != hipSuccess) return false;
+        allocs.push_back(p);
+        ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(p);
+        return true;
+    };
+
+    float* d_logits = nullptr;
+    uint8_t* d_hs = nullptr;
+    int32_t* d_vtok = nullptr;
+    uint32_t* d_vpos = nullptr;
+    int32_t* d_d0tok = nullptr;
+    uint32_t* d_d0pos = nullptr;
+    uint8_t* d_d0sl = nullptr;
+    uint8_t* d_d0ho = nullptr;
+    int32_t* d_d1tok = nullptr;
+    uint32_t* d_d1pos = nullptr;
+    uint32_t* d_curpos = nullptr;
+    uint32_t* d_cont = nullptr;
+    uint32_t* d_err = nullptr;
+    uint32_t* d_bits = nullptr;
+    float* d_pval = nullptr;
+    int32_t* d_pid = nullptr;
+    uint32_t* d_pinv = nullptr;
+    int32_t* d_out_tok = nullptr;
+    mcu::McuBatchMtpSlotSamplingState* d_sstate = nullptr;
+    mcu::McuBatchMtpSampleArgs* d_sargs = nullptr;
+    mcu::McuBatchMtpDraftStepArgs* d_dstep = nullptr;
+    mcu::McuBatchMtpAcceptArgs* d_aargs = nullptr;
+    mcu::McuBatchMtpDraftArgs* d_d0args = nullptr;
+    mcu::McuBatchMtpGdnAnchorState* d_anchor = nullptr;
+    mcu::McuBatchMtpRollbackArgs* d_rb = nullptr;
+    mcu::McuBatchMtpCopyHiddenArgs* d_ch = nullptr;
+    mcu::McuBatchMtpAcceptOutput* h_aout = nullptr;
+    mcu::McuBatchMtpAcceptOutput* d_aout = nullptr;
+
+    check(dev_alloc(d_logits, static_cast<std::size_t>(kRows) * kVocab * sizeof(float)) &&
+          dev_alloc(d_hs, hs_bytes) &&
+          dev_alloc(d_vtok, kRows * sizeof(int32_t)) &&
+          dev_alloc(d_vpos, kRows * sizeof(uint32_t)) &&
+          dev_alloc(d_d0tok, kRows * sizeof(int32_t)) &&
+          dev_alloc(d_d0pos, kRows * sizeof(uint32_t)) &&
+          dev_alloc(d_d0sl, kRows) &&
+          dev_alloc(d_d0ho, kRows) &&
+          dev_alloc(d_d1tok, kSlots * sizeof(int32_t)) &&
+          dev_alloc(d_d1pos, kSlots * sizeof(uint32_t)) &&
+          dev_alloc(d_curpos, kSlots * sizeof(uint32_t)) &&
+          dev_alloc(d_cont, sizeof(uint32_t)) &&
+          dev_alloc(d_err, sizeof(uint32_t)) &&
+          dev_alloc(d_bits, kSlots * kBitWords * sizeof(uint32_t)) &&
+          dev_alloc(d_pval, static_cast<std::size_t>(kRows) * kParts * mcu::kBatchMtpSampleMaxTopK * sizeof(float)) &&
+          dev_alloc(d_pid, static_cast<std::size_t>(kRows) * kParts * mcu::kBatchMtpSampleMaxTopK * sizeof(int32_t)) &&
+          dev_alloc(d_pinv, static_cast<std::size_t>(kRows) * kParts * sizeof(uint32_t)) &&
+          dev_alloc(d_out_tok, kRows * sizeof(int32_t)) &&
+          dev_alloc(d_sstate, sizeof(mcu::McuBatchMtpSlotSamplingState)) &&
+          dev_alloc(d_sargs, sizeof(mcu::McuBatchMtpSampleArgs)) &&
+          dev_alloc(d_dstep, sizeof(mcu::McuBatchMtpDraftStepArgs)) &&
+          dev_alloc(d_aargs, sizeof(mcu::McuBatchMtpAcceptArgs)) &&
+          dev_alloc(d_d0args, sizeof(mcu::McuBatchMtpDraftArgs)) &&
+          dev_alloc(d_anchor, sizeof(mcu::McuBatchMtpGdnAnchorState)) &&
+          dev_alloc(d_rb, sizeof(mcu::McuBatchMtpRollbackArgs)) &&
+          dev_alloc(d_ch, sizeof(mcu::McuBatchMtpCopyHiddenArgs)) &&
+          hipHostMalloc(&h_aout, sizeof(mcu::McuBatchMtpAcceptOutput),
+                        hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess &&
+          hipHostGetDevicePointer(reinterpret_cast<void**>(&d_aout), h_aout, 0u) == hipSuccess,
+          "gumbel gpu: device allocations");
+
+    std::vector<float> h_logits(static_cast<std::size_t>(kRows) * kVocab, -4.0f);
+    for (uint32_t r = 0u; r < kRows; ++r) {
+        for (uint32_t v = 0u; v < kVocab; ++v) {
+            h_logits[static_cast<std::size_t>(r) * kVocab + v] =
+                std::sin(static_cast<float>(v * 13u + r * 37u) * 0.031f) * 3.5f -
+                static_cast<float>((v + r) % 23u) * 0.06f;
+        }
+        h_logits[static_cast<std::size_t>(r) * kVocab + 130u] = 4.5f;
+        h_logits[static_cast<std::size_t>(r) * kVocab + 131u] = 4.5f;
+    }
+
+    std::vector<uint8_t> h_hs(hs_bytes, 0u);
+    auto* h_list = reinterpret_cast<int32_t*>(h_hs.data() + off_list);
+    auto* h_ub = reinterpret_cast<int32_t*>(h_hs.data() + off_ub);
+    auto* h_uc = reinterpret_cast<uint32_t*>(h_hs.data() + off_uc);
+    for (uint32_t r = 0u; r < kRows; ++r) {
+        for (uint32_t b = 0u; b < kHot; ++b) {
+            h_list[r * kHot + b] = static_cast<int32_t>((b + r) % nb);
+        }
+    }
+    for (uint32_t b = 0u; b < kHot; ++b) h_ub[b] = static_cast<int32_t>(b);
+    *h_uc = kHot;
+
+    std::array<int32_t, kRows> h_vtok{10, 130, 260, 20, 131, 390};
+    std::vector<uint32_t> h_bits(kSlots * kBitWords, 0u);
+    smp::presence_bitset_set(h_bits.data(), kBitWords, kVocab, 10);
+    smp::presence_bitset_set(h_bits.data(), kBitWords, kVocab, 130);
+    smp::presence_bitset_set(h_bits.data() + kBitWords, kBitWords, kVocab, 20);
+
+    auto ka_r = queue.allocate_kernarg(512u, 8u);
+    check(ka_r.ok(), "gumbel gpu: allocate kernarg");
+    if (ka_r.ok()) {
+        auto ka = ka_r.value();
+        auto dispatch = [&](const mcu::GpuMcuAqlCodeObject& co, void* arg_ptr,
+                            uint32_t grid_x, uint32_t slot_idx) {
+            unsigned char* slot = ka.slot(slot_idx);
+            std::memset(slot, 0, ka.slot_stride);
+            std::memcpy(slot, &arg_ptr, sizeof(arg_ptr));
+            mcu::GpuAqlDispatchDesc desc{};
+            desc.kernel_object = co.metadata().kernel_object;
+            desc.global_work_items_x = grid_x * 256u;
+            desc.workgroup_size_x = 256u;
+            desc.private_segment_size = co.metadata().private_segment_size;
+            desc.group_segment_size = co.metadata().static_group_segment_size;
+            desc.kernarg_address = slot;
+            check(queue.submit_host_checked(
+                      co.metadata(), desc, mcu::kDefaultAqlPolicy, ka.slot_stride,
+                      sizeof(arg_ptr), mcu::AqlHiddenArgsPolicy::Required, true).ok(),
+                  "gumbel gpu: submit_host_checked");
+            check(queue.drain_after_producer_stop(5000u).ok(), "gumbel gpu: drain");
+        };
+
+        check(hipMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(d_hs, h_hs.data(), hs_bytes, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(d_vtok, h_vtok.data(), sizeof(h_vtok), hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(d_bits, h_bits.data(), h_bits.size() * sizeof(uint32_t), hipMemcpyHostToDevice) == hipSuccess,
+              "gumbel gpu: initial uploads");
+
+        bool screened_parity_ok = true;
+        bool full_parity_ok = true;
+        for (uint32_t top_k : {1u, 20u, 32u, 33u, 64u}) {
+            mcu::McuBatchMtpSlotSamplingState h_ss{};
+            h_ss.presence_bitsets = d_bits;
+            h_ss.presence_bitset_words = kBitWords;
+            h_ss.top_k = top_k;
+            h_ss.vocab_size = kVocab;
+            h_ss.any_presence_penalty = 1u;
+            h_ss.temperature[0] = 1.0f;
+            h_ss.temperature[1] = 0.7f;
+            h_ss.top_p[0] = 0.95f;
+            h_ss.top_p[1] = 0.80f;
+            h_ss.min_p[0] = 0.0f;
+            h_ss.min_p[1] = 0.05f;
+            h_ss.presence_penalty[0] = 0.0f;
+            h_ss.presence_penalty[1] = 1.5f;
+            h_ss.seed[0] = 42ull;
+            h_ss.seed[1] = 1337ull;
+            h_ss.sample_index[0] = 10ull;
+            h_ss.sample_index[1] = 25ull;
+
+            const uint32_t zero_u = 0u;
+            mcu::McuBatchMtpSampleArgs h_sa{};
+            h_sa.logits = d_logits;
+            h_sa.hs_scratch = d_hs;
+            h_sa.verify_tokens = d_vtok;
+            h_sa.sampling = d_sstate;
+            h_sa.part_topk_val = d_pval;
+            h_sa.part_topk_id = d_pid;
+            h_sa.part_invalid = d_pinv;
+            h_sa.out_tokens = d_out_tok;
+            h_sa.error_word = d_err;
+            h_sa.rows = kRows;
+            h_sa.vocab = kVocab;
+            h_sa.hidden_size = kHidden;
+            h_sa.hot = kHot;
+            h_sa.active_slots = kSlots;
+            h_sa.verify_stride = kStride;
+            h_sa.is_draft = 0u;
+            h_sa.draft_step_idx = 0u;
+            h_sa.parts = kParts;
+
+            check(hipMemcpy(d_sstate, &h_ss, sizeof(h_ss), hipMemcpyHostToDevice) == hipSuccess &&
+                  hipMemcpy(d_sargs, &h_sa, sizeof(h_sa), hipMemcpyHostToDevice) == hipSuccess &&
+                  hipMemcpy(d_err, &zero_u, sizeof(uint32_t), hipMemcpyHostToDevice) == hipSuccess,
+                  "gumbel gpu: upload sample args");
+
+            dispatch(co_scr, d_sargs, kRows, 0u);
+            std::array<int32_t, kRows> gpu_scr{};
+            uint32_t gpu_err = 99u;
+            check(hipMemcpy(gpu_scr.data(), d_out_tok, sizeof(gpu_scr), hipMemcpyDeviceToHost) == hipSuccess &&
+                  hipMemcpy(&gpu_err, d_err, sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess,
+                  "gumbel gpu: read screened tokens");
+            if (gpu_err != 0u) screened_parity_ok = false;
+            for (uint32_t r = 0u; r < kRows; ++r) {
+                const uint32_t s = r / kStride;
+                const uint32_t st = r - s * kStride;
+                const int32_t cpu_tok = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+                    h_logits.data() + static_cast<std::size_t>(r) * kVocab,
+                    kVocab, h_list + r * kHot, kHot,
+                    h_ss.temperature[s], h_ss.top_p[s], h_ss.min_p[s], top_k,
+                    h_ss.seed[s], h_ss.sample_index[s] + st,
+                    h_ss.presence_penalty[s], h_bits.data() + s * kBitWords, kBitWords,
+                    h_vtok.data() + s * kStride + 1u, st);
+                if (gpu_scr[r] != cpu_tok || cpu_tok < 0) {
+                    std::fprintf(stderr, "batch screened mismatch: k=%u r=%u gpu=%d cpu=%d err=%u\n",
+                                 top_k, r, gpu_scr[r], cpu_tok, gpu_err);
+                    screened_parity_ok = false;
+                }
+            }
+
+            dispatch(co_s1, d_sargs, kRows * kParts, 1u);
+            dispatch(co_s2, d_sargs, kRows, 2u);
+            std::array<int32_t, kRows> gpu_full{};
+            check(hipMemcpy(gpu_full.data(), d_out_tok, sizeof(gpu_full), hipMemcpyDeviceToHost) == hipSuccess &&
+                  hipMemcpy(&gpu_err, d_err, sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess,
+                  "gumbel gpu: read full-vocab tokens");
+            if (gpu_err != 0u) full_parity_ok = false;
+            for (uint32_t r = 0u; r < kRows; ++r) {
+                const uint32_t s = r / kStride;
+                const uint32_t st = r - s * kStride;
+                const int32_t cpu_tok = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+                    h_logits.data() + static_cast<std::size_t>(r) * kVocab,
+                    kVocab, nullptr, 0u,
+                    h_ss.temperature[s], h_ss.top_p[s], h_ss.min_p[s], top_k,
+                    h_ss.seed[s], h_ss.sample_index[s] + st,
+                    h_ss.presence_penalty[s], h_bits.data() + s * kBitWords, kBitWords,
+                    h_vtok.data() + s * kStride + 1u, st);
+                if (gpu_full[r] != cpu_tok || cpu_tok < 0) {
+                    std::fprintf(stderr, "batch full mismatch: k=%u r=%u gpu=%d cpu=%d err=%u\n",
+                                 top_k, r, gpu_full[r], cpu_tok, gpu_err);
+                    full_parity_ok = false;
+                }
+            }
+        }
+        check(screened_parity_ok, "gumbel gpu: sample_screened matches CPU bit-exact for K=1,20,32,33,64");
+        check(full_parity_ok, "gumbel gpu: sample_full_s1+s2 matches CPU bit-exact for K=1,20,32,33,64");
+
+        std::array<int32_t, kSlots> draft_sampled{130, 500};
+        const uint32_t h_curpos[kSlots] = {32u, 48u};
+        check(hipMemcpy(d_out_tok, draft_sampled.data(), sizeof(draft_sampled), hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(d_curpos, h_curpos, sizeof(h_curpos), hipMemcpyHostToDevice) == hipSuccess,
+              "gumbel gpu: upload draft_step inputs");
+        mcu::McuBatchMtpDraftStepArgs h_ds{};
+        h_ds.verify_tokens = d_vtok;
+        h_ds.error_word = d_err;
+        h_ds.next_draft_tokens = d_d1tok;
+        h_ds.next_draft_positions = d_d1pos;
+        h_ds.cur_target_pos = d_curpos;
+        h_ds.sampled_tokens = d_out_tok;
+        h_ds.active_slots = kSlots;
+        h_ds.drafts = kDrafts;
+        h_ds.step_idx = 0u;
+        h_ds.max_unique = kHot;
+        h_ds.verify_stride = kStride;
+        check(hipMemcpy(d_dstep, &h_ds, sizeof(h_ds), hipMemcpyHostToDevice) == hipSuccess,
+              "gumbel gpu: upload draft_step args");
+        dispatch(co_step, d_dstep, 1u, 3u);
+        std::array<int32_t, kRows> vtok_after_draft{};
+        check(hipMemcpy(vtok_after_draft.data(), d_vtok, sizeof(vtok_after_draft), hipMemcpyDeviceToHost) == hipSuccess,
+              "gumbel gpu: read vtok after draft_step");
+        check(vtok_after_draft[1] == 130 && vtok_after_draft[4] == 500,
+              "gumbel gpu: draft_step consumes sampled_tokens");
+
+        std::array<int32_t, kRows> verify_sampled{130, 260, 777, 888, 390, 999};
+        check(hipMemcpy(d_out_tok, verify_sampled.data(), sizeof(verify_sampled), hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemset(d_d0args, 0, sizeof(mcu::McuBatchMtpDraftArgs)) == hipSuccess &&
+              hipMemset(d_anchor, 0, sizeof(mcu::McuBatchMtpGdnAnchorState)) == hipSuccess &&
+              hipMemset(d_rb, 0, sizeof(mcu::McuBatchMtpRollbackArgs)) == hipSuccess &&
+              hipMemset(d_ch, 0, sizeof(mcu::McuBatchMtpCopyHiddenArgs)) == hipSuccess,
+              "gumbel gpu: upload accept_step inputs");
+        *h_aout = mcu::McuBatchMtpAcceptOutput{};
+        mcu::McuBatchMtpAcceptArgs h_aa{};
+        h_aa.error_word = d_err;
+        h_aa.verify_tokens = d_vtok;
+        h_aa.verify_positions = d_vpos;
+        h_aa.draft0_tokens = d_d0tok;
+        h_aa.draft0_positions = d_d0pos;
+        h_aa.draft0_row_slot = d_d0sl;
+        h_aa.draft0_row_hidden_off = d_d0ho;
+        h_aa.draft0_args = d_d0args;
+        h_aa.anchor = d_anchor;
+        h_aa.rollback_args = d_rb;
+        h_aa.copy_hidden_args = d_ch;
+        h_aa.output = d_aout;
+        h_aa.loop_continue_flag = d_cont;
+        h_aa.cur_target_pos = d_curpos;
+        h_aa.sampled_tokens = d_out_tok;
+        h_aa.sampling = d_sstate;
+        h_aa.active_slots = kSlots;
+        h_aa.drafts = kDrafts;
+        h_aa.verify_stride = kStride;
+        h_aa.max_unique = kHot;
+        h_aa.max_rounds = 1u;
+        for (uint32_t s = 0u; s < kSlots; ++s) {
+            h_aa.slot_seq_id[s] = s;
+            h_aa.slot_max_target_pos[s] = 1000u;
+            h_aa.slot_max_draft_pos[s] = 1000u;
+            h_aa.slot_remaining_tokens[s] = 16u;
+            h_aa.slot_ignore_eos[s] = 1u;
+        }
+        check(hipMemcpy(d_aargs, &h_aa, sizeof(h_aa), hipMemcpyHostToDevice) == hipSuccess,
+              "gumbel gpu: upload accept_step args");
+        dispatch(co_acc, d_aargs, 1u, 4u);
+
+        mcu::McuBatchMtpSlotSamplingState ss_after{};
+        std::vector<uint32_t> bits_after(kSlots * kBitWords, 0u);
+        check(hipMemcpy(&ss_after, d_sstate, sizeof(ss_after), hipMemcpyDeviceToHost) == hipSuccess &&
+              hipMemcpy(bits_after.data(), d_bits, bits_after.size() * sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess,
+              "gumbel gpu: read post-accept sampling state and bitsets");
+        check(h_aout->error_code == 0u &&
+              h_aout->slot_emitted_count[0] == 3u && h_aout->slot_accepted_drafts[0] == 2u &&
+              h_aout->slot_emitted_count[1] == 1u && h_aout->slot_accepted_drafts[1] == 0u,
+              "gumbel gpu: accept_step handles full-accept and partial-accept from sampled_tokens");
+        check(ss_after.sample_index[0] == 10ull + kStride &&
+              ss_after.sample_index[1] == 25ull + kStride,
+              "gumbel gpu: sample_index advances by verify_stride on both full and partial accept");
+        check(((bits_after[777u >> 5u] >> (777u & 31u)) & 1u) == 1u &&
+              ((bits_after[kBitWords + (888u >> 5u)] >> (888u & 31u)) & 1u) == 1u &&
+              ((bits_after[kBitWords + (999u >> 5u)] >> (999u & 31u)) & 1u) == 0u,
+              "gumbel gpu: presence bitset marks only committed tokens");
+
+        std::vector<float> nan_logits = h_logits;
+        nan_logits[12] = std::numeric_limits<float>::quiet_NaN();
+        const uint32_t zero_u = 0u;
+        check(hipMemcpy(d_logits, nan_logits.data(), nan_logits.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(d_err, &zero_u, sizeof(uint32_t), hipMemcpyHostToDevice) == hipSuccess,
+              "gumbel gpu: upload NaN logits");
+        dispatch(co_s1, d_sargs, kRows * kParts, 5u);
+        dispatch(co_s2, d_sargs, kRows, 6u);
+        int32_t nan_tok = 0;
+        uint32_t nan_err = 0u;
+        check(hipMemcpy(&nan_tok, d_out_tok, sizeof(int32_t), hipMemcpyDeviceToHost) == hipSuccess &&
+              hipMemcpy(&nan_err, d_err, sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess,
+              "gumbel gpu: read NaN result");
+        check(nan_tok == -1 && nan_err == static_cast<uint32_t>(shelf::runtime::ProgramStatus::NUMERIC_ERROR),
+              "gumbel gpu: NaN logit fails closed with NUMERIC_ERROR");
+    }
+
+    (void)queue.shutdown();
+    (void)co_acc.shutdown();
+    (void)co_step.shutdown();
+    (void)co_s2.shutdown();
+    (void)co_s1.shutdown();
+    (void)co_scr.shutdown();
+    (void)part.shutdown();
+    if (h_aout != nullptr) (void)hipHostFree(h_aout);
+    for (void* p : allocs) (void)hipFree(p);
+}
+
 }
 
 int main() {
@@ -1319,6 +1727,7 @@ int main() {
     test_gdn_flush_and_accept_via_fsm(dev);
     test_batch_mtp_draft_fp8_exl3_multilane_parity(dev);
     test_batch_mtp_shadow_ngram_and_burst8_via_fsm(dev);
+    test_batch_mtp_gumbel_coupling_kernels_gpu(dev);
     if (g_failed != 0) {
         std::fprintf(stderr, "test_gpu_mcu_batch_mtp_gpu FAILED (%d)\n", g_failed);
         return 1;
