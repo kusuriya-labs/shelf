@@ -1256,6 +1256,8 @@ set_property(TARGET test_hy4_prefix_cache APPEND PROPERTY BUILD_RPATH "${SHELF_L
 shelf_add_test(NAME test_head_screen_bit2_draft_gpu SOURCE unit/test_head_screen_bit2_draft_gpu.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_kernels_fused shelf_quant_reference shelf_core)
 shelf_add_test(NAME test_qwen4_35b_qsa_wmma_indexer_gpu SOURCE unit/test_qwen4_35b_qsa_wmma_indexer_gpu.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_fused shelf_gpu)
 target_include_directories(test_qwen4_35b_qsa_wmma_indexer_gpu PRIVATE "${CMAKE_SOURCE_DIR}/src")
+shelf_add_test(NAME test_qwen4_35b_hc_parity_gpu SOURCE unit/test_qwen4_35b_hc_parity_gpu.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_fused shelf_gpu)
+target_include_directories(test_qwen4_35b_hc_parity_gpu PRIVATE "${CMAKE_SOURCE_DIR}/src")
 shelf_add_test(NAME test_serve_c1_mcu_mtp_bridge_gpu SOURCE unit/test_serve_c1_mcu_mtp_bridge_gpu.hip LABELS "gpu1;required;external_files" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 24 LIBRARIES shelf_engine shelf_models shelf_qwen4 shelf_runtime shelf_inference_state shelf_gpu)
 target_include_directories(test_serve_c1_mcu_mtp_bridge_gpu PRIVATE "${CMAKE_SOURCE_DIR}/src")
 add_test(NAME test_serve_mcu_mtp_coexist_gpu COMMAND shelf-gpu-test-runner
@@ -1291,6 +1293,7 @@ set_tests_properties(
     test_gpu_mcu_multireq_gpu
     test_gpu_mcu_batch_mtp_gpu
     test_qwen4_35b_qsa_wmma_indexer_gpu
+    test_qwen4_35b_hc_parity_gpu
     test_serve_c1_mcu_mtp_bridge_gpu
     test_serve_mcu_mtp_coexist_gpu
     PROPERTIES RESOURCE_LOCK qwen4_megakernel)
