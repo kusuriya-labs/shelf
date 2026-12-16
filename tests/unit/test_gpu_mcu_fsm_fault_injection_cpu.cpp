@@ -89,10 +89,6 @@ struct FakeAqlRuntime {
     std::vector<mcu::GpuMcuDeviceCompletion> completions;
     std::thread mock_cta_thread;
 
-    uint32_t start_timeout_ms = 40u;
-    uint32_t stop_timeout_ms = 35u;
-    uint32_t drain_timeout_ms = 35u;
-
     FakeAqlRuntime() {
         ring_storage.resize(64u * mcu::kAqlPacketBytes, 0u);
         plan_nodes.resize(2u);
@@ -176,9 +172,6 @@ struct FakeAqlRuntime {
         ops.drain_control = &FakeAqlRuntime::op_drain_control;
         ops.drain_workers = &FakeAqlRuntime::op_drain_workers;
         ops.shutdown_control = &FakeAqlRuntime::op_shutdown_control;
-        ops.start_timeout_ms = start_timeout_ms;
-        ops.stop_timeout_ms = stop_timeout_ms;
-        ops.drain_timeout_ms = drain_timeout_ms;
         return ops;
     }
 
@@ -408,7 +401,9 @@ void test_control_cta_hang_poison_retention(shelf_test::TestContext& ctx) {
     rt.tracker.abort_on_violation = true;
     std::atomic<uint32_t> active_fsms{0u};
 
-    auto created = mcu::GpuMcuFsm::create_with_ops(0, true, rt.make_ops());
+    auto ops = rt.make_ops();
+    ops.stop_timeout_ms = 35u;
+    auto created = mcu::GpuMcuFsm::create_with_ops(0, true, ops);
     ctx.check(created.ok(), "cta_hang: create_with_ops succeeds");
     if (!created.ok()) return;
 
@@ -523,6 +518,9 @@ void test_worker_barrier_timeout_and_liveness_tracker(shelf_test::TestContext& c
             ctx.check(fsm.start().ok(), "ctrl_barrier: start");
             rt.fault_mode.store(FaultMode::ControlBarrierTimeout, std::memory_order_release);
             ctx.check(!fsm.stop().ok(), "ctrl_barrier: stop fails on control barrier timeout");
+            ctx.check(rt.control_barrier_calls.load() == 1u &&
+                          rt.worker_barrier_calls.load() == 0u,
+                      "ctrl_barrier: control drain failed before worker drain");
             ctx.check(fsm.poisoned() && fsm.launched(), "ctrl_barrier: poisoned & launched");
             ctx.check(!fsm.shutdown().ok(), "ctrl_barrier: shutdown refuses release");
         }
@@ -653,7 +651,9 @@ void test_double_start_double_decrement_and_residency_cap(shelf_test::TestContex
         rt.tracker.abort_on_violation = true;
         rt.fault_mode.store(FaultMode::StartTimeout, std::memory_order_release);
         rt.start_timeout_allow_stop.store(true, std::memory_order_release);
-        auto created = mcu::GpuMcuFsm::create_with_ops(0, true, rt.make_ops());
+        auto ops = rt.make_ops();
+        ops.start_timeout_ms = 40u;
+        auto created = mcu::GpuMcuFsm::create_with_ops(0, true, ops);
         ctx.check(created.ok(), "start_to: create");
         mcu::GpuMcuFsmResidentController ctrl;
         ctx.check(ctrl.attach(created.release(), &active_fsms, 1u, rt.fake_workers()).ok(),
@@ -1067,9 +1067,13 @@ void test_pending_doorbell_and_epoch_wait_rescue(shelf_test::TestContext& ctx) {
     {
         struct StuckState {
             uint32_t kicks = 0u;
+            bool complete_on_retry = false;
         } st;
         mcu::GpuMcuEpochWaitOps ops{};
-        ops.load_done = [](void*) noexcept { return uint32_t{0u}; };
+        ops.load_done = [](void* p) noexcept {
+            const auto& state = *static_cast<StuckState*>(p);
+            return state.complete_on_retry && state.kicks >= 2u ? 1u : 0u;
+        };
         ops.load_read_index = [](void*) noexcept { return uint64_t{2711u}; };
         ops.load_write_index = [](void*) noexcept { return uint64_t{2713u}; };
         ops.ring_doorbell = [](void* p, uint64_t) noexcept {
@@ -1082,8 +1086,14 @@ void test_pending_doorbell_and_epoch_wait_rescue(shelf_test::TestContext& ctx) {
         uint32_t kicks = 0u;
         ctx.check(!mcu::gpu_mcu_wait_epoch_done_with_ops(1u, 15u, ops, &kicks).ok(),
                   "epoch_wait: permanently stuck queue times out boundedly");
-        ctx.check(kicks >= 2u && kicks == st.kicks,
-                  "epoch_wait: permanently stuck queue retried host doorbell");
+        ctx.check(kicks == st.kicks, "epoch_wait: timeout preserves notification count");
+
+        // 実時間の短い期限内にスレッドが再度実行されるとは限らない。
+        // 再通知の検査では、2 回目の通知を受けた時点で完了させる。
+        st = {.kicks = 0u, .complete_on_retry = true};
+        ctx.check(mcu::gpu_mcu_wait_epoch_done_with_ops(1u, 1000u, ops, &kicks).ok() &&
+                      kicks == 2u && kicks == st.kicks,
+                  "epoch_wait: pending queue completes on the second host notification");
     }
 
     {
