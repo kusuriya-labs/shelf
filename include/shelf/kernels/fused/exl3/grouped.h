@@ -99,7 +99,11 @@ hipError_t launch_exl3_grouped_activate_pair(
     uint2* chunk_map = nullptr,
     uint32_t* chunk_count = nullptr,
     uint32_t chunk_k_groups = 0u,
-    uint32_t chunk_cap = 0u);
+    uint32_t chunk_cap = 0u,
+    const int32_t* sel_expert = nullptr,
+    const int32_t* slot_row_of = nullptr,
+    uint32_t tokens = 0u,
+    uint32_t top_k = 0u);
 
 hipError_t launch_exl3_mul24_grouped_prerot_up_swiglu_activate(
     const Exl3GemmArgs& up,
@@ -110,6 +114,20 @@ hipError_t launch_exl3_mul24_grouped_prerot_up_swiglu_activate(
     void* down_codes,
     float* down_scales,
     uint32_t bf16_intermediate,
+    uint32_t grid_x,
+    uint32_t grid_z,
+    hipStream_t stream,
+    Exl3GroupedChunkMap chunk_map = {});
+
+hipError_t launch_exl3_mul24_grouped_prerot_gate_up_swiglu_activate(
+    const Exl3GemmArgs& gate,
+    const Exl3GemmArgs& up,
+    const void* down_suh,
+    uint64_t down_suh_batch_stride,
+    void* down_codes,
+    float* down_scales,
+    uint32_t bf16_intermediate,
+    uint32_t n_tiles,
     uint32_t grid_x,
     uint32_t grid_z,
     hipStream_t stream,

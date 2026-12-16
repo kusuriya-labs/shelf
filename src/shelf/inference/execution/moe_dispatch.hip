@@ -2599,9 +2599,13 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
         dw.rows >= ::shelf::kernel::kExl3W16A16OutBlock * 8u &&
         ::shelf::quantization::exl3::exl3_mod4_axis(dw.payload.exl3.exl3_mod4_packed) !=
             ::shelf::quantization::exl3::kExl3Mod4AxisColN;
+    static const bool gu_fuse_enabled = [] {
+        const char* e = std::getenv("SHELF_DISABLE_MOE_PREFILL_GU_FUSE");
+        return e == nullptr || e[0] == '\0' || e[0] == '0';
+    }();
     const bool prefer_nt2_down =
-        fuse_override == 0u && down_can_nt2 &&
-        avg_expert_rows < 64u &&
+        fuse_override == 0u && (down_can_nt2 || gu_fuse_enabled) &&
+        avg_expert_rows <= 96u &&
         (avg_expert_rows >= 16u || (avg_expert_rows >= 8u && plan.tokens >= 256u));
     const uint32_t auto_fuse = avg_expert_rows >= 192u
         ? ::shelf::kernel::kExl3GroupedPrefillFuse
@@ -2768,12 +2772,20 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
         return kNone;
     }
 
-    auto try_down_buf = [&](void* ptr, uint64_t cap_bytes) -> bool {
+    const bool can_fused_gu =
+        gu_fuse_enabled && !reuse_gate_for_up && use_chunk_map &&
+        (actual_fuse == 4u || actual_fuse == 6u) &&
+        gw.payload.exl3.ka == uw.payload.exl3.ka &&
+        gw.payload.exl3.half_rate == uw.payload.exl3.half_rate &&
+        gw.payload.exl3.exl3_mod4_packed == uw.payload.exl3.exl3_mod4_packed;
+
+    auto try_down_buf = [&](void* ptr, uint64_t cap_bytes, bool allow_gate_alias, bool allow_go_alias) -> bool {
         if (ptr == nullptr || cap_bytes < down_total) return false;
         const uintptr_t dp0 = reinterpret_cast<uintptr_t>(ptr);
         if ((dp0 & 15u) != 0u) return false;
         if (span_overlap(dp0, dp0 + down_total, up0, up0 + (reuse_gate_for_up ? gate_total : up_span_total)) ||
-            span_overlap(dp0, dp0 + down_total, g0, g0 + go_bytes) ||
+            (!allow_gate_alias && span_overlap(dp0, dp0 + down_total, gp0, gp0 + gate_total)) ||
+            (!allow_go_alias && span_overlap(dp0, dp0 + down_total, g0, g0 + go_bytes)) ||
             span_overlap(dp0, dp0 + down_total, i0, i0 + in_bytes) ||
             span_overlap(dp0, dp0 + down_total, o0, o0 + out_bytes) ||
             (use_chunk_map && span_overlap(dp0, dp0 + down_total, cm0, cm0 + chunk_total_bytes))) {
@@ -2783,33 +2795,69 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
         down_plane.scales = reinterpret_cast<float*>(down_plane.codes + down_aligned);
         return true;
     };
+    const bool has_dd_plane = moe_pre_rotate_plane(program, dd, ctx, down_plane);
+    void* const dd_plane_codes = has_dd_plane ? down_plane.codes : nullptr;
+    const auto* const svb = program.find_value(ValueId{sd.output_slots[0]});
+    const auto* const uvb = program.find_value(ValueId{ud.output_slots[0]});
+    const auto* const gvb = program.find_value(ValueId{gd.output_slots[0]});
+
     bool have_down_buf = false;
-    if (moe_pre_rotate_plane(program, dd, ctx, down_plane)) {
-        have_down_buf = try_down_buf(down_plane.codes, down_total);
-    }
-    if (!have_down_buf) {
-        const auto* svb = program.find_value(ValueId{sd.output_slots[0]});
-        if (svb != nullptr) have_down_buf = try_down_buf(so.ptr, svb->bytes);
-    }
-    if (!have_down_buf) {
-        const auto* uvb = program.find_value(ValueId{ud.output_slots[0]});
-        if (uvb != nullptr) have_down_buf = try_down_buf(uo.ptr, uvb->bytes);
-    }
-    if (!have_down_buf && !reuse_gate_for_up) {
-        have_down_buf = try_down_buf(gate_plane.codes, gate_total);
-    }
-    if (!have_down_buf && ctx.exl3_accum != nullptr) {
-        const uint64_t off = chunk_in_accum ? cm_aligned : 0ull;
-        if (ctx.exl3_accum_bytes > off) {
-            have_down_buf = try_down_buf(
-                static_cast<uint8_t*>(ctx.exl3_accum) + off, ctx.exl3_accum_bytes - off);
+    bool use_fused_gu = false;
+    if (can_fused_gu) {
+        if (dd_plane_codes != nullptr) {
+            have_down_buf = try_down_buf(dd_plane_codes, down_total, false, true);
         }
+        if (!have_down_buf && gvb != nullptr) {
+            have_down_buf = try_down_buf(go.ptr, gvb->bytes, false, true);
+        }
+        if (!have_down_buf && svb != nullptr) {
+            have_down_buf = try_down_buf(so.ptr, svb->bytes, false, true);
+        }
+        if (!have_down_buf && uvb != nullptr) {
+            have_down_buf = try_down_buf(uo.ptr, uvb->bytes, false, true);
+        }
+        if (!have_down_buf && ctx.exl3_accum != nullptr) {
+            const uint64_t off = chunk_in_accum ? cm_aligned : 0ull;
+            if (ctx.exl3_accum_bytes > off) {
+                have_down_buf = try_down_buf(
+                    static_cast<uint8_t*>(ctx.exl3_accum) + off, ctx.exl3_accum_bytes - off, false, true);
+            }
+        }
+        if (!have_down_buf && ctx.exl3_dense != nullptr) {
+            const uint64_t off = chunk_in_dense ? cm_aligned : 0ull;
+            if (ctx.exl3_dense_bytes > off) {
+                have_down_buf = try_down_buf(
+                    static_cast<uint8_t*>(ctx.exl3_dense) + off, ctx.exl3_dense_bytes - off, false, true);
+            }
+        }
+        use_fused_gu = have_down_buf;
     }
-    if (!have_down_buf && ctx.exl3_dense != nullptr) {
-        const uint64_t off = chunk_in_dense ? cm_aligned : 0ull;
-        if (ctx.exl3_dense_bytes > off) {
-            have_down_buf = try_down_buf(
-                static_cast<uint8_t*>(ctx.exl3_dense) + off, ctx.exl3_dense_bytes - off);
+    if (!have_down_buf) {
+        if (dd_plane_codes != nullptr) {
+            have_down_buf = try_down_buf(dd_plane_codes, down_total, true, false);
+        }
+        if (!have_down_buf && svb != nullptr) {
+            have_down_buf = try_down_buf(so.ptr, svb->bytes, true, false);
+        }
+        if (!have_down_buf && uvb != nullptr) {
+            have_down_buf = try_down_buf(uo.ptr, uvb->bytes, true, false);
+        }
+        if (!have_down_buf && !reuse_gate_for_up) {
+            have_down_buf = try_down_buf(gate_plane.codes, gate_total, true, false);
+        }
+        if (!have_down_buf && ctx.exl3_accum != nullptr) {
+            const uint64_t off = chunk_in_accum ? cm_aligned : 0ull;
+            if (ctx.exl3_accum_bytes > off) {
+                have_down_buf = try_down_buf(
+                    static_cast<uint8_t*>(ctx.exl3_accum) + off, ctx.exl3_accum_bytes - off, true, false);
+            }
+        }
+        if (!have_down_buf && ctx.exl3_dense != nullptr) {
+            const uint64_t off = chunk_in_dense ? cm_aligned : 0ull;
+            if (ctx.exl3_dense_bytes > off) {
+                have_down_buf = try_down_buf(
+                    static_cast<uint8_t*>(ctx.exl3_dense) + off, ctx.exl3_dense_bytes - off, true, false);
+            }
         }
     }
     if (!have_down_buf) return kNone;
@@ -3056,6 +3104,16 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
         }
     }
 
+    static const bool token_activate_enabled = [] {
+        const char* e = std::getenv("SHELF_MOE_TOKEN_ACTIVATE");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    const bool use_token_activate =
+        token_activate_enabled &&
+        ctx.cpu_expert_slots == nullptr &&
+        gw.payload.exl3.exl3_mod4_packed == 0u &&
+        plan.arrays.sel_expert != nullptr && plan.arrays.slot_row_of != nullptr &&
+        plan.tokens > 0u && plan.top_k > 0u && plan.top_k <= ::shelf::kernel::kMoeRouterMaxTopK;
     herr = ::shelf::kernel::launch_exl3_grouped_activate_pair(
         in.ptr, gw.payload.exl3.suh, reuse_gate_for_up ? nullptr : uw.payload.exl3.suh,
         gate_plane.codes, gate_plane.scales,
@@ -3066,7 +3124,11 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
         gw.payload.exl3.suh_batch_stride_bytes,
         reuse_gate_for_up ? 0u : uw.payload.exl3.suh_batch_stride_bytes,
         stream, e_begin, chunk_map_ptr, chunk_count_ptr,
-        use_chunk_map ? actual_fuse : 0u, use_chunk_map ? chunk_cap : 0u);
+        use_chunk_map ? actual_fuse : 0u, use_chunk_map ? chunk_cap : 0u,
+        use_token_activate ? plan.arrays.sel_expert : nullptr,
+        use_token_activate ? plan.arrays.slot_row_of : nullptr,
+        use_token_activate ? plan.tokens : 0u,
+        use_token_activate ? plan.top_k : 0u);
     if (herr != hipSuccess) {
         return Status::hip_error("moe prefill activate pair launch", hipGetErrorString(herr),
                                  __FILE__, __LINE__);
@@ -3177,28 +3239,6 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
     gate_args.suh_batch_stride = gw.payload.exl3.suh_batch_stride_bytes;
     gate_args.svh_batch_stride = gw.payload.exl3.svh_batch_stride_bytes;
     gate_args.exl3_mod4_packed = gw.payload.exl3.exl3_mod4_packed;
-    herr = ::shelf::kernel::launch_exl3_mul24_grouped(
-        gate_args, 1u, gw.rows / ::shelf::kernel::kExl3W16A16OutBlock,
-        gemm_grid_z, stream, chunk_view);
-    if (herr != hipSuccess) {
-        return Status::hip_error("moe prefill gate launch", hipGetErrorString(herr),
-                                 __FILE__, __LINE__);
-    }
-
-    if (reuse_gate_for_up) {
-        herr = ::shelf::kernel::launch_exl3_grouped_activate_pair(
-            in.ptr, uw.payload.exl3.suh, nullptr,
-            up_codes, up_scales, nullptr, nullptr,
-            g_expert, g_rows, g_count, g_base, plan.arrays.row_token,
-            act_rows, uw.cols, in.row_stride,
-            uw.payload.exl3.suh_batch_stride_bytes, 0u,
-            stream, nullptr, nullptr, nullptr, 0u, 0u);
-        if (herr != hipSuccess) {
-            return Status::hip_error("moe prefill up activate launch", hipGetErrorString(herr),
-                                     __FILE__, __LINE__);
-        }
-    }
-
     ::shelf::kernel::Exl3GemmArgs up_args{};
     up_args.trellis = uw.payload.exl3.codes;
     up_args.suh = uw.payload.exl3.suh;
@@ -3226,14 +3266,53 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
     up_args.suh_batch_stride = uw.payload.exl3.suh_batch_stride_bytes;
     up_args.svh_batch_stride = uw.payload.exl3.svh_batch_stride_bytes;
     up_args.exl3_mod4_packed = uw.payload.exl3.exl3_mod4_packed;
-    herr = ::shelf::kernel::launch_exl3_mul24_grouped_prerot_up_swiglu_activate(
-        up_args, go.ptr, go.row_stride, dw.payload.exl3.suh,
-        dw.payload.exl3.suh_batch_stride_bytes, down_plane.codes, down_plane.scales,
-        sd.flags != 0u ? 1u : 0u, uw.rows / ::shelf::kernel::kExl3W16A16OutBlock,
-        gemm_grid_z, stream, chunk_view);
-    if (herr != hipSuccess) {
-        return Status::hip_error("moe prefill up swiglu activate launch", hipGetErrorString(herr),
-                                 __FILE__, __LINE__);
+
+    if (use_fused_gu) {
+        herr = ::shelf::kernel::launch_exl3_mul24_grouped_prerot_gate_up_swiglu_activate(
+            gate_args, up_args, dw.payload.exl3.suh, dw.payload.exl3.suh_batch_stride_bytes,
+            down_plane.codes, down_plane.scales, sd.flags != 0u ? 1u : 0u,
+            1u, gw.rows / ::shelf::kernel::kExl3W16A16OutBlock,
+            gemm_grid_z, stream, chunk_view);
+        if (herr != hipSuccess) {
+            return Status::hip_error("moe prefill gate up swiglu activate launch",
+                                     hipGetErrorString(herr), __FILE__, __LINE__);
+        }
+    } else {
+        herr = ::shelf::kernel::launch_exl3_mul24_grouped(
+            gate_args, 1u, gw.rows / ::shelf::kernel::kExl3W16A16OutBlock,
+            gemm_grid_z, stream, chunk_view);
+        if (herr != hipSuccess) {
+            return Status::hip_error("moe prefill gate launch", hipGetErrorString(herr),
+                                     __FILE__, __LINE__);
+        }
+
+        if (reuse_gate_for_up) {
+            herr = ::shelf::kernel::launch_exl3_grouped_activate_pair(
+                in.ptr, uw.payload.exl3.suh, nullptr,
+                up_codes, up_scales, nullptr, nullptr,
+                g_expert, g_rows, g_count, g_base, plan.arrays.row_token,
+                act_rows, uw.cols, in.row_stride,
+                uw.payload.exl3.suh_batch_stride_bytes, 0u,
+                stream, nullptr, nullptr, nullptr, 0u, 0u,
+                use_token_activate ? plan.arrays.sel_expert : nullptr,
+                use_token_activate ? plan.arrays.slot_row_of : nullptr,
+                use_token_activate ? plan.tokens : 0u,
+                use_token_activate ? plan.top_k : 0u);
+            if (herr != hipSuccess) {
+                return Status::hip_error("moe prefill up activate launch", hipGetErrorString(herr),
+                                         __FILE__, __LINE__);
+            }
+        }
+
+        herr = ::shelf::kernel::launch_exl3_mul24_grouped_prerot_up_swiglu_activate(
+            up_args, go.ptr, go.row_stride, dw.payload.exl3.suh,
+            dw.payload.exl3.suh_batch_stride_bytes, down_plane.codes, down_plane.scales,
+            sd.flags != 0u ? 1u : 0u, uw.rows / ::shelf::kernel::kExl3W16A16OutBlock,
+            gemm_grid_z, stream, chunk_view);
+        if (herr != hipSuccess) {
+            return Status::hip_error("moe prefill up swiglu activate launch", hipGetErrorString(herr),
+                                     __FILE__, __LINE__);
+        }
     }
 
     const uint32_t down_rate_x2 = 2u * dw.payload.exl3.ka + dw.payload.exl3.half_rate;
@@ -3372,6 +3451,8 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
         }
     }
 
+    const uint32_t routed_launches =
+        (use_fused_gu ? 3u : (reuse_gate_for_up ? 5u : 4u)) + (fuse_down_combine ? 2u : 0u);
     if (shared_plan.enabled) {
         herr = hipStreamWaitEvent(stream, shared_plan.aux->ev_done, 0u);
         if (herr != hipSuccess) {
@@ -3397,12 +3478,12 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
                                          hipGetErrorString(herr), __FILE__, __LINE__);
             }
         }
-        record_physical_launch(fuse_down_combine ? 12u : 10u);
+        record_physical_launch(routed_launches + 6u);
         for (uint32_t i = 0u; i < 8u; ++i) record_optimized_op();
         return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 8u};
     }
 
-    record_physical_launch((reuse_gate_for_up ? 5u : 4u) + (fuse_down_combine ? 2u : 0u));
+    record_physical_launch(routed_launches);
     for (uint32_t i = 0u; i < 4u; ++i) record_optimized_op();
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 4u};
 }
