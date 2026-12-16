@@ -717,9 +717,13 @@ struct McuBatchMtpRuntime {
 
     float* dev_sampling_logits = nullptr;
     std::size_t dev_sampling_logits_bytes = 0u;
-    float* dev_sample_part_val = nullptr;
-    int32_t* dev_sample_part_id = nullptr;
-    uint32_t* dev_sample_part_invalid = nullptr;
+    struct SamplePartitions {
+        static constexpr std::size_t count = mcu::kBatchMtpMaxVerifyRows * mcu::kBatchMtpSampleParts;
+        float values[count * mcu::kBatchMtpSampleMaxTopK];
+        int32_t ids[count * mcu::kBatchMtpSampleMaxTopK];
+        uint32_t invalid[count];
+    };
+    SamplePartitions* dev_sample_parts = nullptr;
     int32_t* dev_sampled_tokens = nullptr;
     uint32_t* dev_presence_bitsets = nullptr;
     uint32_t* host_presence_staging = nullptr;
@@ -1149,9 +1153,14 @@ struct McuBatchMtpRuntime {
         return Status::make_ok();
     }
 
-    Status ensure_stochastic_buffers(uint32_t vocab, bool need_presence) noexcept {
-        const std::size_t logits_bytes =
-            static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) * vocab * sizeof(float);
+    Status ensure_stochastic_buffers(std::size_t logits_bytes, std::size_t words) noexcept {
+        auto allocation_error = [](const char* operation, hipError_t error) {
+            if (error == hipErrorOutOfMemory) {
+                return Status::insufficient_memory(operation, __FILE__, __LINE__);
+            }
+            return Status::hip_error(operation, hipGetErrorString(error), __FILE__, __LINE__);
+        };
+        hipError_t err = hipSuccess;
         if (dev_sampling_logits_bytes < logits_bytes) {
             if (dev_sampling_logits != nullptr) {
                 if (hipFree(dev_sampling_logits) != hipSuccess) {
@@ -1161,32 +1170,21 @@ struct McuBatchMtpRuntime {
                 dev_sampling_logits = nullptr;
                 dev_sampling_logits_bytes = 0u;
             }
-            if (hipMalloc(reinterpret_cast<void**>(&dev_sampling_logits), logits_bytes) != hipSuccess) {
-                return Status::hip_error("hipMalloc(batch mtp logits)", "alloc failed",
-                                         __FILE__, __LINE__);
+            if ((err = hipMalloc(reinterpret_cast<void**>(&dev_sampling_logits), logits_bytes)) != hipSuccess) {
+                return allocation_error("hipMalloc(batch mtp logits)", err);
             }
             dev_sampling_logits_bytes = logits_bytes;
         }
-        if (dev_sample_part_val == nullptr) {
-            const std::size_t part_elems =
-                static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) *
-                mcu::kBatchMtpSampleParts * mcu::kBatchMtpSampleMaxTopK;
-            if (hipMalloc(reinterpret_cast<void**>(&dev_sample_part_val),
-                          part_elems * sizeof(float)) != hipSuccess ||
-                hipMalloc(reinterpret_cast<void**>(&dev_sample_part_id),
-                          part_elems * sizeof(int32_t)) != hipSuccess ||
-                hipMalloc(reinterpret_cast<void**>(&dev_sample_part_invalid),
-                          static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) *
-                              mcu::kBatchMtpSampleParts * sizeof(uint32_t)) != hipSuccess ||
-                hipMalloc(reinterpret_cast<void**>(&dev_sampled_tokens),
-                          static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) *
-                              sizeof(int32_t)) != hipSuccess) {
-                return Status::hip_error("hipMalloc(batch mtp sample scratch)", "alloc failed",
-                                         __FILE__, __LINE__);
-            }
+        if (dev_sampled_tokens == nullptr &&
+            (err = hipMalloc(reinterpret_cast<void**>(&dev_sampled_tokens),
+                             mcu::kBatchMtpMaxVerifyRows * sizeof(int32_t))) != hipSuccess) {
+            return allocation_error("hipMalloc(batch mtp tokens)", err);
         }
-        if (need_presence) {
-            const std::size_t words = (static_cast<std::size_t>(vocab) + 31u) >> 5u;
+        if (words != 0u) {
+            if (dev_sample_parts == nullptr &&
+                (err = hipMalloc(reinterpret_cast<void**>(&dev_sample_parts), sizeof(SamplePartitions))) != hipSuccess) {
+                return allocation_error("hipMalloc(batch mtp partitions)", err);
+            }
             if (dev_presence_bitset_words < words) {
                 if (dev_presence_bitsets != nullptr) {
                     if (hipFree(dev_presence_bitsets) != hipSuccess) {
@@ -1205,11 +1203,12 @@ struct McuBatchMtpRuntime {
                 dev_presence_bitset_words = 0u;
                 const std::size_t bytes =
                     static_cast<std::size_t>(mcu::kBatchMtpMaxSlots) * words * sizeof(uint32_t);
-                if (hipMalloc(reinterpret_cast<void**>(&dev_presence_bitsets), bytes) != hipSuccess ||
-                    hipHostMalloc(reinterpret_cast<void**>(&host_presence_staging), bytes,
-                                  hipHostMallocDefault) != hipSuccess) {
-                    return Status::hip_error("hipMalloc(batch mtp presence)", "alloc failed",
-                                             __FILE__, __LINE__);
+                if ((err = hipMalloc(reinterpret_cast<void**>(&dev_presence_bitsets), bytes)) != hipSuccess) {
+                    return allocation_error("hipMalloc(batch mtp presence)", err);
+                }
+                if ((err = hipHostMalloc(reinterpret_cast<void**>(&host_presence_staging), bytes,
+                                         hipHostMallocDefault)) != hipSuccess) {
+                    return allocation_error("hipHostMalloc(batch mtp presence)", err);
                 }
                 dev_presence_bitset_words = words;
             }
@@ -1273,9 +1272,7 @@ struct McuBatchMtpRuntime {
         gdn_bank_rows = 0u;
         free_dev(dev_sampling_logits);
         dev_sampling_logits_bytes = 0u;
-        free_dev(dev_sample_part_val);
-        free_dev(dev_sample_part_id);
-        free_dev(dev_sample_part_invalid);
+        free_dev(dev_sample_parts);
         free_dev(dev_sampled_tokens);
         free_dev(dev_presence_bitsets);
         if (host_presence_staging != nullptr) {
@@ -1428,7 +1425,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         if (sk == 0u || sk > mcu::kBatchMtpMaxDrafts || sk > dr.num_drafts ||
             sk >= sl.remaining_tokens || dr.hidden_cache.ndim() == 0u ||
             dr.hidden_cache.dim(0) < sk + 1u || sl.pending_token < 0) return res;
-        if (sl.matcher != nullptr) {
+        if (sl.matcher != nullptr && dr.sampling.temperature == 0.0f) {
             any_matcher = true;
             if (active_slots == 1u && ngram_override != 1 &&
                 sl.matcher->peek_long_copy_ready(
@@ -1732,7 +1729,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     const std::size_t qsa_score_bytes =
         static_cast<std::size_t>(verify_rows) * pt.qsa_max_blocks * sizeof(float);
     const std::size_t need_logits_bytes = is_stochastic_batch
-        ? (static_cast<std::size_t>(mcu::kBatchMtpMaxVerifyRows) * vocab * sizeof(float))
+        ? (static_cast<std::size_t>(verify_rows) * vocab * sizeof(float))
         : 0u;
     const std::size_t need_pres_words = any_presence_penalty
         ? ((static_cast<std::size_t>(vocab) + 31u) >> 5u)
@@ -1744,8 +1741,9 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     const bool need_stoch_grow =
         is_stochastic_batch &&
         (need_logits_bytes > rt->dev_sampling_logits_bytes ||
-         rt->dev_sample_part_val == nullptr ||
-         (any_presence_penalty && need_pres_words > rt->dev_presence_bitset_words));
+         rt->dev_sampled_tokens == nullptr ||
+         (any_presence_penalty && (rt->dev_sample_parts == nullptr ||
+                                   need_pres_words > rt->dev_presence_bitset_words)));
     if (rt->session.fsm().launched() &&
         (need_gdn_grow || need_qsa_grow || need_ngram_grow || need_stoch_grow)) {
         if (const Status st = pause_qwen4_35b_mcu_batch_mtp(context); !st.ok()) return st;
@@ -1761,8 +1759,10 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     if (shadow_ngram_active) {
         if (Status st = rt->ensure_ngram_banks(active_slots); !st.ok()) return st;
     }
-    if (is_stochastic_batch) {
-        if (Status st = rt->ensure_stochastic_buffers(vocab, any_presence_penalty); !st.ok()) return st;
+    if (need_stoch_grow) {
+        if (Status st = rt->ensure_stochastic_buffers(need_logits_bytes, need_pres_words); !st.ok()) {
+            return handle_failure(st);
+        }
     }
 
     const auto started = std::chrono::steady_clock::now();
@@ -1952,9 +1952,11 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
             sa.hs_scratch = rt->hs_scratch;
             sa.verify_tokens = rt->dev_payload->verify_tokens;
             sa.sampling = &rt->dev_payload->sampling_state;
-            sa.part_topk_val = rt->dev_sample_part_val;
-            sa.part_topk_id = rt->dev_sample_part_id;
-            sa.part_invalid = rt->dev_sample_part_invalid;
+            if (!is_dr && any_presence_penalty) {
+                sa.part_topk_val = rt->dev_sample_parts->values;
+                sa.part_topk_id = rt->dev_sample_parts->ids;
+                sa.part_invalid = rt->dev_sample_parts->invalid;
+            }
             sa.out_tokens = rt->dev_sampled_tokens;
             sa.error_word = &rt->dev_payload->error_word;
             sa.rows = rows_n;

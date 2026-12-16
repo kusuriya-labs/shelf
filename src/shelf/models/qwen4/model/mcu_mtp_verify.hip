@@ -332,7 +332,6 @@ struct McuMtpVerifyRuntime {
     uint32_t* sampling_presence_bitset = nullptr;
     uint32_t sampling_presence_bitset_words = 8192u;
     float* sampling_cand_logits = nullptr;
-    float* draft_cand_logits = nullptr;
     mcu::McuMultiWgpSamplingScratch* multi_wgp_scratch = nullptr;
     bool check_sampling = false;
     uint32_t* dfa_transitions_dev = nullptr;
@@ -488,8 +487,6 @@ struct McuMtpVerifyRuntime {
                       sampling_presence_bitset_words * sizeof(uint32_t))) != hipSuccess ||
             (alloc_err = hipMalloc(reinterpret_cast<void**>(&sampling_cand_logits),
                       (check_sampling ? 260u : 4u) * 262144u * sizeof(float))) != hipSuccess ||
-            (alloc_err = hipMalloc(reinterpret_cast<void**>(&draft_cand_logits),
-                      262144u * sizeof(float))) != hipSuccess ||
             (alloc_err = hipMalloc(reinterpret_cast<void**>(&multi_wgp_scratch),
                       sizeof(mcu::McuMultiWgpSamplingScratch))) != hipSuccess ||
             (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_ngram_ring), mcu::kMcuShadowNgramRingCap * sizeof(int32_t))) != hipSuccess ||
@@ -767,7 +764,6 @@ struct McuMtpVerifyRuntime {
         free_dev(sampling_history_ring);
         free_dev(sampling_presence_bitset);
         free_dev(sampling_cand_logits);
-        free_dev(draft_cand_logits);
         free_dev(multi_wgp_scratch);
         free_dev(dfa_transitions_dev);
         free_dev(dfa_token_to_class_dev);
@@ -1182,7 +1178,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         tail->unsupported_constraints;
     const auto coupling_policy = ::shelf::runtime::resolve_spec_coupling_policy();
     const bool use_draft_gumbel_coupling =
-        use_in_wgp_sampling && auto_loop && rt->draft_cand_logits != nullptr &&
+        use_in_wgp_sampling && auto_loop && rt->sampling_cand_logits != nullptr &&
         mcu::sampling::in_wgp_gumbel_coupling_eligible(
             active_stoch.temperature, active_stoch.top_k,
             host_dfa.enabled != 0u, active_dry.enabled != 0u,
@@ -1382,7 +1378,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             ha.hot = draft_hs_hot;
             ha.max_unique = draft_hs_hot;
             ha.prune_cfg = draft_prune_cfg;
-            ha.full_logits = use_draft_gumbel_coupling ? rt->draft_cand_logits : nullptr;
+            ha.full_logits = use_draft_gumbel_coupling ? rt->sampling_cand_logits : nullptr;
             ha.full_logits_use_screen = use_draft_gumbel_coupling ? 1u : 0u;
         };
         fill_draft_head(p.draft0_head_args, rt->dev_draft0_final_out);
@@ -1472,7 +1468,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             const unsigned long v = std::strtoul(env, nullptr, 10);
             return v >= 4ul ? static_cast<uint32_t>(v) : 4u;
         }();
-        if (shadow_ngram_enabled) {
+        if (shadow_ngram_enabled && !use_draft_gumbel_coupling) {
             constexpr uint32_t kCap = mcu::kMcuShadowNgramRingCap;
             constexpr uint32_t kMask = mcu::kMcuShadowNgramRingMask;
             constexpr std::size_t kBktElems =
@@ -1656,7 +1652,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             sa.loop_step_ptr = &rt->dev_payload->draft_loop_step;
             sa.ping_wide_out = rt->dev_draft0_wide_out;
             sa.pong_wide_out = rt->dev_draft1_wide_out;
-            sa.draft_cand_logits = use_draft_gumbel_coupling ? rt->draft_cand_logits : nullptr;
+            sa.draft_cand_logits = use_draft_gumbel_coupling ? rt->sampling_cand_logits : nullptr;
             sa.draft_gumbel_coupling = use_draft_gumbel_coupling ? 1u : 0u;
         };
 

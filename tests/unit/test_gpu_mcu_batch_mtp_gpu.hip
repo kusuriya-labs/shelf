@@ -1413,7 +1413,7 @@ void test_batch_mtp_gumbel_coupling_kernels_gpu(int dev) {
     mcu::McuBatchMtpAcceptOutput* h_aout = nullptr;
     mcu::McuBatchMtpAcceptOutput* d_aout = nullptr;
 
-    check(dev_alloc(d_logits, static_cast<std::size_t>(kRows) * kVocab * sizeof(float)) &&
+    const bool allocated = dev_alloc(d_logits, static_cast<std::size_t>(kRows) * kVocab * sizeof(float)) &&
           dev_alloc(d_hs, hs_bytes) &&
           dev_alloc(d_vtok, kRows * sizeof(int32_t)) &&
           dev_alloc(d_vpos, kRows * sizeof(uint32_t)) &&
@@ -1441,8 +1441,8 @@ void test_batch_mtp_gumbel_coupling_kernels_gpu(int dev) {
           dev_alloc(d_ch, sizeof(mcu::McuBatchMtpCopyHiddenArgs)) &&
           hipHostMalloc(&h_aout, sizeof(mcu::McuBatchMtpAcceptOutput),
                         hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess &&
-          hipHostGetDevicePointer(reinterpret_cast<void**>(&d_aout), h_aout, 0u) == hipSuccess,
-          "gumbel gpu: device allocations");
+          hipHostGetDevicePointer(reinterpret_cast<void**>(&d_aout), h_aout, 0u) == hipSuccess;
+    check(allocated, "gumbel gpu: device allocations");
 
     std::vector<float> h_logits(static_cast<std::size_t>(kRows) * kVocab, -4.0f);
     for (uint32_t r = 0u; r < kRows; ++r) {
@@ -1475,7 +1475,7 @@ void test_batch_mtp_gumbel_coupling_kernels_gpu(int dev) {
 
     auto ka_r = queue.allocate_kernarg(512u, 8u);
     check(ka_r.ok(), "gumbel gpu: allocate kernarg");
-    if (ka_r.ok()) {
+    if (allocated && ka_r.ok()) {
         auto ka = ka_r.value();
         auto dispatch = [&](const mcu::GpuMcuAqlCodeObject& co, void* arg_ptr,
                             uint32_t grid_x, uint32_t slot_idx) {
