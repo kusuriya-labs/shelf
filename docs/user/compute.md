@@ -50,7 +50,7 @@ gfx1201 の EXL3-INT8（mul24）は、256 行以上の 4・5・6 bit prefill を
 - **融合 GEMM（`8a8_rb32_gemmd`）**: オンデマンド重みデコード＋128 要素ブロック INT8 スケール直接適用＋出力 H128 回転・`svh` スケール・BF16 書き出しを単一カーネルで実行し、従来の `rowprepare`・`recon_x4`・`flagged gemm`・`rotate_out_i32`・`reset_slots` の分離起動を省く。
 - **chunked GDN prefill**: Qwen3.5 / 3.8 系の GDN 層では、`max_request_rows >= 2` の lossy 経路において chunk サイズ 64 の並列 `prep` と逐次 `scan` の 2 カーネルへ分割して実行する（`SHELF_GDN_PREFILL_CHUNKED=0` で従来の v32 経路へ戻せる）。
 
-`SHELF_EXL3_PREFILL_MODE=super64_gemmd` または `legacy` で従来の `super64` / `rowscale` + `recon_super64` + `flagged` 経路へ切り替えられる。出力が BF16 でない場合と PLaMo 3 は専用・int32 出力経路を使う。decode と verify は 256 行未満として融合 decode 経路を使う。
+均一の 5・6 ビット重みだけを行単位スケール経路に戻すには `SHELF_EXL3_PREFILL_MODE=rb32_4bpw` を指定する。`SHELF_EXL3_PREFILL_MODE=super64_gemmd` または `legacy` で従来の `super64` / `rowscale` + `recon_super64` + `flagged` 経路へ切り替えられる。出力が BF16 でない場合と PLaMo 3 は専用・int32 出力経路を使う。decode と verify は 256 行未満として融合 decode 経路を使う。
 
 prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小数点丸め順の差によって、同じ入力の greedy 出力が bit 単位で変わる場合がある。BF16 比の品質と測定条件は [EXL3-INT8 prefill の品質](../perf/exl3-int8-prefill-quality.md) および [統合検証記録](../research/20261202/prefill_ab_merged_verify.md)、関連する環境変数の一覧は [env_vars.md](env_vars.md#3-exl3-int8mul24経路制御) を参照。
 

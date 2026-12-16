@@ -70,9 +70,9 @@ int main(int argc, char** argv) {
         w.payload.exl3.ka = 4u;
         check("rb32 4bpw accepted", exl3_prefill_rb32_weight_ok(w));
         w.payload.exl3.ka = 5u;
-        check("rb32 5bpw opt-in", exl3_prefill_rb32_weight_ok(w) == wide_rates);
+        check("rb32 5bpw mode", exl3_prefill_rb32_weight_ok(w) == wide_rates);
         w.payload.exl3.ka = 6u;
-        check("rb32 6bpw opt-in", exl3_prefill_rb32_weight_ok(w) == wide_rates);
+        check("rb32 6bpw mode", exl3_prefill_rb32_weight_ok(w) == wide_rates);
         w.payload.exl3.ka = 3u;
         check("rb32 3bpw rejected", !exl3_prefill_rb32_weight_ok(w));
         w.payload.exl3.half_rate = true;

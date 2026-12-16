@@ -75,7 +75,7 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 
 | 変数名 | 既定値 | 対象範囲 | 用途 |
 | --- | --- | --- | --- |
-| `SHELF_EXL3_PREFILL_MODE` | `rb32`（未設定時） | runtime | EXL3-INT8（mul24）の prefill GEMM 経路を選ぶ。既定はオンデマンド展開・出力回転融合の `8a8_rb32_gemmd`（均一の 4・5・6 ビット対応）。4 ビットのみへ限定して 5・6 ビットを旧行単位スケール経路へ戻す場合は `rb32_4bpw` を指定する。`super64_gemmd` は旧 `super64` GEMM、`legacy` は旧 `rowprepare` + `recon` + `super64` + `flagged` 経路へ切り替える |
+| `SHELF_EXL3_PREFILL_MODE` | `rb32`（未設定時） | runtime | EXL3-INT8（mul24）の prefill GEMM 経路を選ぶ。既定はオンデマンド展開・出力回転融合の `8a8_rb32_gemmd`（均一の 4・5・6 ビット対応）。均一の 5・6 ビット重みだけを旧行単位スケール経路へ戻す場合は `rb32_4bpw` を指定する。`super64_gemmd` は旧 `super64` GEMM、`legacy` は旧 `rowprepare` + `recon` + `super64` + `flagged` 経路へ切り替える |
 | `SHELF_EXL3_MUL24_FUSED_SMALL_BATCH` | `0` | runtime | `1` で32行以下（`rows <= 32`）の対応形状を単一カーネルで処理する。split-K と加算順が異なるため、形状別の比較計測に使う |
 | `SHELF_EXL3_INT8_DENSE` | `256` | runtime | EXL3-INT8（mul24）で dense prefill 経路を使う最小行数。`0` で無効化し全行を融合 decode 経路で実行する |
 | `SHELF_EXL3_INT8_FLAG` | `0.5` | runtime | `legacy` dense prefill 経路で行再量子化を避けて group scale 融合経路へ退避する massive activation 行のエネルギー比しきい値 |
@@ -84,6 +84,8 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_EXL3_GROUPED_FUSE` | 自動（inline `2`、prefill `2/4/6/8`） | runtime | grouped EXL3（MoE）の融合グループ数（1 グループ 16 行）。事前回転では `1 / 2 / 4 / 6 / 8`、n-tile が 2 のときは最大 4。inline 経路は最大 2 |
 | `SHELF_EXL3_GROUPED_NTILES` | `0`（自動） | runtime | grouped EXL3（MoE）の n-tile 数を `1` または `2` に固定する。出力幅は `128 × n-tile 数` の倍数が必要 |
 | `SHELF_MOE_SHARED_OVERLAP` | `0` | runtime | `1` を設定すると MoE prefill 融合経路で補助ストリームによる共有エキスパート並列実行を有効化する（既定は主ストリーム直列実行。`SHELF_DISABLE_MOE_SHARED_OVERLAP` が優先して無効化する） |
+| `SHELF_DISABLE_MOE_PREFILL_GU_FUSE` | `0` | runtime | `1` で grouped EXL3 の gate と up の同時投影を無効化する。既定では 4 または 6 グループの処理で、入力と出力の作業領域を分離できる場合に融合する |
+| `SHELF_MOE_TOKEN_ACTIVATE` | `0` | runtime | `1` で grouped EXL3 の入力回転をトークン単位に切り替える。CPU エキスパートや可変ブロック配置を使う場合は対象外 |
 | `SHELF_MOE_DOWN_COMBINE_FUSE` | `1` | runtime | `0` で MoE prefill における `down_proj` エピローグの決定論的トークン順パック結合および 2 GPU の `PairIntra` と 4 GPU の 2-Shot `ti8` AllReduce への `moe_combine` 融合を無効化する |
 | `SHELF_DISABLE_MOE_SHARED_OVERLAP` | 未設定 | runtime | `0` 以外の空でない値を設定すると `SHELF_MOE_SHARED_OVERLAP` の指定より優先して共有エキスパート並列実行を無効化する（後方互換） |
 | `SHELF_MOE_PERSISTENT` | `1` | runtime | `0` で MoE の単一行 decode 用 Persistent-M1 経路（Qwen3.5 MoE および Qwen3.8-Flash-Next EP=4）を無効にする |

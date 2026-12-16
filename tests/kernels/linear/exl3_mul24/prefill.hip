@@ -59,6 +59,11 @@ bool test_8a8_rb32_and_super64_gemmd(uint32_t rows, uint32_t n, uint32_t k, uint
     HIP_OK(shelf::kernel::launch_exl3_mul24_rotate_quantize_fast(
         reinterpret_cast<const shelf::bf16_t*>(d_x.p), k, d_suh.p, d_codes.p, d_scales.p,
         rows, k, code_stride, scale_stride_bytes, nullptr, d_ctl.p, ctl_words));
+    if (shelf::kernel::launch_exl3_mul24_prefill_8a8_rb32_gemmd(
+            d_codes.p + 1u, d_scales.p, code_stride, scale_stride_bytes,
+            d_trellis.p, rate_x2 / 2u, d_dense.p, d_ctl.p, d_svh.p, d_out.p, out_stride,
+            rows, n, k, nullptr, false, rate_x2 & 1u, mixed ? d_blocks.p : nullptr) != hipErrorInvalidValue)
+        return false;
     for (int iter = 0; iter < 2; ++iter) {
         HIP_OK(shelf::kernel::launch_exl3_mul24_prefill_8a8_rb32_gemmd(
             d_codes.p, d_scales.p, code_stride, scale_stride_bytes,

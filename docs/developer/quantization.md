@@ -434,15 +434,18 @@ rank-3 の grouped EXL3 は `LINEAR_EXL3_INT8_GROUPED`（`moe_dispatch.hip` →
   自動選択し、少数行 decode 等の inline 経路は従来どおり GEMM 内回転で融合 group 数 1 または 2（既定 2）を使う。
 - prefill の連続する `gate` + `up` + `SWIGLU` + `down`（`actual_rows > 16`、均一 3/4/5/6 bit・非ホスト退避・`n_tiles == 1`）では、
   `try_launch_moe_grouped_prefill_fused`（`moe_dispatch.hip`）が融合経路を選択する。
-  既存の `exl3_accum` または `exl3_dense` が `up` 用 INT8 平面を収容できる場合は、
+  4 または 6 グループの非空チャンクを作れ、`gate` と `up` の入力平面を分離し、どちらにも重ならない `down` 活性領域を確保できる場合は、
+  `launch_exl3_grouped_activate_pair` → `launch_exl3_mul24_grouped_prerot_gate_up_swiglu_activate` → `down` の 3 起動を使う。
+  同時投影では `gate` 出力を保存しないため、その領域も `down` 活性に使える。
+  同時投影が使えず、既存の `exl3_accum` または `exl3_dense` が `up` 用 INT8 平面を収容できる場合は、
   `launch_exl3_grouped_activate_pair`（入力 BF16 を 1 回読み `gate`/`up` 双方の INT8 活性・スケールと `Exl3GroupedChunkMap` を生成）→
   `gate` grouped GEMM → `launch_exl3_mul24_grouped_prerot_up_swiglu_activate`（`up` GEMM のエピローグに
   SwiGLU・`down.suh`・H128 回転・INT8 量子化を融合し、`up` / SwiGLU 中間出力の HBM 往復を省略）→ `down` grouped GEMM の 4 起動にまとめる。
   TP=4 Mod-4 等で `exl3_accum` / `exl3_dense` が `up` 用 INT8 平面より小さい場合は、追加 VRAM を確保せず
   `gate` 用の単一活性平面を `gate` GEMM 完了後に `up` 用へ上書き再利用する 2 パス構成（`exl3_grouped_activate_pair_kernel<false>`）へ自動で切り替え、
   `Exl3GroupedChunkMap` および `down` 用の一時 INT8 平面を `exl3_accum` / `exl3_dense` へ配置して融合経路を適用する。
-  また `down` の出力幅が 256 の倍数かつ十分な幅（1024 以上）で、エキスパートあたり平均行数が中規模（16〜63 行、またはトークン数 256 以上で 8〜15 行）の場合は、
-  融合グループ数 4 と `down` 側の `n_tiles = 2` を組み合わせて CTA 数と重み読出しを半減する。
+  自動選択で同時投影が有効な場合、または `down` の 2 タイル処理が可能な場合は、平均 16〜96 行（トークン数 256 以上なら 8〜96 行）で 4 グループを優先する。
+  このとき `down` の出力幅が 256 の倍数かつ 1,024 以上で、出力列方向の可変ブロック配置を使わない場合は、`down` 側の `n_tiles = 2` で CTA 数を半減する。
   `down` の出力領域が専用の BF16 ワークスペースで、トークン数 × `top_k`（最大 16）の行と、
   256 バイト境界に配置する変換表の全体が収まる場合に限り、同じ領域を再利用できる。
   行数の積は符号付き 32 ビットに収める。容量不足やビューの共有がある場合は通常の grouped 出力を使う。
@@ -481,7 +484,8 @@ RotG4 は head_dim 256 で使う。KV 入力の NaN と無限大はゼロに置�
 - `bf16` / `fp8` とも長 context decode で KV split/reduce（flash-decoding 型
   2 kernel、`max_visible >= 2048`）を使う。`rotg4` は decode / tree verify の分割に
   `rotg4_split_wmma`（FP16 WMMA）+ `rotg4_reduce`、prefill に 2048-tok ブロック展開
-  （`attention_paged_prefill_rotg4_unpack_block` → `attention_paged_prefill_bf16_impl`）を使う。
+  （`attention_paged_prefill_rotg4_unpack_block` → `attention_paged_prefill_bf16_hd256_fast`）を使う。
+  ヘッド次元 256 の BF16 と展開後の RotG4 は、Q を 64 行、KV を 32 トークンずつ処理する。末尾の不完全なページと因果境界は行ごとに判定し、ブロックマスクの有無でカーネルを選ぶ。
 - 未定義の `--kv-cache-dtype` 文字列は起動時に明示エラーで拒否する。
 
 ### fp8 KV の paged attention 数値契約

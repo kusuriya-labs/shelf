@@ -823,6 +823,11 @@ hipError_t launch_exl3_mul24_prefill_8a8_rb32_gemmd(
         (code_stride % 16u) != 0u || (scale_stride_bytes % 4u) != 0u || scale_stride_bytes / 4u < k / 128u ||
         (out_row_stride % 2u) != 0u)
         return hipErrorInvalidValue;
+    if (((reinterpret_cast<uintptr_t>(codes) | reinterpret_cast<uintptr_t>(weights_dense) |
+          reinterpret_cast<uintptr_t>(svh)) & 15u) != 0u ||
+        ((reinterpret_cast<uintptr_t>(trellis) | reinterpret_cast<uintptr_t>(out) |
+          reinterpret_cast<uintptr_t>(scales) | reinterpret_cast<uintptr_t>(ctl)) & 3u) != 0u)
+        return hipErrorInvalidValue;
     if (peer_out != nullptr && ((reinterpret_cast<uintptr_t>(peer_out) & 15u) != 0u ||
                                 (out_row_stride & 7u) != 0u))
         return hipErrorInvalidValue;
