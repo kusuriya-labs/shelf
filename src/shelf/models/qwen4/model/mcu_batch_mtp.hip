@@ -2302,26 +2302,25 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     sig[5] = kPlanNodes;
     std::atomic_ref<uint32_t>(sig[0]).store(epoch, std::memory_order_release);
 
-    const auto t_wait = std::chrono::steady_clock::now();
-    while (std::atomic_ref<uint32_t>(sig[1]).load(std::memory_order_acquire) != epoch) {
-        if (std::chrono::steady_clock::now() - t_wait > std::chrono::seconds(20)) {
-            const auto wait_pc = rt->session.fsm().last_wait_pc();
-            std::fprintf(stderr,
-                         "MCU batch MTP timeout: slots=%u rows=%u epoch=%u seen=%u done=%u "
-                         "state=%u fault=%u pc=%u wait_pc=%u dispatches=%llu completions=%llu "
-                         "read=%llu write=%llu\n",
-                         active_slots, verify_rows, epoch, rt->session.fsm().external_epoch_seen(),
-                         std::atomic_ref<uint32_t>(sig[1]).load(std::memory_order_acquire),
-                         static_cast<unsigned>(rt->session.fsm().supervisor()),
-                         static_cast<unsigned>(rt->session.fsm().fault_code()),
-                         rt->session.fsm().fault_pc(),
-                         wait_pc,
-                         static_cast<unsigned long long>(rt->session.fsm().dispatches()),
-                         static_cast<unsigned long long>(rt->session.fsm().completions_observed()),
-                         static_cast<unsigned long long>(rt->session.queue().host_consumed_index()),
-                         static_cast<unsigned long long>(rt->session.queue().host_queued_index()));
-            return fault(Status::invalid_state("mcu batch mtp timeout", __FILE__, __LINE__));
-        }
+    uint32_t kicks = 0u;
+    if (const Status wait_epoch_st = rt->session.wait_epoch_done(epoch, 20000u, &kicks); !wait_epoch_st.ok()) {
+        const auto wait_pc = rt->session.fsm().last_wait_pc();
+        std::fprintf(stderr,
+                     "MCU batch MTP timeout: slots=%u rows=%u epoch=%u seen=%u done=%u "
+                     "state=%u fault=%u pc=%u wait_pc=%u dispatches=%llu completions=%llu "
+                     "read=%llu write=%llu kicks=%u\n",
+                     active_slots, verify_rows, epoch, rt->session.fsm().external_epoch_seen(),
+                     std::atomic_ref<uint32_t>(sig[1]).load(std::memory_order_acquire),
+                     static_cast<unsigned>(rt->session.fsm().supervisor()),
+                     static_cast<unsigned>(rt->session.fsm().fault_code()),
+                     rt->session.fsm().fault_pc(),
+                     wait_pc,
+                     static_cast<unsigned long long>(rt->session.fsm().dispatches()),
+                     static_cast<unsigned long long>(rt->session.fsm().completions_observed()),
+                     static_cast<unsigned long long>(rt->session.queue().host_consumed_index()),
+                     static_cast<unsigned long long>(rt->session.queue().host_queued_index()),
+                     kicks);
+        return fault(Status::invalid_state("mcu batch mtp timeout", __FILE__, __LINE__));
     }
     if (std::atomic_ref<uint32_t>(sig[2]).load(std::memory_order_acquire) != 0u) {
         return fault(Status::invalid_state("mcu batch mtp fsm fault", __FILE__, __LINE__));

@@ -2,9 +2,79 @@
 
 #include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace shelf::runtime::gpu_mcu {
+
+Status gpu_mcu_wait_epoch_done_with_ops(
+    uint32_t epoch,
+    uint32_t timeout_ms,
+    const GpuMcuEpochWaitOps& ops,
+    uint32_t* out_kicks) noexcept {
+    if (out_kicks != nullptr) *out_kicks = 0u;
+    if (ops.load_done == nullptr) {
+        return Status::invalid_argument("invalid GPU-MCU epoch wait ops", __FILE__, __LINE__);
+    }
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    const auto deadline = start + std::chrono::milliseconds(timeout_ms);
+    const auto initial_delay = std::chrono::microseconds(ops.initial_kick_delay_us);
+    const auto retry_interval = std::chrono::microseconds(
+        ops.retry_kick_interval_us != 0u ? ops.retry_kick_interval_us : 1000u);
+    const auto mid_delay = std::chrono::microseconds(
+        ops.mid_epoch_kick_delay_us != 0u ? ops.mid_epoch_kick_delay_us : 100000u);
+    auto next_poll_at = start + initial_delay;
+    auto stall_since = start;
+    const uint64_t initial_read =
+        ops.load_read_index != nullptr ? ops.load_read_index(ops.user_data) : 0u;
+    uint64_t last_read = initial_read;
+    uint32_t kicks = 0u;
+    uint32_t spins = 0u;
+
+    for (;;) {
+        if (ops.load_done(ops.user_data) == epoch) {
+            if (out_kicks != nullptr) *out_kicks = kicks;
+            return Status::make_ok();
+        }
+        if ((++spins & 0xffu) != 0u) {
+            continue;
+        }
+        const auto now = Clock::now();
+        if (now >= deadline) {
+            if (out_kicks != nullptr) *out_kicks = kicks;
+            return Status::invalid_state("GPU-MCU epoch wait timed out", __FILE__, __LINE__);
+        }
+        if (ops.load_read_index != nullptr && ops.load_write_index != nullptr &&
+            ops.ring_doorbell != nullptr && now >= next_poll_at) {
+            const uint64_t read = ops.load_read_index(ops.user_data);
+            const uint64_t write = ops.load_write_index(ops.user_data);
+            uint64_t doorbell = 0u;
+            if (read != last_read) {
+                last_read = read;
+                stall_since = now;
+                next_poll_at = now + mid_delay;
+            } else if (aql_pending_doorbell_value(read, write, &doorbell)) {
+                const auto threshold = (read == initial_read)
+                    ? (kicks == 0u ? initial_delay : retry_interval)
+                    : mid_delay;
+                if (now - stall_since >= threshold) {
+                    ops.ring_doorbell(ops.user_data, doorbell);
+                    ++kicks;
+                    stall_since = now;
+                    next_poll_at = now + ((read == initial_read) ? retry_interval : mid_delay);
+                } else {
+                    next_poll_at = stall_since + threshold;
+                }
+            } else {
+                stall_since = now;
+                next_poll_at = now + ((read == initial_read) ? initial_delay : mid_delay);
+            }
+        }
+    }
+}
 
 Status GpuMcuPersistentSession::init_substrate(
     int device,
@@ -236,8 +306,56 @@ Status GpuMcuPersistentSession::ensure_started(hipStream_t reset_stream, bool* s
     }
     const Status st = controller_.start_resident(&substrate_.queue);
     if (!st.ok()) return st;
+    needs_post_start_kick_ = true;
     if (started_now != nullptr) *started_now = true;
     return Status::make_ok();
+}
+
+Status GpuMcuPersistentSession::wait_epoch_done(
+    uint32_t epoch,
+    uint32_t timeout_ms,
+    uint32_t* out_kicks) noexcept {
+    if (signals_host_ == nullptr) {
+        return Status::invalid_state("GPU-MCU persistent session signals uninitialized",
+                                     __FILE__, __LINE__);
+    }
+    struct WaitCtx {
+        uint32_t* done_ptr;
+        GpuMcuAqlQueue* queue;
+    } ctx{signals_host_ + 1u, &substrate_.queue};
+    GpuMcuEpochWaitOps ops{};
+    ops.load_done = [](void* p) noexcept -> uint32_t {
+        auto* c = static_cast<WaitCtx*>(p);
+        return std::atomic_ref<uint32_t>(*c->done_ptr).load(std::memory_order_acquire);
+    };
+    ops.load_read_index = [](void* p) noexcept -> uint64_t {
+        return static_cast<WaitCtx*>(p)->queue->host_consumed_index();
+    };
+    ops.load_write_index = [](void* p) noexcept -> uint64_t {
+        return static_cast<WaitCtx*>(p)->queue->host_queued_index();
+    };
+    ops.ring_doorbell = [](void* p, uint64_t) noexcept {
+        (void)static_cast<WaitCtx*>(p)->queue->ring_host_doorbell_if_pending();
+    };
+    ops.user_data = &ctx;
+    ops.initial_kick_delay_us = 250000u;
+    ops.retry_kick_interval_us = 250000u;
+    ops.mid_epoch_kick_delay_us = 250000u;
+    uint32_t kicks = 0u;
+    const Status st = gpu_mcu_wait_epoch_done_with_ops(epoch, timeout_ms, ops, &kicks);
+    host_doorbell_kicks_ += kicks;
+    if (kicks > 0u && std::getenv("SHELF_MCU_DEBUG_KICKS") != nullptr) {
+        std::fprintf(stderr, "MCU_HOST_DOORBELL_KICK epoch=%u kicks=%u total=%llu post_start=%u read=%llu write=%llu\n",
+                     epoch, kicks, static_cast<unsigned long long>(host_doorbell_kicks_),
+                     needs_post_start_kick_ ? 1u : 0u,
+                     static_cast<unsigned long long>(substrate_.queue.host_consumed_index()),
+                     static_cast<unsigned long long>(substrate_.queue.host_queued_index()));
+    }
+    if (out_kicks != nullptr) *out_kicks = kicks;
+    if (st.ok()) {
+        needs_post_start_kick_ = false;
+    }
+    return st;
 }
 
 Status GpuMcuPersistentSession::stop_resident() noexcept {
@@ -320,6 +438,8 @@ Status GpuMcuPersistentSession::release_resources() noexcept {
     note(substrate_.partition.shutdown());
     substrate_.selection = GpuMcuWorkerSelection{};
     host_epoch_ = 0u;
+    needs_post_start_kick_ = false;
+    host_doorbell_kicks_ = 0u;
     device_ = -1;
     return first;
 }

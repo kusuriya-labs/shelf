@@ -482,6 +482,9 @@ Status GpuMcuFsm::start() {
     s->wrap_count = 0u;
     s->log_head = 0u;
     s->run_ctx = GpuMcuFsmRunContext{};
+    host_state_->stop_barrier_signal_handle = 0u;
+    host_state_->stop_barrier_target = 0u;
+    host_state_->stop_barrier_submitted = 0u;
     requested_runs_ = 0u;
     std::atomic_thread_fence(std::memory_order_release);
     if (has_host_ops_) {
@@ -743,6 +746,19 @@ Status GpuMcuFsm::stop(GpuMcuAqlQueue* workers) noexcept {
     };
     const uint32_t stop_timeout_ms = has_host_ops_ ? host_ops_.stop_timeout_ms : 5000u;
     const uint32_t drain_timeout_ms = has_host_ops_ ? host_ops_.drain_timeout_ms : 5000u;
+    uint64_t gpu_drain_sig = 0u;
+    if (!has_host_ops_ && workers != nullptr && workers->valid()) {
+        auto sig_res = workers->create_drain_signal();
+        if (sig_res.ok()) {
+            gpu_drain_sig = sig_res.value();
+        }
+        std::atomic_ref<uint64_t>(host_state_->stop_barrier_target)
+            .store(0u, std::memory_order_relaxed);
+        std::atomic_ref<uint32_t>(host_state_->stop_barrier_submitted)
+            .store(0u, std::memory_order_relaxed);
+        std::atomic_ref<uint64_t>(host_state_->stop_barrier_signal_handle)
+            .store(gpu_drain_sig, std::memory_order_release);
+    }
     note(request_stop());
     Status stopped = wait_stopped(stop_timeout_ms);
     if (!stopped.ok()) {
@@ -791,7 +807,22 @@ Status GpuMcuFsm::stop(GpuMcuAqlQueue* workers) noexcept {
             }
         }
         if (workers != nullptr) {
-            const auto drained = workers->drain_after_producer_stop(5000u);
+            Status drained = Status::make_ok();
+            if (gpu_drain_sig != 0u && load_u32(&host_state_->stop_barrier_submitted) == 1u) {
+                const uint64_t drain_target = load_u64(&host_state_->stop_barrier_target);
+                drained = workers->wait_gpu_drain_signal(gpu_drain_sig, drain_target, 5000u);
+                gpu_drain_sig = 0u;
+            } else {
+                if (gpu_drain_sig != 0u) {
+                    workers->destroy_drain_signal(gpu_drain_sig);
+                    gpu_drain_sig = 0u;
+                }
+                drained = workers->drain_after_producer_stop(5000u);
+            }
+            std::atomic_ref<uint64_t>(host_state_->stop_barrier_signal_handle)
+                .store(0u, std::memory_order_relaxed);
+            std::atomic_ref<uint32_t>(host_state_->stop_barrier_submitted)
+                .store(0u, std::memory_order_relaxed);
             if (!drained.ok()) {
                 poisoned_ = true;
                 stop_failed_ = true;

@@ -164,6 +164,11 @@ struct alignas(64) GpuMcuFsmState {
     uint32_t log_enabled = 0;
 
     GpuMcuFsmRunContext run_ctx{};
+
+    uint64_t stop_barrier_signal_handle = 0;
+    uint64_t stop_barrier_target = 0;
+    uint32_t stop_barrier_submitted = 0;
+    uint32_t stop_barrier_reserved = 0;
 };
 
 static_assert(offsetof(GpuMcuFsmState, reserved_ctrl) == 12u);

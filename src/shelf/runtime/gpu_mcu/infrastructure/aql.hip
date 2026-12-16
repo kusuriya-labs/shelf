@@ -303,14 +303,13 @@ Status GpuMcuStreamWait::wait(hipStream_t stream, uint32_t timeout_ms) noexcept 
         return Status::hip_error("hipEventRecord(mcu stream wait)",
                                  hipGetErrorString(rc), __FILE__, __LINE__);
     }
-    const auto spin_end = Clock::now() + std::chrono::microseconds(32);
+    const auto spin_end = Clock::now() + std::chrono::microseconds(400);
     auto delay = std::chrono::microseconds(2);
     for (;;) {
         const auto qe = ops_.query_event(ops_.user_data, event_);
         if (qe == hipSuccess) return Status::make_ok();
         const auto now = Clock::now();
         if (qe != hipErrorNotReady || now >= deadline) {
-            // 完了不明のイベントは破棄も再記録もしない。異常時の HIP 呼び出しで停止し得る。
             event_ = nullptr;
             poisoned_ = true;
             if (qe != hipErrorNotReady) {
@@ -754,6 +753,65 @@ Status GpuMcuAqlQueue::drain_after_producer_stop(uint32_t timeout_ms) noexcept {
     const auto destroyed = hsa_signal_destroy(signal);
     if (destroyed == HSA_STATUS_SUCCESS) signal = {};
     return hsa_status_error(destroyed, "hsa_signal_destroy(drain)");
+}
+
+Result<uint64_t> GpuMcuAqlQueue::create_drain_signal() noexcept {
+    if (!valid()) return uint64_t{0u};
+    hsa_signal_t signal{};
+    const auto created = hsa_signal_create(1, 0, nullptr, &signal);
+    if (created != HSA_STATUS_SUCCESS) {
+        return hsa_status_error(created, "hsa_signal_create(gpu_drain)");
+    }
+    return signal.handle;
+}
+
+Status GpuMcuAqlQueue::wait_gpu_drain_signal(
+    uint64_t signal_handle,
+    uint64_t drain_target,
+    uint32_t timeout_ms) noexcept {
+    if (!valid() || signal_handle == 0u) return Status::make_ok();
+    hsa_signal_t signal{};
+    signal.handle = signal_handle;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (hsa_signal_load_scacquire(signal) != 0) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            if (impl_->pending_drain.handle == 0u) {
+                impl_->pending_drain = signal;
+            }
+            return Status::invalid_state("AQL GPU worker completion unconfirmed", __FILE__, __LINE__);
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(20));
+    }
+    while (!aql_index_reached(host_consumed_index(), drain_target)) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            if (impl_->pending_drain.handle == 0u) {
+                impl_->pending_drain = signal;
+            }
+            return Status::invalid_state("AQL GPU ring slot retirement unconfirmed", __FILE__, __LINE__);
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(20));
+    }
+    const auto destroyed = hsa_signal_destroy(signal);
+    return hsa_status_error(destroyed, "hsa_signal_destroy(gpu_drain)");
+}
+
+void GpuMcuAqlQueue::destroy_drain_signal(uint64_t signal_handle) noexcept {
+    if (signal_handle == 0u) return;
+    hsa_signal_t signal{};
+    signal.handle = signal_handle;
+    (void)hsa_signal_destroy(signal);
+}
+
+bool GpuMcuAqlQueue::ring_host_doorbell_if_pending() noexcept {
+    if (!valid()) return false;
+    const uint64_t read = host_consumed_index();
+    const uint64_t write = host_queued_index();
+    uint64_t doorbell = 0u;
+    if (!aql_pending_doorbell_value(read, write, &doorbell)) {
+        return false;
+    }
+    hsa_signal_store_screlease(impl_->queue->doorbell_signal, static_cast<hsa_signal_value_t>(doorbell));
+    return true;
 }
 
 uint64_t GpuMcuAqlQueue::host_queued_index() const noexcept {

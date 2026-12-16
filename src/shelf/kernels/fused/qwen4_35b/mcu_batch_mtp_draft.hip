@@ -4007,7 +4007,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                     lin_nblocks = lin_n >> 7u;
                     lin_kchunks = lin_k >> 7u;
                     if (lin_nblocks >= 8u && lin_nblocks <= 16u && lin_kchunks >= 8u) {
-                        lin_ksplits = active_grid() / lin_nblocks;
+                        lin_ksplits = kQwen4_35bGrid / lin_nblocks;
                         if (lin_ksplits > (lin_kchunks >> 1u)) lin_ksplits = (lin_kchunks >> 1u);
                         const uint32_t max_yprime_splits = 16384u / lin_n;
                         if (lin_ksplits > max_yprime_splits) lin_ksplits = max_yprime_splits;
@@ -4026,32 +4026,16 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                 } else if (is_moe_p1) {
                     const uint32_t routed_tasks = args.verify_ctrl->unique_count * 8u;
                     const uint32_t shared_tasks = (ld.w_shared_down_proj != runtime::kNoWeight) ? 16u : 0u;
-                    const bool p1_tail_ok =
-                        (args.weights[ld.w_gate_experts].format != kEncBf16) &&
-                        (args.weights[ld.w_up_experts].format != kEncBf16);
-                    moe_full = routed_tasks & ~127u;
-                    const uint32_t rem = routed_tasks & 127u;
-                    if (p1_tail_ok && rem > 0u && rem <= 64u) {
-                        moe_rem = rem;
-                        moe_routed_split = (rem <= 32u) ? 4u : 2u;
-                        total_tasks = moe_full + moe_rem * moe_routed_split + shared_tasks;
-                    } else {
-                        total_tasks = routed_tasks + shared_tasks;
-                    }
+                    moe_full = routed_tasks;
+                    moe_rem = 0u;
+                    moe_routed_split = 1u;
+                    total_tasks = routed_tasks + shared_tasks;
                 } else if (is_moe_p2) {
                     const uint32_t p2_total = args.verify_ctrl->unique_count * 16u;
-                    const uint32_t p2_kchunks = args.weights[ld.w_down_experts].cols >> 7u;
-                    const bool p2_tail_ok =
-                        (args.weights[ld.w_down_experts].format != kEncBf16) && (p2_kchunks >= 2u);
-                    moe_full = p2_total & ~127u;
-                    const uint32_t rem = p2_total & 127u;
-                    if (p2_tail_ok && rem > 0u && rem <= 64u) {
-                        moe_rem = rem;
-                        moe_routed_split = (rem <= 32u && p2_kchunks >= 4u) ? 4u : 2u;
-                        total_tasks = moe_full + moe_rem * moe_routed_split;
-                    } else {
-                        total_tasks = p2_total;
-                    }
+                    moe_full = p2_total;
+                    moe_rem = 0u;
+                    moe_routed_split = 1u;
+                    total_tasks = p2_total;
                 }
 
                 if (p_tid == 0u) {

@@ -2355,13 +2355,10 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     sig[6] = 0u;
     std::atomic_ref<uint32_t>(sig[0]).store(epoch, std::memory_order_release);
 
-    const auto t_wait = std::chrono::steady_clock::now();
-    while (std::atomic_ref<uint32_t>(sig[1]).load(std::memory_order_acquire) != epoch) {
-        if (std::chrono::steady_clock::now() - t_wait > std::chrono::seconds(10)) {
-            rt->initialized = false;
-            if (const auto st = rt->release_fsm(); !st.ok()) return st;
-            return Status::invalid_state("mcu mtp host-direct timeout", __FILE__, __LINE__);
-        }
+    if (const Status wait_epoch_st = rt->session.wait_epoch_done(epoch, 10000u); !wait_epoch_st.ok()) {
+        rt->initialized = false;
+        if (const auto st = rt->release_fsm(); !st.ok()) return st;
+        return Status::invalid_state("mcu mtp host-direct timeout", __FILE__, __LINE__);
     }
     const uint32_t rc = std::atomic_ref<uint32_t>(sig[2]).load(std::memory_order_acquire);
     if (rc != 0u) {

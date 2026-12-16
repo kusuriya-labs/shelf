@@ -687,12 +687,43 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
     const uint32_t head_groups = uniform_u32(batch_n * 2u);
     constexpr bool scalar_single = kSingleDecode && kKvDType == KVCacheDType::ROTG4;
     static_assert(2u * kQwen4_35bAttnSplits <= kQwen4_35bGrid);
-    const QsaPhysSplit ps = qsa_phys_split(head_groups, uniform_u32(cta), active_grid());
-    const uint32_t q_sp = uniform_u32(ps.group);
-    const uint32_t split = uniform_u32(ps.split);
-    const uint32_t my_splits = uniform_u32(ps.splits);
-    const float attn_scale = 1.0f / sqrtf(256.0f);
-    {
+    constexpr float attn_scale = 0.0625f;
+    if constexpr (scalar_single) {
+        const QsaPhysSplit ps = qsa_phys_split(head_groups, uniform_u32(cta), active_grid());
+        const uint32_t q_sp = uniform_u32(ps.group);
+        const uint32_t split = uniform_u32(ps.split);
+        const uint32_t my_splits = uniform_u32(ps.splits);
+        const uint32_t b = uniform_u32(q_sp >> 1u);
+        const uint32_t kv_head = uniform_u32(q_sp & 1u);
+        const uint32_t m = uniform_u32(unpack_qsa_active_m(active_lo, 0ull, b));
+        const uint32_t slot = uniform_u32(args.slots != nullptr ? args.slots[m] : 0u);
+        const uint32_t pos = uniform_u32(args.positions != nullptr ? args.positions[m] : m);
+        const bf16_t* const q_rot = shared_q_rot + m * 4096u;
+        const uint32_t complete = uniform_u32((pos + 1u) / args.qsa_compress_ratio);
+        const uint32_t visible_blocks = uniform_u32(complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks);
+        const bool all_vis = uniform_bool(visible_blocks <= args.qsa_top_k);
+        uint32_t sel_cnt = 0u;
+        if (all_vis) {
+            sel_cnt = visible_blocks + ((complete < args.qsa_max_blocks) ? 1u : 0u);
+        } else if (slot < args.qsa_state.max_sequences) {
+            sel_cnt = args.verify_ctrl->qsa_batch_sel_cnt[m];
+        }
+        if (sel_cnt > kQwen4_35bIdxTopK + 1u) sel_cnt = kQwen4_35bIdxTopK + 1u;
+        sel_cnt = uniform_u32(sel_cnt);
+        const uint32_t visible_tok = uniform_u32(pos + 1u);
+        const bool slot_valid = uniform_bool(slot < args.table.max_sequences);
+        for (uint32_t sp = split; sp < kQwen4_35bAttnSplits; sp += my_splits) {
+            rotg4_scalar_attn_cta<kTreeLeaf, true>(
+                args, ld, q_rot, attn_partials, kv_head * kQwen4_35bAttnSplits + sp, b, m, kv_head, slot,
+                visible_tok, complete, visible_blocks, all_vis,
+                sp * sel_cnt / kQwen4_35bAttnSplits, (sp + 1u) * sel_cnt / kQwen4_35bAttnSplits,
+                slot_valid, attn_scale, s, tid);
+        }
+    } else for (uint32_t vcta = uniform_u32(cta); vcta < kGrid; vcta += active_grid()) {
+        const QsaPhysSplit ps = qsa_phys_split(head_groups, vcta, kGrid);
+        const uint32_t q_sp = uniform_u32(ps.group);
+        const uint32_t split = uniform_u32(ps.split);
+        const uint32_t my_splits = uniform_u32(ps.splits);
         const uint32_t b = uniform_u32(q_sp >> 1u);
         const uint32_t kv_head = uniform_u32(q_sp & 1u);
         const uint32_t m = uniform_u32(unpack_qsa_active_m(active_lo, 0ull, b));
@@ -726,7 +757,7 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
             const uint32_t lane = tid & 31u;
             const uint32_t qh = kv_head * 8u + warp;
             float* dst = attn_partials +
-                (static_cast<size_t>(cta) * 8u + warp) * kRotG4PartialFloats;
+                (static_cast<size_t>(vcta) * 8u + warp) * kRotG4PartialFloats;
             if (!slot_valid || sb_begin >= sb_end) {
                 if (lane == 0u) { dst[0] = -1e30f; dst[1] = 0.0f; }
             } else {
@@ -798,7 +829,7 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
             const uint32_t lane = tid & 31u;
             const uint32_t qh = kv_head * 8u + warp;
             float* dst = attn_partials +
-                (static_cast<size_t>(cta) * 8u + warp) * kRotG4PartialFloats;
+                (static_cast<size_t>(vcta) * 8u + warp) * kRotG4PartialFloats;
             if (!slot_valid || sb_begin >= sb_end) {
                 if (lane == 0u) { dst[0] = -1e30f; dst[1] = 0.0f; }
             } else {
@@ -873,27 +904,20 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                     for (uint32_t d = 0u; d < 8u; ++d) dst[2u + lane * 8u + d] = o_reg[d];
                 }
             }
-        } else if constexpr (scalar_single) {
-            for (uint32_t sp = split; sp < kQwen4_35bAttnSplits; sp += my_splits) {
-                rotg4_scalar_attn_cta<kTreeLeaf, true>(
-                    args, ld, q_rot, attn_partials, kv_head * kQwen4_35bAttnSplits + sp, b, m, kv_head, slot,
-                    visible_tok, complete, visible_blocks, all_vis,
-                    sp * sel_cnt / kQwen4_35bAttnSplits, (sp + 1u) * sel_cnt / kQwen4_35bAttnSplits,
-                    slot_valid, attn_scale, s, tid);
-            }
         } else {
             rotg4_wmma_attn_cta<true, kTreeLeaf>(
-                args, ld, q_rot, attn_partials, cta, b, m, kv_head, slot,
+                args, ld, q_rot, attn_partials, vcta, b, m, kv_head, slot,
                 visible_tok, complete, visible_blocks, all_vis,
                 sb_begin, sb_end, slot_valid, attn_scale, s, tid);
         }
+        if (vcta + active_grid() < kGrid) lds_barrier();
     }
     grid_barrier(args.ctrl, next_epoch, tid);
 
     {
         constexpr uint32_t q_heads = 16u;
         constexpr uint32_t q_chunks = 32u;
-        const uint32_t partitions = scalar_single ? 2u * kQwen4_35bAttnSplits : active_grid();
+        const uint32_t partitions = scalar_single ? 2u * kQwen4_35bAttnSplits : kGrid;
         const uint32_t phys_splits = uniform_u32(partitions / head_groups);
         const uint32_t phys_rem = uniform_u32(partitions - head_groups * phys_splits);
         const uint32_t phys_big_ctas = uniform_u32(phys_rem * (phys_splits + 1u));

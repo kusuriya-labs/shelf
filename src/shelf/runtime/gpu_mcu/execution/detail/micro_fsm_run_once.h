@@ -256,6 +256,8 @@ __device__ __noinline__ uint32_t mcu_wait_chain_counter(
     const uint32_t fine_end = ema + (ema >> 1u) + 512u;
     uint64_t spins = 0u;
     mcu_set_wave_prio<0>();
+    uint64_t wait_last_read =
+        state->queue.read_index != nullptr ? mcu_read_index(state->queue) : 0ull;
     while (mcu_chain_pending(__hip_atomic_load(ctr, __ATOMIC_RELAXED,
                              __HIP_MEMORY_SCOPE_AGENT), target)) {
         ++spins;
@@ -268,6 +270,17 @@ __device__ __noinline__ uint32_t mcu_wait_chain_counter(
                                     __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
         }
         if (spins >= 1024u && (spins & 0xfffu) == 0u) {
+            if (spins >= 4096u && state->queue.read_index != nullptr &&
+                state->queue.write_index != nullptr) {
+                const uint64_t cur_read = mcu_read_index(state->queue);
+                const uint64_t cur_write = mcu_write_index(state->queue);
+                uint64_t doorbell = 0u;
+                if (cur_read != wait_last_read) {
+                    wait_last_read = cur_read;
+                } else if (aql_pending_doorbell_value(cur_read, cur_write, &doorbell)) {
+                    ring_aql_doorbell(state->queue, doorbell);
+                }
+            }
             if (__scoped_atomic_load_n(&host_state->stop_requested,
                                        __ATOMIC_ACQUIRE,
                                        __MEMORY_SCOPE_SYSTEM) != 0u) {

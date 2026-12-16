@@ -46,6 +46,7 @@ enum class AqlQueuePriority : uint8_t {
 };
 
 constexpr uint32_t kAqlPacketTypeKernelDispatch = 2;
+constexpr uint32_t kAqlPacketTypeBarrierAnd = 3;
 constexpr uint32_t kAqlDw0BarrierBit = 8;
 constexpr uint32_t kAqlDw0AcquireBit = 9;
 constexpr uint32_t kAqlDw0ReleaseBit = 11;
@@ -75,9 +76,20 @@ constexpr uint32_t aql_dispatch_dimensions(uint32_t grid_y, uint32_t grid_z) noe
     return grid_z > 1u ? 3u : (grid_y > 1u ? 2u : 1u);
 }
 
+constexpr uint32_t make_barrier_and_dw0(
+    AqlFenceScope acquire,
+    AqlFenceScope release,
+    bool barrier = true) noexcept {
+    return kAqlPacketTypeBarrierAnd |
+           (barrier ? (1u << kAqlDw0BarrierBit) : 0u) |
+           (static_cast<uint32_t>(acquire) << kAqlDw0AcquireBit) |
+           (static_cast<uint32_t>(release) << kAqlDw0ReleaseBit);
+}
+
 static_assert(make_kernel_dispatch_dw0(AqlFenceScope::None, AqlFenceScope::None) == 0x10102u);
 static_assert(make_kernel_dispatch_dw0(AqlFenceScope::Agent, AqlFenceScope::Agent) == 0x10b02u);
 static_assert(make_kernel_dispatch_dw0(AqlFenceScope::System, AqlFenceScope::System) == 0x11502u);
+static_assert(make_barrier_and_dw0(AqlFenceScope::System, AqlFenceScope::System) == 0x1503u);
 
 constexpr uint32_t kAqlPacketBytes = 64;
 constexpr uint32_t kAqlDw0Offset = 0;
@@ -107,6 +119,17 @@ __host__ __device__ constexpr bool aql_has_packet_space(
 
 __host__ __device__ constexpr bool aql_index_reached(uint64_t read, uint64_t target) noexcept {
     return read - target < (uint64_t{1} << 63u);
+}
+
+__host__ __device__ constexpr bool aql_pending_doorbell_value(
+    uint64_t read, uint64_t write, uint64_t* out_doorbell = nullptr) noexcept {
+    if (aql_index_reached(read, write)) {
+        return false;
+    }
+    if (out_doorbell != nullptr) {
+        *out_doorbell = write - 1u;
+    }
+    return true;
 }
 
 constexpr uint32_t aql_ring_slot_index(uint64_t slot, uint32_t ring_size) noexcept {
@@ -326,11 +349,30 @@ __device__ __forceinline__ void construct_aql_packet_nonvolatile(
 __device__ __forceinline__ void aql_publish_dw0(
     unsigned char* pkt,
     uint32_t dw0) {
+#if defined(__GFX12__)
+    auto* ptr = (uint32_t __attribute__((address_space(1)))*)(pkt + kAqlDw0Offset);
+    __scoped_atomic_store_n(ptr, dw0, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+#else
     __scoped_atomic_store_n(
         reinterpret_cast<uint32_t*>(pkt + kAqlDw0Offset),
         dw0,
         __ATOMIC_RELEASE,
         __MEMORY_SCOPE_SYSTEM);
+#endif
+}
+
+__device__ __forceinline__ void aql_store_write_index(
+    volatile uint64_t* write_index,
+    uint64_t new_write_index) {
+#if defined(__GFX12__)
+    asm volatile("s_wait_storecnt 0" ::: "memory");
+    auto* ptr = (uint64_t __attribute__((address_space(1)))*)(
+        const_cast<uint64_t*>(write_index));
+    __scoped_atomic_store_n(ptr, new_write_index, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+#else
+    __scoped_atomic_store_n(write_index, new_write_index,
+                            __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+#endif
 }
 
 struct AmdSignalDoorbell {
@@ -356,20 +398,42 @@ __device__ __forceinline__ void ring_aql_doorbell(
     uint64_t last_valid_packet) {
     static_assert(sizeof(unsigned long long) == kAqlHardwareDoorbellBytes);
     if (queue.hw_doorbell_addr != 0ull) {
+#if defined(__GFX12__)
+        asm volatile("s_wait_storecnt 0" ::: "memory");
+        auto* ptr = (unsigned long long __attribute__((address_space(1)))*)(
+            static_cast<uintptr_t>(queue.hw_doorbell_addr));
+        __scoped_atomic_store_n(
+            ptr,
+            static_cast<unsigned long long>(last_valid_packet),
+            __ATOMIC_RELAXED,
+            __MEMORY_SCOPE_SYSTEM);
+#else
         __scoped_atomic_store_n(
             reinterpret_cast<volatile unsigned long long*>(queue.hw_doorbell_addr),
             static_cast<unsigned long long>(last_valid_packet),
             __ATOMIC_RELEASE,
             __MEMORY_SCOPE_SYSTEM);
+#endif
         return;
     }
     auto* sig = reinterpret_cast<AmdSignalDoorbell*>(queue.doorbell_handle);
     if (sig->kind == -1) {
+#if defined(__GFX12__)
+        asm volatile("s_wait_storecnt 0" ::: "memory");
+        auto* ptr = (unsigned long long __attribute__((address_space(1)))*)(
+            const_cast<unsigned long long*>(sig->hardware_doorbell_ptr));
+        __scoped_atomic_store_n(
+            ptr,
+            static_cast<unsigned long long>(last_valid_packet),
+            __ATOMIC_RELAXED,
+            __MEMORY_SCOPE_SYSTEM);
+#else
         __scoped_atomic_store_n(
             sig->hardware_doorbell_ptr,
             static_cast<unsigned long long>(last_valid_packet),
             __ATOMIC_RELEASE,
             __MEMORY_SCOPE_SYSTEM);
+#endif
     } else {
         __scoped_atomic_store_n(
             &sig->value,
@@ -437,8 +501,7 @@ __device__ __forceinline__ GpuMcuAqlStatus gpu_mcu_aql_publish_streaming(
         }
         aql_publish_dw0(pkt, dw0);
     }
-    __scoped_atomic_store_n(queue.write_index, base_slot + packet_count,
-                            __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+    aql_store_write_index(queue.write_index, base_slot + packet_count);
     ring_aql_doorbell(queue, base_slot + packet_count - 1u);
     return GpuMcuAqlStatus::COMPLETE;
 }
@@ -518,8 +581,7 @@ __device__ __forceinline__ uint32_t gpu_mcu_aql_commit_packet(
     }
     aql_publish_dw0(staged.packet, dw0);
     if (publish_write_index) {
-        __scoped_atomic_store_n(queue.write_index, new_write_index,
-                                __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+        aql_store_write_index(queue.write_index, new_write_index);
     }
     if (signal_doorbell) {
         ring_aql_doorbell(queue, new_write_index - 1u);
@@ -675,6 +737,13 @@ public:
         AqlHiddenArgsPolicy hidden_policy = AqlHiddenArgsPolicy::IfFits,
         bool chained_kernel = false);
     Status drain_after_producer_stop(uint32_t timeout_ms) noexcept;
+    Result<uint64_t> create_drain_signal() noexcept;
+    Status wait_gpu_drain_signal(
+        uint64_t signal_handle,
+        uint64_t drain_target,
+        uint32_t timeout_ms) noexcept;
+    void destroy_drain_signal(uint64_t signal_handle) noexcept;
+    bool ring_host_doorbell_if_pending() noexcept;
     uint64_t host_queued_index() const noexcept;
     uint64_t host_consumed_index() const noexcept;
 

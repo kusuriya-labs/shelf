@@ -179,8 +179,7 @@ __device__ __forceinline__ void lds_barrier() {
 constexpr uint32_t kGrid = kQwen4_35bGrid;
 __device__ __forceinline__ uint32_t active_grid() {
 #if defined(SHELF_GPU_MCU_HSACO)
-    const uint32_t g = __builtin_amdgcn_readfirstlane(gridDim.x);
-    return g > 0u ? g : kGrid;
+    return __builtin_amdgcn_readfirstlane(gridDim.x);
 #else
     return kGrid;
 #endif
@@ -438,9 +437,12 @@ __device__ __forceinline__ void grid_barrier(Qwen4_35bCtrl* ctrl, uint64_t& base
     lds_barrier();
     if (tid == 0u) {
         const uint64_t target = ++base_epoch;
+        const uint64_t expected = (grid == kGrid)
+            ? (target << 7u)
+            : (target * static_cast<uint64_t>(grid));
         const uint64_t old = __scoped_atomic_fetch_add(
             &gctrl->arrival, 1ull, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
-        if (old == target * static_cast<uint64_t>(grid) - 1ull) {
+        if (old == expected - 1ull) {
             __scoped_atomic_store_n(&gctrl->flag, target, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         } else {
             while (__scoped_atomic_load_n(&gctrl->flag, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) <
@@ -460,9 +462,12 @@ __device__ __forceinline__ void grid_barrier_reset_queues(
     lds_barrier();
     if (tid == 0u) {
         const uint64_t target = ++base_epoch;
+        const uint64_t expected = (grid == kGrid)
+            ? (target << 7u)
+            : (target * static_cast<uint64_t>(grid));
         const uint64_t old = __scoped_atomic_fetch_add(
             &gctrl->arrival, 1ull, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
-        if (old == target * static_cast<uint64_t>(grid) - 1ull) {
+        if (old == expected - 1ull) {
             __scoped_atomic_store_n(&gctrl->plan_ready, 0u, __ATOMIC_RELAXED,
                                     __MEMORY_SCOPE_DEVICE);
             __scoped_atomic_store_n(&gctrl->queue_p1, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
@@ -6664,12 +6669,12 @@ __device__ __forceinline__ void run_qsa_core_batch(
                       kQwen4_35bVerifyAttnPartialSlots * 8u * kRotG4PartialFloats * sizeof(float) <=
                   kQwen4_35bVerifyTotalFixedScratchBytes);
     const uint32_t head_groups = batch_n * kv_heads_attn;
-    const QsaPhysSplit ps = qsa_phys_split(head_groups, cta, active_grid());
-    const uint32_t q_sp = ps.group;
-    const uint32_t split = ps.split;
-    const uint32_t my_splits = ps.splits;
     const float attn_scale = 1.0f / sqrtf(256.0f);
-    {
+    for (uint32_t vcta = cta; vcta < kGrid; vcta += active_grid()) {
+        const QsaPhysSplit ps = qsa_phys_split(head_groups, vcta, kGrid);
+        const uint32_t q_sp = ps.group;
+        const uint32_t split = ps.split;
+        const uint32_t my_splits = ps.splits;
         const uint32_t b = is_tp2_attn ? q_sp : (q_sp >> 1u);
         const uint32_t kv_head = is_tp2_attn ? 0u : (q_sp & 1u);
         const uint32_t m = unpack_qsa_active_m(active_lo, active_hi, b);
@@ -6696,7 +6701,7 @@ __device__ __forceinline__ void run_qsa_core_batch(
             const uint32_t lane = tid & 31u;
             const uint32_t qh = kv_head * 8u + warp;
             float* dst = attn_partials +
-                (static_cast<size_t>(cta) * 8u + warp) * kRotG4PartialFloats;
+                (static_cast<size_t>(vcta) * 8u + warp) * kRotG4PartialFloats;
             if (!slot_valid || sb_begin >= sb_end) {
                 if (lane == 0u) { dst[0] = -1e30f; dst[1] = 0.0f; }
             } else {
@@ -6761,7 +6766,7 @@ __device__ __forceinline__ void run_qsa_core_batch(
             }
         } else if constexpr (kQsaWmma) {
             rotg4_wmma_attn_cta<kMcuLocal>(
-                args, ld, q_rot, attn_partials, cta, b, m, kv_head, slot,
+                args, ld, q_rot, attn_partials, vcta, b, m, kv_head, slot,
                 visible_tok, complete, visible_blocks, all_vis,
                 sb_begin, sb_end, slot_valid, attn_scale, s, tid);
         } else {
@@ -6774,6 +6779,7 @@ __device__ __forceinline__ void run_qsa_core_batch(
                     slot_valid, attn_scale, s, tid);
             }
         }
+        if (vcta + active_grid() < kGrid) lds_barrier();
     }
     grid_barrier(args.ctrl, next_epoch, tid);
 
@@ -6781,8 +6787,8 @@ __device__ __forceinline__ void run_qsa_core_batch(
         constexpr bool is_tp2 = (kTpSize == 2u);
         constexpr uint32_t q_heads = is_tp2 ? 8u : 16u;
         constexpr uint32_t q_chunks = is_tp2 ? 16u : 32u;
-        const uint32_t phys_splits = kQsaWmma ? active_grid() / head_groups : kQwen4_35bAttnSplits;
-        const uint32_t phys_rem = kQsaWmma ? active_grid() - head_groups * phys_splits : 0u;
+        const uint32_t phys_splits = kQsaWmma ? kGrid / head_groups : kQwen4_35bAttnSplits;
+        const uint32_t phys_rem = kQsaWmma ? kGrid - head_groups * phys_splits : 0u;
         const uint32_t phys_big_ctas = phys_rem * (phys_splits + 1u);
         const auto& w_out = args.weights[ld.w_attn3];
         const uint32_t warp = tid >> 5u;

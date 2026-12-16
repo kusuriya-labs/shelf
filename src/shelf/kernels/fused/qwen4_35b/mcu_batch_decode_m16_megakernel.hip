@@ -2336,7 +2336,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
                     lin_nblocks = lin_n >> 7u;
                     lin_kchunks = lin_k >> 7u;
                     if (lin_nblocks >= 8u && lin_nblocks <= 16u && lin_kchunks >= 8u) {
-                        lin_ksplits = active_grid() / lin_nblocks;
+                        lin_ksplits = kQwen4_35bGrid / lin_nblocks;
                         if (lin_ksplits > (lin_kchunks >> 1u)) lin_ksplits = (lin_kchunks >> 1u);
                         const uint32_t max_yprime_splits = 16384u / lin_n;
                         if (lin_ksplits > max_yprime_splits) lin_ksplits = max_yprime_splits;
@@ -2630,7 +2630,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
                             task_out = sc_bf16(kQwen4_35bVerifyOffMoeSharedOut);
                             kc1 = args.weights[task_w].cols >> 7u;
                             if (p_tid < m_p) {
-                                s.u.exl3.q_base_lds[p_tid] = (m_p * kTopK * 2u * 16u) + p_tid * 4u;
+                                s.u.exl3.q_base_lds[p_tid] = (scalar_live_u32(m_p) * kTopK * 2u * 16u) + p_tid * 4u;
                                 s.u.exl3.in_off_lds[p_tid] = p_tid * kI;
                                 s.u.exl3.out_off_lds[p_tid] = p_tid * kH;
                             }

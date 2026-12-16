@@ -1160,15 +1160,12 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
     sig[6] = 0u;
     std::atomic_ref<uint32_t>(sig[0]).store(epoch, std::memory_order_release);
 
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-    while (std::atomic_ref<uint32_t>(sig[1]).load(std::memory_order_acquire) != epoch) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            rt->initialized = false;
-            if (const Status stop_st = rt->session.stop_resident(); !stop_st.ok()) {
-                return stop_st;
-            }
-            return Status::invalid_state("mcu batch decode timed out", __FILE__, __LINE__);
+    if (const Status wait_epoch_st = rt->session.wait_epoch_done(epoch, 15000u); !wait_epoch_st.ok()) {
+        rt->initialized = false;
+        if (const Status stop_st = rt->session.stop_resident(); !stop_st.ok()) {
+            return stop_st;
         }
+        return Status::invalid_state("mcu batch decode timed out", __FILE__, __LINE__);
     }
     auto sync_kv_freelist_back = [&]() {
         if (!use_autonomous_loop || burst == nullptr || !burst->use_kv_freelist ||

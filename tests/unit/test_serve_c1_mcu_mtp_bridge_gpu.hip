@@ -1429,6 +1429,16 @@ int main(int argc, char** argv) {
                     const auto c2_b8 = run_batch_ng(2u, 240, "1", "8", true, hits_c2_b8);
                     check(c2_b1 == c2_off && c2_b8 == c2_off,
                           "Scenario 10e: c=2 Batch MTP BURST=1/8 + Shadow N-gram exact parity with N-gram OFF");
+                    if (c2_b1 != c2_off || c2_b8 != c2_off) {
+                        for (size_t s = 0u; s < c2_off.size(); ++s) {
+                            auto d1 = std::mismatch(c2_off[s].begin(), c2_off[s].end(), c2_b1[s].begin());
+                            auto d8 = std::mismatch(c2_off[s].begin(), c2_off[s].end(), c2_b8[s].begin());
+                            std::printf("Scenario 10e diag slot=%zu b1==b8:%d off_vs_b1_diff=%zu off_vs_b8_diff=%zu\n",
+                                        s, int(c2_b1[s] == c2_b8[s]),
+                                        static_cast<size_t>(d1.first - c2_off[s].begin()),
+                                        static_cast<size_t>(d8.first - c2_off[s].begin()));
+                        }
+                    }
                     check(hits_c2_b8 > 0u,
                           "Scenario 10e: c=2 Batch MTP Shadow N-gram fired (hits > 0)");
                     check_zero_leaks(*session, "Scenario 10e: c=2 Batch MTP Shadow N-gram zero leaks (0,0,0)");
@@ -1490,6 +1500,110 @@ int main(int argc, char** argv) {
                 serve.reset();
             }
             check(session->shutdown().ok(), "Scenario 10: Shadow N-gram ComputeSession::shutdown");
+        }
+    }
+
+    {
+        const char* stress_env = std::getenv("SHELF_MCU_DRAIN_RESTART_STRESS_ITERS");
+        const uint32_t stress_iters =
+            (stress_env != nullptr && stress_env[0] != '\0')
+                ? static_cast<uint32_t>(std::strtoul(stress_env, nullptr, 10))
+                : 0u;
+        if (stress_iters > 0u) {
+            check(arena->rewind(weight_mark, stream).ok(),
+                  "Scenario 10g: arena rewind before drain+restart stress");
+            ComputeConfig st_cfg = make_qwen4_config(model_dir, true, 1024u, 16u);
+            st_cfg.max_num_batched_tokens = 2048u;
+            st_cfg.mtp_window = 512u;
+            st_cfg.ngram.enabled = true;
+            st_cfg.prefix_cache = false;
+            auto sess_res = ComputeSession::create_borrowed(st_cfg, *loaded_model, *arena, stream);
+            if (!sess_res.ok()) {
+                std::fprintf(stderr, "Scenario 10g create_borrowed error: %s\n",
+                             sess_res.status().message().c_str());
+            }
+            check(sess_res.ok(), "Scenario 10g: drain+restart stress ComputeSession::create_borrowed");
+            if (sess_res.ok()) {
+                auto session = sess_res.release();
+                ServeConfig scfg;
+                scfg.mtp_enabled = true;
+                scfg.mtp_drafts = 2u;
+                auto ctrl_res = ServeController::create(*session, scfg);
+                check(ctrl_res.ok(), "Scenario 10g: drain+restart stress ServeController::create");
+                if (ctrl_res.ok()) {
+                    auto serve = ctrl_res.release();
+                    ServePrefillHooks hooks{};
+                    std::vector<int32_t> prompt_repeat;
+                    const int32_t header[] = {
+                        248045, 846, 198, 22493, 279, 2701, 4195, 290, 4682, 279, 1008, 3774, 25, 198
+                    };
+                    const int32_t snippet[] = {
+                        2821, 220, 16, 25, 220, 755, 220, 4189, 220, 61, 220, 220, 16, 15, 26, 198,
+                        2821, 220, 17, 25, 220, 755, 220, 4189, 220, 61, 220, 220, 17, 15, 26, 198
+                    };
+                    prompt_repeat.insert(prompt_repeat.end(), std::begin(header), std::end(header));
+                    for (int rep = 0; rep < 3; ++rep) {
+                        prompt_repeat.insert(prompt_repeat.end(), std::begin(snippet), std::end(snippet));
+                    }
+                    prompt_repeat.push_back(248046);
+                    prompt_repeat.push_back(198);
+                    prompt_repeat.push_back(248045);
+                    prompt_repeat.push_back(74455);
+                    prompt_repeat.push_back(198);
+
+                    uint32_t total_transitions = 0u;
+                    bool stress_ok = true;
+                    int64_t next_stress_id = 10000;
+                    for (uint32_t iter = 0u; iter < stress_iters && stress_ok; ++iter) {
+                        const bool ngram_on = (iter & 1u) == 0u;
+                        setenv("SHELF_MCU_BATCH_MTP_NGRAM", ngram_on ? "1" : "0", 1);
+                        setenv("SHELF_MCU_BATCH_MTP_BURST", (iter % 3u == 0u) ? "8" : "4", 1);
+                        std::unordered_map<int64_t, RequestRun> sruns;
+                        std::vector<ServeEvent> events;
+                        for (uint32_t i = 0u; i < 16u; ++i) {
+                            ServeRequestSpec req;
+                            req.request_id = next_stress_id++;
+                            req.input_ids = ((i & 1u) == 0u)
+                                ? prompt_repeat
+                                : make_prompt(64u, static_cast<int32_t>(400 + iter * 17u + i));
+                            req.max_new_tokens = (i < 10u) ? 5u : ((i < 14u) ? 10u : 15u);
+                            req.sampling.temperature = 0.0f;
+                            req.ignore_eos = true;
+                            const auto adm = serve->admit(req, hooks, events);
+                            if (!adm.ok() || !adm.value().accepted) {
+                                stress_ok = false;
+                                break;
+                            }
+                        }
+                        collect_events(events, sruns);
+                        while (serve->busy()) {
+                            events.clear();
+                            serve->step(events);
+                            collect_events(events, sruns);
+                        }
+                        for (const auto& [rid, rr] : sruns) {
+                            if (rr.error || !rr.done || rr.streamed != rr.done_tokens) {
+                                std::fprintf(stderr,
+                                             "Scenario 10g stress fail iter=%u req=%lld err=%d done=%d\n",
+                                             iter, static_cast<long long>(rid),
+                                             int(rr.error), int(rr.done));
+                                stress_ok = false;
+                            }
+                        }
+                        total_transitions += 3u;
+                    }
+                    unsetenv("SHELF_MCU_BATCH_MTP_NGRAM");
+                    unsetenv("SHELF_MCU_BATCH_MTP_BURST");
+                    std::printf("Scenario 10g drain-restart stress: iters=%u transitions=%u ok=%d\n",
+                                stress_iters, total_transitions, int(stress_ok));
+                    check(stress_ok && total_transitions >= stress_iters * 3u,
+                          "Scenario 10g: c=16->c=6->c=2 drain+restart stress 0 timeouts");
+                    check_zero_leaks(*session, "Scenario 10g: drain+restart stress zero leaks (0,0,0)");
+                    serve->write_final_stats();
+                    serve.reset();
+                }
+                check(session->shutdown().ok(), "Scenario 10g: drain+restart stress ComputeSession::shutdown");
+            }
         }
     }
 

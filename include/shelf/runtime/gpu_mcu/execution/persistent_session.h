@@ -34,6 +34,23 @@ struct GpuMcuSessionFsmSpec {
     uint32_t max_resident_fsms = 1u;
 };
 
+struct GpuMcuEpochWaitOps {
+    uint32_t (*load_done)(void* user_data) noexcept = nullptr;
+    uint64_t (*load_read_index)(void* user_data) noexcept = nullptr;
+    uint64_t (*load_write_index)(void* user_data) noexcept = nullptr;
+    void (*ring_doorbell)(void* user_data, uint64_t doorbell_value) noexcept = nullptr;
+    void* user_data = nullptr;
+    uint32_t initial_kick_delay_us = 500u;
+    uint32_t retry_kick_interval_us = 5000u;
+    uint32_t mid_epoch_kick_delay_us = 100000u;
+};
+
+Status gpu_mcu_wait_epoch_done_with_ops(
+    uint32_t epoch,
+    uint32_t timeout_ms,
+    const GpuMcuEpochWaitOps& ops,
+    uint32_t* out_kicks = nullptr) noexcept;
+
 class GpuMcuPersistentSession {
 public:
     GpuMcuPersistentSession() = default;
@@ -70,6 +87,11 @@ public:
 
     uint32_t next_epoch() noexcept;
     uint32_t current_epoch() const noexcept { return host_epoch_; }
+    Status wait_epoch_done(
+        uint32_t epoch,
+        uint32_t timeout_ms,
+        uint32_t* out_kicks = nullptr) noexcept;
+    uint64_t host_doorbell_kicks() const noexcept { return host_doorbell_kicks_; }
 
     Status stop_and_drain_for_shutdown() noexcept;
     bool safe_to_free() const noexcept {
@@ -101,6 +123,8 @@ public:
 private:
     int device_ = -1;
     uint32_t host_epoch_ = 0u;
+    bool needs_post_start_kick_ = false;
+    uint64_t host_doorbell_kicks_ = 0u;
     hipStream_t copy_stream_ = nullptr;
     GpuMcuStreamWait stream_wait_{};
     bool stream_failed_ = false;

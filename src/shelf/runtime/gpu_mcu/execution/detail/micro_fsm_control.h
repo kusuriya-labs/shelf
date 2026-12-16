@@ -152,6 +152,39 @@ __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
     }
 
     if (threadIdx.x == 0u) {
+        const uint64_t stop_sig = __scoped_atomic_load_n(
+            &host_state->stop_barrier_signal_handle, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+        if (stop_sig != 0ull && cfg->queue.ring_base != nullptr &&
+            cfg->queue.write_index != nullptr && cfg->queue.read_index != nullptr &&
+            cfg->queue.size != 0u && (cfg->queue.size & (cfg->queue.size - 1u)) == 0u) {
+            const uint64_t slot = lds_ctx->write_base_valid
+                ? (lds_ctx->write_base + lds_ctx->dispatch_seq)
+                : mcu_write_index(cfg->queue);
+            bool has_space = false;
+            for (uint32_t spins = 0u; spins < 100000u; ++spins) {
+                if (aql_has_packet_space(slot, mcu_read_index(cfg->queue), 1u, cfg->queue.size)) {
+                    has_space = true;
+                    break;
+                }
+                __builtin_amdgcn_s_sleep(8);
+            }
+            if (has_space) {
+                unsigned char* pkt = aql_packet_at(cfg->queue, slot);
+                aql_set_packet_invalid(pkt);
+                auto* w32 = reinterpret_cast<uint32_t*>(pkt);
+                for (uint32_t i = 1u; i < 14u; ++i) {
+                    w32[i] = 0u;
+                }
+                *reinterpret_cast<uint64_t*>(pkt + kAqlOffCompletionSignal) = stop_sig;
+                aql_publish_dw0(
+                    pkt, make_barrier_and_dw0(AqlFenceScope::System, AqlFenceScope::System));
+                aql_store_write_index(cfg->queue.write_index, slot + 1u);
+                ring_aql_doorbell(cfg->queue, slot);
+                mcu_publish_counter(&host_state->stop_barrier_target, slot + 1u);
+                __scoped_atomic_store_n(&host_state->stop_barrier_submitted, 1u,
+                                        __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+            }
+        }
         if (cfg->external_start_signal != nullptr) {
             __scoped_atomic_store_n(&host_state->external_epoch_seen,
                                     static_cast<uint32_t>(lds_ctx->run_consumed),

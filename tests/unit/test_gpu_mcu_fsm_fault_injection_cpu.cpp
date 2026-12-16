@@ -1,6 +1,7 @@
 #include "support/test_harness.h"
 
 #include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
+#include <shelf/runtime/gpu_mcu/execution/persistent_session.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/device_completion.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/retained_packet.h>
 
@@ -946,6 +947,162 @@ void test_pause_restart_ring_wrap_and_wait_pc_telemetry(shelf_test::TestContext&
               "wrap_restart: zero premature free");
 }
 
+void test_pending_doorbell_and_epoch_wait_rescue(shelf_test::TestContext& ctx) {
+    uint64_t db = 0u;
+    ctx.check(!mcu::aql_pending_doorbell_value(0u, 0u, &db), "pending_db: empty 0==0");
+    ctx.check(!mcu::aql_pending_doorbell_value(5230u, 5230u, &db), "pending_db: empty post-drain");
+    ctx.check(!mcu::aql_pending_doorbell_value(5231u, 5230u, &db), "pending_db: read ahead of write");
+    ctx.check(mcu::aql_pending_doorbell_value(5230u, 5253u, &db) && db == 5252u,
+              "pending_db: post-drain 23 pending packets");
+    ctx.check(mcu::aql_pending_doorbell_value(2711u, 2713u, &db) && db == 2712u,
+              "pending_db: post-drain 2 pending packets");
+    ctx.check(mcu::aql_pending_doorbell_value(UINT64_MAX, 0u, &db) && db == UINT64_MAX,
+              "pending_db: 64-bit wrap write==0");
+    ctx.check(mcu::aql_pending_doorbell_value(UINT64_MAX - 2u, 3u, &db) && db == 2u,
+              "pending_db: 64-bit wrap multi-packet");
+    ctx.check(!mcu::aql_pending_doorbell_value(0u, UINT64_MAX, &db),
+              "pending_db: 64-bit wrap read past write");
+
+    {
+        struct FastState {
+            uint32_t done = 7u;
+            uint32_t ring_calls = 0u;
+        } st;
+        mcu::GpuMcuEpochWaitOps ops{};
+        ops.load_done = [](void* p) noexcept { return static_cast<FastState*>(p)->done; };
+        ops.load_read_index = [](void*) noexcept { return uint64_t{5230u}; };
+        ops.load_write_index = [](void*) noexcept { return uint64_t{5253u}; };
+        ops.ring_doorbell = [](void* p, uint64_t) noexcept {
+            ++static_cast<FastState*>(p)->ring_calls;
+        };
+        ops.user_data = &st;
+        ops.initial_kick_delay_us = 100u;
+        ops.retry_kick_interval_us = 100u;
+        uint32_t kicks = 99u;
+        ctx.check(mcu::gpu_mcu_wait_epoch_done_with_ops(7u, 50u, ops, &kicks).ok(),
+                  "epoch_wait: fast path ok");
+        ctx.check(kicks == 0u && st.ring_calls == 0u, "epoch_wait: fast path zero kicks");
+    }
+
+    {
+        struct RescueState {
+            uint32_t done = 36u;
+            uint64_t read = 5230u;
+            uint64_t write = 5253u;
+            uint64_t last_db = 0u;
+            uint32_t kicks = 0u;
+        } st;
+        mcu::GpuMcuEpochWaitOps ops{};
+        ops.load_done = [](void* p) noexcept { return static_cast<RescueState*>(p)->done; };
+        ops.load_read_index = [](void* p) noexcept { return static_cast<RescueState*>(p)->read; };
+        ops.load_write_index = [](void* p) noexcept { return static_cast<RescueState*>(p)->write; };
+        ops.ring_doorbell = [](void* p, uint64_t val) noexcept {
+            auto* s = static_cast<RescueState*>(p);
+            s->last_db = val;
+            ++s->kicks;
+            s->read = s->write;
+            s->done = 37u;
+        };
+        ops.user_data = &st;
+        ops.initial_kick_delay_us = 100u;
+        ops.retry_kick_interval_us = 100u;
+        uint32_t kicks = 0u;
+        ctx.check(mcu::gpu_mcu_wait_epoch_done_with_ops(37u, 200u, ops, &kicks).ok(),
+                  "epoch_wait: post-drain stall rescued");
+        ctx.check(kicks == 1u && st.kicks == 1u && st.last_db == 5252u,
+                  "epoch_wait: rescued with exact doorbell write-1");
+    }
+
+    {
+        struct AdvancingState {
+            uint32_t done = 19u;
+            uint64_t read = 2711u;
+            uint64_t write = 2734u;
+            uint32_t kicks = 0u;
+        } st;
+        mcu::GpuMcuEpochWaitOps ops{};
+        ops.load_done = [](void* p) noexcept { return static_cast<AdvancingState*>(p)->done; };
+        ops.load_read_index = [](void* p) noexcept {
+            auto* s = static_cast<AdvancingState*>(p);
+            if (s->read < s->write) {
+                ++s->read;
+                if (s->read == s->write) s->done = 20u;
+            }
+            return s->read;
+        };
+        ops.load_write_index = [](void* p) noexcept { return static_cast<AdvancingState*>(p)->write; };
+        ops.ring_doorbell = [](void* p, uint64_t) noexcept {
+            ++static_cast<AdvancingState*>(p)->kicks;
+        };
+        ops.user_data = &st;
+        ops.initial_kick_delay_us = 50u;
+        ops.retry_kick_interval_us = 50u;
+        ops.mid_epoch_kick_delay_us = 100u;
+        uint32_t kicks = 0u;
+        ctx.check(mcu::gpu_mcu_wait_epoch_done_with_ops(20u, 200u, ops, &kicks).ok(),
+                  "epoch_wait: healthy advancing queue completes");
+        ctx.check(kicks == 0u && st.kicks == 0u,
+                  "epoch_wait: healthy advancing queue incurs zero kicks");
+    }
+
+    {
+        struct StuckState {
+            uint32_t kicks = 0u;
+        } st;
+        mcu::GpuMcuEpochWaitOps ops{};
+        ops.load_done = [](void*) noexcept { return uint32_t{0u}; };
+        ops.load_read_index = [](void*) noexcept { return uint64_t{2711u}; };
+        ops.load_write_index = [](void*) noexcept { return uint64_t{2713u}; };
+        ops.ring_doorbell = [](void* p, uint64_t) noexcept {
+            ++static_cast<StuckState*>(p)->kicks;
+        };
+        ops.user_data = &st;
+        ops.initial_kick_delay_us = 200u;
+        ops.retry_kick_interval_us = 1000u;
+        uint32_t kicks = 0u;
+        ctx.check(!mcu::gpu_mcu_wait_epoch_done_with_ops(1u, 15u, ops, &kicks).ok(),
+                  "epoch_wait: permanently stuck queue times out boundedly");
+        ctx.check(kicks >= 2u && kicks == st.kicks,
+                  "epoch_wait: permanently stuck queue retried host doorbell");
+    }
+
+    {
+        struct SlowKernelState {
+            uint32_t done = 40u;
+            uint64_t read = 100u;
+            uint64_t write = 120u;
+            uint32_t kicks = 0u;
+            std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        } st;
+        mcu::GpuMcuEpochWaitOps ops{};
+        ops.load_done = [](void* p) noexcept {
+            auto* s = static_cast<SlowKernelState*>(p);
+            const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - s->t0).count();
+            if (elapsed_us >= 50u && s->read == 100u) s->read = 101u;
+            if (elapsed_us >= 4000u) {
+                s->read = s->write;
+                s->done = 41u;
+            }
+            return s->done;
+        };
+        ops.load_read_index = [](void* p) noexcept { return static_cast<SlowKernelState*>(p)->read; };
+        ops.load_write_index = [](void* p) noexcept { return static_cast<SlowKernelState*>(p)->write; };
+        ops.ring_doorbell = [](void* p, uint64_t) noexcept {
+            ++static_cast<SlowKernelState*>(p)->kicks;
+        };
+        ops.user_data = &st;
+        ops.initial_kick_delay_us = 200u;
+        ops.retry_kick_interval_us = 500u;
+        ops.mid_epoch_kick_delay_us = 50000u;
+        uint32_t kicks = 0u;
+        ctx.check(mcu::gpu_mcu_wait_epoch_done_with_ops(41u, 200u, ops, &kicks).ok(),
+                  "epoch_wait: slow healthy kernel completes");
+        ctx.check(kicks == 0u && st.kicks == 0u,
+                  "epoch_wait: slow healthy kernel incurs zero false-positive kicks");
+    }
+}
+
 }
 
 int main() {
@@ -958,5 +1115,6 @@ int main() {
     test_historical_7349bbb3_missing_worker_barrier_and_56a1e9d4_epoch_reset(ctx);
     test_bounded_stream_wait_fault_injection(ctx);
     test_pause_restart_ring_wrap_and_wait_pc_telemetry(ctx);
+    test_pending_doorbell_and_epoch_wait_rescue(ctx);
     return ctx.finish("test_gpu_mcu_fsm_fault_injection_cpu");
 }
