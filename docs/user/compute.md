@@ -372,6 +372,7 @@ JSON では生成上限内に閉じられる候補だけを許す。
 [../developer/dflash2.md](../developer/dflash2.md) を参照。
 
 DFlash2 のニューラル提案数は block size 8 で最大 7 個、block size 16 で最大 15 個。ターゲット側にも上限があり、`qwen4_exp` の実行経路を使うチェックポイント（Qwen4-35B-A3B の EXL3-INT8 形式を含む）では 6 個となる。起動時の `drafts capped` と `DFLASH2_DRAFTS` で実効値を確認できる。単一 GPU の線形検証ではコピーで補った候補を含めて最大 16 行を使える。
+単発 CLI のチェーン検証では、`--dflash2-stats 1` で実際の提案総数を `DFLASH2_PROPOSED_DRAFTS`、受理率を `DFLASH2_ACCEPTANCE_RATE` で確認できる。提案総数にはコピーで補った候補も含み、生成末尾で候補数が減った分も反映する。
 PLE 状態を持つ Qwen4-35B-A3B のターゲットではチェーン検証を使用する。DFlash2 の木検証を指定すると起動時にエラーになる。
 block size が 16 のモデルでは、単発 CLI と 1 セッションの stdio で `--dflash2-prefill-rows 16` を指定すると、事前充填用に追加の 256 行枠を確保せずに済む。
 

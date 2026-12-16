@@ -42,6 +42,14 @@ def run(ids, mode, logits_path=None):
         raise RuntimeError(f"{mode} failed: {proc.stderr[-4000:]}")
     metrics = dict(line.split("=", 1) for line in proc.stdout.splitlines()
                    if line.startswith("DFLASH2_") and "=" in line)
+    if mode == "chain":
+        proposed = int(metrics["DFLASH2_PROPOSED_DRAFTS"])
+        accepted = int(metrics["DFLASH2_ACCEPTED_DRAFTS"])
+        rounds = int(metrics["DFLASH2_ROUNDS"])
+        limit = int(metrics["DFLASH2_DRAFTS"])
+        assert 0 <= accepted <= proposed <= rounds * limit
+        expected = accepted / proposed if proposed else 0.0
+        assert abs(float(metrics["DFLASH2_ACCEPTANCE_RATE"]) - expected) <= 0.00000051
     if mode.startswith(("tree", "budget")):
         rounds = int(metrics["DFLASH2_ROUNDS"])
         elapsed = float(metrics["DFLASH2_ROUND_MS"])

@@ -1163,7 +1163,9 @@ DFLASH2_RERUN_MS, DFLASH2_GDN_SNAPSHOT_MS, DFLASH2_GDN_RESTORE_MS, DFLASH2_COMMI
 DFLASH2_ROUND_MS
 ```
 
-`DFLASH2_GDN_MODE` は常に `compact` である。
+単発の線形検証では、各ステップの `num_drafts` の合計を `DFLASH2_PROPOSED_DRAFTS`、
+受理数をその合計で割った値を `DFLASH2_ACCEPTANCE_RATE` として出力する。提案がない場合の受理率は 0 とする。
+`DFLASH2_GDN_MODE` は線形検証で `compact`、木検証で `tree-history` となる。
 
 `GENERATED_IDS=` 形式は target-only と完全に同一である。
 

@@ -690,6 +690,7 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     runtime::DFlash2AdaptiveController controller(decoder_config.num_drafts);
     std::vector<uint64_t> adaptive_counts(decoder_config.verify_drafts() + 1u);
     uint64_t adaptive_rounds = 0;
+    uint64_t proposed_drafts = 0;
     bool finished = shelf::scheduling::is_stop_token(decoder_config.eos_tokens, pending);
     while (!finished && result.generated_ids.size() < max_new_tokens) {
         const uint32_t remaining =
@@ -712,6 +713,7 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
             return step_result.status();
         }
         auto step = step_result.release();
+        proposed_drafts += step.num_drafts;
         const bool used_copy = ngram.stats().hits != hits_before;
         if (used_copy) {
             ngram.record_outcome(step.num_accepted);
@@ -792,6 +794,11 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     result.stats.push_back(SpeculationMetric{
         "DFLASH2_GDN_MODE", dflash2_tree ? "tree-history" : "compact"});
     add_u(result, "DFLASH2_ACCEPTED_DRAFTS", timing.accepted_drafts);
+    if (!dflash2_tree) {
+        add_u(result, "DFLASH2_PROPOSED_DRAFTS", proposed_drafts);
+        add_d(result, "DFLASH2_ACCEPTANCE_RATE", proposed_drafts == 0u
+            ? 0.0 : static_cast<double>(timing.accepted_drafts) / proposed_drafts, 6);
+    }
     add_d(result, "DFLASH2_MEAN_ACCEPTED", mean_accepted, 3);
     add_d(result, "DFLASH2_FULL_ACCEPT_RATE", full_rate, 3);
     add_d(result, "DFLASH2_EMITTED_PER_ROUND", emitted_per_round, 3);
