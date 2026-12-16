@@ -20,8 +20,8 @@
 | カテゴリ | 主に効く領域 | 未着手・進行中 | P0 / P1 件数 |
 | :--- | :--- | :---: | :---: |
 | **A. 推論速度（単体 `tok/s`・制御遅延・帯域削減）** | 単一要求のスループット上限・AQL バリア／バブル削減・HeadScreen / MALL 帯域圧縮 | 10 件 | P0: 4 / P1: 3 |
-| **B. 投機的デコードの高度化** | 1 ラウンド受理長の拡大・結合分布/OT 検証・動的ツリー・マルチドラフター・非 MTP / バッチ拡散 | 12 件 | P1: 1 |
-| **C. 長文コンテキスト（長文速度・長文精度・KV 効率）** | 16K〜128K+ での QSA / LSH 帯域圧縮・2bit/4bit 混合量子化・自律 KV 回収・動的トークンマージング | 9 件 | — |
+| **B. 投機的デコードの高度化** | 1 ラウンド受理長の拡大・結合分布/OT 検証・動的ツリー・マルチドラフター・非 MTP / バッチ拡散 | 13 件 | P1: 1 |
+| **C. 長文コンテキスト（長文速度・長文精度・KV 効率）** | 16K〜128K+ での QSA / LSH 帯域圧縮・2bit/4bit 混合量子化・自律 KV 回収・動的トークンマージング | 10 件 | — |
 | **D. 生成品質・推論精度・探索アルゴリズム** | 確率サンプリング解放・Thinking 制御・ハルシネーション抑止・高精度ルーティング・自律巻き戻し | 8 件 | P1: 2 |
 | **E. 構造化出力・Tool Calling・制約生成** | JSON Schema / Regex 一般化・強制注入・ノー・ドラフト多択投機 | 3 件 | — |
 | **F. サービング・マルチリクエスト・バッチ制御** | `shelf-server` の SSE 低遅延・無停止バッチ・KV オンデマンド確保・小バッチ投機・MLFQ 優先制御 | 9 件 | P1: 3 |
@@ -150,6 +150,7 @@
 | **B-10** | **P3** | 未着手 | Lookahead Decoding（Jacobi 反復並列デコード）の 0-Host 完結 | `micro_fsm_run_once.h`, `micro_fsm_in_wgp_router.h` | 高 | 収束判定・N-gram プール・2D マスク書換えを MCU 完結させ、ドラフター非搭載モデルでも並列デコードを実現 |
 | **B-11** | **P3** | 未着手 | ブロック拡散（`dflash2` 等）の「信頼度閾値ベース動的アンマスク＆再マスク」 | `dflash2_spec_decoder.cpp`, `micro_fsm_run_once.h`, `micro_fsm_in_wgp_router.h` | 中〜高 | 確信度閾値超え位置の一括アンマスク・残存圧縮・ゼロ残数早期打ち切りを MCU 完結させ拡散ステップ数を大幅削減 |
 | **B-12** | **P3** | 未着手 | バッチ・ブロック拡散の「シーケンス別・動的トークン間引き」（2026） | `dflash2_spec_decoder.cpp`, `micro_fsm_in_wgp_router.h`, Ragged Attention | 高 | 各スロットの残存未確定トークン位置を LDS 圧縮し Ragged 記述子を直接書換え、可変長バッチ拡散を 0-Host 実行 |
+| **B-13** | **P2** | 未着手 | GPU 共有コーパス型 Suffix Decoding＋オンライン Adaptive Verification（vLLM MRV2, 2026-11 参考） | `micro_fsm_in_wgp_router.h`, `mcu_mtp_verify.hip`, `mcu_batch_decode.hip` | 中 | 完了リクエスト共有 GPU リングバッファ（2/4-gram ハッシュ＋頻度投票）と生存確率ベースの Verify 予算配分で 0-Host ノー・ドラフト投機を単体〜高並行まで拡張 |
 
 ### B-1. `[P1]` 弾性ドラフト深度（Elastic `K=1..5`）による EXL3 帯域余剰の使い切り
 
@@ -240,6 +241,16 @@
 - [ ] **LDS によるスロット別残存トークン位置圧縮と Ragged 記述子の直接書換え**
   - **B-11** の単一拡散動的アンマスクをマルチリクエストバッチへ拡張し、バッチ各スロットの残存未確定トークン位置を MCU が LDS で圧縮して Ragged 記述子と KV 索引を直接書き換え、ホスト同期ゼロで可変長バッチ拡散を実行する。
 
+### B-13. `[P2]` GPU 共有コーパス型 Suffix Decoding＋オンライン Adaptive Verification（vLLM MRV2, 2026-11 参考）
+
+- **背景**: CPU 上のサフィックスツリー（Arctic Inference 等）は毎ステップのトークン D2H 同期を要求し非同期スケジューリングを阻害するため、vLLM v0.34.0（MRV2）では完全 GPU 常駐の Suffix Decoding へ刷新された。現行 `shelf` の GPU-MCU Shadow N-gram はホスト同期ゼロだが参照範囲が「自リクエスト履歴のみ」に限られ、また高並行時の固定 `K` 検証による赤字を抑える予算配分機構を持たない。
+- [ ] **完了リクエスト共有 GPU リングバッファ＋2/4-gram ハッシュ表と後続頻度投票**
+  - 完了した他リクエストの応答（＋冒頭ブートストラップ用のプロンプト末尾数トークン）を GPU 上の FIFO リングバッファ（既定 1M トークン ≒ 4 MB）へ蓄積し、2-gram / 4-gram の 2 本の GPU ハッシュ表で索引化する。
+  - 自リクエスト履歴の最長一致走査とグローバル共有コーパスのハッシュ検索を Verify 裏（`bg0_step`）または軽量カーネルで統合し、複数ヒット時は後続トークンの頻度投票（Continuation Voting）で候補列を生成する。エージェントの連続ターン・反復コード編集・定型 JSON で新規リクエスト 1 トークン目からヒットすることを検証する。
+- [ ] **`(ソース × 一致長 × 位置)` オンライン生存確率による Adaptive Verification**
+  - `(一致ソース × 一致長 × スロット位置)` ごとの受理率（生存確率）を GPU 上の数 KB テーブルでオンライン更新し、バッチ全体の Verify 予算を高確信スロットへ優先配分する（低確信リクエストは自動で投機スロットを削減）。
+  - 単体〜高並行（**F-6** 連携）および MTP 非搭載モデルで、ドラフト重みゼロのまま高負荷時にも非投機を下回らないことを実機計測する。
+
 ---
 
 ## C. 長文コンテキスト（長文速度・長文精度・KV メモリ効率）
@@ -255,6 +266,7 @@
 | **C-7** | **P3** | 未着手 | MagicPIG（ICLR 2025）— LSH 重要度サンプリング Attention の GPU 完結回収 | `micro_fsm_in_wgp_router.h`, QSA Attention カーネル群 | 高 | Verify/GDN 裏で LSH バケット検索・重複排除・重要度重みを LDS 完結し、2〜5% 計算量でロングテール層精度を向上 |
 | **C-8** | **P3** | 未着手 | 層別・動的トークンマージング（Dynamic Token Merging）— 可変長パイプライン | `micro_fsm_run_once.h`, `micro_fsm_in_wgp_router.h` | 高 | 層ごとのマージ後残存トークン数 $N_\ell$ に応じて次層 `grid_override` を 0 µs 書換えし、後半層の Attention/FFN 計算量を削減 |
 | **C-9** | **P3** | 未着手 | Kitty（MLSys 2026 Oral）— 推論時「動的チャネル別 2bit/4bit 混合」KV 量子化 | `micro_fsm_in_wgp_router.h`, `mcu_mtp_verify.hip` | 高 | Verify 裏でチャネル感度評価＋Dense 2bit / Sparse 上位 2bit 分解パッキングを完結し、ほぼ無劣化で KV を約 8 倍圧縮 |
+| **C-10** | **P3** | 未着手 | Slow-Fast Inference（SFI, arXiv:2603.12038, 2026）— 文内サポート安定性による Fast/Slow 2 段階 Attention | `qsa_indexer_batch.h`, `micro_fsm_in_wgp_router.h`, `mcu_mtp_verify.hip` | 中 | 文中は直前の選択済みスパース KV 集合を再利用（`qsa_select` スキップ）し、句読点・改行・最大間隔でのみ Slow Step 再選別して超長文／Host L2 帯域を圧縮 |
 
 ### C-1. `[P2]` SparseSpec（MLSys 2026）— ドラフト重みゼロの「超スパース自己投機」
 
@@ -317,6 +329,13 @@
 - **背景**: 長文推論（MATH / GPQA 等）では一様な 2bit KV 量子化（KIVI 等）だと精度が崩壊するが、推論時にチャネルごとの量子化感度スコアを動的計算し、大半は 2bit・重要な少数チャネルだけ 4bit（Dense 2bit＋Sparse 上位 2bit＋`Boost_IDX_uint8` に分解）へ動的ブーストする Kitty は、ほぼ無劣化で KV メモリを約 8 倍削減・スループット 2.1〜4.1 倍を達成する。しかし推論中のチャネル別感度評価と満杯バッファの Dense-Sparse 2bit 分解パッキング・不均一ページ差替え制御が重い。
 - [ ] **Verify 裏無料枠でのチャネル感度評価＋2bit/4bit 分解パッキングとページ差替え**
   - **C-3**（Verify 裏ローリング KV 量子化 →RotG4）のさらに発展形として、Verify 裏の空き時間に MCU の 256 スレッド＋128 KB LDS でチャネル感度評価と Dense 2bit＋Sparse 上位 2bit＋`Boost_IDX_uint8` への分解パッキングを完結させ、ページ表を原子的に差し替えて 4bit KV の約半分まで帯域を圧縮する。
+
+### C-10. `[P3]` Slow-Fast Inference（SFI, arXiv:2603.12038, 2026）— 文内サポート安定性による Fast/Slow 2 段階 Attention
+
+- **背景**: 長文コンテキストや長い Thinking（CoT）デコードでは、1 つの文（意味的に一貫した短いスパン）の内部でモデルが参照する遠方の重要 KV トークン集合（Attention Support）がほぼ変化しない。Slow-Fast Inference（SFI）は学習不要で、大半のトークンを直前の選択済みスパース KV 集合のみ再利用する **Fast Step**（ページ選別スキップ・定数 KV 読込）で進め、意味境界（句読点・改行）または最大更新間隔到達時のみフル Attention で再選別する **Slow Step** を発火させることで長文スループットを $1.6\times \sim 14.4\times$ 引き上げる。通常エンジンでは生成トークンのデリミタ判定と Fast/Slow 経路切替で CPU 同期・グラフ分断が生じやすい。
+- [ ] **In-WGP 意味境界判定による QSA Fast/Slow 0 µs 切替と Host L2 遠方ページ固定**
+  - `InWgpMtpAccept` / `LoopStep` 内で生成トークンのデリミタ（句読点・改行）およびリフレッシュ間隔カウンタを 0 µs 判定し、Fast Step 中は `qsa_select` をスキップして直前 Slow Step の選択済みブロック集合＋直近ページを再利用、Slow Step 時のみフル Indexer を再実行する。
+  - 32K〜128K+ 超長文・長大 Thinking および RotG4 Host L2 オフロード（Far-LRU）併用時に、Slow Step で取得した遠方ページを文中で VRAM 保持し続けて PCIe 越境アクセスと QSA 帯域を削減できることを検証する（**C-1**・**C-2** と連携、非ロスレスのため Opt-In）。
 
 ---
 
@@ -495,8 +514,8 @@
 
 - **背景**: 現行の `shelf-server` では `c=1` のみ `SHELF_MCU_MTP` が動き、`c>=2` になると 1 トークン/歩の通常 `SHELF_MCU_BATCH_DECODE` へ落ちる。しかし `c=2..4` の小バッチ帯でも EXL3 は依然として重み帯域律速である。
 - [ ] **小バッチ各スロットへの軽量投機付与と 16 行 WMMA 一括 Verify**
-  - `c=2..4` の同時要求に対して、各スロットに `K=1..2` の軽量 MTP Draft（または Verify 裏 Shadow N-gram 候補）を付け、合計 `M=4..8` 行を既存の 16 行 WMMA バッチデコード経路で一括 Verify する。
-  - 2〜4 並列サービング時の 1 ユーザーあたり `tok/s` とシステム合算 `tok/s` を、重み読込量を増やさずに同時底上げできることを実機計測する。
+  - `c=2..4` の同時要求に対して、各スロットに `K=1..2` の軽量 MTP Draft（または Verify 裏 Shadow N-gram / **B-13** GPU Suffix Decoding 候補）を付け、合計 `M=4..8` 行を既存の 16 行 WMMA バッチデコード経路で一括 Verify する。
+  - 受理数確定後の `seq_lens[]` 更新・GDN/KV ロールバック・Attention 窓長参照はすべてデバイス側（GPU-MCU）で厳密に完結させ、CPU 側 `seq_lens` 同期ストールや上限長参照による棄却 KV 混入（vLLM #29134 の既知の罠）を回避しつつ、**B-13** の生存確率ベース予算配分と連携して 2〜4 並列時の単体・合算 `tok/s` を同時底上げする。
 
 ### F-7. `[P3]` Verify 裏での Prefix Cache 用チャンクハッシュ事前計算
 
