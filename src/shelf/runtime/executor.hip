@@ -855,6 +855,137 @@ Status allocate_external_input_staging(Executor& executor) {
     return Status::make_ok();
 }
 
+Status sync_executor_presence_bitsets(
+    Executor& executor,
+    std::span<const ::shelf::scheduling::ScheduledRequest> requests,
+    hipStream_t stream) {
+    if (!batch_has_presence_penalty(requests)) {
+        return Status::make_ok();
+    }
+    const uint32_t vocab_size =
+        static_cast<uint32_t>(executor.model.geometry.vocab_size);
+    const uint32_t vocab_words =
+        ::shelf::runtime::presence_bitset_words(vocab_size);
+    const uint32_t max_slots = executor.sequence_pool != nullptr
+        ? executor.sequence_pool->max_sequences()
+        : executor.config.max_scheduled_requests;
+    if (vocab_words == 0u || max_slots == 0u) {
+        return Status::invalid_state("presence penalty requires non-zero vocab and slots",
+                                     __FILE__, __LINE__);
+    }
+    const std::size_t bitset_bytes =
+        static_cast<std::size_t>(max_slots) * vocab_words * sizeof(uint32_t);
+    const std::size_t row_offset_bytes = (bitset_bytes + alignof(PresenceRow) - 1u) &
+        ~(alignof(PresenceRow) - 1u);
+    if (executor.presence_bitsets == nullptr ||
+        executor.presence_bitset_slots != max_slots ||
+        executor.presence_bitset_words != vocab_words) {
+        if (executor.presence_bitsets != nullptr) {
+            const hipError_t ferr = hipFree(executor.presence_bitsets);
+            executor.presence_bitsets = nullptr;
+            executor.presence_bitset_slots = 0u;
+            executor.presence_bitset_words = 0u;
+            executor.presence_slot_states.clear();
+            if (ferr != hipSuccess) {
+                return Status::hip_error("hipFree presence_bitsets",
+                                         hipGetErrorString(ferr), __FILE__, __LINE__);
+            }
+        }
+        const std::size_t bytes = row_offset_bytes +
+            executor.config.max_scheduled_output_rows * sizeof(PresenceRow);
+        const hipError_t merr = hipMalloc(&executor.presence_bitsets, bytes);
+        if (merr != hipSuccess) {
+            return Status::hip_error("hipMalloc presence_bitsets",
+                                     hipGetErrorString(merr), __FILE__, __LINE__);
+        }
+        const hipError_t zerr = hipMemsetAsync(executor.presence_bitsets, 0, bitset_bytes, stream);
+        if (zerr != hipSuccess) {
+            return Status::hip_error("hipMemsetAsync presence_bitsets",
+                                     hipGetErrorString(zerr), __FILE__, __LINE__);
+        }
+        executor.presence_bitset_slots = max_slots;
+        executor.presence_bitset_words = vocab_words;
+        executor.presence_slot_states.assign(max_slots, PresenceSlotSyncState{});
+    }
+    PresenceSyncPlan presence_plan;
+    const Status pst = plan_presence_sync(
+        requests, vocab_size, executor.presence_bitset_slots,
+        executor.presence_slot_states, presence_plan);
+    if (!pst.ok()) {
+        return pst;
+    }
+    for (const uint32_t slot : presence_plan.clear_slots) {
+        const hipError_t cerr = hipMemsetAsync(
+            executor.presence_bitsets + static_cast<std::size_t>(slot) * vocab_words,
+            0, static_cast<std::size_t>(vocab_words) * sizeof(uint32_t), stream);
+        if (cerr != hipSuccess) {
+            invalidate_presence_sync_states(presence_plan, executor.presence_slot_states);
+            return Status::hip_error("hipMemsetAsync presence slot",
+                                     hipGetErrorString(cerr), __FILE__, __LINE__);
+        }
+    }
+    if (!presence_plan.updates.empty()) {
+        const uint32_t needed = static_cast<uint32_t>(presence_plan.updates.size());
+        if (needed > executor.presence_update_capacity ||
+            executor.presence_update_device == nullptr) {
+            uint32_t new_cap = executor.presence_update_capacity == 0u
+                ? 256u
+                : executor.presence_update_capacity;
+            while (new_cap < needed) {
+                if (new_cap > (UINT32_MAX / 2u)) {
+                    new_cap = needed;
+                    break;
+                }
+                new_cap *= 2u;
+            }
+            if (executor.presence_update_device != nullptr) {
+                const hipError_t ferr = hipFree(executor.presence_update_device);
+                executor.presence_update_device = nullptr;
+                executor.presence_update_capacity = 0u;
+                if (ferr != hipSuccess) {
+                    invalidate_presence_sync_states(presence_plan, executor.presence_slot_states);
+                    return Status::hip_error("hipFree presence_update_device",
+                                             hipGetErrorString(ferr), __FILE__, __LINE__);
+                }
+            }
+            const hipError_t merr = hipMalloc(
+                &executor.presence_update_device,
+                static_cast<std::size_t>(new_cap) * sizeof(PresenceTokenUpdate));
+            if (merr != hipSuccess) {
+                invalidate_presence_sync_states(presence_plan, executor.presence_slot_states);
+                return Status::hip_error("hipMalloc presence_update_device",
+                                         hipGetErrorString(merr), __FILE__, __LINE__);
+            }
+            executor.presence_update_capacity = new_cap;
+        }
+        const hipError_t uerr = hipMemcpyWithStream(
+            executor.presence_update_device,
+            presence_plan.updates.data(),
+            presence_plan.updates.size() * sizeof(PresenceTokenUpdate),
+            hipMemcpyHostToDevice,
+            stream);
+        if (uerr != hipSuccess) {
+            invalidate_presence_sync_states(presence_plan, executor.presence_slot_states);
+            return Status::hip_error("hipMemcpyWithStream presence_update_device",
+                                     hipGetErrorString(uerr), __FILE__, __LINE__);
+        }
+        const hipError_t kerr = ::shelf::kernel::launch_mark_presence_tokens(
+            executor.presence_bitsets,
+            executor.presence_update_device,
+            needed,
+            vocab_words,
+            vocab_size,
+            stream);
+        if (kerr != hipSuccess) {
+            invalidate_presence_sync_states(presence_plan, executor.presence_slot_states);
+            return Status::hip_error("launch_mark_presence_tokens",
+                                     hipGetErrorString(kerr), __FILE__, __LINE__);
+        }
+    }
+    commit_presence_sync_states(presence_plan, executor.presence_slot_states);
+    return Status::make_ok();
+}
+
 Result<PendingBatch> submit_co_batch(
     Executor& executor,
     const ScheduledBatch& batch,
@@ -993,137 +1124,41 @@ Result<PendingBatch> submit_co_batch(
     prep.has_presence_penalty = last_stage && batch_has_presence_penalty(batch.requests);
     PresenceRow* device_presence_rows = nullptr;
     if (prep.has_presence_penalty && options.mcu_mtp_tail == nullptr) {
-        const uint32_t vocab_size =
-            static_cast<uint32_t>(executor.model.geometry.vocab_size);
-        const uint32_t vocab_words =
-            ::shelf::runtime::presence_bitset_words(vocab_size);
-        const uint32_t max_slots = executor.sequence_pool != nullptr
-            ? executor.sequence_pool->max_sequences()
-            : executor.config.max_scheduled_requests;
-        if (vocab_words == 0u || max_slots == 0u) {
-            return Status::invalid_state("presence penalty requires non-zero vocab and slots",
-                                         __FILE__, __LINE__);
+        const Status sync_st =
+            sync_executor_presence_bitsets(executor, batch.requests, stream);
+        if (!sync_st.ok()) {
+            return sync_st;
         }
-        const std::size_t bitset_bytes = static_cast<std::size_t>(max_slots) * vocab_words * sizeof(uint32_t);
+        const uint32_t vocab_words = executor.presence_bitset_words;
+        const std::size_t bitset_bytes =
+            static_cast<std::size_t>(executor.presence_bitset_slots) * vocab_words * sizeof(uint32_t);
         const std::size_t row_offset_bytes = (bitset_bytes + alignof(PresenceRow) - 1u) &
             ~(alignof(PresenceRow) - 1u);
-        if (executor.presence_bitsets == nullptr ||
-            executor.presence_bitset_slots != max_slots ||
-            executor.presence_bitset_words != vocab_words) {
-            if (executor.presence_bitsets != nullptr) {
-                const hipError_t ferr = hipFree(executor.presence_bitsets);
-                executor.presence_bitsets = nullptr;
-                executor.presence_bitset_slots = 0u;
-                executor.presence_bitset_words = 0u;
-                executor.presence_slot_states.clear();
-                if (ferr != hipSuccess) {
-                    return Status::hip_error("hipFree presence_bitsets",
-                                             hipGetErrorString(ferr), __FILE__, __LINE__);
-                }
-            }
-            const std::size_t bytes = row_offset_bytes +
-                executor.config.max_scheduled_output_rows * sizeof(PresenceRow);
-            const hipError_t merr = hipMalloc(&executor.presence_bitsets, bytes);
-            if (merr != hipSuccess) {
-                return Status::hip_error("hipMalloc presence_bitsets",
-                                         hipGetErrorString(merr), __FILE__, __LINE__);
-            }
-            const hipError_t zerr = hipMemsetAsync(executor.presence_bitsets, 0, bitset_bytes, stream);
-            if (zerr != hipSuccess) {
-                return Status::hip_error("hipMemsetAsync presence_bitsets",
-                                         hipGetErrorString(zerr), __FILE__, __LINE__);
-            }
-            executor.presence_bitset_slots = max_slots;
-            executor.presence_bitset_words = vocab_words;
-            executor.presence_slot_states.assign(max_slots, PresenceSlotSyncState{});
-        }
-        PresenceSyncPlan presence_plan;
-        const Status pst = plan_presence_sync(
-            batch.requests, vocab_size, executor.presence_bitset_slots,
-            executor.presence_slot_states, presence_plan);
-        if (!pst.ok()) {
-            return pst;
-        }
-        for (const uint32_t slot : presence_plan.clear_slots) {
-            const hipError_t cerr = hipMemsetAsync(
-                executor.presence_bitsets + static_cast<std::size_t>(slot) * vocab_words,
-                0, static_cast<std::size_t>(vocab_words) * sizeof(uint32_t), stream);
-            if (cerr != hipSuccess) {
-                invalidate_presence_sync_states(presence_plan, executor.presence_slot_states);
-                return Status::hip_error("hipMemsetAsync presence slot",
-                                         hipGetErrorString(cerr), __FILE__, __LINE__);
-            }
-        }
-        if (!presence_plan.updates.empty()) {
-            const uint32_t needed = static_cast<uint32_t>(presence_plan.updates.size());
-            if (needed > executor.presence_update_capacity ||
-                executor.presence_update_device == nullptr) {
-                uint32_t new_cap = executor.presence_update_capacity == 0u
-                    ? 256u
-                    : executor.presence_update_capacity;
-                while (new_cap < needed) {
-                    if (new_cap > (UINT32_MAX / 2u)) {
-                        new_cap = needed;
-                        break;
-                    }
-                    new_cap *= 2u;
-                }
-                if (executor.presence_update_device != nullptr) {
-                    const hipError_t ferr = hipFree(executor.presence_update_device);
-                    executor.presence_update_device = nullptr;
-                    executor.presence_update_capacity = 0u;
-                    if (ferr != hipSuccess) {
-                        invalidate_presence_sync_states(presence_plan, executor.presence_slot_states);
-                        return Status::hip_error("hipFree presence_update_device",
-                                                 hipGetErrorString(ferr), __FILE__, __LINE__);
-                    }
-                }
-                const hipError_t merr = hipMalloc(
-                    &executor.presence_update_device,
-                    static_cast<std::size_t>(new_cap) * sizeof(PresenceTokenUpdate));
-                if (merr != hipSuccess) {
-                    invalidate_presence_sync_states(presence_plan, executor.presence_slot_states);
-                    return Status::hip_error("hipMalloc presence_update_device",
-                                             hipGetErrorString(merr), __FILE__, __LINE__);
-                }
-                executor.presence_update_capacity = new_cap;
-            }
-            const hipError_t uerr = hipMemcpyWithStream(
-                executor.presence_update_device,
-                presence_plan.updates.data(),
-                presence_plan.updates.size() * sizeof(PresenceTokenUpdate),
-                hipMemcpyHostToDevice,
-                stream);
-            if (uerr != hipSuccess) {
-                invalidate_presence_sync_states(presence_plan, executor.presence_slot_states);
-                return Status::hip_error("hipMemcpyWithStream presence_update_device",
-                                         hipGetErrorString(uerr), __FILE__, __LINE__);
-            }
-            const hipError_t kerr = ::shelf::kernel::launch_mark_presence_tokens(
-                executor.presence_bitsets,
-                executor.presence_update_device,
-                needed,
-                vocab_words,
-                vocab_size,
-                stream);
-            if (kerr != hipSuccess) {
-                invalidate_presence_sync_states(presence_plan, executor.presence_slot_states);
-                return Status::hip_error("launch_mark_presence_tokens",
-                                         hipGetErrorString(kerr), __FILE__, __LINE__);
-            }
-        }
-        commit_presence_sync_states(presence_plan, executor.presence_slot_states);
         std::vector<PresenceRow> rows(output_count);
         for (uint32_t i = 0u; i < R; ++i) {
             const auto& req = staging[i];
-            const float penalty = batch.requests[i].sampling.presence_penalty;
+            const auto& src_req = batch.requests[i];
+            const float penalty = src_req.sampling.presence_penalty;
             if (req.sampling.mode == 0u || penalty == 0.0f) continue;
             const auto* bits = executor.presence_bitsets +
                 static_cast<std::size_t>(req.request_handle.slot) * vocab_words;
+            const uint32_t transient_n =
+                src_req.transient_presence_tokens != nullptr
+                    ? std::min(src_req.transient_presence_token_count, kMaxTransientPresenceTokens)
+                    : 0u;
             for (uint32_t j = 0; j < req.output_count; ++j) {
-                rows[req.output_index + j] = {bits, penalty, req.row_begin,
-                    req.execution_class == ExecutionClass::SPEC_VERIFY
-                        ? req.row_count - req.output_count + j : 0u};
+                PresenceRow prow{};
+                prow.presence_bitset = bits;
+                prow.presence_penalty = penalty;
+                prow.presence_row_begin = req.row_begin;
+                prow.presence_spec_step = req.execution_class == ExecutionClass::SPEC_VERIFY
+                    ? req.row_count - req.output_count + j
+                    : 0u;
+                prow.transient_token_count = transient_n;
+                for (uint32_t t = 0u; t < transient_n; ++t) {
+                    prow.transient_tokens[t] = src_req.transient_presence_tokens[t];
+                }
+                rows[req.output_index + j] = prow;
             }
         }
         device_presence_rows = reinterpret_cast<PresenceRow*>(

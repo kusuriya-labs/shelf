@@ -65,27 +65,52 @@ shelf::kernel::DFlash2SelectorSamplingParams make_dflash2_selector_sampling(
         params.sample_index = round_sample_index;
     }
     if (policy.drafter_penalty_align) {
-        params.penalty_align = 1u;
-        params.presence_penalty = decoder.sampling.presence_penalty;
-        if (decoder.target != nullptr && decoder.sequence != nullptr &&
-            decoder.target->presence_bitsets != nullptr &&
-            decoder.sequence->slot < decoder.target->presence_bitset_slots &&
-            decoder.target->presence_bitset_words > 0u) {
-            params.presence_bitset = decoder.target->presence_bitsets +
-                static_cast<std::size_t>(decoder.sequence->slot) *
-                    decoder.target->presence_bitset_words;
-            params.presence_vocab_words = decoder.target->presence_bitset_words;
-        }
         const uint32_t vocab =
             decoder.draft != nullptr && decoder.draft->config != nullptr
                 ? static_cast<uint32_t>(decoder.draft->config->vocab_size)
                 : 0u;
-        if (vocab != 0u && logit_bias_applies_to_vocab(vocab)) {
-            params.logit_bias_entries = logit_bias_device_entries();
-            params.logit_bias_count = logit_bias_entry_count();
+        const bool has_logit_bias =
+            vocab != 0u && logit_bias_applies_to_vocab(vocab) && logit_bias_entry_count() > 0u;
+        const bool has_presence = decoder.sampling.presence_penalty != 0.0f;
+        if (has_presence || has_logit_bias) {
+            params.penalty_align = 1u;
+            params.presence_penalty = decoder.sampling.presence_penalty;
+            if (has_presence && decoder.target != nullptr && decoder.sequence != nullptr &&
+                decoder.target->presence_bitsets != nullptr &&
+                decoder.sequence->slot < decoder.target->presence_bitset_slots &&
+                decoder.target->presence_bitset_words > 0u) {
+                params.presence_bitset = decoder.target->presence_bitsets +
+                    static_cast<std::size_t>(decoder.sequence->slot) *
+                        decoder.target->presence_bitset_words;
+                params.presence_vocab_words = decoder.target->presence_bitset_words;
+            }
+            if (has_logit_bias) {
+                params.logit_bias_entries = logit_bias_device_entries();
+                params.logit_bias_count = logit_bias_entry_count();
+            }
         }
     }
     return params;
+}
+
+Status sync_dflash2_selector_presence(
+    DFlash2SpecDecoder& decoder,
+    hipStream_t stream) {
+    const SpecCouplingPolicy policy = resolve_spec_coupling_policy();
+    if (!policy.drafter_penalty_align || decoder.sampling.presence_penalty == 0.0f ||
+        decoder.target == nullptr || decoder.sequence == nullptr) {
+        return Status::make_ok();
+    }
+    ScheduledRequest req{};
+    req.sequence = decoder.sequence;
+    req.handle = decoder.sequence->request_handle();
+    req.compute_logits = true;
+    req.sample = true;
+    req.sampling = decoder.sampling;
+    req.presence_tokens = decoder.presence_tokens;
+    req.presence_token_count = decoder.presence_token_count;
+    return sync_executor_presence_bitsets(
+        *decoder.target, std::span<const ScheduledRequest>(&req, 1u), stream);
 }
 
 uint32_t max_target_tap(const ::shelf::runtime::DFlash2Config& config) {
@@ -1544,6 +1569,8 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
             }
             const uint32_t proposal_k = std::clamp(proposal_drafts, dflash_k,
                                                    std::min(decoder.config.num_drafts, room_max));
+            Status presence_sync_st = sync_dflash2_selector_presence(decoder, decoder.stream);
+            if (!presence_sync_st.ok()) return presence_sync_st;
             const shelf::kernel::DFlash2SelectorSamplingParams selector_sampling =
                 make_dflash2_selector_sampling(decoder, decoder.sample_index);
             const bool use_selector_sampling =
@@ -2354,6 +2381,8 @@ Result<std::vector<int32_t>> dflash2_spec_propose_slot(
         drafts = std::min(drafts, slot.page_tokens - position % slot.page_tokens - 1u);
     std::vector<int32_t> result(drafts);
     if (drafts == 0u) return result;
+    Status presence_sync_st = sync_dflash2_selector_presence(*decoder, decoder->stream);
+    if (!presence_sync_st.ok()) return presence_sync_st;
     dflash2::DFlash2ProposeRequest request;
     request.context = decoder->context;
     request.anchor_token = slot.anchor_token;
@@ -2655,6 +2684,8 @@ Result<DFlash2SpecBatchPrepared> dflash2_spec_prepare_batch(
                 "batch proposal requires a shared drafter executor and stream", __FILE__,
                 __LINE__);
         }
+        Status presence_sync_st = sync_dflash2_selector_presence(decoder, decoder.stream);
+        if (!presence_sync_st.ok()) return presence_sync_st;
         dflash2::DFlash2ProposeRequest request;
         request.context = decoder.context;
         request.anchor_token = plan.anchor;

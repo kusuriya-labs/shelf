@@ -341,6 +341,57 @@ void test_scheduler_plumbing() {
     }
 }
 
+void test_non_monotonic_prefix_resync_and_transient_tokens() {
+    constexpr uint32_t kVocab = 64u;
+    const uint32_t words = presence_bitset_words(kVocab);
+    std::vector<uint32_t> bitsets(2u * words, 0u);
+    std::vector<PresenceSlotSyncState> states(2u);
+
+    std::vector<int32_t> toks = {5, 10, 20};
+    ScheduledRequest req{};
+    req.handle = {0u, 1u};
+    req.compute_logits = true;
+    req.sample = true;
+    req.sampling.presence_penalty = 1.5f;
+    req.presence_tokens = toks.data();
+    req.presence_token_count = static_cast<uint32_t>(toks.size());
+
+    PresenceSyncPlan plan;
+    check(plan_presence_sync(std::span<const ScheduledRequest>(&req, 1u), kVocab, 2u, states, plan).ok(),
+          "initial sync ok");
+    apply_presence_sync_host(plan, words, kVocab, bitsets);
+    commit_presence_sync_states(plan, states);
+    check((bitsets[0] & (1u << 20u)) != 0u, "initial token 20 set in bitset");
+
+    // Mutate tail token with identical length (simulating rejected speculative draft replaced by target token).
+    toks[2] = 25;
+    check(plan_presence_sync(std::span<const ScheduledRequest>(&req, 1u), kVocab, 2u, states, plan).ok(),
+          "mutated same-length prefix sync ok");
+    check(plan.clear_slots.size() == 1u && plan.clear_slots[0] == 0u,
+          "mutated same-length prefix forces slot clear");
+    apply_presence_sync_host(plan, words, kVocab, bitsets);
+    commit_presence_sync_states(plan, states);
+    check((bitsets[0] & (1u << 20u)) == 0u, "rejected token 20 cleared from bitset");
+    check((bitsets[0] & (1u << 25u)) != 0u, "replacement token 25 present in bitset");
+    check((bitsets[0] & (1u << 5u)) != 0u && (bitsets[0] & (1u << 10u)) != 0u,
+          "retained prefix tokens 5 and 10 restored in bitset");
+
+    // Transient tokens must apply once, skip committed tokens and duplicates, and leave bitset untouched.
+    std::vector<float> logits(kVocab, 10.0f);
+    PresenceRow row{};
+    row.presence_bitset = bitsets.data();
+    row.presence_penalty = 1.5f;
+    row.transient_tokens[0] = 30;
+    row.transient_tokens[1] = 25;  // already in committed bitset
+    row.transient_tokens[2] = 30;  // duplicate transient token
+    row.transient_token_count = 3u;
+    apply_presence_penalty_host(logits.data(), &row, nullptr, nullptr, nullptr, 1u, kVocab, kVocab);
+    check(approx(logits[25], 8.5f), "committed token 25 penalized exactly once despite transient repeat");
+    check(approx(logits[30], 8.5f), "transient token 30 penalized exactly once despite duplicate");
+    check(approx(logits[31], 10.0f), "unseen token 31 untouched");
+    check((bitsets[0] & (1u << 30u)) == 0u, "transient token 30 did not mutate committed bitset");
+}
+
 }
 
 int main() {
@@ -350,6 +401,7 @@ int main() {
     test_apply_logits_and_composition();
     test_spec_verify_chain_and_tree();
     test_scheduler_plumbing();
+    test_non_monotonic_prefix_resync_and_transient_tokens();
     if (g_fail == 0) {
         std::printf("test_presence_penalty: ok\n");
         return 0;

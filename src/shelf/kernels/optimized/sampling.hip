@@ -292,25 +292,43 @@ __global__ void apply_presence_penalty_impl(
         }
     }
 
-    if (blockIdx.x != 0u || threadIdx.x != 0u || token_ids == nullptr) return;
+    if (blockIdx.x != 0u || threadIdx.x != 0u) return;
     const auto& params = sampling[row];
-    if (params.presence_spec_step == 0u) return;
-    const int32_t root = static_cast<int32_t>(params.presence_row_begin);
-    const int32_t last = tree_row_parent != nullptr
-        ? static_cast<int32_t>(output_rows[row])
-        : root + static_cast<int32_t>(params.presence_spec_step);
-    for (int32_t node = last; node > root;) {
-        const int32_t parent = tree_row_parent != nullptr ? tree_row_parent[node] : node - 1;
-        const int32_t id = token_ids[node];
-        if (id >= 0 && static_cast<uint32_t>(id) < vocab &&
-            (bitset[id >> 5] & (1u << (id & 31))) == 0u) {
-            int32_t ancestor = parent;
-            while (ancestor > root && token_ids[ancestor] != id) {
-                ancestor = tree_row_parent != nullptr ? tree_row_parent[ancestor] : ancestor - 1;
+    if (params.presence_spec_step != 0u && token_ids != nullptr) {
+        const int32_t root = static_cast<int32_t>(params.presence_row_begin);
+        const int32_t last = tree_row_parent != nullptr
+            ? static_cast<int32_t>(output_rows[row])
+            : root + static_cast<int32_t>(params.presence_spec_step);
+        for (int32_t node = last; node > root;) {
+            const int32_t parent = tree_row_parent != nullptr ? tree_row_parent[node] : node - 1;
+            const int32_t id = token_ids[node];
+            if (id >= 0 && static_cast<uint32_t>(id) < vocab &&
+                (bitset[id >> 5] & (1u << (id & 31))) == 0u) {
+                int32_t ancestor = parent;
+                while (ancestor > root && token_ids[ancestor] != id) {
+                    ancestor = tree_row_parent != nullptr ? tree_row_parent[ancestor] : ancestor - 1;
+                }
+                if (ancestor <= root) row_logits[id] -= penalty;
             }
-            if (ancestor <= root) row_logits[id] -= penalty;
+            node = parent;
         }
-        node = parent;
+    }
+    const uint32_t transient_n =
+        params.transient_token_count < ::shelf::runtime::kMaxTransientPresenceTokens
+            ? params.transient_token_count
+            : ::shelf::runtime::kMaxTransientPresenceTokens;
+    for (uint32_t t = 0u; t < transient_n; ++t) {
+        const int32_t id = params.transient_tokens[t];
+        if (id < 0 || static_cast<uint32_t>(id) >= vocab) continue;
+        if ((bitset[id >> 5] & (1u << (id & 31))) != 0u) continue;
+        bool dup = false;
+        for (uint32_t prev = 0u; prev < t; ++prev) {
+            if (params.transient_tokens[prev] == id) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) row_logits[id] -= penalty;
     }
 }
 

@@ -1484,7 +1484,9 @@ Result<PendingBatch> submit_mtp_forward_tokens(
     const SamplingConfig* draft_sampling = nullptr,
     uint64_t draft_sampling_index = 0u,
     const int32_t* draft_presence_tokens = nullptr,
-    uint32_t draft_presence_token_count = 0u) {
+    uint32_t draft_presence_token_count = 0u,
+    const int32_t* draft_transient_tokens = nullptr,
+    uint32_t draft_transient_token_count = 0u) {
     if (rows == 0u) {
         return Status::invalid_argument("mtp forward has no tokens", __FILE__, __LINE__);
     }
@@ -1506,6 +1508,8 @@ Result<PendingBatch> submit_mtp_forward_tokens(
     if (compute_logits && draft_sampling != nullptr && draft_sampling->presence_penalty != 0.0f) {
         requests[0].presence_tokens = draft_presence_tokens;
         requests[0].presence_token_count = draft_presence_token_count;
+        requests[0].transient_presence_tokens = draft_transient_tokens;
+        requests[0].transient_presence_token_count = draft_transient_token_count;
     }
     const bool all_ones = draft_window_mask_is_all_ones(drafter, prefix, rows);
     if (!all_ones) {
@@ -1531,12 +1535,15 @@ Result<BatchExecutionOutput> run_mtp_forward_tokens(
     const SamplingConfig* draft_sampling = nullptr,
     uint64_t draft_sampling_index = 0u,
     const int32_t* draft_presence_tokens = nullptr,
-    uint32_t draft_presence_token_count = 0u) {
+    uint32_t draft_presence_token_count = 0u,
+    const int32_t* draft_transient_tokens = nullptr,
+    uint32_t draft_transient_token_count = 0u) {
     if (drafter.peers.empty()) {
         auto pending = submit_mtp_forward_tokens(
             drafter, token_ptr, rows, token_location, prefix, compute_logits, stream, 0u,
             draft_sampling, draft_sampling_index, draft_presence_tokens,
-            draft_presence_token_count);
+            draft_presence_token_count, draft_transient_tokens,
+            draft_transient_token_count);
         if (!pending.ok()) return pending.status();
         return complete_batch(draft_executor(drafter), std::move(pending.value()), stream);
     }
@@ -1562,6 +1569,8 @@ Result<BatchExecutionOutput> run_mtp_forward_tokens(
     if (compute_logits && draft_sampling != nullptr && draft_sampling->presence_penalty != 0.0f) {
         requests[0].presence_tokens = draft_presence_tokens;
         requests[0].presence_token_count = draft_presence_token_count;
+        requests[0].transient_presence_tokens = draft_transient_tokens;
+        requests[0].transient_presence_token_count = draft_transient_token_count;
     }
     const MtpShardedHeadInfo& sh_info = drafter.shared_draft != nullptr
         ? drafter.shared_draft->sharded_head
@@ -1628,12 +1637,15 @@ Result<BatchExecutionOutput> run_mtp_forward(MtpDrafter& drafter,
                                              const SamplingConfig* draft_sampling = nullptr,
                                              uint64_t draft_sampling_index = 0u,
                                              const int32_t* draft_presence_tokens = nullptr,
-                                             uint32_t draft_presence_token_count = 0u) {
+                                             uint32_t draft_presence_token_count = 0u,
+                                             const int32_t* draft_transient_tokens = nullptr,
+                                             uint32_t draft_transient_token_count = 0u) {
     return run_mtp_forward_tokens(
         drafter, tokens.data(), static_cast<uint32_t>(tokens.size()),
         ::shelf::runtime::TokenIdsLocation::Host, prefix, compute_logits, stream,
         draft_sampling, draft_sampling_index, draft_presence_tokens,
-        draft_presence_token_count);
+        draft_presence_token_count, draft_transient_tokens,
+        draft_transient_token_count);
 }
 
 MtpGdnRankState rank0_state_view(const MtpDrafter& drafter) {
@@ -4063,26 +4075,21 @@ Result<MtpDraftResult> mtp_draft(
             aligned_draft ? build_aligned_drafter_sampling(drafter.sampling, coupling_policy)
                           : SamplingConfig{};
         const SamplingConfig* draft_sampling_ptr = aligned_draft ? &draft_sampling : nullptr;
-        std::vector<int32_t> draft_presence;
         const bool track_draft_presence =
             aligned_draft && draft_sampling.presence_penalty != 0.0f;
-        if (track_draft_presence && drafter.presence_tokens != nullptr &&
-            drafter.presence_token_count > 0u) {
-            draft_presence.assign(drafter.presence_tokens,
-                                  drafter.presence_tokens + drafter.presence_token_count);
-            draft_presence.reserve(draft_presence.size() + drafts);
-        }
+        const int32_t* committed_presence =
+            track_draft_presence ? drafter.presence_tokens : nullptr;
+        const uint32_t committed_presence_count =
+            track_draft_presence ? drafter.presence_token_count : 0u;
         auto first = run_mtp_forward(
             drafter, first_pass, drafter.last_position, true, stream, draft_sampling_ptr,
             aligned_draft ? spec_step_sample_index(drafter.sample_index, 0u) : 0u,
-            track_draft_presence ? draft_presence.data() : nullptr,
-            track_draft_presence ? static_cast<uint32_t>(draft_presence.size()) : 0u);
+            committed_presence, committed_presence_count, nullptr, 0u);
         if (!first.ok()) return first.status();
         auto first_sampled = copy_sampled_token(first.value().sampled_tokens, stream);
         if (!first_sampled.ok()) return first_sampled.status();
 
         result.proposals[0] = first_sampled.value();
-        if (track_draft_presence) draft_presence.push_back(result.proposals[0]);
         copy = copy_hidden_to_all(drafter, drafter_hidden_output(drafter),
                                   drafter.wide_hidden ? prefix_rows - 1u : 0u, 1u, stream);
         if (!copy.ok()) return copy;
@@ -4092,13 +4099,13 @@ Result<MtpDraftResult> mtp_draft(
             auto step = run_mtp_forward(
                 drafter, step_tokens, position + i - 1u, true, stream, draft_sampling_ptr,
                 aligned_draft ? spec_step_sample_index(drafter.sample_index, i) : 0u,
-                track_draft_presence ? draft_presence.data() : nullptr,
-                track_draft_presence ? static_cast<uint32_t>(draft_presence.size()) : 0u);
+                committed_presence, committed_presence_count,
+                track_draft_presence ? result.proposals.data() : nullptr,
+                track_draft_presence ? i : 0u);
             if (!step.ok()) return step.status();
             auto sampled = copy_sampled_token(step.value().sampled_tokens, stream);
             if (!sampled.ok()) return sampled.status();
             result.proposals[i] = sampled.value();
-            if (track_draft_presence) draft_presence.push_back(result.proposals[i]);
             if (i + 1u < drafts) {
                 copy = copy_hidden_to_all(drafter, drafter_hidden_output(drafter), 0u, 1u,
                                           stream);
@@ -5220,18 +5227,6 @@ Status mtp_draft_batch(
             }
         }
     }
-    std::vector<std::vector<int32_t>> slot_presence;
-    if (any_aligned_draft) {
-        slot_presence.resize(count);
-        for (std::size_t i : active) {
-            const MtpDrafter& d = *slots[i].drafter;
-            if (d.presence_tokens != nullptr && d.presence_token_count > 0u) {
-                slot_presence[i].assign(d.presence_tokens,
-                                        d.presence_tokens + d.presence_token_count);
-                slot_presence[i].reserve(slot_presence[i].size() + plans[i].drafts);
-            }
-        }
-    }
 
     auto build_depth_batch = [&](const std::vector<std::size_t>& depth_active,
                                  const int32_t* token_ptr,
@@ -5269,8 +5264,12 @@ Status mtp_draft_batch(
                 req.sampling = build_aligned_drafter_sampling(d.sampling, coupling_policy);
                 req.sampling_index = spec_step_sample_index(d.sample_index, depth_idx);
                 if (req.sampling.presence_penalty != 0.0f) {
-                    req.presence_tokens = slot_presence[i].data();
-                    req.presence_token_count = static_cast<uint32_t>(slot_presence[i].size());
+                    req.presence_tokens = d.presence_tokens;
+                    req.presence_token_count = d.presence_token_count;
+                    if (depth_idx > 0u) {
+                        req.transient_presence_tokens = plans[i].proposals.data();
+                        req.transient_presence_token_count = depth_idx;
+                    }
                 }
             }
             requests.push_back(req);
@@ -5882,7 +5881,6 @@ Status mtp_draft_batch(
                 continue;
             }
             plans[i].proposals[0] = first_sampled[b];
-            if (any_aligned_draft) slot_presence[i].push_back(plans[i].proposals[0]);
             if (1u < plans[i].drafts) {
                 const uint32_t source_row = row_begin[i] + prefix_rows[i] - 1u;
                 Status copy = copy_hidden_to_all(
@@ -5931,7 +5929,6 @@ Status mtp_draft_batch(
             for (std::size_t b = 0u; b < active.size(); ++b) {
                 const std::size_t i = active[b];
                 plans[i].proposals[depth] = sampled.value()[b];
-                if (any_aligned_draft) slot_presence[i].push_back(plans[i].proposals[depth]);
                 if (depth + 1u < plans[i].drafts) {
                     Status copy = copy_hidden_to_all(
                         *slots[i].drafter, executor.normed_token_hidden,
