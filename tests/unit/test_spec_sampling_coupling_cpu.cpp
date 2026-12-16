@@ -636,6 +636,13 @@ void test_policy_and_contracts() {
         uint32_t out_k = 0u;
         CHECK(spec_batch_homogeneous_partitioned_topk(homogeneous_c4_k20, out_k) && out_k == 20u);
         CHECK(mtp_batch_auto_coupling_eligible(homogeneous_c4_k20, cur));
+        CHECK(!mtp_batch_auto_coupling_eligible(homogeneous_c4_k20, cur, true));
+        for (const auto& cfg : homogeneous_c4_k20) {
+            const auto backend = mtp_batch_auto_coupling_eligible(homogeneous_c4_k20, cur, true)
+                ? SpecCouplingBackend::Mtp : SpecCouplingBackend::None;
+            CHECK(spec_coupling_pre_filter_flag_for_row(
+                      backend, mode_for(cfg), cfg.temperature, cfg.top_k, cur, true) == 0u);
+        }
         CHECK(spec_batch_homogeneous_partitioned_topk(homogeneous_c4_k64, out_k) && out_k == 64u);
         CHECK(mtp_batch_auto_coupling_eligible(homogeneous_c4_k64, cur));
         CHECK(!spec_batch_homogeneous_partitioned_topk(mixed_k20_k0_greedy, out_k) && out_k == 0u);
@@ -745,6 +752,7 @@ void test_policy_and_contracts() {
             make_cfg(0.0f, 0u),
         }};
         CHECK(mtp_batch_auto_coupling_eligible(forced_mixed, cur));
+        CHECK(mtp_batch_auto_coupling_eligible(forced_mixed, cur, true));
     }
 
     {

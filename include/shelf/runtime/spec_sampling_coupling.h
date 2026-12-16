@@ -112,8 +112,10 @@ inline bool spec_coupling_active_for_request(
 
 inline bool mtp_batch_auto_coupling_eligible(
     std::span<const scheduling::SamplingConfig> non_stopped_samplings,
-    const SpecCouplingPolicy& policy) noexcept {
+    const SpecCouplingPolicy& policy,
+    bool has_copy_override = false) noexcept {
     if (!policy.is_auto()) return true;
+    if (has_copy_override) return false;
     uint32_t uniform_k = 0u;
     return spec_batch_homogeneous_partitioned_topk(non_stopped_samplings, uniform_k);
 }

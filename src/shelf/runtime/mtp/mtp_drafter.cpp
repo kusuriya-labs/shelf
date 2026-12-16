@@ -3694,6 +3694,16 @@ static void capture_mtp_draft_boundary(MtpDrafter& drafter, MtpBoundaryCapture* 
     if (snapshot.ok()) boundary->capture(boundary->context, position, snapshot.value());
 }
 
+static bool mtp_partitioned_topk_ready(const Executor& executor, uint32_t k) noexcept {
+    return executor.stochastic_topk_ids.data<int32_t>() != nullptr &&
+           executor.stochastic_topk_logits.data<float>() != nullptr &&
+           executor.stochastic_topk_scratch.data<uint8_t>() != nullptr &&
+           ::shelf::kernel::stochastic_partitioned_topk_partitions(
+               static_cast<uint32_t>(executor.model.geometry.vocab_size),
+               executor.config.max_scheduled_output_rows, k,
+               executor.stochastic_topk_scratch_bytes) != 0u;
+}
+
 Result<MtpDraftResult> mtp_draft(
     MtpDrafter& drafter,
     Executor& target,
@@ -3762,13 +3772,11 @@ Result<MtpDraftResult> mtp_draft(
     const MtpShardedHeadInfo& draft_sh = drafter.shared_draft != nullptr
         ? drafter.shared_draft->sharded_head
         : drafter.sharded_head;
-    const bool draft_topk_ready =
-        draft_executor(drafter).stochastic_topk_scratch.data<uint8_t>() != nullptr &&
-        draft_executor(drafter).stochastic_topk_scratch_bytes > 0u &&
-        target.stochastic_topk_scratch.data<uint8_t>() != nullptr &&
-        target.stochastic_topk_scratch_bytes > 0u;
     const bool coupled_draft =
-        (!coupling_policy.is_auto() || (allow_auto_coupling && draft_topk_ready)) &&
+        (!coupling_policy.is_auto() ||
+         (allow_auto_coupling &&
+          mtp_partitioned_topk_ready(draft_executor(drafter), drafter.sampling.top_k) &&
+          mtp_partitioned_topk_ready(target, drafter.sampling.top_k))) &&
         mtp_coupling_eligible(
             drafter.sampling, coupling_policy, drafter.configured_drafts, draft_sh.enabled,
             drafter.tp_hook != nullptr || !drafter.peers.empty() || !target.tp_schedules.empty(),
@@ -4983,11 +4991,14 @@ bool mtp_drafter_can_draft_now(const MtpDrafter& drafter) noexcept {
            drafter.last_position % kDraftWindowBlockTokens == 0u;
 }
 
-static uint32_t available_drafts(MtpDrafter& drafter, const MtpSpecBatchSlot& slot) {
+static uint32_t requested_slot_drafts(const MtpDrafter& drafter, const MtpSpecBatchSlot& slot) {
     const uint32_t cap =
         slot.precomputed_drafts != nullptr ? drafter.verify_capacity : drafter.num_drafts;
-    const uint32_t requested = slot.use_slot_drafts
-        ? std::min(slot.num_drafts, cap) : cap;
+    return slot.use_slot_drafts ? std::min(slot.num_drafts, cap) : cap;
+}
+
+static uint32_t available_drafts(MtpDrafter& drafter, const MtpSpecBatchSlot& slot) {
+    const uint32_t requested = requested_slot_drafts(drafter, slot);
     if (!drafter.needs_block_align || requested == 0u) return requested;
     if (drafter.window_tokens == 0u || drafter.ring_pages == 0u ||
         drafter.last_position % kDraftWindowBlockTokens != 0u) return 0u;
@@ -5007,7 +5018,8 @@ Status mtp_draft_batch(
     std::span<const MtpSpecBatchSlot> slots,
     std::vector<MtpDraftResult>& plans,
     std::vector<char>& stopped,
-    uint32_t& draft_forwards) {
+    uint32_t& draft_forwards,
+    bool has_copy_override = false) {
     if (context.shared_draft == nullptr) {
         return Status::invalid_state("mtp batch draft needs a shared executor", __FILE__,
                                      __LINE__);
@@ -5190,12 +5202,6 @@ Status mtp_draft_batch(
     const SpecCouplingPolicy coupling_policy = resolve_spec_coupling_policy();
     bool batch_auto_eligible = true;
     if (coupling_policy.is_auto()) {
-        const bool workspaces_ready =
-            executor.stochastic_topk_scratch.data<uint8_t>() != nullptr &&
-            executor.stochastic_topk_scratch_bytes > 0u &&
-            context.target != nullptr &&
-            context.target->stochastic_topk_scratch.data<uint8_t>() != nullptr &&
-            context.target->stochastic_topk_scratch_bytes > 0u;
         std::vector<scheduling::SamplingConfig> non_stopped_samplings;
         non_stopped_samplings.reserve(count);
         for (std::size_t i = 0u; i < count; ++i) {
@@ -5203,8 +5209,10 @@ Status mtp_draft_batch(
             non_stopped_samplings.push_back(slots[i].drafter->sampling);
         }
         batch_auto_eligible =
-            workspaces_ready &&
-            mtp_batch_auto_coupling_eligible(non_stopped_samplings, coupling_policy);
+            mtp_batch_auto_coupling_eligible(non_stopped_samplings, coupling_policy,
+                                             has_copy_override) &&
+            mtp_partitioned_topk_ready(executor, non_stopped_samplings.front().top_k) &&
+            mtp_partitioned_topk_ready(*context.target, non_stopped_samplings.front().top_k);
     }
     bool any_coupled_draft = false;
     for (std::size_t i : active) {
@@ -6242,6 +6250,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
         base_drafts.assign(slots.size(), 0u);
         std::span<const MtpSpecBatchSlot> draft_slots = slots;
         bool all_skip_applied = false;
+        bool has_copy_override = false;
         if (slots.size() == 1u) {
             if (slots[0].matcher != nullptr && slots[0].precomputed_drafts == nullptr &&
                 (slots[0].ignore_eos ||
@@ -6323,6 +6332,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
                     slots[i].matcher->trim_hybrid_copy(copy_preps[i], snapped);
                     skip_total_rows += snapped + 1u;
                 }
+                has_copy_override = skip_slots != 0u;
                 if (skip_slots == active_draft_slots && skip_total_rows <= copy_chunk_cap) {
                     hybrid_slots.assign(slots.begin(), slots.end());
                     for (std::size_t i = 0u; i < slots.size(); ++i) {
@@ -6339,7 +6349,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
             }
         }
         Status drafted = mtp_draft_batch(context, draft_slots, drafts, batch_stopped,
-                                         draft_forwards);
+                                         draft_forwards, has_copy_override);
         if (!drafted.ok()) return drafted;
         if (slots.size() == 1u) {
             if (slots[0].precomputed_drafts == nullptr) {
@@ -6388,7 +6398,8 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
                     continue;
                 }
                 non_stopped_samplings.push_back(slot.drafter->sampling);
-                if (available_drafts(*slot.drafter, slot) > 0u) {
+                if (mtp_drafter_can_draft_now(*slot.drafter) &&
+                    requested_slot_drafts(*slot.drafter, slot) > 0u) {
                     const MtpDrafter& d = *slot.drafter;
                     const MtpShardedHeadInfo& draft_sh = d.shared_draft != nullptr
                         ? d.shared_draft->sharded_head

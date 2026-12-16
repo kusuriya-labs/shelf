@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shelf/kernels/optimized/sampling_common.h>
+#include <shelf/kernels/optimized/sampling_limits.h>
 #include <shelf/runtime/batch/device_batch_context.h>
 
 #include <hip/hip_runtime.h>
@@ -63,12 +64,6 @@ std::size_t stochastic_partitioned_topk_scratch_bytes(
 std::size_t stochastic_partitioned_topk_min_scratch_bytes(
     uint32_t max_outputs,
     uint32_t vocab_size) noexcept;
-
-uint32_t stochastic_partitioned_topk_partitions(
-    uint32_t vocab_size,
-    uint32_t outputs,
-    uint32_t top_k,
-    std::size_t scratch_bytes) noexcept;
 
 hipError_t launch_stochastic_sampling_f32_singleblock(
     const StochasticSamplingF32Args& args,
