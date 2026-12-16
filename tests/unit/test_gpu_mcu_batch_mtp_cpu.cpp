@@ -256,10 +256,14 @@ void test_shadow_ngram_shared_helpers() {
     ng.pending_tokens[1] = 80;
     ng.pending_tokens[2] = 90;
     ng.pending_tokens[3] = 100;
-    ng.pending_count = 7u;
+    ng.pending_tokens[4] = 110;
+    ng.pending_tokens[5] = 120;
+    ng.pending_tokens[6] = 130;
+    ng.pending_tokens[7] = 140;
+    ng.pending_count = 11u;
     mcu::shadow_ngram_ingest_pending(&ng);
-    check(ng.total_tokens == 20u && ng.pending_count == 0u,
-          "shadow ngram ingest_pending clamps count to 4 and clears pending_count");
+    check(ng.total_tokens == 24u && ng.pending_count == 0u,
+          "shadow ngram ingest_pending clamps count to 8 and clears pending_count");
     mcu::shadow_ngram_ingest_pending(nullptr);
 
     mcu::McuShadowNgramState sat = ng;
