@@ -30,13 +30,13 @@
 
 | 項目 | 手段 | 用途 |
 | --- | --- | --- |
-| duration / dispatch 数 / share | rocprofv3 kernel-trace（1 回の run で全 dispatch） | 影響 share の特定 |
-| VGPR / SGPR / LDS / scratch | kernel-trace の資源フィールド | レジスタ圧・occupancy 算定 |
+| duration / dispatch 数 / share | `rocprofv3 --kernel-trace` ＋ `tools/analyze_kernel_isa.py trace`（1 回の run で全 dispatch） | 影響 share の特定 |
+| VGPR / SGPR / LDS / scratch / Waterfall | `tools/analyze_kernel_isa.py resources` および kernel-trace の資源フィールド | レジスタ圧・占有率崖・Waterfall = 0 確認 |
 | grid / workgroup size | kernel-trace | 並列性・wave 飢餓の判定 |
 | 実効転送速度 | 静的 bytes モデル ÷ duration | 律速分類（下記） |
-| occupancy | 資源値からの静的算定 | レバー可否 |
-| 命令クラス / `s_barrier` 数 | コードオブジェクトの disassembly grep | 命令昇格・同期の余地 |
-| host gap（dispatch 間隔） | trace の時間列 | launch 律速の露出度 |
+| occupancy | `tools/analyze_kernel_isa.py resources` による静的算定 | レバー可否 |
+| 命令クラス / WMMA 密度 / `s_barrier` 数 | `tools/analyze_kernel_isa.py loop`（コードオブジェクト逆アセンブリ解析） | 命令昇格・同期・WAIT 削減の余地 |
+| host gap（dispatch 間隔） | `tools/analyze_kernel_isa.py trace` のアイドルギャップ集計 | launch 律速の露出度 |
 
 ### gfx1201 での制約と算定式
 

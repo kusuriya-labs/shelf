@@ -385,7 +385,7 @@ INT8 の重み行列は常駐しない。
 | `use_dense && (n % 256 != 0 \|\| k % 64 != 0)` | **Prefill dense（int32 経路）** | 同じ tile を使えない形状は `decode` 経路の `mul24_gemm` で計算する |
 | `!use_dense`（decode・verify・小行数） | **Decode / 小・中行数（融合・K-split）** | 3 launch: `rotate_quantize` → `mul24_gemm`（`exl3_mul24_gemm_splits` が `rows <= 64` の K 分割数を決定）→ `rotate_out`。さらに下述の projection group 統合と producer / boundary 融合が条件成立時に適用される |
 
-`SHELF_EXL3_PREFILL_MODE=rb32_5_6bpw` を指定すると、K と N が 128 の倍数で作業領域が足りる BF16 出力の dense prefill で、均一の 5・6 ビット重みも入力回転・量子化と融合 GEMM の 2 回の起動で処理する。この経路は K 方向の 128 要素ごとに活性のスケールを使う。既定では、行単位の再量子化を使っていた形状で従来のスケールと生成結果を維持する。
+既定の `SHELF_EXL3_PREFILL_MODE=rb32` では、K と N が 128 の倍数で作業領域が足りる BF16 出力の dense prefill において、均一の 4・5・6 ビット重みを入力回転・量子化と融合 GEMM の 2 回の起動で処理する（K 方向の 128 要素ごとに活性スケールを適用）。均一の 5・6 ビット重みを行単位の再量子化経路へ戻す場合は `SHELF_EXL3_PREFILL_MODE=rb32_4bpw` を指定する。
 
 - **prefill tile の重み平面**: `recon_super64` が `(n tile, 64-K)` ごとに 1 KiB を書き、1 lane の 32 B が
   4 個の k16 フラグメントになる。GEMM は重みを LDS に置かずレジスタへ直読みし、活性だけを 64-K

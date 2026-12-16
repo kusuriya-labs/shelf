@@ -44,7 +44,7 @@ ROCR_VISIBLE_DEVICES=GPU-0 build/shelf-compute hy4 generate \
 
 ## EXL3-INT8 prefill
 
-gfx1201 の EXL3-INT8（mul24）は、256 行以上の 4 bit prefill を既定（`SHELF_EXL3_PREFILL_MODE=rb32`）で次の融合経路で計算する。
+gfx1201 の EXL3-INT8（mul24）は、256 行以上の 4・5・6 bit prefill を既定（`SHELF_EXL3_PREFILL_MODE=rb32`）で次の融合経路で計算する。
 
 - **プロデューサ融合（A3）**: Residual Add + RMSNorm（最大 3 平面同時）・SwiGLU・GDN norm/gate・Full Attention `sigmoid * mul` を、入力 Hadamard 回転および INT8 量子化（128 要素ブロック単位のスケール `Sa`）と 1 起動に融合する。
 - **融合 GEMM（`8a8_rb32_gemmd`）**: オンデマンド重みデコード＋128 要素ブロック INT8 スケール直接適用＋出力 H128 回転・`svh` スケール・BF16 書き出しを単一カーネルで実行し、従来の `rowprepare`・`recon_x4`・`flagged gemm`・`rotate_out_i32`・`reset_slots` の分離起動を省く。

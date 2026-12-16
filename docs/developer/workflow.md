@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 文書のみ | 相対リンクと見出しへのリンクを確認し、オプション・環境変数・スクリプトのパスを実装と照合する。`git diff --check` で空白の不備を調べる | 変更したコマンドを実行し、手順を再現する |
 | CPU 側の処理（CLI・スケジューラー・サーバー・量子化器など） | Release ビルドで警告を増やさず、必須の CPU テストと関連する Python テストを通す。CLI 変更時は[オプション表を同期する](#5-検証時の注意点) | 境界処理や状態遷移にはサニタイザーを使う。サーバー変更時は `tests/server/run_server_regression.py` で回帰を調べる |
-| GPU カーネル・GPU を使う量子化処理 | Release ビルドで警告を増やさず、カーネルの資源検査と[必須テスト一式](testing.md#required-acceptance)を通す | `rocprofv3` で律速箇所を特定し、実モデルで KLD と出力 ID を確認する |
+| GPU カーネル・GPU を使う量子化処理 | Release ビルドで警告を増やさず、カーネルの資源・静的 ISA 検査（スピル 0・Waterfall 0）と[必須テスト一式](testing.md#required-acceptance)を通す | `tools/analyze_kernel_isa.py`（`loop` / `trace`）と `rocprofv3` で律速箇所・ISA 証跡を確認し、実モデルで KLD と出力 ID を確認する |
 | GPU-MCU・協調カーネル | GPU の必須項目に加え、[CPU での事前検査](testing.md#gpu-mcu-の完全-cpu-事前防御ゲート)を通し、[上流実装規約](#gpu-mcu-と-aql-の上流実装規約)を守る。協調カーネルや常駐 AQL を使う新規 GPU テストに `RESOURCE_LOCK qwen4_megakernel` を設定する | サニタイザーで検査し、形式検証の対象を変更した場合は Lean 4 で証明を再確認する |
 | 投機デコード | GPU の必須項目に加え、ロールバックと状態の整合性を検証する | 実モデルで受理数、出力 ID、KLD、終了時のリソース使用数を確認する |
 
@@ -39,13 +39,16 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build --parallel
 ```
 
-### カーネルの資源検査
+### カーネルの資源検査・静的 ISA 診断
 
-製品用 GPU カーネルで VGPR と SGPR のスピル数および `private_segment_fixed_size` が 0、`uses_dynamic_stack` が偽であることを確認する。
+製品用 GPU カーネルで VGPR と SGPR のスピル数および `private_segment_fixed_size` が 0、`uses_dynamic_stack` が偽であることを確認する。併せて `tools/analyze_kernel_isa.py resources` で VGPR・SGPR・LDS の使用量、占有率の段差（occupancy cliff）、および全カーネルで **Waterfall = 0** であることを検証する（`gfx1201` / `gfx1200` 両アーキテクチャ対応）。
 
 ```bash
 python3 tools/check_kernel_spills.py --build-dir build
+python3 tools/analyze_kernel_isa.py resources --build-dir build --sort waterfall
 ```
+
+`--filter '<正規表現>'` で変更対象のカーネル群に絞り込める。単一の `.hip.o` や実行ファイル、`.hsaco` を直接渡すこともできる。ツール自体の回帰確認は `pytest tests/python/test_analyze_kernel_isa.py` で行う。
 
 ### GPU-MCU・協調カーネルの静的検査
 
@@ -119,7 +122,21 @@ CTEST_PARALLEL_LEVEL=1 python3 tests/run_required_acceptance.py --build-dir buil
 
 ### カーネル最適化の前後
 
-着手前に `rocprofv3` のトレースで対象カーネルが全体の処理時間に占める割合を調べる。転送バイト数と実行時間から実効帯域を見積もり、[律速の分類](kernel_optimization_and_fusion.md#2-律速の-4-分類)に沿って改善方法を選ぶ。最適化後は[正しさと性能の検証手順](kernel_optimization_and_fusion.md#5--検証ゲート)に従い、実モデルで効果を確かめる。
+プロファイル駆動の最適化と ISA 証跡の確認は、`rocprofv3` と `tools/analyze_kernel_isa.py`（`trace` / `loop` / `resources`）を組み合わせて進める。
+
+1. **実行トレース集計とアイドルギャップ分析（`trace`）**: 着手前に `rocprofv3 --kernel-trace --output-format csv` で取得したトレースへ `analyze_kernel_isa.py trace` を適用し、定常実行窓におけるカーネル別の実行時間・占有率（share）・起動回数およびディスパッチ間のアイドルギャップ（launch 隙間）上位ペアを特定する。
+
+```bash
+python3 tools/analyze_kernel_isa.py trace <trace_path> --split-gap-ms 0.4 --burst -1 --top 30 --top-gaps 15
+```
+
+2. **ホットループの静的 ISA 診断（`loop`）**: 対象カーネルについて、転送バイト数と実行時間から実効帯域を見積もり[律速の分類](kernel_optimization_and_fusion.md#2-律速の-4-分類)を確定したうえで、`analyze_kernel_isa.py loop` により内側 K ループの WMMA 密度および VALU / LDS / VMEM / WAIT / BAR 比率を抽出する。最適化の前後で同じコマンドを実行し、命令構成の変化と `resources` の VGPR・LDS・占有率・Waterfall = 0 を突き合わせる。
+
+```bash
+python3 tools/analyze_kernel_isa.py loop --build-dir build --kernel '<pattern>'
+```
+
+WMMA 以外のループ（要素演算・結合・正規化など）を診断する場合は `--anchor '<命令パターン>'` や `--all-loops` を指定する。なお、メモリ帯域律速のカーネルでは占有率を下げる二重バッファリングや空データへの無条件展開が逆効果になりやすいため、静的 ISA 指標だけで採否を決めず、[正しさと性能の検証手順](kernel_optimization_and_fusion.md#5--検証ゲート)に従って実モデルの交互計測と `trace` で効果を確かめる。
 
 ## 4. 独立レビュー（推奨）
 
