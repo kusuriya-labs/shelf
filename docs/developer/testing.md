@@ -293,7 +293,10 @@ GPU を論理 VRAM で予約してから実行する。予約できないまま�
 
 ### Qwen4-35B のメガカーネル試験
 
-`test_qwen4_35b_megakernel` と `test_qwen4_flashnext_megakernel` は、同じ GPU でグリッド全体の同期が競合するのを避けるため、CTest の `RESOURCE_LOCK qwen4_megakernel` を共有する。並列実行時もこの 2 件は同時に起動しない。
+`test_qwen4_35b_megakernel`、`test_qwen4_flashnext_megakernel`、`test_qwen4_35b_hc_parity_gpu` は、同じ GPU でグリッド全体の同期が競合するのを避けるため、CTest の `RESOURCE_LOCK qwen4_megakernel` を共有する。
+
+`test_qwen4_35b_hc_parity_gpu` は協調カーネルの起動ごとにホスト側から同期カウンターをゼロに戻す。
+BF16 と Int8W32 の重みで 1、2、3、4、5、6、8、16 行の HC 出力を CPU 参照値と比較し、非有限値も失敗とする。
 
 `test_qwen4_35b_megakernel` は TP、単一リクエスト、複数リクエストの検証、
 バッチ処理を別プロセスで順に実行する。各プロセスの終了時に HIP の資源を解放し、

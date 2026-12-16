@@ -96,11 +96,6 @@ __global__ __launch_bounds__(256) void kernel_hc_parity(HcTestArgs a) {
     const uint32_t cta = blockIdx.x;
     const uint32_t tid = threadIdx.x;
     uint64_t next_epoch = 0ull;
-    if (tid == 0u && cta == 0u) {
-        a.ctrl->arrival = 0ull;
-        a.ctrl->flag = 0ull;
-    }
-    grid_barrier(a.ctrl, next_epoch, tid);
 
     if (a.mode == 0u) {
         hc_inject_partials_vec_m(
@@ -364,6 +359,10 @@ int main() {
                 ka.m_count = m_count;
                 ka.mode = mode;
 
+                // 他の CTA が先に到着しても加算を失わないよう、起動前に初期化する。
+                if (!ctx.check(hipMemset(d_ctrl, 0, sizeof(*d_ctrl)) == hipSuccess, "reset grid barrier")) {
+                    break;
+                }
                 void* kargs[] = {&ka};
                 const hipError_t lerr = hipLaunchCooperativeKernel(
                     reinterpret_cast<const void*>(&kernel_hc_parity),
@@ -378,11 +377,13 @@ int main() {
                 ctx.check(hipMemcpy(got_mix.data(), d_mixed_out, got_mix.size() * sizeof(bf16_t),
                                     hipMemcpyDeviceToHost) == hipSuccess, "D2H mixed");
 
+                bool finite = true;
                 double inj_max_abs = 0.0;
                 for (uint32_t m = 0u; m < m_count; ++m) {
                     for (uint32_t r = 0u; r < 4u; ++r) {
                         const double g = host_bf16_to_f32(got_inj[m * 256u + r]);
                         const double e = ref.inject[m * 4u + r];
+                        finite = finite && std::isfinite(g) && std::isfinite(e);
                         inj_max_abs = std::max(inj_max_abs, std::abs(g - e));
                     }
                 }
@@ -395,6 +396,7 @@ int main() {
                     for (uint32_t i = 0u; i < kH; ++i) {
                         const float g = host_bf16_to_f32(got_mix[m * kH + i]);
                         const float e = ref.mixed[m * kH + i];
+                        finite = finite && std::isfinite(g) && std::isfinite(e);
                         const double d = std::abs(double(g) - double(e));
                         if (d > mix_max_abs) {
                             mix_max_abs = d;
@@ -412,6 +414,7 @@ int main() {
                 std::printf("[HC m=%u fmt=%s mode=%s] inj_max=%.6f mix_max=%.6f rel_l2=%.6f worst=(m=%u,i=%u got=%.5f ref=%.5f)\n",
                             m_count, is_i8 ? "Int8W32" : "BF16", mname,
                             inj_max_abs, mix_max_abs, rel_l2, worst_m, worst_i, worst_got, worst_ref);
+                ctx.check(finite, "HC outputs and reference are finite");
                 ctx.check(inj_max_abs <= 0.005, "HC inject parity vs F32 ref");
                 ctx.check(mix_max_abs <= 0.01 && rel_l2 <= 0.001, "HC mixed parity vs F32 ref");
             }
