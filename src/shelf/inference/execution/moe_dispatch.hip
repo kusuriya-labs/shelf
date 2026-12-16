@@ -861,7 +861,7 @@ Result<OptimizedLaunchResult> try_launch_moe_plan_scan_scatter(
     static const bool enabled = std::getenv("SHELF_DISABLE_MOE_SCAN_SCATTER") == nullptr &&
         std::getenv("SHELF_OP_DUMP") == nullptr && std::getenv("SHELF_OP_SYNC") == nullptr;
     if (!enabled || ctx.value_trace || ctx.layer_override_count) return kNone;
-    if (ctx.actual_rows > ::shelf::kernel::kMoeSlotTileTokens) return kNone;
+    if (ctx.actual_rows > ::shelf::kernel::kMoeSlotTileTokens * 4u) return kNone;
     if (index + 1u >= end) return kNone;
     const auto& scan_b = program.dispatches[index];
     const auto& scatter_b = program.dispatches[index + 1u];

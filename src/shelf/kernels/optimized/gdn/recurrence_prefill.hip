@@ -872,27 +872,27 @@ struct alignas(16) ScanLdsZd {
     _Float16 zl[kSV][kCP];
 };
 
+struct alignas(16) ScanLdsInlineFallback {
+    float red[4][kSV];
+    float q[kD];
+    float k[kD];
+    float d;
+    float beta;
+};
+
 template <bool kHiPrec>
 struct alignas(16) ScanLds {
     _Float16 k[kC][kKP];
     union {
         ScanLdsSt<kHiPrec> st;
         ScanLdsZd zd;
+        ScanLdsInlineFallback fb;
     };
     float eG[kC];
     float B[kC];
     float dG[kC];
     float eg;
     uint32_t nonfinite;
-};
-
-struct alignas(16) ScanLdsFallback {
-    float S[kD][kSV];
-    float red[4][kSV];
-    float q[kD];
-    float k[kD];
-    float d;
-    float beta;
 };
 
 struct ScanPrefetch {
@@ -907,9 +907,6 @@ __device__ __forceinline__ void gdn_prefill_scan_impl(const GdnRecurrenceArgs& a
     const uint32_t nvh = a.num_v_heads;
     const uint32_t KH = a.key_heads;
     const WsView ws = ws_view<kHiPrec>(wsa.base, nvh, KH, wsa.ws_rows, wsa.scan_blocks);
-    if (threadIdx.x == 0u) {
-        ws.nf_chunk[blockIdx.x] = 0u;
-    }
     const uint32_t vgroups = hv / kSV;
     const uint32_t vg = blockIdx.x % vgroups;
     const uint32_t vh = (blockIdx.x / vgroups) % nvh;
@@ -973,6 +970,7 @@ __device__ __forceinline__ void gdn_prefill_scan_impl(const GdnRecurrenceArgs& a
 
     ScanPrefetch pf;
     load(pf, local_begin);
+    uint32_t fail_local0 = UINT32_MAX;
     for (uint32_t local0 = local_begin; local0 < local_end; local0 += kC) {
         const uint32_t nval = local_end - local0 < kC ? local_end - local0 : kC;
         const uint32_t abs0 = row_begin + local0;
@@ -1055,6 +1053,13 @@ __device__ __forceinline__ void gdn_prefill_scan_impl(const GdnRecurrenceArgs& a
         }
         detail::lds_barrier();
 
+        auto zh_row = [&](uint32_t idx) -> _Float16* {
+            return &s.zd.zh[idx][0];
+        };
+        auto zl_row = [&](uint32_t idx) -> _Float16* {
+            return &s.zd.zl[idx][0];
+        };
+
         #pragma unroll
         for (uint32_t j = 0u; j < 2u; ++j) {
             float z[8];
@@ -1067,8 +1072,8 @@ __device__ __forceinline__ void gdn_prefill_scan_impl(const GdnRecurrenceArgs& a
             }
             const Frag2f zf = split(z);
             bad |= h8_bad(zf.h) | h8_bad(zf.l);
-            *reinterpret_cast<h8*>(&s.zd.zh[(nt0 + j) * 16u + lo][16u * mt + 8u * hi]) = zf.h;
-            *reinterpret_cast<h8*>(&s.zd.zl[(nt0 + j) * 16u + lo][16u * mt + 8u * hi]) = zf.l;
+            *reinterpret_cast<h8*>(zh_row((nt0 + j) * 16u + lo) + 16u * mt + 8u * hi) = zf.h;
+            *reinterpret_cast<h8*>(zl_row((nt0 + j) * 16u + lo) + 16u * mt + 8u * hi) = zf.l;
         }
         detail::lds_barrier();
 
@@ -1082,8 +1087,8 @@ __device__ __forceinline__ void gdn_prefill_scan_impl(const GdnRecurrenceArgs& a
             bad |= h8_bad(ath) | h8_bad(atl);
             #pragma unroll
             for (uint32_t j = 0u; j < 2u; ++j) {
-                const h8 bzh = frag(&s.zd.zh[(nt0 + j) * 16u + lo][0], kk, hi);
-                const h8 bzl = frag(&s.zd.zl[(nt0 + j) * 16u + lo][0], kk, hi);
+                const h8 bzh = frag(zh_row((nt0 + j) * 16u + lo), kk, hi);
+                const h8 bzl = frag(zl_row((nt0 + j) * 16u + lo), kk, hi);
                 D[j] = wmma(ath, bzh, D[j]);
                 D[j] = wmma(ath, bzl, D[j]);
                 D[j] = wmma(atl, bzh, D[j]);
@@ -1099,14 +1104,14 @@ __device__ __forceinline__ void gdn_prefill_scan_impl(const GdnRecurrenceArgs& a
                 for (int e = 0; e < 8; ++e) dv[e] = D[j][e];
                 const Frag2f df = split(dv);
                 bad |= h8_bad(df.h) | h8_bad(df.l);
-                *reinterpret_cast<h8*>(&s.zd.zh[(nt0 + j) * 16u + lo][16u * mt + 8u * hi]) = df.h;
-                *reinterpret_cast<h8*>(&s.zd.zl[(nt0 + j) * 16u + lo][16u * mt + 8u * hi]) = df.l;
+                *reinterpret_cast<h8*>(zh_row((nt0 + j) * 16u + lo) + 16u * mt + 8u * hi) = df.h;
+                *reinterpret_cast<h8*>(zl_row((nt0 + j) * 16u + lo) + 16u * mt + 8u * hi) = df.l;
             } else {
                 h8 dh;
                 #pragma unroll
                 for (int e = 0; e < 8; ++e) dh[e] = static_cast<_Float16>(D[j][e]);
                 bad |= h8_bad(dh);
-                *reinterpret_cast<h8*>(&s.zd.zh[(nt0 + j) * 16u + lo][16u * mt + 8u * hi]) = dh;
+                *reinterpret_cast<h8*>(zh_row((nt0 + j) * 16u + lo) + 16u * mt + 8u * hi) = dh;
             }
         }
         detail::lds_barrier();
@@ -1120,8 +1125,8 @@ __device__ __forceinline__ void gdn_prefill_scan_impl(const GdnRecurrenceArgs& a
                 bad |= h8_bad(ascl);
                 #pragma unroll
                 for (uint32_t j = 0u; j < 2u; ++j) {
-                    const h8 bdh = frag(&s.zd.zh[(nt0 + j) * 16u + lo][0], kk, hi);
-                    const h8 bdl = frag(&s.zd.zl[(nt0 + j) * 16u + lo][0], kk, hi);
+                    const h8 bdh = frag(zh_row((nt0 + j) * 16u + lo), kk, hi);
+                    const h8 bdl = frag(zl_row((nt0 + j) * 16u + lo), kk, hi);
                     O[j] = wmma(asc, bdh, O[j]);
                     O[j] = wmma(asc, bdl, O[j]);
                     O[j] = wmma(ascl, bdh, O[j]);
@@ -1129,7 +1134,7 @@ __device__ __forceinline__ void gdn_prefill_scan_impl(const GdnRecurrenceArgs& a
             } else {
                 #pragma unroll
                 for (uint32_t j = 0u; j < 2u; ++j) {
-                    O[j] = wmma(asc, frag(&s.zd.zh[(nt0 + j) * 16u + lo][0], kk, hi), O[j]);
+                    O[j] = wmma(asc, frag(zh_row((nt0 + j) * 16u + lo), kk, hi), O[j]);
                 }
             }
         }
@@ -1142,10 +1147,7 @@ __device__ __forceinline__ void gdn_prefill_scan_impl(const GdnRecurrenceArgs& a
         if (bad != 0u) atomicOr(&s.nonfinite, 1u);
         detail::lds_barrier();
         if (s.nonfinite != 0u) {
-            if (tid == 0u) {
-                ws.nf_chunk[blockIdx.x] = local0 + 1u;
-                __atomic_store_n(ws.nf_any, 1u, __ATOMIC_RELAXED);
-            }
+            fail_local0 = local0;
             break;
         }
 
@@ -1169,11 +1171,11 @@ __device__ __forceinline__ void gdn_prefill_scan_impl(const GdnRecurrenceArgs& a
             for (uint32_t e = 0u; e < 8u; ++e) S[t][e] *= egv;
         #pragma unroll 1
         for (uint32_t kk = 0u; kk < kC / 16u; ++kk) {
-            const h8 b0 = frag(&s.zd.zh[nt0 * 16u + lo][0], kk, hi);
-            const h8 b1 = frag(&s.zd.zh[(nt0 + 1u) * 16u + lo][0], kk, hi);
+            const h8 b0 = frag(zh_row(nt0 * 16u + lo), kk, hi);
+            const h8 b1 = frag(zh_row((nt0 + 1u) * 16u + lo), kk, hi);
             if constexpr (kHiPrec) {
-                const h8 b0l = frag(&s.zd.zl[nt0 * 16u + lo][0], kk, hi);
-                const h8 b1l = frag(&s.zd.zl[(nt0 + 1u) * 16u + lo][0], kk, hi);
+                const h8 b0l = frag(zl_row(nt0 * 16u + lo), kk, hi);
+                const h8 b1l = frag(zl_row((nt0 + 1u) * 16u + lo), kk, hi);
                 #pragma unroll
                 for (uint32_t ki = 0u; ki < 2u; ++ki) {
                     const uint32_t kcol = (kt0 + ki) * 16u + lo;
@@ -1226,6 +1228,65 @@ __device__ __forceinline__ void gdn_prefill_scan_impl(const GdnRecurrenceArgs& a
             #pragma unroll
             for (uint32_t e = 0u; e < 8u; ++e) sp[static_cast<size_t>(e) * hv] = S[ki * 2u + vj][e];
         }
+
+    if (fail_local0 != UINT32_MAX) {
+        __threadfence_block();
+        detail::lds_barrier();
+        const uint32_t col = tid & 63u;
+        const uint32_t grp = tid >> 6u;
+        const uint32_t k_off = grp * 32u;
+        const uint32_t out_col = vh * hv + v0 + col;
+        const float dt_bias = bf2f(a.dt_bias + vh);
+        const float neg_exp_a_log = -__expf(bf2f(a.a_log + vh));
+        for (uint32_t local0 = fail_local0; local0 < local_end; local0 += kC) {
+            const uint32_t nval = local_end - local0 < kC ? local_end - local0 : kC;
+            const uint32_t abs0 = row_begin + local0;
+            #pragma unroll 1
+            for (uint32_t t = 0u; t < nval; ++t) {
+                const size_t row = static_cast<size_t>(abs0 + t);
+                if (tid < kD) {
+                    s.fb.q[tid] = a.q[row * a.q_row_stride + static_cast<size_t>(kh) * kD + tid];
+                    s.fb.k[tid] = a.k[row * a.k_row_stride + static_cast<size_t>(kh) * kD + tid];
+                }
+                if (tid == 0u) {
+                    const float av = bf2f(a.a + row * a.a_row_stride + vh);
+                    const float bv = bf2f(a.b + row * a.b_row_stride + vh);
+                    s.fb.beta = 1.0f / (1.0f + __expf(-bv));
+                    s.fb.d = __expf(neg_exp_a_log * __logf(1.0f + __expf(av + dt_bias)));
+                }
+                detail::lds_barrier();
+                const float decay = s.fb.d;
+                const float beta = s.fb.beta;
+                float kv_part = 0.0f;
+                #pragma unroll 1
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    const uint32_t k_idx = k_off + i;
+                    kv_part += state_head[static_cast<size_t>(k_idx) * hv + v0 + col] * decay * s.fb.k[k_idx];
+                }
+                s.fb.red[grp][col] = kv_part;
+                detail::lds_barrier();
+                const float kv = s.fb.red[0][col] + s.fb.red[1][col] + s.fb.red[2][col] + s.fb.red[3][col];
+                detail::lds_barrier();
+                const float vv = bf2f(a.v + row * a.v_row_stride + out_col);
+                const float delta = (vv - kv) * beta;
+                float o_part = 0.0f;
+                #pragma unroll 1
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    const uint32_t k_idx = k_off + i;
+                    const float s_new = state_head[static_cast<size_t>(k_idx) * hv + v0 + col] * decay + s.fb.k[k_idx] * delta;
+                    state_head[static_cast<size_t>(k_idx) * hv + v0 + col] = s_new;
+                    o_part += s_new * s.fb.q[k_idx];
+                }
+                s.fb.red[grp][col] = o_part;
+                detail::lds_barrier();
+                if (grp == 0u) {
+                    a.output[row * a.output_row_stride + out_col] =
+                        s.fb.red[0][col] + s.fb.red[1][col] + s.fb.red[2][col] + s.fb.red[3][col];
+                }
+                detail::lds_barrier();
+            }
+        }
+    }
 }
 
 extern "C" __global__ __launch_bounds__(128, 6)
@@ -1246,110 +1307,6 @@ void shelf_gdn_prefill_scan(GdnRecurrenceArgs a, Ws wsa) {
 extern "C" __global__ __launch_bounds__(256)
 void shelf_gdn_prefill_scan_hp(GdnRecurrenceArgs a, Ws wsa) {
     gdn_prefill_scan_impl<true>(a, wsa);
-}
-
-extern "C" __global__ __launch_bounds__(256)
-void shelf_gdn_prefill_fallback(GdnRecurrenceArgs a, Ws wsa) {
-    const uint32_t* nf_any = reinterpret_cast<const uint32_t*>(wsa.base);
-    if (*nf_any == 0u) return;
-    const uint32_t fail_tag = nf_any[1u + blockIdx.x];
-    if (fail_tag == 0u) return;
-    const uint32_t fail_local0 = fail_tag - 1u;
-
-    const uint32_t hv = a.head_v;
-    const uint32_t nvh = a.num_v_heads;
-    const uint32_t KH = a.key_heads;
-    const uint32_t vgroups = hv / kSV;
-    const uint32_t vg = blockIdx.x % vgroups;
-    const uint32_t vh = (blockIdx.x / vgroups) % nvh;
-    const uint32_t r = blockIdx.x / (vgroups * nvh);
-    uint32_t row_begin = 0u, row_count = 0u, slot = 0u;
-    if (!request_rows(a, r, row_begin, row_count, slot)) return;
-    const uint32_t local_begin = wsa.seg * wsa.seg_rows;
-    if (local_begin >= row_count || fail_local0 < local_begin) return;
-    const uint32_t local_end =
-        row_count - local_begin < wsa.seg_rows ? row_count : local_begin + wsa.seg_rows;
-    if (fail_local0 >= local_end) return;
-
-    const uint32_t kh = vh / (nvh / KH);
-    const uint32_t v0 = vg * kSV;
-    const uint32_t tid = threadIdx.x;
-    const uint32_t col = tid & 63u;
-    const uint32_t grp = tid >> 6u;
-    const uint32_t k_off = grp * 32u;
-    const uint32_t out_col = vh * hv + v0 + col;
-    const float dt_bias = bf2f(a.dt_bias + vh);
-    const float neg_exp_a_log = -__expf(bf2f(a.a_log + vh));
-
-    ::shelf::state::GdnStateScalar* state_head = a.recurrent_state
-        + static_cast<uint64_t>(slot) * a.recurrent_slot_stride
-        + static_cast<uint64_t>(a.state_index) * a.recurrent_layer_stride
-        + static_cast<uint64_t>(vh) * kD * hv;
-
-    __shared__ ScanLdsFallback fb;
-    #pragma unroll 1
-    for (uint32_t i = 0u; i < 32u; ++i) {
-        const uint32_t k_idx = k_off + i;
-        fb.S[k_idx][col] = state_head[static_cast<size_t>(k_idx) * hv + v0 + col];
-    }
-    detail::lds_barrier();
-
-    for (uint32_t local0 = fail_local0; local0 < local_end; local0 += kC) {
-        const uint32_t nval = local_end - local0 < kC ? local_end - local0 : kC;
-        const uint32_t abs0 = row_begin + local0;
-        #pragma unroll 1
-        for (uint32_t t = 0u; t < nval; ++t) {
-            const size_t row = static_cast<size_t>(abs0 + t);
-            if (tid < kD) {
-                fb.q[tid] = a.q[row * a.q_row_stride + static_cast<size_t>(kh) * kD + tid];
-                fb.k[tid] = a.k[row * a.k_row_stride + static_cast<size_t>(kh) * kD + tid];
-            }
-            if (tid == 0u) {
-                const float av = bf2f(a.a + row * a.a_row_stride + vh);
-                const float bv = bf2f(a.b + row * a.b_row_stride + vh);
-                fb.beta = 1.0f / (1.0f + __expf(-bv));
-                fb.d = __expf(neg_exp_a_log * __logf(1.0f + __expf(av + dt_bias)));
-            }
-            detail::lds_barrier();
-
-            const float decay = fb.d;
-            const float beta = fb.beta;
-            float kv_part = 0.0f;
-            #pragma unroll 1
-            for (uint32_t i = 0u; i < 32u; ++i) {
-                kv_part += fb.S[k_off + i][col] * decay * fb.k[k_off + i];
-            }
-            fb.red[grp][col] = kv_part;
-            detail::lds_barrier();
-
-            const float kv = fb.red[0][col] + fb.red[1][col] + fb.red[2][col] + fb.red[3][col];
-            detail::lds_barrier();
-            const float vv = bf2f(a.v + row * a.v_row_stride + out_col);
-            const float delta = (vv - kv) * beta;
-            float o_part = 0.0f;
-            #pragma unroll 1
-            for (uint32_t i = 0u; i < 32u; ++i) {
-                const uint32_t k_idx = k_off + i;
-                const float s_new = fb.S[k_idx][col] * decay + fb.k[k_idx] * delta;
-                fb.S[k_idx][col] = s_new;
-                o_part += s_new * fb.q[k_idx];
-            }
-            fb.red[grp][col] = o_part;
-            detail::lds_barrier();
-
-            if (grp == 0u) {
-                a.output[row * a.output_row_stride + out_col] =
-                    fb.red[0][col] + fb.red[1][col] + fb.red[2][col] + fb.red[3][col];
-            }
-            detail::lds_barrier();
-        }
-    }
-
-    #pragma unroll 1
-    for (uint32_t i = 0u; i < 32u; ++i) {
-        const uint32_t k_idx = k_off + i;
-        state_head[static_cast<size_t>(k_idx) * hv + v0 + col] = fb.S[k_idx][col];
-    }
 }
 
 }
@@ -1448,8 +1405,6 @@ hipError_t launch_gdn_recurrence_prefill_chunked(const GdnRecurrenceArgs& a,
         }
         err = hipGetLastError();
         if (err != hipSuccess) break;
-        p::shelf_gdn_prefill_fallback<<<scan_grid, 256u, 0, stream>>>(a, ws);
-        err = hipGetLastError();
     }
     if (!borrowed) {
         const hipError_t freed = hipFreeAsync(scratch, stream);

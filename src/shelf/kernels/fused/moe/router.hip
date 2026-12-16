@@ -616,9 +616,48 @@ __global__ void __launch_bounds__(kScanThreads) moe_slot_scan_scatter_kernel(
         hit_count, miss_slot, miss_rows, miss_base, miss_count, hit_expert_group_begin,
         miss_expert_group_begin, experts, tiles, group_capacity);
     __syncthreads();
-    moe_slot_scatter_body(
-        sel_expert, tile_base, expert_row_begin, expert_group_begin, row_token, slot_row_of,
-        rows, experts, top_k, 1u);
+    __shared__ uint32_t s_first[kMoeRouterMaxExperts];
+    __shared__ uint32_t s_group[kMoeRouterMaxExperts];
+    __shared__ uint32_t s_tbase[8][kMoeRouterMaxExperts];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    for (uint32_t e = tid; e < experts; e += kScanThreads) {
+        s_first[e] = expert_row_begin[e];
+        s_group[e] = expert_group_begin[e];
+    }
+    __syncthreads();
+    for (uint32_t tl_base = 0u; tl_base < tiles; tl_base += 8u) {
+        const uint32_t tl = tl_base + wave;
+        if (tl < tiles) {
+            for (uint32_t e = lane; e < experts; e += 32u) {
+                s_tbase[wave][e] = tile_base[static_cast<size_t>(e) * tiles + tl];
+            }
+        }
+        __syncthreads();
+        if (tl < tiles) {
+            const uint32_t t_begin = tl * kMoeSlotTileTokens;
+            const uint32_t t_end =
+                t_begin + kMoeSlotTileTokens < rows ? t_begin + kMoeSlotTileTokens : rows;
+            for (uint32_t t = t_begin; t < t_end; ++t) {
+                if (lane < top_k) {
+                    const size_t j = static_cast<size_t>(t) * top_k + lane;
+                    const int32_t sel = sel_expert[j];
+                    if (sel < 0) {
+                        slot_row_of[j] = sel;
+                        continue;
+                    }
+                    const uint32_t e = static_cast<uint32_t>(sel);
+                    const uint32_t slot = atomicAdd(&s_tbase[wave][e], 1u);
+                    const uint32_t rank = slot - s_first[e];
+                    const uint32_t row = (s_group[e] + rank / kGroupRows) * kGroupRows + rank % kGroupRows;
+                    row_token[row] = static_cast<int32_t>(t);
+                    slot_row_of[j] = static_cast<int32_t>(row);
+                }
+            }
+        }
+        __syncthreads();
+    }
 }
 
 __device__ __forceinline__ void moe_one_row_router_body(
@@ -1392,13 +1431,13 @@ hipError_t launch_moe_slot_scan_scatter_split(
         return hipErrorInvalidValue;
     if (top_k == 0u || top_k > kMoeRouterMaxTopK || top_k > experts)
         return hipErrorInvalidValue;
-    if (moe_slot_tile_count(rows) != 1u) return hipErrorNotSupported;
+    const uint32_t tiles = moe_slot_tile_count(rows);
     const uint32_t group_capacity = moe_group_count_upper_bound(rows, experts, top_k);
     moe_slot_scan_scatter_kernel<<<1, kScanThreads, 0, stream>>>(
         tile_counts, expert_row_begin, tile_base, expert_group_begin, group_expert, group_rows,
         group_count, row_token, expert_slot, hit_slot, hit_rows, hit_base, hit_count,
         miss_slot, miss_rows, miss_base, miss_count, hit_expert_group_begin,
-        miss_expert_group_begin, experts, 1u, group_capacity, sel_expert, slot_row_of, rows,
+        miss_expert_group_begin, experts, tiles, group_capacity, sel_expert, slot_row_of, rows,
         top_k);
     return hipGetLastError();
 }

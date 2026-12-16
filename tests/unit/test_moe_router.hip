@@ -705,7 +705,7 @@ void check_fused_scan_scatter(Buffers& b, hipStream_t stream) {
         host_slot[e] = e < kVram ? static_cast<int32_t>(e)
                                  : -1 - static_cast<int32_t>(e - kVram);
     h2d(slot_map, host_slot);
-    for (const uint32_t rows : {1u, 7u, 16u, kMoeSlotTileTokens}) {
+    for (const uint32_t rows : {1u, 7u, 16u, kMoeSlotTileTokens, kMoeSlotTileTokens + 1u, 2048u}) {
         const std::vector<float> logits = make_logits(rows, kExperts, kTopK, 91u + rows, false);
         h2d(b.logits, logits);
         PlanSnapshot split{}, fused{};
@@ -729,14 +729,6 @@ void check_fused_scan_scatter(Buffers& b, hipStream_t stream) {
                   split.miss_base == fused.miss_base && split.miss_count == fused.miss_count,
               tag + ": miss planes match");
     }
-    const uint32_t wide_rows = kMoeSlotTileTokens + 1u;
-    check(launch_moe_slot_scan_scatter_split(
-              b.tile_counts, b.expert_row_begin, b.tile_base, b.expert_group_begin,
-              b.group_expert, b.group_rows, b.group_count, b.row_token, slot_map, nullptr,
-              nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-              b.sel_expert, b.slot_row_of, wide_rows, kExperts, kTopK, stream) ==
-              hipErrorNotSupported,
-          tag + ": a row count that needs several tiles is rejected");
     shelf::gpu::discard_cleanup_result(hipFree(slot_map));
 }
 
@@ -1088,7 +1080,7 @@ int main() {
     if (hipStreamCreate(&stream) != hipSuccess)
         return 1;
 
-    constexpr uint32_t kMaxRows = 512u;
+    constexpr uint32_t kMaxRows = 2048u;
     constexpr uint32_t kMaxExperts = kMoeRouterMaxExperts;
     constexpr uint32_t kMaxTopK = 8u;
     const uint32_t max_tiles = moe_slot_tile_count(kMaxRows);
