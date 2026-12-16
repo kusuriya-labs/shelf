@@ -136,7 +136,8 @@ def reject_unsupported(body: dict) -> None:
     allowed = {
         "model", "messages", "tools", "tool_choice", "stream", "stream_options",
         "max_tokens", "max_completion_tokens", "temperature", "top_p", "min_p",
-        "top_k", "seed", "post_thinking", "chat_template_kwargs", "reasoning_effort",
+        "top_k", "seed", "post_thinking", "chat_template_kwargs", "enable_thinking",
+        "reasoning_effort",
         "reserve_answer_tokens", "reasoning_budget_tokens", "answer_reserve_tokens",
         "reasoning_close_mode", "n",
         "user", "store", "metadata", "service_tier", "parallel_tool_calls",
@@ -462,11 +463,20 @@ def parse_chat_template_kwargs(body: dict) -> tuple[bool, bool]:
     """Return ``(enable_thinking, preserve_thinking)``.
 
     ``chat_template_kwargs`` is an explicit allow-list: a key that the server
-    would ignore is rejected instead of silently dropped.
+    would ignore is rejected instead of silently dropped.  A top-level boolean
+    ``enable_thinking`` is also accepted and must not conflict with
+    ``chat_template_kwargs.enable_thinking``.
     """
+    top_enable = body.get("enable_thinking")
+    if top_enable is not None and not isinstance(top_enable, bool):
+        raise OpenAIProtocolError(
+            "enable_thinking must be a boolean",
+            param="enable_thinking",
+        )
+
     raw = body.get("chat_template_kwargs")
     if raw is None:
-        return True, True
+        return (True if top_enable is None else top_enable), True
     if not isinstance(raw, dict):
         raise OpenAIProtocolError(
             "chat_template_kwargs must be an object",
@@ -481,12 +491,21 @@ def parse_chat_template_kwargs(body: dict) -> tuple[bool, bool]:
                 code="unsupported_parameter",
             )
 
-    enable_thinking = raw.get("enable_thinking", True)
-    if not isinstance(enable_thinking, bool):
-        raise OpenAIProtocolError(
-            "chat_template_kwargs.enable_thinking must be a boolean",
-            param="chat_template_kwargs.enable_thinking",
-        )
+    if "enable_thinking" in raw:
+        raw_enable = raw["enable_thinking"]
+        if not isinstance(raw_enable, bool):
+            raise OpenAIProtocolError(
+                "chat_template_kwargs.enable_thinking must be a boolean",
+                param="chat_template_kwargs.enable_thinking",
+            )
+        if top_enable is not None and top_enable is not raw_enable:
+            raise OpenAIProtocolError(
+                "enable_thinking conflicts with chat_template_kwargs.enable_thinking",
+                param="enable_thinking",
+            )
+        enable_thinking = raw_enable
+    else:
+        enable_thinking = True if top_enable is None else top_enable
 
     preserve_thinking = raw.get("preserve_thinking", True)
     if not isinstance(preserve_thinking, bool):

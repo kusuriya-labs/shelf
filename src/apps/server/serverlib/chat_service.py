@@ -80,6 +80,7 @@ class AssistantResult:
     cached_tokens: Optional[int] = None
     reasoning_content: str = ""
     reasoning_tokens: int = 0
+    stop_sequence: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -108,6 +109,7 @@ class StreamDone:
     cached_tokens: Optional[int] = None
     speculative_stats: Optional[dict] = None
     reasoning_tokens: int = 0
+    stop_sequence: Optional[str] = None
 
 
 def _cached_tokens(done: dict) -> Optional[int]:
@@ -548,7 +550,8 @@ class ChatService:
                 finish_reason=done.finish_reason, prompt_tokens=done.prompt_tokens,
                 completion_tokens=done.completion_tokens, cached_tokens=done.cached_tokens,
                 reasoning_content="".join(reasoning_parts),
-                reasoning_tokens=done.reasoning_tokens)
+                reasoning_tokens=done.reasoning_tokens,
+                stop_sequence=done.stop_sequence)
 
         done = await self._generate(prepared, request)
 
@@ -658,16 +661,21 @@ class ChatService:
             async for event in inner:
                 if isinstance(event, ContentDelta) and request.stop:
                     pending += event.text
-                    matches = [pending.find(stop) for stop in request.stop]
-                    matches = [position for position in matches if position >= 0]
-                    if matches:
-                        prefix = pending[:min(matches)]
+                    found = [
+                        (pos, idx, stop)
+                        for idx, stop in enumerate(request.stop)
+                        if (pos := pending.find(stop)) >= 0
+                    ]
+                    if found:
+                        best_pos, _, matched_stop = min(found, key=lambda item: (item[0], item[1]))
+                        prefix = pending[:best_pos]
                         await inner.aclose()
                         if prefix:
                             yield ContentDelta(prefix)
                         yield StreamDone("stop", prompt_tokens=len(prepared.prompt_ids),
                                          completion_tokens=tracker["tokens"],
-                                         reasoning_tokens=tracker["reasoning_tokens"])
+                                         reasoning_tokens=tracker["reasoning_tokens"],
+                                         stop_sequence=matched_stop)
                         return
                     hold = max((size for stop in request.stop
                                 for size in range(1, min(len(stop) - 1, len(pending)) + 1)

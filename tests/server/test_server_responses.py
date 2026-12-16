@@ -108,7 +108,7 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
     async def test_body_errors(self):
         for endpoint in ("/v1/responses", "/v1/chat/completions"):
             for data, status in ((b'{"x":"\xff"}', 400), (b'{' + b' ' * 262144, 400),
-                                 (b' ' * (16 * 1024 * 1024 + 1), 413)):
+                                 (b' ' * (64 * 1024 * 1024 + 1), 413)):
                 response = await self.client.post(endpoint, data=data)
                 self.assertEqual(response.status, status)
                 self.assertIn("error", await response.json())

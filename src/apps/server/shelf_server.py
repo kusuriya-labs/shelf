@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hmac
 import json
 import math
 import os
@@ -49,7 +50,8 @@ _bootstrap_paths()
 
 from shelf_chat import codec  # noqa: E402
 
-from serverlib import openai_protocol, responses_protocol  # noqa: E402
+from serverlib import anthropic_protocol, openai_protocol, responses_protocol  # noqa: E402
+from serverlib.anthropic_service import stream_anthropic_message  # noqa: E402
 from serverlib.chat_service import ChatService, StreamDone  # noqa: E402
 from serverlib.responses_service import stream_response  # noqa: E402
 from serverlib.systemone_protocol import SystemOneProtocolError  # noqa: E402
@@ -899,6 +901,71 @@ async def _finish_stream(response: web.StreamResponse, body: dict) -> None:
         pass
 
 
+async def handle_messages(request: web.Request) -> web.Response:
+    service: ChatService = request.app["chat_service"]
+    try:
+        body = await _read_json(request)
+        chat = anthropic_protocol.parse_anthropic_request(
+            body,
+            inference_budget_tokens=service.inference_budget_ceiling,
+            supported_efforts=getattr(
+                service, "supported_reasoning_efforts", codec.REASONING_EFFORTS
+            ),
+            default_presence_penalty=getattr(service, "default_presence_penalty", 0.0),
+        )
+        if chat.model != service.model_name:
+            raise OpenAIProtocolError(
+                f"model not found: {chat.model}",
+                param="model",
+                code="model_not_found",
+                status=404,
+            )
+        if chat.stream:
+            prepared = await asyncio.to_thread(service.prepare, chat)
+            compute = request.app.get("compute")
+            if isinstance(compute, ReplicaRouter) and not compute.is_alive():
+                raise ComputeUnavailableError("no healthy compute replicas available")
+            return await stream_anthropic_message(request, service, chat, prepared)
+        result = await _complete_watching_disconnect(request, service, chat)
+        if result is None:
+            return web.Response(status=499)
+        _log_request(chat, result.finish_reason)
+        return web.json_response(anthropic_protocol.encode_anthropic_message(chat, result))
+    except OpenAIProtocolError as exc:
+        return web.json_response(
+            anthropic_protocol.anthropic_exception_body(exc),
+            status=exc.status,
+        )
+    except ChatServiceError as exc:
+        return web.json_response(
+            anthropic_protocol.anthropic_exception_body(exc),
+            status=exc.status,
+        )
+    except ComputeUnavailableError as exc:
+        return web.json_response(
+            anthropic_protocol.anthropic_error_body(
+                str(exc), error_type="overloaded_error"
+            ),
+            status=503,
+        )
+    except ComputeError as exc:
+        return web.json_response(
+            anthropic_protocol.anthropic_error_body(str(exc), error_type="api_error"),
+            status=500,
+        )
+    except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+        raise
+    except Exception as exc:  # noqa: BLE001 - never leak a traceback to the client
+        _log("unhandled anthropic messages failure:")
+        _log(traceback.format_exc())
+        return web.json_response(
+            anthropic_protocol.anthropic_error_body(
+                f"internal error: {exc}", error_type="api_error"
+            ),
+            status=500,
+        )
+
+
 async def handle_streaming(request: web.Request, service: ChatService,
                            chat, prepared) -> web.StreamResponse:
     completion_id = openai_protocol.new_completion_id()
@@ -1035,11 +1102,61 @@ async def handle_readiness(request: web.Request) -> web.Response:
     return web.json_response({"ready": True}, status=200)
 
 
+def _extract_bearer_token(header: str | None) -> str | None:
+    if not header:
+        return None
+    parts = header.split(None, 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1]:
+        return parts[1]
+    return None
+
+
+def make_api_key_middleware(api_key: str):
+    expected = api_key
+
+    @web.middleware
+    async def api_key_middleware(request: web.Request, handler):
+        if request.method == "GET" and request.path in ("/health", "/readiness"):
+            return await handler(request)
+
+        bearer = _extract_bearer_token(request.headers.get("Authorization"))
+        x_api_key = request.headers.get("x-api-key")
+        authorized = (
+            (bearer is not None and hmac.compare_digest(bearer, expected))
+            or (x_api_key is not None and hmac.compare_digest(x_api_key, expected))
+        )
+        if not authorized:
+            if request.path.startswith("/v1/messages"):
+                return web.json_response(
+                    anthropic_protocol.anthropic_error_body(
+                        "invalid x-api-key", error_type="authentication_error"
+                    ),
+                    status=401,
+                )
+            return web.json_response(
+                {
+                    "error": {
+                        "message": "Invalid API key",
+                        "type": "authentication_error",
+                        "code": "invalid_api_key",
+                    }
+                },
+                status=401,
+            )
+        return await handler(request)
+
+    return api_key_middleware
+
+
 def create_app(service: ChatService, compute,
                server_meta: dict | None = None,
-               systemone_service: SystemOneService | None = None) -> web.Application:
+               systemone_service: SystemOneService | None = None,
+               *,
+               api_key: str | None = None) -> web.Application:
+    middlewares = [make_api_key_middleware(api_key)] if api_key else []
     app = web.Application(
-        client_max_size=16 * 1024 * 1024
+        client_max_size=64 * 1024 * 1024,
+        middlewares=middlewares,
     )
 
     if systemone_service is None:
@@ -1062,6 +1179,7 @@ def create_app(service: ChatService, compute,
     app.router.add_post("/v1/chat/completions", handle_chat_completions)
     app.router.add_get("/v1/responses", handle_not_found)
     app.router.add_post("/v1/responses", handle_responses)
+    app.router.add_post("/v1/messages", handle_messages)
     app.router.add_post("/v1/systemone", handle_systemone)
     app.router.add_route("*", "/{tail:.*}", handle_not_found)
 
@@ -1151,6 +1269,8 @@ def parse_args(argv=None):
                         help="listen address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8000,
                         help="listen port (default 8000)")
+    parser.add_argument("--api-key", default=os.environ.get("SHELF_API_KEY") or None,
+                        help="require API key via Authorization: Bearer or x-api-key header (env: SHELF_API_KEY)")
     parser.add_argument("--compute", default=None, help="shelf-compute path")
 
     parser.add_argument("--max-seq-len", type=max_seq_len_value, default="auto",
@@ -1947,7 +2067,7 @@ async def _serve(opts) -> int:
         server_meta["inference_budget"]["reasoning_budget_tokens"] = 0
         server_meta["inference_budget"]["answer_reserve_tokens"] = 0
         server_meta["inference_budget"]["thinking_budget_tokens"] = 0
-    app = create_app(service, compute, server_meta)
+    app = create_app(service, compute, server_meta, api_key=opts.api_key or None)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, opts.host, opts.port)
