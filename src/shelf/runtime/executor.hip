@@ -36,6 +36,7 @@
 #include <vector>
 #include <shelf/inference/execution/selectors/embedding_selector.h>
 #include <shelf/kernels/optimized/radix_topn.h>
+#include <shelf/kernels/optimized/stochastic_sampling.h>
 #include <shelf/kernels/optimized/qsa.h>
 #include <shelf/kernels/optimized/sampling_common.h>
 
@@ -3686,8 +3687,11 @@ Result<ExecutorPlan> plan_executor(
 
     if (V > 0u && MO > 0u && last_stage) {
         plan.stochastic_topk_partitions = shelf::kernel::dflash2_radix_default_partitions(V);
-        plan.stochastic_topk_scratch_bytes = shelf::kernel::dflash2_radix_topn_scratch_bytes(
+        const std::size_t radix_bytes = shelf::kernel::dflash2_radix_topn_scratch_bytes(
             MO, plan.stochastic_topk_partitions, V);
+        const std::size_t partitioned_bytes =
+            shelf::kernel::stochastic_partitioned_topk_min_scratch_bytes(MO, V);
+        plan.stochastic_topk_scratch_bytes = std::max(radix_bytes, partitioned_bytes);
     }
 
     std::size_t arena_bytes = 0u;

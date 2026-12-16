@@ -485,50 +485,21 @@ __device__ __forceinline__ void sampling_sample_row(
     __syncthreads();
 }
 
-__device__ __forceinline__ void sampling_topk_active_row(
-    const float* __restrict__ row,
+__device__ __forceinline__ void sampling_topk_active_from_stats(
     uint32_t vocab_size,
     const SamplingRowParams& params,
     const SamplingTopKView& topk,
+    float lmax,
+    uint32_t nan_count,
     int32_t* __restrict__ out_token,
     uint32_t* error_word,
-    uint32_t* attempt_count = nullptr,
-    uint32_t* active_count_out = nullptr) {
+    uint32_t* attempt_count,
+    uint32_t* active_count_out,
+    float* __restrict__ s_val,
+    uint32_t* __restrict__ s_tok,
+    double* __restrict__ s_acc,
+    uint32_t* __restrict__ s_active) {
     using namespace sampling_detail;
-
-    __shared__ float s_val[1024];
-    __shared__ uint32_t s_tok[1024];
-    __shared__ double s_acc[1024];
-    __shared__ uint32_t s_active[kSamplingMaxTopK];
-
-    if (attempt_count != nullptr && threadIdx.x == 0u) *attempt_count = 0u;
-
-    if (params.mode == kSamplingNoneMode) {
-        if (threadIdx.x == 0u) *out_token = -1;
-        __syncthreads();
-        return;
-    }
-
-    if (params.mode == kSamplingGreedyMode) {
-        float best_value = kNegInf;
-        uint32_t best_token = kNoToken;
-        for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
-            const float val = row[v];
-            if (argmax_better(val, v, best_value, best_token)) {
-                best_value = val;
-                best_token = v;
-            }
-        }
-        block_argmax(best_value, best_token, s_val, s_tok);
-        if (threadIdx.x == 0u) {
-            *out_token = best_token == kNoToken ? -1 : static_cast<int32_t>(best_token);
-        }
-        __syncthreads();
-        if (best_token == kNoToken) {
-            sampling_report_error(error_word);
-        }
-        return;
-    }
 
     const uint32_t count = topk.count;
     if (vocab_size == 0u || !(params.temperature > 0.0f) || topk.ids == nullptr ||
@@ -540,16 +511,6 @@ __device__ __forceinline__ void sampling_topk_active_row(
     }
 
     const float temperature = params.temperature;
-
-    float lmax = kNegInf;
-    uint32_t nan_count = 0u;
-    for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
-        const float val = row[v];
-        if (val != val) nan_count = 1u;
-        if (val > lmax) lmax = val;
-    }
-    lmax = block_max(lmax, s_val);
-    nan_count = block_sum_u32(nan_count, s_tok);
 
     bool usable = (isfinite(lmax) != 0) && lmax > kNegInf && nan_count == 0u;
     double z = 0.0;
@@ -612,6 +573,75 @@ __device__ __forceinline__ void sampling_topk_active_row(
         }
     }
     __syncthreads();
+}
+
+__device__ __forceinline__ void sampling_topk_active_row(
+    const float* __restrict__ row,
+    uint32_t vocab_size,
+    const SamplingRowParams& params,
+    const SamplingTopKView& topk,
+    int32_t* __restrict__ out_token,
+    uint32_t* error_word,
+    uint32_t* attempt_count = nullptr,
+    uint32_t* active_count_out = nullptr) {
+    using namespace sampling_detail;
+
+    __shared__ float s_val[1024];
+    __shared__ uint32_t s_tok[1024];
+    __shared__ double s_acc[1024];
+    __shared__ uint32_t s_active[kSamplingMaxTopK];
+
+    if (attempt_count != nullptr && threadIdx.x == 0u) *attempt_count = 0u;
+
+    if (params.mode == kSamplingNoneMode) {
+        if (threadIdx.x == 0u) *out_token = -1;
+        __syncthreads();
+        return;
+    }
+
+    if (params.mode == kSamplingGreedyMode) {
+        float best_value = kNegInf;
+        uint32_t best_token = kNoToken;
+        for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
+            const float val = row[v];
+            if (argmax_better(val, v, best_value, best_token)) {
+                best_value = val;
+                best_token = v;
+            }
+        }
+        block_argmax(best_value, best_token, s_val, s_tok);
+        if (threadIdx.x == 0u) {
+            *out_token = best_token == kNoToken ? -1 : static_cast<int32_t>(best_token);
+        }
+        __syncthreads();
+        if (best_token == kNoToken) {
+            sampling_report_error(error_word);
+        }
+        return;
+    }
+
+    const uint32_t count = topk.count;
+    if (vocab_size == 0u || !(params.temperature > 0.0f) || topk.ids == nullptr ||
+        topk.logits == nullptr || count == 0u || count > kSamplingMaxTopK) {
+        sampling_report_error(error_word);
+        if (threadIdx.x == 0u) *out_token = -1;
+        __syncthreads();
+        return;
+    }
+
+    float lmax = kNegInf;
+    uint32_t nan_count = 0u;
+    for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
+        const float val = row[v];
+        if (val != val) nan_count = 1u;
+        if (val > lmax) lmax = val;
+    }
+    lmax = block_max(lmax, s_val);
+    nan_count = block_sum_u32(nan_count, s_tok);
+
+    sampling_topk_active_from_stats(
+        vocab_size, params, topk, lmax, nan_count, out_token, error_word,
+        attempt_count, active_count_out, s_val, s_tok, s_acc, s_active);
 }
 
 __device__ __forceinline__ void sampling_topk_select_reference(

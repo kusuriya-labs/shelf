@@ -211,6 +211,33 @@ Result<OptimizedLaunchResult> resolve_sampling(
     }
 
     if (choice.implementation == SamplingImplementation::StochasticRadixTopK) {
+        const bool use_partitioned =
+            ctx.stochastic_top_k <= ::shelf::kernel::kStochasticPartitionedTopKMaxK &&
+            ::shelf::kernel::stochastic_partitioned_topk_partitions(
+                vocab, outputs, ctx.stochastic_top_k, ctx.stochastic_topk_scratch_bytes) > 0u;
+        if (use_partitioned) {
+            ::shelf::kernel::StochasticPartitionedTopKArgs pargs;
+            pargs.logits = static_cast<const float*>(in.ptr);
+            pargs.sampling = ctx.output_sampling_params;
+            pargs.sampled_tokens = static_cast<int32_t*>(out.ptr);
+            pargs.outputs = outputs;
+            pargs.vocab_size = vocab;
+            pargs.logits_row_stride = in.row_stride;
+            pargs.top_k = ctx.stochastic_top_k;
+            pargs.scratch = ctx.stochastic_topk_scratch;
+            pargs.scratch_bytes = ctx.stochastic_topk_scratch_bytes;
+            pargs.error_word = ctx.error_word;
+            pargs.active_count_out = ctx.stochastic_topk_active_counts;
+            const hipError_t perr =
+                ::shelf::kernel::launch_stochastic_partitioned_topk_sampling_f32(
+                    pargs, stream);
+            if (perr != hipSuccess)
+                return Status::hip_error("stochastic partitioned topk sampling launch",
+                                         hipGetErrorString(perr), __FILE__, __LINE__);
+            record_physical_launch(2);
+            record_optimized_op();
+            return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
+        }
         const hipError_t rerr = ::shelf::kernel::launch_dflash2_radix_topn(
             static_cast<const float*>(in.ptr), outputs, vocab, in.row_stride,
             ctx.stochastic_top_k, ctx.stochastic_topk_ids, ctx.stochastic_topk_logits,
