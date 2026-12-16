@@ -2,6 +2,7 @@
 #include <shelf/models/hy4_flash/decoder.h>
 #include <shelf/kernels/fused/detail/radix_select.h>
 #include <shelf/models/hy4_flash/generate.h>
+#include <shelf/runtime/spec_sampling_coupling.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/decode.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
 #include <algorithm>
@@ -26,6 +27,10 @@ using namespace shelf::kernel::exl3_detail::mul24;
 
 
 constexpr std::array<int, 5> sources{25, 29, 33, 37, 41};
+inline bool hy4_gumbel_coupling_active() noexcept {
+    return runtime::resolve_spec_coupling_policy().coupling_mode ==
+           runtime::SpecSamplingCouplingMode::GumbelMax;
+}
 __device__ uint64_t mix(uint64_t v) {
     v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ull;
     v = (v ^ (v >> 27)) * 0x94d049bb133111ebull;
@@ -350,7 +355,7 @@ Target::Target(Residency &gpu, float temp, uint64_t rng, int k, float p, int ran
     : op(gpu, rank), temperature(temp), top_k(k), top_p(p), seed(rng),
       draft_tokens(Residency::resolve_draft_tokens(drafts ? drafts : gpu.draft_tokens)) {
     op.arena.cursor = 0;
-    if (gpu.model.has_draft && temperature > 0) {
+    if (gpu.model.has_draft && temperature > 0 && !hy4_gumbel_coupling_active()) {
         target_probs = static_cast<float *>(op.arena.next(max_verify_rows * 120832 * 4));
         draft_probs = static_cast<float *>(op.arena.next(max_draft_tokens * 120832 * 4));
     }
@@ -722,7 +727,9 @@ std::vector<int> Target::predict(Mat hidden, int position, bool draft, const Pat
                     if (!file.write(reinterpret_cast<const char *>(host.data()), host.size() * 4))
                         throw std::runtime_error("logits を保存できません");
                 }
-                sample(logits, hidden.rows, position, seed ^ (draft ? 0x735a7ec51b09ull : 0ull), device_ids,
+                const uint64_t draft_xor =
+                    (draft && !hy4_gumbel_coupling_active()) ? 0x735a7ec51b09ull : 0ull;
+                sample(logits, hidden.rows, position, seed ^ draft_xor, device_ids,
                        distribution);
             }
             if (!local_head && op.gpu.tp_size > 1 && op.gpu.lm_head_tp)
@@ -1007,7 +1014,8 @@ std::vector<int> Target::draft_steps(int anchor, int *device_ids) {
             } else {
                 float *logits = draft_head_logits(corrected);
                 if (local_head || op.rank == 0 || !op.gpu.lm_head_tp || op.gpu.tp_size == 1)
-                    sample(logits, 1, i, 0x735a7ec51b09ull, device_ids + i, distribution, op.params);
+                    sample(logits, 1, i, hy4_gumbel_coupling_active() ? 0ull : 0x735a7ec51b09ull,
+                           device_ids + i, distribution, op.params);
                 if (!local_head && op.gpu.tp_size > 1 && op.gpu.lm_head_tp)
                     op.gpu.tp_broadcast_ids(device_ids + i, op.rank, 1, op.capture);
             }
@@ -1033,6 +1041,7 @@ std::vector<int> Target::propose(int anchor) {
     bool dense = start <= 2048;
     int bucket = dense ? 2048 : (start + block_rows + 1023) / 1024 * 1024;
     GraphKey key{block_rows, int(dense), bucket, false, base, temperature, top_p, top_k, 0, drafts};
+    key.coupling_mode = hy4_gumbel_coupling_active() ? 1u : 0u;
     auto plan = capture_cached(op, gpu.draft_graphs, gpu.draft_victim, gpu.draft_capture_failed, key,
         [&](GraphPlan &) { draft_steps(anchor, gpu.graph_input[op.rank]->step.ids); }, gpu.model.dfly_single_gpu);
     if (!plan)
@@ -1642,7 +1651,8 @@ void sample_batch(Ops &op, std::span<const BatchLane> lanes, float *logits, int 
         }
         auto params = op.capture ? &op.gpu.batch_input[op.rank]->step.lanes[r] : nullptr;
         int position = (params ? 0 : int(lane.history.size())) + (stage ? stage : 1);
-        uint64_t seed = (params ? 0 : o.seed) ^ (stage ? 0x735a7ec51b09ull : 0);
+        const bool gumbel_coupled = hy4_gumbel_coupling_active();
+        uint64_t seed = (params ? 0 : o.seed) ^ ((stage && !gumbel_coupled) ? 0x735a7ec51b09ull : 0ull);
         best_ids<<<rows, 256, 0, op.stream>>>(row, ids + first, position, seed, o.temperature, nullptr, params);
         checked(hipGetLastError());
     }
@@ -1677,6 +1687,7 @@ GraphKey batch_graph_key(Target &target, const std::vector<BatchLane> &lanes, in
             return lane.options.temperature == 0;
         }) ? 0.0f : 1.0f;
     key.bucket = end <= 2048 ? int(std::bit_ceil(unsigned(end))) : (end + 1023) / 1024 * 1024;
+    key.coupling_mode = hy4_gumbel_coupling_active() ? 1u : 0u;
     return key;
 }
 BatchGraphParams batch_step(Ops &op, const std::vector<BatchLane> &lanes, const std::vector<int> &ids, bool draft) {
@@ -1957,9 +1968,10 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
     const size_t target_rep_before = perf_stats ? gpu.target_replays : 0;
     std::vector<int> ids;
     if (speculative) {
+        const bool gumbel_coupled = hy4_gumbel_coupling_active();
         for (size_t r = 0; r < num_draft_lanes; ++r) {
             auto &lane = ordered_lanes[r];
-            if (lane.options.temperature > 0) {
+            if (lane.options.temperature > 0 && !gumbel_coupled) {
                 const int drafts = ordered_k[r];
                 lane.target_probs = static_cast<float *>(op.arena.next((drafts + 1) * 120832 * sizeof(float)));
                 lane.draft_probs = static_cast<float *>(op.arena.next(drafts * 120832 * sizeof(float)));

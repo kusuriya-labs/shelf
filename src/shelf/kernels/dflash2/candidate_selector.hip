@@ -1,5 +1,6 @@
 #include <shelf/kernels/dflash2/candidate_selector.h>
 #include <shelf/kernels/optimized/detail/vector_io.h>
+#include <shelf/kernels/optimized/sampling_common.h>
 #include <shelf/runtime/program/device_program.h>
 #include <hip/hip_runtime.h>
 
@@ -69,6 +70,22 @@ __device__ __forceinline__ void report_invalid_binding(uint32_t* error_word) {
     atomicCAS(error_word,
               static_cast<uint32_t>(::shelf::runtime::ProgramStatus::COMPLETE),
               static_cast<uint32_t>(::shelf::runtime::ProgramStatus::INVALID_BINDING));
+}
+
+__device__ __forceinline__ const ::shelf::runtime::LogitBiasEntry* selector_find_bias(
+    const ::shelf::runtime::LogitBiasEntry* entries,
+    uint32_t count,
+    uint32_t token) {
+    if (entries == nullptr || count == 0u) return nullptr;
+    uint32_t lo = 0u;
+    uint32_t hi = count;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1u);
+        if (entries[mid].token_id < token) lo = mid + 1u;
+        else hi = mid;
+    }
+    if (lo < count && entries[lo].token_id == token) return entries + lo;
+    return nullptr;
 }
 
 __device__ __forceinline__ void candidate_selector_body(
@@ -196,6 +213,245 @@ __device__ __forceinline__ void candidate_selector_body(
         }
         __syncthreads();
         predecessor = output_tokens[row];
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ int32_t selector_pick_aligned_row(
+    const int32_t* row_topk_ids,
+    const float* row_topk_logits,
+    const float* partial,
+    uint32_t per_candidate,
+    const int32_t* prev_tokens,
+    uint32_t prev_count,
+    float* row_output_scores,
+    uint32_t top_k,
+    uint32_t vocab_size,
+    uint32_t* error_word,
+    const DFlash2SelectorSamplingParams& sampling,
+    uint64_t step_sidx,
+    float* cand_scores,
+    int32_t* cand_ids) {
+    bool row_invalid = false;
+    uint32_t valid_count = 0u;
+    for (uint32_t j = 0u; j < top_k; ++j) {
+        const int32_t token = row_topk_ids[j];
+        if (token < 0 || static_cast<uint32_t>(token) >= vocab_size) {
+            row_invalid = true;
+            report_invalid_binding(error_word);
+            if (row_output_scores != nullptr) row_output_scores[j] = -INFINITY;
+            continue;
+        }
+        float score = row_topk_logits[j] + partial[j * per_candidate];
+        if (sampling.penalty_align != 0u) {
+            const uint32_t utok = static_cast<uint32_t>(token);
+            const auto* bias = selector_find_bias(
+                sampling.logit_bias_entries, sampling.logit_bias_count, utok);
+            if (bias != nullptr) {
+                if (bias->bias <= ::shelf::runtime::kLogitBiasHardBanThreshold ||
+                    (isinf(bias->bias) && bias->bias < 0.0f)) {
+                    score = -INFINITY;
+                } else if (isfinite(score)) {
+                    score += bias->bias;
+                }
+            }
+            if (sampling.presence_penalty != 0.0f && isfinite(score)) {
+                bool present = false;
+                if (sampling.presence_bitset != nullptr &&
+                    (utok >> 5u) < sampling.presence_vocab_words) {
+                    present = (sampling.presence_bitset[utok >> 5u] &
+                               (1u << (utok & 31u))) != 0u;
+                }
+                if (!present && prev_tokens != nullptr) {
+                    for (uint32_t prev = 0u; prev < prev_count; ++prev) {
+                        if (prev_tokens[prev] == token) {
+                            present = true;
+                            break;
+                        }
+                    }
+                }
+                if (present) score -= sampling.presence_penalty;
+            }
+        }
+        if (row_output_scores != nullptr) row_output_scores[j] = score;
+        if (isfinite(score)) {
+            cand_scores[valid_count] = score;
+            cand_ids[valid_count] = token;
+            ++valid_count;
+        }
+    }
+    if (row_invalid || valid_count == 0u) return -1;
+    if (sampling.coupling_mode == 1u && sampling.temperature > 0.0f) {
+        for (uint32_t a = 1u; a < valid_count; ++a) {
+            const float sv = cand_scores[a];
+            const int32_t tv = cand_ids[a];
+            uint32_t b = a;
+            while (b > 0u && selector_better(sv, tv, cand_scores[b - 1u], cand_ids[b - 1u])) {
+                cand_scores[b] = cand_scores[b - 1u];
+                cand_ids[b] = cand_ids[b - 1u];
+                --b;
+            }
+            cand_scores[b] = sv;
+            cand_ids[b] = tv;
+        }
+        const uint32_t k_lim =
+            (sampling.sampling_top_k > 0u && sampling.sampling_top_k < valid_count)
+                ? sampling.sampling_top_k
+                : valid_count;
+        const float lmax = cand_scores[0];
+        const float inv_temp = 1.0f / sampling.temperature;
+        float z = 0.0f;
+        for (uint32_t j = 0u; j < k_lim; ++j) {
+            z += ::expf((cand_scores[j] - lmax) * inv_temp);
+        }
+        const bool top_p_active = sampling.top_p > 0.0f && sampling.top_p < 1.0f;
+        const bool min_p_active = sampling.min_p > 0.0f;
+        const float top_p_mass = top_p_active ? sampling.top_p * z : 0.0f;
+        float prefix = 0.0f;
+        int32_t best_token = -1;
+        float best_score = -INFINITY;
+        bool have = false;
+        for (uint32_t j = 0u; j < k_lim; ++j) {
+            const float scaled = (cand_scores[j] - lmax) * inv_temp;
+            const float w = ::expf(scaled);
+            const bool take = (j == 0u) ||
+                ((!top_p_active || prefix < top_p_mass) &&
+                 (!min_p_active || w >= sampling.min_p));
+            prefix += w;
+            if (!take) continue;
+            const int32_t tok = cand_ids[j];
+            const float u = sampling_uniform(
+                sampling.seed, step_sidx, 0u, static_cast<uint64_t>(static_cast<uint32_t>(tok)));
+            const float gscore = scaled + sampling_gumbel(u);
+            if (!have || selector_better(gscore, tok, best_score, best_token)) {
+                best_score = gscore;
+                best_token = tok;
+                have = true;
+            }
+        }
+        return have ? best_token : -1;
+    }
+    int32_t best_token = cand_ids[0];
+    float best_score = cand_scores[0];
+    for (uint32_t j = 1u; j < valid_count; ++j) {
+        if (selector_better(cand_scores[j], cand_ids[j], best_score, best_token)) {
+            best_score = cand_scores[j];
+            best_token = cand_ids[j];
+        }
+    }
+    return best_token;
+}
+
+struct AlignedSelectorArgs {
+    const bf16* hidden_proj;
+    const int32_t* topk_ids;
+    const float* topk_logits;
+    const void* pred_data;
+    const fp16_t* pred_scales;
+    const void* succ_data;
+    const fp16_t* succ_scales;
+    int32_t* output_tokens;
+    float* output_scores;
+    uint32_t* error_word;
+    int32_t anchor_token;
+    uint32_t draft_rows;
+    uint32_t rank;
+    uint32_t top_k;
+    uint32_t vocab_size;
+    DFlash2SelectorSamplingParams sampling;
+};
+
+template <bool kPredInt8, bool kSuccInt8>
+__global__ void dflash2_candidate_selector_aligned_kernel(AlignedSelectorArgs args) {
+    __shared__ float partial[kSelectorThreads];
+    __shared__ float cand_scores[kSelectorMaxTopK];
+    __shared__ int32_t cand_ids[kSelectorMaxTopK];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t top_k = args.top_k;
+    const uint32_t per_candidate = kSelectorThreads / top_k;
+    if (per_candidate == 0u) return;
+    const uint32_t candidate = tid / per_candidate;
+    const uint32_t lane = tid % per_candidate;
+    const uint32_t rank = args.rank;
+    const uint32_t scale_stride = rank >> 5;
+    const uint32_t vocab_size = args.vocab_size;
+
+    int32_t predecessor = args.anchor_token;
+    for (uint32_t row = 0u; row < args.draft_rows; ++row) {
+        const bool pred_valid =
+            predecessor >= 0 && static_cast<uint32_t>(predecessor) < vocab_size;
+        if (!pred_valid) {
+            if (tid == 0u) {
+                report_invalid_binding(args.error_word);
+                args.output_tokens[row] = -1;
+            }
+            if (args.output_scores != nullptr && candidate < top_k && lane == 0u) {
+                args.output_scores[static_cast<std::size_t>(row) * top_k + candidate] = -INFINITY;
+            }
+            __syncthreads();
+            predecessor = -1;
+            continue;
+        }
+
+        const bf16* hidden = args.hidden_proj + static_cast<std::size_t>(row) * rank;
+        const std::size_t pred_offset = static_cast<std::size_t>(predecessor) * rank;
+
+        float acc = 0.0f;
+        if (candidate < top_k) {
+            const int32_t token = args.topk_ids[static_cast<std::size_t>(row) * top_k + candidate];
+            const bool token_valid =
+                token >= 0 && static_cast<uint32_t>(token) < vocab_size;
+            if (token_valid) {
+                const std::size_t succ_offset = static_cast<std::size_t>(token) * rank;
+                for (uint32_t d = lane; d < rank; d += per_candidate) {
+                    float pred_v;
+                    if constexpr (kPredInt8) {
+                        const auto* pc = static_cast<const int8_t*>(args.pred_data) + pred_offset;
+                        const auto* ps = args.pred_scales +
+                            static_cast<std::size_t>(predecessor) * scale_stride;
+                        pred_v = static_cast<float>(pc[d]) * static_cast<float>(ps[d >> 5].value);
+                    } else {
+                        const auto* pb = static_cast<const bf16*>(args.pred_data) + pred_offset;
+                        pred_v = bf16_to_f32(pb[d]);
+                    }
+                    float succ_v;
+                    if constexpr (kSuccInt8) {
+                        const auto* sc = static_cast<const int8_t*>(args.succ_data) + succ_offset;
+                        const auto* ss = args.succ_scales +
+                            static_cast<std::size_t>(token) * scale_stride;
+                        succ_v = static_cast<float>(sc[d]) * static_cast<float>(ss[d >> 5].value);
+                    } else {
+                        const auto* sb = static_cast<const bf16*>(args.succ_data) + succ_offset;
+                        succ_v = bf16_to_f32(sb[d]);
+                    }
+                    acc += pred_v * bf16_to_f32(hidden[d]) * succ_v;
+                }
+            } else if (lane == 0u) {
+                report_invalid_binding(args.error_word);
+            }
+        }
+        partial[tid] = acc;
+        __syncthreads();
+        for (uint32_t step = per_candidate / 2u; step > 0u; step >>= 1u) {
+            if (candidate < top_k && lane < step) {
+                partial[tid] += partial[tid + step];
+            }
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            args.output_tokens[row] = selector_pick_aligned_row(
+                args.topk_ids + static_cast<std::size_t>(row) * top_k,
+                args.topk_logits + static_cast<std::size_t>(row) * top_k,
+                partial, per_candidate,
+                args.output_tokens, row,
+                args.output_scores != nullptr ? args.output_scores + static_cast<std::size_t>(row) * top_k : nullptr,
+                top_k, vocab_size, args.error_word, args.sampling,
+                args.sampling.sample_index + static_cast<uint64_t>(row),
+                cand_scores, cand_ids);
+        }
+        __syncthreads();
+        predecessor = args.output_tokens[row];
         __syncthreads();
     }
 }
@@ -390,6 +646,40 @@ hipError_t launch_dflash2_candidate_selector(
     if (args.row_predecessors == nullptr && (args.anchor_token < 0 ||
         static_cast<uint32_t>(args.anchor_token) >= args.vocab_size)) {
         return hipErrorInvalidValue;
+    }
+    const bool aligned_sampling =
+        args.sampling.coupling_mode != 0u || args.sampling.penalty_align != 0u;
+    if (aligned_sampling && args.row_predecessors == nullptr) {
+        AlignedSelectorArgs kargs{
+            reinterpret_cast<const bf16*>(args.hidden_proj),
+            args.topk_ids,
+            args.topk_logits,
+            pred_int8 ? static_cast<const void*>(args.predecessor_codes)
+                      : static_cast<const void*>(args.predecessor_codebook),
+            args.predecessor_scales,
+            succ_int8 ? static_cast<const void*>(args.successor_codes)
+                      : static_cast<const void*>(args.successor_codebook),
+            args.successor_scales,
+            args.output_tokens,
+            args.output_scores,
+            args.error_word,
+            args.anchor_token,
+            args.draft_rows,
+            args.rank,
+            args.top_k,
+            args.vocab_size,
+            args.sampling,
+        };
+        if (pred_int8 && succ_int8) {
+            dflash2_candidate_selector_aligned_kernel<true, true><<<1u, kSelectorThreads, 0, stream>>>(kargs);
+        } else if (pred_int8) {
+            dflash2_candidate_selector_aligned_kernel<true, false><<<1u, kSelectorThreads, 0, stream>>>(kargs);
+        } else if (succ_int8) {
+            dflash2_candidate_selector_aligned_kernel<false, true><<<1u, kSelectorThreads, 0, stream>>>(kargs);
+        } else {
+            dflash2_candidate_selector_aligned_kernel<false, false><<<1u, kSelectorThreads, 0, stream>>>(kargs);
+        }
+        return hipGetLastError();
     }
     if (args.row_predecessors != nullptr) {
         dflash2_candidate_selector_parents_kernel<<<args.draft_rows, kSelectorThreads, 0,

@@ -8,6 +8,7 @@
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/runtime_request.h>
 #include <shelf/runtime/spec_decode.h>
+#include <shelf/runtime/spec_sampling_coupling.h>
 #include <shelf/runtime/spec_verify_options.h>
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/runtime/executor.h>
@@ -2842,9 +2843,17 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
         const SamplingConfig effective_sampling = active_sampling(*request);
         const bool stochastic = effective_sampling.temperature != 0.0f;
         const auto hybrid_proposal = [&](uint32_t limit, uint32_t dflash_k) {
-            return request->ngram.propose_hybrid(std::min(limit, draft_room), dflash_k,
+            auto prop = request->ngram.propose_hybrid(std::min(limit, draft_room), dflash_k,
                 request->dflash->adaptive.expected_rate(stochastic),
                 static_cast<uint32_t>(active.size()), stochastic);
+            const SpecCouplingPolicy ngram_policy = resolve_spec_coupling_policy();
+            if (ngram_policy.drafter_penalty_align && prop.hit) {
+                filter_ngram_proposal_for_penalties(
+                    prop, ngram_policy, effective_sampling, request->generated,
+                    logit_bias_host_entries(), request->token_bitmask,
+                    static_cast<uint32_t>(executor_.model.geometry.vocab_size), true);
+            }
+            return prop;
         };
         bool adaptive_ngram_rescue = false;
         if (dflash_.adaptive && !request->structured_dflash && request->dflash->adaptive_rows == 0u) {
@@ -2980,7 +2989,17 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
             const uint32_t neural_k = std::min(slot.num_drafts, limit);
             if (neural_k != 0u) {
                 const auto hits = request->ngram.stats().hits;
-                const auto prep = request->ngram.prepare_hybrid_copy(limit, neural_k, stochastic);
+                auto prep = request->ngram.prepare_hybrid_copy(limit, neural_k, stochastic);
+                const SpecCouplingPolicy ngram_policy = resolve_spec_coupling_policy();
+                if (ngram_policy.drafter_penalty_align && prep.skip_drafter) {
+                    filter_ngram_proposal_for_penalties(
+                        prep.direct, ngram_policy, effective_sampling, request->generated,
+                        logit_bias_host_entries(), request->token_bitmask,
+                        static_cast<uint32_t>(executor_.model.geometry.vocab_size), true);
+                    if (!prep.direct.hit || prep.direct.count < neural_k) {
+                        prep.skip_drafter = false;
+                    }
+                }
                 if (prep.skip_drafter) {
                     request->pending_ngram_proposal = prep.direct;
                     slot.num_drafts = prep.direct.count;
@@ -3327,6 +3346,13 @@ Status ContinuousBatcher::plan_ngram_round(SchedulePlan& plan,
         if (requested != 0u && !can_grant_pages(kv, i, requested)) continue;
         const SamplingConfig effective_sampling = active_sampling(req);
         auto prop = req.ngram.propose_standalone(k, effective_sampling.temperature != 0.0f);
+        const SpecCouplingPolicy ngram_policy = resolve_spec_coupling_policy();
+        if (ngram_policy.drafter_penalty_align && prop.hit) {
+            filter_ngram_proposal_for_penalties(
+                prop, ngram_policy, effective_sampling, req.generated,
+                logit_bias_host_entries(), req.token_bitmask,
+                static_cast<uint32_t>(executor_.model.geometry.vocab_size), false);
+        }
         if (!prop.hit) continue;
         // 12 トークン以上の一致は最新の鎖がほぼ当たるため、深さの浅い木で受理長を削らない。
         if (count == 1u && !req.sequence.in_rotg4_sink() && k >= 9u && prop.match_len < 12u && effective_sampling.temperature == 0.0f &&

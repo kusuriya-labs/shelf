@@ -303,6 +303,7 @@ add_test(NAME test_dflash2_adaptive_cap_override COMMAND test_dflash2_adaptive -
 set_tests_properties(test_dflash2_adaptive_cap_override PROPERTIES LABELS "cpu;required" TIMEOUT 30 ENVIRONMENT "SHELF_DFLASH2_POLICY_MAX_SESSIONS=4")
 shelf_add_test(NAME test_dflash2_tree SOURCE unit/test_dflash2_tree.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_core)
 shelf_add_test(NAME test_online_ngram SOURCE unit/test_online_ngram.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
+shelf_add_test(NAME test_spec_sampling_coupling_cpu SOURCE unit/test_spec_sampling_coupling_cpu.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_spec_coupling shelf_runtime)
 shelf_add_test(NAME test_spec_drafter SOURCE unit/test_spec_drafter.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_mtp shelf_runtime shelf_inference_state)
 shelf_add_test(NAME test_spec_coordinator SOURCE unit/test_spec_coordinator.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_mtp shelf_runtime shelf_inference_state)
 shelf_add_test(NAME test_speculative_budget SOURCE unit/test_speculative_budget.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_spec_budget)

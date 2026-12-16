@@ -2,6 +2,7 @@
 
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/dflash2/batch.h>
+#include <shelf/runtime/logit_bias.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
 
@@ -34,6 +35,22 @@ hipError_t launch_dflash2_topk_probabilities(
     uint32_t top_k,
     hipStream_t stream);
 
+struct DFlash2SelectorSamplingParams {
+    uint8_t coupling_mode = 0u;
+    uint8_t penalty_align = 0u;
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    uint32_t sampling_top_k = 0u;
+    uint64_t seed = 0u;
+    uint64_t sample_index = 0u;
+    float presence_penalty = 0.0f;
+    const uint32_t* presence_bitset = nullptr;
+    uint32_t presence_vocab_words = 0u;
+    const ::shelf::runtime::LogitBiasEntry* logit_bias_entries = nullptr;
+    uint32_t logit_bias_count = 0u;
+};
+
 struct DFlash2CandidateSelectorArgs {
     const bf16_t* hidden_proj = nullptr;
     const int32_t* topk_ids = nullptr;
@@ -57,6 +74,8 @@ struct DFlash2CandidateSelectorArgs {
     const int8_t* successor_codes = nullptr;
     const fp16_t* successor_scales = nullptr;
     uint32_t* error_word = nullptr;
+    DFlash2SelectorSamplingParams sampling{};
+    const DFlash2SelectorSamplingParams* request_sampling = nullptr;
 };
 
 hipError_t launch_dflash2_candidate_selector(

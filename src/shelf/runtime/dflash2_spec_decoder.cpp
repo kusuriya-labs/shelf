@@ -5,7 +5,9 @@
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/runtime/scheduling_types.h>
+#include <shelf/runtime/logit_bias.h>
 #include <shelf/runtime/spec_decode.h>
+#include <shelf/runtime/spec_sampling_coupling.h>
 #include <shelf/runtime/spec_verify_options.h>
 #include <shelf/runtime/dflash2/dflash2_tree.h>
 #include <shelf/runtime/dflash2/dflash2_tree_budget.h>
@@ -42,6 +44,48 @@ bool env_flag_enabled(const char* name, bool default_value) {
 bool gdn_verify_chunk_enabled() {
     const char* value = std::getenv("SHELF_GDN_VERIFY_CHUNKED");
     return value == nullptr || (value[0] != '\0' && value[0] != '0');
+}
+
+shelf::kernel::DFlash2SelectorSamplingParams make_dflash2_selector_sampling(
+    const DFlash2SpecDecoder& decoder,
+    uint64_t round_sample_index) noexcept {
+    shelf::kernel::DFlash2SelectorSamplingParams params{};
+    const SpecCouplingPolicy policy = resolve_spec_coupling_policy();
+    if (!policy.any_enabled()) {
+        return params;
+    }
+    if (policy.coupling_mode == SpecSamplingCouplingMode::GumbelMax &&
+        decoder.sampling.temperature > 0.0f) {
+        params.coupling_mode = 1u;
+        params.temperature = decoder.sampling.temperature;
+        params.top_p = decoder.sampling.top_p;
+        params.min_p = decoder.sampling.min_p;
+        params.sampling_top_k = decoder.sampling.top_k;
+        params.seed = decoder.sampling.seed;
+        params.sample_index = round_sample_index;
+    }
+    if (policy.drafter_penalty_align) {
+        params.penalty_align = 1u;
+        params.presence_penalty = decoder.sampling.presence_penalty;
+        if (decoder.target != nullptr && decoder.sequence != nullptr &&
+            decoder.target->presence_bitsets != nullptr &&
+            decoder.sequence->slot < decoder.target->presence_bitset_slots &&
+            decoder.target->presence_bitset_words > 0u) {
+            params.presence_bitset = decoder.target->presence_bitsets +
+                static_cast<std::size_t>(decoder.sequence->slot) *
+                    decoder.target->presence_bitset_words;
+            params.presence_vocab_words = decoder.target->presence_bitset_words;
+        }
+        const uint32_t vocab =
+            decoder.draft != nullptr && decoder.draft->config != nullptr
+                ? static_cast<uint32_t>(decoder.draft->config->vocab_size)
+                : 0u;
+        if (vocab != 0u && logit_bias_applies_to_vocab(vocab)) {
+            params.logit_bias_entries = logit_bias_device_entries();
+            params.logit_bias_count = logit_bias_entry_count();
+        }
+    }
+    return params;
 }
 
 uint32_t max_target_tap(const ::shelf::runtime::DFlash2Config& config) {
@@ -1434,6 +1478,20 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
         copy_window >= dflash_k) {
         copy_prep = matcher->prepare_hybrid_copy(
             copy_window, dflash_k, decoder.sampling.temperature != 0.0f);
+        const SpecCouplingPolicy ngram_policy = resolve_spec_coupling_policy();
+        if (ngram_policy.drafter_penalty_align && copy_prep.skip_drafter) {
+            const uint32_t vocab = decoder.draft != nullptr && decoder.draft->config != nullptr
+                ? static_cast<uint32_t>(decoder.draft->config->vocab_size)
+                : 0u;
+            filter_ngram_proposal_for_penalties(
+                copy_prep.direct, ngram_policy, decoder.sampling,
+                std::span<const int32_t>(decoder.presence_tokens,
+                                         decoder.presence_tokens ? decoder.presence_token_count : 0u),
+                logit_bias_host_entries(), nullptr, vocab, true);
+            if (!copy_prep.direct.hit || copy_prep.direct.count < dflash_k) {
+                copy_prep.skip_drafter = false;
+            }
+        }
         if (copy_prep.skip_drafter) {
             precomputed_drafts = copy_prep.direct.tokens.data();
             total_k = std::min(copy_prep.direct.count, copy_window);
@@ -1486,9 +1544,13 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
             }
             const uint32_t proposal_k = std::clamp(proposal_drafts, dflash_k,
                                                    std::min(decoder.config.num_drafts, room_max));
+            const shelf::kernel::DFlash2SelectorSamplingParams selector_sampling =
+                make_dflash2_selector_sampling(decoder, decoder.sample_index);
+            const bool use_selector_sampling =
+                selector_sampling.coupling_mode != 0u || selector_sampling.penalty_align != 0u;
             Status st = dflash2::dflash2_propose_cached(
                 *decoder.draft, *decoder.context, pending_token, proposal_k, proposal_device,
-                decoder.stream);
+                decoder.stream, use_selector_sampling ? &selector_sampling : nullptr);
             if (!st.ok()) return st;
             if (bridge) {
                 const hipError_t relay_err = hipMemcpyAsync(
@@ -2296,6 +2358,7 @@ Result<std::vector<int32_t>> dflash2_spec_propose_slot(
     request.context = decoder->context;
     request.anchor_token = slot.anchor_token;
     request.num_drafts = drafts;
+    request.sampling = make_dflash2_selector_sampling(*decoder, decoder->sample_index);
     int32_t* output = context.verify_token_ids_device;
     const Status st = dflash2::dflash2_propose_batch(
         *decoder->draft, &request, &output, 1u, decoder->stream);
@@ -2596,6 +2659,7 @@ Result<DFlash2SpecBatchPrepared> dflash2_spec_prepare_batch(
         request.context = decoder.context;
         request.anchor_token = plan.anchor;
         request.num_drafts = plan.proposal_drafts;
+        request.sampling = make_dflash2_selector_sampling(decoder, plan.sample_index);
         propose_requests.push_back(request);
         if (plan.proposal_drafts > plan.drafts && decoder.verify_token_ids_device == nullptr) {
             return Status::invalid_state("batch proposal scratch is unavailable", __FILE__,

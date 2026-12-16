@@ -7,6 +7,7 @@
 #include <shelf/core/status.h>
 #include <shelf/runtime/dflash2_config.h>
 #include <shelf/runtime/dflash2/weights.h>
+#include <shelf/kernels/dflash2/candidate_selector.h>
 #include <shelf/kernels/dflash2/feature_concat.h>
 #include <shelf/kernels/optimized/embedding.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
@@ -245,7 +246,8 @@ Status dflash2_run_candidate_selector(
     uint32_t draft_rows,
     int32_t anchor_token,
     int32_t* output_draft_tokens,
-    hipStream_t stream);
+    hipStream_t stream,
+    const shelf::kernel::DFlash2SelectorSamplingParams* sampling = nullptr);
 
 Status dflash2_select_draft_tokens(
     DFlash2Executor& executor,
@@ -253,7 +255,8 @@ Status dflash2_select_draft_tokens(
     uint32_t block_rows,
     int32_t anchor_token,
     int32_t* output_draft_tokens,
-    hipStream_t stream);
+    hipStream_t stream,
+    const shelf::kernel::DFlash2SelectorSamplingParams* sampling = nullptr);
 
 Status dflash2_forward_and_select_stateless(
     DFlash2Executor& executor,
@@ -294,7 +297,8 @@ Status dflash2_forward_and_select_cached(
     uint32_t block_rows,
     int32_t anchor_token,
     int32_t* output_draft_tokens,
-    hipStream_t stream);
+    hipStream_t stream,
+    const shelf::kernel::DFlash2SelectorSamplingParams* sampling = nullptr);
 
 Status dflash2_prepare_noise_embedding(
     DFlash2Executor& executor,
@@ -308,12 +312,14 @@ Status dflash2_propose_cached(
     int32_t anchor_token,
     uint32_t num_drafts,
     int32_t* output_drafts,
-    hipStream_t stream);
+    hipStream_t stream,
+    const shelf::kernel::DFlash2SelectorSamplingParams* sampling = nullptr);
 
 struct DFlash2ProposeRequest {
     const DFlash2ContextState* context = nullptr;
     int32_t anchor_token = 0;
     uint32_t num_drafts = 0u;
+    shelf::kernel::DFlash2SelectorSamplingParams sampling{};
 };
 
 Status dflash2_propose_batch(

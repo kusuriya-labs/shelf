@@ -37,6 +37,7 @@
 #include <shelf/kernels/optimized/radix_topn.h>
 #include <shelf/kernels/optimized/qsa.h>
 #include <shelf/kernels/optimized/sampling_common.h>
+#include <shelf/runtime/spec_sampling_coupling.h>
 
 namespace shelf {
 namespace runtime {
@@ -1168,6 +1169,16 @@ Result<PendingBatch> submit_co_batch(
         for (uint32_t i = 0u; i < R; ++i) {
             if (staging[i].output_count == 0u) continue;
             staging[i].sampling.reserved[0] |= shelf::kernel::kSamplingTopKPathFlag;
+        }
+    }
+    if (stochastic_count > 0u &&
+        resolve_spec_coupling_policy().coupling_mode == SpecSamplingCouplingMode::GumbelMax) {
+        for (uint32_t i = 0u; i < R; ++i) {
+            if (staging[i].output_count == 0u) continue;
+            if (staging[i].sampling.mode ==
+                static_cast<uint8_t>(runtime::SamplingMode::Stochastic)) {
+                staging[i].sampling.reserved[0] |= shelf::kernel::kSamplingPreFilterGumbelFlag;
+            }
         }
     }
     prep.stochastic_topk_eligible = stochastic_topk_eligible;

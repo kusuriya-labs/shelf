@@ -45,6 +45,7 @@ struct GraphKey {
     int batch = 0;
     int draft_tokens = 0;
     const uint16_t *state = nullptr;
+    uint8_t coupling_mode = 0;
     std::array<BatchGraphLane, 32> lanes{};
     bool operator==(const GraphKey &) const = default;
 };

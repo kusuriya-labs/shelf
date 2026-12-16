@@ -3,6 +3,7 @@
 #include <shelf/runtime/batch/device_batch_context.h>
 #include <shelf/runtime/program/device_program.h>
 #include <shelf/kernels/optimized/sampling_limits.h>
+#include <shelf/kernels/optimized/sampling_rng.h>
 
 #include <hip/hip_runtime.h>
 
@@ -16,40 +17,6 @@ inline constexpr uint32_t kSamplingNoneMode = 0u;
 inline constexpr uint32_t kSamplingGreedyMode = 1u;
 inline constexpr uint32_t kSamplingStochasticMode = 2u;
 
-__host__ __device__ __forceinline__ uint64_t sampling_splitmix64(uint64_t x) {
-    x += 0x9E3779B97F4A7C15ull;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
-    return x ^ (x >> 31);
-}
-
-__host__ __device__ __forceinline__ uint64_t sampling_rng_bits(
-    uint64_t seed,
-    uint64_t sample_index,
-    uint64_t attempt,
-    uint64_t token_id) {
-    uint64_t h = sampling_splitmix64(seed + 0x243F6A8885A308D3ull);
-    h = sampling_splitmix64(h ^ (sample_index * 0x9E3779B97F4A7C15ull));
-    h = sampling_splitmix64(h ^ (attempt * 0xC2B2AE3D27D4EB4Full));
-    h = sampling_splitmix64(h ^ (token_id + 0x165667B19E3779F9ull));
-    return h;
-}
-
-__host__ __device__ __forceinline__ float sampling_uniform(
-    uint64_t seed,
-    uint64_t sample_index,
-    uint64_t attempt,
-    uint64_t token_id) {
-    const uint32_t bits =
-        static_cast<uint32_t>(sampling_rng_bits(seed, sample_index, attempt, token_id));
-    const float u = (static_cast<float>(bits) + 0.5f) * 0x1p-32f;
-    return ::fminf(u, 0x1.fffffep-1f);
-}
-
-__host__ __device__ __forceinline__ float sampling_gumbel(float u) {
-    return -::logf(-::logf(u));
-}
-
 struct SamplingRowParams {
     uint32_t mode = kSamplingNoneMode;
     float temperature = 0.0f;
@@ -58,6 +25,7 @@ struct SamplingRowParams {
     uint32_t top_k = 0u;
     uint64_t seed = 0u;
     uint64_t sample_index = 0u;
+    bool pre_filter_gumbel = false;
 };
 
 struct SamplingTopKView {
@@ -76,6 +44,7 @@ __host__ __device__ __forceinline__ SamplingRowParams sampling_row_params(
     r.top_k = p.top_k;
     r.seed = p.seed;
     r.sample_index = p.sample_index;
+    r.pre_filter_gumbel = (p.reserved[0] & kSamplingPreFilterGumbelFlag) != 0u;
     return r;
 }
 
@@ -281,6 +250,173 @@ __device__ __forceinline__ void sampling_sample_row(
     if (!usable) {
         sampling_report_error(error_word);
         if (threadIdx.x == 0u) *out_token = -1;
+        __syncthreads();
+        return;
+    }
+
+    if (params.pre_filter_gumbel) {
+        uint32_t nan_count = 0u;
+        for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
+            if (isnan(logits[v])) nan_count = 1u;
+        }
+        nan_count = block_sum_u32(nan_count, s_tok);
+        if (nan_count != 0u) {
+            sampling_report_error(error_word);
+            if (threadIdx.x == 0u) *out_token = -1;
+            __syncthreads();
+            return;
+        }
+
+        float k_cutoff = -INFINITY;
+        uint32_t k_tie_max_tid = vocab_size;
+        bool k_allow_eq = true;
+        if (params.top_k > 0u && params.top_k < vocab_size) {
+            k_cutoff = kth_logit(logits, vocab_size, params.top_k, s_tok);
+            uint32_t above_k = 0u;
+            uint32_t eq_k = 0u;
+            for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
+                const float val = logits[v];
+                if (val > k_cutoff) ++above_k;
+                else if (val == k_cutoff) ++eq_k;
+            }
+            above_k = block_sum_u32(above_k, s_tok);
+            eq_k = block_sum_u32(eq_k, s_tok);
+            if (above_k >= params.top_k) {
+                k_allow_eq = false;
+            } else if (above_k + eq_k > params.top_k) {
+                const uint32_t quota = params.top_k - above_k;
+                uint32_t lo = 0u;
+                uint32_t hi = vocab_size - 1u;
+                while (lo < hi) {
+                    const uint32_t mid = lo + ((hi - lo) >> 1u);
+                    uint32_t cnt = 0u;
+                    for (uint32_t v = threadIdx.x; v <= mid; v += blockDim.x) {
+                        if (logits[v] == k_cutoff) ++cnt;
+                    }
+                    cnt = block_sum_u32(cnt, s_tok);
+                    if (cnt >= quota) hi = mid;
+                    else lo = mid + 1u;
+                }
+                k_tie_max_tid = lo;
+            }
+        }
+
+        auto in_top_k = [&](float val, uint32_t v) -> bool {
+            if (!isfinite(val)) return false;
+            if (val > k_cutoff) return true;
+            return k_allow_eq && val == k_cutoff && v <= k_tie_max_tid;
+        };
+
+        double z_k = 0.0;
+        float neg_lmin = kNegInf;
+        for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
+            const float val = logits[v];
+            if (in_top_k(val, v)) {
+                z_k += static_cast<double>(::expf((val - lmax) / temperature));
+                if (-val > neg_lmin) neg_lmin = -val;
+            }
+        }
+        z_k = block_sum_f64(z_k, s_acc);
+        const float lmin_k = -block_max(neg_lmin, s_val);
+        if (!isfinite(z_k) || !(z_k > 0.0)) {
+            sampling_report_error(error_word);
+            if (threadIdx.x == 0u) *out_token = -1;
+            __syncthreads();
+            return;
+        }
+
+        float p_cutoff = -INFINITY;
+        uint32_t p_tie_max_tid = vocab_size;
+        bool p_allow_eq = true;
+        if (params.top_p < 1.0f) {
+            const double p_mass = static_cast<double>(params.top_p) * z_k;
+            float lo = lmin_k;
+            float hi = lmax;
+            for (uint32_t it = 0u; it < 32u; ++it) {
+                const float mid = lo + 0.5f * (hi - lo);
+                if (mid == lo || mid == hi) break;
+                double m_gt = 0.0;
+                for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
+                    const float val = logits[v];
+                    if (in_top_k(val, v) && val > mid) {
+                        m_gt += static_cast<double>(::expf((val - lmax) / temperature));
+                    }
+                }
+                m_gt = block_sum_f64(m_gt, s_acc);
+                if (m_gt < p_mass) hi = mid;
+                else lo = mid;
+            }
+            p_cutoff = hi;
+            double strict_mass = 0.0;
+            uint32_t eq_p = 0u;
+            for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
+                const float val = logits[v];
+                if (!in_top_k(val, v)) continue;
+                if (val > p_cutoff) {
+                    strict_mass += static_cast<double>(::expf((val - lmax) / temperature));
+                } else if (val == p_cutoff) {
+                    ++eq_p;
+                }
+            }
+            strict_mass = block_sum_f64(strict_mass, s_acc);
+            eq_p = block_sum_u32(eq_p, s_tok);
+            const double rem = p_mass - strict_mass;
+            const double w_eq = static_cast<double>(::expf((p_cutoff - lmax) / temperature));
+            uint32_t p_quota = 0u;
+            if (rem <= 0.0) {
+                p_quota = strict_mass == 0.0 ? 1u : 0u;
+            } else if (w_eq > 0.0) {
+                const double rq = ::ceil(rem / w_eq);
+                p_quota = rq >= static_cast<double>(eq_p) ? eq_p : static_cast<uint32_t>(rq);
+                if (p_quota == 0u) p_quota = 1u;
+            } else {
+                p_quota = eq_p;
+            }
+            if (p_quota == 0u) {
+                p_allow_eq = false;
+            } else if (p_quota < eq_p) {
+                uint32_t tlo = 0u;
+                uint32_t thi = vocab_size - 1u;
+                while (tlo < thi) {
+                    const uint32_t tmid = tlo + ((thi - tlo) >> 1u);
+                    uint32_t cnt = 0u;
+                    for (uint32_t v = threadIdx.x; v <= tmid; v += blockDim.x) {
+                        const float val = logits[v];
+                        if (in_top_k(val, v) && val == p_cutoff) ++cnt;
+                    }
+                    cnt = block_sum_u32(cnt, s_tok);
+                    if (cnt >= p_quota) thi = tmid;
+                    else tlo = tmid + 1u;
+                }
+                p_tie_max_tid = tlo;
+            }
+        }
+
+        float best_score = kNegInf;
+        uint32_t best_token = kNoToken;
+        for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
+            const float val = logits[v];
+            if (!in_top_k(val, v)) continue;
+            const bool in_p = (val > p_cutoff) || (p_allow_eq && val == p_cutoff && v <= p_tie_max_tid);
+            if (!in_p) continue;
+            const float weight = ::expf((val - lmax) / temperature);
+            if (!min_p_membership(weight, params.min_p)) continue;
+            const float u = sampling_uniform(params.seed, params.sample_index, 0u, v);
+            const float score = (val - lmax) / temperature + sampling_gumbel(u);
+            if (argmax_better(score, v, best_score, best_token)) {
+                best_score = score;
+                best_token = v;
+            }
+        }
+        block_argmax(best_score, best_token, s_val, s_tok);
+        const int32_t pre_res = best_token == kNoToken ? -1 : static_cast<int32_t>(best_token);
+        if (pre_res < 0) sampling_report_error(error_word);
+        if (threadIdx.x == 0u) {
+            *out_token = pre_res;
+            if (attempt_count != nullptr) {
+                *attempt_count = (pre_res < 0) ? kMaxSamplingAttempts : 1u;
+            }
+        }
         __syncthreads();
         return;
     }

@@ -1541,7 +1541,8 @@ Status dflash2_run_candidate_selector(
     uint32_t draft_rows,
     int32_t anchor_token,
     int32_t* output_draft_tokens,
-    hipStream_t stream) {
+    hipStream_t stream,
+    const shelf::kernel::DFlash2SelectorSamplingParams* sampling) {
     if (!executor.initialized) {
         return Status::invalid_state("dflash2 executor not initialized", __FILE__, __LINE__);
     }
@@ -1572,6 +1573,9 @@ Status dflash2_run_candidate_selector(
     args.rank = executor.config->selector_rank;
     args.top_k = executor.config->selector_top_k;
     args.vocab_size = executor.config->vocab_size;
+    if (sampling != nullptr) {
+        args.sampling = *sampling;
+    }
     const hipError_t err =
         shelf::kernel::launch_dflash2_candidate_selector(args, stream);
     if (err != hipSuccess) {
@@ -1587,7 +1591,8 @@ Status dflash2_select_draft_tokens(
     uint32_t block_rows,
     int32_t anchor_token,
     int32_t* output_draft_tokens,
-    hipStream_t stream) {
+    hipStream_t stream,
+    const shelf::kernel::DFlash2SelectorSamplingParams* sampling) {
     if (!executor.initialized) {
         return Status::invalid_state("dflash2 executor not initialized", __FILE__, __LINE__);
     }
@@ -1645,7 +1650,7 @@ Status dflash2_select_draft_tokens(
             executor, executor.selector_hidden_proj.data<bf16_t>(),
             executor.proposal_topk_ids.data<int32_t>(),
             executor.proposal_topk_logits.data<float>(), draft, anchor_token,
-            output_draft_tokens, stream);
+            output_draft_tokens, stream, sampling);
     }
     st = lm_head_logits(executor, draft_head, draft_hidden, draft,
                         executor.proposal_logits.data<float>(), vocab, stream, true);
@@ -1657,7 +1662,7 @@ Status dflash2_select_draft_tokens(
         executor, executor.selector_hidden_proj.data<bf16_t>(),
         executor.proposal_topk_ids.data<int32_t>(),
         executor.proposal_topk_logits.data<float>(), draft, anchor_token,
-        output_draft_tokens, stream);
+        output_draft_tokens, stream, sampling);
 }
 
 Status dflash2_forward_and_select_stateless(
@@ -1896,7 +1901,8 @@ Status dflash2_forward_and_select_cached(
     uint32_t block_rows,
     int32_t anchor_token,
     int32_t* output_draft_tokens,
-    hipStream_t stream) {
+    hipStream_t stream,
+    const shelf::kernel::DFlash2SelectorSamplingParams* sampling) {
     if (output_draft_tokens == nullptr) {
         return Status::invalid_argument("dflash2 cached select output is null", __FILE__,
                                         __LINE__);
@@ -1906,7 +1912,8 @@ Status dflash2_forward_and_select_cached(
         executor.backbone_output.data<bf16_t>(), stream);
     if (!st.ok()) return st;
     return dflash2_select_draft_tokens(executor, executor.backbone_output.data<bf16_t>(),
-                                       block_rows, anchor_token, output_draft_tokens, stream);
+                                       block_rows, anchor_token, output_draft_tokens, stream,
+                                       sampling);
 }
 
 namespace {
@@ -2424,7 +2431,8 @@ Status dflash2_propose_cached(
     int32_t anchor_token,
     uint32_t num_drafts,
     int32_t* output_drafts,
-    hipStream_t stream) {
+    hipStream_t stream,
+    const shelf::kernel::DFlash2SelectorSamplingParams* sampling) {
     if (!executor.initialized) {
         return Status::invalid_state("dflash2 executor not initialized", __FILE__, __LINE__);
     }
@@ -2440,8 +2448,10 @@ Status dflash2_propose_cached(
                                         __LINE__);
     }
     const uint32_t block_rows = num_drafts + 1u;
+    const bool sampling_active = sampling != nullptr &&
+        (sampling->coupling_mode != 0u || sampling->penalty_align != 0u);
 #ifdef SHELF_HIP_GRAPH
-    if (executor.proposal_graph_enabled &&
+    if (!sampling_active && executor.proposal_graph_enabled &&
         executor.proposal_distributor == nullptr && executor.target_embed_tokens != nullptr &&
         stream != nullptr) {
         const Status captured = propose_graph(executor, context, anchor_token, num_drafts,
@@ -2453,7 +2463,7 @@ Status dflash2_propose_cached(
     if (!st.ok()) return st;
     return dflash2_forward_and_select_cached(
         executor, context, executor.noise_embedding.data<bf16_t>(), context.next_position,
-        block_rows, anchor_token, output_drafts, stream);
+        block_rows, anchor_token, output_drafts, stream, sampling);
 }
 
 Status dflash2_propose_batch(
@@ -2488,7 +2498,7 @@ Status dflash2_propose_batch(
             }
             const Status st = dflash2_propose_cached(
                 executor, *requests[i].context, requests[i].anchor_token,
-                requests[i].num_drafts, output_drafts[i], stream);
+                requests[i].num_drafts, output_drafts[i], stream, &requests[i].sampling);
             if (!st.ok()) return st;
         }
         return Status::make_ok();
@@ -2584,9 +2594,18 @@ Status dflash2_propose_batch(
         const char* e = std::getenv("SHELF_DFLASH2_SELECT_BATCH");
         return e == nullptr || e[0] == '\0' || e[0] != '0';
     }();
-    const bool batch_select = select_batch_enabled || executor.need_proposal_normalizers;
+    bool any_sampling_hint = false;
+    for (uint32_t i = 0u; i < request_count; ++i) {
+        if (requests[i].sampling.coupling_mode != 0u ||
+            requests[i].sampling.penalty_align != 0u) {
+            any_sampling_hint = true;
+            break;
+        }
+    }
+    const bool batch_select =
+        !any_sampling_hint && (select_batch_enabled || executor.need_proposal_normalizers);
 #ifdef SHELF_HIP_GRAPH
-    if (executor.proposal_graph_enabled && batch_select &&
+    if (!any_sampling_hint && executor.proposal_graph_enabled && batch_select &&
         executor.proposal_distributor == nullptr && executor.target_embed_tokens != nullptr &&
         stream != nullptr) {
         bool launched = false;
@@ -2602,7 +2621,8 @@ Status dflash2_propose_batch(
                 static_cast<std::size_t>(descriptors[i].row_begin) * hidden;
             batch_st = dflash2_select_draft_tokens(
                 executor, hidden_rows, descriptors[i].block_rows,
-                descriptors[i].anchor_token, output_drafts[i], stream);
+                descriptors[i].anchor_token, output_drafts[i], stream,
+                any_sampling_hint ? &requests[i].sampling : nullptr);
             if (!batch_st.ok()) break;
         }
     }
