@@ -1815,6 +1815,7 @@ __device__ __forceinline__ void hc_run_phase(
         if (threadIdx.x == 0u) {
             __scoped_atomic_fetch_add(done, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
         }
+        __syncthreads();
     }
     if (threadIdx.x == 0u) {
         while (__scoped_atomic_load_n(done, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) != tasks) {
