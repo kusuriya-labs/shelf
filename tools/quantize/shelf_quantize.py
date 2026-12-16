@@ -245,8 +245,71 @@ def convert(args):
     no_min_attn_shared_5bit = getattr(args, 'no_min_attn_shared_5bit', False) is True
     head_bits = getattr(args, 'head_bits', None)
     hc_no_mixer = getattr(args, 'hc_no_mixer', False) is True
+    dense_w8 = getattr(args, 'dense_w8', False) is True
+    dense_head_w8 = getattr(args, 'dense_head_w8', False) is True
+    ple_q8 = getattr(args, 'ple_q8', False) is True
+    raw_chol = getattr(args, 'cholesky_precision', 'fp64')
+    cholesky_precision = raw_chol if isinstance(raw_chol, str) else 'fp64'
+    svh_refit = getattr(args, 'svh_refit', True) is not False
+    raw_h_out = getattr(args, 'h_out', None)
+    h_out = raw_h_out if isinstance(raw_h_out, (str, os.PathLike)) else None
+    raw_ts_targets = getattr(args, 'two_sided_targets', 'down_and_dense_out')
+    two_sided_targets = raw_ts_targets if isinstance(raw_ts_targets, str) else 'down_and_dense_out'
+    raw_h_out_sigma = getattr(args, 'h_out_sigma_reg', None)
+    h_out_sigma_reg = raw_h_out_sigma if isinstance(raw_h_out_sigma, (int, float)) and not isinstance(raw_h_out_sigma, bool) else None
+    raw_pack_mode = getattr(args, 'pack_mode', 'concat')
+    pack_mode = raw_pack_mode if isinstance(raw_pack_mode, str) else 'concat'
+    assistant_only = getattr(args, 'assistant_only', False) is True
+    raw_kl_mask = getattr(args, 'kl_mask', None)
+    kl_mask = raw_kl_mask if isinstance(raw_kl_mask, (str, os.PathLike)) else None
+    raw_self_calib = getattr(args, 'self_calib', None)
+    self_calib = raw_self_calib if isinstance(raw_self_calib, (str, os.PathLike)) else None
+    raw_self_ratio = getattr(args, 'self_calib_ratio', None)
+    self_calib_ratio = raw_self_ratio if isinstance(raw_self_ratio, (int, float)) and not isinstance(raw_self_ratio, bool) else None
+    raw_sens = getattr(args, 'sensitivity_file', None)
+    sensitivity_file = raw_sens if isinstance(raw_sens, (str, os.PathLike)) else None
+    raw_alloc_mode = getattr(args, 'alloc_mode', 'legacy')
+    alloc_mode = raw_alloc_mode if isinstance(raw_alloc_mode, str) else 'legacy'
+    if h_out is not None and args.rowblk_mixed:
+        raise ValueError('--h-out と --rowblk-mixed は併用できません')
+    if sensitivity_file is not None and (args.heat_alloc or args.expert_heat):
+        raise ValueError('--sensitivity-file とルーティング頻度による配分は併用できません')
+    if dense_head_w8:
+        dense_w8 = True
+        if head_bits is None:
+            head_bits = 8
+    raw_ngram = getattr(args, 'ngram', 'none')
+    ngram_mode = raw_ngram if isinstance(raw_ngram, str) else 'none'
+    if ple_q8:
+        if ngram_mode not in ('none', 'ngram8'):
+            raise ValueError(f'--ple-q8 は --ngram {ngram_mode} と同時指定できません')
+        ngram_mode = 'ngram8'
     if head_bits is not None and (type(head_bits) is not int or head_bits not in VALID_HEAD_BITS):
         raise ValueError(f'--head-bits は 1〜8 または 16 を指定してください: {head_bits}')
+    if cholesky_precision not in ('fp64', 'fp32'):
+        raise ValueError(f'--cholesky-precision は fp64 または fp32 を指定してください: {cholesky_precision}')
+    if h_out is not None and not Path(h_out).is_file():
+        raise ValueError(f'--h-out ファイルが存在しません: {h_out}')
+    if h_out_sigma_reg is not None and (not math.isfinite(h_out_sigma_reg) or h_out_sigma_reg < 0.0):
+        raise ValueError(f'--h-out-sigma-reg は 0 以上の有限数で指定してください: {h_out_sigma_reg}')
+    if pack_mode not in ('concat', 'single-doc'):
+        raise ValueError(f'--pack-mode は concat または single-doc を指定してください: {pack_mode}')
+    if kl_mask is not None and not Path(kl_mask).is_file():
+        raise ValueError(f'--kl-mask ファイルが存在しません: {kl_mask}')
+    if self_calib is not None and not Path(self_calib).is_file():
+        raise ValueError(f'--self-calib ファイルが存在しません: {self_calib}')
+    if self_calib_ratio is not None and (not math.isfinite(self_calib_ratio) or self_calib_ratio <= 0.0 or self_calib_ratio > 1.0):
+        raise ValueError(f'--self-calib-ratio は (0, 1] の範囲で指定してください: {self_calib_ratio}')
+    if sensitivity_file is not None and not Path(sensitivity_file).is_file():
+        raise ValueError(f'--sensitivity-file ファイルが存在しません: {sensitivity_file}')
+    if self_calib_ratio is not None and self_calib is None:
+        raise ValueError('--self-calib-ratio には --self-calib が必要です')
+    if h_out_sigma_reg is not None and h_out is None:
+        raise ValueError('--h-out-sigma-reg には --h-out が必要です')
+    if alloc_mode == 'optimal' and not (sensitivity_file or args.expert_heat or args.heat_alloc):
+        raise ValueError('--alloc-mode optimal には感度ファイルまたはルーティング頻度が必要です')
+    if alloc_mode not in ('legacy', 'optimal'):
+        raise ValueError(f'--alloc-mode は legacy または optimal を指定してください: {alloc_mode}')
     _validate_conversion_dirs(args.model, args.work, args.output, reuse_dir=reuse_exl3)
     has_head = (args.model / 'joint_head.safetensors').is_file()
     if has_head != (args.model / 'joint_head_config.json').is_file():
@@ -258,11 +321,13 @@ def convert(args):
             raise ValueError(f'--reuse-exl3 ディレクトリが存在しません: {reuse_exl3}')
         if args.adapter:
             raise ValueError('--reuse-exl3 と --adapter は同時指定できません')
+    if not math.isfinite(args.bpw) or not 1 <= args.bpw <= 8:
+        raise ValueError('--bpw は 1 以上 8 以下の有限値で指定してください')
     backend = resolve_backend(_effective_backend(args.backend))
     devices, ratios = resolve_devices(getattr(args, "devices", "0"), getattr(args, "device_ratios", None),
                                      torch.cuda.device_count())
     info = verify_extension(backend)
-    if args.hf_repo and args.ngram != 'none':
+    if args.hf_repo and ngram_mode != 'none':
         raise ValueError('--hf-repo と --ngram の同時指定は未対応です。ローカル展開後に ngram_quantize.py を実行してください')
     started = datetime.now(timezone.utc).isoformat()
     env = os.environ.copy()
@@ -312,6 +377,32 @@ def convert(args):
         cmd.append('--low-disk')
     if args.no_checkpoint:
         cmd.append('--no-checkpoint')
+    if cholesky_precision != 'fp64':
+        cmd.extend(['--cholesky-precision', cholesky_precision])
+    if not svh_refit:
+        cmd.append('--no-svh-refit')
+    if h_out is not None:
+        cmd.extend(['--h-out', str(h_out)])
+        if two_sided_targets != 'down_and_dense_out':
+            cmd.extend(['--two-sided-targets', two_sided_targets])
+        if h_out_sigma_reg is not None:
+            cmd.extend(['--h-out-sigma-reg', str(h_out_sigma_reg)])
+    if pack_mode != 'concat':
+        cmd.extend(['--pack-mode', pack_mode])
+    if assistant_only:
+        cmd.append('--assistant-only')
+    if kl_mask is not None:
+        cmd.extend(['--kl-mask', str(kl_mask)])
+    if self_calib is not None:
+        cmd.extend(['--self-calib', str(self_calib)])
+        if self_calib_ratio is not None:
+            cmd.extend(['--self-calib-ratio', str(self_calib_ratio)])
+    if sensitivity_file is not None:
+        cmd.extend(['--sensitivity-file', str(sensitivity_file)])
+    if alloc_mode != 'legacy':
+        cmd.extend(['--alloc-mode', alloc_mode])
+    if dense_w8:
+        cmd.append('--dense-w8')
     run(*cmd, env=env)
     normalize_gdn_weights(args.output)
     if head_bits == 16 or hc_no_mixer:
@@ -334,11 +425,11 @@ def convert(args):
     else:
         effective_hc_quant = 'bf16'
     decision_head_files = package_decision_head_files(args.model, args.output)
-    if args.ngram != 'none':
+    if ngram_mode != 'none':
         with tempfile.TemporaryDirectory(prefix='shelf-ngram-', dir=args.work) as temp:
             target = Path(temp) / 'bundle'
             run(sys.executable, QUANT / 'ngram_quantize.py', 'convert', args.model, target,
-                '--profile', args.ngram, '--model-family', args.ngram_model_family, '--threads', args.threads)
+                '--profile', ngram_mode, '--model-family', args.ngram_model_family, '--threads', args.threads)
             for item in target.iterdir():
                 dest = args.output / item.name
                 if dest.exists():
@@ -346,13 +437,28 @@ def convert(args):
                 shutil.move(str(item), str(dest))
     run(sys.executable, QUANT / 'validate_exl3.py', args.output)
     report = {'model': str(args.model.resolve()), 'output': str(args.output.resolve()),
-              'work': str(args.work.resolve()), 'bpw': args.bpw, 'ngram': args.ngram,
+              'work': str(args.work.resolve()), 'bpw': args.bpw, 'ngram': ngram_mode,
               'embed_quant': args.embed_quant, 'devices': devices, 'device_ratios': ratios,
               'hc_quant': effective_hc_quant,
               'hc_quant_arg': hc_quant,
               'hc_quant_min_layer': hc_quant_min_layer,
               'hc_include_mixer': not hc_no_mixer,
               'head_bits': head_bits,
+              'dense_w8': dense_w8,
+              'dense_head_w8': dense_head_w8,
+              'ple_q8': ple_q8,
+              'cholesky_precision': cholesky_precision,
+              'svh_refit': svh_refit,
+              'h_out': str(Path(h_out).resolve()) if h_out is not None else None,
+              'two_sided_targets': two_sided_targets if h_out is not None else None,
+              'h_out_sigma_reg': h_out_sigma_reg,
+              'pack_mode': pack_mode,
+              'assistant_only': assistant_only,
+              'kl_mask': str(Path(kl_mask).resolve()) if kl_mask is not None else None,
+              'self_calib': str(Path(self_calib).resolve()) if self_calib is not None else None,
+              'self_calib_ratio': (self_calib_ratio or 0.25) if self_calib is not None else None,
+              'sensitivity_file': str(Path(sensitivity_file).resolve()) if sensitivity_file is not None else None,
+              'alloc_mode': 'optimal' if sensitivity_file else alloc_mode,
               'decision_head_files': decision_head_files,
               'sigma_reg': sigma_reg, 'projection_bpw': projections, 'rowblk_mixed': args.rowblk_mixed,
               'min_attn_shared_5bit': not no_min_attn_shared_5bit,
@@ -451,6 +557,40 @@ def main():
     heat = c.add_mutually_exclusive_group()
     heat.add_argument('--heat-alloc', action='store_true', help='校正コーパスのルーティング回数で expert に配分')
     heat.add_argument('--expert-heat', type=Path, help='expert の完全名から頻度を引く JSON ファイル')
+    c.add_argument('--sensitivity-file', type=Path, default=None,
+                   help='2 点の FP32 KL またはテンソル別感度を記録した JSON による予算内のビット配分')
+    c.add_argument('--alloc-mode', choices=('legacy', 'optimal'), default='legacy',
+                   help='ビット配分ソルバー方式 (legacy / optimal、既定: legacy)')
+    c.add_argument('--dense-w8', action='store_true',
+                   help='ルーテッド expert 以外の Dense 主幹線形層を 8 bpw で保護')
+    c.add_argument('--dense-head-w8', action='store_true',
+                   help='Dense 主幹線形層および lm_head（--head-bits 未指定時）を 8 bpw で保護')
+    c.add_argument('--ple-q8', action='store_true',
+                   help='PLE / N-gram 埋め込みテーブルを 8-bit 行スケール形式 (ngram8) で量子化')
+    c.add_argument('--cholesky-precision', choices=('fp64', 'fp32'), default='fp64',
+                   help='Hessian Cholesky / block-LDL の計算精度 (既定: fp64)')
+    svh_grp = c.add_mutually_exclusive_group()
+    svh_grp.add_argument('--svh-refit', dest='svh_refit', action='store_true', default=True,
+                         help='LDLQ 完了後に Hessian 重み付き閉形式で出力行スケール (svh) を再適合 (既定: 有効)')
+    svh_grp.add_argument('--no-svh-refit', dest='svh_refit', action='store_false',
+                         help='LDLQ 後の出力行スケール (svh) 再適合を無効化')
+    c.add_argument('--h-out', type=Path, default=None,
+                   help='両側 LDLQ 用の共有 [D, D] 出力側 Hessian safetensors ファイル')
+    c.add_argument('--two-sided-targets', choices=('down', 'dense_out', 'down_and_dense_out', 'all'),
+                   default='down_and_dense_out',
+                   help='両側 LDLQ を適用する射影対象 (既定: down_and_dense_out)')
+    c.add_argument('--h-out-sigma-reg', type=float, default=None,
+                   help='出力側 Hessian H_out の対角減衰係数 (省略時は --sigma-reg を使用)')
+    c.add_argument('--pack-mode', choices=('concat', 'single-doc'), default='concat',
+                   help='キャリブレーション行のパッキング方式 (concat / single-doc、既定: concat)')
+    c.add_argument('--assistant-only', action='store_true',
+                   help='キャリブレーションの Hessian / KL マスクを assistant 応答トークンのみに限定')
+    c.add_argument('--kl-mask', type=Path, default=None,
+                   help='トークン単位 KL / 損失マスクファイル (.safetensors または .pt)')
+    c.add_argument('--self-calib', type=Path, default=None,
+                   help='自己生成応答コーパス (.safetensors / .jsonl / .json) をキャリブレーションへ混入')
+    c.add_argument('--self-calib-ratio', type=float, default=None,
+                   help='--self-calib から採用する校正行比率 (0, 1] (既定: 0.25)')
     c.add_argument('--ngram', choices=['none', 'ngram4', 'ngram5', 'ngram6', 'ngram8'], default='none')
     c.add_argument('--ngram-model-family', choices=['auto', 'hy4', 'qwen4exp'], default='auto')
     c.add_argument('--threads', type=int, default=8)

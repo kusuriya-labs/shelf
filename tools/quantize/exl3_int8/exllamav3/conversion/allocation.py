@@ -2,8 +2,33 @@ from __future__ import annotations
 import math
 import bisect
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+import importlib.util
+from pathlib import Path
+import sys
+from typing import TYPE_CHECKING, Mapping, Sequence
 import re
+
+if __package__:
+    from .sensitivity_alloc import (
+        AllocTarget,
+        AllocationResult,
+        SUPPORTED_EXL3_RATES,
+        solve_optimal_bit_allocation,
+    )
+else:
+    _sa_name = f"{__name__}_sensitivity_alloc"
+    _sa_mod = sys.modules.get(_sa_name)
+    if _sa_mod is None:
+        _sa_spec = importlib.util.spec_from_file_location(
+            _sa_name, Path(__file__).with_name("sensitivity_alloc.py")
+        )
+        _sa_mod = importlib.util.module_from_spec(_sa_spec)
+        sys.modules[_sa_name] = _sa_mod
+        _sa_spec.loader.exec_module(_sa_mod)
+    AllocTarget = _sa_mod.AllocTarget
+    AllocationResult = _sa_mod.AllocationResult
+    SUPPORTED_EXL3_RATES = _sa_mod.SUPPORTED_EXL3_RATES
+    solve_optimal_bit_allocation = _sa_mod.solve_optimal_bit_allocation
 if TYPE_CHECKING:
     from ..model import Model, Config
 
@@ -140,6 +165,78 @@ def classify_target_roles(
     return is_attn, is_attn_q, is_attn_kvo, is_shared
 
 
+def is_dense_trunk_key(
+    key: str,
+    *,
+    in_attn: bool = False,
+    in_gdn: bool = False,
+    in_indexer: bool = False,
+    in_shared: bool = False,
+) -> bool:
+    if ".experts." in key or in_indexer or is_indexer_key(key):
+        return False
+    return (
+        in_attn
+        or in_gdn
+        or in_shared
+        or is_attention_key(key, in_attn=in_attn, in_gdn=in_gdn, in_indexer=in_indexer)
+        or is_gdn_key(key)
+        or is_shared_expert_key(key)
+        or ".mlp." in f".{key}."
+        or ".ffn." in f".{key}."
+    )
+
+
+def _lookup_sensitivity_for_key(key: str, sensitivities: Mapping[str, float], default_val: float | None) -> float | None:
+    if key in sensitivities:
+        return float(sensitivities[key])
+    match = re.fullmatch(r"(.+\.experts\.\d+)\.[^.]+", key)
+    if match and match.group(1) in sensitivities:
+        return float(sensitivities[match.group(1)])
+    proj = key.rsplit(".", 1)[-1]
+    if proj in sensitivities:
+        return float(sensitivities[proj])
+    return default_val
+
+
+def allocate_sensitivity_rates(
+    targets: Mapping[str, QTarget],
+    sensitivities: Mapping[str, float],
+    target_avg_bpw: float,
+    *,
+    allowed_rates: Sequence[float] = SUPPORTED_EXL3_RATES,
+    locked_keys: set[str] | frozenset[str] = frozenset(),
+    mse_table: Mapping[float, float] | None = None,
+    strict_budget: bool = True,
+) -> AllocationResult:
+    if not targets:
+        raise ValueError("感度配分を適用できる対象がありません")
+    vals = [float(v) for v in sensitivities.values() if v > 0]
+    median_default = sorted(vals)[len(vals) // 2] if vals else 1.0
+    allowed = tuple(sorted({float(r) for r in allowed_rates}))
+    if not allowed:
+        raise ValueError("許可レートが空です")
+    specs = []
+    for key, qt in targets.items():
+        sens = _lookup_sensitivity_for_key(key, sensitivities, median_default)
+        if key in locked_keys:
+            specs.append(AllocTarget(key=key, numel=qt.numel, sensitivity=sens, fixed_rate=float(qt.target_bpw)))
+        else:
+            key_rates = tuple(r for r in allowed if r >= qt.min_bpw) if qt.min_bpw > 0 else allowed
+            if not key_rates:
+                raise ValueError(f"{key} の最小ビット幅 {qt.min_bpw} を満たすレートがありません")
+            specs.append(AllocTarget(key=key, numel=qt.numel, sensitivity=sens, allowed_rates=key_rates))
+    result = solve_optimal_bit_allocation(
+        specs,
+        target_avg_bpw,
+        mse_table=mse_table,
+        strict_budget=strict_budget,
+    )
+    for key, rate in result.rates.items():
+        targets[key].target_bpw = int(rate) if rate == int(rate) else rate
+    return result
+
+
 def create_q_strategy(
     model: Model,
     mtp_model: Model,
@@ -153,6 +250,11 @@ def create_q_strategy(
     projection_bpw=None,
     expert_heat=None,
     min_attn_shared_5bit: bool = True,
+    sensitivity_map: Mapping[str, float] | None = None,
+    dense_w8: bool = False,
+    alloc_mode: str = "legacy",
+    allowed_rates: Sequence[float] | None = None,
+    online_heat: bool = False,
 ) -> (dict, float):
     """
     Build the per-module quantization bitrate strategy for a converted model.
@@ -199,7 +301,19 @@ def create_q_strategy(
                 in_indexer=cur_indexer,
                 in_shared=in_shared,
             )
-            target_roles[module.key] = roles
+            target_roles[module.key] = (
+                roles[0],
+                roles[1],
+                roles[2],
+                roles[3],
+                is_dense_trunk_key(
+                    module.key,
+                    in_attn=cur_attn,
+                    in_gdn=cur_gdn,
+                    in_indexer=cur_indexer,
+                    in_shared=in_shared,
+                ),
+            )
             if fixed_bpw is not None:
                 numel = module.weights_numel()
                 aux_targets[module.key] = QTarget(
@@ -311,12 +425,14 @@ def create_q_strategy(
         raise ValueError("射影レートの指定が不正です")
     matched = set()
     explicit_protected = set()
+    explicit_generic = set()
     for key, target in targets.items():
-        is_attn, is_attn_q, is_attn_kvo, is_shared = target_roles[key]
+        is_attn, is_attn_q, is_attn_kvo, is_shared, is_dense = target_roles[key]
         projection = key.rsplit(".", 1)[-1].removesuffix("_proj")
         if projection in _GENERIC_PROJECTION_NAMES and projection in projection_bpw:
             target.target_bpw = projection_bpw[projection]
             matched.add(projection)
+            explicit_generic.add(key)
         if is_shared and "shared_expert" in projection_bpw:
             target.target_bpw = projection_bpw["shared_expert"]
             matched.add("shared_expert")
@@ -335,21 +451,71 @@ def create_q_strategy(
             explicit_protected.add(key)
     if matched != set(projection_bpw):
         raise ValueError(f"対象のない射影: {sorted(set(projection_bpw)-matched)}")
-    if expert_heat is not None:
-        allocate_expert_rates(targets, expert_heat)
+    if dense_w8:
+        for key, target in targets.items():
+            if key in explicit_protected or key in explicit_generic:
+                continue
+            _, _, _, _, is_dense = target_roles[key]
+            if is_dense:
+                target.target_bpw = 8
+                explicit_protected.add(key)
     if min_attn_shared_5bit:
         for key, target in targets.items():
             if key in explicit_protected:
                 continue
-            is_attn, _, _, is_shared = target_roles[key]
+            is_attn, _, _, is_shared, _ = target_roles[key]
             if (is_attn or is_shared) and target.target_bpw < 5:
                 target.target_bpw = 5
         for key, target in aux_targets.items():
             if not aux_is_mtp.get(key, False):
                 continue
-            is_attn, _, _, is_shared = target_roles[key]
+            is_attn, _, _, is_shared, _ = target_roles[key]
             if (is_attn or is_shared) and target.target_bpw <= 8 and target.target_bpw < 5:
                 target.target_bpw = 5
+    if alloc_mode not in ("legacy", "optimal"):
+        raise ValueError(f"不正な alloc_mode です: {alloc_mode}")
+    if sensitivity_map is not None or (alloc_mode == "optimal" and (expert_heat is not None or online_heat)):
+        sens_src = sensitivity_map if sensitivity_map is not None else expert_heat
+        locked = set(explicit_protected) | set(explicit_generic)
+        if sensitivity_map is None:
+            experts = {key.rsplit(".", 1)[0] for key in targets if ".experts." in key}
+            if not experts or (not online_heat and not experts.issubset(expert_heat)):
+                raise ValueError("対象となる expert または必要なルーティング頻度がありません")
+            locked.update(key for key in targets if ".experts." not in key)
+            if online_heat:
+                sens_src = {key: 1.0 for key in experts}
+        elif not any(_lookup_sensitivity_for_key(k, sensitivity_map, None) is not None for k in targets):
+            raise ValueError("感度ファイルに対象のテンソルがありません")
+        if hq:
+            for key in locked:
+                targets[key].clamp_min()
+        rates_pool = SUPPORTED_EXL3_RATES if allowed_rates is None else tuple(allowed_rates)
+        alloc_targets = {
+            k: QTarget(
+                t.numel,
+                t.target_bpw,
+                t.min_bpw if hq else 0,
+                t.priority,
+            )
+            for k, t in targets.items()
+        }
+        if min_attn_shared_5bit:
+            for key, qt in alloc_targets.items():
+                is_attn, _, _, is_shared, _ = target_roles[key]
+                if key not in locked and (is_attn or is_shared):
+                    qt.min_bpw = max(5, qt.min_bpw)
+        allocate_sensitivity_rates(
+            alloc_targets,
+            sens_src,
+            bpw,
+            allowed_rates=rates_pool,
+            locked_keys=locked,
+            strict_budget=True,
+        )
+        for key, qt in alloc_targets.items():
+            targets[key].target_bpw = qt.target_bpw
+    elif expert_heat is not None:
+        allocate_expert_rates(targets, expert_heat)
 
     # Apply constraint from --hq:
     final_bits = 0

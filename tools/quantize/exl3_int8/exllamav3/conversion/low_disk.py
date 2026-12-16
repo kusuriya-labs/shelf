@@ -285,7 +285,7 @@ def plan_shards(manager, collection, modules, extra_keys):
     manager.last_use = last
 
 
-def save_checkpoint(args, job_state, state, original_input_ids, save_dict, save_tensor):
+def save_checkpoint(args, job_state, state, original_input_ids, save_dict, save_tensor, *, token_masks=None):
     if args.get('no_checkpoint'):
         return False
     validate_conversion_dirs(args.get('in_dir'), args['work_dir'], args.get('out_dir'))
@@ -301,6 +301,8 @@ def save_checkpoint(args, job_state, state, original_input_ids, save_dict, save_
     save_dict('ckpt_new/job.json', job_state, args)
     save_tensor(checkpoint_state, 'ckpt_new/state.safetensors', args)
     save_tensor(original_input_ids, 'ckpt_new/original_input_ids.safetensors', args)
+    if token_masks is not None:
+        save_tensor(token_masks, 'ckpt_new/token_masks.safetensors', args)
     if old.exists():
         safe_rmtree(old, model_dir=args.get('in_dir'), work_dir=work)
     current.rename(old)

@@ -640,7 +640,25 @@ class Linear(Module):
             # accumulation, and no diagonal damping can repair non-finite entries afterwards.
             # Drop the affected rows; the inf_nan counter above still reports them
             finite = torch.isfinite(x).all(dim = 1)
-            if not finite.all():
+            token_mask = params.get("token_mask")
+            if token_mask is not None:
+                m = token_mask.reshape(-1)
+                if m.shape[0] != rows:
+                    raise ValueError(f"{self.key} のマスク長 {m.numel()} と入力行数 {rows} が一致しません")
+                m = m.to(device=x.device)
+                if not torch.isfinite(m).all().item() or (m < 0).any().item():
+                    raise ValueError("マスクには非負の有限値が必要です")
+                valid = finite & (m > 0)
+                x = x[valid]
+                if not x.shape[0]:
+                    return
+                if m.is_floating_point():
+                    w = m[valid].float()
+                    x.mul_(w.sqrt().unsqueeze(1))
+                    rows = float(w.sum().item())
+                else:
+                    rows = x.shape[0]
+            elif not finite.all():
                 x = x[finite]
                 rows = x.shape[0]
 

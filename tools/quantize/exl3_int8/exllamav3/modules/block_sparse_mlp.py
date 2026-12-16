@@ -502,11 +502,17 @@ class BlockSparseMLP(Module):
             if counts is not None and params.get("activate_all_experts"):
                 probe = {k:v for k,v in params.items() if k not in ("capture", "activate_all_experts")}
                 selected, _ = self.routing_fn(bsz, self.routing_cfg, z, probe)
-                hits = torch.bincount(selected.reshape(-1), minlength=self.num_experts)
+                selected = selected.clone()
             selected_experts, routing_weights = self.routing_fn(bsz, self.routing_cfg, z, params)
             if counts is not None:
                 if not params.get("activate_all_experts"):
-                    hits = torch.bincount(selected_experts.reshape(-1), minlength=self.num_experts)
+                    selected = selected_experts
+                mask = params.get("token_mask")
+                if mask is None:
+                    hits = torch.bincount(selected.reshape(-1), minlength=self.num_experts)
+                else:
+                    weights = mask.to(device=selected.device, dtype=torch.float32).reshape(-1, 1)
+                    hits = torch.bincount(selected.reshape(-1), weights.expand_as(selected).reshape(-1), minlength=self.num_experts)
                 names = tuple(l.key.rsplit(".", 1)[0] for l in self.downs)
                 if len(names) != hits.numel():
                     raise ValueError("ルーティング頻度と expert 名の数が一致しません")
@@ -565,6 +571,12 @@ class BlockSparseMLP(Module):
                 expert_count = torch.bincount(flat_expert_local, minlength = E + 1)
                 expert_count_list = expert_count.tolist()
                 input_params = params
+                flat_token_mask = None
+                if "capture" in params and params.get("token_mask") is not None:
+                    tm = params["token_mask"].reshape(-1)
+                    if tm.shape[0] != y.shape[0]:
+                        raise ValueError("ルーティング前の行数とマスク長が一致しません")
+                    flat_token_mask = tm.to(device=y.device)
                 if self.routed_down_calibration and "capture" in params:
                     self.ups[0].capture_H(y, params)
                     input_params = {k: v for k, v in params.items() if k != "capture"}
@@ -577,16 +589,23 @@ class BlockSparseMLP(Module):
                     top_x = token_sorted[start:end]
                     w = weight_sorted[start:end].unsqueeze(1)
                     current_state = y.index_select(0, top_x)
-                    u = self.ups[expert_idx].forward(current_state, input_params)
+                    if flat_token_mask is not None:
+                        sub_mask = flat_token_mask.index_select(0, top_x)
+                        exp_in_params = input_params if "capture" not in input_params else {**input_params, "token_mask": sub_mask}
+                        down_params = {**params, "token_mask": sub_mask}
+                    else:
+                        exp_in_params = input_params
+                        down_params = params
+                    u = self.ups[expert_idx].forward(current_state, exp_in_params)
                     if self.gated:
-                        g = self.gates[expert_idx].forward(current_state, input_params)
+                        g = self.gates[expert_idx].forward(current_state, exp_in_params)
                         a = u if self.interm_dtype == torch.half else torch.empty_like(u, dtype = torch.half)
                         self.activation_fn_call(g, u, a, self.act_limit)
                     else:
                         a = self.gateless_act(u)
                         if a.dtype != torch.half:
                             a = a.half()
-                    current_state = self.downs[expert_idx].forward(a, params)
+                    current_state = self.downs[expert_idx].forward(a, down_params)
                     current_state.mul_(w)
                     final_hidden_states.index_add_(0, top_x, current_state)
                     start = end

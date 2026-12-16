@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+import math
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from quant_devices import resolve_devices
@@ -18,9 +19,11 @@ from ..util.memory import free_mem, malloc_trim
 from ..util import Timer, human_time
 from ..util.tensor import save_tensor_image
 from ..util.measures import cosine_error, sqnr
-from .calibration_data import get_default_calibration, get_file_calibration
+from .calibration_data import PACK_MODES, get_calibration_bundle, get_default_calibration, get_file_calibration
 from .compile import compile_model, dsize
-from .allocation import QTarget, allocate_expert_rates, create_q_strategy, create_q_strategy_from_recipe, print_strategy
+from .allocation import QTarget, allocate_expert_rates, allocate_sensitivity_rates, create_q_strategy, create_q_strategy_from_recipe, print_strategy
+from .sensitivity_alloc import load_sensitivity_file
+from ..modules.quant.exl3_lib.twosided import TWOSIDED_TARGET_MODES, load_h_out_for_linears
 from ..loader.safetensors_alt import save_file, safe_open
 import os, shutil
 import json
@@ -65,6 +68,22 @@ parser.add_argument("--projection-bpw", default=None)
 parser.add_argument("--sigma-reg", type=float, choices=(0.01, 0.025), default=None)
 parser.add_argument("--expert-heat", default=None)
 parser.add_argument("--heat-alloc", action="store_true", default=None)
+parser.add_argument("--sensitivity-file", type=str, default=None, help="Per-tensor/per-expert sensitivity or 2-point KL JSON file")
+parser.add_argument("--alloc-mode", choices=("legacy", "optimal"), default=None, help="Bit allocation mode: legacy or optimal")
+parser.add_argument("--dense-w8", action="store_true", default=None, help="Protect dense trunk linear projections at 8 bpw")
+parser.add_argument("--dense-head-w8", action="store_true", default=None, help="Protect dense trunk linear projections and lm_head at 8 bpw")
+parser.add_argument("--cholesky-precision", choices=("fp64", "fp32"), default=None, help="Hessian Cholesky precision: fp64 (default) or fp32")
+svh_refit_group = parser.add_mutually_exclusive_group()
+svh_refit_group.add_argument("--svh-refit", dest="svh_refit", action="store_true", default=None, help="Refit output channel scales (svh) after LDLQ (default enabled)")
+svh_refit_group.add_argument("--no-svh-refit", dest="svh_refit", action="store_false", default=None, help="Disable post-LDLQ output channel scale refit")
+parser.add_argument("--h-out", type=str, default=None, help="Shared [D, D] output Hessian safetensors file for two-sided LDLQ")
+parser.add_argument("--two-sided-targets", choices=TWOSIDED_TARGET_MODES, default=None, help="Target projections for two-sided LDLQ")
+parser.add_argument("--h-out-sigma-reg", type=float, default=None, help="Diagonal damping for output Hessian H_out")
+parser.add_argument("--pack-mode", choices=PACK_MODES, default=None, help="Calibration packing mode: concat (default) or single-doc")
+parser.add_argument("--assistant-only", action="store_true", default=None, help="Restrict calibration Hessian / KL mask to assistant response tokens")
+parser.add_argument("--kl-mask", type=str, default=None, help="External per-token KL / loss mask file (.safetensors or .pt)")
+parser.add_argument("--self-calib", type=str, default=None, help="Self-generated response corpus (.safetensors, .jsonl, or .json) to mix into calibration")
+parser.add_argument("--self-calib-ratio", type=float, default=None, help="Fraction of calibration rows drawn from --self-calib (default: 0.25)")
 parser.add_argument("--rowblk-mixed", action="store_true", default=None)
 parser.add_argument("--no-min-attn-shared-5bit", dest="min_attn_shared_5bit", action="store_false", default=None,
                     help="Disable default 5-bit floor for self_attn (excluding indexer) and shared_expert")
@@ -188,7 +207,7 @@ def prepare(args) -> (dict, dict, bool, str):
         return None, None, False, "Must specify --out_dir or --resume"
     if args.codebook != "mul1":
         return None, None, False, "Codebook must be mul1"
-    if args.bits is not None and (args.bits > 8 or args.bits < 1):
+    if args.bits is not None and (not math.isfinite(args.bits) or not 1 <= args.bits <= 8):
         return None, None, False, "--bits must be between 1 and 8"
     if args.head_bits is not None and (args.head_bits > 8 or args.head_bits < 1) and args.head_bits != 16:
         return None, None, False, "--head_bits must be between 1 and 8, or 16"
@@ -202,6 +221,34 @@ def prepare(args) -> (dict, dict, bool, str):
         args.reuse_exl3 = str(Path(args.reuse_exl3).resolve())
         if args.adapter:
             return None, None, False, "--reuse-exl3 cannot be combined with --adapter"
+    if args.h_out and not os.path.isfile(args.h_out):
+        return None, None, False, f"--h-out file not found: {args.h_out}"
+    if args.h_out_sigma_reg is not None and (not math.isfinite(args.h_out_sigma_reg) or args.h_out_sigma_reg < 0):
+        return None, None, False, "--h-out-sigma-reg must be >= 0"
+    if args.kl_mask and not os.path.isfile(args.kl_mask):
+        return None, None, False, f"--kl-mask file not found: {args.kl_mask}"
+    if args.self_calib and not os.path.isfile(args.self_calib):
+        return None, None, False, f"--self-calib file not found: {args.self_calib}"
+    if args.self_calib_ratio is not None and not (0.0 < args.self_calib_ratio <= 1.0):
+        return None, None, False, "--self-calib-ratio must be in (0, 1]"
+    if args.sensitivity_file and not os.path.isfile(args.sensitivity_file):
+        return None, None, False, f"--sensitivity-file not found: {args.sensitivity_file}"
+    if not args.resume and args.h_out_sigma_reg is not None and not args.h_out:
+        raise ValueError("--h-out-sigma-reg には --h-out が必要です")
+    if not args.resume and args.self_calib_ratio is not None and not args.self_calib:
+        raise ValueError("--self-calib-ratio には --self-calib が必要です")
+    if not args.resume and args.alloc_mode == "optimal" and not (args.sensitivity_file or args.heat_alloc or args.expert_heat):
+        raise ValueError("--alloc-mode optimal には感度ファイルまたはルーティング頻度が必要です")
+    if args.h_out and args.rowblk_mixed:
+        raise ValueError("--h-out と --rowblk-mixed は併用できません")
+    if args.sensitivity_file and (args.expert_heat or args.heat_alloc):
+        raise ValueError("--sensitivity-file とルーティング頻度による配分は併用できません")
+    if args.recipe and (args.sensitivity_file or args.dense_w8 or args.dense_head_w8 or args.alloc_mode == "optimal"):
+        raise ValueError("--recipe と自動ビット配分は併用できません")
+    if args.dense_head_w8:
+        args.dense_w8 = True
+        if args.head_bits is None:
+            args.head_bits = 8
 
     # Per-tensor recipe: parsed up front so its bitrates can stand in for --bits/--head_bits.
     # The tensor map is stored in the job args below, so a resumed job keeps quantizing to the
@@ -237,6 +284,20 @@ def prepare(args) -> (dict, dict, bool, str):
         in_args["work_dir"] = args.work_dir
         in_args.setdefault("min_attn_shared_5bit", False)
         in_args.setdefault("reuse_exl3", "")
+        in_args.setdefault("cholesky_precision", "fp32")
+        in_args.setdefault("svh_refit", False)
+        in_args.setdefault("h_out", "")
+        in_args.setdefault("two_sided_targets", "down_and_dense_out")
+        in_args.setdefault("h_out_sigma_reg", None)
+        in_args.setdefault("pack_mode", "concat")
+        in_args.setdefault("assistant_only", False)
+        in_args.setdefault("kl_mask", "")
+        in_args.setdefault("self_calib", "")
+        in_args.setdefault("self_calib_ratio", 0.25)
+        in_args.setdefault("sensitivity_file", "")
+        in_args.setdefault("alloc_mode", "legacy")
+        in_args.setdefault("dense_w8", False)
+        in_args.setdefault("dense_head_w8", False)
         if in_args["reuse_exl3"]:
             in_args["reuse_exl3"] = str(Path(in_args["reuse_exl3"]).resolve())
         if "apply_out_scales" in in_args:
@@ -260,14 +321,14 @@ def prepare(args) -> (dict, dict, bool, str):
 
     def override(arg, can_override, default):
         if (arg not in args or vars(args)[arg] is None) and arg not in in_args:
-            if default is not None:
+            if default is not None or arg == "h_out_sigma_reg":
                 in_args[arg] = default
             else:
                 raise ValueError(f" ## Missing required argument: {arg}")
         if arg in args and vars(args)[arg] is not None:
             new = vars(args)[arg]
             if arg in in_args and in_args[arg] != new:
-                if not new and arg not in ("fast_head_capture", "min_attn_shared_5bit"):
+                if not new and arg not in ("fast_head_capture", "min_attn_shared_5bit", "svh_refit", "h_out_sigma_reg"):
                     # An unset store_true flag (or a zero default) can't be told from "unspecified":
                     # the resumed job's saved value stands (e.g. --hq stays on when resuming without it)
                     return
@@ -295,6 +356,20 @@ def prepare(args) -> (dict, dict, bool, str):
         ("sigma_reg", False, 0.025),
         ("expert_heat", False, ""),
         ("heat_alloc", False, False),
+        ("sensitivity_file", False, ""),
+        ("alloc_mode", False, "legacy"),
+        ("dense_w8", False, False),
+        ("dense_head_w8", False, False),
+        ("cholesky_precision", False, "fp64"),
+        ("svh_refit", False, True),
+        ("h_out", False, ""),
+        ("two_sided_targets", False, "down_and_dense_out"),
+        ("h_out_sigma_reg", False, None),
+        ("pack_mode", False, "concat"),
+        ("assistant_only", False, False),
+        ("kl_mask", False, ""),
+        ("self_calib", False, ""),
+        ("self_calib_ratio", False, 0.25),
         ("rowblk_mixed", False, False),
         ("min_attn_shared_5bit", False, True),
         ("reuse_exl3", False, ""),
@@ -348,6 +423,8 @@ def prepare(args) -> (dict, dict, bool, str):
     # Recipe strategy travels with the job; a stored map from a resumed job wins over the file
     if recipe_tensors is not None and "recipe_strategy" not in in_args:
         in_args["recipe_strategy"] = recipe_tensors
+    if in_args.get("sensitivity_file") and "sensitivity_map" not in in_args:
+        in_args["sensitivity_map"] = load_sensitivity_file(in_args["sensitivity_file"])
 
     # Momentary args
     in_args["image_dump"] = args.image_dump
@@ -479,11 +556,23 @@ def get_base_model(args):
     return config, model, mtp_model, vision_model, tokenizer, use_reference_state
 
 
-def prepare_state(args, job_state, config, model, tokenizer):
+def prepare_state_with_masks(args, job_state, config, model, tokenizer):
     idx = job_state["next_module_idx"]
+    token_masks = None
+    use_bundle = bool(
+        args.get("pack_mode", "concat") != "concat"
+        or args.get("assistant_only")
+        or args.get("kl_mask")
+        or args.get("self_calib")
+        or Path(args.get("cal_data") or "").suffix.lower() in (".json", ".jsonl")
+    )
     if idx == 0:
         print(f" -- Preparing input state")
-        if args.get("cal_data"):
+        if use_bundle:
+            bundle = get_calibration_bundle(args, tokenizer)
+            state = bundle.rows
+            token_masks = bundle.kl_masks
+        elif args.get("cal_data"):
             print(f"    Calibration data: {args['cal_data']}")
             state = get_file_calibration(args, tokenizer)
         else:
@@ -501,6 +590,17 @@ def prepare_state(args, job_state, config, model, tokenizer):
             else:
                 state = state.float() if state.dtype in (torch.float16, torch.bfloat16) else state
         original_input_ids = load_tensor("ckpt/original_input_ids.safetensors", args)
+        if use_bundle:
+            token_masks = load_tensor("ckpt/token_masks.safetensors", args)
+            if len(token_masks) != len(state) or any(m.shape != ids.shape for m, ids in zip(token_masks, original_input_ids)):
+                raise ValueError("チェックポイントのマスクと入力の形状が一致しません")
+    return state, original_input_ids, token_masks
+
+
+def prepare_state(args, job_state, config, model, tokenizer):
+    state, original_input_ids, token_masks = prepare_state_with_masks(args, job_state, config, model, tokenizer)
+    if token_masks is not None:
+        args["_token_masks"] = token_masks
     return state, original_input_ids
 
 
@@ -518,7 +618,7 @@ def rotation_seed(key, side):
     return int.from_bytes(hashlib.blake2b(data, digest_size=8).digest(), "little")
 
 
-def make_quant_args(args, idx, K, devices, device_ratios = None, key = None, qmap = None):
+def make_quant_args(args, idx, K, devices, device_ratios = None, key = None, qmap = None, h_out = None):
     if K not in (1, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8):
         raise ValueError(f"交互幅トレリスで表現できないレート: {K}")
     quant_args = {
@@ -526,6 +626,8 @@ def make_quant_args(args, idx, K, devices, device_ratios = None, key = None, qma
         "input_seed": rotation_seed(qmap or key or idx, "input"),
         "K": int(K),
         "sigma_reg": args.get("sigma_reg", 0.025),
+        "fp64_cholesky": args.get("cholesky_precision", "fp64") == "fp64",
+        "svh_refit": bool(args.get("svh_refit", True)),
         "half_bit": K != int(K),
         "rowblk_mixed": bool(args.get("rowblk_mixed") and K != int(K) and key and ".experts." not in key),
         "devices": devices,
@@ -533,6 +635,10 @@ def make_quant_args(args, idx, K, devices, device_ratios = None, key = None, qma
         "apply_out_scales": args["apply_out_scales"],
         "debug_dir": os.path.join(args["work_dir"], "debug"),
     }
+    if h_out is not None:
+        quant_args["H_out"] = h_out
+        if args.get("h_out_sigma_reg") is not None:
+            quant_args["h_out_sigma_reg"] = float(args["h_out_sigma_reg"])
     if args["codebook"] == "mcg":
         quant_args.update({"mcg": True})
     elif args["codebook"] == "mul1":
@@ -584,7 +690,7 @@ def print_quantized_linear(config, linear, quant_args, proxy_err, time_str = "")
     )
 
 
-def group_quant_linears(linears, strategy, capture_H, max_cat_cols = 32768, max_stack = 16):
+def group_quant_linears(linears, strategy, capture_H, max_cat_cols = 32768, max_stack = 16, h_out_by_key = None):
     """
     Partition linears into groups for batched quantization. Tensors sharing a Hessian (same qmap) at the same
     bitrate concatenate along out_features; leftover same-shape, same-bitrate tensors with individual Hessians
@@ -598,7 +704,8 @@ def group_quant_linears(linears, strategy, capture_H, max_cat_cols = 32768, max_
     shared = {}
     for linear in linears:
         K = strategy[linear.key]
-        if K == 16 or linear.qmap not in capture_H:
+        has_h_out = bool(h_out_by_key and linear.key in h_out_by_key)
+        if K == 16 or linear.qmap not in capture_H or has_h_out:
             groups.append([linear])
         else:
             shared.setdefault((linear.qmap, K, linear.in_features), []).append(linear)
@@ -650,10 +757,10 @@ def _tile_split_devices(numel, devices, device_ratios):
     return devices[:max_dev], None
 
 
-def quantize_linears_single(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state):
+def quantize_linears_single(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, h_out_by_key = None):
 
     allow_grouping = not args.get("rowblk_mixed") and state is not None and not args["image_dump"] and not args["verbose"]
-    groups = group_quant_linears(linears, strategy, capture_H if allow_grouping else None)
+    groups = group_quant_linears(linears, strategy, capture_H if allow_grouping else None, h_out_by_key = h_out_by_key)
 
     if state is None and args.get("share_input_su"):
         capture_H = {}
@@ -662,10 +769,13 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
                 capture_H[linear.qmap] = linear.init_H_data(False)
 
     for group in groups:
-        quantize_group(args, group, config, strategy, idx, devices, device_ratios, capture_H, state, True)
+        if h_out_by_key:
+            quantize_group(args, group, config, strategy, idx, devices, device_ratios, capture_H, state, True, h_out_by_key = h_out_by_key)
+        else:
+            quantize_group(args, group, config, strategy, idx, devices, device_ratios, capture_H, state, True)
 
 
-def quantize_group(args, group, config, strategy, idx, devices, device_ratios, capture_H, state, show_progress):
+def quantize_group(args, group, config, strategy, idx, devices, device_ratios, capture_H, state, show_progress, h_out_by_key = None):
     if len(group) > 1:
         quant_args_list = [
             make_quant_args(
@@ -703,7 +813,8 @@ def quantize_group(args, group, config, strategy, idx, devices, device_ratios, c
             idx,
             strategy[linear.key],
             *_tile_split_devices(linear.weights_numel(), devices, device_ratios),
-            key = linear.key, qmap = linear.qmap
+            key = linear.key, qmap = linear.qmap,
+            h_out = h_out_by_key.get(linear.key) if h_out_by_key else None,
         )
 
         with Timer() as t:
@@ -725,9 +836,9 @@ def quantize_group(args, group, config, strategy, idx, devices, device_ratios, c
         print_quantized_linear(config, linear, quant_args, proxy_err, f"  [{t.interval:4.2f} s]")
 
 
-def quantize_linears_parallel(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state):
+def quantize_linears_parallel(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, h_out_by_key = None):
     allow_grouping = not args.get("rowblk_mixed") and state is not None and not args["verbose"]
-    groups = group_quant_linears(linears, strategy, capture_H if allow_grouping else None)
+    groups = group_quant_linears(linears, strategy, capture_H if allow_grouping else None, h_out_by_key = h_out_by_key)
     jobs = [(sum(l.weights_numel() for l in group), group) for group in groups]
     queues = [deque() for _ in devices]
     loads = [0] * len(devices)
@@ -756,7 +867,10 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
                     break
                 cost, group = queues[owner].popleft()
                 loads[owner] -= cost
-            quantize_group(args, group, config, strategy, idx, [device], None, capture_H, state, False)
+            if h_out_by_key:
+                quantize_group(args, group, config, strategy, idx, [device], None, capture_H, state, False, h_out_by_key = h_out_by_key)
+            else:
+                quantize_group(args, group, config, strategy, idx, [device], None, capture_H, state, False)
             done += cost
             with lock:
                 progress_count[0] += len(group)
@@ -872,6 +986,7 @@ def capture_module_parallel(
     title,
     bad_rows,
     fast_head=False,
+    token_masks=None,
 ):
     """
     Run the Hessian-capture forward pass with calibration rows split across devices, each device forwarding its
@@ -902,6 +1017,8 @@ def capture_module_parallel(
                 "activate_all_experts": model.calibration_all_experts,
                 "input_ids": original_input_ids[i],
             }
+            if token_masks is not None:
+                params["token_mask"] = token_masks[i]
             if slicing:
                 params["q_mlp_slice"] = current_slice
             get_preserve(i, params)
@@ -1210,8 +1327,11 @@ def main(args, job_state):
             "Current implementation of this architecture does not support resuming an interrupted quant job."
 
     # Get initial state or resume state
+    token_masks = None
     if use_reference_state:
+        args.pop("_token_masks", None)
         state, original_input_ids = prepare_state(args, job_state, config, model, tokenizer)
+        token_masks = args.pop("_token_masks", None)
         if original_input_ids is None:
             original_input_ids = (
                 state.copy()
@@ -1247,13 +1367,19 @@ def main(args, job_state):
             vision_model = vision_model, vision_bpw = args.get("vision_bits", 16),
         )
     else:
+        sensitivity_map = args.get("sensitivity_map")
         strategy, final_bpw = create_q_strategy(
             model, mtp_model, config, args["bits"], args["head_bits"], args["mtp_bits"], hq,
             vision_model = vision_model, vision_bpw = args.get("vision_bits", 16),
             projection_bpw=json.loads(args["projection_bpw"]),
             expert_heat=json.loads(args["expert_heat"]) if args["expert_heat"] else None,
             min_attn_shared_5bit=args.get("min_attn_shared_5bit", True),
+            sensitivity_map=sensitivity_map,
+            dense_w8=bool(args.get("dense_w8", False)),
+            alloc_mode=args.get("alloc_mode", "legacy"),
+            online_heat=bool(args.get("heat_alloc")),
         )
+    two_sided_targets = args.get("two_sided_targets", "down_and_dense_out")
     args["final_bits"] = round(final_bpw, 2)
     print(" -- Quantization strategy, summary:")
     print(print_strategy(strategy))
@@ -1409,6 +1535,7 @@ def main(args, job_state):
                                     f" -- Capturing: {module.key}" + slice_str,
                                     bad_rows,
                                     fast_head=fast_head,
+                                    token_masks=token_masks,
                                 )
                             finally:
                                 unload_calib_replicas(capture_replicas)
@@ -1426,6 +1553,8 @@ def main(args, job_state):
                                         "activate_all_experts": model.calibration_all_experts,
                                         "input_ids": original_input_ids[i],
                                     }
+                                    if token_masks is not None:
+                                        params["token_mask"] = token_masks[i]
                                     if args.get("heat_alloc"):
                                         params["expert_heat_counts"] = heat_counts
                                     if slicing:
@@ -1489,7 +1618,21 @@ def main(args, job_state):
                         heat.update(zip(expert_names, counts.cpu().tolist()))
                     targets = {l.key: QTarget(l.weights_numel(), strategy[l.key], 0, 0)
                                for l in linears if ".experts." in l.key}
-                    allocate_expert_rates(targets, heat)
+                    if args.get("alloc_mode") == "optimal":
+                        layer_budget = (
+                            sum(t.numel * t.target_bpw for t in targets.values())
+                            / max(1, sum(t.numel for t in targets.values()))
+                        )
+                        projections = json.loads(args["projection_bpw"])
+                        locked = {k for k in targets if k.rsplit(".", 1)[-1].removesuffix("_proj") in projections}
+                        if hq:
+                            for linear in linears:
+                                if linear.key in targets:
+                                    base = args["bits"] if args["bits"] in (2.5, 3.5, 4.5) else math.floor(args["bits"])
+                                    targets[linear.key].min_bpw = min(8, base + linear.select_hq_bits)
+                        allocate_sensitivity_rates(targets, heat, layer_budget, locked_keys=locked)
+                    else:
+                        allocate_expert_rates(targets, heat)
                     strategy.update({key: t.target_bpw for key, t in targets.items()})
 
                 reused_slice_tensors = {}
@@ -1535,15 +1678,19 @@ def main(args, job_state):
                     linear.inner.swap_cpu()
 
                 quant_start = time.monotonic()
+                h_out_by_key = load_h_out_for_linears(
+                    args["h_out"], quant_linears, two_sided_targets,
+                ) if args.get("h_out") and quant_linears else None
                 if quant_linears:
                     if (
                         len(devices) > 1 and len(quant_linears) >= len(devices) and
                         not args["image_dump"] and not args.get("share_input_su") and
                         all(strategy[l.key] <= 8 for l in quant_linears)
                     ):
-                        quantize_linears_parallel(args, quant_linears, config, strategy, idx, devices, eff_ratios("quant_thread"), capture_H, state)
+                        quantize_linears_parallel(args, quant_linears, config, strategy, idx, devices, eff_ratios("quant_thread"), capture_H, state, h_out_by_key=h_out_by_key)
                     else:
-                        quantize_linears_single(args, quant_linears, config, strategy, idx, devices, eff_ratios("quant_tiles"), capture_H, state)
+                        quantize_linears_single(args, quant_linears, config, strategy, idx, devices, eff_ratios("quant_tiles"), capture_H, state, h_out_by_key=h_out_by_key)
+                del h_out_by_key
                 phase_times["quantize"] += time.monotonic() - quant_start
 
                 for m in module:
@@ -1668,7 +1815,7 @@ def main(args, job_state):
             print(f" -- Saving checkpoint")
             from .low_disk import save_checkpoint
             job_state["bad_rows"] = sorted(bad_rows)
-            save_checkpoint(args, job_state, state, original_input_ids, save_dict, save_tensor)
+            save_checkpoint(args, job_state, state, original_input_ids, save_dict, save_tensor, token_masks=token_masks)
             last_checkpoint_time = time.time()
 
     # Quantize additional modules (uncalibrated side models: MTP head, vision tower)

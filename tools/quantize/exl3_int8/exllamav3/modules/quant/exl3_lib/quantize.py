@@ -11,6 +11,9 @@ from ....util import cuda_sync_active
 from ....util.tensor import save_tensor_image
 from functools import lru_cache
 import threading
+from .cholesky_fp64 import block_ldl_fp64, damped_cholesky_fp64
+from .scale_refit import refit_svh_from_regularized
+from .twosided import ldlq_twosided, prepare_twosided_output_factor
 
 # Constant
 had_k, had_n = 128, 128
@@ -450,12 +453,27 @@ def save_failed_cholesky(H: torch.Tensor, quant_args: dict, debug_info: dict | N
 
 def damped_cholesky(H, quant_args, debug_info):
     sigma = quant_args.get("sigma_reg", 0.025)
+    if quant_args.get("fp64_cholesky", True):
+        L64, H64, _ = damped_cholesky_fp64(
+            H,
+            sigma_reg=sigma,
+            max_retries=10,
+            max_cond_sqrt=quant_args.get("cholesky_max_cond_sqrt", 1e7),
+            already_damped=True,
+            on_first_failure=lambda _h: save_failed_cholesky(H, quant_args, debug_info),
+        )
+        H.copy_(H64.to(dtype=H.dtype))
+        return L64.to(dtype=H.dtype)
+    if not torch.isfinite(torch.stack(torch.aminmax(H))).all().item():
+        raise torch.linalg.LinAlgError("Hessian 行列に非有限値が含まれています")
     for attempt in range(11):
         try:
             return torch.linalg.cholesky(H)
         except torch.linalg.LinAlgError:
             if attempt == 0:
                 mean = H.diagonal().mean() / (1 + sigma)
+                if mean <= 0:
+                    mean = max(abs(float(H.amin())), float(H.amax()), 1.0)
                 save_failed_cholesky(H, quant_args, debug_info)
             if attempt == 10:
                 raise
@@ -470,6 +488,41 @@ def block_ldl(H: torch.Tensor, b: int, quant_args: dict, verbose: bool, debug_in
     n, _ = H.shape
     assert (n % b == 0)
     m = n // b
+
+    if quant_args.get("fp64_cholesky", True):
+        sigma = quant_args.get("sigma_reg", 0.025)
+        max_cond_sqrt = quant_args.get("cholesky_max_cond_sqrt", 1e7)
+        try:
+            L, H_damped, _ = block_ldl_fp64(
+                H,
+                b=b,
+                sigma_reg=sigma,
+                max_retries=10,
+                max_cond_sqrt=max_cond_sqrt,
+                already_damped=True,
+                on_first_failure=lambda _h: save_failed_cholesky(H, quant_args, debug_info),
+            )
+            H_cpu = H_damped.cpu()
+            del H_damped
+        except RuntimeError as e:
+            if not isinstance(e, torch.OutOfMemoryError) and "out of memory" not in str(e).lower():
+                raise
+            print(f" !! Out of memory on {H.device}, trying CPU fallback")
+            free_mem()
+            H_in_cpu = H.cpu()
+            L_cpu, H_cpu, _ = block_ldl_fp64(
+                H_in_cpu,
+                b=b,
+                sigma_reg=sigma,
+                max_retries=10,
+                max_cond_sqrt=max_cond_sqrt,
+                already_damped=True,
+                on_first_failure=lambda _h: save_failed_cholesky(H_in_cpu, quant_args, debug_info),
+            )
+            H.copy_(L_cpu)
+            return H, H_cpu
+        H.copy_(L)
+        return H, H_cpu
 
     try:
         L = damped_cholesky(H, quant_args, debug_info)
@@ -1393,6 +1446,7 @@ def quantize_exl3(
         if H is not None and H.is_cuda:
             H = to_device(H, device)
         su = to_device(su, device)
+        sigma_u = su
         if H_diag is not None:
             H_diag = to_device(H_diag, device)
         sv = rotation_signs(n, device, quant_args.get("seed")).unsqueeze(0)
@@ -1446,12 +1500,40 @@ def quantize_exl3(
             weight_r = weight_r.cpu()
 
         # Quantize
+        H_out = quant_args.get("H_out")
         row_meta = {}
         if quant_args.get("rowblk_mixed") and n >= 512:
             weight_q, trellis, rates, offsets = quantize_row_blocks(weight_r, L, quant_args, device)
             row_meta = {"rowblk_rates": rates, "rowblk_word_offs": offsets}
             if q_fallback:
                 mse_err = (weight_q - weight_r).square().mean().item()
+        elif not q_fallback and H_out is not None:
+            L_out, damped_out, _ = prepare_twosided_output_factor(
+                H_out,
+                sv,
+                had_n=had_n,
+                block_size=16,
+                sigma_reg=quant_args.get("h_out_sigma_reg", quant_args.get("sigma_reg", 0.025)),
+                max_cond_sqrt=quant_args.get("cholesky_max_cond_sqrt", 1e7),
+            )
+            del damped_out
+            for dev in devices:
+                torch.cuda.synchronize(dev)
+            main_stream = get_quant_stream(devices[0])
+            with torch.cuda.stream(main_stream):
+                weight_q, encoded_q = ldlq_twosided(
+                    weight_r,
+                    L,
+                    L_out.to(device=L.device),
+                    lambda tiles: quantize_tiles_multigpu(tiles, quant_args),
+                    block_size=16,
+                    perm=tensor_core_perm(device),
+                    perm_i=tensor_core_perm_i(device),
+                    pb=pb,
+                )
+            for dev in devices:
+                torch.cuda.synchronize(dev)
+            del L, L_out
         elif not q_fallback:
             weight_q, encoded_q = ldlq(weight_r, L, quant_args, pb)  #zxc
             del L
@@ -1459,6 +1541,27 @@ def quantize_exl3(
             weight_q, encoded_q, mse_err = fallback_quant(weight_r, device, quant_args, pb)  # zxc
 
         pb.update(tiles_k)
+
+        if apply_out_scales and quant_args.get("svh_refit", True) and not quant_args.get("zeros", False):
+            refit_dev = weight_r.device
+            try:
+                sv, refit_stats = refit_svh_from_regularized(
+                    weight_r,
+                    weight_q,
+                    su.to(refit_dev),
+                    sv.to(refit_dev),
+                    None if q_fallback else H.to(refit_dev),
+                    None if q_fallback else sigma_u.to(refit_dev),
+                    H_out=H_out.to(refit_dev) if H_out is not None else None,
+                    had_k=had_k,
+                    had_n=had_n,
+                    fp16_round=True,
+                )
+                sv = sv.to(device)
+                quant_args["svh_refit_stats"] = refit_stats
+            except torch.OutOfMemoryError:
+                print(" !! メモリ不足のため出力スケールの再適合を省略します")
+                sv = sv.to(device)
 
         # Metrics
         if not q_fallback:
@@ -1763,6 +1866,23 @@ def quantize_exl3_batch(
                         dev_cache[("H", device.index)] = Hd
             else:
                 Hd = finalized[t][0].to(device)
+            if apply_out_scales and qa.get("svh_refit", True) and not qa.get("zeros", False):
+                try:
+                    sv, refit_stats = refit_svh_from_regularized(
+                        weight_rs[bi],
+                        weight_qs[bi],
+                        su,
+                        sv,
+                        Hd,
+                        to_device(H_datas[t]["su"], device),
+                        H_out=None,
+                        had_k=had_k,
+                        had_n=had_n,
+                        fp16_round=True,
+                    )
+                    qa["svh_refit_stats"] = refit_stats
+                except torch.OutOfMemoryError:
+                    print(" !! メモリ不足のため出力スケールの再適合を省略します")
             try:
                 E = weight_rs[bi] - weight_qs[bi]
                 num = block_trace(E, Hd)
