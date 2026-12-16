@@ -50,6 +50,7 @@ _bootstrap_paths()
 from shelf_chat import codec  # noqa: E402
 
 from serverlib import openai_protocol, responses_protocol  # noqa: E402
+from serverlib.vision_encoder import Qwen4VisionEncoder, detect_vision_config  # noqa: E402
 from serverlib.chat_service import ChatService, StreamDone  # noqa: E402
 from serverlib.responses_service import stream_response  # noqa: E402
 from serverlib.systemone_protocol import SystemOneProtocolError  # noqa: E402
@@ -1151,6 +1152,8 @@ def parse_args(argv=None):
                         help="listen address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8000,
                         help="listen port (default 8000)")
+    parser.add_argument("--no-vision", action="store_true",
+                        help="disable CPU vision sidecar even when visual weights exist in model-dir")
     parser.add_argument("--compute", default=None, help="shelf-compute path")
 
     parser.add_argument("--max-seq-len", type=max_seq_len_value, default="auto",
@@ -1768,6 +1771,16 @@ async def _serve(opts) -> int:
         else:
             _log(f"PLaMo EXL3 prefill warmup: {time.monotonic() - started:.2f}s")
 
+    vision_encoder = None
+    if not getattr(opts, "no_vision", False) and os.environ.get("SHELF_DISABLE_VISION") != "1":
+        vcfg = detect_vision_config(opts.model_dir)
+        if vcfg is not None:
+            vision_encoder = Qwen4VisionEncoder(opts.model_dir, vcfg)
+            _log(
+                f"Vision sidecar enabled (CPU, zero VRAM, max_pixels={vcfg.max_pixels}, "
+                f"mrope_section={list(vcfg.mrope_section)})"
+            )
+
     service = ChatService(
         processor=processor,
         prompt_processor=prompt_processor,
@@ -1791,6 +1804,7 @@ async def _serve(opts) -> int:
         default_answer_reserve_tokens=opts.answer_reserve_tokens,
         default_reasoning_close_mode=opts.reasoning_close_mode,
         reasoning_soft_close_tokens=soft_close_tokens,
+        vision_encoder=vision_encoder,
     )
 
     if warm_plamo_exl3 and opts.max_seq_len >= 64:

@@ -822,6 +822,12 @@ struct ExecuteBatchOptions {
     uint32_t tree_committed_end = 0u;
     const uint32_t* tree_committed_end_rows = nullptr;
     const uint32_t* rope_positions = nullptr;
+    const uint32_t* mm_embed_rows = nullptr;
+    const bf16_t* mm_embeds = nullptr;
+    uint32_t mm_embed_count = 0u;
+    uint32_t mm_embed_hidden = 0u;
+    const uint32_t* mrope_pos_3d = nullptr;
+    uint32_t mrope_section[3] = {11u, 11u, 10u};
     const int32_t* tree_row_parent = nullptr;
     const bf16_t* prepared_external_input = nullptr;
     uint32_t prepared_external_input_rows = 0u;

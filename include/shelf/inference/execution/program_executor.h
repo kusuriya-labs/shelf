@@ -327,6 +327,12 @@ struct HostExecutionContext {
     uint32_t host_parameter_count = 0;
     const uint32_t* row_positions = nullptr;
     const uint32_t* rope_positions = nullptr;
+    const uint32_t* mm_embed_rows = nullptr;
+    const ::shelf::bf16_t* mm_embeds = nullptr;
+    uint32_t mm_embed_count = 0u;
+    uint32_t mm_embed_hidden = 0u;
+    const uint32_t* mrope_pos_3d = nullptr;
+    uint32_t mrope_section[3] = {11u, 11u, 10u};
     const double* rope_inv_freq = nullptr;
     uint32_t rope_table_stride = 0;
     uint32_t rope_table_count = 0;

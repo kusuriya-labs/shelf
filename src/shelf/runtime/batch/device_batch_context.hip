@@ -37,6 +37,9 @@ Result<DeviceBatchContextStorage> create_device_batch_context(gpu::GpuArena& are
     auto t_pos = allocate_tensor<uint32_t>(arena, max_tokens);
     if (!t_pos.ok()) return t_pos.status();
     s.row_positions = t_pos.release();
+    auto t_rope_pos = allocate_tensor<uint32_t>(arena, max_tokens);
+    if (!t_rope_pos.ok()) return t_rope_pos.status();
+    s.rope_positions = t_rope_pos.release();
     const uint32_t out_cap = max_requests > max_tokens ? max_requests : max_tokens;
     auto t_out_rows = allocate_tensor<uint32_t>(arena, out_cap);
     if (!t_out_rows.ok()) return t_out_rows.status();

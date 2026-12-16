@@ -23,6 +23,7 @@ struct PagedSequenceState {
           generation(0),
           position(0),
           max_seq_len(0),
+          mrope_delta(0),
           poisoned_(false) {}
 
     PagedSequenceState(const PagedSequenceState&) = delete;
@@ -34,6 +35,7 @@ struct PagedSequenceState {
           generation(std::exchange(other.generation, 0)),
           position(std::exchange(other.position, 0)),
           max_seq_len(std::exchange(other.max_seq_len, 0)),
+          mrope_delta(std::exchange(other.mrope_delta, 0)),
           block_table(std::move(other.block_table)),
           kv_pool_(std::exchange(other.kv_pool_, nullptr)),
           seq_pool_(std::exchange(other.seq_pool_, nullptr)),
@@ -48,6 +50,7 @@ struct PagedSequenceState {
     uint32_t generation;
     uint32_t position;
     uint32_t max_seq_len;
+    int32_t mrope_delta;
 
     std::vector<PageId> block_table;
 

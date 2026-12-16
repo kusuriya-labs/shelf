@@ -45,6 +45,7 @@ from .openai_protocol import (
     OpenAIProtocolError,
     PostThinkingSampling,
     openai_messages_to_hf,
+    openai_messages_to_hf_multimodal,
     resolve_thinking_budget,
 )
 
@@ -52,6 +53,15 @@ _FINISH_REASON_MAP = {
     "stop": "stop",
     "length": "length",
 }
+
+
+def _cleanup_mm_payload(path: Optional[str]) -> None:
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 @dataclass(frozen=True)
@@ -68,6 +78,8 @@ class PreparedChat:
     reasoning_open_token: int = -1
     post_thinking: Optional[PostThinkingSampling] = None
     prefix_cache_save_hint: int = 0
+    mm_payload_path: Optional[str] = None
+    mrope_delta: int = 0
 
 
 @dataclass(frozen=True)
@@ -165,7 +177,8 @@ class ChatService:
                  default_reasoning_budget_tokens: int = 0,
                  default_answer_reserve_tokens: int = DEFAULT_ANSWER_RESERVE_TOKENS,
                  default_reasoning_close_mode: str = DEFAULT_REASONING_CLOSE_MODE,
-                 reasoning_soft_close_tokens: tuple[int, ...] | None = None):
+                 reasoning_soft_close_tokens: tuple[int, ...] | None = None,
+                 vision_encoder: Any = None):
         self._processor = processor
         self._prompt_processor = processor if prompt_processor is None else prompt_processor
         if codec.supports_parallel_prepare(self._prompt_processor):
@@ -198,6 +211,7 @@ class ChatService:
         )
         from .structured_output import GrammarFactory
         self._grammar_factory = GrammarFactory(self._prompt_processor, vocab_size)
+        self._vision_encoder = vision_encoder
         self._prefix_hint_lock = threading.Lock()
         self._prefix_hint_cache: OrderedDict[bytes, tuple[int, bytes]] = OrderedDict()
 
@@ -333,7 +347,7 @@ class ChatService:
         return lcp
 
     def _prepare(self, request: ChatRequest) -> PreparedChat:
-        messages = openai_messages_to_hf(request.messages)
+        messages, raw_images = openai_messages_to_hf_multimodal(request.messages)
 
         tools = request.tools if request.tool_choice != "none" else None
         strict_tools = bool(tools and any(t["function"].get("strict") for t in tools))
@@ -344,6 +358,19 @@ class ChatService:
                                       param="ignore_eos", code="unsupported_parameter")
         if strict_tools and request.stop:
             raise OpenAIProtocolError("strict tools do not support stop", param="stop", code="unsupported_parameter")
+        if raw_images:
+            if self._vision_encoder is None:
+                raise OpenAIProtocolError(
+                    "image input is not supported for this model",
+                    param="messages",
+                    code="unsupported_parameter",
+                )
+            if request.response_schema is not None or grammar_tools:
+                raise OpenAIProtocolError(
+                    "structured output grammar is not supported with image inputs",
+                    param="response_format" if request.response_schema is not None else "tools",
+                    code="unsupported_parameter",
+                )
         tokenizer = getattr(self._prompt_processor, "tokenizer", self._prompt_processor)
         translation = type(tokenizer).__name__ == "Plamo3Tokenizer"
         if request.template_kwargs and not translation:
@@ -411,7 +438,28 @@ class ChatService:
             prefix = ("</think>\n\n" if request.enable_thinking else "") + tool_prefix
             prompt_ids += list(tokenizer.encode(prefix, add_special_tokens=False))
 
+        mm_payload_path: Optional[str] = None
+        mrope_delta = 0
+        if raw_images:
+            try:
+                encoded_vision = self._vision_encoder.encode_image_bytes(raw_images)
+                prompt_ids, mm_payload_path, mrope_delta = (
+                    self._vision_encoder.expand_prompt_and_write_payload(
+                        prompt_ids, encoded_vision
+                    )
+                )
+            except OpenAIProtocolError:
+                _cleanup_mm_payload(mm_payload_path)
+                raise
+            except ValueError as exc:
+                _cleanup_mm_payload(mm_payload_path)
+                raise OpenAIProtocolError(str(exc), param="messages") from exc
+            except Exception as exc:
+                _cleanup_mm_payload(mm_payload_path)
+                raise ChatServiceError(f"vision encoding failed: {exc}", code="compute_error") from exc
+
         if len(prompt_ids) >= self._max_seq_len:
+            _cleanup_mm_payload(mm_payload_path)
             raise OpenAIProtocolError(
                 "context length exceeded",
                 param="messages",
@@ -503,7 +551,8 @@ class ChatService:
 
         prefix_save_hint = 0
         caps = getattr(self._compute, "capabilities", None)
-        if (not getattr(tokenizer, "_shelf_hy4", False) and not translation
+        if (not mm_payload_path
+                and not getattr(tokenizer, "_shelf_hy4", False) and not translation
                 and getattr(caps, "prefix_cache", True)):
             prefix_save_hint = self._compute_prefix_save_hint(
                 messages, tools, request, template_kwargs, prompt_ids
@@ -522,6 +571,8 @@ class ChatService:
             grammar=grammar,
             post_thinking=effective_post_thinking,
             prefix_cache_save_hint=prefix_save_hint,
+            mm_payload_path=mm_payload_path,
+            mrope_delta=mrope_delta,
         )
 
     # ----------------------------------------------------------------- non-stream
@@ -550,7 +601,10 @@ class ChatService:
                 reasoning_content="".join(reasoning_parts),
                 reasoning_tokens=done.reasoning_tokens)
 
-        done = await self._generate(prepared, request)
+        try:
+            done = await self._generate(prepared, request)
+        finally:
+            _cleanup_mm_payload(prepared.mm_payload_path)
 
         generated_ids = [int(x) for x in done.get("generated_ids", [])]
         log_tokens(generated_ids)
@@ -608,6 +662,9 @@ class ChatService:
             extra["reasoning_soft_close_tokens"] = prepared.reasoning_soft_close_tokens
         if prepared.prefix_cache_save_hint > 0:
             extra["prefix_cache_save_hint"] = prepared.prefix_cache_save_hint
+        if prepared.mm_payload_path:
+            extra["mm_payload_path"] = prepared.mm_payload_path
+            extra["mrope_delta"] = prepared.mrope_delta
         try:
             return await self._compute.generate(
                 prepared.prompt_ids,
@@ -643,7 +700,10 @@ class ChatService:
             async for event in inner:
                 yield event
         finally:
-            await inner.aclose()
+            try:
+                await inner.aclose()
+            finally:
+                _cleanup_mm_payload(prepared.mm_payload_path)
 
     async def _stream_impl(self, prepared: PreparedChat,
                            request: ChatRequest) -> AsyncIterator[Any]:
@@ -695,6 +755,9 @@ class ChatService:
             kwargs["reasoning_soft_close_tokens"] = prepared.reasoning_soft_close_tokens
         if prepared.prefix_cache_save_hint > 0:
             kwargs["prefix_cache_save_hint"] = prepared.prefix_cache_save_hint
+        if prepared.mm_payload_path:
+            kwargs["mm_payload_path"] = prepared.mm_payload_path
+            kwargs["mrope_delta"] = prepared.mrope_delta
         opener = (
             self._compute.generate_stream_batched
             if not request.stop and prepared.grammar is None

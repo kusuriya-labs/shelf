@@ -170,11 +170,38 @@ Result<OptimizedLaunchResult> try_launch_rope(
     if (resolved.value() == PhysicalResolveStatus::NotApplicable) return kNone;
     if (resolved.value() == PhysicalResolveStatus::Skipped)
         return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
-    const hipError_t herr = launch_rope_physical(launch, stream);
+    hipError_t herr = hipSuccess;
+    if (ctx.mrope_pos_3d != nullptr) {
+        if (launch.variant == PhysicalRopeVariant::Bf16Rounded) {
+            herr = ::shelf::kernel::launch_mrope_interleaved_bf16_rounded(
+                reinterpret_cast<const ::shelf::bf16_t*>(launch.input),
+                launch.input_row_stride,
+                reinterpret_cast<::shelf::bf16_t*>(launch.output),
+                launch.output_row_stride,
+                ctx.mrope_pos_3d,
+                ctx.mrope_section[1], ctx.mrope_section[2],
+                launch.rows, launch.features, launch.head_dim, launch.rotary_dim,
+                launch.theta, reinterpret_cast<const double*>(launch.inv_freq),
+                launch.attention_factor, stream);
+        } else {
+            herr = ::shelf::kernel::launch_mrope_interleaved_f32_bf16(
+                reinterpret_cast<const float*>(launch.input),
+                launch.input_row_stride,
+                reinterpret_cast<::shelf::bf16_t*>(launch.output),
+                launch.output_row_stride,
+                ctx.mrope_pos_3d,
+                ctx.mrope_section[1], ctx.mrope_section[2],
+                launch.rows, launch.features, launch.head_dim, launch.rotary_dim,
+                launch.theta, reinterpret_cast<const double*>(launch.inv_freq),
+                launch.attention_factor, stream);
+        }
+    } else {
+        herr = launch_rope_physical(launch, stream);
+    }
     if (herr != hipSuccess)
         return Status::hip_error("rope optimized launch", hipGetErrorString(herr),
                                  __FILE__, __LINE__);
-    if (launch.variant == PhysicalRopeVariant::F32Bf16Generic)
+    if (ctx.mrope_pos_3d == nullptr && launch.variant == PhysicalRopeVariant::F32Bf16Generic)
         record_degraded_dispatch(b.kernel_id);
     record_physical_launch(1);
     record_optimized_op();

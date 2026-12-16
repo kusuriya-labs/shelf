@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <optional>
@@ -346,6 +347,105 @@ struct MtpRequest {
     runtime::SpecSessionBudgetState budget_state{};
 };
 
+struct MmPrefillPayload {
+    uint32_t num_embeds = 0u;
+    uint32_t hidden_size = 0u;
+    uint32_t seq_len = 0u;
+    uint32_t mrope_section[3] = {11u, 11u, 10u};
+    std::vector<uint32_t> embed_positions;
+    std::vector<uint32_t> pos_3d;  // [3 * seq_len]: T, H, W
+    std::vector<bf16_t> embeds_bf16;
+};
+
+bool load_mm_prefill_payload(const std::string& path,
+                             uint32_t expected_seq_len,
+                             uint32_t expected_hidden_size,
+                             MmPrefillPayload& out,
+                             std::string& error_out) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f.is_open()) {
+        error_out = "failed to open mm_payload_path: " + path;
+        return false;
+    }
+    const std::streamsize total_bytes = f.tellg();
+    constexpr std::size_t kHeaderBytes = 40u;
+    if (total_bytes < static_cast<std::streamsize>(kHeaderBytes)) {
+        error_out = "mm_payload file truncated (header)";
+        return false;
+    }
+    f.seekg(0);
+    char magic[8]{};
+    uint32_t hdr[8]{};
+    if (!f.read(magic, 8) || !f.read(reinterpret_cast<char*>(hdr), 32)) {
+        error_out = "failed reading mm_payload header";
+        return false;
+    }
+    if (std::memcmp(magic, "SHLFMM01", 8) != 0) {
+        error_out = "invalid mm_payload magic";
+        return false;
+    }
+    const uint32_t version = hdr[0];
+    const uint32_t num_embeds = hdr[1];
+    const uint32_t hidden_size = hdr[2];
+    const uint32_t seq_len = hdr[3];
+    if (version != 1u) {
+        error_out = "unsupported mm_payload version";
+        return false;
+    }
+    if (seq_len != expected_seq_len) {
+        error_out = "mm_payload seq_len mismatch";
+        return false;
+    }
+    if (hidden_size != expected_hidden_size || hidden_size == 0u) {
+        error_out = "mm_payload hidden_size mismatch";
+        return false;
+    }
+    if (num_embeds > seq_len) {
+        error_out = "mm_payload num_embeds exceeds seq_len";
+        return false;
+    }
+    const uint64_t pos_bytes = static_cast<uint64_t>(num_embeds) * sizeof(uint32_t);
+    const uint64_t mrope_bytes = static_cast<uint64_t>(3u) * seq_len * sizeof(uint32_t);
+    const uint64_t emb_bytes = static_cast<uint64_t>(num_embeds) * hidden_size * sizeof(bf16_t);
+    const uint64_t expected_bytes = kHeaderBytes + pos_bytes + mrope_bytes + emb_bytes;
+    if (static_cast<uint64_t>(total_bytes) != expected_bytes) {
+        error_out = "mm_payload size mismatch";
+        return false;
+    }
+    out.num_embeds = num_embeds;
+    out.hidden_size = hidden_size;
+    out.seq_len = seq_len;
+    out.mrope_section[0] = hdr[4];
+    out.mrope_section[1] = hdr[5];
+    out.mrope_section[2] = hdr[6];
+    out.embed_positions.resize(num_embeds);
+    out.pos_3d.resize(static_cast<std::size_t>(3u) * seq_len);
+    out.embeds_bf16.resize(static_cast<std::size_t>(num_embeds) * hidden_size);
+    if ((pos_bytes > 0u && !f.read(reinterpret_cast<char*>(out.embed_positions.data()), pos_bytes)) ||
+        (mrope_bytes > 0u && !f.read(reinterpret_cast<char*>(out.pos_3d.data()), mrope_bytes)) ||
+        (emb_bytes > 0u && !f.read(reinterpret_cast<char*>(out.embeds_bf16.data()), emb_bytes))) {
+        error_out = "failed reading mm_payload body";
+        return false;
+    }
+    for (uint32_t p : out.embed_positions) {
+        if (p >= seq_len) {
+            error_out = "mm_payload embed position out of range";
+            return false;
+        }
+    }
+    return true;
+}
+
+struct ScopedDeviceBuffer {
+    void* ptr = nullptr;
+    ~ScopedDeviceBuffer() {
+        if (ptr != nullptr) (void)hipFree(ptr);
+    }
+    ScopedDeviceBuffer() = default;
+    ScopedDeviceBuffer(const ScopedDeviceBuffer&) = delete;
+    ScopedDeviceBuffer& operator=(const ScopedDeviceBuffer&) = delete;
+};
+
 struct MtpPendingPrefill {
     int64_t external_id = 0;
     std::unique_ptr<shelf::state::PagedSequenceState> sequence;
@@ -372,6 +472,7 @@ struct MtpPendingPrefill {
     uint32_t tail_position = 0u;
     uint32_t junction_position = 0u;
     uint32_t hint_position = 0u;
+    std::unique_ptr<MmPrefillPayload> mm_payload;
 
     bool should_save(uint32_t position, const shelf::runtime::mtp::MtpDrafter& drafter) const noexcept {
         if (page_tokens == 0u || position == 0u || position % page_tokens != 0u ||
@@ -1142,11 +1243,15 @@ struct ServeController::Impl {
         uint32_t budget_left = row_budget;
         uint32_t output_count = 0u;
 
+        bool batch_has_mm = false;
         for (std::size_t idx = 0u; idx < mtp.pending_prefill.size(); ++idx) {
             if (budget_left == 0u || scheduled.size() >= req_cap) break;
             MtpPendingPrefill& req = *mtp.pending_prefill[idx];
             const uint32_t prompt_len = static_cast<uint32_t>(req.input_tokens.size());
             if (req.processed_tokens >= prompt_len) continue;
+            if (req.mm_payload != nullptr && !items.empty()) break;
+            if (batch_has_mm) break;
+            if (req.mm_payload != nullptr) batch_has_mm = true;
             const uint32_t end = shelf::runtime::mtp::mtp_prefill_chunk_end(
                 req.processed_tokens, prompt_len, budget_left,
                 req.tail_position, req.junction_position, req.hint_position);
@@ -1296,11 +1401,78 @@ struct ServeController::Impl {
             exec_opt.prepared_external_input_rows = batch.num_tokens;
         }
 
+        ScopedDeviceBuffer mm_rows_dev;
+        ScopedDeviceBuffer mm_embeds_dev;
+        ScopedDeviceBuffer mm_mrope_dev;
+        bool have_mm = false;
+        if (exec_status.ok() && batch_has_mm && items.size() == 1u) {
+            const PrefillItem& mm_item = items[0];
+            const MtpPendingPrefill& mm_req = *mtp.pending_prefill[mm_item.pending_idx];
+            const MmPrefillPayload& pl = *mm_req.mm_payload;
+            const uint32_t take = mm_item.prompt_end - mm_item.prompt_begin;
+            std::vector<uint32_t> chunk_rows;
+            std::vector<bf16_t> chunk_embeds;
+            for (uint32_t ei = 0u; ei < pl.num_embeds; ++ei) {
+                const uint32_t p = pl.embed_positions[ei];
+                if (p >= mm_item.prompt_begin && p < mm_item.prompt_end) {
+                    chunk_rows.push_back(p - mm_item.prompt_begin);
+                    const bf16_t* src = pl.embeds_bf16.data() +
+                                        static_cast<std::size_t>(ei) * pl.hidden_size;
+                    chunk_embeds.insert(chunk_embeds.end(), src, src + pl.hidden_size);
+                }
+            }
+            std::vector<uint32_t> chunk_mrope(static_cast<std::size_t>(3u) * take, 0u);
+            for (uint32_t axis = 0u; axis < 3u; ++axis) {
+                const uint32_t* src = pl.pos_3d.data() +
+                                      static_cast<std::size_t>(axis) * pl.seq_len +
+                                      mm_item.prompt_begin;
+                std::memcpy(chunk_mrope.data() + static_cast<std::size_t>(axis) * take,
+                            src, static_cast<std::size_t>(take) * sizeof(uint32_t));
+            }
+            const std::size_t mrope_bytes = chunk_mrope.size() * sizeof(uint32_t);
+            hipError_t herr = hipMalloc(&mm_mrope_dev.ptr, mrope_bytes);
+            if (herr == hipSuccess) {
+                herr = hipMemcpy(mm_mrope_dev.ptr, chunk_mrope.data(), mrope_bytes,
+                                 hipMemcpyHostToDevice);
+            }
+            if (herr == hipSuccess && !chunk_rows.empty()) {
+                const std::size_t rbytes = chunk_rows.size() * sizeof(uint32_t);
+                const std::size_t ebytes = chunk_embeds.size() * sizeof(bf16_t);
+                herr = hipMalloc(&mm_rows_dev.ptr, rbytes);
+                if (herr == hipSuccess) herr = hipMalloc(&mm_embeds_dev.ptr, ebytes);
+                if (herr == hipSuccess) {
+                    herr = hipMemcpy(mm_rows_dev.ptr, chunk_rows.data(), rbytes,
+                                     hipMemcpyHostToDevice);
+                }
+                if (herr == hipSuccess) {
+                    herr = hipMemcpy(mm_embeds_dev.ptr, chunk_embeds.data(), ebytes,
+                                     hipMemcpyHostToDevice);
+                }
+            }
+            if (herr != hipSuccess) {
+                exec_status = shelf::Status::hip_error(
+                    "mm prefill upload", hipGetErrorString(herr), __FILE__, __LINE__);
+            } else {
+                exec_opt.mrope_pos_3d = static_cast<const uint32_t*>(mm_mrope_dev.ptr);
+                exec_opt.mrope_section[0] = pl.mrope_section[0];
+                exec_opt.mrope_section[1] = pl.mrope_section[1];
+                exec_opt.mrope_section[2] = pl.mrope_section[2];
+                if (!chunk_rows.empty()) {
+                    exec_opt.mm_embed_rows = static_cast<const uint32_t*>(mm_rows_dev.ptr);
+                    exec_opt.mm_embeds = static_cast<const bf16_t*>(mm_embeds_dev.ptr);
+                    exec_opt.mm_embed_count = static_cast<uint32_t>(chunk_rows.size());
+                    exec_opt.mm_embed_hidden = pl.hidden_size;
+                }
+                have_mm = true;
+            }
+        }
+
+        const bool use_exec_opt = have_ple || have_mm;
         if (exec_status.ok()) schedule_next_ple_prefetch();
         if (exec_status.ok() && tp == nullptr && target.host_sampled_staging != nullptr &&
             target.host_sampled_staging_bytes >=
                 static_cast<std::size_t>(output_count) * sizeof(int32_t)) {
-            auto submitted = have_ple
+            auto submitted = use_exec_opt
                 ? shelf::runtime::submit_batch(target, batch, state.stream(), exec_opt)
                 : shelf::runtime::submit_batch(target, batch, state.stream());
             if (!submitted.ok()) {
@@ -1327,13 +1499,13 @@ struct ServeController::Impl {
             }
         } else if (exec_status.ok()) {
             std::vector<shelf::runtime::ExecuteBatchOptions> per_rank_opts;
-            if (have_ple && tp != nullptr) {
+            if (use_exec_opt && tp != nullptr) {
                 per_rank_opts.assign(std::max<uint32_t>(1u, tp->on_prefix_rank_count()), exec_opt);
             }
             auto executed = tp != nullptr
-                ? (have_ple ? tp->on_execute(batch, per_rank_opts.data()) : tp->on_execute(batch))
-                : (have_ple ? shelf::runtime::execute_batch(target, batch, state.stream(), exec_opt)
-                            : shelf::runtime::execute_batch(target, batch, state.stream()));
+                ? (use_exec_opt ? tp->on_execute(batch, per_rank_opts.data()) : tp->on_execute(batch))
+                : (use_exec_opt ? shelf::runtime::execute_batch(target, batch, state.stream(), exec_opt)
+                                : shelf::runtime::execute_batch(target, batch, state.stream()));
             if (!executed.ok()) {
                 exec_status = executed.status();
             } else {
@@ -1408,10 +1580,12 @@ struct ServeController::Impl {
                                           chunk_done - req.prefill_started)
                                           .count();
             mtp_prefill_progress(&req.log, item.prompt_end, elapsed_ms);
-            const bool will_save = has_prefix && req.should_save(item.prompt_end, drafter);
+            const bool is_mm_req = req.mm_payload != nullptr;
+            const bool will_save = has_prefix && !is_mm_req && req.should_save(item.prompt_end, drafter);
             const bool skip_draft_warmup =
-                (ar_regime || drafter.needs_block_align) &&
-                drafter.window_tokens != 0u && drafter.ring_pages != 0u;
+                is_mm_req ||
+                ((ar_regime || drafter.needs_block_align) &&
+                 drafter.window_tokens != 0u && drafter.ring_pages != 0u);
 
             if (!item.final_chunk) {
                 if (skip_draft_warmup) {
@@ -1595,7 +1769,7 @@ struct ServeController::Impl {
                     w.prompt_count = prompt_len;
                     mtp.deferred_warmups.push_back(w);
                 }
-                if (has_prefix) {
+                if (has_prefix && !is_mm_req) {
                     auto capture = state.prefix_cache_->begin_capture(
                         *admitted->sequence, state.stream());
                     if (capture.ok()) admitted->prefix_capture = capture.value();
@@ -1708,6 +1882,7 @@ struct ServeController::Impl {
         }
         MtpRequest& request = *mtp.active[0];
         if (request.generated >= request.max_new_tokens) return false;
+        if (request.sequence->mrope_delta != 0) return false;
         auto& drafter = *mtp.batch.drafters[request.drafter_slot];
         const bool full_vocab_stoch =
             drafter.sampling.temperature > 0.0f &&
@@ -2337,12 +2512,30 @@ struct ServeController::Impl {
                 return outcome;
             }
         }
+        const bool is_multimodal = !request.mm_payload_path.empty();
+        std::unique_ptr<MmPrefillPayload> mm_payload;
+        if (is_multimodal) {
+            mm_payload = std::make_unique<MmPrefillPayload>();
+            std::string mm_err;
+            if (!load_mm_prefill_payload(
+                    request.mm_payload_path,
+                    static_cast<uint32_t>(request.input_ids.size()),
+                    state.executor().model.geometry.hidden_size,
+                    *mm_payload, mm_err)) {
+                outcome.code = "invalid_argument";
+                outcome.message = mm_err;
+                if (tp != nullptr) (void)tp->on_sequence_released(*sequence);
+                (void)shelf::state::release_paged_sequence_state(*sequence, state.stream());
+                return outcome;
+            }
+            sequence->mrope_delta = request.mrope_delta;
+        }
         uint32_t restored_tokens = 0u;
         uint8_t restore_tier = 0u;
         uint32_t junction_position = 0u;
         shelf::runtime::mtp::MtpDraftSnapshot restored_snapshot;
         bool has_snapshot = false;
-        if (state.prefix_cache_.has_value()) {
+        if (state.prefix_cache_.has_value() && !is_multimodal) {
             auto* cache = &state.prefix_cache_.value();
             std::vector<uint32_t> prefix(request.input_ids.size());
             for (std::size_t i = 0u; i < request.input_ids.size(); ++i)
@@ -2458,9 +2651,13 @@ struct ServeController::Impl {
         }
         runtime::SamplingConfig prefill_sampling = post_thinking.resolve(base_sampling);
         drafter.sampling = prefill_sampling;
+        if (drafter.sequence != nullptr) {
+            drafter.sequence->mrope_delta = request.mrope_delta;
+        }
         auto pending = std::make_unique<MtpPendingPrefill>();
         pending->external_id = external_request_id;
         pending->sequence = std::move(sequence);
+        pending->mm_payload = std::move(mm_payload);
         pending->drafter_slot = slot;
         pending->max_new_tokens = request.max_new_tokens;
         pending->restored_tokens = restored_tokens;
@@ -2475,7 +2672,7 @@ struct ServeController::Impl {
         pending->post_thinking = post_thinking;
         pending->langmix = std::move(langmix);
         pending->log.external_id = external_request_id;
-        if (state.prefix_cache_.has_value()) {
+        if (state.prefix_cache_.has_value() && !is_multimodal) {
             const uint32_t prompt_len = static_cast<uint32_t>(request.input_ids.size());
             const uint32_t page_tokens = state.config_.page_tokens;
             pending->save_interval = state.config_.prefix_cache_save_interval;
@@ -2519,6 +2716,11 @@ struct ServeController::Impl {
         }
         if (mtp.enabled && !request.grammar) {
             return mtp_admit(request, hooks, events);
+        }
+        if (!request.mm_payload_path.empty()) {
+            outcome.code = "invalid_argument";
+            outcome.message = "multimodal image requests require MTP serve mode without grammar";
+            return outcome;
         }
         const int64_t external_request_id = request.request_id;
         if (inflight.count(external_request_id) > 0 ||

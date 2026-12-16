@@ -333,6 +333,8 @@ class ReplicaRouter:
         presence_penalty: float = 0.0,
         reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
         prefix_cache_save_hint: int = 0,
+        mm_payload_path: Optional[str] = None,
+        mrope_delta: int = 0,
     ) -> dict:
         async with aclosing(
             self.generate_stream(
@@ -353,6 +355,8 @@ class ReplicaRouter:
                 presence_penalty=presence_penalty,
                 reasoning_soft_close_tokens=reasoning_soft_close_tokens,
                 prefix_cache_save_hint=prefix_cache_save_hint,
+                mm_payload_path=mm_payload_path,
+                mrope_delta=mrope_delta,
             )
         ) as stream:
             async for event in stream:
@@ -382,6 +386,8 @@ class ReplicaRouter:
         presence_penalty: float = 0.0,
         reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
         prefix_cache_save_hint: int = 0,
+        mm_payload_path: Optional[str] = None,
+        mrope_delta: int = 0,
     ) -> AsyncIterator[dict]:
         state, hashes, prefix_hit = self._select_replica(input_ids)
         prompt_tokens = len(input_ids)
@@ -394,6 +400,9 @@ class ReplicaRouter:
             extra_kwargs: dict[str, Any] = {}
             if prefix_cache_save_hint != 0:
                 extra_kwargs["prefix_cache_save_hint"] = prefix_cache_save_hint
+            if mm_payload_path:
+                extra_kwargs["mm_payload_path"] = mm_payload_path
+                extra_kwargs["mrope_delta"] = mrope_delta
             stream = state.client.generate_stream(
                 input_ids,
                 max_new_tokens,
@@ -424,7 +433,8 @@ class ReplicaRouter:
                         yield event
             if terminal is not None:
                 done = terminal["done"]
-                if hashes and isinstance(done, dict) and done.get("finish_reason") in ("stop", "length"):
+                if (not mm_payload_path and hashes and isinstance(done, dict)
+                        and done.get("finish_reason") in ("stop", "length")):
                     self._record_prefix(hashes, state.replica_id)
                 yield terminal
         finally:

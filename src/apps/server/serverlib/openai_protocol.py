@@ -19,6 +19,7 @@ from typing import Any
 from shelf_chat.codec import DEFAULT_REASONING_EFFORT, REASONING_EFFORTS
 
 from .compute_client import new_random_seed
+from .vision_encoder import parse_data_url_image
 
 CHAT_TEMPLATE_KWARGS = ("enable_thinking", "preserve_thinking")
 TRANSLATION_TEMPLATE_KWARGS = ("target_lang", "source_lang", "context", "glossary", "form")
@@ -587,7 +588,10 @@ def parse_chat_request(body: Any,
                 f"unsupported message role: {role!r}",
                 param=f"messages[{index}].role",
             )
-        content_to_text(message.get("content"))
+        if role == "user":
+            parse_user_content(message.get("content"), param="messages")
+        else:
+            content_to_text(message.get("content"))
         if role == "assistant":
             _validate_message_tool_calls(message)
 
@@ -752,6 +756,70 @@ def content_to_text(content: Any) -> str:
     )
 
 
+def parse_user_content(
+    content: Any,
+    *,
+    param: str = "messages",
+) -> tuple[str | list[dict[str, Any]], list[bytes]]:
+    """Parse OpenAI user content supporting text parts and base64 ``image_url`` parts.
+
+    Returns ``(normalized_content, raw_image_bytes_list)``. When no images are
+    present, ``normalized_content`` is a plain ``str`` identical to
+    ``content_to_text`` so text-only chat templates take the exact existing path.
+    """
+    if content is None:
+        return "", []
+    if isinstance(content, str):
+        return content, []
+    if isinstance(content, list):
+        parts: list[dict[str, Any]] = []
+        images: list[bytes] = []
+        for item in content:
+            if not isinstance(item, dict):
+                raise OpenAIProtocolError(
+                    "only text and image_url message content are supported",
+                    param=param,
+                )
+            item_type = item.get("type")
+            if item_type == "image_url" or (item_type is None and "image_url" in item):
+                img_spec = item.get("image_url")
+                if isinstance(img_spec, dict):
+                    url = img_spec.get("url")
+                elif isinstance(img_spec, str):
+                    url = img_spec
+                else:
+                    raise OpenAIProtocolError(
+                        "image_url must be an object with a base64 data url",
+                        param=param,
+                    )
+                try:
+                    _, raw_bytes = parse_data_url_image(url)
+                except ValueError as exc:
+                    raise OpenAIProtocolError(str(exc), param=param) from exc
+                images.append(raw_bytes)
+                parts.append({"type": "image"})
+            elif "text" in item and item_type in (None, "text"):
+                text = item["text"]
+                if not isinstance(text, str):
+                    raise OpenAIProtocolError(
+                        "message content part text must be a string",
+                        param=param,
+                    )
+                parts.append({"type": "text", "text": text})
+            else:
+                raise OpenAIProtocolError(
+                    "only text and image_url message content are supported",
+                    param=param,
+                )
+        if not images:
+            return "".join(p["text"] for p in parts), []
+        return parts, images
+    raise OpenAIProtocolError(
+        "message content must be a string or an array of text parts",
+        param=param,
+    )
+
+
 def _assistant_reasoning(message: dict) -> str | None:
     """Normalize an assistant history reasoning field.
 
@@ -778,9 +846,10 @@ def _assistant_reasoning(message: dict) -> str | None:
     return primary if primary is not None else alias
 
 
-def openai_messages_to_hf(messages: list[dict]) -> list[dict]:
+def openai_messages_to_hf_multimodal(messages: list[dict]) -> tuple[list[dict], list[bytes]]:
     result = []
     system_parts = []
+    raw_images: list[bytes] = []
 
     tool_names: dict[str, str] = {}
 
@@ -792,6 +861,17 @@ def openai_messages_to_hf(messages: list[dict]) -> list[dict]:
                 f"unsupported message role: {role!r}",
                 param="messages",
             )
+
+        if role == "user":
+            user_content, msg_images = parse_user_content(
+                message.get("content"), param="messages"
+            )
+            raw_images.extend(msg_images)
+            result.append({
+                "role": "user",
+                "content": user_content,
+            })
+            continue
 
         content = content_to_text(message.get("content"))
 
@@ -881,7 +961,22 @@ def openai_messages_to_hf(messages: list[dict]) -> list[dict]:
             "content": "\n\n".join(system_parts),
         })
 
-    return result
+    return result, raw_images
+
+
+def openai_messages_to_hf(messages: list[dict]) -> list[dict]:
+    hf_messages, _ = openai_messages_to_hf_multimodal(messages)
+    return hf_messages, raw_images
+
+
+def openai_messages_to_hf(messages: list[dict]) -> list[dict]:
+    hf_messages, _ = openai_messages_to_hf_multimodal(messages)
+    return hf_messages, raw_images
+
+
+def openai_messages_to_hf(messages: list[dict]) -> list[dict]:
+    hf_messages, _ = openai_messages_to_hf_multimodal(messages)
+    return hf_messages
 
 
 def wire_tool_calls(calls: list[dict]) -> list[dict]:

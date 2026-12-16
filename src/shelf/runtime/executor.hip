@@ -226,6 +226,14 @@ Status build_host_execution_context(
     ctx.spec.tree_committed_end_rows = options.tree_committed_end_rows;
     ctx.spec.tree_row_parent = options.tree_row_parent;
     ctx.rope_positions = options.rope_positions;
+    ctx.mm_embed_rows = options.mm_embed_rows;
+    ctx.mm_embeds = options.mm_embeds;
+    ctx.mm_embed_count = options.mm_embed_count;
+    ctx.mm_embed_hidden = options.mm_embed_hidden;
+    ctx.mrope_pos_3d = options.mrope_pos_3d;
+    ctx.mrope_section[0] = options.mrope_section[0];
+    ctx.mrope_section[1] = options.mrope_section[1];
+    ctx.mrope_section[2] = options.mrope_section[2];
     ctx.block_mask_all_ones = options.mask_all_ones;
     ctx.model_state = executor.host_model_state;
     ctx.state_views = executor.host_model_state.state_table;
@@ -1411,6 +1419,47 @@ Result<PendingBatch> submit_co_batch(
             prep.stochastic_topk_eligible, prep.stochastic_top_k, ctx);
         if (!ctx_status.ok()) return on_error(ctx_status);
     }
+    bool any_mrope_delta = false;
+    for (uint32_t i = 0u; i < R; ++i) {
+        if (batch.requests[i].sequence != nullptr &&
+            batch.requests[i].sequence->mrope_delta != 0) {
+            any_mrope_delta = true;
+            break;
+        }
+    }
+    if (any_mrope_delta && ctx.rope_positions == nullptr && ctx.mrope_pos_3d == nullptr && N > 0u) {
+        std::vector<uint32_t> host_rope_pos(N, 0u);
+        for (uint32_t i = 0u; i < R; ++i) {
+            const auto& req = batch.requests[i];
+            const int64_t delta = req.sequence != nullptr
+                ? static_cast<int64_t>(req.sequence->mrope_delta)
+                : 0;
+            for (uint32_t t = 0u; t < req.num_tokens; ++t) {
+                const uint32_t row = req.token_begin + t;
+                if (row >= N) continue;
+                const int64_t shifted = static_cast<int64_t>(req.prefix_tokens) +
+                                        static_cast<int64_t>(t) + delta;
+                host_rope_pos[row] = shifted > 0 ? static_cast<uint32_t>(shifted) : 0u;
+            }
+        }
+        uint32_t* dev_rope_pos = executor.batch_context_storage.rope_positions.data<uint32_t>();
+        if (dev_rope_pos == nullptr) {
+            return on_error(Status::invalid_state(
+                "batch_context rope_positions buffer not allocated", __FILE__, __LINE__));
+        }
+        const hipError_t rerr = hipMemcpy(
+            dev_rope_pos, host_rope_pos.data(),
+            static_cast<std::size_t>(N) * sizeof(uint32_t),
+            hipMemcpyHostToDevice);
+        if (rerr != hipSuccess) {
+            return on_error(Status::hip_error(
+                "mrope_delta rope_positions upload", hipGetErrorString(rerr), __FILE__, __LINE__));
+        }
+        ctx.rope_positions = dev_rope_pos;
+        host_ctx.rope_positions = dev_rope_pos;
+        phase1_ctx.rope_positions = dev_rope_pos;
+        phase2_ctx.rope_positions = dev_rope_pos;
+    }
     const uint32_t dispatch_count =
         static_cast<uint32_t>(program->dispatches.size());
 
@@ -1427,7 +1476,9 @@ Result<PendingBatch> submit_co_batch(
     const bool resident_decode = hooks.resident_eligible && hooks.resident_eligible(ctx) &&
                                  executor.tp_schedules.empty() &&
                                  options.mcu_mtp_tail == nullptr &&
-                                 !batch.speculative_verify && capture_count == 0u;
+                                 !batch.speculative_verify && capture_count == 0u &&
+                                 ctx.mm_embed_count == 0u && ctx.mrope_pos_3d == nullptr &&
+                                 ctx.rope_positions == nullptr;
     if (!resident_decode) {
         ctx.scheduled_requests = nullptr;
         const Status released = executor.release_resident_batch_decode();
@@ -1610,7 +1661,10 @@ Result<PendingBatch> submit_co_batch(
         exec_role == ::shelf::runtime::ExecutionRole::Verify &&
         (single_verify_graph || multi_verify_graph) &&
         (use_verify_slot_cache || prep.num_stochastic_outputs == 0u);
+    const bool mm_batch =
+        options.mm_embed_count > 0u || options.mrope_pos_3d != nullptr || any_mrope_delta;
     const bool tree_batch =
+        mm_batch ||
         options.tree_anc_offsets != nullptr || options.tree_anc_positions != nullptr ||
         options.tree_committed_end != 0u || options.rope_positions != nullptr ||
         options.tree_row_parent != nullptr || options.tree_committed_end_rows != nullptr;
@@ -1641,6 +1695,7 @@ Result<PendingBatch> submit_co_batch(
     const bool custom_batch_eligible =
         custom_decode.whole_program_dispatch != nullptr &&
         (!custom_decode.require_zero_target_taps || executor.config.target_hidden_tap_count == 0u) &&
+        ctx.mm_embed_count == 0u && ctx.mrope_pos_3d == nullptr &&
         (custom_decode.whole_program_eligible == nullptr ||
          custom_decode.whole_program_eligible(ctx));
     uint64_t graph_custom_fingerprint = 0u;
