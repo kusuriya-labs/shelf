@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -564,6 +565,115 @@ int main() {
         check(run_both_and_compare(matrix, 4u, 4u, rows, params, 64u, fast, radix, true, true) &&
               fast.active == std::vector<uint32_t>(rows, 1u),
               "K exceeds vocab, padding and masked logits are inactive");
+    }
+
+    std::printf("7. c=4 multi-lane x 2-depth coupling alignment and mixed-batch isolation\n");
+    {
+        constexpr uint32_t kLanes = 4u;
+        constexpr uint32_t kDrafts = 2u;
+        constexpr uint32_t kVerifyPerLane = kDrafts + 1u;
+        constexpr uint32_t kTopK = 20u;
+        constexpr uint32_t kVocab = 248320u;
+        const std::array<uint64_t, kLanes> seeds{301ull, 302ull, 303ull, 304ull};
+        const std::array<uint64_t, kLanes> base_idx{1ull, 7ull, 15ull, 29ull};
+        const std::array<uint32_t, kLanes> draft_order{2u, 0u, 3u, 1u};
+
+        std::vector<float> target_logits =
+            make_synth_rows(kLanes * kVerifyPerLane, kVocab, kVocab, 901u);
+        std::vector<DeviceSamplingParams> target_params(kLanes * kVerifyPerLane);
+        for (uint32_t lane = 0u; lane < kLanes; ++lane) {
+            for (uint32_t j = 0u; j < kVerifyPerLane; ++j) {
+                target_params[lane * kVerifyPerLane + j] =
+                    mk(2u, 0.6f, 0.95f, kTopK, seeds[lane], base_idx[lane] + j, 0.0f, true);
+            }
+        }
+        RunOut target_fast, target_radix;
+        const bool target_ok = run_both_and_compare(
+            target_logits, kVocab, kVocab, kLanes * kVerifyPerLane, target_params,
+            kTopK, target_fast, target_radix);
+        check(target_ok && target_fast.error_word == 0u,
+              "c=4 target verify 12 rows match radix exactly");
+
+        uint32_t total_accepted = 0u;
+        for (uint32_t depth = 0u; depth < kDrafts; ++depth) {
+            std::vector<float> draft_logits(kLanes * kVocab);
+            std::vector<DeviceSamplingParams> draft_params(kLanes);
+            for (uint32_t b = 0u; b < kLanes; ++b) {
+                const uint32_t lane = draft_order[b];
+                const std::size_t src_off =
+                    static_cast<std::size_t>(lane * kVerifyPerLane + depth) * kVocab;
+                const std::size_t dst_off = static_cast<std::size_t>(b) * kVocab;
+                std::copy_n(target_logits.data() + src_off, kVocab, draft_logits.data() + dst_off);
+                draft_params[b] =
+                    mk(2u, 0.6f, 0.95f, kTopK, seeds[lane], base_idx[lane] + depth, 0.0f, true);
+            }
+            RunOut draft_fast, draft_radix;
+            const bool draft_ok = run_both_and_compare(
+                draft_logits, kVocab, kVocab, kLanes, draft_params,
+                kTopK, draft_fast, draft_radix);
+            check(draft_ok && draft_fast.error_word == 0u,
+                  depth == 0u ? "c=4 draft depth 0 shuffled order matches radix"
+                              : "c=4 draft depth 1 shuffled order matches radix");
+            for (uint32_t b = 0u; b < kLanes; ++b) {
+                const uint32_t lane = draft_order[b];
+                if (draft_fast.tokens[b] == target_fast.tokens[lane * kVerifyPerLane + depth]) {
+                    ++total_accepted;
+                }
+            }
+        }
+        check(total_accepted == kLanes * kDrafts,
+              "c=4 shuffled drafter x target verify achieves 8/8 (100%) coupled acceptance");
+
+        constexpr uint32_t kMixVocab = 4096u;
+        std::vector<float> mix_logits = make_synth_rows(3u, kMixVocab, kMixVocab, 777u);
+        mix_logits[2u * kMixVocab + 1234u] = 42.0f;
+        std::vector<DeviceSamplingParams> mix_params{
+            mk(2u, 0.6f, 0.95f, 20u, 301ull, 0u, 0.0f, false),
+            mk(2u, 0.6f, 0.95f, 0u, 302ull, 0u, 0.0f, false),
+            mk(1u, 0.0f, 1.0f, 0u, 0ull, 0u, 0.0f, false),
+        };
+        for (auto& p : mix_params) p.reserved[0] = 0u;
+        float* d_logits = nullptr;
+        DeviceSamplingParams* d_params = nullptr;
+        int32_t* d_out = nullptr;
+        uint32_t* d_err = nullptr;
+        std::array<int32_t, 3> mix_toks{-1, -1, -1};
+        uint32_t mix_err = 0u;
+        ::shelf::kernel::StochasticSamplingF32Args sargs{};
+        bool mix_ok =
+            hipMalloc(&d_logits, mix_logits.size() * sizeof(float)) == hipSuccess &&
+            hipMalloc(&d_params, mix_params.size() * sizeof(DeviceSamplingParams)) == hipSuccess &&
+            hipMalloc(&d_out, 3u * sizeof(int32_t)) == hipSuccess &&
+            hipMalloc(&d_err, sizeof(uint32_t)) == hipSuccess;
+        if (mix_ok) {
+            sargs.logits = d_logits;
+            sargs.sampling = d_params;
+            sargs.sampled_tokens = d_out;
+            sargs.outputs = 3u;
+            sargs.vocab_size = kMixVocab;
+            sargs.logits_row_stride = kMixVocab;
+            sargs.error_word = d_err;
+            mix_ok =
+                hipMemcpy(d_logits, mix_logits.data(), mix_logits.size() * sizeof(float),
+                          hipMemcpyHostToDevice) == hipSuccess &&
+                hipMemcpy(d_params, mix_params.data(),
+                          mix_params.size() * sizeof(DeviceSamplingParams),
+                          hipMemcpyHostToDevice) == hipSuccess &&
+                hipMemset(d_err, 0, sizeof(uint32_t)) == hipSuccess &&
+                ::shelf::kernel::launch_stochastic_sampling_f32_singleblock(sargs, nullptr) ==
+                    hipSuccess &&
+                hipDeviceSynchronize() == hipSuccess &&
+                hipMemcpy(mix_toks.data(), d_out, 3u * sizeof(int32_t),
+                          hipMemcpyDeviceToHost) == hipSuccess &&
+                hipMemcpy(&mix_err, d_err, sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess;
+        }
+        if (d_logits != nullptr) ::shelf::gpu::discard_cleanup_result(hipFree(d_logits));
+        if (d_params != nullptr) ::shelf::gpu::discard_cleanup_result(hipFree(d_params));
+        if (d_out != nullptr) ::shelf::gpu::discard_cleanup_result(hipFree(d_out));
+        if (d_err != nullptr) ::shelf::gpu::discard_cleanup_result(hipFree(d_err));
+        check(mix_ok && mix_err == 0u && mix_toks[0] >= 0 && mix_toks[1] >= 0 &&
+                  mix_toks[2] == 1234,
+              "mixed K=20+K=0+Greedy singleblock (auto OFF) preserves exact Greedy argmax");
     }
     std::printf("%s: %d failures\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;

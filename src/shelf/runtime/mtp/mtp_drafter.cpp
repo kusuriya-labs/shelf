@@ -3700,7 +3700,8 @@ Result<MtpDraftResult> mtp_draft(
     state::PagedSequenceState& target_sequence,
     int32_t pending_token,
     uint32_t remaining_tokens, uint32_t page_tokens, MtpBoundaryCapture* boundary,
-    const int32_t* precomputed_drafts, uint32_t precomputed_count) {
+    const int32_t* precomputed_drafts, uint32_t precomputed_count,
+    bool allow_auto_coupling) {
     if (!drafter.initialized) {
         return Status::invalid_state("mtp_draft: drafter is not initialized", __FILE__,
                                      __LINE__);
@@ -3761,10 +3762,17 @@ Result<MtpDraftResult> mtp_draft(
     const MtpShardedHeadInfo& draft_sh = drafter.shared_draft != nullptr
         ? drafter.shared_draft->sharded_head
         : drafter.sharded_head;
-    const bool coupled_draft = mtp_coupling_eligible(
-        drafter.sampling, coupling_policy, drafter.configured_drafts, draft_sh.enabled,
-        drafter.tp_hook != nullptr || !drafter.peers.empty() || !target.tp_schedules.empty(),
-        drafter.serial_verify, precomputed_drafts != nullptr);
+    const bool draft_topk_ready =
+        draft_executor(drafter).stochastic_topk_scratch.data<uint8_t>() != nullptr &&
+        draft_executor(drafter).stochastic_topk_scratch_bytes > 0u &&
+        target.stochastic_topk_scratch.data<uint8_t>() != nullptr &&
+        target.stochastic_topk_scratch_bytes > 0u;
+    const bool coupled_draft =
+        (!coupling_policy.is_auto() || (allow_auto_coupling && draft_topk_ready)) &&
+        mtp_coupling_eligible(
+            drafter.sampling, coupling_policy, drafter.configured_drafts, draft_sh.enabled,
+            drafter.tp_hook != nullptr || !drafter.peers.empty() || !target.tp_schedules.empty(),
+            drafter.serial_verify, precomputed_drafts != nullptr);
     result.coupled = coupled_draft;
     const SamplingConfig draft_sampling =
         coupled_draft ? build_gumbel_drafter_sampling(
@@ -5180,6 +5188,24 @@ Status mtp_draft_batch(
     }
 
     const SpecCouplingPolicy coupling_policy = resolve_spec_coupling_policy();
+    bool batch_auto_eligible = true;
+    if (coupling_policy.is_auto()) {
+        const bool workspaces_ready =
+            executor.stochastic_topk_scratch.data<uint8_t>() != nullptr &&
+            executor.stochastic_topk_scratch_bytes > 0u &&
+            context.target != nullptr &&
+            context.target->stochastic_topk_scratch.data<uint8_t>() != nullptr &&
+            context.target->stochastic_topk_scratch_bytes > 0u;
+        std::vector<scheduling::SamplingConfig> non_stopped_samplings;
+        non_stopped_samplings.reserve(count);
+        for (std::size_t i = 0u; i < count; ++i) {
+            if (stopped[i] != 0) continue;
+            non_stopped_samplings.push_back(slots[i].drafter->sampling);
+        }
+        batch_auto_eligible =
+            workspaces_ready &&
+            mtp_batch_auto_coupling_eligible(non_stopped_samplings, coupling_policy);
+    }
     bool any_coupled_draft = false;
     for (std::size_t i : active) {
         const auto& d = *slots[i].drafter;
@@ -5189,7 +5215,16 @@ Status mtp_draft_batch(
             d.tp_hook != nullptr || !context.peer_shared_drafts.empty() ||
                 !context.target->tp_schedules.empty(),
             d.serial_verify, slots[i].precomputed_drafts != nullptr);
+        if (coupling_policy.is_auto() && !plans[i].coupled) {
+            batch_auto_eligible = false;
+        }
         any_coupled_draft |= plans[i].coupled;
+    }
+    if (coupling_policy.is_auto() && !batch_auto_eligible) {
+        for (std::size_t i : active) {
+            plans[i].coupled = false;
+        }
+        any_coupled_draft = false;
     }
 
     auto build_depth_batch = [&](const std::vector<std::size_t>& depth_active,
@@ -6336,6 +6371,41 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
             if (!drafts[i].decode_only) total_rows += drafts[i].drafts + 1u;
         }
     } else {
+        const SpecCouplingPolicy coupling_policy = resolve_spec_coupling_policy();
+        bool batch_auto_eligible = true;
+        if (coupling_policy.is_auto()) {
+            std::vector<scheduling::SamplingConfig> non_stopped_samplings;
+            non_stopped_samplings.reserve(slots.size());
+            for (std::size_t i = 0u; i < slots.size(); ++i) {
+                const MtpSpecBatchSlot& slot = slots[i];
+                if (slot.drafter == nullptr || slot.sequence == nullptr) {
+                    return Status::invalid_argument("mtp batch: slot is incomplete", __FILE__,
+                                                    __LINE__);
+                }
+                if (!slot.ignore_eos &&
+                    shelf::scheduling::is_stop_token(context.target->config.stop_tokens,
+                                                     slot.pending_token)) {
+                    continue;
+                }
+                non_stopped_samplings.push_back(slot.drafter->sampling);
+                if (available_drafts(*slot.drafter, slot) > 0u) {
+                    const MtpDrafter& d = *slot.drafter;
+                    const MtpShardedHeadInfo& draft_sh = d.shared_draft != nullptr
+                        ? d.shared_draft->sharded_head
+                        : d.sharded_head;
+                    if (!mtp_coupling_eligible(
+                            d.sampling, coupling_policy, d.configured_drafts, draft_sh.enabled,
+                            d.tp_hook != nullptr || !d.peers.empty() ||
+                                !context.target->tp_schedules.empty(),
+                            d.serial_verify, slot.precomputed_drafts != nullptr)) {
+                        batch_auto_eligible = false;
+                    }
+                }
+            }
+            batch_auto_eligible =
+                batch_auto_eligible &&
+                mtp_batch_auto_coupling_eligible(non_stopped_samplings, coupling_policy);
+        }
         for (std::size_t i = 0u; i < slots.size(); ++i) {
             const MtpSpecBatchSlot& slot = slots[i];
             if (slot.drafter == nullptr || slot.sequence == nullptr) {
@@ -6379,7 +6449,8 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
             slot.drafter->num_drafts = effective;
             auto draft = mtp_draft(*slot.drafter, *context.target, *slot.sequence,
                                    slot.pending_token, slot.remaining_tokens, slot.page_tokens,
-                                   slot.boundary_capture, active_precomputed, precomputed_count);
+                                   slot.boundary_capture, active_precomputed, precomputed_count,
+                                   batch_auto_eligible);
             slot.drafter->num_drafts = saved_drafts;
             if (!draft.ok()) return draft.status();
             drafts[i] = draft.value();

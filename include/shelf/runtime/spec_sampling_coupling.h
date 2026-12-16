@@ -69,6 +69,29 @@ inline constexpr bool spec_topk_partitioned_eligible(uint32_t top_k) noexcept {
     return top_k >= 1u && top_k <= ::shelf::kernel::kStochasticPartitionedTopKMaxK;
 }
 
+inline bool spec_batch_homogeneous_partitioned_topk(
+    std::span<const scheduling::SamplingConfig> configs,
+    uint32_t& out_top_k) noexcept {
+    out_top_k = 0u;
+    if (configs.empty()) return false;
+    uint32_t uniform_k = 0u;
+    for (const auto& cfg : configs) {
+        if (!(cfg.temperature > 0.0f) || !std::isfinite(cfg.temperature)) {
+            return false;
+        }
+        if (!spec_topk_partitioned_eligible(cfg.top_k)) {
+            return false;
+        }
+        if (uniform_k == 0u) {
+            uniform_k = cfg.top_k;
+        } else if (uniform_k != cfg.top_k) {
+            return false;
+        }
+    }
+    out_top_k = uniform_k;
+    return uniform_k > 0u;
+}
+
 inline bool spec_coupling_active_for_request(
     SpecCouplingBackend backend,
     float temperature,
@@ -85,6 +108,14 @@ inline bool spec_coupling_active_for_request(
                    spec_topk_partitioned_eligible(top_k);
     }
     return false;
+}
+
+inline bool mtp_batch_auto_coupling_eligible(
+    std::span<const scheduling::SamplingConfig> non_stopped_samplings,
+    const SpecCouplingPolicy& policy) noexcept {
+    if (!policy.is_auto()) return true;
+    uint32_t uniform_k = 0u;
+    return spec_batch_homogeneous_partitioned_topk(non_stopped_samplings, uniform_k);
 }
 
 inline bool mtp_coupling_eligible(
@@ -108,8 +139,12 @@ inline bool target_row_needs_pre_filter_gumbel(
     uint8_t sampling_mode,
     float temperature,
     uint32_t top_k,
-    const SpecCouplingPolicy& policy) noexcept {
+    const SpecCouplingPolicy& policy,
+    bool batch_partitioned_topk_eligible = true) noexcept {
     if (sampling_mode != static_cast<uint8_t>(scheduling::SamplingMode::Stochastic)) {
+        return false;
+    }
+    if (policy.is_auto() && !batch_partitioned_topk_eligible) {
         return false;
     }
     return spec_coupling_active_for_request(backend, temperature, top_k, policy);
@@ -120,9 +155,11 @@ inline uint32_t spec_coupling_pre_filter_flag_for_row(
     uint8_t sampling_mode,
     float temperature,
     uint32_t top_k,
-    const SpecCouplingPolicy& policy) noexcept {
+    const SpecCouplingPolicy& policy,
+    bool batch_partitioned_topk_eligible = true) noexcept {
     return target_row_needs_pre_filter_gumbel(
-               backend, sampling_mode, temperature, top_k, policy)
+               backend, sampling_mode, temperature, top_k, policy,
+               batch_partitioned_topk_eligible)
                ? ::shelf::kernel::kSamplingPreFilterGumbelFlag
                : 0u;
 }

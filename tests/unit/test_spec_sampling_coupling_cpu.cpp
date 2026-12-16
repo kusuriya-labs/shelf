@@ -584,10 +584,10 @@ void test_policy_and_contracts() {
                 build_gumbel_drafter_sampling(row.cfg, cur, SpecCouplingBackend::Mtp);
             const uint32_t drafter_flag = spec_coupling_pre_filter_flag_for_row(
                 SpecCouplingBackend::Mtp, mode_for(drafter_cfg),
-                drafter_cfg.temperature, drafter_cfg.top_k, cur);
+                drafter_cfg.temperature, drafter_cfg.top_k, cur, true);
             const uint32_t target_flag = spec_coupling_pre_filter_flag_for_row(
                 SpecCouplingBackend::Mtp, mode_for(row.cfg),
-                row.cfg.temperature, row.cfg.top_k, cur);
+                row.cfg.temperature, row.cfg.top_k, cur, true);
             CHECK(drafter_coupled == row.expect_coupled_auto);
             CHECK((drafter_flag != 0u) == row.expect_coupled_auto);
             CHECK((target_flag != 0u) == row.expect_coupled_auto);
@@ -595,6 +595,75 @@ void test_policy_and_contracts() {
             if (row.cfg.top_k == 0u || row.cfg.top_k > 64u || row.cfg.temperature == 0.0f) {
                 CHECK(target_flag == 0u);
                 CHECK(drafter_flag == 0u);
+            }
+            CHECK(!target_row_needs_pre_filter_gumbel(
+                SpecCouplingBackend::Mtp, mode_for(row.cfg),
+                row.cfg.temperature, row.cfg.top_k, cur, false));
+            CHECK(spec_coupling_pre_filter_flag_for_row(
+                      SpecCouplingBackend::Mtp, mode_for(row.cfg),
+                      row.cfg.temperature, row.cfg.top_k, cur, false) == 0u);
+        }
+
+        const std::array<SamplingConfig, 4> homogeneous_c4_k20{{
+            make_cfg(0.6f, 20u),
+            make_cfg(0.6f, 20u),
+            make_cfg(0.6f, 20u),
+            make_cfg(0.6f, 20u),
+        }};
+        const std::array<SamplingConfig, 4> homogeneous_c4_k64{{
+            make_cfg(0.8f, 64u),
+            make_cfg(0.6f, 64u),
+            make_cfg(0.7f, 64u),
+            make_cfg(0.5f, 64u),
+        }};
+        const std::array<SamplingConfig, 3> mixed_k20_k0_greedy{{
+            make_cfg(0.6f, 20u),
+            make_cfg(0.6f, 0u),
+            make_cfg(0.0f, 0u),
+        }};
+        const std::array<SamplingConfig, 2> heterogeneous_k20_k40{{
+            make_cfg(0.6f, 20u),
+            make_cfg(0.6f, 40u),
+        }};
+        const std::array<SamplingConfig, 2> mixed_k20_greedy{{
+            make_cfg(0.6f, 20u),
+            make_cfg(0.0f, 20u),
+        }};
+        const std::array<SamplingConfig, 2> homogeneous_k65{{
+            make_cfg(0.6f, 65u),
+            make_cfg(0.6f, 65u),
+        }};
+        uint32_t out_k = 0u;
+        CHECK(spec_batch_homogeneous_partitioned_topk(homogeneous_c4_k20, out_k) && out_k == 20u);
+        CHECK(mtp_batch_auto_coupling_eligible(homogeneous_c4_k20, cur));
+        CHECK(spec_batch_homogeneous_partitioned_topk(homogeneous_c4_k64, out_k) && out_k == 64u);
+        CHECK(mtp_batch_auto_coupling_eligible(homogeneous_c4_k64, cur));
+        CHECK(!spec_batch_homogeneous_partitioned_topk(mixed_k20_k0_greedy, out_k) && out_k == 0u);
+        CHECK(!mtp_batch_auto_coupling_eligible(mixed_k20_k0_greedy, cur));
+        CHECK(!spec_batch_homogeneous_partitioned_topk(heterogeneous_k20_k40, out_k) && out_k == 0u);
+        CHECK(!mtp_batch_auto_coupling_eligible(heterogeneous_k20_k40, cur));
+        CHECK(!spec_batch_homogeneous_partitioned_topk(mixed_k20_greedy, out_k) && out_k == 0u);
+        CHECK(!mtp_batch_auto_coupling_eligible(mixed_k20_greedy, cur));
+        CHECK(!spec_batch_homogeneous_partitioned_topk(homogeneous_k65, out_k) && out_k == 0u);
+        CHECK(!mtp_batch_auto_coupling_eligible(homogeneous_k65, cur));
+        CHECK(!spec_batch_homogeneous_partitioned_topk(std::span<const SamplingConfig>{}, out_k));
+        CHECK(!mtp_batch_auto_coupling_eligible(std::span<const SamplingConfig>{}, cur));
+
+        for (const auto& batch_case : {
+                 std::pair{std::span<const SamplingConfig>(homogeneous_c4_k20), true},
+                 std::pair{std::span<const SamplingConfig>(mixed_k20_k0_greedy), false},
+                 std::pair{std::span<const SamplingConfig>(heterogeneous_k20_k40), false},
+             }) {
+            const bool batch_ok = mtp_batch_auto_coupling_eligible(batch_case.first, cur);
+            CHECK(batch_ok == batch_case.second);
+            for (const SamplingConfig& row_cfg : batch_case.first) {
+                const bool draft_coupled =
+                    batch_ok && mtp_coupling_eligible(row_cfg, cur, 2u, false, false, false, false);
+                const uint32_t target_flag = spec_coupling_pre_filter_flag_for_row(
+                    draft_coupled ? SpecCouplingBackend::Mtp : SpecCouplingBackend::None,
+                    mode_for(row_cfg), row_cfg.temperature, row_cfg.top_k, cur, batch_ok);
+                CHECK(draft_coupled == batch_case.second);
+                CHECK((target_flag != 0u) == batch_case.second);
             }
         }
     }
@@ -666,7 +735,16 @@ void test_policy_and_contracts() {
             CHECK(spec_coupling_pre_filter_flag_for_row(
                       SpecCouplingBackend::None, kModeStochastic, target_cfg.temperature, k, cur) ==
                   kPreFilterFlag);
+            CHECK(spec_coupling_pre_filter_flag_for_row(
+                      SpecCouplingBackend::Mtp, kModeStochastic, target_cfg.temperature, k, cur,
+                      false) == kPreFilterFlag);
         }
+        const std::array<SamplingConfig, 3> forced_mixed{{
+            make_cfg(0.6f, 20u),
+            make_cfg(0.6f, 0u),
+            make_cfg(0.0f, 0u),
+        }};
+        CHECK(mtp_batch_auto_coupling_eligible(forced_mixed, cur));
     }
 
     {

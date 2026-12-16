@@ -404,7 +404,8 @@ Result<MtpDraftResult> mtp_draft(
     uint32_t remaining_tokens, uint32_t page_tokens = 0u,
     MtpBoundaryCapture* boundary = nullptr,
     const int32_t* precomputed_drafts = nullptr,
-    uint32_t precomputed_count = 0u);
+    uint32_t precomputed_count = 0u,
+    bool allow_auto_coupling = true);
 
 struct MtpDraftSnapshot;
 

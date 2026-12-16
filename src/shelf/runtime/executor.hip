@@ -1175,6 +1175,14 @@ Result<PendingBatch> submit_co_batch(
     if (stochastic_count > 0u && options.mcu_mtp_tail == nullptr &&
         options.mcu_batch_burst == nullptr) {
         const SpecCouplingPolicy coupling_policy = resolve_spec_coupling_policy();
+        const uint32_t vocab_size =
+            static_cast<uint32_t>(executor.model.geometry.vocab_size);
+        const bool batch_partitioned_topk =
+            stochastic_topk_eligible &&
+            spec_topk_partitioned_eligible(stochastic_top_k) &&
+            ::shelf::kernel::stochastic_partitioned_topk_partitions(
+                vocab_size, output_count, stochastic_top_k,
+                executor.stochastic_topk_scratch_bytes) > 0u;
         for (uint32_t i = 0u; i < R; ++i) {
             if (staging[i].output_count == 0u) continue;
             staging[i].sampling.reserved[0] |= spec_coupling_pre_filter_flag_for_row(
@@ -1183,7 +1191,8 @@ Result<PendingBatch> submit_co_batch(
                 staging[i].sampling.mode,
                 staging[i].sampling.temperature,
                 staging[i].sampling.top_k,
-                coupling_policy);
+                coupling_policy,
+                batch_partitioned_topk);
         }
     }
     prep.stochastic_topk_eligible = stochastic_topk_eligible;

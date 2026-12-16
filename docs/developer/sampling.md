@@ -174,9 +174,13 @@ active set 上で 1 回だけ Gumbel-Max   (attempt = 0)
 乱数を共有しても両者のトークンが常に一致するわけではない。
 
 - `auto`（未設定、空文字列を含む）では、単一 GPU、非分割の出力層、並列検証を使う MTP-2 のうち、
-  `temperature > 0` かつ `1 <= top_k <= 64` の要求で有効になる。
-  `MtpDraftResult::coupled` を検証側の `ScheduledRequest::mtp_coupled` に渡す。
-  同じバッチの通常デコード行や N-gram のみで提案した要求は対象外となる。
+  バッチ内の全出力要求が `temperature > 0` かつ同一の `1 <= top_k <= 64` を使う同質バッチ
+  （提案側・検証側の双方が 2 カーネル分割 Top-K 経路を通るバッチ）に限り有効になる。
+  `MtpDraftResult::coupled` を検証側の `ScheduledRequest::mtp_coupled` に渡し、
+  検証側も `stochastic_topk_eligible` が成立する同質バッチでのみ事前フィルタフラグを付与する
+  （単一ブロックの棄却経路へフォールバックする混在バッチには `auto` で事前フィルタフラグを流さない）。
+  `K=20` と `K=40` の異種 `K` 混在、`K=20` と `K=0` や Greedy の混在、通常デコード行、
+  N-gram のみで提案した要求は対象外となる。
   GPU-MCU、DFlash2、Hy4-Flash はそれぞれの既定方式を使う。
 - `0`、`off`、`none`、`false`、未知の値は乱数の共有を無効にする。
 - `1`、`on`、`true`、`gumbel`、`gumbel_max`、`gumbel-max` は確率的な行の事前フィルタを強制する。
