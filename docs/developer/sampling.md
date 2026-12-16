@@ -1,7 +1,6 @@
 # Target LM sampling
 
-Qwen3.5 / Qwen3.8 target runtime の sampling 契約。DFlash2 の CandidateSelector や
-MTP の sampling とは別物で、target LM の logits から次 token を決める経路だけを扱う。
+対象モデルのロジットから次のトークンを選ぶ手順と、投機デコードで提案側と乱数を共有する条件を示す。
 
 ## 範囲
 
@@ -53,17 +52,13 @@ CLI、stdio、HTTP は `temperature`、`top_p`、`min_p` の範囲を単精度�
 
 ## sample_index
 
-`sample_index = request.generated_tokens`（その request が既に生成した token 数）。
-
-- prefill 後の最初の sample は `0`
-- 次は `1`
-
-`sequence.position` は使わない。batch 構成が変わっても
-同じ prompt + 同じ seed なら同じ sampling sequence になるようにするため。
+通常の自己回帰生成では、要求ごとに生成済みのトークン数を使う。最初のサンプルは `0` から始める。
+MTP と DFlash2 は検証に使った物理行数だけ進め、棄却した行の乱数も再利用しない。
+同一ラウンドの提案と検証は、同じステップで共通のインデックスを参照する。
 
 ## RNG contract
 
-`include/shelf/kernels/optimized/sampling_common.h`
+`include/shelf/kernels/optimized/sampling_rng.h`
 
 counter-based hash（SplitMix64 系）で、key は
 
@@ -72,8 +67,7 @@ counter-based hash（SplitMix64 系）で、key は
 ```
 
 だけ。**batch index、sequence slot、kernel partition id、block index は key に入れない。**
-したがって同じ `(seed, sample_index)` と同じ logits なら、batch のどこに置かれても
-同じ token を sample する。
+同じ抽出方式、パラメーター、ロジット、`(seed, sample_index)` を使う限り、バッチ内の位置で結果は変わらない。
 
 一様乱数は `(uint32_bits + 0.5) * 2^-32` で求め、FP32 の上限を 1 の直前の表現可能値
 （`1 - 2^-24`）とする。これにより Gumbel 変換の入力は常に開区間 `(0, 1)` に入る。
@@ -146,13 +140,12 @@ top_p prefix mass と min_p membership で active set を決定
 active set 上で 1 回だけ Gumbel-Max   (attempt = 0)
 ```
 
-`1 <= top_k <= kStochasticPartitionedTopKMaxK`（`64`）かつ作業領域が十分な場合は、
-従来の 11 カーネル Radix Top-K＋1-CU 全語彙走査ではなく、**2 カーネル・64-CU 並列分割 Top-K＋サンプリング**
-（`launch_stochastic_partitioned_topk_sampling_f32`）を既定で選択する。
-Stage 1 で語彙を並列分割して Wave32 レジスタ内 Top-`K` と `lmax`・`nan_count` を 1 パスで同時算出し、
-Stage 2 で 8-warp マージ後に `sampling_topk_active_from_stats` により `top_p` / `min_p` フィルタと
-Gumbel-Max を同一カーネル内で完結させる。`65 <= top_k <= 128` は従来の Radix Top-K＋`sampling_topk_active_row`
-へフォールバックする。両経路は `sampling_topk_active_from_stats` を共有し、厳密に同一の結果を返す。
+`1 <= top_k <= 64` で作業領域が足りる場合、`launch_stochastic_partitioned_topk_sampling_f32` が
+2 個のカーネルを起動する。第 1 段は出力行ごとに語彙を最大 64 分割し、各区間の上位候補、最大値、NaN の有無を求める。
+第 2 段は 8 個の Wave32 で区間の候補を統合し、フィルタと抽出を行う。語彙数が K 未満の場合や
+一部のロジットをマスクした場合、`-Inf` の埋め草は有効候補数に含めない。
+分割できない場合や `65 <= top_k <= 128` では Radix Top-K を使う。どちらも
+`sampling_topk_active_from_stats` で候補を絞る。
 
 - `top_p` を指定しないときは `Z` を計算しない。`lmax` は row max の finite 検査と
   NaN 検査に使い、full vocab の `exp` scan は行わない。min_p は `w_i` の比較だけで
@@ -167,29 +160,32 @@ Gumbel-Max を同一カーネル内で完結させる。`65 <= top_k <= 128` は
   score が同値なら token id が小さい方を選ぶ。
 - Top-K selection は常に exact F32。
 
-top-k path が使われない batch（`top_k = 0`、`top_k > 128`、
-`top_k` が row ごとに異なる、stochastic が混在）は rejection path を使う。top-k と top-p を併用する行では radix で k 位の
-logit を特定し、それより大きい重みと、残りの枠を占める同点の重みを足して `Z_K` を求める。
-
-`kSamplingMaxTopK = 128` および `kStochasticPartitionedTopKMaxK = 64` は
-`include/shelf/kernels/optimized/sampling_limits.h` にある。
+全行で同じ Top-K を使えない場合は、各行を 1 ブロックで処理する。
+`kSamplingPreFilterGumbelFlag` が立つ行では、Top-K の境界の同点をトークン ID 順に解決し、
+浮動小数点数の順序を保つ整数キーを二分探索して Top-P の境界を求める。
+他の確率的な行では [棄却サンプリング](#rejection-sampling) を使う。
 
 ## 投機サンプリングカップリング（`SHELF_SPEC_SAMPLING_COUPLING`）
 
-投機デコードの確率的サンプリング（`temperature > 0`）において、Target と Drafter が同一の
-`(seed, sample_index, 0, token_id)` 共有乱数で事前フィルタ後の候補集合から Gumbel-Max 抽出する
-ことで、Target の周辺出力分布を 1 ビットも歪めない**ロスレスな受理率向上**を実現する。
-（事前フィルタ前のロジットに Gumbel ノイズを加算してから Top-K/Top-P を切ると分布が歪むため、
-必ず事前フィルタ後の active set に対してのみ Gumbel-Max を適用する。）
+提案側と検証側はそれぞれのロジットに Top-K、Top-P、Min-P を適用した後、
+同じ `(seed, sample_index, 0, token_id)` から生成した Gumbel 乱数を使う。
+提案と一致した先頭部分を採用し、不一致の位置では検証側のトークンを返す。
+このため、提案の分布が異なっても各ステップの出力は検証側の分布に従う。
+乱数を共有しても両者のトークンが常に一致するわけではない。
 
-環境変数 `SHELF_SPEC_SAMPLING_COUPLING` の既定値は `auto`（未設定・空でも `auto`）である。
+- `auto`（未設定、空文字列を含む）では、単一 GPU、非分割の出力層、並列検証を使う MTP-2 のうち、
+  `temperature > 0` かつ `1 <= top_k <= 64` の要求で有効になる。
+  `MtpDraftResult::coupled` を検証側の `ScheduledRequest::mtp_coupled` に渡す。
+  同じバッチの通常デコード行や N-gram のみで提案した要求は対象外となる。
+  GPU-MCU、DFlash2、Hy4-Flash はそれぞれの既定方式を使う。
+- `0`、`off`、`none`、`false`、未知の値は乱数の共有を無効にする。
+- `1`、`on`、`true`、`gumbel`、`gumbel_max`、`gumbel-max` は確率的な行の事前フィルタを強制する。
+  非分割の MTP、DFlash2 の候補選択、Hy4-Flash の DFly2 で乱数を共有する。
+  Hy4-Flash は独自の位置とシードを用いる。GPU-MCU のサンプリング方式は変更しない。
 
-- `auto`（既定）: 非 GPU-MCU・非シャード `lm_head` の **MTP-2 かつ `temperature > 0` かつ `1 <= top_k <= 64`**（2 カーネル並列分割 Top-K 対象）の要求のみ自動有効化する。Target 側 `executor.hip` の `kSamplingPreFilterGumbelFlag` も同じ行単位条件（`SpecCouplingBackend::Mtp` × `1 <= top_k <= 64`）でのみ立てるため、`top_k == 0` や `top_k > 64` の行（混在バッチを含む）、DFlash2、Hy4-Flash、通常 AR 実行で `StochasticSingleBlock` の事前フィルタ二分探索が誤発動しない。
-- `0` / `off` / `none` / `false`（および未知値）: 全系統で無効化する。
-- `1` / `on` / `true` / `gumbel` / `gumbel_max` / `gumbel-max`: MTP-2・DFlash2・Hy4-Flash および Target 側で強制有効化する。
-
-実装の正本は `include/shelf/runtime/spec_sampling_coupling.h` と `src/shelf/runtime/spec_sampling_coupling.cpp`、
-既定ポリシーの根拠は [default_policies.md](default_policies.md) を参照。
+HIP Graph は出力行数、確率的な行数、全行共通の K、ステージングスロットなどを照合する。
+分割数は出力行数と実行器の語彙数、作業領域、K から決まる。各行の `top_p`、`min_p`、
+乱数のキーとフラグは毎回デバイスへ転送する。
 
 ### seed と生成列の互換性
 
@@ -208,7 +204,7 @@ Gate 導入前との historical な seed → token 列の一致は保証しな�
 
 ## rejection sampling
 
-active-set path が使われない `top_k` 指定では、従来どおり full softmax から
+事前フィルタを使わない確率的な行は full softmax から
 sample して accept 集合に外れた token を却下する。
 
 accept されなければ `attempt` を 1 増やして Gumbel-Max をやり直す。full softmax から
@@ -276,7 +272,7 @@ device 上の params を D2H して eligibility を判断することはない�
 | top-k path の定数 | `include/shelf/kernels/optimized/sampling_limits.h` |
 | optimized kernel | `include/shelf/kernels/optimized/stochastic_sampling.h` / `src/shelf/kernels/optimized/stochastic_sampling.hip` |
 | greedy kernel | `include/shelf/kernels/optimized/sampling.h` / `src/shelf/kernels/optimized/sampling.hip` |
-| Top-K selection | `src/shelf/kernels/optimized/radix_topn.hip` |
+| Top-K selection | `src/shelf/kernels/optimized/stochastic_sampling.hip` / `src/shelf/kernels/optimized/radix_topn.hip` |
 | correctness backend | `src/shelf/kernels/correctness/detail/output.inc` |
 | dispatch | `include/shelf/inference/execution/sampling_dispatch.h` / `src/shelf/inference/execution/sampling_dispatch.hip` |
 | selector | `include/shelf/inference/execution/selectors/sampling_selector.h` / `src/shelf/inference/execution/selectors/sampling_selector.cpp` |

@@ -127,6 +127,7 @@ prefix cache は compute runtime に実装されており、server はその pro
 
 - `AsyncComputeClient.kv_stats()` が JSONL の control op `{"op":"stats"}` を送り、
   `{"event":"stats","kv":{...}}` を待つ。`ping` と同じ `_control_lock` で直列化する。
+- `shelf-compute` の通常の JSONL 応答には `speculative` も含む。MTP と DFlash2 の累積値で、`rounds` はバッチ単位、`lane_rounds` は要求単位のラウンド数（DFlash2 は提案のあるラウンドのみ）、`round_ms` は合計時間である。`accepted_drafts`、`proposed_drafts`、`emitted_tokens` はそれぞれ受理数、提案数、出力数を示す。区間の受理率には受理数と提案数の前後差を使う。`serve_mcu_mtp_rounds` と `serve_mcu_mtp_verify_rounds` は GPU-MCU で自律実行した回数と検証のみを実行した回数を示す。
 - compute は `ContinuousBatcher::kv_capacity_snapshot()`（物理 page 数、active request、
   KV Banker の安全性、overcommit）と `queued_count()`（sequence slot / KV admission 待ち）
   から応答を組み立てる。KV page の導入・解放は decode と同じ `PagedKVPool` を見る。

@@ -2490,7 +2490,7 @@ Status dflash2_propose_batch(
         const char* e = std::getenv("SHELF_DFLASH2_PROPOSE_BATCH");
         return e == nullptr || e[0] == '\0' || e[0] != '0';
     }();
-    if (request_count == 1u || !batch_propose_enabled) {
+    if (request_count == 1u || (!batch_propose_enabled && !executor.need_proposal_normalizers)) {
         for (uint32_t i = 0; i < request_count; ++i) {
             if (requests[i].context == nullptr || output_drafts[i] == nullptr) {
                 return Status::invalid_argument("dflash2 batch proposal request is null",
@@ -2603,7 +2603,7 @@ Status dflash2_propose_batch(
         }
     }
     const bool batch_select =
-        !any_sampling_hint && (select_batch_enabled || executor.need_proposal_normalizers);
+        executor.need_proposal_normalizers || (select_batch_enabled && !any_sampling_hint);
 #ifdef SHELF_HIP_GRAPH
     if (!any_sampling_hint && executor.proposal_graph_enabled && batch_select &&
         executor.proposal_distributor == nullptr && executor.target_embed_tokens != nullptr &&
@@ -2614,7 +2614,19 @@ Status dflash2_propose_batch(
     }
 #endif
     Status batch_st = enqueue_proposal(executor, descriptor_ptr, stage, stream, batch_select);
-    if (batch_st.ok() && !batch_select) {
+    if (batch_st.ok() && batch_select && any_sampling_hint) {
+        for (uint32_t i = 0u; i < request_count; ++i) {
+            if (requests[i].sampling.coupling_mode == 0u) continue;
+            const std::size_t first = descriptors[i].row_begin + 1u;
+            const std::size_t offset = first * config.selector_top_k;
+            batch_st = dflash2_run_candidate_selector(
+                executor, executor.selector_hidden_proj.data<bf16_t>() + first * config.selector_rank,
+                executor.proposal_topk_ids.data<int32_t>() + offset,
+                executor.proposal_topk_logits.data<float>() + offset, requests[i].num_drafts,
+                requests[i].anchor_token, output_drafts[i], stream, &requests[i].sampling);
+            if (!batch_st.ok()) break;
+        }
+    } else if (batch_st.ok() && !batch_select) {
         const uint32_t hidden = static_cast<uint32_t>(config.hidden_size);
         for (uint32_t i = 0; i < request_count; ++i) {
             const bf16_t* hidden_rows = executor.backbone_output.data<bf16_t>() +

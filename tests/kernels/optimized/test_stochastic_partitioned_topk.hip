@@ -55,7 +55,7 @@ bool run_both_and_compare(
     uint32_t top_k,
     RunOut& fast_out,
     RunOut& radix_out,
-    bool compare_topk = true) {
+    bool compare_topk = true, bool compare_single = false) {
     if (params.size() != rows) return false;
     if (logits.size() != static_cast<std::size_t>(rows) * row_stride) return false;
     if (top_k == 0u || top_k > ::shelf::kernel::kStochasticPartitionedTopKMaxK) return false;
@@ -64,8 +64,7 @@ bool run_both_and_compare(
     const std::size_t radix_scratch_bytes =
         ::shelf::kernel::dflash2_radix_topn_scratch_bytes(rows, radix_parts, vocab);
     const std::size_t fast_scratch_bytes =
-        std::max(radix_scratch_bytes,
-                 ::shelf::kernel::stochastic_partitioned_topk_min_scratch_bytes(rows, vocab));
+        ::shelf::kernel::stochastic_partitioned_topk_min_scratch_bytes(rows, vocab);
 
     float* d_logits = nullptr;
     DeviceSamplingParams* d_params = nullptr;
@@ -182,6 +181,24 @@ bool run_both_and_compare(
                        hipMemcpyDeviceToHost) == hipSuccess;
     }
 
+    if (ok && compare_single) {
+        ::shelf::kernel::StochasticSamplingF32Args args{};
+        args.logits = d_logits;
+        args.sampling = d_params;
+        args.sampled_tokens = d_tokens_fast;
+        args.outputs = rows;
+        args.vocab_size = vocab;
+        args.logits_row_stride = row_stride;
+        args.error_word = d_err_fast;
+        std::vector<int32_t> single(rows);
+        uint32_t error = 0u;
+        ok = ::shelf::kernel::launch_stochastic_sampling_f32_singleblock(args, nullptr) == hipSuccess &&
+             hipMemcpy(single.data(), d_tokens_fast, sizeof(int32_t) * rows,
+                       hipMemcpyDeviceToHost) == hipSuccess &&
+             hipMemcpy(&error, d_err_fast, sizeof(error), hipMemcpyDeviceToHost) == hipSuccess &&
+             error == 0u && single == fast_out.tokens;
+    }
+
     for (void* p : {reinterpret_cast<void*>(d_logits), reinterpret_cast<void*>(d_params),
                     reinterpret_cast<void*>(d_tokens_fast), reinterpret_cast<void*>(d_tokens_radix),
                     reinterpret_cast<void*>(d_err_fast), reinterpret_cast<void*>(d_err_radix),
@@ -216,10 +233,8 @@ std::vector<float> make_synth_rows(uint32_t rows, uint32_t vocab, uint32_t strid
             h ^= h >> 15;
             h *= 2246822519u;
             h ^= h >> 13;
-            // Include realistic dynamic range plus occasional exact ties
             row[v] = static_cast<float>(static_cast<int32_t>(h % 4001u) - 2000) * 0.01f;
         }
-        // Inject sharp top spikes spread across partitions
         for (uint32_t s = 0; s < 32u && s < vocab; ++s) {
             const uint32_t idx = ((s * 7919u) + r * 313u + seed * 17u) % vocab;
             row[idx] = 15.0f + static_cast<float>(s % 13u) * 0.25f;
@@ -251,7 +266,7 @@ void cpu_reference_topk(const float* row, uint32_t vocab, uint32_t k,
     }
 }
 
-}  // namespace
+}
 
 int main() {
     int device_count = 0;
@@ -370,7 +385,6 @@ int main() {
     std::printf("5. Ties, adversarial patterns (-0/+0, monotonic, stride-256)\n");
     {
         const uint32_t vocab = 248320u;
-        // 5a: All equal across full vocab
         {
             std::vector<float> row(vocab, 3.25f);
             for (uint32_t k : {1u, 20u, 32u, 64u}) {
@@ -387,7 +401,6 @@ int main() {
                 check(ids_0_to_k, label);
             }
         }
-        // 5b: -0.0f vs +0.0f ties
         {
             std::vector<float> row(1024u, -1.0f);
             for (uint32_t i = 0; i < 128u; ++i) {
@@ -403,7 +416,6 @@ int main() {
                 check(ok && fast_out.error_word == 0u, label);
             }
         }
-        // 5c: Monotonically ascending (worst-case threshold updates every chunk)
         {
             std::vector<float> row(vocab);
             for (uint32_t i = 0; i < vocab; ++i) {
@@ -419,7 +431,6 @@ int main() {
                 check(ok && fast_out.error_word == 0u, label);
             }
         }
-        // 5d: Stride-256 adversarial spikes (all top-64 on the exact same lane 0!)
         {
             std::vector<float> row(vocab, -5.0f);
             for (uint32_t s = 0; s < 80u; ++s) {
@@ -440,7 +451,6 @@ int main() {
     std::printf("6. Special values (-Inf partial/all, +Inf, tail NaN, Greedy/None modes)\n");
     {
         const uint32_t vocab = 248320u;
-        // 6a: Partial -INF leaving only 3 finite tokens with K=20 and K=40
         {
             std::vector<float> row(vocab, -std::numeric_limits<float>::infinity());
             row[17] = 2.0f;
@@ -456,7 +466,6 @@ int main() {
                 check(ok && fast_out.error_word == 0u, label);
             }
         }
-        // 6b: All -INF -> error_word=4, token=-1
         {
             std::vector<float> row(vocab, -std::numeric_limits<float>::infinity());
             RunOut fast_out, radix_out;
@@ -466,7 +475,6 @@ int main() {
             check(ok && fast_out.error_word == 4u && fast_out.tokens[0] == -1,
                   "all -Inf -> DISPATCH_FAILED & token=-1");
         }
-        // 6c: Single +INF -> error_word=4, token=-1
         {
             std::vector<float> row(vocab, 0.0f);
             row[200000] = std::numeric_limits<float>::infinity();
@@ -477,7 +485,6 @@ int main() {
             check(ok && fast_out.error_word == 4u && fast_out.tokens[0] == -1,
                   "single +Inf -> DISPATCH_FAILED & token=-1");
         }
-        // 6d: Single NaN at the very last token (outside Top-K!) -> error_word=4, token=-1
         {
             std::vector<float> row = make_synth_rows(1u, vocab, vocab, 333u);
             row[vocab - 1u] = std::numeric_limits<float>::quiet_NaN();
@@ -491,7 +498,6 @@ int main() {
                 check(ok && fast_out.error_word == 4u && fast_out.tokens[0] == -1, label);
             }
         }
-        // 6e: Greedy and None modes
         {
             std::vector<float> rows = make_synth_rows(2u, 1024u, 1024u, 777u);
             std::vector<DeviceSamplingParams> params = {
@@ -506,6 +512,59 @@ int main() {
         }
     }
 
+    {
+        using namespace ::shelf::kernel;
+        const auto full = stochastic_partitioned_topk_min_scratch_bytes(64u, 248320u);
+        const auto one = stochastic_partitioned_topk_scratch_bytes(64u, 1u, 64u);
+        check(full == 133120u &&
+              stochastic_partitioned_topk_partitions(248320u, 64u, 64u, full) == 4u &&
+              stochastic_partitioned_topk_partitions(248320u, 64u, 64u, full - 1u) == 2u &&
+              stochastic_partitioned_topk_partitions(248320u, 64u, 64u, one) == 1u &&
+              stochastic_partitioned_topk_partitions(248320u, 64u, 64u, one - 1u) == 0u,
+              "64 rows, K=64 exact scratch limits");
+        for (uint32_t k = 1u; k <= 64u; ++k) {
+            const uint32_t rows = k;
+            const uint32_t vocab = 4103u;
+            const uint32_t stride = 4128u;
+            auto matrix = make_synth_rows(rows, vocab, stride, k);
+            std::vector<DeviceSamplingParams> params(rows);
+            for (uint32_t r = 0u; r < rows; ++r) {
+                params[r] = mk(2u, 0.6f, 0.95f, k, 333u, r, 0.01f, true);
+            }
+            RunOut fast, radix;
+            const bool ok = run_both_and_compare(
+                matrix, vocab, stride, rows, params, k, fast, radix);
+            char label[80];
+            std::snprintf(label, sizeof(label), "unaligned vocab, rows=K=%u", k);
+            check(ok && fast.error_word == 0u, label);
+        }
+        constexpr uint32_t rows = 64u;
+        std::vector<DeviceSamplingParams> params(rows);
+        std::vector<float> matrix(rows * 4u);
+        for (uint32_t r = 0u; r < rows; ++r) {
+            params[r] = mk(2u, 1.0f, 0.95f, 2u, 55u, r, 0.0f, true);
+            matrix[4u * r] = 0.1f;
+            matrix[4u * r + 1u] = -0.0f;
+            matrix[4u * r + 2u] = 0.0f;
+            matrix[4u * r + 3u] = -1.0e30f;
+        }
+        RunOut fast, radix;
+        check(run_both_and_compare(matrix, 4u, 4u, rows, params, 2u, fast, radix, true, true) &&
+              std::find(fast.tokens.begin(), fast.tokens.end(), 1) != fast.tokens.end(),
+              "single block includes the last top-p candidate at the K boundary");
+        for (auto& param : params) param.top_k = 4u;
+        check(run_both_and_compare(matrix, 4u, 4u, rows, params, 4u, fast, radix, true, true),
+              "single block wide dynamic range and signed-zero tie");
+        for (auto& param : params) {
+            param.top_k = 64u;
+            param.top_p = 1.0f;
+        }
+        matrix.assign(rows * 4u, -INFINITY);
+        for (uint32_t r = 0u; r < rows; ++r) matrix[4u * r + 1u] = 0.0f;
+        check(run_both_and_compare(matrix, 4u, 4u, rows, params, 64u, fast, radix, true, true) &&
+              fast.active == std::vector<uint32_t>(rows, 1u),
+              "K exceeds vocab, padding and masked logits are inactive");
+    }
     std::printf("%s: %d failures\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

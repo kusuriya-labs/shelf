@@ -6,6 +6,7 @@
 #include <shelf/kernels/optimized/sampling_rng.h>
 #include <shelf/runtime/spec_decode.h>
 
+#include <cmath>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -73,7 +74,7 @@ inline bool spec_coupling_active_for_request(
     float temperature,
     uint32_t top_k,
     const SpecCouplingPolicy& policy) noexcept {
-    if (!(temperature > 0.0f)) return false;
+    if (!(temperature > 0.0f) || !std::isfinite(temperature)) return false;
     switch (policy.coupling_mode) {
         case SpecSamplingCouplingMode::Off:
             return false;
@@ -84,6 +85,22 @@ inline bool spec_coupling_active_for_request(
                    spec_topk_partitioned_eligible(top_k);
     }
     return false;
+}
+
+inline bool mtp_coupling_eligible(
+    const scheduling::SamplingConfig& sampling,
+    const SpecCouplingPolicy& policy,
+    uint32_t configured_drafts,
+    bool sharded_head,
+    bool multi_rank,
+    bool serial_verify,
+    bool precomputed) noexcept {
+    if (sharded_head || precomputed) return false;
+    if (policy.is_auto() && (configured_drafts != 2u || multi_rank || serial_verify)) {
+        return false;
+    }
+    return spec_coupling_active_for_request(
+        SpecCouplingBackend::Mtp, sampling.temperature, sampling.top_k, policy);
 }
 
 inline bool target_row_needs_pre_filter_gumbel(

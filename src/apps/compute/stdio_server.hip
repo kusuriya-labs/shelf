@@ -425,8 +425,17 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                         };
                     }
                 }
+                const auto spec = serve->spec_stats();
                 emit_json(nlohmann::json{
                     {"event", "stats"},
+                    {"speculative", {
+                        {"rounds", spec.rounds}, {"lane_rounds", spec.lane_rounds},
+                        {"proposed_drafts", spec.proposed_drafts},
+                        {"accepted_drafts", spec.accepted_drafts},
+                        {"emitted_tokens", spec.emitted_tokens}, {"round_ms", spec.round_ms},
+                        {"serve_mcu_mtp_rounds", spec.serve_mcu_mtp_rounds},
+                        {"serve_mcu_mtp_verify_rounds", spec.serve_mcu_mtp_verify_rounds},
+                    }},
                     {"prefix", std::move(prefix)},
                     {"kv", std::move(kv_obj)},
                 });

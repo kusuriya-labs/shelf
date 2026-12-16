@@ -612,7 +612,7 @@ __global__ void __launch_bounds__(kThreads) stochastic_partitioned_topk_stage2_k
     __syncthreads();
 
     if (params.mode == kSamplingGreedyMode) {
-        const bool ok = (top_k > 0u) && (s_topk_val[0] > sampling_detail::kNegInf);
+        const bool ok = s_topk_val[0] >= sampling_detail::kNegInf;
         if (threadIdx.x == 0u) {
             sampled_tokens[row] = ok ? s_topk_id[0] : -1;
         }
@@ -664,7 +664,8 @@ std::size_t stochastic_partitioned_topk_scratch_bytes(
     uint32_t outputs,
     uint32_t partitions,
     uint32_t top_k) noexcept {
-    if (outputs == 0u || partitions == 0u || top_k == 0u ||
+    if (outputs == 0u || outputs > 65535u || partitions == 0u ||
+        partitions > kStochasticPartitionedTopKMaxPartitions || top_k == 0u ||
         top_k > kStochasticPartitionedTopKMaxK) {
         return 0u;
     }
@@ -700,7 +701,7 @@ uint32_t stochastic_partitioned_topk_partitions(
     uint32_t outputs,
     uint32_t top_k,
     std::size_t scratch_bytes) noexcept {
-    if (vocab_size == 0u || outputs == 0u || outputs > 65535u ||
+    if (vocab_size == 0u || vocab_size > 0x7fffffffu || outputs == 0u || outputs > 65535u ||
         top_k == 0u || top_k > kStochasticPartitionedTopKMaxK || scratch_bytes == 0u) {
         return 0u;
     }
@@ -747,7 +748,8 @@ hipError_t launch_stochastic_partitioned_topk_sampling_f32(
     const StochasticPartitionedTopKArgs& args,
     hipStream_t stream) {
     if (args.outputs == 0u) return hipSuccess;
-    if (args.vocab_size == 0u || args.logits_row_stride < args.vocab_size)
+    if (args.vocab_size == 0u || args.logits_row_stride < args.vocab_size ||
+        reinterpret_cast<std::uintptr_t>(args.scratch) % alignof(float) != 0u)
         return hipErrorInvalidValue;
     if (args.top_k == 0u || args.top_k > kStochasticPartitionedTopKMaxK)
         return hipErrorInvalidValue;

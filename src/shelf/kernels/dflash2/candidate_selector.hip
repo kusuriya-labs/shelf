@@ -226,13 +226,17 @@ __device__ __forceinline__ int32_t selector_pick_gumbel_row(
         }
         const float score = row_topk_logits[j] + partial[j * per_candidate];
         if (row_output_scores != nullptr) row_output_scores[j] = score;
+        if (isnan(score) || score == INFINITY) row_invalid = true;
         if (isfinite(score)) {
             cand_scores[valid_count] = score;
             cand_ids[valid_count] = token;
             ++valid_count;
         }
     }
-    if (row_invalid || valid_count == 0u) return -1;
+    if (row_invalid || valid_count == 0u) {
+        report_invalid_binding(error_word);
+        return -1;
+    }
     if (sampling.coupling_mode == 1u && sampling.temperature > 0.0f) {
         for (uint32_t a = 1u; a < valid_count; ++a) {
             const float sv = cand_scores[a];
@@ -251,20 +255,19 @@ __device__ __forceinline__ int32_t selector_pick_gumbel_row(
                 ? sampling.sampling_top_k
                 : valid_count;
         const float lmax = cand_scores[0];
-        const float inv_temp = 1.0f / sampling.temperature;
-        float z = 0.0f;
+        double z = 0.0;
         for (uint32_t j = 0u; j < k_lim; ++j) {
-            z += ::expf((cand_scores[j] - lmax) * inv_temp);
+            z += ::expf((cand_scores[j] - lmax) / sampling.temperature);
         }
         const bool top_p_active = sampling.top_p > 0.0f && sampling.top_p < 1.0f;
         const bool min_p_active = sampling.min_p > 0.0f;
-        const float top_p_mass = top_p_active ? sampling.top_p * z : 0.0f;
-        float prefix = 0.0f;
+        const double top_p_mass = top_p_active ? sampling.top_p * z : 0.0;
+        double prefix = 0.0;
         int32_t best_token = -1;
         float best_score = -INFINITY;
         bool have = false;
         for (uint32_t j = 0u; j < k_lim; ++j) {
-            const float scaled = (cand_scores[j] - lmax) * inv_temp;
+            const float scaled = (cand_scores[j] - lmax) / sampling.temperature;
             const float w = ::expf(scaled);
             const bool take = (j == 0u) ||
                 ((!top_p_active || prefix < top_p_mass) &&

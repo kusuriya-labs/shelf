@@ -35,12 +35,12 @@ Qwen4-35B-A3B の単一 GPU で使う GPU-MCU の選択は [環境変数の設�
 | `SHELF_TP_PREFILL_TI8` | `1` | 全方向 P2P、BF16、65 行以上。4 ランクは対称な 2 ペア間で ti8 圧縮、2 ランクは非圧縮。[通信条件](multi-gpu.md) | `af4abb96`（2026-12-13） |
 | `SHELF_MOE_DOWN_COMBINE_FUSE` | `1` | [EXL3 grouped の出力領域再利用](quantization.md)と、4 ランクの 2-Shot および 2 ランクの `PairIntra` への MoE 入力融合。PairIntra では 65 行以上で、ローカルの部分和領域がエキスパート出力、共有出力、ゲート、選択重み、行番号と重ならない場合に融合する | `c6bd9f73` / 2026-12-13 |
 
-### サンプリングと投機サンプリングカップリング
+### 確率的サンプリング
 
-| 設定 | 既定値 | 適用条件・挙動 | 根拠と最終調整 |
+| 設定 | 既定値 | 適用条件と見直しの目安 | 最終調整 |
 | --- | --- | --- | --- |
-| 2 カーネル・64-CU 並列分割 Top-K（`1 <= top_k <= 64`） | **常時 ON** | `StochasticRadixTopK` 経路において `1 <= top_k <= 64`（`kStochasticPartitionedTopKMaxK = 64`）かつ作業領域が十分な場合に、従来の 11 カーネル Radix Top-K＋1-CU 全語彙走査を 2 カーネル（Stage 1: 並列分割 Top-K＋`lmax`/NaN 集計、Stage 2: 8-warp マージ＋フィルタ＋Gumbel-Max）へ自動置換する。`65 <= top_k <= 128` は従来の 11 カーネル経路、`top_k == 0` / `top_k > 128` は `StochasticSingleBlock` へフォールバックする | RDNA4（Qwen4-35B-A3B EXL3-INT8）実測で非カップリング時の Target 側が +1.49%〜+2.09% 高速化、ドラフタ側のカップリング負荷が -84.5% 削減、0 spill・追加 VRAM 0・既存経路と出力完全一致（`a299956f` / 2026-12-16） |
-| `SHELF_SPEC_SAMPLING_COUPLING` | **`auto`** | **ロスレス事前フィルタ Gumbel-Max カップリング**の既定ポリシー。Target と Drafter が同一の `(seed, sample_index, 0, token_id)` 共有乱数で事前フィルタ後の候補集合から Gumbel-Max 抽出するため、出力周辺分布は Target の厳密分布と一致する。<br>- **`auto`（未設定・空・`auto`）**: 非 GPU-MCU・非シャード `lm_head` の **MTP-2 かつ確率的サンプリング（`temperature > 0`）かつ `1 <= top_k <= 64` の要求のみ自動 ON**。Target 側の `kSamplingPreFilterGumbelFlag` も MTP-2 対象バッチのうち該当行のみに付与し、混在バッチ（`top_k=20` と `top_k=0`・Greedy の混在）でも行単位で Target/Drafter が 100% 一致する。`top_k == 0`、`top_k > 64`、Greedy（`temperature == 0`）、**DFlash2**、**Hy4-Flash / DFly2**（既存内蔵 Rejection を維持）、通常 AR・N-gram はすべて OFF。<br>- **`0` / `off` / `none` / `false`（および未知値）**: 全系統で強制 OFF。<br>- **`1` / `on` / `true` / `gumbel` / `gumbel_max` / `gumbel-max`**: MTP-2・DFlash2・Hy4-Flash を含む全系統で強制 ON（オプトイン）。 | RDNA4（Qwen4-35B-A3B EXL3-INT8）MTP-2 実測で `c=1 top_k=20` が +5.23%（受理率 +6.15 pp、Greedy 速度の 98.6%）、`top_k=40` が +3.59%、`c=4 top_k=20` が +0.90% 純増、Hybrid MTP-2+N-gram は実質同等（-0.14%）、Greedy 非退行（KLD=0）。一方、`top_k=0`（`top_p < 1`）は `StochasticSingleBlock` の 32 反復二分探索により -48.93% 退行、DFlash2 は -2.85%〜-4.76% 退行するため `auto` の適用範囲を MTP-2 × `1 <= top_k <= 64` に厳格限定（2026-12-16） |
+| [語彙を分割する Top-K](sampling.md#active-set-top-k-path) | 自動 | 全出力が確率的で同一の `1 <= top_k <= 64` を使い、作業領域に収まるときに 2 カーネルで処理する。語彙数や出力行数ごとの分割方法が変わったときに再評価する | `a299956f`（2026-12-16） |
+| [`SHELF_SPEC_SAMPLING_COUPLING`](sampling.md#投機サンプリングカップリングshelf_spec_sampling_coupling) | `auto` | 単一 GPU の MTP-2 で、並列検証を行う確率的な要求のうち `1 <= top_k <= 64` のものに限り、提案と検証で乱数を共有する。全語彙のフィルタ処理、他の提案方式や複数 GPU での処理を変更したときに適用範囲を再評価する | `77cf90bf`（2026-12-16） |
 
 ### 補足: その他のモデル系統（Qwen3.5 Dense / Qwen3.5 MoE 等）
 

@@ -134,7 +134,7 @@ Status build_filtered_from_pairs(
     return Status::make_ok();
 }
 
-}  // namespace
+}
 
 SpecSamplingCouplingMode parse_spec_sampling_coupling_mode(const char* value) noexcept {
     if (value == nullptr || value[0] == '\0') {
@@ -180,15 +180,16 @@ Status build_filtered_distribution_host(
     uint32_t vocab_size,
     const scheduling::SamplingConfig& sampling,
     FilteredDistribution& out) {
-    if (logits == nullptr || vocab_size == 0u) {
+    out.valid = false;
+    if (logits == nullptr || vocab_size == 0u || vocab_size > 0x7fffffffu) {
         return Status::invalid_argument("invalid logits buffer", __FILE__, __LINE__);
     }
     std::vector<ScoredToken> items;
     items.reserve(vocab_size);
     for (uint32_t v = 0u; v < vocab_size; ++v) {
         const float val = logits[v];
-        if (std::isnan(val)) {
-            return Status::invalid_argument("NaN logit encountered", __FILE__, __LINE__);
+        if (std::isnan(val) || val == std::numeric_limits<float>::infinity()) {
+            return Status::invalid_argument("NaN or positive infinity in logits", __FILE__, __LINE__);
         }
         if (std::isfinite(val)) {
             items.push_back(ScoredToken{val, static_cast<int32_t>(v)});
@@ -203,6 +204,7 @@ Status build_filtered_candidate_distribution_host(
     uint32_t vocab_size,
     const scheduling::SamplingConfig& sampling,
     FilteredDistribution& out) {
+    out.valid = false;
     if (candidate_ids.size() != candidate_logits.size() || candidate_ids.empty()) {
         return Status::invalid_argument("invalid candidate list", __FILE__, __LINE__);
     }
@@ -211,8 +213,8 @@ Status build_filtered_candidate_distribution_host(
     for (std::size_t i = 0u; i < candidate_ids.size(); ++i) {
         const int32_t id = candidate_ids[i];
         const float val = candidate_logits[i];
-        if (std::isnan(val)) {
-            return Status::invalid_argument("NaN candidate logit encountered", __FILE__, __LINE__);
+        if (std::isnan(val) || val == std::numeric_limits<float>::infinity()) {
+            return Status::invalid_argument("NaN or positive infinity in candidate logits", __FILE__, __LINE__);
         }
         if (id < 0 || (vocab_size != 0u && static_cast<uint32_t>(id) >= vocab_size)) {
             continue;
@@ -287,7 +289,8 @@ Status expand_filtered_probs_dense_host(
     const FilteredDistribution& dist,
     uint32_t vocab_size,
     std::vector<double>& dense_probs) {
-    if (!dist.valid || vocab_size == 0u) {
+    if (!dist.valid || vocab_size == 0u || dist.active_ids.empty() ||
+        dist.active_ids.size() != dist.active_probs.size()) {
         return Status::invalid_argument("invalid filtered distribution or vocab", __FILE__, __LINE__);
     }
     dense_probs.assign(vocab_size, 0.0);
@@ -314,8 +317,9 @@ Status verify_gumbel_coupled_chain_host(
     if (target_logits_rows == nullptr || vocab_size == 0u || target_row_stride < vocab_size) {
         return Status::invalid_argument("invalid target logits for gumbel verify", __FILE__, __LINE__);
     }
-    if (num_drafts > 0u && drafts == nullptr) {
-        return Status::invalid_argument("null drafts in gumbel verify", __FILE__, __LINE__);
+    if ((bonus_token_enabled && num_drafts == std::numeric_limits<uint32_t>::max()) ||
+        (num_drafts > 0u && drafts == nullptr)) {
+        return Status::invalid_argument("invalid drafts in gumbel verify", __FILE__, __LINE__);
     }
     const uint32_t total_rows = num_drafts + (bonus_token_enabled ? 1u : 0u);
     std::vector<int32_t> target_tokens(total_rows, -1);

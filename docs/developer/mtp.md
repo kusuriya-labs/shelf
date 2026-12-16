@@ -443,11 +443,9 @@ MTP 側の first pass は独立に `kMtpMaxPrefillRows`（512）行以下へ分�
 
 ## Sampling
 
-- 非 GPU-MCU・非シャード `lm_head` の MTP ドラフトは、`SHELF_SPEC_SAMPLING_COUPLING`（既定 `auto`）に従って確率的サンプリング（`temperature > 0`）をロスレス事前フィルタ Gumbel-Max で Target とカップリングする。既定 `auto` では 2 カーネル・64-CU 並列分割 Top-K の対象となる `1 <= top_k <= 64` の要求のみドラフト側も `temperature` / `top_k` / `top_p` / `min_p` / `seed`（`presence_penalty=0`）と共有 `sample_index + draft_step` でサンプリングする。Greedy（`temperature == 0`）、`top_k == 0`、`top_k > 64`、シャード `lm_head`、および `SHELF_SPEC_SAMPLING_COUPLING=0` では従来どおり greedy draft を使用する。詳細は [sampling.md](sampling.md) と [default_policies.md](default_policies.md) を参照。
-- target verify は `--temperature` などの要求された sampling config を使う。
-  acceptance は target の sampled token との longest-prefix 一致である。
-- `sample_index` は target の実行 row 数だけ進める。prefill の最終 sample は 1、
-  verify は `K+1`、単一 decode は 1 である。カップリング有効時の draft step `d` は `sample_index + d` を参照する。
+- [サンプリングの設定](sampling.md#投機サンプリングカップリングshelf_spec_sampling_coupling) が有効な要求では、提案側が検証側と同じ温度、Top-K、Top-P、Min-P、シードを使う。存在ペナルティと日本語の混入抑止は検証側だけで適用する。無効な要求では提案側は最大値を選ぶ。
+- 検証側は要求の設定で抽出し、提案と一致した先頭部分を受理する。提案のステップ `d` では検証側の `sample_index + d` を使う。次のラウンドに進むときは、検証で実行した行数を加算する。
+- 提案の連続実行では 2 個のホスト側スロットを交互に使い、再利用前に完了を確認する。複数行の初回処理と後続の 1 行処理は、それぞれの形状に対応する HIP Graph を使う。
 
 ## CLI
 

@@ -1172,12 +1172,14 @@ Result<PendingBatch> submit_co_batch(
             staging[i].sampling.reserved[0] |= shelf::kernel::kSamplingTopKPathFlag;
         }
     }
-    const SpecCouplingPolicy coupling_policy = resolve_spec_coupling_policy();
-    if (stochastic_count > 0u && options.mcu_mtp_tail == nullptr && !coupling_policy.is_off()) {
+    if (stochastic_count > 0u && options.mcu_mtp_tail == nullptr &&
+        options.mcu_batch_burst == nullptr) {
+        const SpecCouplingPolicy coupling_policy = resolve_spec_coupling_policy();
         for (uint32_t i = 0u; i < R; ++i) {
             if (staging[i].output_count == 0u) continue;
             staging[i].sampling.reserved[0] |= spec_coupling_pre_filter_flag_for_row(
-                options.spec_coupling_backend,
+                batch.requests[i].mtp_coupled ? SpecCouplingBackend::Mtp
+                                              : SpecCouplingBackend::None,
                 staging[i].sampling.mode,
                 staging[i].sampling.temperature,
                 staging[i].sampling.top_k,

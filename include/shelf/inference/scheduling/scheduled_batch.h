@@ -34,6 +34,7 @@ struct ScheduledRequest {
     uint32_t num_output_rows = 1;
     const int32_t* presence_tokens = nullptr;
     uint32_t presence_token_count = 0;
+    bool mtp_coupled = false;
 };
 
 enum class TokenIdsLocation : uint8_t {

@@ -55,7 +55,6 @@
 #include <span>
 #include <vector>
 #include <shelf/runtime/decode_backend.h>
-#include <shelf/runtime/spec_sampling_coupling.h>
 #include <shelf/runtime/stream_bridge.h>
 
 namespace shelf::execution { class CpuMoe; }
@@ -835,7 +834,6 @@ struct ExecuteBatchOptions {
     PrefixBoundaryCapturePlan prefix_capture{};
     ::shelf::execution::McuMtpVerifyTail* mcu_mtp_tail = nullptr;
     ::shelf::runtime::gpu_mcu::McuMultiReqBurstContext* mcu_batch_burst = nullptr;
-    SpecCouplingBackend spec_coupling_backend = SpecCouplingBackend::None;
 };
 
 struct QsaSpecReplayRequest {

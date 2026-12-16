@@ -182,7 +182,7 @@ void test_statistical_exactness_and_acceptance() {
     cfg_chat.temperature = 0.6f;
     cfg_chat.top_k = 20u;
     cfg_chat.top_p = 0.95f;
-    cfg_chat.seed = 0xA506CAFEBABE0001ull;
+    cfg_chat.seed = 0xBADC0FFEE1230001ull;
 
     const std::array<Regime, 3> regimes{{
         {"high_entropy", &high_ent_p, &high_ent_q, cfg_high, 1000u},
@@ -544,6 +544,14 @@ void test_policy_and_contracts() {
             }
         }
 
+        const auto chat = make_cfg(0.6f, 20u);
+        CHECK(mtp_coupling_eligible(chat, cur, 2u, false, false, false, false));
+        CHECK(!mtp_coupling_eligible(chat, cur, 1u, false, false, false, false));
+        CHECK(!mtp_coupling_eligible(chat, cur, 7u, false, false, false, false));
+        CHECK(!mtp_coupling_eligible(chat, cur, 2u, true, false, false, false));
+        CHECK(!mtp_coupling_eligible(chat, cur, 2u, false, true, false, false));
+        CHECK(!mtp_coupling_eligible(chat, cur, 2u, false, false, true, false));
+        CHECK(!mtp_coupling_eligible(chat, cur, 2u, false, false, false, true));
         const SamplingConfig neg_temp = make_cfg(-0.5f, 20u);
         const SamplingConfig nan_temp = make_cfg(std::numeric_limits<float>::quiet_NaN(), 20u);
         CHECK(!drafter_needs_gumbel_coupling(neg_temp, cur, SpecCouplingBackend::Mtp));
@@ -706,6 +714,24 @@ void test_edge_cases_and_anomalies() {
         std::vector<float> neginf_logits(4u, -std::numeric_limits<float>::infinity());
         int32_t tok = -1;
         CHECK(!sample_gumbel_coupled_host(neginf_logits.data(), 4u, cfg, 0u, tok).ok());
+    }
+    {
+        std::vector<float> values{1.0f, 0.0f};
+        FilteredDistribution dist;
+        CHECK(build_filtered_distribution_host(values.data(), 2u, cfg, dist).ok());
+        dist.active_probs.clear();
+        std::vector<double> probs;
+        CHECK(!expand_filtered_probs_dense_host(dist, 2u, probs).ok());
+        values[1] = std::numeric_limits<float>::infinity();
+        CHECK(!build_filtered_distribution_host(values.data(), 2u, cfg, dist).ok());
+        CHECK(!dist.valid);
+        SpecVerifyResult vr;
+        SamplingConfig greedy{};
+        int32_t draft = 0;
+        CHECK(verify_gumbel_coupled_chain_host(
+            &draft, 1u, values.data(), 1u, 1u, greedy, 0u, false, vr).ok());
+        CHECK(vr.num_accepted_drafts == 1u && vr.num_emitted_tokens == 1u);
+        CHECK(vr.num_committed_target_tokens == 2u);
     }
     {
         std::vector<float> single_logit{3.14f};

@@ -257,6 +257,7 @@ struct MtpDrafter {
     uint32_t presence_token_count = 0u;
     uint32_t max_seq_len = 0;
     uint32_t num_drafts = 0;
+    uint32_t configured_drafts = 0;
     uint32_t verify_capacity = 0;
     uint32_t hidden_width = 0;
     bool wide_hidden = false;
@@ -390,6 +391,7 @@ struct MtpDraftResult {
     uint32_t drafts = 0u;
     uint32_t position = 0u;
     bool decode_only = false;
+    bool coupled = false;
 };
 
 struct MtpBoundaryCapture;

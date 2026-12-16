@@ -828,6 +828,7 @@ std::vector<int> Target::forward(const std::vector<int> &ids, bool verify, bool 
         const int dense = std::clamp(2048 - start, 0, rows);
         int bucket = std::max(2048, (start + rows + 1023) / 1024 * 1024);
         GraphKey key{rows, dense, bucket, verify, base, temperature == 0 ? 0.0f : 1.0f, 0, 0, 0, verify ? rows - 1 : 0};
+        key.coupling_mode = hy4_gumbel_coupling_active() ? 1u : 0u;
         auto plan = capture_cached(op, gpu.target_graphs, gpu.target_victim, gpu.target_capture_failed, key,
             [&](GraphPlan &slot) {
                 Mat hidden = layers(ids, verify, true);

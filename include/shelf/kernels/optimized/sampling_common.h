@@ -105,7 +105,9 @@ __device__ __forceinline__ float block_max(float value, float* sv) {
         }
         __syncthreads();
     }
-    return sv[0];
+    const float result = sv[0];
+    __syncthreads();
+    return result;
 }
 
 __device__ __forceinline__ double block_sum_f64(double value, double* sd) {
@@ -116,7 +118,9 @@ __device__ __forceinline__ double block_sum_f64(double value, double* sd) {
         if (threadIdx.x < off) sd[threadIdx.x] += sd[threadIdx.x + off];
         __syncthreads();
     }
-    return sd[0];
+    const double result = sd[0];
+    __syncthreads();
+    return result;
 }
 
 __device__ __forceinline__ uint32_t block_sum_u32(uint32_t value, uint32_t* su) {
@@ -127,7 +131,9 @@ __device__ __forceinline__ uint32_t block_sum_u32(uint32_t value, uint32_t* su) 
         if (threadIdx.x < off) su[threadIdx.x] += su[threadIdx.x + off];
         __syncthreads();
     }
-    return su[0];
+    const uint32_t result = su[0];
+    __syncthreads();
+    return result;
 }
 
 __device__ __forceinline__ float kth_logit(
@@ -227,8 +233,8 @@ __device__ __forceinline__ void sampling_sample_row(
     lmax = block_max(lmax, s_val);
 
     double z = 0.0;
-    const bool truncated = params.top_p < 1.0f && params.top_k > 0u &&
-                           params.top_k < vocab_size;
+    const bool truncated = (params.top_p < 1.0f || params.pre_filter_gumbel) &&
+                           params.top_k > 0u && params.top_k < vocab_size;
     const float cutoff = truncated ? kth_logit(logits, vocab_size, params.top_k, s_tok)
                                    : -INFINITY;
     uint32_t above = 0u;
@@ -255,36 +261,16 @@ __device__ __forceinline__ void sampling_sample_row(
     }
 
     if (params.pre_filter_gumbel) {
-        uint32_t nan_count = 0u;
-        for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
-            if (isnan(logits[v])) nan_count = 1u;
-        }
-        nan_count = block_sum_u32(nan_count, s_tok);
-        if (nan_count != 0u) {
-            sampling_report_error(error_word);
-            if (threadIdx.x == 0u) *out_token = -1;
-            __syncthreads();
-            return;
-        }
-
-        float k_cutoff = -INFINITY;
+        const float k_cutoff = cutoff;
         uint32_t k_tie_max_tid = vocab_size;
-        bool k_allow_eq = true;
-        if (params.top_k > 0u && params.top_k < vocab_size) {
-            k_cutoff = kth_logit(logits, vocab_size, params.top_k, s_tok);
-            uint32_t above_k = 0u;
+        if (truncated && isfinite(k_cutoff)) {
             uint32_t eq_k = 0u;
             for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
-                const float val = logits[v];
-                if (val > k_cutoff) ++above_k;
-                else if (val == k_cutoff) ++eq_k;
+                if (logits[v] == k_cutoff) ++eq_k;
             }
-            above_k = block_sum_u32(above_k, s_tok);
             eq_k = block_sum_u32(eq_k, s_tok);
-            if (above_k >= params.top_k) {
-                k_allow_eq = false;
-            } else if (above_k + eq_k > params.top_k) {
-                const uint32_t quota = params.top_k - above_k;
+            const uint32_t quota = params.top_k - above;
+            if (quota < eq_k) {
                 uint32_t lo = 0u;
                 uint32_t hi = vocab_size - 1u;
                 while (lo < hi) {
@@ -304,37 +290,26 @@ __device__ __forceinline__ void sampling_sample_row(
         auto in_top_k = [&](float val, uint32_t v) -> bool {
             if (!isfinite(val)) return false;
             if (val > k_cutoff) return true;
-            return k_allow_eq && val == k_cutoff && v <= k_tie_max_tid;
+            return val == k_cutoff && v <= k_tie_max_tid;
         };
-
-        double z_k = 0.0;
-        float neg_lmin = kNegInf;
-        for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
-            const float val = logits[v];
-            if (in_top_k(val, v)) {
-                z_k += static_cast<double>(::expf((val - lmax) / temperature));
-                if (-val > neg_lmin) neg_lmin = -val;
-            }
-        }
-        z_k = block_sum_f64(z_k, s_acc);
-        const float lmin_k = -block_max(neg_lmin, s_val);
-        if (!isfinite(z_k) || !(z_k > 0.0)) {
-            sampling_report_error(error_word);
-            if (threadIdx.x == 0u) *out_token = -1;
-            __syncthreads();
-            return;
-        }
 
         float p_cutoff = -INFINITY;
         uint32_t p_tie_max_tid = vocab_size;
         bool p_allow_eq = true;
         if (params.top_p < 1.0f) {
-            const double p_mass = static_cast<double>(params.top_p) * z_k;
-            float lo = lmin_k;
-            float hi = lmax;
-            for (uint32_t it = 0u; it < 32u; ++it) {
-                const float mid = lo + 0.5f * (hi - lo);
-                if (mid == lo || mid == hi) break;
+            const double p_mass = static_cast<double>(params.top_p) * z;
+            const auto ordered_key = [](float x) {
+                const uint32_t bits = x == 0.0f ? 0u : __float_as_uint(x);
+                return (bits & 0x80000000u) ? ~bits : bits ^ 0x80000000u;
+            };
+            const auto key_value = [](uint32_t key) {
+                return __uint_as_float((key & 0x80000000u) ? key ^ 0x80000000u : ~key);
+            };
+            uint32_t lo = ordered_key(k_cutoff);
+            uint32_t hi = ordered_key(lmax);
+            while (lo < hi) {
+                const uint32_t mid_key = lo + ((hi - lo) >> 1u);
+                const float mid = key_value(mid_key);
                 double m_gt = 0.0;
                 for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
                     const float val = logits[v];
@@ -343,10 +318,10 @@ __device__ __forceinline__ void sampling_sample_row(
                     }
                 }
                 m_gt = block_sum_f64(m_gt, s_acc);
-                if (m_gt < p_mass) hi = mid;
-                else lo = mid;
+                if (m_gt < p_mass) hi = mid_key;
+                else lo = mid_key + 1u;
             }
-            p_cutoff = hi;
+            p_cutoff = key_value(lo);
             double strict_mass = 0.0;
             uint32_t eq_p = 0u;
             for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
@@ -538,7 +513,7 @@ __device__ __forceinline__ void sampling_topk_active_from_stats(
         for (uint32_t i = 0u; i < count; ++i) {
             const float weight = ::expf((topk.logits[i] - lmax) / temperature);
             const bool take =
-                (!top_p_active || prefix < top_p_mass) &&
+                isfinite(topk.logits[i]) && (!top_p_active || prefix < top_p_mass) &&
                 (!min_p_active || min_p_membership(weight, params.min_p));
             s_active[i] = take ? 1u : 0u;
             if (take) ++active;

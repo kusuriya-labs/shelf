@@ -772,7 +772,6 @@ std::vector<ExecuteBatchOptions> build_gdn_options(DFlash2SpecDecoder& decoder,
         }
         view.ple_history = g.spec_state.ple;
         options[r] = make_verify_options(view, true);
-        options[r].spec_coupling_backend = SpecCouplingBackend::DFlash2;
     }
     return options;
 }
@@ -1734,7 +1733,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
 
     std::vector<ScheduledRequest> requests;
     const uint64_t round_sample_index = decoder.sample_index;
-    decoder.sample_index += static_cast<uint64_t>(total_k) + 1u;
+    decoder.sample_index += verify_rows;
     static thread_local bool semantic_verify_recorded = false;
     const char* semantic_csv = std::getenv("SHELF_DFLASH2_VERIFY_TIMING_CSV");
     const bool semantic_verify = semantic_csv != nullptr && semantic_csv[0] != '\0' &&
@@ -2279,7 +2278,6 @@ std::vector<ExecuteBatchOptions> build_batch_gdn_options(
         view.ple_history = ctx.spec_state[r].ple;
         options[r] = make_verify_options(view, true);
         options[r].adaptive_dflash2_verify = ctx.adaptive && !tree_mode;
-        options[r].spec_coupling_backend = SpecCouplingBackend::DFlash2;
     }
     return options;
 }
