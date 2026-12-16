@@ -138,9 +138,12 @@ Status build_filtered_from_pairs(
 
 SpecSamplingCouplingMode parse_spec_sampling_coupling_mode(const char* value) noexcept {
     if (value == nullptr || value[0] == '\0') {
-        return SpecSamplingCouplingMode::Off;
+        return SpecSamplingCouplingMode::Auto;
     }
     const std::string_view sv(value);
+    if (iequals(sv, "auto")) {
+        return SpecSamplingCouplingMode::Auto;
+    }
     if (iequals(sv, "0") || iequals(sv, "off") || iequals(sv, "none") || iequals(sv, "false")) {
         return SpecSamplingCouplingMode::Off;
     }

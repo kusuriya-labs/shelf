@@ -443,11 +443,11 @@ MTP 側の first pass は独立に `kMtpMaxPrefillRows`（512）行以下へ分�
 
 ## Sampling
 
-- MTP の draft は常に greedy である。draft の sampling config は使わない。
+- 非 GPU-MCU・非シャード `lm_head` の MTP ドラフトは、`SHELF_SPEC_SAMPLING_COUPLING`（既定 `auto`）に従って確率的サンプリング（`temperature > 0`）をロスレス事前フィルタ Gumbel-Max で Target とカップリングする。既定 `auto` では 2 カーネル・64-CU 並列分割 Top-K の対象となる `1 <= top_k <= 64` の要求のみドラフト側も `temperature` / `top_k` / `top_p` / `min_p` / `seed`（`presence_penalty=0`）と共有 `sample_index + draft_step` でサンプリングする。Greedy（`temperature == 0`）、`top_k == 0`、`top_k > 64`、シャード `lm_head`、および `SHELF_SPEC_SAMPLING_COUPLING=0` では従来どおり greedy draft を使用する。詳細は [sampling.md](sampling.md) と [default_policies.md](default_policies.md) を参照。
 - target verify は `--temperature` などの要求された sampling config を使う。
-  acceptance は target の sampled token との greedy longest-prefix である。
+  acceptance は target の sampled token との longest-prefix 一致である。
 - `sample_index` は target の実行 row 数だけ進める。prefill の最終 sample は 1、
-  verify は `K+1`、単一 decode は 1 である。MTP の greedy draft は index を使わない。
+  verify は `K+1`、単一 decode は 1 である。カップリング有効時の draft step `d` は `sample_index + d` を参照する。
 
 ## CLI
 

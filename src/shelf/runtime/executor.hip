@@ -1172,13 +1172,16 @@ Result<PendingBatch> submit_co_batch(
             staging[i].sampling.reserved[0] |= shelf::kernel::kSamplingTopKPathFlag;
         }
     }
-    if (stochastic_count > 0u && resolve_spec_coupling_policy().enabled()) {
+    const SpecCouplingPolicy coupling_policy = resolve_spec_coupling_policy();
+    if (stochastic_count > 0u && options.mcu_mtp_tail == nullptr && !coupling_policy.is_off()) {
         for (uint32_t i = 0u; i < R; ++i) {
             if (staging[i].output_count == 0u) continue;
-            if (staging[i].sampling.mode ==
-                static_cast<uint8_t>(runtime::SamplingMode::Stochastic)) {
-                staging[i].sampling.reserved[0] |= shelf::kernel::kSamplingPreFilterGumbelFlag;
-            }
+            staging[i].sampling.reserved[0] |= spec_coupling_pre_filter_flag_for_row(
+                options.spec_coupling_backend,
+                staging[i].sampling.mode,
+                staging[i].sampling.temperature,
+                staging[i].sampling.top_k,
+                coupling_policy);
         }
     }
     prep.stochastic_topk_eligible = stochastic_topk_eligible;

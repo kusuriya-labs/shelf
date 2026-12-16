@@ -139,12 +139,20 @@ correctness backend もこのフラグを見て同じ方式に切り替えるた
 処理は次の順。
 
 ```
-exact F32 Radix Top-K           (score 降順、同値なら token id 昇順)
+exact F32 Top-K                 (score 降順、同値なら token id 昇順)
     ↓
 top_p prefix mass と min_p membership で active set を決定
     ↓
 active set 上で 1 回だけ Gumbel-Max   (attempt = 0)
 ```
+
+`1 <= top_k <= kStochasticPartitionedTopKMaxK`（`64`）かつ作業領域が十分な場合は、
+従来の 11 カーネル Radix Top-K＋1-CU 全語彙走査ではなく、**2 カーネル・64-CU 並列分割 Top-K＋サンプリング**
+（`launch_stochastic_partitioned_topk_sampling_f32`）を既定で選択する。
+Stage 1 で語彙を並列分割して Wave32 レジスタ内 Top-`K` と `lmax`・`nan_count` を 1 パスで同時算出し、
+Stage 2 で 8-warp マージ後に `sampling_topk_active_from_stats` により `top_p` / `min_p` フィルタと
+Gumbel-Max を同一カーネル内で完結させる。`65 <= top_k <= 128` は従来の Radix Top-K＋`sampling_topk_active_row`
+へフォールバックする。両経路は `sampling_topk_active_from_stats` を共有し、厳密に同一の結果を返す。
 
 - `top_p` を指定しないときは `Z` を計算しない。`lmax` は row max の finite 検査と
   NaN 検査に使い、full vocab の `exp` scan は行わない。min_p は `w_i` の比較だけで
@@ -163,8 +171,25 @@ top-k path が使われない batch（`top_k = 0`、`top_k > 128`、
 `top_k` が row ごとに異なる、stochastic が混在）は rejection path を使う。top-k と top-p を併用する行では radix で k 位の
 logit を特定し、それより大きい重みと、残りの枠を占める同点の重みを足して `Z_K` を求める。
 
-`kSamplingMaxTopK = 128` は
+`kSamplingMaxTopK = 128` および `kStochasticPartitionedTopKMaxK = 64` は
 `include/shelf/kernels/optimized/sampling_limits.h` にある。
+
+## 投機サンプリングカップリング（`SHELF_SPEC_SAMPLING_COUPLING`）
+
+投機デコードの確率的サンプリング（`temperature > 0`）において、Target と Drafter が同一の
+`(seed, sample_index, 0, token_id)` 共有乱数で事前フィルタ後の候補集合から Gumbel-Max 抽出する
+ことで、Target の周辺出力分布を 1 ビットも歪めない**ロスレスな受理率向上**を実現する。
+（事前フィルタ前のロジットに Gumbel ノイズを加算してから Top-K/Top-P を切ると分布が歪むため、
+必ず事前フィルタ後の active set に対してのみ Gumbel-Max を適用する。）
+
+環境変数 `SHELF_SPEC_SAMPLING_COUPLING` の既定値は `auto`（未設定・空でも `auto`）である。
+
+- `auto`（既定）: 非 GPU-MCU・非シャード `lm_head` の **MTP-2 かつ `temperature > 0` かつ `1 <= top_k <= 64`**（2 カーネル並列分割 Top-K 対象）の要求のみ自動有効化する。Target 側 `executor.hip` の `kSamplingPreFilterGumbelFlag` も同じ行単位条件（`SpecCouplingBackend::Mtp` × `1 <= top_k <= 64`）でのみ立てるため、`top_k == 0` や `top_k > 64` の行（混在バッチを含む）、DFlash2、Hy4-Flash、通常 AR 実行で `StochasticSingleBlock` の事前フィルタ二分探索が誤発動しない。
+- `0` / `off` / `none` / `false`（および未知値）: 全系統で無効化する。
+- `1` / `on` / `true` / `gumbel` / `gumbel_max` / `gumbel-max`: MTP-2・DFlash2・Hy4-Flash および Target 側で強制有効化する。
+
+実装の正本は `include/shelf/runtime/spec_sampling_coupling.h` と `src/shelf/runtime/spec_sampling_coupling.cpp`、
+既定ポリシーの根拠は [default_policies.md](default_policies.md) を参照。
 
 ### seed と生成列の互換性
 
@@ -255,6 +280,7 @@ device 上の params を D2H して eligibility を判断することはない�
 | correctness backend | `src/shelf/kernels/correctness/detail/output.inc` |
 | dispatch | `include/shelf/inference/execution/sampling_dispatch.h` / `src/shelf/inference/execution/sampling_dispatch.hip` |
 | selector | `include/shelf/inference/execution/selectors/sampling_selector.h` / `src/shelf/inference/execution/selectors/sampling_selector.cpp` |
+| 投機サンプリングカップリング | `include/shelf/runtime/spec_sampling_coupling.h` / `src/shelf/runtime/spec_sampling_coupling.cpp` |
 
 correctness backend と optimized kernel が同じ方式を使うときは
 `sampling_sample_row` / `sampling_topk_active_row` / `sampling_topk_select_reference`

@@ -10,7 +10,6 @@
 
 namespace shelf::kernel {
 
-inline constexpr uint32_t kStochasticPartitionedTopKMaxK = 64u;
 inline constexpr uint32_t kStochasticPartitionedTopKMaxPartitions = 64u;
 
 struct StochasticSamplingF32Args {

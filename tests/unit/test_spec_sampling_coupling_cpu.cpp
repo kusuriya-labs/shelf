@@ -448,37 +448,174 @@ void test_determinism_and_step_independence() {
 }
 
 void test_policy_and_contracts() {
-    CHECK(parse_spec_sampling_coupling_mode(nullptr) == SpecSamplingCouplingMode::Off);
-    CHECK(parse_spec_sampling_coupling_mode("") == SpecSamplingCouplingMode::Off);
+    CHECK(parse_spec_sampling_coupling_mode(nullptr) == SpecSamplingCouplingMode::Auto);
+    CHECK(parse_spec_sampling_coupling_mode("") == SpecSamplingCouplingMode::Auto);
+    CHECK(parse_spec_sampling_coupling_mode("auto") == SpecSamplingCouplingMode::Auto);
+    CHECK(parse_spec_sampling_coupling_mode("AUTO") == SpecSamplingCouplingMode::Auto);
+    CHECK(parse_spec_sampling_coupling_mode("Auto") == SpecSamplingCouplingMode::Auto);
     CHECK(parse_spec_sampling_coupling_mode("0") == SpecSamplingCouplingMode::Off);
     CHECK(parse_spec_sampling_coupling_mode("off") == SpecSamplingCouplingMode::Off);
+    CHECK(parse_spec_sampling_coupling_mode("OFF") == SpecSamplingCouplingMode::Off);
     CHECK(parse_spec_sampling_coupling_mode("none") == SpecSamplingCouplingMode::Off);
     CHECK(parse_spec_sampling_coupling_mode("false") == SpecSamplingCouplingMode::Off);
     CHECK(parse_spec_sampling_coupling_mode("1") == SpecSamplingCouplingMode::GumbelMax);
     CHECK(parse_spec_sampling_coupling_mode("on") == SpecSamplingCouplingMode::GumbelMax);
     CHECK(parse_spec_sampling_coupling_mode("true") == SpecSamplingCouplingMode::GumbelMax);
     CHECK(parse_spec_sampling_coupling_mode("gumbel") == SpecSamplingCouplingMode::GumbelMax);
+    CHECK(parse_spec_sampling_coupling_mode("GUMBEL") == SpecSamplingCouplingMode::GumbelMax);
     CHECK(parse_spec_sampling_coupling_mode("gumbel_max") == SpecSamplingCouplingMode::GumbelMax);
     CHECK(parse_spec_sampling_coupling_mode("gumbel-max") == SpecSamplingCouplingMode::GumbelMax);
     CHECK(parse_spec_sampling_coupling_mode("rejection") == SpecSamplingCouplingMode::Off);
+    CHECK(parse_spec_sampling_coupling_mode("2") == SpecSamplingCouplingMode::Off);
     CHECK(parse_spec_sampling_coupling_mode("unknown_garbage") == SpecSamplingCouplingMode::Off);
+
+    constexpr uint8_t kModeNone = static_cast<uint8_t>(shelf::scheduling::SamplingMode::None);
+    constexpr uint8_t kModeGreedy = static_cast<uint8_t>(shelf::scheduling::SamplingMode::Greedy);
+    constexpr uint8_t kModeStochastic =
+        static_cast<uint8_t>(shelf::scheduling::SamplingMode::Stochastic);
+    constexpr uint32_t kPreFilterFlag = shelf::kernel::kSamplingPreFilterGumbelFlag;
+    constexpr std::array<uint32_t, 8> kTopKs{0u, 1u, 20u, 40u, 64u, 65u, 128u, 256u};
+
+    auto make_cfg = [](float temp, uint32_t top_k) {
+        SamplingConfig c{};
+        c.temperature = temp;
+        c.top_k = top_k;
+        c.top_p = 0.95f;
+        c.presence_penalty = 1.5f;
+        c.langmix_guard_flags = 1u;
+        c.seed = 777u;
+        return c;
+    };
+
+    {
+        SpecCouplingPolicy default_policy{};
+        CHECK(default_policy.coupling_mode == SpecSamplingCouplingMode::Auto);
+        CHECK(default_policy.is_auto());
+        CHECK(default_policy.enabled());
+        CHECK(!default_policy.is_off());
+        CHECK(!default_policy.is_forced());
+
+        ScopedSpecCouplingPolicy guard(default_policy);
+        const SpecCouplingPolicy cur = resolve_spec_coupling_policy();
+        CHECK(cur.coupling_mode == SpecSamplingCouplingMode::Auto);
+        CHECK(!hy4_uses_gumbel_coupling(cur));
+
+        for (uint32_t k : kTopKs) {
+            const bool expect_mtp = (k >= 1u && k <= shelf::kernel::kStochasticPartitionedTopKMaxK);
+            const SamplingConfig st_cfg = make_cfg(0.6f, k);
+            CHECK(drafter_needs_gumbel_coupling(st_cfg, cur, SpecCouplingBackend::Mtp) ==
+                  expect_mtp);
+            CHECK(target_row_needs_pre_filter_gumbel(
+                      SpecCouplingBackend::Mtp, kModeStochastic, st_cfg.temperature, k, cur) ==
+                  expect_mtp);
+            CHECK(spec_coupling_pre_filter_flag_for_row(
+                      SpecCouplingBackend::Mtp, kModeStochastic, st_cfg.temperature, k, cur) ==
+                  (expect_mtp ? kPreFilterFlag : 0u));
+
+            const SamplingConfig dcfg =
+                build_gumbel_drafter_sampling(st_cfg, cur, SpecCouplingBackend::Mtp);
+            if (expect_mtp) {
+                CHECK(dcfg.temperature == 0.6f);
+                CHECK(dcfg.top_k == k);
+                CHECK(dcfg.top_p == 0.95f);
+                CHECK(dcfg.presence_penalty == 0.0f);
+                CHECK(dcfg.langmix_guard_flags == 0u);
+                CHECK(dcfg.seed == 777u);
+            } else {
+                CHECK(dcfg.temperature == 0.0f);
+                CHECK(dcfg.presence_penalty == 0.0f);
+            }
+
+            const SamplingConfig greedy_cfg = make_cfg(0.0f, k);
+            CHECK(!drafter_needs_gumbel_coupling(greedy_cfg, cur, SpecCouplingBackend::Mtp));
+            CHECK(!target_row_needs_pre_filter_gumbel(
+                SpecCouplingBackend::Mtp, kModeGreedy, 0.0f, k, cur));
+            CHECK(!target_row_needs_pre_filter_gumbel(
+                SpecCouplingBackend::Mtp, kModeNone, 0.6f, k, cur));
+
+            for (SpecCouplingBackend other :
+                 {SpecCouplingBackend::DFlash2, SpecCouplingBackend::Hy4Flash,
+                  SpecCouplingBackend::None}) {
+                CHECK(!drafter_needs_gumbel_coupling(st_cfg, cur, other));
+                CHECK(!target_row_needs_pre_filter_gumbel(
+                    other, kModeStochastic, st_cfg.temperature, k, cur));
+                CHECK(spec_coupling_pre_filter_flag_for_row(
+                          other, kModeStochastic, st_cfg.temperature, k, cur) == 0u);
+            }
+        }
+
+        const SamplingConfig neg_temp = make_cfg(-0.5f, 20u);
+        const SamplingConfig nan_temp = make_cfg(std::numeric_limits<float>::quiet_NaN(), 20u);
+        CHECK(!drafter_needs_gumbel_coupling(neg_temp, cur, SpecCouplingBackend::Mtp));
+        CHECK(!drafter_needs_gumbel_coupling(nan_temp, cur, SpecCouplingBackend::Mtp));
+        CHECK(!target_row_needs_pre_filter_gumbel(
+            SpecCouplingBackend::Mtp, kModeStochastic, neg_temp.temperature, 20u, cur));
+        CHECK(!target_row_needs_pre_filter_gumbel(
+            SpecCouplingBackend::Mtp, kModeStochastic, nan_temp.temperature, 20u, cur));
+
+        struct MixedRow {
+            SamplingConfig cfg;
+            bool expect_coupled_auto;
+        };
+        const std::array<MixedRow, 6> mixed_batch{{
+            {make_cfg(0.6f, 20u), true},
+            {make_cfg(0.6f, 0u), false},
+            {make_cfg(0.0f, 20u), false},
+            {make_cfg(0.6f, 64u), true},
+            {make_cfg(0.6f, 65u), false},
+            {make_cfg(0.6f, 40u), true},
+        }};
+        auto mode_for = [](const SamplingConfig& cfg) noexcept {
+            return cfg.temperature == 0.0f ? kModeGreedy : kModeStochastic;
+        };
+        for (std::size_t i = 0u; i < mixed_batch.size(); ++i) {
+            const auto& row = mixed_batch[i];
+            const bool drafter_coupled =
+                drafter_needs_gumbel_coupling(row.cfg, cur, SpecCouplingBackend::Mtp);
+            const SamplingConfig drafter_cfg =
+                build_gumbel_drafter_sampling(row.cfg, cur, SpecCouplingBackend::Mtp);
+            const uint32_t drafter_flag = spec_coupling_pre_filter_flag_for_row(
+                SpecCouplingBackend::Mtp, mode_for(drafter_cfg),
+                drafter_cfg.temperature, drafter_cfg.top_k, cur);
+            const uint32_t target_flag = spec_coupling_pre_filter_flag_for_row(
+                SpecCouplingBackend::Mtp, mode_for(row.cfg),
+                row.cfg.temperature, row.cfg.top_k, cur);
+            CHECK(drafter_coupled == row.expect_coupled_auto);
+            CHECK((drafter_flag != 0u) == row.expect_coupled_auto);
+            CHECK((target_flag != 0u) == row.expect_coupled_auto);
+            CHECK(drafter_flag == target_flag);
+            if (row.cfg.top_k == 0u || row.cfg.top_k > 64u || row.cfg.temperature == 0.0f) {
+                CHECK(target_flag == 0u);
+                CHECK(drafter_flag == 0u);
+            }
+        }
+    }
 
     {
         SpecCouplingPolicy off_policy{};
+        off_policy.coupling_mode = SpecSamplingCouplingMode::Off;
         ScopedSpecCouplingPolicy guard(off_policy);
         const SpecCouplingPolicy cur = resolve_spec_coupling_policy();
         CHECK(cur.coupling_mode == SpecSamplingCouplingMode::Off);
+        CHECK(cur.is_off());
         CHECK(!cur.enabled());
+        CHECK(!hy4_uses_gumbel_coupling(cur));
 
-        SamplingConfig target_cfg{};
-        target_cfg.temperature = 0.6f;
-        target_cfg.top_k = 20u;
-        target_cfg.top_p = 0.95f;
-        target_cfg.presence_penalty = 1.5f;
-        CHECK(!drafter_needs_gumbel_coupling(target_cfg, cur));
-        const SamplingConfig dcfg = build_gumbel_drafter_sampling(target_cfg, cur);
-        CHECK(dcfg.temperature == 0.0f);
-        CHECK(dcfg.presence_penalty == 0.0f);
+        for (SpecCouplingBackend backend :
+             {SpecCouplingBackend::Mtp, SpecCouplingBackend::DFlash2,
+              SpecCouplingBackend::Hy4Flash, SpecCouplingBackend::None}) {
+            for (uint32_t k : kTopKs) {
+                const SamplingConfig target_cfg = make_cfg(0.6f, k);
+                CHECK(!drafter_needs_gumbel_coupling(target_cfg, cur, backend));
+                CHECK(!target_row_needs_pre_filter_gumbel(
+                    backend, kModeStochastic, target_cfg.temperature, k, cur));
+                CHECK(spec_coupling_pre_filter_flag_for_row(
+                          backend, kModeStochastic, target_cfg.temperature, k, cur) == 0u);
+                const SamplingConfig dcfg = build_gumbel_drafter_sampling(target_cfg, cur, backend);
+                CHECK(dcfg.temperature == 0.0f);
+                CHECK(dcfg.presence_penalty == 0.0f);
+            }
+        }
     }
 
     {
@@ -487,28 +624,41 @@ void test_policy_and_contracts() {
         ScopedSpecCouplingPolicy guard(on_policy);
         const SpecCouplingPolicy cur = resolve_spec_coupling_policy();
         CHECK(cur.coupling_mode == SpecSamplingCouplingMode::GumbelMax);
+        CHECK(cur.is_forced());
         CHECK(cur.enabled());
+        CHECK(!cur.is_off());
+        CHECK(hy4_uses_gumbel_coupling(cur));
 
-        SamplingConfig greedy_cfg{};
-        greedy_cfg.temperature = 0.0f;
-        greedy_cfg.presence_penalty = 1.5f;
-        CHECK(!drafter_needs_gumbel_coupling(greedy_cfg, cur));
+        SamplingConfig greedy_cfg = make_cfg(0.0f, 20u);
+        for (SpecCouplingBackend backend :
+             {SpecCouplingBackend::Mtp, SpecCouplingBackend::DFlash2,
+              SpecCouplingBackend::Hy4Flash, SpecCouplingBackend::None}) {
+            CHECK(!drafter_needs_gumbel_coupling(greedy_cfg, cur, backend));
+            CHECK(!target_row_needs_pre_filter_gumbel(backend, kModeGreedy, 0.0f, 20u, cur));
+        }
 
-        SamplingConfig target_cfg{};
-        target_cfg.temperature = 0.6f;
-        target_cfg.top_k = 20u;
-        target_cfg.top_p = 0.95f;
-        target_cfg.presence_penalty = 1.5f;
-        target_cfg.langmix_guard_flags = 1u;
-        target_cfg.seed = 777u;
-        CHECK(drafter_needs_gumbel_coupling(target_cfg, cur));
-        const SamplingConfig dcfg = build_gumbel_drafter_sampling(target_cfg, cur);
-        CHECK(dcfg.temperature == 0.6f);
-        CHECK(dcfg.top_k == 20u);
-        CHECK(dcfg.top_p == 0.95f);
-        CHECK(dcfg.presence_penalty == 0.0f);
-        CHECK(dcfg.langmix_guard_flags == 0u);
-        CHECK(dcfg.seed == 777u);
+        for (uint32_t k : kTopKs) {
+            const SamplingConfig target_cfg = make_cfg(0.6f, k);
+            for (SpecCouplingBackend backend :
+                 {SpecCouplingBackend::Mtp, SpecCouplingBackend::DFlash2,
+                  SpecCouplingBackend::Hy4Flash}) {
+                CHECK(drafter_needs_gumbel_coupling(target_cfg, cur, backend));
+                const SamplingConfig dcfg = build_gumbel_drafter_sampling(target_cfg, cur, backend);
+                CHECK(dcfg.temperature == 0.6f);
+                CHECK(dcfg.top_k == k);
+                CHECK(dcfg.top_p == 0.95f);
+                CHECK(dcfg.presence_penalty == 0.0f);
+                CHECK(dcfg.langmix_guard_flags == 0u);
+                CHECK(dcfg.seed == 777u);
+                CHECK(spec_coupling_pre_filter_flag_for_row(
+                          backend, kModeStochastic, target_cfg.temperature, k, cur) ==
+                      kPreFilterFlag);
+            }
+            CHECK(!drafter_needs_gumbel_coupling(target_cfg, cur, SpecCouplingBackend::None));
+            CHECK(spec_coupling_pre_filter_flag_for_row(
+                      SpecCouplingBackend::None, kModeStochastic, target_cfg.temperature, k, cur) ==
+                  kPreFilterFlag);
+        }
     }
 
     {

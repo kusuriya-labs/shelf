@@ -2,6 +2,7 @@
 
 #include <shelf/core/status.h>
 #include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/kernels/optimized/sampling_limits.h>
 #include <shelf/kernels/optimized/sampling_rng.h>
 #include <shelf/runtime/spec_decode.h>
 
@@ -14,13 +15,33 @@ namespace shelf::runtime {
 enum class SpecSamplingCouplingMode : uint8_t {
     Off = 0u,
     GumbelMax = 1u,
+    Auto = 2u,
+};
+
+enum class SpecCouplingBackend : uint8_t {
+    None = 0u,
+    Mtp = 1u,
+    DFlash2 = 2u,
+    Hy4Flash = 3u,
 };
 
 struct SpecCouplingPolicy {
-    SpecSamplingCouplingMode coupling_mode = SpecSamplingCouplingMode::Off;
+    SpecSamplingCouplingMode coupling_mode = SpecSamplingCouplingMode::Auto;
+
+    bool is_off() const noexcept {
+        return coupling_mode == SpecSamplingCouplingMode::Off;
+    }
+
+    bool is_auto() const noexcept {
+        return coupling_mode == SpecSamplingCouplingMode::Auto;
+    }
+
+    bool is_forced() const noexcept {
+        return coupling_mode == SpecSamplingCouplingMode::GumbelMax;
+    }
 
     bool enabled() const noexcept {
-        return coupling_mode == SpecSamplingCouplingMode::GumbelMax;
+        return coupling_mode != SpecSamplingCouplingMode::Off;
     }
 };
 
@@ -43,17 +64,71 @@ inline uint64_t spec_step_sample_index(uint64_t base_sample_index, uint32_t draf
     return base_sample_index + static_cast<uint64_t>(draft_step);
 }
 
+inline constexpr bool spec_topk_partitioned_eligible(uint32_t top_k) noexcept {
+    return top_k >= 1u && top_k <= ::shelf::kernel::kStochasticPartitionedTopKMaxK;
+}
+
+inline bool spec_coupling_active_for_request(
+    SpecCouplingBackend backend,
+    float temperature,
+    uint32_t top_k,
+    const SpecCouplingPolicy& policy) noexcept {
+    if (!(temperature > 0.0f)) return false;
+    switch (policy.coupling_mode) {
+        case SpecSamplingCouplingMode::Off:
+            return false;
+        case SpecSamplingCouplingMode::GumbelMax:
+            return true;
+        case SpecSamplingCouplingMode::Auto:
+            return backend == SpecCouplingBackend::Mtp &&
+                   spec_topk_partitioned_eligible(top_k);
+    }
+    return false;
+}
+
+inline bool target_row_needs_pre_filter_gumbel(
+    SpecCouplingBackend backend,
+    uint8_t sampling_mode,
+    float temperature,
+    uint32_t top_k,
+    const SpecCouplingPolicy& policy) noexcept {
+    if (sampling_mode != static_cast<uint8_t>(scheduling::SamplingMode::Stochastic)) {
+        return false;
+    }
+    return spec_coupling_active_for_request(backend, temperature, top_k, policy);
+}
+
+inline uint32_t spec_coupling_pre_filter_flag_for_row(
+    SpecCouplingBackend backend,
+    uint8_t sampling_mode,
+    float temperature,
+    uint32_t top_k,
+    const SpecCouplingPolicy& policy) noexcept {
+    return target_row_needs_pre_filter_gumbel(
+               backend, sampling_mode, temperature, top_k, policy)
+               ? ::shelf::kernel::kSamplingPreFilterGumbelFlag
+               : 0u;
+}
+
+inline bool hy4_uses_gumbel_coupling(const SpecCouplingPolicy& policy) noexcept {
+    return policy.coupling_mode == SpecSamplingCouplingMode::GumbelMax;
+}
+
 inline bool drafter_needs_gumbel_coupling(
     const scheduling::SamplingConfig& target_sampling,
-    const SpecCouplingPolicy& policy) noexcept {
-    return policy.enabled() && target_sampling.temperature > 0.0f;
+    const SpecCouplingPolicy& policy,
+    SpecCouplingBackend backend = SpecCouplingBackend::Mtp) noexcept {
+    if (backend == SpecCouplingBackend::None) return false;
+    return spec_coupling_active_for_request(
+        backend, target_sampling.temperature, target_sampling.top_k, policy);
 }
 
 inline scheduling::SamplingConfig build_gumbel_drafter_sampling(
     const scheduling::SamplingConfig& target_sampling,
-    const SpecCouplingPolicy& policy) noexcept {
+    const SpecCouplingPolicy& policy,
+    SpecCouplingBackend backend = SpecCouplingBackend::Mtp) noexcept {
     scheduling::SamplingConfig out{};
-    if (drafter_needs_gumbel_coupling(target_sampling, policy)) {
+    if (drafter_needs_gumbel_coupling(target_sampling, policy, backend)) {
         out = target_sampling;
         out.presence_penalty = 0.0f;
         out.langmix_guard_flags = 0u;

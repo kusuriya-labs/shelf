@@ -28,8 +28,7 @@ using namespace shelf::kernel::exl3_detail::mul24;
 
 constexpr std::array<int, 5> sources{25, 29, 33, 37, 41};
 inline bool hy4_gumbel_coupling_active() noexcept {
-    return runtime::resolve_spec_coupling_policy().coupling_mode ==
-           runtime::SpecSamplingCouplingMode::GumbelMax;
+    return runtime::hy4_uses_gumbel_coupling(runtime::resolve_spec_coupling_policy());
 }
 __device__ uint64_t mix(uint64_t v) {
     v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ull;

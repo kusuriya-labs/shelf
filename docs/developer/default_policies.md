@@ -35,6 +35,13 @@ Qwen4-35B-A3B の単一 GPU で使う GPU-MCU の選択は [環境変数の設�
 | `SHELF_TP_PREFILL_TI8` | `1` | 全方向 P2P、BF16、65 行以上。4 ランクは対称な 2 ペア間で ti8 圧縮、2 ランクは非圧縮。[通信条件](multi-gpu.md) | `af4abb96`（2026-12-13） |
 | `SHELF_MOE_DOWN_COMBINE_FUSE` | `1` | [EXL3 grouped の出力領域再利用](quantization.md)と、4 ランクの 2-Shot および 2 ランクの `PairIntra` への MoE 入力融合。PairIntra では 65 行以上で、ローカルの部分和領域がエキスパート出力、共有出力、ゲート、選択重み、行番号と重ならない場合に融合する | `c6bd9f73` / 2026-12-13 |
 
+### サンプリングと投機サンプリングカップリング
+
+| 設定 | 既定値 | 適用条件・挙動 | 根拠と最終調整 |
+| --- | --- | --- | --- |
+| 2 カーネル・64-CU 並列分割 Top-K（`1 <= top_k <= 64`） | **常時 ON** | `StochasticRadixTopK` 経路において `1 <= top_k <= 64`（`kStochasticPartitionedTopKMaxK = 64`）かつ作業領域が十分な場合に、従来の 11 カーネル Radix Top-K＋1-CU 全語彙走査を 2 カーネル（Stage 1: 並列分割 Top-K＋`lmax`/NaN 集計、Stage 2: 8-warp マージ＋フィルタ＋Gumbel-Max）へ自動置換する。`65 <= top_k <= 128` は従来の 11 カーネル経路、`top_k == 0` / `top_k > 128` は `StochasticSingleBlock` へフォールバックする | RDNA4（Qwen4-35B-A3B EXL3-INT8）実測で非カップリング時の Target 側が +1.49%〜+2.09% 高速化、ドラフタ側のカップリング負荷が -84.5% 削減、0 spill・追加 VRAM 0・既存経路と出力完全一致（`a299956f` / 2026-12-16） |
+| `SHELF_SPEC_SAMPLING_COUPLING` | **`auto`** | **ロスレス事前フィルタ Gumbel-Max カップリング**の既定ポリシー。Target と Drafter が同一の `(seed, sample_index, 0, token_id)` 共有乱数で事前フィルタ後の候補集合から Gumbel-Max 抽出するため、出力周辺分布は Target の厳密分布と一致する。<br>- **`auto`（未設定・空・`auto`）**: 非 GPU-MCU・非シャード `lm_head` の **MTP-2 かつ確率的サンプリング（`temperature > 0`）かつ `1 <= top_k <= 64` の要求のみ自動 ON**。Target 側の `kSamplingPreFilterGumbelFlag` も MTP-2 対象バッチのうち該当行のみに付与し、混在バッチ（`top_k=20` と `top_k=0`・Greedy の混在）でも行単位で Target/Drafter が 100% 一致する。`top_k == 0`、`top_k > 64`、Greedy（`temperature == 0`）、**DFlash2**、**Hy4-Flash / DFly2**（既存内蔵 Rejection を維持）、通常 AR・N-gram はすべて OFF。<br>- **`0` / `off` / `none` / `false`（および未知値）**: 全系統で強制 OFF。<br>- **`1` / `on` / `true` / `gumbel` / `gumbel_max` / `gumbel-max`**: MTP-2・DFlash2・Hy4-Flash を含む全系統で強制 ON（オプトイン）。 | RDNA4（Qwen4-35B-A3B EXL3-INT8）MTP-2 実測で `c=1 top_k=20` が +5.23%（受理率 +6.15 pp、Greedy 速度の 98.6%）、`top_k=40` が +3.59%、`c=4 top_k=20` が +0.90% 純増、Hybrid MTP-2+N-gram は実質同等（-0.14%）、Greedy 非退行（KLD=0）。一方、`top_k=0`（`top_p < 1`）は `StochasticSingleBlock` の 32 反復二分探索により -48.93% 退行、DFlash2 は -2.85%〜-4.76% 退行するため `auto` の適用範囲を MTP-2 × `1 <= top_k <= 64` に厳格限定（2026-12-16） |
+
 ### 補足: その他のモデル系統（Qwen3.5 Dense / Qwen3.5 MoE 等）
 
 - `default_mtp_drafts (K)`: `7`（`include/shelf/models/model_descriptor.h:68`）。Qwen4 系統で `mtp_num_hidden_layers != 1` の場合も `7`。
@@ -69,6 +76,11 @@ Qwen4-35B-A3B の単一 GPU で使う GPU-MCU の選択は [環境変数の設�
   - `src/shelf/models/qwen4/exp/executor_definition.cpp`・`src/shelf/models/qwen4/moe/executor_definition.cpp`（`verify_batch_row_budget`・`verify_draft_cap`・`max_decode_graph_requests`）
   - `src/shelf/models/qwen4/model/megakernel_dispatch.hip`（`qwen4_35b_verify_batch_row_budget`・`qwen4_35b_megakernel_eligible`・`kQwen4_35bVerifyMaxM = 64`）
   - `src/shelf/models/qwen4/exp/megakernel_dispatch.hip`（`qwen4_flashnext_verify_batch_row_budget`・`qwen4_flashnext_megakernel_eligible`・`kQwen4FlashNextVerifyMaxM = 16`）
+- **2 カーネル・64-CU 並列分割 Top-K および投機サンプリングカップリング (`SHELF_SPEC_SAMPLING_COUPLING`)**:
+  - `include/shelf/kernels/optimized/sampling_limits.h`（`kStochasticPartitionedTopKMaxK = 64`・`kSamplingPreFilterGumbelFlag`）
+  - `src/shelf/kernels/optimized/stochastic_sampling.hip`・`src/shelf/inference/execution/sampling_dispatch.hip`（2 カーネル並列分割 Top-K＋サンプリングディスパッチ）
+  - `include/shelf/runtime/spec_sampling_coupling.h`・`src/shelf/runtime/spec_sampling_coupling.cpp`（`SpecSamplingCouplingMode::Auto` 既定・`parse_spec_sampling_coupling_mode`・`spec_coupling_active_for_request`・`target_row_needs_pre_filter_gumbel`）
+  - `src/shelf/runtime/executor.hip`・`src/shelf/runtime/mtp/mtp_drafter.cpp`・`src/shelf/runtime/dflash2_spec_decoder.cpp`・`src/shelf/models/hy4_flash/generate.hip`（系統別適用および行単位フラグ設定）
 
 ---
 

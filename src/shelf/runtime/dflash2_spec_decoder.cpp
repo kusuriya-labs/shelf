@@ -50,7 +50,8 @@ shelf::kernel::DFlash2SelectorSamplingParams make_dflash2_selector_sampling(
     uint64_t round_sample_index) noexcept {
     shelf::kernel::DFlash2SelectorSamplingParams params{};
     const SpecCouplingPolicy policy = resolve_spec_coupling_policy();
-    if (!drafter_needs_gumbel_coupling(decoder.sampling, policy)) {
+    if (!drafter_needs_gumbel_coupling(
+            decoder.sampling, policy, SpecCouplingBackend::DFlash2)) {
         return params;
     }
     params.coupling_mode = 1u;
@@ -771,6 +772,7 @@ std::vector<ExecuteBatchOptions> build_gdn_options(DFlash2SpecDecoder& decoder,
         }
         view.ple_history = g.spec_state.ple;
         options[r] = make_verify_options(view, true);
+        options[r].spec_coupling_backend = SpecCouplingBackend::DFlash2;
     }
     return options;
 }
@@ -2277,6 +2279,7 @@ std::vector<ExecuteBatchOptions> build_batch_gdn_options(
         view.ple_history = ctx.spec_state[r].ple;
         options[r] = make_verify_options(view, true);
         options[r].adaptive_dflash2_verify = ctx.adaptive && !tree_mode;
+        options[r].spec_coupling_backend = SpecCouplingBackend::DFlash2;
     }
     return options;
 }

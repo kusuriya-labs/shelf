@@ -1506,11 +1506,17 @@ Result<PendingBatch> submit_mtp_forward_tokens(
         Status mask = fill_draft_window_mask(drafter, prefix, rows, stream, staging_slot);
         if (!mask.ok()) return mask;
     }
+    const MtpShardedHeadInfo& draft_sh = drafter.shared_draft != nullptr
+        ? drafter.shared_draft->sharded_head
+        : drafter.sharded_head;
     ::shelf::runtime::ExecuteBatchOptions options;
     options.use_verify_graph = compute_logits && rows <= 64u;
     options.mask_all_ones = all_ones;
     options.staging_slot = staging_slot & 1u;
     options.require_exact_logits = !compute_logits;
+    options.spec_coupling_backend = draft_sh.enabled
+        ? SpecCouplingBackend::None
+        : SpecCouplingBackend::Mtp;
     return submit_batch(draft_executor(drafter), batch, stream, options);
 }
 
@@ -1567,6 +1573,9 @@ Result<BatchExecutionOutput> run_mtp_forward_tokens(
     options.use_verify_graph = compute_logits && rows <= 64u;
     options.mask_all_ones = all_ones;
     options.require_exact_logits = !compute_logits;
+    options.spec_coupling_backend = sh_info.enabled
+        ? SpecCouplingBackend::None
+        : SpecCouplingBackend::Mtp;
     if (drafter.tp_hook == nullptr) {
         return Status::invalid_state("mtp peers need a tp coordinator", __FILE__,
                                      __LINE__);
@@ -1665,10 +1674,18 @@ ExecuteBatchOptions verify_options_for(const MtpGdnRankState& state, uint32_t ro
 std::vector<ExecuteBatchOptions> build_verify_options(const MtpDrafter& drafter,
                                                       uint32_t rows) {
     std::vector<MtpGdnRankState> states = all_rank_states(drafter);
+    const MtpShardedHeadInfo& draft_sh = drafter.shared_draft != nullptr
+        ? drafter.shared_draft->sharded_head
+        : drafter.sharded_head;
+    const SpecCouplingBackend coupling_backend = draft_sh.enabled
+        ? SpecCouplingBackend::None
+        : SpecCouplingBackend::Mtp;
     std::vector<ExecuteBatchOptions> options;
     options.reserve(states.size());
     for (const MtpGdnRankState& state : states) {
-        options.push_back(verify_options_for(state, rows));
+        ExecuteBatchOptions opt = verify_options_for(state, rows);
+        opt.spec_coupling_backend = coupling_backend;
+        options.push_back(opt);
     }
     return options;
 }
@@ -3758,9 +3775,11 @@ Result<MtpDraftResult> mtp_draft(
         ? drafter.shared_draft->sharded_head
         : drafter.sharded_head;
     const bool coupled_draft =
-        !draft_sh.enabled && drafter_needs_gumbel_coupling(drafter.sampling, coupling_policy);
+        !draft_sh.enabled && drafter_needs_gumbel_coupling(
+            drafter.sampling, coupling_policy, SpecCouplingBackend::Mtp);
     const SamplingConfig draft_sampling =
-        coupled_draft ? build_gumbel_drafter_sampling(drafter.sampling, coupling_policy)
+        coupled_draft ? build_gumbel_drafter_sampling(
+                            drafter.sampling, coupling_policy, SpecCouplingBackend::Mtp)
                       : SamplingConfig{};
     const SamplingConfig* draft_sampling_ptr = coupled_draft ? &draft_sampling : nullptr;
     if (precomputed_drafts != nullptr) {
@@ -5175,7 +5194,8 @@ Status mtp_draft_batch(
     if (!context.shared_draft->sharded_head.enabled) {
         for (std::size_t i : active) {
             if (slots[i].precomputed_drafts == nullptr &&
-                drafter_needs_gumbel_coupling(slots[i].drafter->sampling, coupling_policy)) {
+                drafter_needs_gumbel_coupling(
+                    slots[i].drafter->sampling, coupling_policy, SpecCouplingBackend::Mtp)) {
                 any_coupled_draft = true;
                 break;
             }
@@ -5214,8 +5234,10 @@ Status mtp_draft_batch(
             req.sample = compute_logits;
             req.num_output_rows = 1u;
             if (any_coupled_draft && compute_logits &&
-                drafter_needs_gumbel_coupling(d.sampling, coupling_policy)) {
-                req.sampling = build_gumbel_drafter_sampling(d.sampling, coupling_policy);
+                drafter_needs_gumbel_coupling(
+                    d.sampling, coupling_policy, SpecCouplingBackend::Mtp)) {
+                req.sampling = build_gumbel_drafter_sampling(
+                    d.sampling, coupling_policy, SpecCouplingBackend::Mtp);
                 req.sampling_index = spec_step_sample_index(d.sample_index, depth_idx);
             }
             requests.push_back(req);
@@ -5290,6 +5312,9 @@ Status mtp_draft_batch(
         options.mask_all_ones = all_ones;
         options.staging_slot = staging_slot & 1u;
         options.require_exact_logits = !compute_logits;
+        options.spec_coupling_backend = context.shared_draft->sharded_head.enabled
+            ? SpecCouplingBackend::None
+            : SpecCouplingBackend::Mtp;
         return Status::make_ok();
     };
     auto submit_depth = [&](const std::vector<std::size_t>& depth_active,
@@ -6481,6 +6506,10 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
         batch.speculative_verify = true;
         batch.sampled_ids_only = !mtp_top2_enabled();
 
+        const SpecCouplingBackend verify_coupling_backend =
+            (context.shared_draft != nullptr && context.shared_draft->sharded_head.enabled)
+                ? SpecCouplingBackend::None
+                : SpecCouplingBackend::Mtp;
         options.resize(context.ranks.size());
         for (std::size_t r = 0u; r < options.size(); ++r) {
             const MtpGdnRankState& rank = context.ranks[r];
@@ -6493,6 +6522,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
             view.qsa_history = rank.spec_state.qsa;
             view.ple_history = rank.spec_state.ple;
             options[r] = make_verify_options(view, true);
+            options[r].spec_coupling_backend = verify_coupling_backend;
         }
         MtpDrafter& leader = *slots[chunk.front()].drafter;
         BatchExecutionOutput output;
