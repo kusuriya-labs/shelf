@@ -118,7 +118,7 @@ GPU-MCU は HSA AQL キューの 64 B パケット（`kAqlPacketBytes = 64`）�
 
 `WaitChain` では 4,096 スピンごとに読み取り位置を確認し、進行がなく未処理パケットがあれば GPU が再通知する。ホストの世代待ちでは 250 ms 間隔で進行を調べる。再通知は `HSA_QUEUE_TYPE_MULTI` の既に公開済みの位置に限り、パケットの予約も書き換えもしない。
 
-デバイス側のキューは単一のプロデューサーが所有する。バッチ公開でも全パケットの `dw0` を公開してから `write_index` を進める。ホスト側は HSA の予約操作で範囲を確保し、本文の書き込み後、32 ビットの `dw0` をアトミックに release 公開してから `hsa_signal_store_screlease` で通知する。GPU 側からホスト側への所有権移行にはプロデューサーの停止が必要となる。
+ホストが世代を通知する常駐 FSM の起動・再開後、最初のワーカーパケットはシステムスコープで acquire する。以降は各パケットの計画に従う。デバイス側のキューは単一のプロデューサーが所有する。バッチ公開でも全パケットの `dw0` を公開してから `write_index` を進める。ホスト側は HSA の予約操作で範囲を確保し、本文の書き込み後、32 ビットの `dw0` をアトミックに release 公開してから `hsa_signal_store_screlease` で通知する。GPU 側からホスト側への所有権移行にはプロデューサーの停止が必要となる。
 
 ドレインではリングの空き、`BARRIER_AND` の完了、スロット退役を同じ期限内に確認する。キュー位置は 64 ビット符号なしの差で比較し、未退役数がリング容量以内であることを前提とする。位置 0 も周回直後の有効な値として扱う。タイムアウト後の再試行では発行済みシグナルを再利用する。`wait_pc` は 1,024 回以上待った直近の `WaitChain` の位置で、現在位置とは限らない。`dispatches` と `completions` は個別のアトミックカウンターである。
 
@@ -274,7 +274,7 @@ HC の切り替えには `kQwen4_35bHcFastMaxM` を使う。通常の Verify と
   - 5〜16 行: 16 行 WMMA 経路の単一動的グリッド `qwen4_batch_decode_m16` HSACO（共有 128 CTA / 隔離 124 CTA）。
 - **3 種の出力層テールモード（`BatchTailMode`）**:
   1. `HeadScreenExl3`: 6 bpw EXL3 LM Head + Bit3 HeadScreen（5〜16 行は WMMA、`max_unique ≤ 1024`）
-  2. `Int8W32`: INT8-W32 LM Head（1〜4 行はスカラ、5〜16 行は WMMA、最大 216 CTA）
+  2. `Int8W32` は 1〜4 行でスカラー、5〜16 行で WMMA を使う（最大 216 CTA）。LM Head と次トークン決定の間は AQL のハードウェアバリアで同期し、末尾の 1 CTA が完了を通知する。
   3. `HipBackboneOnly`: 貪欲以外等はバックボーンのみ MCU 実行し、出力層を通常 HIP 経路へ委譲
 - **自律複数歩ループ（`SHELF_MCU_BATCH_BURST`, 既定 16 / 上限 32）**: `shelf_gpu_mcu_qwen4_35b_batch_decode_loop_step` が各歩末尾で argmax 確定・出力リング書込・次歩のトークン／位置／PLE 履歴更新を 1 CTA で実行し、`kMcuNodeMtpLoopBranch` でループバックする。いずれかの行が EOS・生成上限・KV 予約上限・デバイスエラーに到達した時点で全行を安全に停止する。
 - **欠番スロット分離と Banker ページ予約**:

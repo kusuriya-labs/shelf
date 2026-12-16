@@ -1027,6 +1027,13 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             if (mcu_control_predicate((node.flags & kMcuNodeSyncChain) != 0u)) {
                 record_flags |= kMcuRecordSyncChain;
             }
+            // 常駐開始直後はホストから転送した引数と初期化済みカウンターを
+            // ワーカー側でもシステムスコープで取得する。次のパケットからは計画に従う。
+            if (mcu_control_predicate(ctx.dispatch_seq == 0u && start_signal != nullptr &&
+                                      !fast_agent)) {
+                staged.publish_dw0 = (staged.publish_dw0 & ~(3u << kAqlDw0AcquireBit)) |
+                    (static_cast<uint32_t>(AqlFenceScope::System) << kAqlDw0AcquireBit);
+            }
             const uint64_t commit_start = wall_clock64();
             (void)gpu_mcu_aql_commit_packet(queue, staged, queue_slot + 1u,
                                             true, commit_barrier, ring);

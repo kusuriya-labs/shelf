@@ -480,8 +480,10 @@ struct McuBatchDecodeRuntime {
 
         def(10u, 10u, kHwBar, 4);
         def(11u, 0u, kHwBar, 0);
-        def(12u, 9u, kChain, 3);
-        def(13u, 11u, kChainSig, 5);
+        // INT8 の全ブロックが終了してから、次トークンの決定と推論状態の更新を行う。
+        // 末尾の 1 CTA だけが WaitChain に完了を通知する。
+        def(12u, 9u, kHwBar, 3);
+        def(13u, 11u, kHwBarSig, 5);
         def(14u, 0u, mcu::kMcuNodeWaitChain, -1);
         def(15u, static_cast<uint16_t>(kBatchInt8StartPc), mcu::kMcuNodeMtpLoopBranch, 6, kBatchEndPc);
 
@@ -1161,6 +1163,13 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
     std::atomic_ref<uint32_t>(sig[0]).store(epoch, std::memory_order_release);
 
     if (const Status wait_epoch_st = rt->session.wait_epoch_done(epoch, 15000u); !wait_epoch_st.ok()) {
+        std::fprintf(stderr,
+                     "MCU batch decode timeout: rows=%u grid=%u epoch=%u start_pc=%u wait_pc=%u "
+                     "read=%llu write=%llu fault=%u\n",
+                     rows, decode_grid, epoch, start_pc, rt->session.fsm().last_wait_pc(),
+                     static_cast<unsigned long long>(rt->session.queue().host_consumed_index()),
+                     static_cast<unsigned long long>(rt->session.queue().host_queued_index()),
+                     static_cast<unsigned>(rt->session.fsm().fault_code()));
         rt->initialized = false;
         if (const Status stop_st = rt->session.stop_resident(); !stop_st.ok()) {
             return stop_st;
