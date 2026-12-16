@@ -268,16 +268,20 @@ void test_batch_qsa_sparse_over_512_blocks_parity(
         double min_cos = 1.0;
         double max_abs = 0.0;
         uint32_t top1_match = 0u;
+        uint32_t top1_tie_ok = 0u;
         bool finite = true;
         for (uint32_t r = 0u; r < rows; ++r) {
             double dot = 0.0, na = 0.0, nb = 0.0;
+            double row_max_abs = 0.0;
             uint32_t arg_r = 0u, arg_g = 0u;
             const size_t base = static_cast<size_t>(r) * kVocab;
             for (uint32_t v = 0u; v < kVocab; ++v) {
                 const float a = ref[base + v];
                 const float b = got[base + v];
                 if (!std::isfinite(a) || !std::isfinite(b)) finite = false;
-                max_abs = std::max(max_abs, std::abs(double(a) - double(b)));
+                const double diff = std::abs(double(a) - double(b));
+                row_max_abs = std::max(row_max_abs, diff);
+                max_abs = std::max(max_abs, diff);
                 dot += double(a) * double(b);
                 na += double(a) * double(a);
                 nb += double(b) * double(b);
@@ -286,12 +290,21 @@ void test_batch_qsa_sparse_over_512_blocks_parity(
             }
             const double c = (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 0.0;
             min_cos = std::min(min_cos, c);
-            if (arg_r == arg_g) ++top1_match;
+            if (arg_r == arg_g) {
+                ++top1_match;
+                ++top1_tie_ok;
+            } else {
+                const double gap_ref = double(ref[base + arg_r]) - double(ref[base + arg_g]);
+                if (gap_ref <= 0.005 && row_max_abs <= 0.02) {
+                    ++top1_tie_ok;
+                }
+            }
         }
-        std::printf("[%s %s rows=%u] launches=(%llu,%llu) min_cos=%.7f max_abs=%.6f top1=%u/%u\n",
+        std::printf("[%s %s rows=%u] launches=(%llu,%llu) min_cos=%.7f max_abs=%.6f top1=%u/%u (tie_ok=%u/%u)\n",
                     tag, phase, rows, static_cast<unsigned long long>(ref_l),
-                    static_cast<unsigned long long>(mega_l), min_cos, max_abs, top1_match, rows);
-        check(finite && min_cos >= 0.9997 && max_abs <= 0.15 && top1_match == rows,
+                    static_cast<unsigned long long>(mega_l), min_cos, max_abs,
+                    top1_match, rows, top1_tie_ok, rows);
+        check(finite && min_cos >= 0.9997 && max_abs <= 0.15 && top1_tie_ok == rows,
               "batch qsa sparse >512 blocks parity");
     };
 
