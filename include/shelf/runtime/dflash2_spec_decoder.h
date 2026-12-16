@@ -229,7 +229,8 @@ bool dflash2_gdn_rank_chunk_geometry_supported(
     uint32_t key_heads,
     uint32_t num_v_heads,
     uint32_t head_k,
-    uint32_t head_v) noexcept;
+    uint32_t head_v,
+    const TensorParallelContext* tp = nullptr) noexcept;
 
 bool dflash2_chunk_geometry_supported(const DFlash2SpecDecoder& decoder) noexcept;
 

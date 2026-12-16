@@ -706,7 +706,17 @@ bool dflash2_gdn_rank_chunk_geometry_supported(
     uint32_t key_heads,
     uint32_t num_v_heads,
     uint32_t head_k,
-    uint32_t head_v) noexcept {
+    uint32_t head_v,
+    const TensorParallelContext* tp) noexcept {
+    if (tp != nullptr) {
+        if ((tp->local_gdn_key_heads != 0u && tp->local_gdn_key_heads != key_heads) ||
+            (tp->local_gdn_value_heads != 0u && tp->local_gdn_value_heads != num_v_heads)) {
+            return false;
+        }
+        if (tp->axes_overlap && tp->ep_size == 2u && key_heads == 8u && num_v_heads == 16u) {
+            return false;
+        }
+    }
     if (rank_count == 0u || head_k != 128u || head_v != 128u) return false;
     if (rank_count > 1u && (tree || (rank_count != 2u && rank_count != 4u))) {
         return false;
@@ -740,13 +750,9 @@ bool dflash2_chunk_geometry_supported(const DFlash2SpecDecoder& decoder) noexcep
         if (first_kh != 0u && (kh != first_kh || view.num_v_heads != first_vh)) return false;
         first_kh = kh;
         first_vh = view.num_v_heads;
-        if (g.executor != nullptr && g.executor->config.tp != nullptr &&
-            g.executor->config.tp->local_gdn_key_heads != 0u &&
-            g.executor->config.tp->local_gdn_key_heads != kh) {
-            return false;
-        }
+        const auto* tp = g.executor != nullptr ? g.executor->config.tp : nullptr;
         if (!dflash2_gdn_rank_chunk_geometry_supported(
-                rank_count, decoder.config.tree, kh, view.num_v_heads, view.head_k, view.head_v)) {
+                rank_count, decoder.config.tree, kh, view.num_v_heads, view.head_k, view.head_v, tp)) {
             return false;
         }
     }

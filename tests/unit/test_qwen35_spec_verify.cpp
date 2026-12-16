@@ -459,6 +459,22 @@ int main() {
               "chunk_geo rejects mismatched heads");
         check(!dflash2_gdn_rank_chunk_geometry_supported(2u, false, 8u, 16u, 64u, 128u),
               "chunk_geo rejects head_k != 128");
+        shelf::runtime::TensorParallelContext tp{};
+        tp.tp_size = 2u;
+        tp.local_gdn_key_heads = 8u;
+        tp.local_gdn_value_heads = 16u;
+        check(dflash2_gdn_rank_chunk_geometry_supported(2u, false, 8u, 16u, 128u, 128u, &tp),
+              "chunk_geo tp2 split heads");
+        check(!dflash2_gdn_rank_chunk_geometry_supported(2u, false, 8u, 24u, 128u, 128u, &tp),
+              "chunk_geo rejects inconsistent value heads");
+        tp.ep_enabled = true;
+        tp.ep_size = 2u;
+        tp.axes_overlap = true;
+        check(!dflash2_gdn_rank_chunk_geometry_supported(2u, false, 8u, 16u, 128u, 128u, &tp),
+              "chunk_geo ep2 overlap uses snapshots");
+        tp.local_gdn_value_heads = 24u;
+        check(dflash2_gdn_rank_chunk_geometry_supported(2u, false, 8u, 24u, 128u, 128u, &tp),
+              "chunk_geo ep2 overlap 8/24");
         shelf::runtime::DFlash2SpecDecoder empty_dec;
         check(!dflash2_chunk_geometry_supported(empty_dec), "chunk_geo rejects empty ranks");
         empty_dec.gdn_ranks.resize(2u);
