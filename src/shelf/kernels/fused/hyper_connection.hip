@@ -2951,6 +2951,10 @@ hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream, b
         const char* e = std::getenv("SHELF_DISABLE_HYPER_UP_MIX_WIDE");
         return e == nullptr || e[0] == '\0' || e[0] == '0';
     }();
+    const bool with_inject = args.inject_input != nullptr || args.inject_output != nullptr;
+    if (with_inject && (!wide_enabled || !hyper_up_mix_wide_eligible(args))) {
+        return hipErrorInvalidValue;
+    }
     if (allow_small_wmma && wide_enabled && !is_int8_w32 && args.hc == 4u &&
         args.rows >= 3u && args.rows <= 32u &&
         (args.hidden & 15u) == 0u && (args.k & 31u) == 0u &&
@@ -2965,7 +2969,7 @@ hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream, b
         hyper_up_mix_bf16_small_wmma_kernel<<<grid, kHcReadFusedThreads, 0, stream>>>(args);
         return hipGetLastError();
     }
-    if (wide_enabled && hyper_up_mix_wide_eligible(args)) {
+    if (with_inject || (wide_enabled && hyper_up_mix_wide_eligible(args))) {
         constexpr uint32_t kCh = 16u;
         if (is_int8_w32 && args.act_is_int8_g32 != 0u) {
             if (args.rows <= 16u) {

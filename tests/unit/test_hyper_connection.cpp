@@ -1346,13 +1346,13 @@ int main() {
         run_w8a8_down_parity(17u, 256u, 8192u, 16u, true, "hc_down_w8a8 M=17 N=256 K=8192 strided");
         run_w8a8_down_parity(33u, 129u, 320u, 8u, true, "hc_down_w8a8 M=33 N=129 K=320 strided");
         run_w8a8_down_parity(64u, 256u, 8192u, 0u, false, "hc_down_w8a8 M=64 N=256 K=8192 F32");
-        run_w8a8_down_parity(529u, 256u, 512u, 0u, true, "hc_down_w8a8 M=529 N=256 K=512 tile32x128_k128");
+        run_w8a8_down_parity(529u, 256u, 512u, 0u, true, "hc_down_w8a8 M=529 N=256 K=512 tile64x128_k128");
         run_w8a8_down_parity(2048u, 33u, 32u, 0u, true, "hc_down M=2048 N=33 K=32");
         run_w8a8_down_parity(4096u, 33u, 96u, 0u, true, "hc_down M=4096 N=33 K=96");
         run_w8a8_down_parity(529u, 256u, 160u, 0u, true, "hc_down_w8a8 M=529 N=256 K=160 tail_k128");
-        run_w8a8_down_parity(529u, 640u, 256u, 0u, true, "hc_down_w8a8 M=529 N=640 K=256 tile32x128");
-        run_w8a8_down_parity(1025u, 256u, 256u, 0u, true, "hc_down_w8a8 M=1025 N=256 K=256 tile128x128");
-        run_w8a8_down_parity(2048u, 256u, 512u, 0u, true, "hc_down_w8a8 M=2048 N=256 K=512 tile128x128");
+        run_w8a8_down_parity(529u, 640u, 256u, 0u, true, "hc_down_w8a8 M=529 N=640 K=256 tile64x128");
+        run_w8a8_down_parity(1025u, 256u, 256u, 0u, true, "hc_down_w8a8 M=1025 N=256 K=256 tile128x64");
+        run_w8a8_down_parity(2048u, 256u, 512u, 0u, true, "hc_down_w8a8 M=2048 N=256 K=512 tile128x64");
     }
 
     {
@@ -1597,6 +1597,14 @@ int main() {
                 iargs.output_stride = hc;
                 iargs.scale = 2.0f;
                 iargs.inverse_hc = 0.25f;
+                auto invalid = args;
+                invalid.inject_input = nullptr;
+                context.check(shelf::kernel::launch_hyper_up_mix(invalid, nullptr) == hipErrorInvalidValue,
+                              "hyper_up_mix rejects incomplete inject pair");
+                invalid = args;
+                invalid.inject_output_stride = hc - 1u;
+                context.check(shelf::kernel::launch_hyper_up_mix(invalid, nullptr) == hipErrorInvalidValue,
+                              "hyper_up_mix rejects short inject stride");
                 ok = ok && shelf::kernel::hyper_up_mix_wide_eligible(args);
                 ok = ok && shelf::kernel::launch_hyper_up_mix(args, nullptr) == hipSuccess;
                 ok = ok && shelf::kernel::launch_hyper_inject(iargs, nullptr) == hipSuccess;

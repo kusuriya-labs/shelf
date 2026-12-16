@@ -921,30 +921,30 @@ void run_prefill_full_hc_chain_fusion_test() {
                 kRows, diff_a, max_inj, max_mix);
     check(diff_a == 0u && max_inj < 2e-2f && max_mix < 2e-2f, "full hc chain fused matches unfused");
 
-    {
+    for (const uint32_t test_rows : {kRows, 1023u, 1024u, 1025u}) {
         using namespace shelf::kernel;
         constexpr uint32_t n = 160u;
         constexpr uint32_t k = 96u;
         constexpr uint32_t groups = n / 32u;
-        const size_t elems = static_cast<size_t>(kRows) * n;
-        auto* input_codes = dalloc<uint8_t>(kRows * k);
-        auto* input_scales = dalloc<float>(kRows * (k / 32u));
+        const size_t elems = static_cast<size_t>(test_rows) * n;
+        auto* input_codes = dalloc<uint8_t>(test_rows * k);
+        auto* input_scales = dalloc<float>(test_rows * (k / 32u));
         auto* tmp = dalloc<shelf::bf16_t>(elems);
         auto* codes = dalloc<uint8_t>(elems);
-        auto* scales = dalloc<float>(kRows * groups);
+        auto* scales = dalloc<float>(test_rows * groups);
         auto* ref_codes = dalloc<uint8_t>(elems);
-        auto* ref_scales = dalloc<float>(kRows * groups);
-        check(launch_quantize_bf16_to_int8_g32(d_raw, kWidth, input_codes, k, input_scales,
-                  k / 32u, kRows, k, stream) == hipSuccess, "epilogue inputs");
+        auto* ref_scales = dalloc<float>(test_rows * groups);
+        check(launch_quantize_bf16_to_int8_g32(d_raw, k, input_codes, k, input_scales,
+                  k / 32u, test_rows, k, stream) == hipSuccess, "epilogue inputs");
         check(launch_linear_int8_w32_w8a8_prequant(input_codes, k, input_scales, k / 32u,
                   d_dw_codes, d_dw_scales, tmp, n, Int8W32GemmOutputDType::BF16,
-                  kRows, n, k, stream) == hipSuccess, "epilogue reference WMMA");
+                  test_rows, n, k, stream) == hipSuccess, "epilogue reference WMMA");
         check(launch_silu_scale_quant_int8_g32(tmp, n, ref_codes, n, ref_scales, groups,
-                  0.25f, kRows, n, stream) == hipSuccess, "epilogue reference SiLU");
+                  0.25f, test_rows, n, stream) == hipSuccess, "epilogue reference SiLU");
         auto fused = [&](const uint8_t* w, uint32_t cols) {
             return launch_linear_int8_w32_w8a8_prequant_silu_quant(
                 input_codes, k, input_scales, k / 32u, w, d_dw_scales, codes, n, scales,
-                groups, 0.25f, kRows, cols, k, stream);
+                groups, 0.25f, test_rows, cols, k, stream);
         };
         check(fused(d_dw_codes + 1u, n) == hipErrorInvalidValue, "misaligned weight");
         check(fused(d_dw_codes, n - 1u) == hipErrorInvalidValue, "incomplete G32");
@@ -955,7 +955,7 @@ void run_prefill_full_hc_chain_fusion_test() {
             return hipMemcpy(x.data(), a, x.size(), hipMemcpyDeviceToHost) == hipSuccess &&
                    hipMemcpy(y.data(), b, y.size(), hipMemcpyDeviceToHost) == hipSuccess && x == y;
         };
-        check(same(codes, ref_codes, elems) && same(scales, ref_scales, kRows * groups),
+        check(same(codes, ref_codes, elems) && same(scales, ref_scales, test_rows * groups),
               "epilogue M/N/K tails codes and scales bit-exact");
         (void)hipFree(input_codes);
         (void)hipFree(input_scales);
