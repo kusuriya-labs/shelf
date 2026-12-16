@@ -39,6 +39,12 @@ enum class AqlQueueOwner : uint8_t {
     GpuMcu,
 };
 
+enum class AqlQueuePriority : uint8_t {
+    Normal = 0,
+    Low = 1,
+    High = 2,
+};
+
 constexpr uint32_t kAqlPacketTypeKernelDispatch = 2;
 constexpr uint32_t kAqlDw0BarrierBit = 8;
 constexpr uint32_t kAqlDw0AcquireBit = 9;
@@ -560,19 +566,23 @@ public:
     static Result<GpuMcuAqlQueue> create(
         int device,
         AqlQueueOwner owner,
-        uint32_t size = kAqlDefaultQueueSize);
+        uint32_t size = kAqlDefaultQueueSize,
+        AqlQueuePriority priority = AqlQueuePriority::Normal);
 
     static Result<GpuMcuAqlQueue> create_with_mask(
         int device,
         AqlQueueOwner owner,
         uint32_t size,
-        AqlCuMaskView mask);
+        AqlCuMaskView mask,
+        AqlQueuePriority priority = AqlQueuePriority::Normal);
 
     bool valid() const noexcept;
     const DeviceAqlQueueView& device_queue_view() const noexcept;
     const char* arch_name() const noexcept;
     uint32_t size() const noexcept;
     AqlQueueOwner owner() const noexcept;
+    AqlQueuePriority priority() const noexcept;
+    bool priority_applied() const noexcept;
     uint64_t hsa_agent_handle() const noexcept;
 
     Result<std::vector<uint32_t>> requested_mask() const;
@@ -598,7 +608,8 @@ private:
         int device,
         AqlQueueOwner owner,
         uint32_t size,
-        AqlCuMaskView mask);
+        AqlCuMaskView mask,
+        AqlQueuePriority priority);
     explicit GpuMcuAqlQueue(Internal* impl) noexcept : impl_(impl) {}
     void move_from(GpuMcuAqlQueue&& other) noexcept;
     Internal* impl_ = nullptr;

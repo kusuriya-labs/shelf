@@ -556,23 +556,23 @@ __device__ __forceinline__ void run_gdn_rec_verify(
         const uint32_t defer_mode = defer_raw & 1u;
         const uint32_t cur_bank = (defer_raw >> 4u) & 1u;
         const uint32_t prev_committed = (defer_raw >> 8u) & 0xFu;
-        const uint32_t prev_mask_bits = (defer_raw >> 12u) & 0xFu;
+        const uint32_t prev_mask_bits = (defer_raw >> 12u) & 0xFFu;
         const uint32_t prev_row_mask = prev_mask_bits != 0u
             ? prev_mask_bits
             : (prev_committed > 0u ? ((1u << prev_committed) - 1u) : 0u);
-        const uint32_t cur_row_base = cur_bank * 4u;
+        const uint32_t cur_row_base = cur_bank * 8u;
         if (prev_row_mask != 0u &&
             args.gdn_compact_delta != nullptr &&
             args.gdn_compact_k != nullptr &&
             args.gdn_compact_a != nullptr) {
-            const uint32_t prev_row_base = (1u - cur_bank) * 4u;
+            const uint32_t prev_row_base = (1u - cur_bank) * 8u;
             const uint64_t d_layer_off =
                 static_cast<uint64_t>(ld.state_index) * args.gdn_compact_delta_layer_stride;
             const uint64_t k_layer_off =
                 static_cast<uint64_t>(ld.state_index) * args.gdn_compact_k_layer_stride;
             const uint64_t a_layer_off =
                 static_cast<uint64_t>(ld.state_index) * args.gdn_compact_a_layer_stride;
-            for (uint32_t pm = 0u; pm < 4u; ++pm) {
+            for (uint32_t pm = 0u; pm < 8u; ++pm) {
                 if ((prev_row_mask & (1u << pm)) == 0u) continue;
                 const uint64_t row_idx = static_cast<uint64_t>(prev_row_base + pm);
                 const float4 pdelta = *reinterpret_cast<const float4*>(
@@ -1457,12 +1457,12 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                         const uint32_t c0 = (pos0 + 1u) / args.qsa_compress_ratio;
                         const uint32_t cl = (posl + 1u) / args.qsa_compress_ratio;
                         const bool same_slot_batch = uniform_bool(
-                            (args.verify_ctrl->run_count == 1u) && (m_p >= 2u) && (m_p <= 4u) &&
+                            (args.verify_ctrl->run_count == 1u) && (m_p >= 2u) && (m_p <= 6u) &&
                             (cl <= args.qsa_top_k || c0 == cl));
                         const uint32_t q_iters = same_slot_batch ? 1u : m_p;
                         for (uint32_t m_q = 0u; m_q < q_iters; ++m_q) {
                             const uint32_t bn = same_slot_batch ? m_p : 1u;
-                            const uint64_t alo = same_slot_batch ? 0x0003020100ull : static_cast<uint64_t>(m_q);
+                            const uint64_t alo = same_slot_batch ? 0x050403020100ull : static_cast<uint64_t>(m_q);
                             mcu_run_qsa_core_batch<kKvDType>(
                                 args, ld, s, s.base_epoch, scalar_live_u32(cta),
                                 vector_live_u32(p_tid), bn, alo, same_slot_batch);
@@ -1678,34 +1678,38 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                             const uint32_t c1 = c0 + 256u;
                             const short8_t wv0 = load_nt_s8(as_global(wr + c0));
                             const short8_t wv1 = load_nt_s8(as_global(wr + c1));
-                            float acc[4]{0.f, 0.f, 0.f, 0.f};
+                            for (uint32_t m0 = 0u; m0 < m_p; m0 += 4u) {
+                                const uint32_t m_sub = (m_p - m0) > 4u ? 4u : (m_p - m0);
+                                float acc[4]{0.f, 0.f, 0.f, 0.f};
 #pragma clang loop unroll(disable)
-                            for (uint32_t m = 0u; m < m_p; ++m) {
-                                const bf16_t* pm = post_norm + m * kH;
-                                const short8_t xv0 = *reinterpret_cast<const short8_t*>(pm + c0);
-                                const short8_t xv1 = *reinterpret_cast<const short8_t*>(pm + c1);
-                                float am = 0.0f;
+                                for (uint32_t mi = 0u; mi < m_sub; ++mi) {
+                                    const uint32_t m = m0 + mi;
+                                    const bf16_t* pm = post_norm + m * kH;
+                                    const short8_t xv0 = *reinterpret_cast<const short8_t*>(pm + c0);
+                                    const short8_t xv1 = *reinterpret_cast<const short8_t*>(pm + c1);
+                                    float am = 0.0f;
 #pragma unroll
-                                for (uint32_t j = 0u; j < 8u; ++j)
-                                    am += bf16_short(wv0[j]) * bf16_short(xv0[j]) +
-                                          bf16_short(wv1[j]) * bf16_short(xv1[j]);
+                                    for (uint32_t j = 0u; j < 8u; ++j)
+                                        am += bf16_short(wv0[j]) * bf16_short(xv0[j]) +
+                                              bf16_short(wv1[j]) * bf16_short(xv1[j]);
 #pragma unroll
-                                for (uint32_t off = 16u; off > 0u; off >>= 1u)
-                                    am += __shfl_down(am, off, 32);
-                                acc[m] = am;
+                                    for (uint32_t off = 16u; off > 0u; off >>= 1u)
+                                        am += __shfl_down(am, off, 32);
+                                    acc[mi] = am;
+                                }
+                                if (lane == 0u) {
+                                    for (uint32_t mi = 0u; mi < m_sub; ++mi) s.red[mi * 8u + warp] = acc[mi];
+                                }
+                                lds_barrier();
+                                if (p_tid < m_sub * 2u) {
+                                    const uint32_t mi = p_tid >> 1u;
+                                    const uint32_t sub_o = p_tid & 1u;
+                                    const uint32_t b = mi * 8u + sub_o * 4u;
+                                    args.verify_ctrl->router_logits[m0 + mi][r_cta * 2u + sub_o] =
+                                        s.red[b] + s.red[b + 1u] + s.red[b + 2u] + s.red[b + 3u];
+                                }
+                                if (m0 + 4u < m_p || r_cta + kGrid < 128u) lds_barrier();
                             }
-                            if (lane == 0u) {
-                                for (uint32_t m = 0u; m < m_p; ++m) s.red[m * 8u + warp] = acc[m];
-                            }
-                            lds_barrier();
-                            if (p_tid < m_p * 2u) {
-                                const uint32_t m = p_tid >> 1u;
-                                const uint32_t sub_o = p_tid & 1u;
-                                const uint32_t b = m * 8u + sub_o * 4u;
-                                args.verify_ctrl->router_logits[m][r_cta * 2u + sub_o] =
-                                    s.red[b] + s.red[b + 1u] + s.red[b + 2u] + s.red[b + 3u];
-                            }
-                            if (r_cta + kGrid < 128u) lds_barrier();
                         }
                     }
                     if (cta < m_p && warp == 0u && ld.w_shared_gate != runtime::kNoWeight) {

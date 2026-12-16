@@ -154,8 +154,17 @@ struct alignas(16) McuHeadScreenVerifyArgs {
     float* full_logits = nullptr;
     const uint32_t* trace_offset = nullptr;
     uint32_t full_logits_use_screen = 0u;
-    uint32_t reserved0 = 0u;
+    uint32_t prune_cfg = 0u;
 };
+
+inline uint32_t pack_head_screen_prune_cfg(uint32_t min_hot, float prune_gap) noexcept {
+    if (min_hot == 0u || !(prune_gap > 0.0f)) return 0u;
+    const uint32_t mh = min_hot > 0xFFFFu ? 0xFFFFu : min_hot;
+    const float scaled = prune_gap * 256.0f;
+    uint32_t q8 = scaled >= 65535.0f ? 65535u : static_cast<uint32_t>(scaled + 0.5f);
+    if (q8 == 0u) q8 = 1u;
+    return mh | (q8 << 16u);
+}
 
 struct alignas(16) McuMtpRollbackArgs {
     ::shelf::bf16_t* gdn_conv_base = nullptr;
@@ -244,7 +253,7 @@ struct alignas(16) McuShadowNgramState {
     uint32_t* buckets3 = nullptr;
     uint32_t total_tokens = 0u;
     uint32_t pending_count = 0u;
-    int32_t pending_tokens[4]{};
+    int32_t pending_tokens[8]{};
     uint32_t enabled = 0u;
     uint32_t min_match_replace = 6u;
     uint32_t min_match_extend = 5u;
@@ -256,7 +265,7 @@ struct alignas(16) McuShadowNgramState {
     uint32_t bg_cand_valid = 0u;
     uint32_t bg_cand_mlen = 0u;
     uint32_t bg_pred_len = 0u;
-    int32_t bg_pred[4]{};
+    int32_t bg_pred[8]{};
     uint32_t hits_replace = 0u;
     uint32_t hits_extend = 0u;
     uint32_t hits_full_skip = 0u;
@@ -290,6 +299,24 @@ struct alignas(16) McuTop2TreeState {
     uint32_t probe_d1_low_total = 0u;
     uint32_t probe_d1_low_top1 = 0u;
     uint32_t probe_d1_low_top2 = 0u;
+};
+
+static constexpr uint32_t kMcuDraftHotMaxBlocks = 64u;
+
+struct alignas(16) McuDraftHotVocabState {
+    uint32_t enabled = 0u;
+    uint32_t count = 0u;
+    uint32_t max_blocks = 32u;
+    uint32_t vocab_blocks = 0u;
+    float margin_thresh = 3.0f;
+    float floor_drop = 6.0f;
+    float ema_top1 = 0.0f;
+    uint32_t active_pass = 0u;
+    uint32_t hits = 0u;
+    uint32_t misses = 0u;
+    uint32_t probe_stats = 0u;
+    uint32_t cooldown = 0u;
+    int32_t blocks[kMcuDraftHotMaxBlocks]{};
 };
 
 struct alignas(64) McuMtpAcceptOutput {
@@ -326,7 +353,7 @@ struct alignas(64) McuMtpAcceptOutput {
     uint32_t final_target_pos = 0u;
     uint32_t final_last_pos = 0u;
     uint32_t final_last_len = 0u;
-    int32_t final_last_tokens[4]{};
+    int32_t final_last_tokens[8]{};
     int32_t emitted[16]{};
     int32_t sampled[16]{};
     uint32_t fallback_to_host = 0u;
@@ -337,6 +364,8 @@ struct alignas(64) McuMtpAcceptOutput {
     uint32_t final_ngram_copy_mode = 0u;
     uint32_t final_ngram_copy_streak = 0u;
     uint32_t final_ngram_fail_streak = 0u;
+    uint32_t draft_hot_hits = 0u;
+    uint32_t draft_hot_misses = 0u;
 };
 
 static constexpr uint32_t kMcuMultiWgpMaxRows = 4u;
@@ -397,7 +426,7 @@ struct alignas(16) McuMtpDraftStepArgs {
     McuMtpAcceptArgs* accept_args = nullptr;
     McuShadowNgramState* shadow_ngram = nullptr;
     McuTop2TreeState* top2_tree = nullptr;
-    const uint32_t* verify_uc_ptrs[4]{};
+    const uint32_t* verify_uc_ptrs[8]{};
     uint32_t step_idx = 0u;
     uint32_t max_unique = 64u;
     uint32_t verify_rot_pc = 0xFFFFFFFFu;
@@ -410,7 +439,22 @@ struct alignas(16) McuMtpDraftStepArgs {
     float margin_thresh = 0.0f;
     sampling::InWgpSamplingState* sampling_state = nullptr;
     uint32_t verify_refine_full_vocab = 0u;
-    uint32_t reserved_pad = 0u;
+    uint32_t hs_fwd_pc = 0xFFFFFFFFu;
+    uint32_t hs_pick_pc = 0xFFFFFFFFu;
+    uint32_t hs_refine_pc = 0xFFFFFFFFu;
+    uint32_t draft_hot_fallback = 32u;
+    uint32_t elastic_max_drafts = 0u;
+    float elastic_margin_thresh = 0.0f;
+    uint32_t verify_fwd_pc = 0xFFFFFFFFu;
+    uint32_t* prev_full_accept_ptr = nullptr;
+    McuDraftHotVocabState* hot_vocab = nullptr;
+    int32_t* hs_unique_blocks = nullptr;
+    uint64_t* hs_row_masks = nullptr;
+    uint32_t* hs_unique_count = nullptr;
+    uint32_t* hot_miss_flag_ptr = nullptr;
+    uint32_t* loop_step_ptr = nullptr;
+    ::shelf::bf16_t* ping_wide_out = nullptr;
+    ::shelf::bf16_t* pong_wide_out = nullptr;
 };
 
 struct alignas(16) McuMtpAcceptArgs {
@@ -461,6 +505,10 @@ struct alignas(16) McuMtpAcceptArgs {
     uint32_t reserved_pad = 0u;
     sampling::InWgpSamplingState* sampling_state = nullptr;
     McuMultiWgpSamplingArgs* multi_wgp_sampling = nullptr;
+    McuDraftHotVocabState* hot_vocab = nullptr;
+    uint32_t* draft_loop_step_ptr = nullptr;
+    uint32_t* prev_full_accept_ptr = nullptr;
+    uint32_t base_drafts = 2u;
 };
 
 struct alignas(16) McuExl3B1RotateQuadArgs {

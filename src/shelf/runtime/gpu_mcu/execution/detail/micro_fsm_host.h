@@ -105,7 +105,7 @@ Result<GpuMcuFsm> GpuMcuFsm::create_aql(int device, AqlCuMaskView control_cu_mas
         return Status::invalid_argument("device must be >= 0", __FILE__, __LINE__);
     }
     auto q_res = GpuMcuAqlQueue::create_with_mask(
-        device, AqlQueueOwner::Host, 64u, control_cu_mask);
+        device, AqlQueueOwner::Host, 64u, control_cu_mask, AqlQueuePriority::High);
     if (!q_res.ok()) return q_res.status();
     auto q = q_res.release();
 

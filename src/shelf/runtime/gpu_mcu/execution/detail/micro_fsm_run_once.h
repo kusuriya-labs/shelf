@@ -1,3 +1,8 @@
+template <int kPrio>
+__device__ __forceinline__ void mcu_set_wave_prio() {
+    __builtin_amdgcn_s_setprio(kPrio);
+}
+
 __device__ __noinline__ bool mcu_apply_chain_record(
     const GpuMcuFsmState* state,
     GpuMcuFsmRunContext* ctx,
@@ -72,6 +77,7 @@ __device__ __noinline__ uint32_t mcu_resolve_moe_dynamic_rule(
     uint16_t completion_slot,
     uint32_t generation) {
     const uint64_t wait_start = wall_clock64();
+    mcu_set_wave_prio<0>();
     if (state->chain_enabled != 0u && state->chain_counter != nullptr &&
         (node_flags & kMcuNodeChainCapable) != 0u) {
         const uint64_t target = ctx->chain_issued_blocks;
@@ -82,10 +88,12 @@ __device__ __noinline__ uint32_t mcu_resolve_moe_dynamic_rule(
                 if (__scoped_atomic_load_n(&host_state->stop_requested,
                                            __ATOMIC_ACQUIRE,
                                            __MEMORY_SCOPE_SYSTEM) != 0u) {
+                    mcu_set_wave_prio<3>();
                     return 2u;
                 }
             }
             if (++spins >= kMcuCompletionSpinLimit) {
+                mcu_set_wave_prio<3>();
                 mcu_fault(host_state, McuFaultCode::completion_generation_mismatch,
                           pc, rule_idx, generation);
                 return 1u;
@@ -95,6 +103,7 @@ __device__ __noinline__ uint32_t mcu_resolve_moe_dynamic_rule(
     } else {
         GpuMcuDeviceCompletion* completions = state->completions;
         if (completions == nullptr || completion_slot >= state->completion_count) {
+            mcu_set_wave_prio<3>();
             mcu_fault(host_state, McuFaultCode::invalid_node, pc, rule_idx, generation);
             return 1u;
         }
@@ -105,10 +114,12 @@ __device__ __noinline__ uint32_t mcu_resolve_moe_dynamic_rule(
                 if (__scoped_atomic_load_n(&host_state->stop_requested,
                                            __ATOMIC_ACQUIRE,
                                            __MEMORY_SCOPE_SYSTEM) != 0u) {
+                    mcu_set_wave_prio<3>();
                     return 2u;
                 }
             }
             if (++spins >= kMcuCompletionSpinLimit) {
+                mcu_set_wave_prio<3>();
                 mcu_fault(host_state, McuFaultCode::completion_generation_mismatch,
                           pc, rule_idx, generation);
                 return 1u;
@@ -116,6 +127,7 @@ __device__ __noinline__ uint32_t mcu_resolve_moe_dynamic_rule(
             __builtin_amdgcn_s_sleep(1);
         }
     }
+    mcu_set_wave_prio<3>();
     ctx->sync_wait_ticks_total += (wall_clock64() - wait_start);
 
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
@@ -222,7 +234,8 @@ __device__ __noinline__ uint32_t mcu_wait_chain_counter(
     const GpuMcuFsmState* state,
     const GpuMcuFsmRunContext* ctx,
     uint32_t pc,
-    uint32_t node_flags) {
+    uint32_t node_flags,
+    uint32_t* wait_ema) {
     if (state->chain_enabled == 0u || state->chain_counter == nullptr) {
         return 0u;
     }
@@ -231,7 +244,18 @@ __device__ __noinline__ uint32_t mcu_wait_chain_counter(
         lane1 ? (state->chain_counter + 1) : state->chain_counter;
     const uint64_t target =
         lane1 ? ctx->chain_issued_blocks_aux : ctx->chain_issued_blocks;
+    if (!mcu_chain_pending(__hip_atomic_load(ctr, __ATOMIC_RELAXED,
+                                             __HIP_MEMORY_SCOPE_AGENT), target)) {
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        return 0u;
+    }
+    const uint32_t t0 = static_cast<uint32_t>(wall_clock64());
+    const uint32_t slot = pc & 63u;
+    const uint32_t ema = wait_ema != nullptr ? wait_ema[slot] : 0u;
+    const uint32_t coarse_end = ema - (ema >> 3u);
+    const uint32_t fine_end = ema + (ema >> 1u) + 512u;
     uint64_t spins = 0u;
+    mcu_set_wave_prio<0>();
     while (mcu_chain_pending(__hip_atomic_load(ctr, __ATOMIC_RELAXED,
                              __HIP_MEMORY_SCOPE_AGENT), target)) {
         ++spins;
@@ -239,24 +263,51 @@ __device__ __noinline__ uint32_t mcu_wait_chain_counter(
             if (__scoped_atomic_load_n(&host_state->stop_requested,
                                        __ATOMIC_ACQUIRE,
                                        __MEMORY_SCOPE_SYSTEM) != 0u) {
+                mcu_set_wave_prio<3>();
                 return 2u;
             }
         }
         if (spins >= kMcuCompletionSpinLimit) {
+            mcu_set_wave_prio<3>();
             mcu_fault(host_state, McuFaultCode::completion_generation_mismatch,
                       pc, 0u, static_cast<uint32_t>(target));
             return 1u;
         }
-        if (spins < 32u) {
+        if (ema >= 64u) {
+            const uint32_t dt = static_cast<uint32_t>(wall_clock64()) - t0;
+            if (dt < coarse_end) {
+                const uint32_t rem = coarse_end - dt;
+                if (rem > 4000u) {
+                    __builtin_amdgcn_s_sleep(127);
+                    __builtin_amdgcn_s_sleep(127);
+                } else if (rem > 1000u) {
+                    __builtin_amdgcn_s_sleep(64);
+                } else if (rem > 250u) {
+                    __builtin_amdgcn_s_sleep(16);
+                } else {
+                    __builtin_amdgcn_s_sleep(2);
+                }
+            } else if (dt < fine_end) {
+                __builtin_amdgcn_s_sleep(1);
+            } else {
+                __builtin_amdgcn_s_sleep(32);
+            }
+        } else if (spins < 32u) {
             __builtin_amdgcn_s_sleep(2);
         } else if (spins < 128u) {
             __builtin_amdgcn_s_sleep(16);
         } else {
             __builtin_amdgcn_s_sleep(127);
             __builtin_amdgcn_s_sleep(127);
-            __builtin_amdgcn_s_sleep(127);
-            __builtin_amdgcn_s_sleep(127);
         }
+    }
+    mcu_set_wave_prio<3>();
+    if (wait_ema != nullptr) {
+        const uint32_t elapsed = static_cast<uint32_t>(wall_clock64()) - t0;
+        const uint32_t cur = elapsed > 0x0FFFFFFFu
+            ? 0x0FFFFFFFu
+            : (elapsed == 0u ? 1u : elapsed);
+        wait_ema[slot] = (ema == 0u) ? cur : (ema - (ema >> 2u) + (cur >> 2u));
     }
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     return 0u;
@@ -1225,7 +1276,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                                    ctx.dispatch_seq);
             }
             const uint32_t wait_rc =
-                mcu_wait_chain_counter(host_state, state, &ctx, pc, node.flags);
+                mcu_wait_chain_counter(host_state, state, &ctx, pc, node.flags, mb->wait_ema);
             if (mcu_control_predicate(wait_rc != 0u)) {
                 if (mcu_control_predicate(wait_rc == 2u)) {
                     supervisor = McuSupervisorState::stopping;
@@ -1267,6 +1318,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                                    ctx.dispatch_seq);
             }
             uint64_t spins = 0;
+            mcu_set_wave_prio<0>();
             while (!gpu_mcu_device_completion_matches(
                 completions + active_completion, active_generation)) {
                 if ((spins & kMcuCompletionStopCheckMask) == 0u) {
@@ -1290,6 +1342,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                 }
                 __builtin_amdgcn_s_sleep(4);
             }
+            mcu_set_wave_prio<3>();
             if (mcu_control_predicate(faulted || supervisor == McuSupervisorState::stopping)) {
                 break;
             }

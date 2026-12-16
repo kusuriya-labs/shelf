@@ -7,46 +7,46 @@
 
 namespace shelf::kernel {
 
-inline constexpr uint32_t kQwen4_35bMtpMaxM = 4u;
+inline constexpr uint32_t kQwen4_35bMtpMaxM = 8u;
 inline constexpr uint32_t kQwen4_35bMtpAttnSplits = 8u;
 
 inline constexpr size_t kQwen4_35bMtpOffHyperA = 0u;
-inline constexpr size_t kQwen4_35bMtpOffHyperB = kQwen4_35bMtpOffHyperA + 64u * 1024u;
-inline constexpr size_t kQwen4_35bMtpOffNormed = kQwen4_35bMtpOffHyperB + 64u * 1024u;
-inline constexpr size_t kQwen4_35bMtpOffHcLow = kQwen4_35bMtpOffNormed + 64u * 1024u;
-inline constexpr size_t kQwen4_35bMtpOffHcUp = kQwen4_35bMtpOffHcLow + 4u * 1024u;
-inline constexpr size_t kQwen4_35bMtpOffMixed = kQwen4_35bMtpOffHcUp + 64u * 1024u;
-inline constexpr size_t kQwen4_35bMtpOffSublayer = kQwen4_35bMtpOffMixed + 16u * 1024u;
-inline constexpr size_t kQwen4_35bMtpOffInject = kQwen4_35bMtpOffSublayer + 16u * 1024u;
-inline constexpr size_t kQwen4_35bMtpOffEmbedNorm = kQwen4_35bMtpOffInject + 4u * 1024u;
-inline constexpr size_t kQwen4_35bMtpOffEmbedProj = kQwen4_35bMtpOffEmbedNorm + 16u * 1024u;
-inline constexpr size_t kQwen4_35bMtpOffYprime = kQwen4_35bMtpOffEmbedProj + 16u * 1024u;
-inline constexpr size_t kQwen4_35bMtpOffQCodes = kQwen4_35bMtpOffYprime + 256u * 1024u;
-inline constexpr size_t kQwen4_35bMtpOffQScales = kQwen4_35bMtpOffQCodes + 512u * 1024u;
-inline constexpr size_t kQwen4_35bMtpOffUnion = kQwen4_35bMtpOffQScales + 32u * 1024u;
+inline constexpr size_t kQwen4_35bMtpOffHyperB = kQwen4_35bMtpOffHyperA + static_cast<size_t>(kQwen4_35bMtpMaxM) * 16u * 1024u;
+inline constexpr size_t kQwen4_35bMtpOffNormed = kQwen4_35bMtpOffHyperB + static_cast<size_t>(kQwen4_35bMtpMaxM) * 16u * 1024u;
+inline constexpr size_t kQwen4_35bMtpOffHcLow = kQwen4_35bMtpOffNormed + static_cast<size_t>(kQwen4_35bMtpMaxM) * 16u * 1024u;
+inline constexpr size_t kQwen4_35bMtpOffHcUp = kQwen4_35bMtpOffHcLow + static_cast<size_t>(kQwen4_35bMtpMaxM) * 1024u;
+inline constexpr size_t kQwen4_35bMtpOffMixed = kQwen4_35bMtpOffHcUp + static_cast<size_t>(kQwen4_35bMtpMaxM) * 16u * 1024u;
+inline constexpr size_t kQwen4_35bMtpOffSublayer = kQwen4_35bMtpOffMixed + static_cast<size_t>(kQwen4_35bMtpMaxM) * 4u * 1024u;
+inline constexpr size_t kQwen4_35bMtpOffInject = kQwen4_35bMtpOffSublayer + static_cast<size_t>(kQwen4_35bMtpMaxM) * 4u * 1024u;
+inline constexpr size_t kQwen4_35bMtpOffEmbedNorm = kQwen4_35bMtpOffInject + static_cast<size_t>(kQwen4_35bMtpMaxM) * 1024u;
+inline constexpr size_t kQwen4_35bMtpOffEmbedProj = kQwen4_35bMtpOffEmbedNorm + static_cast<size_t>(kQwen4_35bMtpMaxM) * 4u * 1024u;
+inline constexpr size_t kQwen4_35bMtpOffYprime = kQwen4_35bMtpOffEmbedProj + static_cast<size_t>(kQwen4_35bMtpMaxM) * 4u * 1024u;
+inline constexpr size_t kQwen4_35bMtpOffQCodes = kQwen4_35bMtpOffYprime + static_cast<size_t>(kQwen4_35bMtpMaxM) * 64u * 1024u;
+inline constexpr size_t kQwen4_35bMtpOffQScales = kQwen4_35bMtpOffQCodes + static_cast<size_t>(kQwen4_35bMtpMaxM) * 128u * 1024u;
+inline constexpr size_t kQwen4_35bMtpOffUnion = kQwen4_35bMtpOffQScales + static_cast<size_t>(kQwen4_35bMtpMaxM) * 8u * 1024u;
 inline constexpr uint32_t kQwen4_35bMtpInjectScaleOff = 4096u;
 
 inline constexpr size_t kQwen4_35bMtpAttnOffQproj = kQwen4_35bMtpOffUnion;
-inline constexpr size_t kQwen4_35bMtpAttnOffKraw = kQwen4_35bMtpAttnOffQproj + 64u * 1024u;
-inline constexpr size_t kQwen4_35bMtpAttnOffVraw = kQwen4_35bMtpAttnOffKraw + 4u * 1024u;
-inline constexpr size_t kQwen4_35bMtpAttnOffQrot = kQwen4_35bMtpAttnOffVraw + 4u * 1024u;
-inline constexpr size_t kQwen4_35bMtpAttnOffKrot = kQwen4_35bMtpAttnOffQrot + 32u * 1024u;
-inline constexpr size_t kQwen4_35bMtpAttnOffGated = kQwen4_35bMtpAttnOffKrot + 4u * 1024u;
-inline constexpr size_t kQwen4_35bMtpAttnOffPartials = kQwen4_35bMtpAttnOffGated + 32u * 1024u;
+inline constexpr size_t kQwen4_35bMtpAttnOffKraw = kQwen4_35bMtpAttnOffQproj + static_cast<size_t>(kQwen4_35bMtpMaxM) * 16u * 1024u;
+inline constexpr size_t kQwen4_35bMtpAttnOffVraw = kQwen4_35bMtpAttnOffKraw + static_cast<size_t>(kQwen4_35bMtpMaxM) * 1024u;
+inline constexpr size_t kQwen4_35bMtpAttnOffQrot = kQwen4_35bMtpAttnOffVraw + static_cast<size_t>(kQwen4_35bMtpMaxM) * 1024u;
+inline constexpr size_t kQwen4_35bMtpAttnOffKrot = kQwen4_35bMtpAttnOffQrot + static_cast<size_t>(kQwen4_35bMtpMaxM) * 8u * 1024u;
+inline constexpr size_t kQwen4_35bMtpAttnOffGated = kQwen4_35bMtpAttnOffKrot + static_cast<size_t>(kQwen4_35bMtpMaxM) * 1024u;
+inline constexpr size_t kQwen4_35bMtpAttnOffPartials = kQwen4_35bMtpAttnOffGated + static_cast<size_t>(kQwen4_35bMtpMaxM) * 8u * 1024u;
 
 inline constexpr size_t kQwen4_35bMtpMoeOffSharedGate = kQwen4_35bMtpOffUnion;
-inline constexpr size_t kQwen4_35bMtpMoeOffSharedUp = kQwen4_35bMtpMoeOffSharedGate + 4u * 1024u;
-inline constexpr size_t kQwen4_35bMtpMoeOffSharedOut = kQwen4_35bMtpMoeOffSharedUp + 4u * 1024u;
-inline constexpr size_t kQwen4_35bMtpMoeOffRoutedGate = kQwen4_35bMtpMoeOffSharedOut + 16u * 1024u;
-inline constexpr size_t kQwen4_35bMtpMoeOffRoutedUp = kQwen4_35bMtpMoeOffRoutedGate + 32u * 1024u;
-inline constexpr size_t kQwen4_35bMtpMoeOffRoutedOut = kQwen4_35bMtpMoeOffRoutedUp + 32u * 1024u;
+inline constexpr size_t kQwen4_35bMtpMoeOffSharedUp = kQwen4_35bMtpMoeOffSharedGate + static_cast<size_t>(kQwen4_35bMtpMaxM) * 1024u;
+inline constexpr size_t kQwen4_35bMtpMoeOffSharedOut = kQwen4_35bMtpMoeOffSharedUp + static_cast<size_t>(kQwen4_35bMtpMaxM) * 1024u;
+inline constexpr size_t kQwen4_35bMtpMoeOffRoutedGate = kQwen4_35bMtpMoeOffSharedOut + static_cast<size_t>(kQwen4_35bMtpMaxM) * 4u * 1024u;
+inline constexpr size_t kQwen4_35bMtpMoeOffRoutedUp = kQwen4_35bMtpMoeOffRoutedGate + static_cast<size_t>(kQwen4_35bMtpMaxM) * 8u * 1024u;
+inline constexpr size_t kQwen4_35bMtpMoeOffRoutedOut = kQwen4_35bMtpMoeOffRoutedUp + static_cast<size_t>(kQwen4_35bMtpMaxM) * 8u * 1024u;
 
-inline constexpr size_t kQwen4_35bMtpScratchBytes = 3u * 1024u * 1024u;
+inline constexpr size_t kQwen4_35bMtpScratchBytes = 6u * 1024u * 1024u;
 
 static_assert(kQwen4_35bMtpAttnOffPartials +
                   kQwen4_35bMtpMaxM * 16u * kQwen4_35bMtpAttnSplits * 258u * sizeof(float) <=
               kQwen4_35bMtpScratchBytes);
-static_assert(kQwen4_35bMtpMoeOffRoutedOut + 128u * 1024u <= kQwen4_35bMtpScratchBytes);
+static_assert(kQwen4_35bMtpMoeOffRoutedOut + static_cast<size_t>(kQwen4_35bMtpMaxM) * 32u * 1024u <= kQwen4_35bMtpScratchBytes);
 
 struct alignas(16) Qwen4_35bMtpDraftArgs {
     const ::shelf::runtime::WeightSlot* weights = nullptr;

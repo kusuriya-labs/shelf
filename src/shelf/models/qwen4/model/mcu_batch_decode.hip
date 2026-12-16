@@ -89,12 +89,15 @@ inline std::size_t head_screen_unique_count_offset(
 
 bool batch_pages_disjoint(const HostExecutionContext& ctx,
                           const krn::Qwen4_35bMegakernelArgs& args,
-                          uint32_t max_steps) {
+                          uint32_t max_steps,
+                          const mcu::McuMultiReqBurstContext* burst = nullptr) {
     if (!ctx.scheduled_requests || max_steps == 0u) return false;
     const bool bf16 = args.kv_dtype == krn::KVCacheDType::BF16;
     const uint32_t page_tokens = bf16 ? args.kv_bf16.page_tokens : args.rotg4_page_tokens;
     const uint32_t page_count = bf16 ? args.kv_bf16.num_pages : args.rotg4_num_pages;
     if (!page_tokens || !page_count) return false;
+    const bool use_fl = (burst != nullptr && burst->use_kv_freelist && max_steps > 1u);
+    const uint32_t check_steps = use_fl ? 1u : max_steps;
     std::unordered_set<uint32_t> pages;
     for (uint32_t r = 0; r < ctx.actual_rows; ++r) {
         const auto* seq = ctx.scheduled_requests[r].sequence;
@@ -102,12 +105,20 @@ bool batch_pages_disjoint(const HostExecutionContext& ctx,
         if (!seq || !seq->is_usable() || seq->is_ring() ||
             !::shelf::runtime::request_handle_equal(seq->request_handle(), req.request_handle) ||
             req.prefix_length != seq->position ||
-            (static_cast<uint64_t>(req.prefix_length) + max_steps - 1ull) / page_tokens >=
+            (static_cast<uint64_t>(req.prefix_length) + check_steps - 1ull) / page_tokens >=
                 seq->block_table.size() ||
-            seq->block_table.size() > args.table.block_table_stride) {
+            seq->block_table.size() > args.table.block_table_stride ||
+            (use_fl && burst->row_initial_blocks[r] != seq->block_table.size())) {
             return false;
         }
         for (const auto page : seq->block_table) {
+            if (page >= page_count || !pages.insert(page).second) return false;
+        }
+    }
+    if (use_fl) {
+        if (burst->kv_freelist_count > mcu::kMultiReqKvFreeListCap) return false;
+        for (uint32_t i = 0u; i < burst->kv_freelist_count; ++i) {
+            const uint32_t page = burst->kv_freelist_pages[i];
             if (page >= page_count || !pages.insert(page).second) return false;
         }
     }
@@ -216,6 +227,8 @@ struct McuBatchDecodeRuntime {
     mcu::McuMultiReqStepOutput* dev_step_out = nullptr;
     mcu::McuMultiReqLoopState* host_loop_state = nullptr;
     mcu::McuMultiReqLoopState* dev_loop_state = nullptr;
+    mcu::McuMultiReqKvFreeList* host_kv_freelist = nullptr;
+    mcu::McuMultiReqKvFreeList* dev_kv_freelist = nullptr;
 
     uint32_t int8_grid_limit = 0u;
     uint32_t int8_wmma_grid_limit = 0u;
@@ -479,7 +492,11 @@ struct McuBatchDecodeRuntime {
             hipHostMalloc(reinterpret_cast<void**>(&host_loop_state), sizeof(mcu::McuMultiReqLoopState),
                           hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess ||
             hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_loop_state),
-                                    host_loop_state, 0u) != hipSuccess) {
+                                    host_loop_state, 0u) != hipSuccess ||
+            hipHostMalloc(reinterpret_cast<void**>(&host_kv_freelist), sizeof(mcu::McuMultiReqKvFreeList),
+                          hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess ||
+            hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_kv_freelist),
+                                    host_kv_freelist, 0u) != hipSuccess) {
             (void)shutdown();
             return Status::hip_error("hipMalloc(mcu batch decode runtime)", "allocation failed",
                                      __FILE__, __LINE__);
@@ -500,6 +517,7 @@ struct McuBatchDecodeRuntime {
         std::memset(signals_host, 0, 8u * sizeof(uint32_t));
         *host_step_out = mcu::McuMultiReqStepOutput{};
         *host_loop_state = mcu::McuMultiReqLoopState{};
+        *host_kv_freelist = mcu::McuMultiReqKvFreeList{};
 
         std::array<mcu::McuPtrArg, kBatchPtrSlots> h_ptrs{};
         h_ptrs[0].ptr = reinterpret_cast<uint64_t>(&dev_payload->decode_args);
@@ -754,6 +772,14 @@ struct McuBatchDecodeRuntime {
             host_loop_state = nullptr;
             dev_loop_state = nullptr;
         }
+        if (host_kv_freelist != nullptr) {
+            if (hipHostFree(host_kv_freelist) != hipSuccess) {
+                note(Status::hip_error("hipHostFree(mcu batch kv_freelist)", "free failed",
+                                       __FILE__, __LINE__));
+            }
+            host_kv_freelist = nullptr;
+            dev_kv_freelist = nullptr;
+        }
         for (auto& code : co_single_row) note(code.shutdown());
         note(co_hs_fwd_wmma.shutdown());
         note(co_hs_rot_prep_wmma.shutdown());
@@ -889,16 +915,17 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
     }
 
     if (requested_steps > 1u) {
+        const uint32_t min_kv_steps = burst->use_kv_freelist ? 1u : requested_steps;
         for (uint32_t r = 0; r < rows; ++r) {
             if (burst->initial_positions[r] != ctx.staged_requests[r].prefix_length ||
-                burst->row_kv_steps_left[r] < requested_steps ||
+                burst->row_kv_steps_left[r] < min_kv_steps ||
                 burst->row_remaining_tokens[r] < requested_steps ||
                 burst->stop_token_count > mcu::kMultiReqMaxStopTokens) return false;
         }
     }
-    if (!batch_pages_disjoint(ctx, base_args, requested_steps)) {
+    if (!batch_pages_disjoint(ctx, base_args, requested_steps, burst)) {
         requested_steps = 1u;
-        if (!batch_pages_disjoint(ctx, base_args, 1u)) return false;
+        if (!batch_pages_disjoint(ctx, base_args, 1u, nullptr)) return false;
     }
 
     int device = 0;
@@ -1113,6 +1140,29 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
             (use_autonomous_loop && use_ple_gather) ? &rt->dev_payload->ple_args : nullptr;
         p.loop_step_args.loop_continue_flag = &rt->dev_payload->loop_continue_flag;
         p.loop_step_args.error_word = base_args.error_word;
+        p.loop_step_args.kv_freelist = nullptr;
+        if (use_autonomous_loop && burst->use_kv_freelist && rt->host_kv_freelist != nullptr) {
+            const bool bf16 = base_args.kv_dtype == krn::KVCacheDType::BF16;
+            const uint32_t kv_pt = bf16 ? base_args.kv_bf16.page_tokens : base_args.rotg4_page_tokens;
+            const uint32_t kv_pc = bf16 ? base_args.kv_bf16.num_pages : base_args.rotg4_num_pages;
+            auto& fl = *rt->host_kv_freelist;
+            fl = mcu::McuMultiReqKvFreeList{};
+            const uint32_t fl_cnt = std::min(burst->kv_freelist_count, mcu::kMultiReqKvFreeListCap);
+            for (uint32_t i = 0u; i < fl_cnt; ++i) {
+                fl.pages[i] = burst->kv_freelist_pages[i];
+            }
+            for (uint32_t r = 0u; r < rows; ++r) {
+                fl.row_block_count[r] = burst->row_initial_blocks[r];
+            }
+            fl.top = fl_cnt;
+            fl.low_watermark = burst->kv_freelist_low_watermark;
+            fl.page_tokens = kv_pt;
+            fl.page_count = kv_pc;
+            fl.block_table_stride = base_args.table.block_table_stride;
+            fl.dev_block_tables = const_cast<uint32_t*>(base_args.table.block_tables);
+            fl.enabled = (kv_pt > 0u && fl.dev_block_tables != nullptr) ? 1u : 0u;
+            p.loop_step_args.kv_freelist = rt->dev_kv_freelist;
+        }
         p.loop_step_args.max_unique = max_unique;
         p.loop_step_args.active_rows = rows;
         p.loop_step_args.active_mask = active_mask;
@@ -1279,8 +1329,25 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
             return Status::invalid_state("mcu batch decode timed out", __FILE__, __LINE__);
         }
     }
+    auto sync_kv_freelist_back = [&]() {
+        if (!use_autonomous_loop || burst == nullptr || !burst->use_kv_freelist ||
+            rt->host_kv_freelist == nullptr) {
+            return;
+        }
+        const auto& fl = *rt->host_kv_freelist;
+        const uint32_t rem = std::min(fl.top, mcu::kMultiReqKvFreeListCap);
+        const uint32_t ac = std::min(fl.alloc_count, mcu::kMultiReqKvFreeListCap);
+        burst->kv_freelist_remaining = rem;
+        burst->kv_freelist_low_watermark_hit = fl.low_watermark_hit;
+        burst->kv_alloc_count = ac;
+        for (uint32_t i = 0u; i < ac; ++i) {
+            burst->kv_alloc_log[i] = fl.alloc_log[i];
+        }
+    };
+
     const uint32_t rc = std::atomic_ref<uint32_t>(rt->signals_host[2]).load(std::memory_order_acquire);
     if (rc != 0u) {
+        sync_kv_freelist_back();
         rt->initialized = false;
         const auto* hs = rt->fsm.host_state();
         std::fprintf(stderr, "MCU_BATCH_FSM_ERR: rc=%u sup=%u fault=%u fpc=%u fvar=%u\n",
@@ -1291,6 +1358,7 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
 
     uint32_t steps_done = 1u;
     if (full_mcu_tail) {
+        sync_kv_freelist_back();
         if (rt->host_step_out->completed_rows != rows ||
             rt->host_step_out->status_code != 0u ||
             rt->host_loop_state->status_code != 0u ||

@@ -31,6 +31,7 @@ inline constexpr uint32_t kMultiReqInt8LmHeadBlocks = 216u;
 inline constexpr uint32_t kMultiReqMaxUnique = 1024u;
 inline constexpr uint32_t kMultiReqMaxPleHeads = 64u;
 inline constexpr uint32_t kMultiReqMaxPleTail = 8u;
+inline constexpr uint32_t kMultiReqKvFreeListCap = 64u;
 
 inline constexpr const char* kGpuMcuQwen4BatchDecodeSingleRotG4G124Symbol =
     "shelf_gpu_mcu_qwen4_35b_batch_decode_single_rotg4_g124";
@@ -216,6 +217,33 @@ struct alignas(64) McuMultiReqLoopState {
 
 static_assert(alignof(McuMultiReqLoopState) == 64);
 
+struct alignas(8) McuMultiReqKvAllocEntry {
+    uint16_t row = 0u;
+    uint16_t slot = 0u;
+    uint32_t block_idx = 0u;
+    uint32_t phys_page = 0u;
+    uint32_t reserved0 = 0u;
+};
+
+static_assert(sizeof(McuMultiReqKvAllocEntry) == 16);
+
+struct alignas(64) McuMultiReqKvFreeList {
+    uint32_t pages[kMultiReqKvFreeListCap]{};
+    McuMultiReqKvAllocEntry alloc_log[kMultiReqKvFreeListCap]{};
+    uint32_t top = 0u;
+    uint32_t low_watermark = 0u;
+    uint32_t low_watermark_hit = 0u;
+    uint32_t alloc_count = 0u;
+    uint32_t page_tokens = 0u;
+    uint32_t page_count = 0u;
+    uint32_t block_table_stride = 0u;
+    uint32_t enabled = 0u;
+    uint32_t* dev_block_tables = nullptr;
+    uint32_t row_block_count[kMultiReqPrimaryMaxConcurrency]{};
+};
+
+static_assert(alignof(McuMultiReqKvFreeList) == 64);
+
 struct alignas(16) McuMultiReqLoopStepArgs {
     const float* refine_max_val = nullptr;
     const int32_t* refine_max_id = nullptr;
@@ -232,6 +260,7 @@ struct alignas(16) McuMultiReqLoopStepArgs {
     McuMultiReqPleGatherArgs* ple_args = nullptr;
     uint32_t* loop_continue_flag = nullptr;
     const uint32_t* error_word = nullptr;
+    McuMultiReqKvFreeList* kv_freelist = nullptr;
     uint32_t max_unique = 0u;
     uint32_t active_rows = 0u;
     uint32_t active_mask = 0u;
@@ -267,6 +296,11 @@ struct McuMultiReqBurstContext {
     uint32_t row_kv_steps_left[kMultiReqPrimaryMaxConcurrency]{};
     bool has_mcu_ple = false;
     McuMultiReqPleGatherArgs ple_gather{};
+    bool use_kv_freelist = false;
+    uint32_t kv_freelist_count = 0u;
+    uint32_t kv_freelist_low_watermark = 0u;
+    uint32_t kv_freelist_pages[kMultiReqKvFreeListCap]{};
+    uint32_t row_initial_blocks[kMultiReqPrimaryMaxConcurrency]{};
 
     bool executed = false;
     uint32_t steps_executed = 0u;
@@ -274,6 +308,10 @@ struct McuMultiReqBurstContext {
     uint32_t eos_mask = 0u;
     uint32_t max_tok_mask = 0u;
     uint32_t active_mask_after = 0u;
+    uint32_t kv_freelist_remaining = 0u;
+    uint32_t kv_freelist_low_watermark_hit = 0u;
+    uint32_t kv_alloc_count = 0u;
+    McuMultiReqKvAllocEntry kv_alloc_log[kMultiReqKvFreeListCap]{};
     int32_t step_tokens[kMultiReqMaxBurstSteps][kMultiReqPrimaryMaxConcurrency]{};
 };
 

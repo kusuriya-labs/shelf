@@ -1026,6 +1026,64 @@ void test_batch_int8_w32_lm_head_and_autonomous_loop(hipStream_t stream) {
                                h_loop->stop_reason == static_cast<uint32_t>(mcu::McuMultiReqStopReason::KvLimit) &&
                                h_loop->status_code == 0u,
                            "KV limit immediately exits autonomous loop at exact step");
+                {
+                    mcu::McuMultiReqKvFreeList* h_fl = nullptr;
+                    mcu::McuMultiReqKvFreeList* d_fl = nullptr;
+                    uint32_t* d_bt = nullptr;
+                    constexpr uint32_t kBtStride = 8u;
+                    const bool fl_alloc_ok =
+                        hipHostMalloc(reinterpret_cast<void**>(&h_fl), sizeof(mcu::McuMultiReqKvFreeList),
+                                      hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess &&
+                        hipHostGetDevicePointer(reinterpret_cast<void**>(&d_fl), h_fl, 0u) == hipSuccess &&
+                        hipMalloc(&d_bt, 4u * kBtStride * sizeof(uint32_t)) == hipSuccess &&
+                        hipMemset(d_bt, 0xFF, 4u * kBtStride * sizeof(uint32_t)) == hipSuccess;
+                    q4m::check(fl_alloc_ok, "KV freelist test allocations");
+                    if (fl_alloc_ok) {
+                        *h_fl = mcu::McuMultiReqKvFreeList{};
+                        h_fl->pages[0] = 101u;
+                        h_fl->pages[1] = 102u;
+                        h_fl->pages[2] = 103u;
+                        h_fl->pages[3] = 104u;
+                        h_fl->pages[4] = 105u;
+                        h_fl->top = 5u;
+                        h_fl->low_watermark = 2u;
+                        h_fl->page_tokens = 4u;
+                        h_fl->page_count = 256u;
+                        h_fl->block_table_stride = kBtStride;
+                        h_fl->dev_block_tables = d_bt;
+                        h_fl->enabled = 1u;
+                        for (uint32_t r = 0u; r < 4u; ++r) {
+                            h_fl->row_block_count[r] = 1u;
+                            pay.ls.row_kv_steps_left[r] = 2u;
+                            pay.ls.row_remaining_tokens[r] = 16u;
+                        }
+                        pay.ls.kv_freelist = d_fl;
+                        pay.ls.max_steps = 8u;
+                        q4m::check(run_fsm(pay, 4u), "KV freelist on-demand alloc FSM run");
+                        std::array<uint32_t, 4u * kBtStride> h_bt{};
+                        (void)hipMemcpy(h_bt.data(), d_bt, sizeof(h_bt), hipMemcpyDeviceToHost);
+                        q4m::check(h_loop->status_code == 0u &&
+                                       h_loop->steps_executed == 6u &&
+                                       h_loop->stop_reason == static_cast<uint32_t>(mcu::McuMultiReqStopReason::KvLimit) &&
+                                       h_fl->alloc_count == 4u &&
+                                       h_fl->top == 1u &&
+                                       h_fl->low_watermark_hit == 1u,
+                                   "KV freelist allocates across page boundary, signals low watermark, stops cleanly on exhaustion");
+                        bool bt_ok = true;
+                        for (uint32_t i = 0u; i < 4u; ++i) {
+                            const auto& e = h_fl->alloc_log[i];
+                            if (e.row != i || e.slot != i || e.block_idx != 1u ||
+                                e.phys_page != (105u - i) ||
+                                h_bt[static_cast<size_t>(e.slot) * kBtStride + e.block_idx] != e.phys_page) {
+                                bt_ok = false;
+                            }
+                        }
+                        q4m::check(bt_ok, "KV freelist updated device block_tables and alloc_log atomically");
+                        pay.ls.kv_freelist = nullptr;
+                    }
+                    if (d_bt) (void)hipFree(d_bt);
+                    if (h_fl) (void)hipHostFree(h_fl);
+                }
                 for (uint32_t r = 0u; r < 4u; ++r) {
                     pay.ls.row_kv_steps_left[r] = 33u;
                     pay.ls.row_remaining_tokens[r] = 33u;
