@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -452,6 +453,57 @@ class TestAnalyzeKernelIsa(unittest.TestCase):
         self.assertAlmostEqual(s["excluded_large_gap_us"], 1000.0)
         self.assertEqual(report["idle_gaps"][0]["prev_kernel"], "k_b")
         self.assertEqual(report["idle_gaps"][0]["next_kernel"], "k_c")
+
+    def test_missing_disassembly_and_wrong_arch_fail(self):
+        arch = isa_tool.ARCH_PROFILES["gfx1200"]
+        result = subprocess.CompletedProcess([], 0, stdout=SYNTH_NOTES, stderr="")
+        empty = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        with patch.object(isa_tool.subprocess, "run", side_effect=[result, empty]):
+            bundles, err = isa_tool.inspect_single_hsaco(
+                Path("sample.hsaco"), "sample", arch, {"readelf": "readelf", "objdump": "objdump"}
+            )
+        self.assertIsNone(bundles)
+        self.assertIn("synth_gemm_wmma_kernel", err)
+        notes = SYNTH_NOTES + "amdhsa.target: amdgcn-amd-amdhsa--gfx1201\n"
+        self.assertIsNone(isa_tool.parse_amdhsa_notes(notes, arch=arch.name)[0])
+
+    def test_resources_gate_before_top_and_empty_assembly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            asm = Path(tmp) / "input.s"
+            args = [sys.executable, str(SCRIPT_PATH), "resources", str(asm),
+                    "--fail-on-waterfall", "--top", "1", "--json"]
+            asm.write_text(SYNTH_NOTES + """
+00000000 <synth_gemm_wmma_kernel>:
+    s_endpgm
+00000100 <synth_waterfall_kernel>:
+.Lhead:
+    v_readfirstlane_b32 s4, v2
+    v_cmp_eq_u32_e32 vcc_lo, s4, v2
+    s_and_saveexec_b32 s11, vcc_lo
+    s_xor_b32 exec_lo, exec_lo, s11
+    s_cbranch_execnz .Lhead
+    s_endpgm
+""", encoding="utf-8")
+            result = subprocess.run(args, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            report = json.loads(result.stdout)
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["summary"]["total_waterfalls"], 1)
+            self.assertEqual(report["kernels"][0]["waterfall_count"], 0)
+            for body in ("00000000 <empty>:\n",
+                         "amdhsa.kernels:\n  - .name: broken\n...\n00000000 <broken>:\n    s_endpgm\n"):
+                asm.write_text(body, encoding="utf-8")
+                result = subprocess.run(args, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(json.loads(result.stdout)["ok"])
+
+    def test_trace_integer_precision_and_invalid_window(self):
+        raw = "Kernel_Name,Start_Timestamp,End_Timestamp\na,9007199254740992,9007199254740993\n"
+        events, err = isa_tool.parse_rocprof_csv_text(raw)
+        self.assertIsNone(err)
+        self.assertEqual(events[0].end_ns - events[0].start_ns, 1)
+        self.assertIsNone(isa_tool.analyze_trace_events(events, burst_index=-1)[0])
+        self.assertIsNone(isa_tool.parse_rocprof_csv_text(raw + "b,2,1\n")[0])
 
     def test_parse_amdhsa_notes_fails_on_missing_field(self):
         bad_notes = "amdhsa.kernels:\n  - .name: broken_kernel\n    .vgpr_count: 32\n...\n"

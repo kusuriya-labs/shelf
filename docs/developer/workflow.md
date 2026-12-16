@@ -45,10 +45,10 @@ cmake --build build --parallel
 
 ```bash
 python3 tools/check_kernel_spills.py --build-dir build
-python3 tools/analyze_kernel_isa.py resources --build-dir build --sort waterfall
+python3 tools/analyze_kernel_isa.py resources --build-dir build --sort waterfall --fail-on-waterfall
 ```
 
-`--filter '<正規表現>'` で変更対象のカーネル群に絞り込める。単一の `.hip.o` や実行ファイル、`.hsaco` を直接渡すこともできる。ツール自体の回帰確認は `pytest tests/python/test_analyze_kernel_isa.py` で行う。
+`--filter '<正規表現>'` で変更対象のカーネル群に絞り込める。`--fail-on-waterfall` は表示件数を制限しても対象全体で判定し、検出時は非ゼロで終了する。`gfx1200` 用のビルドでは ISA と MCU の検査に `--arch gfx1200` を指定する。単一の `.hip.o` や実行ファイル、`.hsaco` を直接渡すこともできる。ツール自体の回帰確認は `pytest tests/python/test_analyze_kernel_isa.py` で行う。
 
 ### GPU-MCU・協調カーネルの静的検査
 
@@ -127,7 +127,7 @@ CTEST_PARALLEL_LEVEL=1 python3 tests/run_required_acceptance.py --build-dir buil
 1. **実行トレース集計とアイドルギャップ分析（`trace`）**: 着手前に `rocprofv3 --kernel-trace --output-format csv` で取得したトレースへ `analyze_kernel_isa.py trace` を適用し、定常実行窓におけるカーネル別の実行時間・占有率（share）・起動回数およびディスパッチ間のアイドルギャップ（launch 隙間）上位ペアを特定する。
 
 ```bash
-python3 tools/analyze_kernel_isa.py trace <trace_path> --split-gap-ms 0.4 --burst -1 --top 30 --top-gaps 15
+python3 tools/analyze_kernel_isa.py trace path/to/kernel_trace.csv --split-gap-ms 0.4 --burst -1 --top 30 --top-gaps 15
 ```
 
 2. **ホットループの静的 ISA 診断（`loop`）**: 対象カーネルについて、転送バイト数と実行時間から実効帯域を見積もり[律速の分類](kernel_optimization_and_fusion.md#2-律速の-4-分類)を確定したうえで、`analyze_kernel_isa.py loop` により内側 K ループの WMMA 密度および VALU / LDS / VMEM / WAIT / BAR 比率を抽出する。最適化の前後で同じコマンドを実行し、命令構成の変化と `resources` の VGPR・LDS・占有率・Waterfall = 0 を突き合わせる。
@@ -136,7 +136,7 @@ python3 tools/analyze_kernel_isa.py trace <trace_path> --split-gap-ms 0.4 --burs
 python3 tools/analyze_kernel_isa.py loop --build-dir build --kernel '<pattern>'
 ```
 
-WMMA 以外のループ（要素演算・結合・正規化など）を診断する場合は `--anchor '<命令パターン>'` や `--all-loops` を指定する。なお、メモリ帯域律速のカーネルでは占有率を下げる二重バッファリングや空データへの無条件展開が逆効果になりやすいため、静的 ISA 指標だけで採否を決めず、[正しさと性能の検証手順](kernel_optimization_and_fusion.md#5--検証ゲート)に従って実モデルの交互計測と `trace` で効果を確かめる。
+WMMA 以外のループ（要素演算・結合・正規化など）を診断する場合は `--anchor '<命令パターン>'` を指定する。`--all-loops` でそのパターンを含む最内ループをすべて表示できる。なお、メモリ帯域律速のカーネルでは占有率を下げる二重バッファリングや空データへの無条件展開が逆効果になりやすいため、静的 ISA 指標だけで採否を決めず、[正しさと性能の検証手順](kernel_optimization_and_fusion.md#5--検証ゲート)に従って実モデルの交互計測と `trace` で効果を確かめる。
 
 ## 4. 独立レビュー（推奨）
 

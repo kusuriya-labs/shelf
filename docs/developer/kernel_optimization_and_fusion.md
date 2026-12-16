@@ -12,7 +12,7 @@
 2. **正しさと性能を混同しない。** 正しさゲートと性能ゲートを分離する。
 3. **効果は影響 share で頭打ちになる（Amdahl）。** 個別の高速化倍率ではなく
    「share × (1 − 1/倍率)」で価値を見積もる。
-4. **数値値の変更は承認制。** WMMA/倍精度維持の数式等価変更（tolerance 内・
+4. **数値計算の変更は承認制。** WMMA/倍精度維持の数式等価変更（tolerance 内・
    決定論的・非ロス）は事前承認済み。quantization 段階の変更・ロス変更・
    等価でない変更は必ずエスカレーションする。
 
@@ -42,11 +42,12 @@
 
 - PMC カウンタは 0 を返すため**ハードウェア直読は不可**。すべて導出する。
 - driver の occupancy API はソフトウェアモデルなので参考値扱いとし、
-  次の定数から静的に算定する:
+  同時常駐の実測を照合する場合は次の定数から静的に算定する。
+  `resources` の理論値は MCU 静的検査と同じモデル（VGPR は wave32 換算で SIMD あたり 1,536、割り当て単位 24、LDS は 1,024 バイト単位）を使うため、以下の実効値とは区別する。
   - 実効 VGPR file = 47,104 dwords/SIMD（= 188,416 dwords/WGP）。co-residency の
     実測境界から逆算した値。compiler が仮定する 196,608 dwords/WGP は実機と
     ずれており、`launch_bounds` の min-blocks が効かない原因になる
-  - wave 上限 = 32 wf/SIMD、wave32、32 WGP × 2 CU = 64 CU（driver の
+  - wave 上限 = 16 wf/SIMD、wave32、32 WGP × 2 CU = 64 CU（driver の
     `multiProcessorCount` は WGP 数）
   - 算定式: `vgpr_r = ceil(VGPR/8)×8`、
     `budget_waves = min(4 × floor(47104 / (32 × vgpr_r)), 64)`、

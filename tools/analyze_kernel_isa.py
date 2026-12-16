@@ -279,6 +279,9 @@ def parse_amdhsa_notes(
     source: str = "",
     arch: str = "gfx1201",
 ) -> tuple[list[KernelMetadata] | None, str | None]:
+    target = re.search(r"(?m)^amdhsa\.target:.*?\b(gfx[0-9a-f]+)\b", text)
+    if target and target.group(1) != arch:
+        return None, f"対象アーキテクチャが一致しません ({target.group(1)} != {arch})"
     start = text.find("amdhsa.kernels:")
     if start < 0:
         return None, "amdhsa.kernels セクションが見つかりません"
@@ -914,7 +917,8 @@ def extract_anchor_loops(
 
 def is_amdgpu_elf(path: Path) -> bool:
     try:
-        hdr = path.read_bytes()[:64]
+        with path.open("rb") as f:
+            hdr = f.read(64)
     except OSError:
         return False
     if len(hdr) < 20 or hdr[:4] != ELF_MAGIC:
@@ -1000,7 +1004,7 @@ def extract_hsacos_from_input(
         else:
             errors.append(r2.stderr.strip() or f"bundle#{ci} empty")
 
-    if not hsacos:
+    if errors or not hsacos:
         return [], f"{arch_name} code object 展開失敗 ({input_path}): {'; '.join(errors[:3])}"
     return hsacos, None
 
@@ -1059,7 +1063,9 @@ def inspect_single_hsaco(
     bundles: list[KernelBundle] = []
     for meta in metas:
         insns, lbls = funcs.get(meta.name, ([], {}))
-        wfs = detect_waterfall_loops(insns, lbls) if insns else []
+        if not insns:
+            return None, f"{source_label}: {meta.name} の逆アセンブル結果に命令がありません"
+        wfs = detect_waterfall_loops(insns, lbls)
         bundles.append(KernelBundle(meta=meta, insns=insns, labels=lbls, waterfalls=wfs))
     return bundles, None
 
@@ -1076,13 +1082,18 @@ def inspect_input_artifact(
         if not input_path.is_file():
             return None, f"アセンブリファイルが存在しません: {input_path}"
         text = input_path.read_text(encoding="utf-8", errors="replace")
-        funcs = parse_disassembly(text)
+        asm = re.sub(r"(?ms)^amdhsa\.kernels:.*?^\.\.\.\s*$", "", text)
+        funcs = parse_disassembly(asm)
         if not funcs:
             return None, f"{input_path}: 逆アセンブリから関数を解析できません"
-        metas_from_notes, _ = parse_amdhsa_notes(text, tools.get("cxxfilt"), source=source_label, arch=arch.name)
+        metas_from_notes, err = parse_amdhsa_notes(text, tools.get("cxxfilt"), source=source_label, arch=arch.name)
+        if "amdhsa.kernels:" in text and metas_from_notes is None:
+            return None, f"{source_label}: {err}"
         meta_by_name = {m.name: m for m in (metas_from_notes or [])}
         bundles: list[KernelBundle] = []
         for fn_name, (insns, lbls) in funcs.items():
+            if not insns:
+                return None, f"{source_label}: {fn_name} に命令がありません"
             meta = meta_by_name.get(fn_name)
             if meta is None:
                 meta = KernelMetadata(
@@ -1293,8 +1304,8 @@ def _parse_int_field(row: dict[str, str], keys: tuple[str, ...]) -> int | None:
     for k in keys:
         if k in lower_map and lower_map[k] != "":
             try:
-                return int(float(lower_map[k]))
-            except ValueError:
+                return int(lower_map[k])
+            except (ValueError, TypeError):
                 return None
     return None
 
@@ -1302,7 +1313,7 @@ def _parse_int_field(row: dict[str, str], keys: tuple[str, ...]) -> int | None:
 def _parse_str_field(row: dict[str, str], keys: tuple[str, ...]) -> str:
     lower_map = {k.lower().strip(): v for k, v in row.items() if k is not None}
     for k in keys:
-        if k in lower_map and lower_map[k] != "":
+        if lower_map.get(k):
             return lower_map[k].strip()
     return ""
 
@@ -1333,9 +1344,9 @@ def parse_rocprof_csv_text(text: str) -> tuple[list[TraceEvent] | None, str | No
             if start_ns is not None and dur_ns is not None:
                 end_ns = start_ns + dur_ns
             else:
-                continue
+                return None, f"CSV の時刻が不正です（{reader.line_num} 行目）"
         if end_ns < start_ns:
-            end_ns = start_ns
+            return None, f"CSV の終了時刻が開始時刻より前です（{reader.line_num} 行目）"
 
         gx = _parse_int_field(row, ("grid_size_x", "grid_x", "grd_x"))
         gy = _parse_int_field(row, ("grid_size_y", "grid_y", "grd_y"))
@@ -1431,7 +1442,7 @@ def parse_rocprof_json_text(text: str) -> tuple[list[TraceEvent] | None, str | N
                             grid=_fmt_dim_dict(info.get("grid_size")),
                             workgroup=_fmt_dim_dict(info.get("workgroup_size")),
                             start_ns=int(st),
-                            end_ns=max(int(st), int(en)),
+                            end_ns=int(en),
                             queue_id=str(q),
                         )
                     )
@@ -1469,7 +1480,7 @@ def parse_rocprof_json_text(text: str) -> tuple[list[TraceEvent] | None, str | N
                     grid=grid,
                     workgroup=wg,
                     start_ns=int(st),
-                    end_ns=max(int(st), int(en)),
+                    end_ns=int(en),
                     queue_id=str(row.get("queue_id", "")),
                     stream_id=str(row.get("stream_id", "")),
                 )
@@ -1479,6 +1490,8 @@ def parse_rocprof_json_text(text: str) -> tuple[list[TraceEvent] | None, str | N
 
     if not events:
         return None, "JSON から有効なカーネルディスパッチを抽出できませんでした"
+    if any(ev.end_ns < ev.start_ns for ev in events):
+        return None, "JSON の終了時刻が開始時刻より前です"
     return events, None
 
 
@@ -1549,7 +1562,11 @@ def analyze_trace_events(
             return None, "指定時間窓内にカーネルイベントが 0 件です"
 
     burst_summaries: list[dict[str, Any]] = []
-    if split_gap_ms is not None and split_gap_ms > 0:
+    if split_gap_ms is not None and (not math.isfinite(split_gap_ms) or split_gap_ms <= 0):
+        return None, "--split-gap-ms には正の有限値を指定してください"
+    if burst_index is not None and split_gap_ms is None:
+        return None, "--burst には --split-gap-ms が必要です"
+    if split_gap_ms is not None:
         bursts = segment_trace_bursts(ordered, split_gap_ms)
         for bi, b in enumerate(bursts):
             b_wall_us = (max(x.end_ns for x in b) - b[0].start_ns) / 1000.0
@@ -1754,6 +1771,7 @@ def cmd_resources(args: argparse.Namespace) -> int:
     total_kernels = len(rows)
     total_waterfalls = sum(r["waterfall_count"] for r in rows)
     wf_kernels = sum(1 for r in rows if r["waterfall_count"] > 0)
+    failed = args.fail_on_waterfall and total_waterfalls > 0
     if args.top and args.top > 0:
         rows = rows[: args.top]
 
@@ -1761,7 +1779,7 @@ def cmd_resources(args: argparse.Namespace) -> int:
         print(
             json.dumps(
                 {
-                    "ok": True,
+                    "ok": not failed,
                     "arch": arch.name,
                     "summary": {
                         "total_kernels": total_kernels,
@@ -1775,7 +1793,7 @@ def cmd_resources(args: argparse.Namespace) -> int:
                 indent=2,
             )
         )
-        return 0
+        return int(failed)
 
     print(
         f"ISA Resources ({arch.name}): kernels={total_kernels} "
@@ -1800,7 +1818,7 @@ def cmd_resources(args: argparse.Namespace) -> int:
                 for w in r["waterfalls"][:4]
             )
             print(f"    waterfall: {locs}")
-    return 0
+    return int(failed)
 
 
 def cmd_loop(args: argparse.Namespace) -> int:
@@ -2066,6 +2084,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--wg-size", type=int, default=None, help="occupancy 計算用 workgroup size 上書き")
     p_res.add_argument("--no-mcu", action="store_true", help="--build-dir 時の GPU-MCU HSACO を除外")
     p_res.add_argument("--jobs", type=int, default=16)
+    p_res.add_argument("--fail-on-waterfall", action="store_true", help="表示件数にかかわらず Waterfall 検出時は失敗")
     p_res.add_argument("--json", action="store_true")
     p_res.set_defaults(func=cmd_resources)
 
@@ -2105,7 +2124,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except (OSError, ValueError, OverflowError, TypeError, csv.Error) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "errors": [str(exc)]}, ensure_ascii=False))
+        else:
+            print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
