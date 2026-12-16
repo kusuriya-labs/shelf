@@ -480,10 +480,8 @@ struct McuBatchDecodeRuntime {
 
         def(10u, 10u, kHwBar, 4);
         def(11u, 0u, kHwBar, 0);
-        // INT8 の全ブロックが終了してから、次トークンの決定と推論状態の更新を行う。
-        // 末尾の 1 CTA だけが WaitChain に完了を通知する。
-        def(12u, 9u, kHwBar, 3);
-        def(13u, 11u, kHwBarSig, 5);
+        def(12u, 9u, kChain, 3);
+        def(13u, 11u, kChainSig, 5);
         def(14u, 0u, mcu::kMcuNodeWaitChain, -1);
         def(15u, static_cast<uint16_t>(kBatchInt8StartPc), mcu::kMcuNodeMtpLoopBranch, 6, kBatchEndPc);
 

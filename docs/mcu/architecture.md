@@ -274,7 +274,7 @@ HC の切り替えには `kQwen4_35bHcFastMaxM` を使う。通常の Verify と
   - 5〜16 行: 16 行 WMMA 経路の単一動的グリッド `qwen4_batch_decode_m16` HSACO（共有 128 CTA / 隔離 124 CTA）。
 - **3 種の出力層テールモード（`BatchTailMode`）**:
   1. `HeadScreenExl3`: 6 bpw EXL3 LM Head + Bit3 HeadScreen（5〜16 行は WMMA、`max_unique ≤ 1024`）
-  2. `Int8W32` は 1〜4 行でスカラー、5〜16 行で WMMA を使う（最大 216 CTA）。LM Head と次トークン決定の間は AQL のハードウェアバリアで同期し、末尾の 1 CTA が完了を通知する。
+  2. `Int8W32` は 1〜4 行でスカラー、5〜16 行で WMMA を使う（最大 216 CTA）。LM Head から次トークン決定へは連鎖カウンターで同期する。
   3. `HipBackboneOnly`: 貪欲以外等はバックボーンのみ MCU 実行し、出力層を通常 HIP 経路へ委譲
 - **自律複数歩ループ（`SHELF_MCU_BATCH_BURST`, 既定 16 / 上限 32）**: `shelf_gpu_mcu_qwen4_35b_batch_decode_loop_step` が各歩末尾で argmax 確定・出力リング書込・次歩のトークン／位置／PLE 履歴更新を 1 CTA で実行し、`kMcuNodeMtpLoopBranch` でループバックする。いずれかの行が EOS・生成上限・KV 予約上限・デバイスエラーに到達した時点で全行を安全に停止する。
 - **欠番スロット分離と Banker ページ予約**:

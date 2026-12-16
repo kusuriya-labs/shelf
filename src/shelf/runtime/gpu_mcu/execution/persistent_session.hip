@@ -306,6 +306,14 @@ Status GpuMcuPersistentSession::ensure_started(hipStream_t reset_stream, bool* s
     if (const Status wait_st = wait_stream(st_stream, 10000u); !wait_st.ok()) {
         return wait_st;
     }
+    // 停止したワーカーキューを再利用する前に、制御 CTA が常駐していない
+    // 状態でシステムバリアの完了と退役を確認する。未完了のまま世代を進めない。
+    if (host_epoch_ != 0u || needs_post_start_kick_) {
+        if (const Status ready = substrate_.queue.drain_after_producer_stop(1000u); !ready.ok()) {
+            substrate_.worker_stop_failed = true;
+            return ready;
+        }
+    }
     const Status st = controller_.start_resident(&substrate_.queue);
     if (!st.ok()) return st;
     needs_post_start_kick_ = true;
