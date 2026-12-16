@@ -112,6 +112,7 @@ struct ComputeOptions {
         shelf::runtime::SpecBudgetPolicy::Auto;
     bool ngram = false;
     bool no_ngram = false;
+    bool no_vision = false;
     unsigned long ngram_drafts = 15;
     unsigned long ngram_min_match = 0;
     unsigned long ngram_max_match = 32;

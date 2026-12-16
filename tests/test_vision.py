@@ -30,13 +30,21 @@ from serverlib.openai_protocol import (  # noqa: E402
 )
 from serverlib.vision_encoder import (  # noqa: E402
     MM_HEADER_STRUCT,
+    MM_HEADER_V2_STRUCT,
     MM_PAYLOAD_MAGIC,
+    MM_PAYLOAD_V2_MAGIC,
+    MM_PAYLOAD_V2_VERSION,
     MM_PAYLOAD_VERSION,
+    Qwen4VisionEncoder,
+    VisionConfig,
     compute_mrope_positions,
+    float32_to_bf16_u16,
     parse_data_url_image,
     preprocess_images,
+    preprocess_images_numpy,
     smart_resize,
     write_mm_payload,
+    write_mm_payload_v2,
 )
 
 
@@ -182,6 +190,64 @@ class VisionProtocolAndMathTests(unittest.TestCase):
             finally:
                 if os.path.exists(path):
                     os.unlink(path)
+
+    def test_numpy_preprocess_bf16_and_shlfmm02_format(self):
+        img1 = Image.new("RGB", (512, 512), (200, 10, 10))
+        draw1 = ImageDraw.Draw(img1)
+        draw1.ellipse((80, 80, 240, 240), fill=(10, 200, 20))
+        img2 = Image.new("RGB", (320, 256), (30, 40, 220))
+
+        pv_pt, grids_pt = preprocess_images([img1, img2])
+        pv_np, grids_np = preprocess_images_numpy([img1, img2])
+        self.assertEqual(grids_np, grids_pt)
+        np.testing.assert_allclose(pv_np, pv_pt.numpy(), rtol=1e-6, atol=1e-6)
+
+        bf16_np = float32_to_bf16_u16(pv_np)
+        bf16_pt = pv_pt.to(torch.bfloat16).view(torch.uint16).numpy()
+        np.testing.assert_array_equal(bf16_np, bf16_pt)
+
+        # Verify SHLFMM02 binary payload header & exact byte length
+        vcfg = VisionConfig(
+            depth=27, hidden_size=1152, intermediate_size=4304, num_heads=16,
+            num_position_embeddings=2304, out_hidden_size=2048, patch_size=16,
+            spatial_merge_size=2, temporal_patch_size=2, in_channels=3,
+            image_token_id=248056, vision_start_token_id=248053,
+            vision_end_token_id=248054, mrope_section=(11, 11, 10),
+            min_pixels=65536, max_pixels=1003520,
+            image_mean=(0.5, 0.5, 0.5), image_std=(0.5, 0.5, 0.5),
+        )
+        enc = Qwen4VisionEncoder("/nonexistent", vcfg, gpu_mode=True)
+        res = enc.encode_pil_images([img1, img2])
+        self.assertIsNone(res.image_embeds)
+        self.assertIsNotNone(res.pixel_values_bf16_u16)
+        self.assertEqual(res.tokens_per_image, [256, 80])
+
+        prompt_ids = [1, 248053, 248056, 248054, 10, 248053, 248056, 248054, 20]
+        expanded, path, delta = enc.expand_prompt_and_write_payload(prompt_ids, res)
+        try:
+            self.assertEqual(len(expanded), 7 + 256 + 80)
+            raw = Path(path).read_bytes()
+            hdr = MM_HEADER_V2_STRUCT.unpack_from(raw, 0)
+            self.assertEqual(hdr[0], MM_PAYLOAD_V2_MAGIC)
+            self.assertEqual(hdr[1], MM_PAYLOAD_V2_VERSION)
+            self.assertEqual(hdr[2], 336)
+            self.assertEqual(hdr[3], 2048)
+            self.assertEqual(hdr[4], len(expanded))
+            self.assertEqual(hdr[5:8], (11, 11, 10))
+            self.assertEqual(hdr[8], 2)
+            self.assertEqual(hdr[9], int(bf16_np.shape[0]))
+            self.assertEqual(hdr[10], 1536)
+            expected_len = (
+                MM_HEADER_V2_STRUCT.size
+                + 336 * 4
+                + 3 * len(expanded) * 4
+                + 2 * 3 * 4
+                + int(bf16_np.shape[0]) * 1536 * 2
+            )
+            self.assertEqual(len(raw), expected_len)
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
 
 
 if __name__ == "__main__":

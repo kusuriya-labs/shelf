@@ -93,6 +93,7 @@ class ComputeCapabilities:
     prefix_cache_host_bytes: Optional[int] = None
     max_seq_len: Optional[int] = None
     systemone: bool = False
+    vision_gpu: bool = False
     clef_max_prompt_tokens: Optional[int] = None
     clef_max_questions: Optional[int] = None
     clef_max_options: Optional[int] = None
@@ -125,6 +126,7 @@ class ComputeCapabilities:
             prefix_cache_host_bytes=host_bytes,
             max_seq_len=max_seq_len,
             systemone=caps.get("systemone") is True,
+            vision_gpu=caps.get("vision_gpu") is True,
             clef_max_prompt_tokens=clef_prompt or None,
             clef_max_questions=clef_questions or None,
             clef_max_options=clef_options or None,

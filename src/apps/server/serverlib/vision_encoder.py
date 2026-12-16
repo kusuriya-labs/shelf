@@ -30,20 +30,25 @@ from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
 from PIL import Image, UnidentifiedImageError
 
-try:
-    from safetensors import safe_open
-    from safetensors.torch import save_file as save_safetensors
-except ImportError:  # pragma: no cover
-    safe_open = None
-    save_safetensors = None
+
+def _require_torch():
+    import torch
+    import torch.nn.functional as F
+    return torch, F
 
 
-# Binary payload header (40 bytes):
+def _require_safetensors():
+    try:
+        from safetensors import safe_open
+        from safetensors.torch import save_file as save_safetensors
+        return safe_open, save_safetensors
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError("safetensors package is required for CPU Qwen4 vision fallback") from exc
+
+
+# Binary payload v1 header (40 bytes, precomputed BF16 embeddings):
 #   magic[8]          = b"SHLFMM01"
 #   version           = uint32 (1)
 #   num_embeds        = uint32
@@ -54,6 +59,20 @@ except ImportError:  # pragma: no cover
 MM_PAYLOAD_MAGIC = b"SHLFMM01"
 MM_PAYLOAD_VERSION = 1
 MM_HEADER_STRUCT = struct.Struct("<8sIIIIIIII")
+
+# Binary payload v2 header (48 bytes, raw BF16 patches for native GPU ViT):
+#   magic[8]          = b"SHLFMM02"
+#   version           = uint32 (2)
+#   num_embeds        = uint32
+#   hidden_size       = uint32
+#   seq_len           = uint32
+#   mrope_section[3]  = 3 * uint32 (e.g. 11, 11, 10)
+#   num_images        = uint32
+#   num_patches       = uint32
+#   patch_dim         = uint32 (e.g. 1536)
+MM_PAYLOAD_V2_MAGIC = b"SHLFMM02"
+MM_PAYLOAD_V2_VERSION = 2
+MM_HEADER_V2_STRUCT = struct.Struct("<8sIIIIIIIIII")
 
 INT8_FIXED_S0 = 4.0 * 887.0 / 131072.0
 EXL3_MUL24_MULT = 0xDCD12D
@@ -74,11 +93,12 @@ _DATA_URL_RE = re.compile(
     re.DOTALL,
 )
 
-_HADAMARD_128: torch.Tensor | None = None
+_HADAMARD_128: Any = None
 _HADAMARD_LOCK = threading.Lock()
 
 
-def _get_hadamard_128() -> torch.Tensor:
+def _get_hadamard_128():
+    torch, _ = _require_torch()
     global _HADAMARD_128
     if _HADAMARD_128 is None:
         with _HADAMARD_LOCK:
@@ -94,12 +114,13 @@ def _get_hadamard_128() -> torch.Tensor:
 
 
 def dequant_exl3_cpu(
-    trellis: torch.Tensor,
-    suh: torch.Tensor,
-    svh: torch.Tensor,
+    trellis,
+    suh,
+    svh,
     mul1: int = EXL3_MUL24_MULT,
-) -> torch.Tensor:
+):
     """Dequantize an EXL3-INT8 mul24 trellis weight on CPU -> [out_features, in_features] float32."""
+    torch, _ = _require_torch()
     if (int(mul1) & 0xFFFFFFFF) != EXL3_MUL24_MULT:
         raise ValueError(
             f"Unsupported EXL3 mul1 multiplier {int(mul1) & 0xFFFFFFFF:#x}; "
@@ -221,7 +242,16 @@ def smart_resize(
     return int(h_bar), int(w_bar)
 
 
-def preprocess_images(
+def float32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
+    """Convert finite float32 NumPy array to IEEE-754 BF16 uint16 (round-to-nearest-even)."""
+    a = np.ascontiguousarray(arr, dtype=np.float32)
+    u32 = a.view(np.uint32)
+    lsb = (u32 >> np.uint32(16)) & np.uint32(1)
+    rounded = u32 + (np.uint32(0x7FFF) + lsb)
+    return np.ascontiguousarray((rounded >> np.uint32(16)).astype("<u2"))
+
+
+def preprocess_images_numpy(
     images: Sequence[Image.Image],
     *,
     patch_size: int = 16,
@@ -231,16 +261,13 @@ def preprocess_images(
     max_pixels: int = DEFAULT_MAX_PIXELS,
     image_mean: Sequence[float] = (0.5, 0.5, 0.5),
     image_std: Sequence[float] = (0.5, 0.5, 0.5),
-) -> tuple[torch.Tensor, list[tuple[int, int, int]]]:
-    """Preprocess RGB PIL images into Qwen4 ``pixel_values`` and ``grid_thw``.
-
-    Matches ``Qwen2VLImageProcessor._preprocess`` bit-for-bit in layout order.
-    """
+) -> tuple[np.ndarray, list[tuple[int, int, int]]]:
+    """Pure-NumPy Qwen4 image preprocessing (ZERO PyTorch import)."""
     factor = patch_size * merge_size
-    mean = torch.tensor(image_mean, dtype=torch.float32).view(3, 1, 1)
-    std = torch.tensor(image_std, dtype=torch.float32).view(3, 1, 1)
+    mean = np.asarray(image_mean, dtype=np.float32).reshape(3, 1, 1)
+    std = np.asarray(image_std, dtype=np.float32).reshape(3, 1, 1)
 
-    patch_chunks: list[torch.Tensor] = []
+    patch_chunks: list[np.ndarray] = []
     grids: list[tuple[int, int, int]] = []
 
     for img in images:
@@ -251,13 +278,12 @@ def preprocess_images(
         )
         if (rw, rh) != (w, h):
             rgb = rgb.resize((rw, rh), resample=Image.Resampling.BICUBIC)
-        arr = np.asarray(rgb, dtype=np.float32)  # [H, W, 3]
-        tensor = torch.from_numpy(arr).permute(2, 0, 1) / 255.0  # [3, H, W]
-        tensor = (tensor - mean) / std
+        arr = np.asarray(rgb, dtype=np.float32).transpose(2, 0, 1) / np.float32(255.0)
+        arr = (arr - mean) / std
 
         grid_h = rh // patch_size
         grid_w = rw // patch_size
-        patches = tensor.reshape(
+        patches = arr.reshape(
             3,
             grid_h // merge_size,
             merge_size,
@@ -267,22 +293,50 @@ def preprocess_images(
             patch_size,
         )
         # [grid_h//m, grid_w//m, m, m, C, patch, patch]
-        patches = patches.permute(1, 4, 2, 5, 0, 3, 6)
+        patches = patches.transpose(1, 4, 2, 5, 0, 3, 6)
         # Expand temporal dimension (T=2 identical frames for still images)
-        flatten_patches = (
-            patches.unsqueeze(5)
-            .expand(-1, -1, -1, -1, -1, temporal_patch_size, -1, -1)
-            .reshape(
+        expanded = np.broadcast_to(
+            patches[:, :, :, :, :, None, :, :],
+            patches.shape[:5] + (temporal_patch_size,) + patches.shape[5:],
+        )
+        flatten_patches = np.ascontiguousarray(
+            expanded.reshape(
                 grid_h * grid_w,
                 3 * temporal_patch_size * patch_size * patch_size,
-            )
-            .contiguous()
+            ),
+            dtype=np.float32,
         )
         patch_chunks.append(flatten_patches)
         grids.append((1, grid_h, grid_w))
 
-    pixel_values = torch.cat(patch_chunks, dim=0)
-    return pixel_values, grids
+    pixel_values = np.concatenate(patch_chunks, axis=0) if len(patch_chunks) > 1 else patch_chunks[0]
+    return np.ascontiguousarray(pixel_values, dtype=np.float32), grids
+
+
+def preprocess_images(
+    images: Sequence[Image.Image],
+    *,
+    patch_size: int = 16,
+    temporal_patch_size: int = 2,
+    merge_size: int = 2,
+    min_pixels: int = DEFAULT_MIN_PIXELS,
+    max_pixels: int = DEFAULT_MAX_PIXELS,
+    image_mean: Sequence[float] = (0.5, 0.5, 0.5),
+    image_std: Sequence[float] = (0.5, 0.5, 0.5),
+):
+    """Preprocess RGB PIL images into Qwen4 ``pixel_values`` torch.Tensor and ``grid_thw``."""
+    torch, _ = _require_torch()
+    pv_np, grids = preprocess_images_numpy(
+        images,
+        patch_size=patch_size,
+        temporal_patch_size=temporal_patch_size,
+        merge_size=merge_size,
+        min_pixels=min_pixels,
+        max_pixels=max_pixels,
+        image_mean=image_mean,
+        image_std=image_std,
+    )
+    return torch.from_numpy(pv_np), grids
 
 
 def compute_mrope_positions(
@@ -364,15 +418,76 @@ def compute_mrope_positions(
     return pos_3d, np.asarray(embed_positions, dtype=np.uint32), int(mrope_delta)
 
 
+def write_mm_payload_v2(
+    *,
+    embed_positions: np.ndarray,
+    pos_3d: np.ndarray,
+    grid_thw: Sequence[tuple[int, int, int]],
+    pixel_values_bf16_u16: np.ndarray,
+    hidden_size: int = 2048,
+    mrope_section: tuple[int, int, int] = (11, 11, 10),
+    shm_dir: str = "/dev/shm",
+) -> str:
+    """Serialize raw BF16 patches + grid_thw + 3D M-RoPE positions (SHLFMM02) for native GPU ViT."""
+    if pos_3d.ndim != 2 or pos_3d.shape[0] != 3:
+        raise ValueError(f"pos_3d must have shape (3, seq_len), got {pos_3d.shape}")
+    if pixel_values_bf16_u16.ndim != 2:
+        raise ValueError(f"pixel_values_bf16_u16 must be 2D, got {pixel_values_bf16_u16.shape}")
+    seq_len = int(pos_3d.shape[1])
+    num_embeds = int(embed_positions.shape[0])
+    num_images = len(grid_thw)
+    num_patches = int(pixel_values_bf16_u16.shape[0])
+    patch_dim = int(pixel_values_bf16_u16.shape[1])
+
+    header = MM_HEADER_V2_STRUCT.pack(
+        MM_PAYLOAD_V2_MAGIC,
+        MM_PAYLOAD_V2_VERSION,
+        num_embeds,
+        int(hidden_size),
+        seq_len,
+        int(mrope_section[0]),
+        int(mrope_section[1]),
+        int(mrope_section[2]),
+        num_images,
+        num_patches,
+        patch_dim,
+    )
+    pos_u32 = np.ascontiguousarray(embed_positions, dtype="<u4")
+    mrope_u32 = np.ascontiguousarray(pos_3d, dtype="<u4")
+    grid_u32 = np.ascontiguousarray(np.asarray(grid_thw, dtype="<u4").reshape(-1))
+    pix_u16 = np.ascontiguousarray(pixel_values_bf16_u16, dtype="<u2")
+
+    target_dir = shm_dir if os.path.isdir(shm_dir) and os.access(shm_dir, os.W_OK) else "/tmp"
+    path = os.path.join(target_dir, f"shelf_mm_{uuid.uuid4().hex}.bin")
+    tmp_path = path + ".tmp"
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(header)
+            f.write(pos_u32.tobytes())
+            f.write(mrope_u32.tobytes())
+            f.write(grid_u32.tobytes())
+            f.write(pix_u16.tobytes())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return path
+
+
 def write_mm_payload(
     *,
     embed_positions: np.ndarray,
     pos_3d: np.ndarray,
-    embeds_bf16: torch.Tensor,
+    embeds_bf16,
     mrope_section: tuple[int, int, int] = (11, 11, 10),
     shm_dir: str = "/dev/shm",
 ) -> str:
-    """Serialize multimodal embeddings + 3D M-RoPE positions to a binary SHM file."""
+    """Serialize multimodal embeddings + 3D M-RoPE positions (SHLFMM01) to a binary SHM file."""
+    torch, _ = _require_torch()
     if pos_3d.ndim != 2 or pos_3d.shape[0] != 3:
         raise ValueError(f"pos_3d must have shape (3, seq_len), got {pos_3d.shape}")
     seq_len = int(pos_3d.shape[1])
@@ -529,13 +644,18 @@ def _find_visual_shard_paths(model_dir: str) -> dict[str, Path]:
                 return found
         except Exception:
             pass
-    if safe_open is None:
-        return {}
     found: dict[str, Path] = {}
     for shard in sorted(root.glob("model*.safetensors")):
         try:
-            with safe_open(str(shard), framework="pt") as f:
-                for k in f.keys():
+            with open(shard, "rb") as f:
+                raw_len = f.read(8)
+                if len(raw_len) < 8:
+                    continue
+                hlen = struct.unpack("<Q", raw_len)[0]
+                if hlen == 0 or hlen > 128 * 1024 * 1024:
+                    continue
+                hdr = json.loads(f.read(hlen))
+                for k in hdr.keys():
                     if k.startswith("model.visual."):
                         found[k] = shard
         except Exception:
@@ -559,10 +679,10 @@ def _vision_cache_path(model_dir: str, shard_paths: Sequence[Path]) -> Path:
 def extract_or_load_vision_weights(
     model_dir: str,
     vcfg: VisionConfig,
-) -> dict[str, torch.Tensor]:
+) -> dict[str, Any]:
     """Load cached BF16 vision weights on CPU, extracting from EXL3 shards once if needed."""
-    if safe_open is None or save_safetensors is None:
-        raise RuntimeError("safetensors package is required for Qwen4 vision support")
+    torch, _ = _require_torch()
+    safe_open, save_safetensors = _require_safetensors()
     key_to_shard = _find_visual_shard_paths(model_dir)
     if not key_to_shard:
         raise RuntimeError(f"No model.visual.* weights found in {model_dir}")
@@ -680,18 +800,14 @@ def extract_or_load_vision_weights(
         handles.clear()
 
 
-def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+def _rotate_half(x):
+    torch, _ = _require_torch()
     x1 = x[..., : x.shape[-1] // 2]
     x2 = x[..., x.shape[-1] // 2 :]
     return torch.cat((-x2, x1), dim=-1)
 
 
-def _apply_rotary_pos_emb_vision(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _apply_rotary_pos_emb_vision(q, k, cos, sin):
     orig_dtype = q.dtype
     qf, kf = q.float(), k.float()
     cos_u = cos.unsqueeze(-2).float()
@@ -705,7 +821,8 @@ def _vision_bilinear_indices_and_weights(
     grid_thw: Sequence[tuple[int, int, int]],
     num_grid_per_side: int,
     merge_size: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
+):
+    torch, _ = _require_torch()
     side = num_grid_per_side
     idx_parts: list[list[torch.Tensor]] = [[] for _ in range(4)]
     weight_parts: list[list[torch.Tensor]] = [[] for _ in range(4)]
@@ -758,8 +875,9 @@ def _vision_bilinear_indices_and_weights(
 def _vision_position_ids(
     grid_thw: Sequence[tuple[int, int, int]],
     merge_size: int,
-) -> torch.Tensor:
-    parts: list[torch.Tensor] = []
+):
+    torch, _ = _require_torch()
+    parts = []
     for t, h, w in grid_thw:
         t, h, w = int(t), int(h), int(w)
         hpos, wpos = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
@@ -770,11 +888,11 @@ def _vision_position_ids(
     return torch.cat(parts, dim=0)
 
 
-class _Qwen4VisionTower(nn.Module):
-    """Exact CPU Qwen4 / Qwen3.5 ViT + PatchMerger."""
+class _Qwen4VisionTower:
+    """Exact CPU Qwen4 / Qwen3.5 ViT + PatchMerger (fallback when native GPU ViT is unavailable)."""
 
-    def __init__(self, vcfg: VisionConfig, weights: dict[str, torch.Tensor], dtype: torch.dtype):
-        super().__init__()
+    def __init__(self, vcfg: VisionConfig, weights: dict[str, Any], dtype):
+        torch, _ = _require_torch()
         self.vcfg = vcfg
         self.dtype = dtype
         self.num_heads = vcfg.num_heads
@@ -783,8 +901,7 @@ class _Qwen4VisionTower(nn.Module):
         self.merged_dim = vcfg.hidden_size * (vcfg.spatial_merge_size ** 2)
 
         rot_dim = self.head_dim // 2
-        inv_freq = 1.0 / (10000.0 ** (torch.arange(0, rot_dim, 2, dtype=torch.float32) / rot_dim))
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self.inv_freq = 1.0 / (10000.0 ** (torch.arange(0, rot_dim, 2, dtype=torch.float32) / rot_dim))
 
         self.patch_w = weights["patch_embed.proj.weight"].reshape(vcfg.hidden_size, -1).to(dtype).contiguous()
         self.patch_b = weights["patch_embed.proj.bias"].to(dtype).contiguous()
@@ -814,12 +931,19 @@ class _Qwen4VisionTower(nn.Module):
         self.merger_fc2_w = weights["merger.linear_fc2.weight"].to(dtype).contiguous()
         self.merger_fc2_b = weights["merger.linear_fc2.bias"].to(dtype).contiguous()
 
-    @torch.inference_mode()
+    def __call__(self, pixel_values, grid_thw: Sequence[tuple[int, int, int]]):
+        return self.forward(pixel_values, grid_thw)
+
     def forward(
         self,
-        pixel_values: torch.Tensor,
+        pixel_values,
         grid_thw: Sequence[tuple[int, int, int]],
-    ) -> torch.Tensor:
+    ):
+        torch, F = _require_torch()
+        with torch.inference_mode():
+            return self._forward_impl(pixel_values, grid_thw, torch, F)
+
+    def _forward_impl(self, pixel_values, grid_thw, torch, F):
         hidden_states = F.linear(pixel_values.to(self.dtype), self.patch_w, self.patch_b)
 
         b_idx, b_w = _vision_bilinear_indices_and_weights(
@@ -883,22 +1007,28 @@ class _Qwen4VisionTower(nn.Module):
 
 @dataclass
 class EncodedVisionResult:
-    image_embeds: torch.Tensor
+    image_embeds: Any
     grid_thw: list[tuple[int, int, int]]
     tokens_per_image: list[int]
     encode_ms: float
+    pixel_values_bf16_u16: np.ndarray | None = None
 
 
 class Qwen4VisionEncoder:
-    """Lazy-loaded, thread-safe CPU vision encoder for Qwen4 checkpoints."""
+    """Qwen4 vision frontend: lightweight PIL+NumPy (gpu_mode=True) or lazy CPU ViT fallback."""
 
-    def __init__(self, model_dir: str, config: VisionConfig, dtype: torch.dtype | None = None):
+    def __init__(
+        self,
+        model_dir: str,
+        config: VisionConfig,
+        dtype=None,
+        *,
+        gpu_mode: bool = False,
+    ):
         self.model_dir = model_dir
         self.config = config
-        if dtype is None:
-            env_dt = (os.environ.get("SHELF_VISION_DTYPE") or "bf16").lower()
-            dtype = torch.float32 if env_dt in ("fp32", "float32", "f32") else torch.bfloat16
-        self.dtype = dtype
+        self.gpu_mode = bool(gpu_mode)
+        self._explicit_dtype = dtype
         self._lock = threading.Lock()
         self._tower: _Qwen4VisionTower | None = None
 
@@ -907,14 +1037,42 @@ class Qwen4VisionEncoder:
             return self._tower
         with self._lock:
             if self._tower is None:
+                torch, _ = _require_torch()
+                dt = self._explicit_dtype
+                if dt is None:
+                    env_dt = (os.environ.get("SHELF_VISION_DTYPE") or "bf16").lower()
+                    dt = torch.float32 if env_dt in ("fp32", "float32", "f32") else torch.bfloat16
                 weights = extract_or_load_vision_weights(self.model_dir, self.config)
-                self._tower = _Qwen4VisionTower(self.config, weights, self.dtype)
+                self._tower = _Qwen4VisionTower(self.config, weights, dt)
         return self._tower
 
     def encode_pil_images(self, images: Sequence[Image.Image]) -> EncodedVisionResult:
         if not images:
             raise ValueError("images list must be non-empty")
         t0 = time.perf_counter()
+        m2 = self.config.spatial_merge_size ** 2
+        if self.gpu_mode:
+            pv_f32, grids = preprocess_images_numpy(
+                images,
+                patch_size=self.config.patch_size,
+                temporal_patch_size=self.config.temporal_patch_size,
+                merge_size=self.config.spatial_merge_size,
+                min_pixels=self.config.min_pixels,
+                max_pixels=self.config.max_pixels,
+                image_mean=self.config.image_mean,
+                image_std=self.config.image_std,
+            )
+            pv_bf16_u16 = float32_to_bf16_u16(pv_f32)
+            ms = (time.perf_counter() - t0) * 1000.0
+            tokens_per_image = [(t * h * w) // m2 for t, h, w in grids]
+            return EncodedVisionResult(
+                image_embeds=None,
+                grid_thw=grids,
+                tokens_per_image=tokens_per_image,
+                encode_ms=ms,
+                pixel_values_bf16_u16=pv_bf16_u16,
+            )
+
         tower = self.ensure_loaded()
         pixel_values, grids = preprocess_images(
             images,
@@ -928,7 +1086,6 @@ class Qwen4VisionEncoder:
         )
         embeds = tower(pixel_values, grids)
         ms = (time.perf_counter() - t0) * 1000.0
-        m2 = self.config.spatial_merge_size ** 2
         tokens_per_image = [(t * h * w) // m2 for t, h, w in grids]
         return EncodedVisionResult(
             image_embeds=embeds,
@@ -971,10 +1128,20 @@ class Qwen4VisionEncoder:
             image_token_id=img_tok,
             spatial_merge_size=self.config.spatial_merge_size,
         )
-        payload_path = write_mm_payload(
-            embed_positions=embed_positions,
-            pos_3d=pos_3d,
-            embeds_bf16=encoded.image_embeds,
-            mrope_section=self.config.mrope_section,
-        )
+        if encoded.pixel_values_bf16_u16 is not None:
+            payload_path = write_mm_payload_v2(
+                embed_positions=embed_positions,
+                pos_3d=pos_3d,
+                grid_thw=encoded.grid_thw,
+                pixel_values_bf16_u16=encoded.pixel_values_bf16_u16,
+                hidden_size=self.config.out_hidden_size,
+                mrope_section=self.config.mrope_section,
+            )
+        else:
+            payload_path = write_mm_payload(
+                embed_positions=embed_positions,
+                pos_3d=pos_3d,
+                embeds_bf16=encoded.image_embeds,
+                mrope_section=self.config.mrope_section,
+            )
         return expanded, payload_path, mrope_delta

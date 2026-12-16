@@ -580,6 +580,8 @@ def build_compute_argv(opts) -> list[str]:
         argv += ["--spec-budget-policy", opts.spec_budget_policy]
     single_gpu_mtp = (resolved_mtp and opts.tensor_parallel == 1 and
                       opts.expert_parallel == 1 and opts.pipeline_parallel == 1)
+    if getattr(opts, "no_vision", False) or os.environ.get("SHELF_DISABLE_VISION") == "1":
+        argv.append("--no-vision")
     if opts.no_ngram:
         argv.append("--no-ngram")
     elif opts.ngram or single_gpu_mtp:
@@ -1772,14 +1774,23 @@ async def _serve(opts) -> int:
             _log(f"PLaMo EXL3 prefill warmup: {time.monotonic() - started:.2f}s")
 
     vision_encoder = None
+    vision_backend = None
     if not getattr(opts, "no_vision", False) and os.environ.get("SHELF_DISABLE_VISION") != "1":
         vcfg = detect_vision_config(opts.model_dir)
         if vcfg is not None:
-            vision_encoder = Qwen4VisionEncoder(opts.model_dir, vcfg)
-            _log(
-                f"Vision sidecar enabled (CPU, zero VRAM, max_pixels={vcfg.max_pixels}, "
-                f"mrope_section={list(vcfg.mrope_section)})"
-            )
+            vision_gpu = bool(getattr(compute.capabilities, "vision_gpu", False))
+            vision_encoder = Qwen4VisionEncoder(opts.model_dir, vcfg, gpu_mode=vision_gpu)
+            vision_backend = "gpu_hip" if vision_gpu else "cpu"
+            if vision_gpu:
+                _log(
+                    f"Vision enabled (native GPU HIP, max_pixels={vcfg.max_pixels}, "
+                    f"mrope_section={list(vcfg.mrope_section)})"
+                )
+            else:
+                _log(
+                    f"Vision sidecar enabled (CPU, zero VRAM, max_pixels={vcfg.max_pixels}, "
+                    f"mrope_section={list(vcfg.mrope_section)})"
+                )
 
     service = ChatService(
         processor=processor,
@@ -1932,6 +1943,8 @@ async def _serve(opts) -> int:
         "prefix_cache_checkpoints_display": prefix_checkpoints_display,
         "prefix_cache_host_bytes": resolved_prefix_host_bytes,
         "prefix_cache_save_interval": opts.prefix_cache_save_interval,
+        "vision": vision_encoder is not None,
+        "vision_backend": vision_backend,
         "speculative": speculative,
         "speculative_mode": (
             "explicit"

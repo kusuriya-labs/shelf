@@ -7,6 +7,7 @@
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/clef_head.h>
+#include "shelf/models/qwen4/vision/vision_encoder.h" 
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/models/tp_group.h>
 #include <shelf/runtime/continuous_batcher.h>
@@ -53,6 +54,7 @@ struct ComputeSession::Impl {
     std::optional<runtime::PrefixCache> prefix_cache_;
     std::string prefix_cache_error_;
     std::unique_ptr<models::ClefHeadSession> clef_head_;
+    std::unique_ptr<models::qwen4::vision::VisionEncoder> vision_encoder_;
 
     runtime::LocalRuntime& local_runtime() {
         if (pp_coordinator_ != nullptr) {

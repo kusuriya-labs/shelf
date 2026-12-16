@@ -347,6 +347,16 @@ struct MtpRequest {
     runtime::SpecSessionBudgetState budget_state{};
 };
 
+struct ScopedDeviceBuffer {
+    void* ptr = nullptr;
+    ~ScopedDeviceBuffer() {
+        if (ptr != nullptr) (void)hipFree(ptr);
+    }
+    ScopedDeviceBuffer() = default;
+    ScopedDeviceBuffer(const ScopedDeviceBuffer&) = delete;
+    ScopedDeviceBuffer& operator=(const ScopedDeviceBuffer&) = delete;
+};
+
 struct MmPrefillPayload {
     uint32_t num_embeds = 0u;
     uint32_t hidden_size = 0u;
@@ -355,6 +365,14 @@ struct MmPrefillPayload {
     std::vector<uint32_t> embed_positions;
     std::vector<uint32_t> pos_3d;  // [3 * seq_len]: T, H, W
     std::vector<bf16_t> embeds_bf16;
+    // SHLFMM02 (native GPU ViT raw patches -> embeds_bf16_dev):
+    bool needs_gpu_encode = false;
+    uint32_t num_images = 0u;
+    uint32_t num_patches = 0u;
+    uint32_t patch_dim = 0u;
+    std::vector<uint32_t> grid_thw;         // [3 * num_images]
+    std::vector<bf16_t> pixel_values_bf16;  // [num_patches * patch_dim]
+    ScopedDeviceBuffer embeds_bf16_dev;     // [num_embeds * hidden_size] BF16 on GPU
 };
 
 bool load_mm_prefill_payload(const std::string& path,
@@ -368,83 +386,149 @@ bool load_mm_prefill_payload(const std::string& path,
         return false;
     }
     const std::streamsize total_bytes = f.tellg();
-    constexpr std::size_t kHeaderBytes = 40u;
-    if (total_bytes < static_cast<std::streamsize>(kHeaderBytes)) {
+    if (total_bytes < 40) {
         error_out = "mm_payload file truncated (header)";
         return false;
     }
     f.seekg(0);
     char magic[8]{};
-    uint32_t hdr[8]{};
-    if (!f.read(magic, 8) || !f.read(reinterpret_cast<char*>(hdr), 32)) {
-        error_out = "failed reading mm_payload header";
+    if (!f.read(magic, 8)) {
+        error_out = "failed reading mm_payload magic";
         return false;
     }
-    if (std::memcmp(magic, "SHLFMM01", 8) != 0) {
+
+    const bool is_v1 = (std::memcmp(magic, "SHLFMM01", 8) == 0);
+    const bool is_v2 = (std::memcmp(magic, "SHLFMM02", 8) == 0);
+    if (!is_v1 && !is_v2) {
         error_out = "invalid mm_payload magic";
         return false;
     }
-    const uint32_t version = hdr[0];
-    const uint32_t num_embeds = hdr[1];
-    const uint32_t hidden_size = hdr[2];
-    const uint32_t seq_len = hdr[3];
-    if (version != 1u) {
-        error_out = "unsupported mm_payload version";
-        return false;
-    }
-    if (seq_len != expected_seq_len) {
-        error_out = "mm_payload seq_len mismatch";
-        return false;
-    }
-    if (hidden_size != expected_hidden_size || hidden_size == 0u) {
-        error_out = "mm_payload hidden_size mismatch";
-        return false;
-    }
-    if (num_embeds > seq_len) {
-        error_out = "mm_payload num_embeds exceeds seq_len";
-        return false;
-    }
-    const uint64_t pos_bytes = static_cast<uint64_t>(num_embeds) * sizeof(uint32_t);
-    const uint64_t mrope_bytes = static_cast<uint64_t>(3u) * seq_len * sizeof(uint32_t);
-    const uint64_t emb_bytes = static_cast<uint64_t>(num_embeds) * hidden_size * sizeof(bf16_t);
-    const uint64_t expected_bytes = kHeaderBytes + pos_bytes + mrope_bytes + emb_bytes;
-    if (static_cast<uint64_t>(total_bytes) != expected_bytes) {
-        error_out = "mm_payload size mismatch";
-        return false;
-    }
-    out.num_embeds = num_embeds;
-    out.hidden_size = hidden_size;
-    out.seq_len = seq_len;
-    out.mrope_section[0] = hdr[4];
-    out.mrope_section[1] = hdr[5];
-    out.mrope_section[2] = hdr[6];
-    out.embed_positions.resize(num_embeds);
-    out.pos_3d.resize(static_cast<std::size_t>(3u) * seq_len);
-    out.embeds_bf16.resize(static_cast<std::size_t>(num_embeds) * hidden_size);
-    if ((pos_bytes > 0u && !f.read(reinterpret_cast<char*>(out.embed_positions.data()), pos_bytes)) ||
-        (mrope_bytes > 0u && !f.read(reinterpret_cast<char*>(out.pos_3d.data()), mrope_bytes)) ||
-        (emb_bytes > 0u && !f.read(reinterpret_cast<char*>(out.embeds_bf16.data()), emb_bytes))) {
-        error_out = "failed reading mm_payload body";
-        return false;
+
+    if (is_v1) {
+        constexpr std::size_t kHeaderBytes = 40u;
+        uint32_t hdr[8]{};
+        if (!f.read(reinterpret_cast<char*>(hdr), 32)) {
+            error_out = "failed reading mm_payload header";
+            return false;
+        }
+        const uint32_t version = hdr[0];
+        const uint32_t num_embeds = hdr[1];
+        const uint32_t hidden_size = hdr[2];
+        const uint32_t seq_len = hdr[3];
+        if (version != 1u) {
+            error_out = "unsupported mm_payload version";
+            return false;
+        }
+        if (seq_len != expected_seq_len) {
+            error_out = "mm_payload seq_len mismatch";
+            return false;
+        }
+        if (hidden_size != expected_hidden_size || hidden_size == 0u) {
+            error_out = "mm_payload hidden_size mismatch";
+            return false;
+        }
+        if (num_embeds > seq_len) {
+            error_out = "mm_payload num_embeds exceeds seq_len";
+            return false;
+        }
+        const uint64_t pos_bytes = static_cast<uint64_t>(num_embeds) * sizeof(uint32_t);
+        const uint64_t mrope_bytes = static_cast<uint64_t>(3u) * seq_len * sizeof(uint32_t);
+        const uint64_t emb_bytes = static_cast<uint64_t>(num_embeds) * hidden_size * sizeof(bf16_t);
+        const uint64_t expected_bytes = kHeaderBytes + pos_bytes + mrope_bytes + emb_bytes;
+        if (static_cast<uint64_t>(total_bytes) != expected_bytes) {
+            error_out = "mm_payload size mismatch";
+            return false;
+        }
+        out.num_embeds = num_embeds;
+        out.hidden_size = hidden_size;
+        out.seq_len = seq_len;
+        out.mrope_section[0] = hdr[4];
+        out.mrope_section[1] = hdr[5];
+        out.mrope_section[2] = hdr[6];
+        out.needs_gpu_encode = false;
+        out.embed_positions.resize(num_embeds);
+        out.pos_3d.resize(static_cast<std::size_t>(3u) * seq_len);
+        out.embeds_bf16.resize(static_cast<std::size_t>(num_embeds) * hidden_size);
+        if ((pos_bytes > 0u && !f.read(reinterpret_cast<char*>(out.embed_positions.data()), pos_bytes)) ||
+            (mrope_bytes > 0u && !f.read(reinterpret_cast<char*>(out.pos_3d.data()), mrope_bytes)) ||
+            (emb_bytes > 0u && !f.read(reinterpret_cast<char*>(out.embeds_bf16.data()), emb_bytes))) {
+            error_out = "failed reading mm_payload body";
+            return false;
+        }
+    } else {
+        // SHLFMM02: 48-byte header (8B magic + 10 * uint32)
+        constexpr std::size_t kHeaderBytes = 48u;
+        if (total_bytes < static_cast<std::streamsize>(kHeaderBytes)) {
+            error_out = "mm_payload v2 file truncated (header)";
+            return false;
+        }
+        uint32_t hdr[10]{};
+        if (!f.read(reinterpret_cast<char*>(hdr), 40)) {
+            error_out = "failed reading mm_payload v2 header";
+            return false;
+        }
+        const uint32_t version = hdr[0];
+        const uint32_t num_embeds = hdr[1];
+        const uint32_t hidden_size = hdr[2];
+        const uint32_t seq_len = hdr[3];
+        const uint32_t num_images = hdr[7];
+        const uint32_t num_patches = hdr[8];
+        const uint32_t patch_dim = hdr[9];
+        if (version != 2u) {
+            error_out = "unsupported mm_payload v2 version";
+            return false;
+        }
+        if (seq_len != expected_seq_len) {
+            error_out = "mm_payload v2 seq_len mismatch";
+            return false;
+        }
+        if (hidden_size != expected_hidden_size || hidden_size == 0u) {
+            error_out = "mm_payload v2 hidden_size mismatch";
+            return false;
+        }
+        if (num_embeds > seq_len || num_images == 0u || num_patches == 0u || patch_dim == 0u) {
+            error_out = "mm_payload v2 invalid dimensions";
+            return false;
+        }
+        const uint64_t pos_bytes = static_cast<uint64_t>(num_embeds) * sizeof(uint32_t);
+        const uint64_t mrope_bytes = static_cast<uint64_t>(3u) * seq_len * sizeof(uint32_t);
+        const uint64_t grid_bytes = static_cast<uint64_t>(3u) * num_images * sizeof(uint32_t);
+        const uint64_t pix_bytes = static_cast<uint64_t>(num_patches) * patch_dim * sizeof(bf16_t);
+        const uint64_t expected_bytes = kHeaderBytes + pos_bytes + mrope_bytes + grid_bytes + pix_bytes;
+        if (static_cast<uint64_t>(total_bytes) != expected_bytes) {
+            error_out = "mm_payload v2 size mismatch";
+            return false;
+        }
+        out.num_embeds = num_embeds;
+        out.hidden_size = hidden_size;
+        out.seq_len = seq_len;
+        out.mrope_section[0] = hdr[4];
+        out.mrope_section[1] = hdr[5];
+        out.mrope_section[2] = hdr[6];
+        out.needs_gpu_encode = true;
+        out.num_images = num_images;
+        out.num_patches = num_patches;
+        out.patch_dim = patch_dim;
+        out.embed_positions.resize(num_embeds);
+        out.pos_3d.resize(static_cast<std::size_t>(3u) * seq_len);
+        out.grid_thw.resize(static_cast<std::size_t>(3u) * num_images);
+        out.pixel_values_bf16.resize(static_cast<std::size_t>(num_patches) * patch_dim);
+        if ((pos_bytes > 0u && !f.read(reinterpret_cast<char*>(out.embed_positions.data()), pos_bytes)) ||
+            (mrope_bytes > 0u && !f.read(reinterpret_cast<char*>(out.pos_3d.data()), mrope_bytes)) ||
+            (grid_bytes > 0u && !f.read(reinterpret_cast<char*>(out.grid_thw.data()), grid_bytes)) ||
+            (pix_bytes > 0u && !f.read(reinterpret_cast<char*>(out.pixel_values_bf16.data()), pix_bytes))) {
+            error_out = "failed reading mm_payload v2 body";
+            return false;
+        }
     }
     for (uint32_t p : out.embed_positions) {
-        if (p >= seq_len) {
+        if (p >= out.seq_len) {
             error_out = "mm_payload embed position out of range";
             return false;
         }
     }
     return true;
 }
-
-struct ScopedDeviceBuffer {
-    void* ptr = nullptr;
-    ~ScopedDeviceBuffer() {
-        if (ptr != nullptr) (void)hipFree(ptr);
-    }
-    ScopedDeviceBuffer() = default;
-    ScopedDeviceBuffer(const ScopedDeviceBuffer&) = delete;
-    ScopedDeviceBuffer& operator=(const ScopedDeviceBuffer&) = delete;
-};
 
 struct MtpPendingPrefill {
     int64_t external_id = 0;
@@ -1407,63 +1491,127 @@ struct ServeController::Impl {
         bool have_mm = false;
         if (exec_status.ok() && batch_has_mm && items.size() == 1u) {
             const PrefillItem& mm_item = items[0];
-            const MtpPendingPrefill& mm_req = *mtp.pending_prefill[mm_item.pending_idx];
-            const MmPrefillPayload& pl = *mm_req.mm_payload;
-            const uint32_t take = mm_item.prompt_end - mm_item.prompt_begin;
-            std::vector<uint32_t> chunk_rows;
-            std::vector<bf16_t> chunk_embeds;
-            for (uint32_t ei = 0u; ei < pl.num_embeds; ++ei) {
-                const uint32_t p = pl.embed_positions[ei];
-                if (p >= mm_item.prompt_begin && p < mm_item.prompt_end) {
-                    chunk_rows.push_back(p - mm_item.prompt_begin);
-                    const bf16_t* src = pl.embeds_bf16.data() +
-                                        static_cast<std::size_t>(ei) * pl.hidden_size;
-                    chunk_embeds.insert(chunk_embeds.end(), src, src + pl.hidden_size);
+            MtpPendingPrefill& mm_req = *mtp.pending_prefill[mm_item.pending_idx];
+            MmPrefillPayload& pl = *mm_req.mm_payload;
+
+            if (pl.needs_gpu_encode) {
+                if (state.vision_encoder_ == nullptr) {
+                    exec_status = shelf::Status::unsupported(
+                        "SHLFMM02 payload requires native GPU vision encoder", __FILE__, __LINE__);
+                } else {
+                    const std::size_t out_bytes =
+                        static_cast<std::size_t>(pl.num_embeds) * pl.hidden_size * sizeof(bf16_t);
+                    hipError_t alloc_err = hipMalloc(&pl.embeds_bf16_dev.ptr, out_bytes);
+                    if (alloc_err != hipSuccess) {
+                        exec_status = shelf::Status::hip_error(
+                            "vision output alloc", hipGetErrorString(alloc_err), __FILE__, __LINE__);
+                    } else {
+                        double vit_ms = 0.0;
+                        exec_status = state.vision_encoder_->encode(
+                            pl.pixel_values_bf16.data(), pl.num_patches,
+                            pl.grid_thw.data(), pl.num_images,
+                            static_cast<bf16_t*>(pl.embeds_bf16_dev.ptr),
+                            state.stream(), &vit_ms);
+                        if (exec_status.ok()) {
+                            fprintf(stderr,
+                                    "VISION_GPU_ENCODE images=%u patches=%u embeds=%u encode_ms=%.2f\n",
+                                    pl.num_images, pl.num_patches, pl.num_embeds, vit_ms);
+                            fflush(stderr);
+                            std::vector<bf16_t>().swap(pl.pixel_values_bf16);
+                            pl.needs_gpu_encode = false;
+                        }
+                    }
                 }
             }
-            std::vector<uint32_t> chunk_mrope(static_cast<std::size_t>(3u) * take, 0u);
-            for (uint32_t axis = 0u; axis < 3u; ++axis) {
-                const uint32_t* src = pl.pos_3d.data() +
-                                      static_cast<std::size_t>(axis) * pl.seq_len +
-                                      mm_item.prompt_begin;
-                std::memcpy(chunk_mrope.data() + static_cast<std::size_t>(axis) * take,
-                            src, static_cast<std::size_t>(take) * sizeof(uint32_t));
-            }
-            const std::size_t mrope_bytes = chunk_mrope.size() * sizeof(uint32_t);
-            hipError_t herr = hipMalloc(&mm_mrope_dev.ptr, mrope_bytes);
-            if (herr == hipSuccess) {
-                herr = hipMemcpy(mm_mrope_dev.ptr, chunk_mrope.data(), mrope_bytes,
-                                 hipMemcpyHostToDevice);
-            }
-            if (herr == hipSuccess && !chunk_rows.empty()) {
-                const std::size_t rbytes = chunk_rows.size() * sizeof(uint32_t);
-                const std::size_t ebytes = chunk_embeds.size() * sizeof(bf16_t);
-                herr = hipMalloc(&mm_rows_dev.ptr, rbytes);
-                if (herr == hipSuccess) herr = hipMalloc(&mm_embeds_dev.ptr, ebytes);
+
+            if (exec_status.ok()) {
+                const uint32_t take = mm_item.prompt_end - mm_item.prompt_begin;
+                std::vector<uint32_t> chunk_rows;
+                std::vector<uint32_t> chunk_ei;
+                for (uint32_t ei = 0u; ei < pl.num_embeds; ++ei) {
+                    const uint32_t p = pl.embed_positions[ei];
+                    if (p >= mm_item.prompt_begin && p < mm_item.prompt_end) {
+                        chunk_rows.push_back(p - mm_item.prompt_begin);
+                        chunk_ei.push_back(ei);
+                    }
+                }
+                std::vector<uint32_t> chunk_mrope(static_cast<std::size_t>(3u) * take, 0u);
+                for (uint32_t axis = 0u; axis < 3u; ++axis) {
+                    const uint32_t* src = pl.pos_3d.data() +
+                                          static_cast<std::size_t>(axis) * pl.seq_len +
+                                          mm_item.prompt_begin;
+                    std::memcpy(chunk_mrope.data() + static_cast<std::size_t>(axis) * take,
+                                src, static_cast<std::size_t>(take) * sizeof(uint32_t));
+                }
+                const std::size_t mrope_bytes = chunk_mrope.size() * sizeof(uint32_t);
+                hipError_t herr = hipMalloc(&mm_mrope_dev.ptr, mrope_bytes);
                 if (herr == hipSuccess) {
-                    herr = hipMemcpy(mm_rows_dev.ptr, chunk_rows.data(), rbytes,
+                    herr = hipMemcpy(mm_mrope_dev.ptr, chunk_mrope.data(), mrope_bytes,
                                      hipMemcpyHostToDevice);
                 }
-                if (herr == hipSuccess) {
-                    herr = hipMemcpy(mm_embeds_dev.ptr, chunk_embeds.data(), ebytes,
-                                     hipMemcpyHostToDevice);
+                const bf16_t* direct_gpu_embeds = nullptr;
+                if (herr == hipSuccess && !chunk_rows.empty()) {
+                    const std::size_t rbytes = chunk_rows.size() * sizeof(uint32_t);
+                    herr = hipMalloc(&mm_rows_dev.ptr, rbytes);
+                    if (herr == hipSuccess) {
+                        herr = hipMemcpy(mm_rows_dev.ptr, chunk_rows.data(), rbytes,
+                                         hipMemcpyHostToDevice);
+                    }
+                    if (herr == hipSuccess && pl.embeds_bf16_dev.ptr != nullptr) {
+                        bool contiguous = true;
+                        for (std::size_t k = 1u; k < chunk_ei.size(); ++k) {
+                            if (chunk_ei[k] != chunk_ei[k - 1u] + 1u) {
+                                contiguous = false;
+                                break;
+                            }
+                        }
+                        if (contiguous) {
+                            direct_gpu_embeds = static_cast<const bf16_t*>(pl.embeds_bf16_dev.ptr) +
+                                static_cast<std::size_t>(chunk_ei[0]) * pl.hidden_size;
+                        } else {
+                            const std::size_t row_bytes = static_cast<std::size_t>(pl.hidden_size) * sizeof(bf16_t);
+                            herr = hipMalloc(&mm_embeds_dev.ptr, chunk_ei.size() * row_bytes);
+                            for (std::size_t k = 0u; herr == hipSuccess && k < chunk_ei.size(); ++k) {
+                                const auto* src = static_cast<const bf16_t*>(pl.embeds_bf16_dev.ptr) +
+                                    static_cast<std::size_t>(chunk_ei[k]) * pl.hidden_size;
+                                auto* dst = static_cast<bf16_t*>(mm_embeds_dev.ptr) + k * pl.hidden_size;
+                                herr = hipMemcpyAsync(dst, src, row_bytes, hipMemcpyDeviceToDevice, state.stream());
+                            }
+                        }
+                    } else if (herr == hipSuccess) {
+                        std::vector<bf16_t> chunk_embeds;
+                        chunk_embeds.reserve(chunk_ei.size() * pl.hidden_size);
+                        for (uint32_t ei : chunk_ei) {
+                            const bf16_t* src = pl.embeds_bf16.data() +
+                                                static_cast<std::size_t>(ei) * pl.hidden_size;
+                            chunk_embeds.insert(chunk_embeds.end(), src, src + pl.hidden_size);
+                        }
+                        const std::size_t ebytes = chunk_embeds.size() * sizeof(bf16_t);
+                        herr = hipMalloc(&mm_embeds_dev.ptr, ebytes);
+                        if (herr == hipSuccess) {
+                            herr = hipMemcpy(mm_embeds_dev.ptr, chunk_embeds.data(), ebytes,
+                                             hipMemcpyHostToDevice);
+                        }
+                    }
                 }
-            }
-            if (herr != hipSuccess) {
-                exec_status = shelf::Status::hip_error(
-                    "mm prefill upload", hipGetErrorString(herr), __FILE__, __LINE__);
-            } else {
-                exec_opt.mrope_pos_3d = static_cast<const uint32_t*>(mm_mrope_dev.ptr);
-                exec_opt.mrope_section[0] = pl.mrope_section[0];
-                exec_opt.mrope_section[1] = pl.mrope_section[1];
-                exec_opt.mrope_section[2] = pl.mrope_section[2];
-                if (!chunk_rows.empty()) {
-                    exec_opt.mm_embed_rows = static_cast<const uint32_t*>(mm_rows_dev.ptr);
-                    exec_opt.mm_embeds = static_cast<const bf16_t*>(mm_embeds_dev.ptr);
-                    exec_opt.mm_embed_count = static_cast<uint32_t>(chunk_rows.size());
-                    exec_opt.mm_embed_hidden = pl.hidden_size;
+                if (herr != hipSuccess) {
+                    exec_status = shelf::Status::hip_error(
+                        "mm prefill upload", hipGetErrorString(herr), __FILE__, __LINE__);
+                } else {
+                    exec_opt.mrope_pos_3d = static_cast<const uint32_t*>(mm_mrope_dev.ptr);
+                    exec_opt.mrope_section[0] = pl.mrope_section[0];
+                    exec_opt.mrope_section[1] = pl.mrope_section[1];
+                    exec_opt.mrope_section[2] = pl.mrope_section[2];
+                    if (!chunk_rows.empty()) {
+                        exec_opt.mm_embed_rows = static_cast<const uint32_t*>(mm_rows_dev.ptr);
+                        exec_opt.mm_embeds = direct_gpu_embeds != nullptr
+                            ? direct_gpu_embeds
+                            : static_cast<const bf16_t*>(mm_embeds_dev.ptr);
+                        exec_opt.mm_embed_count = static_cast<uint32_t>(chunk_rows.size());
+                        exec_opt.mm_embed_hidden = pl.hidden_size;
+                    }
+                    have_mm = true;
                 }
-                have_mm = true;
             }
         }
 
