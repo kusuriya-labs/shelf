@@ -1361,19 +1361,25 @@ void test_batch_mtp_gumbel_coupling_kernels_gpu(int dev) {
     auto align256 = [](std::size_t v) -> std::size_t { return (v + 255u) & ~std::size_t{255u}; };
     const uint32_t nb = kVocab >> 7u;
     const uint32_t groups = kHidden >> 7u;
-    const bool use_wmma = kRows > 4u;
-    std::size_t off = 0u;
-    if (!use_wmma) off = align256(off + static_cast<std::size_t>(kRows) * kHidden * sizeof(uint16_t));
-    if (!use_wmma) off = align256(off + static_cast<std::size_t>(kRows) * groups * sizeof(float));
-    off = align256(off + static_cast<std::size_t>(kRows) * groups * sizeof(float));
-    off = align256(off + static_cast<std::size_t>(kRows) * nb * sizeof(float));
-    const std::size_t off_list = off;
+    auto list_offset = [&](uint32_t rows) {
+        std::size_t off = 0u;
+        if (rows <= 4u) {
+            off = align256(off + static_cast<std::size_t>(rows) * kHidden * sizeof(uint16_t));
+            off = align256(off + static_cast<std::size_t>(rows) * groups * sizeof(float));
+        }
+        off = align256(off + static_cast<std::size_t>(rows) * groups * sizeof(float));
+        return align256(off + static_cast<std::size_t>(rows) * nb * sizeof(float));
+    };
+    const std::size_t off_list = list_offset(kRows);
+    const std::size_t draft_list = list_offset(kSlots);
+    std::size_t off = off_list;
     off = align256(off + static_cast<std::size_t>(kRows) * kHot * sizeof(int32_t));
     const std::size_t off_ub = off;
     off = align256(off + static_cast<std::size_t>(nb) * sizeof(int32_t));
     off = align256(off + static_cast<std::size_t>(nb) * sizeof(uint64_t));
     const std::size_t off_uc = off;
-    const std::size_t hs_bytes = align256(off + sizeof(uint32_t));
+    const std::size_t hs_bytes = std::max(align256(off + sizeof(uint32_t)),
+        align256(draft_list + kSlots * kHot * sizeof(int32_t)));
 
     std::vector<void*> allocs;
     auto dev_alloc = [&](auto*& ptr, std::size_t bytes) -> bool {
@@ -1479,6 +1485,10 @@ void test_batch_mtp_gumbel_coupling_kernels_gpu(int dev) {
         auto ka = ka_r.value();
         auto dispatch = [&](const mcu::GpuMcuAqlCodeObject& co, void* arg_ptr,
                             uint32_t grid_x, uint32_t slot_idx) {
+            if (hipStreamSynchronize(nullptr) != hipSuccess) {
+                check(false, "gumbel gpu: complete HIP writes before AQL dispatch");
+                return;
+            }
             unsigned char* slot = ka.slot(slot_idx);
             std::memset(slot, 0, ka.slot_stride);
             std::memcpy(slot, &arg_ptr, sizeof(arg_ptr));
@@ -1574,6 +1584,47 @@ void test_batch_mtp_gumbel_coupling_kernels_gpu(int dev) {
                 }
             }
 
+            for (uint32_t step = 0u; step < kDrafts; ++step) {
+                auto draft = h_sa;
+                draft.rows = kSlots;
+                draft.is_draft = 1u;
+                draft.draft_step_idx = step;
+                for (uint32_t slot = 0u; slot < kSlots; ++slot) {
+                    const uint32_t row = slot * kStride + step;
+                    check(hipMemcpy(d_logits + slot * kVocab, h_logits.data() + row * kVocab,
+                                    kVocab * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+                          hipMemcpy(d_hs + draft_list + slot * kHot * sizeof(int32_t),
+                                    h_list + row * kHot, kHot * sizeof(int32_t),
+                                    hipMemcpyHostToDevice) == hipSuccess,
+                          "gumbel gpu: copy matching draft logits and blocks");
+                }
+                check(hipMemcpy(d_sargs, &draft, sizeof(draft), hipMemcpyHostToDevice) == hipSuccess,
+                      "gumbel gpu: prepare draft step");
+                for (uint32_t repeat = 0u; repeat < 8u; ++repeat) {
+                    check(hipMemsetAsync(d_out_tok, 0xff, kSlots * sizeof(int32_t), nullptr) == hipSuccess,
+                          "gumbel gpu: reset draft output");
+                    dispatch(co_scr, d_sargs, kSlots, 7u);
+                    std::array<int32_t, kSlots> sampled{};
+                    check(hipMemcpy(sampled.data(), d_out_tok, sizeof(sampled), hipMemcpyDeviceToHost) == hipSuccess &&
+                          hipMemcpy(&gpu_err, d_err, sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess,
+                          "gumbel gpu: read draft tokens");
+                    for (uint32_t slot = 0u; slot < kSlots; ++slot) {
+                        const int32_t expected = gpu_scr[slot * kStride + step];
+                        const bool match = gpu_err == 0u && sampled[slot] >= 0 && sampled[slot] == expected;
+                        if (!match) {
+                            std::fprintf(stderr, "draft/verify mismatch: k=%u step=%u slot=%u repeat=%u "
+                                         "draft=%d verify=%d err=%u\n",
+                                         top_k, step, slot, repeat, sampled[slot], expected, gpu_err);
+                        }
+                        check(match, "gumbel gpu: identical draft and verify rows share per-slot noise");
+                    }
+                }
+            }
+            check(hipMemcpy(d_sargs, &h_sa, sizeof(h_sa), hipMemcpyHostToDevice) == hipSuccess &&
+                  hipMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float),
+                            hipMemcpyHostToDevice) == hipSuccess &&
+                  hipMemcpy(d_hs, h_hs.data(), hs_bytes, hipMemcpyHostToDevice) == hipSuccess,
+                  "gumbel gpu: restore verify inputs");
             dispatch(co_s1, d_sargs, kRows * kParts, 1u);
             dispatch(co_s2, d_sargs, kRows, 2u);
             std::array<int32_t, kRows> gpu_full{};

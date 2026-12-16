@@ -839,10 +839,11 @@ int main() {
                   hipMalloc(&d_out, sizeof(int32_t)) == hipSuccess,
                   "screened gumbel gpu alloc");
         if (d_logits && d_blks && d_bits && d_spec && d_out) {
-            (void)hipMemcpy(d_logits, h_logits.data(), kV * sizeof(float), hipMemcpyHostToDevice);
-            (void)hipMemcpy(d_blks, h_blks.data(), kBlks * sizeof(int32_t), hipMemcpyHostToDevice);
-            (void)hipMemcpy(d_bits, h_bits.data(), kWords * sizeof(uint32_t), hipMemcpyHostToDevice);
-            (void)hipMemcpy(d_spec, h_spec.data(), h_spec.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+            ctx.check(hipMemcpy(d_logits, h_logits.data(), kV * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+                      hipMemcpy(d_blks, h_blks.data(), kBlks * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess &&
+                      hipMemcpy(d_bits, h_bits.data(), kWords * sizeof(uint32_t), hipMemcpyHostToDevice) == hipSuccess &&
+                      hipMemcpy(d_spec, h_spec.data(), h_spec.size() * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess,
+                      "screened gumbel gpu upload");
 
             bool parity_ok = true;
             for (uint32_t k : {1u, 20u, 32u, 33u, 64u}) {
@@ -851,9 +852,10 @@ int main() {
                         test_in_wgp_screened_gumbel_kernel, dim3(1), dim3(256), 0, nullptr,
                         d_logits, kV, d_blks, kBlks, 0.85f, 0.90f, 0.02f, k,
                         77777ull, 19ull, pp, d_bits, kWords, d_spec, 2u, d_out);
-                    (void)hipDeviceSynchronize();
                     int32_t gpu_tok = -99;
-                    (void)hipMemcpy(&gpu_tok, d_out, sizeof(int32_t), hipMemcpyDeviceToHost);
+                    ctx.check(hipGetLastError() == hipSuccess && hipDeviceSynchronize() == hipSuccess &&
+                              hipMemcpy(&gpu_tok, d_out, sizeof(int32_t), hipMemcpyDeviceToHost) == hipSuccess,
+                              "screened gumbel gpu launch and readback");
                     const int32_t cpu_tok = smp::in_wgp_sample_screened_topk_gumbel_cpu(
                         h_logits.data(), kV, h_blks.data(), kBlks,
                         0.85f, 0.90f, 0.02f, k, 77777ull, 19ull,
