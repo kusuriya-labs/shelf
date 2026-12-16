@@ -223,6 +223,16 @@ Status dflash2_spec_decoder_shutdown(DFlash2SpecDecoder& decoder) noexcept;
 void dflash2_spec_decoder_set_sampling(DFlash2SpecDecoder& decoder,
                                        const SamplingConfig& sampling);
 
+bool dflash2_gdn_rank_chunk_geometry_supported(
+    std::size_t rank_count,
+    bool tree,
+    uint32_t key_heads,
+    uint32_t num_v_heads,
+    uint32_t head_k,
+    uint32_t head_v) noexcept;
+
+bool dflash2_chunk_geometry_supported(const DFlash2SpecDecoder& decoder) noexcept;
+
 struct DFlash2PrefillOutput {
     int32_t pending_token = -1;
 };

@@ -700,6 +700,59 @@ void dflash2_spec_decoder_set_sampling(DFlash2SpecDecoder& decoder,
     decoder.presence_token_count = 0u;
 }
 
+bool dflash2_gdn_rank_chunk_geometry_supported(
+    std::size_t rank_count,
+    bool tree,
+    uint32_t key_heads,
+    uint32_t num_v_heads,
+    uint32_t head_k,
+    uint32_t head_v) noexcept {
+    if (rank_count == 0u || head_k != 128u || head_v != 128u) return false;
+    if (rank_count > 1u && (tree || (rank_count != 2u && rank_count != 4u))) {
+        return false;
+    }
+    if (rank_count == 1u) {
+        return key_heads == 16u && (num_v_heads == 32u || num_v_heads == 48u);
+    }
+    if (rank_count == 2u) {
+        return (key_heads == 8u && (num_v_heads == 16u || num_v_heads == 24u)) ||
+               (key_heads == 16u && (num_v_heads == 32u || num_v_heads == 48u));
+    }
+    return (key_heads == 4u && (num_v_heads == 8u || num_v_heads == 12u)) ||
+           (key_heads == 8u && (num_v_heads == 16u || num_v_heads == 24u)) ||
+           (key_heads == 16u && (num_v_heads == 32u || num_v_heads == 48u));
+}
+
+bool dflash2_chunk_geometry_supported(const DFlash2SpecDecoder& decoder) noexcept {
+    const std::size_t rank_count = decoder.gdn_ranks.size();
+    if (rank_count == 0u) return false;
+    uint32_t first_kh = 0u;
+    uint32_t first_vh = 0u;
+    for (const DFlash2GdnRankState& g : decoder.gdn_ranks) {
+        if (g.pool == nullptr || g.compact_delta == nullptr || g.compact_k == nullptr ||
+            g.compact_a == nullptr || g.commit_request == nullptr ||
+            g.compact_delta_layer_stride == 0u || g.compact_k_layer_stride == 0u ||
+            g.compact_a_layer_stride == 0u) {
+            return false;
+        }
+        const auto view = g.pool->device_view();
+        const uint32_t kh = g.gdn_key_heads != 0u ? g.gdn_key_heads : decoder.gdn_key_heads;
+        if (first_kh != 0u && (kh != first_kh || view.num_v_heads != first_vh)) return false;
+        first_kh = kh;
+        first_vh = view.num_v_heads;
+        if (g.executor != nullptr && g.executor->config.tp != nullptr &&
+            g.executor->config.tp->local_gdn_key_heads != 0u &&
+            g.executor->config.tp->local_gdn_key_heads != kh) {
+            return false;
+        }
+        if (!dflash2_gdn_rank_chunk_geometry_supported(
+                rank_count, decoder.config.tree, kh, view.num_v_heads, view.head_k, view.head_v)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 Status dflash2_spec_decoder_shutdown(DFlash2SpecDecoder& decoder) noexcept {
     Status first_error = Status::make_ok();
     if (decoder.owns_workspace) {
@@ -1699,16 +1752,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
         }
     }
 
-    bool chunk_geometry = false;
-    if (decoder.gdn_ranks.size() == 1u) {
-        const auto& g = decoder.gdn_ranks.front();
-        const uint32_t kh = g.gdn_key_heads != 0u ? g.gdn_key_heads : decoder.gdn_key_heads;
-        if (g.pool && g.compact_delta && g.compact_k && g.compact_a && g.commit_request) {
-            const auto view = g.pool->device_view();
-            chunk_geometry = kh == 16u && view.head_k == 128u && view.head_v == 128u &&
-                (view.num_v_heads == 32u || view.num_v_heads == 48u);
-        }
-    }
+    const bool chunk_geometry = dflash2_chunk_geometry_supported(decoder);
     const bool tree_chunk = chunk_geometry && decoder.config.tree && verify_rows <= 32u &&
         gdn_verify_chunk_enabled() &&
         env_flag_enabled("SHELF_GDN_TREE_CHUNKED", false);

@@ -2007,7 +2007,8 @@ void qwen4_35b_verify_megakernel_kernel(
                         const uint32_t seq = s.tp_seq + 1u;
                         const uint32_t slot_ar = seq & 1u;
                         const uint32_t n_u4 = m_p * 256u;
-                        const uint32_t words_per_cta = (n_u4 <= kGrid * 32u) ? 32u : 128u;
+                        const uint32_t words_per_cta =
+                            (n_u4 <= kGrid * 16u) ? 16u : ((n_u4 <= kGrid * 32u) ? 32u : 128u);
                         const uint32_t word_idx = cta * words_per_cta + p_tid;
                         if (p_tid < words_per_cta && word_idx < n_u4) {
                             const uint32_t m = word_idx >> 8u;

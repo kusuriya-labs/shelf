@@ -78,6 +78,7 @@ struct alignas(64) Qwen4_35bCtrl {
     uint32_t qsa_sel_coarse[kQwen4_35bIdxTopK + 1u];
     uint32_t tp_seq;
     uint32_t local_expert_count;
+    uint64_t tp_ar_arrived;
     uint8_t local_slots[kQwen4_35bTopK];
 };
 

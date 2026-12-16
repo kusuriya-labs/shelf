@@ -571,6 +571,7 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
 
             constexpr uint32_t kRounds = 128u;
             constexpr uint32_t first_seq = UINT32_MAX - 7u;
+            constexpr uint64_t first_arrival = UINT64_MAX - 7u;
             const size_t inbox_bytes = shelf::kernel::kQwen4_35bFgInboxBytes;
             void* fg_inbox[2]{nullptr, nullptr};
             uint32_t* fg_flags[2]{nullptr, nullptr};
@@ -835,6 +836,8 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
                         check(hipStreamSynchronize(streams[r]) == hipSuccess, "tp2_live_p2p reset sync");
                         check(hipMemcpy(fg_flags[r] + 4u, &first_seq, sizeof(first_seq),
                                         hipMemcpyHostToDevice) == hipSuccess, "tp2_live_p2p reseed wrap");
+                        check(hipMemcpy(&e.args.ctrl->tp_ar_arrived, &first_arrival, sizeof(first_arrival),
+                                        hipMemcpyHostToDevice) == hipSuccess, "tp2_live_p2p reseed arrivals");
                     }
 
                     if (context.failed != initial_failures) return;
@@ -884,6 +887,11 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
                                         hipMemcpyDeviceToHost) == hipSuccess, "tp2_live_p2p copy flags");
                         check(hf[5] == 0u, "tp2_live_p2p resumed without error");
                         check(hf[4] == first_seq + kRounds * 2u, "tp2_live_p2p seq rounds");
+                        uint64_t arrivals = 0u;
+                        check(hipMemcpy(&arrivals, &envs[r].args.ctrl->tp_ar_arrived, sizeof(arrivals),
+                                        hipMemcpyDeviceToHost) == hipSuccess, "tp2_live_p2p read arrivals");
+                        check(arrivals == first_arrival + (m_rows == 1u ? kRounds * 16u : 0u),
+                              "tp2_live_p2p arrival rounds");
                         std::vector<uint8_t> hi(inbox_bytes, 0u);
                         check(hipMemcpy(hi.data(), fg_inbox[r], hi.size(),
                                         hipMemcpyDeviceToHost) == hipSuccess, "tp2_live_p2p copy inbox");
@@ -904,7 +912,10 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
 
                 const int before = context.failed;
                 run_live_p2p("Decode", 1u);
-                if (context.failed == before) run_live_p2p("Verify", 8u);
+                for (uint32_t rows : {2u, 7u, 8u, 9u, 16u, 17u}) {
+                    if (context.failed != before) break;
+                    run_live_p2p("Verify", rows);
+                }
             }
             for (int r = 0; r < 2; ++r) {
                 (void)hipSetDevice(r);

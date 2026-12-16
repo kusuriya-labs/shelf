@@ -18,6 +18,9 @@ void qwen4_35b_decode_megakernel_kernel(
     if (tid == 0u) {
         *reinterpret_cast<Qwen4_35bMegakernelArgs*>(s.args_buf) = in_args;
         s.base_epoch = __scoped_atomic_load_n(&in_args.ctrl->flag, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+        s.tp_ar_target = (kTpSize > 1u)
+            ? __scoped_atomic_load_n(&in_args.ctrl->tp_ar_arrived, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE)
+            : 0ull;
         s.cta_lds = blockIdx.x;
         s.tp_seq = (kTpSize > 1u && in_args.fg_my_flags != nullptr)
             ? tp_ld32_sys(&in_args.fg_my_flags[4u])
@@ -302,22 +305,26 @@ void qwen4_35b_decode_megakernel_kernel(
                     if constexpr (kTpSize == 2u) {
                         const uint32_t seq = s.tp_seq + 1u;
                         const uint32_t slot_ar = seq & 1u;
-                        if (cta == 0u) {
-                            uint4 local_u4;
+                        const uint64_t target = s.tp_ar_target + 8ull;
+                        if (cta < 8u) {
+                            uint4 local_u4 = make_uint4(0u, 0u, 0u, 0u);
                             if (did_fused_o_proj) {
-                                tp_cta0_o_proj_split_to_lds(
-                                    args, s.fused_o_proj_splits, s.fused_o_proj_w, s, tid);
-                                local_u4 = reinterpret_cast<const uint4*>(s.u.sel.hist)[tid];
-                            } else {
-                                local_u4 = reinterpret_cast<const uint4*>(sublayer)[tid];
+                                tp_cta8_o_proj_split_to_lds(
+                                    args, s.fused_o_proj_splits, s.fused_o_proj_w, cta, s, tid);
+                                if (tid < 32u) local_u4 = reinterpret_cast<const uint4*>(s.u.sel.hist)[tid];
+                            } else if (tid < 32u) {
+                                local_u4 = reinterpret_cast<const uint4*>(sublayer)[cta * 32u + tid];
                             }
-                            tp_cta0_exchange_to_lds(args, slot_ar, local_u4, s, tid);
-                            tp_cta0_apply_hc_rmsnorm(
-                                args, h_cur_off, h_nxt_off, ld.p_mlp_hc_norm,
-                                false, true, s, tid);
+                            tp_cta8_exchange_and_signal(args, slot_ar, local_u4, sublayer, cta, tid);
+                        }
+                        if (cta < kHc) {
+                            tp_cta4_wait_and_apply_hc_rmsnorm(
+                                args, target, sublayer, h_cur_off, h_nxt_off, ld.p_mlp_hc_norm,
+                                false, true, cta, s, tid);
                         }
                         if (tid == 0u) {
                             s.tp_seq = seq;
+                            s.tp_ar_target = target;
                             s.fused_o_proj_splits = 0u;
                         }
                         grid_barrier(args.ctrl, s.base_epoch, tid);
@@ -765,46 +772,56 @@ void qwen4_35b_decode_megakernel_kernel(
                     if constexpr (kTpSize == 2u) {
                         const uint32_t seq = s.tp_seq + 1u;
                         const uint32_t slot_ar = seq & 1u;
-                        if (cta == 0u) {
-                            const float sg = has_shared
-                                ? (1.0f / (1.0f + __expf(-args.ctrl->shared_logit)))
-                                : 0.0f;
-                            const uint32_t base_f = tid * 8u;
-                            float acc[8]{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-                            for (uint32_t ls = 0u; ls < n_local; ++ls) {
-                                const uint32_t slot_k = kEp2
-                                    ? static_cast<uint32_t>(args.ctrl->local_slots[ls])
-                                    : ls;
-                                const float ew = args.ctrl->sel_weight[slot_k];
-                                const short8_t rv =
-                                    *reinterpret_cast<const short8_t*>(routed_out + ls * kH + base_f);
+                        const uint64_t target = s.tp_ar_target + 8ull;
+                        bf16_t* sublayer = sc_bf16(kQwen4_35bScratchOffSublayer);
+                        if (cta < 8u) {
+                            uint4 local_u4 = make_uint4(0u, 0u, 0u, 0u);
+                            if (tid < 32u) {
+                                const float sg = has_shared
+                                    ? (1.0f / (1.0f + __expf(-args.ctrl->shared_logit)))
+                                    : 0.0f;
+                                const uint32_t base_f = (cta * 32u + tid) * 8u;
+                                float acc[8]{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                                for (uint32_t ls = 0u; ls < n_local; ++ls) {
+                                    const uint32_t slot_k = kEp2
+                                        ? static_cast<uint32_t>(args.ctrl->local_slots[ls])
+                                        : ls;
+                                    const float ew = args.ctrl->sel_weight[slot_k];
+                                    const short8_t rv =
+                                        *reinterpret_cast<const short8_t*>(routed_out + ls * kH + base_f);
 #pragma unroll
-                                for (uint32_t j = 0u; j < 8u; ++j)
-                                    acc[j] = __fmaf_rn(ew, bf16_short(rv[j]), acc[j]);
-                            }
-                            if (has_shared) {
-                                const short8_t sv =
-                                    *reinterpret_cast<const short8_t*>(shared_out_g + base_f);
+                                    for (uint32_t j = 0u; j < 8u; ++j)
+                                        acc[j] = __fmaf_rn(ew, bf16_short(rv[j]), acc[j]);
+                                }
+                                if (has_shared) {
+                                    const short8_t sv =
+                                        *reinterpret_cast<const short8_t*>(shared_out_g + base_f);
 #pragma unroll
-                                for (uint32_t j = 0u; j < 8u; ++j)
-                                    acc[j] = __fmaf_rn(sg, bf16_short(sv[j]), acc[j]);
+                                    for (uint32_t j = 0u; j < 8u; ++j)
+                                        acc[j] = __fmaf_rn(sg, bf16_short(sv[j]), acc[j]);
+                                }
+                                auto pack2 = [](float a, float b) -> uint32_t {
+                                    return static_cast<uint32_t>(to_bf16(a).data) |
+                                           (static_cast<uint32_t>(to_bf16(b).data) << 16u);
+                                };
+                                local_u4 = make_uint4(
+                                    pack2(acc[0], acc[1]), pack2(acc[2], acc[3]),
+                                    pack2(acc[4], acc[5]), pack2(acc[6], acc[7]));
                             }
-                            auto pack2 = [](float a, float b) -> uint32_t {
-                                return static_cast<uint32_t>(to_bf16(a).data) |
-                                       (static_cast<uint32_t>(to_bf16(b).data) << 16u);
-                            };
-                            const uint4 local_u4 = make_uint4(
-                                pack2(acc[0], acc[1]), pack2(acc[2], acc[3]),
-                                pack2(acc[4], acc[5]), pack2(acc[6], acc[7]));
-                            tp_cta0_exchange_to_lds(args, slot_ar, local_u4, s, tid);
+                            tp_cta8_exchange_and_signal(args, slot_ar, local_u4, sublayer, cta, tid);
+                        }
+                        if (cta < kHc) {
                             const uint32_t next_pn = next_is_final
                                 ? args.p_mixer_norm
                                 : args.layers[li + 1u].p_attn_hc_norm;
-                            tp_cta0_apply_hc_rmsnorm(
-                                args, h_cur_off, h_nxt_off, next_pn,
-                                next_is_final, !next_has_ple, s, tid);
+                            tp_cta4_wait_and_apply_hc_rmsnorm(
+                                args, target, sublayer, h_cur_off, h_nxt_off, next_pn,
+                                next_is_final, !next_has_ple, cta, s, tid);
                         }
-                        if (tid == 0u) s.tp_seq = seq;
+                        if (tid == 0u) {
+                            s.tp_seq = seq;
+                            s.tp_ar_target = target;
+                        }
                         skip_next_hc_rmsnorm = !next_has_ple;
                     } else if (!next_has_ple) {
                         bf16_t* h_cur = sc_bf16(h_cur_off);

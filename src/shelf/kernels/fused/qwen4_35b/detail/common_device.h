@@ -231,6 +231,7 @@ struct alignas(16) Qwen4SharedMem {
     alignas(16) uint8_t args_buf[sizeof(Qwen4_35bMegakernelArgs)];
     alignas(16) uint8_t ld_buf[sizeof(Qwen4_35bLayerDesc)];
     uint64_t base_epoch;
+    uint64_t tp_ar_target;
     uint32_t cta_lds;
     uint32_t tile;
     uint32_t moe_waited;
@@ -658,7 +659,8 @@ __device__ __forceinline__ void tp_allreduce_bf16_rows(
     const uint32_t seq = s.tp_seq + 1u;
     const uint32_t slot = seq & 1u;
     const uint32_t n_u4 = rows * 256u;
-    const uint32_t words_per_cta = (n_u4 <= active_grid() * 32u) ? 32u : 128u;
+    const uint32_t words_per_cta =
+        (n_u4 <= active_grid() * 16u) ? 16u : ((n_u4 <= active_grid() * 32u) ? 32u : 128u);
     const uint32_t idx = cta * words_per_cta + tid;
     if (tid < words_per_cta && idx < n_u4) {
         uint4* peer_w = nullptr;
@@ -692,7 +694,8 @@ __device__ __forceinline__ void tp_allreduce_bf16_rows_f32(
     const uint32_t seq = s.tp_seq + 1u;
     const uint32_t slot = seq & 1u;
     const uint32_t n_u4 = rows * 256u;
-    const uint32_t words_per_cta = (n_u4 <= active_grid() * 32u) ? 32u : 128u;
+    const uint32_t words_per_cta =
+        (n_u4 <= active_grid() * 16u) ? 16u : ((n_u4 <= active_grid() * 32u) ? 32u : 128u);
     const uint32_t idx = cta * words_per_cta + tid;
     if (tid < words_per_cta && idx < n_u4) {
         uint4* peer_w = nullptr;
@@ -1392,22 +1395,22 @@ __device__ __forceinline__ void rotate_out_128_bf16(
 }
 
 template <typename SmemT>
-__device__ __forceinline__ void tp_cta0_o_proj_split_to_lds(
+__device__ __forceinline__ void tp_cta8_o_proj_split_to_lds(
     const Qwen4_35bMegakernelArgs& args,
     uint32_t splits,
     uint32_t w_idx,
+    uint32_t cta,
     SmemT& s,
     uint32_t tid) {
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
-    const float* const yps =
-        reinterpret_cast<const float*>(args.scratch + kQwen4_35bScratchOffYprime);
-    const uint16_t* const svh =
-        static_cast<const uint16_t*>(args.weights[w_idx].payload.exl3.svh);
-    bf16_t* const lds_bf = reinterpret_cast<bf16_t*>(s.u.sel.hist);
-#pragma clang loop unroll(disable)
-    for (uint32_t b = 0u; b < 2u; ++b) {
-        const uint32_t nb = warp * 2u + b;
+    if (warp < 2u) {
+        const float* const yps =
+            reinterpret_cast<const float*>(args.scratch + kQwen4_35bScratchOffYprime);
+        const uint16_t* const svh =
+            static_cast<const uint16_t*>(args.weights[w_idx].payload.exl3.svh);
+        bf16_t* const lds_bf = reinterpret_cast<bf16_t*>(s.u.sel.hist);
+        const uint32_t nb = cta * 2u + warp;
         const uint32_t c = nb * 128u + lane * 4u;
         float4 acc{0.0f, 0.0f, 0.0f, 0.0f};
         for (uint32_t sp = 0u; sp < splits; ++sp) {
@@ -1418,110 +1421,128 @@ __device__ __forceinline__ void tp_cta0_o_proj_split_to_lds(
             acc.w += p.w;
         }
         exl3_detail::fwht128(acc.x, acc.y, acc.z, acc.w, lane);
-        lds_bf[c + 0u] = to_bf16((acc.x * kInvSqrt128) * f16_bits_to_f32(svh[c + 0u]));
-        lds_bf[c + 1u] = to_bf16((acc.y * kInvSqrt128) * f16_bits_to_f32(svh[c + 1u]));
-        lds_bf[c + 2u] = to_bf16((acc.z * kInvSqrt128) * f16_bits_to_f32(svh[c + 2u]));
-        lds_bf[c + 3u] = to_bf16((acc.w * kInvSqrt128) * f16_bits_to_f32(svh[c + 3u]));
+        const uint32_t dst_c = warp * 128u + lane * 4u;
+        lds_bf[dst_c + 0u] = to_bf16((acc.x * kInvSqrt128) * f16_bits_to_f32(svh[c + 0u]));
+        lds_bf[dst_c + 1u] = to_bf16((acc.y * kInvSqrt128) * f16_bits_to_f32(svh[c + 1u]));
+        lds_bf[dst_c + 2u] = to_bf16((acc.z * kInvSqrt128) * f16_bits_to_f32(svh[c + 2u]));
+        lds_bf[dst_c + 3u] = to_bf16((acc.w * kInvSqrt128) * f16_bits_to_f32(svh[c + 3u]));
     }
     lds_barrier();
 }
 
-template <typename SmemT>
-__device__ __forceinline__ void tp_cta0_exchange_to_lds(
+__device__ __forceinline__ void tp_cta8_exchange_and_signal(
     const Qwen4_35bMegakernelArgs& args,
     uint32_t slot_ar,
     uint4 local_u4,
-    SmemT& s,
+    bf16_t* sublayer,
+    uint32_t cta,
     uint32_t tid) {
-    uint4 *peer_w, *my_w;
-    uint32_t *peer_m, *my_m;
-    tp_fg_slot_ptrs(args, slot_ar, peer_w, peer_m, my_w, my_m);
-    tp_ll_send(peer_w, peer_m, tid, local_u4);
-    const uint4 peer_u4 = tp_ll_recv(args, my_w, my_m, tid);
-    tp_wait_stores();
-    reinterpret_cast<uint4*>(s.u.sel.hist)[tid] = bf16x8_add_u4(local_u4, peer_u4);
+    if (tid < 32u) {
+        uint4 *peer_w, *my_w;
+        uint32_t *peer_m, *my_m;
+        tp_fg_slot_ptrs(args, slot_ar, peer_w, peer_m, my_w, my_m);
+        const uint32_t word_idx = cta * 32u + tid;
+        tp_ll_send(peer_w, peer_m, word_idx, local_u4);
+        const uint4 peer_u4 = tp_ll_recv(args, my_w, my_m, word_idx);
+        reinterpret_cast<uint4*>(sublayer)[word_idx] = bf16x8_add_u4(local_u4, peer_u4);
+        tp_wait_stores();
+    }
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     lds_barrier();
+    if (tid == 0u) {
+        GlobalPtr<Qwen4_35bCtrl> gctrl = as_global(args.ctrl);
+        __scoped_atomic_fetch_add(
+            &gctrl->tp_ar_arrived, 1ull, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+    }
 }
 
 template <typename SmemT>
-__device__ __forceinline__ void tp_cta0_apply_hc_rmsnorm(
+__device__ __forceinline__ void tp_cta4_wait_and_apply_hc_rmsnorm(
     const Qwen4_35bMegakernelArgs& args,
+    uint64_t target,
+    const bf16_t* sublayer,
     uint32_t h_cur_off,
     uint32_t h_nxt_off,
     uint32_t norm_param_idx,
     bool write_wide,
     bool do_rmsnorm,
+    uint32_t h,
     SmemT& s,
     uint32_t tid) {
+    if (tid == 0u) {
+        GlobalPtr<Qwen4_35bCtrl> gctrl = as_global(args.ctrl);
+        while (__scoped_atomic_load_n(
+                   &gctrl->tp_ar_arrived, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) != target) {
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    lds_barrier();
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
     const uint32_t b0 = tid * 4u;
     const uint32_t b1 = b0 + kThreads * 4u;
-#pragma clang loop unroll(disable)
-    for (uint32_t h = 0u; h < kHc; ++h) {
-        const bf16_t* const sub_lds = reinterpret_cast<const bf16_t*>(s.u.sel.hist);
-        const bf16_t* const h_cur = reinterpret_cast<const bf16_t*>(args.scratch + h_cur_off) + h * kH;
-        bf16_t* const h_nxt = reinterpret_cast<bf16_t*>(args.scratch + h_nxt_off) + h * kH;
-        const float inj_h = bf16_ptr(reinterpret_cast<const bf16_t*>(args.scratch + kQwen4_35bScratchOffInject) + h);
-        const short4_t sub0 = *reinterpret_cast<const short4_t*>(sub_lds + b0);
-        const short4_t sub1 = *reinterpret_cast<const short4_t*>(sub_lds + b1);
-        const short4_t raw0 = *reinterpret_cast<const short4_t*>(h_cur + b0);
-        const short4_t raw1 = *reinterpret_cast<const short4_t*>(h_cur + b1);
-        short4_t n0, n1;
+    const bf16_t* const h_cur = reinterpret_cast<const bf16_t*>(args.scratch + h_cur_off) + h * kH;
+    bf16_t* const h_nxt = reinterpret_cast<bf16_t*>(args.scratch + h_nxt_off) + h * kH;
+    const float inj_h = bf16_ptr(reinterpret_cast<const bf16_t*>(args.scratch + kQwen4_35bScratchOffInject) + h);
+    const short4_t sub0 = *reinterpret_cast<const short4_t*>(sublayer + b0);
+    const short4_t sub1 = *reinterpret_cast<const short4_t*>(sublayer + b1);
+    const short4_t raw0 = *reinterpret_cast<const short4_t*>(h_cur + b0);
+    const short4_t raw1 = *reinterpret_cast<const short4_t*>(h_cur + b1);
+    short4_t n0, n1;
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        const bf16_t a0 = to_bf16(bf16_short(raw0[j]) + bf16_short(sub0[j]) * inj_h);
+        const bf16_t a1 = to_bf16(bf16_short(raw1[j]) + bf16_short(sub1[j]) * inj_h);
+        n0[j] = static_cast<short>(a0.data);
+        n1[j] = static_cast<short>(a1.data);
+    }
+    *reinterpret_cast<short4_t*>(h_nxt + b0) = n0;
+    *reinterpret_cast<short4_t*>(h_nxt + b1) = n1;
+    if (write_wide && args.wide_hidden_out != nullptr) {
+        bf16_t* const wo = args.wide_hidden_out + h * kH;
+        *reinterpret_cast<short4_t*>(wo + b0) = n0;
+        *reinterpret_cast<short4_t*>(wo + b1) = n1;
+    }
+    if (do_rmsnorm) {
+        const uint32_t lane = tid & 31u;
+        const uint32_t wave = tid >> 5u;
+        const float x00 = bf16_short(n0[0]);
+        const float x02 = bf16_short(n0[2]);
+        const float x10 = bf16_short(n1[0]);
+        const float x12 = bf16_short(n1[2]);
+        const float x01 = bf16_short(n0[1]);
+        const float x03 = bf16_short(n0[3]);
+        const float x11 = bf16_short(n1[1]);
+        const float x13 = bf16_short(n1[3]);
+        const float sum0 = x00 * x00 + x02 * x02 + x10 * x10 + x12 * x12;
+        const float sum1 = x01 * x01 + x03 * x03 + x11 * x11 + x13 * x13;
+        float wave_sum = sum0 + sum1;
+#pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u) wave_sum += __shfl_down(wave_sum, off, 32);
+        if (lane == 0u) s.red[wave] = wave_sum;
+        lds_barrier();
+        if (wave == 0u) {
+            float bsum = (lane < 8u) ? s.red[lane] : 0.0f;
+#pragma unroll
+            for (uint32_t off = 16u; off > 0u; off >>= 1u) bsum += __shfl_down(bsum, off, 32);
+            if (lane == 0u) s.red[0] = rsqrtf(bsum / static_cast<float>(kH) + args.eps);
+        }
+        lds_barrier();
+        const float inv = s.red[0];
+        const bf16_t* const nw =
+            static_cast<const bf16_t*>(args.params[norm_param_idx].device_ptr) + h * kH;
+        const short4_t wv0 = *reinterpret_cast<const short4_t*>(nw + b0);
+        const short4_t wv1 = *reinterpret_cast<const short4_t*>(nw + b1);
+        short4_t ov0, ov1;
 #pragma unroll
         for (uint32_t j = 0u; j < 4u; ++j) {
-            const bf16_t a0 = to_bf16(bf16_short(raw0[j]) + bf16_short(sub0[j]) * inj_h);
-            const bf16_t a1 = to_bf16(bf16_short(raw1[j]) + bf16_short(sub1[j]) * inj_h);
-            n0[j] = static_cast<short>(a0.data);
-            n1[j] = static_cast<short>(a1.data);
+            ov0[j] = static_cast<short>(to_bf16((bf16_short(n0[j]) * inv) * (1.0f + bf16_short(wv0[j]))).data);
+            ov1[j] = static_cast<short>(to_bf16((bf16_short(n1[j]) * inv) * (1.0f + bf16_short(wv1[j]))).data);
         }
-        *reinterpret_cast<short4_t*>(h_nxt + b0) = n0;
-        *reinterpret_cast<short4_t*>(h_nxt + b1) = n1;
-        if (write_wide && args.wide_hidden_out != nullptr) {
-            bf16_t* const wo = args.wide_hidden_out + h * kH;
-            *reinterpret_cast<short4_t*>(wo + b0) = n0;
-            *reinterpret_cast<short4_t*>(wo + b1) = n1;
-        }
-        if (do_rmsnorm) {
-            const uint32_t lane = tid & 31u;
-            const uint32_t wave = tid >> 5u;
-            const float x00 = bf16_short(n0[0]);
-            const float x02 = bf16_short(n0[2]);
-            const float x10 = bf16_short(n1[0]);
-            const float x12 = bf16_short(n1[2]);
-            const float x01 = bf16_short(n0[1]);
-            const float x03 = bf16_short(n0[3]);
-            const float x11 = bf16_short(n1[1]);
-            const float x13 = bf16_short(n1[3]);
-            const float sum0 = x00 * x00 + x02 * x02 + x10 * x10 + x12 * x12;
-            const float sum1 = x01 * x01 + x03 * x03 + x11 * x11 + x13 * x13;
-            float wave_sum = sum0 + sum1;
-#pragma unroll
-            for (uint32_t off = 16u; off > 0u; off >>= 1u) wave_sum += __shfl_down(wave_sum, off, 32);
-            if (lane == 0u) s.red[wave] = wave_sum;
-            lds_barrier();
-            if (wave == 0u) {
-                float bsum = (lane < 8u) ? s.red[lane] : 0.0f;
-#pragma unroll
-                for (uint32_t off = 16u; off > 0u; off >>= 1u) bsum += __shfl_down(bsum, off, 32);
-                if (lane == 0u) s.red[0] = rsqrtf(bsum / static_cast<float>(kH) + args.eps);
-            }
-            lds_barrier();
-            const float inv = s.red[0];
-            const bf16_t* const nw =
-                static_cast<const bf16_t*>(args.params[norm_param_idx].device_ptr) + h * kH;
-            const short4_t wv0 = *reinterpret_cast<const short4_t*>(nw + b0);
-            const short4_t wv1 = *reinterpret_cast<const short4_t*>(nw + b1);
-            short4_t ov0, ov1;
-#pragma unroll
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                ov0[j] = static_cast<short>(to_bf16((bf16_short(n0[j]) * inv) * (1.0f + bf16_short(wv0[j]))).data);
-                ov1[j] = static_cast<short>(to_bf16((bf16_short(n1[j]) * inv) * (1.0f + bf16_short(wv1[j]))).data);
-            }
-            bf16_t* const normed =
-                reinterpret_cast<bf16_t*>(args.scratch + kQwen4_35bScratchOffNormed) + h * kH;
-            *reinterpret_cast<short4_t*>(normed + b0) = ov0;
-            *reinterpret_cast<short4_t*>(normed + b1) = ov1;
-            lds_barrier();
-        }
+        bf16_t* const normed =
+            reinterpret_cast<bf16_t*>(args.scratch + kQwen4_35bScratchOffNormed) + h * kH;
+        *reinterpret_cast<short4_t*>(normed + b0) = ov0;
+        *reinterpret_cast<short4_t*>(normed + b1) = ov1;
+        lds_barrier();
     }
 }
 
