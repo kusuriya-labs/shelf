@@ -402,6 +402,7 @@ __global__ void __launch_bounds__(kThreads) exl3_mul24_prefill_super64_gemmd_ker
             __threadfence();
             __syncthreads();
             if (tid == 0u) __hip_atomic_fetch_add(c + 1, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            __syncthreads();
         }
         if (tid == 0u)
             while (__hip_atomic_load(c + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < 16u) __builtin_amdgcn_s_sleep(2);
@@ -589,6 +590,7 @@ exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
             __threadfence();
             __syncthreads();
             if (tid == 0u) __hip_atomic_fetch_add(c + 1, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            __syncthreads();
         }
         if (tid == 0u)
             while (__hip_atomic_load(c + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < 8u) __builtin_amdgcn_s_sleep(2);
