@@ -1315,3 +1315,401 @@ def test_linear_capture_H_cpu_guard_no_cuda_ext_call(monkeypatch):
     finite_rows = x[[0, 3]]
     expected_H = finite_rows.T @ finite_rows
     assert torch.allclose(rec["H"], expected_H, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression Tests: Streaming Per-Batch w2 Hessian & Immediate H/L Release
+# ---------------------------------------------------------------------------
+
+def _patch_cpu_exl3_kernels(monkeypatch):
+    """CUDA 専用カーネルのみを決定的な純 PyTorch CPU 実装に差し替え、
+    finalize_capture_H / block_ldl / regularize / g_scale_search_batch / ldlq_batched /
+    svh_refit / block_trace を実コードのまま CPU 上で完走させる。"""
+    from contextlib import nullcontext
+    import exllamav3.modules.quant.exl3_lib.quantize as qmod
+    import exllamav3.conversion.convert_model as cmod
+
+    def _cpu_quantize_tiles(tiles: torch.Tensor, quant_args: dict):
+        # Deterministic 3/3.5/4-bit-like uniform quantizer on CPU for exact pipeline parity checks
+        levels = float(2 ** max(1, int(quant_args["K"])))
+        clipped = torch.clamp(tiles, -3.5, 3.5)
+        idx = torch.round((clipped + 3.5) * (levels / 7.0)).to(torch.int16)
+        recon = idx.to(torch.float32) * (7.0 / levels) - 3.5
+        return recon.to(tiles.device), idx.to(tiles.device)
+
+    def _cpu_pack_trellis(encoded: torch.Tensor, quant_args: dict):
+        K = quant_args["K"]
+        half_bit = bool(quant_args.get("half_bit", False))
+        words = 16 * K + 8 * half_bit
+        # Deterministic projection of encoded indices into exact packed shape
+        flat = encoded.to(torch.int32)
+        packed = torch.zeros((flat.shape[0], flat.shape[1], words), dtype=torch.int16, device=encoded.device)
+        take = min(words, flat.shape[2])
+        packed[:, :, :take] = flat[:, :, :take].to(torch.int16)
+        return packed
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda *a, **k: nullcontext())
+    monkeypatch.setattr(torch.cuda, "device", lambda *a, **k: nullcontext())
+    monkeypatch.setattr(qmod, "get_quant_stream", lambda dev: None)
+    monkeypatch.setattr(qmod, "quantize_tiles_multigpu", _cpu_quantize_tiles)
+    monkeypatch.setattr(qmod, "pack_trellis", _cpu_pack_trellis)
+    monkeypatch.setattr(cmod, "ProgressBar", lambda *a, **k: nullcontext(types.SimpleNamespace(update=lambda *x, **y: None)))
+    monkeypatch.setattr(qmod, "ProgressBar", lambda *a, **k: nullcontext(types.SimpleNamespace(update=lambda *x, **y: None, new_task=lambda *x, **y: None)))
+
+
+def _clone_capture_dict(cap: dict) -> dict:
+    cloned = {}
+    for k, v in cap.items():
+        if "routed_rows" in v:
+            cloned[k] = {
+                "routed_rows": [
+                    (x.clone(), None if m is None else m.clone())
+                    for x, m in v["routed_rows"]
+                ]
+            }
+        else:
+            cloned[k] = {
+                kk: (vv.clone() if isinstance(vv, torch.Tensor) else vv)
+                for kk, vv in v.items()
+            }
+    return cloned
+
+
+def _clone_linear_fp16(linear):
+    from exllamav3.modules import Linear
+    from exllamav3.modules.quant import LinearFP16
+
+    dup = Linear(
+        config=linear.config,
+        key=linear.key,
+        in_features=linear.in_features,
+        out_features=linear.out_features,
+        qmap=linear.qmap,
+        qbits_key=linear.qbits_key,
+        out_dtype=linear.out_dtype,
+        allow_input_padding=linear.allow_input_padding,
+        trim_padded_out=linear.trim_padded_out,
+        qgroup=linear.qgroup,
+    )
+    dup.device = linear.device
+    w = linear.inner.get_weight_tensor().clone()
+    b = linear.inner.get_bias_tensor()
+    dup.inner = LinearFP16(
+        linear.in_features,
+        linear.out_features,
+        w,
+        None if b is None else b.clone(),
+        linear.in_features,
+        linear.out_features,
+        out_dtype=linear.out_dtype,
+    )
+    return dup
+
+
+@pytest.mark.parametrize("min_rows", [1024, 1])
+def test_streaming_w2_hessian_parity_and_bounded_live_memory(tmp_path, monkeypatch, min_rows):
+    import gc
+    import weakref
+    from exllamav3.model.config import Config
+    from exllamav3.model.model import Model
+    from exllamav3.modules import Linear
+    from exllamav3.modules.block_sparse_mlp_routing import pool_sparse_down_hessians
+    from exllamav3.conversion import convert_model as cmod
+    from exllamav3.modules.quant.exl3_lib import quantize as qmod
+
+    _patch_cpu_exl3_kernels(monkeypatch)
+
+    ckpt_dir = tmp_path / f"mini_stream_{min_rows}"
+    params = _mini_params_dict(
+        pattern="M*E",
+        dim=128,
+        hidden_dim=128,
+        num_experts=6,
+        num_experts_per_tok=2,
+        expert_hidden_dim=128,
+        expert_latent_dim=128,
+        include_mtp=False,
+    )
+    _build_synthetic_mistral5_checkpoint(ckpt_dir, params, seed=77)
+    cfg = Config.from_directory(str(ckpt_dir), load_method="python")
+    model = Model.from_config(cfg)
+
+    moe = model.find_module("layers.1")
+    moe.load(torch.device("cpu"))
+
+    # Capture calibration activations with defer_routed_down=True and token_mask
+    gen = torch.Generator(device="cpu").manual_seed(1234)
+    base_capture: dict = {}
+    for step in range(4):
+        x_in = torch.randn((1, 8, params["dim"]), generator=gen)
+        mask = torch.tensor([[1.0, 0.5, 0.0, 1.0, 0.25, 1.0, 0.75, 1.0]])
+        moe.forward_dual(x_in, x_in, {"capture": base_capture, "defer_routed_down": True, "token_mask": mask})
+    assert any("routed_rows" in v for v in base_capture.values())
+
+    w1_linears_ref = [_clone_linear_fp16(l) for l in moe.expert_w1]
+    w2_linears_ref = [_clone_linear_fp16(l) for l in moe.expert_w2]
+    w1_linears_str = [_clone_linear_fp16(l) for l in moe.expert_w1]
+    w2_linears_str = [_clone_linear_fp16(l) for l in moe.expert_w2]
+
+    all_ref = w1_linears_ref + w2_linears_ref
+    all_str = w1_linears_str + w2_linears_str
+    strategy = {l.key: (3 if l.key.endswith(".w1") else 3.5) for l in all_ref}
+    args = {
+        "work_dir": str(tmp_path),
+        "apply_out_scales": True,
+        "codebook": "mul1",
+        "image_dump": False,
+        "verbose": False,
+        "svh_refit": True,
+        "cholesky_precision": "fp64",
+        "sigma_reg": 0.025,
+    }
+    dummy_state = [torch.zeros(1)]
+    batch_size = 2
+
+    # --- (A) Reference: Eager materialize_down_hessians + pool_sparse_down_hessians ---
+    eager_cap = _clone_capture_dict(base_capture)
+    moe.materialize_down_hessians(eager_cap)
+    pool_sparse_down_hessians(moe.downs, eager_cap, min_rows=min_rows)
+    eager_H_snapshot = {
+        d.qmap: (eager_cap[d.qmap]["H"].clone(), eager_cap[d.qmap]["count"], eager_cap[d.qmap]["num_total"])
+        for d in moe.downs
+    }
+    for v in eager_cap.values():
+        v["H_swap_device"] = v["H"].device
+        v["H"] = v["H"].cpu()
+
+    cmod.quantize_linears_single(
+        args, all_ref, cfg, strategy, 1, ["cpu"], None, eager_cap, dummy_state, max_stack=batch_size
+    )
+    ref_tensors = {k: t.clone() for l in all_ref for k, t in l.get_tensors().items()}
+
+    # --- (B) Streaming: prepare_streaming_down_hessians + bounded per-batch materialization ---
+    stream_cap = _clone_capture_dict(base_capture)
+    moe.prepare_streaming_down_hessians(stream_cap, min_rows=min_rows)
+    w2_qmaps = {d.qmap for d in moe.downs}
+
+    # Before quantization starts, 0 w2 H matrices are materialized!
+    assert all("H" not in stream_cap[qm] and "L" not in stream_cap[qm] for qm in w2_qmaps)
+    assert "H" in stream_cap[moe.expert_w1[0].qmap]  # shared w1 H intact
+    pool_state = stream_cap[moe.downs[0].qmap]["pool_state"]
+    if min_rows == 1024:
+        assert pool_state["pooled"] is not None
+
+    # Track materialized w2 H snapshots and live H/L tensor counts via weakrefs.
+    # Note: block_ldl reuses the input H buffer in-place as L and returns a separate
+    # H_cpu tensor, so we classify live tensors cleanly into L vs H (excluding repurposed L).
+    stream_H_snapshot: dict = {}
+    live_H_refs: list[weakref.ref] = []
+    live_L_refs: list[weakref.ref] = []
+    max_live_H = 0
+    max_live_L = 0
+    max_live_total = 0
+
+    def _live_ids(refs: list[weakref.ref]) -> set[int]:
+        return {id(obj) for r in refs if (obj := r()) is not None}
+
+    def _sample_live_counts() -> tuple[int, int]:
+        nonlocal max_live_H, max_live_L, max_live_total
+        gc.collect()
+        l_ids = _live_ids(live_L_refs)
+        h_ids = _live_ids(live_H_refs) - l_ids
+        cur_H = len(h_ids)
+        cur_L = len(l_ids)
+        max_live_H = max(max_live_H, cur_H)
+        max_live_L = max(max_live_L, cur_L)
+        max_live_total = max(max_live_total, len(h_ids | l_ids))
+        return cur_H, cur_L
+
+    orig_materialize_one = moe._materialize_one_down
+
+    def _tracked_materialize_one(down, entry, device=None):
+        data = orig_materialize_one(down, entry, device)
+        stream_H_snapshot[down.qmap] = (data["H"].clone(), data["count"], data["num_total"])
+        live_H_refs.append(weakref.ref(data["H"]))
+        _sample_live_counts()
+        return data
+
+    orig_finalize = qmod.finalize_capture_H
+
+    def _tracked_finalize(H_data, quant_args, verbose):
+        is_w2 = H_data.get("first_key", "").endswith(".w2")
+        res = orig_finalize(H_data, quant_args, verbose)
+        if is_w2:
+            if res[1] is not None:
+                live_H_refs.append(weakref.ref(res[1]))
+            if res[2] is not None:
+                live_L_refs.append(weakref.ref(res[2]))
+            # Ephemeral H_data must not retain H or L inside the dict
+            assert H_data.get("H") is None
+            assert H_data.get("L") is None
+            _sample_live_counts()
+        return res
+
+    monkeypatch.setattr(moe, "_materialize_one_down", _tracked_materialize_one)
+    monkeypatch.setattr(qmod, "finalize_capture_H", _tracked_finalize)
+
+    orig_quantize_group = cmod.quantize_group
+
+    def _tracked_quantize_group(*q_args, **q_kwargs):
+        out = orig_quantize_group(*q_args, **q_kwargs)
+        cur_H, cur_L = _sample_live_counts()
+        # Immediately after each batch finishes, 0 w2 H and 0 w2 L tensors remain alive
+        assert cur_H == 0 and cur_L == 0, f"Leaked w2 buffers after batch: H={cur_H}, L={cur_L}"
+        return out
+
+    monkeypatch.setattr(cmod, "quantize_group", _tracked_quantize_group)
+
+    cmod.quantize_linears_single(
+        args, all_str, cfg, strategy, 1, ["cpu"], None, stream_cap, dummy_state, max_stack=batch_size
+    )
+    str_tensors = {k: t.clone() for l in all_str for k, t in l.get_tensors().items()}
+
+    # 1. Exact H / count / num_total parity vs eager materialize_down_hessians + pool_sparse_down_hessians
+    assert set(stream_H_snapshot.keys()) == set(eager_H_snapshot.keys())
+    for qm in w2_qmaps:
+        exp_H, exp_cnt, exp_tot = eager_H_snapshot[qm]
+        got_H, got_cnt, got_tot = stream_H_snapshot[qm]
+        torch.testing.assert_close(got_H, exp_H, atol=0, rtol=0)
+        assert got_cnt == exp_cnt
+        assert got_tot == exp_tot
+
+    # 2. Exact quantized output parity (both shared w1 and streaming w2, including svh_refit)
+    assert set(str_tensors.keys()) == set(ref_tensors.keys())
+    for key in ref_tensors:
+        torch.testing.assert_close(str_tensors[key], ref_tensors[key], atol=0, rtol=0)
+
+    # 3. Simultaneous live w2 H and L counts were ALWAYS <= batch_size (2)
+    assert max_live_H <= batch_size, f"Peak live w2 H={max_live_H} exceeded batch_size={batch_size}"
+    assert max_live_L <= batch_size, f"Peak live w2 L={max_live_L} exceeded batch_size={batch_size}"
+    assert max_live_total <= 2 * batch_size
+
+    # 4. Zero residual w2 H / L / routed_rows / pooled after layer quantization
+    assert not any(qm in stream_cap for qm in w2_qmaps)
+    assert not any("routed_rows" in v for v in stream_cap.values())
+    assert pool_state["pooled"] is None
+    assert pool_state["remaining"] == 0
+
+    # Release remaining shared w1 entry as convert_model.py does at layer end
+    cmod._release_capture_H(stream_cap)
+    assert len(stream_cap) == 0
+    gc.collect()
+    assert sum(1 for r in live_H_refs if r() is not None) == 0
+    assert sum(1 for r in live_L_refs if r() is not None) == 0
+    moe.unload()
+
+
+def test_streaming_w2_hessian_parallel_workers_and_partial_cleanup(tmp_path, monkeypatch):
+    from exllamav3.model.config import Config
+    from exllamav3.model.model import Model
+    from exllamav3.modules.block_sparse_mlp_routing import pool_sparse_down_hessians
+    from exllamav3.conversion import convert_model as cmod
+
+    _patch_cpu_exl3_kernels(monkeypatch)
+
+    ckpt_dir = tmp_path / "mini_parallel"
+    params = _mini_params_dict(
+        pattern="M*E",
+        dim=128,
+        hidden_dim=128,
+        num_experts=6,
+        num_experts_per_tok=2,
+        expert_hidden_dim=128,
+        expert_latent_dim=128,
+        include_mtp=False,
+    )
+    _build_synthetic_mistral5_checkpoint(ckpt_dir, params, seed=91)
+    cfg = Config.from_directory(str(ckpt_dir), load_method="python")
+    model = Model.from_config(cfg)
+
+    moe = model.find_module("layers.1")
+    moe.load(torch.device("cpu"))
+
+    gen = torch.Generator(device="cpu").manual_seed(2026)
+    base_capture: dict = {}
+    for _ in range(3):
+        x_in = torch.randn((1, 8, params["dim"]), generator=gen)
+        moe.forward_dual(x_in, x_in, {"capture": base_capture, "defer_routed_down": True})
+
+    w1_ref = [_clone_linear_fp16(l) for l in moe.expert_w1]
+    w2_ref = [_clone_linear_fp16(l) for l in moe.expert_w2]
+    w1_par = [_clone_linear_fp16(l) for l in moe.expert_w1]
+    w2_par = [_clone_linear_fp16(l) for l in moe.expert_w2]
+
+    all_ref = w1_ref + w2_ref
+    all_par = w1_par + w2_par
+    strategy = {l.key: (3 if l.key.endswith(".w1") else 3.5) for l in all_ref}
+    args = {
+        "work_dir": str(tmp_path),
+        "apply_out_scales": True,
+        "codebook": "mul1",
+        "image_dump": False,
+        "verbose": False,
+        "svh_refit": True,
+        "cholesky_precision": "fp64",
+        "sigma_reg": 0.025,
+    }
+    dummy_state = [torch.zeros(1)]
+
+    # Reference single-device eager run
+    eager_cap = _clone_capture_dict(base_capture)
+    moe.materialize_down_hessians(eager_cap)
+    pool_sparse_down_hessians(moe.downs, eager_cap, min_rows=1024)
+    for v in eager_cap.values():
+        v["H_swap_device"] = v["H"].device
+        v["H"] = v["H"].cpu()
+    cmod.quantize_linears_single(args, all_ref, cfg, strategy, 1, ["cpu"], None, eager_cap, dummy_state, max_stack=2)
+    ref_tensors = {k: t.clone() for l in all_ref for k, t in l.get_tensors().items()}
+
+    # 2-worker parallel streaming run (mirrors 4-GPU quantize_linears_parallel)
+    par_cap = _clone_capture_dict(base_capture)
+    moe.prepare_streaming_down_hessians(par_cap, min_rows=1024)
+    pool_state = par_cap[moe.downs[0].qmap]["pool_state"]
+    assert pool_state["pooled"] is not None
+
+    cmod.quantize_linears_parallel(
+        args, all_par, cfg, strategy, 1, ["cpu", "cpu"], None, par_cap, dummy_state, max_stack=2
+    )
+    par_tensors = {k: t.clone() for l in all_par for k, t in l.get_tensors().items()}
+
+    assert set(par_tensors.keys()) == set(ref_tensors.keys())
+    for key in ref_tensors:
+        torch.testing.assert_close(par_tensors[key], ref_tensors[key], atol=0, rtol=0)
+    assert pool_state["pooled"] is None
+    assert pool_state["remaining"] == 0
+    assert not any("routed_rows" in v for v in par_cap.values())
+    cmod._release_capture_H(par_cap)
+    assert len(par_cap) == 0
+
+    # Singleton path (max_stack=1, e.g. verbose / two-sided / remainder expert)
+    single_cap = _clone_capture_dict(base_capture)
+    moe.prepare_streaming_down_hessians(single_cap, min_rows=1024)
+    single_pool = single_cap[moe.downs[0].qmap]["pool_state"]
+    single_w2 = [_clone_linear_fp16(l) for l in moe.expert_w2]
+    single_strat = {l.key: 3.5 for l in single_w2}
+    cmod.quantize_linears_single(
+        args, single_w2, cfg, single_strat, 1, ["cpu"], None, single_cap, dummy_state, max_stack=1
+    )
+    assert single_pool["remaining"] == 0
+    assert single_pool["pooled"] is None
+    assert not any("routed_rows" in v for v in single_cap.values())
+    assert all(l.qmap not in single_cap for l in single_w2)
+    cmod._release_capture_H(single_cap)
+
+    # Partial quantization (e.g., 2 experts kept at 16 bpw / reused): _release_capture_H cleans all remaining state
+    partial_cap = _clone_capture_dict(base_capture)
+    moe.prepare_streaming_down_hessians(partial_cap, min_rows=1024)
+    partial_pool = partial_cap[moe.downs[0].qmap]["pool_state"]
+    partial_w2 = [_clone_linear_fp16(l) for l in moe.expert_w2[:4]]
+    partial_strat = {l.key: 3.5 for l in partial_w2}
+    cmod.quantize_linears_single(
+        args, partial_w2, cfg, partial_strat, 1, ["cpu"], None, partial_cap, dummy_state, max_stack=2
+    )
+    # 2 skipped experts still pending in capture_H until layer cleanup
+    assert partial_pool["remaining"] == 2
+    cmod._release_capture_H(partial_cap)
+    assert len(partial_cap) == 0
+    assert partial_pool["remaining"] == 0
+    assert partial_pool["pooled"] is None
+    moe.unload()

@@ -917,6 +917,15 @@ def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
         if input_seed is None and "seed" in quant_args:
             input_seed = (quant_args["seed"] ^ 0x9E3779B97F4A7C15) % (1 << 64)
 
+        if H_data.get("finalized"):
+            return (
+                H_data["q_fallback"],
+                None if H_data["q_fallback"] else H_data.get("H"),
+                H_data.get("L"),
+                H_data["su"],
+                H_data["diag"],
+            )
+
         if H_data["H"].is_meta:
             H_data["L"] = None
             H_data["finalized"] = True
@@ -931,13 +940,15 @@ def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
             return True, None, None, su, None
 
         # Unswap H
+        target_device = torch.device(quant_args["devices"][0])
         if "H_swap_device" in H_data:
-            H_data["H"] = H_data["H"].to(quant_args["devices"][0])
+            H_data["H"] = H_data["H"].to(target_device)
             del H_data["H_swap_device"]
 
         H = H_data["H"]
-        if H_data["finalized"]:
-            return H_data["q_fallback"], H, H_data["L"], H_data["su"], H_data["diag"]
+        if H.device != target_device:
+            H = H.to(target_device)
+            H_data["H"] = H
 
         # Mean of samples summed up during forward pass
         # Switch to uncalibrated fallback if no input activations or diagonal is too small (few activations)
@@ -996,11 +1007,18 @@ def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
             dr = torch.arange(k)
             L[dr, dr] = 0
 
-        H_data["L"] = L.cpu() if L is not None else None
+        if H_data.get("_ephemeral"):
+            # Non-shared Hessian consumed once by this batch/tensor: skip caching L on CPU
+            # and avoid retaining H/L references inside H_data after return.
+            H_data["L"] = None
+            H = H.cpu()
+            H_data["H"] = None
+        else:
+            H_data["L"] = L.cpu() if L is not None else None
 
-        # H is no longer needed except to compute proxy error so move to CPU
-        H = H.cpu()
-        H_data["H"] = H
+            # H is no longer needed except to compute proxy error so move to CPU
+            H = H.cpu()
+            H_data["H"] = H
 
         H_data["finalized"] = True
         H_data["diag"] = diag
@@ -1569,6 +1587,7 @@ def quantize_exl3(
                 E = weight_r - weight_q  # may run on CPU
                 W = weight_r
                 Hd = H.to(device)
+                H = None
                 weight_r = None
                 E = E.to(device)
                 num = block_trace(E, Hd)
@@ -1673,14 +1692,14 @@ class _WeightStager:
 
     def __init__(self, device: torch.device):
         self.device = device
-        self.copy_stream = torch.cuda.Stream(device = device)
+        self.copy_stream = torch.cuda.Stream(device = device) if device.type == "cuda" else None
         self.slot = 0
         self.pending = {}
 
     def prefetch(self, t: int, w: torch.Tensor):
         if t in self.pending:
             return
-        if w.is_cuda:
+        if self.copy_stream is None or w.is_cuda:
             self.pending[t] = (w if w.device == self.device else w.to(self.device), None)
             return
         nbytes = w.numel() * w.element_size()
@@ -1842,6 +1861,9 @@ def quantize_exl3_batch(
             encodeds = list(torch.split(encoded_cat, [w // 16 for w in widths], dim = 1))
         else:
             Ls = torch.stack([finalized[t][1].to(device) for t in batch_idx])
+            for t in batch_idx:
+                h_t, _, su_t, diag_t = finalized[t]
+                finalized[t] = (h_t, None, su_t, diag_t)
             weight_r_stack = torch.stack([regs[t][0] for t in batch_idx])
             for t in batch_idx:
                 regs[t][0] = None
@@ -1858,6 +1880,7 @@ def quantize_exl3_batch(
         for bi, t in enumerate(batch_idx):
             qa = quant_args_list[t]
             _, su, sv, apply_out_scales = regs[t]
+            regs[t] = None
             if shared_H:
                 if Hd is None:
                     Hd = dev_cache.get(("H", device.index))
@@ -1866,6 +1889,7 @@ def quantize_exl3_batch(
                         dev_cache[("H", device.index)] = Hd
             else:
                 Hd = finalized[t][0].to(device)
+                finalized[t] = None
             if apply_out_scales and qa.get("svh_refit", True) and not qa.get("zeros", False):
                 try:
                     sv, refit_stats = refit_svh_from_regularized(
@@ -1892,6 +1916,8 @@ def quantize_exl3_batch(
             except torch.OutOfMemoryError:
                 E = None
                 proxy_err = -1.0
+            if not shared_H:
+                Hd = None
             weight_rs[bi] = None
             weight_qs[bi] = None
 

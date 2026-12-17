@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import re
+import threading
 from typing import Any
 from typing_extensions import override
 
@@ -15,6 +16,7 @@ import torch.nn.functional as F
 from ..model.config import Config
 from ..model.model import Model
 from ..modules import Module, Embedding, Linear, LayerNorm
+from ..modules.block_sparse_mlp_routing import pool_sparse_down_hessians
 from ..modules.rmsnorm import RMSNorm
 from ..modules.gated_rmsnorm import GatedRMSNorm
 
@@ -1291,6 +1293,186 @@ class Mistral5LatentMoE(Module):
         topk_weights = (topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)) * self.routed_scale
         return topk_ids, topk_weights
 
+    @staticmethod
+    def _accumulate_routed_rows(
+        down: Linear,
+        rows: list,
+        data: dict,
+        device: torch.device,
+        *,
+        consume: bool,
+    ) -> None:
+        """退避済みの routed_rows を 8192 行チャンクで `data["H"]` へ集計する。"""
+        tmp_capture = {down.qmap: data}
+        idx = 0
+        while rows if consume else idx < len(rows):
+            end = 0 if consume else idx
+            size = 0
+            while end < len(rows) and size < 8192:
+                size += rows[end][0].shape[0]
+                end += 1
+            if consume:
+                chunk = rows[:end]
+                del rows[:end]
+            else:
+                chunk = rows[idx:end]
+                idx = end
+            if len(chunk) == 1:
+                inputs = chunk[0][0].to(device)
+            else:
+                inputs = torch.cat([x for x, _ in chunk]).to(device)
+            params = {"capture": tmp_capture}
+            if any(mask is not None for _, mask in chunk):
+                params["token_mask"] = torch.cat([
+                    mask if mask is not None else torch.ones(x.shape[0])
+                    for x, mask in chunk
+                ]).to(device)
+            down.capture_H(inputs, params)
+
+    @staticmethod
+    def _needs_sparse_pool(downs: list[Linear], capture: dict, min_rows: int) -> bool:
+        """いずれかの専門家で有効行数が `min_rows` 未満になり得るか判定する。"""
+        for down in downs:
+            rows = capture.get(down.qmap, {}).get("routed_rows", [])
+            raw_count = 0
+            for x, mask in rows:
+                if mask is not None:
+                    return True
+                raw_count += x.shape[0]
+            if raw_count < min_rows:
+                return True
+        for down in downs:
+            rows = capture.get(down.qmap, {}).get("routed_rows", [])
+            valid = 0
+            for x, _ in rows:
+                if torch.isfinite(x).all():
+                    valid += x.shape[0]
+                else:
+                    valid += int(torch.isfinite(x).all(dim=1).sum().item())
+                if valid >= min_rows:
+                    break
+            if valid < min_rows:
+                return True
+        return False
+
+    def _materialize_one_down(
+        self,
+        down: Linear,
+        entry: dict,
+        device: torch.device | int | str | None = None,
+    ) -> dict:
+        """1 専門家分の `routed_rows` を即時消費して FP32 Hessian を生成し、必要に応じて疎プーリングを適用する。"""
+        target_device = torch.device(device) if device is not None else (down.device or torch.device("cpu"))
+        rows = entry.pop("routed_rows", [])
+        data = {
+            "H": torch.zeros(down.in_features, down.in_features, dtype=torch.float32, device=target_device),
+            "first_key": down.key,
+            "count": 0,
+            "finalized": False,
+            "num_total": 0,
+            "inf_nan": torch.zeros(2, dtype=torch.long, device=target_device),
+            "device": target_device,
+        }
+        self._accumulate_routed_rows(down, rows, data, target_device, consume=True)
+        infs, nans = data["inf_nan"][0].item(), data["inf_nan"][1].item()
+        if infs or nans:
+            numel = data["num_total"]
+            print(f" !! Warning: {down.qmap} state has {infs:,} inf values and {nans:,} NaN values (out of {numel:,})")
+
+        pool_state = entry.pop("pool_state", None)
+        counted = entry.pop("_pool_counted", False)
+        if isinstance(pool_state, dict):
+            with pool_state["lock"]:
+                pooled = pool_state.get("pooled")
+                total = pool_state.get("total", 0)
+                min_rows = pool_state.get("min_rows", 1024)
+            if pooled is not None and total and data["count"] < min_rows:
+                data["H"].add_(pooled.to(target_device), alpha=min_rows - data["count"])
+                data["count"] = min_rows
+            del pooled
+            if counted:
+                with pool_state["lock"]:
+                    pool_state["remaining"] -= 1
+                    if pool_state["remaining"] <= 0:
+                        pool_state["pooled"] = None
+        entry.clear()
+        return data
+
+    def prepare_streaming_down_hessians(self, capture: dict, min_rows: int = 1024) -> None:
+        """512 専門家の w2 Hessian を一括展開せず、バッチ量子化時のオンザフライ生成へ切り替える。
+
+        疎な専門家 (`count < min_rows`) が存在する場合のみ、単一の共有 `[D, D]` バッファで
+        `pool_sparse_down_hessians` と数式上完全に同一の `pooled` 行列（64 MiB）を事前集計する。
+        """
+        downs = [down for down in self.downs if down.qmap and down.device is not None]
+        if not downs:
+            return
+        has_materialized = any("H" in capture.get(d.qmap, {}) for d in downs)
+        has_deferred = any("routed_rows" in capture.get(d.qmap, {}) for d in downs)
+        if has_materialized and not has_deferred:
+            pool_sparse_down_hessians(self.downs, capture, min_rows=min_rows)
+            return
+
+        pooled = None
+        total = 0
+        if self._needs_sparse_pool(downs, capture, min_rows):
+            width = downs[0].in_features
+            pool_device = downs[0].device
+            pooled_acc = torch.zeros((width, width), dtype=torch.float32, device=pool_device)
+            tmp_H = torch.zeros((width, width), dtype=torch.float32, device=pool_device)
+            has_sparse = False
+            for down in downs:
+                rows = capture.get(down.qmap, {}).get("routed_rows", [])
+                if not rows:
+                    has_sparse = True
+                    continue
+                tmp_H.zero_()
+                tmp_data = {
+                    "H": tmp_H,
+                    "first_key": down.key,
+                    "count": 0,
+                    "finalized": False,
+                    "num_total": 0,
+                    "inf_nan": torch.zeros(2, dtype=torch.long, device=pool_device),
+                    "device": pool_device,
+                }
+                self._accumulate_routed_rows(down, rows, tmp_data, pool_device, consume=False)
+                if tmp_data["count"] < min_rows:
+                    has_sparse = True
+                if tmp_data["count"]:
+                    pooled_acc.add_(tmp_H)
+                    total += tmp_data["count"]
+            del tmp_H
+            if has_sparse and total:
+                pooled_acc.div_(total)
+                pooled = pooled_acc.cpu()
+            else:
+                total = 0
+            del pooled_acc
+
+        pool_state = {
+            "pooled": pooled,
+            "total": total,
+            "min_rows": min_rows,
+            "remaining": len(downs),
+            "lock": threading.Lock(),
+        }
+        for down in downs:
+            rows = capture.pop(down.qmap, {}).get("routed_rows", [])
+            entry: dict = {
+                "routed_rows": rows,
+                "pool_state": pool_state,
+                "_pool_counted": True,
+                "release_after_use": True,
+                "first_key": down.key,
+            }
+
+            def _materialize(device=None, _down=down, _entry=entry):
+                return self._materialize_one_down(_down, _entry, device)
+
+            entry["deferred_materialize"] = _materialize
+            capture[down.qmap] = entry
+
     def materialize_down_hessians(self, capture: dict) -> None:
         """全 GPU の校正行をまとめ、専門家ごとに 1 枚ずつ FP32 Hessian を作る。"""
         for down in self.downs:
@@ -1299,22 +1481,7 @@ class Mistral5LatentMoE(Module):
             rows = capture.pop(down.qmap, {}).get("routed_rows", [])
             data = down.init_H_data(True)
             capture[down.qmap] = data
-            while rows:
-                end = 0
-                size = 0
-                while end < len(rows) and size < 8192:
-                    size += rows[end][0].shape[0]
-                    end += 1
-                chunk = rows[:end]
-                del rows[:end]
-                inputs = torch.cat([x for x, _ in chunk]).to(down.device)
-                params = {"capture": capture}
-                if any(mask is not None for _, mask in chunk):
-                    params["token_mask"] = torch.cat([
-                        mask if mask is not None else torch.ones(x.shape[0])
-                        for x, mask in chunk
-                    ]).to(down.device)
-                down.capture_H(inputs, params)
+            self._accumulate_routed_rows(down, rows, data, down.device, consume=True)
             data["H"] = data["H"].cpu()
 
     def forward_dual(
