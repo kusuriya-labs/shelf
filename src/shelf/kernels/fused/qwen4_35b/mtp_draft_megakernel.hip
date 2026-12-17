@@ -1594,6 +1594,65 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
         sc_bf16(kQwen4_35bMtpOffNormed), sc_qs(),
         nullptr, in_args.final_hidden_out,
         false, 1u, s, cta, tid);
+
+    if (in_args.hs_suh != nullptr && in_args.hs_x_codes != nullptr &&
+        in_args.hs_x_scales != nullptr && in_args.hs_scratch != nullptr) {
+        grid_barrier(in_args.ctrl, s.base_epoch, tid);
+        if (cta < 16u && tid < 32u) {
+            constexpr uint32_t kHidden = 2048u;
+            constexpr uint32_t kGroups = 16u;
+            using u32x2_t = uint32_t __attribute__((ext_vector_type(2)));
+            const uint32_t col4 = cta * 128u + tid * 4u;
+            const u32x2_t xp = *reinterpret_cast<const u32x2_t*>(in_args.final_hidden_out + col4);
+            const u32x2_t sp = *reinterpret_cast<const u32x2_t*>(in_args.hs_suh + col4);
+            float v0 = __uint_as_float((xp[0] & 0xFFFFu) << 16u) *
+                       f16_bits_to_f32(static_cast<uint16_t>(sp[0] & 0xFFFFu));
+            float v1 = __uint_as_float(xp[0] & 0xFFFF0000u) *
+                       f16_bits_to_f32(static_cast<uint16_t>(sp[0] >> 16u));
+            float v2 = __uint_as_float((xp[1] & 0xFFFFu) << 16u) *
+                       f16_bits_to_f32(static_cast<uint16_t>(sp[1] & 0xFFFFu));
+            float v3 = __uint_as_float(xp[1] & 0xFFFF0000u) *
+                       f16_bits_to_f32(static_cast<uint16_t>(sp[1] >> 16u));
+            exl3_detail::fwht128(v0, v1, v2, v3, tid);
+            v0 *= kInvSqrt128; v1 *= kInvSqrt128; v2 *= kInvSqrt128; v3 *= kInvSqrt128;
+            float peak = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) peak = fmaxf(peak, __shfl_xor(peak, o, 32));
+            const float sc = peak * (1.0f / 127.0f);
+            const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+            auto q8 = [&](float v) -> int8_t {
+                return static_cast<int8_t>(static_cast<int32_t>(
+                    fminf(fmaxf(rintf(v * inv), -128.0f), 127.0f)));
+            };
+            const int8_t c0 = q8(v0), c1 = q8(v1), c2 = q8(v2), c3 = q8(v3);
+            const uint32_t packed =
+                (static_cast<uint32_t>(static_cast<uint8_t>(c0))) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(c1)) << 8u) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(c2)) << 16u) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(c3)) << 24u);
+            *reinterpret_cast<uint32_t*>(in_args.hs_x_codes + col4) = packed;
+            constexpr size_t kGscaleOff = (kHidden * sizeof(uint16_t) + 255u) & ~size_t(255u);
+            constexpr size_t kGbiasOff = (kGscaleOff + kGroups * sizeof(float) + 255u) & ~size_t(255u);
+            auto* sb = static_cast<uint8_t*>(in_args.hs_scratch);
+            auto* xh = reinterpret_cast<_Float16*>(sb);
+            const float f0 = static_cast<float>(c0) * (1.0f / 128.0f);
+            const float f1 = static_cast<float>(c1) * (1.0f / 128.0f);
+            const float f2 = static_cast<float>(c2) * (1.0f / 128.0f);
+            const float f3 = static_cast<float>(c3) * (1.0f / 128.0f);
+            xh[col4 + 0u] = static_cast<_Float16>(f0);
+            xh[col4 + 1u] = static_cast<_Float16>(f1);
+            xh[col4 + 2u] = static_cast<_Float16>(f2);
+            xh[col4 + 3u] = static_cast<_Float16>(f3);
+            float sum = (f0 + f1) + (f2 + f3);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+            if (tid == 0u) {
+                in_args.hs_x_scales[cta] = sc;
+                reinterpret_cast<float*>(sb + kGscaleOff)[cta] = 128.0f * sc;
+                reinterpret_cast<float*>(sb + kGbiasOff)[cta] = 1027.5f * sum;
+            }
+        }
+    }
 }
 
 }
