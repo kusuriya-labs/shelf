@@ -1858,7 +1858,7 @@ static uint32_t mcu_elastic_k_cap() noexcept {
     const char* env = std::getenv("SHELF_MCU_MTP_ELASTIC_K");
     if (env != nullptr && env[0] != '\0') {
         const unsigned long v = std::strtoul(env, nullptr, 10);
-        if (v >= 2u && v <= 5u) return static_cast<uint32_t>(v);
+        if (v >= 2u && v <= 15u) return static_cast<uint32_t>(v);
     }
     return 0u;
 }
@@ -4206,7 +4206,7 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
         return out;
     }
     const uint32_t prefix_rows = pos - drafter.last_position;
-    if (prefix_rows == 0u || prefix_rows > 6u || prefix_rows > drafter.last_tokens.size()) {
+    if (prefix_rows == 0u || prefix_rows > 16u || prefix_rows > drafter.last_tokens.size()) {
         return out;
     }
     Executor& draft_exec = draft_executor(drafter);
@@ -4236,19 +4236,37 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
         const char* env = std::getenv("SHELF_MCU_MTP_ELASTIC_K");
         if (env != nullptr && env[0] != '\0') {
             const unsigned long v = std::strtoul(env, nullptr, 10);
-            if (v >= 2u && v <= 5u) return static_cast<uint32_t>(v);
+            if (v >= 2u && v <= 15u) return static_cast<uint32_t>(v);
         }
         return 0u;
     }();
+    if (pos > limit || limit - pos < verify_count) return out;
     const uint32_t hidden_cap_rows = static_cast<uint32_t>(drafter.hidden_cache.dim(0));
-    const uint32_t spec_cap_rows =
+    const uint32_t qsa_cap_rows =
         drafter.spec_state.qsa.rows != 0u ? drafter.spec_state.qsa.rows : hidden_cap_rows;
-    const uint32_t gdn_cap_rows =
+    const uint32_t ple_cap_rows =
+        drafter.spec_state.ple.rows != 0u ? drafter.spec_state.ple.rows : hidden_cap_rows;
+    const uint32_t spec_cap_rows = std::min(qsa_cap_rows, ple_cap_rows);
+    uint32_t gdn_cap_rows =
         drafter.verify_capacity != 0u ? (drafter.verify_capacity + 1u) : hidden_cap_rows;
-    const uint32_t max_verify_rows = std::min({6u, hidden_cap_rows, spec_cap_rows, gdn_cap_rows});
-    const uint32_t peak_verify_count =
-        std::max(verify_count, std::min(max_verify_rows, elastic_k_env + 1u));
-    if (pos > limit || limit - pos < peak_verify_count) return out;
+    if (drafter.gdn_history.initialized) {
+        gdn_cap_rows = std::min(gdn_cap_rows, drafter.gdn_history.rows + 1u);
+    }
+    const uint32_t target_cap_rows =
+        target.config.max_batch_rows != 0u ? target.config.max_batch_rows : hidden_cap_rows;
+    const uint32_t room_cap_rows = limit - pos;
+    const uint32_t max_verify_rows = std::min({
+        16u, hidden_cap_rows, spec_cap_rows, gdn_cap_rows, target_cap_rows, room_cap_rows});
+    if (max_verify_rows < verify_count) return out;
+    const char* ngram_env = std::getenv("SHELF_MCU_MTP_NGRAM");
+    const bool effective_ngram =
+        (ngram_env != nullptr && ngram_env[0] != '\0')
+            ? (std::strcmp(ngram_env, "0") != 0)
+            : ngram_requested;
+    const uint32_t dynamic_cap = effective_ngram
+        ? max_verify_rows
+        : std::min(max_verify_rows, elastic_k_env + 1u);
+    const uint32_t peak_verify_count = std::max(verify_count, dynamic_cap);
     ::shelf::execution::McuMtpVerifyTail mcu_tail{};
     mcu_tail.runtime = target.mcu_mtp_runtime;
     if (target.external_input_preparer) {
@@ -4324,7 +4342,7 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     mcu_tail.max_target_pos = max_target_pos;
     mcu_tail.max_draft_pos = max_draft_pos;
     mcu_tail.max_loop_rounds = std::min<uint32_t>(remaining_tokens, 256u);
-    mcu_tail.max_verify_rows = max_verify_rows;
+    mcu_tail.max_verify_rows = peak_verify_count;
 
     out.emitted.resize(std::min<uint32_t>(remaining_tokens, 512u), -1);
     mcu_tail.host_emitted_ring = out.emitted.data();
@@ -4346,7 +4364,8 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
 
     std::vector<int32_t> dummy_tokens(verify_count, pending_token);
     mcu_tail.host_verify_tokens = dummy_tokens.data();
-    std::vector<ExecuteBatchOptions> verify_options = build_verify_options(drafter, drafts);
+    std::vector<ExecuteBatchOptions> verify_options =
+        build_verify_options(drafter, peak_verify_count - 1u);
     verify_options[0].mcu_mtp_tail = &mcu_tail;
 
     std::vector<ScheduledRequest> requests;

@@ -916,7 +916,7 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
     const uint32_t lane = tid & 31u;
 
     __shared__ int32_t s_sampled[16];
-    __shared__ int32_t s_tmp_hist[16];
+    __shared__ int32_t s_tmp_hist[24];
     __shared__ alignas(16) unsigned char s_step_res_bytes[sizeof(sampling::InWgpSamplingStepResult)];
     __shared__ uint32_t s_dfa_states[16];
     __shared__ uint32_t s_row_fallback;
@@ -928,9 +928,9 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
 
     sampling::InWgpSamplingState* samp = a->sampling_state;
     if (samp == nullptr) {
-        if (wave < rows && wave < 16u) {
-            const float* vr = a->refine_max_val + static_cast<size_t>(wave) * a->max_unique;
-            const int32_t* ir = a->refine_max_id + static_cast<size_t>(wave) * a->max_unique;
+        for (uint32_t row = wave; row < rows && row < 16u; row += 8u) {
+            const float* vr = a->refine_max_val + static_cast<size_t>(row) * a->max_unique;
+            const int32_t* ir = a->refine_max_id + static_cast<size_t>(row) * a->max_unique;
             float bv = -INFINITY;
             int32_t bi = INT32_MAX;
             for (uint32_t i = lane; i < n; i += 32u) {
@@ -951,7 +951,7 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                 }
             }
             if (lane == 0u) {
-                s_sampled[wave] = (bi == INT32_MAX) ? 0 : bi;
+                s_sampled[row] = (bi == INT32_MAX) ? 0 : bi;
             }
         }
         if (tid == 0u) {
@@ -1268,7 +1268,7 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                 out->final_target_pos = next_pos;
                 out->final_last_pos = prev_pos;
                 out->final_last_len = committed;
-                for (uint32_t i = 0u; i < committed && i < 8u; ++i) {
+                for (uint32_t i = 0u; i < committed && i < 16u; ++i) {
                     out->final_last_tokens[i] = a->verify_tokens[i];
                 }
                 if (top2_picked && a->rollback_args != nullptr) {
@@ -1308,7 +1308,7 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                         for (uint32_t i = 0u; i < pg->prefix_tail_len && hlen < 8u; ++i) {
                             s_tmp_hist[hlen++] = pg->prefix_tail[i];
                         }
-                        for (uint32_t i = 0u; i < committed && hlen < 16u; ++i) {
+                        for (uint32_t i = 0u; i < committed && hlen < 24u; ++i) {
                             s_tmp_hist[hlen++] = a->verify_tokens[i];
                         }
                         const uint32_t new_len = hlen > keep_max ? keep_max : hlen;
@@ -1320,7 +1320,11 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                     }
                     if (a->shadow_ngram != nullptr && a->shadow_ngram->enabled != 0u) {
                         if (a->shadow_ngram->last_used_ngram != 0u) {
-                            if (accepted == drafts && drafts > 0u) {
+                            const uint32_t base_d = a->base_drafts != 0u ? a->base_drafts : drafts;
+                            const bool ngram_ok =
+                                (drafts > 0u) &&
+                                (accepted == drafts || (drafts > base_d && accepted >= base_d && accepted >= 4u));
+                            if (ngram_ok) {
                                 if (a->shadow_ngram->copy_streak < 8u) {
                                     a->shadow_ngram->copy_streak += 1u;
                                 }
@@ -1340,7 +1344,7 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                             a->shadow_ngram->copy_mode = 0u;
                             a->shadow_ngram->copy_streak = 0u;
                         }
-                        const uint32_t n_pend = committed < 8u ? committed : 8u;
+                        const uint32_t n_pend = committed < 16u ? committed : 16u;
                         for (uint32_t i = 0u; i < n_pend; ++i) {
                             a->shadow_ngram->pending_tokens[i] = a->verify_tokens[i];
                         }
@@ -1357,7 +1361,10 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                         *a->prev_full_accept_ptr = (accepted >= base_d) ? 1u : 0u;
                     }
                     a->verify_tokens[0] = pending;
-                    for (uint32_t i = 0u; i <= max_drafts; ++i) {
+                    uint32_t pos_fill = a->max_verify_rows > (max_drafts + 1u)
+                        ? a->max_verify_rows : (max_drafts + 1u);
+                    if (pos_fill > 16u) pos_fill = 16u;
+                    for (uint32_t i = 0u; i < pos_fill; ++i) {
                         a->verify_positions_dev[i] = next_pos + i;
                         if (a->verify_rope_positions_dev != nullptr) {
                             a->verify_rope_positions_dev[i] = next_pos + i;
@@ -1371,7 +1378,7 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                         mut_a->gdn_pp_bank = next_bank;
                         __scoped_atomic_store_n(
                             a->verify_gdn_defer_ptr,
-                            1u | (next_bank << 4u) | (committed << 8u) | ((gdn_row_mask & 0xFFu) << 12u),
+                            1u | (next_bank << 4u) | ((gdn_row_mask & 0xFFFFu) << 16u),
                             __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
                     } else if (mb->runtime_bindings != nullptr &&
                                a->commit_node_pc < mb->runtime_binding_count) {
@@ -1396,7 +1403,7 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                     if (a->gdn_pp_enabled != 0u && a->commit_args != nullptr &&
                         a->gdn_pp_delta_base != nullptr && a->gdn_pp_k_base != nullptr &&
                         a->gdn_pp_a_base != nullptr) {
-                        const uint64_t row_off = static_cast<uint64_t>(a->gdn_pp_bank) * 8ull;
+                        const uint64_t row_off = static_cast<uint64_t>(a->gdn_pp_bank) * 16ull;
                         a->commit_args->compact_delta =
                             a->gdn_pp_delta_base + row_off * a->gdn_pp_vdim;
                         a->commit_args->compact_k =
@@ -1413,7 +1420,11 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                         McuShadowNgramState* ng = a->shadow_ngram;
                         if (ng->enabled != 0u) {
                             if (ng->last_used_ngram != 0u) {
-                                if (accepted == drafts && drafts > 0u) {
+                                const uint32_t base_d = a->base_drafts != 0u ? a->base_drafts : drafts;
+                                const bool ngram_ok =
+                                    (drafts > 0u) &&
+                                    (accepted == drafts || (drafts > base_d && accepted >= base_d && accepted >= 4u));
+                                if (ngram_ok) {
                                     if (ng->copy_streak < 8u) ng->copy_streak += 1u;
                                     if (ng->copy_streak >= 2u) {
                                         ng->copy_mode = 1u;
@@ -1432,7 +1443,7 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                             if (ng->pending_count > 0u) {
                                 mcu_shadow_ngram_ingest_pending(ng);
                             }
-                            const uint32_t n_pend = committed < 8u ? committed : 8u;
+                            const uint32_t n_pend = committed < 16u ? committed : 16u;
                             for (uint32_t i = 0u; i < n_pend; ++i) {
                                 ng->pending_tokens[i] = a->verify_tokens[i];
                             }
@@ -1724,7 +1735,7 @@ __device__ __noinline__ void mcu_in_wgp_mtp_accept_top2_fixup(
             const uint64_t a_lstride = a->commit_args->compact_a_layer_stride;
             const uint64_t vdim = a->gdn_pp_vdim;
             const uint64_t vheads = a->gdn_pp_vheads;
-            const uint64_t row_off = static_cast<uint64_t>(bank) * 8ull;
+            const uint64_t row_off = static_cast<uint64_t>(bank) * 16ull;
             for (uint32_t l = 0u; l < nlayers; ++l) {
                 float* d_dst = a->gdn_pp_delta_base + l * d_lstride + (row_off + b) * vdim;
                 const float* d_src = a->gdn_pp_delta_base + l * d_lstride + (row_off + b + 1u) * vdim;
@@ -1844,8 +1855,33 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                          (a->prev_full_accept_ptr == nullptr || *a->prev_full_accept_ptr != 0u))
                             ? a->elastic_max_drafts
                             : a->max_drafts;
+                    uint32_t dyn_max_drafts =
+                        (a->sampling_state == nullptr && a->draft_gumbel_coupling == 0u &&
+                         a->ngram_max_drafts > 0u)
+                            ? a->ngram_max_drafts
+                            : bg_target_drafts;
+                    if (dyn_max_drafts > 15u) dyn_max_drafts = 15u;
+                    if (a->accept_args != nullptr) {
+                        const uint32_t cur_pos = a->accept_args->cur_target_pos;
+                        const uint32_t t_room = a->accept_args->max_target_pos > cur_pos
+                            ? (a->accept_args->max_target_pos - cur_pos) : 0u;
+                        const uint32_t d_room = a->accept_args->max_draft_pos > cur_pos
+                            ? (a->accept_args->max_draft_pos - cur_pos) : 0u;
+                        const uint32_t rem = a->accept_args->remaining_tokens;
+                        uint32_t room = t_room < rem ? t_room : rem;
+                        if (a->accept_args->output != nullptr &&
+                            a->accept_args->emitted_ring_capacity > a->accept_args->output->loop_total_emitted) {
+                            const uint32_t r_room =
+                                a->accept_args->emitted_ring_capacity - a->accept_args->output->loop_total_emitted;
+                            if (r_room < room) room = r_room;
+                        }
+                        uint32_t max_d_room = room > 1u ? (room - 1u) : 0u;
+                        if (d_room < max_d_room) max_d_room = d_room;
+                        if (dyn_max_drafts > max_d_room) dyn_max_drafts = max_d_room;
+                    }
                     if (mlen >= 3u && avail_fwd >= 1u) {
-                        const uint32_t cap = bg_target_drafts < 8u ? bg_target_drafts : 8u;
+                        uint32_t cap = dyn_max_drafts > bg_target_drafts ? dyn_max_drafts : bg_target_drafts;
+                        if (cap > 15u) cap = 15u;
                         const uint32_t plen = avail_fwd < cap ? avail_fwd : cap;
                         for (uint32_t u = 0u; u < plen; ++u) {
                             ng->bg_pred[u] =
@@ -1860,10 +1896,15 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                     }
                     if (ng->copy_mode != 0u && ng->bg_cand_valid != 0u &&
                         mlen >= ng->min_match_full_skip && ng->bg_pred_len >= bg_target_drafts) {
-                        for (uint32_t u = 0u; u < bg_target_drafts; ++u) {
+                        uint32_t cur_drafts = bg_target_drafts;
+                        if (a->sampling_state == nullptr && a->draft_gumbel_coupling == 0u &&
+                            dyn_max_drafts > cur_drafts) {
+                            const uint32_t want = ng->bg_pred_len < dyn_max_drafts ? ng->bg_pred_len : dyn_max_drafts;
+                            if (want > cur_drafts) cur_drafts = want;
+                        }
+                        for (uint32_t u = 0u; u < cur_drafts; ++u) {
                             a->verify_tokens_dev[1u + u] = ng->bg_pred[u];
                         }
-                        const uint32_t cur_drafts = bg_target_drafts;
                         const uint32_t cur_rows = cur_drafts + 1u;
                         if (a->verify_tree_branch_leaf_ptr != nullptr) {
                             *a->verify_tree_branch_leaf_ptr = 0u;
@@ -1878,12 +1919,16 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                         if (a->head_rows_ptr != nullptr) *a->head_rows_ptr = cur_rows;
                         if (a->accept_args != nullptr) {
                             a->accept_args->drafts = cur_drafts;
-                            if (cur_rows >= 1u && cur_rows <= 8u &&
+                            if (cur_rows >= 1u && cur_rows <= 16u &&
                                 a->verify_uc_ptrs[cur_rows - 1u] != nullptr) {
                                 a->accept_args->unique_count = a->verify_uc_ptrs[cur_rows - 1u];
                             }
                         }
                         if (mb->runtime_bindings != nullptr) {
+                            if (a->verify_pc < mb->runtime_binding_count) {
+                                mb->runtime_bindings[a->verify_pc].variant_id = static_cast<uint16_t>(
+                                    cur_rows <= 4u ? a->verify_var_small : a->verify_var_m16);
+                            }
                             if (a->verify_rot_pc < mb->runtime_binding_count) {
                                 mb->runtime_bindings[a->verify_rot_pc].variant_id = cur_rows <= 4u ? 2u : 17u;
                                 mb->runtime_bindings[a->verify_rot_pc].workgroup_count_x = cur_rows;
@@ -2018,7 +2063,7 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
         uint32_t draft_dfa_st = sampling::kInWgpDfaInvalidState;
         if (use_dfa_draft) {
             draft_dfa_st = ds->dfa_current_state;
-            for (uint32_t s = 0u; s < eff_step && s < 6u; ++s) {
+            for (uint32_t s = 0u; s < eff_step && s < 16u; ++s) {
                 draft_dfa_st = sampling::dfa_token_next_state(
                     ds->dfa, draft_dfa_st, a->verify_tokens_dev[1u + s]);
             }
@@ -2170,7 +2215,29 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                     a->elastic_max_drafts > a->max_drafts &&
                     a->sampling_state == nullptr &&
                     (a->prev_full_accept_ptr == nullptr || *a->prev_full_accept_ptr != 0u);
-                const uint32_t hard_cap = elastic_ok ? a->elastic_max_drafts : a->max_drafts;
+                uint32_t hard_cap = elastic_ok ? a->elastic_max_drafts : a->max_drafts;
+                uint32_t dyn_room_cap = 15u;
+                if (a->accept_args != nullptr) {
+                    const uint32_t cur_pos = a->accept_args->cur_target_pos;
+                    const uint32_t t_room = a->accept_args->max_target_pos > cur_pos
+                        ? (a->accept_args->max_target_pos - cur_pos) : 0u;
+                    const uint32_t d_room = a->accept_args->max_draft_pos > cur_pos
+                        ? (a->accept_args->max_draft_pos - cur_pos) : 0u;
+                    const uint32_t rem = a->accept_args->remaining_tokens;
+                    uint32_t room = t_room < rem ? t_room : rem;
+                    if (a->accept_args->output != nullptr &&
+                        a->accept_args->emitted_ring_capacity > a->accept_args->output->loop_total_emitted) {
+                        const uint32_t r_room =
+                            a->accept_args->emitted_ring_capacity - a->accept_args->output->loop_total_emitted;
+                        if (r_room < room) room = r_room;
+                    }
+                    uint32_t max_d_room = room > 1u ? (room - 1u) : 0u;
+                    if (d_room < max_d_room) max_d_room = d_room;
+                    if (max_d_room < dyn_room_cap) dyn_room_cap = max_d_room;
+                }
+                if (elastic_ok && hard_cap > dyn_room_cap) {
+                    hard_cap = dyn_room_cap > a->max_drafts ? dyn_room_cap : a->max_drafts;
+                }
                 uint32_t go_verify = 0u;
                 if (cur_drafts >= hard_cap) {
                     go_verify = 1u;
@@ -2190,18 +2257,33 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                     const uint32_t p_idx = eff_step;
                     if (p_idx < ng->bg_pred_len && tok == ng->bg_pred[p_idx]) {
                         const uint32_t eff_mlen = ng->bg_cand_mlen + cur_drafts;
-                        const uint32_t ng_cap = hard_cap;
+                        uint32_t ng_cap = hard_cap;
+                        if (a->sampling_state == nullptr && a->ngram_max_drafts > hard_cap &&
+                            ng->fail_streak == 0u) {
+                            uint32_t dyn_ng = a->ngram_max_drafts < dyn_room_cap
+                                ? a->ngram_max_drafts : dyn_room_cap;
+                            if (eff_mlen >= ng->min_match_full_skip) {
+                                if (dyn_ng > ng_cap) ng_cap = dyn_ng;
+                            } else if (eff_mlen >= ng->min_match_extend) {
+                                const uint32_t m4 = hard_cap > 3u ? hard_cap : 3u;
+                                const uint32_t tgt = dyn_ng < m4 ? dyn_ng : m4;
+                                if (tgt > ng_cap) ng_cap = tgt;
+                            }
+                        }
                         const uint32_t rem_slots = ng_cap > cur_drafts ? (ng_cap - cur_drafts) : 0u;
                         const uint32_t avail_rem = ng->bg_pred_len > cur_drafts ? (ng->bg_pred_len - cur_drafts) : 0u;
                         const bool agree_enough = (eff_step == 1u) || (ng->fail_streak == 0u);
                         if (rem_slots > 0u && agree_enough &&
-                            eff_mlen >= ng->min_match_replace && avail_rem >= rem_slots) {
-                            for (uint32_t u = 0u; u < rem_slots; ++u) {
+                            eff_mlen >= ng->min_match_replace && avail_rem >= 1u &&
+                            (eff_step == 1u || cur_drafts + avail_rem >= a->max_drafts)) {
+                            const uint32_t fill = avail_rem < rem_slots ? avail_rem : rem_slots;
+                            for (uint32_t u = 0u; u < fill; ++u) {
                                 a->verify_tokens_dev[cur_drafts + 1u + u] = ng->bg_pred[cur_drafts + u];
                             }
-                            cur_drafts += rem_slots;
+                            cur_drafts += fill;
                             go_verify = 1u;
-                            ng->hits_replace += 1u;
+                            if (eff_step == 0u) ng->hits_replace += 1u;
+                            else ng->hits_extend += 1u;
                             ng->last_used_ngram = 1u;
                             ngram_used = 1u;
                         } else if (rem_slots > 0u && go_verify != 0u && agree_enough &&
@@ -2270,12 +2352,16 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                     if (a->head_rows_ptr != nullptr) *a->head_rows_ptr = cur_rows;
                     if (a->accept_args != nullptr) {
                         a->accept_args->drafts = cur_drafts;
-                        if (cur_rows >= 1u && cur_rows <= 8u &&
+                        if (cur_rows >= 1u && cur_rows <= 16u &&
                             a->verify_uc_ptrs[cur_rows - 1u] != nullptr) {
                             a->accept_args->unique_count = a->verify_uc_ptrs[cur_rows - 1u];
                         }
                     }
                     if (mb->runtime_bindings != nullptr) {
+                        if (a->verify_pc < mb->runtime_binding_count) {
+                            mb->runtime_bindings[a->verify_pc].variant_id = static_cast<uint16_t>(
+                                (cur_rows <= 4u || tree_leaf != 0u) ? a->verify_var_small : a->verify_var_m16);
+                        }
                         if (a->verify_rot_pc < mb->runtime_binding_count) {
                             mb->runtime_bindings[a->verify_rot_pc].variant_id = cur_rows <= 4u ? 2u : 17u;
                             mb->runtime_bindings[a->verify_rot_pc].workgroup_count_x = cur_rows;

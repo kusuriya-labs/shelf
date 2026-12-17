@@ -1839,11 +1839,8 @@ __device__ __forceinline__ float in_wgp_apply_o1_presence(
     float presence_penalty,
     const uint32_t* presence_bitset,
     uint32_t presence_bitset_words,
+    const int32_t* spec_tokens,
     uint32_t spec_count,
-    int32_t sp0,
-    int32_t sp1,
-    int32_t sp2,
-    int32_t sp3,
     uint32_t& out_invalid) noexcept {
     if (isnan(raw) != 0 || (isinf(raw) != 0 && raw > 0.0f)) {
         out_invalid = 1u;
@@ -1854,10 +1851,14 @@ __device__ __forceinline__ float in_wgp_apply_o1_presence(
     const uint32_t widx = tok >> 5u;
     bool present = (presence_bitset != nullptr && widx < presence_bitset_words) &&
                    ((presence_bitset[widx] & (1u << (tok & 31u))) != 0u);
-    if (!present && spec_count > 0u) {
+    if (!present && spec_count > 0u && spec_tokens != nullptr) {
         const int32_t itok = static_cast<int32_t>(tok);
-        present = (itok == sp0) || (spec_count >= 2u && itok == sp1) ||
-                  (spec_count >= 3u && itok == sp2) || (spec_count >= 4u && itok == sp3);
+        for (uint32_t i = 0u; i < spec_count; ++i) {
+            if (itok == spec_tokens[i]) {
+                present = true;
+                break;
+            }
+        }
     }
     if (!present) return raw;
     const float sc = raw - presence_penalty;
@@ -2002,10 +2003,6 @@ __device__ __forceinline__ int32_t in_wgp_sample_screened_topk_gumbel_impl(
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5u);
     const uint32_t lane = tid & 31u;
     const bool has_presence = in_wgp_is_finite_f32(presence_penalty) && presence_penalty != 0.0f;
-    const int32_t sp0 = (spec_count >= 1u && spec_tokens != nullptr) ? spec_tokens[0] : -1;
-    const int32_t sp1 = (spec_count >= 2u && spec_tokens != nullptr) ? spec_tokens[1] : -1;
-    const int32_t sp2 = (spec_count >= 3u && spec_tokens != nullptr) ? spec_tokens[2] : -1;
-    const int32_t sp3 = (spec_count >= 4u && spec_tokens != nullptr) ? spec_tokens[3] : -1;
 
     float top0_v = -INFINITY;
     int32_t top0_id = INT32_MAX;
@@ -2028,7 +2025,7 @@ __device__ __forceinline__ int32_t in_wgp_sample_screened_topk_gumbel_impl(
                 ? in_wgp_apply_o1_presence(
                       tok, row_logits[tok], has_presence, presence_penalty,
                       presence_bitset, presence_bitset_words,
-                      spec_count, sp0, sp1, sp2, sp3, local_invalid)
+                      spec_tokens, spec_count, local_invalid)
                 : -INFINITY;
             const bool pass = valid &&
                 in_wgp_cand_beats_thresh(sc, static_cast<int32_t>(tok), thresh_v, thresh_id);
@@ -2133,10 +2130,6 @@ __device__ __forceinline__ void in_wgp_partition_topk_impl(
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5u);
     const uint32_t lane = tid & 31u;
     const bool has_presence = in_wgp_is_finite_f32(presence_penalty) && presence_penalty != 0.0f;
-    const int32_t sp0 = (spec_count >= 1u && spec_tokens != nullptr) ? spec_tokens[0] : -1;
-    const int32_t sp1 = (spec_count >= 2u && spec_tokens != nullptr) ? spec_tokens[1] : -1;
-    const int32_t sp2 = (spec_count >= 3u && spec_tokens != nullptr) ? spec_tokens[2] : -1;
-    const int32_t sp3 = (spec_count >= 4u && spec_tokens != nullptr) ? spec_tokens[3] : -1;
 
     float top0_v = -INFINITY;
     int32_t top0_id = INT32_MAX;
@@ -2154,7 +2147,7 @@ __device__ __forceinline__ void in_wgp_partition_topk_impl(
             ? in_wgp_apply_o1_presence(
                   tok, row_logits[tok], has_presence, presence_penalty,
                   presence_bitset, presence_bitset_words,
-                  spec_count, sp0, sp1, sp2, sp3, local_invalid)
+                  spec_tokens, spec_count, local_invalid)
             : -INFINITY;
         const bool pass = valid &&
             in_wgp_cand_beats_thresh(sc, static_cast<int32_t>(tok), thresh_v, thresh_id);

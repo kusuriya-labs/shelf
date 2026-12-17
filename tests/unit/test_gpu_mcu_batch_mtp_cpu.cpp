@@ -256,18 +256,13 @@ void test_shadow_ngram_shared_helpers() {
     check(ng.copy_streak == 0u && ng.copy_mode == 0u && ng.fail_streak == 1u,
           "partial accept exits copy_mode and increments fail_streak");
 
-    ng.pending_tokens[0] = 70;
-    ng.pending_tokens[1] = 80;
-    ng.pending_tokens[2] = 90;
-    ng.pending_tokens[3] = 100;
-    ng.pending_tokens[4] = 110;
-    ng.pending_tokens[5] = 120;
-    ng.pending_tokens[6] = 130;
-    ng.pending_tokens[7] = 140;
-    ng.pending_count = 11u;
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        ng.pending_tokens[i] = static_cast<int32_t>(70u + i * 10u);
+    }
+    ng.pending_count = 19u;
     mcu::shadow_ngram_ingest_pending(&ng);
-    check(ng.total_tokens == 24u && ng.pending_count == 0u,
-          "shadow ngram ingest_pending clamps count to 8 and clears pending_count");
+    check(ng.total_tokens == 32u && ng.pending_count == 0u,
+          "shadow ngram ingest_pending clamps count to 16 and clears pending_count");
     mcu::shadow_ngram_ingest_pending(nullptr);
 
     mcu::McuShadowNgramState sat = ng;
@@ -727,6 +722,35 @@ void test_batch_mtp_sampling_policy_and_abi() {
     }
 }
 
+void test_mcu_mtp_verify_history_cap_contract() {
+    check(mcu::mcu_mtp_verify_max_rows_cap(4u, 16u, true, 15u, true, 16u, true, 16u) == 16u,
+          "full 16-row histories allow 16 rows");
+    check(mcu::mcu_mtp_verify_max_rows_cap(4u, 16u, true, 3u, true, 16u, true, 16u) == 4u,
+          "gdn capture_rows=3 clamps max_rows_cap to 4");
+    check(mcu::mcu_mtp_verify_max_rows_cap(4u, 16u, true, 7u, true, 16u, true, 16u) == 8u,
+          "gdn capture_rows=7 clamps max_rows_cap to 8");
+    check(mcu::mcu_mtp_verify_max_rows_cap(4u, 16u, true, 15u, true, 10u, true, 16u) == 10u,
+          "qsa_history_rows=10 clamps max_rows_cap to 10");
+    check(mcu::mcu_mtp_verify_max_rows_cap(4u, 16u, true, 15u, true, 16u, true, 6u) == 6u,
+          "ple_history_rows=6 clamps max_rows_cap to 6");
+    check(mcu::mcu_mtp_verify_max_rows_cap(4u, 16u, true, 2u, true, 16u, true, 16u) == 0u,
+          "gdn capture_rows=2 below initial_rows=4 fails closed");
+    check(mcu::mcu_mtp_verify_max_rows_cap(4u, 16u, true, 0u, true, 16u, true, 16u) == 0u,
+          "missing gdn capture_rows=0 fails closed");
+    check(mcu::mcu_mtp_verify_max_rows_cap(4u, 16u, true, 15u, true, 3u, true, 16u) == 0u,
+          "qsa_history_rows=3 below initial_rows=4 fails closed");
+    check(mcu::mcu_mtp_verify_max_rows_cap(4u, 16u, true, 15u, true, 16u, true, 3u) == 0u,
+          "ple_history_rows=3 below initial_rows=4 fails closed");
+    check(mcu::mcu_mtp_verify_max_rows_cap(4u, 0u, true, 15u, true, 16u, true, 16u) == 4u,
+          "unset requested_max_verify_rows falls back to initial_rows");
+    check(mcu::mcu_mtp_verify_max_rows_cap(0u, 16u, true, 15u, true, 16u, true, 16u) == 0u,
+          "zero initial_rows rejected");
+    check(mcu::mcu_mtp_verify_max_rows_cap(17u, 17u, true, 16u, true, 17u, true, 17u) == 0u,
+          "initial_rows > 16 rejected");
+    check(mcu::mcu_mtp_verify_max_rows_cap(4u, 16u, false, 0u, false, 0u, false, 0u) == 16u,
+          "disabled histories do not clamp");
+}
+
 }
 
 int main() {
@@ -739,6 +763,7 @@ int main() {
     test_c4_hc_threshold_and_pos65_qsa_boundary_parity();
     test_gdn_bank_row_sizing();
     test_batch_mtp_sampling_policy_and_abi();
+    test_mcu_mtp_verify_history_cap_contract();
     if (g_failed != 0) {
         std::fprintf(stderr, "test_gpu_mcu_batch_mtp_cpu FAILED (%d)\n", g_failed);
         return 1;

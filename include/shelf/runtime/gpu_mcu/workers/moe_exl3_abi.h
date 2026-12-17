@@ -253,7 +253,7 @@ struct alignas(16) McuShadowNgramState {
     uint32_t* buckets3 = nullptr;
     uint32_t total_tokens = 0u;
     uint32_t pending_count = 0u;
-    int32_t pending_tokens[8]{};
+    int32_t pending_tokens[16]{};
     uint32_t enabled = 0u;
     uint32_t min_match_replace = 6u;
     uint32_t min_match_extend = 5u;
@@ -265,7 +265,7 @@ struct alignas(16) McuShadowNgramState {
     uint32_t bg_cand_valid = 0u;
     uint32_t bg_cand_mlen = 0u;
     uint32_t bg_pred_len = 0u;
-    int32_t bg_pred[8]{};
+    int32_t bg_pred[16]{};
     uint32_t hits_replace = 0u;
     uint32_t hits_extend = 0u;
     uint32_t hits_full_skip = 0u;
@@ -353,7 +353,7 @@ struct alignas(64) McuMtpAcceptOutput {
     uint32_t final_target_pos = 0u;
     uint32_t final_last_pos = 0u;
     uint32_t final_last_len = 0u;
-    int32_t final_last_tokens[8]{};
+    int32_t final_last_tokens[16]{};
     int32_t emitted[16]{};
     int32_t sampled[16]{};
     uint32_t fallback_to_host = 0u;
@@ -368,7 +368,7 @@ struct alignas(64) McuMtpAcceptOutput {
     uint32_t draft_hot_misses = 0u;
 };
 
-static constexpr uint32_t kMcuMultiWgpMaxRows = 4u;
+static constexpr uint32_t kMcuMultiWgpMaxRows = 16u;
 static constexpr uint32_t kMcuMultiWgpParts = 64u;
 static constexpr uint32_t kMcuMultiWgpTopKParts = 32u;
 static constexpr uint32_t kMcuMultiWgpTopKCap = 128u;
@@ -426,7 +426,7 @@ struct alignas(16) McuMtpDraftStepArgs {
     McuMtpAcceptArgs* accept_args = nullptr;
     McuShadowNgramState* shadow_ngram = nullptr;
     McuTop2TreeState* top2_tree = nullptr;
-    const uint32_t* verify_uc_ptrs[8]{};
+    const uint32_t* verify_uc_ptrs[16]{};
     uint32_t step_idx = 0u;
     uint32_t max_unique = 64u;
     uint32_t verify_rot_pc = 0xFFFFFFFFu;
@@ -457,6 +457,10 @@ struct alignas(16) McuMtpDraftStepArgs {
     ::shelf::bf16_t* pong_wide_out = nullptr;
     const float* draft_cand_logits = nullptr;
     uint32_t draft_gumbel_coupling = 0u;
+    uint32_t verify_pc = 0xFFFFFFFFu;
+    uint32_t verify_var_small = 0u;
+    uint32_t verify_var_m16 = 19u;
+    uint32_t ngram_max_drafts = 0u;
     uint32_t draft_gumbel_reserved = 0u;
 };
 
@@ -505,7 +509,7 @@ struct alignas(16) McuMtpAcceptArgs {
     uint32_t gdn_pp_enabled = 0u;
     uint32_t* rollback_pending_ptr = nullptr;
     uint32_t max_drafts = 0u;
-    uint32_t reserved_pad = 0u;
+    uint32_t max_verify_rows = 4u;
     sampling::InWgpSamplingState* sampling_state = nullptr;
     McuMultiWgpSamplingArgs* multi_wgp_sampling = nullptr;
     McuDraftHotVocabState* hot_vocab = nullptr;
@@ -513,6 +517,32 @@ struct alignas(16) McuMtpAcceptArgs {
     uint32_t* prev_full_accept_ptr = nullptr;
     uint32_t base_drafts = 2u;
 };
+
+inline constexpr uint32_t mcu_mtp_verify_max_rows_cap(
+    uint32_t initial_rows,
+    uint32_t requested_max_verify_rows,
+    bool has_gdn_history,
+    uint32_t gdn_capture_rows,
+    bool has_qsa_history,
+    uint32_t qsa_history_rows,
+    bool has_ple_history,
+    uint32_t ple_history_rows) noexcept {
+    if (initial_rows == 0u || initial_rows > 16u) return 0u;
+    uint32_t cap = (requested_max_verify_rows >= initial_rows && requested_max_verify_rows <= 16u)
+        ? requested_max_verify_rows
+        : initial_rows;
+    if (has_gdn_history) {
+        const uint32_t gdn_cap = gdn_capture_rows < 16u ? (gdn_capture_rows + 1u) : 16u;
+        if (gdn_cap < cap) cap = gdn_cap;
+    }
+    if (has_qsa_history && qsa_history_rows < cap) {
+        cap = qsa_history_rows;
+    }
+    if (has_ple_history && ple_history_rows < cap) {
+        cap = ple_history_rows;
+    }
+    return cap < initial_rows ? 0u : cap;
+}
 
 struct alignas(16) McuExl3B1RotateQuadArgs {
     const ::shelf::bf16_t* input = nullptr;

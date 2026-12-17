@@ -7,7 +7,7 @@
 
 namespace shelf::kernel {
 
-inline constexpr uint32_t kQwen4_35bMtpMaxM = 8u;
+inline constexpr uint32_t kQwen4_35bMtpMaxM = 16u;
 inline constexpr uint32_t kQwen4_35bMtpAttnSplits = 8u;
 
 inline constexpr size_t kQwen4_35bMtpOffHyperA = 0u;
@@ -24,7 +24,7 @@ inline constexpr size_t kQwen4_35bMtpOffYprime = kQwen4_35bMtpOffEmbedProj + sta
 inline constexpr size_t kQwen4_35bMtpOffQCodes = kQwen4_35bMtpOffYprime + static_cast<size_t>(kQwen4_35bMtpMaxM) * 64u * 1024u;
 inline constexpr size_t kQwen4_35bMtpOffQScales = kQwen4_35bMtpOffQCodes + static_cast<size_t>(kQwen4_35bMtpMaxM) * 128u * 1024u;
 inline constexpr size_t kQwen4_35bMtpOffUnion = kQwen4_35bMtpOffQScales + static_cast<size_t>(kQwen4_35bMtpMaxM) * 8u * 1024u;
-inline constexpr uint32_t kQwen4_35bMtpInjectScaleOff = 4096u;
+inline constexpr uint32_t kQwen4_35bMtpInjectScaleOff = 8192u;
 
 inline constexpr size_t kQwen4_35bMtpAttnOffQproj = kQwen4_35bMtpOffUnion;
 inline constexpr size_t kQwen4_35bMtpAttnOffKraw = kQwen4_35bMtpAttnOffQproj + static_cast<size_t>(kQwen4_35bMtpMaxM) * 16u * 1024u;
@@ -41,8 +41,13 @@ inline constexpr size_t kQwen4_35bMtpMoeOffRoutedGate = kQwen4_35bMtpMoeOffShare
 inline constexpr size_t kQwen4_35bMtpMoeOffRoutedUp = kQwen4_35bMtpMoeOffRoutedGate + static_cast<size_t>(kQwen4_35bMtpMaxM) * 8u * 1024u;
 inline constexpr size_t kQwen4_35bMtpMoeOffRoutedOut = kQwen4_35bMtpMoeOffRoutedUp + static_cast<size_t>(kQwen4_35bMtpMaxM) * 8u * 1024u;
 
-inline constexpr size_t kQwen4_35bMtpScratchBytes = 6u * 1024u * 1024u;
+inline constexpr size_t kQwen4_35bMtpScratchBytes = 8u * 1024u * 1024u;
 
+static_assert(static_cast<size_t>(kQwen4_35bMtpMaxM) * (kQwen4_35bTopK * 32u + 4u) * 128u <=
+              kQwen4_35bMtpOffQScales - kQwen4_35bMtpOffQCodes);
+static_assert((static_cast<size_t>(kQwen4_35bMtpInjectScaleOff) +
+               static_cast<size_t>(kQwen4_35bMtpMaxM) * 16u) * sizeof(float) <=
+              kQwen4_35bMtpOffUnion - kQwen4_35bMtpOffQScales);
 static_assert(kQwen4_35bMtpAttnOffPartials +
                   kQwen4_35bMtpMaxM * 16u * kQwen4_35bMtpAttnSplits * 258u * sizeof(float) <=
               kQwen4_35bMtpScratchBytes);

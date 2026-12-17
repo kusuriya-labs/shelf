@@ -254,8 +254,8 @@ struct McuMtpVerifyTail {
     uint32_t draft_kv_valid_from = 0u;
     uint32_t draft_sink_valid = 1u;
     uint32_t draft0_rows = 0u;
-    int32_t draft0_tokens[8]{};
-    uint32_t draft0_positions[8]{};
+    int32_t draft0_tokens[16]{};
+    uint32_t draft0_positions[16]{};
     int32_t initial_pending_token = -1;
     uint32_t cur_target_pos = 0u;
     uint32_t max_target_pos = 0u;
@@ -308,7 +308,7 @@ struct McuMtpVerifyTail {
     uint32_t final_target_pos = 0u;
     uint32_t final_last_pos = 0u;
     uint32_t final_last_len = 0u;
-    int32_t final_last_tokens[8]{};
+    int32_t final_last_tokens[16]{};
 };
 
 struct HostExecutionContext {
