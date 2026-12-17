@@ -1271,6 +1271,9 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         return h;
     };
 
+    const bool fuse_draft_rotate_prep = auto_loop && hidden == 2048u &&
+        lm_w->payload.exl3.suh != nullptr && rt->hs_x_codes != nullptr &&
+        rt->hs_x_scales != nullptr && rt->hs_scratch != nullptr;
     if (auto_loop) {
         p.verify_tokens_dev[0] = tail->initial_pending_token;
         for (uint32_t i = 0u; i <= elastic_max_drafts; ++i) {
@@ -1384,7 +1387,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         fill_draft_head(p.draft0_head_args, rt->dev_draft0_final_out);
         fill_draft_head(p.draft1_head_args, rt->dev_draft1_final_out);
         fill_draft_head(p.draft2_head_args, rt->dev_draft0_final_out);
-        if (hidden == 2048u) {
+        if (fuse_draft_rotate_prep) {
             const auto* suh_ptr = static_cast<const uint16_t*>(lm_w->payload.exl3.suh);
             for (auto* da : {&p.draft0_args, &p.draft1_args, &p.draft2_args}) {
                 da->hs_suh = suh_ptr;
@@ -2263,14 +2266,14 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         !use_in_wgp_sampling || (p.head_args.full_logits_use_screen != 0u);
     if (auto_loop) {
         h_bind[0].variant_id = 10u; h_bind[0].workgroup_count_x = active_grid;
-        h_bind[3].enabled = (hidden == 2048u) ? 0u : 1u;
+        h_bind[3].enabled = fuse_draft_rotate_prep ? 0u : 1u;
         h_bind[3].variant_id = 2u;  h_bind[3].workgroup_count_x = 1u; h_bind[3].workgroup_count_y = hidden >> 7u;
         h_bind[4].variant_id = 11u; h_bind[4].workgroup_count_x = vocab >> 7u;
         h_bind[5].variant_id = 4u;  h_bind[5].workgroup_count_x = 1u;
         h_bind[6].variant_id = 6u;  h_bind[6].workgroup_count_x = draft_hs_hot;
 
         h_bind[11].variant_id = 10u; h_bind[11].workgroup_count_x = active_grid;
-        h_bind[13].enabled = (hidden == 2048u) ? 0u : 1u;
+        h_bind[13].enabled = fuse_draft_rotate_prep ? 0u : 1u;
         h_bind[13].variant_id = 2u;  h_bind[13].workgroup_count_x = 1u; h_bind[13].workgroup_count_y = hidden >> 7u;
         h_bind[14].variant_id = 11u; h_bind[14].workgroup_count_x = vocab >> 7u;
         h_bind[15].variant_id = 4u;  h_bind[15].workgroup_count_x = 1u;
