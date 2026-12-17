@@ -19,7 +19,7 @@ Shelf の EXL3-INT8 ランタイムおよび `tools/quantize/validate_exl3.py` �
 
 Linux 環境で、R9700（gfx1201 / ROCm + ROCm 対応 PyTorch）または NVIDIA CUDA GPU（Turing `sm_75` 以降 + CUDA 対応 PyTorch）を用意する。Python 3.10.11 以降と、`tools/quantize/exl3_int8/pyproject.toml` に記載された Python 依存パッケージが必要である。`distill` サブコマンドによる KL 蒸留には `transformers`、品質確認用 `bench` ビルドには [build.md](build.md) の手順が必要である。
 
-対応モデル系統には Qwen3.5 / Qwen3.8 系、Qwen4-35B-A3B（`Qwen4MoeForConditionalGeneration`）、Hy-MT3（`HunYuanDenseV1ForCausalLM`、post-RoPE QK norm および `ntk_alpha` / `dynamic` RoPE 対応）、Inkling-2-Mini 等が含まれる。
+対応モデル系統には Qwen3.5 / Qwen3.8 系、Qwen4-35B-A3B（`Qwen4MoeForConditionalGeneration`）、Hy-MT3（`HunYuanDenseV1ForCausalLM`、post-RoPE QK norm および `ntk_alpha` / `dynamic` RoPE 対応）、Inkling-2-Mini、Mistral 5（`Mistral5ForCausalLM` / `params.json` + オンザフライ MXFP4 復元）等が含まれる。
 
 ROCm 環境では使用する GPU を `rocm-smi --showproductname --showuniqueid` と `rocminfo` で確認し、他の GPU を除外する。以下の UUID は使用する R9700 の値に置き換える。ROCr と `rocm-smi` の番号は同じとは限らない。
 
@@ -206,6 +206,25 @@ python tools/hy4_flash/quantize.py \
   --output /path/to/Hy4-flash-EXL3-INT8-4bpw-protected \
   --bpw 4 --cal-rows 128 --cal-cols 1024 --seed 0
 ```
+
+### Mistral 5（`NemoChonk-Nano-95B-A7B-Preview` / `Mistral5ForCausalLM`）の EXL3-INT8 量子化
+
+`params.json` + `consolidated.safetensors.index.json` + `PackMxfp4RoutedExperts: true`（`U8` E2M1 + `UE8M0` `weight_scale`）形式の Mistral 5 チェックポイントを、中間 BF16 展開（~180 GiB）なしで 1 層単位にオンザフライ復元しながら EXL3-INT8（mul24）へ直接変換できる。`qscale_weight` を伴う実値 BF16 層（MQA / Shared / Dense / DSA `wq_b` / MTP）は実値 BF16 をそのまま読み込む。
+
+```bash
+python tools/quantize/shelf_quantize.py convert \
+  --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
+  --output /path/to/NemoChonk-Nano-95B-EXL3-INT8-3.25bpw \
+  --work /path/to/work \
+  --bpw 3.25 --devices auto --threads 8
+```
+
+- **推奨ビット配分プロファイル（`--bpw 3.0` / `3.25` / `3.5`）**:
+  - ルーテッド専門家 `experts.<E>.{w1,w2}`（主幹 28 層 + MTP `mtp_layers.0`）: `3.00` は `w1=3, w2=3`、`3.25` は `w1=3, w2=3.5`（厳密平均 `3.25 bpw`・共有 Hessian バッチ量子化）、`3.50` は `w1=3.5, w2=3.5`。
+  - 非ルーテッドトランク（GDP 32 層 `wq/wk/wv/wo/wo_gate`・NoPE MQA 8 層+MTP・Shared Expert・Dense FFN 4 層・`mtp_linear`）: 既定 `6.0 bpw` 保護（`--dense-w8` 指定時は `8.0 bpw`）。
+  - ボトルネック・インデクサ（`routed_expert_{down,up}_proj`・`attention.indexer.wq_b`）および小射影・正規化・Wide Residual ロジット: 原典 BF16 / F32 保護。
+  - 埋め込み（`tok_embeddings`）および出力層（`output`）: 既定で `int8_w32` へ変換。LM Head のみ BF16 比較を行う場合は `--lm-head-quant bf16` を指定する。
+- **ライセンス・設定継承**: 出力ディレクトリへ `params.json`・`tekken.json`・`LICENSE.md`（原本そのまま）および `LICENSE_NOTICE.md`（`2026 - Mistral` 表記・Section 2 の MaaS / 年商 10 億 USD 制限の注意）を自動で同梱し、`config.json`（`Mistral5ForCausalLM` + `quantization_config`）および `quantization_config.json` を生成して `validate_exl3.py` で検証する。
 
 ### Ngram4 / Ngram5 / Ngram6 / Ngram8（PLE）の正規フロー
 

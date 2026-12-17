@@ -269,6 +269,42 @@ def create_q_strategy(
     from ..modules.module import Module
     from ..modules.linear import Linear
 
+    if getattr(config, "architecture", None) == "Mistral5ForCausalLM" and sensitivity_map is None and expert_heat is None and not online_heat:
+        from ..architecture.mistral5 import build_mistral5_q_strategy, classify_mistral5_linear_role
+        trunk_bpw = 8 if dense_w8 else 6
+        strategy, avg_bpw = build_mistral5_q_strategy(
+            model,
+            mtp_model,
+            config,
+            bpw=bpw,
+            trunk_bpw=trunk_bpw,
+            protect_latent_dsa_bf16=True,
+            head_bpw=head_bpw,
+            mtp_bpw=None,
+        )
+        if projection_bpw:
+            for key in list(strategy.keys()):
+                role = classify_mistral5_linear_role(key)
+                if role == "trunk_shared" and "shared_expert" in projection_bpw:
+                    strategy[key] = projection_bpw["shared_expert"]
+                elif role == "trunk_attn" and "attn" in projection_bpw:
+                    strategy[key] = projection_bpw["attn"]
+                elif role == "routed_w1" and "up" in projection_bpw:
+                    strategy[key] = projection_bpw["up"]
+                elif role == "routed_w2" and "down" in projection_bpw:
+                    strategy[key] = projection_bpw["down"]
+            # Recompute avg_bpw after explicit projection_bpw overrides
+            total_numel = 0
+            total_bits = 0.0
+            for m in model.modules:
+                for sm in m:
+                    if isinstance(sm, Linear) and sm.qmap is not None and sm.key in strategy and sm.key != "output":
+                        n = sm.weights_numel()
+                        total_numel += n
+                        total_bits += n * float(strategy[sm.key])
+            avg_bpw = total_bits / total_numel if total_numel else 0.0
+        return strategy, avg_bpw
+
     base_bpw = bpw if bpw in (2.5, 3.5, 4.5) else int(math.floor(bpw))
     sum_numel = 0
     sum_bits = 0

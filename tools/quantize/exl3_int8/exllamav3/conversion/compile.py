@@ -26,7 +26,11 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
     else:
         work_dir = args["work_dir"]
         qtensors_dir = os.path.join(work_dir, "qtensors")
-        qtensors_stc = SafetensorsCollection(qtensors_dir, tensor_name_fixes = config.get_tensor_name_fixes())
+        qtensors_stc = SafetensorsCollection(
+            qtensors_dir,
+            load_method = getattr(config.stc, "load_method", None),
+            tensor_name_fixes = config.get_tensor_name_fixes(),
+        )
 
     # Prepare output directory
     if not os.path.exists(out_dir):
@@ -179,7 +183,7 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
             continue
         if f == "config.json":
             continue
-        if f == "model.safetensors.index.json":
+        if f in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
             continue
         if any(f.endswith(x) for x in [".bin", ".ckpt", ".pth", ".pt"]):
             ignored_files.append(f)
@@ -221,8 +225,14 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
 
     # Update and write config.json
     print(f" -- Writing config.json")
-    with open(os.path.join(in_dir, "config.json"), "r") as f:
-        config_dict = json.load(f)
+    in_config_path = os.path.join(in_dir, "config.json")
+    if os.path.isfile(in_config_path):
+        with open(in_config_path, "r", encoding = "utf-8") as f:
+            config_dict = json.load(f)
+    elif hasattr(config, "to_hf_config_dict"):
+        config_dict = config.to_hf_config_dict()
+    else:
+        raise FileNotFoundError(f"config.json not found in {in_dir}")
 
     qcfg = {
         "quant_method": "exl3",
@@ -290,6 +300,10 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
 
     # Add extra metadata to quant_config
     print(f" -- Creating quantization_config.json")
-    create_quantization_config_json(out_dir, [side for side in (mtp_model, vision_model) if side])
+    create_quantization_config_json(
+        out_dir,
+        [side for side in (mtp_model, vision_model) if side],
+        load_method = getattr(config.stc, "load_method", None),
+    )
 
     print(f" -- Finished compiling model to {out_dir}")

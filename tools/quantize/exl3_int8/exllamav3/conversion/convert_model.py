@@ -1584,7 +1584,7 @@ def main(args, job_state):
                                             print(f" !! Non-finite reference state in calibration row {i}, excluding row")
                                     rs = None
                         for submodule in module:
-                            if isinstance(submodule, BlockSparseMLP) and submodule.routed_down_calibration:
+                            if getattr(submodule, "routed_down_calibration", False) and hasattr(submodule, "downs"):
                                 pool_sparse_down_hessians(submodule.downs, capture_H)
                         phase_times["capture"] += time.monotonic() - capture_start
                         print(f" -- Captured: {module.key}" + slice_str, flush = True)

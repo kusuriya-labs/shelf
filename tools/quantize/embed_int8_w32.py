@@ -24,6 +24,11 @@ EMBED_TENSOR_CANDIDATES = (
     'model.language_model.embed_tokens.weight',
     'model.embed_tokens.weight',
     'model.llm.embed.weight',
+    'tok_embeddings.weight',
+)
+LM_HEAD_TENSOR_CANDIDATES = (
+    'lm_head.weight',
+    'output.weight',
 )
 DFLASH2_CODEBOOK_KEYS = (
     'candidate_selector.predecessor_codebook',
@@ -61,10 +66,14 @@ def strip_weight_suffix(name: str) -> str:
 
 def is_embed_prefix(prefix: str) -> bool:
     return (
-        prefix in ('model.language_model.embed_tokens', 'model.embed_tokens', 'model.llm.embed')
-        or prefix.endswith('.embed_tokens')
+        prefix in ('model.language_model.embed_tokens', 'model.embed_tokens', 'model.llm.embed', 'tok_embeddings')
+        or prefix.endswith(('.embed_tokens', '.tok_embeddings'))
         or (prefix.endswith('.embed') and not prefix.endswith(('.patch_embed', '.pos_embed')))
     )
+
+
+def is_lm_head_prefix(prefix: str) -> bool:
+    return prefix in ('lm_head', 'output') or prefix.endswith('.lm_head')
 
 
 def find_embed_prefixes_in_names(names) -> list[str]:
@@ -74,16 +83,41 @@ def find_embed_prefixes_in_names(names) -> list[str]:
         prefix = None
         if name in EMBED_TENSOR_CANDIDATES:
             prefix = strip_weight_suffix(name)
-        elif name.endswith('.embed_tokens.weight'):
+        elif name.endswith(('.embed_tokens.weight', '.tok_embeddings.weight')):
             prefix = strip_weight_suffix(name)
         elif name.endswith('.embed.weight') and not name.endswith(('.patch_embed.weight', '.pos_embed.weight')):
             prefix = strip_weight_suffix(name)
-        elif name.endswith('.embed_tokens.int8_w32') or name.endswith('.embed_tokens.int8_w32_scales'):
+        elif name.endswith((
+            '.embed_tokens.int8_w32',
+            '.embed_tokens.int8_w32_scales',
+            '.tok_embeddings.int8_w32',
+            '.tok_embeddings.int8_w32_scales',
+        )) or name in ('tok_embeddings.int8_w32', 'tok_embeddings.int8_w32_scales'):
             prefix = name.rsplit('.', 1)[0]
         elif name.endswith('.embed.int8_w32') or name.endswith('.embed.int8_w32_scales'):
             cand = name.rsplit('.', 1)[0]
             if not cand.endswith(('.patch_embed', '.pos_embed')):
                 prefix = cand
+        if prefix is not None and prefix not in seen:
+            seen.add(prefix)
+            found.append(prefix)
+    return found
+
+
+def find_lm_head_prefixes_in_names(names) -> list[str]:
+    found = []
+    seen = set()
+    for name in names:
+        prefix = None
+        if name in LM_HEAD_TENSOR_CANDIDATES or name.endswith('.lm_head.weight'):
+            prefix = strip_weight_suffix(name)
+        elif name in (
+            'lm_head.int8_w32',
+            'lm_head.int8_w32_scales',
+            'output.int8_w32',
+            'output.int8_w32_scales',
+        ) or name.endswith(('.lm_head.int8_w32', '.lm_head.int8_w32_scales')):
+            prefix = name.rsplit('.', 1)[0]
         if prefix is not None and prefix not in seen:
             seen.add(prefix)
             found.append(prefix)
@@ -806,10 +840,15 @@ def _quantize_int8_w32_dir(
                 raise ValueError(
                     '変換対象の Qwen4 HyperConnection (input_mix_weight_{down,up}) テンソルが見つかりません'
                 )
+        elif target_kind == 'lm_head':
+            prefixes = find_lm_head_prefixes_in_names(weight_map.keys())
+            if not prefixes:
+                raise ValueError('変換対象の lm_head / output.weight テンソルが見つかりません')
+            target_keys = [f'{p}.weight' for p in prefixes]
         else:
             prefixes = find_embed_prefixes_in_names(weight_map.keys())
             if not prefixes:
-                raise ValueError('変換対象の embed_tokens / embed.weight テンソルが見つかりません')
+                raise ValueError('変換対象の embed_tokens / tok_embeddings / embed.weight テンソルが見つかりません')
             target_keys = [f'{p}.weight' for p in prefixes]
 
         shards_to_rewrite: dict[str, list[str]] = {}
@@ -1175,6 +1214,24 @@ def quantize_embed_dir(
         in_place=in_place,
         target_keys_arg=embed_keys,
         target_kind='embed',
+        validator=validator,
+    )
+
+
+def quantize_lm_head_dir(
+    model_dir: Path | str,
+    *,
+    out_dir: Path | str | None = None,
+    in_place: bool = False,
+    lm_head_keys: list[str] | None = None,
+    validator: Callable[[Path], object] | None = None,
+) -> dict:
+    return _quantize_int8_w32_dir(
+        model_dir,
+        out_dir=out_dir,
+        in_place=in_place,
+        target_keys_arg=lm_head_keys,
+        target_kind='lm_head',
         validator=validator,
     )
 

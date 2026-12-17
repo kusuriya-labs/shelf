@@ -17,6 +17,7 @@ from .llama import LlamaModel
 from .ministral3 import Ministral3Model
 from .mistral import MistralModel
 from .mistral3 import Mistral3Model
+from .mistral5 import Mistral5Model
 from .mixtral import MixtralModel
 from .qwen2 import Qwen2Model
 from .qwen2_5_vl import Qwen2_5VLModel
@@ -56,6 +57,7 @@ ARCHITECTURES = {
         Ministral3Model,
         MistralModel,
         Mistral3Model,
+        Mistral5Model,
         MixtralModel,
         Qwen2Model,
         Qwen2_5VLModel,

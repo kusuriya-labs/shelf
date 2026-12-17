@@ -12,10 +12,13 @@ def update_config(
 
 
 def create_quantization_config_json(
-    model_dir: str, side_models=()
+    model_dir: str, side_models=(), load_method: str | None = None
 ):
     # Create model instance without loading
-    config = Config.from_directory(model_dir)
+    if load_method is None:
+        config = Config.from_directory(model_dir)
+    else:
+        config = Config.from_directory(model_dir, load_method = load_method)
     model = Model.from_config(config)
 
     keys = dict.fromkeys(module.key for module in model if not module.modules)

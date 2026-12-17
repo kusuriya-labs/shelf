@@ -186,20 +186,35 @@ class Config(ABC):
         architectures = get_architectures()
 
         config_filename = os.path.join(directory, "config.json")
-        with open(config_filename, encoding = "utf8") as f:
-            config_dict = json.load(f)
+        if os.path.isfile(config_filename):
+            with open(config_filename, encoding = "utf8") as f:
+                config_dict = json.load(f)
 
-        assert "architectures" in config_dict, f"No architecture defined in {config_filename}"
-        archs = config_dict["architectures"]
-        assert len(archs) == 1, f"Multiple architectures defined in {config_filename}"
-        arch = archs[0]
-        assert arch in architectures, f"Unknown architecture {arch} in {config_filename}"
+            assert "architectures" in config_dict, f"No architecture defined in {config_filename}"
+            archs = config_dict["architectures"]
+            assert len(archs) == 1, f"Multiple architectures defined in {config_filename}"
+            arch = archs[0]
+            assert arch in architectures, f"Unknown architecture {arch} in {config_filename}"
 
-        arch_def = architectures[arch]
-        config_class = arch_def["config_class"]
-        # config = config_class(directory, arch_override = arch_override, **kwargs)
-        config = config_class(directory, **kwargs)
-        return config
+            arch_def = architectures[arch]
+            config_class = arch_def["config_class"]
+            # config = config_class(directory, arch_override = arch_override, **kwargs)
+            config = config_class(directory, **kwargs)
+            return config
+
+        params_filename = os.path.join(directory, "params.json")
+        if os.path.isfile(params_filename):
+            from exllamav3.architecture.mistral5 import (
+                MISTRAL5_ARCH_STRING,
+                is_mistral5_params_dict,
+            )
+            with open(params_filename, encoding = "utf8") as f:
+                params_dict = json.load(f)
+            if is_mistral5_params_dict(params_dict):
+                arch_def = architectures[MISTRAL5_ARCH_STRING]
+                return arch_def["config_class"](directory, **kwargs)
+
+        raise FileNotFoundError(f"Neither config.json nor supported params.json found in {directory}")
 
 
     def read_rope_settings_default(

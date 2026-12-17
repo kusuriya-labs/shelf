@@ -111,14 +111,14 @@ def check_int8_w32_scales(name, spec):
 
 def _is_embed_prefix(prefix):
     return (
-        prefix in ('model.language_model.embed_tokens', 'model.embed_tokens', 'model.llm.embed')
-        or prefix.endswith('.embed_tokens')
+        prefix in ('model.language_model.embed_tokens', 'model.embed_tokens', 'model.llm.embed', 'tok_embeddings')
+        or prefix.endswith(('.embed_tokens', '.tok_embeddings'))
         or (prefix.endswith('.embed') and not prefix.endswith(('.patch_embed', '.pos_embed')))
     )
 
 
 def _is_lm_head_prefix(prefix):
-    return prefix == 'lm_head' or prefix.endswith('.lm_head')
+    return prefix in ('lm_head', 'output') or prefix.endswith('.lm_head')
 
 
 def _is_dflash2_codebook_prefix(prefix):

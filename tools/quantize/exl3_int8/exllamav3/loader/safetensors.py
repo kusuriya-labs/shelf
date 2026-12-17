@@ -415,6 +415,10 @@ class SafetensorsCollection:
 
         self.tensor_files = []
         index_path = os.path.join(directory, "model.safetensors.index.json")
+        if not os.path.isfile(index_path):
+            alt_index_path = os.path.join(directory, "consolidated.safetensors.index.json")
+            if os.path.isfile(alt_index_path):
+                index_path = alt_index_path
         if os.path.isfile(index_path):
             with open(index_path, encoding = "utf8") as f:
                 index = json.load(f)["weight_map"]
@@ -641,8 +645,10 @@ class SafetensorsCollection:
         optional: bool = True
     ) -> dict | None:
         filename = self.tensor_file_map.get(key)
-        if optional and key is None:
-            return None
+        if filename is None:
+            if optional:
+                return None
+            raise ValueError(f"Required tensor {key} not found in any *.safetensors file in {self.directory}")
         header = self._header(filename)
         h = header[key]
         dtype, np_dtype, esize = convert_dtype(h["dtype"])
@@ -654,6 +660,26 @@ class SafetensorsCollection:
                 "dtype": str(dtype)
             }
         }
+
+    def is_mxfp4_weight(self, prefix: str) -> bool:
+        from .mxfp4 import MXFP4TensorLoader
+        return MXFP4TensorLoader(self).is_mxfp4_pair(prefix)
+
+    def get_mxfp4_tensor(
+        self,
+        prefix: str,
+        device: torch.device | str | None = None,
+        *,
+        out_dtype: torch.dtype = torch.bfloat16,
+        transpose: bool = False,
+    ) -> torch.Tensor:
+        from .mxfp4 import MXFP4TensorLoader
+        return MXFP4TensorLoader(self).load_matrix(
+            prefix,
+            device=device,
+            out_dtype=out_dtype,
+            transpose=transpose,
+        )
 
 
     def get_tensor_handle(
@@ -1294,6 +1320,29 @@ class VariantSafetensorsCollection(SafetensorsCollection):
     ) -> DiskTensorHandle | None:
         stc = self.find_stc(key)
         return stc.get_tensor_handle(key, *args, **kwargs)
+
+    def get_tensor_meta(
+        self,
+        key: str,
+        optional: bool = True,
+    ) -> dict | None:
+        stc = self.find_stc(key)
+        return stc.get_tensor_meta(key, optional=optional)
+
+    def is_mxfp4_weight(self, prefix: str) -> bool:
+        stc = self.find_stc(f"{prefix}.weight")
+        return stc.is_mxfp4_weight(prefix)
+
+    def get_mxfp4_tensor(
+        self,
+        prefix: str,
+        device: torch.device | str | None = None,
+        *,
+        out_dtype: torch.dtype = torch.bfloat16,
+        transpose: bool = False,
+    ) -> torch.Tensor:
+        stc = self.find_stc(f"{prefix}.weight")
+        return stc.get_mxfp4_tensor(prefix, device=device, out_dtype=out_dtype, transpose=transpose)
 
 
     def close(self):

@@ -97,6 +97,8 @@ class GatedRMSNorm(Module):
         gate: torch.Tensor = None,
     ) -> torch.Tensor:
         gate_act = 1 if self.gate_activation == "sigmoid" else 0
+        if not x.is_cuda:
+            return self.forward_torch(x, params, out_dtype=out_dtype, gate=gate)
         if gate_act and not (x.dtype == torch.bfloat16 and x.is_contiguous() and gate.is_contiguous()):
             # KDA torch fallback: strict-fp32 norm and weight, sigmoid gate after the norm
             h = x.to(torch.float32)

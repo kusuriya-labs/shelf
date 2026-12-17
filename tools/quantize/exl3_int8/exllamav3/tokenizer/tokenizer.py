@@ -673,6 +673,11 @@ class Tokenizer:
 
     @staticmethod
     def from_config(config: Config):
+        tok_json = os.path.join(config.directory, "tokenizer.json")
+        compat_tok = os.path.join(config.directory, "tokenizer-compat", "tokenizer.json")
+        tekken_json = os.path.join(config.directory, "tekken.json")
+        if not os.path.exists(tok_json) and not os.path.exists(compat_tok) and os.path.exists(tekken_json):
+            return TekkenTokenizer(config, tekken_json)
         return Tokenizer(config)
 
     @lru_cache(1000)
@@ -848,3 +853,174 @@ class Tokenizer:
             **template_kwargs,
         )
         return rendered
+
+
+class TekkenTokenizer:
+    """Mistral 5 の `tekken.json` (v15) を直接読み込む軽量トークナイザ。
+
+    `tiktoken` が利用可能なら高速エンコード経路を使い、未導入環境では `regex` と
+    バイトペアマージ（BPE）による純 Python 経路へフォールバックする。
+    """
+
+    def __init__(self, config: Config, tekken_path: str):
+        import base64
+        import json
+
+        self.config = config
+        self.tekken_path = tekken_path
+        with open(tekken_path, encoding = "utf-8") as f:
+            data = json.load(f)
+
+        tcfg = data.get("config") or {}
+        self.num_special_tokens = int(tcfg.get("default_num_special_tokens", len(data.get("special_tokens", []))))
+        self.pattern_str = tcfg.get("pattern") or r"\S+|\s+"
+        self.special_piece_to_id: dict[str, int] = {}
+        self.special_id_to_piece: dict[int, str] = {}
+        for item in data.get("special_tokens", []):
+            rank = int(item["rank"])
+            tok_str = str(item.get("token_str", ""))
+            if tok_str:
+                self.special_piece_to_id[tok_str] = rank
+            self.special_id_to_piece[rank] = tok_str
+
+        vocab_items = data.get("vocab") or []
+        self.mergeable_ranks: dict[bytes, int] = {}
+        self.id_to_bytes: dict[int, bytes] = {}
+        max_vocab_tokens = int(tcfg.get("default_vocab_size", self.num_special_tokens + len(vocab_items)))
+        limit = max(0, max_vocab_tokens - self.num_special_tokens)
+        for item in vocab_items[:limit]:
+            rank = int(item["rank"])
+            raw = base64.b64decode(item["token_bytes"])
+            self.mergeable_ranks[raw] = rank
+            self.id_to_bytes[self.num_special_tokens + rank] = raw
+
+        self.unk_token_id = self.special_piece_to_id.get("<unk>", 0)
+        self.bos_token_id = self.special_piece_to_id.get("<s>", 1)
+        self.eos_token_id = self.special_piece_to_id.get("</s>", 2)
+        self.pad_token_id = self.special_piece_to_id.get("<pad>", self.unk_token_id)
+        self.unk_token = "<unk>"
+        self.bos_token = "<s>"
+        self.eos_token = "</s>"
+        self.pad_token = "<pad>"
+        self.actual_vocab_size = int(tcfg.get("num_vocab_tokens", max_vocab_tokens))
+
+        self._tiktoken_enc = None
+        try:
+            import tiktoken
+            self._tiktoken_enc = tiktoken.Encoding(
+                name = os.path.basename(tekken_path),
+                pat_str = self.pattern_str,
+                mergeable_ranks = self.mergeable_ranks,
+                special_tokens = {},
+            )
+        except Exception:
+            self._tiktoken_enc = None
+
+        try:
+            import regex as _regex_mod
+            self._regex = _regex_mod.compile(self.pattern_str)
+        except Exception:
+            self._regex = re.compile(r"\S+|\s+")
+
+        self._special_re = None
+        if self.special_piece_to_id:
+            parts = sorted((re.escape(k) for k in self.special_piece_to_id), key = len, reverse = True)
+            self._special_re = re.compile("(" + "|".join(parts) + ")")
+
+    def _bpe_encode_bytes(self, piece: bytes) -> list[int]:
+        if not piece:
+            return []
+        if piece in self.mergeable_ranks:
+            return [self.num_special_tokens + self.mergeable_ranks[piece]]
+        parts = [bytes([b]) for b in piece]
+        ranks = self.mergeable_ranks
+        while len(parts) > 1:
+            best_rank = None
+            best_idx = -1
+            for i in range(len(parts) - 1):
+                r = ranks.get(parts[i] + parts[i + 1])
+                if r is not None and (best_rank is None or r < best_rank):
+                    best_rank = r
+                    best_idx = i
+            if best_idx < 0:
+                break
+            parts[best_idx : best_idx + 2] = [parts[best_idx] + parts[best_idx + 1]]
+        out = []
+        for p in parts:
+            r = ranks.get(p)
+            if r is not None:
+                out.append(self.num_special_tokens + r)
+            else:
+                for b in p:
+                    br = ranks.get(bytes([b]))
+                    out.append(self.num_special_tokens + br if br is not None else self.unk_token_id)
+        return out
+
+    def _encode_plain(self, text: str) -> list[int]:
+        if not text:
+            return []
+        if self._tiktoken_enc is not None:
+            raw_ids = self._tiktoken_enc.encode(text, disallowed_special = ())
+            return [self.num_special_tokens + i for i in raw_ids]
+        ids: list[int] = []
+        for m in self._regex.finditer(text):
+            ids.extend(self._bpe_encode_bytes(m.group(0).encode("utf-8")))
+        return ids
+
+    def _encode_one(self, text: str, add_bos: bool, add_eos: bool, encode_special_tokens: bool) -> list[int]:
+        ids: list[int] = []
+        if add_bos and self.bos_token_id is not None:
+            ids.append(self.bos_token_id)
+        if encode_special_tokens and self._special_re is not None:
+            for chunk in self._special_re.split(text):
+                if not chunk:
+                    continue
+                if chunk in self.special_piece_to_id:
+                    ids.append(self.special_piece_to_id[chunk])
+                else:
+                    ids.extend(self._encode_plain(chunk))
+        else:
+            ids.extend(self._encode_plain(text))
+        if add_eos and self.eos_token_id is not None:
+            ids.append(self.eos_token_id)
+        return ids
+
+    def encode(
+        self,
+        text: str | list[str],
+        add_bos: bool = False,
+        add_eos: bool = False,
+        encode_special_tokens: bool = False,
+        **kwargs,
+    ) -> torch.Tensor:
+        if isinstance(text, list):
+            encoded = [self._encode_one(t, add_bos, add_eos, encode_special_tokens) for t in text]
+            max_len = max((len(x) for x in encoded), default = 0)
+            out = torch.full((len(encoded), max_len), self.pad_token_id, dtype = torch.long)
+            for i, seq in enumerate(encoded):
+                if seq:
+                    out[i, :len(seq)] = torch.tensor(seq, dtype = torch.long)
+            return out
+        seq = self._encode_one(text, add_bos, add_eos, encode_special_tokens)
+        return torch.tensor(seq, dtype = torch.long).unsqueeze(0)
+
+    def decode(self, ids: torch.Tensor | list[int], decode_special_tokens: bool = False) -> str:
+        if isinstance(ids, torch.Tensor):
+            ids = ids.reshape(-1).tolist()
+        buf = bytearray()
+        parts: list[str] = []
+        for tid in ids:
+            tid = int(tid)
+            if tid < self.num_special_tokens:
+                if decode_special_tokens:
+                    if buf:
+                        parts.append(buf.decode("utf-8", errors = "replace"))
+                        buf.clear()
+                    parts.append(self.special_id_to_piece.get(tid, ""))
+            else:
+                b = self.id_to_bytes.get(tid)
+                if b is not None:
+                    buf.extend(b)
+        if buf:
+            parts.append(buf.decode("utf-8", errors = "replace"))
+        return "".join(parts)

@@ -86,7 +86,9 @@ class LinearFP16:
             from ...util.tensor import g_tensor_cache
             weight = g_tensor_cache.get_bucketed(x.device, pinned.numel(), pinned.dtype, "fp16_pin_stage").view(pinned.shape)
             weight.copy_(pinned, non_blocking = True)
-        if dtype == x.dtype:
+        if not x.is_cuda:
+            y = torch.matmul(x.to(torch.float32), weight.to(torch.float32)).to(dtype)
+        elif dtype == x.dtype:
             torch.matmul(x, weight, out = y)
         else:
             ext.hgemm(x, weight, y)

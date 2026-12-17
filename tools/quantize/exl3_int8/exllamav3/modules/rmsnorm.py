@@ -112,6 +112,23 @@ class RMSNorm(Module):
     ) -> torch.Tensor:
         dtype = out_dtype or self.out_dtype
 
+        if not x.is_cuda:
+            if residual_in is not None:
+                residual_in.add_(x.to(residual_in.dtype))
+                x_in = residual_in
+            else:
+                x_in = x
+            y = self.forward_torch(x_in, params, out_dtype=dtype)
+            if residual is not None:
+                residual.add_(y.to(residual.dtype))
+                y = residual
+            if self.key in params.get("export_state_norm_keys", ()):
+                states = params.get("export_states")
+                if states is None:
+                    states = params["export_states"] = []
+                states.append(y.half())
+            return y
+
         # Fused pre-norm residual: residual_in += x (in place), y = norm(residual_in)
         if residual_in is not None:
             x_2d = x.view(-1, x.shape[-1])

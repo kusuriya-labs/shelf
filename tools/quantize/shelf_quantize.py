@@ -22,6 +22,7 @@ from embed_int8_w32 import (
     quantize_dflash2_codebooks_dir,
     quantize_embed_dir,
     quantize_inkling2_int8_dir,
+    quantize_lm_head_dir,
     quantize_qwen4_hc_dir,
 )
 
@@ -68,25 +69,155 @@ def _find_source_bf16_tensor(model_dir: Path, tensor_name: str):
 
     if not model_dir.is_dir():
         return None
-    index_path = model_dir / 'model.safetensors.index.json'
     candidate_paths = []
-    if index_path.is_file():
-        idx = json.loads(index_path.read_text(encoding='utf-8'))
-        shard = (idx.get('weight_map') or {}).get(tensor_name)
-        if shard is not None:
-            if not isinstance(shard, str) or Path(shard).is_absolute() or '..' in Path(shard).parts:
-                raise ValueError(f'不正な lm_head shard パス: {shard}')
-            candidate_paths.append(model_dir / shard)
+    for index_name in ('model.safetensors.index.json', 'consolidated.safetensors.index.json'):
+        index_path = model_dir / index_name
+        if index_path.is_file():
+            idx = json.loads(index_path.read_text(encoding='utf-8'))
+            shard = (idx.get('weight_map') or {}).get(tensor_name)
+            if shard is not None:
+                if not isinstance(shard, str) or Path(shard).is_absolute() or '..' in Path(shard).parts:
+                    raise ValueError(f'不正な shard パス: {shard}')
+                candidate_paths.append(model_dir / shard)
+            break
     single = model_dir / 'model.safetensors'
     if single.is_file():
         candidate_paths.append(single)
     for path in candidate_paths:
         if not path.resolve().is_relative_to(model_dir.resolve()) or not path.is_file():
-            raise ValueError(f'lm_head shard が存在しないか入力ディレクトリ外です: {path}')
+            raise ValueError(f'shard が存在しないか入力ディレクトリ外です: {path}')
         with safe_open(path, framework='pt', device='cpu') as src:
             if tensor_name in src.keys() and src.get_slice(tensor_name).get_dtype() == 'BF16':
                 return src.get_tensor(tensor_name)
     return None
+
+
+def _is_mistral5_model_dir(model_dir: Path) -> bool:
+    for fname in ('config.json', 'params.json'):
+        path = model_dir / fname
+        if not path.is_file():
+            continue
+        try:
+            obj = json.loads(path.read_text(encoding='utf-8'))
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if obj.get('model_type') == 'mistral5' or 'Mistral5ForCausalLM' in (obj.get('architectures') or ()):
+            return True
+        if isinstance(obj.get('mistral5_params'), dict):
+            return True
+        if isinstance(obj.get('gdp'), dict) and isinstance(obj.get('hybrid_layer_pattern'), str):
+            return True
+    return False
+
+
+_MISTRAL5_BF16_PROTECTED_SUFFIXES = (
+    '.routed_expert_down_proj.weight',
+    '.routed_expert_up_proj.weight',
+    '.attention.indexer.wq_b.weight',
+    '.attention.indexer.wk.weight',
+    '.attention.indexer.weights_proj.weight',
+    '.gate.weight',
+    '.attention.w_decay.weight',
+    '.attention.w_beta.weight',
+)
+
+
+def restore_mistral5_bf16_protected(
+    model_dir: Path,
+    output_dir: Path,
+    *,
+    restore_head: bool = True,
+) -> list[str]:
+    """Mistral 5 の BF16 保護対象（Latent / DSA / Router / GDP 小射影 / 任意で output.weight）を原典 BF16 へ復元する。"""
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import load_file, save_file
+
+    restored = []
+    for path in sorted(output_dir.glob('*.safetensors')):
+        with safe_open(path, framework='pt', device='cpu') as source:
+            names = [
+                name for name in source.keys()
+                if (
+                    name.endswith(_MISTRAL5_BF16_PROTECTED_SUFFIXES)
+                    or (restore_head and name == 'output.weight')
+                )
+                and source.get_slice(name).get_dtype() != 'BF16'
+            ]
+            metadata = source.metadata()
+        if not names:
+            continue
+        tensors = load_file(path, device='cpu')
+        for name in names:
+            orig = _find_source_bf16_tensor(model_dir, name)
+            if orig is not None and orig.shape == tensors[name].shape:
+                tensors[name] = orig
+            else:
+                tensors[name] = tensors[name].to(torch.bfloat16)
+        with tempfile.TemporaryDirectory(prefix='.shelf-', dir=output_dir) as temp:
+            target = Path(temp) / path.name
+            save_file(tensors, str(target), metadata=metadata)
+            os.replace(target, path)
+        restored.extend(names)
+
+    config_path = output_dir / 'quantization_config.json'
+    if restored and config_path.exists():
+        restored_set = set(restored)
+        config = json.loads(config_path.read_text(encoding='utf-8'))
+        for module in config.get('tensor_storage', {}).values():
+            for name, tensor in module.get('stored_tensors', {}).items():
+                if name in restored_set:
+                    tensor['dtype'] = 'torch.bfloat16'
+                    shape = tensor.get('shape')
+                    if isinstance(shape, list) and all(isinstance(x, int) for x in shape):
+                        tensor['n_bytes'] = math.prod(shape) * 2
+        config_path.write_text(json.dumps(config, indent=4) + '\n', encoding='utf-8')
+    return restored
+
+
+def inherit_mistral5_artifacts(model_dir: Path, output_dir: Path) -> dict:
+    """Mistral 5 の `params.json` / `tekken.json` / `LICENSE.md` を出力ディレクトリへ継承し、ライセンス表記を検証する。"""
+    copied = []
+    for name in ('params.json', 'tekken.json', 'LICENSE.md'):
+        src = model_dir / name
+        dst = output_dir / name
+        if src.is_file():
+            if not dst.exists() or src.resolve() != dst.resolve():
+                shutil.copy2(src, dst)
+            copied.append(name)
+
+    license_dst = output_dir / 'LICENSE.md'
+    has_attribution = False
+    has_commercial_restriction = False
+    if license_dst.is_file():
+        text = license_dst.read_text(encoding='utf-8', errors='replace')
+        has_attribution = '2026 - Mistral' in text
+        has_commercial_restriction = (
+            'Model as a Service' in text and '1 billion US dollars' in text
+        )
+
+    notice = (
+        '# Mistral 5 Derivative Weight Notice\n\n'
+        '- **Attribution notice:** 2026 - Mistral\n'
+        '- **License:** Mistral 5 Ecosystem Open-Weight License (`LICENSE.md`)\n'
+        '- **Commercial Restriction (Section 2):** Operating a Model as a Service (MaaS) '
+        'business, or use by an organization whose aggregate revenue with affiliates '
+        'exceeds 1 billion US dollars over any consecutive 12 months, requires a separate '
+        'commercial license from Mistral (<https://mistral.ai/contact/>).\n'
+    )
+    (output_dir / 'LICENSE_NOTICE.md').write_text(notice, encoding='utf-8')
+
+    return {
+        'copied_files': copied,
+        'license_file': 'LICENSE.md' if license_dst.is_file() else None,
+        'license_name': 'mistral-5-ecosystem-open-weight-license',
+        'attribution': '2026 - Mistral',
+        'has_source_attribution': has_attribution,
+        'has_maas_and_1b_usd_restriction': has_commercial_restriction,
+        'notice_file': 'LICENSE_NOTICE.md',
+    }
 
 
 def restore_bf16_lm_head(model_dir: Path, output_dir: Path, *, merged_adapter=False,
@@ -102,7 +233,7 @@ def restore_bf16_lm_head(model_dir: Path, output_dir: Path, *, merged_adapter=Fa
         with safe_open(path, framework='pt', device='cpu') as source:
             names = [
                 name for name in source.keys()
-                if ((restore_head and (name == 'lm_head.weight' or name.endswith('.lm_head.weight')))
+                if ((restore_head and (name in ('lm_head.weight', 'output.weight') or name.endswith('.lm_head.weight')))
                     or (restore_mixer and name.startswith(('model.language_model.hyper_connection_mixer.',
                                                             'model.hyper_connection_mixer.'))
                         and name.endswith('.weight')))
@@ -244,6 +375,26 @@ def convert(args):
     reuse_exl3 = raw_reuse if isinstance(raw_reuse, (str, os.PathLike)) else None
     no_min_attn_shared_5bit = getattr(args, 'no_min_attn_shared_5bit', False) is True
     head_bits = getattr(args, 'head_bits', None)
+    raw_lm_head_quant = getattr(args, 'lm_head_quant', 'auto')
+    lm_head_quant = raw_lm_head_quant if isinstance(raw_lm_head_quant, str) else 'auto'
+    is_mistral5 = _is_mistral5_model_dir(args.model)
+    if lm_head_quant not in ('auto', 'exl3', 'int8_w32', 'bf16'):
+        raise ValueError(f'--lm-head-quant は auto / exl3 / int8_w32 / bf16 を指定してください: {lm_head_quant}')
+    effective_lm_head_quant = lm_head_quant
+    if effective_lm_head_quant == 'auto':
+        if is_mistral5 and head_bits is None:
+            effective_lm_head_quant = 'int8_w32'
+            head_bits = 16
+        elif head_bits == 16:
+            effective_lm_head_quant = 'bf16'
+        else:
+            effective_lm_head_quant = 'exl3'
+    elif effective_lm_head_quant in ('int8_w32', 'bf16'):
+        if head_bits is not None and head_bits != 16:
+            raise ValueError(f'--lm-head-quant {effective_lm_head_quant} と --head-bits {head_bits} は併用できません')
+        head_bits = 16
+    elif effective_lm_head_quant == 'exl3' and head_bits == 16:
+        raise ValueError('--lm-head-quant exl3 と --head-bits 16 は併用できません')
     hc_no_mixer = getattr(args, 'hc_no_mixer', False) is True
     dense_w8 = getattr(args, 'dense_w8', False) is True
     dense_head_w8 = getattr(args, 'dense_head_w8', False) is True
@@ -405,11 +556,20 @@ def convert(args):
         cmd.append('--dense-w8')
     run(*cmd, env=env)
     normalize_gdn_weights(args.output)
-    if head_bits == 16 or hc_no_mixer:
+    if is_mistral5:
+        restore_mistral5_bf16_protected(
+            args.model,
+            args.output,
+            restore_head=(head_bits == 16),
+        )
+    elif head_bits == 16 or hc_no_mixer:
         restore_bf16_lm_head(args.model, args.output, merged_adapter=bool(args.adapter),
                              restore_head=head_bits == 16, restore_mixer=hc_no_mixer)
     if args.embed_quant == 'int8_w32':
         quantize_embed_dir(args.output, in_place=True)
+    if effective_lm_head_quant == 'int8_w32':
+        quantize_lm_head_dir(args.output, in_place=True)
+    mistral5_license_info = inherit_mistral5_artifacts(args.model, args.output) if is_mistral5 else None
     hc_quant = getattr(args, 'hc_quant', 'auto')
     hc_quant_min_layer = getattr(args, 'hc_quant_min_layer', 20)
     should_quantize_hc = (
@@ -444,6 +604,8 @@ def convert(args):
               'hc_quant_min_layer': hc_quant_min_layer,
               'hc_include_mixer': not hc_no_mixer,
               'head_bits': head_bits,
+              'lm_head_quant': effective_lm_head_quant,
+              'mistral5_license': mistral5_license_info,
               'dense_w8': dense_w8,
               'dense_head_w8': dense_head_w8,
               'ple_q8': ple_q8,
@@ -480,7 +642,10 @@ def convert(args):
 
 
 def quality(args):
-    with (args.reference / 'config.json').open() as f:
+    cfg_path = args.reference / 'config.json'
+    if not cfg_path.is_file():
+        cfg_path = args.reference / 'params.json'
+    with cfg_path.open() as f:
         config = json.load(f)
     vocab = config.get('vocab_size') or config.get('text_config', {}).get('vocab_size')
     if not isinstance(vocab, int) or vocab <= 0:
@@ -538,7 +703,9 @@ def main():
     c.add_argument('--device-ratios', help='GPU ごとの相対的な処理速度をカンマ区切りで指定')
     c.add_argument('--bpw', type=float, required=True)
     c.add_argument('--head-bits', type=int, default=None,
-                   help='出力層 (lm_head) のビット幅 (1〜8 または 16 で BF16 保持、既定: convert.py の 6)')
+                   help='出力層 (lm_head / output) のビット幅 (1〜8 または 16 で BF16 保持、既定: convert.py の 6)')
+    c.add_argument('--lm-head-quant', choices=('auto', 'exl3', 'int8_w32', 'bf16'), default='auto',
+                   help='出力層 (lm_head / output) の保存形式 (既定: auto = Mistral 5 は int8_w32、その他は --head-bits に従う。bf16 で比較切替可)')
     c.add_argument('--embed-quant', choices=('int8_w32', 'bf16'), default='int8_w32',
                    help='embed_tokens の保存形式 (既定: int8_w32)')
     c.add_argument('--hc-quant', choices=('auto', 'int8_w32', 'bf16'), default='auto',

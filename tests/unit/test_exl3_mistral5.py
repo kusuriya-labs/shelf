@@ -1,0 +1,1294 @@
+import base64
+import importlib
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import types
+
+import numpy as np
+import pytest
+import torch
+import torch.nn.functional as F
+from safetensors import safe_open
+from safetensors.torch import save_file
+
+
+ROOT = Path(__file__).resolve().parents[2]
+QUANT = ROOT / "tools/quantize"
+PKG = QUANT / "exl3_int8"
+
+REAL_72_PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+MINI_PATTERN = "M-M*EMEM-"
+
+SAMPLE_LICENSE_MD = """# Mistral 5 Ecosystem Open-Weight License
+
+This license is a modified version of the MIT license.
+
+**Attribution notice:** 2026 - Mistral
+
+1. The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Model.
+2. If (i) the Licensee or any of its affiliates operates a Model as a Service business, or (ii) the aggregate revenue of the Licensee and its affiliates exceeds 1 billion US dollars in total over any consecutive 12 months, then the Licensee must enter into a separate commercial license with Mistral.
+"""
+
+
+def _install_stubs():
+    restores = []
+    old_path = list(sys.path)
+    for p in (str(QUANT), str(PKG)):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+    old_backend = os.environ.get("EXL3_BACKEND")
+    os.environ["EXL3_BACKEND"] = "auto"
+    try:
+        importlib.import_module("exllamav3_ext")
+    except Exception:
+        pass
+    if not hasattr(sys.modules.get("exllamav3_ext"), "silu_mul"):
+        old_ext = sys.modules.get("exllamav3_ext")
+
+        class _ExtStub(types.ModuleType):
+            def __getattr__(self, name):
+                if name.startswith("__") and name.endswith("__"):
+                    raise AttributeError(name)
+                return lambda *a, **k: None
+
+        ext = _ExtStub("exllamav3_ext")
+        ext.__file__ = __file__
+        ext.exl3_mul1_multiplier = lambda: 0x00DCD12D
+        sys.modules["exllamav3_ext"] = ext
+        restores.append(("exllamav3_ext", old_ext))
+
+    for name in (
+        "pydantic",
+        "rich",
+        "rich.progress",
+        "marisa_trie",
+        "llguidance",
+        "PIL",
+        "PIL.Image",
+        "triton",
+        "triton.language",
+    ):
+        try:
+            importlib.import_module(name)
+        except Exception:
+            old_m = sys.modules.get(name)
+            if name == "pydantic":
+                m = types.ModuleType("pydantic")
+                m.BaseModel = type("BaseModel", (), {})
+                m.ConfigDict = lambda **k: k
+                m.Field = lambda *a, **k: None
+                m.PydanticUserError = type("PydanticUserError", (Exception,), {})
+                m.field_validator = lambda *a, **k: (lambda f: f)
+            elif name == "rich":
+                m = types.ModuleType("rich")
+            elif name == "rich.progress":
+                m = types.ModuleType("rich.progress")
+                for attr in (
+                    "Progress",
+                    "BarColumn",
+                    "TextColumn",
+                    "TimeElapsedColumn",
+                    "TimeRemainingColumn",
+                ):
+                    setattr(m, attr, type(attr, (), {}))
+                if "rich" in sys.modules:
+                    sys.modules["rich"].progress = m
+            else:
+                class _ModStub(types.ModuleType):
+                    def __getattr__(self, attr):
+                        if attr.startswith("__") and attr.endswith("__"):
+                            raise AttributeError(attr)
+                        return lambda *a, **k: (lambda fn: fn) if attr in ("jit", "autotune") else None
+
+                m = _ModStub(name)
+                m.__file__ = __file__
+                if name == "triton":
+                    import torch.utils._triton as _torch_triton
+                    _torch_triton.has_triton_package = lambda: False
+                if name == "marisa_trie":
+                    class _Trie:
+                        def __init__(self, keys=()):
+                            self._keys = list(keys)
+
+                        def keys(self, prefix=""):
+                            return [k for k in self._keys if k.startswith(prefix)]
+
+                    m.Trie = _Trie
+            sys.modules[name] = m
+            restores.append((name, old_m))
+            if "." in name and name != "rich.progress":
+                parent, child = name.rsplit(".", 1)
+                if parent in sys.modules:
+                    setattr(sys.modules[parent], child, m)
+    return restores, old_path, old_backend
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _exl3_env():
+    restores, old_path, old_backend = _install_stubs()
+    try:
+        yield
+    finally:
+        sys.path[:] = old_path
+        if old_backend is None:
+            os.environ.pop("EXL3_BACKEND", None)
+        else:
+            os.environ["EXL3_BACKEND"] = old_backend
+        for name, old in reversed(restores):
+            if old is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = old
+
+
+def _mini_params_dict(
+    *,
+    pattern: str = MINI_PATTERN,
+    dim: int = 128,
+    hidden_dim: int = 256,
+    n_heads: int = 2,
+    n_kv_heads: int = 1,
+    head_dim: int = 64,
+    vocab_size: int = 256,
+    num_experts: int = 6,
+    num_experts_per_tok: int = 2,
+    expert_hidden_dim: int = 128,
+    expert_latent_dim: int = 128,
+    gdp_heads: int = 2,
+    gdp_qk_dim: int = 64,
+    gdp_v_dim: int = 64,
+    num_householder: int = 3,
+    dsa_topk: int = 4,
+    dsa_n_heads: int = 2,
+    dsa_head_dim: int = 64,
+    include_mtp: bool = True,
+) -> dict:
+    sharing = ",".join("full" if ch == "*" else "off" for ch in pattern)
+    return {
+        "dim": dim,
+        "n_layers": len(pattern),
+        "head_dim": head_dim,
+        "hidden_dim": hidden_dim,
+        "n_heads": n_heads,
+        "n_kv_heads": n_kv_heads,
+        "rope_theta": 10000.0,
+        "norm_eps": 1e-5,
+        "vocab_size": vocab_size,
+        "tied_embeddings": False,
+        "max_position_embeddings": 4096,
+        "nope": "nope",
+        "dsa": {
+            "topk": dsa_topk,
+            "n_heads": dsa_n_heads,
+            "head_dim": dsa_head_dim,
+            "rope_head_dim": 0,
+            "match_nope": True,
+            "ssmax_scaling": False,
+            "norm_eps": 1e-6,
+            "sharing": sharing,
+            "fp8_indexer": True,
+            "fp8_kv_cache": True,
+        },
+        "moe": {
+            "num_experts": num_experts,
+            "num_experts_per_tok": num_experts_per_tok,
+            "routed_scale": 3.16,
+            "expert_hidden_dim": expert_hidden_dim,
+            "num_shared_experts": 1,
+            "expert_latent_dim": expert_latent_dim,
+            "expert_latent_rms_norm": True,
+            "shortcut_moe_pos1": True,
+            "experts_fake_quant": "mxfp4",
+            "renorm_strategy": "NORMALIZED_SIGMOID",
+            "use_load_balancing_bias": True,
+            "router_bias_space": "score",
+        },
+        "mtp": (
+            {
+                "n_layers": 1,
+                "depth": 3,
+                "norm_strategy": "megatron",
+                "is_moe": True,
+                "nope": "nope",
+                "shortcut_moe": True,
+                "dsa": {
+                    "topk": dsa_topk,
+                    "n_heads": dsa_n_heads,
+                    "head_dim": dsa_head_dim,
+                    "rope_head_dim": 0,
+                    "match_nope": True,
+                    "norm_eps": 1e-6,
+                    "fp8_indexer": True,
+                    "fp8_kv_cache": False,
+                },
+            }
+            if include_mtp
+            else None
+        ),
+        "hybrid_layer_pattern": pattern,
+        "layer_naming_convention": "megatron",
+        "ffn_type": "squared_relu",
+        "squared_relu_tanh_clamp_scale": 16.0,
+        "unemb_logits_in_fp32": True,
+        "gdp": {
+            "n_qk_heads": gdp_heads,
+            "n_v_heads": gdp_heads,
+            "qk_head_dim": gdp_qk_dim,
+            "v_head_dim": gdp_v_dim,
+            "conv_kernel_size": 4,
+            "output_gate": "mamba2",
+            "decay": {"activation": "softplus", "lower_bound": None},
+            "num_householder": num_householder,
+        },
+        "residual": {
+            "residual_discount": None,
+            "wide_residual": {
+                "num_residuals": 3,
+                "wide_embedding": False,
+                "write_init_scale": 0.01,
+                "retention": {"init": 0.999, "max_forget": 0.1},
+            },
+        },
+        "quantization": {
+            "qformat_weight": "fp8_e4m3",
+            "block_size_out": 1,
+            "block_size_in": 32,
+            "use_ue8m0_for_qscales": True,
+        },
+        "converted": {"PackMxfp4RoutedExperts": True},
+    }
+
+
+def _write_mini_tekken(directory: Path, vocab_size: int = 256) -> None:
+    special = [
+        {"rank": 0, "token_str": "<unk>", "is_control": True},
+        {"rank": 1, "token_str": "<s>", "is_control": True},
+        {"rank": 2, "token_str": "</s>", "is_control": True},
+        {"rank": 3, "token_str": "[INST]", "is_control": True},
+        {"rank": 4, "token_str": "[/INST]", "is_control": True},
+    ]
+    num_special = len(special)
+    vocab = []
+    # Single-byte tokens first so any ASCII text tokenizes cleanly
+    byte_count = min(vocab_size - num_special, 256)
+    for r in range(byte_count):
+        vocab.append(
+            {
+                "rank": r,
+                "token_bytes": base64.b64encode(bytes([r])).decode("ascii"),
+                "token_str": chr(r) if 32 <= r < 127 else f"<0x{r:02x}>",
+            }
+        )
+    tekken = {
+        "config": {
+            "pattern": r"\S+|\s+",
+            "num_vocab_tokens": vocab_size,
+            "default_vocab_size": vocab_size,
+            "default_num_special_tokens": num_special,
+            "version": "v15",
+        },
+        "special_tokens": special,
+        "vocab": vocab,
+    }
+    (directory / "tekken.json").write_text(json.dumps(tekken, indent=2), encoding="utf-8")
+
+
+def _make_qscale_weight(w_bf16: torch.Tensor) -> torch.Tensor:
+    rows, cols = w_bf16.shape
+    blocks = w_bf16.float().view(rows, cols // 32, 32).abs().amax(dim=-1) / 448.0
+    # Round up to power of 2 in FP32
+    exp = torch.ceil(torch.log2(torch.clamp(blocks, min=2.0 ** -20)))
+    return torch.exp2(exp).to(torch.float32).contiguous()
+
+
+def _build_synthetic_mistral5_checkpoint(
+    directory: Path,
+    params: dict,
+    *,
+    seed: int = 123,
+    split_two_shards: bool = True,
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    """合成ミニ Mistral 5 チェックポイント（`params.json` + `consolidated.safetensors.index.json` + MXFP4 + `qscale_weight` + `LICENSE.md`）を生成する。"""
+    from exllamav3.loader.mxfp4 import dequantize_mxfp4_matrix, quantize_mxfp4_matrix
+    from exllamav3.architecture.mistral5 import parse_mistral5_physical_blocks
+
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "params.json").write_text(json.dumps(params, indent=2), encoding="utf-8")
+    (directory / "LICENSE.md").write_text(SAMPLE_LICENSE_MD, encoding="utf-8")
+    _write_mini_tekken(directory, vocab_size=params["vocab_size"])
+
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    dim = params["dim"]
+    hidden_dim = params["hidden_dim"]
+    n_heads = params["n_heads"]
+    n_kv_heads = params["n_kv_heads"]
+    head_dim = params["head_dim"]
+    vocab = params["vocab_size"]
+    num_streams = params["residual"]["wide_residual"]["num_residuals"]
+
+    gdp = params["gdp"]
+    gdp_qk = gdp["n_qk_heads"]
+    gdp_v = gdp["n_v_heads"]
+    gdp_qk_d = gdp["qk_head_dim"]
+    gdp_v_d = gdp["v_head_dim"]
+    n_h = gdp["num_householder"]
+    conv_k = gdp["conv_kernel_size"]
+
+    dsa = params["dsa"]
+    idx_h = dsa["n_heads"]
+    idx_d = dsa["head_dim"]
+
+    moe = params["moe"]
+    n_exp = moe["num_experts"]
+    exp_h = moe["expert_hidden_dim"]
+    ld = moe["expert_latent_dim"]
+    n_shared = moe["num_shared_experts"]
+
+    # Representable in both FP16 and BF16 cleanly
+    def rand_bf16(shape, scale=0.05):
+        return (torch.randn(shape, generator=gen, dtype=torch.float32) * scale).to(torch.bfloat16)
+
+    def rand_norm(size):
+        return (1.0 + torch.randn((size,), generator=gen, dtype=torch.float32) * 0.05).to(torch.bfloat16)
+
+    def rand_f32(shape, scale=0.2):
+        return (torch.randn(shape, generator=gen, dtype=torch.float32) * scale).contiguous()
+
+    disk_tensors: dict[str, torch.Tensor] = {}
+    ref_weights: dict[str, torch.Tensor] = {}
+
+    def put_bf16(name: str, tensor: torch.Tensor, *, with_qscale: bool = False):
+        disk_tensors[name] = tensor.contiguous()
+        ref_weights[name] = tensor.to(torch.float32)
+        if with_qscale:
+            qname = name[:-len(".weight")] + ".qscale_weight"
+            disk_tensors[qname] = _make_qscale_weight(tensor)
+
+    def put_mxfp4(prefix: str, weight_f32: torch.Tensor):
+        codes, scales = quantize_mxfp4_matrix(weight_f32)
+        disk_tensors[f"{prefix}.weight"] = codes
+        disk_tensors[f"{prefix}.weight_scale"] = scales
+        ref_weights[f"{prefix}.weight"] = dequantize_mxfp4_matrix(codes, scales, out_dtype=torch.float32)
+
+    put_bf16("tok_embeddings.weight", rand_bf16((vocab, dim), 0.1))
+    put_bf16("norm.weight", rand_norm(dim))
+    put_bf16("output.weight", rand_bf16((vocab, dim), 0.05))
+    w_ro = rand_f32((num_streams,), 0.3)
+    disk_tensors["wide_residual_readout.read_logit"] = w_ro
+    ref_weights["wide_residual_readout.read_logit"] = w_ro
+
+    specs = parse_mistral5_physical_blocks(
+        params["hybrid_layer_pattern"],
+        shortcut_moe_pos1=moe["shortcut_moe_pos1"],
+        dsa_sharing=dsa["sharing"],
+        has_dsa=True,
+    )
+
+    def populate_dsa(prefix: str):
+        put_bf16(f"{prefix}.wq.weight", rand_bf16((n_heads * head_dim, dim)), with_qscale=True)
+        put_bf16(f"{prefix}.wk.weight", rand_bf16((n_kv_heads * head_dim, dim)), with_qscale=True)
+        put_bf16(f"{prefix}.wv.weight", rand_bf16((n_kv_heads * head_dim, dim)), with_qscale=True)
+        put_bf16(f"{prefix}.wo.weight", rand_bf16((dim, n_heads * head_dim)), with_qscale=True)
+        put_bf16(f"{prefix}.indexer.q_input_norm.weight", rand_norm(dim))
+        put_bf16(f"{prefix}.indexer.q_input_norm.bias", rand_bf16((dim,), 0.01))
+        put_bf16(f"{prefix}.indexer.wq_b.weight", rand_bf16((idx_h * idx_d, dim)), with_qscale=True)
+        put_bf16(f"{prefix}.indexer.wk.weight", rand_bf16((idx_d, dim)))
+        put_bf16(f"{prefix}.indexer.k_norm.weight", rand_norm(idx_d))
+        put_bf16(f"{prefix}.indexer.k_norm.bias", rand_bf16((idx_d,), 0.01))
+        put_bf16(f"{prefix}.indexer.weights_proj.weight", rand_bf16((idx_h, dim)))
+
+    def populate_moe(prefix: str, *, with_shortcut: bool, wide_res: bool):
+        if with_shortcut:
+            if wide_res:
+                sl = rand_f32((num_streams,), 0.2)
+                disk_tensors[f"{prefix}.shortcut_moe_reader.read_logit"] = sl
+                ref_weights[f"{prefix}.shortcut_moe_reader.read_logit"] = sl
+            put_bf16(f"{prefix}.shortcut_moe_pre_norm.weight", rand_norm(dim))
+        put_bf16(f"{prefix}.gate.weight", rand_bf16((n_exp, dim), 0.1))
+        rb = rand_f32((n_exp,), 0.1)
+        disk_tensors[f"{prefix}.router_biases"] = rb
+        ref_weights[f"{prefix}.router_biases"] = rb
+        put_bf16(f"{prefix}.routed_expert_down_proj.weight", rand_bf16((ld, dim)))
+        put_bf16(f"{prefix}.routed_expert_norm.weight", rand_norm(ld))
+        put_bf16(f"{prefix}.routed_expert_up_proj.weight", rand_bf16((dim, ld)))
+        for eid in range(n_exp):
+            put_mxfp4(f"{prefix}.experts.{eid}.w1", torch.randn((exp_h, ld), generator=gen) * 0.08)
+            put_mxfp4(f"{prefix}.experts.{eid}.w2", torch.randn((ld, exp_h), generator=gen) * 0.08)
+        put_bf16(
+            f"{prefix}.shared_experts.w1.weight",
+            rand_bf16((exp_h * n_shared, dim)),
+            with_qscale=True,
+        )
+        put_bf16(
+            f"{prefix}.shared_experts.w2.weight",
+            rand_bf16((dim, exp_h * n_shared)),
+            with_qscale=True,
+        )
+
+    for spec in specs:
+        p = f"layers.{spec.sublayer_idx}"
+        if spec.mixer is not None:
+            for sub in ("reader.read_logit", "writer.write_logit", "writer.discount.retention_logit"):
+                v = rand_f32((num_streams,), 0.2)
+                disk_tensors[f"{p}.attention_connection.{sub}"] = v
+                ref_weights[f"{p}.attention_connection.{sub}"] = v
+            put_bf16(f"{p}.attention_norm.weight", rand_norm(dim))
+            if spec.mixer == "gdp":
+                q_dim = gdp_qk * gdp_qk_d
+                k_dim = gdp_qk * n_h * gdp_qk_d
+                v_dim = gdp_v * n_h * gdp_v_d
+                o_dim = gdp_v * gdp_v_d
+                put_bf16(f"{p}.attention.wq.weight", rand_bf16((q_dim, dim)))
+                put_bf16(f"{p}.attention.wk.weight", rand_bf16((k_dim, dim)))
+                put_bf16(f"{p}.attention.wv.weight", rand_bf16((v_dim, dim)))
+                put_bf16(f"{p}.attention.wo_gate.weight", rand_bf16((o_dim, dim)))
+                put_bf16(f"{p}.attention.wo.weight", rand_bf16((dim, o_dim)))
+                put_bf16(f"{p}.attention.w_decay.weight", rand_bf16((gdp_v, dim)))
+                put_bf16(f"{p}.attention.w_beta.weight", rand_bf16((gdp_v * n_h, dim)))
+                put_bf16(f"{p}.attention.q_conv1d.weight", rand_bf16((q_dim, 1, conv_k), 0.1))
+                put_bf16(f"{p}.attention.k_conv1d.weight", rand_bf16((k_dim, 1, conv_k), 0.1))
+                put_bf16(f"{p}.attention.v_conv1d.weight", rand_bf16((v_dim, 1, conv_k), 0.1))
+                a_log = rand_f32((gdp_v,), 0.2)
+                dt_bias = rand_f32((gdp_v,), 0.2)
+                disk_tensors[f"{p}.attention.decay.A_log"] = a_log
+                ref_weights[f"{p}.attention.decay.A_log"] = a_log
+                disk_tensors[f"{p}.attention.decay.dt_bias"] = dt_bias
+                ref_weights[f"{p}.attention.decay.dt_bias"] = dt_bias
+                put_bf16(f"{p}.attention.o_norm.weight", rand_norm(o_dim))
+            else:
+                populate_dsa(f"{p}.attention")
+
+        if spec.ffn is not None:
+            for sub in ("reader.read_logit", "writer.write_logit", "writer.discount.retention_logit"):
+                v = rand_f32((num_streams,), 0.2)
+                disk_tensors[f"{p}.ffn_connection.{sub}"] = v
+                ref_weights[f"{p}.ffn_connection.{sub}"] = v
+            put_bf16(f"{p}.ffn_norm.weight", rand_norm(dim))
+            if spec.ffn == "dense":
+                put_bf16(f"{p}.ffn.ffn.w1.weight", rand_bf16((hidden_dim, dim)), with_qscale=True)
+                put_bf16(f"{p}.ffn.ffn.w2.weight", rand_bf16((dim, hidden_dim)), with_qscale=True)
+            else:
+                populate_moe(p, with_shortcut=spec.shortcut_moe, wide_res=True)
+
+    if params.get("mtp"):
+        put_bf16("mtp_norm_e.weight", rand_norm(dim))
+        put_bf16("mtp_norm_h.weight", rand_norm(dim))
+        put_bf16("mtp_linear.weight", rand_bf16((dim, 2 * dim)), with_qscale=True)
+        put_bf16("mtp_norm.weight", rand_norm(dim))
+        mp = "mtp_layers.0"
+        put_bf16(f"{mp}.attention_norm.weight", rand_norm(dim))
+        populate_dsa(f"{mp}.attention")
+        put_bf16(f"{mp}.ffn_norm.weight", rand_norm(dim))
+        populate_moe(mp, with_shortcut=True, wide_res=False)
+
+    # Save across 2 consolidated shards + consolidated.safetensors.index.json
+    keys = sorted(disk_tensors.keys())
+    if split_two_shards:
+        mid = len(keys) // 2
+        shard_maps = [
+            ("consolidated-00001-of-00002.safetensors", {k: disk_tensors[k] for k in keys[:mid]}),
+            ("consolidated-00002-of-00002.safetensors", {k: disk_tensors[k] for k in keys[mid:]}),
+        ]
+    else:
+        shard_maps = [("consolidated-00001-of-00001.safetensors", disk_tensors)]
+
+    weight_map = {}
+    total_size = 0
+    for sname, sdict in shard_maps:
+        save_file(sdict, str(directory / sname))
+        for k, t in sdict.items():
+            weight_map[k] = sname
+            total_size += t.numel() * t.element_size()
+
+    (directory / "consolidated.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": total_size}, "weight_map": weight_map}, indent=2),
+        encoding="utf-8",
+    )
+    return disk_tensors, ref_weights
+
+
+def _independent_mistral5_reference_forward(
+    input_ids: torch.Tensor,
+    params: dict,
+    ref_weights: dict[str, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """公式 Mistral 5 vLLM 数式に 100% 準拠した独立 PyTorch FP32 参照順伝播。"""
+    from exllamav3.architecture.mistral5 import parse_mistral5_physical_blocks
+
+    dim = params["dim"]
+    eps = float(params["norm_eps"])
+    clamp_scale = float(params["squared_relu_tanh_clamp_scale"])
+    num_streams = params["residual"]["wide_residual"]["num_residuals"]
+    max_forget = float(params["residual"]["wide_residual"]["retention"]["max_forget"])
+    n_heads = params["n_heads"]
+    n_kv_heads = params["n_kv_heads"]
+    head_dim = params["head_dim"]
+    gdp = params["gdp"]
+    dsa = params["dsa"]
+    moe = params["moe"]
+
+    def rmsnorm(x, w, e=eps):
+        return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + e) * w
+
+    def c_relu2(x):
+        return torch.relu(clamp_scale * torch.tanh(x / clamp_scale)).square()
+
+    def lin(x, key):
+        return F.linear(x, ref_weights[key])
+
+    def wr_read(streams, key):
+        s = streams.view(*streams.shape[:-1], num_streams, dim)
+        return torch.einsum("s,...sd->...d", torch.sigmoid(ref_weights[key]), s)
+
+    def wr_write(streams, update, prefix):
+        s = streams.view(*streams.shape[:-1], num_streams, dim)
+        w = (2.0 * torch.sigmoid(ref_weights[f"{prefix}.writer.write_logit"])).view(1, 1, num_streams, 1)
+        ret = (1.0 - max_forget * torch.sigmoid(-ref_weights[f"{prefix}.writer.discount.retention_logit"])).view(
+            1, 1, num_streams, 1
+        )
+        return (s * ret + update.unsqueeze(-2) * w).reshape(*streams.shape)
+
+    def run_gdp(x, prefix):
+        b, t, _ = x.shape
+        q = lin(x, f"{prefix}.wq.weight")
+        k = lin(x, f"{prefix}.wk.weight")
+        v = lin(x, f"{prefix}.wv.weight")
+        gate = lin(x, f"{prefix}.wo_gate.weight")
+        dec = lin(x, f"{prefix}.w_decay.weight")
+        bet = lin(x, f"{prefix}.w_beta.weight")
+
+        def c1d(u, wkey):
+            w = ref_weights[wkey]
+            kw = w.shape[-1]
+            ut = F.pad(u.transpose(1, 2), (kw - 1, 0))
+            return F.silu(F.conv1d(ut, w, groups=u.shape[-1]).transpose(1, 2))
+
+        q = c1d(q, f"{prefix}.q_conv1d.weight")
+        k = c1d(k, f"{prefix}.k_conv1d.weight")
+        v = c1d(v, f"{prefix}.v_conv1d.weight")
+
+        nqk, nv = gdp["n_qk_heads"], gdp["n_v_heads"]
+        dqk, dv = gdp["qk_head_dim"], gdp["v_head_dim"]
+        nh = gdp["num_householder"]
+
+        q = q.view(b, t, nqk, dqk)
+        k = k.view(b, t, nqk, nh, dqk)
+        v = v.view(b, t, nv, nh, dv)
+        beta = torch.sigmoid(bet).view(b, t, nv, nh)
+        g = -torch.exp(ref_weights[f"{prefix}.decay.A_log"]) * F.softplus(
+            dec + ref_weights[f"{prefix}.decay.dt_bias"]
+        )
+
+        q = q * torch.rsqrt((q * q).sum(dim=-1, keepdim=True) + 1e-6) * (dqk ** -0.5)
+        k = k * torch.rsqrt((k * k).sum(dim=-1, keepdim=True) + 1e-6)
+
+        S = torch.zeros((b, nv, dqk, dv), dtype=torch.float32)
+        y = torch.zeros((b, t, nv, dv), dtype=torch.float32)
+        for ti in range(t):
+            S = S * torch.exp(g[:, ti]).unsqueeze(-1).unsqueeze(-1)
+            for ui in range(nh):
+                ku = k[:, ti, :, ui, :]
+                vu = v[:, ti, :, ui, :]
+                bu = beta[:, ti, :, ui].unsqueeze(-1)
+                pred = (S * ku.unsqueeze(-1)).sum(dim=-2)
+                S = S + ku.unsqueeze(-1) * (bu * (vu - pred)).unsqueeze(-2)
+            y[:, ti] = (S * q[:, ti].unsqueeze(-1)).sum(dim=-2)
+
+        gh = gate.view(b, t, nv, dv)
+        h = y * F.silu(gh)
+        h = h * torch.rsqrt(h.pow(2).mean(dim=-1, keepdim=True) + eps)
+        h = (h * ref_weights[f"{prefix}.o_norm.weight"].view(1, 1, nv, dv)).reshape(b, t, nv * dv)
+        return lin(h, f"{prefix}.wo.weight")
+
+    def run_dsa(x, prefix, has_indexer: bool):
+        b, t, _ = x.shape
+        q = lin(x, f"{prefix}.wq.weight").view(b, t, n_heads, head_dim)
+        k = lin(x, f"{prefix}.wk.weight").view(b, t, n_kv_heads, head_dim)
+        v = lin(x, f"{prefix}.wv.weight").view(b, t, n_kv_heads, head_dim)
+        causal = torch.tril(torch.ones((t, t), dtype=torch.bool))
+        if has_indexer and t > dsa["topk"]:
+            ih, idim = dsa["n_heads"], dsa["head_dim"]
+            ieps = float(dsa["norm_eps"])
+            qin = F.layer_norm(
+                x, (dim,),
+                ref_weights[f"{prefix}.indexer.q_input_norm.weight"],
+                ref_weights[f"{prefix}.indexer.q_input_norm.bias"],
+                ieps,
+            )
+            qi = lin(qin, f"{prefix}.indexer.wq_b.weight").view(b, t, ih, idim)
+            ki = F.layer_norm(
+                lin(x, f"{prefix}.indexer.wk.weight"),
+                (idim,),
+                ref_weights[f"{prefix}.indexer.k_norm.weight"],
+                ref_weights[f"{prefix}.indexer.k_norm.bias"],
+                ieps,
+            )
+            wi = lin(x, f"{prefix}.indexer.weights_proj.weight") * (idim ** -0.5) * (ih ** -0.5)
+            sc = (F.relu(torch.einsum("bthd,bsd->bths", qi, ki)) * wi.unsqueeze(-1)).sum(dim=2)
+            sc = sc.masked_fill(~causal.unsqueeze(0), float("-inf"))
+            idx = torch.topk(sc, k=dsa["topk"], dim=-1, sorted=False).indices
+            mask = torch.zeros((b, t, t), dtype=torch.bool).scatter_(-1, idx, True) & causal.unsqueeze(0)
+        else:
+            mask = causal.unsqueeze(0).expand(b, -1, -1)
+        rep = n_heads // n_kv_heads
+        k = k.repeat_interleave(rep, dim=2)
+        v = v.repeat_interleave(rep, dim=2)
+        att = torch.einsum("bthd,bshd->bhts", q, k) * (head_dim ** -0.5)
+        att = att.masked_fill(~mask.unsqueeze(1), float("-inf"))
+        out = torch.einsum("bhts,bshd->bthd", F.softmax(att, dim=-1), v).reshape(b, t, n_heads * head_dim)
+        return lin(out, f"{prefix}.wo.weight")
+
+    def run_moe(ffn_in, shortcut_in, prefix):
+        logits = lin(shortcut_in, f"{prefix}.gate.weight")
+        scores = torch.sigmoid(logits)
+        keys = scores + ref_weights[f"{prefix}.router_biases"]
+        topk_ids = torch.topk(keys, k=moe["num_experts_per_tok"], dim=-1).indices
+        topk_w = scores.gather(-1, topk_ids)
+        topk_w = (topk_w / (topk_w.sum(dim=-1, keepdim=True) + 1e-20)) * float(moe["routed_scale"])
+
+        lat = lin(shortcut_in, f"{prefix}.routed_expert_down_proj.weight")
+        b, t, ld_ = lat.shape
+        acc = torch.zeros_like(lat)
+        for bi in range(b):
+            for ti in range(t):
+                for ki in range(moe["num_experts_per_tok"]):
+                    eid = int(topk_ids[bi, ti, ki].item())
+                    w = topk_w[bi, ti, ki]
+                    h = c_relu2(lin(lat[bi, ti], f"{prefix}.experts.{eid}.w1.weight"))
+                    acc[bi, ti] += w * lin(h, f"{prefix}.experts.{eid}.w2.weight")
+        acc = rmsnorm(acc, ref_weights[f"{prefix}.routed_expert_norm.weight"])
+        routed_out = lin(acc, f"{prefix}.routed_expert_up_proj.weight")
+        shared_out = lin(
+            c_relu2(lin(ffn_in, f"{prefix}.shared_experts.w1.weight")),
+            f"{prefix}.shared_experts.w2.weight",
+        )
+        return routed_out + shared_out
+
+    emb = F.embedding(input_ids, ref_weights["tok_embeddings.weight"])
+    streams = emb.repeat(1, 1, num_streams)
+    specs = parse_mistral5_physical_blocks(
+        params["hybrid_layer_pattern"],
+        shortcut_moe_pos1=moe["shortcut_moe_pos1"],
+        dsa_sharing=dsa["sharing"],
+        has_dsa=True,
+    )
+    for spec in specs:
+        p = f"layers.{spec.sublayer_idx}"
+        shortcut_in = None
+        if spec.ffn == "moe" and spec.shortcut_moe:
+            shortcut_in = rmsnorm(
+                wr_read(streams, f"{p}.shortcut_moe_reader.read_logit"),
+                ref_weights[f"{p}.shortcut_moe_pre_norm.weight"],
+            )
+        if spec.mixer is not None:
+            m_in = rmsnorm(
+                wr_read(streams, f"{p}.attention_connection.reader.read_logit"),
+                ref_weights[f"{p}.attention_norm.weight"],
+            )
+            m_out = (
+                run_gdp(m_in, f"{p}.attention")
+                if spec.mixer == "gdp"
+                else run_dsa(m_in, f"{p}.attention", spec.has_indexer)
+            )
+            streams = wr_write(streams, m_out, f"{p}.attention_connection")
+        if spec.ffn == "dense":
+            f_in = rmsnorm(
+                wr_read(streams, f"{p}.ffn_connection.reader.read_logit"),
+                ref_weights[f"{p}.ffn_norm.weight"],
+            )
+            f_out = lin(c_relu2(lin(f_in, f"{p}.ffn.ffn.w1.weight")), f"{p}.ffn.ffn.w2.weight")
+            streams = wr_write(streams, f_out, f"{p}.ffn_connection")
+        elif spec.ffn == "moe":
+            f_in = rmsnorm(
+                wr_read(streams, f"{p}.ffn_connection.reader.read_logit"),
+                ref_weights[f"{p}.ffn_norm.weight"],
+            )
+            f_out = run_moe(f_in, shortcut_in if shortcut_in is not None else f_in, p)
+            streams = wr_write(streams, f_out, f"{p}.ffn_connection")
+
+    final_h = rmsnorm(wr_read(streams, "wide_residual_readout.read_logit"), ref_weights["norm.weight"])
+    logits = lin(final_h, "output.weight")
+    return logits, final_h
+
+
+# ---------------------------------------------------------------------------
+# 1. MXFP4 Bit-Exactness Tests (including C++ mxfp4.cpp cross-check)
+# ---------------------------------------------------------------------------
+
+def test_mxfp4_bit_exact_values_and_cpp_parity(tmp_path):
+    from exllamav3.loader.mxfp4 import (
+        MXFP4_E8M0_NAN_BYTE,
+        MXFP4_FOLD_EXACT_MAX_DISTANCE,
+        dequantize_mxfp4_matrix,
+        e2m1_decode_f32,
+        e2m1_encode_u8,
+        e8m0_decode_f32,
+        e8m0_scale_byte,
+        mxfp4_row_scale_spread,
+        quantize_mxfp4_matrix,
+    )
+
+    # All 16 E2M1 codes including -0.0 (code 8)
+    all_codes = torch.arange(16, dtype=torch.uint8)
+    dec = e2m1_decode_f32(all_codes)
+    expected_vals = [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+        -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ]
+    for i, ev in enumerate(expected_vals):
+        got_bits = struct.unpack("<I", struct.pack("<f", float(dec[i].item())))[0]
+        exp_bits = struct.unpack("<I", struct.pack("<f", ev))[0]
+        assert got_bits == exp_bits, f"code {i}: got {got_bits:#x} != exp {exp_bits:#x}"
+
+    # All 256 UE8M0 bytes (0 -> 2^-127, 1..254 -> 2^(b-127), 255 -> qNaN 0x7FC00000)
+    all_bytes = torch.arange(256, dtype=torch.uint8)
+    s_dec = e8m0_decode_f32(all_bytes)
+    s_bits = s_dec.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    assert int(s_bits[0].item()) == 0x00400000
+    assert int(s_bits[127].item()) == 0x3F800000  # 1.0f
+    assert int(s_bits[254].item()) == (254 << 23)
+    assert int(s_bits[MXFP4_E8M0_NAN_BYTE].item()) == 0x7FC00000
+    assert torch.isnan(s_dec[255]).item()
+
+    # Special values: 0, -0, negative, inf, -inf, NaN, large/small scale range
+    special = torch.tensor(
+        [0.0, -0.0, 0.25, -0.25, 0.5, -0.5, 1.25, -1.25, 5.9, -6.0, 100.0, -100.0, float("inf"), float("-inf")],
+        dtype=torch.float32,
+    )
+    enc = e2m1_encode_u8(special)
+    assert int(enc[-2].item()) == 0x07  # +inf -> +6.0 (code 7)
+    assert int(enc[-1].item()) == 0x0F  # -inf -> -6.0 (code 15)
+    assert int(e8m0_scale_byte(torch.tensor([0.0])).item()) == 1
+    assert int(e8m0_scale_byte(torch.tensor([float("nan")])).item()) == 255
+
+    # Matrix pack / unpack + row scale spread
+    gen = torch.Generator().manual_seed(7)
+    src = torch.randn((8, 96), generator=gen, dtype=torch.float32)
+    src[0, :32] = 0.0  # all-zero block
+    src[1, :32] *= 1e-4
+    src[1, 32:64] *= 1e2  # wide row spread
+    codes, scales = quantize_mxfp4_matrix(src)
+    assert codes.shape == (8, 48) and codes.dtype == torch.uint8
+    assert scales.shape == (8, 3) and scales.dtype == torch.uint8
+    deq = dequantize_mxfp4_matrix(codes, scales, out_dtype=torch.float32)
+    assert deq.shape == (8, 96)
+    assert torch.equal(deq[0, :32], torch.zeros(32))
+    spread = mxfp4_row_scale_spread(scales)
+    assert int(spread[1].item()) > MXFP4_FOLD_EXACT_MAX_DISTANCE
+    # Re-quantizing an exact dequantized matrix must round-trip losslessly (except -0 vs +0)
+    codes2, scales2 = quantize_mxfp4_matrix(deq)
+    deq2 = dequantize_mxfp4_matrix(codes2, scales2, out_dtype=torch.float32)
+    assert torch.equal(deq, deq2)
+
+    # Bit-for-bit verification directly against C++ src/shelf/quantization/mxfp4/mxfp4.cpp
+    cxx = shutil.which("g++") or shutil.which("c++")
+    if cxx is not None:
+        probe_cpp = tmp_path / "probe_mxfp4.cpp"
+        probe_bin = tmp_path / "probe_mxfp4"
+        probe_cpp.write_text(
+            """
+#include <shelf/quantization/mxfp4/mxfp4.h>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+int main(int argc, char** argv) {
+    using namespace shelf::quantization::mxfp4;
+    FILE* fin = std::fopen(argv[1], "rb");
+    uint64_t n = 0, k = 0;
+    std::fread(&n, sizeof(n), 1, fin);
+    std::fread(&k, sizeof(k), 1, fin);
+    std::vector<float> src(n * k);
+    std::fread(src.data(), sizeof(float), n * k, fin);
+    std::fclose(fin);
+
+    std::vector<uint8_t> codes(n * (k / 2));
+    std::vector<uint8_t> scales(n * (k / 32));
+    quantize_mxfp4_matrix(src.data(), k, n, k, k, codes.data(), scales.data());
+    std::vector<float> dst(n * k);
+    dequantize_mxfp4_matrix(codes.data(), scales.data(), n, k, dst.data());
+
+    // Also dump all 256 e8m0_decode_f32 and 16 e2m1_decode_f32 bits
+    std::vector<float> e8m0_lut(256), e2m1_lut(16);
+    for (int i = 0; i < 256; ++i) e8m0_lut[i] = e8m0_decode_f32(static_cast<uint8_t>(i));
+    for (int i = 0; i < 16; ++i) e2m1_lut[i] = e2m1_decode_f32(static_cast<uint8_t>(i));
+
+    FILE* fout = std::fopen(argv[2], "wb");
+    std::fwrite(codes.data(), 1, codes.size(), fout);
+    std::fwrite(scales.data(), 1, scales.size(), fout);
+    std::fwrite(dst.data(), sizeof(float), dst.size(), fout);
+    std::fwrite(e8m0_lut.data(), sizeof(float), 256, fout);
+    std::fwrite(e2m1_lut.data(), sizeof(float), 16, fout);
+    std::fclose(fout);
+    return 0;
+}
+""",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [
+                cxx,
+                "-O2",
+                "-std=c++20",
+                f"-I{ROOT / 'include'}",
+                str(probe_cpp),
+                str(ROOT / "src/shelf/quantization/mxfp4/mxfp4.cpp"),
+                "-o",
+                str(probe_bin),
+            ],
+            check=True,
+        )
+        in_bin = tmp_path / "in.bin"
+        out_bin = tmp_path / "out.bin"
+        n, k = src.shape
+        with in_bin.open("wb") as f:
+            f.write(struct.pack("<QQ", n, k))
+            f.write(src.numpy().astype("<f4").tobytes())
+        subprocess.run([str(probe_bin), str(in_bin), str(out_bin)], check=True)
+        raw = out_bin.read_bytes()
+        off = 0
+        cpp_codes = np.frombuffer(raw[off : off + n * (k // 2)], dtype=np.uint8).reshape(n, k // 2)
+        off += n * (k // 2)
+        cpp_scales = np.frombuffer(raw[off : off + n * (k // 32)], dtype=np.uint8).reshape(n, k // 32)
+        off += n * (k // 32)
+        cpp_dst = np.frombuffer(raw[off : off + n * k * 4], dtype="<u4").reshape(n, k)
+        off += n * k * 4
+        cpp_e8m0 = np.frombuffer(raw[off : off + 256 * 4], dtype="<u4")
+        off += 256 * 4
+        cpp_e2m1 = np.frombuffer(raw[off : off + 16 * 4], dtype="<u4")
+
+        assert np.array_equal(codes.numpy(), cpp_codes)
+        assert np.array_equal(scales.numpy(), cpp_scales)
+        assert np.array_equal(deq.numpy().view(np.uint32), cpp_dst)
+        assert np.array_equal(s_dec.numpy().view(np.uint32), cpp_e8m0)
+        assert np.array_equal(dec.numpy().view(np.uint32), cpp_e2m1)
+
+
+# ---------------------------------------------------------------------------
+# 2. Hybrid Layer Pattern + Synthetic Mini Checkpoint & Forward Parity
+# ---------------------------------------------------------------------------
+
+def test_real_72_layer_pattern_builds_44_physical_blocks():
+    from exllamav3.architecture.mistral5 import parse_mistral5_physical_blocks
+
+    sharing = ",".join("full" if ch == "*" else "off" for ch in REAL_72_PATTERN)
+    blocks = parse_mistral5_physical_blocks(
+        REAL_72_PATTERN,
+        shortcut_moe_pos1=True,
+        dsa_sharing=sharing,
+        has_dsa=True,
+    )
+    assert len(blocks) == 44
+    gdp_only = [b.sublayer_idx for b in blocks if b.block_kind == "gdp"]
+    dense_only = [b.sublayer_idx for b in blocks if b.block_kind == "dense"]
+    dsa_moe = [b.sublayer_idx for b in blocks if b.block_kind == "dsa_moe"]
+    gdp_moe = [b.sublayer_idx for b in blocks if b.block_kind == "gdp_moe"]
+
+    assert gdp_only == [0, 2, 4, 11, 20, 29, 38, 47, 56, 63, 68, 70]
+    assert dense_only == [1, 3, 69, 71]
+    assert dsa_moe == [5, 12, 21, 30, 39, 48, 57, 64]
+    assert gdp_moe == [7, 9, 14, 16, 18, 23, 25, 27, 32, 34, 36, 41, 43, 45, 50, 52, 54, 59, 61, 66]
+    assert all(b.has_indexer for b in blocks if b.block_kind == "dsa_moe")
+
+
+def test_synthetic_mini_mxfp4_load_forward_parity_and_shared_hessian(tmp_path):
+    from exllamav3.model.config import Config
+    from exllamav3.model.model import Model
+    from exllamav3.loader.mxfp4 import MXFP4TensorLoader
+    from exllamav3.conversion.convert_model import group_quant_linears
+    from exllamav3.architecture.mistral5 import Mistral5Config, Mistral5Model, Mistral5MTPModel, build_mistral5_q_strategy
+
+    ckpt_dir = tmp_path / "mini_mistral5"
+    params = _mini_params_dict(pattern=MINI_PATTERN, dsa_topk=4, include_mtp=True)
+    _, ref_weights = _build_synthetic_mistral5_checkpoint(ckpt_dir, params, seed=42)
+
+    # Auto-detect from params.json (no config.json) + consolidated.safetensors.index.json
+    config = Config.from_directory(str(ckpt_dir), load_method="python")
+    assert isinstance(config, Mistral5Config)
+    assert config.num_hidden_layers == 7  # M, -, M, *E, ME, M, -
+    assert config.has_mtp is True
+
+    # Verify MXFP4TensorLoader streaming batch decode matches reference bit-for-bit
+    loader = MXFP4TensorLoader(config.stc)
+    assert loader.is_mxfp4_pair("layers.3.experts.0.w1")
+    assert not loader.is_mxfp4_pair("layers.3.shared_experts.w1")
+    assert loader.has_qscale_weight("layers.3.shared_experts.w1")
+    batches = list(loader.iter_expert_batches("layers.3", params["moe"]["num_experts"], "w1", batch_size=2, out_dtype=torch.float32))
+    assert len(batches) == 3
+    for ids, stacked in batches:
+        for bi, eid in enumerate(ids):
+            assert torch.equal(stacked[bi], ref_weights[f"layers.3.experts.{eid}.w1.weight"])
+
+    model = Model.from_config(config)
+    mtp_model = Model.from_config(config, component="mtp")
+    assert isinstance(model, Mistral5Model)
+    assert isinstance(mtp_model, Mistral5MTPModel)
+
+    # Load all modules on CPU and verify exact forward parity (seqlen=8 > dsa_topk=4 exercises DSA top-k!)
+    input_ids = torch.tensor([[1, 10, 42, 77, 100, 128, 200, 5]], dtype=torch.long)
+    capture_H: dict = {}
+    x = input_ids
+    for m in model.modules:
+        m.load(torch.device("cpu"))
+        params_fwd = {"capture": capture_H, "input_ids": input_ids}
+        x = m.forward(x, params_fwd)
+        m.unload()
+
+    ref_logits, ref_final_h = _independent_mistral5_reference_forward(input_ids, params, ref_weights)
+    max_abs = float((x.float() - ref_logits.float()).abs().max().item())
+    assert max_abs < 1e-5, f"Mistral 5 forward mismatch vs reference: max_abs={max_abs}"
+
+    # Verify shared Hessian capture for routed experts w1 (single latent_dim x latent_dim H shared by all experts)
+    assert "layers.3.moe.latent" in capture_H
+    assert "layers.5.moe.latent" in capture_H
+    h_lat = capture_H["layers.3.moe.latent"]
+    assert tuple(h_lat["H"].shape) == (params["moe"]["expert_latent_dim"], params["moe"]["expert_latent_dim"])
+    assert h_lat["count"] == input_ids.numel()
+    assert int(h_lat["inf_nan"][0].item()) == 0 and int(h_lat["inf_nan"][1].item()) == 0
+
+    # Verify group_quant_linears batches all routed expert w1 matrices into a single shared-Hessian group
+    strategy, _ = build_mistral5_q_strategy(model, mtp_model, config, bpw=3.25)
+    moe_block = model.find_module("layers.3")
+    from exllamav3.modules import Linear
+    moe_linears = [m for m in moe_block if isinstance(m, Linear) and m.qmap is not None]
+    groups = group_quant_linears(moe_linears, strategy, capture_H)
+    w1_groups = [g for g in groups if any(l.key.endswith(".w1") and ".experts." in l.key for l in g)]
+    assert len(w1_groups) == 1
+    assert len(w1_groups[0]) == params["moe"]["num_experts"]
+
+    # Verify MTP forward pass runs cleanly on CPU
+    for m in mtp_model.modules:
+        m.load(torch.device("cpu"))
+    embeds = F.embedding(input_ids, ref_weights["tok_embeddings.weight"])
+    mtp_out = mtp_model.forward_mtp_step(embeds, ref_final_h)
+    assert tuple(mtp_out.shape) == (1, 8, params["dim"])
+    assert torch.isfinite(mtp_out).all().item()
+    for m in mtp_model.modules:
+        m.unload()
+
+
+# ---------------------------------------------------------------------------
+# 3. 3.00 / 3.25 / 3.50 bpw Profile & VRAM Estimator Tests
+# ---------------------------------------------------------------------------
+
+def test_mistral5_profiles_300_325_350_and_vram_estimate(tmp_path):
+    from exllamav3.model.config import Config
+    from exllamav3.model.model import Model
+    from exllamav3.conversion.allocation import create_q_strategy
+    from exllamav3.architecture.mistral5 import (
+        Mistral5Config,
+        classify_mistral5_linear_role,
+        estimate_mistral5_vram,
+    )
+
+    # (A) Synthetic mini strategy verification across 3.00 / 3.25 / 3.50
+    ckpt_dir = tmp_path / "mini_profile"
+    params = _mini_params_dict(pattern=MINI_PATTERN, include_mtp=True)
+    _build_synthetic_mistral5_checkpoint(ckpt_dir, params, seed=99)
+    cfg = Config.from_directory(str(ckpt_dir), load_method="python")
+    model = Model.from_config(cfg)
+    mtp = Model.from_config(cfg, component="mtp")
+
+    expected_routed = {
+        3.0: (3, 3),
+        3.25: (3, 3.5),
+        3.5: (3.5, 3.5),
+    }
+    avg_bpws = {}
+    for target_bpw, (exp_w1, exp_w2) in expected_routed.items():
+        strat, avg_bpw = create_q_strategy(model, mtp, cfg, target_bpw, head_bpw=16, mtp_bpw=4, hq=False)
+        avg_bpws[target_bpw] = avg_bpw
+        for key, rate in strat.items():
+            role = classify_mistral5_linear_role(key)
+            if role == "routed_w1":
+                assert rate == exp_w1, f"{target_bpw}: {key} expected {exp_w1}, got {rate}"
+            elif role == "routed_w2":
+                assert rate == exp_w2, f"{target_bpw}: {key} expected {exp_w2}, got {rate}"
+            elif role in ("latent", "dsa_indexer"):
+                assert rate == 16, f"{key} must stay BF16 (16), got {rate}"
+            elif role == "lm_head":
+                assert rate == 16
+            else:
+                assert rate == 6, f"trunk {key} ({role}) must be protected at 6 bpw, got {rate}"
+    assert avg_bpws[3.0] < avg_bpws[3.25] < avg_bpws[3.5]
+
+    # (B) Full 95B NemoChonk geometry VRAM estimate (roadmap alignment: ~37.1 / ~39.8 / ~42.5 GiB @+MTP)
+    full_dir = tmp_path / "full_95b_meta"
+    full_dir.mkdir()
+    real_sharing = ",".join("full" if ch == "*" else "off" for ch in REAL_72_PATTERN)
+    full_params = _mini_params_dict(
+        pattern=REAL_72_PATTERN,
+        dim=3072,
+        hidden_dim=12288,
+        n_heads=16,
+        n_kv_heads=1,
+        head_dim=256,
+        vocab_size=262144,
+        num_experts=512,
+        num_experts_per_tok=10,
+        expert_hidden_dim=4096,
+        expert_latent_dim=768,
+        gdp_heads=24,
+        gdp_qk_dim=128,
+        gdp_v_dim=64,
+        num_householder=3,
+        dsa_topk=2048,
+        dsa_n_heads=4,
+        dsa_head_dim=128,
+        include_mtp=True,
+    )
+    full_params["dsa"]["sharing"] = real_sharing
+    (full_dir / "params.json").write_text(json.dumps(full_params), encoding="utf-8")
+    full_cfg = Mistral5Config(str(full_dir), load_method="python")
+    assert full_cfg.num_hidden_layers == 44
+
+    est_300 = estimate_mistral5_vram(full_cfg, bpw=3.0, embed_quant="int8_w32", lm_head_quant="int8_w32", include_mtp=True)
+    est_325 = estimate_mistral5_vram(full_cfg, bpw=3.25, embed_quant="int8_w32", lm_head_quant="int8_w32", include_mtp=True)
+    est_350 = estimate_mistral5_vram(full_cfg, bpw=3.5, embed_quant="int8_w32", lm_head_quant="int8_w32", include_mtp=True)
+    est_325_bf16_head = estimate_mistral5_vram(full_cfg, bpw=3.25, embed_quant="int8_w32", lm_head_quant="bf16", include_mtp=True)
+
+    assert 36.0 <= est_300["total_gib"] <= 38.5
+    assert 38.5 <= est_325["total_gib"] <= 41.2
+    assert 41.2 <= est_350["total_gib"] <= 44.0
+    assert est_300["total_gib"] < est_325["total_gib"] < est_350["total_gib"]
+    assert est_325["fits_2x_r9700"] is True and est_350["fits_2x_r9700"] is True
+    # BF16 LM Head adds ~0.70 GiB over INT8-W32 LM Head
+    assert 0.65 <= (est_325_bf16_head["total_gib"] - est_325["total_gib"]) <= 0.78
+
+
+# ---------------------------------------------------------------------------
+# 4. End-to-End CPU Quantization Smoke + Manifest / LICENSE.md / Validator
+# ---------------------------------------------------------------------------
+
+def _make_valid_exl3_mul24_tensors(key: str, k_in: int, n_out: int, bpw: float) -> dict[str, torch.Tensor]:
+    kp = ((k_in + 127) // 128) * 128
+    np_ = ((n_out + 127) // 128) * 128
+    kt, nt = kp // 16, np_ // 16
+    words = int(round(bpw * 16))
+    return {
+        f"{key}.trellis": torch.zeros((kt, nt, words), dtype=torch.int16),
+        f"{key}.suh": torch.ones((kp,), dtype=torch.float16),
+        f"{key}.svh": torch.ones((np_,), dtype=torch.float16),
+        f"{key}.mul1": torch.tensor(0x00DCD12D, dtype=torch.int32),
+    }
+
+
+def _run_cpu_quantize_smoke(
+    in_dir: Path,
+    work_dir: Path,
+    out_dir: Path,
+    *,
+    bpw: float = 3.25,
+    lm_head_quant: str = "int8_w32",
+) -> None:
+    from exllamav3.model.config import Config
+    from exllamav3.model.model import Model
+    from exllamav3.tokenizer.tokenizer import Tokenizer, TekkenTokenizer
+    from exllamav3.conversion.allocation import create_q_strategy
+    from exllamav3.conversion.compile import compile_model
+    from exllamav3.modules import Linear
+    import shelf_quantize
+    from embed_int8_w32 import quantize_embed_dir, quantize_lm_head_dir
+
+    qt_dir = work_dir / "qtensors"
+    qt_dir.mkdir(parents=True, exist_ok=True)
+
+    config = Config.from_directory(str(in_dir), load_method="python")
+    model = Model.from_config(config)
+    mtp_model = Model.from_config(config, component="mtp")
+    tokenizer = Tokenizer.from_config(config)
+    assert isinstance(tokenizer, TekkenTokenizer)
+
+    # Verify TekkenTokenizer calibration tokenization works directly from tekken.json
+    toks = tokenizer.encode("Hello Mistral 5 EXL3-INT8!", add_bos=True, add_eos=True)
+    assert toks.ndim == 2 and toks.shape[0] == 1 and toks[0, 0].item() == 1 and toks[0, -1].item() == 2
+
+    head_bits = 16 if lm_head_quant in ("int8_w32", "bf16") else 6
+    strategy, final_bpw = create_q_strategy(
+        model, mtp_model, config, bpw, head_bpw=head_bits, mtp_bpw=4, hq=False
+    )
+
+    # Run CPU calibration forward & emit valid EXL3 mul24 qtensors for every module
+    input_ids = toks[:, :6]
+    state = input_ids
+    for module in model.modules:
+        module.load(torch.device("cpu"))
+        capture_H: dict = {}
+        state = module.forward(state, {"capture": capture_H, "input_ids": input_ids})
+        q_tensors: dict[str, torch.Tensor] = {}
+        for m in module:
+            if isinstance(m, Linear) and m.qmap is not None:
+                rate = strategy[m.key]
+                if rate == 16:
+                    q_tensors.update(m.get_tensors())
+                else:
+                    q_tensors.update(_make_valid_exl3_mul24_tensors(m.key, m.in_features, m.out_features, rate))
+            else:
+                q_tensors.update(m.get_tensors())
+        if q_tensors:
+            save_file(q_tensors, str(qt_dir / f"{module.key}.safetensors"))
+        module.unload()
+
+    for module in mtp_model.modules:
+        module.load(torch.device("cpu"))
+        q_tensors = {}
+        for m in module:
+            if isinstance(m, Linear) and m.qmap is not None:
+                rate = strategy[m.key]
+                if rate == 16:
+                    q_tensors.update(m.get_tensors())
+                else:
+                    q_tensors.update(_make_valid_exl3_mul24_tensors(m.key, m.in_features, m.out_features, rate))
+            else:
+                q_tensors.update(m.get_tensors())
+        if q_tensors:
+            save_file(q_tensors, str(qt_dir / f"{module.key}.safetensors"))
+        module.unload()
+
+    compile_args = {
+        "in_dir": str(in_dir),
+        "work_dir": str(work_dir),
+        "out_dir": str(out_dir),
+        "shard_size": 1024,
+        "final_bits": round(final_bpw, 2),
+        "head_bits": head_bits,
+        "mtp_bits": bpw,
+        "cal_rows": 1,
+        "cal_cols": int(input_ids.shape[-1]),
+        "apply_out_scales": True,
+        "codebook": "mul1",
+    }
+    compile_model(compile_args, model, config, tokenizer, mtp_model=mtp_model)
+
+    shelf_quantize.restore_mistral5_bf16_protected(
+        in_dir, out_dir, restore_head=(head_bits == 16)
+    )
+    quantize_embed_dir(out_dir, in_place=True)
+    if lm_head_quant == "int8_w32":
+        quantize_lm_head_dir(out_dir, in_place=True)
+    lic_info = shelf_quantize.inherit_mistral5_artifacts(in_dir, out_dir)
+    assert lic_info["has_source_attribution"] is True
+    assert lic_info["has_maas_and_1b_usd_restriction"] is True
+    assert set(lic_info["copied_files"]) == {"params.json", "tekken.json", "LICENSE.md"}
+
+
+@pytest.mark.parametrize("lm_head_quant", ["int8_w32", "bf16"])
+def test_end_to_end_cpu_quantize_smoke_manifest_and_license(tmp_path, lm_head_quant):
+    import validate_exl3
+
+    in_dir = tmp_path / f"in_{lm_head_quant}"
+    work_dir = tmp_path / f"work_{lm_head_quant}"
+    out_dir = tmp_path / f"out_{lm_head_quant}"
+
+    params = _mini_params_dict(pattern=MINI_PATTERN, dsa_topk=4, include_mtp=True)
+    _build_synthetic_mistral5_checkpoint(in_dir, params, seed=321)
+
+    _run_cpu_quantize_smoke(in_dir, work_dir, out_dir, bpw=3.25, lm_head_quant=lm_head_quant)
+
+    # Full validate_exl3 gate must pass 100%
+    exl3_count = validate_exl3.validate(out_dir, require_exl3=True)
+    assert exl3_count > 0
+
+    # Required files & license inheritance checks
+    assert (out_dir / "config.json").is_file()
+    assert (out_dir / "quantization_config.json").is_file()
+    assert (out_dir / "params.json").is_file()
+    assert (out_dir / "tekken.json").is_file()
+    assert (out_dir / "LICENSE.md").is_file()
+    assert (out_dir / "LICENSE_NOTICE.md").is_file()
+    assert not (out_dir / "consolidated.safetensors.index.json").exists()
+
+    lic_text = (out_dir / "LICENSE.md").read_text(encoding="utf-8")
+    assert "2026 - Mistral" in lic_text
+    assert "Model as a Service" in lic_text
+    notice_text = (out_dir / "LICENSE_NOTICE.md").read_text(encoding="utf-8")
+    assert "2026 - Mistral" in notice_text and "1 billion US dollars" in notice_text
+
+    cfg_out = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+    assert cfg_out["architectures"] == ["Mistral5ForCausalLM"]
+    assert cfg_out["model_type"] == "mistral5"
+    assert cfg_out["quantization_config"]["quant_method"] == "exl3"
+    assert cfg_out["quantization_config"]["codebook"] == "mul1"
+
+    # Inspect actual stored tensors & dtypes
+    shard_paths = sorted(out_dir.glob("*.safetensors"))
+    assert shard_paths
+    all_dtypes = {}
+    all_shapes = {}
+    for sp in shard_paths:
+        with safe_open(str(sp), framework="pt", device="cpu") as f:
+            for k in f.keys():
+                sl = f.get_slice(k)
+                all_dtypes[k] = sl.get_dtype()
+                all_shapes[k] = sl.get_shape()
+
+    # Embed is int8_w32
+    assert all_dtypes["tok_embeddings.int8_w32"] == "I8"
+    assert all_dtypes["tok_embeddings.int8_w32_scales"] == "F16"
+    assert "tok_embeddings.weight" not in all_dtypes
+
+    # LM Head matches requested mode (int8_w32 vs bf16 comparison)
+    if lm_head_quant == "int8_w32":
+        assert all_dtypes["output.int8_w32"] == "I8"
+        assert all_dtypes["output.int8_w32_scales"] == "F16"
+        assert "output.weight" not in all_dtypes
+    else:
+        assert all_dtypes["output.weight"] == "BF16"
+        assert "output.int8_w32" not in all_dtypes
+
+    # Protected Latent & DSA wq_b stay BF16; routed w1=3bpw (48 words), w2=3.5bpw (56 words); trunk=6bpw (96 words)
+    assert all_dtypes["layers.3.routed_expert_down_proj.weight"] == "BF16"
+    assert all_dtypes["layers.3.routed_expert_up_proj.weight"] == "BF16"
+    assert all_dtypes["layers.3.attention.indexer.wq_b.weight"] == "BF16"
+    assert all_shapes["layers.3.experts.0.w1.trellis"][-1] == 48   # 3.0 bpw
+    assert all_shapes["layers.3.experts.0.w2.trellis"][-1] == 56   # 3.5 bpw
+    assert all_shapes["layers.0.attention.wq.trellis"][-1] == 96   # 6.0 bpw
+    assert all_shapes["layers.1.ffn.ffn.w1.trellis"][-1] == 96     # 6.0 bpw
+    assert all_shapes["mtp_linear.trellis"][-1] == 96              # 6.0 bpw
+    assert all_shapes["mtp_layers.0.experts.0.w1.trellis"][-1] == 48
+    assert all_shapes["mtp_layers.0.experts.0.w2.trellis"][-1] == 56
+
+
+# ---------------------------------------------------------------------------
+# 5. Regression Test: linear.py:632 CPU capture_H guard (non-CUDA ext.count_inf_nan)
+# ---------------------------------------------------------------------------
+
+def test_linear_capture_H_cpu_guard_no_cuda_ext_call(monkeypatch):
+    import exllamav3.modules.linear as linear_mod
+    from exllamav3.modules.linear import Linear
+
+    def _forbid_cuda_count_inf_nan(*args, **kwargs):
+        raise AssertionError("ext.count_inf_nan must not be called for CPU tensors")
+
+    monkeypatch.setattr(linear_mod.ext, "count_inf_nan", _forbid_cuda_count_inf_nan, raising=False)
+
+    lin = Linear(config=None, key="layers.0.proj", in_features=4, out_features=4, qmap="q0", pad_to=1)
+    lin.device = torch.device("cpu")
+
+    x = torch.tensor(
+        [
+            [1.0, 2.0, 3.0, 4.0],
+            [float("inf"), 0.0, 0.0, 0.0],
+            [0.0, float("-inf"), float("nan"), 1.0],
+            [2.0, -1.0, 0.5, -0.5],
+        ],
+        dtype=torch.float32,
+        device="cpu",
+    )
+    params = {"capture": {}}
+    lin.capture_H(x, params)
+
+    rec = params["capture"]["q0"]
+    assert rec["num_total"] == 16
+    assert int(rec["inf_nan"][0].item()) == 2  # +inf and -inf
+    assert int(rec["inf_nan"][1].item()) == 1  # nan
+    assert rec["count"] == 2  # only the 2 finite rows accumulated
+    finite_rows = x[[0, 3]]
+    expected_H = finite_rows.T @ finite_rows
+    assert torch.allclose(rec["H"], expected_H, atol=1e-6)
