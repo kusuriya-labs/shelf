@@ -169,6 +169,9 @@ hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream, b
 hipError_t launch_hyper_mix(const HyperMixArgs& args, hipStream_t stream);
 hipError_t launch_hyper_inject(const HyperInjectArgs& args, hipStream_t stream);
 hipError_t launch_hyper_apply(const HyperApplyArgs& args, hipStream_t stream);
+hipError_t launch_cvec_project_bf16(void* hyper, uint32_t rows, uint32_t hc,
+                                    uint32_t hidden, uint32_t row_stride,
+                                    const float* dir, float scale, hipStream_t stream);
 hipError_t launch_hyper_apply_rmsnorm(const HyperApplyRmsNormArgs& args, hipStream_t stream);
 hipError_t launch_rmsnorm_oneplus_quant_int8_g32(
     const RmsNormQuantInt8G32Args& args, hipStream_t stream);

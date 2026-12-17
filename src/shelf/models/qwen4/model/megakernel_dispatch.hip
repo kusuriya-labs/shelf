@@ -1829,11 +1829,13 @@ bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
                ctx.attention_tuning_rows == 0u &&
                (ctx.actual_rows == 1u
                     ? qwen4_35b_megakernel_supported()
-                    : (ctx.actual_rows <= max_multi_rows &&
+                    : (!ctx.cvec.valid() &&
+                       ctx.actual_rows <= max_multi_rows &&
                        env_default_on("SHELF_QWEN4_35B_BATCH_MEGAKERNEL") &&
                        qwen4_35b_verify_megakernel_supported()));
     }
     if (ctx.role == ExecutionRole::Verify) {
+        if (ctx.cvec.valid()) return false;
         const uint32_t max_verify_rows = is_rotg4 ? kQwen4_35bVerifyMaxM : 8u;
         return env_default_on("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL") &&
                ctx.actual_rows >= 2u &&
@@ -2143,6 +2145,11 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         args.qsa_history_rows = ctx.spec.qsa_spec_history.rows;
     }
 
+    if (ctx.cvec.valid() && ctx.cvec.hidden == kQwen4_35bHidden) {
+        args.cvec_dirs = ctx.cvec.dirs;
+        args.cvec_scales = ctx.cvec.scales;
+        args.cvec_layer_count = ctx.cvec.num_layers;
+    }
     if (!mcu_batch_try) {
         if (const auto st = release_batch(); !st.ok()) return st;
     }

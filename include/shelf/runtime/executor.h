@@ -38,6 +38,7 @@
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/state_pool.h>
 #include <shelf/runtime/batch/device_batch_context.h>
+#include <shelf/runtime/cvec.h>
 #include <shelf/runtime/program/program.h>
 #include <shelf/runtime/program/program_pass.h>
 #include <shelf/runtime/staging_layout.h>
@@ -549,6 +550,7 @@ struct Executor {
 
     ::shelf::runtime::DeviceBatchContextStorage batch_context_storage;
     ::shelf::runtime::DeviceBatchContext* batch_context = nullptr;
+    ::shelf::cvec::CvecDeviceTable cvec_device;
     ::shelf::execution::ValueTraceSink* value_trace = nullptr;
     void* host_request_staging = nullptr;
     size_t host_staging_bytes = 0;

@@ -81,7 +81,8 @@ Result<RT::ValueId> emit_qwen4_layer_apply(Emitter& em, const Qwen4LayerLowering
                                            RT::ValueId ffn_output,
                                            const char* debug_prefix) {
     return emit_hyper_connection_apply(em, layer.hyper, body.residual_after_attn,
-                                       ffn_output, body.ffn_injection, debug_prefix);
+                                       ffn_output, body.ffn_injection, debug_prefix,
+                                       layer.layer_index);
 }
 
 }  // namespace qwen4

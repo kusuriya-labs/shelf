@@ -228,6 +228,17 @@ Result<OptimizedLaunchResult> try_launch_hyper_apply(const Program& program,
         return Status::hip_error("hyper apply launch", hipGetErrorString(error), __FILE__,
                                  __LINE__);
     }
+    if (b.cvec_layer != UINT32_MAX && ctx.cvec.covers(b.cvec_layer, hidden)) {
+        const float s_l = ctx.cvec.host_scales[b.cvec_layer];
+        const hipError_t cerr = ::shelf::kernel::launch_cvec_project_bf16(
+            out.value().ptr, args.rows, hc, hidden, out.value().row_stride,
+            ctx.cvec.dirs + static_cast<size_t>(b.cvec_layer) * hidden, s_l, stream);
+        if (cerr != hipSuccess) {
+            return Status::hip_error("cvec project launch", hipGetErrorString(cerr),
+                                     __FILE__, __LINE__);
+        }
+        record_physical_launch(1u);
+    }
     record_physical_launch(1u);
     record_optimized_op();
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
@@ -251,6 +262,8 @@ Result<OptimizedLaunchResult> try_launch_hyper_apply_rmsnorm(
     const auto& b1 = program.dispatches[dispatch_index + 1u];
     if (b0.kernel_id != ::shelf::runtime::KernelId::HYPER_APPLY ||
         b1.kernel_id != ::shelf::runtime::KernelId::RMS_NORM)
+        return miss;
+    if (b0.cvec_layer != UINT32_MAX && ctx.cvec.covers(b0.cvec_layer, b0.flags))
         return miss;
     if (b0.input_count != 3u || b0.output_count != 1u ||
         b1.input_count != 1u || b1.output_count != 1u)

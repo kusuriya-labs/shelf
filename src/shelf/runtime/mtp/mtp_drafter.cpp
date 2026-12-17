@@ -4160,7 +4160,8 @@ static void extend_mtp_draft_from(const OnlineNgramHybridPrep& prep, OnlineNgram
 }
 
 static bool mcu_mtp_eligible(const MtpDrafter& drafter, const Executor& target) {
-    return target.mcu_mtp_runtime != nullptr && target.tp_schedules.empty() &&
+    return target.mcu_mtp_runtime != nullptr && !target.cvec_device.valid() &&
+           target.tp_schedules.empty() &&
            target.config.target_hidden_tap_count == 0u && drafter.tp_hook == nullptr &&
            drafter.peers.empty() && !drafter.serial_verify && drafter.wide_hidden &&
            drafter.sampling.temperature == 0.0f &&

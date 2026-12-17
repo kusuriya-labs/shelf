@@ -1087,7 +1087,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     hipStream_t stream) {
     McuMtpVerifyTail* tail = ctx.mcu_mtp_tail;
     if (!mcu_mtp_verify_enabled() || tail == nullptr || ctx.capturing_graph ||
-        ctx.tp_active || ctx.tp_size > 1u || ctx.num_requests != 1u ||
+        ctx.cvec.valid() || ctx.tp_active || ctx.tp_size > 1u || ctx.num_requests != 1u ||
         ctx.actual_rows < 2u || ctx.actual_rows > 6u ||
         ctx.actual_rows != tail->drafts + 1u ||
         ctx.actual_outputs != ctx.actual_rows ||

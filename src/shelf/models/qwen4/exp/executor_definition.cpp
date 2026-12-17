@@ -58,6 +58,9 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
     options.loop_depth = config.loop_depth;
     options.loop_gate = config.loop_gate;
     options.loop_cd_alpha = config.loop_cd_alpha;
+    options.enable_cvec =
+        !qwen4::qwen4_flashnext_megakernel_capable(cfg, model.weights()) &&
+        config.loop_depth <= 1u;
     auto lowered = lower_qwen4_to_primitives(cfg, model.weights(), options);
     if (!lowered.ok()) return lowered.status();
 
@@ -224,6 +227,9 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
             if (prev_post) {
                 Status st = prev_post(ex);
                 if (!st.ok()) return st;
+            }
+            if (ex.cvec_device.valid()) {
+                return Status::make_ok();
             }
             int dev = 0;
             if (hipGetDevice(&dev) == hipSuccess) {

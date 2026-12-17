@@ -1757,6 +1757,9 @@ Result<OptimizedLaunchResult> try_launch_moe_combine_hyper_apply(
     if (comb.kernel_id != KernelId::MOE_COMBINE || apply.kernel_id != KernelId::HYPER_APPLY) {
         return kNone;
     }
+    if (apply.cvec_layer != UINT32_MAX && ctx.cvec.covers(apply.cvec_layer, apply.flags)) {
+        return kNone;
+    }
     if (comb.input_count != 3u || comb.output_count != 1u ||
         apply.input_count != 3u || apply.output_count != 1u) {
         return kNone;

@@ -1373,6 +1373,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         slots.empty() || slots.size() > mcu::kBatchMtpMaxSlots ||
         context.shared_draft->kv_pool == nullptr || context.shared_draft->sharded_head.enabled ||
         (target->mcu_mtp_runtime != nullptr && slots.size() == 1u) || target->cpu_moe ||
+        target->cvec_device.valid() ||
         rt_ns::ja_langmix_guard_enabled() || rt_ns::logit_bias_enabled() ||
         target->config.stop_tokens.size() > mcu::kBatchMtpMaxStopTokens ||
         target->tp_barrier != nullptr || target->ep_barrier != nullptr ||

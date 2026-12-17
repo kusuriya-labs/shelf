@@ -461,6 +461,9 @@ struct Qwen4_35bMegakernelArgs {
     uint32_t* fg_my_flags = nullptr;
     uint32_t* fg_peer_flags = nullptr;
     uint32_t* fg_aborted = nullptr;
+    const float* cvec_dirs = nullptr;
+    const float* cvec_scales = nullptr;
+    uint32_t cvec_layer_count = 0u;
 };
 
 bool qwen4_35b_megakernel_supported();

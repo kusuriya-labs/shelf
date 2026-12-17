@@ -4,6 +4,7 @@
 #include <shelf/kernels/fused/hyper_connection.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/runtime/batch/device_batch_context.h>
+#include <shelf/runtime/cvec.h>
 #include <shelf/runtime/program/program.h>
 #include <shelf/runtime/staging_layout.h>
 #include <shelf/runtime/presence_penalty.h>
@@ -464,6 +465,7 @@ struct HostExecutionContext {
     ::shelf::state::QsaKeyStatePoolDeviceView prefix_capture_qsa{};
     ::shelf::kernel::PleConvStateView prefix_capture_ple_conv{};
     void** custom_decode_cache = nullptr;
+    ::shelf::cvec::CvecDeviceView cvec{};
 
     const ::shelf::runtime::WeightSlot* device_weight_table() const {
         return device_weights != nullptr ? device_weights : weights;

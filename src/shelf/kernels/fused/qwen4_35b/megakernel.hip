@@ -814,9 +814,9 @@ void qwen4_35b_decode_megakernel_kernel(
                             const uint32_t next_pn = next_is_final
                                 ? args.p_mixer_norm
                                 : args.layers[li + 1u].p_attn_hc_norm;
-                            tp_cta4_wait_and_apply_hc_rmsnorm(
+                            tp_cta4_wait_and_apply_hc_rmsnorm<true>(
                                 args, target, sublayer, h_cur_off, h_nxt_off, next_pn,
-                                next_is_final, !next_has_ple, cta, s, tid);
+                                next_is_final, !next_has_ple, cta, s, tid, li);
                         }
                         if (tid == 0u) {
                             s.tp_seq = seq;
@@ -857,15 +857,7 @@ void qwen4_35b_decode_megakernel_kernel(
                                 *reinterpret_cast<const short4_t*>(h_cur + h * kH + b0);
                             const short4_t raw1 =
                                 *reinterpret_cast<const short4_t*>(h_cur + h * kH + b1);
-                            const uint32_t next_pn = next_is_final
-                                ? args.p_mixer_norm
-                                : args.layers[li + 1u].p_attn_hc_norm;
-                            const bf16_t* nw =
-                                static_cast<const bf16_t*>(args.params[next_pn].device_ptr) + h * kH;
-                            const short4_t wv0 = *reinterpret_cast<const short4_t*>(nw + b0);
-                            const short4_t wv1 = *reinterpret_cast<const short4_t*>(nw + b1);
                             const float inj_h = bf16_ptr(inj + h);
-                            float xv0[4], xv1[4];
                             short4_t n0, n1;
 #pragma unroll
                             for (uint32_t j = 0u; j < 4u; ++j) {
@@ -879,8 +871,14 @@ void qwen4_35b_decode_megakernel_kernel(
                                     to_bf16(bf16_short(raw1[j]) + bf16_ptr(&s1) * inj_h);
                                 n0[j] = static_cast<short>(a0.data);
                                 n1[j] = static_cast<short>(a1.data);
-                                xv0[j] = bf16_ptr(&a0);
-                                xv1[j] = bf16_ptr(&a1);
+                            }
+                            {
+                                float cvec_s = 0.0f;
+                                if (cvec_layer_active_uniform(args, li, cvec_s)) {
+                                    const float* const cvec_v =
+                                        args.cvec_dirs + static_cast<size_t>(li) * kH;
+                                    cvec_project_2048_in_regs(n0, n1, b0, b1, cvec_v, cvec_s, s, tid);
+                                }
                             }
                             *reinterpret_cast<short4_t*>(h_nxt + h * kH + b0) = n0;
                             *reinterpret_cast<short4_t*>(h_nxt + h * kH + b1) = n1;
@@ -888,6 +886,19 @@ void qwen4_35b_decode_megakernel_kernel(
                                 *reinterpret_cast<short4_t*>(args.wide_hidden_out + h * kH + b0) = n0;
                                 *reinterpret_cast<short4_t*>(args.wide_hidden_out + h * kH + b1) = n1;
                             }
+                            float xv0[4], xv1[4];
+#pragma unroll
+                            for (uint32_t j = 0u; j < 4u; ++j) {
+                                xv0[j] = bf16_short(n0[j]);
+                                xv1[j] = bf16_short(n1[j]);
+                            }
+                            const uint32_t next_pn = next_is_final
+                                ? args.p_mixer_norm
+                                : args.layers[li + 1u].p_attn_hc_norm;
+                            const bf16_t* nw =
+                                static_cast<const bf16_t*>(args.params[next_pn].device_ptr) + h * kH;
+                            const short4_t wv0 = *reinterpret_cast<const short4_t*>(nw + b0);
+                            const short4_t wv1 = *reinterpret_cast<const short4_t*>(nw + b1);
                             bf16_t* normed = sc_bf16(kQwen4_35bScratchOffNormed) + h * kH;
                             rmsnorm_2048_from_regs(
                                 xv0, xv1, wv0, wv1, normed, b0, b1, args.eps, s, tid);
@@ -911,6 +922,24 @@ void qwen4_35b_decode_megakernel_kernel(
                             for (uint32_t h = 0u; h < kHc; ++h) {
                                 const uint32_t idx = h * kH + f;
                                 h_nxt[idx] = to_bf16(bf16_ptr(h_cur + idx) + sub_f * bf16_ptr(inj + h));
+                            }
+                        }
+                        {
+                            float cvec_s = 0.0f;
+                            if (cvec_layer_active_uniform(args, li, cvec_s)) {
+                                grid_barrier(args.ctrl, s.base_epoch, tid);
+                                if (cta < kHc) {
+                                    const uint32_t b0 = tid * 4u;
+                                    const uint32_t b1 = b0 + kThreads * 4u;
+                                    const float* const cvec_v =
+                                        args.cvec_dirs + static_cast<size_t>(li) * kH;
+                                    bf16_t* dst = h_nxt + cta * kH;
+                                    short4_t n0 = *reinterpret_cast<const short4_t*>(dst + b0);
+                                    short4_t n1 = *reinterpret_cast<const short4_t*>(dst + b1);
+                                    cvec_project_2048_in_regs(n0, n1, b0, b1, cvec_v, cvec_s, s, tid);
+                                    *reinterpret_cast<short4_t*>(dst + b0) = n0;
+                                    *reinterpret_cast<short4_t*>(dst + b1) = n1;
+                                }
                             }
                         }
                         skip_next_hc_rmsnorm = false;

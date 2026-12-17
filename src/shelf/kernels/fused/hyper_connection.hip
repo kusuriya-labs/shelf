@@ -3139,6 +3139,50 @@ hipError_t launch_hyper_apply(const HyperApplyArgs& args, hipStream_t stream) {
     return hipGetLastError();
 }
 
+__global__ __launch_bounds__(256) void cvec_project_bf16_kernel(
+    shelf::bf16_t* hyper, uint32_t hc, uint32_t hidden, uint32_t row_stride,
+    const float* dir, float scale) {
+    const uint32_t work = blockIdx.x;
+    const uint32_t row = work / hc;
+    const uint32_t h = work - row * hc;
+    const uint32_t tid = threadIdx.x;
+    shelf::bf16_t* row_ptr = hyper + static_cast<uint64_t>(row) * row_stride +
+                             static_cast<uint64_t>(h) * hidden;
+    float dot = 0.0f;
+    for (uint32_t i = tid; i < hidden; i += 256u) {
+        dot = __fmaf_rn(bf16_load(row_ptr + i), dir[i], dot);
+    }
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+#pragma unroll
+    for (uint32_t off = 16u; off > 0u; off >>= 1u) dot += __shfl_down(dot, off, 32);
+    __shared__ float smem[8];
+    if (lane == 0u) smem[wave] = dot;
+    __syncthreads();
+    if (wave == 0u) {
+        float bdot = (lane < 8u) ? smem[lane] : 0.0f;
+#pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u) bdot += __shfl_down(bdot, off, 32);
+        if (lane == 0u) smem[0] = bdot * scale;
+    }
+    __syncthreads();
+    const float alpha = smem[0];
+    for (uint32_t i = tid; i < hidden; i += 256u) {
+        row_ptr[i] = bf16_store(bf16_load(row_ptr + i) - alpha * dir[i]);
+    }
+}
+
+hipError_t launch_cvec_project_bf16(void* hyper, uint32_t rows, uint32_t hc,
+                                    uint32_t hidden, uint32_t row_stride,
+                                    const float* dir, float scale, hipStream_t stream) {
+    if (hyper == nullptr || dir == nullptr || rows == 0u || hc == 0u || hidden == 0u || scale == 0.0f) {
+        return hipSuccess;
+    }
+    cvec_project_bf16_kernel<<<rows * hc, 256u, 0, stream>>>(
+        static_cast<shelf::bf16_t*>(hyper), hc, hidden, row_stride, dir, scale);
+    return hipGetLastError();
+}
+
 hipError_t launch_hyper_apply_rmsnorm(const HyperApplyRmsNormArgs& args, hipStream_t stream) {
     if (args.raw == nullptr || args.y == nullptr || args.injection == nullptr ||
         args.weight == nullptr || args.apply_output == nullptr ||

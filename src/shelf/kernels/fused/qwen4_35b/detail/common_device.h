@@ -1457,6 +1457,73 @@ __device__ __forceinline__ void tp_cta8_exchange_and_signal(
 }
 
 template <typename SmemT>
+__device__ __forceinline__ void cvec_project_2048_in_regs(
+    short4_t& n0,
+    short4_t& n1,
+    uint32_t b0,
+    uint32_t b1,
+    const float* cvec_v,
+    float cvec_s,
+    SmemT& s,
+    uint32_t tid) {
+    lds_barrier();
+    float dot = 0.0f;
+    {
+        const float4 v0 = *reinterpret_cast<const float4*>(cvec_v + b0);
+        const float4 v1 = *reinterpret_cast<const float4*>(cvec_v + b1);
+        dot = bf16_short(n0[0]) * v0.x + bf16_short(n0[1]) * v0.y +
+              bf16_short(n0[2]) * v0.z + bf16_short(n0[3]) * v0.w +
+              bf16_short(n1[0]) * v1.x + bf16_short(n1[1]) * v1.y +
+              bf16_short(n1[2]) * v1.z + bf16_short(n1[3]) * v1.w;
+    }
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+#pragma unroll
+    for (uint32_t off = 16u; off > 0u; off >>= 1u) dot += __shfl_down(dot, off, 32);
+    if (lane == 0u) s.red[wave] = dot;
+    lds_barrier();
+    if (wave == 0u) {
+        float bdot = (lane < 8u) ? s.red[lane] : 0.0f;
+#pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u) bdot += __shfl_down(bdot, off, 32);
+        if (lane == 0u) s.red[0] = bdot * cvec_s;
+    }
+    lds_barrier();
+    const float alpha = s.red[0];
+    const float4 v0 = *reinterpret_cast<const float4*>(cvec_v + b0);
+    const float4 v1 = *reinterpret_cast<const float4*>(cvec_v + b1);
+    n0[0] = static_cast<short>(to_bf16(bf16_short(n0[0]) - alpha * v0.x).data);
+    n0[1] = static_cast<short>(to_bf16(bf16_short(n0[1]) - alpha * v0.y).data);
+    n0[2] = static_cast<short>(to_bf16(bf16_short(n0[2]) - alpha * v0.z).data);
+    n0[3] = static_cast<short>(to_bf16(bf16_short(n0[3]) - alpha * v0.w).data);
+    n1[0] = static_cast<short>(to_bf16(bf16_short(n1[0]) - alpha * v1.x).data);
+    n1[1] = static_cast<short>(to_bf16(bf16_short(n1[1]) - alpha * v1.y).data);
+    n1[2] = static_cast<short>(to_bf16(bf16_short(n1[2]) - alpha * v1.z).data);
+    n1[3] = static_cast<short>(to_bf16(bf16_short(n1[3]) - alpha * v1.w).data);
+    lds_barrier();
+}
+
+__device__ __forceinline__ bool cvec_layer_active_uniform(
+    const Qwen4_35bMegakernelArgs& args,
+    uint32_t li,
+    float& scale_out) {
+    if (uniform_u32(li) < uniform_u32(args.cvec_layer_count)) {
+        const float* const scales = args.cvec_scales;
+        const float* const dirs = args.cvec_dirs;
+        if (uniform_bool(scales != nullptr && dirs != nullptr)) {
+            const float s_val = scales[li];
+            uint32_t s_bits = 0u;
+            __builtin_memcpy(&s_bits, &s_val, sizeof(s_bits));
+            if (uniform_u32(s_bits & 0x7fffffffu) != 0u) {
+                scale_out = s_val;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+template <bool kApplyCvec = false, typename SmemT>
 __device__ __forceinline__ void tp_cta4_wait_and_apply_hc_rmsnorm(
     const Qwen4_35bMegakernelArgs& args,
     uint64_t target,
@@ -1468,7 +1535,8 @@ __device__ __forceinline__ void tp_cta4_wait_and_apply_hc_rmsnorm(
     bool do_rmsnorm,
     uint32_t h,
     SmemT& s,
-    uint32_t tid) {
+    uint32_t tid,
+    uint32_t layer_idx = 0u) {
     if (tid == 0u) {
         GlobalPtr<Qwen4_35bCtrl> gctrl = as_global(args.ctrl);
         while (__scoped_atomic_load_n(
@@ -1494,6 +1562,13 @@ __device__ __forceinline__ void tp_cta4_wait_and_apply_hc_rmsnorm(
         const bf16_t a1 = to_bf16(bf16_short(raw1[j]) + bf16_short(sub1[j]) * inj_h);
         n0[j] = static_cast<short>(a0.data);
         n1[j] = static_cast<short>(a1.data);
+    }
+    if constexpr (kApplyCvec) {
+        float cvec_s = 0.0f;
+        if (cvec_layer_active_uniform(args, layer_idx, cvec_s)) {
+            const float* const cvec_v = args.cvec_dirs + static_cast<size_t>(layer_idx) * kH;
+            cvec_project_2048_in_regs(n0, n1, b0, b1, cvec_v, cvec_s, s, tid);
+        }
     }
     *reinterpret_cast<short4_t*>(h_nxt + b0) = n0;
     *reinterpret_cast<short4_t*>(h_nxt + b1) = n1;

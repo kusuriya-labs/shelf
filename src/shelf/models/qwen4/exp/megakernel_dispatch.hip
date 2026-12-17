@@ -1828,6 +1828,7 @@ bool qwen4_flashnext_megakernel_graph_compatible(
 }
 
 bool qwen4_flashnext_megakernel_eligible(const HostExecutionContext& ctx) {
+    if (ctx.cvec.valid()) return false;
     const bool is_rotg4 =
         ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::ROTG4);
     const bool kv_ok =

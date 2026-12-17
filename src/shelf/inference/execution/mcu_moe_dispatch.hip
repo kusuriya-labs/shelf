@@ -1815,6 +1815,9 @@ bool match_attn_apply_and_moe_r1(
         m15.group_size != 4u || m15.flags != 2048u) {
         return false;
     }
+    if (m15.cvec_layer != UINT32_MAX && ctx.cvec.covers(m15.cvec_layer, m15.flags)) {
+        return false;
+    }
 
     PhysicalBf16Launch l_r0{};
     PhysicalBf16Launch l_r1{};
@@ -3098,6 +3101,9 @@ Result<OptimizedLaunchResult> try_launch_moe_subblock_mcu(
         d12.input_slots[2] != d11.output_slots[0] ||
         d13.kernel_id != KernelId::HYPER_APPLY || d13.input_count != 3u || d13.output_count != 1u ||
         d13.input_slots[1] != d12.output_slots[0]) {
+        return kNone;
+    }
+    if (d13.cvec_layer != UINT32_MAX && ctx.cvec.covers(d13.cvec_layer, d13.flags)) {
         return kNone;
     }
 
