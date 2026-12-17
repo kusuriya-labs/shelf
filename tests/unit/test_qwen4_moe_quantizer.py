@@ -1427,7 +1427,7 @@ class Qwen4MoeQuantizerTest(unittest.TestCase):
                  mock.patch.object(LinearEXL3, 'forward', fake_exl3_forward), \
                  mock.patch('exllamav3.conversion.compile.SafetensorsCollection', py_stc), \
                  mock.patch('exllamav3.conversion.quant_config.Config.from_directory',
-                            side_effect=lambda d: types.SimpleNamespace(stc=py_stc(d))), \
+                            side_effect=lambda d, **kwargs: types.SimpleNamespace(stc=py_stc(d, **kwargs))), \
                  mock.patch('exllamav3.conversion.quant_config.Model.from_config',
                             return_value=[m for block in model.modules for m in block]):
                 with self.assertRaises(SystemExit):
