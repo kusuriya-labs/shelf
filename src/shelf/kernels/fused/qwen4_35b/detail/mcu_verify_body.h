@@ -1003,6 +1003,7 @@ __device__ __forceinline__ void bf16_linear_all_ctas_m(
     }
 }
 
+template <uint32_t kHcMaxM = kQwen4_35bHcFastMaxM>
 __device__ __forceinline__ void hc_down_fast_m(
     const runtime::WeightSlot& lw,
     const bf16_t* in_base,
@@ -1012,10 +1013,11 @@ __device__ __forceinline__ void hc_down_fast_m(
     Qwen4VerifySharedMem& s,
     uint32_t cta,
     uint32_t tid) {
-    hc_down_fast_common_m<kQwen4_35bHcFastMaxM, false>(
+    hc_down_fast_common_m<kHcMaxM, false>(
         lw, in_base, out_base, yprime_split, m_count, s, cta, tid);
 }
 
+template <uint32_t kHcMaxM = kQwen4_35bHcFastMaxM>
 __device__ __forceinline__ void hc_up_mix_fast_m(
     const runtime::WeightSlot& up_w,
     const bf16_t* hc_low,
@@ -1029,12 +1031,13 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
     Qwen4VerifySharedMem& s,
     uint32_t cta,
     uint32_t tid) {
-    hc_up_mix_fast_common_m<kQwen4_35bHcFastMaxM, false>(
+    hc_up_mix_fast_common_m<kHcMaxM, false>(
         up_w, hc_low, yprime_split, normed, q_scales, kQwen4_35bVerifyInjectScaleOff,
         inject_out, 256u, mixed_out, with_inject, m_count, s, cta, tid);
 }
 
 
+template <bool kAllowM5 = false>
 __device__ __forceinline__
 void mcu_verify_exl3_gemm(
     bool nmajor,
@@ -1077,8 +1080,15 @@ void mcu_verify_exl3_gemm(
             rows, cols, kc0, kc1,
             sub_partial, partial_m_stride, p_tid,
             reinterpret_cast<uint32_t*>(s.u.exl3.accum));
-    } else {
+    } else if (m_sub == 4u || !kAllowM5) {
         gemm_exl3_prequant_f32_dotM<4u, false>(
+            nmajor, tbase, rate_x2, local_nt,
+            qc, qs, s.u.exl3.q_base_lds + m0,
+            rows, cols, kc0, kc1,
+            sub_partial, partial_m_stride, p_tid,
+            reinterpret_cast<uint32_t*>(s.u.exl3.accum));
+    } else if constexpr (kAllowM5) {
+        gemm_exl3_prequant_f32_dotM<5u, false>(
             nmajor, tbase, rate_x2, local_nt,
             qc, qs, s.u.exl3.q_base_lds + m0,
             rows, cols, kc0, kc1,
@@ -1119,7 +1129,8 @@ __device__ __forceinline__ uint32_t vector_live_u32(uint32_t v) {
 }
 
 template <KVCacheDType kKvDType, uint32_t kTpSize, bool kEp2 = false,
-          bool kBatchDecode = false, bool kSingleDecode = false>
+          bool kBatchDecode = false, bool kSingleDecode = false,
+          bool kAllowM5 = false>
 __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
     const Qwen4_35bMegakernelArgs* in_args) {
     const uint32_t tid = threadIdx.x;
@@ -2113,15 +2124,16 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                     weights_g[w_idx_u].rows == 256u && weights_g[w_idx_u].cols == 8192u);
                 const uint32_t up_w_u = uniform_u32(is_final_mixer ? args.w_mixer_up
                     : (pc == 3u ? ld.w_attn_hc_up : ld.w_mlp_hc_up));
-                const bool up_fast_ok = fast_hc_inj && uniform_bool(m_p <= kQwen4_35bHcFastMaxM && is_hc_fast_enc(weights_g[up_w_u].format));
+                constexpr uint32_t kVerifyHcFastMaxM = kAllowM5 ? 5u : kQwen4_35bHcFastMaxM;
+                const bool up_fast_ok = fast_hc_inj && uniform_bool(m_p <= kVerifyHcFastMaxM && is_hc_fast_enc(weights_g[up_w_u].format));
                 if (up_fast_ok) {
                     const bf16_t* lin_in = (lin_in_off_u == kExtPleIn) ? args.ple_external : sc_bf16(lin_in_off_u);
                     bf16_t* lin_out = (lin_out_off_u == kExtFinalOut) ? args.final_hidden_out : sc_bf16(lin_out_off_u);
-                    hc_down_fast_m(
+                    hc_down_fast_m<kVerifyHcFastMaxM>(
                         weights_g[w_idx_u], lin_in,
                         lin_out, yprime_split, m_p, s, cta, p_tid);
                     grid_barrier(args.ctrl, s.base_epoch, p_tid);
-                    hc_up_mix_fast_m(
+                    hc_up_mix_fast_m<kVerifyHcFastMaxM>(
                         weights_g[up_w_u], lin_out, yprime_split, sc_bf16(kQwen4_35bVerifyOffNormed),
                         sc_qs(), sc_bf16(kQwen4_35bVerifyOffInject),
                         is_final_mixer ? args.final_hidden_out : sc_bf16(kQwen4_35bVerifyOffMixed),
@@ -2554,11 +2566,12 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                                   static_cast<uint64_t>(task_exp) * tw.payload.exl3.svh_batch_stride_bytes)
                             : nullptr;
                         const uint16_t* svh_nb = do_rotate ? (svh + task_nb * 128u) : nullptr;
-                        for (uint32_t m0 = 0u; m0 < task_m_count; m0 += 4u) {
-                            const uint32_t m_sub = uniform_u32((task_m_count - m0) > 4u ? 4u : (task_m_count - m0));
+                        const uint32_t m_step = (kAllowM5 && task_m_count == 5u) ? 5u : 4u;
+                        for (uint32_t m0 = 0u; m0 < task_m_count; m0 += m_step) {
+                            const uint32_t m_sub = uniform_u32((task_m_count - m0) > m_step ? m_step : (task_m_count - m0));
                             float* sub_partial = do_rotate ? task_partial
                                                            : (task_partial + static_cast<size_t>(m0) * partial_m_stride);
-                            mcu_verify_exl3_gemm(
+                            mcu_verify_exl3_gemm<kAllowM5>(
                                 nmajor, tbase, rate_x2, local_nt, m0, m_sub,
                                 sc_qc(), sc_qs(), tw.rows, tw.cols, kc0, kc1,
                                 do_rotate, svh_nb, task_out, task_nb,
@@ -2692,7 +2705,8 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
 
 
 
-template <KVCacheDType DType, bool kBatchDecode = false, bool kSingleDecode = false>
+template <KVCacheDType DType, bool kBatchDecode = false, bool kSingleDecode = false,
+          bool kAllowM5 = false>
 __device__ __forceinline__ void mcu_qwen4_35b_coop_dispatch(const Qwen4_35bMegakernelArgs* in_args) {
     __shared__ uint64_t* counter;
     if (threadIdx.x == 0u) {
@@ -2700,7 +2714,7 @@ __device__ __forceinline__ void mcu_qwen4_35b_coop_dispatch(const Qwen4_35bMegak
         counter = ::shelf::runtime::gpu_mcu::mcu_chain_valid(record) ? record->ctr : nullptr;
     }
     ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
-    qwen4_35b_verify_megakernel_body<DType, 1u, false, kBatchDecode, kSingleDecode>(in_args);
+    qwen4_35b_verify_megakernel_body<DType, 1u, false, kBatchDecode, kSingleDecode, kAllowM5>(in_args);
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (vector_live_u32(threadIdx.x) == 0u && counter != nullptr) {

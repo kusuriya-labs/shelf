@@ -142,6 +142,7 @@ bool check_case(shelf_test::TestContext& ctx,
         case 2u: launch.template operator()<2u, Lds>(); break;
         case 3u: launch.template operator()<3u, Lds>(); break;
         case 4u: launch.template operator()<4u, Lds>(); break;
+        case 5u: launch.template operator()<5u, Lds>(); break;
         }
     };
     if (use_lds) dispatch.template operator()<true>();
@@ -206,9 +207,9 @@ int main() {
 
     shelf_test::TestContext ctx;
     uint32_t seed = 0x51A7u;
-    for (uint32_t nkc : {0u, 1u, 15u, 16u, 17u, 20u, 31u, 32u, 33u, 63u, 64u}) {
+    for (uint32_t nkc : {0u, 1u, 11u, 12u, 13u, 15u, 16u, 17u, 20u, 23u, 24u, 25u, 31u, 32u, 33u, 63u, 64u}) {
         for (uint32_t kc0 : {0u, 3u}) {
-            for (uint32_t m = 1u; m <= 4u; ++m) {
+            for (uint32_t m = 1u; m <= 5u; ++m) {
                 for (bool nmajor : {true, false}) {
                     for (bool use_lds : {true, false}) {
                         (void)check_case(ctx, 256u, kc0, nkc, nmajor, m, use_lds, seed++);

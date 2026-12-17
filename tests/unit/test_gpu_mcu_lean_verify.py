@@ -318,7 +318,11 @@ class TestGpuMcuLeanCert(unittest.TestCase):
         self.assertEqual(cert_consts["kMaxPresencePenaltyMilli"], 2000)
 
     def test_positive_qwen4_fixtures_pass(self) -> None:
-        for fname in ("qwen4_35b_mtp_k2_valid.json", "qwen4_35b_mtp_k3_valid.json"):
+        for fname in (
+            "qwen4_35b_mtp_k2_valid.json",
+            "qwen4_35b_mtp_k3_valid.json",
+            "qwen4_35b_mtp_k4_valid.json",
+        ):
             res = self._run_cert(["verify", str(FIXTURES_DIR / fname)])
             self.assertEqual(res.returncode, 0, f"{fname} should pass:\n{res.stdout}\n{res.stderr}")
             self.assertIn("VERIFIED", res.stdout)

@@ -1,6 +1,7 @@
 #include "support/test_harness.h"
 
 #include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h>
+#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
 
 #include <algorithm>
 #include <array>
@@ -750,6 +751,38 @@ int main(int argc, char** argv) {
                           "Monte Carlo unbiasedness holds for Thinking (T=1.0, top_p=0.95, K=20)");
         check_unbiased_mc(0.7f, 0.80f, 1.5f,
                           "Monte Carlo unbiasedness holds for Non-thinking (T=0.7, top_p=0.80, K=20, pres=1.5)");
+    }
+
+    {
+        namespace mcu = shelf::runtime::gpu_mcu;
+        ctx.check(mcu::kMcuMultiWgpMaxRows >= 5u && mcu::kMcuMultiWgpMaxRows == 16u,
+                  "Multi-WGP sampling supports K=4 (5 rows) through m16 (16 rows)");
+        mcu::McuMultiWgpSamplingArgs mw{};
+        ctx.check(mw.max_rows == mcu::kMcuMultiWgpMaxRows,
+                  "McuMultiWgpSamplingArgs default max_rows matches kMcuMultiWgpMaxRows");
+        constexpr uint32_t kV4 = 512u;
+        std::vector<float> logits(kV4, -5.0f);
+        logits[10] = 6.0f;
+        logits[20] = 5.5f;
+        logits[30] = 5.2f;
+        logits[40] = 5.1f;
+        logits[50] = 4.9f;
+        const std::array<uint32_t, 16> bits{};
+        const std::array<int32_t, 4> spec4{10, 20, 30, 40};
+        const int32_t tok_s3 = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+            logits.data(), kV4, nullptr, 0u, 0.01f, 1.0f, 0.0f, 20u,
+            1234ull, 3ull, 2.0f, bits.data(), 16u, spec4.data(), 3u);
+        const int32_t tok_s4 = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+            logits.data(), kV4, nullptr, 0u, 0.01f, 1.0f, 0.0f, 20u,
+            1234ull, 4ull, 2.0f, bits.data(), 16u, spec4.data(), 4u);
+        ctx.check(tok_s3 == 40 && tok_s4 == 50,
+                  "K=4 draft/verify presence penalty accounts for 3rd and 4th speculative tokens");
+        mcu::McuMtpDraftStepArgs ds{};
+        ctx.check((alignof(mcu::McuMtpDraftStepArgs) % 16u) == 0u,
+                  "McuMtpDraftStepArgs remains 16-byte aligned");
+        ctx.check(ds.verify_pc == 0xFFFFFFFFu && ds.verify_var_small == 0u &&
+                      ds.verify_var_m5 == 22u && ds.verify_var_m16 == 19u,
+                  "McuMtpDraftStepArgs verify M<=4, M==5, and M>=6 variant defaults are intact");
     }
 
     return ctx.finish("test_gpu_mcu_in_wgp_sampling_cpu");

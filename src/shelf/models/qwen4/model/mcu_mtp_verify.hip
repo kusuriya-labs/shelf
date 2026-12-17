@@ -51,7 +51,7 @@ using ::shelf::runtime::WeightSlot;
 constexpr uint32_t kMtpPlanNodes = 64u;
 constexpr uint32_t kMtpSingleStartPc = 50u;
 constexpr uint32_t kMtpEndPc = 63u;
-constexpr uint32_t kMtpVariants = 22u;
+constexpr uint32_t kMtpVariants = 25u;
 constexpr uint32_t kMtpPtrSlots = 24u;
 constexpr uint32_t kMtpEmittedRingCap = 512u;
 
@@ -275,6 +275,9 @@ struct McuMtpVerifyRuntime {
     mcu::GpuAqlKernelMetadata km_verify_rotg4{};
     mcu::GpuAqlKernelMetadata km_verify_bf16{};
     mcu::GpuAqlKernelMetadata km_verify_fp8{};
+    mcu::GpuAqlKernelMetadata km_verify_rotg4_m5{};
+    mcu::GpuAqlKernelMetadata km_verify_bf16_m5{};
+    mcu::GpuAqlKernelMetadata km_verify_fp8_m5{};
     mcu::GpuAqlKernelMetadata km_verify_m16_rotg4{};
     mcu::GpuAqlKernelMetadata km_verify_m16_bf16{};
     mcu::GpuAqlKernelMetadata km_verify_m16_fp8{};
@@ -373,6 +376,9 @@ struct McuMtpVerifyRuntime {
             mcu::kGpuMcuQwen4VerifyRotG4Symbol,
             mcu::kGpuMcuQwen4VerifyBf16Symbol,
             mcu::kGpuMcuQwen4VerifyFp8Symbol,
+            mcu::kGpuMcuQwen4VerifyRotG4M5Symbol,
+            mcu::kGpuMcuQwen4VerifyBf16M5Symbol,
+            mcu::kGpuMcuQwen4VerifyFp8M5Symbol,
         };
         constexpr std::array draft_syms{
             mcu::kGpuMcuQwen4MtpDraftFp8Symbol,
@@ -419,6 +425,9 @@ struct McuMtpVerifyRuntime {
         if (!load_mod(mod_verify, img_v, mcu::kGpuMcuQwen4VerifyRotG4Symbol, km_verify_rotg4) ||
             !resolve_km(mod_verify, mcu::kGpuMcuQwen4VerifyBf16Symbol, km_verify_bf16) ||
             !resolve_km(mod_verify, mcu::kGpuMcuQwen4VerifyFp8Symbol, km_verify_fp8) ||
+            !resolve_km(mod_verify, mcu::kGpuMcuQwen4VerifyRotG4M5Symbol, km_verify_rotg4_m5) ||
+            !resolve_km(mod_verify, mcu::kGpuMcuQwen4VerifyBf16M5Symbol, km_verify_bf16_m5) ||
+            !resolve_km(mod_verify, mcu::kGpuMcuQwen4VerifyFp8M5Symbol, km_verify_fp8_m5) ||
             !load_mod(mod_hs, img_hs, mcu::kGpuMcuHeadScreenRotatePrepSymbol, km_hs_rot_prep) ||
             !resolve_km(mod_hs, mcu::kGpuMcuHeadScreenFwdR4Symbol, km_hs_fwd_r4) ||
             !resolve_km(mod_hs, mcu::kGpuMcuHeadScreenPickSymbol, km_hs_pick) ||
@@ -666,15 +675,21 @@ struct McuMtpVerifyRuntime {
             mcu::make_kernel_variant(11u, km_hs_fwd_r1, 0u, 128u, 1940u, wp),
             mcu::make_kernel_variant(12u, km_ple_gather, 0u, 256u, 2u, wp),
             mcu::make_kernel_variant(13u, km_verify_fp8, 0u, 256u, active_grid, wp),
-            mcu::make_kernel_variant(14u, km_sample_s1, 0u, 256u, 192u, wp),
-            mcu::make_kernel_variant(15u, km_sample_s2, 0u, 256u, 192u, wp),
-            mcu::make_kernel_variant(16u, km_sample_s3, 0u, 256u, 192u, wp),
+            mcu::make_kernel_variant(14u, km_sample_s1, 0u, 256u,
+                                     mcu::kMcuMultiWgpMaxRows * mcu::kMcuMultiWgpParts, wp),
+            mcu::make_kernel_variant(15u, km_sample_s2, 0u, 256u,
+                                     mcu::kMcuMultiWgpMaxRows * mcu::kMcuMultiWgpParts, wp),
+            mcu::make_kernel_variant(16u, km_sample_s3, 0u, 256u,
+                                     mcu::kMcuMultiWgpMaxRows * mcu::kMcuMultiWgpParts, wp),
             mcu::make_kernel_variant(17u, km_hs_rot_prep_wmma, 0u, 32u, 8u, wp,
                                      mcu::AqlHiddenArgsPolicy::IfFits, 16u, 1u),
             mcu::make_kernel_variant(18u, km_hs_fwd_wmma, 0u, 256u, 1940u, wp),
             mcu::make_kernel_variant(19u, km_verify_m16_rotg4, 0u, 256u, active_grid, wp),
             mcu::make_kernel_variant(20u, km_verify_m16_bf16, 0u, 256u, active_grid, wp),
             mcu::make_kernel_variant(21u, km_verify_m16_fp8, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(22u, km_verify_rotg4_m5, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(23u, km_verify_bf16_m5, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(24u, km_verify_fp8_m5, 0u, 256u, active_grid, wp),
         };
         std::array<mcu::GpuMcuRetainedPacket, kMtpVariants> h_ret{};
         for (uint32_t i = 0u; i < kMtpVariants; ++i) h_ret[i] = h_vars[i].packet;
@@ -1295,6 +1310,8 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             ? (max_rows_cap - 1u)
             : elastic_max_drafts;
     const uint32_t peak_verify_rows = std::max(elastic_max_drafts + 1u, ngram_max_drafts + 1u);
+    float* const draft_logits_ptr =
+        use_draft_gumbel_coupling ? rt->sampling_cand_logits : nullptr;
     const bool use_hot_vocab = draft_hot_vocab_enabled && !use_draft_gumbel_coupling;
     const uint32_t draft_hs_hot = std::min(
         vocab / 128u,
@@ -1446,7 +1463,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             ha.hot = draft_hs_hot;
             ha.max_unique = draft_hs_hot;
             ha.prune_cfg = draft_prune_cfg;
-            ha.full_logits = use_draft_gumbel_coupling ? rt->sampling_cand_logits : nullptr;
+            ha.full_logits = draft_logits_ptr;
             ha.full_logits_use_screen = use_draft_gumbel_coupling ? 1u : 0u;
         };
         fill_draft_head(p.draft0_head_args, rt->dev_draft0_final_out);
@@ -1509,15 +1526,15 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         p.draft_loop_step = 1u;
         p.prev_full_accept = 0u;
 
-        static const bool dyn_k_enabled = [] {
+        const bool dyn_k_enabled = [] {
             const char* env = std::getenv("SHELF_MCU_MTP_DYN_K");
             return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
         }();
-        static const float dyn_k_th1 = [] {
+        const float dyn_k_th1 = [] {
             const char* env = std::getenv("SHELF_MCU_MTP_TH1");
             return (env != nullptr && env[0] != '\0') ? std::strtof(env, nullptr) : 1.0f;
         }();
-        static const float dyn_k_th3 = [] {
+        const float dyn_k_th3 = [] {
             const char* env = std::getenv("SHELF_MCU_MTP_TH3");
             return (env != nullptr && env[0] != '\0') ? std::strtof(env, nullptr) : 3.0f;
         }();
@@ -1691,6 +1708,9 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         const uint32_t verify_var_small_id =
             base_verify_args.kv_dtype == krn::KVCacheDType::ROTG4 ? 0u
             : (base_verify_args.kv_dtype == krn::KVCacheDType::FP8_E4M3 ? 13u : 1u);
+        const uint32_t verify_var_m5_id =
+            base_verify_args.kv_dtype == krn::KVCacheDType::ROTG4 ? 22u
+            : (base_verify_args.kv_dtype == krn::KVCacheDType::FP8_E4M3 ? 24u : 23u);
         const uint32_t verify_var_m16_id =
             base_verify_args.kv_dtype == krn::KVCacheDType::ROTG4 ? 19u
             : (base_verify_args.kv_dtype == krn::KVCacheDType::FP8_E4M3 ? 21u : 20u);
@@ -1713,6 +1733,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             sa.max_unique = draft_hs_hot;
             sa.verify_pc = 29u;
             sa.verify_var_small = verify_var_small_id;
+            sa.verify_var_m5 = verify_var_m5_id;
             sa.verify_var_m16 = verify_var_m16_id;
             sa.ngram_max_drafts = ngram_max_drafts;
             sa.verify_rot_pc = 31u;
@@ -1734,7 +1755,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             sa.loop_step_ptr = &rt->dev_payload->draft_loop_step;
             sa.ping_wide_out = rt->dev_draft0_wide_out;
             sa.pong_wide_out = rt->dev_draft1_wide_out;
-            sa.draft_cand_logits = use_draft_gumbel_coupling ? rt->sampling_cand_logits : nullptr;
+            sa.draft_cand_logits = draft_logits_ptr;
             sa.draft_gumbel_coupling = use_draft_gumbel_coupling ? 1u : 0u;
         };
 
@@ -2256,7 +2277,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             p.sampling_state.trace_rows = 256u + mcu::kMcuMultiWgpMaxRows;
             p.head_args.trace_offset = &rt->dev_payload->sampling_state.steps_executed;
         }
-        p.sampling_state.max_rows = rows;
+        p.sampling_state.max_rows = peak_verify_rows;
         p.sampling_state.max_unique = vocab / 128u;
         p.accept_args.sampling_state = &rt->dev_payload->sampling_state;
         p.head_args.full_logits = rt->sampling_cand_logits;
@@ -2311,7 +2332,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             p.multi_wgp_sampling_args.enabled = 1u;
             p.multi_wgp_sampling_args.mode = mw_mode;
             p.multi_wgp_sampling_args.parts = mw_parts;
-            p.multi_wgp_sampling_args.max_rows = rows;
+            p.multi_wgp_sampling_args.max_rows = peak_verify_rows;
             p.accept_args.multi_wgp_sampling = &rt->dev_payload->multi_wgp_sampling_args;
         }
     }
@@ -2321,10 +2342,14 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     const uint16_t verify_var_small =
         base_verify_args.kv_dtype == krn::KVCacheDType::ROTG4 ? 0u
         : (base_verify_args.kv_dtype == krn::KVCacheDType::FP8_E4M3 ? 13u : 1u);
+    const uint16_t verify_var_m5 =
+        base_verify_args.kv_dtype == krn::KVCacheDType::ROTG4 ? 22u
+        : (base_verify_args.kv_dtype == krn::KVCacheDType::FP8_E4M3 ? 24u : 23u);
     const uint16_t verify_var_m16 =
         base_verify_args.kv_dtype == krn::KVCacheDType::ROTG4 ? 19u
         : (base_verify_args.kv_dtype == krn::KVCacheDType::FP8_E4M3 ? 21u : 20u);
-    const uint16_t verify_var = rows <= 4u ? verify_var_small : verify_var_m16;
+    const uint16_t verify_var =
+        rows <= 4u ? verify_var_small : (rows == 5u ? verify_var_m5 : verify_var_m16);
 
     auto* h_bind = rt->host_bindings_staging;
     std::fill_n(h_bind, kMtpPlanNodes, mcu::McuRuntimeNodeBinding{});
@@ -2364,12 +2389,12 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         h_bind[35].variant_id = 6u; h_bind[35].workgroup_count_x = run_verify_screen ? max_unique : (vocab / 128u);
 
         h_bind[37].enabled = use_multi_wgp ? 1u : 0u;
-        h_bind[37].variant_id = 14u; h_bind[37].workgroup_count_x = rows * mw_parts;
+        h_bind[37].variant_id = 14u; h_bind[37].workgroup_count_x = peak_verify_rows * mw_parts;
         h_bind[38].enabled = use_multi_wgp ? 1u : 0u;
         h_bind[39].enabled = (use_multi_wgp && mw_mode == 2u) ? 1u : 0u;
-        h_bind[39].variant_id = 15u; h_bind[39].workgroup_count_x = rows * mw_parts;
+        h_bind[39].variant_id = 15u; h_bind[39].workgroup_count_x = peak_verify_rows * mw_parts;
         h_bind[40].enabled = (use_multi_wgp && mw_mode == 2u) ? 1u : 0u;
-        h_bind[40].variant_id = 16u; h_bind[40].workgroup_count_x = rows * mw_parts;
+        h_bind[40].variant_id = 16u; h_bind[40].workgroup_count_x = peak_verify_rows * mw_parts;
         h_bind[41].enabled = (use_multi_wgp && mw_mode == 2u) ? 1u : 0u;
 
         h_bind[44].enabled = 0u; h_bind[44].variant_id = 7u; h_bind[44].workgroup_count_x = rollback_grid_x;

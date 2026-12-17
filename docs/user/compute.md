@@ -325,7 +325,7 @@ dense checkpoint を TP=2 で動かす場合:
 
 #### GPU-MCU による MTP の実験
 
-単一 GPU の Qwen4-35B-A3B で `--mtp --mtp-drafts 2`（または `3`）を指定すると、
+単一 GPU の Qwen4-35B-A3B で `--mtp` を有効にし、`--mtp-drafts` に `2`（既定）、`3`、`4` のいずれかを指定すると、
 統一環境変数 `SHELF_MCU`（既定 `auto`）により GPU-MCU が自動選択される。
 `SHELF_MCU=auto` では、対象 GPU が `gfx1201` かつ Linux DRM（`/sys/class/drm` の PCI BDF 厳密照合、`*-Writeback-*` 除外）で画面出力なし（ヘッドレス）と確認できた場合に既定で有効（`SHELF_MCU_MTP=2`・`SHELF_MCU_BATCH_DECODE=1`・`SHELF_MCU_BATCH_MTP=1`・`SHELF_MCU_SHARED_WGP=1` 相当）になる。
 画面出力ありまたは判定不能の GPU では安全側で無効化し、起動時に stderr へ 1 回案内を出力する。
@@ -333,6 +333,7 @@ dense checkpoint を TP=2 で動かす場合:
 全 GPU-MCU 機能を無効にするには `SHELF_MCU=0`、MTP だけ検証専用や無効に切り替えるには `SHELF_MCU_MTP=1` / `SHELF_MCU_MTP=0` のように個別変数を明示する（個別変数は `SHELF_MCU` より優先される）。
 対応する EXL3 出力層と 3 ビットの HeadScreen を使う単発生成、または
 `--serve-stdio` と `shelf-server` の単一要求が対象になる。
+`SHELF_MCU_MTP_DYN_K=1` でドラフト数を上限として早めに検証できる。既定は無効で、貪欲生成と対応する確率サンプリングで使える。
 自律ループのドラフトには 1 ビットの近似を用いる。候補や検証幅が変わるため、
 数値が近い候補では選択するトークンが変わる場合がある。
 
@@ -342,7 +343,7 @@ dense checkpoint を TP=2 で動かす場合:
 言語混在ガード、複数 GPU、直列検証では通常の MTP を使う。
 貪欲生成で `--presence-penalty` を指定した場合は、検証時に全語彙から選ぶ。
 
-単発の `SHELF_MCU_MTP=2` で `--no-ngram` とドラフト数 2 または 3 を指定すると、
+単発の `SHELF_MCU_MTP=2` で `--no-ngram` とドラフト数 2〜4 を指定すると、
 `SHELF_MCU_DRY_MULTIPLIER=0.8` で反復を抑えられる。
 `SHELF_MCU_JSON_DFA_TOKENIZER` に同じモデルの ByteLevel 形式の `tokenizer.json` を指定すると、
 値を文字列、数値、真偽値、null に限定した平坦な JSON オブジェクトを生成する。

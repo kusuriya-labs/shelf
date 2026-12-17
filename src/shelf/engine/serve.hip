@@ -1746,7 +1746,7 @@ struct ServeController::Impl {
                   mtp.world_size, mtp.async_verify);
         if ((eff_budget != 0u && eff_budget <= base_drafts) ||
             base_drafts == 0u || base_drafts != drafter.num_drafts ||
-            drafter.num_drafts < 1u || drafter.num_drafts > 3u) {
+            drafter.num_drafts < 1u || drafter.num_drafts > 4u) {
             return false;
         }
         const uint32_t remaining = request.max_new_tokens - request.generated;
@@ -1892,7 +1892,7 @@ struct ServeController::Impl {
                 return false;
             }
             if (step_remaining >= std::max<uint32_t>(3u, drafter.num_drafts + 1u) &&
-                (drafter.num_drafts == 2u || drafter.num_drafts == 3u)) {
+                drafter.num_drafts >= 2u && drafter.num_drafts <= 4u) {
                 const uint32_t auto_rounds_before = drafter.timing.mcu_auto_rounds;
                 const uint32_t ngram_rep_before = drafter.timing.mcu_ngram_replace_hits;
                 const uint32_t ngram_ext_before = drafter.timing.mcu_ngram_extend_hits;

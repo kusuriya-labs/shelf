@@ -118,7 +118,8 @@ void collect_events(const std::vector<ServeEvent>& events,
 }
 
 ComputeConfig make_qwen4_config(const std::string& model_dir, bool mtp_mode,
-                                uint32_t max_seq_len, uint32_t max_conc) {
+                                uint32_t max_seq_len, uint32_t max_conc,
+                                uint32_t mtp_drafts = 2u) {
     shelf::models::ModelRuntimeRequest requested;
     requested.model_dir = model_dir;
     requested.max_seq_len = max_seq_len;
@@ -126,7 +127,7 @@ ComputeConfig make_qwen4_config(const std::string& model_dir, bool mtp_mode,
     requested.expert_parallel = 1u;
     requested.pipeline_parallel = 1u;
     requested.mtp = mtp_mode;
-    requested.mtp_drafts = mtp_mode ? 2u : 0u;
+    requested.mtp_drafts = mtp_mode ? mtp_drafts : 0u;
     auto resolved_res = shelf::models::resolve_model_options(requested);
 
     ComputeConfig cfg;
@@ -150,12 +151,12 @@ ComputeConfig make_qwen4_config(const std::string& model_dir, bool mtp_mode,
     cfg.working_set_reserve_bytes = 0u;
     cfg.mtp = mtp_mode;
     cfg.mtp_serve = mtp_mode;
-    cfg.mtp_drafts = mtp_mode ? 2u : 0u;
+    cfg.mtp_drafts = mtp_mode ? mtp_drafts : 0u;
     cfg.mtp_window = 4096u;
     cfg.mtp_sink = 64u;
     cfg.max_num_batched_tokens = 256u;
     if (mtp_mode) {
-        cfg.max_scheduled_output_rows = std::max<uint32_t>(max_conc * 3u, 16u);
+        cfg.max_scheduled_output_rows = std::max<uint32_t>(max_conc * (mtp_drafts + 1u), 16u);
     }
     return cfg;
 }
@@ -1618,6 +1619,153 @@ int main(int argc, char** argv) {
                     serve.reset();
                 }
                 check(session->shutdown().ok(), "Scenario 10g: drain+restart stress ComputeSession::shutdown");
+            }
+        }
+    }
+
+    if (!batch_mtp) {
+        check(arena->rewind(weight_mark, stream).ok(), "arena rewind before Scenario 11 (K=4 MCU=0)");
+        std::vector<int32_t> ref_k4_greedy;
+        {
+            setenv("SHELF_MCU_MTP", "0", 1);
+            ComputeConfig k4_host_cfg = make_qwen4_config(model_dir, true, 2048u, 4u, 4u);
+            auto sess_res = ComputeSession::create_borrowed(k4_host_cfg, *loaded_model, *arena, stream);
+            check(sess_res.ok(), "Scenario 11: K=4 MCU=0 ComputeSession::create_borrowed");
+            if (sess_res.ok()) {
+                auto session = sess_res.release();
+                ServeConfig scfg;
+                scfg.mtp_enabled = true;
+                scfg.mtp_drafts = 4u;
+                auto ctrl_res = ServeController::create(*session, scfg);
+                check(ctrl_res.ok(), "Scenario 11: K=4 MCU=0 ServeController::create");
+                if (ctrl_res.ok()) {
+                    auto serve = ctrl_res.release();
+                    ServePrefillHooks hooks{};
+                    std::unordered_map<int64_t, RequestRun> runs;
+                    std::vector<ServeEvent> events;
+                    ServeRequestSpec req;
+                    req.request_id = 1100;
+                    req.input_ids = prompt_think;
+                    req.max_new_tokens = 48u;
+                    req.sampling.temperature = 0.0f;
+                    req.ignore_eos = true;
+                    auto adm = serve->admit(req, hooks, events);
+                    check(adm.ok() && adm.value().accepted, "Scenario 11: admit K=4 MCU=0 greedy");
+                    collect_events(events, runs);
+                    while (serve->busy()) {
+                        events.clear();
+                        serve->step(events);
+                        collect_events(events, runs);
+                    }
+                    const auto& r = runs[1100];
+                    const ServeSpecStats st = serve->spec_stats();
+                    check(!r.error && r.done && r.done_tokens.size() == 48u &&
+                              st.serve_mcu_mtp_rounds == 0u,
+                          "Scenario 11: K=4 MCU=0 greedy completes cleanly with 0 MCU rounds");
+                    ref_k4_greedy = r.done_tokens;
+                    check_zero_leaks(*session, "Scenario 11: K=4 MCU=0 zero leaks (0,0,0)");
+                    serve.reset();
+                }
+                check(session->shutdown().ok(), "Scenario 11: K=4 MCU=0 ComputeSession::shutdown");
+            }
+        }
+
+        check(arena->rewind(weight_mark, stream).ok(), "arena rewind before Scenario 11 (K=4 MCU=2)");
+        {
+            setenv("SHELF_MCU_MTP", "2", 1);
+            setenv("SHELF_MCU_MTP_DYN_K", "0", 1);
+            ComputeConfig k4_mcu_cfg = make_qwen4_config(model_dir, true, 2048u, 4u, 4u);
+            auto sess_res = ComputeSession::create_borrowed(k4_mcu_cfg, *loaded_model, *arena, stream);
+            check(sess_res.ok(), "Scenario 11: K=4 MCU=2 ComputeSession::create_borrowed");
+            if (sess_res.ok()) {
+                auto session = sess_res.release();
+                ServeConfig scfg;
+                scfg.mtp_enabled = true;
+                scfg.mtp_drafts = 4u;
+                auto ctrl_res = ServeController::create(*session, scfg);
+                check(ctrl_res.ok(), "Scenario 11: K=4 MCU=2 ServeController::create");
+                if (ctrl_res.ok()) {
+                    auto serve = ctrl_res.release();
+                    ServePrefillHooks hooks{};
+                    auto run_k4_req = [&](int64_t rid, const shelf::runtime::SamplingConfig& samp) {
+                        std::unordered_map<int64_t, RequestRun> runs;
+                        std::vector<ServeEvent> events;
+                        ServeRequestSpec req;
+                        req.request_id = rid;
+                        req.input_ids = prompt_think;
+                        req.max_new_tokens = 48u;
+                        req.sampling = samp;
+                        req.ignore_eos = true;
+                        auto adm = serve->admit(req, hooks, events);
+                        check(adm.ok() && adm.value().accepted, "Scenario 11: admit K=4 MCU=2 request");
+                        collect_events(events, runs);
+                        while (serve->busy()) {
+                            events.clear();
+                            serve->step(events);
+                            collect_events(events, runs);
+                        }
+                        return runs[rid];
+                    };
+
+                    const uint64_t r0 = serve->spec_stats().serve_mcu_mtp_rounds;
+                    shelf::runtime::SamplingConfig greedy_s{};
+                    greedy_s.temperature = 0.0f;
+                    const auto g_out = run_k4_req(1101, greedy_s);
+                    const uint64_t r1 = serve->spec_stats().serve_mcu_mtp_rounds;
+                    check(!g_out.error && g_out.done && g_out.done_tokens == ref_k4_greedy && r1 > r0,
+                          "Scenario 11: K=4 MCU=2 greedy matches MCU=0 bit-exact with mcu_auto_rounds > 0");
+                    check_zero_leaks(*session, "Scenario 11: K=4 MCU=2 greedy zero leaks");
+
+                    shelf::runtime::SamplingConfig think_s{};
+                    think_s.temperature = 1.0f;
+                    think_s.top_p = 0.95f;
+                    think_s.top_k = 20u;
+                    think_s.presence_penalty = 0.0f;
+                    think_s.seed = 42ull;
+                    const auto t1 = run_k4_req(1102, think_s);
+                    const uint64_t r2 = serve->spec_stats().serve_mcu_mtp_rounds;
+                    const auto t2 = run_k4_req(1103, think_s);
+                    const uint64_t r3 = serve->spec_stats().serve_mcu_mtp_rounds;
+                    check(!t1.error && t1.done && t1.done_tokens.size() == 48u &&
+                              t1.done_tokens == t2.done_tokens && r2 > r1 && r3 > r2,
+                          "Scenario 11: K=4 MCU=2 Gumbel-Max Thinking (T=1.0, top_k=20) fixed-seed deterministic with mcu_auto_rounds > 0");
+                    check_zero_leaks(*session, "Scenario 11: K=4 MCU=2 Thinking zero leaks");
+
+                    shelf::runtime::SamplingConfig nonthink_s{};
+                    nonthink_s.temperature = 0.7f;
+                    nonthink_s.top_p = 0.80f;
+                    nonthink_s.top_k = 20u;
+                    nonthink_s.presence_penalty = 1.5f;
+                    nonthink_s.seed = 42ull;
+                    const auto nt1 = run_k4_req(1104, nonthink_s);
+                    const uint64_t r4 = serve->spec_stats().serve_mcu_mtp_rounds;
+                    const auto nt2 = run_k4_req(1105, nonthink_s);
+                    const uint64_t r5 = serve->spec_stats().serve_mcu_mtp_rounds;
+                    check(!nt1.error && nt1.done && nt1.done_tokens.size() == 48u &&
+                              nt1.done_tokens == nt2.done_tokens && r4 > r3 && r5 > r4,
+                          "Scenario 11: K=4 MCU=2 Gumbel-Max Non-thinking (T=0.7, pp=1.5) fixed-seed deterministic with mcu_auto_rounds > 0");
+                    check_zero_leaks(*session, "Scenario 11: K=4 MCU=2 Non-thinking zero leaks");
+
+                    setenv("SHELF_MCU_MTP_DYN_K", "1", 1);
+                    const auto dg = run_k4_req(1106, greedy_s);
+                    const uint64_t r6 = serve->spec_stats().serve_mcu_mtp_rounds;
+                    const auto dt = run_k4_req(1107, think_s);
+                    const uint64_t r7 = serve->spec_stats().serve_mcu_mtp_rounds;
+                    const auto dt_repeat = run_k4_req(1108, think_s);
+                    const auto dn = run_k4_req(1109, nonthink_s);
+                    const auto dn_repeat = run_k4_req(1110, nonthink_s);
+                    unsetenv("SHELF_MCU_MTP_DYN_K");
+                    check(!dt_repeat.error && dt_repeat.done && dt_repeat.done_tokens == dt.done_tokens &&
+                              !dn.error && dn.done && dn.done_tokens.size() == 48u &&
+                              !dn_repeat.error && dn_repeat.done && dn_repeat.done_tokens == dn.done_tokens,
+                          "Scenario 11: Dyn-K fixed-seed replay with and without presence penalty");
+                    check(!dg.error && dg.done && dg.done_tokens == ref_k4_greedy && r6 > r5 &&
+                              !dt.error && dt.done && dt.done_tokens.size() == 48u && r7 > r6,
+                          "Scenario 11: K=4 MCU=2 Dyn-K=1 greedy bit-exact and Thinking clean with mcu_auto_rounds > 0");
+                    check_zero_leaks(*session, "Scenario 11: K=4 MCU=2 Dyn-K zero leaks");
+                    serve.reset();
+                }
+                check(session->shutdown().ok(), "Scenario 11: K=4 MCU=2 ComputeSession::shutdown");
             }
         }
     }

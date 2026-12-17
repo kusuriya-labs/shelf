@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdint>
 #include <vector>
 
 namespace {
@@ -23,6 +25,168 @@ __global__ __launch_bounds__(256) void select_blocks(uint32_t* out, uint32_t vis
     __syncthreads();
     qsa_cta_local_topk_fast<true>(out + kCap + 2u, visible, visible, limit, kQwen4_35bIdxTopK,
                        out + 1u, out, s, tid);
+}
+
+__global__ __launch_bounds__(256) void mtp_step5_rope_kv_barrier_kernel(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const float* __restrict__ rope_cos,
+    const float* __restrict__ rope_sin,
+    uint8_t* __restrict__ fp8_k_out,
+    uint8_t* __restrict__ fp8_v_out,
+    float* __restrict__ k_scale_out,
+    float* __restrict__ v_scale_out,
+    uint32_t total_heads) {
+    __shared__ float red[256];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t grid = gridDim.x;
+    for (uint32_t idx = blockIdx.x; idx < total_heads; idx += grid) {
+        const float normed = k_in[idx * 256u + tid];
+        red[tid] = normed;
+        __syncthreads();
+        float y = normed;
+        if (tid < 64u) {
+            const uint32_t pi = tid < 32u ? tid : (tid - 32u);
+            const uint32_t partner = tid < 32u ? (tid + 32u) : (tid - 32u);
+            const float c = rope_cos[pi];
+            const float sn = rope_sin[pi];
+            y = tid < 32u ? __fmaf_rn(normed, c, -__fmul_rn(red[partner], sn))
+                          : __fmaf_rn(normed, c, __fmul_rn(red[partner], sn));
+        }
+        __syncthreads();
+        const float kf = y;
+        const float vf = v_in[idx * 256u + tid];
+        float km = fabsf(kf);
+        float vm = fabsf(vf);
+#pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+            km = fmaxf(km, __shfl_xor(km, off, 32));
+            vm = fmaxf(vm, __shfl_xor(vm, off, 32));
+        }
+        if (lane == 0u) {
+            red[warp] = km;
+            red[8u + warp] = vm;
+        }
+        __syncthreads();
+        if (warp == 0u) {
+            float bkm = (lane < 8u) ? red[lane] : 0.0f;
+            float bvm = (lane < 8u) ? red[8u + lane] : 0.0f;
+#pragma unroll
+            for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+                bkm = fmaxf(bkm, __shfl_xor(bkm, off, 32));
+                bvm = fmaxf(bvm, __shfl_xor(bvm, off, 32));
+            }
+            if (lane == 0u) {
+                red[0] = fmaxf(bkm / 448.0f, 1e-6f);
+                red[1] = fmaxf(bvm / 448.0f, 1e-6f);
+            }
+        }
+        __syncthreads();
+        const float k_sc = red[0];
+        const float v_sc = red[1];
+        const __hip_fp8_e4m3 kq(kf / k_sc);
+        const __hip_fp8_e4m3 vq(vf / v_sc);
+        fp8_k_out[idx * 256u + tid] = kq.__x;
+        fp8_v_out[idx * 256u + tid] = vq.__x;
+        if (tid == 0u) {
+            k_scale_out[idx] = k_sc;
+            v_scale_out[idx] = v_sc;
+        }
+        if (idx + grid < total_heads) {
+            __syncthreads();
+        }
+    }
+}
+
+void test_mtp_step5_rope_kv_barrier_determinism(shelf_test::TestContext& ctx) {
+    constexpr uint32_t kTotalHeads = 256u;
+    constexpr uint32_t kElems = kTotalHeads * 256u;
+    std::vector<float> h_k(kElems), h_v(kElems), h_cos(32u), h_sin(32u);
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        const float theta = 0.07f * static_cast<float>(i + 1u);
+        h_cos[i] = std::cos(theta);
+        h_sin[i] = std::sin(theta);
+    }
+    for (uint32_t h = 0u; h < kTotalHeads; ++h) {
+        for (uint32_t d = 0u; d < 256u; ++d) {
+            const float sign = ((h + d) & 1u) ? -1.0f : 1.0f;
+            h_k[h * 256u + d] = sign * (0.25f + static_cast<float>((h * 13u + d * 7u) % 97u) * 0.11f);
+            h_v[h * 256u + d] = -sign * (0.50f + static_cast<float>((h * 19u + d * 5u) % 89u) * 0.13f);
+        }
+    }
+    std::vector<float> ref_k_sc(kTotalHeads), ref_v_sc(kTotalHeads);
+    for (uint32_t h = 0u; h < kTotalHeads; ++h) {
+        float km = 0.0f, vm = 0.0f;
+        for (uint32_t d = 0u; d < 256u; ++d) {
+            float y = h_k[h * 256u + d];
+            if (d < 64u) {
+                const uint32_t pi = d < 32u ? d : (d - 32u);
+                const uint32_t partner = d < 32u ? (d + 32u) : (d - 32u);
+                const float p = h_k[h * 256u + partner];
+                y = d < 32u ? std::fma(y, h_cos[pi], -(p * h_sin[pi]))
+                            : std::fma(y, h_cos[pi], (p * h_sin[pi]));
+            }
+            km = std::max(km, std::fabs(y));
+            vm = std::max(vm, std::fabs(h_v[h * 256u + d]));
+        }
+        ref_k_sc[h] = std::max(km / 448.0f, 1e-6f);
+        ref_v_sc[h] = std::max(vm / 448.0f, 1e-6f);
+    }
+    float *d_k = nullptr, *d_v = nullptr, *d_cos = nullptr, *d_sin = nullptr;
+    float *d_ksc = nullptr, *d_vsc = nullptr;
+    uint8_t *d_fk = nullptr, *d_fv = nullptr;
+    if (!ctx.check(hipMalloc(&d_k, kElems * sizeof(float)) == hipSuccess &&
+                   hipMalloc(&d_v, kElems * sizeof(float)) == hipSuccess &&
+                   hipMalloc(&d_cos, 32u * sizeof(float)) == hipSuccess &&
+                   hipMalloc(&d_sin, 32u * sizeof(float)) == hipSuccess &&
+                   hipMalloc(&d_ksc, kTotalHeads * sizeof(float)) == hipSuccess &&
+                   hipMalloc(&d_vsc, kTotalHeads * sizeof(float)) == hipSuccess &&
+                   hipMalloc(&d_fk, kElems) == hipSuccess &&
+                   hipMalloc(&d_fv, kElems) == hipSuccess,
+                   "alloc step5 rope kv barrier buffers")) {
+        return;
+    }
+    (void)hipMemcpy(d_k, h_k.data(), kElems * sizeof(float), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_v, h_v.data(), kElems * sizeof(float), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_cos, h_cos.data(), 32u * sizeof(float), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_sin, h_sin.data(), 32u * sizeof(float), hipMemcpyHostToDevice);
+    std::vector<uint8_t> first_fk(kElems), cur_fk(kElems), first_fv(kElems), cur_fv(kElems);
+    std::vector<float> cur_ksc(kTotalHeads), cur_vsc(kTotalHeads);
+    bool all_ok = true;
+    for (uint32_t rep = 0u; rep < 64u; ++rep) {
+        mtp_step5_rope_kv_barrier_kernel<<<128u, 256u>>>(
+            d_k, d_v, d_cos, d_sin, d_fk, d_fv, d_ksc, d_vsc, kTotalHeads);
+        (void)hipMemcpy(cur_fk.data(), d_fk, kElems, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(cur_fv.data(), d_fv, kElems, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(cur_ksc.data(), d_ksc, kTotalHeads * sizeof(float), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(cur_vsc.data(), d_vsc, kTotalHeads * sizeof(float), hipMemcpyDeviceToHost);
+        if (rep == 0u) {
+            first_fk = cur_fk;
+            first_fv = cur_fv;
+        } else if (cur_fk != first_fk || cur_fv != first_fv) {
+            all_ok = false;
+            break;
+        }
+        for (uint32_t h = 0u; h < kTotalHeads; ++h) {
+            if (std::fabs(cur_ksc[h] - ref_k_sc[h]) > 1e-5f ||
+                std::fabs(cur_vsc[h] - ref_v_sc[h]) > 1e-5f) {
+                all_ok = false;
+                break;
+            }
+        }
+        if (!all_ok) break;
+    }
+    ctx.check(all_ok, "mtp step5 RoPE + FP8 KV append LDS barrier 64-rep bit-exact and matches CPU ref");
+    (void)hipFree(d_k);
+    (void)hipFree(d_v);
+    (void)hipFree(d_cos);
+    (void)hipFree(d_sin);
+    (void)hipFree(d_ksc);
+    (void)hipFree(d_vsc);
+    (void)hipFree(d_fk);
+    (void)hipFree(d_fv);
 }
 
 namespace mcu = shelf::runtime::gpu_mcu;
@@ -92,7 +256,8 @@ int main() {
     if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) return 77;
     check_residency(ctx, mcu::gpu_mcu_qwen4_verify_image(),
                     {mcu::kGpuMcuQwen4VerifyRotG4Symbol, mcu::kGpuMcuQwen4VerifyBf16Symbol,
-                     mcu::kGpuMcuQwen4VerifyFp8Symbol});
+                     mcu::kGpuMcuQwen4VerifyFp8Symbol, mcu::kGpuMcuQwen4VerifyRotG4M5Symbol,
+                     mcu::kGpuMcuQwen4VerifyBf16M5Symbol, mcu::kGpuMcuQwen4VerifyFp8M5Symbol});
     check_residency(ctx, mcu::gpu_mcu_qwen4_mtp_draft_image(), {mcu::kGpuMcuQwen4MtpDraftFp8Symbol});
     uint32_t* dev = nullptr;
     std::array<uint32_t, kCap + 2u> out{};
@@ -113,5 +278,6 @@ int main() {
         }
     }
     ctx.check(hipFree(dev) == hipSuccess, "free selection");
+    test_mtp_step5_rope_kv_barrier_determinism(ctx);
     return ctx.finish("test_gpu_mcu_qsa_split");
 }

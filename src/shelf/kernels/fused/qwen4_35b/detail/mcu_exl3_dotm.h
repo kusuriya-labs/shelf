@@ -38,11 +38,13 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_dotM(
     uint32_t partial_m_stride,
     uint32_t tid,
     uint32_t* qc_lds = nullptr) {
-    static_assert(kM >= 1u && kM <= 4u);
-    constexpr uint32_t kTileChunks = 16u;
-    constexpr uint32_t kScaleOffset = 3u * kTileChunks * 32u;
-    static_assert(sizeof(Qwen4VerifySharedMem::u.exl3.accum) >= 4u * kTileChunks * 32u * sizeof(uint32_t));
-    static_assert(kScaleOffset + 3u * kTileChunks <= 4u * kTileChunks * 32u);
+    static_assert(kM >= 1u && kM <= 5u);
+    constexpr uint32_t kAccumWords = sizeof(Qwen4VerifySharedMem::u.exl3.accum) / sizeof(uint32_t);
+    constexpr uint32_t kTileChunks = (kM <= 4u) ? 16u : 12u;
+    constexpr uint32_t kScaleOffset = (kM <= 3u) ? (3u * 16u * 32u) : (kM * kTileChunks * 32u);
+    constexpr bool kCacheScales = (kM <= 3u) || (kM == 5u);
+    static_assert(kM * kTileChunks * 32u <= kAccumWords);
+    static_assert(!kCacheScales || (kScaleOffset + kM * kTileChunks <= kAccumWords));
     const bool nm_u = uniform_bool(nmajor);
     const uint32_t rate_u = uniform_u32(rate_x2);
     const uint32_t kc0_u = uniform_u32(kc0);
@@ -161,7 +163,7 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_dotM(
                 const bool use_qc_lds = uniform_bool(qc_lds != nullptr);
                 load4(cur);
                 if (use_qc_lds) {
-                    float* qs_lds = (kM <= 3u) ? reinterpret_cast<float*>(qc_lds + kScaleOffset) : nullptr;
+                    float* qs_lds = kCacheScales ? reinterpret_cast<float*>(qc_lds + kScaleOffset) : nullptr;
                     for (uint32_t kc_base = 0u; kc_base < nkc; kc_base += kTileChunks) {
                         const uint32_t blk_nkc = (nkc - kc_base < kTileChunks) ? (nkc - kc_base) : kTileChunks;
                         const uint32_t total_chunks = blk_nkc * kM;
@@ -170,7 +172,7 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_dotM(
                             const uint32_t m = ci - dkc * kM;
                             const uint32_t q_idx = qb[m] + kc0_u + kc_base + dkc;
                             qc_lds[ci * 32u + lane] = qc_g[static_cast<size_t>(q_idx) * 32u + lane];
-                            if constexpr (kM <= 3u) {
+                            if constexpr (kCacheScales) {
                                 if (lane == 0u) qs_lds[ci] = qs_g[q_idx];
                             }
                         }
@@ -212,7 +214,7 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_dotM(
 #pragma unroll
                             for (uint32_t m = 0u; m < kM; ++m) {
                                 acci[m] += __shfl_xor(acci[m], 16u);
-                                const float sc_m = (kM <= 3u)
+                                const float sc_m = kCacheScales
                                     ? qs_lds[dkc * kM + m]
                                     : qs_g[qb[m] + kc0_u + kc_global];
                                 acc[m] += static_cast<float>(acci[m]) * sc_m;

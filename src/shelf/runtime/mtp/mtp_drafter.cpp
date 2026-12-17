@@ -4460,7 +4460,7 @@ Result<MtpIterationOutput> mtp_spec_step(
     }
     const auto started = std::chrono::steady_clock::now();
     if (drafter.constrained_sampling != nullptr &&
-        (!mcu_mtp_eligible(drafter, target) || matcher != nullptr || drafter.num_drafts > 3u)) {
+        (!mcu_mtp_eligible(drafter, target) || matcher != nullptr || drafter.num_drafts > 4u)) {
         drafter.constrained_sampling->in_wgp_execution_allowed = 0u;
         return mtp_decode_only(drafter, target, target_sequence, pending_token,
                                remaining_tokens, drafter.target_stream);
@@ -4536,7 +4536,7 @@ Result<MtpIterationOutput> mtp_spec_step(
     const uint32_t verify_count = plan.drafts + 1u;
     const bool try_mcu_verify =
         mcu_mtp_eligible(drafter, target) &&
-        plan.drafts >= 1u && plan.drafts <= 3u &&
+        plan.drafts >= 1u && plan.drafts <= 4u &&
         drafter.hidden_cache.dim(0) >= verify_count &&
         plan.position == target_sequence.position;
 

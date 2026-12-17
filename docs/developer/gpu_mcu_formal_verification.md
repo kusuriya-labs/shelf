@@ -18,6 +18,7 @@ cert=formal/gpu_mcu/.lake/build/bin/shelf-mcu-cert
 "$cert" verify formal/gpu_mcu/fixtures/qwen4_35b_mtp_k2_valid.json
 "$cert" verify-batch formal/gpu_mcu/fixtures/qwen4_35b_mtp_*.json
 "$cert" verify - < formal/gpu_mcu/fixtures/qwen4_35b_mtp_k3_valid.json
+"$cert" verify formal/gpu_mcu/fixtures/qwen4_35b_mtp_k4_valid.json
 "$cert" check-p2p formal/gpu_mcu/fixtures/p2p_tp2_valid.json
 "$cert" check-p2p formal/gpu_mcu/fixtures/p2p_tp4_valid.json
 "$cert" check-multireq formal/gpu_mcu/fixtures/multireq_c4_valid.json
@@ -30,6 +31,8 @@ pytest tests/unit/test_gpu_mcu_lean_verify.py
 各検証コマンドは受理時に標準出力へ `VERIFIED`（Stage B は `VERIFIED_P2P` / `VERIFIED_MULTIREQ` / `VERIFIED_SAMPLING`、Stage C は `VERIFIED_FSM_LIFECYCLE`）を出し、終了コード 0 を返す。契約違反は標準エラーへ `REJECTED` を出して 1、引数、読み込み、JSON 構文、スキーマのエラーは 2 を返す。`verify-batch` は指定順に各入力を検査し、最大の終了コードを返す。
 
 ## Stage A の入力（`verify` / `verify-batch`）
+
+[K=4 の正例](../../formal/gpu_mcu/fixtures/qwen4_35b_mtp_k4_valid.json) は、隔離した 31 WGP で 124 CTA を使い、ドラフト 4 個と 5 行の検証を 1 ラウンド分に展開した計画である。共有 WGP での 128 CTA の常駐可否は HSACO の静的検査で、実行時の早期終了と乱数位置は別途テストで確認する。
 
 [正例](../../formal/gpu_mcu/fixtures/qwen4_35b_mtp_k2_valid.json)は手作りの検証用データである。各コマンドでファイル名に `-` を指定すると標準入力を読む。`verify --plan <path>` も使用できる。ファイルと標準入力に共通で、上限は 16 MiB、文字コードは UTF-8。オブジェクトのキーは重複不可で、未知のフィールドも拒否する。整数は符号、小数部、指数のない 20 桁以内の十進表記に限る。
 

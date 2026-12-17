@@ -1998,7 +1998,8 @@ __device__ __forceinline__ int32_t in_wgp_sample_screened_topk_gumbel_impl(
     float* s_wval,
     int32_t* s_wid,
     volatile uint32_t* s_eff_k,
-    volatile int32_t* s_chosen) noexcept {
+    volatile int32_t* s_chosen,
+    float* out_margin = nullptr) noexcept {
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5u);
     const uint32_t lane = tid & 31u;
@@ -2055,6 +2056,14 @@ __device__ __forceinline__ int32_t in_wgp_sample_screened_topk_gumbel_impl(
     if (tid == 0u) {
         for (uint32_t w = 0u; w < 8u; ++w) any_invalid |= s_inv[w];
         s_inv[0] = any_invalid;
+        if (out_margin != nullptr) {
+            const float m = (any_invalid == 0u && top_k >= 2u &&
+                             s_id[0] != INT32_MAX && s_id[1] != INT32_MAX &&
+                             in_wgp_is_finite_f32(s_val[0]) && in_wgp_is_finite_f32(s_val[1]))
+                ? (s_val[0] - s_val[1])
+                : INFINITY;
+            *out_margin = m;
+        }
     }
     __syncthreads();
     return in_wgp_finalize_topk_gumbel_wgp(
@@ -2077,7 +2086,8 @@ __device__ __forceinline__ int32_t in_wgp_sample_screened_topk_gumbel_wgp(
     const uint32_t* __restrict__ presence_bitset,
     uint32_t presence_bitset_words,
     const int32_t* __restrict__ spec_tokens,
-    uint32_t spec_count) noexcept {
+    uint32_t spec_count,
+    float* out_margin = nullptr) noexcept {
     __shared__ float s_val[8u * kInWgpGumbelCouplingMaxTopK];
     __shared__ int32_t s_id[8u * kInWgpGumbelCouplingMaxTopK];
     __shared__ uint32_t s_take[kInWgpGumbelCouplingMaxTopK];
@@ -2089,6 +2099,7 @@ __device__ __forceinline__ int32_t in_wgp_sample_screened_topk_gumbel_wgp(
 
     if (row_logits == nullptr || block_ids == nullptr || vocab_size == 0u ||
         num_blocks == 0u || top_k == 0u || top_k > kInWgpGumbelCouplingMaxTopK) {
+        if (out_margin != nullptr && threadIdx.x == 0u) *out_margin = INFINITY;
         return -1;
     }
     if (top_k <= 32u) {
@@ -2097,14 +2108,14 @@ __device__ __forceinline__ int32_t in_wgp_sample_screened_topk_gumbel_wgp(
             temperature, top_p, min_p, top_k, seed, sample_index,
             presence_penalty, presence_bitset, presence_bitset_words,
             spec_tokens, spec_count,
-            s_val, s_id, s_take, s_inv, s_wval, s_wid, &s_eff_k, &s_chosen);
+            s_val, s_id, s_take, s_inv, s_wval, s_wid, &s_eff_k, &s_chosen, out_margin);
     }
     return in_wgp_sample_screened_topk_gumbel_impl<true>(
         row_logits, vocab_size, block_ids, num_blocks,
         temperature, top_p, min_p, top_k, seed, sample_index,
         presence_penalty, presence_bitset, presence_bitset_words,
         spec_tokens, spec_count,
-        s_val, s_id, s_take, s_inv, s_wval, s_wid, &s_eff_k, &s_chosen);
+        s_val, s_id, s_take, s_inv, s_wval, s_wid, &s_eff_k, &s_chosen, out_margin);
 }
 
 template <bool Top64>

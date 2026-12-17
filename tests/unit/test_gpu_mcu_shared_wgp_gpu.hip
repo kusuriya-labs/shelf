@@ -213,7 +213,10 @@ void test_embedded_megakernels_audit(shelf_test::TestContext& ctx) {
     inspect_image("qwen4_verify", mcu::gpu_mcu_qwen4_verify_image(),
                   {mcu::kGpuMcuQwen4VerifyRotG4Symbol,
                    mcu::kGpuMcuQwen4VerifyBf16Symbol,
-                   mcu::kGpuMcuQwen4VerifyFp8Symbol},
+                   mcu::kGpuMcuQwen4VerifyFp8Symbol,
+                   mcu::kGpuMcuQwen4VerifyRotG4M5Symbol,
+                   mcu::kGpuMcuQwen4VerifyBf16M5Symbol,
+                   mcu::kGpuMcuQwen4VerifyFp8M5Symbol},
                   128u, true);
     inspect_image("qwen4_mtp_draft", mcu::gpu_mcu_qwen4_mtp_draft_image(),
                   {mcu::kGpuMcuQwen4MtpDraftFp8Symbol}, 128u, true);

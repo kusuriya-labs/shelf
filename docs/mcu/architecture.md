@@ -216,31 +216,35 @@ stateDiagram-v2
 **対象**: 単一 GPU・単一リクエスト（`c=1`）・EXL3-INT8 6 bpw LM Head + Bit3 HeadScreen・KV dtype `ROTG4` / `BF16` / `FP8_E4M3`・128 CTA 協調グリッド。
 **主要ファイル**: `src/shelf/models/qwen4/model/mcu_mtp_verify.hip`, `src/shelf/kernels/fused/qwen4_35b/mcu_verify_megakernel.hip`, `mtp_draft_megakernel.hip`, `micro_fsm_in_wgp_router.h`。
 
-64 ノード・14 バリアントの固定プランを持ち、`SHELF_MCU_MTP=1` は単発 Verify（`PC 46..59`）、`SHELF_MCU_MTP=2` は **Draft → Verify → Accept をホスト介入ゼロで反復する自律ループ**（`PC 0..42`、対応ドラフト数 `drafts ∈ {2, 3}`）を実行する。
+固定プランは 64 ノード、25 バリアントで構成する。単発 Verify は PC 50〜62、自律ループは PC 0〜47 を使い、どちらも PC 63 で終了する。単一要求のサービングでは自律ループで 2〜4 個、単発 Verify で 1〜4 個のドラフトを扱う（明示的な拡幅時は最大 15 ドラフト・16 行まで対応）。2 個目以降のドラフトには同じノード列を繰り返し使う。
 
 ```mermaid
 flowchart TD
-    D0["PC 0: Draft 0 (mtp_draft_fp8)"] --> BG0["PC 1: In-WGP bg0 (Shadow N-gram / 遅延 Rollback / KV Copy / PLE)"]
-    BG0 --> B0{"PC 2: full_skip 成立?"}
-    B0 -->|"Yes"| V["PC 29: Target Verify Megakernel (128 CTA)"]
-    B0 -->|"No"| HS0["PC 3..8: Draft 0 HeadScreen + In-WGP draft0 (DynK / N-gram / Top-2 Tree)"]
-    HS0 --> B1{"PC 9: go_verify?"}
-    B1 -->|"Yes"| V
-    B1 -->|"No"| D1["PC 10..18: Draft 1 + HeadScreen + In-WGP draft1"]
-    D1 --> B2{"PC 19: go_verify?"}
-    B2 -->|"Yes"| V
-    B2 -->|"No"| D2["PC 20..28: Draft 2 + HeadScreen + In-WGP draft2"]
-    D2 --> V
-    V --> HSV["PC 31..36: Verify HeadScreen (rot_prep -> fwd_r4 -> pick -> dedup -> refine_argmax)"]
-    HSV --> ACC["PC 37: In-WGP Accept (Argmax or 制約 Sampling / Top-2 救済 / 出力リング書込)"]
-    ACC --> LB{"PC 38: loop_continue_flag?"}
-    LB -->|"1: 継続"| D0
-    LB -->|"0: 終了"| FIN["PC 39..42: Rollback / GDN Commit / Copy Hidden -> End"]
+    D0["PC 0〜1　最初のドラフトと履歴の更新"] --> B0{"PC 2　全提案を N-gram で確定できるか"}
+    B0 -->|はい| V["PC 29　ターゲットを検証"]
+    B0 -->|いいえ| HS0["PC 3〜8　最初の候補を選択"]
+    HS0 --> B1{"PC 9〜10　次の処理"}
+    B1 -->|再探索| HS0
+    B1 -->|検証| V
+    B1 -->|続行| D1["PC 11〜12　次のドラフトと PLE の準備"]
+    D1 --> HS1["PC 13〜18　候補を選択"]
+    HS1 --> B2{"PC 19〜20　次の処理"}
+    B2 -->|再探索| HS1
+    B2 -->|続行| D1
+    B2 -->|検証| V
+    V --> HSV["PC 31〜36　検証用 HeadScreen"]
+    HSV --> S["PC 37〜41　条件に応じて Multi-WGP でサンプリング"]
+    S --> ACC["PC 42　受理判定と出力"]
+    ACC --> LB{"PC 43　ラウンドを続けるか"}
+    LB -->|はい| D0
+    LB -->|いいえ| FIN["PC 44〜47　ロールバックと GDN の確定"]
 ```
+
+4 行以下の検証（`K=1〜3`）は従来の 4 行専用 Verify（バリアント 0、1、13）と非 WMMA HeadScreen を使い、命令数とレジスタ圧を基準版と同等に保つ。5 行の検証（`K=4`）は 5 行専用 Verify（バリアント 22、23、24：5 行 HC 高速経路と `dotM<5>` を分離搭載）と WMMA HeadScreen（バリアント 17、18）へ動的に切り替える。6〜16 行の拡幅検証（明示的な Shadow N-gram 拡幅または Elastic-K 時）はバッチ Verify 経路（バリアント 19、20、21）と WMMA HeadScreen を選択する。Multi-WGP サンプリングの作業領域は最大 16 行分（`kMcuMultiWgpMaxRows = 16`）を持ち、実際の検証行数とサンプリング条件に従って使う。
 
 自律ループには以下の高速化機構が組み込まれている。
 
-- **Dynamic K（`SHELF_MCU_MTP_DYN_K`）**: `draft0` / `draft1` の HeadScreen 1 位−2 位ロジット差 `margin = bv - bv2` が閾値（`SHELF_MCU_MTP_TH1` 既定 `1.0`、`SHELF_MCU_MTP_TH3` 既定 `3.0`）を下回った場合、無駄な後続ドラフトを打切って即座に Verify へ飛ぶ。
+- **Dynamic K（`SHELF_MCU_MTP_DYN_K`）** は既定で無効。最初のドラフトには `SHELF_MCU_MTP_TH1`（既定 1.0）、以降には `SHELF_MCU_MTP_TH3`（既定 3.0）を使い、上位 2 候補のロジット差が正のしきい値を下回ると検証に移る。Gumbel-Max の乱数を共有するときは Presence Penalty 適用後、温度調整と乱数加算の前に差を求める。同点なら差は 0、`top_k=1` や有効候補が 2 個未満の場合は正の無限大とする。NaN や正の無限大を含む場合は抽出に失敗し、差による打ち切りも行わない。確率サンプリングの [乱数位置](../developer/sampling.md#sample_index) は実際に検証した行数だけ進む。
 - **Verify 裏 Shadow N-gram（`McuShadowNgramState`, `SHELF_MCU_MTP_NGRAM`）**: 16,384 エントリのリングと 16,384 バケット × 4-way の 3-gram / 4-gram ハッシュ表を GPU 上に持ち、`bg0` で前ラウンド確定トークンを取り込み最長一致（最大 16 トークン遡り）を探索する。連続 2 ラウンド全受理で `copy_mode` に入り一致長が閾値以上なら Draft HeadScreen を全スキップ（`full_skip`）、通常時も Draft 1 位と一致すれば残枠を埋める `replace` や Dynamic K 打切り時の `extend` を行う。
 - **低マージン Top-2 ミニツリー Verify（`McuTop2TreeState`, `SHELF_MCU_MTP_TOP2_TREE`）**: 制約サンプリング無効・KV コピー適格・ページ境界制約内かつ `margin` が閾値未満のとき、2 位候補 `tok2` を兄弟葉（`verify_tree_branch_leaf = 1`、RoPE 位置を兄弟と同一化）として Verify へ並べて投入する。1 位が外れて 2 位が的中した場合、Accept 時に `verify_wide_hidden` 行コピー、次ラウンド `bg0`（終了時は即時）での KV 位置コピー、および GDN ping-pong 行マスクで厳密に救済する。
 - **GDN Ping-Pong 遅延コミット・ロールバック・In-WGP PLE Gather**: 2 バンクの ping-pong バッファにより、確定行のみを次ラウンドの Verify メガカーネル冒頭で GDN 再帰状態へ融合コミットする（終了ラウンドのみ `gdn_commit_compact_log` を実行）。GDN conv / QSA / PLE のロールバックと 4-bit コードブック圧縮 N-gram の PLE 展開も継続ラウンドでは `bg0`〜`bg2` の In-WGP 処理に統合されている。
@@ -299,7 +303,7 @@ HC の切り替えには `kQwen4_35bHcFastMaxM` を使う。通常の Verify と
 
 `src/shelf/engine/serve.hip` の `ServeController::Impl::try_mtp_c1_mcu_step` が、サービング中に GPU-MCU MTP と通常／バッチ経路を安全かつ動的に切り替える。
 
-- **発動条件**: 単一 GPU、純粋 `c=1`（`active.size() == 1 && pending_prefill.empty() && inflight.empty()`）、貪欲生成、langmix / logit_bias / 制約なし、残余トークンおよび thinking / prefix capture 境界を満たす場合のみ発動。
+- **発動条件**: 単一 GPU、純粋 `c=1`（`active.size() == 1 && pending_prefill.empty() && inflight.empty()`）、`K ∈ {2, 3, 4}`（自律ループ、単発 Verify は `K ∈ {1..4}`）、Greedy または対応確率サンプリング（Gumbel-Max カップリング・Presence Penalty 含む）、langmix / logit_bias / 非対応制約なし、残余トークンおよび thinking / prefix capture 境界を満たす場合のみ発動。
 - **応答性ガード**: `ScopedMcuMtpBurstGuard` が 1 回の `step()` あたり自律反復回数を `SHELF_MCU_SERVE_MTP_BURST`（既定 8、範囲 1..256）に制限し、`ScopedMcuStopTokensGuard` が thinking 終了トークン等を一時登録して思考境界の踏み越しを防ぐ。
 - **排他と解放ポイント**: 新規リクエスト到着（`c=1 → c≥2`）、Pending Prefill 実行前、リクエスト完了／キャンセル、エラー・フォールバック、非 MTP バッチ実行時（`executor.hip` の `release_resident_mcu_mtp()`）に必ず常駐 FSM を停止・解放する。そのため `SHELF_MCU_MTP=2` と `SHELF_MCU_BATCH_DECODE=1` を同時指定しても同一 Executor 内で相互排他的に共存できる。
 - **異常時の Quarantine**: `stop_mcu_mtp` に失敗した場合は `exit_requested = true` とし、全 active シーケンスを `mark_poisoned()` して隔離、以後の `admit()` を拒否する。
@@ -397,7 +401,7 @@ HC の切り替えには `kQwen4_35bHcFastMaxM` を使う。通常の Verify と
 
 | 環境変数 | 既定値 | 対象・用途 |
 |---|---:|---|
-| `SHELF_MCU_MTP_TH1` / `SHELF_MCU_MTP_TH3` | `1.0` / `3.0` | `SHELF_MCU_MTP_DYN_K` の Draft 0 / Draft 1 マージン閾値 |
+| `SHELF_MCU_MTP_TH1` / `SHELF_MCU_MTP_TH3` | `1.0` / `3.0` | `SHELF_MCU_MTP_DYN_K` の最初のドラフトと、それ以降のドラフトに使うしきい値 |
 | `SHELF_MCU_MTP_NGRAM_MAX_DRAFTS` | 未設定 | 単一要求の Greedy で Shadow による基本 K 超過を明示的に許可する。上限と履歴の扱いは [MTP の契約](../developer/mtp.md) を参照 |
 | `SHELF_MCU_MTP_NGRAM` / `_REP` / `_EXT` / `_FULL` / `SHELF_MCU_NGRAM_STATS` | 未設定（オンライン N-gram に連動） / `6` / `5` / `8` / 未設定 | Shadow N-gram 有効化、replace / extend / full-skip 最小一致長、統計出力 |
 | `SHELF_MCU_MTP_TOP2_TREE` / `SHELF_MCU_TOP2_TH` / `_TH1` / `_PROBE` / `_STATS` | `0` / `1.0` / `2.0` / `0` / 未設定 | Top-2 ミニツリー Verify 有効化、d0 / d1 閾値、プローブ・統計出力 |

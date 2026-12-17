@@ -102,6 +102,12 @@ inline constexpr const char* kGpuMcuQwen4VerifyBf16Symbol =
     "shelf_gpu_mcu_qwen4_35b_verify_bf16";
 inline constexpr const char* kGpuMcuQwen4VerifyFp8Symbol =
     "shelf_gpu_mcu_qwen4_35b_verify_fp8";
+inline constexpr const char* kGpuMcuQwen4VerifyRotG4M5Symbol =
+    "shelf_gpu_mcu_qwen4_35b_verify_rotg4_m5";
+inline constexpr const char* kGpuMcuQwen4VerifyBf16M5Symbol =
+    "shelf_gpu_mcu_qwen4_35b_verify_bf16_m5";
+inline constexpr const char* kGpuMcuQwen4VerifyFp8M5Symbol =
+    "shelf_gpu_mcu_qwen4_35b_verify_fp8_m5";
 inline constexpr const char* kGpuMcuQwen4MtpDraftFp8Symbol =
     "shelf_gpu_mcu_qwen4_35b_mtp_draft_fp8";
 inline constexpr const char* kGpuMcuHeadScreenRotatePrepSymbol =
@@ -459,6 +465,7 @@ struct alignas(16) McuMtpDraftStepArgs {
     uint32_t draft_gumbel_coupling = 0u;
     uint32_t verify_pc = 0xFFFFFFFFu;
     uint32_t verify_var_small = 0u;
+    uint32_t verify_var_m5 = 22u;
     uint32_t verify_var_m16 = 19u;
     uint32_t ngram_max_drafts = 0u;
     uint32_t draft_gumbel_reserved = 0u;

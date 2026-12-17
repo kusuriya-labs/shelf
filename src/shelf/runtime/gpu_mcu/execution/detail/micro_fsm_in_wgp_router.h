@@ -1927,7 +1927,8 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                         if (mb->runtime_bindings != nullptr) {
                             if (a->verify_pc < mb->runtime_binding_count) {
                                 mb->runtime_bindings[a->verify_pc].variant_id = static_cast<uint16_t>(
-                                    cur_rows <= 4u ? a->verify_var_small : a->verify_var_m16);
+                                    cur_rows <= 4u ? a->verify_var_small
+                                                   : (cur_rows == 5u ? a->verify_var_m5 : a->verify_var_m16));
                             }
                             if (a->verify_rot_pc < mb->runtime_binding_count) {
                                 mb->runtime_bindings[a->verify_rot_pc].variant_id = cur_rows <= 4u ? 2u : 17u;
@@ -2013,12 +2014,14 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
     __shared__ uint32_t s_hot_miss;
     __shared__ uint32_t s_eff_step;
     __shared__ int32_t s_coupled_tok;
+    __shared__ float s_coupled_margin;
     if (tid == 0u) {
         s_go_verify = 0u;
         s_cur_drafts = 1u;
         s_tree_leaf = 0u;
         s_hot_miss = 0u;
         s_coupled_tok = -1;
+        s_coupled_margin = INFINITY;
         s_eff_step = (a->step_idx == 0u)
             ? 0u
             : ((a->step_idx == 5u) ? 2u : (a->loop_step_ptr != nullptr ? *a->loop_step_ptr : 1u));
@@ -2051,7 +2054,7 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
             ds_c->stochastic.temperature, ds_c->stochastic.top_p, ds_c->stochastic.min_p,
             ds_c->stochastic.top_k, ds_c->stochastic.seed, row_sidx, pres_pen,
             ds_c->presence_bitset, ds_c->presence_bitset_words,
-            a->verify_tokens_dev + 1u, eff_step);
+            a->verify_tokens_dev + 1u, eff_step, &s_coupled_margin);
         if (tid == 0u) s_coupled_tok = ctok;
         __syncthreads();
     }
@@ -2075,7 +2078,8 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
         float dbv = -INFINITY;
         int32_t dbi = INT32_MAX;
         if (use_coupled_draft) {
-            bv = 0.0f;
+            bv = s_coupled_margin;
+            bv2 = 0.0f;
             bi = (s_coupled_tok >= 0) ? s_coupled_tok : INT32_MAX;
         } else {
             for (uint32_t i = tid; i < n; i += 32u) {
@@ -2245,7 +2249,7 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                     if (a->elastic_margin_thresh <= 0.0f || margin < a->elastic_margin_thresh) {
                         go_verify = 1u;
                     }
-                } else if (!use_coupled_draft && a->dyn_k_enabled != 0u && a->margin_thresh > 0.0f &&
+                } else if (a->dyn_k_enabled != 0u && a->margin_thresh > 0.0f &&
                            margin < a->margin_thresh) {
                     go_verify = 1u;
                 }
@@ -2360,7 +2364,8 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                     if (mb->runtime_bindings != nullptr) {
                         if (a->verify_pc < mb->runtime_binding_count) {
                             mb->runtime_bindings[a->verify_pc].variant_id = static_cast<uint16_t>(
-                                (cur_rows <= 4u || tree_leaf != 0u) ? a->verify_var_small : a->verify_var_m16);
+                                cur_rows <= 4u ? a->verify_var_small
+                                               : ((cur_rows == 5u || tree_leaf != 0u) ? a->verify_var_m5 : a->verify_var_m16));
                         }
                         if (a->verify_rot_pc < mb->runtime_binding_count) {
                             mb->runtime_bindings[a->verify_rot_pc].variant_id = cur_rows <= 4u ? 2u : 17u;

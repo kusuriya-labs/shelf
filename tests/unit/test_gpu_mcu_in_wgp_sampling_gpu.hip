@@ -8,6 +8,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -52,13 +53,18 @@ __global__ __launch_bounds__(256) void test_in_wgp_screened_gumbel_kernel(
     uint32_t presence_bitset_words,
     const int32_t* spec_tokens,
     uint32_t spec_count,
-    int32_t* out_tok) {
+    int32_t* out_tok,
+    float* out_margin) {
+    float margin = -1.0f;
     const int32_t tok = smp::in_wgp_sample_screened_topk_gumbel_wgp(
         row_logits, vocab_size, block_ids, num_blocks,
         temperature, top_p, min_p, top_k, seed, sample_index,
         presence_penalty, presence_bitset, presence_bitset_words,
-        spec_tokens, spec_count);
-    if (threadIdx.x == 0u) *out_tok = tok;
+        spec_tokens, spec_count, &margin);
+    if (threadIdx.x == 0u) {
+        *out_tok = tok;
+        if (out_margin != nullptr) *out_margin = margin;
+    }
 }
 
 std::vector<std::string> build_test_json_vocab(uint32_t vocab_size) {
@@ -447,7 +453,7 @@ int main() {
                 (void)hipMalloc(&d_uc, sizeof(uint32_t));
                 (void)hipMalloc(&d_ring, kRingLen * sizeof(int32_t));
                 (void)hipMalloc(&d_bitset, 8u * sizeof(uint32_t));
-                (void)hipMalloc(&d_cand, 4u * kBlocks * 128u * sizeof(float));
+                (void)hipMalloc(&d_cand, 6u * kBlocks * 128u * sizeof(float));
                 (void)hipMalloc(&d_tr, dfa.transitions.size() * sizeof(uint32_t));
                 (void)hipMalloc(&d_t2c, dfa.token_to_class.size() * sizeof(uint16_t));
 
@@ -522,10 +528,11 @@ int main() {
                 ctx.check(fsm.configure(cfg).ok(), "FSM configure succeeds");
                 ctx.check(fsm.start().ok(), "FSM start succeeds");
 
-                auto run_fsm_accept = [&](uint32_t epoch,
-                                          const std::vector<int32_t>& vtok,
-                                          const std::vector<float>& cand_all,
-                                          const smp::InWgpSamplingState& s_cfg) {
+                auto run_fsm_accept_k = [&](uint32_t epoch,
+                                            uint32_t drafts_k,
+                                            const std::vector<int32_t>& vtok,
+                                            const std::vector<float>& cand_all,
+                                            const smp::InWgpSamplingState& s_cfg) {
                     (void)hipMemcpy(d_vtok, vtok.data(), vtok.size() * sizeof(int32_t), hipMemcpyHostToDevice);
                     (void)hipMemcpy(d_cand, cand_all.data(), cand_all.size() * sizeof(float), hipMemcpyHostToDevice);
                     (void)hipMemcpy(d_samp, &s_cfg, sizeof(s_cfg), hipMemcpyHostToDevice);
@@ -535,8 +542,8 @@ int main() {
                     acc.refine_max_id = d_rmax_i;
                     acc.unique_count = d_uc;
                     acc.output = d_acc_out;
-                    acc.drafts = 2u;
-                    acc.max_drafts = 2u;
+                    acc.drafts = drafts_k;
+                    acc.max_drafts = drafts_k;
                     acc.max_unique = kBlocks;
                     acc.remaining_tokens = 16u;
                     acc.stop_token_count = 1u;
@@ -546,7 +553,7 @@ int main() {
                     (void)hipMemcpy(d_acc, &acc, sizeof(acc), hipMemcpyHostToDevice);
                     (void)hipDeviceSynchronize();
 
-                    h_sig[3] = 3u;
+                    h_sig[3] = drafts_k + 1u;
                     h_sig[4] = 0u;
                     h_sig[5] = kNodes;
                     h_sig[6] = 0u;
@@ -555,6 +562,12 @@ int main() {
                     while (std::atomic_ref<uint32_t>(h_sig[1]).load(std::memory_order_acquire) != epoch) {
                         if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5)) break;
                     }
+                };
+                auto run_fsm_accept = [&](uint32_t epoch,
+                                          const std::vector<int32_t>& vtok,
+                                          const std::vector<float>& cand_all,
+                                          const smp::InWgpSamplingState& s_cfg) {
+                    run_fsm_accept_k(epoch, 2u, vtok, cand_all, s_cfg);
                 };
 
                 smp::InWgpSamplingState s_cfg{};
@@ -619,6 +632,49 @@ int main() {
                 ctx.check(h_sig[2] == 0u && h_acc_out->fallback_to_host == 0u &&
                               h_acc_out->accepted_drafts == 2u && fsm.external_epoch_seen() == 3u,
                           "FSM monotonic restart executes epoch=3 cleanly without epoch reset");
+
+                {
+                    smp::InWgpSamplingState k4_cfg{};
+                    k4_cfg.layout.lds_budget_bytes = 131072u;
+                    k4_cfg.layout.history_ring_len = kRingLen;
+                    k4_cfg.layout.penalty_table_entries = 256u;
+                    k4_cfg.layout.scratch_bytes = 4096u;
+                    k4_cfg.presence.presence_penalty = 1.5f;
+                    k4_cfg.stochastic.temperature = 0.7f;
+                    k4_cfg.stochastic.top_p = 0.80f;
+                    k4_cfg.stochastic.top_k = 20u;
+                    k4_cfg.stochastic.seed = 20261217ull;
+                    k4_cfg.stochastic.sample_index = 100ull;
+                    k4_cfg.host_fallback_enabled = 1u;
+                    k4_cfg.in_wgp_execution_allowed = 1u;
+                    k4_cfg.vocab_size = kVocab;
+                    k4_cfg.history_ring = d_ring;
+                    k4_cfg.history_ring_len = kRingLen;
+                    k4_cfg.presence_bitset = d_bitset;
+                    k4_cfg.presence_bitset_words = 8u;
+                    k4_cfg.cand_logits = d_cand;
+                    k4_cfg.max_rows = 5u;
+                    k4_cfg.max_unique = kBlocks;
+
+                    (void)hipMemset(d_bitset, 0, 8u * sizeof(uint32_t));
+                    std::vector<float> cand_k4(5u * kVocab, -20.0f);
+                    const std::array<int32_t, 5> expected_k4{10, 20, 30, 40, 50};
+                    for (uint32_t r = 0u; r < 5u; ++r) {
+                        cand_k4[r * kVocab + static_cast<uint32_t>(expected_k4[r])] = 12.0f;
+                        if (r == 4u) {
+                            cand_k4[r * kVocab + 40u] = 13.0f;
+                        }
+                    }
+                    const std::vector<int32_t> vtok_k4{5, 10, 20, 30, 40};
+                    run_fsm_accept_k(4u, 4u, vtok_k4, cand_k4, k4_cfg);
+                    ctx.check(h_sig[2] == 0u && h_acc_out->fallback_to_host == 0u &&
+                                  h_acc_out->accepted_drafts == 4u && h_acc_out->committed == 5u &&
+                                  h_acc_out->emitted_count == 5u &&
+                                  h_acc_out->emitted[0] == 10 && h_acc_out->emitted[1] == 20 &&
+                                  h_acc_out->emitted[2] == 30 && h_acc_out->emitted[3] == 40 &&
+                                  h_acc_out->emitted[4] == 50,
+                              "FSM InWgpMtpAccept K=4 (5 rows) stochastic+presence accepts 4 drafts and penalizes 4th spec token");
+                }
 
                 {
                     smp::InWgpSamplingState stoch_s{};
@@ -825,20 +881,22 @@ int main() {
         const std::array<int32_t, kBlks> h_blks{0, 2, 3, 5, 7, 8, 9, 11, 13, 15};
         std::vector<uint32_t> h_bits(kWords, 0u);
         smp::presence_bitset_set(h_bits.data(), kWords, kV, 256);
-        const std::array<int32_t, 2> h_spec{257, 640};
+        const std::array<int32_t, 4> h_spec{257, 640, 128, 384};
 
         float* d_logits = nullptr;
         int32_t* d_blks = nullptr;
         uint32_t* d_bits = nullptr;
         int32_t* d_spec = nullptr;
         int32_t* d_out = nullptr;
+        float* d_margin = nullptr;
         ctx.check(hipMalloc(&d_logits, kV * sizeof(float)) == hipSuccess &&
                   hipMalloc(&d_blks, kBlks * sizeof(int32_t)) == hipSuccess &&
                   hipMalloc(&d_bits, kWords * sizeof(uint32_t)) == hipSuccess &&
                   hipMalloc(&d_spec, h_spec.size() * sizeof(int32_t)) == hipSuccess &&
-                  hipMalloc(&d_out, sizeof(int32_t)) == hipSuccess,
+                  hipMalloc(&d_out, sizeof(int32_t)) == hipSuccess &&
+                  hipMalloc(&d_margin, sizeof(float)) == hipSuccess,
                   "screened gumbel gpu alloc");
-        if (d_logits && d_blks && d_bits && d_spec && d_out) {
+        if (d_logits && d_blks && d_bits && d_spec && d_out && d_margin) {
             ctx.check(hipMemcpy(d_logits, h_logits.data(), kV * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
                       hipMemcpy(d_blks, h_blks.data(), kBlks * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess &&
                       hipMemcpy(d_bits, h_bits.data(), kWords * sizeof(uint32_t), hipMemcpyHostToDevice) == hipSuccess &&
@@ -846,35 +904,75 @@ int main() {
                       "screened gumbel gpu upload");
 
             bool parity_ok = true;
-            for (uint32_t k : {1u, 20u, 32u, 33u, 64u}) {
-                for (float pp : {0.0f, 1.5f}) {
-                    hipLaunchKernelGGL(
-                        test_in_wgp_screened_gumbel_kernel, dim3(1), dim3(256), 0, nullptr,
-                        d_logits, kV, d_blks, kBlks, 0.85f, 0.90f, 0.02f, k,
-                        77777ull, 19ull, pp, d_bits, kWords, d_spec, 2u, d_out);
-                    int32_t gpu_tok = -99;
-                    ctx.check(hipGetLastError() == hipSuccess && hipDeviceSynchronize() == hipSuccess &&
-                              hipMemcpy(&gpu_tok, d_out, sizeof(int32_t), hipMemcpyDeviceToHost) == hipSuccess,
-                              "screened gumbel gpu launch and readback");
-                    const int32_t cpu_tok = smp::in_wgp_sample_screened_topk_gumbel_cpu(
-                        h_logits.data(), kV, h_blks.data(), kBlks,
-                        0.85f, 0.90f, 0.02f, k, 77777ull, 19ull,
-                        pp, h_bits.data(), kWords, h_spec.data(), 2u);
-                    if (gpu_tok != cpu_tok || cpu_tok < 0) {
-                        std::fprintf(stderr, "screened gumbel mismatch: k=%u pp=%.2f gpu=%d cpu=%d\n",
-                                     k, pp, gpu_tok, cpu_tok);
-                        parity_ok = false;
+            auto check_margin = [&](uint32_t blocks, uint32_t k, float pp, float expected, bool valid) {
+                ctx.check(hipMemcpy(d_logits, h_logits.data(), kV * sizeof(float), hipMemcpyHostToDevice) == hipSuccess,
+                          "screened margin upload");
+                hipLaunchKernelGGL(
+                    test_in_wgp_screened_gumbel_kernel, dim3(1), dim3(256), 0, nullptr,
+                    d_logits, kV, d_blks, blocks, 1.0f, 1.0f, 0.0f, k,
+                    77777ull, 19ull, pp, d_bits, kWords, d_spec, 4u, d_out, d_margin);
+                int32_t token = -99;
+                float margin = -1.0f;
+                ctx.check(hipGetLastError() == hipSuccess && hipDeviceSynchronize() == hipSuccess &&
+                              hipMemcpy(&token, d_out, sizeof(token), hipMemcpyDeviceToHost) == hipSuccess &&
+                              hipMemcpy(&margin, d_margin, sizeof(margin), hipMemcpyDeviceToHost) == hipSuccess &&
+                              (valid ? (token == 384 || token == 7) : token == -1) && margin == expected,
+                          "screened margin and candidate validity");
+            };
+            const auto saved_logits = h_logits;
+            std::fill(h_logits.begin(), h_logits.end(), -INFINITY);
+            check_margin(0u, 20u, 0.0f, INFINITY, false);
+            check_margin(kBlks, 20u, 0.0f, INFINITY, false);
+            h_logits[384] = 6.0f;
+            check_margin(kBlks, 20u, 0.0f, INFINITY, true);
+            h_logits[7] = 6.0f;
+            check_margin(kBlks, 1u, 0.0f, INFINITY, true);
+            check_margin(kBlks, 20u, 0.0f, 0.0f, true);
+            check_margin(kBlks, 64u, 1.5f, 1.5f, true);
+            h_logits[7] = 4.0f;
+            check_margin(kBlks, 20u, 1.5f, 0.5f, true);
+            h_logits[640] = NAN;
+            check_margin(kBlks, 20u, 0.0f, INFINITY, false);
+            h_logits[640] = INFINITY;
+            check_margin(kBlks, 64u, 0.0f, INFINITY, false);
+            h_logits = saved_logits;
+            ctx.check(hipMemcpy(d_logits, h_logits.data(), kV * sizeof(float), hipMemcpyHostToDevice) == hipSuccess,
+                      "restore screened logits");
+            for (uint32_t scnt : {2u, 3u, 4u}) {
+                for (uint32_t k : {1u, 20u, 32u, 33u, 64u}) {
+                    for (float pp : {0.0f, 1.5f}) {
+                        hipLaunchKernelGGL(
+                            test_in_wgp_screened_gumbel_kernel, dim3(1), dim3(256), 0, nullptr,
+                            d_logits, kV, d_blks, kBlks, 0.85f, 0.90f, 0.02f, k,
+                            77777ull, 19ull, pp, d_bits, kWords, d_spec, scnt, d_out, d_margin);
+                        int32_t gpu_tok = -99;
+                        float gpu_margin = -1.0f;
+                        ctx.check(hipGetLastError() == hipSuccess && hipDeviceSynchronize() == hipSuccess &&
+                                  hipMemcpy(&gpu_tok, d_out, sizeof(int32_t), hipMemcpyDeviceToHost) == hipSuccess &&
+                                  hipMemcpy(&gpu_margin, d_margin, sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+                                  "screened gumbel gpu launch and readback");
+                        const int32_t cpu_tok = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+                            h_logits.data(), kV, h_blks.data(), kBlks,
+                            0.85f, 0.90f, 0.02f, k, 77777ull, 19ull,
+                            pp, h_bits.data(), kWords, h_spec.data(), scnt);
+                        if (gpu_tok != cpu_tok || cpu_tok < 0 ||
+                            (k == 1u ? !std::isinf(gpu_margin) : (!std::isfinite(gpu_margin) || gpu_margin < 0.0f))) {
+                            std::fprintf(stderr, "screened gumbel mismatch: scnt=%u k=%u pp=%.2f gpu=%d cpu=%d margin=%.4f\n",
+                                         scnt, k, pp, gpu_tok, cpu_tok, gpu_margin);
+                            parity_ok = false;
+                        }
                     }
                 }
             }
             ctx.check(parity_ok,
-                      "in_wgp_sample_screened_topk_gumbel_wgp matches CPU bit-exact for K=1,20,32,33,64");
+                      "in_wgp_sample_screened_topk_gumbel_wgp matches CPU bit-exact for spec_count=2,3,4 K=1,20,32,33,64 and valid margin");
         }
         if (d_logits) (void)hipFree(d_logits);
         if (d_blks) (void)hipFree(d_blks);
         if (d_bits) (void)hipFree(d_bits);
         if (d_spec) (void)hipFree(d_spec);
         if (d_out) (void)hipFree(d_out);
+        if (d_margin) (void)hipFree(d_margin);
     }
 
     return ctx.finish("test_gpu_mcu_in_wgp_sampling_gpu");

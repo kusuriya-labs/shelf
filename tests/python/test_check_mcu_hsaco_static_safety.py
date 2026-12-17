@@ -212,6 +212,7 @@ amdhsa.kernels:
         arch = checker.ARCH_PROFILES["gfx1201"]
         for sym in (
             "shelf_gpu_mcu_qwen4_35b_verify_rotg4",
+            "shelf_gpu_mcu_qwen4_35b_verify_rotg4_m5",
             "shelf_gpu_mcu_qwen4_35b_mtp_draft_fp8",
             "shelf_gpu_mcu_qwen4_35b_batch_decode_single_rotg4",
             "shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4",
@@ -330,6 +331,29 @@ amdhsa.kernels:
             r"if \(mcu_control_predicate\(target_pc <= pc\)\)\s*\{\s*"
             r"ctx.region_seq = 0u;\s*\}\s*pc = target_pc;",
         )
+
+    def test_verify_m5_split_residency(self):
+        arch = checker.ARCH_PROFILES["gfx1201"]
+        for sym in (
+            "shelf_gpu_mcu_qwen4_35b_verify_rotg4_m5",
+            "shelf_gpu_mcu_qwen4_35b_verify_bf16_m5",
+            "shelf_gpu_mcu_qwen4_35b_verify_fp8_m5",
+        ):
+            req = checker.infer_residency_requirement(
+                sym, arch, label="gpu_mcu_qwen4_verify.elf.hsaco"
+            )
+            self.assertIsNotNone(req, sym)
+            self.assertEqual(req.mode, "shared_and_isolated", sym)
+            self.assertEqual(req.required_ctas, 128, sym)
+            self.assertEqual(req.isolated_required_ctas, 124, sym)
+            viols_ok, _ = checker.check_kernel_residency_and_spills(
+                make_meta(sym, vgpr=120, lds=12360), arch, req=req
+            )
+            self.assertEqual(viols_ok, [], sym)
+            viols_bad, _ = checker.check_kernel_residency_and_spills(
+                make_meta(sym, vgpr=128, lds=12360), arch, req=req
+            )
+            self.assertTrue(len(viols_bad) > 0, sym)
 
 
 if __name__ == "__main__":
