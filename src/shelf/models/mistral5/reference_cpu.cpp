@@ -4,6 +4,7 @@
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <shelf/quantization/mxfp4/mxfp4.h>
 #include <shelf/quantization/mxfp8/mxfp8.h>
+#include <shelf/runtime/spec_sampling_coupling.h>
 
 #include <algorithm>
 #include <cmath>
@@ -1655,6 +1656,1111 @@ Result<std::vector<float>> forward_sharded_cpu(
             1u, ranks[r].tp.local_vocab_size, D, false);
     }
     return full_logits;
+}
+
+namespace {
+
+void causal_conv1d_silu_stateful_cpu(
+    const float* input,
+    const float* weight,
+    std::vector<float>& conv_state,
+    float* output,
+    std::uint32_t rows,
+    std::uint32_t channels,
+    std::uint32_t kernel_size,
+    std::array<std::vector<float>, kGdpSnapshotSlots>* snapshots) {
+    const std::uint32_t hist = kernel_size > 1u ? (kernel_size - 1u) : 0u;
+    const std::uint32_t hist_stride = hist > 0u ? hist : 1u;
+    for (std::uint32_t t = 0u; t < rows; ++t) {
+        for (std::uint32_t c = 0u; c < channels; ++c) {
+            const float* w = weight + static_cast<std::size_t>(c) * kernel_size;
+            float* st = conv_state.data() + static_cast<std::size_t>(c) * hist_stride;
+            const float x = input[static_cast<std::size_t>(t) * channels + c];
+            float y = w[kernel_size - 1u] * x;
+            for (std::uint32_t j = 0u; j < hist; ++j) {
+                y += w[j] * st[j];
+            }
+            output[static_cast<std::size_t>(t) * channels + c] = bf16_roundtrip(silu_f32(y));
+            if (hist > 0u) {
+                for (std::uint32_t j = 0u; j + 1u < hist; ++j) {
+                    st[j] = st[j + 1u];
+                }
+                st[hist - 1u] = bf16_roundtrip(x);
+            }
+        }
+        if (snapshots != nullptr && t < kGdpSnapshotSlots) {
+            (*snapshots)[t] = conv_state;
+        }
+    }
+}
+
+void gdp_recurrence_stateful_cpu(
+    const float* q,
+    const float* k,
+    const float* v,
+    const float* log_decay,
+    const float* beta,
+    std::vector<float>& ssm_state,
+    float* output,
+    std::uint32_t rows,
+    std::uint32_t num_heads,
+    std::uint32_t qk_head_dim,
+    std::uint32_t v_head_dim,
+    std::uint32_t num_householder,
+    std::array<std::vector<float>, kGdpSnapshotSlots>* snapshots) {
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(qk_head_dim));
+    const float l2_eps = 1e-6f;
+    for (std::uint32_t t = 0u; t < rows; ++t) {
+        for (std::uint32_t h = 0u; h < num_heads; ++h) {
+            float* s_h = ssm_state.data() + static_cast<std::size_t>(h) * v_head_dim * qk_head_dim;
+            const float decay = std::exp(log_decay[static_cast<std::size_t>(t) * num_heads + h]);
+            for (std::size_t i = 0u; i < static_cast<std::size_t>(v_head_dim) * qk_head_dim; ++i) {
+                s_h[i] *= decay;
+            }
+            const std::size_t k_base = (static_cast<std::size_t>(t) * num_heads + h) * num_householder * qk_head_dim;
+            const std::size_t v_base = (static_cast<std::size_t>(t) * num_heads + h) * num_householder * v_head_dim;
+            const std::size_t b_base = (static_cast<std::size_t>(t) * num_heads + h) * num_householder;
+            std::vector<float> kh(qk_head_dim);
+            for (std::uint32_t u = 0u; u < num_householder; ++u) {
+                const float* ku = k + k_base + static_cast<std::size_t>(u) * qk_head_dim;
+                float ksq = 0.0f;
+                for (std::uint32_t d = 0u; d < qk_head_dim; ++d) ksq += ku[d] * ku[d];
+                const float inv = 1.0f / std::sqrt(ksq + l2_eps);
+                for (std::uint32_t d = 0u; d < qk_head_dim; ++d) kh[d] = ku[d] * inv;
+                const float b = beta[b_base + u];
+                for (std::uint32_t vi = 0u; vi < v_head_dim; ++vi) {
+                    float* s_row = s_h + static_cast<std::size_t>(vi) * qk_head_dim;
+                    float sk = 0.0f;
+                    for (std::uint32_t d = 0u; d < qk_head_dim; ++d) sk += s_row[d] * kh[d];
+                    const float delta = b * (v[v_base + static_cast<std::size_t>(u) * v_head_dim + vi] - sk);
+                    for (std::uint32_t d = 0u; d < qk_head_dim; ++d) s_row[d] += delta * kh[d];
+                }
+            }
+            const float* q_row = q + (static_cast<std::size_t>(t) * num_heads + h) * qk_head_dim;
+            float qsq = 0.0f;
+            for (std::uint32_t d = 0u; d < qk_head_dim; ++d) qsq += q_row[d] * q_row[d];
+            const float qinv = (1.0f / std::sqrt(qsq + l2_eps)) * q_scale;
+            for (std::uint32_t vi = 0u; vi < v_head_dim; ++vi) {
+                const float* s_row = s_h + static_cast<std::size_t>(vi) * qk_head_dim;
+                float out_v = 0.0f;
+                for (std::uint32_t d = 0u; d < qk_head_dim; ++d) out_v += s_row[d] * (q_row[d] * qinv);
+                output[(static_cast<std::size_t>(t) * num_heads + h) * v_head_dim + vi] = bf16_roundtrip(out_v);
+            }
+        }
+        if (snapshots != nullptr && t < kGdpSnapshotSlots) {
+            (*snapshots)[t] = ssm_state;
+        }
+    }
+}
+
+void run_sparse_mqa_layer_stateful_cpu(
+    const std::vector<RankCheckpoint>& ranks,
+    const std::vector<const SparseMqaHostWeights*>& attn_per_rank,
+    const std::vector<std::vector<float>>& min_in_per_rank,
+    std::vector<std::vector<float>>& rank_k_cache,
+    std::vector<std::vector<float>>& rank_v_cache,
+    std::vector<std::vector<float>>& rank_dsa_k_cache,
+    const DsaConfig& dsa_cfg,
+    bool simulate_fp8_kv_layer,
+    std::uint32_t base_pos,
+    std::uint32_t rows,
+    bool dcp_enabled,
+    std::uint32_t dcp_page_size,
+    std::vector<std::vector<float>>& mixer_out) {
+    const std::size_t tp_size = ranks.size();
+    const Mistral5Config& cfg = ranks[0].config;
+    const std::uint32_t D = cfg.dim;
+    const std::uint32_t dcp_world = dcp_enabled ? static_cast<std::uint32_t>(tp_size) : 1u;
+    const bool use_dcp = dcp_enabled && tp_size > 1u;
+    const std::uint32_t kv_heads = ranks[0].tp.local_attn_kv_heads;
+    const std::uint32_t kv_dim = kv_heads * cfg.head_dim;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+    const bool has_indexer = attn_per_rank[0]->has_indexer && dsa_cfg.enabled;
+    const std::uint32_t topk = std::min(dsa_cfg.topk, base_pos + rows);
+
+    if (use_dcp) {
+        const std::uint32_t full_q_heads = cfg.n_heads;
+        std::vector<float> full_q(static_cast<std::size_t>(rows) * full_q_heads * cfg.head_dim, 0.0f);
+        std::vector<float> dq_all, dw_all;
+
+        for (std::size_t r = 0u; r < tp_size; ++r) {
+            const auto& a = *attn_per_rank[r];
+            const auto& tp = ranks[r].tp;
+            const std::uint32_t q_dim = tp.local_attn_heads * cfg.head_dim;
+            std::vector<float> q_loc(static_cast<std::size_t>(rows) * q_dim);
+            std::vector<float> k_new(static_cast<std::size_t>(rows) * kv_dim);
+            std::vector<float> v_new(static_cast<std::size_t>(rows) * kv_dim);
+            matmul_f32(min_in_per_rank[r].data(), decode_host_mat(a.wq).data(), q_loc.data(), rows, q_dim, D, true);
+            matmul_f32(min_in_per_rank[r].data(), decode_host_mat(a.wk).data(), k_new.data(), rows, kv_dim, D, true);
+            matmul_f32(min_in_per_rank[r].data(), decode_host_mat(a.wv).data(), v_new.data(), rows, kv_dim, D, true);
+
+            for (std::uint32_t t = 0u; t < rows; ++t) {
+                std::copy_n(
+                    q_loc.data() + static_cast<std::size_t>(t) * q_dim, q_dim,
+                    full_q.data() + (static_cast<std::size_t>(t) * full_q_heads + tp.attn_head_offset) * cfg.head_dim);
+                const std::uint32_t gpos = base_pos + t;
+                if (dcp_page_owner(gpos, dcp_world, dcp_page_size) == static_cast<std::uint32_t>(r)) {
+                    const std::uint32_t lslot = dcp_local_slot(gpos, dcp_world, dcp_page_size);
+                    if (simulate_fp8_kv_layer && cfg.head_dim == 256u) {
+                        for (std::uint32_t kh = 0u; kh < kv_heads; ++kh) {
+                            const std::size_t off = (static_cast<std::size_t>(t) * kv_heads + kh) * cfg.head_dim;
+                            simulate_fp8_kv_row(k_new, off, cfg.head_dim);
+                            simulate_fp8_kv_row(v_new, off, cfg.head_dim);
+                        }
+                    }
+                    std::copy_n(k_new.data() + static_cast<std::size_t>(t) * kv_dim, kv_dim,
+                                rank_k_cache[r].data() + static_cast<std::size_t>(lslot) * kv_dim);
+                    std::copy_n(v_new.data() + static_cast<std::size_t>(t) * kv_dim, kv_dim,
+                                rank_v_cache[r].data() + static_cast<std::size_t>(lslot) * kv_dim);
+                }
+            }
+
+            if (has_indexer) {
+                const auto& idx = a.indexer;
+                std::vector<float> dk(static_cast<std::size_t>(rows) * dsa_cfg.head_dim);
+                std::vector<float> dkn(static_cast<std::size_t>(rows) * dsa_cfg.head_dim);
+                matmul_f32(min_in_per_rank[r].data(), decode_host_mat(idx.wk).data(), dk.data(), rows, dsa_cfg.head_dim, D, true);
+                layernorm_cpu(dk.data(), decode_host_vec(idx.k_norm_weight).data(),
+                              decode_host_vec(idx.k_norm_bias).data(), dkn.data(), rows, dsa_cfg.head_dim, dsa_cfg.norm_eps);
+                for (std::uint32_t t = 0u; t < rows; ++t) {
+                    const std::uint32_t gpos = base_pos + t;
+                    if (dcp_page_owner(gpos, dcp_world, dcp_page_size) == static_cast<std::uint32_t>(r)) {
+                        const std::uint32_t lslot = dcp_local_slot(gpos, dcp_world, dcp_page_size);
+                        std::copy_n(dkn.data() + static_cast<std::size_t>(t) * dsa_cfg.head_dim,
+                                    dsa_cfg.head_dim,
+                                    rank_dsa_k_cache[r].data() + static_cast<std::size_t>(lslot) * dsa_cfg.head_dim);
+                    }
+                }
+                if (r == 0u) {
+                    std::vector<float> qn(static_cast<std::size_t>(rows) * D);
+                    dq_all.resize(static_cast<std::size_t>(rows) * dsa_cfg.n_heads * dsa_cfg.head_dim);
+                    dw_all.resize(static_cast<std::size_t>(rows) * dsa_cfg.n_heads);
+                    layernorm_cpu(min_in_per_rank[r].data(), decode_host_vec(idx.q_input_norm_weight).data(),
+                                  decode_host_vec(idx.q_input_norm_bias).data(), qn.data(), rows, D, dsa_cfg.norm_eps);
+                    matmul_f32(qn.data(), decode_host_mat(idx.wq_b).data(), dq_all.data(), rows, dsa_cfg.n_heads * dsa_cfg.head_dim, D, true);
+                    matmul_f32(min_in_per_rank[r].data(), decode_host_mat(idx.weights_proj).data(), dw_all.data(), rows, dsa_cfg.n_heads, D, true);
+                }
+            }
+        }
+
+        std::vector<std::vector<std::int32_t>> rank_owned_slots;
+        std::vector<std::vector<std::uint32_t>> rank_owned_counts;
+        if (has_indexer) {
+            dsa_dcp_distributed_topk_cpu(
+                dq_all.data(), dw_all.data(), rank_dsa_k_cache, base_pos, rows,
+                dsa_cfg.n_heads, dsa_cfg.head_dim, topk, dcp_world, dcp_page_size,
+                rank_owned_slots, rank_owned_counts);
+        }
+
+        std::vector<std::vector<float>> rank_partial_o(
+            tp_size, std::vector<float>(static_cast<std::size_t>(rows) * full_q_heads * cfg.head_dim, 0.0f));
+        std::vector<std::vector<float>> rank_partial_lse(
+            tp_size, std::vector<float>(static_cast<std::size_t>(rows) * full_q_heads,
+                                        -std::numeric_limits<float>::infinity()));
+
+        for (std::size_t r = 0u; r < tp_size; ++r) {
+            for (std::uint32_t t = 0u; t < rows; ++t) {
+                const std::uint32_t cnt = has_indexer
+                    ? rank_owned_counts[r][t]
+                    : dcp_local_valid_len(base_pos + t + 1u, static_cast<std::uint32_t>(r), dcp_world, dcp_page_size);
+                if (cnt == 0u) continue;
+                for (std::uint32_t qh = 0u; qh < full_q_heads; ++qh) {
+                    const std::uint32_t kh = (qh * kv_heads) / full_q_heads;
+                    const float* qp = full_q.data() + (static_cast<std::size_t>(t) * full_q_heads + qh) * cfg.head_dim;
+                    std::vector<float> logits_m(cnt, 0.0f);
+                    float max_l = -std::numeric_limits<float>::infinity();
+                    for (std::uint32_t m = 0u; m < cnt; ++m) {
+                        const std::uint32_t ls = has_indexer
+                            ? static_cast<std::uint32_t>(rank_owned_slots[r][static_cast<std::size_t>(t) * topk + m])
+                            : m;
+                        const float* kp = rank_k_cache[r].data() + (static_cast<std::size_t>(ls) * kv_heads + kh) * cfg.head_dim;
+                        float dot = 0.0f;
+                        for (std::uint32_t d = 0u; d < cfg.head_dim; ++d) dot += qp[d] * kp[d];
+                        logits_m[m] = dot * scale;
+                        max_l = std::max(max_l, logits_m[m]);
+                    }
+                    float sum_e = 0.0f;
+                    for (std::uint32_t m = 0u; m < cnt; ++m) {
+                        logits_m[m] = std::exp(logits_m[m] - max_l);
+                        sum_e += logits_m[m];
+                    }
+                    float* op = rank_partial_o[r].data() + (static_cast<std::size_t>(t) * full_q_heads + qh) * cfg.head_dim;
+                    for (std::uint32_t m = 0u; m < cnt; ++m) {
+                        const float p = logits_m[m] / sum_e;
+                        const std::uint32_t ls = has_indexer
+                            ? static_cast<std::uint32_t>(rank_owned_slots[r][static_cast<std::size_t>(t) * topk + m])
+                            : m;
+                        const float* vp = rank_v_cache[r].data() + (static_cast<std::size_t>(ls) * kv_heads + kh) * cfg.head_dim;
+                        for (std::uint32_t d = 0u; d < cfg.head_dim; ++d) op[d] += p * vp[d];
+                    }
+                    rank_partial_lse[r][static_cast<std::size_t>(t) * full_q_heads + qh] =
+                        max_l + std::log(sum_e);
+                }
+            }
+        }
+
+        std::vector<std::vector<float>> rank_local_attn;
+        dcp_online_softmax_lse_merge_cpu(
+            rank_partial_o, rank_partial_lse, rows, full_q_heads, cfg.head_dim, dcp_world,
+            rank_local_attn);
+        for (std::size_t r = 0u; r < tp_size; ++r) {
+            const auto& a = *attn_per_rank[r];
+            const std::uint32_t q_dim = ranks[r].tp.local_attn_heads * cfg.head_dim;
+            matmul_f32(rank_local_attn[r].data(), decode_host_mat(a.wo).data(), mixer_out[r].data(), rows, D, q_dim, true);
+        }
+    } else {
+        for (std::size_t r = 0u; r < tp_size; ++r) {
+            const auto& a = *attn_per_rank[r];
+            const auto& tp = ranks[r].tp;
+            const std::uint32_t q_dim = tp.local_attn_heads * cfg.head_dim;
+            std::vector<float> q(static_cast<std::size_t>(rows) * q_dim);
+            std::vector<float> k_new(static_cast<std::size_t>(rows) * kv_dim);
+            std::vector<float> v_new(static_cast<std::size_t>(rows) * kv_dim);
+            matmul_f32(min_in_per_rank[r].data(), decode_host_mat(a.wq).data(), q.data(), rows, q_dim, D, true);
+            matmul_f32(min_in_per_rank[r].data(), decode_host_mat(a.wk).data(), k_new.data(), rows, kv_dim, D, true);
+            matmul_f32(min_in_per_rank[r].data(), decode_host_mat(a.wv).data(), v_new.data(), rows, kv_dim, D, true);
+
+            for (std::uint32_t t = 0u; t < rows; ++t) {
+                if (simulate_fp8_kv_layer && cfg.head_dim == 256u) {
+                    for (std::uint32_t kh = 0u; kh < kv_heads; ++kh) {
+                        const std::size_t off = (static_cast<std::size_t>(t) * kv_heads + kh) * cfg.head_dim;
+                        simulate_fp8_kv_row(k_new, off, cfg.head_dim);
+                        simulate_fp8_kv_row(v_new, off, cfg.head_dim);
+                    }
+                }
+                const std::uint32_t pos = base_pos + t;
+                std::copy_n(k_new.data() + static_cast<std::size_t>(t) * kv_dim, kv_dim,
+                            rank_k_cache[r].data() + static_cast<std::size_t>(pos) * kv_dim);
+                std::copy_n(v_new.data() + static_cast<std::size_t>(t) * kv_dim, kv_dim,
+                            rank_v_cache[r].data() + static_cast<std::size_t>(pos) * kv_dim);
+            }
+
+            std::vector<float> idx_scores;
+            std::vector<std::int32_t> topk_idx;
+            std::vector<std::uint32_t> topk_cnt;
+            if (has_indexer) {
+                const auto& idx = a.indexer;
+                std::vector<float> qn(static_cast<std::size_t>(rows) * D);
+                std::vector<float> dq(static_cast<std::size_t>(rows) * dsa_cfg.n_heads * dsa_cfg.head_dim);
+                std::vector<float> dk(static_cast<std::size_t>(rows) * dsa_cfg.head_dim);
+                std::vector<float> dkn(static_cast<std::size_t>(rows) * dsa_cfg.head_dim);
+                std::vector<float> dw(static_cast<std::size_t>(rows) * dsa_cfg.n_heads);
+                layernorm_cpu(min_in_per_rank[r].data(), decode_host_vec(idx.q_input_norm_weight).data(),
+                              decode_host_vec(idx.q_input_norm_bias).data(), qn.data(), rows, D, dsa_cfg.norm_eps);
+                matmul_f32(qn.data(), decode_host_mat(idx.wq_b).data(), dq.data(), rows, dsa_cfg.n_heads * dsa_cfg.head_dim, D, true);
+                matmul_f32(min_in_per_rank[r].data(), decode_host_mat(idx.wk).data(), dk.data(), rows, dsa_cfg.head_dim, D, true);
+                layernorm_cpu(dk.data(), decode_host_vec(idx.k_norm_weight).data(),
+                              decode_host_vec(idx.k_norm_bias).data(), dkn.data(), rows, dsa_cfg.head_dim, dsa_cfg.norm_eps);
+                matmul_f32(min_in_per_rank[r].data(), decode_host_mat(idx.weights_proj).data(), dw.data(), rows, dsa_cfg.n_heads, D, true);
+                for (std::uint32_t t = 0u; t < rows; ++t) {
+                    const std::uint32_t pos = base_pos + t;
+                    std::copy_n(dkn.data() + static_cast<std::size_t>(t) * dsa_cfg.head_dim,
+                                dsa_cfg.head_dim,
+                                rank_dsa_k_cache[r].data() + static_cast<std::size_t>(pos) * dsa_cfg.head_dim);
+                }
+                dsa_scores_and_topk(dq.data(), dw.data(), rank_dsa_k_cache[r].data(), base_pos, rows,
+                                    dsa_cfg.n_heads, dsa_cfg.head_dim, topk,
+                                    idx_scores, topk_idx, topk_cnt);
+            }
+
+            std::vector<float> attn_out(static_cast<std::size_t>(rows) * q_dim, 0.0f);
+            for (std::uint32_t t = 0u; t < rows; ++t) {
+                const std::uint32_t cnt = has_indexer ? topk_cnt[t] : (base_pos + t + 1u);
+                for (std::uint32_t qh = 0u; qh < tp.local_attn_heads; ++qh) {
+                    const std::uint32_t kh = (qh * kv_heads) / tp.local_attn_heads;
+                    const float* qp = q.data() + (static_cast<std::size_t>(t) * tp.local_attn_heads + qh) * cfg.head_dim;
+                    std::vector<float> logits_m(cnt, 0.0f);
+                    float max_l = -std::numeric_limits<float>::infinity();
+                    for (std::uint32_t m = 0u; m < cnt; ++m) {
+                        const std::uint32_t pos = has_indexer
+                            ? static_cast<std::uint32_t>(topk_idx[static_cast<std::size_t>(t) * topk + m])
+                            : m;
+                        const float* kp = rank_k_cache[r].data() + (static_cast<std::size_t>(pos) * kv_heads + kh) * cfg.head_dim;
+                        float dot = 0.0f;
+                        for (std::uint32_t d = 0u; d < cfg.head_dim; ++d) dot += qp[d] * kp[d];
+                        logits_m[m] = dot * scale;
+                        max_l = std::max(max_l, logits_m[m]);
+                    }
+                    float sum_e = 0.0f;
+                    for (std::uint32_t m = 0u; m < cnt; ++m) {
+                        logits_m[m] = std::exp(logits_m[m] - max_l);
+                        sum_e += logits_m[m];
+                    }
+                    float* op = attn_out.data() + (static_cast<std::size_t>(t) * tp.local_attn_heads + qh) * cfg.head_dim;
+                    for (std::uint32_t m = 0u; m < cnt; ++m) {
+                        const float p = logits_m[m] / sum_e;
+                        const std::uint32_t pos = has_indexer
+                            ? static_cast<std::uint32_t>(topk_idx[static_cast<std::size_t>(t) * topk + m])
+                            : m;
+                        const float* vp = rank_v_cache[r].data() + (static_cast<std::size_t>(pos) * kv_heads + kh) * cfg.head_dim;
+                        for (std::uint32_t d = 0u; d < cfg.head_dim; ++d) op[d] += p * vp[d];
+                    }
+                    for (std::uint32_t d = 0u; d < cfg.head_dim; ++d) op[d] = bf16_roundtrip(op[d]);
+                }
+            }
+            matmul_f32(attn_out.data(), decode_host_mat(a.wo).data(), mixer_out[r].data(), rows, D, q_dim, true);
+        }
+    }
+    all_reduce_rank_buffers(mixer_out);
+}
+
+void run_latent_moe_layer_cpu(
+    const std::vector<RankCheckpoint>& ranks,
+    const std::vector<const LatentMoeHostWeights*>& moe_per_rank,
+    const std::vector<std::vector<float>>& fin_per_rank,
+    const std::vector<std::vector<float>>& shortcut_in_per_rank,
+    std::uint32_t rows,
+    std::vector<std::vector<float>>& shared_out,
+    std::vector<std::vector<float>>& routed_out) {
+    const std::size_t tp_size = ranks.size();
+    const Mistral5Config& cfg = ranks[0].config;
+    const std::uint32_t D = cfg.dim;
+    const std::uint32_t LD = cfg.moe.expert_latent_dim;
+    const std::uint32_t K = cfg.moe.num_experts_per_tok;
+
+    std::vector<std::vector<float>> latent_acc(tp_size, std::vector<float>(static_cast<std::size_t>(rows) * LD, 0.0f));
+    shared_out.assign(tp_size, std::vector<float>(static_cast<std::size_t>(rows) * D, 0.0f));
+    routed_out.assign(tp_size, std::vector<float>(static_cast<std::size_t>(rows) * D, 0.0f));
+
+    for (std::size_t r = 0u; r < tp_size; ++r) {
+        const auto& m = *moe_per_rank[r];
+        const auto& tp = ranks[r].tp;
+        const float* router_in = m.has_shortcut ? shortcut_in_per_rank[r].data() : fin_per_rank[r].data();
+        std::vector<float> r_logits(static_cast<std::size_t>(rows) * cfg.moe.num_experts, 0.0f);
+        matmul_f32(router_in, decode_host_mat(m.gate).data(), r_logits.data(), rows, cfg.moe.num_experts, D, false);
+        std::vector<float> rb;
+        if (cfg.moe.use_load_balancing_bias) rb = decode_host_vec(m.router_biases);
+        std::vector<std::int32_t> topk_ids(static_cast<std::size_t>(rows) * K, 0);
+        std::vector<float> topk_w(static_cast<std::size_t>(rows) * K, 0.0f);
+        router_sigmoid_topk(
+            r_logits.data(), rb.empty() ? nullptr : rb.data(),
+            topk_ids.data(), topk_w.data(), rows,
+            cfg.moe.num_experts, K, cfg.moe.routed_scale, cfg.moe.router_bias_space);
+
+        std::vector<float> latent_in(static_cast<std::size_t>(rows) * LD, 0.0f);
+        matmul_f32(router_in, decode_host_mat(m.down_proj).data(), latent_in.data(), rows, LD, D, true);
+
+        std::vector<float> ew1, ew2;
+        std::vector<float> e_mid(tp.local_expert_hidden, 0.0f);
+        std::vector<float> e_out(LD, 0.0f);
+        for (std::uint32_t t = 0u; t < rows; ++t) {
+            for (std::uint32_t k_i = 0u; k_i < K; ++k_i) {
+                const std::uint32_t eid = static_cast<std::uint32_t>(topk_ids[static_cast<std::size_t>(t) * K + k_i]);
+                const float wt = topk_w[static_cast<std::size_t>(t) * K + k_i];
+                if (m.routed.format == RoutedExpertFormat::Exl3Int8) {
+                    dequantize_exl3_expert_matrix_cpu(m.routed.w1_exl3, eid, ew1);
+                    dequantize_exl3_expert_matrix_cpu(m.routed.w2_exl3, eid, ew2);
+                } else {
+                    dequant_expert_matrix(m.routed.w1_mxfp4, eid, ew1);
+                    dequant_expert_matrix(m.routed.w2_mxfp4, eid, ew2);
+                }
+                matmul_f32(latent_in.data() + static_cast<std::size_t>(t) * LD, ew1.data(), e_mid.data(), 1u, tp.local_expert_hidden, LD, true);
+                clamped_squared_relu(e_mid.data(), e_mid.data(), e_mid.size(), cfg.squared_relu_tanh_clamp_scale);
+                matmul_f32(e_mid.data(), ew2.data(), e_out.data(), 1u, LD, tp.local_expert_hidden, true);
+                for (std::uint32_t d = 0u; d < LD; ++d) {
+                    latent_acc[r][static_cast<std::size_t>(t) * LD + d] += wt * e_out[d];
+                }
+            }
+            for (std::uint32_t d = 0u; d < LD; ++d) {
+                latent_acc[r][static_cast<std::size_t>(t) * LD + d] =
+                    bf16_roundtrip(latent_acc[r][static_cast<std::size_t>(t) * LD + d]);
+            }
+        }
+
+        std::vector<float> s_mid(static_cast<std::size_t>(rows) * tp.local_shared_hidden);
+        matmul_f32(fin_per_rank[r].data(), decode_host_mat(m.shared_w1).data(), s_mid.data(), rows, tp.local_shared_hidden, D, true);
+        clamped_squared_relu(s_mid.data(), s_mid.data(), s_mid.size(), cfg.squared_relu_tanh_clamp_scale);
+        matmul_f32(s_mid.data(), decode_host_mat(m.shared_w2).data(), shared_out[r].data(), rows, D, tp.local_shared_hidden, true);
+    }
+
+    all_reduce_rank_buffers(latent_acc);
+    all_reduce_rank_buffers(shared_out);
+
+    for (std::size_t r = 0u; r < tp_size; ++r) {
+        const auto& m = *moe_per_rank[r];
+        std::vector<float> l_normed = latent_acc[r];
+        if (cfg.moe.expert_latent_rms_norm) {
+            rmsnorm_cpu(latent_acc[r].data(), decode_host_vec(m.latent_norm).data(),
+                        l_normed.data(), rows, LD, cfg.norm_eps);
+        }
+        matmul_f32(l_normed.data(), decode_host_mat(m.up_proj).data(), routed_out[r].data(), rows, D, LD, true);
+    }
+}
+
+}  // namespace
+
+ShardedCpuState make_sharded_cpu_state(
+    const std::vector<RankCheckpoint>& ranks,
+    std::uint32_t max_seq_len,
+    bool simulate_fp8_kv,
+    bool dcp_enabled,
+    std::uint32_t dcp_page_size) {
+    ShardedCpuState st{};
+    if (ranks.empty()) return st;
+    const Mistral5Config& cfg = ranks[0].config;
+    const std::size_t tp_size = ranks.size();
+    st.max_seq_len = max_seq_len;
+    st.dcp_enabled = dcp_enabled && (tp_size > 1u);
+    st.dcp_world = st.dcp_enabled ? static_cast<std::uint32_t>(tp_size) : 1u;
+    st.dcp_page_size = dcp_page_size;
+    st.local_max_seq_len = st.dcp_enabled
+        ? dcp_local_max_seq_len(max_seq_len, st.dcp_world, dcp_page_size)
+        : max_seq_len;
+    st.simulate_fp8_kv = simulate_fp8_kv;
+
+    st.gdp_ssm.resize(tp_size);
+    st.gdp_q_conv.resize(tp_size);
+    st.gdp_k_conv.resize(tp_size);
+    st.gdp_v_conv.resize(tp_size);
+    st.gdp_ssm_snap.resize(tp_size);
+    st.gdp_q_conv_snap.resize(tp_size);
+    st.gdp_k_conv_snap.resize(tp_size);
+    st.gdp_v_conv_snap.resize(tp_size);
+    st.mqa_k.resize(tp_size);
+    st.mqa_v.resize(tp_size);
+    st.dsa_k.resize(tp_size);
+    st.mtp_mqa_k.resize(tp_size);
+    st.mtp_mqa_v.resize(tp_size);
+    st.mtp_dsa_k.resize(tp_size);
+
+    const std::uint32_t hist = cfg.gdp.conv_kernel_size > 1u ? (cfg.gdp.conv_kernel_size - 1u) : 1u;
+    const DsaConfig& mdsa = cfg.mtp.dsa.enabled ? cfg.mtp.dsa : cfg.dsa;
+
+    for (std::size_t r = 0u; r < tp_size; ++r) {
+        const auto& tp = ranks[r].tp;
+        if (cfg.gdp.enabled && cfg.num_gdp_layers > 0u) {
+            const std::size_t ssm_n = static_cast<std::size_t>(tp.local_gdp_v_heads) * cfg.gdp.v_head_dim * cfg.gdp.qk_head_dim;
+            const std::size_t q_n = static_cast<std::size_t>(tp.local_gdp_qk_heads) * cfg.gdp.qk_head_dim * hist;
+            const std::size_t k_n = q_n * cfg.gdp.num_householder;
+            const std::size_t v_n = static_cast<std::size_t>(tp.local_gdp_v_heads) * cfg.gdp.num_householder * cfg.gdp.v_head_dim * hist;
+            st.gdp_ssm[r].assign(cfg.num_gdp_layers, std::vector<float>(ssm_n, 0.0f));
+            st.gdp_q_conv[r].assign(cfg.num_gdp_layers, std::vector<float>(q_n, 0.0f));
+            st.gdp_k_conv[r].assign(cfg.num_gdp_layers, std::vector<float>(k_n, 0.0f));
+            st.gdp_v_conv[r].assign(cfg.num_gdp_layers, std::vector<float>(v_n, 0.0f));
+            st.gdp_ssm_snap[r].resize(cfg.num_gdp_layers);
+            st.gdp_q_conv_snap[r].resize(cfg.num_gdp_layers);
+            st.gdp_k_conv_snap[r].resize(cfg.num_gdp_layers);
+            st.gdp_v_conv_snap[r].resize(cfg.num_gdp_layers);
+        }
+        if (cfg.num_attn_layers > 0u) {
+            const std::size_t kv_n = static_cast<std::size_t>(st.local_max_seq_len) * tp.local_attn_kv_heads * cfg.head_dim;
+            st.mqa_k[r].assign(cfg.num_attn_layers, std::vector<float>(kv_n, 0.0f));
+            st.mqa_v[r].assign(cfg.num_attn_layers, std::vector<float>(kv_n, 0.0f));
+            if (cfg.dsa.enabled) {
+                st.dsa_k[r].assign(cfg.num_attn_layers,
+                    std::vector<float>(static_cast<std::size_t>(st.local_max_seq_len) * cfg.dsa.head_dim, 0.0f));
+            }
+        }
+        if (ranks[r].mtp.loaded && !ranks[r].mtp.layers.empty()) {
+            const std::size_t n_mtp = ranks[r].mtp.layers.size();
+            const std::size_t kv_n = static_cast<std::size_t>(st.local_max_seq_len) * tp.local_attn_kv_heads * cfg.head_dim;
+            st.mtp_mqa_k[r].assign(n_mtp, std::vector<float>(kv_n, 0.0f));
+            st.mtp_mqa_v[r].assign(n_mtp, std::vector<float>(kv_n, 0.0f));
+            if (mdsa.enabled) {
+                st.mtp_dsa_k[r].assign(n_mtp,
+                    std::vector<float>(static_cast<std::size_t>(st.local_max_seq_len) * mdsa.head_dim, 0.0f));
+            }
+        }
+    }
+    return st;
+}
+
+Result<TargetStepCpuOutput> step_target_sharded_cpu(
+    const std::vector<RankCheckpoint>& ranks,
+    ShardedCpuState& state,
+    std::span<const std::int32_t> token_ids,
+    bool record_gdp_snapshots) {
+    if (ranks.empty() || token_ids.empty()) {
+        return Status::invalid_argument("mistral5: empty ranks or tokens", __FILE__, __LINE__);
+    }
+    const Mistral5Config& cfg = ranks[0].config;
+    const std::size_t tp_size = ranks.size();
+    const std::uint32_t rows = static_cast<std::uint32_t>(token_ids.size());
+    const std::uint32_t base_pos = state.seq_len;
+    if (base_pos + rows > state.max_seq_len) {
+        return Status::invalid_argument("mistral5: cpu state exceeds max_seq_len", __FILE__, __LINE__);
+    }
+    const std::uint32_t D = cfg.dim;
+    const std::uint32_t S = cfg.num_streams();
+
+    std::vector<std::vector<float>> residual_streams(
+        tp_size, std::vector<float>(static_cast<std::size_t>(rows) * S * D, 0.0f));
+    const std::vector<float> emb = decode_host_mat(ranks[0].tok_embeddings);
+    for (std::uint32_t t = 0u; t < rows; ++t) {
+        const std::uint32_t tok = static_cast<std::uint32_t>(token_ids[t]);
+        if (tok >= cfg.vocab_size) {
+            return Status::invalid_argument("mistral5: token out of range", __FILE__, __LINE__);
+        }
+        for (std::size_t r = 0u; r < tp_size; ++r) {
+            for (std::uint32_t s = 0u; s < S; ++s) {
+                std::copy_n(
+                    emb.data() + static_cast<std::size_t>(tok) * D, D,
+                    residual_streams[r].data() + (static_cast<std::size_t>(t) * S + s) * D);
+            }
+        }
+    }
+
+    for (std::size_t bi = 0u; bi < cfg.blocks.size(); ++bi) {
+        const BlockSpec& spec = cfg.blocks[bi];
+        std::vector<std::vector<float>> shortcut_in(tp_size);
+        if (spec.ffn == FfnKind::LatentShortcutMoE) {
+            for (std::size_t r = 0u; r < tp_size; ++r) {
+                shortcut_in[r].resize(static_cast<std::size_t>(rows) * D);
+                const auto& m = ranks[r].blocks[bi].moe;
+                auto rl = decode_host_vec(m.shortcut_reader_logit);
+                auto pn = decode_host_vec(m.shortcut_pre_norm);
+                wide_residual_read_rms(
+                    residual_streams[r].data(), rl.data(), pn.data(),
+                    shortcut_in[r].data(), rows, D, S, cfg.norm_eps);
+            }
+        }
+
+        if (spec.mixer == MixerKind::Gdp) {
+            const std::size_t gi = static_cast<std::size_t>(spec.gdp_state_index);
+            std::vector<std::vector<float>> mixer_out(
+                tp_size, std::vector<float>(static_cast<std::size_t>(rows) * D, 0.0f));
+            for (std::size_t r = 0u; r < tp_size; ++r) {
+                const auto& g = ranks[r].blocks[bi].gdp;
+                const auto& tp = ranks[r].tp;
+                auto rl = decode_host_vec(g.connection.read_logit);
+                auto an = decode_host_vec(g.attention_norm);
+                std::vector<float> min_in(static_cast<std::size_t>(rows) * D);
+                wide_residual_read_rms(
+                    residual_streams[r].data(), rl.data(), an.data(),
+                    min_in.data(), rows, D, S, cfg.norm_eps);
+
+                const std::uint32_t q_dim = tp.local_gdp_qk_heads * cfg.gdp.qk_head_dim;
+                const std::uint32_t k_dim = q_dim * cfg.gdp.num_householder;
+                const std::uint32_t o_dim = tp.local_gdp_v_heads * cfg.gdp.v_head_dim;
+                const std::uint32_t v_dim = o_dim * cfg.gdp.num_householder;
+                const std::uint32_t vh = tp.local_gdp_v_heads;
+                const std::uint32_t nh = cfg.gdp.num_householder;
+
+                std::vector<float> q(rows * q_dim), k(rows * k_dim), v(rows * v_dim);
+                std::vector<float> gate(rows * o_dim), d_log(rows * vh), b_log(rows * vh * nh);
+                matmul_f32(min_in.data(), decode_host_mat(g.wq).data(), q.data(), rows, q_dim, D, true);
+                matmul_f32(min_in.data(), decode_host_mat(g.wk).data(), k.data(), rows, k_dim, D, true);
+                matmul_f32(min_in.data(), decode_host_mat(g.wv).data(), v.data(), rows, v_dim, D, true);
+                matmul_f32(min_in.data(), decode_host_mat(g.wo_gate).data(), gate.data(), rows, o_dim, D, true);
+                matmul_f32(min_in.data(), decode_host_mat(g.w_decay).data(), d_log.data(), rows, vh, D, true);
+                matmul_f32(min_in.data(), decode_host_mat(g.w_beta).data(), b_log.data(), rows, vh * nh, D, true);
+
+                std::vector<float> qc(rows * q_dim), kc(rows * k_dim), vc(rows * v_dim);
+                causal_conv1d_silu_stateful_cpu(
+                    q.data(), decode_host_mat(g.q_conv1d).data(), state.gdp_q_conv[r][gi], qc.data(),
+                    rows, q_dim, cfg.gdp.conv_kernel_size,
+                    record_gdp_snapshots ? &state.gdp_q_conv_snap[r][gi] : nullptr);
+                causal_conv1d_silu_stateful_cpu(
+                    k.data(), decode_host_mat(g.k_conv1d).data(), state.gdp_k_conv[r][gi], kc.data(),
+                    rows, k_dim, cfg.gdp.conv_kernel_size,
+                    record_gdp_snapshots ? &state.gdp_k_conv_snap[r][gi] : nullptr);
+                causal_conv1d_silu_stateful_cpu(
+                    v.data(), decode_host_mat(g.v_conv1d).data(), state.gdp_v_conv[r][gi], vc.data(),
+                    rows, v_dim, cfg.gdp.conv_kernel_size,
+                    record_gdp_snapshots ? &state.gdp_v_conv_snap[r][gi] : nullptr);
+
+                auto a_log = decode_host_vec(g.a_log);
+                auto dt_bias = decode_host_vec(g.dt_bias);
+                std::vector<float> log_decay(rows * vh, 0.0f);
+                std::vector<float> beta(rows * vh * nh, 0.0f);
+                for (std::uint32_t t = 0u; t < rows; ++t) {
+                    for (std::uint32_t h = 0u; h < vh; ++h) {
+                        const float dec_in = d_log[t * vh + h] + dt_bias[h];
+                        const float sp = dec_in <= 20.0f ? std::log(1.0f + std::exp(dec_in)) : dec_in;
+                        float ld = -std::exp(a_log[h]) * sp;
+                        if (cfg.gdp.decay_lower_bound.has_value() && ld < *cfg.gdp.decay_lower_bound) {
+                            ld = *cfg.gdp.decay_lower_bound;
+                        }
+                        log_decay[t * vh + h] = ld;
+                        for (std::uint32_t u = 0u; u < nh; ++u) {
+                            beta[(t * vh + h) * nh + u] = sigmoid_f32(b_log[(t * vh + h) * nh + u]);
+                        }
+                    }
+                }
+
+                std::vector<float> rec_out(rows * o_dim, 0.0f);
+                gdp_recurrence_stateful_cpu(
+                    qc.data(), kc.data(), vc.data(), log_decay.data(), beta.data(),
+                    state.gdp_ssm[r][gi], rec_out.data(),
+                    rows, vh, cfg.gdp.qk_head_dim, cfg.gdp.v_head_dim, nh,
+                    record_gdp_snapshots ? &state.gdp_ssm_snap[r][gi] : nullptr);
+
+                auto on_w = decode_host_vec(g.o_norm);
+                std::vector<float> normed_o(rows * o_dim, 0.0f);
+                for (std::uint32_t t = 0u; t < rows; ++t) {
+                    for (std::uint32_t h = 0u; h < vh; ++h) {
+                        const std::size_t base = (static_cast<std::size_t>(t) * vh + h) * cfg.gdp.v_head_dim;
+                        float sum_sq = 0.0f;
+                        for (std::uint32_t d = 0u; d < cfg.gdp.v_head_dim; ++d) {
+                            const float gd = rec_out[base + d] * silu_f32(gate[base + d]);
+                            normed_o[base + d] = gd;
+                            sum_sq += gd * gd;
+                        }
+                        const float inv = 1.0f / std::sqrt(sum_sq / static_cast<float>(cfg.gdp.v_head_dim) + cfg.norm_eps);
+                        for (std::uint32_t d = 0u; d < cfg.gdp.v_head_dim; ++d) {
+                            normed_o[base + d] = bf16_roundtrip(
+                                normed_o[base + d] * inv * on_w[static_cast<std::size_t>(h) * cfg.gdp.v_head_dim + d]);
+                        }
+                    }
+                }
+                matmul_f32(normed_o.data(), decode_host_mat(g.wo).data(), mixer_out[r].data(), rows, D, o_dim, true);
+            }
+            all_reduce_rank_buffers(mixer_out);
+            for (std::size_t r = 0u; r < tp_size; ++r) {
+                const auto& g = ranks[r].blocks[bi].gdp;
+                auto wl = decode_host_vec(g.connection.write_logit);
+                auto retl = decode_host_vec(g.connection.retention_logit);
+                wide_residual_write(
+                    residual_streams[r].data(), mixer_out[r].data(), nullptr,
+                    wl.data(), retl.data(), cfg.wide_residual.max_forget, rows, D, S);
+            }
+        } else if (spec.mixer == MixerKind::SparseMqa) {
+            const std::size_t ai = static_cast<std::size_t>(spec.attn_state_index);
+            std::vector<const SparseMqaHostWeights*> attn_ptrs(tp_size);
+            std::vector<std::vector<float>> min_in(tp_size, std::vector<float>(static_cast<std::size_t>(rows) * D));
+            std::vector<std::vector<float>> rk(tp_size), rv(tp_size), rdk(tp_size);
+            for (std::size_t r = 0u; r < tp_size; ++r) {
+                attn_ptrs[r] = &ranks[r].blocks[bi].attn;
+                auto rl = decode_host_vec(attn_ptrs[r]->connection.read_logit);
+                auto an = decode_host_vec(attn_ptrs[r]->attention_norm);
+                wide_residual_read_rms(
+                    residual_streams[r].data(), rl.data(), an.data(),
+                    min_in[r].data(), rows, D, S, cfg.norm_eps);
+                rk[r] = std::move(state.mqa_k[r][ai]);
+                rv[r] = std::move(state.mqa_v[r][ai]);
+                if (cfg.dsa.enabled) rdk[r] = std::move(state.dsa_k[r][ai]);
+            }
+            std::vector<std::vector<float>> mixer_out(
+                tp_size, std::vector<float>(static_cast<std::size_t>(rows) * D, 0.0f));
+            run_sparse_mqa_layer_stateful_cpu(
+                ranks, attn_ptrs, min_in, rk, rv, rdk, cfg.dsa,
+                state.simulate_fp8_kv && cfg.dsa.fp8_kv_cache,
+                base_pos, rows, state.dcp_enabled, state.dcp_page_size, mixer_out);
+            for (std::size_t r = 0u; r < tp_size; ++r) {
+                state.mqa_k[r][ai] = std::move(rk[r]);
+                state.mqa_v[r][ai] = std::move(rv[r]);
+                if (cfg.dsa.enabled) state.dsa_k[r][ai] = std::move(rdk[r]);
+                const auto& a = ranks[r].blocks[bi].attn;
+                auto wl = decode_host_vec(a.connection.write_logit);
+                auto retl = decode_host_vec(a.connection.retention_logit);
+                wide_residual_write(
+                    residual_streams[r].data(), mixer_out[r].data(), nullptr,
+                    wl.data(), retl.data(), cfg.wide_residual.max_forget, rows, D, S);
+            }
+        }
+
+        if (spec.ffn == FfnKind::Dense) {
+            std::vector<std::vector<float>> ffn_out(
+                tp_size, std::vector<float>(static_cast<std::size_t>(rows) * D, 0.0f));
+            for (std::size_t r = 0u; r < tp_size; ++r) {
+                const auto& f = ranks[r].blocks[bi].dense_ffn;
+                const auto& tp = ranks[r].tp;
+                auto rl = decode_host_vec(f.connection.read_logit);
+                auto fn = decode_host_vec(f.ffn_norm);
+                std::vector<float> fin(rows * D);
+                wide_residual_read_rms(
+                    residual_streams[r].data(), rl.data(), fn.data(),
+                    fin.data(), rows, D, S, cfg.norm_eps);
+                std::vector<float> mid(rows * tp.local_dense_hidden);
+                matmul_f32(fin.data(), decode_host_mat(f.w1).data(), mid.data(), rows, tp.local_dense_hidden, D, true);
+                clamped_squared_relu(mid.data(), mid.data(), mid.size(), cfg.squared_relu_tanh_clamp_scale);
+                matmul_f32(mid.data(), decode_host_mat(f.w2).data(), ffn_out[r].data(), rows, D, tp.local_dense_hidden, true);
+            }
+            all_reduce_rank_buffers(ffn_out);
+            for (std::size_t r = 0u; r < tp_size; ++r) {
+                const auto& f = ranks[r].blocks[bi].dense_ffn;
+                auto wl = decode_host_vec(f.connection.write_logit);
+                auto retl = decode_host_vec(f.connection.retention_logit);
+                wide_residual_write(
+                    residual_streams[r].data(), ffn_out[r].data(), nullptr,
+                    wl.data(), retl.data(), cfg.wide_residual.max_forget, rows, D, S);
+            }
+        } else if (spec.ffn == FfnKind::LatentMoE || spec.ffn == FfnKind::LatentShortcutMoE) {
+            std::vector<const LatentMoeHostWeights*> moe_ptrs(tp_size);
+            std::vector<std::vector<float>> fin(tp_size, std::vector<float>(static_cast<std::size_t>(rows) * D));
+            for (std::size_t r = 0u; r < tp_size; ++r) {
+                moe_ptrs[r] = &ranks[r].blocks[bi].moe;
+                auto rl = decode_host_vec(moe_ptrs[r]->connection.read_logit);
+                auto fn = decode_host_vec(moe_ptrs[r]->ffn_norm);
+                wide_residual_read_rms(
+                    residual_streams[r].data(), rl.data(), fn.data(),
+                    fin[r].data(), rows, D, S, cfg.norm_eps);
+            }
+            std::vector<std::vector<float>> shared_out, routed_out;
+            run_latent_moe_layer_cpu(ranks, moe_ptrs, fin, shortcut_in, rows, shared_out, routed_out);
+            for (std::size_t r = 0u; r < tp_size; ++r) {
+                const auto& m = ranks[r].blocks[bi].moe;
+                auto wl = decode_host_vec(m.connection.write_logit);
+                auto retl = decode_host_vec(m.connection.retention_logit);
+                wide_residual_write(
+                    residual_streams[r].data(), shared_out[r].data(), routed_out[r].data(),
+                    wl.data(), retl.data(), cfg.wide_residual.max_forget, rows, D, S);
+            }
+        }
+    }
+
+    TargetStepCpuOutput out{};
+    out.wide_readout.assign(static_cast<std::size_t>(rows) * D, 0.0f);
+    out.all_logits.assign(static_cast<std::size_t>(rows) * cfg.vocab_size, 0.0f);
+
+    // Save raw wide_residual_readout (before norm.weight) for MTP depth 1!
+    {
+        auto wr = decode_host_vec(ranks[0].wide_readout_logit);
+        for (std::uint32_t t = 0u; t < rows; ++t) {
+            const float* row_base = residual_streams[0].data() + static_cast<std::size_t>(t) * S * D;
+            for (std::uint32_t d = 0u; d < D; ++d) {
+                float mix = 0.0f;
+                if (cfg.wide_residual.enabled && S > 1u) {
+                    for (std::uint32_t s = 0u; s < S; ++s) {
+                        mix += sigmoid_f32(wr[s]) * row_base[static_cast<std::size_t>(s) * D + d];
+                    }
+                } else {
+                    mix = row_base[d];
+                }
+                out.wide_readout[static_cast<std::size_t>(t) * D + d] = bf16_roundtrip(mix);
+            }
+        }
+    }
+
+    for (std::size_t r = 0u; r < tp_size; ++r) {
+        auto wr = decode_host_vec(ranks[r].wide_readout_logit);
+        auto fn = decode_host_vec(ranks[r].final_norm);
+        std::vector<float> final_h(static_cast<std::size_t>(rows) * D, 0.0f);
+        wide_residual_read_rms(
+            residual_streams[r].data(), wr.data(), fn.data(),
+            final_h.data(), rows, D, S, cfg.norm_eps);
+        std::vector<float> local_logits(static_cast<std::size_t>(rows) * ranks[r].tp.local_vocab_size, 0.0f);
+        matmul_f32(
+            final_h.data(), decode_host_mat(ranks[r].output_weight).data(),
+            local_logits.data(), rows, ranks[r].tp.local_vocab_size, D, false);
+        for (std::uint32_t t = 0u; t < rows; ++t) {
+            std::copy_n(
+                local_logits.data() + static_cast<std::size_t>(t) * ranks[r].tp.local_vocab_size,
+                ranks[r].tp.local_vocab_size,
+                out.all_logits.data() + static_cast<std::size_t>(t) * cfg.vocab_size + ranks[r].tp.vocab_offset);
+        }
+    }
+
+    state.seq_len = base_pos + rows;
+    return out;
+}
+
+void commit_verify_state_cpu(
+    ShardedCpuState& state,
+    std::uint32_t base_pos,
+    std::uint32_t total_rows,
+    std::uint32_t accepted_drafts) {
+    if (accepted_drafts + 1u < total_rows && accepted_drafts < kGdpSnapshotSlots) {
+        for (std::size_t r = 0u; r < state.gdp_ssm.size(); ++r) {
+            for (std::size_t gi = 0u; gi < state.gdp_ssm[r].size(); ++gi) {
+                state.gdp_ssm[r][gi] = state.gdp_ssm_snap[r][gi][accepted_drafts];
+                state.gdp_q_conv[r][gi] = state.gdp_q_conv_snap[r][gi][accepted_drafts];
+                state.gdp_k_conv[r][gi] = state.gdp_k_conv_snap[r][gi][accepted_drafts];
+                state.gdp_v_conv[r][gi] = state.gdp_v_conv_snap[r][gi][accepted_drafts];
+            }
+        }
+    }
+    state.seq_len = base_pos + accepted_drafts + 1u;
+}
+
+Result<MtpStepCpuOutput> step_mtp_sharded_cpu(
+    const std::vector<RankCheckpoint>& ranks,
+    ShardedCpuState& state,
+    std::span<const std::int32_t> token_ids,
+    const float* h_prev,
+    bool compute_last_logits) {
+    if (ranks.empty() || !ranks[0].mtp.loaded || token_ids.empty() || h_prev == nullptr) {
+        return Status::invalid_argument("mistral5: invalid MTP CPU step inputs", __FILE__, __LINE__);
+    }
+    const Mistral5Config& cfg = ranks[0].config;
+    const std::size_t tp_size = ranks.size();
+    const std::uint32_t rows = static_cast<std::uint32_t>(token_ids.size());
+    const std::uint32_t base_pos = state.mtp_seq_len;
+    if (base_pos + rows > state.max_seq_len) {
+        return Status::invalid_argument("mistral5: MTP CPU state exceeds max_seq_len", __FILE__, __LINE__);
+    }
+    const std::uint32_t D = cfg.dim;
+    const auto& mtp0 = ranks[0].mtp;
+    const DsaConfig& mdsa = cfg.mtp.dsa.enabled ? cfg.mtp.dsa : cfg.dsa;
+
+    // 1. e = RMSNorm(embed(tok), mtp_norm_e), h = RMSNorm(h_prev, mtp_norm_h), x = mtp_linear([e, h])
+    const std::vector<float> emb = decode_host_mat(ranks[0].tok_embeddings);
+    std::vector<float> e_raw(static_cast<std::size_t>(rows) * D, 0.0f);
+    for (std::uint32_t t = 0u; t < rows; ++t) {
+        const std::uint32_t tok = static_cast<std::uint32_t>(token_ids[t]);
+        if (tok >= cfg.vocab_size) {
+            return Status::invalid_argument("mistral5: MTP token out of range", __FILE__, __LINE__);
+        }
+        std::copy_n(emb.data() + static_cast<std::size_t>(tok) * D, D,
+                    e_raw.data() + static_cast<std::size_t>(t) * D);
+    }
+    std::vector<float> e_in(static_cast<std::size_t>(rows) * D, 0.0f);
+    std::vector<float> h_in(static_cast<std::size_t>(rows) * D, 0.0f);
+    if (mtp0.use_megatron_norm) {
+        auto ne = decode_host_vec(mtp0.norm_e);
+        auto nh = decode_host_vec(mtp0.norm_h);
+        rmsnorm_cpu(e_raw.data(), ne.data(), e_in.data(), rows, D, cfg.norm_eps);
+        rmsnorm_cpu(h_prev, nh.data(), h_in.data(), rows, D, cfg.norm_eps);
+    } else {
+        e_in = e_raw;
+        std::copy_n(h_prev, static_cast<std::size_t>(rows) * D, h_in.data());
+    }
+    std::vector<float> concat(static_cast<std::size_t>(rows) * 2u * D, 0.0f);
+    for (std::uint32_t t = 0u; t < rows; ++t) {
+        std::copy_n(e_in.data() + static_cast<std::size_t>(t) * D, D,
+                    concat.data() + static_cast<std::size_t>(t) * 2u * D);
+        std::copy_n(h_in.data() + static_cast<std::size_t>(t) * D, D,
+                    concat.data() + static_cast<std::size_t>(t) * 2u * D + D);
+    }
+    std::vector<float> x(static_cast<std::size_t>(rows) * D, 0.0f);
+    matmul_f32(concat.data(), decode_host_mat(mtp0.linear).data(), x.data(), rows, D, 2u * D, true);
+
+    // 2. Single residual stream mtp_layers.0..n_layers-1
+    for (std::size_t mi = 0u; mi < mtp0.layers.size(); ++mi) {
+        const auto& ml0 = mtp0.layers[mi];
+        std::vector<const SparseMqaHostWeights*> attn_ptrs(tp_size);
+        std::vector<std::vector<float>> min_in(tp_size, std::vector<float>(static_cast<std::size_t>(rows) * D));
+        std::vector<std::vector<float>> shortcut_in(tp_size);
+        std::vector<std::vector<float>> rk(tp_size), rv(tp_size), rdk(tp_size);
+
+        for (std::size_t r = 0u; r < tp_size; ++r) {
+            const auto& ml = ranks[r].mtp.layers[mi];
+            attn_ptrs[r] = &ml.attn;
+            auto an = decode_host_vec(ml.attn.attention_norm);
+            rmsnorm_cpu(x.data(), an.data(), min_in[r].data(), rows, D, cfg.norm_eps);
+            if (ml.is_moe && ml.has_shortcut) {
+                shortcut_in[r].resize(static_cast<std::size_t>(rows) * D);
+                auto spn = decode_host_vec(ml.moe.shortcut_pre_norm);
+                rmsnorm_cpu(x.data(), spn.data(), shortcut_in[r].data(), rows, D, cfg.norm_eps);
+            }
+            rk[r] = std::move(state.mtp_mqa_k[r][mi]);
+            rv[r] = std::move(state.mtp_mqa_v[r][mi]);
+            if (mdsa.enabled) rdk[r] = std::move(state.mtp_dsa_k[r][mi]);
+        }
+
+        std::vector<std::vector<float>> attn_out(
+            tp_size, std::vector<float>(static_cast<std::size_t>(rows) * D, 0.0f));
+        run_sparse_mqa_layer_stateful_cpu(
+            ranks, attn_ptrs, min_in, rk, rv, rdk, mdsa,
+            state.simulate_fp8_kv && mdsa.fp8_kv_cache,
+            base_pos, rows, state.dcp_enabled, state.dcp_page_size, attn_out);
+
+        for (std::size_t r = 0u; r < tp_size; ++r) {
+            state.mtp_mqa_k[r][mi] = std::move(rk[r]);
+            state.mtp_mqa_v[r][mi] = std::move(rv[r]);
+            if (mdsa.enabled) state.mtp_dsa_k[r][mi] = std::move(rdk[r]);
+        }
+
+        std::vector<float> residual(static_cast<std::size_t>(rows) * D, 0.0f);
+        for (std::size_t i = 0u; i < residual.size(); ++i) {
+            residual[i] = bf16_roundtrip(x[i] + attn_out[0][i]);
+        }
+
+        if (ml0.is_moe) {
+            std::vector<const LatentMoeHostWeights*> moe_ptrs(tp_size);
+            std::vector<std::vector<float>> fin(tp_size, std::vector<float>(static_cast<std::size_t>(rows) * D));
+            for (std::size_t r = 0u; r < tp_size; ++r) {
+                moe_ptrs[r] = &ranks[r].mtp.layers[mi].moe;
+                auto fn = decode_host_vec(moe_ptrs[r]->ffn_norm);
+                rmsnorm_cpu(residual.data(), fn.data(), fin[r].data(), rows, D, cfg.norm_eps);
+            }
+            std::vector<std::vector<float>> shared_out, routed_out;
+            run_latent_moe_layer_cpu(ranks, moe_ptrs, fin, shortcut_in, rows, shared_out, routed_out);
+            for (std::size_t i = 0u; i < x.size(); ++i) {
+                x[i] = bf16_roundtrip(residual[i] + routed_out[0][i] + shared_out[0][i]);
+            }
+        } else {
+            std::vector<std::vector<float>> ffn_out(
+                tp_size, std::vector<float>(static_cast<std::size_t>(rows) * D, 0.0f));
+            for (std::size_t r = 0u; r < tp_size; ++r) {
+                const auto& f = ranks[r].mtp.layers[mi].dense_ffn;
+                const auto& tp = ranks[r].tp;
+                auto fn = decode_host_vec(f.ffn_norm);
+                std::vector<float> fin(static_cast<std::size_t>(rows) * D);
+                rmsnorm_cpu(residual.data(), fn.data(), fin.data(), rows, D, cfg.norm_eps);
+                std::vector<float> mid(static_cast<std::size_t>(rows) * tp.local_dense_hidden);
+                matmul_f32(fin.data(), decode_host_mat(f.w1).data(), mid.data(), rows, tp.local_dense_hidden, D, true);
+                clamped_squared_relu(mid.data(), mid.data(), mid.size(), cfg.squared_relu_tanh_clamp_scale);
+                matmul_f32(mid.data(), decode_host_mat(f.w2).data(), ffn_out[r].data(), rows, D, tp.local_dense_hidden, true);
+            }
+            all_reduce_rank_buffers(ffn_out);
+            for (std::size_t i = 0u; i < x.size(); ++i) {
+                x[i] = bf16_roundtrip(residual[i] + ffn_out[0][i]);
+            }
+        }
+    }
+
+    // 3. h_out = RMSNorm(x, mtp_norm)
+    MtpStepCpuOutput out{};
+    out.hidden_out.assign(static_cast<std::size_t>(rows) * D, 0.0f);
+    auto mn = decode_host_vec(mtp0.norm);
+    rmsnorm_cpu(x.data(), mn.data(), out.hidden_out.data(), rows, D, cfg.norm_eps);
+
+    if (compute_last_logits) {
+        out.last_logits.assign(cfg.vocab_size, 0.0f);
+        const float* last_h = out.hidden_out.data() + static_cast<std::size_t>(rows - 1u) * D;
+        for (std::size_t r = 0u; r < tp_size; ++r) {
+            matmul_f32(
+                last_h, decode_host_mat(ranks[r].output_weight).data(),
+                out.last_logits.data() + ranks[r].tp.vocab_offset,
+                1u, ranks[r].tp.local_vocab_size, D, false);
+        }
+    }
+
+    state.mtp_seq_len = base_pos + rows;
+    return out;
+}
+
+Result<SpecGenerateCpuResult> speculative_generate_sharded_cpu(
+    const std::vector<RankCheckpoint>& ranks,
+    std::span<const std::int32_t> prompt,
+    std::uint32_t max_new_tokens,
+    std::uint32_t max_drafts,
+    const runtime::SamplingConfig& sampling,
+    bool simulate_fp8_kv,
+    bool dcp_enabled,
+    std::uint32_t dcp_page_size,
+    const std::vector<std::vector<std::int32_t>>* forced_drafts_per_round,
+    ShardedCpuState* out_final_state) {
+    if (ranks.empty() || prompt.empty() || max_new_tokens == 0u) {
+        return Status::invalid_argument("mistral5: invalid speculative_generate_sharded_cpu args", __FILE__, __LINE__);
+    }
+    const Mistral5Config& cfg = ranks[0].config;
+    const std::uint32_t D = cfg.dim;
+    const std::uint32_t vocab = cfg.vocab_size;
+    const std::uint32_t max_seq = static_cast<std::uint32_t>(prompt.size()) + max_new_tokens + kMistral5MaxMtpDepth + 2u;
+    ShardedCpuState state = make_sharded_cpu_state(ranks, max_seq, simulate_fp8_kv, dcp_enabled, dcp_page_size);
+    const bool use_mtp = (max_drafts > 0u) && ranks[0].mtp.loaded;
+
+    SpecGenerateCpuResult out{};
+    out.generated_tokens.reserve(max_new_tokens);
+
+    // 1. Target Prefill
+    auto pf = step_target_sharded_cpu(ranks, state, prompt, false);
+    if (!pf.ok()) return pf.status();
+    const float* last_logits = pf.value().all_logits.data() + (prompt.size() - 1u) * vocab;
+    std::int32_t pending_tok = 0;
+    std::uint64_t sample_idx = 0u;
+    Status sst = runtime::sample_gumbel_coupled_host(last_logits, vocab, sampling, sample_idx++, pending_tok);
+    if (!sst.ok()) return sst;
+    out.generated_tokens.push_back(pending_tok);
+
+    std::vector<std::int32_t> pending_mtp_toks;
+    std::vector<float> pending_mtp_h;
+    if (use_mtp) {
+        if (prompt.size() > 1u) {
+            auto mp = step_mtp_sharded_cpu(
+                ranks, state, prompt.subspan(1u), pf.value().wide_readout.data(), false);
+            if (!mp.ok()) return mp.status();
+        }
+        pending_mtp_toks.push_back(pending_tok);
+        pending_mtp_h.assign(
+            pf.value().wide_readout.begin() + static_cast<std::ptrdiff_t>((prompt.size() - 1u) * D),
+            pf.value().wide_readout.end());
+    }
+
+    // 2. Decode / Speculative Verify rounds
+    std::size_t round_idx = 0u;
+    while (out.generated_tokens.size() < max_new_tokens) {
+        const std::uint32_t rem = max_new_tokens - static_cast<std::uint32_t>(out.generated_tokens.size());
+        const std::uint32_t k_plan = use_mtp
+            ? std::min<std::uint32_t>({max_drafts, rem - 1u, kMistral5MaxMtpDepth})
+            : 0u;
+
+        if (k_plan == 0u) {
+            const std::array<std::int32_t, 1u> tok_in{pending_tok};
+            auto tr = step_target_sharded_cpu(ranks, state, tok_in, false);
+            if (!tr.ok()) return tr.status();
+            std::int32_t next_tok = 0;
+            sst = runtime::sample_gumbel_coupled_host(
+                tr.value().all_logits.data(), vocab, sampling, sample_idx++, next_tok);
+            if (!sst.ok()) return sst;
+            out.generated_tokens.push_back(next_tok);
+            pending_tok = next_tok;
+            out.stats.record_round(0u, 0u, 0u, 1u, false);
+            ++round_idx;
+            continue;
+        }
+
+        // Draft up to k_plan tokens using MTP
+        std::vector<std::int32_t> drafts;
+        drafts.reserve(k_plan);
+        auto m0 = step_mtp_sharded_cpu(ranks, state, pending_mtp_toks, pending_mtp_h.data(), true);
+        if (!m0.ok()) return m0.status();
+        const std::uint32_t committed_mtp_len = state.mtp_seq_len;
+
+        std::int32_t d_tok = 0;
+        sst = runtime::sample_gumbel_coupled_host(
+            m0.value().last_logits.data(), vocab, sampling,
+            runtime::spec_step_sample_index(sample_idx, 0u), d_tok);
+        if (!sst.ok()) return sst;
+        if (forced_drafts_per_round != nullptr && round_idx < forced_drafts_per_round->size() &&
+            !(*forced_drafts_per_round)[round_idx].empty()) {
+            d_tok = (*forced_drafts_per_round)[round_idx][0];
+        }
+        drafts.push_back(d_tok);
+
+        const std::size_t first_rows = pending_mtp_toks.size();
+        std::vector<float> cur_h(
+            m0.value().hidden_out.begin() + static_cast<std::ptrdiff_t>((first_rows - 1u) * D),
+            m0.value().hidden_out.end());
+
+        for (std::uint32_t depth = 1u; depth < k_plan; ++depth) {
+            const std::array<std::int32_t, 1u> d_in{d_tok};
+            auto md = step_mtp_sharded_cpu(ranks, state, d_in, cur_h.data(), true);
+            if (!md.ok()) return md.status();
+            sst = runtime::sample_gumbel_coupled_host(
+                md.value().last_logits.data(), vocab, sampling,
+                runtime::spec_step_sample_index(sample_idx, depth), d_tok);
+            if (!sst.ok()) return sst;
+            if (forced_drafts_per_round != nullptr && round_idx < forced_drafts_per_round->size() &&
+                depth < (*forced_drafts_per_round)[round_idx].size()) {
+                d_tok = (*forced_drafts_per_round)[round_idx][depth];
+            }
+            drafts.push_back(d_tok);
+            cur_h = md.value().hidden_out;
+        }
+
+        // Target Verify T = k_plan + 1 with GDP Snapshot Ring
+        std::vector<std::int32_t> verify_toks;
+        verify_toks.reserve(k_plan + 1u);
+        verify_toks.push_back(pending_tok);
+        for (const std::int32_t dt : drafts) verify_toks.push_back(dt);
+
+        const std::uint32_t base_pos = state.seq_len;
+        auto vr = step_target_sharded_cpu(ranks, state, verify_toks, /*record_gdp_snapshots=*/true);
+        if (!vr.ok()) return vr.status();
+
+        runtime::SpecVerifyResult vres{};
+        sst = runtime::verify_gumbel_coupled_chain_host(
+            drafts.data(), k_plan, vr.value().all_logits.data(), vocab, vocab,
+            sampling, sample_idx, /*bonus_token_enabled=*/true, vres);
+        if (!sst.ok()) return sst;
+
+        const std::uint32_t accepted = vres.num_accepted_drafts;
+        commit_verify_state_cpu(state, base_pos, k_plan + 1u, accepted);
+        state.mtp_seq_len = committed_mtp_len;
+
+        pending_mtp_toks.clear();
+        pending_mtp_h.assign(
+            vr.value().wide_readout.begin(),
+            vr.value().wide_readout.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(accepted + 1u) * D));
+
+        for (const std::int32_t tok : vres.emitted_tokens) {
+            out.generated_tokens.push_back(tok);
+            pending_mtp_toks.push_back(tok);
+            pending_tok = tok;
+            ++sample_idx;
+        }
+        out.round_accepts.push_back(accepted);
+        out.stats.record_round(k_plan, k_plan, accepted, accepted + 1u, false);
+        ++round_idx;
+    }
+
+    if (out_final_state != nullptr) {
+        *out_final_state = std::move(state);
+    }
+    return out;
 }
 
 }

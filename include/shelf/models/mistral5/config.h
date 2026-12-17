@@ -63,7 +63,15 @@ enum class DcpMode : std::uint8_t {
     Off = 2u,
 };
 
+enum class DynKMode : std::uint8_t {
+    Auto = 0u,
+    On = 1u,
+    Off = 2u,
+};
+
 inline constexpr std::uint32_t kDcpPageSize = 16u;
+inline constexpr std::uint32_t kMistral5MaxMtpDepth = 3u;
+inline constexpr std::uint32_t kGdpSnapshotSlots = 4u;
 
 struct DcpPagePlan {
     bool enabled = false;
@@ -229,6 +237,7 @@ struct MtpConfig {
     bool enabled = false;
     std::uint32_t n_layers = 0u;
     std::uint32_t depth = 0u;
+    std::string norm_strategy = "megatron";
     bool is_moe = false;
     bool shortcut_moe = false;
     DsaConfig dsa{};
@@ -335,7 +344,10 @@ Result<DcpPagePlan> plan_dcp_sharding(
 Result<DcpMode> parse_dcp_mode(const std::string& text);
 Result<Mxfp8Mode> parse_mxfp8_mode(const std::string& text);
 Result<GraphMode> parse_graph_mode(const std::string& text);
+Result<DynKMode> parse_dyn_k_mode(const std::string& text);
 bool resolve_mxfp8_enabled(Mxfp8Mode mode) noexcept;
 bool resolve_graph_enabled(GraphMode mode, std::uint32_t tp_size, bool p2p_enabled) noexcept;
+bool resolve_dyn_k_enabled(DynKMode mode) noexcept;
+std::uint32_t resolve_mtp_drafts(std::int32_t requested, const Mistral5Config& cfg, bool mtp_loaded) noexcept;
 
 }

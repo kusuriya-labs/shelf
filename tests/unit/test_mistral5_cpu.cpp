@@ -5,11 +5,14 @@
 #include <shelf/models/mistral5/checkpoint.h>
 #include <shelf/models/mistral5/config.h>
 #include <shelf/models/mistral5/graph.h>
+#include <shelf/models/mistral5/mtp.h>
 #include <shelf/models/mistral5/reference_cpu.h>
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/quantization/exl3/exl3.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <shelf/quantization/mxfp4/mxfp4.h>
+#include <shelf/runtime/spec_sampling_coupling.h>
+#include <shelf/runtime/speculative_budget.h>
 
 #include <nlohmann/json.hpp>
 
@@ -117,13 +120,37 @@ std::string build_real_72l_params_json() {
             {"block_size_out", 1},
             {"block_size_in", 32},
             {"use_ue8m0_for_qscales", true},
+            {"quantize_attn_projections", true},
+            {"quantize_indexer_q_projection", true},
         }},
         {"converted", {{"PackMxfp4RoutedExperts", true}}},
+        {"mtp", {
+            {"n_layers", 1},
+            {"depth", 3},
+            {"norm_strategy", "megatron"},
+            {"is_moe", true},
+            {"shortcut_moe", true},
+            {"dsa", {
+                {"topk", 2048},
+                {"n_heads", 4},
+                {"head_dim", 128},
+                {"rope_head_dim", 0},
+                {"match_nope", true},
+                {"ssmax_scaling", false},
+                {"norm_eps", 1e-6},
+                {"sharing", nullptr},
+                {"fp8_indexer", true},
+                {"fp8_kv_cache", false},
+            }},
+        }},
     };
     return j.dump();
 }
 
-void write_synthetic_mini_checkpoint(const fs::path& dir, bool corrupt_qscale = false) {
+void write_synthetic_mini_checkpoint(
+    const fs::path& dir,
+    bool corrupt_qscale = false,
+    bool include_mtp = false) {
     const std::string pat = "M-M*EMEM-";
     std::string sharing;
     for (std::size_t i = 0u; i < pat.size(); ++i) {
@@ -215,9 +242,32 @@ void write_synthetic_mini_checkpoint(const fs::path& dir, bool corrupt_qscale = 
             {"block_size_out", 1},
             {"block_size_in", 32},
             {"use_ue8m0_for_qscales", true},
+            {"quantize_attn_projections", true},
+            {"quantize_indexer_q_projection", true},
         }},
         {"converted", {{"PackMxfp4RoutedExperts", true}}},
     };
+    if (include_mtp) {
+        params["mtp"] = {
+            {"n_layers", 1},
+            {"depth", 3},
+            {"norm_strategy", "megatron"},
+            {"is_moe", true},
+            {"shortcut_moe", true},
+            {"dsa", {
+                {"topk", 3},
+                {"n_heads", DSA_H},
+                {"head_dim", DSA_D},
+                {"rope_head_dim", 0},
+                {"match_nope", true},
+                {"ssmax_scaling", false},
+                {"norm_eps", 1e-6},
+                {"sharing", nullptr},
+                {"fp8_indexer", false},
+                {"fp8_kv_cache", false},
+            }},
+        };
+    }
     {
         std::ofstream pf(dir / "params.json");
         pf << params.dump(2);
@@ -359,6 +409,49 @@ void write_synthetic_mini_checkpoint(const fs::path& dir, bool corrupt_qscale = 
         }
     }
 
+    if (include_mtp) {
+        push_bf16("mtp_norm_e.weight", {D}, 1.0f, 0.2f);
+        push_bf16("mtp_norm_h.weight", {D}, 1.0f, 0.2f);
+        push_bf16("mtp_linear.weight", {D, 2u * D});
+        push_qscale("mtp_linear.weight", D, 2u * D);
+        push_bf16("mtp_norm.weight", {D}, 1.0f, 0.2f);
+        const std::string mp = "mtp_layers.0.";
+        push_bf16(mp + "attention_norm.weight", {D}, 1.0f, 0.2f);
+        push_bf16(mp + "attention.wq.weight", {H * HD, D});
+        push_qscale(mp + "attention.wq.weight", H * HD, D);
+        push_bf16(mp + "attention.wk.weight", {KVH * HD, D});
+        push_qscale(mp + "attention.wk.weight", KVH * HD, D);
+        push_bf16(mp + "attention.wv.weight", {KVH * HD, D});
+        push_qscale(mp + "attention.wv.weight", KVH * HD, D);
+        push_bf16(mp + "attention.wo.weight", {D, H * HD});
+        push_qscale(mp + "attention.wo.weight", D, H * HD);
+        const std::string ip = mp + "attention.indexer.";
+        push_bf16(ip + "q_input_norm.weight", {D}, 1.0f, 0.2f);
+        push_bf16(ip + "q_input_norm.bias", {D}, 0.0f, 0.1f);
+        push_bf16(ip + "wq_b.weight", {DSA_H * DSA_D, D});
+        push_qscale(ip + "wq_b.weight", DSA_H * DSA_D, D);
+        push_bf16(ip + "wk.weight", {DSA_D, D});
+        push_bf16(ip + "k_norm.weight", {DSA_D}, 1.0f, 0.2f);
+        push_bf16(ip + "k_norm.bias", {DSA_D}, 0.0f, 0.1f);
+        push_bf16(ip + "weights_proj.weight", {DSA_H, D});
+        push_bf16(mp + "ffn_norm.weight", {D}, 1.0f, 0.2f);
+        push_bf16(mp + "shortcut_moe_pre_norm.weight", {D}, 1.0f, 0.2f);
+        push_bf16(mp + "gate.weight", {E, D});
+        push_f32(mp + "router_biases", {E}, 0.0f, 0.5f);
+        push_bf16(mp + "routed_expert_down_proj.weight", {LD, D});
+        push_bf16(mp + "routed_expert_norm.weight", {LD}, 1.0f, 0.2f);
+        push_bf16(mp + "routed_expert_up_proj.weight", {D, LD});
+        push_bf16(mp + "shared_experts.w1.weight", {FE, D});
+        push_qscale(mp + "shared_experts.w1.weight", FE, D);
+        push_bf16(mp + "shared_experts.w2.weight", {D, FE});
+        push_qscale(mp + "shared_experts.w2.weight", D, FE);
+        for (std::uint32_t e = 0u; e < E; ++e) {
+            const std::string ep = mp + "experts." + std::to_string(e) + ".";
+            push_mxfp4(ep + "w1", FE, LD);
+            push_mxfp4(ep + "w2", LD, FE);
+        }
+    }
+
     auto wr_res = shelf::io::SafetensorsWriter::create((dir / "consolidated.safetensors").string());
     if (!wr_res.ok()) {
         std::fprintf(stderr, "writer create failed: %s\n", wr_res.status().message().c_str());
@@ -405,6 +498,7 @@ struct Exl3SynthOptions {
     bool bad_mul1 = false;
     bool bad_int8_scale = false;
     bool f16_norm_test = true;
+    bool include_mtp = false;
 };
 
 void write_synthetic_mini_exl3_checkpoint(const fs::path& dir, const Exl3SynthOptions& opt = {}) {
@@ -496,6 +590,27 @@ void write_synthetic_mini_exl3_checkpoint(const fs::path& dir, const Exl3SynthOp
         }},
         {"converted", {{"PackMxfp4RoutedExperts", true}}},
     };
+    if (opt.include_mtp) {
+        params["mtp"] = {
+            {"n_layers", 1},
+            {"depth", 3},
+            {"norm_strategy", "megatron"},
+            {"is_moe", true},
+            {"shortcut_moe", true},
+            {"dsa", {
+                {"topk", 3},
+                {"n_heads", DSA_H},
+                {"head_dim", DSA_D},
+                {"rope_head_dim", 0},
+                {"match_nope", true},
+                {"ssmax_scaling", false},
+                {"norm_eps", 1e-6},
+                {"sharing", nullptr},
+                {"fp8_indexer", false},
+                {"fp8_kv_cache", false},
+            }},
+        };
+    }
 
     if (!opt.config_json_only) {
         std::ofstream pf(dir / "params.json");
@@ -712,9 +827,46 @@ void write_synthetic_mini_exl3_checkpoint(const fs::path& dir, const Exl3SynthOp
         }
     }
 
-    // Include MTP tensors to verify they are cleanly skipped without triggering unexpected_tensors.
-    push_exl3("mtp_linear", D, 2u * D, 12u);
-    push_bf16("mtp_norm.weight", {D}, 1.0f, 0.1f);
+    if (opt.include_mtp) {
+        push_bf16("mtp_norm_e.weight", {D}, 1.0f, 0.1f);
+        push_bf16("mtp_norm_h.weight", {D}, 1.0f, 0.1f);
+        push_exl3("mtp_linear", D, 2u * D, 12u);
+        push_bf16("mtp_norm.weight", {D}, 1.0f, 0.1f);
+        const std::string mp = "mtp_layers.0.";
+        push_bf16(mp + "attention_norm.weight", {D}, 1.0f, 0.1f);
+        push_exl3(mp + "attention.wq", H * HD, D, 12u);
+        push_exl3(mp + "attention.wk", KVH * HD, D, 12u);
+        push_exl3(mp + "attention.wv", KVH * HD, D, 12u);
+        push_exl3(mp + "attention.wo", D, H * HD, 12u);
+        const std::string ip = mp + "attention.indexer.";
+        push_bf16(ip + "q_input_norm.weight", {D}, 1.0f, 0.1f);
+        push_bf16(ip + "q_input_norm.bias", {D}, 0.0f, 0.05f);
+        push_bf16(ip + "wq_b.weight", {DSA_H * DSA_D, D});
+        push_bf16(ip + "wk.weight", {DSA_D, D});
+        push_bf16(ip + "k_norm.weight", {DSA_D}, 1.0f, 0.1f);
+        push_bf16(ip + "k_norm.bias", {DSA_D}, 0.0f, 0.05f);
+        push_bf16(ip + "weights_proj.weight", {DSA_H, D});
+        push_bf16(mp + "ffn_norm.weight", {D}, 1.0f, 0.1f);
+        push_bf16(mp + "shortcut_moe_pre_norm.weight", {D}, 1.0f, 0.1f);
+        push_bf16(mp + "gate.weight", {E, D});
+        push_f32(mp + "router_biases", {E}, 0.0f, 0.3f);
+        push_bf16(mp + "routed_expert_down_proj.weight", {LD, D});
+        push_bf16(mp + "routed_expert_norm.weight", {LD}, 1.0f, 0.1f);
+        push_bf16(mp + "routed_expert_up_proj.weight", {D, LD});
+        push_exl3(mp + "shared_experts.w1", FE, D, 12u);
+        push_exl3(mp + "shared_experts.w2", D, FE, 12u);
+        for (std::uint32_t e = 0u; e < E; ++e) {
+            const std::string ep = mp + "experts." + std::to_string(e) + ".";
+            const std::uint32_t w1_r = opt.heterogeneous_experts ? ((e % 2u == 0u) ? 6u : 7u) : 6u;
+            const std::uint32_t w2_r = opt.heterogeneous_experts ? ((e % 2u == 0u) ? 7u : 6u) : 7u;
+            push_exl3(ep + "w1", FE, LD, w1_r);
+            push_exl3(ep + "w2", LD, FE, w2_r);
+        }
+    } else {
+        // Include MTP tensors to verify they are cleanly skipped without triggering unexpected_tensors.
+        push_exl3("mtp_linear", D, 2u * D, 12u);
+        push_bf16("mtp_norm.weight", {D}, 1.0f, 0.1f);
+    }
 
     Json qcfg = {
         {"quant_method", "exl3"},
@@ -821,24 +973,143 @@ int main(int argc, char** argv) {
         return ctx.finish("test_mistral5_cpu --verify-reference");
     }
 
+    if (argc == 4 && std::string(argv[1]) == "--verify-mtp-reference") {
+        const std::string model_dir = argv[2];
+        const std::string ref_meta_path = argv[3];
+        std::ifstream mf(ref_meta_path);
+        ctx.check(mf.is_open(), "open MTP reference meta json");
+        Json meta = Json::parse(mf);
+        const std::vector<std::int32_t> tokens = meta.at("tokens").get<std::vector<std::int32_t>>();
+        const std::int32_t ref_first_tok = meta.at("first_token").get<std::int32_t>();
+        const std::vector<std::int32_t> ref_mtp_toks = meta.at("mtp_tokens").get<std::vector<std::int32_t>>();
+        const std::vector<std::string> ref_logit_files = meta.at("mtp_logit_files").get<std::vector<std::string>>();
+        const bool sparse_dcp_only_for_tp_gt1 = meta.value("sparse_dcp_only_for_tp_gt1", false);
+        std::vector<std::vector<float>> ref_mtp_logits(ref_logit_files.size());
+        for (std::size_t d = 0u; d < ref_logit_files.size(); ++d) {
+            std::ifstream rf(ref_logit_files[d], std::ios::binary);
+            ctx.check(rf.is_open(), "open MTP depth ref logits " + std::to_string(d));
+            if (rf.is_open()) {
+                rf.seekg(0, std::ios::end);
+                const std::size_t n = static_cast<std::size_t>(rf.tellg()) / sizeof(float);
+                rf.seekg(0, std::ios::beg);
+                ref_mtp_logits[d].resize(n);
+                rf.read(reinterpret_cast<char*>(ref_mtp_logits[d].data()),
+                        static_cast<std::streamsize>(n * sizeof(float)));
+            }
+        }
+
+        for (const std::uint32_t tp : {1u, 2u, 4u}) {
+            std::vector<RankCheckpoint> ranks;
+            for (std::uint32_t r = 0u; r < tp; ++r) {
+                LoadCheckpointOptions opts{};
+                opts.tp_size = tp;
+                opts.tp_rank = r;
+                opts.build_native_mxfp4 = true;
+                opts.load_mtp = true;
+                opts.validate_qscales = (r == 0u);
+                auto ck = load_rank_checkpoint(model_dir, opts);
+                ctx.check(ck.ok(), "load MTP ref mini tp=" + std::to_string(tp));
+                if (ck.ok()) {
+                    ctx.check(ck.value().mtp.loaded && ck.value().stats.unexpected_tensors == 0u,
+                              "MTP loaded cleanly with 0 unexpected tensors tp=" + std::to_string(tp));
+                    ranks.push_back(ck.release());
+                }
+            }
+            if (ranks.size() != tp) continue;
+            std::vector<std::vector<float>> nodcp_depth_logits;
+            for (const bool dcp : (tp > 1u ? std::vector<bool>{false, true} : std::vector<bool>{false})) {
+                auto st = cpu_ref::make_sharded_cpu_state(ranks, 128u, false, dcp, 4u);
+                auto tr = cpu_ref::step_target_sharded_cpu(ranks, st, tokens, false);
+                ctx.check(tr.ok(), "MTP ref target prefill tp=" + std::to_string(tp));
+                if (!tr.ok()) continue;
+                const std::size_t vocab = ranks[0].config.vocab_size;
+                const std::size_t D = ranks[0].config.dim;
+                const float* last_tl = tr.value().all_logits.data() + (tokens.size() - 1u) * vocab;
+                const std::int32_t cpp_first = static_cast<std::int32_t>(
+                    std::distance(last_tl, std::max_element(last_tl, last_tl + vocab)));
+                if (!sparse_dcp_only_for_tp_gt1 || tp == 1u) {
+                    ctx.check(cpp_first == ref_first_tok,
+                              "MTP ref target first token match tp=" + std::to_string(tp));
+                }
+
+                std::vector<std::int32_t> mtp_in_1(tokens.begin() + 1, tokens.end());
+                mtp_in_1.push_back(cpp_first);
+                auto m1 = cpu_ref::step_mtp_sharded_cpu(ranks, st, mtp_in_1, tr.value().wide_readout.data(), true);
+                ctx.check(m1.ok(), "MTP ref depth 1 step");
+                if (!m1.ok()) continue;
+                std::vector<float> cur_h(
+                    m1.value().hidden_out.begin() + static_cast<std::ptrdiff_t>((mtp_in_1.size() - 1u) * D),
+                    m1.value().hidden_out.end());
+                std::vector<std::vector<float>> cpp_depth_logits;
+                cpp_depth_logits.push_back(m1.value().last_logits);
+                std::int32_t cur_dtok = static_cast<std::int32_t>(std::distance(
+                    m1.value().last_logits.begin(),
+                    std::max_element(m1.value().last_logits.begin(), m1.value().last_logits.end())));
+
+                for (std::size_t d = 1u; d < ref_mtp_toks.size(); ++d) {
+                    const std::array<std::int32_t, 1u> din{cur_dtok};
+                    auto md = cpu_ref::step_mtp_sharded_cpu(ranks, st, din, cur_h.data(), true);
+                    ctx.check(md.ok(), "MTP ref depth " + std::to_string(d + 1u));
+                    if (!md.ok()) break;
+                    cpp_depth_logits.push_back(md.value().last_logits);
+                    cur_h = md.value().hidden_out;
+                    cur_dtok = static_cast<std::int32_t>(std::distance(
+                        md.value().last_logits.begin(),
+                        std::max_element(md.value().last_logits.begin(), md.value().last_logits.end())));
+                }
+                if (!dcp) {
+                    nodcp_depth_logits = cpp_depth_logits;
+                }
+                for (std::size_t d = 0u; d < cpp_depth_logits.size() && d < ref_mtp_logits.size(); ++d) {
+                    float max_diff = 0.0f;
+                    for (std::size_t i = 0u; i < vocab; ++i) {
+                        max_diff = std::max(max_diff, std::fabs(cpp_depth_logits[d][i] - ref_mtp_logits[d][i]));
+                    }
+                    const std::int32_t cpp_t = static_cast<std::int32_t>(std::distance(
+                        cpp_depth_logits[d].begin(),
+                        std::max_element(cpp_depth_logits[d].begin(), cpp_depth_logits[d].end())));
+                    std::printf(
+                        "verify-mtp-reference tp=%u dcp=%u depth=%zu max_abs_diff=%.6f cpp_tok=%d py_tok=%d\n",
+                        tp, dcp ? 1u : 0u, d + 1u, max_diff, cpp_t, ref_mtp_toks[d]);
+                    if (!sparse_dcp_only_for_tp_gt1 || tp == 1u) {
+                        ctx.check(max_diff < 5e-2f && cpp_t == ref_mtp_toks[d],
+                                  "MTP C++ vs PyTorch ref parity depth=" + std::to_string(d + 1u) +
+                                      " tp=" + std::to_string(tp) + " dcp=" + std::to_string(dcp ? 1 : 0));
+                    } else if (dcp && d < nodcp_depth_logits.size()) {
+                        float dcp_diff = 0.0f;
+                        for (std::size_t i = 0u; i < vocab; ++i) {
+                            dcp_diff = std::max(dcp_diff, std::fabs(cpp_depth_logits[d][i] - nodcp_depth_logits[d][i]));
+                        }
+                        ctx.check(dcp_diff < 1e-4f,
+                                  "MTP sparse DCP=0 vs DCP=1 parity depth=" + std::to_string(d + 1u) +
+                                      " tp=" + std::to_string(tp) + " diff=" + std::to_string(dcp_diff));
+                    }
+                }
+            }
+        }
+        return ctx.finish("test_mistral5_cpu --verify-mtp-reference");
+    }
+
     if (argc == 2 && std::string(argv[1]) == "--print-vram-table") {
         auto cfg_res = parse_config_json(build_real_72l_params_json());
         if (!cfg_res.ok()) {
             std::fprintf(stderr, "parse failed: %s\n", cfg_res.status().message().c_str());
             return 1;
         }
-        auto print_row = [](const char* label, const Mistral5Config& c, std::uint32_t tp, std::uint32_t seq, bool fp8_kv, DcpMode dcp = DcpMode::Auto, std::uint32_t conc = 1u) {
+        auto print_row = [](const char* label, const Mistral5Config& c, std::uint32_t tp, std::uint32_t seq, bool fp8_kv, DcpMode dcp = DcpMode::Auto, std::uint32_t conc = 1u, bool include_mtp = false) {
             auto plan = plan_tp_sharding(c, tp, 0u);
             if (!plan.ok()) return;
             const std::uint32_t batch = ResidencyOptions{}.max_batch_rows;
-            const auto br = estimate_rank_vram_breakdown(c, plan.value(), seq, batch, !fp8_kv, dcp, conc);
+            const auto br = estimate_rank_vram_breakdown(c, plan.value(), seq, batch, !fp8_kv, dcp, conc, include_mtp);
             constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
             std::printf(
-                "%-28s TP=%u dcp=%u c=%-2u seq=%-7u kv=%-4s | w=%.2f kv+dsa=%.2f (%.2f KiB/t) gdp=%.2f ws=%.2f total=%.2f GiB (free32=%.2f)\n",
-                label, tp, br.dcp_enabled ? 1u : 0u, conc, seq, fp8_kv ? "fp8" : "bf16",
-                br.weight_bytes / kGiB, (br.kv_cache_bytes + br.dsa_indexer_bytes) / kGiB,
+                "%-34s TP=%u dcp=%u mtp=%u c=%-2u seq=%-7u | w=%.2f (mtp_w=%.2f) kv+dsa=%.2f (%.3f KiB/t) gdp=%.2f+ring=%.2f ws=%.2f total=%.2f GiB (free32=%.2f)\n",
+                label, tp, br.dcp_enabled ? 1u : 0u, include_mtp ? 1u : 0u, conc, seq,
+                br.weight_bytes / kGiB, br.mtp_weight_bytes / kGiB,
+                (br.kv_cache_bytes + br.dsa_indexer_bytes) / kGiB,
                 br.kv_dsa_bytes_per_token_per_rank / 1024.0,
-                br.gdp_state_bytes / kGiB, br.workspace_bytes / kGiB,
+                br.gdp_state_bytes / kGiB, br.gdp_snapshot_ring_bytes / kGiB,
+                br.workspace_bytes / kGiB,
                 br.total_bytes / kGiB, 32.0 - (br.total_bytes / kGiB));
         };
         const Mistral5Config native_cfg = cfg_res.value();
@@ -870,8 +1141,15 @@ int main(int argc, char** argv) {
             print_row("EXL3 3.25bpw (dcp=on)", exl3_325, tp, 524288u, true, DcpMode::On, 1u);
             print_row("EXL3 3.25bpw (dcp=off)", exl3_325, tp, 1048576u, true, DcpMode::Off, 1u);
             print_row("EXL3 3.25bpw (dcp=on)", exl3_325, tp, 1048576u, true, DcpMode::On, 1u);
+            print_row("EXL3 3.25bpw+MTP (dcp=on)", exl3_325, tp, 262144u, true, DcpMode::On, 1u, true);
+            print_row("EXL3 3.25bpw+MTP (dcp=on)", exl3_325, tp, 524288u, true, DcpMode::On, 1u, true);
+            print_row("EXL3 3.25bpw+MTP (dcp=on)", exl3_325, tp, 1048576u, true, DcpMode::On, 1u, true);
             if (tp == 4u) {
                 print_row("EXL3 3.25bpw (dcp=on)", exl3_325, tp, 262144u, true, DcpMode::On, 32u);
+                print_row("EXL3 3.25bpw+MTP (dcp=on)", exl3_325, tp, 262144u, true, DcpMode::On, 16u, true);
+                print_row("EXL3 3.25bpw+MTP (dcp=on)", exl3_325, tp, 524288u, true, DcpMode::On, 8u, true);
+                print_row("EXL3 3.25bpw+MTP (dcp=on)", exl3_325, tp, 1048576u, true, DcpMode::On, 4u, true);
+                print_row("Native MXFP4+MTP (dcp=on)", native_cfg, tp, 1048576u, true, DcpMode::On, 4u, true);
                 print_row("EXL3 3.25bpw (dcp=on)", exl3_325, tp, 524288u, true, DcpMode::On, 16u);
                 print_row("EXL3 3.25bpw (dcp=on)", exl3_325, tp, 1048576u, true, DcpMode::On, 8u);
                 print_row("Native MXFP4 (dcp=on)", native_cfg, tp, 1048576u, true, DcpMode::On, 4u);
@@ -1822,7 +2100,9 @@ int main(int argc, char** argv) {
                 constexpr std::size_t kGiB = 1024ull * 1024ull * 1024ull;
                 constexpr std::size_t kR9700Usable = static_cast<std::size_t>(30.5 * 1024.0 * 1024.0 * 1024.0);
 
-                // Exact 4x per-token KV+DSA sharding (8L main = 1.29 KiB/tok, +MTP 9L FP8 = 1.45 KiB/tok)
+                // Exact 4x per-token KV+DSA sharding:
+                // 8L FP8 main (5280 B/t -> 1.29 KiB/t/rank) + 1L MTP BF16 KV & FP8 Indexer (1156 B/t)
+                // -> (5280 + 1156) / 4 = 1609 B/tok/rank = 1.571289 KiB/tok/rank
                 const auto rep_1m = estimate_rank_vram_breakdown(
                     exl3_325, tp4.value(), 1048576u, 64u, false, DcpMode::Off, 1u, false);
                 const auto dcp_1m = estimate_rank_vram_breakdown(
@@ -1836,8 +2116,8 @@ int main(int argc, char** argv) {
                               rep_1m.dsa_indexer_bytes == 4u * dcp_1m.dsa_indexer_bytes,
                           "S3-F TP=4 DCP KV and DSA caches are exact 4x smaller per GPU");
                 const double kib_per_tok_mtp = dcp_1m_mtp.kv_dsa_bytes_per_token_per_rank / 1024.0;
-                ctx.check(std::fabs(kib_per_tok_mtp - 1.450195) < 0.01,
-                          "S3-F TP=4 DCP (+MTP FP8) footprint is 1.45 KiB/tok/rank");
+                ctx.check(std::fabs(kib_per_tok_mtp - 1.571289) < 0.01,
+                          "S3-F TP=4 DCP (+MTP BF16 KV / FP8 Indexer) footprint is 1.571 KiB/tok/rank");
 
                 // Single-request 256Ki / 512Ki / 1Mi fit cleanly with > 17 GiB headroom on 4x R9700
                 const auto dcp_256k = estimate_rank_vram_breakdown(exl3_325, tp4.value(), 262144u, 64u, false, DcpMode::On, 1u);
@@ -2133,6 +2413,369 @@ int main(int argc, char** argv) {
             const auto t_empty = resolve_switch_topology_4({"", "", "", ""});
             ctx.check(!t_empty.symmetric && t_empty.intra[0] == 1u && t_empty.cross[0] == 2u,
                       "S3-E empty sysfs falls back safely to deterministic (0,1)/(2,3) pairing");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Stage 4: Native MTP (depth=3, DSA, Shortcut MoE) + GDP Snapshot Ring
+    //    Rollback + Exact Unbiased Sampling Coupling + Unified Host Dyn-K
+    // -------------------------------------------------------------------------
+    {
+        // 8a. MTP Checkpoint Load (Native MXFP4+BF16, Native MXFP4+MXFP8, EXL3-INT8) + TP/DCP parity
+        TempDir td_mtp_nat("mistral5_stage4_mtp_nat");
+        write_synthetic_mini_checkpoint(td_mtp_nat.path, false, /*include_mtp=*/true);
+
+        TempDir td_mtp_exl3("mistral5_stage4_mtp_exl3");
+        {
+            Exl3SynthOptions sopt{};
+            sopt.lm_head_mode = "int8_w32";
+            sopt.heterogeneous_experts = true;
+            sopt.include_mtp = true;
+            write_synthetic_mini_exl3_checkpoint(td_mtp_exl3.path, sopt);
+        }
+
+        auto load_ranks_with_mtp = [&](const fs::path& dir, std::uint32_t tp, Mxfp8Mode mx_mode) {
+            std::vector<RankCheckpoint> ranks;
+            for (std::uint32_t r = 0u; r < tp; ++r) {
+                LoadCheckpointOptions opts{};
+                opts.tp_size = tp;
+                opts.tp_rank = r;
+                opts.build_native_mxfp4 = true;
+                opts.load_mtp = true;
+                opts.validate_qscales = (r == 0u);
+                opts.mxfp8_mode = mx_mode;
+                auto ck = load_rank_checkpoint(dir.string(), opts);
+                ctx.check(ck.ok(), "S4 load MTP checkpoint tp=" + std::to_string(tp) + " r=" + std::to_string(r));
+                if (ck.ok()) {
+                    ctx.check(ck.value().mtp.loaded && ck.value().stats.mtp_loaded &&
+                                  ck.value().stats.unexpected_tensors == 0u &&
+                                  ck.value().mtp.layers.size() == 1u,
+                              "S4 MTP tensors loaded cleanly with 0 unexpected tensors");
+                    ranks.push_back(ck.release());
+                }
+            }
+            return ranks;
+        };
+
+        // Verify MXFP8 converts mtp_linear & mtp_layers.0 qscale matrices cleanly!
+        {
+            auto mx_ranks = load_ranks_with_mtp(td_mtp_nat.path, 2u, Mxfp8Mode::On);
+            ctx.check(mx_ranks.size() == 2u &&
+                          mx_ranks[0].mtp.linear.format == MatrixStorageFormat::Mxfp8G32 &&
+                          mx_ranks[0].mtp.layers[0].attn.wq.format == MatrixStorageFormat::Mxfp8G32 &&
+                          mx_ranks[0].mtp.layers[0].moe.shared_w1.format == MatrixStorageFormat::Mxfp8G32,
+                      "S4 Native-B MXFP8 converts mtp_linear, mtp attn, and mtp shared experts");
+        }
+
+        // Verify EXL3-INT8 MTP loading (mtp_linear EXL3 + mtp_layers.0 EXL3 routed experts + INT8 LM Head)
+        {
+            auto exl3_ranks = load_ranks_with_mtp(td_mtp_exl3.path, 2u, Mxfp8Mode::Off);
+            ctx.check(exl3_ranks.size() == 2u &&
+                          exl3_ranks[0].mtp.linear.format == MatrixStorageFormat::Exl3Int8 &&
+                          exl3_ranks[0].mtp.layers[0].moe.routed.format == RoutedExpertFormat::Exl3Int8,
+                      "S4 EXL3-INT8 loads mtp_linear and mtp_layers.0 EXL3 routed experts");
+        }
+
+        // Verify TP=1 vs TP=2 vs TP=4 and dcp=0 vs dcp=1 MTP depth=1..3 logits parity (ctx > topk!)
+        {
+            const std::vector<std::int32_t> prompt = {1, 5, 11, 17, 23, 29, 35, 41}; // len=8 > topk=3!
+            auto r1 = load_ranks_with_mtp(td_mtp_nat.path, 1u, Mxfp8Mode::Off);
+            auto r2 = load_ranks_with_mtp(td_mtp_nat.path, 2u, Mxfp8Mode::Off);
+            auto r4 = load_ranks_with_mtp(td_mtp_nat.path, 4u, Mxfp8Mode::Off);
+
+            // Use TP=1 target wide_readout + fixed token schedule so MTP sharding parity is measured
+            // cleanly on identical inputs without synthetic tiny-logit argmax flips contaminating depth inputs.
+            auto st_ref = cpu_ref::make_sharded_cpu_state(r1, 64u, false, false, 4u);
+            auto tr_ref = cpu_ref::step_target_sharded_cpu(r1, st_ref, prompt, false);
+            ctx.check(tr_ref.ok(), "S4 run_mtp3 reference target prefill");
+            const std::size_t vocab = r1[0].config.vocab_size;
+            const std::size_t D = r1[0].config.dim;
+            const float* tl0 = tr_ref.value().all_logits.data() + (prompt.size() - 1u) * vocab;
+            const std::int32_t ref_first = static_cast<std::int32_t>(
+                std::distance(tl0, std::max_element(tl0, tl0 + vocab)));
+            std::vector<std::int32_t> fixed_m1_in(prompt.begin() + 1, prompt.end());
+            fixed_m1_in.push_back(ref_first);
+            const std::vector<float>& fixed_h1 = tr_ref.value().wide_readout;
+
+            // Compute fixed depth-2 and depth-3 tokens from TP=1 so all TP/DCP configs evaluate identical steps.
+            auto m1_ref = cpu_ref::step_mtp_sharded_cpu(r1, st_ref, fixed_m1_in, fixed_h1.data(), true);
+            ctx.check(m1_ref.ok(), "S4 run_mtp3 ref depth 1");
+            std::array<std::int32_t, 2u> fixed_next_toks{};
+            std::vector<float> ref_cur_h(
+                m1_ref.value().hidden_out.begin() + static_cast<std::ptrdiff_t>((fixed_m1_in.size() - 1u) * D),
+                m1_ref.value().hidden_out.end());
+            fixed_next_toks[0] = static_cast<std::int32_t>(std::distance(
+                m1_ref.value().last_logits.begin(),
+                std::max_element(m1_ref.value().last_logits.begin(), m1_ref.value().last_logits.end())));
+            {
+                const std::array<std::int32_t, 1u> d2in{fixed_next_toks[0]};
+                auto m2_ref = cpu_ref::step_mtp_sharded_cpu(r1, st_ref, d2in, ref_cur_h.data(), true);
+                ctx.check(m2_ref.ok(), "S4 run_mtp3 ref depth 2");
+                fixed_next_toks[1] = static_cast<std::int32_t>(std::distance(
+                    m2_ref.value().last_logits.begin(),
+                    std::max_element(m2_ref.value().last_logits.begin(), m2_ref.value().last_logits.end())));
+            }
+
+            auto run_mtp3 = [&](const std::vector<RankCheckpoint>& ranks, bool dcp) {
+                auto st = cpu_ref::make_sharded_cpu_state(ranks, 64u, false, dcp, 4u);
+                auto m1 = cpu_ref::step_mtp_sharded_cpu(ranks, st, fixed_m1_in, fixed_h1.data(), true);
+                ctx.check(m1.ok(), "S4 run_mtp3 depth 1");
+                std::vector<std::vector<float>> out_logits;
+                out_logits.push_back(m1.value().last_logits);
+                std::vector<float> cur_h(
+                    m1.value().hidden_out.begin() + static_cast<std::ptrdiff_t>((fixed_m1_in.size() - 1u) * D),
+                    m1.value().hidden_out.end());
+                for (int d = 0; d < 2; ++d) {
+                    const std::array<std::int32_t, 1u> din{fixed_next_toks[static_cast<std::size_t>(d)]};
+                    auto md = cpu_ref::step_mtp_sharded_cpu(ranks, st, din, cur_h.data(), true);
+                    ctx.check(md.ok(), "S4 run_mtp3 depth " + std::to_string(d + 2));
+                    out_logits.push_back(md.value().last_logits);
+                    cur_h = md.value().hidden_out;
+                }
+                return out_logits;
+            };
+
+            const auto l_tp1 = run_mtp3(r1, false);
+            const auto l_tp2_nodcp = run_mtp3(r2, false);
+            const auto l_tp2_dcp = run_mtp3(r2, true);
+            const auto l_tp4_nodcp = run_mtp3(r4, false);
+            const auto l_tp4_dcp = run_mtp3(r4, true);
+
+            for (std::size_t d = 0u; d < 3u; ++d) {
+                float d_tp2 = 0.0f, d_tp4 = 0.0f, d_dcp2 = 0.0f, d_dcp4 = 0.0f;
+                for (std::size_t i = 0u; i < l_tp1[d].size(); ++i) {
+                    d_tp2 = std::max(d_tp2, std::fabs(l_tp1[d][i] - l_tp2_nodcp[d][i]));
+                    d_tp4 = std::max(d_tp4, std::fabs(l_tp1[d][i] - l_tp4_nodcp[d][i]));
+                    d_dcp2 = std::max(d_dcp2, std::fabs(l_tp2_nodcp[d][i] - l_tp2_dcp[d][i]));
+                    d_dcp4 = std::max(d_dcp4, std::fabs(l_tp4_nodcp[d][i] - l_tp4_dcp[d][i]));
+                }
+                ctx.check(d_tp2 < 5e-2f && d_tp4 < 5e-2f && d_dcp2 < 1e-4f && d_dcp4 < 1e-4f,
+                          "S4 MTP depth " + std::to_string(d + 1u) + " TP=1/2/4 & DCP=0/1 parity (d_tp2=" +
+                              std::to_string(d_tp2) + ", d_tp4=" + std::to_string(d_tp4) +
+                              ", d_dcp2=" + std::to_string(d_dcp2) + ", d_dcp4=" + std::to_string(d_dcp4) + ")");
+            }
+        }
+
+        // 8b. End-to-End Speculative Verify + GDP Snapshot Ring Rollback + O(1) KV/DSA Rollback:
+        //     Prove 100% IDENTICAL greedy sequences + bit-identical final GDP states across
+        //     ALL partial accept lengths a = {0, 1, 2, 3} on both dcp=0 and dcp=1, Native & EXL3!
+        {
+            const std::vector<std::int32_t> prompt = {1, 4, 9, 14, 19, 24, 29}; // len=7 > topk=3!
+            const std::uint32_t gen_len = 16u;
+            shelf::runtime::SamplingConfig greedy{};
+            greedy.temperature = 0.0f;
+
+            auto verify_spec_parity = [&](const std::string& tag,
+                                          const std::vector<RankCheckpoint>& ranks,
+                                          bool dcp) {
+                cpu_ref::ShardedCpuState st_off{};
+                auto res_off = cpu_ref::speculative_generate_sharded_cpu(
+                    ranks, prompt, gen_len, /*max_drafts=*/0u, greedy, false, dcp, 4u, nullptr, &st_off);
+                ctx.check(res_off.ok(), "S4 " + tag + " MTP OFF greedy");
+                if (!res_off.ok()) return;
+                const auto& gold = res_off.value().generated_tokens;
+
+                // Natural MTP K=3
+                cpu_ref::ShardedCpuState st_nat{};
+                auto res_nat = cpu_ref::speculative_generate_sharded_cpu(
+                    ranks, prompt, gen_len, /*max_drafts=*/3u, greedy, false, dcp, 4u, nullptr, &st_nat);
+                ctx.check(res_nat.ok() && res_nat.value().generated_tokens == gold,
+                          "S4 " + tag + " natural MTP K=3 vs MTP OFF 100% IDENTICAL greedy tokens");
+                ctx.check(st_nat.seq_len == st_off.seq_len,
+                          "S4 " + tag + " natural MTP K=3 final seq_len matches MTP OFF");
+
+                // Adversarial forced drafts hitting EVERY partial accept length a = 0, 1, 2, 3, 0!
+                const std::int32_t V = static_cast<std::int32_t>(ranks[0].config.vocab_size);
+                auto wrong = [&](std::int32_t t) { return (t + 7) % V; };
+                std::vector<std::vector<std::int32_t>> forced;
+                forced.push_back({wrong(gold[1]), wrong(gold[2]), wrong(gold[3])});
+                forced.push_back({gold[2], wrong(gold[3]), wrong(gold[4])});
+                forced.push_back({gold[4], gold[5], wrong(gold[6])});
+                forced.push_back({gold[7], gold[8], gold[9]});
+                forced.push_back({wrong(gold[11]), wrong(gold[12]), wrong(gold[13])});
+
+                cpu_ref::ShardedCpuState st_adv{};
+                auto res_adv = cpu_ref::speculative_generate_sharded_cpu(
+                    ranks, prompt, gen_len, /*max_drafts=*/3u, greedy, false, dcp, 4u, &forced, &st_adv);
+                ctx.check(res_adv.ok(), "S4 " + tag + " forced partial-accept K=3");
+                if (res_adv.ok()) {
+                    ctx.check(res_adv.value().generated_tokens == gold,
+                              "S4 " + tag + " forced a={0,1,2,3,0} vs MTP OFF 100% IDENTICAL greedy tokens");
+                    ctx.check(res_adv.value().round_accepts.size() >= 5u &&
+                                  res_adv.value().round_accepts[0] == 0u &&
+                                  res_adv.value().round_accepts[1] == 1u &&
+                                  res_adv.value().round_accepts[2] == 2u &&
+                                  res_adv.value().round_accepts[3] == 3u &&
+                                  res_adv.value().round_accepts[4] == 0u,
+                              "S4 " + tag + " hit exact accept pattern a={0,1,2,3,0}");
+                    bool gdp_exact = (st_adv.seq_len == st_off.seq_len);
+                    for (std::size_t r = 0u; r < st_off.gdp_ssm.size() && gdp_exact; ++r) {
+                        for (std::size_t gi = 0u; gi < st_off.gdp_ssm[r].size() && gdp_exact; ++gi) {
+                            if (st_adv.gdp_ssm[r][gi] != st_off.gdp_ssm[r][gi] ||
+                                st_adv.gdp_q_conv[r][gi] != st_off.gdp_q_conv[r][gi] ||
+                                st_adv.gdp_k_conv[r][gi] != st_off.gdp_k_conv[r][gi] ||
+                                st_adv.gdp_v_conv[r][gi] != st_off.gdp_v_conv[r][gi]) {
+                                gdp_exact = false;
+                            }
+                        }
+                    }
+                    ctx.check(gdp_exact,
+                              "S4 " + tag + " GDP SSM + Conv states BIT-IDENTICAL after a={0,1,2,3,0} rollbacks");
+                }
+
+                // Exact Unbiased Speculative Sampling Coupling (temperature=1.0, top_p=1.0, min_p=0.005)!
+                shelf::runtime::SamplingConfig stoch{};
+                stoch.temperature = 1.0f;
+                stoch.top_p = 1.0f;
+                stoch.min_p = 0.005f;
+                stoch.top_k = 0u;
+                stoch.seed = 0x51a9e4ull;
+                auto s_off = cpu_ref::speculative_generate_sharded_cpu(
+                    ranks, prompt, 12u, 0u, stoch, false, dcp, 4u);
+                auto s_on = cpu_ref::speculative_generate_sharded_cpu(
+                    ranks, prompt, 12u, 3u, stoch, false, dcp, 4u);
+                ctx.check(s_off.ok() && s_on.ok() &&
+                              s_off.value().generated_tokens == s_on.value().generated_tokens,
+                          "S4 " + tag + " exact unbiased Gumbel-Max sampling coupling (T=1.0,min_p=0.005) 100% match");
+            };
+
+            auto nat_tp1 = load_ranks_with_mtp(td_mtp_nat.path, 1u, Mxfp8Mode::Off);
+            auto nat_tp2 = load_ranks_with_mtp(td_mtp_nat.path, 2u, Mxfp8Mode::Off);
+            auto nat_tp4 = load_ranks_with_mtp(td_mtp_nat.path, 4u, Mxfp8Mode::Off);
+            auto exl_tp2 = load_ranks_with_mtp(td_mtp_exl3.path, 2u, Mxfp8Mode::Off);
+
+            verify_spec_parity("Native-TP1-dcp0", nat_tp1, false);
+            verify_spec_parity("Native-TP2-dcp0", nat_tp2, false);
+            verify_spec_parity("Native-TP2-dcp1", nat_tp2, true);
+            verify_spec_parity("Native-TP4-dcp1", nat_tp4, true);
+            verify_spec_parity("EXL3-TP2-dcp1", exl_tp2, true);
+        }
+
+        // 8c. Unified Host Dyn-K Budget Scaling (c=1..16), Margin Early-Stop, Top-2 Merge & Graph Keys
+        {
+            DynKPolicyConfig pol{};
+            pol.enabled = true;
+            pol.max_drafts = 3u;
+            pol.verify_row_budget = 12u;
+            pol.margin_stop_threshold = 0.75f;
+
+            std::vector<shelf::runtime::SpecSessionBudgetState> s1(1u);
+            const auto p1 = plan_mistral5_dyn_k(s1, pol);
+            ctx.check(!p1.ar_fallback && p1.per_session_k.size() == 1u && p1.per_session_k[0] == 3u,
+                      "S4 Dyn-K c=1 allocates full K=3");
+
+            std::vector<shelf::runtime::SpecSessionBudgetState> s4(4u);
+            const auto p4 = plan_mistral5_dyn_k(s4, pol);
+            std::uint64_t sum4 = 0u;
+            for (const auto k : p4.per_session_k) sum4 += k;
+            ctx.check(!p4.ar_fallback && sum4 > 0u && sum4 <= 8u,
+                      "S4 Dyn-K c=4 scales cleanly within verify row budget");
+
+            std::vector<shelf::runtime::SpecSessionBudgetState> s8(8u);
+            const auto p8 = plan_mistral5_dyn_k(s8, pol);
+            std::uint64_t sum8 = 0u;
+            for (const auto k : p8.per_session_k) sum8 += k;
+            ctx.check(sum8 <= 4u, "S4 Dyn-K c=8 caps extra verify rows strictly");
+
+            std::vector<shelf::runtime::SpecSessionBudgetState> s16(16u);
+            const auto p16 = plan_mistral5_dyn_k(s16, pol);
+            std::uint64_t sum16 = 0u;
+            for (const auto k : p16.per_session_k) sum16 += k;
+            ctx.check(p16.ar_fallback && sum16 == 0u,
+                      "S4 Dyn-K c=16 cleanly falls back to AR (K=0, zero overhead)");
+
+            std::vector<shelf::runtime::SpecSessionBudgetState> slow(1u);
+            slow[0].observe_round(0u, 3u);
+            slow[0].observe_round(0u, 3u);
+            const auto pslow = plan_mistral5_dyn_k(slow, pol);
+            ctx.check(pslow.per_session_k[0] == 0u,
+                      "S4 Dyn-K drops to K=0 when session acceptance EMA collapses");
+
+            ctx.check(should_early_stop_draft_margin(1u, 3u, 0.40f, pol),
+                      "S4 Dyn-K early-stops depth 2 when margin < 0.75");
+            ctx.check(!should_early_stop_draft_margin(1u, 3u, 0.85f, pol),
+                      "S4 Dyn-K continues to depth 2 when margin >= 0.75");
+            ctx.check(should_early_stop_draft_margin(2u, 3u, 0.85f, pol),
+                      "S4 Dyn-K early-stops depth 3 under tighter depth-2 threshold (0.9375)");
+            ctx.check(!should_early_stop_draft_margin(2u, 3u, 1.20f, pol),
+                      "S4 Dyn-K continues to depth 3 when margin >= 0.9375");
+
+            const std::array<float, 4u> v0 = {3.5f, 5.0f, 5.0f, 4.0f};
+            const std::array<std::int32_t, 4u> i0 = {10, 200, 100, 300};
+            const std::array<float, 4u> v1 = {3.0f, 4.9f, 2.0f, 3.9f};
+            const std::array<std::int32_t, 4u> i1 = {11, 201, 101, 301};
+            float gv0 = 0.0f, gv1 = 0.0f;
+            std::int32_t gi0 = -1, gi1 = -1;
+            merge_tp_top2(v0, i0, v1, i1, gv0, gi0, gv1, gi1);
+            ctx.check(gv0 == 5.0f && gi0 == 100 && gv1 == 5.0f && gi1 == 200,
+                      "S4 merge_tp_top2 deterministic lowest-id tie-breaking across TP=4");
+
+            const auto k_dec1 = make_graph_key(1u, false, true, true, false, false, false, false, false);
+            const auto k_ver4 = make_graph_key(4u, true, true, true, false, true, false, false, true);
+            const auto k_mtp1 = make_graph_key(1u, true, false, true, false, false, true, true, false);
+            const auto k_mtp3 = make_graph_key(3u, true, false, true, true, false, true, true, false);
+            ctx.check(!(k_dec1 == k_ver4) && !(k_ver4 == k_mtp1) && !(k_mtp1 == k_mtp3),
+                      "S4 graph keys cleanly distinguish Decode T=1, Verify T=2..4, and MTP Draft K=1..3");
+        }
+
+        // 8d. Real 95B 3.25 bpw + MTP + GDP 4-slot Snapshot Ring + DCP VRAM Residency Checks
+        {
+            auto cfg_res = parse_config_json(build_real_72l_params_json());
+            ctx.check(cfg_res.ok(), "S4 parse real 95B config");
+            if (cfg_res.ok()) {
+                Mistral5Config exl3_325 = cfg_res.value();
+                exl3_325.routed_expert_format = RoutedExpertFormat::Exl3Int8;
+                exl3_325.exl3.detected = true;
+                exl3_325.exl3.routed_w1_bpw = 3.0f;
+                exl3_325.exl3.routed_w2_bpw = 3.5f;
+                exl3_325.exl3.trunk_bpw = 6.0f;
+                exl3_325.exl3.latent_bf16 = true;
+                exl3_325.exl3.dsa_wq_b_bf16 = true;
+                exl3_325.exl3.embed_format = MatrixStorageFormat::Int8W32;
+                exl3_325.exl3.lm_head_format = MatrixStorageFormat::Int8W32;
+                exl3_325.mtp.enabled = true;
+                exl3_325.mtp.n_layers = 1u;
+                exl3_325.mtp.depth = 3u;
+                exl3_325.mtp.is_moe = true;
+                exl3_325.mtp.shortcut_moe = true;
+                exl3_325.mtp.dsa = exl3_325.dsa;
+                exl3_325.mtp.dsa.fp8_kv_cache = false;
+
+                constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+                constexpr double kMiB = 1024.0 * 1024.0;
+
+                auto tp2 = plan_tp_sharding(exl3_325, 2u, 0u);
+                ctx.check(tp2.ok(), "S4 95B TP=2 plan");
+                if (tp2.ok()) {
+                    for (const std::uint32_t seq : {262144u, 524288u, 1048576u}) {
+                        const auto br = estimate_rank_vram_breakdown(
+                            exl3_325, tp2.value(), seq, 64u, false, DcpMode::On, 1u, /*include_mtp_kv=*/true);
+                        const double tot_gib = static_cast<double>(br.total_bytes) / kGiB;
+                        const double snap_mib = static_cast<double>(br.gdp_snapshot_ring_bytes) / kMiB;
+                        ctx.check(br.mtp_weight_bytes > 0u && br.mtp_kv_dsa_bytes > 0u &&
+                                      snap_mib > 50.0 && snap_mib < 60.0 && tot_gib < 29.0,
+                                  "S4 95B EXL3 3.25bpw+MTP+Snap+DCP 2xR9700 fits @seq=" +
+                                      std::to_string(seq) + " (total=" + std::to_string(tot_gib) +
+                                      " GiB, snap=" + std::to_string(snap_mib) + " MiB)");
+                    }
+                }
+
+                auto tp4 = plan_tp_sharding(exl3_325, 4u, 0u);
+                ctx.check(tp4.ok(), "S4 95B TP=4 plan");
+                if (tp4.ok()) {
+                    for (const std::uint32_t seq : {262144u, 524288u, 1048576u}) {
+                        const auto br = estimate_rank_vram_breakdown(
+                            exl3_325, tp4.value(), seq, 64u, false, DcpMode::On, 1u, /*include_mtp_kv=*/true);
+                        const double tot_gib = static_cast<double>(br.total_bytes) / kGiB;
+                        const double snap_mib = static_cast<double>(br.gdp_snapshot_ring_bytes) / kMiB;
+                        ctx.check(br.mtp_weight_bytes > 0u && br.mtp_kv_dsa_bytes > 0u &&
+                                      snap_mib > 25.0 && snap_mib < 30.0 && tot_gib < 18.0,
+                                  "S4 95B EXL3 3.25bpw+MTP+Snap+DCP 4xR9700 fits @seq=" +
+                                      std::to_string(seq) + " (total=" + std::to_string(tot_gib) +
+                                      " GiB, snap=" + std::to_string(snap_mib) + " MiB)");
+                    }
+                }
+            }
         }
     }
 

@@ -191,6 +191,25 @@ struct BlockHostWeights {
     LatentMoeHostWeights moe;
 };
 
+struct MtpLayerHostWeights {
+    std::uint32_t layer_index = 0u;
+    SparseMqaHostWeights attn;
+    bool is_moe = false;
+    bool has_shortcut = false;
+    DenseFfnHostWeights dense_ffn;
+    LatentMoeHostWeights moe;
+};
+
+struct MtpHostWeights {
+    bool loaded = false;
+    bool use_megatron_norm = true;
+    HostVector norm_e;
+    HostVector norm_h;
+    HostMatrix linear;
+    HostVector norm;
+    std::vector<MtpLayerHostWeights> layers;
+};
+
 struct CheckpointLoadStats {
     std::uint64_t qscale_tensors_validated = 0u;
     std::uint64_t mxfp4_expert_planes_loaded = 0u;
@@ -204,6 +223,7 @@ struct CheckpointLoadStats {
     std::uint64_t consumed_tensors = 0u;
     std::uint64_t unexpected_tensors = 0u;
     std::uint64_t skipped_non_stage1_tensors = 0u;
+    bool mtp_loaded = false;
 };
 
 struct RankCheckpoint {
@@ -214,6 +234,7 @@ struct RankCheckpoint {
     HostVector wide_readout_logit;
     HostMatrix output_weight;
     std::vector<BlockHostWeights> blocks;
+    MtpHostWeights mtp;
     CheckpointLoadStats stats{};
 };
 
@@ -223,6 +244,7 @@ struct LoadCheckpointOptions {
     bool retain_canonical_mxfp4 = false;
     bool build_native_mxfp4 = true;
     bool validate_qscales = true;
+    bool load_mtp = true;
     Mxfp8Mode mxfp8_mode = Mxfp8Mode::Auto;
     std::uint32_t num_threads = 0u;
 };

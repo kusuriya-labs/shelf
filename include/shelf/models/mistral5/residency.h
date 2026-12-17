@@ -179,22 +179,46 @@ struct BlockDeviceWeights {
     LatentMoeDeviceWeights moe;
 };
 
+struct MtpLayerDeviceWeights {
+    std::uint32_t layer_index = 0u;
+    SparseMqaDeviceWeights attn;
+    bool is_moe = false;
+    bool has_shortcut = false;
+    DenseFfnDeviceWeights dense_ffn;
+    LatentMoeDeviceWeights moe;
+};
+
+struct MtpDeviceWeights {
+    bool loaded = false;
+    bool use_megatron_norm = true;
+    DeviceVector norm_e;
+    DeviceVector norm_h;
+    DeviceMatrix linear;
+    DeviceVector norm;
+    std::vector<MtpLayerDeviceWeights> layers;
+};
+
 struct RankDeviceWeights {
     DeviceMatrix tok_embeddings;
     DeviceVector final_norm;
     DeviceVector wide_readout_logit;
     DeviceMatrix output_weight;
     std::vector<BlockDeviceWeights> blocks;
+    MtpDeviceWeights mtp;
     std::uint64_t total_weight_bytes = 0u;
+    std::uint64_t mtp_weight_bytes = 0u;
 };
 
 struct RankStatePool {
     std::uint32_t max_seq_len = 0u;
     std::uint32_t local_max_seq_len = 0u;
     std::uint32_t seq_len = 0u;
+    std::uint32_t mtp_seq_len = 0u;
     DcpPagePlan dcp{};
     bool fp8_kv_cache = false;
     bool fp8_indexer = false;
+    bool mtp_fp8_kv_cache = false;
+    bool mtp_fp8_indexer = false;
     std::uint32_t kv_row_bytes = 0u;
     std::uint32_t indexer_row_bytes = 0u;
 
@@ -203,6 +227,13 @@ struct RankStatePool {
     std::vector<bf16_t*> gdp_k_conv_states;
     std::vector<bf16_t*> gdp_v_conv_states;
 
+    // Stage 4: Pre-allocated 4-slot GDP snapshot ring for zero-replay speculative verify rollback.
+    std::uint32_t gdp_snapshot_slots = 0u;
+    std::vector<float*> gdp_ssm_snapshots;
+    std::vector<bf16_t*> gdp_q_conv_snapshots;
+    std::vector<bf16_t*> gdp_k_conv_snapshots;
+    std::vector<bf16_t*> gdp_v_conv_snapshots;
+
     std::vector<std::uint8_t*> mqa_kv_fp8;
     std::vector<bf16_t*> mqa_k_bf16;
     std::vector<bf16_t*> mqa_v_bf16;
@@ -210,6 +241,14 @@ struct RankStatePool {
     std::vector<std::uint8_t*> dsa_k_fp8;
     std::vector<float*> dsa_k_fp8_scales;
     std::vector<bf16_t*> dsa_k_bf16;
+
+    // Stage 4: MTP per-layer KV & DSA Indexer pools (fp8_kv_cache=false -> BF16 KV, DCP-sharded).
+    std::vector<std::uint8_t*> mtp_mqa_kv_fp8;
+    std::vector<bf16_t*> mtp_mqa_k_bf16;
+    std::vector<bf16_t*> mtp_mqa_v_bf16;
+    std::vector<std::uint8_t*> mtp_dsa_k_fp8;
+    std::vector<float*> mtp_dsa_k_fp8_scales;
+    std::vector<bf16_t*> mtp_dsa_k_bf16;
 };
 
 struct RankWorkspace {
@@ -303,10 +342,18 @@ struct RankWorkspace {
     Mistral5StepDescriptor* step_desc = nullptr;
     std::int32_t* token_ids = nullptr;
     bf16_t* final_hidden = nullptr;
+    bf16_t* target_wide_readout = nullptr;
+    bf16_t* mtp_prev_hidden = nullptr;
+    bf16_t* mtp_concat = nullptr;
+    bf16_t* mtp_x = nullptr;
+    bf16_t* mtp_residual = nullptr;
+    bf16_t* mtp_hidden_out = nullptr;
     float* logits_f32 = nullptr;
     bf16_t* tp_reduce_buf = nullptr;
     float* tp_argmax_vals = nullptr;
     std::int32_t* tp_argmax_ids = nullptr;
+    float* mtp_top2_vals = nullptr;
+    std::int32_t* mtp_top2_ids = nullptr;
 };
 
 struct RankResidency {
@@ -331,6 +378,7 @@ struct ResidencyOptions {
     std::size_t arena_bytes_per_rank = 0u;
     bool force_bf16_kv = false;
     bool validate_qscales = true;
+    bool enable_mtp = true;
     DcpMode dcp_mode = DcpMode::Auto;
     std::uint32_t dcp_page_size = kDcpPageSize;
     Mxfp8Mode mxfp8_mode = Mxfp8Mode::Auto;
@@ -346,6 +394,7 @@ struct Residency {
     bool mxfp8_enabled = false;
     GraphMode graph_mode = GraphMode::Auto;
     bool graph_enabled = false;
+    bool mtp_loaded = false;
     Mistral5SwitchTopology4 switch_topology{};
     std::vector<RankResidency> ranks;
     bool p2p_enabled = false;
@@ -390,9 +439,12 @@ struct Residency {
 
 struct RankVramBreakdown {
     std::size_t weight_bytes = 0u;
+    std::size_t mtp_weight_bytes = 0u;
     std::size_t gdp_state_bytes = 0u;
+    std::size_t gdp_snapshot_ring_bytes = 0u;
     std::size_t kv_cache_bytes = 0u;
     std::size_t dsa_indexer_bytes = 0u;
+    std::size_t mtp_kv_dsa_bytes = 0u;
     std::size_t workspace_bytes = 0u;
     std::size_t total_bytes = 0u;
     double kv_dsa_bytes_per_token_per_rank = 0.0;

@@ -633,6 +633,7 @@ Result<Mistral5Config> parse_config_json(const std::string& json_text) try {
         cfg.mtp.enabled = true;
         cfg.mtp.n_layers = read_u32(mtp, "n_layers", 1u);
         cfg.mtp.depth = read_u32(mtp, "depth", 3u);
+        cfg.mtp.norm_strategy = mtp.value("norm_strategy", std::string("megatron"));
         cfg.mtp.is_moe = mtp.value("is_moe", false);
         cfg.mtp.shortcut_moe = mtp.value("shortcut_moe", false);
         if (mtp.contains("dsa") && mtp.at("dsa").is_object()) {
@@ -833,6 +834,14 @@ Result<GraphMode> parse_graph_mode(const std::string& text) {
         "mistral5: invalid graph mode (expected auto|on|off)", __FILE__, __LINE__);
 }
 
+Result<DynKMode> parse_dyn_k_mode(const std::string& text) {
+    if (text == "auto") return DynKMode::Auto;
+    if (text == "on" || text == "1" || text == "true") return DynKMode::On;
+    if (text == "off" || text == "0" || text == "false") return DynKMode::Off;
+    return Status::invalid_argument(
+        "mistral5: invalid dyn_k mode (expected auto|on|off)", __FILE__, __LINE__);
+}
+
 bool resolve_mxfp8_enabled(Mxfp8Mode mode) noexcept {
     if (mode == Mxfp8Mode::On) return true;
     if (mode == Mxfp8Mode::Off) return false;
@@ -858,6 +867,41 @@ bool resolve_graph_enabled(GraphMode mode, std::uint32_t tp_size, bool p2p_enabl
     }
     if (lower == "off" || lower == "0" || lower == "false") return false;
     return true;
+}
+
+bool resolve_dyn_k_enabled(DynKMode mode) noexcept {
+    if (mode == DynKMode::Off) return false;
+    if (mode == DynKMode::On) return true;
+    const char* env = std::getenv("SHELF_MISTRAL5_DYN_K");
+    if (env == nullptr || env[0] == '\0') return true;
+    std::string lower(env);
+    for (char& ch : lower) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (lower == "off" || lower == "0" || lower == "false") return false;
+    return true;
+}
+
+std::uint32_t resolve_mtp_drafts(
+    std::int32_t requested,
+    const Mistral5Config& cfg,
+    bool mtp_loaded) noexcept {
+    if (!mtp_loaded || !cfg.mtp.enabled || cfg.mtp.n_layers == 0u || cfg.mtp.depth == 0u) {
+        return 0u;
+    }
+    const std::uint32_t cap = std::min(cfg.mtp.depth, kMistral5MaxMtpDepth);
+    if (requested >= 0) {
+        return std::min(static_cast<std::uint32_t>(requested), cap);
+    }
+    const char* env = std::getenv("SHELF_MISTRAL5_MTP_DRAFTS");
+    if (env != nullptr && env[0] != '\0') {
+        char* end = nullptr;
+        const long parsed = std::strtol(env, &end, 10);
+        if (end != env && *end == '\0' && parsed >= 0) {
+            return std::min(static_cast<std::uint32_t>(parsed), cap);
+        }
+    }
+    return cap;
 }
 
 Result<DcpPagePlan> plan_dcp_sharding(

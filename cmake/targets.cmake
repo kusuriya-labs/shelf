@@ -668,6 +668,7 @@ add_library(shelf_mistral5_model STATIC
     src/shelf/models/mistral5/gdp.hip
     src/shelf/models/mistral5/dsa.hip
     src/shelf/models/mistral5/moe.hip
+    src/shelf/models/mistral5/mtp.hip
     src/shelf/models/mistral5/tp_team.hip
     src/shelf/models/mistral5/graph.cpp
     src/shelf/models/mistral5/backend.cpp
@@ -683,6 +684,8 @@ target_link_libraries(shelf_mistral5_model PUBLIC
     shelf_quant_reference
     shelf_kernels_optimized
     shelf_runtime
+    shelf_spec_budget
+    shelf_spec_coupling
 )
 target_compile_options(shelf_mistral5_model PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_mistral5_model)

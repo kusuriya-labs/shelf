@@ -52,6 +52,8 @@ void print_usage(FILE* f) {
         "  --max-seq-len N          Maximum sequence length (default: 4096)\n"
         "  --kv-cache-dtype MODE    auto|fp8|bf16 (default: auto)\n"
         "  --dcp MODE               auto|on|off Decode Context Parallelism (default: auto)\n"
+        "  --mtp-drafts N           Max MTP draft depth 0..3 (-1=auto via SHELF_MISTRAL5_MTP_DRAFTS)\n"
+        "  --dyn-k MODE             auto|on|off Unified Host Dyn-K (default: auto)\n"
         "  --arena-gib G            Fixed VRAM arena per rank in GiB (0=auto)\n"
         "  --input-ids-file PATH    Prompt token IDs file (single request)\n"
         "  --new-tokens N           Number of tokens to generate (default: 32)\n"
@@ -85,6 +87,9 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
         {"capabilities", {
             {"prefix_cache", false},
             {"min_p", true},
+            {"mtp", exec.mtp_enabled()},
+            {"max_mtp_drafts", exec.max_mtp_drafts()},
+            {"dyn_k", exec.dyn_k_enabled()},
             {"reasoning_effort", Json::array({"low", "high", "max"})},
         }},
     });
@@ -144,6 +149,7 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
                     {"fp8_indexer", rr.state.fp8_indexer},
                 });
             }
+            const auto& ms = exec.mtp_stats();
             reply_json({
                 {"event", "stats"},
                 {"max_concurrent_requests", 1},
@@ -158,6 +164,22 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
                 {"dcp_enabled", exec.residency().dcp_enabled},
                 {"dcp_page_size", exec.residency().dcp_page_size},
                 {"p2p_enabled", exec.residency().p2p_enabled},
+                {"mtp_enabled", exec.mtp_enabled()},
+                {"max_mtp_drafts", exec.max_mtp_drafts()},
+                {"dyn_k_enabled", exec.dyn_k_enabled()},
+                {"mtp_stats", {
+                    {"rounds", ms.rounds},
+                    {"draft_tokens", ms.draft_tokens},
+                    {"accepted_tokens", ms.accepted_tokens},
+                    {"emitted_tokens", ms.emitted_tokens},
+                    {"avg_accept_len", ms.avg_accept_len()},
+                    {"accept_rate", ms.accept_rate()},
+                    {"early_stopped_rounds", ms.early_stopped_rounds},
+                    {"dyn_k_histogram", Json::array({
+                        ms.dyn_k_histogram[0], ms.dyn_k_histogram[1],
+                        ms.dyn_k_histogram[2], ms.dyn_k_histogram[3]
+                    })},
+                }},
                 {"arena_used_bytes", total_arena_used},
                 {"arena_capacity_bytes", total_arena_cap},
                 {"weight_bytes", total_weights},
@@ -267,43 +289,88 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
             std::int32_t cur_tok = -1;
             double prefill_ms = 0.0;
             double decode_ms = 0.0;
-            for (std::uint32_t step_i = 0u; step_i < max_new; ++step_i) {
-                const std::span<const std::int32_t> inp = step_i == 0u
-                    ? std::span<const std::int32_t>(prompt.data(), prompt.size())
-                    : std::span<const std::int32_t>(&cur_tok, 1u);
-                const auto st_t0 = std::chrono::steady_clock::now();
-                if (sc.temperature <= 0.0f) {
-                    auto r = exec.forward_last_argmax(inp);
-                    if (!r.ok()) {
-                        reply_request({{"event", "error"}, {"id", req_id}, {"message", r.status().message()}});
-                        finish_reason = "error";
+            exec.reset_mtp_stats();
+            if (exec.mtp_enabled()) {
+                std::uint64_t sample_idx = 0u;
+                const auto p_t0 = std::chrono::steady_clock::now();
+                auto first_r = exec.prefill_speculative(prompt, sc, sample_idx);
+                const auto p_t1 = std::chrono::steady_clock::now();
+                prefill_ms = std::chrono::duration<double, std::milli>(p_t1 - p_t0).count();
+                if (!first_r.ok()) {
+                    reply_request({{"event", "error"}, {"id", req_id}, {"message", first_r.status().message()}});
+                    finish_reason = "error";
+                } else {
+                    cur_tok = first_r.value();
+                    ++sample_idx;
+                    generated.push_back(cur_tok);
+                    reply_request({{"event", "token"}, {"id", req_id}, {"token", cur_tok}});
+                    if (!ignore_eos && cur_tok == kMistral5EosTokenId) {
+                        finish_reason = "stop";
+                    }
+                    while (finish_reason == "length" && generated.size() < max_new) {
+                        const std::uint32_t rem = max_new - static_cast<std::uint32_t>(generated.size());
+                        const auto d_t0 = std::chrono::steady_clock::now();
+                        auto rr_step = exec.speculative_decode_round(cur_tok, rem, sc, sample_idx);
+                        const auto d_t1 = std::chrono::steady_clock::now();
+                        decode_ms += std::chrono::duration<double, std::milli>(d_t1 - d_t0).count();
+                        if (!rr_step.ok()) {
+                            reply_request({{"event", "error"}, {"id", req_id}, {"message", rr_step.status().message()}});
+                            finish_reason = "error";
+                            break;
+                        }
+                        for (const std::int32_t tok : rr_step.value().emitted_tokens) {
+                            cur_tok = tok;
+                            ++sample_idx;
+                            generated.push_back(cur_tok);
+                            reply_request({{"event", "token"}, {"id", req_id}, {"token", cur_tok}});
+                            if (!ignore_eos && cur_tok == kMistral5EosTokenId) {
+                                finish_reason = "stop";
+                                break;
+                            }
+                            if (generated.size() >= max_new) break;
+                        }
+                    }
+                }
+            } else {
+                for (std::uint32_t step_i = 0u; step_i < max_new; ++step_i) {
+                    const std::span<const std::int32_t> inp = step_i == 0u
+                        ? std::span<const std::int32_t>(prompt.data(), prompt.size())
+                        : std::span<const std::int32_t>(&cur_tok, 1u);
+                    const auto st_t0 = std::chrono::steady_clock::now();
+                    if (sc.temperature <= 0.0f) {
+                        auto r = exec.forward_last_argmax(inp);
+                        if (!r.ok()) {
+                            reply_request({{"event", "error"}, {"id", req_id}, {"message", r.status().message()}});
+                            finish_reason = "error";
+                            break;
+                        }
+                        cur_tok = r.value();
+                    } else {
+                        auto r = exec.forward_last_logits(inp);
+                        if (!r.ok()) {
+                            reply_request({{"event", "error"}, {"id", req_id}, {"message", r.status().message()}});
+                            finish_reason = "error";
+                            break;
+                        }
+                        cur_tok = sample_logits_cpu(r.value(), sc, rng);
+                    }
+                    const auto st_t1 = std::chrono::steady_clock::now();
+                    const double step_ms = std::chrono::duration<double, std::milli>(st_t1 - st_t0).count();
+                    if (step_i == 0u) {
+                        prefill_ms = step_ms;
+                    } else {
+                        decode_ms += step_ms;
+                    }
+                    generated.push_back(cur_tok);
+                    reply_request({{"event", "token"}, {"id", req_id}, {"token", cur_tok}});
+                    if (!ignore_eos && cur_tok == kMistral5EosTokenId) {
+                        finish_reason = "stop";
                         break;
                     }
-                    cur_tok = r.value();
-                } else {
-                    auto r = exec.forward_last_logits(inp);
-                    if (!r.ok()) {
-                        reply_request({{"event", "error"}, {"id", req_id}, {"message", r.status().message()}});
-                        finish_reason = "error";
-                        break;
-                    }
-                    cur_tok = sample_logits_cpu(r.value(), sc, rng);
-                }
-                const auto st_t1 = std::chrono::steady_clock::now();
-                const double step_ms = std::chrono::duration<double, std::milli>(st_t1 - st_t0).count();
-                if (step_i == 0u) {
-                    prefill_ms = step_ms;
-                } else {
-                    decode_ms += step_ms;
-                }
-                generated.push_back(cur_tok);
-                reply_request({{"event", "token"}, {"id", req_id}, {"token", cur_tok}});
-                if (!ignore_eos && cur_tok == kMistral5EosTokenId) {
-                    finish_reason = "stop";
-                    break;
                 }
             }
             if (finish_reason != "error") {
+                const auto& ms = exec.mtp_stats();
                 reply_request({
                     {"event", "done"},
                     {"id", req_id},
@@ -311,6 +378,16 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
                     {"generated_tokens", generated.size()},
                     {"prefill_ms", prefill_ms},
                     {"decode_ms", decode_ms},
+                    {"mtp_stats", {
+                        {"rounds", ms.rounds},
+                        {"draft_tokens", ms.draft_tokens},
+                        {"accepted_tokens", ms.accepted_tokens},
+                        {"avg_accept_len", ms.avg_accept_len()},
+                        {"dyn_k_histogram", Json::array({
+                            ms.dyn_k_histogram[0], ms.dyn_k_histogram[1],
+                            ms.dyn_k_histogram[2], ms.dyn_k_histogram[3]
+                        })},
+                    }},
                 });
             }
         } catch (const std::exception& e) {
@@ -332,6 +409,8 @@ int compute(int argc, char** argv) {
     std::string dump_logits_path;
     std::string kv_dtype = "auto";
     std::string dcp_arg = "auto";
+    std::string dyn_k_arg = "auto";
+    std::int32_t mtp_drafts = -1;
     std::uint32_t max_seq_len = 4096u;
     std::uint32_t new_tokens = 32u;
     float arena_gib = 0.0f;
@@ -387,6 +466,17 @@ int compute(int argc, char** argv) {
             const char* v = need("--dcp");
             if (v == nullptr) return 2;
             dcp_arg = v;
+        } else if (arg == "--mtp-drafts") {
+            const char* v = need("--mtp-drafts");
+            if (v == nullptr) return 2;
+            char* end = nullptr;
+            const long parsed = std::strtol(v, &end, 10);
+            if (end == v || *end != '\0' || parsed < -1 || parsed > 3) return 2;
+            mtp_drafts = static_cast<std::int32_t>(parsed);
+        } else if (arg == "--dyn-k") {
+            const char* v = need("--dyn-k");
+            if (v == nullptr) return 2;
+            dyn_k_arg = v;
         } else if (arg == "--max-seq-len") {
             const char* v = need("--max-seq-len");
             if (v == nullptr || !parse_u32(v, max_seq_len) || max_seq_len == 0u) return 2;
@@ -474,6 +564,11 @@ int compute(int argc, char** argv) {
         std::fprintf(stderr, "%s\n", dcp_mode_res.status().message().c_str());
         return 2;
     }
+    auto dyn_k_res = parse_dyn_k_mode(dyn_k_arg);
+    if (!dyn_k_res.ok()) {
+        std::fprintf(stderr, "%s\n", dyn_k_res.status().message().c_str());
+        return 2;
+    }
 
     ResidencyOptions ropts{};
     ropts.devices = devices;
@@ -483,6 +578,7 @@ int compute(int argc, char** argv) {
         ? static_cast<std::size_t>(arena_gib * 1024.0 * 1024.0 * 1024.0)
         : 0u;
     ropts.force_bf16_kv = (kv_dtype == "bf16");
+    ropts.enable_mtp = (mtp_drafts != 0);
     ropts.dcp_mode = dcp_mode_res.value();
 
     auto res = Residency::load(model_dir, ropts);
@@ -496,6 +592,7 @@ int compute(int argc, char** argv) {
         return 1;
     }
     auto exec = exec_res.release();
+    exec->configure_mtp(mtp_drafts, dyn_k_res.value());
 
     auto finish = [&](int rc) {
         const Status st = exec->shutdown();
@@ -525,28 +622,59 @@ int compute(int argc, char** argv) {
     std::int32_t cur_tok = -1;
     std::vector<float> last_logits;
 
-    for (std::uint32_t s = 0u; s < new_tokens; ++s) {
-        const std::span<const std::int32_t> inp = s == 0u
-            ? std::span<const std::int32_t>(ids.data(), ids.size())
-            : std::span<const std::int32_t>(&cur_tok, 1u);
-        if (!dump_logits_path.empty() || sc.temperature > 0.0f) {
-            auto lr = exec->forward_last_logits(inp);
-            if (!lr.ok()) {
-                std::fprintf(stderr, "%s\n", lr.status().message().c_str());
-                return finish(1);
-            }
-            last_logits = lr.release();
-            cur_tok = sample_logits_cpu(last_logits, sc, rng);
-        } else {
-            auto ar = exec->forward_last_argmax(inp);
-            if (!ar.ok()) {
-                std::fprintf(stderr, "%s\n", ar.status().message().c_str());
-                return finish(1);
-            }
-            cur_tok = ar.value();
+    if (exec->mtp_enabled() && dump_logits_path.empty() && new_tokens > 0u) {
+        std::uint64_t sample_idx = 0u;
+        auto first_r = exec->prefill_speculative(ids, sc, sample_idx);
+        if (!first_r.ok()) {
+            std::fprintf(stderr, "%s\n", first_r.status().message().c_str());
+            return finish(1);
         }
+        cur_tok = first_r.value();
+        ++sample_idx;
         generated.push_back(cur_tok);
-        if (cur_tok == kMistral5EosTokenId) break;
+        bool hit_eos = (cur_tok == kMistral5EosTokenId);
+        while (!hit_eos && generated.size() < new_tokens) {
+            const std::uint32_t rem = new_tokens - static_cast<std::uint32_t>(generated.size());
+            auto step_r = exec->speculative_decode_round(cur_tok, rem, sc, sample_idx);
+            if (!step_r.ok()) {
+                std::fprintf(stderr, "%s\n", step_r.status().message().c_str());
+                return finish(1);
+            }
+            for (const std::int32_t tok : step_r.value().emitted_tokens) {
+                cur_tok = tok;
+                ++sample_idx;
+                generated.push_back(cur_tok);
+                if (cur_tok == kMistral5EosTokenId) {
+                    hit_eos = true;
+                    break;
+                }
+                if (generated.size() >= new_tokens) break;
+            }
+        }
+    } else {
+        for (std::uint32_t s = 0u; s < new_tokens; ++s) {
+            const std::span<const std::int32_t> inp = s == 0u
+                ? std::span<const std::int32_t>(ids.data(), ids.size())
+                : std::span<const std::int32_t>(&cur_tok, 1u);
+            if (!dump_logits_path.empty() || sc.temperature > 0.0f) {
+                auto lr = exec->forward_last_logits(inp);
+                if (!lr.ok()) {
+                    std::fprintf(stderr, "%s\n", lr.status().message().c_str());
+                    return finish(1);
+                }
+                last_logits = lr.release();
+                cur_tok = sample_logits_cpu(last_logits, sc, rng);
+            } else {
+                auto ar = exec->forward_last_argmax(inp);
+                if (!ar.ok()) {
+                    std::fprintf(stderr, "%s\n", ar.status().message().c_str());
+                    return finish(1);
+                }
+                cur_tok = ar.value();
+            }
+            generated.push_back(cur_tok);
+            if (cur_tok == kMistral5EosTokenId) break;
+        }
     }
 
     if (!dump_logits_path.empty() && !last_logits.empty()) {
@@ -562,6 +690,20 @@ int compute(int argc, char** argv) {
         std::printf("%s%d", idx ? "," : "", generated[idx]);
     }
     std::printf("\nGENERATED_TOKENS=%zu\n", generated.size());
+    if (exec->mtp_enabled()) {
+        const auto& ms = exec->mtp_stats();
+        std::printf(
+            "MTP_ROUNDS=%llu MTP_DRAFT_TOKENS=%llu MTP_ACCEPTED_TOKENS=%llu "
+            "MTP_AVG_ACCEPT_LEN=%.4f MTP_DYN_K_HIST=%llu,%llu,%llu,%llu\n",
+            static_cast<unsigned long long>(ms.rounds),
+            static_cast<unsigned long long>(ms.draft_tokens),
+            static_cast<unsigned long long>(ms.accepted_tokens),
+            ms.avg_accept_len(),
+            static_cast<unsigned long long>(ms.dyn_k_histogram[0]),
+            static_cast<unsigned long long>(ms.dyn_k_histogram[1]),
+            static_cast<unsigned long long>(ms.dyn_k_histogram[2]),
+            static_cast<unsigned long long>(ms.dyn_k_histogram[3]));
+    }
     return finish(0);
 }
 

@@ -229,13 +229,18 @@ Status allocate_state_pool(
     const DcpPagePlan& dcp,
     gpu::GpuArena& arena,
     bool force_bf16_kv,
+    bool mtp_active,
     RankStatePool& pool) {
     pool.dcp = dcp;
     pool.max_seq_len = dcp.global_max_seq_len;
     pool.local_max_seq_len = dcp.local_max_seq_len;
     pool.seq_len = 0u;
+    pool.mtp_seq_len = 0u;
     pool.fp8_kv_cache = cfg.dsa.enabled && cfg.dsa.fp8_kv_cache && !force_bf16_kv && (cfg.head_dim == 256u);
     pool.fp8_indexer = cfg.dsa.enabled && cfg.dsa.fp8_indexer && ((cfg.dsa.head_dim % 32u) == 0u);
+    const DsaConfig& mtp_dsa = cfg.mtp.dsa.enabled ? cfg.mtp.dsa : cfg.dsa;
+    pool.mtp_fp8_kv_cache = mtp_active && mtp_dsa.enabled && mtp_dsa.fp8_kv_cache && !force_bf16_kv && (cfg.head_dim == 256u);
+    pool.mtp_fp8_indexer = mtp_active && mtp_dsa.enabled && mtp_dsa.fp8_indexer && ((mtp_dsa.head_dim % 32u) == 0u);
     pool.kv_row_bytes = pool.fp8_kv_cache ? kFp8KvRowBytes : (2u * cfg.head_dim * sizeof(bf16_t));
     pool.indexer_row_bytes = pool.fp8_indexer ? (cfg.dsa.head_dim + sizeof(float)) : (cfg.dsa.head_dim * sizeof(bf16_t));
 
@@ -251,6 +256,13 @@ Status allocate_state_pool(
         pool.gdp_q_conv_states.resize(cfg.num_gdp_layers, nullptr);
         pool.gdp_k_conv_states.resize(cfg.num_gdp_layers, nullptr);
         pool.gdp_v_conv_states.resize(cfg.num_gdp_layers, nullptr);
+        if (mtp_active) {
+            pool.gdp_snapshot_slots = kGdpSnapshotSlots;
+            pool.gdp_ssm_snapshots.resize(cfg.num_gdp_layers, nullptr);
+            pool.gdp_q_conv_snapshots.resize(cfg.num_gdp_layers, nullptr);
+            pool.gdp_k_conv_snapshots.resize(cfg.num_gdp_layers, nullptr);
+            pool.gdp_v_conv_snapshots.resize(cfg.num_gdp_layers, nullptr);
+        }
         for (std::uint32_t i = 0u; i < cfg.num_gdp_layers; ++i) {
             auto ssm = alloc_typed<float>(arena, ssm_elems);
             if (!ssm.ok()) return ssm.status();
@@ -264,6 +276,20 @@ Status allocate_state_pool(
             pool.gdp_q_conv_states[i] = qc.value();
             pool.gdp_k_conv_states[i] = kc.value();
             pool.gdp_v_conv_states[i] = vc.value();
+            if (mtp_active) {
+                auto ssm_snap = alloc_typed<float>(arena, ssm_elems * kGdpSnapshotSlots);
+                if (!ssm_snap.ok()) return ssm_snap.status();
+                auto qc_snap = alloc_typed<bf16_t>(arena, q_conv_elems * kGdpSnapshotSlots);
+                if (!qc_snap.ok()) return qc_snap.status();
+                auto kc_snap = alloc_typed<bf16_t>(arena, k_conv_elems * kGdpSnapshotSlots);
+                if (!kc_snap.ok()) return kc_snap.status();
+                auto vc_snap = alloc_typed<bf16_t>(arena, v_conv_elems * kGdpSnapshotSlots);
+                if (!vc_snap.ok()) return vc_snap.status();
+                pool.gdp_ssm_snapshots[i] = ssm_snap.value();
+                pool.gdp_q_conv_snapshots[i] = qc_snap.value();
+                pool.gdp_k_conv_snapshots[i] = kc_snap.value();
+                pool.gdp_v_conv_snapshots[i] = vc_snap.value();
+            }
         }
     }
 
@@ -311,6 +337,51 @@ Status allocate_state_pool(
             }
         }
     }
+
+    if (mtp_active && cfg.mtp.n_layers > 0u) {
+        const std::size_t local_slots = pool.local_max_seq_len;
+        const std::size_t kv_tokens = local_slots * tp.local_attn_kv_heads;
+        if (pool.mtp_fp8_kv_cache) {
+            pool.mtp_mqa_kv_fp8.resize(cfg.mtp.n_layers, nullptr);
+            for (std::uint32_t i = 0u; i < cfg.mtp.n_layers; ++i) {
+                auto kv = alloc_typed<std::uint8_t>(arena, kv_tokens * kFp8KvRowBytes);
+                if (!kv.ok()) return kv.status();
+                pool.mtp_mqa_kv_fp8[i] = kv.value();
+            }
+        } else {
+            pool.mtp_mqa_k_bf16.resize(cfg.mtp.n_layers, nullptr);
+            pool.mtp_mqa_v_bf16.resize(cfg.mtp.n_layers, nullptr);
+            for (std::uint32_t i = 0u; i < cfg.mtp.n_layers; ++i) {
+                auto k = alloc_typed<bf16_t>(arena, kv_tokens * cfg.head_dim);
+                if (!k.ok()) return k.status();
+                auto v = alloc_typed<bf16_t>(arena, kv_tokens * cfg.head_dim);
+                if (!v.ok()) return v.status();
+                pool.mtp_mqa_k_bf16[i] = k.value();
+                pool.mtp_mqa_v_bf16[i] = v.value();
+            }
+        }
+        if (mtp_dsa.enabled) {
+            if (pool.mtp_fp8_indexer) {
+                pool.mtp_dsa_k_fp8.resize(cfg.mtp.n_layers, nullptr);
+                pool.mtp_dsa_k_fp8_scales.resize(cfg.mtp.n_layers, nullptr);
+                for (std::uint32_t i = 0u; i < cfg.mtp.n_layers; ++i) {
+                    auto dk = alloc_typed<std::uint8_t>(arena, local_slots * mtp_dsa.head_dim);
+                    if (!dk.ok()) return dk.status();
+                    auto ds = alloc_typed<float>(arena, local_slots);
+                    if (!ds.ok()) return ds.status();
+                    pool.mtp_dsa_k_fp8[i] = dk.value();
+                    pool.mtp_dsa_k_fp8_scales[i] = ds.value();
+                }
+            } else {
+                pool.mtp_dsa_k_bf16.resize(cfg.mtp.n_layers, nullptr);
+                for (std::uint32_t i = 0u; i < cfg.mtp.n_layers; ++i) {
+                    auto dk = alloc_typed<bf16_t>(arena, local_slots * mtp_dsa.head_dim);
+                    if (!dk.ok()) return dk.status();
+                    pool.mtp_dsa_k_bf16[i] = dk.value();
+                }
+            }
+        }
+    }
     return Status::make_ok();
 }
 
@@ -351,6 +422,7 @@ Status allocate_workspace(
     gpu::GpuArena& arena,
     std::uint32_t max_batch_rows,
     bool mxfp8_enabled,
+    bool mtp_active,
     RankWorkspace& ws) {
     ws.max_batch_rows = max_batch_rows;
     const std::size_t M = max_batch_rows;
@@ -419,20 +491,24 @@ Status allocate_workspace(
         }
     }
 
-    if (cfg.num_attn_layers > 0u) {
+    if (cfg.num_attn_layers > 0u || mtp_active) {
         const std::size_t qd = static_cast<std::size_t>(tp.local_attn_heads) * cfg.head_dim;
         const std::size_t kvd = static_cast<std::size_t>(tp.local_attn_kv_heads) * cfg.head_dim;
         st = alloc_b(M * qd, ws.attn_q); if (!st.ok()) return st;
         st = alloc_b(M * kvd, ws.attn_k); if (!st.ok()) return st;
         st = alloc_b(M * kvd, ws.attn_v); if (!st.ok()) return st;
         st = alloc_b(M * qd, ws.attn_out); if (!st.ok()) return st;
-        const std::size_t topk = std::min<std::size_t>(cfg.dsa.topk, dcp.global_max_seq_len);
-        if (cfg.dsa.enabled) {
+        const DsaConfig& eff_dsa = cfg.dsa.enabled ? cfg.dsa : cfg.mtp.dsa;
+        const std::uint32_t dsa_n_heads = std::max(cfg.dsa.n_heads, cfg.mtp.dsa.n_heads);
+        const std::uint32_t dsa_head_dim = std::max(cfg.dsa.head_dim, cfg.mtp.dsa.head_dim);
+        const std::uint32_t dsa_topk_cfg = std::max(cfg.dsa.topk, cfg.mtp.dsa.topk);
+        const std::size_t topk = std::min<std::size_t>(dsa_topk_cfg, dcp.global_max_seq_len);
+        if (eff_dsa.enabled) {
             st = alloc_b(M * D, ws.dsa_q_normed); if (!st.ok()) return st;
-            st = alloc_b(M * cfg.dsa.n_heads * cfg.dsa.head_dim, ws.dsa_q); if (!st.ok()) return st;
-            st = alloc_b(M * cfg.dsa.head_dim, ws.dsa_k); if (!st.ok()) return st;
-            st = alloc_b(M * cfg.dsa.head_dim, ws.dsa_k_normed); if (!st.ok()) return st;
-            st = alloc_b(M * cfg.dsa.n_heads, ws.dsa_weights); if (!st.ok()) return st;
+            st = alloc_b(M * dsa_n_heads * dsa_head_dim, ws.dsa_q); if (!st.ok()) return st;
+            st = alloc_b(M * dsa_head_dim, ws.dsa_k); if (!st.ok()) return st;
+            st = alloc_b(M * dsa_head_dim, ws.dsa_k_normed); if (!st.ok()) return st;
+            st = alloc_b(M * dsa_n_heads, ws.dsa_weights); if (!st.ok()) return st;
             st = alloc_f(static_cast<std::size_t>(ws.dsa_score_rows) * ws.dsa_score_stride, ws.dsa_scores); if (!st.ok()) return st;
             st = alloc_i(M * topk, ws.dsa_topk_indices); if (!st.ok()) return st;
             st = alloc_u(M, ws.dsa_topk_counts); if (!st.ok()) return st;
@@ -442,7 +518,7 @@ Status allocate_workspace(
             st = alloc_b(M * full_qd, ws.dcp_attn_q_full); if (!st.ok()) return st;
             st = alloc_f(M * full_qd, ws.dcp_partial_o); if (!st.ok()) return st;
             st = alloc_f(M * cfg.n_heads, ws.dcp_partial_lse); if (!st.ok()) return st;
-            if (cfg.dsa.enabled) {
+            if (eff_dsa.enabled) {
                 st = alloc_f(M * topk, ws.dcp_local_topk_scores); if (!st.ok()) return st;
                 st = alloc_i(M * topk, ws.dcp_local_topk_pos); if (!st.ok()) return st;
                 st = alloc_u(M, ws.dcp_local_topk_counts); if (!st.ok()) return st;
@@ -529,6 +605,9 @@ Status allocate_workspace(
             max_n = std::max(max_n, round_up_u32(tp.local_shared_hidden, 128u));
             max_n = std::max(max_n, round_up_u32(cfg.moe.expert_latent_dim, 128u));
         }
+        if (mtp_active) {
+            max_k = std::max(max_k, round_up_u32(2u * cfg.dim, 128u));
+        }
         ws.exl3_max_k = max_k;
         auto ec = alloc_typed<std::int8_t>(arena, M * max_k);
         if (!ec.ok()) return ec.status();
@@ -556,6 +635,9 @@ Status allocate_workspace(
         if (cfg.moe.enabled) {
             max_k = std::max(max_k, round_up_u32(tp.local_shared_hidden, 32u));
         }
+        if (mtp_active) {
+            max_k = std::max(max_k, round_up_u32(2u * cfg.dim, 32u));
+        }
         ws.mxfp8_max_k = max_k;
         auto mc = alloc_typed<std::uint8_t>(arena, kernel::mxfp8_act_codes_bytes(max_batch_rows, max_k));
         if (!mc.ok()) return mc.status();
@@ -572,6 +654,16 @@ Status allocate_workspace(
     }
     st = alloc_i(M, ws.token_ids); if (!st.ok()) return st;
     st = alloc_b(M * D, ws.final_hidden); if (!st.ok()) return st;
+    if (mtp_active) {
+        st = alloc_b(M * D, ws.target_wide_readout); if (!st.ok()) return st;
+        st = alloc_b(M * D, ws.mtp_prev_hidden); if (!st.ok()) return st;
+        st = alloc_b(M * 2u * D, ws.mtp_concat); if (!st.ok()) return st;
+        st = alloc_b(M * D, ws.mtp_x); if (!st.ok()) return st;
+        st = alloc_b(M * D, ws.mtp_residual); if (!st.ok()) return st;
+        st = alloc_b(M * D, ws.mtp_hidden_out); if (!st.ok()) return st;
+        st = alloc_f(M * 2u, ws.mtp_top2_vals); if (!st.ok()) return st;
+        st = alloc_i(M * 2u, ws.mtp_top2_ids); if (!st.ok()) return st;
+    }
     st = alloc_f(static_cast<std::size_t>(ws.logits_max_rows) * tp.local_vocab_size, ws.logits_f32); if (!st.ok()) return st;
     st = alloc_b(M * std::max<std::size_t>(D, cfg.moe.expert_latent_dim), ws.tp_reduce_buf); if (!st.ok()) return st;
     st = alloc_f(M, ws.tp_argmax_vals); if (!st.ok()) return st;
@@ -709,21 +801,52 @@ RankVramBreakdown estimate_rank_vram_breakdown(
             }
         }
     }
-    if (include_mtp_kv && config.mtp.enabled) {
+    std::size_t mtp_w_bytes = 0u;
+    if (include_mtp_kv && config.mtp.enabled && config.mtp.n_layers > 0u) {
+        const std::size_t n_mtp = config.mtp.n_layers;
         const std::size_t qd = static_cast<std::size_t>(tp.local_attn_heads) * config.head_dim;
         const std::size_t kvd = static_cast<std::size_t>(tp.local_attn_kv_heads) * config.head_dim;
         const bool q_attn = config.quantization.quantize_attn_projections;
-        w_bytes += qscale_mat(D, 2u * D, true);
-        w_bytes += qscale_mat(qd, D, q_attn) + qscale_mat(kvd, D, q_attn) +
-                   qscale_mat(kvd, D, q_attn) + qscale_mat(D, qd, q_attn);
-        if (config.mtp.dsa.enabled) {
-            const std::size_t iq = static_cast<std::size_t>(config.mtp.dsa.n_heads) * config.mtp.dsa.head_dim;
-            w_bytes += qscale_mat(iq, D, config.quantization.quantize_indexer_q_projection);
+        mtp_w_bytes += qscale_mat(D, 2u * D, true);
+        mtp_w_bytes += 3u * D * 2u; // mtp_norm_e, mtp_norm_h, mtp_norm
+        const DsaConfig& mdsa = config.mtp.dsa.enabled ? config.mtp.dsa : config.dsa;
+        for (std::size_t mi = 0u; mi < n_mtp; ++mi) {
+            mtp_w_bytes += qscale_mat(qd, D, q_attn) + qscale_mat(kvd, D, q_attn) +
+                           qscale_mat(kvd, D, q_attn) + qscale_mat(D, qd, q_attn);
+            if (mdsa.enabled) {
+                const std::size_t iq = static_cast<std::size_t>(mdsa.n_heads) * mdsa.head_dim;
+                if (is_exl3) {
+                    mtp_w_bytes += !config.exl3.dsa_wq_b_bf16 ? trunk_mat(iq, D) : (iq * D * 2u);
+                } else {
+                    mtp_w_bytes += qscale_mat(iq, D, config.quantization.quantize_indexer_q_projection);
+                }
+                mtp_w_bytes += (static_cast<std::size_t>(mdsa.head_dim) + mdsa.n_heads) * D * 2u;
+            }
+            if (config.mtp.is_moe && config.moe.enabled) {
+                const std::size_t LD = config.moe.expert_latent_dim;
+                const std::size_t FE = tp.local_expert_hidden;
+                const std::size_t E = config.moe.num_experts;
+                mtp_w_bytes += (is_exl3 && !config.exl3.latent_bf16)
+                    ? (trunk_mat(LD, D) + trunk_mat(D, LD))
+                    : (2u * LD * D * 2u);
+                mtp_w_bytes += qscale_mat(tp.local_shared_hidden, D, true) +
+                               qscale_mat(D, tp.local_shared_hidden, true);
+                mtp_w_bytes += E * D * 2u;
+                if (is_exl3) {
+                    mtp_w_bytes += E * (estimate_exl3_matrix_bytes(FE, LD, w1_bpw) +
+                                        estimate_exl3_matrix_bytes(LD, FE, w2_bpw));
+                } else {
+                    mtp_w_bytes += E * (FE * (LD / 2u + LD / 32u) + LD * (FE / 2u + FE / 32u));
+                    mtp_w_bytes += E * (FE + LD);
+                }
+            } else {
+                mtp_w_bytes += qscale_mat(tp.local_dense_hidden, D, true) +
+                               qscale_mat(D, tp.local_dense_hidden, true);
+            }
         }
-        if (config.mtp.is_moe && config.moe.enabled) {
-            w_bytes += qscale_mat(tp.local_shared_hidden, D, true) + qscale_mat(D, tp.local_shared_hidden, true);
-        }
+        w_bytes += mtp_w_bytes;
     }
+    out.mtp_weight_bytes = mtp_w_bytes;
     out.weight_bytes = w_bytes;
     out.mxfp8_vram_saved_bytes = mxfp8_saved;
 
@@ -731,8 +854,7 @@ RankVramBreakdown estimate_rank_vram_breakdown(
     const bool fp8_idx = config.dsa.enabled && config.dsa.fp8_indexer && ((config.dsa.head_dim % 32u) == 0u);
     const std::size_t kv_row = fp8_kv ? kFp8KvRowBytes : (2u * config.head_dim * 2u);
     const std::size_t idx_row = fp8_idx ? (config.dsa.head_dim + sizeof(float)) : (config.dsa.head_dim * 2u);
-    const std::size_t attn_layers =
-        static_cast<std::size_t>(config.num_attn_layers) + (include_mtp_kv ? 1u : 0u);
+    const std::size_t attn_layers = static_cast<std::size_t>(config.num_attn_layers);
     out.kv_cache_bytes =
         static_cast<std::size_t>(conc) * attn_layers * out.local_max_seq_len *
         tp.local_attn_kv_heads * kv_row;
@@ -740,8 +862,31 @@ RankVramBreakdown estimate_rank_vram_breakdown(
         out.dsa_indexer_bytes =
             static_cast<std::size_t>(conc) * attn_layers * out.local_max_seq_len * idx_row;
     }
+
+    std::size_t mtp_per_tok_replicated = 0u;
+    if (include_mtp_kv && config.mtp.enabled && config.mtp.n_layers > 0u) {
+        const DsaConfig& mdsa = config.mtp.dsa.enabled ? config.mtp.dsa : config.dsa;
+        const bool mtp_fp8_kv = mdsa.enabled && mdsa.fp8_kv_cache && !force_bf16_kv && (config.head_dim == 256u);
+        const bool mtp_fp8_idx = mdsa.enabled && mdsa.fp8_indexer && ((mdsa.head_dim % 32u) == 0u);
+        const std::size_t mtp_kv_row = mtp_fp8_kv ? kFp8KvRowBytes : (2u * config.head_dim * 2u);
+        const std::size_t mtp_idx_row = mtp_fp8_idx ? (mdsa.head_dim + sizeof(float)) : (mdsa.head_dim * 2u);
+        const std::size_t mtp_kv_b =
+            static_cast<std::size_t>(conc) * config.mtp.n_layers * out.local_max_seq_len *
+            tp.local_attn_kv_heads * mtp_kv_row;
+        const std::size_t mtp_idx_b = mdsa.enabled
+            ? (static_cast<std::size_t>(conc) * config.mtp.n_layers * out.local_max_seq_len * mtp_idx_row)
+            : 0u;
+        out.kv_cache_bytes += mtp_kv_b;
+        out.dsa_indexer_bytes += mtp_idx_b;
+        out.mtp_kv_dsa_bytes = mtp_kv_b + mtp_idx_b;
+        mtp_per_tok_replicated =
+            static_cast<std::size_t>(config.mtp.n_layers) *
+            (tp.local_attn_kv_heads * mtp_kv_row + (mdsa.enabled ? mtp_idx_row : 0u));
+    }
+
     const std::size_t per_tok_replicated =
-        attn_layers * (tp.local_attn_kv_heads * kv_row + (config.dsa.enabled ? idx_row : 0u));
+        attn_layers * (tp.local_attn_kv_heads * kv_row + (config.dsa.enabled ? idx_row : 0u)) +
+        mtp_per_tok_replicated;
     out.kv_dsa_bytes_per_token_per_rank =
         static_cast<double>(per_tok_replicated) / static_cast<double>(out.dcp_world);
 
@@ -756,6 +901,10 @@ RankVramBreakdown estimate_rank_vram_breakdown(
             hist * sizeof(bf16_t);
         out.gdp_state_bytes =
             static_cast<std::size_t>(conc) * config.num_gdp_layers * (ssm_bytes + conv_bytes);
+        if (include_mtp_kv && config.mtp.enabled) {
+            out.gdp_snapshot_ring_bytes =
+                static_cast<std::size_t>(kGdpSnapshotSlots) * out.gdp_state_bytes;
+        }
     }
     const std::uint32_t score_stride = out.local_max_seq_len;
     const std::uint32_t dsa_score_rows = compute_dsa_score_rows(max_batch_rows, score_stride);
@@ -790,8 +939,8 @@ RankVramBreakdown estimate_rank_vram_breakdown(
     out.workspace_bytes = ws_est;
 
     const std::size_t raw_total =
-        out.weight_bytes + out.gdp_state_bytes + out.kv_cache_bytes +
-        out.dsa_indexer_bytes + out.workspace_bytes;
+        out.weight_bytes + out.gdp_state_bytes + out.gdp_snapshot_ring_bytes +
+        out.kv_cache_bytes + out.dsa_indexer_bytes + out.workspace_bytes;
     out.total_bytes = align_up(raw_total + (raw_total / 64u) + 192u * 1024u * 1024u, 1024u * 1024u);
     return out;
 }
@@ -895,10 +1044,12 @@ Result<std::unique_ptr<Residency>> Residency::load(
         if (!dev_guard.ok()) return dev_guard.status();
 
         std::size_t arena_bytes = options.arena_bytes_per_rank;
+        const bool want_mtp = options.enable_mtp && cfg.mtp.enabled && cfg.mtp.n_layers > 0u;
         if (arena_bytes == 0u) {
-            arena_bytes = estimate_rank_vram_bytes(
+            arena_bytes = estimate_rank_vram_breakdown(
                 cfg, tp, options.max_seq_len, options.max_batch_rows,
-                options.force_bf16_kv, options.dcp_mode, 1u, options.mxfp8_mode);
+                options.force_bf16_kv, options.dcp_mode, 1u, want_mtp,
+                options.dcp_page_size, options.mxfp8_mode).total_bytes;
         }
         std::size_t free_bytes = 0u;
         std::size_t total_bytes = 0u;
@@ -957,6 +1108,7 @@ Result<std::unique_ptr<Residency>> Residency::load(
         load_opts.build_native_mxfp4 = true;
         load_opts.retain_canonical_mxfp4 = false;
         load_opts.validate_qscales = options.validate_qscales && (r == 0u);
+        load_opts.load_mtp = options.enable_mtp;
         load_opts.mxfp8_mode = options.mxfp8_mode;
 
         auto ckpt_res = load_rank_checkpoint(model_dir, load_opts);
@@ -968,6 +1120,7 @@ Result<std::unique_ptr<Residency>> Residency::load(
         if (r == 0u) {
             res->config = ckpt.config;
             res->load_stats = ckpt.stats;
+            res->mtp_loaded = ckpt.mtp.loaded;
         }
 
         std::uint64_t& wbytes = rr.weights.total_weight_bytes;
@@ -1075,11 +1228,90 @@ Result<std::unique_ptr<Residency>> Residency::load(
             }
         }
 
-        st = allocate_state_pool(ckpt.config, tp, dcp, *rr.arena, options.force_bf16_kv, rr.state);
+        if (ckpt.mtp.loaded) {
+            const std::uint64_t before_mtp = wbytes;
+            rr.weights.mtp.loaded = true;
+            rr.weights.mtp.use_megatron_norm = ckpt.mtp.use_megatron_norm;
+            if (ckpt.mtp.use_megatron_norm) {
+                st = upload_vector(*rr.arena, rr.stream, ckpt.mtp.norm_e, rr.weights.mtp.norm_e, wbytes);
+                if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_vector(*rr.arena, rr.stream, ckpt.mtp.norm_h, rr.weights.mtp.norm_h, wbytes);
+                if (!st.ok()) { (void)res->shutdown(); return st; }
+            }
+            st = upload_matrix(*rr.arena, rr.stream, ckpt.mtp.linear, rr.weights.mtp.linear, wbytes);
+            if (!st.ok()) { (void)res->shutdown(); return st; }
+            st = upload_vector(*rr.arena, rr.stream, ckpt.mtp.norm, rr.weights.mtp.norm, wbytes);
+            if (!st.ok()) { (void)res->shutdown(); return st; }
+
+            rr.weights.mtp.layers.resize(ckpt.mtp.layers.size());
+            for (std::size_t mi = 0u; mi < ckpt.mtp.layers.size(); ++mi) {
+                const auto& hml = ckpt.mtp.layers[mi];
+                auto& dml = rr.weights.mtp.layers[mi];
+                dml.layer_index = hml.layer_index;
+                dml.is_moe = hml.is_moe;
+                dml.has_shortcut = hml.has_shortcut;
+
+                st = upload_vector(*rr.arena, rr.stream, hml.attn.attention_norm, dml.attn.attention_norm, wbytes);
+                if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_matrix(*rr.arena, rr.stream, hml.attn.wq, dml.attn.wq, wbytes);
+                if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_matrix(*rr.arena, rr.stream, hml.attn.wk, dml.attn.wk, wbytes);
+                if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_matrix(*rr.arena, rr.stream, hml.attn.wv, dml.attn.wv, wbytes);
+                if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_matrix(*rr.arena, rr.stream, hml.attn.wo, dml.attn.wo, wbytes);
+                if (!st.ok()) { (void)res->shutdown(); return st; }
+                dml.attn.has_indexer = hml.attn.has_indexer;
+                if (hml.attn.has_indexer) {
+                    st = upload_vector(*rr.arena, rr.stream, hml.attn.indexer.q_input_norm_weight, dml.attn.indexer.q_input_norm_weight, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    st = upload_vector(*rr.arena, rr.stream, hml.attn.indexer.q_input_norm_bias, dml.attn.indexer.q_input_norm_bias, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    st = upload_matrix(*rr.arena, rr.stream, hml.attn.indexer.wq_b, dml.attn.indexer.wq_b, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    st = upload_matrix(*rr.arena, rr.stream, hml.attn.indexer.wk, dml.attn.indexer.wk, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    st = upload_vector(*rr.arena, rr.stream, hml.attn.indexer.k_norm_weight, dml.attn.indexer.k_norm_weight, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    st = upload_vector(*rr.arena, rr.stream, hml.attn.indexer.k_norm_bias, dml.attn.indexer.k_norm_bias, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    st = upload_matrix(*rr.arena, rr.stream, hml.attn.indexer.weights_proj, dml.attn.indexer.weights_proj, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                }
+
+                if (hml.is_moe) {
+                    st = upload_vector(*rr.arena, rr.stream, hml.moe.ffn_norm, dml.moe.ffn_norm, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    dml.moe.has_shortcut = hml.moe.has_shortcut;
+                    if (hml.moe.has_shortcut) {
+                        st = upload_vector(*rr.arena, rr.stream, hml.moe.shortcut_pre_norm, dml.moe.shortcut_pre_norm, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    }
+                    st = upload_matrix(*rr.arena, rr.stream, hml.moe.gate, dml.moe.gate, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    if (cfg.moe.use_load_balancing_bias) {
+                        st = upload_vector(*rr.arena, rr.stream, hml.moe.router_biases, dml.moe.router_biases, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    }
+                    st = upload_matrix(*rr.arena, rr.stream, hml.moe.down_proj, dml.moe.down_proj, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    if (cfg.moe.expert_latent_rms_norm) {
+                        st = upload_vector(*rr.arena, rr.stream, hml.moe.latent_norm, dml.moe.latent_norm, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    }
+                    st = upload_matrix(*rr.arena, rr.stream, hml.moe.up_proj, dml.moe.up_proj, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    st = upload_matrix(*rr.arena, rr.stream, hml.moe.shared_w1, dml.moe.shared_w1, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    st = upload_matrix(*rr.arena, rr.stream, hml.moe.shared_w2, dml.moe.shared_w2, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    dml.moe.routed.format = hml.moe.routed.format;
+                    if (hml.moe.routed.format == RoutedExpertFormat::Exl3Int8) {
+                        st = upload_exl3_plane(*rr.arena, rr.stream, hml.moe.routed.w1_exl3, dml.moe.routed.w1_exl3, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                        st = upload_exl3_plane(*rr.arena, rr.stream, hml.moe.routed.w2_exl3, dml.moe.routed.w2_exl3, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    } else {
+                        st = upload_mxfp4_plane(*rr.arena, rr.stream, hml.moe.routed.w1_mxfp4, dml.moe.routed.w1_mxfp4, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                        st = upload_mxfp4_plane(*rr.arena, rr.stream, hml.moe.routed.w2_mxfp4, dml.moe.routed.w2_mxfp4, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    }
+                } else {
+                    st = upload_vector(*rr.arena, rr.stream, hml.dense_ffn.ffn_norm, dml.dense_ffn.ffn_norm, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    st = upload_matrix(*rr.arena, rr.stream, hml.dense_ffn.w1, dml.dense_ffn.w1, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    st = upload_matrix(*rr.arena, rr.stream, hml.dense_ffn.w2, dml.dense_ffn.w2, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                }
+            }
+            rr.weights.mtp_weight_bytes = wbytes - before_mtp;
+        }
+
+        const bool mtp_active = ckpt.mtp.loaded;
+        st = allocate_state_pool(ckpt.config, tp, dcp, *rr.arena, options.force_bf16_kv, mtp_active, rr.state);
         if (!st.ok()) { (void)res->shutdown(); return st; }
         st = allocate_workspace(
             ckpt.config, tp, dcp, *rr.arena, options.max_batch_rows,
-            res->mxfp8_enabled || (ckpt.stats.mxfp8_matrices_loaded > 0u), rr.ws);
+            res->mxfp8_enabled || (ckpt.stats.mxfp8_matrices_loaded > 0u), mtp_active, rr.ws);
         if (!st.ok()) { (void)res->shutdown(); return st; }
 
         if (tp_size > 1u) {
@@ -1143,7 +1375,7 @@ Result<std::unique_ptr<Residency>> Residency::load(
             }
             res->host_reduce_staging[r] = static_cast<bf16_t*>(hp);
 
-            if (res->dcp_enabled && cfg.num_attn_layers > 0u) {
+            if (res->dcp_enabled && (cfg.num_attn_layers > 0u || mtp_active)) {
                 const std::size_t M = options.max_batch_rows;
                 const std::size_t local_q_elems = align_up(M * tp.local_attn_heads * cfg.head_dim, 16u);
                 const std::size_t full_o_elems = align_up(M * cfg.n_heads * cfg.head_dim, 16u);
@@ -1285,6 +1517,7 @@ Status Residency::reset_state() {
         auto guard = gpu::ScopedDevice::create(rr.device_id);
         if (!guard.ok()) return guard.status();
         rr.state.seq_len = 0u;
+        rr.state.mtp_seq_len = 0u;
         if (config.gdp.enabled) {
             const std::size_t ssm_bytes =
                 static_cast<std::size_t>(rr.tp.local_gdp_v_heads) *

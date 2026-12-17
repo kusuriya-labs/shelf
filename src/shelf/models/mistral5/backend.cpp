@@ -4,7 +4,9 @@
 #include <shelf/models/mistral5/dsa.h>
 #include <shelf/models/mistral5/gdp.h>
 #include <shelf/models/mistral5/moe.h>
+#include <shelf/models/mistral5/mtp.h>
 #include <shelf/models/mistral5/ops.h>
+#include <shelf/runtime/spec_sampling_coupling.h>
 
 #include <algorithm>
 #include <cmath>
@@ -82,6 +84,7 @@ public:
         st.max_new_tokens = req.max_new_tokens;
         st.sampling = req.sampling;
         st.rng_state = req.sampling.seed == 0u ? 0x243f6a8885a308d3ull : req.sampling.seed;
+        st.sample_index = 0u;
         active_ = std::move(st);
         return active_->id;
     }
@@ -106,6 +109,50 @@ public:
             return out;
         }
         auto& req = *active_;
+        const bool use_mtp = executor_->mtp_enabled();
+
+        auto emit_token = [&](std::int32_t tok) -> bool {
+            req.last_token = tok;
+            ++req.generated;
+            ++req.sample_index;
+            const bool hit_eos = (tok == kMistral5EosTokenId);
+            const bool hit_limit = (req.generated >= req.max_new_tokens);
+            runtime::StepTokenEvent ev{};
+            ev.id = req.id;
+            ev.token = tok;
+            ev.finished = hit_eos || hit_limit;
+            if (hit_eos) {
+                ev.finish_reason = runtime::FinishReason::Eos;
+            } else if (hit_limit) {
+                ev.finish_reason = runtime::FinishReason::MaxNewTokens;
+            }
+            out.events.push_back(std::move(ev));
+            if (hit_eos || hit_limit) {
+                active_.reset();
+                out.idle = true;
+                return true;
+            }
+            return false;
+        };
+
+        if (use_mtp) {
+            if (req.generated == 0u) {
+                auto first_res = executor_->prefill_speculative(
+                    req.prompt, req.sampling, req.sample_index);
+                if (!first_res.ok()) return first_res.status();
+                (void)emit_token(first_res.value());
+                return out;
+            }
+            const std::uint32_t remaining = req.max_new_tokens - req.generated;
+            auto round_res = executor_->speculative_decode_round(
+                req.last_token, remaining, req.sampling, req.sample_index);
+            if (!round_res.ok()) return round_res.status();
+            for (const std::int32_t tok : round_res.value().emitted_tokens) {
+                if (emit_token(tok)) break;
+            }
+            return out;
+        }
+
         const std::span<const std::int32_t> step_tokens = req.generated == 0u
             ? std::span<const std::int32_t>(req.prompt.data(), req.prompt.size())
             : std::span<const std::int32_t>(&req.last_token, 1u);
@@ -127,26 +174,7 @@ public:
             }
             next_tok = sample_logits_cpu(logits, req.sampling, req.rng_state);
         }
-
-        req.last_token = next_tok;
-        ++req.generated;
-
-        const bool hit_eos = (next_tok == kMistral5EosTokenId);
-        const bool hit_limit = (req.generated >= req.max_new_tokens);
-        runtime::StepTokenEvent ev{};
-        ev.id = req.id;
-        ev.token = next_tok;
-        ev.finished = hit_eos || hit_limit;
-        if (hit_eos) {
-            ev.finish_reason = runtime::FinishReason::Eos;
-        } else if (hit_limit) {
-            ev.finish_reason = runtime::FinishReason::MaxNewTokens;
-        }
-        out.events.push_back(std::move(ev));
-        if (hit_eos || hit_limit) {
-            active_.reset();
-            out.idle = true;
-        }
+        (void)emit_token(next_tok);
         return out;
     }
 
@@ -186,6 +214,7 @@ private:
         std::int32_t last_token = 0;
         runtime::SamplingConfig sampling{};
         std::uint64_t rng_state = 0u;
+        std::uint64_t sample_index = 0u;
     };
 
     std::unique_ptr<Executor> executor_;
@@ -269,7 +298,26 @@ std::int32_t sample_logits_cpu(
 Executor::Executor(std::unique_ptr<Residency> residency)
     : residency_(std::move(residency)),
       team_(std::make_unique<TpTeam>(*residency_)),
-      graph_cache_(std::make_unique<Mistral5GraphCache>()) {}
+      graph_cache_(std::make_unique<Mistral5GraphCache>()) {
+    configure_mtp(-1, DynKMode::Auto);
+}
+
+void Executor::configure_mtp(std::int32_t requested_drafts, DynKMode dyn_k_mode) noexcept {
+    if (residency_ == nullptr) {
+        resolved_mtp_drafts_ = 0u;
+        dyn_k_policy_.enabled = false;
+        dyn_k_policy_.max_drafts = 0u;
+        return;
+    }
+    resolved_mtp_drafts_ = resolve_mtp_drafts(
+        requested_drafts, residency_->config, residency_->mtp_loaded);
+    dyn_k_policy_.enabled = resolve_dyn_k_enabled(dyn_k_mode);
+    dyn_k_policy_.max_drafts = resolved_mtp_drafts_;
+}
+
+bool Executor::mtp_enabled() const noexcept {
+    return residency_ != nullptr && residency_->mtp_loaded && resolved_mtp_drafts_ > 0u;
+}
 
 Executor::~Executor() {
     (void)shutdown();
@@ -286,12 +334,20 @@ Status Executor::reset() {
     if (shut_down_ || residency_ == nullptr) {
         return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
     }
+    budget_state_.reset();
+    pending_mtp_tokens_.clear();
+    mtp_synced_ = false;
     return residency_->reset_state();
 }
 
 std::uint32_t Executor::seq_len() const noexcept {
     if (residency_ == nullptr || residency_->ranks.empty()) return 0u;
     return residency_->ranks[0].state.seq_len;
+}
+
+std::uint32_t Executor::mtp_seq_len() const noexcept {
+    if (residency_ == nullptr || residency_->ranks.empty()) return 0u;
+    return residency_->ranks[0].state.mtp_seq_len;
 }
 
 const Mistral5Config& Executor::config() const noexcept {
@@ -324,7 +380,9 @@ Status Executor::run_rank_chunk(
     bool include_argmax,
     bool capturing,
     const Mistral5StepDescriptor* step_desc,
-    bool dcp_sparse_topk) {
+    bool dcp_sparse_topk,
+    bool record_gdp_snapshots,
+    bool save_target_hidden) {
     const Mistral5Config& cfg = residency_->config;
     RankResidency& rr = residency_->ranks[rank];
     const TpShardPlan& tp = rr.tp;
@@ -452,17 +510,25 @@ Status Executor::run_rank_chunk(
             if (!st.ok()) return st;
 
             const std::size_t gi = static_cast<std::size_t>(spec.gdp_state_index);
-            st = hip_check(launch_gdp_conv1d_silu(ws.gdp_q, static_cast<const bf16_t*>(g.q_conv1d.data), state.gdp_q_conv_states[gi], ws.gdp_q_conv, rows, q_dim, cfg.gdp.conv_kernel_size, stream), "mistral5: gdp q_conv", __FILE__, __LINE__);
+            const bool snap = record_gdp_snapshots && (gi < state.gdp_ssm_snapshots.size()) &&
+                              (state.gdp_ssm_snapshots[gi] != nullptr);
+            bf16_t* q_snap = snap ? state.gdp_q_conv_snapshots[gi] : nullptr;
+            bf16_t* k_snap = snap ? state.gdp_k_conv_snapshots[gi] : nullptr;
+            bf16_t* v_snap = snap ? state.gdp_v_conv_snapshots[gi] : nullptr;
+            float* ssm_snap = snap ? state.gdp_ssm_snapshots[gi] : nullptr;
+
+            st = hip_check(launch_gdp_conv1d_silu(ws.gdp_q, static_cast<const bf16_t*>(g.q_conv1d.data), state.gdp_q_conv_states[gi], ws.gdp_q_conv, rows, q_dim, cfg.gdp.conv_kernel_size, stream, q_snap), "mistral5: gdp q_conv", __FILE__, __LINE__);
             if (!st.ok()) return st;
-            st = hip_check(launch_gdp_conv1d_silu(ws.gdp_k, static_cast<const bf16_t*>(g.k_conv1d.data), state.gdp_k_conv_states[gi], ws.gdp_k_conv, rows, k_dim, cfg.gdp.conv_kernel_size, stream), "mistral5: gdp k_conv", __FILE__, __LINE__);
+            st = hip_check(launch_gdp_conv1d_silu(ws.gdp_k, static_cast<const bf16_t*>(g.k_conv1d.data), state.gdp_k_conv_states[gi], ws.gdp_k_conv, rows, k_dim, cfg.gdp.conv_kernel_size, stream, k_snap), "mistral5: gdp k_conv", __FILE__, __LINE__);
             if (!st.ok()) return st;
-            st = hip_check(launch_gdp_conv1d_silu(ws.gdp_v, static_cast<const bf16_t*>(g.v_conv1d.data), state.gdp_v_conv_states[gi], ws.gdp_v_conv, rows, v_dim, cfg.gdp.conv_kernel_size, stream), "mistral5: gdp v_conv", __FILE__, __LINE__);
+            st = hip_check(launch_gdp_conv1d_silu(ws.gdp_v, static_cast<const bf16_t*>(g.v_conv1d.data), state.gdp_v_conv_states[gi], ws.gdp_v_conv, rows, v_dim, cfg.gdp.conv_kernel_size, stream, v_snap), "mistral5: gdp v_conv", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
             const bool use_fused_decode =
                 (rows <= 16u) && (cfg.gdp.num_householder == 3u) &&
                 (cfg.gdp.qk_head_dim == 128u) && ((cfg.gdp.v_head_dim % 8u) == 0u) &&
-                ((reinterpret_cast<std::uintptr_t>(state.gdp_ssm_states[gi]) % 16u) == 0u);
+                ((reinterpret_cast<std::uintptr_t>(state.gdp_ssm_states[gi]) % 16u) == 0u) &&
+                (ssm_snap == nullptr || (reinterpret_cast<std::uintptr_t>(ssm_snap) % 16u) == 0u);
             if (use_fused_decode) {
                 st = hip_check(
                     launch_gdp_decode_fused_gates(
@@ -475,7 +541,7 @@ Status Executor::run_rank_chunk(
                         cfg.gdp.num_householder,
                         cfg.gdp.decay_lower_bound.has_value(),
                         cfg.gdp.decay_lower_bound.value_or(0.0f),
-                        stream),
+                        stream, ssm_snap),
                     "mistral5: gdp fused decode", __FILE__, __LINE__);
                 if (!st.ok()) return st;
             } else {
@@ -499,7 +565,7 @@ Status Executor::run_rank_chunk(
                         state.gdp_ssm_states[gi], ws.gdp_rec_out,
                         rows, tp.local_gdp_v_heads, cfg.gdp.qk_head_dim, cfg.gdp.v_head_dim,
                         cfg.gdp.num_householder, stream,
-                        ws.gdp_wy_workspace, ws.gdp_wy_workspace_floats),
+                        ws.gdp_wy_workspace, ws.gdp_wy_workspace_floats, ssm_snap),
                     "mistral5: gdp recurrence", __FILE__, __LINE__);
                 if (!st.ok()) return st;
             }
@@ -879,6 +945,18 @@ Status Executor::run_rank_chunk(
         }
     }
 
+    if (save_target_hidden && ws.target_wide_readout != nullptr) {
+        st = hip_check(
+            launch_wr_read_raw(
+                ws.residual_streams,
+                cfg.wide_residual.enabled
+                    ? static_cast<const float*>(rr.weights.wide_readout_logit.data)
+                    : nullptr,
+                ws.target_wide_readout, rows, D, S, stream),
+            "mistral5: wr_read_raw for MTP", __FILE__, __LINE__);
+        if (!st.ok()) return st;
+    }
+
     const bf16_t* lm_in = all_logits
         ? ws.final_hidden
         : (ws.final_hidden + static_cast<std::size_t>(rows - 1u) * D);
@@ -892,11 +970,11 @@ Status Executor::run_rank_chunk(
         "mistral5: lm_head", __FILE__, __LINE__);
     if (!st.ok()) return st;
 
-    if (include_argmax && !all_logits) {
+    if (include_argmax) {
         st = hip_check(
             launch_argmax_f32(
                 ws.logits_f32, ws.tp_argmax_vals, ws.tp_argmax_ids,
-                1u, tp.local_vocab_size, tp.vocab_offset, stream),
+                lm_rows, tp.local_vocab_size, tp.vocab_offset, stream),
             "mistral5: argmax", __FILE__, __LINE__);
         if (!st.ok()) return st;
     }
@@ -906,7 +984,9 @@ Status Executor::run_rank_chunk(
 Status Executor::forward_chunk(
     std::span<const std::int32_t> chunk,
     bool all_logits,
-    bool include_argmax) {
+    bool include_argmax,
+    bool record_gdp_snapshots,
+    bool save_target_hidden) {
     const std::uint32_t rows = static_cast<std::uint32_t>(chunk.size());
     const std::uint32_t base_pos = residency_->ranks[0].state.seq_len;
     const std::uint32_t topk = std::min(
@@ -924,7 +1004,8 @@ Status Executor::forward_chunk(
 
     if (can_graph) {
         const Mistral5GraphKey key = make_graph_key(
-            rows, all_logits, include_argmax, residency_->dcp_enabled, dcp_sparse_topk);
+            rows, all_logits, include_argmax, residency_->dcp_enabled, dcp_sparse_topk,
+            record_gdp_snapshots, false, false, save_target_hidden);
         Mistral5GraphEntry* entry = graph_cache_->find(key);
         if (entry != nullptr) {
             Status replay_st = team_->run([&](std::uint32_t rank) -> Status {
@@ -963,7 +1044,8 @@ Status Executor::forward_chunk(
             }
             Status rst = run_rank_chunk(
                 rank, rows, base_pos, all_logits, include_argmax,
-                true, rr.ws.step_desc, dcp_sparse_topk);
+                true, rr.ws.step_desc, dcp_sparse_topk,
+                record_gdp_snapshots, save_target_hidden);
             hipGraph_t graph = nullptr;
             const hipError_t eerr = hipStreamEndCapture(rr.stream, &graph);
             if (!rst.ok() || eerr != hipSuccess || graph == nullptr) {
@@ -1038,11 +1120,1031 @@ Status Executor::forward_chunk(
         if (!st.ok()) return st;
         st = run_rank_chunk(
             rank, rows, base_pos, all_logits, include_argmax,
-            false, nullptr, dcp_sparse_topk);
+            false, nullptr, dcp_sparse_topk,
+            record_gdp_snapshots, save_target_hidden);
         if (!st.ok()) return st;
         rr.state.seq_len = base_pos + rows;
         return Status::make_ok();
     });
+}
+
+Status Executor::run_mtp_rank_chunk(
+    std::uint32_t rank,
+    std::uint32_t rows,
+    std::uint32_t base_mtp_pos,
+    bool compute_last_logits,
+    bool compute_last_top2,
+    bool use_target_readout_as_prev,
+    bool capturing,
+    const Mistral5StepDescriptor* step_desc,
+    bool dcp_sparse_topk) {
+    const Mistral5Config& cfg = residency_->config;
+    RankResidency& rr = residency_->ranks[rank];
+    const TpShardPlan& tp = rr.tp;
+    RankWorkspace& ws = rr.ws;
+    RankStatePool& state = rr.state;
+    const auto& mtp = rr.weights.mtp;
+    hipStream_t stream = rr.stream;
+    const std::uint32_t D = cfg.dim;
+    team_->reset_p2p_cursors(rank);
+
+    const std::int32_t* tok_ptr = (step_desc != nullptr) ? step_desc->token_ids : ws.token_ids;
+    const bf16_t* h_prev_ptr = use_target_readout_as_prev ? ws.target_wide_readout : ws.mtp_prev_hidden;
+
+    Status st = Status::make_ok();
+    if (rr.weights.tok_embeddings.format == MatrixStorageFormat::Int8W32) {
+        st = hip_check(
+            launch_mtp_embed_rmsnorm_concat_int8_w32(
+                rr.weights.tok_embeddings.int8_codes,
+                rr.weights.tok_embeddings.int8_scales,
+                tok_ptr, h_prev_ptr,
+                mtp.use_megatron_norm ? static_cast<const bf16_t*>(mtp.norm_e.data) : nullptr,
+                mtp.use_megatron_norm ? static_cast<const bf16_t*>(mtp.norm_h.data) : nullptr,
+                ws.mtp_concat, rows, D, cfg.norm_eps, mtp.use_megatron_norm, stream),
+            "mistral5: mtp embed_rmsnorm_concat_int8", __FILE__, __LINE__);
+    } else {
+        st = hip_check(
+            launch_mtp_embed_rmsnorm_concat_bf16(
+                static_cast<const bf16_t*>(rr.weights.tok_embeddings.data),
+                tok_ptr, h_prev_ptr,
+                mtp.use_megatron_norm ? static_cast<const bf16_t*>(mtp.norm_e.data) : nullptr,
+                mtp.use_megatron_norm ? static_cast<const bf16_t*>(mtp.norm_h.data) : nullptr,
+                ws.mtp_concat, rows, D, cfg.norm_eps, mtp.use_megatron_norm, stream),
+            "mistral5: mtp embed_rmsnorm_concat_bf16", __FILE__, __LINE__);
+    }
+    if (!st.ok()) return st;
+
+    st = hip_check(
+        launch_linear_matrix(mtp.linear, ws.mtp_concat, ws.mtp_x, false, rows, ws, stream),
+        "mistral5: mtp_linear", __FILE__, __LINE__);
+    if (!st.ok()) return st;
+
+    const DsaConfig& mdsa = cfg.mtp.dsa.enabled ? cfg.mtp.dsa : cfg.dsa;
+    const std::uint32_t dcp_rank = state.dcp.dcp_rank;
+    const std::uint32_t dcp_world = state.dcp.dcp_world;
+    const std::uint32_t dcp_page = state.dcp.page_size;
+
+    for (std::size_t mi = 0u; mi < mtp.layers.size(); ++mi) {
+        const auto& ml = mtp.layers[mi];
+        const auto& a = ml.attn;
+        // Single residual stream: x = ws.mtp_x, shortcut_in = x (pre-attention).
+        st = hip_check(
+            launch_rmsnorm_bf16(
+                ws.mtp_x, static_cast<const bf16_t*>(a.attention_norm.data),
+                ws.mixer_in, rows, D, cfg.norm_eps, stream),
+            "mistral5: mtp attention_norm", __FILE__, __LINE__);
+        if (!st.ok()) return st;
+
+        if (ml.is_moe && ml.has_shortcut) {
+            st = hip_check(
+                launch_rmsnorm_bf16(
+                    ws.mtp_x, static_cast<const bf16_t*>(ml.moe.shortcut_pre_norm.data),
+                    ws.shortcut_in, rows, D, cfg.norm_eps, stream),
+                "mistral5: mtp shortcut_moe_pre_norm", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+        }
+
+        st = hip_check(launch_linear_matrix(a.wq, ws.mixer_in, ws.attn_q, false, rows, ws, stream), "mistral5: mtp attn wq", __FILE__, __LINE__);
+        if (!st.ok()) return st;
+        st = hip_check(launch_linear_matrix(a.wk, ws.mixer_in, ws.attn_k, false, rows, ws, stream), "mistral5: mtp attn wk", __FILE__, __LINE__);
+        if (!st.ok()) return st;
+        st = hip_check(launch_linear_matrix(a.wv, ws.mixer_in, ws.attn_v, false, rows, ws, stream), "mistral5: mtp attn wv", __FILE__, __LINE__);
+        if (!st.ok()) return st;
+
+        if (state.mtp_fp8_kv_cache) {
+            st = hip_check(launch_kv_write_fp8(
+                ws.attn_k, ws.attn_v, state.mtp_mqa_kv_fp8[mi], base_mtp_pos, rows,
+                tp.local_attn_kv_heads, stream, dcp_rank, dcp_world, dcp_page, step_desc),
+                "mistral5: mtp kv_write_fp8", __FILE__, __LINE__);
+        } else {
+            st = hip_check(launch_kv_write_bf16(
+                ws.attn_k, ws.attn_v, state.mtp_mqa_k_bf16[mi], state.mtp_mqa_v_bf16[mi],
+                base_mtp_pos, rows, tp.local_attn_kv_heads, cfg.head_dim, stream,
+                dcp_rank, dcp_world, dcp_page, step_desc),
+                "mistral5: mtp kv_write_bf16", __FILE__, __LINE__);
+        }
+        if (!st.ok()) return st;
+
+        const std::uint32_t topk = std::min(mdsa.topk, state.max_seq_len);
+        bool dcp_use_owned_topk = false;
+        if (a.has_indexer) {
+            const auto& idx = a.indexer;
+            st = hip_check(
+                launch_layernorm_bf16(
+                    ws.mixer_in,
+                    static_cast<const bf16_t*>(idx.q_input_norm_weight.data),
+                    static_cast<const bf16_t*>(idx.q_input_norm_bias.data),
+                    ws.dsa_q_normed, rows, D, mdsa.norm_eps, stream),
+                "mistral5: mtp dsa q_input_norm", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+            st = hip_check(launch_linear_matrix(idx.wq_b, ws.dsa_q_normed, ws.dsa_q, false, rows, ws, stream), "mistral5: mtp dsa wq_b", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+            st = hip_check(launch_linear_matrix(idx.wk, ws.mixer_in, ws.dsa_k, false, rows, ws, stream), "mistral5: mtp dsa wk", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+            st = hip_check(
+                launch_layernorm_bf16(
+                    ws.dsa_k,
+                    static_cast<const bf16_t*>(idx.k_norm_weight.data),
+                    static_cast<const bf16_t*>(idx.k_norm_bias.data),
+                    ws.dsa_k_normed, rows, mdsa.head_dim, mdsa.norm_eps, stream),
+                "mistral5: mtp dsa k_norm", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+            st = hip_check(launch_linear_matrix(idx.weights_proj, ws.mixer_in, ws.dsa_weights, false, rows, ws, stream), "mistral5: mtp dsa weights_proj", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+
+            if (state.mtp_fp8_indexer) {
+                st = hip_check(launch_dsa_k_write_fp8(
+                    ws.dsa_k_normed, state.mtp_dsa_k_fp8[mi], state.mtp_dsa_k_fp8_scales[mi],
+                    base_mtp_pos, rows, mdsa.head_dim, stream, dcp_rank, dcp_world, dcp_page, step_desc),
+                    "mistral5: mtp dsa_k_write_fp8", __FILE__, __LINE__);
+            } else {
+                st = hip_check(launch_dsa_k_write_bf16(
+                    ws.dsa_k_normed, state.mtp_dsa_k_bf16[mi], base_mtp_pos, rows,
+                    mdsa.head_dim, stream, dcp_rank, dcp_world, dcp_page, step_desc),
+                    "mistral5: mtp dsa_k_write_bf16", __FILE__, __LINE__);
+            }
+            if (!st.ok()) return st;
+
+            const bool need_topk_select = !state.dcp.enabled || dcp_sparse_topk;
+            if (need_topk_select) {
+                const std::uint32_t score_chunk = std::max(1u, ws.dsa_score_rows);
+                for (std::uint32_t r0 = 0u; r0 < rows; r0 += score_chunk) {
+                    const std::uint32_t r_cnt = std::min(rows - r0, score_chunk);
+                    st = hip_check(
+                        launch_dsa_scores(
+                            ws.dsa_q + static_cast<std::size_t>(r0) * mdsa.n_heads * mdsa.head_dim,
+                            ws.dsa_weights + static_cast<std::size_t>(r0) * mdsa.n_heads,
+                            state.mtp_fp8_indexer ? state.mtp_dsa_k_fp8[mi] : nullptr,
+                            state.mtp_fp8_indexer ? state.mtp_dsa_k_fp8_scales[mi] : nullptr,
+                            state.mtp_fp8_indexer ? nullptr : state.mtp_dsa_k_bf16[mi],
+                            state.mtp_fp8_indexer,
+                            ws.dsa_scores, base_mtp_pos + r0, r_cnt, base_mtp_pos + rows,
+                            ws.dsa_score_stride, mdsa.n_heads, mdsa.head_dim, stream,
+                            dcp_rank, dcp_world, dcp_page, step_desc),
+                        "mistral5: mtp dsa_scores", __FILE__, __LINE__);
+                    if (!st.ok()) return st;
+
+                    st = hip_check(
+                        launch_dsa_topk(
+                            ws.dsa_scores,
+                            (state.dcp.enabled ? ws.dcp_local_topk_pos : ws.dsa_topk_indices) +
+                                static_cast<std::size_t>(r0) * topk,
+                            (state.dcp.enabled ? ws.dcp_local_topk_counts : ws.dsa_topk_counts) + r0,
+                            base_mtp_pos + r0, r_cnt, ws.dsa_score_stride, topk, stream,
+                            state.dcp.enabled ? (ws.dcp_local_topk_scores + static_cast<std::size_t>(r0) * topk) : nullptr,
+                            dcp_rank, dcp_world, dcp_page, step_desc),
+                        "mistral5: mtp dsa_topk", __FILE__, __LINE__);
+                    if (!st.ok()) return st;
+                }
+                if (state.dcp.enabled) {
+                    st = team_->all_gather_dcp_topk(
+                        rank, ws.dcp_local_topk_scores, ws.dcp_local_topk_pos,
+                        ws.dcp_local_topk_counts, ws.dcp_owned_local_slots,
+                        ws.dcp_owned_counts, rows, topk);
+                    if (!st.ok()) return st;
+                    dcp_use_owned_topk = true;
+                }
+            }
+        }
+
+        if (state.dcp.enabled) {
+            st = team_->all_gather_q_bf16(
+                rank, ws.attn_q, ws.dcp_attn_q_full, rows, tp.local_attn_heads, cfg.head_dim);
+            if (!st.ok()) return st;
+
+            st = hip_check(
+                launch_sparse_mqa_attention(
+                    ws.dcp_attn_q_full,
+                    state.mtp_fp8_kv_cache ? state.mtp_mqa_kv_fp8[mi] : nullptr,
+                    state.mtp_fp8_kv_cache ? nullptr : state.mtp_mqa_k_bf16[mi],
+                    state.mtp_fp8_kv_cache ? nullptr : state.mtp_mqa_v_bf16[mi],
+                    state.mtp_fp8_kv_cache,
+                    dcp_use_owned_topk ? ws.dcp_owned_local_slots : nullptr,
+                    dcp_use_owned_topk ? ws.dcp_owned_counts : nullptr,
+                    dcp_use_owned_topk,
+                    nullptr, base_mtp_pos, rows, topk,
+                    cfg.n_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
+                    ws.dcp_partial_o, ws.dcp_partial_lse, dcp_rank, dcp_world, dcp_page, step_desc),
+                "mistral5: mtp dcp sparse_mqa_attention_partial", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+
+            st = team_->reduce_scatter_dcp_lse(
+                rank, ws.dcp_partial_o, ws.dcp_partial_lse, ws.attn_out,
+                rows, cfg.n_heads, tp.local_attn_heads, tp.attn_head_offset, cfg.head_dim);
+            if (!st.ok()) return st;
+        } else {
+            st = hip_check(
+                launch_sparse_mqa_attention(
+                    ws.attn_q,
+                    state.mtp_fp8_kv_cache ? state.mtp_mqa_kv_fp8[mi] : nullptr,
+                    state.mtp_fp8_kv_cache ? nullptr : state.mtp_mqa_k_bf16[mi],
+                    state.mtp_fp8_kv_cache ? nullptr : state.mtp_mqa_v_bf16[mi],
+                    state.mtp_fp8_kv_cache,
+                    a.has_indexer ? ws.dsa_topk_indices : nullptr,
+                    a.has_indexer ? ws.dsa_topk_counts : nullptr,
+                    a.has_indexer,
+                    ws.attn_out, base_mtp_pos, rows, topk,
+                    tp.local_attn_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
+                    nullptr, nullptr, 0u, 1u, kDcpPageSize, step_desc),
+                "mistral5: mtp sparse_mqa_attention", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+        }
+
+        st = hip_check(launch_linear_matrix(a.wo, ws.attn_out, ws.mixer_out, false, rows, ws, stream), "mistral5: mtp attn wo", __FILE__, __LINE__);
+        if (!st.ok()) return st;
+
+        st = team_->all_reduce_bf16(rank, ws.mixer_out, static_cast<std::uint64_t>(rows) * D);
+        if (!st.ok()) return st;
+
+        // residual = x + attn_out; shared_in = RMSNorm(residual, ffn_norm)
+        const bf16_t* ffn_norm_w = ml.is_moe
+            ? static_cast<const bf16_t*>(ml.moe.ffn_norm.data)
+            : static_cast<const bf16_t*>(ml.dense_ffn.ffn_norm.data);
+        st = hip_check(
+            launch_mtp_add_rmsnorm_bf16(
+                ws.mtp_x, ws.mixer_out, nullptr, ffn_norm_w,
+                ws.mtp_residual, ws.ffn_in, rows, D, cfg.norm_eps, stream),
+            "mistral5: mtp residual+ffn_norm", __FILE__, __LINE__);
+        if (!st.ok()) return st;
+
+        const bool is_last_layer = (mi + 1u == mtp.layers.size());
+        if (ml.is_moe) {
+            const auto& m = ml.moe;
+            const std::uint32_t LD = cfg.moe.expert_latent_dim;
+            const bf16_t* router_in = ml.has_shortcut ? ws.shortcut_in : ws.ffn_in;
+
+            st = hip_check(launch_linear_matrix(m.gate, router_in, ws.router_logits, true, rows, ws, stream), "mistral5: mtp moe gate", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+
+            st = hip_check(
+                launch_router_sigmoid_topk(
+                    ws.router_logits,
+                    cfg.moe.use_load_balancing_bias ? static_cast<const float*>(m.router_biases.data) : nullptr,
+                    ws.topk_ids, ws.topk_weights, rows,
+                    cfg.moe.num_experts, cfg.moe.num_experts_per_tok,
+                    cfg.moe.routed_scale, cfg.moe.router_bias_space, stream),
+                "mistral5: mtp moe router", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+
+            st = hip_check(launch_linear_matrix(m.down_proj, router_in, ws.latent_in, false, rows, ws, stream), "mistral5: mtp moe down_proj", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+
+            if (m.routed.format == RoutedExpertFormat::Exl3Int8) {
+                st = hip_check(
+                    launch_moe_routed_exl3_forward(
+                        m.routed.w1_exl3, m.routed.w2_exl3,
+                        ws.latent_in, ws.topk_ids, ws.topk_weights,
+                        ws.latent_acc, ws, rows,
+                        cfg.moe.num_experts_per_tok, LD, tp.local_expert_hidden,
+                        cfg.squared_relu_tanh_clamp_scale, stream),
+                    "mistral5: mtp moe routed exl3", __FILE__, __LINE__);
+            } else {
+                st = hip_check(
+                    launch_moe_routed_mxfp4_forward(
+                        m.routed.w1_mxfp4, m.routed.w2_mxfp4,
+                        ws.latent_in, ws.topk_ids, ws.topk_weights,
+                        ws.latent_acc, ws, rows,
+                        cfg.moe.num_experts_per_tok, LD, tp.local_expert_hidden,
+                        cfg.squared_relu_tanh_clamp_scale, stream),
+                    "mistral5: mtp moe routed mxfp4", __FILE__, __LINE__);
+            }
+            if (!st.ok()) return st;
+
+            const bool overlap_shared =
+                !capturing && (rr.aux_stream != nullptr && rr.aux_start_ev != nullptr && rr.aux_done_ev != nullptr);
+            hipStream_t shared_stream = overlap_shared ? rr.aux_stream : stream;
+            if (overlap_shared) {
+                st = hip_check(hipEventRecord(rr.aux_start_ev, stream), "mistral5: mtp aux_start record", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(hipStreamWaitEvent(rr.aux_stream, rr.aux_start_ev, 0u), "mistral5: mtp aux_start wait", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(launch_linear_matrix(m.shared_w1, ws.ffn_in, ws.shared_mid, false, rows, ws, shared_stream), "mistral5: mtp shared w1", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(launch_clamped_relu2_bf16(ws.shared_mid, ws.shared_mid, static_cast<std::uint64_t>(rows) * tp.local_shared_hidden, cfg.squared_relu_tanh_clamp_scale, shared_stream), "mistral5: mtp shared act", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(launch_linear_matrix(m.shared_w2, ws.shared_mid, ws.shared_out, false, rows, ws, shared_stream), "mistral5: mtp shared w2", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(hipEventRecord(rr.aux_done_ev, shared_stream), "mistral5: mtp aux_done record", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+            }
+
+            st = team_->all_reduce_bf16(rank, ws.latent_acc, static_cast<std::uint64_t>(rows) * LD);
+            if (!st.ok()) return st;
+
+            const bf16_t* up_in = ws.latent_acc;
+            if (cfg.moe.expert_latent_rms_norm) {
+                st = hip_check(
+                    launch_rmsnorm_bf16(
+                        ws.latent_acc, static_cast<const bf16_t*>(m.latent_norm.data),
+                        ws.latent_normed, rows, LD, cfg.norm_eps, stream),
+                    "mistral5: mtp moe latent_norm", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                up_in = ws.latent_normed;
+            }
+            if (overlap_shared && m.up_proj.format != MatrixStorageFormat::Bf16) {
+                st = hip_check(hipStreamWaitEvent(stream, rr.aux_done_ev, 0u), "mistral5: mtp aux_done wait pre-up", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+            }
+            st = hip_check(launch_linear_matrix(m.up_proj, up_in, ws.routed_out, false, rows, ws, stream), "mistral5: mtp moe up_proj", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+
+            if (overlap_shared) {
+                if (m.up_proj.format == MatrixStorageFormat::Bf16) {
+                    st = hip_check(hipStreamWaitEvent(stream, rr.aux_done_ev, 0u), "mistral5: mtp aux_done wait", __FILE__, __LINE__);
+                    if (!st.ok()) return st;
+                }
+            } else {
+                st = hip_check(launch_linear_matrix(m.shared_w1, ws.ffn_in, ws.shared_mid, false, rows, ws, stream), "mistral5: mtp shared w1", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(launch_clamped_relu2_bf16(ws.shared_mid, ws.shared_mid, static_cast<std::uint64_t>(rows) * tp.local_shared_hidden, cfg.squared_relu_tanh_clamp_scale, stream), "mistral5: mtp shared act", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(launch_linear_matrix(m.shared_w2, ws.shared_mid, ws.shared_out, false, rows, ws, stream), "mistral5: mtp shared w2", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+            }
+
+            st = team_->all_reduce_bf16(rank, ws.shared_out, static_cast<std::uint64_t>(rows) * D);
+            if (!st.ok()) return st;
+
+            if (is_last_layer) {
+                st = hip_check(
+                    launch_mtp_add_rmsnorm_bf16(
+                        ws.mtp_residual, ws.routed_out, ws.shared_out,
+                        static_cast<const bf16_t*>(mtp.norm.data),
+                        nullptr, ws.mtp_hidden_out, rows, D, cfg.norm_eps, stream),
+                    "mistral5: mtp final add+rmsnorm", __FILE__, __LINE__);
+            } else {
+                st = hip_check(launch_add_bf16(ws.routed_out, ws.shared_out, ws.ffn_out, static_cast<std::uint64_t>(rows) * D, stream), "mistral5: mtp ffn sum", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(launch_add_bf16(ws.mtp_residual, ws.ffn_out, ws.mtp_x, static_cast<std::uint64_t>(rows) * D, stream), "mistral5: mtp layer residual", __FILE__, __LINE__);
+            }
+            if (!st.ok()) return st;
+        } else {
+            const auto& f = ml.dense_ffn;
+            st = hip_check(launch_linear_matrix(f.w1, ws.ffn_in, ws.dense_mid, false, rows, ws, stream), "mistral5: mtp dense w1", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+            st = hip_check(launch_clamped_relu2_bf16(ws.dense_mid, ws.dense_mid, static_cast<std::uint64_t>(rows) * tp.local_dense_hidden, cfg.squared_relu_tanh_clamp_scale, stream), "mistral5: mtp dense act", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+            st = hip_check(launch_linear_matrix(f.w2, ws.dense_mid, ws.ffn_out, false, rows, ws, stream), "mistral5: mtp dense w2", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+            st = team_->all_reduce_bf16(rank, ws.ffn_out, static_cast<std::uint64_t>(rows) * D);
+            if (!st.ok()) return st;
+
+            if (is_last_layer) {
+                st = hip_check(
+                    launch_mtp_add_rmsnorm_bf16(
+                        ws.mtp_residual, ws.ffn_out, nullptr,
+                        static_cast<const bf16_t*>(mtp.norm.data),
+                        nullptr, ws.mtp_hidden_out, rows, D, cfg.norm_eps, stream),
+                    "mistral5: mtp dense final add+rmsnorm", __FILE__, __LINE__);
+            } else {
+                st = hip_check(launch_add_bf16(ws.mtp_residual, ws.ffn_out, ws.mtp_x, static_cast<std::uint64_t>(rows) * D, stream), "mistral5: mtp dense layer residual", __FILE__, __LINE__);
+            }
+            if (!st.ok()) return st;
+        }
+    }
+
+    if (compute_last_logits) {
+        const bf16_t* last_h = ws.mtp_hidden_out + static_cast<std::size_t>(rows - 1u) * D;
+        st = hip_check(
+            launch_linear_matrix(rr.weights.output_weight, last_h, ws.logits_f32, true, 1u, ws, stream),
+            "mistral5: mtp lm_head", __FILE__, __LINE__);
+        if (!st.ok()) return st;
+        if (compute_last_top2) {
+            st = hip_check(
+                launch_top2_f32(
+                    ws.logits_f32, ws.mtp_top2_vals, ws.mtp_top2_ids,
+                    1u, tp.local_vocab_size, tp.vocab_offset, stream),
+                "mistral5: mtp top2", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+        }
+    }
+    return Status::make_ok();
+}
+
+Status Executor::forward_mtp_chunk(
+    std::span<const std::int32_t> tokens,
+    bool compute_last_logits,
+    bool compute_last_top2,
+    bool use_target_readout_as_prev) {
+    const std::uint32_t rows = static_cast<std::uint32_t>(tokens.size());
+    const std::uint32_t base_mtp_pos = residency_->ranks[0].state.mtp_seq_len;
+    const DsaConfig& mdsa = residency_->config.mtp.dsa.enabled
+        ? residency_->config.mtp.dsa
+        : residency_->config.dsa;
+    const std::uint32_t topk = std::min(mdsa.topk, residency_->ranks[0].state.max_seq_len);
+    const bool dcp_sparse_topk = residency_->dcp_enabled && (base_mtp_pos + rows > topk);
+
+    const bool can_graph =
+        residency_->graph_enabled &&
+        graph_cache_ != nullptr &&
+        !graph_cache_->is_capture_disabled() &&
+        !use_target_readout_as_prev &&
+        rows >= 1u &&
+        rows <= kMistral5GraphMaxRows &&
+        !(residency_->tp_size > 1u && !residency_->p2p_enabled);
+
+    if (can_graph) {
+        const Mistral5GraphKey key = make_graph_key(
+            rows, compute_last_logits, false, residency_->dcp_enabled, dcp_sparse_topk,
+            false, true, compute_last_top2, false);
+        Mistral5GraphEntry* entry = graph_cache_->find(key);
+        if (entry != nullptr) {
+            Status replay_st = team_->run([&](std::uint32_t rank) -> Status {
+                RankResidency& rr = residency_->ranks[rank];
+                const Mistral5StepDescriptor host_desc =
+                    make_step_descriptor(tokens, base_mtp_pos, rr.dcp, topk, key.graph_mode);
+                Status st = hip_check(
+                    hipMemcpyAsync(rr.ws.step_desc, &host_desc, sizeof(Mistral5StepDescriptor),
+                                   hipMemcpyHostToDevice, rr.stream),
+                    "mistral5: mtp graph H2D step_desc", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(
+                    hipGraphLaunch(entry->exec[rank], rr.stream),
+                    "mistral5: mtp hipGraphLaunch replay", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                rr.state.mtp_seq_len = base_mtp_pos + rows;
+                return Status::make_ok();
+            });
+            if (!replay_st.ok()) return replay_st;
+            ++entry->launches;
+            graph_cache_->record_replay();
+            return Status::make_ok();
+        }
+
+        std::array<hipGraphExec_t, kMaxTpRanks> cap_exec{};
+        std::array<int, kMaxTpRanks> cap_devs{};
+        std::array<bool, kMaxTpRanks> cap_ok{};
+        Status cap_run = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            cap_devs[rank] = rr.device_id;
+            const hipError_t berr = hipStreamBeginCapture(rr.stream, hipStreamCaptureModeThreadLocal);
+            if (berr != hipSuccess) {
+                (void)hipGetLastError();
+                return Status::make_ok();
+            }
+            Status rst = run_mtp_rank_chunk(
+                rank, rows, base_mtp_pos, compute_last_logits, compute_last_top2,
+                false, true, rr.ws.step_desc, dcp_sparse_topk);
+            hipGraph_t graph = nullptr;
+            const hipError_t eerr = hipStreamEndCapture(rr.stream, &graph);
+            if (!rst.ok() || eerr != hipSuccess || graph == nullptr) {
+                if (graph != nullptr) (void)hipGraphDestroy(graph);
+                (void)hipGetLastError();
+                return Status::make_ok();
+            }
+            hipGraphExec_t exec = nullptr;
+            const hipError_t ierr = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+            (void)hipGraphDestroy(graph);
+            if (ierr != hipSuccess || exec == nullptr) {
+                if (exec != nullptr) (void)hipGraphExecDestroy(exec);
+                (void)hipGetLastError();
+                return Status::make_ok();
+            }
+            cap_exec[rank] = exec;
+            cap_ok[rank] = true;
+            return Status::make_ok();
+        });
+
+        bool all_captured = cap_run.ok();
+        for (std::uint32_t r = 0u; r < residency_->tp_size; ++r) {
+            if (!cap_ok[r]) all_captured = false;
+        }
+        if (all_captured) {
+            Mistral5GraphEntry new_entry{};
+            new_entry.key = key;
+            new_entry.exec = cap_exec;
+            new_entry.device_ids = cap_devs;
+            new_entry.tp_size = residency_->tp_size;
+            Mistral5GraphEntry& stored = graph_cache_->insert(std::move(new_entry));
+
+            Status first_launch = team_->run([&](std::uint32_t rank) -> Status {
+                RankResidency& rr = residency_->ranks[rank];
+                const Mistral5StepDescriptor host_desc =
+                    make_step_descriptor(tokens, base_mtp_pos, rr.dcp, topk, key.graph_mode);
+                Status st = hip_check(
+                    hipMemcpyAsync(rr.ws.step_desc, &host_desc, sizeof(Mistral5StepDescriptor),
+                                   hipMemcpyHostToDevice, rr.stream),
+                    "mistral5: mtp graph H2D step_desc", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(
+                    hipGraphLaunch(stored.exec[rank], rr.stream),
+                    "mistral5: mtp hipGraphLaunch initial", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                rr.state.mtp_seq_len = base_mtp_pos + rows;
+                return Status::make_ok();
+            });
+            if (!first_launch.ok()) return first_launch;
+            ++stored.launches;
+            return Status::make_ok();
+        }
+
+        for (std::uint32_t r = 0u; r < residency_->tp_size; ++r) {
+            if (cap_exec[r] != nullptr) {
+                (void)hipSetDevice(cap_devs[r]);
+                (void)hipGraphExecDestroy(cap_exec[r]);
+                cap_exec[r] = nullptr;
+            }
+        }
+        graph_cache_->disable_capture();
+        graph_cache_->record_fallback();
+    }
+
+    return team_->run([&](std::uint32_t rank) -> Status {
+        RankResidency& rr = residency_->ranks[rank];
+        Status st = hip_check(
+            hipMemcpyAsync(rr.ws.token_ids, tokens.data(), rows * sizeof(std::int32_t),
+                           hipMemcpyHostToDevice, rr.stream),
+            "mistral5: mtp H2D token_ids", __FILE__, __LINE__);
+        if (!st.ok()) return st;
+        st = run_mtp_rank_chunk(
+            rank, rows, base_mtp_pos, compute_last_logits, compute_last_top2,
+            use_target_readout_as_prev, false, nullptr, dcp_sparse_topk);
+        if (!st.ok()) return st;
+        rr.state.mtp_seq_len = base_mtp_pos + rows;
+        return Status::make_ok();
+    });
+}
+
+Status Executor::commit_verify_state(
+    std::uint32_t base_pos,
+    std::uint32_t total_rows,
+    std::uint32_t accepted_drafts) {
+    const Mistral5Config& cfg = residency_->config;
+    const bool need_gdp_rollback = (accepted_drafts + 1u < total_rows) && cfg.gdp.enabled;
+    const std::uint32_t committed_seq_len = base_pos + accepted_drafts + 1u;
+    const std::uint32_t hist = cfg.gdp.conv_kernel_size > 1u ? (cfg.gdp.conv_kernel_size - 1u) : 1u;
+
+    return team_->run([&](std::uint32_t rank) -> Status {
+        RankResidency& rr = residency_->ranks[rank];
+        if (need_gdp_rollback) {
+            const std::size_t ssm_elems =
+                static_cast<std::size_t>(rr.tp.local_gdp_v_heads) * cfg.gdp.v_head_dim * cfg.gdp.qk_head_dim;
+            const std::size_t q_elems =
+                static_cast<std::size_t>(rr.tp.local_gdp_qk_heads) * cfg.gdp.qk_head_dim * hist;
+            const std::size_t k_elems = q_elems * cfg.gdp.num_householder;
+            const std::size_t v_elems =
+                static_cast<std::size_t>(rr.tp.local_gdp_v_heads) * cfg.gdp.num_householder * cfg.gdp.v_head_dim * hist;
+            for (std::size_t gi = 0u; gi < rr.state.gdp_ssm_states.size(); ++gi) {
+                Status st = hip_check(
+                    launch_gdp_commit_snapshot_f32(
+                        rr.state.gdp_ssm_snapshots[gi], rr.state.gdp_ssm_states[gi],
+                        ssm_elems, accepted_drafts, rr.stream),
+                    "mistral5: commit gdp ssm snapshot", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(
+                    launch_gdp_commit_snapshot_bf16(
+                        rr.state.gdp_q_conv_snapshots[gi], rr.state.gdp_q_conv_states[gi],
+                        q_elems, accepted_drafts, rr.stream),
+                    "mistral5: commit gdp q_conv snapshot", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(
+                    launch_gdp_commit_snapshot_bf16(
+                        rr.state.gdp_k_conv_snapshots[gi], rr.state.gdp_k_conv_states[gi],
+                        k_elems, accepted_drafts, rr.stream),
+                    "mistral5: commit gdp k_conv snapshot", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(
+                    launch_gdp_commit_snapshot_bf16(
+                        rr.state.gdp_v_conv_snapshots[gi], rr.state.gdp_v_conv_states[gi],
+                        v_elems, accepted_drafts, rr.stream),
+                    "mistral5: commit gdp v_conv snapshot", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+            }
+        }
+        // O(1) MQA KV & DSA Indexer rollback (valid for both dcp=0 and dcp=1).
+        rr.state.seq_len = committed_seq_len;
+        return Status::make_ok();
+    });
+}
+
+Status Executor::rollback_mtp_seq_len(std::uint32_t committed_mtp_len) {
+    for (auto& rr : residency_->ranks) {
+        rr.state.mtp_seq_len = committed_mtp_len;
+    }
+    return Status::make_ok();
+}
+
+Result<std::int32_t> Executor::prefill_speculative(
+    std::span<const std::int32_t> prompt,
+    const runtime::SamplingConfig& sampling,
+    std::uint64_t sample_index) {
+    if (shut_down_ || residency_ == nullptr) {
+        return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
+    }
+    if (prompt.empty()) {
+        return Status::invalid_argument("mistral5: empty prompt", __FILE__, __LINE__);
+    }
+    const std::uint32_t max_rows = residency_->ranks[0].ws.max_batch_rows;
+    const std::uint32_t max_seq = residency_->ranks[0].state.max_seq_len;
+    if (seq_len() + prompt.size() > max_seq) {
+        return Status::invalid_argument("mistral5: prompt exceeds max_seq_len", __FILE__, __LINE__);
+    }
+    const bool sync_mtp = mtp_enabled();
+    const bool is_greedy = (sampling.temperature <= 0.0f);
+    const std::uint32_t D = residency_->config.dim;
+
+    std::size_t off = 0u;
+    while (off < prompt.size()) {
+        const std::size_t n = std::min<std::size_t>(max_rows, prompt.size() - off);
+        const bool is_last = (off + n == prompt.size());
+        Status st = forward_chunk(
+            prompt.subspan(off, n),
+            /*all_logits=*/false,
+            /*include_argmax=*/is_last && is_greedy,
+            /*record_gdp_snapshots=*/false,
+            /*save_target_hidden=*/sync_mtp);
+        if (!st.ok()) return st;
+
+        if (sync_mtp) {
+            if (!is_last) {
+                // Feed all n pairs (prompt[off+1..off+n], target_wide_readout[0..n-1]) to MTP.
+                st = forward_mtp_chunk(
+                    prompt.subspan(off + 1u, n), false, false, /*use_target_readout_as_prev=*/true);
+                if (!st.ok()) return st;
+            } else {
+                if (n > 1u) {
+                    st = forward_mtp_chunk(
+                        prompt.subspan(off + 1u, n - 1u), false, false,
+                        /*use_target_readout_as_prev=*/true);
+                    if (!st.ok()) return st;
+                }
+                // Copy last target_wide_readout[n-1] -> mtp_prev_hidden[0] for Draft 1.
+                st = team_->run([&](std::uint32_t rank) -> Status {
+                    RankResidency& rr = residency_->ranks[rank];
+                    const bf16_t* src = rr.ws.target_wide_readout + static_cast<std::size_t>(n - 1u) * D;
+                    return hip_check(
+                        hipMemcpyAsync(rr.ws.mtp_prev_hidden, src, D * sizeof(bf16_t),
+                                       hipMemcpyDeviceToDevice, rr.stream),
+                        "mistral5: D2D prefill mtp_prev_hidden", __FILE__, __LINE__);
+                });
+                if (!st.ok()) return st;
+            }
+        }
+        off += n;
+    }
+
+    std::int32_t first_tok = 0;
+    if (is_greedy) {
+        Status st = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            float val = 0.0f;
+            std::int32_t id = 0;
+            Status s = hip_check(hipMemcpyAsync(&val, rr.ws.tp_argmax_vals, sizeof(float), hipMemcpyDeviceToHost, rr.stream), "mistral5: D2H prefill argmax val", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            s = hip_check(hipMemcpyAsync(&id, rr.ws.tp_argmax_ids, sizeof(std::int32_t), hipMemcpyDeviceToHost, rr.stream), "mistral5: D2H prefill argmax id", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            s = hip_check(hipStreamSynchronize(rr.stream), "mistral5: prefill argmax sync", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            std::int32_t out_id = 0;
+            s = team_->all_reduce_argmax(rank, val, id, out_id);
+            if (!s.ok()) return s;
+            if (rank == 0u) first_tok = out_id;
+            return Status::make_ok();
+        });
+        if (!st.ok()) return st;
+    } else {
+        std::vector<float> full_logits(residency_->config.vocab_size, 0.0f);
+        Status st = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            Status s = hip_check(
+                hipMemcpyAsync(full_logits.data() + rr.tp.vocab_offset, rr.ws.logits_f32,
+                               rr.tp.local_vocab_size * sizeof(float), hipMemcpyDeviceToHost, rr.stream),
+                "mistral5: D2H prefill logits", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            return hip_check(hipStreamSynchronize(rr.stream), "mistral5: prefill logits sync", __FILE__, __LINE__);
+        });
+        if (!st.ok()) return st;
+        Status sst = runtime::sample_gumbel_coupled_host(
+            full_logits.data(), residency_->config.vocab_size, sampling, sample_index, first_tok);
+        if (!sst.ok()) return sst;
+    }
+
+    pending_mtp_tokens_.clear();
+    if (sync_mtp) {
+        pending_mtp_tokens_.push_back(first_tok);
+        mtp_synced_ = true;
+    }
+    return first_tok;
+}
+
+Result<SpeculativeRoundResult> Executor::speculative_decode_round(
+    std::int32_t pending_token,
+    std::uint32_t max_remaining_tokens,
+    const runtime::SamplingConfig& sampling,
+    std::uint64_t base_sample_index) {
+    if (shut_down_ || residency_ == nullptr) {
+        return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
+    }
+    if (max_remaining_tokens == 0u) {
+        return Status::invalid_argument("mistral5: zero max_remaining_tokens", __FILE__, __LINE__);
+    }
+    const std::uint32_t cur_seq = seq_len();
+    const std::uint32_t max_seq = residency_->ranks[0].state.max_seq_len;
+    if (cur_seq >= max_seq) {
+        return Status::invalid_argument("mistral5: sequence at max_seq_len", __FILE__, __LINE__);
+    }
+
+    const bool is_greedy = (sampling.temperature <= 0.0f);
+    const std::uint32_t D = residency_->config.dim;
+    const std::uint32_t vocab = residency_->config.vocab_size;
+
+    // 1. Unified Host Dyn-K draft planning via allocate_spec_draft_budget.
+    std::uint32_t planned_k = 0u;
+    if (mtp_enabled() && mtp_synced_ && max_remaining_tokens > 1u && cur_seq + 1u < max_seq) {
+        const std::array<runtime::SpecSessionBudgetState, 1u> sess_arr{budget_state_};
+        const DynKPlan plan = plan_mistral5_dyn_k(sess_arr, dyn_k_policy_);
+        planned_k = plan.per_session_k[0];
+        const std::uint32_t max_fit = std::min<std::uint32_t>({
+            resolved_mtp_drafts_,
+            max_remaining_tokens - 1u,
+            max_seq - cur_seq - 1u,
+            residency_->ranks[0].ws.logits_max_rows > 1u
+                ? (residency_->ranks[0].ws.logits_max_rows - 1u)
+                : 0u,
+            kMistral5MaxMtpDepth});
+        planned_k = std::min(planned_k, max_fit);
+    }
+
+    // 2. Fallback to standard T=1 AR decode if K == 0.
+    if (planned_k == 0u) {
+        const std::array<std::int32_t, 1u> tok_arr{pending_token};
+        Status st = forward_chunk(
+            tok_arr, /*all_logits=*/false, /*include_argmax=*/is_greedy,
+            /*record_gdp_snapshots=*/false, /*save_target_hidden=*/false);
+        if (!st.ok()) return st;
+
+        std::int32_t next_tok = 0;
+        if (is_greedy) {
+            st = team_->run([&](std::uint32_t rank) -> Status {
+                RankResidency& rr = residency_->ranks[rank];
+                float val = 0.0f;
+                std::int32_t id = 0;
+                Status s = hip_check(hipMemcpyAsync(&val, rr.ws.tp_argmax_vals, sizeof(float), hipMemcpyDeviceToHost, rr.stream), "mistral5: D2H ar argmax val", __FILE__, __LINE__);
+                if (!s.ok()) return s;
+                s = hip_check(hipMemcpyAsync(&id, rr.ws.tp_argmax_ids, sizeof(std::int32_t), hipMemcpyDeviceToHost, rr.stream), "mistral5: D2H ar argmax id", __FILE__, __LINE__);
+                if (!s.ok()) return s;
+                s = hip_check(hipStreamSynchronize(rr.stream), "mistral5: ar argmax sync", __FILE__, __LINE__);
+                if (!s.ok()) return s;
+                std::int32_t out_id = 0;
+                s = team_->all_reduce_argmax(rank, val, id, out_id);
+                if (!s.ok()) return s;
+                if (rank == 0u) next_tok = out_id;
+                return Status::make_ok();
+            });
+            if (!st.ok()) return st;
+        } else {
+            std::vector<float> full_logits(vocab, 0.0f);
+            st = team_->run([&](std::uint32_t rank) -> Status {
+                RankResidency& rr = residency_->ranks[rank];
+                Status s = hip_check(
+                    hipMemcpyAsync(full_logits.data() + rr.tp.vocab_offset, rr.ws.logits_f32,
+                                   rr.tp.local_vocab_size * sizeof(float), hipMemcpyDeviceToHost, rr.stream),
+                    "mistral5: D2H ar logits", __FILE__, __LINE__);
+                if (!s.ok()) return s;
+                return hip_check(hipStreamSynchronize(rr.stream), "mistral5: ar logits sync", __FILE__, __LINE__);
+            });
+            if (!st.ok()) return st;
+            st = runtime::sample_gumbel_coupled_host(
+                full_logits.data(), vocab, sampling, base_sample_index, next_tok);
+            if (!st.ok()) return st;
+        }
+
+        mtp_synced_ = false;
+        pending_mtp_tokens_.clear();
+        budget_state_.observe_round(0u, 0u);
+        mtp_stats_.record_round(0u, 0u, 0u, 1u, false);
+
+        SpeculativeRoundResult res{};
+        res.emitted_tokens.push_back(next_tok);
+        res.planned_k = 0u;
+        return res;
+    }
+
+    // 3. Draft up to planned_k tokens using mtp_layers.0 with margin early-stop.
+    // First step combines any pending ground-truth catch-up pairs with Draft 1 in 1 forward!
+    if (pending_mtp_tokens_.empty()) {
+        pending_mtp_tokens_.push_back(pending_token);
+    } else {
+        pending_mtp_tokens_.back() = pending_token;
+    }
+
+    auto sample_mtp_step = [&](std::uint32_t draft_idx, std::int32_t& out_tok, float& out_margin) -> Status {
+        std::array<float, kMaxTpRanks> v0{}, v1{};
+        std::array<std::int32_t, kMaxTpRanks> i0{}, i1{};
+        Status st = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            float vals[2]{};
+            std::int32_t ids[2]{};
+            Status s = hip_check(hipMemcpyAsync(vals, rr.ws.mtp_top2_vals, 2u * sizeof(float), hipMemcpyDeviceToHost, rr.stream), "mistral5: D2H mtp top2 vals", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            s = hip_check(hipMemcpyAsync(ids, rr.ws.mtp_top2_ids, 2u * sizeof(std::int32_t), hipMemcpyDeviceToHost, rr.stream), "mistral5: D2H mtp top2 ids", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            s = hip_check(hipStreamSynchronize(rr.stream), "mistral5: mtp top2 sync", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            v0[rank] = vals[0];
+            v1[rank] = vals[1];
+            i0[rank] = ids[0];
+            i1[rank] = ids[1];
+            return Status::make_ok();
+        });
+        if (!st.ok()) return st;
+
+        float gv0 = 0.0f, gv1 = 0.0f;
+        std::int32_t gi0 = 0, gi1 = 0;
+        merge_tp_top2(
+            std::span<const float>(v0.data(), residency_->tp_size),
+            std::span<const std::int32_t>(i0.data(), residency_->tp_size),
+            std::span<const float>(v1.data(), residency_->tp_size),
+            std::span<const std::int32_t>(i1.data(), residency_->tp_size),
+            gv0, gi0, gv1, gi1);
+        out_margin = (gi1 >= 0 && std::isfinite(gv0) && std::isfinite(gv1)) ? (gv0 - gv1) : 0.0f;
+
+        if (is_greedy) {
+            out_tok = gi0;
+            return Status::make_ok();
+        }
+        std::vector<float> mtp_logits(vocab, 0.0f);
+        st = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            Status s = hip_check(
+                hipMemcpyAsync(mtp_logits.data() + rr.tp.vocab_offset, rr.ws.logits_f32,
+                               rr.tp.local_vocab_size * sizeof(float), hipMemcpyDeviceToHost, rr.stream),
+                "mistral5: D2H mtp logits", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            return hip_check(hipStreamSynchronize(rr.stream), "mistral5: mtp logits sync", __FILE__, __LINE__);
+        });
+        if (!st.ok()) return st;
+        return runtime::sample_gumbel_coupled_host(
+            mtp_logits.data(), vocab, sampling,
+            runtime::spec_step_sample_index(base_sample_index, draft_idx), out_tok);
+    };
+
+    std::vector<std::int32_t> drafts;
+    drafts.reserve(planned_k);
+    bool early_stopped = false;
+
+    // Depth 1 (with any ground-truth catch-up pairs from previous round).
+    const std::uint32_t first_rows = static_cast<std::uint32_t>(pending_mtp_tokens_.size());
+    Status st = forward_mtp_chunk(
+        pending_mtp_tokens_, /*compute_last_logits=*/true, /*compute_last_top2=*/true,
+        /*use_target_readout_as_prev=*/false);
+    if (!st.ok()) return st;
+    const std::uint32_t committed_mtp_len = mtp_seq_len();
+
+    std::int32_t d_tok = 0;
+    float margin = 0.0f;
+    st = sample_mtp_step(0u, d_tok, margin);
+    if (!st.ok()) return st;
+    drafts.push_back(d_tok);
+
+    // Depths 2..planned_k (speculative autoregressive MTP steps).
+    for (std::uint32_t depth = 1u; depth < planned_k; ++depth) {
+        if (should_early_stop_draft_margin(depth, planned_k, margin, dyn_k_policy_)) {
+            early_stopped = true;
+            break;
+        }
+        const std::uint32_t prev_row_idx = (depth == 1u) ? (first_rows - 1u) : 0u;
+        st = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            const bf16_t* src = rr.ws.mtp_hidden_out + static_cast<std::size_t>(prev_row_idx) * D;
+            return hip_check(
+                hipMemcpyAsync(rr.ws.mtp_prev_hidden, src, D * sizeof(bf16_t),
+                               hipMemcpyDeviceToDevice, rr.stream),
+                "mistral5: D2D mtp_hidden_out->prev", __FILE__, __LINE__);
+        });
+        if (!st.ok()) return st;
+
+        const std::array<std::int32_t, 1u> d_in{d_tok};
+        st = forward_mtp_chunk(
+            d_in, /*compute_last_logits=*/true, /*compute_last_top2=*/true,
+            /*use_target_readout_as_prev=*/false);
+        if (!st.ok()) return st;
+
+        st = sample_mtp_step(depth, d_tok, margin);
+        if (!st.ok()) return st;
+        drafts.push_back(d_tok);
+    }
+
+    // 4. Target Verify (T = drafted + 1 <= 4 rows) with GDP Snapshot Ring + wide_readout save.
+    const std::uint32_t num_drafts = static_cast<std::uint32_t>(drafts.size());
+    const std::uint32_t verify_rows = num_drafts + 1u;
+    std::vector<std::int32_t> verify_tokens;
+    verify_tokens.reserve(verify_rows);
+    verify_tokens.push_back(pending_token);
+    for (const std::int32_t dt : drafts) verify_tokens.push_back(dt);
+
+    const std::uint32_t base_pos = cur_seq;
+    st = forward_chunk(
+        verify_tokens, /*all_logits=*/true, /*include_argmax=*/is_greedy,
+        /*record_gdp_snapshots=*/true, /*save_target_hidden=*/true);
+    if (!st.ok()) return st;
+
+    // 5. Exact unbiased verification (Greedy OR Gumbel-Max Coupling).
+    std::uint32_t accepted = 0u;
+    std::int32_t bonus_or_corr = 0;
+    if (is_greedy) {
+        std::array<std::array<float, kMistral5GraphMaxRows>, kMaxTpRanks> r_vals{};
+        std::array<std::array<std::int32_t, kMistral5GraphMaxRows>, kMaxTpRanks> r_ids{};
+        st = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            Status s = hip_check(
+                hipMemcpyAsync(r_vals[rank].data(), rr.ws.tp_argmax_vals,
+                               verify_rows * sizeof(float), hipMemcpyDeviceToHost, rr.stream),
+                "mistral5: D2H verify argmax vals", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            s = hip_check(
+                hipMemcpyAsync(r_ids[rank].data(), rr.ws.tp_argmax_ids,
+                               verify_rows * sizeof(std::int32_t), hipMemcpyDeviceToHost, rr.stream),
+                "mistral5: D2H verify argmax ids", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            return hip_check(hipStreamSynchronize(rr.stream), "mistral5: verify argmax sync", __FILE__, __LINE__);
+        });
+        if (!st.ok()) return st;
+
+        std::array<std::int32_t, kMistral5GraphMaxRows> target_toks{};
+        for (std::uint32_t r = 0u; r < verify_rows; ++r) {
+            float best_v = r_vals[0][r];
+            std::int32_t best_id = r_ids[0][r];
+            for (std::uint32_t rk = 1u; rk < residency_->tp_size; ++rk) {
+                if (r_vals[rk][r] > best_v || (r_vals[rk][r] == best_v && r_ids[rk][r] < best_id)) {
+                    best_v = r_vals[rk][r];
+                    best_id = r_ids[rk][r];
+                }
+            }
+            target_toks[r] = best_id;
+        }
+        while (accepted < num_drafts && drafts[accepted] == target_toks[accepted]) {
+            ++accepted;
+        }
+        bonus_or_corr = target_toks[accepted];
+    } else {
+        std::vector<float> all_target_logits(static_cast<std::size_t>(verify_rows) * vocab, 0.0f);
+        st = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            const std::size_t local_v = rr.tp.local_vocab_size;
+            std::vector<float> tmp(static_cast<std::size_t>(verify_rows) * local_v, 0.0f);
+            Status s = hip_check(
+                hipMemcpyAsync(tmp.data(), rr.ws.logits_f32, tmp.size() * sizeof(float),
+                               hipMemcpyDeviceToHost, rr.stream),
+                "mistral5: D2H verify all logits", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            s = hip_check(hipStreamSynchronize(rr.stream), "mistral5: verify all logits sync", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            for (std::uint32_t r = 0u; r < verify_rows; ++r) {
+                std::copy_n(
+                    tmp.data() + static_cast<std::size_t>(r) * local_v, local_v,
+                    all_target_logits.data() + static_cast<std::size_t>(r) * vocab + rr.tp.vocab_offset);
+            }
+            return Status::make_ok();
+        });
+        if (!st.ok()) return st;
+
+        runtime::SpecVerifyResult vres{};
+        st = runtime::verify_gumbel_coupled_chain_host(
+            drafts.data(), num_drafts, all_target_logits.data(), vocab, vocab,
+            sampling, base_sample_index, /*bonus_token_enabled=*/true, vres);
+        if (!st.ok()) return st;
+        accepted = vres.num_accepted_drafts;
+        bonus_or_corr = vres.emitted_tokens.back();
+    }
+
+    // 6. Zero-replay GDP snapshot commit + O(1) Target KV/DSA & MTP KV/DSA rollback.
+    st = commit_verify_state(base_pos, verify_rows, accepted);
+    if (!st.ok()) return st;
+    st = rollback_mtp_seq_len(committed_mtp_len);
+    if (!st.ok()) return st;
+
+    // Preserve target_wide_readout[0..accepted] -> mtp_prev_hidden[0..accepted] for next round's
+    // combined ground-truth catch-up + Draft 1 forward (zero wasted MTP pass!).
+    const std::uint32_t next_mtp_rows = accepted + 1u;
+    st = team_->run([&](std::uint32_t rank) -> Status {
+        RankResidency& rr = residency_->ranks[rank];
+        return hip_check(
+            hipMemcpyAsync(rr.ws.mtp_prev_hidden, rr.ws.target_wide_readout,
+                           static_cast<std::size_t>(next_mtp_rows) * D * sizeof(bf16_t),
+                           hipMemcpyDeviceToDevice, rr.stream),
+            "mistral5: D2D verify target_wide_readout->mtp_prev", __FILE__, __LINE__);
+    });
+    if (!st.ok()) return st;
+
+    pending_mtp_tokens_.clear();
+    pending_mtp_tokens_.reserve(next_mtp_rows);
+    SpeculativeRoundResult out{};
+    out.planned_k = planned_k;
+    out.drafted = num_drafts;
+    out.accepted = accepted;
+    out.early_stopped = early_stopped;
+    out.emitted_tokens.reserve(next_mtp_rows);
+    for (std::uint32_t i = 0u; i < accepted; ++i) {
+        out.emitted_tokens.push_back(drafts[i]);
+        pending_mtp_tokens_.push_back(drafts[i]);
+    }
+    out.emitted_tokens.push_back(bonus_or_corr);
+    pending_mtp_tokens_.push_back(bonus_or_corr);
+
+    budget_state_.observe_round(accepted, num_drafts);
+    mtp_stats_.record_round(planned_k, num_drafts, accepted, next_mtp_rows, early_stopped);
+    return out;
 }
 
 Status Executor::validate_tokens(std::span<const std::int32_t> tokens) const {
@@ -1182,6 +2284,7 @@ Result<std::unique_ptr<runtime::IInferenceBackend>> create_mistral5_backend(
     ropts.arena_bytes_per_rank = config.arena_bytes_per_rank;
     ropts.force_bf16_kv = config.force_bf16_kv;
     ropts.validate_qscales = config.validate_qscales;
+    ropts.enable_mtp = config.enable_mtp;
     ropts.dcp_mode = config.dcp_mode;
     ropts.dcp_page_size = config.dcp_page_size;
     ropts.mxfp8_mode = config.mxfp8_mode;
@@ -1191,6 +2294,7 @@ Result<std::unique_ptr<runtime::IInferenceBackend>> create_mistral5_backend(
     if (!res.ok()) return res.status();
     auto exec = Executor::create(res.release());
     if (!exec.ok()) return exec.status();
+    exec.value()->configure_mtp(config.mtp_drafts, config.dyn_k_mode);
     return std::unique_ptr<runtime::IInferenceBackend>(
         std::make_unique<Mistral5BackendImpl>(exec.release()));
 }

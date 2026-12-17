@@ -17,7 +17,8 @@ hipError_t launch_gdp_conv1d_silu(
     std::uint32_t rows,
     std::uint32_t channels,
     std::uint32_t kernel_size,
-    hipStream_t stream);
+    hipStream_t stream,
+    bf16_t* conv_snapshots = nullptr);
 
 hipError_t launch_gdp_gates(
     const bf16_t* decay_logits,
@@ -48,7 +49,8 @@ hipError_t launch_gdp_recurrence(
     std::uint32_t num_householder,
     hipStream_t stream,
     float* wy_workspace = nullptr,
-    std::size_t wy_workspace_floats = 0u);
+    std::size_t wy_workspace_floats = 0u,
+    float* ssm_snapshots = nullptr);
 
 // S3-B: Wave32 register-resident GDP decode with inline strict-FP32 gates
 // (decay = exp(-exp(A_log) * softplus(dec + dt_bias)), beta = sigmoid(beta_logits)).
@@ -69,6 +71,22 @@ hipError_t launch_gdp_decode_fused_gates(
     std::uint32_t num_householder,
     bool has_lower_bound,
     float lower_bound,
+    hipStream_t stream,
+    float* ssm_snapshots = nullptr);
+
+// Stage 4: O(1) zero-replay commit of a recorded GDP snapshot slot (0..kGdpSnapshotSlots-1).
+hipError_t launch_gdp_commit_snapshot_f32(
+    const float* ssm_snapshots,
+    float* ssm_state,
+    std::size_t elems_per_slot,
+    std::uint32_t slot_index,
+    hipStream_t stream);
+
+hipError_t launch_gdp_commit_snapshot_bf16(
+    const bf16_t* conv_snapshots,
+    bf16_t* conv_state,
+    std::size_t elems_per_slot,
+    std::uint32_t slot_index,
     hipStream_t stream);
 
 hipError_t launch_gdp_mamba2_gated_rmsnorm(

@@ -694,7 +694,7 @@ Result<HostMatrix> load_linear_matrix_slice(
 
 Result<Mxfp4ExpertPlaneHost> load_mxfp4_expert_plane(
     const CheckpointIndex& index,
-    std::uint32_t layer_index,
+    const std::string& layer_prefix,
     const char* matrix_tag,
     std::uint32_t num_experts,
     std::uint32_t full_out,
@@ -743,8 +743,7 @@ Result<Mxfp4ExpertPlaneHost> load_mxfp4_expert_plane(
                 if (!first_err.ok()) return;
             }
             const std::string base =
-                "layers." + std::to_string(layer_index) + ".experts." + std::to_string(e) + "." +
-                matrix_tag;
+                layer_prefix + "experts." + std::to_string(e) + "." + matrix_tag;
             const std::string w_name = base + ".weight";
             const std::string s_name = base + ".weight_scale";
 
@@ -823,8 +822,7 @@ Result<Mxfp4ExpertPlaneHost> load_mxfp4_expert_plane(
     if (!first_err.ok()) return first_err;
     for (std::uint32_t e = 0u; e < num_experts; ++e) {
         const std::string base =
-            "layers." + std::to_string(layer_index) + ".experts." + std::to_string(e) + "." +
-            matrix_tag;
+            layer_prefix + "experts." + std::to_string(e) + "." + matrix_tag;
         consumed.insert(base + ".weight");
         consumed.insert(base + ".weight_scale");
     }
@@ -862,7 +860,7 @@ Result<Mxfp4ExpertPlaneHost> load_mxfp4_expert_plane(
 
 Result<Exl3ExpertPlaneHost> load_exl3_expert_plane(
     const CheckpointIndex& index,
-    std::uint32_t layer_index,
+    const std::string& layer_prefix,
     const char* matrix_tag,
     std::uint32_t num_experts,
     std::uint32_t full_out,
@@ -897,8 +895,7 @@ Result<Exl3ExpertPlaneHost> load_exl3_expert_plane(
 
     for (std::uint32_t e = 0u; e < num_experts; ++e) {
         const std::string base =
-            "layers." + std::to_string(layer_index) + ".experts." + std::to_string(e) + "." +
-            matrix_tag;
+            layer_prefix + "experts." + std::to_string(e) + "." + matrix_tag;
         auto tspec = index.tensor_spec(base + ".trellis");
         auto suh_spec = index.tensor_spec(base + ".suh");
         auto svh_spec = index.tensor_spec(base + ".svh");
@@ -1007,8 +1004,7 @@ Result<Exl3ExpertPlaneHost> load_exl3_expert_plane(
                 if (!first_err.ok()) return;
             }
             const std::string base =
-                "layers." + std::to_string(layer_index) + ".experts." + std::to_string(e) + "." +
-                matrix_tag;
+                layer_prefix + "experts." + std::to_string(e) + "." + matrix_tag;
             Status mst = validate_exl3_mul1_marker(index, base, nullptr);
             if (!mst.ok()) {
                 std::lock_guard<std::mutex> lk(err_mu);
@@ -1070,8 +1066,7 @@ Result<Exl3ExpertPlaneHost> load_exl3_expert_plane(
 
     for (std::uint32_t e = 0u; e < num_experts; ++e) {
         const std::string base =
-            "layers." + std::to_string(layer_index) + ".experts." + std::to_string(e) + "." +
-            matrix_tag;
+            layer_prefix + "experts." + std::to_string(e) + "." + matrix_tag;
         consumed.insert(base + ".trellis");
         consumed.insert(base + ".suh");
         consumed.insert(base + ".svh");
@@ -1588,7 +1583,7 @@ Result<RankCheckpoint> load_rank_checkpoint(
                 out.config.exl3.detected = true;
 
                 auto w1_plane = load_exl3_expert_plane(
-                    index, bspec.layer_index, "w1",
+                    index, p, "w1",
                     cfg.moe.num_experts,
                     cfg.moe.expert_hidden_dim, ld,
                     tp.expert_hidden_offset, tp.local_expert_hidden,
@@ -1602,7 +1597,7 @@ Result<RankCheckpoint> load_rank_checkpoint(
                 }
 
                 auto w2_plane = load_exl3_expert_plane(
-                    index, bspec.layer_index, "w2",
+                    index, p, "w2",
                     cfg.moe.num_experts,
                     ld, cfg.moe.expert_hidden_dim,
                     0u, ld,
@@ -1622,7 +1617,7 @@ Result<RankCheckpoint> load_rank_checkpoint(
                 }
                 bw.moe.routed.format = RoutedExpertFormat::Mxfp4;
                 auto w1_plane = load_mxfp4_expert_plane(
-                    index, bspec.layer_index, "w1",
+                    index, p, "w1",
                     cfg.moe.num_experts,
                     cfg.moe.expert_hidden_dim, ld,
                     tp.expert_hidden_offset, tp.local_expert_hidden,
@@ -1636,7 +1631,7 @@ Result<RankCheckpoint> load_rank_checkpoint(
                 }
 
                 auto w2_plane = load_mxfp4_expert_plane(
-                    index, bspec.layer_index, "w2",
+                    index, p, "w2",
                     cfg.moe.num_experts,
                     ld, cfg.moe.expert_hidden_dim,
                     0u, ld,
@@ -1652,6 +1647,248 @@ Result<RankCheckpoint> load_rank_checkpoint(
         }
 
         out.blocks.push_back(std::move(bw));
+    }
+
+    // Stage 4: Load native Mistral 5 MTP weights (mtp_norm_e/h, mtp_linear, mtp_layers.0.., mtp_norm)
+    // when enabled and present in checkpoint. Supports BF16, OCP MXFP8, EXL3-INT8, and MXFP4/EXL3 MoE.
+    const bool mtp_present =
+        options.load_mtp && cfg.mtp.enabled && cfg.mtp.n_layers > 0u &&
+        (index.has_tensor("mtp_linear.weight") || index.has_tensor("mtp_linear.trellis"));
+    if (mtp_present) {
+        out.mtp.loaded = true;
+        out.mtp.use_megatron_norm = (cfg.mtp.norm_strategy == "megatron");
+        if (out.mtp.use_megatron_norm) {
+            auto ne = load_vector_slice(index, "mtp_norm_e.weight", cfg.dim, 0u, cfg.dim, false, consumed);
+            if (!ne.ok()) return ne.status();
+            out.mtp.norm_e = ne.release();
+
+            auto nh = load_vector_slice(index, "mtp_norm_h.weight", cfg.dim, 0u, cfg.dim, false, consumed);
+            if (!nh.ok()) return nh.status();
+            out.mtp.norm_h = nh.release();
+        }
+        auto mlin = load_lin(
+            "mtp_linear", cfg.dim, 2u * cfg.dim,
+            0u, cfg.dim, 0u, 2u * cfg.dim, true, false);
+        if (!mlin.ok()) return mlin.status();
+        out.mtp.linear = mlin.release();
+
+        auto mnorm = load_vector_slice(index, "mtp_norm.weight", cfg.dim, 0u, cfg.dim, false, consumed);
+        if (!mnorm.ok()) return mnorm.status();
+        out.mtp.norm = mnorm.release();
+
+        out.mtp.layers.reserve(cfg.mtp.n_layers);
+        const DsaConfig& mtp_dsa = cfg.mtp.dsa.enabled ? cfg.mtp.dsa : cfg.dsa;
+        for (std::uint32_t mi = 0u; mi < cfg.mtp.n_layers; ++mi) {
+            MtpLayerHostWeights ml{};
+            ml.layer_index = mi;
+            const std::string p = "mtp_layers." + std::to_string(mi) + ".";
+
+            auto an = load_vector_slice(index, p + "attention_norm.weight", cfg.dim, 0u, cfg.dim, false, consumed);
+            if (!an.ok()) return an.status();
+            ml.attn.attention_norm = an.release();
+
+            const std::uint32_t q_full = cfg.n_heads * cfg.head_dim;
+            const std::uint32_t kv_full = cfg.n_kv_heads * cfg.head_dim;
+            const std::uint32_t q_off = tp.attn_head_offset * cfg.head_dim;
+            const std::uint32_t q_len = tp.local_attn_heads * cfg.head_dim;
+            const std::uint32_t kv_off = tp.replicate_kv ? 0u : (tp.tp_rank * tp.local_attn_kv_heads * cfg.head_dim);
+            const std::uint32_t kv_len = tp.local_attn_kv_heads * cfg.head_dim;
+
+            auto wq = load_lin(p + "attention.wq", q_full, cfg.dim, q_off, q_len, 0u, cfg.dim, true, false);
+            if (!wq.ok()) return wq.status();
+            ml.attn.wq = wq.release();
+
+            auto wk = load_lin(p + "attention.wk", kv_full, cfg.dim, kv_off, kv_len, 0u, cfg.dim, true, false);
+            if (!wk.ok()) return wk.status();
+            ml.attn.wk = wk.release();
+
+            auto wv = load_lin(p + "attention.wv", kv_full, cfg.dim, kv_off, kv_len, 0u, cfg.dim, true, false);
+            if (!wv.ok()) return wv.status();
+            ml.attn.wv = wv.release();
+
+            auto wo = load_lin(p + "attention.wo", cfg.dim, q_full, 0u, cfg.dim, q_off, q_len, true, false);
+            if (!wo.ok()) return wo.status();
+            ml.attn.wo = wo.release();
+
+            const std::string ip = p + "attention.indexer.";
+            const bool has_idx = cfg.mtp.dsa.enabled &&
+                (index.has_tensor(ip + "wq_b.weight") || index.has_tensor(ip + "wq_b.trellis"));
+            ml.attn.has_indexer = has_idx;
+            if (has_idx) {
+                const std::uint32_t id_q = mtp_dsa.n_heads * mtp_dsa.head_dim;
+                auto qnw = load_vector_slice(index, ip + "q_input_norm.weight", cfg.dim, 0u, cfg.dim, false, consumed);
+                if (!qnw.ok()) return qnw.status();
+                ml.attn.indexer.q_input_norm_weight = qnw.release();
+
+                auto qnb = load_vector_slice(index, ip + "q_input_norm.bias", cfg.dim, 0u, cfg.dim, false, consumed);
+                if (!qnb.ok()) return qnb.status();
+                ml.attn.indexer.q_input_norm_bias = qnb.release();
+
+                auto wqb = load_lin(ip + "wq_b", id_q, cfg.dim, 0u, id_q, 0u, cfg.dim, true, false);
+                if (!wqb.ok()) return wqb.status();
+                ml.attn.indexer.wq_b = wqb.release();
+
+                auto iwk = load_matrix_slice(index, ip + "wk.weight", mtp_dsa.head_dim, cfg.dim, 0u, mtp_dsa.head_dim, 0u, cfg.dim, consumed);
+                if (!iwk.ok()) return iwk.status();
+                ml.attn.indexer.wk = iwk.release();
+                ++out.stats.bf16_matrices_loaded;
+
+                auto knw = load_vector_slice(index, ip + "k_norm.weight", mtp_dsa.head_dim, 0u, mtp_dsa.head_dim, false, consumed);
+                if (!knw.ok()) return knw.status();
+                ml.attn.indexer.k_norm_weight = knw.release();
+
+                auto knb = load_vector_slice(index, ip + "k_norm.bias", mtp_dsa.head_dim, 0u, mtp_dsa.head_dim, false, consumed);
+                if (!knb.ok()) return knb.status();
+                ml.attn.indexer.k_norm_bias = knb.release();
+
+                auto wp = load_matrix_slice(index, ip + "weights_proj.weight", mtp_dsa.n_heads, cfg.dim, 0u, mtp_dsa.n_heads, 0u, cfg.dim, consumed);
+                if (!wp.ok()) return wp.status();
+                ml.attn.indexer.weights_proj = wp.release();
+                ++out.stats.bf16_matrices_loaded;
+            }
+
+            ml.is_moe = cfg.mtp.is_moe;
+            ml.has_shortcut = cfg.mtp.is_moe && cfg.mtp.shortcut_moe;
+            if (ml.is_moe) {
+                auto fn_w = load_vector_slice(index, p + "ffn_norm.weight", cfg.dim, 0u, cfg.dim, false, consumed);
+                if (!fn_w.ok()) return fn_w.status();
+                ml.moe.ffn_norm = fn_w.release();
+                ml.moe.has_shortcut = ml.has_shortcut;
+                if (ml.has_shortcut) {
+                    auto spn = load_vector_slice(
+                        index, p + "shortcut_moe_pre_norm.weight", cfg.dim, 0u, cfg.dim, false, consumed);
+                    if (!spn.ok()) return spn.status();
+                    ml.moe.shortcut_pre_norm = spn.release();
+                }
+
+                auto gate = load_matrix_slice(
+                    index, p + "gate.weight", cfg.moe.num_experts, cfg.dim,
+                    0u, cfg.moe.num_experts, 0u, cfg.dim, consumed);
+                if (!gate.ok()) return gate.status();
+                ml.moe.gate = gate.release();
+                ++out.stats.bf16_matrices_loaded;
+
+                if (cfg.moe.use_load_balancing_bias) {
+                    auto rb = load_vector_slice(
+                        index, p + "router_biases", cfg.moe.num_experts, 0u, cfg.moe.num_experts, true, consumed);
+                    if (!rb.ok()) return rb.status();
+                    ml.moe.router_biases = rb.release();
+                }
+
+                const std::uint32_t ld = cfg.moe.expert_latent_dim;
+                auto down = load_lin(
+                    p + "routed_expert_down_proj", ld, cfg.dim,
+                    0u, ld, 0u, cfg.dim, true, false);
+                if (!down.ok()) return down.status();
+                ml.moe.down_proj = down.release();
+
+                if (cfg.moe.expert_latent_rms_norm) {
+                    auto ln = load_vector_slice(
+                        index, p + "routed_expert_norm.weight", ld, 0u, ld, false, consumed);
+                    if (!ln.ok()) return ln.status();
+                    ml.moe.latent_norm = ln.release();
+                }
+
+                auto up = load_lin(
+                    p + "routed_expert_up_proj", cfg.dim, ld,
+                    0u, cfg.dim, 0u, ld, true, false);
+                if (!up.ok()) return up.status();
+                ml.moe.up_proj = up.release();
+
+                const std::uint32_t total_shared =
+                    cfg.moe.expert_hidden_dim * std::max(1u, cfg.moe.num_shared_experts);
+                auto sw1 = load_lin(
+                    p + "shared_experts.w1", total_shared, cfg.dim,
+                    tp.shared_hidden_offset, tp.local_shared_hidden, 0u, cfg.dim, true, false);
+                if (!sw1.ok()) return sw1.status();
+                ml.moe.shared_w1 = sw1.release();
+
+                auto sw2 = load_lin(
+                    p + "shared_experts.w2", cfg.dim, total_shared,
+                    0u, cfg.dim, tp.shared_hidden_offset, tp.local_shared_hidden, true, false);
+                if (!sw2.ok()) return sw2.status();
+                ml.moe.shared_w2 = sw2.release();
+
+                const bool is_exl3_routed = index.has_tensor(p + "experts.0.w1.trellis");
+                if (is_exl3_routed) {
+                    ml.moe.routed.format = RoutedExpertFormat::Exl3Int8;
+                    auto w1_plane = load_exl3_expert_plane(
+                        index, p, "w1",
+                        cfg.moe.num_experts,
+                        cfg.moe.expert_hidden_dim, ld,
+                        tp.expert_hidden_offset, tp.local_expert_hidden,
+                        0u, ld,
+                        options, consumed);
+                    if (!w1_plane.ok()) return w1_plane.status();
+                    ml.moe.routed.w1_exl3 = w1_plane.release();
+                    ++out.stats.exl3_expert_planes_loaded;
+
+                    auto w2_plane = load_exl3_expert_plane(
+                        index, p, "w2",
+                        cfg.moe.num_experts,
+                        ld, cfg.moe.expert_hidden_dim,
+                        0u, ld,
+                        tp.expert_hidden_offset, tp.local_expert_hidden,
+                        options, consumed);
+                    if (!w2_plane.ok()) return w2_plane.status();
+                    ml.moe.routed.w2_exl3 = w2_plane.release();
+                    ++out.stats.exl3_expert_planes_loaded;
+                } else {
+                    if (!cfg.pack_mxfp4_routed_experts) {
+                        return Status::unsupported(
+                            "mistral5: MTP requires PackMxfp4RoutedExperts=true or EXL3-INT8 routed experts",
+                            __FILE__, __LINE__);
+                    }
+                    ml.moe.routed.format = RoutedExpertFormat::Mxfp4;
+                    auto w1_plane = load_mxfp4_expert_plane(
+                        index, p, "w1",
+                        cfg.moe.num_experts,
+                        cfg.moe.expert_hidden_dim, ld,
+                        tp.expert_hidden_offset, tp.local_expert_hidden,
+                        0u, ld,
+                        options, consumed);
+                    if (!w1_plane.ok()) return w1_plane.status();
+                    ml.moe.routed.w1_mxfp4 = w1_plane.release();
+                    ++out.stats.mxfp4_expert_planes_loaded;
+                    if (ml.moe.routed.w1_mxfp4.native.row_ref_exact) {
+                        ++out.stats.mxfp4_row_ref_exact_planes;
+                    }
+
+                    auto w2_plane = load_mxfp4_expert_plane(
+                        index, p, "w2",
+                        cfg.moe.num_experts,
+                        ld, cfg.moe.expert_hidden_dim,
+                        0u, ld,
+                        tp.expert_hidden_offset, tp.local_expert_hidden,
+                        options, consumed);
+                    if (!w2_plane.ok()) return w2_plane.status();
+                    ml.moe.routed.w2_mxfp4 = w2_plane.release();
+                    ++out.stats.mxfp4_expert_planes_loaded;
+                    if (ml.moe.routed.w2_mxfp4.native.row_ref_exact) {
+                        ++out.stats.mxfp4_row_ref_exact_planes;
+                    }
+                }
+            } else {
+                auto fn_w = load_vector_slice(index, p + "ffn_norm.weight", cfg.dim, 0u, cfg.dim, false, consumed);
+                if (!fn_w.ok()) return fn_w.status();
+                ml.dense_ffn.ffn_norm = fn_w.release();
+
+                auto w1 = load_lin(
+                    p + "ffn.ffn.w1", cfg.hidden_dim, cfg.dim,
+                    tp.dense_hidden_offset, tp.local_dense_hidden, 0u, cfg.dim, true, false);
+                if (!w1.ok()) return w1.status();
+                ml.dense_ffn.w1 = w1.release();
+
+                auto w2 = load_lin(
+                    p + "ffn.ffn.w2", cfg.dim, cfg.hidden_dim,
+                    0u, cfg.dim, tp.dense_hidden_offset, tp.local_dense_hidden, true, false);
+                if (!w2.ok()) return w2.status();
+                ml.dense_ffn.w2 = w2.release();
+            }
+
+            out.mtp.layers.push_back(std::move(ml));
+        }
+        out.stats.mtp_loaded = true;
     }
 
     if (out.stats.exl3_linear_matrices_loaded > 0u || out.stats.exl3_expert_planes_loaded > 0u) {

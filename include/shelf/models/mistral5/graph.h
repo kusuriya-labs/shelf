@@ -21,6 +21,10 @@ inline constexpr std::uint32_t kMistral5P2pMaxBarriers = 1024u;
 inline constexpr std::uint32_t kGraphModeAllLogitsBit = 1u << 0u;
 inline constexpr std::uint32_t kGraphModeArgmaxBit = 1u << 1u;
 inline constexpr std::uint32_t kGraphModeDcpSparseTopkBit = 1u << 2u;
+inline constexpr std::uint32_t kGraphModeGdpSnapshotBit = 1u << 3u;
+inline constexpr std::uint32_t kGraphModeMtpDraftBit = 1u << 4u;
+inline constexpr std::uint32_t kGraphModeMtpTop2Bit = 1u << 5u;
+inline constexpr std::uint32_t kGraphModeSaveTargetHiddenBit = 1u << 6u;
 
 struct alignas(16) Mistral5StepDescriptor {
     std::uint32_t base_pos = 0u;
@@ -70,7 +74,11 @@ Mistral5GraphKey make_graph_key(
     bool all_logits,
     bool include_argmax,
     bool dcp_enabled,
-    bool dcp_sparse_topk) noexcept;
+    bool dcp_sparse_topk,
+    bool gdp_snapshot = false,
+    bool mtp_draft = false,
+    bool mtp_top2 = false,
+    bool save_target_hidden = false) noexcept;
 
 struct Mistral5GraphEntry {
     Mistral5GraphKey key{};

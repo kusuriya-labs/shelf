@@ -218,6 +218,8 @@ __global__ void __launch_bounds__(256) mistral5_dcp_topk_merge_p2p_kernel(
     __shared__ std::uint32_t s_counts[4];
     __shared__ std::uint32_t s_offsets[5];
     __shared__ std::uint32_t s_hist[256];
+    __shared__ std::uint32_t s_wave_cnt[8];
+    __shared__ std::uint32_t s_wave_off[8];
     __shared__ std::uint32_t s_prefix;
     __shared__ std::uint32_t s_rem;
     __shared__ std::uint32_t s_write_cnt;
@@ -226,6 +228,8 @@ __global__ void __launch_bounds__(256) mistral5_dcp_topk_merge_p2p_kernel(
 
     const std::uint32_t row = blockIdx.x;
     const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wid = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
 
     if (tid == 0u) {
         std::uint32_t off = 0u;
@@ -257,21 +261,50 @@ __global__ void __launch_bounds__(256) mistral5_dcp_topk_merge_p2p_kernel(
         out_gpos = peers.pos[r][elem];
     };
 
-    if (total <= topk) {
-        for (std::uint32_t idx = tid; idx < total; idx += 256u) {
-            std::uint32_t key = 0u;
-            std::int32_t gpos = 0;
-            read_cand(idx, key, gpos);
-            const std::uint32_t ug = static_cast<std::uint32_t>(gpos);
-            if (tp_dcp_page_owner(ug, tp_size, page_size) == self_rank) {
-                const std::uint32_t dst_i = atomicAdd(&s_write_cnt, 1u);
-                if (dst_i < topk) {
-                    dst_slots[dst_i] = static_cast<std::int32_t>(
-                        tp_dcp_local_slot(ug, tp_size, page_size));
-                }
+    auto deterministic_emit = [&](bool emit, std::int32_t local_slot) {
+        const std::uint32_t already = s_write_cnt;
+        const std::uint64_t mask = __ballot(emit);
+        const std::uint32_t lane_mask = static_cast<std::uint32_t>(mask & 0xffffffffull);
+        const std::uint32_t w_cnt = __popc(lane_mask);
+        const std::uint32_t lane_off = __popc(lane_mask & ((1u << lane) - 1u));
+        if (lane == 0u) s_wave_cnt[wid] = w_cnt;
+        __syncthreads();
+        if (tid == 0u) {
+            std::uint32_t acc = 0u;
+            for (std::uint32_t w = 0u; w < 8u; ++w) {
+                s_wave_off[w] = acc;
+                acc += s_wave_cnt[w];
+            }
+            s_write_cnt = already + acc;
+        }
+        __syncthreads();
+        if (emit) {
+            const std::uint32_t dst_i = already + s_wave_off[wid] + lane_off;
+            if (dst_i < topk) {
+                dst_slots[dst_i] = local_slot;
             }
         }
         __syncthreads();
+    };
+
+    if (total <= topk) {
+        for (std::uint32_t chunk = 0u; chunk < total; chunk += 256u) {
+            const std::uint32_t idx = chunk + tid;
+            bool emit = false;
+            std::int32_t local_slot = 0;
+            if (idx < total) {
+                std::uint32_t key = 0u;
+                std::int32_t gpos = 0;
+                read_cand(idx, key, gpos);
+                const std::uint32_t ug = static_cast<std::uint32_t>(gpos);
+                if (tp_dcp_page_owner(ug, tp_size, page_size) == self_rank) {
+                    emit = true;
+                    local_slot = static_cast<std::int32_t>(
+                        tp_dcp_local_slot(ug, tp_size, page_size));
+                }
+            }
+            deterministic_emit(emit, local_slot);
+        }
         if (tid == 0u) owned_counts[row] = min(s_write_cnt, topk);
         return;
     }
@@ -317,24 +350,28 @@ __global__ void __launch_bounds__(256) mistral5_dcp_topk_merge_p2p_kernel(
     }
 
     const std::uint32_t threshold = s_prefix;
-    // Pass A: emit strictly greater than threshold, and count total strictly greater across ALL ranks.
-    for (std::uint32_t idx = tid; idx < total; idx += 256u) {
-        std::uint32_t key = 0u;
-        std::int32_t gpos = 0;
-        read_cand(idx, key, gpos);
-        if (key > threshold) {
-            atomicAdd(&s_gt_cnt, 1u);
-            const std::uint32_t ug = static_cast<std::uint32_t>(gpos);
-            if (tp_dcp_page_owner(ug, tp_size, page_size) == self_rank) {
-                const std::uint32_t dst_i = atomicAdd(&s_write_cnt, 1u);
-                if (dst_i < topk) {
-                    dst_slots[dst_i] = static_cast<std::int32_t>(
+    // Pass A: deterministic scatter of strictly greater keys in canonical idx order,
+    // plus total strictly greater count across ALL ranks.
+    for (std::uint32_t chunk = 0u; chunk < total; chunk += 256u) {
+        const std::uint32_t idx = chunk + tid;
+        bool emit = false;
+        std::int32_t local_slot = 0;
+        if (idx < total) {
+            std::uint32_t key = 0u;
+            std::int32_t gpos = 0;
+            read_cand(idx, key, gpos);
+            if (key > threshold) {
+                atomicAdd(&s_gt_cnt, 1u);
+                const std::uint32_t ug = static_cast<std::uint32_t>(gpos);
+                if (tp_dcp_page_owner(ug, tp_size, page_size) == self_rank) {
+                    emit = true;
+                    local_slot = static_cast<std::int32_t>(
                         tp_dcp_local_slot(ug, tp_size, page_size));
                 }
             }
         }
+        deterministic_emit(emit, local_slot);
     }
-    __syncthreads();
 
     const std::uint32_t ties_needed = (s_gt_cnt < topk) ? (topk - s_gt_cnt) : 0u;
     if (ties_needed > 0u) {
@@ -383,21 +420,24 @@ __global__ void __launch_bounds__(256) mistral5_dcp_topk_merge_p2p_kernel(
         __syncthreads();
 
         const std::uint32_t max_gpos = s_tie_limit;
-        for (std::uint32_t idx = tid; idx < total; idx += 256u) {
-            std::uint32_t key = 0u;
-            std::int32_t gpos = 0;
-            read_cand(idx, key, gpos);
-            const std::uint32_t ug = static_cast<std::uint32_t>(gpos);
-            if (key == threshold && ug <= max_gpos &&
-                tp_dcp_page_owner(ug, tp_size, page_size) == self_rank) {
-                const std::uint32_t dst_i = atomicAdd(&s_write_cnt, 1u);
-                if (dst_i < topk) {
-                    dst_slots[dst_i] = static_cast<std::int32_t>(
+        for (std::uint32_t chunk = 0u; chunk < total; chunk += 256u) {
+            const std::uint32_t idx = chunk + tid;
+            bool emit = false;
+            std::int32_t local_slot = 0;
+            if (idx < total) {
+                std::uint32_t key = 0u;
+                std::int32_t gpos = 0;
+                read_cand(idx, key, gpos);
+                const std::uint32_t ug = static_cast<std::uint32_t>(gpos);
+                if (key == threshold && ug <= max_gpos &&
+                    tp_dcp_page_owner(ug, tp_size, page_size) == self_rank) {
+                    emit = true;
+                    local_slot = static_cast<std::int32_t>(
                         tp_dcp_local_slot(ug, tp_size, page_size));
                 }
             }
+            deterministic_emit(emit, local_slot);
         }
-        __syncthreads();
     }
 
     if (tid == 0u) {

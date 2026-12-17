@@ -200,9 +200,10 @@ def build_mini_params(
     num_householder: int = 3,
     conv_kernel_size: int = 4,
     fp8_kv_cache: bool = False,
+    include_mtp: bool = False,
 ) -> dict[str, Any]:
     sharing = ["full" if ch == "*" else "off" for ch in pattern]
-    return {
+    params: dict[str, Any] = {
         "dim": dim,
         "n_layers": len(pattern),
         "head_dim": head_dim,
@@ -288,6 +289,31 @@ def build_mini_params(
             "PackMxfp4RoutedExperts": True,
         },
     }
+    if include_mtp:
+        params["mtp"] = {
+            "n_layers": 1,
+            "depth": 3,
+            "ragged_attention": None,
+            "target_activation_layers": "-1",
+            "norm_strategy": "megatron",
+            "dspark": None,
+            "is_moe": True,
+            "nope": "nope",
+            "shortcut_moe": True,
+            "dsa": {
+                "topk": dsa_topk,
+                "n_heads": dsa_heads,
+                "head_dim": dsa_head_dim,
+                "rope_head_dim": 0,
+                "match_nope": True,
+                "ssmax_scaling": False,
+                "norm_eps": 1e-6,
+                "sharing": None,
+                "fp8_indexer": False,
+                "fp8_kv_cache": False,
+            },
+        }
+    return params
 
 
 def parse_blocks(params: dict[str, Any]) -> list[dict[str, Any]]:
@@ -425,6 +451,56 @@ def generate_mini_checkpoint(out_dir: str | Path, *, seed: int = 42, **param_ove
                 tensors[f"{p}.experts.{e}.w1.weight_scale"] = w1_s
                 tensors[f"{p}.experts.{e}.w2.weight"] = w2_c
                 tensors[f"{p}.experts.{e}.w2.weight_scale"] = w2_s
+
+    if "mtp" in params:
+        mtp = params["mtp"]
+        mdsa = mtp.get("dsa") or dsa
+        tensors["mtp_norm_e.weight"] = rand_norm_bf16(D)
+        tensors["mtp_norm_h.weight"] = rand_norm_bf16(D)
+        add_bf16_with_qscale("mtp_linear.weight", (D, 2 * D))
+        tensors["mtp_norm.weight"] = rand_norm_bf16(D)
+        for mi in range(int(mtp["n_layers"])):
+            mp = f"mtp_layers.{mi}"
+            tensors[f"{mp}.attention_norm.weight"] = rand_norm_bf16(D)
+            q_dim = params["n_heads"] * params["head_dim"]
+            kv_dim = params["n_kv_heads"] * params["head_dim"]
+            add_bf16_with_qscale(f"{mp}.attention.wq.weight", (q_dim, D))
+            add_bf16_with_qscale(f"{mp}.attention.wk.weight", (kv_dim, D))
+            add_bf16_with_qscale(f"{mp}.attention.wv.weight", (kv_dim, D))
+            add_bf16_with_qscale(f"{mp}.attention.wo.weight", (D, q_dim))
+            if mdsa:
+                ip = f"{mp}.attention.indexer"
+                tensors[f"{ip}.q_input_norm.weight"] = rand_norm_bf16(D)
+                tensors[f"{ip}.q_input_norm.bias"] = rand_bf16((D,), 0.02)
+                add_bf16_with_qscale(f"{ip}.wq_b.weight", (mdsa["n_heads"] * mdsa["head_dim"], D))
+                tensors[f"{ip}.wk.weight"] = rand_bf16((mdsa["head_dim"], D))
+                tensors[f"{ip}.k_norm.weight"] = rand_norm_bf16(mdsa["head_dim"])
+                tensors[f"{ip}.k_norm.bias"] = rand_bf16((mdsa["head_dim"],), 0.02)
+                tensors[f"{ip}.weights_proj.weight"] = rand_bf16((mdsa["n_heads"], D))
+            tensors[f"{mp}.ffn_norm.weight"] = rand_norm_bf16(D)
+            if mtp.get("is_moe", False):
+                if mtp.get("shortcut_moe", False):
+                    tensors[f"{mp}.shortcut_moe_pre_norm.weight"] = rand_norm_bf16(D)
+                E = moe["num_experts"]
+                LD = moe["expert_latent_dim"]
+                FE = moe["expert_hidden_dim"]
+                tensors[f"{mp}.gate.weight"] = rand_bf16((E, D), 0.25)
+                tensors[f"{mp}.router_biases"] = rand_f32((E,), 0.35, 0.0)
+                tensors[f"{mp}.routed_expert_down_proj.weight"] = rand_bf16((LD, D))
+                tensors[f"{mp}.routed_expert_norm.weight"] = rand_norm_bf16(LD)
+                tensors[f"{mp}.routed_expert_up_proj.weight"] = rand_bf16((D, LD))
+                add_bf16_with_qscale(f"{mp}.shared_experts.w1.weight", (FE, D))
+                add_bf16_with_qscale(f"{mp}.shared_experts.w2.weight", (D, FE))
+                for e in range(E):
+                    w1_c, w1_s = quantize_mxfp4_tensor(rand_bf16((FE, LD), 0.12))
+                    w2_c, w2_s = quantize_mxfp4_tensor(rand_bf16((LD, FE), 0.12))
+                    tensors[f"{mp}.experts.{e}.w1.weight"] = w1_c
+                    tensors[f"{mp}.experts.{e}.w1.weight_scale"] = w1_s
+                    tensors[f"{mp}.experts.{e}.w2.weight"] = w2_c
+                    tensors[f"{mp}.experts.{e}.w2.weight_scale"] = w2_s
+            else:
+                add_bf16_with_qscale(f"{mp}.ffn.ffn.w1.weight", (params["hidden_dim"], D))
+                add_bf16_with_qscale(f"{mp}.ffn.ffn.w2.weight", (D, params["hidden_dim"]))
 
     # Split into 2 shards with consolidated.safetensors.index.json
     keys = sorted(tensors.keys())
@@ -745,6 +821,324 @@ def reference_forward(model_dir: str | Path, token_ids: list[int]) -> torch.Tens
     )
     logits = final_h[-1] @ tensors["output.weight"].to(torch.float32).t()
     return logits
+
+
+@torch.no_grad()
+def reference_forward_with_mtp(
+    model_dir: str | Path,
+    token_ids: list[int],
+    depth: int = 3,
+) -> dict[str, Any]:
+    """Independent PyTorch reference forward for Target + autoregressive MTP (depth=1..3)."""
+    root = Path(model_dir)
+    params = json.loads((root / "params.json").read_text(encoding="utf-8"))
+    tensors = load_all_tensors(root)
+    blocks = parse_blocks(params)
+
+    D = params["dim"]
+    S = params["residual"]["wide_residual"]["num_residuals"]
+    max_forget = float(params["residual"]["wide_residual"]["retention"]["max_forget"])
+    eps = float(params["norm_eps"])
+    clamp_scale = float(params["squared_relu_tanh_clamp_scale"])
+    T = len(token_ids)
+
+    emb = tensors["tok_embeddings.weight"].to(torch.float32)
+    x0 = emb[torch.tensor(token_ids, dtype=torch.long)]
+    streams = x0[:, None, :].repeat(1, S, 1).contiguous()
+
+    gdp = params["gdp"]
+    dsa = params["dsa"]
+    moe = params["moe"]
+
+    for b in blocks:
+        li = b["layer_index"]
+        p = f"layers.{li}"
+        shortcut_in = None
+        if b["ffn"] == "shortcut_moe":
+            shortcut_in = _wide_read_rms(
+                streams,
+                tensors[f"{p}.shortcut_moe_reader.read_logit"],
+                tensors[f"{p}.shortcut_moe_pre_norm.weight"],
+                eps,
+            )
+        if b["mixer"] == "gdp":
+            min_in = _wide_read_rms(
+                streams,
+                tensors[f"{p}.attention_connection.reader.read_logit"],
+                tensors[f"{p}.attention_norm.weight"],
+                eps,
+            )
+            q = _bf16_rt(min_in @ tensors[f"{p}.attention.wq.weight"].to(torch.float32).t())
+            k = _bf16_rt(min_in @ tensors[f"{p}.attention.wk.weight"].to(torch.float32).t())
+            v = _bf16_rt(min_in @ tensors[f"{p}.attention.wv.weight"].to(torch.float32).t())
+            gate = _bf16_rt(min_in @ tensors[f"{p}.attention.wo_gate.weight"].to(torch.float32).t())
+            d_log = _bf16_rt(min_in @ tensors[f"{p}.attention.w_decay.weight"].to(torch.float32).t())
+            b_log = _bf16_rt(min_in @ tensors[f"{p}.attention.w_beta.weight"].to(torch.float32).t())
+            q = _causal_conv1d_silu(q, tensors[f"{p}.attention.q_conv1d.weight"])
+            k = _causal_conv1d_silu(k, tensors[f"{p}.attention.k_conv1d.weight"])
+            v = _causal_conv1d_silu(v, tensors[f"{p}.attention.v_conv1d.weight"])
+            qh, vh = gdp["n_qk_heads"], gdp["n_v_heads"]
+            qd, vd, nh = gdp["qk_head_dim"], gdp["v_head_dim"], gdp["num_householder"]
+            q, k, v = q.view(T, qh, qd), k.view(T, qh, nh, qd), v.view(T, vh, nh, vd)
+            a_log = tensors[f"{p}.attention.decay.A_log"].to(torch.float32)
+            dt_bias = tensors[f"{p}.attention.decay.dt_bias"].to(torch.float32)
+            log_decay = -torch.exp(a_log)[None, :] * F.softplus(d_log + dt_bias[None, :])
+            if gdp["decay"].get("lower_bound") is not None:
+                log_decay = log_decay.clamp_min(float(gdp["decay"]["lower_bound"]))
+            beta = torch.sigmoid(b_log.view(T, vh, nh))
+            state = torch.zeros((vh, vd, qd), dtype=torch.float32)
+            rec = torch.zeros((T, vh, vd), dtype=torch.float32)
+            q_scale = qd ** -0.5
+            for t in range(T):
+                state = state * torch.exp(log_decay[t])[:, None, None]
+                for u in range(nh):
+                    ku = k[t, :, u, :]
+                    ku = ku * torch.rsqrt((ku * ku).sum(dim=-1, keepdim=True) + 1e-6)
+                    sk = torch.einsum("hvk,hk->hv", state, ku)
+                    delta = beta[t, :, u][:, None] * (v[t, :, u, :] - sk)
+                    state = state + torch.einsum("hv,hk->hvk", delta, ku)
+                qt = q[t] * torch.rsqrt((q[t] * q[t]).sum(dim=-1, keepdim=True) + 1e-6) * q_scale
+                rec[t] = _bf16_rt(torch.einsum("hvk,hk->hv", state, qt))
+            gated = rec.reshape(T, vh, vd) * F.silu(gate.view(T, vh, vd))
+            inv_rms = torch.rsqrt(gated.pow(2).mean(dim=-1, keepdim=True) + eps)
+            o_norm_w = tensors[f"{p}.attention.o_norm.weight"].to(torch.float32).view(1, vh, vd)
+            normed_o = _bf16_rt(gated * inv_rms * o_norm_w).reshape(T, vh * vd)
+            mixer_out = _bf16_rt(normed_o @ tensors[f"{p}.attention.wo.weight"].to(torch.float32).t())
+            streams = _wide_write(
+                streams, mixer_out,
+                tensors[f"{p}.attention_connection.writer.write_logit"],
+                tensors[f"{p}.attention_connection.writer.discount.retention_logit"],
+                max_forget,
+            )
+        elif b["mixer"] == "mqa":
+            min_in = _wide_read_rms(
+                streams,
+                tensors[f"{p}.attention_connection.reader.read_logit"],
+                tensors[f"{p}.attention_norm.weight"],
+                eps,
+            )
+            nh_q, nh_kv, hd = params["n_heads"], params["n_kv_heads"], params["head_dim"]
+            q = _bf16_rt(min_in @ tensors[f"{p}.attention.wq.weight"].to(torch.float32).t()).view(T, nh_q, hd)
+            k = _bf16_rt(min_in @ tensors[f"{p}.attention.wk.weight"].to(torch.float32).t()).view(T, nh_kv, hd)
+            v = _bf16_rt(min_in @ tensors[f"{p}.attention.wv.weight"].to(torch.float32).t()).view(T, nh_kv, hd)
+            selected: list[list[int]] = []
+            if b["has_dsa"]:
+                ip = f"{p}.attention.indexer"
+                ieps = float(dsa["norm_eps"])
+                qn = _bf16_rt(F.layer_norm(
+                    min_in, (D,), tensors[f"{ip}.q_input_norm.weight"].to(torch.float32),
+                    tensors[f"{ip}.q_input_norm.bias"].to(torch.float32), ieps,
+                ))
+                dq = _bf16_rt(qn @ tensors[f"{ip}.wq_b.weight"].to(torch.float32).t()).view(T, dsa["n_heads"], dsa["head_dim"])
+                dk = _bf16_rt(min_in @ tensors[f"{ip}.wk.weight"].to(torch.float32).t())
+                dkn = _bf16_rt(F.layer_norm(
+                    dk, (dsa["head_dim"],), tensors[f"{ip}.k_norm.weight"].to(torch.float32),
+                    tensors[f"{ip}.k_norm.bias"].to(torch.float32), ieps,
+                ))
+                dw = _bf16_rt(min_in @ tensors[f"{ip}.weights_proj.weight"].to(torch.float32).t())
+                w_scale = (dsa["n_heads"] * dsa["head_dim"]) ** -0.5
+                topk = int(dsa["topk"])
+                for t in range(T):
+                    valid = t + 1
+                    if valid <= topk:
+                        selected.append(list(range(valid)))
+                    else:
+                        dots = torch.einsum("hd,jd->hj", dq[t], dkn[:valid])
+                        scores = ((dw[t] * w_scale)[:, None] * F.relu(dots)).sum(dim=0)
+                        pairs = sorted([(-float(scores[j].item()), j) for j in range(valid)])
+                        selected.append([j for _, j in pairs[:topk]])
+            else:
+                selected = [list(range(t + 1)) for t in range(T)]
+            attn_out = torch.zeros((T, nh_q, hd), dtype=torch.float32)
+            scale = hd ** -0.5
+            for t in range(T):
+                idxs = selected[t]
+                logits_t = (q[t] @ k[idxs, 0, :].t()) * scale
+                attn_out[t] = _bf16_rt(F.softmax(logits_t, dim=-1) @ v[idxs, 0, :])
+            mixer_out = _bf16_rt(attn_out.reshape(T, nh_q * hd) @ tensors[f"{p}.attention.wo.weight"].to(torch.float32).t())
+            streams = _wide_write(
+                streams, mixer_out,
+                tensors[f"{p}.attention_connection.writer.write_logit"],
+                tensors[f"{p}.attention_connection.writer.discount.retention_logit"],
+                max_forget,
+            )
+        if b["ffn"] == "dense":
+            fin = _wide_read_rms(
+                streams, tensors[f"{p}.ffn_connection.reader.read_logit"],
+                tensors[f"{p}.ffn_norm.weight"], eps,
+            )
+            mid = _clamped_relu2(_bf16_rt(fin @ tensors[f"{p}.ffn.ffn.w1.weight"].to(torch.float32).t()), clamp_scale)
+            fout = _bf16_rt(mid @ tensors[f"{p}.ffn.ffn.w2.weight"].to(torch.float32).t())
+            streams = _wide_write(
+                streams, fout,
+                tensors[f"{p}.ffn_connection.writer.write_logit"],
+                tensors[f"{p}.ffn_connection.writer.discount.retention_logit"],
+                max_forget,
+            )
+        elif b["ffn"] == "shortcut_moe":
+            fin = _wide_read_rms(
+                streams, tensors[f"{p}.ffn_connection.reader.read_logit"],
+                tensors[f"{p}.ffn_norm.weight"], eps,
+            )
+            assert shortcut_in is not None
+            r_logits = shortcut_in @ tensors[f"{p}.gate.weight"].to(torch.float32).t()
+            keys = torch.sigmoid(r_logits) + tensors[f"{p}.router_biases"].to(torch.float32)[None, :]
+            topk = int(moe["num_experts_per_tok"])
+            LD = int(moe["expert_latent_dim"])
+            latent_in = _bf16_rt(shortcut_in @ tensors[f"{p}.routed_expert_down_proj.weight"].to(torch.float32).t())
+            latent_acc = torch.zeros((T, LD), dtype=torch.float32)
+            for t in range(T):
+                order = sorted([(-float(keys[t, e].item()), e) for e in range(moe["num_experts"])])
+                chosen = [e for _, e in order[:topk]]
+                ws = torch.sigmoid(r_logits[t, chosen])
+                ws = ws / ws.sum() * float(moe["routed_scale"])
+                acc = torch.zeros((LD,), dtype=torch.float32)
+                for eid, wt in zip(chosen, ws.tolist()):
+                    ew1 = dequantize_mxfp4_tensor(
+                        tensors[f"{p}.experts.{eid}.w1.weight"], tensors[f"{p}.experts.{eid}.w1.weight_scale"],
+                    )
+                    ew2 = dequantize_mxfp4_tensor(
+                        tensors[f"{p}.experts.{eid}.w2.weight"], tensors[f"{p}.experts.{eid}.w2.weight_scale"],
+                    )
+                    h = _clamped_relu2(_bf16_rt(latent_in[t] @ ew1.t()), clamp_scale)
+                    acc += wt * _bf16_rt(h @ ew2.t())
+                latent_acc[t] = _bf16_rt(acc)
+            latent_normed = _rms_norm(latent_acc, tensors[f"{p}.routed_expert_norm.weight"], eps)
+            routed_out = _bf16_rt(latent_normed @ tensors[f"{p}.routed_expert_up_proj.weight"].to(torch.float32).t())
+            s_mid = _clamped_relu2(_bf16_rt(fin @ tensors[f"{p}.shared_experts.w1.weight"].to(torch.float32).t()), clamp_scale)
+            shared_out = _bf16_rt(s_mid @ tensors[f"{p}.shared_experts.w2.weight"].to(torch.float32).t())
+            streams = _wide_write(
+                streams, _bf16_rt(shared_out + routed_out),
+                tensors[f"{p}.ffn_connection.writer.write_logit"],
+                tensors[f"{p}.ffn_connection.writer.discount.retention_logit"],
+                max_forget,
+            )
+
+    ro_factors = torch.sigmoid(tensors["wide_residual_readout.read_logit"].to(torch.float32))
+    wide_readout = _bf16_rt(torch.einsum("s,tsd->td", ro_factors, streams))
+    final_h = _rms_norm(wide_readout, tensors["norm.weight"], eps)
+    target_logits = final_h[-1] @ tensors["output.weight"].to(torch.float32).t()
+    first_tok = int(torch.argmax(target_logits).item())
+
+    # Autoregressive MTP (depth 1..depth) using exact single-residual mtp_layers.0
+    mtp = params["mtp"]
+    mdsa = mtp.get("dsa") or dsa
+    nh_q, nh_kv, hd = params["n_heads"], params["n_kv_heads"], params["head_dim"]
+
+    mtp_k_cache: list[torch.Tensor] = []
+    mtp_v_cache: list[torch.Tensor] = []
+    mtp_dsa_k_cache: list[torch.Tensor] = []
+
+    def run_mtp_tokens(toks_seq: list[int], h_seq: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        n_rows = len(toks_seq)
+        e_raw = emb[torch.tensor(toks_seq, dtype=torch.long)]
+        e_in = _rms_norm(e_raw, tensors["mtp_norm_e.weight"], eps)
+        h_in = _rms_norm(h_seq, tensors["mtp_norm_h.weight"], eps)
+        x = _bf16_rt(torch.cat((e_in, h_in), dim=-1) @ tensors["mtp_linear.weight"].to(torch.float32).t())
+        mp = "mtp_layers.0"
+        shortcut_raw = x
+        min_in = _rms_norm(x, tensors[f"{mp}.attention_norm.weight"], eps)
+        q = _bf16_rt(min_in @ tensors[f"{mp}.attention.wq.weight"].to(torch.float32).t()).view(n_rows, nh_q, hd)
+        k_new = _bf16_rt(min_in @ tensors[f"{mp}.attention.wk.weight"].to(torch.float32).t()).view(n_rows, nh_kv, hd)
+        v_new = _bf16_rt(min_in @ tensors[f"{mp}.attention.wv.weight"].to(torch.float32).t()).view(n_rows, nh_kv, hd)
+        base_pos = len(mtp_k_cache)
+        for r in range(n_rows):
+            mtp_k_cache.append(k_new[r])
+            mtp_v_cache.append(v_new[r])
+        k_all = torch.stack(mtp_k_cache, dim=0)
+        v_all = torch.stack(mtp_v_cache, dim=0)
+
+        ip = f"{mp}.attention.indexer"
+        ieps = float(mdsa["norm_eps"])
+        qn = _bf16_rt(F.layer_norm(
+            min_in, (D,), tensors[f"{ip}.q_input_norm.weight"].to(torch.float32),
+            tensors[f"{ip}.q_input_norm.bias"].to(torch.float32), ieps,
+        ))
+        dq = _bf16_rt(qn @ tensors[f"{ip}.wq_b.weight"].to(torch.float32).t()).view(n_rows, mdsa["n_heads"], mdsa["head_dim"])
+        dk = _bf16_rt(min_in @ tensors[f"{ip}.wk.weight"].to(torch.float32).t())
+        dkn = _bf16_rt(F.layer_norm(
+            dk, (mdsa["head_dim"],), tensors[f"{ip}.k_norm.weight"].to(torch.float32),
+            tensors[f"{ip}.k_norm.bias"].to(torch.float32), ieps,
+        ))
+        dw = _bf16_rt(min_in @ tensors[f"{ip}.weights_proj.weight"].to(torch.float32).t())
+        for r in range(n_rows):
+            mtp_dsa_k_cache.append(dkn[r])
+        dkn_all = torch.stack(mtp_dsa_k_cache, dim=0)
+
+        w_scale = (mdsa["n_heads"] * mdsa["head_dim"]) ** -0.5
+        topk = int(mdsa["topk"])
+        attn_out = torch.zeros((n_rows, nh_q, hd), dtype=torch.float32)
+        scale = hd ** -0.5
+        for r in range(n_rows):
+            valid = base_pos + r + 1
+            if valid <= topk:
+                idxs = list(range(valid))
+            else:
+                dots = torch.einsum("hd,jd->hj", dq[r], dkn_all[:valid])
+                scores = ((dw[r] * w_scale)[:, None] * F.relu(dots)).sum(dim=0)
+                pairs = sorted([(-float(scores[j].item()), j) for j in range(valid)])
+                idxs = [j for _, j in pairs[:topk]]
+            logits_t = (q[r] @ k_all[idxs, 0, :].t()) * scale
+            attn_out[r] = _bf16_rt(F.softmax(logits_t, dim=-1) @ v_all[idxs, 0, :])
+
+        mixer_out = _bf16_rt(attn_out.reshape(n_rows, nh_q * hd) @ tensors[f"{mp}.attention.wo.weight"].to(torch.float32).t())
+        residual = _bf16_rt(x + mixer_out)
+        routed_in = _rms_norm(shortcut_raw, tensors[f"{mp}.shortcut_moe_pre_norm.weight"], eps)
+        shared_in = _rms_norm(residual, tensors[f"{mp}.ffn_norm.weight"], eps)
+
+        r_logits = routed_in @ tensors[f"{mp}.gate.weight"].to(torch.float32).t()
+        keys = torch.sigmoid(r_logits) + tensors[f"{mp}.router_biases"].to(torch.float32)[None, :]
+        k_exp = int(moe["num_experts_per_tok"])
+        LD = int(moe["expert_latent_dim"])
+        latent_in = _bf16_rt(routed_in @ tensors[f"{mp}.routed_expert_down_proj.weight"].to(torch.float32).t())
+        latent_acc = torch.zeros((n_rows, LD), dtype=torch.float32)
+        for r in range(n_rows):
+            order = sorted([(-float(keys[r, e].item()), e) for e in range(moe["num_experts"])])
+            chosen = [e for _, e in order[:k_exp]]
+            ws = torch.sigmoid(r_logits[r, chosen])
+            ws = ws / ws.sum() * float(moe["routed_scale"])
+            acc = torch.zeros((LD,), dtype=torch.float32)
+            for eid, wt in zip(chosen, ws.tolist()):
+                ew1 = dequantize_mxfp4_tensor(
+                    tensors[f"{mp}.experts.{eid}.w1.weight"], tensors[f"{mp}.experts.{eid}.w1.weight_scale"],
+                )
+                ew2 = dequantize_mxfp4_tensor(
+                    tensors[f"{mp}.experts.{eid}.w2.weight"], tensors[f"{mp}.experts.{eid}.w2.weight_scale"],
+                )
+                h = _clamped_relu2(_bf16_rt(latent_in[r] @ ew1.t()), clamp_scale)
+                acc += wt * _bf16_rt(h @ ew2.t())
+            latent_acc[r] = _bf16_rt(acc)
+        latent_normed = _rms_norm(latent_acc, tensors[f"{mp}.routed_expert_norm.weight"], eps)
+        routed_out = _bf16_rt(latent_normed @ tensors[f"{mp}.routed_expert_up_proj.weight"].to(torch.float32).t())
+        s_mid = _clamped_relu2(_bf16_rt(shared_in @ tensors[f"{mp}.shared_experts.w1.weight"].to(torch.float32).t()), clamp_scale)
+        shared_out = _bf16_rt(s_mid @ tensors[f"{mp}.shared_experts.w2.weight"].to(torch.float32).t())
+        h_out = _rms_norm(_bf16_rt(residual + routed_out + shared_out), tensors["mtp_norm.weight"], eps)
+        out_logits = h_out[-1] @ tensors["output.weight"].to(torch.float32).t()
+        return h_out, out_logits
+
+    # Depth 1: ground-truth prompt pairs + (first_tok, wide_readout[-1])
+    depth_logits: list[torch.Tensor] = []
+    depth_tokens: list[int] = []
+    seq_toks_1 = token_ids[1:] + [first_tok]
+    h_out, l1 = run_mtp_tokens(seq_toks_1, wide_readout)
+    d_tok = int(torch.argmax(l1).item())
+    depth_logits.append(l1)
+    depth_tokens.append(d_tok)
+    cur_h = h_out[-1:]
+
+    for _ in range(1, depth):
+        h_out, lk = run_mtp_tokens([d_tok], cur_h)
+        d_tok = int(torch.argmax(lk).item())
+        depth_logits.append(lk)
+        depth_tokens.append(d_tok)
+        cur_h = h_out[-1:]
+
+    return {
+        "target_logits": target_logits,
+        "first_token": first_tok,
+        "mtp_logits": depth_logits,
+        "mtp_tokens": depth_tokens,
+    }
 
 
 def main() -> int:

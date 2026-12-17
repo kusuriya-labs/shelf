@@ -641,20 +641,39 @@ __global__ void __launch_bounds__(256) mistral5_dsa_topk_kernel(
     }
     __syncthreads();
 
-    // Pass A: emit all strictly greater keys in parallel.
-    for (std::uint32_t j = tid; j < valid_len; j += 256u) {
-        const float sc = row_scores[j];
-        const std::uint32_t key = float_to_ordered_u32(sc);
-        if (key > thresh) {
-            const std::uint32_t pos = atomicAdd(&s_write_gt, 1u);
-            if (pos < topk) {
-                out_idx[pos] = static_cast<std::int32_t>(
+    // Pass A: deterministic 256-thread ballot/prefix-sum scatter of all strictly greater keys
+    // in exact increasing index order (zero non-deterministic atomics, 100% bit-identical).
+    for (std::uint32_t chunk = 0u; chunk < valid_len; chunk += 256u) {
+        const std::uint32_t already = s_write_gt;
+        if (already >= topk) break;
+        const std::uint32_t j = chunk + tid;
+        const float sc = (j < valid_len) ? row_scores[j] : 0.0f;
+        const bool is_gt = (j < valid_len) && (float_to_ordered_u32(sc) > thresh);
+        const std::uint64_t mask = __ballot(is_gt);
+        const std::uint32_t lane_mask = static_cast<std::uint32_t>(mask & 0xffffffffull);
+        const std::uint32_t w_cnt = __popc(lane_mask);
+        const std::uint32_t lane_off = __popc(lane_mask & ((1u << lane) - 1u));
+        if (lane == 0u) s_wave_cnt[wid] = w_cnt;
+        __syncthreads();
+        if (tid == 0u) {
+            std::uint32_t acc = 0u;
+            for (std::uint32_t w = 0u; w < 8u; ++w) {
+                s_wave_off[w] = acc;
+                acc += s_wave_cnt[w];
+            }
+            s_write_gt = already + acc;
+        }
+        __syncthreads();
+        if (is_gt) {
+            const std::uint32_t dst = already + s_wave_off[wid] + lane_off;
+            if (dst < topk) {
+                out_idx[dst] = static_cast<std::int32_t>(
                     dcp_global_pos_dev(j, dcp_rank, dcp_world, dcp_page_size));
-                if (out_sc != nullptr) out_sc[pos] = sc;
+                if (out_sc != nullptr) out_sc[dst] = sc;
             }
         }
+        __syncthreads();
     }
-    __syncthreads();
 
     // Pass B: parallel 256-thread ballot/prefix-sum tie-breaking in exact increasing index order.
     const std::uint32_t base_written = s_write_gt < topk ? s_write_gt : topk;

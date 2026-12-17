@@ -128,12 +128,20 @@ Mistral5GraphKey make_graph_key(
     bool all_logits,
     bool include_argmax,
     bool dcp_enabled,
-    bool dcp_sparse_topk) noexcept {
+    bool dcp_sparse_topk,
+    bool gdp_snapshot,
+    bool mtp_draft,
+    bool mtp_top2,
+    bool save_target_hidden) noexcept {
     Mistral5GraphKey k{};
     k.rows = rows;
     k.graph_mode = (all_logits ? kGraphModeAllLogitsBit : 0u) |
                    (include_argmax ? kGraphModeArgmaxBit : 0u) |
-                   ((dcp_enabled && dcp_sparse_topk) ? kGraphModeDcpSparseTopkBit : 0u);
+                   ((dcp_enabled && dcp_sparse_topk) ? kGraphModeDcpSparseTopkBit : 0u) |
+                   (gdp_snapshot ? kGraphModeGdpSnapshotBit : 0u) |
+                   (mtp_draft ? kGraphModeMtpDraftBit : 0u) |
+                   (mtp_top2 ? kGraphModeMtpTop2Bit : 0u) |
+                   (save_target_hidden ? kGraphModeSaveTargetHiddenBit : 0u);
     k.dcp_enabled = dcp_enabled;
     return k;
 }
