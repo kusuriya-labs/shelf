@@ -15,6 +15,17 @@ TP、pipeline parallel、MTP、DFlash2、2048 token 超の長文は未対応。
 2B の teacher-forced 比較では CPU BF16 参照との top-1 に不一致がある。
 入力 ID の作り方と測定結果は [PLaMo 3 開発メモ](../developer/plamo3.md) を参照。
 
+## Mistral 5 のテキスト生成
+
+NemoChonk-Nano-95B-A7B-Preview の配布形式（MXFP4 のエキスパートと BF16 の重み）を直接読み込む。`params.json` と `consolidated.safetensors` またはそのインデックスと全シャードを同じディレクトリに置く。入力ファイルには Tekken v15 で符号化したトークン ID を空白区切りで記録する。必要な BOS（1）も入力に含める。
+
+```bash
+build/shelf-compute mistral5 --model-dir /path/to/model --device 0,1 \
+    --input-ids-file input_ids.txt --new-tokens 32 --kv-cache-dtype auto
+```
+
+`--device` に重複のない 1、2、4 個の番号を指定すると、その台数でテンソル並列を行う。95B の重みは 32 GiB の GPU 1 台には収まらない。入力と生成の合計は `--max-seq-len`（既定 4096）以内にする。KV の `auto` は対応する設定で FP8、それ以外で BF16 を選ぶ。`bf16` は KV だけを切り替え、DSA の索引はモデル設定に従う。単発実行の既定は貪欲生成で、EOS（2）または生成上限で止まる。`--dump-logits` は最後の生成に使った FP32 ロジットを書き出す。全オプションは `build/shelf-compute mistral5 --help` で確認できる。
+
 ## Inkling-2-Mini テキスト実行（実験的）
 
 ROCm から見えるデバイス 0 が `gfx1201` の環境で、`inkling2_loop` チェックポイントと入力トークン ID ファイルを指定する。

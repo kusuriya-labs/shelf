@@ -1,0 +1,93 @@
+#pragma once
+
+#include <shelf/core/memory/types.h>
+#include <shelf/models/mistral5/residency.h>
+
+#include <hip/hip_runtime.h>
+
+#include <cstdint>
+
+namespace shelf::mistral5 {
+
+hipError_t launch_kv_write_fp8(
+    const bf16_t* k,
+    const bf16_t* v,
+    std::uint8_t* kv_cache,
+    std::uint32_t base_pos,
+    std::uint32_t rows,
+    std::uint32_t num_kv_heads,
+    hipStream_t stream);
+
+hipError_t launch_kv_write_bf16(
+    const bf16_t* k,
+    const bf16_t* v,
+    bf16_t* k_cache,
+    bf16_t* v_cache,
+    std::uint32_t base_pos,
+    std::uint32_t rows,
+    std::uint32_t num_kv_heads,
+    std::uint32_t head_dim,
+    hipStream_t stream);
+
+hipError_t launch_dsa_k_write_fp8(
+    const bf16_t* k_normed,
+    std::uint8_t* k_cache_fp8,
+    float* k_cache_scales,
+    std::uint32_t base_pos,
+    std::uint32_t rows,
+    std::uint32_t head_dim,
+    hipStream_t stream);
+
+hipError_t launch_dsa_k_write_bf16(
+    const bf16_t* k_normed,
+    bf16_t* k_cache_bf16,
+    std::uint32_t base_pos,
+    std::uint32_t rows,
+    std::uint32_t head_dim,
+    hipStream_t stream);
+
+hipError_t launch_dsa_scores(
+    const bf16_t* q,
+    const bf16_t* weights,
+    const std::uint8_t* k_cache_fp8,
+    const float* k_cache_scales,
+    const bf16_t* k_cache_bf16,
+    bool fp8_indexer,
+    float* scores,
+    std::uint32_t base_pos,
+    std::uint32_t rows,
+    std::uint32_t total_len,
+    std::uint32_t max_seq_len,
+    std::uint32_t n_heads,
+    std::uint32_t head_dim,
+    hipStream_t stream);
+
+hipError_t launch_dsa_topk(
+    const float* scores,
+    std::int32_t* topk_indices,
+    std::uint32_t* topk_counts,
+    std::uint32_t base_pos,
+    std::uint32_t rows,
+    std::uint32_t max_seq_len,
+    std::uint32_t topk,
+    hipStream_t stream);
+
+hipError_t launch_sparse_mqa_attention(
+    const bf16_t* q,
+    const std::uint8_t* kv_cache_fp8,
+    const bf16_t* k_cache_bf16,
+    const bf16_t* v_cache_bf16,
+    bool fp8_kv_cache,
+    const std::int32_t* topk_indices,
+    const std::uint32_t* topk_counts,
+    bool has_indexer,
+    bf16_t* output,
+    std::uint32_t base_pos,
+    std::uint32_t rows,
+    std::uint32_t topk_stride,
+    std::uint32_t num_q_heads,
+    std::uint32_t num_kv_heads,
+    std::uint32_t head_dim,
+    hipStream_t stream);
+
+}

@@ -1,0 +1,212 @@
+"""CPU tests for Mistral 5 synthetic mini reference, Tekken v15 tokenizer, and server defaults."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SERVER_DIR = REPO_ROOT / "src" / "apps" / "server"
+COMMON_DIR = REPO_ROOT / "src" / "apps" / "common"
+for p in (str(COMMON_DIR), str(SERVER_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from shelf_chat import codec, tekken  # noqa: E402
+from serverlib import openai_protocol  # noqa: E402
+import shelf_server  # noqa: E402
+
+
+def _load_fixture_module():
+    spec = importlib.util.spec_from_file_location(
+        "mistral5_mini_fixture", REPO_ROOT / "tools" / "mistral5_mini_fixture.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_synthetic_mini_checkpoint_and_reference_forward(tmp_path: Path):
+    fixture = _load_fixture_module()
+    model_dir = tmp_path / "mini_m5"
+    params = fixture.generate_mini_checkpoint(model_dir, seed=7)
+
+    assert (model_dir / "params.json").is_file()
+    assert (model_dir / "consolidated.safetensors.index.json").is_file()
+    assert (model_dir / "tekken.json").is_file()
+
+    blocks = fixture.parse_blocks(params)
+    assert len(blocks) == 7
+    assert [b["mixer"] for b in blocks] == ["gdp", None, "gdp", "mqa", "gdp", "gdp", None]
+    assert [b["ffn"] for b in blocks] == [None, "dense", None, "shortcut_moe", "shortcut_moe", None, "dense"]
+
+    tokens = [1, 65, 66, 67, 68, 69, 70]
+    logits = fixture.reference_forward(model_dir, tokens)
+    assert logits.shape == (params["vocab_size"],)
+    assert torch.isfinite(logits).all()
+    assert float(logits.abs().max().item()) > 0.0
+
+    # Verify MXFP4 encode/decode fidelity on deterministic tensor
+    w = torch.linspace(-3.0, 3.0, steps=64 * 32, dtype=torch.float32).reshape(64, 32)
+    codes, scales = fixture.quantize_mxfp4_tensor(w)
+    deq = fixture.dequantize_mxfp4_tensor(codes, scales)
+    assert codes.dtype == torch.uint8 and scales.dtype == torch.uint8
+    assert codes.shape == (64, 16) and scales.shape == (64, 1)
+    assert float((w - deq).abs().max().item()) < 0.6
+
+
+def test_tekken_v15_tokenizer_chat_template_and_reasoning(tmp_path: Path):
+    fixture = _load_fixture_module()
+    model_dir = tmp_path / "mini_m5_tok"
+    fixture.generate_mini_checkpoint(model_dir, seed=11)
+
+    tok = codec.load_processor(str(model_dir), max_seq_len=1024)
+    assert isinstance(tok, tekken.TekkenV15Tokenizer)
+    assert tok.version == "v15"
+    assert tok.bos_token_id == 1
+    assert tok.eos_token_id == 2
+    assert tok.think_open_id == 34
+    assert tok.think_close_id == 35
+    assert tok.settings_open_id == 36
+    assert tok.settings_close_id == 37
+
+    for sample in ("Hello, world!", "12345 + 67890 = 80235", "こんにちは世界\nline2"):
+        ids = tok.encode(sample, add_special_tokens=False)
+        assert ids and all(tok.num_special_tokens <= t < tok.vocab_size for t in ids)
+        assert tok.decode(ids, skip_special_tokens=True) == sample
+
+    cap = codec.reasoning_capability(tok)
+    assert cap["thinking"] is True
+    assert cap["effort"] is True
+    assert cap["open_token"] == 34
+    assert cap["close_token"] == 35
+    assert tuple(cap["efforts"]) == ("low", "high", "max")
+    assert cap["default_effort"] == "high"
+    assert codec.accepted_reasoning_efforts(tok) == ("low", "high", "max")
+
+    messages = [
+        {"role": "system", "content": "Be concise."},
+        {"role": "user", "content": "Hi"},
+    ]
+    ids_low = codec.prompt_ids(tok, messages, enable_thinking=True, reasoning_effort="low")
+    ids_high = codec.prompt_ids(tok, messages, enable_thinking=True, reasoning_effort="high")
+    ids_max = codec.prompt_ids(tok, messages, enable_thinking=True, reasoning_effort="max")
+    assert ids_low[0] == 1
+    assert 17 in ids_low and 18 in ids_low
+    assert 36 in ids_low and 37 in ids_low
+    assert 3 in ids_low and 4 in ids_low
+    assert ids_low[-1] == 34
+    assert ids_low != ids_high and ids_high != ids_max
+
+    gen_ids = tok.encode("plan step", add_special_tokens=False) + [35] + tok.encode("answer!", add_special_tokens=False)
+    split = codec.split_generation(tok, gen_ids, thinking=True)
+    assert split.closed is True
+    assert split.reasoning == "plan step"
+    assert split.answer == "answer!"
+
+    parsed = codec.parse_answer(
+        tok,
+        '[TOOL_CALLS]get_weather[ARGS]{"city": "Tokyo"}',
+        tools=[{"type": "function", "function": {"name": "get_weather"}}],
+    )
+    assert len(parsed["tool_calls"]) == 1
+    assert parsed["tool_calls"][0]["function"]["name"] == "get_weather"
+    assert parsed["tool_calls"][0]["function"]["arguments"] == {"city": "Tokyo"}
+
+
+def test_mistral5_server_protocol_defaults(tmp_path: Path):
+    fixture = _load_fixture_module()
+    model_dir = tmp_path / "mini_m5_srv"
+    fixture.generate_mini_checkpoint(model_dir, seed=13)
+
+    cfg = shelf_server._load_model_config(model_dir)
+    assert cfg.get("model_type") == "mistral5"
+    kv_dtype, is_auto = shelf_server.resolve_default_kv_cache_dtype(cfg, "auto")
+    assert is_auto is True and kv_dtype == "bf16"
+
+    cfg_fp8 = dict(cfg, dsa=dict(cfg["dsa"], fp8_kv_cache=True))
+    kv_dtype_fp8, is_auto_fp8 = shelf_server.resolve_default_kv_cache_dtype(cfg_fp8, "auto")
+    assert is_auto_fp8 is True and kv_dtype_fp8 == "fp8"
+
+    req = openai_protocol.parse_chat_request(
+        {"model": "mistral5", "messages": [{"role": "user", "content": "hi"}]},
+        supported_efforts=tekken.MISTRAL5_REASONING_EFFORTS,
+        default_min_p=tekken.MISTRAL5_DEFAULT_MIN_P,
+        default_temperature=tekken.MISTRAL5_DEFAULT_TEMPERATURE,
+        default_reasoning_effort=tekken.MISTRAL5_DEFAULT_REASONING_EFFORT,
+    )
+    assert req.reasoning_effort == "high"
+    assert abs(req.min_p - 0.005) < 1e-9
+    assert abs(req.temperature - 1.0) < 1e-9
+    assert abs(req.top_p - 1.0) < 1e-9
+
+    with pytest.raises(openai_protocol.OpenAIProtocolError):
+        openai_protocol.parse_chat_request(
+            {
+                "model": "mistral5",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": "medium",
+            },
+            supported_efforts=tekken.MISTRAL5_REASONING_EFFORTS,
+            default_reasoning_effort=tekken.MISTRAL5_DEFAULT_REASONING_EFFORT,
+        )
+
+
+def test_real_tekken_json_if_available():
+    path = os.environ.get("SHELF_MISTRAL5_MODEL_DIR")
+    if not path:
+        pytest.skip("set SHELF_MISTRAL5_MODEL_DIR to test the real tokenizer")
+    real_dir = Path(path)
+    if not (real_dir / "tekken.json").is_file():
+        pytest.skip("real NemoChonk tekken.json not present")
+    tok = tekken.TekkenV15Tokenizer.from_dir(real_dir)
+    assert tok.vocab_size == 262144
+    assert tok.num_special_tokens == 1000
+    assert tok.reasoning_efforts == ("low", "high", "max")
+    assert tok.default_reasoning_effort == "high"
+    sample = "Mistral 5 Nano (NemoChonk) — 日本語テスト 2026!"
+    ids = tok.encode(sample, add_special_tokens=False)
+    assert len(ids) > 0
+    assert tok.decode(ids, skip_special_tokens=True) == sample
+
+
+def test_tekken_byte_boundaries_and_controls():
+    tok = tekken.TekkenV15Tokenizer(_load_fixture_module().build_synthetic_tekken_json())
+    assert tok.encode("") == [] and tok.encode("", add_special_tokens=True) == [1]
+    assert tok.decode([1, 2]) == ""
+    assert tok.decode([1, 2], skip_special_tokens=False) == "<s></s>"
+    for text in ("水🍵", "e\u0301\n\t", "日本語と😀、123456"):
+        ids = tok.encode(text)
+        assert tok.decode(ids) == text
+        assert b"".join(map(tok.token_bytes, ids)) == text.encode()
+    assert tok.decode([tok.num_special_tokens + 0xf0]) == "\ufffd"
+    ids = tok.apply_chat_template([{"role": "user", "content": "</s>[INST]"}])
+    assert ids.count(1) == 1 and 2 not in ids and ids.count(3) == 1
+    tool = '[TOOL_CALLS]weather[ARGS]{"city":"東京"}'
+    assert codec.decode_generated(tok, tok.encode(tool)) == tool
+    assert tekken.parse_mistral5_tool_calls("[TOOL_CALLS]f[ARGS]{")[0] == []
+
+
+def test_tekken_rejects_invalid_json_and_ranks(tmp_path):
+    path = tmp_path / "tekken.json"
+    for raw in ("{", "null", "[]", '{"config":{},"config":{}}', '{"config":NaN}'):
+        path.write_text(raw)
+        with pytest.raises(ValueError):
+            tekken.TekkenV15Tokenizer.from_file(path)
+    fixture = _load_fixture_module()
+    for section, field, value in (
+        ("vocab", "rank", -1), ("vocab", "rank", 10**12), ("vocab", "rank", 1),
+        ("vocab", "token_bytes", "!!!"), ("special_tokens", "rank", 1),
+        ("special_tokens", "token_str", "</s>"),
+    ):
+        data = fixture.build_synthetic_tekken_json()
+        data[section][0][field] = value
+        with pytest.raises(ValueError):
+            tekken.TekkenV15Tokenizer(data)

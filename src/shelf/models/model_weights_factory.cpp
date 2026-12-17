@@ -2,6 +2,7 @@
 
 #include <shelf/models/hunyuan_dense/model/config.h>
 #include <shelf/models/inkling2/checkpoint.h>
+#include <shelf/models/mistral5/config.h>
 #include <shelf/models/plamo3/model/config.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
@@ -103,6 +104,8 @@ ModelFamily family_of(const ModelClassification& classification) noexcept {
             return ModelFamily::HunyuanDense;
         case CheckpointContract::Inkling2:
             return ModelFamily::Inkling2;
+        case CheckpointContract::Mistral5:
+            return ModelFamily::Mistral5;
         case CheckpointContract::Qwen35Dense:
             break;
     }
@@ -111,6 +114,16 @@ ModelFamily family_of(const ModelClassification& classification) noexcept {
 
 Result<ModelClassification> classify_model_dir(const std::string& model_dir) {
     ModelClassification classification;
+    auto mistral5 = shelf::mistral5::probe_config(model_dir);
+    if (!mistral5.ok()) return mistral5.status();
+    if (mistral5.value()) {
+        auto config = shelf::mistral5::read_config(model_dir);
+        if (!config.ok()) return config.status();
+        classification.architecture = ModelArchitecture::Mistral5;
+        classification.checkpoint = CheckpointContract::Mistral5;
+        classification.ffn = config.value().moe.enabled ? FfnKind::Moe : FfnKind::Dense;
+        return classification;
+    }
     auto hunyuan = shelf::hunyuan_dense::is_hunyuan_dense_config(model_dir);
     if (!hunyuan.ok()) return hunyuan.status();
     if (hunyuan.value()) {
@@ -188,6 +201,10 @@ Result<LoadedModelWeights> load_model_weights(
     if (!family.ok()) return family.status();
 
     switch (family.value()) {
+        case ModelFamily::Mistral5:
+            return Status::unsupported(
+                "mistral5 uses its own residency and IInferenceBackend entry",
+                __FILE__, __LINE__);
         case ModelFamily::Qwen4Moe:
             return Status::unsupported(
                 "qwen4_moe uses its own rank loader; load_model_weights is not its entry",

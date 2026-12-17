@@ -49,6 +49,7 @@ def _bootstrap_paths() -> None:
 _bootstrap_paths()
 
 from shelf_chat import codec  # noqa: E402
+from shelf_chat import tekken  # noqa: E402
 
 from serverlib import anthropic_protocol, openai_protocol, responses_protocol  # noqa: E402
 from serverlib.anthropic_service import stream_anthropic_message  # noqa: E402
@@ -132,7 +133,20 @@ def _load_model_config(model_dir) -> dict:
         data = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
-        return {}
+        pass
+    try:
+        params = json.loads((Path(model_dir) / "params.json").read_text(encoding="utf-8"))
+        if (isinstance(params, dict)
+                and isinstance(params.get("hybrid_layer_pattern"), str)
+                and isinstance(params.get("gdp"), dict)
+                and isinstance(params.get("residual"), dict)
+                and isinstance(params["residual"].get("wide_residual"), dict)):
+            out = dict(params)
+            out["model_type"] = "mistral5"
+            return out
+    except (OSError, ValueError):
+        pass
+    return {}
 
 
 def resolve_default_parallelism(opts, devices: list[str]) -> tuple[int, int, int]:
@@ -149,6 +163,8 @@ def resolve_default_parallelism(opts, devices: list[str]) -> tuple[int, int, int
         argv += ["hy4", "serve", "--max-concurrent-requests", str(opts.max_concurrent_requests)]
         if opts.placement:
             argv += ["--placement", opts.placement]
+    elif model_type == "mistral5":
+        argv += ["mistral5", "serve"]
     elif opts.placement or opts.engram_dir or opts.dfly_dir:
         raise ValueError("Hy4-flash 以外では --placement / --dfly-dir / --engram-dir を指定できません")
     argv += ["--resolve-parallel", "--model-dir", opts.model_dir, "--device", ",".join(devices)]
@@ -199,6 +215,11 @@ def resolve_default_kv_cache_dtype(
 ) -> tuple[str, bool]:
     if is_hy4 or config.get("model_type") == "hy_v4_flash":
         return "octave", requested == "auto"
+    if config.get("model_type") == "mistral5":
+        if requested != "auto":
+            return requested, False
+        dsa = config.get("dsa") or {}
+        return ("fp8" if dsa.get("fp8_kv_cache", True) else "bf16"), True
     if requested != "auto":
         return requested, False
     if _model_supports_rotg4_kv(config):
@@ -348,6 +369,8 @@ def resolve_default_max_seq_len_target(
 ) -> tuple[int, bool]:
     if requested != "auto" and requested is not None:
         return int(requested), False
+    if config.get("model_type") == "mistral5":
+        return min(_model_native_max_seq_len(config) or 4096, 4096), True
     if is_plamo:
         return min(_model_native_max_seq_len(config) or 2048, 2048), True
     native = _model_native_max_seq_len(config, rope_factor=rope_factor)
@@ -511,9 +534,20 @@ def build_compute_argv(opts) -> list[str]:
         if getattr(opts, "prefill_decode_interval", None) is not None:
             argv += ["--prefill-decode-interval", str(opts.prefill_decode_interval)]
         return argv
-    config = (_load_model_config(opts.model_dir)
-              if opts.kv_cache_dtype == "auto" or opts.mtp is None or opts.max_seq_len in (None, "auto")
-              else {})
+    config = _load_model_config(opts.model_dir)
+    if config.get("model_type") == "mistral5":
+        resolved_kv_dtype, _ = resolve_default_kv_cache_dtype(config, opts.kv_cache_dtype)
+        max_seq_arg = str(resolve_default_max_seq_len_target(config, opts.max_seq_len)[0])
+        argv = [
+            opts.compute, "mistral5", "serve",
+            "--model-dir", opts.model_dir,
+            "--device", str(opts.device),
+            "--max-seq-len", max_seq_arg,
+            "--kv-cache-dtype", resolved_kv_dtype,
+        ]
+        if opts.arena_gib not in (None, "auto"):
+            argv += ["--arena-gib", str(opts.arena_gib)]
+        return argv
     resolved_kv_dtype, _ = resolve_default_kv_cache_dtype(
         config,
         opts.kv_cache_dtype,
@@ -790,7 +824,11 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
             body, inference_budget_tokens=service.inference_budget_ceiling,
             supported_efforts=getattr(
                 service, "supported_reasoning_efforts", codec.REASONING_EFFORTS),
-            default_presence_penalty=getattr(service, "default_presence_penalty", 0.0))
+            default_presence_penalty=getattr(service, "default_presence_penalty", 0.0),
+            default_min_p=getattr(service, "default_min_p", 0.0),
+            default_temperature=getattr(service, "default_temperature", 0.0),
+            default_reasoning_effort=getattr(
+                service, "default_reasoning_effort", codec.DEFAULT_REASONING_EFFORT))
 
         if chat.model != service.model_name:
             raise OpenAIProtocolError(
@@ -1827,6 +1865,18 @@ async def _serve(opts) -> int:
     is_hunyuan_dense = model_type == "hunyuan_v1_dense"
     non_reasoning = is_plamo or is_hunyuan_dense
     is_hy4 = model_type == "hy_v4_flash"
+    is_mistral5 = model_type == "mistral5"
+    if is_mistral5:
+        if (opts.expert_parallel != 1 or opts.pipeline_parallel != 1 or opts.backbone_tp or
+                opts.ngram or opts.mtp is True or opts.mtp_dir or opts.dflash2_model_dir or
+                opts.kv_tier_dir or opts.logit_bias_file or opts.ja_langmix_guard or
+                opts.kv_cache_dtype not in ("auto", "fp8", "bf16") or opts.reasoning_budget_tokens or
+                opts.default_presence_penalty):
+            raise SystemExit("Mistral 5 は TP と auto / fp8 / bf16 KV によるテキスト生成に対応します")
+        opts.max_concurrent_requests = 1
+        opts.prefix_cache = 0
+        opts.prefix_cache_strategy = "off"
+        opts.mtp = False
     if opts.backbone_tp and (is_hy4 or non_reasoning):
         raise SystemExit("--backbone-tp は Qwen4Exp 用のオプションです")
     if is_hy4:
@@ -1991,12 +2041,16 @@ async def _serve(opts) -> int:
         reasoning_open_token=reasoning_capability.get("open_token", -1),
         reasoning_close_token=reasoning_capability["close_token"],
         supports_reasoning=not non_reasoning,
-        vocab_size=(lambda config: config.get("text_config", config).get("vocab_size", 0))(
-            json.loads((Path(opts.model_dir) / "config.json").read_text())),
+        vocab_size=int(config.get("text_config", config).get("vocab_size", 0)),
         supported_reasoning_efforts=(
             codec.accepted_reasoning_efforts(processor)
             if not non_reasoning and not is_hy4 else codec.REASONING_EFFORTS),
         default_presence_penalty=default_presence_penalty,
+        default_min_p=(tekken.MISTRAL5_DEFAULT_MIN_P if is_mistral5 else 0.0),
+        default_temperature=(tekken.MISTRAL5_DEFAULT_TEMPERATURE if is_mistral5 else 0.0),
+        default_reasoning_effort=(
+            str(reasoning_capability.get("default_effort", tekken.MISTRAL5_DEFAULT_REASONING_EFFORT))
+            if is_mistral5 else codec.DEFAULT_REASONING_EFFORT),
         default_reasoning_budget_tokens=opts.reasoning_budget_tokens,
         default_answer_reserve_tokens=opts.answer_reserve_tokens,
         default_reasoning_close_mode=opts.reasoning_close_mode,

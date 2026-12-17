@@ -1,0 +1,430 @@
+"""Tekken v15 (n4-v6) tokenizer and Mistral 5 Instruct V15 chat codec."""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+try:
+    import regex as _regex_mod
+except ImportError:
+    _regex_mod = None
+
+MISTRAL5_REASONING_EFFORTS = ("low", "high", "max")
+MISTRAL5_DEFAULT_REASONING_EFFORT = "high"
+MISTRAL5_DEFAULT_MIN_P = 0.005
+MISTRAL5_DEFAULT_TEMPERATURE = 1.0
+MISTRAL5_DEFAULT_TOP_P = 1.0
+
+def _json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate Tekken JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _invalid_constant(value):
+    raise ValueError(f"invalid JSON number: {value}")
+
+
+def is_mistral5_model_dir(model_dir: str | Path) -> bool:
+    params_path = Path(model_dir) / "params.json"
+    if not params_path.is_file():
+        return False
+    try:
+        data = json.loads(params_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if not isinstance(data.get("hybrid_layer_pattern"), str):
+        return False
+    residual = data.get("residual")
+    return (
+        isinstance(data.get("gdp"), dict)
+        and isinstance(residual, dict)
+        and isinstance(residual.get("wide_residual"), dict)
+    )
+
+
+def has_tekken_tokenizer(model_dir: str | Path) -> bool:
+    return (Path(model_dir) / "tekken.json").is_file()
+
+
+def _bpe_merge_bytes(piece: bytes, ranks: dict[bytes, int]) -> list[int]:
+    if not piece:
+        return []
+    direct = ranks.get(piece)
+    if direct is not None:
+        return [direct]
+    parts = [piece[i:i + 1] for i in range(len(piece))]
+    while len(parts) > 1:
+        best_rank = None
+        best_idx = -1
+        for i in range(len(parts) - 1):
+            merged = parts[i] + parts[i + 1]
+            r = ranks.get(merged)
+            if r is not None and (best_rank is None or r < best_rank):
+                best_rank = r
+                best_idx = i
+        if best_idx < 0:
+            break
+        parts[best_idx:best_idx + 2] = [parts[best_idx] + parts[best_idx + 1]]
+    out: list[int] = []
+    for p in parts:
+        r = ranks.get(p)
+        if r is not None:
+            out.append(r)
+        else:
+            for b in p:
+                out.append(ranks.get(bytes([b]), 0))
+    return out
+
+
+class TekkenV15Tokenizer:
+    """Pure-Python Tekken v15 (n4-v6) byte-level BPE tokenizer and V15 chat template."""
+
+    _shelf_mistral5 = True
+
+    def __init__(self, data: dict[str, Any], *, max_seq_len: int = 0) -> None:
+        if not isinstance(data, dict) or not isinstance(data.get("config"), dict):
+            raise ValueError("missing Tekken configuration")
+        cfg = data["config"]
+        self.version = cfg.get("version")
+        self.num_special_tokens = cfg.get("default_num_special_tokens")
+        self.vocab_size = cfg.get("default_vocab_size")
+        specials = data.get("special_tokens")
+        vocab = data.get("vocab")
+        if (self.version != "v15" or type(self.num_special_tokens) is not int
+                or type(self.vocab_size) is not int or not isinstance(specials, list)
+                or not isinstance(vocab, list) or len(specials) != self.num_special_tokens
+                or len(vocab) + len(specials) != self.vocab_size or len(vocab) < 256):
+            raise ValueError("invalid Tekken v15 vocabulary sizes")
+        self.model_max_length = int(max_seq_len) if max_seq_len > 0 else 1048576
+        pattern = cfg.get("pattern")
+        if not isinstance(pattern, str) or not pattern:
+            raise ValueError("missing Tekken pattern")
+        if _regex_mod is None:
+            raise ImportError("Tekken v15 requires the regex package")
+        try:
+            self._pattern = _regex_mod.compile(pattern)
+        except _regex_mod.error as exc:
+            raise ValueError("invalid Tekken pattern") from exc
+
+        self.special_id_to_str: dict[int, str] = {}
+        self.special_str_to_id: dict[str, int] = {}
+        self.control_ids: set[int] = set()
+        for entry in specials:
+            if not isinstance(entry, dict):
+                raise ValueError("invalid special token")
+            rank = entry.get("rank")
+            token = entry.get("token_str")
+            if (type(rank) is not int or not 0 <= rank < len(specials)
+                    or not isinstance(token, str) or not token
+                    or type(entry.get("is_control")) is not bool
+                    or rank in self.special_id_to_str or token in self.special_str_to_id):
+                raise ValueError("invalid or duplicate special token")
+            token.encode("utf-8")
+            self.special_id_to_str[rank] = token
+            self.special_str_to_id[token] = rank
+            if entry["is_control"]:
+                self.control_ids.add(rank)
+        required = {1: "<s>", 2: "</s>", 3: "[INST]", 4: "[/INST]", 5: "[AVAILABLE_TOOLS]",
+                    6: "[/AVAILABLE_TOOLS]", 7: "[TOOL_RESULTS]", 8: "[/TOOL_RESULTS]",
+                    9: "[TOOL_CALLS]", 17: "[SYSTEM_PROMPT]", 18: "[/SYSTEM_PROMPT]",
+                    32: "[ARGS]", 34: "[THINK]", 35: "[/THINK]",
+                    36: "[MODEL_SETTINGS]", 37: "[/MODEL_SETTINGS]"}
+        if (any(self.special_id_to_str.get(k) != v for k, v in required.items())
+                or not {1, 2}.issubset(self.control_ids)):
+            raise ValueError("invalid Tekken v15 special token mapping")
+
+        self.bytes_to_rank: dict[bytes, int] = {}
+        self.rank_to_bytes = [b""] * len(vocab)
+        for entry in vocab:
+            if not isinstance(entry, dict) or not isinstance(entry.get("token_bytes"), str):
+                raise ValueError("invalid vocabulary entry")
+            rank = entry.get("rank")
+            raw = base64.b64decode(entry["token_bytes"], validate=True)
+            if (type(rank) is not int or not 0 <= rank < len(vocab)
+                    or self.rank_to_bytes[rank] or not raw or raw in self.bytes_to_rank):
+                raise ValueError("invalid or duplicate vocabulary token")
+            self.rank_to_bytes[rank] = raw
+            self.bytes_to_rank[raw] = rank
+        if any(bytes([b]) not in self.bytes_to_rank for b in range(256)):
+            raise ValueError("incomplete byte vocabulary")
+
+        self.model_settings_builder = data.get("model_settings_builder", {})
+        if not isinstance(self.model_settings_builder, dict):
+            raise ValueError("invalid model_settings_builder")
+        re_cfg = self.model_settings_builder.get("reasoning_effort", {})
+        if not isinstance(re_cfg, dict):
+            raise ValueError("invalid reasoning_effort configuration")
+        values = re_cfg.get("values", list(MISTRAL5_REASONING_EFFORTS))
+        self.default_reasoning_effort = re_cfg.get("default", MISTRAL5_DEFAULT_REASONING_EFFORT)
+        if (not isinstance(values, list) or not values
+                or any(v not in MISTRAL5_REASONING_EFFORTS for v in values)
+                or self.default_reasoning_effort not in values):
+            raise ValueError("invalid reasoning_effort values")
+        self.reasoning_efforts = tuple(values)
+
+        self.unk_token_id: int = self.special_str_to_id.get("<unk>", 0)
+        self.bos_token_id: int = self.special_str_to_id.get("<s>", 1)
+        self.eos_token_id: int = self.special_str_to_id.get("</s>", 2)
+        self.pad_token_id: int = self.special_str_to_id.get("<pad>", 11)
+        self.inst_open_id: int = self.special_str_to_id.get("[INST]", 3)
+        self.inst_close_id: int = self.special_str_to_id.get("[/INST]", 4)
+        self.avail_tools_open_id: int = self.special_str_to_id.get("[AVAILABLE_TOOLS]", 5)
+        self.avail_tools_close_id: int = self.special_str_to_id.get("[/AVAILABLE_TOOLS]", 6)
+        self.tool_results_open_id: int = self.special_str_to_id.get("[TOOL_RESULTS]", 7)
+        self.tool_results_close_id: int = self.special_str_to_id.get("[/TOOL_RESULTS]", 8)
+        self.tool_calls_id: int = self.special_str_to_id.get("[TOOL_CALLS]", 9)
+        self.system_open_id: int = self.special_str_to_id.get("[SYSTEM_PROMPT]", 17)
+        self.system_close_id: int = self.special_str_to_id.get("[/SYSTEM_PROMPT]", 18)
+        self.args_id: int = self.special_str_to_id.get("[ARGS]", 32)
+        self.think_open_id: int = self.special_str_to_id.get("[THINK]", 34)
+        self.think_close_id: int = self.special_str_to_id.get("[/THINK]", 35)
+        self.settings_open_id: int = self.special_str_to_id.get("[MODEL_SETTINGS]", 36)
+        self.settings_close_id: int = self.special_str_to_id.get("[/MODEL_SETTINGS]", 37)
+
+        non_control_specials = sorted(
+            (s for s in self.special_str_to_id if s in ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]")),
+            key=len,
+            reverse=True,
+        )
+        self._inline_special_re = (
+            re.compile("|".join(re.escape(s) for s in non_control_specials))
+            if non_control_specials
+            else None
+        )
+        self._bpe_cache: dict[bytes, tuple[int, ...]] = {}
+
+    @classmethod
+    def from_file(cls, path: str | Path, *, max_seq_len: int = 0) -> "TekkenV15Tokenizer":
+        data = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_json_object,
+                          parse_constant=_invalid_constant)
+        return cls(data, max_seq_len=max_seq_len)
+
+    @classmethod
+    def from_dir(cls, model_dir: str | Path, *, max_seq_len: int = 0) -> "TekkenV15Tokenizer":
+        return cls.from_file(Path(model_dir) / "tekken.json", max_seq_len=max_seq_len)
+
+    def _encode_plain(self, text: str) -> list[int]:
+        if not text:
+            return []
+        out: list[int] = []
+        offset = self.num_special_tokens
+        end = 0
+        for match in self._pattern.finditer(text):
+            if match.start() != end or match.end() <= end:
+                raise ValueError("Tekken pattern skipped text")
+            end = match.end()
+            piece = match.group(0).encode("utf-8")
+            cached = self._bpe_cache.get(piece)
+            if cached is None:
+                merged = tuple(offset + r for r in _bpe_merge_bytes(piece, self.bytes_to_rank))
+                if len(self._bpe_cache) < 65536:
+                    self._bpe_cache[piece] = merged
+                cached = merged
+            out.extend(cached)
+        if end != len(text):
+            raise ValueError("Tekken pattern skipped text")
+        return out
+
+    def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
+        if not text:
+            return [self.bos_token_id] if add_special_tokens else []
+        if text in self.special_str_to_id:
+            tok = self.special_str_to_id[text]
+            return [self.bos_token_id, tok] if add_special_tokens else [tok]
+        ids: list[int] = [self.bos_token_id] if add_special_tokens else []
+        if self._inline_special_re is None:
+            ids.extend(self._encode_plain(text))
+            return ids
+        pos = 0
+        for m in self._inline_special_re.finditer(text):
+            if m.start() > pos:
+                ids.extend(self._encode_plain(text[pos:m.start()]))
+            ids.append(self.special_str_to_id[m.group(0)])
+            pos = m.end()
+        if pos < len(text):
+            ids.extend(self._encode_plain(text[pos:]))
+        return ids
+
+    def token_bytes(self, token_id: int) -> bytes:
+        tid = int(token_id)
+        if tid < self.num_special_tokens:
+            if tid in self.control_ids and tid not in (self.tool_calls_id, self.args_id):
+                return b""
+            s = self.special_id_to_str.get(tid, "")
+            return s.encode("utf-8")
+        rank = tid - self.num_special_tokens
+        if 0 <= rank < len(self.rank_to_bytes):
+            return self.rank_to_bytes[rank]
+        return b""
+
+    def decode(self, token_ids: Sequence[int], *, skip_special_tokens: bool = True) -> str:
+        buf = bytearray()
+        for tid_raw in token_ids:
+            tid = int(tid_raw)
+            if tid < self.num_special_tokens:
+                if skip_special_tokens and tid in self.control_ids and tid not in (self.tool_calls_id, self.args_id):
+                    continue
+                if skip_special_tokens and tid in (self.think_open_id, self.think_close_id):
+                    continue
+                s = self.special_id_to_str.get(tid, "")
+                buf.extend(s.encode("utf-8"))
+            else:
+                rank = tid - self.num_special_tokens
+                if 0 <= rank < len(self.rank_to_bytes):
+                    buf.extend(self.rank_to_bytes[rank])
+        return buf.decode("utf-8", errors="replace")
+
+    def _encode_settings(self, reasoning_effort: Optional[str]) -> list[int]:
+        if reasoning_effort is None or reasoning_effort == "off":
+            return []
+        if reasoning_effort not in self.reasoning_efforts:
+            raise ValueError(
+                f"reasoning_effort={reasoning_effort!r} is not supported; "
+                f"expected one of {self.reasoning_efforts}"
+            )
+        payload = json.dumps({"reasoning_effort": reasoning_effort}, ensure_ascii=False)
+        return [
+            self.settings_open_id,
+            *self._encode_plain(payload),
+            self.settings_close_id,
+        ]
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: Optional[list[dict[str, Any]]] = None,
+        tokenize: bool = True,
+        add_generation_prompt: bool = True,
+        enable_thinking: bool = True,
+        reasoning_effort: Optional[str] = None,
+        preserve_thinking: bool = True,
+        **_: Any,
+    ) -> list[int] | str:
+        effort: Optional[str] = None
+        if enable_thinking:
+            effort = reasoning_effort if reasoning_effort is not None else self.default_reasoning_effort
+            if effort == "medium":
+                effort = "high"
+            elif effort == "xhigh":
+                effort = "max"
+            if effort not in self.reasoning_efforts:
+                raise ValueError(f"unsupported reasoning_effort: {effort!r}")
+
+        tokens: list[int] = [self.bos_token_id]
+        system_chunks: list[str] = []
+        body_messages: list[dict[str, Any]] = []
+        for msg in messages:
+            role = msg.get("role")
+            if role == "system":
+                content = msg.get("content") or ""
+                if isinstance(content, list):
+                    content = "".join(
+                        p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
+                    )
+                if content:
+                    system_chunks.append(str(content))
+            else:
+                body_messages.append(msg)
+
+        if system_chunks:
+            tokens.append(self.system_open_id)
+            tokens.extend(self._encode_plain("\n\n".join(system_chunks)))
+            tokens.append(self.system_close_id)
+
+        first_user_seen = False
+        for msg in body_messages:
+            role = msg.get("role")
+            content = msg.get("content")
+            if isinstance(content, list):
+                text = "".join(
+                    p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
+                )
+            else:
+                text = "" if content is None else str(content)
+
+            if role == "user":
+                if not first_user_seen:
+                    first_user_seen = True
+                    if tools:
+                        tokens.append(self.avail_tools_open_id)
+                        tokens.extend(self._encode_plain(json.dumps(tools, ensure_ascii=False)))
+                        tokens.append(self.avail_tools_close_id)
+                    if effort is not None:
+                        tokens.extend(self._encode_settings(effort))
+                tokens.append(self.inst_open_id)
+                tokens.extend(self._encode_plain(text))
+                tokens.append(self.inst_close_id)
+            elif role == "assistant":
+                reasoning_text = msg.get("reasoning_content") or msg.get("reasoning")
+                if reasoning_text and preserve_thinking:
+                    tokens.append(self.think_open_id)
+                    tokens.extend(self._encode_plain(str(reasoning_text)))
+                    tokens.append(self.think_close_id)
+                if text:
+                    tokens.extend(self._encode_plain(text))
+                for call in msg.get("tool_calls") or []:
+                    fn = call.get("function") or {}
+                    name = str(fn.get("name") or "")
+                    args = fn.get("arguments")
+                    if not isinstance(args, str):
+                        args = json.dumps(args or {}, ensure_ascii=False)
+                    tokens.append(self.tool_calls_id)
+                    tokens.extend(self._encode_plain(name))
+                    tokens.append(self.args_id)
+                    tokens.extend(self._encode_plain(args))
+                tokens.append(self.eos_token_id)
+            elif role == "tool":
+                tokens.append(self.tool_results_open_id)
+                tokens.extend(self._encode_plain(text))
+                tokens.append(self.tool_results_close_id)
+
+        if add_generation_prompt:
+            if enable_thinking:
+                tokens.append(self.think_open_id)
+            else:
+                tokens.append(self.think_open_id)
+                tokens.append(self.think_close_id)
+
+        if tokenize:
+            return tokens
+        return self.decode(tokens, skip_special_tokens=False)
+
+
+def parse_mistral5_tool_calls(answer_text: str) -> tuple[list[dict[str, Any]], str]:
+    marker = "[TOOL_CALLS]"
+    if marker not in answer_text:
+        return [], answer_text
+    idx = answer_text.find(marker)
+    content = answer_text[:idx].strip()
+    rest = answer_text[idx:]
+    tool_calls: list[dict[str, Any]] = []
+    for chunk in rest.split(marker):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if "[ARGS]" not in chunk:
+            continue
+        name, raw_args = chunk.split("[ARGS]", 1)
+        name = name.strip()
+        raw_args = raw_args.strip()
+        if not name:
+            continue
+        try:
+            args_obj = json.loads(raw_args) if raw_args else {}
+        except ValueError:
+            return [], answer_text
+        if not isinstance(args_obj, dict):
+            return [], answer_text
+        tool_calls.append({"type": "function", "function": {"name": name, "arguments": args_obj}})
+    return tool_calls, content

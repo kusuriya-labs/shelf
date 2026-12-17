@@ -99,6 +99,7 @@ root namespace は `shelf`。`include/shelf/**` と `src/shelf/**` のディレ�
 | `shelf/models/hunyuan_dense/**` | `shelf::hunyuan_dense` |
 | `shelf/models/inkling2/**` | `shelf::inkling2`（[テキスト実行](inkling2.md)） |
 | `shelf/models/hy4_flash/**` | `shelf::hy4` |
+| `shelf/models/mistral5/**` | `shelf::mistral5` |
 | `shelf/models/{model_weights_factory,loaded_model,tp_rank_model,tp_group,pipeline_stage_model,model_descriptor,backend_factory}.h` | `shelf::models` |
 | `shelf/engine/**` | `shelf::engine` |
 | `src/apps/**` | `shelf::app` / `shelf::bench::quality` |
@@ -108,6 +109,12 @@ stop_tokens / lowered_primitives / stage_range / weight_loader /
 tensor_parallel_context）と `models/tp_rank_model.h` / `models/pipeline_stage_model.h`
 の family 中立 interface を参照できる。ただし具体 family は参照できない。
 これを `tests/unit/test_architecture_boundaries.cpp` が静的に検証する。
+
+### Mistral 5 の実行境界
+
+`shelf_mistral5_model` が重み、GDP の再帰状態、MQA の KV と DSA の索引をランク別に所有する。`shelf-compute mistral5 serve` は標準入出力で 1 件ずつ処理し、各要求の開始時に GDP と畳み込み履歴をゼロに戻す。KV と索引は有効長を 0 にし、新しい因果範囲だけを読み出す。DSA は各行の有効長と設定値（最大 2048）の小さい方を選ぶ。`forward_logits` の `all_positions=true` は各ランクの語彙範囲を結合し、位置順、語彙順の FP32 配列を返す。ファイルへの保存には `dump_path` を指定する。
+
+`TpTeam` は所有 GPU 専用のアリーナを他ランクから直接参照しない。通常の HIP 通信バッファで相互アクセスを検証し、使用できない場合は固定ホストメモリで集約する。全ランクが転送を完了してからバッファを再利用する。終了時はワーカーを停止し、全ストリームを同期してから通信領域、ストリーム、アリーナを解放する。CPU 参照との照合には `tools/mistral5_mini_fixture.py --out-dir DIR` で作ったデータと `build/tests/test_mistral5_cpu --verify-reference DIR DIR/reference_logits.bin` を使う。
 
 ### 型 alias ヘッダの廃止
 

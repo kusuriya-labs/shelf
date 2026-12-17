@@ -1,0 +1,785 @@
+#include <shelf/models/mistral5/residency.h>
+
+#include <shelf/core/gpu/gfx_arch.h>
+#include <shelf/models/mistral5/tp_team.h>
+
+#include <algorithm>
+#include <cstring>
+
+namespace shelf::mistral5 {
+namespace {
+
+constexpr std::size_t kAlign = 256u;
+
+std::size_t align_up(std::size_t n, std::size_t a) noexcept {
+    return (n + a - 1u) / a * a;
+}
+
+Result<void*> alloc_bytes(gpu::GpuArena& arena, std::size_t bytes) {
+    const std::size_t n = std::max<std::size_t>(bytes, 16u);
+    auto r = arena.allocate_aligned(n, kAlign);
+    if (!r.ok()) return r.status();
+    return r.value().data();
+}
+
+template <typename T>
+Result<T*> alloc_typed(gpu::GpuArena& arena, std::size_t count) {
+    auto r = alloc_bytes(arena, count * sizeof(T));
+    if (!r.ok()) return r.status();
+    return static_cast<T*>(r.value());
+}
+
+Status upload_buffer(gpu::GpuArena& arena, hipStream_t stream, const void* src, std::size_t bytes, void*& dst_out) {
+    auto p = alloc_bytes(arena, bytes);
+    if (!p.ok()) return p.status();
+    dst_out = p.value();
+    if (bytes > 0u) {
+        const hipError_t err = hipMemcpyAsync(dst_out, src, bytes, hipMemcpyHostToDevice, stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("mistral5: H2D upload failed", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+    }
+    return Status::make_ok();
+}
+
+Status upload_matrix(gpu::GpuArena& arena, hipStream_t stream, const HostMatrix& src, DeviceMatrix& dst, std::uint64_t& total_bytes) {
+    dst.rows = src.rows;
+    dst.cols = src.cols;
+    dst.dtype = src.dtype;
+    dst.bytes = src.bytes.size();
+    total_bytes += dst.bytes;
+    return upload_buffer(arena, stream, src.bytes.data(), src.bytes.size(), dst.data);
+}
+
+Status upload_vector(gpu::GpuArena& arena, hipStream_t stream, const HostVector& src, DeviceVector& dst, std::uint64_t& total_bytes) {
+    dst.length = src.length;
+    dst.dtype = src.dtype;
+    dst.bytes = src.bytes.size();
+    total_bytes += dst.bytes;
+    return upload_buffer(arena, stream, src.bytes.data(), src.bytes.size(), dst.data);
+}
+
+Status upload_wide_conn(gpu::GpuArena& arena, hipStream_t stream, const WideResidualConnectionHost& src, WideResidualConnectionDevice& dst, std::uint64_t& total_bytes) {
+    Status st = upload_vector(arena, stream, src.read_logit, dst.read_logit, total_bytes);
+    if (!st.ok()) return st;
+    st = upload_vector(arena, stream, src.write_logit, dst.write_logit, total_bytes);
+    if (!st.ok()) return st;
+    return upload_vector(arena, stream, src.retention_logit, dst.retention_logit, total_bytes);
+}
+
+Status upload_mxfp4_plane(gpu::GpuArena& arena, hipStream_t stream, const Mxfp4ExpertPlaneHost& src, Mxfp4DeviceExpertPlane& dst, std::uint64_t& total_bytes) {
+    dst.num_experts = src.num_experts;
+    dst.out_features = src.out_features;
+    dst.weight_rows = static_cast<std::uint32_t>(src.native.rows);
+    dst.padded_k = static_cast<std::uint32_t>(src.native.padded_k);
+    dst.codes_batch_stride_bytes = quantization::mxfp4::mxfp4_native_codes_batch_stride_bytes(dst.weight_rows, dst.padded_k);
+    dst.scales_batch_stride_bytes = quantization::mxfp4::mxfp4_native_scale_batch_stride_bytes(dst.weight_rows, dst.padded_k);
+    dst.scale_row_stride_bytes = static_cast<std::uint32_t>(src.native.scale_row_stride_bytes);
+    dst.row_ref_exact = src.native.row_ref_exact;
+
+    void* p_codes = nullptr;
+    void* p_scales = nullptr;
+    Status st = upload_buffer(arena, stream, src.native.codes.data(), src.native.codes.size(), p_codes);
+    if (!st.ok()) return st;
+    st = upload_buffer(arena, stream, src.native.scales.data(), src.native.scales.size(), p_scales);
+    if (!st.ok()) return st;
+    dst.codes = static_cast<std::uint8_t*>(p_codes);
+    dst.scales = static_cast<std::uint8_t*>(p_scales);
+    total_bytes += src.native.codes.size() + src.native.scales.size();
+
+    if (dst.row_ref_exact && !src.native.row_ref.empty()) {
+        void* p_ref = nullptr;
+        st = upload_buffer(arena, stream, src.native.row_ref.data(), src.native.row_ref.size(), p_ref);
+        if (!st.ok()) return st;
+        dst.row_ref = static_cast<std::uint8_t*>(p_ref);
+        total_bytes += src.native.row_ref.size();
+    } else {
+        dst.row_ref = nullptr;
+    }
+    return Status::make_ok();
+}
+
+std::uint32_t round_up_u32(std::uint32_t v, std::uint32_t m) noexcept {
+    return (v + m - 1u) / m * m;
+}
+
+Status allocate_state_pool(
+    const Mistral5Config& cfg,
+    const TpShardPlan& tp,
+    gpu::GpuArena& arena,
+    std::uint32_t max_seq_len,
+    bool force_bf16_kv,
+    RankStatePool& pool) {
+    pool.max_seq_len = max_seq_len;
+    pool.seq_len = 0u;
+    pool.fp8_kv_cache = cfg.dsa.enabled && cfg.dsa.fp8_kv_cache && !force_bf16_kv && (cfg.head_dim == 256u);
+    pool.fp8_indexer = cfg.dsa.enabled && cfg.dsa.fp8_indexer && ((cfg.dsa.head_dim % 32u) == 0u);
+    pool.kv_row_bytes = pool.fp8_kv_cache ? kFp8KvRowBytes : (2u * cfg.head_dim * sizeof(bf16_t));
+    pool.indexer_row_bytes = pool.fp8_indexer ? (cfg.dsa.head_dim + sizeof(float)) : (cfg.dsa.head_dim * sizeof(bf16_t));
+
+    if (cfg.gdp.enabled && cfg.num_gdp_layers > 0u) {
+        const std::size_t ssm_elems =
+            static_cast<std::size_t>(tp.local_gdp_v_heads) * cfg.gdp.v_head_dim * cfg.gdp.qk_head_dim;
+        const std::uint32_t hist = cfg.gdp.conv_kernel_size > 1u ? (cfg.gdp.conv_kernel_size - 1u) : 1u;
+        const std::size_t q_conv_elems = static_cast<std::size_t>(tp.local_gdp_qk_heads) * cfg.gdp.qk_head_dim * hist;
+        const std::size_t k_conv_elems = static_cast<std::size_t>(tp.local_gdp_qk_heads) * cfg.gdp.num_householder * cfg.gdp.qk_head_dim * hist;
+        const std::size_t v_conv_elems = static_cast<std::size_t>(tp.local_gdp_v_heads) * cfg.gdp.num_householder * cfg.gdp.v_head_dim * hist;
+
+        pool.gdp_ssm_states.resize(cfg.num_gdp_layers, nullptr);
+        pool.gdp_q_conv_states.resize(cfg.num_gdp_layers, nullptr);
+        pool.gdp_k_conv_states.resize(cfg.num_gdp_layers, nullptr);
+        pool.gdp_v_conv_states.resize(cfg.num_gdp_layers, nullptr);
+        for (std::uint32_t i = 0u; i < cfg.num_gdp_layers; ++i) {
+            auto ssm = alloc_typed<float>(arena, ssm_elems);
+            if (!ssm.ok()) return ssm.status();
+            auto qc = alloc_typed<bf16_t>(arena, q_conv_elems);
+            if (!qc.ok()) return qc.status();
+            auto kc = alloc_typed<bf16_t>(arena, k_conv_elems);
+            if (!kc.ok()) return kc.status();
+            auto vc = alloc_typed<bf16_t>(arena, v_conv_elems);
+            if (!vc.ok()) return vc.status();
+            pool.gdp_ssm_states[i] = ssm.value();
+            pool.gdp_q_conv_states[i] = qc.value();
+            pool.gdp_k_conv_states[i] = kc.value();
+            pool.gdp_v_conv_states[i] = vc.value();
+        }
+    }
+
+    if (cfg.num_attn_layers > 0u) {
+        const std::size_t kv_tokens = static_cast<std::size_t>(max_seq_len) * tp.local_attn_kv_heads;
+        if (pool.fp8_kv_cache) {
+            pool.mqa_kv_fp8.resize(cfg.num_attn_layers, nullptr);
+            for (std::uint32_t i = 0u; i < cfg.num_attn_layers; ++i) {
+                auto kv = alloc_typed<std::uint8_t>(arena, kv_tokens * kFp8KvRowBytes);
+                if (!kv.ok()) return kv.status();
+                pool.mqa_kv_fp8[i] = kv.value();
+            }
+        } else {
+            pool.mqa_k_bf16.resize(cfg.num_attn_layers, nullptr);
+            pool.mqa_v_bf16.resize(cfg.num_attn_layers, nullptr);
+            for (std::uint32_t i = 0u; i < cfg.num_attn_layers; ++i) {
+                auto k = alloc_typed<bf16_t>(arena, kv_tokens * cfg.head_dim);
+                if (!k.ok()) return k.status();
+                auto v = alloc_typed<bf16_t>(arena, kv_tokens * cfg.head_dim);
+                if (!v.ok()) return v.status();
+                pool.mqa_k_bf16[i] = k.value();
+                pool.mqa_v_bf16[i] = v.value();
+            }
+        }
+        if (cfg.dsa.enabled) {
+            if (pool.fp8_indexer) {
+                pool.dsa_k_fp8.resize(cfg.num_attn_layers, nullptr);
+                pool.dsa_k_fp8_scales.resize(cfg.num_attn_layers, nullptr);
+                for (std::uint32_t i = 0u; i < cfg.num_attn_layers; ++i) {
+                    auto dk = alloc_typed<std::uint8_t>(arena, static_cast<std::size_t>(max_seq_len) * cfg.dsa.head_dim);
+                    if (!dk.ok()) return dk.status();
+                    auto ds = alloc_typed<float>(arena, max_seq_len);
+                    if (!ds.ok()) return ds.status();
+                    pool.dsa_k_fp8[i] = dk.value();
+                    pool.dsa_k_fp8_scales[i] = ds.value();
+                }
+            } else {
+                pool.dsa_k_bf16.resize(cfg.num_attn_layers, nullptr);
+                for (std::uint32_t i = 0u; i < cfg.num_attn_layers; ++i) {
+                    auto dk = alloc_typed<bf16_t>(arena, static_cast<std::size_t>(max_seq_len) * cfg.dsa.head_dim);
+                    if (!dk.ok()) return dk.status();
+                    pool.dsa_k_bf16[i] = dk.value();
+                }
+            }
+        }
+    }
+    return Status::make_ok();
+}
+
+Status allocate_workspace(
+    const Mistral5Config& cfg,
+    const TpShardPlan& tp,
+    gpu::GpuArena& arena,
+    std::uint32_t max_seq_len,
+    std::uint32_t max_batch_rows,
+    RankWorkspace& ws) {
+    ws.max_batch_rows = max_batch_rows;
+    const std::size_t M = max_batch_rows;
+    const std::size_t D = cfg.dim;
+    const std::size_t S = cfg.num_streams();
+
+    auto alloc_f = [&](std::size_t n, float*& out) -> Status {
+        auto r = alloc_typed<float>(arena, n);
+        if (!r.ok()) return r.status();
+        out = r.value();
+        return Status::make_ok();
+    };
+    auto alloc_b = [&](std::size_t n, bf16_t*& out) -> Status {
+        auto r = alloc_typed<bf16_t>(arena, n);
+        if (!r.ok()) return r.status();
+        out = r.value();
+        return Status::make_ok();
+    };
+    auto alloc_i = [&](std::size_t n, std::int32_t*& out) -> Status {
+        auto r = alloc_typed<std::int32_t>(arena, n);
+        if (!r.ok()) return r.status();
+        out = r.value();
+        return Status::make_ok();
+    };
+    auto alloc_u = [&](std::size_t n, std::uint32_t*& out) -> Status {
+        auto r = alloc_typed<std::uint32_t>(arena, n);
+        if (!r.ok()) return r.status();
+        out = r.value();
+        return Status::make_ok();
+    };
+
+    Status st = alloc_f(M * S * D, ws.residual_streams);
+    if (!st.ok()) return st;
+    st = alloc_b(M * D, ws.mixer_in); if (!st.ok()) return st;
+    st = alloc_b(M * D, ws.mixer_out); if (!st.ok()) return st;
+    st = alloc_b(M * D, ws.ffn_in); if (!st.ok()) return st;
+    st = alloc_b(M * D, ws.ffn_out); if (!st.ok()) return st;
+    st = alloc_b(M * D, ws.shortcut_in); if (!st.ok()) return st;
+
+    if (cfg.gdp.enabled) {
+        const std::size_t qd = static_cast<std::size_t>(tp.local_gdp_qk_heads) * cfg.gdp.qk_head_dim;
+        const std::size_t kd = qd * cfg.gdp.num_householder;
+        const std::size_t od = static_cast<std::size_t>(tp.local_gdp_v_heads) * cfg.gdp.v_head_dim;
+        const std::size_t vd = od * cfg.gdp.num_householder;
+        const std::size_t vh = tp.local_gdp_v_heads;
+        st = alloc_b(M * qd, ws.gdp_q); if (!st.ok()) return st;
+        st = alloc_b(M * kd, ws.gdp_k); if (!st.ok()) return st;
+        st = alloc_b(M * vd, ws.gdp_v); if (!st.ok()) return st;
+        st = alloc_b(M * qd, ws.gdp_q_conv); if (!st.ok()) return st;
+        st = alloc_b(M * kd, ws.gdp_k_conv); if (!st.ok()) return st;
+        st = alloc_b(M * vd, ws.gdp_v_conv); if (!st.ok()) return st;
+        st = alloc_b(M * od, ws.gdp_gate); if (!st.ok()) return st;
+        st = alloc_b(M * vh, ws.gdp_decay_logits); if (!st.ok()) return st;
+        st = alloc_b(M * vh * cfg.gdp.num_householder, ws.gdp_beta_logits); if (!st.ok()) return st;
+        st = alloc_f(M * vh, ws.gdp_log_decay); if (!st.ok()) return st;
+        st = alloc_f(M * vh * cfg.gdp.num_householder, ws.gdp_beta); if (!st.ok()) return st;
+        st = alloc_b(M * od, ws.gdp_rec_out); if (!st.ok()) return st;
+        st = alloc_b(M * od, ws.gdp_norm_out); if (!st.ok()) return st;
+    }
+
+    if (cfg.num_attn_layers > 0u) {
+        const std::size_t qd = static_cast<std::size_t>(tp.local_attn_heads) * cfg.head_dim;
+        const std::size_t kvd = static_cast<std::size_t>(tp.local_attn_kv_heads) * cfg.head_dim;
+        st = alloc_b(M * qd, ws.attn_q); if (!st.ok()) return st;
+        st = alloc_b(M * kvd, ws.attn_k); if (!st.ok()) return st;
+        st = alloc_b(M * kvd, ws.attn_v); if (!st.ok()) return st;
+        st = alloc_b(M * qd, ws.attn_out); if (!st.ok()) return st;
+        if (cfg.dsa.enabled) {
+            st = alloc_b(M * D, ws.dsa_q_normed); if (!st.ok()) return st;
+            st = alloc_b(M * cfg.dsa.n_heads * cfg.dsa.head_dim, ws.dsa_q); if (!st.ok()) return st;
+            st = alloc_b(M * cfg.dsa.head_dim, ws.dsa_k); if (!st.ok()) return st;
+            st = alloc_b(M * cfg.dsa.head_dim, ws.dsa_k_normed); if (!st.ok()) return st;
+            st = alloc_b(M * cfg.dsa.n_heads, ws.dsa_weights); if (!st.ok()) return st;
+            st = alloc_f(M * max_seq_len, ws.dsa_scores); if (!st.ok()) return st;
+            const std::size_t topk = std::min<std::size_t>(cfg.dsa.topk, max_seq_len);
+            st = alloc_i(M * topk, ws.dsa_topk_indices); if (!st.ok()) return st;
+            st = alloc_u(M, ws.dsa_topk_counts); if (!st.ok()) return st;
+        }
+    }
+
+    st = alloc_b(M * tp.local_dense_hidden, ws.dense_mid); if (!st.ok()) return st;
+    if (cfg.moe.enabled) {
+        const std::size_t E = cfg.moe.num_experts;
+        const std::size_t K = cfg.moe.num_experts_per_tok;
+        const std::size_t LD = cfg.moe.expert_latent_dim;
+        const std::size_t FE = tp.local_expert_hidden;
+        st = alloc_b(M * tp.local_shared_hidden, ws.shared_mid); if (!st.ok()) return st;
+        st = alloc_b(M * D, ws.shared_out); if (!st.ok()) return st;
+        st = alloc_f(M * E, ws.router_logits); if (!st.ok()) return st;
+        st = alloc_i(M * K, ws.topk_ids); if (!st.ok()) return st;
+        st = alloc_f(M * K, ws.topk_weights); if (!st.ok()) return st;
+        st = alloc_b(M * LD, ws.latent_in); if (!st.ok()) return st;
+        st = alloc_b(M * LD, ws.latent_acc); if (!st.ok()) return st;
+        st = alloc_b(M * LD, ws.latent_normed); if (!st.ok()) return st;
+        st = alloc_b(M * D, ws.routed_out); if (!st.ok()) return st;
+
+        const std::uint32_t max_assignments = static_cast<std::uint32_t>(M * K);
+        const std::uint32_t max_groups = max_assignments;
+        ws.moe_group_capacity = max_groups;
+        const std::size_t group_rows_total = static_cast<std::size_t>(max_groups) * 16u;
+
+        st = alloc_u(max_groups, ws.moe_group_expert); if (!st.ok()) return st;
+        st = alloc_u(max_groups, ws.moe_group_rows); if (!st.ok()) return st;
+        st = alloc_u(1u, ws.moe_group_count); if (!st.ok()) return st;
+        st = alloc_i(group_rows_total, ws.moe_w1_row_index); if (!st.ok()) return st;
+        st = alloc_i(M * K, ws.moe_token_slot_row); if (!st.ok()) return st;
+
+        const std::uint32_t k1_padded = round_up_u32(static_cast<std::uint32_t>(LD), 128u);
+        const std::uint32_t k2_padded = round_up_u32(static_cast<std::uint32_t>(FE), 128u);
+        ws.mxfp4_w1_code_stride = round_up_u32(k1_padded, 128u);
+        ws.mxfp4_w1_scale_stride = round_up_u32(k1_padded / 128u, 4u) * sizeof(float);
+        ws.mxfp4_w2_code_stride = round_up_u32(k2_padded, 128u);
+        ws.mxfp4_w2_scale_stride = round_up_u32(k2_padded / 128u, 4u) * sizeof(float);
+        const std::uint32_t max_code_stride = std::max(ws.mxfp4_w1_code_stride, ws.mxfp4_w2_code_stride);
+        const std::uint32_t max_scale_stride = std::max(ws.mxfp4_w1_scale_stride, ws.mxfp4_w2_scale_stride);
+
+        auto ac = alloc_typed<std::uint8_t>(arena, group_rows_total * max_code_stride);
+        if (!ac.ok()) return ac.status();
+        ws.mxfp4_act_codes = ac.value();
+        auto as = alloc_typed<float>(arena, group_rows_total * (max_scale_stride / sizeof(float)));
+        if (!as.ok()) return as.status();
+        ws.mxfp4_act_scales = as.value();
+
+        st = alloc_b(group_rows_total * FE, ws.moe_w1_out); if (!st.ok()) return st;
+        st = alloc_b(group_rows_total * LD, ws.moe_w2_out); if (!st.ok()) return st;
+    }
+
+    st = alloc_i(M, ws.token_ids); if (!st.ok()) return st;
+    st = alloc_b(M * D, ws.final_hidden); if (!st.ok()) return st;
+    st = alloc_f(M * tp.local_vocab_size, ws.logits_f32); if (!st.ok()) return st;
+    st = alloc_b(M * std::max<std::size_t>(D, cfg.moe.expert_latent_dim), ws.tp_reduce_buf); if (!st.ok()) return st;
+    st = alloc_f(M, ws.tp_argmax_vals); if (!st.ok()) return st;
+    st = alloc_i(M, ws.tp_argmax_ids); if (!st.ok()) return st;
+    return Status::make_ok();
+}
+
+}
+
+std::size_t estimate_rank_vram_bytes(
+    const Mistral5Config& config,
+    const TpShardPlan& tp,
+    std::uint32_t max_seq_len,
+    std::uint32_t max_batch_rows,
+    bool force_bf16_kv) {
+    std::size_t bytes = 0u;
+    const std::size_t D = config.dim;
+    bytes += static_cast<std::size_t>(config.vocab_size) * D * 2u;
+    bytes += static_cast<std::size_t>(tp.local_vocab_size) * D * 2u;
+
+    for (const auto& b : config.blocks) {
+        if (b.mixer == MixerKind::Gdp) {
+            const std::size_t qd = static_cast<std::size_t>(tp.local_gdp_qk_heads) * config.gdp.qk_head_dim;
+            const std::size_t kd = qd * config.gdp.num_householder;
+            const std::size_t od = static_cast<std::size_t>(tp.local_gdp_v_heads) * config.gdp.v_head_dim;
+            const std::size_t vd = od * config.gdp.num_householder;
+            bytes += (qd + kd + vd + od + od) * D * 2u;
+            bytes += (qd + kd + vd) * config.gdp.conv_kernel_size * 2u;
+            bytes += tp.local_gdp_v_heads * (1u + config.gdp.num_householder) * D * 2u;
+            bytes += od * 2u + tp.local_gdp_v_heads * 8u;
+        } else if (b.mixer == MixerKind::SparseMqa) {
+            const std::size_t qd = static_cast<std::size_t>(tp.local_attn_heads) * config.head_dim;
+            const std::size_t kvd = static_cast<std::size_t>(tp.local_attn_kv_heads) * config.head_dim;
+            bytes += (2u * qd + 2u * kvd) * D * 2u;
+            if (b.has_dsa_indexer) {
+                bytes += (static_cast<std::size_t>(config.dsa.n_heads) * config.dsa.head_dim +
+                          config.dsa.head_dim + config.dsa.n_heads) * D * 2u;
+                bytes += (D + config.dsa.head_dim) * 4u;
+            }
+        }
+        if (b.ffn == FfnKind::Dense) {
+            bytes += 2u * tp.local_dense_hidden * D * 2u;
+        } else if (b.ffn == FfnKind::LatentMoE || b.ffn == FfnKind::LatentShortcutMoE) {
+            const std::size_t LD = config.moe.expert_latent_dim;
+            const std::size_t FE = tp.local_expert_hidden;
+            const std::size_t E = config.moe.num_experts;
+            bytes += 2u * LD * D * 2u + 2u * tp.local_shared_hidden * D * 2u + E * D * 2u;
+            bytes += E * (FE * (LD / 2u + LD / 32u) + LD * (FE / 2u + FE / 32u));
+            bytes += E * (FE + LD);
+        }
+    }
+
+    const bool fp8_kv = config.dsa.enabled && config.dsa.fp8_kv_cache && !force_bf16_kv && (config.head_dim == 256u);
+    const std::size_t kv_row = fp8_kv ? kFp8KvRowBytes : (2u * config.head_dim * 2u);
+    bytes += static_cast<std::size_t>(config.num_attn_layers) * max_seq_len * tp.local_attn_kv_heads * kv_row;
+    if (config.dsa.enabled) {
+        const std::size_t index_row = config.dsa.fp8_indexer && config.dsa.head_dim % 32u == 0u
+            ? config.dsa.head_dim + sizeof(float) : config.dsa.head_dim * sizeof(bf16_t);
+        bytes += static_cast<std::size_t>(config.num_attn_layers) * max_seq_len * index_row;
+    }
+    if (config.gdp.enabled) {
+        bytes += static_cast<std::size_t>(config.num_gdp_layers) *
+                 tp.local_gdp_v_heads * config.gdp.v_head_dim * config.gdp.qk_head_dim * sizeof(float);
+    }
+    const std::size_t history = std::max(1u, config.gdp.conv_kernel_size - 1u);
+    bytes += static_cast<std::size_t>(config.num_gdp_layers) * history * sizeof(bf16_t) *
+             (tp.local_gdp_qk_heads * config.gdp.qk_head_dim * (1u + config.gdp.num_householder) +
+              tp.local_gdp_v_heads * config.gdp.v_head_dim * config.gdp.num_householder);
+    const std::size_t ws_est =
+        static_cast<std::size_t>(max_batch_rows) *
+        (D * 32u + tp.local_vocab_size * sizeof(float) + max_seq_len * sizeof(float) +
+         static_cast<std::size_t>(std::max(1u, config.moe.num_experts_per_tok)) * 16u *
+             (tp.local_expert_hidden * 2u + config.moe.expert_latent_dim * 4u + 512u));
+    bytes += ws_est;
+    return align_up(bytes + (bytes / 64u) + 192u * 1024u * 1024u, 1024u * 1024u);
+}
+
+Result<std::unique_ptr<Residency>> Residency::load(
+    const std::string& model_dir,
+    const ResidencyOptions& options) {
+    auto cfg_res = read_config(model_dir);
+    if (!cfg_res.ok()) return cfg_res.status();
+    const Mistral5Config cfg = cfg_res.release();
+
+    std::vector<int> devs = options.devices;
+    if (devs.empty()) devs.push_back(0);
+    const std::uint32_t tp_size = static_cast<std::uint32_t>(devs.size());
+    if (tp_size != 1u && tp_size != 2u && tp_size != 4u) {
+        return Status::invalid_argument(
+            "mistral5: device count must be 1, 2, or 4", __FILE__, __LINE__);
+    }
+
+    if (!options.max_batch_rows || options.max_batch_rows > 65535u || !options.max_seq_len ||
+        options.max_seq_len > cfg.max_position_embeddings || options.max_seq_len > 1048576u ||
+        options.max_batch_rows > 65535u / std::max(1u, cfg.moe.num_experts_per_tok)) {
+        return Status::invalid_argument("mistral5: invalid batch or sequence capacity", __FILE__, __LINE__);
+    }
+    for (auto it = devs.begin(); it != devs.end(); ++it) {
+        if (*it < 0 || std::find(devs.begin(), it, *it) != it) {
+            return Status::invalid_argument("mistral5: invalid or duplicate device", __FILE__, __LINE__);
+        }
+    }
+    auto res = std::make_unique<Residency>();
+    res->config = cfg;
+    res->tp_size = tp_size;
+    res->ranks.resize(tp_size);
+    res->p2p_comm_bufs.resize(tp_size, nullptr);
+    res->host_reduce_staging.resize(tp_size, nullptr);
+
+    for (std::uint32_t r = 0u; r < tp_size; ++r) {
+        auto tp_res = plan_tp_sharding(cfg, tp_size, r);
+        if (!tp_res.ok()) return tp_res.status();
+        const TpShardPlan tp = tp_res.value();
+
+        hipDeviceProp_t props{};
+        const hipError_t prop_err = hipGetDeviceProperties(&props, devs[r]);
+        if (prop_err != hipSuccess) {
+            return Status::hip_error("mistral5: hipGetDeviceProperties failed",
+                                     hipGetErrorString(prop_err), __FILE__, __LINE__);
+        }
+        if (!gpu::is_rdna4_arch_name(props.gcnArchName)) {
+            return Status::unsupported(
+                "mistral5: target GPU must be RDNA4 (gfx1201 / gfx1200)", __FILE__, __LINE__);
+        }
+
+        auto dev_guard = gpu::ScopedDevice::create(devs[r]);
+        if (!dev_guard.ok()) return dev_guard.status();
+
+        std::size_t arena_bytes = options.arena_bytes_per_rank;
+        if (arena_bytes == 0u) {
+            arena_bytes = estimate_rank_vram_bytes(
+                cfg, tp, options.max_seq_len, options.max_batch_rows, options.force_bf16_kv);
+        }
+        std::size_t free_bytes = 0u;
+        std::size_t total_bytes = 0u;
+        const hipError_t mem_err = hipMemGetInfo(&free_bytes, &total_bytes);
+        if (mem_err != hipSuccess) {
+            return Status::hip_error("mistral5: hipMemGetInfo failed",
+                                     hipGetErrorString(mem_err), __FILE__, __LINE__);
+        }
+        const std::size_t staging_bytes = tp_size > 1u
+            ? static_cast<std::size_t>(options.max_batch_rows) *
+                std::max(cfg.dim, cfg.moe.expert_latent_dim) * sizeof(bf16_t)
+            : 0u;
+        if (arena_bytes > free_bytes || staging_bytes > free_bytes - arena_bytes) {
+            const std::string msg =
+                "mistral5: requested arena (" +
+                std::to_string(arena_bytes / (1024u * 1024u)) +
+                " MiB) exceeds free VRAM (" +
+                std::to_string(free_bytes / (1024u * 1024u)) + " MiB)";
+            return Status::insufficient_memory(msg.c_str(), __FILE__, __LINE__);
+        }
+
+        auto arena_res = gpu::GpuArena::create(devs[r], arena_bytes);
+        if (!arena_res.ok()) return arena_res.status();
+
+        RankResidency& rr = res->ranks[r];
+        rr.device_id = devs[r];
+        rr.tp_rank = r;
+        rr.tp = tp;
+        rr.arena = std::make_unique<gpu::GpuArena>(arena_res.release());
+        const hipError_t st_err = hipStreamCreateWithFlags(&rr.stream, hipStreamNonBlocking);
+        if (st_err != hipSuccess) {
+            (void)res->shutdown();
+            return Status::hip_error("mistral5: hipStreamCreateWithFlags failed",
+                                     hipGetErrorString(st_err), __FILE__, __LINE__);
+        }
+
+        LoadCheckpointOptions load_opts{};
+        load_opts.tp_size = tp_size;
+        load_opts.tp_rank = r;
+        load_opts.build_native_mxfp4 = true;
+        load_opts.retain_canonical_mxfp4 = false;
+        load_opts.validate_qscales = options.validate_qscales && (r == 0u);
+
+        auto ckpt_res = load_rank_checkpoint(model_dir, load_opts);
+        if (!ckpt_res.ok()) {
+            (void)res->shutdown();
+            return ckpt_res.status();
+        }
+        const RankCheckpoint& ckpt = ckpt_res.value();
+        if (r == 0u) {
+            res->load_stats = ckpt.stats;
+        }
+
+        std::uint64_t& wbytes = rr.weights.total_weight_bytes;
+        Status st = upload_matrix(*rr.arena, rr.stream, ckpt.tok_embeddings, rr.weights.tok_embeddings, wbytes);
+        if (!st.ok()) { (void)res->shutdown(); return st; }
+        st = upload_vector(*rr.arena, rr.stream, ckpt.final_norm, rr.weights.final_norm, wbytes);
+        if (!st.ok()) { (void)res->shutdown(); return st; }
+        if (cfg.wide_residual.enabled) {
+            st = upload_vector(*rr.arena, rr.stream, ckpt.wide_readout_logit, rr.weights.wide_readout_logit, wbytes);
+            if (!st.ok()) { (void)res->shutdown(); return st; }
+        }
+        st = upload_matrix(*rr.arena, rr.stream, ckpt.output_weight, rr.weights.output_weight, wbytes);
+        if (!st.ok()) { (void)res->shutdown(); return st; }
+
+        rr.weights.blocks.resize(ckpt.blocks.size());
+        for (std::size_t bi = 0u; bi < ckpt.blocks.size(); ++bi) {
+            const auto& hb = ckpt.blocks[bi];
+            auto& db = rr.weights.blocks[bi];
+            db.spec = hb.spec;
+            if (hb.spec.mixer == MixerKind::Gdp) {
+                st = upload_vector(*rr.arena, rr.stream, hb.gdp.attention_norm, db.gdp.attention_norm, wbytes);
+                if (!st.ok()) { (void)res->shutdown(); return st; }
+                if (cfg.wide_residual.enabled) {
+                    st = upload_wide_conn(*rr.arena, rr.stream, hb.gdp.connection, db.gdp.connection, wbytes);
+                    if (!st.ok()) { (void)res->shutdown(); return st; }
+                }
+                st = upload_matrix(*rr.arena, rr.stream, hb.gdp.wq, db.gdp.wq, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_matrix(*rr.arena, rr.stream, hb.gdp.wk, db.gdp.wk, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_matrix(*rr.arena, rr.stream, hb.gdp.wv, db.gdp.wv, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_matrix(*rr.arena, rr.stream, hb.gdp.wo, db.gdp.wo, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_matrix(*rr.arena, rr.stream, hb.gdp.wo_gate, db.gdp.wo_gate, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_matrix(*rr.arena, rr.stream, hb.gdp.w_beta, db.gdp.w_beta, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_matrix(*rr.arena, rr.stream, hb.gdp.w_decay, db.gdp.w_decay, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_matrix(*rr.arena, rr.stream, hb.gdp.q_conv1d, db.gdp.q_conv1d, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_matrix(*rr.arena, rr.stream, hb.gdp.k_conv1d, db.gdp.k_conv1d, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_matrix(*rr.arena, rr.stream, hb.gdp.v_conv1d, db.gdp.v_conv1d, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_vector(*rr.arena, rr.stream, hb.gdp.a_log, db.gdp.a_log, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_vector(*rr.arena, rr.stream, hb.gdp.dt_bias, db.gdp.dt_bias, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_vector(*rr.arena, rr.stream, hb.gdp.o_norm, db.gdp.o_norm, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+            } else if (hb.spec.mixer == MixerKind::SparseMqa) {
+                st = upload_vector(*rr.arena, rr.stream, hb.attn.attention_norm, db.attn.attention_norm, wbytes);
+                if (!st.ok()) { (void)res->shutdown(); return st; }
+                if (cfg.wide_residual.enabled) {
+                    st = upload_wide_conn(*rr.arena, rr.stream, hb.attn.connection, db.attn.connection, wbytes);
+                    if (!st.ok()) { (void)res->shutdown(); return st; }
+                }
+                st = upload_matrix(*rr.arena, rr.stream, hb.attn.wq, db.attn.wq, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_matrix(*rr.arena, rr.stream, hb.attn.wk, db.attn.wk, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_matrix(*rr.arena, rr.stream, hb.attn.wv, db.attn.wv, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_matrix(*rr.arena, rr.stream, hb.attn.wo, db.attn.wo, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                db.attn.has_indexer = hb.attn.has_indexer;
+                if (hb.attn.has_indexer) {
+                    st = upload_vector(*rr.arena, rr.stream, hb.attn.indexer.q_input_norm_weight, db.attn.indexer.q_input_norm_weight, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    st = upload_vector(*rr.arena, rr.stream, hb.attn.indexer.q_input_norm_bias, db.attn.indexer.q_input_norm_bias, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    st = upload_matrix(*rr.arena, rr.stream, hb.attn.indexer.wq_b, db.attn.indexer.wq_b, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    st = upload_matrix(*rr.arena, rr.stream, hb.attn.indexer.wk, db.attn.indexer.wk, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    st = upload_vector(*rr.arena, rr.stream, hb.attn.indexer.k_norm_weight, db.attn.indexer.k_norm_weight, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    st = upload_vector(*rr.arena, rr.stream, hb.attn.indexer.k_norm_bias, db.attn.indexer.k_norm_bias, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    st = upload_matrix(*rr.arena, rr.stream, hb.attn.indexer.weights_proj, db.attn.indexer.weights_proj, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                }
+            }
+
+            if (hb.spec.ffn == FfnKind::Dense) {
+                st = upload_vector(*rr.arena, rr.stream, hb.dense_ffn.ffn_norm, db.dense_ffn.ffn_norm, wbytes);
+                if (!st.ok()) { (void)res->shutdown(); return st; }
+                if (cfg.wide_residual.enabled) {
+                    st = upload_wide_conn(*rr.arena, rr.stream, hb.dense_ffn.connection, db.dense_ffn.connection, wbytes);
+                    if (!st.ok()) { (void)res->shutdown(); return st; }
+                }
+                st = upload_matrix(*rr.arena, rr.stream, hb.dense_ffn.w1, db.dense_ffn.w1, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_matrix(*rr.arena, rr.stream, hb.dense_ffn.w2, db.dense_ffn.w2, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+            } else if (hb.spec.ffn == FfnKind::LatentMoE || hb.spec.ffn == FfnKind::LatentShortcutMoE) {
+                st = upload_vector(*rr.arena, rr.stream, hb.moe.ffn_norm, db.moe.ffn_norm, wbytes);
+                if (!st.ok()) { (void)res->shutdown(); return st; }
+                if (cfg.wide_residual.enabled) {
+                    st = upload_wide_conn(*rr.arena, rr.stream, hb.moe.connection, db.moe.connection, wbytes);
+                    if (!st.ok()) { (void)res->shutdown(); return st; }
+                }
+                db.moe.has_shortcut = hb.moe.has_shortcut;
+                if (hb.moe.has_shortcut) {
+                    if (cfg.wide_residual.enabled) {
+                        st = upload_vector(*rr.arena, rr.stream, hb.moe.shortcut_reader_logit, db.moe.shortcut_reader_logit, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    }
+                    st = upload_vector(*rr.arena, rr.stream, hb.moe.shortcut_pre_norm, db.moe.shortcut_pre_norm, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                }
+                st = upload_matrix(*rr.arena, rr.stream, hb.moe.gate, db.moe.gate, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                if (cfg.moe.use_load_balancing_bias) {
+                    st = upload_vector(*rr.arena, rr.stream, hb.moe.router_biases, db.moe.router_biases, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                }
+                st = upload_matrix(*rr.arena, rr.stream, hb.moe.down_proj, db.moe.down_proj, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                if (cfg.moe.expert_latent_rms_norm) {
+                    st = upload_vector(*rr.arena, rr.stream, hb.moe.latent_norm, db.moe.latent_norm, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                }
+                st = upload_matrix(*rr.arena, rr.stream, hb.moe.up_proj, db.moe.up_proj, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_matrix(*rr.arena, rr.stream, hb.moe.shared_w1, db.moe.shared_w1, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_matrix(*rr.arena, rr.stream, hb.moe.shared_w2, db.moe.shared_w2, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                db.moe.routed.format = hb.moe.routed.format;
+                st = upload_mxfp4_plane(*rr.arena, rr.stream, hb.moe.routed.w1_mxfp4, db.moe.routed.w1_mxfp4, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                st = upload_mxfp4_plane(*rr.arena, rr.stream, hb.moe.routed.w2_mxfp4, db.moe.routed.w2_mxfp4, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+            }
+        }
+
+        st = allocate_state_pool(cfg, tp, *rr.arena, options.max_seq_len, options.force_bf16_kv, rr.state);
+        if (!st.ok()) { (void)res->shutdown(); return st; }
+        st = allocate_workspace(cfg, tp, *rr.arena, options.max_seq_len, options.max_batch_rows, rr.ws);
+        if (!st.ok()) { (void)res->shutdown(); return st; }
+
+        if (tp_size > 1u) {
+            const std::size_t stage_elems =
+                static_cast<std::size_t>(options.max_batch_rows) *
+                std::max<std::size_t>(cfg.dim, cfg.moe.expert_latent_dim);
+            void* p2p_ptr = nullptr;
+            const hipError_t perr = hipMalloc(&p2p_ptr, stage_elems * sizeof(bf16_t));
+            if (perr != hipSuccess) {
+                (void)res->shutdown();
+                return Status::hip_error("mistral5: hipMalloc p2p_comm_buf failed",
+                                         hipGetErrorString(perr), __FILE__, __LINE__);
+            }
+            res->p2p_comm_bufs[r] = static_cast<bf16_t*>(p2p_ptr);
+
+            void* hp = nullptr;
+            const hipError_t herr = hipHostMalloc(&hp, stage_elems * sizeof(bf16_t), hipHostMallocDefault);
+            if (herr != hipSuccess) {
+                (void)res->shutdown();
+                return Status::hip_error("mistral5: hipHostMalloc failed",
+                                         hipGetErrorString(herr), __FILE__, __LINE__);
+            }
+            res->host_reduce_staging[r] = static_cast<bf16_t*>(hp);
+        }
+
+        const hipError_t sync_err = hipStreamSynchronize(rr.stream);
+        if (sync_err != hipSuccess) {
+            (void)res->shutdown();
+            return Status::hip_error("mistral5: upload sync failed",
+                                     hipGetErrorString(sync_err), __FILE__, __LINE__);
+        }
+    }
+
+    if (tp_size > 1u) {
+        bool all_p2p = true;
+        for (std::uint32_t a = 0u; a < tp_size && all_p2p; ++a) {
+            for (std::uint32_t b = 0u; b < tp_size; ++b) {
+                if (a == b) continue;
+                int can = 0;
+                if (hipDeviceCanAccessPeer(&can, devs[a], devs[b]) != hipSuccess || can == 0) {
+                    all_p2p = false;
+                    break;
+                }
+            }
+        }
+        if (all_p2p) {
+            for (std::uint32_t a = 0u; a < tp_size; ++a) {
+                auto guard = gpu::ScopedDevice::create(devs[a]);
+                if (!guard.ok()) {
+                    all_p2p = false;
+                    break;
+                }
+                for (std::uint32_t b = 0u; b < tp_size; ++b) {
+                    if (a == b) continue;
+                    const hipError_t perr = hipDeviceEnablePeerAccess(devs[b], 0);
+                    if (perr != hipSuccess && perr != hipErrorPeerAccessAlreadyEnabled) {
+                        all_p2p = false;
+                    }
+                }
+            }
+        }
+        res->p2p_enabled = all_p2p && probe_p2p_reduce(*res);
+    }
+
+    Status rst = res->reset_state();
+    if (!rst.ok()) {
+        (void)res->shutdown();
+        return rst;
+    }
+    return res;
+}
+
+Status Residency::reset_state() {
+    for (auto& rr : ranks) {
+        auto guard = gpu::ScopedDevice::create(rr.device_id);
+        if (!guard.ok()) return guard.status();
+        rr.state.seq_len = 0u;
+        if (config.gdp.enabled) {
+            const std::size_t ssm_bytes =
+                static_cast<std::size_t>(rr.tp.local_gdp_v_heads) *
+                config.gdp.v_head_dim * config.gdp.qk_head_dim * sizeof(float);
+            const std::uint32_t hist = config.gdp.conv_kernel_size > 1u ? (config.gdp.conv_kernel_size - 1u) : 1u;
+            const std::size_t q_bytes =
+                static_cast<std::size_t>(rr.tp.local_gdp_qk_heads) * config.gdp.qk_head_dim * hist * sizeof(bf16_t);
+            const std::size_t k_bytes = q_bytes * config.gdp.num_householder;
+            const std::size_t v_bytes =
+                static_cast<std::size_t>(rr.tp.local_gdp_v_heads) * config.gdp.v_head_dim * config.gdp.num_householder * hist * sizeof(bf16_t);
+            for (std::size_t i = 0u; i < rr.state.gdp_ssm_states.size(); ++i) {
+                if (hipMemsetAsync(rr.state.gdp_ssm_states[i], 0, ssm_bytes, rr.stream) != hipSuccess ||
+                    hipMemsetAsync(rr.state.gdp_q_conv_states[i], 0, q_bytes, rr.stream) != hipSuccess ||
+                    hipMemsetAsync(rr.state.gdp_k_conv_states[i], 0, k_bytes, rr.stream) != hipSuccess ||
+                    hipMemsetAsync(rr.state.gdp_v_conv_states[i], 0, v_bytes, rr.stream) != hipSuccess) {
+                    return Status::hip_error("mistral5: gdp state reset failed", "hipMemsetAsync", __FILE__, __LINE__);
+                }
+            }
+        }
+        const hipError_t sync_err = hipStreamSynchronize(rr.stream);
+        if (sync_err != hipSuccess) {
+            return Status::hip_error("mistral5: reset_state sync failed",
+                                     hipGetErrorString(sync_err), __FILE__, __LINE__);
+        }
+    }
+    return Status::make_ok();
+}
+
+Status Residency::shutdown() noexcept {
+    Status first_err = Status::make_ok();
+    for (auto& rr : ranks) {
+        if (!rr.stream) continue;
+        hipError_t err = hipSetDevice(rr.device_id);
+        if (err == hipSuccess) err = hipStreamSynchronize(rr.stream);
+        if (err != hipSuccess && first_err.ok()) {
+            first_err = Status::hip_error("mistral5: stream drain failed",
+                                          hipGetErrorString(err), __FILE__, __LINE__);
+        }
+    }
+    for (std::size_t r = 0u; r < p2p_comm_bufs.size(); ++r) {
+        if (p2p_comm_bufs[r] != nullptr) {
+            if (r < ranks.size()) {
+                (void)hipSetDevice(ranks[r].device_id);
+            }
+            const hipError_t err = hipFree(p2p_comm_bufs[r]);
+            if (err != hipSuccess && first_err.ok()) {
+                first_err = Status::hip_error("mistral5: hipFree p2p_comm_buf failed",
+                                              hipGetErrorString(err), __FILE__, __LINE__);
+            }
+            p2p_comm_bufs[r] = nullptr;
+        }
+    }
+    p2p_comm_bufs.clear();
+
+    for (auto*& hp : host_reduce_staging) {
+        if (hp != nullptr) {
+            const hipError_t err = hipHostFree(hp);
+            if (err != hipSuccess && first_err.ok()) {
+                first_err = Status::hip_error("mistral5: hipHostFree failed",
+                                              hipGetErrorString(err), __FILE__, __LINE__);
+            }
+            hp = nullptr;
+        }
+    }
+    host_reduce_staging.clear();
+
+    for (auto& rr : ranks) {
+        if (!rr.stream && !rr.arena) continue;
+        (void)hipSetDevice(rr.device_id);
+        if (rr.stream != nullptr) {
+            const hipError_t err = hipStreamDestroy(rr.stream);
+            if (err != hipSuccess && first_err.ok()) {
+                first_err = Status::hip_error("mistral5: hipStreamDestroy failed",
+                                              hipGetErrorString(err), __FILE__, __LINE__);
+            }
+            rr.stream = nullptr;
+        }
+        if (rr.arena != nullptr) {
+            const Status st = rr.arena->shutdown();
+            if (!st.ok() && first_err.ok()) first_err = st;
+            rr.arena.reset();
+        }
+    }
+    ranks.clear();
+    return first_err;
+}
+
+Residency::~Residency() {
+    (void)shutdown();
+}
+
+}

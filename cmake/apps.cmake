@@ -18,6 +18,7 @@ else()
 add_executable(shelf-compute
     src/apps/compute/hy4_compute.cpp
     src/apps/compute/inkling2_compute.cpp
+    src/apps/compute/mistral5_compute.cpp
     src/apps/compute/main.hip
     src/apps/compute/compute_cli.cpp
     src/apps/compute/single_request.hip
@@ -27,7 +28,7 @@ shelf_set_rocm_rpath(shelf-compute)
 target_compile_features(shelf-compute PRIVATE cxx_std_20)
 target_include_directories(shelf-compute SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 target_include_directories(shelf-compute PRIVATE "${CMAKE_SOURCE_DIR}/src")
-target_link_libraries(shelf-compute PRIVATE shelf_engine shelf_hy4_model)
+target_link_libraries(shelf-compute PRIVATE shelf_engine shelf_hy4_model shelf_mistral5_model)
 shelf_set_hip_archs(shelf-compute)
 endif()
 
@@ -69,6 +70,7 @@ add_custom_command(
         "${SHELF_CHAT_DIR}/__init__.py"
         "${SHELF_CHAT_DIR}/codec.py"
         "${SHELF_CHAT_DIR}/reasoning.py"
+        "${SHELF_CHAT_DIR}/tekken.py"
     COMMENT "Staging shelf-server"
 )
 add_custom_target(shelf-server-stage ALL DEPENDS "${SHELF_SERVER_TARGET}")

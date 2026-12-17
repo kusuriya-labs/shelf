@@ -500,6 +500,8 @@ target_sources(test_architecture_boundaries PRIVATE
     unit/architecture/source_scan.cpp
     unit/architecture/target_graph.cpp
 )
+shelf_add_test(NAME test_mistral5_cpu SOURCE unit/test_mistral5_cpu.cpp LABELS "cpu;required" TIMEOUT 120 LIBRARIES shelf_models shelf_mistral5_model shelf_io shelf_quant_reference)
+target_include_directories(test_mistral5_cpu SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 shelf_add_test(NAME test_gpu_mcu_chain_contract SOURCE unit/test_gpu_mcu_chain_contract.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_gpu_mcu)
 shelf_add_test(NAME test_gpu_mcu_in_wgp_sampling_cpu SOURCE unit/test_gpu_mcu_in_wgp_sampling_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_gpu_mcu)
 shelf_add_test(NAME test_gpu_mcu_in_wgp_sampling_gpu SOURCE unit/test_gpu_mcu_in_wgp_sampling_gpu.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_gpu_mcu)

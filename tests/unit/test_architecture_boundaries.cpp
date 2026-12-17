@@ -12,7 +12,7 @@ int main() {
         scan_clean(dir, {"qwen35", "Qwen35", "shelf/models/qwen35", "shelf/models/qwen",
                          "qwen_hybrid", "QwenHybrid", "declared_model_type",
                          "declared_text_model_type", "hy4_flash", "shelf_hy4_",
-                         "Hy4Expert", "Hy4Route"});
+                         "Hy4Expert", "Hy4Route", "mistral5", "shelf_mistral5_"});
     }
 
     const std::vector<fs::path> generic_dirs = {
@@ -25,7 +25,8 @@ int main() {
     };
     for (const auto& dir : generic_dirs) {
         scan_clean(dir, {"qwen35", "Qwen35", "shelf/models/qwen",
-                         "hy4_flash", "shelf_hy4_", "Hy4Expert", "Hy4Route"});
+                         "hy4_flash", "shelf_hy4_", "Hy4Expert", "Hy4Route",
+                         "mistral5", "shelf_mistral5_"});
     }
     for (const auto& dir : {root / "include/shelf/inference",
                             root / "src/shelf/inference"}) {
@@ -33,7 +34,10 @@ int main() {
                          "declared_model_type", "declared_text_model_type"});
     }
 
-    for (const auto& dir : {root / "src/shelf/kernels/hy4_flash", root / "include/shelf/kernels/hy4_flash"}) {
+    for (const auto& dir : {root / "src/shelf/kernels/hy4_flash",
+                            root / "include/shelf/kernels/hy4_flash",
+                            root / "src/shelf/kernels/mistral5",
+                            root / "include/shelf/kernels/mistral5"}) {
         if (fs::exists(dir)) fail(dir.string() + " must be model-local");
         else ++context.passed;
     }

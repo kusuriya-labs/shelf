@@ -658,6 +658,32 @@ shelf_embed_gpu_mcu_worker_hsaco(
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
 )
 
+add_library(shelf_mistral5_model STATIC
+    src/shelf/models/mistral5/config.cpp
+    src/shelf/models/mistral5/checkpoint.cpp
+    src/shelf/models/mistral5/residency.cpp
+    src/shelf/models/mistral5/ops.hip
+    src/shelf/models/mistral5/gdp.hip
+    src/shelf/models/mistral5/dsa.hip
+    src/shelf/models/mistral5/moe.hip
+    src/shelf/models/mistral5/tp_team.hip
+    src/shelf/models/mistral5/backend.cpp
+    src/shelf/models/mistral5/reference_cpu.cpp
+)
+target_compile_features(shelf_mistral5_model PRIVATE cxx_std_20)
+target_include_directories(shelf_mistral5_model PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(shelf_mistral5_model SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
+target_link_libraries(shelf_mistral5_model PUBLIC
+    shelf_core
+    shelf_io
+    shelf_gpu
+    shelf_quant_reference
+    shelf_kernels_optimized
+    shelf_runtime
+)
+target_compile_options(shelf_mistral5_model PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+shelf_set_hip_archs(shelf_mistral5_model)
+
 # Model weight loading entry for the qwen35 family: the one place that links both the
 # dense and the MoE loaders and picks between them.
 add_library(shelf_models STATIC
@@ -695,7 +721,7 @@ target_compile_features(shelf_models PRIVATE cxx_std_20)
 target_include_directories(shelf_models PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_models PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(shelf_models SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_models PUBLIC shelf_moe shelf_qwen35 shelf_qwen35_runtime shelf_qwen4 shelf_hy4_model shelf_gpu)
+target_link_libraries(shelf_models PUBLIC shelf_moe shelf_qwen35 shelf_qwen35_runtime shelf_qwen4 shelf_hy4_model shelf_mistral5_model shelf_gpu)
 target_compile_options(shelf_models PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type -Werror=switch)
 shelf_set_hip_archs(shelf_models)
 

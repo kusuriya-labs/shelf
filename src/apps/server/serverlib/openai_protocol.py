@@ -435,6 +435,7 @@ def parse_post_thinking(
 def parse_reasoning_effort(
     body: dict,
     supported_efforts: tuple[str, ...] = REASONING_EFFORTS,
+    default_effort: str = DEFAULT_REASONING_EFFORT,
 ) -> tuple[str, bool]:
     """Return ``(effort, explicitly_requested)``.
 
@@ -442,7 +443,7 @@ def parse_reasoning_effort(
     """
     value = body.get("reasoning_effort")
     if value is None:
-        return DEFAULT_REASONING_EFFORT, False
+        return default_effort, False
     expected = ", ".join(supported_efforts)
     if isinstance(value, bool) or not isinstance(value, str):
         raise OpenAIProtocolError(
@@ -584,7 +585,10 @@ def parse_chat_request(body: Any,
                        *,
                        inference_budget_tokens: int = DEFAULT_MAX_NEW_TOKENS,
                        supported_efforts: tuple[str, ...] = REASONING_EFFORTS,
-                       default_presence_penalty: float = 0.0) -> ChatRequest:
+                       default_presence_penalty: float = 0.0,
+                       default_min_p: float = 0.0,
+                       default_temperature: float = 0.0,
+                       default_reasoning_effort: str = DEFAULT_REASONING_EFFORT) -> ChatRequest:
     if not isinstance(body, dict):
         raise OpenAIProtocolError("request body must be a JSON object")
 
@@ -628,11 +632,11 @@ def parse_chat_request(body: Any,
                 raise OpenAIProtocolError("invalid function name", param="tool_choice")
     max_new_tokens = _max_new_tokens(body, inference_budget_tokens)
 
-    temperature = _number(body, "temperature", 0.0, low=0.0)
+    temperature = _number(body, "temperature", default_temperature, low=0.0)
     top_p = _number(body, "top_p", 1.0, low=0.0, high=1.0)
     if top_p == 0.0:
         raise OpenAIProtocolError("top_p must be > 0", param="top_p")
-    min_p = _number(body, "min_p", 0.0, low=0.0, high=1.0)
+    min_p = _number(body, "min_p", default_min_p, low=0.0, high=1.0)
     presence_penalty_given = "presence_penalty" in body and body["presence_penalty"] is not None
     presence_penalty = _presence_penalty(body, default_presence_penalty)
     top_k = _integer(body, "top_k", 0, low=0, high=(1 << 32) - 1)
@@ -694,7 +698,9 @@ def parse_chat_request(body: Any,
     )
     reasoning_close_mode = parse_reasoning_close_mode(body)
     reasoning_effort, effort_given = parse_reasoning_effort(
-        body, supported_efforts=supported_efforts)
+        body,
+        supported_efforts=supported_efforts,
+        default_effort=default_reasoning_effort)
     if effort_given and not enable_thinking:
         raise OpenAIProtocolError(
             "reasoning_effort cannot be combined with "

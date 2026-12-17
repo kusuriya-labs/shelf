@@ -1,0 +1,471 @@
+#include <shelf/models/mistral5/ops.h>
+
+#include <shelf/kernels/optimized/linear/bf16.h>
+
+#include <cmath>
+#include <cstdint>
+
+namespace shelf::mistral5 {
+namespace {
+
+__device__ __forceinline__ float bf16_to_f32_dev(bf16_t v) {
+    const std::uint32_t bits = static_cast<std::uint32_t>(v.data) << 16u;
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ bf16_t f32_to_bf16_dev(float x) {
+    const std::uint32_t bits = __float_as_uint(x);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return bf16_t{static_cast<std::uint16_t>((bits >> 16u) | 0x0040u)};
+    }
+    const std::uint32_t lsb = (bits >> 16u) & 1u;
+    const std::uint32_t rounded = bits + 0x7fffu + lsb;
+    return bf16_t{static_cast<std::uint16_t>(rounded >> 16u)};
+}
+
+__device__ __forceinline__ float sigmoid_dev(float x) {
+    return 1.0f / (1.0f + __expf(-x));
+}
+
+__device__ __forceinline__ float wave32_sum(float x) {
+    x += __shfl_xor(x, 16, 32);
+    x += __shfl_xor(x, 8, 32);
+    x += __shfl_xor(x, 4, 32);
+    x += __shfl_xor(x, 2, 32);
+    x += __shfl_xor(x, 1, 32);
+    return x;
+}
+
+__device__ __forceinline__ float block256_sum(float x, float* smem) {
+    x = wave32_sum(x);
+    const std::uint32_t wid = threadIdx.x >> 5u;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    if (lane == 0u) smem[wid] = x;
+    __syncthreads();
+    float total = 0.0f;
+    if (wid == 0u) {
+        total = (lane < 8u) ? smem[lane] : 0.0f;
+        total = wave32_sum(total);
+        if (lane == 0u) smem[0] = total;
+    }
+    __syncthreads();
+    return smem[0];
+}
+
+__global__ void __launch_bounds__(256) mistral5_embed_replicate_kernel(
+    const bf16_t* __restrict__ tok_embeddings,
+    const std::int32_t* __restrict__ token_ids,
+    float* __restrict__ residual_streams,
+    std::uint32_t dim,
+    std::uint32_t num_streams) {
+    const std::uint32_t row = blockIdx.y;
+    const std::uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= dim) return;
+    const std::int32_t tid = token_ids[row];
+    const float val = bf16_to_f32_dev(tok_embeddings[static_cast<std::size_t>(tid) * dim + d]);
+    float* dst = residual_streams + static_cast<std::size_t>(row) * num_streams * dim;
+    for (std::uint32_t s = 0u; s < num_streams; ++s) {
+        dst[static_cast<std::size_t>(s) * dim + d] = val;
+    }
+}
+
+__global__ void __launch_bounds__(256) mistral5_wr_read_rms_kernel(
+    const float* __restrict__ residual_streams,
+    const float* __restrict__ read_logit,
+    const bf16_t* __restrict__ norm_weight,
+    bf16_t* __restrict__ output,
+    std::uint32_t dim,
+    std::uint32_t num_streams,
+    float eps) {
+    __shared__ float s_reduce[8];
+    __shared__ float s_factors[8];
+    const std::uint32_t row = blockIdx.x;
+    if (threadIdx.x < num_streams && threadIdx.x < 8u) {
+        s_factors[threadIdx.x] = sigmoid_dev(read_logit[threadIdx.x]);
+    }
+    __syncthreads();
+
+    const float* row_streams = residual_streams + static_cast<std::size_t>(row) * num_streams * dim;
+    float sum_sq = 0.0f;
+    for (std::uint32_t d = threadIdx.x; d < dim; d += blockDim.x) {
+        float mix = 0.0f;
+        for (std::uint32_t s = 0u; s < num_streams; ++s) {
+            mix += s_factors[s] * row_streams[static_cast<std::size_t>(s) * dim + d];
+        }
+        const float x = bf16_to_f32_dev(f32_to_bf16_dev(mix));
+        sum_sq += x * x;
+    }
+    const float total_sq = block256_sum(sum_sq, s_reduce);
+    const float inv_rms = rsqrtf(total_sq / static_cast<float>(dim) + eps);
+
+    bf16_t* dst = output + static_cast<std::size_t>(row) * dim;
+    for (std::uint32_t d = threadIdx.x; d < dim; d += blockDim.x) {
+        float mix = 0.0f;
+        for (std::uint32_t s = 0u; s < num_streams; ++s) {
+            mix += s_factors[s] * row_streams[static_cast<std::size_t>(s) * dim + d];
+        }
+        const float x = bf16_to_f32_dev(f32_to_bf16_dev(mix));
+        const float w = bf16_to_f32_dev(norm_weight[d]);
+        dst[d] = f32_to_bf16_dev(x * inv_rms * w);
+    }
+}
+
+__global__ void __launch_bounds__(256) mistral5_wr_write_kernel(
+    float* __restrict__ residual_streams,
+    const bf16_t* __restrict__ update,
+    const bf16_t* __restrict__ extra_update,
+    const float* __restrict__ write_logit,
+    const float* __restrict__ retention_logit,
+    float max_forget,
+    std::uint32_t dim,
+    std::uint32_t num_streams) {
+    __shared__ float s_write[8];
+    __shared__ float s_ret[8];
+    if (threadIdx.x < num_streams && threadIdx.x < 8u) {
+        s_write[threadIdx.x] = 2.0f * sigmoid_dev(write_logit[threadIdx.x]);
+        s_ret[threadIdx.x] = 1.0f - max_forget * sigmoid_dev(-retention_logit[threadIdx.x]);
+    }
+    __syncthreads();
+
+    const std::uint32_t row = blockIdx.y;
+    const std::uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= dim) return;
+    const std::size_t u_idx = static_cast<std::size_t>(row) * dim + d;
+    float u = bf16_to_f32_dev(update[u_idx]);
+    if (extra_update != nullptr) {
+        u = bf16_to_f32_dev(f32_to_bf16_dev(u + bf16_to_f32_dev(extra_update[u_idx])));
+    }
+    float* dst = residual_streams + static_cast<std::size_t>(row) * num_streams * dim;
+    for (std::uint32_t s = 0u; s < num_streams; ++s) {
+        const std::size_t idx = static_cast<std::size_t>(s) * dim + d;
+        dst[idx] = dst[idx] * s_ret[s] + u * s_write[s];
+    }
+}
+
+__global__ void __launch_bounds__(256) mistral5_rmsnorm_bf16_kernel(
+    const bf16_t* __restrict__ input,
+    const bf16_t* __restrict__ weight,
+    bf16_t* __restrict__ output,
+    std::uint32_t dim,
+    float eps) {
+    __shared__ float s_reduce[8];
+    const std::uint32_t row = blockIdx.x;
+    const bf16_t* src = input + static_cast<std::size_t>(row) * dim;
+    float sum_sq = 0.0f;
+    for (std::uint32_t d = threadIdx.x; d < dim; d += blockDim.x) {
+        const float x = bf16_to_f32_dev(src[d]);
+        sum_sq += x * x;
+    }
+    const float inv_rms = rsqrtf(block256_sum(sum_sq, s_reduce) / static_cast<float>(dim) + eps);
+    bf16_t* dst = output + static_cast<std::size_t>(row) * dim;
+    for (std::uint32_t d = threadIdx.x; d < dim; d += blockDim.x) {
+        const float x = bf16_to_f32_dev(src[d]);
+        const float w = bf16_to_f32_dev(weight[d]);
+        dst[d] = f32_to_bf16_dev(x * inv_rms * w);
+    }
+}
+
+__global__ void __launch_bounds__(256) mistral5_layernorm_bf16_kernel(
+    const bf16_t* __restrict__ input,
+    const bf16_t* __restrict__ weight,
+    const bf16_t* __restrict__ bias,
+    bf16_t* __restrict__ output,
+    std::uint32_t dim,
+    float eps) {
+    __shared__ float s_reduce[8];
+    const std::uint32_t row = blockIdx.x;
+    const bf16_t* src = input + static_cast<std::size_t>(row) * dim;
+    float sum = 0.0f;
+    for (std::uint32_t d = threadIdx.x; d < dim; d += blockDim.x) {
+        sum += bf16_to_f32_dev(src[d]);
+    }
+    const float mean = block256_sum(sum, s_reduce) / static_cast<float>(dim);
+    __syncthreads();
+    float var_sum = 0.0f;
+    for (std::uint32_t d = threadIdx.x; d < dim; d += blockDim.x) {
+        const float diff = bf16_to_f32_dev(src[d]) - mean;
+        var_sum += diff * diff;
+    }
+    const float inv_std = rsqrtf(block256_sum(var_sum, s_reduce) / static_cast<float>(dim) + eps);
+    bf16_t* dst = output + static_cast<std::size_t>(row) * dim;
+    for (std::uint32_t d = threadIdx.x; d < dim; d += blockDim.x) {
+        const float x = bf16_to_f32_dev(src[d]);
+        const float w = bf16_to_f32_dev(weight[d]);
+        const float b = bf16_to_f32_dev(bias[d]);
+        dst[d] = f32_to_bf16_dev((x - mean) * inv_std * w + b);
+    }
+}
+
+__global__ void __launch_bounds__(256) mistral5_clamped_relu2_bf16_kernel(
+    const bf16_t* __restrict__ input,
+    bf16_t* __restrict__ output,
+    std::uint64_t num_elements,
+    float clamp_scale,
+    float inv_clamp_scale) {
+    const std::uint64_t idx = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= num_elements) return;
+    const float x = bf16_to_f32_dev(input[idx]);
+    const float clamped = clamp_scale * tanhf(x * inv_clamp_scale);
+    const float r = clamped > 0.0f ? clamped : 0.0f;
+    output[idx] = f32_to_bf16_dev(r * r);
+}
+
+__global__ void __launch_bounds__(256) mistral5_add_bf16_kernel(
+    const bf16_t* __restrict__ a,
+    const bf16_t* __restrict__ b,
+    bf16_t* __restrict__ output,
+    std::uint64_t num_elements) {
+    const std::uint64_t idx = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= num_elements) return;
+    output[idx] = f32_to_bf16_dev(bf16_to_f32_dev(a[idx]) + bf16_to_f32_dev(b[idx]));
+}
+
+__global__ void __launch_bounds__(256) mistral5_bf16_linear_generic_kernel(
+    const bf16_t* __restrict__ weight,
+    const bf16_t* __restrict__ input,
+    void* __restrict__ output,
+    std::uint32_t output_f32,
+    std::uint32_t out_features,
+    std::uint32_t in_features) {
+    const std::uint32_t row = blockIdx.y;
+    const std::uint32_t wave = threadIdx.x >> 5u;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint32_t col = blockIdx.x * 8u + wave;
+    if (col >= out_features) return;
+    const bf16_t* x_row = input + static_cast<std::size_t>(row) * in_features;
+    const bf16_t* w_row = weight + static_cast<std::size_t>(col) * in_features;
+    float acc = 0.0f;
+    for (std::uint32_t k = lane; k < in_features; k += 32u) {
+        acc += bf16_to_f32_dev(x_row[k]) * bf16_to_f32_dev(w_row[k]);
+    }
+    acc = wave32_sum(acc);
+    if (lane == 0u) {
+        const std::size_t out_idx = static_cast<std::size_t>(row) * out_features + col;
+        if (output_f32 != 0u) {
+            static_cast<float*>(output)[out_idx] = acc;
+        } else {
+            static_cast<bf16_t*>(output)[out_idx] = f32_to_bf16_dev(acc);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) mistral5_argmax_f32_kernel(
+    const float* __restrict__ logits,
+    float* __restrict__ out_vals,
+    std::int32_t* __restrict__ out_ids,
+    std::uint32_t local_vocab,
+    std::uint32_t vocab_offset) {
+    __shared__ float s_val[8];
+    __shared__ std::int32_t s_id[8];
+    const std::uint32_t row = blockIdx.x;
+    const float* row_ptr = logits + static_cast<std::size_t>(row) * local_vocab;
+
+    float best_v = -3.402823466e+38f;
+    std::int32_t best_i = 0;
+    for (std::uint32_t i = threadIdx.x; i < local_vocab; i += blockDim.x) {
+        const float v = row_ptr[i];
+        const std::int32_t gi = static_cast<std::int32_t>(vocab_offset + i);
+        if (v > best_v || (v == best_v && gi < best_i)) {
+            best_v = v;
+            best_i = gi;
+        }
+    }
+
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor(best_v, off, 32);
+        const std::int32_t oi = __shfl_xor(best_i, off, 32);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    const std::uint32_t wid = threadIdx.x >> 5u;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    if (lane == 0u) {
+        s_val[wid] = best_v;
+        s_id[wid] = best_i;
+    }
+    __syncthreads();
+    if (wid == 0u) {
+        best_v = (lane < 8u) ? s_val[lane] : -3.402823466e+38f;
+        best_i = (lane < 8u) ? s_id[lane] : 0x7fffffff;
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(best_v, off, 32);
+            const std::int32_t oi = __shfl_xor(best_i, off, 32);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0u) {
+            out_vals[row] = best_v;
+            out_ids[row] = best_i;
+        }
+    }
+}
+
+}
+
+hipError_t launch_embed_replicate(
+    const bf16_t* tok_embeddings,
+    const std::int32_t* token_ids,
+    float* residual_streams,
+    std::uint32_t rows,
+    std::uint32_t dim,
+    std::uint32_t num_streams,
+    hipStream_t stream) {
+    if (rows == 0u || dim == 0u) return hipSuccess;
+    const dim3 grid((dim + 255u) / 256u, rows, 1u);
+    hipLaunchKernelGGL(
+        mistral5_embed_replicate_kernel, grid, dim3(256u), 0u, stream,
+        tok_embeddings, token_ids, residual_streams, dim, num_streams);
+    return hipGetLastError();
+}
+
+hipError_t launch_wr_read_rms(
+    const float* residual_streams,
+    const float* read_logit,
+    const bf16_t* norm_weight,
+    bf16_t* output,
+    std::uint32_t rows,
+    std::uint32_t dim,
+    std::uint32_t num_streams,
+    float eps,
+    hipStream_t stream) {
+    if (rows == 0u || dim == 0u) return hipSuccess;
+    hipLaunchKernelGGL(
+        mistral5_wr_read_rms_kernel, dim3(rows), dim3(256u), 0u, stream,
+        residual_streams, read_logit, norm_weight, output, dim, num_streams, eps);
+    return hipGetLastError();
+}
+
+hipError_t launch_wr_write(
+    float* residual_streams,
+    const bf16_t* update,
+    const bf16_t* extra_update,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    std::uint32_t rows,
+    std::uint32_t dim,
+    std::uint32_t num_streams,
+    hipStream_t stream) {
+    if (rows == 0u || dim == 0u) return hipSuccess;
+    const dim3 grid((dim + 255u) / 256u, rows, 1u);
+    hipLaunchKernelGGL(
+        mistral5_wr_write_kernel, grid, dim3(256u), 0u, stream,
+        residual_streams, update, extra_update, write_logit, retention_logit,
+        max_forget, dim, num_streams);
+    return hipGetLastError();
+}
+
+hipError_t launch_rmsnorm_bf16(
+    const bf16_t* input,
+    const bf16_t* weight,
+    bf16_t* output,
+    std::uint32_t rows,
+    std::uint32_t dim,
+    float eps,
+    hipStream_t stream) {
+    if (rows == 0u || dim == 0u) return hipSuccess;
+    hipLaunchKernelGGL(
+        mistral5_rmsnorm_bf16_kernel, dim3(rows), dim3(256u), 0u, stream,
+        input, weight, output, dim, eps);
+    return hipGetLastError();
+}
+
+hipError_t launch_layernorm_bf16(
+    const bf16_t* input,
+    const bf16_t* weight,
+    const bf16_t* bias,
+    bf16_t* output,
+    std::uint32_t rows,
+    std::uint32_t dim,
+    float eps,
+    hipStream_t stream) {
+    if (rows == 0u || dim == 0u) return hipSuccess;
+    hipLaunchKernelGGL(
+        mistral5_layernorm_bf16_kernel, dim3(rows), dim3(256u), 0u, stream,
+        input, weight, bias, output, dim, eps);
+    return hipGetLastError();
+}
+
+hipError_t launch_clamped_relu2_bf16(
+    const bf16_t* input,
+    bf16_t* output,
+    std::uint64_t num_elements,
+    float clamp_scale,
+    hipStream_t stream) {
+    if (num_elements == 0u) return hipSuccess;
+    const std::uint32_t blocks = static_cast<std::uint32_t>((num_elements + 255u) / 256u);
+    hipLaunchKernelGGL(
+        mistral5_clamped_relu2_bf16_kernel, dim3(blocks), dim3(256u), 0u, stream,
+        input, output, num_elements, clamp_scale, 1.0f / clamp_scale);
+    return hipGetLastError();
+}
+
+hipError_t launch_add_bf16(
+    const bf16_t* a,
+    const bf16_t* b,
+    bf16_t* output,
+    std::uint64_t num_elements,
+    hipStream_t stream) {
+    if (num_elements == 0u) return hipSuccess;
+    const std::uint32_t blocks = static_cast<std::uint32_t>((num_elements + 255u) / 256u);
+    hipLaunchKernelGGL(
+        mistral5_add_bf16_kernel, dim3(blocks), dim3(256u), 0u, stream,
+        a, b, output, num_elements);
+    return hipGetLastError();
+}
+
+hipError_t launch_bf16_linear(
+    const bf16_t* weight,
+    const bf16_t* input,
+    void* output,
+    bool output_f32,
+    std::uint32_t rows,
+    std::uint32_t out_features,
+    std::uint32_t in_features,
+    hipStream_t stream) {
+    if (rows == 0u || out_features == 0u || in_features == 0u) return hipSuccess;
+    const bool aligned16 =
+        (reinterpret_cast<std::uintptr_t>(weight) % 16u == 0u) &&
+        (reinterpret_cast<std::uintptr_t>(input) % 16u == 0u);
+    if (aligned16 && (in_features % 16u == 0u) && (out_features >= 16u)) {
+        kernel::Bf16GemmConfig cfg{};
+        if (rows <= kernel::kBf16GemmExactRowsKernelMax && (in_features % 8u == 0u)) {
+            cfg.id = kernel::Bf16GemmConfigId::ExactRows;
+            cfg.exact_rows = static_cast<std::uint8_t>(rows);
+        } else if (rows >= kernel::kBf16GemmWideMinRows && (out_features % 64u == 0u)) {
+            cfg.id = kernel::Bf16GemmConfigId::WmmaWide;
+        } else {
+            cfg.id = kernel::Bf16GemmConfigId::Wmma;
+        }
+        return kernel::launch_gemm_bf16(
+            cfg, weight, input, output,
+            output_f32 ? kernel::Bf16GemmOutputDType::F32 : kernel::Bf16GemmOutputDType::BF16,
+            rows, out_features, in_features, in_features, out_features, stream);
+    }
+    const dim3 grid((out_features + 7u) / 8u, rows, 1u);
+    hipLaunchKernelGGL(
+        mistral5_bf16_linear_generic_kernel, grid, dim3(256u), 0u, stream,
+        weight, input, output, output_f32 ? 1u : 0u, out_features, in_features);
+    return hipGetLastError();
+}
+
+hipError_t launch_argmax_f32(
+    const float* logits,
+    float* out_vals,
+    std::int32_t* out_ids,
+    std::uint32_t rows,
+    std::uint32_t local_vocab,
+    std::uint32_t vocab_offset,
+    hipStream_t stream) {
+    if (rows == 0u || local_vocab == 0u) return hipSuccess;
+    hipLaunchKernelGGL(
+        mistral5_argmax_f32_kernel, dim3(rows), dim3(256u), 0u, stream,
+        logits, out_vals, out_ids, local_vocab, vocab_offset);
+    return hipGetLastError();
+}
+
+}

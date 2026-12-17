@@ -22,6 +22,7 @@ enum class ModelArchitecture : std::uint8_t {
     Plamo3,
     HunyuanDense,
     Inkling2,
+    Mistral5,
 };
 
 // How the layer's FFN is built. Resolved from the loaded structure (`num_experts`), never
@@ -41,6 +42,7 @@ enum class CheckpointContract : std::uint8_t {
     Plamo3,
     HunyuanDense,
     Inkling2,
+    Mistral5,
 };
 
 struct ModelClassification {
@@ -59,6 +61,7 @@ enum class ModelFamily : std::uint8_t {
     Plamo3,
     HunyuanDense,
     Inkling2,
+    Mistral5,
 };
 
 using LoadedModelWeights = std::variant<

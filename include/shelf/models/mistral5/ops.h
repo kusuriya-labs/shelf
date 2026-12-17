@@ -1,0 +1,96 @@
+#pragma once
+
+#include <shelf/core/memory/types.h>
+#include <shelf/models/mistral5/residency.h>
+
+#include <hip/hip_runtime.h>
+
+#include <cstdint>
+
+namespace shelf::mistral5 {
+
+hipError_t launch_embed_replicate(
+    const bf16_t* tok_embeddings,
+    const std::int32_t* token_ids,
+    float* residual_streams,
+    std::uint32_t rows,
+    std::uint32_t dim,
+    std::uint32_t num_streams,
+    hipStream_t stream);
+
+hipError_t launch_wr_read_rms(
+    const float* residual_streams,
+    const float* read_logit,
+    const bf16_t* norm_weight,
+    bf16_t* output,
+    std::uint32_t rows,
+    std::uint32_t dim,
+    std::uint32_t num_streams,
+    float eps,
+    hipStream_t stream);
+
+hipError_t launch_wr_write(
+    float* residual_streams,
+    const bf16_t* update,
+    const bf16_t* extra_update,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    std::uint32_t rows,
+    std::uint32_t dim,
+    std::uint32_t num_streams,
+    hipStream_t stream);
+
+hipError_t launch_rmsnorm_bf16(
+    const bf16_t* input,
+    const bf16_t* weight,
+    bf16_t* output,
+    std::uint32_t rows,
+    std::uint32_t dim,
+    float eps,
+    hipStream_t stream);
+
+hipError_t launch_layernorm_bf16(
+    const bf16_t* input,
+    const bf16_t* weight,
+    const bf16_t* bias,
+    bf16_t* output,
+    std::uint32_t rows,
+    std::uint32_t dim,
+    float eps,
+    hipStream_t stream);
+
+hipError_t launch_clamped_relu2_bf16(
+    const bf16_t* input,
+    bf16_t* output,
+    std::uint64_t num_elements,
+    float clamp_scale,
+    hipStream_t stream);
+
+hipError_t launch_add_bf16(
+    const bf16_t* a,
+    const bf16_t* b,
+    bf16_t* output,
+    std::uint64_t num_elements,
+    hipStream_t stream);
+
+hipError_t launch_bf16_linear(
+    const bf16_t* weight,
+    const bf16_t* input,
+    void* output,
+    bool output_f32,
+    std::uint32_t rows,
+    std::uint32_t out_features,
+    std::uint32_t in_features,
+    hipStream_t stream);
+
+hipError_t launch_argmax_f32(
+    const float* logits,
+    float* out_vals,
+    std::int32_t* out_ids,
+    std::uint32_t rows,
+    std::uint32_t local_vocab,
+    std::uint32_t vocab_offset,
+    hipStream_t stream);
+
+}

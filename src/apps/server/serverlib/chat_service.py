@@ -171,6 +171,9 @@ class ChatService:
                  supported_reasoning_efforts: Optional[tuple[str, ...]] = None,
                  reasoning_open_token: int = -1,
                  default_presence_penalty: float = 0.0,
+                 default_min_p: float = 0.0,
+                 default_temperature: float = 0.0,
+                 default_reasoning_effort: str = codec.DEFAULT_REASONING_EFFORT,
                  default_reasoning_budget_tokens: int = 0,
                  default_answer_reserve_tokens: int = DEFAULT_ANSWER_RESERVE_TOKENS,
                  default_reasoning_close_mode: str = DEFAULT_REASONING_CLOSE_MODE,
@@ -195,6 +198,9 @@ class ChatService:
         self._reasoning_close_token = reasoning_close_token
         self._supports_reasoning = bool(supports_reasoning)
         self._default_presence_penalty = float(default_presence_penalty)
+        self._default_min_p = float(default_min_p)
+        self._default_temperature = float(default_temperature)
+        self._default_reasoning_effort = str(default_reasoning_effort)
         self._default_reasoning_budget_tokens = int(default_reasoning_budget_tokens)
         self._default_answer_reserve_tokens = int(default_answer_reserve_tokens)
         self._default_reasoning_close_mode = str(default_reasoning_close_mode)
@@ -240,6 +246,18 @@ class ChatService:
     @property
     def default_presence_penalty(self) -> float:
         return self._default_presence_penalty
+
+    @property
+    def default_min_p(self) -> float:
+        return self._default_min_p
+
+    @property
+    def default_temperature(self) -> float:
+        return self._default_temperature
+
+    @property
+    def default_reasoning_effort(self) -> str:
+        return self._default_reasoning_effort
 
     @property
     def default_reasoning_budget_tokens(self) -> int:
@@ -433,6 +451,12 @@ class ChatService:
                 code="unsupported_parameter")
 
         template_kwargs = request.template_kwargs
+        if getattr(tokenizer, "_shelf_mistral5", False):
+            if (request.response_schema is not None or grammar_tools or request.post_thinking is not None
+                    or request.presence_penalty or request.reasoning_budget_tokens):
+                raise OpenAIProtocolError(
+                    "Mistral 5 は構造化出力、post_thinking、presence_penalty、思考予算に対応していません",
+                    code="unsupported_parameter")
         if getattr(tokenizer, "_shelf_hy4", False):
             if tools or request.response_schema is not None:
                 raise OpenAIProtocolError("Hy4 はテキスト生成に対応します")
