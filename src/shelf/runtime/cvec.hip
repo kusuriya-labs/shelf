@@ -1,6 +1,8 @@
 #include <shelf/runtime/cvec.h>
 #include <shelf/core/gpu/scoped_device.h>
 #include <hip/hip_runtime.h>
+#include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -8,6 +10,7 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#include <string_view>
 
 namespace shelf::cvec {
 
@@ -19,10 +22,6 @@ constexpr uint64_t kMaxGgufTensorCount = 1ull << 16;
 constexpr uint64_t kMaxGgufArrayCount = 1ull << 24;
 constexpr uint64_t kMaxTableElements = 64ull << 20;
 constexpr int kMaxGgufNestDepth = 8;
-
-bool is_ascii_digit(char c) noexcept {
-    return c >= '0' && c <= '9';
-}
 
 bool read_exact(std::ifstream& f, void* dst, size_t n) {
     return static_cast<bool>(f.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(n)));
@@ -89,21 +88,19 @@ CvecHostTable load_from_env() noexcept {
 }
 
 bool parse_layer_range(const char* spec, uint32_t& first_out, uint32_t& last_out) noexcept {
-    if (spec == nullptr || !is_ascii_digit(spec[0])) return false;
-    char* end1 = nullptr;
-    const unsigned long first = std::strtoul(spec, &end1, 10);
-    if (end1 == spec || first > UINT32_MAX) return false;
-    if (*end1 == '\0') {
-        first_out = static_cast<uint32_t>(first);
-        last_out = static_cast<uint32_t>(first);
-        return true;
+    if (spec == nullptr) return false;
+    const char* end = spec + std::strlen(spec);
+    uint32_t first = 0;
+    const auto left = std::from_chars(spec, end, first);
+    if (left.ec != std::errc{}) return false;
+    uint32_t last = first;
+    if (left.ptr != end) {
+        if (*left.ptr != ':' && *left.ptr != '-') return false;
+        const auto right = std::from_chars(left.ptr + 1, end, last);
+        if (right.ec != std::errc{} || right.ptr != end || last < first) return false;
     }
-    if ((*end1 != ':' && *end1 != '-') || !is_ascii_digit(end1[1])) return false;
-    char* end2 = nullptr;
-    const unsigned long last = std::strtoul(end1 + 1, &end2, 10);
-    if (end2 == end1 + 1 || *end2 != '\0' || last > UINT32_MAX || last < first) return false;
-    first_out = static_cast<uint32_t>(first);
-    last_out = static_cast<uint32_t>(last);
+    first_out = first;
+    last_out = last;
     return true;
 }
 
@@ -148,7 +145,6 @@ CvecHostTable load_from_file(const char* path,
 
     struct TensorEntry {
         uint32_t layer = 0;
-        uint64_t dim = 0;
         uint32_t ttype = 0;
         uint64_t offset = 0;
     };
@@ -169,22 +165,35 @@ CvecHostTable load_from_file(const char* path,
         uint32_t ttype = 0;
         uint64_t off = 0;
         if (!read_exact(f, &ttype, 4) || !read_exact(f, &off, 8)) return tbl;
-        if (name.rfind("direction.", 0) == 0 && ndims == 1u && ttype == 0u) {
-            if (!is_ascii_digit(name[10])) continue;
-            char* endp = nullptr;
-            const unsigned long parsed_layer = std::strtoul(name.c_str() + 10, &endp, 10);
-            if (endp == name.c_str() + 10 || *endp != '\0' || parsed_layer > 4096ul) continue;
-            if (dims[0] == 0ull || dims[0] > (1ull << 20)) continue;
-            const uint32_t layer = static_cast<uint32_t>(parsed_layer);
-            if (hidden == 0u) hidden = static_cast<uint32_t>(dims[0]);
-            if (dims[0] != hidden) continue;
-            entries.push_back({layer, dims[0], ttype, off});
-            if (layer > max_layer) max_layer = layer;
+        constexpr std::string_view prefix = "direction.";
+        if (!name.starts_with(prefix)) continue;
+        uint32_t layer = 0;
+        const char* end = name.data() + name.size();
+        const auto parsed = std::from_chars(name.data() + prefix.size(), end, layer);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || layer > 4096u) {
+            if (log_status) std::fprintf(stderr, "[cvec] ERROR: invalid layer at tensor %llu in %s\n",
+                                         static_cast<unsigned long long>(i), path);
+            return {};
         }
+        if (ttype != 0u && ttype != 1u && ttype != 30u) {
+            if (log_status) std::fprintf(stderr, "[cvec] ERROR: unsupported type %u for direction.%u\n",
+                                         ttype, layer);
+            return {};
+        }
+        if (ndims != 1u || dims[0] == 0u || dims[0] > (1ull << 20) ||
+            (hidden != 0u && dims[0] != hidden)) {
+            if (log_status) std::fprintf(stderr, "[cvec] ERROR: inconsistent shape for direction.%u in %s\n",
+                                         layer, path);
+            return {};
+        }
+        hidden = static_cast<uint32_t>(dims[0]);
+        if (layer < filter_first || layer > filter_last) continue;
+        entries.push_back({layer, ttype, off});
+        if (layer > max_layer) max_layer = layer;
     }
-    if (entries.empty() || hidden == 0u) {
-        if (log_status) std::fprintf(stderr, "[cvec] ERROR: no FP32 direction.<L> tensors in %s\n", path);
-        return tbl;
+    if (entries.empty()) {
+        if (log_status) std::fprintf(stderr, "[cvec] WARNING: no selected direction.<L> tensors in %s\n", path);
+        return {};
     }
 
     const std::streampos raw_pos = f.tellg();
@@ -207,20 +216,37 @@ CvecHostTable load_from_file(const char* path,
     uint32_t min_l = UINT32_MAX;
     uint32_t max_l = 0;
     std::vector<float> buf(hidden);
+    std::vector<uint16_t> packed;
+    std::vector<uint8_t> seen(tbl.num_layers);
     for (const auto& e : entries) {
-        if (e.layer < filter_first || e.layer > filter_last) continue;
+        if (seen[e.layer] && log_status) {
+            std::fprintf(stderr, "[cvec] WARNING: duplicate direction.%u, using last valid vector\n", e.layer);
+        }
+        seen[e.layer] = 1u;
         const uint64_t max_off = static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max());
         if (e.offset > max_off || data_start > max_off - e.offset) return CvecHostTable{};
         f.seekg(static_cast<std::streamoff>(data_start + e.offset), std::ios::beg);
-        if (!read_exact(f, buf.data(), static_cast<size_t>(hidden) * sizeof(float))) return CvecHostTable{};
+        if (e.ttype == 0u) {
+            if (!read_exact(f, buf.data(), hidden * sizeof(float))) return {};
+        } else {
+            packed.resize(hidden);
+            if (!read_exact(f, packed.data(), hidden * sizeof(uint16_t))) return {};
+            for (uint32_t j = 0; j < hidden; ++j) {
+                buf[j] = e.ttype == 1u
+                    ? static_cast<float>(std::bit_cast<_Float16>(packed[j]))
+                    : std::bit_cast<float>(static_cast<uint32_t>(packed[j]) << 16u);
+            }
+        }
         double norm2 = 0.0;
         for (uint32_t j = 0; j < hidden; ++j) {
             norm2 += static_cast<double>(buf[j]) * static_cast<double>(buf[j]);
         }
         const double norm = std::sqrt(norm2);
-        if (!std::isfinite(norm) || norm <= 1e-12) continue;
         const float eff_scale = static_cast<float>(norm) * scale;
-        if (!std::isfinite(eff_scale) || eff_scale == 0.0f) continue;
+        if (norm <= 1e-12 || !std::isfinite(eff_scale) || eff_scale == 0.0f) {
+            if (log_status) std::fprintf(stderr, "[cvec] WARNING: skipping invalid direction.%u\n", e.layer);
+            continue;
+        }
         float* dst = tbl.dirs.data() + static_cast<size_t>(e.layer) * hidden;
         const float inv = static_cast<float>(1.0 / norm);
         for (uint32_t j = 0; j < hidden; ++j) dst[j] = buf[j] * inv;
@@ -315,47 +341,11 @@ Status upload_device_table(CvecDeviceTable& out, int target_device) noexcept {
 }
 
 Status destroy_device_table(CvecDeviceTable& table) noexcept {
-    float* const dirs = table.d_dirs;
-    float* const scales = table.d_scales;
-    const int dev = table.device_id;
-    table.d_dirs = nullptr;
-    table.d_scales = nullptr;
-    table.host_scales.clear();
-    table.num_layers = 0u;
-    table.hidden = 0u;
-    table.device_id = -1;
-    if (dirs == nullptr && scales == nullptr) {
-        return Status::make_ok();
-    }
-    hipError_t first_err = hipSuccess;
-    if (dev >= 0) {
-        auto dev_scope = ::shelf::gpu::ScopedDevice::create(dev);
-        if (!dev_scope.ok()) {
-            return dev_scope.status();
-        }
-        if (scales != nullptr) {
-            const hipError_t e = hipFree(scales);
-            if (first_err == hipSuccess && e != hipSuccess) first_err = e;
-        }
-        if (dirs != nullptr) {
-            const hipError_t e = hipFree(dirs);
-            if (first_err == hipSuccess && e != hipSuccess) first_err = e;
-        }
-    } else {
-        if (scales != nullptr) {
-            const hipError_t e = hipFree(scales);
-            if (first_err == hipSuccess && e != hipSuccess) first_err = e;
-        }
-        if (dirs != nullptr) {
-            const hipError_t e = hipFree(dirs);
-            if (first_err == hipSuccess && e != hipSuccess) first_err = e;
-        }
-    }
-    if (first_err != hipSuccess) {
-        return Status::hip_error("cvec destroy_device_table",
-                                 hipGetErrorString(first_err), __FILE__, __LINE__);
-    }
-    return Status::make_ok();
+    return detail::release_table(table, ::shelf::gpu::ScopedDevice::create, [](float* ptr) {
+        const hipError_t err = hipFree(ptr);
+        return err == hipSuccess ? Status::make_ok()
+                                 : Status::hip_error("cvec hipFree", hipGetErrorString(err), __FILE__, __LINE__);
+    });
 }
 
 }

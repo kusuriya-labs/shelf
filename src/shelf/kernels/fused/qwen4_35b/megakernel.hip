@@ -5,10 +5,12 @@
 namespace shelf::kernel {
 namespace {
 
-template <KVCacheDType kKvDType, uint32_t kTpSize = 1u, bool kEp2 = false>
+template <KVCacheDType kKvDType, uint32_t kTpSize, bool kEp2, typename... Cvec>
 __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(kEp2 && kKvDType == KVCacheDType::ROTG4 ? 10 : 12, 12)))
 void qwen4_35b_decode_megakernel_kernel(
-    Qwen4_35bMegakernelArgs in_args) {
+    Qwen4_35bMegakernelArgs in_args, Cvec... extra) {
+    constexpr bool kHasCvec = sizeof...(Cvec) != 0;
+    const Qwen4_35bCvecArgs cvec{extra...};
     const uint32_t tid = threadIdx.x;
 
     __shared__ Qwen4SharedMem s;
@@ -814,9 +816,9 @@ void qwen4_35b_decode_megakernel_kernel(
                             const uint32_t next_pn = next_is_final
                                 ? args.p_mixer_norm
                                 : args.layers[li + 1u].p_attn_hc_norm;
-                            tp_cta4_wait_and_apply_hc_rmsnorm<true>(
+                            tp_cta4_wait_and_apply_hc_rmsnorm<kHasCvec>(
                                 args, target, sublayer, h_cur_off, h_nxt_off, next_pn,
-                                next_is_final, !next_has_ple, cta, s, tid, li);
+                                next_is_final, !next_has_ple, cta, s, tid, li, cvec);
                         }
                         if (tid == 0u) {
                             s.tp_seq = seq;
@@ -857,7 +859,15 @@ void qwen4_35b_decode_megakernel_kernel(
                                 *reinterpret_cast<const short4_t*>(h_cur + h * kH + b0);
                             const short4_t raw1 =
                                 *reinterpret_cast<const short4_t*>(h_cur + h * kH + b1);
+                            const uint32_t next_pn = next_is_final
+                                ? args.p_mixer_norm
+                                : args.layers[li + 1u].p_attn_hc_norm;
+                            const bf16_t* nw =
+                                static_cast<const bf16_t*>(args.params[next_pn].device_ptr) + h * kH;
+                            const short4_t wv0 = *reinterpret_cast<const short4_t*>(nw + b0);
+                            const short4_t wv1 = *reinterpret_cast<const short4_t*>(nw + b1);
                             const float inj_h = bf16_ptr(inj + h);
+                            float xv0[4], xv1[4];
                             short4_t n0, n1;
 #pragma unroll
                             for (uint32_t j = 0u; j < 4u; ++j) {
@@ -871,13 +881,20 @@ void qwen4_35b_decode_megakernel_kernel(
                                     to_bf16(bf16_short(raw1[j]) + bf16_ptr(&s1) * inj_h);
                                 n0[j] = static_cast<short>(a0.data);
                                 n1[j] = static_cast<short>(a1.data);
+                                xv0[j] = bf16_ptr(&a0);
+                                xv1[j] = bf16_ptr(&a1);
                             }
-                            {
+                            if constexpr (kHasCvec) {
                                 float cvec_s = 0.0f;
-                                if (cvec_layer_active_uniform(args, li, cvec_s)) {
+                                if (cvec_layer_active_uniform(cvec, li, cvec_s)) {
                                     const float* const cvec_v =
-                                        args.cvec_dirs + static_cast<size_t>(li) * kH;
+                                        cvec.cvec_dirs + static_cast<size_t>(li) * kH;
                                     cvec_project_2048_in_regs(n0, n1, b0, b1, cvec_v, cvec_s, s, tid);
+#pragma unroll
+                                    for (uint32_t j = 0u; j < 4u; ++j) {
+                                        xv0[j] = bf16_short(n0[j]);
+                                        xv1[j] = bf16_short(n1[j]);
+                                    }
                                 }
                             }
                             *reinterpret_cast<short4_t*>(h_nxt + h * kH + b0) = n0;
@@ -886,19 +903,6 @@ void qwen4_35b_decode_megakernel_kernel(
                                 *reinterpret_cast<short4_t*>(args.wide_hidden_out + h * kH + b0) = n0;
                                 *reinterpret_cast<short4_t*>(args.wide_hidden_out + h * kH + b1) = n1;
                             }
-                            float xv0[4], xv1[4];
-#pragma unroll
-                            for (uint32_t j = 0u; j < 4u; ++j) {
-                                xv0[j] = bf16_short(n0[j]);
-                                xv1[j] = bf16_short(n1[j]);
-                            }
-                            const uint32_t next_pn = next_is_final
-                                ? args.p_mixer_norm
-                                : args.layers[li + 1u].p_attn_hc_norm;
-                            const bf16_t* nw =
-                                static_cast<const bf16_t*>(args.params[next_pn].device_ptr) + h * kH;
-                            const short4_t wv0 = *reinterpret_cast<const short4_t*>(nw + b0);
-                            const short4_t wv1 = *reinterpret_cast<const short4_t*>(nw + b1);
                             bf16_t* normed = sc_bf16(kQwen4_35bScratchOffNormed) + h * kH;
                             rmsnorm_2048_from_regs(
                                 xv0, xv1, wv0, wv1, normed, b0, b1, args.eps, s, tid);
@@ -924,15 +928,15 @@ void qwen4_35b_decode_megakernel_kernel(
                                 h_nxt[idx] = to_bf16(bf16_ptr(h_cur + idx) + sub_f * bf16_ptr(inj + h));
                             }
                         }
-                        {
+                        if constexpr (kHasCvec) {
                             float cvec_s = 0.0f;
-                            if (cvec_layer_active_uniform(args, li, cvec_s)) {
+                            if (cvec_layer_active_uniform(cvec, li, cvec_s)) {
                                 grid_barrier(args.ctrl, s.base_epoch, tid);
                                 if (cta < kHc) {
                                     const uint32_t b0 = tid * 4u;
                                     const uint32_t b1 = b0 + kThreads * 4u;
                                     const float* const cvec_v =
-                                        args.cvec_dirs + static_cast<size_t>(li) * kH;
+                                        cvec.cvec_dirs + static_cast<size_t>(li) * kH;
                                     bf16_t* dst = h_nxt + cta * kH;
                                     short4_t n0 = *reinterpret_cast<const short4_t*>(dst + b0);
                                     short4_t n1 = *reinterpret_cast<const short4_t*>(dst + b1);
@@ -1711,80 +1715,68 @@ void qwen4_35b_decode_megakernel_kernel(
     }
 }
 
-}  // namespace
-
-bool qwen4_35b_megakernel_supported() {
+template <typename... Cvec>
+bool decode_supported() {
     static std::atomic<int> cached[16]{};
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16) return false;
     const int prev = cached[dev].load(std::memory_order_acquire);
     if (prev != 0) return prev > 0;
     hipDeviceProp_t prop{};
-    int blocks_bf16 = 0, blocks_rotg4 = 0, blocks_bf16_tp2 = 0, blocks_rotg4_tp2 = 0;
-    int blocks_bf16_ep2 = 0, blocks_rotg4_ep2 = 0;
-    const bool ok =
-        hipGetDeviceProperties(&prop, dev) == hipSuccess &&
-        ::shelf::gpu::supports_128_cta_megakernel(prop) &&
-        hipOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocks_bf16, qwen4_35b_decode_megakernel_kernel<KVCacheDType::BF16, 1u, false>, kThreads, 0) == hipSuccess &&
-        hipOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocks_rotg4, qwen4_35b_decode_megakernel_kernel<KVCacheDType::ROTG4, 1u, false>, kThreads, 0) == hipSuccess &&
-        hipOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocks_bf16_tp2, qwen4_35b_decode_megakernel_kernel<KVCacheDType::BF16, 2u, false>, kThreads, 0) == hipSuccess &&
-        hipOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocks_rotg4_tp2, qwen4_35b_decode_megakernel_kernel<KVCacheDType::ROTG4, 2u, false>, kThreads, 0) == hipSuccess &&
-        hipOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocks_bf16_ep2, qwen4_35b_decode_megakernel_kernel<KVCacheDType::BF16, 2u, true>, kThreads, 0) == hipSuccess &&
-        hipOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocks_rotg4_ep2, qwen4_35b_decode_megakernel_kernel<KVCacheDType::ROTG4, 2u, true>, kThreads, 0) == hipSuccess &&
-        blocks_bf16 > 0 && blocks_rotg4 > 0 && blocks_bf16_tp2 > 0 && blocks_rotg4_tp2 > 0 &&
-        blocks_bf16_ep2 > 0 && blocks_rotg4_ep2 > 0 && prop.multiProcessorCount > 0 &&
-        static_cast<uint64_t>(blocks_bf16) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
-        static_cast<uint64_t>(blocks_rotg4) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
-        static_cast<uint64_t>(blocks_bf16_tp2) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
-        static_cast<uint64_t>(blocks_rotg4_tp2) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
-        static_cast<uint64_t>(blocks_bf16_ep2) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
-        static_cast<uint64_t>(blocks_rotg4_ep2) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid;
+    auto fits = [&](auto kernel) {
+        int blocks = 0;
+        return hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, kThreads, 0) == hipSuccess &&
+               blocks > 0 && static_cast<uint64_t>(blocks) * prop.multiProcessorCount >= kGrid;
+    };
+    const bool ok = hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+        ::shelf::gpu::supports_128_cta_megakernel(prop) && prop.multiProcessorCount > 0 &&
+        fits(qwen4_35b_decode_megakernel_kernel<KVCacheDType::BF16, 1u, false, Cvec...>) &&
+        fits(qwen4_35b_decode_megakernel_kernel<KVCacheDType::ROTG4, 1u, false, Cvec...>) &&
+        fits(qwen4_35b_decode_megakernel_kernel<KVCacheDType::BF16, 2u, false, Cvec...>) &&
+        fits(qwen4_35b_decode_megakernel_kernel<KVCacheDType::ROTG4, 2u, false, Cvec...>) &&
+        fits(qwen4_35b_decode_megakernel_kernel<KVCacheDType::BF16, 2u, true, Cvec...>) &&
+        fits(qwen4_35b_decode_megakernel_kernel<KVCacheDType::ROTG4, 2u, true, Cvec...>);
     cached[dev].store(ok ? 1 : -1, std::memory_order_release);
     return ok;
 }
 
-hipError_t launch_qwen4_35b_megakernel(const Qwen4_35bMegakernelArgs& args, hipStream_t stream) {
+template <typename... Cvec>
+hipError_t launch_decode(const Qwen4_35bMegakernelArgs& args, hipStream_t stream, Cvec... extra) {
+    if (!decode_supported<Cvec...>()) return hipErrorNotSupported;
+    void* kernel_args[] = {const_cast<Qwen4_35bMegakernelArgs*>(&args), &extra...};
+    auto launch = [&](auto kernel) {
+        return hipLaunchCooperativeKernel(kernel, dim3(kGrid), dim3(kThreads), kernel_args, 0, stream);
+    };
+    const bool rotg4 = args.kv_dtype == KVCacheDType::ROTG4;
+    if (args.tp_size == 2u) {
+        if (args.local_experts < kQwen4_35bExperts) {
+            return rotg4 ? launch(qwen4_35b_decode_megakernel_kernel<KVCacheDType::ROTG4, 2u, true, Cvec...>)
+                         : launch(qwen4_35b_decode_megakernel_kernel<KVCacheDType::BF16, 2u, true, Cvec...>);
+        }
+        return rotg4 ? launch(qwen4_35b_decode_megakernel_kernel<KVCacheDType::ROTG4, 2u, false, Cvec...>)
+                     : launch(qwen4_35b_decode_megakernel_kernel<KVCacheDType::BF16, 2u, false, Cvec...>);
+    }
+    return rotg4 ? launch(qwen4_35b_decode_megakernel_kernel<KVCacheDType::ROTG4, 1u, false, Cvec...>)
+                 : launch(qwen4_35b_decode_megakernel_kernel<KVCacheDType::BF16, 1u, false, Cvec...>);
+}
+
+}
+
+bool qwen4_35b_megakernel_supported() {
+    return decode_supported<>();
+}
+
+hipError_t launch_qwen4_35b_megakernel(const Qwen4_35bMegakernelArgs& args, hipStream_t stream,
+                                        Qwen4_35bCvecArgs cvec) {
     if (args.layer_count == 0u || args.layer_count > kQwen4_35bLayers || args.layers == nullptr ||
         args.weights == nullptr || args.params == nullptr || args.token_ids == nullptr ||
         args.final_hidden_out == nullptr || args.ctrl == nullptr || args.scratch == nullptr) {
         return hipErrorInvalidValue;
     }
-    if (!qwen4_35b_megakernel_supported()) return hipErrorNotSupported;
-    void* kernel_args[] = {const_cast<Qwen4_35bMegakernelArgs*>(&args)};
-    if (args.tp_size == 2u) {
-        if (args.local_experts < kQwen4_35bExperts) {
-            if (args.kv_dtype == KVCacheDType::ROTG4) {
-                return hipLaunchCooperativeKernel(qwen4_35b_decode_megakernel_kernel<KVCacheDType::ROTG4, 2u, true>,
-                                                  dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u),
-                                                  kernel_args, 0, stream);
-            }
-            return hipLaunchCooperativeKernel(qwen4_35b_decode_megakernel_kernel<KVCacheDType::BF16, 2u, true>,
-                                              dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u),
-                                              kernel_args, 0, stream);
-        }
-        if (args.kv_dtype == KVCacheDType::ROTG4) {
-            return hipLaunchCooperativeKernel(qwen4_35b_decode_megakernel_kernel<KVCacheDType::ROTG4, 2u, false>,
-                                              dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u),
-                                              kernel_args, 0, stream);
-        }
-        return hipLaunchCooperativeKernel(qwen4_35b_decode_megakernel_kernel<KVCacheDType::BF16, 2u, false>,
-                                          dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u),
-                                          kernel_args, 0, stream);
+    if (cvec.cvec_dirs != nullptr && cvec.cvec_scales != nullptr && cvec.cvec_layer_count != 0u) {
+        return launch_decode(args, stream, cvec);
     }
-    if (args.kv_dtype == KVCacheDType::ROTG4) {
-        return hipLaunchCooperativeKernel(qwen4_35b_decode_megakernel_kernel<KVCacheDType::ROTG4, 1u, false>,
-                                          dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u),
-                                          kernel_args, 0, stream);
-    }
-    return hipLaunchCooperativeKernel(qwen4_35b_decode_megakernel_kernel<KVCacheDType::BF16, 1u, false>,
-                                      dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u),
-                                      kernel_args, 0, stream);
+    return launch_decode(args, stream);
 }
 
 }  // namespace shelf::kernel

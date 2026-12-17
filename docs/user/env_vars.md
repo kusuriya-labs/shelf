@@ -70,9 +70,9 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_PCIE_FRAC` | `0.25` | compute / server / bench | ランタイムが使用してよい PCIe 帯域の割合（`--pcie-frac` と同等） |
 | `SHELF_PCIE_GBPS` | `25` | compute / server / bench | 想定する PCIe 帯域 GB/s（`--pcie-gbps` と同等） |
 | `SHELF_NO_WORKSPACE_REUSE` | `0` | runtime | `1` で executor の workspace 再利用を無効にする（メモリ調査用） |
-| `SHELF_CVEC_GGUF` | 未設定 | runtime | Qwen4（`qwen4_moe`）推論時に各層 FFN 後の残差ストリームへ直交射影（`h <- h - s_l (h・v_l) v_l`）を適用する GGUF ファイルパス（0 始まりの層番号 `0`〜`num_layers-1` に対応する `direction.<L>`、F32/F16/BF16 対応、単位正規化して適用） |
-| `SHELF_CVEC_LAYERS` | 全対象層 | runtime | `SHELF_CVEC_GGUF` の適用対象層範囲（0 始まり `0`〜`num_layers-1`、例: `12:29` / `12-29`、単一層は `18`） |
-| `SHELF_CVEC_SCALE` | `1.0` | runtime | `SHELF_CVEC_GGUF` の射影強度倍率（`0` で無効） |
+| `SHELF_CVEC_GGUF` | 未設定 | runtime | Qwen4（`qwen4_moe`）の各層の FFN 後に残差ストリームを補正する GGUF ファイル。層番号は 0 始まりで、`direction.<L>` に同じ長さの 1 次元ベクトルを指定する。F32・F16・BF16 は混在可能。不正な層名、未対応の型、次元の不一致があればファイル全体を無効にする。重複時は警告し、最後の有効なベクトルを使う。 |
+| `SHELF_CVEC_LAYERS` | 全対象層 | runtime | 対象層の範囲（両端を含む `12:29` または `12-29`、単一層は `18`）。モデルの範囲外の層は警告して除外する。実行対象に該当する層がなければ GPU に転送しない。 |
+| `SHELF_CVEC_SCALE` | `1.0` | runtime | 元のベクトルを `v`、単位ベクトルを `u = v / ‖v‖` とすると、実効倍率は `s = SHELF_CVEC_SCALE × ‖v‖`。各層で `h ← h − s (h・u) u` を適用する。`s = 1` で直交射影、`0` で無効。例えば `v = [3, 4]` の場合、既定の倍率は 5 で、`0.2` を指定すると直交射影になる。 |
 
 ## 3. EXL3-INT8（mul24）経路制御
 

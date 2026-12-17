@@ -2145,11 +2145,6 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         args.qsa_history_rows = ctx.spec.qsa_spec_history.rows;
     }
 
-    if (ctx.cvec.valid() && ctx.cvec.hidden == kQwen4_35bHidden) {
-        args.cvec_dirs = ctx.cvec.dirs;
-        args.cvec_scales = ctx.cvec.scales;
-        args.cvec_layer_count = ctx.cvec.num_layers;
-    }
     if (!mcu_batch_try) {
         if (const auto st = release_batch(); !st.ok()) return st;
     }
@@ -2202,9 +2197,13 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         auto ready = group->agree_on_megakernel(true);
         if (!ready.ok() || !ready.value()) return ready;
     }
+    Qwen4_35bCvecArgs cvec{};
+    if (ctx.cvec.valid() && ctx.cvec.hidden == kQwen4_35bHidden) {
+        cvec = {ctx.cvec.dirs, ctx.cvec.scales, ctx.cvec.num_layers};
+    }
     const hipError_t err = use_multi
         ? launch_qwen4_35b_verify_megakernel(args, stream)
-        : launch_qwen4_35b_megakernel(args, stream);
+        : launch_qwen4_35b_megakernel(args, stream, cvec);
     if (err != hipSuccess) {
         return Status::hip_error(
             use_multi ? "Qwen4-35B verify megakernel" : "Qwen4-35B decode megakernel",

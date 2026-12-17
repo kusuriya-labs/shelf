@@ -1504,7 +1504,7 @@ __device__ __forceinline__ void cvec_project_2048_in_regs(
 }
 
 __device__ __forceinline__ bool cvec_layer_active_uniform(
-    const Qwen4_35bMegakernelArgs& args,
+    const Qwen4_35bCvecArgs& args,
     uint32_t li,
     float& scale_out) {
     if (uniform_u32(li) < uniform_u32(args.cvec_layer_count)) {
@@ -1536,7 +1536,8 @@ __device__ __forceinline__ void tp_cta4_wait_and_apply_hc_rmsnorm(
     uint32_t h,
     SmemT& s,
     uint32_t tid,
-    uint32_t layer_idx = 0u) {
+    uint32_t layer_idx = 0u,
+    Qwen4_35bCvecArgs cvec = {}) {
     if (tid == 0u) {
         GlobalPtr<Qwen4_35bCtrl> gctrl = as_global(args.ctrl);
         while (__scoped_atomic_load_n(
@@ -1565,8 +1566,8 @@ __device__ __forceinline__ void tp_cta4_wait_and_apply_hc_rmsnorm(
     }
     if constexpr (kApplyCvec) {
         float cvec_s = 0.0f;
-        if (cvec_layer_active_uniform(args, layer_idx, cvec_s)) {
-            const float* const cvec_v = args.cvec_dirs + static_cast<size_t>(layer_idx) * kH;
+        if (cvec_layer_active_uniform(cvec, layer_idx, cvec_s)) {
+            const float* const cvec_v = cvec.cvec_dirs + static_cast<size_t>(layer_idx) * kH;
             cvec_project_2048_in_regs(n0, n1, b0, b1, cvec_v, cvec_s, s, tid);
         }
     }

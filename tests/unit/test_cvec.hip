@@ -1,3 +1,4 @@
+#include "cvec_fixture.h"
 #include <shelf/core/memory/types.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/hyper_connection_dispatch.h>
@@ -149,6 +150,32 @@ void test_gguf_loader_cpu(shelf::cvec::CvecHostTable& filtered_out,
     std::remove(path.c_str());
     filtered_out = filtered;
     full_out = full;
+}
+
+void test_mixed_device_vectors() {
+    const auto host = cvec_test::load({{"direction.0", 1}, {"direction.1", 30}});
+    shelf::cvec::CvecDeviceTable table;
+    check(shelf::cvec::upload_device_table_from(host, table, 0).ok() && table.valid(),
+          "upload F16 and BF16 vectors");
+    if (!table.valid()) return;
+    shelf::bf16_t* data = nullptr;
+    check(hipMalloc(&data, 2048u * sizeof(*data)) == hipSuccess, "allocate residual");
+    if (!data) return;
+    for (uint32_t layer = 0; layer < 2u; ++layer) {
+        std::vector<shelf::bf16_t> h(2048u);
+        h[0] = f32_to_bf16(-3.0f);
+        h[1] = f32_to_bf16(4.0f);
+        float scale = 0.0f;
+        check(hipMemcpy(&scale, table.d_scales + layer, sizeof(scale), hipMemcpyDeviceToHost) == hipSuccess &&
+              scale == 5.0f, "F16/BF16 device scale");
+        check(hipMemcpy(data, h.data(), h.size() * sizeof(*data), hipMemcpyHostToDevice) == hipSuccess &&
+              shelf::kernel::launch_cvec_project_bf16(data, 1u, 1u, 2048u, 2048u,
+                  table.d_dirs + layer * 2048u, scale, nullptr) == hipSuccess &&
+              hipMemcpy(h.data(), data, h.size() * sizeof(*data), hipMemcpyDeviceToHost) == hipSuccess &&
+              bf16_to_f32(h[0]) == 12.0f && bf16_to_f32(h[1]) == -16.0f, "F16/BF16 projection");
+    }
+    check(hipFree(data) == hipSuccess, "release residual");
+    check(shelf::cvec::destroy_device_table(table).ok(), "release mixed vectors");
 }
 
 void test_device_table_lifecycle(const shelf::cvec::CvecHostTable& filtered,
@@ -513,7 +540,7 @@ __global__ __launch_bounds__(256) void test_megakernel_cvec_in_regs_kernel(
     shelf::bf16_t* out_projected,
     shelf::bf16_t* out_normed,
     uint32_t* out_active_flags,
-    shelf::kernel::Qwen4_35bMegakernelArgs args,
+    shelf::kernel::Qwen4_35bCvecArgs args,
     uint32_t layer_idx,
     float eps) {
     using namespace shelf::kernel;
@@ -635,7 +662,7 @@ void test_megakernel_in_regs_helper() {
     hipStream_t stream = nullptr;
     check(hipStreamCreate(&stream) == hipSuccess, "in_regs stream create");
 
-    shelf::kernel::Qwen4_35bMegakernelArgs args{};
+    shelf::kernel::Qwen4_35bCvecArgs args{};
     args.cvec_dirs = d_dirs;
     args.cvec_scales = d_scales;
     args.cvec_layer_count = kLayers;
@@ -683,7 +710,7 @@ void test_megakernel_in_regs_helper() {
     }
     check(max_norm_err < 2e-2f, "in_regs subsequent rmsnorm reusing s.red matches reference");
 
-    auto check_skip = [&](const char* label, shelf::kernel::Qwen4_35bMegakernelArgs a, uint32_t li) {
+    auto check_skip = [&](const char* label, shelf::kernel::Qwen4_35bCvecArgs a, uint32_t li) {
         hipLaunchKernelGGL(test_megakernel_cvec_in_regs_kernel, dim3(kRows), dim3(256u), 0, stream,
                            d_in, d_nw, d_proj, d_norm, d_flags, a, li, kEps);
         check(hipStreamSynchronize(stream) == hipSuccess, label);
@@ -707,7 +734,7 @@ void test_megakernel_in_regs_helper() {
     check_skip("cvec_layer_active_uniform skips scale == +0.0f", args, 0u);
     check_skip("cvec_layer_active_uniform skips scale == -0.0f", args, 1u);
     check_skip("cvec_layer_active_uniform skips li >= cvec_layer_count", args, kLayers);
-    shelf::kernel::Qwen4_35bMegakernelArgs null_dirs = args;
+    shelf::kernel::Qwen4_35bCvecArgs null_dirs = args;
     null_dirs.cvec_dirs = nullptr;
     check_skip("cvec_layer_active_uniform skips dirs == nullptr", null_dirs, 2u);
 
@@ -736,6 +763,7 @@ int main() {
         std::printf("SKIP: no HIP device available\n");
         return 77;
     }
+    test_mixed_device_vectors();
     test_device_table_lifecycle(filtered, full);
     run_gpu_project_case(1.0f, 0u);
     run_gpu_project_case(0.5f, 64u);

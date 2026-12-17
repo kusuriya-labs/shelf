@@ -4547,19 +4547,16 @@ Result<Executor> create_executor_from_plan(
         shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
     }
 
-    bool program_uses_cvec = false;
-    for (const auto& prog : ex.program_set.programs) {
-        for (const auto& d : prog.dispatches) {
-            if (d.cvec_layer != UINT32_MAX) {
-                program_uses_cvec = true;
-                break;
-            }
-        }
-        if (program_uses_cvec) break;
-    }
     const auto& cvec_host = ::shelf::cvec::host_table();
-    if (program_uses_cvec && cvec_host.loaded) {
-        if (cvec_host.hidden == static_cast<uint32_t>(ex.model.geometry.hidden_size)) {
+    if (cvec_host.loaded) {
+        const uint32_t num_layers = ex.model.geometry.num_layers;
+        if (cvec_host.last_layer >= num_layers) {
+            std::fprintf(stderr, "[cvec] WARNING: layer %u outside model range [0, %u)\n",
+                         cvec_host.last_layer, num_layers);
+        }
+        if (!cvec_host.intersects(ex.program_set.programs, num_layers)) {
+            std::fprintf(stderr, "[cvec] WARNING: no selected layers in this program, skipping upload\n");
+        } else if (cvec_host.hidden == static_cast<uint32_t>(ex.model.geometry.hidden_size)) {
             Status cvec_status = ::shelf::cvec::upload_device_table(ex.cvec_device, arena.device());
             if (!cvec_status.ok()) {
                 (void)executor_shutdown(ex);

@@ -22,6 +22,17 @@ struct CvecHostTable {
         return loaded && layer < active.size() && active[layer] != 0u;
     }
 
+    template <typename Programs>
+    bool intersects(const Programs& programs, uint32_t model_layers) const noexcept {
+        if (!loaded) return false;
+        for (const auto& prog : programs) {
+            for (const auto& d : prog.dispatches) {
+                if (d.cvec_layer < model_layers && covers(d.cvec_layer)) return true;
+            }
+        }
+        return false;
+    }
+
     bool covers_for_hidden(uint32_t layer, uint32_t expected_hidden) const noexcept {
         return covers(layer) && hidden == expected_hidden;
     }
@@ -75,13 +86,13 @@ struct CvecDeviceTable {
 
     CvecDeviceTable& operator=(CvecDeviceTable&& other) noexcept {
         if (this != &other) {
-            (void)destroy_device_table(*this);
-            d_dirs = std::exchange(other.d_dirs, nullptr);
-            d_scales = std::exchange(other.d_scales, nullptr);
-            host_scales = std::move(other.host_scales);
-            num_layers = std::exchange(other.num_layers, 0u);
-            hidden = std::exchange(other.hidden, 0u);
-            device_id = std::exchange(other.device_id, -1);
+            std::swap(d_dirs, other.d_dirs);
+            std::swap(d_scales, other.d_scales);
+            host_scales.swap(other.host_scales);
+            std::swap(num_layers, other.num_layers);
+            std::swap(hidden, other.hidden);
+            std::swap(device_id, other.device_id);
+            (void)destroy_device_table(other);
         }
         return *this;
     }
@@ -97,6 +108,31 @@ struct CvecDeviceTable {
         return {d_dirs, d_scales, host_scales.data(), num_layers, hidden};
     }
 };
+
+namespace detail {
+
+template <typename Select, typename Free>
+Status release_table(CvecDeviceTable& table, Select select, Free release) noexcept {
+    if (table.d_dirs || table.d_scales) {
+        auto device = select(table.device_id);
+        if (!device.ok()) return device.status();
+        Status first = Status::make_ok();
+        for (float** ptr : {&table.d_scales, &table.d_dirs}) {
+            if (*ptr == nullptr) continue;
+            Status st = release(*ptr);
+            if (st.ok()) *ptr = nullptr;
+            else if (first.ok()) first = std::move(st);
+        }
+        if (!first.ok()) return first;
+    }
+    table.host_scales.clear();
+    table.num_layers = 0u;
+    table.hidden = 0u;
+    table.device_id = -1;
+    return Status::make_ok();
+}
+
+}
 
 bool parse_layer_range(const char* spec, uint32_t& first_out, uint32_t& last_out) noexcept;
 
