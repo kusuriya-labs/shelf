@@ -581,7 +581,9 @@ inline int32_t in_wgp_sample_screened_topk_gumbel_cpu(
     const uint32_t* presence_bitset,
     uint32_t presence_bitset_words,
     const int32_t* spec_tokens,
-    uint32_t spec_count) noexcept {
+    uint32_t spec_count,
+    float* out_margin = nullptr) noexcept {
+    if (out_margin != nullptr) *out_margin = INFINITY;
     if (row_logits == nullptr || vocab_size == 0u ||
         !in_wgp_is_finite_f32(temperature) || !(temperature > 0.0f) ||
         !in_wgp_is_finite_f32(top_p) || !(top_p > 0.0f) || top_p > 1.0f ||
@@ -648,6 +650,11 @@ inline int32_t in_wgp_sample_screened_topk_gumbel_cpu(
                       cands.end(), cmp);
     const float lmax = cands[0].val;
     if (!std::isfinite(lmax)) return -1;
+    if (out_margin != nullptr) {
+        *out_margin = (top_k >= 2u && eff_k >= 2u && std::isfinite(cands[1].val))
+            ? (cands[0].val - cands[1].val)
+            : INFINITY;
+    }
     double z = 0.0;
     const bool top_p_active = top_p < 1.0f;
     const bool min_p_active = min_p > 0.0f;
@@ -1942,13 +1949,16 @@ __device__ __forceinline__ int32_t in_wgp_finalize_topk_gumbel_wgp(
                 g_tok = tok;
             }
         }
+        auto g_better = [](float av, int32_t ai, float bv, int32_t bi) -> bool {
+            const bool a_ok = (ai != INT32_MAX) && in_wgp_is_finite_f32(av);
+            const bool b_ok = (bi != INT32_MAX) && in_wgp_is_finite_f32(bv);
+            return a_ok && (!b_ok || av > bv || (av == bv && ai < bi));
+        };
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
             const float ov = __shfl_xor(g_best, o, 32);
             const int32_t oi = __shfl_xor(g_tok, o, 32);
-            const bool o_ok = (oi != INT32_MAX) && in_wgp_is_finite_f32(ov);
-            const bool b_ok = (g_tok != INT32_MAX) && in_wgp_is_finite_f32(g_best);
-            if (o_ok && (!b_ok || ov > g_best || (ov == g_best && oi < g_tok))) {
+            if (g_better(ov, oi, g_best, g_tok)) {
                 g_best = ov;
                 g_tok = oi;
             }
@@ -1963,9 +1973,7 @@ __device__ __forceinline__ int32_t in_wgp_finalize_topk_gumbel_wgp(
             int32_t fi = s_wid[0];
             const float w1v = s_wval[1];
             const int32_t w1i = s_wid[1];
-            const bool w1_ok = (w1i != INT32_MAX) && in_wgp_is_finite_f32(w1v);
-            const bool f_ok = (fi != INT32_MAX) && in_wgp_is_finite_f32(fv);
-            if (w1_ok && (!f_ok || w1v > fv || (w1v == fv && w1i < fi))) {
+            if (g_better(w1v, w1i, fv, fi)) {
                 fv = w1v;
                 fi = w1i;
             }

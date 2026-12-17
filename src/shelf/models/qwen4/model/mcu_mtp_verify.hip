@@ -1390,7 +1390,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
                : rt->sampling_cand_logits)
         : nullptr;
     const uint32_t elastic_max_drafts =
-        (auto_loop && !use_in_wgp_sampling && !tree_m13_enabled &&
+        (auto_loop && (!use_in_wgp_sampling || use_draft_gumbel_coupling) && !tree_m13_enabled &&
          elastic_k_cfg > tail->drafts && max_rows_cap > tail->drafts + 1u)
             ? std::min(elastic_k_cfg, max_rows_cap - 1u)
             : tail->drafts;

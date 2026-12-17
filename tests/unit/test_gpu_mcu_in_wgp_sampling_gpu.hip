@@ -951,14 +951,20 @@ int main() {
                                   hipMemcpy(&gpu_tok, d_out, sizeof(int32_t), hipMemcpyDeviceToHost) == hipSuccess &&
                                   hipMemcpy(&gpu_margin, d_margin, sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
                                   "screened gumbel gpu launch and readback");
+                        float cpu_margin = -1.0f;
                         const int32_t cpu_tok = smp::in_wgp_sample_screened_topk_gumbel_cpu(
                             h_logits.data(), kV, h_blks.data(), kBlks,
                             0.85f, 0.90f, 0.02f, k, 77777ull, 19ull,
-                            pp, h_bits.data(), kWords, h_spec.data(), scnt);
-                        if (gpu_tok != cpu_tok || cpu_tok < 0 ||
+                            pp, h_bits.data(), kWords, h_spec.data(), scnt, &cpu_margin);
+                        const bool margin_match =
+                            (std::isinf(gpu_margin) && std::isinf(cpu_margin) &&
+                             (gpu_margin > 0.0f) == (cpu_margin > 0.0f)) ||
+                            (std::isfinite(gpu_margin) && std::isfinite(cpu_margin) &&
+                             std::fabs(gpu_margin - cpu_margin) <= 1e-5f);
+                        if (gpu_tok != cpu_tok || cpu_tok < 0 || !margin_match ||
                             (k == 1u ? !std::isinf(gpu_margin) : (!std::isfinite(gpu_margin) || gpu_margin < 0.0f))) {
-                            std::fprintf(stderr, "screened gumbel mismatch: scnt=%u k=%u pp=%.2f gpu=%d cpu=%d margin=%.4f\n",
-                                         scnt, k, pp, gpu_tok, cpu_tok, gpu_margin);
+                            std::fprintf(stderr, "screened gumbel mismatch: scnt=%u k=%u pp=%.2f gpu=(%d,%.4f) cpu=(%d,%.4f)\n",
+                                         scnt, k, pp, gpu_tok, gpu_margin, cpu_tok, cpu_margin);
                             parity_ok = false;
                         }
                     }
@@ -973,6 +979,457 @@ int main() {
         if (d_spec) (void)hipFree(d_spec);
         if (d_out) (void)hipFree(d_out);
         if (d_margin) (void)hipFree(d_margin);
+    }
+
+    {
+        auto part = mcu::GpuMcuCuPartition::create(0, 1u);
+        ctx.check(part.ok(), "coupled draft CU partition create succeeds");
+        if (part.ok()) {
+            auto q = mcu::GpuMcuAqlQueue::create_with_mask(
+                0, mcu::AqlQueueOwner::GpuMcu, mcu::kAqlDefaultQueueSize,
+                part.value().hsa_worker_cu_mask_view());
+            auto fsm_res = mcu::GpuMcuFsm::create_aql(0, part.value().hsa_control_cu_mask_view());
+            ctx.check(q.ok() && fsm_res.ok(), "coupled draft AQL queue and FSM create succeed");
+            if (q.ok() && fsm_res.ok()) {
+                auto fsm = fsm_res.release();
+                auto queue = q.release();
+
+                constexpr uint32_t kV = 512u;
+                constexpr uint32_t kBlks = 4u;
+                constexpr uint32_t kWords = (kV + 31u) >> 5u;
+                constexpr uint32_t kNodes = 2u;
+                constexpr uint32_t kBindings = 8u;
+                void* vram_ka = nullptr;
+                uint32_t* dummy_out = nullptr;
+                uint64_t* dummy_ts = nullptr;
+                mcu::GpuMcuDeviceCompletion* comps = nullptr;
+                mcu::McuPlanNode* d_plan = nullptr;
+                mcu::McuKernelVariantDesc* d_vars = nullptr;
+                mcu::GpuMcuRetainedPacket* d_ret = nullptr;
+                mcu::McuKernargSourceDesc* d_srcs = nullptr;
+                mcu::McuRuntimeNodeBinding* d_bind = nullptr;
+                mcu::McuPtrArg* d_ptrs = nullptr;
+                mcu::GpuMcuFsmRunContext* d_rctx = nullptr;
+                uint32_t* h_sig = nullptr;
+                uint32_t* d_sig = nullptr;
+                mcu::McuMtpDraftStepArgs* d_step = nullptr;
+                smp::InWgpSamplingState* d_samp = nullptr;
+                float* d_logits = nullptr;
+                int32_t* d_blks = nullptr;
+                uint32_t* d_bits = nullptr;
+                uint32_t* d_uc = nullptr;
+                float* d_rmax_v = nullptr;
+                int32_t* d_rmax_i = nullptr;
+                int32_t* d_vtok = nullptr;
+                uint32_t* d_vpos = nullptr;
+                uint32_t* d_vrows = nullptr;
+                uint32_t* d_hrows = nullptr;
+                uint32_t* d_bflag = nullptr;
+                uint32_t* d_lstep = nullptr;
+                uint32_t* d_pfa = nullptr;
+                mcu::McuMtpAcceptArgs* d_acc = nullptr;
+
+                const bool alloc_ok =
+                    hipMalloc(&vram_ka, 4096u) == hipSuccess &&
+                    hipMalloc(&dummy_out, 64u) == hipSuccess &&
+                    hipMalloc(&dummy_ts, 64u) == hipSuccess &&
+                    hipMalloc(&comps, sizeof(mcu::GpuMcuDeviceCompletion)) == hipSuccess &&
+                    hipMalloc(&d_plan, kNodes * sizeof(mcu::McuPlanNode)) == hipSuccess &&
+                    hipMalloc(&d_vars, sizeof(mcu::McuKernelVariantDesc)) == hipSuccess &&
+                    hipMalloc(&d_ret, sizeof(mcu::GpuMcuRetainedPacket)) == hipSuccess &&
+                    hipMalloc(&d_srcs, kNodes * sizeof(mcu::McuKernargSourceDesc)) == hipSuccess &&
+                    hipMalloc(&d_bind, kBindings * sizeof(mcu::McuRuntimeNodeBinding)) == hipSuccess &&
+                    hipMalloc(&d_ptrs, sizeof(mcu::McuPtrArg)) == hipSuccess &&
+                    hipMalloc(&d_rctx, sizeof(mcu::GpuMcuFsmRunContext)) == hipSuccess &&
+                    hipHostMalloc(&h_sig, 8u * sizeof(uint32_t),
+                                  hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess &&
+                    hipHostGetDevicePointer(reinterpret_cast<void**>(&d_sig), h_sig, 0u) == hipSuccess &&
+                    hipMalloc(&d_step, sizeof(mcu::McuMtpDraftStepArgs)) == hipSuccess &&
+                    hipMalloc(&d_samp, sizeof(smp::InWgpSamplingState)) == hipSuccess &&
+                    hipMalloc(&d_logits, kV * sizeof(float)) == hipSuccess &&
+                    hipMalloc(&d_blks, kBlks * sizeof(int32_t)) == hipSuccess &&
+                    hipMalloc(&d_bits, kWords * sizeof(uint32_t)) == hipSuccess &&
+                    hipMalloc(&d_uc, sizeof(uint32_t)) == hipSuccess &&
+                    hipMalloc(&d_rmax_v, 16u * sizeof(float)) == hipSuccess &&
+                    hipMalloc(&d_rmax_i, 16u * sizeof(int32_t)) == hipSuccess &&
+                    hipMalloc(&d_vtok, 16u * sizeof(int32_t)) == hipSuccess &&
+                    hipMalloc(&d_vpos, 16u * sizeof(uint32_t)) == hipSuccess &&
+                    hipMalloc(&d_vrows, sizeof(uint32_t)) == hipSuccess &&
+                    hipMalloc(&d_hrows, sizeof(uint32_t)) == hipSuccess &&
+                    hipMalloc(&d_bflag, sizeof(uint32_t)) == hipSuccess &&
+                    hipMalloc(&d_lstep, sizeof(uint32_t)) == hipSuccess &&
+                    hipMalloc(&d_pfa, sizeof(uint32_t)) == hipSuccess &&
+                    hipMalloc(&d_acc, sizeof(mcu::McuMtpAcceptArgs)) == hipSuccess;
+                ctx.check(alloc_ok, "coupled draft GPU allocations succeed");
+
+                bool fsm_stopped = true;
+                if (alloc_ok) {
+                    std::memset(h_sig, 0, 8u * sizeof(uint32_t));
+                    (void)hipMemset(d_rctx, 0, sizeof(mcu::GpuMcuFsmRunContext));
+                    (void)hipMemset(d_bits, 0, kWords * sizeof(uint32_t));
+                    const std::array<int32_t, kBlks> h_blks{0, 1, 2, 3};
+                    (void)hipMemcpy(d_blks, h_blks.data(), kBlks * sizeof(int32_t), hipMemcpyHostToDevice);
+                    const uint32_t uc_h = kBlks;
+                    (void)hipMemcpy(d_uc, &uc_h, sizeof(uc_h), hipMemcpyHostToDevice);
+                    std::array<uint32_t, 16> h_vpos{};
+                    for (uint32_t i = 0u; i < 16u; ++i) h_vpos[i] = 10u + i;
+                    (void)hipMemcpy(d_vpos, h_vpos.data(), 16u * sizeof(uint32_t), hipMemcpyHostToDevice);
+
+                    std::array<mcu::McuPlanNode, kNodes> h_plan{};
+                    h_plan[0].flags = mcu::kMcuNodeInWgpMtpDraftStep;
+                    h_plan[0].next = 1u;
+                    h_plan[1].flags = mcu::kMcuNodeEnd;
+                    h_plan[1].next = mcu::kMcuNoNext;
+                    std::array<mcu::McuKernargSourceDesc, kNodes> h_srcs{};
+                    h_srcs[0] = {reinterpret_cast<uint64_t>(d_ptrs), sizeof(mcu::McuPtrArg),
+                                 mcu::kMcuKernargSourcePrepared};
+                    std::array<mcu::McuRuntimeNodeBinding, kBindings> h_bind{};
+                    for (auto& b : h_bind) {
+                        b.enabled = 1u;
+                        b.variant_override = 0xFFFFFFFFu;
+                        b.workgroup_count_x = 1u;
+                        b.workgroup_count_y = 1u;
+                        b.workgroup_count_z = 1u;
+                    }
+                    mcu::McuPtrArg h_ptr{reinterpret_cast<uint64_t>(d_step)};
+                    mcu::McuKernelVariantDesc h_var{};
+                    h_var.variant_id = 0u;
+                    h_var.workgroup_x = 256u;
+                    h_var.workgroup_count_x = 1u;
+                    mcu::GpuMcuRetainedPacket h_ret{};
+                    (void)hipMemcpy(d_plan, h_plan.data(), sizeof(h_plan), hipMemcpyHostToDevice);
+                    (void)hipMemcpy(d_srcs, h_srcs.data(), sizeof(h_srcs), hipMemcpyHostToDevice);
+                    (void)hipMemcpy(d_bind, h_bind.data(), sizeof(h_bind), hipMemcpyHostToDevice);
+                    (void)hipMemcpy(d_ptrs, &h_ptr, sizeof(h_ptr), hipMemcpyHostToDevice);
+                    (void)hipMemcpy(d_vars, &h_var, sizeof(h_var), hipMemcpyHostToDevice);
+                    (void)hipMemcpy(d_ret, &h_ret, sizeof(h_ret), hipMemcpyHostToDevice);
+
+                    mcu::GpuMcuFsmConfig cfg{};
+                    cfg.queue = queue.device_queue_view();
+                    cfg.plan = d_plan;
+                    cfg.node_count = kNodes;
+                    cfg.plan_id = 0x534D5032u;
+                    cfg.variants = d_vars;
+                    cfg.variant_count = 1u;
+                    cfg.retained = d_ret;
+                    cfg.retained_count = 1u;
+                    cfg.runtime_node_bindings = d_bind;
+                    cfg.runtime_node_binding_count = kBindings;
+                    cfg.kernarg_sources = d_srcs;
+                    cfg.kernarg_source_count = kNodes;
+                    cfg.kernarg_base = reinterpret_cast<uint64_t>(vram_ka);
+                    cfg.kernarg_slot_stride = 512u;
+                    cfg.kernarg_slot_count = 4u;
+                    cfg.completions = comps;
+                    cfg.completion_count = 1u;
+                    cfg.output_base = reinterpret_cast<uint64_t>(dummy_out);
+                    cfg.timestamps_base = reinterpret_cast<uint64_t>(dummy_ts);
+                    cfg.lds_budget_bytes = 2048u;
+                    cfg.prepared_enabled = 1u;
+                    cfg.idle_sleep = 1u;
+                    cfg.start_signal = d_sig + 0;
+                    cfg.done_signal = d_sig + 1;
+                    cfg.result_code = d_sig + 2;
+                    cfg.external_active_rows = d_sig + 3;
+                    cfg.external_pc_range = d_sig + 4;
+                    cfg.device_run_ctx = d_rctx;
+
+                    const bool cfg_ok = fsm.configure(cfg).ok();
+                    const bool start_ok = cfg_ok && fsm.start().ok();
+                    ctx.check(cfg_ok, "coupled draft FSM configure succeeds");
+                    ctx.check(start_ok, "coupled draft FSM start succeeds");
+                    if (start_ok) {
+                        uint32_t epoch = 0u;
+                        auto run_coupled_step_ex = [&](
+                            const std::vector<float>& logits,
+                            uint32_t step_idx,
+                            uint32_t loop_step,
+                            uint32_t dyn_k,
+                            float margin_th,
+                            uint32_t elastic_max,
+                            float elastic_th,
+                            uint32_t prev_full,
+                            uint32_t top_k,
+                            float presence_penalty,
+                            const std::vector<uint32_t>& presence_bits,
+                            const std::vector<int32_t>& init_spec_toks,
+                            uint32_t remaining_tokens,
+                            uint32_t& out_branch,
+                            uint32_t& out_vrows,
+                            uint32_t& out_lstep,
+                            int32_t& out_tok,
+                            std::array<mcu::McuRuntimeNodeBinding, kBindings>& out_binds) -> bool {
+                            smp::InWgpSamplingState st{};
+                            st.vocab_size = kV;
+                            st.max_unique = kBlks;
+                            st.stochastic.temperature = 0.6f;
+                            st.stochastic.top_p = 0.95f;
+                            st.stochastic.min_p = 0.0f;
+                            st.stochastic.top_k = top_k;
+                            st.stochastic.seed = 2026ull;
+                            st.stochastic.sample_index = 10ull;
+                            st.presence.presence_penalty = presence_penalty;
+                            st.presence.repetition_penalty = 1.0f;
+                            st.presence_bitset = presence_bits.empty() ? nullptr : d_bits;
+                            st.presence_bitset_words = presence_bits.empty() ? 0u : kWords;
+
+                            mcu::McuMtpAcceptArgs acc{};
+                            acc.cur_target_pos = 10u;
+                            acc.max_target_pos = 100u;
+                            acc.max_draft_pos = 100u;
+                            acc.remaining_tokens = remaining_tokens;
+                            acc.drafts = 2u;
+
+                            mcu::McuMtpDraftStepArgs sa{};
+                            sa.refine_max_val = d_rmax_v;
+                            sa.refine_max_id = d_rmax_i;
+                            sa.unique_count = d_uc;
+                            sa.verify_tokens_dev = d_vtok;
+                            sa.verify_positions_dev = d_vpos;
+                            sa.verify_rows_ptr = d_vrows;
+                            sa.head_rows_ptr = d_hrows;
+                            sa.branch_flag_ptr = d_bflag;
+                            sa.accept_args = d_acc;
+                            sa.step_idx = step_idx;
+                            sa.max_unique = kBlks;
+                            sa.verify_pc = 3u;
+                            sa.verify_var_small = 0u;
+                            sa.verify_var_m5 = 22u;
+                            sa.verify_var_m16 = 19u;
+                            sa.verify_rot_pc = 4u;
+                            sa.verify_fwd_pc = 5u;
+                            sa.verify_pick_pc = 6u;
+                            sa.verify_refine_pc = 7u;
+                            sa.verify_hot = 4u;
+                            sa.verify_max_unique = 32u;
+                            sa.max_drafts = 2u;
+                            sa.dyn_k_enabled = dyn_k;
+                            sa.margin_thresh = margin_th;
+                            sa.sampling_state = d_samp;
+                            sa.elastic_max_drafts = elastic_max;
+                            sa.elastic_margin_thresh = elastic_th;
+                            sa.prev_full_accept_ptr = d_pfa;
+                            sa.hs_unique_blocks = d_blks;
+                            sa.hs_unique_count = d_uc;
+                            sa.loop_step_ptr = d_lstep;
+                            sa.draft_cand_logits = d_logits;
+                            sa.draft_gumbel_coupling = 1u;
+
+                            const uint32_t zero = 0u;
+                            int32_t init_toks[16]{};
+                            for (size_t i = 0u; i < init_spec_toks.size() && i < 15u; ++i) {
+                                init_toks[1u + i] = init_spec_toks[i];
+                            }
+                            if (!presence_bits.empty()) {
+                                (void)hipMemcpy(d_bits, presence_bits.data(), kWords * sizeof(uint32_t),
+                                                hipMemcpyHostToDevice);
+                            } else {
+                                (void)hipMemset(d_bits, 0, kWords * sizeof(uint32_t));
+                            }
+                            (void)hipMemcpy(d_bind, h_bind.data(), sizeof(h_bind), hipMemcpyHostToDevice);
+                            (void)hipMemcpy(d_logits, logits.data(), kV * sizeof(float), hipMemcpyHostToDevice);
+                            (void)hipMemcpy(d_samp, &st, sizeof(st), hipMemcpyHostToDevice);
+                            (void)hipMemcpy(d_acc, &acc, sizeof(acc), hipMemcpyHostToDevice);
+                            (void)hipMemcpy(d_step, &sa, sizeof(sa), hipMemcpyHostToDevice);
+                            (void)hipMemcpy(d_vtok, init_toks, sizeof(init_toks), hipMemcpyHostToDevice);
+                            (void)hipMemcpy(d_vrows, &zero, sizeof(zero), hipMemcpyHostToDevice);
+                            (void)hipMemcpy(d_hrows, &zero, sizeof(zero), hipMemcpyHostToDevice);
+                            (void)hipMemcpy(d_bflag, &zero, sizeof(zero), hipMemcpyHostToDevice);
+                            (void)hipMemcpy(d_lstep, &loop_step, sizeof(loop_step), hipMemcpyHostToDevice);
+                            (void)hipMemcpy(d_pfa, &prev_full, sizeof(prev_full), hipMemcpyHostToDevice);
+                            (void)hipDeviceSynchronize();
+
+                            ++epoch;
+                            h_sig[3] = 1u;
+                            h_sig[4] = 0u;
+                            h_sig[5] = kNodes;
+                            h_sig[6] = 0u;
+                            std::atomic_ref<uint32_t>(h_sig[0]).store(epoch, std::memory_order_release);
+                            const auto t0 = std::chrono::steady_clock::now();
+                            while (std::atomic_ref<uint32_t>(h_sig[1]).load(std::memory_order_acquire) < epoch) {
+                                if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5)) {
+                                    return false;
+                                }
+                            }
+                            if (std::atomic_ref<uint32_t>(h_sig[2]).load(std::memory_order_acquire) != 0u) {
+                                return false;
+                            }
+                            int32_t h_vtok[16]{};
+                            (void)hipMemcpy(&out_branch, d_bflag, sizeof(out_branch), hipMemcpyDeviceToHost);
+                            (void)hipMemcpy(&out_vrows, d_vrows, sizeof(out_vrows), hipMemcpyDeviceToHost);
+                            (void)hipMemcpy(&out_lstep, d_lstep, sizeof(out_lstep), hipMemcpyDeviceToHost);
+                            (void)hipMemcpy(h_vtok, d_vtok, sizeof(h_vtok), hipMemcpyDeviceToHost);
+                            (void)hipMemcpy(out_binds.data(), d_bind, sizeof(out_binds), hipMemcpyDeviceToHost);
+                            out_tok = h_vtok[(step_idx == 0u) ? 1u : (loop_step + 1u)];
+                            return true;
+                        };
+                        auto run_coupled_step = [&](
+                            const std::vector<float>& logits,
+                            uint32_t step_idx,
+                            uint32_t loop_step,
+                            uint32_t dyn_k,
+                            float margin_th,
+                            uint32_t elastic_max,
+                            float elastic_th,
+                            uint32_t prev_full,
+                            uint32_t& out_branch,
+                            uint32_t& out_vrows,
+                            uint32_t& out_lstep,
+                            int32_t& out_tok) -> bool {
+                            std::array<mcu::McuRuntimeNodeBinding, kBindings> tmp_binds{};
+                            return run_coupled_step_ex(
+                                logits, step_idx, loop_step, dyn_k, margin_th, elastic_max, elastic_th,
+                                prev_full, 20u, 0.0f, {}, {}, 32u,
+                                out_branch, out_vrows, out_lstep, out_tok, tmp_binds);
+                        };
+
+                        std::vector<float> flat_logits(kV, 0.0f);
+                        std::vector<float> peak_logits(kV, -10.0f);
+                        peak_logits[42] = 15.0f;
+
+                        uint32_t br = 0u, vr = 0u, ls = 0u;
+                        int32_t tok = -1;
+                        std::array<mcu::McuRuntimeNodeBinding, kBindings> out_binds{};
+                        const bool ok_low_dyn = run_coupled_step(
+                            flat_logits, 0u, 1u, 1u, 5.0f, 2u, 4.0f, 0u, br, vr, ls, tok);
+                        ctx.check(ok_low_dyn && br == 1u && vr == 2u && tok >= 0,
+                                  "Coupled draft DynK triggers K=1 early verify on low Gumbel margin");
+
+                        const bool ok_high_dyn = run_coupled_step(
+                            peak_logits, 0u, 1u, 1u, 5.0f, 2u, 4.0f, 0u, br, vr, ls, tok);
+                        ctx.check(ok_high_dyn && br == 0u && ls == 1u && tok == 42,
+                                  "Coupled draft DynK continues to draft1 on high Gumbel margin");
+
+                        const bool ok_high_el = run_coupled_step(
+                            peak_logits, 1u, 1u, 1u, 1.0f, 4u, 4.0f, 1u, br, vr, ls, tok);
+                        ctx.check(ok_high_el && br == 1u && ls == 2u && tok == 42,
+                                  "Coupled draft Elastic K extends past K=2 on high Gumbel margin");
+
+                        const bool ok_low_el = run_coupled_step(
+                            flat_logits, 1u, 1u, 1u, 1.0f, 4u, 4.0f, 1u, br, vr, ls, tok);
+                        ctx.check(ok_low_el && br == 0u && vr == 3u && tok >= 0,
+                                  "Coupled draft Elastic K stops at K=2 verify on low Gumbel margin");
+
+                        const bool ok_nopfa_el = run_coupled_step(
+                            peak_logits, 1u, 1u, 1u, 1.0f, 4u, 4.0f, 0u, br, vr, ls, tok);
+                        ctx.check(ok_nopfa_el && br == 0u && vr == 3u && tok == 42,
+                                  "Coupled draft Elastic K respects prev_full_accept==0 gate");
+
+                        std::vector<float> pp_logits(kV, -10.0f);
+                        pp_logits[42] = 15.0f;
+                        pp_logits[43] = 14.5f;
+                        std::vector<uint32_t> pp_bits(kWords, 0u);
+                        smp::presence_bitset_set(pp_bits.data(), kWords, kV, 44);
+                        const std::vector<int32_t> spec_prev{42};
+                        float cpu_pp_m = 0.0f;
+                        const int32_t cpu_pp_tok = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+                            pp_logits.data(), kV, h_blks.data(), kBlks,
+                            0.6f, 0.95f, 0.0f, 20u, 2026ull, 11ull,
+                            1.5f, pp_bits.data(), kWords, spec_prev.data(), 1u, &cpu_pp_m);
+                        const bool ok_pp = run_coupled_step_ex(
+                            pp_logits, 1u, 1u, 1u, 1.0f, 4u, 100.0f, 1u,
+                            20u, 1.5f, pp_bits, spec_prev, 32u,
+                            br, vr, ls, tok, out_binds);
+                        ctx.check(ok_pp && tok == cpu_pp_tok && tok == 43 && br == 0u && vr == 3u,
+                                  "Coupled draft FSM applies presence_penalty to spec_tokens and matches CPU");
+
+                        const bool ok_k1_dyn = run_coupled_step_ex(
+                            flat_logits, 0u, 1u, 1u, 100.0f, 4u, 100.0f, 1u,
+                            1u, 0.0f, {}, {}, 32u,
+                            br, vr, ls, tok, out_binds);
+                        ctx.check(ok_k1_dyn && br == 0u && ls == 1u && tok == 0,
+                                  "Coupled draft top_k=1 produces infinite margin and bypasses DynK cutoff");
+
+                        const bool ok_k1_el = run_coupled_step_ex(
+                            flat_logits, 1u, 1u, 1u, 100.0f, 4u, 100.0f, 1u,
+                            1u, 0.0f, {}, {}, 32u,
+                            br, vr, ls, tok, out_binds);
+                        ctx.check(ok_k1_el && br == 1u && ls == 2u && tok == 0,
+                                  "Coupled draft top_k=1 extends Elastic K past K=2");
+
+                        std::vector<float> nan_logits = peak_logits;
+                        nan_logits[100] = std::numeric_limits<float>::quiet_NaN();
+                        const bool ok_nan = run_coupled_step_ex(
+                            nan_logits, 1u, 1u, 1u, 1.0f, 4u, 4.0f, 1u,
+                            20u, 0.0f, {}, {}, 32u,
+                            br, vr, ls, tok, out_binds);
+                        ctx.check(ok_nan && br == 0u && vr == 3u,
+                                  "Coupled draft NaN logit fails closed to zero margin without Elastic extension");
+
+                        const bool ok_room = run_coupled_step_ex(
+                            peak_logits, 1u, 1u, 1u, 1.0f, 4u, 4.0f, 1u,
+                            20u, 0.0f, {}, {}, 3u,
+                            br, vr, ls, tok, out_binds);
+                        ctx.check(ok_room && br == 0u && vr == 3u && tok == 42,
+                                  "Coupled draft Elastic K clamps to remaining_tokens boundary");
+
+                        const bool ok_m5 = run_coupled_step_ex(
+                            peak_logits, 1u, 3u, 1u, 1.0f, 4u, 4.0f, 1u,
+                            20u, 0.0f, {}, {}, 32u,
+                            br, vr, ls, tok, out_binds);
+                        ctx.check(ok_m5 && br == 0u && vr == 5u && tok == 42 &&
+                                      out_binds[3].variant_id == 22u &&
+                                      out_binds[4].variant_id == 17u &&
+                                      out_binds[4].workgroup_count_x == 5u &&
+                                      out_binds[5].variant_id == 18u &&
+                                      out_binds[6].workgroup_count_x == 5u,
+                                  "Coupled draft Elastic K=4 switches Verify to M5 and HeadScreen to M16");
+
+                        const bool ok_m16 = run_coupled_step_ex(
+                            peak_logits, 1u, 4u, 1u, 1.0f, 5u, 4.0f, 1u,
+                            20u, 0.0f, {}, {}, 32u,
+                            br, vr, ls, tok, out_binds);
+                        ctx.check(ok_m16 && br == 0u && vr == 6u && tok == 42 &&
+                                      out_binds[3].variant_id == 19u &&
+                                      out_binds[4].variant_id == 17u &&
+                                      out_binds[4].workgroup_count_x == 6u &&
+                                      out_binds[5].variant_id == 18u &&
+                                      out_binds[6].workgroup_count_x == 6u,
+                                  "Coupled draft Elastic K=5 switches Verify and HeadScreen bindings to M16");
+                    }
+
+                    fsm_stopped = fsm.shutdown(&queue).ok();
+                    ctx.check(fsm_stopped, "coupled draft FSM shutdown succeeds");
+                    if (fsm_stopped) {
+                        ctx.check(queue.shutdown().ok(), "coupled draft queue shutdown succeeds");
+                    }
+                } else {
+                    (void)queue.shutdown();
+                }
+
+                if (fsm_stopped) {
+                    if (vram_ka) (void)hipFree(vram_ka);
+                    if (dummy_out) (void)hipFree(dummy_out);
+                    if (dummy_ts) (void)hipFree(dummy_ts);
+                    if (comps) (void)hipFree(comps);
+                    if (d_plan) (void)hipFree(d_plan);
+                    if (d_vars) (void)hipFree(d_vars);
+                    if (d_ret) (void)hipFree(d_ret);
+                    if (d_srcs) (void)hipFree(d_srcs);
+                    if (d_bind) (void)hipFree(d_bind);
+                    if (d_ptrs) (void)hipFree(d_ptrs);
+                    if (d_rctx) (void)hipFree(d_rctx);
+                    if (h_sig) (void)hipHostFree(h_sig);
+                    if (d_step) (void)hipFree(d_step);
+                    if (d_samp) (void)hipFree(d_samp);
+                    if (d_logits) (void)hipFree(d_logits);
+                    if (d_blks) (void)hipFree(d_blks);
+                    if (d_bits) (void)hipFree(d_bits);
+                    if (d_uc) (void)hipFree(d_uc);
+                    if (d_rmax_v) (void)hipFree(d_rmax_v);
+                    if (d_rmax_i) (void)hipFree(d_rmax_i);
+                    if (d_vtok) (void)hipFree(d_vtok);
+                    if (d_vpos) (void)hipFree(d_vpos);
+                    if (d_vrows) (void)hipFree(d_vrows);
+                    if (d_hrows) (void)hipFree(d_hrows);
+                    if (d_bflag) (void)hipFree(d_bflag);
+                    if (d_lstep) (void)hipFree(d_lstep);
+                    if (d_pfa) (void)hipFree(d_pfa);
+                    if (d_acc) (void)hipFree(d_acc);
+                }
+            }
+            (void)part.value().shutdown();
+        }
     }
 
     return ctx.finish("test_gpu_mcu_in_wgp_sampling_gpu");

@@ -3012,7 +3012,7 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                 }
                 const bool elastic_ok =
                     a->elastic_max_drafts > a->max_drafts &&
-                    a->sampling_state == nullptr &&
+                    (a->sampling_state == nullptr || (use_coupled_draft && s_coupled_tok >= 0)) &&
                     (a->prev_full_accept_ptr == nullptr || *a->prev_full_accept_ptr != 0u);
                 uint32_t hard_cap = elastic_ok ? a->elastic_max_drafts : a->max_drafts;
                 uint32_t dyn_room_cap = 15u;
