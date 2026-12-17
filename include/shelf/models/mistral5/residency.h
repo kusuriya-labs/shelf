@@ -366,6 +366,10 @@ struct RankResidency {
     hipStream_t aux_stream = nullptr;
     hipEvent_t aux_start_ev = nullptr;
     hipEvent_t aux_done_ev = nullptr;
+    hipEvent_t descriptor_uploaded = nullptr;
+    Mistral5StepDescriptor host_descriptor{};
+    std::uint32_t* abort_device = nullptr;
+    std::uint64_t barrier_timeout_ticks = 0u;
     RankDeviceWeights weights{};
     RankStatePool state{};
     RankWorkspace ws{};
@@ -398,6 +402,7 @@ struct Residency {
     Mistral5SwitchTopology4 switch_topology{};
     std::vector<RankResidency> ranks;
     bool p2p_enabled = false;
+    std::uint32_t* abort_host = nullptr;
     std::size_t p2p_comm_slot_elems = 0u;
     std::vector<bf16_t*> p2p_comm_bufs;
     std::vector<bf16_t*> p2p_hier_bufs;
@@ -446,6 +451,7 @@ struct RankVramBreakdown {
     std::size_t dsa_indexer_bytes = 0u;
     std::size_t mtp_kv_dsa_bytes = 0u;
     std::size_t workspace_bytes = 0u;
+    std::size_t communication_bytes = 0u;
     std::size_t total_bytes = 0u;
     double kv_dsa_bytes_per_token_per_rank = 0.0;
     bool dcp_enabled = false;

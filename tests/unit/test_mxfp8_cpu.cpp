@@ -288,6 +288,25 @@ void test_matmul_parity_vs_fp32() {
 
 int main() {
     test_e8m0_scales_and_rounding();
+    {
+        std::array<uint8_t, 32> codes{};
+        std::array<uint8_t, 1> scales{};
+        Mxfp8CanonicalView v{1u, 1u, 32u, codes.data(), 32u, scales.data(), 1u};
+        Mxfp8NativeHost packed{};
+        check(preshuffle_mxfp8_native(v, packed), "one-row zero block");
+        auto native = packed.view();
+        native.rows += uint64_t{1} << 32u;
+        check(!native.validate(), "reject truncated native rows");
+        v.batch = (uint64_t{1} << 63u) + 1u;
+        v.n = 2u;
+        v.codes_bytes = 64u;
+        v.scales_bytes = 2u;
+        check(!v.validate(), "reject overflowing canonical row count");
+        std::array<float, 33> input{};
+        codes.fill(7u);
+        quantize_f32_to_mxfp8_g32(input.data(), 33u, 1u, 33u, 32u, nullptr, 0u, codes.data(), scales.data());
+        check(codes.front() == 7u, "reject undersized padded K");
+    }
     test_native_offset_bijection();
     test_bf16_roundtrip_and_row_ref_folding();
     test_edge_cases_and_precomputed_qscales();

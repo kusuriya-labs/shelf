@@ -496,6 +496,8 @@ struct Exl3SynthOptions {
     bool heterogeneous_experts = false;
     bool config_json_only = false;
     bool bad_mul1 = false;
+    bool row_blocks = false;
+    bool shifted_offsets = false;
     bool bad_int8_scale = false;
     bool f16_norm_test = true;
     bool include_mtp = false;
@@ -732,6 +734,19 @@ void write_synthetic_mini_exl3_checkpoint(const fs::path& dir, const Exl3SynthOp
         }
         std::memcpy(pmul.bytes.data(), &mult, sizeof(mult));
 
+        if (opt.row_blocks && prefix == "output") {
+            const std::size_t blocks = out_n / 128u;
+            pt.shape = {pt.bytes.size() / 2u};
+            planned.push_back({prefix + ".rowblk_rates", shelf::io::SType::U8, {blocks},
+                               std::vector<std::uint8_t>(blocks, static_cast<std::uint8_t>(rate_x2))});
+            PlannedTensor offs{prefix + ".rowblk_word_offs", shelf::io::SType::I64, {blocks + 1u},
+                               std::vector<std::uint8_t>((blocks + 1u) * sizeof(std::int64_t))};
+            for (std::size_t b = 0; b <= blocks; ++b) {
+                const std::int64_t offset = 2u * in_k * rate_x2 * b + (opt.shifted_offsets ? 1u : 0u);
+                std::memcpy(offs.bytes.data() + b * sizeof(offset), &offset, sizeof(offset));
+            }
+            planned.push_back(std::move(offs));
+        }
         storage[prefix] = {
             {"quant_format", "exl3"},
             {"bits_per_weight", static_cast<double>(rate_x2) * 0.5},
@@ -1174,6 +1189,9 @@ int main(int argc, char** argv) {
         bad = params;
         bad["moe"]["num_experts_per_tok"] = 257;
         ctx.check(!parse_config_json(bad.dump()).ok(), "reject oversized route count");
+        bad = params;
+        bad["mtp"]["n_layers"] = 4294967295u;
+        ctx.check(!parse_config_json(bad.dump()).ok(), "reject oversized MTP layer count");
         bad = params;
         bad["dsa"]["topk"] = 2049;
         ctx.check(!parse_config_json(bad.dump()).ok(), "reject invalid DSA top-k");
@@ -1672,6 +1690,21 @@ int main(int argc, char** argv) {
 
     // Stage 2c: Error rejection checks (bad mul1 multiplier, negative int8_w32 scale)
     {
+        for (const bool shifted : {false, true}) {
+            TempDir td("mini_row_blocks");
+            Exl3SynthOptions opt{};
+            opt.lm_head_mode = "exl3";
+            opt.row_blocks = true;
+            opt.shifted_offsets = shifted;
+            write_synthetic_mini_exl3_checkpoint(td.path, opt);
+            LoadCheckpointOptions load{};
+            load.tp_size = 4u;
+            load.tp_rank = 3u;
+            const auto ck = load_rank_checkpoint(td.path.string(), load);
+            ctx.check(ck.ok() == !shifted, shifted ? "reject shifted row offsets" : "load last row block shard");
+        }
+    }
+    {
         TempDir td_mul("mini_exl3_bad_mul1");
         Exl3SynthOptions sopt{};
         sopt.bad_mul1 = true;
@@ -1698,6 +1731,8 @@ int main(int argc, char** argv) {
 
     // 1. S3-F DCP mode parsing & page-ownership bijection invariants
     {
+        ctx.check(dcp_local_max_seq_len(UINT32_MAX, 4u, 128u) == 1073741824u,
+                  "DCP page rounding preserves large capacities");
         auto m_auto = parse_dcp_mode("auto");
         auto m_on = parse_dcp_mode("on");
         auto m_off = parse_dcp_mode("off");
@@ -1799,17 +1834,16 @@ int main(int argc, char** argv) {
                   "S3-A1 Fused WR+DualRead+RMSNorm matches unfused V1 bit-for-bit");
     }
 
-    // 3. S3-B GDP 3-step expanded Chunked WY/UT Prefill vs Sequential FP32 Decode (T >= 64, lower_bound=null)
     {
         std::mt19937 rng(271828u);
         std::normal_distribution<float> nd(0.0f, 0.35f);
         std::uniform_real_distribution<float> ud_dec(-6.0f, -0.01f);
         std::uniform_real_distribution<float> ud_beta(0.05f, 0.95f);
 
-        for (const std::uint32_t T : {64u, 97u}) {
+        for (const std::uint32_t T : {1u, 15u, 16u, 33u, 64u, 97u}) {
             const std::uint32_t H = 2u;
             const std::uint32_t DK = 128u;
-            const std::uint32_t DV = 64u;
+            const std::uint32_t DV = T == 33u ? 137u : 64u;
             const std::uint32_t NH = 3u;
             std::vector<float> q(T * H * DK), k(T * H * NH * DK), v(T * H * NH * DV);
             std::vector<float> log_dec(T * H), beta(T * H * NH);
@@ -1817,9 +1851,9 @@ int main(int argc, char** argv) {
             for (auto& x : k) x = cpu_ref::bf16_roundtrip(nd(rng));
             for (auto& x : v) x = cpu_ref::bf16_roundtrip(nd(rng));
             for (auto& x : log_dec) x = ud_dec(rng);
-            // Inject extreme negative decay (lower_bound=null stress test per risk R-2).
-            log_dec[7u * H] = -25.0f;
-            log_dec[33u * H + 1u] = -40.0f;
+            if (T > 7u) log_dec[7u * H] = -25.0f;
+            if (T > 33u) log_dec[33u * H + 1u] = -40.0f;
+            if (T == 33u) log_dec[H] = -std::numeric_limits<float>::infinity();
             for (auto& x : beta) x = ud_beta(rng);
 
             std::vector<float> ssm_seq(H * DV * DK, 0.0f);
@@ -2115,6 +2149,20 @@ int main(int argc, char** argv) {
                 ctx.check(rep_1m.kv_cache_bytes == 4u * dcp_1m.kv_cache_bytes &&
                               rep_1m.dsa_indexer_bytes == 4u * dcp_1m.dsa_indexer_bytes,
                           "S3-F TP=4 DCP KV and DSA caches are exact 4x smaller per GPU");
+                ctx.check(dcp_1m.communication_bytes > rep_1m.communication_bytes &&
+                              dcp_1m_mtp.gdp_snapshot_ring_bytes == 4u * dcp_1m_mtp.gdp_state_bytes,
+                          "DCP communication rings and GDP snapshots are budgeted");
+                auto wider_mtp = exl3_325;
+                wider_mtp.dsa.topk = 32u;
+                wider_mtp.mtp.dsa.enabled = true;
+                wider_mtp.mtp.dsa.topk = 1024u;
+                const auto wider = estimate_rank_vram_breakdown(
+                    wider_mtp, tp4.value(), 1048576u, 64u, false, DcpMode::On, 1u, true);
+                const auto narrower = estimate_rank_vram_breakdown(
+                    wider_mtp, tp4.value(), 1048576u, 64u, false, DcpMode::On, 1u, false);
+                ctx.check(wider.communication_bytes - narrower.communication_bytes ==
+                              (1024u - 32u) * 64u * 8u * kMistral5P2pRingSlots,
+                          "MTP topk sizes the DCP communication ring");
                 const double kib_per_tok_mtp = dcp_1m_mtp.kv_dsa_bytes_per_token_per_rank / 1024.0;
                 ctx.check(std::fabs(kib_per_tok_mtp - 1.571289) < 0.01,
                           "S3-F TP=4 DCP (+MTP BF16 KV / FP8 Indexer) footprint is 1.571 KiB/tok/rank");
@@ -2376,7 +2424,6 @@ int main(int argc, char** argv) {
 
         // 7e. S3-E Hierarchical 4-GPU BAR1 P2P Switch Topology Routing
         {
-            // Canonical rocm-dev topology: sw0=[0,1], sw1=[2,3]
             const std::array<std::string, 4u> paths_01_23 = {
                 "/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.0/0000:02:00.0/0000:03:00.0",
                 "/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.0/0000:02:08.0/0000:04:00.0",
@@ -2434,6 +2481,17 @@ int main(int argc, char** argv) {
             write_synthetic_mini_exl3_checkpoint(td_mtp_exl3.path, sopt);
         }
 
+        {
+            const auto path = td_mtp_exl3.path / "model.safetensors.index.json";
+            const auto original = Json::parse(std::ifstream(path));
+            for (const auto* key : {"mtp_linear.trellis", "mtp_layers.0.attention.indexer.wq_b.weight"}) {
+                auto bad = original;
+                bad["weight_map"].erase(key);
+                std::ofstream(path) << bad.dump();
+                ctx.check(!load_rank_checkpoint(td_mtp_exl3.path.string(), {}).ok(), std::string("reject missing ") + key);
+            }
+            std::ofstream(path) << original.dump();
+        }
         auto load_ranks_with_mtp = [&](const fs::path& dir, std::uint32_t tp, Mxfp8Mode mx_mode) {
             std::vector<RankCheckpoint> ranks;
             for (std::uint32_t r = 0u; r < tp; ++r) {

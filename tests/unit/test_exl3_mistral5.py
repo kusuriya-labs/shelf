@@ -1659,17 +1659,10 @@ def test_exl3_quantizer_to_cpp_engine_e2e_parity(tmp_path, monkeypatch, lm_head_
         json.dumps({"tokens": tokens}), encoding="utf-8"
     )
 
-    env = dict(os.environ)
-    llvm_lib = "/home/homelab1/coding-local/.local-artifacts/unified-bench-qwen38-27b-c1/deps/root23/usr/lib/llvm-23/lib"
-    if Path(llvm_lib).is_dir():
-        prev = env.get("LD_LIBRARY_PATH", "")
-        env["LD_LIBRARY_PATH"] = f"{llvm_lib}:{prev}" if prev else llvm_lib
-
     proc = subprocess.run(
         [str(cpu_bin), "--verify-reference", str(out_dir), str(ref_bin)],
         capture_output=True,
         text=True,
-        env=env,
         check=False,
     )
     assert proc.returncode == 0, f"C++ verify-reference failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

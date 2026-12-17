@@ -110,7 +110,7 @@ __global__ void __launch_bounds__(256) mistral5_router_sigmoid_topk_kernel(
         const float l = logits_row[e];
         const float b = router_biases != nullptr ? router_biases[e] : 0.0f;
         const float key = bias_on_logits != 0u ? (l + b) : (sigmoid_moe(l) + b);
-        s_keys[e] = isnan(key) ? 3.402823466e+38f : key;
+        s_keys[e] = fmaxf(key, -3.402823466e+38f);
     }
     if (tid == 0u) s_wsum = 0.0f;
     __syncthreads();
@@ -158,7 +158,7 @@ __global__ void __launch_bounds__(256) mistral5_router_sigmoid_topk_kernel(
                 const float w = sigmoid_moe(logits_row[best_id]);
                 out_w[k] = w;
                 s_wsum += w;
-                s_keys[best_id] = -3.402823466e+38f;
+                s_keys[best_id] = -__int_as_float(0x7f800000);
             }
         }
         __syncthreads();
@@ -485,7 +485,7 @@ hipError_t launch_moe_routed_mxfp4_forward(
     hipStream_t stream) {
     if (rows == 0u || topk == 0u) return hipSuccess;
     if (rows > ws.max_batch_rows || rows > ws.moe_group_capacity / topk ||
-        rows > (0x7fffffffu / 16u) / topk || w1.num_experts != w2.num_experts ||
+        rows > 65535u / topk || w1.num_experts != w2.num_experts || topk > w1.num_experts || topk > 256u ||
         w1.out_features != local_expert_hidden || w2.out_features != latent_dim) {
         return hipErrorInvalidValue;
     }
@@ -617,6 +617,12 @@ hipError_t launch_moe_routed_exl3_forward(
     float clamp_scale,
     hipStream_t stream) {
     if (rows == 0u || topk == 0u) return hipSuccess;
+    if (rows > ws.max_batch_rows || rows > ws.moe_group_capacity / topk || rows > 65535u / topk ||
+        w1.num_experts != w2.num_experts || topk > w1.num_experts || topk > 256u ||
+        w1.out_features != local_expert_hidden || w1.in_features != latent_dim ||
+        w2.out_features != latent_dim || w2.in_features != local_expert_hidden) {
+        return hipErrorInvalidValue;
+    }
     if (w1.padded_out != local_expert_hidden || w1.padded_in != latent_dim ||
         w2.padded_out != latent_dim || w2.padded_in != local_expert_hidden) {
         return hipErrorNotSupported;

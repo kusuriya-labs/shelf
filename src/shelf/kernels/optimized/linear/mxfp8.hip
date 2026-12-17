@@ -32,11 +32,6 @@ __device__ __forceinline__ bf16_t mxfp8_f32_to_bf16(float x) {
     return bf16_t{__bfloat16_as_ushort(__float2bfloat16(x))};
 }
 
-__device__ __forceinline__ float mxfp8_e8m0_to_f32(uint8_t byte) {
-    const uint32_t bits = static_cast<uint32_t>(byte) << 23u;
-    return __uint_as_float(bits != 0u ? bits : 0x00400000u);
-}
-
 __device__ __forceinline__ float mxfp8_e8m0_inv_to_f32(uint8_t byte) {
     const int32_t inv_exp = 254 - static_cast<int32_t>(byte);
     if (inv_exp <= 0) return __uint_as_float(0x00400000u);
@@ -44,15 +39,11 @@ __device__ __forceinline__ float mxfp8_e8m0_inv_to_f32(uint8_t byte) {
     return __uint_as_float(static_cast<uint32_t>(inv_exp) << 23u);
 }
 
-__device__ __forceinline__ float mxfp8_e8m0_product_f32(uint8_t a, uint8_t b) {
+__device__ __forceinline__ float mxfp8_accumulate(float dot, uint8_t a, uint8_t b, float acc) {
+    if (a == 255u || b == 255u) return __uint_as_float(0x7fc00000u);
     const int32_t exp_sum = static_cast<int32_t>(a) + static_cast<int32_t>(b) - 127;
-    if (exp_sum <= 0) {
-        return mxfp8_e8m0_to_f32(a) * mxfp8_e8m0_to_f32(b);
-    }
-    if (exp_sum >= 255) {
-        return __uint_as_float(0x7f000000u);
-    }
-    return __uint_as_float(static_cast<uint32_t>(exp_sum) << 23u);
+    if (exp_sum <= 0 || exp_sum >= 255) return acc + ldexpf(dot, exp_sum - 127);
+    return __builtin_fmaf(dot, __uint_as_float(static_cast<uint32_t>(exp_sum) << 23u), acc);
 }
 
 __device__ __forceinline__ uint8_t mxfp8_e8m0_from_amax(float amax) {
@@ -155,12 +146,9 @@ __global__ void __launch_bounds__(kGemvThreads) gemv_mxfp8_bf16_kernel(
     const uint8_t* wrow = weight_codes +
         static_cast<size_t>(out_tile) * (static_cast<size_t>(nb) * kBlockBytes) +
         static_cast<size_t>(lane) * 16u;
-    const uint8_t* wsrow = weight_scales + static_cast<size_t>(o_self) * weight_scale_stride;
+    const uint8_t* wsrow = out_valid ? weight_scales + static_cast<size_t>(o_self) * weight_scale_stride : nullptr;
 
-    float epi = 1.0f;
-    if constexpr (kFold) {
-        epi = out_valid ? mxfp8_e8m0_to_f32(weight_ref[o_self]) : 0.0f;
-    }
+    const uint8_t ref = kFold && out_valid ? weight_ref[o_self] : 0u;
 
     float acc[kRows];
     #pragma unroll
@@ -210,11 +198,7 @@ __global__ void __launch_bounds__(kGemvThreads) gemv_mxfp8_bf16_kernel(
             p = __builtin_amdgcn_dot4_f32_fp8_fp8(w.w, a3, p);
 
             if (amax > 0.0f) {
-                if constexpr (kFold) {
-                    acc[t] = __builtin_fmaf(p, mxfp8_e8m0_to_f32(as_byte), acc[t]);
-                } else {
-                    acc[t] = __builtin_fmaf(p, mxfp8_e8m0_product_f32(ws_byte, as_byte), acc[t]);
-                }
+                acc[t] = mxfp8_accumulate(p, kFold ? ref : ws_byte, as_byte, acc[t]);
             }
         }
     }
@@ -237,9 +221,6 @@ __global__ void __launch_bounds__(kGemvThreads) gemv_mxfp8_bf16_kernel(
             #pragma unroll
             for (uint32_t w = 0u; w < kGemvWarps; ++w) {
                 s += red[w][t][m_lane];
-            }
-            if constexpr (kFold) {
-                s *= epi;
             }
             const size_t out_idx = static_cast<size_t>(t) * output_row_stride + o_self;
             if (output_dtype == static_cast<uint32_t>(Mxfp8GemmOutputDType::BF16)) {
@@ -282,21 +263,18 @@ __global__ void __launch_bounds__(32) gemm_mxfp8_w8a8_wmma_kernel(
     const uint8_t* wrow = weight_codes +
         static_cast<size_t>(out_tile) * (static_cast<size_t>(nb) * kBlockBytes) +
         static_cast<size_t>(tid) * 16u;
-    const uint8_t* wsrow = weight_scales + static_cast<size_t>(o_self) * weight_scale_stride;
+    const uint8_t* wsrow = out_valid ? weight_scales + static_cast<size_t>(o_self) * weight_scale_stride : nullptr;
 
     const uint8_t* arow[MB];
     #pragma unroll
     for (int t = 0; t < MB; ++t) {
-        arow[t] = act_codes +
+        arow[t] = row_start + static_cast<uint32_t>(t) * kTileRow < rows ? act_codes +
             (static_cast<size_t>(row_start >> 4u) + static_cast<size_t>(t)) *
                 (static_cast<size_t>(nb) * kBlockBytes) +
-            static_cast<size_t>(tid) * 16u;
+            static_cast<size_t>(tid) * 16u : nullptr;
     }
 
-    float epi = 1.0f;
-    if constexpr (kFold) {
-        epi = out_valid ? mxfp8_e8m0_to_f32(weight_ref[o_self]) : 0.0f;
-    }
+    const uint8_t ref = kFold && out_valid ? weight_ref[o_self] : 0u;
 
     float8_t acc[MB];
     #pragma unroll
@@ -348,10 +326,7 @@ __global__ void __launch_bounds__(32) gemm_mxfp8_w8a8_wmma_kernel(
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const uint8_t as_b = s_as[t][s_base + static_cast<uint32_t>(j)];
-                const float sc = kFold
-                    ? mxfp8_e8m0_to_f32(as_b)
-                    : mxfp8_e8m0_product_f32(ws_byte, as_b);
-                acc[t][j] = __builtin_fmaf(c[j], sc, acc[t][j]);
+                acc[t][j] = mxfp8_accumulate(c[j], kFold ? ref : ws_byte, as_b, acc[t][j]);
             }
         }
     }
@@ -364,10 +339,7 @@ __global__ void __launch_bounds__(32) gemm_mxfp8_w8a8_wmma_kernel(
         for (int j = 0; j < 8; ++j) {
             const uint32_t r = r_base + static_cast<uint32_t>(j);
             if (r >= rows) continue;
-            float v = acc[t][j];
-            if constexpr (kFold) {
-                v *= epi;
-            }
+            const float v = acc[t][j];
             const size_t out_idx = static_cast<size_t>(r) * output_row_stride + o_self;
             if (output_dtype == static_cast<uint32_t>(Mxfp8GemmOutputDType::BF16)) {
                 static_cast<bf16_t*>(output)[out_idx] = mxfp8_f32_to_bf16(v);
@@ -396,10 +368,13 @@ hipError_t launch_mxfp8_quantize_activations_bf16(
     uint32_t input_row_stride,
     hipStream_t stream) {
     if (rows == 0u || k_padded == 0u) return hipSuccess;
-    if ((k_padded % 32u) != 0u || input == nullptr || act_codes == nullptr || act_scales == nullptr) {
+    if ((k_padded % 32u) != 0u || k > k_padded || input_row_stride < k || input == nullptr || act_codes == nullptr || act_scales == nullptr) {
         return hipErrorInvalidValue;
     }
     const uint32_t nb = k_padded >> 5u;
+    if (rows > UINT32_MAX - 15u || (static_cast<uint64_t>(rows) + 15u) / 16u * 16u * nb > UINT32_MAX - 7u) {
+        return hipErrorInvalidValue;
+    }
     const uint32_t row_tiles = (rows + 15u) >> 4u;
     const uint32_t total_waves = row_tiles * 16u * nb;
     const uint32_t blocks = (total_waves + 7u) >> 3u;
@@ -426,7 +401,9 @@ hipError_t launch_gemv_mxfp8_bf16(
     uint32_t output_row_stride,
     hipStream_t stream) {
     if (rows == 0u || out_features == 0u || k_padded == 0u) return hipSuccess;
-    if ((k_padded % 32u) != 0u || rows > 4u || weight_codes == nullptr || weight_scales == nullptr ||
+    if (k > k_padded || input_row_stride < k || output_row_stride < out_features ||
+        weight_scale_stride_bytes < k_padded / 32u || out_features > UINT32_MAX - 15u ||
+        (k_padded % 32u) != 0u || rows > 4u || weight_codes == nullptr || weight_scales == nullptr ||
         input == nullptr || output == nullptr) {
         return hipErrorInvalidValue;
     }
@@ -475,7 +452,9 @@ hipError_t launch_gemm_mxfp8_w8a8_wmma(
     uint32_t output_row_stride,
     hipStream_t stream) {
     if (rows == 0u || out_features == 0u || k_padded == 0u) return hipSuccess;
-    if ((k_padded % 32u) != 0u || weight_codes == nullptr || weight_scales == nullptr ||
+    if (output_row_stride < out_features || weight_scale_stride_bytes < k_padded / 32u ||
+        out_features > UINT32_MAX - 15u || rows > UINT32_MAX - 31u ||
+        (k_padded % 32u) != 0u || weight_codes == nullptr || weight_scales == nullptr ||
         act_codes == nullptr || act_scales == nullptr || output == nullptr) {
         return hipErrorInvalidValue;
     }

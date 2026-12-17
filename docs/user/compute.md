@@ -26,6 +26,10 @@ build/shelf-compute mistral5 --model-dir /path/to/model --device 0,1 \
 
 `--device` に重複のない 1、2、4 個の番号を指定すると、その台数でテンソル並列を行う。95B の重みは 32 GiB の GPU 1 台には収まらない。入力と生成の合計は `--max-seq-len`（既定 4096）以内にする。KV の `auto` は対応する設定で FP8、それ以外で BF16 を選ぶ。`bf16` は KV だけを切り替え、DSA の索引はモデル設定に従う。単発実行の既定は貪欲生成で、EOS（2）または生成上限で止まる。`--dump-logits` は最後の生成に使った FP32 ロジットを書き出す。全オプションは `build/shelf-compute mistral5 --help` で確認できる。
 
+[EXL3-INT8 変換済みの重み](quantize.md)も同じコマンドで読み込める。`--dcp auto` は 2 台または 4 台で KV と DSA 索引のページを分配する。`--dcp off` で各 GPU に全ページを置く。HIP Graph を無効にする場合は `SHELF_MISTRAL5_GRAPH=off` を指定する。
+
+内蔵 MTP を利用できる場合、`shelf-compute mistral5` と `shelf-compute mistral5 serve` は既定で最大 3 個のトークンを先読みする。`--mtp-drafts 0` で無効化し、1〜3 で上限を指定する。省略時は `SHELF_MISTRAL5_MTP_DRAFTS` とモデルの深さに従う。`--dyn-k off` で受理率や候補の差に応じた個数調整を止める。ロジットを保存する単発実行と `shelf-server` からの起動では先読みを使わない。JSON 応答の `mtp_stats` は検証ラウンドの統計で、`dyn_k_histogram` は計画した下書き数 0〜3 の順に回数を示す。`emitted_tokens` は先頭の生成トークンを除き、EOS で出力を切り詰める前の検証結果を数える。
+
 ## Inkling-2-Mini テキスト実行（実験的）
 
 ROCm から見えるデバイス 0 が `gfx1201` の環境で、`inkling2_loop` チェックポイントと入力トークン ID ファイルを指定する。

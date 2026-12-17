@@ -34,6 +34,42 @@ Status hip_check(hipError_t err, const char* what, const char* file, int line) {
     return Status::hip_error(what, hipGetErrorString(err), file, line);
 }
 
+template <typename Submit>
+hipGraphExec_t capture_graph(hipStream_t stream, Submit submit) {
+    if (hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal) != hipSuccess) {
+        (void)hipGetLastError();
+        return nullptr;
+    }
+    hipGraph_t graph = nullptr;
+    bool submitted = false;
+    try {
+        submitted = submit().ok();
+    } catch (...) {
+        (void)hipStreamEndCapture(stream, &graph);
+        if (graph) (void)hipGraphDestroy(graph);
+        throw;
+    }
+    const auto end = hipStreamEndCapture(stream, &graph);
+    hipGraphExec_t exec = nullptr;
+    if (submitted && end == hipSuccess && graph &&
+        hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) != hipSuccess) {
+        if (exec) (void)hipGraphExecDestroy(exec);
+        exec = nullptr;
+    }
+    if (graph) (void)hipGraphDestroy(graph);
+    if (!exec) (void)hipGetLastError();
+    return exec;
+}
+
+Status upload_step_descriptor(RankResidency& rr, const Mistral5StepDescriptor& desc) {
+    auto err = hipEventSynchronize(rr.descriptor_uploaded);
+    if (err != hipSuccess) return hip_check(err, "mistral5: wait for step descriptor", __FILE__, __LINE__);
+    rr.host_descriptor = desc;
+    err = hipMemcpyAsync(rr.ws.step_desc, &rr.host_descriptor, sizeof(desc), hipMemcpyHostToDevice, rr.stream);
+    if (err == hipSuccess) err = hipEventRecord(rr.descriptor_uploaded, rr.stream);
+    return hip_check(err, "mistral5: upload step descriptor", __FILE__, __LINE__);
+}
+
 class Mistral5BackendImpl final : public runtime::IInferenceBackend {
 public:
     explicit Mistral5BackendImpl(std::unique_ptr<Executor> executor)
@@ -335,9 +371,12 @@ Status Executor::reset() {
         return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
     }
     budget_state_.reset();
+    mtp_stats_.reset();
     pending_mtp_tokens_.clear();
     mtp_synced_ = false;
-    return residency_->reset_state();
+    const auto st = residency_->reset_state();
+    if (!st.ok()) return st;
+    return graph_cache_->invalidate_and_destroy();
 }
 
 std::uint32_t Executor::seq_len() const noexcept {
@@ -978,7 +1017,7 @@ Status Executor::run_rank_chunk(
             "mistral5: argmax", __FILE__, __LINE__);
         if (!st.ok()) return st;
     }
-    return Status::make_ok();
+    return team_->finish_p2p_chunk(rank);
 }
 
 Status Executor::forward_chunk(
@@ -999,6 +1038,7 @@ Status Executor::forward_chunk(
         !graph_cache_->is_capture_disabled() &&
         rows >= 1u &&
         rows <= kMistral5GraphMaxRows &&
+        rows <= residency_->ranks[0].ws.dsa_score_rows &&
         (!all_logits || rows <= residency_->ranks[0].ws.logits_max_rows) &&
         !(residency_->tp_size > 1u && !residency_->p2p_enabled);
 
@@ -1012,10 +1052,7 @@ Status Executor::forward_chunk(
                 RankResidency& rr = residency_->ranks[rank];
                 const Mistral5StepDescriptor host_desc =
                     make_step_descriptor(chunk, base_pos, rr.dcp, topk, key.graph_mode);
-                Status st = hip_check(
-                    hipMemcpyAsync(rr.ws.step_desc, &host_desc, sizeof(Mistral5StepDescriptor),
-                                   hipMemcpyHostToDevice, rr.stream),
-                    "mistral5: graph H2D step_desc", __FILE__, __LINE__);
+                Status st = upload_step_descriptor(rr, host_desc);
                 if (!st.ok()) return st;
                 st = hip_check(
                     hipGraphLaunch(entry->exec[rank], rr.stream),
@@ -1031,38 +1068,20 @@ Status Executor::forward_chunk(
         }
 
         // Capture full 44-block decode/verify graph per TP rank.
+        graph_cache_->prepare_insert();
         std::array<hipGraphExec_t, kMaxTpRanks> cap_exec{};
         std::array<int, kMaxTpRanks> cap_devs{};
         std::array<bool, kMaxTpRanks> cap_ok{};
         Status cap_run = team_->run([&](std::uint32_t rank) -> Status {
             RankResidency& rr = residency_->ranks[rank];
             cap_devs[rank] = rr.device_id;
-            const hipError_t berr = hipStreamBeginCapture(rr.stream, hipStreamCaptureModeThreadLocal);
-            if (berr != hipSuccess) {
-                (void)hipGetLastError();
-                return Status::make_ok();
-            }
-            Status rst = run_rank_chunk(
-                rank, rows, base_pos, all_logits, include_argmax,
-                true, rr.ws.step_desc, dcp_sparse_topk,
-                record_gdp_snapshots, save_target_hidden);
-            hipGraph_t graph = nullptr;
-            const hipError_t eerr = hipStreamEndCapture(rr.stream, &graph);
-            if (!rst.ok() || eerr != hipSuccess || graph == nullptr) {
-                if (graph != nullptr) (void)hipGraphDestroy(graph);
-                (void)hipGetLastError();
-                return Status::make_ok();
-            }
-            hipGraphExec_t exec = nullptr;
-            const hipError_t ierr = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
-            (void)hipGraphDestroy(graph);
-            if (ierr != hipSuccess || exec == nullptr) {
-                if (exec != nullptr) (void)hipGraphExecDestroy(exec);
-                (void)hipGetLastError();
-                return Status::make_ok();
-            }
-            cap_exec[rank] = exec;
-            cap_ok[rank] = true;
+            cap_exec[rank] = capture_graph(rr.stream, [&] {
+                return run_rank_chunk(
+                    rank, rows, base_pos, all_logits, include_argmax,
+                    true, rr.ws.step_desc, dcp_sparse_topk,
+                    record_gdp_snapshots, save_target_hidden);
+            });
+            cap_ok[rank] = cap_exec[rank] != nullptr;
             return Status::make_ok();
         });
 
@@ -1082,10 +1101,7 @@ Status Executor::forward_chunk(
                 RankResidency& rr = residency_->ranks[rank];
                 const Mistral5StepDescriptor host_desc =
                     make_step_descriptor(chunk, base_pos, rr.dcp, topk, key.graph_mode);
-                Status st = hip_check(
-                    hipMemcpyAsync(rr.ws.step_desc, &host_desc, sizeof(Mistral5StepDescriptor),
-                                   hipMemcpyHostToDevice, rr.stream),
-                    "mistral5: graph H2D step_desc", __FILE__, __LINE__);
+                Status st = upload_step_descriptor(rr, host_desc);
                 if (!st.ok()) return st;
                 st = hip_check(
                     hipGraphLaunch(stored.exec[rank], rr.stream),
@@ -1107,6 +1123,7 @@ Status Executor::forward_chunk(
                 cap_exec[r] = nullptr;
             }
         }
+        if (!cap_run.ok()) return cap_run;
         graph_cache_->disable_capture();
         graph_cache_->record_fallback();
     }
@@ -1518,7 +1535,7 @@ Status Executor::run_mtp_rank_chunk(
             if (!st.ok()) return st;
         }
     }
-    return Status::make_ok();
+    return team_->finish_p2p_chunk(rank);
 }
 
 Status Executor::forward_mtp_chunk(
@@ -1528,6 +1545,11 @@ Status Executor::forward_mtp_chunk(
     bool use_target_readout_as_prev) {
     const std::uint32_t rows = static_cast<std::uint32_t>(tokens.size());
     const std::uint32_t base_mtp_pos = residency_->ranks[0].state.mtp_seq_len;
+    const auto& rr0 = residency_->ranks[0];
+    if (tokens.empty() || tokens.size() > rr0.ws.max_batch_rows || base_mtp_pos > rr0.state.max_seq_len ||
+        tokens.size() > rr0.state.max_seq_len - base_mtp_pos) {
+        return Status::invalid_argument("mistral5: invalid MTP chunk size", __FILE__, __LINE__);
+    }
     const DsaConfig& mdsa = residency_->config.mtp.dsa.enabled
         ? residency_->config.mtp.dsa
         : residency_->config.dsa;
@@ -1541,6 +1563,7 @@ Status Executor::forward_mtp_chunk(
         !use_target_readout_as_prev &&
         rows >= 1u &&
         rows <= kMistral5GraphMaxRows &&
+        rows <= residency_->ranks[0].ws.dsa_score_rows &&
         !(residency_->tp_size > 1u && !residency_->p2p_enabled);
 
     if (can_graph) {
@@ -1553,10 +1576,7 @@ Status Executor::forward_mtp_chunk(
                 RankResidency& rr = residency_->ranks[rank];
                 const Mistral5StepDescriptor host_desc =
                     make_step_descriptor(tokens, base_mtp_pos, rr.dcp, topk, key.graph_mode);
-                Status st = hip_check(
-                    hipMemcpyAsync(rr.ws.step_desc, &host_desc, sizeof(Mistral5StepDescriptor),
-                                   hipMemcpyHostToDevice, rr.stream),
-                    "mistral5: mtp graph H2D step_desc", __FILE__, __LINE__);
+                Status st = upload_step_descriptor(rr, host_desc);
                 if (!st.ok()) return st;
                 st = hip_check(
                     hipGraphLaunch(entry->exec[rank], rr.stream),
@@ -1571,37 +1591,19 @@ Status Executor::forward_mtp_chunk(
             return Status::make_ok();
         }
 
+        graph_cache_->prepare_insert();
         std::array<hipGraphExec_t, kMaxTpRanks> cap_exec{};
         std::array<int, kMaxTpRanks> cap_devs{};
         std::array<bool, kMaxTpRanks> cap_ok{};
         Status cap_run = team_->run([&](std::uint32_t rank) -> Status {
             RankResidency& rr = residency_->ranks[rank];
             cap_devs[rank] = rr.device_id;
-            const hipError_t berr = hipStreamBeginCapture(rr.stream, hipStreamCaptureModeThreadLocal);
-            if (berr != hipSuccess) {
-                (void)hipGetLastError();
-                return Status::make_ok();
-            }
-            Status rst = run_mtp_rank_chunk(
-                rank, rows, base_mtp_pos, compute_last_logits, compute_last_top2,
-                false, true, rr.ws.step_desc, dcp_sparse_topk);
-            hipGraph_t graph = nullptr;
-            const hipError_t eerr = hipStreamEndCapture(rr.stream, &graph);
-            if (!rst.ok() || eerr != hipSuccess || graph == nullptr) {
-                if (graph != nullptr) (void)hipGraphDestroy(graph);
-                (void)hipGetLastError();
-                return Status::make_ok();
-            }
-            hipGraphExec_t exec = nullptr;
-            const hipError_t ierr = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
-            (void)hipGraphDestroy(graph);
-            if (ierr != hipSuccess || exec == nullptr) {
-                if (exec != nullptr) (void)hipGraphExecDestroy(exec);
-                (void)hipGetLastError();
-                return Status::make_ok();
-            }
-            cap_exec[rank] = exec;
-            cap_ok[rank] = true;
+            cap_exec[rank] = capture_graph(rr.stream, [&] {
+                return run_mtp_rank_chunk(
+                    rank, rows, base_mtp_pos, compute_last_logits, compute_last_top2,
+                    false, true, rr.ws.step_desc, dcp_sparse_topk);
+            });
+            cap_ok[rank] = cap_exec[rank] != nullptr;
             return Status::make_ok();
         });
 
@@ -1621,10 +1623,7 @@ Status Executor::forward_mtp_chunk(
                 RankResidency& rr = residency_->ranks[rank];
                 const Mistral5StepDescriptor host_desc =
                     make_step_descriptor(tokens, base_mtp_pos, rr.dcp, topk, key.graph_mode);
-                Status st = hip_check(
-                    hipMemcpyAsync(rr.ws.step_desc, &host_desc, sizeof(Mistral5StepDescriptor),
-                                   hipMemcpyHostToDevice, rr.stream),
-                    "mistral5: mtp graph H2D step_desc", __FILE__, __LINE__);
+                Status st = upload_step_descriptor(rr, host_desc);
                 if (!st.ok()) return st;
                 st = hip_check(
                     hipGraphLaunch(stored.exec[rank], rr.stream),
@@ -1645,6 +1644,7 @@ Status Executor::forward_mtp_chunk(
                 cap_exec[r] = nullptr;
             }
         }
+        if (!cap_run.ok()) return cap_run;
         graph_cache_->disable_capture();
         graph_cache_->record_fallback();
     }
@@ -1731,6 +1731,9 @@ Result<std::int32_t> Executor::prefill_speculative(
     const Status valid = validate_tokens(prompt);
     if (!valid.ok()) return valid;
     const std::uint32_t max_rows = residency_->ranks[0].ws.max_batch_rows;
+    if (mtp_enabled() && (seq_len() != 0u || mtp_seq_len() != 0u)) {
+        return Status::invalid_state("mistral5: reset before speculative prefill", __FILE__, __LINE__);
+    }
     const bool sync_mtp = mtp_enabled();
     const bool is_greedy = (sampling.temperature <= 0.0f);
     const std::uint32_t D = residency_->config.dim;
@@ -1979,6 +1982,9 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
     bool early_stopped = false;
 
     // Depth 1 (with any ground-truth catch-up pairs from previous round).
+    if (mtp_seq_len() > cur_seq || pending_mtp_tokens_.size() != cur_seq - mtp_seq_len()) {
+        return Status::invalid_state("mistral5: MTP history is out of sync", __FILE__, __LINE__);
+    }
     const std::uint32_t first_rows = static_cast<std::uint32_t>(pending_mtp_tokens_.size());
     Status st = forward_mtp_chunk(
         pending_mtp_tokens_, /*compute_last_logits=*/true, /*compute_last_top2=*/true,
@@ -2279,7 +2285,7 @@ Result<std::unique_ptr<runtime::IInferenceBackend>> create_mistral5_backend(
     ropts.arena_bytes_per_rank = config.arena_bytes_per_rank;
     ropts.force_bf16_kv = config.force_bf16_kv;
     ropts.validate_qscales = config.validate_qscales;
-    ropts.enable_mtp = config.enable_mtp;
+    ropts.enable_mtp = config.enable_mtp && config.mtp_drafts != 0;
     ropts.dcp_mode = config.dcp_mode;
     ropts.dcp_page_size = config.dcp_page_size;
     ropts.mxfp8_mode = config.mxfp8_mode;

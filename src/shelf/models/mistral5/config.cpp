@@ -571,6 +571,9 @@ Result<Mistral5Config> parse_config_json(const std::string& json_text) try {
             cfg.gdp.decay_activation = dec.value("activation", std::string("softplus"));
             if (dec.contains("lower_bound") && !dec.at("lower_bound").is_null()) {
                 cfg.gdp.decay_lower_bound = dec.at("lower_bound").get<float>();
+                if (!std::isfinite(*cfg.gdp.decay_lower_bound) || *cfg.gdp.decay_lower_bound > 0.0f) {
+                    return Status::invalid_argument("mistral5: invalid log decay lower bound", __FILE__, __LINE__);
+                }
             }
         } else {
             cfg.gdp.decay_activation = "softplus";
@@ -633,6 +636,9 @@ Result<Mistral5Config> parse_config_json(const std::string& json_text) try {
         cfg.mtp.enabled = true;
         cfg.mtp.n_layers = read_u32(mtp, "n_layers", 1u);
         cfg.mtp.depth = read_u32(mtp, "depth", 3u);
+        if (cfg.mtp.n_layers > 4096u) {
+            return Status::invalid_argument("mistral5: too many MTP layers", __FILE__, __LINE__);
+        }
         cfg.mtp.norm_strategy = mtp.value("norm_strategy", std::string("megatron"));
         cfg.mtp.is_moe = mtp.value("is_moe", false);
         cfg.mtp.shortcut_moe = mtp.value("shortcut_moe", false);
@@ -657,7 +663,7 @@ Result<Mistral5Config> parse_config_json(const std::string& json_text) try {
         }
     }
 
-    if (cfg.num_moe_layers != 0u && !cfg.moe.enabled) {
+    if ((cfg.num_moe_layers != 0u || cfg.mtp.is_moe) && !cfg.moe.enabled) {
         return Status::invalid_argument("mistral5: MoE layers require moe settings", __FILE__, __LINE__);
     }
     if (root_j.is_object() && root_j.contains("quantization_config") &&
@@ -713,8 +719,11 @@ Result<Mistral5Config> read_config(const std::string& model_dir) {
                 const Json qj = Json::parse(text.value());
                 parse_exl3_storage_json(qj, cfg);
                 parsed_tensor_storage = qj.is_object() && qj.contains("tensor_storage");
-            } catch (const std::exception&) {
+            } catch (const Json::exception& e) {
+                return Status::invalid_argument(e.what(), __FILE__, __LINE__);
             }
+        } else {
+            return text.status();
         }
     }
     if (!parsed_tensor_storage) {
@@ -898,7 +907,7 @@ std::uint32_t resolve_mtp_drafts(
         char* end = nullptr;
         const long parsed = std::strtol(env, &end, 10);
         if (end != env && *end == '\0' && parsed >= 0) {
-            return std::min(static_cast<std::uint32_t>(parsed), cap);
+            return static_cast<std::uint32_t>(std::min<long>(parsed, cap));
         }
     }
     return cap;
@@ -933,7 +942,7 @@ Result<DcpPagePlan> plan_dcp_sharding(
         : max_seq_len;
     plan.local_max_pages = plan.local_max_seq_len == 0u
         ? 0u
-        : ((plan.local_max_seq_len + page_size - 1u) / page_size);
+        : (1u + (plan.local_max_seq_len - 1u) / page_size);
     return plan;
 }
 

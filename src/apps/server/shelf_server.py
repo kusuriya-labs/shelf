@@ -548,6 +548,7 @@ def build_compute_argv(opts) -> list[str]:
             "--device", str(opts.device),
             "--max-seq-len", max_seq_arg,
             "--kv-cache-dtype", resolved_kv_dtype,
+            "--mtp-drafts", "0",
         ]
         if opts.arena_gib not in (None, "auto"):
             argv += ["--arena-gib", str(opts.arena_gib)]

@@ -794,7 +794,7 @@ void gdp_prefill_wy_chunked_cpu(
             float g_acc = 0.0f;
             for (std::uint32_t tau = 0u; tau < c_toks; ++tau) {
                 const std::size_t th = static_cast<std::size_t>(t0 + tau) * num_heads + h;
-                g_acc += log_decay[th];
+                g_acc += std::max(log_decay[th], -104.0f);
                 const float* qt = q + th * dk;
                 float qsq = 0.0f;
                 for (std::uint32_t d = 0u; d < dk; ++d) qsq += qt[d] * qt[d];
@@ -1222,7 +1222,7 @@ Result<std::vector<float>> forward_sharded_cpu(
                 for (std::uint32_t t = 0u; t < rows; ++t) {
                     for (std::uint32_t h = 0u; h < tp.local_gdp_v_heads; ++h) {
                         const float x = d_log[t * tp.local_gdp_v_heads + h] + db[h];
-                        const float sp = x <= 20.0f ? std::log(1.0f + std::exp(x)) : x;
+                        const float sp = x <= 20.0f ? std::log1p(std::exp(x)) : x;
                         float ld = -std::exp(al[h]) * sp;
                         if (cfg.gdp.decay_lower_bound.has_value() && ld < *cfg.gdp.decay_lower_bound) {
                             ld = *cfg.gdp.decay_lower_bound;
@@ -2266,7 +2266,7 @@ Result<TargetStepCpuOutput> step_target_sharded_cpu(
                 for (std::uint32_t t = 0u; t < rows; ++t) {
                     for (std::uint32_t h = 0u; h < vh; ++h) {
                         const float dec_in = d_log[t * vh + h] + dt_bias[h];
-                        const float sp = dec_in <= 20.0f ? std::log(1.0f + std::exp(dec_in)) : dec_in;
+                        const float sp = dec_in <= 20.0f ? std::log1p(std::exp(dec_in)) : dec_in;
                         float ld = -std::exp(a_log[h]) * sp;
                         if (cfg.gdp.decay_lower_bound.has_value() && ld < *cfg.gdp.decay_lower_bound) {
                             ld = *cfg.gdp.decay_lower_bound;

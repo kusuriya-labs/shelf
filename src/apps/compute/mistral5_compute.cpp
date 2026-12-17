@@ -382,6 +382,9 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
                         {"rounds", ms.rounds},
                         {"draft_tokens", ms.draft_tokens},
                         {"accepted_tokens", ms.accepted_tokens},
+                        {"emitted_tokens", ms.emitted_tokens},
+                        {"accept_rate", ms.accept_rate()},
+                        {"early_stopped_rounds", ms.early_stopped_rounds},
                         {"avg_accept_len", ms.avg_accept_len()},
                         {"dyn_k_histogram", Json::array({
                             ms.dyn_k_histogram[0], ms.dyn_k_histogram[1],

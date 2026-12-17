@@ -90,6 +90,9 @@ void quantize_f32_to_mxfp8_g32(
     uint64_t qscale_stride,
     uint8_t* codes,
     uint8_t* scales) noexcept {
+    if (k_padded == 0u || k > k_padded || k_padded % kMxfp8GroupElements != 0u ||
+        src_stride < k || n > SIZE_MAX / k_padded || (src_stride && n > SIZE_MAX / src_stride) ||
+        (precomputed_qscales && (qscale_stride < k_padded / kMxfp8GroupElements || n > SIZE_MAX / qscale_stride))) return;
     const uint64_t num_groups = k_padded / kMxfp8GroupElements;
     if (codes != nullptr) std::memset(codes, 0, n * k_padded);
     if (scales != nullptr) std::memset(scales, 0, n * num_groups);
@@ -140,6 +143,9 @@ void bf16_to_mxfp8_g32(
     uint64_t qscale_stride,
     uint8_t* codes,
     uint8_t* scales) noexcept {
+    if (k_padded == 0u || k > k_padded || k_padded % kMxfp8GroupElements != 0u ||
+        src_stride < k || n > SIZE_MAX / k_padded || (src_stride && n > SIZE_MAX / src_stride) ||
+        (precomputed_qscales && (qscale_stride < k_padded / kMxfp8GroupElements || n > SIZE_MAX / qscale_stride))) return;
     const uint64_t num_groups = k_padded / kMxfp8GroupElements;
     if (codes != nullptr) std::memset(codes, 0, n * k_padded);
     if (scales != nullptr) std::memset(scales, 0, n * num_groups);
@@ -204,6 +210,8 @@ bool Mxfp8CanonicalView::validate() const noexcept {
     if (batch == 0u || n == 0u || padded_k == 0u) return false;
     if ((padded_k % kMxfp8GroupElements) != 0u) return false;
     if (codes == nullptr || scales == nullptr) return false;
+    if (n > UINT32_MAX - (kMxfp8NativeOutputTile - 1u) || padded_k > UINT32_MAX ||
+        batch > SIZE_MAX / padded_k / n) return false;
     const uint64_t total_rows = batch * n;
     if (codes_bytes != total_rows * padded_k) return false;
     if (scales_bytes != total_rows * (padded_k / kMxfp8GroupElements)) return false;
@@ -216,6 +224,7 @@ bool Mxfp8NativeView::validate() const noexcept {
     }
     if ((padded_k % kMxfp8GroupElements) != 0u) return false;
     if (rows == 0u || (rows % kMxfp8NativeOutputTile) != 0u || rows < n) return false;
+    if (rows > UINT32_MAX || padded_k > UINT32_MAX || batch > SIZE_MAX / padded_k / rows) return false;
     if (blocks != padded_k / kMxfp8GroupElements) return false;
     if (codes_row_stride_bytes != blocks * kMxfp8NativeBlockBytes) return false;
     if (scale_row_stride_bytes != blocks) return false;
@@ -254,6 +263,7 @@ bool preshuffle_mxfp8_native(const Mxfp8CanonicalView& v, Mxfp8NativeHost& out) 
     const uint64_t nb = kp / kMxfp8GroupElements;
     const uint64_t tiles = (n + kMxfp8NativeOutputTile - 1u) / kMxfp8NativeOutputTile;
 
+    if (v.batch > SIZE_MAX / kp / (tiles * kMxfp8NativeOutputTile)) return false;
     out.batch = v.batch;
     out.n = n;
     out.padded_k = kp;
@@ -374,7 +384,8 @@ void reference_matmul_mxfp8_f32(
     uint64_t k,
     const Mxfp8NativeView& w,
     float* y) noexcept {
-    if (x == nullptr || y == nullptr || !w.validate() || w.batch != 1u || k > w.padded_k) return;
+    if (x == nullptr || y == nullptr || !w.validate() || w.batch != 1u || k > w.padded_k ||
+        w.n > SIZE_MAX / sizeof(float) / w.padded_k || rows > SIZE_MAX / sizeof(float) / std::max(k, w.n)) return;
     std::vector<float> w_f32(w.n * w.padded_k, 0.0f);
     dequantize_mxfp8_native(w, w_f32.data());
     for (uint64_t r = 0u; r < rows; ++r) {

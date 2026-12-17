@@ -43,6 +43,7 @@ public:
     Status run(const std::function<Status(std::uint32_t)>& fn);
     void reset_p2p_cursors(std::uint32_t rank) noexcept;
     void abort_p2p_barriers() noexcept;
+    Status finish_p2p_chunk(std::uint32_t rank);
     bool host_barrier_wait();
 
     Status all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t count);

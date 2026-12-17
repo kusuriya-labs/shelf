@@ -61,7 +61,7 @@ public:
     void configure_mtp(std::int32_t requested_drafts, DynKMode dyn_k_mode) noexcept;
     bool mtp_enabled() const noexcept;
     std::uint32_t max_mtp_drafts() const noexcept { return resolved_mtp_drafts_; }
-    bool dyn_k_enabled() const noexcept { return dyn_k_policy_.enabled; }
+    bool dyn_k_enabled() const noexcept { return mtp_enabled() && dyn_k_policy_.enabled; }
     const MtpStats& mtp_stats() const noexcept { return mtp_stats_; }
     void reset_mtp_stats() noexcept { mtp_stats_.reset(); }
 

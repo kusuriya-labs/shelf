@@ -70,7 +70,8 @@ __global__ void __launch_bounds__(32) mistral5_p2p_barrier_kernel(
     std::uint32_t self_rank,
     std::uint32_t barrier_id,
     std::uint32_t peer_mask,
-    std::uint32_t abort_offset) {
+    std::uint32_t* abort_flag,
+    std::uint64_t timeout_ticks) {
     if (threadIdx.x != 0u || blockIdx.x != 0u) return;
     __threadfence_system();
     const std::uint32_t epoch = local_epoch[barrier_id] + 1u;
@@ -85,6 +86,8 @@ __global__ void __launch_bounds__(32) mistral5_p2p_barrier_kernel(
         send_mask &= ~(1u << p);
     }
 
+    const auto started = static_cast<std::uint64_t>(wall_clock64());
+    std::uint32_t spins = 0u;
     std::uint32_t wait_mask = peer_mask & ~(1u << self_rank);
     while (wait_mask != 0u) {
         const std::uint32_t p = static_cast<std::uint32_t>(__ffs(static_cast<int>(wait_mask)) - 1);
@@ -94,9 +97,12 @@ __global__ void __launch_bounds__(32) mistral5_p2p_barrier_kernel(
         if (tp_epoch_reached(seen, epoch)) {
             wait_mask &= ~(1u << p);
         } else {
-            if (__hip_atomic_load(local_flags + abort_offset,
-                                  __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
-                return;
+            if ((++spins & 63u) == 0u) {
+                if (__hip_atomic_load(abort_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) return;
+                if (static_cast<std::uint64_t>(wall_clock64()) - started > timeout_ticks) {
+                    __hip_atomic_store(abort_flag, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                    return;
+                }
             }
             __builtin_amdgcn_s_sleep(2);
         }
@@ -610,7 +616,6 @@ TpTeam::~TpTeam() {
 
 void TpTeam::shutdown_workers() {
     if (workers_.empty()) return;
-    abort_p2p_barriers();
     barrier_.abort();
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -631,18 +636,14 @@ void TpTeam::reset_p2p_cursors(std::uint32_t rank) noexcept {
 }
 
 void TpTeam::abort_p2p_barriers() noexcept {
-    if (residency_ == nullptr || !residency_->p2p_enabled) return;
-    const std::uint32_t abort_val = 1u;
-    const std::size_t abort_off =
-        static_cast<std::size_t>(kMistral5P2pMaxBarriers) * kMaxTpRanks;
-    for (std::uint32_t r = 0u; r < tp_size_ && r < residency_->p2p_signal_flags.size(); ++r) {
-        if (residency_->p2p_signal_flags[r] != nullptr) {
-            (void)hipSetDevice(residency_->ranks[r].device_id);
-            (void)hipMemcpy(
-                residency_->p2p_signal_flags[r] + abort_off,
-                &abort_val, sizeof(abort_val), hipMemcpyHostToDevice);
-        }
+    if (residency_ && residency_->p2p_enabled && residency_->abort_host) {
+        __atomic_store_n(residency_->abort_host, 1u, __ATOMIC_RELEASE);
     }
+}
+
+Status TpTeam::finish_p2p_chunk(std::uint32_t rank) {
+    if (!residency_->p2p_enabled) return Status::make_ok();
+    return launch_p2p_barrier(rank, (1u << tp_size_) - 1u);
 }
 
 bool TpTeam::host_barrier_wait() {
@@ -663,18 +664,26 @@ Status TpTeam::launch_p2p_barrier(std::uint32_t rank, std::uint32_t peer_mask) {
     for (std::uint32_t p = 0u; p < tp_size_; ++p) {
         ptrs.ptrs[p] = residency_->p2p_signal_flags[p];
     }
-    const std::uint32_t abort_off = kMistral5P2pMaxBarriers * kMaxTpRanks;
+    const auto& rr = residency_->ranks[rank];
     hipLaunchKernelGGL(
         mistral5_p2p_barrier_kernel, dim3(1u), dim3(32u), 0u, residency_->ranks[rank].stream,
         residency_->p2p_epoch_counters[rank],
         residency_->p2p_signal_flags[rank],
-        ptrs, rank, b_id, peer_mask, abort_off);
+        ptrs, rank, b_id, peer_mask, rr.abort_device, rr.barrier_timeout_ticks);
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
         return Status::hip_error("mistral5: p2p barrier launch failed",
                                  hipGetErrorString(err), __FILE__, __LINE__);
     }
     return Status::make_ok();
+}
+
+static Status invoke_rank(const std::function<Status(std::uint32_t)>& fn, std::uint32_t rank) {
+    try {
+        return fn(rank);
+    } catch (...) {
+        return Status::invalid_state("mistral5: TP rank threw an exception", __FILE__, __LINE__);
+    }
 }
 
 void TpTeam::worker_loop(std::uint32_t rank) {
@@ -689,7 +698,7 @@ void TpTeam::worker_loop(std::uint32_t rank) {
 
         const hipError_t err = hipSetDevice(residency_->ranks[rank].device_id);
         Status st = err == hipSuccess
-            ? (*fn)(rank)
+            ? invoke_rank(*fn, rank)
             : Status::hip_error("mistral5: worker hipSetDevice failed",
                                 hipGetErrorString(err), __FILE__, __LINE__);
         rank_status_[rank] = st;
@@ -715,6 +724,11 @@ Status TpTeam::run(const std::function<Status(std::uint32_t)>& fn) {
         return fn(0u);
     }
 
+    const auto aborted = [&] {
+        return residency_->p2p_enabled && residency_->abort_host &&
+               __atomic_load_n(residency_->abort_host, __ATOMIC_ACQUIRE) != 0u;
+    };
+    if (aborted()) return Status::invalid_state("mistral5: P2P team aborted", __FILE__, __LINE__);
     barrier_.reset();
     for (std::uint32_t r = 0u; r < tp_size_; ++r) {
         rank_status_[r] = Status::make_ok();
@@ -729,7 +743,7 @@ Status TpTeam::run(const std::function<Status(std::uint32_t)>& fn) {
 
     const hipError_t err = hipSetDevice(residency_->ranks[0].device_id);
     Status st0 = err == hipSuccess
-        ? fn(0u)
+        ? invoke_rank(fn, 0u)
         : Status::hip_error("mistral5: rank 0 hipSetDevice failed",
                             hipGetErrorString(err), __FILE__, __LINE__);
     rank_status_[0] = st0;
@@ -747,6 +761,7 @@ Status TpTeam::run(const std::function<Status(std::uint32_t)>& fn) {
     for (std::uint32_t r = 0u; r < tp_size_; ++r) {
         if (!rank_status_[r].ok()) return rank_status_[r];
     }
+    if (aborted()) return Status::invalid_state("mistral5: P2P barrier timed out", __FILE__, __LINE__);
     return Status::make_ok();
 }
 
@@ -819,9 +834,9 @@ Status TpTeam::all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t c
                 mistral5_p2p_reduce2_bf16_vec_kernel,
                 dim3(1u), dim3(256u), 0u, rr.stream,
                 c_lo, c_hi, local_hier, nullptr, count, 0u);
-            if (hipGetLastError() != hipSuccess) {
+            if (const auto launch_err = hipGetLastError(); launch_err != hipSuccess) {
                 return Status::hip_error("mistral5: P2P 4-GPU stage1 small failed",
-                                         hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+                                         hipGetErrorString(launch_err), __FILE__, __LINE__);
             }
             bst = launch_p2p_barrier(rank, cross_mask);
             if (!bst.ok()) return bst;
@@ -833,9 +848,9 @@ Status TpTeam::all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t c
                 residency_->p2p_hier_bufs[sw0_r] + slot_off,
                 residency_->p2p_hier_bufs[sw1_r] + slot_off,
                 data, nullptr, count, 0u);
-            if (hipGetLastError() != hipSuccess) {
+            if (const auto launch_err = hipGetLastError(); launch_err != hipSuccess) {
                 return Status::hip_error("mistral5: P2P 4-GPU stage2 small failed",
-                                         hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+                                         hipGetErrorString(launch_err), __FILE__, __LINE__);
             }
             return Status::make_ok();
         }
@@ -855,9 +870,9 @@ Status TpTeam::all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t c
                 dim3(vec_grid_blocks(my_len, aligned)), dim3(256u), 0u, rr.stream,
                 c_lo + my_off, c_hi + my_off, local_hier + my_off, nullptr,
                 my_len, aligned ? 1u : 0u);
-            if (hipGetLastError() != hipSuccess) {
+            if (const auto launch_err = hipGetLastError(); launch_err != hipSuccess) {
                 return Status::hip_error("mistral5: P2P 4-GPU stage1 intra reduce failed",
-                                         hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+                                         hipGetErrorString(launch_err), __FILE__, __LINE__);
             }
         }
 
@@ -879,9 +894,9 @@ Status TpTeam::all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t c
                 dim3(vec_grid_blocks(my_len, aligned)), dim3(256u), 0u, rr.stream,
                 h0, h1, data + my_off, local_bcast + my_off,
                 my_len, aligned ? 1u : 0u);
-            if (hipGetLastError() != hipSuccess) {
+            if (const auto launch_err = hipGetLastError(); launch_err != hipSuccess) {
                 return Status::hip_error("mistral5: P2P 4-GPU stage2 cross reduce failed",
-                                         hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+                                         hipGetErrorString(launch_err), __FILE__, __LINE__);
             }
         }
 
@@ -895,9 +910,9 @@ Status TpTeam::all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t c
                 mistral5_p2p_copy_bf16_vec_kernel,
                 dim3(vec_grid_blocks(other_len, aligned)), dim3(256u), 0u, rr.stream,
                 peer_bcast, data + other_off, other_len, aligned ? 1u : 0u);
-            if (hipGetLastError() != hipSuccess) {
+            if (const auto launch_err = hipGetLastError(); launch_err != hipSuccess) {
                 return Status::hip_error("mistral5: P2P 4-GPU stage3 intra bcast failed",
-                                         hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+                                         hipGetErrorString(launch_err), __FILE__, __LINE__);
             }
         }
         return Status::make_ok();
@@ -970,6 +985,9 @@ Status TpTeam::all_gather_q_bf16(
         return Status::make_ok();
     }
 
+    if (local_elems > residency_->dcp_p2p_q_slot_elems) {
+        return Status::invalid_argument("mistral5: DCP query exceeds staging capacity", __FILE__, __LINE__);
+    }
     if (residency_->p2p_enabled && residency_->dcp_p2p_q_bufs.size() >= tp_size_) {
         const std::uint32_t slot = next_ring_slot(rank);
         const std::size_t slot_off = static_cast<std::size_t>(slot) * residency_->dcp_p2p_q_slot_elems;
@@ -1054,6 +1072,9 @@ Status TpTeam::all_gather_dcp_topk(
     RankResidency& rr = residency_->ranks[rank];
     const std::size_t elems = static_cast<std::size_t>(rows) * topk;
 
+    if (elems > residency_->dcp_p2p_topk_slot_elems || rows > residency_->dcp_p2p_topk_rows_slot) {
+        return Status::invalid_argument("mistral5: DCP topk exceeds staging capacity", __FILE__, __LINE__);
+    }
     if (residency_->p2p_enabled &&
         residency_->dcp_p2p_topk_scores.size() >= tp_size_ &&
         residency_->dcp_p2p_topk_scores[rank] != nullptr) {
@@ -1133,6 +1154,13 @@ Status TpTeam::all_gather_dcp_topk(
             if (cand.size() > keep) {
                 std::nth_element(cand.begin(), cand.begin() + keep, cand.end(), cmp);
                 cand.resize(keep);
+                const auto threshold = std::max_element(cand.begin(), cand.end(), cmp)->first;
+                std::sort(cand.begin(), cand.end(), [threshold](const auto& a, const auto& b) {
+                    const bool a_tie = a.first == threshold;
+                    const bool b_tie = b.first == threshold;
+                    if (a_tie != b_tie) return !a_tie;
+                    return a.second < b.second;
+                });
             }
             std::array<std::uint32_t, kMaxTpRanks> rank_cnt{};
             for (std::uint32_t i = 0u; i < keep; ++i) {
@@ -1181,6 +1209,10 @@ Status TpTeam::reduce_scatter_dcp_lse(
     const std::size_t full_o_elems = static_cast<std::size_t>(rows) * full_q_heads * head_dim;
     const std::size_t full_lse_elems = static_cast<std::size_t>(rows) * full_q_heads;
 
+    if (full_o_elems > residency_->dcp_p2p_o_slot_elems || full_lse_elems > residency_->dcp_p2p_lse_slot_elems ||
+        q_head_offset > full_q_heads || local_q_heads > full_q_heads - q_head_offset) {
+        return Status::invalid_argument("mistral5: DCP LSE exceeds staging capacity", __FILE__, __LINE__);
+    }
     if (residency_->p2p_enabled && residency_->dcp_p2p_o_bufs.size() >= tp_size_) {
         const std::uint32_t slot = next_ring_slot(rank);
         const std::size_t o_off = static_cast<std::size_t>(slot) * residency_->dcp_p2p_o_slot_elems;
@@ -1213,9 +1245,9 @@ Status TpTeam::reduce_scatter_dcp_lse(
                 residency_->dcp_p2p_o_bufs[3] + o_off, residency_->dcp_p2p_lse_bufs[3] + lse_off,
                 out_local_bf16, rows, full_q_heads, local_q_heads, q_head_offset, head_dim);
         }
-        if (hipGetLastError() != hipSuccess) {
+        if (const auto launch_err = hipGetLastError(); launch_err != hipSuccess) {
             return Status::hip_error("mistral5: dcp_lse P2P kernel failed",
-                                     hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+                                     hipGetErrorString(launch_err), __FILE__, __LINE__);
         }
         return Status::make_ok();
     }
@@ -1317,6 +1349,11 @@ bool probe_p2p_reduce(Residency& residency) noexcept {
     }
     constexpr std::uint32_t kProbeCount = 64u;
     if (residency.p2p_comm_slot_elems < kProbeCount) return false;
+    for (const auto& rr : residency.ranks) {
+        if (static_cast<std::size_t>(rr.ws.max_batch_rows) *
+                std::max(residency.config.dim, residency.config.moe.expert_latent_dim) < kProbeCount ||
+            !rr.abort_device || !rr.barrier_timeout_ticks) return false;
+    }
     std::array<bf16_t, kProbeCount> init_vals{};
     for (std::uint32_t i = 0u; i < kProbeCount; ++i) {
         init_vals[i] = host_f32_to_bf16(1.0f);
@@ -1338,24 +1375,31 @@ bool probe_p2p_reduce(Residency& residency) noexcept {
         }
     }
 
+    if (!residency.abort_host) return false;
     const bool saved_p2p = residency.p2p_enabled;
+    (void)hipGetLastError();
     residency.p2p_enabled = true;
-    TpTeam probe_team(residency);
-    const Status st = probe_team.run([&](std::uint32_t rank) -> Status {
-        probe_team.reset_p2p_cursors(rank);
-        Status ar = probe_team.all_reduce_bf16(
-            rank, residency.ranks[rank].ws.tp_reduce_buf, kProbeCount);
-        if (!ar.ok()) return ar;
-        const hipError_t sync_err = hipStreamSynchronize(residency.ranks[rank].stream);
-        if (sync_err != hipSuccess) {
-            return Status::hip_error("mistral5: probe sync failed",
-                                     hipGetErrorString(sync_err), __FILE__, __LINE__);
+    try {
+        TpTeam probe_team(residency);
+        const Status st = probe_team.run([&](std::uint32_t rank) -> Status {
+            probe_team.reset_p2p_cursors(rank);
+            Status ar = probe_team.all_reduce_bf16(
+                rank, residency.ranks[rank].ws.tp_reduce_buf, kProbeCount);
+            if (!ar.ok()) return ar;
+            const hipError_t sync_err = hipStreamSynchronize(residency.ranks[rank].stream);
+            if (sync_err != hipSuccess) {
+                return Status::hip_error("mistral5: probe sync failed",
+                                         hipGetErrorString(sync_err), __FILE__, __LINE__);
+            }
+            return Status::make_ok();
+        });
+        residency.p2p_enabled = saved_p2p;
+        if (!st.ok()) {
+            (void)hipGetLastError();
+            return false;
         }
-        return Status::make_ok();
-    });
-    residency.p2p_enabled = saved_p2p;
-    if (!st.ok()) {
-        (void)hipGetLastError();
+    } catch (...) {
+        residency.p2p_enabled = saved_p2p;
         return false;
     }
 

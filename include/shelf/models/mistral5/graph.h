@@ -98,6 +98,7 @@ public:
 
     Mistral5GraphEntry* find(const Mistral5GraphKey& key) noexcept;
     const Mistral5GraphEntry* find(const Mistral5GraphKey& key) const noexcept;
+    void prepare_insert() { entries_.reserve(entries_.size() + 1u); }
     Mistral5GraphEntry& insert(Mistral5GraphEntry&& entry);
     Status invalidate_and_destroy() noexcept;
 

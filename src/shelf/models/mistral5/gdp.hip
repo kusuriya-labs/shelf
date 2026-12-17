@@ -141,7 +141,7 @@ __global__ void __launch_bounds__(256) mistral5_gdp_gates_kernel(
     const std::uint32_t h = idx % num_heads;
 
     const float dec_in = bf16_to_f32_gdp(decay_logits[idx]) + dt_bias[h];
-    const float sp = dec_in <= 20.0f ? logf(1.0f + expf(dec_in)) : dec_in;
+    const float sp = dec_in <= 20.0f ? log1pf(expf(dec_in)) : dec_in;
     float ld = -expf(a_log[h]) * sp;
     if (has_lower_bound != 0u && ld < lower_bound) {
         ld = lower_bound;
@@ -335,7 +335,7 @@ __global__ void __launch_bounds__(128) mistral5_gdp_decode_wave32_nh3_k128_kerne
                 ld = log_decay[th];
             } else {
                 const float dec_in = bf16_to_f32_gdp(decay_logits[th]) + dt_bias_h;
-                const float sp = dec_in <= 20.0f ? logf(1.0f + expf(dec_in)) : dec_in;
+                const float sp = dec_in <= 20.0f ? log1pf(expf(dec_in)) : dec_in;
                 ld = -expf(a_log_h) * sp;
                 if (has_lower_bound != 0u && ld < lower_bound) {
                     ld = lower_bound;
@@ -490,7 +490,7 @@ __global__ void __launch_bounds__(128) mistral5_gdp_prefill_wy_prep_kernel(
         float g_acc = 0.0f;
         for (std::uint32_t tau = 0u; tau < c_toks; ++tau) {
             const std::size_t th = static_cast<std::size_t>(t0 + tau) * num_heads + h;
-            g_acc += log_decay[th];
+            g_acc += fmaxf(log_decay[th], -104.0f);
             s_G[tau * 3u + 0u] = g_acc;
             s_G[tau * 3u + 1u] = g_acc;
             s_G[tau * 3u + 2u] = g_acc;
@@ -558,17 +558,17 @@ __global__ void __launch_bounds__(128) mistral5_gdp_prefill_wy_prep_kernel(
     }
 
     // 7. Compute U = A * diag(beta) * V in strict FP32
-    if (tid < dv) {
+    for (std::uint32_t d = tid; d < dv; d += 128u) {
         for (std::uint32_t i = 0u; i < L_act; ++i) {
             float u_acc = 0.0f;
             for (std::uint32_t j = 0u; j <= i; ++j) {
                 const std::uint32_t tau_j = j / 3u;
                 const std::uint32_t u_j = j - tau_j * 3u;
                 const std::size_t th_j = static_cast<std::size_t>(t0 + tau_j) * num_heads + h;
-                const float vj = bf16_to_f32_gdp(v[(th_j * 3u + u_j) * dv + tid]);
+                const float vj = bf16_to_f32_gdp(v[(th_j * 3u + u_j) * dv + d]);
                 u_acc = fmaf(s_A[i][j] * s_beta[j], vj, u_acc);
             }
-            U_out[static_cast<std::size_t>(i) * dv + tid] = u_acc;
+            U_out[static_cast<std::size_t>(i) * dv + d] = u_acc;
         }
     }
 

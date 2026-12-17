@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -150,6 +151,11 @@ def test_mistral5_server_protocol_defaults(tmp_path: Path):
     assert tekken.is_mistral5_model_dir(exl3_dir) is True
     loaded_exl3 = shelf_server._load_model_config(exl3_dir)
     assert loaded_exl3.get("model_type") == "mistral5"
+    argv = shelf_server.build_compute_argv(SimpleNamespace(
+        model_dir=str(exl3_dir), compute="shelf-compute", device="0", max_seq_len="auto",
+        kv_cache_dtype="auto", arena_gib=None, mtp=False,
+    ))
+    assert argv[argv.index("--mtp-drafts") + 1] == "0"
     kv_exl3, is_auto_exl3 = shelf_server.resolve_default_kv_cache_dtype(loaded_exl3, "auto")
     assert is_auto_exl3 is True and kv_exl3 == "bf16"
 

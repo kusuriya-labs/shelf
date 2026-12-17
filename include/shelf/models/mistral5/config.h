@@ -151,8 +151,8 @@ constexpr std::uint32_t dcp_local_max_seq_len(
     std::uint32_t dcp_world,
     std::uint32_t page_size = kDcpPageSize) noexcept {
     if (dcp_world <= 1u || global_max_seq_len == 0u) return global_max_seq_len;
-    const std::uint32_t total_pages = (global_max_seq_len + page_size - 1u) / page_size;
-    const std::uint32_t local_pages = (total_pages + dcp_world - 1u) / dcp_world;
+    const std::uint32_t total_pages = 1u + (global_max_seq_len - 1u) / page_size;
+    const std::uint32_t local_pages = 1u + (total_pages - 1u) / dcp_world;
     return local_pages * page_size;
 }
 

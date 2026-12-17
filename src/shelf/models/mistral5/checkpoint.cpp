@@ -64,7 +64,7 @@ Result<HostVector> load_vector_slice(
         return Status::invalid_argument(
             ("mistral5: unexpected vector shape for " + name).c_str(), __FILE__, __LINE__);
     }
-    if (offset + length > expected_total) {
+    if (offset > expected_total || length > expected_total - offset) {
         return Status::invalid_argument(
             ("mistral5: vector slice out of range for " + name).c_str(), __FILE__, __LINE__);
     }
@@ -158,7 +158,8 @@ Result<HostMatrix> load_matrix_slice(
         return Status::invalid_argument(
             ("mistral5: unexpected matrix shape for " + name).c_str(), __FILE__, __LINE__);
     }
-    if (row_offset + row_count > expected_rows || col_offset + col_count > expected_cols) {
+    if (row_offset > expected_rows || row_count > expected_rows - row_offset ||
+        col_offset > expected_cols || col_count > expected_cols - col_offset) {
         return Status::invalid_argument(
             ("mistral5: matrix slice out of range for " + name).c_str(), __FILE__, __LINE__);
     }
@@ -257,7 +258,8 @@ Result<HostMatrix> load_exl3_matrix_slice(
     std::uint32_t col_offset,
     std::uint32_t col_count,
     std::unordered_set<std::string>& consumed) {
-    if (row_offset + row_count > expected_rows || col_offset + col_count > expected_cols) {
+    if (row_offset > expected_rows || row_count > expected_rows - row_offset ||
+        col_offset > expected_cols || col_count > expected_cols - col_offset) {
         return Status::invalid_argument(
             ("mistral5: EXL3 matrix slice out of range for " + prefix).c_str(), __FILE__, __LINE__);
     }
@@ -281,7 +283,8 @@ Result<HostMatrix> load_exl3_matrix_slice(
         return Status::invalid_argument(
             ("mistral5: invalid EXL3 tensor dtype for " + prefix).c_str(), __FILE__, __LINE__);
     }
-    if (suh_spec.shape.size() != 1u || svh_spec.shape.size() != 1u) {
+    if (suh_spec.shape.size() != 1u || svh_spec.shape.size() != 1u ||
+        suh_spec.shape[0] > UINT32_MAX || svh_spec.shape[0] > UINT32_MAX) {
         return Status::invalid_argument(
             ("mistral5: EXL3 suh/svh must be 1D for " + prefix).c_str(), __FILE__, __LINE__);
     }
@@ -322,6 +325,9 @@ Result<HostMatrix> load_exl3_matrix_slice(
     if (!tdata_res.ok()) return tdata_res.status();
     if (!suh_res.ok()) return suh_res.status();
     if (!svh_res.ok()) return svh_res.status();
+    if (suh_bytes != sizeof(std::uint16_t) * k_full_pad || svh_bytes != sizeof(std::uint16_t) * n_full_pad) {
+        return Status::invalid_argument("mistral5: invalid EXL3 scale buffer size", __FILE__, __LINE__);
+    }
     consumed.insert(tname);
     consumed.insert(suh_name);
     consumed.insert(svh_name);
@@ -402,24 +408,36 @@ Result<HostMatrix> load_exl3_matrix_slice(
             return 0u;
         };
 
-        const std::size_t blk_begin = row_offset / 128u;
-        const std::size_t blk_count = n_local_pad / 128u;
-        const std::uint64_t base_word_off = read_u64_elem(odata.value(), ospec.value().dtype, blk_begin);
-        const std::uint64_t end_word_off = read_u64_elem(odata.value(), ospec.value().dtype, blk_begin + blk_count);
-        out.exl3_row_blocks.resize(blk_count + 1u);
-        for (std::size_t b = 0u; b < blk_count; ++b) {
-            const std::uint64_t wo = read_u64_elem(odata.value(), ospec.value().dtype, blk_begin + b);
-            const std::uint32_t rate = static_cast<std::uint32_t>(
-                read_u64_elem(rdata.value(), rspec.value().dtype, blk_begin + b));
-            out.exl3_row_blocks[b] = quantization::exl3::RateBlock{wo - base_word_off, rate, 0u};
+        if (tbytes % sizeof(std::uint32_t) != 0u ||
+            rbytes != full_blocks * io::stype_elem_size(rspec.value().dtype) ||
+            obytes != (full_blocks + 1u) * io::stype_elem_size(ospec.value().dtype)) {
+            return Status::invalid_argument("mistral5: invalid rowblk byte count", __FILE__, __LINE__);
         }
-        out.exl3_row_blocks[blk_count] = quantization::exl3::RateBlock{end_word_off - base_word_off, 0u, 0u};
-        const std::uint64_t slice_u32_words = end_word_off - base_word_off;
+        const std::uint64_t packed_words = tbytes / sizeof(std::uint32_t);
+        std::vector<quantization::exl3::RateBlock> blocks(full_blocks + 1u);
+        for (std::size_t b = 0u; b <= full_blocks; ++b) {
+            const auto rate = b == full_blocks ? 0u : read_u64_elem(rdata.value(), rspec.value().dtype, b);
+            if (rate > 16u) {
+                return Status::invalid_argument("mistral5: invalid rowblk rate", __FILE__, __LINE__);
+            }
+            blocks[b] = {read_u64_elem(odata.value(), ospec.value().dtype, b),
+                         static_cast<std::uint32_t>(rate), 0u};
+        }
         if (!quantization::exl3::exl3_valid_row_blocks(
-                k_local_pad, n_local_pad, out.exl3_row_blocks.data(), out.exl3_row_blocks.size(), slice_u32_words)) {
+                k_full_pad, n_full_pad, blocks.data(), blocks.size(), packed_words)) {
             return Status::invalid_argument(
                 ("mistral5: invalid EXL3 row_blocks layout for " + prefix).c_str(), __FILE__, __LINE__);
         }
+        const std::size_t blk_begin = row_offset / 128u;
+        const std::size_t blk_count = n_local_pad / 128u;
+        const std::uint64_t base_word_off = blocks[blk_begin].word_offset;
+        const std::uint64_t slice_u32_words = blocks[blk_begin + blk_count].word_offset - base_word_off;
+        out.exl3_row_blocks.resize(blk_count + 1u);
+        for (std::size_t b = 0u; b < blk_count; ++b) {
+            const auto& block = blocks[blk_begin + b];
+            out.exl3_row_blocks[b] = {block.word_offset - base_word_off, block.rate_x2, 0u};
+        }
+        out.exl3_row_blocks[blk_count] = {slice_u32_words, 0u, 0u};
         out.exl3_trellis.resize(static_cast<std::size_t>(slice_u32_words) * 2u);
         std::memcpy(
             out.exl3_trellis.data(),
@@ -429,7 +447,8 @@ Result<HostMatrix> load_exl3_matrix_slice(
     }
 
     if (tspec.shape.size() != 3u || tspec.shape[0] != kt_full || tspec.shape[1] != nt_full ||
-        tspec.shape[2] == 0u || (tspec.shape[2] % 8u) != 0u) {
+        tspec.shape[2] == 0u || tspec.shape[2] > 128u || (tspec.shape[2] % 8u) != 0u ||
+        tbytes != static_cast<std::size_t>(kt_full) * nt_full * tspec.shape[2] * sizeof(std::uint16_t)) {
         return Status::invalid_argument(
             ("mistral5: unexpected EXL3 trellis shape for " + prefix).c_str(), __FILE__, __LINE__);
     }
@@ -470,7 +489,7 @@ Result<HostMatrix> load_int8_w32_matrix_slice(
     std::uint32_t col_count,
     std::unordered_set<std::string>& consumed) {
     if ((expected_cols % 32u) != 0u || col_offset != 0u || col_count != expected_cols ||
-        row_offset + row_count > expected_rows) {
+        row_offset > expected_rows || row_count > expected_rows - row_offset) {
         return Status::invalid_argument(
             ("mistral5: invalid int8_w32 slice geometry for " + prefix).c_str(), __FILE__, __LINE__);
     }
@@ -496,6 +515,10 @@ Result<HostMatrix> load_int8_w32_matrix_slice(
     auto sdata = index.tensor_data(sname, sbytes);
     if (!cdata.ok()) return cdata.status();
     if (!sdata.ok()) return sdata.status();
+    if (cbytes != static_cast<std::size_t>(expected_rows) * expected_cols ||
+        sbytes != static_cast<std::size_t>(expected_rows) * scale_cols * sizeof(std::uint16_t)) {
+        return Status::invalid_argument("mistral5: invalid int8_w32 byte count", __FILE__, __LINE__);
+    }
     consumed.insert(cname);
     consumed.insert(sname);
 
@@ -906,7 +929,8 @@ Result<Exl3ExpertPlaneHost> load_exl3_expert_plane(
         const auto& sus = suh_spec.value();
         const auto& svs = svh_spec.value();
         if (ts.dtype != io::SType::I16 || sus.dtype != io::SType::F16 || svs.dtype != io::SType::F16 ||
-            ts.shape.size() != 3u || sus.shape.size() != 1u || svs.shape.size() != 1u) {
+            ts.shape.size() != 3u || sus.shape.size() != 1u || svs.shape.size() != 1u ||
+            sus.shape[0] > UINT32_MAX || svs.shape[0] > UINT32_MAX || ts.shape[2] > 128u) {
             return Status::invalid_argument(
                 ("mistral5: invalid EXL3 expert tensor spec for " + base).c_str(), __FILE__, __LINE__);
         }
@@ -1023,6 +1047,14 @@ Result<Exl3ExpertPlaneHost> load_exl3_expert_plane(
                 return;
             }
             const std::uint32_t words = 8u * rates_x2[e];
+            if (sub != sizeof(std::uint16_t) * k_full_pad || svb != sizeof(std::uint16_t) * n_full_pad ||
+                tb != static_cast<std::size_t>(k_full_pad / 16u) * nt_full * words * sizeof(std::uint16_t)) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (first_err.ok()) {
+                    first_err = Status::invalid_argument("mistral5: invalid EXL3 expert byte count", __FILE__, __LINE__);
+                }
+                return;
+            }
             const auto* src_t = static_cast<const std::uint8_t*>(td.value());
             std::uint16_t* dst_t = out.trellis.data() + expert_u16_offsets[e];
             if (nt_off == 0u && nt_local == nt_full) {
@@ -1654,6 +1686,13 @@ Result<RankCheckpoint> load_rank_checkpoint(
     const bool mtp_present =
         options.load_mtp && cfg.mtp.enabled && cfg.mtp.n_layers > 0u &&
         (index.has_tensor("mtp_linear.weight") || index.has_tensor("mtp_linear.trellis"));
+    if (!mtp_present && options.load_mtp && cfg.mtp.enabled && cfg.mtp.n_layers > 0u) {
+        for (const auto& [name, _] : index.weight_map()) {
+            if (name.starts_with("mtp_")) {
+                return Status::invalid_argument("mistral5: incomplete MTP checkpoint, missing mtp_linear", __FILE__, __LINE__);
+            }
+        }
+    }
     if (mtp_present) {
         out.mtp.loaded = true;
         out.mtp.use_megatron_norm = (cfg.mtp.norm_strategy == "megatron");
@@ -1711,8 +1750,7 @@ Result<RankCheckpoint> load_rank_checkpoint(
             ml.attn.wo = wo.release();
 
             const std::string ip = p + "attention.indexer.";
-            const bool has_idx = cfg.mtp.dsa.enabled &&
-                (index.has_tensor(ip + "wq_b.weight") || index.has_tensor(ip + "wq_b.trellis"));
+            const bool has_idx = cfg.mtp.dsa.enabled;
             ml.attn.has_indexer = has_idx;
             if (has_idx) {
                 const std::uint32_t id_q = mtp_dsa.n_heads * mtp_dsa.head_dim;
@@ -1898,7 +1936,7 @@ Result<RankCheckpoint> load_rank_checkpoint(
     out.stats.consumed_tensors = consumed.size();
     for (const auto& [name, _] : index.weight_map()) {
         if (consumed.find(name) != consumed.end()) continue;
-        if (is_skipped_stage1_tensor(name)) {
+        if (is_skipped_stage1_tensor(name) && !(out.mtp.loaded && name.starts_with("mtp_"))) {
             ++out.stats.skipped_non_stage1_tensors;
         } else {
             ++out.stats.unexpected_tensors;
