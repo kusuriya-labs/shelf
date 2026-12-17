@@ -2841,10 +2841,12 @@ __device__ __forceinline__ void bm_run_gdn_core_verify(
     grid_barrier(args.ctrl, next_epoch, tid);
 
     const uint32_t gdn_rec_ctas = gdn_val_heads * 4u;
-    const uint32_t cur_bank = anchor != nullptr ? uniform_u32(anchor->cur_bank) : 0u;
-    const uint32_t bank_stride = anchor != nullptr ? uniform_u32(anchor->bank_row_stride) : mcu::kBatchMtpGdnBankRows;
+    const uint32_t defer_raw = anchor == nullptr ? uniform_u32(args.gdn_defer_state_store) : 0u;
+    const uint32_t cur_bank = anchor != nullptr ? uniform_u32(anchor->cur_bank) : ((defer_raw >> 4u) & 1u);
+    const uint32_t bank_stride = anchor != nullptr ? uniform_u32(anchor->bank_row_stride) : 16u;
     const uint32_t prev_cnt = anchor != nullptr ? uniform_u32(anchor->prev_slot_count) : 0u;
-    const uint32_t defer_mode = anchor != nullptr ? uniform_u32(anchor->defer_store) : uniform_u32(args.gdn_defer_state_store & 1u);
+    const uint32_t defer_mode = anchor != nullptr ? uniform_u32(anchor->defer_store) : (defer_raw & 1u);
+    const uint32_t single_prev_mask = anchor == nullptr ? ((defer_raw >> 16u) & 0xFFFFu) : 0u;
     const uint32_t cur_row_base = cur_bank * bank_stride;
     const uint32_t prev_row_bank_base = (1u - cur_bank) * bank_stride;
 
@@ -2885,21 +2887,33 @@ __device__ __forceinline__ void bm_run_gdn_core_verify(
                 state_head_g + static_cast<size_t>(kk) * 128u));
         }
 
-        if (anchor != nullptr && prev_cnt > 0u && r_idx < prev_cnt &&
-            anchor->prev_slot_id[r_idx] == run_slot &&
-            anchor->prev_committed[r_idx] > 0u &&
+        uint32_t prev_rb = prev_row_bank_base;
+        uint32_t prev_len = 0u;
+        uint32_t prev_mask = 0u;
+        if (anchor != nullptr) {
+            if (prev_cnt > 0u && r_idx < prev_cnt &&
+                anchor->prev_slot_id[r_idx] == run_slot &&
+                anchor->prev_committed[r_idx] > 0u) {
+                prev_rb = prev_row_bank_base + anchor->prev_row_begin[r_idx];
+                prev_len = anchor->prev_committed[r_idx];
+                prev_mask = 0xFFFFFFFFu;
+            }
+        } else if (single_prev_mask != 0u) {
+            prev_len = 16u;
+            prev_mask = single_prev_mask;
+        }
+        if (prev_len > 0u &&
             args.gdn_compact_delta != nullptr &&
             args.gdn_compact_k != nullptr &&
             args.gdn_compact_a != nullptr) {
-            const uint32_t prev_rb = prev_row_bank_base + anchor->prev_row_begin[r_idx];
-            const uint32_t prev_comm = anchor->prev_committed[r_idx];
             const uint64_t d_layer_off =
                 static_cast<uint64_t>(ld.state_index) * args.gdn_compact_delta_layer_stride;
             const uint64_t k_layer_off =
                 static_cast<uint64_t>(ld.state_index) * args.gdn_compact_k_layer_stride;
             const uint64_t a_layer_off =
                 static_cast<uint64_t>(ld.state_index) * args.gdn_compact_a_layer_stride;
-            for (uint32_t pm = 0u; pm < prev_comm; ++pm) {
+            for (uint32_t pm = 0u; pm < prev_len; ++pm) {
+                if ((prev_mask & (1u << pm)) == 0u) continue;
                 const uint64_t row_idx = static_cast<uint64_t>(prev_rb + pm);
                 const float4 pdelta = *reinterpret_cast<const float4*>(
                     args.gdn_compact_delta + d_layer_off +

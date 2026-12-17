@@ -115,6 +115,7 @@ struct FuzzCase {
     uint32_t m_rows = 1u;
     uint32_t pp = 1u;
     uint32_t k_drafts = 1u;
+    uint32_t mtp_draft_rows = 0u;
     uint32_t burst = 1u;
     uint32_t page_tokens = 16u;
     uint32_t mtp_window = 0u;
@@ -132,6 +133,7 @@ struct FuzzCase {
     bool inject_batch_mtp_emitted_overflow = false;
     bool inject_sampling_trace_oob = false;
     bool inject_sampling_work_budget_overflow = false;
+    bool inject_mtp_p1_sparse_overflow = false;
 };
 
 bool verify_qwen4_decode_scratch(const FuzzCase& fc) {
@@ -308,14 +310,26 @@ bool verify_qwen4_verify_scratch(const FuzzCase& fc) {
 }
 
 bool verify_mtp_draft_and_kv(const FuzzCase& fc) {
-    const std::size_t rows = static_cast<std::size_t>(fc.k_drafts) + 1u;
+    const std::size_t rows = fc.mtp_draft_rows != 0u
+        ? static_cast<std::size_t>(fc.mtp_draft_rows)
+        : (static_cast<std::size_t>(fc.k_drafts) + 1u);
     if (rows == 0u || rows > k::kQwen4_35bMtpMaxM) return false;
     const std::size_t cap = k::kQwen4_35bMtpScratchBytes - (fc.inject_oob_1b ? 1u : 0u);
     const std::size_t yprime_bytes =
         rows * static_cast<std::size_t>(fc.splits) * 4096u * sizeof(float) +
         (fc.inject_yprime_overlap_1b ? (256u * 1024u + 1u) : 0u);
-    const std::size_t embed_proj_bytes =
-        16u * 1024u + (fc.inject_yprime_overlap_1b ? 1u : 0u);
+    const std::size_t embed_proj_bytes = fc.inject_yprime_overlap_1b
+        ? (static_cast<std::size_t>(k::kQwen4_35bMtpMaxM) * 4u * 1024u + 1u)
+        : (rows * 4u * 1024u);
+    const std::size_t worst_ucnt =
+        std::min<std::size_t>(k::kQwen4_35bExperts, rows * k::kQwen4_35bTopK);
+    const std::size_t p1_chunks = fc.inject_mtp_p1_sparse_overflow
+        ? (worst_ucnt * 32u * rows + rows * 4u)
+        : (rows * (k::kQwen4_35bTopK * 32u + 4u));
+    const std::size_t q_codes_bytes = p1_chunks * 128u;
+    const std::size_t q_scales_elems = std::max<std::size_t>(
+        p1_chunks, static_cast<std::size_t>(k::kQwen4_35bMtpInjectScaleOff) + rows * 16u);
+    const std::size_t q_scales_bytes = q_scales_elems * sizeof(float);
 
     auto add_common = [&](SlabBoundsChecker& sc) -> bool {
         return sc.add(k::kQwen4_35bMtpOffHyperA, rows * 16u * 1024u) &&
@@ -329,8 +343,8 @@ bool verify_mtp_draft_and_kv(const FuzzCase& fc) {
                sc.add(k::kQwen4_35bMtpOffEmbedNorm, rows * 4u * 1024u) &&
                sc.add(k::kQwen4_35bMtpOffEmbedProj, embed_proj_bytes) &&
                sc.add(k::kQwen4_35bMtpOffYprime, yprime_bytes) &&
-               sc.add(k::kQwen4_35bMtpOffQCodes, rows * 128u * 1024u) &&
-               sc.add(k::kQwen4_35bMtpOffQScales, rows * 8u * 1024u);
+               sc.add(k::kQwen4_35bMtpOffQCodes, q_codes_bytes) &&
+               sc.add(k::kQwen4_35bMtpOffQScales, q_scales_bytes);
     };
 
     {
@@ -707,10 +721,13 @@ bool verify_in_wgp_sampling_bounds_and_budget(const FuzzCase& fc) {
 
     const std::size_t rows = static_cast<std::size_t>(fc.k_drafts) + 1u;
     const bool trace_mode = (fc.burst > 16u);
-    const std::size_t alloc_rows = trace_mode ? 260u : 4u;
+    const std::size_t max_rows = mcu::kMcuMultiWgpMaxRows;
+    const std::size_t alloc_rows = trace_mode ? (256u + max_rows) : max_rows;
     const std::size_t alloc_bytes =
         alloc_rows * kVocabAllocStride * sizeof(float) - (fc.inject_oob_1b ? 1u : 0u);
-    const std::size_t base_row = trace_mode ? (fc.inject_sampling_trace_oob ? 257u : 256u) : 0u;
+    const std::size_t oob_base =
+        (alloc_rows + 1u > rows) ? (alloc_rows + 1u - rows) : 257u;
+    const std::size_t base_row = trace_mode ? (fc.inject_sampling_trace_oob ? oob_base : 256u) : 0u;
     std::size_t last_row = 0u;
     std::size_t req_bytes = 0u;
     if (!checked_add_sz(base_row, rows, last_row) ||
@@ -811,10 +828,37 @@ void test_negative_self_checks(shelf_test::TestContext& ctx) {
                   "neg_selftest: in_wgp sampling trace_rows OOB caught");
     }
     {
+        ctx.check(mcu::kMcuMultiWgpMaxRows == 16u,
+                  "neg_selftest: kMcuMultiWgpMaxRows == 16");
+        FuzzCase m16_samp = base;
+        m16_samp.k_drafts = 15u;
+        m16_samp.burst = 16u;
+        ctx.check(verify_in_wgp_sampling_bounds_and_budget(m16_samp),
+                  "neg_selftest: in_wgp sampling M=16 cand_logits fits within 16 rows");
+        FuzzCase m16_trace = m16_samp;
+        m16_trace.burst = 32u;
+        ctx.check(verify_in_wgp_sampling_bounds_and_budget(m16_trace),
+                  "neg_selftest: in_wgp sampling M=16 trace_rows=272 fits");
+        FuzzCase m16_trace_oob = m16_trace;
+        m16_trace_oob.inject_sampling_trace_oob = true;
+        ctx.check(!verify_in_wgp_sampling_bounds_and_budget(m16_trace_oob),
+                  "neg_selftest: in_wgp sampling M=16 trace_rows OOB caught");
+    }
+    {
         FuzzCase swb = base;
         swb.inject_sampling_work_budget_overflow = true;
         ctx.check(!verify_in_wgp_sampling_bounds_and_budget(swb),
                   "neg_selftest: single-WGP stochastic sampling work-budget hazard caught");
+    }
+    {
+        FuzzCase m16 = base;
+        m16.mtp_draft_rows = k::kQwen4_35bMtpMaxM;
+        ctx.check(verify_mtp_draft_and_kv(m16),
+                  "neg_selftest: mtp_draft M=16 dense routed P1 prequant fits within 8 MiB scratch");
+        FuzzCase m16_sparse = m16;
+        m16_sparse.inject_mtp_p1_sparse_overflow = true;
+        ctx.check(!verify_mtp_draft_and_kv(m16_sparse),
+                  "neg_selftest: mtp_draft M=16 sparse routed P1 prequant overflow caught");
     }
     {
         FuzzCase rov = base;
@@ -879,6 +923,9 @@ void test_12000_pattern_fuzz(shelf_test::TestContext& ctx) {
         fc.pp = (iter % 10u == 0u) ? kPpBoundaryTable[(iter / 10u) % 10u]
                                    : rng.range_u32(1u, 131072u);
         fc.k_drafts = rng.range_u32(1u, 3u);
+        fc.mtp_draft_rows = (iter < k::kQwen4_35bMtpMaxM)
+            ? (iter + 1u)
+            : rng.range_u32(1u, k::kQwen4_35bMtpMaxM);
         fc.burst = rng.range_u32(1u, 32u);
         fc.page_tokens = 16u;
         fc.mtp_window = (rng.next() & 1ull) ? 4096u : 0u;

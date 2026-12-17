@@ -556,24 +556,20 @@ __device__ __forceinline__ void run_gdn_rec_verify(
         const uint32_t defer_raw = uniform_u32(args.gdn_defer_state_store);
         const uint32_t defer_mode = defer_raw & 1u;
         const uint32_t cur_bank = (defer_raw >> 4u) & 1u;
-        const uint32_t prev_committed = (defer_raw >> 8u) & 0xFu;
-        const uint32_t prev_mask_bits = (defer_raw >> 12u) & 0xFFu;
-        const uint32_t prev_row_mask = prev_mask_bits != 0u
-            ? prev_mask_bits
-            : (prev_committed > 0u ? ((1u << prev_committed) - 1u) : 0u);
-        const uint32_t cur_row_base = cur_bank * 8u;
+        const uint32_t prev_row_mask = (defer_raw >> 16u) & 0xFFFFu;
+        const uint32_t cur_row_base = cur_bank * 16u;
         if (prev_row_mask != 0u &&
             args.gdn_compact_delta != nullptr &&
             args.gdn_compact_k != nullptr &&
             args.gdn_compact_a != nullptr) {
-            const uint32_t prev_row_base = (1u - cur_bank) * 8u;
+            const uint32_t prev_row_base = (1u - cur_bank) * 16u;
             const uint64_t d_layer_off =
                 static_cast<uint64_t>(ld.state_index) * args.gdn_compact_delta_layer_stride;
             const uint64_t k_layer_off =
                 static_cast<uint64_t>(ld.state_index) * args.gdn_compact_k_layer_stride;
             const uint64_t a_layer_off =
                 static_cast<uint64_t>(ld.state_index) * args.gdn_compact_a_layer_stride;
-            for (uint32_t pm = 0u; pm < 8u; ++pm) {
+            for (uint32_t pm = 0u; pm < 16u; ++pm) {
                 if ((prev_row_mask & (1u << pm)) == 0u) continue;
                 const uint64_t row_idx = static_cast<uint64_t>(prev_row_base + pm);
                 const float4 pdelta = *reinterpret_cast<const float4*>(

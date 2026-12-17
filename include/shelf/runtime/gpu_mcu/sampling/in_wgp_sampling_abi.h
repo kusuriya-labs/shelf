@@ -174,7 +174,7 @@ struct alignas(64) InWgpSamplingState {
     uint64_t generation_limit = 0u;
     uint32_t trace_rows = 0u;
     float* cand_logits = nullptr;
-    uint32_t max_rows = 4u;
+    uint32_t max_rows = 16u;
     uint32_t max_unique = 128u;
 
     uint32_t dfa_current_state = 0u;

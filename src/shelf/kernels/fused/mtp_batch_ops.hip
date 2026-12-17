@@ -418,19 +418,21 @@ __device__ __forceinline__ float mwgp_eval_score_o1(
     bool has_presence,
     uint32_t bword,
     uint32_t lane,
+    const int32_t* spec_tokens,
     uint32_t spec_count,
-    int32_t sp0,
-    int32_t sp1,
-    int32_t sp2,
     bool& out_pres) noexcept {
     out_pres = false;
     if (!smp_mw::in_wgp_is_finite_f32(raw)) return -INFINITY;
     if (!has_presence) return raw;
     const int32_t itok = static_cast<int32_t>(tok);
     bool present = ((bword >> lane) & 1u) != 0u;
-    if (!present && spec_count > 0u) {
-        present = (itok == sp0) || (spec_count >= 2u && itok == sp1) ||
-                  (spec_count >= 3u && itok == sp2);
+    if (!present && spec_count > 0u && spec_tokens != nullptr) {
+        for (uint32_t i = 0u; i < spec_count; ++i) {
+            if (itok == spec_tokens[i]) {
+                present = true;
+                break;
+            }
+        }
     }
     if (!present) return raw;
     out_pres = true;
@@ -443,10 +445,8 @@ __device__ __forceinline__ float mwgp_eval_single_o1(
     const float* row_base,
     const smp_mw::InWgpSamplingState* s,
     bool has_presence,
-    uint32_t spec_count,
-    int32_t sp0,
-    int32_t sp1,
-    int32_t sp2) noexcept {
+    const int32_t* spec_tokens,
+    uint32_t spec_count) noexcept {
     if (tok < 0 || static_cast<uint32_t>(tok) >= s->vocab_size) return -INFINITY;
     const float raw = row_base[static_cast<uint32_t>(tok)];
     if (!smp_mw::in_wgp_is_finite_f32(raw)) return -INFINITY;
@@ -455,9 +455,13 @@ __device__ __forceinline__ float mwgp_eval_single_o1(
     const uint32_t widx = utok >> 5u;
     bool present = (s->presence_bitset != nullptr && widx < s->presence_bitset_words) &&
                    ((s->presence_bitset[widx] & (1u << (utok & 31u))) != 0u);
-    if (!present && spec_count > 0u) {
-        present = (tok == sp0) || (spec_count >= 2u && tok == sp1) ||
-                  (spec_count >= 3u && tok == sp2);
+    if (!present && spec_count > 0u && spec_tokens != nullptr) {
+        for (uint32_t i = 0u; i < spec_count; ++i) {
+            if (tok == spec_tokens[i]) {
+                present = true;
+                break;
+            }
+        }
     }
     if (!present) return raw;
     const float sc = smp_mw::apply_presence_freq_rep_penalties(raw, s->presence, true, 1u);
@@ -609,6 +613,7 @@ void shelf_gpu_mcu_mtp_sample_stage1(
     __shared__ uint32_t s_cand_cnt;
     __shared__ float s_lb_val;
     __shared__ int32_t s_lb_id;
+    __shared__ int32_t s_spec[mcu_mw::kMcuMultiWgpMaxRows];
 
     const uint32_t parts = (a != nullptr && a->parts != 0u) ? a->parts : 1u;
     const uint32_t row = blockIdx.x / parts;
@@ -634,10 +639,10 @@ void shelf_gpu_mcu_mtp_sample_stage1(
         const uint32_t* bitset = has_presence ? s->presence_bitset : nullptr;
         const uint32_t bitset_words = has_presence ? s->presence_bitset_words : 0u;
         const int32_t* spec_toks = a->verify_tokens != nullptr ? (a->verify_tokens + 1u) : nullptr;
-        const uint32_t spec_cnt = spec_toks != nullptr ? row : 0u;
-        const int32_t sp0 = spec_cnt >= 1u ? spec_toks[0] : -1;
-        const int32_t sp1 = spec_cnt >= 2u ? spec_toks[1] : -1;
-        const int32_t sp2 = spec_cnt >= 3u ? spec_toks[2] : -1;
+        const uint32_t spec_cnt =
+            (spec_toks != nullptr) ? (row < mcu_mw::kMcuMultiWgpMaxRows ? row : (mcu_mw::kMcuMultiWgpMaxRows - 1u)) : 0u;
+        if (tid < spec_cnt) s_spec[tid] = spec_toks[tid];
+        __syncthreads();
 
         uint32_t beg = 0u;
         uint32_t end = 0u;
@@ -653,7 +658,7 @@ void shelf_gpu_mcu_mtp_sample_stage1(
                 const uint32_t bw = (bitset != nullptr && widx < bitset_words) ? bitset[widx] : 0u;
                 bool phit = false;
                 const float v = mwgp_eval_score_o1(
-                    tok, row_base[tok], s, has_presence, bw, lane, spec_cnt, sp0, sp1, sp2, phit);
+                    tok, row_base[tok], s, has_presence, bw, lane, s_spec, spec_cnt, phit);
                 if (smp_mw::in_wgp_is_finite_f32(v)) {
                     ++t_fin;
                     if (bi == INT32_MAX || v > bv || (v == bv && static_cast<int32_t>(tok) < bi)) {
@@ -681,7 +686,7 @@ void shelf_gpu_mcu_mtp_sample_stage1(
                 const uint32_t bw = (bitset != nullptr && widx < bitset_words) ? bitset[widx] : 0u;
                 bool phit = false;
                 const float v = mwgp_eval_score_o1(
-                    tok, row_base[tok], s, has_presence, bw, lane, spec_cnt, sp0, sp1, sp2, phit);
+                    tok, row_base[tok], s, has_presence, bw, lane, s_spec, spec_cnt, phit);
                 if (smp_mw::in_wgp_is_finite_f32(v)) {
                     ++t_fin;
                     if (t_max_i == INT32_MAX || v > t_max_v ||
@@ -736,7 +741,7 @@ void shelf_gpu_mcu_mtp_sample_stage1(
                     const uint32_t bw = (bitset != nullptr && widx < bitset_words) ? bitset[widx] : 0u;
                     bool phit = false;
                     const float v = mwgp_eval_score_o1(
-                        tok, row_base[tok], s, has_presence, bw, lane, spec_cnt, sp0, sp1, sp2, phit);
+                        tok, row_base[tok], s, has_presence, bw, lane, s_spec, spec_cnt, phit);
                     if (smp_mw::in_wgp_is_finite_f32(v) &&
                         (lb_i == INT32_MAX || v > lb_v ||
                          (v == lb_v && static_cast<int32_t>(tok) <= lb_i))) {
@@ -792,7 +797,7 @@ void shelf_gpu_mcu_mtp_sample_stage1(
                 const uint32_t bw = (bitset != nullptr && widx < bitset_words) ? bitset[widx] : 0u;
                 bool phit = false;
                 const float v = mwgp_eval_score_o1(
-                    tok, row_base[tok], s, has_presence, bw, lane, spec_cnt, sp0, sp1, sp2, phit);
+                    tok, row_base[tok], s, has_presence, bw, lane, s_spec, spec_cnt, phit);
                 if (smp_mw::in_wgp_is_finite_f32(v)) {
                     ++t_fin;
                     if (bi == INT32_MAX || v > bv || (v == bv && static_cast<int32_t>(tok) < bi)) {
@@ -821,6 +826,7 @@ void shelf_gpu_mcu_mtp_sample_stage2(
     __shared__ int32_t s_wid[9];
     __shared__ uint32_t s_wcnt[9];
     __shared__ double s_wacc[9];
+    __shared__ int32_t s_spec[mcu_mw::kMcuMultiWgpMaxRows];
 
     const uint32_t parts = (a != nullptr && a->parts != 0u) ? a->parts : 1u;
     const uint32_t row = blockIdx.x / parts;
@@ -864,10 +870,10 @@ void shelf_gpu_mcu_mtp_sample_stage2(
             const uint32_t* bitset = has_presence ? s->presence_bitset : nullptr;
             const uint32_t bitset_words = has_presence ? s->presence_bitset_words : 0u;
             const int32_t* spec_toks = a->verify_tokens != nullptr ? (a->verify_tokens + 1u) : nullptr;
-            const uint32_t spec_cnt = spec_toks != nullptr ? row : 0u;
-            const int32_t sp0 = spec_cnt >= 1u ? spec_toks[0] : -1;
-            const int32_t sp1 = spec_cnt >= 2u ? spec_toks[1] : -1;
-            const int32_t sp2 = spec_cnt >= 3u ? spec_toks[2] : -1;
+            const uint32_t spec_cnt =
+                (spec_toks != nullptr) ? (row < mcu_mw::kMcuMultiWgpMaxRows ? row : (mcu_mw::kMcuMultiWgpMaxRows - 1u)) : 0u;
+            if (tid < spec_cnt) s_spec[tid] = spec_toks[tid];
+            __syncthreads();
 
             const uint64_t row_sidx = s->stochastic.sample_index + static_cast<uint64_t>(row);
             uint64_t att_base[mcu_mw::kMcuMultiWgpGumbelAttempts];
@@ -894,7 +900,7 @@ void shelf_gpu_mcu_mtp_sample_stage2(
                 const uint32_t bw = (bitset != nullptr && widx < bitset_words) ? bitset[widx] : 0u;
                 bool phit = false;
                 const float v = mwgp_eval_score_o1(
-                    tok, row_base[tok], s, has_presence, bw, lane, spec_cnt, sp0, sp1, sp2, phit);
+                    tok, row_base[tok], s, has_presence, bw, lane, s_spec, spec_cnt, phit);
                 if (!smp_mw::in_wgp_is_finite_f32(v)) continue;
                 const float scaled = (v - lmax) / temp;
                 if (compute_z) {
@@ -940,6 +946,7 @@ void shelf_gpu_mcu_mtp_sample_stage3(
     __shared__ float s_cand_logit[mcu_mw::kMcuMultiWgpGumbelAttempts];
     __shared__ uint32_t s_active_mask;
     __shared__ float s_min_active_logit;
+    __shared__ int32_t s_spec[mcu_mw::kMcuMultiWgpMaxRows];
 
     const uint32_t parts = (a != nullptr && a->parts != 0u) ? a->parts : 1u;
     const uint32_t row = blockIdx.x / parts;
@@ -975,10 +982,10 @@ void shelf_gpu_mcu_mtp_sample_stage3(
         const uint32_t* bitset = has_presence ? s->presence_bitset : nullptr;
         const uint32_t bitset_words = has_presence ? s->presence_bitset_words : 0u;
         const int32_t* spec_toks = a->verify_tokens != nullptr ? (a->verify_tokens + 1u) : nullptr;
-        const uint32_t spec_cnt = spec_toks != nullptr ? row : 0u;
-        const int32_t sp0 = spec_cnt >= 1u ? spec_toks[0] : -1;
-        const int32_t sp1 = spec_cnt >= 2u ? spec_toks[1] : -1;
-        const int32_t sp2 = spec_cnt >= 3u ? spec_toks[2] : -1;
+        const uint32_t spec_cnt =
+            (spec_toks != nullptr) ? (row < mcu_mw::kMcuMultiWgpMaxRows ? row : (mcu_mw::kMcuMultiWgpMaxRows - 1u)) : 0u;
+        if (tid < spec_cnt) s_spec[tid] = spec_toks[tid];
+        __syncthreads();
 
         for (uint32_t att = 0u; att < mcu_mw::kMcuMultiWgpGumbelAttempts; ++att) {
             float gv = (tid < parts) ? sc->part_gval[row][att][tid] : -INFINITY;
@@ -995,7 +1002,7 @@ void shelf_gpu_mcu_mtp_sample_stage3(
                 const int32_t cid = s_cand_id[att];
                 float clog = -INFINITY;
                 if (cid != INT32_MAX && total_finite > 0u && smp_mw::in_wgp_is_finite_f32(lmax)) {
-                    clog = mwgp_eval_single_o1(cid, row_base, s, has_presence, spec_cnt, sp0, sp1, sp2);
+                    clog = mwgp_eval_single_o1(cid, row_base, s, has_presence, s_spec, spec_cnt);
                     const float cw = ::expf((clog - lmax) / temp);
                     if (smp_mw::in_wgp_is_finite_f32(clog) && (min_p <= 0.0f || cw >= min_p)) {
                         amask |= (1u << att);
@@ -1037,7 +1044,7 @@ void shelf_gpu_mcu_mtp_sample_stage3(
                 const uint32_t bw = (bitset != nullptr && widx < bitset_words) ? bitset[widx] : 0u;
                 bool phit = false;
                 const float v = mwgp_eval_score_o1(
-                    tok, row_base[tok], s, has_presence, bw, lane, spec_cnt, sp0, sp1, sp2, phit);
+                    tok, row_base[tok], s, has_presence, bw, lane, s_spec, spec_cnt, phit);
                 if (!smp_mw::in_wgp_is_finite_f32(v) || v < min_active_logit) continue;
                 const double w = static_cast<double>(::expf((v - lmax) / temp));
                 const int32_t itok = static_cast<int32_t>(tok);

@@ -1097,10 +1097,17 @@ void shelf_gpu_mcu_qwen4_35b_batch_head_screen_fwd_wmma(
             if (g + 1u < groups) mcu_hs_lds_sync();
         }
 
+        const uint32_t offset = a->trace_offset != nullptr ? *a->trace_offset : 0u;
+        float* out_logits = (a->full_logits != nullptr && a->full_logits_use_screen != 0u)
+            ? (a->full_logits + static_cast<size_t>(offset) * vocab)
+            : nullptr;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const uint32_t r = half * 8u + static_cast<uint32_t>(i);
             const float v = out[i];
+            if (out_logits != nullptr && r < rows) {
+                out_logits[static_cast<size_t>(r) * vocab + j] = v;
+            }
             float m = (r < rows && v == v) ? v : -INFINITY;
 #pragma unroll
             for (int o = 8; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));

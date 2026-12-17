@@ -1398,28 +1398,25 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
         const auto& wg = in_args.weights[in_args.w_gate_experts];
         const auto& wu = in_args.weights[in_args.w_up_experts];
         const auto& wsd = in_args.weights[in_args.w_shared_down_proj];
-        const uint32_t routed_pq = ucnt * 32u * m_count;
+        const uint32_t routed_pq = m_count * kTopK * 32u;
         const uint32_t shared_pq = has_shared ? (m_count * 4u) : 0u;
         for (uint32_t gw = cta * 8u + warp; gw < routed_pq + shared_pq; gw += active_grid() * 8u) {
             if (gw < routed_pq) {
-                const uint32_t pair = gw / (16u * m_count);
-                const uint32_t u = pair >> 1u;
-                const bool is_up = (pair & 1u) != 0u;
-                const uint32_t rem = gw % (16u * m_count);
-                const uint32_t m_idx = rem >> 4u;
+                const uint32_t ps = gw >> 5u;
+                const uint32_t rem = gw & 31u;
+                const bool is_up = (rem >= 16u);
                 const uint32_t qkc = rem & 15u;
-                if (m_idx < in_args.verify_ctrl->unique_pair_count[u]) {
-                    const auto& pw = is_up ? wu : wg;
-                    if (pw.format != kEncBf16) {
-                        const uint32_t exp_id = static_cast<uint32_t>(in_args.verify_ctrl->unique_expert_id[u]);
-                        const uint32_t pm = in_args.verify_ctrl->unique_pair_m[u][m_idx];
-                        const uint16_t* suh = reinterpret_cast<const uint16_t*>(
-                            static_cast<const uint8_t*>(pw.payload.exl3.suh) +
-                            static_cast<uint64_t>(exp_id) * pw.payload.exl3.suh_batch_stride_bytes);
-                        quantize_128_chunk_suh(
-                            sc_bf16(kQwen4_35bMtpOffMixed) + pm * kH, nullptr, suh,
-                            qkc, lane, true, sc_qc() + gw * 32u, sc_qs() + gw);
-                    }
+                const auto& pw = is_up ? wu : wg;
+                if (pw.format != kEncBf16) {
+                    const uint32_t pm = ps / kTopK;
+                    const uint32_t pk = ps % kTopK;
+                    const uint32_t exp_id = static_cast<uint32_t>(in_args.verify_ctrl->sel_expert[pm][pk]);
+                    const uint16_t* suh = reinterpret_cast<const uint16_t*>(
+                        static_cast<const uint8_t*>(pw.payload.exl3.suh) +
+                        static_cast<uint64_t>(exp_id) * pw.payload.exl3.suh_batch_stride_bytes);
+                    quantize_128_chunk_suh(
+                        sc_bf16(kQwen4_35bMtpOffMixed) + pm * kH, nullptr, suh,
+                        qkc, lane, true, sc_qc() + gw * 32u, sc_qs() + gw);
                 }
             } else if (has_shared && wsd.format != kEncBf16) {
                 const uint32_t srel = gw - routed_pq;
@@ -1445,13 +1442,13 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
                 const uint32_t nb = is_up ? (sub - 4u) : sub;
                 const uint32_t m_cnt = in_args.verify_ctrl->unique_pair_count[u];
                 const uint32_t exp_id = static_cast<uint32_t>(in_args.verify_ctrl->unique_expert_id[u]);
-                const uint32_t base_q = (u * 2u + (is_up ? 1u : 0u)) * (16u * m_count);
                 if (tid < m_cnt) {
                     const uint32_t pm = in_args.verify_ctrl->unique_pair_m[u][tid];
                     const uint32_t pk = in_args.verify_ctrl->unique_pair_k[u][tid];
-                    s.u.exl3.q_base_lds[tid] = base_q + tid * 16u;
+                    const uint32_t ps = pm * kTopK + pk;
+                    s.u.exl3.q_base_lds[tid] = ps * 32u + (is_up ? 16u : 0u);
                     s.u.exl3.in_off_lds[tid] = pm * kH;
-                    s.u.exl3.out_off_lds[tid] = (pm * kTopK + pk) * kI;
+                    s.u.exl3.out_off_lds[tid] = ps * kI;
                 }
                 lds_barrier();
                 mtp_exec_exl3_task(
