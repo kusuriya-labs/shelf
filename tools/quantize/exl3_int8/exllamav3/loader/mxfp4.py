@@ -119,7 +119,7 @@ def quantize_mxfp4_matrix(
 
     num_groups = k_padded // MXFP4_GROUP_ELEMENTS
     grouped = w.reshape(*batch_dims, n, num_groups, MXFP4_GROUP_ELEMENTS)
-    amax = torch.abs(grouped).amax(dim=-1)
+    amax = torch.where(grouped.isnan(), 0.0, grouped.abs()).amax(dim=-1)
     scales = e8m0_scale_byte(amax)
     scale_f32 = e8m0_decode_f32(scales)
     inv_scale = torch.where(scale_f32 > 0.0, 1.0 / scale_f32, torch.zeros_like(scale_f32))
@@ -232,7 +232,7 @@ class MXFP4TensorLoader:
             if transpose:
                 tensor = tensor.T.contiguous()
             return tensor
-        allow_bf16 = out_dtype == torch.bfloat16
+        allow_bf16 = True
         float2half = out_dtype == torch.float16
         tensor = self.stc.get_tensor(
             f"{prefix}.weight",

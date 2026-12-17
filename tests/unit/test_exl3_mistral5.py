@@ -774,6 +774,7 @@ def test_mxfp4_bit_exact_values_and_cpp_parity(tmp_path):
     src[0, :32] = 0.0  # all-zero block
     src[1, :32] *= 1e-4
     src[1, 32:64] *= 1e2  # wide row spread
+    src[2, 0] = float("nan")
     codes, scales = quantize_mxfp4_matrix(src)
     assert codes.shape == (8, 48) and codes.dtype == torch.uint8
     assert scales.shape == (8, 3) and scales.dtype == torch.uint8
@@ -961,6 +962,26 @@ def test_synthetic_mini_mxfp4_load_forward_parity_and_shared_hessian(tmp_path):
     w1_groups = [g for g in groups if any(l.key.endswith(".w1") and ".experts." in l.key for l in g)]
     assert len(w1_groups) == 1
     assert len(w1_groups[0]) == params["moe"]["num_experts"]
+
+    moe_block.load(torch.device("cpu"))
+    moe = moe_block
+    direct, deferred = {}, {}
+    samples = torch.randn(1, 8, params["dim"], generator=torch.Generator().manual_seed(80))
+    mask = torch.tensor([[1.0, 0.0, 0.5, 1.0, 0.0, 0.1, 1.0, 0.0]])
+    for target, staged in ((direct, False), (deferred, True)):
+        for _ in range(2):
+            moe.forward(samples, {"capture": target, "defer_routed_down": staged, "token_mask": mask})
+    assert any("routed_rows" in d for d in deferred.values())
+    moe.materialize_down_hessians(deferred)
+    from exllamav3.modules.block_sparse_mlp_routing import pool_sparse_down_hessians
+    for target in (direct, deferred):
+        pool_sparse_down_hessians(moe.downs, target)
+    for down in moe.downs:
+        lhs, rhs = direct[down.qmap], deferred[down.qmap]
+        torch.testing.assert_close(lhs["H"], rhs["H"])
+        assert lhs["count"] == rhs["count"]
+        assert lhs["num_total"] == rhs["num_total"]
+    moe_block.unload()
 
     # Verify MTP forward pass runs cleanly on CPU
     for m in mtp_model.modules:
@@ -1188,6 +1209,7 @@ def test_end_to_end_cpu_quantize_smoke_manifest_and_license(tmp_path, lm_head_qu
 
     params = _mini_params_dict(pattern=MINI_PATTERN, dsa_topk=4, include_mtp=True)
     _build_synthetic_mistral5_checkpoint(in_dir, params, seed=321)
+    (in_dir / "SHA256SUMS").write_text("source-only\n")
 
     _run_cpu_quantize_smoke(in_dir, work_dir, out_dir, bpw=3.25, lm_head_quant=lm_head_quant)
 
@@ -1200,7 +1222,8 @@ def test_end_to_end_cpu_quantize_smoke_manifest_and_license(tmp_path, lm_head_qu
     assert (out_dir / "quantization_config.json").is_file()
     assert (out_dir / "params.json").is_file()
     assert (out_dir / "tekken.json").is_file()
-    assert (out_dir / "LICENSE.md").is_file()
+    assert (out_dir / "LICENSE.md").read_bytes() == (in_dir / "LICENSE.md").read_bytes()
+    assert not (out_dir / "SHA256SUMS").exists()
     assert (out_dir / "LICENSE_NOTICE.md").is_file()
     assert not (out_dir / "consolidated.safetensors.index.json").exists()
 

@@ -183,7 +183,7 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
             continue
         if f == "config.json":
             continue
-        if f in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
+        if f in ("model.safetensors.index.json", "consolidated.safetensors.index.json", "SHA256SUMS"):
             continue
         if any(f.endswith(x) for x in [".bin", ".ckpt", ".pth", ".pt"]):
             ignored_files.append(f)

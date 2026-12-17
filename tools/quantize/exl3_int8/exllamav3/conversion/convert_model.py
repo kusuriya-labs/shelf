@@ -8,7 +8,7 @@ import torch
 import time
 import sys
 from .. import Config, Model, Tokenizer
-from ..modules import BlockSparseMLP, Linear
+from ..modules import Linear
 from ..modules.block_sparse_mlp_routing import pool_sparse_down_hessians
 from ..modules.linear import convert_exl3_group
 from ..modules.quant.exl3_lib.quantize import auto_split, get_temp_buffers
@@ -1013,6 +1013,7 @@ def capture_module_parallel(
             params = {
                 "attn_mode": "flash_attn_nc",
                 "capture": captures[t_idx],
+                "defer_routed_down": True,
                 "capture_only_input": fast_head and i >= num_ref_states,
                 "activate_all_experts": model.calibration_all_experts,
                 "input_ids": original_input_ids[i],
@@ -1059,7 +1060,9 @@ def capture_module_parallel(
     device = torch.device(devices[0])
     for cap in captures[1:]:
         for qmap, hd in cap.items():
-            if qmap not in capture_H:
+            if "routed_rows" in hd:
+                capture_H.setdefault(qmap, {"routed_rows": []})["routed_rows"].extend(hd["routed_rows"])
+            elif qmap not in capture_H:
                 hd["H"] = to_device(hd["H"], device)
                 hd["inf_nan"] = to_device(hd["inf_nan"], device)
                 hd["device"] = device
@@ -1550,6 +1553,7 @@ def main(args, job_state):
                                     params = {
                                         "attn_mode": "flash_attn_nc",
                                         "capture": capture_H,
+                                        "defer_routed_down": True,
                                         "activate_all_experts": model.calibration_all_experts,
                                         "input_ids": original_input_ids[i],
                                     }
@@ -1585,6 +1589,8 @@ def main(args, job_state):
                                     rs = None
                         for submodule in module:
                             if getattr(submodule, "routed_down_calibration", False) and hasattr(submodule, "downs"):
+                                if hasattr(submodule, "materialize_down_hessians"):
+                                    submodule.materialize_down_hessians(capture_H)
                                 pool_sparse_down_hessians(submodule.downs, capture_H)
                         phase_times["capture"] += time.monotonic() - capture_start
                         print(f" -- Captured: {module.key}" + slice_str, flush = True)

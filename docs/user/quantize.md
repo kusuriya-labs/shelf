@@ -209,7 +209,7 @@ python tools/hy4_flash/quantize.py \
 
 ### Mistral 5（`NemoChonk-Nano-95B-A7B-Preview` / `Mistral5ForCausalLM`）の EXL3-INT8 量子化
 
-`params.json` + `consolidated.safetensors.index.json` + `PackMxfp4RoutedExperts: true`（`U8` E2M1 + `UE8M0` `weight_scale`）形式の Mistral 5 チェックポイントを、中間 BF16 展開（~180 GiB）なしで 1 層単位にオンザフライ復元しながら EXL3-INT8（mul24）へ直接変換できる。`qscale_weight` を伴う実値 BF16 層（MQA / Shared / Dense / DSA `wq_b` / MTP）は実値 BF16 をそのまま読み込む。
+`params.json` + `consolidated.safetensors.index.json` + `PackMxfp4RoutedExperts: true`（`U8` E2M1 + `UE8M0` `weight_scale`）形式の Mistral 5 チェックポイントを、中間 BF16 展開（約 180 GiB）なしで 1 層単位にオンザフライ復元しながら EXL3-INT8（mul24）へ直接変換できる。`qscale_weight` を伴う実値 BF16 層（MQA / Shared / Dense / DSA `wq_b` / MTP）は重みにスケールを再適用しない。対象はテキスト本体と MTP で、画像エンコーダーは含まない。校正時には専門家ごとの行列をホストに退避するため、ホストの空きメモリに注意する。既定の 250 行 × 2048 トークンでは、単一層の専門家 `w2` の入力だけで約 39 GiB を使う。
 
 ```bash
 python tools/quantize/shelf_quantize.py convert \

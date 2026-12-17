@@ -77,7 +77,8 @@ def pool_sparse_down_hessians(downs, capture, min_rows=1024):
     if not sparse:
         return
     width = downs[0].in_features
-    pooled = torch.zeros((width, width), dtype=torch.float32, device=downs[0].device)
+    device = next((capture[d.qmap]["H"].device for d in downs if d.qmap in capture), downs[0].device)
+    pooled = torch.zeros((width, width), dtype=torch.float32, device=device)
     total = 0
     for down in downs:
         data = capture.get(down.qmap)

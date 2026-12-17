@@ -14,7 +14,6 @@ import torch.nn.functional as F
 
 from ..model.config import Config
 from ..model.model import Model
-from ..loader.safetensors import SafetensorsCollection
 from ..modules import Module, Embedding, Linear, LayerNorm
 from ..modules.rmsnorm import RMSNorm
 from ..modules.gated_rmsnorm import GatedRMSNorm
@@ -1292,6 +1291,32 @@ class Mistral5LatentMoE(Module):
         topk_weights = (topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)) * self.routed_scale
         return topk_ids, topk_weights
 
+    def materialize_down_hessians(self, capture: dict) -> None:
+        """全 GPU の校正行をまとめ、専門家ごとに 1 枚ずつ FP32 Hessian を作る。"""
+        for down in self.downs:
+            if not down.qmap or down.device is None:
+                continue
+            rows = capture.pop(down.qmap, {}).get("routed_rows", [])
+            data = down.init_H_data(True)
+            capture[down.qmap] = data
+            while rows:
+                end = 0
+                size = 0
+                while end < len(rows) and size < 8192:
+                    size += rows[end][0].shape[0]
+                    end += 1
+                chunk = rows[:end]
+                del rows[:end]
+                inputs = torch.cat([x for x, _ in chunk]).to(down.device)
+                params = {"capture": capture}
+                if any(mask is not None for _, mask in chunk):
+                    params["token_mask"] = torch.cat([
+                        mask if mask is not None else torch.ones(x.shape[0])
+                        for x, mask in chunk
+                    ]).to(down.device)
+                down.capture_H(inputs, params)
+            data["H"] = data["H"].cpu()
+
     def forward_dual(
         self,
         ffn_input: torch.Tensor,
@@ -1371,7 +1396,14 @@ class Mistral5LatentMoE(Module):
                 down_params = params
             h = self.expert_w1[eid].forward(cur.to(act_dtype), w1_params, out_dtype=torch.float32)
             h = clamped_relu2(h, self.clamp_scale)
-            e_out = self.expert_w2[eid].forward(h.to(act_dtype), down_params, out_dtype=torch.float32)
+            down = self.expert_w2[eid]
+            h = h.to(act_dtype)
+            if down.qmap and "capture" in params and params.get("defer_routed_down", False):
+                rows = params["capture"].setdefault(down.qmap, {"routed_rows": []})["routed_rows"]
+                mask = down_params.get("token_mask")
+                rows.append((h.cpu(), None if mask is None else mask.cpu()))
+                down_params = w1_params
+            e_out = down.forward(h, down_params, out_dtype=torch.float32)
             routed_latent.index_add_(0, tok_idx, e_out * w_tok)
             start = end
 
@@ -1780,6 +1812,7 @@ class Mistral5Config(Config):
         self.uuid = __import__("uuid").uuid4()
 
         # Collect safetensors (supports both consolidated.safetensors.index.json and model.safetensors.index.json)
+        from ..model.config import SafetensorsCollection
         self.stc = SafetensorsCollection(
             directory,
             kwargs.get("load_method"),
@@ -1927,6 +1960,12 @@ class Mistral5Config(Config):
         return self._build_hf_config_dict(self.params_dict)
 
 
+class Mistral5Output(Linear):
+    @override
+    def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
+        return super().forward(x.half() if x.is_cuda else x, params, out_dtype)
+
+
 class Mistral5Model(Model):
     config_class = Mistral5Config
 
@@ -1975,7 +2014,7 @@ class Mistral5Model(Model):
                 rms_norm_eps=config.rms_norm_eps,
                 out_dtype=torch.float32,
             ),
-            Linear(
+            Mistral5Output(
                 config=config,
                 key="output",
                 qbits_key="head_bits",
