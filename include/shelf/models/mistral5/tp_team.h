@@ -42,6 +42,32 @@ public:
 
     Status run(const std::function<Status(std::uint32_t)>& fn);
     Status all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t count);
+    Status all_gather_q_bf16(
+        std::uint32_t rank,
+        const bf16_t* local_q,
+        bf16_t* full_q,
+        std::uint32_t rows,
+        std::uint32_t local_q_heads,
+        std::uint32_t head_dim);
+    Status all_gather_dcp_topk(
+        std::uint32_t rank,
+        const float* local_scores,
+        const std::int32_t* local_pos,
+        const std::uint32_t* local_counts,
+        std::int32_t* owned_local_slots,
+        std::uint32_t* owned_counts,
+        std::uint32_t rows,
+        std::uint32_t topk);
+    Status reduce_scatter_dcp_lse(
+        std::uint32_t rank,
+        const float* partial_o_f32,
+        const float* partial_lse_f32,
+        bf16_t* out_local_bf16,
+        std::uint32_t rows,
+        std::uint32_t full_q_heads,
+        std::uint32_t local_q_heads,
+        std::uint32_t q_head_offset,
+        std::uint32_t head_dim);
     Status all_reduce_argmax(
         std::uint32_t rank,
         float local_val,

@@ -337,19 +337,83 @@ Status Executor::run_rank_chunk(
     }
     if (!st.ok()) return st;
 
-    for (const auto& block : rr.weights.blocks) {
-        const BlockSpec& spec = block.spec;
-
-        if (spec.ffn == FfnKind::LatentShortcutMoE) {
-            st = hip_check(
-                launch_wr_read_rms(
-                    ws.residual_streams,
-                    static_cast<const float*>(block.moe.shortcut_reader_logit.data),
-                    static_cast<const bf16_t*>(block.moe.shortcut_pre_norm.data),
-                    ws.shortcut_in, rows, D, S, cfg.norm_eps, stream),
-                "mistral5: shortcut wr_read_rms", __FILE__, __LINE__);
-            if (!st.ok()) return st;
+    const auto& blocks = rr.weights.blocks;
+    auto launch_wr_transition = [&](
+        std::size_t next_bi,
+        const bf16_t* update,
+        const bf16_t* extra_update,
+        const float* write_logit,
+        const float* retention_logit,
+        const char* label) -> Status {
+        if (next_bi < blocks.size()) {
+            const auto& nb = blocks[next_bi];
+            const auto& nspec = nb.spec;
+            const float* r1_logit = nullptr;
+            const bf16_t* r1_norm = nullptr;
+            bf16_t* r1_out = nullptr;
+            const float* r2_logit = nullptr;
+            const bf16_t* r2_norm = nullptr;
+            bf16_t* r2_out = nullptr;
+            if (nspec.mixer == MixerKind::Gdp) {
+                r1_logit = static_cast<const float*>(nb.gdp.connection.read_logit.data);
+                r1_norm = static_cast<const bf16_t*>(nb.gdp.attention_norm.data);
+                r1_out = ws.mixer_in;
+                if (nspec.ffn == FfnKind::LatentShortcutMoE) {
+                    r2_logit = static_cast<const float*>(nb.moe.shortcut_reader_logit.data);
+                    r2_norm = static_cast<const bf16_t*>(nb.moe.shortcut_pre_norm.data);
+                    r2_out = ws.shortcut_in;
+                }
+            } else if (nspec.mixer == MixerKind::SparseMqa) {
+                r1_logit = static_cast<const float*>(nb.attn.connection.read_logit.data);
+                r1_norm = static_cast<const bf16_t*>(nb.attn.attention_norm.data);
+                r1_out = ws.mixer_in;
+                if (nspec.ffn == FfnKind::LatentShortcutMoE) {
+                    r2_logit = static_cast<const float*>(nb.moe.shortcut_reader_logit.data);
+                    r2_norm = static_cast<const bf16_t*>(nb.moe.shortcut_pre_norm.data);
+                    r2_out = ws.shortcut_in;
+                }
+            } else if (nspec.ffn == FfnKind::Dense) {
+                r1_logit = static_cast<const float*>(nb.dense_ffn.connection.read_logit.data);
+                r1_norm = static_cast<const bf16_t*>(nb.dense_ffn.ffn_norm.data);
+                r1_out = ws.ffn_in;
+            } else if (nspec.ffn == FfnKind::LatentMoE || nspec.ffn == FfnKind::LatentShortcutMoE) {
+                r1_logit = static_cast<const float*>(nb.moe.connection.read_logit.data);
+                r1_norm = static_cast<const bf16_t*>(nb.moe.ffn_norm.data);
+                r1_out = ws.ffn_in;
+                if (nspec.ffn == FfnKind::LatentShortcutMoE) {
+                    r2_logit = static_cast<const float*>(nb.moe.shortcut_reader_logit.data);
+                    r2_norm = static_cast<const bf16_t*>(nb.moe.shortcut_pre_norm.data);
+                    r2_out = ws.shortcut_in;
+                }
+            }
+            return hip_check(
+                launch_wr_write_fused_read_rms(
+                    ws.residual_streams, update, extra_update, write_logit, retention_logit,
+                    cfg.wide_residual.max_forget,
+                    r1_logit, r1_norm, r1_out,
+                    r2_logit, r2_norm, r2_out,
+                    rows, D, S, cfg.norm_eps, stream),
+                label, __FILE__, __LINE__);
         }
+        return hip_check(
+            launch_wr_write_fused_read_rms(
+                ws.residual_streams, update, extra_update, write_logit, retention_logit,
+                cfg.wide_residual.max_forget,
+                static_cast<const float*>(rr.weights.wide_readout_logit.data),
+                static_cast<const bf16_t*>(rr.weights.final_norm.data),
+                ws.final_hidden,
+                nullptr, nullptr, nullptr,
+                rows, D, S, cfg.norm_eps, stream),
+            label, __FILE__, __LINE__);
+    };
+
+    // S3-A1: Fused initial read (+ shortcut read if block 0 has Shortcut MoE) before block 0.
+    st = launch_wr_transition(0u, nullptr, nullptr, nullptr, nullptr, "mistral5: initial wr_read_rms");
+    if (!st.ok()) return st;
+
+    for (std::size_t bi = 0u; bi < blocks.size(); ++bi) {
+        const auto& block = blocks[bi];
+        const BlockSpec& spec = block.spec;
 
         if (spec.mixer == MixerKind::Gdp) {
             const auto& g = block.gdp;
@@ -357,15 +421,6 @@ Status Executor::run_rank_chunk(
             const std::uint32_t k_dim = q_dim * cfg.gdp.num_householder;
             const std::uint32_t o_dim = tp.local_gdp_v_heads * cfg.gdp.v_head_dim;
             const std::uint32_t v_dim = o_dim * cfg.gdp.num_householder;
-
-            st = hip_check(
-                launch_wr_read_rms(
-                    ws.residual_streams,
-                    static_cast<const float*>(g.connection.read_logit.data),
-                    static_cast<const bf16_t*>(g.attention_norm.data),
-                    ws.mixer_in, rows, D, S, cfg.norm_eps, stream),
-                "mistral5: gdp wr_read_rms", __FILE__, __LINE__);
-            if (!st.ok()) return st;
 
             st = hip_check(launch_linear_matrix(g.wq, ws.mixer_in, ws.gdp_q, false, rows, ws, stream), "mistral5: gdp wq", __FILE__, __LINE__);
             if (!st.ok()) return st;
@@ -388,28 +443,50 @@ Status Executor::run_rank_chunk(
             st = hip_check(launch_gdp_conv1d_silu(ws.gdp_v, static_cast<const bf16_t*>(g.v_conv1d.data), state.gdp_v_conv_states[gi], ws.gdp_v_conv, rows, v_dim, cfg.gdp.conv_kernel_size, stream), "mistral5: gdp v_conv", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
-            st = hip_check(
-                launch_gdp_gates(
-                    ws.gdp_decay_logits, ws.gdp_beta_logits,
-                    static_cast<const float*>(g.a_log.data),
-                    static_cast<const float*>(g.dt_bias.data),
-                    ws.gdp_log_decay, ws.gdp_beta,
-                    rows, tp.local_gdp_v_heads, cfg.gdp.num_householder,
-                    cfg.gdp.decay_lower_bound.has_value(),
-                    cfg.gdp.decay_lower_bound.value_or(0.0f),
-                    stream),
-                "mistral5: gdp gates", __FILE__, __LINE__);
-            if (!st.ok()) return st;
+            const bool use_fused_decode =
+                (rows <= 16u) && (cfg.gdp.num_householder == 3u) &&
+                (cfg.gdp.qk_head_dim == 128u) && ((cfg.gdp.v_head_dim % 8u) == 0u) &&
+                ((reinterpret_cast<std::uintptr_t>(state.gdp_ssm_states[gi]) % 16u) == 0u);
+            if (use_fused_decode) {
+                st = hip_check(
+                    launch_gdp_decode_fused_gates(
+                        ws.gdp_q_conv, ws.gdp_k_conv, ws.gdp_v_conv,
+                        ws.gdp_decay_logits, ws.gdp_beta_logits,
+                        static_cast<const float*>(g.a_log.data),
+                        static_cast<const float*>(g.dt_bias.data),
+                        state.gdp_ssm_states[gi], ws.gdp_rec_out,
+                        rows, tp.local_gdp_v_heads, cfg.gdp.qk_head_dim, cfg.gdp.v_head_dim,
+                        cfg.gdp.num_householder,
+                        cfg.gdp.decay_lower_bound.has_value(),
+                        cfg.gdp.decay_lower_bound.value_or(0.0f),
+                        stream),
+                    "mistral5: gdp fused decode", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+            } else {
+                st = hip_check(
+                    launch_gdp_gates(
+                        ws.gdp_decay_logits, ws.gdp_beta_logits,
+                        static_cast<const float*>(g.a_log.data),
+                        static_cast<const float*>(g.dt_bias.data),
+                        ws.gdp_log_decay, ws.gdp_beta,
+                        rows, tp.local_gdp_v_heads, cfg.gdp.num_householder,
+                        cfg.gdp.decay_lower_bound.has_value(),
+                        cfg.gdp.decay_lower_bound.value_or(0.0f),
+                        stream),
+                    "mistral5: gdp gates", __FILE__, __LINE__);
+                if (!st.ok()) return st;
 
-            st = hip_check(
-                launch_gdp_recurrence(
-                    ws.gdp_q_conv, ws.gdp_k_conv, ws.gdp_v_conv,
-                    ws.gdp_log_decay, ws.gdp_beta,
-                    state.gdp_ssm_states[gi], ws.gdp_rec_out,
-                    rows, tp.local_gdp_v_heads, cfg.gdp.qk_head_dim, cfg.gdp.v_head_dim,
-                    cfg.gdp.num_householder, stream),
-                "mistral5: gdp recurrence", __FILE__, __LINE__);
-            if (!st.ok()) return st;
+                st = hip_check(
+                    launch_gdp_recurrence(
+                        ws.gdp_q_conv, ws.gdp_k_conv, ws.gdp_v_conv,
+                        ws.gdp_log_decay, ws.gdp_beta,
+                        state.gdp_ssm_states[gi], ws.gdp_rec_out,
+                        rows, tp.local_gdp_v_heads, cfg.gdp.qk_head_dim, cfg.gdp.v_head_dim,
+                        cfg.gdp.num_householder, stream,
+                        ws.gdp_wy_workspace, ws.gdp_wy_workspace_floats),
+                    "mistral5: gdp recurrence", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+            }
 
             st = hip_check(
                 launch_gdp_mamba2_gated_rmsnorm(
@@ -428,26 +505,46 @@ Status Executor::run_rank_chunk(
             st = team_->all_reduce_bf16(rank, ws.mixer_out, static_cast<std::uint64_t>(rows) * D);
             if (!st.ok()) return st;
 
-            st = hip_check(
-                launch_wr_write(
-                    ws.residual_streams, ws.mixer_out, nullptr,
+            if (spec.ffn == FfnKind::Dense) {
+                st = hip_check(
+                    launch_wr_write_fused_read_rms(
+                        ws.residual_streams, ws.mixer_out, nullptr,
+                        static_cast<const float*>(g.connection.write_logit.data),
+                        static_cast<const float*>(g.connection.retention_logit.data),
+                        cfg.wide_residual.max_forget,
+                        static_cast<const float*>(block.dense_ffn.connection.read_logit.data),
+                        static_cast<const bf16_t*>(block.dense_ffn.ffn_norm.data),
+                        ws.ffn_in,
+                        nullptr, nullptr, nullptr,
+                        rows, D, S, cfg.norm_eps, stream),
+                    "mistral5: gdp wr_write+dense_read", __FILE__, __LINE__);
+            } else if (spec.ffn == FfnKind::LatentMoE || spec.ffn == FfnKind::LatentShortcutMoE) {
+                st = hip_check(
+                    launch_wr_write_fused_read_rms(
+                        ws.residual_streams, ws.mixer_out, nullptr,
+                        static_cast<const float*>(g.connection.write_logit.data),
+                        static_cast<const float*>(g.connection.retention_logit.data),
+                        cfg.wide_residual.max_forget,
+                        static_cast<const float*>(block.moe.connection.read_logit.data),
+                        static_cast<const bf16_t*>(block.moe.ffn_norm.data),
+                        ws.ffn_in,
+                        nullptr, nullptr, nullptr,
+                        rows, D, S, cfg.norm_eps, stream),
+                    "mistral5: gdp wr_write+moe_read", __FILE__, __LINE__);
+            } else {
+                st = launch_wr_transition(
+                    bi + 1u, ws.mixer_out, nullptr,
                     static_cast<const float*>(g.connection.write_logit.data),
                     static_cast<const float*>(g.connection.retention_logit.data),
-                    cfg.wide_residual.max_forget, rows, D, S, stream),
-                "mistral5: gdp wr_write", __FILE__, __LINE__);
+                    "mistral5: gdp wr_write+next_read");
+            }
             if (!st.ok()) return st;
         } else if (spec.mixer == MixerKind::SparseMqa) {
             const auto& a = block.attn;
             const std::size_t ai = static_cast<std::size_t>(spec.attn_state_index);
-
-            st = hip_check(
-                launch_wr_read_rms(
-                    ws.residual_streams,
-                    static_cast<const float*>(a.connection.read_logit.data),
-                    static_cast<const bf16_t*>(a.attention_norm.data),
-                    ws.mixer_in, rows, D, S, cfg.norm_eps, stream),
-                "mistral5: attn wr_read_rms", __FILE__, __LINE__);
-            if (!st.ok()) return st;
+            const std::uint32_t dcp_rank = state.dcp.dcp_rank;
+            const std::uint32_t dcp_world = state.dcp.dcp_world;
+            const std::uint32_t dcp_page = state.dcp.page_size;
 
             st = hip_check(launch_linear_matrix(a.wq, ws.mixer_in, ws.attn_q, false, rows, ws, stream), "mistral5: attn wq", __FILE__, __LINE__);
             if (!st.ok()) return st;
@@ -457,13 +554,21 @@ Status Executor::run_rank_chunk(
             if (!st.ok()) return st;
 
             if (state.fp8_kv_cache) {
-                st = hip_check(launch_kv_write_fp8(ws.attn_k, ws.attn_v, state.mqa_kv_fp8[ai], base_pos, rows, tp.local_attn_kv_heads, stream), "mistral5: kv_write_fp8", __FILE__, __LINE__);
+                st = hip_check(launch_kv_write_fp8(
+                    ws.attn_k, ws.attn_v, state.mqa_kv_fp8[ai], base_pos, rows,
+                    tp.local_attn_kv_heads, stream, dcp_rank, dcp_world, dcp_page),
+                    "mistral5: kv_write_fp8", __FILE__, __LINE__);
             } else {
-                st = hip_check(launch_kv_write_bf16(ws.attn_k, ws.attn_v, state.mqa_k_bf16[ai], state.mqa_v_bf16[ai], base_pos, rows, tp.local_attn_kv_heads, cfg.head_dim, stream), "mistral5: kv_write_bf16", __FILE__, __LINE__);
+                st = hip_check(launch_kv_write_bf16(
+                    ws.attn_k, ws.attn_v, state.mqa_k_bf16[ai], state.mqa_v_bf16[ai],
+                    base_pos, rows, tp.local_attn_kv_heads, cfg.head_dim, stream,
+                    dcp_rank, dcp_world, dcp_page),
+                    "mistral5: kv_write_bf16", __FILE__, __LINE__);
             }
             if (!st.ok()) return st;
 
             const std::uint32_t topk = std::min(cfg.dsa.topk, state.max_seq_len);
+            bool dcp_use_owned_topk = false;
             if (a.has_indexer) {
                 const auto& idx = a.indexer;
                 st = hip_check(
@@ -490,46 +595,101 @@ Status Executor::run_rank_chunk(
                 if (!st.ok()) return st;
 
                 if (state.fp8_indexer) {
-                    st = hip_check(launch_dsa_k_write_fp8(ws.dsa_k_normed, state.dsa_k_fp8[ai], state.dsa_k_fp8_scales[ai], base_pos, rows, cfg.dsa.head_dim, stream), "mistral5: dsa_k_write_fp8", __FILE__, __LINE__);
+                    st = hip_check(launch_dsa_k_write_fp8(
+                        ws.dsa_k_normed, state.dsa_k_fp8[ai], state.dsa_k_fp8_scales[ai],
+                        base_pos, rows, cfg.dsa.head_dim, stream, dcp_rank, dcp_world, dcp_page),
+                        "mistral5: dsa_k_write_fp8", __FILE__, __LINE__);
                 } else {
-                    st = hip_check(launch_dsa_k_write_bf16(ws.dsa_k_normed, state.dsa_k_bf16[ai], base_pos, rows, cfg.dsa.head_dim, stream), "mistral5: dsa_k_write_bf16", __FILE__, __LINE__);
+                    st = hip_check(launch_dsa_k_write_bf16(
+                        ws.dsa_k_normed, state.dsa_k_bf16[ai], base_pos, rows,
+                        cfg.dsa.head_dim, stream, dcp_rank, dcp_world, dcp_page),
+                        "mistral5: dsa_k_write_bf16", __FILE__, __LINE__);
                 }
                 if (!st.ok()) return st;
 
-                st = hip_check(
-                    launch_dsa_scores(
-                        ws.dsa_q, ws.dsa_weights,
-                        state.fp8_indexer ? state.dsa_k_fp8[ai] : nullptr,
-                        state.fp8_indexer ? state.dsa_k_fp8_scales[ai] : nullptr,
-                        state.fp8_indexer ? nullptr : state.dsa_k_bf16[ai],
-                        state.fp8_indexer,
-                        ws.dsa_scores, base_pos, rows, base_pos + rows,
-                        state.max_seq_len, cfg.dsa.n_heads, cfg.dsa.head_dim, stream),
-                    "mistral5: dsa_scores", __FILE__, __LINE__);
-                if (!st.ok()) return st;
+                const bool need_topk_select = !state.dcp.enabled || (base_pos + rows > topk);
+                if (need_topk_select) {
+                    const std::uint32_t score_chunk = std::max(1u, ws.dsa_score_rows);
+                    for (std::uint32_t r0 = 0u; r0 < rows; r0 += score_chunk) {
+                        const std::uint32_t r_cnt = std::min(rows - r0, score_chunk);
+                        st = hip_check(
+                            launch_dsa_scores(
+                                ws.dsa_q + static_cast<std::size_t>(r0) * cfg.dsa.n_heads * cfg.dsa.head_dim,
+                                ws.dsa_weights + static_cast<std::size_t>(r0) * cfg.dsa.n_heads,
+                                state.fp8_indexer ? state.dsa_k_fp8[ai] : nullptr,
+                                state.fp8_indexer ? state.dsa_k_fp8_scales[ai] : nullptr,
+                                state.fp8_indexer ? nullptr : state.dsa_k_bf16[ai],
+                                state.fp8_indexer,
+                                ws.dsa_scores, base_pos + r0, r_cnt, base_pos + rows,
+                                ws.dsa_score_stride, cfg.dsa.n_heads, cfg.dsa.head_dim, stream,
+                                dcp_rank, dcp_world, dcp_page),
+                            "mistral5: dsa_scores", __FILE__, __LINE__);
+                        if (!st.ok()) return st;
 
-                st = hip_check(
-                    launch_dsa_topk(
-                        ws.dsa_scores, ws.dsa_topk_indices, ws.dsa_topk_counts,
-                        base_pos, rows, state.max_seq_len, topk, stream),
-                    "mistral5: dsa_topk", __FILE__, __LINE__);
-                if (!st.ok()) return st;
+                        st = hip_check(
+                            launch_dsa_topk(
+                                ws.dsa_scores,
+                                (state.dcp.enabled ? ws.dcp_local_topk_pos : ws.dsa_topk_indices) +
+                                    static_cast<std::size_t>(r0) * topk,
+                                (state.dcp.enabled ? ws.dcp_local_topk_counts : ws.dsa_topk_counts) + r0,
+                                base_pos + r0, r_cnt, ws.dsa_score_stride, topk, stream,
+                                state.dcp.enabled ? (ws.dcp_local_topk_scores + static_cast<std::size_t>(r0) * topk) : nullptr,
+                                dcp_rank, dcp_world, dcp_page),
+                            "mistral5: dsa_topk", __FILE__, __LINE__);
+                        if (!st.ok()) return st;
+                    }
+                    if (state.dcp.enabled) {
+                        st = team_->all_gather_dcp_topk(
+                            rank, ws.dcp_local_topk_scores, ws.dcp_local_topk_pos,
+                            ws.dcp_local_topk_counts, ws.dcp_owned_local_slots,
+                            ws.dcp_owned_counts, rows, topk);
+                        if (!st.ok()) return st;
+                        dcp_use_owned_topk = true;
+                    }
+                }
             }
 
-            st = hip_check(
-                launch_sparse_mqa_attention(
-                    ws.attn_q,
-                    state.fp8_kv_cache ? state.mqa_kv_fp8[ai] : nullptr,
-                    state.fp8_kv_cache ? nullptr : state.mqa_k_bf16[ai],
-                    state.fp8_kv_cache ? nullptr : state.mqa_v_bf16[ai],
-                    state.fp8_kv_cache,
-                    a.has_indexer ? ws.dsa_topk_indices : nullptr,
-                    a.has_indexer ? ws.dsa_topk_counts : nullptr,
-                    a.has_indexer,
-                    ws.attn_out, base_pos, rows, topk,
-                    tp.local_attn_heads, tp.local_attn_kv_heads, cfg.head_dim, stream),
-                "mistral5: sparse_mqa_attention", __FILE__, __LINE__);
-            if (!st.ok()) return st;
+            if (state.dcp.enabled) {
+                st = team_->all_gather_q_bf16(
+                    rank, ws.attn_q, ws.dcp_attn_q_full, rows, tp.local_attn_heads, cfg.head_dim);
+                if (!st.ok()) return st;
+
+                st = hip_check(
+                    launch_sparse_mqa_attention(
+                        ws.dcp_attn_q_full,
+                        state.fp8_kv_cache ? state.mqa_kv_fp8[ai] : nullptr,
+                        state.fp8_kv_cache ? nullptr : state.mqa_k_bf16[ai],
+                        state.fp8_kv_cache ? nullptr : state.mqa_v_bf16[ai],
+                        state.fp8_kv_cache,
+                        dcp_use_owned_topk ? ws.dcp_owned_local_slots : nullptr,
+                        dcp_use_owned_topk ? ws.dcp_owned_counts : nullptr,
+                        dcp_use_owned_topk,
+                        nullptr, base_pos, rows, topk,
+                        cfg.n_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
+                        ws.dcp_partial_o, ws.dcp_partial_lse, dcp_rank, dcp_world, dcp_page),
+                    "mistral5: dcp sparse_mqa_attention_partial", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+
+                st = team_->reduce_scatter_dcp_lse(
+                    rank, ws.dcp_partial_o, ws.dcp_partial_lse, ws.attn_out,
+                    rows, cfg.n_heads, tp.local_attn_heads, tp.attn_head_offset, cfg.head_dim);
+                if (!st.ok()) return st;
+            } else {
+                st = hip_check(
+                    launch_sparse_mqa_attention(
+                        ws.attn_q,
+                        state.fp8_kv_cache ? state.mqa_kv_fp8[ai] : nullptr,
+                        state.fp8_kv_cache ? nullptr : state.mqa_k_bf16[ai],
+                        state.fp8_kv_cache ? nullptr : state.mqa_v_bf16[ai],
+                        state.fp8_kv_cache,
+                        a.has_indexer ? ws.dsa_topk_indices : nullptr,
+                        a.has_indexer ? ws.dsa_topk_counts : nullptr,
+                        a.has_indexer,
+                        ws.attn_out, base_pos, rows, topk,
+                        tp.local_attn_heads, tp.local_attn_kv_heads, cfg.head_dim, stream),
+                    "mistral5: sparse_mqa_attention", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+            }
 
             st = hip_check(launch_linear_matrix(a.wo, ws.attn_out, ws.mixer_out, false, rows, ws, stream), "mistral5: attn wo", __FILE__, __LINE__);
             if (!st.ok()) return st;
@@ -537,27 +697,44 @@ Status Executor::run_rank_chunk(
             st = team_->all_reduce_bf16(rank, ws.mixer_out, static_cast<std::uint64_t>(rows) * D);
             if (!st.ok()) return st;
 
-            st = hip_check(
-                launch_wr_write(
-                    ws.residual_streams, ws.mixer_out, nullptr,
+            if (spec.ffn == FfnKind::Dense) {
+                st = hip_check(
+                    launch_wr_write_fused_read_rms(
+                        ws.residual_streams, ws.mixer_out, nullptr,
+                        static_cast<const float*>(a.connection.write_logit.data),
+                        static_cast<const float*>(a.connection.retention_logit.data),
+                        cfg.wide_residual.max_forget,
+                        static_cast<const float*>(block.dense_ffn.connection.read_logit.data),
+                        static_cast<const bf16_t*>(block.dense_ffn.ffn_norm.data),
+                        ws.ffn_in,
+                        nullptr, nullptr, nullptr,
+                        rows, D, S, cfg.norm_eps, stream),
+                    "mistral5: attn wr_write+dense_read", __FILE__, __LINE__);
+            } else if (spec.ffn == FfnKind::LatentMoE || spec.ffn == FfnKind::LatentShortcutMoE) {
+                st = hip_check(
+                    launch_wr_write_fused_read_rms(
+                        ws.residual_streams, ws.mixer_out, nullptr,
+                        static_cast<const float*>(a.connection.write_logit.data),
+                        static_cast<const float*>(a.connection.retention_logit.data),
+                        cfg.wide_residual.max_forget,
+                        static_cast<const float*>(block.moe.connection.read_logit.data),
+                        static_cast<const bf16_t*>(block.moe.ffn_norm.data),
+                        ws.ffn_in,
+                        nullptr, nullptr, nullptr,
+                        rows, D, S, cfg.norm_eps, stream),
+                    "mistral5: attn wr_write+moe_read", __FILE__, __LINE__);
+            } else {
+                st = launch_wr_transition(
+                    bi + 1u, ws.mixer_out, nullptr,
                     static_cast<const float*>(a.connection.write_logit.data),
                     static_cast<const float*>(a.connection.retention_logit.data),
-                    cfg.wide_residual.max_forget, rows, D, S, stream),
-                "mistral5: attn wr_write", __FILE__, __LINE__);
+                    "mistral5: attn wr_write+next_read");
+            }
             if (!st.ok()) return st;
         }
 
         if (spec.ffn == FfnKind::Dense) {
             const auto& f = block.dense_ffn;
-            st = hip_check(
-                launch_wr_read_rms(
-                    ws.residual_streams,
-                    static_cast<const float*>(f.connection.read_logit.data),
-                    static_cast<const bf16_t*>(f.ffn_norm.data),
-                    ws.ffn_in, rows, D, S, cfg.norm_eps, stream),
-                "mistral5: dense wr_read_rms", __FILE__, __LINE__);
-            if (!st.ok()) return st;
-
             st = hip_check(launch_linear_matrix(f.w1, ws.ffn_in, ws.dense_mid, false, rows, ws, stream), "mistral5: dense w1", __FILE__, __LINE__);
             if (!st.ok()) return st;
             st = hip_check(launch_clamped_relu2_bf16(ws.dense_mid, ws.dense_mid, static_cast<std::uint64_t>(rows) * tp.local_dense_hidden, cfg.squared_relu_tanh_clamp_scale, stream), "mistral5: dense act", __FILE__, __LINE__);
@@ -568,25 +745,15 @@ Status Executor::run_rank_chunk(
             st = team_->all_reduce_bf16(rank, ws.ffn_out, static_cast<std::uint64_t>(rows) * D);
             if (!st.ok()) return st;
 
-            st = hip_check(
-                launch_wr_write(
-                    ws.residual_streams, ws.ffn_out, nullptr,
-                    static_cast<const float*>(f.connection.write_logit.data),
-                    static_cast<const float*>(f.connection.retention_logit.data),
-                    cfg.wide_residual.max_forget, rows, D, S, stream),
-                "mistral5: dense wr_write", __FILE__, __LINE__);
+            st = launch_wr_transition(
+                bi + 1u, ws.ffn_out, nullptr,
+                static_cast<const float*>(f.connection.write_logit.data),
+                static_cast<const float*>(f.connection.retention_logit.data),
+                "mistral5: dense wr_write+next_read");
             if (!st.ok()) return st;
         } else if (spec.ffn == FfnKind::LatentMoE || spec.ffn == FfnKind::LatentShortcutMoE) {
             const auto& m = block.moe;
             const std::uint32_t LD = cfg.moe.expert_latent_dim;
-            st = hip_check(
-                launch_wr_read_rms(
-                    ws.residual_streams,
-                    static_cast<const float*>(m.connection.read_logit.data),
-                    static_cast<const bf16_t*>(m.ffn_norm.data),
-                    ws.ffn_in, rows, D, S, cfg.norm_eps, stream),
-                "mistral5: moe wr_read_rms", __FILE__, __LINE__);
-            if (!st.ok()) return st;
 
             const bf16_t* router_in = m.has_shortcut ? ws.shortcut_in : ws.ffn_in;
             st = hip_check(launch_linear_matrix(m.gate, router_in, ws.router_logits, true, rows, ws, stream), "mistral5: moe gate", __FILE__, __LINE__);
@@ -626,6 +793,26 @@ Status Executor::run_rank_chunk(
             }
             if (!st.ok()) return st;
 
+            // S3-D: Overlap tiny latent[768] (1.5 KiB/tok) Routed AllReduce with Shared Expert
+            // (w1 -> Clamped SqReLU -> w2) on rr.aux_stream using strict event synchronization.
+            const bool overlap_shared = (rr.aux_stream != nullptr && rr.aux_start_ev != nullptr && rr.aux_done_ev != nullptr);
+            hipStream_t shared_stream = overlap_shared ? rr.aux_stream : stream;
+            if (overlap_shared) {
+                st = hip_check(hipEventRecord(rr.aux_start_ev, stream), "mistral5: aux_start record", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(hipStreamWaitEvent(rr.aux_stream, rr.aux_start_ev, 0u), "mistral5: aux_start wait", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+
+                st = hip_check(launch_linear_matrix(m.shared_w1, ws.ffn_in, ws.shared_mid, false, rows, ws, shared_stream), "mistral5: shared w1", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(launch_clamped_relu2_bf16(ws.shared_mid, ws.shared_mid, static_cast<std::uint64_t>(rows) * tp.local_shared_hidden, cfg.squared_relu_tanh_clamp_scale, shared_stream), "mistral5: shared act", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(launch_linear_matrix(m.shared_w2, ws.shared_mid, ws.shared_out, false, rows, ws, shared_stream), "mistral5: shared w2", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(hipEventRecord(rr.aux_done_ev, shared_stream), "mistral5: aux_done record", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+            }
+
             st = team_->all_reduce_bf16(rank, ws.latent_acc, static_cast<std::uint64_t>(rows) * LD);
             if (!st.ok()) return st;
 
@@ -639,43 +826,48 @@ Status Executor::run_rank_chunk(
                 if (!st.ok()) return st;
                 up_in = ws.latent_normed;
             }
+            if (overlap_shared && m.up_proj.format != MatrixStorageFormat::Bf16) {
+                // EXL3 up_proj uses ws.exl3_* scratch; wait for aux_stream before up_proj to guarantee zero race.
+                st = hip_check(hipStreamWaitEvent(stream, rr.aux_done_ev, 0u), "mistral5: aux_done wait pre-up", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+            }
             st = hip_check(launch_linear_matrix(m.up_proj, up_in, ws.routed_out, false, rows, ws, stream), "mistral5: moe up_proj", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
-            st = hip_check(launch_linear_matrix(m.shared_w1, ws.ffn_in, ws.shared_mid, false, rows, ws, stream), "mistral5: shared w1", __FILE__, __LINE__);
-            if (!st.ok()) return st;
-            st = hip_check(launch_clamped_relu2_bf16(ws.shared_mid, ws.shared_mid, static_cast<std::uint64_t>(rows) * tp.local_shared_hidden, cfg.squared_relu_tanh_clamp_scale, stream), "mistral5: shared act", __FILE__, __LINE__);
-            if (!st.ok()) return st;
-            st = hip_check(launch_linear_matrix(m.shared_w2, ws.shared_mid, ws.shared_out, false, rows, ws, stream), "mistral5: shared w2", __FILE__, __LINE__);
-            if (!st.ok()) return st;
+            if (overlap_shared) {
+                if (m.up_proj.format == MatrixStorageFormat::Bf16) {
+                    st = hip_check(hipStreamWaitEvent(stream, rr.aux_done_ev, 0u), "mistral5: aux_done wait", __FILE__, __LINE__);
+                    if (!st.ok()) return st;
+                }
+            } else {
+                st = hip_check(launch_linear_matrix(m.shared_w1, ws.ffn_in, ws.shared_mid, false, rows, ws, stream), "mistral5: shared w1", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(launch_clamped_relu2_bf16(ws.shared_mid, ws.shared_mid, static_cast<std::uint64_t>(rows) * tp.local_shared_hidden, cfg.squared_relu_tanh_clamp_scale, stream), "mistral5: shared act", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(launch_linear_matrix(m.shared_w2, ws.shared_mid, ws.shared_out, false, rows, ws, stream), "mistral5: shared w2", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+            }
 
             st = team_->all_reduce_bf16(rank, ws.shared_out, static_cast<std::uint64_t>(rows) * D);
             if (!st.ok()) return st;
 
-            st = hip_check(
-                launch_wr_write(
-                    ws.residual_streams, ws.shared_out, ws.routed_out,
-                    static_cast<const float*>(m.connection.write_logit.data),
-                    static_cast<const float*>(m.connection.retention_logit.data),
-                    cfg.wide_residual.max_forget, rows, D, S, stream),
-                "mistral5: moe wr_write", __FILE__, __LINE__);
+            st = launch_wr_transition(
+                bi + 1u, ws.shared_out, ws.routed_out,
+                static_cast<const float*>(m.connection.write_logit.data),
+                static_cast<const float*>(m.connection.retention_logit.data),
+                "mistral5: moe wr_write+next_read");
             if (!st.ok()) return st;
         }
     }
-
-    st = hip_check(
-        launch_wr_read_rms(
-            ws.residual_streams,
-            static_cast<const float*>(rr.weights.wide_readout_logit.data),
-            static_cast<const bf16_t*>(rr.weights.final_norm.data),
-            ws.final_hidden, rows, D, S, cfg.norm_eps, stream),
-        "mistral5: final readout", __FILE__, __LINE__);
-    if (!st.ok()) return st;
 
     const bf16_t* lm_in = all_logits
         ? ws.final_hidden
         : (ws.final_hidden + static_cast<std::size_t>(rows - 1u) * D);
     const std::uint32_t lm_rows = all_logits ? rows : 1u;
+    if (lm_rows > ws.logits_max_rows) {
+        return Status::invalid_argument(
+            "mistral5: lm_head rows exceed bounded logits_max_rows", __FILE__, __LINE__);
+    }
     st = hip_check(
         launch_linear_matrix(rr.weights.output_weight, lm_in, ws.logits_f32, true, lm_rows, ws, stream),
         "mistral5: lm_head", __FILE__, __LINE__);
@@ -721,7 +913,9 @@ Status Executor::validate_tokens(std::span<const std::int32_t> tokens) const {
 Result<std::vector<float>> Executor::forward_all_logits(std::span<const std::int32_t> tokens) {
     const Status valid = validate_tokens(tokens);
     if (!valid.ok()) return valid;
-    const std::uint32_t max_rows = residency_->ranks[0].ws.max_batch_rows;
+    const std::uint32_t max_rows = std::min(
+        residency_->ranks[0].ws.max_batch_rows,
+        std::max(1u, residency_->ranks[0].ws.logits_max_rows));
     const std::size_t vocab = residency_->config.vocab_size;
     std::vector<float> all_logits(tokens.size() * vocab, 0.0f);
     std::vector<std::vector<float>> staging(residency_->tp_size);
@@ -839,6 +1033,8 @@ Result<std::unique_ptr<runtime::IInferenceBackend>> create_mistral5_backend(
     ropts.arena_bytes_per_rank = config.arena_bytes_per_rank;
     ropts.force_bf16_kv = config.force_bf16_kv;
     ropts.validate_qscales = config.validate_qscales;
+    ropts.dcp_mode = config.dcp_mode;
+    ropts.dcp_page_size = config.dcp_page_size;
 
     auto res = Residency::load(model_dir, ropts);
     if (!res.ok()) return res.status();

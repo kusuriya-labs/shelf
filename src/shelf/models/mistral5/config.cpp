@@ -807,4 +807,45 @@ Result<TpShardPlan> plan_tp_sharding(
     return p;
 }
 
+Result<DcpMode> parse_dcp_mode(const std::string& text) {
+    if (text == "auto") return DcpMode::Auto;
+    if (text == "on" || text == "1" || text == "true") return DcpMode::On;
+    if (text == "off" || text == "0" || text == "false") return DcpMode::Off;
+    return Status::invalid_argument(
+        "mistral5: invalid dcp mode (expected auto|on|off)", __FILE__, __LINE__);
+}
+
+Result<DcpPagePlan> plan_dcp_sharding(
+    std::uint32_t tp_size,
+    std::uint32_t tp_rank,
+    std::uint32_t max_seq_len,
+    DcpMode dcp_mode,
+    std::uint32_t page_size) {
+    if (tp_size != 1u && tp_size != 2u && tp_size != 4u) {
+        return Status::invalid_argument(
+            "mistral5: dcp requires tp_size in {1, 2, 4}", __FILE__, __LINE__);
+    }
+    if (tp_rank >= tp_size) {
+        return Status::invalid_argument(
+            "mistral5: dcp tp_rank out of range", __FILE__, __LINE__);
+    }
+    if (page_size == 0u || (page_size & (page_size - 1u)) != 0u) {
+        return Status::invalid_argument(
+            "mistral5: dcp page_size must be a non-zero power of two", __FILE__, __LINE__);
+    }
+    DcpPagePlan plan{};
+    plan.enabled = resolve_dcp_enabled(dcp_mode, tp_size);
+    plan.dcp_world = plan.enabled ? tp_size : 1u;
+    plan.dcp_rank = plan.enabled ? tp_rank : 0u;
+    plan.page_size = page_size;
+    plan.global_max_seq_len = max_seq_len;
+    plan.local_max_seq_len = plan.enabled
+        ? dcp_local_max_seq_len(max_seq_len, plan.dcp_world, page_size)
+        : max_seq_len;
+    plan.local_max_pages = plan.local_max_seq_len == 0u
+        ? 0u
+        : ((plan.local_max_seq_len + page_size - 1u) / page_size);
+    return plan;
+}
+
 }

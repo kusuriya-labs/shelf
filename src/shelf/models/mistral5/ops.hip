@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 namespace shelf::mistral5 {
 namespace {
@@ -164,6 +165,132 @@ __global__ void __launch_bounds__(256) mistral5_wr_write_kernel(
     for (std::uint32_t s = 0u; s < num_streams; ++s) {
         const std::size_t idx = static_cast<std::size_t>(s) * dim + d;
         dst[idx] = dst[idx] * s_ret[s] + u * s_write[s];
+    }
+}
+
+// S3-A1: LDS-fused WideResidual Write + Read1/RMSNorm (+ optional Read2/RMSNorm).
+// Reads and writes 3-stream R once per row, keeping mixed BF16 vectors in LDS
+// (dim <= 4096 uses 16 KiB LDS; dim > 4096 falls back cleanly without LDS overflow).
+template <bool kHasWrite, bool kHasRead2, bool kUseLds>
+__global__ void __launch_bounds__(256) mistral5_wr_write_fused_read_rms_kernel(
+    float* __restrict__ residual_streams,
+    const bf16_t* __restrict__ update,
+    const bf16_t* __restrict__ extra_update,
+    const float* __restrict__ write_logit,
+    const float* __restrict__ retention_logit,
+    float max_forget,
+    const float* __restrict__ read1_logit,
+    const bf16_t* __restrict__ norm1_weight,
+    bf16_t* __restrict__ read1_out,
+    const float* __restrict__ read2_logit,
+    const bf16_t* __restrict__ norm2_weight,
+    bf16_t* __restrict__ read2_out,
+    std::uint32_t dim,
+    std::uint32_t num_streams,
+    float eps) {
+    __shared__ float s_reduce[8];
+    __shared__ float s_write[8];
+    __shared__ float s_ret[8];
+    __shared__ float s_r1[8];
+    __shared__ float s_r2[8];
+    __shared__ std::uint16_t s_x1[kUseLds ? 4096u : 1u];
+    __shared__ std::uint16_t s_x2[(kUseLds && kHasRead2) ? 4096u : 1u];
+
+    const std::uint32_t row = blockIdx.x;
+    const std::uint32_t tid = threadIdx.x;
+    if (tid < num_streams && tid < 8u) {
+        if constexpr (kHasWrite) {
+            s_write[tid] = 2.0f * sigmoid_dev(write_logit[tid]);
+            s_ret[tid] = 1.0f - max_forget * sigmoid_dev(-retention_logit[tid]);
+        }
+        s_r1[tid] = sigmoid_dev(read1_logit[tid]);
+        if constexpr (kHasRead2) {
+            s_r2[tid] = sigmoid_dev(read2_logit[tid]);
+        }
+    }
+    __syncthreads();
+
+    float* row_streams = residual_streams + static_cast<std::size_t>(row) * num_streams * dim;
+    const bf16_t* upd_row = kHasWrite ? (update + static_cast<std::size_t>(row) * dim) : nullptr;
+    const bf16_t* ext_row = (kHasWrite && extra_update != nullptr)
+        ? (extra_update + static_cast<std::size_t>(row) * dim)
+        : nullptr;
+
+    float sum_sq1 = 0.0f;
+    float sum_sq2 = 0.0f;
+    for (std::uint32_t d = tid; d < dim; d += 256u) {
+        float u = 0.0f;
+        if constexpr (kHasWrite) {
+            u = bf16_to_f32_dev(upd_row[d]);
+            if (ext_row != nullptr) {
+                u = bf16_to_f32_dev(f32_to_bf16_dev(u + bf16_to_f32_dev(ext_row[d])));
+            }
+        }
+        float mix1 = 0.0f;
+        float mix2 = 0.0f;
+        for (std::uint32_t s = 0u; s < num_streams; ++s) {
+            const std::size_t idx = static_cast<std::size_t>(s) * dim + d;
+            float r_val = row_streams[idx];
+            if constexpr (kHasWrite) {
+                r_val = r_val * s_ret[s] + u * s_write[s];
+                row_streams[idx] = r_val;
+            }
+            mix1 += s_r1[s] * r_val;
+            if constexpr (kHasRead2) {
+                mix2 += s_r2[s] * r_val;
+            }
+        }
+        const bf16_t b1 = f32_to_bf16_dev(mix1);
+        const float x1 = bf16_to_f32_dev(b1);
+        sum_sq1 += x1 * x1;
+        if constexpr (kUseLds) {
+            s_x1[d] = b1.data;
+        }
+        if constexpr (kHasRead2) {
+            const bf16_t b2 = f32_to_bf16_dev(mix2);
+            const float x2 = bf16_to_f32_dev(b2);
+            sum_sq2 += x2 * x2;
+            if constexpr (kUseLds) {
+                s_x2[d] = b2.data;
+            }
+        }
+    }
+
+    const float inv_rms1 = rsqrtf(block256_sum(sum_sq1, s_reduce) / static_cast<float>(dim) + eps);
+    float inv_rms2 = 0.0f;
+    if constexpr (kHasRead2) {
+        inv_rms2 = rsqrtf(block256_sum(sum_sq2, s_reduce) / static_cast<float>(dim) + eps);
+    }
+
+    bf16_t* dst1 = read1_out + static_cast<std::size_t>(row) * dim;
+    bf16_t* dst2 = kHasRead2 ? (read2_out + static_cast<std::size_t>(row) * dim) : nullptr;
+    for (std::uint32_t d = tid; d < dim; d += 256u) {
+        float x1 = 0.0f;
+        float x2 = 0.0f;
+        if constexpr (kUseLds) {
+            x1 = bf16_to_f32_dev(bf16_t{s_x1[d]});
+            if constexpr (kHasRead2) {
+                x2 = bf16_to_f32_dev(bf16_t{s_x2[d]});
+            }
+        } else {
+            float mix1 = 0.0f;
+            float mix2 = 0.0f;
+            for (std::uint32_t s = 0u; s < num_streams; ++s) {
+                const float r_val = row_streams[static_cast<std::size_t>(s) * dim + d];
+                mix1 += s_r1[s] * r_val;
+                if constexpr (kHasRead2) {
+                    mix2 += s_r2[s] * r_val;
+                }
+            }
+            x1 = bf16_to_f32_dev(f32_to_bf16_dev(mix1));
+            if constexpr (kHasRead2) {
+                x2 = bf16_to_f32_dev(f32_to_bf16_dev(mix2));
+            }
+        }
+        dst1[d] = f32_to_bf16_dev(x1 * inv_rms1 * bf16_to_f32_dev(norm1_weight[d]));
+        if constexpr (kHasRead2) {
+            dst2[d] = f32_to_bf16_dev(x2 * inv_rms2 * bf16_to_f32_dev(norm2_weight[d]));
+        }
     }
 }
 
@@ -400,6 +527,61 @@ hipError_t launch_wr_write(
         residual_streams, update, extra_update, write_logit, retention_logit,
         max_forget, dim, num_streams);
     return hipGetLastError();
+}
+
+hipError_t launch_wr_write_fused_read_rms(
+    float* residual_streams,
+    const bf16_t* update,
+    const bf16_t* extra_update,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    const float* read1_logit,
+    const bf16_t* norm1_weight,
+    bf16_t* read1_out,
+    const float* read2_logit,
+    const bf16_t* norm2_weight,
+    bf16_t* read2_out,
+    std::uint32_t rows,
+    std::uint32_t dim,
+    std::uint32_t num_streams,
+    float eps,
+    hipStream_t stream) {
+    if (rows == 0u || dim == 0u) return hipSuccess;
+    const bool has_write = (update != nullptr);
+    const bool has_read1 = (read1_out != nullptr && read1_logit != nullptr && norm1_weight != nullptr);
+    const bool has_read2 = (read2_out != nullptr && read2_logit != nullptr && norm2_weight != nullptr);
+    if (!has_read1) {
+        if (!has_write) return hipSuccess;
+        return launch_wr_write(
+            residual_streams, update, extra_update, write_logit, retention_logit,
+            max_forget, rows, dim, num_streams, stream);
+    }
+    const bool use_lds = (dim <= 4096u);
+    auto dispatch = [&](auto tag_w, auto tag_r2, auto tag_lds) -> hipError_t {
+        hipLaunchKernelGGL(
+            (mistral5_wr_write_fused_read_rms_kernel<
+                decltype(tag_w)::value, decltype(tag_r2)::value, decltype(tag_lds)::value>),
+            dim3(rows), dim3(256u), 0u, stream,
+            residual_streams, update, extra_update, write_logit, retention_logit,
+            max_forget, read1_logit, norm1_weight, read1_out,
+            read2_logit, norm2_weight, read2_out, dim, num_streams, eps);
+        return hipGetLastError();
+    };
+    if (has_write) {
+        if (has_read2) {
+            return use_lds ? dispatch(std::true_type{}, std::true_type{}, std::true_type{})
+                           : dispatch(std::true_type{}, std::true_type{}, std::false_type{});
+        }
+        return use_lds ? dispatch(std::true_type{}, std::false_type{}, std::true_type{})
+                       : dispatch(std::true_type{}, std::false_type{}, std::false_type{});
+    }
+    if (has_read2) {
+        return use_lds ? dispatch(std::false_type{}, std::true_type{}, std::true_type{})
+                       : dispatch(std::false_type{}, std::true_type{}, std::false_type{});
+    }
+    return use_lds ? dispatch(std::false_type{}, std::false_type{}, std::true_type{})
+                   : dispatch(std::false_type{}, std::false_type{}, std::false_type{});
 }
 
 hipError_t launch_rmsnorm_bf16(

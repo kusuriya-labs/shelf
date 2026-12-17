@@ -3,6 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <limits>
+#include <utility>
+#include <vector>
 
 namespace shelf::mistral5 {
 namespace {
@@ -43,6 +47,128 @@ __global__ void __launch_bounds__(256) mistral5_tp_reduce4_bf16_kernel(
     const float s = bf16_to_f32_tp(p0[i]) + bf16_to_f32_tp(p1[i]) +
                     bf16_to_f32_tp(p2[i]) + bf16_to_f32_tp(p3[i]);
     out[i] = f32_to_bf16_tp(s);
+}
+
+__global__ void __launch_bounds__(256) mistral5_tp_allgather_q2_bf16_kernel(
+    const bf16_t* __restrict__ p0,
+    const bf16_t* __restrict__ p1,
+    bf16_t* __restrict__ full_q,
+    std::uint32_t rows,
+    std::uint32_t local_q_heads,
+    std::uint32_t head_dim) {
+    const std::uint32_t local_row_elems = local_q_heads * head_dim;
+    const std::uint32_t full_row_elems = 2u * local_row_elems;
+    const std::uint64_t total = static_cast<std::uint64_t>(rows) * full_row_elems;
+    const std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const std::uint32_t row = static_cast<std::uint32_t>(i / full_row_elems);
+    const std::uint32_t rem = static_cast<std::uint32_t>(i - static_cast<std::uint64_t>(row) * full_row_elems);
+    const std::uint32_t src_rank = rem / local_row_elems;
+    const std::uint32_t off = rem - src_rank * local_row_elems;
+    const bf16_t* src = (src_rank == 0u) ? p0 : p1;
+    full_q[i] = src[static_cast<std::size_t>(row) * local_row_elems + off];
+}
+
+__global__ void __launch_bounds__(256) mistral5_tp_allgather_q4_bf16_kernel(
+    const bf16_t* __restrict__ p0,
+    const bf16_t* __restrict__ p1,
+    const bf16_t* __restrict__ p2,
+    const bf16_t* __restrict__ p3,
+    bf16_t* __restrict__ full_q,
+    std::uint32_t rows,
+    std::uint32_t local_q_heads,
+    std::uint32_t head_dim) {
+    const std::uint32_t local_row_elems = local_q_heads * head_dim;
+    const std::uint32_t full_row_elems = 4u * local_row_elems;
+    const std::uint64_t total = static_cast<std::uint64_t>(rows) * full_row_elems;
+    const std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const std::uint32_t row = static_cast<std::uint32_t>(i / full_row_elems);
+    const std::uint32_t rem = static_cast<std::uint32_t>(i - static_cast<std::uint64_t>(row) * full_row_elems);
+    const std::uint32_t src_rank = rem / local_row_elems;
+    const std::uint32_t off = rem - src_rank * local_row_elems;
+    const bf16_t* src = (src_rank == 0u) ? p0 : ((src_rank == 1u) ? p1 : ((src_rank == 2u) ? p2 : p3));
+    full_q[i] = src[static_cast<std::size_t>(row) * local_row_elems + off];
+}
+
+__global__ void __launch_bounds__(256) mistral5_dcp_lse_reduce2_kernel(
+    const float* __restrict__ o0,
+    const float* __restrict__ lse0,
+    const float* __restrict__ o1,
+    const float* __restrict__ lse1,
+    bf16_t* __restrict__ out_bf16,
+    std::uint32_t rows,
+    std::uint32_t full_q_heads,
+    std::uint32_t local_q_heads,
+    std::uint32_t q_head_offset,
+    std::uint32_t head_dim) {
+    const std::uint64_t total = static_cast<std::uint64_t>(rows) * local_q_heads * head_dim;
+    const std::uint64_t idx = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const std::uint32_t d = static_cast<std::uint32_t>(idx % head_dim);
+    const std::uint32_t rem = static_cast<std::uint32_t>(idx / head_dim);
+    const std::uint32_t lqh = rem % local_q_heads;
+    const std::uint32_t row = rem / local_q_heads;
+    const std::uint32_t gqh = q_head_offset + lqh;
+    const std::size_t lse_idx = static_cast<std::size_t>(row) * full_q_heads + gqh;
+    const std::size_t o_idx = lse_idx * head_dim + d;
+
+    const float m0 = lse0[lse_idx];
+    const float m1 = lse1[lse_idx];
+    const float mg = fmaxf(m0, m1);
+    if (!isfinite(mg)) {
+        out_bf16[idx] = f32_to_bf16_tp(0.0f);
+        return;
+    }
+    const float w0 = isfinite(m0) ? expf(m0 - mg) : 0.0f;
+    const float w1 = isfinite(m1) ? expf(m1 - mg) : 0.0f;
+    const float denom = w0 + w1;
+    const float val = denom > 0.0f ? ((w0 * o0[o_idx] + w1 * o1[o_idx]) / denom) : 0.0f;
+    out_bf16[idx] = f32_to_bf16_tp(val);
+}
+
+__global__ void __launch_bounds__(256) mistral5_dcp_lse_reduce4_kernel(
+    const float* __restrict__ o0,
+    const float* __restrict__ lse0,
+    const float* __restrict__ o1,
+    const float* __restrict__ lse1,
+    const float* __restrict__ o2,
+    const float* __restrict__ lse2,
+    const float* __restrict__ o3,
+    const float* __restrict__ lse3,
+    bf16_t* __restrict__ out_bf16,
+    std::uint32_t rows,
+    std::uint32_t full_q_heads,
+    std::uint32_t local_q_heads,
+    std::uint32_t q_head_offset,
+    std::uint32_t head_dim) {
+    const std::uint64_t total = static_cast<std::uint64_t>(rows) * local_q_heads * head_dim;
+    const std::uint64_t idx = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const std::uint32_t d = static_cast<std::uint32_t>(idx % head_dim);
+    const std::uint32_t rem = static_cast<std::uint32_t>(idx / head_dim);
+    const std::uint32_t lqh = rem % local_q_heads;
+    const std::uint32_t row = rem / local_q_heads;
+    const std::uint32_t gqh = q_head_offset + lqh;
+    const std::size_t lse_idx = static_cast<std::size_t>(row) * full_q_heads + gqh;
+    const std::size_t o_idx = lse_idx * head_dim + d;
+
+    const float m0 = lse0[lse_idx];
+    const float m1 = lse1[lse_idx];
+    const float m2 = lse2[lse_idx];
+    const float m3 = lse3[lse_idx];
+    const float mg = fmaxf(fmaxf(m0, m1), fmaxf(m2, m3));
+    if (!isfinite(mg)) {
+        out_bf16[idx] = f32_to_bf16_tp(0.0f);
+        return;
+    }
+    const float w0 = isfinite(m0) ? expf(m0 - mg) : 0.0f;
+    const float w1 = isfinite(m1) ? expf(m1 - mg) : 0.0f;
+    const float w2 = isfinite(m2) ? expf(m2 - mg) : 0.0f;
+    const float w3 = isfinite(m3) ? expf(m3 - mg) : 0.0f;
+    const float denom = w0 + w1 + w2 + w3;
+    const float num = w0 * o0[o_idx] + w1 * o1[o_idx] + w2 * o2[o_idx] + w3 * o3[o_idx];
+    out_bf16[idx] = f32_to_bf16_tp(denom > 0.0f ? (num / denom) : 0.0f);
 }
 
 float host_bf16_to_f32(bf16_t v) noexcept {
@@ -291,6 +417,299 @@ Status TpTeam::all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t c
     }
     if (!barrier_.arrive_and_wait()) {
         return Status::invalid_state("mistral5: all_reduce aborted", __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
+Status TpTeam::all_gather_q_bf16(
+    std::uint32_t rank,
+    const bf16_t* local_q,
+    bf16_t* full_q,
+    std::uint32_t rows,
+    std::uint32_t local_q_heads,
+    std::uint32_t head_dim) {
+    if (rows == 0u || local_q_heads == 0u || head_dim == 0u) return Status::make_ok();
+    const std::size_t local_row_elems = static_cast<std::size_t>(local_q_heads) * head_dim;
+    const std::size_t local_elems = static_cast<std::size_t>(rows) * local_row_elems;
+    RankResidency& rr = residency_->ranks[rank];
+    if (tp_size_ <= 1u) {
+        const hipError_t cpy = hipMemcpyAsync(
+            full_q, local_q, local_elems * sizeof(bf16_t), hipMemcpyDeviceToDevice, rr.stream);
+        if (cpy != hipSuccess) {
+            return Status::hip_error("mistral5: all_gather_q single-rank copy failed",
+                                     hipGetErrorString(cpy), __FILE__, __LINE__);
+        }
+        return Status::make_ok();
+    }
+
+    if (residency_->p2p_enabled && residency_->dcp_p2p_q_bufs.size() >= tp_size_) {
+        bf16_t* p2p_q = residency_->dcp_p2p_q_bufs[rank];
+        const hipError_t cpy_in = hipMemcpyAsync(
+            p2p_q, local_q, local_elems * sizeof(bf16_t), hipMemcpyDeviceToDevice, rr.stream);
+        if (cpy_in != hipSuccess) {
+            return Status::hip_error("mistral5: all_gather_q P2P stage D2D failed",
+                                     hipGetErrorString(cpy_in), __FILE__, __LINE__);
+        }
+        if (hipStreamSynchronize(rr.stream) != hipSuccess) {
+            return Status::hip_error("mistral5: all_gather_q pre-sync failed",
+                                     hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+        }
+        if (!barrier_.arrive_and_wait()) {
+            return Status::invalid_state("mistral5: all_gather_q aborted", __FILE__, __LINE__);
+        }
+        const std::uint64_t total_elems = static_cast<std::uint64_t>(tp_size_) * local_elems;
+        const std::uint32_t blocks = static_cast<std::uint32_t>((total_elems + 255u) / 256u);
+        if (tp_size_ == 2u) {
+            hipLaunchKernelGGL(
+                mistral5_tp_allgather_q2_bf16_kernel, dim3(blocks), dim3(256u), 0u, rr.stream,
+                residency_->dcp_p2p_q_bufs[0], residency_->dcp_p2p_q_bufs[1],
+                full_q, rows, local_q_heads, head_dim);
+        } else {
+            hipLaunchKernelGGL(
+                mistral5_tp_allgather_q4_bf16_kernel, dim3(blocks), dim3(256u), 0u, rr.stream,
+                residency_->dcp_p2p_q_bufs[0], residency_->dcp_p2p_q_bufs[1],
+                residency_->dcp_p2p_q_bufs[2], residency_->dcp_p2p_q_bufs[3],
+                full_q, rows, local_q_heads, head_dim);
+        }
+        const hipError_t kerr = hipGetLastError();
+        if (kerr != hipSuccess) {
+            return Status::hip_error("mistral5: all_gather_q kernel failed",
+                                     hipGetErrorString(kerr), __FILE__, __LINE__);
+        }
+        if (hipStreamSynchronize(rr.stream) != hipSuccess) {
+            return Status::hip_error("mistral5: all_gather_q post-sync failed",
+                                     hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+        }
+        if (!barrier_.arrive_and_wait()) {
+            return Status::invalid_state("mistral5: all_gather_q aborted", __FILE__, __LINE__);
+        }
+        return Status::make_ok();
+    }
+
+    bf16_t* hbuf = residency_->dcp_host_q_staging[rank];
+    const hipError_t d2h = hipMemcpyAsync(
+        hbuf, local_q, local_elems * sizeof(bf16_t), hipMemcpyDeviceToHost, rr.stream);
+    if (d2h != hipSuccess || hipStreamSynchronize(rr.stream) != hipSuccess) {
+        return Status::hip_error("mistral5: all_gather_q D2H failed",
+                                 hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+    }
+    if (!barrier_.arrive_and_wait()) {
+        return Status::invalid_state("mistral5: all_gather_q aborted", __FILE__, __LINE__);
+    }
+    const std::size_t full_row_elems = static_cast<std::size_t>(tp_size_) * local_row_elems;
+    std::vector<bf16_t> gathered(static_cast<std::size_t>(rows) * full_row_elems);
+    for (std::uint32_t row = 0u; row < rows; ++row) {
+        for (std::uint32_t src = 0u; src < tp_size_; ++src) {
+            std::memcpy(
+                gathered.data() + static_cast<std::size_t>(row) * full_row_elems + src * local_row_elems,
+                residency_->dcp_host_q_staging[src] + static_cast<std::size_t>(row) * local_row_elems,
+                local_row_elems * sizeof(bf16_t));
+        }
+    }
+    const hipError_t h2d = hipMemcpyAsync(
+        full_q, gathered.data(), gathered.size() * sizeof(bf16_t), hipMemcpyHostToDevice, rr.stream);
+    if (h2d != hipSuccess || hipStreamSynchronize(rr.stream) != hipSuccess) {
+        return Status::hip_error("mistral5: all_gather_q H2D failed",
+                                 hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+    }
+    if (!barrier_.arrive_and_wait()) {
+        return Status::invalid_state("mistral5: all_gather_q aborted", __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
+Status TpTeam::all_gather_dcp_topk(
+    std::uint32_t rank,
+    const float* local_scores,
+    const std::int32_t* local_pos,
+    const std::uint32_t* local_counts,
+    std::int32_t* owned_local_slots,
+    std::uint32_t* owned_counts,
+    std::uint32_t rows,
+    std::uint32_t topk) {
+    if (rows == 0u || topk == 0u) return Status::make_ok();
+    RankResidency& rr = residency_->ranks[rank];
+    const std::size_t elems = static_cast<std::size_t>(rows) * topk;
+
+    if (hipMemcpyAsync(residency_->dcp_host_topk_scores[rank], local_scores,
+                       elems * sizeof(float), hipMemcpyDeviceToHost, rr.stream) != hipSuccess ||
+        hipMemcpyAsync(residency_->dcp_host_topk_pos[rank], local_pos,
+                       elems * sizeof(std::int32_t), hipMemcpyDeviceToHost, rr.stream) != hipSuccess ||
+        hipMemcpyAsync(residency_->dcp_host_topk_counts[rank], local_counts,
+                       rows * sizeof(std::uint32_t), hipMemcpyDeviceToHost, rr.stream) != hipSuccess ||
+        hipStreamSynchronize(rr.stream) != hipSuccess) {
+        return Status::hip_error("mistral5: dcp_topk D2H failed",
+                                 hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+    }
+    if (!barrier_.arrive_and_wait()) {
+        return Status::invalid_state("mistral5: dcp_topk aborted", __FILE__, __LINE__);
+    }
+
+    if (rank == 0u) {
+        const std::uint32_t dcp_world = tp_size_;
+        const std::uint32_t page_size = residency_->dcp_page_size;
+        std::vector<std::pair<float, std::int32_t>> cand;
+        cand.reserve(static_cast<std::size_t>(dcp_world) * topk);
+        for (std::uint32_t row = 0u; row < rows; ++row) {
+            cand.clear();
+            for (std::uint32_t r = 0u; r < dcp_world; ++r) {
+                const std::uint32_t cnt = std::min(residency_->dcp_host_topk_counts[r][row], topk);
+                const float* rs = residency_->dcp_host_topk_scores[r] + static_cast<std::size_t>(row) * topk;
+                const std::int32_t* rp = residency_->dcp_host_topk_pos[r] + static_cast<std::size_t>(row) * topk;
+                for (std::uint32_t i = 0u; i < cnt; ++i) {
+                    const float sc = std::isnan(rs[i]) ? -std::numeric_limits<float>::infinity() : rs[i];
+                    cand.emplace_back(sc, rp[i]);
+                }
+            }
+            const std::uint32_t keep = static_cast<std::uint32_t>(std::min<std::size_t>(cand.size(), topk));
+            auto cmp = [](const std::pair<float, std::int32_t>& a,
+                          const std::pair<float, std::int32_t>& b) {
+                if (a.first != b.first) return a.first > b.first;
+                return a.second < b.second;
+            };
+            if (cand.size() > keep) {
+                std::nth_element(cand.begin(), cand.begin() + keep, cand.end(), cmp);
+                cand.resize(keep);
+            }
+            std::array<std::uint32_t, kMaxTpRanks> rank_cnt{};
+            for (std::uint32_t i = 0u; i < keep; ++i) {
+                const std::uint32_t gpos = static_cast<std::uint32_t>(cand[i].second);
+                const std::uint32_t owner = dcp_page_owner(gpos, dcp_world, page_size);
+                const std::uint32_t lslot = dcp_local_slot(gpos, dcp_world, page_size);
+                residency_->dcp_host_owned_slots[owner][static_cast<std::size_t>(row) * topk + rank_cnt[owner]] =
+                    static_cast<std::int32_t>(lslot);
+                ++rank_cnt[owner];
+            }
+            for (std::uint32_t r = 0u; r < dcp_world; ++r) {
+                residency_->dcp_host_owned_counts[r][row] = rank_cnt[r];
+            }
+        }
+    }
+    if (!barrier_.arrive_and_wait()) {
+        return Status::invalid_state("mistral5: dcp_topk aborted", __FILE__, __LINE__);
+    }
+
+    if (hipMemcpyAsync(owned_local_slots, residency_->dcp_host_owned_slots[rank],
+                       elems * sizeof(std::int32_t), hipMemcpyHostToDevice, rr.stream) != hipSuccess ||
+        hipMemcpyAsync(owned_counts, residency_->dcp_host_owned_counts[rank],
+                       rows * sizeof(std::uint32_t), hipMemcpyHostToDevice, rr.stream) != hipSuccess ||
+        hipStreamSynchronize(rr.stream) != hipSuccess) {
+        return Status::hip_error("mistral5: dcp_topk H2D failed",
+                                 hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+    }
+    if (!barrier_.arrive_and_wait()) {
+        return Status::invalid_state("mistral5: dcp_topk aborted", __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
+Status TpTeam::reduce_scatter_dcp_lse(
+    std::uint32_t rank,
+    const float* partial_o_f32,
+    const float* partial_lse_f32,
+    bf16_t* out_local_bf16,
+    std::uint32_t rows,
+    std::uint32_t full_q_heads,
+    std::uint32_t local_q_heads,
+    std::uint32_t q_head_offset,
+    std::uint32_t head_dim) {
+    if (rows == 0u || local_q_heads == 0u || head_dim == 0u) return Status::make_ok();
+    RankResidency& rr = residency_->ranks[rank];
+    const std::size_t full_o_elems = static_cast<std::size_t>(rows) * full_q_heads * head_dim;
+    const std::size_t full_lse_elems = static_cast<std::size_t>(rows) * full_q_heads;
+
+    if (residency_->p2p_enabled && residency_->dcp_p2p_o_bufs.size() >= tp_size_) {
+        if (hipMemcpyAsync(residency_->dcp_p2p_o_bufs[rank], partial_o_f32,
+                           full_o_elems * sizeof(float), hipMemcpyDeviceToDevice, rr.stream) != hipSuccess ||
+            hipMemcpyAsync(residency_->dcp_p2p_lse_bufs[rank], partial_lse_f32,
+                           full_lse_elems * sizeof(float), hipMemcpyDeviceToDevice, rr.stream) != hipSuccess ||
+            hipStreamSynchronize(rr.stream) != hipSuccess) {
+            return Status::hip_error("mistral5: dcp_lse P2P stage failed",
+                                     hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+        }
+        if (!barrier_.arrive_and_wait()) {
+            return Status::invalid_state("mistral5: dcp_lse aborted", __FILE__, __LINE__);
+        }
+        const std::uint64_t out_elems = static_cast<std::uint64_t>(rows) * local_q_heads * head_dim;
+        const std::uint32_t blocks = static_cast<std::uint32_t>((out_elems + 255u) / 256u);
+        if (tp_size_ == 2u) {
+            hipLaunchKernelGGL(
+                mistral5_dcp_lse_reduce2_kernel, dim3(blocks), dim3(256u), 0u, rr.stream,
+                residency_->dcp_p2p_o_bufs[0], residency_->dcp_p2p_lse_bufs[0],
+                residency_->dcp_p2p_o_bufs[1], residency_->dcp_p2p_lse_bufs[1],
+                out_local_bf16, rows, full_q_heads, local_q_heads, q_head_offset, head_dim);
+        } else {
+            hipLaunchKernelGGL(
+                mistral5_dcp_lse_reduce4_kernel, dim3(blocks), dim3(256u), 0u, rr.stream,
+                residency_->dcp_p2p_o_bufs[0], residency_->dcp_p2p_lse_bufs[0],
+                residency_->dcp_p2p_o_bufs[1], residency_->dcp_p2p_lse_bufs[1],
+                residency_->dcp_p2p_o_bufs[2], residency_->dcp_p2p_lse_bufs[2],
+                residency_->dcp_p2p_o_bufs[3], residency_->dcp_p2p_lse_bufs[3],
+                out_local_bf16, rows, full_q_heads, local_q_heads, q_head_offset, head_dim);
+        }
+        if (hipGetLastError() != hipSuccess || hipStreamSynchronize(rr.stream) != hipSuccess) {
+            return Status::hip_error("mistral5: dcp_lse P2P kernel failed",
+                                     hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+        }
+        if (!barrier_.arrive_and_wait()) {
+            return Status::invalid_state("mistral5: dcp_lse aborted", __FILE__, __LINE__);
+        }
+        return Status::make_ok();
+    }
+
+    if (hipMemcpyAsync(residency_->dcp_host_o_staging[rank], partial_o_f32,
+                       full_o_elems * sizeof(float), hipMemcpyDeviceToHost, rr.stream) != hipSuccess ||
+        hipMemcpyAsync(residency_->dcp_host_lse_staging[rank], partial_lse_f32,
+                       full_lse_elems * sizeof(float), hipMemcpyDeviceToHost, rr.stream) != hipSuccess ||
+        hipStreamSynchronize(rr.stream) != hipSuccess) {
+        return Status::hip_error("mistral5: dcp_lse D2H failed",
+                                 hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+    }
+    if (!barrier_.arrive_and_wait()) {
+        return Status::invalid_state("mistral5: dcp_lse aborted", __FILE__, __LINE__);
+    }
+
+    std::vector<bf16_t> merged(static_cast<std::size_t>(rows) * local_q_heads * head_dim);
+    for (std::uint32_t row = 0u; row < rows; ++row) {
+        for (std::uint32_t lqh = 0u; lqh < local_q_heads; ++lqh) {
+            const std::uint32_t gqh = q_head_offset + lqh;
+            const std::size_t lse_idx = static_cast<std::size_t>(row) * full_q_heads + gqh;
+            float mg = -std::numeric_limits<float>::infinity();
+            for (std::uint32_t p = 0u; p < tp_size_; ++p) {
+                const float mp = residency_->dcp_host_lse_staging[p][lse_idx];
+                if (mp > mg) mg = mp;
+            }
+            bf16_t* dst = merged.data() + (static_cast<std::size_t>(row) * local_q_heads + lqh) * head_dim;
+            if (!std::isfinite(mg)) {
+                for (std::uint32_t d = 0u; d < head_dim; ++d) dst[d] = host_f32_to_bf16(0.0f);
+                continue;
+            }
+            std::array<float, kMaxTpRanks> w{};
+            float denom = 0.0f;
+            for (std::uint32_t p = 0u; p < tp_size_; ++p) {
+                const float mp = residency_->dcp_host_lse_staging[p][lse_idx];
+                w[p] = std::isfinite(mp) ? std::exp(mp - mg) : 0.0f;
+                denom += w[p];
+            }
+            const float inv_denom = denom > 0.0f ? (1.0f / denom) : 0.0f;
+            const std::size_t o_base = lse_idx * head_dim;
+            for (std::uint32_t d = 0u; d < head_dim; ++d) {
+                float acc = 0.0f;
+                for (std::uint32_t p = 0u; p < tp_size_; ++p) {
+                    acc += w[p] * residency_->dcp_host_o_staging[p][o_base + d];
+                }
+                dst[d] = host_f32_to_bf16(acc * inv_denom);
+            }
+        }
+    }
+    if (hipMemcpyAsync(out_local_bf16, merged.data(), merged.size() * sizeof(bf16_t),
+                       hipMemcpyHostToDevice, rr.stream) != hipSuccess ||
+        hipStreamSynchronize(rr.stream) != hipSuccess) {
+        return Status::hip_error("mistral5: dcp_lse H2D failed",
+                                 hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+    }
+    if (!barrier_.arrive_and_wait()) {
+        return Status::invalid_state("mistral5: dcp_lse aborted", __FILE__, __LINE__);
     }
     return Status::make_ok();
 }

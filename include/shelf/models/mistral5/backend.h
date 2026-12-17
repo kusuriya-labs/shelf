@@ -24,6 +24,8 @@ struct BackendConfig {
     std::size_t arena_bytes_per_rank = 0u;
     bool force_bf16_kv = false;
     bool validate_qscales = true;
+    DcpMode dcp_mode = DcpMode::Auto;
+    std::uint32_t dcp_page_size = kDcpPageSize;
 };
 
 class Executor {

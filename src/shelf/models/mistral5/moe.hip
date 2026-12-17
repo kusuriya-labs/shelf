@@ -4,6 +4,9 @@
 #include <shelf/kernels/optimized/activation_quantize.h>
 #include <shelf/kernels/optimized/linear/mxfp4.h>
 #include <shelf/models/mistral5/ops.h>
+#include <shelf/quantization/codec/e2m1_detail.h>
+#include <shelf/quantization/codec/e4m3_detail.h>
+#include <shelf/quantization/fp8/fp8_frag.h>
 #include <shelf/quantization/mxfp4/mxfp4_native.h>
 
 #include <cmath>
@@ -56,6 +59,31 @@ __device__ __forceinline__ float e8m0_decode_dev(std::uint8_t byte) {
     if (byte == 0u) return __uint_as_float(0x00400000u);
     if (byte == 255u) return __uint_as_float(0x7fc00000u);
     return __uint_as_float(static_cast<std::uint32_t>(byte) << 23u);
+}
+
+__device__ __forceinline__ float clamped_sqrelu_dev(
+    float x, float clamp_scale, float inv_clamp_scale) {
+    if (!(x > 0.0f)) return 0.0f;
+    const float c = clamp_scale * tanhf(x * inv_clamp_scale);
+    return c * c;
+}
+
+__device__ __forceinline__ float wave32_max_moe(float x) {
+    x = fmaxf(x, __shfl_xor(x, 16, 32));
+    x = fmaxf(x, __shfl_xor(x, 8, 32));
+    x = fmaxf(x, __shfl_xor(x, 4, 32));
+    x = fmaxf(x, __shfl_xor(x, 2, 32));
+    x = fmaxf(x, __shfl_xor(x, 1, 32));
+    return x;
+}
+
+__device__ __forceinline__ std::int32_t wave32_max_i32_moe(std::int32_t x) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const std::int32_t o = __shfl_xor(x, off, 32);
+        if (o > x) x = o;
+    }
+    return x;
 }
 
 __global__ void __launch_bounds__(256) mistral5_router_sigmoid_topk_kernel(
@@ -225,7 +253,10 @@ __global__ void __launch_bounds__(256) mistral5_moe_mxfp4_native_small_gemm_kern
     const std::uint32_t* __restrict__ group_count,
     bf16_t* __restrict__ output,
     std::uint32_t out_features,
-    std::uint32_t padded_k) {
+    std::uint32_t padded_k,
+    std::uint32_t apply_clamped_relu2,
+    float clamp_scale,
+    float inv_clamp_scale) {
     const std::uint32_t g = blockIdx.y;
     if (g >= *group_count) return;
     const std::uint32_t wave = threadIdx.x >> 5u;
@@ -262,8 +293,154 @@ __global__ void __launch_bounds__(256) mistral5_moe_mxfp4_native_small_gemm_kern
         }
         acc = wave32_sum_moe(acc);
         if (lane == 0u) {
+            if (apply_clamped_relu2 != 0u) {
+                const float x_bf16 = bf16_to_f32_moe(f32_to_bf16_moe(acc));
+                acc = clamped_sqrelu_dev(x_bf16, clamp_scale, inv_clamp_scale);
+            }
             output[static_cast<std::size_t>(gr) * out_features + n] = f32_to_bf16_moe(acc);
         }
+    }
+}
+
+// S3-D: Fused Clamped SqReLU + MXFP4 Row-Ref FP8 Activation Quantizer.
+// Eliminates the intermediate BF16 write+read pass between MoE w1 and w2, and skips
+// all empty groups beyond *group_count. Produces bit-exact fp8_frag_offset layout for
+// launch_gemm_mxfp4_w4a8_grouped.
+__global__ void __launch_bounds__(256) mistral5_moe_clamped_relu2_mxfp4_rowref_kernel(
+    const bf16_t* __restrict__ w1_out,
+    const std::uint32_t* __restrict__ group_rows,
+    const std::uint32_t* __restrict__ group_count,
+    std::uint8_t* __restrict__ act_codes,
+    float* __restrict__ act_scales,
+    std::uint32_t k,
+    std::uint32_t k_padded,
+    std::uint32_t code_stride,
+    std::uint32_t scale_stride,
+    float clamp_scale,
+    float inv_clamp_scale) {
+    using ::shelf::quantization::codec::device::e4m3_decode_f32;
+    using ::shelf::quantization::codec::device::e4m3_encode_u8;
+    using ::shelf::quantization::codec::device::e8m0_exponent_for_peak;
+    using ::shelf::quantization::codec::device::pow2_f32;
+
+    const std::uint32_t g_idx = blockIdx.y;
+    if (g_idx >= *group_count) return;
+    const std::uint32_t r_in_g = blockIdx.x;
+    const std::uint32_t row = g_idx * 16u + r_in_g;
+    const std::uint32_t groups = (k_padded + 127u) / 128u;
+    const std::uint32_t wave = threadIdx.x >> 5u;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint32_t waves = 8u;
+
+    std::uint8_t* crow = act_codes +
+        static_cast<std::size_t>(g_idx) * (static_cast<std::size_t>(code_stride) * 16u);
+    float* row_scales = act_scales + static_cast<std::size_t>(row) * (scale_stride / 4u);
+
+    if (r_in_g >= group_rows[g_idx]) {
+        if (threadIdx.x == 0u) {
+            for (std::uint32_t g = 0u; g < groups; ++g) row_scales[g] = 0.0f;
+        }
+        for (std::uint32_t g = wave; g < groups; g += waves) {
+            const std::uint32_t i0 = g * 128u + lane * 4u;
+            if (i0 + 4u <= k_padded) {
+                const std::uint32_t off = (i0 >> 6u) * ::shelf::quantization::fp8::kFragBlockBytes +
+                                          ::shelf::quantization::fp8::fp8_frag_offset(r_in_g, i0 & 63u);
+                *reinterpret_cast<std::uint32_t*>(crow + off) = 0u;
+            }
+        }
+        return;
+    }
+
+    extern __shared__ __align__(16) std::uint32_t smem[];
+    std::uint32_t* s_pack = smem;
+    std::int32_t* s_exp = reinterpret_cast<std::int32_t*>(s_pack + groups * 32u);
+    std::int32_t* s_wmax = s_exp + groups;
+
+    const bf16_t* src_row = w1_out + static_cast<std::size_t>(row) * k;
+    for (std::uint32_t g = wave; g < groups; g += waves) {
+        const std::uint32_t i0 = g * 128u + lane * 4u;
+        float vals[4];
+        float peak = 0.0f;
+        #pragma unroll
+        for (std::uint32_t l = 0u; l < 4u; ++l) {
+            const std::uint32_t i = i0 + l;
+            float v = 0.0f;
+            if (i < k) {
+                const float raw = bf16_to_f32_moe(src_row[i]);
+                v = bf16_to_f32_moe(f32_to_bf16_moe(clamped_sqrelu_dev(raw, clamp_scale, inv_clamp_scale)));
+            }
+            vals[l] = isfinite(v) ? v : 0.0f;
+            const float av = fabsf(vals[l]);
+            if (av > peak) peak = av;
+        }
+        peak = wave32_max_moe(peak);
+        const std::int32_t e = e8m0_exponent_for_peak(peak);
+        const float inv = pow2_f32(-e);
+        std::uint32_t packed = 0u;
+        #pragma unroll
+        for (std::uint32_t l = 0u; l < 4u; ++l) {
+            packed |= static_cast<std::uint32_t>(e4m3_encode_u8(vals[l] * inv)) << (8u * l);
+        }
+        s_pack[g * 32u + lane] = packed;
+        if (lane == 0u) s_exp[g] = e;
+    }
+    __syncthreads();
+
+    std::int32_t wmax = -127;
+    for (std::uint32_t g = wave; g < groups; g += waves) {
+        if (s_exp[g] > wmax) wmax = s_exp[g];
+    }
+    wmax = wave32_max_i32_moe(wmax);
+    if (lane == 0u) s_wmax[wave] = wmax;
+    __syncthreads();
+
+    std::int32_t ref = -127;
+    for (std::uint32_t w = 0u; w < waves; ++w) {
+        if (s_wmax[w] > ref) ref = s_wmax[w];
+    }
+    if (threadIdx.x == 0u) {
+        row_scales[0] = pow2_f32(ref);
+        for (std::uint32_t g = 1u; g < groups; ++g) row_scales[g] = 0.0f;
+    }
+    for (std::uint32_t g = wave; g < groups; g += waves) {
+        const std::uint32_t i0 = g * 128u + lane * 4u;
+        const std::uint32_t packed = s_pack[g * 32u + lane];
+        const std::int32_t d = ref - s_exp[g];
+        std::uint32_t out = 0u;
+        if (d <= 120) {
+            const float fold = pow2_f32(-d);
+            #pragma unroll
+            for (std::uint32_t l = 0u; l < 4u; ++l) {
+                const std::uint8_t c = static_cast<std::uint8_t>((packed >> (8u * l)) & 0xffu);
+                out |= static_cast<std::uint32_t>(e4m3_encode_u8(e4m3_decode_f32(c) * fold)) << (8u * l);
+            }
+        }
+        if (i0 + 4u <= k_padded) {
+            const std::uint32_t off = (i0 >> 6u) * ::shelf::quantization::fp8::kFragBlockBytes +
+                                      ::shelf::quantization::fp8::fp8_frag_offset(r_in_g, i0 & 63u);
+            *reinterpret_cast<std::uint32_t*>(crow + off) = out;
+        }
+    }
+}
+
+// S3-D: Active-group-only Clamped SqReLU for EXL3 MoE (skips unused groups and padded rows,
+// cutting M=1 decode activation memory traffic by up to 16x).
+__global__ void __launch_bounds__(256) mistral5_moe_clamped_relu2_active_groups_kernel(
+    bf16_t* __restrict__ data,
+    const std::uint32_t* __restrict__ group_rows,
+    const std::uint32_t* __restrict__ group_count,
+    std::uint32_t hidden_dim,
+    float clamp_scale,
+    float inv_clamp_scale) {
+    const std::uint32_t g = blockIdx.y;
+    if (g >= *group_count) return;
+    const std::uint32_t nrows = group_rows[g];
+    const std::uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= hidden_dim) return;
+    for (std::uint32_t r = 0u; r < nrows; ++r) {
+        const std::size_t idx = static_cast<std::size_t>(g * 16u + r) * hidden_dim + d;
+        const float x = bf16_to_f32_moe(data[idx]);
+        data[idx] = f32_to_bf16_moe(clamped_sqrelu_dev(x, clamp_scale, inv_clamp_scale));
     }
 }
 
@@ -325,6 +502,11 @@ hipError_t launch_moe_routed_mxfp4_forward(
     const bool use_wmma_w1 =
         (w1.padded_k >= 128u) && ((w1.padded_k % 128u) == 0u) &&
         (w1.out_features >= 16u) && ((w1.out_features % 16u) == 0u);
+    const bool use_wmma_w2 =
+        (w2.padded_k >= 128u) && ((w2.padded_k % 128u) == 0u) &&
+        (w2.out_features >= 16u) && ((w2.out_features % 16u) == 0u);
+    const float inv_clamp = 1.0f / clamp_scale;
+
     if (use_wmma_w1) {
         err = kernel::launch_activation_quantize_mxfp4_rowref(
             latent_in, ws.mxfp4_act_codes, ws.mxfp4_act_scales,
@@ -347,32 +529,35 @@ hipError_t launch_moe_routed_mxfp4_forward(
             group_cap, stream);
         if (err != hipSuccess) return err;
     } else {
+        // S3-D: Fuse Clamped SqReLU directly into w1 epilogue when w2 doesn't fuse it.
+        const std::uint32_t fuse_act = use_wmma_w2 ? 0u : 1u;
         const dim3 grid1((w1.out_features + 7u) / 8u, group_cap, 1u);
         hipLaunchKernelGGL(
             mistral5_moe_mxfp4_native_small_gemm_kernel, grid1, dim3(256u), 0u, stream,
             w1.codes, w1.scales, w1.codes_batch_stride_bytes, w1.scales_batch_stride_bytes,
             w1.scale_row_stride_bytes, latent_in, ws.moe_w1_row_index,
             ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
-            ws.moe_w1_out, w1.out_features, w1.padded_k);
+            ws.moe_w1_out, w1.out_features, w1.padded_k,
+            fuse_act, clamp_scale, inv_clamp);
         err = hipGetLastError();
         if (err != hipSuccess) return err;
     }
 
-    err = launch_clamped_relu2_bf16(
-        ws.moe_w1_out, ws.moe_w1_out,
-        static_cast<std::uint64_t>(group_rows_total) * local_expert_hidden,
-        clamp_scale, stream);
-    if (err != hipSuccess) return err;
-
-    const bool use_wmma_w2 =
-        (w2.padded_k >= 128u) && ((w2.padded_k % 128u) == 0u) &&
-        (w2.out_features >= 16u) && ((w2.out_features % 16u) == 0u);
     if (use_wmma_w2) {
-        err = kernel::launch_activation_quantize_mxfp4_rowref(
-            ws.moe_w1_out, ws.mxfp4_act_codes, ws.mxfp4_act_scales,
-            group_rows_total, local_expert_hidden, w2.padded_k,
-            local_expert_hidden, ws.mxfp4_w2_code_stride, ws.mxfp4_w2_scale_stride,
-            nullptr, stream);
+        // S3-D: Fused Clamped SqReLU + MXFP4 rowref activation quantizer (eliminates
+        // intermediate BF16 round-trip and skips empty groups).
+        const std::uint32_t groups = (w2.padded_k + 127u) / 128u;
+        const std::size_t smem_bytes =
+            (static_cast<std::size_t>(groups) * 32u + groups + 8u) * sizeof(std::uint32_t);
+        const dim3 qgrid(16u, group_cap, 1u);
+        hipLaunchKernelGGL(
+            mistral5_moe_clamped_relu2_mxfp4_rowref_kernel, qgrid, dim3(256u), smem_bytes, stream,
+            ws.moe_w1_out, ws.moe_group_rows, ws.moe_group_count,
+            ws.mxfp4_act_codes, ws.mxfp4_act_scales,
+            local_expert_hidden, w2.padded_k,
+            ws.mxfp4_w2_code_stride, ws.mxfp4_w2_scale_stride,
+            clamp_scale, inv_clamp);
+        err = hipGetLastError();
         if (err != hipSuccess) return err;
 
         err = kernel::launch_gemm_mxfp4_w4a8_grouped(
@@ -389,13 +574,23 @@ hipError_t launch_moe_routed_mxfp4_forward(
             group_cap, stream);
         if (err != hipSuccess) return err;
     } else {
+        if (use_wmma_w1) {
+            const dim3 agrid((local_expert_hidden + 255u) / 256u, group_cap, 1u);
+            hipLaunchKernelGGL(
+                mistral5_moe_clamped_relu2_active_groups_kernel, agrid, dim3(256u), 0u, stream,
+                ws.moe_w1_out, ws.moe_group_rows, ws.moe_group_count,
+                local_expert_hidden, clamp_scale, inv_clamp);
+            err = hipGetLastError();
+            if (err != hipSuccess) return err;
+        }
         const dim3 grid2((w2.out_features + 7u) / 8u, group_cap, 1u);
         hipLaunchKernelGGL(
             mistral5_moe_mxfp4_native_small_gemm_kernel, grid2, dim3(256u), 0u, stream,
             w2.codes, w2.scales, w2.codes_batch_stride_bytes, w2.scales_batch_stride_bytes,
             w2.scale_row_stride_bytes, ws.moe_w1_out, nullptr,
             ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
-            ws.moe_w2_out, w2.out_features, w2.padded_k);
+            ws.moe_w2_out, w2.out_features, w2.padded_k,
+            0u, clamp_scale, inv_clamp);
         err = hipGetLastError();
         if (err != hipSuccess) return err;
     }
@@ -427,7 +622,6 @@ hipError_t launch_moe_routed_exl3_forward(
         return hipErrorNotSupported;
     }
     const std::uint32_t group_cap = rows * topk;
-    const std::uint32_t group_rows_total = group_cap * 16u;
 
     hipLaunchKernelGGL(
         mistral5_moe_build_groups_kernel, dim3(1u), dim3(32u), 0u, stream,
@@ -462,11 +656,16 @@ hipError_t launch_moe_routed_exl3_forward(
     err = kernel::launch_gemm_exl3_int8_grouped(args1, stream);
     if (err != hipSuccess) return err;
 
-    err = launch_clamped_relu2_bf16(
-        ws.moe_w1_out, ws.moe_w1_out,
-        static_cast<std::uint64_t>(group_rows_total) * local_expert_hidden,
-        clamp_scale, stream);
-    if (err != hipSuccess) return err;
+    // S3-D: Active-group-only Clamped SqReLU (skips unused groups and padded rows).
+    {
+        const dim3 agrid((local_expert_hidden + 255u) / 256u, group_cap, 1u);
+        hipLaunchKernelGGL(
+            mistral5_moe_clamped_relu2_active_groups_kernel, agrid, dim3(256u), 0u, stream,
+            ws.moe_w1_out, ws.moe_group_rows, ws.moe_group_count,
+            local_expert_hidden, clamp_scale, 1.0f / clamp_scale);
+        err = hipGetLastError();
+        if (err != hipSuccess) return err;
+    }
 
     kernel::Exl3GroupedArgs args2{};
     args2.nmajor = false;

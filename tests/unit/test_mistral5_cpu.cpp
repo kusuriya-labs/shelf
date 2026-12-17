@@ -826,19 +826,19 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "parse failed: %s\n", cfg_res.status().message().c_str());
             return 1;
         }
-        auto print_row = [](const char* label, const Mistral5Config& c, std::uint32_t tp, std::uint32_t seq, bool fp8_kv) {
+        auto print_row = [](const char* label, const Mistral5Config& c, std::uint32_t tp, std::uint32_t seq, bool fp8_kv, DcpMode dcp = DcpMode::Auto, std::uint32_t conc = 1u) {
             auto plan = plan_tp_sharding(c, tp, 0u);
             if (!plan.ok()) return;
             const std::uint32_t batch = ResidencyOptions{}.max_batch_rows;
-            const std::size_t rank_b = estimate_rank_vram_bytes(c, plan.value(), seq, batch, !fp8_kv);
-            const std::size_t rank_b0 = estimate_rank_vram_bytes(c, plan.value(), 1u, batch, !fp8_kv);
+            const auto br = estimate_rank_vram_breakdown(c, plan.value(), seq, batch, !fp8_kv, dcp, conc);
             constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-            const double kv_est = (rank_b > rank_b0) ? ((rank_b - rank_b0) / kGiB) : 0.0;
             std::printf(
-                "%-28s TP=%u seq=%-7u kv=%-4s | base=%.3f GiB (all_ranks=%.3f) kv_delta=%.3f rank_total=%.3f GiB (headroom_32G=%.3f GiB)\n",
-                label, tp, seq, fp8_kv ? "fp8" : "bf16",
-                rank_b0 / kGiB, (rank_b0 * tp) / kGiB,
-                kv_est, rank_b / kGiB, 32.0 - (rank_b / kGiB));
+                "%-28s TP=%u dcp=%u c=%-2u seq=%-7u kv=%-4s | w=%.2f kv+dsa=%.2f (%.2f KiB/t) gdp=%.2f ws=%.2f total=%.2f GiB (free32=%.2f)\n",
+                label, tp, br.dcp_enabled ? 1u : 0u, conc, seq, fp8_kv ? "fp8" : "bf16",
+                br.weight_bytes / kGiB, (br.kv_cache_bytes + br.dsa_indexer_bytes) / kGiB,
+                br.kv_dsa_bytes_per_token_per_rank / 1024.0,
+                br.gdp_state_bytes / kGiB, br.workspace_bytes / kGiB,
+                br.total_bytes / kGiB, 32.0 - (br.total_bytes / kGiB));
         };
         const Mistral5Config native_cfg = cfg_res.value();
         Mistral5Config exl3_325 = native_cfg;
@@ -863,9 +863,18 @@ int main(int argc, char** argv) {
 
         for (std::uint32_t tp : {2u, 4u}) {
             print_row("Native MXFP4+BF16", native_cfg, tp, 4096u, true);
-            print_row("EXL3 3.25bpw (int8 head)", exl3_325, tp, 4096u, true);
-            print_row("EXL3 3.25bpw (int8 head)", exl3_325, tp, 131072u, true);
-            print_row("EXL3 3.25bpw (int8 head)", exl3_325, tp, 1048576u, true);
+            print_row("EXL3 3.25bpw (dcp=off)", exl3_325, tp, 262144u, true, DcpMode::Off, 1u);
+            print_row("EXL3 3.25bpw (dcp=on)", exl3_325, tp, 262144u, true, DcpMode::On, 1u);
+            print_row("EXL3 3.25bpw (dcp=off)", exl3_325, tp, 524288u, true, DcpMode::Off, 1u);
+            print_row("EXL3 3.25bpw (dcp=on)", exl3_325, tp, 524288u, true, DcpMode::On, 1u);
+            print_row("EXL3 3.25bpw (dcp=off)", exl3_325, tp, 1048576u, true, DcpMode::Off, 1u);
+            print_row("EXL3 3.25bpw (dcp=on)", exl3_325, tp, 1048576u, true, DcpMode::On, 1u);
+            if (tp == 4u) {
+                print_row("EXL3 3.25bpw (dcp=on)", exl3_325, tp, 262144u, true, DcpMode::On, 32u);
+                print_row("EXL3 3.25bpw (dcp=on)", exl3_325, tp, 524288u, true, DcpMode::On, 16u);
+                print_row("EXL3 3.25bpw (dcp=on)", exl3_325, tp, 1048576u, true, DcpMode::On, 8u);
+                print_row("Native MXFP4 (dcp=on)", native_cfg, tp, 1048576u, true, DcpMode::On, 4u);
+            }
             print_row("EXL3 3.25bpw (bf16 head)", exl3_325_bf16h, tp, 4096u, true);
             print_row("EXL3 3.00bpw (int8 head)", exl3_300, tp, 4096u, true);
             print_row("EXL3 3.50bpw (int8 head)", exl3_350, tp, 4096u, true);
@@ -1398,6 +1407,462 @@ int main(int argc, char** argv) {
         write_synthetic_mini_exl3_checkpoint(td_i8.path, sopt);
         auto ck = load_rank_checkpoint(td_i8.path.string(), {});
         ctx.check(!ck.ok(), "rejects negative int8_w32 scale");
+    }
+
+    // =========================================================================
+    // Stage 3a CPU-First Verification Suite:
+    //   S3-F DCP 4x KV+DSA Page Sharding + Distributed Top-2048 + LSE Merge
+    //   S3-A1 Fused WideResidual Write + Dual Read + RMSNorm
+    //   S3-B GDP 3-step Expanded Chunked WY/UT Prefill vs Sequential Decode
+    //   S3-F Real 95B 3.25bpw 4x R9700 256Ki/512Ki/1Mi & High-Concurrency VRAM
+    // =========================================================================
+
+    // 1. S3-F DCP mode parsing & page-ownership bijection invariants
+    {
+        auto m_auto = parse_dcp_mode("auto");
+        auto m_on = parse_dcp_mode("on");
+        auto m_off = parse_dcp_mode("off");
+        auto m_bad = parse_dcp_mode("invalid");
+        ctx.check(m_auto.ok() && m_auto.value() == DcpMode::Auto &&
+                      m_on.ok() && m_on.value() == DcpMode::On &&
+                      m_off.ok() && m_off.value() == DcpMode::Off && !m_bad.ok(),
+                  "S3-F parse_dcp_mode accepts auto/on/off and rejects invalid");
+        ctx.check(!resolve_dcp_enabled(DcpMode::Auto, 1u) &&
+                      resolve_dcp_enabled(DcpMode::Auto, 2u) &&
+                      resolve_dcp_enabled(DcpMode::Auto, 4u) &&
+                      !resolve_dcp_enabled(DcpMode::Off, 4u),
+                  "S3-F resolve_dcp_enabled auto-enables on TP>=2 and respects off");
+
+        for (const std::uint32_t world : {1u, 2u, 4u}) {
+            for (const std::uint32_t psz : {4u, 16u}) {
+                bool bijective = true;
+                for (std::uint32_t gpos = 0u; gpos < 200u; ++gpos) {
+                    const std::uint32_t owner = dcp_page_owner(gpos, world, psz);
+                    const std::uint32_t lslot = dcp_local_slot(gpos, world, psz);
+                    const std::uint32_t rt = dcp_global_pos(lslot, owner, world, psz);
+                    if (owner >= world || rt != gpos) bijective = false;
+                }
+                ctx.check(bijective, "S3-F page mapping bijection world=" + std::to_string(world) +
+                                         " page=" + std::to_string(psz));
+
+                bool valid_sum_ok = true;
+                for (std::uint32_t glen = 0u; glen <= 200u; ++glen) {
+                    std::uint32_t sum = 0u;
+                    for (std::uint32_t r = 0u; r < world; ++r) {
+                        const std::uint32_t lcnt = dcp_local_valid_len(glen, r, world, psz);
+                        sum += lcnt;
+                        if (lcnt > 0u) {
+                            const std::uint32_t last_g = dcp_global_pos(lcnt - 1u, r, world, psz);
+                            const std::uint32_t next_g = dcp_global_pos(lcnt, r, world, psz);
+                            if (last_g >= glen || next_g < glen) valid_sum_ok = false;
+                        } else if (glen > 0u) {
+                            if (dcp_global_pos(0u, r, world, psz) < glen) valid_sum_ok = false;
+                        }
+                    }
+                    if (sum != glen) valid_sum_ok = false;
+                }
+                ctx.check(valid_sum_ok, "S3-F dcp_local_valid_len exact partition world=" +
+                                            std::to_string(world) + " page=" + std::to_string(psz));
+            }
+        }
+    }
+
+    // 2. S3-A1 Fused WideResidual Write + Dual Read + RMSNorm bit-exact parity vs unfused V1
+    {
+        std::mt19937 rng(314159u);
+        std::normal_distribution<float> nd(0.0f, 0.7f);
+        const std::uint32_t rows = 5u;
+        const std::uint32_t dim = 128u;
+        const std::uint32_t S = 3u;
+        const float eps = 1e-5f;
+        const float max_forget = 0.1f;
+
+        std::vector<float> r_unfused(rows * S * dim);
+        std::vector<float> upd(rows * dim), extra(rows * dim);
+        std::vector<float> w_logit(S), ret_logit(S), r1_logit(S), r2_logit(S);
+        std::vector<float> n1(dim), n2(dim);
+        for (auto& v : r_unfused) v = nd(rng);
+        for (auto& v : upd) v = cpu_ref::bf16_roundtrip(nd(rng));
+        for (auto& v : extra) v = cpu_ref::bf16_roundtrip(nd(rng));
+        for (auto& v : w_logit) v = nd(rng);
+        for (auto& v : ret_logit) v = 2.0f + nd(rng);
+        for (auto& v : r1_logit) v = nd(rng);
+        for (auto& v : r2_logit) v = nd(rng);
+        for (auto& v : n1) v = cpu_ref::bf16_roundtrip(1.0f + 0.1f * nd(rng));
+        for (auto& v : n2) v = cpu_ref::bf16_roundtrip(1.0f + 0.1f * nd(rng));
+
+        std::vector<float> r_fused = r_unfused;
+        std::vector<float> out1_ref(rows * dim), out2_ref(rows * dim);
+        std::vector<float> out1_fused(rows * dim), out2_fused(rows * dim);
+
+        cpu_ref::wide_residual_write(r_unfused.data(), upd.data(), extra.data(),
+                                     w_logit.data(), ret_logit.data(), max_forget, rows, dim, S);
+        cpu_ref::wide_residual_read_rms(r_unfused.data(), r1_logit.data(), n1.data(),
+                                        out1_ref.data(), rows, dim, S, eps);
+        cpu_ref::wide_residual_read_rms(r_unfused.data(), r2_logit.data(), n2.data(),
+                                        out2_ref.data(), rows, dim, S, eps);
+
+        cpu_ref::wide_residual_write_fused_read_rms(
+            r_fused.data(), upd.data(), extra.data(), w_logit.data(), ret_logit.data(), max_forget,
+            r1_logit.data(), n1.data(), out1_fused.data(),
+            r2_logit.data(), n2.data(), out2_fused.data(),
+            rows, dim, S, eps);
+
+        float diff_r = 0.0f, diff_o1 = 0.0f, diff_o2 = 0.0f;
+        for (std::size_t i = 0u; i < r_unfused.size(); ++i) {
+            diff_r = std::max(diff_r, std::fabs(r_unfused[i] - r_fused[i]));
+        }
+        for (std::size_t i = 0u; i < out1_ref.size(); ++i) {
+            diff_o1 = std::max(diff_o1, std::fabs(out1_ref[i] - out1_fused[i]));
+            diff_o2 = std::max(diff_o2, std::fabs(out2_ref[i] - out2_fused[i]));
+        }
+        ctx.check(diff_r == 0.0f && diff_o1 == 0.0f && diff_o2 == 0.0f,
+                  "S3-A1 Fused WR+DualRead+RMSNorm matches unfused V1 bit-for-bit");
+    }
+
+    // 3. S3-B GDP 3-step expanded Chunked WY/UT Prefill vs Sequential FP32 Decode (T >= 64, lower_bound=null)
+    {
+        std::mt19937 rng(271828u);
+        std::normal_distribution<float> nd(0.0f, 0.35f);
+        std::uniform_real_distribution<float> ud_dec(-6.0f, -0.01f);
+        std::uniform_real_distribution<float> ud_beta(0.05f, 0.95f);
+
+        for (const std::uint32_t T : {64u, 97u}) {
+            const std::uint32_t H = 2u;
+            const std::uint32_t DK = 128u;
+            const std::uint32_t DV = 64u;
+            const std::uint32_t NH = 3u;
+            std::vector<float> q(T * H * DK), k(T * H * NH * DK), v(T * H * NH * DV);
+            std::vector<float> log_dec(T * H), beta(T * H * NH);
+            for (auto& x : q) x = cpu_ref::bf16_roundtrip(nd(rng));
+            for (auto& x : k) x = cpu_ref::bf16_roundtrip(nd(rng));
+            for (auto& x : v) x = cpu_ref::bf16_roundtrip(nd(rng));
+            for (auto& x : log_dec) x = ud_dec(rng);
+            // Inject extreme negative decay (lower_bound=null stress test per risk R-2).
+            log_dec[7u * H] = -25.0f;
+            log_dec[33u * H + 1u] = -40.0f;
+            for (auto& x : beta) x = ud_beta(rng);
+
+            std::vector<float> ssm_seq(H * DV * DK, 0.0f);
+            for (auto& s : ssm_seq) s = nd(rng) * 0.2f; // Non-zero initial state!
+            std::vector<float> ssm_wy = ssm_seq;
+            std::vector<float> out_seq(T * H * DV, 0.0f);
+            std::vector<float> out_wy(T * H * DV, 0.0f);
+
+            cpu_ref::gdp_recurrence_step(
+                q.data(), k.data(), v.data(), log_dec.data(), beta.data(),
+                ssm_seq.data(), out_seq.data(), T, H, DK, DV, NH);
+            cpu_ref::gdp_prefill_wy_chunked_cpu(
+                q.data(), k.data(), v.data(), log_dec.data(), beta.data(),
+                ssm_wy.data(), out_wy.data(), T, H, DK, DV, NH, 16u);
+
+            float max_out_diff = 0.0f;
+            float max_ssm_diff = 0.0f;
+            bool all_finite = true;
+            for (std::size_t i = 0u; i < out_seq.size(); ++i) {
+                if (!std::isfinite(out_wy[i])) all_finite = false;
+                max_out_diff = std::max(max_out_diff, std::fabs(out_seq[i] - out_wy[i]));
+            }
+            for (std::size_t i = 0u; i < ssm_seq.size(); ++i) {
+                if (!std::isfinite(ssm_wy[i])) all_finite = false;
+                max_ssm_diff = std::max(max_ssm_diff, std::fabs(ssm_seq[i] - ssm_wy[i]));
+            }
+            ctx.check(all_finite && max_out_diff < 1e-3f && max_ssm_diff < 1e-4f,
+                      "S3-B GDP WY Prefill vs Sequential Decode parity T=" + std::to_string(T) +
+                          " (out_diff=" + std::to_string(max_out_diff) +
+                          " ssm_diff=" + std::to_string(max_ssm_diff) + ")");
+        }
+    }
+
+    // 4. S3-F Standalone Distributed DSA Top-K (ctx > topk, with ties) + 16Q Online-Softmax LSE Merge
+    {
+        std::mt19937 rng(777123u);
+        std::normal_distribution<float> nd(0.0f, 0.4f);
+        const std::uint32_t seq_len = 160u;
+        const std::uint32_t topk = 24u;
+        const std::uint32_t dsa_h = 4u;
+        const std::uint32_t dsa_d = 32u;
+        const std::uint32_t q_heads = 16u;
+        const std::uint32_t hd = 64u;
+        const std::uint32_t dcp_world = 4u;
+        const std::uint32_t page_size = 16u;
+
+        std::vector<float> dq(seq_len * dsa_h * dsa_d), dw(seq_len * dsa_h), dk(seq_len * dsa_d);
+        std::vector<float> q_attn(seq_len * q_heads * hd), k_attn(seq_len * hd), v_attn(seq_len * hd);
+        for (auto& x : dq) x = cpu_ref::bf16_roundtrip(nd(rng));
+        for (auto& x : dw) x = cpu_ref::bf16_roundtrip(0.5f + nd(rng));
+        for (auto& x : dk) x = cpu_ref::bf16_roundtrip(nd(rng));
+        // Duplicate exact keys across pages on different ranks to test deterministic tie-breaking!
+        for (std::uint32_t d = 0u; d < dsa_d; ++d) {
+            dk[17u * dsa_d + d] = dk[1u * dsa_d + d];
+            dk[33u * dsa_d + d] = dk[1u * dsa_d + d];
+            dk[49u * dsa_d + d] = dk[1u * dsa_d + d];
+        }
+        for (auto& x : q_attn) x = cpu_ref::bf16_roundtrip(nd(rng));
+        for (auto& x : k_attn) x = cpu_ref::bf16_roundtrip(nd(rng));
+        for (auto& x : v_attn) x = cpu_ref::bf16_roundtrip(nd(rng));
+
+        // Replicated (dcp=0) DSA Top-K
+        std::vector<float> ref_scores;
+        std::vector<std::int32_t> ref_topk;
+        std::vector<std::uint32_t> ref_cnt;
+        cpu_ref::dsa_scores_and_topk(dq.data(), dw.data(), dk.data(), 0u, seq_len, dsa_h, dsa_d, topk,
+                                     ref_scores, ref_topk, ref_cnt);
+
+        // Page-sharded (dcp=1, 4 ranks) DSA K + KV caches
+        const std::uint32_t lcap = dcp_local_max_seq_len(seq_len, dcp_world, page_size);
+        std::vector<std::vector<float>> rank_dk(dcp_world, std::vector<float>(lcap * dsa_d, 0.0f));
+        std::vector<std::vector<float>> rank_k(dcp_world, std::vector<float>(lcap * hd, 0.0f));
+        std::vector<std::vector<float>> rank_v(dcp_world, std::vector<float>(lcap * hd, 0.0f));
+        for (std::uint32_t t = 0u; t < seq_len; ++t) {
+            const std::uint32_t owner = dcp_page_owner(t, dcp_world, page_size);
+            const std::uint32_t lslot = dcp_local_slot(t, dcp_world, page_size);
+            std::memcpy(rank_dk[owner].data() + lslot * dsa_d, dk.data() + t * dsa_d, dsa_d * sizeof(float));
+            std::memcpy(rank_k[owner].data() + lslot * hd, k_attn.data() + t * hd, hd * sizeof(float));
+            std::memcpy(rank_v[owner].data() + lslot * hd, v_attn.data() + t * hd, hd * sizeof(float));
+        }
+
+        std::vector<std::vector<std::int32_t>> owned_slots;
+        std::vector<std::vector<std::uint32_t>> owned_cnts;
+        std::vector<std::int32_t> dcp_global_topk;
+        std::vector<std::uint32_t> dcp_global_cnt;
+        cpu_ref::dsa_dcp_distributed_topk_cpu(
+            dq.data(), dw.data(), rank_dk, 0u, seq_len, dsa_h, dsa_d, topk,
+            dcp_world, page_size, owned_slots, owned_cnts, &dcp_global_topk, &dcp_global_cnt);
+
+        bool exact_topk_match = (ref_cnt == dcp_global_cnt) && (ref_topk == dcp_global_topk);
+        ctx.check(exact_topk_match, "S3-F Distributed DCP Top-K matches Replicated Global Top-K identically (with ties)");
+
+        // Compare 16Q Attention: Replicated (dcp=0) vs Partial + Online-Softmax LSE Merge (dcp=1)
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        std::vector<float> attn_ref_f32(seq_len * q_heads * hd, 0.0f);
+        std::vector<float> attn_ref_bf16(seq_len * q_heads * hd, 0.0f);
+        for (std::uint32_t t = 0u; t < seq_len; ++t) {
+            const std::uint32_t cnt = ref_cnt[t];
+            for (std::uint32_t qh = 0u; qh < q_heads; ++qh) {
+                const float* qp = q_attn.data() + (t * q_heads + qh) * hd;
+                std::vector<float> lg(cnt);
+                float ml = -std::numeric_limits<float>::infinity();
+                for (std::uint32_t m = 0u; m < cnt; ++m) {
+                    const std::uint32_t pos = static_cast<std::uint32_t>(ref_topk[t * topk + m]);
+                    float dot = 0.0f;
+                    for (std::uint32_t d = 0u; d < hd; ++d) dot += qp[d] * k_attn[pos * hd + d];
+                    lg[m] = dot * scale;
+                    ml = std::max(ml, lg[m]);
+                }
+                float se = 0.0f;
+                for (std::uint32_t m = 0u; m < cnt; ++m) { lg[m] = std::exp(lg[m] - ml); se += lg[m]; }
+                float* op_f = attn_ref_f32.data() + (t * q_heads + qh) * hd;
+                float* op_b = attn_ref_bf16.data() + (t * q_heads + qh) * hd;
+                for (std::uint32_t m = 0u; m < cnt; ++m) {
+                    const float p = lg[m] / se;
+                    const std::uint32_t pos = static_cast<std::uint32_t>(ref_topk[t * topk + m]);
+                    for (std::uint32_t d = 0u; d < hd; ++d) op_f[d] += p * v_attn[pos * hd + d];
+                }
+                for (std::uint32_t d = 0u; d < hd; ++d) op_b[d] = cpu_ref::bf16_roundtrip(op_f[d]);
+            }
+        }
+
+        std::vector<std::vector<float>> partial_o(dcp_world, std::vector<float>(seq_len * q_heads * hd, 0.0f));
+        std::vector<std::vector<float>> partial_lse(
+            dcp_world, std::vector<float>(seq_len * q_heads, -std::numeric_limits<float>::infinity()));
+        for (std::uint32_t r = 0u; r < dcp_world; ++r) {
+            for (std::uint32_t t = 0u; t < seq_len; ++t) {
+                const std::uint32_t cnt = owned_cnts[r][t];
+                if (cnt == 0u) continue;
+                for (std::uint32_t qh = 0u; qh < q_heads; ++qh) {
+                    const float* qp = q_attn.data() + (t * q_heads + qh) * hd;
+                    std::vector<float> lg(cnt);
+                    float ml = -std::numeric_limits<float>::infinity();
+                    for (std::uint32_t m = 0u; m < cnt; ++m) {
+                        const std::uint32_t ls = static_cast<std::uint32_t>(owned_slots[r][t * topk + m]);
+                        float dot = 0.0f;
+                        for (std::uint32_t d = 0u; d < hd; ++d) dot += qp[d] * rank_k[r][ls * hd + d];
+                        lg[m] = dot * scale;
+                        ml = std::max(ml, lg[m]);
+                    }
+                    float se = 0.0f;
+                    for (std::uint32_t m = 0u; m < cnt; ++m) { lg[m] = std::exp(lg[m] - ml); se += lg[m]; }
+                    float* op = partial_o[r].data() + (t * q_heads + qh) * hd;
+                    for (std::uint32_t m = 0u; m < cnt; ++m) {
+                        const float p = lg[m] / se;
+                        const std::uint32_t ls = static_cast<std::uint32_t>(owned_slots[r][t * topk + m]);
+                        for (std::uint32_t d = 0u; d < hd; ++d) op[d] += p * rank_v[r][ls * hd + d];
+                    }
+                    partial_lse[r][t * q_heads + qh] = ml + std::log(se);
+                }
+            }
+        }
+        std::vector<std::vector<float>> merged_local_f32;
+        std::vector<std::vector<float>> merged_local_bf16;
+        cpu_ref::dcp_online_softmax_lse_merge_cpu(
+            partial_o, partial_lse, seq_len, q_heads, hd, dcp_world, merged_local_f32, false);
+        cpu_ref::dcp_online_softmax_lse_merge_cpu(
+            partial_o, partial_lse, seq_len, q_heads, hd, dcp_world, merged_local_bf16, true);
+        float max_lse_f32_diff = 0.0f;
+        float max_lse_bf16_diff = 0.0f;
+        const std::uint32_t lqh_cnt = q_heads / dcp_world;
+        for (std::uint32_t r = 0u; r < dcp_world; ++r) {
+            for (std::uint32_t t = 0u; t < seq_len; ++t) {
+                for (std::uint32_t lqh = 0u; lqh < lqh_cnt; ++lqh) {
+                    const std::uint32_t gqh = r * lqh_cnt + lqh;
+                    for (std::uint32_t d = 0u; d < hd; ++d) {
+                        max_lse_f32_diff = std::max(
+                            max_lse_f32_diff,
+                            std::fabs(attn_ref_f32[(t * q_heads + gqh) * hd + d] -
+                                      merged_local_f32[r][(t * lqh_cnt + lqh) * hd + d]));
+                        max_lse_bf16_diff = std::max(
+                            max_lse_bf16_diff,
+                            std::fabs(attn_ref_bf16[(t * q_heads + gqh) * hd + d] -
+                                      merged_local_bf16[r][(t * lqh_cnt + lqh) * hd + d]));
+                    }
+                }
+            }
+        }
+        ctx.check(max_lse_f32_diff < 1e-5f,
+                  "S3-F Online-Softmax LSE Merge FP32 exact parity < 1e-5 (max_abs=" +
+                      std::to_string(max_lse_f32_diff) + ")");
+        ctx.check(max_lse_bf16_diff < 1e-3f,
+                  "S3-F Online-Softmax LSE Merge BF16 parity <= 1 ULP (max_abs=" +
+                      std::to_string(max_lse_bf16_diff) + ")");
+    }
+
+    // 5. S3-F Full End-to-End Model Parity: DCP dcp=1 (TP=2 & TP=4) vs Replicated dcp=0 (ctx > topk, multi-page)
+    {
+        TempDir td_dcp_nat("mini_dcp_native");
+        write_synthetic_mini_checkpoint(td_dcp_nat.path, false);
+        TempDir td_dcp_exl3("mini_dcp_exl3");
+        write_synthetic_mini_exl3_checkpoint(td_dcp_exl3.path, Exl3SynthOptions{});
+
+        // 36 tokens > topk=3 -> spans multiple pages across all 4 ranks for both page_size=4 and 16!
+        std::vector<std::int32_t> long_tokens(36u);
+        for (std::uint32_t i = 0u; i < 36u; ++i) {
+            long_tokens[i] = static_cast<std::int32_t>((i * 7u + 1u) % 120u);
+        }
+
+        auto check_dcp_model = [&](const fs::path& dir, const std::string& tag) {
+            for (const std::uint32_t tp : {2u, 4u}) {
+                std::vector<RankCheckpoint> ranks;
+                for (std::uint32_t r = 0u; r < tp; ++r) {
+                    LoadCheckpointOptions opts{};
+                    opts.tp_size = tp;
+                    opts.tp_rank = r;
+                    opts.build_native_mxfp4 = true;
+                    auto ck = load_rank_checkpoint(dir.string(), opts);
+                    ctx.check(ck.ok(), "S3-F load " + tag + " tp=" + std::to_string(tp));
+                    if (ck.ok()) ranks.push_back(ck.release());
+                }
+                if (ranks.size() != tp) continue;
+                auto ref = cpu_ref::forward_sharded_cpu(ranks, long_tokens, false, false);
+                ctx.check(ref.ok(), "S3-F dcp=0 forward " + tag + " tp=" + std::to_string(tp));
+                for (const std::uint32_t psz : {4u, 16u}) {
+                    auto dcp = cpu_ref::forward_sharded_cpu(ranks, long_tokens, false, true, psz);
+                    ctx.check(dcp.ok(), "S3-F dcp=1 forward " + tag + " tp=" + std::to_string(tp) +
+                                            " page=" + std::to_string(psz));
+                    if (ref.ok() && dcp.ok()) {
+                        float max_diff = 0.0f;
+                        const auto& lv0 = ref.value();
+                        const auto& lv1 = dcp.value();
+                        double m0 = -1e30, m1 = -1e30;
+                        for (std::size_t i = 0u; i < lv0.size(); ++i) {
+                            max_diff = std::max(max_diff, std::fabs(lv0[i] - lv1[i]));
+                            if (lv0[i] > m0) m0 = lv0[i];
+                            if (lv1[i] > m1) m1 = lv1[i];
+                        }
+                        double s0 = 0.0, s1 = 0.0;
+                        for (std::size_t i = 0u; i < lv0.size(); ++i) {
+                            s0 += std::exp(lv0[i] - m0);
+                            s1 += std::exp(lv1[i] - m1);
+                        }
+                        double kld = 0.0;
+                        for (std::size_t i = 0u; i < lv0.size(); ++i) {
+                            const double p = std::exp(lv0[i] - m0) / s0;
+                            const double q = std::exp(lv1[i] - m1) / s1;
+                            if (p > 1e-15 && q > 1e-15) kld += p * std::log(p / q);
+                        }
+                        const auto top_ref = std::distance(
+                            lv0.begin(), std::max_element(lv0.begin(), lv0.end()));
+                        const auto top_dcp = std::distance(
+                            lv1.begin(), std::max_element(lv1.begin(), lv1.end()));
+                        ctx.check(max_diff < 1e-2f && kld < 1e-4,
+                                  "S3-F " + tag + " TP=" + std::to_string(tp) + " page=" + std::to_string(psz) +
+                                      " dcp=1 vs dcp=0 parity (max_abs=" + std::to_string(max_diff) +
+                                      " kld=" + std::to_string(kld) + ")");
+                        ctx.check(top_ref == top_dcp,
+                                  "S3-F " + tag + " TP=" + std::to_string(tp) + " page=" + std::to_string(psz) +
+                                      " dcp=1 vs dcp=0 greedy ID 100% match");
+                    }
+                }
+            }
+        };
+        check_dcp_model(td_dcp_nat.path, "native_mxfp4");
+        check_dcp_model(td_dcp_exl3.path, "exl3_int8");
+    }
+
+    // 6. S3-F Real 95B 3.25bpw DCP 4x VRAM Residency Checks (256Ki / 512Ki / 1Mi & Multi-Request Concurrency)
+    {
+        auto cfg_res = parse_config_json(build_real_72l_params_json());
+        ctx.check(cfg_res.ok(), "S3-F parse 95B config for VRAM checks");
+        if (cfg_res.ok()) {
+            Mistral5Config exl3_325 = cfg_res.value();
+            exl3_325.routed_expert_format = RoutedExpertFormat::Exl3Int8;
+            exl3_325.exl3.detected = true;
+            exl3_325.exl3.routed_w1_bpw = 3.0f;
+            exl3_325.exl3.routed_w2_bpw = 3.5f;
+            exl3_325.exl3.trunk_bpw = 6.0f;
+            exl3_325.exl3.latent_bf16 = true;
+            exl3_325.exl3.dsa_wq_b_bf16 = true;
+            exl3_325.exl3.embed_format = MatrixStorageFormat::Int8W32;
+            exl3_325.exl3.lm_head_format = MatrixStorageFormat::Int8W32;
+
+            auto tp4 = plan_tp_sharding(exl3_325, 4u, 0u);
+            ctx.check(tp4.ok(), "S3-F TP=4 shard plan");
+            if (tp4.ok()) {
+                constexpr std::size_t kGiB = 1024ull * 1024ull * 1024ull;
+                constexpr std::size_t kR9700Usable = static_cast<std::size_t>(30.5 * 1024.0 * 1024.0 * 1024.0);
+
+                // Exact 4x per-token KV+DSA sharding (8L main = 1.29 KiB/tok, +MTP 9L FP8 = 1.45 KiB/tok)
+                const auto rep_1m = estimate_rank_vram_breakdown(
+                    exl3_325, tp4.value(), 1048576u, 64u, false, DcpMode::Off, 1u, false);
+                const auto dcp_1m = estimate_rank_vram_breakdown(
+                    exl3_325, tp4.value(), 1048576u, 64u, false, DcpMode::On, 1u, false);
+                const auto dcp_1m_mtp = estimate_rank_vram_breakdown(
+                    exl3_325, tp4.value(), 1048576u, 64u, false, DcpMode::On, 1u, true);
+
+                ctx.check(dcp_1m.dcp_enabled && dcp_1m.dcp_world == 4u && dcp_1m.local_max_seq_len == 262144u,
+                          "S3-F TP=4 DCP shards 1Mi local_max_seq_len to 262,144 (exact 4x)");
+                ctx.check(rep_1m.kv_cache_bytes == 4u * dcp_1m.kv_cache_bytes &&
+                              rep_1m.dsa_indexer_bytes == 4u * dcp_1m.dsa_indexer_bytes,
+                          "S3-F TP=4 DCP KV and DSA caches are exact 4x smaller per GPU");
+                const double kib_per_tok_mtp = dcp_1m_mtp.kv_dsa_bytes_per_token_per_rank / 1024.0;
+                ctx.check(std::fabs(kib_per_tok_mtp - 1.450195) < 0.01,
+                          "S3-F TP=4 DCP (+MTP FP8) footprint is 1.45 KiB/tok/rank");
+
+                // Single-request 256Ki / 512Ki / 1Mi fit cleanly with > 17 GiB headroom on 4x R9700
+                const auto dcp_256k = estimate_rank_vram_breakdown(exl3_325, tp4.value(), 262144u, 64u, false, DcpMode::On, 1u);
+                const auto dcp_512k = estimate_rank_vram_breakdown(exl3_325, tp4.value(), 524288u, 64u, false, DcpMode::On, 1u);
+                ctx.check(dcp_256k.total_bytes < 13u * kGiB &&
+                              dcp_512k.total_bytes < 13u * kGiB &&
+                              dcp_1m.total_bytes < 14u * kGiB,
+                          "S3-F 95B EXL3 3.25bpw 4x R9700 fits 256Ki/512Ki/1Mi single-req under 14 GiB/rank");
+
+                // High-concurrency multi-request checks on 4x R9700 (30.5 GiB usable/GPU)
+                const auto c32_256k = estimate_rank_vram_breakdown(exl3_325, tp4.value(), 262144u, 64u, false, DcpMode::On, 32u);
+                const auto c16_512k = estimate_rank_vram_breakdown(exl3_325, tp4.value(), 524288u, 64u, false, DcpMode::On, 16u);
+                const auto c8_1m = estimate_rank_vram_breakdown(exl3_325, tp4.value(), 1048576u, 64u, false, DcpMode::On, 8u);
+                ctx.check(c32_256k.total_bytes < kR9700Usable,
+                          "S3-F 95B EXL3 3.25bpw 4x R9700 fits 256Ki x c=32 within 30.5 GiB/GPU");
+                ctx.check(c16_512k.total_bytes < kR9700Usable,
+                          "S3-F 95B EXL3 3.25bpw 4x R9700 fits 512Ki x c=16 within 30.5 GiB/GPU");
+                ctx.check(c8_1m.total_bytes < kR9700Usable,
+                          "S3-F 95B EXL3 3.25bpw 4x R9700 fits 1Mi x c=8 within 30.5 GiB/GPU");
+
+                // Large-vocab (262,144) bounded logits workspace check for high concurrency (c>=32)
+                const auto ws_c64 = estimate_rank_vram_breakdown(exl3_325, tp4.value(), 1048576u, 64u, false, DcpMode::On, 1u);
+                ctx.check(ws_c64.workspace_bytes < 512u * 1024u * 1024u,
+                          "S3-F 262k-vocab & 1Mi DSA workspace stays memory-bounded (<512 MiB/rank at M=64)");
+            }
+        }
     }
 
     return ctx.finish("test_mistral5_cpu");

@@ -6,6 +6,10 @@
 namespace shelf::mistral5 {
 namespace {
 
+using short8_t = short __attribute__((ext_vector_type(8)));
+using float8_t = float __attribute__((ext_vector_type(8)));
+using int32x2_t = int __attribute__((ext_vector_type(2)));
+
 __device__ __forceinline__ float bf16_to_f32_dsa(bf16_t v) {
     return __uint_as_float(static_cast<std::uint32_t>(v.data) << 16u);
 }
@@ -94,9 +98,50 @@ __device__ __forceinline__ float pow2_ceil_scale(float amax) {
     return __uint_as_float(rounded);
 }
 
+// Canonical IEEE-754 total-order key: NaN -> 0, -0.0/+0.0 -> 0x80000000,
+// negative floats bit-inverted, positive floats sign-bit flipped.
 __device__ __forceinline__ std::uint32_t float_to_ordered_u32(float v) {
+    if (v != v) return 0u;
+    if (v == 0.0f) return 0x80000000u;
     const std::uint32_t bits = __float_as_uint(v);
     return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+}
+
+__device__ __forceinline__ std::uint32_t dcp_page_owner_dev(
+    std::uint32_t gpos, std::uint32_t dcp_world, std::uint32_t page_size) {
+    return dcp_world <= 1u ? 0u : ((gpos / page_size) % dcp_world);
+}
+
+__device__ __forceinline__ std::uint32_t dcp_local_slot_dev(
+    std::uint32_t gpos, std::uint32_t dcp_world, std::uint32_t page_size) {
+    if (dcp_world <= 1u) return gpos;
+    const std::uint32_t pid = gpos / page_size;
+    const std::uint32_t off = gpos - pid * page_size;
+    return (pid / dcp_world) * page_size + off;
+}
+
+__device__ __forceinline__ std::uint32_t dcp_global_pos_dev(
+    std::uint32_t lslot, std::uint32_t dcp_rank, std::uint32_t dcp_world, std::uint32_t page_size) {
+    if (dcp_world <= 1u) return lslot;
+    const std::uint32_t lpage = lslot / page_size;
+    const std::uint32_t off = lslot - lpage * page_size;
+    return (lpage * dcp_world + dcp_rank) * page_size + off;
+}
+
+__device__ __forceinline__ std::uint32_t dcp_local_valid_len_dev(
+    std::uint32_t global_valid_len,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t page_size) {
+    if (dcp_world <= 1u || global_valid_len == 0u) return global_valid_len;
+    const std::uint32_t last_pos = global_valid_len - 1u;
+    const std::uint32_t gpage = last_pos / page_size;
+    const std::uint32_t off = last_pos - gpage * page_size;
+    const std::uint32_t full_cycles = gpage / dcp_world;
+    const std::uint32_t rem_pages = gpage - full_cycles * dcp_world;
+    if (dcp_rank < rem_pages) return (full_cycles + 1u) * page_size;
+    if (dcp_rank == rem_pages) return full_cycles * page_size + off + 1u;
+    return full_cycles * page_size;
 }
 
 __global__ void __launch_bounds__(128) mistral5_kv_write_fp8_kernel(
@@ -104,16 +149,23 @@ __global__ void __launch_bounds__(128) mistral5_kv_write_fp8_kernel(
     const bf16_t* __restrict__ v,
     std::uint8_t* __restrict__ kv_cache,
     std::uint32_t base_pos,
-    std::uint32_t num_kv_heads) {
+    std::uint32_t num_kv_heads,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size) {
     __shared__ float s_max[4];
     const std::uint32_t row = blockIdx.x;
+    const std::uint32_t gpos = base_pos + row;
+    if (dcp_page_owner_dev(gpos, dcp_world, dcp_page_size) != dcp_rank) return;
+
+    const std::uint32_t lslot = dcp_local_slot_dev(gpos, dcp_world, dcp_page_size);
     const std::uint32_t kh = blockIdx.y;
     const std::uint32_t tid = threadIdx.x;
     const std::uint32_t wid = tid >> 5u;
     const std::uint32_t lane = tid & 31u;
 
     const std::size_t src_base = (static_cast<std::size_t>(row) * num_kv_heads + kh) * 256u;
-    const std::size_t dst_slot = static_cast<std::size_t>(base_pos + row) * num_kv_heads + kh;
+    const std::size_t dst_slot = static_cast<std::size_t>(lslot) * num_kv_heads + kh;
     std::uint8_t* row_ptr = kv_cache + dst_slot * kFp8KvRowBytes;
     float* scale_ptr = reinterpret_cast<float*>(row_ptr + 512u);
 
@@ -150,13 +202,19 @@ __global__ void __launch_bounds__(256) mistral5_kv_write_bf16_kernel(
     bf16_t* __restrict__ v_cache,
     std::uint32_t base_pos,
     std::uint32_t num_kv_heads,
-    std::uint32_t head_dim) {
+    std::uint32_t head_dim,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size) {
     const std::uint32_t row = blockIdx.y;
+    const std::uint32_t gpos = base_pos + row;
+    if (dcp_page_owner_dev(gpos, dcp_world, dcp_page_size) != dcp_rank) return;
+    const std::uint32_t lslot = dcp_local_slot_dev(gpos, dcp_world, dcp_page_size);
     const std::uint32_t kh = blockIdx.z;
     const std::uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= head_dim) return;
     const std::size_t src_idx = (static_cast<std::size_t>(row) * num_kv_heads + kh) * head_dim + d;
-    const std::size_t dst_idx = (static_cast<std::size_t>(base_pos + row) * num_kv_heads + kh) * head_dim + d;
+    const std::size_t dst_idx = (static_cast<std::size_t>(lslot) * num_kv_heads + kh) * head_dim + d;
     k_cache[dst_idx] = k[src_idx];
     v_cache[dst_idx] = v[src_idx];
 }
@@ -166,9 +224,16 @@ __global__ void __launch_bounds__(128) mistral5_dsa_k_write_fp8_kernel(
     std::uint8_t* __restrict__ k_cache_fp8,
     float* __restrict__ k_cache_scales,
     std::uint32_t base_pos,
-    std::uint32_t head_dim) {
+    std::uint32_t head_dim,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size) {
     __shared__ float s_max[4];
     const std::uint32_t row = blockIdx.x;
+    const std::uint32_t gpos = base_pos + row;
+    if (dcp_page_owner_dev(gpos, dcp_world, dcp_page_size) != dcp_rank) return;
+    const std::uint32_t lslot = dcp_local_slot_dev(gpos, dcp_world, dcp_page_size);
+
     const std::uint32_t tid = threadIdx.x;
     const std::uint32_t wid = tid >> 5u;
     const std::uint32_t lane = tid & 31u;
@@ -189,12 +254,12 @@ __global__ void __launch_bounds__(128) mistral5_dsa_k_write_fp8_kernel(
     __syncthreads();
     const float sc = pow2_ceil_scale(s_max[0]);
     const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
-    std::uint8_t* dst = k_cache_fp8 + static_cast<std::size_t>(base_pos + row) * head_dim;
+    std::uint8_t* dst = k_cache_fp8 + static_cast<std::size_t>(lslot) * head_dim;
     for (std::uint32_t d = tid; d < head_dim; d += 128u) {
         dst[d] = f32_to_e4m3fn_dev(bf16_to_f32_dsa(src[d]) * inv);
     }
     if (tid == 0u) {
-        k_cache_scales[base_pos + row] = sc;
+        k_cache_scales[lslot] = sc;
     }
 }
 
@@ -202,12 +267,207 @@ __global__ void __launch_bounds__(128) mistral5_dsa_k_write_bf16_kernel(
     const bf16_t* __restrict__ k_normed,
     bf16_t* __restrict__ k_cache_bf16,
     std::uint32_t base_pos,
-    std::uint32_t head_dim) {
+    std::uint32_t head_dim,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size) {
     const std::uint32_t row = blockIdx.y;
+    const std::uint32_t gpos = base_pos + row;
+    if (dcp_page_owner_dev(gpos, dcp_world, dcp_page_size) != dcp_rank) return;
+    const std::uint32_t lslot = dcp_local_slot_dev(gpos, dcp_world, dcp_page_size);
     const std::uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= head_dim) return;
-    k_cache_bf16[static_cast<std::size_t>(base_pos + row) * head_dim + d] =
+    k_cache_bf16[static_cast<std::size_t>(lslot) * head_dim + d] =
         k_normed[static_cast<std::size_t>(row) * head_dim + d];
+}
+
+// S3-C: Single-pass vectorized uint32 (4x FP8) DSA Indexer Scorer (head_dim=128, n_heads=4).
+// Reads k_cache_fp8 ONCE per key slot, decodes 4 FP8 bytes per lane into VGPRs,
+// and computes ReLU(q_h . k) across all 4 Q heads in registers (DCP-sharded over owned slots).
+__global__ void __launch_bounds__(128) mistral5_dsa_score_fp8_vec4_kernel(
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ weights,
+    const std::uint8_t* __restrict__ k_cache_fp8,
+    const float* __restrict__ k_cache_scales,
+    float* __restrict__ scores,
+    std::uint32_t base_pos,
+    std::uint32_t local_total_len,
+    std::uint32_t score_stride,
+    float weights_scale,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size) {
+    __shared__ float s_q[4][128];
+    __shared__ float s_w[4];
+
+    const std::uint32_t row = blockIdx.y;
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wave = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+
+    // Cooperatively load row's 4 Q heads (512 BF16) + 4 weights into LDS once per block.
+    const bf16_t* q_row = q + static_cast<std::size_t>(row) * 512u;
+    #pragma unroll
+    for (std::uint32_t h = 0u; h < 4u; ++h) {
+        s_q[h][tid] = bf16_to_f32_dsa(q_row[h * 128u + tid]);
+    }
+    if (tid < 4u) {
+        s_w[tid] = bf16_to_f32_dsa(weights[static_cast<std::size_t>(row) * 4u + tid]) * weights_scale;
+    }
+    __syncthreads();
+
+    const std::uint32_t lslot = blockIdx.x * 4u + wave;
+    if (lslot >= local_total_len) return;
+
+    const std::uint32_t gpos = dcp_global_pos_dev(lslot, dcp_rank, dcp_world, dcp_page_size);
+    const std::uint32_t q_pos = base_pos + row;
+    float* out_row = scores + static_cast<std::size_t>(row) * score_stride;
+    if (gpos > q_pos) {
+        if (lane == 0u) out_row[lslot] = -3.402823466e+38f;
+        return;
+    }
+
+    const float k_scale = k_cache_scales[lslot];
+    const std::uint32_t d0 = lane * 4u;
+    const std::uint32_t packed =
+        *reinterpret_cast<const std::uint32_t*>(k_cache_fp8 + static_cast<std::size_t>(lslot) * 128u + d0);
+    const float k0 = e4m3fn_to_f32_dev(static_cast<std::uint8_t>(packed & 0xffu)) * k_scale;
+    const float k1 = e4m3fn_to_f32_dev(static_cast<std::uint8_t>((packed >> 8u) & 0xffu)) * k_scale;
+    const float k2 = e4m3fn_to_f32_dev(static_cast<std::uint8_t>((packed >> 16u) & 0xffu)) * k_scale;
+    const float k3 = e4m3fn_to_f32_dev(static_cast<std::uint8_t>((packed >> 24u) & 0xffu)) * k_scale;
+
+    float total_score = 0.0f;
+    #pragma unroll
+    for (std::uint32_t h = 0u; h < 4u; ++h) {
+        const float4 qv = *reinterpret_cast<const float4*>(&s_q[h][d0]);
+        float dot = fmaf(qv.x, k0, fmaf(qv.y, k1, fmaf(qv.z, k2, qv.w * k3)));
+        dot = wave32_sum_dsa(dot);
+        const float r = dot > 0.0f ? dot : 0.0f;
+        total_score = fmaf(s_w[h], r, total_score);
+    }
+    if (lane == 0u) {
+        out_row[lslot] = total_score;
+    }
+}
+
+// S3-C Prefill: RDNA4 gfx12 FP8 16x16x16 WMMA DSA Indexer Scorer (16 query rows x 16 keys x 128D).
+// Each of the 4 waves computes one indexer head h in {0..3} with 8 FP8 WMMA ops.
+__global__ void __launch_bounds__(128) mistral5_dsa_score_fp8_wmma_kernel(
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ weights,
+    const std::uint8_t* __restrict__ k_cache_fp8,
+    const float* __restrict__ k_cache_scales,
+    float* __restrict__ scores,
+    std::uint32_t base_pos,
+    std::uint32_t rows,
+    std::uint32_t local_total_len,
+    std::uint32_t score_stride,
+    float weights_scale,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    __shared__ std::uint8_t s_Q_fp8[4][16][128];
+    __shared__ float s_Q_wscale[4][16];
+    __shared__ std::uint8_t s_K_fp8[16][128];
+    __shared__ float s_K_scale[16];
+    __shared__ std::uint32_t s_K_gpos[16];
+    __shared__ float s_part[4][16][16];
+
+    const std::uint32_t ls_base = blockIdx.x * 16u;
+    const std::uint32_t r_base = blockIdx.y * 16u;
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wave = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+
+    // 1. Wave `wave` quantizes Q head `wave` for 16 query rows into s_Q_fp8[wave][qr][0..127].
+    for (std::uint32_t qr = 0u; qr < 16u; ++qr) {
+        const std::uint32_t r = r_base + qr;
+        const std::uint32_t d0 = lane * 4u;
+        if (r < rows) {
+            const bf16_t* qh = q + (static_cast<std::size_t>(r) * 4u + wave) * 128u;
+            const float x0 = bf16_to_f32_dsa(qh[d0]);
+            const float x1 = bf16_to_f32_dsa(qh[d0 + 1u]);
+            const float x2 = bf16_to_f32_dsa(qh[d0 + 2u]);
+            const float x3 = bf16_to_f32_dsa(qh[d0 + 3u]);
+            const float amax = wave32_max_dsa(fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3))));
+            const float qsc = pow2_ceil_scale(amax);
+            const float inv = qsc > 0.0f ? (1.0f / qsc) : 0.0f;
+            s_Q_fp8[wave][qr][d0 + 0u] = f32_to_e4m3fn_dev(x0 * inv);
+            s_Q_fp8[wave][qr][d0 + 1u] = f32_to_e4m3fn_dev(x1 * inv);
+            s_Q_fp8[wave][qr][d0 + 2u] = f32_to_e4m3fn_dev(x2 * inv);
+            s_Q_fp8[wave][qr][d0 + 3u] = f32_to_e4m3fn_dev(x3 * inv);
+            if (lane == 0u) {
+                s_Q_wscale[wave][qr] =
+                    bf16_to_f32_dsa(weights[static_cast<std::size_t>(r) * 4u + wave]) * weights_scale * qsc;
+            }
+        } else {
+            *reinterpret_cast<std::uint32_t*>(&s_Q_fp8[wave][qr][d0]) = 0u;
+            if (lane == 0u) s_Q_wscale[wave][qr] = 0.0f;
+        }
+    }
+
+    // 2. Cooperatively load 16 key slots (16 x 128 B = 2 KiB) into s_K_fp8.
+    for (std::uint32_t tk = wave; tk < 16u; tk += 4u) {
+        const std::uint32_t lslot = ls_base + tk;
+        const std::uint32_t d0 = lane * 4u;
+        if (lslot < local_total_len) {
+            *reinterpret_cast<std::uint32_t*>(&s_K_fp8[tk][d0]) =
+                *reinterpret_cast<const std::uint32_t*>(k_cache_fp8 + static_cast<std::size_t>(lslot) * 128u + d0);
+            if (lane == 0u) {
+                s_K_scale[tk] = k_cache_scales[lslot];
+                s_K_gpos[tk] = dcp_global_pos_dev(lslot, dcp_rank, dcp_world, dcp_page_size);
+            }
+        } else {
+            *reinterpret_cast<std::uint32_t*>(&s_K_fp8[tk][d0]) = 0u;
+            if (lane == 0u) {
+                s_K_scale[tk] = 0.0f;
+                s_K_gpos[tk] = 0xffffffffu;
+            }
+        }
+    }
+    __syncthreads();
+
+    // 3. Wave `wave` runs 8 gfx12 FP8 16x16x16 WMMA instructions over K=128.
+    const std::uint32_t lane_lo = lane & 15u;
+    const std::uint32_t k_half = lane >> 4u;
+    float8_t acc = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (std::uint32_t ks = 0u; ks < 8u; ++ks) {
+        const std::uint32_t k_off = ks * 16u + k_half * 8u;
+        const int32x2_t fa = *reinterpret_cast<const int32x2_t*>(&s_Q_fp8[wave][lane_lo][k_off]);
+        const int32x2_t fb = *reinterpret_cast<const int32x2_t*>(&s_K_fp8[lane_lo][k_off]);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(fa, fb, acc);
+    }
+
+    const float ksc = s_K_scale[lane_lo];
+    #pragma unroll
+    for (std::uint32_t e = 0u; e < 8u; ++e) {
+        const std::uint32_t qr = 8u * k_half + e;
+        const float rel = acc[e] > 0.0f ? acc[e] : 0.0f;
+        s_part[wave][qr][lane_lo] = rel * s_Q_wscale[wave][qr] * ksc;
+    }
+    __syncthreads();
+
+    // 4. Sum across the 4 heads and apply causal mask.
+    for (std::uint32_t idx = tid; idx < 256u; idx += 128u) {
+        const std::uint32_t qr = idx >> 4u;
+        const std::uint32_t tk = idx & 15u;
+        const std::uint32_t r = r_base + qr;
+        const std::uint32_t lslot = ls_base + tk;
+        if (r < rows && lslot < local_total_len) {
+            const std::uint32_t q_pos = base_pos + r;
+            const float val = (s_K_gpos[tk] > q_pos)
+                ? -3.402823466e+38f
+                : (s_part[0][qr][tk] + s_part[1][qr][tk] + s_part[2][qr][tk] + s_part[3][qr][tk]);
+            scores[static_cast<std::size_t>(r) * score_stride + lslot] = val;
+        }
+    }
+#else
+    (void)q; (void)weights; (void)k_cache_fp8; (void)k_cache_scales; (void)scores;
+    (void)base_pos; (void)rows; (void)local_total_len; (void)score_stride;
+    (void)weights_scale; (void)dcp_rank; (void)dcp_world; (void)dcp_page_size;
+#endif
 }
 
 __global__ void __launch_bounds__(128) mistral5_dsa_score_kernel(
@@ -219,30 +479,34 @@ __global__ void __launch_bounds__(128) mistral5_dsa_score_kernel(
     std::uint32_t fp8_indexer,
     float* __restrict__ scores,
     std::uint32_t base_pos,
-    std::uint32_t total_len,
-    std::uint32_t max_seq_len,
+    std::uint32_t local_total_len,
+    std::uint32_t score_stride,
     std::uint32_t n_heads,
     std::uint32_t head_dim,
-    float weights_scale) {
+    float weights_scale,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size) {
     const std::uint32_t row = blockIdx.y;
     const std::uint32_t wave = threadIdx.x >> 5u;
     const std::uint32_t lane = threadIdx.x & 31u;
-    const std::uint32_t key_pos = blockIdx.x * 4u + wave;
-    if (key_pos >= total_len) return;
+    const std::uint32_t lslot = blockIdx.x * 4u + wave;
+    if (lslot >= local_total_len) return;
 
+    const std::uint32_t gpos = dcp_global_pos_dev(lslot, dcp_rank, dcp_world, dcp_page_size);
     const std::uint32_t q_pos = base_pos + row;
-    float* out_row = scores + static_cast<std::size_t>(row) * max_seq_len;
-    if (key_pos > q_pos) {
-        if (lane == 0u) out_row[key_pos] = -3.402823466e+38f;
+    float* out_row = scores + static_cast<std::size_t>(row) * score_stride;
+    if (gpos > q_pos) {
+        if (lane == 0u) out_row[lslot] = -3.402823466e+38f;
         return;
     }
 
-    const float k_scale = fp8_indexer != 0u ? k_cache_scales[key_pos] : 1.0f;
+    const float k_scale = fp8_indexer != 0u ? k_cache_scales[lslot] : 1.0f;
     const std::uint8_t* kp8 = fp8_indexer != 0u
-        ? (k_cache_fp8 + static_cast<std::size_t>(key_pos) * head_dim)
+        ? (k_cache_fp8 + static_cast<std::size_t>(lslot) * head_dim)
         : nullptr;
     const bf16_t* kp16 = fp8_indexer == 0u
-        ? (k_cache_bf16 + static_cast<std::size_t>(key_pos) * head_dim)
+        ? (k_cache_bf16 + static_cast<std::size_t>(lslot) * head_dim)
         : nullptr;
 
     float total_score = 0.0f;
@@ -261,36 +525,58 @@ __global__ void __launch_bounds__(128) mistral5_dsa_score_kernel(
         total_score += wh * r;
     }
     if (lane == 0u) {
-        out_row[key_pos] = total_score;
+        out_row[lslot] = total_score;
     }
 }
 
+// S3-C: Parallel 4-pass IEEE-754 Radix Select Top-2048 (fixed grid, HIP Graph ready).
+// Uses parallel 256-thread ballot/prefix-sum for deterministic lowest-index tie-breaking
+// (eliminating the V1 single-thread linear scan over up to 1M elements) and supports DCP
+// local_slot -> global_pos conversion + optional score output.
 __global__ void __launch_bounds__(256) mistral5_dsa_topk_kernel(
     const float* __restrict__ scores,
     std::int32_t* __restrict__ topk_indices,
+    float* __restrict__ topk_scores_out,
     std::uint32_t* __restrict__ topk_counts,
     std::uint32_t base_pos,
-    std::uint32_t max_seq_len,
-    std::uint32_t topk) {
+    std::uint32_t score_stride,
+    std::uint32_t topk,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size) {
     __shared__ std::uint32_t s_hist[256];
+    __shared__ std::uint32_t s_wave_cnt[8];
+    __shared__ std::uint32_t s_wave_off[8];
     __shared__ std::uint32_t s_prefix;
     __shared__ std::uint32_t s_remaining;
     __shared__ std::uint32_t s_write_gt;
+    __shared__ std::uint32_t s_tie_written;
 
     const std::uint32_t row = blockIdx.x;
     const std::uint32_t tid = threadIdx.x;
-    const std::uint32_t valid_len = base_pos + row + 1u;
+    const std::uint32_t wid = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+
+    const std::uint32_t global_valid = base_pos + row + 1u;
+    const std::uint32_t valid_len = dcp_local_valid_len_dev(global_valid, dcp_rank, dcp_world, dcp_page_size);
     std::int32_t* out_idx = topk_indices + static_cast<std::size_t>(row) * topk;
+    float* out_sc = topk_scores_out != nullptr
+        ? (topk_scores_out + static_cast<std::size_t>(row) * topk)
+        : nullptr;
+    const float* row_scores = scores + static_cast<std::size_t>(row) * score_stride;
 
     if (valid_len <= topk) {
         for (std::uint32_t j = tid; j < valid_len; j += 256u) {
-            out_idx[j] = static_cast<std::int32_t>(j);
+            const std::uint32_t pos_out = dcp_global_pos_dev(j, dcp_rank, dcp_world, dcp_page_size);
+            out_idx[j] = static_cast<std::int32_t>(pos_out);
+            if (out_sc != nullptr) {
+                out_sc[j] = row_scores[j];
+            }
         }
         if (tid == 0u) topk_counts[row] = valid_len;
         return;
     }
 
-    const float* row_scores = scores + static_cast<std::size_t>(row) * max_seq_len;
     if (tid == 0u) {
         s_prefix = 0u;
         s_remaining = topk;
@@ -333,30 +619,277 @@ __global__ void __launch_bounds__(256) mistral5_dsa_topk_kernel(
     const std::uint32_t thresh = s_prefix;
     if (tid == 0u) {
         s_write_gt = 0u;
+        s_tie_written = 0u;
     }
     __syncthreads();
 
+    // Pass A: emit all strictly greater keys in parallel.
     for (std::uint32_t j = tid; j < valid_len; j += 256u) {
-        const std::uint32_t key = float_to_ordered_u32(row_scores[j]);
+        const float sc = row_scores[j];
+        const std::uint32_t key = float_to_ordered_u32(sc);
         if (key > thresh) {
             const std::uint32_t pos = atomicAdd(&s_write_gt, 1u);
             if (pos < topk) {
-                out_idx[pos] = static_cast<std::int32_t>(j);
+                out_idx[pos] = static_cast<std::int32_t>(
+                    dcp_global_pos_dev(j, dcp_rank, dcp_world, dcp_page_size));
+                if (out_sc != nullptr) out_sc[pos] = sc;
             }
         }
     }
     __syncthreads();
 
+    // Pass B: parallel 256-thread ballot/prefix-sum tie-breaking in exact increasing index order.
+    const std::uint32_t base_written = s_write_gt < topk ? s_write_gt : topk;
+    const std::uint32_t need = topk - base_written;
+    if (need > 0u) {
+        for (std::uint32_t chunk = 0u; chunk < valid_len; chunk += 256u) {
+            const std::uint32_t already = s_tie_written;
+            if (already >= need) break;
+            const std::uint32_t j = chunk + tid;
+            const float sc = (j < valid_len) ? row_scores[j] : 0.0f;
+            const bool is_tie = (j < valid_len) && (float_to_ordered_u32(sc) == thresh);
+            const std::uint64_t mask = __ballot(is_tie);
+            const std::uint32_t lane_mask = static_cast<std::uint32_t>(mask & 0xffffffffull);
+            const std::uint32_t w_cnt = __popc(lane_mask);
+            const std::uint32_t lane_off = __popc(lane_mask & ((1u << lane) - 1u));
+            if (lane == 0u) s_wave_cnt[wid] = w_cnt;
+            __syncthreads();
+            if (tid == 0u) {
+                std::uint32_t acc = 0u;
+                for (std::uint32_t w = 0u; w < 8u; ++w) {
+                    s_wave_off[w] = acc;
+                    acc += s_wave_cnt[w];
+                }
+                s_tie_written = already + acc;
+            }
+            __syncthreads();
+            if (is_tie) {
+                const std::uint32_t tie_rank = already + s_wave_off[wid] + lane_off;
+                if (tie_rank < need) {
+                    const std::uint32_t dst = base_written + tie_rank;
+                    out_idx[dst] = static_cast<std::int32_t>(
+                        dcp_global_pos_dev(j, dcp_rank, dcp_world, dcp_page_size));
+                    if (out_sc != nullptr) out_sc[dst] = sc;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
     if (tid == 0u) {
-        std::uint32_t cur = s_write_gt;
-        for (std::uint32_t j = 0u; j < valid_len && cur < topk; ++j) {
-            const std::uint32_t key = float_to_ordered_u32(row_scores[j]);
-            if (key == thresh) {
-                out_idx[cur++] = static_cast<std::int32_t>(j);
+        const std::uint32_t final_cnt = base_written + (s_tie_written < need ? s_tie_written : need);
+        topk_counts[row] = final_cnt;
+    }
+}
+
+// S3-C: 16Q-WMMA Sparse Paged Attention exploiting Mistral 5 NoPE MQA (16 Q heads / 1 KV head, HD=256).
+// Maps M=16 Q heads 1:1 onto RDNA4 16x16x16 BF16 WMMA for both QK^T and PV, keeping persistent
+// O_acc[4] (32 VGPRs/wave) in registers across all 16-token KV tiles. Supports both final BF16
+// output and S3-F DCP partial FP32 (O_r, lse_r) output.
+template <bool kPartialLse>
+__global__ void __launch_bounds__(128) mistral5_sparse_mqa_attn_16q_wmma_kernel(
+    const bf16_t* __restrict__ q,
+    const std::uint8_t* __restrict__ kv_cache_fp8,
+    const bf16_t* __restrict__ k_cache_bf16,
+    const bf16_t* __restrict__ v_cache_bf16,
+    std::uint32_t fp8_kv_cache,
+    const std::int32_t* __restrict__ topk_indices,
+    const std::uint32_t* __restrict__ topk_counts,
+    std::uint32_t has_indexer,
+    bf16_t* __restrict__ output_bf16,
+    float* __restrict__ partial_o_f32,
+    float* __restrict__ partial_lse_f32,
+    std::uint32_t base_pos,
+    std::uint32_t topk_stride,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    __shared__ std::uint16_t s_Q[16][256];
+    __shared__ std::uint16_t s_K[16][256];
+    __shared__ std::uint16_t s_VT[256][16];
+    __shared__ float s_S_part[4][16][16];
+    __shared__ std::uint16_t s_P[16][16];
+    __shared__ float s_row_max[16];
+    __shared__ float s_row_sum[16];
+    __shared__ float s_corr[16];
+
+    const std::uint32_t row = blockIdx.x;
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wave = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+    const std::uint32_t lane_lo = lane & 15u;
+    const std::uint32_t k_half = lane >> 4u;
+
+    constexpr float kScale = 0.0625f; // 1 / sqrt(256)
+    const bf16_t* q_row = q + static_cast<std::size_t>(row) * 16u * 256u;
+
+    // 1. Preload scaled Q[16][256] into LDS once.
+    for (std::uint32_t idx = tid; idx < 16u * 256u; idx += 128u) {
+        const std::uint32_t qh = idx >> 8u;
+        const std::uint32_t d = idx & 255u;
+        s_Q[qh][d] = f32_to_bf16_dsa(bf16_to_f32_dsa(q_row[idx]) * kScale).data;
+    }
+    if (tid < 16u) {
+        s_row_max[tid] = -__int_as_float(0x7f800000);
+        s_row_sum[tid] = 0.0f;
+        s_corr[tid] = 1.0f;
+    }
+    __syncthreads();
+
+    float8_t O_acc[4];
+    #pragma unroll
+    for (std::uint32_t dt = 0u; dt < 4u; ++dt) {
+        O_acc[dt] = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    const std::uint32_t count = has_indexer != 0u
+        ? topk_counts[row]
+        : dcp_local_valid_len_dev(base_pos + row + 1u, dcp_rank, dcp_world, dcp_page_size);
+    const std::int32_t* idx_row = has_indexer != 0u
+        ? (topk_indices + static_cast<std::size_t>(row) * topk_stride)
+        : nullptr;
+
+    for (std::uint32_t tile_base = 0u; tile_base < count; tile_base += 16u) {
+        const std::uint32_t valid_in_tile =
+            (count - tile_base) < 16u ? (count - tile_base) : 16u;
+
+        // 2. Cooperative load + FP8/BF16 dequant of 16 KV tokens into s_K and transposed s_VT.
+        for (std::uint32_t tk = wave; tk < 16u; tk += 4u) {
+            if (tk < valid_in_tile) {
+                const std::uint32_t pos = has_indexer != 0u
+                    ? static_cast<std::uint32_t>(idx_row[tile_base + tk])
+                    : (tile_base + tk);
+                if (fp8_kv_cache != 0u) {
+                    const std::uint8_t* kv_row = kv_cache_fp8 + static_cast<std::size_t>(pos) * kFp8KvRowBytes;
+                    const float* sc = reinterpret_cast<const float*>(kv_row + 512u);
+                    const float ks0 = sc[0];
+                    const float ks1 = sc[1];
+                    const float vs0 = sc[2];
+                    const float vs1 = sc[3];
+                    const std::uint8_t* v_row = kv_row + 256u;
+                    #pragma unroll
+                    for (std::uint32_t s = 0u; s < 8u; ++s) {
+                        const std::uint32_t d = s * 32u + lane;
+                        const float ks = (d < 128u) ? ks0 : ks1;
+                        const float vs = (d < 128u) ? vs0 : vs1;
+                        s_K[tk][d] = f32_to_bf16_dsa(e4m3fn_to_f32_dev(kv_row[d]) * ks).data;
+                        s_VT[d][tk] = f32_to_bf16_dsa(e4m3fn_to_f32_dev(v_row[d]) * vs).data;
+                    }
+                } else {
+                    const bf16_t* kp = k_cache_bf16 + static_cast<std::size_t>(pos) * 256u;
+                    const bf16_t* vp = v_cache_bf16 + static_cast<std::size_t>(pos) * 256u;
+                    #pragma unroll
+                    for (std::uint32_t s = 0u; s < 8u; ++s) {
+                        const std::uint32_t d = s * 32u + lane;
+                        s_K[tk][d] = kp[d].data;
+                        s_VT[d][tk] = vp[d].data;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (std::uint32_t s = 0u; s < 8u; ++s) {
+                    const std::uint32_t d = s * 32u + lane;
+                    s_K[tk][d] = 0u;
+                    s_VT[d][tk] = 0u;
+                }
             }
         }
-        topk_counts[row] = cur;
+        __syncthreads();
+
+        // 3. QK^T via 16x16x16 BF16 WMMA (4 waves split K=256 into 64-dim slices).
+        float8_t s_acc = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (std::uint32_t ks = 0u; ks < 4u; ++ks) {
+            const std::uint32_t k_off = (wave * 4u + ks) * 16u + k_half * 8u;
+            const short8_t af = __builtin_bit_cast(
+                short8_t, *reinterpret_cast<const uint4*>(&s_Q[lane_lo][k_off]));
+            const short8_t bf = __builtin_bit_cast(
+                short8_t, *reinterpret_cast<const uint4*>(&s_K[lane_lo][k_off]));
+            s_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af, bf, s_acc);
+        }
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 8u; ++e) {
+            s_S_part[wave][8u * k_half + e][lane_lo] = s_acc[e];
+        }
+        __syncthreads();
+
+        // 4. Online Softmax across the 16 Q heads in strict FP32 (in-place in s_S_part[0]).
+        if (tid < 16u) {
+            const std::uint32_t qh = tid;
+            float tile_max = -__int_as_float(0x7f800000);
+            for (std::uint32_t tk = 0u; tk < valid_in_tile; ++tk) {
+                const float lg = s_S_part[0][qh][tk] + s_S_part[1][qh][tk] +
+                                 s_S_part[2][qh][tk] + s_S_part[3][qh][tk];
+                s_S_part[0][qh][tk] = lg;
+                if (lg > tile_max) tile_max = lg;
+            }
+            const float prev_max = s_row_max[qh];
+            const float new_max = fmaxf(prev_max, tile_max);
+            const float corr = isfinite(prev_max) ? expf(prev_max - new_max) : 0.0f;
+            float tile_sum = 0.0f;
+            for (std::uint32_t tk = 0u; tk < 16u; ++tk) {
+                float p = 0.0f;
+                if (tk < valid_in_tile) {
+                    p = expf(s_S_part[0][qh][tk] - new_max);
+                    tile_sum += p;
+                }
+                s_P[qh][tk] = f32_to_bf16_dsa(p).data;
+            }
+            s_row_sum[qh] = s_row_sum[qh] * corr + tile_sum;
+            s_row_max[qh] = new_max;
+            s_corr[qh] = corr;
+        }
+        __syncthreads();
+
+        // 5. PV via 16x16x16 BF16 WMMA (wave owns 64 output dims = 4 x 16 tiles).
+        const short8_t pf = __builtin_bit_cast(
+            short8_t, *reinterpret_cast<const uint4*>(&s_P[lane_lo][k_half * 8u]));
+        #pragma unroll
+        for (std::uint32_t dt = 0u; dt < 4u; ++dt) {
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 8u; ++e) {
+                O_acc[dt][e] *= s_corr[8u * k_half + e];
+            }
+            const std::uint32_t d_row = wave * 64u + dt * 16u + lane_lo;
+            const short8_t vf = __builtin_bit_cast(
+                short8_t, *reinterpret_cast<const uint4*>(&s_VT[d_row][k_half * 8u]));
+            O_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(pf, vf, O_acc[dt]);
+        }
+        __syncthreads();
     }
+
+    // 6. Epilogue: write final BF16 output or DCP partial FP32 (O_r, lse_r).
+    #pragma unroll
+    for (std::uint32_t dt = 0u; dt < 4u; ++dt) {
+        const std::uint32_t d = wave * 64u + dt * 16u + lane_lo;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 8u; ++e) {
+            const std::uint32_t qh = 8u * k_half + e;
+            const float rsum = s_row_sum[qh];
+            const float inv_sum = rsum > 0.0f ? (1.0f / rsum) : 0.0f;
+            const float val = O_acc[dt][e] * inv_sum;
+            const std::size_t out_idx = (static_cast<std::size_t>(row) * 16u + qh) * 256u + d;
+            if constexpr (kPartialLse) {
+                partial_o_f32[out_idx] = (rsum > 0.0f) ? val : 0.0f;
+            } else {
+                output_bf16[out_idx] = f32_to_bf16_dsa(val);
+            }
+        }
+    }
+    if constexpr (kPartialLse) {
+        if (tid < 16u) {
+            const float rsum = s_row_sum[tid];
+            partial_lse_f32[static_cast<std::size_t>(row) * 16u + tid] =
+                (rsum > 0.0f) ? (s_row_max[tid] + logf(rsum)) : -__int_as_float(0x7f800000);
+        }
+    }
+#else
+    (void)q; (void)kv_cache_fp8; (void)k_cache_bf16; (void)v_cache_bf16;
+    (void)fp8_kv_cache; (void)topk_indices; (void)topk_counts; (void)has_indexer;
+    (void)output_bf16; (void)partial_o_f32; (void)partial_lse_f32;
+    (void)base_pos; (void)topk_stride; (void)dcp_rank; (void)dcp_world; (void)dcp_page_size;
+#endif
 }
 
 __global__ void __launch_bounds__(32) mistral5_sparse_mqa_attn_hd256_kernel(
@@ -369,11 +902,16 @@ __global__ void __launch_bounds__(32) mistral5_sparse_mqa_attn_hd256_kernel(
     const std::uint32_t* __restrict__ topk_counts,
     std::uint32_t has_indexer,
     bf16_t* __restrict__ output,
+    float* __restrict__ partial_o_f32,
+    float* __restrict__ partial_lse_f32,
     std::uint32_t base_pos,
     std::uint32_t topk_stride,
     std::uint32_t num_q_heads,
     std::uint32_t num_kv_heads,
-    std::uint32_t head_dim) {
+    std::uint32_t head_dim,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size) {
     const std::uint32_t row = blockIdx.y;
     const std::uint32_t qh = blockIdx.x;
     const std::uint32_t lane = threadIdx.x;
@@ -401,10 +939,12 @@ __global__ void __launch_bounds__(32) mistral5_sparse_mqa_attn_hd256_kernel(
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-    float max_logit = -3.402823466e+38f;
+    float max_logit = -__int_as_float(0x7f800000);
     float sum_exp = 0.0f;
 
-    const std::uint32_t count = has_indexer != 0u ? topk_counts[row] : (base_pos + row + 1u);
+    const std::uint32_t count = has_indexer != 0u
+        ? topk_counts[row]
+        : dcp_local_valid_len_dev(base_pos + row + 1u, dcp_rank, dcp_world, dcp_page_size);
     const std::int32_t* idx_row = has_indexer != 0u
         ? (topk_indices + static_cast<std::size_t>(row) * topk_stride)
         : nullptr;
@@ -468,7 +1008,7 @@ __global__ void __launch_bounds__(32) mistral5_sparse_mqa_attn_hd256_kernel(
             q4 * k4 + q5 * k5 + q6 * k6 + q7 * k7);
 
         const float new_max = fmaxf(max_logit, logit);
-        const float corr = expf(max_logit - new_max);
+        const float corr = isfinite(max_logit) ? expf(max_logit - new_max) : 0.0f;
         const float p = expf(logit - new_max);
         sum_exp = sum_exp * corr + p;
         a0 = a0 * corr + p * v0;
@@ -483,15 +1023,33 @@ __global__ void __launch_bounds__(32) mistral5_sparse_mqa_attn_hd256_kernel(
     }
 
     const float inv_sum = sum_exp > 0.0f ? (1.0f / sum_exp) : 0.0f;
-    bf16_t* dst = output + (static_cast<std::size_t>(row) * num_q_heads + qh) * head_dim;
-    if (d0 < head_dim) dst[d0] = f32_to_bf16_dsa(a0 * inv_sum);
-    if (d1 < head_dim) dst[d1] = f32_to_bf16_dsa(a1 * inv_sum);
-    if (d2 < head_dim) dst[d2] = f32_to_bf16_dsa(a2 * inv_sum);
-    if (d3 < head_dim) dst[d3] = f32_to_bf16_dsa(a3 * inv_sum);
-    if (d4 < head_dim) dst[d4] = f32_to_bf16_dsa(a4 * inv_sum);
-    if (d5 < head_dim) dst[d5] = f32_to_bf16_dsa(a5 * inv_sum);
-    if (d6 < head_dim) dst[d6] = f32_to_bf16_dsa(a6 * inv_sum);
-    if (d7 < head_dim) dst[d7] = f32_to_bf16_dsa(a7 * inv_sum);
+    const std::size_t head_base = (static_cast<std::size_t>(row) * num_q_heads + qh) * head_dim;
+    if (partial_o_f32 != nullptr && partial_lse_f32 != nullptr) {
+        float* dst_f = partial_o_f32 + head_base;
+        const float z = sum_exp > 0.0f ? inv_sum : 0.0f;
+        if (d0 < head_dim) dst_f[d0] = a0 * z;
+        if (d1 < head_dim) dst_f[d1] = a1 * z;
+        if (d2 < head_dim) dst_f[d2] = a2 * z;
+        if (d3 < head_dim) dst_f[d3] = a3 * z;
+        if (d4 < head_dim) dst_f[d4] = a4 * z;
+        if (d5 < head_dim) dst_f[d5] = a5 * z;
+        if (d6 < head_dim) dst_f[d6] = a6 * z;
+        if (d7 < head_dim) dst_f[d7] = a7 * z;
+        if (lane == 0u) {
+            partial_lse_f32[static_cast<std::size_t>(row) * num_q_heads + qh] =
+                (sum_exp > 0.0f) ? (max_logit + logf(sum_exp)) : -__int_as_float(0x7f800000);
+        }
+    } else {
+        bf16_t* dst = output + head_base;
+        if (d0 < head_dim) dst[d0] = f32_to_bf16_dsa(a0 * inv_sum);
+        if (d1 < head_dim) dst[d1] = f32_to_bf16_dsa(a1 * inv_sum);
+        if (d2 < head_dim) dst[d2] = f32_to_bf16_dsa(a2 * inv_sum);
+        if (d3 < head_dim) dst[d3] = f32_to_bf16_dsa(a3 * inv_sum);
+        if (d4 < head_dim) dst[d4] = f32_to_bf16_dsa(a4 * inv_sum);
+        if (d5 < head_dim) dst[d5] = f32_to_bf16_dsa(a5 * inv_sum);
+        if (d6 < head_dim) dst[d6] = f32_to_bf16_dsa(a6 * inv_sum);
+        if (d7 < head_dim) dst[d7] = f32_to_bf16_dsa(a7 * inv_sum);
+    }
 }
 
 }
@@ -503,12 +1061,15 @@ hipError_t launch_kv_write_fp8(
     std::uint32_t base_pos,
     std::uint32_t rows,
     std::uint32_t num_kv_heads,
-    hipStream_t stream) {
+    hipStream_t stream,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size) {
     if (rows == 0u || num_kv_heads == 0u) return hipSuccess;
     const dim3 grid(rows, num_kv_heads, 1u);
     hipLaunchKernelGGL(
         mistral5_kv_write_fp8_kernel, grid, dim3(128u), 0u, stream,
-        k, v, kv_cache, base_pos, num_kv_heads);
+        k, v, kv_cache, base_pos, num_kv_heads, dcp_rank, dcp_world, dcp_page_size);
     return hipGetLastError();
 }
 
@@ -521,12 +1082,16 @@ hipError_t launch_kv_write_bf16(
     std::uint32_t rows,
     std::uint32_t num_kv_heads,
     std::uint32_t head_dim,
-    hipStream_t stream) {
+    hipStream_t stream,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size) {
     if (rows == 0u || num_kv_heads == 0u || head_dim == 0u) return hipSuccess;
     const dim3 grid((head_dim + 255u) / 256u, rows, num_kv_heads);
     hipLaunchKernelGGL(
         mistral5_kv_write_bf16_kernel, grid, dim3(256u), 0u, stream,
-        k, v, k_cache, v_cache, base_pos, num_kv_heads, head_dim);
+        k, v, k_cache, v_cache, base_pos, num_kv_heads, head_dim,
+        dcp_rank, dcp_world, dcp_page_size);
     return hipGetLastError();
 }
 
@@ -537,11 +1102,15 @@ hipError_t launch_dsa_k_write_fp8(
     std::uint32_t base_pos,
     std::uint32_t rows,
     std::uint32_t head_dim,
-    hipStream_t stream) {
+    hipStream_t stream,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size) {
     if (rows == 0u || head_dim == 0u) return hipSuccess;
     hipLaunchKernelGGL(
         mistral5_dsa_k_write_fp8_kernel, dim3(rows), dim3(128u), 0u, stream,
-        k_normed, k_cache_fp8, k_cache_scales, base_pos, head_dim);
+        k_normed, k_cache_fp8, k_cache_scales, base_pos, head_dim,
+        dcp_rank, dcp_world, dcp_page_size);
     return hipGetLastError();
 }
 
@@ -551,12 +1120,15 @@ hipError_t launch_dsa_k_write_bf16(
     std::uint32_t base_pos,
     std::uint32_t rows,
     std::uint32_t head_dim,
-    hipStream_t stream) {
+    hipStream_t stream,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size) {
     if (rows == 0u || head_dim == 0u) return hipSuccess;
     const dim3 grid((head_dim + 127u) / 128u, rows, 1u);
     hipLaunchKernelGGL(
         mistral5_dsa_k_write_bf16_kernel, grid, dim3(128u), 0u, stream,
-        k_normed, k_cache_bf16, base_pos, head_dim);
+        k_normed, k_cache_bf16, base_pos, head_dim, dcp_rank, dcp_world, dcp_page_size);
     return hipGetLastError();
 }
 
@@ -571,18 +1143,44 @@ hipError_t launch_dsa_scores(
     std::uint32_t base_pos,
     std::uint32_t rows,
     std::uint32_t total_len,
-    std::uint32_t max_seq_len,
+    std::uint32_t score_stride,
     std::uint32_t n_heads,
     std::uint32_t head_dim,
-    hipStream_t stream) {
+    hipStream_t stream,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size) {
     if (rows == 0u || total_len == 0u) return hipSuccess;
+    const std::uint32_t local_total =
+        dcp_local_valid_len(total_len, dcp_rank, dcp_world, dcp_page_size);
+    if (local_total == 0u) return hipSuccess;
     const float weights_scale = 1.0f / std::sqrt(static_cast<float>(n_heads * head_dim));
-    const dim3 grid((total_len + 3u) / 4u, rows, 1u);
+
+    if (fp8_indexer && n_heads == 4u && head_dim == 128u) {
+        if (rows >= 16u) {
+            const dim3 grid((local_total + 15u) / 16u, (rows + 15u) / 16u, 1u);
+            hipLaunchKernelGGL(
+                mistral5_dsa_score_fp8_wmma_kernel, grid, dim3(128u), 0u, stream,
+                q, weights, k_cache_fp8, k_cache_scales, scores,
+                base_pos, rows, local_total, score_stride, weights_scale,
+                dcp_rank, dcp_world, dcp_page_size);
+            return hipGetLastError();
+        }
+        const dim3 grid((local_total + 3u) / 4u, rows, 1u);
+        hipLaunchKernelGGL(
+            mistral5_dsa_score_fp8_vec4_kernel, grid, dim3(128u), 0u, stream,
+            q, weights, k_cache_fp8, k_cache_scales, scores,
+            base_pos, local_total, score_stride, weights_scale,
+            dcp_rank, dcp_world, dcp_page_size);
+        return hipGetLastError();
+    }
+
+    const dim3 grid((local_total + 3u) / 4u, rows, 1u);
     hipLaunchKernelGGL(
         mistral5_dsa_score_kernel, grid, dim3(128u), 0u, stream,
         q, weights, k_cache_fp8, k_cache_scales, k_cache_bf16,
-        fp8_indexer ? 1u : 0u, scores, base_pos, total_len, max_seq_len,
-        n_heads, head_dim, weights_scale);
+        fp8_indexer ? 1u : 0u, scores, base_pos, local_total, score_stride,
+        n_heads, head_dim, weights_scale, dcp_rank, dcp_world, dcp_page_size);
     return hipGetLastError();
 }
 
@@ -592,13 +1190,18 @@ hipError_t launch_dsa_topk(
     std::uint32_t* topk_counts,
     std::uint32_t base_pos,
     std::uint32_t rows,
-    std::uint32_t max_seq_len,
+    std::uint32_t score_stride,
     std::uint32_t topk,
-    hipStream_t stream) {
+    hipStream_t stream,
+    float* topk_scores_out,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size) {
     if (rows == 0u) return hipSuccess;
     hipLaunchKernelGGL(
         mistral5_dsa_topk_kernel, dim3(rows), dim3(256u), 0u, stream,
-        scores, topk_indices, topk_counts, base_pos, max_seq_len, topk);
+        scores, topk_indices, topk_scores_out, topk_counts,
+        base_pos, score_stride, topk, dcp_rank, dcp_world, dcp_page_size);
     return hipGetLastError();
 }
 
@@ -618,15 +1221,46 @@ hipError_t launch_sparse_mqa_attention(
     std::uint32_t num_q_heads,
     std::uint32_t num_kv_heads,
     std::uint32_t head_dim,
-    hipStream_t stream) {
+    hipStream_t stream,
+    float* partial_o_f32,
+    float* partial_lse_f32,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size) {
     if (rows == 0u || num_q_heads == 0u) return hipSuccess;
+
+    const bool is_partial = (partial_o_f32 != nullptr && partial_lse_f32 != nullptr);
+    if (num_q_heads == 16u && num_kv_heads == 1u && head_dim == 256u) {
+        if (is_partial) {
+            hipLaunchKernelGGL(
+                (mistral5_sparse_mqa_attn_16q_wmma_kernel<true>),
+                dim3(rows), dim3(128u), 0u, stream,
+                q, kv_cache_fp8, k_cache_bf16, v_cache_bf16,
+                fp8_kv_cache ? 1u : 0u, topk_indices, topk_counts,
+                has_indexer ? 1u : 0u, output, partial_o_f32, partial_lse_f32,
+                base_pos, topk_stride, dcp_rank, dcp_world, dcp_page_size);
+        } else {
+            hipLaunchKernelGGL(
+                (mistral5_sparse_mqa_attn_16q_wmma_kernel<false>),
+                dim3(rows), dim3(128u), 0u, stream,
+                q, kv_cache_fp8, k_cache_bf16, v_cache_bf16,
+                fp8_kv_cache ? 1u : 0u, topk_indices, topk_counts,
+                has_indexer ? 1u : 0u, output, partial_o_f32, partial_lse_f32,
+                base_pos, topk_stride, dcp_rank, dcp_world, dcp_page_size);
+        }
+        return hipGetLastError();
+    }
+
     const dim3 grid(num_q_heads, rows, 1u);
     hipLaunchKernelGGL(
         mistral5_sparse_mqa_attn_hd256_kernel, grid, dim3(32u), 0u, stream,
         q, kv_cache_fp8, k_cache_bf16, v_cache_bf16,
         fp8_kv_cache ? 1u : 0u, topk_indices, topk_counts,
-        has_indexer ? 1u : 0u, output, base_pos, topk_stride,
-        num_q_heads, num_kv_heads, head_dim);
+        has_indexer ? 1u : 0u, output,
+        is_partial ? partial_o_f32 : nullptr,
+        is_partial ? partial_lse_f32 : nullptr,
+        base_pos, topk_stride, num_q_heads, num_kv_heads, head_dim,
+        dcp_rank, dcp_world, dcp_page_size);
     return hipGetLastError();
 }
 

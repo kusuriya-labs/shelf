@@ -543,6 +543,88 @@ void wide_residual_write(
     }
 }
 
+void wide_residual_write_fused_read_rms(
+    float* residual_streams,
+    const float* update,
+    const float* extra_update,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    const float* read1_logit,
+    const float* norm1_weight,
+    float* read1_out,
+    const float* read2_logit,
+    const float* norm2_weight,
+    float* read2_out,
+    std::uint32_t rows,
+    std::uint32_t dim,
+    std::uint32_t num_streams,
+    float eps) {
+    const bool has_write = (update != nullptr);
+    const bool has_read1 = (read1_out != nullptr && read1_logit != nullptr && norm1_weight != nullptr);
+    const bool has_read2 = (read2_out != nullptr && read2_logit != nullptr && norm2_weight != nullptr);
+    std::vector<float> w(num_streams, 0.0f);
+    std::vector<float> ret(num_streams, 1.0f);
+    std::vector<float> r1(num_streams, 0.0f);
+    std::vector<float> r2(num_streams, 0.0f);
+    for (std::uint32_t s = 0u; s < num_streams; ++s) {
+        if (has_write) {
+            w[s] = 2.0f * sigmoid_f32(write_logit[s]);
+            ret[s] = 1.0f - max_forget * sigmoid_f32(-retention_logit[s]);
+        }
+        if (has_read1) r1[s] = sigmoid_f32(read1_logit[s]);
+        if (has_read2) r2[s] = sigmoid_f32(read2_logit[s]);
+    }
+    std::vector<float> x1(dim, 0.0f);
+    std::vector<float> x2(dim, 0.0f);
+    for (std::uint32_t r = 0u; r < rows; ++r) {
+        float* row_s = residual_streams + static_cast<std::size_t>(r) * num_streams * dim;
+        const float* u = has_write ? (update + static_cast<std::size_t>(r) * dim) : nullptr;
+        const float* eu = (has_write && extra_update != nullptr)
+            ? (extra_update + static_cast<std::size_t>(r) * dim)
+            : nullptr;
+        float sq1 = 0.0f;
+        float sq2 = 0.0f;
+        for (std::uint32_t d = 0u; d < dim; ++d) {
+            const float upd = has_write ? (eu ? bf16_roundtrip(u[d] + eu[d]) : u[d]) : 0.0f;
+            float m1 = 0.0f;
+            float m2 = 0.0f;
+            for (std::uint32_t s = 0u; s < num_streams; ++s) {
+                const std::size_t idx = static_cast<std::size_t>(s) * dim + d;
+                float val = row_s[idx];
+                if (has_write) {
+                    val = val * ret[s] + upd * w[s];
+                    row_s[idx] = val;
+                }
+                if (has_read1) m1 += r1[s] * val;
+                if (has_read2) m2 += r2[s] * val;
+            }
+            if (has_read1) {
+                x1[d] = bf16_roundtrip(m1);
+                sq1 += x1[d] * x1[d];
+            }
+            if (has_read2) {
+                x2[d] = bf16_roundtrip(m2);
+                sq2 += x2[d] * x2[d];
+            }
+        }
+        if (has_read1) {
+            const float inv1 = 1.0f / std::sqrt(sq1 / static_cast<float>(dim) + eps);
+            float* dst1 = read1_out + static_cast<std::size_t>(r) * dim;
+            for (std::uint32_t d = 0u; d < dim; ++d) {
+                dst1[d] = bf16_roundtrip(x1[d] * inv1 * norm1_weight[d]);
+            }
+        }
+        if (has_read2) {
+            const float inv2 = 1.0f / std::sqrt(sq2 / static_cast<float>(dim) + eps);
+            float* dst2 = read2_out + static_cast<std::size_t>(r) * dim;
+            for (std::uint32_t d = 0u; d < dim; ++d) {
+                dst2[d] = bf16_roundtrip(x2[d] * inv2 * norm2_weight[d]);
+            }
+        }
+    }
+}
+
 void clamped_squared_relu(
     const float* input,
     float* output,
@@ -659,6 +741,174 @@ void gdp_recurrence_step(
     }
 }
 
+void gdp_prefill_wy_chunked_cpu(
+    const float* q,
+    const float* k,
+    const float* v,
+    const float* log_decay,
+    const float* beta,
+    float* ssm_state,
+    float* output,
+    std::uint32_t rows,
+    std::uint32_t num_heads,
+    std::uint32_t qk_head_dim,
+    std::uint32_t v_head_dim,
+    std::uint32_t num_householder,
+    std::uint32_t chunk_tokens) {
+    if (rows == 0u || num_heads == 0u || num_householder == 0u) return;
+    const std::uint32_t C = std::max(1u, chunk_tokens);
+    const std::uint32_t dk = qk_head_dim;
+    const std::uint32_t dv = v_head_dim;
+    const std::uint32_t nh = num_householder;
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(dk));
+    constexpr float kL2Eps = 1e-6f;
+
+    for (std::uint32_t h = 0u; h < num_heads; ++h) {
+        float* sh = ssm_state + static_cast<std::size_t>(h) * dv * dk;
+        for (std::uint32_t t0 = 0u; t0 < rows; t0 += C) {
+            const std::uint32_t c_toks = std::min(C, rows - t0);
+            const std::uint32_t L = c_toks * nh;
+
+            std::vector<float> K_hat(static_cast<std::size_t>(L) * dk, 0.0f);
+            std::vector<float> Q_hat(static_cast<std::size_t>(c_toks) * dk, 0.0f);
+            std::vector<float> V_exp(static_cast<std::size_t>(L) * dv, 0.0f);
+            std::vector<float> G(L, 0.0f);
+            std::vector<float> B(L, 0.0f);
+
+            float g_acc = 0.0f;
+            for (std::uint32_t tau = 0u; tau < c_toks; ++tau) {
+                const std::size_t th = static_cast<std::size_t>(t0 + tau) * num_heads + h;
+                g_acc += log_decay[th];
+                const float* qt = q + th * dk;
+                float qsq = 0.0f;
+                for (std::uint32_t d = 0u; d < dk; ++d) qsq += qt[d] * qt[d];
+                const float qinv = (1.0f / std::sqrt(qsq + kL2Eps)) * q_scale;
+                for (std::uint32_t d = 0u; d < dk; ++d) Q_hat[static_cast<std::size_t>(tau) * dk + d] = qt[d] * qinv;
+
+                for (std::uint32_t u = 0u; u < nh; ++u) {
+                    const std::uint32_t idx = tau * nh + u;
+                    G[idx] = g_acc;
+                    B[idx] = beta[th * nh + u];
+                    const float* ku = k + (th * nh + u) * dk;
+                    float ksq = 0.0f;
+                    for (std::uint32_t d = 0u; d < dk; ++d) ksq += ku[d] * ku[d];
+                    const float kinv = 1.0f / std::sqrt(ksq + kL2Eps);
+                    for (std::uint32_t d = 0u; d < dk; ++d) {
+                        K_hat[static_cast<std::size_t>(idx) * dk + d] = ku[d] * kinv;
+                    }
+                    const float* vu = v + (th * nh + u) * dv;
+                    for (std::uint32_t vi = 0u; vi < dv; ++vi) {
+                        V_exp[static_cast<std::size_t>(idx) * dv + vi] = vu[vi];
+                    }
+                }
+            }
+
+            // Build strictly lower-triangular T and invert A = (I + T)^{-1} in strict FP32.
+            std::vector<float> A(static_cast<std::size_t>(L) * L, 0.0f);
+            for (std::uint32_t i = 0u; i < L; ++i) {
+                A[static_cast<std::size_t>(i) * L + i] = 1.0f;
+                for (std::uint32_t j = 0u; j < i; ++j) {
+                    float dot = 0.0f;
+                    for (std::uint32_t d = 0u; d < dk; ++d) {
+                        dot += K_hat[static_cast<std::size_t>(i) * dk + d] *
+                               K_hat[static_cast<std::size_t>(j) * dk + d];
+                    }
+                    A[static_cast<std::size_t>(i) * L + j] = B[i] * std::exp(G[i] - G[j]) * dot;
+                }
+            }
+            for (std::uint32_t i = 1u; i < L; ++i) {
+                std::vector<float> new_row(i, 0.0f);
+                for (std::uint32_t j = 0u; j < i; ++j) {
+                    float sum = A[static_cast<std::size_t>(i) * L + j];
+                    for (std::uint32_t m = j + 1u; m < i; ++m) {
+                        sum += A[static_cast<std::size_t>(i) * L + m] *
+                               A[static_cast<std::size_t>(m) * L + j];
+                    }
+                    new_row[j] = -sum;
+                }
+                for (std::uint32_t j = 0u; j < i; ++j) {
+                    A[static_cast<std::size_t>(i) * L + j] = new_row[j];
+                }
+            }
+
+            std::vector<float> W(static_cast<std::size_t>(L) * dk, 0.0f);
+            std::vector<float> U(static_cast<std::size_t>(L) * dv, 0.0f);
+            for (std::uint32_t i = 0u; i < L; ++i) {
+                for (std::uint32_t j = 0u; j <= i; ++j) {
+                    const float aij = A[static_cast<std::size_t>(i) * L + j];
+                    const float w_sc = aij * B[j] * std::exp(G[j]);
+                    const float u_sc = aij * B[j];
+                    for (std::uint32_t d = 0u; d < dk; ++d) {
+                        W[static_cast<std::size_t>(i) * dk + d] +=
+                            w_sc * K_hat[static_cast<std::size_t>(j) * dk + d];
+                    }
+                    for (std::uint32_t vi = 0u; vi < dv; ++vi) {
+                        U[static_cast<std::size_t>(i) * dv + vi] +=
+                            u_sc * V_exp[static_cast<std::size_t>(j) * dv + vi];
+                    }
+                }
+            }
+
+            // H = U - W * S_init^T
+            std::vector<float> H(static_cast<std::size_t>(L) * dv, 0.0f);
+            for (std::uint32_t i = 0u; i < L; ++i) {
+                for (std::uint32_t vi = 0u; vi < dv; ++vi) {
+                    float ws = 0.0f;
+                    const float* s_row = sh + static_cast<std::size_t>(vi) * dk;
+                    for (std::uint32_t d = 0u; d < dk; ++d) {
+                        ws += W[static_cast<std::size_t>(i) * dk + d] * s_row[d];
+                    }
+                    H[static_cast<std::size_t>(i) * dv + vi] =
+                        U[static_cast<std::size_t>(i) * dv + vi] - ws;
+                }
+            }
+
+            // Readout at q_step = tau * nh + (nh - 1)
+            for (std::uint32_t tau = 0u; tau < c_toks; ++tau) {
+                const std::uint32_t q_step = tau * nh + (nh - 1u);
+                const float g_q = G[q_step];
+                const float exp_gq = std::exp(g_q);
+                std::vector<float> M_row(q_step + 1u, 0.0f);
+                for (std::uint32_t j = 0u; j <= q_step; ++j) {
+                    float dot = 0.0f;
+                    for (std::uint32_t d = 0u; d < dk; ++d) {
+                        dot += Q_hat[static_cast<std::size_t>(tau) * dk + d] *
+                               K_hat[static_cast<std::size_t>(j) * dk + d];
+                    }
+                    M_row[j] = std::exp(g_q - G[j]) * dot;
+                }
+                float* oh = output + (static_cast<std::size_t>(t0 + tau) * num_heads + h) * dv;
+                for (std::uint32_t vi = 0u; vi < dv; ++vi) {
+                    const float* s_row = sh + static_cast<std::size_t>(vi) * dk;
+                    float inter = 0.0f;
+                    for (std::uint32_t d = 0u; d < dk; ++d) {
+                        inter += Q_hat[static_cast<std::size_t>(tau) * dk + d] * s_row[d];
+                    }
+                    float acc = exp_gq * inter;
+                    for (std::uint32_t j = 0u; j <= q_step; ++j) {
+                        acc += M_row[j] * H[static_cast<std::size_t>(j) * dv + vi];
+                    }
+                    oh[vi] = bf16_roundtrip(acc);
+                }
+            }
+
+            // State update: S <- exp(G_{L-1}) * S + H^T * diag(exp(G_{L-1} - G)) * K_hat
+            const float g_end = G[L - 1u];
+            const float chunk_decay = std::exp(g_end);
+            for (std::uint32_t vi = 0u; vi < dv; ++vi) {
+                float* s_row = sh + static_cast<std::size_t>(vi) * dk;
+                for (std::uint32_t d = 0u; d < dk; ++d) s_row[d] *= chunk_decay;
+                for (std::uint32_t j = 0u; j < L; ++j) {
+                    const float coef = H[static_cast<std::size_t>(j) * dv + vi] * std::exp(g_end - G[j]);
+                    for (std::uint32_t d = 0u; d < dk; ++d) {
+                        s_row[d] += coef * K_hat[static_cast<std::size_t>(j) * dk + d];
+                    }
+                }
+            }
+        }
+    }
+}
+
 void dsa_scores_and_topk(
     const float* q,
     const float* weights,
@@ -712,10 +962,163 @@ void dsa_scores_and_topk(
     }
 }
 
+void dsa_dcp_distributed_topk_cpu(
+    const float* q,
+    const float* weights,
+    const std::vector<std::vector<float>>& rank_k_caches,
+    std::uint32_t base_pos,
+    std::uint32_t rows,
+    std::uint32_t n_heads,
+    std::uint32_t head_dim,
+    std::uint32_t topk,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size,
+    std::vector<std::vector<std::int32_t>>& out_rank_owned_local_slots,
+    std::vector<std::vector<std::uint32_t>>& out_rank_owned_counts,
+    std::vector<std::int32_t>* out_global_topk_indices,
+    std::vector<std::uint32_t>* out_global_topk_counts) {
+    const float w_scale = 1.0f / std::sqrt(static_cast<float>(n_heads * head_dim));
+    out_rank_owned_local_slots.assign(dcp_world, std::vector<std::int32_t>(static_cast<std::size_t>(rows) * topk, -1));
+    out_rank_owned_counts.assign(dcp_world, std::vector<std::uint32_t>(rows, 0u));
+    if (out_global_topk_indices != nullptr) {
+        out_global_topk_indices->assign(static_cast<std::size_t>(rows) * topk, -1);
+    }
+    if (out_global_topk_counts != nullptr) {
+        out_global_topk_counts->assign(rows, 0u);
+    }
+
+    auto cmp = [](const std::pair<float, std::int32_t>& a,
+                  const std::pair<float, std::int32_t>& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    };
+
+    for (std::uint32_t row = 0u; row < rows; ++row) {
+        const std::uint32_t global_valid = base_pos + row + 1u;
+        if (global_valid <= topk) {
+            if (out_global_topk_counts != nullptr) (*out_global_topk_counts)[row] = global_valid;
+            if (out_global_topk_indices != nullptr) {
+                for (std::uint32_t j = 0u; j < global_valid; ++j) {
+                    (*out_global_topk_indices)[static_cast<std::size_t>(row) * topk + j] =
+                        static_cast<std::int32_t>(j);
+                }
+            }
+            for (std::uint32_t r = 0u; r < dcp_world; ++r) {
+                const std::uint32_t lcnt = dcp_local_valid_len(global_valid, r, dcp_world, dcp_page_size);
+                out_rank_owned_counts[r][row] = lcnt;
+                for (std::uint32_t ls = 0u; ls < lcnt; ++ls) {
+                    out_rank_owned_local_slots[r][static_cast<std::size_t>(row) * topk + ls] =
+                        static_cast<std::int32_t>(ls);
+                }
+            }
+            continue;
+        }
+
+        // Step 1: Each rank scores ONLY its owned 1/dcp_world local slots and extracts local Top-K.
+        std::vector<std::pair<float, std::int32_t>> allgathered;
+        allgathered.reserve(static_cast<std::size_t>(dcp_world) * topk);
+        for (std::uint32_t r = 0u; r < dcp_world; ++r) {
+            const std::uint32_t lcnt = dcp_local_valid_len(global_valid, r, dcp_world, dcp_page_size);
+            std::vector<std::pair<float, std::int32_t>> local_cand;
+            local_cand.reserve(lcnt);
+            for (std::uint32_t ls = 0u; ls < lcnt; ++ls) {
+                const float* kj = rank_k_caches[r].data() + static_cast<std::size_t>(ls) * head_dim;
+                float sc = 0.0f;
+                for (std::uint32_t h = 0u; h < n_heads; ++h) {
+                    const float* qh = q + (static_cast<std::size_t>(row) * n_heads + h) * head_dim;
+                    float dot = 0.0f;
+                    for (std::uint32_t d = 0u; d < head_dim; ++d) dot += qh[d] * kj[d];
+                    const float rel = dot > 0.0f ? dot : 0.0f;
+                    sc += (weights[static_cast<std::size_t>(row) * n_heads + h] * w_scale) * rel;
+                }
+                const std::uint32_t gpos = dcp_global_pos(ls, r, dcp_world, dcp_page_size);
+                local_cand.emplace_back(sc, static_cast<std::int32_t>(gpos));
+            }
+            const std::uint32_t local_keep = std::min(lcnt, topk);
+            if (local_cand.size() > local_keep) {
+                std::nth_element(local_cand.begin(), local_cand.begin() + local_keep, local_cand.end(), cmp);
+                local_cand.resize(local_keep);
+            }
+            allgathered.insert(allgathered.end(), local_cand.begin(), local_cand.end());
+        }
+
+        // Step 2: AllGather merge -> exact Global Top-K with deterministic tie-breaking.
+        const std::uint32_t gkeep = static_cast<std::uint32_t>(std::min<std::size_t>(allgathered.size(), topk));
+        std::sort(allgathered.begin(), allgathered.end(), cmp);
+        allgathered.resize(gkeep);
+        if (out_global_topk_counts != nullptr) (*out_global_topk_counts)[row] = gkeep;
+        if (out_global_topk_indices != nullptr) {
+            for (std::uint32_t m = 0u; m < gkeep; ++m) {
+                (*out_global_topk_indices)[static_cast<std::size_t>(row) * topk + m] = allgathered[m].second;
+            }
+        }
+
+        // Step 3: Partition Global Top-K into each rank's owned local_slot subset.
+        for (std::uint32_t m = 0u; m < gkeep; ++m) {
+            const std::uint32_t gpos = static_cast<std::uint32_t>(allgathered[m].second);
+            const std::uint32_t owner = dcp_page_owner(gpos, dcp_world, dcp_page_size);
+            const std::uint32_t lslot = dcp_local_slot(gpos, dcp_world, dcp_page_size);
+            const std::uint32_t idx = out_rank_owned_counts[owner][row]++;
+            out_rank_owned_local_slots[owner][static_cast<std::size_t>(row) * topk + idx] =
+                static_cast<std::int32_t>(lslot);
+        }
+    }
+}
+
+void dcp_online_softmax_lse_merge_cpu(
+    const std::vector<std::vector<float>>& rank_partial_o,
+    const std::vector<std::vector<float>>& rank_partial_lse,
+    std::uint32_t rows,
+    std::uint32_t full_q_heads,
+    std::uint32_t head_dim,
+    std::uint32_t dcp_world,
+    std::vector<std::vector<float>>& out_rank_local_attn,
+    bool bf16_round) {
+    const std::uint32_t local_q_heads = full_q_heads / dcp_world;
+    out_rank_local_attn.assign(
+        dcp_world,
+        std::vector<float>(static_cast<std::size_t>(rows) * local_q_heads * head_dim, 0.0f));
+    for (std::uint32_t r = 0u; r < dcp_world; ++r) {
+        const std::uint32_t q_off = r * local_q_heads;
+        for (std::uint32_t row = 0u; row < rows; ++row) {
+            for (std::uint32_t lqh = 0u; lqh < local_q_heads; ++lqh) {
+                const std::uint32_t gqh = q_off + lqh;
+                const std::size_t lse_idx = static_cast<std::size_t>(row) * full_q_heads + gqh;
+                float mg = -std::numeric_limits<float>::infinity();
+                for (std::uint32_t p = 0u; p < dcp_world; ++p) {
+                    if (rank_partial_lse[p][lse_idx] > mg) mg = rank_partial_lse[p][lse_idx];
+                }
+                float* dst = out_rank_local_attn[r].data() +
+                             (static_cast<std::size_t>(row) * local_q_heads + lqh) * head_dim;
+                if (!std::isfinite(mg)) continue;
+                std::vector<float> w(dcp_world, 0.0f);
+                float denom = 0.0f;
+                for (std::uint32_t p = 0u; p < dcp_world; ++p) {
+                    const float mp = rank_partial_lse[p][lse_idx];
+                    w[p] = std::isfinite(mp) ? std::exp(mp - mg) : 0.0f;
+                    denom += w[p];
+                }
+                const float inv_denom = denom > 0.0f ? (1.0f / denom) : 0.0f;
+                const std::size_t o_base = lse_idx * head_dim;
+                for (std::uint32_t d = 0u; d < head_dim; ++d) {
+                    float acc = 0.0f;
+                    for (std::uint32_t p = 0u; p < dcp_world; ++p) {
+                        acc += w[p] * rank_partial_o[p][o_base + d];
+                    }
+                    const float v = acc * inv_denom;
+                    dst[d] = bf16_round ? bf16_roundtrip(v) : v;
+                }
+            }
+        }
+    }
+}
+
 Result<std::vector<float>> forward_sharded_cpu(
     const std::vector<RankCheckpoint>& ranks,
     std::span<const std::int32_t> token_ids,
-    bool simulate_fp8_kv) {
+    bool simulate_fp8_kv,
+    bool dcp_enabled,
+    std::uint32_t dcp_page_size) {
     if (ranks.empty() || token_ids.empty()) {
         return Status::invalid_argument("mistral5 cpu_ref: empty ranks or tokens", __FILE__, __LINE__);
     }
@@ -855,6 +1258,163 @@ Result<std::vector<float>> forward_sharded_cpu(
         } else if (spec.mixer == MixerKind::SparseMqa) {
             std::vector<std::vector<float>> mixer_out(
                 tp_size, std::vector<float>(static_cast<std::size_t>(rows) * D, 0.0f));
+            const bool use_dcp = dcp_enabled && (tp_size >= 2u);
+            if (use_dcp) {
+                const std::uint32_t dcp_world = static_cast<std::uint32_t>(tp_size);
+                const std::uint32_t local_cap = dcp_local_max_seq_len(rows, dcp_world, dcp_page_size);
+                const std::uint32_t full_q_heads = cfg.n_heads;
+                const std::uint32_t full_q_dim = full_q_heads * cfg.head_dim;
+                const std::uint32_t kv_heads = ranks[0].tp.local_attn_kv_heads;
+                const std::uint32_t kv_dim = kv_heads * cfg.head_dim;
+
+                std::vector<float> full_q(static_cast<std::size_t>(rows) * full_q_dim, 0.0f);
+                std::vector<std::vector<float>> rank_k(dcp_world, std::vector<float>(static_cast<std::size_t>(local_cap) * kv_dim, 0.0f));
+                std::vector<std::vector<float>> rank_v(dcp_world, std::vector<float>(static_cast<std::size_t>(local_cap) * kv_dim, 0.0f));
+                std::vector<std::vector<float>> rank_dsa_k(dcp_world, std::vector<float>(static_cast<std::size_t>(local_cap) * cfg.dsa.head_dim, 0.0f));
+                std::vector<float> dq_all;
+                std::vector<float> dw_all;
+                const bool has_indexer = ranks[0].blocks[bi].attn.has_indexer;
+
+                for (std::size_t r = 0u; r < tp_size; ++r) {
+                    const auto& a = ranks[r].blocks[bi].attn;
+                    const auto& tp = ranks[r].tp;
+                    auto rl = decode_host_vec(a.connection.read_logit);
+                    auto an = decode_host_vec(a.attention_norm);
+                    std::vector<float> min_in(static_cast<std::size_t>(rows) * D);
+                    wide_residual_read_rms(
+                        residual_streams[r].data(), rl.data(), an.data(),
+                        min_in.data(), rows, D, S, cfg.norm_eps);
+
+                    const std::uint32_t local_q_dim = tp.local_attn_heads * cfg.head_dim;
+                    std::vector<float> q_local(static_cast<std::size_t>(rows) * local_q_dim);
+                    std::vector<float> k_all(static_cast<std::size_t>(rows) * kv_dim);
+                    std::vector<float> v_all(static_cast<std::size_t>(rows) * kv_dim);
+                    matmul_f32(min_in.data(), decode_host_mat(a.wq).data(), q_local.data(), rows, local_q_dim, D, true);
+                    matmul_f32(min_in.data(), decode_host_mat(a.wk).data(), k_all.data(), rows, kv_dim, D, true);
+                    matmul_f32(min_in.data(), decode_host_mat(a.wv).data(), v_all.data(), rows, kv_dim, D, true);
+
+                    // AllGather local Q heads into full_q.
+                    for (std::uint32_t t = 0u; t < rows; ++t) {
+                        std::memcpy(
+                            full_q.data() + static_cast<std::size_t>(t) * full_q_dim +
+                                static_cast<std::size_t>(tp.attn_head_offset) * cfg.head_dim,
+                            q_local.data() + static_cast<std::size_t>(t) * local_q_dim,
+                            local_q_dim * sizeof(float));
+                    }
+
+                    // Store ONLY rank r's owned pages into rank_k[r] / rank_v[r].
+                    for (std::uint32_t t = 0u; t < rows; ++t) {
+                        if (dcp_page_owner(t, dcp_world, dcp_page_size) != r) continue;
+                        const std::uint32_t lslot = dcp_local_slot(t, dcp_world, dcp_page_size);
+                        std::memcpy(rank_k[r].data() + static_cast<std::size_t>(lslot) * kv_dim,
+                                    k_all.data() + static_cast<std::size_t>(t) * kv_dim, kv_dim * sizeof(float));
+                        std::memcpy(rank_v[r].data() + static_cast<std::size_t>(lslot) * kv_dim,
+                                    v_all.data() + static_cast<std::size_t>(t) * kv_dim, kv_dim * sizeof(float));
+                        if (simulate_fp8_kv && cfg.dsa.fp8_kv_cache && cfg.head_dim == 256u) {
+                            for (std::uint32_t kh = 0u; kh < kv_heads; ++kh) {
+                                const std::size_t off = (static_cast<std::size_t>(lslot) * kv_heads + kh) * cfg.head_dim;
+                                simulate_fp8_kv_row(rank_k[r], off, cfg.head_dim);
+                                simulate_fp8_kv_row(rank_v[r], off, cfg.head_dim);
+                            }
+                        }
+                    }
+
+                    if (has_indexer) {
+                        const auto& idx = a.indexer;
+                        std::vector<float> dk(static_cast<std::size_t>(rows) * cfg.dsa.head_dim);
+                        std::vector<float> dkn(static_cast<std::size_t>(rows) * cfg.dsa.head_dim);
+                        matmul_f32(min_in.data(), decode_host_mat(idx.wk).data(), dk.data(), rows, cfg.dsa.head_dim, D, true);
+                        layernorm_cpu(dk.data(), decode_host_vec(idx.k_norm_weight).data(),
+                                      decode_host_vec(idx.k_norm_bias).data(), dkn.data(), rows, cfg.dsa.head_dim, cfg.dsa.norm_eps);
+                        for (std::uint32_t t = 0u; t < rows; ++t) {
+                            if (dcp_page_owner(t, dcp_world, dcp_page_size) != r) continue;
+                            const std::uint32_t lslot = dcp_local_slot(t, dcp_world, dcp_page_size);
+                            std::memcpy(rank_dsa_k[r].data() + static_cast<std::size_t>(lslot) * cfg.dsa.head_dim,
+                                        dkn.data() + static_cast<std::size_t>(t) * cfg.dsa.head_dim,
+                                        cfg.dsa.head_dim * sizeof(float));
+                        }
+                        if (r == 0u) {
+                            std::vector<float> qn(static_cast<std::size_t>(rows) * D);
+                            dq_all.assign(static_cast<std::size_t>(rows) * cfg.dsa.n_heads * cfg.dsa.head_dim, 0.0f);
+                            dw_all.assign(static_cast<std::size_t>(rows) * cfg.dsa.n_heads, 0.0f);
+                            layernorm_cpu(min_in.data(), decode_host_vec(idx.q_input_norm_weight).data(),
+                                          decode_host_vec(idx.q_input_norm_bias).data(), qn.data(), rows, D, cfg.dsa.norm_eps);
+                            matmul_f32(qn.data(), decode_host_mat(idx.wq_b).data(), dq_all.data(), rows, cfg.dsa.n_heads * cfg.dsa.head_dim, D, true);
+                            matmul_f32(min_in.data(), decode_host_mat(idx.weights_proj).data(), dw_all.data(), rows, cfg.dsa.n_heads, D, true);
+                        }
+                    }
+                }
+
+                // Exact distributed DSA Top-K across page-sharded ranks.
+                const std::uint32_t topk = std::min(cfg.dsa.topk, rows);
+                std::vector<std::vector<std::int32_t>> rank_owned_slots;
+                std::vector<std::vector<std::uint32_t>> rank_owned_counts;
+                if (has_indexer) {
+                    dsa_dcp_distributed_topk_cpu(
+                        dq_all.data(), dw_all.data(), rank_dsa_k,
+                        0u, rows, cfg.dsa.n_heads, cfg.dsa.head_dim, topk,
+                        dcp_world, dcp_page_size, rank_owned_slots, rank_owned_counts);
+                }
+
+                // Partial 16Q Attention (O_r, lse_r) strictly over each rank's owned local slots.
+                std::vector<std::vector<float>> rank_partial_o(
+                    dcp_world, std::vector<float>(static_cast<std::size_t>(rows) * full_q_dim, 0.0f));
+                std::vector<std::vector<float>> rank_partial_lse(
+                    dcp_world, std::vector<float>(static_cast<std::size_t>(rows) * full_q_heads,
+                                                  -std::numeric_limits<float>::infinity()));
+                const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+                for (std::uint32_t r = 0u; r < dcp_world; ++r) {
+                    for (std::uint32_t t = 0u; t < rows; ++t) {
+                        const std::uint32_t cnt = has_indexer
+                            ? rank_owned_counts[r][t]
+                            : dcp_local_valid_len(t + 1u, r, dcp_world, dcp_page_size);
+                        if (cnt == 0u) continue;
+                        for (std::uint32_t qh = 0u; qh < full_q_heads; ++qh) {
+                            const std::uint32_t kh = (qh * kv_heads) / full_q_heads;
+                            const float* qp = full_q.data() + (static_cast<std::size_t>(t) * full_q_heads + qh) * cfg.head_dim;
+                            std::vector<float> logits_m(cnt, 0.0f);
+                            float max_l = -std::numeric_limits<float>::infinity();
+                            for (std::uint32_t m = 0u; m < cnt; ++m) {
+                                const std::uint32_t ls = has_indexer
+                                    ? static_cast<std::uint32_t>(rank_owned_slots[r][static_cast<std::size_t>(t) * topk + m])
+                                    : m;
+                                const float* kp = rank_k[r].data() + (static_cast<std::size_t>(ls) * kv_heads + kh) * cfg.head_dim;
+                                float dot = 0.0f;
+                                for (std::uint32_t d = 0u; d < cfg.head_dim; ++d) dot += qp[d] * kp[d];
+                                logits_m[m] = dot * scale;
+                                max_l = std::max(max_l, logits_m[m]);
+                            }
+                            float sum_e = 0.0f;
+                            for (std::uint32_t m = 0u; m < cnt; ++m) {
+                                logits_m[m] = std::exp(logits_m[m] - max_l);
+                                sum_e += logits_m[m];
+                            }
+                            float* op = rank_partial_o[r].data() + (static_cast<std::size_t>(t) * full_q_heads + qh) * cfg.head_dim;
+                            for (std::uint32_t m = 0u; m < cnt; ++m) {
+                                const float p = logits_m[m] / sum_e;
+                                const std::uint32_t ls = has_indexer
+                                    ? static_cast<std::uint32_t>(rank_owned_slots[r][static_cast<std::size_t>(t) * topk + m])
+                                    : m;
+                                const float* vp = rank_v[r].data() + (static_cast<std::size_t>(ls) * kv_heads + kh) * cfg.head_dim;
+                                for (std::uint32_t d = 0u; d < cfg.head_dim; ++d) op[d] += p * vp[d];
+                            }
+                            rank_partial_lse[r][static_cast<std::size_t>(t) * full_q_heads + qh] =
+                                max_l + std::log(sum_e);
+                        }
+                    }
+                }
+
+                // Exact Online-Softmax LSE Reduce-Scatter onto each rank's owned local Q heads -> wo.
+                std::vector<std::vector<float>> rank_local_attn;
+                dcp_online_softmax_lse_merge_cpu(
+                    rank_partial_o, rank_partial_lse, rows, full_q_heads, cfg.head_dim, dcp_world,
+                    rank_local_attn);
+                for (std::size_t r = 0u; r < tp_size; ++r) {
+                    const auto& a = ranks[r].blocks[bi].attn;
+                    const std::uint32_t q_dim = ranks[r].tp.local_attn_heads * cfg.head_dim;
+                    matmul_f32(rank_local_attn[r].data(), decode_host_mat(a.wo).data(), mixer_out[r].data(), rows, D, q_dim, true);
+                }
+            } else {
             for (std::size_t r = 0u; r < tp_size; ++r) {
                 const auto& a = ranks[r].blocks[bi].attn;
                 const auto& tp = ranks[r].tp;
@@ -940,6 +1500,7 @@ Result<std::vector<float>> forward_sharded_cpu(
                     }
                 }
                 matmul_f32(attn_out.data(), decode_host_mat(a.wo).data(), mixer_out[r].data(), rows, D, q_dim, true);
+            }
             }
             all_reduce_rank_buffers(mixer_out);
             for (std::size_t r = 0u; r < tp_size; ++r) {

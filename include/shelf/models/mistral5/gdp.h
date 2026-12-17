@@ -46,6 +46,29 @@ hipError_t launch_gdp_recurrence(
     std::uint32_t qk_head_dim,
     std::uint32_t v_head_dim,
     std::uint32_t num_householder,
+    hipStream_t stream,
+    float* wy_workspace = nullptr,
+    std::size_t wy_workspace_floats = 0u);
+
+// S3-B: Wave32 register-resident GDP decode with inline strict-FP32 gates
+// (decay = exp(-exp(A_log) * softplus(dec + dt_bias)), beta = sigmoid(beta_logits)).
+hipError_t launch_gdp_decode_fused_gates(
+    const bf16_t* q,
+    const bf16_t* k,
+    const bf16_t* v,
+    const bf16_t* decay_logits,
+    const bf16_t* beta_logits,
+    const float* a_log,
+    const float* dt_bias,
+    float* ssm_state,
+    bf16_t* output,
+    std::uint32_t rows,
+    std::uint32_t num_heads,
+    std::uint32_t qk_head_dim,
+    std::uint32_t v_head_dim,
+    std::uint32_t num_householder,
+    bool has_lower_bound,
+    float lower_bound,
     hipStream_t stream);
 
 hipError_t launch_gdp_mamba2_gated_rmsnorm(

@@ -21,6 +21,8 @@ namespace shelf::mistral5 {
 inline constexpr std::uint32_t kFp8KvRowBytes = 528u;
 inline constexpr std::uint32_t kFp8KvGroupSize = 128u;
 inline constexpr std::uint32_t kMaxTpRanks = 4u;
+inline constexpr std::uint32_t kMaxLogitsChunkRows = 16u;
+inline constexpr std::uint32_t kGdpWyChunkTokens = 16u;
 
 struct DeviceMatrix {
     void* data = nullptr;
@@ -178,7 +180,9 @@ struct RankDeviceWeights {
 
 struct RankStatePool {
     std::uint32_t max_seq_len = 0u;
+    std::uint32_t local_max_seq_len = 0u;
     std::uint32_t seq_len = 0u;
+    DcpPagePlan dcp{};
     bool fp8_kv_cache = false;
     bool fp8_indexer = false;
     std::uint32_t kv_row_bytes = 0u;
@@ -200,6 +204,9 @@ struct RankStatePool {
 
 struct RankWorkspace {
     std::uint32_t max_batch_rows = 0u;
+    std::uint32_t dsa_score_rows = 0u;
+    std::uint32_t dsa_score_stride = 0u;
+    std::uint32_t logits_max_rows = 0u;
     float* residual_streams = nullptr;
     bf16_t* mixer_in = nullptr;
     bf16_t* mixer_out = nullptr;
@@ -220,6 +227,8 @@ struct RankWorkspace {
     float* gdp_beta = nullptr;
     bf16_t* gdp_rec_out = nullptr;
     bf16_t* gdp_norm_out = nullptr;
+    float* gdp_wy_workspace = nullptr;
+    std::size_t gdp_wy_workspace_floats = 0u;
 
     bf16_t* attn_q = nullptr;
     bf16_t* attn_k = nullptr;
@@ -233,6 +242,16 @@ struct RankWorkspace {
     float* dsa_scores = nullptr;
     std::int32_t* dsa_topk_indices = nullptr;
     std::uint32_t* dsa_topk_counts = nullptr;
+
+    // S3-F DCP scratch buffers (allocated when dcp.enabled == true).
+    bf16_t* dcp_attn_q_full = nullptr;
+    float* dcp_partial_o = nullptr;
+    float* dcp_partial_lse = nullptr;
+    float* dcp_local_topk_scores = nullptr;
+    std::int32_t* dcp_local_topk_pos = nullptr;
+    std::uint32_t* dcp_local_topk_counts = nullptr;
+    std::int32_t* dcp_owned_local_slots = nullptr;
+    std::uint32_t* dcp_owned_counts = nullptr;
 
     bf16_t* dense_mid = nullptr;
     bf16_t* shared_mid = nullptr;
@@ -279,8 +298,12 @@ struct RankResidency {
     int device_id = 0;
     std::uint32_t tp_rank = 0u;
     TpShardPlan tp{};
+    DcpPagePlan dcp{};
     std::unique_ptr<gpu::GpuArena> arena;
     hipStream_t stream = nullptr;
+    hipStream_t aux_stream = nullptr;
+    hipEvent_t aux_start_ev = nullptr;
+    hipEvent_t aux_done_ev = nullptr;
     RankDeviceWeights weights{};
     RankStatePool state{};
     RankWorkspace ws{};
@@ -293,15 +316,33 @@ struct ResidencyOptions {
     std::size_t arena_bytes_per_rank = 0u;
     bool force_bf16_kv = false;
     bool validate_qscales = true;
+    DcpMode dcp_mode = DcpMode::Auto;
+    std::uint32_t dcp_page_size = kDcpPageSize;
 };
 
 struct Residency {
     Mistral5Config config{};
     std::uint32_t tp_size = 1u;
+    bool dcp_enabled = false;
+    std::uint32_t dcp_page_size = kDcpPageSize;
     std::vector<RankResidency> ranks;
     bool p2p_enabled = false;
     std::vector<bf16_t*> p2p_comm_bufs;
     std::vector<bf16_t*> host_reduce_staging;
+
+    // S3-F DCP cross-rank staging buffers (allocated when dcp_enabled).
+    std::vector<bf16_t*> dcp_p2p_q_bufs;
+    std::vector<float*> dcp_p2p_o_bufs;
+    std::vector<float*> dcp_p2p_lse_bufs;
+    std::vector<bf16_t*> dcp_host_q_staging;
+    std::vector<float*> dcp_host_o_staging;
+    std::vector<float*> dcp_host_lse_staging;
+    std::vector<float*> dcp_host_topk_scores;
+    std::vector<std::int32_t*> dcp_host_topk_pos;
+    std::vector<std::uint32_t*> dcp_host_topk_counts;
+    std::vector<std::int32_t*> dcp_host_owned_slots;
+    std::vector<std::uint32_t*> dcp_host_owned_counts;
+
     CheckpointLoadStats load_stats{};
 
     static Result<std::unique_ptr<Residency>> load(
@@ -313,11 +354,38 @@ struct Residency {
     Status shutdown() noexcept;
 };
 
+struct RankVramBreakdown {
+    std::size_t weight_bytes = 0u;
+    std::size_t gdp_state_bytes = 0u;
+    std::size_t kv_cache_bytes = 0u;
+    std::size_t dsa_indexer_bytes = 0u;
+    std::size_t workspace_bytes = 0u;
+    std::size_t total_bytes = 0u;
+    double kv_dsa_bytes_per_token_per_rank = 0.0;
+    bool dcp_enabled = false;
+    std::uint32_t dcp_world = 1u;
+    std::uint32_t local_max_seq_len = 0u;
+    std::uint32_t num_concurrent_requests = 1u;
+};
+
+RankVramBreakdown estimate_rank_vram_breakdown(
+    const Mistral5Config& config,
+    const TpShardPlan& tp,
+    std::uint32_t max_seq_len,
+    std::uint32_t max_batch_rows,
+    bool force_bf16_kv,
+    DcpMode dcp_mode = DcpMode::Auto,
+    std::uint32_t num_concurrent_requests = 1u,
+    bool include_mtp_kv = false,
+    std::uint32_t dcp_page_size = kDcpPageSize);
+
 std::size_t estimate_rank_vram_bytes(
     const Mistral5Config& config,
     const TpShardPlan& tp,
     std::uint32_t max_seq_len,
     std::uint32_t max_batch_rows,
-    bool force_bf16_kv);
+    bool force_bf16_kv,
+    DcpMode dcp_mode = DcpMode::Auto,
+    std::uint32_t num_concurrent_requests = 1u);
 
 }

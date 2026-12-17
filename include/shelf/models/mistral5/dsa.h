@@ -16,7 +16,10 @@ hipError_t launch_kv_write_fp8(
     std::uint32_t base_pos,
     std::uint32_t rows,
     std::uint32_t num_kv_heads,
-    hipStream_t stream);
+    hipStream_t stream,
+    std::uint32_t dcp_rank = 0u,
+    std::uint32_t dcp_world = 1u,
+    std::uint32_t dcp_page_size = kDcpPageSize);
 
 hipError_t launch_kv_write_bf16(
     const bf16_t* k,
@@ -27,7 +30,10 @@ hipError_t launch_kv_write_bf16(
     std::uint32_t rows,
     std::uint32_t num_kv_heads,
     std::uint32_t head_dim,
-    hipStream_t stream);
+    hipStream_t stream,
+    std::uint32_t dcp_rank = 0u,
+    std::uint32_t dcp_world = 1u,
+    std::uint32_t dcp_page_size = kDcpPageSize);
 
 hipError_t launch_dsa_k_write_fp8(
     const bf16_t* k_normed,
@@ -36,7 +42,10 @@ hipError_t launch_dsa_k_write_fp8(
     std::uint32_t base_pos,
     std::uint32_t rows,
     std::uint32_t head_dim,
-    hipStream_t stream);
+    hipStream_t stream,
+    std::uint32_t dcp_rank = 0u,
+    std::uint32_t dcp_world = 1u,
+    std::uint32_t dcp_page_size = kDcpPageSize);
 
 hipError_t launch_dsa_k_write_bf16(
     const bf16_t* k_normed,
@@ -44,7 +53,10 @@ hipError_t launch_dsa_k_write_bf16(
     std::uint32_t base_pos,
     std::uint32_t rows,
     std::uint32_t head_dim,
-    hipStream_t stream);
+    hipStream_t stream,
+    std::uint32_t dcp_rank = 0u,
+    std::uint32_t dcp_world = 1u,
+    std::uint32_t dcp_page_size = kDcpPageSize);
 
 hipError_t launch_dsa_scores(
     const bf16_t* q,
@@ -57,10 +69,13 @@ hipError_t launch_dsa_scores(
     std::uint32_t base_pos,
     std::uint32_t rows,
     std::uint32_t total_len,
-    std::uint32_t max_seq_len,
+    std::uint32_t score_stride,
     std::uint32_t n_heads,
     std::uint32_t head_dim,
-    hipStream_t stream);
+    hipStream_t stream,
+    std::uint32_t dcp_rank = 0u,
+    std::uint32_t dcp_world = 1u,
+    std::uint32_t dcp_page_size = kDcpPageSize);
 
 hipError_t launch_dsa_topk(
     const float* scores,
@@ -68,9 +83,13 @@ hipError_t launch_dsa_topk(
     std::uint32_t* topk_counts,
     std::uint32_t base_pos,
     std::uint32_t rows,
-    std::uint32_t max_seq_len,
+    std::uint32_t score_stride,
     std::uint32_t topk,
-    hipStream_t stream);
+    hipStream_t stream,
+    float* topk_scores_out = nullptr,
+    std::uint32_t dcp_rank = 0u,
+    std::uint32_t dcp_world = 1u,
+    std::uint32_t dcp_page_size = kDcpPageSize);
 
 hipError_t launch_sparse_mqa_attention(
     const bf16_t* q,
@@ -88,6 +107,11 @@ hipError_t launch_sparse_mqa_attention(
     std::uint32_t num_q_heads,
     std::uint32_t num_kv_heads,
     std::uint32_t head_dim,
-    hipStream_t stream);
+    hipStream_t stream,
+    float* partial_o_f32 = nullptr,
+    float* partial_lse_f32 = nullptr,
+    std::uint32_t dcp_rank = 0u,
+    std::uint32_t dcp_world = 1u,
+    std::uint32_t dcp_page_size = kDcpPageSize);
 
 }

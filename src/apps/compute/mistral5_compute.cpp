@@ -51,6 +51,7 @@ void print_usage(FILE* f) {
         "  --device LIST            Comma-separated GPU indices (TP=1/2/4)\n"
         "  --max-seq-len N          Maximum sequence length (default: 4096)\n"
         "  --kv-cache-dtype MODE    auto|fp8|bf16 (default: auto)\n"
+        "  --dcp MODE               auto|on|off Decode Context Parallelism (default: auto)\n"
         "  --arena-gib G            Fixed VRAM arena per rank in GiB (0=auto)\n"
         "  --input-ids-file PATH    Prompt token IDs file (single request)\n"
         "  --new-tokens N           Number of tokens to generate (default: 32)\n"
@@ -154,6 +155,8 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
                 {"active_requests", 0},
                 {"queued_requests", 0},
                 {"tp_size", exec.residency().tp_size},
+                {"dcp_enabled", exec.residency().dcp_enabled},
+                {"dcp_page_size", exec.residency().dcp_page_size},
                 {"p2p_enabled", exec.residency().p2p_enabled},
                 {"arena_used_bytes", total_arena_used},
                 {"arena_capacity_bytes", total_arena_cap},
@@ -328,6 +331,7 @@ int compute(int argc, char** argv) {
     std::string input_ids_file;
     std::string dump_logits_path;
     std::string kv_dtype = "auto";
+    std::string dcp_arg = "auto";
     std::uint32_t max_seq_len = 4096u;
     std::uint32_t new_tokens = 32u;
     float arena_gib = 0.0f;
@@ -379,6 +383,10 @@ int compute(int argc, char** argv) {
             const char* v = need("--kv-cache-dtype");
             if (v == nullptr) return 2;
             kv_dtype = v;
+        } else if (arg == "--dcp") {
+            const char* v = need("--dcp");
+            if (v == nullptr) return 2;
+            dcp_arg = v;
         } else if (arg == "--max-seq-len") {
             const char* v = need("--max-seq-len");
             if (v == nullptr || !parse_u32(v, max_seq_len) || max_seq_len == 0u) return 2;
@@ -461,6 +469,12 @@ int compute(int argc, char** argv) {
         }
     }
 
+    auto dcp_mode_res = parse_dcp_mode(dcp_arg);
+    if (!dcp_mode_res.ok()) {
+        std::fprintf(stderr, "%s\n", dcp_mode_res.status().message().c_str());
+        return 2;
+    }
+
     ResidencyOptions ropts{};
     ropts.devices = devices;
     ropts.max_seq_len = max_seq_len;
@@ -469,6 +483,7 @@ int compute(int argc, char** argv) {
         ? static_cast<std::size_t>(arena_gib * 1024.0 * 1024.0 * 1024.0)
         : 0u;
     ropts.force_bf16_kv = (kv_dtype == "bf16");
+    ropts.dcp_mode = dcp_mode_res.value();
 
     auto res = Residency::load(model_dir, ropts);
     if (!res.ok()) {

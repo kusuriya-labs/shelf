@@ -51,6 +51,28 @@ hipError_t launch_wr_write(
     std::uint32_t num_streams,
     hipStream_t stream);
 
+// S3-A1: Single-pass LDS-fused WideResidual Write(R, update [+ extra_update])
+// + Read1 + RMSNorm (+ optional Read2 + RMSNorm for Shortcut MoE).
+// If `update == nullptr`, skips the write and performs fused single/dual Read + RMSNorm.
+hipError_t launch_wr_write_fused_read_rms(
+    float* residual_streams,
+    const bf16_t* update,
+    const bf16_t* extra_update,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    const float* read1_logit,
+    const bf16_t* norm1_weight,
+    bf16_t* read1_out,
+    const float* read2_logit,
+    const bf16_t* norm2_weight,
+    bf16_t* read2_out,
+    std::uint32_t rows,
+    std::uint32_t dim,
+    std::uint32_t num_streams,
+    float eps,
+    hipStream_t stream);
+
 hipError_t launch_rmsnorm_bf16(
     const bf16_t* input,
     const bf16_t* weight,

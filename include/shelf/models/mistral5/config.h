@@ -44,6 +44,97 @@ enum class MatrixStorageFormat : std::uint8_t {
     Int8W32 = 2u,
 };
 
+enum class DcpMode : std::uint8_t {
+    Auto = 0u,
+    On = 1u,
+    Off = 2u,
+};
+
+inline constexpr std::uint32_t kDcpPageSize = 16u;
+
+struct DcpPagePlan {
+    bool enabled = false;
+    std::uint32_t dcp_world = 1u;
+    std::uint32_t dcp_rank = 0u;
+    std::uint32_t page_size = kDcpPageSize;
+    std::uint32_t global_max_seq_len = 0u;
+    std::uint32_t local_max_seq_len = 0u;
+    std::uint32_t local_max_pages = 0u;
+};
+
+constexpr bool resolve_dcp_enabled(DcpMode mode, std::uint32_t tp_size) noexcept {
+    if (tp_size < 2u) return false;
+    return mode != DcpMode::Off;
+}
+
+constexpr std::uint32_t dcp_page_owner(
+    std::uint32_t global_pos,
+    std::uint32_t dcp_world,
+    std::uint32_t page_size = kDcpPageSize) noexcept {
+    if (dcp_world <= 1u) return 0u;
+    const std::uint32_t page_id = global_pos / page_size;
+    return page_id % dcp_world;
+}
+
+constexpr std::uint32_t dcp_local_page_id(
+    std::uint32_t global_pos,
+    std::uint32_t dcp_world,
+    std::uint32_t page_size = kDcpPageSize) noexcept {
+    const std::uint32_t page_id = global_pos / page_size;
+    return dcp_world <= 1u ? page_id : (page_id / dcp_world);
+}
+
+constexpr std::uint32_t dcp_local_slot(
+    std::uint32_t global_pos,
+    std::uint32_t dcp_world,
+    std::uint32_t page_size = kDcpPageSize) noexcept {
+    if (dcp_world <= 1u) return global_pos;
+    const std::uint32_t page_id = global_pos / page_size;
+    const std::uint32_t offset = global_pos % page_size;
+    return (page_id / dcp_world) * page_size + offset;
+}
+
+constexpr std::uint32_t dcp_global_pos(
+    std::uint32_t local_slot,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t page_size = kDcpPageSize) noexcept {
+    if (dcp_world <= 1u) return local_slot;
+    const std::uint32_t local_page = local_slot / page_size;
+    const std::uint32_t offset = local_slot % page_size;
+    return (local_page * dcp_world + dcp_rank) * page_size + offset;
+}
+
+constexpr std::uint32_t dcp_local_valid_len(
+    std::uint32_t global_valid_len,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t page_size = kDcpPageSize) noexcept {
+    if (dcp_world <= 1u || global_valid_len == 0u) return global_valid_len;
+    const std::uint32_t last_pos = global_valid_len - 1u;
+    const std::uint32_t global_page = last_pos / page_size;
+    const std::uint32_t off = last_pos % page_size;
+    const std::uint32_t full_cycles = global_page / dcp_world;
+    const std::uint32_t rem_pages = global_page % dcp_world;
+    if (dcp_rank < rem_pages) {
+        return (full_cycles + 1u) * page_size;
+    }
+    if (dcp_rank == rem_pages) {
+        return full_cycles * page_size + off + 1u;
+    }
+    return full_cycles * page_size;
+}
+
+constexpr std::uint32_t dcp_local_max_seq_len(
+    std::uint32_t global_max_seq_len,
+    std::uint32_t dcp_world,
+    std::uint32_t page_size = kDcpPageSize) noexcept {
+    if (dcp_world <= 1u || global_max_seq_len == 0u) return global_max_seq_len;
+    const std::uint32_t total_pages = (global_max_seq_len + page_size - 1u) / page_size;
+    const std::uint32_t local_pages = (total_pages + dcp_world - 1u) / dcp_world;
+    return local_pages * page_size;
+}
+
 struct Exl3ProfileSummary {
     bool detected = false;
     float routed_w1_bpw = 0.0f;
@@ -222,5 +313,12 @@ Result<TpShardPlan> plan_tp_sharding(
     const Mistral5Config& config,
     std::uint32_t tp_size,
     std::uint32_t tp_rank);
+Result<DcpPagePlan> plan_dcp_sharding(
+    std::uint32_t tp_size,
+    std::uint32_t tp_rank,
+    std::uint32_t max_seq_len,
+    DcpMode dcp_mode = DcpMode::Auto,
+    std::uint32_t page_size = kDcpPageSize);
+Result<DcpMode> parse_dcp_mode(const std::string& text);
 
 }

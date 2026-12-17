@@ -198,11 +198,13 @@ std::uint32_t round_up_u32(std::uint32_t v, std::uint32_t m) noexcept {
 Status allocate_state_pool(
     const Mistral5Config& cfg,
     const TpShardPlan& tp,
+    const DcpPagePlan& dcp,
     gpu::GpuArena& arena,
-    std::uint32_t max_seq_len,
     bool force_bf16_kv,
     RankStatePool& pool) {
-    pool.max_seq_len = max_seq_len;
+    pool.dcp = dcp;
+    pool.max_seq_len = dcp.global_max_seq_len;
+    pool.local_max_seq_len = dcp.local_max_seq_len;
     pool.seq_len = 0u;
     pool.fp8_kv_cache = cfg.dsa.enabled && cfg.dsa.fp8_kv_cache && !force_bf16_kv && (cfg.head_dim == 256u);
     pool.fp8_indexer = cfg.dsa.enabled && cfg.dsa.fp8_indexer && ((cfg.dsa.head_dim % 32u) == 0u);
@@ -238,7 +240,8 @@ Status allocate_state_pool(
     }
 
     if (cfg.num_attn_layers > 0u) {
-        const std::size_t kv_tokens = static_cast<std::size_t>(max_seq_len) * tp.local_attn_kv_heads;
+        const std::size_t local_slots = pool.local_max_seq_len;
+        const std::size_t kv_tokens = local_slots * tp.local_attn_kv_heads;
         if (pool.fp8_kv_cache) {
             pool.mqa_kv_fp8.resize(cfg.num_attn_layers, nullptr);
             for (std::uint32_t i = 0u; i < cfg.num_attn_layers; ++i) {
@@ -263,9 +266,9 @@ Status allocate_state_pool(
                 pool.dsa_k_fp8.resize(cfg.num_attn_layers, nullptr);
                 pool.dsa_k_fp8_scales.resize(cfg.num_attn_layers, nullptr);
                 for (std::uint32_t i = 0u; i < cfg.num_attn_layers; ++i) {
-                    auto dk = alloc_typed<std::uint8_t>(arena, static_cast<std::size_t>(max_seq_len) * cfg.dsa.head_dim);
+                    auto dk = alloc_typed<std::uint8_t>(arena, local_slots * cfg.dsa.head_dim);
                     if (!dk.ok()) return dk.status();
-                    auto ds = alloc_typed<float>(arena, max_seq_len);
+                    auto ds = alloc_typed<float>(arena, local_slots);
                     if (!ds.ok()) return ds.status();
                     pool.dsa_k_fp8[i] = dk.value();
                     pool.dsa_k_fp8_scales[i] = ds.value();
@@ -273,7 +276,7 @@ Status allocate_state_pool(
             } else {
                 pool.dsa_k_bf16.resize(cfg.num_attn_layers, nullptr);
                 for (std::uint32_t i = 0u; i < cfg.num_attn_layers; ++i) {
-                    auto dk = alloc_typed<bf16_t>(arena, static_cast<std::size_t>(max_seq_len) * cfg.dsa.head_dim);
+                    auto dk = alloc_typed<bf16_t>(arena, local_slots * cfg.dsa.head_dim);
                     if (!dk.ok()) return dk.status();
                     pool.dsa_k_bf16[i] = dk.value();
                 }
@@ -283,17 +286,51 @@ Status allocate_state_pool(
     return Status::make_ok();
 }
 
+std::uint32_t compute_dsa_score_rows(std::uint32_t max_batch_rows, std::uint32_t score_stride) noexcept {
+    if (score_stride <= 65536u) return max_batch_rows;
+    // Keep DSA score buffer bounded to <= 8 MiB per rank even at 512Ki-1Mi contexts.
+    constexpr std::size_t kMaxScoreFloats = 2u * 1024u * 1024u;
+    const std::uint32_t cap = static_cast<std::uint32_t>(
+        std::max<std::size_t>(1u, kMaxScoreFloats / std::max<std::uint32_t>(1u, score_stride)));
+    return std::min(max_batch_rows, cap);
+}
+
+std::uint32_t compute_logits_max_rows(std::uint32_t max_batch_rows, std::uint32_t local_vocab_size) noexcept {
+    if (local_vocab_size < 32768u) return max_batch_rows;
+    return std::min(max_batch_rows, kMaxLogitsChunkRows);
+}
+
+std::size_t compute_gdp_wy_workspace_floats(
+    const Mistral5Config& cfg,
+    const TpShardPlan& tp,
+    std::uint32_t max_batch_rows) noexcept {
+    if (!cfg.gdp.enabled || tp.local_gdp_v_heads == 0u) return 0u;
+    const std::size_t num_chunks = (max_batch_rows + kGdpWyChunkTokens - 1u) / kGdpWyChunkTokens;
+    const std::size_t L = static_cast<std::size_t>(kGdpWyChunkTokens) * cfg.gdp.num_householder;
+    const std::size_t dk = cfg.gdp.qk_head_dim;
+    const std::size_t dv = cfg.gdp.v_head_dim;
+    // Per (chunk, head): W[L, dk] + K_dec[L, dk] + U[L, dv] + Q_dec[C, dk] + M[C, L] + chunk_decay[1]
+    const std::size_t per_chunk_head =
+        L * dk + L * dk + L * dv + static_cast<std::size_t>(kGdpWyChunkTokens) * dk +
+        static_cast<std::size_t>(kGdpWyChunkTokens) * L + 16u;
+    return num_chunks * tp.local_gdp_v_heads * per_chunk_head;
+}
+
 Status allocate_workspace(
     const Mistral5Config& cfg,
     const TpShardPlan& tp,
+    const DcpPagePlan& dcp,
     gpu::GpuArena& arena,
-    std::uint32_t max_seq_len,
     std::uint32_t max_batch_rows,
     RankWorkspace& ws) {
     ws.max_batch_rows = max_batch_rows;
     const std::size_t M = max_batch_rows;
     const std::size_t D = cfg.dim;
     const std::size_t S = cfg.num_streams();
+    const std::uint32_t score_stride = dcp.enabled ? dcp.local_max_seq_len : dcp.global_max_seq_len;
+    ws.dsa_score_stride = score_stride;
+    ws.dsa_score_rows = compute_dsa_score_rows(max_batch_rows, score_stride);
+    ws.logits_max_rows = compute_logits_max_rows(max_batch_rows, tp.local_vocab_size);
 
     auto alloc_f = [&](std::size_t n, float*& out) -> Status {
         auto r = alloc_typed<float>(arena, n);
@@ -347,6 +384,10 @@ Status allocate_workspace(
         st = alloc_f(M * vh * cfg.gdp.num_householder, ws.gdp_beta); if (!st.ok()) return st;
         st = alloc_b(M * od, ws.gdp_rec_out); if (!st.ok()) return st;
         st = alloc_b(M * od, ws.gdp_norm_out); if (!st.ok()) return st;
+        ws.gdp_wy_workspace_floats = compute_gdp_wy_workspace_floats(cfg, tp, max_batch_rows);
+        if (ws.gdp_wy_workspace_floats > 0u) {
+            st = alloc_f(ws.gdp_wy_workspace_floats, ws.gdp_wy_workspace); if (!st.ok()) return st;
+        }
     }
 
     if (cfg.num_attn_layers > 0u) {
@@ -356,16 +397,29 @@ Status allocate_workspace(
         st = alloc_b(M * kvd, ws.attn_k); if (!st.ok()) return st;
         st = alloc_b(M * kvd, ws.attn_v); if (!st.ok()) return st;
         st = alloc_b(M * qd, ws.attn_out); if (!st.ok()) return st;
+        const std::size_t topk = std::min<std::size_t>(cfg.dsa.topk, dcp.global_max_seq_len);
         if (cfg.dsa.enabled) {
             st = alloc_b(M * D, ws.dsa_q_normed); if (!st.ok()) return st;
             st = alloc_b(M * cfg.dsa.n_heads * cfg.dsa.head_dim, ws.dsa_q); if (!st.ok()) return st;
             st = alloc_b(M * cfg.dsa.head_dim, ws.dsa_k); if (!st.ok()) return st;
             st = alloc_b(M * cfg.dsa.head_dim, ws.dsa_k_normed); if (!st.ok()) return st;
             st = alloc_b(M * cfg.dsa.n_heads, ws.dsa_weights); if (!st.ok()) return st;
-            st = alloc_f(M * max_seq_len, ws.dsa_scores); if (!st.ok()) return st;
-            const std::size_t topk = std::min<std::size_t>(cfg.dsa.topk, max_seq_len);
+            st = alloc_f(static_cast<std::size_t>(ws.dsa_score_rows) * ws.dsa_score_stride, ws.dsa_scores); if (!st.ok()) return st;
             st = alloc_i(M * topk, ws.dsa_topk_indices); if (!st.ok()) return st;
             st = alloc_u(M, ws.dsa_topk_counts); if (!st.ok()) return st;
+        }
+        if (dcp.enabled) {
+            const std::size_t full_qd = static_cast<std::size_t>(cfg.n_heads) * cfg.head_dim;
+            st = alloc_b(M * full_qd, ws.dcp_attn_q_full); if (!st.ok()) return st;
+            st = alloc_f(M * full_qd, ws.dcp_partial_o); if (!st.ok()) return st;
+            st = alloc_f(M * cfg.n_heads, ws.dcp_partial_lse); if (!st.ok()) return st;
+            if (cfg.dsa.enabled) {
+                st = alloc_f(M * topk, ws.dcp_local_topk_scores); if (!st.ok()) return st;
+                st = alloc_i(M * topk, ws.dcp_local_topk_pos); if (!st.ok()) return st;
+                st = alloc_u(M, ws.dcp_local_topk_counts); if (!st.ok()) return st;
+                st = alloc_i(M * topk, ws.dcp_owned_local_slots); if (!st.ok()) return st;
+                st = alloc_u(M, ws.dcp_owned_counts); if (!st.ok()) return st;
+            }
         }
     }
 
@@ -466,7 +520,7 @@ Status allocate_workspace(
 
     st = alloc_i(M, ws.token_ids); if (!st.ok()) return st;
     st = alloc_b(M * D, ws.final_hidden); if (!st.ok()) return st;
-    st = alloc_f(M * tp.local_vocab_size, ws.logits_f32); if (!st.ok()) return st;
+    st = alloc_f(static_cast<std::size_t>(ws.logits_max_rows) * tp.local_vocab_size, ws.logits_f32); if (!st.ok()) return st;
     st = alloc_b(M * std::max<std::size_t>(D, cfg.moe.expert_latent_dim), ws.tp_reduce_buf); if (!st.ok()) return st;
     st = alloc_f(M, ws.tp_argmax_vals); if (!st.ok()) return st;
     st = alloc_i(M, ws.tp_argmax_ids); if (!st.ok()) return st;
@@ -489,13 +543,29 @@ std::size_t estimate_int8_w32_matrix_bytes(std::size_t rows, std::size_t cols) n
 
 }
 
-std::size_t estimate_rank_vram_bytes(
+RankVramBreakdown estimate_rank_vram_breakdown(
     const Mistral5Config& config,
     const TpShardPlan& tp,
     std::uint32_t max_seq_len,
     std::uint32_t max_batch_rows,
-    bool force_bf16_kv) {
-    std::size_t bytes = 0u;
+    bool force_bf16_kv,
+    DcpMode dcp_mode,
+    std::uint32_t num_concurrent_requests,
+    bool include_mtp_kv,
+    std::uint32_t dcp_page_size) {
+    RankVramBreakdown out{};
+    const std::uint32_t conc = std::max(1u, num_concurrent_requests);
+    const std::uint32_t page_sz = (dcp_page_size > 0u && (dcp_page_size & (dcp_page_size - 1u)) == 0u)
+        ? dcp_page_size
+        : kDcpPageSize;
+    out.dcp_enabled = resolve_dcp_enabled(dcp_mode, tp.tp_size);
+    out.dcp_world = out.dcp_enabled ? tp.tp_size : 1u;
+    out.local_max_seq_len = out.dcp_enabled
+        ? dcp_local_max_seq_len(max_seq_len, out.dcp_world, page_sz)
+        : max_seq_len;
+    out.num_concurrent_requests = conc;
+
+    std::size_t w_bytes = 0u;
     const std::size_t D = config.dim;
     const bool is_exl3 = config.exl3.detected || config.routed_expert_format == RoutedExpertFormat::Exl3Int8;
     const float trunk_bpw = (is_exl3 && config.exl3.trunk_bpw > 0.0f) ? config.exl3.trunk_bpw : (is_exl3 ? 6.0f : 16.0f);
@@ -503,17 +573,17 @@ std::size_t estimate_rank_vram_bytes(
     const float w2_bpw = (is_exl3 && config.exl3.routed_w2_bpw > 0.0f) ? config.exl3.routed_w2_bpw : w1_bpw;
 
     if (config.exl3.embed_format == MatrixStorageFormat::Int8W32) {
-        bytes += estimate_int8_w32_matrix_bytes(config.vocab_size, D);
+        w_bytes += estimate_int8_w32_matrix_bytes(config.vocab_size, D);
     } else {
-        bytes += static_cast<std::size_t>(config.vocab_size) * D * 2u;
+        w_bytes += static_cast<std::size_t>(config.vocab_size) * D * 2u;
     }
     if (config.exl3.lm_head_format == MatrixStorageFormat::Int8W32) {
-        bytes += estimate_int8_w32_matrix_bytes(tp.local_vocab_size, D);
+        w_bytes += estimate_int8_w32_matrix_bytes(tp.local_vocab_size, D);
     } else if (config.exl3.lm_head_format == MatrixStorageFormat::Exl3Int8) {
         const float h_bpw = config.exl3.lm_head_exl3_bpw > 0.0f ? config.exl3.lm_head_exl3_bpw : trunk_bpw;
-        bytes += estimate_exl3_matrix_bytes(tp.local_vocab_size, D, h_bpw);
+        w_bytes += estimate_exl3_matrix_bytes(tp.local_vocab_size, D, h_bpw);
     } else {
-        bytes += static_cast<std::size_t>(tp.local_vocab_size) * D * 2u;
+        w_bytes += static_cast<std::size_t>(tp.local_vocab_size) * D * 2u;
     }
 
     auto trunk_mat = [&](std::size_t rows, std::size_t cols) -> std::size_t {
@@ -526,69 +596,117 @@ std::size_t estimate_rank_vram_bytes(
             const std::size_t kd = qd * config.gdp.num_householder;
             const std::size_t od = static_cast<std::size_t>(tp.local_gdp_v_heads) * config.gdp.v_head_dim;
             const std::size_t vd = od * config.gdp.num_householder;
-            bytes += trunk_mat(qd, D) + trunk_mat(kd, D) + trunk_mat(vd, D) + trunk_mat(od, D) + trunk_mat(D, od);
-            bytes += (static_cast<std::size_t>(tp.local_gdp_v_heads) * (1u + config.gdp.num_householder) * D +
-                      (qd + kd + vd) * config.gdp.conv_kernel_size + od) * 2u;
-            bytes += static_cast<std::size_t>(tp.local_gdp_v_heads) * 8u;
+            w_bytes += trunk_mat(qd, D) + trunk_mat(kd, D) + trunk_mat(vd, D) + trunk_mat(od, D) + trunk_mat(D, od);
+            w_bytes += (static_cast<std::size_t>(tp.local_gdp_v_heads) * (1u + config.gdp.num_householder) * D +
+                        (qd + kd + vd) * config.gdp.conv_kernel_size + od) * 2u;
+            w_bytes += static_cast<std::size_t>(tp.local_gdp_v_heads) * 8u;
         } else if (b.mixer == MixerKind::SparseMqa) {
             const std::size_t qd = static_cast<std::size_t>(tp.local_attn_heads) * config.head_dim;
             const std::size_t kvd = static_cast<std::size_t>(tp.local_attn_kv_heads) * config.head_dim;
-            bytes += trunk_mat(qd, D) + trunk_mat(kvd, D) + trunk_mat(kvd, D) + trunk_mat(D, qd);
+            w_bytes += trunk_mat(qd, D) + trunk_mat(kvd, D) + trunk_mat(kvd, D) + trunk_mat(D, qd);
             if (b.has_dsa_indexer) {
                 const std::size_t iq = static_cast<std::size_t>(config.dsa.n_heads) * config.dsa.head_dim;
-                bytes += (is_exl3 && !config.exl3.dsa_wq_b_bf16) ? trunk_mat(iq, D) : (iq * D * 2u);
-                bytes += (static_cast<std::size_t>(config.dsa.head_dim) + config.dsa.n_heads) * D * 2u;
-                bytes += (D + config.dsa.head_dim) * 4u;
+                w_bytes += (is_exl3 && !config.exl3.dsa_wq_b_bf16) ? trunk_mat(iq, D) : (iq * D * 2u);
+                w_bytes += (static_cast<std::size_t>(config.dsa.head_dim) + config.dsa.n_heads) * D * 2u;
+                w_bytes += (D + config.dsa.head_dim) * 4u;
             }
         }
         if (b.ffn == FfnKind::Dense) {
-            bytes += trunk_mat(tp.local_dense_hidden, D) + trunk_mat(D, tp.local_dense_hidden);
+            w_bytes += trunk_mat(tp.local_dense_hidden, D) + trunk_mat(D, tp.local_dense_hidden);
         } else if (b.ffn == FfnKind::LatentMoE || b.ffn == FfnKind::LatentShortcutMoE) {
             const std::size_t LD = config.moe.expert_latent_dim;
             const std::size_t FE = tp.local_expert_hidden;
             const std::size_t E = config.moe.num_experts;
-            bytes += (is_exl3 && !config.exl3.latent_bf16)
+            w_bytes += (is_exl3 && !config.exl3.latent_bf16)
                 ? (trunk_mat(LD, D) + trunk_mat(D, LD))
                 : (2u * LD * D * 2u);
-            bytes += trunk_mat(tp.local_shared_hidden, D) + trunk_mat(D, tp.local_shared_hidden);
-            bytes += E * D * 2u;
+            w_bytes += trunk_mat(tp.local_shared_hidden, D) + trunk_mat(D, tp.local_shared_hidden);
+            w_bytes += E * D * 2u;
             if (is_exl3) {
-                bytes += E * (estimate_exl3_matrix_bytes(FE, LD, w1_bpw) +
-                              estimate_exl3_matrix_bytes(LD, FE, w2_bpw));
+                w_bytes += E * (estimate_exl3_matrix_bytes(FE, LD, w1_bpw) +
+                                estimate_exl3_matrix_bytes(LD, FE, w2_bpw));
             } else {
-                bytes += E * (FE * (LD / 2u + LD / 32u) + LD * (FE / 2u + FE / 32u));
-                bytes += E * (FE + LD);
+                w_bytes += E * (FE * (LD / 2u + LD / 32u) + LD * (FE / 2u + FE / 32u));
+                w_bytes += E * (FE + LD);
             }
         }
     }
+    out.weight_bytes = w_bytes;
 
     const bool fp8_kv = config.dsa.enabled && config.dsa.fp8_kv_cache && !force_bf16_kv && (config.head_dim == 256u);
+    const bool fp8_idx = config.dsa.enabled && config.dsa.fp8_indexer && ((config.dsa.head_dim % 32u) == 0u);
     const std::size_t kv_row = fp8_kv ? kFp8KvRowBytes : (2u * config.head_dim * 2u);
-    bytes += static_cast<std::size_t>(config.num_attn_layers) * max_seq_len * tp.local_attn_kv_heads * kv_row;
+    const std::size_t idx_row = fp8_idx ? (config.dsa.head_dim + sizeof(float)) : (config.dsa.head_dim * 2u);
+    const std::size_t attn_layers =
+        static_cast<std::size_t>(config.num_attn_layers) + (include_mtp_kv ? 1u : 0u);
+    out.kv_cache_bytes =
+        static_cast<std::size_t>(conc) * attn_layers * out.local_max_seq_len *
+        tp.local_attn_kv_heads * kv_row;
     if (config.dsa.enabled) {
-        const std::size_t index_row = config.dsa.fp8_indexer && config.dsa.head_dim % 32u == 0u
-            ? config.dsa.head_dim + sizeof(float) : config.dsa.head_dim * sizeof(bf16_t);
-        bytes += static_cast<std::size_t>(config.num_attn_layers) * max_seq_len * index_row;
+        out.dsa_indexer_bytes =
+            static_cast<std::size_t>(conc) * attn_layers * out.local_max_seq_len * idx_row;
     }
+    const std::size_t per_tok_replicated =
+        attn_layers * (tp.local_attn_kv_heads * kv_row + (config.dsa.enabled ? idx_row : 0u));
+    out.kv_dsa_bytes_per_token_per_rank =
+        static_cast<double>(per_tok_replicated) / static_cast<double>(out.dcp_world);
+
     if (config.gdp.enabled) {
-        bytes += static_cast<std::size_t>(config.num_gdp_layers) *
-                 tp.local_gdp_v_heads * config.gdp.v_head_dim * config.gdp.qk_head_dim * sizeof(float);
+        const std::uint32_t hist = config.gdp.conv_kernel_size > 1u ? (config.gdp.conv_kernel_size - 1u) : 1u;
+        const std::size_t ssm_bytes =
+            static_cast<std::size_t>(tp.local_gdp_v_heads) * config.gdp.v_head_dim *
+            config.gdp.qk_head_dim * sizeof(float);
+        const std::size_t conv_bytes =
+            (static_cast<std::size_t>(tp.local_gdp_qk_heads) * config.gdp.qk_head_dim * (1u + config.gdp.num_householder) +
+             static_cast<std::size_t>(tp.local_gdp_v_heads) * config.gdp.v_head_dim * config.gdp.num_householder) *
+            hist * sizeof(bf16_t);
+        out.gdp_state_bytes =
+            static_cast<std::size_t>(conc) * config.num_gdp_layers * (ssm_bytes + conv_bytes);
     }
-    const std::size_t history = std::max(1u, config.gdp.conv_kernel_size - 1u);
-    bytes += static_cast<std::size_t>(config.num_gdp_layers) * history * sizeof(bf16_t) *
-             (tp.local_gdp_qk_heads * config.gdp.qk_head_dim * (1u + config.gdp.num_householder) +
-              tp.local_gdp_v_heads * config.gdp.v_head_dim * config.gdp.num_householder);
-    const std::size_t ws_est =
+    const std::uint32_t score_stride = out.local_max_seq_len;
+    const std::uint32_t dsa_score_rows = compute_dsa_score_rows(max_batch_rows, score_stride);
+    const std::uint32_t logits_rows = compute_logits_max_rows(max_batch_rows, tp.local_vocab_size);
+    std::size_t ws_est =
         static_cast<std::size_t>(max_batch_rows) *
-        (D * 32u + tp.local_vocab_size * sizeof(float) + max_seq_len * sizeof(float) +
+        (D * 32u +
          static_cast<std::size_t>(std::max(1u, config.moe.num_experts_per_tok)) * 16u *
              (tp.local_expert_hidden * 2u + config.moe.expert_latent_dim * 4u + 512u));
-    bytes += ws_est;
-    if (is_exl3) {
-        bytes += static_cast<std::size_t>(max_batch_rows) *
-                 std::max<std::size_t>(D, tp.local_dense_hidden) * 4u * sizeof(float);
+    ws_est += static_cast<std::size_t>(logits_rows) * tp.local_vocab_size * sizeof(float);
+    if (config.dsa.enabled) {
+        ws_est += static_cast<std::size_t>(dsa_score_rows) * score_stride * sizeof(float);
+        const std::size_t topk = std::min<std::size_t>(config.dsa.topk, max_seq_len);
+        ws_est += static_cast<std::size_t>(max_batch_rows) * topk * (out.dcp_enabled ? 16u : 4u);
     }
-    return align_up(bytes + (bytes / 64u) + 192u * 1024u * 1024u, 1024u * 1024u);
+    if (out.dcp_enabled && config.num_attn_layers > 0u) {
+        const std::size_t full_qd = static_cast<std::size_t>(config.n_heads) * config.head_dim;
+        ws_est += static_cast<std::size_t>(max_batch_rows) * (full_qd * 6u + config.n_heads * 4u);
+    }
+    ws_est += compute_gdp_wy_workspace_floats(config, tp, max_batch_rows) * sizeof(float);
+    if (is_exl3) {
+        ws_est += static_cast<std::size_t>(max_batch_rows) *
+                  std::max<std::size_t>(D, tp.local_dense_hidden) * 4u * sizeof(float);
+    }
+    out.workspace_bytes = ws_est;
+
+    const std::size_t raw_total =
+        out.weight_bytes + out.gdp_state_bytes + out.kv_cache_bytes +
+        out.dsa_indexer_bytes + out.workspace_bytes;
+    out.total_bytes = align_up(raw_total + (raw_total / 64u) + 192u * 1024u * 1024u, 1024u * 1024u);
+    return out;
+}
+
+std::size_t estimate_rank_vram_bytes(
+    const Mistral5Config& config,
+    const TpShardPlan& tp,
+    std::uint32_t max_seq_len,
+    std::uint32_t max_batch_rows,
+    bool force_bf16_kv,
+    DcpMode dcp_mode,
+    std::uint32_t num_concurrent_requests) {
+    return estimate_rank_vram_breakdown(
+               config, tp, max_seq_len, max_batch_rows, force_bf16_kv,
+               dcp_mode, num_concurrent_requests, false, kDcpPageSize)
+        .total_bytes;
 }
 
 Result<std::unique_ptr<Residency>> Residency::load(
@@ -616,17 +734,39 @@ Result<std::unique_ptr<Residency>> Residency::load(
             return Status::invalid_argument("mistral5: invalid or duplicate device", __FILE__, __LINE__);
         }
     }
+    auto dcp0_res = plan_dcp_sharding(
+        tp_size, 0u, options.max_seq_len, options.dcp_mode, options.dcp_page_size);
+    if (!dcp0_res.ok()) return dcp0_res.status();
     auto res = std::make_unique<Residency>();
     res->config = cfg;
     res->tp_size = tp_size;
+    res->dcp_enabled = dcp0_res.value().enabled;
+    res->dcp_page_size = dcp0_res.value().page_size;
     res->ranks.resize(tp_size);
     res->p2p_comm_bufs.resize(tp_size, nullptr);
     res->host_reduce_staging.resize(tp_size, nullptr);
+    if (res->dcp_enabled) {
+        res->dcp_p2p_q_bufs.resize(tp_size, nullptr);
+        res->dcp_p2p_o_bufs.resize(tp_size, nullptr);
+        res->dcp_p2p_lse_bufs.resize(tp_size, nullptr);
+        res->dcp_host_q_staging.resize(tp_size, nullptr);
+        res->dcp_host_o_staging.resize(tp_size, nullptr);
+        res->dcp_host_lse_staging.resize(tp_size, nullptr);
+        res->dcp_host_topk_scores.resize(tp_size, nullptr);
+        res->dcp_host_topk_pos.resize(tp_size, nullptr);
+        res->dcp_host_topk_counts.resize(tp_size, nullptr);
+        res->dcp_host_owned_slots.resize(tp_size, nullptr);
+        res->dcp_host_owned_counts.resize(tp_size, nullptr);
+    }
 
     for (std::uint32_t r = 0u; r < tp_size; ++r) {
         auto tp_res = plan_tp_sharding(cfg, tp_size, r);
         if (!tp_res.ok()) return tp_res.status();
         const TpShardPlan tp = tp_res.value();
+        auto dcp_res = plan_dcp_sharding(
+            tp_size, r, options.max_seq_len, options.dcp_mode, options.dcp_page_size);
+        if (!dcp_res.ok()) return dcp_res.status();
+        const DcpPagePlan dcp = dcp_res.value();
 
         hipDeviceProp_t props{};
         const hipError_t prop_err = hipGetDeviceProperties(&props, devs[r]);
@@ -645,7 +785,8 @@ Result<std::unique_ptr<Residency>> Residency::load(
         std::size_t arena_bytes = options.arena_bytes_per_rank;
         if (arena_bytes == 0u) {
             arena_bytes = estimate_rank_vram_bytes(
-                cfg, tp, options.max_seq_len, options.max_batch_rows, options.force_bf16_kv);
+                cfg, tp, options.max_seq_len, options.max_batch_rows,
+                options.force_bf16_kv, options.dcp_mode);
         }
         std::size_t free_bytes = 0u;
         std::size_t total_bytes = 0u;
@@ -674,12 +815,28 @@ Result<std::unique_ptr<Residency>> Residency::load(
         rr.device_id = devs[r];
         rr.tp_rank = r;
         rr.tp = tp;
+        rr.dcp = dcp;
         rr.arena = std::make_unique<gpu::GpuArena>(arena_res.release());
         const hipError_t st_err = hipStreamCreateWithFlags(&rr.stream, hipStreamNonBlocking);
         if (st_err != hipSuccess) {
             (void)res->shutdown();
             return Status::hip_error("mistral5: hipStreamCreateWithFlags failed",
                                      hipGetErrorString(st_err), __FILE__, __LINE__);
+        }
+        const hipError_t aux_err = hipStreamCreateWithFlags(&rr.aux_stream, hipStreamNonBlocking);
+        if (aux_err != hipSuccess) {
+            (void)res->shutdown();
+            return Status::hip_error("mistral5: aux hipStreamCreateWithFlags failed",
+                                     hipGetErrorString(aux_err), __FILE__, __LINE__);
+        }
+        const hipError_t ev1_err = hipEventCreateWithFlags(&rr.aux_start_ev, hipEventDisableTiming);
+        const hipError_t ev2_err = (ev1_err == hipSuccess)
+            ? hipEventCreateWithFlags(&rr.aux_done_ev, hipEventDisableTiming)
+            : ev1_err;
+        if (ev2_err != hipSuccess) {
+            (void)res->shutdown();
+            return Status::hip_error("mistral5: aux hipEventCreateWithFlags failed",
+                                     hipGetErrorString(ev2_err), __FILE__, __LINE__);
         }
 
         LoadCheckpointOptions load_opts{};
@@ -805,9 +962,9 @@ Result<std::unique_ptr<Residency>> Residency::load(
             }
         }
 
-        st = allocate_state_pool(ckpt.config, tp, *rr.arena, options.max_seq_len, options.force_bf16_kv, rr.state);
+        st = allocate_state_pool(ckpt.config, tp, dcp, *rr.arena, options.force_bf16_kv, rr.state);
         if (!st.ok()) { (void)res->shutdown(); return st; }
-        st = allocate_workspace(ckpt.config, tp, *rr.arena, options.max_seq_len, options.max_batch_rows, rr.ws);
+        st = allocate_workspace(ckpt.config, tp, dcp, *rr.arena, options.max_batch_rows, rr.ws);
         if (!st.ok()) { (void)res->shutdown(); return st; }
 
         if (tp_size > 1u) {
@@ -831,6 +988,74 @@ Result<std::unique_ptr<Residency>> Residency::load(
                                          hipGetErrorString(herr), __FILE__, __LINE__);
             }
             res->host_reduce_staging[r] = static_cast<bf16_t*>(hp);
+
+            if (res->dcp_enabled && cfg.num_attn_layers > 0u) {
+                const std::size_t M = options.max_batch_rows;
+                const std::size_t local_q_elems = M * tp.local_attn_heads * cfg.head_dim;
+                const std::size_t full_o_elems = M * cfg.n_heads * cfg.head_dim;
+                const std::size_t full_lse_elems = M * cfg.n_heads;
+                auto alloc_dev = [&](void** ptr, std::size_t nbytes, const char* what) -> Status {
+                    const hipError_t e = hipMalloc(ptr, std::max<std::size_t>(nbytes, 16u));
+                    if (e != hipSuccess) {
+                        return Status::hip_error(what, hipGetErrorString(e), __FILE__, __LINE__);
+                    }
+                    return Status::make_ok();
+                };
+                auto alloc_host = [&](void** ptr, std::size_t nbytes, const char* what) -> Status {
+                    const hipError_t e = hipHostMalloc(ptr, std::max<std::size_t>(nbytes, 16u), hipHostMallocDefault);
+                    if (e != hipSuccess) {
+                        return Status::hip_error(what, hipGetErrorString(e), __FILE__, __LINE__);
+                    }
+                    return Status::make_ok();
+                };
+                void* p = nullptr;
+                st = alloc_dev(&p, local_q_elems * sizeof(bf16_t), "mistral5: dcp_p2p_q");
+                if (!st.ok()) { (void)res->shutdown(); return st; }
+                res->dcp_p2p_q_bufs[r] = static_cast<bf16_t*>(p);
+
+                st = alloc_dev(&p, full_o_elems * sizeof(float), "mistral5: dcp_p2p_o");
+                if (!st.ok()) { (void)res->shutdown(); return st; }
+                res->dcp_p2p_o_bufs[r] = static_cast<float*>(p);
+
+                st = alloc_dev(&p, full_lse_elems * sizeof(float), "mistral5: dcp_p2p_lse");
+                if (!st.ok()) { (void)res->shutdown(); return st; }
+                res->dcp_p2p_lse_bufs[r] = static_cast<float*>(p);
+
+                st = alloc_host(&p, local_q_elems * sizeof(bf16_t), "mistral5: dcp_host_q");
+                if (!st.ok()) { (void)res->shutdown(); return st; }
+                res->dcp_host_q_staging[r] = static_cast<bf16_t*>(p);
+
+                st = alloc_host(&p, full_o_elems * sizeof(float), "mistral5: dcp_host_o");
+                if (!st.ok()) { (void)res->shutdown(); return st; }
+                res->dcp_host_o_staging[r] = static_cast<float*>(p);
+
+                st = alloc_host(&p, full_lse_elems * sizeof(float), "mistral5: dcp_host_lse");
+                if (!st.ok()) { (void)res->shutdown(); return st; }
+                res->dcp_host_lse_staging[r] = static_cast<float*>(p);
+
+                if (cfg.dsa.enabled) {
+                    const std::size_t topk = std::min<std::size_t>(cfg.dsa.topk, options.max_seq_len);
+                    st = alloc_host(&p, M * topk * sizeof(float), "mistral5: dcp_host_topk_scores");
+                    if (!st.ok()) { (void)res->shutdown(); return st; }
+                    res->dcp_host_topk_scores[r] = static_cast<float*>(p);
+
+                    st = alloc_host(&p, M * topk * sizeof(std::int32_t), "mistral5: dcp_host_topk_pos");
+                    if (!st.ok()) { (void)res->shutdown(); return st; }
+                    res->dcp_host_topk_pos[r] = static_cast<std::int32_t*>(p);
+
+                    st = alloc_host(&p, M * sizeof(std::uint32_t), "mistral5: dcp_host_topk_counts");
+                    if (!st.ok()) { (void)res->shutdown(); return st; }
+                    res->dcp_host_topk_counts[r] = static_cast<std::uint32_t*>(p);
+
+                    st = alloc_host(&p, M * topk * sizeof(std::int32_t), "mistral5: dcp_host_owned_slots");
+                    if (!st.ok()) { (void)res->shutdown(); return st; }
+                    res->dcp_host_owned_slots[r] = static_cast<std::int32_t*>(p);
+
+                    st = alloc_host(&p, M * sizeof(std::uint32_t), "mistral5: dcp_host_owned_counts");
+                    if (!st.ok()) { (void)res->shutdown(); return st; }
+                    res->dcp_host_owned_counts[r] = static_cast<std::uint32_t*>(p);
+                }
+            }
         }
 
         const hipError_t sync_err = hipStreamSynchronize(rr.stream);
@@ -916,44 +1141,77 @@ Status Residency::reset_state() {
 Status Residency::shutdown() noexcept {
     Status first_err = Status::make_ok();
     for (auto& rr : ranks) {
-        if (!rr.stream) continue;
+        if (!rr.stream && !rr.aux_stream) continue;
         hipError_t err = hipSetDevice(rr.device_id);
-        if (err == hipSuccess) err = hipStreamSynchronize(rr.stream);
+        if (err == hipSuccess && rr.aux_stream != nullptr) err = hipStreamSynchronize(rr.aux_stream);
+        if (err == hipSuccess && rr.stream != nullptr) err = hipStreamSynchronize(rr.stream);
         if (err != hipSuccess && first_err.ok()) {
             first_err = Status::hip_error("mistral5: stream drain failed",
                                           hipGetErrorString(err), __FILE__, __LINE__);
         }
     }
-    for (std::size_t r = 0u; r < p2p_comm_bufs.size(); ++r) {
-        if (p2p_comm_bufs[r] != nullptr) {
-            if (r < ranks.size()) {
-                (void)hipSetDevice(ranks[r].device_id);
+    auto free_dev_vec = [&](auto& vec, const char* what) {
+        for (std::size_t r = 0u; r < vec.size(); ++r) {
+            if (vec[r] != nullptr) {
+                if (r < ranks.size()) {
+                    (void)hipSetDevice(ranks[r].device_id);
+                }
+                const hipError_t err = hipFree(vec[r]);
+                if (err != hipSuccess && first_err.ok()) {
+                    first_err = Status::hip_error(what, hipGetErrorString(err), __FILE__, __LINE__);
+                }
+                vec[r] = nullptr;
             }
-            const hipError_t err = hipFree(p2p_comm_bufs[r]);
-            if (err != hipSuccess && first_err.ok()) {
-                first_err = Status::hip_error("mistral5: hipFree p2p_comm_buf failed",
-                                              hipGetErrorString(err), __FILE__, __LINE__);
-            }
-            p2p_comm_bufs[r] = nullptr;
         }
-    }
-    p2p_comm_bufs.clear();
+        vec.clear();
+    };
+    auto free_host_vec = [&](auto& vec, const char* what) {
+        for (auto*& hp : vec) {
+            if (hp != nullptr) {
+                const hipError_t err = hipHostFree(hp);
+                if (err != hipSuccess && first_err.ok()) {
+                    first_err = Status::hip_error(what, hipGetErrorString(err), __FILE__, __LINE__);
+                }
+                hp = nullptr;
+            }
+        }
+        vec.clear();
+    };
 
-    for (auto*& hp : host_reduce_staging) {
-        if (hp != nullptr) {
-            const hipError_t err = hipHostFree(hp);
-            if (err != hipSuccess && first_err.ok()) {
-                first_err = Status::hip_error("mistral5: hipHostFree failed",
-                                              hipGetErrorString(err), __FILE__, __LINE__);
-            }
-            hp = nullptr;
-        }
-    }
-    host_reduce_staging.clear();
+    free_dev_vec(p2p_comm_bufs, "mistral5: hipFree p2p_comm_buf failed");
+    free_dev_vec(dcp_p2p_q_bufs, "mistral5: hipFree dcp_p2p_q failed");
+    free_dev_vec(dcp_p2p_o_bufs, "mistral5: hipFree dcp_p2p_o failed");
+    free_dev_vec(dcp_p2p_lse_bufs, "mistral5: hipFree dcp_p2p_lse failed");
+
+    free_host_vec(host_reduce_staging, "mistral5: hipHostFree staging failed");
+    free_host_vec(dcp_host_q_staging, "mistral5: hipHostFree dcp_q failed");
+    free_host_vec(dcp_host_o_staging, "mistral5: hipHostFree dcp_o failed");
+    free_host_vec(dcp_host_lse_staging, "mistral5: hipHostFree dcp_lse failed");
+    free_host_vec(dcp_host_topk_scores, "mistral5: hipHostFree dcp_topk_scores failed");
+    free_host_vec(dcp_host_topk_pos, "mistral5: hipHostFree dcp_topk_pos failed");
+    free_host_vec(dcp_host_topk_counts, "mistral5: hipHostFree dcp_topk_counts failed");
+    free_host_vec(dcp_host_owned_slots, "mistral5: hipHostFree dcp_owned_slots failed");
+    free_host_vec(dcp_host_owned_counts, "mistral5: hipHostFree dcp_owned_counts failed");
 
     for (auto& rr : ranks) {
-        if (!rr.stream && !rr.arena) continue;
+        if (!rr.stream && !rr.aux_stream && !rr.aux_start_ev && !rr.aux_done_ev && !rr.arena) continue;
         (void)hipSetDevice(rr.device_id);
+        if (rr.aux_stream != nullptr) {
+            const hipError_t err = hipStreamDestroy(rr.aux_stream);
+            if (err != hipSuccess && first_err.ok()) {
+                first_err = Status::hip_error("mistral5: aux hipStreamDestroy failed",
+                                              hipGetErrorString(err), __FILE__, __LINE__);
+            }
+            rr.aux_stream = nullptr;
+        }
+        if (rr.aux_start_ev != nullptr) {
+            (void)hipEventDestroy(rr.aux_start_ev);
+            rr.aux_start_ev = nullptr;
+        }
+        if (rr.aux_done_ev != nullptr) {
+            (void)hipEventDestroy(rr.aux_done_ev);
+            rr.aux_done_ev = nullptr;
+        }
         if (rr.stream != nullptr) {
             const hipError_t err = hipStreamDestroy(rr.stream);
             if (err != hipSuccess && first_err.ok()) {
