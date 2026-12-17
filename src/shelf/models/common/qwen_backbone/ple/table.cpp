@@ -1,5 +1,4 @@
 #include <shelf/models/common/qwen_backbone/ple/table.h>
-#include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/core/runtime_tuning.h>
 #include <shelf/kernels/fused/ple_gather.h>
@@ -199,36 +198,35 @@ bool can_prefault(std::uint64_t bytes) noexcept {
     return available && should_prefault_ple_table(bytes, *available);
 }
 
-bool allocate_mapped_small(std::size_t bytes, void*& host_out, void*& device_out,
-                           bool& portable_out) noexcept {
-    host_out = nullptr;
-    device_out = nullptr;
-    portable_out = false;
-    if (bytes == 0u) return false;
-    hipError_t err = hipHostMalloc(
-        &host_out, bytes, hipHostMallocMapped | hipHostMallocPortable);
-    if (err == hipSuccess && host_out != nullptr) {
-        portable_out = true;
+template<class Mapping, class Fill>
+bool load_shared_mapping(Mapping& mapping, int fd, std::size_t payload, std::uint64_t hash,
+                         std::uint32_t count, Fill fill) {
+    if (payload == 0 || payload > static_cast<std::size_t>(std::numeric_limits<off_t>::max()) -
+                                  2u * kPageBytes) return false;
+    const std::size_t used = align_up(payload, kPageBytes);
+    const off_t length = static_cast<off_t>(kPleSharedDataOffset + used);
+    ScopedFlock lock(fd);
+    struct stat st{};
+    if (!lock.locked || ::fstat(fd, &st) != 0) return false;
+    PleSharedHeader hdr{};
+    if (st.st_size != 0 && !pread_exact(fd, &hdr, sizeof(hdr), 0)) return false;
+    if (hdr.ready != 0u) {
+        if (hdr.magic != kPleSharedMagic || hdr.version != kPleSharedVersion ||
+            hdr.ready != 1u || hdr.payload_bytes != used || st.st_size != length ||
+            hdr.manifest_hash != hash || hdr.head_count != count) return false;
+        lock.unlock();
+        if (!mapping.map_shared_fd(fd, kPleSharedDataOffset, payload, true)) return false;
     } else {
-        (void)hipGetLastError();
-        host_out = nullptr;
-        err = hipHostMalloc(&host_out, bytes, hipHostMallocMapped);
-        if (err != hipSuccess || host_out == nullptr) {
-            (void)hipGetLastError();
-            host_out = nullptr;
-            return false;
-        }
+        if (!can_prefault(used) || ::ftruncate(fd, length) != 0 ||
+            !mapping.map_shared_fd(fd, kPleSharedDataOffset, payload, true)) return false;
+        fill(static_cast<std::uint8_t*>(mapping.host));
+        const PleSharedHeader ready_hdr{kPleSharedMagic, kPleSharedVersion, 0u, used, hash, count, 0u};
+        const std::uint32_t ready = 1u;
+        if (!pwrite_exact(fd, &ready_hdr, sizeof(ready_hdr), 0) ||
+            !pwrite_exact(fd, &ready, sizeof(ready), offsetof(PleSharedHeader, ready))) return false;
+        lock.unlock();
     }
-    err = hipHostGetDevicePointer(&device_out, host_out, 0);
-    if (err != hipSuccess || device_out == nullptr) {
-        (void)hipGetLastError();
-        shelf::gpu::discard_cleanup_result(hipHostFree(host_out));
-        host_out = nullptr;
-        device_out = nullptr;
-        portable_out = false;
-        return false;
-    }
-    return true;
+    return mapping.register_mapped();
 }
 
 template<class Work>
@@ -331,8 +329,38 @@ PleTable::PinnedHostMapping& PleTable::PinnedHostMapping::operator=(
     return *this;
 }
 
+bool PleTable::PinnedHostMapping::allocate_pinned(std::size_t payload) noexcept {
+    if (host || payload == 0u) return false;
+    owner_device = current_hip_device();
+    if (owner_device < 0) return false;
+    void* ptr = nullptr;
+    auto err = hipHostMalloc(&ptr, payload, hipHostMallocMapped | hipHostMallocPortable);
+    if (err != hipSuccess) {
+        (void)hipGetLastError();
+        if (err == hipErrorOutOfMemory) return false;
+        ptr = nullptr;
+        err = hipHostMalloc(&ptr, payload, hipHostMallocMapped);
+        if (err != hipSuccess) {
+            (void)hipGetLastError();
+            return false;
+        }
+    } else {
+        portable = true;
+    }
+    if (ptr == nullptr) return false;
+    host = ptr;
+    bytes = payload;
+    hip_malloc = true;
+    if (hipHostGetDevicePointer(&device, host, 0) != hipSuccess || device == nullptr) {
+        (void)hipGetLastError();
+        release();
+        return false;
+    }
+    return true;
+}
+
 bool PleTable::PinnedHostMapping::allocate(std::size_t payload) noexcept {
-    if (payload == 0 || payload > std::numeric_limits<std::size_t>::max() - kHugePageBytes)
+    if (host || payload == 0 || payload > std::numeric_limits<std::size_t>::max() - kHugePageBytes)
         return false;
     const std::size_t used = align_up(payload, kPageBytes);
     const std::size_t reserved = align_up(used, used >= kHugePageBytes ? kHugePageBytes : kPageBytes);
@@ -369,6 +397,7 @@ bool PleTable::PinnedHostMapping::register_mapped() noexcept {
     if (host == nullptr || bytes == 0u) return false;
     owner_device = current_hip_device();
     if (owner_device < 0) return false;
+    if (::madvise(host, bytes, MADV_NOHUGEPAGE) != 0) return false;
     hipError_t err = hipHostRegister(
         host, bytes, hipHostRegisterMapped | hipHostRegisterPortable);
     if (err == hipSuccess) {
@@ -386,6 +415,7 @@ bool PleTable::PinnedHostMapping::register_mapped() noexcept {
     if (err != hipSuccess || device == nullptr) {
         (void)hipGetLastError();
         if (hipHostUnregister(host) == hipSuccess) registered = false;
+        else (void)hipGetLastError();
         device = nullptr;
         portable = false;
         return false;
@@ -408,35 +438,37 @@ void PleTable::PinnedHostMapping::release() noexcept {
     std::optional<gpu::ScopedDevice> device_guard;
     if ((registered || hip_malloc) && current_hip_device() != owner_device) {
         auto guard = gpu::ScopedDevice::create(owner_device);
-        if (guard.ok()) device_guard.emplace(guard.release());
-    }
-    if (hip_malloc) {
-        if (host != nullptr) {
-            shelf::gpu::discard_cleanup_result(hipHostFree(host));
+        if (!guard.ok()) {
+            (void)hipGetLastError();
+            std::fprintf(stderr, "PLE device selection: %s\n", guard.status().message().c_str());
+            return;
         }
-    } else {
-        if (registered && host != nullptr) {
-            const hipError_t error = hipHostUnregister(host);
-            if (error != hipSuccess && error != hipErrorHostMemoryNotRegistered &&
-                error != hipErrorDeinitialized) {
-                std::fprintf(stderr, "PLE hipHostUnregister: %s\n", hipGetErrorString(error));
+        device_guard.emplace(guard.release());
+    }
+    if (hip_malloc || registered) {
+        const auto error = hip_malloc ? hipHostFree(host) : hipHostUnregister(host);
+        if (error != hipSuccess) {
+            (void)hipGetLastError();
+            if (error != hipErrorDeinitialized &&
+                (hip_malloc || error != hipErrorHostMemoryNotRegistered)) {
+                std::fprintf(stderr, "PLE %s: %s\n", hip_malloc ? "hipHostFree" : "hipHostUnregister",
+                             hipGetErrorString(error));
                 return;
             }
         }
-        if (host != nullptr && bytes > 0u) {
-            (void)::munmap(host, bytes);
-        }
+        registered = false;
     }
+    if (!hip_malloc && ::munmap(host, bytes) != 0) {
+        std::perror("PLE munmap");
+        return;
+    }
+    owner_device = -1;
     host = nullptr;
     device = nullptr;
     bytes = 0u;
     registered = false;
     hip_malloc = false;
     portable = false;
-}
-
-void PleTable::FreeDeleter::operator()(void* p) const noexcept {
-    std::free(p);
 }
 
 Result<PleTable> PleTable::load_ngram(const std::string& root,
@@ -514,7 +546,8 @@ Result<PleTable> PleTable::load_ngram(const std::string& root,
     result.ngram_->capacity = ple_hot_cache_bytes() / max_row_bytes / kHotBlockRows;
 
     const bool do_prefault = can_prefault(total_file_bytes);
-    const int shared_fd = shared_ple_fd_from_env();
+    const int shared_fd = ple_prefault_enabled() && ple_hot_cache_bytes() == 0u
+        ? shared_ple_fd_from_env() : -1;
     const int device = (do_prefault || shared_fd >= 0) && ple_gpu_gather_enabled()
         ? current_hip_device()
         : -1;
@@ -568,80 +601,35 @@ Result<PleTable> PleTable::load_ngram(const std::string& root,
         };
         PinnedHostMapping table_map;
         bool registered_ok = false;
-        if (!overflow && shared_fd >= 0 &&
-            total_packed_bytes <= static_cast<std::size_t>(std::numeric_limits<off_t>::max()) - 2u * kPageBytes) {
-            const std::size_t used = align_up(total_packed_bytes, kPageBytes);
+        if (!overflow && shared_fd >= 0) {
             std::uint64_t manifest_hash = 14695981039346656037ULL;
             manifest_hash = fnv1a_64_mix(manifest_hash, root.data(), root.size());
             manifest_hash = fnv1a_64_mix(manifest_hash, json.data(), json.size());
             manifest_hash = fnv1a_64_mix(manifest_hash, &total_packed_bytes, sizeof(total_packed_bytes));
             manifest_hash = fnv1a_64_mix(manifest_hash, &head_count, sizeof(head_count));
-            ScopedFlock lock(shared_fd);
-            if (lock.locked) {
-                struct stat st{};
-                PleSharedHeader hdr{};
-                const bool valid_stat = ::fstat(shared_fd, &st) == 0;
-                const bool has_hdr = valid_stat && st.st_size >= static_cast<off_t>(sizeof(hdr)) &&
-                    pread_exact(shared_fd, &hdr, sizeof(hdr), 0);
-                if (has_hdr && hdr.magic == kPleSharedMagic && hdr.version == kPleSharedVersion &&
-                    hdr.ready == 1u && hdr.payload_bytes == used &&
-                    st.st_size == static_cast<off_t>(kPleSharedDataOffset + used) &&
-                    hdr.manifest_hash == manifest_hash && hdr.head_count == head_count) {
-                    lock.unlock();
-                    if (table_map.map_shared_fd(shared_fd, kPleSharedDataOffset, total_packed_bytes, true)) {
-                        if (table_map.register_mapped()) {
-                            registered_ok = true;
-                        } else {
-                            table_map.release();
-                        }
-                    }
-                } else if (do_prefault && valid_stat && (st.st_size == 0 || (has_hdr && hdr.ready == 0u))) {
-                    const off_t total_fd_bytes = static_cast<off_t>(kPleSharedDataOffset + used);
-                    if (::ftruncate(shared_fd, total_fd_bytes) == 0 &&
-                        table_map.map_shared_fd(shared_fd, kPleSharedDataOffset, total_packed_bytes, true)) {
-                        repack_into(static_cast<std::uint8_t*>(table_map.host));
-                        PleSharedHeader ready_hdr{};
-                        ready_hdr.magic = kPleSharedMagic;
-                        ready_hdr.version = kPleSharedVersion;
-                        ready_hdr.payload_bytes = used;
-                        ready_hdr.manifest_hash = manifest_hash;
-                        ready_hdr.head_count = static_cast<std::uint32_t>(head_count);
-                        const std::uint32_t ready = 1u;
-                        const bool wrote = pwrite_exact(shared_fd, &ready_hdr, sizeof(ready_hdr), 0) &&
-                            pwrite_exact(shared_fd, &ready, sizeof(ready), offsetof(PleSharedHeader, ready));
-                        lock.unlock();
-                        if (wrote && table_map.register_mapped()) {
-                            registered_ok = true;
-                        } else {
-                            table_map.release();
-                        }
-                    }
-                }
-            }
+            registered_ok = load_shared_mapping(table_map, shared_fd, total_packed_bytes,
+                                                manifest_hash, result.shard_count_, repack_into);
         }
-        if (!registered_ok && !overflow && do_prefault && table_map.allocate(total_packed_bytes)) {
-            repack_into(static_cast<std::uint8_t*>(table_map.host));
-            registered_ok = table_map.register_mapped();
-            if (!registered_ok) table_map.release();
+        if (shared_fd < 0 && !overflow && do_prefault &&
+            total_packed_bytes <= std::numeric_limits<std::size_t>::max() - kPageBytes &&
+            can_prefault(align_up(total_packed_bytes, kPageBytes))) {
+            if (table_map.allocate_pinned(align_up(total_packed_bytes, kPageBytes))) {
+                repack_into(static_cast<std::uint8_t*>(table_map.host));
+                registered_ok = true;
+            } else if (can_prefault(total_packed_bytes) && table_map.allocate(total_packed_bytes)) {
+                repack_into(static_cast<std::uint8_t*>(table_map.host));
+                registered_ok = table_map.register_mapped();
+                if (!registered_ok) table_map.release();
+            }
         }
         if (registered_ok) {
             auto* dst_base = static_cast<std::uint8_t*>(table_map.host);
 
             const std::size_t desc_bytes =
                 head_count * sizeof(shelf::kernel::PleGatherNgramHead);
-            void* desc_host = nullptr;
-            void* desc_dev = nullptr;
-            bool desc_portable = false;
-            if (allocate_mapped_small(desc_bytes, desc_host, desc_dev, desc_portable)) {
-                PinnedHostMapping heads_map;
-                heads_map.host = desc_host;
-                heads_map.device = desc_dev;
-                heads_map.bytes = desc_bytes;
-                heads_map.owner_device = device;
-                heads_map.hip_malloc = true;
-                heads_map.portable = desc_portable;
-
-                auto* descs = static_cast<shelf::kernel::PleGatherNgramHead*>(desc_host);
+            PinnedHostMapping heads_map;
+            if (heads_map.allocate_pinned(desc_bytes)) {
+                auto* descs = static_cast<shelf::kernel::PleGatherNgramHead*>(heads_map.host);
                 const auto* dev_bytes = static_cast<const std::uint8_t*>(table_map.device);
                 bool all_4bit = true;
                 for (std::size_t h = 0u; h < head_count; ++h) {
@@ -682,7 +670,7 @@ Result<PleTable> PleTable::load_ngram(const std::string& root,
         }
     }
 
-    if (do_prefault && !result.ngram_->heads.empty()) {
+    if (shared_fd < 0 && do_prefault && can_prefault(total_file_bytes) && !result.ngram_->heads.empty()) {
         const std::size_t worker_count =
             std::min<std::size_t>(16u, result.ngram_->heads.size());
         std::vector<std::uint8_t> worker_ok(worker_count, 1u);
@@ -848,16 +836,16 @@ Result<PleTable> PleTable::load_index_shards(const std::string& model_dir,
         return Status::insufficient_memory("cannot allocate FP8 PLE table", __FILE__, __LINE__);
     }
     const std::size_t total_payload = static_cast<std::size_t>(total_payload_u64);
-    const int device = ple_gpu_gather_enabled() && can_prefault(total_payload)
+    const std::size_t used = align_up(total_payload, kPageBytes);
+    const int shared_fd = ple_prefault_enabled() && ple_hot_cache_bytes() == 0u
+        ? shared_ple_fd_from_env() : -1;
+    const int device = ple_gpu_gather_enabled() && (shared_fd >= 0 || can_prefault(used))
         ? current_hip_device() : -1;
-    if (device >= 0) table.fp8_mapping_.allocate(total_payload);
-    auto* fp8_base = static_cast<std::uint8_t*>(table.fp8_mapping_.host);
-    if (fp8_base == nullptr) table.shards_.resize(table.shard_count_);
-
+    table.shards_.resize(table.shard_count_);
     const std::size_t shard_bytes =
         static_cast<std::size_t>(table.shard_rows_) * table.row_bytes_;
     std::vector<std::pair<std::string, off_t>> copied_ranges;
-    if (fp8_base != nullptr) copied_ranges.resize(table.shard_count_);
+    if (device >= 0) copied_ranges.resize(table.shard_count_);
     auto load_shard = [&](std::uint32_t id) -> Status {
         auto name_it = shards.find(id);
         if (name_it == shards.end()) {
@@ -887,17 +875,10 @@ Result<PleTable> PleTable::load_index_shards(const std::string& model_dir,
             return Status::invalid_argument("PLE shard byte count is invalid", __FILE__,
                                             __LINE__);
         }
-        if (fp8_base != nullptr) {
+        table.shards_[id] = static_cast<const std::uint8_t*>(data.value());
+        if (device >= 0) {
             copied_ranges[id] = {model_dir + "/" + shard_file,
                                  static_cast<off_t>(reader.value()->data_base_offset() + spec.value().data_begin)};
-            std::memcpy(fp8_base + static_cast<std::size_t>(id) * shard_bytes, data.value(), bytes);
-        } else {
-            void* memory = nullptr;
-            if (::posix_memalign(&memory, 64u, bytes) != 0)
-                return Status::insufficient_memory("cannot allocate PLE shard", __FILE__, __LINE__);
-            table.shards_[id].data.reset(static_cast<std::uint8_t*>(memory));
-            table.shards_[id].bytes = bytes;
-            std::memcpy(memory, data.value(), bytes);
         }
         return Status::make_ok();
     };
@@ -918,45 +899,47 @@ Result<PleTable> PleTable::load_index_shards(const std::string& model_dir,
     }
     table.payload_bytes_ = total_payload_u64;
 
+    auto copy_shards = [&](std::uint8_t* dst) {
+        run_load_workers(worker_count, [&](std::uint32_t worker) {
+            for (std::uint32_t id = worker; id < table.shard_count_; id += worker_count)
+                std::memcpy(dst + static_cast<std::size_t>(id) * shard_bytes,
+                            table.shards_[id], shard_bytes);
+        });
+    };
+    PinnedHostMapping mapping;
+    bool ready = false;
+    if (device >= 0 && shared_fd >= 0) {
+        const auto manifest = index.dump();
+        auto hash = fnv1a_64_mix(14695981039346656037ULL, model_dir.data(), model_dir.size());
+        hash = fnv1a_64_mix(hash, prefix.data(), prefix.size());
+        hash = fnv1a_64_mix(hash, manifest.data(), manifest.size());
+        ready = load_shared_mapping(mapping, shared_fd, total_payload, hash,
+                                    table.shard_count_, copy_shards);
+    } else if (device >= 0 && can_prefault(used) &&
+               (mapping.allocate_pinned(used) || (can_prefault(used) && mapping.allocate(used)))) {
+        copy_shards(static_cast<std::uint8_t*>(mapping.host));
+        ready = mapping.hip_malloc || mapping.register_mapped();
+    }
+    if (ready && !table.head_bias_f16_.empty()) {
+        const std::size_t bias_bytes = table.head_bias_f16_.size() * sizeof(std::uint16_t);
+        ready = table.fp8_bias_mapping_.allocate_pinned(bias_bytes);
+        if (ready)
+            std::memcpy(table.fp8_bias_mapping_.host, table.head_bias_f16_.data(), bias_bytes);
+    }
+    if (!ready) {
+        table.shard_readers_.reserve(readers.size());
+        for (auto& item : readers) table.shard_readers_.push_back(std::move(item.second));
+        return table;
+    }
+    table.shards_.clear();
     readers.clear();
     for (const auto& [path, offset] : copied_ranges)
         drop_file_page_cache(path, offset, static_cast<off_t>(shard_bytes));
-
-    if (fp8_base != nullptr) {
-        if (table.fp8_mapping_.register_mapped()) {
-            bool bias_ok = true;
-            bool bias_portable = true;
-            if (!table.head_bias_f16_.empty()) {
-                const std::size_t bias_bytes =
-                    table.head_bias_f16_.size() * sizeof(std::uint16_t);
-                void* bh = nullptr;
-                void* bd = nullptr;
-                if (allocate_mapped_small(bias_bytes, bh, bd, bias_portable)) {
-                    std::memcpy(bh, table.head_bias_f16_.data(), bias_bytes);
-                    table.fp8_bias_mapping_.host = bh;
-                    table.fp8_bias_mapping_.device = bd;
-                    table.fp8_bias_mapping_.bytes = bias_bytes;
-                    table.fp8_bias_mapping_.owner_device = device;
-                    table.fp8_bias_mapping_.hip_malloc = true;
-                    table.fp8_bias_mapping_.portable = bias_portable;
-                } else {
-                    bias_ok = false;
-                }
-            }
-            if (bias_ok) {
-                table.gather_portable_ = table.fp8_mapping_.portable && bias_portable;
-                table.gather_device_ = device;
-                table.device_views_ = std::make_shared<DeviceViewCache>();
-            } else {
-                const auto err = hipHostUnregister(table.fp8_mapping_.host);
-                if (err != hipSuccess)
-                    return Status::hip_error("PLE hipHostUnregister", hipGetErrorString(err), __FILE__, __LINE__);
-                table.fp8_mapping_.device = nullptr;
-                table.fp8_mapping_.registered = false;
-                table.fp8_mapping_.portable = false;
-            }
-        }
-    }
+    table.gather_portable_ = mapping.portable &&
+        (table.head_bias_f16_.empty() || table.fp8_bias_mapping_.portable);
+    table.gather_device_ = device;
+    table.device_views_ = std::make_shared<DeviceViewCache>();
+    table.fp8_mapping_ = std::move(mapping);
     return table;
 }
 
@@ -1057,7 +1040,7 @@ const std::uint8_t* PleTable::row_ptr(std::uint64_t row) const noexcept {
     const std::uint64_t shard = row / shard_rows_;
     const std::uint64_t local = row % shard_rows_;
     if (shard >= shards_.size()) return nullptr;
-    return shards_[static_cast<std::size_t>(shard)].data.get() +
+    return shards_[static_cast<std::size_t>(shard)] +
            static_cast<std::size_t>(local) * row_bytes_;
 }
 
@@ -1334,7 +1317,11 @@ Result<PleTable::GpuGatherDeviceView> PleTable::resolve_gpu_gather_view(int devi
     }
     std::lock_guard<std::mutex> lock(device_views_->mutex);
     auto found = device_views_->entries.find(device);
-    if (found != device_views_->entries.end()) return found->second.view;
+    if (found != device_views_->entries.end()) {
+        auto view = found->second.view;
+        view.table = this;
+        return view;
+    }
 
     auto guard = gpu::ScopedDevice::create(device);
     if (!guard.ok()) return guard.status();
@@ -1360,27 +1347,18 @@ Result<PleTable::GpuGatherDeviceView> PleTable::resolve_gpu_gather_view(int devi
         } else {
             const std::size_t head_count = ngram_->heads.size();
             const std::size_t desc_bytes = head_count * sizeof(shelf::kernel::PleGatherNgramHead);
-            void* dh = nullptr;
-            void* dd = nullptr;
-            bool dp = false;
-            const bool ok = allocate_mapped_small(desc_bytes, dh, dd, dp);
-            if (!ok) {
+            if (!entry.owned_heads.allocate_pinned(desc_bytes)) {
                 return Status::unsupported("PLE per-device descriptor allocation failed", __FILE__,
                                            __LINE__);
             }
+            void* dh = entry.owned_heads.host;
             std::memcpy(dh, ngram_->pinned_heads.host, desc_bytes);
             auto* descs = static_cast<shelf::kernel::PleGatherNgramHead*>(dh);
             const auto* dev_bytes = static_cast<const std::uint8_t*>(dev_table);
             for (std::size_t h = 0u; h < head_count; ++h) {
                 descs[h].codes = dev_bytes + ngram_->head_offsets_bytes[h];
             }
-            entry.owned_heads.host = dh;
-            entry.owned_heads.device = dd;
-            entry.owned_heads.bytes = desc_bytes;
-            entry.owned_heads.owner_device = device;
-            entry.owned_heads.hip_malloc = true;
-            entry.owned_heads.portable = dp;
-            entry.view.ngram_heads = dd;
+            entry.view.ngram_heads = entry.owned_heads.device;
         }
     } else if (format_ == TableFormat::Fp8E4M3) {
         void* dev_table = fp8_mapping_.current_device_pointer();

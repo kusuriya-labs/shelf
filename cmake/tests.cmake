@@ -1219,7 +1219,8 @@ shelf_add_test(NAME test_ple_batch_gather SOURCE unit/test_ple_batch_gather.cpp 
 shelf_add_test(NAME test_ple_gpu_gather SOURCE unit/test_ple_gpu_gather.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen4 shelf_quant_ngram)
 target_link_options(test_ple_gpu_gather PRIVATE
     "LINKER:--wrap=hipHostRegister" "LINKER:--wrap=hipHostUnregister"
-    "LINKER:--wrap=hipHostGetDevicePointer" "LINKER:--wrap=hipHostMalloc")
+    "LINKER:--wrap=hipHostGetDevicePointer" "LINKER:--wrap=hipHostMalloc"
+    "LINKER:--wrap=hipHostFree" "LINKER:--wrap=madvise")
 shelf_add_test(NAME test_hy4_session SOURCE unit/test_hy4_session.cpp LABELS "cpu;required" LIBRARIES shelf_hy4_model)
 target_include_directories(test_hy4_session PRIVATE "${CMAKE_SOURCE_DIR}/src")
 shelf_add_test(NAME test_hy4_dfly_head SOURCE unit/test_hy4_dfly_head.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_hy4_model shelf_quant_reference)

@@ -89,17 +89,22 @@ PP stage 内の EP / TP 展開は実装済みで、TP reduce の後に EP reduce
   へ読み込まず、mmap のページキャッシュを Cold 側、pinned host のブロックキャッシュを
   Hot 側として使う（`MADV_RANDOM` を設定）。ブロックは 2048 行である。このとき
   `MEMORY_PLAN host memory` の `PLE table` は Hot ブロックと codebook の実バイトを出し、
-  Cold 側の mmap は含まない。0（既定）ではテーブル全量を保持し、
-  `PLE table` は `payload_bytes()`（テーブル全体のサイズ）を出す。さらに既定（`--ple-prefault 1` /
-  `SHELF_PLE_PREFAULT` 未設定または 1）では `/proc/meminfo` の `MemAvailable` がテーブル合計 +
-  安全余白（1 GiB 以上では `max(8 GiB, table_bytes / 4)`）を満たす場合のみ全量常駐化する。
-  このとき HIP デバイスが利用可能かつ `SHELF_PLE_GPU_GATHER` が無効化されていない場合は、
-  `MADV_HUGEPAGE` を付与した匿名マッピングへ各行の `[codes | scale]` をインターリーブ配置して
-  `hipHostRegister(..., hipHostRegisterMapped | hipHostRegisterPortable)` でピン留め・デバイスマップし、
-  シャードコピー完了ごとに `MADV_DONTNEED` と `POSIX_FADV_DONTNEED` でソースシャードのファイルキャッシュを解放する（12 GiB 以上の大規模テーブルでは重み読み込みと同時実行せず、ランク重み読み込み完了・重みシャードのページキャッシュ解放後に 1 回だけロードする。FP8 shard も
-  同様に単一連続 `MADV_HUGEPAGE` 領域をポータブル登録する）。ポータブル登録に成功した場合は同一プロセス内の全 GPU ランクから単一のホスト常駐テーブルを直接参照できる。登録失敗時や GPU 不在時、または
-  `SHELF_PLE_GPU_GATHER=0` / `--ple-prefault 0` / `--ple-hot-cache-gib > 0` 指定時は、既存の
-  Ngram はファイルの mmap、FP8 はホスト上のシャードまたは登録前の連続領域から CPU で行を読み出す。
+  Cold 側の mmap は含まない。0（既定）では `PLE table` にテーブル全体の論理サイズを表示する。
+- 全量の事前読み込みは `--ple-prefault 1`（既定）かつ Hot キャッシュ無効時に行う。
+  新規確保にはホストの `MemAvailable` がテーブルと安全余白の合計以上必要になる。
+  余白は 1 GiB 以上のテーブルでは `max(8 GiB, table_bytes / 4)`、それ未満では
+  `max(64 MiB, table_bytes)`。この判定は NUMA ノード別の空き容量やプロセスのメモリ上限を保証しない。
+- GPU gather では N-gram の各行を `[codes | scale]` の順に並べ、FP8 はシャード順に連結する。
+  非共有時は `hipHostMallocMapped | hipHostMallocPortable` を優先し、KFD の userptr 登録に伴う
+  ページ移動時のキュー退避を避ける。メモリ不足なら同じ確保を繰り返さず、空き容量を再確認して匿名マッピングを試す。
+  レプリカに有効な `SHELF_PLE_SHARED_FD` が渡された場合は、最初のプロセスが排他ロック下で共有領域を作成し、
+  後続プロセスはヘッダーとサイズを照合して再利用する。共有に失敗しても各プロセスで全量を複製しない。
+- 匿名・共有マッピングは登録直前に `MADV_NOHUGEPAGE` を設定し、事後の巨大ページへの結合を抑える。
+  設定または HIP 登録に失敗したときは、元のファイルから CPU で行を読む。GPU がない場合や
+  `SHELF_PLE_GPU_GATHER=0`、`--ple-prefault 0`、Hot キャッシュ有効時も CPU で読む。
+  12 GiB 以上と見積もったテーブルは重みのロードとファイルキャッシュ解放後に読み込む。
+- ポータブルなマッピングは同一プロセスの GPU ランク間で共有する。デバイスビューはテーブルを参照するため、
+  呼び出し側は利用中のストリームとグラフの実行が完了するまでテーブルを保持し、移動後はビューを再取得する。
 - MXFP4 / FP8 の preshuffle staging は関数ローカルの buffer を非同期コピーしない。
   同期コピーで device へ移してから buffer を破棄する。
 

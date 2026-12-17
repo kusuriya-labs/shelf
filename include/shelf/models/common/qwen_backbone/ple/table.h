@@ -160,6 +160,7 @@ private:
         PinnedHostMapping& operator=(PinnedHostMapping&& other) noexcept;
         PinnedHostMapping(const PinnedHostMapping&) = delete;
         PinnedHostMapping& operator=(const PinnedHostMapping&) = delete;
+        bool allocate_pinned(std::size_t payload) noexcept;
         bool allocate(std::size_t payload) noexcept;
         bool map_shared_fd(int fd, std::size_t offset, std::size_t payload, bool writable) noexcept;
         bool register_mapped() noexcept;
@@ -211,14 +212,6 @@ private:
     TableFormat format_ = TableFormat::Fp8E4M3;
     float fp8_scale_ = 1.0f;
 
-    struct FreeDeleter {
-        void operator()(void* p) const noexcept;
-    };
-    struct Shard {
-        std::unique_ptr<std::uint8_t, FreeDeleter> data;
-        std::size_t bytes = 0;
-    };
-
     std::uint64_t rows_ = 0;
     std::uint32_t row_width_ = 0;
     std::uint32_t row_bytes_ = 0;
@@ -233,7 +226,8 @@ private:
     int gather_device_ = -1;
     std::shared_ptr<DeviceViewCache> device_views_;
 
-    std::vector<Shard> shards_;
+    std::vector<std::unique_ptr<io::SafetensorsReader>> shard_readers_;
+    std::vector<const std::uint8_t*> shards_;
     PinnedHostMapping fp8_mapping_;
     PinnedHostMapping fp8_bias_mapping_;
     std::vector<std::uint16_t> head_bias_f16_;
