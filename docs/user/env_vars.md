@@ -113,6 +113,7 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_MCU_BATCH_MTP_BURST` | `8` | runtime | バッチ MTP 有効時に GPU 内で連続実行するラウンド数の上限（1～16）。この指定単独ではバッチ MTP の有効／無効は切り替わらない。`1` で毎ラウンドホストに戻る。他の処理や Prefill、予熱の待ちがあれば 1 ラウンドへ短縮する。キャンセルと新規要求はホストへ戻った時点で処理する |
 | `SHELF_MCU_BATCH_MTP_NGRAM` | 未設定（`SHELF_MCU_MTP_NGRAM` または `--ngram` に連動） | runtime | バッチ MTP 内のスロット別 GPU 内 Shadow N-gram を制御する。未設定時はオンライン N-gram 有効かつ `c<=4` で自動有効化し（`c>=5` は既定無効）、2～4 件で全スロット同時の長尺一致時のみホスト側多ドラフトコピーへ譲る。`0` で明示無効、`1` でオンライン N-gram の履歴がある最大 16 件を GPU 側で照合する（履歴自体は有効化しない） |
 | `SHELF_MCU_MTP_NGRAM` | 未設定（`--ngram` に連動） | compute 単発 / server (`c=1`・batch) | GPU-MCU MTP の GPU 内 Shadow N-gram 予測を制御する。未設定時はオンライン N-gram 有効状態に従い、長尺完全一致コピーではホスト側多ドラフト N-gram へ自動切替する。`0` で明示無効、`1` で GPU 内 Shadow N-gram を強制有効 |
+| `SHELF_MCU_MTP_NGRAM_MAX_DRAFTS` | 未設定（基本 K） | Qwen4-35B-A3B の単一 GPU、`c=1` 自律 MTP | Greedy で Shadow N-gram が使える場合に、コピー候補を基本 K より長くするための上限（整数 `2..15`）。未設定・範囲外・不正値では Shadow による拡幅を行わない。長い反復やコード編集で試すには `SHELF_MCU_MTP_NGRAM=1 SHELF_MCU_MTP_NGRAM_MAX_DRAFTS=15` を指定する。検証幅が変わると Greedy でも出力が変わることがある。履歴容量と残り長が優先され、Elastic-K を別途有効にした場合はその拡幅も許可する |
 | `SHELF_MCU_DRY_MULTIPLIER` | `0` | compute 単発 / server (`c=1`) | GPU-MCU MTP で反復に課すペナルティの倍率。正の有限値で有効 |
 | `SHELF_MCU_DRY_BASE` | `1.75` | compute 単発 / server (`c=1`) | DRY の底。1 以上の有限値 |
 | `SHELF_MCU_DRY_ALLOWED_LENGTH` | `2` | compute 単発 / server (`c=1`) | 候補を含めてペナルティを課し始める一致長。2〜64 |

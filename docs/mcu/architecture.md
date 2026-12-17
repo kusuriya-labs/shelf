@@ -398,7 +398,8 @@ HC の切り替えには `kQwen4_35bHcFastMaxM` を使う。通常の Verify と
 | 環境変数 | 既定値 | 対象・用途 |
 |---|---:|---|
 | `SHELF_MCU_MTP_TH1` / `SHELF_MCU_MTP_TH3` | `1.0` / `3.0` | `SHELF_MCU_MTP_DYN_K` の Draft 0 / Draft 1 マージン閾値 |
-| `SHELF_MCU_MTP_NGRAM` / `_REP` / `_EXT` / `_FULL` / `SHELF_MCU_NGRAM_STATS` | `0` / `6` / `5` / `8` / 未設定 | Shadow N-gram 有効化、replace / extend / full-skip 最小一致長、統計出力 |
+| `SHELF_MCU_MTP_NGRAM_MAX_DRAFTS` | 未設定 | 単一要求の Greedy で Shadow による基本 K 超過を明示的に許可する。上限と履歴の扱いは [MTP の契約](../developer/mtp.md) を参照 |
+| `SHELF_MCU_MTP_NGRAM` / `_REP` / `_EXT` / `_FULL` / `SHELF_MCU_NGRAM_STATS` | 未設定（オンライン N-gram に連動） / `6` / `5` / `8` / 未設定 | Shadow N-gram 有効化、replace / extend / full-skip 最小一致長、統計出力 |
 | `SHELF_MCU_MTP_TOP2_TREE` / `SHELF_MCU_TOP2_TH` / `_TH1` / `_PROBE` / `_STATS` | `0` / `1.0` / `2.0` / `0` / 未設定 | Top-2 ミニツリー Verify 有効化、d0 / d1 閾値、プローブ・統計出力 |
 | `SHELF_MCU_FAST_AQL_POLICY` / `SHELF_MCU_CHAIN_MAX_ROWS` / `SHELF_MCU_DOORBELL_BATCH` | `0` / `32` / `1` | 動的 MoE の AQL メモリポリシー、Chain 最大行数、Doorbell バッチ数 |
 | `SHELF_MCU_QSA_SPLITS` / `SHELF_MCU_OUT_PROJ_SPLITS` / `SHELF_MCU_SHARED_SPLITK` | `0`（自動） / `4` / `4` | 動的 MoE 連鎖経路の分割数上書き |

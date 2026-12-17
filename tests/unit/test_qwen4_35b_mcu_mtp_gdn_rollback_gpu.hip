@@ -113,9 +113,14 @@ void test_m16_verify_gdn_conv_capture_and_rollback(int dev) {
         queue, verify_img.data, verify_img.bytes, mcu::kGpuMcuBatchMtpVerifyBf16Symbol);
     auto co_rb_r = mcu::GpuMcuAqlCodeObject::load_memory(
         queue, ops_img.data, ops_img.bytes, mcu::kGpuMcuMtpRollbackFusedSymbol);
+    const auto small_img = mcu::gpu_mcu_qwen4_verify_image();
+    auto co_small_r = mcu::GpuMcuAqlCodeObject::load_memory(
+        queue, small_img.data, small_img.bytes, mcu::kGpuMcuQwen4VerifyBf16Symbol);
+    check(co_small_r.ok(), "load small verify bf16");
     check(co_v_r.ok(), "load batch_mtp_verify_bf16");
     check(co_rb_r.ok(), "load mtp_rollback_fused");
-    if (!co_v_r.ok() || !co_rb_r.ok()) {
+    if (!co_v_r.ok() || !co_small_r.ok() || !co_rb_r.ok()) {
+        if (co_small_r.ok()) (void)co_small_r.release().shutdown();
         if (co_rb_r.ok()) (void)co_rb_r.release().shutdown();
         if (co_v_r.ok()) (void)co_v_r.release().shutdown();
         (void)queue.shutdown();
@@ -123,12 +128,14 @@ void test_m16_verify_gdn_conv_capture_and_rollback(int dev) {
         return;
     }
     auto co_v = co_v_r.release();
+    auto co_small = co_small_r.release();
     auto co_rb = co_rb_r.release();
 
     const auto& meta_v = co_v.metadata();
     const auto& meta_rb = co_rb.metadata();
     const std::size_t ka_bytes = std::max({
         static_cast<std::size_t>(meta_v.kernarg_segment_size),
+        static_cast<std::size_t>(co_small.metadata().kernarg_segment_size),
         static_cast<std::size_t>(meta_rb.kernarg_segment_size),
         static_cast<std::size_t>(mcu::kMcuChainRecOffset) + sizeof(mcu::McuChainRec),
     });
@@ -137,6 +144,7 @@ void test_m16_verify_gdn_conv_capture_and_rollback(int dev) {
     if (!ka_r.ok()) {
         (void)co_rb.shutdown();
         (void)co_v.shutdown();
+        (void)co_small.shutdown();
         (void)queue.shutdown();
         (void)part.shutdown();
         return;
@@ -153,6 +161,7 @@ void test_m16_verify_gdn_conv_capture_and_rollback(int dev) {
     auto cleanup = [&]() {
         for (void* p : hip_allocs) (void)hipFree(p);
         (void)co_rb.shutdown();
+        (void)co_small.shutdown();
         (void)co_v.shutdown();
         (void)queue.shutdown();
         (void)part.shutdown();
@@ -477,7 +486,7 @@ void test_m16_verify_gdn_conv_capture_and_rollback(int dev) {
         check(hipMemcpy(d_vargs, &h_va, sizeof(h_va), hipMemcpyHostToDevice) == hipSuccess &&
               hipDeviceSynchronize() == hipSuccess,
               "upload verify args");
-        dispatch(meta_v, d_vargs, grid);
+        dispatch(rows == 4u ? co_small.metadata() : meta_v, d_vargs, grid);
 
         uint32_t err = 99u;
         check(hipMemcpy(&err, d_err, sizeof(err), hipMemcpyDeviceToHost) == hipSuccess, "read err");
@@ -633,6 +642,25 @@ void test_m16_verify_gdn_conv_capture_and_rollback(int dev) {
     }
     std::printf("m16_gdn_cont (rollback accepted=10 -> next tok=20): max_diff=%.5f\n", cont_max_diff);
     check(cont_max_diff < 0.05f, "next verify round after rollback matches sequential ground-truth");
+
+    for (const auto widths : {std::array{4u, 5u}, std::array{5u, 4u}, std::array{16u, 4u}}) {
+        reset_gdn_and_hist();
+        const uint32_t accepted = widths[0] == 16u ? 8u : 1u;
+        const uint32_t committed = accepted + 1u;
+        run_verify_tokens(h_toks.data(), h_pos.data(), widths[0], widths[0] - 1u);
+        run_rollback(accepted, committed);
+        run_verify_tokens(h_toks.data() + committed, h_pos.data() + committed, widths[1], widths[1] - 1u);
+        run_rollback(1u, 2u);
+        check(hipMemcpy(got_ok.data(), d_conv, conv_slot_elems * sizeof(::shelf::bf16_t),
+                        hipMemcpyDeviceToHost) == hipSuccess, "read state after two partial accepts");
+        float diff = 0.0f;
+        for (std::size_t i = 0u; i < conv_slot_elems; ++i) {
+            diff = std::max(diff, std::fabs(bf2f(got_ok[i]) - bf2f(ref_conv[committed + 1u][i])));
+        }
+        std::printf("verify transition M=%u -> %u after accepted=%u: conv_diff=%.5f\n",
+                    widths[0], widths[1], accepted, diff);
+        check(diff < 0.05f, "partial accepts across verify widths match sequential conv state");
+    }
 
     cleanup();
 }
@@ -1350,6 +1378,18 @@ void test_autonomous_mtp_gdn_capture_budget(int dev) {
         unsetenv("SHELF_MCU_MTP_NGRAM");
     };
 
+    unsetenv("SHELF_MCU_MTP_NGRAM_MAX_DRAFTS");
+    run_case("default_shadow", 15u, 16u, 16u, true, nullptr);
+    check(g_rec.called && g_rec.max_verify_rows == 4u, "default shadow stays at base K");
+    for (const char* cap : {"0", "1", "16", "-1", "15x", "4294967298"}) {
+        setenv("SHELF_MCU_MTP_NGRAM_MAX_DRAFTS", cap, 1);
+        run_case("invalid_shadow_cap", 15u, 16u, 16u, false, "1");
+        check(g_rec.called && g_rec.max_verify_rows == 4u, "invalid shadow cap stays at base K");
+    }
+    setenv("SHELF_MCU_MTP_NGRAM_MAX_DRAFTS", "4", 1);
+    run_case("explicit_shadow_4", 15u, 16u, 16u, false, "1");
+    check(g_rec.called && g_rec.max_verify_rows == 5u, "explicit K=4 allows M=5");
+    setenv("SHELF_MCU_MTP_NGRAM_MAX_DRAFTS", "15", 1);
     run_case("case_2a_full_15", 15u, 16u, 16u, true, nullptr);
     check(g_rec.called, "case 2a: autonomous verify dispatch reached");
     check(g_rec.max_verify_rows == 16u, "case 2a: max_verify_rows == 16");
@@ -1384,6 +1424,7 @@ void test_autonomous_mtp_gdn_capture_budget(int dev) {
 
     run_case("case_2e_env_ngram_0", 15u, 16u, 16u, true, "0");
     check(g_rec.called, "case 2e: env SHELF_MCU_MTP_NGRAM=0 dispatch reached");
+    check(g_rec.max_verify_rows == 4u, "disabled shadow ignores explicit cap");
     check(g_rec.gdn_conv_history != nullptr, "case 2e: gdn conv_history non-null");
     check(g_rec.gdn_capture_rows >= g_rec.max_verify_rows - 1u,
           "case 2e: gdn capture_rows consistent with max_verify_rows");
@@ -1406,6 +1447,7 @@ void test_autonomous_mtp_gdn_capture_budget(int dev) {
 
     run_case("case_2j_near_limit_below_verify", 15u, 16u, 16u, true, nullptr, kMaxSeqLen - 3u);
     check(!g_rec.called, "case 2j: limit - pos < verify_count fails closed");
+    unsetenv("SHELF_MCU_MTP_NGRAM_MAX_DRAFTS");
 
     if (drafter.gdn_history.initialized) {
         (void)rt::shutdown_gdn_spec_history(drafter.gdn_history);

@@ -1226,6 +1226,7 @@ int main(int argc, char** argv) {
                 ng_ref_req.sampling.temperature = 0.0f;
                 ng_ref_req.ignore_eos = true;
 
+                unsetenv("SHELF_MCU_MTP_NGRAM_MAX_DRAFTS");
                 setenv("SHELF_MCU_MTP_NGRAM", "0", 1);
                 const auto st_ref_before = serve->spec_stats();
                 std::unordered_map<int64_t, RequestRun> runs_ref;
@@ -1258,9 +1259,18 @@ int main(int argc, char** argv) {
                 check(adm_ng.ok() && adm_ng.value().accepted,
                       "Scenario 10a: admit Shadow N-gram greedy c=1");
                 collect_events(events, runs_ng);
+                uint32_t bursts = 0u;
                 while (serve->busy()) {
+                    const auto before = serve->spec_stats();
                     events.clear();
                     serve->step(events);
+                    const auto after = serve->spec_stats();
+                    const auto rounds = after.serve_mcu_mtp_rounds - before.serve_mcu_mtp_rounds;
+                    if (rounds > 0u) {
+                        ++bursts;
+                        check(after.proposed_drafts - before.proposed_drafts <= 2u * rounds,
+                              "Scenario 10a: default Shadow stays within K=2 in each burst");
+                    }
                     collect_events(events, runs_ng);
                 }
                 const auto st_after = serve->spec_stats();
@@ -1272,6 +1282,7 @@ int main(int argc, char** argv) {
                           runs_ng[201].done_tokens == runs_ref[200].done_tokens &&
                           st_after.serve_mcu_mtp_rounds > st_before.serve_mcu_mtp_rounds,
                       "Scenario 10a: Shadow N-gram greedy exact parity with no-ngram MCU");
+                check(bursts > 1u, "Scenario 10a: crossed autonomous burst boundary");
                 check(ng_hits > 0u,
                       "Scenario 10a: Shadow N-gram fired (hits > 0) across persistent bursts");
                 check_zero_leaks(*session, "Scenario 10a: Shadow N-gram zero leaks (0,0,0)");

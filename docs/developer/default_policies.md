@@ -23,6 +23,12 @@ Qwen4-35B-A3B の単一 GPU で使う GPU-MCU の選択は [環境変数の設�
 | **Qwen3.8-Flash-Next** (`qwen4`) | **4 GPU** (`TP=4, EP=1`) | `2`（1 層 MTP） | MTP: `64`（ROTG4 時、`qwen4_flashnext_verify_batch_row_budget` 登録済み、`c >= 33` で自動 AR）<br>BF16 KV 時: `0` | `wide_verify=false`, `multi_rank_async=true` (`FlashNext`, `world=4`):<br>`K = 2, 3`: `17 / 17`（`B=64` 有効時は予算優先）<br>その他 `K`: `4 / 4` | DFlash2 は 4 ランクで自動予算なし（`hw = 0`）。`dflash2_max_drafts = 6`、`verify_draft_cap = 0` | **ON（既定 `64` 行まで）**<br>（MK 対象外 `M > 16` やフォールバック時に適用） | **ON**（`SHELF_FLASHNEXT_MEGAKERNEL=1`・`BATCH=1`・`VERIFY=1`）<br>4-rank P2P (`fg4`) 永続 MK、ROTG4/BF16 とも `M <= 16` | `aab1f0e8` / 2026-12-13（MTP `B=64` 適用）<br>`5f697658` (2026-12-13) | **TP4 永続 MK の `M <= 16 → 64` 拡張**および `c >= 24` 高並列帯での自動 AR 移行点再評価 |
 | **Hy4-Flash** (`hy4_flash`) | **4 GPU** (`EP=4` / `TP=4` / `EP=2, TP=2`) | DFly2 既定 `4`（設定可能範囲 `2..5`） | DFly2: `192`（`Hy4GroupedPlan::max_rows`、`c >= 97` で自動 AR） | `default_adaptive_ar_min = 0`（同時数による強制 AR 無効、`SHELF_HY4_DFLY_ADAPTIVE=1` で受理率 EMA による動的 K / AR 切替＋`c > 16` で `K <= 4` クランプ） | DFly2: `B = 192`（`default_dfly2_auto_verify_budget(192)`）、`max_draft_tokens = 5` | TP Segment Graph: N/A<br>専用 HIP Graph: **ON**（`SHELF_HY4_GRAPH=1`・`SHELF_HY4_DRAFT_GRAPH=1`、全 peer P2P かつ `tp in {1,2}` または `tp=4,ep=1`） | なし（専用 HIP Graph + `Hy4GroupedPlan` 融合カーネル、`SHELF_HY4_DFLY_HEAD_SCREEN` は `tp <= 2 \|\| dfly_single_gpu` で既定 ON） | `2e6e1c7b` / `db55ac7a` (2026-12-11)<br>`158af78e` (2026-12-08) | 高同時数（`c=16..32`）での `adaptive_ar_min`・`B=192` 上限（`B=64/96/128` 比較）および `EP4` vs `TP4` トポロジ再評価 |
 
+### 単一要求の Shadow N-gram
+
+| 設定 | 既定値 | 適用条件と見直しの目安 | 基準 SHA・日付 |
+| --- | --- | --- | --- |
+| [Shadow の提案上限](mtp.md) | 基本 K | Qwen4-35B-A3B の単一 GPU 自律 MTP。明示指定で拡幅できる。検証幅の変更前後で Greedy の出力が一致するか、部分受理後とバースト境界を含めて再評価する | `ad6adc97`（2026-12-17） |
+
 ### 自動予算の適用条件
 
 - MTP はモデルの行数フックが 64 以上を返し、`PP=1` で並列検証が有効な場合に適用する。TP と EP はそれぞれ 1、2、4 のいずれかで、積は 4 以下とする。`--backbone-tp` はこの積に含めない。CPU MoE、値のトレース、非 ROTG4 KV は対象外となる。Qwen4-35B-A3B は Verify Megakernel の有効化も必要とする。Flash-Next の 64 行はスケジューラーの予算で、永続カーネルの行数上限とは独立している。

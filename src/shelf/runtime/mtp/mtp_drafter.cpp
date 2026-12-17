@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -1861,6 +1862,16 @@ static uint32_t mcu_elastic_k_cap() noexcept {
         if (v >= 2u && v <= 15u) return static_cast<uint32_t>(v);
     }
     return 0u;
+}
+
+static uint32_t mcu_shadow_ngram_cap() noexcept {
+    const char* env = std::getenv("SHELF_MCU_MTP_NGRAM_MAX_DRAFTS");
+    if (env == nullptr || *env == '\0') return 0u;
+    const char* end = env + std::strlen(env);
+    uint32_t value = 0u;
+    const auto parsed = std::from_chars(env, end, value);
+    return parsed.ec == std::errc{} && parsed.ptr == end && value >= 2u && value <= 15u
+        ? value : 0u;
 }
 
 static uint32_t effective_verify_drafts(const MtpDrafterConfig& options) noexcept {
@@ -4232,14 +4243,7 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     };
     limit = std::min<uint64_t>(limit, available(target_sequence, target_page_tokens));
     limit = std::min<uint64_t>(limit, available(*drafter.sequence, draft_page_tokens));
-    static const uint32_t elastic_k_env = [] {
-        const char* env = std::getenv("SHELF_MCU_MTP_ELASTIC_K");
-        if (env != nullptr && env[0] != '\0') {
-            const unsigned long v = std::strtoul(env, nullptr, 10);
-            if (v >= 2u && v <= 15u) return static_cast<uint32_t>(v);
-        }
-        return 0u;
-    }();
+    static const uint32_t elastic_k_env = mcu_elastic_k_cap();
     if (pos > limit || limit - pos < verify_count) return out;
     const uint32_t hidden_cap_rows = static_cast<uint32_t>(drafter.hidden_cache.dim(0));
     const uint32_t qsa_cap_rows =
@@ -4263,10 +4267,9 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
         (ngram_env != nullptr && ngram_env[0] != '\0')
             ? (std::strcmp(ngram_env, "0") != 0)
             : ngram_requested;
-    const uint32_t dynamic_cap = effective_ngram
-        ? max_verify_rows
-        : std::min(max_verify_rows, elastic_k_env + 1u);
-    const uint32_t peak_verify_count = std::max(verify_count, dynamic_cap);
+    const uint32_t shadow_cap = effective_ngram ? mcu_shadow_ngram_cap() : 0u;
+    const uint32_t peak_verify_count =
+        std::min(max_verify_rows, 1u + std::max({drafts, elastic_k_env, shadow_cap}));
     ::shelf::execution::McuMtpVerifyTail mcu_tail{};
     mcu_tail.runtime = target.mcu_mtp_runtime;
     if (target.external_input_preparer) {
