@@ -85,7 +85,9 @@ struct DeviceBatchContextStorage {
     uint32_t max_tokens = 0;
 };
 
-Result<DeviceBatchContextStorage> create_device_batch_context(gpu::GpuArena& arena, uint32_t max_requests, uint32_t max_tokens);
+Result<DeviceBatchContextStorage> create_device_batch_context(
+    gpu::GpuArena& arena, uint32_t max_requests, uint32_t max_tokens,
+    bool allocate_rope_positions = false);
 Status destroy_device_batch_context(DeviceBatchContextStorage& storage) noexcept;
 Status launch_prepare_batch_descriptor(DeviceBatchContext* ctx, uint32_t max_requests, hipStream_t stream);
 

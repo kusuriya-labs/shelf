@@ -46,6 +46,7 @@ from .openai_protocol import (
     PostThinkingSampling,
     openai_messages_to_hf,
     openai_messages_to_hf_multimodal,
+    openai_messages_to_hf_multimodal_with_types,
     resolve_thinking_budget,
 )
 
@@ -55,13 +56,20 @@ _FINISH_REASON_MAP = {
 }
 
 
-def _cleanup_mm_payload(path: Optional[str]) -> None:
+class _PrepareCancelled(Exception):
+    pass
+
+
+def cleanup_mm_payload(path: Optional[str]) -> None:
     if not path:
         return
     try:
         os.unlink(path)
     except OSError:
         pass
+
+
+_cleanup_mm_payload = cleanup_mm_payload
 
 
 @dataclass(frozen=True)
@@ -281,11 +289,57 @@ class ChatService:
     def compute(self):
         return self._compute
 
+    @property
+    def vision_supported(self) -> bool:
+        if self._vision_encoder is None:
+            return False
+        caps = getattr(self._compute, "capabilities", None)
+        if caps is not None and hasattr(caps, "vision_supported"):
+            return bool(caps.vision_supported)
+        return True
+
     # ------------------------------------------------------------------ prepare
 
-    def prepare(self, request: ChatRequest) -> PreparedChat:
+    def prepare(
+        self,
+        request: ChatRequest,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        register_mm_path: Any = None,
+    ) -> PreparedChat:
         with self._prepare_lock:
-            return self._prepare(request)
+            return self._prepare(
+                request,
+                cancel_event=cancel_event,
+                register_mm_path=register_mm_path,
+            )
+
+    async def prepare_async(self, request: ChatRequest) -> PreparedChat:
+        cancel_event = threading.Event()
+        created_paths: list[str] = []
+        lock = threading.Lock()
+
+        def register_path(path: str) -> None:
+            with lock:
+                if cancel_event.is_set():
+                    cleanup_mm_payload(path)
+                    raise _PrepareCancelled("request cancelled during prepare")
+                created_paths.append(path)
+
+        try:
+            return await asyncio.to_thread(
+                self.prepare,
+                request,
+                cancel_event=cancel_event,
+                register_mm_path=register_path,
+            )
+        except BaseException:
+            cancel_event.set()
+            with lock:
+                for p in created_paths:
+                    cleanup_mm_payload(p)
+                created_paths.clear()
+            raise
 
     def _compute_prefix_save_hint(
         self,
@@ -348,8 +402,14 @@ class ChatService:
                 self._prefix_hint_cache.popitem(last=False)
         return lcp
 
-    def _prepare(self, request: ChatRequest) -> PreparedChat:
-        messages, raw_images = openai_messages_to_hf_multimodal(request.messages)
+    def _prepare(
+        self,
+        request: ChatRequest,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        register_mm_path: Any = None,
+    ) -> PreparedChat:
+        messages, raw_images = openai_messages_to_hf_multimodal_with_types(request.messages)
 
         tools = request.tools if request.tool_choice != "none" else None
         strict_tools = bool(tools and any(t["function"].get("strict") for t in tools))
@@ -361,9 +421,9 @@ class ChatService:
         if strict_tools and request.stop:
             raise OpenAIProtocolError("strict tools do not support stop", param="stop", code="unsupported_parameter")
         if raw_images:
-            if self._vision_encoder is None:
+            if not self.vision_supported:
                 raise OpenAIProtocolError(
-                    "image input is not supported for this model",
+                    "image input is not supported for this server configuration",
                     param="messages",
                     code="unsupported_parameter",
                 )
@@ -440,36 +500,36 @@ class ChatService:
             prefix = ("</think>\n\n" if request.enable_thinking else "") + tool_prefix
             prompt_ids += list(tokenizer.encode(prefix, add_special_tokens=False))
 
-        mm_payload_path: Optional[str] = None
-        mrope_delta = 0
+        expanded_prompt_len = len(prompt_ids)
         if raw_images:
             try:
-                encoded_vision = self._vision_encoder.encode_image_bytes(raw_images)
-                prompt_ids, mm_payload_path, mrope_delta = (
-                    self._vision_encoder.expand_prompt_and_write_payload(
-                        prompt_ids, encoded_vision
-                    )
-                )
+                vision_plan = self._vision_encoder.inspect_images(raw_images)
             except OpenAIProtocolError:
-                _cleanup_mm_payload(mm_payload_path)
                 raise
             except ValueError as exc:
-                _cleanup_mm_payload(mm_payload_path)
                 raise OpenAIProtocolError(str(exc), param="messages") from exc
             except Exception as exc:
-                _cleanup_mm_payload(mm_payload_path)
-                raise ChatServiceError(f"vision encoding failed: {exc}", code="compute_error") from exc
+                raise ChatServiceError(f"vision inspection failed: {exc}", code="compute_error") from exc
+            img_tok = self._vision_encoder.config.image_token_id
+            placeholder_count = sum(1 for tid in prompt_ids if int(tid) == img_tok)
+            if placeholder_count != len(vision_plan.tokens_per_image):
+                raise OpenAIProtocolError(
+                    f"prompt had {placeholder_count} image placeholders, expected {len(vision_plan.tokens_per_image)}",
+                    param="messages",
+                )
+            expanded_prompt_len = (
+                len(prompt_ids) - placeholder_count + sum(vision_plan.tokens_per_image)
+            )
 
-        if len(prompt_ids) >= self._max_seq_len:
-            _cleanup_mm_payload(mm_payload_path)
+        if expanded_prompt_len >= self._max_seq_len:
             raise OpenAIProtocolError(
                 "context length exceeded",
                 param="messages",
             )
 
-        remaining = self._max_seq_len - len(prompt_ids)
+        remaining = self._max_seq_len - expanded_prompt_len
 
-        budget = self.inference_budget_for(len(prompt_ids))
+        budget = self.inference_budget_for(expanded_prompt_len)
         max_new_tokens = min(request.max_new_tokens, budget, remaining)
 
         effective_thinking = (
@@ -551,6 +611,35 @@ class ChatService:
         if grammar is not None:
             grammar.after_reasoning = effective_thinking
 
+        mm_payload_path: Optional[str] = None
+        mrope_delta = 0
+        if raw_images:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _PrepareCancelled("request cancelled before vision encode")
+            try:
+                encoded_vision = self._vision_encoder.encode_image_bytes(raw_images)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _PrepareCancelled("request cancelled before writing vision payload")
+                prompt_ids, mm_payload_path, mrope_delta = (
+                    self._vision_encoder.expand_prompt_and_write_payload(
+                        prompt_ids, encoded_vision
+                    )
+                )
+                if register_mm_path is not None and mm_payload_path is not None:
+                    register_mm_path(mm_payload_path)
+            except _PrepareCancelled:
+                cleanup_mm_payload(mm_payload_path)
+                raise
+            except OpenAIProtocolError:
+                cleanup_mm_payload(mm_payload_path)
+                raise
+            except ValueError as exc:
+                cleanup_mm_payload(mm_payload_path)
+                raise OpenAIProtocolError(str(exc), param="messages") from exc
+            except Exception as exc:
+                cleanup_mm_payload(mm_payload_path)
+                raise ChatServiceError(f"vision encoding failed: {exc}", code="compute_error") from exc
+
         prefix_save_hint = 0
         caps = getattr(self._compute, "capabilities", None)
         if (not mm_payload_path
@@ -580,34 +669,34 @@ class ChatService:
     # ----------------------------------------------------------------- non-stream
 
     async def complete(self, request: ChatRequest) -> AssistantResult:
-        prepared = await asyncio.to_thread(self.prepare, request)
-        if request.stop or prepared.tool_prefix or prepared.grammar is not None:
-            content, reasoning_parts, calls = [], [], []
-            done = None
-            async for event in self.stream(request, prepared):
-                if isinstance(event, ContentDelta):
-                    content.append(event.text)
-                elif isinstance(event, ReasoningDelta):
-                    reasoning_parts.append(event.text)
-                elif isinstance(event, ToolCallDelta):
-                    calls.append({"type": "function", "function": {
-                        "name": event.name, "arguments": event.arguments}})
-                elif isinstance(event, StreamDone):
-                    done = event
-            if done is None:
-                raise ChatServiceError("compute ended without a done event", code="compute_error")
-            return AssistantResult(
-                content="".join(content), tool_calls=calls,
-                finish_reason=done.finish_reason, prompt_tokens=done.prompt_tokens,
-                completion_tokens=done.completion_tokens, cached_tokens=done.cached_tokens,
-                reasoning_content="".join(reasoning_parts),
-                reasoning_tokens=done.reasoning_tokens,
-                stop_sequence=done.stop_sequence)
-
+        prepared = await self.prepare_async(request)
         try:
+            if request.stop or prepared.tool_prefix or prepared.grammar is not None:
+                content, reasoning_parts, calls = [], [], []
+                done = None
+                async for event in self.stream(request, prepared):
+                    if isinstance(event, ContentDelta):
+                        content.append(event.text)
+                    elif isinstance(event, ReasoningDelta):
+                        reasoning_parts.append(event.text)
+                    elif isinstance(event, ToolCallDelta):
+                        calls.append({"type": "function", "function": {
+                            "name": event.name, "arguments": event.arguments}})
+                    elif isinstance(event, StreamDone):
+                        done = event
+                if done is None:
+                    raise ChatServiceError("compute ended without a done event", code="compute_error")
+                return AssistantResult(
+                    content="".join(content), tool_calls=calls,
+                    finish_reason=done.finish_reason, prompt_tokens=done.prompt_tokens,
+                    completion_tokens=done.completion_tokens, cached_tokens=done.cached_tokens,
+                    reasoning_content="".join(reasoning_parts),
+                    reasoning_tokens=done.reasoning_tokens,
+                    stop_sequence=done.stop_sequence)
+
             done = await self._generate(prepared, request)
         finally:
-            _cleanup_mm_payload(prepared.mm_payload_path)
+            cleanup_mm_payload(prepared.mm_payload_path)
 
         generated_ids = [int(x) for x in done.get("generated_ids", [])]
         log_tokens(generated_ids)
@@ -697,7 +786,7 @@ class ChatService:
     async def stream(self, request: ChatRequest,
                      prepared: Optional[PreparedChat] = None) -> AsyncIterator[Any]:
         if prepared is None:
-            prepared = await asyncio.to_thread(self.prepare, request)
+            prepared = await self.prepare_async(request)
         inner = self._stream_impl(prepared, request)
         try:
             async for event in inner:
@@ -706,7 +795,7 @@ class ChatService:
             try:
                 await inner.aclose()
             finally:
-                _cleanup_mm_payload(prepared.mm_payload_path)
+                cleanup_mm_payload(prepared.mm_payload_path)
 
     async def _stream_impl(self, prepared: PreparedChat,
                            request: ChatRequest) -> AsyncIterator[Any]:

@@ -2174,7 +2174,7 @@ Result<StepResult> ContinuousBatcher::step() {
                 safe_steps = std::min(safe_steps, std::min(rem_tok, rem_seq));
                 mcu_burst_base_pos[r] = req->sequence.position;
                 mcu_burst.initial_tokens[r] = plan.token_ids[sched.token_begin];
-                if (req->sequence.mrope_delta != 0) {
+                if (req->sequence.mrope_delta != 0 || req->sequence.has_multimodal) {
                     all_ok = false;
                     break;
                 }

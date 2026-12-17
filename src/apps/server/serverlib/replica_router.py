@@ -124,9 +124,21 @@ class ReplicaRouter:
                     bool(getattr(state.client.capabilities, "systemone", False))
                     for state in self._states
                 ),
+                vision_supported=all(
+                    bool(getattr(state.client.capabilities, "vision_supported", False))
+                    for state in self._states
+                ),
                 vision_gpu=all(
                     bool(getattr(state.client.capabilities, "vision_gpu", False))
                     for state in self._states
+                ),
+                vision_payload_format=(
+                    getattr(first_caps, "vision_payload_format", "none")
+                    if all(
+                        bool(getattr(state.client.capabilities, "vision_supported", False))
+                        for state in self._states
+                    )
+                    else "none"
                 ),
                 clef_max_prompt_tokens=min((n for n in clef_prompts if n is not None), default=None),
                 clef_max_questions=min((n for n in clef_qs if n is not None), default=None),

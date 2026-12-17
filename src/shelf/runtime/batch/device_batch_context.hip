@@ -19,7 +19,9 @@ Result<gpu::Tensor> allocate_tensor(gpu::GpuArena& arena, std::size_t count) {
     return t_res.release();
 }
 }
-Result<DeviceBatchContextStorage> create_device_batch_context(gpu::GpuArena& arena, uint32_t max_requests, uint32_t max_tokens) {
+Result<DeviceBatchContextStorage> create_device_batch_context(
+    gpu::GpuArena& arena, uint32_t max_requests, uint32_t max_tokens,
+    bool allocate_rope_positions) {
     if (max_requests == 0 || max_tokens == 0) return Status::invalid_argument("max_requests and max_tokens must be > 0", __FILE__, __LINE__);
     if (arena.is_shutdown()) return Status::invalid_state("arena shutdown", __FILE__, __LINE__);
     if (arena.device() < 0) return Status::invalid_state("arena device invalid", __FILE__, __LINE__);
@@ -37,9 +39,11 @@ Result<DeviceBatchContextStorage> create_device_batch_context(gpu::GpuArena& are
     auto t_pos = allocate_tensor<uint32_t>(arena, max_tokens);
     if (!t_pos.ok()) return t_pos.status();
     s.row_positions = t_pos.release();
-    auto t_rope_pos = allocate_tensor<uint32_t>(arena, max_tokens);
-    if (!t_rope_pos.ok()) return t_rope_pos.status();
-    s.rope_positions = t_rope_pos.release();
+    if (allocate_rope_positions) {
+        auto t_rope_pos = allocate_tensor<uint32_t>(arena, max_tokens);
+        if (!t_rope_pos.ok()) return t_rope_pos.status();
+        s.rope_positions = t_rope_pos.release();
+    }
     const uint32_t out_cap = max_requests > max_tokens ? max_requests : max_tokens;
     auto t_out_rows = allocate_tensor<uint32_t>(arena, out_cap);
     if (!t_out_rows.ok()) return t_out_rows.status();

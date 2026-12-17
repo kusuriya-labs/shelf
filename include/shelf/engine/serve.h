@@ -138,6 +138,8 @@ class ServeController {
 
     bool mtp_enabled() const noexcept;
     bool dflash_enabled() const noexcept;
+    bool vision_supported() const noexcept;
+    bool vision_gpu_active() const noexcept;
     bool has_inflight() const noexcept;
     bool has_mtp_active() const noexcept;
     bool has_request(int64_t request_id) const noexcept;

@@ -13,6 +13,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <vector>
@@ -114,6 +116,7 @@ struct ComputeOptions {
         shelf::runtime::SpecBudgetPolicy::Auto;
     bool ngram = false;
     bool no_ngram = false;
+    bool vision = false;
     bool no_vision = false;
     unsigned long ngram_drafts = 15;
     unsigned long ngram_min_match = 0;
@@ -150,6 +153,15 @@ inline bool compute_ngram_enabled(const ComputeOptions& opt) {
 
 inline bool compute_dflash_enabled(const ComputeOptions& opt) {
     return !opt.dflash2_model_dir.empty();
+}
+
+inline bool compute_vision_enabled(const ComputeOptions& opt) {
+    if (opt.no_vision) return false;
+    if (opt.vision) return true;
+    const char* disable_env = std::getenv("SHELF_DISABLE_VISION");
+    if (disable_env != nullptr && std::strcmp(disable_env, "1") == 0) return false;
+    const char* enable_env = std::getenv("SHELF_VISION");
+    return enable_env != nullptr && std::strcmp(enable_env, "1") == 0;
 }
 
 void compute_usage(const char* prog);

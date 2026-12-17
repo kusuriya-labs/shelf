@@ -102,6 +102,9 @@ target_include_directories(test_jsonl_input PRIVATE "${CMAKE_SOURCE_DIR}/src")
 shelf_add_test(NAME test_stdio_request_parse SOURCE unit/test_stdio_request_parse.cpp LABELS "cpu;required" TIMEOUT 15 LIBRARIES shelf_inference_scheduling)
 target_include_directories(test_stdio_request_parse PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_include_directories(test_stdio_request_parse SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
+shelf_add_test(NAME test_vision_payload SOURCE unit/test_vision_payload.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_engine)
+target_include_directories(test_vision_payload PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_include_directories(test_vision_payload SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 shelf_add_test(NAME test_prefix_cache_retention SOURCE unit/test_prefix_cache_retention.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_inference_prefix)
 shelf_add_test(NAME test_post_thinking_sampling SOURCE unit/test_post_thinking_sampling.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime shelf_models)
 target_sources(test_post_thinking_sampling PRIVATE "${CMAKE_SOURCE_DIR}/src/apps/compute/compute_cli.cpp")
@@ -924,6 +927,11 @@ set_tests_properties(test_kernel_spill_contract
 add_test(NAME test_mcu_hsaco_static_safety_unit
          COMMAND python3 "${CMAKE_SOURCE_DIR}/tests/python/test_check_mcu_hsaco_static_safety.py")
 set_tests_properties(test_mcu_hsaco_static_safety_unit
+                     PROPERTIES LABELS "cpu;required" TIMEOUT 60)
+
+add_test(NAME test_vision_python
+         COMMAND python3 "${CMAKE_SOURCE_DIR}/tests/python/test_vision.py")
+set_tests_properties(test_vision_python
                      PROPERTIES LABELS "cpu;required" TIMEOUT 60)
 
 add_test(NAME test_mcu_hsaco_static_safety

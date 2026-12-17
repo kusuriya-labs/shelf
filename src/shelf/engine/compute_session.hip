@@ -408,34 +408,6 @@ Status ComputeSession::initialize(const ComputeConfig& config,
         if (!adapter_st.ok()) return adapter_st;
     }
 
-    {
-        const char* disable_env = std::getenv("SHELF_DISABLE_VISION");
-        const bool vision_disabled = !state.config_.enable_vision ||
-            (disable_env != nullptr && std::strcmp(disable_env, "1") == 0);
-        if (!vision_disabled) {
-            auto vcfg_res = models::qwen4::vision::detect_vision_config(state.config_.model_dir);
-            if (!vcfg_res.ok()) {
-                fprintf(stderr, "VISION_GPU_DISABLED reason=%s\n", vcfg_res.status().message().c_str());
-                fflush(stderr);
-            } else if (vcfg_res.value().has_value()) {
-                const auto v_t0 = std::chrono::steady_clock::now();
-                auto venc_res = models::qwen4::vision::VisionEncoder::create(
-                    state.config_.model_dir, *vcfg_res.value(), *state.arena_, state.stream_);
-                if (!venc_res.ok()) return venc_res.status();
-                state.vision_encoder_ = venc_res.release();
-                const auto v_t1 = std::chrono::steady_clock::now();
-                const double v_ms = std::chrono::duration<double, std::milli>(v_t1 - v_t0).count();
-                fprintf(stderr,
-                        "VISION_GPU_READY weights_mib=%.2f workspace_mib=%.2f total_mib=%.2f load_ms=%.1f\n",
-                        static_cast<double>(state.vision_encoder_->weights_arena_bytes()) / (1024.0 * 1024.0),
-                        static_cast<double>(state.vision_encoder_->workspace_arena_bytes()) / (1024.0 * 1024.0),
-                        static_cast<double>(state.vision_encoder_->total_arena_bytes()) / (1024.0 * 1024.0),
-                        v_ms);
-                fflush(stderr);
-            }
-        }
-    }
-
     return initialize_single_gpu_runtime(effective_loop_depth);
 }
 
@@ -508,6 +480,20 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
             return runtime::prefix_cache_bytes(prefix_config, gdn_layout, qsa, ple);
         };
 
+    models::VisionReservePlan vision_plan{};
+    {
+        const char* disable_env = std::getenv("SHELF_DISABLE_VISION");
+        const bool vision_enabled = state.borrowed_model_ == nullptr &&
+            state.config_.enable_vision &&
+            !(disable_env != nullptr && std::strcmp(disable_env, "1") == 0);
+        if (vision_enabled) {
+            auto vplan_res = models::VisionEncoderSession::plan_reserve(
+                state.config_.model_dir, text_config.hidden_size);
+            if (!vplan_res.ok()) return vplan_res.status();
+            vision_plan = vplan_res.value();
+        }
+    }
+
     runtime::ExecutorConfig exec_config;
     exec_config.max_batch_rows = state.exec_max_tokens_;
     exec_config.max_scheduled_requests = max_concurrent;
@@ -518,6 +504,7 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     exec_config.max_context_tokens = state.config_.max_seq_len + 1u;
     exec_config.backend = state.config_.decode_backend;
     exec_config.disable_head_screen = state.config_.require_exact_logits || runtime::logit_bias_enabled();
+    exec_config.allocate_rope_positions = vision_plan.enabled;
     exec_config.emit_normed_token_hidden = state.config_.mtp;
     if (exec_config.emit_normed_token_hidden) {
         const std::uint32_t width = loaded_model.mtp_token_hidden_width();
@@ -605,10 +592,12 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
             __FILE__, __LINE__);
     }
     const std::size_t clef_reserve_bytes = clef_plan.reserve_bytes;
+    const std::size_t vision_reserve_bytes = vision_plan.reserve_bytes;
 
     if (auto_arena) {
         const std::size_t arena_free_now = state.arena_->capacity() - state.arena_->used();
-        const std::size_t fixed_bytes = kv_required_bytes + drafter_total_bytes + clef_reserve_bytes;
+        const std::size_t fixed_bytes =
+            kv_required_bytes + drafter_total_bytes + clef_reserve_bytes + vision_reserve_bytes;
         const std::size_t available_for_runtime =
             arena_free_now > fixed_bytes ? arena_free_now - fixed_bytes : 0u;
         if (state.config_.working_set_reserve_bytes > available_for_runtime) {
@@ -670,7 +659,7 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     prepare_request.budget.prefix_bytes = prefix_bytes.total() + prefix_capture_bytes;
     prepare_request.budget.prefix_capture_bytes = prefix_capture_bytes;
     prepare_request.budget.draft_runtime_bytes = drafter_total_bytes;
-    prepare_request.budget.optional_reserve_bytes += clef_reserve_bytes;
+    prepare_request.budget.optional_reserve_bytes += clef_reserve_bytes + vision_reserve_bytes;
     if (state.config_.draft_config_ready &&
         prepare_request.budget.safety_margin_bytes == 0u) {
         prepare_request.budget.safety_margin_bytes = 16ull * 1024ull * 1024ull;
@@ -778,6 +767,23 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
             clef_plan.cache_pages, state.config_.page_tokens, *state.arena_, state.stream());
         if (!clef_res.ok()) return clef_res.status();
         state.clef_head_ = clef_res.release();
+    }
+
+    if (vision_plan.enabled) {
+        const auto v_t0 = std::chrono::steady_clock::now();
+        auto venc_res = models::VisionEncoderSession::create(
+            state.config_.model_dir, *state.arena_, state.stream(), text_config.hidden_size);
+        if (!venc_res.ok()) return venc_res.status();
+        state.vision_encoder_ = venc_res.release();
+        const auto v_t1 = std::chrono::steady_clock::now();
+        const double v_ms = std::chrono::duration<double, std::milli>(v_t1 - v_t0).count();
+        fprintf(stderr,
+                "VISION_GPU_READY weights_mib=%.2f workspace_mib=%.2f total_mib=%.2f load_ms=%.1f\n",
+                static_cast<double>(state.vision_encoder_->weights_arena_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(state.vision_encoder_->workspace_arena_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(state.vision_encoder_->total_arena_bytes()) / (1024.0 * 1024.0),
+                v_ms);
+        fflush(stderr);
     }
 
     MemoryPlan final_plan = make_plan(

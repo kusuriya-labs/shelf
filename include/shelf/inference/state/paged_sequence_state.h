@@ -24,6 +24,7 @@ struct PagedSequenceState {
           position(0),
           max_seq_len(0),
           mrope_delta(0),
+          has_multimodal(false),
           poisoned_(false) {}
 
     PagedSequenceState(const PagedSequenceState&) = delete;
@@ -36,6 +37,7 @@ struct PagedSequenceState {
           position(std::exchange(other.position, 0)),
           max_seq_len(std::exchange(other.max_seq_len, 0)),
           mrope_delta(std::exchange(other.mrope_delta, 0)),
+          has_multimodal(std::exchange(other.has_multimodal, false)),
           block_table(std::move(other.block_table)),
           kv_pool_(std::exchange(other.kv_pool_, nullptr)),
           seq_pool_(std::exchange(other.seq_pool_, nullptr)),
@@ -51,6 +53,7 @@ struct PagedSequenceState {
     uint32_t position;
     uint32_t max_seq_len;
     int32_t mrope_delta;
+    bool has_multimodal;
 
     std::vector<PageId> block_table;
 

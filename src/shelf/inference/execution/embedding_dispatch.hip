@@ -164,8 +164,12 @@ Result<OptimizedLaunchResult> try_launch_embedding(
             return Status::hip_error("embedding int8_w32 optimized launch",
                                      hipGetErrorString(herr), __FILE__, __LINE__);
     }
-    if (ctx.mm_embed_count > 0u && ctx.mm_embed_rows != nullptr &&
-        ctx.mm_embeds != nullptr) {
+    uint32_t physical_launches = 1u;
+    if (ctx.mm_embed_count > 0u) {
+        if (ctx.mm_embed_rows == nullptr || ctx.mm_embeds == nullptr) {
+            return Status::invalid_argument(
+                "multimodal embed buffers missing", __FILE__, __LINE__);
+        }
         if (ctx.mm_embed_hidden != phys.hidden_size) {
             return Status::invalid_argument(
                 "multimodal embed hidden_size mismatch", __FILE__, __LINE__);
@@ -179,8 +183,9 @@ Result<OptimizedLaunchResult> try_launch_embedding(
             return Status::hip_error("embedding multimodal scatter launch",
                                      hipGetErrorString(serr), __FILE__, __LINE__);
         }
+        physical_launches = 2u;
     }
-    record_physical_launch(1);
+    record_physical_launch(physical_launches);
     record_optimized_op();
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
 }

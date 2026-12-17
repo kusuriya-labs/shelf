@@ -367,7 +367,9 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     {"prefix_cache_host_bytes", runtime.prefix_cache_host_bytes()},
                     {"max_seq_len", runtime.config().max_seq_len},
                     {"systemone", runtime.systemone_active()},
-                    {"vision_gpu", runtime.vision_gpu_active()},
+                    {"vision_supported", serve->vision_supported()},
+                    {"vision_gpu", serve->vision_gpu_active()},
+                    {"vision_payload_format", serve->vision_gpu_active() ? "SHLFMM02" : "none"},
                     {"batch_frames", true},
                 };
                 if (runtime.systemone_active()) {

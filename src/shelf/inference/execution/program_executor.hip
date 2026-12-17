@@ -694,6 +694,18 @@ static Result<DispatchStepResult> launch_single_dispatch(
         return Status::unsupported(
             "exl3 linear has no correctness-path kernel", __FILE__, __LINE__);
     }
+    if (binding.kernel_id == ::shelf::runtime::KernelId::EMBEDDING_LOOKUP &&
+        ctx.mm_embed_count > 0u) {
+        return Status::unsupported(
+            "multimodal embedding scatter requires optimized embedding dispatch",
+            __FILE__, __LINE__);
+    }
+    if (binding.kernel_id == ::shelf::runtime::KernelId::ROPE &&
+        ctx.mrope_pos_3d != nullptr) {
+        return Status::unsupported(
+            "3D M-RoPE requires optimized rope dispatch",
+            __FILE__, __LINE__);
+    }
     if (g_op_fallback_debug_enabled) {
         std::fprintf(stderr, "FALLBACK op %zu %s rows=%u io=", i,
                      ::shelf::runtime::kernel_to_name(binding.kernel_id), domain.rows);

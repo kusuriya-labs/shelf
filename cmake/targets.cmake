@@ -148,6 +148,7 @@ add_library(shelf_weights STATIC
     src/shelf/weights/tensor_partition.cpp
     src/shelf/weights/canonical_partition.cpp
     src/shelf/weights/pinned_host_arena.cpp
+    src/shelf/weights/exl3_linear_loader.cpp
 )
 target_compile_features(shelf_weights PRIVATE cxx_std_20)
 target_include_directories(shelf_weights PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -688,7 +689,8 @@ add_library(shelf_models STATIC
     src/shelf/models/private_target_weights.cpp
     src/shelf/models/pipeline_stage_model.cpp
     src/shelf/models/tp_rank_model.cpp
-    src/shelf/models/clef_head.cpp)
+    src/shelf/models/clef_head.cpp
+    src/shelf/models/vision_encoder.cpp)
 target_compile_features(shelf_models PRIVATE cxx_std_20)
 target_include_directories(shelf_models PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_models PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -743,6 +745,7 @@ add_library(shelf_engine STATIC
     src/shelf/engine/inference_backend.cpp
     src/shelf/engine/inkling2_generation.cpp
     src/shelf/engine/compute_session.hip
+    src/shelf/engine/mm_payload.cpp
     src/shelf/engine/speculation.hip
     src/shelf/engine/serve.hip
 )

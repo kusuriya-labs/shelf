@@ -1422,11 +1422,15 @@ Result<PendingBatch> submit_co_batch(
         if (!ctx_status.ok()) return on_error(ctx_status);
     }
     bool any_mrope_delta = false;
+    bool any_multimodal = false;
     for (uint32_t i = 0u; i < R; ++i) {
-        if (batch.requests[i].sequence != nullptr &&
-            batch.requests[i].sequence->mrope_delta != 0) {
-            any_mrope_delta = true;
-            break;
+        if (batch.requests[i].sequence != nullptr) {
+            if (batch.requests[i].sequence->mrope_delta != 0) {
+                any_mrope_delta = true;
+            }
+            if (batch.requests[i].sequence->has_multimodal) {
+                any_multimodal = true;
+            }
         }
     }
     if (any_mrope_delta && ctx.rope_positions == nullptr && ctx.mrope_pos_3d == nullptr && N > 0u) {
@@ -1479,6 +1483,7 @@ Result<PendingBatch> submit_co_batch(
                                  executor.tp_schedules.empty() &&
                                  options.mcu_mtp_tail == nullptr &&
                                  !batch.speculative_verify && capture_count == 0u &&
+                                 !any_multimodal &&
                                  ctx.mm_embed_count == 0u && ctx.mrope_pos_3d == nullptr &&
                                  ctx.rope_positions == nullptr;
     if (!resident_decode) {
@@ -1664,7 +1669,8 @@ Result<PendingBatch> submit_co_batch(
         (single_verify_graph || multi_verify_graph) &&
         (use_verify_slot_cache || prep.num_stochastic_outputs == 0u);
     const bool mm_batch =
-        options.mm_embed_count > 0u || options.mrope_pos_3d != nullptr || any_mrope_delta;
+        options.mm_embed_count > 0u || options.mrope_pos_3d != nullptr ||
+        any_mrope_delta || any_multimodal;
     const bool tree_batch =
         mm_batch ||
         options.tree_anc_offsets != nullptr || options.tree_anc_positions != nullptr ||
@@ -1697,7 +1703,7 @@ Result<PendingBatch> submit_co_batch(
     const bool custom_batch_eligible =
         custom_decode.whole_program_dispatch != nullptr &&
         (!custom_decode.require_zero_target_taps || executor.config.target_hidden_tap_count == 0u) &&
-        ctx.mm_embed_count == 0u && ctx.mrope_pos_3d == nullptr &&
+        !mm_batch &&
         (custom_decode.whole_program_eligible == nullptr ||
          custom_decode.whole_program_eligible(ctx));
     uint64_t graph_custom_fingerprint = 0u;
@@ -4110,7 +4116,8 @@ Result<Executor> create_executor_from_plan(
         if (!st.ok()) return st;
     }
 
-    auto bctx_res = ::shelf::runtime::create_device_batch_context(arena, R, Npad);
+    auto bctx_res = ::shelf::runtime::create_device_batch_context(
+        arena, R, Npad, config.allocate_rope_positions);
     if (!bctx_res.ok()) return bctx_res.status();
     ex.batch_context_storage = bctx_res.release();
     ex.batch_context = ex.batch_context_storage.device_struct.data<::shelf::runtime::DeviceBatchContext>();

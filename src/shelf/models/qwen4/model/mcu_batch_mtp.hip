@@ -1401,6 +1401,8 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     for (uint32_t s = 0u; s < active_slots; ++s) {
         const auto& sl = slots[s];
         if (sl.drafter == nullptr || sl.sequence == nullptr || sl.drafter->sequence == nullptr ||
+            sl.sequence->mrope_delta != 0 || sl.drafter->sequence->mrope_delta != 0 ||
+            sl.sequence->has_multimodal || sl.drafter->sequence->has_multimodal ||
             sl.remaining_tokens == 0u || sl.precomputed_drafts != nullptr ||
             sl.boundary_capture != nullptr ||
             sl.page_tokens != 0u || sl.stop_after_token >= 0) {

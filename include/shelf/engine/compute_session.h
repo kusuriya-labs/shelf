@@ -123,7 +123,7 @@ struct ComputeConfig {
     uint32_t tp_combine_f32 = 0;
     ::shelf::runtime::DecodeBackend decode_backend =
         ::shelf::runtime::DecodeBackend::Hip;
-    bool enable_vision = true;
+    bool enable_vision = false;
     bool prefix_cache = true;
     uint32_t prefix_cache_checkpoints = 0;
     uint32_t prefix_cache_spec_ring_bytes = 0;

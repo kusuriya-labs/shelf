@@ -232,7 +232,8 @@ void compute_usage(const char* prog) {
     printf("                         with --dflash2-model-dir / --mtp; auto-enabled with --mtp\n");
     printf("                         on single GPU unless --no-ngram is set)\n");
     printf("  --no-ngram             disable online n-gram hybrid speculation\n");
-    printf("  --no-vision            disable native GPU vision encoder even when visual weights exist\n");
+    printf("  --vision               enable native GPU vision encoder (opt-in; also SHELF_VISION=1)\n");
+    printf("  --no-vision            disable native GPU vision encoder (overrides --vision / SHELF_VISION)\n");
     printf("  --ngram-drafts N       maximum n-gram draft tokens per round (default 15; standalone\n");
     printf("                         supports 3, 7, or 15 with HIP Graph verify)\n");
     printf("  --ngram-min-match N    minimum suffix match length (0 = auto: 4 greedy,\n");
@@ -587,6 +588,8 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             ngram = true;
         } else if (std::strcmp(argv[i], "--no-ngram") == 0) {
             opt.no_ngram = true;
+        } else if (std::strcmp(argv[i], "--vision") == 0) {
+            opt.vision = true;
         } else if (std::strcmp(argv[i], "--no-vision") == 0) {
             opt.no_vision = true;
         } else if (std::strcmp(argv[i], "--ngram-drafts") == 0 && i + 1 < argc) {

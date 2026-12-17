@@ -1,14 +1,14 @@
-"""CPU-only Qwen4 Vision Encoder + 3D Interleaved M-RoPE + binary SHM payload writer.
+"""Qwen4 Vision frontend: image validation/preprocessing, 3D Interleaved M-RoPE,
+private temporary payload writer (SHLFMM02 for native GPU HIP ViT / SHLFMM01 for
+optional CPU ViT fallback).
 
-Zero VRAM overhead on GPU:
-- Dequantizes EXL3 6-bit ``model.visual.*`` weights once on CPU into a cached
-  BF16 safetensors file under ``~/.cache/shelf/vision/`` (or
-  ``SHELF_VISION_CACHE_DIR``), leaving the model checkpoint directory untouched.
-- Runs the exact Qwen4 / Qwen3.5 ViT + PatchMerger forward pass on CPU.
-- Accepts ONLY base64-encoded image payloads (``data:image/...;base64,...`` or
-  Anthropic base64 image sources); never fetches remote URLs (no SSRF).
-- Writes compact binary multimodal payloads under ``/dev/shm/`` for zero-copy
-  ingestion by ``shelf-compute``.
+- Accepts ONLY base64 data URLs (``data:image/...;base64,...``); external URLs are
+  rejected to prevent SSRF.
+- Optional dependencies (Pillow, NumPy, PyTorch, safetensors) are imported lazily
+  so text-only server startup never requires them.
+- Animated GIF/WebP images use only the first frame (frame 0).
+- Temporary payload files are created exclusively with mode ``0600`` inside a
+  private ``0700`` directory and removed deterministically by the request owner.
 """
 
 from __future__ import annotations
@@ -21,7 +21,9 @@ import json
 import math
 import os
 import re
+import stat
 import struct
+import tempfile
 import threading
 import time
 import uuid
@@ -29,8 +31,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
-import numpy as np
-from PIL import Image, UnidentifiedImageError
+
+def _require_numpy():
+    try:
+        import numpy as np
+        return np
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError("numpy package is required for Qwen4 vision preprocessing") from exc
+
+
+def require_pil():
+    try:
+        from PIL import Image, UnidentifiedImageError
+        return Image, UnidentifiedImageError
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError("Pillow package is required when --vision is enabled") from exc
 
 
 def _require_torch():
@@ -48,53 +63,78 @@ def _require_safetensors():
         raise RuntimeError("safetensors package is required for CPU Qwen4 vision fallback") from exc
 
 
-# Binary payload v1 header (40 bytes, precomputed BF16 embeddings):
-#   magic[8]          = b"SHLFMM01"
-#   version           = uint32 (1)
-#   num_embeds        = uint32
-#   hidden_size       = uint32
-#   seq_len           = uint32
-#   mrope_section[3]  = 3 * uint32 (e.g. 11, 11, 10)
-#   reserved          = uint32 (0)
 MM_PAYLOAD_MAGIC = b"SHLFMM01"
 MM_PAYLOAD_VERSION = 1
 MM_HEADER_STRUCT = struct.Struct("<8sIIIIIIII")
 
-# Binary payload v2 header (48 bytes, raw BF16 patches for native GPU ViT):
-#   magic[8]          = b"SHLFMM02"
-#   version           = uint32 (2)
-#   num_embeds        = uint32
-#   hidden_size       = uint32
-#   seq_len           = uint32
-#   mrope_section[3]  = 3 * uint32 (e.g. 11, 11, 10)
-#   num_images        = uint32
-#   num_patches       = uint32
-#   patch_dim         = uint32 (e.g. 1536)
 MM_PAYLOAD_V2_MAGIC = b"SHLFMM02"
 MM_PAYLOAD_V2_VERSION = 2
 MM_HEADER_V2_STRUCT = struct.Struct("<8sIIIIIIIIII")
 
 INT8_FIXED_S0 = 4.0 * 887.0 / 131072.0
 EXL3_MUL24_MULT = 0xDCD12D
-MAX_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MiB decoded safety limit
-DEFAULT_MAX_PIXELS = 1003520  # ~1000x1000 (~980 merged tokens; 512x512 = 256 tokens)
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_IMAGES_PER_REQUEST = 16
+MAX_SOURCE_PIXELS_PER_IMAGE = 36_000_000
+MAX_TOTAL_SOURCE_PIXELS = 64_000_000
+MAX_TOTAL_PATCHES = 16384
+DEFAULT_MAX_PIXELS = 1003520
 DEFAULT_MIN_PIXELS = 65536
-ALLOWED_IMAGE_MEDIA_TYPES = frozenset({
-    "image/png",
-    "image/jpeg",
-    "image/jpg",
-    "image/webp",
-    "image/gif",
-    "image/bmp",
+MAX_VISION_HEAD_DIM = 80
+
+SUPPORTED_VISION_MODEL_TYPES = frozenset({
+    "qwen4_moe_vision",
+    "qwen4_vision",
+    "qwen3_5_moe_vision",
+    "qwen3_5_vision",
 })
+
+MEDIA_TYPE_TO_PIL_FORMAT = {
+    "image/png": "PNG",
+    "image/jpeg": "JPEG",
+    "image/jpg": "JPEG",
+    "image/webp": "WEBP",
+    "image/gif": "GIF",
+    "image/bmp": "BMP",
+}
+ALLOWED_IMAGE_MEDIA_TYPES = frozenset(MEDIA_TYPE_TO_PIL_FORMAT.keys())
+ALLOWED_PIL_FORMATS = frozenset(MEDIA_TYPE_TO_PIL_FORMAT.values())
 
 _DATA_URL_RE = re.compile(
     r"^data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$",
     re.DOTALL,
 )
+_B64_COMPACT_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 
 _HADAMARD_128: Any = None
 _HADAMARD_LOCK = threading.Lock()
+
+
+def _env_positive_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def max_images_per_request() -> int:
+    return _env_positive_int("SHELF_VISION_MAX_IMAGES", MAX_IMAGES_PER_REQUEST)
+
+
+def max_source_pixels_per_image() -> int:
+    return _env_positive_int("SHELF_VISION_MAX_IMAGE_SOURCE_PIXELS", MAX_SOURCE_PIXELS_PER_IMAGE)
+
+
+def max_total_source_pixels() -> int:
+    return _env_positive_int("SHELF_VISION_MAX_SOURCE_PIXELS", MAX_TOTAL_SOURCE_PIXELS)
+
+
+def max_total_patches() -> int:
+    return _env_positive_int("SHELF_VISION_MAX_PATCHES", MAX_TOTAL_PATCHES)
 
 
 def _get_hadamard_128():
@@ -167,6 +207,42 @@ def dequant_exl3_cpu(
     return w.T.contiguous()
 
 
+def _validate_base64_syntax(data_b64: str) -> str:
+    if not isinstance(data_b64, str) or not data_b64.strip():
+        raise ValueError("base64 image data must be a non-empty string")
+    compact = "".join(data_b64.split())
+    if not compact or (len(compact) % 4) != 0 or not _B64_COMPACT_RE.match(compact):
+        raise ValueError("invalid base64 image data")
+    pad = 2 if compact.endswith("==") else (1 if compact.endswith("=") else 0)
+    decoded_len = (len(compact) // 4) * 3 - pad
+    if decoded_len <= 0:
+        raise ValueError("decoded image payload is empty")
+    if decoded_len > MAX_IMAGE_BYTES:
+        raise ValueError(f"image exceeds maximum decoded size of {MAX_IMAGE_BYTES} bytes")
+    return compact
+
+
+def validate_data_url_image_syntax(url: str) -> str:
+    """Validate ``data:image/...;base64,...`` syntax without base64 decoding."""
+    if not isinstance(url, str) or not url:
+        raise ValueError("image_url.url must be a non-empty string")
+    if not url.startswith("data:"):
+        raise ValueError(
+            "only base64 data URLs (data:image/...;base64,...) are supported; "
+            "external HTTP/HTTPS/file URLs are not permitted"
+        )
+    match = _DATA_URL_RE.match(url)
+    if not match:
+        raise ValueError(
+            "image_url.url must be a valid base64 data URL (data:image/<type>;base64,...)"
+        )
+    media_type = match.group(1).lower()
+    if media_type not in ALLOWED_IMAGE_MEDIA_TYPES:
+        raise ValueError(f"unsupported image media_type: {media_type!r}")
+    _validate_base64_syntax(match.group(2))
+    return media_type
+
+
 def parse_data_url_image(url: str) -> tuple[str, bytes]:
     """Validate and decode a ``data:image/...;base64,...`` URL. Rejects remote URLs."""
     if not isinstance(url, str) or not url:
@@ -189,11 +265,7 @@ def parse_data_url_image(url: str) -> tuple[str, bytes]:
 
 def decode_base64_image_bytes(data_b64: str) -> bytes:
     """Decode base64 image bytes with strict size limit."""
-    if not isinstance(data_b64, str) or not data_b64.strip():
-        raise ValueError("base64 image data must be a non-empty string")
-    compact = "".join(data_b64.split())
-    if (len(compact) * 3) // 4 > MAX_IMAGE_BYTES + 4:
-        raise ValueError(f"image exceeds maximum decoded size of {MAX_IMAGE_BYTES} bytes")
+    compact = _validate_base64_syntax(data_b64)
     try:
         raw = base64.b64decode(compact, validate=True)
     except (binascii.Error, ValueError) as exc:
@@ -205,13 +277,135 @@ def decode_base64_image_bytes(data_b64: str) -> bytes:
     return raw
 
 
-def decode_pil_image(raw_bytes: bytes) -> Image.Image:
-    """Decode image bytes to an RGB PIL Image."""
+def _normalize_image_item(item: bytes | tuple[str | None, bytes]) -> tuple[str | None, bytes]:
+    if isinstance(item, tuple) and len(item) == 2:
+        media_type, raw = item
+        return (media_type.lower() if isinstance(media_type, str) else None), raw
+    return None, item
+
+
+def _verify_pil_format(img: Any, declared_media_type: str | None) -> str:
+    actual = (getattr(img, "format", None) or "").upper()
+    if actual not in ALLOWED_PIL_FORMATS:
+        raise ValueError(f"unsupported image format: {actual or 'unknown'!r}")
+    if declared_media_type is not None:
+        expected = MEDIA_TYPE_TO_PIL_FORMAT.get(declared_media_type.lower())
+        if expected is None or actual != expected:
+            raise ValueError(
+                f"image format mismatch: declared {declared_media_type!r} "
+                f"but decoded {actual!r}"
+            )
+    return actual
+
+
+@dataclass(frozen=True)
+class VisionImagePlan:
+    target_sizes: list[tuple[int, int]]
+    grids: list[tuple[int, int, int]]
+    tokens_per_image: list[int]
+    total_patches: int
+    total_source_pixels: int
+
+
+def inspect_image_bytes(
+    raw_images: Sequence[bytes | tuple[str | None, bytes]],
+    *,
+    patch_size: int = 16,
+    merge_size: int = 2,
+    min_pixels: int = DEFAULT_MIN_PIXELS,
+    max_pixels: int = DEFAULT_MAX_PIXELS,
+) -> VisionImagePlan:
+    """Inspect image headers without decoding full RGB pixels; enforces DoS and MIME checks."""
+    Image, UnidentifiedImageError = require_pil()
+    if not raw_images:
+        raise ValueError("images list must be non-empty")
+    img_limit = max_images_per_request()
+    if len(raw_images) > img_limit:
+        raise ValueError(f"too many images: {len(raw_images)} exceeds limit of {img_limit}")
+
+    per_img_pix_limit = max_source_pixels_per_image()
+    total_pix_limit = max_total_source_pixels()
+    total_patch_limit = max_total_patches()
+    factor = patch_size * merge_size
+    m2 = merge_size * merge_size
+
+    target_sizes: list[tuple[int, int]] = []
+    grids: list[tuple[int, int, int]] = []
+    tokens_per_image: list[int] = []
+    total_source_pixels = 0
+    total_patches = 0
+
+    for item in raw_images:
+        declared_mime, raw = _normalize_image_item(item)
+        if not isinstance(raw, (bytes, bytearray)) or not raw:
+            raise ValueError("image payload must be non-empty bytes")
+        if len(raw) > MAX_IMAGE_BYTES:
+            raise ValueError(f"image exceeds maximum decoded size of {MAX_IMAGE_BYTES} bytes")
+        try:
+            with Image.open(io.BytesIO(raw)) as img:
+                _verify_pil_format(img, declared_mime)
+                w, h = img.size
+        except Image.DecompressionBombError as exc:
+            raise ValueError(f"image exceeds pixel limit: {exc}") from exc
+        except (UnidentifiedImageError, OSError, ValueError, SyntaxError) as exc:
+            raise ValueError(f"failed to decode image: {exc}") from exc
+
+        if w <= 0 or h <= 0:
+            raise ValueError(f"invalid image dimensions: {w}x{h}")
+        src_pixels = w * h
+        if src_pixels > per_img_pix_limit:
+            raise ValueError(
+                f"image dimensions {w}x{h} ({src_pixels} pixels) exceed per-image limit {per_img_pix_limit}"
+            )
+        total_source_pixels += src_pixels
+        if total_source_pixels > total_pix_limit:
+            raise ValueError(
+                f"total source image pixels ({total_source_pixels}) exceed limit {total_pix_limit}"
+            )
+
+        rh, rw = smart_resize(h, w, factor=factor, min_pixels=min_pixels, max_pixels=max_pixels)
+        grid_h = rh // patch_size
+        grid_w = rw // patch_size
+        patches = grid_h * grid_w
+        total_patches += patches
+        if total_patches > total_patch_limit:
+            raise ValueError(
+                f"total vision patches ({total_patches}) exceed limit {total_patch_limit}"
+            )
+        target_sizes.append((rh, rw))
+        grids.append((1, grid_h, grid_w))
+        tokens_per_image.append(patches // m2)
+
+    return VisionImagePlan(
+        target_sizes=target_sizes,
+        grids=grids,
+        tokens_per_image=tokens_per_image,
+        total_patches=total_patches,
+        total_source_pixels=total_source_pixels,
+    )
+
+
+def decode_pil_image(raw_bytes: bytes, *, declared_media_type: str | None = None):
+    """Decode single image bytes to RGB PIL Image (frame 0 only for animated formats)."""
+    Image, UnidentifiedImageError = require_pil()
+    per_img_pix_limit = max_source_pixels_per_image()
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
+            _verify_pil_format(img, declared_media_type)
+            w, h = img.size
+            if w <= 0 or h <= 0:
+                raise ValueError(f"invalid image dimensions: {w}x{h}")
+            if w * h > per_img_pix_limit:
+                raise ValueError(
+                    f"image dimensions {w}x{h} exceed per-image limit {per_img_pix_limit}"
+                )
+            if getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1:
+                img.seek(0)
             img.load()
             return img.convert("RGB")
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
+    except Image.DecompressionBombError as exc:
+        raise ValueError(f"image exceeds pixel limit: {exc}") from exc
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError) as exc:
         raise ValueError(f"failed to decode image: {exc}") from exc
 
 
@@ -242,8 +436,9 @@ def smart_resize(
     return int(h_bar), int(w_bar)
 
 
-def float32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
+def float32_to_bf16_u16(arr):
     """Convert finite float32 NumPy array to IEEE-754 BF16 uint16 (round-to-nearest-even)."""
+    np = _require_numpy()
     a = np.ascontiguousarray(arr, dtype=np.float32)
     u32 = a.view(np.uint32)
     lsb = (u32 >> np.uint32(16)) & np.uint32(1)
@@ -251,8 +446,59 @@ def float32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray((rounded >> np.uint32(16)).astype("<u2"))
 
 
+def _pil_to_patches_numpy(
+    img,
+    *,
+    patch_size: int,
+    temporal_patch_size: int,
+    merge_size: int,
+    min_pixels: int,
+    max_pixels: int,
+    mean,
+    std,
+):
+    np = _require_numpy()
+    Image, _ = require_pil()
+    if getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1:
+        img.seek(0)
+    rgb = img.convert("RGB") if img.mode != "RGB" else img
+    w, h = rgb.size
+    rh, rw = smart_resize(
+        h, w, factor=patch_size * merge_size, min_pixels=min_pixels, max_pixels=max_pixels
+    )
+    if (rw, rh) != (w, h):
+        rgb = rgb.resize((rw, rh), resample=Image.Resampling.BICUBIC)
+    arr = np.asarray(rgb, dtype=np.float32).transpose(2, 0, 1) / np.float32(255.0)
+    arr = (arr - mean) / std
+
+    grid_h = rh // patch_size
+    grid_w = rw // patch_size
+    patches = arr.reshape(
+        3,
+        grid_h // merge_size,
+        merge_size,
+        patch_size,
+        grid_w // merge_size,
+        merge_size,
+        patch_size,
+    )
+    patches = patches.transpose(1, 4, 2, 5, 0, 3, 6)
+    expanded = np.broadcast_to(
+        patches[:, :, :, :, :, None, :, :],
+        patches.shape[:5] + (temporal_patch_size,) + patches.shape[5:],
+    )
+    flatten_patches = np.ascontiguousarray(
+        expanded.reshape(
+            grid_h * grid_w,
+            3 * temporal_patch_size * patch_size * patch_size,
+        ),
+        dtype=np.float32,
+    )
+    return flatten_patches, (1, grid_h, grid_w)
+
+
 def preprocess_images_numpy(
-    images: Sequence[Image.Image],
+    images: Sequence[Any],
     *,
     patch_size: int = 16,
     temporal_patch_size: int = 2,
@@ -261,60 +507,108 @@ def preprocess_images_numpy(
     max_pixels: int = DEFAULT_MAX_PIXELS,
     image_mean: Sequence[float] = (0.5, 0.5, 0.5),
     image_std: Sequence[float] = (0.5, 0.5, 0.5),
-) -> tuple[np.ndarray, list[tuple[int, int, int]]]:
-    """Pure-NumPy Qwen4 image preprocessing (ZERO PyTorch import)."""
-    factor = patch_size * merge_size
+):
+    """Pure-NumPy Qwen4 image preprocessing (no PyTorch import)."""
+    np = _require_numpy()
+    if not images:
+        raise ValueError("images list must be non-empty")
+    img_limit = max_images_per_request()
+    if len(images) > img_limit:
+        raise ValueError(f"too many images: {len(images)} exceeds limit of {img_limit}")
+    per_img_pix_limit = max_source_pixels_per_image()
+    total_pix_limit = max_total_source_pixels()
+    total_patch_limit = max_total_patches()
+    total_src_pix = 0
+    total_patches = 0
+    for img in images:
+        w, h = img.size
+        if w <= 0 or h <= 0:
+            raise ValueError(f"invalid image dimensions: {w}x{h}")
+        if w * h > per_img_pix_limit:
+            raise ValueError(f"image dimensions {w}x{h} exceed per-image limit {per_img_pix_limit}")
+        total_src_pix += w * h
+        if total_src_pix > total_pix_limit:
+            raise ValueError(f"total source image pixels ({total_src_pix}) exceed limit {total_pix_limit}")
+        rh, rw = smart_resize(
+            h, w, factor=patch_size * merge_size, min_pixels=min_pixels, max_pixels=max_pixels
+        )
+        total_patches += (rh // patch_size) * (rw // patch_size)
+        if total_patches > total_patch_limit:
+            raise ValueError(f"total vision patches ({total_patches}) exceed limit {total_patch_limit}")
+
     mean = np.asarray(image_mean, dtype=np.float32).reshape(3, 1, 1)
     std = np.asarray(image_std, dtype=np.float32).reshape(3, 1, 1)
 
-    patch_chunks: list[np.ndarray] = []
+    patch_chunks = []
     grids: list[tuple[int, int, int]] = []
-
     for img in images:
-        rgb = img.convert("RGB") if img.mode != "RGB" else img
-        w, h = rgb.size
-        rh, rw = smart_resize(
-            h, w, factor=factor, min_pixels=min_pixels, max_pixels=max_pixels
-        )
-        if (rw, rh) != (w, h):
-            rgb = rgb.resize((rw, rh), resample=Image.Resampling.BICUBIC)
-        arr = np.asarray(rgb, dtype=np.float32).transpose(2, 0, 1) / np.float32(255.0)
-        arr = (arr - mean) / std
-
-        grid_h = rh // patch_size
-        grid_w = rw // patch_size
-        patches = arr.reshape(
-            3,
-            grid_h // merge_size,
-            merge_size,
-            patch_size,
-            grid_w // merge_size,
-            merge_size,
-            patch_size,
-        )
-        # [grid_h//m, grid_w//m, m, m, C, patch, patch]
-        patches = patches.transpose(1, 4, 2, 5, 0, 3, 6)
-        # Expand temporal dimension (T=2 identical frames for still images)
-        expanded = np.broadcast_to(
-            patches[:, :, :, :, :, None, :, :],
-            patches.shape[:5] + (temporal_patch_size,) + patches.shape[5:],
-        )
-        flatten_patches = np.ascontiguousarray(
-            expanded.reshape(
-                grid_h * grid_w,
-                3 * temporal_patch_size * patch_size * patch_size,
-            ),
-            dtype=np.float32,
+        flatten_patches, grid = _pil_to_patches_numpy(
+            img,
+            patch_size=patch_size,
+            temporal_patch_size=temporal_patch_size,
+            merge_size=merge_size,
+            min_pixels=min_pixels,
+            max_pixels=max_pixels,
+            mean=mean,
+            std=std,
         )
         patch_chunks.append(flatten_patches)
-        grids.append((1, grid_h, grid_w))
+        grids.append(grid)
+
+    pixel_values = np.concatenate(patch_chunks, axis=0) if len(patch_chunks) > 1 else patch_chunks[0]
+    return np.ascontiguousarray(pixel_values, dtype=np.float32), grids
+
+
+def preprocess_image_bytes_numpy(
+    raw_images: Sequence[bytes | tuple[str | None, bytes]],
+    *,
+    patch_size: int = 16,
+    temporal_patch_size: int = 2,
+    merge_size: int = 2,
+    min_pixels: int = DEFAULT_MIN_PIXELS,
+    max_pixels: int = DEFAULT_MAX_PIXELS,
+    image_mean: Sequence[float] = (0.5, 0.5, 0.5),
+    image_std: Sequence[float] = (0.5, 0.5, 0.5),
+):
+    """Header-check all images first, then sequentially decode and convert one image at a time."""
+    np = _require_numpy()
+    inspect_image_bytes(
+        raw_images,
+        patch_size=patch_size,
+        merge_size=merge_size,
+        min_pixels=min_pixels,
+        max_pixels=max_pixels,
+    )
+    mean = np.asarray(image_mean, dtype=np.float32).reshape(3, 1, 1)
+    std = np.asarray(image_std, dtype=np.float32).reshape(3, 1, 1)
+
+    patch_chunks = []
+    grids: list[tuple[int, int, int]] = []
+    for item in raw_images:
+        declared_mime, raw = _normalize_image_item(item)
+        img = decode_pil_image(raw, declared_media_type=declared_mime)
+        try:
+            flatten_patches, grid = _pil_to_patches_numpy(
+                img,
+                patch_size=patch_size,
+                temporal_patch_size=temporal_patch_size,
+                merge_size=merge_size,
+                min_pixels=min_pixels,
+                max_pixels=max_pixels,
+                mean=mean,
+                std=std,
+            )
+        finally:
+            img.close()
+        patch_chunks.append(flatten_patches)
+        grids.append(grid)
 
     pixel_values = np.concatenate(patch_chunks, axis=0) if len(patch_chunks) > 1 else patch_chunks[0]
     return np.ascontiguousarray(pixel_values, dtype=np.float32), grids
 
 
 def preprocess_images(
-    images: Sequence[Image.Image],
+    images: Sequence[Any],
     *,
     patch_size: int = 16,
     temporal_patch_size: int = 2,
@@ -345,14 +639,9 @@ def compute_mrope_positions(
     *,
     image_token_id: int = 248056,
     spatial_merge_size: int = 2,
-) -> tuple[np.ndarray, np.ndarray, int]:
-    """Compute exact Qwen4 3D M-RoPE positions matching HF ``get_rope_index``.
-
-    Returns:
-        pos_3d: ``np.ndarray`` of shape ``(3, seq_len)``, dtype ``uint32``
-        embed_positions: ``np.ndarray`` of shape ``(num_image_tokens,)``, dtype ``uint32``
-        mrope_delta: ``int`` scalar offset for subsequent decode tokens
-    """
+):
+    """Compute exact Qwen4 3D M-RoPE positions matching HF ``get_rope_index``."""
+    np = _require_numpy()
     seq_len = len(input_ids)
     pos_3d = np.zeros((3, seq_len), dtype=np.uint32)
     embed_positions: list[int] = []
@@ -418,17 +707,66 @@ def compute_mrope_positions(
     return pos_3d, np.asarray(embed_positions, dtype=np.uint32), int(mrope_delta)
 
 
+def _ensure_private_mm_dir(shm_dir: str | None = None) -> str:
+    if shm_dir is not None:
+        os.makedirs(shm_dir, mode=0o700, exist_ok=True)
+        return shm_dir
+    base = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else tempfile.gettempdir()
+    private_dir = os.path.join(base, f"shelf_mm_{os.getuid()}_{os.getpid()}")
+    os.makedirs(private_dir, mode=0o700, exist_ok=True)
+    st = os.lstat(private_dir)
+    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
+        raise RuntimeError(f"insecure multimodal temporary directory: {private_dir}")
+    if (st.st_mode & 0o777) != 0o700:
+        os.chmod(private_dir, 0o700)
+    return private_dir
+
+
+def _write_private_binary_file(target_dir: str, chunks: Sequence[bytes]) -> str:
+    path = os.path.join(target_dir, f"shelf_mm_{uuid.uuid4().hex}.bin")
+    tmp_path = path + ".tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd: int | None = None
+    replaced = False
+    try:
+        fd = os.open(tmp_path, flags, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            fd = None
+            for chunk in chunks:
+                f.write(chunk)
+        os.replace(tmp_path, path)
+        replaced = True
+        return path
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        for candidate in (tmp_path, path if replaced else ""):
+            if candidate:
+                try:
+                    os.unlink(candidate)
+                except OSError:
+                    pass
+        raise
+
+
 def write_mm_payload_v2(
     *,
-    embed_positions: np.ndarray,
-    pos_3d: np.ndarray,
+    embed_positions,
+    pos_3d,
     grid_thw: Sequence[tuple[int, int, int]],
-    pixel_values_bf16_u16: np.ndarray,
+    pixel_values_bf16_u16,
     hidden_size: int = 2048,
     mrope_section: tuple[int, int, int] = (11, 11, 10),
-    shm_dir: str = "/dev/shm",
+    shm_dir: str | None = None,
 ) -> str:
     """Serialize raw BF16 patches + grid_thw + 3D M-RoPE positions (SHLFMM02) for native GPU ViT."""
+    np = _require_numpy()
     if pos_3d.ndim != 2 or pos_3d.shape[0] != 3:
         raise ValueError(f"pos_3d must have shape (3, seq_len), got {pos_3d.shape}")
     if pixel_values_bf16_u16.ndim != 2:
@@ -457,36 +795,23 @@ def write_mm_payload_v2(
     grid_u32 = np.ascontiguousarray(np.asarray(grid_thw, dtype="<u4").reshape(-1))
     pix_u16 = np.ascontiguousarray(pixel_values_bf16_u16, dtype="<u2")
 
-    target_dir = shm_dir if os.path.isdir(shm_dir) and os.access(shm_dir, os.W_OK) else "/tmp"
-    path = os.path.join(target_dir, f"shelf_mm_{uuid.uuid4().hex}.bin")
-    tmp_path = path + ".tmp"
-    try:
-        with open(tmp_path, "wb") as f:
-            f.write(header)
-            f.write(pos_u32.tobytes())
-            f.write(mrope_u32.tobytes())
-            f.write(grid_u32.tobytes())
-            f.write(pix_u16.tobytes())
-        os.replace(tmp_path, path)
-    except BaseException:
-        try:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-    return path
+    target_dir = _ensure_private_mm_dir(shm_dir)
+    return _write_private_binary_file(
+        target_dir,
+        (header, pos_u32.tobytes(), mrope_u32.tobytes(), grid_u32.tobytes(), pix_u16.tobytes()),
+    )
 
 
 def write_mm_payload(
     *,
-    embed_positions: np.ndarray,
-    pos_3d: np.ndarray,
+    embed_positions,
+    pos_3d,
     embeds_bf16,
     mrope_section: tuple[int, int, int] = (11, 11, 10),
-    shm_dir: str = "/dev/shm",
+    shm_dir: str | None = None,
 ) -> str:
-    """Serialize multimodal embeddings + 3D M-RoPE positions (SHLFMM01) to a binary SHM file."""
+    """Serialize multimodal embeddings + 3D M-RoPE positions (SHLFMM01) to a private binary file."""
+    np = _require_numpy()
     torch, _ = _require_torch()
     if pos_3d.ndim != 2 or pos_3d.shape[0] != 3:
         raise ValueError(f"pos_3d must have shape (3, seq_len), got {pos_3d.shape}")
@@ -520,16 +845,11 @@ def write_mm_payload(
     )
     emb_u16 = np.ascontiguousarray(emb_u16, dtype="<u2")
 
-    target_dir = shm_dir if os.path.isdir(shm_dir) and os.access(shm_dir, os.W_OK) else "/tmp"
-    path = os.path.join(target_dir, f"shelf_mm_{uuid.uuid4().hex}.bin")
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "wb") as f:
-        f.write(header)
-        f.write(pos_u32.tobytes())
-        f.write(mrope_u32.tobytes())
-        f.write(emb_u16.tobytes())
-    os.replace(tmp_path, path)
-    return path
+    target_dir = _ensure_private_mm_dir(shm_dir)
+    return _write_private_binary_file(
+        target_dir,
+        (header, pos_u32.tobytes(), mrope_u32.tobytes(), emb_u16.tobytes()),
+    )
 
 
 @dataclass(frozen=True)
@@ -554,6 +874,16 @@ class VisionConfig:
     image_std: tuple[float, float, float]
 
 
+_REQUIRED_VISUAL_TENSORS = (
+    "model.visual.patch_embed.proj.weight",
+    "model.visual.patch_embed.proj.bias",
+    "model.visual.pos_embed.weight",
+    "model.visual.merger.norm.weight",
+    "model.visual.merger.norm.bias",
+    "model.visual.blocks.0.norm1.weight",
+)
+
+
 def detect_vision_config(model_dir: str) -> VisionConfig | None:
     """Return VisionConfig if ``model_dir`` contains a supported Qwen4 vision tower."""
     cfg_path = Path(model_dir) / "config.json"
@@ -563,14 +893,43 @@ def detect_vision_config(model_dir: str) -> VisionConfig | None:
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     except Exception:
         return None
+    if not isinstance(cfg, dict) or cfg.get("language_model_only", False):
+        return None
     vcfg = cfg.get("vision_config")
-    if not isinstance(vcfg, dict) or cfg.get("language_model_only", False):
+    if not isinstance(vcfg, dict):
         return None
     vtype = str(vcfg.get("model_type") or "")
-    if vtype not in ("qwen4_moe_vision", "qwen3_5_moe_vision", "qwen3_vl_vision"):
+    if vtype not in SUPPORTED_VISION_MODEL_TYPES:
         return None
 
-    if not _find_visual_shard_paths(model_dir):
+    depth = int(vcfg.get("depth", 27))
+    hidden_size = int(vcfg.get("hidden_size", 1152))
+    intermediate_size = int(vcfg.get("intermediate_size", 4304))
+    num_heads = int(vcfg.get("num_heads", 16))
+    num_pos = int(vcfg.get("num_position_embeddings", 2304))
+    out_hidden_size = int(vcfg.get("out_hidden_size", 2048))
+    patch_size = int(vcfg.get("patch_size", 16))
+    spatial_merge_size = int(vcfg.get("spatial_merge_size", 2))
+    temporal_patch_size = int(vcfg.get("temporal_patch_size", 2))
+    in_channels = int(vcfg.get("in_channels", 3))
+
+    if (
+        depth <= 0 or hidden_size <= 0 or intermediate_size <= 0 or num_heads <= 0
+        or num_pos <= 0 or out_hidden_size <= 0 or patch_size <= 0
+        or spatial_merge_size <= 0 or temporal_patch_size <= 0 or in_channels <= 0
+    ):
+        return None
+    if (hidden_size % num_heads) != 0:
+        return None
+    head_dim = hidden_size // num_heads
+    if head_dim <= 0 or head_dim > MAX_VISION_HEAD_DIM or (head_dim % 4) != 0:
+        return None
+    side = math.isqrt(num_pos)
+    if side <= 0 or side * side != num_pos:
+        return None
+
+    shards = _find_visual_shard_paths(model_dir)
+    if not all(k in shards for k in _REQUIRED_VISUAL_TENSORS):
         return None
 
     tcfg = cfg.get("text_config") or {}
@@ -606,16 +965,16 @@ def detect_vision_config(model_dir: str) -> VisionConfig | None:
             pass
 
     return VisionConfig(
-        depth=int(vcfg.get("depth", 27)),
-        hidden_size=int(vcfg.get("hidden_size", 1152)),
-        intermediate_size=int(vcfg.get("intermediate_size", 4304)),
-        num_heads=int(vcfg.get("num_heads", 16)),
-        num_position_embeddings=int(vcfg.get("num_position_embeddings", 2304)),
-        out_hidden_size=int(vcfg.get("out_hidden_size", 2048)),
-        patch_size=int(vcfg.get("patch_size", 16)),
-        spatial_merge_size=int(vcfg.get("spatial_merge_size", 2)),
-        temporal_patch_size=int(vcfg.get("temporal_patch_size", 2)),
-        in_channels=int(vcfg.get("in_channels", 3)),
+        depth=depth,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_heads=num_heads,
+        num_position_embeddings=num_pos,
+        out_hidden_size=out_hidden_size,
+        patch_size=patch_size,
+        spatial_merge_size=spatial_merge_size,
+        temporal_patch_size=temporal_patch_size,
+        in_channels=in_channels,
         image_token_id=int(cfg.get("image_token_id", 248056)),
         vision_start_token_id=int(cfg.get("vision_start_token_id", 248053)),
         vision_end_token_id=int(cfg.get("vision_end_token_id", 248054)),
@@ -645,7 +1004,7 @@ def _find_visual_shard_paths(model_dir: str) -> dict[str, Path]:
         except Exception:
             pass
     found: dict[str, Path] = {}
-    for shard in sorted(root.glob("model*.safetensors")):
+    for shard in sorted(root.glob("*.safetensors")):
         try:
             with open(shard, "rb") as f:
                 raw_len = f.read(8)
@@ -689,7 +1048,7 @@ def extract_or_load_vision_weights(
 
     cache_path = _vision_cache_path(model_dir, list(key_to_shard.values()))
     if cache_path.is_file():
-        weights: dict[str, torch.Tensor] = {}
+        weights: dict[str, Any] = {}
         with safe_open(str(cache_path), framework="pt", device="cpu") as f:
             for k in f.keys():
                 weights[k] = f.get_tensor(k)
@@ -701,14 +1060,14 @@ def extract_or_load_vision_weights(
         def has_key(k: str) -> bool:
             return k in key_to_shard
 
-        def get_t(k: str) -> torch.Tensor:
+        def get_t(k: str):
             return handles[key_to_shard[k]].get_tensor(k)
 
         def load_linear(
             prefix: str,
             out_dim: int | None = None,
             in_dim: int | None = None,
-        ) -> tuple[torch.Tensor, torch.Tensor]:
+        ):
             if has_key(prefix + ".weight"):
                 w = get_t(prefix + ".weight").to(torch.bfloat16)
             elif has_key(prefix + ".trellis"):
@@ -733,7 +1092,7 @@ def extract_or_load_vision_weights(
                 w = w[:, :in_dim]
             return w.contiguous(), b.contiguous()
 
-        out: dict[str, torch.Tensor] = {}
+        out: dict[str, Any] = {}
         out["patch_embed.proj.weight"] = (
             get_t("model.visual.patch_embed.proj.weight").to(torch.bfloat16).contiguous()
         )
@@ -824,8 +1183,8 @@ def _vision_bilinear_indices_and_weights(
 ):
     torch, _ = _require_torch()
     side = num_grid_per_side
-    idx_parts: list[list[torch.Tensor]] = [[] for _ in range(4)]
-    weight_parts: list[list[torch.Tensor]] = [[] for _ in range(4)]
+    idx_parts: list[list[Any]] = [[] for _ in range(4)]
+    weight_parts: list[list[Any]] = [[] for _ in range(4)]
 
     for t, h, w in grid_thw:
         t, h, w = int(t), int(h), int(w)
@@ -889,7 +1248,7 @@ def _vision_position_ids(
 
 
 class _Qwen4VisionTower:
-    """Exact CPU Qwen4 / Qwen3.5 ViT + PatchMerger (fallback when native GPU ViT is unavailable)."""
+    """CPU Qwen4 / Qwen3.5 ViT + PatchMerger."""
 
     def __init__(self, vcfg: VisionConfig, weights: dict[str, Any], dtype):
         torch, _ = _require_torch()
@@ -907,7 +1266,7 @@ class _Qwen4VisionTower:
         self.patch_b = weights["patch_embed.proj.bias"].to(dtype).contiguous()
         self.pos_embed = weights["pos_embed.weight"].to(dtype).contiguous()
 
-        self.blocks: list[dict[str, torch.Tensor]] = []
+        self.blocks: list[dict[str, Any]] = []
         for i in range(vcfg.depth):
             self.blocks.append({
                 "norm1_w": weights[f"blocks.{i}.norm1.weight"].to(dtype).contiguous(),
@@ -1011,11 +1370,11 @@ class EncodedVisionResult:
     grid_thw: list[tuple[int, int, int]]
     tokens_per_image: list[int]
     encode_ms: float
-    pixel_values_bf16_u16: np.ndarray | None = None
+    pixel_values_bf16_u16: Any = None
 
 
 class Qwen4VisionEncoder:
-    """Qwen4 vision frontend: lightweight PIL+NumPy (gpu_mode=True) or lazy CPU ViT fallback."""
+    """Qwen4 vision frontend: Pillow+NumPy preprocessing (gpu_mode=True) or CPU ViT fallback."""
 
     def __init__(
         self,
@@ -1046,7 +1405,19 @@ class Qwen4VisionEncoder:
                 self._tower = _Qwen4VisionTower(self.config, weights, dt)
         return self._tower
 
-    def encode_pil_images(self, images: Sequence[Image.Image]) -> EncodedVisionResult:
+    def inspect_images(
+        self,
+        raw_images: Sequence[bytes | tuple[str | None, bytes]],
+    ) -> VisionImagePlan:
+        return inspect_image_bytes(
+            raw_images,
+            patch_size=self.config.patch_size,
+            merge_size=self.config.spatial_merge_size,
+            min_pixels=self.config.min_pixels,
+            max_pixels=self.config.max_pixels,
+        )
+
+    def encode_pil_images(self, images: Sequence[Any]) -> EncodedVisionResult:
         if not images:
             raise ValueError("images list must be non-empty")
         t0 = time.perf_counter()
@@ -1094,16 +1465,55 @@ class Qwen4VisionEncoder:
             encode_ms=ms,
         )
 
-    def encode_image_bytes(self, raw_images: Sequence[bytes]) -> EncodedVisionResult:
-        pil_images = [decode_pil_image(b) for b in raw_images]
-        return self.encode_pil_images(pil_images)
+    def encode_image_bytes(
+        self,
+        raw_images: Sequence[bytes | tuple[str | None, bytes]],
+    ) -> EncodedVisionResult:
+        if not raw_images:
+            raise ValueError("images list must be non-empty")
+        t0 = time.perf_counter()
+        m2 = self.config.spatial_merge_size ** 2
+        pv_f32, grids = preprocess_image_bytes_numpy(
+            raw_images,
+            patch_size=self.config.patch_size,
+            temporal_patch_size=self.config.temporal_patch_size,
+            merge_size=self.config.spatial_merge_size,
+            min_pixels=self.config.min_pixels,
+            max_pixels=self.config.max_pixels,
+            image_mean=self.config.image_mean,
+            image_std=self.config.image_std,
+        )
+        tokens_per_image = [(t * h * w) // m2 for t, h, w in grids]
+        if self.gpu_mode:
+            pv_bf16_u16 = float32_to_bf16_u16(pv_f32)
+            ms = (time.perf_counter() - t0) * 1000.0
+            return EncodedVisionResult(
+                image_embeds=None,
+                grid_thw=grids,
+                tokens_per_image=tokens_per_image,
+                encode_ms=ms,
+                pixel_values_bf16_u16=pv_bf16_u16,
+            )
+
+        torch, _ = _require_torch()
+        tower = self.ensure_loaded()
+        embeds = tower(torch.from_numpy(pv_f32), grids)
+        ms = (time.perf_counter() - t0) * 1000.0
+        return EncodedVisionResult(
+            image_embeds=embeds,
+            grid_thw=grids,
+            tokens_per_image=tokens_per_image,
+            encode_ms=ms,
+        )
 
     def expand_prompt_and_write_payload(
         self,
         unexpanded_input_ids: Sequence[int],
         encoded: EncodedVisionResult,
+        *,
+        shm_dir: str | None = None,
     ) -> tuple[list[int], str, int]:
-        """Expand single <|image_pad|> placeholders to N_i pads, compute 3D M-RoPE, write SHM payload."""
+        """Expand single <|image_pad|> placeholders to N_i pads, compute 3D M-RoPE, write payload."""
         img_tok = self.config.image_token_id
         expanded: list[int] = []
         img_idx = 0
@@ -1136,6 +1546,7 @@ class Qwen4VisionEncoder:
                 pixel_values_bf16_u16=encoded.pixel_values_bf16_u16,
                 hidden_size=self.config.out_hidden_size,
                 mrope_section=self.config.mrope_section,
+                shm_dir=shm_dir,
             )
         else:
             payload_path = write_mm_payload(
@@ -1143,5 +1554,6 @@ class Qwen4VisionEncoder:
                 pos_3d=pos_3d,
                 embeds_bf16=encoded.image_embeds,
                 mrope_section=self.config.mrope_section,
+                shm_dir=shm_dir,
             )
         return expanded, payload_path, mrope_delta

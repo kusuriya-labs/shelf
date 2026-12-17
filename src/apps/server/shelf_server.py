@@ -52,8 +52,12 @@ from shelf_chat import codec  # noqa: E402
 
 from serverlib import anthropic_protocol, openai_protocol, responses_protocol  # noqa: E402
 from serverlib.anthropic_service import stream_anthropic_message  # noqa: E402
-from serverlib.vision_encoder import Qwen4VisionEncoder, detect_vision_config  # noqa: E402
-from serverlib.chat_service import ChatService, StreamDone  # noqa: E402
+from serverlib.vision_encoder import (  # noqa: E402
+    Qwen4VisionEncoder,
+    detect_vision_config,
+    require_pil,
+)
+from serverlib.chat_service import ChatService, StreamDone, cleanup_mm_payload  # noqa: E402
 from serverlib.responses_service import stream_response  # noqa: E402
 from serverlib.systemone_protocol import SystemOneProtocolError  # noqa: E402
 from serverlib.systemone_service import SystemOneService  # noqa: E402
@@ -584,7 +588,9 @@ def build_compute_argv(opts) -> list[str]:
         argv += ["--spec-budget-policy", opts.spec_budget_policy]
     single_gpu_mtp = (resolved_mtp and opts.tensor_parallel == 1 and
                       opts.expert_parallel == 1 and opts.pipeline_parallel == 1)
-    if getattr(opts, "no_vision", False) or os.environ.get("SHELF_DISABLE_VISION") == "1":
+    if resolve_vision_enabled(opts):
+        argv.append("--vision")
+    elif getattr(opts, "no_vision", False) or os.environ.get("SHELF_DISABLE_VISION") == "1":
         argv.append("--no-vision")
     if opts.no_ngram:
         argv.append("--no-ngram")
@@ -696,6 +702,9 @@ async def handle_models(request: web.Request) -> web.Response:
                 "object": "model",
                 "owned_by": "shelf",
                 "context_length": service.max_seq_len,
+                "capabilities": {
+                    "vision": bool(getattr(service, "vision_supported", False)),
+                },
             }
         ],
     })
@@ -765,6 +774,13 @@ async def _complete_watching_disconnect(request: web.Request, service: ChatServi
         raise
 
 
+async def _prepare_chat(service: ChatService, chat):
+    prepare_async = getattr(service, "prepare_async", None)
+    if prepare_async is not None:
+        return await prepare_async(chat)
+    return await asyncio.to_thread(service.prepare, chat)
+
+
 async def handle_chat_completions(request: web.Request) -> web.Response:
     service: ChatService = request.app["chat_service"]
 
@@ -785,11 +801,15 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
             )
 
         if chat.stream:
-            prepared = await asyncio.to_thread(service.prepare, chat)
-            compute = request.app.get("compute")
-            if isinstance(compute, ReplicaRouter) and not compute.is_alive():
-                raise ComputeUnavailableError("no healthy compute replicas available")
-            return await handle_streaming(request, service, chat, prepared)
+            prepared = await _prepare_chat(service, chat)
+            try:
+                compute = request.app.get("compute")
+                if isinstance(compute, ReplicaRouter) and not compute.is_alive():
+                    raise ComputeUnavailableError("no healthy compute replicas available")
+                return await handle_streaming(request, service, chat, prepared)
+            except BaseException:
+                cleanup_mm_payload(getattr(prepared, "mm_payload_path", None))
+                raise
 
         result = await _complete_watching_disconnect(request, service, chat)
         if result is None:
@@ -836,11 +856,15 @@ async def handle_responses(request: web.Request) -> web.Response:
                 f"model not found: {chat.model}", param="model",
                 code="model_not_found", status=404)
         if chat.stream:
-            prepared = await asyncio.to_thread(service.prepare, chat)
-            compute = request.app.get("compute")
-            if isinstance(compute, ReplicaRouter) and not compute.is_alive():
-                raise ComputeUnavailableError("no healthy compute replicas available")
-            return await stream_response(request, service, chat, prepared)
+            prepared = await _prepare_chat(service, chat)
+            try:
+                compute = request.app.get("compute")
+                if isinstance(compute, ReplicaRouter) and not compute.is_alive():
+                    raise ComputeUnavailableError("no healthy compute replicas available")
+                return await stream_response(request, service, chat, prepared)
+            except BaseException:
+                cleanup_mm_payload(getattr(prepared, "mm_payload_path", None))
+                raise
         result = await _complete_watching_disconnect(request, service, chat)
         if result is None:
             return web.Response(status=499)
@@ -989,11 +1013,11 @@ async def handle_streaming(request: web.Request, service: ChatService,
         },
     )
 
-    await response.prepare(request)
-
-    events = service.stream(chat, prepared)
+    events = None
     finish_reason = None
     try:
+        await response.prepare(request)
+        events = service.stream(chat, prepared)
         try:
             async for event in events:
                 chunk = openai_protocol.encode_stream_event(
@@ -1036,7 +1060,11 @@ async def handle_streaming(request: web.Request, service: ChatService,
                 response, openai_protocol.error_body(
                     f"internal error: {exc}", code="internal_error"))
     finally:
-        await events.aclose()
+        try:
+            if events is not None:
+                await events.aclose()
+        finally:
+            cleanup_mm_payload(getattr(prepared, "mm_payload_path", None))
 
     _log_request(chat, finish_reason)
     return response
@@ -1290,8 +1318,10 @@ def parse_args(argv=None):
                         help="listen port (default 8000)")
     parser.add_argument("--api-key", default=os.environ.get("SHELF_API_KEY"),
                         help="API キー認証を有効にする（環境変数 SHELF_API_KEY より優先）")
+    parser.add_argument("--vision", action="store_true",
+                        help="Qwen4 Vision 画像入力を有効にする（既定 OFF、環境変数 SHELF_VISION=1 でも有効化可。Pillow 必須・単一 GPU MTP 構成）")
     parser.add_argument("--no-vision", action="store_true",
-                        help="disable CPU vision sidecar even when visual weights exist in model-dir")
+                        help="Vision を明示的に無効にする（--vision / SHELF_VISION=1 を上書き）")
     parser.add_argument("--compute", default=None, help="shelf-compute path")
 
     parser.add_argument("--max-seq-len", type=max_seq_len_value, default="auto",
@@ -1749,6 +1779,22 @@ def _validate_model_dirs(opts) -> None:
             raise SystemExit(f"logit bias file is not readable: {bias_path}")
         opts.logit_bias_file = str(bias_path)
 
+    if resolve_vision_enabled(opts):
+        try:
+            require_pil()
+        except RuntimeError as exc:
+            raise SystemExit(str(exc)) from exc
+
+
+def resolve_vision_enabled(opts) -> bool:
+    if getattr(opts, "no_vision", False):
+        return False
+    if getattr(opts, "vision", False):
+        return True
+    if os.environ.get("SHELF_DISABLE_VISION") == "1":
+        return False
+    return os.environ.get("SHELF_VISION") == "1"
+
 
 def speculative_meta(opts) -> dict | None:
     if opts.dfly_dir and (opts.max_concurrent_requests == 1 or os.environ.get("SHELF_HY4_BATCH_DFLY") != "0"):
@@ -1920,22 +1966,21 @@ async def _serve(opts) -> int:
 
     vision_encoder = None
     vision_backend = None
-    if not getattr(opts, "no_vision", False) and os.environ.get("SHELF_DISABLE_VISION") != "1":
-        vcfg = detect_vision_config(opts.model_dir)
-        if vcfg is not None:
-            vision_gpu = bool(getattr(compute.capabilities, "vision_gpu", False))
-            vision_encoder = Qwen4VisionEncoder(opts.model_dir, vcfg, gpu_mode=vision_gpu)
-            vision_backend = "gpu_hip" if vision_gpu else "cpu"
-            if vision_gpu:
+    if resolve_vision_enabled(opts):
+        if getattr(compute.capabilities, "vision_supported", False):
+            vcfg = detect_vision_config(opts.model_dir)
+            if vcfg is not None:
+                vision_gpu = bool(getattr(compute.capabilities, "vision_gpu", False))
+                vision_encoder = Qwen4VisionEncoder(opts.model_dir, vcfg, gpu_mode=vision_gpu)
+                vision_backend = "gpu_hip" if vision_gpu else "cpu"
                 _log(
-                    f"Vision enabled (native GPU HIP, max_pixels={vcfg.max_pixels}, "
+                    f"Vision enabled ({vision_backend}, max_pixels={vcfg.max_pixels}, "
                     f"mrope_section={list(vcfg.mrope_section)})"
                 )
             else:
-                _log(
-                    f"Vision sidecar enabled (CPU, zero VRAM, max_pixels={vcfg.max_pixels}, "
-                    f"mrope_section={list(vcfg.mrope_section)})"
-                )
+                _log("Vision requested, but model directory has no supported vision config/weights; disabled")
+        else:
+            _log("Vision requested, but compute reported vision_supported=false for this configuration; disabled")
 
     service = ChatService(
         processor=processor,
@@ -2088,7 +2133,7 @@ async def _serve(opts) -> int:
         "prefix_cache_checkpoints_display": prefix_checkpoints_display,
         "prefix_cache_host_bytes": resolved_prefix_host_bytes,
         "prefix_cache_save_interval": opts.prefix_cache_save_interval,
-        "vision": vision_encoder is not None,
+        "vision": bool(getattr(service, "vision_supported", vision_encoder is not None)),
         "vision_backend": vision_backend,
         "speculative": speculative,
         "speculative_mode": (

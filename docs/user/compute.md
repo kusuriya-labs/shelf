@@ -132,6 +132,8 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--spec-budget-policy MODE` | speculative verify budget allocation policy: auto \| concentrate \| balanced (default auto) |
 | `--ngram` | enable online n-gram / suffix speculative decoding (standalone verify when no drafter, or hybrid prompt copy with --dflash2-model-dir / --mtp; auto-enabled with --mtp on single GPU unless --no-ngram is set) |
 | `--no-ngram` | disable online n-gram hybrid speculation |
+| `--vision` | enable native GPU vision encoder (opt-in; also SHELF_VISION=1) |
+| `--no-vision` | disable native GPU vision encoder (overrides --vision / SHELF_VISION) |
 | `--ngram-drafts N` | maximum n-gram draft tokens per round (default 15; standalone supports 3, 7, or 15 with HIP Graph verify) |
 | `--ngram-min-match N` | minimum suffix match length (0 = auto: 4 greedy, 6 stochastic; default 0) |
 | `--ngram-max-match N` | maximum suffix match length (default 32) |

@@ -40,14 +40,11 @@ struct VisionConfig {
 
 struct VisionLinearWeights {
     bool is_exl3 = false;
-    // EXL3-INT8 mul24 weights (trellis in n-major tile layout [nt][kt][16*bits]).
     uint16_t* trellis = nullptr;
-    uint16_t* suh = nullptr;  // F16 [in_padded]
-    uint16_t* svh = nullptr;  // F16 [out_padded]
+    uint16_t* suh = nullptr;
+    uint16_t* svh = nullptr;
     uint32_t bits = 0u;
-    // BF16 fallback weight [out_features, in_features].
     bf16_t* weight_bf16 = nullptr;
-    // Bias [out_features] stored in F32 for accuracy.
     float* bias = nullptr;
 
     uint32_t in_features = 0u;
@@ -57,10 +54,10 @@ struct VisionLinearWeights {
 };
 
 struct VisionBlockWeights {
-    float* norm1_w = nullptr;  // F32 [hidden_size]
-    float* norm1_b = nullptr;  // F32 [hidden_size]
-    float* norm2_w = nullptr;  // F32 [hidden_size]
-    float* norm2_b = nullptr;  // F32 [hidden_size]
+    float* norm1_w = nullptr;
+    float* norm1_b = nullptr;
+    float* norm2_w = nullptr;
+    float* norm2_b = nullptr;
 
     VisionLinearWeights q_proj;
     VisionLinearWeights k_proj;
@@ -73,21 +70,36 @@ struct VisionBlockWeights {
 struct VisionWeights {
     VisionConfig config;
 
-    bf16_t* patch_embed_w = nullptr;  // BF16 [hidden_size, patch_dim]
-    float* patch_embed_b = nullptr;   // F32 [hidden_size]
-    bf16_t* pos_embed = nullptr;      // BF16 [num_position_embeddings, hidden_size]
+    bf16_t* patch_embed_w = nullptr;
+    float* patch_embed_b = nullptr;
+    bf16_t* pos_embed = nullptr;
 
     std::vector<VisionBlockWeights> blocks;
 
-    float* merger_norm_w = nullptr;  // F32 [hidden_size]
-    float* merger_norm_b = nullptr;  // F32 [hidden_size]
+    float* merger_norm_w = nullptr;
+    float* merger_norm_b = nullptr;
     VisionLinearWeights merger_fc1;
     VisionLinearWeights merger_fc2;
 
     std::size_t arena_bytes = 0u;
 };
 
-Result<std::optional<VisionConfig>> detect_vision_config(const std::string& model_dir);
+struct VisionWeightsEstimate {
+    std::size_t weights_arena_bytes = 0u;
+    uint32_t max_fc1_out_padded = 0u;
+    uint32_t max_out_padded = 0u;
+    std::size_t max_exl3_dense_bytes = 0u;
+};
+
+Status validate_vision_config(const VisionConfig& cfg, uint32_t expected_out_hidden_size = 0u);
+
+Result<std::optional<VisionConfig>> detect_vision_config(
+    const std::string& model_dir,
+    uint32_t expected_out_hidden_size = 0u);
+
+Result<VisionWeightsEstimate> estimate_vision_weights(
+    const std::string& model_dir,
+    const VisionConfig& config);
 
 Result<VisionWeights> load_vision_weights(
     const std::string& model_dir,

@@ -93,7 +93,9 @@ class ComputeCapabilities:
     prefix_cache_host_bytes: Optional[int] = None
     max_seq_len: Optional[int] = None
     systemone: bool = False
+    vision_supported: bool = False
     vision_gpu: bool = False
+    vision_payload_format: str = "none"
     clef_max_prompt_tokens: Optional[int] = None
     clef_max_questions: Optional[int] = None
     clef_max_options: Optional[int] = None
@@ -126,7 +128,17 @@ class ComputeCapabilities:
             prefix_cache_host_bytes=host_bytes,
             max_seq_len=max_seq_len,
             systemone=caps.get("systemone") is True,
+            vision_supported=(
+                caps.get("vision_supported") is True
+                if "vision_supported" in caps
+                else caps.get("vision_gpu") is True
+            ),
             vision_gpu=caps.get("vision_gpu") is True,
+            vision_payload_format=(
+                str(caps.get("vision_payload_format"))
+                if isinstance(caps.get("vision_payload_format"), str)
+                else ("SHLFMM02" if caps.get("vision_gpu") is True else "none")
+            ),
             clef_max_prompt_tokens=clef_prompt or None,
             clef_max_questions=clef_questions or None,
             clef_max_options=clef_options or None,

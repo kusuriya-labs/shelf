@@ -18,6 +18,7 @@ shelf-server
     ├── responses_protocol.py   Responses API validation / wire encoding
     ├── anthropic_protocol.py   Messages の入力検証と JSON 応答の変換
     ├── anthropic_service.py    Messages の SSE イベント生成
+    ├── vision_encoder.py       Qwen4 Vision 検証・前処理・3D M-RoPE・SHLFMM02 書込み
     ├── chat_service.py         HF messages -> chat template -> compute -> response parser
     ├── replica_router.py       multi-replica DP router (prefix affinity + load balance)
     └── compute_client.py       asyncio native JSONL client
@@ -56,7 +57,7 @@ DP 起動時の PLE テーブルはサーバーが作る匿名 memfd に置く�
 
 - `GET /health`（単体時は稼働可否、DP 時は各レプリカの負荷・Prefix ヒット数・稼働サマリーを含む）
 - `GET /readiness`（1 つ以上の健全レプリカが応答可能なら 200、全停止時は 503）
-- `GET /v1/models`（各 model に `context_length` を含む）
+- `GET /v1/models`（各 model に `context_length` および `capabilities.vision` を含む）
 - `GET /v1/meta`（起動オプションの正本値、`data_parallel`、`inflight` / `queued`、compute の `kv_cache`、DP 時は `replicas`）
 - `POST /v1/chat/completions` と `POST /v1/responses`（非 stream / SSE）
 - 構造化出力: Chat の `json_object` / `json_schema`、Responses の `text.format`
@@ -85,6 +86,14 @@ DP 起動時の PLE テーブルはサーバーが作る匿名 memfd に置く�
 Chat Completions、Responses、Messages は本文長が既知で 16 MiB を超える場合、読み込み前に HTTP 413 を返す。長さ不明の転送でも aiohttp が読み込み中に上限を検査する。Messages の超過エラーは `request_too_large` である。
 
 HTTP サーバーは `handler_cancellation=True` で起動する。SSE の出力待ちでも切断時に生成処理へキャンセルが伝わり、ストリームを `finally` で閉じる。Messages の正常終了は `message_delta` と `message_stop`、配信開始後の異常終了は `error` で通知する。
+
+## Qwen4 Vision と stdio ペイロード契約
+
+Vision は既定で無効であり、`--vision`（または `SHELF_VISION=1`、`--no-vision` / `SHELF_DISABLE_VISION=1` で上書き）で明示的に有効化する。無効時は ViT 重み・作業領域および `DeviceBatchContextStorage.rope_positions` を確保せず、サーバー側も Pillow / NumPy を import しない。
+
+- `ping` 応答の `capabilities` に `vision_supported`（boolean）、`vision_gpu`（boolean）、`vision_payload_format`（`"SHLFMM02"` / `"none"`）を返す。`vision_supported=true` は単一 GPU（`TP=1, EP=1, PP=1`）・MTP 有効・DFlash2 無効・最適化ディスパッチ有効・GPU ViT ロード済みのすべてを満たす場合のみ通知する。
+- `generate` リクエストのオプション欄として `mm_payload_path`（文字列）と `mrope_delta`（32 ビット符号付き整数）を受け付ける。未対応構成や grammar 併用時は生成前に `invalid_argument` で拒否し、マルチモーダル系列は単一・複数要求の GPU-MCU 経路から除外する。
+- `SHLFMM02` バイナリ（48 バイトヘッダー + `embed_positions` + `pos_3d` + `grid_thw` + BF16 `pixel_values`）は確保・H2D・起動前に `load_mm_payload_host` が桁あふれ検査付きで全セクション境界・モデル出力幅・パッチ寸法・グリッド積和・厳密単調増加の位置配列を検証する。サーバーは専用 `0700` ディレクトリに排他的 `0600` で作成し、準備中キャンセルや失敗時を含め単一所有者として確実に削除する。
 
 ## Unsupported
 
@@ -203,5 +212,5 @@ compute は request が完了するたびに stderr へ 1 行を出す。server 
   （[reasoning.md](reasoning.md) 「thinking 予算」）。
 - `Full JSON Schema semantics` は保証しない。非 strict tool の schema は chat template へ
   説明として渡すだけである。strict tool は対応する subset を生成時に制約する。
-- embeddings / vision / audio / realtime API / TLS termination /
-  multi-model hot loading は対象外。
+- embeddings / audio / realtime API / TLS termination /
+  multi-model hot loading は対象外。Vision は単一 GPU MTP（`TP=1, EP=1, PP=1`・DFlash2/grammar 非併用・OpenAI Chat Completions の base64 `image_url`）のオプトイン構成のみ対応する。

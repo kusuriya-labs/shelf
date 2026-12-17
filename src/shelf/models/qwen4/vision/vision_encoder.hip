@@ -21,11 +21,25 @@ namespace {
 
 constexpr uint32_t kAttnBr = 64u;
 constexpr uint32_t kAttnBc = 32u;
-constexpr uint32_t kAttnKvPitch = 88u;  // >= 80 (5 * 16), 8-byte aligned, avoids LDS bank conflicts
-constexpr uint32_t kAttnPPitch = 36u;   // >= 32, 8-byte aligned
+constexpr uint32_t kAttnKvPitch = 88u;
+constexpr uint32_t kAttnPPitch = 36u;
+constexpr float kLayerNormEps = 1e-6f;
+constexpr float kRopeTheta = 10000.0f;
 
 using wbf8_t = short __attribute__((ext_vector_type(8)));
 using wf8_t = float __attribute__((ext_vector_type(8)));
+
+bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a != 0u && b > std::numeric_limits<uint64_t>::max() / a) return false;
+    out = a * b;
+    return true;
+}
+
+bool checked_add_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (b > std::numeric_limits<uint64_t>::max() - a) return false;
+    out = a + b;
+    return true;
+}
 
 __device__ __forceinline__ wf8_t wmma_bf16_16x16x16(wbf8_t a, wbf8_t b, wf8_t c) noexcept {
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
@@ -74,8 +88,6 @@ __device__ __forceinline__ float halfwave16_sum(float v) noexcept {
     v += __shfl_xor(v, 1, 16);
     return v;
 }
-constexpr float kLayerNormEps = 1e-6f;
-constexpr float kRopeTheta = 10000.0f;
 
 inline std::size_t align_up(std::size_t v, std::size_t a) noexcept {
     return (v + a - 1u) & ~(a - 1u);
@@ -163,16 +175,18 @@ __global__ void __launch_bounds__(256) vision_layernorm_kernel(
     }
 
     __shared__ float s_buf[8];
+    __shared__ float s_mean;
+    __shared__ float s_inv_std;
     sum = wave32_sum(sum);
     if (lane == 0u) s_buf[wave] = sum;
     __syncthreads();
-    float total_sum = (tid < 8u) ? s_buf[tid] : 0.0f;
     if (wave == 0u) {
+        float total_sum = (lane < 8u) ? s_buf[lane] : 0.0f;
         total_sum = wave32_sum(total_sum);
-        if (lane == 0u) s_buf[0] = total_sum / static_cast<float>(hidden_size);
+        if (lane == 0u) s_mean = total_sum / static_cast<float>(hidden_size);
     }
     __syncthreads();
-    const float mean = s_buf[0];
+    const float mean = s_mean;
 
     float var_sum = 0.0f;
     if (hidden_size <= 1280u) {
@@ -190,13 +204,13 @@ __global__ void __launch_bounds__(256) vision_layernorm_kernel(
     var_sum = wave32_sum(var_sum);
     if (lane == 0u) s_buf[wave] = var_sum;
     __syncthreads();
-    float total_var = (tid < 8u) ? s_buf[tid] : 0.0f;
     if (wave == 0u) {
+        float total_var = (lane < 8u) ? s_buf[lane] : 0.0f;
         total_var = wave32_sum(total_var);
-        if (lane == 0u) s_buf[0] = rsqrtf(total_var / static_cast<float>(hidden_size) + eps);
+        if (lane == 0u) s_inv_std = rsqrtf(total_var / static_cast<float>(hidden_size) + eps);
     }
     __syncthreads();
-    const float inv_std = s_buf[0];
+    const float inv_std = s_inv_std;
 
     if (hidden_size <= 1280u) {
         uint32_t idx = 0u;
@@ -250,9 +264,6 @@ __global__ void __launch_bounds__(64) vision_qkv_bias_rope_kernel(
     v[off + d + half_d].data = f32_to_bf16_dev(v2);
 }
 
-// GFX1201 BF16 WMMA Bidirectional Multi-Head FlashAttention.
-// Br=64 (4 waves x 16 Q rows), Bc=32 (2 WMMA tiles), head_dim <= 80 (exact for head_dim=72).
-// Pure-register half-wave online softmax + 16x16x16 BF16 WMMA Tensor Cores!
 __global__ void __launch_bounds__(128) vision_flash_attn_kernel(
     const bf16_t* __restrict__ q,
     const bf16_t* __restrict__ k,
@@ -262,7 +273,7 @@ __global__ void __launch_bounds__(128) vision_flash_attn_kernel(
     uint32_t hidden_size,
     uint32_t head_dim,
     float scale) {
-    constexpr uint32_t kDimTiles = 5u;  // 5 * 16 = 80 >= 72
+    constexpr uint32_t kDimTiles = 5u;
     const uint32_t head = blockIdx.x;
     const uint32_t blk = blockIdx.y;
     const uint32_t q_start = block_descs[blk * 4u + 0u];
@@ -271,13 +282,12 @@ __global__ void __launch_bounds__(128) vision_flash_attn_kernel(
     const uint32_t kv_end = block_descs[blk * 4u + 3u];
 
     const uint32_t tid = threadIdx.x;
-    const uint32_t wave = tid >> 5u;   // 0..3
-    const uint32_t lane = tid & 31u;   // 0..31
-    const uint32_t lo = lane & 15u;    // 0..15
-    const uint32_t hi = lane >> 4u;    // 0..1
+    const uint32_t wave = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t lo = lane & 15u;
+    const uint32_t hi = lane >> 4u;
     const uint32_t head_off = head * head_dim;
 
-    // Load Q fragments for this wave's 16 rows once into registers (zero-padded for d >= head_dim).
     const uint32_t q_row = q_start + wave * 16u + lo;
     const bool q_row_valid = q_row < q_end;
     const bf16_t* q_ptr = q_row_valid
@@ -314,14 +324,12 @@ __global__ void __launch_bounds__(128) vision_flash_attn_kernel(
     __shared__ __attribute__((aligned(16))) uint16_t s_kv[kAttnBc][kAttnKvPitch];
     __shared__ __attribute__((aligned(16))) uint16_t s_p[4][16][kAttnPPitch];
 
-    // Cooperative load index: 128 threads load 32 rows x 80 cols (4 threads per row, 20 cols/thread).
-    const uint32_t load_row = tid >> 2u;       // 0..31
-    const uint32_t load_sub = tid & 3u;        // 0..3
+    const uint32_t load_row = tid >> 2u;
+    const uint32_t load_sub = tid & 3u;
 
     for (uint32_t kv_base = kv_start; kv_base < kv_end; kv_base += kAttnBc) {
         const uint32_t tile_len = min(kAttnBc, kv_end - kv_base);
 
-        // 1. Load K tile [32, 80] into s_kv (zero-padded for out-of-range rows and d >= head_dim).
         if (load_row < tile_len) {
             const bf16_t* k_ptr = k + static_cast<std::size_t>(kv_base + load_row) * hidden_size + head_off;
             #pragma unroll
@@ -340,7 +348,6 @@ __global__ void __launch_bounds__(128) vision_flash_attn_kernel(
         }
         __syncthreads();
 
-        // 2. Compute S = Q @ K^T -> two 16x16 tiles (cols 0..15 and cols 16..31).
         wf8_t s0 = wf8_t{};
         wf8_t s1 = wf8_t{};
         #pragma unroll
@@ -351,7 +358,6 @@ __global__ void __launch_bounds__(128) vision_flash_attn_kernel(
             s1 = wmma_bf16_16x16x16(q_frag[kt], kb1, s1);
         }
 
-        // 3. Online softmax purely in registers per half-wave (16 lanes hold all 32 cols of row 8*hi+e).
         const bool col0_valid = lo < tile_len;
         const bool col1_valid = (16u + lo) < tile_len;
         #pragma unroll
@@ -377,7 +383,6 @@ __global__ void __launch_bounds__(128) vision_flash_attn_kernel(
         }
         __syncthreads();
 
-        // 4. Load V tile [32, 80] into s_kv.
         if (load_row < tile_len) {
             const bf16_t* v_ptr = v + static_cast<std::size_t>(kv_base + load_row) * hidden_size + head_off;
             #pragma unroll
@@ -396,7 +401,6 @@ __global__ void __launch_bounds__(128) vision_flash_attn_kernel(
         }
         __syncthreads();
 
-        // 5. Compute O += P @ V using BF16 WMMA.
         const wbf8_t pa0 = wmma_frag_nk(&s_p[wave][0][0], kAttnPPitch, 0u, 0u, lane);
         const wbf8_t pa1 = wmma_frag_nk(&s_p[wave][0][0], kAttnPPitch, 0u, 16u, lane);
         #pragma unroll
@@ -409,7 +413,6 @@ __global__ void __launch_bounds__(128) vision_flash_attn_kernel(
         __syncthreads();
     }
 
-    // 6. Final normalize and write BF16 output [row, head, dim].
     const uint32_t row_base = q_start + wave * 16u + 8u * hi;
     #pragma unroll
     for (uint32_t e = 0u; e < 8u; ++e) {
@@ -561,34 +564,17 @@ struct WorkspaceSizing {
     std::size_t total_bytes = 0u;
 };
 
-WorkspaceSizing compute_workspace_sizing(const VisionWeights& weights, uint32_t max_patches) {
-    const VisionConfig& cfg = weights.config;
+WorkspaceSizing compute_workspace_sizing_from_bounds(
+    const VisionConfig& cfg,
+    uint32_t max_patches,
+    uint32_t fc1_out_pad,
+    uint32_t max_out_pad,
+    std::size_t max_dense) {
     const uint32_t h = cfg.hidden_size;
     const uint32_t m2 = cfg.spatial_merge_size * cfg.spatial_merge_size;
     const uint32_t max_merged = std::max(1u, max_patches / m2);
-
-    uint32_t fc1_out_pad = cfg.intermediate_size;
-    uint32_t fc2_in_pad = cfg.intermediate_size;
-    std::size_t max_dense = 0u;
-    auto consider_lin = [&](const VisionLinearWeights& lin) {
-        if (lin.is_exl3) {
-            max_dense = std::max(max_dense, static_cast<std::size_t>(lin.in_padded) * lin.out_padded);
-        }
-    };
-    for (const auto& blk : weights.blocks) {
-        fc1_out_pad = std::max(fc1_out_pad, blk.fc1.out_padded);
-        fc2_in_pad = std::max(fc2_in_pad, blk.fc2.in_padded);
-        consider_lin(blk.q_proj);
-        consider_lin(blk.k_proj);
-        consider_lin(blk.v_proj);
-        consider_lin(blk.proj);
-        consider_lin(blk.fc1);
-        consider_lin(blk.fc2);
-    }
-    consider_lin(weights.merger_fc1);
-    consider_lin(weights.merger_fc2);
-    const uint32_t max_merger_k = std::max(weights.merger_fc1.in_padded, weights.merger_fc2.in_padded);
-    const uint32_t max_block_k = std::max(h, fc2_in_pad);
+    const uint32_t max_merger_k = cfg.merged_dim();
+    const uint32_t max_block_k = std::max(h, fc1_out_pad);
 
     WorkspaceSizing s{};
     s.pixel_bytes = align_up(static_cast<std::size_t>(max_patches) * cfg.patch_dim() * sizeof(bf16_t), 256u);
@@ -607,10 +593,11 @@ WorkspaceSizing compute_workspace_sizing(const VisionWeights& weights, uint32_t 
         static_cast<std::size_t>(max_merged) * max_merger_k);
     s.codes_bytes = align_up(codes_needed, 256u);
     const std::size_t scales_needed = std::max(
-        static_cast<std::size_t>(max_patches) * (max_block_k / 128u),
-        static_cast<std::size_t>(max_merged) * (max_merger_k / 128u));
+        static_cast<std::size_t>(max_patches) * std::max<std::size_t>(1u, max_block_k / 128u),
+        static_cast<std::size_t>(max_merged) * std::max<std::size_t>(1u, max_merger_k / 128u));
     s.scales_bytes = align_up(scales_needed * sizeof(float), 256u);
-    s.ctl_bytes = align_up(256u * sizeof(uint32_t), 256u);
+    const uint32_t ctl_words = std::max<uint32_t>(256u, ((max_out_pad + 127u) / 128u) * 3u);
+    s.ctl_bytes = align_up(static_cast<std::size_t>(ctl_words) * sizeof(uint32_t), 256u);
 
     const uint32_t half_d = cfg.head_dim() >> 1u;
     s.cos_sin_bytes = align_up(2u * static_cast<std::size_t>(max_patches) * half_d * sizeof(float), 256u);
@@ -624,6 +611,32 @@ WorkspaceSizing compute_workspace_sizing(const VisionWeights& weights, uint32_t 
                     s.dense_bytes + s.codes_bytes + s.scales_bytes + s.ctl_bytes +
                     s.cos_sin_bytes + s.pos_idx_bytes + s.pos_w_bytes + s.attn_blocks_bytes;
     return s;
+}
+
+WorkspaceSizing compute_workspace_sizing(const VisionWeights& weights, uint32_t max_patches) {
+    const VisionConfig& cfg = weights.config;
+    uint32_t fc1_out_pad = cfg.intermediate_size;
+    uint32_t max_out_pad = std::max({cfg.hidden_size, cfg.intermediate_size,
+                                     cfg.merged_dim(), cfg.out_hidden_size});
+    std::size_t max_dense = 0u;
+    auto consider_lin = [&](const VisionLinearWeights& lin) {
+        max_out_pad = std::max(max_out_pad, lin.out_padded);
+        if (lin.is_exl3) {
+            max_dense = std::max(max_dense, static_cast<std::size_t>(lin.in_padded) * lin.out_padded);
+        }
+    };
+    for (const auto& blk : weights.blocks) {
+        fc1_out_pad = std::max(fc1_out_pad, blk.fc1.out_padded);
+        consider_lin(blk.q_proj);
+        consider_lin(blk.k_proj);
+        consider_lin(blk.v_proj);
+        consider_lin(blk.proj);
+        consider_lin(blk.fc1);
+        consider_lin(blk.fc2);
+    }
+    consider_lin(weights.merger_fc1);
+    consider_lin(weights.merger_fc2);
+    return compute_workspace_sizing_from_bounds(cfg, max_patches, fc1_out_pad, max_out_pad, max_dense);
 }
 
 VisionWorkspace slice_workspace(uint8_t* base, const WorkspaceSizing& s, uint32_t max_patches) {
@@ -653,7 +666,102 @@ VisionWorkspace slice_workspace(uint8_t* base, const WorkspaceSizing& s, uint32_
     return ws;
 }
 
+struct ScopedStreamSync {
+    hipStream_t stream = nullptr;
+    bool active = true;
+    ~ScopedStreamSync() {
+        if (active && stream != nullptr) {
+            (void)hipStreamSynchronize(stream);
+        }
+    }
+};
+
+struct ScopedVisionProfileEvents {
+    bool enabled = false;
+    bool failed = false;
+    hipEvent_t ev[8]{};
+    bool created[8]{};
+
+    Status init(bool want_profile) {
+        if (!want_profile) return Status::make_ok();
+        for (int e = 0; e < 8; ++e) {
+            const hipError_t err = hipEventCreate(&ev[e]);
+            if (err != hipSuccess) {
+                destroy_all();
+                return Status::hip_error("vision profile hipEventCreate", hipGetErrorString(err), __FILE__, __LINE__);
+            }
+            created[e] = true;
+        }
+        enabled = true;
+        return Status::make_ok();
+    }
+
+    Status record(int idx, hipStream_t stream) {
+        if (!enabled) return Status::make_ok();
+        const hipError_t err = hipEventRecord(ev[idx], stream);
+        if (err != hipSuccess) {
+            failed = true;
+            return Status::hip_error("vision profile hipEventRecord", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        return Status::make_ok();
+    }
+
+    Status add_elapsed(int a, int b, float& acc) {
+        if (!enabled) return Status::make_ok();
+        hipError_t err = hipEventSynchronize(ev[b]);
+        if (err != hipSuccess) {
+            failed = true;
+            return Status::hip_error("vision profile hipEventSynchronize", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        float ms = 0.0f;
+        err = hipEventElapsedTime(&ms, ev[a], ev[b]);
+        if (err != hipSuccess) {
+            failed = true;
+            return Status::hip_error("vision profile hipEventElapsedTime", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        acc += ms;
+        return Status::make_ok();
+    }
+
+    Status destroy_all() {
+        Status first_err = Status::make_ok();
+        for (int e = 0; e < 8; ++e) {
+            if (!created[e]) continue;
+            created[e] = false;
+            const hipError_t err = hipEventDestroy(ev[e]);
+            ev[e] = nullptr;
+            if (err != hipSuccess && first_err.ok()) {
+                first_err = Status::hip_error(
+                    "vision profile hipEventDestroy", hipGetErrorString(err), __FILE__, __LINE__);
+            }
+        }
+        enabled = false;
+        return first_err;
+    }
+
+    ~ScopedVisionProfileEvents() {
+        Status st = destroy_all();
+        if (!st.ok()) {
+            fprintf(stderr, "VISION_PROFILE_CLEANUP_ERROR: %s\n", st.message().c_str());
+        }
+    }
+};
+
 }  // namespace
+
+Result<std::size_t> VisionEncoder::estimate_total_arena_bytes(
+    const std::string& model_dir,
+    const VisionConfig& config,
+    uint32_t chunk_max_patches) {
+    auto est_res = estimate_vision_weights(model_dir, config);
+    if (!est_res.ok()) return est_res.status();
+    const VisionWeightsEstimate& est = est_res.value();
+    const WorkspaceSizing ws = compute_workspace_sizing_from_bounds(
+        config, chunk_max_patches, est.max_fc1_out_padded,
+        est.max_out_padded, est.max_exl3_dense_bytes);
+    constexpr std::size_t kReserveCushion = 1024u * 1024u;
+    return est.weights_arena_bytes + align_up(ws.total_bytes, 256u) + kReserveCushion;
+}
 
 Result<std::unique_ptr<VisionEncoder>> VisionEncoder::create(
     const std::string& model_dir,
@@ -687,12 +795,11 @@ Status VisionEncoder::encode_chunk(
     const uint32_t h_dim = cfg.hidden_size;
     const uint32_t head_dim = cfg.head_dim();
     const uint32_t half_d = head_dim >> 1u;
-    const uint32_t quarter_d = half_d >> 1u;  // 18 for head_dim=72
+    const uint32_t quarter_d = half_d >> 1u;
     const uint32_t side = cfg.num_grid_per_side();
     const uint32_t merge = cfg.spatial_merge_size;
     const uint32_t m2 = merge * merge;
 
-    // 1. Precompute bilinear pos_embed indices/weights, 2D RoPE cos/sin, and attention block descriptors on host.
     std::vector<float> inv_freq(quarter_d);
     for (uint32_t k = 0u; k < quarter_d; ++k) {
         inv_freq[k] = 1.0f / std::pow(kRopeTheta, static_cast<float>(2u * k) / static_cast<float>(half_d));
@@ -714,6 +821,13 @@ Status VisionEncoder::encode_chunk(
         if (gt == 0u || gh == 0u || gw == 0u || (gh % merge) != 0u || (gw % merge) != 0u) {
             return Status::invalid_argument("invalid vision grid_thw dimensions", __FILE__, __LINE__);
         }
+        uint64_t frame_len64 = 0u;
+        uint64_t img_patches64 = 0u;
+        if (!checked_mul_u64(gh, gw, frame_len64) ||
+            !checked_mul_u64(gt, frame_len64, img_patches64) ||
+            img_patches64 > chunk_patches - patch_cursor) {
+            return Status::invalid_argument("vision grid_thw exceeds chunk_patches", __FILE__, __LINE__);
+        }
 
         std::vector<int32_t> hf(gh), hc(gh), wf(gw), wc(gw);
         std::vector<float> hfrac(gh), wfrac(gw);
@@ -734,7 +848,7 @@ Status VisionEncoder::encode_chunk(
 
         const uint32_t bh_cnt = gh / merge;
         const uint32_t bw_cnt = gw / merge;
-        const uint32_t frame_len = gh * gw;
+        const uint32_t frame_len = static_cast<uint32_t>(frame_len64);
 
         for (uint32_t f = 0u; f < gt; ++f) {
             const uint32_t frame_start = patch_cursor;
@@ -789,7 +903,8 @@ Status VisionEncoder::encode_chunk(
         return Status::insufficient_memory("vision attention block table overflow", __FILE__, __LINE__);
     }
 
-    // 2. Upload pixel_values and precomputed tables asynchronously on stream.
+    ScopedStreamSync host_staging_sync{stream, true};
+
     auto h2d = [&](void* dst, const void* src, std::size_t bytes) -> Status {
         const hipError_t herr = hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream);
         if (herr != hipSuccess) {
@@ -812,7 +927,6 @@ Status VisionEncoder::encode_chunk(
     const float* cos_dev = ws.cos_sin;
     const float* sin_dev = ws.cos_sin + static_cast<std::size_t>(chunk_patches) * half_d;
 
-    // 3. Patch embedding GEMM + bias + 2D bilinear pos_embed.
     st = run_bf16_gemm(
         weights_.patch_embed_w, ws.pixel_values, ws.hidden,
         chunk_patches, h_dim, cfg.patch_dim(), stream);
@@ -830,97 +944,88 @@ Status VisionEncoder::encode_chunk(
     bf16_t* const k_buf = ws.work_a + qkv_slice_elems;
     bf16_t* const v_buf = ws.work_a + 2u * qkv_slice_elems;
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-    const bool do_prof = (std::getenv("SHELF_VISION_PROFILE") != nullptr);
-    hipEvent_t ev[8]{};
-    if (do_prof) { for (int e = 0; e < 8; ++e) (void)hipEventCreate(&ev[e]); }
+    const char* prof_env = std::getenv("SHELF_VISION_PROFILE");
+    const bool want_prof = (prof_env != nullptr && prof_env[0] != '\0' && std::strcmp(prof_env, "0") != 0);
+    ScopedVisionProfileEvents prof;
+    st = prof.init(want_prof);
+    if (!st.ok()) return st;
     float t_ln = 0.0f, t_qkv = 0.0f, t_rope = 0.0f, t_attn = 0.0f, t_proj = 0.0f, t_mlp = 0.0f;
-    auto rec = [&](int idx) { if (do_prof) (void)hipEventRecord(ev[idx], stream); };
-    auto add_dt = [&](int a, int b, float& acc) {
-        if (!do_prof) return;
-        (void)hipEventSynchronize(ev[b]);
-        float ms = 0.0f;
-        (void)hipEventElapsedTime(&ms, ev[a], ev[b]);
-        acc += ms;
-    };
 
-    // 4. 27 ViT blocks.
     for (uint32_t i = 0u; i < cfg.depth; ++i) {
-        rec(0);
+        st = prof.record(0, stream);
+        if (!st.ok()) return st;
         const VisionBlockWeights& blk = weights_.blocks[i];
 
-        // LayerNorm 1 -> normed
         vision_layernorm_kernel<<<chunk_patches, 256, 0, stream>>>(
             ws.hidden, blk.norm1_w, blk.norm1_b, ws.normed, h_dim, kLayerNormEps);
-        rec(1);
+        st = prof.record(1, stream);
+        if (!st.ok()) return st;
 
-        // Q, K, V projections
         st = run_vision_linear(blk.q_proj, ws.normed, q_buf, chunk_patches, ws, stream);
         if (!st.ok()) return st;
         st = run_vision_linear(blk.k_proj, ws.normed, k_buf, chunk_patches, ws, stream);
         if (!st.ok()) return st;
         st = run_vision_linear(blk.v_proj, ws.normed, v_buf, chunk_patches, ws, stream);
         if (!st.ok()) return st;
-        rec(2);
+        st = prof.record(2, stream);
+        if (!st.ok()) return st;
 
-        // Fused Q/K/V bias + 2D Vision RoPE on Q, K
         vision_qkv_bias_rope_kernel<<<dim3(chunk_patches, cfg.num_heads), 64, 0, stream>>>(
             q_buf, k_buf, v_buf,
             blk.q_proj.bias, blk.k_proj.bias, blk.v_proj.bias,
             cos_dev, sin_dev, h_dim, head_dim);
-        rec(3);
+        st = prof.record(3, stream);
+        if (!st.ok()) return st;
 
-        // Bidirectional Multi-Head FlashAttention -> ws.normed
         vision_flash_attn_kernel<<<dim3(cfg.num_heads, num_attn_blocks), 128, 0, stream>>>(
             q_buf, k_buf, v_buf, ws.normed,
             ws.attn_blocks, h_dim, head_dim, attn_scale);
-        rec(4);
+        st = prof.record(4, stream);
+        if (!st.ok()) return st;
 
-        // Attention Out Proj -> ws.work_a, then + bias + residual -> ws.hidden
         st = run_vision_linear(blk.proj, ws.normed, ws.work_a, chunk_patches, ws, stream);
         if (!st.ok()) return st;
         vision_add_bias_residual_kernel<<<chunk_patches, 256, 0, stream>>>(
             ws.hidden, ws.work_a, blk.proj.bias, h_dim);
-        rec(5);
+        st = prof.record(5, stream);
+        if (!st.ok()) return st;
 
-        // LayerNorm 2 -> ws.normed
         vision_layernorm_kernel<<<chunk_patches, 256, 0, stream>>>(
             ws.hidden, blk.norm2_w, blk.norm2_b, ws.normed, h_dim, kLayerNormEps);
 
-        // MLP fc1 -> ws.work_a [chunk_patches, fc1.out_padded]
         st = run_vision_linear(blk.fc1, ws.normed, ws.work_a, chunk_patches, ws, stream);
         if (!st.ok()) return st;
 
-        // Bias + GELU(tanh) + zero padded tail columns [4304..4351]
         vision_bias_gelu_tanh_pad_kernel<<<chunk_patches, 256, 0, stream>>>(
             ws.work_a, blk.fc1.bias, cfg.intermediate_size, blk.fc1.out_padded);
 
-        // MLP fc2 -> ws.normed [chunk_patches, h_dim], then + bias + residual -> ws.hidden
         st = run_vision_linear(blk.fc2, ws.work_a, ws.normed, chunk_patches, ws, stream);
         if (!st.ok()) return st;
         vision_add_bias_residual_kernel<<<chunk_patches, 256, 0, stream>>>(
             ws.hidden, ws.normed, blk.fc2.bias, h_dim);
-        rec(6);
-        if (do_prof) {
-            add_dt(0, 1, t_ln);
-            add_dt(1, 2, t_qkv);
-            add_dt(2, 3, t_rope);
-            add_dt(3, 4, t_attn);
-            add_dt(4, 5, t_proj);
-            add_dt(5, 6, t_mlp);
+        st = prof.record(6, stream);
+        if (!st.ok()) return st;
+        if (prof.enabled) {
+            if (!(st = prof.add_elapsed(0, 1, t_ln)).ok()) return st;
+            if (!(st = prof.add_elapsed(1, 2, t_qkv)).ok()) return st;
+            if (!(st = prof.add_elapsed(2, 3, t_rope)).ok()) return st;
+            if (!(st = prof.add_elapsed(3, 4, t_attn)).ok()) return st;
+            if (!(st = prof.add_elapsed(4, 5, t_proj)).ok()) return st;
+            if (!(st = prof.add_elapsed(5, 6, t_mlp)).ok()) return st;
         }
 
         if (hipError_t err = hipGetLastError(); err != hipSuccess) {
             return Status::hip_error("vision block kernel", hipGetErrorString(err), __FILE__, __LINE__);
         }
     }
-    if (do_prof) {
+    if (prof.enabled) {
         fprintf(stderr, "PROF(M=%u): ln1=%.2f qkv=%.2f rope=%.2f attn=%.2f proj=%.2f mlp=%.2f sum=%.2f ms\n",
                 chunk_patches, t_ln, t_qkv, t_rope, t_attn, t_proj, t_mlp,
                 t_ln + t_qkv + t_rope + t_attn + t_proj + t_mlp);
-        for (int e = 0; e < 8; ++e) (void)hipEventDestroy(ev[e]);
+        st = prof.destroy_all();
+        if (!st.ok()) return st;
     }
 
-    // 5. PatchMerger: LayerNorm(1152) -> reinterpret [M/4, 4608] -> fc1 -> GELU(exact) -> fc2 -> out
     const uint32_t merged_rows = chunk_patches / m2;
     const uint32_t merged_dim = cfg.merged_dim();
     bf16_t* const merged_in = ws.work_a;
@@ -947,10 +1052,10 @@ Status VisionEncoder::encode_chunk(
     if (hipError_t err = hipGetLastError(); err != hipSuccess) {
         return Status::hip_error("vision merger kernel", hipGetErrorString(err), __FILE__, __LINE__);
     }
-    // Synchronize so host staging buffers (pos_idx_host, cos_sin_host, etc.) can be safely released.
     if (hipError_t err = hipStreamSynchronize(stream); err != hipSuccess) {
         return Status::hip_error("vision chunk sync", hipGetErrorString(err), __FILE__, __LINE__);
     }
+    host_staging_sync.active = false;
     return Status::make_ok();
 }
 
@@ -960,20 +1065,57 @@ Status VisionEncoder::encode(
     const uint32_t* grid_thw_host,
     uint32_t num_images,
     bf16_t* out_embeds_dev,
+    uint32_t out_embed_rows,
     hipStream_t stream,
     double* encode_ms_out) {
     if (num_images == 0u || num_patches == 0u) {
+        if (num_images != 0u || num_patches != 0u || out_embed_rows != 0u) {
+            return Status::invalid_argument("inconsistent empty VisionEncoder::encode arguments", __FILE__, __LINE__);
+        }
         if (encode_ms_out != nullptr) *encode_ms_out = 0.0;
         return Status::make_ok();
     }
     if (pixel_values_host == nullptr || grid_thw_host == nullptr || out_embeds_dev == nullptr) {
         return Status::invalid_argument("null pointer passed to VisionEncoder::encode", __FILE__, __LINE__);
     }
-    const auto t0 = std::chrono::steady_clock::now();
-
     const VisionConfig& cfg = weights_.config;
-    const uint32_t m2 = cfg.spatial_merge_size * cfg.spatial_merge_size;
+    const uint32_t merge = cfg.spatial_merge_size;
+    if (merge == 0u) {
+        return Status::invalid_state("invalid vision spatial_merge_size", __FILE__, __LINE__);
+    }
+    const uint32_t m2 = merge * merge;
     const uint32_t patch_dim = cfg.patch_dim();
+
+    uint64_t total_patches = 0u;
+    uint64_t total_merged = 0u;
+    for (uint32_t i = 0u; i < num_images; ++i) {
+        const uint32_t gt = grid_thw_host[static_cast<std::size_t>(i) * 3u + 0u];
+        const uint32_t gh = grid_thw_host[static_cast<std::size_t>(i) * 3u + 1u];
+        const uint32_t gw = grid_thw_host[static_cast<std::size_t>(i) * 3u + 2u];
+        if (gt == 0u || gh == 0u || gw == 0u || (gh % merge) != 0u || (gw % merge) != 0u) {
+            return Status::invalid_argument("invalid vision grid_thw dimensions", __FILE__, __LINE__);
+        }
+        uint64_t hw = 0u;
+        uint64_t img_p = 0u;
+        uint64_t mhw = 0u;
+        uint64_t img_m = 0u;
+        if (!checked_mul_u64(gh, gw, hw) ||
+            !checked_mul_u64(gt, hw, img_p) ||
+            !checked_add_u64(total_patches, img_p, total_patches) ||
+            !checked_mul_u64(gh / merge, gw / merge, mhw) ||
+            !checked_mul_u64(gt, mhw, img_m) ||
+            !checked_add_u64(total_merged, img_m, total_merged)) {
+            return Status::invalid_argument("vision grid_thw overflow", __FILE__, __LINE__);
+        }
+    }
+    if (total_patches != num_patches) {
+        return Status::invalid_argument("vision grid_thw sum does not match num_patches", __FILE__, __LINE__);
+    }
+    if (total_merged != out_embed_rows) {
+        return Status::invalid_argument("vision out_embed_rows does not match merged grid rows", __FILE__, __LINE__);
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
 
     uint32_t img_begin = 0u;
     uint32_t patch_offset = 0u;
@@ -983,19 +1125,16 @@ Status VisionEncoder::encode(
         uint32_t img_end = img_begin;
         uint32_t chunk_patches = 0u;
         while (img_end < num_images) {
-            const uint32_t gt = grid_thw_host[img_end * 3u + 0u];
-            const uint32_t gh = grid_thw_host[img_end * 3u + 1u];
-            const uint32_t gw = grid_thw_host[img_end * 3u + 2u];
+            const uint32_t gt = grid_thw_host[static_cast<std::size_t>(img_end) * 3u + 0u];
+            const uint32_t gh = grid_thw_host[static_cast<std::size_t>(img_end) * 3u + 1u];
+            const uint32_t gw = grid_thw_host[static_cast<std::size_t>(img_end) * 3u + 2u];
             const uint32_t img_p = gt * gh * gw;
-            if (img_end > img_begin && chunk_patches + img_p > workspace_.max_patches) {
+            if (img_end > img_begin && img_p > workspace_.max_patches - chunk_patches) {
                 break;
             }
             chunk_patches += img_p;
             ++img_end;
             if (chunk_patches >= workspace_.max_patches) break;
-        }
-        if (patch_offset + chunk_patches > num_patches) {
-            return Status::invalid_argument("vision grid_thw sum exceeds num_patches", __FILE__, __LINE__);
         }
 
         const bf16_t* chunk_pixels = pixel_values_host + static_cast<std::size_t>(patch_offset) * patch_dim;
@@ -1004,11 +1143,10 @@ Status VisionEncoder::encode(
         if (chunk_patches <= workspace_.max_patches) {
             Status st = encode_chunk(
                 chunk_pixels, chunk_patches,
-                grid_thw_host + img_begin * 3u, img_end - img_begin,
+                grid_thw_host + static_cast<std::size_t>(img_begin) * 3u, img_end - img_begin,
                 chunk_out, workspace_, stream);
             if (!st.ok()) return st;
         } else {
-            // Single image larger than default workspace: allocate temporary workspace on GPU, run, and free.
             const WorkspaceSizing sizing = compute_workspace_sizing(weights_, chunk_patches);
             void* tmp_buf = nullptr;
             hipError_t herr = hipMalloc(&tmp_buf, sizing.total_bytes);
@@ -1018,19 +1156,26 @@ Status VisionEncoder::encode(
             const VisionWorkspace tmp_ws = slice_workspace(static_cast<uint8_t*>(tmp_buf), sizing, chunk_patches);
             Status st = encode_chunk(
                 chunk_pixels, chunk_patches,
-                grid_thw_host + img_begin * 3u, img_end - img_begin,
+                grid_thw_host + static_cast<std::size_t>(img_begin) * 3u, img_end - img_begin,
                 chunk_out, tmp_ws, stream);
-            (void)hipFree(tmp_buf);
-            if (!st.ok()) return st;
+            if (!st.ok()) {
+                (void)hipStreamSynchronize(stream);
+            }
+            const hipError_t free_err = hipFree(tmp_buf);
+            if (!st.ok()) {
+                if (free_err != hipSuccess) {
+                    fprintf(stderr, "VISION_TMP_WORKSPACE_FREE_ERROR: %s\n", hipGetErrorString(free_err));
+                }
+                return st;
+            }
+            if (free_err != hipSuccess) {
+                return Status::hip_error("vision temp workspace hipFree", hipGetErrorString(free_err), __FILE__, __LINE__);
+            }
         }
 
         patch_offset += chunk_patches;
         merged_offset += chunk_patches / m2;
         img_begin = img_end;
-    }
-
-    if (patch_offset != num_patches) {
-        return Status::invalid_argument("vision grid_thw sum does not match num_patches", __FILE__, __LINE__);
     }
 
     if (encode_ms_out != nullptr) {

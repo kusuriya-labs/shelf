@@ -5,7 +5,13 @@ import uuid
 
 from aiohttp import web
 
-from .chat_service import ContentDelta, ReasoningDelta, StreamDone, ToolCallDelta
+from .chat_service import (
+    ContentDelta,
+    ReasoningDelta,
+    StreamDone,
+    ToolCallDelta,
+    cleanup_mm_payload,
+)
 from .responses_protocol import response_object, usage
 
 
@@ -115,32 +121,38 @@ class ResponseStream:
 
 async def stream_response(request, service, chat, prepared):
     response = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive"})
-    await response.prepare(request)
-    state = ResponseStream(chat)
-    events = service.stream(chat, prepared)
-    finished = False
+    events = None
     try:
-        for chunk in state.start():
-            await response.write(chunk)
-        async for event in events:
-            if isinstance(event, StreamDone):
-                finished = True
-                chunks = state.finish(event)
-            else:
-                chunks = state.feed(event)
-            for chunk in chunks:
-                await response.write(chunk)
-        if not finished:
-            await response.write(state.fail(RuntimeError("generation ended without a terminal event")))
-        await response.write_eof()
-    except (ConnectionResetError, BrokenPipeError):
-        pass
-    except Exception as exc:
+        await response.prepare(request)
+        state = ResponseStream(chat)
+        events = service.stream(chat, prepared)
+        finished = False
         try:
-            await response.write(state.fail(exc))
+            for chunk in state.start():
+                await response.write(chunk)
+            async for event in events:
+                if isinstance(event, StreamDone):
+                    finished = True
+                    chunks = state.finish(event)
+                else:
+                    chunks = state.feed(event)
+                for chunk in chunks:
+                    await response.write(chunk)
+            if not finished:
+                await response.write(state.fail(RuntimeError("generation ended without a terminal event")))
             await response.write_eof()
         except (ConnectionResetError, BrokenPipeError):
             pass
+        except Exception as exc:
+            try:
+                await response.write(state.fail(exc))
+                await response.write_eof()
+            except (ConnectionResetError, BrokenPipeError):
+                pass
     finally:
-        await events.aclose()
+        try:
+            if events is not None:
+                await events.aclose()
+        finally:
+            cleanup_mm_payload(getattr(prepared, "mm_payload_path", None))
     return response
