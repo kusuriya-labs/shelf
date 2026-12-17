@@ -469,7 +469,7 @@ struct Qwen4_35bCvecArgs {
     uint32_t cvec_layer_count = 0u;
 };
 
-bool qwen4_35b_megakernel_supported();
+bool qwen4_35b_megakernel_supported(bool has_cvec = false);
 hipError_t launch_qwen4_35b_megakernel(const Qwen4_35bMegakernelArgs& args, hipStream_t stream,
                                         Qwen4_35bCvecArgs cvec = {});
 bool qwen4_35b_verify_megakernel_supported();

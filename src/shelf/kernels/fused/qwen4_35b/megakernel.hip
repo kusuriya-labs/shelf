@@ -1762,8 +1762,8 @@ hipError_t launch_decode(const Qwen4_35bMegakernelArgs& args, hipStream_t stream
 
 }
 
-bool qwen4_35b_megakernel_supported() {
-    return decode_supported<>();
+bool qwen4_35b_megakernel_supported(bool has_cvec) {
+    return has_cvec ? decode_supported<Qwen4_35bCvecArgs>() : decode_supported<>();
 }
 
 hipError_t launch_qwen4_35b_megakernel(const Qwen4_35bMegakernelArgs& args, hipStream_t stream,

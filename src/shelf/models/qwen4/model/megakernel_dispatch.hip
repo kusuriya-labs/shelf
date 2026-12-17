@@ -1828,7 +1828,7 @@ bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
                ctx.num_verify_requests == 0u &&
                ctx.attention_tuning_rows == 0u &&
                (ctx.actual_rows == 1u
-                    ? qwen4_35b_megakernel_supported()
+                    ? qwen4_35b_megakernel_supported(ctx.cvec.valid())
                     : (!ctx.cvec.valid() &&
                        ctx.actual_rows <= max_multi_rows &&
                        env_default_on("SHELF_QWEN4_35B_BATCH_MEGAKERNEL") &&
