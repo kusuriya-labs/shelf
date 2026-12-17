@@ -409,6 +409,7 @@ struct alignas(16) Qwen4VerifySharedMem {
             uint32_t pick_bin;
             uint32_t pick_rem;
         } sel_fast;
+        alignas(16) bf16_t ple_tree_snap[2][kQwen4_35bPleConvHist][kThreads];
         struct {
             union {
                 alignas(16) _Float16 tile[16][260];
@@ -3708,7 +3709,71 @@ __host__ __device__ constexpr QsaPhysSplit qsa_phys_split(
     return {g, c - (g - rem) * base, base};
 }
 
-template <bool kTreeLeaf = false, bool kLowVgpr = false>
+__device__ __forceinline__ bool tree_m13_kpos_visible(uint32_t root_pos, uint32_t m, uint32_t kpos) {
+    if (kpos < root_pos) return true;
+    const uint32_t d = kpos - root_pos;
+    return d < kQwen4_35bTreeM13Rows && ((kQwen4_35bTreeM13AncMask[m] & (1u << d)) != 0u);
+}
+
+__device__ __forceinline__ uint32_t tree_m13_base_complete(const Qwen4_35bMegakernelArgs& args) {
+    const uint32_t root_pos = args.positions != nullptr ? args.positions[0] : 0u;
+    return root_pos / args.qsa_compress_ratio;
+}
+
+__device__ __forceinline__ uint32_t tree_m13_tail_blocks(
+    uint32_t root_pos,
+    uint32_t m,
+    uint32_t ratio,
+    uint32_t max_blocks,
+    uint32_t out[3]) {
+    uint32_t cnt = 0u;
+    const uint32_t b0 = root_pos / ratio;
+    if (b0 < max_blocks) out[cnt++] = b0;
+    if (m >= 4u) {
+        const uint32_t b1 = (root_pos + kQwen4_35bTreeM13Parent[m]) / ratio;
+        if (b1 < max_blocks && (cnt == 0u || b1 != out[cnt - 1u])) out[cnt++] = b1;
+    }
+    if (m >= 1u) {
+        const uint32_t b2 = (root_pos + m) / ratio;
+        if (b2 < max_blocks && (cnt == 0u || b2 != out[cnt - 1u])) out[cnt++] = b2;
+    }
+    return cnt;
+}
+
+__device__ __forceinline__ uint32_t tree_m13_all_vis_blk(
+    uint32_t root_pos,
+    uint32_t m,
+    uint32_t ratio,
+    uint32_t max_blocks,
+    uint32_t visible_blocks,
+    uint32_t sb) {
+    if (sb < visible_blocks) return sb;
+    uint32_t tb[3];
+    const uint32_t tcnt = tree_m13_tail_blocks(root_pos, m, ratio, max_blocks, tb);
+    const uint32_t idx = sb - visible_blocks;
+    return idx < tcnt ? tb[idx] : tb[tcnt > 0u ? (tcnt - 1u) : 0u];
+}
+
+__device__ __forceinline__ void tree_m13_append_tail_blocks(
+    uint32_t root_pos,
+    uint32_t m,
+    uint32_t ratio,
+    uint32_t max_blocks,
+    uint32_t* dst_blocks,
+    uint32_t* dst_cnt) {
+    uint32_t tb[3];
+    const uint32_t tcnt = tree_m13_tail_blocks(root_pos, m, ratio, max_blocks, tb);
+    const uint32_t b0 = root_pos / ratio;
+    uint32_t sel_cnt = *dst_cnt;
+    for (uint32_t i = 0u; i < tcnt; ++i) {
+        if (tb[i] != b0 && sel_cnt < kQwen4_35bIdxTopK + 3u) {
+            dst_blocks[sel_cnt++] = tb[i];
+        }
+    }
+    *dst_cnt = sel_cnt;
+}
+
+template <bool kTreeLeaf = false, bool kLowVgpr = false, bool kTreeM13 = false>
 __device__ __forceinline__ void rotg4_scalar_attn_cta(
     const Qwen4_35bMegakernelArgs& args,
     const Qwen4_35bLayerDesc& ld,
@@ -3778,8 +3843,12 @@ __device__ __forceinline__ void rotg4_scalar_attn_cta(
         float m_run = -1e30f;
         float l_run = 0.0f;
         for (uint32_t sb = sb_begin; sb < sb_end; ++sb) {
+            const uint32_t root_pos = args.positions != nullptr ? args.positions[0] : 0u;
             const uint32_t blk = all_vis
-                ? ((sb < visible_blocks) ? sb : complete)
+                ? (kTreeM13
+                       ? tree_m13_all_vis_blk(
+                             root_pos, m, args.qsa_compress_ratio, args.qsa_max_blocks, visible_blocks, sb)
+                       : ((sb < visible_blocks) ? sb : complete))
                 : args.verify_ctrl->qsa_batch_sel_blocks[m][sb];
             const uint32_t tok0 = blk * args.qsa_compress_ratio;
             if (tok0 >= visible_tok) continue;
@@ -3788,7 +3857,11 @@ __device__ __forceinline__ void rotg4_scalar_attn_cta(
             const int32_t lru_slot = has_far_lru ? args.far_lru.slot_map[lru_row_base + sb] : -1;
             for (uint32_t c = 0u; c < cells; ++c) {
                 const uint32_t kpos = tok0 + c;
-                if constexpr (kTreeLeaf) {
+                if constexpr (kTreeM13) {
+                    if (!tree_m13_kpos_visible(root_pos, m, kpos)) {
+                        continue;
+                    }
+                } else if constexpr (kTreeLeaf) {
                     if (args.tree_branch_leaf != 0u && args.rows >= 3u &&
                         m + 1u == args.rows && kpos + 2u == visible_tok) {
                         continue;
@@ -3833,7 +3906,7 @@ __device__ __forceinline__ void rotg4_scalar_attn_cta(
     }
 }
 
-template <bool kLowVgpr = false, bool kTreeLeaf = false, uint32_t kQPerKv = 8u>
+template <bool kLowVgpr = false, bool kTreeLeaf = false, uint32_t kQPerKv = 8u, bool kTreeM13 = false>
 __device__ __forceinline__ void rotg4_wmma_attn_cta(
     const Qwen4_35bMegakernelArgs& args,
     const Qwen4_35bLayerDesc& ld,
@@ -3961,12 +4034,18 @@ __device__ __forceinline__ void rotg4_wmma_attn_cta(
             if (s_idx < total_slots) {
                 const uint32_t sb = sb_begin + (ratio4 ? (s_idx >> 2u) : (s_idx / ratio));
                 const uint32_t c = ratio4 ? (s_idx & 3u) : (s_idx % ratio);
+                const uint32_t root_pos = args.positions != nullptr ? args.positions[0] : 0u;
                 const uint32_t blk = all_vis
-                    ? ((sb < visible_blocks) ? sb : complete)
+                    ? (kTreeM13
+                           ? tree_m13_all_vis_blk(
+                                 root_pos, m, ratio, args.qsa_max_blocks, visible_blocks, sb)
+                           : ((sb < visible_blocks) ? sb : complete))
                     : args.verify_ctrl->qsa_batch_sel_blocks[m][sb];
                 const uint32_t kpos = blk * ratio + c;
                 bool skip_tree_sib = false;
-                if constexpr (kTreeLeaf) {
+                if constexpr (kTreeM13) {
+                    skip_tree_sib = !tree_m13_kpos_visible(root_pos, m, kpos);
+                } else if constexpr (kTreeLeaf) {
                     skip_tree_sib =
                         (args.tree_branch_leaf != 0u && args.rows >= 3u &&
                          m + 1u == args.rows && kpos + 2u == visible_tok);
@@ -5867,6 +5946,7 @@ __device__ __forceinline__ uint32_t unpack_qsa_active_m(
     return static_cast<uint32_t>((word >> ((b & 7u) * 8u)) & 0xFFu);
 }
 
+template <bool kTreeM13 = false>
 __device__ __forceinline__ void qsa_score_rows_parallel(
     const Qwen4_35bMegakernelArgs& args,
     const Qwen4_35bLayerDesc& ld,
@@ -5890,7 +5970,7 @@ __device__ __forceinline__ void qsa_score_rows_parallel(
     const uint32_t m = unpack_qsa_active_m(sparse_lo, sparse_hi, w0 + wi);
     const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
     const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
-    const uint32_t complete = (pos + 1u) / args.qsa_compress_ratio;
+    const uint32_t complete = kTreeM13 ? tree_m13_base_complete(args) : ((pos + 1u) / args.qsa_compress_ratio);
     const uint32_t visible_blocks = complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks;
     const bf16_t* const idx_q = shared_idx_q + m * 512u;
     __builtin_memcpy(s.u.idx_q + tid * 2u, idx_q + tid * 2u, 2u * sizeof(bf16_t));
@@ -5955,6 +6035,7 @@ __device__ __forceinline__ void qsa_score_rows_parallel(
     }
 }
 
+template <bool kTreeM13 = false>
 __device__ __forceinline__ void qsa_coarse_score_rows_parallel(
     const Qwen4_35bMegakernelArgs& args,
     const Qwen4_35bLayerDesc& ld,
@@ -5978,7 +6059,7 @@ __device__ __forceinline__ void qsa_coarse_score_rows_parallel(
     const uint32_t m = unpack_qsa_active_m(list_lo, list_hi, w0 + wi);
     const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
     const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
-    const uint32_t complete = (pos + 1u) / args.qsa_compress_ratio;
+    const uint32_t complete = kTreeM13 ? tree_m13_base_complete(args) : ((pos + 1u) / args.qsa_compress_ratio);
     const uint32_t visible_blocks = complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks;
     const uint32_t num_coarse = visible_blocks >> 4u;
     const bf16_t* const idx_q = shared_idx_q + m * 512u;
@@ -6028,6 +6109,7 @@ __device__ __forceinline__ void qsa_coarse_score_rows_parallel(
     }
 }
 
+template <bool kTreeM13 = false>
 __device__ __forceinline__ void qsa_fine_score_rows_parallel(
     const Qwen4_35bMegakernelArgs& args,
     const Qwen4_35bLayerDesc& ld,
@@ -6051,7 +6133,7 @@ __device__ __forceinline__ void qsa_fine_score_rows_parallel(
     const uint32_t m = unpack_qsa_active_m(list_lo, list_hi, w0 + wi);
     const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
     const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
-    const uint32_t complete = (pos + 1u) / args.qsa_compress_ratio;
+    const uint32_t complete = kTreeM13 ? tree_m13_base_complete(args) : ((pos + 1u) / args.qsa_compress_ratio);
     const uint32_t visible_blocks = complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks;
     const uint32_t c_cnt = args.verify_ctrl->qsa_batch_sel_coarse_cnt[m];
     const uint32_t last_valid = ((visible_blocks & 15u) != 0u) ? (visible_blocks & 15u) : 16u;
@@ -6122,7 +6204,7 @@ __device__ __forceinline__ void qsa_fine_score_rows_parallel(
     }
 }
 
-template <uint32_t kStageMode>
+template <uint32_t kStageMode, bool kTreeM13 = false>
 __device__ __forceinline__ void qsa_multi_cta_topk_wave(
     const Qwen4_35bMegakernelArgs& args,
     uint32_t* scores_base,
@@ -6151,7 +6233,7 @@ __device__ __forceinline__ void qsa_multi_cta_topk_wave(
     const uint32_t local_grid = cta_end - cta_begin;
     const uint32_t m = unpack_qsa_active_m(list_lo, list_hi, w0 + wi);
     const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
-    const uint32_t complete = (pos + 1u) / args.qsa_compress_ratio;
+    const uint32_t complete = kTreeM13 ? tree_m13_base_complete(args) : ((pos + 1u) / args.qsa_compress_ratio);
     const uint32_t visible_blocks = complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks;
 
     uint32_t n_items = 0u;
@@ -6356,6 +6438,11 @@ __device__ __forceinline__ void qsa_multi_cta_topk_wave(
                     out_blocks[sel_cnt++] = partial_id;
                 }
                 *out_cnt = sel_cnt;
+                if constexpr (kTreeM13 && kStageMode != 1u) {
+                    const uint32_t root_pos = args.positions != nullptr ? args.positions[0] : 0u;
+                    tree_m13_append_tail_blocks(
+                        root_pos, m, args.qsa_compress_ratio, args.qsa_max_blocks, out_blocks, out_cnt);
+                }
             }
         }
         lds_barrier();
@@ -6518,7 +6605,7 @@ __device__ __forceinline__ void rotg4_far_lru_run_batch(
 namespace shelf::kernel {
 
 template <KVCacheDType kKvDType, uint32_t kTpSize = 1u, bool kQsaWmma = true, bool kSkipPrep = false,
-          bool kMcuLocal = false>
+          bool kMcuLocal = false, bool kTreeM13 = false>
 __device__ __forceinline__ void run_qsa_core_batch(
     const Qwen4_35bMegakernelArgs& args,
     const Qwen4_35bLayerDesc& ld,
@@ -7241,16 +7328,27 @@ __device__ __forceinline__ void run_qsa_core_batch(
         const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
         const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
         const bf16_t* const q_rot = shared_q_rot + m * 4096u;
-        const uint32_t complete = (pos + 1u) / args.qsa_compress_ratio;
+        const uint32_t root_pos = args.positions != nullptr ? args.positions[0] : 0u;
+        const uint32_t complete = kTreeM13
+            ? (root_pos / args.qsa_compress_ratio)
+            : ((pos + 1u) / args.qsa_compress_ratio);
         const uint32_t visible_blocks = complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks;
         const bool all_vis = (visible_blocks <= args.qsa_top_k);
         uint32_t sel_cnt = 0u;
         if (all_vis) {
-            sel_cnt = visible_blocks + ((complete < args.qsa_max_blocks) ? 1u : 0u);
+            if constexpr (kTreeM13) {
+                uint32_t tb[3];
+                const uint32_t tcnt = tree_m13_tail_blocks(
+                    root_pos, m, args.qsa_compress_ratio, args.qsa_max_blocks, tb);
+                sel_cnt = visible_blocks + tcnt;
+            } else {
+                sel_cnt = visible_blocks + ((complete < args.qsa_max_blocks) ? 1u : 0u);
+            }
         } else if (slot < args.qsa_state.max_sequences) {
             sel_cnt = args.verify_ctrl->qsa_batch_sel_cnt[m];
         }
-        if (sel_cnt > kQwen4_35bIdxTopK + 1u) sel_cnt = kQwen4_35bIdxTopK + 1u;
+        constexpr uint32_t kMaxSel = kTreeM13 ? (kQwen4_35bIdxTopK + 3u) : (kQwen4_35bIdxTopK + 1u);
+        if (sel_cnt > kMaxSel) sel_cnt = kMaxSel;
         const uint32_t visible_tok = pos + 1u;
         const bool slot_valid = (slot < args.table.max_sequences);
         const uint32_t sb_begin = (split * sel_cnt) / my_splits;
@@ -7281,7 +7379,10 @@ __device__ __forceinline__ void run_qsa_core_batch(
                 float l_run = 0.0f;
                 for (uint32_t sb = sb_begin; sb < sb_end; ++sb) {
                     const uint32_t blk = all_vis
-                        ? ((sb < visible_blocks) ? sb : complete)
+                        ? (kTreeM13
+                               ? tree_m13_all_vis_blk(
+                                     root_pos, m, args.qsa_compress_ratio, args.qsa_max_blocks, visible_blocks, sb)
+                               : ((sb < visible_blocks) ? sb : complete))
                         : args.verify_ctrl->qsa_batch_sel_blocks[m][sb];
                     const uint32_t tok0 = blk * args.qsa_compress_ratio;
                     if (tok0 >= visible_tok) continue;
@@ -7289,6 +7390,9 @@ __device__ __forceinline__ void run_qsa_core_batch(
                         ? (visible_tok - tok0) : args.qsa_compress_ratio;
                     for (uint32_t c = 0u; c < cells; ++c) {
                         const uint32_t k_idx = tok0 + c;
+                        if constexpr (kTreeM13) {
+                            if (!tree_m13_kpos_visible(root_pos, m, k_idx)) continue;
+                        }
                         const uint32_t pg_idx = pt_pow2 ? (k_idx >> pt_shift) : (k_idx / pt);
                         const uint32_t tok_in_pg = pt_pow2 ? (k_idx & pt_mask) : (k_idx % pt);
                         const uint32_t phys = pg_idx < args.table.block_table_stride
@@ -7327,14 +7431,14 @@ __device__ __forceinline__ void run_qsa_core_batch(
             }
             }
         } else if constexpr (kQsaWmma) {
-            rotg4_wmma_attn_cta<kMcuLocal, false, kQPerKvAttn>(
+            rotg4_wmma_attn_cta<kMcuLocal, false, kQPerKvAttn, kTreeM13>(
                 args, ld, q_rot, attn_partials, vcta, b, m, kv_head, slot,
                 visible_tok, complete, visible_blocks, all_vis,
                 sb_begin, sb_end, slot_valid, attn_scale, s, tid);
         } else {
             static_assert(kTpSize == 1u);
             for (uint32_t sp = split; sp < kQwen4_35bAttnSplits; sp += my_splits) {
-                rotg4_scalar_attn_cta(
+                rotg4_scalar_attn_cta<false, false, kTreeM13>(
                     args, ld, q_rot, attn_partials, q_sp * kQwen4_35bAttnSplits + sp, b, m, kv_head, slot,
                     visible_tok, complete, visible_blocks, all_vis,
                     sp * sel_cnt / kQwen4_35bAttnSplits, (sp + 1u) * sel_cnt / kQwen4_35bAttnSplits,

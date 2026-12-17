@@ -1278,6 +1278,8 @@ target_include_directories(test_gpu_mcu_batch_mtp_gpu PRIVATE "${CMAKE_SOURCE_DI
 shelf_add_test(NAME test_qwen4_35b_mtp_draft_gpu SOURCE unit/test_qwen4_35b_mtp_draft_gpu.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_gpu_mcu)
 target_include_directories(test_qwen4_35b_mtp_draft_gpu PRIVATE "${CMAKE_SOURCE_DIR}/src")
 shelf_add_test(NAME test_qwen4_35b_mcu_mtp_gdn_rollback_gpu SOURCE unit/test_qwen4_35b_mcu_mtp_gdn_rollback_gpu.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_qwen4 shelf_qwen35_runtime shelf_qwen_hybrid shelf_gpu_mcu shelf_gpu)
+shelf_add_test(NAME test_qwen4_35b_mcu_tree_m13_gpu SOURCE unit/test_qwen4_35b_mcu_tree_m13_gpu.hip LABELS "gpu1;required" TIMEOUT 240 GPU_COUNT 1 GPU_COST_GB 4 LIBRARIES shelf_qwen4 shelf_gpu_mcu shelf_gpu)
+target_include_directories(test_qwen4_35b_mcu_tree_m13_gpu PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_include_directories(test_qwen4_35b_mcu_mtp_gdn_rollback_gpu PRIVATE "${CMAKE_SOURCE_DIR}/src")
 shelf_add_test(NAME test_qwen4_35b_mcu_mtp_sampling_m16_gpu SOURCE unit/test_qwen4_35b_mcu_mtp_sampling_m16_gpu.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_gpu_mcu)
 target_include_directories(test_qwen4_35b_mcu_mtp_sampling_m16_gpu PRIVATE "${CMAKE_SOURCE_DIR}/src")

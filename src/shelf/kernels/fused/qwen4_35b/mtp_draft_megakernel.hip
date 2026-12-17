@@ -643,6 +643,7 @@ __device__ __forceinline__ void mtp_top8_one_warp(
     }
 }
 
+template <bool kTreeD2 = false>
 __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpDraftArgs& in_args) {
     const uint32_t tid = threadIdx.x;
     const uint32_t cta = blockIdx.x;
@@ -981,22 +982,33 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
                 lds_barrier();
                 const float k_sc = s.red[16u];
                 const float v_sc = s.red[17u];
-                const uint32_t pos = in_args.positions[m];
-                const uint32_t lb = pos / in_args.page_tokens;
-                const uint32_t off = pos % in_args.page_tokens;
-                if (lb < in_args.block_table_stride) {
-                    const uint32_t pg = in_args.block_table[lb];
-                    if (pg < in_args.num_pages) {
-                        const uint64_t elem = (static_cast<uint64_t>(pg) * in_args.page_tokens + off) *
-                                                  (kMtpKvHeads * kMtpHeadDim) +
-                                              static_cast<uint64_t>(head) * kMtpHeadDim;
-                        in_args.fp8_k_pool[elem + tid] = mtp_cvt_fp8(kf / k_sc);
-                        in_args.fp8_v_pool[elem + tid] = mtp_cvt_fp8(vf / v_sc);
-                        if (tid == 0u) {
-                            const size_t si = (static_cast<size_t>(pg) * in_args.page_tokens + off) *
-                                                  kMtpKvHeads + head;
-                            in_args.fp8_k_scale_pool[si] = k_sc;
-                            in_args.fp8_v_scale_pool[si] = v_sc;
+                if constexpr (kTreeD2) {
+                    uint8_t* const self_kv = in_args.scratch + kQwen4_35bMtpAttnOffKrot + m * 1024u;
+                    self_kv[head * kMtpHeadDim + tid] = mtp_cvt_fp8(kf / k_sc);
+                    self_kv[512u + head * kMtpHeadDim + tid] = mtp_cvt_fp8(vf / v_sc);
+                    if (tid == 0u) {
+                        float* const self_sc = sc_f32(kQwen4_35bMtpOffYprime) + (m * kMtpKvHeads + head) * 2u;
+                        self_sc[0] = k_sc;
+                        self_sc[1] = v_sc;
+                    }
+                } else {
+                    const uint32_t pos = in_args.positions[m];
+                    const uint32_t lb = pos / in_args.page_tokens;
+                    const uint32_t off = pos % in_args.page_tokens;
+                    if (lb < in_args.block_table_stride) {
+                        const uint32_t pg = in_args.block_table[lb];
+                        if (pg < in_args.num_pages) {
+                            const uint64_t elem = (static_cast<uint64_t>(pg) * in_args.page_tokens + off) *
+                                                      (kMtpKvHeads * kMtpHeadDim) +
+                                                  static_cast<uint64_t>(head) * kMtpHeadDim;
+                            in_args.fp8_k_pool[elem + tid] = mtp_cvt_fp8(kf / k_sc);
+                            in_args.fp8_v_pool[elem + tid] = mtp_cvt_fp8(vf / v_sc);
+                            if (tid == 0u) {
+                                const size_t si = (static_cast<size_t>(pg) * in_args.page_tokens + off) *
+                                                      kMtpKvHeads + head;
+                                in_args.fp8_k_scale_pool[si] = k_sc;
+                                in_args.fp8_v_scale_pool[si] = v_sc;
+                            }
                         }
                     }
                 }
@@ -1045,19 +1057,35 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
                                         in_args.kv_valid_from, in_args.sink_valid)) {
                     continue;
                 }
-                const uint32_t lb = t / in_args.page_tokens;
-                const uint32_t off = t % in_args.page_tokens;
-                if (lb >= in_args.block_table_stride) continue;
-                const uint32_t pg = in_args.block_table[lb];
-                if (pg >= in_args.num_pages) continue;
-                const uint64_t elem = (static_cast<uint64_t>(pg) * in_args.page_tokens + off) *
-                                          (kMtpKvHeads * kMtpHeadDim) +
-                                      static_cast<uint64_t>(kvh) * kMtpHeadDim;
-                const size_t si = (static_cast<size_t>(pg) * in_args.page_tokens + off) * kMtpKvHeads + kvh;
-                const float ks = in_args.fp8_k_scale_pool[si];
-                const float vs = in_args.fp8_v_scale_pool[si];
-                const uint8_t* kp = in_args.fp8_k_pool + elem;
-                const uint8_t* vp = in_args.fp8_v_pool + elem;
+                const uint8_t* kp = nullptr;
+                const uint8_t* vp = nullptr;
+                float ks = 1.0f;
+                float vs = 1.0f;
+                if constexpr (kTreeD2) {
+                    if (t == pos) {
+                        const uint8_t* const self_kv = in_args.scratch + kQwen4_35bMtpAttnOffKrot + m * 1024u;
+                        kp = self_kv + kvh * kMtpHeadDim;
+                        vp = self_kv + 512u + kvh * kMtpHeadDim;
+                        const float* const self_sc = sc_f32(kQwen4_35bMtpOffYprime) + (m * kMtpKvHeads + kvh) * 2u;
+                        ks = self_sc[0];
+                        vs = self_sc[1];
+                    }
+                }
+                if (kp == nullptr) {
+                    const uint32_t lb = t / in_args.page_tokens;
+                    const uint32_t off = t % in_args.page_tokens;
+                    if (lb >= in_args.block_table_stride) continue;
+                    const uint32_t pg = in_args.block_table[lb];
+                    if (pg >= in_args.num_pages) continue;
+                    const uint64_t elem = (static_cast<uint64_t>(pg) * in_args.page_tokens + off) *
+                                              (kMtpKvHeads * kMtpHeadDim) +
+                                          static_cast<uint64_t>(kvh) * kMtpHeadDim;
+                    const size_t si = (static_cast<size_t>(pg) * in_args.page_tokens + off) * kMtpKvHeads + kvh;
+                    ks = in_args.fp8_k_scale_pool[si];
+                    vs = in_args.fp8_v_scale_pool[si];
+                    kp = in_args.fp8_k_pool + elem;
+                    vp = in_args.fp8_v_pool + elem;
+                }
                 float dot = 0.0f;
                 uint8_t vr[8];
 #pragma unroll
@@ -1573,11 +1601,11 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
             }
             *reinterpret_cast<short4_t*>(wide_dst + b0) = n0;
             *reinterpret_cast<short4_t*>(wide_dst + b1) = n1;
-            if (m + 1u == m_count) {
+            if (kTreeD2 || m + 1u == m_count) {
                 const bf16_t* nw = mixer_nw + h * kH;
                 const short4_t wv0 = *reinterpret_cast<const short4_t*>(nw + b0);
                 const short4_t wv1 = *reinterpret_cast<const short4_t*>(nw + b1);
-                bf16_t* normed = sc_bf16(kQwen4_35bMtpOffNormed) + h * kH;
+                bf16_t* normed = sc_bf16(kQwen4_35bMtpOffNormed) + (kTreeD2 ? (m * kW) : 0u) + h * kH;
                 rmsnorm_2048_from_regs(xv0, xv1, wv0, wv1, normed, b0, b1, in_args.eps, s, tid);
                 lds_barrier();
             }
@@ -1585,17 +1613,18 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
         grid_barrier(in_args.ctrl, s.base_epoch, tid);
     }
 
-    // 16. Final Mixer (last row only -> 1 row, final_hidden_out[0..2047])
+    const uint32_t mix_rows = kTreeD2 ? m_count : 1u;
     mtp_hc_down_fast(
         in_args.weights[in_args.w_mixer_down], sc_bf16(kQwen4_35bMtpOffNormed),
-        sc_bf16(kQwen4_35bMtpOffHcLow), 1u, s, cta, tid);
+        sc_bf16(kQwen4_35bMtpOffHcLow), mix_rows, s, cta, tid);
     grid_barrier(in_args.ctrl, s.base_epoch, tid);
     mtp_hc_up_mix_fast(
         in_args.weights[in_args.w_mixer_up], sc_bf16(kQwen4_35bMtpOffHcLow),
         sc_bf16(kQwen4_35bMtpOffNormed), sc_qs(),
         nullptr, in_args.final_hidden_out,
-        false, 1u, s, cta, tid);
+        false, mix_rows, s, cta, tid);
 
+    if constexpr (!kTreeD2) {
     if (in_args.hs_suh != nullptr && in_args.hs_x_codes != nullptr &&
         in_args.hs_x_scales != nullptr && in_args.hs_scratch != nullptr) {
         grid_barrier(in_args.ctrl, s.base_epoch, tid);
@@ -1654,6 +1683,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
             }
         }
     }
+    }
 }
 
 }
@@ -1662,7 +1692,14 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
 extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
 void shelf_gpu_mcu_qwen4_35b_mtp_draft_fp8(const Qwen4_35bMtpDraftArgs* in_args) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
-    qwen4_35b_mtp_draft_fp8_body(*in_args);
+    qwen4_35b_mtp_draft_fp8_body<false>(*in_args);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
+}
+
+extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
+void shelf_gpu_mcu_qwen4_35b_mtp_draft_tree_d2_fp8(const Qwen4_35bMtpDraftArgs* in_args) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
+    qwen4_35b_mtp_draft_fp8_body<true>(*in_args);
     ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
 }
 #endif

@@ -49,6 +49,12 @@ inline constexpr const char* kGpuMcuBatchMtpVerifyBf16Symbol =
     "shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_bf16";
 inline constexpr const char* kGpuMcuBatchMtpVerifyFp8Symbol =
     "shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_fp8";
+inline constexpr const char* kGpuMcuBatchMtpVerifyTreeM13RotG4Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_tree_m13_rotg4";
+inline constexpr const char* kGpuMcuBatchMtpVerifyTreeM13Bf16Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_tree_m13_bf16";
+inline constexpr const char* kGpuMcuBatchMtpVerifyTreeM13Fp8Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_tree_m13_fp8";
 inline constexpr const char* kGpuMcuBatchHsRotatePrepSymbol =
     "shelf_gpu_mcu_batch_hs_rotate_prep";
 inline constexpr const char* kGpuMcuBatchHsFwdR4Symbol =

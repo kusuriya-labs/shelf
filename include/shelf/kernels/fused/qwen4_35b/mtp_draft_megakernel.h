@@ -116,7 +116,7 @@ struct alignas(16) Qwen4_35bMtpDraftArgs {
     uint32_t p_k_norm = ::shelf::runtime::kNoWeight;
     uint32_t p_mlp_hc_norm = ::shelf::runtime::kNoWeight;
     uint32_t p_mixer_norm = ::shelf::runtime::kNoWeight;
-    uint32_t reserved0 = 0u;
+    uint32_t tree_d2_mode = 0u;
 
     const uint16_t* hs_suh = nullptr;
     int8_t* hs_x_codes = nullptr;
