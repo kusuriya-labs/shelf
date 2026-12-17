@@ -502,6 +502,18 @@ Status run_bf16_gemm(
     uint32_t out_features,
     uint32_t k,
     hipStream_t stream) {
+    if (rows == 0u) return Status::make_ok();
+    constexpr uint32_t kWideRowBlock = 64u;
+    if (rows >= 512u && (rows % kWideRowBlock) != 0u) {
+        const uint32_t aligned_rows = rows & ~(kWideRowBlock - 1u);
+        Status st = run_bf16_gemm(weight, input, output, aligned_rows, out_features, k, stream);
+        if (!st.ok()) return st;
+        return run_bf16_gemm(
+            weight,
+            input + static_cast<std::size_t>(aligned_rows) * k,
+            output + static_cast<std::size_t>(aligned_rows) * out_features,
+            rows - aligned_rows, out_features, k, stream);
+    }
     kernel::Bf16GemmConfig cfg{};
     cfg.id = (rows >= kernel::kBf16GemmWideMinRows)
         ? kernel::Bf16GemmConfigId::WmmaWide

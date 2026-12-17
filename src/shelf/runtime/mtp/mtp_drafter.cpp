@@ -2163,6 +2163,8 @@ Result<Executor> create_draft_executor(
         ? static_cast<std::uint32_t>(geometry.linear_num_key_heads) : 16u;
     executor_config.backend = ::shelf::runtime::DecodeBackend::Hip;
     executor_config.mtp_draft = true;
+    executor_config.allocate_rope_positions =
+        target != nullptr && target->config.allocate_rope_positions;
     const bool shareable_head = target != nullptr && target->head_screen_source != nullptr &&
         coarse_head && tp_hook == nullptr && input.coarse_lm_head != nullptr &&
         !input.coarse_lm_head->partition && input.coarse_lm_head->codes.ndim() != 0u &&
