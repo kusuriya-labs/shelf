@@ -1,4 +1,5 @@
 #include "qwen4_megakernel/fixture.h"
+#include "cvec_fixture.h"
 
 #include <cerrno>
 #include <spawn.h>
@@ -66,6 +67,27 @@ void run_single(hipStream_t stream) {
     run_verify_parity_suite("Verify EXL3-4.0bpw + ROTG4-k4v4", 16u,
                             shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
     test_verify_qsa_batch_size_invariance(stream);
+}
+
+void run_cvec_decode(hipStream_t stream) {
+    const auto path = cvec_test::write_gguf({{"direction.1", 1}, {"direction.39", 30}}, true);
+    if (!context.check(!path.empty(), "write control vectors")) return;
+    unsetenv("SHELF_CVEC_SCALE");
+    unsetenv("SHELF_CVEC_LAYERS");
+    check(setenv("SHELF_CVEC_GGUF", path.c_str(), 1) == 0, "select control vectors");
+    const auto& table = shelf::cvec::host_table();
+    check(std::remove(path.c_str()) == 0, "remove control vectors");
+    unsetenv("SHELF_CVEC_GGUF");
+    for (uint32_t layer : {1u, 39u}) {
+        if (!context.check(table.covers_for_hidden(layer, 2048u), "load F16 and BF16 layers")) return;
+        const auto* v = table.dirs.data() + layer * 2048u;
+        check(table.scales[layer] == 1.0f && v[0] == 1.0f &&
+              std::all_of(v + 1, v + 2048, [](float x) { return x == 0.0f; }), "unit direction");
+    }
+    run_parity_suite("cvec BF16-KV", 4u, false, shelf::kernel::KVCacheDType::BF16, {},
+                     false, stream, false, 1.0f, false, 1e-6f, true);
+    run_parity_suite("cvec RotG4", 3u, true, shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u},
+                     false, stream, false, 1.0f, false, 1e-6f, true);
 }
 
 void run_multi_verify(hipStream_t stream) {
@@ -145,6 +167,7 @@ struct Suite {
 constexpr Suite suites[] = {
     {"tp", test_verify_tp2_ep2_allreduce_f32_precision},
     {"single", run_single},
+    {"cvec_decode", run_cvec_decode},
     {"multi_verify", run_multi_verify},
     {"batch", run_batch},
 };

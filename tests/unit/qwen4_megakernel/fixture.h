@@ -166,7 +166,8 @@ void run_parity_suite(const char* tag,
                       bool mixed_grouped_exl3 = false,
                       float rope_attention_factor = 1.0f,
                       bool use_alt_rope_positions = false,
-                      float rms_norm_eps = 1e-6f);
+                      float rms_norm_eps = 1e-6f,
+                      bool enable_cvec = false);
 void test_wide_hidden_and_tap_rejection(hipStream_t stream);
 void test_invalid_token_id_bounds(hipStream_t stream);
 void apply_qwen4_config(shelf::runtime::ExecutorConfig& ec,

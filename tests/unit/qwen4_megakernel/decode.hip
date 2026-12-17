@@ -11,7 +11,8 @@ void run_parity_suite(const char* tag,
                       bool mixed_grouped_exl3,
                       float rope_attention_factor,
                       bool use_alt_rope_positions,
-                      float rms_norm_eps) {
+                      float rms_norm_eps,
+                      bool enable_cvec) {
     constexpr uint32_t kVocab = 4096u;
     constexpr uint32_t kMaxSeq = 128u;
     constexpr uint32_t kPageTokens = 16u;
@@ -31,6 +32,7 @@ void run_parity_suite(const char* tag,
 
     shelf::qwen4::Qwen4LowerOptions lopts;
     lopts.max_context_tokens = kMaxSeq;
+    lopts.enable_cvec = enable_cvec;
     lopts.rope_attention_factor = rope_attention_factor;
     auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
     check(lowered.ok(), "lower_qwen4_to_primitives");
@@ -84,6 +86,10 @@ void run_parity_suite(const char* tag,
             return;
         }
         q35::Executor ex = ex_res.release();
+        if (enable_cvec) {
+            const auto view = ex.cvec_device.view();
+            check(view.covers(1u, 2048u) && view.covers(39u, 2048u), "control vectors on device");
+        }
         ex.external_input_preparer = [&](const rt::ScheduledBatch& b, std::vector<shelf::bf16_t>& out) {
             out.resize(static_cast<size_t>(b.num_tokens) * 2048u);
             for (uint32_t r = 0u; r < b.num_tokens; ++r) {
@@ -236,8 +242,12 @@ void run_parity_suite(const char* tag,
                     tag, ref_ms, 1000.0 / ref_ms, mega_ms, 1000.0 / mega_ms, ref_ms / mega_ms);
     }
 
+    const bool cvec_rotg4 = enable_cvec && kv_dtype == shelf::kernel::KVCacheDType::ROTG4;
+    size_t reversals = 0;
+    check(ref_logits.size() == 6 && mega_logits.size() == 6, "all decode steps present");
     for (size_t s = 0u; s < ref_logits.size() && s < mega_logits.size(); ++s) {
-        if (ref_logits[s].size() < kVocab || mega_logits[s].size() < kVocab) continue;
+        if (!context.check(ref_logits[s].size() == kVocab && mega_logits[s].size() == kVocab,
+                           "complete vocabulary on both paths")) continue;
         double max_abs = 0.0, dot = 0.0, n_ref = 0.0, n_mega = 0.0, l2_diff = 0.0;
         uint32_t arg_ref = 0u, arg_mega = 0u;
         bool finite = true;
@@ -261,10 +271,30 @@ void run_parity_suite(const char* tag,
         check(finite, "logits finite");
         check(cos_sim >= (use_alt_rope_positions ? 0.9997 : 0.9998), "cosine similarity >= threshold");
         check(max_abs <= 0.05, "max_abs_diff <= 0.05");
-        if (!use_alt_rope_positions) {
+        if (cvec_rotg4) {
+            const double rms = std::sqrt(l2_diff / double(kVocab));
+            check(max_abs <= 0.008 && rms <= 0.0015 && cos_sim >= 0.9999, "RotG4 cvec logits");
+            if (arg_ref != arg_mega) {
+                ++reversals;
+                auto isolated_pair = [&](const auto& logits, uint32_t first, uint32_t second) {
+                    double third = -INFINITY;
+                    for (uint32_t i = 0; i < kVocab; ++i) {
+                        if (i != first && i != second) third = std::max(third, double(logits[i]));
+                    }
+                    const double gap = double(logits[first]) - logits[second];
+                    const double separation = double(logits[second]) - third;
+                    std::printf("[%s] step=%zu first=%u second=%u gap=%.9g separation=%.9g\n",
+                                tag, s, first, second, gap, separation);
+                    return gap <= std::min(0.001, rms) && separation > max_abs;
+                };
+                check(isolated_pair(ref_logits[s], arg_ref, arg_mega) &&
+                      isolated_pair(mega_logits[s], arg_mega, arg_ref), "only an isolated near tie may reverse");
+            }
+        } else if (!use_alt_rope_positions) {
             check(arg_ref == arg_mega, "top1 token matches reference");
         }
     }
+    check(reversals <= 1, "at most one near tie reversal");
     unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
     unsetenv("SHELF_QWEN35_PERF_STATS");
 }

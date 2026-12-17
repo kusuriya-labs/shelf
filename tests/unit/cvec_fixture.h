@@ -18,8 +18,7 @@ struct Tensor {
     uint64_t width = 2048;
 };
 
-inline shelf::cvec::CvecHostTable load(std::initializer_list<Tensor> tensors,
-                                       uint32_t first = 0, uint32_t last = UINT32_MAX) {
+inline std::string write_gguf(std::initializer_list<Tensor> tensors, bool unit_axis = false) {
     std::string path = (std::filesystem::temp_directory_path() / "shelf_cvec_XXXXXX").string();
     const int fd = mkstemp(path.data());
     if (fd < 0) return {};
@@ -43,8 +42,11 @@ inline shelf::cvec::CvecHostTable load(std::initializer_list<Tensor> tensors,
     for (const auto& t : tensors) {
         while (f.tellp() % 32 != 0 && f) f.put(0);
         if (t.type == 0) {
-            write(-3.0f);
-            write(4.0f);
+            write(unit_axis ? 1.0f : -3.0f);
+            write(unit_axis ? 0.0f : 4.0f);
+        } else if (unit_axis) {
+            write(static_cast<uint16_t>(t.type == 1 ? 0x3c00 : 0x3f80));
+            write(uint16_t{0});
         } else {
             write(static_cast<uint16_t>(t.type == 1 ? 0xc200 : 0xc040));
             write(static_cast<uint16_t>(t.type == 1 ? 0x4400 : 0x4080));
@@ -55,6 +57,15 @@ inline shelf::cvec::CvecHostTable load(std::initializer_list<Tensor> tensors,
         }
     }
     f.close();
+    if (f) return path;
+    std::remove(path.c_str());
+    return {};
+}
+
+inline shelf::cvec::CvecHostTable load(std::initializer_list<Tensor> tensors,
+                                       uint32_t first = 0, uint32_t last = UINT32_MAX) {
+    const auto path = write_gguf(tensors);
+    if (path.empty()) return {};
     auto table = shelf::cvec::load_from_file(path.c_str(), first, last, 1.0f, true);
     std::remove(path.c_str());
     return table;

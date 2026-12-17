@@ -599,7 +599,7 @@ __global__ __launch_bounds__(256) void test_megakernel_cvec_in_regs_kernel(
     *reinterpret_cast<short4_t*>(row_norm + b1) = ov1;
 }
 
-void test_megakernel_in_regs_helper() {
+void test_megakernel_in_regs_helper(bool unit_axis) {
     constexpr uint32_t kRows = 4u;
     constexpr uint32_t kH = 2048u;
     constexpr uint32_t kLayers = 4u;
@@ -634,6 +634,11 @@ void test_megakernel_in_regs_helper() {
     h_scales[1] = -0.0f;
     h_scales[2] = 0.85f;
     h_scales[3] = 0.0f;
+    if (unit_axis) {
+        h_dirs.assign(h_dirs.size(), 0.0f);
+        h_dirs[2u * kH] = 1.0f;
+        h_scales[2] = 1.0f;
+    }
 
     shelf::bf16_t* d_in = nullptr;
     shelf::bf16_t* d_nw = nullptr;
@@ -683,6 +688,13 @@ void test_megakernel_in_regs_helper() {
 
     for (uint32_t r = 0u; r < kRows; ++r) {
         check(got_flags[r] == 1u, "in_regs active layer flag == 1");
+    }
+    if (unit_axis) {
+        for (size_t i = 0; i < total; ++i) {
+            const auto expected = i % kH == 0 ? 0u : h_in[i].data;
+            check(got_proj[i].data == expected && got_prim[i].data == expected,
+                  "both projections zero only the first coordinate exactly");
+        }
     }
     float max_prim_diff = 0.0f;
     for (size_t i = 0u; i < total; ++i) {
@@ -768,7 +780,8 @@ int main() {
     run_gpu_project_case(1.0f, 0u);
     run_gpu_project_case(0.5f, 64u);
     test_hyper_apply_rmsnorm_fusion_bypass(filtered);
-    test_megakernel_in_regs_helper();
+    test_megakernel_in_regs_helper(false);
+    test_megakernel_in_regs_helper(true);
     if (g_failures != 0) {
         std::printf("test_cvec: %d failure(s)\n", g_failures);
         return 1;
