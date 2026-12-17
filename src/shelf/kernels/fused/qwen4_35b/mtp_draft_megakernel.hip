@@ -945,6 +945,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
                 y = tid < 32u ? __fmaf_rn(normed, c, -__fmul_rn(s.red[partner], sn))
                               : __fmaf_rn(normed, c, __fmul_rn(s.red[partner], sn));
             }
+            lds_barrier();
             const bf16_t y_bf = to_bf16(y);
             if (!is_k) {
                 sc_bf16(kQwen4_35bMtpAttnOffQrot)[m * 4096u + head * kMtpHeadDim + tid] = y_bf;
@@ -999,6 +1000,9 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
                         }
                     }
                 }
+            }
+            if (idx + active_grid() < total_qk) {
+                lds_barrier();
             }
         }
         grid_barrier(in_args.ctrl, s.base_epoch, tid);

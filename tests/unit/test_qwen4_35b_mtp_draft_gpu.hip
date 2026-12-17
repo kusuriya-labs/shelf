@@ -512,6 +512,23 @@ void test_mtp_draft_m16_scratch_bounds_and_parity(int dev) {
             max_wide_abs, wide_non_finite, max_final_abs, final_non_finite);
 
         if (m_count == kMaxM) {
+            const std::size_t scale_bytes = kv_scales * sizeof(float);
+            auto read_kv = [&]() {
+                std::vector<uint8_t> bytes(2u * (kv_elems + scale_bytes));
+                auto* scales = bytes.data() + 2u * kv_elems;
+                check(hipMemcpy(bytes.data(), d_k_pool, kv_elems, hipMemcpyDeviceToHost) == hipSuccess &&
+                      hipMemcpy(bytes.data() + kv_elems, d_v_pool, kv_elems, hipMemcpyDeviceToHost) == hipSuccess &&
+                      hipMemcpy(scales, d_ks_pool, scale_bytes, hipMemcpyDeviceToHost) == hipSuccess &&
+                      hipMemcpy(scales + scale_bytes, d_vs_pool, scale_bytes, hipMemcpyDeviceToHost) == hipSuccess,
+                      "read back FP8 KV and scales");
+                return bytes;
+            };
+            const auto reference = read_kv();
+            for (uint32_t rep = 0u; rep < 16u; ++rep) {
+                reset_kv();
+                check(launch_draft(a).corrupted_guard_bytes == 0u, "repeated draft scratch guard intact");
+                check(read_kv() == reference, "repeated draft FP8 KV and scales are bitwise identical");
+            }
             check(lo.unique_count >= 92u, "m=16 routes >= 92 unique experts to exercise full scratch bounds");
         }
         check(lo.corrupted_guard_bytes == 0u, "batch scratch guard intact (no OOB past kQwen4_35bMtpScratchBytes)");

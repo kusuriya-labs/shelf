@@ -733,8 +733,11 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                 ? __scoped_atomic_load_n(flag_ptr, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE)
                 : 0u;
             if (mcu_control_predicate(cont != 0u)) {
-                ctx.region_seq = 0u;
-                pc = static_cast<uint32_t>(node.variant_id);
+                const uint32_t target_pc = static_cast<uint32_t>(node.variant_id);
+                if (mcu_control_predicate(target_pc <= pc)) {
+                    ctx.region_seq = 0u;
+                }
+                pc = target_pc;
             } else {
                 pc = node.next == kMcuNoNext ? pc + 1u : node.next;
             }

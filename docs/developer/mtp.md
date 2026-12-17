@@ -11,6 +11,10 @@ load / lower / 実行できる。MTP block を持たない checkpoint で `--mtp
 
 qwen35moe の重みの形式と外部 MTP の読み込みは [qwen35moe.md](qwen35moe.md#mtp-block) を参照。
 
+## 自律ドラフトの共有メモリ
+
+Qwen4-35B の FP8 ドラフトでは、部分 RoPE で他の Wave の値を読み終えてから、同じ LDS 領域を K/V の絶対値最大値の集約に使う。CTA 内の全 Wave がこの境界で同期する。同じ CTA が次のヘッドを処理する場合は、スケールの読み出し後にも同期する。
+
 ## ドラフトの語彙射影と HyperConnection
 
 非分割の MTP では、既定で Target の 3-bit 語彙表を共有する。[環境変数](../user/env_vars.md) で

@@ -194,7 +194,7 @@ stateDiagram-v2
 | `kMcuNodeInWgpCombineHc4` | WGP 内 256 スレッドで hc=4 MoE Combine + HyperApply（+ RMSNorm）を実行（`kMcuWgpCmdMoeCombineHc4`） |
 | `kMcuNodeInWgpMtpAccept` | WGP 内 256 スレッドで MTP 受理判定・制約サンプリング・Top-2 救済・継続判定を実行（`kMcuWgpCmdMtpAccept`） |
 | `kMcuNodeInWgpMtpDraftStep` | WGP 内 256 スレッドで MTP ドラフト更新・Shadow N-gram・PLE 収集を実行（`kMcuWgpCmdMtpDraftStep`） |
-| `kMcuNodeMtpLoopBranch` | デバイス側 `loop_continue_flag` を acquire 読込し、非ゼロなら `pc = node.variant_id` へジャンプして自律ループ継続 |
+| `kMcuNodeMtpLoopBranch` | デバイス側 `loop_continue_flag` を acquire 読込し、非ゼロなら `pc = node.variant_id` へ分岐する。後方辺（`node.variant_id <= pc`）でのみ `region_seq` を 0 に戻し、前方へのスキップでは使用中の kernarg スロットを再利用しない |
 | `kMcuNodeEnd` | プラン終了 |
 
 複数層を 1 エポック内で回す用途では、`McuLayerScheduleEntry` 配列により `pc >= stop_pc` 到達時に次層の `entry_pc`・`ptr_args_byte_offset`・`bindings_offset`・`rule_idx` へ切り替える。

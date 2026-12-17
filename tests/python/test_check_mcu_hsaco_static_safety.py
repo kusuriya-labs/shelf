@@ -309,6 +309,28 @@ amdhsa.kernels:
         viols, _ = checker.check_kernel_residency_and_spills(meta, arch, req=req)
         self.assertTrue(any("sgpr_spill_count=1" in v for v in viols))
 
+    def test_mtp_draft_step5_lds_barriers(self):
+        src = (ROOT / "src/shelf/kernels/fused/qwen4_35b/mtp_draft_megakernel.hip").read_text()
+        step = src[src.index("for (uint32_t idx = cta; idx < total_qk;"):]
+        step = step[:step.index("grid_barrier(")]
+        rope = step[step.rindex("s.red[partner]"):step.index("s.red[warp] = km")]
+        self.assertRegex(rope, r"\}\s*lds_barrier\(\);\s*const bf16_t y_bf")
+        self.assertRegex(
+            step[step.index("const float v_sc = s.red[17u]"):],
+            r"if \(idx \+ active_grid\(\) < total_qk\)\s*\{\s*lds_barrier\(\);\s*\}\s*\}\s*$",
+        )
+
+    def test_mtp_forward_branch_preserves_region_seq(self):
+        src = (ROOT / "src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_run_once.h").read_text()
+        branch = src[src.index("node.flags & kMcuNodeMtpLoopBranch"):]
+        branch = branch[:branch.index("continue;")]
+        self.assertEqual(branch.count("ctx.region_seq ="), 1)
+        self.assertRegex(
+            branch,
+            r"if \(mcu_control_predicate\(target_pc <= pc\)\)\s*\{\s*"
+            r"ctx.region_seq = 0u;\s*\}\s*pc = target_pc;",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
