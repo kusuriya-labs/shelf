@@ -61,6 +61,7 @@ add_custom_command(
         "${SHELF_SERVERLIB_DIR}/structured_output.py"
         "${SHELF_SERVERLIB_DIR}/anthropic_protocol.py"
         "${SHELF_SERVERLIB_DIR}/anthropic_service.py"
+        "${SHELF_SERVERLIB_DIR}/vision_encoder.py"
         "${SHELF_SERVERLIB_DIR}/responses_protocol.py"
         "${SHELF_SERVERLIB_DIR}/responses_service.py"
         "${SHELF_SERVERLIB_DIR}/systemone_protocol.py"

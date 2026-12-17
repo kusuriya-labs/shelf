@@ -93,6 +93,7 @@ class ComputeCapabilities:
     prefix_cache_host_bytes: Optional[int] = None
     max_seq_len: Optional[int] = None
     systemone: bool = False
+    vision_gpu: bool = False
     clef_max_prompt_tokens: Optional[int] = None
     clef_max_questions: Optional[int] = None
     clef_max_options: Optional[int] = None
@@ -125,6 +126,7 @@ class ComputeCapabilities:
             prefix_cache_host_bytes=host_bytes,
             max_seq_len=max_seq_len,
             systemone=caps.get("systemone") is True,
+            vision_gpu=caps.get("vision_gpu") is True,
             clef_max_prompt_tokens=clef_prompt or None,
             clef_max_questions=clef_questions or None,
             clef_max_options=clef_options or None,
@@ -522,6 +524,8 @@ class AsyncComputeClient:
         presence_penalty: float = 0.0,
         reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
         prefix_cache_save_hint: int = 0,
+        mm_payload_path: Optional[str] = None,
+        mrope_delta: int = 0,
     ) -> None:
         resolved_seed = new_random_seed() if seed is None else int(seed)
         payload = {
@@ -541,6 +545,9 @@ class AsyncComputeClient:
             raise ComputeInvalidArgument("prefix_cache_save_hint must be zero or within the input")
         if prefix_cache_save_hint:
             payload["prefix_cache_save_hint"] = prefix_cache_save_hint
+        if mm_payload_path:
+            payload["mm_payload_path"] = str(mm_payload_path)
+            payload["mrope_delta"] = int(mrope_delta)
         if presence_penalty != 0.0:
             payload["presence_penalty"] = float(presence_penalty)
         if ignore_eos:
@@ -608,6 +615,8 @@ class AsyncComputeClient:
         presence_penalty: float = 0.0,
         reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
         prefix_cache_save_hint: int = 0,
+        mm_payload_path: Optional[str] = None,
+        mrope_delta: int = 0,
     ) -> dict:
         async with aclosing(self.generate_stream(
             input_ids, max_new_tokens, temperature, top_p, min_p, top_k, seed,
@@ -617,7 +626,9 @@ class AsyncComputeClient:
             reasoning_open_token=reasoning_open_token,
             presence_penalty=presence_penalty,
             reasoning_soft_close_tokens=reasoning_soft_close_tokens,
-            prefix_cache_save_hint=prefix_cache_save_hint)) as stream:
+            prefix_cache_save_hint=prefix_cache_save_hint,
+            mm_payload_path=mm_payload_path,
+            mrope_delta=mrope_delta)) as stream:
             async for event in stream:
                 if "done" in event:
                     done = event["done"]
@@ -648,6 +659,8 @@ class AsyncComputeClient:
         presence_penalty: float = 0.0,
         reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
         prefix_cache_save_hint: int = 0,
+        mm_payload_path: Optional[str] = None,
+        mrope_delta: int = 0,
         *,
         _batched: bool = False,
     ) -> AsyncIterator[dict]:
@@ -671,7 +684,9 @@ class AsyncComputeClient:
                 reasoning_open_token=reasoning_open_token,
                 presence_penalty=presence_penalty,
                 reasoning_soft_close_tokens=reasoning_soft_close_tokens,
-                prefix_cache_save_hint=prefix_cache_save_hint)
+                prefix_cache_save_hint=prefix_cache_save_hint,
+                mm_payload_path=mm_payload_path,
+                mrope_delta=mrope_delta)
 
             sent = True
 

@@ -63,6 +63,8 @@ struct ServeRequestSpec {
     bool has_token_bitmask = false;
     bool ignore_eos = false;
     uint32_t prefix_cache_save_hint = 0;
+    std::string mm_payload_path;
+    int32_t mrope_delta = 0;
     std::vector<uint32_t> token_bitmask;
 
     bool valid_initial_mask(std::uint32_t vocab_size) const noexcept {

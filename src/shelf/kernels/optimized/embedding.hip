@@ -370,4 +370,43 @@ hipError_t launch_embedding_shards_int8_w32(
     return hipGetLastError();
 }
 
+extern "C" __global__ void shelf_embedding_scatter_bf16(
+    const bf16_t* __restrict__ mm_embeds,
+    const uint32_t* __restrict__ mm_embed_rows,
+    bf16_t* __restrict__ output,
+    uint32_t mm_embed_count,
+    uint32_t max_rows,
+    uint32_t hidden_size,
+    uint32_t output_row_stride) {
+    const uint32_t i = blockIdx.x;
+    if (i >= mm_embed_count) return;
+    const uint32_t dst_row = mm_embed_rows[i];
+    if (dst_row >= max_rows) return;
+    const bf16_t* __restrict__ src = mm_embeds + static_cast<size_t>(i) * hidden_size;
+    bf16_t* __restrict__ dst = output + static_cast<size_t>(dst_row) * output_row_stride;
+    for (uint32_t col = threadIdx.x; col < hidden_size; col += blockDim.x) {
+        dst[col] = src[col];
+    }
+}
+
+hipError_t launch_embedding_scatter_bf16(
+    const bf16_t* mm_embeds,
+    const uint32_t* mm_embed_rows,
+    bf16_t* output,
+    uint32_t mm_embed_count,
+    uint32_t max_rows,
+    uint32_t hidden_size,
+    uint32_t output_row_stride,
+    hipStream_t stream) {
+    if (mm_embed_count == 0u) return hipSuccess;
+    if (mm_embeds == nullptr || mm_embed_rows == nullptr || output == nullptr)
+        return hipErrorInvalidValue;
+    if (hidden_size == 0u || output_row_stride < hidden_size || max_rows == 0u)
+        return hipErrorInvalidValue;
+    shelf_embedding_scatter_bf16<<<dim3(mm_embed_count), kEmbeddingThreads, 0, stream>>>(
+        mm_embeds, mm_embed_rows, output, mm_embed_count, max_rows, hidden_size,
+        output_row_stride);
+    return hipGetLastError();
+}
+
 }  // namespace shelf::kernel

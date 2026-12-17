@@ -117,4 +117,14 @@ hipError_t launch_embedding_shards_int8_w32(
     uint32_t output_row_stride,
     hipStream_t stream);
 
+hipError_t launch_embedding_scatter_bf16(
+    const bf16_t* mm_embeds,
+    const uint32_t* mm_embed_rows,
+    bf16_t* output,
+    uint32_t mm_embed_count,
+    uint32_t max_rows,
+    uint32_t hidden_size,
+    uint32_t output_row_stride,
+    hipStream_t stream);
+
 }  // namespace shelf::kernel

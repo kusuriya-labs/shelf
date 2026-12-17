@@ -164,6 +164,22 @@ Result<OptimizedLaunchResult> try_launch_embedding(
             return Status::hip_error("embedding int8_w32 optimized launch",
                                      hipGetErrorString(herr), __FILE__, __LINE__);
     }
+    if (ctx.mm_embed_count > 0u && ctx.mm_embed_rows != nullptr &&
+        ctx.mm_embeds != nullptr) {
+        if (ctx.mm_embed_hidden != phys.hidden_size) {
+            return Status::invalid_argument(
+                "multimodal embed hidden_size mismatch", __FILE__, __LINE__);
+        }
+        const hipError_t serr = ::shelf::kernel::launch_embedding_scatter_bf16(
+            ctx.mm_embeds, ctx.mm_embed_rows,
+            reinterpret_cast<::shelf::bf16_t*>(phys.output),
+            ctx.mm_embed_count, phys.rows, phys.hidden_size,
+            phys.output_row_stride, stream);
+        if (serr != hipSuccess) {
+            return Status::hip_error("embedding multimodal scatter launch",
+                                     hipGetErrorString(serr), __FILE__, __LINE__);
+        }
+    }
     record_physical_launch(1);
     record_optimized_op();
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched};

@@ -42,6 +42,8 @@ struct StdioParsedGenerate {
     uint32_t max_new_tokens = 0;
     bool ignore_eos = false;
     uint32_t prefix_cache_save_hint = 0;
+    std::string mm_payload_path;
+    int32_t mrope_delta = 0;
     shelf::scheduling::SamplingConfig sampling{};
     shelf::scheduling::PostThinkingSampling post_thinking{};
     StdioParsedThinking thinking{};
@@ -408,7 +410,9 @@ inline bool is_allowed_generate_field(const std::string& key, bool mtp_path) {
         key == "reasoning_soft_close_tokens" ||
         key == "post_thinking" ||
         key == "prefix_cache_checkpoint_position" ||
-        key == "prefix_cache_save_hint") {
+        key == "prefix_cache_save_hint" ||
+        key == "mm_payload_path" ||
+        key == "mrope_delta") {
         return true;
     }
     if (!mtp_path &&
@@ -504,6 +508,23 @@ inline bool parse_stdio_generate_fields(const nlohmann::json& request,
             return false;
         }
         out.prefix_cache_save_hint = hint;
+    }
+
+    out.mm_payload_path.clear();
+    if (request.contains("mm_payload_path") && !request["mm_payload_path"].is_null()) {
+        if (!request["mm_payload_path"].is_string() ||
+            request["mm_payload_path"].get<std::string>().empty()) {
+            error = {"invalid_argument", "mm_payload_path must be a non-empty string"};
+            return false;
+        }
+        out.mm_payload_path = request["mm_payload_path"].get<std::string>();
+    }
+    out.mrope_delta = 0;
+    if (request.contains("mrope_delta") && !request["mrope_delta"].is_null()) {
+        if (!parse_stdio_int32(request["mrope_delta"], out.mrope_delta)) {
+            error = {"invalid_argument", "mrope_delta must be a 32-bit integer"};
+            return false;
+        }
     }
 
     const uint64_t input_len = static_cast<uint64_t>(out.input_ids.size());

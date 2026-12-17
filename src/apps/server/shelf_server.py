@@ -52,6 +52,7 @@ from shelf_chat import codec  # noqa: E402
 
 from serverlib import anthropic_protocol, openai_protocol, responses_protocol  # noqa: E402
 from serverlib.anthropic_service import stream_anthropic_message  # noqa: E402
+from serverlib.vision_encoder import Qwen4VisionEncoder, detect_vision_config  # noqa: E402
 from serverlib.chat_service import ChatService, StreamDone  # noqa: E402
 from serverlib.responses_service import stream_response  # noqa: E402
 from serverlib.systemone_protocol import SystemOneProtocolError  # noqa: E402
@@ -583,6 +584,8 @@ def build_compute_argv(opts) -> list[str]:
         argv += ["--spec-budget-policy", opts.spec_budget_policy]
     single_gpu_mtp = (resolved_mtp and opts.tensor_parallel == 1 and
                       opts.expert_parallel == 1 and opts.pipeline_parallel == 1)
+    if getattr(opts, "no_vision", False) or os.environ.get("SHELF_DISABLE_VISION") == "1":
+        argv.append("--no-vision")
     if opts.no_ngram:
         argv.append("--no-ngram")
     elif opts.ngram or single_gpu_mtp:
@@ -1287,6 +1290,8 @@ def parse_args(argv=None):
                         help="listen port (default 8000)")
     parser.add_argument("--api-key", default=os.environ.get("SHELF_API_KEY"),
                         help="API キー認証を有効にする（環境変数 SHELF_API_KEY より優先）")
+    parser.add_argument("--no-vision", action="store_true",
+                        help="disable CPU vision sidecar even when visual weights exist in model-dir")
     parser.add_argument("--compute", default=None, help="shelf-compute path")
 
     parser.add_argument("--max-seq-len", type=max_seq_len_value, default="auto",
@@ -1913,6 +1918,25 @@ async def _serve(opts) -> int:
         else:
             _log(f"PLaMo EXL3 prefill warmup: {time.monotonic() - started:.2f}s")
 
+    vision_encoder = None
+    vision_backend = None
+    if not getattr(opts, "no_vision", False) and os.environ.get("SHELF_DISABLE_VISION") != "1":
+        vcfg = detect_vision_config(opts.model_dir)
+        if vcfg is not None:
+            vision_gpu = bool(getattr(compute.capabilities, "vision_gpu", False))
+            vision_encoder = Qwen4VisionEncoder(opts.model_dir, vcfg, gpu_mode=vision_gpu)
+            vision_backend = "gpu_hip" if vision_gpu else "cpu"
+            if vision_gpu:
+                _log(
+                    f"Vision enabled (native GPU HIP, max_pixels={vcfg.max_pixels}, "
+                    f"mrope_section={list(vcfg.mrope_section)})"
+                )
+            else:
+                _log(
+                    f"Vision sidecar enabled (CPU, zero VRAM, max_pixels={vcfg.max_pixels}, "
+                    f"mrope_section={list(vcfg.mrope_section)})"
+                )
+
     service = ChatService(
         processor=processor,
         prompt_processor=prompt_processor,
@@ -1936,6 +1960,7 @@ async def _serve(opts) -> int:
         default_answer_reserve_tokens=opts.answer_reserve_tokens,
         default_reasoning_close_mode=opts.reasoning_close_mode,
         reasoning_soft_close_tokens=soft_close_tokens,
+        vision_encoder=vision_encoder,
     )
 
     if warm_plamo_exl3 and opts.max_seq_len >= 64:
@@ -2063,6 +2088,8 @@ async def _serve(opts) -> int:
         "prefix_cache_checkpoints_display": prefix_checkpoints_display,
         "prefix_cache_host_bytes": resolved_prefix_host_bytes,
         "prefix_cache_save_interval": opts.prefix_cache_save_interval,
+        "vision": vision_encoder is not None,
+        "vision_backend": vision_backend,
         "speculative": speculative,
         "speculative_mode": (
             "explicit"

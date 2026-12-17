@@ -123,6 +123,7 @@ struct ComputeConfig {
     uint32_t tp_combine_f32 = 0;
     ::shelf::runtime::DecodeBackend decode_backend =
         ::shelf::runtime::DecodeBackend::Hip;
+    bool enable_vision = true;
     bool prefix_cache = true;
     uint32_t prefix_cache_checkpoints = 0;
     uint32_t prefix_cache_spec_ring_bytes = 0;
@@ -280,6 +281,7 @@ class ComputeSession {
     bool far_lru_active() const noexcept;
     std::size_t queued_request_count() const noexcept;
     bool systemone_active() const noexcept;
+    bool vision_gpu_active() const noexcept;
     uint32_t clef_max_prompt_tokens() const noexcept;
     Result<runtime::ClefDecideResult> clef_decide(
         const runtime::ClefDecideRequest& request);

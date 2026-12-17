@@ -627,6 +627,8 @@ set(
     src/shelf/models/qwen4/clef/clef_head_kernels.hip
     src/shelf/models/qwen4/clef/clef_hidden_cache.hip
     src/shelf/models/qwen4/clef/clef_head_executor.hip
+    src/shelf/models/qwen4/vision/vision_weights.cpp
+    src/shelf/models/qwen4/vision/vision_encoder.hip
 )
 
 add_library(shelf_qwen4 STATIC ${SHELF_QWEN4_SOURCES})

@@ -86,4 +86,22 @@ hipError_t launch_rope_f32_bf16(
     float theta, const double* inv_freq, float attention_factor,
     hipStream_t stream);
 
+hipError_t launch_mrope_interleaved_f32_bf16(
+    const float* input, uint32_t input_row_stride,
+    bf16_t* output, uint32_t output_row_stride,
+    const uint32_t* mrope_pos_3d,
+    uint32_t sec_h, uint32_t sec_w,
+    uint32_t rows, uint32_t features, uint32_t head_dim, uint32_t rotary_dim,
+    float theta, const double* inv_freq, float attention_factor,
+    hipStream_t stream);
+
+hipError_t launch_mrope_interleaved_bf16_rounded(
+    const bf16_t* input, uint32_t input_row_stride,
+    bf16_t* output, uint32_t output_row_stride,
+    const uint32_t* mrope_pos_3d,
+    uint32_t sec_h, uint32_t sec_w,
+    uint32_t rows, uint32_t features, uint32_t head_dim, uint32_t rotary_dim,
+    float theta, const double* inv_freq, float attention_factor,
+    hipStream_t stream);
+
 }  // namespace shelf::kernel

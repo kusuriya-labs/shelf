@@ -408,6 +408,34 @@ Status ComputeSession::initialize(const ComputeConfig& config,
         if (!adapter_st.ok()) return adapter_st;
     }
 
+    {
+        const char* disable_env = std::getenv("SHELF_DISABLE_VISION");
+        const bool vision_disabled = !state.config_.enable_vision ||
+            (disable_env != nullptr && std::strcmp(disable_env, "1") == 0);
+        if (!vision_disabled) {
+            auto vcfg_res = models::qwen4::vision::detect_vision_config(state.config_.model_dir);
+            if (!vcfg_res.ok()) {
+                fprintf(stderr, "VISION_GPU_DISABLED reason=%s\n", vcfg_res.status().message().c_str());
+                fflush(stderr);
+            } else if (vcfg_res.value().has_value()) {
+                const auto v_t0 = std::chrono::steady_clock::now();
+                auto venc_res = models::qwen4::vision::VisionEncoder::create(
+                    state.config_.model_dir, *vcfg_res.value(), *state.arena_, state.stream_);
+                if (!venc_res.ok()) return venc_res.status();
+                state.vision_encoder_ = venc_res.release();
+                const auto v_t1 = std::chrono::steady_clock::now();
+                const double v_ms = std::chrono::duration<double, std::milli>(v_t1 - v_t0).count();
+                fprintf(stderr,
+                        "VISION_GPU_READY weights_mib=%.2f workspace_mib=%.2f total_mib=%.2f load_ms=%.1f\n",
+                        static_cast<double>(state.vision_encoder_->weights_arena_bytes()) / (1024.0 * 1024.0),
+                        static_cast<double>(state.vision_encoder_->workspace_arena_bytes()) / (1024.0 * 1024.0),
+                        static_cast<double>(state.vision_encoder_->total_arena_bytes()) / (1024.0 * 1024.0),
+                        v_ms);
+                fflush(stderr);
+            }
+        }
+    }
+
     return initialize_single_gpu_runtime(effective_loop_depth);
 }
 
@@ -1731,6 +1759,10 @@ std::size_t ComputeSession::queued_request_count() const noexcept {
 
 bool ComputeSession::systemone_active() const noexcept {
     return impl_->clef_head_ != nullptr;
+}
+
+bool ComputeSession::vision_gpu_active() const noexcept {
+    return impl_->vision_encoder_ != nullptr;
 }
 
 uint32_t ComputeSession::clef_max_prompt_tokens() const noexcept {
