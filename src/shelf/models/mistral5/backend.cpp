@@ -1728,17 +1728,9 @@ Result<std::int32_t> Executor::prefill_speculative(
     std::span<const std::int32_t> prompt,
     const runtime::SamplingConfig& sampling,
     std::uint64_t sample_index) {
-    if (shut_down_ || residency_ == nullptr) {
-        return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
-    }
-    if (prompt.empty()) {
-        return Status::invalid_argument("mistral5: empty prompt", __FILE__, __LINE__);
-    }
+    const Status valid = validate_tokens(prompt);
+    if (!valid.ok()) return valid;
     const std::uint32_t max_rows = residency_->ranks[0].ws.max_batch_rows;
-    const std::uint32_t max_seq = residency_->ranks[0].state.max_seq_len;
-    if (seq_len() + prompt.size() > max_seq) {
-        return Status::invalid_argument("mistral5: prompt exceeds max_seq_len", __FILE__, __LINE__);
-    }
     const bool sync_mtp = mtp_enabled();
     const bool is_greedy = (sampling.temperature <= 0.0f);
     const std::uint32_t D = residency_->config.dim;
@@ -1837,6 +1829,9 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
     }
     if (max_remaining_tokens == 0u) {
         return Status::invalid_argument("mistral5: zero max_remaining_tokens", __FILE__, __LINE__);
+    }
+    if (pending_token < 0 || static_cast<std::uint32_t>(pending_token) >= residency_->config.vocab_size) {
+        return Status::invalid_argument("mistral5: token outside vocabulary", __FILE__, __LINE__);
     }
     const std::uint32_t cur_seq = seq_len();
     const std::uint32_t max_seq = residency_->ranks[0].state.max_seq_len;

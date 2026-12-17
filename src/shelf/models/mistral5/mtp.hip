@@ -155,6 +155,7 @@ __global__ void __launch_bounds__(256) mistral5_mtp_embed_rmsnorm_concat_kernel(
         sum_sq_h += hv * hv;
     }
     const float inv_e = rsqrtf(block256_sum_mtp(sum_sq_e, smem) / static_cast<float>(dim) + eps);
+    __syncthreads();
     const float inv_h = rsqrtf(block256_sum_mtp(sum_sq_h, smem) / static_cast<float>(dim) + eps);
 
     for (std::uint32_t d = tid; d < dim; d += 256u) {

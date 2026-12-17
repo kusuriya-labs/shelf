@@ -260,6 +260,7 @@ __global__ void __launch_bounds__(256) mistral5_wr_write_fused_read_rms_kernel(
     const float inv_rms1 = rsqrtf(block256_sum(sum_sq1, s_reduce) / static_cast<float>(dim) + eps);
     float inv_rms2 = 0.0f;
     if constexpr (kHasRead2) {
+        __syncthreads();
         inv_rms2 = rsqrtf(block256_sum(sum_sq2, s_reduce) / static_cast<float>(dim) + eps);
     }
 
