@@ -18,6 +18,7 @@ import binascii
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -46,6 +47,11 @@ def require_pil():
         return Image, UnidentifiedImageError
     except ImportError as exc:  # pragma: no cover
         raise RuntimeError("Pillow package is required when --vision is enabled") from exc
+
+
+def require_vision_dependencies() -> None:
+    require_pil()
+    _require_numpy()
 
 
 def _require_torch():
@@ -122,7 +128,7 @@ def _env_positive_int(name: str, default: int) -> int:
 
 
 def max_images_per_request() -> int:
-    return _env_positive_int("SHELF_VISION_MAX_IMAGES", MAX_IMAGES_PER_REQUEST)
+    return min(64, _env_positive_int("SHELF_VISION_MAX_IMAGES", MAX_IMAGES_PER_REQUEST))
 
 
 def max_source_pixels_per_image() -> int:
@@ -134,7 +140,7 @@ def max_total_source_pixels() -> int:
 
 
 def max_total_patches() -> int:
-    return _env_positive_int("SHELF_VISION_MAX_PATCHES", MAX_TOTAL_PATCHES)
+    return min(65536, _env_positive_int("SHELF_VISION_MAX_PATCHES", MAX_TOTAL_PATCHES))
 
 
 def _get_hadamard_128():
@@ -342,12 +348,12 @@ def inspect_image_bytes(
         if len(raw) > MAX_IMAGE_BYTES:
             raise ValueError(f"image exceeds maximum decoded size of {MAX_IMAGE_BYTES} bytes")
         try:
-            with Image.open(io.BytesIO(raw)) as img:
+            with Image.open(io.BytesIO(raw), formats=tuple(ALLOWED_PIL_FORMATS)) as img:
                 _verify_pil_format(img, declared_mime)
                 w, h = img.size
         except Image.DecompressionBombError as exc:
             raise ValueError(f"image exceeds pixel limit: {exc}") from exc
-        except (UnidentifiedImageError, OSError, ValueError, SyntaxError) as exc:
+        except (UnidentifiedImageError, OSError, ValueError, SyntaxError, EOFError, struct.error, OverflowError, IndexError) as exc:
             raise ValueError(f"failed to decode image: {exc}") from exc
 
         if w <= 0 or h <= 0:
@@ -390,7 +396,7 @@ def decode_pil_image(raw_bytes: bytes, *, declared_media_type: str | None = None
     Image, UnidentifiedImageError = require_pil()
     per_img_pix_limit = max_source_pixels_per_image()
     try:
-        with Image.open(io.BytesIO(raw_bytes)) as img:
+        with Image.open(io.BytesIO(raw_bytes), formats=tuple(ALLOWED_PIL_FORMATS)) as img:
             _verify_pil_format(img, declared_media_type)
             w, h = img.size
             if w <= 0 or h <= 0:
@@ -405,7 +411,7 @@ def decode_pil_image(raw_bytes: bytes, *, declared_media_type: str | None = None
             return img.convert("RGB")
     except Image.DecompressionBombError as exc:
         raise ValueError(f"image exceeds pixel limit: {exc}") from exc
-    except (UnidentifiedImageError, OSError, ValueError, SyntaxError) as exc:
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, EOFError, struct.error, OverflowError, IndexError) as exc:
         raise ValueError(f"failed to decode image: {exc}") from exc
 
 
@@ -707,51 +713,63 @@ def compute_mrope_positions(
     return pos_3d, np.asarray(embed_positions, dtype=np.uint32), int(mrope_delta)
 
 
-def _ensure_private_mm_dir(shm_dir: str | None = None) -> str:
-    if shm_dir is not None:
-        os.makedirs(shm_dir, mode=0o700, exist_ok=True)
-        return shm_dir
-    base = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else tempfile.gettempdir()
-    private_dir = os.path.join(base, f"shelf_mm_{os.getuid()}_{os.getpid()}")
-    os.makedirs(private_dir, mode=0o700, exist_ok=True)
-    st = os.lstat(private_dir)
-    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
-        raise RuntimeError(f"insecure multimodal temporary directory: {private_dir}")
-    if (st.st_mode & 0o777) != 0o700:
-        os.chmod(private_dir, 0o700)
-    return private_dir
+def _mm_dir_prefix() -> str:
+    return f"shelf_mm_{os.getuid()}_{os.getpid()}_"
 
 
-def _write_private_binary_file(target_dir: str, chunks: Sequence[bytes]) -> str:
-    path = os.path.join(target_dir, f"shelf_mm_{uuid.uuid4().hex}.bin")
-    tmp_path = path + ".tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd: int | None = None
-    replaced = False
+def cleanup_mm_payload(path: str | None) -> None:
+    if not path:
+        return
     try:
-        fd = os.open(tmp_path, flags, 0o600)
+        os.unlink(path)
+    except FileNotFoundError:
+        return
+    except OSError:
+        logging.exception("画像ペイロードを削除できませんでした")
+        return
+    parent = os.path.dirname(path)
+    if os.path.basename(parent).startswith(_mm_dir_prefix()):
+        try:
+            os.rmdir(parent)
+        except OSError:
+            logging.exception("画像の一時ディレクトリを削除できませんでした")
+
+
+def _write_private_binary_file(shm_dir: str | None, chunks: Sequence[bytes]) -> str:
+    name = f"shelf_mm_{uuid.uuid4().hex}.bin"
+    if shm_dir is None:
+        base = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
+        target_dir = tempfile.mkdtemp(prefix=_mm_dir_prefix(), dir=base)
+    else:
+        os.makedirs(shm_dir, mode=0o700, exist_ok=True)
+        st = os.lstat(shm_dir)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+            raise RuntimeError("insecure multimodal temporary directory")
+        target_dir = shm_dir
+    path = os.path.join(target_dir, name)
+    tmp_path = path + ".tmp"
+    fd: int | None = None
+    created = False
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        created = True
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as f:
             fd = None
             for chunk in chunks:
                 f.write(chunk)
         os.replace(tmp_path, path)
-        replaced = True
         return path
     except BaseException:
         if fd is not None:
             try:
                 os.close(fd)
             except OSError:
-                pass
-        for candidate in (tmp_path, path if replaced else ""):
-            if candidate:
-                try:
-                    os.unlink(candidate)
-                except OSError:
-                    pass
+                logging.exception("画像の一時ファイルを閉じられませんでした")
+        if created:
+            cleanup_mm_payload(tmp_path)
+        elif shm_dir is None:
+            os.rmdir(target_dir)
         raise
 
 
@@ -795,9 +813,8 @@ def write_mm_payload_v2(
     grid_u32 = np.ascontiguousarray(np.asarray(grid_thw, dtype="<u4").reshape(-1))
     pix_u16 = np.ascontiguousarray(pixel_values_bf16_u16, dtype="<u2")
 
-    target_dir = _ensure_private_mm_dir(shm_dir)
     return _write_private_binary_file(
-        target_dir,
+        shm_dir,
         (header, pos_u32.tobytes(), mrope_u32.tobytes(), grid_u32.tobytes(), pix_u16.tobytes()),
     )
 
@@ -845,9 +862,8 @@ def write_mm_payload(
     )
     emb_u16 = np.ascontiguousarray(emb_u16, dtype="<u2")
 
-    target_dir = _ensure_private_mm_dir(shm_dir)
     return _write_private_binary_file(
-        target_dir,
+        shm_dir,
         (header, pos_u32.tobytes(), mrope_u32.tobytes(), emb_u16.tobytes()),
     )
 
@@ -916,7 +932,8 @@ def detect_vision_config(model_dir: str) -> VisionConfig | None:
     if (
         depth <= 0 or hidden_size <= 0 or intermediate_size <= 0 or num_heads <= 0
         or num_pos <= 0 or out_hidden_size <= 0 or patch_size <= 0
-        or spatial_merge_size <= 0 or temporal_patch_size <= 0 or in_channels <= 0
+        or spatial_merge_size <= 0 or temporal_patch_size <= 0 or in_channels != 3
+        or num_pos > 0x7fffffff or in_channels * temporal_patch_size * patch_size**2 > 16384
     ):
         return None
     if (hidden_size % num_heads) != 0:
@@ -934,8 +951,16 @@ def detect_vision_config(model_dir: str) -> VisionConfig | None:
 
     tcfg = cfg.get("text_config") or {}
     rparams = tcfg.get("rope_parameters") or {}
-    raw_sec = rparams.get("mrope_section") or [11, 11, 10]
-    mrope_section = (int(raw_sec[0]), int(raw_sec[1]), int(raw_sec[2]))
+    raw_sec = rparams.get("mrope_section", [11, 11, 10])
+    if not isinstance(raw_sec, list) or len(raw_sec) != 3 or any(
+        type(n) is not int or n < 0 for n in raw_sec
+    ):
+        return None
+    rotary_dim = int(tcfg.get("head_dim", 256) * rparams.get(
+        "partial_rotary_factor", tcfg.get("partial_rotary_factor", 0.25)))
+    if not 0 < sum(raw_sec) <= rotary_dim // 2:
+        return None
+    mrope_section = (raw_sec[0], raw_sec[1], raw_sec[2])
 
     min_pixels = DEFAULT_MIN_PIXELS
     max_pixels = DEFAULT_MAX_PIXELS

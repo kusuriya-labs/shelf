@@ -1423,14 +1423,11 @@ Result<PendingBatch> submit_co_batch(
     }
     bool any_mrope_delta = false;
     bool any_multimodal = false;
-    for (uint32_t i = 0u; i < R; ++i) {
-        if (batch.requests[i].sequence != nullptr) {
-            if (batch.requests[i].sequence->mrope_delta != 0) {
-                any_mrope_delta = true;
-            }
-            if (batch.requests[i].sequence->has_multimodal) {
-                any_multimodal = true;
-            }
+    if (executor.config.allocate_rope_positions) {
+        for (uint32_t i = 0u; i < R; ++i) {
+            const auto& sequence = *batch.requests[i].sequence;
+            any_mrope_delta |= sequence.mrope_delta != 0;
+            any_multimodal |= sequence.has_multimodal;
         }
     }
     if (any_mrope_delta && ctx.rope_positions == nullptr && ctx.mrope_pos_3d == nullptr && N > 0u) {

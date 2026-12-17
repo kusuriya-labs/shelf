@@ -55,7 +55,7 @@ from serverlib.anthropic_service import stream_anthropic_message  # noqa: E402
 from serverlib.vision_encoder import (  # noqa: E402
     Qwen4VisionEncoder,
     detect_vision_config,
-    require_pil,
+    require_vision_dependencies,
 )
 from serverlib.chat_service import ChatService, StreamDone, cleanup_mm_payload  # noqa: E402
 from serverlib.responses_service import stream_response  # noqa: E402
@@ -1319,7 +1319,7 @@ def parse_args(argv=None):
     parser.add_argument("--api-key", default=os.environ.get("SHELF_API_KEY"),
                         help="API キー認証を有効にする（環境変数 SHELF_API_KEY より優先）")
     parser.add_argument("--vision", action="store_true",
-                        help="Qwen4 Vision 画像入力を有効にする（既定 OFF、環境変数 SHELF_VISION=1 でも有効化可。Pillow 必須・単一 GPU MTP 構成）")
+                        help="Qwen4 Vision 画像入力を有効にする（既定 OFF、環境変数 SHELF_VISION=1 でも有効化可。Pillow と NumPy が必須・単一 GPU MTP 構成）")
     parser.add_argument("--no-vision", action="store_true",
                         help="Vision を明示的に無効にする（--vision / SHELF_VISION=1 を上書き）")
     parser.add_argument("--compute", default=None, help="shelf-compute path")
@@ -1781,19 +1781,15 @@ def _validate_model_dirs(opts) -> None:
 
     if resolve_vision_enabled(opts):
         try:
-            require_pil()
+            require_vision_dependencies()
         except RuntimeError as exc:
             raise SystemExit(str(exc)) from exc
 
 
 def resolve_vision_enabled(opts) -> bool:
-    if getattr(opts, "no_vision", False):
+    if getattr(opts, "no_vision", False) or os.environ.get("SHELF_DISABLE_VISION") == "1":
         return False
-    if getattr(opts, "vision", False):
-        return True
-    if os.environ.get("SHELF_DISABLE_VISION") == "1":
-        return False
-    return os.environ.get("SHELF_VISION") == "1"
+    return getattr(opts, "vision", False) or os.environ.get("SHELF_VISION") == "1"
 
 
 def speculative_meta(opts) -> dict | None:

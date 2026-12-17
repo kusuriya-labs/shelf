@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
 namespace shelf::models::qwen4::vision {
@@ -117,6 +118,7 @@ __device__ __forceinline__ float wave32_sum(float v) noexcept {
 }
 
 __global__ void __launch_bounds__(256) vision_add_bias_pos_embed_kernel(
+    const float* __restrict__ projected,
     bf16_t* __restrict__ hidden,
     const float* __restrict__ patch_bias,
     const bf16_t* __restrict__ pos_embed,
@@ -140,13 +142,13 @@ __global__ void __launch_bounds__(256) vision_add_bias_pos_embed_kernel(
     const bf16_t* p3 = pos_embed + static_cast<std::size_t>(i3) * hidden_size;
 
     for (uint32_t d = threadIdx.x; d < hidden_size; d += 256u) {
-        const float h = bf16_to_f32_dev(hidden[row_off + d].data) + patch_bias[d];
+        const float h = bf16_to_f32_dev(f32_to_bf16_dev(projected[row_off + d] + patch_bias[d]));
         const float pe =
             w0 * bf16_to_f32_dev(p0[d].data) +
             w1 * bf16_to_f32_dev(p1[d].data) +
             w2 * bf16_to_f32_dev(p2[d].data) +
             w3 * bf16_to_f32_dev(p3[d].data);
-        hidden[row_off + d].data = f32_to_bf16_dev(h + pe);
+        hidden[row_off + d].data = f32_to_bf16_dev(h + bf16_to_f32_dev(f32_to_bf16_dev(pe)));
     }
 }
 
@@ -494,16 +496,20 @@ __global__ void __launch_bounds__(256) vision_add_bias_inplace_kernel(
     }
 }
 
+template <typename Output>
 Status run_bf16_gemm(
     const bf16_t* weight,
     const bf16_t* input,
-    bf16_t* output,
+    Output* output,
     uint32_t rows,
     uint32_t out_features,
     uint32_t k,
     hipStream_t stream) {
     if (rows == 0u) return Status::make_ok();
-    constexpr uint32_t kWideRowBlock = 64u;
+    static_assert(std::is_same_v<Output, bf16_t> || std::is_same_v<Output, float>);
+    constexpr auto dtype = std::is_same_v<Output, float>
+        ? kernel::Bf16GemmOutputDType::F32 : kernel::Bf16GemmOutputDType::BF16;
+    constexpr uint32_t kWideRowBlock = kernel::kBf16WmmaWideRowTiles * kernel::kBf16WmmaRowTile;
     if (rows >= 512u && (rows % kWideRowBlock) != 0u) {
         const uint32_t aligned_rows = rows & ~(kWideRowBlock - 1u);
         Status st = run_bf16_gemm(weight, input, output, aligned_rows, out_features, k, stream);
@@ -519,7 +525,7 @@ Status run_bf16_gemm(
         ? kernel::Bf16GemmConfigId::WmmaWide
         : kernel::Bf16GemmConfigId::Wmma;
     const hipError_t herr = kernel::launch_gemm_bf16(
-        cfg, weight, input, output, kernel::Bf16GemmOutputDType::BF16,
+        cfg, weight, input, output, dtype,
         rows, out_features, k, k, out_features, stream);
     if (herr != hipSuccess) {
         return Status::hip_error("vision bf16 gemm", hipGetErrorString(herr), __FILE__, __LINE__);
@@ -682,7 +688,7 @@ struct ScopedStreamSync {
     hipStream_t stream = nullptr;
     bool active = true;
     ~ScopedStreamSync() {
-        if (active && stream != nullptr) {
+        if (active) {
             (void)hipStreamSynchronize(stream);
         }
     }
@@ -939,13 +945,14 @@ Status VisionEncoder::encode_chunk(
     const float* cos_dev = ws.cos_sin;
     const float* sin_dev = ws.cos_sin + static_cast<std::size_t>(chunk_patches) * half_d;
 
+    auto* projected = reinterpret_cast<float*>(ws.work_a);
     st = run_bf16_gemm(
-        weights_.patch_embed_w, ws.pixel_values, ws.hidden,
+        weights_.patch_embed_w, ws.pixel_values, projected,
         chunk_patches, h_dim, cfg.patch_dim(), stream);
     if (!st.ok()) return st;
 
     vision_add_bias_pos_embed_kernel<<<chunk_patches, 256, 0, stream>>>(
-        ws.hidden, weights_.patch_embed_b, weights_.pos_embed,
+        projected, ws.hidden, weights_.patch_embed_b, weights_.pos_embed,
         ws.pos_idx, ws.pos_w, h_dim);
     if (hipError_t err = hipGetLastError(); err != hipSuccess) {
         return Status::hip_error("vision pos_embed", hipGetErrorString(err), __FILE__, __LINE__);

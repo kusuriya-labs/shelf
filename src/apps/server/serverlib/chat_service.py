@@ -31,6 +31,7 @@ from typing import Any, AsyncIterator, Optional
 
 from shelf_chat import codec, reasoning
 
+from .vision_encoder import cleanup_mm_payload
 from .compute_client import (
     ComputeCancelled,
     ComputeError,
@@ -44,8 +45,6 @@ from .openai_protocol import (
     ChatServiceError,
     OpenAIProtocolError,
     PostThinkingSampling,
-    openai_messages_to_hf,
-    openai_messages_to_hf_multimodal,
     openai_messages_to_hf_multimodal_with_types,
     resolve_thinking_budget,
 )
@@ -58,18 +57,6 @@ _FINISH_REASON_MAP = {
 
 class _PrepareCancelled(Exception):
     pass
-
-
-def cleanup_mm_payload(path: Optional[str]) -> None:
-    if not path:
-        return
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
-
-
-_cleanup_mm_payload = cleanup_mm_payload
 
 
 @dataclass(frozen=True)
@@ -509,7 +496,7 @@ class ChatService:
             except ValueError as exc:
                 raise OpenAIProtocolError(str(exc), param="messages") from exc
             except Exception as exc:
-                raise ChatServiceError(f"vision inspection failed: {exc}", code="compute_error") from exc
+                raise ChatServiceError("vision inspection failed", code="compute_error") from exc
             img_tok = self._vision_encoder.config.image_token_id
             placeholder_count = sum(1 for tid in prompt_ids if int(tid) == img_tok)
             if placeholder_count != len(vision_plan.tokens_per_image):
@@ -638,7 +625,7 @@ class ChatService:
                 raise OpenAIProtocolError(str(exc), param="messages") from exc
             except Exception as exc:
                 cleanup_mm_payload(mm_payload_path)
-                raise ChatServiceError(f"vision encoding failed: {exc}", code="compute_error") from exc
+                raise ChatServiceError("vision encoding failed", code="compute_error") from exc
 
         prefix_save_hint = 0
         caps = getattr(self._compute, "capabilities", None)

@@ -135,7 +135,7 @@ struct StreamSyncOnExit {
     hipStream_t stream = nullptr;
     bool active = true;
     ~StreamSyncOnExit() {
-        if (active && stream != nullptr) {
+        if (active) {
             (void)hipStreamSynchronize(stream);
         }
     }
@@ -519,6 +519,9 @@ Status validate_vision_config(const VisionConfig& cfg, uint32_t expected_out_hid
         cfg.spatial_merge_size == 0u || cfg.num_position_embeddings == 0u) {
         return Status::unsupported("unsupported Qwen4 vision_config zero dimension", __FILE__, __LINE__);
     }
+    if (cfg.in_channels != 3u || cfg.num_position_embeddings > std::numeric_limits<int32_t>::max()) {
+        return Status::unsupported("unsupported vision channels or position count", __FILE__, __LINE__);
+    }
     if ((cfg.hidden_size % cfg.num_heads) != 0u) {
         return Status::unsupported("vision hidden_size must be divisible by num_heads", __FILE__, __LINE__);
     }
@@ -533,8 +536,8 @@ Status validate_vision_config(const VisionConfig& cfg, uint32_t expected_out_hid
     if (!checked_mul_u64(cfg.patch_size, cfg.patch_size, p2) ||
         !checked_mul_u64(cfg.in_channels, cfg.temporal_patch_size, pd) ||
         !checked_mul_u64(pd, p2, pd) ||
-        pd == 0u || pd > std::numeric_limits<uint32_t>::max()) {
-        return Status::unsupported("vision patch_dim overflow", __FILE__, __LINE__);
+        pd == 0u || pd > 16384u) {
+        return Status::unsupported("unsupported vision patch_dim", __FILE__, __LINE__);
     }
     uint64_t m2 = 0u;
     uint64_t md = 0u;

@@ -235,12 +235,12 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_SERVER_REQUEST_LOG` | 未設定 | server | 受信した HTTP リクエストログを書き出すファイルパス |
 | `SHELF_SERVER_TOKEN_LOG` | 未設定 | server | 生成トークンログを書き出すファイルパス |
 | `SHELF_VISION` | 未設定 | compute / server | `1` で Qwen4 Vision（画像入力）を有効化する（既定は OFF、`--no-vision` / `SHELF_DISABLE_VISION=1` が優先） |
-| `SHELF_DISABLE_VISION` | 未設定 | compute / server | `1` で Vision を明示的に無効化する（`SHELF_VISION=1` を上書き） |
+| `SHELF_DISABLE_VISION` | 未設定 | compute / server | `1` で Vision を明示的に無効化する（`--vision` と `SHELF_VISION=1` を上書き） |
 | `SHELF_VISION_MAX_PIXELS` | `1003520` | server | Vision 前処理リサイズ後の 1 枚あたり最大画素数 |
-| `SHELF_VISION_MAX_IMAGES` | `16` | server | 1 リクエストあたりの最大画像枚数 |
+| `SHELF_VISION_MAX_IMAGES` | `16` | server | 1 リクエストあたりの最大画像枚数（上限 64） |
 | `SHELF_VISION_MAX_IMAGE_SOURCE_PIXELS` | `36000000` | server | 1 枚あたりの元画像最大画素数（RGB 展開前にヘッダー検査） |
 | `SHELF_VISION_MAX_SOURCE_PIXELS` | `64000000` | server | 1 リクエストあたりの元画像合計最大画素数 |
-| `SHELF_VISION_MAX_PATCHES` | `16384` | server | 1 リクエストあたりの Vision パッチ総数上限 |
+| `SHELF_VISION_MAX_PATCHES` | `16384` | server | 1 リクエストあたりの Vision パッチ総数（上限 65,536） |
 | `SHELF_VISION_PROFILE` | 未設定 | compute | `0` 以外を設定すると GPU ViT の層別タイミングを stderr に出力する |
 | `SHELF_NGRAM_LIB` | `build*/libshelf_ngram_quant_c.so` | quantize (`ngram_quantize.py`) | `libshelf_ngram_quant_c.so` の絶対パスを明示指定する |
 | `SHELF_QUANTIZE_SEED` | `0` | quantize (`shelf_quantize.py`) | 量子化キャリブレーションの乱数 seed（通常は `--seed` で指定） |

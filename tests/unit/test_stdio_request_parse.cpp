@@ -469,6 +469,16 @@ void test_generate_issue59_and_contracts() {
         StdioParsedGenerate out;
         StdioParseError err;
         auto req = parse_json(R"({"op":"generate","request_id":19,"input_ids":[1,2,3],"max_new_tokens":4})");
+        req["mm_payload_path"] = "payload.bin";
+        req["mrope_delta"] = -1;
+        check(parse_stdio_generate_fields(req, mtp, kMaxSeq, kVocab, out, err) &&
+                  out.mm_payload_path == "payload.bin" && out.mrope_delta == -1,
+              "multimodal metadata parsed");
+        req["mm_payload_path"] = std::string("abc\0def", 7);
+        check(!parse_stdio_generate_fields(req, mtp, kMaxSeq, kVocab, out, err),
+              "embedded NUL in payload path rejected");
+        req.erase("mm_payload_path");
+        req.erase("mrope_delta");
         for (const auto hint : {3ull, 4ull, 4294967295ull, 4294967296ull}) {
             req["prefix_cache_save_hint"] = hint;
             check(!parse_stdio_generate_fields(req, mtp, kMaxSeq, kVocab, out, err) &&

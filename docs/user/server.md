@@ -41,8 +41,8 @@ embeddings、audio、TLS 終端、複数モデルの同時配信は対象外。�
 
 - **機能確認**: `GET /v1/models` の各モデル要素に `capabilities.vision`（compute が実際に画像を受理できるかどうか）を返す。未対応構成（`TP>1`・`EP>1`・`PP>1`・DFlash2・非 MTP・grammar/構造化出力併用・テキスト専用モデル）で画像を送ると、SSE ヘッダー送信前に HTTP 400 を返す。
 - **許可形式と安全性**: 外部 URL（`http://` / `https://` / `file://` 等）は SSRF 防止のため拒否する。許可 MIME は `image/png`、`image/jpeg`（`image/jpg`）、`image/webp`、`image/gif`、`image/bmp` で、実際の画像マジック／形式と宣言 MIME が一致しない場合は HTTP 400 で拒否する。アニメーション GIF / WebP は先頭フレーム（frame 0）のみを使用する。
-- **サイズ・展開上限**: HTTP 本文全体の上限は 16 MiB（単一画像のデコード後上限は 20 MiB だが、Base64 膨張により HTTP 経由では約 12 MiB 未満で先に本文上限 413 に達する）。RGB 展開前に画像ヘッダーを検査し、1 リクエストあたり既定で最大 16 枚（`SHELF_VISION_MAX_IMAGES`）、1 枚最大 3,600 万画素（`SHELF_VISION_MAX_IMAGE_SOURCE_PIXELS`）、合計最大 6,400 万画素（`SHELF_VISION_MAX_SOURCE_PIXELS`）、総パッチ数最大 16,384（`SHELF_VISION_MAX_PATCHES`）、および展開後プロンプト長が `max_seq_len` 未満であることを検証する。上限超過や破損画像（Pillow の過大画像例外を含む）は HTTP 400 を返す。
-- **一時ファイル管理**: 前処理済みペイロードは `0700` の専用ディレクトリ内に排他的 `0600` で作成され、応答完了・エラー・クライアント切断・準備中キャンセルのいずれでも即時削除する。
+- **サイズ・展開上限**: HTTP 本文全体の上限は 16 MiB（単一画像のデコード後上限は 20 MiB だが、Base64 膨張により HTTP 経由では約 12 MiB 未満で先に本文上限 413 に達する）。RGB 展開前に画像ヘッダーを検査し、1 リクエストあたり既定で最大 16 枚（`SHELF_VISION_MAX_IMAGES`）、1 枚最大 3,600 万画素（`SHELF_VISION_MAX_IMAGE_SOURCE_PIXELS`）、合計最大 6,400 万画素（`SHELF_VISION_MAX_SOURCE_PIXELS`）、総パッチ数最大 16,384（`SHELF_VISION_MAX_PATCHES`）、および展開後プロンプト長が `max_seq_len` 未満であることを検証する。環境変数で上限を引き上げても、最大 64 枚、総パッチ数 65,536 までとする。上限超過や破損画像（Pillow の過大画像例外を含む）は HTTP 400 を返す。
+- **一時ファイル管理**: 前処理済みペイロードは 要求ごとの専用ディレクトリ（`0700`）内に排他的 `0600` で作成され、応答完了・エラー・クライアント切断・準備中キャンセルのいずれでも即時削除する。
 
 ## API キー認証
 
@@ -135,7 +135,7 @@ SHELF_MCU=1 ./build/shelf-server \
 | `--host HOST` | listen address (default 127.0.0.1) |
 | `--port PORT` | listen port (default 8000) |
 | `--api-key API_KEY` | API キー認証を有効にする（環境変数 SHELF_API_KEY より優先） |
-| `--vision` | Qwen4 Vision 画像入力を有効にする（既定 OFF、環境変数 SHELF_VISION=1 でも有効化可。Pillow 必須・単一 GPU MTP 構成） |
+| `--vision` | Qwen4 Vision 画像入力を有効にする（既定 OFF、環境変数 SHELF_VISION=1 でも有効化可。Pillow と NumPy が必須・単一 GPU MTP 構成） |
 | `--no-vision` | Vision を明示的に無効にする（--vision / SHELF_VISION=1 を上書き） |
 | `--compute COMPUTE` | shelf-compute path |
 | `--max-seq-len N\|auto` | max sequence length: auto \| N (default auto: sizes up to 131072 within model limit and available VRAM; PLaMo 3: 2048) |

@@ -157,9 +157,9 @@ inline bool compute_dflash_enabled(const ComputeOptions& opt) {
 
 inline bool compute_vision_enabled(const ComputeOptions& opt) {
     if (opt.no_vision) return false;
-    if (opt.vision) return true;
     const char* disable_env = std::getenv("SHELF_DISABLE_VISION");
     if (disable_env != nullptr && std::strcmp(disable_env, "1") == 0) return false;
+    if (opt.vision) return true;
     const char* enable_env = std::getenv("SHELF_VISION");
     return enable_env != nullptr && std::strcmp(enable_env, "1") == 0;
 }

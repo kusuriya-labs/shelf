@@ -513,7 +513,8 @@ inline bool parse_stdio_generate_fields(const nlohmann::json& request,
     out.mm_payload_path.clear();
     if (request.contains("mm_payload_path") && !request["mm_payload_path"].is_null()) {
         if (!request["mm_payload_path"].is_string() ||
-            request["mm_payload_path"].get<std::string>().empty()) {
+            request["mm_payload_path"].get_ref<const std::string&>().empty() ||
+            request["mm_payload_path"].get_ref<const std::string&>().find('\0') != std::string::npos) {
             error = {"invalid_argument", "mm_payload_path must be a non-empty string"};
             return false;
         }

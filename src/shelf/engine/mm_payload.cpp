@@ -1,5 +1,6 @@
 #include <shelf/engine/mm_payload.h>
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -31,6 +32,15 @@ bool validate_mrope_section(const uint32_t sec[3], uint32_t max_sum, std::string
     if (static_cast<uint64_t>(sec[1]) * 3u > std::numeric_limits<uint32_t>::max() ||
         static_cast<uint64_t>(sec[2]) * 3u > std::numeric_limits<uint32_t>::max()) {
         error_out = "mm_payload mrope_section overflow";
+        return false;
+    }
+    return true;
+}
+
+bool validate_mrope_positions(const MmPayloadHostData& data, std::string& error_out) {
+    if (std::any_of(data.pos_3d.begin(), data.pos_3d.end(),
+                    [&](uint32_t pos) { return pos >= data.seq_len; })) {
+        error_out = "mm_payload 3D position out of range";
         return false;
     }
     return true;
@@ -70,7 +80,7 @@ bool load_mm_payload_host(
 
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f.is_open()) {
-        error_out = "failed to open mm_payload_path: " + path;
+        error_out = "failed to open mm_payload_path";
         return false;
     }
     const std::streamoff total_off = f.tellg();
@@ -180,7 +190,7 @@ bool load_mm_payload_host(
             error_out = "failed reading mm_payload body";
             return false;
         }
-        return true;
+        return validate_mrope_positions(out, error_out);
     }
 
     if (!expected.allow_v2) {
@@ -305,6 +315,8 @@ bool load_mm_payload_host(
         error_out = "failed reading mm_payload v2 pos_3d";
         return false;
     }
+
+    if (!validate_mrope_positions(out, error_out)) return false;
 
     out.grid_thw.resize(static_cast<std::size_t>(grid_elems));
     if (!f.read(reinterpret_cast<char*>(out.grid_thw.data()),

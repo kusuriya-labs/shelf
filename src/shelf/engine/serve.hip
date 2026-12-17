@@ -351,7 +351,11 @@ struct MtpRequest {
 struct ScopedDeviceBuffer {
     void* ptr = nullptr;
     ~ScopedDeviceBuffer() {
-        if (ptr != nullptr) (void)hipFree(ptr);
+        if (ptr != nullptr) {
+            if (const hipError_t err = hipFree(ptr); err != hipSuccess) {
+                std::fprintf(stderr, "VISION_BUFFER_FREE_ERROR: %s\n", hipGetErrorString(err));
+            }
+        }
     }
     ScopedDeviceBuffer() = default;
     ScopedDeviceBuffer(const ScopedDeviceBuffer&) = delete;
@@ -2521,6 +2525,7 @@ struct ServeController::Impl {
             expect.seq_len = static_cast<uint32_t>(request.input_ids.size());
             expect.hidden_size = state.executor().model.geometry.hidden_size;
             expect.allow_v2 = (state.vision_encoder_ != nullptr);
+            expect.max_mrope_section_sum = state.executor().config.rope.rotary_dim / 2u;
             if (state.vision_encoder_ != nullptr) {
                 expect.expected_patch_dim = state.vision_encoder_->patch_dim();
                 expect.expected_spatial_merge_size = state.vision_encoder_->spatial_merge_size();
@@ -2532,6 +2537,15 @@ struct ServeController::Impl {
                 outcome.code = "invalid_argument";
                 outcome.message = mm_err;
                 if (tp != nullptr) (void)tp->on_sequence_released(*sequence);
+                (void)shelf::state::release_paged_sequence_state(*sequence, state.stream());
+                return outcome;
+            }
+            const auto& positions = mm_payload->host.pos_3d;
+            const int64_t next_position = static_cast<int64_t>(*std::max_element(
+                positions.begin(), positions.end())) + 1;
+            if (next_position != static_cast<int64_t>(request.input_ids.size()) + request.mrope_delta) {
+                outcome.code = "invalid_argument";
+                outcome.message = "mrope_delta does not match mm_payload positions";
                 (void)shelf::state::release_paged_sequence_state(*sequence, state.stream());
                 return outcome;
             }

@@ -118,6 +118,21 @@ void test_payloads(const fs::path& tmp) {
         bool ok = load_mm_payload_host(p, exp, out, err);
         check(ok, "v2_valid", err);
         check(out.num_embeds == 2u && out.num_patches == 8u && out.patch_dim == 1536u, "v2_valid_fields");
+        auto limits = exp;
+        limits.max_mrope_section_sum = 31u;
+        check(!load_mm_payload_host(p, limits, out, err), "v2_reject_excess_rotary_pairs", err);
+        limits = exp;
+        limits.max_payload_bytes = raw.size() - 1u;
+        check(!load_mm_payload_host(p, limits, out, err), "v2_reject_byte_limit", err);
+        raw[48u + 2u * 4u + 23u * 4u] = 8u;
+        p = write_temp_file(tmp, "v2_bad_axis.bin", raw);
+        check(!load_mm_payload_host(p, exp, out, err), "v2_reject_3d_position_out_of_range", err);
+        raw.push_back(0u);
+        p = write_temp_file(tmp, "v2_trailing.bin", raw);
+        check(!load_mm_payload_host(p, exp, out, err) && err.find("size mismatch") != std::string::npos,
+              "v2_reject_trailing_bytes", err);
+        check(!load_mm_payload_host(p + ".missing", exp, out, err) && err.find(p) == std::string::npos,
+              "payload_error_omits_path", err);
     }
 
     {
@@ -203,6 +218,13 @@ void test_vision_config_bounds(const fs::path& tmp) {
 
     VisionConfig ok_cfg{};
     check(validate_vision_config(ok_cfg, 2048u).ok(), "vision_cfg_default_72");
+
+    VisionConfig bad_channels = ok_cfg;
+    bad_channels.in_channels = 4u;
+    check(!validate_vision_config(bad_channels).ok(), "vision_cfg_reject_non_rgb");
+    VisionConfig bad_patch = ok_cfg;
+    bad_patch.patch_size = 64u;
+    check(!validate_vision_config(bad_patch).ok(), "vision_cfg_reject_oversized_patch");
 
     VisionConfig hd80 = ok_cfg;
     hd80.num_heads = 16u;

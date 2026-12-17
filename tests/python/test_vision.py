@@ -50,6 +50,7 @@ from serverlib.vision_encoder import (  # noqa: E402
     MM_PAYLOAD_VERSION,
     Qwen4VisionEncoder,
     VisionConfig,
+    cleanup_mm_payload,
     compute_mrope_positions,
     detect_vision_config,
     float32_to_bf16_u16,
@@ -300,6 +301,30 @@ class VisionProtocolAndMathTests(unittest.TestCase):
         finally:
             Image.MAX_IMAGE_PIXELS = orig_max
 
+    def test_mm_directory_lifetime_and_exclusive_creation(self):
+        args = dict(embed_positions=np.array([1], dtype=np.uint32),
+                    pos_3d=np.zeros((3, 3), dtype=np.uint32), grid_thw=[(1, 2, 2)],
+                    pixel_values_bf16_u16=np.zeros((4, 1536), dtype="<u2"))
+        path = Path(write_mm_payload_v2(**args))
+        try:
+            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        finally:
+            cleanup_mm_payload(str(path))
+        self.assertFalse(path.parent.exists())
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "shelf_mm_existing.bin.tmp"
+            marker.write_bytes(b"keep")
+            with mock.patch("serverlib.vision_encoder.uuid.uuid4") as uid:
+                uid.return_value.hex = "existing"
+                with self.assertRaises(FileExistsError):
+                    write_mm_payload_v2(**args, shm_dir=tmp)
+            self.assertEqual(marker.read_bytes(), b"keep")
+            link = Path(tmp) / "link"
+            link.symlink_to(tmp)
+            with self.assertRaises(RuntimeError):
+                write_mm_payload_v2(**args, shm_dir=str(link))
+
     def test_private_shm_permissions_and_write_error_cleanup(self):
         seq_len = 16
         embed_positions = np.arange(2, 6, dtype=np.uint32)
@@ -526,6 +551,12 @@ class VisionProtocolAndMathTests(unittest.TestCase):
                 opts_on = shelf_server.parse_args(["--model-dir", mdir, "--vision"])
                 self.assertTrue(shelf_server.resolve_vision_enabled(opts_on))
                 self.assertIn("--vision", shelf_server.build_compute_argv(opts_on))
+                with mock.patch.dict(os.environ, {"SHELF_DISABLE_VISION": "1"}):
+                    self.assertFalse(shelf_server.resolve_vision_enabled(opts_on))
+                    self.assertIn("--no-vision", shelf_server.build_compute_argv(opts_on))
+                with mock.patch.dict(sys.modules, {"numpy": None}):
+                    with self.assertRaisesRegex(SystemExit, "numpy"):
+                        shelf_server._validate_model_dirs(opts_on)
 
                 opts_override = shelf_server.parse_args(["--model-dir", mdir, "--vision", "--no-vision"])
                 self.assertFalse(shelf_server.resolve_vision_enabled(opts_override))

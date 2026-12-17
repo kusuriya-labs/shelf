@@ -4174,6 +4174,8 @@ static void extend_mtp_draft_from(const OnlineNgramHybridPrep& prep, OnlineNgram
 
 static bool mcu_mtp_eligible(const MtpDrafter& drafter, const Executor& target) {
     return target.mcu_mtp_runtime != nullptr && !target.cvec_device.valid() &&
+           drafter.sequence != nullptr && !drafter.sequence->has_multimodal &&
+           drafter.sequence->mrope_delta == 0 &&
            target.tp_schedules.empty() &&
            target.config.target_hidden_tap_count == 0u && drafter.tp_hook == nullptr &&
            drafter.peers.empty() && !drafter.serial_verify && drafter.wide_hidden &&
@@ -6253,12 +6255,16 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
         return Status::out_of_range("mtp batch: more slots than the context holds",
                                     __FILE__, __LINE__);
     }
+    bool multimodal = false;
     for (const auto& slot : slots) {
         if (slot.drafter == nullptr || slot.sequence == nullptr || slot.remaining_tokens == 0u) {
             return Status::invalid_argument("mtp batch: no runnable request in slot", __FILE__, __LINE__);
         }
+        multimodal |= slot.sequence->has_multimodal || slot.sequence->mrope_delta != 0;
     }
-    if (context.batch_backend) {
+    if (multimodal) {
+        if (const Status st = context.pause_batch(); !st.ok()) return st;
+    } else if (context.batch_backend) {
         auto result = context.batch_backend->step(context, slots);
         if (result.ok() && result.value().executed) return std::move(result.value().output);
         if (const Status st = context.pause_batch(); !st.ok()) return st;
