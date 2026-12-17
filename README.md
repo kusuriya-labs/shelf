@@ -209,10 +209,11 @@ R9700 × 1 / 2（EP=2）での 1Mi コンテキスト起動例（L2 Host KV オ�
 | **Inkling-2** | `Inkling-2-Mini` | EXL3-INT8 |
 | **翻訳モデル** | `Hy-MT3` (`7B` / `1.8B`), `PLaMo-3-Translate` (`0.8B` / `2B` / `8B`) | BF16・EXL3-INT8（PLaMo は `2B` で検証） |
 
-## Contributors
-
-- **jyohukuchan** — EXL3-INT8 開発 / EXL3-INT8 カーネル最適化 / 構造化出力 etc
-
 ## License
 
 MIT — [LICENSE](LICENSE)
+
+## Main Contributors
+
+- **CopenDeCamp** — エンジンベース部分 / GPU-MCU基盤 etc
+- **jyohukuchan** — EXL3-INT8 開発・カーネル最適化 / MCUの静的妥当性確認 etc
