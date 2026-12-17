@@ -218,7 +218,7 @@ def resolve_default_kv_cache_dtype(
     if config.get("model_type") == "mistral5":
         if requested != "auto":
             return requested, False
-        dsa = config.get("dsa") or {}
+        dsa = config.get("dsa") or (config.get("mistral5_params") or {}).get("dsa") or {}
         return ("fp8" if dsa.get("fp8_kv_cache", True) else "bf16"), True
     if requested != "auto":
         return requested, False
@@ -370,7 +370,11 @@ def resolve_default_max_seq_len_target(
     if requested != "auto" and requested is not None:
         return int(requested), False
     if config.get("model_type") == "mistral5":
-        return min(_model_native_max_seq_len(config) or 4096, 4096), True
+        m5_params = config.get("mistral5_params")
+        native = _model_native_max_seq_len(config)
+        if native is None and isinstance(m5_params, dict):
+            native = _model_native_max_seq_len(m5_params)
+        return min(native or 4096, 4096), True
     if is_plamo:
         return min(_model_native_max_seq_len(config) or 2048, 2048), True
     native = _model_native_max_seq_len(config, rope_factor=rope_factor)

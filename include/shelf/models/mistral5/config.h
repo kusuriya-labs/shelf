@@ -38,6 +38,24 @@ enum class RoutedExpertFormat : std::uint8_t {
     Exl3Int8 = 1u,
 };
 
+enum class MatrixStorageFormat : std::uint8_t {
+    Bf16 = 0u,
+    Exl3Int8 = 1u,
+    Int8W32 = 2u,
+};
+
+struct Exl3ProfileSummary {
+    bool detected = false;
+    float routed_w1_bpw = 0.0f;
+    float routed_w2_bpw = 0.0f;
+    float trunk_bpw = 0.0f;
+    bool latent_bf16 = true;
+    bool dsa_wq_b_bf16 = true;
+    MatrixStorageFormat embed_format = MatrixStorageFormat::Bf16;
+    MatrixStorageFormat lm_head_format = MatrixStorageFormat::Bf16;
+    float lm_head_exl3_bpw = 0.0f;
+};
+
 struct DsaConfig {
     bool enabled = false;
     std::uint32_t topk = 2048u;
@@ -142,6 +160,7 @@ struct Mistral5Config {
     bool unemb_logits_in_fp32 = true;
     bool pack_mxfp4_routed_experts = false;
     RoutedExpertFormat routed_expert_format = RoutedExpertFormat::Mxfp4;
+    Exl3ProfileSummary exl3{};
     DsaConfig dsa{};
     MoeConfig moe{};
     GdpConfig gdp{};

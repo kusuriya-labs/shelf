@@ -1278,6 +1278,404 @@ def test_end_to_end_cpu_quantize_smoke_manifest_and_license(tmp_path, lm_head_qu
     assert all_shapes["mtp_layers.0.experts.0.w2.trellis"][-1] == 56
 
 
+def _fwht128_matrix_rows(x: torch.Tensor) -> torch.Tensor:
+    """Apply orthonormal 128-point FWHT along the last dimension (blocks of 128)."""
+    orig_shape = x.shape
+    y = x.to(torch.float32).reshape(-1, orig_shape[-1] // 128, 128).clone()
+    h = 1
+    while h < 128:
+        y = y.reshape(-1, 128 // (2 * h), 2, h)
+        a = y[:, :, 0, :].clone()
+        b = y[:, :, 1, :].clone()
+        y[:, :, 0, :] = a + b
+        y[:, :, 1, :] = a - b
+        y = y.reshape(-1, orig_shape[-1] // 128, 128)
+        h *= 2
+    y *= (128.0 ** -0.5)
+    return y.reshape(orig_shape)
+
+
+def _dequantize_exl3_linear_py(tensors: dict[str, torch.Tensor], prefix: str, out_features: int, in_features: int) -> torch.Tensor:
+    from exllamav3.util import exl3_int8_ref
+
+    trellis = tensors[f"{prefix}.trellis"].cpu().numpy()
+    assert int(tensors[f"{prefix}.mul1"].item()) == exl3_int8_ref.MUL24
+    q = exl3_int8_ref.decode_q(trellis, mult=exl3_int8_ref.MUL24)  # [n_pad, k_pad] int8
+    w = torch.from_numpy(q.astype(np.float32)) * float(exl3_int8_ref.S_FIX)
+    suh = tensors[f"{prefix}.suh"].to(torch.float32)
+    svh = tensors[f"{prefix}.svh"].to(torch.float32)
+    # W = diag(svh) * H128_N * (q * S_FIX) * H128_K * diag(suh)
+    w = _fwht128_matrix_rows(w) * suh.unsqueeze(0)
+    w = _fwht128_matrix_rows(w.t()).t() * svh.unsqueeze(1)
+    return w[:out_features, :in_features].contiguous()
+
+
+def _dequantize_int8_w32_py(tensors: dict[str, torch.Tensor], prefix: str) -> torch.Tensor:
+    codes = tensors[f"{prefix}.int8_w32"].to(torch.float32)
+    scales = tensors[f"{prefix}.int8_w32_scales"].to(torch.float32)
+    n, k = codes.shape
+    return (codes.view(n, k // 32, 32) * scales.unsqueeze(-1)).reshape(n, k)
+
+
+def _make_seeded_exl3_mul24_tensors(
+    key: str, k_in: int, n_out: int, bpw: float, rng: np.random.Generator
+) -> dict[str, torch.Tensor]:
+    kp = ((k_in + 127) // 128) * 128
+    np_ = ((n_out + 127) // 128) * 128
+    kt, nt = kp // 16, np_ // 16
+    words = int(round(bpw * 16))
+    trellis_np = rng.integers(-32768, 32768, size=(kt, nt, words), dtype=np.int16)
+    suh_signs = np.where(rng.integers(0, 2, size=(kp,)) == 0, -1.0, 1.0).astype(np.float32)
+    # Keep effective weight scale realistic (~0.04) so forward logits stay well-conditioned
+    svh_scale = (0.04 * np.where(rng.integers(0, 2, size=(np_,)) == 0, -1.0, 1.0)).astype(np.float32)
+    return {
+        f"{key}.trellis": torch.from_numpy(trellis_np),
+        f"{key}.suh": torch.from_numpy(suh_signs).to(torch.float16),
+        f"{key}.svh": torch.from_numpy(svh_scale).to(torch.float16),
+        f"{key}.mul1": torch.tensor(0x00DCD12D, dtype=torch.int32),
+    }
+
+
+def _reference_forward_exl3_py(model_dir: Path, token_ids: list[int]) -> torch.Tensor:
+    """Independent PyTorch forward over a real EXL3-INT8 Mistral 5 checkpoint directory."""
+    spec = importlib.util.spec_from_file_location(
+        "mistral5_mini_fixture", ROOT / "tools" / "mistral5_mini_fixture.py"
+    )
+    assert spec is not None and spec.loader is not None
+    fix = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fix)
+
+    cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
+    params = cfg["mistral5_params"]
+    idx_path = model_dir / "model.safetensors.index.json"
+    if idx_path.is_file():
+        idx = json.loads(idx_path.read_text(encoding="utf-8"))
+        shard_files = [model_dir / s for s in sorted(set(idx["weight_map"].values()))]
+    else:
+        shard_files = sorted(model_dir.glob("*.safetensors"))
+    assert shard_files, f"no safetensors shards in {model_dir}"
+    tensors: dict[str, torch.Tensor] = {}
+    for shard_path in shard_files:
+        with safe_open(str(shard_path), framework="pt", device="cpu") as f:
+            for k in f.keys():
+                tensors[k] = f.get_tensor(k)
+
+    def get_weight(prefix: str, out_f: int, in_f: int) -> torch.Tensor:
+        if f"{prefix}.trellis" in tensors:
+            return _dequantize_exl3_linear_py(tensors, prefix, out_f, in_f)
+        if f"{prefix}.int8_w32" in tensors:
+            return _dequantize_int8_w32_py(tensors, prefix)
+        return tensors[f"{prefix}.weight"].to(torch.float32)
+
+    blocks = fix.parse_blocks(params)
+    D = params["dim"]
+    S = params["residual"]["wide_residual"]["num_residuals"]
+    max_forget = float(params["residual"]["wide_residual"]["retention"]["max_forget"])
+    eps = float(params["norm_eps"])
+    clamp_scale = float(params["squared_relu_tanh_clamp_scale"])
+    T = len(token_ids)
+
+    emb = get_weight("tok_embeddings", params["vocab_size"], D)
+    x0 = emb[torch.tensor(token_ids, dtype=torch.long)]
+    streams = x0[:, None, :].repeat(1, S, 1).contiguous()
+
+    gdp = params["gdp"]
+    dsa = params["dsa"]
+    moe = params["moe"]
+
+    for b in blocks:
+        li = b["layer_index"]
+        p = f"layers.{li}"
+        shortcut_in = None
+        if b["ffn"] == "shortcut_moe":
+            shortcut_in = fix._wide_read_rms(
+                streams,
+                tensors[f"{p}.shortcut_moe_reader.read_logit"],
+                tensors[f"{p}.shortcut_moe_pre_norm.weight"],
+                eps,
+            )
+
+        if b["mixer"] == "gdp":
+            min_in = fix._wide_read_rms(
+                streams,
+                tensors[f"{p}.attention_connection.reader.read_logit"],
+                tensors[f"{p}.attention_norm.weight"],
+                eps,
+            )
+            qh, vh, qd, vd, nh = (
+                gdp["n_qk_heads"],
+                gdp["n_v_heads"],
+                gdp["qk_head_dim"],
+                gdp["v_head_dim"],
+                gdp["num_householder"],
+            )
+            q = fix._bf16_rt(min_in @ get_weight(f"{p}.attention.wq", qh * qd, D).t())
+            k = fix._bf16_rt(min_in @ get_weight(f"{p}.attention.wk", qh * nh * qd, D).t())
+            v = fix._bf16_rt(min_in @ get_weight(f"{p}.attention.wv", vh * nh * vd, D).t())
+            gate = fix._bf16_rt(min_in @ get_weight(f"{p}.attention.wo_gate", vh * vd, D).t())
+            d_log = fix._bf16_rt(min_in @ get_weight(f"{p}.attention.w_decay", vh, D).t())
+            b_log = fix._bf16_rt(min_in @ get_weight(f"{p}.attention.w_beta", vh * nh, D).t())
+
+            def _conv_w(name: str) -> torch.Tensor:
+                w = tensors[name]
+                return w.squeeze(1) if w.ndim == 3 else w
+
+            q = fix._causal_conv1d_silu(q, _conv_w(f"{p}.attention.q_conv1d.weight")).view(T, qh, qd)
+            k = fix._causal_conv1d_silu(k, _conv_w(f"{p}.attention.k_conv1d.weight")).view(T, qh, nh, qd)
+            v = fix._causal_conv1d_silu(v, _conv_w(f"{p}.attention.v_conv1d.weight")).view(T, vh, nh, vd)
+
+            a_log = tensors[f"{p}.attention.decay.A_log"].to(torch.float32)
+            dt_bias = tensors[f"{p}.attention.decay.dt_bias"].to(torch.float32)
+            log_decay = -torch.exp(a_log)[None, :] * F.softplus(d_log + dt_bias[None, :])
+            beta = torch.sigmoid(b_log.view(T, vh, nh))
+
+            state = torch.zeros((vh, vd, qd), dtype=torch.float32)
+            rec = torch.zeros((T, vh, vd), dtype=torch.float32)
+            q_scale = qd ** -0.5
+            for t in range(T):
+                state = state * torch.exp(log_decay[t])[:, None, None]
+                for u in range(nh):
+                    ku = k[t, :, u, :]
+                    ku = ku * torch.rsqrt((ku * ku).sum(dim=-1, keepdim=True) + 1e-6)
+                    sk = torch.einsum("hvk,hk->hv", state, ku)
+                    delta = beta[t, :, u][:, None] * (v[t, :, u, :] - sk)
+                    state = state + torch.einsum("hv,hk->hvk", delta, ku)
+                qt = q[t]
+                qt = qt * torch.rsqrt((qt * qt).sum(dim=-1, keepdim=True) + 1e-6) * q_scale
+                rec[t] = fix._bf16_rt(torch.einsum("hvk,hk->hv", state, qt))
+
+            gated = rec.reshape(T, vh, vd) * F.silu(gate.view(T, vh, vd))
+            inv_rms = torch.rsqrt(gated.pow(2).mean(dim=-1, keepdim=True) + eps)
+            o_norm_w = tensors[f"{p}.attention.o_norm.weight"].to(torch.float32).view(1, vh, vd)
+            normed_o = fix._bf16_rt(gated * inv_rms * o_norm_w).reshape(T, vh * vd)
+            mixer_out = fix._bf16_rt(normed_o @ get_weight(f"{p}.attention.wo", D, vh * vd).t())
+            streams = fix._wide_write(
+                streams, mixer_out,
+                tensors[f"{p}.attention_connection.writer.write_logit"],
+                tensors[f"{p}.attention_connection.writer.discount.retention_logit"],
+                max_forget,
+            )
+
+        elif b["mixer"] == "mqa":
+            min_in = fix._wide_read_rms(
+                streams,
+                tensors[f"{p}.attention_connection.reader.read_logit"],
+                tensors[f"{p}.attention_norm.weight"],
+                eps,
+            )
+            nh_q, nh_kv, hd = params["n_heads"], params["n_kv_heads"], params["head_dim"]
+            q = fix._bf16_rt(min_in @ get_weight(f"{p}.attention.wq", nh_q * hd, D).t()).view(T, nh_q, hd)
+            k = fix._bf16_rt(min_in @ get_weight(f"{p}.attention.wk", nh_kv * hd, D).t()).view(T, nh_kv, hd)
+            v = fix._bf16_rt(min_in @ get_weight(f"{p}.attention.wv", nh_kv * hd, D).t()).view(T, nh_kv, hd)
+
+            selected: list[list[int]] = []
+            if b["has_dsa"]:
+                ip = f"{p}.attention.indexer"
+                ieps = float(dsa["norm_eps"])
+                qn = fix._bf16_rt(F.layer_norm(
+                    min_in, (D,),
+                    tensors[f"{ip}.q_input_norm.weight"].to(torch.float32),
+                    tensors[f"{ip}.q_input_norm.bias"].to(torch.float32),
+                    ieps,
+                ))
+                dq = fix._bf16_rt(qn @ get_weight(f"{ip}.wq_b", dsa["n_heads"] * dsa["head_dim"], D).t()).view(
+                    T, dsa["n_heads"], dsa["head_dim"]
+                )
+                dk = fix._bf16_rt(min_in @ get_weight(f"{ip}.wk", dsa["head_dim"], D).t())
+                dkn = fix._bf16_rt(F.layer_norm(
+                    dk, (dsa["head_dim"],),
+                    tensors[f"{ip}.k_norm.weight"].to(torch.float32),
+                    tensors[f"{ip}.k_norm.bias"].to(torch.float32),
+                    ieps,
+                ))
+                dw = fix._bf16_rt(min_in @ get_weight(f"{ip}.weights_proj", dsa["n_heads"], D).t())
+                w_scale = (dsa["n_heads"] * dsa["head_dim"]) ** -0.5
+                topk = int(dsa["topk"])
+                for t in range(T):
+                    valid = t + 1
+                    if valid <= topk:
+                        selected.append(list(range(valid)))
+                    else:
+                        dots = torch.einsum("hd,jd->hj", dq[t], dkn[:valid])
+                        scores = ((dw[t] * w_scale)[:, None] * F.relu(dots)).sum(dim=0)
+                        pairs = sorted([(-float(scores[j].item()), j) for j in range(valid)])
+                        selected.append([j for _, j in pairs[:topk]])
+            else:
+                selected = [list(range(t + 1)) for t in range(T)]
+
+            attn_out = torch.zeros((T, nh_q, hd), dtype=torch.float32)
+            scale = hd ** -0.5
+            for t in range(T):
+                idxs = selected[t]
+                kt = k[idxs, 0, :]
+                vt = v[idxs, 0, :]
+                probs_t = F.softmax((q[t] @ kt.t()) * scale, dim=-1)
+                attn_out[t] = fix._bf16_rt(probs_t @ vt)
+
+            mixer_out = fix._bf16_rt(attn_out.reshape(T, nh_q * hd) @ get_weight(f"{p}.attention.wo", D, nh_q * hd).t())
+            streams = fix._wide_write(
+                streams, mixer_out,
+                tensors[f"{p}.attention_connection.writer.write_logit"],
+                tensors[f"{p}.attention_connection.writer.discount.retention_logit"],
+                max_forget,
+            )
+
+        if b["ffn"] == "dense":
+            fin = fix._wide_read_rms(
+                streams,
+                tensors[f"{p}.ffn_connection.reader.read_logit"],
+                tensors[f"{p}.ffn_norm.weight"],
+                eps,
+            )
+            mid = fix._clamped_relu2(fix._bf16_rt(fin @ get_weight(f"{p}.ffn.ffn.w1", params["hidden_dim"], D).t()), clamp_scale)
+            fout = fix._bf16_rt(mid @ get_weight(f"{p}.ffn.ffn.w2", D, params["hidden_dim"]).t())
+            streams = fix._wide_write(
+                streams, fout,
+                tensors[f"{p}.ffn_connection.writer.write_logit"],
+                tensors[f"{p}.ffn_connection.writer.discount.retention_logit"],
+                max_forget,
+            )
+        elif b["ffn"] == "shortcut_moe":
+            fin = fix._wide_read_rms(
+                streams,
+                tensors[f"{p}.ffn_connection.reader.read_logit"],
+                tensors[f"{p}.ffn_norm.weight"],
+                eps,
+            )
+            assert shortcut_in is not None
+            r_logits = shortcut_in @ get_weight(f"{p}.gate", moe["num_experts"], D).t()
+            r_bias = tensors[f"{p}.router_biases"].to(torch.float32)
+            keys = torch.sigmoid(r_logits) + r_bias[None, :]
+            topk = int(moe["num_experts_per_tok"])
+            LD = int(moe["expert_latent_dim"])
+            FE = int(moe["expert_hidden_dim"])
+            latent_in = fix._bf16_rt(shortcut_in @ get_weight(f"{p}.routed_expert_down_proj", LD, D).t())
+            latent_acc = torch.zeros((T, LD), dtype=torch.float32)
+            for t in range(T):
+                order = sorted([(-float(keys[t, e].item()), e) for e in range(moe["num_experts"])])
+                chosen = [e for _, e in order[:topk]]
+                ws = torch.sigmoid(r_logits[t, chosen])
+                ws = ws / ws.sum() * float(moe["routed_scale"])
+                acc = torch.zeros((LD,), dtype=torch.float32)
+                for eid, wt in zip(chosen, ws.tolist()):
+                    ew1 = get_weight(f"{p}.experts.{eid}.w1", FE, LD)
+                    ew2 = get_weight(f"{p}.experts.{eid}.w2", LD, FE)
+                    h = fix._clamped_relu2(fix._bf16_rt(latent_in[t] @ ew1.t()), clamp_scale)
+                    o = fix._bf16_rt(h @ ew2.t())
+                    acc += wt * o
+                latent_acc[t] = fix._bf16_rt(acc)
+
+            latent_normed = fix._rms_norm(latent_acc, tensors[f"{p}.routed_expert_norm.weight"], eps)
+            routed_out = fix._bf16_rt(latent_normed @ get_weight(f"{p}.routed_expert_up_proj", D, LD).t())
+            s_mid = fix._clamped_relu2(fix._bf16_rt(fin @ get_weight(f"{p}.shared_experts.w1", FE, D).t()), clamp_scale)
+            shared_out = fix._bf16_rt(s_mid @ get_weight(f"{p}.shared_experts.w2", D, FE).t())
+            total_out = fix._bf16_rt(shared_out + routed_out)
+            streams = fix._wide_write(
+                streams, total_out,
+                tensors[f"{p}.ffn_connection.writer.write_logit"],
+                tensors[f"{p}.ffn_connection.writer.discount.retention_logit"],
+                max_forget,
+            )
+
+    final_h = fix._wide_read_rms(
+        streams,
+        tensors["wide_residual_readout.read_logit"],
+        tensors["norm.weight"],
+        eps,
+    )
+    logits = final_h[-1] @ get_weight("output", params["vocab_size"], D).t()
+    return logits
+
+
+def _find_mistral5_cpu_binary() -> Path | None:
+    env_bin = os.environ.get("SHELF_MISTRAL5_CPU_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return Path(env_bin)
+    for rel in (
+        "build-gfx1201/tests/test_mistral5_cpu",
+        "build-gfx1200/tests/test_mistral5_cpu",
+        "build/tests/test_mistral5_cpu",
+    ):
+        cand = ROOT / rel
+        if cand.is_file():
+            return cand
+    return None
+
+
+@pytest.mark.parametrize("lm_head_quant", ["int8_w32", "bf16"])
+def test_exl3_quantizer_to_cpp_engine_e2e_parity(tmp_path, monkeypatch, lm_head_quant):
+    """End-to-end parity: real mistral5.py EXL3-INT8 quantizer output <-> C++ shelf::mistral5 engine (TP=1/2/4)."""
+    import validate_exl3
+
+    cpu_bin = _find_mistral5_cpu_binary()
+    if cpu_bin is None:
+        pytest.skip("test_mistral5_cpu binary not built")
+
+    in_dir = tmp_path / f"in_{lm_head_quant}"
+    work_dir = tmp_path / f"work_{lm_head_quant}"
+    out_dir = tmp_path / f"out_{lm_head_quant}"
+
+    # 128-aligned mini geometry across TP=1/2/4 matching real 95B alignment invariants
+    params = _mini_params_dict(
+        pattern=MINI_PATTERN,
+        dim=128,
+        hidden_dim=512,
+        n_heads=4,
+        n_kv_heads=1,
+        head_dim=128,
+        vocab_size=512,
+        num_experts=8,
+        num_experts_per_tok=2,
+        expert_hidden_dim=512,
+        expert_latent_dim=128,
+        gdp_heads=8,
+        gdp_qk_dim=64,
+        gdp_v_dim=64,
+        num_householder=3,
+        dsa_topk=4,
+        dsa_n_heads=4,
+        dsa_head_dim=64,
+        include_mtp=True,
+    )
+    _build_synthetic_mistral5_checkpoint(in_dir, params, seed=777)
+
+    rng = np.random.default_rng(12345 if lm_head_quant == "int8_w32" else 67890)
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_make_valid_exl3_mul24_tensors",
+        lambda key, k_in, n_out, bpw: _make_seeded_exl3_mul24_tensors(key, k_in, n_out, bpw, rng),
+    )
+    _run_cpu_quantize_smoke(in_dir, work_dir, out_dir, bpw=3.25, lm_head_quant=lm_head_quant)
+    assert validate_exl3.validate(out_dir, require_exl3=True) > 0
+
+    tokens = [1, 17, 42, 9, 100, 3]
+    ref_logits = _reference_forward_exl3_py(out_dir, tokens)
+    assert torch.isfinite(ref_logits).all()
+    assert float(ref_logits.abs().max().item()) > 0.05
+
+    ref_bin = out_dir / "reference_logits.bin"
+    ref_bin.write_bytes(ref_logits.to(torch.float32).numpy().tobytes())
+    (out_dir / "reference_meta.json").write_text(
+        json.dumps({"tokens": tokens}), encoding="utf-8"
+    )
+
+    env = dict(os.environ)
+    llvm_lib = "/home/homelab1/coding-local/.local-artifacts/unified-bench-qwen38-27b-c1/deps/root23/usr/lib/llvm-23/lib"
+    if Path(llvm_lib).is_dir():
+        prev = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{llvm_lib}:{prev}" if prev else llvm_lib
+
+    proc = subprocess.run(
+        [str(cpu_bin), "--verify-reference", str(out_dir), str(ref_bin)],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, f"C++ verify-reference failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "failed=0" in proc.stdout
+
+
 # ---------------------------------------------------------------------------
 # 5. Regression Test: linear.py:632 CPU capture_H guard (non-CUDA ext.count_inf_nan)
 # ---------------------------------------------------------------------------

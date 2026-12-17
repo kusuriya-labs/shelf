@@ -1,7 +1,9 @@
 #include <shelf/models/mistral5/config.h>
+#include <shelf/io/safetensors_reader.h>
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -99,21 +101,271 @@ bool is_mistral5_params_json(const Json& j) {
     return has_gdp && has_wide;
 }
 
+bool is_mistral5_config_json(const Json& j) {
+    if (!j.is_object()) return false;
+    if (is_mistral5_params_json(j)) return true;
+    if (j.contains("mistral5_params") && is_mistral5_params_json(j.at("mistral5_params"))) {
+        return true;
+    }
+    if (j.contains("model_type") && j.at("model_type").is_string() &&
+        j.at("model_type").get<std::string>() == "mistral5") {
+        return true;
+    }
+    if (j.contains("architectures") && j.at("architectures").is_array()) {
+        for (const auto& a : j.at("architectures")) {
+            if (a.is_string() && a.get<std::string>() == "Mistral5ForCausalLM") {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool is_exl3_quant_method(const Json& qobj) {
+    if (!qobj.is_object()) return false;
+    if (!qobj.contains("quant_method") || !qobj.at("quant_method").is_string()) return false;
+    const std::string m = qobj.at("quant_method").get<std::string>();
+    return m == "exl3" || m == "exl3_int8";
+}
+
+bool ends_with(std::string_view s, std::string_view suffix) noexcept {
+    return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
+}
+
+bool starts_with(std::string_view s, std::string_view prefix) noexcept {
+    return s.size() >= prefix.size() && s.substr(0u, prefix.size()) == prefix;
+}
+
+void parse_exl3_storage_json(const Json& qcfg, Mistral5Config& cfg) {
+    if (!qcfg.is_object()) return;
+    if (is_exl3_quant_method(qcfg)) {
+        cfg.exl3.detected = true;
+        cfg.routed_expert_format = RoutedExpertFormat::Exl3Int8;
+    }
+    if (!qcfg.contains("tensor_storage") || !qcfg.at("tensor_storage").is_object()) {
+        if (cfg.exl3.detected) {
+            if (qcfg.contains("bits") && qcfg.at("bits").is_number()) {
+                const float b = qcfg.at("bits").get<float>();
+                if (b > 0.0f && b <= 8.0f) {
+                    if (cfg.exl3.routed_w1_bpw <= 0.0f) cfg.exl3.routed_w1_bpw = b;
+                    if (cfg.exl3.routed_w2_bpw <= 0.0f) cfg.exl3.routed_w2_bpw = b;
+                }
+            }
+            if (qcfg.contains("head_bits") && qcfg.at("head_bits").is_number()) {
+                const float hb = qcfg.at("head_bits").get<float>();
+                if (hb > 0.0f && hb <= 8.0f) {
+                    cfg.exl3.lm_head_format = MatrixStorageFormat::Exl3Int8;
+                    cfg.exl3.lm_head_exl3_bpw = hb;
+                }
+            }
+        }
+        return;
+    }
+
+    const auto& storage = qcfg.at("tensor_storage");
+    double w1_sum = 0.0;
+    std::uint64_t w1_cnt = 0u;
+    double w2_sum = 0.0;
+    std::uint64_t w2_cnt = 0u;
+    double trunk_sum = 0.0;
+    std::uint64_t trunk_cnt = 0u;
+
+    for (const auto& [key, entry] : storage.items()) {
+        if (!entry.is_object()) continue;
+        const std::string qfmt = entry.value("quant_format", std::string());
+        const bool is_exl3_entry = (qfmt == "exl3");
+        const float bpw = entry.value("bits_per_weight", 0.0f);
+
+        if (is_exl3_entry) {
+            cfg.exl3.detected = true;
+        }
+
+        if (key == "tok_embeddings") {
+            if (entry.contains("stored_tensors") && entry.at("stored_tensors").is_object() &&
+                entry.at("stored_tensors").contains("tok_embeddings.int8_w32")) {
+                cfg.exl3.embed_format = MatrixStorageFormat::Int8W32;
+            } else {
+                cfg.exl3.embed_format = MatrixStorageFormat::Bf16;
+            }
+            continue;
+        }
+        if (key == "output") {
+            if (entry.contains("stored_tensors") && entry.at("stored_tensors").is_object() &&
+                entry.at("stored_tensors").contains("output.int8_w32")) {
+                cfg.exl3.lm_head_format = MatrixStorageFormat::Int8W32;
+            } else if (is_exl3_entry && bpw > 0.0f) {
+                cfg.exl3.lm_head_format = MatrixStorageFormat::Exl3Int8;
+                cfg.exl3.lm_head_exl3_bpw = bpw;
+            } else {
+                cfg.exl3.lm_head_format = MatrixStorageFormat::Bf16;
+            }
+            continue;
+        }
+        if (!starts_with(key, "layers.")) continue;
+
+        if (key.find(".experts.") != std::string::npos) {
+            if (is_exl3_entry && bpw > 0.0f) {
+                cfg.routed_expert_format = RoutedExpertFormat::Exl3Int8;
+                if (ends_with(key, ".w1")) {
+                    w1_sum += static_cast<double>(bpw);
+                    ++w1_cnt;
+                } else if (ends_with(key, ".w2")) {
+                    w2_sum += static_cast<double>(bpw);
+                    ++w2_cnt;
+                }
+            }
+            continue;
+        }
+        if (ends_with(key, ".routed_expert_down_proj") || ends_with(key, ".routed_expert_up_proj")) {
+            if (is_exl3_entry) cfg.exl3.latent_bf16 = false;
+            continue;
+        }
+        if (ends_with(key, ".attention.indexer.wq_b")) {
+            if (is_exl3_entry) cfg.exl3.dsa_wq_b_bf16 = false;
+            continue;
+        }
+        if (is_exl3_entry && bpw > 0.0f) {
+            if (ends_with(key, ".attention.wq") || ends_with(key, ".attention.wk") ||
+                ends_with(key, ".attention.wv") || ends_with(key, ".attention.wo") ||
+                ends_with(key, ".attention.wo_gate") || ends_with(key, ".ffn.ffn.w1") ||
+                ends_with(key, ".ffn.ffn.w2") || ends_with(key, ".shared_experts.w1") ||
+                ends_with(key, ".shared_experts.w2")) {
+                trunk_sum += static_cast<double>(bpw);
+                ++trunk_cnt;
+            }
+        }
+    }
+
+    if (w1_cnt > 0u) cfg.exl3.routed_w1_bpw = static_cast<float>(w1_sum / static_cast<double>(w1_cnt));
+    if (w2_cnt > 0u) cfg.exl3.routed_w2_bpw = static_cast<float>(w2_sum / static_cast<double>(w2_cnt));
+    if (trunk_cnt > 0u) cfg.exl3.trunk_bpw = static_cast<float>(trunk_sum / static_cast<double>(trunk_cnt));
+}
+
+void peek_safetensors_for_format(const std::filesystem::path& root, Mistral5Config& cfg) {
+    // Lightweight header-only peek for checkpoints without quantization_config.json.
+    auto inspect_reader = [&](const io::SafetensorsReader& reader) {
+        auto names_res = reader.list_tensors();
+        if (!names_res.ok()) return;
+        for (const auto& name : names_res.value()) {
+            if (name == "tok_embeddings.int8_w32") {
+                cfg.exl3.embed_format = MatrixStorageFormat::Int8W32;
+            } else if (name == "output.int8_w32") {
+                cfg.exl3.lm_head_format = MatrixStorageFormat::Int8W32;
+            } else if (name == "output.trellis") {
+                cfg.exl3.detected = true;
+                cfg.exl3.lm_head_format = MatrixStorageFormat::Exl3Int8;
+                auto sp = reader.tensor_spec(name);
+                if (sp.ok() && sp.value().shape.size() == 3u) {
+                    cfg.exl3.lm_head_exl3_bpw = static_cast<float>(sp.value().shape[2]) / 16.0f;
+                }
+            } else if (ends_with(name, ".trellis") && starts_with(name, "layers.")) {
+                cfg.exl3.detected = true;
+                auto sp = reader.tensor_spec(name);
+                const float bpw = (sp.ok() && sp.value().shape.size() == 3u)
+                    ? static_cast<float>(sp.value().shape[2]) / 16.0f
+                    : 0.0f;
+                if (name.find(".experts.") != std::string::npos) {
+                    cfg.routed_expert_format = RoutedExpertFormat::Exl3Int8;
+                    if (ends_with(name, ".w1.trellis") && cfg.exl3.routed_w1_bpw <= 0.0f && bpw > 0.0f) {
+                        cfg.exl3.routed_w1_bpw = bpw;
+                    } else if (ends_with(name, ".w2.trellis") && cfg.exl3.routed_w2_bpw <= 0.0f && bpw > 0.0f) {
+                        cfg.exl3.routed_w2_bpw = bpw;
+                    }
+                } else if (ends_with(name, ".routed_expert_down_proj.trellis") ||
+                           ends_with(name, ".routed_expert_up_proj.trellis")) {
+                    cfg.exl3.latent_bf16 = false;
+                } else if (ends_with(name, ".attention.indexer.wq_b.trellis")) {
+                    cfg.exl3.dsa_wq_b_bf16 = false;
+                } else if (cfg.exl3.trunk_bpw <= 0.0f && bpw > 0.0f) {
+                    cfg.exl3.trunk_bpw = bpw;
+                }
+            }
+        }
+    };
+
+    for (const char* idx_name : {"model.safetensors.index.json", "consolidated.safetensors.index.json"}) {
+        const std::filesystem::path idx_path = root / idx_name;
+        if (!std::filesystem::exists(idx_path)) continue;
+        std::ifstream f(idx_path);
+        if (!f.is_open()) continue;
+        try {
+            const Json j = Json::parse(f);
+            if (!j.is_object() || !j.contains("weight_map") || !j.at("weight_map").is_object()) continue;
+            const auto& wm = j.at("weight_map");
+            std::string sample_shard_w1, sample_shard_w2, sample_shard_trunk, sample_shard_lm;
+            for (const auto& [tname, sval] : wm.items()) {
+                if (!sval.is_string()) continue;
+                if (tname == "tok_embeddings.int8_w32") {
+                    cfg.exl3.embed_format = MatrixStorageFormat::Int8W32;
+                } else if (tname == "output.int8_w32") {
+                    cfg.exl3.lm_head_format = MatrixStorageFormat::Int8W32;
+                } else if (tname == "output.trellis") {
+                    cfg.exl3.detected = true;
+                    cfg.exl3.lm_head_format = MatrixStorageFormat::Exl3Int8;
+                    if (sample_shard_lm.empty()) sample_shard_lm = sval.get<std::string>();
+                } else if (ends_with(tname, ".trellis") && starts_with(tname, "layers.")) {
+                    cfg.exl3.detected = true;
+                    if (tname.find(".experts.") != std::string::npos) {
+                        cfg.routed_expert_format = RoutedExpertFormat::Exl3Int8;
+                        if (ends_with(tname, ".w1.trellis") && sample_shard_w1.empty()) {
+                            sample_shard_w1 = sval.get<std::string>();
+                        } else if (ends_with(tname, ".w2.trellis") && sample_shard_w2.empty()) {
+                            sample_shard_w2 = sval.get<std::string>();
+                        }
+                    } else if (ends_with(tname, ".routed_expert_down_proj.trellis") ||
+                               ends_with(tname, ".routed_expert_up_proj.trellis")) {
+                        cfg.exl3.latent_bf16 = false;
+                    } else if (ends_with(tname, ".attention.indexer.wq_b.trellis")) {
+                        cfg.exl3.dsa_wq_b_bf16 = false;
+                    } else if (sample_shard_trunk.empty()) {
+                        sample_shard_trunk = sval.get<std::string>();
+                    }
+                }
+            }
+            if (cfg.exl3.detected) {
+                std::vector<std::string> shards_to_peek;
+                for (const auto& s : {sample_shard_w1, sample_shard_w2, sample_shard_trunk, sample_shard_lm}) {
+                    if (!s.empty() && std::find(shards_to_peek.begin(), shards_to_peek.end(), s) == shards_to_peek.end()) {
+                        shards_to_peek.push_back(s);
+                    }
+                }
+                for (const auto& rel : shards_to_peek) {
+                    auto r = io::SafetensorsReader::open((root / rel).string());
+                    if (r.ok()) inspect_reader(r.value());
+                }
+            }
+        } catch (const std::exception&) {
+        }
+        return;
+    }
+
+    for (const char* single : {"model.safetensors", "consolidated.safetensors"}) {
+        const std::filesystem::path p = root / single;
+        if (!std::filesystem::exists(p)) continue;
+        auto r = io::SafetensorsReader::open(p.string());
+        if (r.ok()) inspect_reader(r.value());
+        return;
+    }
+}
+
 }
 
 Result<bool> probe_config(const std::string& model_dir) {
-    const std::filesystem::path params_path = std::filesystem::path(model_dir) / "params.json";
-    if (!std::filesystem::exists(params_path)) {
-        return false;
+    const std::filesystem::path root(model_dir);
+    for (const char* fname : {"params.json", "config.json"}) {
+        const std::filesystem::path path = root / fname;
+        if (!std::filesystem::exists(path)) continue;
+        auto text = read_text_file(path);
+        if (!text.ok()) return text.status();
+        try {
+            const Json j = Json::parse(text.value());
+            if (is_mistral5_config_json(j)) {
+                return true;
+            }
+        } catch (const std::exception&) {
+        }
     }
-    auto text = read_text_file(params_path);
-    if (!text.ok()) return text.status();
-    try {
-        const Json j = Json::parse(text.value());
-        return is_mistral5_params_json(j);
-    } catch (const std::exception&) {
-        return false;
-    }
+    return false;
 }
 
 Result<std::vector<BlockSpec>> parse_hybrid_layer_pattern(
@@ -195,14 +447,18 @@ Result<std::vector<BlockSpec>> parse_hybrid_layer_pattern(
 }
 
 Result<Mistral5Config> parse_config_json(const std::string& json_text) try {
-    Json j;
+    Json root_j;
     try {
-        j = Json::parse(json_text);
+        root_j = Json::parse(json_text);
     } catch (const std::exception& e) {
         return Status::invalid_argument(
             (std::string("mistral5: params.json parse failed: ") + e.what()).c_str(),
             __FILE__, __LINE__);
     }
+    const Json& j = (root_j.is_object() && root_j.contains("mistral5_params") &&
+                     root_j.at("mistral5_params").is_object())
+        ? root_j.at("mistral5_params")
+        : root_j;
     if (!is_mistral5_params_json(j)) {
         return Status::unsupported("mistral5: params.json is not a Mistral 5 checkpoint",
                                    __FILE__, __LINE__);
@@ -401,6 +657,10 @@ Result<Mistral5Config> parse_config_json(const std::string& json_text) try {
     if (cfg.num_moe_layers != 0u && !cfg.moe.enabled) {
         return Status::invalid_argument("mistral5: MoE layers require moe settings", __FILE__, __LINE__);
     }
+    if (root_j.is_object() && root_j.contains("quantization_config") &&
+        root_j.at("quantization_config").is_object()) {
+        parse_exl3_storage_json(root_j.at("quantization_config"), cfg);
+    }
     return cfg;
 } catch (const std::invalid_argument& e) {
     return Status::invalid_argument(e.what(), __FILE__, __LINE__);
@@ -409,10 +669,56 @@ Result<Mistral5Config> parse_config_json(const std::string& json_text) try {
 }
 
 Result<Mistral5Config> read_config(const std::string& model_dir) {
-    const std::filesystem::path params_path = std::filesystem::path(model_dir) / "params.json";
-    auto text = read_text_file(params_path);
-    if (!text.ok()) return text.status();
-    return parse_config_json(text.value());
+    const std::filesystem::path root(model_dir);
+    const std::filesystem::path params_path = root / "params.json";
+    const std::filesystem::path config_path = root / "config.json";
+    const std::filesystem::path qcfg_path = root / "quantization_config.json";
+
+    Result<Mistral5Config> cfg_res = Status::invalid_argument(
+        ("mistral5: neither params.json nor config.json found in " + model_dir).c_str(),
+        __FILE__, __LINE__);
+    if (std::filesystem::exists(params_path)) {
+        auto text = read_text_file(params_path);
+        if (!text.ok()) return text.status();
+        cfg_res = parse_config_json(text.value());
+    } else if (std::filesystem::exists(config_path)) {
+        auto text = read_text_file(config_path);
+        if (!text.ok()) return text.status();
+        cfg_res = parse_config_json(text.value());
+    }
+    if (!cfg_res.ok()) return cfg_res.status();
+    Mistral5Config cfg = cfg_res.release();
+
+    if (std::filesystem::exists(config_path)) {
+        auto text = read_text_file(config_path);
+        if (text.ok()) {
+            try {
+                const Json cj = Json::parse(text.value());
+                if (cj.is_object() && cj.contains("quantization_config") &&
+                    cj.at("quantization_config").is_object()) {
+                    parse_exl3_storage_json(cj.at("quantization_config"), cfg);
+                }
+            } catch (const std::exception&) {
+            }
+        }
+    }
+    bool parsed_tensor_storage = false;
+    if (std::filesystem::exists(qcfg_path)) {
+        auto text = read_text_file(qcfg_path);
+        if (text.ok()) {
+            try {
+                const Json qj = Json::parse(text.value());
+                parse_exl3_storage_json(qj, cfg);
+                parsed_tensor_storage = qj.is_object() && qj.contains("tensor_storage");
+            } catch (const std::exception&) {
+            }
+        }
+    }
+    if (!parsed_tensor_storage) {
+        peek_safetensors_for_format(root, cfg);
+    }
+
+    return cfg;
 }
 
 Result<TpShardPlan> plan_tp_sharding(
@@ -446,9 +752,16 @@ Result<TpShardPlan> plan_tp_sharding(
                 "mistral5: expert_hidden_dim not divisible by tp_size", __FILE__, __LINE__);
         }
         const std::uint32_t local_expert_hidden = config.moe.expert_hidden_dim / tp_size;
-        if (config.pack_mxfp4_routed_experts && (local_expert_hidden % 32u != 0u)) {
+        if (config.routed_expert_format == RoutedExpertFormat::Mxfp4 &&
+            config.pack_mxfp4_routed_experts && (local_expert_hidden % 32u != 0u)) {
             return Status::invalid_argument(
                 "mistral5: sharded expert_hidden_dim must be a multiple of 32 for MXFP4",
+                __FILE__, __LINE__);
+        }
+        if (config.routed_expert_format == RoutedExpertFormat::Exl3Int8 &&
+            tp_size > 1u && (local_expert_hidden % 128u != 0u)) {
+            return Status::invalid_argument(
+                "mistral5: sharded expert_hidden_dim must be a multiple of 128 for EXL3-INT8",
                 __FILE__, __LINE__);
         }
     }

@@ -37,4 +37,19 @@ hipError_t launch_moe_routed_mxfp4_forward(
     float clamp_scale,
     hipStream_t stream);
 
+hipError_t launch_moe_routed_exl3_forward(
+    const Exl3DeviceExpertPlane& w1,
+    const Exl3DeviceExpertPlane& w2,
+    const bf16_t* latent_in,
+    const std::int32_t* topk_ids,
+    const float* topk_weights,
+    bf16_t* latent_acc,
+    RankWorkspace& ws,
+    std::uint32_t rows,
+    std::uint32_t topk,
+    std::uint32_t latent_dim,
+    std::uint32_t local_expert_hidden,
+    float clamp_scale,
+    hipStream_t stream);
+
 }

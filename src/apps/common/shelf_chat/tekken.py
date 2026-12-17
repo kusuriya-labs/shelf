@@ -33,23 +33,31 @@ def _invalid_constant(value):
 
 
 def is_mistral5_model_dir(model_dir: str | Path) -> bool:
-    params_path = Path(model_dir) / "params.json"
-    if not params_path.is_file():
-        return False
-    try:
-        data = json.loads(params_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    if not isinstance(data, dict):
-        return False
-    if not isinstance(data.get("hybrid_layer_pattern"), str):
-        return False
-    residual = data.get("residual")
-    return (
-        isinstance(data.get("gdp"), dict)
-        and isinstance(residual, dict)
-        and isinstance(residual.get("wide_residual"), dict)
-    )
+    model_path = Path(model_dir)
+    for fname in ("params.json", "config.json"):
+        p = model_path / fname
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if data.get("model_type") == "mistral5":
+            return True
+        if isinstance(data.get("mistral5_params"), dict):
+            data = data["mistral5_params"]
+        if not isinstance(data.get("hybrid_layer_pattern"), str):
+            continue
+        residual = data.get("residual")
+        if (
+            isinstance(data.get("gdp"), dict)
+            and isinstance(residual, dict)
+            and isinstance(residual.get("wide_residual"), dict)
+        ):
+            return True
+    return False
 
 
 def has_tekken_tokenizer(model_dir: str | Path) -> bool:

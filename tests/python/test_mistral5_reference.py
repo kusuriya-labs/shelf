@@ -135,6 +135,24 @@ def test_mistral5_server_protocol_defaults(tmp_path: Path):
     kv_dtype_fp8, is_auto_fp8 = shelf_server.resolve_default_kv_cache_dtype(cfg_fp8, "auto")
     assert is_auto_fp8 is True and kv_dtype_fp8 == "fp8"
 
+    # EXL3-INT8 checkpoint layout: config.json (with mistral5_params) without params.json
+    exl3_dir = tmp_path / "mini_m5_exl3_cfg"
+    exl3_dir.mkdir()
+    exl3_cfg = {
+        "architectures": ["Mistral5ForCausalLM"],
+        "model_type": "mistral5",
+        "max_position_embeddings": 1024,
+        "quantization_config": {"quant_method": "exl3", "codebook": "mul1"},
+        "mistral5_params": dict(cfg, dsa=dict(cfg["dsa"], fp8_kv_cache=False)),
+    }
+    (exl3_dir / "config.json").write_text(json.dumps(exl3_cfg), encoding="utf-8")
+    (exl3_dir / "tekken.json").write_text((model_dir / "tekken.json").read_text(encoding="utf-8"), encoding="utf-8")
+    assert tekken.is_mistral5_model_dir(exl3_dir) is True
+    loaded_exl3 = shelf_server._load_model_config(exl3_dir)
+    assert loaded_exl3.get("model_type") == "mistral5"
+    kv_exl3, is_auto_exl3 = shelf_server.resolve_default_kv_cache_dtype(loaded_exl3, "auto")
+    assert is_auto_exl3 is True and kv_exl3 == "bf16"
+
     req = openai_protocol.parse_chat_request(
         {"model": "mistral5", "messages": [{"role": "user", "content": "hi"}]},
         supported_efforts=tekken.MISTRAL5_REASONING_EFFORTS,

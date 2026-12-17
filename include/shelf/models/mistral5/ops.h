@@ -18,6 +18,16 @@ hipError_t launch_embed_replicate(
     std::uint32_t num_streams,
     hipStream_t stream);
 
+hipError_t launch_embed_int8_w32_replicate(
+    const std::int8_t* codes,
+    const fp16_t* scales,
+    const std::int32_t* token_ids,
+    float* residual_streams,
+    std::uint32_t rows,
+    std::uint32_t dim,
+    std::uint32_t num_streams,
+    hipStream_t stream);
+
 hipError_t launch_wr_read_rms(
     const float* residual_streams,
     const float* read_logit,
@@ -82,6 +92,15 @@ hipError_t launch_bf16_linear(
     std::uint32_t rows,
     std::uint32_t out_features,
     std::uint32_t in_features,
+    hipStream_t stream);
+
+hipError_t launch_linear_matrix(
+    const DeviceMatrix& mat,
+    const bf16_t* input,
+    void* output,
+    bool output_f32,
+    std::uint32_t rows,
+    RankWorkspace& ws,
     hipStream_t stream);
 
 hipError_t launch_argmax_f32(

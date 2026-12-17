@@ -4,6 +4,7 @@
 #include <shelf/models/mistral5/tp_team.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace shelf::mistral5 {
@@ -43,9 +44,59 @@ Status upload_buffer(gpu::GpuArena& arena, hipStream_t stream, const void* src, 
 }
 
 Status upload_matrix(gpu::GpuArena& arena, hipStream_t stream, const HostMatrix& src, DeviceMatrix& dst, std::uint64_t& total_bytes) {
+    dst = DeviceMatrix{};
     dst.rows = src.rows;
     dst.cols = src.cols;
     dst.dtype = src.dtype;
+    dst.format = src.format;
+    if (src.format == MatrixStorageFormat::Exl3Int8) {
+        dst.exl3_ka = src.exl3_ka;
+        dst.exl3_half = src.exl3_half;
+        dst.exl3_padded_rows = src.exl3_padded_rows;
+        dst.exl3_padded_cols = src.exl3_padded_cols;
+        const std::size_t t_bytes = src.exl3_trellis.size() * sizeof(std::uint16_t);
+        const std::size_t suh_bytes = src.exl3_suh.size() * sizeof(std::uint16_t);
+        const std::size_t svh_bytes = src.exl3_svh.size() * sizeof(std::uint16_t);
+        const std::size_t rb_bytes = src.exl3_row_blocks.size() * sizeof(quantization::exl3::RateBlock);
+        void* p_t = nullptr;
+        void* p_suh = nullptr;
+        void* p_svh = nullptr;
+        Status st = upload_buffer(arena, stream, src.exl3_trellis.data(), t_bytes, p_t);
+        if (!st.ok()) return st;
+        st = upload_buffer(arena, stream, src.exl3_suh.data(), suh_bytes, p_suh);
+        if (!st.ok()) return st;
+        st = upload_buffer(arena, stream, src.exl3_svh.data(), svh_bytes, p_svh);
+        if (!st.ok()) return st;
+        dst.exl3_trellis = static_cast<std::uint16_t*>(p_t);
+        dst.exl3_suh = static_cast<std::uint16_t*>(p_suh);
+        dst.exl3_svh = static_cast<std::uint16_t*>(p_svh);
+        dst.data = p_t;
+        if (!src.exl3_row_blocks.empty()) {
+            void* p_rb = nullptr;
+            st = upload_buffer(arena, stream, src.exl3_row_blocks.data(), rb_bytes, p_rb);
+            if (!st.ok()) return st;
+            dst.exl3_row_blocks = static_cast<quantization::exl3::RateBlock*>(p_rb);
+        }
+        dst.bytes = t_bytes + suh_bytes + svh_bytes + rb_bytes;
+        total_bytes += dst.bytes;
+        return Status::make_ok();
+    }
+    if (src.format == MatrixStorageFormat::Int8W32) {
+        const std::size_t c_bytes = src.int8_codes.size() * sizeof(std::int8_t);
+        const std::size_t s_bytes = src.int8_scales.size() * sizeof(std::uint16_t);
+        void* p_c = nullptr;
+        void* p_s = nullptr;
+        Status st = upload_buffer(arena, stream, src.int8_codes.data(), c_bytes, p_c);
+        if (!st.ok()) return st;
+        st = upload_buffer(arena, stream, src.int8_scales.data(), s_bytes, p_s);
+        if (!st.ok()) return st;
+        dst.int8_codes = static_cast<std::int8_t*>(p_c);
+        dst.int8_scales = static_cast<fp16_t*>(p_s);
+        dst.data = p_c;
+        dst.bytes = c_bytes + s_bytes;
+        total_bytes += dst.bytes;
+        return Status::make_ok();
+    }
     dst.bytes = src.bytes.size();
     total_bytes += dst.bytes;
     return upload_buffer(arena, stream, src.bytes.data(), src.bytes.size(), dst.data);
@@ -95,6 +146,47 @@ Status upload_mxfp4_plane(gpu::GpuArena& arena, hipStream_t stream, const Mxfp4E
         total_bytes += src.native.row_ref.size();
     } else {
         dst.row_ref = nullptr;
+    }
+    return Status::make_ok();
+}
+
+Status upload_exl3_plane(gpu::GpuArena& arena, hipStream_t stream, const Exl3ExpertPlaneHost& src, Exl3DeviceExpertPlane& dst, std::uint64_t& total_bytes) {
+    dst = Exl3DeviceExpertPlane{};
+    dst.num_experts = src.num_experts;
+    dst.out_features = src.out_features;
+    dst.in_features = src.in_features;
+    dst.padded_out = src.padded_out;
+    dst.padded_in = src.padded_in;
+    dst.ka = src.ka;
+    dst.half = src.half;
+    dst.trellis_batch_stride_bytes = src.trellis_batch_stride_bytes;
+    dst.suh_batch_stride_bytes = src.suh_batch_stride_bytes;
+    dst.svh_batch_stride_bytes = src.svh_batch_stride_bytes;
+
+    const std::size_t t_bytes = src.trellis.size() * sizeof(std::uint16_t);
+    const std::size_t suh_bytes = src.suh.size() * sizeof(std::uint16_t);
+    const std::size_t svh_bytes = src.svh.size() * sizeof(std::uint16_t);
+    void* p_t = nullptr;
+    void* p_suh = nullptr;
+    void* p_svh = nullptr;
+    Status st = upload_buffer(arena, stream, src.trellis.data(), t_bytes, p_t);
+    if (!st.ok()) return st;
+    st = upload_buffer(arena, stream, src.suh.data(), suh_bytes, p_suh);
+    if (!st.ok()) return st;
+    st = upload_buffer(arena, stream, src.svh.data(), svh_bytes, p_svh);
+    if (!st.ok()) return st;
+    dst.trellis = static_cast<std::uint16_t*>(p_t);
+    dst.suh = static_cast<std::uint16_t*>(p_suh);
+    dst.svh = static_cast<std::uint16_t*>(p_svh);
+    total_bytes += t_bytes + suh_bytes + svh_bytes;
+
+    if (!src.expert_rates.empty()) {
+        const std::size_t rb_bytes = src.expert_rates.size() * sizeof(quantization::exl3::RateBlock);
+        void* p_rb = nullptr;
+        st = upload_buffer(arena, stream, src.expert_rates.data(), rb_bytes, p_rb);
+        if (!st.ok()) return st;
+        dst.expert_rates = static_cast<quantization::exl3::RateBlock*>(p_rb);
+        total_bytes += rb_bytes;
     }
     return Status::make_ok();
 }
@@ -304,24 +396,72 @@ Status allocate_workspace(
         st = alloc_i(group_rows_total, ws.moe_w1_row_index); if (!st.ok()) return st;
         st = alloc_i(M * K, ws.moe_token_slot_row); if (!st.ok()) return st;
 
-        const std::uint32_t k1_padded = round_up_u32(static_cast<std::uint32_t>(LD), 128u);
-        const std::uint32_t k2_padded = round_up_u32(static_cast<std::uint32_t>(FE), 128u);
-        ws.mxfp4_w1_code_stride = round_up_u32(k1_padded, 128u);
-        ws.mxfp4_w1_scale_stride = round_up_u32(k1_padded / 128u, 4u) * sizeof(float);
-        ws.mxfp4_w2_code_stride = round_up_u32(k2_padded, 128u);
-        ws.mxfp4_w2_scale_stride = round_up_u32(k2_padded / 128u, 4u) * sizeof(float);
-        const std::uint32_t max_code_stride = std::max(ws.mxfp4_w1_code_stride, ws.mxfp4_w2_code_stride);
-        const std::uint32_t max_scale_stride = std::max(ws.mxfp4_w1_scale_stride, ws.mxfp4_w2_scale_stride);
+        if (cfg.routed_expert_format == RoutedExpertFormat::Mxfp4) {
+            const std::uint32_t k1_padded = round_up_u32(static_cast<std::uint32_t>(LD), 128u);
+            const std::uint32_t k2_padded = round_up_u32(static_cast<std::uint32_t>(FE), 128u);
+            ws.mxfp4_w1_code_stride = round_up_u32(k1_padded, 128u);
+            ws.mxfp4_w1_scale_stride = round_up_u32(k1_padded / 128u, 4u) * sizeof(float);
+            ws.mxfp4_w2_code_stride = round_up_u32(k2_padded, 128u);
+            ws.mxfp4_w2_scale_stride = round_up_u32(k2_padded / 128u, 4u) * sizeof(float);
+            const std::uint32_t max_code_stride = std::max(ws.mxfp4_w1_code_stride, ws.mxfp4_w2_code_stride);
+            const std::uint32_t max_scale_stride = std::max(ws.mxfp4_w1_scale_stride, ws.mxfp4_w2_scale_stride);
 
-        auto ac = alloc_typed<std::uint8_t>(arena, group_rows_total * max_code_stride);
-        if (!ac.ok()) return ac.status();
-        ws.mxfp4_act_codes = ac.value();
-        auto as = alloc_typed<float>(arena, group_rows_total * (max_scale_stride / sizeof(float)));
-        if (!as.ok()) return as.status();
-        ws.mxfp4_act_scales = as.value();
+            auto ac = alloc_typed<std::uint8_t>(arena, group_rows_total * max_code_stride);
+            if (!ac.ok()) return ac.status();
+            ws.mxfp4_act_codes = ac.value();
+            auto as = alloc_typed<float>(arena, group_rows_total * (max_scale_stride / sizeof(float)));
+            if (!as.ok()) return as.status();
+            ws.mxfp4_act_scales = as.value();
+        }
 
         st = alloc_b(group_rows_total * FE, ws.moe_w1_out); if (!st.ok()) return st;
         st = alloc_b(group_rows_total * LD, ws.moe_w2_out); if (!st.ok()) return st;
+    }
+
+    if (cfg.exl3.detected || cfg.routed_expert_format == RoutedExpertFormat::Exl3Int8) {
+        std::uint32_t max_k = round_up_u32(cfg.dim, 128u);
+        std::uint32_t max_n = round_up_u32(cfg.dim, 128u);
+        max_k = std::max(max_k, round_up_u32(tp.local_dense_hidden, 128u));
+        max_n = std::max(max_n, round_up_u32(tp.local_dense_hidden, 128u));
+        if (cfg.gdp.enabled) {
+            const std::uint32_t qd = tp.local_gdp_qk_heads * cfg.gdp.qk_head_dim;
+            const std::uint32_t kd = qd * cfg.gdp.num_householder;
+            const std::uint32_t od = tp.local_gdp_v_heads * cfg.gdp.v_head_dim;
+            const std::uint32_t vd = od * cfg.gdp.num_householder;
+            max_k = std::max(max_k, round_up_u32(od, 128u));
+            max_n = std::max(max_n, round_up_u32(std::max({qd, kd, vd, od}), 128u));
+        }
+        if (cfg.num_attn_layers > 0u) {
+            const std::uint32_t qd = tp.local_attn_heads * cfg.head_dim;
+            const std::uint32_t kvd = tp.local_attn_kv_heads * cfg.head_dim;
+            max_k = std::max(max_k, round_up_u32(qd, 128u));
+            max_n = std::max(max_n, round_up_u32(std::max(qd, kvd), 128u));
+            if (cfg.dsa.enabled) {
+                max_n = std::max(max_n, round_up_u32(cfg.dsa.n_heads * cfg.dsa.head_dim, 128u));
+            }
+        }
+        if (cfg.moe.enabled) {
+            max_k = std::max(max_k, round_up_u32(tp.local_shared_hidden, 128u));
+            max_k = std::max(max_k, round_up_u32(cfg.moe.expert_latent_dim, 128u));
+            max_n = std::max(max_n, round_up_u32(tp.local_shared_hidden, 128u));
+            max_n = std::max(max_n, round_up_u32(cfg.moe.expert_latent_dim, 128u));
+        }
+        ws.exl3_max_k = max_k;
+        auto ec = alloc_typed<std::int8_t>(arena, M * max_k);
+        if (!ec.ok()) return ec.status();
+        ws.exl3_act_codes = ec.value();
+        auto es = alloc_typed<float>(arena, M * (max_k / 128u));
+        if (!es.ok()) return es.status();
+        ws.exl3_act_scales = es.value();
+
+        std::size_t yp_floats = M * max_n * 4u;
+        if (cfg.exl3.lm_head_format == MatrixStorageFormat::Exl3Int8) {
+            yp_floats = std::max<std::size_t>(yp_floats, round_up_u32(tp.local_vocab_size, 128u));
+        }
+        ws.exl3_yprime_floats = yp_floats;
+        auto yp = alloc_typed<float>(arena, yp_floats);
+        if (!yp.ok()) return yp.status();
+        ws.exl3_yprime = yp.value();
     }
 
     st = alloc_i(M, ws.token_ids); if (!st.ok()) return st;
@@ -331,6 +471,20 @@ Status allocate_workspace(
     st = alloc_f(M, ws.tp_argmax_vals); if (!st.ok()) return st;
     st = alloc_i(M, ws.tp_argmax_ids); if (!st.ok()) return st;
     return Status::make_ok();
+}
+
+std::size_t estimate_exl3_matrix_bytes(std::size_t rows, std::size_t cols, float bpw) noexcept {
+    if (bpw <= 0.0f || bpw >= 16.0f) return rows * cols * 2u;
+    const std::size_t np = align_up(rows, 128u);
+    const std::size_t kp = align_up(cols, 128u);
+    const std::size_t rate_x2 = static_cast<std::size_t>(std::max(2.0f, std::round(bpw * 2.0f)));
+    const std::size_t trellis_bytes = (kp / 16u) * (np / 16u) * (8u * rate_x2) * 2u;
+    const std::size_t scale_bytes = (kp + np) * 2u;
+    return trellis_bytes + scale_bytes;
+}
+
+std::size_t estimate_int8_w32_matrix_bytes(std::size_t rows, std::size_t cols) noexcept {
+    return rows * cols + rows * (cols / 32u) * 2u;
 }
 
 }
@@ -343,8 +497,28 @@ std::size_t estimate_rank_vram_bytes(
     bool force_bf16_kv) {
     std::size_t bytes = 0u;
     const std::size_t D = config.dim;
-    bytes += static_cast<std::size_t>(config.vocab_size) * D * 2u;
-    bytes += static_cast<std::size_t>(tp.local_vocab_size) * D * 2u;
+    const bool is_exl3 = config.exl3.detected || config.routed_expert_format == RoutedExpertFormat::Exl3Int8;
+    const float trunk_bpw = (is_exl3 && config.exl3.trunk_bpw > 0.0f) ? config.exl3.trunk_bpw : (is_exl3 ? 6.0f : 16.0f);
+    const float w1_bpw = (is_exl3 && config.exl3.routed_w1_bpw > 0.0f) ? config.exl3.routed_w1_bpw : 4.0f;
+    const float w2_bpw = (is_exl3 && config.exl3.routed_w2_bpw > 0.0f) ? config.exl3.routed_w2_bpw : w1_bpw;
+
+    if (config.exl3.embed_format == MatrixStorageFormat::Int8W32) {
+        bytes += estimate_int8_w32_matrix_bytes(config.vocab_size, D);
+    } else {
+        bytes += static_cast<std::size_t>(config.vocab_size) * D * 2u;
+    }
+    if (config.exl3.lm_head_format == MatrixStorageFormat::Int8W32) {
+        bytes += estimate_int8_w32_matrix_bytes(tp.local_vocab_size, D);
+    } else if (config.exl3.lm_head_format == MatrixStorageFormat::Exl3Int8) {
+        const float h_bpw = config.exl3.lm_head_exl3_bpw > 0.0f ? config.exl3.lm_head_exl3_bpw : trunk_bpw;
+        bytes += estimate_exl3_matrix_bytes(tp.local_vocab_size, D, h_bpw);
+    } else {
+        bytes += static_cast<std::size_t>(tp.local_vocab_size) * D * 2u;
+    }
+
+    auto trunk_mat = [&](std::size_t rows, std::size_t cols) -> std::size_t {
+        return is_exl3 ? estimate_exl3_matrix_bytes(rows, cols, trunk_bpw) : (rows * cols * 2u);
+    };
 
     for (const auto& b : config.blocks) {
         if (b.mixer == MixerKind::Gdp) {
@@ -352,29 +526,39 @@ std::size_t estimate_rank_vram_bytes(
             const std::size_t kd = qd * config.gdp.num_householder;
             const std::size_t od = static_cast<std::size_t>(tp.local_gdp_v_heads) * config.gdp.v_head_dim;
             const std::size_t vd = od * config.gdp.num_householder;
-            bytes += (qd + kd + vd + od + od) * D * 2u;
-            bytes += (qd + kd + vd) * config.gdp.conv_kernel_size * 2u;
-            bytes += tp.local_gdp_v_heads * (1u + config.gdp.num_householder) * D * 2u;
-            bytes += od * 2u + tp.local_gdp_v_heads * 8u;
+            bytes += trunk_mat(qd, D) + trunk_mat(kd, D) + trunk_mat(vd, D) + trunk_mat(od, D) + trunk_mat(D, od);
+            bytes += (static_cast<std::size_t>(tp.local_gdp_v_heads) * (1u + config.gdp.num_householder) * D +
+                      (qd + kd + vd) * config.gdp.conv_kernel_size + od) * 2u;
+            bytes += static_cast<std::size_t>(tp.local_gdp_v_heads) * 8u;
         } else if (b.mixer == MixerKind::SparseMqa) {
             const std::size_t qd = static_cast<std::size_t>(tp.local_attn_heads) * config.head_dim;
             const std::size_t kvd = static_cast<std::size_t>(tp.local_attn_kv_heads) * config.head_dim;
-            bytes += (2u * qd + 2u * kvd) * D * 2u;
+            bytes += trunk_mat(qd, D) + trunk_mat(kvd, D) + trunk_mat(kvd, D) + trunk_mat(D, qd);
             if (b.has_dsa_indexer) {
-                bytes += (static_cast<std::size_t>(config.dsa.n_heads) * config.dsa.head_dim +
-                          config.dsa.head_dim + config.dsa.n_heads) * D * 2u;
+                const std::size_t iq = static_cast<std::size_t>(config.dsa.n_heads) * config.dsa.head_dim;
+                bytes += (is_exl3 && !config.exl3.dsa_wq_b_bf16) ? trunk_mat(iq, D) : (iq * D * 2u);
+                bytes += (static_cast<std::size_t>(config.dsa.head_dim) + config.dsa.n_heads) * D * 2u;
                 bytes += (D + config.dsa.head_dim) * 4u;
             }
         }
         if (b.ffn == FfnKind::Dense) {
-            bytes += 2u * tp.local_dense_hidden * D * 2u;
+            bytes += trunk_mat(tp.local_dense_hidden, D) + trunk_mat(D, tp.local_dense_hidden);
         } else if (b.ffn == FfnKind::LatentMoE || b.ffn == FfnKind::LatentShortcutMoE) {
             const std::size_t LD = config.moe.expert_latent_dim;
             const std::size_t FE = tp.local_expert_hidden;
             const std::size_t E = config.moe.num_experts;
-            bytes += 2u * LD * D * 2u + 2u * tp.local_shared_hidden * D * 2u + E * D * 2u;
-            bytes += E * (FE * (LD / 2u + LD / 32u) + LD * (FE / 2u + FE / 32u));
-            bytes += E * (FE + LD);
+            bytes += (is_exl3 && !config.exl3.latent_bf16)
+                ? (trunk_mat(LD, D) + trunk_mat(D, LD))
+                : (2u * LD * D * 2u);
+            bytes += trunk_mat(tp.local_shared_hidden, D) + trunk_mat(D, tp.local_shared_hidden);
+            bytes += E * D * 2u;
+            if (is_exl3) {
+                bytes += E * (estimate_exl3_matrix_bytes(FE, LD, w1_bpw) +
+                              estimate_exl3_matrix_bytes(LD, FE, w2_bpw));
+            } else {
+                bytes += E * (FE * (LD / 2u + LD / 32u) + LD * (FE / 2u + FE / 32u));
+                bytes += E * (FE + LD);
+            }
         }
     }
 
@@ -400,6 +584,10 @@ std::size_t estimate_rank_vram_bytes(
          static_cast<std::size_t>(std::max(1u, config.moe.num_experts_per_tok)) * 16u *
              (tp.local_expert_hidden * 2u + config.moe.expert_latent_dim * 4u + 512u));
     bytes += ws_est;
+    if (is_exl3) {
+        bytes += static_cast<std::size_t>(max_batch_rows) *
+                 std::max<std::size_t>(D, tp.local_dense_hidden) * 4u * sizeof(float);
+    }
     return align_up(bytes + (bytes / 64u) + 192u * 1024u * 1024u, 1024u * 1024u);
 }
 
@@ -508,6 +696,7 @@ Result<std::unique_ptr<Residency>> Residency::load(
         }
         const RankCheckpoint& ckpt = ckpt_res.value();
         if (r == 0u) {
+            res->config = ckpt.config;
             res->load_stats = ckpt.stats;
         }
 
@@ -606,14 +795,19 @@ Result<std::unique_ptr<Residency>> Residency::load(
                 st = upload_matrix(*rr.arena, rr.stream, hb.moe.shared_w1, db.moe.shared_w1, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
                 st = upload_matrix(*rr.arena, rr.stream, hb.moe.shared_w2, db.moe.shared_w2, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
                 db.moe.routed.format = hb.moe.routed.format;
-                st = upload_mxfp4_plane(*rr.arena, rr.stream, hb.moe.routed.w1_mxfp4, db.moe.routed.w1_mxfp4, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
-                st = upload_mxfp4_plane(*rr.arena, rr.stream, hb.moe.routed.w2_mxfp4, db.moe.routed.w2_mxfp4, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                if (hb.moe.routed.format == RoutedExpertFormat::Exl3Int8) {
+                    st = upload_exl3_plane(*rr.arena, rr.stream, hb.moe.routed.w1_exl3, db.moe.routed.w1_exl3, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    st = upload_exl3_plane(*rr.arena, rr.stream, hb.moe.routed.w2_exl3, db.moe.routed.w2_exl3, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                } else {
+                    st = upload_mxfp4_plane(*rr.arena, rr.stream, hb.moe.routed.w1_mxfp4, db.moe.routed.w1_mxfp4, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    st = upload_mxfp4_plane(*rr.arena, rr.stream, hb.moe.routed.w2_mxfp4, db.moe.routed.w2_mxfp4, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                }
             }
         }
 
-        st = allocate_state_pool(cfg, tp, *rr.arena, options.max_seq_len, options.force_bf16_kv, rr.state);
+        st = allocate_state_pool(ckpt.config, tp, *rr.arena, options.max_seq_len, options.force_bf16_kv, rr.state);
         if (!st.ok()) { (void)res->shutdown(); return st; }
-        st = allocate_workspace(cfg, tp, *rr.arena, options.max_seq_len, options.max_batch_rows, rr.ws);
+        st = allocate_workspace(ckpt.config, tp, *rr.arena, options.max_seq_len, options.max_batch_rows, rr.ws);
         if (!st.ok()) { (void)res->shutdown(); return st; }
 
         if (tp_size > 1u) {

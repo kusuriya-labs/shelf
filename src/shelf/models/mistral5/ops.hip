@@ -1,7 +1,11 @@
 #include <shelf/models/mistral5/ops.h>
 
+#include <shelf/kernels/fused/exl3/rotate_quantize.h>
 #include <shelf/kernels/optimized/linear/bf16.h>
+#include <shelf/kernels/optimized/linear/exl3_mul24.h>
+#include <shelf/kernels/optimized/linear/lm_head_int8.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -63,6 +67,27 @@ __global__ void __launch_bounds__(256) mistral5_embed_replicate_kernel(
     if (d >= dim) return;
     const std::int32_t tid = token_ids[row];
     const float val = bf16_to_f32_dev(tok_embeddings[static_cast<std::size_t>(tid) * dim + d]);
+    float* dst = residual_streams + static_cast<std::size_t>(row) * num_streams * dim;
+    for (std::uint32_t s = 0u; s < num_streams; ++s) {
+        dst[static_cast<std::size_t>(s) * dim + d] = val;
+    }
+}
+
+__global__ void __launch_bounds__(256) mistral5_embed_int8_w32_replicate_kernel(
+    const std::int8_t* __restrict__ codes,
+    const fp16_t* __restrict__ scales,
+    const std::int32_t* __restrict__ token_ids,
+    float* __restrict__ residual_streams,
+    std::uint32_t dim,
+    std::uint32_t num_streams) {
+    const std::uint32_t row = blockIdx.y;
+    const std::uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= dim) return;
+    const std::int32_t tid = token_ids[row];
+    const std::size_t code_idx = static_cast<std::size_t>(tid) * dim + d;
+    const std::size_t scale_idx = static_cast<std::size_t>(tid) * (dim >> 5u) + (d >> 5u);
+    const float sc = static_cast<float>(scales[scale_idx].value);
+    const float val = static_cast<float>(codes[code_idx]) * sc;
     float* dst = residual_streams + static_cast<std::size_t>(row) * num_streams * dim;
     for (std::uint32_t s = 0u; s < num_streams; ++s) {
         dst[static_cast<std::size_t>(s) * dim + d] = val;
@@ -322,6 +347,24 @@ hipError_t launch_embed_replicate(
     return hipGetLastError();
 }
 
+hipError_t launch_embed_int8_w32_replicate(
+    const std::int8_t* codes,
+    const fp16_t* scales,
+    const std::int32_t* token_ids,
+    float* residual_streams,
+    std::uint32_t rows,
+    std::uint32_t dim,
+    std::uint32_t num_streams,
+    hipStream_t stream) {
+    if (rows == 0u || dim == 0u) return hipSuccess;
+    if ((dim % 32u) != 0u) return hipErrorInvalidValue;
+    const dim3 grid((dim + 255u) / 256u, rows, 1u);
+    hipLaunchKernelGGL(
+        mistral5_embed_int8_w32_replicate_kernel, grid, dim3(256u), 0u, stream,
+        codes, scales, token_ids, residual_streams, dim, num_streams);
+    return hipGetLastError();
+}
+
 hipError_t launch_wr_read_rms(
     const float* residual_streams,
     const float* read_logit,
@@ -451,6 +494,80 @@ hipError_t launch_bf16_linear(
         mistral5_bf16_linear_generic_kernel, grid, dim3(256u), 0u, stream,
         weight, input, output, output_f32 ? 1u : 0u, out_features, in_features);
     return hipGetLastError();
+}
+
+hipError_t launch_linear_matrix(
+    const DeviceMatrix& mat,
+    const bf16_t* input,
+    void* output,
+    bool output_f32,
+    std::uint32_t rows,
+    RankWorkspace& ws,
+    hipStream_t stream) {
+    if (rows == 0u || mat.rows == 0u || mat.cols == 0u) return hipSuccess;
+    if (mat.format == MatrixStorageFormat::Bf16) {
+        return launch_bf16_linear(
+            static_cast<const bf16_t*>(mat.data), input, output, output_f32,
+            rows, mat.rows, mat.cols, stream);
+    }
+    if (mat.format == MatrixStorageFormat::Int8W32) {
+        return kernel::launch_linear_int8_w32(
+            input, mat.cols,
+            reinterpret_cast<const std::uint8_t*>(mat.int8_codes),
+            mat.int8_scales,
+            output, mat.rows,
+            output_f32 ? kernel::Int8W32GemmOutputDType::F32 : kernel::Int8W32GemmOutputDType::BF16,
+            rows, mat.rows, mat.cols, stream, rows > 16u);
+    }
+    if (mat.format == MatrixStorageFormat::Exl3Int8) {
+        const std::uint32_t k = mat.exl3_padded_cols;
+        const std::uint32_t n = mat.exl3_padded_rows;
+        if (k != mat.cols || n != mat.rows || (k % 128u) != 0u || (n % 128u) != 0u) {
+            return hipErrorNotSupported;
+        }
+        if (ws.exl3_act_codes == nullptr || ws.exl3_act_scales == nullptr ||
+            ws.exl3_yprime == nullptr || k > ws.exl3_max_k || ws.exl3_yprime_floats < n) {
+            return hipErrorInvalidValue;
+        }
+        const std::uint32_t scale_stride_bytes = (k / 128u) * sizeof(float);
+        hipError_t err = kernel::launch_exl3_mul24_rotate_quantize(
+            input, mat.cols, mat.exl3_suh,
+            ws.exl3_act_codes, ws.exl3_act_scales,
+            rows, k, k, scale_stride_bytes, stream);
+        if (err != hipSuccess) return err;
+
+        const std::uint32_t scratch_rows = static_cast<std::uint32_t>(ws.exl3_yprime_floats / n);
+        const std::size_t out_elem_bytes = output_f32 ? sizeof(float) : sizeof(bf16_t);
+        const auto out_dtype = output_f32 ? kernel::Exl3OutputDType::F32 : kernel::Exl3OutputDType::BF16;
+
+        for (std::uint32_t r0 = 0u; r0 < rows; r0 += scratch_rows) {
+            const std::uint32_t chunk = std::min(rows - r0, scratch_rows);
+            const std::uint32_t splits = mat.exl3_row_blocks != nullptr
+                ? 1u
+                : kernel::exl3_mul24_gemm_splits(chunk, n, k, scratch_rows, mat.exl3_ka);
+            const std::int8_t* c_ptr = ws.exl3_act_codes + static_cast<std::size_t>(r0) * k;
+            const float* s_ptr = ws.exl3_act_scales + static_cast<std::size_t>(r0) * (k / 128u);
+            void* o_ptr = static_cast<std::uint8_t*>(output) +
+                          static_cast<std::size_t>(r0) * mat.rows * out_elem_bytes;
+
+            err = kernel::launch_exl3_mul24_gemm(
+                c_ptr, s_ptr, k, scale_stride_bytes,
+                mat.exl3_trellis,
+                mat.exl3_row_blocks != nullptr ? 0u : mat.exl3_ka,
+                ws.exl3_yprime, chunk, n, k, splits, stream,
+                nullptr,
+                mat.exl3_row_blocks != nullptr ? false : mat.exl3_half,
+                mat.exl3_row_blocks);
+            if (err != hipSuccess) return err;
+
+            err = kernel::launch_exl3_mul24_rotate_out(
+                ws.exl3_yprime, mat.exl3_svh, o_ptr, out_dtype,
+                chunk, n, mat.rows, splits, stream);
+            if (err != hipSuccess) return err;
+        }
+        return hipSuccess;
+    }
+    return hipErrorNotSupported;
 }
 
 hipError_t launch_argmax_f32(

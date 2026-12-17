@@ -90,6 +90,24 @@ void dsa_scores_and_topk(
     std::vector<std::int32_t>& out_topk_indices,
     std::vector<std::uint32_t>& out_topk_counts);
 
+void fwht128_cpu(float* v) noexcept;
+
+bool dequantize_exl3_matrix_cpu(
+    const HostMatrix& mat,
+    std::vector<float>& out);
+
+bool dequantize_exl3_expert_matrix_cpu(
+    const Exl3ExpertPlaneHost& plane,
+    std::uint32_t expert_id,
+    std::vector<float>& out);
+
+bool exl3_linear_cpu(
+    const HostMatrix& mat,
+    const float* input,
+    float* output,
+    std::uint32_t rows,
+    bool bf16_out);
+
 Result<std::vector<float>> forward_sharded_cpu(
     const std::vector<RankCheckpoint>& ranks,
     std::span<const std::int32_t> token_ids,

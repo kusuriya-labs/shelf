@@ -1,5 +1,6 @@
 #include <shelf/models/mistral5/moe.h>
 
+#include <shelf/kernels/fused/exl3/decode.h>
 #include <shelf/kernels/optimized/activation_quantize.h>
 #include <shelf/kernels/optimized/linear/mxfp4.h>
 #include <shelf/models/mistral5/ops.h>
@@ -398,6 +399,100 @@ hipError_t launch_moe_routed_mxfp4_forward(
         err = hipGetLastError();
         if (err != hipSuccess) return err;
     }
+
+    const dim3 cgrid((latent_dim + 255u) / 256u, rows, 1u);
+    hipLaunchKernelGGL(
+        mistral5_moe_weighted_combine_kernel, cgrid, dim3(256u), 0u, stream,
+        ws.moe_w2_out, ws.moe_token_slot_row, topk_weights, latent_acc, topk, latent_dim);
+    return hipGetLastError();
+}
+
+hipError_t launch_moe_routed_exl3_forward(
+    const Exl3DeviceExpertPlane& w1,
+    const Exl3DeviceExpertPlane& w2,
+    const bf16_t* latent_in,
+    const std::int32_t* topk_ids,
+    const float* topk_weights,
+    bf16_t* latent_acc,
+    RankWorkspace& ws,
+    std::uint32_t rows,
+    std::uint32_t topk,
+    std::uint32_t latent_dim,
+    std::uint32_t local_expert_hidden,
+    float clamp_scale,
+    hipStream_t stream) {
+    if (rows == 0u || topk == 0u) return hipSuccess;
+    if (w1.padded_out != local_expert_hidden || w1.padded_in != latent_dim ||
+        w2.padded_out != latent_dim || w2.padded_in != local_expert_hidden) {
+        return hipErrorNotSupported;
+    }
+    const std::uint32_t group_cap = rows * topk;
+    const std::uint32_t group_rows_total = group_cap * 16u;
+
+    hipLaunchKernelGGL(
+        mistral5_moe_build_groups_kernel, dim3(1u), dim3(32u), 0u, stream,
+        topk_ids, ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
+        ws.moe_w1_row_index, ws.moe_token_slot_row, rows, topk, group_cap);
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) return err;
+
+    kernel::Exl3GroupedArgs args1{};
+    args1.nmajor = false;
+    args1.trellis = w1.trellis;
+    args1.suh = w1.suh;
+    args1.svh = w1.svh;
+    args1.input = latent_in;
+    args1.output = ws.moe_w1_out;
+    args1.out_features = w1.padded_out;
+    args1.k = w1.padded_in;
+    args1.input_row_stride = latent_dim;
+    args1.output_row_stride = local_expert_hidden;
+    args1.output_dtype = 0u;
+    args1.ka = w1.expert_rates != nullptr ? 0u : w1.ka;
+    args1.half = w1.expert_rates != nullptr ? 0u : (w1.half ? 1u : 0u);
+    args1.trellis_batch_stride = w1.expert_rates != nullptr ? 0u : w1.trellis_batch_stride_bytes;
+    args1.suh_batch_stride = w1.suh_batch_stride_bytes;
+    args1.svh_batch_stride = w1.svh_batch_stride_bytes;
+    args1.group_expert = ws.moe_group_expert;
+    args1.group_rows = ws.moe_group_rows;
+    args1.group_count = ws.moe_group_count;
+    args1.row_token = ws.moe_w1_row_index;
+    args1.group_capacity = group_cap;
+    args1.expert_rates = w1.expert_rates;
+    err = kernel::launch_gemm_exl3_int8_grouped(args1, stream);
+    if (err != hipSuccess) return err;
+
+    err = launch_clamped_relu2_bf16(
+        ws.moe_w1_out, ws.moe_w1_out,
+        static_cast<std::uint64_t>(group_rows_total) * local_expert_hidden,
+        clamp_scale, stream);
+    if (err != hipSuccess) return err;
+
+    kernel::Exl3GroupedArgs args2{};
+    args2.nmajor = false;
+    args2.trellis = w2.trellis;
+    args2.suh = w2.suh;
+    args2.svh = w2.svh;
+    args2.input = ws.moe_w1_out;
+    args2.output = ws.moe_w2_out;
+    args2.out_features = w2.padded_out;
+    args2.k = w2.padded_in;
+    args2.input_row_stride = local_expert_hidden;
+    args2.output_row_stride = latent_dim;
+    args2.output_dtype = 0u;
+    args2.ka = w2.expert_rates != nullptr ? 0u : w2.ka;
+    args2.half = w2.expert_rates != nullptr ? 0u : (w2.half ? 1u : 0u);
+    args2.trellis_batch_stride = w2.expert_rates != nullptr ? 0u : w2.trellis_batch_stride_bytes;
+    args2.suh_batch_stride = w2.suh_batch_stride_bytes;
+    args2.svh_batch_stride = w2.svh_batch_stride_bytes;
+    args2.group_expert = ws.moe_group_expert;
+    args2.group_rows = ws.moe_group_rows;
+    args2.group_count = ws.moe_group_count;
+    args2.row_token = nullptr;
+    args2.group_capacity = group_cap;
+    args2.expert_rates = w2.expert_rates;
+    err = kernel::launch_gemm_exl3_int8_grouped(args2, stream);
+    if (err != hipSuccess) return err;
 
     const dim3 cgrid((latent_dim + 255u) / 256u, rows, 1u);
     hipLaunchKernelGGL(

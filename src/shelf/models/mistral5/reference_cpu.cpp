@@ -1,5 +1,7 @@
 #include <shelf/models/mistral5/reference_cpu.h>
 
+#include <shelf/quantization/exl3/exl3.h>
+#include <shelf/quantization/exl3/exl3_int8.h>
 #include <shelf/quantization/mxfp4/mxfp4.h>
 
 #include <algorithm>
@@ -33,8 +35,25 @@ std::vector<float> decode_host_vec(const HostVector& v) {
 }
 
 std::vector<float> decode_host_mat(const HostMatrix& m) {
+    if (m.format == MatrixStorageFormat::Exl3Int8) {
+        std::vector<float> out;
+        (void)dequantize_exl3_matrix_cpu(m, out);
+        return out;
+    }
     const std::size_t n = static_cast<std::size_t>(m.rows) * m.cols;
     std::vector<float> out(n, 0.0f);
+    if (m.format == MatrixStorageFormat::Int8W32) {
+        const std::uint32_t scale_cols = m.cols / 32u;
+        for (std::uint32_t r = 0u; r < m.rows; ++r) {
+            for (std::uint32_t c = 0u; c < m.cols; ++c) {
+                const float sc = quantization::exl3::f32_from_f16_bits(
+                    m.int8_scales[static_cast<std::size_t>(r) * scale_cols + (c >> 5u)]);
+                out[static_cast<std::size_t>(r) * m.cols + c] =
+                    static_cast<float>(m.int8_codes[static_cast<std::size_t>(r) * m.cols + c]) * sc;
+            }
+        }
+        return out;
+    }
     if (m.dtype == io::SType::F32) {
         std::memcpy(out.data(), m.bytes.data(), n * sizeof(float));
     } else {
@@ -44,6 +63,95 @@ std::vector<float> decode_host_mat(const HostMatrix& m) {
         }
     }
     return out;
+}
+
+bool decode_exl3_inner_q(
+    const std::uint16_t* trellis,
+    bool nmajor,
+    std::uint32_t k_pad,
+    std::uint32_t n_pad,
+    std::uint32_t rate_x2,
+    const std::vector<quantization::exl3::RateBlock>* row_blocks,
+    std::vector<std::int8_t>& out_q) {
+    if (trellis == nullptr || k_pad == 0u || n_pad == 0u || (k_pad % 128u) != 0u || (n_pad % 128u) != 0u) {
+        return false;
+    }
+    out_q.assign(static_cast<std::size_t>(n_pad) * k_pad, 0);
+    if (row_blocks != nullptr && !row_blocks->empty()) {
+        return quantization::exl3::exl3_decode_int8_row_blocks(
+            trellis, k_pad, n_pad, row_blocks->data(), row_blocks->size(),
+            row_blocks->back().word_offset, out_q.data(), 1u);
+    }
+    if (!quantization::exl3::exl3_valid_rate_x2(rate_x2)) return false;
+    const std::uint64_t kt = k_pad / 16u;
+    const std::uint64_t nt = n_pad / 16u;
+    if (!nmajor) {
+        return quantization::exl3::exl3_decode_int8_rate_x2(trellis, kt, nt, rate_x2, out_q.data(), 1u);
+    }
+    // Transpose N-major [nt][kt][words] back to canonical K-major [kt][nt][words] for single-source decode.
+    const std::uint32_t words = 8u * rate_x2;
+    std::vector<std::uint16_t> kmajor(static_cast<std::size_t>(kt) * nt * words);
+    const std::size_t tile_bytes = static_cast<std::size_t>(words) * sizeof(std::uint16_t);
+    for (std::uint64_t c = 0u; c < nt; ++c) {
+        for (std::uint64_t a = 0u; a < kt; ++a) {
+            std::memcpy(
+                kmajor.data() + (a * nt + c) * words,
+                trellis + (c * kt + a) * words,
+                tile_bytes);
+        }
+    }
+    return quantization::exl3::exl3_decode_int8_rate_x2(kmajor.data(), kt, nt, rate_x2, out_q.data(), 1u);
+}
+
+void apply_exl3_hadamard_to_weight(
+    const std::int8_t* q,
+    const std::uint16_t* suh,
+    const std::uint16_t* svh,
+    std::uint32_t n_pad,
+    std::uint32_t k_pad,
+    std::uint32_t n_out,
+    std::uint32_t k_in,
+    std::vector<float>& out) {
+    // W_orig = diag(svh) * H128_N * (q * S_FIX) * H128_K * diag(suh)
+    std::vector<float> tmp(static_cast<std::size_t>(n_pad) * k_pad, 0.0f);
+    for (std::size_t i = 0u; i < tmp.size(); ++i) {
+        tmp[i] = static_cast<float>(q[i]) * quantization::exl3::kExl3Int8GridStep;
+    }
+    std::vector<float> suh_f(k_pad, 0.0f);
+    std::vector<float> svh_f(n_pad, 0.0f);
+    for (std::uint32_t c = 0u; c < k_pad; ++c) suh_f[c] = quantization::exl3::f32_from_f16_bits(suh[c]);
+    for (std::uint32_t r = 0u; r < n_pad; ++r) svh_f[r] = quantization::exl3::f32_from_f16_bits(svh[r]);
+
+    // Row-wise H128_K then * suh
+    for (std::uint32_t r = 0u; r < n_pad; ++r) {
+        float* row = tmp.data() + static_cast<std::size_t>(r) * k_pad;
+        for (std::uint32_t g = 0u; g < k_pad; g += 128u) {
+            fwht128_cpu(row + g);
+        }
+        for (std::uint32_t c = 0u; c < k_pad; ++c) {
+            row[c] *= suh_f[c];
+        }
+    }
+    // Col-wise H128_N then * svh
+    std::vector<float> col_buf(128u, 0.0f);
+    for (std::uint32_t c = 0u; c < k_in; ++c) {
+        for (std::uint32_t g = 0u; g < n_pad; g += 128u) {
+            for (std::uint32_t i = 0u; i < 128u; ++i) {
+                col_buf[i] = tmp[static_cast<std::size_t>(g + i) * k_pad + c];
+            }
+            fwht128_cpu(col_buf.data());
+            for (std::uint32_t i = 0u; i < 128u; ++i) {
+                tmp[static_cast<std::size_t>(g + i) * k_pad + c] = col_buf[i] * svh_f[g + i];
+            }
+        }
+    }
+    out.resize(static_cast<std::size_t>(n_out) * k_in);
+    for (std::uint32_t r = 0u; r < n_out; ++r) {
+        std::memcpy(
+            out.data() + static_cast<std::size_t>(r) * k_in,
+            tmp.data() + static_cast<std::size_t>(r) * k_pad,
+            static_cast<std::size_t>(k_in) * sizeof(float));
+    }
 }
 
 void matmul_f32(
@@ -259,6 +367,116 @@ std::uint16_t f32_to_bf16_bits(float x) noexcept {
 
 float bf16_roundtrip(float x) noexcept {
     return bf16_bits_to_f32(f32_to_bf16_bits(x));
+}
+
+void fwht128_cpu(float* v) noexcept {
+    for (std::uint32_t h = 1u; h < 128u; h <<= 1u) {
+        for (std::uint32_t i = 0u; i < 128u; i += (h << 1u)) {
+            for (std::uint32_t j = i; j < i + h; ++j) {
+                const float a = v[j];
+                const float b = v[j + h];
+                v[j] = a + b;
+                v[j + h] = a - b;
+            }
+        }
+    }
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+    for (std::uint32_t i = 0u; i < 128u; ++i) {
+        v[i] *= kInvSqrt128;
+    }
+}
+
+bool dequantize_exl3_matrix_cpu(
+    const HostMatrix& mat,
+    std::vector<float>& out) {
+    if (mat.format != MatrixStorageFormat::Exl3Int8) return false;
+    std::vector<std::int8_t> q;
+    const bool has_rb = !mat.exl3_row_blocks.empty();
+    if (!decode_exl3_inner_q(
+            mat.exl3_trellis.data(), !has_rb,
+            mat.exl3_padded_cols, mat.exl3_padded_rows,
+            mat.exl3_rate_x2(), has_rb ? &mat.exl3_row_blocks : nullptr, q)) {
+        return false;
+    }
+    apply_exl3_hadamard_to_weight(
+        q.data(), mat.exl3_suh.data(), mat.exl3_svh.data(),
+        mat.exl3_padded_rows, mat.exl3_padded_cols, mat.rows, mat.cols, out);
+    return true;
+}
+
+bool dequantize_exl3_expert_matrix_cpu(
+    const Exl3ExpertPlaneHost& plane,
+    std::uint32_t expert_id,
+    std::vector<float>& out) {
+    if (expert_id >= plane.num_experts) return false;
+    std::uint32_t rate_x2 = plane.rate_x2();
+    const std::uint16_t* t_ptr = nullptr;
+    if (!plane.expert_rates.empty()) {
+        rate_x2 = plane.expert_rates[expert_id].rate_x2;
+        t_ptr = plane.trellis.data() + plane.expert_rates[expert_id].word_offset * 2u;
+    } else {
+        t_ptr = plane.trellis.data() +
+                static_cast<std::size_t>(expert_id) * (plane.trellis_batch_stride_bytes / sizeof(std::uint16_t));
+    }
+    const std::uint16_t* suh_ptr = plane.suh.data() + static_cast<std::size_t>(expert_id) * plane.padded_in;
+    const std::uint16_t* svh_ptr = plane.svh.data() + static_cast<std::size_t>(expert_id) * plane.padded_out;
+    std::vector<std::int8_t> q;
+    if (!decode_exl3_inner_q(t_ptr, false, plane.padded_in, plane.padded_out, rate_x2, nullptr, q)) {
+        return false;
+    }
+    apply_exl3_hadamard_to_weight(
+        q.data(), suh_ptr, svh_ptr,
+        plane.padded_out, plane.padded_in, plane.out_features, plane.in_features, out);
+    return true;
+}
+
+bool exl3_linear_cpu(
+    const HostMatrix& mat,
+    const float* input,
+    float* output,
+    std::uint32_t rows,
+    bool bf16_out) {
+    if (mat.format != MatrixStorageFormat::Exl3Int8 || input == nullptr || output == nullptr) {
+        return false;
+    }
+    const std::uint32_t k_pad = mat.exl3_padded_cols;
+    const std::uint32_t n_pad = mat.exl3_padded_rows;
+    std::vector<std::int8_t> q;
+    const bool has_rb = !mat.exl3_row_blocks.empty();
+    if (!decode_exl3_inner_q(
+            mat.exl3_trellis.data(), !has_rb,
+            k_pad, n_pad, mat.exl3_rate_x2(), has_rb ? &mat.exl3_row_blocks : nullptr, q)) {
+        return false;
+    }
+    std::vector<float> suh_f(k_pad, 0.0f);
+    std::vector<float> svh_f(n_pad, 0.0f);
+    for (std::uint32_t c = 0u; c < k_pad; ++c) suh_f[c] = quantization::exl3::f32_from_f16_bits(mat.exl3_suh[c]);
+    for (std::uint32_t r = 0u; r < n_pad; ++r) svh_f[r] = quantization::exl3::f32_from_f16_bits(mat.exl3_svh[r]);
+
+    std::vector<float> xh(k_pad, 0.0f);
+    std::vector<float> yh(n_pad, 0.0f);
+    for (std::uint32_t r = 0u; r < rows; ++r) {
+        const float* xr = input + static_cast<std::size_t>(r) * mat.cols;
+        std::fill(xh.begin(), xh.end(), 0.0f);
+        for (std::uint32_t c = 0u; c < mat.cols; ++c) xh[c] = xr[c] * suh_f[c];
+        for (std::uint32_t g = 0u; g < k_pad; g += 128u) fwht128_cpu(xh.data() + g);
+
+        for (std::uint32_t o = 0u; o < n_pad; ++o) {
+            const std::int8_t* qo = q.data() + static_cast<std::size_t>(o) * k_pad;
+            float acc = 0.0f;
+            for (std::uint32_t c = 0u; c < k_pad; ++c) {
+                acc += xh[c] * (static_cast<float>(qo[c]) * quantization::exl3::kExl3Int8GridStep);
+            }
+            yh[o] = acc;
+        }
+        for (std::uint32_t g = 0u; g < n_pad; g += 128u) fwht128_cpu(yh.data() + g);
+        float* yr = output + static_cast<std::size_t>(r) * mat.rows;
+        for (std::uint32_t o = 0u; o < mat.rows; ++o) {
+            const float v = yh[o] * svh_f[o];
+            yr[o] = bf16_out ? bf16_roundtrip(v) : v;
+        }
+    }
+    return true;
 }
 
 void wide_residual_read_rms(
@@ -798,8 +1016,13 @@ Result<std::vector<float>> forward_sharded_cpu(
                     for (std::uint32_t k_i = 0u; k_i < K; ++k_i) {
                         const std::uint32_t eid = static_cast<std::uint32_t>(topk_ids[t * K + k_i]);
                         const float wt = topk_w[t * K + k_i];
-                        dequant_expert_matrix(m.routed.w1_mxfp4, eid, ew1);
-                        dequant_expert_matrix(m.routed.w2_mxfp4, eid, ew2);
+                        if (m.routed.format == RoutedExpertFormat::Exl3Int8) {
+                            dequantize_exl3_expert_matrix_cpu(m.routed.w1_exl3, eid, ew1);
+                            dequantize_exl3_expert_matrix_cpu(m.routed.w2_exl3, eid, ew2);
+                        } else {
+                            dequant_expert_matrix(m.routed.w1_mxfp4, eid, ew1);
+                            dequant_expert_matrix(m.routed.w2_mxfp4, eid, ew2);
+                        }
                         matmul_f32(latent_in.data() + static_cast<std::size_t>(t) * LD, ew1.data(), e_mid.data(), 1u, tp.local_expert_hidden, LD, true);
                         clamped_squared_relu(e_mid.data(), e_mid.data(), e_mid.size(), cfg.squared_relu_tanh_clamp_scale);
                         matmul_f32(e_mid.data(), ew2.data(), e_out.data(), 1u, LD, tp.local_expert_hidden, true);

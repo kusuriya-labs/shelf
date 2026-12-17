@@ -6,6 +6,8 @@
 #include <shelf/models/mistral5/config.h>
 #include <shelf/models/mistral5/reference_cpu.h>
 #include <shelf/models/model_weights_factory.h>
+#include <shelf/quantization/exl3/exl3.h>
+#include <shelf/quantization/exl3/exl3_int8.h>
 #include <shelf/quantization/mxfp4/mxfp4.h>
 
 #include <nlohmann/json.hpp>
@@ -388,6 +390,373 @@ void write_synthetic_mini_checkpoint(const fs::path& dir, bool corrupt_qscale = 
     }
 }
 
+std::uint16_t f32_to_fp16_bits(float x) noexcept {
+    const shelf::fp16_t h = shelf::f32_to_fp16(x);
+    std::uint16_t bits = 0u;
+    std::memcpy(&bits, &h, sizeof(bits));
+    return bits;
+}
+
+struct Exl3SynthOptions {
+    std::string lm_head_mode = "int8_w32"; // "int8_w32", "bf16", "exl3"
+    bool heterogeneous_experts = false;
+    bool config_json_only = false;
+    bool bad_mul1 = false;
+    bool bad_int8_scale = false;
+    bool f16_norm_test = true;
+};
+
+void write_synthetic_mini_exl3_checkpoint(const fs::path& dir, const Exl3SynthOptions& opt = {}) {
+    const std::string pat = "M-M*EM-";
+    std::string sharing;
+    for (std::size_t i = 0u; i < pat.size(); ++i) {
+        if (i > 0u) sharing.push_back(',');
+        sharing += (pat[i] == '*') ? "full" : "off";
+    }
+    const std::uint32_t D = 128u;
+    const std::uint32_t HD = 128u;
+    const std::uint32_t H = 4u;
+    const std::uint32_t KVH = 1u;
+    const std::uint32_t FD = 512u;
+    const std::uint32_t V = 512u;
+    const std::uint32_t S = 3u;
+    const std::uint32_t E = 4u;
+    const std::uint32_t TOPK_E = 2u;
+    const std::uint32_t LD = 128u;
+    const std::uint32_t FE = 512u;
+    const std::uint32_t GDP_H = 8u;
+    const std::uint32_t GDP_QKD = 64u;
+    const std::uint32_t GDP_VD = 64u;
+    const std::uint32_t NH = 3u;
+    const std::uint32_t CK = 4u;
+    const std::uint32_t DSA_H = 4u;
+    const std::uint32_t DSA_D = 32u;
+
+    Json params = {
+        {"dim", D},
+        {"n_layers", pat.size()},
+        {"head_dim", HD},
+        {"hidden_dim", FD},
+        {"n_heads", H},
+        {"n_kv_heads", KVH},
+        {"norm_eps", 1e-5},
+        {"vocab_size", V},
+        {"tied_embeddings", false},
+        {"max_position_embeddings", 512},
+        {"nope", "nope"},
+        {"hybrid_layer_pattern", pat},
+        {"layer_naming_convention", "megatron"},
+        {"ffn_type", "squared_relu"},
+        {"squared_relu_tanh_clamp_scale", 16.0},
+        {"unemb_logits_in_fp32", true},
+        {"dsa", {
+            {"topk", 3},
+            {"n_heads", DSA_H},
+            {"head_dim", DSA_D},
+            {"rope_head_dim", 0},
+            {"match_nope", true},
+            {"ssmax_scaling", false},
+            {"norm_eps", 1e-6},
+            {"sharing", sharing},
+            {"fp8_indexer", false},
+            {"fp8_kv_cache", false},
+        }},
+        {"moe", {
+            {"num_experts", E},
+            {"num_experts_per_tok", TOPK_E},
+            {"routed_scale", 3.16},
+            {"expert_hidden_dim", FE},
+            {"num_shared_experts", 1},
+            {"expert_latent_dim", LD},
+            {"expert_latent_rms_norm", true},
+            {"shortcut_moe_pos1", true},
+            {"experts_fake_quant", "mxfp4"},
+            {"renorm_strategy", "NORMALIZED_SIGMOID"},
+            {"use_load_balancing_bias", true},
+            {"router_bias_space", "score"},
+        }},
+        {"gdp", {
+            {"n_qk_heads", GDP_H},
+            {"n_v_heads", GDP_H},
+            {"qk_head_dim", GDP_QKD},
+            {"v_head_dim", GDP_VD},
+            {"conv_kernel_size", CK},
+            {"output_gate", "mamba2"},
+            {"decay", {{"activation", "softplus"}, {"lower_bound", nullptr}}},
+            {"num_householder", NH},
+        }},
+        {"residual", {
+            {"wide_residual", {
+                {"num_residuals", S},
+                {"wide_embedding", false},
+                {"write_init_scale", 0.01},
+                {"retention", {{"init", 0.999}, {"max_forget", 0.1}}},
+            }},
+        }},
+        {"converted", {{"PackMxfp4RoutedExperts", true}}},
+    };
+
+    if (!opt.config_json_only) {
+        std::ofstream pf(dir / "params.json");
+        pf << params.dump(2);
+    }
+
+    Json hf_cfg = {
+        {"architectures", Json::array({"Mistral5ForCausalLM"})},
+        {"model_type", "mistral5"},
+        {"vocab_size", V},
+        {"hidden_size", D},
+        {"intermediate_size", FD},
+        {"hybrid_layer_pattern", pat},
+        {"mistral5_params", params},
+        {"quantization_config", {
+            {"quant_method", "exl3"},
+            {"codebook", "mul1"},
+            {"bits", 3.25},
+        }},
+    };
+    {
+        std::ofstream cf(dir / "config.json");
+        cf << hf_cfg.dump(2);
+    }
+
+    std::mt19937 rng(54321u);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+
+    struct PlannedTensor {
+        std::string name;
+        shelf::io::SType dtype;
+        std::vector<std::size_t> shape;
+        std::vector<std::uint8_t> bytes;
+    };
+    std::vector<PlannedTensor> planned;
+    Json storage = Json::object();
+
+    auto push_bf16 = [&](const std::string& name, std::vector<std::size_t> shape, float base = 0.0f, float scale = 1.0f) {
+        std::size_t n = 1u;
+        for (const auto d : shape) n *= d;
+        PlannedTensor pt{name, shelf::io::SType::BF16, shape, std::vector<std::uint8_t>(n * 2u)};
+        auto* p = reinterpret_cast<std::uint16_t*>(pt.bytes.data());
+        for (std::size_t i = 0u; i < n; ++i) p[i] = cpu_ref::f32_to_bf16_bits(base + nd(rng) * scale);
+        planned.push_back(std::move(pt));
+    };
+    auto push_f16 = [&](const std::string& name, std::vector<std::size_t> shape, float base = 0.0f, float scale = 1.0f) {
+        std::size_t n = 1u;
+        for (const auto d : shape) n *= d;
+        PlannedTensor pt{name, shelf::io::SType::F16, shape, std::vector<std::uint8_t>(n * 2u)};
+        auto* p = reinterpret_cast<std::uint16_t*>(pt.bytes.data());
+        for (std::size_t i = 0u; i < n; ++i) p[i] = f32_to_fp16_bits(base + nd(rng) * scale);
+        planned.push_back(std::move(pt));
+    };
+    auto push_f32 = [&](const std::string& name, std::vector<std::size_t> shape, float base = 0.0f, float scale = 1.0f) {
+        std::size_t n = 1u;
+        for (const auto d : shape) n *= d;
+        PlannedTensor pt{name, shelf::io::SType::F32, shape, std::vector<std::uint8_t>(n * sizeof(float))};
+        auto* p = reinterpret_cast<float*>(pt.bytes.data());
+        for (std::size_t i = 0u; i < n; ++i) p[i] = base + nd(rng) * scale;
+        planned.push_back(std::move(pt));
+    };
+    auto push_int8_w32 = [&](const std::string& prefix, std::uint32_t rows, std::uint32_t cols, bool bad_scale = false) {
+        const std::uint32_t scols = cols / 32u;
+        PlannedTensor pc{prefix + ".int8_w32", shelf::io::SType::I8, {rows, cols},
+                         std::vector<std::uint8_t>(static_cast<std::size_t>(rows) * cols)};
+        PlannedTensor ps{prefix + ".int8_w32_scales", shelf::io::SType::F16, {rows, scols},
+                         std::vector<std::uint8_t>(static_cast<std::size_t>(rows) * scols * 2u)};
+        auto* cp = reinterpret_cast<std::int8_t*>(pc.bytes.data());
+        auto* sp = reinterpret_cast<std::uint16_t*>(ps.bytes.data());
+        for (std::uint32_t r = 0u; r < rows; ++r) {
+            for (std::uint32_t g = 0u; g < scols; ++g) {
+                const float sc = (bad_scale && r == 0u && g == 0u) ? -0.5f : 0.002f;
+                sp[static_cast<std::size_t>(r) * scols + g] = f32_to_fp16_bits(sc);
+                for (std::uint32_t j = 0u; j < 32u; ++j) {
+                    const int v = static_cast<int>(rng() % 121u) - 60;
+                    cp[static_cast<std::size_t>(r) * cols + g * 32u + j] = static_cast<std::int8_t>(v);
+                }
+            }
+        }
+        storage[prefix] = {
+            {"stored_tensors", {
+                {prefix + ".int8_w32", {{"shape", {rows, cols}}, {"dtype", "torch.int8"}}},
+                {prefix + ".int8_w32_scales", {{"shape", {rows, scols}}, {"dtype", "torch.float16"}}},
+            }},
+        };
+        planned.push_back(std::move(pc));
+        planned.push_back(std::move(ps));
+    };
+    bool emitted_bad_mul = false;
+    auto push_exl3 = [&](const std::string& prefix, std::uint32_t out_n, std::uint32_t in_k, std::uint32_t rate_x2) {
+        const std::uint32_t kt = in_k / 16u;
+        const std::uint32_t nt = out_n / 16u;
+        const std::uint32_t words = 8u * rate_x2;
+        PlannedTensor pt{prefix + ".trellis", shelf::io::SType::I16, {kt, nt, words},
+                         std::vector<std::uint8_t>(static_cast<std::size_t>(kt) * nt * words * 2u)};
+        auto* tp = reinterpret_cast<std::uint16_t*>(pt.bytes.data());
+        for (std::size_t i = 0u; i < static_cast<std::size_t>(kt) * nt * words; ++i) {
+            tp[i] = static_cast<std::uint16_t>(rng() & 0xFFFFu);
+        }
+        PlannedTensor psuh{prefix + ".suh", shelf::io::SType::F16, {in_k},
+                           std::vector<std::uint8_t>(static_cast<std::size_t>(in_k) * 2u)};
+        auto* su = reinterpret_cast<std::uint16_t*>(psuh.bytes.data());
+        for (std::uint32_t i = 0u; i < in_k; ++i) {
+            su[i] = f32_to_fp16_bits((rng() & 1u) ? 1.0f : -1.0f);
+        }
+        PlannedTensor psvh{prefix + ".svh", shelf::io::SType::F16, {out_n},
+                           std::vector<std::uint8_t>(static_cast<std::size_t>(out_n) * 2u)};
+        auto* sv = reinterpret_cast<std::uint16_t*>(psvh.bytes.data());
+        for (std::uint32_t i = 0u; i < out_n; ++i) {
+            const float sign = (rng() & 1u) ? 1.0f : -1.0f;
+            sv[i] = f32_to_fp16_bits(sign * 0.04f);
+        }
+        PlannedTensor pmul{prefix + ".mul1", shelf::io::SType::I32, {1u},
+                           std::vector<std::uint8_t>(sizeof(std::uint32_t))};
+        std::uint32_t mult = shelf::quantization::exl3::kExl3Mul24Multiplier;
+        if (opt.bad_mul1 && !emitted_bad_mul) {
+            mult = 0xDEADBEEFu;
+            emitted_bad_mul = true;
+        }
+        std::memcpy(pmul.bytes.data(), &mult, sizeof(mult));
+
+        storage[prefix] = {
+            {"quant_format", "exl3"},
+            {"bits_per_weight", static_cast<double>(rate_x2) * 0.5},
+            {"mul1_multiplier", mult},
+        };
+        planned.push_back(std::move(pt));
+        planned.push_back(std::move(psuh));
+        planned.push_back(std::move(psvh));
+        planned.push_back(std::move(pmul));
+    };
+    auto push_wide = [&](const std::string& prefix) {
+        push_f32(prefix + ".reader.read_logit", {S}, 0.0f, 1.0f);
+        push_f32(prefix + ".writer.write_logit", {S}, -1.0f, 1.0f);
+        push_f32(prefix + ".writer.discount.retention_logit", {S}, 2.0f, 1.0f);
+    };
+
+    push_int8_w32("tok_embeddings", V, D, opt.bad_int8_scale);
+    if (opt.f16_norm_test) {
+        push_f16("norm.weight", {D}, 1.0f, 0.1f);
+    } else {
+        push_bf16("norm.weight", {D}, 1.0f, 0.1f);
+    }
+    push_f32("wide_residual_readout.read_logit", {S}, 0.0f, 1.0f);
+    if (opt.lm_head_mode == "int8_w32") {
+        push_int8_w32("output", V, D, false);
+    } else if (opt.lm_head_mode == "exl3") {
+        push_exl3("output", V, D, 12u);
+    } else {
+        push_bf16("output.weight", {V, D}, 0.0f, 1.0f);
+    }
+
+    auto cfg = read_config(dir.string()).value();
+    for (const auto& b : cfg.blocks) {
+        const std::string p = "layers." + std::to_string(b.layer_index) + ".";
+        if (b.mixer == MixerKind::Gdp) {
+            push_bf16(p + "attention_norm.weight", {D}, 1.0f, 0.1f);
+            push_wide(p + "attention_connection");
+            push_exl3(p + "attention.wq", GDP_H * GDP_QKD, D, 12u);
+            push_exl3(p + "attention.wk", GDP_H * NH * GDP_QKD, D, 12u);
+            push_exl3(p + "attention.wv", GDP_H * NH * GDP_VD, D, 12u);
+            push_exl3(p + "attention.wo", D, GDP_H * GDP_VD, 12u);
+            push_exl3(p + "attention.wo_gate", GDP_H * GDP_VD, D, 12u);
+            push_bf16(p + "attention.w_beta.weight", {GDP_H * NH, D});
+            push_bf16(p + "attention.w_decay.weight", {GDP_H, D});
+            push_bf16(p + "attention.q_conv1d.weight", {GDP_H * GDP_QKD, 1u, CK});
+            push_bf16(p + "attention.k_conv1d.weight", {GDP_H * NH * GDP_QKD, 1u, CK});
+            push_bf16(p + "attention.v_conv1d.weight", {GDP_H * NH * GDP_VD, 1u, CK});
+            push_f32(p + "attention.decay.A_log", {GDP_H}, -0.5f, 1.0f);
+            push_f32(p + "attention.decay.dt_bias", {GDP_H}, -0.2f, 1.0f);
+            push_bf16(p + "attention.o_norm.weight", {GDP_H * GDP_VD}, 1.0f, 0.1f);
+        } else if (b.mixer == MixerKind::SparseMqa) {
+            push_bf16(p + "attention_norm.weight", {D}, 1.0f, 0.1f);
+            push_wide(p + "attention_connection");
+            push_exl3(p + "attention.wq", H * HD, D, 12u);
+            push_exl3(p + "attention.wk", KVH * HD, D, 12u);
+            push_exl3(p + "attention.wv", KVH * HD, D, 12u);
+            push_exl3(p + "attention.wo", D, H * HD, 12u);
+            if (b.has_dsa_indexer) {
+                const std::string ip = p + "attention.indexer.";
+                push_bf16(ip + "q_input_norm.weight", {D}, 1.0f, 0.1f);
+                push_bf16(ip + "q_input_norm.bias", {D}, 0.0f, 0.1f);
+                push_bf16(ip + "wq_b.weight", {DSA_H * DSA_D, D});
+                push_bf16(ip + "wk.weight", {DSA_D, D});
+                push_bf16(ip + "k_norm.weight", {DSA_D}, 1.0f, 0.1f);
+                push_bf16(ip + "k_norm.bias", {DSA_D}, 0.0f, 0.1f);
+                push_bf16(ip + "weights_proj.weight", {DSA_H, D});
+            }
+        }
+        if (b.ffn == FfnKind::Dense) {
+            push_bf16(p + "ffn_norm.weight", {D}, 1.0f, 0.1f);
+            push_wide(p + "ffn_connection");
+            push_exl3(p + "ffn.ffn.w1", FD, D, 12u);
+            push_exl3(p + "ffn.ffn.w2", D, FD, 12u);
+        } else if (b.ffn == FfnKind::LatentShortcutMoE) {
+            push_bf16(p + "ffn_norm.weight", {D}, 1.0f, 0.1f);
+            push_wide(p + "ffn_connection");
+            push_f32(p + "shortcut_moe_reader.read_logit", {S}, 0.0f, 1.0f);
+            push_bf16(p + "shortcut_moe_pre_norm.weight", {D}, 1.0f, 0.1f);
+            push_bf16(p + "gate.weight", {E, D});
+            push_f32(p + "router_biases", {E}, 0.0f, 0.5f);
+            push_bf16(p + "routed_expert_down_proj.weight", {LD, D});
+            push_bf16(p + "routed_expert_norm.weight", {LD}, 1.0f, 0.1f);
+            push_bf16(p + "routed_expert_up_proj.weight", {D, LD});
+            push_exl3(p + "shared_experts.w1", FE, D, 12u);
+            push_exl3(p + "shared_experts.w2", D, FE, 12u);
+            for (std::uint32_t e = 0u; e < E; ++e) {
+                const std::string ep = p + "experts." + std::to_string(e) + ".";
+                const std::uint32_t w1_r = (opt.heterogeneous_experts && (e % 2u == 1u)) ? 8u : 6u; // 3.0 (or 4.0)
+                const std::uint32_t w2_r = (opt.heterogeneous_experts && (e % 2u == 1u)) ? 9u : 7u; // 3.5 (or 4.5)
+                push_exl3(ep + "w1", FE, LD, w1_r);
+                push_exl3(ep + "w2", LD, FE, w2_r);
+            }
+        }
+    }
+
+    // Include MTP tensors to verify they are cleanly skipped without triggering unexpected_tensors.
+    push_exl3("mtp_linear", D, 2u * D, 12u);
+    push_bf16("mtp_norm.weight", {D}, 1.0f, 0.1f);
+
+    Json qcfg = {
+        {"quant_method", "exl3"},
+        {"codebook", "mul1"},
+        {"tensor_storage", storage},
+    };
+    {
+        std::ofstream qf(dir / "quantization_config.json");
+        qf << qcfg.dump(2);
+    }
+
+    // Write across 2 sharded model-*.safetensors + model.safetensors.index.json (exact quantizer layout).
+    const std::size_t mid = planned.size() / 2u;
+    const std::string s1 = "model-00001-of-00002.safetensors";
+    const std::string s2 = "model-00002-of-00002.safetensors";
+    Json weight_map = Json::object();
+    auto write_shard = [&](const std::string& fname, std::size_t begin, std::size_t end) {
+        auto wr_res = shelf::io::SafetensorsWriter::create((dir / fname).string());
+        if (!wr_res.ok()) std::abort();
+        auto writer = wr_res.release();
+        for (std::size_t i = begin; i < end; ++i) {
+            if (!writer.plan_tensor(planned[i].name, planned[i].dtype, planned[i].shape).ok()) std::abort();
+            weight_map[planned[i].name] = fname;
+        }
+        if (!writer.write_header().ok()) std::abort();
+        for (std::size_t i = begin; i < end; ++i) {
+            if (!writer.write_tensor(planned[i].name, planned[i].bytes.data(), planned[i].bytes.size()).ok()) std::abort();
+        }
+        if (!writer.finish().ok()) std::abort();
+    };
+    write_shard(s1, 0u, mid);
+    write_shard(s2, mid, planned.size());
+
+    Json idx_json = {
+        {"metadata", {{"total_size", 0}}},
+        {"weight_map", weight_map},
+    };
+    {
+        std::ofstream idxf(dir / "model.safetensors.index.json");
+        idxf << idx_json.dump(2);
+    }
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -422,7 +791,11 @@ int main(int argc, char** argv) {
                 opts.validate_qscales = (r == 0u);
                 auto ck = load_rank_checkpoint(model_dir, opts);
                 ctx.check(ck.ok(), "load ref mini tp=" + std::to_string(tp));
-                if (ck.ok()) ranks.push_back(ck.release());
+                if (ck.ok()) {
+                    ctx.check(ck.value().stats.unexpected_tensors == 0u,
+                              "zero unexpected tensors tp=" + std::to_string(tp));
+                    ranks.push_back(ck.release());
+                }
             }
             if (ranks.size() == tp) {
                 auto out = cpu_ref::forward_sharded_cpu(ranks, tokens);
@@ -445,6 +818,59 @@ int main(int argc, char** argv) {
             }
         }
         return ctx.finish("test_mistral5_cpu --verify-reference");
+    }
+
+    if (argc == 2 && std::string(argv[1]) == "--print-vram-table") {
+        auto cfg_res = parse_config_json(build_real_72l_params_json());
+        if (!cfg_res.ok()) {
+            std::fprintf(stderr, "parse failed: %s\n", cfg_res.status().message().c_str());
+            return 1;
+        }
+        auto print_row = [](const char* label, const Mistral5Config& c, std::uint32_t tp, std::uint32_t seq, bool fp8_kv) {
+            auto plan = plan_tp_sharding(c, tp, 0u);
+            if (!plan.ok()) return;
+            const std::uint32_t batch = ResidencyOptions{}.max_batch_rows;
+            const std::size_t rank_b = estimate_rank_vram_bytes(c, plan.value(), seq, batch, !fp8_kv);
+            const std::size_t rank_b0 = estimate_rank_vram_bytes(c, plan.value(), 1u, batch, !fp8_kv);
+            constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+            const double kv_est = (rank_b > rank_b0) ? ((rank_b - rank_b0) / kGiB) : 0.0;
+            std::printf(
+                "%-28s TP=%u seq=%-7u kv=%-4s | base=%.3f GiB (all_ranks=%.3f) kv_delta=%.3f rank_total=%.3f GiB (headroom_32G=%.3f GiB)\n",
+                label, tp, seq, fp8_kv ? "fp8" : "bf16",
+                rank_b0 / kGiB, (rank_b0 * tp) / kGiB,
+                kv_est, rank_b / kGiB, 32.0 - (rank_b / kGiB));
+        };
+        const Mistral5Config native_cfg = cfg_res.value();
+        Mistral5Config exl3_325 = native_cfg;
+        exl3_325.routed_expert_format = RoutedExpertFormat::Exl3Int8;
+        exl3_325.exl3.detected = true;
+        exl3_325.exl3.routed_w1_bpw = 3.0f;
+        exl3_325.exl3.routed_w2_bpw = 3.5f;
+        exl3_325.exl3.trunk_bpw = 6.0f;
+        exl3_325.exl3.embed_format = MatrixStorageFormat::Int8W32;
+        exl3_325.exl3.lm_head_format = MatrixStorageFormat::Int8W32;
+
+        Mistral5Config exl3_325_bf16h = exl3_325;
+        exl3_325_bf16h.exl3.lm_head_format = MatrixStorageFormat::Bf16;
+
+        Mistral5Config exl3_300 = exl3_325;
+        exl3_300.exl3.routed_w1_bpw = 3.0f;
+        exl3_300.exl3.routed_w2_bpw = 3.0f;
+
+        Mistral5Config exl3_350 = exl3_325;
+        exl3_350.exl3.routed_w1_bpw = 3.5f;
+        exl3_350.exl3.routed_w2_bpw = 3.5f;
+
+        for (std::uint32_t tp : {2u, 4u}) {
+            print_row("Native MXFP4+BF16", native_cfg, tp, 4096u, true);
+            print_row("EXL3 3.25bpw (int8 head)", exl3_325, tp, 4096u, true);
+            print_row("EXL3 3.25bpw (int8 head)", exl3_325, tp, 131072u, true);
+            print_row("EXL3 3.25bpw (int8 head)", exl3_325, tp, 1048576u, true);
+            print_row("EXL3 3.25bpw (bf16 head)", exl3_325_bf16h, tp, 4096u, true);
+            print_row("EXL3 3.00bpw (int8 head)", exl3_300, tp, 4096u, true);
+            print_row("EXL3 3.50bpw (int8 head)", exl3_350, tp, 4096u, true);
+        }
+        return 0;
     }
 
     {
@@ -518,6 +944,39 @@ int main(int argc, char** argv) {
                           "TP=2 auto arena fits comfortably on 32 GiB R9700");
                 ctx.check(vram_tp4 > 15u * kGiB && vram_tp4 < 17u * kGiB,
                           "TP=4 auto arena fits comfortably on 32 GiB R9700");
+
+                // Real 95B EXL3-INT8 3.25 bpw (w1=3.0 / w2=3.5 / trunk=6.0 / embed&head=int8_w32 / latent&dsa=bf16)
+                Mistral5Config exl3_325 = cfg;
+                exl3_325.routed_expert_format = RoutedExpertFormat::Exl3Int8;
+                exl3_325.exl3.detected = true;
+                exl3_325.exl3.routed_w1_bpw = 3.0f;
+                exl3_325.exl3.routed_w2_bpw = 3.5f;
+                exl3_325.exl3.trunk_bpw = 6.0f;
+                exl3_325.exl3.latent_bf16 = true;
+                exl3_325.exl3.dsa_wq_b_bf16 = true;
+                exl3_325.exl3.embed_format = MatrixStorageFormat::Int8W32;
+                exl3_325.exl3.lm_head_format = MatrixStorageFormat::Int8W32;
+
+                const std::size_t exl3_tp2_4k = estimate_rank_vram_bytes(exl3_325, tp2.value(), 4096u, 64u, false);
+                const std::size_t exl3_tp4_4k = estimate_rank_vram_bytes(exl3_325, tp4.value(), 4096u, 64u, false);
+                const std::size_t exl3_tp2_1m = estimate_rank_vram_bytes(exl3_325, tp2.value(), 1048576u, 1u, false);
+                ctx.check(exl3_tp2_4k > 20u * kGiB && exl3_tp2_4k < 23u * kGiB,
+                          "95B EXL3 3.25bpw TP=2 arena ~21-22 GiB/rank");
+                ctx.check(exl3_tp4_4k > 10u * kGiB && exl3_tp4_4k < 13u * kGiB,
+                          "95B EXL3 3.25bpw TP=4 arena ~11-12 GiB/rank");
+                ctx.check(exl3_tp2_1m < 29u * kGiB,
+                          "95B EXL3 3.25bpw TP=2 with 1M FP8 KV fits on 2x 32 GiB R9700");
+
+                Mistral5Config exl3_300 = exl3_325;
+                exl3_300.exl3.routed_w1_bpw = 3.0f;
+                exl3_300.exl3.routed_w2_bpw = 3.0f;
+                Mistral5Config exl3_350 = exl3_325;
+                exl3_350.exl3.routed_w1_bpw = 3.5f;
+                exl3_350.exl3.routed_w2_bpw = 3.5f;
+                const std::size_t v300 = estimate_rank_vram_bytes(exl3_300, tp2.value(), 4096u, 64u, false);
+                const std::size_t v350 = estimate_rank_vram_bytes(exl3_350, tp2.value(), 4096u, 64u, false);
+                ctx.check(v300 < exl3_tp2_4k && exl3_tp2_4k < v350 && v350 < vram_tp2,
+                          "VRAM strictly monotonic: EXL3 3.00 < 3.25 < 3.50 < Native MXFP4");
             }
         }
     }
@@ -650,6 +1109,7 @@ int main(int argc, char** argv) {
         auto r4 = load_ranks(4u);
 
         if (r1.size() == 1u && r2.size() == 2u && r4.size() == 4u) {
+            ctx.check(r1[0].stats.unexpected_tensors == 0u, "Stage 1 native checkpoint has 0 unexpected tensors");
             ctx.check(r1[0].stats.qscale_tensors_validated > 0u, "validated qscale_weight tensors");
             ctx.check(r1[0].stats.mxfp4_expert_planes_loaded == 4u, "loaded 4 MXFP4 expert planes (2 MoE blocks x w1/w2)");
 
@@ -751,6 +1211,193 @@ int main(int argc, char** argv) {
             if (tok != 1 && tok != 2) only_top2 = false;
         }
         ctx.check(only_top2, "min_p filters out low-probability tokens");
+    }
+
+    // Stage 2c: EXL3-INT8 dequant + Hadamard linear parity across arbitrary bit rates (2.0..8.0 + half-bits)
+    {
+        std::mt19937 rng(98765u);
+        std::normal_distribution<float> nd(0.0f, 0.5f);
+        const std::uint32_t M = 3u, N = 256u, K = 256u;
+        std::vector<float> x(M * K);
+        for (auto& v : x) v = nd(rng);
+
+        for (const std::uint32_t rate_x2 : {4u, 5u, 6u, 7u, 8u, 9u, 10u, 12u, 16u}) {
+            const std::uint32_t kt = K / 16u, nt = N / 16u, words = 8u * rate_x2;
+            HostMatrix mat{};
+            mat.rows = N;
+            mat.cols = K;
+            mat.dtype = shelf::io::SType::I16;
+            mat.format = MatrixStorageFormat::Exl3Int8;
+            mat.exl3_ka = rate_x2 / 2u;
+            mat.exl3_half = (rate_x2 & 1u) != 0u;
+            mat.exl3_padded_rows = N;
+            mat.exl3_padded_cols = K;
+            mat.exl3_trellis.resize(static_cast<std::size_t>(nt) * kt * words);
+            for (auto& w : mat.exl3_trellis) w = static_cast<std::uint16_t>(rng() & 0xFFFFu);
+            mat.exl3_suh.resize(K);
+            for (auto& s : mat.exl3_suh) s = f32_to_fp16_bits((rng() & 1u) ? 1.0f : -1.0f);
+            mat.exl3_svh.resize(N);
+            for (auto& s : mat.exl3_svh) s = f32_to_fp16_bits(((rng() & 1u) ? 1.0f : -1.0f) * 0.05f);
+
+            std::vector<float> w_dense;
+            ctx.check(cpu_ref::dequantize_exl3_matrix_cpu(mat, w_dense),
+                      "dequantize_exl3_matrix_cpu rate_x2=" + std::to_string(rate_x2));
+            std::vector<float> y_direct(M * N, 0.0f);
+            ctx.check(cpu_ref::exl3_linear_cpu(mat, x.data(), y_direct.data(), M, false),
+                      "exl3_linear_cpu rate_x2=" + std::to_string(rate_x2));
+
+            float max_diff = 0.0f;
+            for (std::uint32_t r = 0u; r < M; ++r) {
+                for (std::uint32_t o = 0u; o < N; ++o) {
+                    float ref = 0.0f;
+                    for (std::uint32_t c = 0u; c < K; ++c) {
+                        ref += x[r * K + c] * w_dense[o * K + c];
+                    }
+                    max_diff = std::max(max_diff, std::fabs(ref - y_direct[r * N + o]));
+                }
+            }
+            ctx.check(max_diff < 1e-4f,
+                      "EXL3 Hadamard linear vs dense dequant max_diff < 1e-4 rate_x2=" + std::to_string(rate_x2));
+        }
+    }
+
+    // Stage 2c: Full synthetic mini Mistral 5 EXL3-INT8 (w1=3.0/w2=3.5/trunk=6.0/embed&head=int8_w32) TP=1/2/4 parity
+    for (const std::string& head_mode : {std::string("int8_w32"), std::string("bf16"), std::string("exl3")}) {
+        TempDir td("mini_exl3_" + head_mode);
+        Exl3SynthOptions sopt{};
+        sopt.lm_head_mode = head_mode;
+        sopt.config_json_only = (head_mode == "bf16");
+        sopt.heterogeneous_experts = (head_mode == "exl3");
+        write_synthetic_mini_exl3_checkpoint(td.path, sopt);
+
+        auto probed = probe_config(td.path.string());
+        ctx.check(probed.ok() && probed.value(), "probe_config detects EXL3 Mistral 5 dir (" + head_mode + ")");
+        auto cls = shelf::models::classify_model_dir(td.path.string());
+        ctx.check(cls.ok() && cls.value().architecture == shelf::models::ModelArchitecture::Mistral5,
+                  "classify_model_dir detects EXL3 Mistral 5 (" + head_mode + ")");
+
+        auto cfg_res = read_config(td.path.string());
+        ctx.check(cfg_res.ok() && cfg_res.value().exl3.detected &&
+                      cfg_res.value().routed_expert_format == RoutedExpertFormat::Exl3Int8,
+                  "read_config auto-detects EXL3-INT8 format (" + head_mode + ")");
+        if (cfg_res.ok() && !sopt.heterogeneous_experts) {
+            ctx.check(std::fabs(cfg_res.value().exl3.routed_w1_bpw - 3.0f) < 1e-4f &&
+                          std::fabs(cfg_res.value().exl3.routed_w2_bpw - 3.5f) < 1e-4f &&
+                          std::fabs(cfg_res.value().exl3.trunk_bpw - 6.0f) < 1e-4f,
+                      "read_config parses dynamic w1=3.0 / w2=3.5 / trunk=6.0 (" + head_mode + ")");
+        }
+
+        auto load_exl3_ranks = [&](std::uint32_t tp_size) {
+            std::vector<RankCheckpoint> ranks;
+            for (std::uint32_t r = 0u; r < tp_size; ++r) {
+                LoadCheckpointOptions opts{};
+                opts.tp_size = tp_size;
+                opts.tp_rank = r;
+                auto ck = load_rank_checkpoint(td.path.string(), opts);
+                ctx.check(ck.ok(), "load EXL3 checkpoint (" + head_mode + ") tp=" +
+                                       std::to_string(tp_size) + " rank=" + std::to_string(r));
+                if (ck.ok()) {
+                    ctx.check(ck.value().stats.unexpected_tensors == 0u,
+                              "0 unexpected tensors (" + head_mode + ") tp=" + std::to_string(tp_size));
+                    ctx.check(ck.value().stats.skipped_non_stage1_tensors == 5u,
+                              "skipped 5 MTP tensors cleanly (" + head_mode + ")");
+                    ranks.push_back(ck.release());
+                }
+            }
+            return ranks;
+        };
+
+        auto r1 = load_exl3_ranks(1u);
+        auto r2 = load_exl3_ranks(2u);
+        auto r4 = load_exl3_ranks(4u);
+
+        if (r1.size() == 1u && r2.size() == 2u && r4.size() == 4u) {
+            ctx.check(r1[0].stats.exl3_expert_planes_loaded == 2u, "loaded 2 EXL3 expert planes (1 MoE block x w1/w2)");
+            ctx.check(r1[0].stats.exl3_linear_matrices_loaded >= 25u, "loaded all EXL3 trunk linear matrices");
+            const std::uint64_t expected_i8 = (head_mode == "int8_w32") ? 2u : 1u;
+            ctx.check(r1[0].stats.int8_w32_matrices_loaded == expected_i8,
+                      "expected int8_w32 matrix count (" + head_mode + ")");
+
+            // Verify exact TP slice weight identity on EXL3 trunk and routed experts!
+            for (std::size_t bi = 0u; bi < r1[0].blocks.size(); ++bi) {
+                if (r1[0].blocks[bi].spec.ffn == FfnKind::Dense) {
+                    std::vector<float> full_w1, s0_w1, s1_w1;
+                    ctx.check(cpu_ref::dequantize_exl3_matrix_cpu(r1[0].blocks[bi].dense_ffn.w1, full_w1),
+                              "dequant full dense w1");
+                    ctx.check(cpu_ref::dequantize_exl3_matrix_cpu(r2[0].blocks[bi].dense_ffn.w1, s0_w1),
+                              "dequant TP2 r0 dense w1");
+                    ctx.check(cpu_ref::dequantize_exl3_matrix_cpu(r2[1].blocks[bi].dense_ffn.w1, s1_w1),
+                              "dequant TP2 r1 dense w1");
+                    float max_d = 0.0f;
+                    for (std::size_t i = 0u; i < s0_w1.size(); ++i) {
+                        max_d = std::max(max_d, std::fabs(full_w1[i] - s0_w1[i]));
+                        max_d = std::max(max_d, std::fabs(full_w1[s0_w1.size() + i] - s1_w1[i]));
+                    }
+                    ctx.check(max_d < 1e-6f, "EXL3 column-sharded dense w1 bit-exact with unsharded");
+                }
+                if (r1[0].blocks[bi].spec.ffn == FfnKind::LatentShortcutMoE) {
+                    std::vector<float> full_w2, s0_w2, s1_w2;
+                    ctx.check(cpu_ref::dequantize_exl3_expert_matrix_cpu(r1[0].blocks[bi].moe.routed.w2_exl3, 1u, full_w2),
+                              "dequant full routed w2 (3.5bpw or 4.5bpw)");
+                    ctx.check(cpu_ref::dequantize_exl3_expert_matrix_cpu(r2[0].blocks[bi].moe.routed.w2_exl3, 1u, s0_w2),
+                              "dequant TP2 r0 routed w2");
+                    ctx.check(cpu_ref::dequantize_exl3_expert_matrix_cpu(r2[1].blocks[bi].moe.routed.w2_exl3, 1u, s1_w2),
+                              "dequant TP2 r1 routed w2");
+                    const std::uint32_t ld = r1[0].config.moe.expert_latent_dim;
+                    const std::uint32_t fe_full = r1[0].config.moe.expert_hidden_dim;
+                    const std::uint32_t fe_half = fe_full / 2u;
+                    float max_d = 0.0f;
+                    for (std::uint32_t row = 0u; row < ld; ++row) {
+                        for (std::uint32_t c = 0u; c < fe_half; ++c) {
+                            max_d = std::max(max_d, std::fabs(full_w2[row * fe_full + c] - s0_w2[row * fe_half + c]));
+                            max_d = std::max(max_d, std::fabs(full_w2[row * fe_full + fe_half + c] - s1_w2[row * fe_half + c]));
+                        }
+                    }
+                    ctx.check(max_d < 1e-6f, "EXL3 row-sharded routed w2 (half-bit) bit-exact with unsharded");
+                }
+            }
+
+            const std::vector<std::int32_t> tokens = {1, 17, 42, 9, 100, 3};
+            auto l1 = cpu_ref::forward_sharded_cpu(r1, tokens);
+            auto l2 = cpu_ref::forward_sharded_cpu(r2, tokens);
+            auto l4 = cpu_ref::forward_sharded_cpu(r4, tokens);
+            ctx.check(l1.ok() && l2.ok() && l4.ok(), "EXL3 TP=1/2/4 CPU forward succeeded (" + head_mode + ")");
+            if (l1.ok() && l2.ok() && l4.ok()) {
+                float diff12 = 0.0f;
+                float diff14 = 0.0f;
+                bool all_fin = true;
+                for (std::size_t i = 0u; i < l1.value().size(); ++i) {
+                    if (!std::isfinite(l1.value()[i])) all_fin = false;
+                    diff12 = std::max(diff12, std::fabs(l1.value()[i] - l2.value()[i]));
+                    diff14 = std::max(diff14, std::fabs(l1.value()[i] - l4.value()[i]));
+                }
+                const auto top1 = std::distance(l1.value().begin(), std::max_element(l1.value().begin(), l1.value().end()));
+                const auto top2 = std::distance(l2.value().begin(), std::max_element(l2.value().begin(), l2.value().end()));
+                const auto top4 = std::distance(l4.value().begin(), std::max_element(l4.value().begin(), l4.value().end()));
+                ctx.check(all_fin, "all EXL3 logits finite (" + head_mode + ")");
+                ctx.check(diff12 < 5e-2f, "EXL3 TP=1 vs TP=2 max_abs_diff < 5e-2 (" + head_mode + ")");
+                ctx.check(diff14 < 5e-2f, "EXL3 TP=1 vs TP=4 max_abs_diff < 5e-2 (" + head_mode + ")");
+                ctx.check(top1 == top2 && top1 == top4, "EXL3 TP=1/2/4 greedy argmax identical (" + head_mode + ")");
+            }
+        }
+    }
+
+    // Stage 2c: Error rejection checks (bad mul1 multiplier, negative int8_w32 scale)
+    {
+        TempDir td_mul("mini_exl3_bad_mul1");
+        Exl3SynthOptions sopt{};
+        sopt.bad_mul1 = true;
+        write_synthetic_mini_exl3_checkpoint(td_mul.path, sopt);
+        auto ck = load_rank_checkpoint(td_mul.path.string(), {});
+        ctx.check(!ck.ok(), "rejects EXL3 tensor with wrong mul1 codebook multiplier");
+    }
+    {
+        TempDir td_i8("mini_exl3_bad_i8scale");
+        Exl3SynthOptions sopt{};
+        sopt.bad_int8_scale = true;
+        write_synthetic_mini_exl3_checkpoint(td_i8.path, sopt);
+        auto ck = load_rank_checkpoint(td_i8.path.string(), {});
+        ctx.check(!ck.ok(), "rejects negative int8_w32 scale");
     }
 
     return ctx.finish("test_mistral5_cpu");

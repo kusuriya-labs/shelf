@@ -320,11 +320,21 @@ Status Executor::run_rank_chunk(
     const std::uint32_t D = cfg.dim;
     const std::uint32_t S = cfg.num_streams();
 
-    Status st = hip_check(
-        launch_embed_replicate(
-            static_cast<const bf16_t*>(rr.weights.tok_embeddings.data),
-            ws.token_ids, ws.residual_streams, rows, D, S, stream),
-        "mistral5: embed_replicate", __FILE__, __LINE__);
+    Status st = Status::make_ok();
+    if (rr.weights.tok_embeddings.format == MatrixStorageFormat::Int8W32) {
+        st = hip_check(
+            launch_embed_int8_w32_replicate(
+                rr.weights.tok_embeddings.int8_codes,
+                rr.weights.tok_embeddings.int8_scales,
+                ws.token_ids, ws.residual_streams, rows, D, S, stream),
+            "mistral5: embed_int8_w32_replicate", __FILE__, __LINE__);
+    } else {
+        st = hip_check(
+            launch_embed_replicate(
+                static_cast<const bf16_t*>(rr.weights.tok_embeddings.data),
+                ws.token_ids, ws.residual_streams, rows, D, S, stream),
+            "mistral5: embed_replicate", __FILE__, __LINE__);
+    }
     if (!st.ok()) return st;
 
     for (const auto& block : rr.weights.blocks) {
@@ -357,17 +367,17 @@ Status Executor::run_rank_chunk(
                 "mistral5: gdp wr_read_rms", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
-            st = hip_check(launch_bf16_linear(static_cast<const bf16_t*>(g.wq.data), ws.mixer_in, ws.gdp_q, false, rows, q_dim, D, stream), "mistral5: gdp wq", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(g.wq, ws.mixer_in, ws.gdp_q, false, rows, ws, stream), "mistral5: gdp wq", __FILE__, __LINE__);
             if (!st.ok()) return st;
-            st = hip_check(launch_bf16_linear(static_cast<const bf16_t*>(g.wk.data), ws.mixer_in, ws.gdp_k, false, rows, k_dim, D, stream), "mistral5: gdp wk", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(g.wk, ws.mixer_in, ws.gdp_k, false, rows, ws, stream), "mistral5: gdp wk", __FILE__, __LINE__);
             if (!st.ok()) return st;
-            st = hip_check(launch_bf16_linear(static_cast<const bf16_t*>(g.wv.data), ws.mixer_in, ws.gdp_v, false, rows, v_dim, D, stream), "mistral5: gdp wv", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(g.wv, ws.mixer_in, ws.gdp_v, false, rows, ws, stream), "mistral5: gdp wv", __FILE__, __LINE__);
             if (!st.ok()) return st;
-            st = hip_check(launch_bf16_linear(static_cast<const bf16_t*>(g.wo_gate.data), ws.mixer_in, ws.gdp_gate, false, rows, o_dim, D, stream), "mistral5: gdp wo_gate", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(g.wo_gate, ws.mixer_in, ws.gdp_gate, false, rows, ws, stream), "mistral5: gdp wo_gate", __FILE__, __LINE__);
             if (!st.ok()) return st;
-            st = hip_check(launch_bf16_linear(static_cast<const bf16_t*>(g.w_decay.data), ws.mixer_in, ws.gdp_decay_logits, false, rows, tp.local_gdp_v_heads, D, stream), "mistral5: gdp w_decay", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(g.w_decay, ws.mixer_in, ws.gdp_decay_logits, false, rows, ws, stream), "mistral5: gdp w_decay", __FILE__, __LINE__);
             if (!st.ok()) return st;
-            st = hip_check(launch_bf16_linear(static_cast<const bf16_t*>(g.w_beta.data), ws.mixer_in, ws.gdp_beta_logits, false, rows, tp.local_gdp_v_heads * cfg.gdp.num_householder, D, stream), "mistral5: gdp w_beta", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(g.w_beta, ws.mixer_in, ws.gdp_beta_logits, false, rows, ws, stream), "mistral5: gdp w_beta", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
             const std::size_t gi = static_cast<std::size_t>(spec.gdp_state_index);
@@ -411,9 +421,7 @@ Status Executor::run_rank_chunk(
             if (!st.ok()) return st;
 
             st = hip_check(
-                launch_bf16_linear(
-                    static_cast<const bf16_t*>(g.wo.data), ws.gdp_norm_out,
-                    ws.mixer_out, false, rows, D, o_dim, stream),
+                launch_linear_matrix(g.wo, ws.gdp_norm_out, ws.mixer_out, false, rows, ws, stream),
                 "mistral5: gdp wo", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
@@ -430,8 +438,6 @@ Status Executor::run_rank_chunk(
             if (!st.ok()) return st;
         } else if (spec.mixer == MixerKind::SparseMqa) {
             const auto& a = block.attn;
-            const std::uint32_t q_dim = tp.local_attn_heads * cfg.head_dim;
-            const std::uint32_t kv_dim = tp.local_attn_kv_heads * cfg.head_dim;
             const std::size_t ai = static_cast<std::size_t>(spec.attn_state_index);
 
             st = hip_check(
@@ -443,11 +449,11 @@ Status Executor::run_rank_chunk(
                 "mistral5: attn wr_read_rms", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
-            st = hip_check(launch_bf16_linear(static_cast<const bf16_t*>(a.wq.data), ws.mixer_in, ws.attn_q, false, rows, q_dim, D, stream), "mistral5: attn wq", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(a.wq, ws.mixer_in, ws.attn_q, false, rows, ws, stream), "mistral5: attn wq", __FILE__, __LINE__);
             if (!st.ok()) return st;
-            st = hip_check(launch_bf16_linear(static_cast<const bf16_t*>(a.wk.data), ws.mixer_in, ws.attn_k, false, rows, kv_dim, D, stream), "mistral5: attn wk", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(a.wk, ws.mixer_in, ws.attn_k, false, rows, ws, stream), "mistral5: attn wk", __FILE__, __LINE__);
             if (!st.ok()) return st;
-            st = hip_check(launch_bf16_linear(static_cast<const bf16_t*>(a.wv.data), ws.mixer_in, ws.attn_v, false, rows, kv_dim, D, stream), "mistral5: attn wv", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(a.wv, ws.mixer_in, ws.attn_v, false, rows, ws, stream), "mistral5: attn wv", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
             if (state.fp8_kv_cache) {
@@ -468,9 +474,9 @@ Status Executor::run_rank_chunk(
                         ws.dsa_q_normed, rows, D, cfg.dsa.norm_eps, stream),
                     "mistral5: dsa q_input_norm", __FILE__, __LINE__);
                 if (!st.ok()) return st;
-                st = hip_check(launch_bf16_linear(static_cast<const bf16_t*>(idx.wq_b.data), ws.dsa_q_normed, ws.dsa_q, false, rows, cfg.dsa.n_heads * cfg.dsa.head_dim, D, stream), "mistral5: dsa wq_b", __FILE__, __LINE__);
+                st = hip_check(launch_linear_matrix(idx.wq_b, ws.dsa_q_normed, ws.dsa_q, false, rows, ws, stream), "mistral5: dsa wq_b", __FILE__, __LINE__);
                 if (!st.ok()) return st;
-                st = hip_check(launch_bf16_linear(static_cast<const bf16_t*>(idx.wk.data), ws.mixer_in, ws.dsa_k, false, rows, cfg.dsa.head_dim, D, stream), "mistral5: dsa wk", __FILE__, __LINE__);
+                st = hip_check(launch_linear_matrix(idx.wk, ws.mixer_in, ws.dsa_k, false, rows, ws, stream), "mistral5: dsa wk", __FILE__, __LINE__);
                 if (!st.ok()) return st;
                 st = hip_check(
                     launch_layernorm_bf16(
@@ -480,7 +486,7 @@ Status Executor::run_rank_chunk(
                         ws.dsa_k_normed, rows, cfg.dsa.head_dim, cfg.dsa.norm_eps, stream),
                     "mistral5: dsa k_norm", __FILE__, __LINE__);
                 if (!st.ok()) return st;
-                st = hip_check(launch_bf16_linear(static_cast<const bf16_t*>(idx.weights_proj.data), ws.mixer_in, ws.dsa_weights, false, rows, cfg.dsa.n_heads, D, stream), "mistral5: dsa weights_proj", __FILE__, __LINE__);
+                st = hip_check(launch_linear_matrix(idx.weights_proj, ws.mixer_in, ws.dsa_weights, false, rows, ws, stream), "mistral5: dsa weights_proj", __FILE__, __LINE__);
                 if (!st.ok()) return st;
 
                 if (state.fp8_indexer) {
@@ -525,7 +531,7 @@ Status Executor::run_rank_chunk(
                 "mistral5: sparse_mqa_attention", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
-            st = hip_check(launch_bf16_linear(static_cast<const bf16_t*>(a.wo.data), ws.attn_out, ws.mixer_out, false, rows, D, q_dim, stream), "mistral5: attn wo", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(a.wo, ws.attn_out, ws.mixer_out, false, rows, ws, stream), "mistral5: attn wo", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
             st = team_->all_reduce_bf16(rank, ws.mixer_out, static_cast<std::uint64_t>(rows) * D);
@@ -552,11 +558,11 @@ Status Executor::run_rank_chunk(
                 "mistral5: dense wr_read_rms", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
-            st = hip_check(launch_bf16_linear(static_cast<const bf16_t*>(f.w1.data), ws.ffn_in, ws.dense_mid, false, rows, tp.local_dense_hidden, D, stream), "mistral5: dense w1", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(f.w1, ws.ffn_in, ws.dense_mid, false, rows, ws, stream), "mistral5: dense w1", __FILE__, __LINE__);
             if (!st.ok()) return st;
             st = hip_check(launch_clamped_relu2_bf16(ws.dense_mid, ws.dense_mid, static_cast<std::uint64_t>(rows) * tp.local_dense_hidden, cfg.squared_relu_tanh_clamp_scale, stream), "mistral5: dense act", __FILE__, __LINE__);
             if (!st.ok()) return st;
-            st = hip_check(launch_bf16_linear(static_cast<const bf16_t*>(f.w2.data), ws.dense_mid, ws.ffn_out, false, rows, D, tp.local_dense_hidden, stream), "mistral5: dense w2", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(f.w2, ws.dense_mid, ws.ffn_out, false, rows, ws, stream), "mistral5: dense w2", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
             st = team_->all_reduce_bf16(rank, ws.ffn_out, static_cast<std::uint64_t>(rows) * D);
@@ -583,7 +589,7 @@ Status Executor::run_rank_chunk(
             if (!st.ok()) return st;
 
             const bf16_t* router_in = m.has_shortcut ? ws.shortcut_in : ws.ffn_in;
-            st = hip_check(launch_bf16_linear(static_cast<const bf16_t*>(m.gate.data), router_in, ws.router_logits, true, rows, cfg.moe.num_experts, D, stream), "mistral5: moe gate", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(m.gate, router_in, ws.router_logits, true, rows, ws, stream), "mistral5: moe gate", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
             st = hip_check(
@@ -596,17 +602,28 @@ Status Executor::run_rank_chunk(
                 "mistral5: moe router", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
-            st = hip_check(launch_bf16_linear(static_cast<const bf16_t*>(m.down_proj.data), router_in, ws.latent_in, false, rows, LD, D, stream), "mistral5: moe down_proj", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(m.down_proj, router_in, ws.latent_in, false, rows, ws, stream), "mistral5: moe down_proj", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
-            st = hip_check(
-                launch_moe_routed_mxfp4_forward(
-                    m.routed.w1_mxfp4, m.routed.w2_mxfp4,
-                    ws.latent_in, ws.topk_ids, ws.topk_weights,
-                    ws.latent_acc, ws, rows,
-                    cfg.moe.num_experts_per_tok, LD, tp.local_expert_hidden,
-                    cfg.squared_relu_tanh_clamp_scale, stream),
-                "mistral5: moe routed mxfp4", __FILE__, __LINE__);
+            if (m.routed.format == RoutedExpertFormat::Exl3Int8) {
+                st = hip_check(
+                    launch_moe_routed_exl3_forward(
+                        m.routed.w1_exl3, m.routed.w2_exl3,
+                        ws.latent_in, ws.topk_ids, ws.topk_weights,
+                        ws.latent_acc, ws, rows,
+                        cfg.moe.num_experts_per_tok, LD, tp.local_expert_hidden,
+                        cfg.squared_relu_tanh_clamp_scale, stream),
+                    "mistral5: moe routed exl3", __FILE__, __LINE__);
+            } else {
+                st = hip_check(
+                    launch_moe_routed_mxfp4_forward(
+                        m.routed.w1_mxfp4, m.routed.w2_mxfp4,
+                        ws.latent_in, ws.topk_ids, ws.topk_weights,
+                        ws.latent_acc, ws, rows,
+                        cfg.moe.num_experts_per_tok, LD, tp.local_expert_hidden,
+                        cfg.squared_relu_tanh_clamp_scale, stream),
+                    "mistral5: moe routed mxfp4", __FILE__, __LINE__);
+            }
             if (!st.ok()) return st;
 
             st = team_->all_reduce_bf16(rank, ws.latent_acc, static_cast<std::uint64_t>(rows) * LD);
@@ -622,14 +639,14 @@ Status Executor::run_rank_chunk(
                 if (!st.ok()) return st;
                 up_in = ws.latent_normed;
             }
-            st = hip_check(launch_bf16_linear(static_cast<const bf16_t*>(m.up_proj.data), up_in, ws.routed_out, false, rows, D, LD, stream), "mistral5: moe up_proj", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(m.up_proj, up_in, ws.routed_out, false, rows, ws, stream), "mistral5: moe up_proj", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
-            st = hip_check(launch_bf16_linear(static_cast<const bf16_t*>(m.shared_w1.data), ws.ffn_in, ws.shared_mid, false, rows, tp.local_shared_hidden, D, stream), "mistral5: shared w1", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(m.shared_w1, ws.ffn_in, ws.shared_mid, false, rows, ws, stream), "mistral5: shared w1", __FILE__, __LINE__);
             if (!st.ok()) return st;
             st = hip_check(launch_clamped_relu2_bf16(ws.shared_mid, ws.shared_mid, static_cast<std::uint64_t>(rows) * tp.local_shared_hidden, cfg.squared_relu_tanh_clamp_scale, stream), "mistral5: shared act", __FILE__, __LINE__);
             if (!st.ok()) return st;
-            st = hip_check(launch_bf16_linear(static_cast<const bf16_t*>(m.shared_w2.data), ws.shared_mid, ws.shared_out, false, rows, D, tp.local_shared_hidden, stream), "mistral5: shared w2", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(m.shared_w2, ws.shared_mid, ws.shared_out, false, rows, ws, stream), "mistral5: shared w2", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
             st = team_->all_reduce_bf16(rank, ws.shared_out, static_cast<std::uint64_t>(rows) * D);
@@ -660,9 +677,7 @@ Status Executor::run_rank_chunk(
         : (ws.final_hidden + static_cast<std::size_t>(rows - 1u) * D);
     const std::uint32_t lm_rows = all_logits ? rows : 1u;
     st = hip_check(
-        launch_bf16_linear(
-            static_cast<const bf16_t*>(rr.weights.output_weight.data),
-            lm_in, ws.logits_f32, true, lm_rows, tp.local_vocab_size, D, stream),
+        launch_linear_matrix(rr.weights.output_weight, lm_in, ws.logits_f32, true, lm_rows, ws, stream),
         "mistral5: lm_head", __FILE__, __LINE__);
     if (!st.ok()) return st;
 

@@ -3,6 +3,7 @@
 #include <shelf/core/status.h>
 #include <shelf/io/safetensors_reader.h>
 #include <shelf/models/mistral5/config.h>
+#include <shelf/quantization/exl3/exl3_int8.h>
 #include <shelf/quantization/mxfp4/mxfp4_native.h>
 
 #include <cstddef>
@@ -18,7 +19,40 @@ struct HostMatrix {
     std::uint32_t rows = 0u;
     std::uint32_t cols = 0u;
     io::SType dtype = io::SType::BF16;
+    MatrixStorageFormat format = MatrixStorageFormat::Bf16;
     std::vector<std::uint8_t> bytes;
+
+    // EXL3-INT8 payload (N-major [nt][kt][8*rate_x2] or 1D row-block packed).
+    std::uint32_t exl3_ka = 0u;
+    bool exl3_half = false;
+    std::uint32_t exl3_padded_rows = 0u;
+    std::uint32_t exl3_padded_cols = 0u;
+    std::vector<std::uint16_t> exl3_trellis;
+    std::vector<std::uint16_t> exl3_suh;
+    std::vector<std::uint16_t> exl3_svh;
+    std::vector<quantization::exl3::RateBlock> exl3_row_blocks;
+
+    // INT8-W32 payload (row-major [rows][cols] signed int8 + [rows][cols/32] fp16 scales).
+    std::vector<std::int8_t> int8_codes;
+    std::vector<std::uint16_t> int8_scales;
+
+    std::uint32_t exl3_rate_x2() const noexcept {
+        return 2u * exl3_ka + (exl3_half ? 1u : 0u);
+    }
+
+    std::size_t device_bytes() const noexcept {
+        if (format == MatrixStorageFormat::Exl3Int8) {
+            return exl3_trellis.size() * sizeof(std::uint16_t) +
+                   exl3_suh.size() * sizeof(std::uint16_t) +
+                   exl3_svh.size() * sizeof(std::uint16_t) +
+                   exl3_row_blocks.size() * sizeof(quantization::exl3::RateBlock);
+        }
+        if (format == MatrixStorageFormat::Int8W32) {
+            return int8_codes.size() * sizeof(std::int8_t) +
+                   int8_scales.size() * sizeof(std::uint16_t);
+        }
+        return bytes.size();
+    }
 };
 
 struct HostVector {
@@ -88,10 +122,41 @@ struct Mxfp4ExpertPlaneHost {
     quantization::mxfp4::Mxfp4NativeHost native;
 };
 
+struct Exl3ExpertPlaneHost {
+    std::uint32_t num_experts = 0u;
+    std::uint32_t out_features = 0u;
+    std::uint32_t in_features = 0u;
+    std::uint32_t padded_out = 0u;
+    std::uint32_t padded_in = 0u;
+    std::uint32_t ka = 0u;
+    bool half = false;
+    std::uint64_t trellis_batch_stride_bytes = 0u;
+    std::uint64_t suh_batch_stride_bytes = 0u;
+    std::uint64_t svh_batch_stride_bytes = 0u;
+    // Canonical K-major [E][kt][nt][8*rate_x2] (or variable-offset packed when expert_rates non-empty).
+    std::vector<std::uint16_t> trellis;
+    std::vector<std::uint16_t> suh;
+    std::vector<std::uint16_t> svh;
+    std::vector<quantization::exl3::RateBlock> expert_rates;
+
+    std::uint32_t rate_x2() const noexcept {
+        return 2u * ka + (half ? 1u : 0u);
+    }
+
+    std::size_t device_bytes() const noexcept {
+        return trellis.size() * sizeof(std::uint16_t) +
+               suh.size() * sizeof(std::uint16_t) +
+               svh.size() * sizeof(std::uint16_t) +
+               expert_rates.size() * sizeof(quantization::exl3::RateBlock);
+    }
+};
+
 struct RoutedExpertsHostPayload {
     RoutedExpertFormat format = RoutedExpertFormat::Mxfp4;
     Mxfp4ExpertPlaneHost w1_mxfp4;
     Mxfp4ExpertPlaneHost w2_mxfp4;
+    Exl3ExpertPlaneHost w1_exl3;
+    Exl3ExpertPlaneHost w2_exl3;
 };
 
 struct LatentMoeHostWeights {
@@ -122,6 +187,12 @@ struct CheckpointLoadStats {
     std::uint64_t qscale_tensors_validated = 0u;
     std::uint64_t mxfp4_expert_planes_loaded = 0u;
     std::uint64_t mxfp4_row_ref_exact_planes = 0u;
+    std::uint64_t exl3_linear_matrices_loaded = 0u;
+    std::uint64_t exl3_expert_planes_loaded = 0u;
+    std::uint64_t int8_w32_matrices_loaded = 0u;
+    std::uint64_t bf16_matrices_loaded = 0u;
+    std::uint64_t consumed_tensors = 0u;
+    std::uint64_t unexpected_tensors = 0u;
     std::uint64_t skipped_non_stage1_tensors = 0u;
 };
 

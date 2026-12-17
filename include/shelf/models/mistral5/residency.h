@@ -27,7 +27,22 @@ struct DeviceMatrix {
     std::uint32_t rows = 0u;
     std::uint32_t cols = 0u;
     io::SType dtype = io::SType::BF16;
+    MatrixStorageFormat format = MatrixStorageFormat::Bf16;
     std::size_t bytes = 0u;
+
+    // EXL3-INT8 device pointers (N-major trellis or 1D row-block packed).
+    std::uint32_t exl3_ka = 0u;
+    bool exl3_half = false;
+    std::uint32_t exl3_padded_rows = 0u;
+    std::uint32_t exl3_padded_cols = 0u;
+    std::uint16_t* exl3_trellis = nullptr;
+    std::uint16_t* exl3_suh = nullptr;
+    std::uint16_t* exl3_svh = nullptr;
+    quantization::exl3::RateBlock* exl3_row_blocks = nullptr;
+
+    // INT8-W32 device pointers.
+    std::int8_t* int8_codes = nullptr;
+    fp16_t* int8_scales = nullptr;
 };
 
 struct DeviceVector {
@@ -103,10 +118,29 @@ struct Mxfp4DeviceExpertPlane {
     std::uint8_t* row_ref = nullptr;
 };
 
+struct Exl3DeviceExpertPlane {
+    std::uint32_t num_experts = 0u;
+    std::uint32_t out_features = 0u;
+    std::uint32_t in_features = 0u;
+    std::uint32_t padded_out = 0u;
+    std::uint32_t padded_in = 0u;
+    std::uint32_t ka = 0u;
+    bool half = false;
+    std::uint64_t trellis_batch_stride_bytes = 0u;
+    std::uint64_t suh_batch_stride_bytes = 0u;
+    std::uint64_t svh_batch_stride_bytes = 0u;
+    std::uint16_t* trellis = nullptr;
+    std::uint16_t* suh = nullptr;
+    std::uint16_t* svh = nullptr;
+    quantization::exl3::RateBlock* expert_rates = nullptr;
+};
+
 struct RoutedExpertsDevicePayload {
     RoutedExpertFormat format = RoutedExpertFormat::Mxfp4;
     Mxfp4DeviceExpertPlane w1_mxfp4;
     Mxfp4DeviceExpertPlane w2_mxfp4;
+    Exl3DeviceExpertPlane w1_exl3;
+    Exl3DeviceExpertPlane w2_exl3;
 };
 
 struct LatentMoeDeviceWeights {
@@ -226,6 +260,12 @@ struct RankWorkspace {
     std::uint32_t mxfp4_w1_scale_stride = 0u;
     std::uint32_t mxfp4_w2_code_stride = 0u;
     std::uint32_t mxfp4_w2_scale_stride = 0u;
+
+    std::int8_t* exl3_act_codes = nullptr;
+    float* exl3_act_scales = nullptr;
+    float* exl3_yprime = nullptr;
+    std::uint32_t exl3_max_k = 0u;
+    std::size_t exl3_yprime_floats = 0u;
 
     std::int32_t* token_ids = nullptr;
     bf16_t* final_hidden = nullptr;
