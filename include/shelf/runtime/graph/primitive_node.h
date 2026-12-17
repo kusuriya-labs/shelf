@@ -290,6 +290,7 @@ struct HyperApplyNode {
     RowwiseShapeKey shape;  // hc * hidden
     uint32_t hc = 0;
     uint32_t hidden = 0;
+    uint32_t cvec_layer = UINT32_MAX;
 };
 
 // Repeat one hidden row across hc streams: out[r, h*hidden+i] = in[r, i].

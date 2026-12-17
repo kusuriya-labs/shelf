@@ -785,6 +785,7 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
             DispatchBinding b = base_binding(KernelId::HYPER_APPLY);
             b.group_size = hn.hc;
             b.flags = hn.hidden;
+            b.cvec_layer = hn.cvec_layer;
             for (uint32_t i = 0; i < 3; ++i) b.input_slots[i] = node.inputs[i].id;
             b.input_count = 3;
             auto po = c.produce(node.outputs[0]);

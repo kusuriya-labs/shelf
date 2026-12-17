@@ -719,6 +719,9 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
             layer.ple_embeddings = ple_embeddings;
         }
 
+        if (options.enable_cvec) {
+            layer.layer_index = static_cast<std::uint32_t>(li);
+        }
         layer.trace = &lowered.trace_values;
         auto out = emit_qwen4_moe_layer(em, layer, hyper, prefix.c_str());
         if (!out.ok()) return out.status();

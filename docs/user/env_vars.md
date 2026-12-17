@@ -70,6 +70,9 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_PCIE_FRAC` | `0.25` | compute / server / bench | ランタイムが使用してよい PCIe 帯域の割合（`--pcie-frac` と同等） |
 | `SHELF_PCIE_GBPS` | `25` | compute / server / bench | 想定する PCIe 帯域 GB/s（`--pcie-gbps` と同等） |
 | `SHELF_NO_WORKSPACE_REUSE` | `0` | runtime | `1` で executor の workspace 再利用を無効にする（メモリ調査用） |
+| `SHELF_CVEC_GGUF` | 未設定 | runtime | Qwen4（`qwen4_moe`）推論時に各層 FFN 後の残差ストリームへ直交射影（`h <- h - s_l (h・v_l) v_l`）を適用する GGUF ファイルパス（0 始まりの層番号 `0`〜`num_layers-1` に対応する `direction.<L>`、F32/F16/BF16 対応、単位正規化して適用） |
+| `SHELF_CVEC_LAYERS` | 全対象層 | runtime | `SHELF_CVEC_GGUF` の適用対象層範囲（0 始まり `0`〜`num_layers-1`、例: `12:29` / `12-29`、単一層は `18`） |
+| `SHELF_CVEC_SCALE` | `1.0` | runtime | `SHELF_CVEC_GGUF` の射影強度倍率（`0` で無効） |
 
 ## 3. EXL3-INT8（mul24）経路制御
 

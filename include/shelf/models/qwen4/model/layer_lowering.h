@@ -62,6 +62,7 @@ struct Qwen4LayerLowering {
     Qwen4PleLoweringIndices ple_indices;
     ::shelf::runtime::ValueId ple_embeddings{0};
 
+    std::uint32_t layer_index = UINT32_MAX;
     // Debug trace names for the intermediate values of this layer.
     std::vector<std::pair<std::string, ::shelf::runtime::ValueId>>* trace = nullptr;
 };

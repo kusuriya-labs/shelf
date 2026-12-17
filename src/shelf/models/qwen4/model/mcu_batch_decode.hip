@@ -600,7 +600,7 @@ struct McuBatchDecodeRuntime {
 
 bool mcu_batch_decode_eligible(const HostExecutionContext& ctx) noexcept {
     if (!mcu::mcu_batch_decode_enabled() || !ctx.scheduled_requests || ctx.capturing_graph ||
-        ctx.tp_active || ctx.tp_size > 1u ||
+        ctx.cvec.valid() || ctx.tp_active || ctx.tp_size > 1u ||
         mcu_mtp_verify_resident_active() || ::shelf::execution::mcu_moe_dynamic_enabled() ||
         (ctx.moe_aux && ctx.moe_aux->mcu_runtime) ||
         ctx.mcu_mtp_tail != nullptr ||

@@ -42,6 +42,7 @@ struct Qwen4LowerOptions {
     std::uint32_t loop_depth = 1u;
     ::shelf::runtime::LoopGateMode loop_gate = ::shelf::runtime::LoopGateMode::Think;
     float loop_cd_alpha = 0.0f;
+    bool enable_cvec = false;
 };
 
 // Lowers one loaded rank: embedding repeated into the hc stream stack, every decoder layer

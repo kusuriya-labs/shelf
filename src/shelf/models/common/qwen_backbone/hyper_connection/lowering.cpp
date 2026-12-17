@@ -101,7 +101,8 @@ Result<RT::ValueId> emit_hyper_connection_apply(
     RT::ValueId hyper,
     RT::ValueId sublayer,
     RT::ValueId injection,
-    const char* debug_prefix) {
+    const char* debug_prefix,
+    std::uint32_t cvec_layer) {
     (void)debug_prefix;
     const std::uint32_t width = geometry.hc * geometry.hidden;
     if (em.pg.value_features(hyper) != width ||
@@ -115,6 +116,7 @@ Result<RT::ValueId> emit_hyper_connection_apply(
     apply_node.shape = RT::RowwiseShapeKey{width};
     apply_node.hc = geometry.hc;
     apply_node.hidden = geometry.hidden;
+    apply_node.cvec_layer = cvec_layer;
     RT::ValueId applied = em.value(width, RT::ValueDType::BF16);
     em.emit(RT::PrimitiveNode{apply_node}, {hyper, sublayer, injection}, {applied});
     return applied;

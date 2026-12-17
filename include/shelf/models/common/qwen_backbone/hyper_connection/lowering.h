@@ -62,7 +62,8 @@ Result<RT::ValueId> emit_hyper_connection_apply(
     RT::ValueId hyper,
     RT::ValueId sublayer,
     RT::ValueId injection,
-    const char* debug_prefix);
+    const char* debug_prefix,
+    std::uint32_t cvec_layer = UINT32_MAX);
 
 // One Qwen4 gated-residual site:
 //

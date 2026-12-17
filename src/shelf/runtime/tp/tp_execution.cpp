@@ -1,4 +1,5 @@
 #include <shelf/runtime/tp/tp_execution.h>
+#include <shelf/runtime/cvec.h>
 
 namespace shelf::runtime {
 
@@ -187,6 +188,10 @@ void try_fuse_combine_consumer(const PrimitiveGraph& graph, const Program& progr
         segment.fusion_output = consumer.outputs[0];
     } else if (kind == PrimitiveKind::HYPER_APPLY && consumer.inputs.size() == 3u &&
                consumer.inputs[1].id == combine.id) {
+        const auto& hn = std::get<HyperApplyNode>(consumer.node);
+        if (hn.cvec_layer != UINT32_MAX && ::shelf::cvec::covers_host(hn.cvec_layer, hn.hidden)) {
+            return;
+        }
         segment.fusion = TpCombineFusion::HyperApply;
         segment.fusion_residual = consumer.inputs[0];
         segment.fusion_injection = consumer.inputs[2];

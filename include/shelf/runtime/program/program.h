@@ -151,6 +151,7 @@ struct DispatchBinding {
     DispatchFusionKind prematched_fusion = DispatchFusionKind::NONE;
     uint8_t prematched_fusion_span = 0;
     bool prematched_fusion_validated = false;
+    uint32_t cvec_layer = UINT32_MAX;
 };
 
 enum class ValueStorage : uint8_t {

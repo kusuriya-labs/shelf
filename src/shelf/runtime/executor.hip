@@ -256,6 +256,7 @@ Status build_host_execution_context(
     }
     ctx.tp_fg4_seq = fg.fg4_seq;
     ctx.tp_fg4_aborted = fg.fg4_aborted;
+    ctx.cvec = executor.cvec_device.view();
     ctx.weight_count = program.weight_slot_count;
     ctx.parameters = executor.host_parameter_table;
     ctx.parameter_count = program.parameter_slot_count;
@@ -834,6 +835,7 @@ static bool attention_plan_key_for(
     ctx.spec.max_visible_tokens = max_visible_tokens;
     ctx.block_mask_all_ones = mask_all_ones;
     ctx.batch_context = executor.batch_context;
+    ctx.cvec = executor.cvec_device.view();
     auto sig = runtime::paged_attention_plan_signature(
         program, attention_index, ctx, use_prefill);
     if (!sig.ok()) return false;
@@ -2587,6 +2589,7 @@ Executor::Executor(Executor&& other) noexcept
       config(other.config),
       batch_context_storage(std::move(other.batch_context_storage)),
       batch_context(nullptr),
+      cvec_device(std::exchange(other.cvec_device, {})),
       host_request_staging(other.host_request_staging),
       host_staging_bytes(other.host_staging_bytes),
       host_pending_staging(other.host_pending_staging),
@@ -2793,6 +2796,7 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         external_input_device_slice_bytes = other.external_input_device_slice_bytes;
         external_input_history_tokens = other.external_input_history_tokens;
         config = other.config;
+        cvec_device = std::exchange(other.cvec_device, {});
         batch_context_storage = std::move(other.batch_context_storage);
         if (batch_context_storage.device_struct.allocation_base() != nullptr) {
             batch_context = batch_context_storage.device_struct.data<::shelf::runtime::DeviceBatchContext>();
@@ -3006,7 +3010,8 @@ bool Executor::is_shutdown() const noexcept {
     return host_request_staging == nullptr && host_pending_staging == nullptr &&
            batch_context == nullptr && graph_token_bitmask_staging == nullptr &&
            presence_bitsets == nullptr && presence_update_device == nullptr &&
-           batch_context_storage.device_struct.allocation_base() == nullptr;
+           batch_context_storage.device_struct.allocation_base() == nullptr &&
+           cvec_device.d_dirs == nullptr && cvec_device.d_scales == nullptr;
 }
 
 Status executor_clear_graphs(Executor& ex) noexcept {
@@ -3217,6 +3222,12 @@ Status executor_shutdown(Executor& ex) noexcept {
             first_error = st;
         }
         ex.batch_context = nullptr;
+    }
+    {
+        Status st = ::shelf::cvec::destroy_device_table(ex.cvec_device);
+        if (first_error.ok() && !st.ok()) {
+            first_error = st;
+        }
     }
     ex.sampled_tokens = gpu::Tensor{};
     ex.logits = gpu::Tensor{};
@@ -4534,6 +4545,31 @@ Result<Executor> create_executor_from_plan(
                                       hipGetErrorString(serr), __FILE__, __LINE__);
         }
         shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
+    }
+
+    bool program_uses_cvec = false;
+    for (const auto& prog : ex.program_set.programs) {
+        for (const auto& d : prog.dispatches) {
+            if (d.cvec_layer != UINT32_MAX) {
+                program_uses_cvec = true;
+                break;
+            }
+        }
+        if (program_uses_cvec) break;
+    }
+    const auto& cvec_host = ::shelf::cvec::host_table();
+    if (program_uses_cvec && cvec_host.loaded) {
+        if (cvec_host.hidden == static_cast<uint32_t>(ex.model.geometry.hidden_size)) {
+            Status cvec_status = ::shelf::cvec::upload_device_table(ex.cvec_device, arena.device());
+            if (!cvec_status.ok()) {
+                (void)executor_shutdown(ex);
+                return cvec_status;
+            }
+        } else {
+            std::fprintf(stderr,
+                         "[cvec] WARNING: skipping control vector (hidden=%u != model hidden=%zu)\n",
+                         cvec_host.hidden, ex.model.geometry.hidden_size);
+        }
     }
 
     if (plan.post_create) {

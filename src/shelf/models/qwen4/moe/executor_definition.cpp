@@ -45,6 +45,7 @@ Result<runtime::ModelDefinition> build_model_definition(
         config.target_hidden_taps.data(), config.target_hidden_tap_count);
     options.expose_wide_hidden = config.emit_normed_token_hidden;
     options.stage = config.stage;
+    options.enable_cvec = config.loop_depth <= 1u;
     auto lowered = qwen4::lower_qwen4_to_primitives(cfg, model.weights(), options);
     if (!lowered.ok()) return lowered.status();
 
@@ -129,6 +130,9 @@ Result<runtime::ModelDefinition> build_model_definition(
             if (prev_post) {
                 Status st = prev_post(ex);
                 if (!st.ok()) return st;
+            }
+            if (ex.cvec_device.valid()) {
+                return Status::make_ok();
             }
             int dev = 0;
             if (hipGetDevice(&dev) == hipSuccess) {
