@@ -1,7 +1,6 @@
 # shelf-server
 
-OpenAI互換のchat servingアプリ。model directoryを指定して起動すると、
-`/v1` 配下で OpenAI Chat Completions API と Responses API の subset を提供する。
+モデルのディレクトリを指定して起動すると、OpenAI Chat Completions、Responses、Anthropic Messages の各 API の一部を `/v1` 配下で利用できる。
 
 ```bash
 ./build/shelf-server \
@@ -25,14 +24,21 @@ http://127.0.0.1:8123/v1
 * `GET /v1/meta`
 * `POST /v1/chat/completions`（非stream / stream）
 * `POST /v1/responses`（非stream / stream）
+* `POST /v1/messages`（JSON / SSE）
 * `POST /v1/systemone`（`joint_head.safetensors` 搭載モデルのみ）
 
-各 POST エンドポイントは UTF-8 の JSON を受け付ける。リクエスト本文の上限は 16 MiB で、超過時は HTTP 413、不正な UTF-8 または JSON には HTTP 400 を返す。
+各 POST エンドポイントは UTF-8 の JSON を受け付ける。Chat Completions、Responses、Messages の本文は 16 MiB が上限で、超過時は HTTP 413、不正な UTF-8 または JSON には HTTP 400 を返す。SystemOne の上限は 1 MiB で、超過時は HTTP 400 を返す。
 
-embeddings、vision、audio、認証、TLS、複数modelは対象外。
+embeddings、vision、audio、TLS 終端、複数モデルの同時配信は対象外。
 
 依存は Python / `aiohttp` / `transformers==5.14.1` / `jinja2` である。
 構造化出力には `xgrammar==0.2.9` が必要である。未導入でも通常の request は利用できる。
+
+## API キー認証
+
+環境変数 `SHELF_API_KEY` を設定して起動すると、`GET /health` と `GET /readiness` を除くすべての要求に認証が必要になる。`--api-key` を指定すると環境変数より優先する。両方を省略した場合だけ認証が無効になる。キーには空白を含まない表示可能な ASCII 文字を 1 文字以上使う。空文字列などの無効な設定では起動しない。
+
+クライアントは `Authorization: Bearer <key>` または `x-api-key: <key>` を送る。どちらも一致しない場合は HTTP 401 を返す。コマンドラインへのキーの露出を避けるには環境変数を使う。外部に公開する場合は TLS を終端するプロキシなどで通信を保護する。
 
 ## 起動
 
@@ -118,6 +124,7 @@ SHELF_MCU=1 ./build/shelf-server \
 | `--model MODEL` | model name reported by the API |
 | `--host HOST` | listen address (default 127.0.0.1) |
 | `--port PORT` | listen port (default 8000) |
+| `--api-key API_KEY` | API キー認証を有効にする（環境変数 SHELF_API_KEY より優先） |
 | `--compute COMPUTE` | shelf-compute path |
 | `--max-seq-len N\|auto` | max sequence length: auto \| N (default auto: sizes up to 131072 within model limit and available VRAM; PLaMo 3: 2048) |
 | `--max-num-batched-tokens MAX_NUM_BATCHED_TOKENS` | 1ステップのトークン数の上限。executor の行数もこの値から決まる（既定 8192） |
@@ -324,6 +331,8 @@ Qwen3.8-27B-DFlash2、同時 request 1 件では追加 scratch は 16.953 MiB。
 ## 使い方
 
 ### chat completions
+
+`enable_thinking` はトップレベルにも指定できる。`chat_template_kwargs.enable_thinking` と両方を指定する場合は同じ真偽値を使う。値が異なると HTTP 400 を返す。トップレベルの `null` は省略と同じ扱いで、両方を省略した場合の既定値は `true` である。
 
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
@@ -730,6 +739,22 @@ cancel される（`finish_reason="cancelled"`）。MTP の prefill は次の ch
 生成は次の spec round で反映する。cancel は request-specific であり、他の in-flight
 request の KV / GDN / token stream には影響しない。
 
+## Anthropic Messages API
+
+`POST /v1/messages` には `model`、正の整数の `max_tokens`、空でない `messages` を指定する。次の例は認証を有効にしたサーバーから SSE で受け取る。通常の JSON でまとめて受け取る場合は `stream` を省略する。
+
+```bash
+curl -N http://127.0.0.1:8123/v1/messages \
+  -H "x-api-key: $SHELF_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"shelf","max_tokens":256,"stream":true,"messages":[{"role":"user","content":"こんにちは"}]}'
+```
+
+- `system` は文字列または text ブロックの配列で指定する。画像には対応しない。`stop_sequences` は最大 64 件で、一致すると `stop_reason` が `stop_sequence` になり、停止文字列を返す。
+- 思考出力は既定で無効である。対応モデルでは `"thinking":{"type":"enabled","budget_tokens":128}` のように指定する。Shelf では `max_tokens` 未満の正の整数を予算に使える。思考ブロックは署名なしで返す。`signature` 付きの履歴、`adaptive`、思考とツール強制の併用には HTTP 400 を返す。
+- カスタムツールは `name` と `input_schema` で定義する。`tool_choice.type` は `auto`、`none`、`any`、`tool`（`name` 必須）に対応する。`strict: true` と `disable_parallel_tool_use: true` は HTTP 400 になる。応答の各 `tool_use.id` に対応する `tool_result.tool_use_id` を次の user メッセージの先頭に 1 件ずつ含める。
+- `metadata`、`anthropic_version`、`service_tier`、ブロックやツールの `cache_control` は推論やキャッシュ制御には使わない。トップレベルの `cache_control` や `output_config` など未対応の項目には HTTP 400 を返す。
+
 ## Responses API
 
 `POST /v1/responses` はテキストと function calling に対応し、`stream: true` では
@@ -759,7 +784,7 @@ stream では `response.incomplete` で終了する。正常終了時は `respon
 `web_search` と `namespace` tool はモデルに渡さず除外するため、検索や namespace 内の tool は使えない。
 `GET /v1/responses` と保存済み response の取得には対応しない。
 
-OpenAI Python SDK の例（認証は行わないため API key は任意の値）:
+以下はサーバーの認証を無効にした場合の OpenAI Python SDK の例である。認証時は `api_key` に設定済みのキーを渡す。
 
 ```python
 from openai import OpenAI
@@ -867,7 +892,7 @@ budget を要求するが、server は明示 `max_tokens` を残り context wind
 `stream_options.include_usage` を OpenCode が既定で送るため、server 側の
 stream 応答に usage チャンクが載っていればそのまま表示される。
 
-`SHELF_API_KEY` は任意の dummy 値でよい（Shelf は認証を行わない）。
+認証時はクライアントの `SHELF_API_KEY` にサーバーと同じキーを指定する。
 model は `shelf/shelf` を選ぶ。
 
 ### Codex CLI

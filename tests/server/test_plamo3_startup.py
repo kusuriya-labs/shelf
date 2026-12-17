@@ -50,7 +50,7 @@ class Site:
 def test_warmup_recovery():
     with (patch.object(server.codec, "load_processor", lambda path, *, max_seq_len: object()),
           patch.multiple(server, AsyncComputeClient=Compute, ChatService=Service,
-                         build_compute_argv=lambda opts: [], create_app=lambda *args: None),
+                         build_compute_argv=lambda opts: [], create_app=lambda *args, api_key=None: None),
           patch.multiple(server.web, AppRunner=Runner, TCPSite=Site)):
         with tempfile.TemporaryDirectory() as temp:
             config = {"model_type": "plamo3", "hidden_size": 2560, "num_hidden_layers": 24,

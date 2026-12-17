@@ -478,7 +478,7 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
             for args, exp_tp, exp_ep, exp_bb, exp_mode, exp_banner in cases:
                 captured = {}
 
-                def fake_create_app(service, compute, server_meta=None):
+                def fake_create_app(service, compute, server_meta=None, *, api_key=None):
                     captured["server_meta"] = dict(server_meta or {})
                     return None
 

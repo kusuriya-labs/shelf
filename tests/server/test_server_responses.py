@@ -100,7 +100,7 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
         with patch("shelf_server._parse_json", side_effect=parse):
             for size in (_JSON_OFFLOAD_BYTES - 1, _JSON_OFFLOAD_BYTES):
                 body = raw.ljust(size)
-                value = await _read_json(SimpleNamespace(read=AsyncMock(return_value=body)))
+                value = await _read_json(SimpleNamespace(content_length=size, read=AsyncMock(return_value=body)))
                 self.assertEqual(value, json.loads(body))
         self.assertEqual(threads[0], threading.get_ident())
         self.assertNotEqual(threads[1], threading.get_ident())
