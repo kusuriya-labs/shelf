@@ -346,7 +346,7 @@ class ServerMtpDefaultTest(unittest.TestCase):
             async def start(self):
                 raise Ready()
 
-        def fake_create_app(service, compute, server_meta=None):
+        def fake_create_app(service, compute, server_meta=None, *, api_key=None):
             captured["server_meta"] = dict(server_meta or {})
             return None
 

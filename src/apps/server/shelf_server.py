@@ -861,6 +861,7 @@ async def handle_responses(request: web.Request) -> web.Response:
             f"internal error: {exc}", code="internal_error"), status=500)
 
 
+_MAX_BODY_BYTES = 16 * 1024 * 1024
 _JSON_OFFLOAD_BYTES = 256 * 1024
 
 
@@ -873,6 +874,8 @@ async def _read_json(request: web.Request, *, parse=None, limit=None):
         parse = _parse_json
     try:
         if limit is None:
+            if request.content_length is not None and request.content_length > _MAX_BODY_BYTES:
+                raise OpenAIProtocolError("request body exceeds 16 MiB", status=413)
             raw = await request.read()
         else:
             raw = bytearray()
@@ -941,26 +944,27 @@ async def handle_messages(request: web.Request) -> web.Response:
             anthropic_protocol.anthropic_exception_body(exc),
             status=exc.status,
         )
-    except ComputeUnavailableError as exc:
+    except ComputeUnavailableError:
         return web.json_response(
             anthropic_protocol.anthropic_error_body(
-                str(exc), error_type="overloaded_error"
+                "service unavailable", error_type="overloaded_error"
             ),
             status=503,
         )
-    except ComputeError as exc:
+    except ComputeError:
+        _log(traceback.format_exc())
         return web.json_response(
-            anthropic_protocol.anthropic_error_body(str(exc), error_type="api_error"),
+            anthropic_protocol.anthropic_error_body("generation failed", error_type="api_error"),
             status=500,
         )
     except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
         raise
-    except Exception as exc:  # noqa: BLE001 - never leak a traceback to the client
+    except Exception:
         _log("unhandled anthropic messages failure:")
         _log(traceback.format_exc())
         return web.json_response(
             anthropic_protocol.anthropic_error_body(
-                f"internal error: {exc}", error_type="api_error"
+                "internal error", error_type="api_error"
             ),
             status=500,
         )
@@ -1103,7 +1107,7 @@ async def handle_readiness(request: web.Request) -> web.Response:
 
 
 def _extract_bearer_token(header: str | None) -> str | None:
-    if not header:
+    if not header or not header.isascii():
         return None
     parts = header.split(None, 1)
     if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1]:
@@ -1111,7 +1115,13 @@ def _extract_bearer_token(header: str | None) -> str | None:
     return None
 
 
+def _valid_api_key(value: str) -> bool:
+    return bool(value) and value.isascii() and value.isprintable() and " " not in value
+
+
 def make_api_key_middleware(api_key: str):
+    if not _valid_api_key(api_key):
+        raise ValueError("API key must contain only visible ASCII characters")
     expected = api_key
 
     @web.middleware
@@ -1123,7 +1133,7 @@ def make_api_key_middleware(api_key: str):
         x_api_key = request.headers.get("x-api-key")
         authorized = (
             (bearer is not None and hmac.compare_digest(bearer, expected))
-            or (x_api_key is not None and hmac.compare_digest(x_api_key, expected))
+            or (x_api_key is not None and x_api_key.isascii() and hmac.compare_digest(x_api_key, expected))
         )
         if not authorized:
             if request.path.startswith("/v1/messages"):
@@ -1148,14 +1158,18 @@ def make_api_key_middleware(api_key: str):
     return api_key_middleware
 
 
+def _http_runner(app: web.Application) -> web.AppRunner:
+    return web.AppRunner(app, access_log=None, handler_cancellation=True)
+
+
 def create_app(service: ChatService, compute,
                server_meta: dict | None = None,
                systemone_service: SystemOneService | None = None,
                *,
                api_key: str | None = None) -> web.Application:
-    middlewares = [make_api_key_middleware(api_key)] if api_key else []
+    middlewares = [make_api_key_middleware(api_key)] if api_key is not None else []
     app = web.Application(
-        client_max_size=64 * 1024 * 1024,
+        client_max_size=_MAX_BODY_BYTES,
         middlewares=middlewares,
     )
 
@@ -1269,8 +1283,8 @@ def parse_args(argv=None):
                         help="listen address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8000,
                         help="listen port (default 8000)")
-    parser.add_argument("--api-key", default=os.environ.get("SHELF_API_KEY") or None,
-                        help="require API key via Authorization: Bearer or x-api-key header (env: SHELF_API_KEY)")
+    parser.add_argument("--api-key", default=os.environ.get("SHELF_API_KEY"),
+                        help="API キー認証を有効にする（環境変数 SHELF_API_KEY より優先）")
     parser.add_argument("--compute", default=None, help="shelf-compute path")
 
     parser.add_argument("--max-seq-len", type=max_seq_len_value, default="auto",
@@ -1454,6 +1468,8 @@ def parse_args(argv=None):
     parser.add_argument("--logit-bias-file", default=None,
                         help="トークン単位のカスタムロジットバイアスファイル（テキスト `id:bias` または JSON オブジェクト、-100 以下で禁止）")
     opts = parser.parse_args(argv)
+    if opts.api_key is not None and not _valid_api_key(opts.api_key):
+        parser.error("--api-key / SHELF_API_KEY must contain only visible ASCII characters")
     tp_explicit = opts.tensor_parallel is not None
     ep_explicit = opts.expert_parallel is not None
     pp_explicit = opts.pipeline_parallel is not None
@@ -2067,8 +2083,8 @@ async def _serve(opts) -> int:
         server_meta["inference_budget"]["reasoning_budget_tokens"] = 0
         server_meta["inference_budget"]["answer_reserve_tokens"] = 0
         server_meta["inference_budget"]["thinking_budget_tokens"] = 0
-    app = create_app(service, compute, server_meta, api_key=opts.api_key or None)
-    runner = web.AppRunner(app, access_log=None)
+    app = create_app(service, compute, server_meta, api_key=opts.api_key)
+    runner = _http_runner(app)
     await runner.setup()
     site = web.TCPSite(runner, opts.host, opts.port)
     await site.start()

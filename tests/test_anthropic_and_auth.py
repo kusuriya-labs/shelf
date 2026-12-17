@@ -1,10 +1,8 @@
-#!/usr/bin/env python3
-"""Unit tests for Phase 1: API-key auth middleware, top-level enable_thinking,
-and native Anthropic Messages API (/v1/messages).
-"""
+"""API キー認証と Messages API の回帰テスト。"""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -17,23 +15,24 @@ root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / "src/apps/server"))
 sys.path.insert(0, str(root / "src/apps/common"))
 
-from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
+from aiohttp import ClientSession, web
+from aiohttp.test_utils import TestClient as HTTPClient, TestServer as HTTPServer
 
-import shelf_server  # noqa: E402
-from shelf_server import create_app, parse_args  # noqa: E402
-from serverlib.anthropic_protocol import (  # noqa: E402
+import shelf_server
+from shelf_server import create_app, parse_args
+from serverlib.anthropic_protocol import (
     encode_anthropic_message,
     parse_anthropic_request,
 )
-from serverlib.chat_service import (  # noqa: E402
+from serverlib.chat_service import (
     AssistantResult,
     ContentDelta,
     ReasoningDelta,
     StreamDone,
     ToolCallDelta,
 )
-from serverlib.compute_client import ComputeUnavailableError  # noqa: E402
-from serverlib.openai_protocol import (  # noqa: E402
+from serverlib.compute_client import ComputeUnavailableError
+from serverlib.openai_protocol import (
     OpenAIProtocolError,
     openai_messages_to_hf,
     parse_chat_request,
@@ -251,7 +250,7 @@ class TestAnthropicProtocolParsing(unittest.TestCase):
                 {
                     "role": "assistant",
                     "content": [
-                        {"type": "thinking", "thinking": "Need weather tool.", "signature": "sig123"},
+                        {"type": "thinking", "thinking": "Need weather tool."},
                         {"type": "text", "text": "Checking..."},
                         {"type": "tool_use", "id": "toolu_abc", "name": "get_weather", "input": {"city": "Tokyo"}},
                     ],
@@ -294,6 +293,47 @@ class TestAnthropicProtocolParsing(unittest.TestCase):
         self.assertEqual(parse_anthropic_request({**base, "tool_choice": {"type": "auto"}}).tool_choice, "auto")
         self.assertEqual(parse_anthropic_request({**base, "tool_choice": {"type": "any"}}).tool_choice, "required")
         self.assertEqual(parse_anthropic_request({**base, "tool_choice": {"type": "none"}}).tool_choice, "none")
+
+    def test_thinking_and_tool_constraints(self):
+        base = {"model": "shelf-test", "max_tokens": 32,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"name": "ping", "input_schema": {"type": "object"}}]}
+        self.assertFalse(parse_anthropic_request(base).enable_thinking)
+        for extra in (
+            {"thinking": {"type": "enabled"}},
+            {"thinking": {"type": "enabled", "budget_tokens": 32}},
+            {"thinking": {"type": "enabled", "budget_tokens": True}},
+            {"thinking": {"type": "enabled", "budget_tokens": 8}, "tool_choice": {"type": "any"}},
+            {"tool_choice": {"type": "auto", "name": "ping"}},
+            {"tool_choice": {"type": "tool", "name": "missing"}},
+            {"tools": [{"name": "ping", "input_schema": {}, "defer_loading": True}]},
+            {"messages": [{"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "x", "signature": "opaque"}]}]},
+        ):
+            with self.subTest(extra=extra), self.assertRaises(OpenAIProtocolError) as ctx:
+                parse_anthropic_request({**base, **extra})
+            self.assertEqual(ctx.exception.status, 400)
+
+    def test_tool_result_matching(self):
+        call = {"type": "tool_use", "id": "one", "name": "ping", "input": {}}
+        result = {"type": "tool_result", "tool_use_id": "one", "is_error": True, "content": "timeout"}
+        assistant = {"role": "assistant", "content": [call]}
+        user = {"role": "user", "content": [result]}
+        base = {"model": "shelf-test", "max_tokens": 32}
+        chat = parse_anthropic_request({**base, "messages": [assistant, user]})
+        self.assertEqual(chat.messages[-1]["content"], "Error: timeout")
+        for messages in ([user], [assistant], [assistant, {**user, "content": [result, result]}],
+                         [{**assistant, "content": [call, call]}, user],
+                         [assistant, {**user, "content": [{"type": "text", "text": "x"}, result]}]):
+            with self.subTest(messages=messages), self.assertRaises(OpenAIProtocolError):
+                parse_anthropic_request({**base, "messages": messages})
+
+    def test_malformed_tool_input_is_not_replaced(self):
+        for arguments in ("invalid", "[]", "null"):
+            result = AssistantResult("", [{"function": {"name": "ping", "arguments": arguments}}],
+                                     "tool_calls", 7, 3)
+            with self.assertRaises(ValueError):
+                encode_anthropic_message(SimpleNamespace(model="shelf-test"), result)
 
     def test_image_block_hook_returns_400(self):
         with self.assertRaises(OpenAIProtocolError) as ctx:
@@ -343,14 +383,14 @@ class TestCliApiKey(unittest.TestCase):
     def test_cli_api_key_default_env_and_override(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("SHELF_API_KEY", None)
-            opts = parse_args(["--model-dir", "/tmp/m"])
+            opts = parse_args(["--model-dir", "models/unused"])
             self.assertIsNone(opts.api_key)
 
         with patch.dict(os.environ, {"SHELF_API_KEY": "env-key-1"}):
-            opts = parse_args(["--model-dir", "/tmp/m"])
+            opts = parse_args(["--model-dir", "models/unused"])
             self.assertEqual(opts.api_key, "env-key-1")
 
-            opts_cli = parse_args(["--model-dir", "/tmp/m", "--api-key", "cli-key-2"])
+            opts_cli = parse_args(["--model-dir", "models/unused", "--api-key", "cli-key-2"])
             self.assertEqual(opts_cli.api_key, "cli-key-2")
 
 
@@ -359,14 +399,97 @@ class TestAuthAndAnthropicHTTP(unittest.IsolatedAsyncioTestCase):
         service = FakeService()
         compute = FakeCompute()
         app = create_app(service, compute, api_key=api_key)
-        client = TestClient(TestServer(app))
+        client = HTTPClient(HTTPServer(app))
         await client.start_server()
         self.addAsyncCleanup(client.close)
         return client, service, app
 
-    async def test_client_max_size_is_64_mib(self):
+    async def test_client_max_size_is_16_mib(self):
         _, _, app = await self._make_client()
-        self.assertEqual(app._client_max_size, 64 * 1024 * 1024)
+        self.assertEqual(app._client_max_size, 16 * 1024 * 1024)
+
+    async def test_key_configuration_and_header_errors(self):
+        for key in ("", " ", "a b", "非ASCII"):
+            with self.assertRaises(ValueError):
+                create_app(FakeService(), FakeCompute(), api_key=key)
+        for value in ("", "   ", "a b", "非ASCII"):
+            with patch.dict(os.environ, {"SHELF_API_KEY": "configured"}), self.assertRaises(SystemExit):
+                parse_args(["--model-dir", "models/unused", "--api-key", value])
+            with patch.dict(os.environ, {"SHELF_API_KEY": value}), self.assertRaises(SystemExit):
+                parse_args(["--model-dir", "models/unused"])
+        client, _, _ = await self._make_client(api_key="configured")
+        for header in ({"x-api-key": "非ASCII"}, {"Authorization": "Bearer 非ASCII"}):
+            response = await client.get("/v1/models", headers=header)
+            self.assertEqual(response.status, 401)
+
+    async def test_disconnect_while_waiting_for_first_token(self):
+        for path in ("/v1/messages", "/v1/chat/completions", "/v1/responses"):
+            with self.subTest(path=path):
+                started, closed = asyncio.Event(), asyncio.Event()
+
+                async def stalled(chat, prepared):
+                    try:
+                        started.set()
+                        await asyncio.Future()
+                        yield ContentDelta("unreachable")
+                    finally:
+                        closed.set()
+
+                service = FakeService()
+                service.stream = stalled
+                runner = shelf_server._http_runner(create_app(service, FakeCompute()))
+                await runner.setup()
+                try:
+                    site = web.TCPSite(runner, "127.0.0.1", 0)
+                    await site.start()
+                    url = f"http://127.0.0.1:{runner.addresses[0][1]}{path}"
+                    payload = {"input": "x"} if path == "/v1/responses" else {
+                        "messages": [{"role": "user", "content": "x"}], "max_tokens": 32}
+                    async with ClientSession() as client:
+                        async with asyncio.timeout(3):
+                            response = await client.post(url, json={**payload, "model": "shelf-test", "stream": True})
+                            self.assertEqual(response.status, 200)
+                            await started.wait()
+                            response.close()
+                            await closed.wait()
+                finally:
+                    await runner.cleanup()
+
+    async def test_oversize_rejected_before_body_and_during_chunked_read(self):
+        client, service, _ = await self._make_client()
+        reader, writer = await asyncio.open_connection(client.server.host, client.server.port)
+        try:
+            writer.write(b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 62914560\r\n\r\n")
+            await writer.drain()
+            self.assertIn(b" 413 ", await asyncio.wait_for(reader.readline(), 2))
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+        async def chunks():
+            chunk = b" " * 65536
+            for _ in range(257):
+                yield chunk
+
+        response = await client.post("/v1/messages", data=chunks())
+        self.assertEqual(response.status, 413)
+        self.assertIsNone(service.request)
+
+    async def test_messages_size_error(self):
+        client, _, _ = await self._make_client()
+        r = await client.post("/v1/messages", data=b" " * (16 * 1024 * 1024 + 1))
+        self.assertEqual(r.status, 413)
+        error = (await r.json())["error"]
+        self.assertEqual(error["type"], "request_too_large")
+        self.assertIn("16 MiB", error["message"])
+
+    async def test_unsupported_tool_guarantees(self):
+        base = {"model": "shelf-test", "max_tokens": 4,
+                "messages": [{"role": "user", "content": "x"}]}
+        for extra in ({"tool_choice": {"type": "auto", "disable_parallel_tool_use": True}},
+                      {"tools": [{"name": "f", "input_schema": {"type": "object"}, "strict": True}]}):
+            with self.assertRaises(OpenAIProtocolError):
+                parse_anthropic_request({**base, **extra})
 
     async def test_no_api_key_allows_unauthenticated_requests(self):
         client, _, _ = await self._make_client(api_key=None)
@@ -391,14 +514,11 @@ class TestAuthAndAnthropicHTTP(unittest.IsolatedAsyncioTestCase):
         secret = "test-secret-key-123"
         client, _, _ = await self._make_client(api_key=secret)
 
-        # GET /health and GET /readiness bypass auth
         self.assertEqual((await client.get("/health")).status, 200)
         self.assertEqual((await client.get("/readiness")).status, 200)
 
-        # Non-GET /health must NOT bypass auth
         self.assertEqual((await client.post("/health")).status, 401)
 
-        # Missing / wrong key on OpenAI routes -> OpenAI 401 envelope
         for headers in ({}, {"Authorization": "Bearer wrong"}, {"x-api-key": "wrong"}, {"Authorization": "Basic abc"}):
             resp = await client.post(
                 "/v1/chat/completions",
@@ -415,7 +535,6 @@ class TestAuthAndAnthropicHTTP(unittest.IsolatedAsyncioTestCase):
                 }
             })
 
-        # Missing / wrong key on /v1/messages -> Anthropic 401 envelope
         for headers in ({}, {"x-api-key": "wrong"}, {"Authorization": "Bearer wrong"}):
             resp = await client.post(
                 "/v1/messages",
@@ -432,7 +551,6 @@ class TestAuthAndAnthropicHTTP(unittest.IsolatedAsyncioTestCase):
                 },
             })
 
-        # Valid Bearer OR valid x-api-key accepted on BOTH endpoints
         for headers in ({"Authorization": f"Bearer {secret}"}, {"x-api-key": secret}):
             r_chat = await client.post(
                 "/v1/chat/completions",
@@ -509,6 +627,7 @@ class TestAuthAndAnthropicHTTP(unittest.IsolatedAsyncioTestCase):
         resp = await client.post("/v1/messages", json={
             "model": "shelf-test",
             "max_tokens": 128,
+            "thinking": {"type": "enabled", "budget_tokens": 64},
             "stream": True,
             "messages": [{"role": "user", "content": "Hi"}],
         })
@@ -575,7 +694,6 @@ class TestAuthAndAnthropicHTTP(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(partial), {"city": "Tokyo"})
         self.assertEqual(frames[5][1]["delta"], {"stop_reason": "tool_use", "stop_sequence": None})
 
-        # Stop sequence streaming
         service.tool = False
         service.stop_sequence = "STOP_HERE"
         resp2 = await client.post("/v1/messages", json={
@@ -592,7 +710,6 @@ class TestAuthAndAnthropicHTTP(unittest.IsolatedAsyncioTestCase):
     async def test_anthropic_error_responses(self):
         client, service, _ = await self._make_client()
 
-        # Unknown model -> 404 not_found_error
         r404 = await client.post("/v1/messages", json={
             "model": "wrong-model",
             "max_tokens": 32,
@@ -601,7 +718,6 @@ class TestAuthAndAnthropicHTTP(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r404.status, 404)
         self.assertEqual((await r404.json())["error"]["type"], "not_found_error")
 
-        # Image block -> 400 invalid_request_error
         r400 = await client.post("/v1/messages", json={
             "model": "shelf-test",
             "max_tokens": 32,
@@ -613,7 +729,6 @@ class TestAuthAndAnthropicHTTP(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r400.status, 400)
         self.assertEqual((await r400.json())["error"]["type"], "invalid_request_error")
 
-        # Compute unavailable -> 503 overloaded_error
         service.unavailable = True
         r503 = await client.post("/v1/messages", json={
             "model": "shelf-test",
@@ -623,7 +738,6 @@ class TestAuthAndAnthropicHTTP(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r503.status, 503)
         self.assertEqual((await r503.json())["error"]["type"], "overloaded_error")
 
-        # Streaming error -> SSE error event
         service.unavailable = False
         service.stream_error = True
         r_err = await client.post("/v1/messages", json={
@@ -636,6 +750,7 @@ class TestAuthAndAnthropicHTTP(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frames[-1][0], "error")
         self.assertEqual(frames[-1][1]["type"], "error")
         self.assertEqual(frames[-1][1]["error"]["type"], "api_error")
+        self.assertNotIn("boom", str(frames))
 
 
 if __name__ == "__main__":

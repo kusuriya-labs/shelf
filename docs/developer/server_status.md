@@ -5,18 +5,19 @@ Shelf Server (`shelf-server`) の開発者向け入口である。server の対�
 
 ## Scope
 
-OpenAI 互換の serving product であり、inference engine ではない。
-`shelf-server` 自身が aiohttp で OpenAI Chat Completions の subset を提供し、
+`shelf-server` は aiohttp で OpenAI Chat Completions、Responses、Anthropic Messages の各 API の一部を提供し、
 `shelf-compute --serve-stdio` へ直接 JSONL stdio で接続する。
 
 ```text
-OpenAI client
+OpenAI / Anthropic client
     │ HTTP / SSE
     ▼
 shelf-server
     ├── aiohttp
     ├── openai_protocol.py      request validation / wire encoding
     ├── responses_protocol.py   Responses API validation / wire encoding
+    ├── anthropic_protocol.py   Messages の入力検証と JSON 応答の変換
+    ├── anthropic_service.py    Messages の SSE イベント生成
     ├── chat_service.py         HF messages -> chat template -> compute -> response parser
     ├── replica_router.py       multi-replica DP router (prefix affinity + load balance)
     └── compute_client.py       asyncio native JSONL client
@@ -74,6 +75,16 @@ DP 起動時の PLE テーブルはサーバーが作る匿名 memfd に置く�
 - concurrent serving（複数 request が Continuous Batching へ到達する）
 - request cancellation（HTTP client disconnect → JSONL cancel → ContinuousBatcher cancel）
 - DFlash2 speculative decode（通常経路および構造化出力付き request）
+
+## 認証と Messages の処理
+
+`--api-key` または `SHELF_API_KEY` が設定されている場合は、起動時にキーを検証し、本文を読む前にミドルウェアで照合する。認証対象と入力形式は[利用ガイド](../user/server.md#api-キー認証)を参照する。非 ASCII の資格情報は一致と見なさない。キーはサーバーのメタデータや推論引数に含めない。
+
+`POST /v1/messages` は検証後に共通の `ChatRequest` に変換する。Chat Completions ではトップレベルの `enable_thinking` と `chat_template_kwargs.enable_thinking` の矛盾を拒否する。Messages では `thinking` の省略を無効に変換する。[対応範囲](../user/server.md#anthropic-messages-api)に従い、署名は生成も検証もせず、署名付きの入力は拒否する。ツール履歴では呼び出し ID と結果を一対一で照合し、失敗した結果には `Error: ` を付ける。
+
+Chat Completions、Responses、Messages は本文長が既知で 16 MiB を超える場合、読み込み前に HTTP 413 を返す。長さ不明の転送でも aiohttp が読み込み中に上限を検査する。Messages の超過エラーは `request_too_large` である。
+
+HTTP サーバーは `handler_cancellation=True` で起動する。SSE の出力待ちでも切断時に生成処理へキャンセルが伝わり、ストリームを `finally` で閉じる。Messages の正常終了は `message_delta` と `message_stop`、配信開始後の異常終了は `error` で通知する。
 
 ## Unsupported
 
@@ -188,10 +199,9 @@ compute は request が完了するたびに stderr へ 1 行を出す。server 
 ## Known limitations
 
 - reasoning token 数の内訳（`completion_tokens_details.reasoning_tokens`）と、
-  client からの thinking 予算指定、履歴の server 側永続化は未実装である。
-  thinking 予算自体は server 既定値で compute 側に強制される
+  履歴の server 側永続化は未実装である。thinking 予算は要求やサーバーの設定に従う
   （[reasoning.md](reasoning.md) 「thinking 予算」）。
 - `Full JSON Schema semantics` は保証しない。非 strict tool の schema は chat template へ
   説明として渡すだけである。strict tool は対応する subset を生成時に制約する。
-- embeddings / vision / audio / realtime API / authentication / TLS termination /
+- embeddings / vision / audio / realtime API / TLS termination /
   multi-model hot loading は対象外。

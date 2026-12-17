@@ -1,4 +1,4 @@
-"""Anthropic Messages API (/v1/messages) SSE streaming adapter over ChatService."""
+"""ChatService の出力を Messages API の SSE に変換する。"""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ class AnthropicStream:
         self.current_key: Any = None
         self.current_index: int | None = None
         self.has_tool_calls = False
+        self.next_tool_index = 0
 
     @staticmethod
     def event(kind: str, payload: dict[str, Any]) -> bytes:
@@ -137,6 +138,9 @@ class AnthropicStream:
             key = ("tool_use", delta.index)
             events = []
             if self.current_key != key:
+                if delta.index != self.next_tool_index or not delta.name:
+                    raise ValueError("invalid tool call sequence")
+                self.next_tool_index += 1
                 events.extend(
                     self._open_block(
                         key,
@@ -194,10 +198,10 @@ class AnthropicStream:
         events.append(self.event("message_stop", {"type": "message_stop"}))
         return events
 
-    def fail(self, exc: Exception) -> bytes:
+    def fail(self) -> bytes:
         return self.event(
             "error",
-            anthropic_error_body(str(exc), error_type="api_error"),
+            anthropic_error_body("generation failed", error_type="api_error"),
         )
 
 
@@ -228,15 +232,13 @@ async def stream_anthropic_message(request, service, chat, prepared):
             for chunk in chunks:
                 await response.write(chunk)
         if not finished:
-            await response.write(
-                state.fail(RuntimeError("generation ended without a terminal event"))
-            )
+            await response.write(state.fail())
         await response.write_eof()
     except (ConnectionResetError, BrokenPipeError):
         pass
-    except Exception as exc:  # noqa: BLE001 - never leak a traceback over SSE
+    except Exception:
         try:
-            await response.write(state.fail(exc))
+            await response.write(state.fail())
             await response.write_eof()
         except (ConnectionResetError, BrokenPipeError):
             pass

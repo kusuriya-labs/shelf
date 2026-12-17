@@ -100,7 +100,7 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
         with patch("shelf_server._parse_json", side_effect=parse):
             for size in (_JSON_OFFLOAD_BYTES - 1, _JSON_OFFLOAD_BYTES):
                 body = raw.ljust(size)
-                value = await _read_json(SimpleNamespace(read=AsyncMock(return_value=body)))
+                value = await _read_json(SimpleNamespace(content_length=size, read=AsyncMock(return_value=body)))
                 self.assertEqual(value, json.loads(body))
         self.assertEqual(threads[0], threading.get_ident())
         self.assertNotEqual(threads[1], threading.get_ident())
@@ -108,7 +108,7 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
     async def test_body_errors(self):
         for endpoint in ("/v1/responses", "/v1/chat/completions"):
             for data, status in ((b'{"x":"\xff"}', 400), (b'{' + b' ' * 262144, 400),
-                                 (b' ' * (64 * 1024 * 1024 + 1), 413)):
+                                 (b' ' * (16 * 1024 * 1024 + 1), 413)):
                 response = await self.client.post(endpoint, data=data)
                 self.assertEqual(response.status, status)
                 self.assertIn("error", await response.json())

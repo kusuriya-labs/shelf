@@ -1,11 +1,4 @@
-"""Anthropic Messages API (/v1/messages) input validation and response encoding.
-
-Translates Anthropic Messages requests into Shelf's internal ``ChatRequest``
-and encodes ``AssistantResult`` responses back to the Anthropic Messages wire
-format.  Harmless client metadata fields (``metadata``, ``anthropic_version``,
-``service_tier``, and ``cache_control`` on content/system/tool blocks) are
-accepted and ignored.  Unknown top-level parameters are rejected with HTTP 400.
-"""
+"""Messages API のリクエスト検証と応答変換。"""
 
 from __future__ import annotations
 
@@ -48,6 +41,8 @@ def anthropic_error_type(status: int, code: str | None = None) -> str:
         return "permission_error"
     if status == 404:
         return "not_found_error"
+    if status == 413:
+        return "request_too_large"
     if status == 429:
         return "rate_limit_error"
     if status == 503 or code == "service_unavailable":
@@ -74,7 +69,7 @@ def anthropic_error_body(
 def anthropic_exception_body(exc: Any) -> dict[str, Any]:
     status = getattr(exc, "status", 400)
     code = getattr(exc, "code", None)
-    message = getattr(exc, "message", str(exc))
+    message = "generation failed" if status >= 500 else getattr(exc, "message", str(exc))
     return anthropic_error_body(
         message,
         error_type=anthropic_error_type(status, code),
@@ -90,10 +85,6 @@ def _reject(param: str, message: str | None = None) -> None:
 
 
 def parse_anthropic_image_block(block: dict[str, Any], param: str) -> dict[str, Any]:
-    """Hook for Anthropic ``image`` content blocks (wired in Vision phase).
-
-    Raises HTTP 400 until the vision backend is enabled.
-    """
     raise OpenAIProtocolError(
         "image content blocks are not supported yet (vision backend is not enabled)",
         param=param,
@@ -166,6 +157,8 @@ def _parse_messages(raw_messages: Any, system_text: str | None) -> list[dict[str
     if system_text is not None:
         messages.append({"role": "system", "content": system_text})
 
+    pending_tools: set[str] = set()
+    seen_tools: set[str] = set()
     for index, msg in enumerate(raw_messages):
         p = f"messages[{index}]"
         if not isinstance(msg, dict):
@@ -177,6 +170,8 @@ def _parse_messages(raw_messages: Any, system_text: str | None) -> list[dict[str
                 param=f"{p}.role",
             )
         content = msg.get("content")
+        if pending_tools and (role != "user" or not isinstance(content, list)):
+            raise OpenAIProtocolError("missing tool_result after tool_use", param=p)
         if isinstance(content, str):
             messages.append({"role": role, "content": content})
             continue
@@ -201,6 +196,8 @@ def _parse_messages(raw_messages: Any, system_text: str | None) -> list[dict[str
                         raise OpenAIProtocolError(f"{bp}.text must be a string", param=f"{bp}.text")
                     text_parts.append(text)
                 elif btype == "thinking":
+                    if "signature" in block:
+                        _reject(f"{bp}.signature")
                     thinking = block.get("thinking")
                     if not isinstance(thinking, str):
                         raise OpenAIProtocolError(
@@ -218,6 +215,10 @@ def _parse_messages(raw_messages: Any, system_text: str | None) -> list[dict[str
                         raise OpenAIProtocolError(f"{bp}.name must be a non-empty string", param=f"{bp}.name")
                     if not isinstance(tool_input, dict):
                         raise OpenAIProtocolError(f"{bp}.input must be an object", param=f"{bp}.input")
+                    if tid in seen_tools:
+                        raise OpenAIProtocolError("duplicate tool_use id", param=f"{bp}.id")
+                    seen_tools.add(tid)
+                    pending_tools.add(tid)
                     tool_calls.append({
                         "id": tid,
                         "type": "function",
@@ -247,9 +248,6 @@ def _parse_messages(raw_messages: Any, system_text: str | None) -> list[dict[str
                 out["tool_calls"] = tool_calls
             messages.append(out)
         else:
-            # User message: may contain text blocks, tool_result blocks, or both.
-            # Preserve exact ordering by flushing contiguous text blocks as user
-            # messages and emitting each tool_result as an OpenAI tool message.
             pending_text: list[str] = []
             emitted_any = False
 
@@ -269,6 +267,8 @@ def _parse_messages(raw_messages: Any, system_text: str | None) -> list[dict[str
                     text = block.get("text")
                     if not isinstance(text, str):
                         raise OpenAIProtocolError(f"{bp}.text must be a string", param=f"{bp}.text")
+                    if pending_tools:
+                        raise OpenAIProtocolError("tool_result must precede text", param=bp)
                     pending_text.append(text)
                 elif btype == "tool_result":
                     _flush_user_text()
@@ -278,6 +278,9 @@ def _parse_messages(raw_messages: Any, system_text: str | None) -> list[dict[str
                             f"{bp}.tool_use_id must be a non-empty string",
                             param=f"{bp}.tool_use_id",
                         )
+                    if tid not in pending_tools:
+                        raise OpenAIProtocolError("unmatched tool_result", param=f"{bp}.tool_use_id")
+                    pending_tools.remove(tid)
                     is_error = block.get("is_error")
                     if is_error is not None and not isinstance(is_error, bool):
                         raise OpenAIProtocolError(
@@ -290,7 +293,7 @@ def _parse_messages(raw_messages: Any, system_text: str | None) -> list[dict[str
                     messages.append({
                         "role": "tool",
                         "tool_call_id": tid,
-                        "content": result_text,
+                        "content": f"Error: {result_text}" if is_error else result_text,
                     })
                     emitted_any = True
                 elif btype == "image":
@@ -303,10 +306,14 @@ def _parse_messages(raw_messages: Any, system_text: str | None) -> list[dict[str
                 else:
                     _reject(f"{bp}.type", f"unsupported content block type: {btype!r}")
 
+            if pending_tools:
+                raise OpenAIProtocolError("missing tool_result after tool_use", param=p)
             _flush_user_text()
             if not emitted_any:
                 messages.append({"role": "user", "content": ""})
 
+    if pending_tools:
+        raise OpenAIProtocolError("missing tool_result after tool_use", param="messages")
     return messages
 
 
@@ -322,6 +329,11 @@ def _parse_tools(raw_tools: Any) -> list[dict[str, Any]] | None:
         p = f"tools[{index}]"
         if not isinstance(tool, dict):
             raise OpenAIProtocolError(f"{p} must be an object", param=p)
+        for key in tool:
+            if key not in ("type", "name", "description", "input_schema", "cache_control", "strict"):
+                _reject(f"{p}.{key}")
+        if "strict" in tool and tool["strict"] is not False:
+            _reject(f"{p}.strict")
         ttype = tool.get("type")
         if ttype is not None and ttype != "custom":
             _reject(f"{p}.type", f"unsupported tool type: {ttype!r}")
@@ -351,12 +363,18 @@ def _parse_tool_choice(value: Any) -> Any:
         if key not in allowed:
             _reject(f"tool_choice.{key}")
     disable_parallel = value.get("disable_parallel_tool_use")
-    if disable_parallel is not None and not isinstance(disable_parallel, bool):
+    if "disable_parallel_tool_use" in value and not isinstance(disable_parallel, bool):
         raise OpenAIProtocolError(
             "tool_choice.disable_parallel_tool_use must be a boolean",
             param="tool_choice.disable_parallel_tool_use",
         )
+    if disable_parallel:
+        _reject("tool_choice.disable_parallel_tool_use")
     kind = value.get("type")
+    if kind != "tool" and "name" in value:
+        _reject("tool_choice.name")
+    if kind == "none" and "disable_parallel_tool_use" in value:
+        _reject("tool_choice.disable_parallel_tool_use")
     if kind == "auto":
         return "auto"
     if kind == "any":
@@ -377,9 +395,9 @@ def _parse_tool_choice(value: Any) -> Any:
     )
 
 
-def _parse_thinking(value: Any) -> tuple[bool | None, int | None]:
+def _parse_thinking(value: Any, max_tokens: int) -> tuple[bool, int | None]:
     if value is None:
-        return None, None
+        return False, None
     if not isinstance(value, dict):
         raise OpenAIProtocolError("thinking must be an object", param="thinking")
     for key in value:
@@ -387,7 +405,7 @@ def _parse_thinking(value: Any) -> tuple[bool | None, int | None]:
             _reject(f"thinking.{key}")
     kind = value.get("type")
     if kind == "disabled":
-        if value.get("budget_tokens") is not None:
+        if "budget_tokens" in value:
             raise OpenAIProtocolError(
                 "thinking.budget_tokens is not allowed when thinking.type is disabled",
                 param="thinking.budget_tokens",
@@ -395,12 +413,11 @@ def _parse_thinking(value: Any) -> tuple[bool | None, int | None]:
         return False, None
     if kind == "enabled":
         budget = value.get("budget_tokens")
-        if budget is not None:
-            if isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
-                raise OpenAIProtocolError(
-                    "thinking.budget_tokens must be a positive integer",
-                    param="thinking.budget_tokens",
-                )
+        if type(budget) is not int or not 0 < budget < max_tokens:
+            raise OpenAIProtocolError(
+                "thinking.budget_tokens must be a positive integer below max_tokens",
+                param="thinking.budget_tokens",
+            )
         return True, budget
     raise OpenAIProtocolError(
         "thinking.type must be 'enabled' or 'disabled'",
@@ -458,7 +475,9 @@ def parse_anthropic_request(
     messages = _parse_messages(body.get("messages"), system_text)
     tools = _parse_tools(body.get("tools"))
     tool_choice = _parse_tool_choice(body.get("tool_choice"))
-    enable_thinking, reasoning_budget = _parse_thinking(body.get("thinking"))
+    enable_thinking, reasoning_budget = _parse_thinking(body.get("thinking"), max_tokens)
+    if enable_thinking and (tool_choice == "required" or isinstance(tool_choice, dict)):
+        _reject("tool_choice", "forced tool use is incompatible with thinking")
     stop_sequences = _parse_stop_sequences(body.get("stop_sequences"))
 
     chat_body: dict[str, Any] = {
@@ -473,8 +492,7 @@ def parse_anthropic_request(
     for key in ("temperature", "top_p", "top_k", "stream"):
         if body.get(key) is not None:
             chat_body[key] = body[key]
-    if enable_thinking is not None:
-        chat_body["enable_thinking"] = enable_thinking
+    chat_body["enable_thinking"] = enable_thinking
     if reasoning_budget is not None:
         chat_body["reasoning_budget_tokens"] = reasoning_budget
     if stop_sequences and len(stop_sequences) <= 4:
@@ -517,18 +535,11 @@ def map_stop_reason(
 
 
 def _decode_tool_input(raw_args: Any) -> dict[str, Any]:
-    if isinstance(raw_args, dict):
-        return raw_args
     if isinstance(raw_args, str):
-        text = raw_args.strip()
-        if not text:
-            return {}
-        try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError:
-            return {}
-        return parsed if isinstance(parsed, dict) else {"value": parsed}
-    return {}
+        raw_args = json.loads(raw_args)
+    if not isinstance(raw_args, dict):
+        raise ValueError("tool input must be a JSON object")
+    return raw_args
 
 
 def encode_anthropic_message(
