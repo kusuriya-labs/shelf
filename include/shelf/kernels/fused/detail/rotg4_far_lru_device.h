@@ -24,6 +24,7 @@ __device__ __forceinline__ uint32_t rotg4_far_lru_phys_blk(
     return (bpg == 4u) ? ((local_phys << 2u) | sub_blk) : (local_phys * bpg + sub_blk);
 }
 
+template <typename TagPtr = uint64_t*>
 __device__ __forceinline__ void rotg4_far_lru_invalidate_host_blk(
     const ::shelf::state::RotG4FarLruDeviceView& lru,
     uint32_t layer,
@@ -35,7 +36,7 @@ __device__ __forceinline__ void rotg4_far_lru_invalidate_host_blk(
     const uint32_t sub_blk = tok_in_pg >> 2u;
     const uint32_t phys_blk = rotg4_far_lru_phys_blk(local_phys, sub_blk, bpg);
     const uint32_t set = rotg4_far_lru_hash(phys_blk) & (lru.num_sets - 1u);
-    uint64_t* set_tags = lru.tags +
+    TagPtr set_tags = (TagPtr)lru.tags +
         static_cast<uint64_t>(layer) * lru.slots_per_layer +
         (static_cast<uint64_t>(set) << 3u);
 #pragma unroll

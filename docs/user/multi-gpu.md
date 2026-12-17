@@ -141,6 +141,17 @@ EP=2（`--expert-parallel 2 --tensor-parallel 1`、`axes_overlap` により atte
   --prefill-chunk 2048 --max-seq-len 2048 --kv-cache-dtype bf16 --prefix-cache 0
 ```
 
+## 4 枚の R9700 で Qwen4-35B-A3B を実行する
+
+4 枚すべての組み合わせで双方向の P2P 接続を確認し、`--device 0,1,2,3 --tensor-parallel 4` を指定する。細粒度 P2P バッファを利用できる場合は Decode、BatchDecode、Verify に融合カーネルを使う。以下は MTP-2 を使う例。
+
+```bash
+./build/shelf-compute --model-dir "$MODEL" --device 0,1,2,3 --tensor-parallel 4 \
+  --serve-stdio --max-concurrent-requests 16 --max-num-batched-tokens 2048 \
+  --prefill-chunk 2048 --max-seq-len 32768 --kv-cache-dtype rotg4:k4v4 --prefix-cache 0 \
+  --mtp --mtp-drafts 2
+```
+
 単発および継続バッチで MTP を使う場合は `--mtp --mtp-drafts 2` を追加する。融合 Verify の範囲は BF16 KV で 2〜8 行、RotG4 KV で 2〜64 行。バッチ全体の検証行数が上限を超えると標準経路を使う。単発の MTP とツリーを使わない DFlash2 は既定で候補をまとめて検証する。greedy でも通常生成と選択する ID が分岐する場合がある。貪欲生成で候補を 1 行ずつ検証するには `SHELF_MOE_SERIAL_VERIFY=1` を指定する。
 
 単発・継続バッチの速度と greedy ID の比較は [性能記録](../perf/current.md#行数制限を適用した構成での再測定) を参照。

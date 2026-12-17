@@ -259,7 +259,31 @@ static void executor_verify_budget_tests() {
     check(executor.verify_batch_row_budget() == 0u, "separate expert group uses standard verify budget");
     executor.ep_barrier = nullptr;
     tp.tp_size = 4u;
-    check(executor.verify_batch_row_budget() == 0u, "four ranks use standard verify budget");
+    tp.ep_enabled = false;
+    tp.axes_overlap = false;
+    check(executor.verify_batch_row_budget() == 0u, "four ranks without transport use standard verify budget");
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        peer.view.fg4_inbox[r] = storage;
+        peer.view.fg4_flags[r] = storage;
+    }
+    peer.view.fg4_seq = storage;
+    peer.view.fg4_aborted = storage;
+    check(executor.verify_batch_row_budget() == 0u, "four ranks require model support");
+    hooks.tp4_verify_batch = true;
+    check(executor.verify_batch_row_budget() == 64u, "four peers with model support");
+    tp.tp_rank = 4u;
+    check(executor.verify_batch_row_budget() == 0u, "four peers reject invalid rank");
+    tp.tp_rank = 0u;
+    tp.ep_enabled = true;
+    tp.axes_overlap = true;
+    check(executor.verify_batch_row_budget() == 0u, "four peers reject overlapping expert group");
+    tp.ep_enabled = false;
+    tp.axes_overlap = false;
+    peer.view.fg4_flags[3] = nullptr;
+    check(executor.verify_batch_row_budget() == 0u, "four peers require all flags");
+    peer.view.fg4_flags[3] = storage;
+    peer.view.fg4_aborted = nullptr;
+    check(executor.verify_batch_row_budget() == 0u, "four peers require abort notification");
     tp.tp_size = 2u;
     hooks.tp_whole_program_dispatch = nullptr;
     check(executor.verify_batch_row_budget() == 0u, "missing collective hook uses standard verify budget");

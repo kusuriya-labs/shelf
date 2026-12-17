@@ -313,6 +313,8 @@ struct Qwen4_35bMegakernelCache {
         uint8_t* dev_verify_scratch = nullptr;
         uint8_t* dev_block_mask = nullptr;
         float* dev_qsa_scores = nullptr;
+        Qwen4_35bTp4P2p tp4_cached{};
+        bool tp4_bound = false;
 
         Status release_allocs() noexcept {
             Status first_err = Status::make_ok();
@@ -472,14 +474,14 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
     uint32_t next_qsa = 0u;
     uint32_t next_ple = 0u;
     out.has_ple = (program.external_input_count == 2u);
-    const uint32_t tp_size = (ctx.tp_size == 2u) ? 2u : 1u;
-    const uint32_t gdn_key_feat = (tp_size == 2u) ? 1024u : 2048u;
-    const uint32_t gdn_val_feat = (tp_size == 2u) ? 2048u : 4096u;
-    const uint32_t gdn_val_heads = (tp_size == 2u) ? 16u : 32u;
+    const uint32_t tp_size = (ctx.tp_size == 4u) ? 4u : ((ctx.tp_size == 2u) ? 2u : 1u);
+    const uint32_t gdn_key_feat = kQwen4_35bGdnKeyFeat / tp_size;
+    const uint32_t gdn_val_feat = kQwen4_35bGdnValFeat / tp_size;
+    const uint32_t gdn_val_heads = kQwen4_35bGdnValHeads / tp_size;
     const uint32_t gdn_qkv_feat = 2u * gdn_key_feat + gdn_val_feat;
-    const uint32_t qsa_q_feat = (tp_size == 2u) ? 4096u : 8192u;
-    const uint32_t qsa_kv_feat = (tp_size == 2u) ? 256u : 512u;
-    const uint32_t qsa_o_cols = (tp_size == 2u) ? 2048u : 4096u;
+    const uint32_t qsa_q_feat = (2u * kQwen4_35bQFeat) / tp_size;
+    const uint32_t qsa_kv_feat = (tp_size == 1u) ? 512u : 256u;
+    const uint32_t qsa_o_cols = kQwen4_35bQFeat / tp_size;
     uint32_t local_experts = 0u;
     uint32_t moe_inter = 0u;
     const auto resolve_moe_shape = [&](const DispatchBinding& router) {
@@ -494,7 +496,7 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
         if (!ep2 && (router.scratch_experts != kQwen4_35bExperts ||
                      router.scratch_expert_begin != 0u)) return false;
         local_experts = router.scratch_experts;
-        moe_inter = tp_size == 2u && !ep2 ? kQwen4_35bMoeInter / 2u : kQwen4_35bMoeInter;
+        moe_inter = (tp_size > 1u && !ep2) ? (kQwen4_35bMoeInter / tp_size) : kQwen4_35bMoeInter;
         out.local_experts = local_experts;
         out.expert_begin = router.scratch_expert_begin;
         out.moe_inter = moe_inter;
@@ -961,7 +963,7 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
                 (m9.weight_index < ctx.weight_count) ? ctx.weights[m9.weight_index].rows : 0u;
             const bool shared_inter_ok =
                 shared_inter == kQwen4_35bSharedInter ||
-                (tp_size == 2u && shared_inter == kQwen4_35bSharedInter / 2u);
+                (tp_size > 1u && shared_inter == kQwen4_35bSharedInter / tp_size);
             if (!is_dense_linear_kernel(m9.kernel_id) || !is_dense_linear_kernel(m10.kernel_id) ||
                 !is_dense_linear_kernel(m12.kernel_id) || m11.kernel_id != KernelId::SWIGLU ||
                 m9.input_count != 1u || m9.output_count != 1u || !default_op_flags_scalars(m9) ||
@@ -1774,12 +1776,20 @@ bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
     const bool kv_ok =
         ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::BF16) || is_rotg4 || is_mcu_fp8;
     const uint32_t max_multi_rows = is_rotg4 ? kQwen4_35bVerifyMaxM : 16u;
+    const bool tp4_ok =
+        ctx.tp_size == 4u && ctx.tp_rank < 4u && !ctx.tp_active &&
+        ctx.tp_fg4_seq != nullptr && ctx.tp_fg4_aborted != nullptr &&
+        ctx.tp_fg4_inbox[0] != nullptr && ctx.tp_fg4_inbox[1] != nullptr &&
+        ctx.tp_fg4_inbox[2] != nullptr && ctx.tp_fg4_inbox[3] != nullptr &&
+        ctx.tp_fg4_flags[0] != nullptr && ctx.tp_fg4_flags[1] != nullptr &&
+        ctx.tp_fg4_flags[2] != nullptr && ctx.tp_fg4_flags[3] != nullptr;
     const bool tp_ok =
         (ctx.tp_size <= 1u && !ctx.tp_active) ||
         (ctx.tp_size == 2u && !ctx.tp_active &&
          ctx.tp_fg_my_inbox != nullptr && ctx.tp_fg_peer_inbox != nullptr &&
          ctx.tp_fg_my_flags != nullptr && ctx.tp_fg_peer_flags != nullptr &&
-         ctx.tp_fg4_aborted != nullptr);
+         ctx.tp_fg4_aborted != nullptr) ||
+        tp4_ok;
     const bool common_ok =
         qwen4_35b_megakernel_enabled() &&
         ctx.num_requests >= 1u &&
@@ -2020,12 +2030,12 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     args.slots = ctx.row_sequence_slots;
     args.table = ctx.model_state.block_table;
 
-    const uint32_t expected_kv_heads = (ctx.tp_size == 2u) ? 1u : 2u;
-    args.tp_size = (ctx.tp_size == 2u) ? 2u : 1u;
+    args.tp_size = (ctx.tp_size == 4u) ? 4u : ((ctx.tp_size == 2u) ? 2u : 1u);
     args.tp_rank = ctx.tp_rank;
-    args.gdn_val_heads = (args.tp_size == 2u) ? 16u : kQwen4_35bGdnValHeads;
-    args.gdn_key_heads = (args.tp_size == 2u) ? 8u : kQwen4_35bGdnKeyHeads;
-    args.qsa_num_heads = (args.tp_size == 2u) ? 8u : kQwen4_35bQHeads;
+    const uint32_t expected_kv_heads = (args.tp_size == 1u) ? 2u : 1u;
+    args.gdn_val_heads = kQwen4_35bGdnValHeads / args.tp_size;
+    args.gdn_key_heads = kQwen4_35bGdnKeyHeads / args.tp_size;
+    args.qsa_num_heads = kQwen4_35bQHeads / args.tp_size;
     args.qsa_kv_heads = expected_kv_heads;
     args.moe_inter = p.moe_inter;
     args.expert_begin = p.expert_begin;
@@ -2035,6 +2045,44 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     args.fg_my_flags = ctx.tp_fg_my_flags;
     args.fg_peer_flags = ctx.tp_fg_peer_flags;
     args.fg_aborted = ctx.tp_fg4_aborted;
+    if (args.tp_size == 4u) {
+        if (ctx.tp_fg4_seq == nullptr) return miss("missing tp4 fg4_seq");
+        Qwen4_35bTp4P2p tp4{};
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            if (ctx.tp_fg4_inbox[r] == nullptr || ctx.tp_fg4_flags[r] == nullptr ||
+                (reinterpret_cast<uintptr_t>(ctx.tp_fg4_inbox[r]) & 15u) != 0u) {
+                return miss("invalid tp4 fg4 p2p pointer");
+            }
+            tp4.inbox[r] = ctx.tp_fg4_inbox[r];
+            tp4.flags[r] = ctx.tp_fg4_flags[r];
+        }
+        tp4.seq = ctx.tp_fg4_seq;
+        const bool same = entry->tp4_bound &&
+            std::memcmp(&entry->tp4_cached, &tp4, sizeof(tp4)) == 0;
+        if (!same) {
+            hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+            hipError_t err = hipStreamIsCapturing(stream, &cap);
+            hipStream_t aux = nullptr;
+            if (err == hipSuccess && cap != hipStreamCaptureStatusNone) {
+                err = hipStreamCreateWithFlags(&aux, hipStreamNonBlocking);
+            }
+            if (err == hipSuccess) {
+                const hipStream_t upload = aux != nullptr ? aux : stream;
+                err = hipMemcpyAsync(&entry->dev_ctrl->tp4, &tp4, sizeof(tp4), hipMemcpyHostToDevice, upload);
+                if (err == hipSuccess) err = hipStreamSynchronize(upload);
+            }
+            if (aux != nullptr) {
+                const hipError_t cleanup = hipStreamDestroy(aux);
+                if (err == hipSuccess) err = cleanup;
+            }
+            if (err != hipSuccess) {
+                return Status::hip_error("qwen4_35b upload tp4 p2p",
+                                         hipGetErrorString(err), __FILE__, __LINE__);
+            }
+            entry->tp4_cached = tp4;
+            entry->tp4_bound = true;
+        }
+    }
 
     args.kv_dtype = static_cast<KVCacheDType>(ctx.model_state.kv_dtype);
     args.kv_bf16 = ctx.model_state.kv_bf16;

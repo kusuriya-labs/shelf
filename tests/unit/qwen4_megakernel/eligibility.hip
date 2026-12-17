@@ -287,6 +287,102 @@ void test_eligibility_contract() {
         tpctx.tp_active = true;
         check(!shelf::qwen4::qwen4_35b_megakernel_eligible(tpctx),
               "tp_size=2 with tp_active=true rejected");
+
+        shelf::execution::HostExecutionContext tp4ctx = ctx;
+        tp4ctx.tp_size = 4u;
+        tp4ctx.tp_rank = 3u;
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(tp4ctx),
+              "tp_size=4 without fg4 p2p buffers rejected");
+
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            tp4ctx.tp_fg4_inbox[r] = dummy_inbox;
+            tp4ctx.tp_fg4_flags[r] = dummy_flags;
+        }
+        tp4ctx.tp_fg4_seq = dummy_flags;
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(tp4ctx),
+              "tp_size=4 without abort word rejected");
+        tp4ctx.tp_fg4_aborted = dummy_flags;
+        check(shelf::qwen4::qwen4_35b_megakernel_eligible(tp4ctx),
+              "tp_size=4 with fg4 p2p buffers accepted for B=1");
+
+        tp4ctx.tp_rank = 4u;
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(tp4ctx),
+              "tp_size=4 with tp_rank=4 rejected");
+        tp4ctx.tp_rank = 3u;
+
+        tp4ctx.tp_fg4_inbox[3] = nullptr;
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(tp4ctx),
+              "tp_size=4 missing fg4_inbox[3] rejected");
+        tp4ctx.tp_fg4_inbox[3] = dummy_inbox;
+
+        tp4ctx.tp_fg4_flags[2] = nullptr;
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(tp4ctx),
+              "tp_size=4 missing fg4_flags[2] rejected");
+        tp4ctx.tp_fg4_flags[2] = dummy_flags;
+
+        tp4ctx.tp_fg4_seq = nullptr;
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(tp4ctx),
+              "tp_size=4 missing fg4_seq rejected");
+        tp4ctx.tp_fg4_seq = dummy_flags;
+
+        tp4ctx.actual_rows = 4u;
+        tp4ctx.num_requests = 4u;
+        tp4ctx.num_decode_requests = 4u;
+        check(shelf::qwen4::qwen4_35b_megakernel_eligible(tp4ctx),
+              "tp_size=4 BF16 B=4 BatchDecode accepted");
+
+        tp4ctx.actual_rows = 17u;
+        tp4ctx.num_requests = 17u;
+        tp4ctx.num_decode_requests = 17u;
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(tp4ctx),
+              "tp_size=4 BF16 B=17 BatchDecode rejected");
+
+        tp4ctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::ROTG4);
+        tp4ctx.actual_rows = 64u;
+        tp4ctx.num_requests = 64u;
+        tp4ctx.num_decode_requests = 64u;
+        check(shelf::qwen4::qwen4_35b_megakernel_eligible(tp4ctx),
+              "tp_size=4 ROTG4 B=64 BatchDecode accepted");
+
+        tp4ctx.role = rt::ExecutionRole::Verify;
+        tp4ctx.num_decode_requests = 0u;
+        tp4ctx.num_requests = 16u;
+        tp4ctx.num_verify_requests = 16u;
+        tp4ctx.actual_rows = 48u;
+        tp4ctx.spec.gdn_compact.defer_state_store = 1u;
+        tp4ctx.spec.gdn_compact.delta = fake_f32;
+        tp4ctx.spec.gdn_compact.k = fake_f32;
+        tp4ctx.spec.gdn_compact.a = fake_f32;
+        tp4ctx.spec.gdn_spec_history.conv_history = fake_bf16;
+        tp4ctx.spec.gdn_spec_history.capture_rows = 48u;
+        tp4ctx.spec.ple_conv_history.store = fake_bf16;
+        tp4ctx.spec.ple_conv_history.rows = 48u;
+        tp4ctx.spec.qsa_spec_history.partial = fake_bf16;
+        tp4ctx.spec.qsa_spec_history.counts = fake_u32;
+        tp4ctx.spec.qsa_spec_history.rows = 48u;
+        check(shelf::qwen4::qwen4_35b_megakernel_eligible(tp4ctx),
+              "tp_size=4 ROTG4 Verify R=16 M=48 accepted");
+
+        tp4ctx.actual_rows = 64u;
+        tp4ctx.spec.gdn_spec_history.capture_rows = 64u;
+        tp4ctx.spec.ple_conv_history.rows = 64u;
+        tp4ctx.spec.qsa_spec_history.rows = 64u;
+        check(shelf::qwen4::qwen4_35b_megakernel_eligible(tp4ctx),
+              "tp_size=4 ROTG4 Verify R=16 M=64 accepted");
+
+        tp4ctx.actual_rows = 65u;
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(tp4ctx),
+              "tp_size=4 ROTG4 Verify M=65 rejected");
+        tp4ctx.actual_rows = 64u;
+
+        tp4ctx.tp_active = true;
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(tp4ctx),
+              "tp_size=4 with tp_active=true rejected");
+        tp4ctx.tp_active = false;
+
+        tp4ctx.tp_size = 3u;
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(tp4ctx),
+              "tp_size=3 rejected");
     }
 }
 

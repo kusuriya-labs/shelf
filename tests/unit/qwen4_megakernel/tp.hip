@@ -929,4 +929,812 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
     }
 }
 
+void test_tp4_allreduce_f32_precision_and_p2p(hipStream_t stream) {
+    constexpr uint32_t kVocab = 32u;
+    constexpr uint32_t kH = shelf::kernel::kQwen4_35bHidden;
+    constexpr uint32_t kW = shelf::kernel::kQwen4_35bWidth;
+    constexpr uint32_t kHc = shelf::kernel::kQwen4_35bHc;
+    constexpr uint32_t kGdnKeyFeat = 4u * 128u;
+    constexpr uint32_t kGdnValFeat = 8u * 128u;
+    constexpr uint32_t kGdnQkvFeat = 2u * kGdnKeyFeat + kGdnValFeat;
+    constexpr uint32_t kMoeInter = 128u;
+    constexpr uint64_t kFg4SlotStrideU4 = 4ull * 64ull * 512ull;
+    constexpr uint64_t kFg4RankStrideU4 = 64ull * 512ull;
+    constexpr uint64_t kFg4RowStrideU4 = 512ull;
+    constexpr size_t kFg4InboxBytes = 4ull * 4ull * 64ull * 512ull * 16ull;
+    constexpr size_t kFg4FlagsU32 = 64ull * 4ull * 4ull * 16ull;
+    constexpr size_t kFg4SeqU32 = 64ull;
+
+    auto bf16_to_f32 = [](uint16_t bits) -> float {
+        return __bfloat162float(__ushort_as_bfloat16(bits));
+    };
+
+    auto shared_arena_res = create_test_arena(0, 1536ull * 1024ull * 1024ull);
+    check(shared_arena_res.ok(), "tp4_synth arena create");
+    if (!shared_arena_res.ok()) return;
+    shelf::gpu::GpuArena arena = shared_arena_res.release();
+
+    auto run_synth_case = [&](const char* label, uint32_t m_rows, uint32_t self_rank,
+                              shelf::kernel::KVCacheDType kv_dtype, uint32_t init_seq,
+                              uint32_t num_steps, float embed_val,
+                              const float (&peer_attn)[4], const float (&peer_moe)[4], bool project = false) {
+        check(arena.rewind(0u, stream).ok(), "tp4_synth arena rewind");
+
+        std::vector<shelf::gpu::Tensor> owned;
+        std::vector<rt::WeightSlot> weights;
+        std::vector<rt::StaticParameterSlot> params;
+
+        auto add_bf16_weight = [&](uint32_t rows, uint32_t cols, uint32_t experts,
+                                   const std::vector<uint16_t>& data) -> uint32_t {
+            owned.push_back(upload_tensor<uint16_t>(arena, {data.size()}, data).release());
+            rt::WeightSlot ws{};
+            ws.format = shelf::quantization::WeightFormat::Bf16;
+            ws.compute = shelf::quantization::ComputePolicy::Default;
+            ws.payload.bf16.data = owned.back().data();
+            ws.rows = rows;
+            ws.cols = cols;
+            ws.k_padded = cols;
+            ws.experts = experts;
+            weights.push_back(ws);
+            return static_cast<uint32_t>(weights.size() - 1u);
+        };
+        auto add_bf16_param = [&](const std::vector<uint16_t>& data) -> uint32_t {
+            owned.push_back(upload_tensor<uint16_t>(arena, {data.size()}, data).release());
+            rt::StaticParameterSlot ps{};
+            ps.device_ptr = owned.back().data();
+            ps.elements = data.size();
+            params.push_back(ps);
+            return static_cast<uint32_t>(params.size() - 1u);
+        };
+        auto make_const_bf16 = [](size_t n, float v) {
+            return std::vector<uint16_t>(n, shelf::f32_to_bf16_rne(v));
+        };
+        auto make_pattern_bf16 = [](size_t n, float scale, uint32_t salt) {
+            std::vector<uint16_t> out(n);
+            for (size_t i = 0u; i < n; ++i) {
+                uint32_t h = static_cast<uint32_t>(i) * 2654435761u + salt * 2246822519u;
+                h ^= h >> 16u;
+                h *= 0x85ebca6bu;
+                h ^= h >> 13u;
+                const float s = (static_cast<float>((h >> 16u) & 0xFFu) / 127.5f) - 1.0f;
+                out[i] = shelf::f32_to_bf16_rne(s * scale);
+            }
+            return out;
+        };
+
+        const uint32_t w_embed = add_bf16_weight(
+            kVocab, kH, 1u, make_const_bf16(static_cast<size_t>(kVocab) * kH, embed_val));
+        const uint32_t w_hc_down = add_bf16_weight(256u, kW, 1u, make_const_bf16(256ull * kW, 0.001f));
+        const uint32_t w_hc_up = add_bf16_weight(kW, 256u, 1u, make_const_bf16(static_cast<size_t>(kW) * 256u, 0.001f));
+        const uint32_t w_hc_inject = add_bf16_weight(kHc, kW, 1u, make_const_bf16(static_cast<size_t>(kHc) * kW, 0.0f));
+        const uint32_t p_hc_norm = add_bf16_param(make_const_bf16(kW, 0.0f));
+
+        const uint32_t w_gdn_qkv = add_bf16_weight(
+            kGdnQkvFeat, kH, 1u, make_pattern_bf16(static_cast<size_t>(kGdnQkvFeat) * kH, 0.02f, 11u));
+        const uint32_t w_gdn_z = add_bf16_weight(
+            kGdnValFeat, kH, 1u, make_pattern_bf16(static_cast<size_t>(kGdnValFeat) * kH, 0.02f, 17u));
+        const uint32_t w_gdn_b = add_bf16_weight(8u, kH, 1u, make_const_bf16(8ull * kH, 0.001f));
+        const uint32_t w_gdn_a = add_bf16_weight(8u, kH, 1u, make_const_bf16(8ull * kH, 0.001f));
+        const uint32_t w_gdn_out = add_bf16_weight(
+            kH, kGdnValFeat, 1u, make_pattern_bf16(static_cast<size_t>(kH) * kGdnValFeat, 0.025f, 29u));
+
+        std::vector<uint16_t> conv_w(static_cast<size_t>(kGdnQkvFeat) * 4u, 0u);
+        for (uint32_t c = 0u; c < kGdnQkvFeat; ++c) conv_w[c * 4u + 3u] = shelf::f32_to_bf16_rne(1.0f);
+        const uint32_t p_gdn_conv = add_bf16_param(conv_w);
+        const uint32_t p_gdn_dt = add_bf16_param(make_const_bf16(8u, 0.0f));
+        const uint32_t p_gdn_alog = add_bf16_param(make_const_bf16(8u, 0.0f));
+        const uint32_t p_gdn_norm = add_bf16_param(make_const_bf16(128u, 1.0f));
+
+        std::vector<uint16_t> router_w(256ull * kH, 0u);
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            for (uint32_t c = 0u; c < kH; ++c) {
+                router_w[static_cast<size_t>(e) * kH + c] = shelf::f32_to_bf16_rne(0.05f);
+            }
+        }
+        const uint32_t w_router = add_bf16_weight(256u, kH, 1u, router_w);
+        const uint32_t w_shared_gate = add_bf16_weight(1u, kH, 1u, make_const_bf16(kH, 0.0f));
+        const size_t sh_elems = static_cast<size_t>(kMoeInter) * kH;
+        const uint32_t w_sh_gate = add_bf16_weight(kMoeInter, kH, 1u, make_pattern_bf16(sh_elems, 0.02f, 41u));
+        const uint32_t w_sh_up = add_bf16_weight(kMoeInter, kH, 1u, make_pattern_bf16(sh_elems, 0.02f, 43u));
+        const uint32_t w_sh_down = add_bf16_weight(kH, kMoeInter, 1u, make_pattern_bf16(sh_elems, 0.15f, 47u));
+        const size_t exp_elems = 256ull * kMoeInter * kH;
+        const uint32_t w_exp_gate = add_bf16_weight(kMoeInter, kH, 256u, make_pattern_bf16(exp_elems, 0.02f, 53u));
+        const uint32_t w_exp_up = add_bf16_weight(kMoeInter, kH, 256u, make_pattern_bf16(exp_elems, 0.02f, 59u));
+        const uint32_t w_exp_down = add_bf16_weight(kH, kMoeInter, 256u, make_pattern_bf16(exp_elems, 0.15f, 61u));
+
+        shelf::kernel::Qwen4_35bLayerDesc ld{};
+        ld.is_gdn = 1u;
+        ld.has_ple = 0u;
+        ld.state_index = 0u;
+        ld.w_attn_hc_down = w_hc_down;
+        ld.w_attn_hc_up = w_hc_up;
+        ld.w_attn_hc_inject = w_hc_inject;
+        ld.p_attn_hc_norm = p_hc_norm;
+        ld.w_mlp_hc_down = w_hc_down;
+        ld.w_mlp_hc_up = w_hc_up;
+        ld.w_mlp_hc_inject = w_hc_inject;
+        ld.p_mlp_hc_norm = p_hc_norm;
+        ld.w_attn0 = w_gdn_qkv;
+        ld.w_attn1 = w_gdn_z;
+        ld.w_attn2 = w_gdn_b;
+        ld.w_attn3 = w_gdn_a;
+        ld.w_attn4 = w_gdn_out;
+        ld.p_attn0 = p_gdn_conv;
+        ld.p_attn1 = p_gdn_dt;
+        ld.p_attn2 = p_gdn_alog;
+        ld.p_attn3 = p_gdn_norm;
+        ld.w_router = w_router;
+        ld.w_shared_gate = w_shared_gate;
+        ld.w_shared_gate_proj = w_sh_gate;
+        ld.w_shared_up_proj = w_sh_up;
+        ld.w_shared_down_proj = w_sh_down;
+        ld.w_gate_experts = w_exp_gate;
+        ld.w_up_experts = w_exp_up;
+        ld.w_down_experts = w_exp_down;
+
+        auto d_layers = upload_tensor<uint8_t>(
+            arena, {sizeof(ld)},
+            std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(&ld),
+                                 reinterpret_cast<const uint8_t*>(&ld) + sizeof(ld))).release();
+        auto d_weights = upload_tensor<uint8_t>(
+            arena, {weights.size() * sizeof(rt::WeightSlot)},
+            std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(weights.data()),
+                                 reinterpret_cast<const uint8_t*>(weights.data()) + weights.size() * sizeof(rt::WeightSlot))).release();
+        auto d_params = upload_tensor<uint8_t>(
+            arena, {params.size() * sizeof(rt::StaticParameterSlot)},
+            std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(params.data()),
+                                 reinterpret_cast<const uint8_t*>(params.data()) + params.size() * sizeof(rt::StaticParameterSlot))).release();
+
+        std::vector<int32_t> h_toks(m_rows);
+        std::vector<uint32_t> h_pos(m_rows);
+        std::vector<uint32_t> h_slots(m_rows);
+        for (uint32_t m = 0u; m < m_rows; ++m) {
+            h_toks[m] = static_cast<int32_t>(m % kVocab);
+            h_pos[m] = m % 4u;
+            h_slots[m] = m / 4u;
+        }
+        auto d_toks = upload_tensor<int32_t>(arena, {m_rows}, h_toks).release();
+        auto d_pos = upload_tensor<uint32_t>(arena, {m_rows}, h_pos).release();
+        auto d_slots = upload_tensor<uint32_t>(arena, {m_rows}, h_slots).release();
+        auto d_final = upload_tensor<uint16_t>(
+            arena, {static_cast<size_t>(m_rows) * kH},
+            std::vector<uint16_t>(static_cast<size_t>(m_rows) * kH, 0u)).release();
+        auto d_wide = upload_tensor<uint16_t>(
+            arena, {static_cast<size_t>(m_rows) * kW},
+            std::vector<uint16_t>(static_cast<size_t>(m_rows) * kW, 0u)).release();
+        auto d_ctrl = upload_tensor<uint8_t>(
+            arena, {sizeof(shelf::kernel::Qwen4_35bCtrl)},
+            std::vector<uint8_t>(sizeof(shelf::kernel::Qwen4_35bCtrl), 0u)).release();
+        auto d_vctrl = upload_tensor<uint8_t>(
+            arena, {sizeof(shelf::kernel::Qwen4_35bVerifyCtrl)},
+            std::vector<uint8_t>(sizeof(shelf::kernel::Qwen4_35bVerifyCtrl), 0u)).release();
+        auto d_scratch = allocate_test_buffer(arena, shelf::kernel::kQwen4_35bVerifyTotalFixedScratchBytes, 256u);
+        check(d_scratch.ok(), "tp4_synth scratch alloc");
+        if (!d_scratch.ok()) return;
+        check(hipMemsetAsync(d_scratch.value().data(), 0, shelf::kernel::kQwen4_35bVerifyTotalFixedScratchBytes, stream) == hipSuccess,
+              "tp4_synth scratch zero");
+
+        const uint32_t max_seqs = (m_rows + 3u) / 4u;
+        auto d_conv_state = upload_tensor<uint16_t>(
+            arena, {static_cast<size_t>(max_seqs) * 3u * kGdnQkvFeat},
+            std::vector<uint16_t>(static_cast<size_t>(max_seqs) * 3u * kGdnQkvFeat, 0u)).release();
+        auto d_rec_state = upload_tensor<float>(
+            arena, {static_cast<size_t>(max_seqs) * 8u * 128u * 128u},
+            std::vector<float>(static_cast<size_t>(max_seqs) * 8u * 128u * 128u, 0.0f)).release();
+
+        std::vector<shelf::gpu::Tensor> d_inboxes;
+        std::vector<shelf::gpu::Tensor> d_flags;
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            d_inboxes.push_back(upload_tensor<uint8_t>(arena, {kFg4InboxBytes}, std::vector<uint8_t>(kFg4InboxBytes, 0u)).release());
+            d_flags.push_back(upload_tensor<uint32_t>(arena, {kFg4FlagsU32}, std::vector<uint32_t>(kFg4FlagsU32, 0u)).release());
+        }
+        auto d_seq = upload_tensor<uint32_t>(arena, {kFg4SeqU32}, std::vector<uint32_t>(kFg4SeqU32, init_seq)).release();
+        auto d_abort_err = upload_tensor<uint32_t>(arena, {2u}, {0u, 0u}).release();
+
+        shelf::kernel::Qwen4_35bMegakernelArgs args{};
+        args.layers = reinterpret_cast<const shelf::kernel::Qwen4_35bLayerDesc*>(d_layers.data());
+        args.layer_count = 1u;
+        args.eps = 1e-6f;
+        args.w_embed = w_embed;
+        args.w_mixer_down = w_hc_down;
+        args.w_mixer_up = w_hc_up;
+        args.p_mixer_norm = p_hc_norm;
+        args.weights = reinterpret_cast<const rt::WeightSlot*>(d_weights.data());
+        args.params = reinterpret_cast<const rt::StaticParameterSlot*>(d_params.data());
+        args.token_ids = d_toks.data<int32_t>();
+        args.final_hidden_out = d_final.data<shelf::bf16_t>();
+        args.wide_hidden_out = d_wide.data<shelf::bf16_t>();
+        args.positions = d_pos.data<uint32_t>();
+        args.slots = d_slots.data<uint32_t>();
+        args.kv_dtype = kv_dtype;
+        args.gdn_state.conv_base = d_conv_state.data<shelf::bf16_t>();
+        args.gdn_state.recurrent_base = d_rec_state.data<float>();
+        args.gdn_state.max_sequences = max_seqs;
+        args.gdn_state.conv_history_stride = kGdnQkvFeat;
+        args.gdn_state.conv_layer_stride = 3ull * kGdnQkvFeat;
+        args.gdn_state.conv_slot_stride = 3ull * kGdnQkvFeat;
+        args.gdn_state.recurrent_layer_stride = 8ull * 128u * 128u;
+        args.gdn_state.recurrent_slot_stride = 8ull * 128u * 128u;
+        args.ctrl = d_ctrl.data<shelf::kernel::Qwen4_35bCtrl>();
+        args.verify_ctrl = d_vctrl.data<shelf::kernel::Qwen4_35bVerifyCtrl>();
+        args.scratch = static_cast<uint8_t*>(d_scratch.value().data());
+        args.rows = m_rows;
+        args.tp_size = 4u;
+        args.tp_rank = self_rank;
+        args.gdn_val_heads = 8u;
+        args.gdn_key_heads = 4u;
+        args.qsa_num_heads = 4u;
+        args.qsa_kv_heads = 1u;
+        args.moe_inter = kMoeInter;
+        args.expert_begin = 0u;
+        args.local_experts = 256u;
+        shelf::kernel::Qwen4_35bCtrl h_ctrl_init{};
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            h_ctrl_init.tp4.inbox[r] = d_inboxes[r].data<void>();
+            h_ctrl_init.tp4.flags[r] = d_flags[r].data<uint32_t>();
+        }
+        h_ctrl_init.tp4.seq = d_seq.data<uint32_t>();
+        check(hipMemcpy(d_ctrl.data<void>(), &h_ctrl_init, sizeof(h_ctrl_init),
+                        hipMemcpyHostToDevice) == hipSuccess, "tp4_synth upload ctrl tp4");
+        args.fg_aborted = d_abort_err.data<uint32_t>();
+        args.error_word = d_abort_err.data<uint32_t>() + 1u;
+
+        auto invalid = args;
+        invalid.qsa_num_heads = 8u;
+        const auto rejected = m_rows == 1u
+            ? shelf::kernel::launch_qwen4_35b_megakernel(invalid, stream)
+            : shelf::kernel::launch_qwen4_35b_verify_megakernel(invalid, stream);
+        check(rejected == hipErrorInvalidValue, "tp4 rejects inconsistent QSA geometry");
+
+        std::vector<uint8_t> h_my_inbox(kFg4InboxBytes, 0u);
+        std::vector<uint32_t> h_my_flags(kFg4FlagsU32, 0u);
+        std::vector<float> direction(kH, 0.0f);
+        direction[kH - 1u] = 1.0f;
+        auto d_dir = upload_tensor<float>(arena, {kH}, direction).release();
+        auto d_scale = upload_tensor<float>(arena, {1u}, {1.0f}).release();
+        shelf::kernel::Qwen4_35bCvecArgs cvec{};
+        if (project) cvec = {d_dir.data<float>(), d_scale.data<float>(), 1u};
+        uint32_t cur_seq = init_seq;
+        const uint32_t peer_out_rk = (self_rank + 1u) & 3u;
+        const uint16_t embed_bf = shelf::f32_to_bf16_rne(embed_val);
+        const float embed_f = bf16_to_f32(embed_bf);
+
+        for (uint32_t step = 0u; step < num_steps; ++step) {
+            const uint32_t seq_attn = cur_seq + 1u;
+            const uint32_t seq_moe = cur_seq + 2u;
+            const uint32_t slot_attn = seq_attn & 3u;
+            const uint32_t slot_moe = seq_moe & 3u;
+            for (uint32_t row = 0u; row < m_rows; ++row) {
+                for (uint32_t rk = 0u; rk < 4u; ++rk) {
+                    if (rk == self_rank) continue;
+                    const uint16_t pa = shelf::f32_to_bf16_rne(peer_attn[rk]);
+                    const uint16_t pm = shelf::f32_to_bf16_rne(peer_moe[rk]);
+                    const uint64_t off_a = (slot_attn * kFg4SlotStrideU4 + rk * kFg4RankStrideU4 + row * kFg4RowStrideU4) * 8ull;
+                    const uint64_t off_m = (slot_moe * kFg4SlotStrideU4 + rk * kFg4RankStrideU4 + row * kFg4RowStrideU4) * 8ull;
+                    auto* p16 = reinterpret_cast<uint16_t*>(h_my_inbox.data());
+                    for (uint32_t c = 0u; c < kH; ++c) {
+                        p16[off_a + c] = pa;
+                        p16[off_m + c] = pm;
+                    }
+                    h_my_flags[((row * 4ull + slot_attn) * 4ull + rk) * 16ull] = seq_attn;
+                    h_my_flags[((row * 4ull + slot_moe) * 4ull + rk) * 16ull] = seq_moe;
+                }
+            }
+            check(hipMemcpyAsync(d_inboxes[self_rank].data<void>(), h_my_inbox.data(), kFg4InboxBytes,
+                                 hipMemcpyHostToDevice, stream) == hipSuccess, "tp4_synth upload inbox");
+            check(hipMemcpyAsync(d_flags[self_rank].data<void>(), h_my_flags.data(), kFg4FlagsU32 * sizeof(uint32_t),
+                                 hipMemcpyHostToDevice, stream) == hipSuccess, "tp4_synth upload flags");
+
+            const hipError_t lerr = (m_rows == 1u)
+                ? shelf::kernel::launch_qwen4_35b_megakernel(args, stream, cvec)
+                : shelf::kernel::launch_qwen4_35b_verify_megakernel(args, stream);
+            check(lerr == hipSuccess, "tp4_synth launch");
+            check(hipStreamSynchronize(stream) == hipSuccess, "tp4_synth sync");
+            cur_seq = seq_moe;
+
+            if (step + 1u == num_steps) {
+                std::vector<uint32_t> h_seq_after(kFg4SeqU32, 0u);
+                check(hipMemcpy(h_seq_after.data(), d_seq.data(), kFg4SeqU32 * sizeof(uint32_t),
+                                hipMemcpyDeviceToHost) == hipSuccess, "tp4_synth copy seq");
+                for (uint32_t row = 0u; row < m_rows; ++row) {
+                    check(h_seq_after[row] == cur_seq, "tp4_synth seq updated");
+                }
+                std::vector<uint32_t> h_err(2u, 0u);
+                check(hipMemcpy(h_err.data(), d_abort_err.data(), 2u * sizeof(uint32_t),
+                                hipMemcpyDeviceToHost) == hipSuccess, "tp4_synth copy err");
+                check(h_err[0] == 0u && h_err[1] == 0u, "tp4_synth clean status");
+
+                std::vector<uint16_t> h_wide(static_cast<size_t>(m_rows) * kW);
+                std::vector<uint8_t> h_peer_out(kFg4InboxBytes);
+                std::vector<uint32_t> h_peer_flags(kFg4FlagsU32);
+                check(hipMemcpy(h_wide.data(), d_wide.data(), h_wide.size() * sizeof(uint16_t),
+                                hipMemcpyDeviceToHost) == hipSuccess, "tp4_synth copy wide");
+                check(hipMemcpy(h_peer_out.data(), d_inboxes[peer_out_rk].data(), kFg4InboxBytes,
+                                hipMemcpyDeviceToHost) == hipSuccess, "tp4_synth copy peer_out");
+                check(hipMemcpy(h_peer_flags.data(), d_flags[peer_out_rk].data(), kFg4FlagsU32 * sizeof(uint32_t),
+                                hipMemcpyDeviceToHost) == hipSuccess, "tp4_synth copy peer_flags");
+
+                size_t mismatches = 0u;
+                double max_diff = 0.0;
+                const auto* p_out16 = reinterpret_cast<const uint16_t*>(h_peer_out.data());
+                for (uint32_t row = 0u; row < m_rows; ++row) {
+                    check(h_peer_flags[((row * 4ull + slot_attn) * 4ull + self_rank) * 16ull] == seq_attn,
+                          "tp4_synth peer flag attn");
+                    check(h_peer_flags[((row * 4ull + slot_moe) * 4ull + self_rank) * 16ull] == seq_moe,
+                          "tp4_synth peer flag moe");
+                    const uint64_t off_a =
+                        (slot_attn * kFg4SlotStrideU4 + self_rank * kFg4RankStrideU4 + row * kFg4RowStrideU4) * 8ull;
+                    const uint64_t off_m =
+                        (slot_moe * kFg4SlotStrideU4 + self_rank * kFg4RankStrideU4 + row * kFg4RowStrideU4) * 8ull;
+                    for (uint32_t c = 0u; c < kH; ++c) {
+                        float sum_attn = 0.0f;
+                        float sum_moe = 0.0f;
+                        for (uint32_t rk = 0u; rk < 4u; ++rk) {
+                            const uint16_t ba = (rk == self_rank) ? p_out16[off_a + c] : shelf::f32_to_bf16_rne(peer_attn[rk]);
+                            const uint16_t bm = (rk == self_rank) ? p_out16[off_m + c] : shelf::f32_to_bf16_rne(peer_moe[rk]);
+                            sum_attn += bf16_to_f32(ba);
+                            sum_moe += bf16_to_f32(bm);
+                        }
+                        const uint16_t attn_bf = shelf::f32_to_bf16_rne(embed_f + sum_attn * 1.0f);
+                        const uint16_t ref_bf = project && c == kH - 1u
+                            ? 0u : shelf::f32_to_bf16_rne(bf16_to_f32(attn_bf) + sum_moe * 1.0f);
+                        const float ref_f32 = bf16_to_f32(ref_bf);
+                        for (uint32_t h = 0u; h < kHc; ++h) {
+                            const uint16_t got_bf = h_wide[static_cast<size_t>(row) * kW + h * kH + c];
+                            if (got_bf != ref_bf) {
+                                ++mismatches;
+                                max_diff = std::max(
+                                    max_diff,
+                                    std::abs(static_cast<double>(bf16_to_f32(got_bf)) - static_cast<double>(ref_f32)));
+                            }
+                        }
+                    }
+                }
+                std::printf("[TP4 synth %s M=%u rank=%u steps=%u seq=0x%08X] mismatches=%zu max_diff=%.6f\n",
+                            label, m_rows, self_rank, num_steps, cur_seq, mismatches, max_diff);
+                check(mismatches == 0u, label);
+            }
+        }
+
+        if (m_rows == 1u || m_rows == 3u) {
+            const uint32_t one = 1u;
+            const uint32_t zero = 0u;
+            check(hipMemcpy(args.fg_aborted, &one, sizeof(one), hipMemcpyHostToDevice) == hipSuccess,
+                  "tp4_synth set abort");
+            check(hipMemcpy(args.error_word, &zero, sizeof(zero), hipMemcpyHostToDevice) == hipSuccess,
+                  "tp4_synth clear error");
+            const hipError_t aerr = (m_rows == 1u)
+                ? shelf::kernel::launch_qwen4_35b_megakernel(args, stream)
+                : shelf::kernel::launch_qwen4_35b_verify_megakernel(args, stream);
+            check(aerr == hipSuccess && hipStreamSynchronize(stream) == hipSuccess,
+                  "tp4_synth missing peer abort drains grid");
+            uint32_t err_out = 0u;
+            check(hipMemcpy(&err_out, args.error_word, sizeof(err_out), hipMemcpyDeviceToHost) == hipSuccess &&
+                  err_out == static_cast<uint32_t>(rt::ProgramStatus::DISPATCH_FAILED),
+                  "tp4_synth abort reports DISPATCH_FAILED");
+        }
+    };
+
+    const float pa0[4] = {0.0f, 0.25f, -0.125f, 0.5f};
+    const float pm0[4] = {0.0f, -0.5f, 0.25f, 0.125f};
+    const float pa_cancel[4] = {64.0f, 64.0f, -32.0f, 32.0f};
+    const float pm_cancel[4] = {0.0f, 32.0f, -16.0f, 48.0f};
+    run_synth_case("Decode BF16 cvec", 1u, 0u, shelf::kernel::KVCacheDType::BF16, 0u, 1u, 1.5f, pa0, pm0, true);
+    run_synth_case("Decode BF16 r0", 1u, 0u, shelf::kernel::KVCacheDType::BF16, 0u, 1u, 1.5f, pa0, pm0);
+    run_synth_case("Decode ROTG4 r3 wrap", 1u, 3u, shelf::kernel::KVCacheDType::ROTG4, UINT32_MAX - 7u, 5u, 1.5f, pa0, pm0);
+    run_synth_case("Verify BF16 M=2 r0", 2u, 0u, shelf::kernel::KVCacheDType::BF16, 0u, 1u, -64.0f, pa_cancel, pm_cancel);
+    run_synth_case("Verify ROTG4 M=3 r1 wrap", 3u, 1u, shelf::kernel::KVCacheDType::ROTG4, UINT32_MAX - 7u, 5u, -64.0f, pa_cancel, pm_cancel);
+    run_synth_case("Verify BF16 M=8 r2", 8u, 2u, shelf::kernel::KVCacheDType::BF16, 0u, 1u, -64.0f, pa_cancel, pm_cancel);
+    run_synth_case("Verify ROTG4 M=16 r3", 16u, 3u, shelf::kernel::KVCacheDType::ROTG4, 0u, 1u, -64.0f, pa_cancel, pm_cancel);
+    run_synth_case("Verify ROTG4 M=48 r0", 48u, 0u, shelf::kernel::KVCacheDType::ROTG4, 0u, 1u, -64.0f, pa_cancel, pm_cancel);
+    run_synth_case("Verify ROTG4 M=64 r3", 64u, 3u, shelf::kernel::KVCacheDType::ROTG4, 0u, 1u, -64.0f, pa_cancel, pm_cancel);
+
+    check(arena.shutdown().ok(), "tp4_synth arena shutdown");
+
+    {
+        int dev_count = 0;
+        bool all_p2p = (hipGetDeviceCount(&dev_count) == hipSuccess && dev_count >= 4);
+        for (int a = 0; all_p2p && a < 4; ++a) {
+            for (int b = 0; all_p2p && b < 4; ++b) {
+                if (a == b) continue;
+                int can = 0;
+                if (hipDeviceCanAccessPeer(&can, a, b) != hipSuccess || can == 0) all_p2p = false;
+            }
+        }
+        if (dev_count >= 4) check(all_p2p, "tp4_live_p2p all directed links available");
+        if (all_p2p) {
+            bool enabled[4][4]{};
+            for (int a = 0; a < 4; ++a) {
+                check(hipSetDevice(a) == hipSuccess, "tp4_live_p2p select source");
+                for (int b = 0; b < 4; ++b) {
+                    if (a == b) continue;
+                    const auto e = hipDeviceEnablePeerAccess(b, 0);
+                    enabled[a][b] = e == hipSuccess;
+                    if (e == hipErrorPeerAccessAlreadyEnabled) (void)hipGetLastError();
+                    if (!context.check(enabled[a][b] || e == hipErrorPeerAccessAlreadyEnabled,
+                                       "tp4_live_p2p enable link")) all_p2p = false;
+                }
+            }
+            (void)hipSetDevice(0);
+
+            constexpr uint32_t kRounds = 64u;
+            constexpr uint32_t first_seq = UINT32_MAX - 7u;
+            void* fg4_inbox[4]{};
+            uint32_t* fg4_flags[4]{};
+            uint32_t* fg4_seq[4]{};
+            uint32_t* err_dev[4]{};
+            hipStream_t streams[4]{};
+            uint32_t* aborted = nullptr;
+            uint32_t* abort_device[4]{};
+            bool alloc_ok = all_p2p && check_allocation(
+                hipHostMalloc(reinterpret_cast<void**>(&aborted), sizeof(uint32_t),
+                              hipHostMallocMapped | hipHostMallocCoherent), sizeof(uint32_t));
+            for (int r = 0; alloc_ok && r < 4; ++r) {
+                if (hipSetDevice(r) != hipSuccess ||
+                    hipHostGetDevicePointer(reinterpret_cast<void**>(&abort_device[r]), aborted, 0) != hipSuccess ||
+                    hipStreamCreateWithFlags(&streams[r], hipStreamNonBlocking) != hipSuccess ||
+                    !check_allocation(hipExtMallocWithFlags(&fg4_inbox[r], kFg4InboxBytes, hipDeviceMallocFinegrained), kFg4InboxBytes) ||
+                    hipMemset(fg4_inbox[r], 0, kFg4InboxBytes) != hipSuccess ||
+                    !check_allocation(hipExtMallocWithFlags(reinterpret_cast<void**>(&fg4_flags[r]),
+                                                            kFg4FlagsU32 * sizeof(uint32_t), hipDeviceMallocFinegrained),
+                                      kFg4FlagsU32 * sizeof(uint32_t)) ||
+                    hipMemset(fg4_flags[r], 0, kFg4FlagsU32 * sizeof(uint32_t)) != hipSuccess ||
+                    !check_allocation(hipExtMallocWithFlags(reinterpret_cast<void**>(&fg4_seq[r]),
+                                                            kFg4SeqU32 * sizeof(uint32_t), hipDeviceMallocFinegrained),
+                                      kFg4SeqU32 * sizeof(uint32_t)) ||
+                    hipMemset(fg4_seq[r], 0, kFg4SeqU32 * sizeof(uint32_t)) != hipSuccess ||
+                    !check_allocation(hipMalloc(reinterpret_cast<void**>(&err_dev[r]), sizeof(uint32_t)), sizeof(uint32_t)) ||
+                    hipMemset(err_dev[r], 0, sizeof(uint32_t)) != hipSuccess) {
+                    alloc_ok = false;
+                }
+            }
+            check(alloc_ok, "tp4_live_p2p alloc");
+
+            if (alloc_ok) {
+                auto run_live_p2p4 = [&](const char* label, uint32_t m_rows) {
+                    const int initial_failures = context.failed;
+                    std::atomic_ref<uint32_t> abort_flag(*aborted);
+                    abort_flag.store(0u, std::memory_order_release);
+                    struct RankEnv {
+                        std::optional<shelf::gpu::GpuArena> arena;
+                        std::vector<shelf::gpu::Tensor> owned;
+                        shelf::gpu::Tensor d_layers;
+                        shelf::gpu::Tensor d_weights;
+                        shelf::gpu::Tensor d_params;
+                        shelf::gpu::Tensor d_toks;
+                        shelf::gpu::Tensor d_pos;
+                        shelf::gpu::Tensor d_slots;
+                        shelf::gpu::Tensor d_final;
+                        shelf::gpu::Tensor d_wide;
+                        shelf::gpu::Tensor d_ctrl;
+                        shelf::gpu::Tensor d_vctrl;
+                        shelf::gpu::Tensor d_conv_state;
+                        shelf::gpu::Tensor d_rec_state;
+                        void* d_scratch = nullptr;
+                        shelf::kernel::Qwen4_35bMegakernelArgs args{};
+                    };
+                    std::vector<RankEnv> envs(4);
+                    const float rank_scales[4] = {0.015f, -0.008f, 0.011f, -0.006f};
+                    for (int r = 0; r < 4; ++r) {
+                        check(hipSetDevice(r) == hipSuccess, "tp4_live_p2p setDevice");
+                        check(hipMemset(fg4_inbox[r], 0, kFg4InboxBytes) == hipSuccess, "tp4_live_p2p zero inbox");
+                        check(hipMemset(fg4_flags[r], 0, kFg4FlagsU32 * sizeof(uint32_t)) == hipSuccess, "tp4_live_p2p zero flags");
+                        std::vector<uint32_t> h_seed(kFg4SeqU32, first_seq);
+                        check(hipMemcpy(fg4_seq[r], h_seed.data(), kFg4SeqU32 * sizeof(uint32_t),
+                                        hipMemcpyHostToDevice) == hipSuccess, "tp4_live_p2p seed wrap");
+                        check(hipMemset(err_dev[r], 0, sizeof(uint32_t)) == hipSuccess, "tp4_live_p2p zero err");
+                        auto arena_res = create_test_arena(r, 1024ull * 1024ull * 1024ull);
+                        check(arena_res.ok(), "tp4_live_p2p arena");
+                        if (!arena_res.ok()) return;
+                        envs[r].arena.emplace(arena_res.release());
+                        auto& r_arena = *envs[r].arena;
+                        std::vector<rt::WeightSlot> weights;
+                        std::vector<rt::StaticParameterSlot> params;
+                        auto add_w = [&](uint32_t rows, uint32_t cols, uint32_t experts,
+                                         const std::vector<uint16_t>& data) -> uint32_t {
+                            envs[r].owned.push_back(upload_tensor<uint16_t>(r_arena, {data.size()}, data).release());
+                            rt::WeightSlot ws{};
+                            ws.format = shelf::quantization::WeightFormat::Bf16;
+                            ws.compute = shelf::quantization::ComputePolicy::Default;
+                            ws.payload.bf16.data = envs[r].owned.back().data();
+                            ws.rows = rows;
+                            ws.cols = cols;
+                            ws.k_padded = cols;
+                            ws.experts = experts;
+                            weights.push_back(ws);
+                            return static_cast<uint32_t>(weights.size() - 1u);
+                        };
+                        auto add_p = [&](const std::vector<uint16_t>& data) -> uint32_t {
+                            envs[r].owned.push_back(upload_tensor<uint16_t>(r_arena, {data.size()}, data).release());
+                            rt::StaticParameterSlot ps{};
+                            ps.device_ptr = envs[r].owned.back().data();
+                            ps.elements = data.size();
+                            params.push_back(ps);
+                            return static_cast<uint32_t>(params.size() - 1u);
+                        };
+                        auto make_c = [](size_t n, float v) {
+                            return std::vector<uint16_t>(n, shelf::f32_to_bf16_rne(v));
+                        };
+                        const float rs = rank_scales[r];
+                        const uint32_t w_embed = add_w(kVocab, kH, 1u, make_c(static_cast<size_t>(kVocab) * kH, 1.0f));
+                        const uint32_t w_hc_down = add_w(256u, kW, 1u, make_c(256ull * kW, 0.001f));
+                        const uint32_t w_hc_up = add_w(kW, 256u, 1u, make_c(static_cast<size_t>(kW) * 256u, 0.001f));
+                        const uint32_t w_hc_inject = add_w(kHc, kW, 1u, make_c(static_cast<size_t>(kHc) * kW, 0.0f));
+                        const uint32_t p_hc_norm = add_p(make_c(kW, 0.0f));
+                        const uint32_t w_gdn_qkv = add_w(kGdnQkvFeat, kH, 1u, make_c(static_cast<size_t>(kGdnQkvFeat) * kH, rs));
+                        const uint32_t w_gdn_z = add_w(kGdnValFeat, kH, 1u, make_c(static_cast<size_t>(kGdnValFeat) * kH, rs));
+                        const uint32_t w_gdn_b = add_w(8u, kH, 1u, make_c(8ull * kH, 0.001f));
+                        const uint32_t w_gdn_a = add_w(8u, kH, 1u, make_c(8ull * kH, 0.001f));
+                        const uint32_t w_gdn_out = add_w(kH, kGdnValFeat, 1u, make_c(static_cast<size_t>(kH) * kGdnValFeat, rs));
+                        std::vector<uint16_t> conv_w(static_cast<size_t>(kGdnQkvFeat) * 4u, 0u);
+                        for (uint32_t c = 0u; c < kGdnQkvFeat; ++c) conv_w[c * 4u + 3u] = shelf::f32_to_bf16_rne(1.0f);
+                        const uint32_t p_gdn_conv = add_p(conv_w);
+                        const uint32_t p_gdn_dt = add_p(make_c(8u, 0.0f));
+                        const uint32_t p_gdn_alog = add_p(make_c(8u, 0.0f));
+                        const uint32_t p_gdn_norm = add_p(make_c(128u, 1.0f));
+                        const uint32_t w_router = add_w(256u, kH, 1u, make_c(256ull * kH, 0.0f));
+                        const uint32_t w_shared_gate = add_w(1u, kH, 1u, make_c(kH, 0.0f));
+                        const uint32_t w_sh_gate = add_w(kMoeInter, kH, 1u, make_c(static_cast<size_t>(kMoeInter) * kH, rs));
+                        const uint32_t w_sh_up = add_w(kMoeInter, kH, 1u, make_c(static_cast<size_t>(kMoeInter) * kH, rs));
+                        const uint32_t w_sh_down = add_w(kH, kMoeInter, 1u, make_c(static_cast<size_t>(kH) * kMoeInter, rs));
+                        const uint32_t w_exp_gate = add_w(kMoeInter, kH, 256u, make_c(256ull * kMoeInter * kH, rs));
+                        const uint32_t w_exp_up = add_w(kMoeInter, kH, 256u, make_c(256ull * kMoeInter * kH, rs));
+                        const uint32_t w_exp_down = add_w(kH, kMoeInter, 256u, make_c(256ull * kH * kMoeInter, rs));
+
+                        shelf::kernel::Qwen4_35bLayerDesc ld{};
+                        ld.is_gdn = 1u;
+                        ld.w_attn_hc_down = w_hc_down;
+                        ld.w_attn_hc_up = w_hc_up;
+                        ld.w_attn_hc_inject = w_hc_inject;
+                        ld.p_attn_hc_norm = p_hc_norm;
+                        ld.w_mlp_hc_down = w_hc_down;
+                        ld.w_mlp_hc_up = w_hc_up;
+                        ld.w_mlp_hc_inject = w_hc_inject;
+                        ld.p_mlp_hc_norm = p_hc_norm;
+                        ld.w_attn0 = w_gdn_qkv;
+                        ld.w_attn1 = w_gdn_z;
+                        ld.w_attn2 = w_gdn_b;
+                        ld.w_attn3 = w_gdn_a;
+                        ld.w_attn4 = w_gdn_out;
+                        ld.p_attn0 = p_gdn_conv;
+                        ld.p_attn1 = p_gdn_dt;
+                        ld.p_attn2 = p_gdn_alog;
+                        ld.p_attn3 = p_gdn_norm;
+                        ld.w_router = w_router;
+                        ld.w_shared_gate = w_shared_gate;
+                        ld.w_shared_gate_proj = w_sh_gate;
+                        ld.w_shared_up_proj = w_sh_up;
+                        ld.w_shared_down_proj = w_sh_down;
+                        ld.w_gate_experts = w_exp_gate;
+                        ld.w_up_experts = w_exp_up;
+                        ld.w_down_experts = w_exp_down;
+
+                        envs[r].d_layers = upload_tensor<uint8_t>(
+                            r_arena, {sizeof(ld)},
+                            std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(&ld),
+                                                 reinterpret_cast<const uint8_t*>(&ld) + sizeof(ld))).release();
+                        envs[r].d_weights = upload_tensor<uint8_t>(
+                            r_arena, {weights.size() * sizeof(rt::WeightSlot)},
+                            std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(weights.data()),
+                                                 reinterpret_cast<const uint8_t*>(weights.data()) + weights.size() * sizeof(rt::WeightSlot))).release();
+                        envs[r].d_params = upload_tensor<uint8_t>(
+                            r_arena, {params.size() * sizeof(rt::StaticParameterSlot)},
+                            std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(params.data()),
+                                                 reinterpret_cast<const uint8_t*>(params.data()) + params.size() * sizeof(rt::StaticParameterSlot))).release();
+                        std::vector<int32_t> h_toks(m_rows, 0);
+                        std::vector<uint32_t> h_pos(m_rows);
+                        std::vector<uint32_t> h_slots(m_rows, 0u);
+                        for (uint32_t m = 0u; m < m_rows; ++m) h_pos[m] = m;
+                        envs[r].d_toks = upload_tensor<int32_t>(r_arena, {m_rows}, h_toks).release();
+                        envs[r].d_pos = upload_tensor<uint32_t>(r_arena, {m_rows}, h_pos).release();
+                        envs[r].d_slots = upload_tensor<uint32_t>(r_arena, {m_rows}, h_slots).release();
+                        envs[r].d_final = upload_tensor<uint16_t>(
+                            r_arena, {static_cast<size_t>(m_rows) * kH},
+                            std::vector<uint16_t>(static_cast<size_t>(m_rows) * kH, 0u)).release();
+                        envs[r].d_wide = upload_tensor<uint16_t>(
+                            r_arena, {static_cast<size_t>(m_rows) * kW},
+                            std::vector<uint16_t>(static_cast<size_t>(m_rows) * kW, 0u)).release();
+                        envs[r].d_ctrl = upload_tensor<uint8_t>(
+                            r_arena, {sizeof(shelf::kernel::Qwen4_35bCtrl)},
+                            std::vector<uint8_t>(sizeof(shelf::kernel::Qwen4_35bCtrl), 0u)).release();
+                        envs[r].d_vctrl = upload_tensor<uint8_t>(
+                            r_arena, {sizeof(shelf::kernel::Qwen4_35bVerifyCtrl)},
+                            std::vector<uint8_t>(sizeof(shelf::kernel::Qwen4_35bVerifyCtrl), 0u)).release();
+                        auto d_sc = allocate_test_buffer(r_arena, shelf::kernel::kQwen4_35bVerifyTotalFixedScratchBytes, 256u);
+                        check(d_sc.ok(), "tp4_live_p2p scratch");
+                        if (!d_sc.ok()) return;
+                        envs[r].d_scratch = d_sc.value().data();
+                        check(hipMemset(envs[r].d_scratch, 0, shelf::kernel::kQwen4_35bVerifyTotalFixedScratchBytes) == hipSuccess,
+                              "tp4_live_p2p scratch zero");
+                        envs[r].d_conv_state = upload_tensor<uint16_t>(
+                            r_arena, {3u * kGdnQkvFeat},
+                            std::vector<uint16_t>(3u * kGdnQkvFeat, 0u)).release();
+                        envs[r].d_rec_state = upload_tensor<float>(
+                            r_arena, {8u * 128u * 128u},
+                            std::vector<float>(8u * 128u * 128u, 0.0f)).release();
+
+                        auto& a = envs[r].args;
+                        a.layers = reinterpret_cast<const shelf::kernel::Qwen4_35bLayerDesc*>(envs[r].d_layers.data());
+                        a.layer_count = 1u;
+                        a.eps = 1e-6f;
+                        a.w_embed = w_embed;
+                        a.w_mixer_down = w_hc_down;
+                        a.w_mixer_up = w_hc_up;
+                        a.p_mixer_norm = p_hc_norm;
+                        a.weights = reinterpret_cast<const rt::WeightSlot*>(envs[r].d_weights.data());
+                        a.params = reinterpret_cast<const rt::StaticParameterSlot*>(envs[r].d_params.data());
+                        a.token_ids = envs[r].d_toks.data<int32_t>();
+                        a.final_hidden_out = envs[r].d_final.data<shelf::bf16_t>();
+                        a.wide_hidden_out = envs[r].d_wide.data<shelf::bf16_t>();
+                        a.positions = envs[r].d_pos.data<uint32_t>();
+                        a.slots = envs[r].d_slots.data<uint32_t>();
+                        a.kv_dtype = shelf::kernel::KVCacheDType::ROTG4;
+                        a.gdn_state.conv_base = envs[r].d_conv_state.data<shelf::bf16_t>();
+                        a.gdn_state.recurrent_base = envs[r].d_rec_state.data<float>();
+                        a.gdn_state.max_sequences = 1u;
+                        a.gdn_state.conv_history_stride = kGdnQkvFeat;
+                        a.gdn_state.conv_layer_stride = 3ull * kGdnQkvFeat;
+                        a.gdn_state.conv_slot_stride = 3ull * kGdnQkvFeat;
+                        a.gdn_state.recurrent_layer_stride = 8ull * 128u * 128u;
+                        a.gdn_state.recurrent_slot_stride = 8ull * 128u * 128u;
+                        a.ctrl = envs[r].d_ctrl.data<shelf::kernel::Qwen4_35bCtrl>();
+                        a.verify_ctrl = envs[r].d_vctrl.data<shelf::kernel::Qwen4_35bVerifyCtrl>();
+                        a.scratch = static_cast<uint8_t*>(envs[r].d_scratch);
+                        a.rows = m_rows;
+                        a.tp_size = 4u;
+                        a.tp_rank = static_cast<uint32_t>(r);
+                        a.gdn_val_heads = 8u;
+                        a.gdn_key_heads = 4u;
+                        a.qsa_num_heads = 4u;
+                        a.qsa_kv_heads = 1u;
+                        a.moe_inter = kMoeInter;
+                        a.expert_begin = 0u;
+                        a.local_experts = 256u;
+                        shelf::kernel::Qwen4_35bCtrl h_ctrl_init{};
+                        for (int q = 0; q < 4; ++q) {
+                            h_ctrl_init.tp4.inbox[q] = fg4_inbox[q];
+                            h_ctrl_init.tp4.flags[q] = fg4_flags[q];
+                        }
+                        h_ctrl_init.tp4.seq = fg4_seq[r];
+                        check(hipMemcpy(envs[r].d_ctrl.data<void>(), &h_ctrl_init, sizeof(h_ctrl_init),
+                                        hipMemcpyHostToDevice) == hipSuccess, "tp4_live_p2p upload ctrl tp4");
+                        a.fg_aborted = abort_device[r];
+                        a.error_word = err_dev[r];
+                    }
+
+                    const int32_t invalid = -1;
+                    check(hipSetDevice(3) == hipSuccess, "tp4_live_p2p invalid setDevice");
+                    check(hipMemcpy(envs[3].d_toks.data<void>(), &invalid, sizeof(invalid),
+                                    hipMemcpyHostToDevice) == hipSuccess, "tp4_live_p2p invalid token");
+                    auto launch = [&](int r) {
+                        check(hipSetDevice(r) == hipSuccess, "tp4_live_p2p launch setDevice");
+                        const auto err = (m_rows == 1u)
+                            ? shelf::kernel::launch_qwen4_35b_megakernel(envs[r].args, streams[r])
+                            : shelf::kernel::launch_qwen4_35b_verify_megakernel(envs[r].args, streams[r]);
+                        if (!context.check(err == hipSuccess, "tp4_live_p2p launch"))
+                            abort_flag.store(1u, std::memory_order_release);
+                    };
+                    for (int r = 0; r < 4; ++r) launch(r);
+                    for (int r = 0; r < 4; ++r) {
+                        check(hipSetDevice(r) == hipSuccess, "tp4_live_p2p abort setDevice");
+                        check(hipStreamSynchronize(streams[r]) == hipSuccess, "tp4_live_p2p abort drain");
+                        uint32_t err_val = 0u;
+                        check(hipMemcpy(&err_val, err_dev[r], sizeof(err_val), hipMemcpyDeviceToHost) == hipSuccess,
+                              "tp4_live_p2p abort read err");
+                        if (r == 3) {
+                            check(err_val == static_cast<uint32_t>(rt::ProgramStatus::INVALID_BINDING),
+                                  "tp4_live_p2p rank3 INVALID_BINDING");
+                        } else {
+                            check(err_val == static_cast<uint32_t>(rt::ProgramStatus::DISPATCH_FAILED),
+                                  "tp4_live_p2p peer DISPATCH_FAILED");
+                        }
+                    }
+                    check(abort_flag.load(std::memory_order_acquire) == 1u, "tp4_live_p2p abort signalled");
+                    if (context.failed != initial_failures) return;
+
+                    abort_flag.store(0u, std::memory_order_release);
+                    std::vector<uint32_t> h_seed(kFg4SeqU32, first_seq);
+                    for (int r = 0; r < 4; ++r) {
+                        check(hipSetDevice(r) == hipSuccess, "tp4_live_p2p reset setDevice");
+                        auto zero = [&](void* ptr, size_t bytes) {
+                            check(hipMemsetAsync(ptr, 0, bytes, streams[r]) == hipSuccess, "tp4_live_p2p reset");
+                        };
+                        auto& e = envs[r];
+                        zero(fg4_inbox[r], kFg4InboxBytes);
+                        zero(fg4_flags[r], kFg4FlagsU32 * sizeof(uint32_t));
+                        zero(err_dev[r], sizeof(uint32_t));
+                        zero(e.d_toks.data<void>(), m_rows * sizeof(int32_t));
+                        zero(e.d_ctrl.data<void>(), sizeof(shelf::kernel::Qwen4_35bCtrl));
+                        shelf::kernel::Qwen4_35bTp4P2p h_tp4{};
+                        for (int q = 0; q < 4; ++q) {
+                            h_tp4.inbox[q] = fg4_inbox[q];
+                            h_tp4.flags[q] = fg4_flags[q];
+                        }
+                        h_tp4.seq = fg4_seq[r];
+                        check(hipMemcpyAsync(&e.args.ctrl->tp4, &h_tp4, sizeof(h_tp4),
+                                             hipMemcpyHostToDevice, streams[r]) == hipSuccess,
+                              "tp4_live_p2p restore ctrl tp4");
+                        zero(e.d_vctrl.data<void>(), sizeof(shelf::kernel::Qwen4_35bVerifyCtrl));
+                        zero(e.d_conv_state.data<void>(), 3u * kGdnQkvFeat * sizeof(uint16_t));
+                        zero(e.d_rec_state.data<void>(), 8u * 128u * 128u * sizeof(float));
+                        zero(e.d_scratch, shelf::kernel::kQwen4_35bVerifyTotalFixedScratchBytes);
+                        check(hipStreamSynchronize(streams[r]) == hipSuccess, "tp4_live_p2p reset sync");
+                        check(hipMemcpy(fg4_seq[r], h_seed.data(), kFg4SeqU32 * sizeof(uint32_t),
+                                        hipMemcpyHostToDevice) == hipSuccess, "tp4_live_p2p reseed wrap");
+                    }
+
+                    for (uint32_t round = 0u; round < kRounds; ++round) {
+                        for (int i = 0; i < 4; ++i) {
+                            launch((i + static_cast<int>(round & 3u)) & 3);
+                        }
+                    }
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                    for (int r = 0; r < 4; ++r) {
+                        check(hipSetDevice(r) == hipSuccess, "tp4_live_p2p sync setDevice");
+                        while (hipStreamQuery(streams[r]) == hipErrorNotReady) {
+                            if (std::chrono::steady_clock::now() >= deadline) {
+                                abort_flag.store(1u, std::memory_order_release);
+                                check(false, "tp4_live_p2p timeout");
+                                break;
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        }
+                        check(hipStreamSynchronize(streams[r]) == hipSuccess, "tp4_live_p2p sync");
+                    }
+                    check(abort_flag.load(std::memory_order_acquire) == 0u, "tp4_live_p2p resumed without abort");
+                    if (context.failed != initial_failures) return;
+
+                    std::vector<std::vector<uint16_t>> wides(4, std::vector<uint16_t>(static_cast<size_t>(m_rows) * kW));
+                    for (int r = 0; r < 4; ++r) {
+                        check(hipSetDevice(r) == hipSuccess, "tp4_live_p2p readback setDevice");
+                        check(hipMemcpy(wides[r].data(), envs[r].d_wide.data(),
+                                        wides[r].size() * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess,
+                              "tp4_live_p2p copy wide");
+                        uint32_t err_val = 0u;
+                        check(hipMemcpy(&err_val, err_dev[r], sizeof(err_val), hipMemcpyDeviceToHost) == hipSuccess &&
+                              err_val == 0u, "tp4_live_p2p clean err");
+                        std::vector<uint32_t> h_seq(m_rows, 0u);
+                        check(hipMemcpy(h_seq.data(), fg4_seq[r], m_rows * sizeof(uint32_t),
+                                        hipMemcpyDeviceToHost) == hipSuccess, "tp4_live_p2p copy seq");
+                        for (uint32_t row = 0u; row < m_rows; ++row) {
+                            check(h_seq[row] == first_seq + kRounds * 2u, "tp4_live_p2p seq wrap count");
+                        }
+                        check(envs[r].arena->shutdown().ok(), "tp4_live_p2p arena shutdown");
+                    }
+                    size_t rank_diffs = 0u;
+                    for (int r = 1; r < 4; ++r) {
+                        for (size_t i = 0u; i < wides[0].size(); ++i) {
+                            if (wides[r][i] != wides[0][i]) ++rank_diffs;
+                        }
+                    }
+                    std::printf("[Live 4-GPU P2P %s M=%u rounds=%u] rank_diffs=%zu\n",
+                                label, m_rows, kRounds, rank_diffs);
+                    check(rank_diffs == 0u, label);
+                };
+
+                const int before = context.failed;
+                run_live_p2p4("Decode", 1u);
+                for (uint32_t rows : {2u, 3u, 8u, 16u, 48u, 64u}) {
+                    if (context.failed != before) break;
+                    run_live_p2p4("Verify", rows);
+                }
+            }
+            for (int r = 0; r < 4; ++r) {
+                check(hipSetDevice(r) == hipSuccess, "tp4_live_p2p cleanup device");
+                for (int q = 0; q < 4; ++q) {
+                    if (enabled[r][q]) check(hipDeviceDisablePeerAccess(q) == hipSuccess,
+                                             "tp4_live_p2p disable link");
+                }
+                if (fg4_inbox[r]) check(hipFree(fg4_inbox[r]) == hipSuccess, "tp4_live_p2p free inbox");
+                if (fg4_flags[r]) check(hipFree(fg4_flags[r]) == hipSuccess, "tp4_live_p2p free flags");
+                if (fg4_seq[r]) check(hipFree(fg4_seq[r]) == hipSuccess, "tp4_live_p2p free seq");
+                if (err_dev[r]) check(hipFree(err_dev[r]) == hipSuccess, "tp4_live_p2p free err");
+                if (streams[r]) check(hipStreamDestroy(streams[r]) == hipSuccess, "tp4_live_p2p destroy stream");
+            }
+            (void)hipSetDevice(0);
+            if (aborted) check(hipHostFree(aborted) == hipSuccess, "tp4_live_p2p free abort flag");
+        }
+    }
+}
+
 }

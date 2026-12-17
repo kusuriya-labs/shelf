@@ -2551,7 +2551,14 @@ uint32_t Executor::verify_batch_row_budget() const noexcept {
                              (fg.fg4_inbox[0] != nullptr && fg.fg4_inbox[1] != nullptr &&
                               fg.fg4_flags[0] != nullptr && fg.fg4_flags[1] != nullptr &&
                               fg.fg4_seq != nullptr && fg.fg4_aborted != nullptr));
-        if (hooks.tp_whole_program_dispatch == nullptr || !fg2_ok) return 0u;
+        const bool fg4_ok = hooks.tp4_verify_batch && tp_size == 4u &&
+                            config.tp->tp_rank < 4u && !config.tp->ep_enabled &&
+                            fg.fg4_inbox[0] != nullptr && fg.fg4_inbox[1] != nullptr &&
+                            fg.fg4_inbox[2] != nullptr && fg.fg4_inbox[3] != nullptr &&
+                            fg.fg4_flags[0] != nullptr && fg.fg4_flags[1] != nullptr &&
+                            fg.fg4_flags[2] != nullptr && fg.fg4_flags[3] != nullptr &&
+                            fg.fg4_seq != nullptr && fg.fg4_aborted != nullptr;
+        if (hooks.tp_whole_program_dispatch == nullptr || (!fg2_ok && !fg4_ok)) return 0u;
     } else if (hooks.whole_program_dispatch == nullptr) {
         return 0u;
     }

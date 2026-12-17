@@ -120,6 +120,7 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
             &::shelf::qwen4::destroy_qwen4_35b_megakernel_cache_opaque;
         exec_config.custom_decode.verify_batch_row_budget =
             &::shelf::qwen4::qwen4_35b_verify_batch_row_budget;
+        exec_config.custom_decode.tp4_verify_batch = true;
         exec_config.custom_decode.require_zero_target_taps = false;
         exec_config.custom_decode.prefer_full_prefill_without_prefix_cache = true;
         exec_config.custom_decode.verify_draft_cap =

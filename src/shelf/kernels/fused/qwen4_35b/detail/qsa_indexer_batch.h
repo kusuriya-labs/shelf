@@ -267,9 +267,9 @@ __device__ __forceinline__ void qsa_batch_prepare_and_index(
     if (tid == 0u) s.tile = 0u;
     lds_barrier();
 
-    constexpr bool is_tp2 = (kTpSize == 2u);
-    constexpr uint32_t q_heads = is_tp2 ? 8u : 16u;
-    constexpr uint32_t kv_heads = is_tp2 ? 1u : 2u;
+    constexpr uint32_t q_heads = kQwen4_35bQHeads / kTpSize;
+    constexpr uint32_t kv_heads = (kTpSize == 1u) ? 2u : 1u;
+    constexpr bool kSingleKv = (kv_heads == 1u);
     constexpr uint32_t qk_subs = q_heads + kv_heads;
     constexpr uint32_t p1_subs = qk_subs + 4u + (kKvDType == KVCacheDType::BF16 ? 1u : 0u);
     const uint32_t run_count = args.verify_ctrl->run_count;
@@ -474,8 +474,8 @@ __device__ __forceinline__ void qsa_batch_prepare_and_index(
     bf16_t* const shared_k_rot = reinterpret_cast<bf16_t*>(args.scratch + kQwen4_35bVerifyQsaSharedOffKRot);
     const uint32_t kv_ctas = m_p * kv_heads;
     for (uint32_t kt = cta; kt < kv_ctas; kt += active_grid()) {
-        const uint32_t m = is_tp2 ? kt : (kt >> 1u);
-        const uint32_t kv_head = is_tp2 ? 0u : (kt & 1u);
+        const uint32_t m = kSingleKv ? kt : (kt >> 1u);
+        const uint32_t kv_head = kSingleKv ? 0u : (kt & 1u);
         const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
         const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
         if (slot < args.table.max_sequences) {
@@ -518,7 +518,7 @@ __device__ __forceinline__ void qsa_batch_prepare_and_index(
                     if (is_host && tid == 0u && args.far_lru.num_sets != 0u) {
                         const uint32_t vram_pages = args.rotg4_vram_num_pages != 0u
                             ? args.rotg4_vram_num_pages : args.rotg4_num_pages;
-                        detail::rotg4_far_lru_invalidate_host_blk(
+                        detail::rotg4_far_lru_invalidate_host_blk<GlobalPtr<uint64_t>>(
                             args.far_lru, ld.state_index, phys - vram_pages, tok_in_pg, page_tokens);
                     }
                     if (warp < 2u) {

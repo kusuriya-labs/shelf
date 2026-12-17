@@ -272,6 +272,7 @@ struct ExecutorConfig {
         bool restrict_graph_to_single_decode = false;
         bool require_zero_target_taps = false;
         bool prefer_full_prefill_without_prefix_cache = false;
+        bool tp4_verify_batch = false;
         uint32_t verify_draft_cap = 0;
         uint32_t max_decode_graph_requests = 16u;
         uint32_t single_decode_graph_max_visible = 0;

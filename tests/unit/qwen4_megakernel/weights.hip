@@ -24,6 +24,7 @@ void apply_qwen4_config(shelf::runtime::ExecutorConfig& ec,
         ec.custom_decode.graph_compatible = &shelf::qwen4::qwen4_35b_megakernel_graph_compatible;
         ec.custom_decode.destroy_cache = &shelf::qwen4::destroy_qwen4_35b_megakernel_cache_opaque;
         ec.custom_decode.verify_batch_row_budget = &shelf::qwen4::qwen4_35b_verify_batch_row_budget;
+        ec.custom_decode.tp4_verify_batch = true;
         ec.custom_decode.max_decode_graph_requests = shelf::kernel::kQwen4_35bVerifyMaxM;
         ec.custom_decode.require_zero_target_taps = false;
     }

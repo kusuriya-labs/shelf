@@ -604,12 +604,13 @@ __device__ __forceinline__ void run_gdn_core_verify(
     uint32_t cta,
     uint32_t tid) {
     uint8_t* gdn_base = args.scratch + kQwen4_35bVerifyOffUnion;
-    constexpr bool is_tp2 = (kTpSize == 2u);
-    constexpr uint32_t gdn_val_heads = is_tp2 ? 16u : kQwen4_35bGdnValHeads;
-    constexpr uint32_t gdn_key_feat = (is_tp2 ? 8u : kQwen4_35bGdnKeyHeads) * 128u;
+    constexpr uint32_t gdn_val_heads = kQwen4_35bGdnValHeads / kTpSize;
+    constexpr uint32_t gdn_key_feat = (kQwen4_35bGdnKeyHeads / kTpSize) * 128u;
     constexpr uint32_t qk_ctas = (2u * gdn_key_feat) >> 8u;
     constexpr uint32_t k_cta_start = qk_ctas >> 1u;
     constexpr uint32_t conv_ctas = (2u * gdn_key_feat + gdn_val_heads * 128u) >> 8u;
+    constexpr uint32_t kConvShift = (kTpSize == 4u) ? 3u : ((kTpSize == 2u) ? 4u : 5u);
+    constexpr uint32_t kValHeadShift = (kTpSize == 4u) ? 3u : ((kTpSize == 2u) ? 4u : 5u);
     auto gdn_bf16 = [&](uint32_t m, size_t off) -> bf16_t* {
         return reinterpret_cast<bf16_t*>(gdn_base + m * kQwen4_35bVerifyGdnTokStride + off);
     };
@@ -626,7 +627,7 @@ __device__ __forceinline__ void run_gdn_core_verify(
             : 0u;
     for (uint32_t tc = cta; tc < conv_tasks + z_tasks; tc += kGrid) {
         if (tc < conv_tasks) {
-            const uint32_t r_idx = tc >> (is_tp2 ? 4u : 5u);
+            const uint32_t r_idx = tc >> kConvShift;
             const uint32_t sub_cta = tc & (conv_ctas - 1u);
             const uint32_t run_slot = args.verify_ctrl->run_slot[r_idx];
             if (run_slot >= args.gdn_state.max_sequences) continue;
@@ -717,13 +718,16 @@ __device__ __forceinline__ void run_gdn_core_verify(
     }
     grid_barrier(args.ctrl, next_epoch, tid);
 
-    const uint32_t gdn_rec_ctas = gdn_val_heads * 4u;
+    constexpr uint32_t kVTile = (kTpSize == 4u) ? 16u : 32u;
+    constexpr uint32_t kVgPerHead = 128u / kVTile;
+    constexpr uint32_t kVgShift = (kTpSize == 4u) ? 3u : 2u;
+    constexpr uint32_t gdn_rec_ctas = gdn_val_heads * kVgPerHead;
+    constexpr uint32_t kRecShift = (kTpSize == 1u) ? 7u : 6u;
     for (uint32_t gr = cta; gr < run_count * gdn_rec_ctas; gr += kGrid) {
-        const uint32_t r_idx = gr >> (is_tp2 ? 6u : 7u);
+        const uint32_t r_idx = gr >> kRecShift;
         const uint32_t g_cta = gr & (gdn_rec_ctas - 1u);
         const uint32_t run_slot = args.verify_ctrl->run_slot[r_idx];
         if (run_slot >= args.gdn_state.max_sequences) continue;
-        constexpr uint32_t kVTile = 32u;
         constexpr uint32_t kV4 = kVTile / 4u;
         constexpr uint32_t kWk = 128u;
         constexpr uint32_t kWarps = 8u;
@@ -731,8 +735,8 @@ __device__ __forceinline__ void run_gdn_core_verify(
         constexpr uint32_t kKStride = 32u / kV4;
         constexpr uint32_t kReps = kRowsPerWave / kKStride;
 
-        const uint32_t v_head = g_cta >> 2u;
-        const uint32_t vg = g_cta & 3u;
+        const uint32_t v_head = g_cta >> kVgShift;
+        const uint32_t vg = g_cta & (kVgPerHead - 1u);
         const uint32_t v0 = vg * kVTile;
         const uint32_t qk_head = v_head >> 1u;
         const uint32_t warp = tid >> 5u;
@@ -899,7 +903,7 @@ __device__ __forceinline__ void run_gdn_core_verify(
     const uint32_t warp_g = tid >> 5u;
     const uint32_t lane_g = tid & 31u;
     for (uint32_t g_cta = cta * 8u + warp_g; g_cta < total_g; g_cta += kGrid * 8u) {
-        const uint32_t m = g_cta >> (is_tp2 ? 4u : 5u);
+        const uint32_t m = g_cta >> kValHeadShift;
         const uint32_t v_head = g_cta & (gdn_val_heads - 1u);
         const float* rv = gdn_f32(m, kQwen4_35bVerifyGdnOffRec) + v_head * 128u;
         const bf16_t* zv = gdn_bf16(m, kQwen4_35bVerifyGdnOffZ) + v_head * 128u;
@@ -1130,15 +1134,14 @@ __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(8, 12)
 void qwen4_35b_verify_megakernel_kernel(
     Qwen4_35bMegakernelArgs in_args) {
     const uint32_t tid = threadIdx.x;
-    constexpr bool kIsTp2 = (kTpSize == 2u);
-    constexpr uint32_t kGdnValHeads = kIsTp2 ? 16u : kQwen4_35bGdnValHeads;
-    constexpr uint32_t kGdnKeyHeads = kIsTp2 ? 8u : kQwen4_35bGdnKeyHeads;
-    constexpr uint32_t kQsaQHeads = kIsTp2 ? 8u : kQwen4_35bQHeads;
-    constexpr uint32_t kQsaKvHeads = kIsTp2 ? 1u : 2u;
-    constexpr uint32_t kMoeInter = (kIsTp2 && !kEp2) ? 256u : kQwen4_35bMoeInter;
+    constexpr uint32_t kGdnValHeads = kQwen4_35bGdnValHeads / kTpSize;
+    constexpr uint32_t kGdnKeyHeads = kQwen4_35bGdnKeyHeads / kTpSize;
+    constexpr uint32_t kQsaQHeads = kQwen4_35bQHeads / kTpSize;
+    constexpr uint32_t kQsaKvHeads = (kTpSize >= 2u) ? 1u : 2u;
+    constexpr uint32_t kMoeInter = (!kEp2 && kTpSize > 1u) ? (kQwen4_35bMoeInter / kTpSize) : kQwen4_35bMoeInter;
     constexpr uint32_t kMoeNb = kMoeInter >> 7u;
-    constexpr uint32_t kP1TaskShift = (kMoeNb == 2u) ? 2u : 3u;
-    constexpr uint32_t kP2ChunkShift = (kMoeNb == 2u) ? 1u : 2u;
+    constexpr uint32_t kP1TaskShift = (kMoeNb == 1u) ? 1u : ((kMoeNb == 2u) ? 2u : 3u);
+    constexpr uint32_t kP2ChunkShift = (kMoeNb == 1u) ? 0u : ((kMoeNb == 2u) ? 1u : 2u);
     __shared__ Qwen4VerifySharedMem s;
     static_assert(sizeof(Qwen4_35bMegakernelArgs) % 4u == 0u, "args size multiple of 4");
     static_assert(sizeof(Qwen4_35bLayerDesc) % 4u == 0u, "ld size multiple of 4");
@@ -1147,9 +1150,15 @@ void qwen4_35b_verify_megakernel_kernel(
         *reinterpret_cast<Qwen4_35bMegakernelArgs*>(s.args_buf) = in_args;
         s.base_epoch = __scoped_atomic_load_n(&in_args.ctrl->flag, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
         s.cta_lds = blockIdx.x;
-        s.tp_seq = (kTpSize > 1u && in_args.fg_my_flags != nullptr)
+        s.tp_seq = (kTpSize == 2u && in_args.fg_my_flags != nullptr)
             ? tp_ld32_sys(&in_args.fg_my_flags[4u])
             : 0u;
+        if constexpr (kTpSize == 4u) {
+            if (blockIdx.x == 0u) {
+                __scoped_atomic_store_n(&in_args.ctrl->tp_ar_aborted, 0u,
+                                        __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            }
+        }
     }
     lds_barrier();
 
@@ -1502,7 +1511,7 @@ void qwen4_35b_verify_megakernel_kernel(
                 case 10u: {
                     float* ar_f32_10 =
                         reinterpret_cast<float*>(args.scratch + kQwen4_35bVerifyOffYprime);
-                    if constexpr (kTpSize > 1u) {
+                    if constexpr (kTpSize == 2u) {
                         if (s.fused_o_proj_splits > 1u) {
                             ar_f32_10 = reinterpret_cast<float*>(
                                 args.scratch + kQwen4_35bVerifyOffQCodes);
@@ -1556,6 +1565,58 @@ void qwen4_35b_verify_megakernel_kernel(
                             tp_allreduce_bf16_rows_f32(
                                 args, sc_bf16(kQwen4_35bVerifyOffSublayer), ar_f32_10, m_p,
                                 s.base_epoch, s, cta, p_tid);
+                        }
+                    } else if constexpr (kTpSize == 4u) {
+                        const bool did_fused_o = (s.fused_o_proj_splits > 1u);
+                        if (did_fused_o) {
+                            ar_f32_10 = reinterpret_cast<float*>(
+                                args.scratch + kQwen4_35bVerifyOffQCodes);
+                        }
+                        if (cta < m_p) {
+                            uint4 local_u4;
+                            if (did_fused_o) {
+                                const uint32_t nsp = s.fused_o_proj_splits;
+                                const uint16_t* const svh = static_cast<const uint16_t*>(
+                                    args.weights[s.fused_o_proj_w].payload.exl3.svh);
+                                const float* const yps = reinterpret_cast<const float*>(
+                                    args.scratch + kQwen4_35bVerifyOffYprime) +
+                                    static_cast<size_t>(cta) * 16384u;
+                                bf16_t* const lds_bf = reinterpret_cast<bf16_t*>(s.u.exl3.accum);
+                                const uint32_t warp = p_tid >> 5u;
+                                const uint32_t lane = p_tid & 31u;
+#pragma unroll
+                                for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                                    const uint32_t nb = pass * 8u + warp;
+                                    const uint32_t c = nb * 128u + lane * 4u;
+                                    float4 acc{0.0f, 0.0f, 0.0f, 0.0f};
+                                    for (uint32_t sp = 0u; sp < nsp; ++sp) {
+                                        const float4 p = *reinterpret_cast<const float4*>(yps + sp * kH + c);
+                                        acc.x += p.x;
+                                        acc.y += p.y;
+                                        acc.z += p.z;
+                                        acc.w += p.w;
+                                    }
+                                    exl3_detail::fwht128(acc.x, acc.y, acc.z, acc.w, lane);
+                                    lds_bf[c + 0u] = to_bf16((acc.x * kInvSqrt128) * f16_bits_to_f32(svh[c + 0u]));
+                                    lds_bf[c + 1u] = to_bf16((acc.y * kInvSqrt128) * f16_bits_to_f32(svh[c + 1u]));
+                                    lds_bf[c + 2u] = to_bf16((acc.z * kInvSqrt128) * f16_bits_to_f32(svh[c + 2u]));
+                                    lds_bf[c + 3u] = to_bf16((acc.w * kInvSqrt128) * f16_bits_to_f32(svh[c + 3u]));
+                                }
+                                lds_barrier();
+                                local_u4 = reinterpret_cast<const uint4*>(s.u.exl3.accum)[p_tid];
+                            } else {
+                                local_u4 = reinterpret_cast<const uint4*>(
+                                    sc_bf16(kQwen4_35bVerifyOffSublayer) +
+                                    static_cast<size_t>(cta) * kH)[p_tid];
+                            }
+                            tp4_verify_exchange_row_f32(
+                                args, cta, local_u4, ar_f32_10 + static_cast<size_t>(cta) * kH, s, p_tid);
+                        }
+                        if (did_fused_o && p_tid == 0u) s.fused_o_proj_splits = 0u;
+                        grid_barrier(args.ctrl, s.base_epoch, p_tid);
+                        if (__scoped_atomic_load_n(
+                                &args.ctrl->tp_ar_aborted, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) != 0u) {
+                            return;
                         }
                     }
                     for (uint32_t idx = cta; idx < m_p * kHc; idx += kGrid) {
@@ -2003,7 +2064,7 @@ void qwen4_35b_verify_megakernel_kernel(
                     const bool has_shared = (ld.w_shared_gate_proj != runtime::kNoWeight);
                     float* const ar_f32_16 =
                         reinterpret_cast<float*>(args.scratch + kQwen4_35bVerifyOffYprime);
-                    if constexpr (kTpSize > 1u) {
+                    if constexpr (kTpSize == 2u) {
                         const uint32_t seq = s.tp_seq + 1u;
                         const uint32_t slot_ar = seq & 1u;
                         const uint32_t n_u4 = m_p * 256u;
@@ -2061,6 +2122,44 @@ void qwen4_35b_verify_megakernel_kernel(
                         lds_barrier();
                         if (p_tid == 0u) s.tp_seq = seq;
                         grid_barrier(args.ctrl, s.base_epoch, p_tid);
+                    } else if constexpr (kTpSize == 4u) {
+                        if (cta < m_p) {
+                            const uint32_t m = cta;
+                            const uint32_t f = p_tid * 8u;
+                            const bf16_t* const ro_m = routed_out + m * kTopK * kH;
+                            float acc[8]{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                            for (uint32_t j = 0u; j < kTopK; ++j) {
+                                const float ew = args.verify_ctrl->sel_weight[m][j];
+                                const short8_t rv =
+                                    *reinterpret_cast<const short8_t*>(ro_m + j * kH + f);
+#pragma unroll
+                                for (uint32_t k = 0u; k < 8u; ++k)
+                                    acc[k] = __fmaf_rn(ew, bf16_short(rv[k]), acc[k]);
+                            }
+                            if (has_shared) {
+                                const float sg = 1.0f / (1.0f + __expf(-args.verify_ctrl->shared_logit[m]));
+                                const short8_t sv =
+                                    *reinterpret_cast<const short8_t*>(shared_out + m * kH + f);
+#pragma unroll
+                                for (uint32_t k = 0u; k < 8u; ++k)
+                                    acc[k] = __fmaf_rn(sg, bf16_short(sv[k]), acc[k]);
+                            }
+                            auto pack2 = [](float a, float b) -> uint32_t {
+                                return static_cast<uint32_t>(to_bf16(a).data) |
+                                       (static_cast<uint32_t>(to_bf16(b).data) << 16u);
+                            };
+                            const uint4 local_u4 = make_uint4(
+                                pack2(acc[0], acc[1]), pack2(acc[2], acc[3]),
+                                pack2(acc[4], acc[5]), pack2(acc[6], acc[7]));
+                            tp4_verify_exchange_row_f32(
+                                args, m, local_u4, ar_f32_16 + static_cast<size_t>(m) * kH, s, p_tid);
+                        }
+                        grid_barrier(args.ctrl, s.base_epoch, p_tid);
+                        if (__scoped_atomic_load_n(
+                                &args.ctrl->tp_ar_aborted, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) != 0u) {
+                            return;
+                        }
                     }
                     if (!next_has_ple) {
                         for (uint32_t idx = cta; idx < m_p * kHc; idx += kGrid) {
@@ -2852,7 +2951,7 @@ void qwen4_35b_verify_megakernel_kernel(
             else ++pc;
         }
     }
-    if constexpr (kTpSize > 1u) {
+    if constexpr (kTpSize == 2u) {
         if (blockIdx.x == 0u && tid == 0u && args.fg_my_flags != nullptr) {
             tp_st32_sys(&args.fg_my_flags[4u], s.tp_seq);
             tp_wait_stores();
@@ -2877,6 +2976,7 @@ bool qwen4_35b_verify_megakernel_supported() {
     int blocks_bf16 = 0, blocks_rotg4 = 0, blocks_rotg4_scalar = 0;
     int blocks_bf16_tp2 = 0, blocks_rotg4_tp2 = 0;
     int blocks_bf16_ep2 = 0, blocks_rotg4_ep2 = 0;
+    int blocks_bf16_tp4 = 0, blocks_rotg4_tp4 = 0;
     const bool ok =
         hipGetDeviceProperties(&prop, dev) == hipSuccess &&
         ::shelf::gpu::supports_128_cta_megakernel(prop) &&
@@ -2894,9 +2994,14 @@ bool qwen4_35b_verify_megakernel_supported() {
             &blocks_bf16_ep2, qwen4_35b_verify_megakernel_kernel<KVCacheDType::BF16, 2u, true, true>, kThreads, 0) == hipSuccess &&
         hipOccupancyMaxActiveBlocksPerMultiprocessor(
             &blocks_rotg4_ep2, qwen4_35b_verify_megakernel_kernel<KVCacheDType::ROTG4, 2u, true, true>, kThreads, 0) == hipSuccess &&
+        hipOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks_bf16_tp4, qwen4_35b_verify_megakernel_kernel<KVCacheDType::BF16, 4u, false, true>, kThreads, 0) == hipSuccess &&
+        hipOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks_rotg4_tp4, qwen4_35b_verify_megakernel_kernel<KVCacheDType::ROTG4, 4u, false, true>, kThreads, 0) == hipSuccess &&
         blocks_bf16 > 0 && blocks_rotg4 > 0 && blocks_rotg4_scalar > 0 &&
         blocks_bf16_tp2 > 0 && blocks_rotg4_tp2 > 0 &&
         blocks_bf16_ep2 > 0 && blocks_rotg4_ep2 > 0 &&
+        blocks_bf16_tp4 > 0 && blocks_rotg4_tp4 > 0 &&
         prop.multiProcessorCount > 0 &&
         static_cast<uint64_t>(blocks_bf16) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
         static_cast<uint64_t>(blocks_rotg4) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
@@ -2904,7 +3009,9 @@ bool qwen4_35b_verify_megakernel_supported() {
         static_cast<uint64_t>(blocks_bf16_tp2) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
         static_cast<uint64_t>(blocks_rotg4_tp2) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
         static_cast<uint64_t>(blocks_bf16_ep2) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
-        static_cast<uint64_t>(blocks_rotg4_ep2) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid;
+        static_cast<uint64_t>(blocks_rotg4_ep2) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
+        static_cast<uint64_t>(blocks_bf16_tp4) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid &&
+        static_cast<uint64_t>(blocks_rotg4_tp4) * static_cast<uint64_t>(prop.multiProcessorCount) >= kGrid;
     cached[dev].store(ok ? 1 : -1, std::memory_order_release);
     return ok;
 }
@@ -2918,6 +3025,19 @@ hipError_t launch_qwen4_35b_verify_megakernel(const Qwen4_35bMegakernelArgs& arg
     }
     if (!qwen4_35b_verify_megakernel_supported()) return hipErrorNotSupported;
     void* kernel_args[] = {const_cast<Qwen4_35bMegakernelArgs*>(&args)};
+    if (args.tp_size == 4u) {
+        if (!valid_tp4_geometry(args)) {
+            return hipErrorInvalidValue;
+        }
+        if (args.kv_dtype == KVCacheDType::ROTG4) {
+            return hipLaunchCooperativeKernel(qwen4_35b_verify_megakernel_kernel<KVCacheDType::ROTG4, 4u, false, true>,
+                                              dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u),
+                                              kernel_args, 0, stream);
+        }
+        return hipLaunchCooperativeKernel(qwen4_35b_verify_megakernel_kernel<KVCacheDType::BF16, 4u, false, true>,
+                                          dim3(kGrid, 1u, 1u), dim3(kThreads, 1u, 1u),
+                                          kernel_args, 0, stream);
+    }
     if (args.tp_size == 2u) {
         if (args.local_experts < kQwen4_35bExperts) {
             if (args.kv_dtype == KVCacheDType::ROTG4) {

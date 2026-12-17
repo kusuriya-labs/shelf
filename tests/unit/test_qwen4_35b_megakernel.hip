@@ -166,6 +166,7 @@ struct Suite {
 
 constexpr Suite suites[] = {
     {"tp", test_verify_tp2_ep2_allreduce_f32_precision},
+    {"tp4", test_tp4_allreduce_f32_precision_and_p2p},
     {"single", run_single},
     {"cvec_decode", run_cvec_decode},
     {"multi_verify", run_multi_verify},

@@ -119,6 +119,7 @@ void test_batch_qsa_sparse_over_512_blocks_parity(
     hipStream_t stream,
     bool test_boundaries = false);
 void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream);
+void test_tp4_allreduce_f32_precision_and_p2p(hipStream_t stream);
 void run_batch_decode_parity_suite(
     shelf::gpu::GpuArena& arena,
     const char* tag,

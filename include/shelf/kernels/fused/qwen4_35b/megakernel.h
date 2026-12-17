@@ -55,6 +55,12 @@ inline constexpr uint32_t kQwen4_35bAttnSplits = 64u;
 inline constexpr uint32_t kQwen4_35bMaxTaps = 8u;
 inline constexpr uint8_t kQwen4_35bNoTap = 0xFFu;
 
+struct Qwen4_35bTp4P2p {
+    void* inbox[4];
+    uint32_t* flags[4];
+    uint32_t* seq;
+};
+
 struct alignas(64) Qwen4_35bCtrl {
     uint64_t arrival;
     uint64_t flag;
@@ -78,8 +84,10 @@ struct alignas(64) Qwen4_35bCtrl {
     uint32_t qsa_sel_coarse[kQwen4_35bIdxTopK + 1u];
     uint32_t tp_seq;
     uint32_t local_expert_count;
+    uint32_t tp_ar_aborted;
     uint64_t tp_ar_arrived;
     uint8_t local_slots[kQwen4_35bTopK];
+    Qwen4_35bTp4P2p tp4;
 };
 
 // Scratch region layout inside `scratch` (256-byte aligned base):
