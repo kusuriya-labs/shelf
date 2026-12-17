@@ -2,7 +2,7 @@ import argparse
 import hashlib
 import math
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from quant_devices import resolve_devices
 import torch
 import time
@@ -29,7 +29,7 @@ import os, shutil
 import json
 import threading
 from pathlib import Path
-from collections import deque
+from collections import Counter, deque
 import re
 
 col_default = "\u001b[0m"
@@ -758,7 +758,7 @@ def _tile_split_devices(numel, devices, device_ratios):
 
 
 def _release_H_data(H_data: dict | None) -> None:
-    """Release Hessian / LDL / routed-row buffers held by a single H_data entry."""
+    """校正行と分解結果を破棄し、共有プールの利用を終える。"""
     if not isinstance(H_data, dict):
         return
     rows = H_data.pop("routed_rows", None)
@@ -768,10 +768,10 @@ def _release_H_data(H_data: dict | None) -> None:
     if isinstance(dev_cache, dict):
         dev_cache.clear()
     pool_state = H_data.pop("pool_state", None)
-    if isinstance(pool_state, dict) and H_data.pop("_pool_counted", False):
+    if isinstance(pool_state, dict):
         with pool_state["lock"]:
             pool_state["remaining"] -= 1
-            if pool_state["remaining"] <= 0:
+            if pool_state["remaining"] == 0:
                 pool_state["pooled"] = None
     for key in ("H", "L", "diag", "su", "inf_nan", "H_swap_device", "deferred_materialize", "shared_su_state"):
         H_data.pop(key, None)
@@ -788,38 +788,47 @@ def _release_capture_H(capture_H: dict | None) -> None:
 def _non_shared_qmaps(linears, strategy, capture_H) -> set[str]:
     if not isinstance(capture_H, dict):
         return set()
-    counts: dict[str, int] = {}
-    for linear in linears:
-        if linear.qmap and linear.qmap in capture_H and strategy[linear.key] != 16:
-            counts[linear.qmap] = counts.get(linear.qmap, 0) + 1
-    return {qmap for qmap, cnt in counts.items() if cnt == 1}
+    counts = Counter(linear.qmap for linear in linears)
+    aliases = Counter(id(entry) for entry in capture_H.values())
+    return {
+        linear.qmap for linear in linears
+        if linear.qmap in capture_H and counts[linear.qmap] == 1
+        and aliases[id(capture_H[linear.qmap])] == 1
+        and "deferred_materialize" in capture_H[linear.qmap]
+        and strategy[linear.key] != 16
+    }
+
+
+def _consume_deferred(entry, device):
+    try:
+        return entry["deferred_materialize"](entry, device)
+    finally:
+        _release_H_data(entry)
 
 
 def _acquire_hessian(linear, capture_H, device, release_qmaps, capture_lock):
     qmap = linear.qmap
-    if capture_lock is not None:
-        with capture_lock:
-            entry = capture_H.get(qmap)
-    else:
-        entry = capture_H.get(qmap)
-    if entry is None:
-        return None, False, False
-    is_ephemeral = bool(entry.get("release_after_use")) or (
-        release_qmaps is not None and qmap in release_qmaps
-    )
-    if "deferred_materialize" in entry:
-        materialize = entry["deferred_materialize"]
-        if capture_lock is not None:
-            with capture_lock:
-                capture_H.pop(qmap, None)
-        else:
-            capture_H.pop(qmap, None)
-        hd = materialize(device)
-        hd["_ephemeral"] = True
-        return hd, True, True
-    if is_ephemeral:
-        entry["_ephemeral"] = True
-    return entry, is_ephemeral, False
+    with capture_lock or nullcontext():
+        entry = capture_H[qmap]
+        if "deferred_materialize" not in entry:
+            return entry
+        if not release_qmaps or qmap not in release_qmaps:
+            entry.update(_consume_deferred(entry, device))
+            return entry
+        del capture_H[qmap]
+    hd = _consume_deferred(entry, device)
+    hd["_ephemeral"] = True
+    return hd
+
+
+def _release_ephemeral(hessians):
+    released = False
+    for hd in hessians:
+        if hd is not None and hd.get("_ephemeral"):
+            _release_H_data(hd)
+            released = True
+    if released:
+        malloc_trim()
 
 
 def quantize_linears_single(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, h_out_by_key = None, max_stack = 16):
@@ -840,8 +849,12 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
     if release_qmaps:
         extra_kwargs["release_qmaps"] = release_qmaps
 
-    for group in groups:
-        quantize_group(args, group, config, strategy, idx, devices, device_ratios, capture_H, state, True, **extra_kwargs)
+    try:
+        for group in groups:
+            quantize_group(args, group, config, strategy, idx, devices, device_ratios, capture_H, state, True, **extra_kwargs)
+    except BaseException:
+        _release_capture_H(capture_H)
+        raise
 
 
 def quantize_group(args, group, config, strategy, idx, devices, device_ratios, capture_H, state, show_progress, h_out_by_key = None, release_qmaps = None, capture_lock = None):
@@ -855,18 +868,15 @@ def quantize_group(args, group, config, strategy, idx, devices, device_ratios, c
                 key = l.key, qmap = l.qmap
             ) for l in group]
         acquired = []
-        had_deferred = False
         try:
             with Timer() as t:
                 for l, qa in zip(group, quant_args_list):
-                    hd, should_release, was_deferred = _acquire_hessian(
+                    acquired.append(_acquire_hessian(
                         l, capture_H, qa["devices"][0], release_qmaps, capture_lock
-                    )
-                    acquired.append((l.qmap, hd, should_release))
-                    had_deferred = had_deferred or was_deferred
+                    ))
                 proxy_errs = convert_exl3_group(
                     group,
-                    [hd for _, hd, _ in acquired],
+                    acquired,
                     quant_args_list,
                     progress_str = f" -- <step>: {group_label(group)}" if show_progress else None,
                 )
@@ -874,18 +884,7 @@ def quantize_group(args, group, config, strategy, idx, devices, device_ratios, c
                     assert isinstance(linear.inner, LinearEXL3)
                     linear.inner.swap_cpu()
         finally:
-            for qmap, hd, should_release in acquired:
-                if should_release:
-                    _release_H_data(hd)
-                    if capture_H is not None:
-                        if capture_lock is not None:
-                            with capture_lock:
-                                capture_H.pop(qmap, None)
-                        else:
-                            capture_H.pop(qmap, None)
-            acquired.clear()
-            if had_deferred:
-                malloc_trim()
+            _release_ephemeral(acquired)
         time_str = f"  [{t.interval / len(group):4.2f} s]"
         for linear, quant_args, proxy_err in zip(group, quant_args_list, proxy_errs):
             print_quantized_linear(config, linear, quant_args, proxy_err, time_str)
@@ -909,20 +908,16 @@ def quantize_group(args, group, config, strategy, idx, devices, device_ratios, c
         )
 
         hessian = None
-        should_release = False
-        was_deferred = False
         try:
             with Timer() as t:
                 sr = os.path.join(args["work_dir"], f"images/{linear.key}.reg.jpg") \
                     if args["image_dump"] else None
                 if state is not None or (capture_H is not None and quant_args.get("share_input_su")):
-                    hessian, should_release, was_deferred = _acquire_hessian(
+                    hessian = _acquire_hessian(
                         linear, capture_H, quant_args["devices"][0], release_qmaps, capture_lock
                     )
                 else:
                     hessian = linear.init_H_data(False)
-                    hessian["_ephemeral"] = True
-                    should_release = True
                 proxy_err = linear.convert_exl3(
                     hessian,
                     quant_args = quant_args,
@@ -933,16 +928,7 @@ def quantize_group(args, group, config, strategy, idx, devices, device_ratios, c
                 assert isinstance(linear.inner, LinearEXL3)
                 linear.inner.swap_cpu()
         finally:
-            if should_release:
-                _release_H_data(hessian)
-                if capture_H is not None and linear.qmap is not None:
-                    if capture_lock is not None:
-                        with capture_lock:
-                            capture_H.pop(linear.qmap, None)
-                    else:
-                        capture_H.pop(linear.qmap, None)
-            if was_deferred:
-                malloc_trim()
+            _release_ephemeral((hessian,))
         print_quantized_linear(config, linear, quant_args, proxy_err, f"  [{t.interval:4.2f} s]")
 
 
@@ -993,7 +979,11 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
         torch.cuda.synchronize(device)
         auto_split.report("quant_thread", device, done, time.monotonic() - started)
 
-    run_device_workers(" -- Quantizing (parallel)", len(linears), devices, work, progress_count)
+    try:
+        run_device_workers(" -- Quantizing (parallel)", len(linears), devices, work, progress_count)
+    except BaseException:
+        _release_capture_H(capture_H)
+        raise
 
 
 def check_bad_rows(bad_rows, num_rows, max_fraction = 0.10):

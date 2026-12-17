@@ -940,15 +940,11 @@ def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
             return True, None, None, su, None
 
         # Unswap H
-        target_device = torch.device(quant_args["devices"][0])
         if "H_swap_device" in H_data:
-            H_data["H"] = H_data["H"].to(target_device)
+            H_data["H"] = H_data["H"].to(quant_args["devices"][0])
             del H_data["H_swap_device"]
 
         H = H_data["H"]
-        if H.device != target_device:
-            H = H.to(target_device)
-            H_data["H"] = H
 
         # Mean of samples summed up during forward pass
         # Switch to uncalibrated fallback if no input activations or diagonal is too small (few activations)
@@ -1007,18 +1003,10 @@ def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
             dr = torch.arange(k)
             L[dr, dr] = 0
 
-        if H_data.get("_ephemeral"):
-            # Non-shared Hessian consumed once by this batch/tensor: skip caching L on CPU
-            # and avoid retaining H/L references inside H_data after return.
-            H_data["L"] = None
-            H = H.cpu()
-            H_data["H"] = None
-        else:
-            H_data["L"] = L.cpu() if L is not None else None
-
-            # H is no longer needed except to compute proxy error so move to CPU
-            H = H.cpu()
-            H_data["H"] = H
+        ephemeral = H_data.get("_ephemeral", False)
+        H = None if ephemeral and q_fallback else H.cpu()
+        H_data["H"] = None if ephemeral else H
+        H_data["L"] = None if ephemeral or L is None else L.cpu()
 
         H_data["finalized"] = True
         H_data["diag"] = diag
@@ -1777,8 +1765,9 @@ def quantize_exl3_batch(
             if q_fallback:
                 finalized.append(None)
             else:
-                finalized.append((H, L, su, H_diag))
+                finalized.append([H, L, su, H_diag])
                 batch_idx.append(t)
+            del H, L
 
         for t in range(n_t):
             if finalized[t] is None:
@@ -1795,7 +1784,7 @@ def quantize_exl3_batch(
         regs = {}
         for bi, t in enumerate(batch_idx):
             qa = quant_args_list[t]
-            H, L, su, H_diag = finalized[t]
+            su, H_diag = finalized[t][2:]
             weight = stager.get(t, weights[t])
             if bi + 1 < len(batch_idx):
                 stager.prefetch(batch_idx[bi + 1], weights[batch_idx[bi + 1]])
@@ -1862,8 +1851,7 @@ def quantize_exl3_batch(
         else:
             Ls = torch.stack([finalized[t][1].to(device) for t in batch_idx])
             for t in batch_idx:
-                h_t, _, su_t, diag_t = finalized[t]
-                finalized[t] = (h_t, None, su_t, diag_t)
+                finalized[t][1] = None
             weight_r_stack = torch.stack([regs[t][0] for t in batch_idx])
             for t in batch_idx:
                 regs[t][0] = None

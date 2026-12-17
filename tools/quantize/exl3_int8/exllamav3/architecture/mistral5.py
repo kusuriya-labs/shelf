@@ -1305,17 +1305,16 @@ class Mistral5LatentMoE(Module):
         """退避済みの routed_rows を 8192 行チャンクで `data["H"]` へ集計する。"""
         tmp_capture = {down.qmap: data}
         idx = 0
-        while rows if consume else idx < len(rows):
-            end = 0 if consume else idx
+        while idx < len(rows):
+            end = idx
             size = 0
             while end < len(rows) and size < 8192:
                 size += rows[end][0].shape[0]
                 end += 1
+            chunk = rows[idx:end]
             if consume:
-                chunk = rows[:end]
                 del rows[:end]
             else:
-                chunk = rows[idx:end]
                 idx = end
             if len(chunk) == 1:
                 inputs = chunk[0][0].to(device)
@@ -1345,10 +1344,7 @@ class Mistral5LatentMoE(Module):
             rows = capture.get(down.qmap, {}).get("routed_rows", [])
             valid = 0
             for x, _ in rows:
-                if torch.isfinite(x).all():
-                    valid += x.shape[0]
-                else:
-                    valid += int(torch.isfinite(x).all(dim=1).sum().item())
+                valid += int(torch.isfinite(x).all(dim=1).sum().item())
                 if valid >= min_rows:
                     break
             if valid < min_rows:
@@ -1363,7 +1359,7 @@ class Mistral5LatentMoE(Module):
     ) -> dict:
         """1 専門家分の `routed_rows` を即時消費して FP32 Hessian を生成し、必要に応じて疎プーリングを適用する。"""
         target_device = torch.device(device) if device is not None else (down.device or torch.device("cpu"))
-        rows = entry.pop("routed_rows", [])
+        rows = entry["routed_rows"]
         data = {
             "H": torch.zeros(down.in_features, down.in_features, dtype=torch.float32, device=target_device),
             "first_key": down.key,
@@ -1379,23 +1375,15 @@ class Mistral5LatentMoE(Module):
             numel = data["num_total"]
             print(f" !! Warning: {down.qmap} state has {infs:,} inf values and {nans:,} NaN values (out of {numel:,})")
 
-        pool_state = entry.pop("pool_state", None)
-        counted = entry.pop("_pool_counted", False)
-        if isinstance(pool_state, dict):
-            with pool_state["lock"]:
-                pooled = pool_state.get("pooled")
-                total = pool_state.get("total", 0)
-                min_rows = pool_state.get("min_rows", 1024)
-            if pooled is not None and total and data["count"] < min_rows:
-                data["H"].add_(pooled.to(target_device), alpha=min_rows - data["count"])
-                data["count"] = min_rows
-            del pooled
-            if counted:
-                with pool_state["lock"]:
-                    pool_state["remaining"] -= 1
-                    if pool_state["remaining"] <= 0:
-                        pool_state["pooled"] = None
-        entry.clear()
+        pool_state = entry["pool_state"]
+        with pool_state["lock"]:
+            pooled = pool_state["pooled"]
+            min_rows = pool_state["min_rows"]
+        if pooled is not None and data["count"] < min_rows:
+            data["H_swap_device"] = target_device
+            data["H"] = data["H"].cpu()
+            data["H"].add_(pooled, alpha=min_rows - data["count"])
+            data["count"] = min_rows
         return data
 
     def prepare_streaming_down_hessians(self, capture: dict, min_rows: int = 1024) -> None:
@@ -1418,7 +1406,7 @@ class Mistral5LatentMoE(Module):
         if self._needs_sparse_pool(downs, capture, min_rows):
             width = downs[0].in_features
             pool_device = downs[0].device
-            pooled_acc = torch.zeros((width, width), dtype=torch.float32, device=pool_device)
+            pooled_acc = torch.zeros((width, width), dtype=torch.float32, device="cpu")
             tmp_H = torch.zeros((width, width), dtype=torch.float32, device=pool_device)
             has_sparse = False
             for down in downs:
@@ -1440,12 +1428,12 @@ class Mistral5LatentMoE(Module):
                 if tmp_data["count"] < min_rows:
                     has_sparse = True
                 if tmp_data["count"]:
-                    pooled_acc.add_(tmp_H)
+                    pooled_acc.add_(tmp_H.cpu())
                     total += tmp_data["count"]
             del tmp_H
             if has_sparse and total:
                 pooled_acc.div_(total)
-                pooled = pooled_acc.cpu()
+                pooled = pooled_acc
             else:
                 total = 0
             del pooled_acc
@@ -1462,13 +1450,11 @@ class Mistral5LatentMoE(Module):
             entry: dict = {
                 "routed_rows": rows,
                 "pool_state": pool_state,
-                "_pool_counted": True,
-                "release_after_use": True,
                 "first_key": down.key,
             }
 
-            def _materialize(device=None, _down=down, _entry=entry):
-                return self._materialize_one_down(_down, _entry, device)
+            def _materialize(entry, device=None, _down=down):
+                return self._materialize_one_down(_down, entry, device)
 
             entry["deferred_materialize"] = _materialize
             capture[down.qmap] = entry
