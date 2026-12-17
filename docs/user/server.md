@@ -166,7 +166,8 @@ SHELF_MCU=1 ./build/shelf-server \
 | `--dflash2-model-dir DFLASH2_MODEL_DIR` | DFlash2 draft model directory (enables speculative decoding) |
 | `--dflash2-drafts DFLASH2_DRAFTS` | speculative draft tokens per round (default 7) |
 | `--dflash2-tree-budget N\|auto` | tree verify rows: auto uses 10 for one decoding request if speculative, 8 otherwise (default 0; 0 disables) |
-| `--dflash2-adaptive` | 要求ごとの DFlash2 受理率に応じてドラフト数を調整する |
+| `--dflash2-adaptive` | 要求ごとの DFlash2 受理率と並列度コストに応じてドラフト数を調整する（既定 ON） |
+| `--no-dflash2-adaptive` | DFlash2 の動的ドラフト数調整を無効化し固定幅で実行する |
 | `--dflash2-max-sessions DFLASH2_MAX_SESSIONS` | requests that may speculate at once; the rest decode without speculation (0 = min(--max-concurrent-requests, 8)) |
 | `--dflash2-prefill-rows DFLASH2_PREFILL_ROWS` | drafter prefill rows（default は model 側） |
 | `--dflash2-radix-topn DFLASH2_RADIX_TOPN` | 互換用の引数。現在は実行経路に影響しない |
@@ -262,11 +263,10 @@ request 1 個あたりの生成予算（推論予算）は `--inference-budget-t
   KV admission は通常 decode と同じ KV Banker が行うため、不足時は一部の request が
   Queued になり、Active の完了後に admission される。
 - tool calling / sampling / cancel は DFlash2 経路でも利用できる。
-- `--dflash2-adaptive` は要求ごとに DFlash2 の受理率から検証幅を決める。
-  検証の行予算の範囲で、同時に decode する要求が 11 件までなら `--dflash2-drafts` の解決値まで増やせる。
-  12 件以上のラウンドでは最大 4 に制限する。適応制御対象の要求が終了すると stderr に
+- DFlash2 有効時は既定で適応制御（`--dflash2-adaptive`）が ON になり、要求ごとの継続率と並列度コストから検証幅を決める（`--no-dflash2-adaptive` で適応制御を止めても、行予算は適用される）。
+  検証の行予算（Qwen4 ROTG4 自動予算は最大 64 行）の範囲で、`c = 1` は `--dflash2-drafts` の解決値まで、`c = 2..4` は最大 `3`、`c >= 5` は最大 `2` に制限する。自動予算が 64 行かつ配分方式が `auto` のとき、`c >= 22` で通常デコードに移る。適応制御対象の要求が終了すると stderr に
   `DFLASH2_ADAPTIVE_SESSION` が出る。`request_id` で stdio の `done` と対応付けられる。
-  各フィールドの意味は [compute の DFlash2 設定](compute.md) を参照。
+  受理率の低下で通常デコードに移ったまま終了した要求にも、`speculative_stats` に `final_k=0` と観測結果を返す。各フィールドの意味は [compute の DFlash2 設定](compute.md) を参照。
 - `--prefill-decode-interval N` は prefill が `N` 回続いた時点で、実行可能な decode 要求を次のバッチで優先する。既定は `1` で、`0` を指定すると無効になる。
 - verify は単一 request を含め既定で lossy chunk を使うため、非投機 greedy と
   生成列が一致しない場合がある。verify 経路切替・`--dflash2-adaptive` の上限上書き・

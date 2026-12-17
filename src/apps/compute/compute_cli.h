@@ -91,7 +91,9 @@ struct ComputeOptions {
     ComputePostThinkingOptions post_thinking{};
     std::string dflash2_model_dir;
     unsigned long dflash2_drafts = 7;
-    bool dflash2_adaptive = false;
+    bool dflash2_adaptive = true;
+    bool dflash2_adaptive_set = false;
+    bool no_dflash2_adaptive_set = false;
     unsigned long dflash2_max_sessions = 0;
     int dflash2_stats = 1;
     bool dflash2_tree = false;

@@ -18,7 +18,7 @@ namespace shelf::engine {
 
 struct ServeConfig {
     bool dflash_enabled = false;
-    bool dflash_adaptive = false;
+    bool dflash_adaptive = true;
     runtime::DFlash2Config dflash_config{};
     std::string dflash_model_dir;
     uint32_t dflash_drafts = 7u;

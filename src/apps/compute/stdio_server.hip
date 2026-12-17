@@ -95,7 +95,7 @@ void append_serve_event_json(std::string& out, const ServeEvent& event) {
             done["prefill_tokens"] = event.prefill_tokens;
             done["cache_checkpoint_tokens"] = event.cache_checkpoint_tokens;
             const auto& stats = event.dflash_stats;
-            if (stats.final_k != 0) {
+            if (stats.final_k != 0u || stats.adaptive_samples != 0u) {
                 done["speculative_stats"] = {
                     {"final_k", stats.final_k}, {"k_switches", stats.k_switches},
                     {"adaptive_samples", stats.adaptive_samples}, {"draft_rounds", stats.draft_rounds},

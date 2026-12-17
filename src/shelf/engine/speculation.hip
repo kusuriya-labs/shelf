@@ -19,6 +19,7 @@
 #include <shelf/runtime/logit_bias.h>
 #include <shelf/runtime/online_ngram.h>
 #include <shelf/runtime/runtime_request.h>
+#include <shelf/runtime/speculative_budget.h>
 #include <shelf/runtime/state_types.h>
 
 #include <algorithm>
@@ -621,6 +622,15 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     runtime::DFlash2SpecDecoderConfig decoder_config;
     decoder_config.num_drafts = static_cast<uint32_t>(dflash2_drafts);
     decoder_config.copy_drafts = impl.config_.hybrid_copy_drafts();
+    const uint32_t single_verify_budget = dflash2_tree ? 0u
+        : runtime::effective_dflash2_verify_budget(
+              executor.verify_batch_row_budget(), executor.config.max_batch_rows,
+              impl.config_.spec_verify_budget);
+    const uint32_t draft_cap = runtime::DFlash2AdaptiveController::verify_budget_draft_cap(
+        1u, single_verify_budget);
+    // アンカーだけのときもデコーダーの作業領域には 1 候補分を確保する。
+    decoder_config.num_drafts = std::min(decoder_config.num_drafts, std::max(1u, draft_cap));
+    decoder_config.copy_drafts = std::min(decoder_config.copy_drafts, draft_cap);
     decoder_config.tree = dflash2_tree;
     decoder_config.sampled_ids_only = impl.config_.sampled_ids_only && !impl.config_.require_exact_logits;
     decoder_config.tree_extra = static_cast<uint32_t>(dflash2_tree_extra);
@@ -687,7 +697,7 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     const auto t_prefill_end = std::chrono::steady_clock::now();
 
     const auto t_decode_start = std::chrono::steady_clock::now();
-    runtime::DFlash2AdaptiveController controller(decoder_config.num_drafts);
+    runtime::DFlash2AdaptiveController controller(static_cast<uint32_t>(dflash2_drafts));
     std::vector<uint64_t> adaptive_counts(decoder_config.verify_drafts() + 1u);
     uint64_t adaptive_rounds = 0;
     uint64_t proposed_drafts = 0;
@@ -695,7 +705,9 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     while (!finished && result.generated_ids.size() < max_new_tokens) {
         const uint32_t remaining =
             static_cast<uint32_t>(max_new_tokens - result.generated_ids.size());
-        const uint32_t k = adaptive ? controller.current_k : decoder_config.num_drafts;
+        const uint32_t k = adaptive
+            ? controller.apply_batch_limit(1u, single_verify_budget)
+            : std::min(decoder_config.num_drafts, draft_cap);
         const auto hits_before = ngram.stats().hits;
         const int32_t stop_after = post_state.stop_after_token();
         decoder.presence_tokens = result.generated_ids.data();
@@ -721,10 +733,11 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
         if (adaptive) {
             ++adaptive_rounds;
             ++adaptive_counts[step.num_drafts];
-            controller.observe(step.num_accepted, step.num_drafts, used_copy, 1u);
+            controller.observe(step.num_accepted, step.num_drafts, used_copy, 1u, single_verify_budget);
         } else if (impl.config_.ngram.enabled && !used_copy) {
             controller.observe_fixed(step.num_accepted, step.num_drafts);
         }
+        const bool was_post_thinking = post_state.active;
         for (uint32_t i = 0; i < step.emitted_count; ++i) {
             result.generated_ids.push_back(step.emitted[i]);
             if (impl.config_.ngram.enabled) {
@@ -735,6 +748,9 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
                 langmix.ingest_token(step.emitted[i]);
             }
             ++decode_tokens;
+        }
+        if (adaptive && !was_post_thinking && post_state.active) {
+            controller.on_phase_boundary();
         }
         if (langmix_enabled) {
             base_sampling.langmix_guard_flags = langmix.active_flags();

@@ -176,7 +176,9 @@ def main() -> int:
         checker.check("stream finish reason", finish == "stop", str(finish))
 
         checker.check("stream speculative counters",
-                      bool(stats) and stats["final_k"] == 7 and stats["k_switches"] == 0
+                      bool(stats) and stats["final_k"] in (0, 2, 3, 4, 5, 6, 7)
+                      and stats["adaptive_samples"] > 0 and 0 <= stats["acc_ema"] <= 1
+                      and 0 <= stats["k_switches"] <= stats["adaptive_samples"]
                       and stats["draft_rounds"] > 0 and stats["verify_rows"] > 0
                       and 0 <= stats["accepted_drafts"] <= stats["proposed_drafts"], str(stats))
 

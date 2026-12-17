@@ -309,7 +309,8 @@ byte order は同一ホスト内での比較を前提とする。
 | `--ngram-max-match N` | default online n-gram maximum match length (default 32) |
 | `--dflash2-model-dir PATH` | default DFlash2 drafter model directory |
 | `--dflash2-drafts N` | default DFlash2 draft token count (default 7) |
-| `--dflash2-adaptive` | enable DFlash2 adaptive K by default |
+| `--dflash2-adaptive` | enable DFlash2 adaptive K by default (default ON) |
+| `--no-dflash2-adaptive` | disable DFlash2 adaptive K by default (use fixed K) |
 | `--dflash2-max-sessions N` | default max DFlash2 concurrent sessions (default 0 = auto) |
 | `--engram-dir PATH` | Hy4-Flash Engram directory |
 | `--placement PATH` | Hy4-Flash multi-GPU expert placement JSON |
@@ -348,6 +349,8 @@ byte order は同一ホスト内での比較を前提とする。
 Qwen の PLE テーブルを別の場所から読むには `--ple-dir` または `SHELF_PLE_DIR` を指定する。環境変数が空ならモデルディレクトリを使う。指定したディレクトリに適合するテーブルがない場合は、ロード時にエラーを返す。
 
 Qwen の `suite` では `kv_vram_tokens`、`kv_vram_sink_tokens`、`kv_l2_cache_mb` を最上位に指定する。単一 GPU でも `pp`、`tg`、`batch`、`quality`、`serve` が同じ設定を継承する。Hy4-Flash の DFly2 は独自の KV 管理を使い、RotG4 のホスト退避は適用されない。
+
+DFlash2 の適応制御は既定で有効。`--dflash2-drafts` は提案数の上限で、`--no-dflash2-adaptive` を指定しても行予算は適用される。ケースごとに `dflash2_adaptive=false` を指定することもできる。
 
 複数 GPU の Qwen では全ケースで KV 形式、ページ長、RoPE 設定をそろえる。DFlash2 のチェックポイントはスイート内で共通とする。Hy4-Flash では可視 GPU を列挙順に指定し、DFly2 のチェックポイントを全ケースで共有する。
 

@@ -105,6 +105,11 @@ uint32_t default_dflash2_auto_verify_budget(
     uint32_t hw_verify_row_budget,
     uint32_t max_batch_rows) noexcept;
 
+uint32_t effective_dflash2_verify_budget(
+    uint32_t hw_verify_row_budget,
+    uint32_t max_batch_rows,
+    uint32_t requested_rows) noexcept;
+
 uint32_t default_dfly2_auto_verify_budget(uint32_t hw_cap) noexcept;
 
 SpecBudgetPolicy resolve_spec_budget_policy(

@@ -1,8 +1,10 @@
 #include <shelf/runtime/dflash2/dflash2_adaptive_batch.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -20,7 +22,9 @@ static void check(bool condition, const char* name) {
 
 static int controller_tests() {
     rt::DFlash2AdaptiveController ctrl;
-    check(ctrl.current_k == 5u && ctrl.switches == 0 && ctrl.rounds == 0, "initial state");
+    check(ctrl.current_k == rt::kDFlash2AdaptiveInitialK &&
+          ctrl.min_switch_interval == 4u && ctrl.switches == 0 && ctrl.rounds == 0,
+          "initial state");
     bool rejected = false;
     try {
         rt::DFlash2AdaptiveController bad(4u, 0u, 0.25);
@@ -30,68 +34,228 @@ static int controller_tests() {
     check(rejected, "reject zero interval");
     rejected = false;
     try {
-        rt::DFlash2AdaptiveController bad(4u, 8u, 0.0);
+        rt::DFlash2AdaptiveController bad(4u, 4u, 0.0);
     } catch (const std::invalid_argument&) {
         rejected = true;
     }
     check(rejected, "reject zero alpha");
-    ctrl.observe(1u, 5u, false, 0u);
-    ctrl.observe(6u, 5u, false, 1u);
-    check(ctrl.rounds == 0 && ctrl.current_k == 5u, "reject bad observations");
+    rejected = false;
+    try {
+        rt::DFlash2AdaptiveController bad(4u, 4u, std::numeric_limits<double>::quiet_NaN());
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    check(rejected, "reject nan alpha");
+    rejected = false;
+    try {
+        rt::DFlash2AdaptiveController bad(4u, 4u, std::numeric_limits<double>::infinity());
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    check(rejected, "reject inf alpha");
+    rejected = false;
+    try {
+        rt::DFlash2AdaptiveController bad(UINT32_MAX);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    check(rejected, "候補数のオーバーフローを拒否する");
+    check(ctrl.apply_batch_limit(0u, 64u) == 0u && ctrl.current_k == 4u,
+          "空バッチでは幅を変更しない");
+    check(ctrl.ceiling(1u, 1u) == 0u && ctrl.ceiling(1u, 2u) == 0u &&
+          ctrl.ceiling(1u, 3u) == 2u, "予算が 3 行未満なら通常生成を選ぶ");
+    rt::DFlash2AdaptiveController one(1u);
+    check(one.ceiling(1u, 2u) == 1u, "明示した 1 候補は 2 行で検証可能");
+    ctrl.ar_low_streak = 1u;
+    ctrl.on_phase_boundary();
+    check(ctrl.ar_low_streak == 0u, "思考区間の低受理判定を次の区間へ持ち越さない");
 
-    for (uint32_t configured : {1u, 4u, 5u, 7u, 15u}) {
-        for (uint32_t batch : {1u, 8u, 11u, 12u, 16u, 32u}) {
-            rt::DFlash2AdaptiveController c(configured);
-            const auto ceiling = batch >= 12u ? std::min(configured, 4u) : configured;
-            c.apply_batch_limit(batch);
-            for (int r = 0; r < 32; ++r) c.observe(0u, c.current_k, false, batch);
-            check(c.current_k == std::min(2u, configured), "low acceptance reaches floor");
-            const auto before = c.switches;
-            for (int r = 0; r < 128; ++r) c.observe(c.current_k, c.current_k, false, batch);
-            check(c.current_k == ceiling, "full acceptance reaches configured ceiling");
-            check(c.switches - before == ceiling - std::min(2u, configured), "one step per switch");
-            const auto at_ceiling = c.switches;
-            for (uint32_t r = 0; r < 64; ++r)
-                c.observe((ceiling + r % 2u) / 2u, ceiling, false, batch);
-            check(c.switches == at_ceiling, "steady half acceptance holds the ceiling");
-            for (int r = 0; r < 128; ++r) c.observe(0u, c.current_k, false, batch);
-            check(c.current_k == std::min(2u, configured), "returns to floor");
+    check(rt::DFlash2AdaptiveController::clamp_prob(-0.5) == 0.0, "clamp negative");
+    check(rt::DFlash2AdaptiveController::clamp_prob(1.5) == 1.0, "clamp above one");
+    check(rt::DFlash2AdaptiveController::clamp_prob(std::numeric_limits<double>::quiet_NaN()) == 0.0,
+          "clamp nan");
+    check(rt::DFlash2AdaptiveController::clamp_prob(std::numeric_limits<double>::infinity()) == 0.0,
+          "clamp inf");
+
+    ctrl.observe(1u, 4u, false, 0u);
+    ctrl.observe(5u, 4u, false, 1u);
+    ctrl.observe(4u, 4u, true, 1u);
+    check(ctrl.rounds == 0 && ctrl.current_k == rt::kDFlash2AdaptiveInitialK,
+          "reject bad or ngram observations");
+
+    {
+        rt::DFlash2AdaptiveController mle(6u, 4u, 1.0);
+        mle.observe(2u, 2u, false, 1u, 64u);
+        check(std::fabs(mle.acc_ema - 1.0) < 1e-9, "full accept K=2 gives p_hat=1.0");
+        mle.observe(0u, 2u, false, 1u, 64u);
+        check(std::fabs(mle.acc_ema - 0.0) < 1e-9, "zero accept gives p_hat=0.0");
+        mle.observe(3u, 6u, false, 1u, 64u);
+        check(std::fabs(mle.acc_ema - 0.75) < 1e-9, "3/6 gives truncated geometric MLE 3/4=0.75");
+        mle.observe(1u, 4u, false, 1u, 64u);
+        check(std::fabs(mle.acc_ema - 0.50) < 1e-9, "1/4 gives truncated geometric MLE 1/2=0.50");
+    }
+
+    {
+        rt::DFlash2AdaptiveController clamped(6u, 2u, 0.25);
+        for (int r = 0; r < 6; ++r) clamped.observe(2u, 2u, false, 1u, 64u);
+        check(clamped.rounds == 6u && std::fabs(clamped.acc_ema - 1.0) < 1e-9 &&
+              clamped.current_k == 6u,
+              "budget-clamped rounds still update geometric MLE and promote");
+    }
+
+    {
+        rt::DFlash2AdaptiveController c6(6u);
+        check(c6.ceiling(1u, 64u) == 6u, "K_max(1, 64) == 6");
+        check(c6.ceiling(2u, 64u) == 3u, "K_max(2, 64) == 3");
+        check(c6.ceiling(3u, 64u) == 3u, "K_max(3, 64) == 3");
+        check(c6.ceiling(4u, 64u) == 3u, "K_max(4, 64) == 3");
+        for (uint32_t c = 5u; c <= 16u; ++c) {
+            check(c6.ceiling(c, 64u) == 2u, "K_max(5..16, 64) == 2");
         }
+        for (uint32_t c = 17u; c <= 21u; ++c) {
+            check(c6.ceiling(c, 64u) == 2u, "K_max(17..21, 64) == 2");
+        }
+        for (uint32_t c = 22u; c <= 32u; ++c) {
+            check(c6.ceiling(c, 64u) == 0u, "K_max(22..32, 64) == 0 (AR)");
+        }
+        for (uint32_t c = 1u; c <= 32u; ++c) {
+            const uint32_t kmax = c6.ceiling(c, 64u);
+            check(kmax == 0u || kmax >= 2u, "K=1 excluded for configured >= 2");
+            if (kmax > 0u) {
+                check(static_cast<uint64_t>(c) * (static_cast<uint64_t>(kmax) + 1ull) <= 64ull,
+                      "c*(K_max+1) <= 64 strictly held");
+            }
+            for (int pi = 0; pi <= 10; ++pi) {
+                const double p = static_cast<double>(pi) / 10.0;
+                const uint32_t opt = c6.optimal_k(p, c, 64u);
+                check(opt == 0u || (opt >= 2u && opt <= kmax),
+                      "optimal_k stays in {0} U [2, K_max]");
+                if (opt > 0u) {
+                    check(static_cast<uint64_t>(c) * (static_cast<uint64_t>(opt) + 1ull) <= 64ull,
+                          "optimal_k never crosses M=64 cliff");
+                }
+            }
+        }
+        check(c6.optimal_k(0.20, 1u, 64u) == 0u, "c=1 low p selects AR");
+        check(c6.optimal_k(0.60, 1u, 64u) == 4u, "c=1 medium p selects K=4");
+        check(c6.optimal_k(0.80, 1u, 64u) == 6u, "c=1 high p selects K=6");
+        check(c6.optimal_k(0.75, 4u, 64u) == 3u, "c=4 high p selects K=3");
+        check(c6.optimal_k(0.75, 8u, 64u) == 2u, "c=8 high p selects K=2");
+        check(c6.optimal_k(0.75, 16u, 64u) == 2u, "c=16 high p selects K=2");
+        check(c6.optimal_k(0.95, 22u, 64u) == 0u, "c=22 forces AR even at p=0.95");
     }
-    for (uint32_t batch : {11u, 12u}) {
-        rt::DFlash2AdaptiveController c(7u, 2u);
-        check(c.apply_batch_limit(batch) == (batch == 11u ? 5u : 4u), "cap before first verify");
-        c.apply_batch_limit(12u);
-        for (int r = 0; r < 2; ++r) c.observe(1u, 4u, false, batch);
-        check(c.current_k == (batch == 11u ? 4u : 3u), "demotion at the batch boundary");
-        rt::DFlash2AdaptiveController promote(4u, 2u);
-        for (int r = 0; r < 2; ++r) promote.observe(0u, 4u, false, batch);
-        promote.observe(2u, 3u, false, batch);
-        promote.observe(1u, 3u, false, batch);
-        check(promote.current_k == (batch == 11u ? 4u : 3u), "promotion at the batch boundary");
-    }
-    rt::DFlash2AdaptiveController zero(0u);
-    zero.observe(0u, 0u, false, 1u);
-    check(zero.current_k == 0u && zero.rounds == 0u, "zero drafts guard");
 
-    rt::DFlash2AdaptiveController half(7u);
-    for (int r = 0; r < 24; ++r) half.observe(0u, half.current_k, false, 1u);
-    for (int r = 0; r < 7; ++r) half.observe(1u, 2u, false, 32u);
-    check(half.current_k == 2u, "minimum switch interval");
-    half.observe(1u, 2u, false, 32u);
-    check(half.current_k == 3u, "one accepted out of two promotes K");
-    half.observe(1u, 3u, false, 32u);
-    check(half.acc_ema == 1.0 / 3.0, "new width seeds a fresh EMA");
-    for (int r = 0; r < 64; ++r) half.observe(1u, 3u, false, 32u);
-    check(half.current_k == 3u && half.switches == 4u, "steady acceptance avoids oscillation");
-    const auto before = half;
-    for (int r = 0; r < 32; ++r) {
-        half.observe(3u, 3u, true, 1u);
-        half.observe(1u, 1u, false, 1u);
+    {
+        rt::DFlash2AdaptiveController hyst(6u, 4u, 0.25);
+        for (int r = 0; r < 12; ++r) {
+            hyst.observe(r % 2 == 0 ? 2u : 1u, 4u, false, 1u, 64u);
+        }
+        const uint32_t settled_k = hyst.current_k;
+        const uint64_t sw_before = hyst.switches;
+        for (int r = 0; r < 24; ++r) {
+            hyst.observe(r % 2 == 0 ? 2u : 1u, 4u, false, 1u, 64u);
+        }
+        check(hyst.switches == sw_before && hyst.current_k == settled_k &&
+              hyst.current_k >= 3u && hyst.current_k <= 5u,
+              "hysteresis prevents oscillation under steady medium acceptance");
     }
-    check(half.acc_ema == before.acc_ema && half.switches == before.switches &&
-          half.rounds_since_switch == before.rounds_since_switch && half.rounds == before.rounds,
-          "ngram hits and clipped rounds do not train or advance dwell time");
+
+    {
+        rt::DFlash2AdaptiveController staged(3u, 1u, 0.01);
+        staged.mle_num_ema = 0.28;
+        staged.mle_den_ema = 1.0;
+        staged.observe(0u, 3u, false, 1u, 64u);
+        check(staged.current_k == 2u, "通常生成が有利なら 4% 未満の差でも中間の幅を経由する");
+        staged.observe(0u, 2u, false, 1u, 64u);
+        check(staged.current_k == 2u, "通常生成への移行には連続判定が必要");
+        staged.observe(0u, 2u, false, 1u, 64u);
+        check(staged.current_k == 0u, "幅 3 に固定されず通常生成に移る");
+        staged = rt::DFlash2AdaptiveController(6u);
+        check(staged.current_k == 4u && !staged.ar_probe_pending && staged.ar_low_streak == 0u &&
+              staged.rounds == 0u && staged.mle_den_ema == 0.0 && staged.switches == 0u,
+              "新しい要求に推定値やプローブの状態を引き継がない");
+    }
+
+    {
+        rt::DFlash2AdaptiveController ar_ctrl(6u, 4u, 0.25);
+        for (int r = 0; r < 24 && ar_ctrl.current_k != 0u; ++r) {
+            const uint32_t k = ar_ctrl.apply_batch_limit(1u, 64u);
+            ar_ctrl.observe(0u, k, false, 1u, 64u);
+        }
+        check(ar_ctrl.current_k == 0u && ar_ctrl.ar_probe_interval == rt::kDFlash2AdaptiveArProbeInitial,
+              "sustained zero acceptance drops to dynamic AR (K=0)");
+        ar_ctrl.observe(1u, 0u, false, 1u, 64u);
+        check(ar_ctrl.ar_probe_countdown == rt::kDFlash2AdaptiveArProbeInitial,
+              "不正な観測でプローブを早めない");
+        bool saw_probe = false;
+        uint32_t probe_width = 0u;
+        for (uint32_t r = 0u; r < rt::kDFlash2AdaptiveArProbeInitial + 2u; ++r) {
+            const uint32_t k = ar_ctrl.apply_batch_limit(1u, 64u);
+            if (k > 0u) {
+                saw_probe = true;
+                probe_width = k;
+                ar_ctrl.observe(0u, k, false, 1u, 64u);
+                break;
+            }
+            ar_ctrl.observe(0u, 0u, false, 1u, 64u);
+        }
+        check(saw_probe && probe_width == 2u && ar_ctrl.current_k == 0u &&
+              ar_ctrl.ar_probe_interval == rt::kDFlash2AdaptiveArProbeInitial * 2u,
+              "failed probe keeps AR and doubles probe backoff interval");
+        bool recovered = false;
+        for (uint32_t r = 0u; r < rt::kDFlash2AdaptiveArProbeMax + 4u; ++r) {
+            const uint32_t k = ar_ctrl.apply_batch_limit(1u, 64u);
+            if (k > 0u) {
+                ar_ctrl.observe(k, k, false, 1u, 64u);
+                if (ar_ctrl.current_k >= 2u) {
+                    recovered = true;
+                    break;
+                }
+            } else {
+                ar_ctrl.observe(0u, 0u, false, 1u, 64u);
+            }
+        }
+        check(recovered && ar_ctrl.ar_probe_interval == rt::kDFlash2AdaptiveArProbeInitial,
+              "successful probe exits dynamic AR lock-in and resets probe interval");
+    }
+
+    {
+        rt::DFlash2AdaptiveController phase(6u, 4u, 0.25);
+        for (int r = 0; r < 8; ++r) phase.observe(6u, 6u, false, 1u, 64u);
+        const double p_before = phase.acc_ema;
+        const double den_before = phase.mle_den_ema;
+        phase.on_phase_boundary();
+        check(std::fabs(phase.acc_ema - p_before) < 1e-9 &&
+              phase.mle_den_ema < den_before * 0.51,
+              "phase boundary halves EMA weight while preserving current p_hat");
+        phase.observe(0u, 6u, false, 1u, 64u);
+        const double p_decayed = phase.acc_ema;
+        rt::DFlash2AdaptiveController no_phase(6u, 4u, 0.25);
+        for (int r = 0; r < 8; ++r) no_phase.observe(6u, 6u, false, 1u, 64u);
+        no_phase.observe(0u, 6u, false, 1u, 64u);
+        check(p_decayed < no_phase.acc_ema,
+              "phase boundary accelerates adaptation to post-think drop");
+        for (int r = 0; r < 64; ++r) phase.on_phase_boundary();
+        check(std::isfinite(phase.acc_ema) && phase.acc_ema >= 0.0 && phase.acc_ema <= 1.0,
+              "repeated phase boundary calls remain finite and clamped");
+
+        rt::DFlash2AdaptiveController ar_phase(6u, 4u, 0.25);
+        for (int r = 0; r < 24 && ar_phase.current_k != 0u; ++r) {
+            const uint32_t k = ar_phase.apply_batch_limit(1u, 64u);
+            ar_phase.observe(0u, k, false, 1u, 64u);
+        }
+        check(ar_phase.current_k == 0u, "ar_phase entered AR");
+        ar_phase.on_phase_boundary();
+        check(ar_phase.apply_batch_limit(1u, 64u) == 2u,
+              "phase boundary arms immediate probe when in dynamic AR");
+    }
+
+    {
+        rt::DFlash2AdaptiveController zero(0u);
+        zero.observe(0u, 0u, false, 1u);
+        check(zero.current_k == 0u && zero.rounds == 0u, "zero drafts guard");
+    }
+
     return g_failures;
 }
 
@@ -133,24 +297,34 @@ static void mixed_tree_preview() {
 }
 
 static int batch_tests() {
-    std::list<rt::RuntimeRequest> ready(5);
+    std::list<rt::RuntimeRequest> ready(21);
     for (auto& request : ready) {
         request.state = rt::RequestState::Active;
         request.max_new_tokens = 32u;
         request.dflash = std::make_unique<rt::DFlash2RequestSession>();
         request.dflash->ready = true;
     }
-    check(rt::dflash2_prefill_auto_ar(ready, 16u), "6 件目の事前充填で自動 AR に移行");
+    check(rt::dflash2_prefill_auto_ar(ready, 64u), "22 件目の事前充填で自動 AR に移行");
     check(!rt::dflash2_prefill_auto_ar(ready, 0u), "自動予算なし");
-    auto& fifth = ready.back();
-    fifth.waiting_for_token_bitmask = true;
-    check(!rt::dflash2_prefill_auto_ar(ready, 16u), "マスク待ちを除外");
-    fifth.waiting_for_token_bitmask = false;
-    fifth.dflash->ready = false;
-    check(!rt::dflash2_prefill_auto_ar(ready, 16u), "事前充填中の要求を除外");
-    fifth.dflash->ready = true;
-    fifth.generated_tokens = fifth.max_new_tokens;
-    check(!rt::dflash2_prefill_auto_ar(ready, 16u), "生成完了した要求を除外");
+    auto& last = ready.back();
+    last.waiting_for_token_bitmask = true;
+    check(!rt::dflash2_prefill_auto_ar(ready, 64u), "マスク待ちを除外");
+    last.waiting_for_token_bitmask = false;
+    last.dflash->ready = false;
+    check(!rt::dflash2_prefill_auto_ar(ready, 64u), "事前充填中の要求を除外");
+    last.dflash->ready = true;
+    last.generated_tokens = last.max_new_tokens;
+    check(!rt::dflash2_prefill_auto_ar(ready, 64u), "生成完了した要求を除外");
+
+    std::list<rt::RuntimeRequest> ready16(5);
+    for (auto& request : ready16) {
+        request.state = rt::RequestState::Active;
+        request.max_new_tokens = 32u;
+        request.dflash = std::make_unique<rt::DFlash2RequestSession>();
+        request.dflash->ready = true;
+    }
+    check(rt::dflash2_prefill_auto_ar(ready16, 16u), "B=16 では 6 件目の事前充填で自動 AR に移行");
+
     rt::DFlash2BatcherStats stats;
     rt::DFlash2BatcherBinding binding;
     binding.num_drafts = 15u;
@@ -173,40 +347,40 @@ static int batch_tests() {
     rt::select_dflash2_adaptive(active, binding, config, round);
     uint32_t total_rows = 0;
     for (const auto& request : live) {
-        check(request.dflash->adaptive_rows >= 2u && request.dflash->adaptive_rows <= 5u,
-              "c=32 sessions all speculate");
+        check(request.dflash->adaptive_rows == 3u, "c=32 non-budget caps K at 2 (3 rows)");
         total_rows += request.dflash->adaptive_rows;
     }
     check(round == 1u && stats.adaptive_rounds == 1u, "c=32 round recorded");
-    check(total_rows / live.size() == 5u, "c=32 caps K at four drafts");
     check(total_rows <= rt::kDFlash2SpecMaxVerifyRows, "c=32 verify rows fit the cap");
-    check(rt::dflash2_session_rows(16u, 5u) * 32u <= rt::kDFlash2SpecMaxVerifyRows,
-          "c=32 reserved rows fit the cap");
 
     active.resize(2);
+    for (auto* request : active)
+        request->dflash->adaptive = rt::DFlash2AdaptiveController(binding.num_drafts);
     rt::DFlash2AdaptiveController single(binding.num_drafts);
-    for (int r = 0; r < 100; ++r) {
+    for (int r = 0; r < 40; ++r) {
         const uint32_t batch = rt::select_dflash2_adaptive(active, binding, config, round);
         for (auto* request : active) {
             auto& session = *request->dflash;
             const uint32_t k = session.adaptive_rows - 1u;
             session.adaptive.observe(request == active.front() ? k : 0u, k, false, batch);
         }
-        single.observe(single.current_k, single.current_k, false, 1u);
+        const uint32_t sk = single.apply_batch_limit(1u, 0u);
+        single.observe(sk, sk, false, 1u, 0u);
     }
     rt::select_dflash2_adaptive(active, binding, config, round);
-    check(active[0]->dflash->adaptive_rows == 16u && active[1]->dflash->adaptive_rows == 3u,
-          "mixed sessions verify independently at K=15 and K=2");
-    check(single.current_k == 15u && single.switches == 10u && single.rounds == 100u,
-          "single request has independent history");
-    check(stats.adaptive_k_counts.size() == 16u && stats.adaptive_k_counts[15] > 0u,
-          "histogram includes configured ceiling");
+    check(active[0]->dflash->adaptive_rows == 4u &&
+          (active[1]->dflash->adaptive_rows == 1u || active[1]->dflash->adaptive_rows == 3u),
+          "mixed c=2 sessions run independently at K=3 vs AR/probe");
+    check(single.current_k == 15u && single.rounds == 40u,
+          "single request reaches configured ceiling independently");
+
     const auto switches = active.front()->dflash->adaptive.switches;
     for (std::size_t i = active.size(); i < live.size(); ++i) active.push_back(&live[i]);
     rt::select_dflash2_adaptive(active, binding, config, round);
-    check(active.front()->dflash->adaptive_rows == 5u &&
+    check(active.front()->dflash->adaptive_rows == 3u &&
           active.front()->dflash->adaptive.switches == switches + 1u,
-          "new high concurrency cap applies before verify");
+          "new high concurrency cap K=2 applies before verify");
+
     active.resize(2);
     binding.num_drafts = 1u;
     for (auto* request : active)
@@ -295,6 +469,8 @@ static int verify_budget_tests() {
     check(rt::DFlash2AdaptiveController::verify_budget_draft_cap(8u, kBudget) == 7u, "budget c=8");
     check(rt::DFlash2AdaptiveController::verify_budget_draft_cap(12u, kBudget) == 4u, "budget c=12");
     check(rt::DFlash2AdaptiveController::verify_budget_draft_cap(16u, kBudget) == 3u, "budget c=16");
+    check(rt::DFlash2AdaptiveController::verify_budget_draft_cap(21u, kBudget) == 2u, "budget c=21");
+    check(rt::DFlash2AdaptiveController::verify_budget_draft_cap(22u, kBudget) == 1u, "budget c=22");
     check(rt::DFlash2AdaptiveController::verify_budget_draft_cap(32u, kBudget) == 1u, "budget c=32");
     check(rt::DFlash2AdaptiveController::verify_budget_draft_cap(40u, kBudget) == 0u, "budget c=40");
 
@@ -302,25 +478,24 @@ static int verify_budget_tests() {
         check(rt::DFlash2AdaptiveController::verify_budget_draft_cap(c, kBudget) == 0u, "saturated budget");
     check(rt::DFlash2AdaptiveController::verify_budget_draft_cap(0u, kBudget) == UINT32_MAX, "empty batch");
     check(rt::DFlash2AdaptiveController::verify_budget_draft_cap(64u, 0u) == UINT32_MAX, "disabled budget");
-    rt::DFlash2AdaptiveController ctrl(7u, 2u);
-    check(ctrl.apply_batch_limit(16u, kBudget) == 3u, "c=16 caps initial K to 3 within 64 rows");
-    for (int r = 0; r < 2; ++r) ctrl.observe(0u, 3u, false, 16u, kBudget);
-    check(ctrl.current_k == 2u, "c=16 demotes 3 to 2 on low acceptance");
-    for (int r = 0; r < 2; ++r) ctrl.observe(2u, 2u, false, 16u, kBudget);
-    check(ctrl.current_k == 3u, "c=16 promotes 2 back to 3 on high acceptance");
-    for (int r = 0; r < 8; ++r) ctrl.observe(3u, 3u, false, 16u, kBudget);
-    check(ctrl.current_k == 3u, "c=16 does not exceed budget ceiling 3");
-    for (int r = 0; r < 8; ++r) ctrl.observe(ctrl.current_k, ctrl.current_k, false, 4u, kBudget);
-    check(ctrl.current_k == 7u, "concurrency drop to c=4 recovers up to K=7");
-    check(ctrl.apply_batch_limit(40u, kBudget) == 0u && ctrl.current_k == 7u,
-          "over-budget concurrency returns 0 drafts without clobbering current_k");
+
+    rt::DFlash2AdaptiveController ctrl(6u, 2u);
+    check(ctrl.apply_batch_limit(16u, kBudget) == 2u, "c=16 caps initial K to 2 (48 rows <= 64)");
+    for (int r = 0; r < 6; ++r) ctrl.observe(2u, 2u, false, 16u, kBudget);
+    check(ctrl.current_k == 2u, "c=16 does not exceed K_max(16)=2");
+    for (int r = 0; r < 6; ++r) ctrl.observe(ctrl.current_k, ctrl.current_k, false, 4u, kBudget);
+    check(ctrl.current_k == 3u, "concurrency drop to c=4 recovers to K_max(4)=3");
+    for (int r = 0; r < 6; ++r) ctrl.observe(ctrl.current_k, ctrl.current_k, false, 1u, kBudget);
+    check(ctrl.current_k == 6u, "concurrency drop to c=1 recovers to K_max(1)=6");
+    check(ctrl.apply_batch_limit(22u, kBudget) == 0u && ctrl.current_k == 6u,
+          "over-budget concurrency c=22 returns 0 drafts without clobbering current_k");
 
     rt::DFlash2BatcherBinding binding;
-    binding.num_drafts = 7u;
+    binding.num_drafts = 6u;
     rt::ContinuousBatcherConfig config;
     config.page_tokens = 16u;
     uint64_t round = 0u;
-    for (uint32_t c : {1u, 2u, 4u, 8u, 12u, 16u, 24u, 32u, 33u, 64u, 65u}) {
+    for (uint32_t c : {1u, 2u, 4u, 8u, 12u, 16u, 21u, 22u, 24u, 32u, 33u, 64u, 65u}) {
         std::vector<rt::RuntimeRequest> reqs(c);
         std::vector<rt::RuntimeRequest*> active;
         active.reserve(c);
@@ -335,7 +510,7 @@ static int verify_budget_tests() {
             reqs[i].dflash->adaptive = rt::DFlash2AdaptiveController(binding.num_drafts);
             active.push_back(&reqs[i]);
         }
-        rt::select_dflash2_adaptive(active, binding, config, round, kBudget);
+        rt::select_dflash2_adaptive(active, binding, config, round, kBudget, false);
         uint32_t total_rows = 0u;
         uint32_t overflow = 0u;
         uint32_t speculating = 0u;
@@ -343,20 +518,21 @@ static int verify_budget_tests() {
             total_rows += req.dflash->adaptive_rows;
             if (req.dflash->adaptive_rows == 0u) ++overflow;
             if (req.dflash->adaptive_rows > 1u) ++speculating;
-            if (c == 16u) {
-                check(req.dflash->adaptive_rows == 4u, "c=16 selects K=3 (4 rows)");
+            if (c == 4u) {
+                check(req.dflash->adaptive_rows == 4u, "explicit B=64 c=4 selects K=3 (16 rows)");
+            } else if (c == 8u || c == 16u || c == 21u) {
+                check(req.dflash->adaptive_rows == 3u, "explicit B=64 c=8/16/21 selects K=2");
             }
         }
         if (c == 33u) {
             check(speculating > 0u && total_rows + overflow <= kBudget,
-                  "c=33 concentrates remaining budget instead of dropping all to AR");
+                  "c=33 explicit budget concentrates remaining budget instead of dropping all to AR");
         }
         if (c >= 64u) check(total_rows == 32u, "saturated budget keeps admitted anchors only");
         check(total_rows <= kBudget, "total verify rows stay within 64-row megakernel budget");
     }
 
-    constexpr uint32_t kAutoBudget = 16u;
-    for (uint32_t c : {1u, 2u, 4u, 5u, 6u, 8u, 16u}) {
+    for (uint32_t c = 1u; c <= 32u; ++c) {
         std::vector<rt::RuntimeRequest> reqs(c);
         std::vector<rt::RuntimeRequest*> active;
         active.reserve(c);
@@ -371,38 +547,33 @@ static int verify_budget_tests() {
             reqs[i].dflash->adaptive = rt::DFlash2AdaptiveController(binding.num_drafts);
             active.push_back(&reqs[i]);
         }
-        rt::select_dflash2_adaptive(active, binding, config, round, kAutoBudget, true);
+        rt::select_dflash2_adaptive(active, binding, config, round, kBudget, true);
         uint32_t total_rows = 0u;
         uint32_t speculating = 0u;
         for (const auto& req : reqs) {
             total_rows += req.dflash->adaptive_rows;
             if (req.dflash->adaptive_rows > 1u) ++speculating;
-            if (c == 4u) {
-                check(req.dflash->adaptive_rows == 4u, "auto B=16 c=4 balances K=3 (4 rows)");
-            } else if (c == 5u) {
-                check(req.dflash->adaptive_rows == 3u || req.dflash->adaptive_rows == 4u,
-                      "auto B=16 c=5 balances K=2..3");
-            }
         }
-        if (c == 6u) {
-            check(speculating == 0u && total_rows == 6u,
-                  "auto B=16 c=6 falls back cleanly to AR");
+        if (c <= 21u) {
+            check(speculating == c && total_rows <= kBudget,
+                  "auto B=64 c<=21 speculates within M<=64");
+        } else {
+            check(speculating == 0u && total_rows == c,
+                  "auto B=64 c>=22 falls back cleanly to AR");
+        }
+        if (c == 22u) {
             reqs.back().dflash.reset();
             reqs.back().pending_decode_token = 42;
-            rt::select_dflash2_adaptive(active, binding, config, round, kAutoBudget, true);
+            rt::select_dflash2_adaptive(active, binding, config, round, kBudget, true);
             check(std::all_of(active.begin(), active.end() - 1, [](const auto* r) {
                       return r->dflash->adaptive_rows == 1u;
-                  }), "ordinary decode requests count toward the AR threshold");
+                  }), "ordinary decode requests count toward the B=64 AR threshold");
             active.pop_back();
-            rt::select_dflash2_adaptive(active, binding, config, round, kAutoBudget, true);
+            rt::select_dflash2_adaptive(active, binding, config, round, kBudget, true);
             check(std::all_of(active.begin(), active.end(), [](const auto* r) {
-                      return r->dflash->adaptive_rows >= 3u;
-                  }), "the same sessions resume drafting when concurrency returns to 5");
-        } else if (c >= 8u) {
-            check(speculating == 0u && total_rows == c,
-                  "auto B=16 c>=8 stays in clean AR fallback");
+                      return r->dflash->adaptive_rows == 3u;
+                  }), "the same sessions resume K=2 drafting when concurrency returns to 21");
         }
-        check(total_rows <= std::max(kAutoBudget, c), "auto B=16 stays within 16-row budget");
     }
     return g_failures;
 }

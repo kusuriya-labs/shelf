@@ -413,6 +413,10 @@ def main() -> int:
         (["--dflash2-model-dir", "draft", "--dflash2-tree-budget", "33"],
          "serve tree budget must include all draft positions and be at most 32"),
         (["--dflash2-tree-budget", "8"], "--dflash2-tree-budget requires --dflash2-model-dir"),
+        (["--dflash2-adaptive"], "--dflash2-adaptive requires --dflash2-model-dir"),
+        (["--no-dflash2-adaptive"], "--no-dflash2-adaptive requires --dflash2-model-dir"),
+        (["--dflash2-model-dir", "draft", "--dflash2-adaptive", "--no-dflash2-adaptive"],
+         "--dflash2-adaptive and --no-dflash2-adaptive are mutually exclusive"),
         (["--ngram", "--ngram-min-match", "1"], "--ngram-min-match must be between 2 and 32768"),
         (["--ngram", "--ngram-min-match", "10", "--ngram-max-match", "5"],
          "--ngram-max-match must be >= --ngram-min-match"),
@@ -469,7 +473,18 @@ def main() -> int:
         if flag == "--ep":
             checker.check("dp-draft-forwarded", all(
                 value_of(argv, "--dflash2-model-dir") == "models/draft" and
-                value_of(argv, "--backbone-tp") == "2" for argv in replicas))
+                value_of(argv, "--backbone-tp") == "2" and
+                "--dflash2-adaptive" in argv and
+                "--no-dflash2-adaptive" not in argv for argv in replicas))
+    df2_off = shelf_server.parse_args([
+        "--model-dir", "models/unused", "--dflash2-model-dir", "models/draft",
+        "--no-dflash2-adaptive",
+    ])
+    df2_off_argv = shelf_server.build_compute_argv(df2_off)
+    checker.check("dflash2-adaptive-default-opt-out",
+                  not df2_off.dflash2_adaptive and
+                  "--no-dflash2-adaptive" in df2_off_argv and
+                  "--dflash2-adaptive" not in df2_off_argv, repr(df2_off_argv))
 
     dp4_auto = shelf_server.parse_args([
         "--model-dir", "models/unused",

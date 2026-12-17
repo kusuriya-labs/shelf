@@ -46,7 +46,8 @@ bool env_flag_set(const char* name) noexcept {
 struct ContinuousBatcher::DFlash2RoundState {
     double hybrid_proposal_ms = 0.0;
     uint32_t adaptive_batch_size = 0u;
-    uint32_t adaptive_verify_budget = 0u;
+    uint32_t verify_budget = 0u;
+    bool auto_ar_fallback = false;
     std::vector<DFlash2SpecBatchSlot> slots;
     std::vector<RuntimeRequest*> slot_requests;
     std::vector<bool> slot_used_ngram;
@@ -1422,6 +1423,7 @@ Result<StepResult> ContinuousBatcher::step() {
                           preview.verify_requests > 0u &&
                           preview.verify_rows > 0u &&
                           preview.verify_requests <= kDFlash2MixedBatchMaxVerifyRequests &&
+                          (dflash_state.verify_budget == 0u || total_rows <= dflash_state.verify_budget) &&
                           total_rows <= dflash_.batch->max_rows &&
                           total_rows <= kDFlash2SpecMaxVerifyRows &&
                           total_rows <= config_.max_num_batched_tokens &&
@@ -2877,12 +2879,13 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
     const uint32_t hw_verify_budget = chain_batch ? executor_.verify_batch_row_budget() : 0u;
     const bool using_auto_budget =
         dflash_.verify_row_budget_override == 0u && hw_verify_budget != 0u;
-    const uint32_t verify_row_budget = dflash_.verify_row_budget_override != 0u
-        ? std::min(dflash_.verify_row_budget_override, max_batch_rows)
-        : default_dflash2_auto_verify_budget(hw_verify_budget, max_batch_rows);
+    const uint32_t verify_row_budget = effective_dflash2_verify_budget(
+        hw_verify_budget, max_batch_rows, dflash_.verify_row_budget_override);
     const bool auto_ar_fallback =
         using_auto_budget && dflash_.budget_policy == SpecBudgetPolicy::Auto;
-    state.adaptive_verify_budget = verify_row_budget;
+    state.verify_budget = verify_row_budget;
+    state.auto_ar_fallback = auto_ar_fallback;
+    uint32_t remaining_verify_rows = verify_row_budget;
     state.adaptive_batch_size = dflash_.adaptive
         ? select_dflash2_adaptive(active, dflash_, config_, adaptive_round_,
                                   verify_row_budget, auto_ar_fallback) : 0u;
@@ -3181,6 +3184,12 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
                 use_ngram_for_slot = true;
             }
         }
+        // マスク確定済みの候補列も含め、実際にまとめて検証する行数を制限する。
+        if (chain_batch && verify_row_budget != 0u) {
+            if (remaining_verify_rows == 0u) slot.batch_anchor_only = false;
+            slot.num_drafts = std::min(slot.num_drafts,
+                remaining_verify_rows > 0u ? remaining_verify_rows - 1u : 0u);
+        }
         if (config_.admission_policy == KVAdmissionPolicy::BankerSafe) {
             const uint32_t tree_rows = slot.disable_tree ? 0u : dflash_.batch->tree_budget;
             const uint32_t ceiling = std::max(slot.num_drafts + 1u, tree_rows);
@@ -3197,6 +3206,10 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
             state.granted_pages[request->id] = pages;
             grants.processes[index].allocated_pages += pages;
             grants.available_pages -= pages;
+        }
+        if (chain_batch && verify_row_budget != 0u &&
+            (slot.num_drafts != 0u || slot.batch_anchor_only)) {
+            remaining_verify_rows -= slot.num_drafts + 1u;
         }
         state.slots.push_back(slot);
         state.slot_requests.push_back(request);
@@ -3277,22 +3290,25 @@ Status ContinuousBatcher::commit_dflash2_round_output(
         }
         request.dflash->budget_state.observe_round(step.num_accepted, step.num_drafts);
         if (dflash_.adaptive && !request.structured_dflash) {
-            if (step.num_drafts > 0u && step.num_drafts != request.dflash->adaptive.current_k &&
-                !state.slot_used_ngram[i]) {
-                request.dflash->adaptive.observe_fixed(step.num_accepted, step.num_drafts);
-            } else {
-                request.dflash->adaptive.observe(step.num_accepted, step.num_drafts,
-                                                 state.slot_used_ngram[i], state.adaptive_batch_size,
-                                                 state.adaptive_verify_budget);
-            }
-        } else if (!state.slot_used_ngram[i] && step.num_drafts > 0u) {
+            request.dflash->adaptive.observe(step.num_accepted, step.num_drafts,
+                                             state.slot_used_ngram[i], state.adaptive_batch_size,
+                                             state.auto_ar_fallback ? state.verify_budget : 0u);
+        } else if (!request.structured_dflash && !state.slot_used_ngram[i] && step.num_drafts > 0u) {
             request.dflash->adaptive.observe_fixed(step.num_accepted, step.num_drafts);
         }
         if (state.slot_used_ngram[i]) {
             request.ngram.record_outcome(step.num_accepted);
             request.ngram_round_active = false;
         }
+        const bool was_thinking_closed = request.thinking_closed;
+        const bool was_post_thinking = request.post_thinking.active;
         publish_emitted_tokens(request, step.emitted.data(), step.emitted_count);
+        if (dflash_.adaptive && !request.structured_dflash) {
+            if ((!was_thinking_closed && request.thinking_closed) ||
+                (!was_post_thinking && request.post_thinking.active)) {
+                request.dflash->adaptive.on_phase_boundary();
+            }
+        }
         if (config_.ngram.enabled) {
             for (uint32_t j = 0; j < step.emitted_count; ++j) {
                 request.ngram.ingest_timed(step.emitted[j]);

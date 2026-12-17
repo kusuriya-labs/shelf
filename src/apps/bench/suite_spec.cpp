@@ -1506,7 +1506,8 @@ void print_suite_usage(FILE* out) {
         "  --ngram-max-match N          default online n-gram maximum match length (default 32)\n"
         "  --dflash2-model-dir PATH     default DFlash2 drafter model directory\n"
         "  --dflash2-drafts N           default DFlash2 draft token count (default 7)\n"
-        "  --dflash2-adaptive           enable DFlash2 adaptive K by default\n"
+        "  --dflash2-adaptive           enable DFlash2 adaptive K by default (default ON)\n"
+        "  --no-dflash2-adaptive        disable DFlash2 adaptive K by default (use fixed K)\n"
         "  --dflash2-max-sessions N     default max DFlash2 concurrent sessions (default 0 = auto)\n"
         "  --engram-dir PATH            Hy4-Flash Engram directory\n"
         "  --placement PATH             Hy4-Flash multi-GPU expert placement JSON\n"
@@ -1843,15 +1844,17 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
                 return false;
             }
             opts.cli_set.dflash2_drafts = true;
-        } else if (key == "--dflash2-adaptive") {
-            if (has_value) {
-                if (!parse_bool_strict(value, opts.dflash2_adaptive)) {
-                    error = "invalid --dflash2-adaptive";
-                    return false;
-                }
-            } else {
-                opts.dflash2_adaptive = true;
+        } else if (key == "--dflash2-adaptive" || key == "--no-dflash2-adaptive") {
+            bool enabled = key == "--dflash2-adaptive";
+            if (has_value && (!enabled || !parse_bool_strict(value, enabled))) {
+                error = "invalid " + key;
+                return false;
             }
+            if (opts.cli_set.dflash2_adaptive && opts.dflash2_adaptive != enabled) {
+                error = "conflicting DFlash2 adaptive options";
+                return false;
+            }
+            opts.dflash2_adaptive = enabled;
             opts.cli_set.dflash2_adaptive = true;
         } else if (key == "--dflash2-max-sessions") {
             std::string raw;

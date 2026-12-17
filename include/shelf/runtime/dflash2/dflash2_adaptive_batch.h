@@ -88,6 +88,8 @@ inline uint32_t select_dflash2_adaptive(std::span<RuntimeRequest*> active,
     admitted_reqs.reserve(candidates.size());
     admitted_rooms.reserve(candidates.size());
     budget_sessions.reserve(candidates.size());
+    const bool force_auto_ar = auto_ar_fallback &&
+        spec_auto_ar_fallback_triggered(batch_size, verify_row_budget, SpecEngineKind::DFlash2);
     uint32_t overflow_ordinary = 0u;
     for (RuntimeRequest* request : candidates) {
         DFlash2RequestSession& session = *request->dflash;
@@ -97,7 +99,7 @@ inline uint32_t select_dflash2_adaptive(std::span<RuntimeRequest*> active,
             ++overflow_ordinary;
             continue;
         }
-        const uint32_t k = session.adaptive.apply_batch_limit(batch_size, 0u);
+        const uint32_t k = force_auto_ar ? 0u : session.adaptive.apply_batch_limit(batch_size, 0u);
         const uint32_t remaining = request->max_new_tokens - request->generated_tokens;
         const uint32_t position = request->sequence.position;
         const uint32_t room = request->sequence.max_seq_len > position
@@ -126,10 +128,7 @@ inline uint32_t select_dflash2_adaptive(std::span<RuntimeRequest*> active,
         budget_sessions.push_back(bs);
     }
     std::vector<uint32_t> allocated(admitted_reqs.size(), 0u);
-    if (!admitted_reqs.empty() &&
-        !(auto_ar_fallback &&
-          spec_auto_ar_fallback_triggered(batch_size, verify_row_budget,
-                                          SpecEngineKind::DFlash2))) {
+    if (!admitted_reqs.empty() && !force_auto_ar) {
         SpecBudgetConfig bcfg{};
         bcfg.verify_row_budget = verify_row_budget;
         bcfg.reserved_rows = ordinary + overflow_ordinary;

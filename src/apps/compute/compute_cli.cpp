@@ -205,7 +205,8 @@ void compute_usage(const char* prog) {
     printf("                         auto は生成中の要求が投機中の 1 件だけなら 10 行、それ以外は 8 行\n");
     printf("  --dflash2-tree-extra B  enable experimental tree verification (B=0,1,2,4)\n");
     printf("  --dflash2-drafts N     speculative draft tokens per round (default 7)\n");
-    printf("  --dflash2-adaptive     要求ごとの DFlash2 受理率に応じてドラフト数を調整する\n");
+    printf("  --dflash2-adaptive     要求ごとの DFlash2 受理率と並列度コストに応じてドラフト数を調整する（既定 ON）\n");
+    printf("  --no-dflash2-adaptive  DFlash2 の動的ドラフト数調整を無効化し固定幅で実行する\n");
     printf("  --dflash2-prefill-rows N  drafter prefill rows (default from the model)\n");
     printf("  --dflash2-radix-topn N  reserved for compatibility (no effect)\n");
     printf("  --dflash2-max-sessions N  requests that may speculate at once (serve; default\n");
@@ -517,6 +518,10 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             dflash2_model_dir = argv[++i];
         } else if (std::strcmp(argv[i], "--dflash2-adaptive") == 0) {
             opt.dflash2_adaptive = true;
+            opt.dflash2_adaptive_set = true;
+        } else if (std::strcmp(argv[i], "--no-dflash2-adaptive") == 0) {
+            opt.dflash2_adaptive = false;
+            opt.no_dflash2_adaptive_set = true;
         } else if (std::strcmp(argv[i], "--dflash2-drafts") == 0 && i + 1 < argc) {
             if (!parse_uint(argv[++i], dflash2_drafts) || dflash2_drafts == 0 ||
                 dflash2_drafts >= shelf::runtime::kMaxBlockSize) {
@@ -930,8 +935,16 @@ int validate_compute_options(const ComputeOptions& opt) {
     const auto& prefix_cache_enabled = opt.prefix_cache_enabled;
     const auto& prefix_cache_checkpoints = opt.prefix_cache_checkpoints;
     const auto& working_set_reserve_gib = opt.working_set_reserve_gib;
-    if (opt.dflash2_adaptive && dflash2_model_dir.empty()) {
+    if (opt.dflash2_adaptive_set && opt.no_dflash2_adaptive_set) {
+        fprintf(stderr, "--dflash2-adaptive and --no-dflash2-adaptive are mutually exclusive\n");
+        return kComputeParseError;
+    }
+    if (opt.dflash2_adaptive_set && dflash2_model_dir.empty()) {
         fprintf(stderr, "--dflash2-adaptive requires --dflash2-model-dir\n");
+        return kComputeParseError;
+    }
+    if (opt.no_dflash2_adaptive_set && dflash2_model_dir.empty()) {
+        fprintf(stderr, "--no-dflash2-adaptive requires --dflash2-model-dir\n");
         return kComputeParseError;
     }
     if (model_dir.empty()) {

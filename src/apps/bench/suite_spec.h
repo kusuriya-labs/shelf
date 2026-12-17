@@ -83,7 +83,7 @@ struct ServeCaseOptions {
     int ngram_max_match = 32;
     std::string dflash2_model_dir;
     int dflash2_drafts = 7;
-    bool dflash2_adaptive = false;
+    bool dflash2_adaptive = true;
     int dflash2_max_sessions = 0;
     std::string dfly_dir;
     int dfly_drafts = 0;
@@ -135,7 +135,7 @@ struct ServeResult {
     int mtp_drafts = 0;
     bool ngram = false;
     int dflash2_drafts = 0;
-    bool dflash2_adaptive = false;
+    bool dflash2_adaptive = true;
     int dfly_drafts = 0;
     bool dfly_adaptive = false;
     int spec_verify_budget = 0;
@@ -245,7 +245,7 @@ struct SuiteOptions {
     int ngram_max_match = 32;
     std::string dflash2_model_dir;
     int dflash2_drafts = 7;
-    bool dflash2_adaptive = false;
+    bool dflash2_adaptive = true;
     int dflash2_max_sessions = 0;
     std::string engram_dir;
     std::string placement;

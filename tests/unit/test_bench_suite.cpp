@@ -259,6 +259,43 @@ void test_serve_spec_and_multigpu() {
           hy4.cases[1].serve.mode == ServeMode::DFly2 &&
           hy4.cases[1].serve.dfly_drafts == 4 &&
           hy4.cases[1].serve.dfly_adaptive, "hy4 dfly2 case finalized");
+
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"suite", "--dflash2-adaptive", "--no-dflash2-adaptive"},
+             {"suite", "--no-dflash2-adaptive", "--dflash2-adaptive"},
+             {"suite", "--no-dflash2-adaptive=false"}}) {
+        SuiteOptions bad;
+        check(!parse_cli_vec(args, bad, help, err), "適応制御の指定が矛盾したら拒否する");
+        err.clear();
+    }
+    SuiteOptions df2_def;
+    check(parse_cli_vec({
+        "suite",
+        "--model-dir", "/models/qwen4",
+        "--dflash2-model-dir", "/models/qwen4-dflash2",
+        "--case", "serve:mode=dflash2,concurrencies=1+8,prompt_tokens=256,gen=64",
+        "--case", "serve:mode=dflash2,concurrencies=1+8,prompt_tokens=256,gen=64,dflash2_adaptive=false"
+    }, df2_def, help, err) && !help, "parse dflash2 default adaptive cli");
+    check(parse_suite_cli_cases(df2_def, err), "parse dflash2 cli cases");
+    check(finalize_suite_options(df2_def, err), "finalize dflash2 default adaptive");
+    check(df2_def.dflash2_adaptive && df2_def.cases.size() == 2u &&
+          df2_def.cases[0].serve.dflash2_adaptive &&
+          !df2_def.cases[1].serve.dflash2_adaptive,
+          "dflash2 adaptive defaults ON and allows per-case false override");
+
+    SuiteOptions df2_off;
+    check(parse_cli_vec({
+        "suite",
+        "--model-dir", "/models/qwen4",
+        "--dflash2-model-dir", "/models/qwen4-dflash2",
+        "--no-dflash2-adaptive",
+        "--case", "serve:mode=dflash2,concurrencies=1+8,prompt_tokens=256,gen=64"
+    }, df2_off, help, err) && !help, "parse --no-dflash2-adaptive cli");
+    check(parse_suite_cli_cases(df2_off, err), "parse --no-dflash2-adaptive cases");
+    check(finalize_suite_options(df2_off, err), "finalize --no-dflash2-adaptive");
+    check(!df2_off.dflash2_adaptive && df2_off.cases.size() == 1u &&
+          !df2_off.cases[0].serve.dflash2_adaptive,
+          "--no-dflash2-adaptive disables adaptive by default");
 }
 
 void test_cli_override_and_shorthand_cases() {

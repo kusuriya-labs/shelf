@@ -115,7 +115,8 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--dflash2-tree-budget N\|auto` | 木検証の行数（既定は 0 で chain を使用） auto は生成中の要求が投機中の 1 件だけなら 10 行、それ以外は 8 行 |
 | `--dflash2-tree-extra B` | enable experimental tree verification (B=0,1,2,4) |
 | `--dflash2-drafts N` | speculative draft tokens per round (default 7) |
-| `--dflash2-adaptive` | 要求ごとの DFlash2 受理率に応じてドラフト数を調整する |
+| `--dflash2-adaptive` | 要求ごとの DFlash2 受理率と並列度コストに応じてドラフト数を調整する（既定 ON） |
+| `--no-dflash2-adaptive` | DFlash2 の動的ドラフト数調整を無効化し固定幅で実行する |
 | `--dflash2-prefill-rows N` | drafter prefill rows (default from the model) |
 | `--dflash2-radix-topn N` | reserved for compatibility (no effect) |
 | `--dflash2-max-sessions N` | requests that may speculate at once (serve; default min(--max-concurrent-requests, 8)); the rest decode without speculation |
@@ -376,16 +377,14 @@ DFlash2 のニューラル提案数は block size 8 で最大 7 個、block size
 PLE 状態を持つ Qwen4-35B-A3B のターゲットではチェーン検証を使用する。DFlash2 の木検証を指定すると起動時にエラーになる。
 block size が 16 のモデルでは、単発 CLI と 1 セッションの stdio で `--dflash2-prefill-rows 16` を指定すると、事前充填用に追加の 256 行枠を確保せずに済む。
 
-`--dflash2-adaptive` を指定すると、単発 CLI と stdio は TP=2 でも要求ごとに draft 数 `K` を調整する。
-初期値は `min(5, --dflash2-drafts の解決値)`。受理率が高い状態が続くと設定した draft 数まで、
-低い状態が続くと `2` まで一段ずつ変わる。設定値が `1` の場合はその値を使う。
-同時に decode する要求が 12 件以上のラウンドでは、上限は `min(4, 設定値)` になる。
-Qwen4-35B-A3B の ROTG4 チェーン検証で Verify Megakernel を利用できる場合、stdio の自動予算は最大 16 行となる。実効予算が 16 行なら、4 要求で 1 件あたり 3 候補を検証でき、6 要求以上で通常デコードに移る。正の `--spec-verify-budget` または `--spec-budget-policy balanced|concentrate` を指定すると、この自動切り替えは行わない。
-11 件以下に戻ると、受理率と予算に応じて再び設定値まで増やせる。
-単発 CLI の `DFLASH2_ADAPTIVE_SESSION` には有効な観測回数（`samples`）、受理率の指数移動平均
+DFlash2 有効時は既定で適応制御（`--dflash2-adaptive`）が ON になり、単発 CLI と stdio（対応する TP=2、TP=4 を含む）で要求ごとの継続率と並列度コストに応じて draft 数 `K` を調整する。`--dflash2-drafts` は提案数の上限を指定する。受理率による調整を止めるには `--no-dflash2-adaptive` を指定する。この場合も行予算や生成可能な残りトークン数によって幅は短くなる。
+初期値は `min(4, --dflash2-drafts の解決値)`。`K = 1` を除外した `{0} ∪ [2, K_max(c)]` から期待スループット最大の幅を選択し、低受理率では動的 AR（`K = 0`）へ退避した上で定期プローブにより自動復帰する。設定値が `1` の場合は `0` と `1` から選ぶ。
+並列度連動上限 `K_max(c)` は `c = 1` で設定値、`c = 2..4` で最大 `3`、`c >= 5` で最大 `2` とする。
+Qwen4-35B-A3B の ROTG4 チェーン検証で Verify Megakernel を利用できる場合、stdio の自動予算は最大 64 行となる。実効予算が 64 行のとき、同時に生成する要求が 22 件以上になると通常デコード（AR）に移る。正の `--spec-verify-budget` または `--spec-budget-policy balanced|concentrate` を指定すると、この自動切り替えは行わない。単発 CLI と stdio のどちらも、明示予算はモデルとバッチの行数上限までとなる。
+並列度が下がると、継続率と予算に応じて再び高い幅へ復帰できる。
+単発 CLI の `DFLASH2_ADAPTIVE_SESSION` には有効な観測回数（`samples`）、受理数と試行数の指数移動平均の比から求めた継続率
 （`acc_ema`）、切替回数（`switches`）、終了時点の制御器の幅（`final_k`）が出る。
-同時接続 32 では、session 数と verify 行数が `kDFlash2SpecMaxVerifyRows` に収まる
-範囲で全 session が投機でき、上限を超えた session は通常 decode に戻る。
+同時に投機できる要求数の既定値は最大 8 件。16 件すべてを対象にする場合は `--dflash2-max-sessions 16` を指定し、同時要求数の上限も 16 以上に設定する。
 
 併用できない option（いずれも model load 前に exit 2）:
 

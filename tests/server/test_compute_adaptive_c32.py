@@ -44,7 +44,7 @@ def main():
                 for line in harness.stderr_lines if line.startswith("DFLASH2_ADAPTIVE_SESSION ")]
     assert sorted(int(s["request_id"]) for s in sessions) == list(range(1, 193))
     for session in sessions:
-        assert 2 <= int(session["final_k"]) <= 5, session
+        assert int(session["final_k"]) in (0, 2, 3, 4, 5), session
         assert int(session["samples"]) > 0 and 0 <= float(session["acc_ema"]) <= 1, session
         counters = reported[int(session["request_id"])]
         assert counters["final_k"] == int(session["final_k"])

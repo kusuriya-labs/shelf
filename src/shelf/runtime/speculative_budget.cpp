@@ -123,7 +123,16 @@ uint32_t default_dflash2_auto_verify_budget(
     uint32_t hw_verify_row_budget,
     uint32_t max_batch_rows) noexcept {
     if (hw_verify_row_budget == 0u || max_batch_rows == 0u) return 0u;
-    return std::min({hw_verify_row_budget, max_batch_rows, 16u});
+    return std::min(hw_verify_row_budget, max_batch_rows);
+}
+
+uint32_t effective_dflash2_verify_budget(
+    uint32_t hw_verify_row_budget,
+    uint32_t max_batch_rows,
+    uint32_t requested_rows) noexcept {
+    const uint32_t automatic = default_dflash2_auto_verify_budget(hw_verify_row_budget, max_batch_rows);
+    if (requested_rows == 0u) return automatic;
+    return std::min(requested_rows, hw_verify_row_budget == 0u ? max_batch_rows : automatic);
 }
 
 uint32_t default_dfly2_auto_verify_budget(uint32_t hw_cap) noexcept {

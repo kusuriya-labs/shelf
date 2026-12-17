@@ -565,6 +565,8 @@ def build_compute_argv(opts) -> list[str]:
         argv += ["--dflash2-tree-budget", str(opts.dflash2_tree_budget)]
         if opts.dflash2_adaptive:
             argv.append("--dflash2-adaptive")
+        else:
+            argv.append("--no-dflash2-adaptive")
         if opts.dflash2_max_sessions > 0:
             argv += ["--dflash2-max-sessions", str(opts.dflash2_max_sessions)]
         if opts.dflash2_prefill_rows is not None:
@@ -1400,7 +1402,9 @@ def parse_args(argv=None):
                         help="tree verify rows: auto uses 10 for one decoding request if speculative, "
                              "8 otherwise (default 0; 0 disables)")
     parser.add_argument("--dflash2-adaptive", action="store_true",
-                        help="要求ごとの DFlash2 受理率に応じてドラフト数を調整する")
+                        help="要求ごとの DFlash2 受理率と並列度コストに応じてドラフト数を調整する（既定 ON）")
+    parser.add_argument("--no-dflash2-adaptive", action="store_true",
+                        help="DFlash2 の動的ドラフト数調整を無効化し固定幅で実行する")
     parser.add_argument("--dflash2-max-sessions", type=int, default=0,
                         help="requests that may speculate at once; the rest decode "
                              "without speculation (0 = min(--max-concurrent-requests, 8))")
@@ -1592,8 +1596,13 @@ def parse_args(argv=None):
                      "--inference-budget-tokens")
     if not 1 <= opts.page_tokens < 2**32:
         parser.error("--page-tokens must be >= 1")
+    if opts.dflash2_adaptive and opts.no_dflash2_adaptive:
+        parser.error("--dflash2-adaptive and --no-dflash2-adaptive are mutually exclusive")
     if opts.dflash2_adaptive and not opts.dflash2_model_dir:
         parser.error("--dflash2-adaptive requires --dflash2-model-dir")
+    if opts.no_dflash2_adaptive and not opts.dflash2_model_dir:
+        parser.error("--no-dflash2-adaptive requires --dflash2-model-dir")
+    opts.dflash2_adaptive = bool(opts.dflash2_model_dir) and not opts.no_dflash2_adaptive
     if opts.dflash2_tree_budget is None:
         opts.dflash2_tree_budget = 0
     if opts.dflash2_tree_budget != "auto" and not 0 <= opts.dflash2_tree_budget <= 512:
