@@ -465,10 +465,9 @@ struct alignas(16) McuMtpDraftStepArgs {
     uint32_t draft_gumbel_coupling = 0u;
     uint32_t verify_pc = 0xFFFFFFFFu;
     uint32_t verify_var_small = 0u;
-    uint32_t verify_var_m5 = 22u;
     uint32_t verify_var_m16 = 19u;
     uint32_t ngram_max_drafts = 0u;
-    uint32_t draft_gumbel_reserved = 0u;
+    uint32_t verify_var_m5 = 22u;
 };
 
 struct alignas(16) McuMtpAcceptArgs {

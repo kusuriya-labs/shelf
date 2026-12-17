@@ -2365,7 +2365,7 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                         if (a->verify_pc < mb->runtime_binding_count) {
                             mb->runtime_bindings[a->verify_pc].variant_id = static_cast<uint16_t>(
                                 cur_rows <= 4u ? a->verify_var_small
-                                               : ((cur_rows == 5u || tree_leaf != 0u) ? a->verify_var_m5 : a->verify_var_m16));
+                                               : (cur_rows == 5u ? a->verify_var_m5 : a->verify_var_m16));
                         }
                         if (a->verify_rot_pc < mb->runtime_binding_count) {
                             mb->runtime_bindings[a->verify_rot_pc].variant_id = cur_rows <= 4u ? 2u : 17u;

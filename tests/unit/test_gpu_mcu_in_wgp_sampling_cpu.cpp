@@ -7,6 +7,7 @@
 #include <array>
 #include <chrono>
 #include <cfloat>
+#include <cstddef>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
@@ -778,8 +779,11 @@ int main(int argc, char** argv) {
         ctx.check(tok_s3 == 40 && tok_s4 == 50,
                   "K=4 draft/verify presence penalty accounts for 3rd and 4th speculative tokens");
         mcu::McuMtpDraftStepArgs ds{};
-        ctx.check((alignof(mcu::McuMtpDraftStepArgs) % 16u) == 0u,
-                  "McuMtpDraftStepArgs remains 16-byte aligned");
+        using Step = mcu::McuMtpDraftStepArgs;
+        static_assert(alignof(Step) == 16u && sizeof(Step) == 480u);
+        static_assert(offsetof(Step, verify_var_m16) == 460u &&
+                      offsetof(Step, ngram_max_drafts) == 464u &&
+                      offsetof(Step, verify_var_m5) == 468u);
         ctx.check(ds.verify_pc == 0xFFFFFFFFu && ds.verify_var_small == 0u &&
                       ds.verify_var_m5 == 22u && ds.verify_var_m16 == 19u,
                   "McuMtpDraftStepArgs verify M<=4, M==5, and M>=6 variant defaults are intact");

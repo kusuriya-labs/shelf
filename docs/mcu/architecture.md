@@ -240,7 +240,7 @@ flowchart TD
     LB -->|いいえ| FIN["PC 44〜47　ロールバックと GDN の確定"]
 ```
 
-4 行以下の検証（`K=1〜3`）は従来の 4 行専用 Verify（バリアント 0、1、13）と非 WMMA HeadScreen を使い、命令数とレジスタ圧を基準版と同等に保つ。5 行の検証（`K=4`）は 5 行専用 Verify（バリアント 22、23、24：5 行 HC 高速経路と `dotM<5>` を分離搭載）と WMMA HeadScreen（バリアント 17、18）へ動的に切り替える。6〜16 行の拡幅検証（明示的な Shadow N-gram 拡幅または Elastic-K 時）はバッチ Verify 経路（バリアント 19、20、21）と WMMA HeadScreen を選択する。Multi-WGP サンプリングの作業領域は最大 16 行分（`kMcuMultiWgpMaxRows = 16`）を持ち、実際の検証行数とサンプリング条件に従って使う。
+4 行以下の検証では 4 行以下に対応する Verify（バリアント 0、1、13）と非 WMMA HeadScreen を使う。5 行の検証（`K=4`）は 5 行専用 Verify（バリアント 22、23、24：5 行 HC 高速経路と `dotM<5>` を分離搭載）と WMMA HeadScreen（バリアント 17、18）へ動的に切り替える。6〜16 行の拡幅検証（明示的な Shadow N-gram 拡幅または Elastic-K 時）はバッチ Verify 経路（バリアント 19、20、21）と WMMA HeadScreen を選択する。Multi-WGP サンプリングの作業領域は最大 16 行分（`kMcuMultiWgpMaxRows = 16`）を持ち、実際の検証行数とサンプリング条件に従って使う。
 
 自律ループには以下の高速化機構が組み込まれている。
 
@@ -271,7 +271,7 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 **対象**: 単一 GPU・純粋 Decode（2〜16 要求、`SHELF_MCU_BATCH_DECODE_MIN_ROWS=1` で 1 要求も含む）・KV dtype `ROTG4` / `BF16` / `FP8_E4M3`。
 **主要ファイル**: `src/shelf/models/qwen4/model/mcu_batch_decode.hip`, `mcu_batch_decode_megakernel.hip`, `mcu_batch_decode_m16_megakernel.hip`, `mcu_batch_lm_head.hip`, `src/shelf/runtime/continuous_batcher.cpp`。
 
-HC の切り替えには `kQwen4_35bHcFastMaxM` を使う。通常の Verify と MCU の Batch Decode、Batch MTP の Verify は 4 行以下の BF16 注入部分和と HC の高速演算を共有する。Batch MTP の Verify では検証行数を使う。ドラフト専用の重みと作業領域は別に扱う。線形演算の K 分割数は MCU の実行グリッドから求める。
+単一要求の 5 行専用 Verify は HC の高速演算を 5 行まで使う。それ以外では `kQwen4_35bHcFastMaxM` を使う。通常の Verify と MCU の Batch Decode、Batch MTP の Verify は 4 行以下の BF16 注入部分和と HC の高速演算を共有する。Batch MTP の Verify では検証行数を使う。ドラフト専用の重みと作業領域は別に扱う。線形演算の K 分割数は MCU の実行グリッドから求める。
 
 - **カーネル経路の分離（単一動的グリッド HSACO）**:
   - 1〜4 行: `detail/mcu_verify_body.h` を `mcu_verify_megakernel.hip` と共有する `qwen4_batch_decode` HSACO（`dotM<1..4>`・40 層の HC 融合・VGPR=120）。共有 WGP では 128 CTA、隔離時は 124 CTA で動的実行し、`c=1` ROTG4 は 64 分割スカラー経路で両グリッド同一の縮約順を保つ。

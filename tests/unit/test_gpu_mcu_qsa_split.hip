@@ -137,6 +137,11 @@ void test_mtp_step5_rope_kv_barrier_determinism(shelf_test::TestContext& ctx) {
     float *d_k = nullptr, *d_v = nullptr, *d_cos = nullptr, *d_sin = nullptr;
     float *d_ksc = nullptr, *d_vsc = nullptr;
     uint8_t *d_fk = nullptr, *d_fv = nullptr;
+    auto release = [&] {
+        for (void* ptr : std::array<void*, 8>{d_k, d_v, d_cos, d_sin, d_ksc, d_vsc, d_fk, d_fv}) {
+            if (ptr) ctx.check(hipFree(ptr) == hipSuccess, "free step5 buffer");
+        }
+    };
     if (!ctx.check(hipMalloc(&d_k, kElems * sizeof(float)) == hipSuccess &&
                    hipMalloc(&d_v, kElems * sizeof(float)) == hipSuccess &&
                    hipMalloc(&d_cos, 32u * sizeof(float)) == hipSuccess &&
@@ -145,23 +150,30 @@ void test_mtp_step5_rope_kv_barrier_determinism(shelf_test::TestContext& ctx) {
                    hipMalloc(&d_vsc, kTotalHeads * sizeof(float)) == hipSuccess &&
                    hipMalloc(&d_fk, kElems) == hipSuccess &&
                    hipMalloc(&d_fv, kElems) == hipSuccess,
-                   "alloc step5 rope kv barrier buffers")) {
+                   "alloc step5 rope kv barrier buffers") ||
+        !ctx.check(hipMemcpy(d_k, h_k.data(), kElems * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(d_v, h_v.data(), kElems * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(d_cos, h_cos.data(), 32u * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(d_sin, h_sin.data(), 32u * sizeof(float), hipMemcpyHostToDevice) == hipSuccess,
+                   "upload step5 inputs")) {
+        release();
         return;
     }
-    (void)hipMemcpy(d_k, h_k.data(), kElems * sizeof(float), hipMemcpyHostToDevice);
-    (void)hipMemcpy(d_v, h_v.data(), kElems * sizeof(float), hipMemcpyHostToDevice);
-    (void)hipMemcpy(d_cos, h_cos.data(), 32u * sizeof(float), hipMemcpyHostToDevice);
-    (void)hipMemcpy(d_sin, h_sin.data(), 32u * sizeof(float), hipMemcpyHostToDevice);
     std::vector<uint8_t> first_fk(kElems), cur_fk(kElems), first_fv(kElems), cur_fv(kElems);
     std::vector<float> cur_ksc(kTotalHeads), cur_vsc(kTotalHeads);
     bool all_ok = true;
     for (uint32_t rep = 0u; rep < 64u; ++rep) {
         mtp_step5_rope_kv_barrier_kernel<<<128u, 256u>>>(
             d_k, d_v, d_cos, d_sin, d_fk, d_fv, d_ksc, d_vsc, kTotalHeads);
-        (void)hipMemcpy(cur_fk.data(), d_fk, kElems, hipMemcpyDeviceToHost);
-        (void)hipMemcpy(cur_fv.data(), d_fv, kElems, hipMemcpyDeviceToHost);
-        (void)hipMemcpy(cur_ksc.data(), d_ksc, kTotalHeads * sizeof(float), hipMemcpyDeviceToHost);
-        (void)hipMemcpy(cur_vsc.data(), d_vsc, kTotalHeads * sizeof(float), hipMemcpyDeviceToHost);
+        if (!ctx.check(hipGetLastError() == hipSuccess &&
+                   hipMemcpy(cur_fk.data(), d_fk, kElems, hipMemcpyDeviceToHost) == hipSuccess &&
+                   hipMemcpy(cur_fv.data(), d_fv, kElems, hipMemcpyDeviceToHost) == hipSuccess &&
+                   hipMemcpy(cur_ksc.data(), d_ksc, kTotalHeads * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess &&
+                   hipMemcpy(cur_vsc.data(), d_vsc, kTotalHeads * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+                   "launch step5 and read back FP8 values and scales")) {
+            all_ok = false;
+            break;
+        }
         if (rep == 0u) {
             first_fk = cur_fk;
             first_fv = cur_fv;
@@ -170,7 +182,8 @@ void test_mtp_step5_rope_kv_barrier_determinism(shelf_test::TestContext& ctx) {
             break;
         }
         for (uint32_t h = 0u; h < kTotalHeads; ++h) {
-            if (std::fabs(cur_ksc[h] - ref_k_sc[h]) > 1e-5f ||
+            if (!std::isfinite(cur_ksc[h]) || !std::isfinite(cur_vsc[h]) ||
+                std::fabs(cur_ksc[h] - ref_k_sc[h]) > 1e-5f ||
                 std::fabs(cur_vsc[h] - ref_v_sc[h]) > 1e-5f) {
                 all_ok = false;
                 break;
@@ -179,14 +192,7 @@ void test_mtp_step5_rope_kv_barrier_determinism(shelf_test::TestContext& ctx) {
         if (!all_ok) break;
     }
     ctx.check(all_ok, "mtp step5 RoPE + FP8 KV append LDS barrier 64-rep bit-exact and matches CPU ref");
-    (void)hipFree(d_k);
-    (void)hipFree(d_v);
-    (void)hipFree(d_cos);
-    (void)hipFree(d_sin);
-    (void)hipFree(d_ksc);
-    (void)hipFree(d_vsc);
-    (void)hipFree(d_fk);
-    (void)hipFree(d_fv);
+    release();
 }
 
 namespace mcu = shelf::runtime::gpu_mcu;

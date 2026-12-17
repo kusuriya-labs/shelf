@@ -1687,7 +1687,8 @@ int main(int argc, char** argv) {
                 if (ctrl_res.ok()) {
                     auto serve = ctrl_res.release();
                     ServePrefillHooks hooks{};
-                    auto run_k4_req = [&](int64_t rid, const shelf::runtime::SamplingConfig& samp) {
+                    auto run_k4_req = [&](int64_t rid, const shelf::runtime::SamplingConfig& samp,
+                                          uint32_t expected_width = 0u) {
                         std::unordered_map<int64_t, RequestRun> runs;
                         std::vector<ServeEvent> events;
                         ServeRequestSpec req;
@@ -1699,11 +1700,21 @@ int main(int argc, char** argv) {
                         auto adm = serve->admit(req, hooks, events);
                         check(adm.ok() && adm.value().accepted, "Scenario 11: admit K=4 MCU=2 request");
                         collect_events(events, runs);
+                        bool saw_burst = false;
                         while (serve->busy()) {
+                            const auto before = serve->spec_stats();
                             events.clear();
                             serve->step(events);
+                            const auto after = serve->spec_stats();
+                            const auto rounds = after.serve_mcu_mtp_rounds - before.serve_mcu_mtp_rounds;
+                            if (expected_width && rounds) {
+                                saw_burst = true;
+                                check(after.proposed_drafts - before.proposed_drafts == expected_width * rounds,
+                                      "Scenario 11: stochastic Dyn-K respects the current thresholds");
+                            }
                             collect_events(events, runs);
                         }
+                        if (expected_width) check(saw_burst, "Scenario 11: observed an autonomous burst");
                         return runs[rid];
                     };
 
@@ -1754,7 +1765,18 @@ int main(int argc, char** argv) {
                     const auto dt_repeat = run_k4_req(1108, think_s);
                     const auto dn = run_k4_req(1109, nonthink_s);
                     const auto dn_repeat = run_k4_req(1110, nonthink_s);
+                    setenv("SHELF_MCU_MTP_TH1", "1000000", 1);
+                    const auto short_run = run_k4_req(1111, think_s, 1u);
+                    setenv("SHELF_MCU_MTP_TH1", "0", 1);
+                    setenv("SHELF_MCU_MTP_TH3", "1000000", 1);
+                    const auto two_run = run_k4_req(1112, think_s, 2u);
                     unsetenv("SHELF_MCU_MTP_DYN_K");
+                    unsetenv("SHELF_MCU_MTP_TH1");
+                    unsetenv("SHELF_MCU_MTP_TH3");
+                    const auto restored = run_k4_req(1113, think_s, 4u);
+                    check(short_run.done && !short_run.error && two_run.done && !two_run.error &&
+                              restored.done && !restored.error && restored.done_tokens == t1.done_tokens,
+                          "Scenario 11: disabling Dyn-K restores fixed-width sampling");
                     check(!dt_repeat.error && dt_repeat.done && dt_repeat.done_tokens == dt.done_tokens &&
                               !dn.error && dn.done && dn.done_tokens.size() == 48u &&
                               !dn_repeat.error && dn_repeat.done && dn_repeat.done_tokens == dn.done_tokens,
