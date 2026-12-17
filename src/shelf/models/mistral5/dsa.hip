@@ -152,10 +152,12 @@ __global__ void __launch_bounds__(128) mistral5_kv_write_fp8_kernel(
     std::uint32_t num_kv_heads,
     std::uint32_t dcp_rank,
     std::uint32_t dcp_world,
-    std::uint32_t dcp_page_size) {
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* __restrict__ step_desc) {
     __shared__ float s_max[4];
     const std::uint32_t row = blockIdx.x;
-    const std::uint32_t gpos = base_pos + row;
+    const std::uint32_t bp = step_desc != nullptr ? step_desc->base_pos : base_pos;
+    const std::uint32_t gpos = bp + row;
     if (dcp_page_owner_dev(gpos, dcp_world, dcp_page_size) != dcp_rank) return;
 
     const std::uint32_t lslot = dcp_local_slot_dev(gpos, dcp_world, dcp_page_size);
@@ -205,9 +207,11 @@ __global__ void __launch_bounds__(256) mistral5_kv_write_bf16_kernel(
     std::uint32_t head_dim,
     std::uint32_t dcp_rank,
     std::uint32_t dcp_world,
-    std::uint32_t dcp_page_size) {
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* __restrict__ step_desc) {
     const std::uint32_t row = blockIdx.y;
-    const std::uint32_t gpos = base_pos + row;
+    const std::uint32_t bp = step_desc != nullptr ? step_desc->base_pos : base_pos;
+    const std::uint32_t gpos = bp + row;
     if (dcp_page_owner_dev(gpos, dcp_world, dcp_page_size) != dcp_rank) return;
     const std::uint32_t lslot = dcp_local_slot_dev(gpos, dcp_world, dcp_page_size);
     const std::uint32_t kh = blockIdx.z;
@@ -227,10 +231,12 @@ __global__ void __launch_bounds__(128) mistral5_dsa_k_write_fp8_kernel(
     std::uint32_t head_dim,
     std::uint32_t dcp_rank,
     std::uint32_t dcp_world,
-    std::uint32_t dcp_page_size) {
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* __restrict__ step_desc) {
     __shared__ float s_max[4];
     const std::uint32_t row = blockIdx.x;
-    const std::uint32_t gpos = base_pos + row;
+    const std::uint32_t bp = step_desc != nullptr ? step_desc->base_pos : base_pos;
+    const std::uint32_t gpos = bp + row;
     if (dcp_page_owner_dev(gpos, dcp_world, dcp_page_size) != dcp_rank) return;
     const std::uint32_t lslot = dcp_local_slot_dev(gpos, dcp_world, dcp_page_size);
 
@@ -270,9 +276,11 @@ __global__ void __launch_bounds__(128) mistral5_dsa_k_write_bf16_kernel(
     std::uint32_t head_dim,
     std::uint32_t dcp_rank,
     std::uint32_t dcp_world,
-    std::uint32_t dcp_page_size) {
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* __restrict__ step_desc) {
     const std::uint32_t row = blockIdx.y;
-    const std::uint32_t gpos = base_pos + row;
+    const std::uint32_t bp = step_desc != nullptr ? step_desc->base_pos : base_pos;
+    const std::uint32_t gpos = bp + row;
     if (dcp_page_owner_dev(gpos, dcp_world, dcp_page_size) != dcp_rank) return;
     const std::uint32_t lslot = dcp_local_slot_dev(gpos, dcp_world, dcp_page_size);
     const std::uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
@@ -296,7 +304,8 @@ __global__ void __launch_bounds__(128) mistral5_dsa_score_fp8_vec4_kernel(
     float weights_scale,
     std::uint32_t dcp_rank,
     std::uint32_t dcp_world,
-    std::uint32_t dcp_page_size) {
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* __restrict__ step_desc) {
     __shared__ float s_q[4][128];
     __shared__ float s_w[4];
 
@@ -304,6 +313,9 @@ __global__ void __launch_bounds__(128) mistral5_dsa_score_fp8_vec4_kernel(
     const std::uint32_t tid = threadIdx.x;
     const std::uint32_t wave = tid >> 5u;
     const std::uint32_t lane = tid & 31u;
+
+    const std::uint32_t bp = step_desc != nullptr ? step_desc->base_pos : base_pos;
+    const std::uint32_t local_len = step_desc != nullptr ? step_desc->dcp_owned_tokens : local_total_len;
 
     // Cooperatively load row's 4 Q heads (512 BF16) + 4 weights into LDS once per block.
     const bf16_t* q_row = q + static_cast<std::size_t>(row) * 512u;
@@ -316,37 +328,37 @@ __global__ void __launch_bounds__(128) mistral5_dsa_score_fp8_vec4_kernel(
     }
     __syncthreads();
 
-    const std::uint32_t lslot = blockIdx.x * 4u + wave;
-    if (lslot >= local_total_len) return;
-
-    const std::uint32_t gpos = dcp_global_pos_dev(lslot, dcp_rank, dcp_world, dcp_page_size);
-    const std::uint32_t q_pos = base_pos + row;
+    const std::uint32_t q_pos = bp + row;
     float* out_row = scores + static_cast<std::size_t>(row) * score_stride;
-    if (gpos > q_pos) {
-        if (lane == 0u) out_row[lslot] = -3.402823466e+38f;
-        return;
-    }
-
-    const float k_scale = k_cache_scales[lslot];
     const std::uint32_t d0 = lane * 4u;
-    const std::uint32_t packed =
-        *reinterpret_cast<const std::uint32_t*>(k_cache_fp8 + static_cast<std::size_t>(lslot) * 128u + d0);
-    const float k0 = e4m3fn_to_f32_dev(static_cast<std::uint8_t>(packed & 0xffu)) * k_scale;
-    const float k1 = e4m3fn_to_f32_dev(static_cast<std::uint8_t>((packed >> 8u) & 0xffu)) * k_scale;
-    const float k2 = e4m3fn_to_f32_dev(static_cast<std::uint8_t>((packed >> 16u) & 0xffu)) * k_scale;
-    const float k3 = e4m3fn_to_f32_dev(static_cast<std::uint8_t>((packed >> 24u) & 0xffu)) * k_scale;
+    const std::uint32_t slot_stride = gridDim.x * 4u;
+    for (std::uint32_t lslot = blockIdx.x * 4u + wave; lslot < local_len; lslot += slot_stride) {
+        const std::uint32_t gpos = dcp_global_pos_dev(lslot, dcp_rank, dcp_world, dcp_page_size);
+        if (gpos > q_pos) {
+            if (lane == 0u) out_row[lslot] = -3.402823466e+38f;
+            continue;
+        }
 
-    float total_score = 0.0f;
-    #pragma unroll
-    for (std::uint32_t h = 0u; h < 4u; ++h) {
-        const float4 qv = *reinterpret_cast<const float4*>(&s_q[h][d0]);
-        float dot = fmaf(qv.x, k0, fmaf(qv.y, k1, fmaf(qv.z, k2, qv.w * k3)));
-        dot = wave32_sum_dsa(dot);
-        const float r = dot > 0.0f ? dot : 0.0f;
-        total_score = fmaf(s_w[h], r, total_score);
-    }
-    if (lane == 0u) {
-        out_row[lslot] = total_score;
+        const float k_scale = k_cache_scales[lslot];
+        const std::uint32_t packed =
+            *reinterpret_cast<const std::uint32_t*>(k_cache_fp8 + static_cast<std::size_t>(lslot) * 128u + d0);
+        const float k0 = e4m3fn_to_f32_dev(static_cast<std::uint8_t>(packed & 0xffu)) * k_scale;
+        const float k1 = e4m3fn_to_f32_dev(static_cast<std::uint8_t>((packed >> 8u) & 0xffu)) * k_scale;
+        const float k2 = e4m3fn_to_f32_dev(static_cast<std::uint8_t>((packed >> 16u) & 0xffu)) * k_scale;
+        const float k3 = e4m3fn_to_f32_dev(static_cast<std::uint8_t>((packed >> 24u) & 0xffu)) * k_scale;
+
+        float total_score = 0.0f;
+        #pragma unroll
+        for (std::uint32_t h = 0u; h < 4u; ++h) {
+            const float4 qv = *reinterpret_cast<const float4*>(&s_q[h][d0]);
+            float dot = fmaf(qv.x, k0, fmaf(qv.y, k1, fmaf(qv.z, k2, qv.w * k3)));
+            dot = wave32_sum_dsa(dot);
+            const float r = dot > 0.0f ? dot : 0.0f;
+            total_score = fmaf(s_w[h], r, total_score);
+        }
+        if (lane == 0u) {
+            out_row[lslot] = total_score;
+        }
     }
 }
 
@@ -486,46 +498,50 @@ __global__ void __launch_bounds__(128) mistral5_dsa_score_kernel(
     float weights_scale,
     std::uint32_t dcp_rank,
     std::uint32_t dcp_world,
-    std::uint32_t dcp_page_size) {
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* __restrict__ step_desc) {
     const std::uint32_t row = blockIdx.y;
     const std::uint32_t wave = threadIdx.x >> 5u;
     const std::uint32_t lane = threadIdx.x & 31u;
-    const std::uint32_t lslot = blockIdx.x * 4u + wave;
-    if (lslot >= local_total_len) return;
-
-    const std::uint32_t gpos = dcp_global_pos_dev(lslot, dcp_rank, dcp_world, dcp_page_size);
-    const std::uint32_t q_pos = base_pos + row;
+    const std::uint32_t bp = step_desc != nullptr ? step_desc->base_pos : base_pos;
+    const std::uint32_t local_len = step_desc != nullptr ? step_desc->dcp_owned_tokens : local_total_len;
+    const std::uint32_t q_pos = bp + row;
     float* out_row = scores + static_cast<std::size_t>(row) * score_stride;
-    if (gpos > q_pos) {
-        if (lane == 0u) out_row[lslot] = -3.402823466e+38f;
-        return;
-    }
+    const std::uint32_t slot_stride = gridDim.x * 4u;
 
-    const float k_scale = fp8_indexer != 0u ? k_cache_scales[lslot] : 1.0f;
-    const std::uint8_t* kp8 = fp8_indexer != 0u
-        ? (k_cache_fp8 + static_cast<std::size_t>(lslot) * head_dim)
-        : nullptr;
-    const bf16_t* kp16 = fp8_indexer == 0u
-        ? (k_cache_bf16 + static_cast<std::size_t>(lslot) * head_dim)
-        : nullptr;
-
-    float total_score = 0.0f;
-    for (std::uint32_t h = 0u; h < n_heads; ++h) {
-        const bf16_t* qh = q + (static_cast<std::size_t>(row) * n_heads + h) * head_dim;
-        float dot = 0.0f;
-        for (std::uint32_t d = lane; d < head_dim; d += 32u) {
-            const float kv = fp8_indexer != 0u
-                ? (e4m3fn_to_f32_dev(kp8[d]) * k_scale)
-                : bf16_to_f32_dsa(kp16[d]);
-            dot += bf16_to_f32_dsa(qh[d]) * kv;
+    for (std::uint32_t lslot = blockIdx.x * 4u + wave; lslot < local_len; lslot += slot_stride) {
+        const std::uint32_t gpos = dcp_global_pos_dev(lslot, dcp_rank, dcp_world, dcp_page_size);
+        if (gpos > q_pos) {
+            if (lane == 0u) out_row[lslot] = -3.402823466e+38f;
+            continue;
         }
-        dot = wave32_sum_dsa(dot);
-        const float r = dot > 0.0f ? dot : 0.0f;
-        const float wh = bf16_to_f32_dsa(weights[static_cast<std::size_t>(row) * n_heads + h]) * weights_scale;
-        total_score += wh * r;
-    }
-    if (lane == 0u) {
-        out_row[lslot] = total_score;
+
+        const float k_scale = fp8_indexer != 0u ? k_cache_scales[lslot] : 1.0f;
+        const std::uint8_t* kp8 = fp8_indexer != 0u
+            ? (k_cache_fp8 + static_cast<std::size_t>(lslot) * head_dim)
+            : nullptr;
+        const bf16_t* kp16 = fp8_indexer == 0u
+            ? (k_cache_bf16 + static_cast<std::size_t>(lslot) * head_dim)
+            : nullptr;
+
+        float total_score = 0.0f;
+        for (std::uint32_t h = 0u; h < n_heads; ++h) {
+            const bf16_t* qh = q + (static_cast<std::size_t>(row) * n_heads + h) * head_dim;
+            float dot = 0.0f;
+            for (std::uint32_t d = lane; d < head_dim; d += 32u) {
+                const float kv = fp8_indexer != 0u
+                    ? (e4m3fn_to_f32_dev(kp8[d]) * k_scale)
+                    : bf16_to_f32_dsa(kp16[d]);
+                dot += bf16_to_f32_dsa(qh[d]) * kv;
+            }
+            dot = wave32_sum_dsa(dot);
+            const float r = dot > 0.0f ? dot : 0.0f;
+            const float wh = bf16_to_f32_dsa(weights[static_cast<std::size_t>(row) * n_heads + h]) * weights_scale;
+            total_score += wh * r;
+        }
+        if (lane == 0u) {
+            out_row[lslot] = total_score;
+        }
     }
 }
 
@@ -543,7 +559,8 @@ __global__ void __launch_bounds__(256) mistral5_dsa_topk_kernel(
     std::uint32_t topk,
     std::uint32_t dcp_rank,
     std::uint32_t dcp_world,
-    std::uint32_t dcp_page_size) {
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* __restrict__ step_desc) {
     __shared__ std::uint32_t s_hist[256];
     __shared__ std::uint32_t s_wave_cnt[8];
     __shared__ std::uint32_t s_wave_off[8];
@@ -557,7 +574,8 @@ __global__ void __launch_bounds__(256) mistral5_dsa_topk_kernel(
     const std::uint32_t wid = tid >> 5u;
     const std::uint32_t lane = tid & 31u;
 
-    const std::uint32_t global_valid = base_pos + row + 1u;
+    const std::uint32_t bp = step_desc != nullptr ? step_desc->base_pos : base_pos;
+    const std::uint32_t global_valid = bp + row + 1u;
     const std::uint32_t valid_len = dcp_local_valid_len_dev(global_valid, dcp_rank, dcp_world, dcp_page_size);
     std::int32_t* out_idx = topk_indices + static_cast<std::size_t>(row) * topk;
     float* out_sc = topk_scores_out != nullptr
@@ -703,7 +721,8 @@ __global__ void __launch_bounds__(128) mistral5_sparse_mqa_attn_16q_wmma_kernel(
     std::uint32_t topk_stride,
     std::uint32_t dcp_rank,
     std::uint32_t dcp_world,
-    std::uint32_t dcp_page_size) {
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* __restrict__ step_desc) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     __shared__ std::uint16_t s_Q[16][256];
     __shared__ std::uint16_t s_K[16][256];
@@ -743,9 +762,10 @@ __global__ void __launch_bounds__(128) mistral5_sparse_mqa_attn_16q_wmma_kernel(
         O_acc[dt] = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     }
 
+    const std::uint32_t bp = step_desc != nullptr ? step_desc->base_pos : base_pos;
     const std::uint32_t count = has_indexer != 0u
         ? topk_counts[row]
-        : dcp_local_valid_len_dev(base_pos + row + 1u, dcp_rank, dcp_world, dcp_page_size);
+        : dcp_local_valid_len_dev(bp + row + 1u, dcp_rank, dcp_world, dcp_page_size);
     const std::int32_t* idx_row = has_indexer != 0u
         ? (topk_indices + static_cast<std::size_t>(row) * topk_stride)
         : nullptr;
@@ -889,6 +909,7 @@ __global__ void __launch_bounds__(128) mistral5_sparse_mqa_attn_16q_wmma_kernel(
     (void)fp8_kv_cache; (void)topk_indices; (void)topk_counts; (void)has_indexer;
     (void)output_bf16; (void)partial_o_f32; (void)partial_lse_f32;
     (void)base_pos; (void)topk_stride; (void)dcp_rank; (void)dcp_world; (void)dcp_page_size;
+    (void)step_desc;
 #endif
 }
 
@@ -911,7 +932,8 @@ __global__ void __launch_bounds__(32) mistral5_sparse_mqa_attn_hd256_kernel(
     std::uint32_t head_dim,
     std::uint32_t dcp_rank,
     std::uint32_t dcp_world,
-    std::uint32_t dcp_page_size) {
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* __restrict__ step_desc) {
     const std::uint32_t row = blockIdx.y;
     const std::uint32_t qh = blockIdx.x;
     const std::uint32_t lane = threadIdx.x;
@@ -942,9 +964,10 @@ __global__ void __launch_bounds__(32) mistral5_sparse_mqa_attn_hd256_kernel(
     float max_logit = -__int_as_float(0x7f800000);
     float sum_exp = 0.0f;
 
+    const std::uint32_t bp = step_desc != nullptr ? step_desc->base_pos : base_pos;
     const std::uint32_t count = has_indexer != 0u
         ? topk_counts[row]
-        : dcp_local_valid_len_dev(base_pos + row + 1u, dcp_rank, dcp_world, dcp_page_size);
+        : dcp_local_valid_len_dev(bp + row + 1u, dcp_rank, dcp_world, dcp_page_size);
     const std::int32_t* idx_row = has_indexer != 0u
         ? (topk_indices + static_cast<std::size_t>(row) * topk_stride)
         : nullptr;
@@ -1064,12 +1087,13 @@ hipError_t launch_kv_write_fp8(
     hipStream_t stream,
     std::uint32_t dcp_rank,
     std::uint32_t dcp_world,
-    std::uint32_t dcp_page_size) {
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* step_desc) {
     if (rows == 0u || num_kv_heads == 0u) return hipSuccess;
     const dim3 grid(rows, num_kv_heads, 1u);
     hipLaunchKernelGGL(
         mistral5_kv_write_fp8_kernel, grid, dim3(128u), 0u, stream,
-        k, v, kv_cache, base_pos, num_kv_heads, dcp_rank, dcp_world, dcp_page_size);
+        k, v, kv_cache, base_pos, num_kv_heads, dcp_rank, dcp_world, dcp_page_size, step_desc);
     return hipGetLastError();
 }
 
@@ -1085,13 +1109,14 @@ hipError_t launch_kv_write_bf16(
     hipStream_t stream,
     std::uint32_t dcp_rank,
     std::uint32_t dcp_world,
-    std::uint32_t dcp_page_size) {
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* step_desc) {
     if (rows == 0u || num_kv_heads == 0u || head_dim == 0u) return hipSuccess;
     const dim3 grid((head_dim + 255u) / 256u, rows, num_kv_heads);
     hipLaunchKernelGGL(
         mistral5_kv_write_bf16_kernel, grid, dim3(256u), 0u, stream,
         k, v, k_cache, v_cache, base_pos, num_kv_heads, head_dim,
-        dcp_rank, dcp_world, dcp_page_size);
+        dcp_rank, dcp_world, dcp_page_size, step_desc);
     return hipGetLastError();
 }
 
@@ -1105,12 +1130,13 @@ hipError_t launch_dsa_k_write_fp8(
     hipStream_t stream,
     std::uint32_t dcp_rank,
     std::uint32_t dcp_world,
-    std::uint32_t dcp_page_size) {
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* step_desc) {
     if (rows == 0u || head_dim == 0u) return hipSuccess;
     hipLaunchKernelGGL(
         mistral5_dsa_k_write_fp8_kernel, dim3(rows), dim3(128u), 0u, stream,
         k_normed, k_cache_fp8, k_cache_scales, base_pos, head_dim,
-        dcp_rank, dcp_world, dcp_page_size);
+        dcp_rank, dcp_world, dcp_page_size, step_desc);
     return hipGetLastError();
 }
 
@@ -1123,12 +1149,13 @@ hipError_t launch_dsa_k_write_bf16(
     hipStream_t stream,
     std::uint32_t dcp_rank,
     std::uint32_t dcp_world,
-    std::uint32_t dcp_page_size) {
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* step_desc) {
     if (rows == 0u || head_dim == 0u) return hipSuccess;
     const dim3 grid((head_dim + 127u) / 128u, rows, 1u);
     hipLaunchKernelGGL(
         mistral5_dsa_k_write_bf16_kernel, grid, dim3(128u), 0u, stream,
-        k_normed, k_cache_bf16, base_pos, head_dim, dcp_rank, dcp_world, dcp_page_size);
+        k_normed, k_cache_bf16, base_pos, head_dim, dcp_rank, dcp_world, dcp_page_size, step_desc);
     return hipGetLastError();
 }
 
@@ -1149,15 +1176,20 @@ hipError_t launch_dsa_scores(
     hipStream_t stream,
     std::uint32_t dcp_rank,
     std::uint32_t dcp_world,
-    std::uint32_t dcp_page_size) {
-    if (rows == 0u || total_len == 0u) return hipSuccess;
-    const std::uint32_t local_total =
-        dcp_local_valid_len(total_len, dcp_rank, dcp_world, dcp_page_size);
-    if (local_total == 0u) return hipSuccess;
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* step_desc) {
+    if (rows == 0u) return hipSuccess;
+    const std::uint32_t local_total = step_desc != nullptr
+        ? score_stride
+        : dcp_local_valid_len(total_len, dcp_rank, dcp_world, dcp_page_size);
+    if (step_desc == nullptr && (total_len == 0u || local_total == 0u)) return hipSuccess;
     const float weights_scale = 1.0f / std::sqrt(static_cast<float>(n_heads * head_dim));
+    const std::uint32_t raw_gx = (local_total + 3u) / 4u;
+    const std::uint32_t fixed_gx = raw_gx == 0u ? 1u : (raw_gx > 512u ? 512u : raw_gx);
+    const std::uint32_t gx = step_desc != nullptr ? fixed_gx : raw_gx;
 
     if (fp8_indexer && n_heads == 4u && head_dim == 128u) {
-        if (rows >= 16u) {
+        if (step_desc == nullptr && rows >= 16u) {
             const dim3 grid((local_total + 15u) / 16u, (rows + 15u) / 16u, 1u);
             hipLaunchKernelGGL(
                 mistral5_dsa_score_fp8_wmma_kernel, grid, dim3(128u), 0u, stream,
@@ -1166,21 +1198,21 @@ hipError_t launch_dsa_scores(
                 dcp_rank, dcp_world, dcp_page_size);
             return hipGetLastError();
         }
-        const dim3 grid((local_total + 3u) / 4u, rows, 1u);
+        const dim3 grid(gx, rows, 1u);
         hipLaunchKernelGGL(
             mistral5_dsa_score_fp8_vec4_kernel, grid, dim3(128u), 0u, stream,
             q, weights, k_cache_fp8, k_cache_scales, scores,
             base_pos, local_total, score_stride, weights_scale,
-            dcp_rank, dcp_world, dcp_page_size);
+            dcp_rank, dcp_world, dcp_page_size, step_desc);
         return hipGetLastError();
     }
 
-    const dim3 grid((local_total + 3u) / 4u, rows, 1u);
+    const dim3 grid(gx, rows, 1u);
     hipLaunchKernelGGL(
         mistral5_dsa_score_kernel, grid, dim3(128u), 0u, stream,
         q, weights, k_cache_fp8, k_cache_scales, k_cache_bf16,
         fp8_indexer ? 1u : 0u, scores, base_pos, local_total, score_stride,
-        n_heads, head_dim, weights_scale, dcp_rank, dcp_world, dcp_page_size);
+        n_heads, head_dim, weights_scale, dcp_rank, dcp_world, dcp_page_size, step_desc);
     return hipGetLastError();
 }
 
@@ -1196,12 +1228,13 @@ hipError_t launch_dsa_topk(
     float* topk_scores_out,
     std::uint32_t dcp_rank,
     std::uint32_t dcp_world,
-    std::uint32_t dcp_page_size) {
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* step_desc) {
     if (rows == 0u) return hipSuccess;
     hipLaunchKernelGGL(
         mistral5_dsa_topk_kernel, dim3(rows), dim3(256u), 0u, stream,
         scores, topk_indices, topk_scores_out, topk_counts,
-        base_pos, score_stride, topk, dcp_rank, dcp_world, dcp_page_size);
+        base_pos, score_stride, topk, dcp_rank, dcp_world, dcp_page_size, step_desc);
     return hipGetLastError();
 }
 
@@ -1226,7 +1259,8 @@ hipError_t launch_sparse_mqa_attention(
     float* partial_lse_f32,
     std::uint32_t dcp_rank,
     std::uint32_t dcp_world,
-    std::uint32_t dcp_page_size) {
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* step_desc) {
     if (rows == 0u || num_q_heads == 0u) return hipSuccess;
 
     const bool is_partial = (partial_o_f32 != nullptr && partial_lse_f32 != nullptr);
@@ -1238,7 +1272,7 @@ hipError_t launch_sparse_mqa_attention(
                 q, kv_cache_fp8, k_cache_bf16, v_cache_bf16,
                 fp8_kv_cache ? 1u : 0u, topk_indices, topk_counts,
                 has_indexer ? 1u : 0u, output, partial_o_f32, partial_lse_f32,
-                base_pos, topk_stride, dcp_rank, dcp_world, dcp_page_size);
+                base_pos, topk_stride, dcp_rank, dcp_world, dcp_page_size, step_desc);
         } else {
             hipLaunchKernelGGL(
                 (mistral5_sparse_mqa_attn_16q_wmma_kernel<false>),
@@ -1246,7 +1280,7 @@ hipError_t launch_sparse_mqa_attention(
                 q, kv_cache_fp8, k_cache_bf16, v_cache_bf16,
                 fp8_kv_cache ? 1u : 0u, topk_indices, topk_counts,
                 has_indexer ? 1u : 0u, output, partial_o_f32, partial_lse_f32,
-                base_pos, topk_stride, dcp_rank, dcp_world, dcp_page_size);
+                base_pos, topk_stride, dcp_rank, dcp_world, dcp_page_size, step_desc);
         }
         return hipGetLastError();
     }
@@ -1260,7 +1294,7 @@ hipError_t launch_sparse_mqa_attention(
         is_partial ? partial_o_f32 : nullptr,
         is_partial ? partial_lse_f32 : nullptr,
         base_pos, topk_stride, num_q_heads, num_kv_heads, head_dim,
-        dcp_rank, dcp_world, dcp_page_size);
+        dcp_rank, dcp_world, dcp_page_size, step_desc);
     return hipGetLastError();
 }
 

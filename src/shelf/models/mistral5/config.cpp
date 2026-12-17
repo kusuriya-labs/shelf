@@ -4,7 +4,9 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -813,6 +815,49 @@ Result<DcpMode> parse_dcp_mode(const std::string& text) {
     if (text == "off" || text == "0" || text == "false") return DcpMode::Off;
     return Status::invalid_argument(
         "mistral5: invalid dcp mode (expected auto|on|off)", __FILE__, __LINE__);
+}
+
+Result<Mxfp8Mode> parse_mxfp8_mode(const std::string& text) {
+    if (text == "auto") return Mxfp8Mode::Auto;
+    if (text == "on" || text == "1" || text == "true") return Mxfp8Mode::On;
+    if (text == "off" || text == "0" || text == "false") return Mxfp8Mode::Off;
+    return Status::invalid_argument(
+        "mistral5: invalid mxfp8 mode (expected auto|on|off)", __FILE__, __LINE__);
+}
+
+Result<GraphMode> parse_graph_mode(const std::string& text) {
+    if (text == "auto") return GraphMode::Auto;
+    if (text == "on" || text == "1" || text == "true") return GraphMode::On;
+    if (text == "off" || text == "0" || text == "false") return GraphMode::Off;
+    return Status::invalid_argument(
+        "mistral5: invalid graph mode (expected auto|on|off)", __FILE__, __LINE__);
+}
+
+bool resolve_mxfp8_enabled(Mxfp8Mode mode) noexcept {
+    if (mode == Mxfp8Mode::On) return true;
+    if (mode == Mxfp8Mode::Off) return false;
+    const char* env = std::getenv("SHELF_MISTRAL5_MXFP8");
+    if (env == nullptr || env[0] == '\0') return false;
+    std::string lower(env);
+    for (char& ch : lower) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (lower == "on" || lower == "1" || lower == "true") return true;
+    return false;
+}
+
+bool resolve_graph_enabled(GraphMode mode, std::uint32_t tp_size, bool p2p_enabled) noexcept {
+    if (tp_size > 1u && !p2p_enabled) return false;
+    if (mode == GraphMode::Off) return false;
+    if (mode == GraphMode::On) return true;
+    const char* env = std::getenv("SHELF_MISTRAL5_GRAPH");
+    if (env == nullptr || env[0] == '\0') return true;
+    std::string lower(env);
+    for (char& ch : lower) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (lower == "off" || lower == "0" || lower == "false") return false;
+    return true;
 }
 
 Result<DcpPagePlan> plan_dcp_sharding(

@@ -1,0 +1,114 @@
+#pragma once
+
+#include <shelf/core/status.h>
+#include <shelf/models/mistral5/config.h>
+
+#include <hip/hip_runtime_api.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace shelf::mistral5 {
+
+inline constexpr std::uint32_t kMistral5GraphMaxRows = 4u;
+inline constexpr std::uint32_t kMistral5P2pRingSlots = 4u;
+inline constexpr std::uint32_t kMistral5P2pMaxBarriers = 1024u;
+
+inline constexpr std::uint32_t kGraphModeAllLogitsBit = 1u << 0u;
+inline constexpr std::uint32_t kGraphModeArgmaxBit = 1u << 1u;
+inline constexpr std::uint32_t kGraphModeDcpSparseTopkBit = 1u << 2u;
+
+struct alignas(16) Mistral5StepDescriptor {
+    std::uint32_t base_pos = 0u;
+    std::uint32_t seq_len = 0u;
+    std::uint32_t active_batch = 0u;
+    std::uint32_t dcp_owned_tokens = 0u;
+    std::uint32_t dsa_need_topk = 0u;
+    std::uint32_t graph_mode = 0u;
+    std::uint32_t pad0 = 0u;
+    std::uint32_t pad1 = 0u;
+    std::int32_t token_ids[kMistral5GraphMaxRows] = {};
+};
+
+static_assert(sizeof(Mistral5StepDescriptor) == 48u, "Mistral5StepDescriptor must remain compact");
+
+struct Mistral5SwitchTopology4 {
+    bool symmetric = false;
+    std::array<std::uint8_t, 4u> intra{1u, 0u, 3u, 2u};
+    std::array<std::uint8_t, 4u> cross{2u, 3u, 0u, 1u};
+    std::array<std::uint8_t, 4u> diag{3u, 2u, 1u, 0u};
+    std::array<std::uint8_t, 4u> switch_id{0u, 0u, 1u, 1u};
+    std::array<std::uint8_t, 4u> half_owner{0u, 1u, 0u, 1u};
+};
+
+Mistral5SwitchTopology4 resolve_switch_topology_4(
+    const std::array<std::string, 4u>& sysfs_paths) noexcept;
+
+Mistral5SwitchTopology4 detect_switch_topology_4(const std::vector<int>& devices);
+
+Mistral5StepDescriptor make_step_descriptor(
+    std::span<const std::int32_t> tokens,
+    std::uint32_t base_pos,
+    const DcpPagePlan& dcp,
+    std::uint32_t dsa_topk,
+    std::uint32_t graph_mode) noexcept;
+
+struct Mistral5GraphKey {
+    std::uint32_t rows = 0u;
+    std::uint32_t graph_mode = 0u;
+    bool dcp_enabled = false;
+
+    bool operator==(const Mistral5GraphKey&) const noexcept = default;
+};
+
+Mistral5GraphKey make_graph_key(
+    std::uint32_t rows,
+    bool all_logits,
+    bool include_argmax,
+    bool dcp_enabled,
+    bool dcp_sparse_topk) noexcept;
+
+struct Mistral5GraphEntry {
+    Mistral5GraphKey key{};
+    std::array<hipGraphExec_t, 4u> exec{};
+    std::array<int, 4u> device_ids{};
+    std::uint32_t tp_size = 0u;
+    std::uint64_t launches = 0u;
+};
+
+class Mistral5GraphCache {
+public:
+    Mistral5GraphCache() = default;
+    ~Mistral5GraphCache();
+
+    Mistral5GraphCache(const Mistral5GraphCache&) = delete;
+    Mistral5GraphCache& operator=(const Mistral5GraphCache&) = delete;
+
+    Mistral5GraphEntry* find(const Mistral5GraphKey& key) noexcept;
+    const Mistral5GraphEntry* find(const Mistral5GraphKey& key) const noexcept;
+    Mistral5GraphEntry& insert(Mistral5GraphEntry&& entry);
+    Status invalidate_and_destroy() noexcept;
+
+    std::size_t size() const noexcept { return entries_.size(); }
+    std::uint64_t captures() const noexcept { return captures_; }
+    std::uint64_t replays() const noexcept { return replays_; }
+    std::uint64_t fallbacks() const noexcept { return fallbacks_; }
+    bool is_capture_disabled() const noexcept { return capture_disabled_; }
+
+    void record_replay() noexcept { ++replays_; }
+    void record_fallback() noexcept { ++fallbacks_; }
+    void disable_capture() noexcept { capture_disabled_ = true; }
+
+private:
+    std::vector<Mistral5GraphEntry> entries_;
+    std::uint64_t captures_ = 0u;
+    std::uint64_t replays_ = 0u;
+    std::uint64_t fallbacks_ = 0u;
+    bool capture_disabled_ = false;
+};
+
+}  // namespace shelf::mistral5

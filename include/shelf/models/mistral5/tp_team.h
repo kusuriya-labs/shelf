@@ -41,6 +41,10 @@ public:
     TpTeam& operator=(const TpTeam&) = delete;
 
     Status run(const std::function<Status(std::uint32_t)>& fn);
+    void reset_p2p_cursors(std::uint32_t rank) noexcept;
+    void abort_p2p_barriers() noexcept;
+    bool host_barrier_wait();
+
     Status all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t count);
     Status all_gather_q_bf16(
         std::uint32_t rank,
@@ -77,6 +81,8 @@ public:
 private:
     void worker_loop(std::uint32_t rank);
     void shutdown_workers();
+    Status launch_p2p_barrier(std::uint32_t rank, std::uint32_t peer_mask);
+    std::uint32_t next_ring_slot(std::uint32_t rank) noexcept;
 
     Residency* residency_ = nullptr;
     std::uint32_t tp_size_ = 1u;
@@ -84,7 +90,8 @@ private:
     std::vector<std::thread> workers_;
     std::array<Status, kMaxTpRanks> rank_status_{
         Status::make_ok(), Status::make_ok(), Status::make_ok(), Status::make_ok()};
-    std::array<bf16_t*, kMaxTpRanks> peer_ptrs_{};
+    std::array<std::uint32_t, kMaxTpRanks> p2p_barrier_cursor_{};
+    std::array<std::uint32_t, kMaxTpRanks> p2p_ring_cursor_{};
     std::array<float, kMaxTpRanks> argmax_vals_{};
     std::array<std::int32_t, kMaxTpRanks> argmax_ids_{};
 
@@ -99,4 +106,4 @@ private:
 
 bool probe_p2p_reduce(Residency& residency) noexcept;
 
-}
+}  // namespace shelf::mistral5

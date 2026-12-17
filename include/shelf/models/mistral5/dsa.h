@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shelf/core/memory/types.h>
+#include <shelf/models/mistral5/graph.h>
 #include <shelf/models/mistral5/residency.h>
 
 #include <hip/hip_runtime.h>
@@ -19,7 +20,8 @@ hipError_t launch_kv_write_fp8(
     hipStream_t stream,
     std::uint32_t dcp_rank = 0u,
     std::uint32_t dcp_world = 1u,
-    std::uint32_t dcp_page_size = kDcpPageSize);
+    std::uint32_t dcp_page_size = kDcpPageSize,
+    const Mistral5StepDescriptor* step_desc = nullptr);
 
 hipError_t launch_kv_write_bf16(
     const bf16_t* k,
@@ -33,7 +35,8 @@ hipError_t launch_kv_write_bf16(
     hipStream_t stream,
     std::uint32_t dcp_rank = 0u,
     std::uint32_t dcp_world = 1u,
-    std::uint32_t dcp_page_size = kDcpPageSize);
+    std::uint32_t dcp_page_size = kDcpPageSize,
+    const Mistral5StepDescriptor* step_desc = nullptr);
 
 hipError_t launch_dsa_k_write_fp8(
     const bf16_t* k_normed,
@@ -45,7 +48,8 @@ hipError_t launch_dsa_k_write_fp8(
     hipStream_t stream,
     std::uint32_t dcp_rank = 0u,
     std::uint32_t dcp_world = 1u,
-    std::uint32_t dcp_page_size = kDcpPageSize);
+    std::uint32_t dcp_page_size = kDcpPageSize,
+    const Mistral5StepDescriptor* step_desc = nullptr);
 
 hipError_t launch_dsa_k_write_bf16(
     const bf16_t* k_normed,
@@ -56,7 +60,8 @@ hipError_t launch_dsa_k_write_bf16(
     hipStream_t stream,
     std::uint32_t dcp_rank = 0u,
     std::uint32_t dcp_world = 1u,
-    std::uint32_t dcp_page_size = kDcpPageSize);
+    std::uint32_t dcp_page_size = kDcpPageSize,
+    const Mistral5StepDescriptor* step_desc = nullptr);
 
 hipError_t launch_dsa_scores(
     const bf16_t* q,
@@ -75,7 +80,8 @@ hipError_t launch_dsa_scores(
     hipStream_t stream,
     std::uint32_t dcp_rank = 0u,
     std::uint32_t dcp_world = 1u,
-    std::uint32_t dcp_page_size = kDcpPageSize);
+    std::uint32_t dcp_page_size = kDcpPageSize,
+    const Mistral5StepDescriptor* step_desc = nullptr);
 
 hipError_t launch_dsa_topk(
     const float* scores,
@@ -89,7 +95,8 @@ hipError_t launch_dsa_topk(
     float* topk_scores_out = nullptr,
     std::uint32_t dcp_rank = 0u,
     std::uint32_t dcp_world = 1u,
-    std::uint32_t dcp_page_size = kDcpPageSize);
+    std::uint32_t dcp_page_size = kDcpPageSize,
+    const Mistral5StepDescriptor* step_desc = nullptr);
 
 hipError_t launch_sparse_mqa_attention(
     const bf16_t* q,
@@ -112,6 +119,7 @@ hipError_t launch_sparse_mqa_attention(
     float* partial_lse_f32 = nullptr,
     std::uint32_t dcp_rank = 0u,
     std::uint32_t dcp_world = 1u,
-    std::uint32_t dcp_page_size = kDcpPageSize);
+    std::uint32_t dcp_page_size = kDcpPageSize,
+    const Mistral5StepDescriptor* step_desc = nullptr);
 
 }

@@ -2,6 +2,7 @@
 
 #include <shelf/core/status.h>
 #include <shelf/models/mistral5/config.h>
+#include <shelf/models/mistral5/graph.h>
 #include <shelf/models/mistral5/residency.h>
 #include <shelf/models/mistral5/tp_team.h>
 #include <shelf/runtime/inference_backend.h>
@@ -26,6 +27,8 @@ struct BackendConfig {
     bool validate_qscales = true;
     DcpMode dcp_mode = DcpMode::Auto;
     std::uint32_t dcp_page_size = kDcpPageSize;
+    Mxfp8Mode mxfp8_mode = Mxfp8Mode::Auto;
+    GraphMode graph_mode = GraphMode::Auto;
 };
 
 class Executor {
@@ -43,17 +46,29 @@ public:
     std::uint32_t seq_len() const noexcept;
     const Mistral5Config& config() const noexcept;
     const Residency& residency() const noexcept { return *residency_; }
+    const Mistral5GraphCache& graph_cache() const noexcept { return *graph_cache_; }
     Status shutdown() noexcept;
 
 private:
     explicit Executor(std::unique_ptr<Residency> residency);
     Status validate_tokens(std::span<const std::int32_t> tokens) const;
-    Status forward_chunk(std::span<const std::int32_t> chunk, bool all_logits = false);
+    Status forward_chunk(
+        std::span<const std::int32_t> chunk,
+        bool all_logits = false,
+        bool include_argmax = false);
     Status run_rank_chunk(
-        std::uint32_t rank, std::uint32_t rows, std::uint32_t base_pos, bool all_logits = false);
+        std::uint32_t rank,
+        std::uint32_t rows,
+        std::uint32_t base_pos,
+        bool all_logits = false,
+        bool include_argmax = false,
+        bool capturing = false,
+        const Mistral5StepDescriptor* step_desc = nullptr,
+        bool dcp_sparse_topk = false);
 
     std::unique_ptr<Residency> residency_;
     std::unique_ptr<TpTeam> team_;
+    std::unique_ptr<Mistral5GraphCache> graph_cache_;
     bool shut_down_ = false;
 };
 

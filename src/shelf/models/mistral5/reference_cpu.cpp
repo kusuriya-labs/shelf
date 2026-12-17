@@ -3,6 +3,7 @@
 #include <shelf/quantization/exl3/exl3.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <shelf/quantization/mxfp4/mxfp4.h>
+#include <shelf/quantization/mxfp8/mxfp8.h>
 
 #include <algorithm>
 #include <cmath>
@@ -38,6 +39,20 @@ std::vector<float> decode_host_mat(const HostMatrix& m) {
     if (m.format == MatrixStorageFormat::Exl3Int8) {
         std::vector<float> out;
         (void)dequantize_exl3_matrix_cpu(m, out);
+        return out;
+    }
+    if (m.format == MatrixStorageFormat::Mxfp8G32) {
+        const auto view = m.mxfp8.view();
+        std::vector<float> padded(static_cast<std::size_t>(m.rows) * view.padded_k, 0.0f);
+        quantization::mxfp8::dequantize_mxfp8_native(view, padded.data());
+        if (view.padded_k == m.cols) return padded;
+        std::vector<float> out(static_cast<std::size_t>(m.rows) * m.cols, 0.0f);
+        for (std::uint32_t r = 0u; r < m.rows; ++r) {
+            std::memcpy(
+                out.data() + static_cast<std::size_t>(r) * m.cols,
+                padded.data() + static_cast<std::size_t>(r) * view.padded_k,
+                static_cast<std::size_t>(m.cols) * sizeof(float));
+        }
         return out;
     }
     const std::size_t n = static_cast<std::size_t>(m.rows) * m.cols;

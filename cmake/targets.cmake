@@ -24,6 +24,7 @@ add_library(shelf_quant_reference STATIC
     src/shelf/quantization/fp8/fp8_native.cpp
     src/shelf/quantization/mxfp4/mxfp4.cpp
     src/shelf/quantization/mxfp4/mxfp4_native.cpp
+    src/shelf/quantization/mxfp8/mxfp8.cpp
     src/shelf/quantization/exl3/exl3.cpp
     src/shelf/quantization/exl3/exl3_int8.cpp
 )
@@ -195,6 +196,7 @@ set(SHELF_OPTIMIZED_KERNEL_SOURCES
     src/shelf/kernels/optimized/linear/fp8_ptpc.hip
     src/shelf/kernels/optimized/linear/lm_head_int8.hip
     src/shelf/kernels/optimized/linear/mxfp4.hip
+    src/shelf/kernels/optimized/linear/mxfp8.hip
     src/shelf/kernels/optimized/linear/exl3_family/mul24/decode.hip
     src/shelf/kernels/optimized/linear/exl3_family/mul24/projection.hip
     src/shelf/kernels/optimized/linear/exl3_family/mul24/projection_prefill.hip
@@ -667,6 +669,7 @@ add_library(shelf_mistral5_model STATIC
     src/shelf/models/mistral5/dsa.hip
     src/shelf/models/mistral5/moe.hip
     src/shelf/models/mistral5/tp_team.hip
+    src/shelf/models/mistral5/graph.cpp
     src/shelf/models/mistral5/backend.cpp
     src/shelf/models/mistral5/reference_cpu.cpp
 )

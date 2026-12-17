@@ -5,6 +5,7 @@
 #include <shelf/models/mistral5/config.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <shelf/quantization/mxfp4/mxfp4_native.h>
+#include <shelf/quantization/mxfp8/mxfp8.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -36,6 +37,9 @@ struct HostMatrix {
     std::vector<std::int8_t> int8_codes;
     std::vector<std::uint16_t> int8_scales;
 
+    // OCP MXFP8 (1x32 UE8M0) GPU-native payload.
+    quantization::mxfp8::Mxfp8NativeHost mxfp8;
+
     std::uint32_t exl3_rate_x2() const noexcept {
         return 2u * exl3_ka + (exl3_half ? 1u : 0u);
     }
@@ -50,6 +54,10 @@ struct HostMatrix {
         if (format == MatrixStorageFormat::Int8W32) {
             return int8_codes.size() * sizeof(std::int8_t) +
                    int8_scales.size() * sizeof(std::uint16_t);
+        }
+        if (format == MatrixStorageFormat::Mxfp8G32) {
+            return mxfp8.codes.size() + mxfp8.scales.size() +
+                   (mxfp8.row_ref_exact ? mxfp8.row_ref.size() : 0u);
         }
         return bytes.size();
     }
@@ -190,6 +198,8 @@ struct CheckpointLoadStats {
     std::uint64_t exl3_linear_matrices_loaded = 0u;
     std::uint64_t exl3_expert_planes_loaded = 0u;
     std::uint64_t int8_w32_matrices_loaded = 0u;
+    std::uint64_t mxfp8_matrices_loaded = 0u;
+    std::uint64_t mxfp8_row_ref_exact_matrices = 0u;
     std::uint64_t bf16_matrices_loaded = 0u;
     std::uint64_t consumed_tensors = 0u;
     std::uint64_t unexpected_tensors = 0u;
@@ -213,6 +223,7 @@ struct LoadCheckpointOptions {
     bool retain_canonical_mxfp4 = false;
     bool build_native_mxfp4 = true;
     bool validate_qscales = true;
+    Mxfp8Mode mxfp8_mode = Mxfp8Mode::Auto;
     std::uint32_t num_threads = 0u;
 };
 

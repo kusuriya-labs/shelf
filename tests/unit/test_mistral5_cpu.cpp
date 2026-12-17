@@ -4,6 +4,7 @@
 #include <shelf/models/mistral5/backend.h>
 #include <shelf/models/mistral5/checkpoint.h>
 #include <shelf/models/mistral5/config.h>
+#include <shelf/models/mistral5/graph.h>
 #include <shelf/models/mistral5/reference_cpu.h>
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/quantization/exl3/exl3.h>
@@ -1862,6 +1863,276 @@ int main(int argc, char** argv) {
                 ctx.check(ws_c64.workspace_bytes < 512u * 1024u * 1024u,
                           "S3-F 262k-vocab & 1Mi DSA workspace stays memory-bounded (<512 MiB/rank at M=64)");
             }
+        }
+    }
+
+    // 7. Stage 3b: S3-A2 OCP MXFP8 Native-B Parity & VRAM Diff + S3-E Graph Cache & Hierarchical 4-GPU P2P Routing
+    {
+        // 7a. Mode parsers & defaults
+        ctx.check(parse_mxfp8_mode("auto").ok() && parse_mxfp8_mode("auto").value() == Mxfp8Mode::Auto, "parse_mxfp8_mode auto");
+        ctx.check(parse_mxfp8_mode("on").ok() && parse_mxfp8_mode("on").value() == Mxfp8Mode::On, "parse_mxfp8_mode on");
+        ctx.check(parse_mxfp8_mode("off").ok() && parse_mxfp8_mode("off").value() == Mxfp8Mode::Off, "parse_mxfp8_mode off");
+        ctx.check(!parse_mxfp8_mode("invalid").ok(), "parse_mxfp8_mode rejects invalid");
+        ctx.check(resolve_mxfp8_enabled(Mxfp8Mode::On), "Mxfp8Mode::On resolves true");
+        ctx.check(!resolve_mxfp8_enabled(Mxfp8Mode::Off), "Mxfp8Mode::Off resolves false");
+
+        ctx.check(parse_graph_mode("auto").ok() && parse_graph_mode("auto").value() == GraphMode::Auto, "parse_graph_mode auto");
+        ctx.check(parse_graph_mode("on").ok() && parse_graph_mode("on").value() == GraphMode::On, "parse_graph_mode on");
+        ctx.check(parse_graph_mode("off").ok() && parse_graph_mode("off").value() == GraphMode::Off, "parse_graph_mode off");
+        ctx.check(!parse_graph_mode("bogus").ok(), "parse_graph_mode rejects invalid");
+        ctx.check(resolve_graph_enabled(GraphMode::On, 1u, false), "graph enabled on TP=1");
+        ctx.check(resolve_graph_enabled(GraphMode::On, 2u, true), "graph enabled on TP=2 with P2P");
+        ctx.check(!resolve_graph_enabled(GraphMode::On, 2u, false), "graph disabled on TP=2 without P2P");
+        ctx.check(!resolve_graph_enabled(GraphMode::Off, 1u, true), "graph disabled when Off");
+
+        // 7b. Native-B (MXFP8=On) vs Native-A (MXFP8=Off) synthetic mini forward parity (TP=1 and TP=2)
+        TempDir td_mxfp8("shelf_m5_s3b_mxfp8");
+        write_synthetic_mini_checkpoint(td_mxfp8.path, false);
+        const std::vector<std::int32_t> tokens_short = {1, 7, 13};
+        const std::vector<std::int32_t> tokens_sparse = {1, 7, 13, 21, 5, 19};
+        std::vector<float> nat_b_tp1_logits;
+        for (const std::uint32_t tp : {1u, 2u}) {
+            std::vector<RankCheckpoint> nat_a;
+            std::vector<RankCheckpoint> nat_b;
+            std::uint64_t bytes_a = 0u;
+            std::uint64_t bytes_b = 0u;
+            for (std::uint32_t r = 0u; r < tp; ++r) {
+                LoadCheckpointOptions oa{};
+                oa.tp_size = tp;
+                oa.tp_rank = r;
+                oa.build_native_mxfp4 = true;
+                oa.validate_qscales = (r == 0u);
+                oa.mxfp8_mode = Mxfp8Mode::Off;
+                auto ca = load_rank_checkpoint(td_mxfp8.path.string(), oa);
+                ctx.check(ca.ok(), "S3-A2 Native-A load tp=" + std::to_string(tp));
+                if (ca.ok()) {
+                    ctx.check(ca.value().stats.mxfp8_matrices_loaded == 0u, "Native-A loads 0 MXFP8 matrices");
+                    for (const auto& b : ca.value().blocks) {
+                        bytes_a += b.attn.wq.device_bytes() + b.attn.wk.device_bytes() +
+                                   b.attn.wv.device_bytes() + b.attn.wo.device_bytes() +
+                                   b.attn.indexer.wq_b.device_bytes() +
+                                   b.dense_ffn.w1.device_bytes() + b.dense_ffn.w2.device_bytes() +
+                                   b.moe.shared_w1.device_bytes() + b.moe.shared_w2.device_bytes();
+                    }
+                    nat_a.push_back(ca.release());
+                }
+
+                LoadCheckpointOptions ob = oa;
+                ob.mxfp8_mode = Mxfp8Mode::On;
+                auto cb = load_rank_checkpoint(td_mxfp8.path.string(), ob);
+                ctx.check(cb.ok(), "S3-A2 Native-B load tp=" + std::to_string(tp));
+                if (cb.ok()) {
+                    ctx.check(cb.value().stats.mxfp8_matrices_loaded > 0u,
+                              "Native-B converts qscale_weight matrices to MXFP8 (tp=" + std::to_string(tp) + ")");
+                    for (const auto& b : cb.value().blocks) {
+                        bytes_b += b.attn.wq.device_bytes() + b.attn.wk.device_bytes() +
+                                   b.attn.wv.device_bytes() + b.attn.wo.device_bytes() +
+                                   b.attn.indexer.wq_b.device_bytes() +
+                                   b.dense_ffn.w1.device_bytes() + b.dense_ffn.w2.device_bytes() +
+                                   b.moe.shared_w1.device_bytes() + b.moe.shared_w2.device_bytes();
+                    }
+                    nat_b.push_back(cb.release());
+                }
+            }
+            ctx.check(bytes_b < bytes_a, "S3-A2 Native-B uses strictly less VRAM than Native-A");
+            if (nat_a.size() == tp && nat_b.size() == tp) {
+                auto check_pair = [&](const std::vector<std::int32_t>& toks,
+                                      const char* tag,
+                                      double max_kld,
+                                      double min_cos,
+                                      bool require_top1) {
+                    auto la = cpu_ref::forward_sharded_cpu(nat_a, toks, false, false);
+                    auto lb = cpu_ref::forward_sharded_cpu(nat_b, toks, false, false);
+                    ctx.check(la.ok() && lb.ok(),
+                              std::string("S3-A2 Native-A/B forward ") + tag + " tp=" + std::to_string(tp));
+                    if (!la.ok() || !lb.ok()) return;
+                    const auto& va = la.value();
+                    const auto& vb = lb.value();
+                    if (std::string(tag) == "sparse") {
+                        if (tp == 1u) {
+                            nat_b_tp1_logits = vb;
+                        } else if (nat_b_tp1_logits.size() == vb.size()) {
+                            float tp_diff = 0.0f;
+                            for (std::size_t i = 0u; i < vb.size(); ++i) {
+                                tp_diff = std::max(tp_diff, std::fabs(vb[i] - nat_b_tp1_logits[i]));
+                            }
+                            const auto t1 = std::distance(
+                                nat_b_tp1_logits.begin(),
+                                std::max_element(nat_b_tp1_logits.begin(), nat_b_tp1_logits.end()));
+                            const auto t2 = std::distance(vb.begin(), std::max_element(vb.begin(), vb.end()));
+                            ctx.check(tp_diff < 5e-2f && t1 == t2,
+                                      "S3-A2 Native-B TP=2 matches Native-B TP=1 (max_abs=" +
+                                          std::to_string(tp_diff) + ")");
+                        }
+                    }
+                    double ma = -1e30, mb = -1e30;
+                    double dot = 0.0, na = 0.0, nb = 0.0;
+                    for (std::size_t i = 0u; i < va.size(); ++i) {
+                        if (va[i] > ma) ma = va[i];
+                        if (vb[i] > mb) mb = vb[i];
+                        dot += static_cast<double>(va[i]) * static_cast<double>(vb[i]);
+                        na += static_cast<double>(va[i]) * static_cast<double>(va[i]);
+                        nb += static_cast<double>(vb[i]) * static_cast<double>(vb[i]);
+                    }
+                    const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+                    double sa = 0.0, sb = 0.0;
+                    for (std::size_t i = 0u; i < va.size(); ++i) {
+                        sa += std::exp(va[i] - ma);
+                        sb += std::exp(vb[i] - mb);
+                    }
+                    double kld = 0.0;
+                    for (std::size_t i = 0u; i < va.size(); ++i) {
+                        const double p = std::exp(va[i] - ma) / sa;
+                        const double q = std::exp(vb[i] - mb) / sb;
+                        if (p > 1e-15 && q > 1e-15) kld += p * std::log(p / q);
+                    }
+                    const auto top_a = std::distance(va.begin(), std::max_element(va.begin(), va.end()));
+                    const auto top_b = std::distance(vb.begin(), std::max_element(vb.begin(), vb.end()));
+                    ctx.check(kld < max_kld && cos_sim > min_cos,
+                              std::string("S3-A2 Native-B vs Native-A ") + tag + " parity (tp=" +
+                                  std::to_string(tp) + ", kld=" + std::to_string(kld) +
+                                  ", cos=" + std::to_string(cos_sim) + ")");
+                    if (require_top1) {
+                        ctx.check(top_a == top_b,
+                                  std::string("S3-A2 Native-B vs Native-A ") + tag +
+                                      " Top-1 greedy match (tp=" + std::to_string(tp) + ")");
+                    }
+                };
+                check_pair(tokens_short, "short", 5e-3, 0.995, true);
+                check_pair(tokens_sparse, "sparse", 5e-3, 0.99, false);
+            }
+        }
+
+        // 7c. Real 95B Native-B vs Native-A VRAM residency diff (-1.11 GiB main trunk, -1.18 GiB +MTP)
+        {
+            auto cfg_res = parse_config_json(build_real_72l_params_json());
+            ctx.check(cfg_res.ok(), "S3-A2 parse 95B config for Native-B VRAM diff");
+            if (cfg_res.ok()) {
+                Mistral5Config real95b = cfg_res.value();
+                real95b.quantization.quantize_attn_projections = true;
+                real95b.quantization.quantize_indexer_q_projection = true;
+                real95b.mtp.enabled = true;
+                real95b.mtp.n_layers = 1u;
+                real95b.mtp.depth = 3u;
+                real95b.mtp.is_moe = true;
+                real95b.mtp.shortcut_moe = true;
+                real95b.mtp.dsa = real95b.dsa;
+                real95b.mtp.dsa.fp8_kv_cache = false;
+
+                constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+                auto tp1 = plan_tp_sharding(real95b, 1u, 0u);
+                ctx.check(tp1.ok(), "S3-A2 95B TP=1 plan");
+                if (tp1.ok()) {
+                    const auto nat_a_main = estimate_rank_vram_breakdown(
+                        real95b, tp1.value(), 2048u, 64u, false, DcpMode::Off, 1u, false, kDcpPageSize, Mxfp8Mode::Off);
+                    const auto nat_b_main = estimate_rank_vram_breakdown(
+                        real95b, tp1.value(), 2048u, 64u, false, DcpMode::Off, 1u, false, kDcpPageSize, Mxfp8Mode::On);
+                    const double main_saved_gib =
+                        static_cast<double>(nat_a_main.weight_bytes - nat_b_main.weight_bytes) / kGiB;
+                    ctx.check(nat_b_main.mxfp8_enabled && !nat_a_main.mxfp8_enabled, "Native-B flag reflected");
+                    ctx.check(std::fabs(main_saved_gib - 1.1125) < 0.02,
+                              "S3-A2 95B main trunk Native-B saves ~1.11 GiB (got " + std::to_string(main_saved_gib) + ")");
+
+                    const auto nat_a_mtp = estimate_rank_vram_breakdown(
+                        real95b, tp1.value(), 2048u, 64u, false, DcpMode::Off, 1u, true, kDcpPageSize, Mxfp8Mode::Off);
+                    const auto nat_b_mtp = estimate_rank_vram_breakdown(
+                        real95b, tp1.value(), 2048u, 64u, false, DcpMode::Off, 1u, true, kDcpPageSize, Mxfp8Mode::On);
+                    const double mtp_saved_gib =
+                        static_cast<double>(nat_a_mtp.weight_bytes - nat_b_mtp.weight_bytes) / kGiB;
+                    ctx.check(std::fabs(mtp_saved_gib - 1.1769) < 0.02,
+                              "S3-A2 95B (+MTP) Native-B saves ~1.18 GiB (got " + std::to_string(mtp_saved_gib) + ")");
+                }
+            }
+        }
+
+        // 7d. S3-E Mistral5StepDescriptor, Mistral5GraphKey & Mistral5GraphCache lifecycle safety
+        {
+            const auto dcp_plan = plan_dcp_sharding(4u, 2u, 4096u, DcpMode::On, 16u);
+            ctx.check(dcp_plan.ok(), "S3-E dcp plan for descriptor test");
+            const std::array<std::int32_t, 4u> toks = {11, 22, 33, 44};
+            const auto desc1 = make_step_descriptor(
+                std::span<const std::int32_t>(toks.data(), 1u), 100u, dcp_plan.value(), 2048u, kGraphModeArgmaxBit);
+            ctx.check(desc1.base_pos == 100u && desc1.seq_len == 101u && desc1.active_batch == 1u &&
+                          desc1.dsa_need_topk == 0u && desc1.token_ids[0] == 11,
+                      "S3-E T=1 short-ctx descriptor fields");
+            ctx.check(desc1.dcp_owned_tokens == dcp_local_valid_len(101u, 2u, 4u, 16u),
+                      "S3-E T=1 descriptor dcp_owned_tokens matches exact formula");
+
+            const auto desc4 = make_step_descriptor(
+                std::span<const std::int32_t>(toks.data(), 4u), 2048u, dcp_plan.value(), 2048u,
+                kGraphModeAllLogitsBit | kGraphModeDcpSparseTopkBit);
+            ctx.check(desc4.base_pos == 2048u && desc4.seq_len == 2052u && desc4.active_batch == 4u &&
+                          desc4.dsa_need_topk == 1u && desc4.token_ids[3] == 44,
+                      "S3-E T=4 Verify-ready long-ctx descriptor fields");
+
+            const auto k1 = make_graph_key(1u, false, true, true, false);
+            const auto k2 = make_graph_key(1u, false, true, true, true);
+            const auto k3 = make_graph_key(4u, true, false, true, true);
+            ctx.check(!(k1 == k2) && !(k2 == k3) && !(k1 == k3),
+                      "S3-E graph keys distinguish rows, mode bits, and DCP sparse topk transition");
+
+            Mistral5GraphCache cache;
+            ctx.check(cache.size() == 0u && !cache.is_capture_disabled(), "graph cache starts empty");
+            Mistral5GraphEntry e1{};
+            e1.key = k1;
+            e1.tp_size = 2u;
+            cache.insert(std::move(e1));
+            ctx.check(cache.size() == 1u && cache.captures() == 1u && cache.find(k1) != nullptr &&
+                          cache.find(k2) == nullptr,
+                      "graph cache insert/find works");
+            Mistral5GraphEntry e1_dup{};
+            e1_dup.key = k1;
+            e1_dup.tp_size = 2u;
+            cache.insert(std::move(e1_dup));
+            ctx.check(cache.size() == 1u && cache.captures() == 2u, "graph cache replaces existing key cleanly");
+            cache.record_replay();
+            cache.record_fallback();
+            cache.disable_capture();
+            ctx.check(cache.replays() == 1u && cache.fallbacks() == 1u && cache.is_capture_disabled(),
+                      "graph cache stats and disable_capture");
+            ctx.check(cache.invalidate_and_destroy().ok() && cache.size() == 0u,
+                      "graph cache invalidate_and_destroy cleans up safely");
+        }
+
+        // 7e. S3-E Hierarchical 4-GPU BAR1 P2P Switch Topology Routing
+        {
+            // Canonical rocm-dev topology: sw0=[0,1], sw1=[2,3]
+            const std::array<std::string, 4u> paths_01_23 = {
+                "/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.0/0000:02:00.0/0000:03:00.0",
+                "/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.0/0000:02:08.0/0000:04:00.0",
+                "/sys/devices/pci0000:80/0000:80:01.1/0000:81:00.0/0000:82:00.0/0000:83:00.0",
+                "/sys/devices/pci0000:80/0000:80:01.1/0000:81:00.0/0000:82:08.0/0000:84:00.0",
+            };
+            const auto t0 = resolve_switch_topology_4(paths_01_23);
+            ctx.check(t0.symmetric, "S3-E sw0=[0,1] sw1=[2,3] detected as symmetric");
+            ctx.check(t0.intra[0] == 1u && t0.intra[1] == 0u && t0.intra[2] == 3u && t0.intra[3] == 2u,
+                      "S3-E sw0=[0,1] sw1=[2,3] intra-switch pairing");
+            ctx.check(t0.cross[0] == 2u && t0.cross[2] == 0u && t0.cross[1] == 3u && t0.cross[3] == 1u,
+                      "S3-E sw0=[0,1] sw1=[2,3] cross-switch pairing");
+            ctx.check(t0.half_owner[0] == t0.half_owner[t0.cross[0]] &&
+                          t0.half_owner[0] != t0.half_owner[t0.intra[0]],
+                      "S3-E half ownership aligns across cross-switch links and splits intra-switch");
+
+            // Permuted device ordering: sw0=[0,2], sw1=[1,3]
+            const std::array<std::string, 4u> paths_02_13 = {
+                paths_01_23[0], paths_01_23[2], paths_01_23[1], paths_01_23[3]};
+            const auto t1 = resolve_switch_topology_4(paths_02_13);
+            ctx.check(t1.symmetric && t1.intra[0] == 2u && t1.intra[2] == 0u &&
+                          t1.intra[1] == 3u && t1.intra[3] == 1u,
+                      "S3-E permuted sw0=[0,2] sw1=[1,3] intra-switch pairing");
+            for (std::uint32_t r = 0u; r < 4u; ++r) {
+                ctx.check(t1.intra[t1.intra[r]] == r && t1.cross[t1.cross[r]] == r &&
+                              t1.switch_id[r] == t1.switch_id[t1.intra[r]] &&
+                              t1.switch_id[r] != t1.switch_id[t1.cross[r]] &&
+                              t1.half_owner[r] == t1.half_owner[t1.cross[r]] &&
+                              t1.half_owner[r] != t1.half_owner[t1.intra[r]],
+                          "S3-E permuted topology algebraic invariants for rank " + std::to_string(r));
+            }
+
+            // Empty/asymmetric fallback still yields valid bijection pairing
+            const auto t_empty = resolve_switch_topology_4({"", "", "", ""});
+            ctx.check(!t_empty.symmetric && t_empty.intra[0] == 1u && t_empty.cross[0] == 2u,
+                      "S3-E empty sysfs falls back safely to deterministic (0,1)/(2,3) pairing");
         }
     }
 

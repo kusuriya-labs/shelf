@@ -2,6 +2,7 @@
 
 #include <shelf/quantization/exl3/exl3.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
+#include <shelf/quantization/mxfp8/mxfp8.h>
 
 #include <nlohmann/json.hpp>
 
@@ -608,6 +609,8 @@ Result<HostMatrix> load_linear_matrix_slice(
         return r;
     }
     const std::string wname = prefix + ".weight";
+    const std::string qscale_name = prefix + ".qscale_weight";
+    const bool has_qscale = index.has_tensor(qscale_name);
     Status qst = maybe_validate_qscale(
         index, options, cfg, wname, expected_rows, expected_cols, stats, consumed);
     if (!qst.ok()) return qst;
@@ -615,8 +618,78 @@ Result<HostMatrix> load_linear_matrix_slice(
         index, wname, expected_rows, expected_cols,
         row_offset, row_count, col_offset, col_count, consumed);
     if (!r.ok()) return r.status();
+
+    HostMatrix mat = r.release();
+    const bool convert_mxfp8 =
+        has_qscale &&
+        mat.dtype == io::SType::BF16 &&
+        resolve_mxfp8_enabled(options.mxfp8_mode) &&
+        ((col_count % quantization::mxfp8::kMxfp8GroupElements) == 0u) &&
+        ((col_offset % quantization::mxfp8::kMxfp8GroupElements) == 0u);
+    if (convert_mxfp8) {
+        std::vector<float> qscale_slice;
+        const std::uint32_t local_blocks = col_count / quantization::mxfp8::kMxfp8GroupElements;
+        const std::uint32_t full_blocks = expected_cols / quantization::mxfp8::kMxfp8GroupElements;
+        const std::uint32_t block_offset = col_offset / quantization::mxfp8::kMxfp8GroupElements;
+        auto qspec = index.tensor_spec(qscale_name);
+        if (qspec.ok() && qspec.value().dtype == io::SType::F32 &&
+            qspec.value().shape.size() == 2u &&
+            qspec.value().shape[0] == expected_rows &&
+            qspec.value().shape[1] == full_blocks) {
+            std::size_t qbytes = 0u;
+            auto qdata = index.tensor_data(qscale_name, qbytes);
+            if (qdata.ok() && qbytes >= static_cast<std::size_t>(expected_rows) * full_blocks * sizeof(float)) {
+                const auto* qsrc = static_cast<const std::uint8_t*>(qdata.value());
+                qscale_slice.resize(static_cast<std::size_t>(row_count) * local_blocks);
+                for (std::uint32_t row = 0u; row < row_count; ++row) {
+                    const std::size_t src_elem =
+                        static_cast<std::size_t>(row_offset + row) * full_blocks + block_offset;
+                    std::memcpy(
+                        qscale_slice.data() + static_cast<std::size_t>(row) * local_blocks,
+                        qsrc + src_elem * sizeof(float),
+                        static_cast<std::size_t>(local_blocks) * sizeof(float));
+                }
+            }
+        }
+
+        std::vector<std::uint8_t> can_codes(static_cast<std::size_t>(row_count) * col_count);
+        std::vector<std::uint8_t> can_scales(static_cast<std::size_t>(row_count) * local_blocks);
+        quantization::mxfp8::bf16_to_mxfp8_g32(
+            reinterpret_cast<const std::uint16_t*>(mat.bytes.data()),
+            col_count, row_count, col_count, col_count,
+            qscale_slice.empty() ? nullptr : qscale_slice.data(),
+            local_blocks,
+            can_codes.data(), can_scales.data());
+
+        quantization::mxfp8::Mxfp8CanonicalView cv{};
+        cv.batch = 1u;
+        cv.n = row_count;
+        cv.padded_k = col_count;
+        cv.codes = can_codes.data();
+        cv.codes_bytes = can_codes.size();
+        cv.scales = can_scales.data();
+        cv.scales_bytes = can_scales.size();
+
+        quantization::mxfp8::Mxfp8NativeHost native{};
+        if (!quantization::mxfp8::preshuffle_mxfp8_native(cv, native)) {
+            return Status::invalid_state(
+                ("mistral5: preshuffle_mxfp8_native failed for " + wname).c_str(),
+                __FILE__, __LINE__);
+        }
+        mat.format = MatrixStorageFormat::Mxfp8G32;
+        mat.dtype = io::SType::U8;
+        mat.mxfp8 = std::move(native);
+        mat.bytes.clear();
+        mat.bytes.shrink_to_fit();
+        ++stats.mxfp8_matrices_loaded;
+        if (mat.mxfp8.row_ref_exact) {
+            ++stats.mxfp8_row_ref_exact_matrices;
+        }
+        return mat;
+    }
+
     ++stats.bf16_matrices_loaded;
-    return r;
+    return mat;
 }
 
 Result<Mxfp4ExpertPlaneHost> load_mxfp4_expert_plane(

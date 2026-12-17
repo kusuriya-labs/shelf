@@ -42,6 +42,19 @@ enum class MatrixStorageFormat : std::uint8_t {
     Bf16 = 0u,
     Exl3Int8 = 1u,
     Int8W32 = 2u,
+    Mxfp8G32 = 3u,
+};
+
+enum class Mxfp8Mode : std::uint8_t {
+    Auto = 0u,
+    On = 1u,
+    Off = 2u,
+};
+
+enum class GraphMode : std::uint8_t {
+    Auto = 0u,
+    On = 1u,
+    Off = 2u,
 };
 
 enum class DcpMode : std::uint8_t {
@@ -320,5 +333,9 @@ Result<DcpPagePlan> plan_dcp_sharding(
     DcpMode dcp_mode = DcpMode::Auto,
     std::uint32_t page_size = kDcpPageSize);
 Result<DcpMode> parse_dcp_mode(const std::string& text);
+Result<Mxfp8Mode> parse_mxfp8_mode(const std::string& text);
+Result<GraphMode> parse_graph_mode(const std::string& text);
+bool resolve_mxfp8_enabled(Mxfp8Mode mode) noexcept;
+bool resolve_graph_enabled(GraphMode mode, std::uint32_t tp_size, bool p2p_enabled) noexcept;
 
 }

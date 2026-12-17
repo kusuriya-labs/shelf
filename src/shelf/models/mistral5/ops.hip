@@ -4,6 +4,7 @@
 #include <shelf/kernels/optimized/linear/bf16.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/kernels/optimized/linear/lm_head_int8.h>
+#include <shelf/kernels/optimized/linear/mxfp8.h>
 
 #include <algorithm>
 #include <cmath>
@@ -700,6 +701,23 @@ hipError_t launch_linear_matrix(
             output, mat.rows,
             output_f32 ? kernel::Int8W32GemmOutputDType::F32 : kernel::Int8W32GemmOutputDType::BF16,
             rows, mat.rows, mat.cols, stream, rows > 16u);
+    }
+    if (mat.format == MatrixStorageFormat::Mxfp8G32) {
+        if (mat.mxfp8_codes == nullptr || mat.mxfp8_scales == nullptr) {
+            return hipErrorInvalidValue;
+        }
+        if (rows > 4u && (ws.mxfp8_act_codes == nullptr || ws.mxfp8_act_scales == nullptr ||
+                          mat.mxfp8_padded_cols > ws.mxfp8_max_k)) {
+            return hipErrorInvalidValue;
+        }
+        return kernel::launch_linear_mxfp8_bf16(
+            mat.mxfp8_codes, mat.mxfp8_scales,
+            mat.mxfp8_row_ref_exact ? mat.mxfp8_row_ref : nullptr,
+            input, ws.mxfp8_act_codes, ws.mxfp8_act_scales,
+            output,
+            output_f32 ? kernel::Mxfp8GemmOutputDType::F32 : kernel::Mxfp8GemmOutputDType::BF16,
+            rows, mat.rows, mat.cols, mat.mxfp8_padded_cols,
+            mat.mxfp8_scale_stride_bytes, mat.cols, mat.rows, stream);
     }
     if (mat.format == MatrixStorageFormat::Exl3Int8) {
         const std::uint32_t k = mat.exl3_padded_cols;

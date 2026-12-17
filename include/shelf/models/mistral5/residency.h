@@ -6,6 +6,7 @@
 #include <shelf/core/status.h>
 #include <shelf/models/mistral5/checkpoint.h>
 #include <shelf/models/mistral5/config.h>
+#include <shelf/models/mistral5/graph.h>
 
 #include <hip/hip_runtime.h>
 
@@ -45,6 +46,15 @@ struct DeviceMatrix {
     // INT8-W32 device pointers.
     std::int8_t* int8_codes = nullptr;
     fp16_t* int8_scales = nullptr;
+
+    // OCP MXFP8 (1x32 UE8M0) GPU-native device pointers.
+    std::uint32_t mxfp8_padded_rows = 0u;
+    std::uint32_t mxfp8_padded_cols = 0u;
+    std::uint32_t mxfp8_scale_stride_bytes = 0u;
+    bool mxfp8_row_ref_exact = false;
+    std::uint8_t* mxfp8_codes = nullptr;
+    std::uint8_t* mxfp8_scales = nullptr;
+    std::uint8_t* mxfp8_row_ref = nullptr;
 };
 
 struct DeviceVector {
@@ -286,6 +296,11 @@ struct RankWorkspace {
     std::uint32_t exl3_max_k = 0u;
     std::size_t exl3_yprime_floats = 0u;
 
+    std::uint8_t* mxfp8_act_codes = nullptr;
+    std::uint8_t* mxfp8_act_scales = nullptr;
+    std::uint32_t mxfp8_max_k = 0u;
+
+    Mistral5StepDescriptor* step_desc = nullptr;
     std::int32_t* token_ids = nullptr;
     bf16_t* final_hidden = nullptr;
     float* logits_f32 = nullptr;
@@ -318,6 +333,8 @@ struct ResidencyOptions {
     bool validate_qscales = true;
     DcpMode dcp_mode = DcpMode::Auto;
     std::uint32_t dcp_page_size = kDcpPageSize;
+    Mxfp8Mode mxfp8_mode = Mxfp8Mode::Auto;
+    GraphMode graph_mode = GraphMode::Auto;
 };
 
 struct Residency {
@@ -325,15 +342,32 @@ struct Residency {
     std::uint32_t tp_size = 1u;
     bool dcp_enabled = false;
     std::uint32_t dcp_page_size = kDcpPageSize;
+    Mxfp8Mode mxfp8_mode = Mxfp8Mode::Auto;
+    bool mxfp8_enabled = false;
+    GraphMode graph_mode = GraphMode::Auto;
+    bool graph_enabled = false;
+    Mistral5SwitchTopology4 switch_topology{};
     std::vector<RankResidency> ranks;
     bool p2p_enabled = false;
+    std::size_t p2p_comm_slot_elems = 0u;
     std::vector<bf16_t*> p2p_comm_bufs;
+    std::vector<bf16_t*> p2p_hier_bufs;
+    std::vector<std::uint32_t*> p2p_signal_flags;
+    std::vector<std::uint32_t*> p2p_epoch_counters;
     std::vector<bf16_t*> host_reduce_staging;
 
     // S3-F DCP cross-rank staging buffers (allocated when dcp_enabled).
+    std::size_t dcp_p2p_q_slot_elems = 0u;
+    std::size_t dcp_p2p_o_slot_elems = 0u;
+    std::size_t dcp_p2p_lse_slot_elems = 0u;
+    std::size_t dcp_p2p_topk_slot_elems = 0u;
+    std::size_t dcp_p2p_topk_rows_slot = 0u;
     std::vector<bf16_t*> dcp_p2p_q_bufs;
     std::vector<float*> dcp_p2p_o_bufs;
     std::vector<float*> dcp_p2p_lse_bufs;
+    std::vector<float*> dcp_p2p_topk_scores;
+    std::vector<std::int32_t*> dcp_p2p_topk_pos;
+    std::vector<std::uint32_t*> dcp_p2p_topk_counts;
     std::vector<bf16_t*> dcp_host_q_staging;
     std::vector<float*> dcp_host_o_staging;
     std::vector<float*> dcp_host_lse_staging;
@@ -366,6 +400,8 @@ struct RankVramBreakdown {
     std::uint32_t dcp_world = 1u;
     std::uint32_t local_max_seq_len = 0u;
     std::uint32_t num_concurrent_requests = 1u;
+    bool mxfp8_enabled = false;
+    std::size_t mxfp8_vram_saved_bytes = 0u;
 };
 
 RankVramBreakdown estimate_rank_vram_breakdown(
@@ -377,7 +413,8 @@ RankVramBreakdown estimate_rank_vram_breakdown(
     DcpMode dcp_mode = DcpMode::Auto,
     std::uint32_t num_concurrent_requests = 1u,
     bool include_mtp_kv = false,
-    std::uint32_t dcp_page_size = kDcpPageSize);
+    std::uint32_t dcp_page_size = kDcpPageSize,
+    Mxfp8Mode mxfp8_mode = Mxfp8Mode::Auto);
 
 std::size_t estimate_rank_vram_bytes(
     const Mistral5Config& config,
@@ -386,6 +423,7 @@ std::size_t estimate_rank_vram_bytes(
     std::uint32_t max_batch_rows,
     bool force_bf16_kv,
     DcpMode dcp_mode = DcpMode::Auto,
-    std::uint32_t num_concurrent_requests = 1u);
+    std::uint32_t num_concurrent_requests = 1u,
+    Mxfp8Mode mxfp8_mode = Mxfp8Mode::Auto);
 
 }

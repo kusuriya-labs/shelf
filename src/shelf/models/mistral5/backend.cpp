@@ -268,7 +268,8 @@ std::int32_t sample_logits_cpu(
 
 Executor::Executor(std::unique_ptr<Residency> residency)
     : residency_(std::move(residency)),
-      team_(std::make_unique<TpTeam>(*residency_)) {}
+      team_(std::make_unique<TpTeam>(*residency_)),
+      graph_cache_(std::make_unique<Mistral5GraphCache>()) {}
 
 Executor::~Executor() {
     (void)shutdown();
@@ -300,17 +301,30 @@ const Mistral5Config& Executor::config() const noexcept {
 Status Executor::shutdown() noexcept {
     if (shut_down_) return Status::make_ok();
     shut_down_ = true;
+    Status first_err = Status::make_ok();
+    if (graph_cache_ != nullptr) {
+        const Status gst = graph_cache_->invalidate_and_destroy();
+        if (!gst.ok() && first_err.ok()) first_err = gst;
+        graph_cache_.reset();
+    }
     team_.reset();
     if (residency_ != nullptr) {
         const Status st = residency_->shutdown();
+        if (!st.ok() && first_err.ok()) first_err = st;
         residency_.reset();
-        return st;
     }
-    return Status::make_ok();
+    return first_err;
 }
 
 Status Executor::run_rank_chunk(
-    std::uint32_t rank, std::uint32_t rows, std::uint32_t base_pos, bool all_logits) {
+    std::uint32_t rank,
+    std::uint32_t rows,
+    std::uint32_t base_pos,
+    bool all_logits,
+    bool include_argmax,
+    bool capturing,
+    const Mistral5StepDescriptor* step_desc,
+    bool dcp_sparse_topk) {
     const Mistral5Config& cfg = residency_->config;
     RankResidency& rr = residency_->ranks[rank];
     const TpShardPlan& tp = rr.tp;
@@ -319,20 +333,22 @@ Status Executor::run_rank_chunk(
     hipStream_t stream = rr.stream;
     const std::uint32_t D = cfg.dim;
     const std::uint32_t S = cfg.num_streams();
+    team_->reset_p2p_cursors(rank);
 
+    const std::int32_t* tok_ptr = (step_desc != nullptr) ? step_desc->token_ids : ws.token_ids;
     Status st = Status::make_ok();
     if (rr.weights.tok_embeddings.format == MatrixStorageFormat::Int8W32) {
         st = hip_check(
             launch_embed_int8_w32_replicate(
                 rr.weights.tok_embeddings.int8_codes,
                 rr.weights.tok_embeddings.int8_scales,
-                ws.token_ids, ws.residual_streams, rows, D, S, stream),
+                tok_ptr, ws.residual_streams, rows, D, S, stream),
             "mistral5: embed_int8_w32_replicate", __FILE__, __LINE__);
     } else {
         st = hip_check(
             launch_embed_replicate(
                 static_cast<const bf16_t*>(rr.weights.tok_embeddings.data),
-                ws.token_ids, ws.residual_streams, rows, D, S, stream),
+                tok_ptr, ws.residual_streams, rows, D, S, stream),
             "mistral5: embed_replicate", __FILE__, __LINE__);
     }
     if (!st.ok()) return st;
@@ -556,13 +572,13 @@ Status Executor::run_rank_chunk(
             if (state.fp8_kv_cache) {
                 st = hip_check(launch_kv_write_fp8(
                     ws.attn_k, ws.attn_v, state.mqa_kv_fp8[ai], base_pos, rows,
-                    tp.local_attn_kv_heads, stream, dcp_rank, dcp_world, dcp_page),
+                    tp.local_attn_kv_heads, stream, dcp_rank, dcp_world, dcp_page, step_desc),
                     "mistral5: kv_write_fp8", __FILE__, __LINE__);
             } else {
                 st = hip_check(launch_kv_write_bf16(
                     ws.attn_k, ws.attn_v, state.mqa_k_bf16[ai], state.mqa_v_bf16[ai],
                     base_pos, rows, tp.local_attn_kv_heads, cfg.head_dim, stream,
-                    dcp_rank, dcp_world, dcp_page),
+                    dcp_rank, dcp_world, dcp_page, step_desc),
                     "mistral5: kv_write_bf16", __FILE__, __LINE__);
             }
             if (!st.ok()) return st;
@@ -597,17 +613,17 @@ Status Executor::run_rank_chunk(
                 if (state.fp8_indexer) {
                     st = hip_check(launch_dsa_k_write_fp8(
                         ws.dsa_k_normed, state.dsa_k_fp8[ai], state.dsa_k_fp8_scales[ai],
-                        base_pos, rows, cfg.dsa.head_dim, stream, dcp_rank, dcp_world, dcp_page),
+                        base_pos, rows, cfg.dsa.head_dim, stream, dcp_rank, dcp_world, dcp_page, step_desc),
                         "mistral5: dsa_k_write_fp8", __FILE__, __LINE__);
                 } else {
                     st = hip_check(launch_dsa_k_write_bf16(
                         ws.dsa_k_normed, state.dsa_k_bf16[ai], base_pos, rows,
-                        cfg.dsa.head_dim, stream, dcp_rank, dcp_world, dcp_page),
+                        cfg.dsa.head_dim, stream, dcp_rank, dcp_world, dcp_page, step_desc),
                         "mistral5: dsa_k_write_bf16", __FILE__, __LINE__);
                 }
                 if (!st.ok()) return st;
 
-                const bool need_topk_select = !state.dcp.enabled || (base_pos + rows > topk);
+                const bool need_topk_select = !state.dcp.enabled || dcp_sparse_topk;
                 if (need_topk_select) {
                     const std::uint32_t score_chunk = std::max(1u, ws.dsa_score_rows);
                     for (std::uint32_t r0 = 0u; r0 < rows; r0 += score_chunk) {
@@ -622,7 +638,7 @@ Status Executor::run_rank_chunk(
                                 state.fp8_indexer,
                                 ws.dsa_scores, base_pos + r0, r_cnt, base_pos + rows,
                                 ws.dsa_score_stride, cfg.dsa.n_heads, cfg.dsa.head_dim, stream,
-                                dcp_rank, dcp_world, dcp_page),
+                                dcp_rank, dcp_world, dcp_page, step_desc),
                             "mistral5: dsa_scores", __FILE__, __LINE__);
                         if (!st.ok()) return st;
 
@@ -634,7 +650,7 @@ Status Executor::run_rank_chunk(
                                 (state.dcp.enabled ? ws.dcp_local_topk_counts : ws.dsa_topk_counts) + r0,
                                 base_pos + r0, r_cnt, ws.dsa_score_stride, topk, stream,
                                 state.dcp.enabled ? (ws.dcp_local_topk_scores + static_cast<std::size_t>(r0) * topk) : nullptr,
-                                dcp_rank, dcp_world, dcp_page),
+                                dcp_rank, dcp_world, dcp_page, step_desc),
                             "mistral5: dsa_topk", __FILE__, __LINE__);
                         if (!st.ok()) return st;
                     }
@@ -666,7 +682,7 @@ Status Executor::run_rank_chunk(
                         dcp_use_owned_topk,
                         nullptr, base_pos, rows, topk,
                         cfg.n_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
-                        ws.dcp_partial_o, ws.dcp_partial_lse, dcp_rank, dcp_world, dcp_page),
+                        ws.dcp_partial_o, ws.dcp_partial_lse, dcp_rank, dcp_world, dcp_page, step_desc),
                     "mistral5: dcp sparse_mqa_attention_partial", __FILE__, __LINE__);
                 if (!st.ok()) return st;
 
@@ -686,7 +702,8 @@ Status Executor::run_rank_chunk(
                         a.has_indexer ? ws.dsa_topk_counts : nullptr,
                         a.has_indexer,
                         ws.attn_out, base_pos, rows, topk,
-                        tp.local_attn_heads, tp.local_attn_kv_heads, cfg.head_dim, stream),
+                        tp.local_attn_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
+                        nullptr, nullptr, 0u, 1u, kDcpPageSize, step_desc),
                     "mistral5: sparse_mqa_attention", __FILE__, __LINE__);
                 if (!st.ok()) return st;
             }
@@ -794,8 +811,10 @@ Status Executor::run_rank_chunk(
             if (!st.ok()) return st;
 
             // S3-D: Overlap tiny latent[768] (1.5 KiB/tok) Routed AllReduce with Shared Expert
-            // (w1 -> Clamped SqReLU -> w2) on rr.aux_stream using strict event synchronization.
-            const bool overlap_shared = (rr.aux_stream != nullptr && rr.aux_start_ev != nullptr && rr.aux_done_ev != nullptr);
+            // (w1 -> Clamped SqReLU -> w2) on rr.aux_stream using strict event synchronization
+            // (disabled during HIP Graph capture to guarantee single-stream graph reliability).
+            const bool overlap_shared =
+                !capturing && (rr.aux_stream != nullptr && rr.aux_start_ev != nullptr && rr.aux_done_ev != nullptr);
             hipStream_t shared_stream = overlap_shared ? rr.aux_stream : stream;
             if (overlap_shared) {
                 st = hip_check(hipEventRecord(rr.aux_start_ev, stream), "mistral5: aux_start record", __FILE__, __LINE__);
@@ -873,13 +892,143 @@ Status Executor::run_rank_chunk(
         "mistral5: lm_head", __FILE__, __LINE__);
     if (!st.ok()) return st;
 
-    rr.state.seq_len = base_pos + rows;
+    if (include_argmax && !all_logits) {
+        st = hip_check(
+            launch_argmax_f32(
+                ws.logits_f32, ws.tp_argmax_vals, ws.tp_argmax_ids,
+                1u, tp.local_vocab_size, tp.vocab_offset, stream),
+            "mistral5: argmax", __FILE__, __LINE__);
+        if (!st.ok()) return st;
+    }
     return Status::make_ok();
 }
 
-Status Executor::forward_chunk(std::span<const std::int32_t> chunk, bool all_logits) {
+Status Executor::forward_chunk(
+    std::span<const std::int32_t> chunk,
+    bool all_logits,
+    bool include_argmax) {
     const std::uint32_t rows = static_cast<std::uint32_t>(chunk.size());
     const std::uint32_t base_pos = residency_->ranks[0].state.seq_len;
+    const std::uint32_t topk = std::min(
+        residency_->config.dsa.topk, residency_->ranks[0].state.max_seq_len);
+    const bool dcp_sparse_topk = residency_->dcp_enabled && (base_pos + rows > topk);
+
+    const bool can_graph =
+        residency_->graph_enabled &&
+        graph_cache_ != nullptr &&
+        !graph_cache_->is_capture_disabled() &&
+        rows >= 1u &&
+        rows <= kMistral5GraphMaxRows &&
+        (!all_logits || rows <= residency_->ranks[0].ws.logits_max_rows) &&
+        !(residency_->tp_size > 1u && !residency_->p2p_enabled);
+
+    if (can_graph) {
+        const Mistral5GraphKey key = make_graph_key(
+            rows, all_logits, include_argmax, residency_->dcp_enabled, dcp_sparse_topk);
+        Mistral5GraphEntry* entry = graph_cache_->find(key);
+        if (entry != nullptr) {
+            Status replay_st = team_->run([&](std::uint32_t rank) -> Status {
+                RankResidency& rr = residency_->ranks[rank];
+                const Mistral5StepDescriptor host_desc =
+                    make_step_descriptor(chunk, base_pos, rr.dcp, topk, key.graph_mode);
+                Status st = hip_check(
+                    hipMemcpyAsync(rr.ws.step_desc, &host_desc, sizeof(Mistral5StepDescriptor),
+                                   hipMemcpyHostToDevice, rr.stream),
+                    "mistral5: graph H2D step_desc", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(
+                    hipGraphLaunch(entry->exec[rank], rr.stream),
+                    "mistral5: hipGraphLaunch replay", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                rr.state.seq_len = base_pos + rows;
+                return Status::make_ok();
+            });
+            if (!replay_st.ok()) return replay_st;
+            ++entry->launches;
+            graph_cache_->record_replay();
+            return Status::make_ok();
+        }
+
+        // Capture full 44-block decode/verify graph per TP rank.
+        std::array<hipGraphExec_t, kMaxTpRanks> cap_exec{};
+        std::array<int, kMaxTpRanks> cap_devs{};
+        std::array<bool, kMaxTpRanks> cap_ok{};
+        Status cap_run = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            cap_devs[rank] = rr.device_id;
+            const hipError_t berr = hipStreamBeginCapture(rr.stream, hipStreamCaptureModeThreadLocal);
+            if (berr != hipSuccess) {
+                (void)hipGetLastError();
+                return Status::make_ok();
+            }
+            Status rst = run_rank_chunk(
+                rank, rows, base_pos, all_logits, include_argmax,
+                true, rr.ws.step_desc, dcp_sparse_topk);
+            hipGraph_t graph = nullptr;
+            const hipError_t eerr = hipStreamEndCapture(rr.stream, &graph);
+            if (!rst.ok() || eerr != hipSuccess || graph == nullptr) {
+                if (graph != nullptr) (void)hipGraphDestroy(graph);
+                (void)hipGetLastError();
+                return Status::make_ok();
+            }
+            hipGraphExec_t exec = nullptr;
+            const hipError_t ierr = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+            (void)hipGraphDestroy(graph);
+            if (ierr != hipSuccess || exec == nullptr) {
+                if (exec != nullptr) (void)hipGraphExecDestroy(exec);
+                (void)hipGetLastError();
+                return Status::make_ok();
+            }
+            cap_exec[rank] = exec;
+            cap_ok[rank] = true;
+            return Status::make_ok();
+        });
+
+        bool all_captured = cap_run.ok();
+        for (std::uint32_t r = 0u; r < residency_->tp_size; ++r) {
+            if (!cap_ok[r]) all_captured = false;
+        }
+        if (all_captured) {
+            Mistral5GraphEntry new_entry{};
+            new_entry.key = key;
+            new_entry.exec = cap_exec;
+            new_entry.device_ids = cap_devs;
+            new_entry.tp_size = residency_->tp_size;
+            Mistral5GraphEntry& stored = graph_cache_->insert(std::move(new_entry));
+
+            Status first_launch = team_->run([&](std::uint32_t rank) -> Status {
+                RankResidency& rr = residency_->ranks[rank];
+                const Mistral5StepDescriptor host_desc =
+                    make_step_descriptor(chunk, base_pos, rr.dcp, topk, key.graph_mode);
+                Status st = hip_check(
+                    hipMemcpyAsync(rr.ws.step_desc, &host_desc, sizeof(Mistral5StepDescriptor),
+                                   hipMemcpyHostToDevice, rr.stream),
+                    "mistral5: graph H2D step_desc", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(
+                    hipGraphLaunch(stored.exec[rank], rr.stream),
+                    "mistral5: hipGraphLaunch initial", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                rr.state.seq_len = base_pos + rows;
+                return Status::make_ok();
+            });
+            if (!first_launch.ok()) return first_launch;
+            ++stored.launches;
+            return Status::make_ok();
+        }
+
+        // Clean fallback to eager if graph capture fails on any rank (0 leaks).
+        for (std::uint32_t r = 0u; r < residency_->tp_size; ++r) {
+            if (cap_exec[r] != nullptr) {
+                (void)hipSetDevice(cap_devs[r]);
+                (void)hipGraphExecDestroy(cap_exec[r]);
+                cap_exec[r] = nullptr;
+            }
+        }
+        graph_cache_->disable_capture();
+        graph_cache_->record_fallback();
+    }
+
     return team_->run([&](std::uint32_t rank) -> Status {
         RankResidency& rr = residency_->ranks[rank];
         Status st = hip_check(
@@ -887,7 +1036,12 @@ Status Executor::forward_chunk(std::span<const std::int32_t> chunk, bool all_log
                            hipMemcpyHostToDevice, rr.stream),
             "mistral5: H2D token_ids", __FILE__, __LINE__);
         if (!st.ok()) return st;
-        return run_rank_chunk(rank, rows, base_pos, all_logits);
+        st = run_rank_chunk(
+            rank, rows, base_pos, all_logits, include_argmax,
+            false, nullptr, dcp_sparse_topk);
+        if (!st.ok()) return st;
+        rr.state.seq_len = base_pos + rows;
+        return Status::make_ok();
     });
 }
 
@@ -991,7 +1145,8 @@ Result<std::int32_t> Executor::forward_last_argmax(std::span<const std::int32_t>
     std::size_t off = 0u;
     while (off < tokens.size()) {
         const std::size_t n = std::min<std::size_t>(max_rows, tokens.size() - off);
-        Status st = forward_chunk(tokens.subspan(off, n));
+        const bool is_last = (off + n == tokens.size());
+        Status st = forward_chunk(tokens.subspan(off, n), false, is_last);
         if (!st.ok()) return st;
         off += n;
     }
@@ -999,15 +1154,9 @@ Result<std::int32_t> Executor::forward_last_argmax(std::span<const std::int32_t>
     std::int32_t global_id = 0;
     Status st = team_->run([&](std::uint32_t rank) -> Status {
         RankResidency& rr = residency_->ranks[rank];
-        Status s = hip_check(
-            launch_argmax_f32(
-                rr.ws.logits_f32, rr.ws.tp_argmax_vals, rr.ws.tp_argmax_ids,
-                1u, rr.tp.local_vocab_size, rr.tp.vocab_offset, rr.stream),
-            "mistral5: argmax", __FILE__, __LINE__);
-        if (!s.ok()) return s;
         float val = 0.0f;
         std::int32_t id = 0;
-        s = hip_check(hipMemcpyAsync(&val, rr.ws.tp_argmax_vals, sizeof(float), hipMemcpyDeviceToHost, rr.stream), "mistral5: D2H argmax val", __FILE__, __LINE__);
+        Status s = hip_check(hipMemcpyAsync(&val, rr.ws.tp_argmax_vals, sizeof(float), hipMemcpyDeviceToHost, rr.stream), "mistral5: D2H argmax val", __FILE__, __LINE__);
         if (!s.ok()) return s;
         s = hip_check(hipMemcpyAsync(&id, rr.ws.tp_argmax_ids, sizeof(std::int32_t), hipMemcpyDeviceToHost, rr.stream), "mistral5: D2H argmax id", __FILE__, __LINE__);
         if (!s.ok()) return s;
@@ -1035,6 +1184,8 @@ Result<std::unique_ptr<runtime::IInferenceBackend>> create_mistral5_backend(
     ropts.validate_qscales = config.validate_qscales;
     ropts.dcp_mode = config.dcp_mode;
     ropts.dcp_page_size = config.dcp_page_size;
+    ropts.mxfp8_mode = config.mxfp8_mode;
+    ropts.graph_mode = config.graph_mode;
 
     auto res = Residency::load(model_dir, ropts);
     if (!res.ok()) return res.status();
