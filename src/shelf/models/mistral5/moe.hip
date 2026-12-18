@@ -116,17 +116,6 @@ __device__ __forceinline__ float e8m0_decode_dev(std::uint8_t byte) {
     return __uint_as_float(static_cast<std::uint32_t>(byte) << 23u);
 }
 
-__device__ __forceinline__ std::int32_t e8m0_exponent_for_peak_safe(float peak) {
-    const std::uint32_t bits = __float_as_uint(peak);
-    if (!(peak > 0.0f) || bits < 0x00800000u || bits >= 0x7f800000u) return -127;
-    const std::int32_t e_field = static_cast<std::int32_t>((bits >> 23u) & 0xffu) - 127;
-    const float unit = __uint_as_float(static_cast<std::uint32_t>(e_field + 127) << 23u);
-    std::int32_t e = (peak <= 1.75f * unit) ? (e_field - 8) : (e_field - 7);
-    if (e < -127) e = -127;
-    if (e > 127) e = 127;
-    return e;
-}
-
 __device__ __forceinline__ float clamped_sqrelu_dev(
     float x, float clamp_scale, float inv_clamp_scale) {
     if (!(x > 0.0f)) return 0.0f;
@@ -820,7 +809,7 @@ __global__ void __launch_bounds__(256) mistral5_moe_mxfp4_rowref_grouped_kernel(
             if (av > peak) peak = av;
         }
         peak = wave32_max_moe(peak);
-        const std::int32_t e = e8m0_exponent_for_peak_safe(peak);
+        const std::int32_t e = ::shelf::quantization::codec::device::e8m0_exponent_for_peak(peak);
         const float inv = pow2_f32(-e);
         std::uint32_t packed = 0u;
         #pragma unroll

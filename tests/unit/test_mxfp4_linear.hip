@@ -3,6 +3,7 @@
 #include <shelf/kernels/optimized/linear/mxfp4.h>
 #include <shelf/kernels/optimized/activation_quantize.h>
 #include <shelf/runtime/program/linear_quant_contract.h>
+#include <shelf/quantization/codec/e2m1_detail.h>
 #include <shelf/quantization/codec/e4m3.h>
 #include <shelf/quantization/fp8/fp8_frag.h>
 #include <shelf/quantization/mxfp4/mxfp4.h>
@@ -30,6 +31,18 @@ static float bf16_to_f32(shelf::bf16_t value) {
     float out = 0.0f;
     std::memcpy(&out, &bits, sizeof(out));
     return out;
+}
+
+__global__ void probe_e8m0_boundary_kernel(
+    const uint32_t* peak_bits, int32_t* out_exp, float* out_inv, float* out_zero_prod, uint32_t n) {
+    const uint32_t i = threadIdx.x;
+    if (i >= n) return;
+    const float peak = __uint_as_float(peak_bits[i]);
+    const int32_t e = ::shelf::quantization::codec::device::e8m0_exponent_for_peak(peak);
+    const float inv = ::shelf::quantization::codec::device::pow2_f32(-e);
+    out_exp[i] = e;
+    out_inv[i] = inv;
+    out_zero_prod[i] = 0.0f * inv;
 }
 
 static int g_fail = 0;
@@ -640,6 +653,103 @@ int main() {
         const float* scales = reinterpret_cast<const float*>(ref_ws.data() + layout.scales_offset);
         std::printf("mxfp4 rowref: scale[0]=%.6g scale[1]=%.6g\n", scales[0], scales[1]);
         check(scales[1] == 0.0f, "only the row reference column of the scale plane is used");
+    }
+
+    // Regression test: tiny normal peaks in [2^-126, 2^-118] must clamp E8M0 exponents
+    // to [-127, 127] so pow2_f32(-e) stays finite and 0 * inv never yields NaN.
+    {
+        const uint32_t h_peaks[] = {
+            0x00000000u,  // +0.0f
+            0x80000000u,  // -0.0f
+            0x00400000u,  // subnormal 2^-127
+            0x00800000u,  // smallest normal 2^-126
+            0x01000000u,  // 2^-125
+            0x03e00000u,  // tiny normal near 2^-119
+            0x043fffffu,  // upper edge of tiny-normal underflow window
+            0x04800000u,  // 2^-118
+            0x3f800000u,  // 1.0f
+            0x7f7fffffu,  // FLT_MAX
+            0x7f800000u,  // +Inf
+            0x7fc00000u,  // NaN
+        };
+        constexpr uint32_t kNumPeaks = static_cast<uint32_t>(sizeof(h_peaks) / sizeof(h_peaks[0]));
+        uint32_t* d_peaks = nullptr;
+        int32_t* d_exp = nullptr;
+        float* d_inv = nullptr;
+        float* d_zprod = nullptr;
+        if (!hip_ok(hipMalloc(&d_peaks, sizeof(h_peaks)), "malloc boundary peaks") ||
+            !hip_ok(hipMalloc(&d_exp, kNumPeaks * sizeof(int32_t)), "malloc boundary exp") ||
+            !hip_ok(hipMalloc(&d_inv, kNumPeaks * sizeof(float)), "malloc boundary inv") ||
+            !hip_ok(hipMalloc(&d_zprod, kNumPeaks * sizeof(float)), "malloc boundary zprod"))
+            return 1;
+        hip_ok(hipMemcpy(d_peaks, h_peaks, sizeof(h_peaks), hipMemcpyHostToDevice), "h2d peaks");
+        hipLaunchKernelGGL(probe_e8m0_boundary_kernel, dim3(1), dim3(kNumPeaks), 0, stream,
+                           d_peaks, d_exp, d_inv, d_zprod, kNumPeaks);
+        hip_ok(hipStreamSynchronize(stream), "sync boundary kernel");
+        int32_t h_exp[kNumPeaks]{};
+        float h_inv[kNumPeaks]{};
+        float h_zprod[kNumPeaks]{};
+        hip_ok(hipMemcpy(h_exp, d_exp, sizeof(h_exp), hipMemcpyDeviceToHost), "d2h exp");
+        hip_ok(hipMemcpy(h_inv, d_inv, sizeof(h_inv), hipMemcpyDeviceToHost), "d2h inv");
+        hip_ok(hipMemcpy(h_zprod, d_zprod, sizeof(h_zprod), hipMemcpyDeviceToHost), "d2h zprod");
+        (void)hipFree(d_peaks);
+        (void)hipFree(d_exp);
+        (void)hipFree(d_inv);
+        (void)hipFree(d_zprod);
+        bool all_clamped = true;
+        bool all_finite = true;
+        for (uint32_t i = 0; i < kNumPeaks; ++i) {
+            if (h_exp[i] < -127 || h_exp[i] > 127) all_clamped = false;
+            if (!std::isfinite(h_inv[i]) || !std::isfinite(h_zprod[i]) || h_zprod[i] != 0.0f)
+                all_finite = false;
+        }
+        check(all_clamped, "e8m0_exponent_for_peak clamps all boundary/tiny-normal peaks to [-127, 127]");
+        check(all_finite, "pow2_f32(-e) is finite and 0 * inv == 0 for all tiny-normal/special peaks");
+        check(h_exp[3] == -127 && h_exp[10] == -127 && h_exp[11] == -127,
+              "2^-126, +Inf, and NaN all map to exponent -127");
+
+        constexpr uint32_t kTinyRows = 16u;
+        std::vector<shelf::bf16_t> tiny_in(static_cast<std::size_t>(kTokens) * kCols, shelf::bf16_t{0});
+        const uint16_t tiny_bf16[4] = {0x0080u, 0x0100u, 0x0380u, 0x0440u};
+        for (uint32_t r = 0; r < kTinyRows; ++r) {
+            for (uint32_t g = 0; g < kCols / 128u; ++g) {
+                tiny_in[static_cast<std::size_t>(r) * kCols + g * 128u] =
+                    shelf::bf16_t{tiny_bf16[(r + g) & 3u]};
+            }
+        }
+        hip_ok(hipMemcpy(d.in, tiny_in.data(), tiny_in.size() * sizeof(shelf::bf16_t),
+                         hipMemcpyHostToDevice), "h2d tiny input");
+        rt::DeviceBatchContext tiny_ctx{};
+        tiny_ctx.actual_rows = kTinyRows;
+        hip_ok(hipMemcpy(d.ctx, &tiny_ctx, sizeof(tiny_ctx), hipMemcpyHostToDevice), "h2d tiny ctx");
+        check(hip_ok(make_rowref_plane(kTinyRows), "optimized tiny-normal producer"),
+              "optimized rowref quantizer completes on tiny-normal inputs");
+        std::vector<uint8_t> opt_tiny(layout.total_bytes, 0u);
+        hip_ok(hipMemcpy(opt_tiny.data(), d.ws, opt_tiny.size(), hipMemcpyDeviceToHost), "d2h opt tiny");
+        check(run_dispatch(d, quantize, stream) == 0u,
+              "reference rowref quantizer completes on tiny-normal inputs");
+        std::vector<uint8_t> ref_tiny(layout.total_bytes, 0u);
+        hip_ok(hipMemcpy(ref_tiny.data(), d.ws, ref_tiny.size(), hipMemcpyDeviceToHost), "d2h ref tiny");
+        std::size_t nan_codes = 0u;
+        std::size_t tiny_code_diff = 0u;
+        const std::size_t tiny_code_bytes =
+            static_cast<std::size_t>(kTinyRows) * layout.code_row_stride_bytes;
+        for (std::size_t i = layout.codes_offset; i < layout.codes_offset + tiny_code_bytes; ++i) {
+            if ((opt_tiny[i] & 0x7fu) == 0x7fu || (ref_tiny[i] & 0x7fu) == 0x7fu) ++nan_codes;
+            if (opt_tiny[i] != ref_tiny[i]) ++tiny_code_diff;
+        }
+        const float* opt_sc = reinterpret_cast<const float*>(opt_tiny.data() + layout.scales_offset);
+        const float* ref_sc = reinterpret_cast<const float*>(ref_tiny.data() + layout.scales_offset);
+        const std::size_t sc_stride_f = layout.scale_row_stride_bytes / 4u;
+        bool tiny_scales_ok = true;
+        for (uint32_t r = 0; r < kTinyRows; ++r) {
+            if (!std::isfinite(opt_sc[r * sc_stride_f]) || !std::isfinite(ref_sc[r * sc_stride_f]) ||
+                opt_sc[r * sc_stride_f] != ref_sc[r * sc_stride_f])
+                tiny_scales_ok = false;
+        }
+        check(nan_codes == 0u, "tiny-normal rowref quantization produces zero E4M3 NaN codes");
+        check(tiny_code_diff == 0u && tiny_scales_ok,
+              "optimized and reference rowref quantizers agree bit-for-bit on tiny-normal inputs");
     }
 
     release(d);
